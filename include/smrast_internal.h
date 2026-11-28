@@ -317,6 +317,7 @@ struct SmBuffer {
 
 struct SmImage {
     VkImage real_img = VK_NULL_HANDLE;
+    VkImageType image_type = VK_IMAGE_TYPE_2D;
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkExtent3D extent{1, 1, 1};
     uint32_t mip_levels = 1;
@@ -332,21 +333,13 @@ struct SmImage {
     bool stencil_dirty = false;
     int32_t stencil_mip = -1;
     int32_t stencil_layer = -1;
-    // v0.7 Lazy attach_buf -> real_img sync tracking
-    bool attach_pending_sync = false;
-    bool stencil_pending_sync = false;
-    // v0.8 Zero-copy linear-aliased color G-Buffer (attach_buf aliases real_img VkDeviceMemory!)
+    // v0.8 Zero-copy linear-aliased color G-Buffer (opt-in via SMRAST_ENABLE_LINEAR_ALIAS)
     bool linear_aliased = false;
+    bool is_aliased = false;
     bool ever_bound_in_ds = false;
     bool real_layout_inited = false;
-    // v0.9 Empty-clear SyncA2I elimination (tracks uniform cleared state on real_img)
-    bool real_uniform_cleared = false;
-    uint32_t real_clear_words[4] = {0, 0, 0, 0};
     uint32_t row_stride_px = 0;
     VkDeviceSize row_pitch_bytes = 0;
-    uint32_t pending_mip = 0;
-    uint32_t pending_layer = 0;
-    VkImageLayout pending_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     VkBuffer attach_buf = VK_NULL_HANDLE;
     VkDeviceMemory attach_mem = VK_NULL_HANDLE;
     VkBuffer hiz_buf = VK_NULL_HANDLE;
@@ -373,6 +366,9 @@ struct SmImageView {
     uint32_t base_layer = 0;
     uint32_t layer_count = 1;
     bool is_stencil_view = false;
+    uint32_t slice_offset = 0;
+    uint32_t slice_count = 1;
+    VkComponentMapping components{};
 };
 
 struct SmSubpassDesc {
@@ -399,7 +395,56 @@ struct SmFramebuffer {
     uint32_t layers = 1;
 };
 
+struct SmDynUboDesc {
+    uint32_t set = 0;
+    uint32_t binding = 0;
+    uint32_t dyn_slot = 0;
+};
+
+struct SmFsCompileHints {
+    int      rt_fmt[SM_MAX_MRT]     = {-1,-1,-1,-1,-1,-1,-1,-1};
+    bool     blend_en[SM_MAX_MRT]   = {true,true,true,true,true,true,true,true};
+    uint32_t write_mask[SM_MAX_MRT] = {0xFu,0xFu,0xFu,0xFu,0xFu,0xFu,0xFu,0xFu};
+    bool     stencil_en             = false;
+    bool     logic_op_en            = false;
+    uint32_t logic_op               = 3u; // VK_LOGIC_OP_COPY
+};
+
+struct SmSpecCopy {
+    bool valid = false;
+    std::vector<VkSpecializationMapEntry> entries;
+    std::vector<uint8_t> data;
+    VkSpecializationInfo vk_info{};
+    void assign(const VkSpecializationInfo* s) {
+        if (!s || (s->mapEntryCount == 0 && s->dataSize == 0)) { valid = false; return; }
+        valid = true;
+        if (s->mapEntryCount > 0 && s->pMapEntries)
+            entries.assign(s->pMapEntries, s->pMapEntries + s->mapEntryCount);
+        if (s->dataSize > 0 && s->pData) {
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(s->pData);
+            data.assign(p, p + s->dataSize);
+        }
+    }
+    const VkSpecializationInfo* ptr() {
+        if (!valid) return nullptr;
+        vk_info.mapEntryCount = (uint32_t)entries.size();
+        vk_info.pMapEntries   = entries.empty() ? nullptr : entries.data();
+        vk_info.dataSize      = data.size();
+        vk_info.pData         = data.empty() ? nullptr : data.data();
+        return &vk_info;
+    }
+};
+
+struct SmPendingGfxCompile {
+    std::vector<uint32_t> vs_spv, tcs_spv, tes_spv, gs_spv, fs_spv;
+    SmSpecCopy vs_spec, tcs_spec, tes_spec, gs_spec, fs_spec;
+    SmFsCompileHints fs_hints;
+    bool has_dyn_stencil = false;
+    std::vector<SmDynUboDesc> pipe_dyn_ubos;
+};
+
 struct SmPipelineLayout {
+    std::atomic<uint32_t> ref_cnt{1};
     VkPipelineLayout real_layout = VK_NULL_HANDLE;
     std::vector<VkDescriptorSetLayout> app_dsls;
     std::vector<VkPushConstantRange> push_ranges;
@@ -415,8 +460,31 @@ struct SmVertexInputState {
     uint32_t divisors[SM_MAX_VTX_BINDINGS] = {1, 1, 1, 1, 1, 1, 1, 1};
 };
 
+struct SmXfbAttr {
+    uint32_t src_vec4 = 0;   // 0=gl_Position, 1+loc=varying loc
+    uint32_t src_comp = 0;   // 0..3
+    uint32_t dst_buf  = 0;   // 0..3
+    uint32_t n_comps  = 4;   // 1..4
+    uint32_t dst_off  = 0;   // byte offset within vertex stride
+};
+
+struct alignas(256) SmXfbDrawMeta {
+    uint32_t vert_count;
+    uint32_t vert_stride_v4;
+    uint32_t attr_cnt;
+    uint32_t verts_per_prim;
+    uint32_t dst_byte_offs[4];
+    uint32_t dst_max_bytes[4];
+    uint32_t strides[4];
+    uint32_t meta_idx;
+    uint32_t query_idx;
+    uint32_t pad0, pad1;
+    uint32_t attrs[32][4];
+};
+
 struct SmPipeline {
     bool is_compute = false;
+    uint32_t seq_id = 0;
     VkPipeline real_compute_pipe = VK_NULL_HANDLE;
 
     SmPipelineLayout* layout = nullptr;
@@ -457,6 +525,9 @@ struct SmPipeline {
     uint32_t gs_max_verts = 3;
     uint32_t vs_out_stride_vec4 = SM_VERT_STRIDE_VEC4;
     uint32_t vert_stride_vec4 = SM_VERT_STRIDE_VEC4; // stride consumed by Bin & FS (GS out if has_gs, else VS out)
+    bool has_xfb = false;
+    uint32_t xfb_strides[4] = {0, 0, 0, 0};
+    std::vector<SmXfbAttr> xfb_attrs;
     bool fs_uses_push_constants = true;
     bool fs_batched_push_ok = false;
     bool fs_batched_dyn_ubo_ok = false;
@@ -515,6 +586,12 @@ struct SmPipeline {
     VkViewport static_vp{};
     bool has_static_scissor = false;
     VkRect2D static_scissor{};
+    uint32_t dyn_state_mask = 0; // bitmask of VkDynamicState entries declared by this pipeline
+
+    // v1.2 Thread-safe lazy graphics pipeline lowering & compilation (eliminates multi-minute startup stalls!)
+    std::atomic<bool> gfx_compiled{true};
+    std::mutex compile_mtx;
+    std::unique_ptr<SmPendingGfxCompile> pending;
 };
 
 struct SmSurface {
@@ -693,6 +770,13 @@ struct SmRasterEngine {
     VkPipelineLayout hiz_update_pl = VK_NULL_HANDLE;
     VkPipeline hiz_update_pipe = VK_NULL_HANDLE;
 
+    VkDescriptorSetLayout xfb_dsl = VK_NULL_HANDLE;
+    VkPipelineLayout xfb_pl = VK_NULL_HANDLE;
+    VkPipeline xfb_pipe = VK_NULL_HANDLE;
+
+    VkPipelineLayout null_fs_occ_pl = VK_NULL_HANDLE;
+    VkPipeline null_fs_occ_pipe = VK_NULL_HANDLE;
+
     VkDescriptorSetLayout vs_int_dsl = VK_NULL_HANDLE;
     VkDescriptorSetLayout gs_int_dsl = VK_NULL_HANDLE;
     VkDescriptorSetLayout fs_int_dsl = VK_NULL_HANDLE;
@@ -713,7 +797,7 @@ struct SmRasterEngine {
     VkBuffer ind_disp_buf = VK_NULL_HANDLE;    VkDeviceMemory ind_disp_mem = VK_NULL_HANDLE;
     VkBuffer dummy_buf = VK_NULL_HANDLE;       VkDeviceMemory dummy_mem = VK_NULL_HANDLE;
 
-    static constexpr uint32_t MAX_DRAWS_IN_FLIGHT = 131072;
+    static constexpr uint32_t MAX_DRAWS_IN_FLIGHT = 262144;
     static constexpr uint32_t MAX_DS_RING         = 32768;
     static constexpr uint32_t MAX_IND_SLOTS       = 32768;
     static constexpr uint32_t MAX_AUX_SLOTS       = 8192;
@@ -724,7 +808,10 @@ struct SmRasterEngine {
     VkBuffer clr_ubo_buf = VK_NULL_HANDLE;     VkDeviceMemory clr_ubo_mem = VK_NULL_HANDLE; void* clr_ubo_ptr = nullptr;
     VkBuffer batch_push_buf = VK_NULL_HANDLE;  VkDeviceMemory batch_push_mem = VK_NULL_HANDLE; void* batch_push_ptr = nullptr;
     VkBuffer batch_dyn_off_buf = VK_NULL_HANDLE; VkDeviceMemory batch_dyn_off_mem = VK_NULL_HANDLE; uint32_t* batch_dyn_off_ptr = nullptr;
+    VkBuffer xfb_state_buf = VK_NULL_HANDLE;   VkDeviceMemory xfb_state_mem = VK_NULL_HANDLE;
+    VkBuffer xfb_meta_buf = VK_NULL_HANDLE;    VkDeviceMemory xfb_meta_mem = VK_NULL_HANDLE; void* xfb_meta_ptr = nullptr;
     std::atomic<uint32_t> batch_meta_cursor{0};
+    std::atomic<uint32_t> xfb_meta_cursor{0};
 
     VkDescriptorPool desc_pool = VK_NULL_HANDLE;
     std::vector<VkDescriptorSet> clear_ds;
@@ -734,6 +821,7 @@ struct SmRasterEngine {
     std::vector<VkDescriptorSet> depth_only_ds;
     std::vector<VkDescriptorSet> blit_ds;
     std::vector<VkDescriptorSet> hiz_update_ds;
+    std::vector<VkDescriptorSet> xfb_ds;
     std::vector<VkDescriptorSet> vs_int_ds;
     std::vector<VkDescriptorSet> gs_int_ds;
     std::vector<VkDescriptorSet> fs_int_ds;
@@ -741,6 +829,7 @@ struct SmRasterEngine {
     uint32_t ind_cursor = 0;
     uint32_t clear_cursor = 0;
     uint32_t blit_cursor = 0;
+    uint32_t xfb_ds_cursor = 0;
     uint32_t vs_ds_cursor = 0, gs_ds_cursor = 0, fs_ds_cursor = 0, bin_ds_cursor = 0, fine_ds_cursor = 0, dep_ds_cursor = 0, hiz_ds_cursor = 0;
     std::atomic<uint64_t> ds_cache_gen{1};
     std::unordered_map<uint64_t, VkDescriptorSet> vs_ds_cache;
@@ -762,6 +851,7 @@ struct SmQueue {
     VK_LOADER_DATA loader_data;
     SmDevice* dev = nullptr;
     VkQueue real_q = VK_NULL_HANDLE;
+    uint32_t q_idx = 0;
     std::mutex mtx;
 };
 
@@ -773,12 +863,6 @@ struct SmQueryPool {
     VkBuffer occ_buf = VK_NULL_HANDLE;
     VkDeviceMemory occ_mem = VK_NULL_HANDLE;
     uint32_t* occ_ptr = nullptr;
-};
-
-struct SmDynUboDesc {
-    uint32_t set = 0;
-    uint32_t binding = 0;
-    uint32_t dyn_slot = 0;
 };
 
 struct SmDsBufBinding {
@@ -796,6 +880,9 @@ struct SmDevice {
     SmRasterEngine rast;
     std::unordered_map<VkDescriptorSetLayout, uint32_t> dsl_dyn_counts;
     std::unordered_map<VkDescriptorSetLayout, std::vector<SmDynUboDesc>> dsl_dyn_ubos;
+    std::unordered_map<VkDescriptorSetLayout, std::vector<uint32_t>> ubo_arr_dsl_bindings;
+    std::unordered_map<VkDescriptorSet, std::vector<uint32_t>> ubo_arr_set_bindings;
+    std::unordered_map<VkDescriptorPool, std::vector<VkDescriptorSet>> pool_ubo_arr_sets;
     std::unordered_map<uint64_t, SmDsBufBinding> ds_dyn_ubo_bindings; // key = hash(ds, binding)
     std::unordered_map<VkDescriptorSet, std::vector<SmImage*>> ds_bound_imgs;
     std::unordered_map<uint32_t, VkFormatFeatureFlags> linear_fmt_feats;
@@ -808,6 +895,7 @@ struct SmDevice {
 
 struct SmPushDescSet {
     bool active = false;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
     std::vector<VkWriteDescriptorSet> writes;
     std::vector<std::vector<VkDescriptorBufferInfo>> bufs;
     std::vector<std::vector<VkDescriptorImageInfo>>  imgs;
@@ -841,7 +929,7 @@ struct SmBatchedDraw {
     uint32_t app_set_mask = 0;
     uint32_t app_dyn_cnt[8] = {0};
     uint32_t app_dyn_off[8][8] = {{0}};
-    uint8_t push_data[128] = {0};
+    uint8_t push_data[256] = {0};
     uint32_t push_size = 0;
     uint32_t fs_dyn_ubo_byte_off = 0;
     const SmPipelineLayout* vs_pl = nullptr;
@@ -876,7 +964,7 @@ struct SmDrawBatch {
     uint32_t fs_app_set_mask = 0;
     uint32_t fs_app_dyn_cnt[8] = {0};
     uint32_t fs_app_dyn_off[8][8] = {{0}};
-    uint8_t fs_push_data[128] = {0};
+    uint8_t fs_push_data[256] = {0};
     uint32_t fs_push_size = 0;
     uint64_t fs_state_hash = 0;
     uint32_t accum_verts = 0;
@@ -924,10 +1012,6 @@ struct SmCommandBuffer {
     bool pass_wrote_col[SM_MAX_MRT] = {false,false,false,false,false,false,false,false};
     bool pass_wrote_dep = false;
     bool pass_wrote_stn = false;
-    bool pass_drew_col[SM_MAX_MRT] = {false,false,false,false,false,false,false,false};
-    bool pass_drew_dep = false;
-    uint32_t pass_clear_col_words[SM_MAX_MRT][4] = {{0}};
-    uint32_t pass_clear_dep_bits = 0;
     uint32_t dyn_col_count = 0;
     SmImage* dyn_dep_img = nullptr;
     SmImageView* dyn_dep_view = nullptr;
@@ -971,13 +1055,19 @@ struct SmCommandBuffer {
     bool has_dyn_stencil_cmask[2] = {false, false}; uint32_t dyn_stencil_cmask[2] = {0xFF, 0xFF};
     bool has_dyn_stencil_wmask[2] = {false, false}; uint32_t dyn_stencil_wmask[2] = {0xFF, 0xFF};
 
-    // v1.2 Active Occlusion Query & Conditional Rendering state
+    // v1.2 Active Occlusion Query, Conditional Rendering & Transform Feedback state
     SmQueryPool* active_occ_qp = nullptr;
     uint32_t active_occ_idx = 0;
+    SmQueryPool* active_xfb_qp = nullptr;
+    uint32_t active_xfb_idx = 0;
     bool cond_render_active = false;
     SmBuffer* cond_render_buf = nullptr;
     VkDeviceSize cond_render_off = 0;
     bool cond_render_inverted = false;
+    bool xfb_active = false;
+    SmBuffer* xfb_bufs[4] = {nullptr, nullptr, nullptr, nullptr};
+    VkDeviceSize xfb_offs[4] = {0, 0, 0, 0};
+    VkDeviceSize xfb_sizes[4] = {0, 0, 0, 0};
 
     // v1.2 Lock-free per-CB 1-entry MRU Descriptor Set Cache (eliminates 99.5% of per-draw dev->mtx + hash lookups!)
     uint64_t mru_gen = 0;
@@ -1011,9 +1101,17 @@ struct SmCommandBuffer {
     VkDeviceSize idx_offset = 0;
     VkIndexType idx_type = VK_INDEX_TYPE_UINT32;
 
-    // v0.7 Multi-Draw Uber-Batcher & Lazy Sync queue
+    // v0.7 Multi-Draw Uber-Batcher & Per-CB Lazy Sync queue (thread-safe across parallel DX12 CB recording!)
+    struct SmPendingSync {
+        SmImage* img = nullptr;
+        uint32_t mip = 0;
+        uint32_t layer = 0;
+        VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        bool color = false;
+        bool stencil = false;
+    };
     SmDrawBatch batch;
-    std::vector<SmImage*> pending_sync_imgs;
+    std::vector<SmPendingSync> pending_syncs;
 };
 
 uint32_t sm_find_mem_type(SmPhysicalDevice* pd, uint32_t bits, VkMemoryPropertyFlags req);
@@ -1095,15 +1193,6 @@ bool sm_lower_tess_eval_spirv(const std::vector<uint32_t>& in_spv,
                               std::string& err,
                               SmTessEvalLowerMeta* out_meta = nullptr);
 
-struct SmFsCompileHints {
-    int      rt_fmt[SM_MAX_MRT]     = {-1,-1,-1,-1,-1,-1,-1,-1};
-    bool     blend_en[SM_MAX_MRT]   = {true,true,true,true,true,true,true,true};
-    uint32_t write_mask[SM_MAX_MRT] = {0xFu,0xFu,0xFu,0xFu,0xFu,0xFu,0xFu,0xFu};
-    bool     stencil_en             = false;
-    bool     logic_op_en            = false;
-    uint32_t logic_op               = 3u; // VK_LOGIC_OP_COPY
-};
-
 bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
                              const VkSpecializationInfo* spec,
                              uint32_t sm_set_idx,
@@ -1121,6 +1210,13 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
 bool sm_build_null_fs_stencil_spv(uint32_t sm_set_idx,
                                   std::vector<uint32_t>& out_comp_spv,
                                   std::string& err);
+
+bool sm_reflect_xfb_spirv(const std::vector<uint32_t>& spv,
+                          std::vector<SmXfbAttr>& out_attrs,
+                          uint32_t out_strides[4]);
+bool sm_promote_ubo_array_to_ssbo(std::vector<uint32_t>& spv);
+bool sm_sanitize_divergent_workgroup_barrier(std::vector<uint32_t>& spv);
+bool sm_lower_msaa_image_to_1x(std::vector<uint32_t>& spv);
 
 void sm_wsi_blit_to_surface(SmSwapchain* sc, SmImage* img, SmQueue* present_q,
                             uint32_t wait_sem_cnt = 0, const VkSemaphore* wait_sems = nullptr);

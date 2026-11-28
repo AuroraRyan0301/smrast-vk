@@ -293,7 +293,7 @@ void sm_wsi_blit_to_surface(SmSwapchain* sc, SmImage* img, SmQueue* present_q,
     sc->pending_present_img[cur] = img;
 
     SmImage* blit_img = nullptr;
-    if (pipeline_ok) {
+    if (pipeline_ok && sc->present_frames > 0) {
         if (sc->pending_present_img[prev]) {
             dev->fn.WaitForFences(dev->real_dev, 1, &sc->present_fences[prev], VK_TRUE, UINT64_MAX);
             blit_img = sc->pending_present_img[prev];

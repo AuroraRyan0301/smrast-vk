@@ -120,11 +120,22 @@ int main() {
         VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD, 0xF};
     VkPipelineColorBlendStateCreateInfo cbs{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_LOGIC_OP_COPY, 1, &cba};
 
+    VkDynamicState dyn_states[] = {
+        VK_DYNAMIC_STATE_CULL_MODE,
+        VK_DYNAMIC_STATE_FRONT_FACE,
+        VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY,
+        VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,
+        VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
+        VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
+    };
+    VkPipelineDynamicStateCreateInfo dsci{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0,
+        (uint32_t)(sizeof(dyn_states) / sizeof(dyn_states[0])), dyn_states};
+
     VkPipelineShaderStageCreateInfo st1[2] = {
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs1, "main"},
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs1, "main"},
     };
-    VkGraphicsPipelineCreateInfo gp1{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &prci, 0, 2, st1, &vi, &ia, nullptr, &vps, &rs, &ms, &dss, &cbs, nullptr, pl1, VK_NULL_HANDLE, 0};
+    VkGraphicsPipelineCreateInfo gp1{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &prci, 0, 2, st1, &vi, &ia, nullptr, &vps, &rs, &ms, &dss, &cbs, &dsci, pl1, VK_NULL_HANDLE, 0};
     VkPipeline pipe1, pipe2;
     VK_CHK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gp1, nullptr, &pipe1));
 

@@ -24,8 +24,9 @@ layout(std430, set = 0, binding = 1) buffer TileCountBuf            { uint tile_
 layout(std430, set = 0, binding = 2) readonly buffer TileBinsBuf    { uint tile_bins[]; };
 layout(std430, set = 0, binding = 3) buffer VisBuf                  { uint64_t vis_px[]; };
 layout(std430, set = 0, binding = 4) readonly buffer DepthBuf       { float depth_px[]; };
-layout(std430, set = 0, binding = 5) readonly buffer ActiveTilesBuf { uint active_tiles[]; };
+layout(std430, set = 0, binding = 5) buffer ActiveTilesBuf          { uint active_tiles[]; };
 layout(std430, set = 0, binding = 6) readonly buffer TileHizBuf     { vec2 tile_hiz[]; };
+layout(std430, set = 0, binding = 7) buffer DispCmdBuf              { uint disp_cmds[]; };
 
 layout(push_constant) uniform FineParams {
     uint width;
@@ -34,11 +35,12 @@ layout(push_constant) uniform FineParams {
     uint max_tris_per_tile;
     uint flags;   // bit3=depth_test, bits4..6=depth_op, bit13=use_prebin_hiz, bit15=direct_2d, bit16=small_tri_direct, bit18=depth_bounds_en
     uint tiles_y;
-    uint peel_mode;   // 0=normal (self-clear), 1=peel_iter0 (keep bins), 2=peel_iterN (cand > prev_vis), 3=peel_cleanup (clear bins only!)
+    uint peel_mode;   // 0=normal (self-clear), 1=peel_iter0 (keep bins), 2=peel_iterN (cand > prev_vis), 3=peel_cleanup (clear bins & vis_px!)
     uint active_base; // slice base offset in active_tiles[] (0, num_tiles, or 2*num_tiles)
     float min_db;
     float max_db;
-    uint flags2;      // bit0=late_z_no_early_reject
+    uint flags2;      // bit0=late_z_no_early_reject, bit1=blend_order (ascending tid), bits16..31=peel_out_hdr
+    uint meta_idx;    // fixed cap_tiles offset in tile_counts[]
 } pc;
 
 const uint BATCH = 64u;
@@ -49,6 +51,7 @@ shared vec4  s_bbox[BATCH];   // (minx, miny, maxx + 1.0, maxy + 1.0)
 shared vec4  s_zinv[BATCH];   // (z0, z1, z2, inv_area)
 shared uint  s_tid_tl[BATCH]; // (tid & 0x1FFFFFFFu) | (tl_mask << 29u)
 shared uint  s_valid_cnt;
+shared uint  s_peel_more;
 shared float s_warp_zmin[32];
 shared float s_warp_zmax[32];
 shared float s_tile_zmin;
@@ -112,9 +115,13 @@ void main() {
     }
 
     uint local_tid = gl_LocalInvocationIndex; // 0..255
-    uint flag_idx = pc.tiles_x * pc.tiles_y + 8u + tile_id;
-    // Mode 3: Ultra-fast post-peel tile_counts & active flag cleanup!
+    uint flag_idx = pc.meta_idx + 8u + tile_id;
+    uvec2 p = uvec2(tile_x * 16u + gl_LocalInvocationID.x, tile_y * 16u + gl_LocalInvocationID.y);
+    bool in_bounds = (p.x < pc.width && p.y < pc.height);
+    uint pidx = in_bounds ? (p.y * pc.width + p.x) : 0u;
+    // Mode 3: Ultra-fast post-peel tile_counts, active flag & vis_px cleanup (guarantees zero VisBuf leaks!)
     if (pc.peel_mode == 3u) {
+        if (in_bounds) vis_px[pidx] = 0xFFFFFFFFFFFFFFFFul;
         if (local_tid == 0u) {
             tile_counts[tile_id] = 0u;
             if (!direct_2d) tile_counts[flag_idx] = 0u;
@@ -126,7 +133,7 @@ void main() {
 
     uint total;
     if (small_tri_direct) {
-        total = min(tile_counts[pc.tiles_x * pc.tiles_y + 5u], BATCH);
+        total = min(tile_counts[pc.meta_idx + 5u], BATCH);
         if (total == 0u) return;
         if (local_tid == 0u) s_valid_cnt = 0u;
         barrier();
@@ -149,29 +156,33 @@ void main() {
         }
     }
 
-    uvec2 p = uvec2(tile_x * 16u + gl_LocalInvocationID.x, tile_y * 16u + gl_LocalInvocationID.y);
-    bool in_bounds = (p.x < pc.width && p.y < pc.height);
-    uint pidx = in_bounds ? (p.y * pc.width + p.x) : 0u;
     float fx = float(p.x) + 0.5;
     float fy = float(p.y) + 0.5;
     // Warp-uniform Y band (portable Warp32 & Wave64): skips non-overlapping tris for entire warp in 1 cycle!
     float wy_lo = subgroupMin(fy);
     float wy_hi = subgroupMax(fy);
 
-    bool late_z = (pc.flags2 & 1u) != 0u;
+    bool late_z      = (pc.flags2 & 1u) != 0u;
+    bool blend_order = (pc.flags2 & 2u) != 0u;
+    uint peel_out_hdr = (pc.flags2 >> 16u) & 0xFFFFu;
+    if (blend_order && peel_out_hdr != 0u) {
+        if (local_tid == 0u) s_peel_more = 0u;
+        barrier();
+    }
     bool db_en  = (pc.flags & 262144u) != 0u;
     bool dtest  = ((pc.flags & 8u) != 0u) && !late_z;
     uint dop = (pc.flags >> 4u) & 7u;
     bool greater_wins = (dop == 4u || dop == 6u);
-    bool hiz_less    = dtest && (dop == 1u || dop == 3u) && (pc.peel_mode != 2u);
-    bool hiz_greater = dtest && (dop == 4u || dop == 6u) && (pc.peel_mode != 2u);
-    bool use_prebin_hiz = ((pc.flags & 8192u) != 0u) && !late_z && (pc.peel_mode != 2u);
+    bool hiz_less    = dtest && !blend_order && (dop == 1u || dop == 3u) && (pc.peel_mode != 2u);
+    bool hiz_greater = dtest && !blend_order && (dop == 4u || dop == 6u) && (pc.peel_mode != 2u);
+    bool use_prebin_hiz = ((pc.flags & 8192u) != 0u) && !late_z && !blend_order && (pc.peel_mode != 2u);
 
     float ref_d = in_bounds ? depth_px[pidx] : (greater_wins ? 1.0 : 0.0);
     bool db_ok = (!db_en) || (ref_d >= pc.min_db && ref_d <= pc.max_db);
     uint64_t prev_vis = (in_bounds && pc.peel_mode == 2u) ? vis_px[pidx] : 0ul;
     bool peel_active = (pc.peel_mode != 2u) ? (in_bounds && db_ok) : (in_bounds && db_ok && prev_vis != 0xFFFFFFFFFFFFFFFFul);
     uint64_t best = (pc.peel_mode == 2u) ? 0xFFFFFFFFFFFFFFFFul : (in_bounds ? vis_px[pidx] : 0xFFFFFFFFFFFFFFFFul);
+    bool has_more = false;
     uint bin_base = tile_id * pc.max_tris_per_tile;
 
     // Intra-tile Early-Z best_d (accounts for existing CuRast micro-tri hit in vis_px
@@ -305,7 +316,10 @@ void main() {
 
                 uint tid = tt & 0x1FFFFFFFu;
                 uint64_t cand;
-                if (!dtest || dop == 7u) {
+                if (blend_order) {
+                    // Exact API draw order (ascending tid = back-to-front multi-layer alpha-blend peeling!)
+                    cand = (uint64_t(tid) << 32) | uint64_t(tid);
+                } else if (!dtest || dop == 7u) {
                     cand = (uint64_t(~tid) << 32) | uint64_t(tid);
                 } else {
                     uint du = floatBitsToUint(d) & 0x7FFFFFFFu;
@@ -313,7 +327,14 @@ void main() {
                     cand = (uint64_t(d_u32) << 32) | uint64_t(tid);
                 }
                 if (pc.peel_mode == 2u && cand <= prev_vis) continue;
-                if (cand < best) {
+                if (blend_order) {
+                    if (cand < best) {
+                        if (best != 0xFFFFFFFFFFFFFFFFul) has_more = true;
+                        best = cand;
+                    } else if (cand > best) {
+                        has_more = true;
+                    }
+                } else if (cand < best) {
                     best = cand;
                     if (pc.peel_mode != 2u) best_d = d;
                 }
@@ -358,8 +379,17 @@ void main() {
         if (!direct_2d) tile_counts[flag_idx] = 0u;
     }
 
+    if (blend_order && peel_out_hdr != 0u) {
+        if (has_more) atomicOr(s_peel_more, 1u);
+        barrier();
+        if (local_tid == 0u && s_peel_more != 0u) {
+            uint pslot = atomicAdd(disp_cmds[peel_out_hdr], 1u);
+            active_tiles[pc.active_base + pc.tiles_x * pc.tiles_y + pslot] = tile_id;
+        }
+    }
+
     if (pc.peel_mode == 2u) {
-        if (peel_active) vis_px[pidx] = best; // ALWAYS write (sets ~0ul if no behind layer -> guaranteed zero VisBuf leaks!)
+        if (in_bounds) vis_px[pidx] = peel_active ? best : 0xFFFFFFFFFFFFFFFFul; // ALWAYS write (guaranteed zero VisBuf leaks even when !db_ok!)
     } else if (in_bounds && best != 0xFFFFFFFFFFFFFFFFul) {
         vis_px[pidx] = best;
     }

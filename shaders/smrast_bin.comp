@@ -64,7 +64,7 @@ layout(push_constant) uniform BinParams {
                  // bit4=has_cull_dist, bits5..7=clip_cnt(0..7->1..8), bits8..10=cull_cnt, bit11=depth_bounds_en, bit12=late_z
     float min_db;
     float max_db;
-    uint clip_cull_slot;
+    uint meta_idx; // fixed cap_tiles offset in tile_counts[] (prevents cross-resolution meta/tile collision!)
 } pc;
 
 // Shared state for 1-workgroup zero-atomic cooperative small-triangle binning (bit 16)
@@ -147,7 +147,7 @@ bool tri_overlaps_tile(vec4 e0, vec4 e1, vec4 e2, uint tx, uint ty) {
 }
 
 void mark_tile_active(uint tile_id) {
-    uint flag_idx = pc.tiles_x * pc.tiles_y + 8u + tile_id;
+    uint flag_idx = pc.meta_idx + 8u + tile_id;
     if (tile_counts[flag_idx] == 0u) {
         if (atomicExchange(tile_counts[flag_idx], 1u) == 0u) {
             uint slot = atomicAdd(disp_cmds[8u], 1u);
@@ -165,7 +165,7 @@ void emit_interp_vert(uint dst_idx, uint ia, uint ib, float t) {
     }
 }
 
-void process_tri(uint tid, uint i0, uint i1, uint i2, vec4 c0, vec4 c1, vec4 c2) {
+void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec4 c1, vec4 c2) {
     if (!(c0.w > 1e-6 && c1.w > 1e-6 && c2.w > 1e-6)) return;
     if (any(isnan(c0)) || any(isnan(c1)) || any(isnan(c2)) ||
         any(isinf(c0)) || any(isinf(c1)) || any(isinf(c2))) return;
@@ -231,6 +231,7 @@ void process_tri(uint tid, uint i0, uint i1, uint i2, vec4 c0, vec4 c1, vec4 c2)
     uint ty0 = uint(miny) >> 4u;
     uint tx1 = min(pc.tiles_x - 1u, uint(maxx) >> 4u);
     uint ty1 = min(pc.tiles_y - 1u, uint(maxy) >> 4u);
+    if (pc.tiles_x == 0u || pc.tiles_y == 0u || tx0 > tx1 || ty0 > ty1) return;
 
     bool late_z    = (pc.flags2 & 4096u) != 0u;
     bool dtest     = ((pc.flags & 8u) != 0u) && !late_z;
@@ -247,8 +248,12 @@ void process_tri(uint tid, uint i0, uint i1, uint i2, vec4 c0, vec4 c1, vec4 c2)
     ts.v1   = vec4(s1, z1, invw1);
     ts.v2   = vec4(s2, z2, invw2);
     ts.area = vec4(inv_area, float(minx), float(miny), float(maxx));
-    // Pack maxy[0..15] | draw_id[16..23] | is_front[31] (zero struct bloat!)
-    ts.idx  = uvec4(i0, i1, i2, (uint(maxy) & 0xFFFFu) | (((pc.flags >> 20u) & 0xFFu) << 16u) | (is_front ? 0x80000000u : 0u));
+    // Pack 27-bit prim_id across free upper 9 bits of i0/i1/i2 (all vertex indices < 2^23 = 8.39M!)
+    // and maxy[0..15] | draw_id[16..23] | is_front[31] into idx.w (zero struct bloat!)
+    ts.idx  = uvec4((i0 & 0x7FFFFFu) | ((prim_id & 0x1FFu) << 23u),
+                    (i1 & 0x7FFFFFu) | (((prim_id >> 9u) & 0x1FFu) << 23u),
+                    (i2 & 0x7FFFFFu) | (((prim_id >> 18u) & 0x1FFu) << 23u),
+                    (uint(maxy) & 0xFFFFu) | (((pc.flags >> 20u) & 0xFFu) << 16u) | (is_front ? 0x80000000u : 0u));
 
     // v0.7 Fused Quad FS Fast-Path (bit 17 = 131072u): writes TriSetup[0..7] directly for FS — ZERO Fine, ZERO VisBuf, ZERO Indirect!
     if ((pc.flags & 131072u) != 0u) {
@@ -474,7 +479,7 @@ void run_one_tri(uint tid, uint meta_idx, bool small_coop, uint eff_tpi, uint ef
     bool in2 = (c2.w > 1e-4) && (abs(c2.x) <= GB * c2.w) && (abs(c2.y) <= GB * c2.w) && (no_depth_clip || (c2.z >= 0.0 && c2.z <= c2.w));
 
     if (in0 && in1 && in2 && all_clip_in) {
-        process_tri(gtid, i0, i1, i2, c0, c1, c2);
+        process_tri(gtid, tri_local, i0, i1, i2, c0, c1, c2);
         return;
     }
 
@@ -545,15 +550,15 @@ void run_one_tri(uint tid, uint meta_idx, bool small_coop, uint eff_tpi, uint ef
         n_poly = n_out;
     }
 
-    if (n_poly >= 3u) process_tri(gtid, poly_id[0], poly_id[1], poly_id[2], poly_pos[0], poly_pos[1], poly_pos[2]);
+    if (n_poly >= 3u) process_tri(gtid, tri_local, poly_id[0], poly_id[1], poly_id[2], poly_pos[0], poly_pos[1], poly_pos[2]);
     for (uint k = 3u; k < n_poly; ++k) {
         uint tslot = small_coop ? atomicAdd(s_clip_t, 1u) : atomicAdd(tile_counts[meta_idx + 1u], 1u);
-        if (tslot < 390000u) process_tri(pc.extra_tri_base + tslot, poly_id[0], poly_id[k - 1u], poly_id[k], poly_pos[0], poly_pos[k - 1u], poly_pos[k]);
+        if (tslot < 390000u) process_tri(pc.extra_tri_base + tslot, tri_local, poly_id[0], poly_id[k - 1u], poly_id[k], poly_pos[0], poly_pos[k - 1u], poly_pos[k]);
     }
 }
 
 void main() {
-    uint meta_idx = pc.tiles_x * pc.tiles_y;
+    uint meta_idx = pc.meta_idx;
     bool fused_quad = (pc.flags & 131072u) != 0u;
     bool small_coop = (pc.flags & 65536u) != 0u;
     if (small_coop || fused_quad) {
@@ -624,12 +629,13 @@ void main() {
         barrier();
         uint nbig = min(s_big_cnt, 64u);
         if (nbig > 0u) {
-            bool use_hiz   = (pc.flags & 8192u) != 0u;
+            bool use_hiz   = ((pc.flags & 8192u) != 0u) && ((pc.flags2 & 4096u) == 0u);
             uint dop       = (pc.flags >> 4u) & 7u;
             bool direct_2d = (pc.flags & 32768u) != 0u;
             for (uint b = 0u; b < nbig; ++b) {
                 uint btid = s_big_tid[b];
                 uvec4 bb  = s_big_bb[b];
+                if (bb.x > bb.z || bb.y > bb.w || bb.z >= pc.tiles_x || bb.w >= pc.tiles_y) continue;
                 vec2 bz   = s_big_z[b];
                 TriSetup bts = tris[btid];
                 vec4 be0 = make_edge(bts.v1.xy, bts.v2.xy);

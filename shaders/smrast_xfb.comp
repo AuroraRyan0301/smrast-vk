@@ -1,0 +1,89 @@
+#version 460
+// smrast_xfb.comp — Pure-Compute VK_EXT_transform_feedback (Stream Output) Capture Shader
+// Reads emitted vertices from clip_vert_buf / gs_vert_buf, scatters Xfb-decorated attributes
+// into up to 4 bound transform-feedback buffers, advances byte offsets, and updates XFB queries!
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InVertBuf  { vec4 in_verts[]; };
+layout(std430, set = 0, binding = 1) buffer XfbOut0             { uint xfb0[]; };
+layout(std430, set = 0, binding = 2) buffer XfbOut1             { uint xfb1[]; };
+layout(std430, set = 0, binding = 3) buffer XfbOut2             { uint xfb2[]; };
+layout(std430, set = 0, binding = 4) buffer XfbOut3             { uint xfb3[]; };
+layout(std430, set = 0, binding = 5) readonly buffer XfbMetaBuf {
+    uint vert_count;      // 0xFFFFFFFFu = read from tile_counts[meta_idx + 4]
+    uint vert_stride_v4;
+    uint attr_cnt;
+    uint verts_per_prim;
+    uint dst_byte_offs[4];
+    uint dst_max_bytes[4];
+    uint strides[4];
+    uint meta_idx;
+    uint query_idx;       // 0xFFFFFFFFu = no active XFB stream query
+    uint pad0, pad1;
+    uvec4 attrs[32];      // x=src_vec4, y=src_comp, z=dst_buf|(n_comps<<8), w=dst_attr_byte_off
+} xm;
+layout(std430, set = 0, binding = 6) buffer XfbStateBuf         { uint xfb_cur_bytes[]; }; // [0..3]
+layout(std430, set = 0, binding = 7) readonly buffer TileCntBuf { uint tile_counts[]; };
+layout(std430, set = 0, binding = 8) buffer XfbQueryBuf         { uint xfb_q[]; }; // [q*2+0]=written, [q*2+1]=needed
+
+layout(push_constant) uniform XfbPC {
+    uint phase; // 0 = parallel vertex scatter, 1 = single-thread counter & query update
+} pc;
+
+void store_xfb_word(uint b, uint word_idx, uint val) {
+    if      (b == 0u) xfb0[word_idx] = val;
+    else if (b == 1u) xfb1[word_idx] = val;
+    else if (b == 2u) xfb2[word_idx] = val;
+    else if (b == 3u) xfb3[word_idx] = val;
+}
+
+void main() {
+    uint nverts = (xm.vert_count == 0xFFFFFFFFu) ? tile_counts[xm.meta_idx + 4u] : xm.vert_count;
+    uint vpp = max(xm.verts_per_prim, 1u);
+    uint nprims = nverts / vpp;
+    uint full_verts = nprims * vpp;
+
+    // Determine how many complete primitives fit across all active XFB buffers
+    uint fit_prims = nprims;
+    for (uint b = 0u; b < 4u; ++b) {
+        if (xm.strides[b] > 0u) {
+            uint cur = xfb_cur_bytes[b];
+            uint rem = (xm.dst_max_bytes[b] > cur) ? (xm.dst_max_bytes[b] - cur) : 0u;
+            uint pbytes = xm.strides[b] * vpp;
+            fit_prims = min(fit_prims, rem / max(pbytes, 1u));
+        }
+    }
+    uint fit_verts = fit_prims * vpp;
+
+    if (pc.phase == 1u) {
+        if (gl_GlobalInvocationID.x == 0u) {
+            for (uint b = 0u; b < 4u; ++b) {
+                if (xm.strides[b] > 0u) xfb_cur_bytes[b] += fit_verts * xm.strides[b];
+            }
+            if (xm.query_idx != 0xFFFFFFFFu) {
+                xfb_q[xm.query_idx * 2u + 0u] += fit_prims;
+                xfb_q[xm.query_idx * 2u + 1u] += nprims;
+            }
+        }
+        return;
+    }
+
+    uint v = gl_GlobalInvocationID.x;
+    if (v >= fit_verts) return;
+    uint src_base = v * xm.vert_stride_v4;
+    for (uint a = 0u; a < xm.attr_cnt && a < 32u; ++a) {
+        uvec4 at = xm.attrs[a];
+        uint b = at.z & 3u;
+        uint nc = (at.z >> 8u) & 7u;
+        uint stride = xm.strides[b];
+        if (stride == 0u || nc == 0u) continue;
+        vec4 sv = in_verts[src_base + at.x];
+        uint dst_byte = xm.dst_byte_offs[b] + xfb_cur_bytes[b] + v * stride + at.w;
+        uint widx = dst_byte >> 2u;
+        for (uint c = 0u; c < nc; ++c) {
+            uint comp = at.y + c;
+            float f = (comp == 0u) ? sv.x : ((comp == 1u) ? sv.y : ((comp == 2u) ? sv.z : sv.w));
+            store_xfb_word(b, widx + c, floatBitsToUint(f));
+        }
+    }
+}
