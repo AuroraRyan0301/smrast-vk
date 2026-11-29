@@ -2814,7 +2814,7 @@ bool sm_hopper_init(SmDevice* dev) {
     if (H.ready && (getenv("SMRAST_PROF") || getenv("SMRAST_DEBUG_CAPS") || getenv("SMRAST_HOPPER_DEBUG"))) {
         fprintf(stderr,
                 "[SmRast-Hopper] ACTIVE: sm_%u%u (%u SMs, %u KB SMEM, %u MB L2, Cluster=%d/%d, AsyncQ=%zu) | "
-                "PTX 8.2 JIT %.1f ms | TMA=%d HiZ=%d Dep=%d Fine=%d Uber(%u CTAs)=%d MegaUber=%d FusedIP=%d SubPaint=%d\n",
+                "PTX 8.2 JIT %.1f ms | TMA=%d HiZ=%d Dep=%d Fine=%d Uber(%u CTAs)=%d MegaUber=%d FusedIP=%d SubPaint=%d FineSP=%d\n",
                 H.cc_major, H.cc_minor, H.sm_count, H.max_smem_optin / 1024u, H.l2_cache_bytes / (1024u * 1024u),
                 (int)H.has_cluster_launch, (int)ok_cluster, H.async_queues.size(), ms,
                 (int)(H.fn_tma_clear_u32 != VK_NULL_HANDLE),
@@ -2825,7 +2825,8 @@ bool sm_hopper_init(SmDevice* dev) {
                 (int)(H.fn_uber_bin_fine != VK_NULL_HANDLE),
                 (int)ok_mega,
                 (int)(H.fn_fused_ip != VK_NULL_HANDLE),
-                (int)(H.fn_painter_sub != VK_NULL_HANDLE));
+                (int)(H.fn_painter_sub != VK_NULL_HANDLE),
+                (int)(H.fn_dpx_fine_sp != VK_NULL_HANDLE));
     }
     return H.ready;
 }
@@ -2834,7 +2835,7 @@ void sm_hopper_print_stats(const SmHopperBackend& H) {
     if (!H.ready) return;
     fprintf(stderr,
             "[SmRast-Hopper-STATS] tma_clear=%llu tma_copy=%llu hiz_redux=%llu dep_only=%llu "
-            "dpx_fine=%llu uber_bin_fine=%llu uber_mega=%llu cluster_dsmem=%llu fused_ip=%llu sub_paint=%llu\n",
+            "dpx_fine=%llu uber_bin_fine=%llu uber_mega=%llu cluster_dsmem=%llu fused_ip=%llu sub_paint=%llu fine_sp=%llu\n",
             (unsigned long long)H.stats.tma_clears.load(),
             (unsigned long long)H.stats.tma_copies.load(),
             (unsigned long long)H.stats.hiz_redux.load(),
@@ -2844,7 +2845,8 @@ void sm_hopper_print_stats(const SmHopperBackend& H) {
             (unsigned long long)H.stats.uber_mega_bin_fine.load(),
             (unsigned long long)H.stats.cluster_dsmem.load(),
             (unsigned long long)H.stats.fused_indprep_idxscan.load(),
-            (unsigned long long)H.stats.painter_subtile_fine.load());
+            (unsigned long long)H.stats.painter_subtile_fine.load(),
+            (unsigned long long)H.stats.dpx_fine_sp.load());
 }
 
 void sm_hopper_destroy(SmDevice* dev) {

@@ -26,6 +26,7 @@ struct SmHopperStats {
     std::atomic<uint64_t> cluster_dsmem{0};
     std::atomic<uint64_t> fused_indprep_idxscan{0};
     std::atomic<uint64_t> painter_subtile_fine{0};
+    std::atomic<uint64_t> dpx_fine_sp{0};
 };
 
 struct SmHopperBackend {
@@ -72,6 +73,8 @@ struct SmHopperBackend {
     VkCuFunctionNVX fn_fused_ip      = VK_NULL_HANDLE;      // v1.7 Fused Reset + Parallel BDA IndPrep + 1-Warp-Per-Draw redux.sync IdxScan
     VkCuModuleNVX   mod_painter_sub  = VK_NULL_HANDLE;
     VkCuFunctionNVX fn_painter_sub   = VK_NULL_HANDLE;      // v1.7 4-Way 8x8 Sub-Tile Reverse Painter-Only Fine (64 CTAs on 64x64!)
+    VkCuModuleNVX   mod_dpx_fine_sp  = VK_NULL_HANDLE;
+    VkCuFunctionNVX fn_dpx_fine_sp   = VK_NULL_HANDLE;      // v1.7 Dedicated sm_90a Single-Pass Top-K Discard Fine (BATCH=128, 8x4 s_sub, Nanite PL)
 
     // Dedicated GPU-resident sync buffer for sense-reversing Grid Barrier & work-stealing cursors (4 KB, BDA)
     // Layout (uint32_t): [0]=arrive_cnt, [1]=gen, [2]=bin_cursor, [3]=fine_cursor, [4..15]=scratch
@@ -259,6 +262,23 @@ bool sm_hopper_try_painter_subtile_fine(SmCommandBuffer* scb,
                                         uint32_t flags2,
                                         float min_db, float max_db,
                                         uint32_t meta_idx);
+bool sm_hopper_try_fine_sp(SmCommandBuffer* scb,
+                           uint64_t tris_bda,
+                           uint64_t tile_counts_bda,
+                           uint64_t tile_bins_bda,
+                           uint64_t vis_bda,
+                           uint64_t depth_bda,
+                           uint64_t active_tiles_bda,
+                           uint64_t tile_hiz_bda,
+                           uint64_t disp_cmds_bda,
+                           uint32_t W, uint32_t H_px,
+                           uint32_t tx, uint32_t ty,
+                           uint32_t max_tris_per_tile,
+                           uint32_t flags,
+                           uint32_t flags2,
+                           float min_db, float max_db,
+                           uint32_t meta_idx,
+                           uint32_t launch_wgs);
 
 // Real VK_KHR_external_memory_fd + VK_KHR_external_semaphore_fd 4-SM Cluster + TMA + Cross-SM DSMEM Engine
 bool sm_hopper_cluster_init(SmDevice* dev);

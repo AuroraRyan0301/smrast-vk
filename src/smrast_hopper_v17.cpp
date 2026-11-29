@@ -1268,6 +1268,769 @@ EXIT:
 )PTX";
 
 // ============================================================================
+// PTX MODULE 3: hopper_dpx_fine_sp (sm_90a, PTX 8.2, 0 B .local)
+//   Dedicated Single-Pass Register Top-K (kDP=1..3) Discard/Foliage Fine Rasterizer:
+//     - BATCH=128 + 8x4 Warp-Coherent 2D Sub-Tile Bitmask s_sub[8][4] + 2-cycle brev+clz
+//     - Packed 32-bit s_mb[128] = {cx0:4, cx1:4, cy0:4, cy1:4, mat_id:8} (saves 2 KB SMEM!)
+//     - 1-cycle Hopper redux.sync.min/max.u32 Hi-Z + redux.sync.or.b32 Nanite (Flat & Per-Layer!)
+//     - Compact register footprint (top0/top1/top2 + 1-reg packed m_pack) -> up to 4 CTAs/SM (312 CTAs)!
+// ============================================================================
+static const char* kPtxDpxFineSp = R"PTX(
+.version 8.2
+.target sm_90a
+.address_size 64
+
+.visible .entry hopper_dpx_fine_sp(
+    .param .u64 p_tris,
+    .param .u64 p_tile_counts,
+    .param .u64 p_tile_bins,
+    .param .u64 p_vis,
+    .param .u64 p_depth,
+    .param .u64 p_active_tiles,
+    .param .u64 p_tile_hiz,
+    .param .u64 p_disp_cmds,
+    .param .u32 p_width,
+    .param .u32 p_height,
+    .param .u32 p_tiles_x,
+    .param .u32 p_max_tris,
+    .param .u32 p_flags,
+    .param .u32 p_tiles_y,
+    .param .f32 p_min_db,
+    .param .f32 p_max_db,
+    .param .u32 p_flags2,
+    .param .u32 p_meta_idx
+)
+{
+    .shared .align 16 .b8 s_e0[2048];     // 128 * 16B
+    .shared .align 16 .b8 s_e1[2048];     // 128 * 16B
+    .shared .align 16 .b8 s_e2[2048];     // 128 * 16B
+    .shared .align 16 .b8 s_zinv[2048];   // 128 * 16B
+    .shared .align 4  .u32 s_tid_tl[128]; // 512B
+    .shared .align 4  .u32 s_mb[128];     // 512B: cx0|(cx1<<4)|(cy0<<8)|(cy1<<12)|(mat_id<<16)
+    .shared .align 4  .u32 s_sub[32];     // 128B: 8 sub-tiles x 4 uint32 words
+    .shared .align 4  .u32 s_valid_cnt;
+    .shared .align 4  .u32 s_work_idx;
+    .shared .align 4  .u32 s_tile_zmin;
+    .shared .align 4  .u32 s_tile_zmax;
+    .shared .align 4  .u32 s_wzmin[8];
+    .shared .align 4  .u32 s_wzmax[8];
+    .shared .align 4  .u32 s_mlo[4];
+    .shared .align 4  .u32 s_mhi[4];
+
+    .reg .u64 %rd<22>;
+    .reg .u32 %r<88>;
+    .reg .f32 %f<48>;
+    .reg .pred %p<28>;
+
+    ld.param.u64 %rd1, [p_tris];
+    ld.param.u64 %rd2, [p_tile_counts];
+    ld.param.u64 %rd3, [p_tile_bins];
+    ld.param.u64 %rd4, [p_vis];
+    ld.param.u64 %rd5, [p_depth];
+    ld.param.u64 %rd6, [p_active_tiles];
+    ld.param.u64 %rd7, [p_tile_hiz];
+    ld.param.u64 %rd8, [p_disp_cmds];
+
+    ld.param.u32 %r1, [p_width];
+    ld.param.u32 %r2, [p_height];
+    ld.param.u32 %r3, [p_tiles_x];
+    ld.param.u32 %r4, [p_max_tris];
+    ld.param.u32 %r5, [p_flags];
+    ld.param.u32 %r6, [p_tiles_y];
+    ld.param.f32 %f1, [p_min_db];
+    ld.param.f32 %f2, [p_max_db];
+    ld.param.u32 %r7, [p_flags2];
+    ld.param.u32 %r8, [p_meta_idx];
+
+    // 8x4 Warp-Coherent 2D Sub-Tile Thread Mapping (sub = lid >> 5 = Warp ID 0..7!)
+    mov.u32 %r9, %tid.x;          // lid (0..255)
+    shr.u32 %r10, %r9, 5;         // sub (0..7)
+    and.b32 %r11, %r9, 31;        // lane (0..31)
+    and.b32 %r12, %r11, 7;
+    and.b32 %r31, %r10, 1; shl.b32 %r31, %r31, 3; or.b32 %r12, %r12, %r31; // lx (0..15)
+    shr.u32 %r13, %r11, 3;
+    shr.u32 %r31, %r10, 1; shl.b32 %r31, %r31, 2; or.b32 %r13, %r13, %r31; // ly (0..15)
+
+    mul.lo.u32 %r14, %r3, %r6;    // num_tiles = tx * ty
+    mul.lo.u32 %r15, %r1, %r2;    // layer_stride = W * H
+    shr.u32 %r16, %r5, 4; and.b32 %r16, %r16, 7;  // dop (1,2,3,4,6)
+    shr.u32 %r17, %r7, 13; and.b32 %r17, %r17, 7; // sp_k (1..3)
+
+    // Uniform CTA predicates (%p10..%p19)
+    and.b32 %r31, %r5, 32768;  setp.ne.u32 %p10, %r31, 0; // direct_2d
+    and.b32 %r31, %r7, 4;      setp.ne.u32 %p11, %r31, 0; // persistent_ws
+    and.b32 %r31, %r5, 262144; setp.ne.u32 %p12, %r31, 0; // db_en
+    and.b32 %r31, %r5, 8192;   setp.ne.u32 %p13, %r31, 0; // use_prebin_hiz
+    and.b32 %r31, %r7, 65536;  setp.ne.u32 %p14, %r31, 0; // nanite_cls
+    and.b32 %r31, %r7, 131072; setp.ne.u32 %p15, %r31, 0;
+    and.pred %p15, %p15, %p14;                            // per_layer_nanite
+    setp.eq.u32 %p16, %r16, 1; setp.eq.u32 %p1, %r16, 3; or.pred %p16, %p16, %p1; // hiz_less
+    setp.eq.u32 %p17, %r16, 4; setp.eq.u32 %p1, %r16, 6; or.pred %p17, %p17, %p1; // hiz_greater
+    setp.eq.u32 %p18, %r16, 2;                                                     // hiz_equal
+    setp.eq.u32 %p19, %r16, 1; setp.eq.u32 %p1, %r16, 4; or.pred %p19, %p19, %p1; // strict_op (LT or GT)
+
+    @!%p11 bra NON_PERS_TILE;
+    // Persistent Work-Stealing setup
+    shr.u32 %r31, %r7, 3; and.b32 %r31, %r31, 31; add.u32 %r31, %r31, 4224;
+    mul.wide.u32 %rd9, %r31, 4; add.u64 %rd9, %rd8, %rd9; // cursor_ptr
+    @%p10 mov.u32 %r18, %r14;
+    @!%p10 ld.global.u32 %r18, [%rd8+32]; // disp_cmds[8]
+    min.u32 %r18, %r18, %r14;             // n_active
+    setp.eq.u32 %p1, %r18, 0;
+    @%p1 bra EXIT;
+
+WS_LOOP:
+    setp.ne.u32 %p1, %r9, 0;
+    @%p1 bra WS_WAIT;
+        atom.global.add.u32 %r31, [%rd9], 1;
+        st.shared.u32 [s_work_idx], %r31;
+WS_WAIT:
+    bar.sync 0;
+    ld.shared.u32 %r31, [s_work_idx];
+    setp.ge.u32 %p1, %r31, %r18;
+    @%p1 bra EXIT;
+    @%p10 mov.u32 %r19, %r31;
+    @!%p10 mul.wide.u32 %rd13, %r31, 4;
+    @!%p10 add.u64 %rd13, %rd6, %rd13;
+    @!%p10 ld.global.nc.u32 %r19, [%rd13]; // tile_id
+    setp.ge.u32 %p1, %r19, %r14;
+    @%p1 bra NEXT_TILE;
+    div.u32 %r21, %r19, %r3;      // tile_y
+    mul.lo.u32 %r20, %r21, %r3;
+    sub.u32 %r20, %r19, %r20;     // tile_x
+    bra RUN_TILE;
+
+NON_PERS_TILE:
+    @%p10 mov.u32 %r20, %ctaid.x;
+    @%p10 mov.u32 %r21, %ctaid.y;
+    @%p10 mad.lo.u32 %r19, %r21, %r3, %r20;
+    @!%p10 mov.u32 %r31, %ctaid.x;
+    @!%p10 mul.wide.u32 %rd13, %r31, 4;
+    @!%p10 add.u64 %rd13, %rd6, %rd13;
+    @!%p10 ld.global.nc.u32 %r19, [%rd13];
+    @!%p10 div.u32 %r21, %r19, %r3;
+    @!%p10 mul.lo.u32 %r20, %r21, %r3;
+    @!%p10 sub.u32 %r20, %r19, %r20;
+
+RUN_TILE:
+    mul.wide.u32 %rd13, %r19, 4;
+    add.u64 %rd13, %rd2, %rd13;   // &tile_counts[tile_id]
+    ld.global.u32 %r22, [%rd13];
+    min.u32 %r22, %r22, %r4;      // total
+    setp.ne.u32 %p1, %r22, 0;
+    @%p1 bra TILE_NONEMPTY;
+        @%p10 bra NEXT_TILE;
+        setp.ne.u32 %p1, %r9, 0;
+        @%p1 bra NEXT_TILE;
+        add.u32 %r31, %r8, 8; add.u32 %r31, %r31, %r19;
+        mul.wide.u32 %rd14, %r31, 4; add.u64 %rd14, %rd2, %rd14;
+        st.global.u32 [%rd14], 0;
+        bra NEXT_TILE;
+
+TILE_NONEMPTY:
+    shl.b32 %r23, %r20, 4;        // tx0_i = tile_x * 16
+    shl.b32 %r24, %r21, 4;        // ty0_i = tile_y * 16
+    add.u32 %r31, %r23, %r12;     // px
+    add.u32 %r32, %r24, %r13;     // py
+    setp.lt.u32 %p20, %r31, %r1;
+    setp.lt.u32 %p1,  %r32, %r2;
+    and.pred %p20, %p20, %p1;     // in_bounds
+    mad.lo.u32 %r25, %r32, %r1, %r31;
+    selp.u32 %r25, %r25, 0, %p20; // pidx
+
+    cvt.rn.f32.u32 %f6, %r31; add.f32 %f6, %f6, 0f3F000000; // fx = px + 0.5
+    cvt.rn.f32.u32 %f7, %r32; add.f32 %f7, %f7, 0f3F000000; // fy = py + 0.5
+
+    // Load ref_d & check depth bounds
+    selp.f32 %f3, 0f3F800000, 0f00000000, %p17; // default (greater ? 1.0 : 0.0)
+    @!%p20 bra AFTER_REF_LD;
+        mul.wide.u32 %rd14, %r25, 4; add.u64 %rd14, %rd5, %rd14;
+        ld.global.nc.f32 %f3, [%rd14];
+AFTER_REF_LD:
+    mov.b32 %r26, %f3; and.b32 %r26, %r26, 0x7FFFFFFF; // ref_u
+    mov.pred %p21, %p20;          // peel_active = in_bounds && db_ok
+    @!%p12 bra EFF_REF_D;
+    @!%p20 bra EFF_REF_D;
+        setp.ge.f32 %p1, %f3, %f1;
+        setp.le.f32 %p2, %f3, %f2;
+        and.pred %p21, %p1, %p2;
+
+EFF_REF_D:
+    // 16-ULP cross-pass invariance band for GEQUAL (6) and LEQUAL (3)
+    mov.f32 %f4, %f3;
+    setp.eq.u32 %p1, %r16, 6;
+    @!%p1 bra CHK_DOP3;
+        setp.gt.u32 %p2, %r26, 16;
+        sub.u32 %r31, %r26, 16;
+        selp.u32 %r31, %r31, 0, %p2;
+        mov.b32 %f4, %r31;
+        bra SET_BEST_D;
+CHK_DOP3:
+    setp.eq.u32 %p1, %r16, 3;
+    @!%p1 bra SET_BEST_D;
+        setp.lt.u32 %p2, %r26, 0x3F7FFFF0; // 0x3F800000 - 16
+        add.u32 %r31, %r26, 16;
+        selp.u32 %r31, %r31, 0x3F800000, %p2;
+        mov.b32 %f4, %r31;
+SET_BEST_D:
+    mov.f32 %f5, %f4;             // best_d = eff_ref_d
+
+    // Initial Tile Hi-Z Bounds (prebin tile_hiz[] OR 1-cycle Hopper redux.sync.min/max.u32!)
+    @!%p13 bra COMPUTE_HIZ_REDUX;
+        mul.wide.u32 %rd14, %r19, 8; add.u64 %rd14, %rd7, %rd14;
+        ld.global.nc.v2.f32 {%f8, %f9}, [%rd14]; // tile_zmin, tile_zmax
+        max.f32 %f10, %f8, 0f00000000; min.f32 %f10, %f10, 0f3F800000;
+        mov.b32 %r28, %f10; and.b32 %r28, %r28, 0x7FFFFFFF; // hmin_u
+        max.f32 %f10, %f9, 0f00000000; min.f32 %f10, %f10, 0f3F800000;
+        mov.b32 %r29, %f10; and.b32 %r29, %r29, 0x7FFFFFFF; // hmax_u
+        bra HIZ_READY;
+
+COMPUTE_HIZ_REDUX:
+    max.f32 %f10, %f3, 0f00000000; min.f32 %f10, %f10, 0f3F800000;
+    mov.b32 %r31, %f10; and.b32 %r31, %r31, 0x7FFFFFFF;
+    selp.u32 %r32, %r31, 0x3F800000, %p20;
+    selp.u32 %r33, %r31, 0,          %p20;
+    redux.sync.min.u32 %r34, %r32, 0xffffffff;
+    redux.sync.max.u32 %r35, %r33, 0xffffffff;
+    setp.ne.u32 %p1, %r11, 0;
+    @%p1 bra HIZ_BAR1;
+        shl.b32 %r36, %r10, 2;
+        mov.u32 %r37, s_wzmin; add.u32 %r37, %r37, %r36; st.shared.u32 [%r37], %r34;
+        mov.u32 %r37, s_wzmax; add.u32 %r37, %r37, %r36; st.shared.u32 [%r37], %r35;
+HIZ_BAR1:
+    bar.sync 0;
+    setp.ne.u32 %p1, %r9, 0;
+    @%p1 bra HIZ_BAR2;
+        ld.shared.u32 %r34, [s_wzmin+0];  ld.shared.u32 %r35, [s_wzmax+0];
+        ld.shared.u32 %r36, [s_wzmin+4];  min.u32 %r34, %r34, %r36; ld.shared.u32 %r37, [s_wzmax+4];  max.u32 %r35, %r35, %r37;
+        ld.shared.u32 %r36, [s_wzmin+8];  min.u32 %r34, %r34, %r36; ld.shared.u32 %r37, [s_wzmax+8];  max.u32 %r35, %r35, %r37;
+        ld.shared.u32 %r36, [s_wzmin+12]; min.u32 %r34, %r34, %r36; ld.shared.u32 %r37, [s_wzmax+12]; max.u32 %r35, %r35, %r37;
+        ld.shared.u32 %r36, [s_wzmin+16]; min.u32 %r34, %r34, %r36; ld.shared.u32 %r37, [s_wzmax+16]; max.u32 %r35, %r35, %r37;
+        ld.shared.u32 %r36, [s_wzmin+20]; min.u32 %r34, %r34, %r36; ld.shared.u32 %r37, [s_wzmax+20]; max.u32 %r35, %r35, %r37;
+        ld.shared.u32 %r36, [s_wzmin+24]; min.u32 %r34, %r34, %r36; ld.shared.u32 %r37, [s_wzmax+24]; max.u32 %r35, %r35, %r37;
+        ld.shared.u32 %r36, [s_wzmin+28]; min.u32 %r34, %r34, %r36; ld.shared.u32 %r37, [s_wzmax+28]; max.u32 %r35, %r35, %r37;
+        st.shared.u32 [s_tile_zmin], %r34;
+        st.shared.u32 [s_tile_zmax], %r35;
+HIZ_BAR2:
+    bar.sync 0;
+    ld.shared.u32 %r28, [s_tile_zmin]; // hmin_u
+    ld.shared.u32 %r29, [s_tile_zmax]; // hmax_u
+    mov.b32 %f8, %r28;                 // tile_zmin
+    mov.b32 %f9, %r29;                 // tile_zmax
+
+HIZ_READY:
+    mov.u64 %rd10, 0xFFFFFFFFFFFFFFFF; // top0
+    mov.u64 %rd11, 0xFFFFFFFFFFFFFFFF; // top1
+    mov.u64 %rd12, 0xFFFFFFFFFFFFFFFF; // top2
+    mov.u32 %r30,  0x00FFFFFF;         // packed m_pack = m0 | (m1<<8) | (m2<<16)
+
+    mul.lo.u32 %r38, %r19, %r4;        // bin_base = tile_id * max_tris
+    add.u32 %r27, %r22, 127; shr.u32 %r27, %r27, 7; // n_batches = (total + 127) >> 7
+    mov.u32 %r39, 0;                   // bi = 0
+
+BATCH_LOOP:
+    setp.ge.u32 %p1, %r39, %r27;
+    @%p1 bra OUTPUT_PHASE;
+    shl.b32 %r40, %r39, 7;             // base = bi * 128
+    sub.u32 %r41, %r22, %r40;
+    min.u32 %r41, %r41, 128;           // count = min(128, total - base)
+
+    setp.eq.u32 %p1, %r9, 0;
+    @%p1 st.shared.u32 [s_valid_cnt], 0;
+    setp.lt.u32 %p1, %r9, 32;
+    @!%p1 bra CLR_SUB_BAR;
+        shl.b32 %r42, %r9, 2;
+        mov.u32 %r43, s_sub; add.u32 %r43, %r43, %r42; st.shared.u32 [%r43], 0;
+CLR_SUB_BAR:
+    bar.sync 0;
+
+    setp.ge.u32 %p1, %r9, %r41;
+    @%p1 bra LOAD_BAR;
+
+    add.u32 %r42, %r38, %r40; add.u32 %r42, %r42, %r9;
+    mul.wide.u32 %rd14, %r42, 4; add.u64 %rd14, %rd3, %rd14;
+    ld.global.nc.u32 %r44, [%rd14];    // tid
+
+    mul.wide.u32 %rd15, %r44, 80; add.u64 %rd15, %rd1, %rd15;
+    ld.global.nc.v4.f32 {%f11, %f12, %f13, %f14}, [%rd15+0];  // s0.x, s0.y, z0, invw0
+    ld.global.nc.v4.f32 {%f15, %f16, %f17, %f18}, [%rd15+16]; // s1.x, s1.y, z1, invw1
+    ld.global.nc.v4.f32 {%f19, %f20, %f21, %f22}, [%rd15+32]; // s2.x, s2.y, z2, invw2
+
+    // Hi-Z Pre-Cull (exact match to smrast_fine.comp lines 510-536, tightened==false for sp_discard)
+    @!%p16 bra HIZ_CHK_GT;
+        min.f32 %f23, %f13, %f17; min.f32 %f23, %f23, %f21;
+        max.f32 %f23, %f23, 0f00000000; min.f32 %f23, %f23, 0f3F800000; // tri_min_z
+        @%p19 setp.ge.f32 %p1, %f23, %f9;
+        @%p19 bra HIZ_DO_CULL;
+        mov.b32 %r45, %f23; and.b32 %r45, %r45, 0x7FFFFFFF;
+        add.u32 %r46, %r29, 16;
+        setp.gt.u32 %p1, %r45, %r46;
+        bra HIZ_DO_CULL;
+
+HIZ_CHK_GT:
+    @!%p17 bra HIZ_CHK_EQ;
+        max.f32 %f23, %f13, %f17; max.f32 %f23, %f23, %f21;
+        max.f32 %f23, %f23, 0f00000000; min.f32 %f23, %f23, 0f3F800000; // tri_max_z
+        @%p19 setp.le.f32 %p1, %f23, %f8;
+        @%p19 bra HIZ_DO_CULL;
+        mov.b32 %r45, %f23; and.b32 %r45, %r45, 0x7FFFFFFF;
+        add.u32 %r45, %r45, 16;
+        setp.lt.u32 %p1, %r45, %r28;
+        bra HIZ_DO_CULL;
+
+HIZ_CHK_EQ:
+    min.f32 %f23, %f13, %f17; min.f32 %f23, %f23, %f21;
+    max.f32 %f23, %f23, 0f00000000; min.f32 %f23, %f23, 0f3F800000;
+    max.f32 %f24, %f13, %f17; max.f32 %f24, %f24, %f21;
+    max.f32 %f24, %f24, 0f00000000; min.f32 %f24, %f24, 0f3F800000;
+    mov.b32 %r45, %f23; and.b32 %r45, %r45, 0x7FFFFFFF; // tmin_u
+    mov.b32 %r46, %f24; and.b32 %r46, %r46, 0x7FFFFFFF; // tmax_u
+    add.u32 %r46, %r46, 16; setp.lt.u32 %p1, %r46, %r28;
+    add.u32 %r47, %r29, 16; setp.gt.u32 %p2, %r45, %r47;
+    or.pred %p1, %p1, %p2;
+
+HIZ_DO_CULL:
+    @%p1 bra LOAD_BAR;
+
+    ld.global.nc.v4.f32 {%f25, %f26, %f27, %f28}, [%rd15+48]; // inv_area, minx, miny, maxx
+    ld.global.nc.u32    %r48,                     [%rd15+76]; // idx.w
+    and.b32 %r49, %r48, 0xFFFF;        // maxy_u
+
+    // Exact integer tile overlap test BEFORE allocating shared slot!
+    cvt.rzi.s32.f32 %r50, %f26; sub.s32 %r50, %r50, %r23; // ix0
+    cvt.rzi.s32.f32 %r51, %f28; sub.s32 %r51, %r51, %r23; // ix1
+    cvt.rzi.s32.f32 %r52, %f27; sub.s32 %r52, %r52, %r24; // iy0
+    sub.s32 %r53, %r49, %r24;                              // iy1
+    setp.le.s32 %p1, %r50, 15; setp.ge.s32 %p2, %r51, 0; and.pred %p1, %p1, %p2;
+    setp.le.s32 %p2, %r52, 15; and.pred %p1, %p1, %p2;
+    setp.ge.s32 %p2, %r53, 0;  and.pred %p1, %p1, %p2;
+    @!%p1 bra LOAD_BAR;
+
+    // Clamp to [0..15] for packed 16-bit tile-relative bbox & 8x4 sub-tile bitmask
+    max.s32 %r50, %r50, 0;             // cx0 (0..15)
+    min.s32 %r51, %r51, 15;            // cx1 (0..15)
+    max.s32 %r52, %r52, 0;             // cy0 (0..15)
+    min.s32 %r53, %r53, 15;            // cy1 (0..15)
+
+    // Pre-resolve Nanite 6-bit mat_id if nanite_cls
+    mov.u32 %r54, 255;
+    @!%p14 bra PACK_MB;
+        shr.u32 %r55, %r48, 16; and.b32 %r55, %r55, 0xFFF; // did
+        shr.u32 %r56, %r55, 2; add.u32 %r56, %r56, 5632;
+        mul.wide.u32 %rd16, %r56, 4; add.u64 %rd16, %rd8, %rd16;
+        ld.global.nc.u32 %r57, [%rd16];
+        and.b32 %r58, %r55, 3; shl.b32 %r58, %r58, 3;
+        shr.u32 %r54, %r57, %r58; and.b32 %r54, %r54, 63;
+
+PACK_MB:
+    shl.b32 %r55, %r51, 4;  or.b32 %r55, %r55, %r50;
+    shl.b32 %r56, %r52, 8;  or.b32 %r55, %r55, %r56;
+    shl.b32 %r56, %r53, 12; or.b32 %r55, %r55, %r56;
+    shl.b32 %r56, %r54, 16; or.b32 %r55, %r55, %r56; // packed s_mb
+
+    // Canonical watertight edges & top-left flags
+    sub.f32 %f29, %f19, %f15; sub.f32 %f30, %f20, %f16; // d0 = s2 - s1
+    sub.f32 %f31, %f11, %f19; sub.f32 %f32, %f12, %f20; // d1 = s0 - s2
+    sub.f32 %f33, %f15, %f11; sub.f32 %f34, %f16, %f12; // d2 = s1 - s0
+
+    setp.lt.f32 %p1, %f30, 0f00000000; setp.eq.f32 %p2, %f30, 0f00000000; setp.gt.f32 %p3, %f29, 0f00000000; and.pred %p2, %p2, %p3; or.pred %p1, %p1, %p2;
+    selp.u32 %r56, 0x20000000, 0, %p1;
+    setp.lt.f32 %p1, %f32, 0f00000000; setp.eq.f32 %p2, %f32, 0f00000000; setp.gt.f32 %p3, %f31, 0f00000000; and.pred %p2, %p2, %p3; or.pred %p1, %p1, %p2;
+    selp.u32 %r57, 0x40000000, 0, %p1; or.b32 %r56, %r56, %r57;
+    setp.lt.f32 %p1, %f34, 0f00000000; setp.eq.f32 %p2, %f34, 0f00000000; setp.gt.f32 %p3, %f33, 0f00000000; and.pred %p2, %p2, %p3; or.pred %p1, %p1, %p2;
+    selp.u32 %r57, 0x80000000, 0, %p1; or.b32 %r56, %r56, %r57;
+    and.b32 %r57, %r44, 0x0FFFFFFF; or.b32 %r56, %r56, %r57; // tid_tl
+
+    atom.shared.add.u32 %r58, [s_valid_cnt], 1; // slot
+    shl.b32 %r59, %r58, 4;                      // slot * 16
+
+    // Canonical edge 0: make_edge(s1, s2)
+    setp.lt.f32 %p1, %f16, %f20; setp.eq.f32 %p2, %f16, %f20; setp.lt.f32 %p3, %f15, %f19; and.pred %p2, %p2, %p3; or.pred %p1, %p1, %p2;
+    sub.f32 %f35, %f15, %f19; neg.f32 %f35, %f35; sub.f32 %f36, %f16, %f20; neg.f32 %f36, %f36;
+    selp.f32 %f37, %f15, %f19, %p1; selp.f32 %f38, %f16, %f20, %p1;
+    selp.f32 %f39, %f29, %f35, %p1; selp.f32 %f40, %f30, %f36, %p1;
+    mov.u32 %r60, s_e0; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f37, %f38, %f39, %f40};
+
+    // Canonical edge 1: make_edge(s2, s0)
+    setp.lt.f32 %p1, %f20, %f12; setp.eq.f32 %p2, %f20, %f12; setp.lt.f32 %p3, %f19, %f11; and.pred %p2, %p2, %p3; or.pred %p1, %p1, %p2;
+    sub.f32 %f35, %f19, %f11; neg.f32 %f35, %f35; sub.f32 %f36, %f20, %f12; neg.f32 %f36, %f36;
+    selp.f32 %f37, %f19, %f11, %p1; selp.f32 %f38, %f20, %f12, %p1;
+    selp.f32 %f39, %f31, %f35, %p1; selp.f32 %f40, %f32, %f36, %p1;
+    mov.u32 %r60, s_e1; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f37, %f38, %f39, %f40};
+
+    // Canonical edge 2: make_edge(s0, s1)
+    setp.lt.f32 %p1, %f12, %f16; setp.eq.f32 %p2, %f12, %f16; setp.lt.f32 %p3, %f11, %f15; and.pred %p2, %p2, %p3; or.pred %p1, %p1, %p2;
+    sub.f32 %f35, %f11, %f15; neg.f32 %f35, %f35; sub.f32 %f36, %f12, %f16; neg.f32 %f36, %f36;
+    selp.f32 %f37, %f11, %f15, %p1; selp.f32 %f38, %f12, %f16, %p1;
+    selp.f32 %f39, %f33, %f35, %p1; selp.f32 %f40, %f34, %f36, %p1;
+    mov.u32 %r60, s_e2; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f37, %f38, %f39, %f40};
+
+    mov.u32 %r60, s_zinv; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f13, %f17, %f21, %f25};
+    shl.b32 %r59, %r58, 2;
+    mov.u32 %r60, s_tid_tl; add.u32 %r60, %r60, %r59; st.shared.u32 [%r60], %r56;
+    mov.u32 %r60, s_mb;     add.u32 %r60, %r60, %r59; st.shared.u32 [%r60], %r55;
+
+    // Populate 8x4 sub-tile bitmask s_sub[(ry<<1)|rx][slot>>5]
+    shr.u32 %r50, %r50, 3;        // rx0 (0..1)
+    shr.u32 %r51, %r51, 3;        // rx1 (0..1)
+    shr.u32 %r52, %r52, 2;        // ry0 (0..3)
+    shr.u32 %r53, %r53, 2;        // ry1 (0..3)
+    shr.u32 %r61, %r58, 5;        // w_idx (0..3)
+    and.b32 %r62, %r58, 31; mov.u32 %r63, 1; shl.b32 %r62, %r63, %r62; // bit
+    setp.eq.u32 %p22, %r50, 0;    // hit_rx0
+    setp.eq.u32 %p23, %r51, 1;    // hit_rx1
+    mov.u32 %r64, %r52;           // ry = ry0
+SUB_RY_LOOP:
+    setp.gt.u32 %p1, %r64, %r53;
+    @%p1 bra LOAD_BAR;
+    shl.b32 %r65, %r64, 3;        // (ry * 2) * 4
+    add.u32 %r65, %r65, %r61;
+    shl.b32 %r65, %r65, 2;
+    mov.u32 %r66, s_sub; add.u32 %r66, %r66, %r65;
+    @%p22 atom.shared.or.b32 %r67, [%r66+0],  %r62;
+    @%p23 atom.shared.or.b32 %r67, [%r66+16], %r62;
+    add.u32 %r64, %r64, 1;
+    bra SUB_RY_LOOP;
+
+LOAD_BAR:
+    bar.sync 0;
+    ld.shared.u32 %r68, [s_valid_cnt];
+    setp.eq.u32 %p1, %r68, 0;
+    @%p1 bra NEXT_BATCH_NOBAR;
+
+    @!%p21 bra AFTER_PIXELS;
+    // Sparse Warp-Uniform 8x4 Sub-Tile Bitmask Loop (ph = 0..3 -> 0..127)
+    shl.b32 %r69, %r10, 4;        // sub * 16 bytes
+    mov.u32 %r70, s_sub; add.u32 %r70, %r70, %r69;
+    mov.u32 %r71, 0;              // ph = 0
+PH_LOOP:
+    setp.ge.u32 %p1, %r71, 4;
+    @%p1 bra AFTER_PIXELS;
+    shl.b32 %r72, %r71, 2;
+    add.u32 %r73, %r70, %r72;
+    ld.shared.u32 %r74, [%r73];   // mask = s_sub[sub][ph]
+    shl.b32 %r75, %r71, 5;        // k_base = ph * 32
+
+TRI_LOOP:
+    setp.eq.u32 %p1, %r74, 0;
+    @%p1 bra NEXT_PH;
+    brev.b32 %r76, %r74;
+    clz.b32  %r77, %r76;
+    add.u32  %r77, %r77, %r75;    // k = k_base + findLSB(mask)
+    sub.u32  %r76, %r74, 1;
+    and.b32  %r74, %r74, %r76;    // mask &= (mask - 1)
+
+    // Ultra-fast 1-load packed integer AABB test!
+    shl.b32 %r78, %r77, 2;
+    mov.u32 %r79, s_mb; add.u32 %r79, %r79, %r78; ld.shared.u32 %r80, [%r79];
+    and.b32 %r81, %r80, 15;       setp.lt.u32 %p1, %r12, %r81;
+    bfe.u32 %r81, %r80, 4, 4;     setp.gt.u32 %p2, %r12, %r81; or.pred %p1, %p1, %p2;
+    bfe.u32 %r81, %r80, 8, 4;     setp.lt.u32 %p2, %r13, %r81; or.pred %p1, %p1, %p2;
+    bfe.u32 %r81, %r80, 12, 4;    setp.gt.u32 %p2, %r13, %r81; or.pred %p1, %p1, %p2;
+    @%p1 bra TRI_LOOP;
+
+    mov.u32 %r79, s_tid_tl; add.u32 %r79, %r79, %r78; ld.shared.u32 %r82, [%r79]; // tt
+    shl.b32 %r83, %r77, 4;        // k * 16
+
+    // Edge 0
+    mov.u32 %r79, s_e0; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
+    sub.f32 %f39, %f7, %f36; sub.f32 %f40, %f6, %f35;
+    mul.f32 %f41, %f37, %f39; neg.f32 %f42, %f38; fma.rn.f32 %f41, %f42, %f40, %f41;
+    and.b32 %r84, %r82, 0x20000000; setp.ne.u32 %p1, %r84, 0;
+    setp.lt.f32 %p2, %f41, 0f00000000; setp.le.f32 %p3, %f41, 0f00000000;
+    selp.u32 %r85, 1, 0, %p2; selp.u32 %r86, 1, 0, %p3; selp.u32 %r85, %r85, %r86, %p1;
+    setp.ne.u32 %p1, %r85, 0; @%p1 bra TRI_LOOP;
+
+    // Edge 1
+    mov.u32 %r79, s_e1; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
+    sub.f32 %f39, %f7, %f36; sub.f32 %f40, %f6, %f35;
+    mul.f32 %f43, %f37, %f39; neg.f32 %f42, %f38; fma.rn.f32 %f43, %f42, %f40, %f43;
+    and.b32 %r84, %r82, 0x40000000; setp.ne.u32 %p1, %r84, 0;
+    setp.lt.f32 %p2, %f43, 0f00000000; setp.le.f32 %p3, %f43, 0f00000000;
+    selp.u32 %r85, 1, 0, %p2; selp.u32 %r86, 1, 0, %p3; selp.u32 %r85, %r85, %r86, %p1;
+    setp.ne.u32 %p1, %r85, 0; @%p1 bra TRI_LOOP;
+
+    // Edge 2
+    mov.u32 %r79, s_e2; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
+    sub.f32 %f39, %f7, %f36; sub.f32 %f40, %f6, %f35;
+    mul.f32 %f44, %f37, %f39; neg.f32 %f42, %f38; fma.rn.f32 %f44, %f42, %f40, %f44;
+    and.b32 %r84, %r82, 0x80000000; setp.ne.u32 %p1, %r84, 0;
+    setp.lt.f32 %p2, %f44, 0f00000000; setp.le.f32 %p3, %f44, 0f00000000;
+    selp.u32 %r85, 1, 0, %p2; selp.u32 %r86, 1, 0, %p3; selp.u32 %r85, %r85, %r86, %p1;
+    setp.ne.u32 %p1, %r85, 0; @%p1 bra TRI_LOOP;
+
+    // Interpolate depth & NaN check
+    mov.u32 %r79, s_zinv; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
+    mul.f32 %f39, %f41, %f38;     // l0
+    mul.f32 %f40, %f43, %f38;     // l1
+    sub.f32 %f42, 0f3F800000, %f39; sub.f32 %f42, %f42, %f40; // l2
+    mul.f32 %f45, %f39, %f35;
+    fma.rn.f32 %f45, %f40, %f36, %f45;
+    fma.rn.f32 %f45, %f42, %f37, %f45;
+    max.f32 %f45, %f45, 0f00000000; min.f32 %f45, %f45, 0f3F800000;
+    setp.ge.f32 %p1, %f45, 0f00000000;
+    setp.le.f32 %p2, %f45, 0f3F800000;
+    and.pred %p1, %p1, %p2;
+    @!%p1 bra TRI_LOOP;
+
+    // Intra-tile Early-Z reject against tightest Top-K winning depth best_d!
+    @!%p16 bra DTEST_GT;
+        setp.gt.f32 %p1, %f45, %f5;
+        setp.ge.f32 %p2, %f45, %f3; and.pred %p2, %p2, %p19;
+        or.pred %p1, %p1, %p2;
+        @%p1 bra TRI_LOOP;
+        bra BUILD_CAND;
+
+DTEST_GT:
+    @!%p17 bra DTEST_EQ;
+        setp.lt.f32 %p1, %f45, %f5;
+        setp.le.f32 %p2, %f45, %f3; and.pred %p2, %p2, %p19;
+        or.pred %p1, %p1, %p2;
+        @%p1 bra TRI_LOOP;
+        bra BUILD_CAND;
+
+DTEST_EQ:
+    mov.b32 %r84, %f45; and.b32 %r84, %r84, 0x7FFFFFFF;
+    setp.ge.u32 %p1, %r84, %r26;
+    sub.u32 %r85, %r84, %r26;
+    sub.u32 %r86, %r26, %r84;
+    selp.u32 %r85, %r85, %r86, %p1;
+    setp.gt.u32 %p1, %r85, 16;
+    @%p1 bra TRI_LOOP;
+
+BUILD_CAND:
+    mov.b32 %r84, %f45; and.b32 %r84, %r84, 0x7FFFFFFF; // du
+    sub.u32 %r85, 0x3F800000, %r84;
+    selp.u32 %r84, %r85, %r84, %p17; // greater_wins ? (0x3F800000 - du) : du
+    and.b32 %r85, %r82, 0x0FFFFFFF;  // tid
+    mov.b64 %rd17, {%r85, %r84};     // cand = (d_u32 << 32) | tid
+    shr.u32 %r86, %r80, 16; and.b32 %r86, %r86, 255; // mk = mat_id (0..63 or 255)
+
+    // Register Top-K (k=1..3) insertion + best_d tightening!
+    setp.lt.u64 %p1, %rd17, %rd10;
+    @!%p1 bra CHK_TOP1;
+        mov.u64 %rd12, %rd11;
+        mov.u64 %rd11, %rd10;
+        mov.u64 %rd10, %rd17;
+        shl.b32 %r30, %r30, 8;
+        or.b32  %r30, %r30, %r86;
+        setp.eq.u32 %p2, %r17, 1;
+        @%p2 mov.f32 %f5, %f45;
+        @%p2 bra TRI_LOOP;
+        setp.eq.u32 %p2, %r17, 2;
+        selp.b64 %rd18, %rd11, %rd12, %p2; // top1 if k==2 else top2
+        setp.eq.u64 %p3, %rd18, 0xFFFFFFFFFFFFFFFF;
+        @%p3 bra TRI_LOOP;
+        mov.b64 {%r84, %r85}, %rd18;       // %r85 = raw_d
+        setp.le.u32 %p3, %r85, 0x3F800000;
+        @!%p3 bra TRI_LOOP;
+        sub.u32 %r84, 0x3F800000, %r85;
+        selp.u32 %r85, %r84, %r85, %p17;
+        mov.b32 %f5, %r85;
+        bra TRI_LOOP;
+
+CHK_TOP1:
+    setp.ge.u32 %p1, %r17, 2;
+    setp.lt.u64 %p2, %rd17, %rd11;
+    and.pred %p1, %p1, %p2;
+    @!%p1 bra CHK_TOP2;
+        mov.u64 %rd12, %rd11;
+        mov.u64 %rd11, %rd17;
+        and.b32 %r84, %r30, 0xFF;
+        and.b32 %r85, %r30, 0xFF00; shl.b32 %r85, %r85, 8;
+        shl.b32 %r87, %r86, 8;
+        or.b32  %r30, %r84, %r87; or.b32 %r30, %r30, %r85;
+        setp.eq.u32 %p2, %r17, 2;
+        @%p2 mov.f32 %f5, %f45;
+        @%p2 bra TRI_LOOP;
+        setp.eq.u64 %p3, %rd12, 0xFFFFFFFFFFFFFFFF;
+        @%p3 bra TRI_LOOP;
+        mov.b64 {%r84, %r85}, %rd12;
+        setp.le.u32 %p3, %r85, 0x3F800000;
+        @!%p3 bra TRI_LOOP;
+        sub.u32 %r84, 0x3F800000, %r85;
+        selp.u32 %r85, %r84, %r85, %p17;
+        mov.b32 %f5, %r85;
+        bra TRI_LOOP;
+
+CHK_TOP2:
+    setp.ge.u32 %p1, %r17, 3;
+    setp.lt.u64 %p2, %rd17, %rd12;
+    and.pred %p1, %p1, %p2;
+    @!%p1 bra TRI_LOOP;
+        mov.u64 %rd12, %rd17;
+        and.b32 %r84, %r30, 0xFFFF;
+        shl.b32 %r87, %r86, 16;
+        or.b32  %r30, %r84, %r87;
+        mov.f32 %f5, %f45;
+        bra TRI_LOOP;
+
+NEXT_PH:
+    add.u32 %r71, %r71, 1;
+    bra PH_LOOP;
+
+AFTER_PIXELS:
+    bar.sync 0;
+NEXT_BATCH_NOBAR:
+    add.u32 %r39, %r39, 1;
+    bra BATCH_LOOP;
+
+    // ------------------------------------------------------------------------
+    // OUTPUT PHASE: Self-clear tile_counts + sparse vis_px writes + Nanite classify
+    // ------------------------------------------------------------------------
+OUTPUT_PHASE:
+    setp.ne.u32 %p1, %r9, 0;
+    @%p1 bra WRITE_VIS;
+        st.global.u32 [%rd13], 0;     // tile_counts[tile_id] = 0
+        @%p10 bra WRITE_VIS;
+            add.u32 %r31, %r8, 8; add.u32 %r31, %r31, %r19;
+            mul.wide.u32 %rd14, %r31, 4; add.u64 %rd14, %rd2, %rd14;
+            st.global.u32 [%rd14], 0;
+
+WRITE_VIS:
+    @!%p20 bra NANITE_CLS;
+    setp.eq.u64 %p1, %rd10, 0xFFFFFFFFFFFFFFFF;
+    @%p1 bra NANITE_CLS;
+        mul.wide.u32 %rd14, %r25, 8; add.u64 %rd14, %rd4, %rd14;
+        st.global.u64 [%rd14], %rd10;
+        setp.lt.u32 %p1, %r17, 2;
+        setp.eq.u64 %p2, %rd11, 0xFFFFFFFFFFFFFFFF;
+        or.pred %p1, %p1, %p2;
+        @%p1 bra NANITE_CLS;
+            mul.wide.u32 %rd15, %r15, 8;
+            add.u64 %rd14, %rd14, %rd15;
+            st.global.u64 [%rd14], %rd11;
+            setp.lt.u32 %p1, %r17, 3;
+            setp.eq.u64 %p2, %rd12, 0xFFFFFFFFFFFFFFFF;
+            or.pred %p1, %p1, %p2;
+            @%p1 bra NANITE_CLS;
+                add.u64 %rd14, %rd14, %rd15;
+                st.global.u64 [%rd14], %rd12;
+
+NANITE_CLS:
+    @!%p14 bra NEXT_TILE;
+    setp.lt.u32 %p1, %r9, 4;
+    @!%p1 bra NAN_CLR_BAR;
+        shl.b32 %r31, %r9, 2;
+        mov.u32 %r32, s_mlo; add.u32 %r32, %r32, %r31; st.shared.u32 [%r32], 0;
+        mov.u32 %r32, s_mhi; add.u32 %r32, %r32, %r31; st.shared.u32 [%r32], 0;
+NAN_CLR_BAR:
+    bar.sync 0;
+
+    // Extract valid rm0, rm1, rm2 (0..63 or 255)
+    setp.ne.u64 %p1, %rd10, 0xFFFFFFFFFFFFFFFF; and.pred %p1, %p1, %p20;
+    and.b32 %r40, %r30, 255; selp.u32 %r40, %r40, 255, %p1;
+
+    setp.ge.u32 %p2, %r17, 2; setp.ne.u64 %p3, %rd11, 0xFFFFFFFFFFFFFFFF; and.pred %p2, %p2, %p3; and.pred %p2, %p2, %p20;
+    shr.u32 %r41, %r30, 8; and.b32 %r41, %r41, 255; selp.u32 %r41, %r41, 255, %p2;
+
+    setp.ge.u32 %p2, %r17, 3; setp.ne.u64 %p3, %rd12, 0xFFFFFFFFFFFFFFFF; and.pred %p2, %p2, %p3; and.pred %p2, %p2, %p20;
+    shr.u32 %r42, %r30, 16; and.b32 %r42, %r42, 255; selp.u32 %r42, %r42, 255, %p2;
+
+    @%p15 bra NAN_PER_LAYER;
+
+    // Flat Nanite classification (all layers OR'd into s_mlo[0]/s_mhi[0]) via 1-cycle redux.sync.or.b32!
+    mov.u32 %r43, 0; mov.u32 %r44, 0;
+    setp.lt.u32 %p1, %r40, 32; mov.u32 %r45, 1; shl.b32 %r46, %r45, %r40; @%p1 or.b32 %r43, %r43, %r46;
+    setp.ge.u32 %p1, %r40, 32; setp.lt.u32 %p2, %r40, 64; and.pred %p1, %p1, %p2; sub.u32 %r46, %r40, 32; shl.b32 %r46, %r45, %r46; @%p1 or.b32 %r44, %r44, %r46;
+    setp.lt.u32 %p1, %r41, 32; shl.b32 %r46, %r45, %r41; @%p1 or.b32 %r43, %r43, %r46;
+    setp.ge.u32 %p1, %r41, 32; setp.lt.u32 %p2, %r41, 64; and.pred %p1, %p1, %p2; sub.u32 %r46, %r41, 32; shl.b32 %r46, %r45, %r46; @%p1 or.b32 %r44, %r44, %r46;
+    setp.lt.u32 %p1, %r42, 32; shl.b32 %r46, %r45, %r42; @%p1 or.b32 %r43, %r43, %r46;
+    setp.ge.u32 %p1, %r42, 32; setp.lt.u32 %p2, %r42, 64; and.pred %p1, %p1, %p2; sub.u32 %r46, %r42, 32; shl.b32 %r46, %r45, %r46; @%p1 or.b32 %r44, %r44, %r46;
+
+    redux.sync.or.b32 %r43, %r43, 0xffffffff;
+    redux.sync.or.b32 %r44, %r44, 0xffffffff;
+    setp.ne.u32 %p1, %r11, 0;
+    @%p1 bra NAN_FLAT_BAR;
+        setp.ne.u32 %p2, %r43, 0; @%p2 atom.shared.or.b32 %r46, [s_mlo+0], %r43;
+        setp.ne.u32 %p2, %r44, 0; @%p2 atom.shared.or.b32 %r46, [s_mhi+0], %r44;
+NAN_FLAT_BAR:
+    bar.sync 0;
+    setp.ne.u32 %p1, %r9, 0;
+    @%p1 bra NEXT_TILE;
+    mov.u32 %r47, 5120;           // hbase
+    mov.u32 %r48, 1;              // abase
+    ld.shared.u32 %r49, [s_mlo+0];
+    ld.shared.u32 %r50, [s_mhi+0];
+    bra NAN_EMIT_LO;
+
+NAN_PER_LAYER:
+    // Per-Layer Nanite classification (up to 3 layers in parallel via 1-cycle redux.sync.or.b32!)
+    mov.u32 %r45, 1;
+    // Layer 0
+    setp.lt.u32 %p1, %r40, 32; shl.b32 %r46, %r45, %r40; selp.u32 %r43, %r46, 0, %p1;
+    setp.ge.u32 %p1, %r40, 32; setp.lt.u32 %p2, %r40, 64; and.pred %p1, %p1, %p2; sub.u32 %r46, %r40, 32; shl.b32 %r46, %r45, %r46; selp.u32 %r44, %r46, 0, %p1;
+    redux.sync.or.b32 %r43, %r43, 0xffffffff; redux.sync.or.b32 %r44, %r44, 0xffffffff;
+    setp.eq.u32 %p1, %r11, 0; setp.ne.u32 %p2, %r43, 0; and.pred %p2, %p1, %p2; @%p2 atom.shared.or.b32 %r46, [s_mlo+0], %r43;
+    setp.ne.u32 %p2, %r44, 0; and.pred %p2, %p1, %p2; @%p2 atom.shared.or.b32 %r46, [s_mhi+0], %r44;
+    // Layer 1
+    setp.lt.u32 %p3, %r17, 2; @%p3 bra NAN_PL_BAR;
+    setp.lt.u32 %p1, %r41, 32; shl.b32 %r46, %r45, %r41; selp.u32 %r43, %r46, 0, %p1;
+    setp.ge.u32 %p1, %r41, 32; setp.lt.u32 %p2, %r41, 64; and.pred %p1, %p1, %p2; sub.u32 %r46, %r41, 32; shl.b32 %r46, %r45, %r46; selp.u32 %r44, %r46, 0, %p1;
+    redux.sync.or.b32 %r43, %r43, 0xffffffff; redux.sync.or.b32 %r44, %r44, 0xffffffff;
+    setp.eq.u32 %p1, %r11, 0; setp.ne.u32 %p2, %r43, 0; and.pred %p2, %p1, %p2; @%p2 atom.shared.or.b32 %r46, [s_mlo+4], %r43;
+    setp.ne.u32 %p2, %r44, 0; and.pred %p2, %p1, %p2; @%p2 atom.shared.or.b32 %r46, [s_mhi+4], %r44;
+    // Layer 2
+    setp.lt.u32 %p3, %r17, 3; @%p3 bra NAN_PL_BAR;
+    setp.lt.u32 %p1, %r42, 32; shl.b32 %r46, %r45, %r42; selp.u32 %r43, %r46, 0, %p1;
+    setp.ge.u32 %p1, %r42, 32; setp.lt.u32 %p2, %r42, 64; and.pred %p1, %p1, %p2; sub.u32 %r46, %r42, 32; shl.b32 %r46, %r45, %r46; selp.u32 %r44, %r46, 0, %p1;
+    redux.sync.or.b32 %r43, %r43, 0xffffffff; redux.sync.or.b32 %r44, %r44, 0xffffffff;
+    setp.eq.u32 %p1, %r11, 0; setp.ne.u32 %p2, %r43, 0; and.pred %p2, %p1, %p2; @%p2 atom.shared.or.b32 %r46, [s_mlo+8], %r43;
+    setp.ne.u32 %p2, %r44, 0; and.pred %p2, %p1, %p2; @%p2 atom.shared.or.b32 %r46, [s_mhi+8], %r44;
+
+NAN_PL_BAR:
+    bar.sync 0;
+    setp.ge.u32 %p1, %r9, %r17;
+    @%p1 bra NEXT_TILE;
+    // Thread lay = 0..sp_k-1 drains layer lay in parallel!
+    setp.eq.u32 %p2, %r9, 0;
+    sub.u32 %r46, %r9, 1; shl.b32 %r46, %r46, 8; add.u32 %r46, %r46, 6144;
+    selp.u32 %r47, 5120, %r46, %p2;    // hbase
+    shl.b32 %r48, %r9, 6; add.u32 %r48, %r48, 1; // abase = 1 + lay * 64
+    shl.b32 %r46, %r9, 2;
+    mov.u32 %r51, s_mlo; add.u32 %r51, %r51, %r46; ld.shared.u32 %r49, [%r51];
+    mov.u32 %r51, s_mhi; add.u32 %r51, %r51, %r46; ld.shared.u32 %r50, [%r51];
+
+NAN_EMIT_LO:
+    setp.eq.u32 %p1, %r49, 0;
+    @%p1 bra NAN_EMIT_HI;
+    brev.b32 %r52, %r49; clz.b32 %r53, %r52; // bit (0..31)
+    sub.u32 %r52, %r49, 1; and.b32 %r49, %r49, %r52;
+    shl.b32 %r54, %r53, 2; add.u32 %r54, %r47, %r54;
+    mul.wide.u32 %rd14, %r54, 4; add.u64 %rd14, %rd8, %rd14;
+    atom.global.add.u32 %r55, [%rd14], 1;    // slot
+    add.u32 %r56, %r48, %r53;
+    mad.lo.u32 %r56, %r56, %r14, %r55;
+    mul.wide.u32 %rd14, %r56, 4; add.u64 %rd14, %rd6, %rd14;
+    st.global.u32 [%rd14], %r19;
+    bra NAN_EMIT_LO;
+
+NAN_EMIT_HI:
+    setp.eq.u32 %p1, %r50, 0;
+    @%p1 bra NEXT_TILE;
+    brev.b32 %r52, %r50; clz.b32 %r53, %r52;
+    sub.u32 %r52, %r50, 1; and.b32 %r50, %r50, %r52;
+    add.u32 %r53, %r53, 32;                  // mid (32..63)
+    shl.b32 %r54, %r53, 2; add.u32 %r54, %r47, %r54;
+    mul.wide.u32 %rd14, %r54, 4; add.u64 %rd14, %rd8, %rd14;
+    atom.global.add.u32 %r55, [%rd14], 1;
+    add.u32 %r56, %r48, %r53;
+    mad.lo.u32 %r56, %r56, %r14, %r55;
+    mul.wide.u32 %rd14, %r56, 4; add.u64 %rd14, %rd6, %rd14;
+    st.global.u32 [%rd14], %r19;
+    bra NAN_EMIT_HI;
+
+NEXT_TILE:
+    @!%p11 bra EXIT;
+    bar.sync 0;
+    bra WS_LOOP;
+
+EXIT:
+    ret;
+}
+)PTX";
+
+// ============================================================================
 // C++ LIFECYCLE & DISPATCH HOOKS
 // ============================================================================
 namespace {
@@ -1298,7 +2061,7 @@ static bool compile_v17_module(SmDevice* dev, const char* name, const char* ptx,
 bool sm_hopper_init_v17(SmDevice* dev) {
     auto& H = dev->hopper;
     if (!dev->fn.CreateCuModuleNVX || !dev->fn.CreateCuFunctionNVX || !dev->fn.CmdCuLaunchKernelNVX) return false;
-    bool ok1 = false, ok2 = false;
+    bool ok1 = false, ok2 = false, ok3 = false;
     if (compile_v17_module(dev, "fused_indprep_idxscan", kPtxFusedIndPrepIdxScan, &H.mod_fused_ip)) {
         VkCuFunctionCreateInfoNVX fci{VK_STRUCTURE_TYPE_CU_FUNCTION_CREATE_INFO_NVX, nullptr,
                                       H.mod_fused_ip, "hopper_fused_indprep_idxscan"};
@@ -1309,27 +2072,25 @@ bool sm_hopper_init_v17(SmDevice* dev) {
                                       H.mod_painter_sub, "hopper_painter_subtile_fine"};
         ok2 = (dev->fn.CreateCuFunctionNVX(dev->real_dev, &fci, nullptr, &H.fn_painter_sub) == VK_SUCCESS);
     }
-    return ok1 || ok2;
+    if (compile_v17_module(dev, "dpx_fine_sp", kPtxDpxFineSp, &H.mod_dpx_fine_sp)) {
+        VkCuFunctionCreateInfoNVX fci{VK_STRUCTURE_TYPE_CU_FUNCTION_CREATE_INFO_NVX, nullptr,
+                                      H.mod_dpx_fine_sp, "hopper_dpx_fine_sp"};
+        ok3 = (dev->fn.CreateCuFunctionNVX(dev->real_dev, &fci, nullptr, &H.fn_dpx_fine_sp) == VK_SUCCESS);
+    }
+    return ok1 || ok2 || ok3;
 }
 
 void sm_hopper_destroy_v17(SmDevice* dev) {
     auto& H = dev->hopper;
-    if (H.fn_fused_ip && dev->fn.DestroyCuFunctionNVX) {
-        dev->fn.DestroyCuFunctionNVX(dev->real_dev, H.fn_fused_ip, nullptr);
-        H.fn_fused_ip = VK_NULL_HANDLE;
-    }
-    if (H.mod_fused_ip && dev->fn.DestroyCuModuleNVX) {
-        dev->fn.DestroyCuModuleNVX(dev->real_dev, H.mod_fused_ip, nullptr);
-        H.mod_fused_ip = VK_NULL_HANDLE;
-    }
-    if (H.fn_painter_sub && dev->fn.DestroyCuFunctionNVX) {
-        dev->fn.DestroyCuFunctionNVX(dev->real_dev, H.fn_painter_sub, nullptr);
-        H.fn_painter_sub = VK_NULL_HANDLE;
-    }
-    if (H.mod_painter_sub && dev->fn.DestroyCuModuleNVX) {
-        dev->fn.DestroyCuModuleNVX(dev->real_dev, H.mod_painter_sub, nullptr);
-        H.mod_painter_sub = VK_NULL_HANDLE;
-    }
+    auto dfn = [&](VkCuFunctionNVX& f) {
+        if (f && dev->fn.DestroyCuFunctionNVX) { dev->fn.DestroyCuFunctionNVX(dev->real_dev, f, nullptr); f = VK_NULL_HANDLE; }
+    };
+    auto dmod = [&](VkCuModuleNVX& m) {
+        if (m && dev->fn.DestroyCuModuleNVX) { dev->fn.DestroyCuModuleNVX(dev->real_dev, m, nullptr); m = VK_NULL_HANDLE; }
+    };
+    dfn(H.fn_fused_ip);     dmod(H.mod_fused_ip);
+    dfn(H.fn_painter_sub);  dmod(H.mod_painter_sub);
+    dfn(H.fn_dpx_fine_sp);  dmod(H.mod_dpx_fine_sp);
 }
 
 bool sm_hopper_try_fused_indprep_idxscan(SmCommandBuffer* scb,
@@ -1401,5 +2162,61 @@ bool sm_hopper_try_painter_subtile_fine(SmCommandBuffer* scb,
                          grid_ctas, 1, 1, 64, 1, 1, 0, 15, params, 0, nullptr};
     dev->fn.CmdCuLaunchKernelNVX(scb->real_cb, &li);
     H.stats.painter_subtile_fine.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+bool sm_hopper_try_fine_sp(SmCommandBuffer* scb,
+                           uint64_t tris_bda,
+                           uint64_t tile_counts_bda,
+                           uint64_t tile_bins_bda,
+                           uint64_t vis_bda,
+                           uint64_t depth_bda,
+                           uint64_t active_tiles_bda,
+                           uint64_t tile_hiz_bda,
+                           uint64_t disp_cmds_bda,
+                           uint32_t W, uint32_t H_px,
+                           uint32_t tx, uint32_t ty,
+                           uint32_t max_tris_per_tile,
+                           uint32_t flags,
+                           uint32_t flags2,
+                           float min_db, float max_db,
+                           uint32_t meta_idx,
+                           uint32_t launch_wgs) {
+    auto* dev = scb->dev;
+    auto& H = dev->hopper;
+    static const bool kNoFineSp = (getenv("SMRAST_HOPPER_NO_FINE_SP") != nullptr);
+    if (kNoFineSp || !H.ready || !H.fn_dpx_fine_sp || !H.use_dpx_fine) return false;
+    if ((flags & 65536u) != 0u) return false;       // not small_tri_direct
+    if ((flags2 & (1u | 2u | 2048u | 4096u)) != 0u) return false; // not late_z, blend_order, fused_dep
+    if ((flags & 8u) == 0u) return false;           // requires dtest
+    uint32_t dop  = (flags >> 4u) & 7u;
+    if (dop != 1u && dop != 2u && dop != 3u && dop != 4u && dop != 6u) return false;
+    uint32_t sp_k = (flags2 >> 13u) & 7u;
+    if (sp_k < 1u || sp_k > 3u) return false;
+    bool direct_2d = (flags & 32768u) != 0u;
+    bool pers_ws   = (flags2 & 4u) != 0u;
+    if (!pers_ws && !direct_2d) return false;       // indirect non-persistent uses Vulkan fallback
+    if (tris_bda == 0 || tile_counts_bda == 0 || tile_bins_bda == 0 ||
+        vis_bda == 0 || depth_bda == 0 || active_tiles_bda == 0 || disp_cmds_bda == 0) return false;
+    if ((flags & 8192u) != 0u && tile_hiz_bda == 0) return false;
+    if (tx == 0u || ty == 0u) return false;
+
+    uint32_t gx = direct_2d ? tx : 1u;
+    uint32_t gy = direct_2d ? ty : 1u;
+    if (pers_ws) {
+        // Higher SM occupancy (up to 4 CTAs/SM = 312 CTAs on H20) hides HBM3 tris[] latency on dense foliage!
+        uint32_t cap = std::max(launch_wgs, H.sm_count * 4u);
+        gx = std::min<uint32_t>(cap, std::max<uint32_t>(1u, tx * ty));
+        gy = 1u;
+    }
+    const void* params[] = {
+        &tris_bda, &tile_counts_bda, &tile_bins_bda, &vis_bda, &depth_bda,
+        &active_tiles_bda, &tile_hiz_bda, &disp_cmds_bda,
+        &W, &H_px, &tx, &max_tris_per_tile, &flags, &ty, &min_db, &max_db, &flags2, &meta_idx
+    };
+    VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX, nullptr, H.fn_dpx_fine_sp,
+                         gx, gy, 1, 256, 1, 1, 0, 18, params, 0, nullptr};
+    dev->fn.CmdCuLaunchKernelNVX(scb->real_cb, &li);
+    H.stats.dpx_fine_sp.fetch_add(1, std::memory_order_relaxed);
     return true;
 }

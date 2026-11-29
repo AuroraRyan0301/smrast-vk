@@ -6957,10 +6957,16 @@ static void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
             uint32_t ws_f2 = pers_fine ? (4u | ((SM_DC_WS_FINE_0 - SM_DC_WS_BASE) << 3u)) : 0u;
             SmFinePC fpc = { B.W, B.H, B.tx, SM_MAX_TRIS_PER_TILE, B.fine_rflags, B.ty,
                              4u, 0u, B.min_db, B.max_db, B.fine_rflags2 | ws_f2 | ((kDiscardPeels & 7u) << 13u), cap_tiles };
-            dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pipe);
-            dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pl, 0, 1, &B.fine_ds, 0, nullptr);
-            dev->fn.CmdPushConstants(scb->real_cb, dev->rast.fine_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
-            dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf, pers_fine ? pers_tile_ind_off : 32u);
+            if (b_stn_fl != 0u ||
+                !sm_hopper_try_fine_sp(scb, dev->rast.tri_setup_bda, dev->rast.tile_count_bda, dev->rast.tile_bins_bda,
+                                       dev->rast.vis_bda, dep_bda, dev->rast.active_tiles_bda, hiz_bda, dev->rast.ind_disp_bda,
+                                       B.W, B.H, B.tx, B.ty, SM_MAX_TRIS_PER_TILE,
+                                       fpc.flags, fpc.flags2, B.min_db, B.max_db, cap_tiles, tile_wgs)) {
+                dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pipe);
+                dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pl, 0, 1, &B.fine_ds, 0, nullptr);
+                dev->fn.CmdPushConstants(scb->real_cb, dev->rast.fine_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
+                dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf, pers_fine ? pers_tile_ind_off : 32u);
+            }
             emit_pure_compute_barrier(scb);
 
             bind_batch_fs(B.fs_slot, pers_fs);
@@ -7644,11 +7650,21 @@ static void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmD
                          fine_pm, 0u, B0.min_db, B0.max_db, fine_f2, cap_tiles };
         uint32_t n_fine_wgs = std::min<uint32_t>(max_pers_wgs, std::max<uint32_t>(1u, num_tiles));
         SmXrayGpuScope _xg_fn(sub_cb, 7, "  -> N.Fine(pm=%u kDP=%u pl=%d)", fine_pm, kDP, (int)per_layer_nanite);
-        if (fine_pm != 0u ||
-            !sm_hopper_try_fine(scb, dev->rast.tri_setup_bda, dev->rast.tile_count_bda, dev->rast.tile_bins_bda,
-                                dev->rast.vis_bda, n_dep_bda, dev->rast.active_tiles_bda, n_hiz_bda, dev->rast.ind_disp_bda,
-                                B0.W, B0.H, B0.tx, B0.ty, SM_MAX_TRIS_PER_TILE,
-                                fpc.flags, fpc.flags2, B0.min_db, B0.max_db, cap_tiles, n_fine_wgs)) {
+        bool n_hopper_fine_ok = false;
+        if (fine_pm == 0u) {
+            n_hopper_fine_ok = sm_hopper_try_fine(
+                scb, dev->rast.tri_setup_bda, dev->rast.tile_count_bda, dev->rast.tile_bins_bda,
+                dev->rast.vis_bda, n_dep_bda, dev->rast.active_tiles_bda, n_hiz_bda, dev->rast.ind_disp_bda,
+                B0.W, B0.H, B0.tx, B0.ty, SM_MAX_TRIS_PER_TILE,
+                fpc.flags, fpc.flags2, B0.min_db, B0.max_db, cap_tiles, n_fine_wgs);
+        } else if (fine_pm == 4u) {
+            n_hopper_fine_ok = sm_hopper_try_fine_sp(
+                scb, dev->rast.tri_setup_bda, dev->rast.tile_count_bda, dev->rast.tile_bins_bda,
+                dev->rast.vis_bda, n_dep_bda, dev->rast.active_tiles_bda, n_hiz_bda, dev->rast.ind_disp_bda,
+                B0.W, B0.H, B0.tx, B0.ty, SM_MAX_TRIS_PER_TILE,
+                fpc.flags, fpc.flags2, B0.min_db, B0.max_db, cap_tiles, n_fine_wgs);
+        }
+        if (!n_hopper_fine_ok) {
             dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pipe);
             dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pl, 0, 1, &B0.fine_ds, 0, nullptr);
             dev->fn.CmdPushConstants(scb->real_cb, dev->rast.fine_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
