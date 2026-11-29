@@ -22,6 +22,7 @@
 
 #include "smrast_caps.h"
 #include "smrast_dispatch.h"
+#include "smrast_hopper_ptx.h"
 
 #ifndef ICD_LOADER_MAGIC
 #define ICD_LOADER_MAGIC 0x01CDC0DE
@@ -282,6 +283,11 @@ struct BackendDevFns {
     PFN_vkCmdClearColorImage CmdClearColorImage = nullptr;
     PFN_vkCmdPipelineBarrier CmdPipelineBarrier = nullptr;
     PFN_vkGetBufferDeviceAddress GetBufferDeviceAddress = nullptr;
+    PFN_vkCreateCuModuleNVX CreateCuModuleNVX = nullptr;
+    PFN_vkDestroyCuModuleNVX DestroyCuModuleNVX = nullptr;
+    PFN_vkCreateCuFunctionNVX CreateCuFunctionNVX = nullptr;
+    PFN_vkDestroyCuFunctionNVX DestroyCuFunctionNVX = nullptr;
+    PFN_vkCmdCuLaunchKernelNVX CmdCuLaunchKernelNVX = nullptr;
 };
 
 struct SmInstance {
@@ -350,13 +356,16 @@ struct SmImage {
     VkDeviceSize row_pitch_bytes = 0;
     VkBuffer attach_buf = VK_NULL_HANDLE;
     VkDeviceMemory attach_mem = VK_NULL_HANDLE;
+    uint64_t attach_bda = 0;
     VkBuffer hiz_buf = VK_NULL_HANDLE;
     VkDeviceMemory hiz_mem = VK_NULL_HANDLE;
+    uint64_t hiz_bda = 0;
     bool hiz_valid = false;
     bool hiz_has_occluders = false;
     uint32_t hiz_tx = 0, hiz_ty = 0;
     VkBuffer stencil_buf = VK_NULL_HANDLE;
     VkDeviceMemory stencil_mem = VK_NULL_HANDLE;
+    uint64_t stencil_bda = 0;
     VkImage real_stencil_img = VK_NULL_HANDLE;
     VkDeviceMemory real_stencil_mem = VK_NULL_HANDLE;
     VkDeviceMemory real_img_mem = VK_NULL_HANDLE; // owned memory for swapchain real_img
@@ -985,20 +994,20 @@ struct SmRasterEngine {
     std::unordered_map<VkSampler, uint32_t>   bl_samp_map;
     uint32_t bl_tex_next = 1, bl_img_next = 1, bl_samp_next = 1;
 
-    VkBuffer clip_vert_buf = VK_NULL_HANDLE;   VkDeviceMemory clip_vert_mem = VK_NULL_HANDLE;
-    VkBuffer gs_vert_buf = VK_NULL_HANDLE;     VkDeviceMemory gs_vert_mem = VK_NULL_HANDLE;
+    VkBuffer clip_vert_buf = VK_NULL_HANDLE;   VkDeviceMemory clip_vert_mem = VK_NULL_HANDLE;   uint64_t clip_vert_bda = 0;
+    VkBuffer gs_vert_buf = VK_NULL_HANDLE;     VkDeviceMemory gs_vert_mem = VK_NULL_HANDLE;     uint64_t gs_vert_bda = 0;
     VkBuffer tess_patch_buf = VK_NULL_HANDLE;  VkDeviceMemory tess_patch_mem = VK_NULL_HANDLE;
-    VkBuffer tri_setup_buf = VK_NULL_HANDLE;   VkDeviceMemory tri_setup_mem = VK_NULL_HANDLE;
+    VkBuffer tri_setup_buf = VK_NULL_HANDLE;   VkDeviceMemory tri_setup_mem = VK_NULL_HANDLE;   uint64_t tri_setup_bda = 0;
     uint32_t cap_verts = 0;
     uint32_t cap_tris  = 0;
     uint32_t cap_gs_verts = 0;
     uint32_t cap_tess_patch_vec4 = 0;
 
-    VkBuffer tile_count_buf = VK_NULL_HANDLE;  VkDeviceMemory tile_count_mem = VK_NULL_HANDLE;
-    VkBuffer tile_bins_buf = VK_NULL_HANDLE;   VkDeviceMemory tile_bins_mem = VK_NULL_HANDLE;
-    VkBuffer active_tiles_buf = VK_NULL_HANDLE; VkDeviceMemory active_tiles_mem = VK_NULL_HANDLE;
-    VkBuffer vis_buf = VK_NULL_HANDLE;         VkDeviceMemory vis_mem = VK_NULL_HANDLE;
-    VkBuffer ind_disp_buf = VK_NULL_HANDLE;    VkDeviceMemory ind_disp_mem = VK_NULL_HANDLE;
+    VkBuffer tile_count_buf = VK_NULL_HANDLE;  VkDeviceMemory tile_count_mem = VK_NULL_HANDLE;  uint64_t tile_count_bda = 0;
+    VkBuffer tile_bins_buf = VK_NULL_HANDLE;   VkDeviceMemory tile_bins_mem = VK_NULL_HANDLE;   uint64_t tile_bins_bda = 0;
+    VkBuffer active_tiles_buf = VK_NULL_HANDLE; VkDeviceMemory active_tiles_mem = VK_NULL_HANDLE; uint64_t active_tiles_bda = 0;
+    VkBuffer vis_buf = VK_NULL_HANDLE;         VkDeviceMemory vis_mem = VK_NULL_HANDLE;         uint64_t vis_bda = 0;
+    VkBuffer ind_disp_buf = VK_NULL_HANDLE;    VkDeviceMemory ind_disp_mem = VK_NULL_HANDLE;    uint64_t ind_disp_bda = 0;
     VkBuffer dummy_buf = VK_NULL_HANDLE;       VkDeviceMemory dummy_mem = VK_NULL_HANDLE;
 
     static constexpr uint32_t MAX_DRAWS_IN_FLIGHT = 262144;
@@ -1085,6 +1094,7 @@ struct SmDevice {
     std::vector<SmQueue*> queues;
     std::vector<SmQueue*> qf_queues[2];
     SmRasterEngine rast;
+    SmHopperBackend hopper;
     std::unordered_map<VkDescriptorSetLayout, uint32_t> dsl_dyn_counts;
     std::unordered_map<VkDescriptorSetLayout, std::vector<SmDynUboDesc>> dsl_dyn_ubos;
     std::unordered_map<VkDescriptorSetLayout, std::vector<uint32_t>> ubo_arr_dsl_bindings;
