@@ -18,6 +18,11 @@
 
 **Aggregate**: `16,432` Passed · `0` Failed · `10` NotSupported · `0` Crashes/Timeouts · **Pass Rate (excl. NotSupported): 100.00%**
 
+> **Coverage Composition Disclosure (Important)**: Total CTS case counts are heavily weighted by combinatorial state-matrix modules and should **not** be equated directly to full Vulkan specification breadth:
+> - **Stencil state-matrix modules (3 modules)**: `12,288` passed (`74.8%` of total passed cases — `4,096` each for `S8_UINT`, `D24_UNORM_S8_UINT`, `D32_SFLOAT_S8_UINT`).
+> - **Non-Stencil modules (33 modules)**: `4,144` passed (`25.2%` of total passed cases — depth compare ops `1,780`, vertex input `428`, indirect draw `358`, blend `298`, clipping `256`, rasterization `337`, GLSL/derivatives `252`, API/renderpass/dynamic rendering/GS/tess/compute/sync `435`).
+> - **Areas requiring broader future CTS expansion**: complex SPIR-V control-flow & memory-model stress, multi-queue concurrent synchronization, resource lifetime edge cases, and complex descriptor-set/BDA combinations. Targeted hardening coverage for these high-risk areas is tracked alongside CTS in [`bench/test_audit_hardening.cpp`](../bench/test_audit_hardening.cpp) (run via `scripts/run_conformance_suite.sh`).
+
 | Module | CTS Pattern | Total | Pass | Fail | NotSupported | Crash | Pass Rate | Time | Notes |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
 | API Info (Core & Ext) | `dEQP-VK.api.info.extension_core_versions.*` | 1 | 1 | 0 | 0 | 0 | 100.0% | 1.0s |  |

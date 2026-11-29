@@ -723,9 +723,10 @@ _PB_9:
     add.f32 %f23, %f21, %f22;
     sub.f32 %f23, 0f3F800000, %f23;     // l2 = 1.0 - l0 - l1
 
-    mul.f32 %f24, %f21, %f3;
-    fma.rn.f32 %f24, %f22, %f7, %f24;
-    fma.rn.f32 %f24, %f23, %f11, %f24;  // pz = l0*z0 + l1*z1 + l2*z2
+    sub.f32 %f16, %f7, %f3;             // z1 - z0
+    sub.f32 %f17, %f11, %f3;            // z2 - z0
+    fma.rn.f32 %f24, %f22, %f16, %f3;
+    fma.rn.f32 %f24, %f23, %f17, %f24;  // pz = z0 + (z1-z0)*l1 + (z2-z0)*l2
     max.f32 %f24, %f24, 0f00000000;
     min.f32 %f24, %f24, 0f3F800000;
 
@@ -751,7 +752,7 @@ EXIT:
 //   - ld.global.nc.v4.f32 read-only cache loads for TriSetup
 //   - Hopper hardware redux.sync.min/max.u32 for warp-uniform Y-band, Tile Hi-Z, live tightening & fused Hi-Z writeback
 //   - Branchless canonical edge equations in SMEM (BATCH=64)
-//   - Watertight Top-Left Fill-Rule + 16-ULP cross-pass invariance band + Fused DepthOnly+HiZ
+//   - Watertight Top-Left Fill-Rule + exact IEEE-754 depth test + Fused DepthOnly+HiZ
 static const char* kPtxDpxFine = R"PTX(
 .version 8.2
 .target sm_90a
@@ -1090,28 +1091,8 @@ _PB_14:
     or.pred  %p10, %p10, %p11;
     and.pred %p10, %p10, %p9;     // %p10 = pixel_active (in_bounds && db_ok)
 
-    // eff_ref_d with 16-ULP band for LEQUAL(3)/GEQUAL(6)
-    mov.f32 %f12, %f11;           // eff_ref_d
-    setp.eq.u32 %p11, %r21, 6;
-    @!%p11 bra _PB_15;
-
-        mov.b32 %r39, %f11; and.b32 %r39, %r39, 0x7FFFFFFF;
-        setp.gt.u32 %p12, %r39, 16;
-        sub.u32 %r40, %r39, 16;
-        selp.u32 %r40, %r40, 0, %p12;
-        mov.b32 %f12, %r40;
-    
-_PB_15:
-    setp.eq.u32 %p11, %r21, 3;
-    @!%p11 bra _PB_16;
-
-        mov.b32 %r39, %f11; and.b32 %r39, %r39, 0x7FFFFFFF;
-        setp.lt.u32 %p12, %r39, 0x3F7FFFF0;
-        add.u32 %r40, %r39, 16;
-        selp.u32 %r40, %r40, 0x3F800000, %p12;
-        mov.b32 %f12, %r40;
-    
-_PB_16:
+    // Exact IEEE-754 Vulkan depth semantics (0 ULP relaxation)
+    mov.f32 %f12, %f11;           // eff_ref_d = ref_d
 
     // best_d accounts for existing CuRast micro-tri hit in orig_vis
     mov.f32 %f13, %f12;           // best_d
@@ -1238,18 +1219,6 @@ BATCH_LOOP:
             bra HIZ_CULL_OK;
         
 _PB_25:
-        setp.eq.u32 %p14, %r21, 3;
-        and.pred %p14, %p13, %p14;
-        @!%p14 bra _PB_26;
-
-            mov.b32 %r56, %f36; and.b32 %r56, %r56, 0x7FFFFFFF;
-            mov.b32 %r57, %f18; and.b32 %r57, %r57, 0x7FFFFFFF;
-            add.u32 %r57, %r57, 16;
-            setp.gt.u32 %p15, %r56, %r57;
-            @%p15 bra AFTER_LOAD;
-            bra HIZ_CULL_OK;
-        
-_PB_26:
         setp.gt.f32 %p15, %f36, %f18;
         @%p15 bra AFTER_LOAD;
     
@@ -1268,17 +1237,6 @@ _PB_24:
             bra HIZ_CULL_OK;
         
 _PB_28:
-        setp.eq.u32 %p14, %r21, 6;
-        and.pred %p14, %p13, %p14;
-        @!%p14 bra _PB_29;
-
-            mov.b32 %r56, %f36; and.b32 %r56, %r56, 0x7FFFFFFF; add.u32 %r56, %r56, 16;
-            mov.b32 %r57, %f17; and.b32 %r57, %r57, 0x7FFFFFFF;
-            setp.lt.u32 %p15, %r56, %r57;
-            @%p15 bra AFTER_LOAD;
-            bra HIZ_CULL_OK;
-        
-_PB_29:
         setp.lt.f32 %p15, %f36, %f17;
         @%p15 bra AFTER_LOAD;
     
@@ -1463,15 +1421,16 @@ TRI_LOOP:
     setp.ne.u32 %p14, %r61, 0;
     @%p14 bra NEXT_TRI;
 
-    // Barycentric depth interpolation
+    // Canonical barycentric depth interpolation: z0 + (z1-z0)*l1 + (z2-z0)*l2 (exact constant-plane invariance)
     mov.u32 %r56, s_zinv; add.u32 %r56, %r56, %r55;
     ld.shared.v4.f32 {%f48, %f49, %f50, %f51}, [%r56]; // z0, z1, z2, inv_area
     mul.f32 %f55, %f55, %f51;     // l0
     mul.f32 %f56, %f56, %f51;     // l1
     add.f32 %f57, %f55, %f56;
     sub.f32 %f57, 0f3F800000, %f57; // l2 = 1 - l0 - l1
-    mul.f32 %f58, %f55, %f48;
-    fma.rn.f32 %f58, %f56, %f49, %f58;
+    sub.f32 %f49, %f49, %f48;       // z1 - z0
+    sub.f32 %f50, %f50, %f48;       // z2 - z0
+    fma.rn.f32 %f58, %f56, %f49, %f48;
     fma.rn.f32 %f58, %f57, %f50, %f58;
     max.f32 %f58, %f58, 0f00000000;
     min.f32 %f58, %f58, 0f3F800000; // d
@@ -1512,12 +1471,8 @@ _PB_31:
             bra DEPTH_OK;
         
 _PB_33:
-        // EQUAL (dop == 2): |du - ru| <= 16
-        mov.b32 %r60, %f58; and.b32 %r60, %r60, 0x7FFFFFFF;
-        mov.b32 %r61, %f11; and.b32 %r61, %r61, 0x7FFFFFFF;
-        sub.s32 %r62, %r60, %r61;
-        abs.s32 %r62, %r62;
-        setp.gt.u32 %p14, %r62, 16;
+        // EQUAL (dop == 2): exact IEEE-754 f32 equality
+        setp.ne.f32 %p14, %f58, %f11;
         @%p14 bra NEXT_TRI;
     
 _PB_32:

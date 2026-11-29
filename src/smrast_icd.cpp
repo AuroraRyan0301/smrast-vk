@@ -1342,6 +1342,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
     LOAD_D(BeginCommandBuffer); LOAD_D(EndCommandBuffer); LOAD_D(ResetCommandBuffer);
     LOAD_D(CreateFence); LOAD_D(DestroyFence); LOAD_D(ResetFences); LOAD_D(GetFenceStatus); LOAD_D(WaitForFences);
     LOAD_D(CreateSemaphore); LOAD_D(DestroySemaphore);
+    LOAD_D(GetSemaphoreCounterValue);
+    if (!dev->fn.GetSemaphoreCounterValue) dev->fn.GetSemaphoreCounterValue = (PFN_vkGetSemaphoreCounterValue)gdpa(rdev, "vkGetSemaphoreCounterValueKHR");
+    LOAD_D(WaitSemaphores);
+    if (!dev->fn.WaitSemaphores) dev->fn.WaitSemaphores = (PFN_vkWaitSemaphores)gdpa(rdev, "vkWaitSemaphoresKHR");
+    LOAD_D(SignalSemaphore);
+    if (!dev->fn.SignalSemaphore) dev->fn.SignalSemaphore = (PFN_vkSignalSemaphore)gdpa(rdev, "vkSignalSemaphoreKHR");
+    LOAD_D(CreateEvent); LOAD_D(DestroyEvent); LOAD_D(GetEventStatus); LOAD_D(SetEvent); LOAD_D(ResetEvent);
+    LOAD_D(CreateQueryPool); LOAD_D(CreateBufferView);
     LOAD_D(CmdBindPipeline); LOAD_D(CmdBindDescriptorSets); LOAD_D(CmdPushConstants);
     LOAD_D(CmdPushDescriptorSetKHR);
     LOAD_D(CmdDispatch); LOAD_D(CmdDispatchIndirect);
@@ -1665,6 +1673,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateBuffer(VkDevice d, const VkBuffer
     // Every vertex/index/uniform buffer must also be readable as a STORAGE_BUFFER (+ BDA for Bindless UBO Mega-Batching!)
     bci.usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (dev->has_bda) bci.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    // Pad physical VkBuffer size to 16-byte alignment (while preserving logical sb->size = ci->size)
+    // so 32-bit BDA fetches of 8-bit/16-bit index buffers (e.g. 6-byte u16 or 3-byte u8 buffers) can NEVER read OOB!
+    if (bci.size > 0 && bci.size <= (UINT64_MAX - 15ULL)) {
+        VkDeviceSize padded = (bci.size + 15ULL) & ~15ULL;
+        VkDeviceSize max_bsz = dev->pd->props.limits.maxStorageBufferRange;
+        if (max_bsz == 0 || padded <= max_bsz || bci.size < 4096ULL) bci.size = padded;
+    }
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     bci.queueFamilyIndexCount = 0; bci.pQueueFamilyIndices = nullptr;
     VkBuffer rb = VK_NULL_HANDLE;
@@ -3698,60 +3713,85 @@ static VKAPI_ATTR void VKAPI_CALL sm_DestroySemaphore(VkDevice d, VkSemaphore s,
 }
 static VKAPI_ATTR VkResult VKAPI_CALL sm_GetSemaphoreCounterValue(VkDevice d, VkSemaphore s, uint64_t* v) {
     auto* dev = reinterpret_cast<SmDevice*>(d);
-    auto fn = (PFN_vkGetSemaphoreCounterValue)dev->pd->inst->fn.GetDeviceProcAddr(dev->real_dev, "vkGetSemaphoreCounterValue");
-    return fn ? fn(dev->real_dev, s, v) : VK_SUCCESS;
+    if (!dev->fn.GetSemaphoreCounterValue) {
+        fprintf(stderr, "[SmRast] ERROR: vkGetSemaphoreCounterValue unsupported by backend device!\n");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    return dev->fn.GetSemaphoreCounterValue(dev->real_dev, s, v);
 }
 static VKAPI_ATTR VkResult VKAPI_CALL sm_WaitSemaphores(VkDevice d, const VkSemaphoreWaitInfo* wi, uint64_t t) {
     auto* dev = reinterpret_cast<SmDevice*>(d);
-    auto fn = (PFN_vkWaitSemaphores)dev->pd->inst->fn.GetDeviceProcAddr(dev->real_dev, "vkWaitSemaphores");
+    if (!dev->fn.WaitSemaphores) {
+        fprintf(stderr, "[SmRast] ERROR: vkWaitSemaphores unsupported by backend device!\n");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     SM_TRACE("WaitSemaphores(n=%u, val0=%llu, timeout=%llu) enter", wi ? wi->semaphoreCount : 0, (wi && wi->semaphoreCount && wi->pValues) ? (unsigned long long)wi->pValues[0] : 0ull, (unsigned long long)t);
     uint64_t t0 = g_sm_prof_en ? sm_prof_now_us() : 0;
-    VkResult r = fn ? fn(dev->real_dev, wi, t) : VK_SUCCESS;
+    VkResult r = dev->fn.WaitSemaphores(dev->real_dev, wi, t);
     if (g_sm_prof_en) g_sm_prof.wait_sems_us.fetch_add(sm_prof_now_us() - t0, std::memory_order_relaxed);
     SM_TRACE("WaitSemaphores -> %d", (int)r);
     return r;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL sm_SignalSemaphore(VkDevice d, const VkSemaphoreSignalInfo* si) {
     auto* dev = reinterpret_cast<SmDevice*>(d);
-    auto fn = (PFN_vkSignalSemaphore)dev->pd->inst->fn.GetDeviceProcAddr(dev->real_dev, "vkSignalSemaphore");
-    return fn ? fn(dev->real_dev, si) : VK_SUCCESS;
+    if (!dev->fn.SignalSemaphore) {
+        fprintf(stderr, "[SmRast] ERROR: vkSignalSemaphore unsupported by backend device!\n");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    return dev->fn.SignalSemaphore(dev->real_dev, si);
 }
 static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateEvent(VkDevice d, const VkEventCreateInfo* ci, const VkAllocationCallbacks* a, VkEvent* e) {
     auto* dev = reinterpret_cast<SmDevice*>(d);
-    auto fn = (PFN_vkCreateEvent)dev->pd->inst->fn.GetDeviceProcAddr(dev->real_dev, "vkCreateEvent");
-    return fn ? fn(dev->real_dev, ci, a, e) : VK_SUCCESS;
+    if (!dev->fn.CreateEvent) {
+        fprintf(stderr, "[SmRast] ERROR: vkCreateEvent unsupported by backend device!\n");
+        if (e) *e = VK_NULL_HANDLE;
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    return dev->fn.CreateEvent(dev->real_dev, ci, a, e);
 }
 static VKAPI_ATTR void VKAPI_CALL sm_DestroyEvent(VkDevice d, VkEvent e, const VkAllocationCallbacks* a) {
     auto* dev = reinterpret_cast<SmDevice*>(d);
-    auto fn = (PFN_vkDestroyEvent)dev->pd->inst->fn.GetDeviceProcAddr(dev->real_dev, "vkDestroyEvent");
-    if (fn) fn(dev->real_dev, e, a);
+    if (dev->fn.DestroyEvent) dev->fn.DestroyEvent(dev->real_dev, e, a);
 }
 static VKAPI_ATTR VkResult VKAPI_CALL sm_GetEventStatus(VkDevice d, VkEvent e) {
     auto* dev = reinterpret_cast<SmDevice*>(d);
-    auto fn = (PFN_vkGetEventStatus)dev->pd->inst->fn.GetDeviceProcAddr(dev->real_dev, "vkGetEventStatus");
-    return fn ? fn(dev->real_dev, e) : VK_EVENT_SET;
+    if (!dev->fn.GetEventStatus) {
+        fprintf(stderr, "[SmRast] ERROR: vkGetEventStatus unsupported by backend device!\n");
+        return VK_ERROR_DEVICE_LOST;
+    }
+    return dev->fn.GetEventStatus(dev->real_dev, e);
 }
 static VKAPI_ATTR VkResult VKAPI_CALL sm_SetEvent(VkDevice d, VkEvent e) {
     auto* dev = reinterpret_cast<SmDevice*>(d);
-    auto fn = (PFN_vkSetEvent)dev->pd->inst->fn.GetDeviceProcAddr(dev->real_dev, "vkSetEvent");
-    return fn ? fn(dev->real_dev, e) : VK_SUCCESS;
+    if (!dev->fn.SetEvent) {
+        fprintf(stderr, "[SmRast] ERROR: vkSetEvent unsupported by backend device!\n");
+        return VK_ERROR_DEVICE_LOST;
+    }
+    return dev->fn.SetEvent(dev->real_dev, e);
 }
 static VKAPI_ATTR VkResult VKAPI_CALL sm_ResetEvent(VkDevice d, VkEvent e) {
     auto* dev = reinterpret_cast<SmDevice*>(d);
-    auto fn = (PFN_vkResetEvent)dev->pd->inst->fn.GetDeviceProcAddr(dev->real_dev, "vkResetEvent");
-    return fn ? fn(dev->real_dev, e) : VK_SUCCESS;
+    if (!dev->fn.ResetEvent) {
+        fprintf(stderr, "[SmRast] ERROR: vkResetEvent unsupported by backend device!\n");
+        return VK_ERROR_DEVICE_LOST;
+    }
+    return dev->fn.ResetEvent(dev->real_dev, e);
 }
 static void emit_compute_barrier(SmCommandBuffer* scb);
 static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateQueryPool(VkDevice d, const VkQueryPoolCreateInfo* ci, const VkAllocationCallbacks* a, VkQueryPool* qp) {
     auto* dev = reinterpret_cast<SmDevice*>(d);
-    auto fn = (PFN_vkCreateQueryPool)dev->pd->inst->fn.GetDeviceProcAddr(dev->real_dev, "vkCreateQueryPool");
+    if (!dev->fn.CreateQueryPool) {
+        fprintf(stderr, "[SmRast] ERROR: vkCreateQueryPool unsupported by backend device!\n");
+        if (qp) *qp = VK_NULL_HANDLE;
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     VkQueryPoolCreateInfo m = *ci;
     if (m.queryType != VK_QUERY_TYPE_TIMESTAMP) {
         m.queryType = VK_QUERY_TYPE_TIMESTAMP;
         m.pipelineStatistics = 0;
     }
     VkQueryPool rqp = VK_NULL_HANDLE;
-    VkResult r = fn ? fn(dev->real_dev, &m, a, &rqp) : VK_SUCCESS;
+    VkResult r = dev->fn.CreateQueryPool(dev->real_dev, &m, a, &rqp);
     if (r != VK_SUCCESS) return r;
     auto* sqp = new SmQueryPool();
     sqp->real_qp = rqp;
@@ -3882,10 +3922,14 @@ static VKAPI_ATTR void VKAPI_CALL sm_ResetQueryPool(VkDevice d, VkQueryPool qp, 
 }
 static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateBufferView(VkDevice d, const VkBufferViewCreateInfo* ci, const VkAllocationCallbacks* a, VkBufferView* bv) {
     auto* dev = reinterpret_cast<SmDevice*>(d);
-    auto fn = (PFN_vkCreateBufferView)dev->pd->inst->fn.GetDeviceProcAddr(dev->real_dev, "vkCreateBufferView");
+    if (!dev->fn.CreateBufferView) {
+        fprintf(stderr, "[SmRast] ERROR: vkCreateBufferView unsupported by backend device!\n");
+        if (bv) *bv = VK_NULL_HANDLE;
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     VkBufferViewCreateInfo m = *ci;
     m.buffer = from_h<SmBuffer>(ci->buffer)->real_buf;
-    return fn ? fn(dev->real_dev, &m, a, bv) : VK_SUCCESS;
+    return dev->fn.CreateBufferView(dev->real_dev, &m, a, bv);
 }
 static VKAPI_ATTR void VKAPI_CALL sm_DestroyBufferView(VkDevice d, VkBufferView bv, const VkAllocationCallbacks* a) {
     auto* dev = reinterpret_cast<SmDevice*>(d);

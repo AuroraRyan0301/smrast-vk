@@ -32,11 +32,12 @@ run_case() {
     fi
 }
 
-echo "=== 1. Feature & Regression Tests (v0.4 .. v1.6) ==="
+echo "=== 1. Feature & Regression Tests (v0.4 .. v1.6 + Audit Hardening) ==="
 for t in test_v04_features test_v05_features test_v06_features test_v07_features \
          test_v08_features test_v09_features test_v10_features test_v11_features \
          test_v12_features test_v13_features test_v14_features \
-         test_v14_correctness_and_portability test_v15_features test_v16_features test_vk13_game_features; do
+         test_v14_correctness_and_portability test_v15_features test_v16_features \
+         test_vk13_game_features test_audit_hardening; do
     if [ -x "${BUILD_DIR}/${t}" ]; then
         run_case "${t}" "${BUILD_DIR}/${t}"
     fi

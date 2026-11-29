@@ -540,13 +540,14 @@ CL_TRI_LOOP:
     @!%p8 mov.pred %p9, %p10;
     @%p9 bra CL_TRI_NEXT;
 
-    // Pixel inside triangle! Compute interpolated depth pz
+    // Pixel inside triangle! Compute canonical interpolated depth pz = z0 + (z1-z0)*l1 + (z2-z0)*l2
     add.u32 %r70, %r66, %r69; ld.shared::cluster.v4.f32 {%f41, %f42, %f43, %f44}, [%r70]; // z0,z1,z2,inv_area
     mul.f32 %f45, %f38, %f44; // l0
     mul.f32 %f46, %f39, %f44; // l1
     add.f32 %f47, %f45, %f46; sub.f32 %f47, 0f3F800000, %f47; // l2
-    mul.f32 %f48, %f45, %f41;
-    fma.rn.f32 %f48, %f46, %f42, %f48;
+    sub.f32 %f42, %f42, %f41;
+    sub.f32 %f43, %f43, %f41;
+    fma.rn.f32 %f48, %f46, %f42, %f41;
     fma.rn.f32 %f48, %f47, %f43, %f48;
     max.f32 %f48, %f48, 0f00000000;
     min.f32 %f48, %f48, 0f3F800000; // pz

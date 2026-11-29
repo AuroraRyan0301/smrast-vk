@@ -347,7 +347,8 @@ PT_MT_X:
 
     mul.f32 %f52, %f52, %f26; mul.f32 %f53, %f53, %f26;
     add.f32 %f54, %f52, %f53; sub.f32 %f54, 0f3F800000, %f54;
-    mul.f32 %f55, %f52, %f13; fma.rn.f32 %f55, %f53, %f14, %f55; fma.rn.f32 %f55, %f54, %f15, %f55;
+    sub.f32 %f49, %f14, %f13; sub.f32 %f50, %f15, %f13;
+    fma.rn.f32 %f55, %f53, %f49, %f13; fma.rn.f32 %f55, %f54, %f50, %f55;
     max.f32 %f55, %f55, 0f00000000; min.f32 %f55, %f55, 0f3F800000; // d
 
     mad.lo.u32 %r29, %s11, width, %s12; // pidx
@@ -367,13 +368,11 @@ PT_MT_D4:
 PT_MT_D5:
     setp.eq.u32 %p6, %r21, 5; @!%p6 bra PT_MT_DULP; setp.eq.f32 %p7, %f55, %f49; @%p7 bra PT_MT_XNEXT; bra PT_MT_DOK;
 PT_MT_DULP:
-    mov.b32 %r30, %f55; and.b32 %r30, %r30, 0x7FFFFFFF;
-    mov.b32 %r31, %f49; and.b32 %r31, %r31, 0x7FFFFFFF;
-    setp.eq.u32 %p6, %r21, 3; @!%p6 bra PT_MT_D6; add.u32 %r32, %r31, 16; setp.gt.u32 %p7, %r30, %r32; @%p7 bra PT_MT_XNEXT; bra PT_MT_DOK;
+    setp.eq.u32 %p6, %r21, 3; @!%p6 bra PT_MT_D6; setp.gt.f32 %p7, %f55, %f49; @%p7 bra PT_MT_XNEXT; bra PT_MT_DOK;
 PT_MT_D6:
-    setp.eq.u32 %p6, %r21, 6; @!%p6 bra PT_MT_D2; add.u32 %r32, %r30, 16; setp.lt.u32 %p7, %r32, %r31; @%p7 bra PT_MT_XNEXT; bra PT_MT_DOK;
+    setp.eq.u32 %p6, %r21, 6; @!%p6 bra PT_MT_D2; setp.lt.f32 %p7, %f55, %f49; @%p7 bra PT_MT_XNEXT; bra PT_MT_DOK;
 PT_MT_D2:
-    sub.s32 %r32, %r30, %r31; abs.s32 %r32, %r32; setp.gt.u32 %p7, %r32, 16; @%p7 bra PT_MT_XNEXT;
+    setp.ne.f32 %p7, %f55, %f49; @%p7 bra PT_MT_XNEXT;
 
 PT_MT_DOK:
     setp.eq.u32 %p6, %r21, 7; not.pred %p7, %p4; or.pred %p6, %p6, %p7;
@@ -484,11 +483,11 @@ PT_CB_X:
     ld.global.nc.v2.f32 {%f51, %f52}, [%rd2]; // hz.x, hz.y
     setp.eq.u32 %p6, %r21, 1; @!%p6 bra PT_HZ3; setp.ge.f32 %p7, %f30, %f52; @%p7 bra PT_CB_XN; bra PT_CB_HIZOK;
 PT_HZ3:
-    setp.eq.u32 %p6, %r21, 3; @!%p6 bra PT_HZ4; mov.b32 %r36, %f30; and.b32 %r36, %r36, 0x7FFFFFFF; mov.b32 %r37, %f52; and.b32 %r37, %r37, 0x7FFFFFFF; add.u32 %r37, %r37, 16; setp.gt.u32 %p7, %r36, %r37; @%p7 bra PT_CB_XN; bra PT_CB_HIZOK;
+    setp.eq.u32 %p6, %r21, 3; @!%p6 bra PT_HZ4; setp.gt.f32 %p7, %f30, %f52; @%p7 bra PT_CB_XN; bra PT_CB_HIZOK;
 PT_HZ4:
     setp.eq.u32 %p6, %r21, 4; @!%p6 bra PT_HZ6; setp.le.f32 %p7, %f31, %f51; @%p7 bra PT_CB_XN; bra PT_CB_HIZOK;
 PT_HZ6:
-    setp.eq.u32 %p6, %r21, 6; @!%p6 bra PT_CB_HIZOK; mov.b32 %r36, %f31; and.b32 %r36, %r36, 0x7FFFFFFF; add.u32 %r36, %r36, 16; mov.b32 %r37, %f51; and.b32 %r37, %r37, 0x7FFFFFFF; setp.lt.u32 %p7, %r36, %r37; @%p7 bra PT_CB_XN;
+    setp.eq.u32 %p6, %r21, 6; @!%p6 bra PT_CB_HIZOK; setp.lt.f32 %p7, %f31, %f51; @%p7 bra PT_CB_XN;
 PT_CB_HIZOK:
 
     mul.wide.u32 %rd2, %r35, 4; add.u64 %rd2, tile_counts_ptr, %rd2;
@@ -1123,11 +1122,11 @@ M_BIG_K_LOOP:
     ld.global.nc.v2.f32 {%f51, %f52}, [%rd16];
     setp.eq.u32 %p6, %r81, 1; @!%p6 bra M_BHZ3; setp.ge.f32 %p7, %f30, %f52; @%p7 bra M_BIG_K_NEXT; bra M_BIG_HIZOK;
 M_BHZ3:
-    setp.eq.u32 %p6, %r81, 3; @!%p6 bra M_BHZ4; mov.b32 %r64, %f30; and.b32 %r64, %r64, 0x7FFFFFFF; mov.b32 %r65, %f52; and.b32 %r65, %r65, 0x7FFFFFFF; add.u32 %r65, %r65, 16; setp.gt.u32 %p7, %r64, %r65; @%p7 bra M_BIG_K_NEXT; bra M_BIG_HIZOK;
+    setp.eq.u32 %p6, %r81, 3; @!%p6 bra M_BHZ4; setp.gt.f32 %p7, %f30, %f52; @%p7 bra M_BIG_K_NEXT; bra M_BIG_HIZOK;
 M_BHZ4:
     setp.eq.u32 %p6, %r81, 4; @!%p6 bra M_BHZ6; setp.le.f32 %p7, %f31, %f51; @%p7 bra M_BIG_K_NEXT; bra M_BIG_HIZOK;
 M_BHZ6:
-    setp.eq.u32 %p6, %r81, 6; @!%p6 bra M_BIG_HIZOK; mov.b32 %r64, %f31; and.b32 %r64, %r64, 0x7FFFFFFF; add.u32 %r64, %r64, 16; mov.b32 %r65, %f51; and.b32 %r65, %r65, 0x7FFFFFFF; setp.lt.u32 %p7, %r64, %r65; @%p7 bra M_BIG_K_NEXT;
+    setp.eq.u32 %p6, %r81, 6; @!%p6 bra M_BIG_HIZOK; setp.lt.f32 %p7, %f31, %f51; @%p7 bra M_BIG_K_NEXT;
 M_BIG_HIZOK:
     mul.wide.u32 %rd16, %r63, 4; add.u64 %rd16, %rd3, %rd16;
     atom.global.add.u32 %r64, [%rd16], 1;
@@ -1276,13 +1275,8 @@ M_F_AFTER_LOAD_PX:
     setp.ge.f32 %p10, %f11, %f1; setp.le.f32 %p12, %f11, %f2; and.pred %p10, %p10, %p12;
     or.pred %p9, %p9, %p10; and.pred %p9, %p9, %p7; // %p9 = pixel_active
 
-    // eff_ref_d with 16-ULP band + best_d with CuRast micro-tri vis
+    // Exact IEEE-754 eff_ref_d + best_d with CuRast micro-tri vis (no artificial ULP slack)
     mov.f32 %f12, %f11;
-    setp.eq.u32 %p10, %r30, 6; @!%p10 bra M_F_U3;
-    mov.b32 %r46, %f11; and.b32 %r46, %r46, 0x7FFFFFFF; setp.gt.u32 %p12, %r46, 16; sub.u32 %r47, %r46, 16; selp.u32 %r47, %r47, 0, %p12; mov.b32 %f12, %r47;
-M_F_U3:
-    setp.eq.u32 %p10, %r30, 3; @!%p10 bra M_F_BD;
-    mov.b32 %r46, %f11; and.b32 %r46, %r46, 0x7FFFFFFF; setp.lt.u32 %p12, %r46, 0x3F7FFFF0; add.u32 %r47, %r46, 16; selp.u32 %r47, %r47, 0x3F800000, %p12; mov.b32 %f12, %r47;
 M_F_BD:
     mov.f32 %f13, %f12;
     setp.ne.u64 %p10, %rd15, 0xFFFFFFFFFFFFFFFF; and.pred %p10, %p10, %p7; and.pred %p10, %p10, %p11;
@@ -1340,17 +1334,15 @@ M_F_BLOOP:
     ld.global.nc.v4.f32 {%f32, %f33, %f34, %f35}, [%rd16+48];
     ld.global.nc.u32    %r54,                     [%rd16+76];
 
-    // Loader-time Hi-Z cull
+    // Loader-time Hi-Z cull (exact IEEE-754)
     @!%p3 bra M_F_HC4;
     min.f32 %f36, %f22, %f26; min.f32 %f36, %f36, %f30; max.f32 %f36, %f36, 0f00000000; min.f32 %f36, %f36, 0f3F800000;
-    mov.b32 %r55, %f36; and.b32 %r55, %r55, 0x7FFFFFFF; mov.b32 %r56, %f18; and.b32 %r56, %r56, 0x7FFFFFFF; add.u32 %r56, %r56, 16;
-    setp.gt.u32 %p12, %r55, %r56; @%p12 bra M_F_ALOAD;
+    setp.gt.f32 %p12, %f36, %f18; @%p12 bra M_F_ALOAD;
     bra M_F_HOK;
 M_F_HC4:
     @!%p4 bra M_F_HOK;
     max.f32 %f36, %f22, %f26; max.f32 %f36, %f36, %f30; max.f32 %f36, %f36, 0f00000000; min.f32 %f36, %f36, 0f3F800000;
-    mov.b32 %r55, %f36; and.b32 %r55, %r55, 0x7FFFFFFF; add.u32 %r55, %r55, 16; mov.b32 %r56, %f17; and.b32 %r56, %r56, 0x7FFFFFFF;
-    setp.lt.u32 %p12, %r55, %r56; @%p12 bra M_F_ALOAD;
+    setp.lt.f32 %p12, %f36, %f17; @%p12 bra M_F_ALOAD;
 M_F_HOK:
 
     and.b32 %r55, %r54, 0xFFFF; cvt.rn.f32.u32 %f37, %r55;
@@ -1427,7 +1419,8 @@ M_F_TLOOP:
     mov.u32 %r55, s_zinv; add.u32 %r55, %r55, %r54; ld.shared.v4.f32 {%f48, %f49, %f50, %f51}, [%r55];
     mul.f32 %f55, %f55, %f51; mul.f32 %f56, %f56, %f51;
     add.f32 %f57, %f55, %f56; sub.f32 %f57, 0f3F800000, %f57;
-    mul.f32 %f58, %f55, %f48; fma.rn.f32 %f58, %f56, %f49, %f58; fma.rn.f32 %f58, %f57, %f50, %f58;
+    sub.f32 %f49, %f49, %f48; sub.f32 %f50, %f50, %f48;
+    fma.rn.f32 %f58, %f56, %f49, %f48; fma.rn.f32 %f58, %f57, %f50, %f58;
     max.f32 %f58, %f58, 0f00000000; min.f32 %f58, %f58, 0f3F800000;
 
     @!%p3 bra M_F_DT4;
@@ -1445,8 +1438,7 @@ M_F_DTOTH:
     setp.eq.u32 %p12, %r30, 7; @%p12 bra M_F_DOK;
     setp.eq.u32 %p12, %r30, 5; @!%p12 bra M_F_DTEQ; setp.eq.f32 %p13, %f58, %f11; @%p13 bra M_F_TNEXT; bra M_F_DOK;
 M_F_DTEQ:
-    mov.b32 %r59, %f58; and.b32 %r59, %r59, 0x7FFFFFFF; mov.b32 %r60, %f11; and.b32 %r60, %r60, 0x7FFFFFFF;
-    sub.s32 %r61, %r59, %r60; abs.s32 %r61, %r61; setp.gt.u32 %p13, %r61, 16; @%p13 bra M_F_TNEXT;
+    setp.ne.f32 %p13, %f58, %f11; @%p13 bra M_F_TNEXT;
 
 M_F_DOK:
     and.b32 %r59, %r58, 0x1FFFFFFF;

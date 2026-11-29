@@ -181,15 +181,12 @@ void emit_nanite_mat_tiles(uint tile_id, uint local_tid, bool has_hit, uint64_t 
 
 bool depth_pass(float d, float ref_d, uint op) {
     if (op == 0u) return false;
-    if (op == 1u) return d < ref_d;
-    if (op == 4u) return d > ref_d;
+    if (op == 1u) return d <  ref_d;
+    if (op == 2u) return d == ref_d;
+    if (op == 3u) return d <= ref_d;
+    if (op == 4u) return d >  ref_d;
     if (op == 5u) return d != ref_d;
-    if (op == 7u) return true;
-    uint du = floatBitsToUint(d) & 0x7FFFFFFFu;
-    uint ru = floatBitsToUint(ref_d) & 0x7FFFFFFFu;
-    if (op == 2u) return (du >= ru ? (du - ru) : (ru - du)) <= 16u;
-    if (op == 3u) return du <= ru + 16u;
-    if (op == 6u) return du + 16u >= ru;
+    if (op == 6u) return d >= ref_d;
     return true;
 }
 
@@ -430,22 +427,13 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
     bool has_more = false;
     uint bin_base = tile_id * pc.max_tris_per_tile;
 
-    // Intra-tile Early-Z best_d (accounts for existing CuRast micro-tri hit in vis_px
-    // + 16-ULP cross-pass invariance band for EQUAL/LEQUAL/GEQUAL Depth-PrePass -> G-Buffer!)
-    float eff_ref_d = ref_d;
-    if (dop == 6u) {
-        uint ru = floatBitsToUint(ref_d) & 0x7FFFFFFFu;
-        eff_ref_d = (ru > 16u) ? uintBitsToFloat(ru - 16u) : 0.0;
-    } else if (dop == 3u) {
-        uint ru = floatBitsToUint(ref_d) & 0x7FFFFFFFu;
-        eff_ref_d = (ru < 0x3F800000u - 16u) ? uintBitsToFloat(ru + 16u) : 1.0;
-    }
-    float best_d = eff_ref_d;
+    // Intra-tile Early-Z best_d (exact IEEE-754 Vulkan depth semantics + existing CuRast/overflow hit in vis_px!)
+    float best_d = ref_d;
     if (in_bounds && best != 0xFFFFFFFFFFFFFFFFul && (hiz_less || hiz_greater)) {
         uint raw_d = uint(best >> 32);
         if (raw_d <= 0x3F800000u) {
             float vis_d = uintBitsToFloat(greater_wins ? (0x3F800000u - raw_d) : raw_d);
-            best_d = hiz_less ? min(eff_ref_d, vis_d) : max(eff_ref_d, vis_d);
+            best_d = hiz_less ? min(ref_d, vis_d) : max(ref_d, vis_d);
         }
     }
 
@@ -511,8 +499,6 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
                         float tri_min_z = clamp(min(t.v0.z, min(t.v1.z, t.v2.z)), 0.0, 1.0);
                         if (!tightened && dop == 1u) {
                             if (tri_min_z >= tile_zmax) pass = false;
-                        } else if (!tightened && dop == 3u) {
-                            if ((floatBitsToUint(tri_min_z) & 0x7FFFFFFFu) > (floatBitsToUint(tile_zmax) & 0x7FFFFFFFu) + 16u) pass = false;
                         } else {
                             if (tri_min_z > tile_zmax) pass = false;
                         }
@@ -520,19 +506,15 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
                         float tri_max_z = clamp(max(t.v0.z, max(t.v1.z, t.v2.z)), 0.0, 1.0);
                         if (!tightened && dop == 4u) {
                             if (tri_max_z <= tile_zmin) pass = false;
-                        } else if (!tightened && dop == 6u) {
-                            if ((floatBitsToUint(tri_max_z) & 0x7FFFFFFFu) + 16u < (floatBitsToUint(tile_zmin) & 0x7FFFFFFFu)) pass = false;
                         } else {
                             if (tri_max_z < tile_zmin) pass = false;
                         }
                     } else if (hiz_equal) {
                         float tri_min_z = clamp(min(t.v0.z, min(t.v1.z, t.v2.z)), 0.0, 1.0);
                         float tri_max_z = clamp(max(t.v0.z, max(t.v1.z, t.v2.z)), 0.0, 1.0);
-                        uint tmin_u = floatBitsToUint(tri_min_z) & 0x7FFFFFFFu;
-                        uint tmax_u = floatBitsToUint(tri_max_z) & 0x7FFFFFFFu;
-                        uint hmin_u = floatBitsToUint(clamp(tile_zmin, 0.0, 1.0)) & 0x7FFFFFFFu;
-                        uint hmax_u = floatBitsToUint(clamp(tile_zmax, 0.0, 1.0)) & 0x7FFFFFFFu;
-                        if ((tmax_u + 16u < hmin_u) || (tmin_u > hmax_u + 16u)) pass = false;
+                        float hmin = clamp(tile_zmin, 0.0, 1.0);
+                        float hmax = clamp(tile_zmax, 0.0, 1.0);
+                        if (tri_max_z < hmin || tri_min_z > hmax) pass = false;
                     }
                     if (pass) {
                         float maxy_f = float(t.idx.w & 0xFFFFu);
@@ -578,7 +560,7 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
                     float l0 = e0 * zi.w;
                     float l1 = e1 * zi.w;
                     float l2 = 1.0 - l0 - l1;
-                    float d = clamp(l0 * zi.x + l1 * zi.y + l2 * zi.z, 0.0, 1.0);
+                    float d = clamp(zi.x + (zi.y - zi.x) * l1 + (zi.z - zi.x) * l2, 0.0, 1.0);
                     if (!(d >= 0.0 && d <= 1.0)) continue;
 
                     // v1.6 Mode 6: 1-Pass Inline Stencil-Only Rasterization (exact front+back Z-fail/Z-pass in registers!)
