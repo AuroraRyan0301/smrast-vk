@@ -1275,10 +1275,29 @@ struct ReflectedIO {
 };
 
 static std::string glsl_type_str(spvc_basetype bt, uint32_t vecsize) {
-    if (bt == SPVC_BASETYPE_INT32)  return (vecsize == 1) ? "int"    : ("ivec" + std::to_string(vecsize));
-    if (bt == SPVC_BASETYPE_UINT32) return (vecsize == 1) ? "uint"   : ("uvec" + std::to_string(vecsize));
-    if (bt == SPVC_BASETYPE_FP64)   return (vecsize == 1) ? "double" : ("dvec" + std::to_string(vecsize));
+    if (bt == SPVC_BASETYPE_INT32)  return (vecsize == 1) ? "int"       : ("ivec"   + std::to_string(vecsize));
+    if (bt == SPVC_BASETYPE_UINT32) return (vecsize == 1) ? "uint"      : ("uvec"   + std::to_string(vecsize));
+    if (bt == SPVC_BASETYPE_FP64)   return (vecsize == 1) ? "double"    : ("dvec"   + std::to_string(vecsize));
+    if (bt == SPVC_BASETYPE_FP16)   return (vecsize == 1) ? "float16_t" : ("f16vec" + std::to_string(vecsize));
+    if (bt == SPVC_BASETYPE_INT16)  return (vecsize == 1) ? "int16_t"   : ("i16vec" + std::to_string(vecsize));
+    if (bt == SPVC_BASETYPE_UINT16) return (vecsize == 1) ? "uint16_t"  : ("u16vec" + std::to_string(vecsize));
     return (vecsize == 1) ? "float" : ("vec" + std::to_string(vecsize));
+}
+
+static void emit_io_type_exts(std::ostringstream& ss, const std::string& user_exts,
+                              const std::vector<ReflectedIO>& ins, const std::vector<ReflectedIO>& outs) {
+    bool need_f16 = false, need_i16 = false;
+    auto scan = [&](const std::vector<ReflectedIO>& v) {
+        for (const auto& io : v) {
+            if (io.basetype == SPVC_BASETYPE_FP16) need_f16 = true;
+            if (io.basetype == SPVC_BASETYPE_INT16 || io.basetype == SPVC_BASETYPE_UINT16) need_i16 = true;
+        }
+    };
+    scan(ins); scan(outs);
+    if (need_f16 && user_exts.find("GL_EXT_shader_explicit_arithmetic_types_float16") == std::string::npos)
+        ss << "#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable\n";
+    if (need_i16 && user_exts.find("GL_EXT_shader_explicit_arithmetic_types_int16") == std::string::npos)
+        ss << "#extension GL_EXT_shader_explicit_arithmetic_types_int16 : enable\n";
 }
 
 struct ReflectedBlockMember {
@@ -1369,7 +1388,7 @@ static bool decompile_spirv(const std::vector<uint32_t>& spv,
                 io.array_size2 = spvc_type_get_array_dimension(t, 1);
             }
             io.glsl_type = (io.columns > 1u)
-                ? ((io.basetype == SPVC_BASETYPE_FP64 ? "dmat" : "mat") + std::to_string(io.columns) + "x" + std::to_string(io.vecsize))
+                ? (std::string(io.basetype == SPVC_BASETYPE_FP64 ? "dmat" : (io.basetype == SPVC_BASETYPE_FP16 ? "f16mat" : "mat")) + std::to_string(io.columns) + "x" + std::to_string(io.vecsize))
                 : glsl_type_str(io.basetype, io.vecsize);
             dst.push_back(io);
         }
@@ -2130,9 +2149,7 @@ static std::string emit_attr_unpack(const ReflectedIO& io, const VkVertexInputAt
 
     auto assign_f4 = [&](const std::string& expr) {
         std::string s = swiz(io.vecsize);
-        if (io.basetype == SPVC_BASETYPE_UINT32)
-            ss << "        " << io.name << " = " << io.glsl_type << "((" << expr << ")" << s << ");\n";
-        else if (io.basetype == SPVC_BASETYPE_INT32)
+        if (io.basetype != SPVC_BASETYPE_FP32)
             ss << "        " << io.name << " = " << io.glsl_type << "((" << expr << ")" << s << ");\n";
         else
             ss << "        " << io.name << " = (" << expr << ")" << s << ";\n";
@@ -2182,19 +2199,23 @@ static std::string emit_attr_unpack(const ReflectedIO& io, const VkVertexInputAt
             assign_f4("vec4(unpackSnorm2x16(" + load_u(0) + "), 0.0, 1.0)"); break;
         case VK_FORMAT_R16G16B16A16_SNORM:
             assign_f4("vec4(unpackSnorm2x16(" + load_u(0) + "), unpackSnorm2x16(" + load_u(1) + "))"); break;
+        case VK_FORMAT_R8_SRGB:
         case VK_FORMAT_R8_UNORM:
             assign_f4("vec4(float((" + load_u_raw(0) + " >> bsh) & 255u) / 255.0, 0.0, 0.0, 1.0)"); break;
         case VK_FORMAT_R8_SNORM:
             ss << "        int s8 = bitfieldExtract(int(" << load_u_raw(0) << "), int(bsh), 8);\n";
             assign_f4("vec4(max(float(s8) / 127.0, -1.0), 0.0, 0.0, 1.0)"); break;
+        case VK_FORMAT_R8G8_SRGB:
         case VK_FORMAT_R8G8_UNORM:
             ss << "        uint p82 = (" << load_u(0) << ") & 0xFFFFu;\n";
             assign_f4("vec4(float(p82 & 255u) / 255.0, float((p82 >> 8u) & 255u) / 255.0, 0.0, 1.0)"); break;
         case VK_FORMAT_R8G8_SNORM:
             ss << "        int s82 = int(" << load_u(0) << ");\n";
             assign_f4("vec4(max(float(bitfieldExtract(s82,0,8))/127.0,-1.0), max(float(bitfieldExtract(s82,8,8))/127.0,-1.0), 0.0, 1.0)"); break;
+        case VK_FORMAT_R8G8B8A8_SRGB:
         case VK_FORMAT_R8G8B8A8_UNORM:
             assign_f4("unpackUnorm4x8(" + load_u(0) + ")"); break;
+        case VK_FORMAT_B8G8R8A8_SRGB:
         case VK_FORMAT_B8G8R8A8_UNORM:
             assign_f4("unpackUnorm4x8(" + load_u(0) + ").bgra"); break;
         case VK_FORMAT_R8G8B8A8_SNORM:
@@ -2273,9 +2294,11 @@ static std::string emit_attr_unpack(const ReflectedIO& io, const VkVertexInputAt
         case VK_FORMAT_R8G8_SSCALED:
             ss << "        int pi82s = int(" << load_u(0) << ");\n";
             assign_f4("vec4(float(bitfieldExtract(pi82s,0,8)), float(bitfieldExtract(pi82s,8,8)), 0.0, 1.0)"); break;
+        case VK_FORMAT_R8G8B8_SRGB:
         case VK_FORMAT_R8G8B8_UNORM:
             ss << "        uint pu83 = " << load_u(0) << ";\n";
             assign_f4("vec4(float(pu83&255u)/255.0, float((pu83>>8u)&255u)/255.0, float((pu83>>16u)&255u)/255.0, 1.0)"); break;
+        case VK_FORMAT_B8G8R8_SRGB:
         case VK_FORMAT_B8G8R8_UNORM:
             ss << "        uint pb83 = " << load_u(0) << ";\n";
             assign_f4("vec4(float((pb83>>16u)&255u)/255.0, float((pb83>>8u)&255u)/255.0, float(pb83&255u)/255.0, 1.0)"); break;
@@ -2309,6 +2332,7 @@ static std::string emit_attr_unpack(const ReflectedIO& io, const VkVertexInputAt
         case VK_FORMAT_B8G8R8_SINT:
             ss << "        int pb83si = int(" << load_u(0) << ");\n";
             assign_i4("ivec4(bitfieldExtract(pb83si,16,8), bitfieldExtract(pb83si,8,8), bitfieldExtract(pb83si,0,8), 1)"); break;
+        case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
         case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
             assign_f4("unpackUnorm4x8(" + load_u(0) + ")"); break;
         case VK_FORMAT_A8B8G8R8_SNORM_PACK32:
@@ -2426,7 +2450,10 @@ static std::string emit_attr_unpack(const ReflectedIO& io, const VkVertexInputAt
 static std::string pack_varying_to_vec4(const std::string& expr, spvc_basetype bt, uint32_t vecsize) {
     std::string e = expr;
     if (bt == SPVC_BASETYPE_INT32)  e = "intBitsToFloat(" + expr + ")";
-    if (bt == SPVC_BASETYPE_UINT32) e = "uintBitsToFloat(" + expr + ")";
+    else if (bt == SPVC_BASETYPE_UINT32) e = "uintBitsToFloat(" + expr + ")";
+    else if (bt == SPVC_BASETYPE_FP16)   e = (vecsize == 1 ? std::string("float(") : ("vec" + std::to_string(vecsize) + "(")) + expr + ")";
+    else if (bt == SPVC_BASETYPE_INT16)  e = "intBitsToFloat(" + (vecsize == 1 ? std::string("int(") : ("ivec" + std::to_string(vecsize) + "(")) + expr + "))";
+    else if (bt == SPVC_BASETYPE_UINT16) e = "uintBitsToFloat(" + (vecsize == 1 ? std::string("uint(") : ("uvec" + std::to_string(vecsize) + "(")) + expr + "))";
     if (vecsize == 4) return "vec4(" + e + ")";
     if (vecsize == 3) return "vec4(" + e + ", 0.0)";
     if (vecsize == 2) return "vec4(" + e + ", 0.0, 0.0)";
@@ -2575,6 +2602,7 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
     std::ostringstream ss;
     ss << "#version 460\n";
     if (!user_exts.empty()) ss << user_exts;
+    emit_io_type_exts(ss, user_exts, inputs, outputs);
     ss << "layout(local_size_x = 64) in;\n\n";
     ss << "struct SmVsParamsData {\n"
        << "    uint vertex_count;\n"
@@ -2724,6 +2752,9 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
                     std::string expr = p->name;
                     if (p->basetype == SPVC_BASETYPE_INT32) expr = "intBitsToFloat(" + expr + ")";
                     else if (p->basetype == SPVC_BASETYPE_UINT32) expr = "uintBitsToFloat(" + expr + ")";
+                    else if (p->basetype == SPVC_BASETYPE_FP16) expr = (p->vecsize == 1 ? std::string("float(") : ("vec" + std::to_string(p->vecsize) + "(")) + expr + ")";
+                    else if (p->basetype == SPVC_BASETYPE_INT16) expr = "intBitsToFloat(" + (p->vecsize == 1 ? std::string("int(") : ("ivec" + std::to_string(p->vecsize) + "(")) + expr + "))";
+                    else if (p->basetype == SPVC_BASETYPE_UINT16) expr = "uintBitsToFloat(" + (p->vecsize == 1 ? std::string("uint(") : ("uvec" + std::to_string(p->vecsize) + "(")) + expr + "))";
                     std::string s = ".";
                     for (uint32_t c = 0; c < p->vecsize && (p->component + c) < 4; ++c) s += comps[p->component + c];
                     ss << "        _v" << s << " = " << expr << ";\n";
@@ -2899,6 +2930,7 @@ bool sm_lower_geometry_spirv(const std::vector<uint32_t>& in_spv,
     std::ostringstream ss;
     ss << "#version 460\n";
     if (!user_exts.empty()) ss << user_exts;
+    emit_io_type_exts(ss, user_exts, inputs, outputs);
     ss << "layout(local_size_x = 64) in;\n\n";
     ss << "layout(std430, set = " << sm_set_idx << ", binding = 0) readonly buffer SmVsVertBuf    { vec4 sm_vs_verts[]; };\n";
     ss << "layout(std430, set = " << sm_set_idx << ", binding = 1) writeonly buffer SmGsVertBuf   { vec4 sm_gs_verts[]; };\n";
@@ -3428,6 +3460,7 @@ bool sm_lower_tess_eval_spirv(const std::vector<uint32_t>& in_spv,
     std::ostringstream ss;
     ss << "#version 460\n";
     if (!user_exts.empty()) ss << user_exts;
+    emit_io_type_exts(ss, user_exts, inputs, outputs);
     ss << "layout(local_size_x = 64) in;\n\n";
     ss << "layout(std430, set = " << sm_set_idx << ", binding = 0) readonly buffer SmVsVertBuf { vec4 sm_vs_verts[]; };\n";
     ss << "layout(std430, set = " << sm_set_idx << ", binding = 1) writeonly buffer SmGsVertBuf { vec4 sm_out_verts[]; };\n";
@@ -3768,7 +3801,7 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
     body = rewrite_texture_calls(body);
     body = std::regex_replace(body, std::regex(R"(\bdemote\s*;)"), "{ sm_discarded = true; sm_gl_HelperInvocation = true; }");
     body = std::regex_replace(body, std::regex(R"(\bdiscard\s*;)"), "{ sm_discarded = true; sm_gl_HelperInvocation = true; }");
-    bool has_discard = (body.find("sm_discarded = true;") != std::string::npos);
+    bool has_discard = (body.find("sm_discarded = true;") != std::string::npos) || hints.line_stipple;
     if (out_fs_has_discard)  *out_fs_has_discard  = has_discard;
     if (out_fs_writes_depth) *out_fs_writes_depth = uses_frag_depth;
     body = std::regex_replace(body, std::regex(R"(\bvoid\s+main\s*\(\s*\))"), "void sm_user_fs_main()");
@@ -3946,6 +3979,7 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
     if (use_bindless_set) ss << "#extension GL_EXT_nonuniform_qualifier : require\n";
     if (use_bindless_bda) ss << "#extension GL_EXT_buffer_reference : require\n";
     if (!user_exts.empty()) ss << user_exts;
+    emit_io_type_exts(ss, user_exts, inputs, outputs);
     ss << "layout(local_size_x = 256) in;\n\n";
     if (use_bindless_bda) {
         ss << "layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SmBdaU32 { uint w[]; };\n";
@@ -4007,6 +4041,7 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
        << "    uint  view_index;\n"
        << "    uint  ws_cursor_idx;\n"
        << "    uint  mat_filter_id;\n"
+       << "    uint  line_stipple_cfg;\n"
        << "} sm_fs;\n";
     ss << "shared SmTriSetup sm_fq_tris[16];\n";
     ss << "shared vec3 sm_fq_u0[16];\n";
@@ -4284,6 +4319,15 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
         else if (io.vecsize == 3) ss << "vec4(" << io.name << ", 1.0);\n";
         else if (io.vecsize == 2) ss << "vec4(" << io.name << ", 0.0, 1.0);\n";
         else ss << "vec4(float(" << io.name << "), 0.0, 0.0, 1.0);\n";
+        if (hints.line_smooth) {
+            ss << "            if ((sm_fs.line_stipple_cfg & (1u << 26u)) != 0u && sm_fs.vert_stride_vec4 >= 16u) {\n"
+               << "                float _v0 = sm_clip_verts[vi0 + 15u].y;\n"
+               << "                float _vp = _v0 + (sm_clip_verts[vi1 + 15u].y - _v0) * l1 + (sm_clip_verts[vi2 + 15u].y - _v0) * l2;\n"
+               << "                float _hw = sm_clip_verts[vi0 + 15u].w;\n"
+               << "                float _cov = clamp((_hw + 0.6 - abs(_vp)) / 1.2, 0.0, 1.0);\n"
+               << "                out_c.a *= _cov;\n"
+               << "            }\n";
+        }
         if (ben) {
             ss << "            vec4 src1_c = ";
             if (rt_i == 0 && dual_src1) {
@@ -4833,18 +4877,27 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
                 ss << "            " << dst_var << " = floatBitsToInt(sm_clip_verts[vi0 + " << off << "u]" << s << ");\n";
             } else if (io.basetype == SPVC_BASETYPE_UINT32) {
                 ss << "            " << dst_var << " = floatBitsToUint(sm_clip_verts[vi0 + " << off << "u]" << s << ");\n";
-            } else if (io.is_flat) {
-                ss << "            " << dst_var << " = sm_clip_verts[vi0 + " << off << "u]" << s << ";\n";
-            } else if (io.is_noperspective) {
-                ss << "            vec4 _v0 = sm_clip_verts[vi0 + " << off << "u];\n"
-                   << "            vec4 interp = _v0 + (sm_clip_verts[vi1 + " << off << "u] - _v0) * l1 + "
-                   << "(sm_clip_verts[vi2 + " << off << "u] - _v0) * l2;\n";
-                ss << "            " << dst_var << " = interp" << s << ";\n";
+            } else if (io.basetype == SPVC_BASETYPE_INT16) {
+                ss << "            " << dst_var << " = " << glsl_type_str(io.basetype, io.vecsize) << "(floatBitsToInt(sm_clip_verts[vi0 + " << off << "u]" << s << "));\n";
+            } else if (io.basetype == SPVC_BASETYPE_UINT16) {
+                ss << "            " << dst_var << " = " << glsl_type_str(io.basetype, io.vecsize) << "(floatBitsToUint(sm_clip_verts[vi0 + " << off << "u]" << s << "));\n";
             } else {
-                ss << "            vec4 _v0 = sm_clip_verts[vi0 + " << off << "u];\n"
-                   << "            vec4 interp = _v0 + (sm_clip_verts[vi1 + " << off << "u] - _v0) * b1 + "
-                   << "(sm_clip_verts[vi2 + " << off << "u] - _v0) * b2;\n";
-                ss << "            " << dst_var << " = interp" << s << ";\n";
+                std::string cp = (io.basetype == SPVC_BASETYPE_FP16 || io.basetype == SPVC_BASETYPE_FP64)
+                    ? (glsl_type_str(io.basetype, io.vecsize) + "(") : "";
+                std::string cs = cp.empty() ? "" : ")";
+                if (io.is_flat) {
+                    ss << "            " << dst_var << " = " << cp << "sm_clip_verts[vi0 + " << off << "u]" << s << cs << ";\n";
+                } else if (io.is_noperspective) {
+                    ss << "            vec4 _v0 = sm_clip_verts[vi0 + " << off << "u];\n"
+                       << "            vec4 interp = _v0 + (sm_clip_verts[vi1 + " << off << "u] - _v0) * l1 + "
+                       << "(sm_clip_verts[vi2 + " << off << "u] - _v0) * l2;\n";
+                    ss << "            " << dst_var << " = " << cp << "interp" << s << cs << ";\n";
+                } else {
+                    ss << "            vec4 _v0 = sm_clip_verts[vi0 + " << off << "u];\n"
+                       << "            vec4 interp = _v0 + (sm_clip_verts[vi1 + " << off << "u] - _v0) * b1 + "
+                       << "(sm_clip_verts[vi2 + " << off << "u] - _v0) * b2;\n";
+                    ss << "            " << dst_var << " = " << cp << "interp" << s << cs << ";\n";
+                }
             }
             ss << "        }\n";
         }
@@ -4911,6 +4964,17 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
         ss << "        if (subgroupAny(lane_active)) { sm_user_fs_main(); }\n";
     } else {
         ss << "        sm_user_fs_main();\n";
+    }
+    if (hints.line_stipple) {
+        ss << "        if (lane_active && !sm_discarded && (sm_fs.line_stipple_cfg & (1u << 25u)) != 0u && sm_fs.vert_stride_vec4 >= 16u) {\n"
+           << "            float _u0 = sm_clip_verts[vi0 + 15u].x;\n"
+           << "            float _u = _u0 + (sm_clip_verts[vi1 + 15u].x - _u0) * l1 + (sm_clip_verts[vi2 + 15u].x - _u0) * l2;\n"
+           << "            uint _sf = max((sm_fs.line_stipple_cfg >> 16u) & 0x1FFu, 1u);\n"
+           << "            uint _sp = sm_fs.line_stipple_cfg & 0xFFFFu;\n"
+           << "            uint _sc = uint(max(_u, 0.0));\n"
+           << "            uint _sb = (_sc / _sf) & 15u;\n"
+           << "            if (((_sp >> _sb) & 1u) == 0u) sm_discarded = true;\n"
+           << "        }\n";
     }
     if (has_discard) {
         ss << "        if (lane_active && (sm_fs.mat_filter_id & 0x10000000u) != 0u) {\n";

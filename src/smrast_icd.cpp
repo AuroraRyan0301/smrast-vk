@@ -447,6 +447,8 @@ static VKAPI_ATTR void VKAPI_CALL sm_GetPhysicalDeviceProperties2(VkPhysicalDevi
             tfp->transformFeedbackStreamsLinesTriangles = VK_TRUE;
             tfp->transformFeedbackRasterizationStreamSelect = VK_TRUE;
             tfp->transformFeedbackDraw = VK_TRUE;
+        } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_PROPERTIES_EXT) {
+            reinterpret_cast<VkPhysicalDeviceLineRasterizationPropertiesEXT*>(next)->lineSubPixelPrecisionBits = 8u;
         }
     }
 }
@@ -513,6 +515,9 @@ static VKAPI_ATTR void VKAPI_CALL sm_GetPhysicalDeviceFeatures2(VkPhysicalDevice
             v11->multiview = VK_TRUE;
             v11->multiviewGeometryShader = VK_TRUE;
             v11->multiviewTessellationShader = VK_TRUE;
+            v11->storageInputOutput16 = VK_TRUE;
+        } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES) {
+            reinterpret_cast<VkPhysicalDevice16BitStorageFeatures*>(next)->storageInputOutput16 = VK_TRUE;
         } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES) {
             auto* mv = reinterpret_cast<VkPhysicalDeviceMultiviewFeatures*>(next);
             mv->multiview = VK_TRUE;
@@ -547,34 +552,74 @@ static VKAPI_ATTR void VKAPI_CALL sm_GetPhysicalDeviceFeatures2(VkPhysicalDevice
             reinterpret_cast<VkPhysicalDeviceIndexTypeUint8FeaturesEXT*>(next)->indexTypeUint8 = VK_TRUE;
         } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT) {
             reinterpret_cast<VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT*>(next)->dynamicRenderingUnusedAttachments = VK_TRUE;
+        } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT) {
+            auto* lr = reinterpret_cast<VkPhysicalDeviceLineRasterizationFeaturesEXT*>(next);
+            lr->rectangularLines         = VK_TRUE;
+            lr->bresenhamLines           = VK_TRUE;
+            lr->smoothLines              = VK_TRUE;
+            lr->stippledRectangularLines = VK_TRUE;
+            lr->stippledBresenhamLines   = VK_TRUE;
+            lr->stippledSmoothLines      = VK_TRUE;
         }
     }
+}
+
+static inline bool is_depth_format(VkFormat f) {
+    return f == VK_FORMAT_D16_UNORM || f == VK_FORMAT_D32_SFLOAT ||
+           f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+           f == VK_FORMAT_D16_UNORM_S8_UINT || f == VK_FORMAT_X8_D24_UNORM_PACK32 ||
+           f == VK_FORMAT_S8_UINT;
+}
+static inline bool is_stencil_format(VkFormat f) {
+    return f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+           f == VK_FORMAT_D16_UNORM_S8_UINT || f == VK_FORMAT_S8_UINT;
+}
+
+static inline uint32_t sm_virtual_qf_count(const SmPhysicalDevice* spd) {
+    return (spd->backend_compute_qcount >= 2u) ? 2u : 1u;
 }
 
 static VKAPI_ATTR void VKAPI_CALL sm_GetPhysicalDeviceQueueFamilyProperties(
         VkPhysicalDevice pd, uint32_t* pCount, VkQueueFamilyProperties* pProps) {
     auto* spd = reinterpret_cast<SmPhysicalDevice*>(pd);
-    // Expose 1 unified virtual queue family advertising GRAPHICS | COMPUTE | TRANSFER [| SPARSE_BINDING]
-    // backed by up to 4 real independent hardware compute queues on H20 qf[2] (zero cross-queue timeline deadlocks!).
-    if (!pProps) { *pCount = 1; return; }
-    if (*pCount >= 1) {
+    // Expose virtual queue families backed by independent hardware compute queues:
+    //   qf[0]: GRAPHICS | COMPUTE | TRANSFER [| SPARSE_BINDING]
+    //   qf[1]: COMPUTE | TRANSFER (dedicated compute-only family when backend_compute_qcount >= 2)
+    uint32_t nqf = sm_virtual_qf_count(spd);
+    if (!pProps) { *pCount = nqf; return; }
+    uint32_t total_q = std::max(1u, std::min(spd->backend_compute_qcount, 8u));
+    uint32_t q0_cnt  = (nqf == 2u) ? std::max(1u, total_q / 2u) : total_q;
+    uint32_t q1_cnt  = (nqf == 2u) ? std::max(1u, total_q - q0_cnt) : 0u;
+    uint32_t copy = std::min(*pCount, nqf);
+    if (copy >= 1u) {
         pProps[0].queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT |
                                (spd->backend_has_sparse ? (VkQueueFlags)VK_QUEUE_SPARSE_BINDING_BIT : (VkQueueFlags)0);
-        pProps[0].queueCount = std::max(1u, std::min(spd->backend_compute_qcount, 8u));
+        pProps[0].queueCount = q0_cnt;
         pProps[0].timestampValidBits = 64;
         pProps[0].minImageTransferGranularity = {1, 1, 1};
-        *pCount = 1;
     }
+    if (copy >= 2u) {
+        pProps[1].queueFlags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
+        pProps[1].queueCount = q1_cnt;
+        pProps[1].timestampValidBits = 64;
+        pProps[1].minImageTransferGranularity = {1, 1, 1};
+    }
+    *pCount = copy;
 }
 
 static VKAPI_ATTR void VKAPI_CALL sm_GetPhysicalDeviceQueueFamilyProperties2(
         VkPhysicalDevice pd, uint32_t* pCount, VkQueueFamilyProperties2* pProps) {
-    if (!pProps) { *pCount = 1; return; }
-    if (*pCount >= 1) {
-        uint32_t one = 1;
-        sm_GetPhysicalDeviceQueueFamilyProperties(pd, &one, &pProps[0].queueFamilyProperties);
-        *pCount = 1;
+    auto* spd = reinterpret_cast<SmPhysicalDevice*>(pd);
+    uint32_t nqf = sm_virtual_qf_count(spd);
+    if (!pProps) { *pCount = nqf; return; }
+    VkQueueFamilyProperties tmp[2]{};
+    uint32_t copy = std::min(*pCount, nqf);
+    uint32_t tmp_n = copy;
+    sm_GetPhysicalDeviceQueueFamilyProperties(pd, &tmp_n, tmp);
+    for (uint32_t i = 0; i < tmp_n; ++i) {
+        pProps[i].queueFamilyProperties = tmp[i];
     }
+    *pCount = tmp_n;
 }
 
 static VKAPI_ATTR void VKAPI_CALL sm_GetPhysicalDeviceMemoryProperties(VkPhysicalDevice pd, VkPhysicalDeviceMemoryProperties* m) {
@@ -586,6 +631,13 @@ static VKAPI_ATTR void VKAPI_CALL sm_GetPhysicalDeviceMemoryProperties2(VkPhysic
     auto* spd = reinterpret_cast<SmPhysicalDevice*>(pd);
     spd->inst->fn.GetPhysicalDeviceMemoryProperties2(spd->real_pd, m);
     m->memoryProperties = spd->mem_props;
+}
+
+static inline bool sm_format_is_srgb_vertex(VkFormat f) {
+    return f == VK_FORMAT_R8_SRGB || f == VK_FORMAT_R8G8_SRGB ||
+           f == VK_FORMAT_R8G8B8_SRGB || f == VK_FORMAT_B8G8R8_SRGB ||
+           f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_B8G8R8A8_SRGB ||
+           f == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
 }
 
 static VKAPI_ATTR void VKAPI_CALL sm_GetPhysicalDeviceFormatProperties(VkPhysicalDevice pd, VkFormat fmt, VkFormatProperties* p) {
@@ -603,6 +655,8 @@ static VKAPI_ATTR void VKAPI_CALL sm_GetPhysicalDeviceFormatProperties(VkPhysica
         fmt == VK_FORMAT_D32_SFLOAT_S8_UINT || fmt == VK_FORMAT_D16_UNORM_S8_UINT ||
         fmt == VK_FORMAT_X8_D24_UNORM_PACK32 || fmt == VK_FORMAT_S8_UINT)
         p->optimalTilingFeatures |= VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    if (sm_format_is_srgb_vertex(fmt))
+        p->bufferFeatures |= VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
 }
 
 static VKAPI_ATTR void VKAPI_CALL sm_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice pd, VkFormat fmt, VkFormatProperties2* p) {
@@ -626,11 +680,15 @@ static VKAPI_ATTR void VKAPI_CALL sm_GetPhysicalDeviceFormatProperties2(VkPhysic
         fmt == VK_FORMAT_X8_D24_UNORM_PACK32 || fmt == VK_FORMAT_S8_UINT)
         extra |= VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
     p->formatProperties.optimalTilingFeatures |= extra;
+    if (sm_format_is_srgb_vertex(fmt))
+        p->formatProperties.bufferFeatures |= VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
     for (auto* next = reinterpret_cast<VkBaseOutStructure*>(p->pNext); next; next = next->pNext) {
         if (next->sType == VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3) {
             auto* fp3 = reinterpret_cast<VkFormatProperties3*>(next);
             fp3->optimalTilingFeatures &= ~((VkFormatFeatureFlags2)VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT);
             fp3->optimalTilingFeatures |= (VkFormatFeatureFlags2)extra | VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT;
+            if (sm_format_is_srgb_vertex(fmt))
+                fp3->bufferFeatures |= VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
         }
     }
 }
@@ -639,17 +697,31 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_GetPhysicalDeviceImageFormatProperties(
         VkPhysicalDevice pd, VkFormat fmt, VkImageType type, VkImageTiling tiling,
         VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties* p) {
     auto* spd = reinterpret_cast<SmPhysicalDevice*>(pd);
-    VkImageUsageFlags bu = (usage & ~(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+    VkImageUsageFlags bu = (usage & ~(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                                      VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT))
                          | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    return spd->inst->fn.GetPhysicalDeviceImageFormatProperties(spd->real_pd, fmt, type, tiling, bu, flags, p);
+    if (usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) bu |= VK_IMAGE_USAGE_SAMPLED_BIT;
+    VkFormat bfmt = fmt;
+    VkImageCreateFlags bflags = flags;
+    if (is_depth_format(fmt)) {
+        bfmt = (fmt == VK_FORMAT_S8_UINT) ? VK_FORMAT_R8_UINT : VK_FORMAT_R32_SFLOAT;
+        bflags &= ~VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    }
+    return spd->inst->fn.GetPhysicalDeviceImageFormatProperties(spd->real_pd, bfmt, type, tiling, bu, bflags, p);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL sm_GetPhysicalDeviceImageFormatProperties2(
         VkPhysicalDevice pd, const VkPhysicalDeviceImageFormatInfo2* info, VkImageFormatProperties2* p) {
     auto* spd = reinterpret_cast<SmPhysicalDevice*>(pd);
     VkPhysicalDeviceImageFormatInfo2 bi = *info;
-    bi.usage = (bi.usage & ~(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+    bi.usage = (bi.usage & ~(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                             VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT))
              | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (info->usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) bi.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (is_depth_format(bi.format)) {
+        bi.format = (bi.format == VK_FORMAT_S8_UINT) ? VK_FORMAT_R8_UINT : VK_FORMAT_R32_SFLOAT;
+        bi.flags &= ~VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    }
     auto fn = (PFN_vkGetPhysicalDeviceImageFormatProperties2)spd->inst->fn.gipa(spd->inst->real_inst, "vkGetPhysicalDeviceImageFormatProperties2");
     if (fn) return fn(spd->real_pd, &bi, p);
     return sm_GetPhysicalDeviceImageFormatProperties(pd, bi.format, bi.type, bi.tiling, bi.usage, bi.flags, &p->imageFormatProperties);
@@ -835,6 +907,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_EnumerateDeviceExtensionProperties(
     std::vector<VkExtensionProperties> exts;
     exts.reserve(64);
     bool has_sc = false, has_scm = false, has_lson = false, has_m5 = false, has_m6 = false, has_drua = false;
+    bool has_lr_ext = false, has_lr_khr = false;
     for (const auto& e : raw_exts) {
         if (!is_allowed(e.extensionName)) continue;
         if (strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) has_sc = true;
@@ -843,6 +916,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_EnumerateDeviceExtensionProperties(
         if (strcmp(e.extensionName, VK_KHR_MAINTENANCE_5_EXTENSION_NAME) == 0) has_m5 = true;
         if (strcmp(e.extensionName, VK_KHR_MAINTENANCE_6_EXTENSION_NAME) == 0) has_m6 = true;
         if (strcmp(e.extensionName, "VK_EXT_dynamic_rendering_unused_attachments") == 0) has_drua = true;
+        if (strcmp(e.extensionName, "VK_EXT_line_rasterization") == 0) has_lr_ext = true;
+        if (strcmp(e.extensionName, "VK_KHR_line_rasterization") == 0) has_lr_khr = true;
         exts.push_back(e);
     }
     auto add_ext = [&](const char* name, uint32_t ver) {
@@ -851,12 +926,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_EnumerateDeviceExtensionProperties(
         ep.specVersion = ver;
         exts.push_back(ep);
     };
-    if (!has_sc)   add_ext(VK_KHR_SWAPCHAIN_EXTENSION_NAME, 70);
-    if (!has_scm)  add_ext("VK_KHR_swapchain_mutable_format", 1);
-    if (!has_lson) add_ext("VK_KHR_load_store_op_none", 1);
-    if (!has_m5)   add_ext(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, 1);
-    if (!has_m6)   add_ext(VK_KHR_MAINTENANCE_6_EXTENSION_NAME, 1);
-    if (!has_drua) add_ext("VK_EXT_dynamic_rendering_unused_attachments", 1);
+    if (!has_sc)     add_ext(VK_KHR_SWAPCHAIN_EXTENSION_NAME, 70);
+    if (!has_scm)    add_ext("VK_KHR_swapchain_mutable_format", 1);
+    if (!has_lson)   add_ext("VK_KHR_load_store_op_none", 1);
+    if (!has_m5)     add_ext(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, 1);
+    if (!has_m6)     add_ext(VK_KHR_MAINTENANCE_6_EXTENSION_NAME, 1);
+    if (!has_drua)   add_ext("VK_EXT_dynamic_rendering_unused_attachments", 1);
+    if (!has_lr_ext) add_ext("VK_EXT_line_rasterization", 1);
+    if (!has_lr_khr) add_ext("VK_KHR_line_rasterization", 1);
     if (!pProps) { *pCount = (uint32_t)exts.size(); return VK_SUCCESS; }
     uint32_t copy = std::min(*pCount, (uint32_t)exts.size());
     memcpy(pProps, exts.data(), copy * sizeof(VkExtensionProperties));
@@ -871,11 +948,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
         VkPhysicalDevice pd, const VkDeviceCreateInfo* pCreateInfo, const VkAllocationCallbacks*, VkDevice* pDevice) {
     auto* spd = reinterpret_cast<SmPhysicalDevice*>(pd);
     uint32_t max_q = std::max(1u, std::min(spd->backend_compute_qcount, 8u));
-    uint32_t req_q = 1u;
-    if (pCreateInfo && pCreateInfo->queueCreateInfoCount > 0 && pCreateInfo->pQueueCreateInfos) {
-        req_q = std::max(1u, pCreateInfo->pQueueCreateInfos[0].queueCount);
+    uint32_t req_qf[2] = {0u, 0u};
+    if (pCreateInfo && pCreateInfo->pQueueCreateInfos) {
+        for (uint32_t i = 0; i < pCreateInfo->queueCreateInfoCount; ++i) {
+            uint32_t qfi = pCreateInfo->pQueueCreateInfos[i].queueFamilyIndex;
+            uint32_t qc  = pCreateInfo->pQueueCreateInfos[i].queueCount;
+            if (qfi < 2u) req_qf[qfi] = std::max(req_qf[qfi], qc);
+        }
     }
-    uint32_t n_queues = std::min(req_q, max_q);
+    if (req_qf[0] == 0u && req_qf[1] == 0u) req_qf[0] = 1u;
+    uint32_t n_queues = std::max(1u, std::min(req_qf[0] + req_qf[1], max_q));
     float prios[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, spd->backend_compute_qf, n_queues, prios};
 
@@ -943,6 +1025,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
                 f2.features = reinterpret_cast<const VkPhysicalDeviceFeatures2*>(n)->features;
             } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES) {
                 f11 = *reinterpret_cast<const VkPhysicalDeviceVulkan11Features*>(n);
+                if (f11.storageInputOutput16) f12.shaderFloat16 = VK_TRUE;
+                f11.storageInputOutput16 = VK_FALSE; // emulated in lowered compute shaders; backend compute driver may not advertise it
                 f11.pNext = &r2;
             } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
                 f12 = *reinterpret_cast<const VkPhysicalDeviceVulkan12Features*>(n);
@@ -1015,6 +1099,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
                 if (s->storageBuffer16BitAccess) f11.storageBuffer16BitAccess = VK_TRUE;
                 if (s->uniformAndStorageBuffer16BitAccess) f11.uniformAndStorageBuffer16BitAccess = VK_TRUE;
                 if (s->storagePushConstant16) f11.storagePushConstant16 = VK_TRUE;
+                if (s->storageInputOutput16) f12.shaderFloat16 = VK_TRUE;
             } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES) {
                 const auto* s = reinterpret_cast<const VkPhysicalDevice8BitStorageFeatures*>(n);
                 if (s->storageBuffer8BitAccess) f12.storageBuffer8BitAccess = VK_TRUE;
@@ -1134,7 +1219,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
                        n->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES &&
                        n->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR &&
                        n->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR &&
-                       n->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT) {
+                       n->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT &&
+                       n->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT) {
                 fprintf(stderr, "[SmRast] NOTE: CreateDevice unhandled pNext sType=%u\n", (unsigned)n->sType);
             }
         }
@@ -1157,6 +1243,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
             if (strcmp(e, VK_KHR_MAINTENANCE_5_EXTENSION_NAME) == 0) continue;
             if (strcmp(e, VK_KHR_MAINTENANCE_6_EXTENSION_NAME) == 0) continue;
             if (strcmp(e, "VK_EXT_dynamic_rendering_unused_attachments") == 0) continue;
+            if (strcmp(e, "VK_EXT_line_rasterization") == 0) continue;
+            if (strcmp(e, "VK_KHR_line_rasterization") == 0) continue;
             if (strcmp(e, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME) == 0) has_r2 = true;
             if (strcmp(e, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) == 0) has_pd = true;
             bexts.push_back(e);
@@ -1219,7 +1307,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
         dev->fn.GetDeviceQueue(rdev, spd->backend_compute_qf, qi, &sq->real_q);
         dev->queues.push_back(sq);
     }
-    dev->main_queue = dev->queues[0];
+    uint32_t q_cursor = 0;
+    for (uint32_t f = 0; f < 2u; ++f) {
+        for (uint32_t k = 0; k < req_qf[f]; ++k) {
+            uint32_t idx = (q_cursor < n_queues) ? q_cursor++ : (k % n_queues);
+            dev->qf_queues[f].push_back(dev->queues[idx]);
+        }
+    }
+    dev->main_queue = !dev->qf_queues[0].empty() ? dev->qf_queues[0][0] : dev->queues[0];
 
     if (!sm_init_raster_engine(dev)) {
         fprintf(stderr, "[SmRast] ERROR: sm_init_raster_engine failed!\n");
@@ -1255,9 +1350,15 @@ static VKAPI_ATTR void VKAPI_CALL sm_DestroyDevice(VkDevice device, const VkAllo
     delete dev;
 }
 
-static VKAPI_ATTR void VKAPI_CALL sm_GetDeviceQueue(VkDevice device, uint32_t, uint32_t queueIndex, VkQueue* pQueue) {
+static VKAPI_ATTR void VKAPI_CALL sm_GetDeviceQueue(VkDevice device, uint32_t queueFamilyIndex, uint32_t queueIndex, VkQueue* pQueue) {
     auto* dev = reinterpret_cast<SmDevice*>(device);
-    SmQueue* sq = dev->queues.empty() ? dev->main_queue : dev->queues[queueIndex % dev->queues.size()];
+    SmQueue* sq = dev->main_queue;
+    if (queueFamilyIndex < 2u && !dev->qf_queues[queueFamilyIndex].empty()) {
+        const auto& qv = dev->qf_queues[queueFamilyIndex];
+        sq = qv[queueIndex % qv.size()];
+    } else if (!dev->queues.empty()) {
+        sq = dev->queues[queueIndex % dev->queues.size()];
+    }
     *pQueue = reinterpret_cast<VkQueue>(sq);
 }
 
@@ -1488,17 +1589,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_BindBufferMemory(VkDevice d, VkBuffer b
         sb->bda_addr = dev->fn.GetBufferDeviceAddress(dev->real_dev, &ai);
     }
     return r;
-}
-
-static bool is_depth_format(VkFormat f) {
-    return f == VK_FORMAT_D16_UNORM || f == VK_FORMAT_D32_SFLOAT ||
-           f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D32_SFLOAT_S8_UINT ||
-           f == VK_FORMAT_D16_UNORM_S8_UINT || f == VK_FORMAT_X8_D24_UNORM_PACK32 ||
-           f == VK_FORMAT_S8_UINT;
-}
-static bool is_stencil_format(VkFormat f) {
-    return f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D32_SFLOAT_S8_UINT ||
-           f == VK_FORMAT_D16_UNORM_S8_UINT || f == VK_FORMAT_S8_UINT;
 }
 
 static VkFormatFeatureFlags sm_get_linear_fmt_feats(SmDevice* dev, VkFormat fmt) {
@@ -2765,7 +2855,8 @@ static void sm_ensure_gfx_pipe_compiled(SmDevice* dev, SmPipeline* sp) {
     }
     if (ok) {
         uint32_t pre_fs_stride = sp->has_gs ? gs_meta.out_stride_vec4 : (sp->has_tess ? tes_meta.out_stride_vec4 : vs_meta.stride_vec4);
-        bool force_full = (sp->vs_writes_point_size || sp->vs_writes_clip_dist || sp->vs_writes_cull_dist);
+        bool force_full = (sp->vs_writes_point_size || sp->vs_writes_clip_dist || sp->vs_writes_cull_dist ||
+                           sp->line_stipple_enable || sp->line_rast_mode == VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH_EXT);
         sp->vert_stride_vec4 = force_full
                                ? SM_VERT_STRIDE_VEC4
                                : std::min<uint32_t>(SM_VERT_STRIDE_VEC4, std::max<uint32_t>(2u, std::max(pre_fs_stride, fs_stride)));
@@ -2852,6 +2943,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateGraphicsPipelines(
                 } else if (n->sType == VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT) {
                     auto pm = reinterpret_cast<const VkPipelineRasterizationProvokingVertexStateCreateInfoEXT*>(n)->provokingVertexMode;
                     sp->last_provoking_vertex = (pm == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
+                } else if (n->sType == VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT) {
+                    const auto* ls = reinterpret_cast<const VkPipelineRasterizationLineStateCreateInfoEXT*>(n);
+                    sp->line_rast_mode      = ls->lineRasterizationMode;
+                    sp->line_stipple_enable = (ls->stippledLineEnable == VK_TRUE);
+                    if (sp->line_stipple_enable) {
+                        sp->line_stipple_factor  = std::clamp(ls->lineStippleFactor, 1u, 256u);
+                        sp->line_stipple_pattern = ls->lineStipplePattern;
+                    } else {
+                        sp->line_stipple_factor  = 1u;
+                        sp->line_stipple_pattern = 0xFFFFu;
+                    }
                 }
             }
             sp->rasterizer_discard = (gci.pRasterizationState->rasterizerDiscardEnable == VK_TRUE);
@@ -2900,6 +3002,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateGraphicsPipelines(
                     case VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE:       dyn_mask |= (1u << 19u); break;
                     case VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE:               dyn_mask |= (1u << 20u); break;
                     case VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE:        dyn_mask |= (1u << 21u); break;
+                    case VK_DYNAMIC_STATE_LINE_STIPPLE_EXT:                dyn_mask |= (1u << 22u); break;
                     default: break;
                 }
             }
@@ -2989,8 +3092,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateGraphicsPipelines(
         pend->fs_spec.assign(fs_spec);
         pend->has_dyn_stencil = has_dyn_stencil;
         if (fs_spv_ptr) {
-            pend->fs_hints.stencil_en  = sp->stencil_test || has_dyn_stencil;
-            pend->fs_hints.logic_op_en = sp->logic_op_enable;
+            pend->fs_hints.stencil_en   = sp->stencil_test || has_dyn_stencil;
+            pend->fs_hints.logic_op_en  = sp->logic_op_enable;
+            pend->fs_hints.line_stipple = sp->line_stipple_enable;
+            pend->fs_hints.line_smooth  = (sp->line_rast_mode == VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH_EXT);
             pend->fs_hints.logic_op    = (uint32_t)sp->logic_op;
             for (uint32_t b = 0; b < SM_MAX_MRT; ++b) {
                 pend->fs_hints.blend_en[b]   = sp->blend_enable[b];
@@ -3123,6 +3228,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_BeginCommandBuffer(VkCommandBuffer cb, 
     scb->has_dyn_rast_discard = false;
     scb->has_dyn_prim_restart = false;
     scb->has_dyn_line_width = false;
+    scb->has_dyn_line_stipple = false;
     scb->has_dyn_blend_const = false;
     scb->has_dyn_stencil_test = false;
     scb->active_occ_qp = nullptr;
@@ -7100,6 +7206,24 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
     uint32_t bin_topo_code   = use_gs ? pipe->gs_out_topo : (use_tess ? pipe->tes_out_topo : topo_code);
     bool poly_non_fill       = ((bin_topo_code <= 2u || bin_topo_code == 8u || bin_topo_code == 9u) && pipe->polygon_mode != VK_POLYGON_MODE_FILL);
     bool use_prim_bin        = ((bin_topo_code >= 3u && bin_topo_code <= 7u) || poly_non_fill);
+    bool is_line_draw        = (bin_topo_code == 3u || bin_topo_code == 4u || bin_topo_code == 6u || bin_topo_code == 7u ||
+                                (poly_non_fill && pipe->polygon_mode == VK_POLYGON_MODE_LINE));
+    uint32_t eff_line_mode   = 0u;
+    if (is_line_draw) {
+        if (pipe->line_rast_mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT) eff_line_mode = 1u;
+        else if (pipe->line_rast_mode == VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH_EXT) eff_line_mode = 2u;
+    }
+    bool eff_line_stipple_en = is_line_draw && pipe->line_stipple_enable;
+    uint32_t eff_stipple_factor  = eff_line_stipple_en
+        ? std::clamp(((dmask & (1u << 22u)) && scb->has_dyn_line_stipple) ? scb->dyn_line_stipple_factor : pipe->line_stipple_factor, 1u, 256u)
+        : 1u;
+    uint16_t eff_stipple_pattern = eff_line_stipple_en
+        ? (((dmask & (1u << 22u)) && scb->has_dyn_line_stipple) ? scb->dyn_line_stipple_pattern : pipe->line_stipple_pattern)
+        : 0xFFFFu;
+    uint32_t eff_line_stipple_cfg = (uint32_t)eff_stipple_pattern |
+                                    ((eff_stipple_factor & 0x1FFu) << 16u) |
+                                    (eff_line_stipple_en ? (1u << 25u) : 0u) |
+                                    ((is_line_draw && eff_line_mode == 2u) ? (1u << 26u) : 0u);
 
     if (!pipe->fs_comp_pipe && !occ_active && !do_xfb && (!eff_dwrite || dep_img == nullptr)) return;
     if (eff_dwrite && dep_img) { dep_img->attach_dirty = true; scb->pass_wrote_dep = true; }
@@ -7226,7 +7350,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
     }
 
     if (!disp.allow_hiz_cull) can_use_hiz = false;
-    bool can_batch      = disp.allow_mega_batch;
+    bool can_batch      = disp.allow_mega_batch && !use_prim_bin;
     bool fused_quad     = disp.allow_fused_quad && fused_quad_elig;
     bool fused_quad_inline = (fused_quad && topo_code <= 1u && !eff_prim_restart && !eff_dbias_en &&
                               !pipe->vs_writes_clip_dist && !pipe->vs_writes_cull_dist);
@@ -7237,6 +7361,9 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
                            !pipe->is_null_fs_stencil && (is_indirect || total_tris > 2u));
     const bool use_sp_bpeel = blend_peel && disp.allow_sp_bpeel && kSinglePassPeelDraw &&
                               ((uint64_t)max_bpeels_cur * (uint64_t)W * (uint64_t)H <= (uint64_t)dev->rast.cur_w * (uint64_t)dev->rast.cur_h);
+    const bool stipple_peel = (eff_line_stipple_en && !blend_peel && !fused_quad && !direct_2d && !use_late_z &&
+                               !occ_active && pipe->fs_comp_pipe != nullptr && !pipe->is_null_fs_stencil &&
+                               ((uint64_t)3u * (uint64_t)W * (uint64_t)H <= (uint64_t)dev->rast.cur_w * (uint64_t)dev->rast.cur_h));
     bool batchable_blend = can_batch && batchable_blend_elig;
     bool small_tri_coop = disp.allow_small_tri_coop &&
                           (!is_indirect && !use_emit && !poly_non_fill && !do_xfb && !fused_quad && !blend_peel && topo_code <= 2u && total_tris <= 24u);
@@ -7458,9 +7585,10 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
         fu.occ_query_idx   = occ_active ? scb->active_occ_idx : 0u;
         fu.depth_bounds[0] = eff_min_db;
         fu.depth_bounds[1] = eff_max_db;
-        fu.view_index      = scb->cur_view_index;
-        fu.ws_cursor_idx   = ws_cur_packed;
-        fu.mat_filter_id   = 0u;
+        fu.view_index        = scb->cur_view_index;
+        fu.ws_cursor_idx     = ws_cur_packed;
+        fu.mat_filter_id     = 0u;
+        fu.line_stipple_cfg  = eff_line_stipple_cfg;
         if (fused_quad_inline) {
             fu.quad_vp[0] = vp.x; fu.quad_vp[1] = vp.y; fu.quad_vp[2] = vp.width; fu.quad_vp[3] = vp.height;
             fu.quad_sc[0] = sc_x0; fu.quad_sc[1] = sc_y0; fu.quad_sc[2] = sc_x1; fu.quad_sc[3] = sc_y1;
@@ -7503,6 +7631,8 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
                     write_fs_ubo_to_slot(bp_fs_slots[it], it * num_tiles, 0u, 0u, true, ws);
                 }
             }
+        } else if (stipple_peel) {
+            write_fs_ubo_to_slot(slot, 0u, 0u, 0u, false, 0u, (3u << 12u));
         } else {
             write_fs_ubo_to_slot(slot, 0u, 0u, 0u, false, small_pers_fs ? (SM_DC_WS_FS_0 | (8u << 16u)) : 0u);
         }
@@ -7677,6 +7807,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
     }
     if (use_gs && pipe->gs_writes_prim_id) rflags2 |= 131072u;
     if ((bin_topo_code & 8u) != 0u)        rflags2 |= 262144u;
+    if (is_line_draw)                      rflags2 |= ((eff_line_mode & 3u) << 19u) | (eff_line_stipple_en ? (1u << 21u) : 0u);
     uint32_t fine_rflags2 = use_late_z ? 1u : 0u;
 
     if (can_batch) {
@@ -8316,6 +8447,26 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
             else            dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf, 32);
             emit_pure_compute_barrier(scb);
         }
+    } else if (stipple_peel) {
+        SmFinePC fpc = { W, H, tx, SM_MAX_TRIS_PER_TILE, rflags, ty,
+                         4u, 0u, eff_min_db, eff_max_db,
+                         fine_rflags2 | (3u << 13u), cap_tiles };
+        dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pipe);
+        dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pl, 0, 1, &cur_fine_ds, 0, nullptr);
+        dev->fn.CmdPushConstants(scb->real_cb, dev->rast.fine_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
+        dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf, 32u);
+        emit_pure_compute_barrier(scb);
+
+        dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->fs_comp_pipe);
+        bind_app_sets_and_push(pipe->layout->sm_fs_layout);
+        dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->layout->sm_fs_layout,
+                                      pipe->layout->sm_set_index, 1, &cur_fs_ds, 1, &fs_dyn_off);
+        if (pipe->fs_bindless_ok && dev->rast.bindless_ds) {
+            dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->layout->sm_fs_layout,
+                                          pipe->layout->sm_set_index + 1u, 1, &dev->rast.bindless_ds, 0, nullptr);
+        }
+        dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf, 32u);
+        emit_pure_compute_barrier(scb);
     } else {
         if (!fused_quad) {
             uint32_t s_fine_ws = small_pers_fine ? (4u | ((SM_DC_WS_FINE_0 - SM_DC_WS_BASE) << 3u)) : 0u;
@@ -8902,6 +9053,12 @@ static void sm_emit_cond_dispatch(SmCommandBuffer* scb, bool is_indirect,
 // Native H20 Compute & Transfer commands pass 100% straight through!
 static VKAPI_ATTR void VKAPI_CALL sm_CmdDispatch(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (scb->is_secondary) {
+        SmSecCmd c{}; c.type = SmSecCmd::DISPATCH;
+        c.u[0] = x; c.u[1] = y; c.u[2] = z;
+        scb->sec_cmds.push_back(std::move(c));
+        return;
+    }
     sm_flush_draw_batch(scb);
     sm_flush_comp_bound_syncs(scb);
     sm_restore_app_compute_state(scb);
@@ -8920,6 +9077,12 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdDispatch(VkCommandBuffer cb, uint32_t x,
 }
 static VKAPI_ATTR void VKAPI_CALL sm_CmdDispatchIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (scb->is_secondary) {
+        SmSecCmd c{}; c.type = SmSecCmd::DISPATCH_IND;
+        c.h[0] = (uint64_t)(uintptr_t)b; c.off[0] = o;
+        scb->sec_cmds.push_back(std::move(c));
+        return;
+    }
     sm_flush_draw_batch(scb);
     sm_flush_comp_bound_syncs(scb);
     sm_restore_app_compute_state(scb);
@@ -8933,6 +9096,16 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdDispatchIndirect(VkCommandBuffer cb, VkB
 }
 static VKAPI_ATTR void VKAPI_CALL sm_CmdCopyBuffer(VkCommandBuffer cb, VkBuffer s, VkBuffer d, uint32_t n, const VkBufferCopy* r) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (scb->is_secondary) {
+        if (n > 0 && r) {
+            SmSecCmd c{}; c.type = SmSecCmd::COPY_BUF;
+            c.h[0] = (uint64_t)(uintptr_t)s; c.h[1] = (uint64_t)(uintptr_t)d; c.u[0] = n;
+            c.blob.resize(n * sizeof(VkBufferCopy));
+            memcpy(c.blob.data(), r, n * sizeof(VkBufferCopy));
+            scb->sec_cmds.push_back(std::move(c));
+        }
+        return;
+    }
     if (g_sm_prof_en) g_sm_prof.copies.fetch_add(1, std::memory_order_relaxed);
     scb->dev->fn.CmdCopyBuffer(scb->real_cb, from_h<SmBuffer>(s)->real_buf, from_h<SmBuffer>(d)->real_buf, n, r);
 }
@@ -10307,6 +10480,17 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdSetLineWidth(VkCommandBuffer cb, float w
     if (scb->is_secondary) { SmSecCmd c{}; c.type = SmSecCmd::SET_LW; c.f[0] = w; scb->sec_cmds.push_back(std::move(c)); return; }
     scb->has_dyn_line_width = true; scb->dyn_line_width = std::max(1.0f, w);
 }
+static VKAPI_ATTR void VKAPI_CALL sm_CmdSetLineStippleEXT(VkCommandBuffer cb, uint32_t factor, uint16_t pattern) {
+    auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (scb->is_secondary) {
+        SmSecCmd c{}; c.type = SmSecCmd::SET_LSTIP; c.u[0] = factor; c.u[1] = pattern;
+        scb->sec_cmds.push_back(std::move(c));
+        return;
+    }
+    scb->has_dyn_line_stipple = true;
+    scb->dyn_line_stipple_factor = std::clamp(factor, 1u, 256u);
+    scb->dyn_line_stipple_pattern = pattern;
+}
 static VKAPI_ATTR void VKAPI_CALL sm_CmdSetDepthBias(VkCommandBuffer cb, float c, float cl, float sl) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
     if (scb->is_secondary) { SmSecCmd sc{}; sc.type = SmSecCmd::SET_DBIAS; sc.f[0] = c; sc.f[1] = cl; sc.f[2] = sl; scb->sec_cmds.push_back(std::move(sc)); return; }
@@ -10508,6 +10692,8 @@ static void sm_replay_secondary_cb(SmCommandBuffer* primary, SmCommandBuffer* se
                 sm_CmdSetPrimitiveRestartEnable(pcb, c.u[0]); break;
             case SmSecCmd::SET_LW:
                 sm_CmdSetLineWidth(pcb, c.f[0]); break;
+            case SmSecCmd::SET_LSTIP:
+                sm_CmdSetLineStippleEXT(pcb, c.u[0], (uint16_t)c.u[1]); break;
             case SmSecCmd::SET_BCONST:
                 sm_CmdSetBlendConstants(pcb, c.f); break;
             case SmSecCmd::CLEAR_ATT: {
@@ -10560,6 +10746,13 @@ static void sm_replay_secondary_cb(SmCommandBuffer* primary, SmCommandBuffer* se
                 sm_CmdBeginQuery(pcb, (VkQueryPool)(uintptr_t)c.h[0], c.u[0], c.u[1]); break;
             case SmSecCmd::END_Q:
                 sm_CmdEndQuery(pcb, (VkQueryPool)(uintptr_t)c.h[0], c.u[0]); break;
+            case SmSecCmd::DISPATCH:
+                sm_CmdDispatch(pcb, c.u[0], c.u[1], c.u[2]); break;
+            case SmSecCmd::DISPATCH_IND:
+                sm_CmdDispatchIndirect(pcb, (VkBuffer)(uintptr_t)c.h[0], c.off[0]); break;
+            case SmSecCmd::COPY_BUF:
+                sm_CmdCopyBuffer(pcb, (VkBuffer)(uintptr_t)c.h[0], (VkBuffer)(uintptr_t)c.h[1],
+                    c.u[0], reinterpret_cast<const VkBufferCopy*>(c.blob.data())); break;
             default: break;
         }
     }
@@ -10856,6 +11049,7 @@ static PFN_vkVoidFunction sm_lookup_fn(const char* name) {
     if (strcmp(name, "vkCmdSetRasterizerDiscardEnable") == 0 || strcmp(name, "vkCmdSetRasterizerDiscardEnableEXT") == 0) return (PFN_vkVoidFunction)sm_CmdSetRasterizerDiscardEnable;
     if (strcmp(name, "vkCmdSetDepthBiasEnable") == 0 || strcmp(name, "vkCmdSetDepthBiasEnableEXT") == 0) return (PFN_vkVoidFunction)sm_CmdSetDepthBiasEnable;
     if (strcmp(name, "vkCmdSetPrimitiveRestartEnable") == 0 || strcmp(name, "vkCmdSetPrimitiveRestartEnableEXT") == 0) return (PFN_vkVoidFunction)sm_CmdSetPrimitiveRestartEnable;
+    if (strcmp(name, "vkCmdSetLineStippleEXT") == 0 || strcmp(name, "vkCmdSetLineStippleKHR") == 0) return (PFN_vkVoidFunction)sm_CmdSetLineStippleEXT;
     if (strcmp(name, "vkCmdBeginTransformFeedbackEXT") == 0) return (PFN_vkVoidFunction)sm_CmdBeginTransformFeedbackEXT;
     if (strcmp(name, "vkCmdEndTransformFeedbackEXT") == 0) return (PFN_vkVoidFunction)sm_CmdEndTransformFeedbackEXT;
     if (strcmp(name, "vkCmdBindTransformFeedbackBuffersEXT") == 0) return (PFN_vkVoidFunction)sm_CmdBindTransformFeedbackBuffersEXT;

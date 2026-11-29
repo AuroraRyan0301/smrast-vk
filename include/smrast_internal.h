@@ -511,6 +511,8 @@ struct SmFsCompileHints {
     bool     stencil_en             = false;
     bool     logic_op_en            = false;
     uint32_t logic_op               = 3u; // VK_LOGIC_OP_COPY
+    bool     line_stipple           = false;
+    bool     line_smooth            = false;
 };
 
 struct SmSpecCopy {
@@ -659,6 +661,10 @@ struct SmPipeline {
     SmShaderSemantics fs_sem{};
     bool is_null_fs_stencil = false;
     float line_width = 1.0f;
+    VkLineRasterizationModeEXT line_rast_mode = VK_LINE_RASTERIZATION_MODE_DEFAULT_EXT;
+    bool line_stipple_enable = false;
+    uint32_t line_stipple_factor = 1u;
+    uint16_t line_stipple_pattern = 0xFFFFu;
     VkCullModeFlags cull_mode = VK_CULL_MODE_NONE;
     VkFrontFace front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     bool depth_clamp = false;
@@ -847,7 +853,9 @@ struct alignas(512) SmFsParamsUBO {
     uint32_t view_index;         // gl_ViewIndex
     uint32_t ws_cursor_idx;      // v1.3: word offset in disp_cmds[] for persistent work-stealing cursor (0 = legacy 1-WG/tile)
     uint32_t mat_filter_id;      // v1.4: bit31=enable Nanite Multi-FS filter, bits 0..5=material ID (0..63)
+    uint32_t line_stipple_cfg;   // [0..15]=pattern, [16..24]=factor(1..256), bit25=stipple_en, bit26=smooth_line_en
 };
+static_assert(sizeof(SmFsParamsUBO) <= 512, "SmFsParamsUBO must fit 512B");
 
 struct alignas(256) SmClearUBO {
     uint32_t width;
@@ -1026,6 +1034,7 @@ struct SmDevice {
     VkDevice real_dev = VK_NULL_HANDLE;
     SmQueue* main_queue = nullptr;
     std::vector<SmQueue*> queues;
+    std::vector<SmQueue*> qf_queues[2];
     SmRasterEngine rast;
     std::unordered_map<VkDescriptorSetLayout, uint32_t> dsl_dyn_counts;
     std::unordered_map<VkDescriptorSetLayout, std::vector<SmDynUboDesc>> dsl_dyn_ubos;
@@ -1142,8 +1151,8 @@ struct SmSecCmd {
         BIND_PIPE, BIND_DS, PUSH_CONST, SET_VP, SET_SC, SET_CULL, SET_FF, SET_TOPO,
         SET_DTEST, SET_DWRITE, SET_DOP, SET_DB_EN, SET_DB, SET_STEST, SET_SOP,
         SET_SREF, SET_SCMASK, SET_SWMASK, SET_DBIAS_EN, SET_DBIAS, SET_RDISC,
-        SET_PREST, SET_LW, SET_BCONST, BIND_VB, BIND_IB, DRAW, DRAW_IDX,
-        DRAW_IND, DRAW_IDX_IND, CLEAR_ATT, BEGIN_Q, END_Q, DISPATCH, BARRIER,
+        SET_PREST, SET_LW, SET_LSTIP, SET_BCONST, BIND_VB, BIND_IB, DRAW, DRAW_IDX,
+        DRAW_IND, DRAW_IDX_IND, CLEAR_ATT, BEGIN_Q, END_Q, DISPATCH, DISPATCH_IND, BARRIER,
         BEGIN_REND, END_REND, COPY_IMG_TO_BUF, COPY_BUF_TO_IMG, COPY_BUF
     } type;
     uint32_t u[8] = {0};
@@ -1213,6 +1222,7 @@ struct SmCommandBuffer {
     bool has_dyn_rast_discard = false;  bool dyn_rast_discard = false;
     bool has_dyn_prim_restart = false;  bool dyn_prim_restart = false;
     bool has_dyn_line_width = false;    float dyn_line_width = 1.0f;
+    bool has_dyn_line_stipple = false;  uint32_t dyn_line_stipple_factor = 1u; uint16_t dyn_line_stipple_pattern = 0xFFFFu;
     bool has_dyn_blend_const = false; float dyn_blend_const[4] = {0.f, 0.f, 0.f, 0.f};
 
     bool has_dyn_stencil_test = false;       bool dyn_stencil_test = false;
