@@ -32,24 +32,27 @@ run_case() {
     fi
 }
 
-echo "=== 1. Feature & Regression Tests (v0.4 .. v1.6) ==="
+echo "=== 1. Feature & Regression Tests (v0.4 .. v1.7) ==="
 for t in test_v04_features test_v05_features test_v06_features test_v07_features \
          test_v08_features test_v09_features test_v10_features test_v11_features \
          test_v12_features test_v13_features test_v14_features \
-         test_v14_correctness_and_portability test_v15_features test_v16_features test_vk13_game_features; do
+         test_v14_correctness_and_portability test_v15_features test_v16_features \
+         test_vk13_game_features test_hopper_cuda; do
     if [ -x "${BUILD_DIR}/${t}" ]; then
         run_case "${t}" "${BUILD_DIR}/${t}"
     fi
 done
 
 echo ""
-echo "=== 2. Differential Testing (Reference vs Auto vs Optimized vs Generic Profile & v1.6 Fast-Paths) ==="
+echo "=== 2. Differential Testing (Reference vs Auto vs Optimized vs Generic Profile & v1.6/v1.7 Hopper PTX) ==="
 SMRAST_RASTER_PATH=reference SMRAST_DEBUG_DISPATCH=1 "${BUILD_DIR}/test_v14_correctness_and_portability" --dump /tmp/sm_diff_ref.raw
 SMRAST_RASTER_PATH=auto      SMRAST_DEBUG_DISPATCH=1 "${BUILD_DIR}/test_v14_correctness_and_portability" --dump /tmp/sm_diff_auto.raw
 SMRAST_RASTER_PATH=optimized SMRAST_DEBUG_DISPATCH=1 "${BUILD_DIR}/test_v14_correctness_and_portability" --dump /tmp/sm_diff_opt.raw
+SMRAST_HOPPER_PTX=0          SMRAST_DEBUG_DISPATCH=1 "${BUILD_DIR}/test_v14_correctness_and_portability" --dump /tmp/sm_diff_nohopper.raw
 SMRAST_PROFILE=generic SMRAST_DISABLE_BINDLESS=1 SMRAST_DEBUG_CAPS=1 "${BUILD_DIR}/test_v14_correctness_and_portability" --dump /tmp/sm_diff_generic.raw
 SMRAST_RASTER_PATH=reference "${BUILD_DIR}/test_v16_features" --dump /tmp/sm_v16_ref.raw
 SMRAST_RASTER_PATH=auto      "${BUILD_DIR}/test_v16_features" --dump /tmp/sm_v16_auto.raw
+SMRAST_HOPPER_PTX=0          "${BUILD_DIR}/test_v16_features" --dump /tmp/sm_v16_nohopper.raw
 SMRAST_NO_QUAD_INLINE=1 SMRAST_NO_DIRECT_DEPTH=1 SMRAST_NO_FINE_STENCIL=1 SMRAST_NO_VS_SORT=1 "${BUILD_DIR}/test_v16_features" --dump /tmp/sm_v16_nofp.raw
 
 python3 - << 'PY'
@@ -72,17 +75,23 @@ def diff_raw(a_path, b_path, label):
     if max_d != 0:
         sys.exit(1)
 
-diff_raw("/tmp/sm_diff_ref.raw", "/tmp/sm_diff_auto.raw", "Reference vs Auto")
-diff_raw("/tmp/sm_diff_ref.raw", "/tmp/sm_diff_opt.raw", "Reference vs Optimized")
-diff_raw("/tmp/sm_diff_ref.raw", "/tmp/sm_diff_generic.raw", "Reference vs Generic-NoBindless Profile")
-diff_raw("/tmp/sm_v16_ref.raw",  "/tmp/sm_v16_auto.raw", "v1.6 Reference vs Auto")
-diff_raw("/tmp/sm_v16_ref.raw",  "/tmp/sm_v16_nofp.raw", "v1.6 Reference vs No-FastPaths")
+diff_raw("/tmp/sm_diff_ref.raw",  "/tmp/sm_diff_auto.raw",     "Reference vs Auto")
+diff_raw("/tmp/sm_diff_ref.raw",  "/tmp/sm_diff_opt.raw",      "Reference vs Optimized")
+diff_raw("/tmp/sm_diff_ref.raw",  "/tmp/sm_diff_nohopper.raw", "Reference vs Vulkan-Compute (No-Hopper)")
+diff_raw("/tmp/sm_diff_auto.raw", "/tmp/sm_diff_nohopper.raw", "Hopper-PTX vs Vulkan-Compute")
+diff_raw("/tmp/sm_diff_ref.raw",  "/tmp/sm_diff_generic.raw",  "Reference vs Generic-NoBindless Profile")
+diff_raw("/tmp/sm_v16_ref.raw",   "/tmp/sm_v16_auto.raw",      "v1.6+v1.7 Reference vs Auto")
+diff_raw("/tmp/sm_v16_auto.raw",  "/tmp/sm_v16_nohopper.raw",  "v1.6+v1.7 Hopper-PTX vs Vulkan-Compute")
+diff_raw("/tmp/sm_v16_ref.raw",   "/tmp/sm_v16_nofp.raw",      "v1.6+v1.7 Reference vs No-FastPaths")
 PY
-PASS_CNT=$((PASS_CNT + 5))
+PASS_CNT=$((PASS_CNT + 8))
 REPORT="${REPORT}\n| diff_reference_vs_auto | PASS |"
 REPORT="${REPORT}\n| diff_reference_vs_optimized | PASS |"
+REPORT="${REPORT}\n| diff_reference_vs_nohopper | PASS |"
+REPORT="${REPORT}\n| diff_hopper_vs_nohopper | PASS |"
 REPORT="${REPORT}\n| diff_reference_vs_generic_profile | PASS |"
 REPORT="${REPORT}\n| diff_v16_reference_vs_auto | PASS |"
+REPORT="${REPORT}\n| diff_v16_hopper_vs_nohopper | PASS |"
 REPORT="${REPORT}\n| diff_v16_reference_vs_nofastpaths | PASS |"
 
 echo ""
