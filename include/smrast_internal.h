@@ -644,6 +644,10 @@ struct SmPipeline {
     VkPipelineLayout vs_canon_layout = VK_NULL_HANDLE; // v1.6 canonical VS layout (unused FS sets -> empty_dsl)
     VkPipeline vs_comp_pipe = VK_NULL_HANDLE;
     bool vs_pipe_cached = false;                       // owned by SmDevice::vs_pipe_cache if true
+    VkPipeline vs_quad_fuse_pipe = VK_NULL_HANDLE;     // v1.7 SM_VS_QUAD_FUSE=1 (Zero-Bin VS-Fused Quad for ALL resolutions!)
+    bool vs_quad_fuse_cached = false;                  // owned by SmDevice::vs_quad_pipe_cache if true
+    std::vector<uint32_t> vs_comp_spv;                 // retained for lazy vs_quad_fuse_pipe creation on fullscreen quads
+    SmSpecCopy vs_spec_copy;
     VkPipeline tcs_comp_pipe = VK_NULL_HANDLE;
     VkPipeline tes_comp_pipe = VK_NULL_HANDLE;
     VkPipeline gs_comp_pipe = VK_NULL_HANDLE;
@@ -1155,6 +1159,7 @@ struct SmDevice {
     std::unordered_map<VkDescriptorSetLayout, uint64_t> dsl_id_map;
     std::unordered_map<SmVsLayoutKey, VkPipelineLayout, SmVsLayoutKeyHash> vs_layout_cache;
     std::unordered_map<SmVsPipeKey, VkPipeline, SmVsPipeKeyHash> vs_pipe_cache;
+    std::unordered_map<VkPipeline, VkPipeline> vs_quad_pipe_cache;
     uint32_t vs_pipe_cache_hits = 0;
     SmHopperBackend hopper;
     std::unordered_map<VkDescriptorSetLayout, uint32_t> dsl_dyn_counts;
@@ -1572,6 +1577,7 @@ struct SmFsBindlessMeta {
 };
 
 static constexpr uint32_t SM_FS_MODE_SPEC_ID = 1023u;
+static constexpr uint32_t SM_VS_QUAD_FUSE_SPEC_ID = 1024u;
 
 bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
                              const VkSpecializationInfo* spec,

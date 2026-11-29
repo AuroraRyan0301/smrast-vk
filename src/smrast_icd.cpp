@@ -1410,6 +1410,10 @@ static VKAPI_ATTR void VKAPI_CALL sm_DestroyDevice(VkDevice device, const VkAllo
         if (kv.second) dev->fn.DestroyPipeline(dev->real_dev, kv.second, nullptr);
     }
     dev->vs_pipe_cache.clear();
+    for (auto& kv : dev->vs_quad_pipe_cache) {
+        if (kv.second) dev->fn.DestroyPipeline(dev->real_dev, kv.second, nullptr);
+    }
+    dev->vs_quad_pipe_cache.clear();
     for (auto& kv : dev->vs_layout_cache) {
         if (kv.second) dev->fn.DestroyPipelineLayout(dev->real_dev, kv.second, nullptr);
     }
@@ -2882,6 +2886,68 @@ static VkPipeline sm_get_fs_mode_pipe(SmDevice* dev, SmPipeline* sp, uint32_t mo
     return sp->fs_comp_pipe;
 }
 
+// v1.7 Lazy Specialization-Constant Zero-Bin VS-Fused Quad Pipeline (SM_VS_QUAD_FUSE=1)
+static VkPipeline sm_get_vs_quad_fuse_pipe(SmDevice* dev, SmPipeline* sp) {
+    if (!sp || !sp->vs_comp_pipe) return VK_NULL_HANDLE;
+    VkPipeline p = __atomic_load_n(&sp->vs_quad_fuse_pipe, __ATOMIC_ACQUIRE);
+    if (p != VK_NULL_HANDLE) return p;
+    std::lock_guard<std::mutex> lk(sp->compile_mtx);
+    p = sp->vs_quad_fuse_pipe;
+    if (p != VK_NULL_HANDLE) return p;
+    if (sp->vs_pipe_cached) {
+        std::lock_guard<std::mutex> dlk(dev->mtx);
+        auto it = dev->vs_quad_pipe_cache.find(sp->vs_comp_pipe);
+        if (it != dev->vs_quad_pipe_cache.end() && it->second != VK_NULL_HANDLE) {
+            sp->vs_quad_fuse_cached = true;
+            __atomic_store_n(&sp->vs_quad_fuse_pipe, it->second, __ATOMIC_RELEASE);
+            sp->vs_comp_spv.clear(); sp->vs_comp_spv.shrink_to_fit();
+            return it->second;
+        }
+    }
+    if (sp->vs_comp_spv.empty()) return VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
+                                  sp->vs_comp_spv.size() * 4u, sp->vs_comp_spv.data()};
+    VkShaderModule csm = VK_NULL_HANDLE;
+    if (dev->fn.CreateShaderModule(dev->real_dev, &smci, nullptr, &csm) != VK_SUCCESS || csm == VK_NULL_HANDLE)
+        return VK_NULL_HANDLE;
+    const VkSpecializationInfo* user_spec = sp->vs_spec_copy.ptr();
+    std::vector<VkSpecializationMapEntry> entries;
+    std::vector<uint8_t> data;
+    if (user_spec && user_spec->mapEntryCount > 0 && user_spec->pMapEntries)
+        entries.assign(user_spec->pMapEntries, user_spec->pMapEntries + user_spec->mapEntryCount);
+    if (user_spec && user_spec->dataSize > 0 && user_spec->pData) {
+        const uint8_t* ptr = reinterpret_cast<const uint8_t*>(user_spec->pData);
+        data.assign(ptr, ptr + user_spec->dataSize);
+    }
+    while (data.size() & 3u) data.push_back(0u);
+    uint32_t off = (uint32_t)data.size();
+    uint32_t one = 1u;
+    data.resize(off + sizeof(uint32_t));
+    memcpy(data.data() + off, &one, sizeof(uint32_t));
+    entries.push_back({SM_VS_QUAD_FUSE_SPEC_ID, off, sizeof(uint32_t)});
+    VkSpecializationInfo si{(uint32_t)entries.size(), entries.data(), data.size(), data.data()};
+    VkPipelineLayout use_pl = sp->vs_canon_layout ? sp->vs_canon_layout : sp->layout->sm_vs_layout;
+    VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, csm, "main", &si},
+        use_pl, VK_NULL_HANDLE, -1};
+    VkPipeline built = VK_NULL_HANDLE;
+    VkResult r = dev->fn.CreateComputePipelines(dev->real_dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &built);
+    dev->fn.DestroyShaderModule(dev->real_dev, csm, nullptr);
+    if (r != VK_SUCCESS || built == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    if (sp->vs_pipe_cached) {
+        std::lock_guard<std::mutex> dlk(dev->mtx);
+        auto [it, ins] = dev->vs_quad_pipe_cache.emplace(sp->vs_comp_pipe, built);
+        if (!ins) {
+            dev->fn.DestroyPipeline(dev->real_dev, built, nullptr);
+            built = it->second;
+        }
+        sp->vs_quad_fuse_cached = true;
+    }
+    __atomic_store_n(&sp->vs_quad_fuse_pipe, built, __ATOMIC_RELEASE);
+    sp->vs_comp_spv.clear(); sp->vs_comp_spv.shrink_to_fit();
+    return built;
+}
+
 static void sm_ensure_gfx_pipe_compiled(SmDevice* dev, SmPipeline* sp) {
     if (!sp || sp->is_compute || sp->gfx_compiled.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> clk(sp->compile_mtx);
@@ -3016,6 +3082,10 @@ static void sm_ensure_gfx_pipe_compiled(SmDevice* dev, SmPipeline* sp) {
                     }
                     sp->vs_pipe_cached = true;
                 }
+            }
+            if (ok && sp->vs_comp_pipe) {
+                sp->vs_comp_spv = std::move(vs_comp_spv);
+                sp->vs_spec_copy.assign(vs_spec);
             }
         }
     }
@@ -3179,6 +3249,10 @@ static void sm_ensure_gfx_pipe_compiled(SmDevice* dev, SmPipeline* sp) {
         if (sp->vs_comp_pipe && !sp->vs_pipe_cached) dev->fn.DestroyPipeline(dev->real_dev, sp->vs_comp_pipe, nullptr);
         sp->vs_comp_pipe = VK_NULL_HANDLE;
         sp->vs_pipe_cached = false;
+        if (sp->vs_quad_fuse_pipe && !sp->vs_quad_fuse_cached) dev->fn.DestroyPipeline(dev->real_dev, sp->vs_quad_fuse_pipe, nullptr);
+        sp->vs_quad_fuse_pipe = VK_NULL_HANDLE;
+        sp->vs_quad_fuse_cached = false;
+        sp->vs_comp_spv.clear();
         if (sp->tcs_comp_pipe) { dev->fn.DestroyPipeline(dev->real_dev, sp->tcs_comp_pipe, nullptr); sp->tcs_comp_pipe = VK_NULL_HANDLE; }
         if (sp->tes_comp_pipe) { dev->fn.DestroyPipeline(dev->real_dev, sp->tes_comp_pipe, nullptr); sp->tes_comp_pipe = VK_NULL_HANDLE; }
         if (sp->gs_comp_pipe)  { dev->fn.DestroyPipeline(dev->real_dev, sp->gs_comp_pipe, nullptr);  sp->gs_comp_pipe = VK_NULL_HANDLE; }
@@ -3466,6 +3540,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_DestroyPipeline(VkDevice d, VkPipeline p, c
     auto* sp = from_h<SmPipeline>(p);
     if (sp->real_compute_pipe) dev->fn.DestroyPipeline(dev->real_dev, sp->real_compute_pipe, nullptr);
     if (sp->vs_comp_pipe && !sp->vs_pipe_cached) dev->fn.DestroyPipeline(dev->real_dev, sp->vs_comp_pipe, nullptr);
+    if (sp->vs_quad_fuse_pipe && !sp->vs_quad_fuse_cached) dev->fn.DestroyPipeline(dev->real_dev, sp->vs_quad_fuse_pipe, nullptr);
     if (sp->tcs_comp_pipe)     dev->fn.DestroyPipeline(dev->real_dev, sp->tcs_comp_pipe, nullptr);
     if (sp->tes_comp_pipe)     dev->fn.DestroyPipeline(dev->real_dev, sp->tes_comp_pipe, nullptr);
     if (sp->gs_comp_pipe)      dev->fn.DestroyPipeline(dev->real_dev, sp->gs_comp_pipe, nullptr);
@@ -8299,8 +8374,15 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
     if (!disp.allow_hiz_cull) can_use_hiz = false;
     bool can_batch      = disp.allow_mega_batch && !use_prim_bin;
     bool fused_quad     = disp.allow_fused_quad && fused_quad_elig && !can_batch;
+    static const bool kNoVsQuadFuse = (getenv("SMRAST_NO_VS_QUAD_FUSE") != nullptr);
     static const bool kNoQuadInline = (getenv("SMRAST_NO_QUAD_INLINE") != nullptr);
-    bool fused_quad_inline = (!kNoQuadInline && fused_quad && !use_emit && instance_count == 1u &&
+    bool vs_quad_elig = (!kNoVsQuadFuse && fused_quad && !use_emit && instance_count == 1u &&
+                         vert_or_idx_count <= 6u && !pipe->vs_writes_clip_dist && !pipe->vs_writes_cull_dist &&
+                         !eff_dbias_en && !(topo_code == 2u && eff_prim_restart) &&
+                         (pipe->depth_clip || (vp.minDepth == 0.0f && vp.maxDepth == 1.0f)));
+    VkPipeline vs_qf_pipe = vs_quad_elig ? sm_get_vs_quad_fuse_pipe(dev, pipe) : VK_NULL_HANDLE;
+    bool vs_quad_fused = (vs_qf_pipe != VK_NULL_HANDLE);
+    bool fused_quad_inline = (!vs_quad_fused && !kNoQuadInline && fused_quad && !use_emit && instance_count == 1u &&
                               vert_or_idx_count <= 6u && !pipe->vs_writes_clip_dist && !pipe->vs_writes_cull_dist &&
                               !eff_dbias_en && !(topo_code == 2u && eff_prim_restart) &&
                               ((uint64_t)W * (uint64_t)H <= 16384ULL) &&
@@ -8519,7 +8601,27 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
         vs_tmp.vtx_offsets_hi[b] = (uint32_t)scb->vtx_offsets[b + 4u];
         vs_tmp.vtx_strides_hi[b] = ((dmask & (1u << 12u)) && scb->has_dyn_vtx_stride[b + 4u]) ? scb->dyn_vtx_strides[b + 4u] : pipe->vtx_binding_strides[b + 4u];
     }
-    memcpy(vs_ubo, &vs_tmp, offsetof(SmVsParamsUBO, vs_pad2) + sizeof(uint32_t));
+    if (vs_quad_fused) {
+        uint32_t qm = (total_tris & 15u) | ((topo_code & 7u) << 4u) |
+                      ((eff_cull & VK_CULL_MODE_BACK_BIT) ? 256u : 0u) |
+                      ((eff_cull & VK_CULL_MODE_FRONT_BIT) ? 512u : 0u) |
+                      ((eff_ff == VK_FRONT_FACE_CLOCKWISE) ? 1024u : 0u) |
+                      (!pipe->depth_clip ? 2048u : 0u) |
+                      (pipe->last_provoking_vertex ? 4096u : 0u) |
+                      ((indexed && eff_prim_restart) ? 8192u : 0u) |
+                      (pipe->fs_uses_flat_or_primid ? 16384u : 0u);
+        vs_tmp.vs_pad2[1] = qm;
+        vs_tmp.vs_pad2[2] = (W & 0xFFFFu) | ((H & 0xFFFFu) << 16u);
+        float qvp[4] = { vp.x, vp.y, vp.width, vp.height };
+        int32_t qsc[4] = { sc_x0, sc_y0, sc_x1, sc_y1 };
+        float qz[4]  = { vp.minDepth, vp.maxDepth, 0.0f, 0.0f };
+        memcpy(&vs_tmp.vs_pad2[3],  qvp, 16u);
+        memcpy(&vs_tmp.vs_pad2[7],  qsc, 16u);
+        memcpy(&vs_tmp.vs_pad2[11], qz,  16u);
+        memcpy(vs_ubo, &vs_tmp, offsetof(SmVsParamsUBO, vs_pad2) + 15u * sizeof(uint32_t));
+    } else {
+        memcpy(vs_ubo, &vs_tmp, offsetof(SmVsParamsUBO, vs_pad2) + sizeof(uint32_t));
+    }
 
     bool use_tess_gs           = (use_tess && use_gs);
     uint32_t emit_out_topo     = use_gs ? pipe->gs_out_topo : (use_tess ? pipe->tes_out_topo : 0u);
@@ -8735,7 +8837,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
         dev->rast.ind_disp_buf,
         dev->rast.batch_push_buf,
         vs_dyn_ubo_real_buf,
-        dev->rast.dummy_buf
+        dev->rast.tri_setup_buf
     };
     VkDescriptorSet cur_vs_ds = get_cached_ds(0, dev->rast.vs_ds_cache, dev->rast.vs_int_ds, dev->rast.vs_ds_cursor, vbufs, 17, 10, sizeof(SmVsParamsUBO));
 
@@ -9318,7 +9420,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
     uint32_t gs_dyn_off = slot * (uint32_t)sizeof(SmGsParamsUBO);
     uint32_t fs_dyn_off = slot * (uint32_t)sizeof(SmFsParamsUBO);
     VkPipelineLayout use_single_vs_pl = pipe->vs_canon_layout ? pipe->vs_canon_layout : pipe->layout->sm_vs_layout;
-    dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->vs_comp_pipe);
+    dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, vs_quad_fused ? vs_qf_pipe : pipe->vs_comp_pipe);
     for (uint32_t s = 0; s < pipe->layout->sm_set_index && s < 16u; ++s) {
         if ((pipe->vs_used_set_mask & (1u << s)) == 0u) continue;
         if (scb->gfx_set_mask & (1u << s)) {
@@ -9518,7 +9620,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
     }
 
     // --- PASS 2: CUDARaster Binning + Fused Quad + Coop Small-Tri + Hi-Z + CuRast + Clip/Cull + Wireframe/Points ---
-    if (!fused_quad_inline && !hopper_uber_done) {
+    if (!fused_quad_inline && !vs_quad_fused && !hopper_uber_done) {
         bool bin_is_ind = is_indirect || use_emit;
         uint32_t single_bin_f2 = rflags2 | (use_single_idx_reuse ? 4194304u : 0u) |
                                  ((fused_quad && pipe->fs_uses_flat_or_primid) ? 8388608u : 0u);
