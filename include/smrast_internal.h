@@ -326,6 +326,7 @@ struct SmPhysicalDevice {
 struct SmShaderModule {
     VkShaderModule real_mod = VK_NULL_HANDLE;
     std::vector<uint32_t> spirv;
+    bool uses_bda = false;
 };
 
 struct SmDescriptorUpdateTemplate {
@@ -339,8 +340,9 @@ struct SmBuffer {
     VkBufferUsageFlags usage = 0;
     uint64_t bda_addr = 0;
     VkBufferUsageFlags app_usage = 0;
-    uint32_t idx_cache_gen = 0;
-    bool idx_cache_eligible = false;
+    std::atomic<uint32_t> idx_cache_gen{0};
+    std::atomic<bool> idx_cache_eligible{false};
+    std::atomic<bool> app_bda_queried{false};
 };
 
 struct SmImage {
@@ -668,6 +670,14 @@ struct SmPipeline {
     VkPipeline fs_pers_pipe = VK_NULL_HANDLE;      // SM_FS_MODE = 1 (Lazy Persistent Work-Stealing FS)
     VkPipeline fs_quad_pipe = VK_NULL_HANDLE;      // SM_FS_MODE = 2 (Lazy Dedicated Fused-Quad FS)
     VkPipeline fs_quad_inline_pipe = VK_NULL_HANDLE; // SM_FS_MODE = 3 (Lazy Zero-Bin Inline-Edge Fused-Quad FS)
+    VkPipeline vsfs_quad_pipe = VK_NULL_HANDLE;    // v1.8 Lazy 1-Dispatch Fused VS+FS Quad Pipeline ((VkPipeline)1 = unfusible)
+    uint8_t    vsfs_vb_count = 0;                  // 0..2 distinct vertex bindings used by vsfs_quad_pipe
+    uint8_t    vsfs_vb_binds[2] = {0, 0};          // Vulkan VB binding indices (0..7)
+    uint32_t   vsfs_vb_min_elem_bytes[2] = {0, 0}; // exact per-slot byte extent for OOB-safe BDA fetch
+    uint32_t   vsfs_stride_vec4 = 2;               // compile-time SMEM vertex stride
+    std::vector<uint32_t> vs_orig_spv;             // retained only until lazy vsfs_quad_pipe build/reject, then freed
+    std::vector<uint32_t> fs_orig_spv;
+    SmFsCompileHints fs_hints_copy;
     VkShaderModule fs_comp_mod = VK_NULL_HANDLE;   // Retained for zero-recompile SpecConst specialization
     SmSpecCopy fs_spec_copy;
     bool fs_uses_flat_or_primid = false;
@@ -789,6 +799,7 @@ struct SmPipeline {
 
     // v1.2 Thread-safe lazy graphics pipeline lowering & compilation (eliminates multi-minute startup stalls!)
     std::atomic<bool> gfx_compiled{true};
+    bool uses_bda = false;
     std::mutex compile_mtx;
     std::unique_ptr<SmPendingGfxCompile> pending;
 };
@@ -927,8 +938,19 @@ struct alignas(512) SmFsParamsUBO {
     uint32_t ws_cursor_idx;      // v1.3: word offset in disp_cmds[] for persistent work-stealing cursor (0 = legacy 1-WG/tile)
     uint32_t mat_filter_id;      // v1.4: bit31=enable Nanite Multi-FS filter, bits 0..5=material ID (0..63)
     uint32_t line_stipple_cfg;   // [0..15]=pattern, [16..24]=factor(1..256), bit25=stipple_en, bit26=smooth_line_en
+    // v1.8 1-Dispatch Fused VS+FS Quad vertex-fetch params (fits exact 40B tail padding -> sizeof == 512B!)
+    uint32_t qv_vb0_lo;
+    uint32_t qv_vb0_hi;
+    uint32_t qv_vb1_lo;
+    uint32_t qv_vb1_hi;
+    uint32_t qv_vb0_stride;
+    uint32_t qv_vb1_stride;
+    uint32_t qv_vcount;          // [0..7]=total_verts(1..6), [8..9]=inst_rate_mask_2b, [16..17]=vb0_sub, [18..19]=vb1_sub
+    uint32_t qv_fvert;           // first_vertex
+    uint32_t qv_finst;           // first_instance
+    uint32_t qv_draw_id;         // gl_DrawID
 };
-static_assert(sizeof(SmFsParamsUBO) <= 512, "SmFsParamsUBO must fit 512B");
+static_assert(sizeof(SmFsParamsUBO) == 512, "SmFsParamsUBO must be 512B");
 
 struct alignas(256) SmClearUBO {
     uint32_t width;
@@ -1187,7 +1209,11 @@ struct SmDevice {
     std::unordered_map<VkDescriptorSet, std::vector<SmImage*>> ds_bound_imgs;
     std::unordered_map<uint32_t, VkFormatFeatureFlags> linear_fmt_feats;
     std::unordered_map<VkDeviceMemory, VkMemoryPropertyFlags> mem_props_map;
+    std::unordered_map<VkBufferView, SmBuffer*> buf_view_map;
+    std::vector<SmBuffer*> idx_cache_bufs;
     std::atomic<uint32_t> idx_cache_epoch{1};
+    std::atomic<uint32_t> idx_cache_bumps{0};
+    std::atomic<uint32_t> bda_write_epoch{1};
     std::vector<SmImage*> storage_images;
     bool has_bda = false;
     std::atomic<int32_t> recording_cbs{0};
@@ -1613,6 +1639,22 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
                              bool enable_bindless = false,
                              SmFsBindlessMeta* out_bindless = nullptr,
                              bool* out_uses_flat_or_primid = nullptr);
+
+struct SmFusedVsQuadMeta {
+    uint8_t  vb_count = 0;
+    uint8_t  vb_binds[2] = {0, 0};
+    uint32_t vb_min_elem_bytes[2] = {0, 0};
+    uint32_t stride_vec4 = 2;
+};
+
+bool sm_lower_fused_vsfs_quad_spirv(const std::vector<uint32_t>& vs_spv,
+                                    const std::vector<uint32_t>& fs_spv,
+                                    const SmVertexInputState& vtx_in,
+                                    uint32_t sm_set_idx,
+                                    const SmFsCompileHints& hints,
+                                    std::vector<uint32_t>& out_comp_spv,
+                                    std::string& err,
+                                    SmFusedVsQuadMeta* out_meta);
 
 bool sm_build_null_fs_stencil_spv(uint32_t sm_set_idx,
                                   std::vector<uint32_t>& out_comp_spv,

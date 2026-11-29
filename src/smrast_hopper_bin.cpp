@@ -596,18 +596,19 @@ LOAD_CLIP_POS:
     mov.b32 %r56, %f12; setp.eq.u32 %p2, %r56, 0x7FC0DEAD; or.pred %p1, %p1, %p2;
     @%p1 bra POST_FAST_BAR;
 
-    // Fast NaN/Inf reject via max.NaN.f32(abs) + testp.finite.f32 (20 ops vs 48 ops!)
+    // 4-deep parallel binary tree NaN/Inf reject via max.NaN.f32(abs) + testp.finite.f32
+    // (16-cycle critical path vs 44-cycle serial chain; Hopper FMNMX folds |abs| for free!)
     abs.f32 %f13, %f1;  abs.f32 %f14, %f2;  max.NaN.f32 %f13, %f13, %f14;
-    abs.f32 %f14, %f3;  max.NaN.f32 %f13, %f13, %f14;
-    abs.f32 %f14, %f4;  max.NaN.f32 %f13, %f13, %f14;
-    abs.f32 %f14, %f5;  max.NaN.f32 %f13, %f13, %f14;
-    abs.f32 %f14, %f6;  max.NaN.f32 %f13, %f13, %f14;
-    abs.f32 %f14, %f7;  max.NaN.f32 %f13, %f13, %f14;
-    abs.f32 %f14, %f8;  max.NaN.f32 %f13, %f13, %f14;
-    abs.f32 %f14, %f9;  max.NaN.f32 %f13, %f13, %f14;
-    abs.f32 %f14, %f10; max.NaN.f32 %f13, %f13, %f14;
-    abs.f32 %f14, %f11; max.NaN.f32 %f13, %f13, %f14;
-    abs.f32 %f14, %f12; max.NaN.f32 %f13, %f13, %f14;
+    abs.f32 %f15, %f3;  abs.f32 %f16, %f4;  max.NaN.f32 %f15, %f15, %f16;
+    abs.f32 %f17, %f5;  abs.f32 %f18, %f6;  max.NaN.f32 %f17, %f17, %f18;
+    abs.f32 %f19, %f7;  abs.f32 %f20, %f8;  max.NaN.f32 %f19, %f19, %f20;
+    abs.f32 %f21, %f9;  abs.f32 %f22, %f10; max.NaN.f32 %f21, %f21, %f22;
+    abs.f32 %f23, %f11; abs.f32 %f24, %f12; max.NaN.f32 %f23, %f23, %f24;
+    max.NaN.f32 %f13, %f13, %f15;
+    max.NaN.f32 %f17, %f17, %f19;
+    max.NaN.f32 %f21, %f21, %f23;
+    max.NaN.f32 %f13, %f13, %f17;
+    max.NaN.f32 %f13, %f13, %f21;
     testp.finite.f32 %p1, %f13;
     @!%p1 bra POST_FAST_BAR;
 
@@ -656,6 +657,8 @@ GB_CHECK:
 
 CALL_PROCESS_FAST:
     mov.u32 %r80, 0; // return target: 0 = POST_FAST_BAR, 1 = CLIP_FAN_CONT
+    // Fast-path ALREADY verified w > 1e-4 & all 5 frustum planes above -> skip 38 redundant post-clip ops!
+    bra PT_FRUST_OK;
 
     // =========================================================================
     // INLINE PROCESS_TRI (0 B .local, on-demand .param loads!)
@@ -745,27 +748,23 @@ PT_GOT_VP:
         neg.f32 %f36, %f36;
 PT_NO_SWAP:
 
-    // Exact Pixel-Center Screen AABB: ceil(min_s - 0.5) .. floor(max_s - 0.5)
-    // Rejects subpixel triangles between pixel centers BEFORE Hi-Z, make_edge, CuRast & TileBin!
-    min.f32 %f42, %f25, %f27; min.f32 %f42, %f42, %f29;
-    max.f32 %f42, %f42, 0fC6800000; min.f32 %f42, %f42, 0f47000000;
-    sub.f32 %f42, %f42, 0.5;
-    cvt.rpi.s32.f32 %rs8, %f42; max.s32 %rs8, %rs8, %rs1; max.s32 %rs8, %rs8, 0;
-    max.f32 %f43, %f25, %f27; max.f32 %f43, %f43, %f29;
-    max.f32 %f43, %f43, 0fC6800000; min.f32 %f43, %f43, 0f47000000;
-    sub.f32 %f43, %f43, 0.5;
-    sub.s32 %rs12, %rs3, 1;
-    cvt.rmi.s32.f32 %rs9, %f43; min.s32 %rs9, %rs9, %rs12;
-
-    min.f32 %f42, %f26, %f28; min.f32 %f42, %f42, %f30;
-    max.f32 %f42, %f42, 0fC6800000; min.f32 %f42, %f42, 0f47000000;
-    sub.f32 %f42, %f42, 0.5;
-    cvt.rpi.s32.f32 %rs10, %f42; max.s32 %rs10, %rs10, %rs2; max.s32 %rs10, %rs10, 0;
-    max.f32 %f43, %f26, %f28; max.f32 %f43, %f43, %f30;
-    max.f32 %f43, %f43, 0fC6800000; min.f32 %f43, %f43, 0f47000000;
-    sub.f32 %f43, %f43, 0.5;
-    sub.s32 %rs12, %rs4, 1;
-    cvt.rmi.s32.f32 %rs11, %f43; min.s32 %rs11, %rs11, %rs12;
+    // 4-Way Parallel Interleaved Exact Pixel-Center Screen AABB: ceil(min_s - 0.5) .. floor(max_s - 0.5)
+    // + Hopper sm_90a DPX 3-way vmax.s32.s32.s32.max for 0-stall scissor/zero clamping!
+    min.f32 %f42, %f25, %f27; max.f32 %f43, %f25, %f27;
+    min.f32 %f44, %f26, %f28; max.f32 %f45, %f26, %f28;
+    min.f32 %f42, %f42, %f29; max.f32 %f43, %f43, %f29;
+    min.f32 %f44, %f44, %f30; max.f32 %f45, %f45, %f30;
+    max.f32 %f42, %f42, 0fC6800000; max.f32 %f43, %f43, 0fC6800000;
+    max.f32 %f44, %f44, 0fC6800000; max.f32 %f45, %f45, 0fC6800000;
+    min.f32 %f42, %f42, 0f47000000; min.f32 %f43, %f43, 0f47000000;
+    min.f32 %f44, %f44, 0f47000000; min.f32 %f45, %f45, 0f47000000;
+    sub.f32 %f42, %f42, 0.5; sub.f32 %f43, %f43, 0.5;
+    sub.f32 %f44, %f44, 0.5; sub.f32 %f45, %f45, 0.5;
+    cvt.rpi.s32.f32 %rs8,  %f42; cvt.rmi.s32.f32 %rs9,  %f43;
+    cvt.rpi.s32.f32 %rs10, %f44; cvt.rmi.s32.f32 %rs11, %f45;
+    sub.s32 %rs12, %rs3, 1; sub.s32 %rs13, %rs4, 1; mov.s32 %rs14, 0;
+    vmax.s32.s32.s32.max %rs8,  %rs8,  %rs1, %rs14; min.s32 %rs9,  %rs9,  %rs12;
+    vmax.s32.s32.s32.max %rs10, %rs10, %rs2, %rs14; min.s32 %rs11, %rs11, %rs13;
 
     setp.gt.s32 %p1, %rs8, %rs9;
     setp.gt.s32 %p2, %rs10, %rs11;
@@ -835,14 +834,14 @@ PT_NO_DBIAS:
         mul.lo.u32 %r54, %r62, %r3; add.u32 %r54, %r54, %r61;
         mul.wide.u32 %rd13, %r54, 8; add.u64 %rd12, %rd12, %rd13;
         ld.global.nc.v2.f32 {%f48, %f49}, [%rd12];
-        setp.eq.u32 %p1, %r65, 1; @!%p1 bra H1_N1; setp.lt.f32 %p2, %f46, %f49; @!%p2 bra PT_DONE; bra PT_SKIP_1T_HIZ;
-H1_N1:
         setp.eq.u32 %p1, %r65, 4; @!%p1 bra H1_N4; setp.gt.f32 %p2, %f47, %f48; @!%p2 bra PT_DONE; bra PT_SKIP_1T_HIZ;
 H1_N4:
-        setp.eq.u32 %p1, %r65, 3; @!%p1 bra H1_N3; setp.le.f32 %p2, %f46, %f49; @!%p2 bra PT_DONE; bra PT_SKIP_1T_HIZ;
-H1_N3:
         setp.eq.u32 %p1, %r65, 6; @!%p1 bra H1_N6; setp.ge.f32 %p2, %f47, %f48; @!%p2 bra PT_DONE; bra PT_SKIP_1T_HIZ;
 H1_N6:
+        setp.eq.u32 %p1, %r65, 1; @!%p1 bra H1_N1; setp.lt.f32 %p2, %f46, %f49; @!%p2 bra PT_DONE; bra PT_SKIP_1T_HIZ;
+H1_N1:
+        setp.eq.u32 %p1, %r65, 3; @!%p1 bra H1_N3; setp.le.f32 %p2, %f46, %f49; @!%p2 bra PT_DONE; bra PT_SKIP_1T_HIZ;
+H1_N3:
         setp.eq.u32 %p1, %r65, 2; @!%p1 bra PT_SKIP_1T_HIZ;
         setp.ge.f32 %p2, %f47, %f48; setp.le.f32 %p3, %f46, %f49;
         and.pred %p2, %p2, %p3; @!%p2 bra PT_DONE;
@@ -944,6 +943,9 @@ CR_PD_DB:
 CR_NO_DB:
     ld.param.u64 %rd12, [p_depth];
     ld.param.u64 %rd13, [p_vis];
+    // Hoist dz1, dz2 outside pixel loop (%f46/%f47 tri_min/max_z are dead once in CuRast!)
+    sub.f32 %f46, %f40, %f39;
+    sub.f32 %f47, %f41, %f39;
     mov.u32 %r71, 0;
     mov.s32 %rs16, %rs10;
 CR_Y_LOOP:
@@ -959,30 +961,26 @@ CR_X_LOOP:
     cvt.rn.f32.s32 %f66, %rs17; add.f32 %f66, %f66, 0.5;
 
     sub.f32 %f67, %f66, %f50; mul.f32 %f67, %f53, %f67; sub.f32 %f67, %f63, %f67;
-    setp.lt.f32 %p1, %f67, 0.0; setp.le.f32 %p2, %f67, 0.0;
-    selp.u32 %r54, 1, 0, %p1; selp.u32 %r55, 1, 0, %p2; selp.u32 %r54, %r54, %r55, %p15;
-    setp.ne.u32 %p1, %r54, 0; @%p1 bra CR_X_NEXT;
+    @%p15  setp.lt.f32 %p1, %f67, 0.0;
+    @!%p15 setp.le.f32 %p1, %f67, 0.0;
+    @%p1 bra CR_X_NEXT;
 
     sub.f32 %f13, %f66, %f54; mul.f32 %f13, %f57, %f13; sub.f32 %f13, %f64, %f13;
-    setp.lt.f32 %p1, %f13, 0.0; setp.le.f32 %p2, %f13, 0.0;
-    selp.u32 %r54, 1, 0, %p1; selp.u32 %r55, 1, 0, %p2; selp.u32 %r54, %r54, %r55, %p16;
-    setp.ne.u32 %p1, %r54, 0; @%p1 bra CR_X_NEXT;
+    @%p16  setp.lt.f32 %p1, %f13, 0.0;
+    @!%p16 setp.le.f32 %p1, %f13, 0.0;
+    @%p1 bra CR_X_NEXT;
 
     sub.f32 %f14, %f66, %f58; mul.f32 %f14, %f61, %f14; sub.f32 %f14, %f65, %f14;
-    setp.lt.f32 %p1, %f14, 0.0; setp.le.f32 %p2, %f14, 0.0;
-    selp.u32 %r54, 1, 0, %p1; selp.u32 %r55, 1, 0, %p2; selp.u32 %r54, %r54, %r55, %p17;
-    setp.ne.u32 %p1, %r54, 0; @%p1 bra CR_X_NEXT;
+    @%p17  setp.lt.f32 %p1, %f14, 0.0;
+    @!%p17 setp.le.f32 %p1, %f14, 0.0;
+    @%p1 bra CR_X_NEXT;
 
     mul.f32 %f67, %f67, %f45;
     mul.f32 %f13, %f13, %f45;
     sub.f32 %f14, 1.0, %f67; sub.f32 %f14, %f14, %f13;
-    sub.f32 %f66, %f40, %f39;
-    fma.rn.f32 %f15, %f13, %f66, %f39;
-    sub.f32 %f66, %f41, %f39;
-    fma.rn.f32 %f15, %f14, %f66, %f15;
+    fma.rn.f32 %f15, %f13, %f46, %f39;
+    fma.rn.f32 %f15, %f14, %f47, %f15;
     max.f32 %f15, %f15, 0.0; min.f32 %f15, %f15, 1.0;
-    setp.ge.f32 %p1, %f15, 0.0; setp.le.f32 %p2, %f15, 1.0; and.pred %p1, %p1, %p2;
-    @!%p1 bra CR_X_NEXT;
 
     mov.b32 %r73, %rs17; add.u32 %r73, %r72, %r73;
     or.pred %p1, %p7, %p12;
@@ -994,19 +992,19 @@ CR_X_LOOP:
             @%p1 bra CR_X_NEXT;
 CR_DTEST:
         @!%p7 bra CR_PACK;
-        setp.eq.u32 %p1, %r65, 0; @%p1 bra CR_X_NEXT;
-        setp.eq.u32 %p1, %r65, 1; @!%p1 bra CRD1; setp.lt.f32 %p2, %f15, %f67; @!%p2 bra CR_X_NEXT; bra CR_PACK;
-CRD1:
         setp.eq.u32 %p1, %r65, 4; @!%p1 bra CRD4; setp.gt.f32 %p2, %f15, %f67; @!%p2 bra CR_X_NEXT; bra CR_PACK;
 CRD4:
-        setp.eq.u32 %p1, %r65, 5; @!%p1 bra CRD5; setp.neu.f32 %p2, %f15, %f67; @!%p2 bra CR_X_NEXT; bra CR_PACK;
-CRD5:
-        setp.eq.u32 %p1, %r65, 7; @%p1 bra CR_PACK;
-        setp.eq.u32 %p1, %r65, 2; @!%p1 bra CRD2; setp.eq.f32 %p2, %f15, %f67; @!%p2 bra CR_X_NEXT; bra CR_PACK;
-CRD2:
+        setp.eq.u32 %p1, %r65, 6; @!%p1 bra CRD6; setp.ge.f32 %p2, %f15, %f67; @!%p2 bra CR_X_NEXT; bra CR_PACK;
+CRD6:
+        setp.eq.u32 %p1, %r65, 1; @!%p1 bra CRD1; setp.lt.f32 %p2, %f15, %f67; @!%p2 bra CR_X_NEXT; bra CR_PACK;
+CRD1:
         setp.eq.u32 %p1, %r65, 3; @!%p1 bra CRD3; setp.le.f32 %p2, %f15, %f67; @!%p2 bra CR_X_NEXT; bra CR_PACK;
 CRD3:
-        setp.ge.f32 %p2, %f15, %f67; @!%p2 bra CR_X_NEXT;
+        setp.eq.u32 %p1, %r65, 2; @!%p1 bra CRD2; setp.eq.f32 %p2, %f15, %f67; @!%p2 bra CR_X_NEXT; bra CR_PACK;
+CRD2:
+        setp.eq.u32 %p1, %r65, 7; @%p1 bra CR_PACK;
+        setp.eq.u32 %p1, %r65, 0; @%p1 bra CR_X_NEXT;
+        setp.neu.f32 %p2, %f15, %f67; @!%p2 bra CR_X_NEXT;
 
 CR_PACK:
     setp.eq.u32 %p1, %r65, 7; not.pred %p2, %p7; or.pred %p1, %p1, %p2;

@@ -1122,7 +1122,8 @@ bool sm_lower_msaa_image_to_1x(std::vector<uint32_t>& spv) {
 }
 
 static bool compile_glsl_to_spv(const std::string& glsl, const char* tag,
-                                std::vector<uint32_t>& out_spv, std::string& err) {
+                                std::vector<uint32_t>& out_spv, std::string& err,
+                                bool quiet_on_fail = false) {
     uint64_t h = fnv1a_64(glsl.data(), glsl.size());
 
     // 1. Hot in-memory cache (<1 microsecond)
@@ -1177,11 +1178,15 @@ static bool compile_glsl_to_spv(const std::string& glsl, const char* tag,
 
     if (!res || shaderc_result_get_compilation_status(res) != shaderc_compilation_status_success) {
         const char* msg = res ? shaderc_result_get_error_message(res) : "null shaderc result";
-        char dump_path[256];
-        snprintf(dump_path, sizeof(dump_path), "/tmp/smrast_fail_%s_%016llx.comp", tag, (unsigned long long)h);
-        std::ofstream df(dump_path); df << glsl;
-        err = std::string("shaderc failed for ") + dump_path + ":\n" + (msg ? msg : "");
-        fprintf(stderr, "[SmRast] %s\n", err.c_str());
+        if (!quiet_on_fail) {
+            char dump_path[256];
+            snprintf(dump_path, sizeof(dump_path), "/tmp/smrast_fail_%s_%016llx.comp", tag, (unsigned long long)h);
+            std::ofstream df(dump_path); df << glsl;
+            err = std::string("shaderc failed for ") + dump_path + ":\n" + (msg ? msg : "");
+            fprintf(stderr, "[SmRast] %s\n", err.c_str());
+        } else {
+            err = std::string("shaderc failed: ") + (msg ? msg : "");
+        }
         if (res) shaderc_result_release(res);
         return false;
     }
@@ -1329,7 +1334,9 @@ static bool decompile_spirv(const std::vector<uint32_t>& spv,
                             ReflectedBlock* out_push = nullptr,
                             ReflectedBlock* out_dyn_ubo = nullptr,
                             std::vector<ReflectedBlock>* out_all_ubos = nullptr,
-                            uint32_t* out_used_sets = nullptr) {
+                            uint32_t* out_used_sets = nullptr,
+                            std::vector<uint64_t>* out_bindings = nullptr,
+                            const char* name_prefix = nullptr) {
     spvc_context ctx = nullptr;
     if (spvc_context_create(&ctx) != SPVC_SUCCESS) { err = "spvc_context_create failed"; return false; }
     spvc_parsed_ir ir = nullptr;
@@ -1393,8 +1400,72 @@ static bool decompile_spirv(const std::vector<uint32_t>& spv,
             dst.push_back(io);
         }
     };
-    collect(SPVC_RESOURCE_TYPE_STAGE_INPUT,  "sm_io_in_",  inputs);
-    collect(SPVC_RESOURCE_TYPE_STAGE_OUTPUT, "sm_io_out_", outputs);
+    std::string in_pfx  = name_prefix ? (std::string(name_prefix) + "io_in_")  : std::string("sm_io_in_");
+    std::string out_pfx = name_prefix ? (std::string(name_prefix) + "io_out_") : std::string("sm_io_out_");
+    collect(SPVC_RESOURCE_TYPE_STAGE_INPUT,  in_pfx.c_str(),  inputs);
+    collect(SPVC_RESOURCE_TYPE_STAGE_OUTPUT, out_pfx.c_str(), outputs);
+
+    if (name_prefix && spv.size() >= 5u && spv[0] == 0x07230203u) {
+        std::string pfx(name_prefix);
+        uint32_t entry_fn_id = 0u;
+        std::unordered_set<uint32_t> builtin_ids;
+        std::unordered_map<uint32_t, uint32_t> ptr_pointee;
+        std::vector<std::pair<uint32_t, uint32_t>> struct_ids;
+        std::vector<uint32_t> func_ids;
+        struct VarInfo { uint32_t ty, id, sc; };
+        std::vector<VarInfo> vars;
+        std::vector<uint32_t> const_ids;
+        size_t p = 5;
+        while (p < spv.size()) {
+            uint32_t wc = spv[p] >> 16;
+            uint32_t op = spv[p] & 0xFFFFu;
+            if (wc == 0 || p + wc > spv.size()) break;
+            if (op == 15u && wc >= 3u) { // OpEntryPoint
+                entry_fn_id = spv[p + 2];
+            } else if (op == 71u && wc >= 3u && spv[p + 2] == 11u) { // OpDecorate BuiltIn
+                builtin_ids.insert(spv[p + 1]);
+            } else if (op == 72u && wc >= 4u && spv[p + 3] == 11u) { // OpMemberDecorate BuiltIn
+                builtin_ids.insert(spv[p + 1]);
+            } else if (op == 32u && wc >= 4u) { // OpTypePointer
+                ptr_pointee[spv[p + 1]] = spv[p + 3];
+            } else if (op == 30u && wc >= 2u) { // OpTypeStruct
+                struct_ids.push_back({spv[p + 1], wc - 2u});
+            } else if (op == 54u && wc >= 3u) { // OpFunction
+                func_ids.push_back(spv[p + 2]);
+            } else if (op == 59u && wc >= 4u) { // OpVariable
+                vars.push_back({spv[p + 1], spv[p + 2], spv[p + 3]});
+            } else if ((op == 44u || (op >= 48u && op <= 52u)) && wc >= 3u) {
+                const_ids.push_back(spv[p + 2]);
+            }
+            p += wc;
+        }
+        for (const auto& s : struct_ids) {
+            if (builtin_ids.count(s.first)) continue;
+            std::string sn = pfx + "s_" + std::to_string(s.first);
+            spvc_compiler_set_name(comp, s.first, sn.c_str());
+            for (uint32_t m = 0; m < s.second; ++m) {
+                std::string mn = pfx + "m" + std::to_string(m);
+                spvc_compiler_set_member_name(comp, s.first, m, mn.c_str());
+            }
+        }
+        for (uint32_t fid : func_ids) {
+            if (fid == entry_fn_id) continue;
+            std::string fn = pfx + "f_" + std::to_string(fid);
+            spvc_compiler_set_name(comp, fid, fn.c_str());
+        }
+        for (const auto& v : vars) {
+            if (v.sc == 7u || v.sc == 1u || v.sc == 3u) continue; // skip Function, Input, Output
+            if (builtin_ids.count(v.id)) continue;
+            auto pit = ptr_pointee.find(v.ty);
+            if (pit != ptr_pointee.end() && builtin_ids.count(pit->second)) continue;
+            std::string vn = pfx + "v_" + std::to_string(v.id);
+            spvc_compiler_set_name(comp, v.id, vn.c_str());
+        }
+        for (uint32_t cid : const_ids) {
+            std::string cn = pfx + "c_" + std::to_string(cid);
+            spvc_compiler_set_name(comp, cid, cn.c_str());
+        }
+    }
 
     auto reflect_block = [&](const spvc_reflected_resource& r, size_t max_bytes, ReflectedBlock& out) {
         spvc_type bt = spvc_compiler_get_type_handle(comp, r.base_type_id);
@@ -1448,8 +1519,9 @@ static bool decompile_spirv(const std::vector<uint32_t>& spv,
         spvc_resources_get_resource_list_for_type(res, SPVC_RESOURCE_TYPE_PUSH_CONSTANT, &plist, &pcnt);
         if (pcnt == 1) reflect_block(plist[0], 128, *out_push);
     }
-    if (out_used_sets) {
+    if (out_used_sets || out_bindings) {
         uint32_t um = 0u;
+        if (out_bindings) out_bindings->clear();
         spvc_resource_type rtypes[] = {
             SPVC_RESOURCE_TYPE_UNIFORM_BUFFER, SPVC_RESOURCE_TYPE_STORAGE_BUFFER,
             SPVC_RESOURCE_TYPE_STORAGE_IMAGE,  SPVC_RESOURCE_TYPE_SAMPLED_IMAGE,
@@ -1462,10 +1534,12 @@ static bool decompile_spirv(const std::vector<uint32_t>& spv,
             spvc_resources_get_resource_list_for_type(res, rt, &rl, &rc);
             for (size_t i = 0; i < rc; ++i) {
                 uint32_t s = spvc_compiler_get_decoration(comp, rl[i].id, SpvDecorationDescriptorSet);
+                uint32_t b = spvc_compiler_get_decoration(comp, rl[i].id, SpvDecorationBinding);
                 if (s < 32u) um |= (1u << s);
+                if (out_bindings) out_bindings->push_back(((uint64_t)s << 32) | (uint64_t)b);
             }
         }
-        *out_used_sets = um;
+        if (out_used_sets) *out_used_sets = um;
     }
     if (out_all_ubos) {
         out_all_ubos->clear();
@@ -2115,28 +2189,40 @@ static std::string swiz(uint32_t vecsize) {
     return "";
 }
 
-static std::string emit_attr_unpack(const ReflectedIO& io, const VkVertexInputAttributeDescription* attr, uint32_t divisor) {
+static std::string emit_attr_unpack(const ReflectedIO& io, const VkVertexInputAttributeDescription* attr, uint32_t divisor,
+                                    const std::string& bda_arr = std::string(),
+                                    const std::string& bda_off_expr = std::string(),
+                                    const std::string& bda_stride_expr = std::string(),
+                                    const std::string& bda_inst_cond = std::string(),
+                                    const std::string& bda_inst_expr = std::string()) {
     std::ostringstream ss;
     uint32_t b = attr->binding;
     if (b >= SM_MAX_VTX_BINDINGS) b = 0;
-    std::string vb_off = (b < 4) ? ("sm_cur_vs.vtx_offsets[" + std::to_string(b) + "]")
-                                 : ("sm_cur_vs.vtx_offsets_hi[" + std::to_string(b - 4) + "]");
-    std::string vb_str = (b < 4) ? ("sm_cur_vs.vtx_strides[" + std::to_string(b) + "]")
-                                 : ("sm_cur_vs.vtx_strides_hi[" + std::to_string(b - 4) + "]");
-    std::string inst_expr = (divisor == 0u) ? "sm_cur_vs.instance_idx"
+    const bool use_bda = !bda_arr.empty();
+    std::string vb_off = use_bda ? bda_off_expr
+                       : ((b < 4) ? ("sm_cur_vs.vtx_offsets[" + std::to_string(b) + "]")
+                                  : ("sm_cur_vs.vtx_offsets_hi[" + std::to_string(b - 4) + "]"));
+    std::string vb_str = use_bda ? bda_stride_expr
+                       : ((b < 4) ? ("sm_cur_vs.vtx_strides[" + std::to_string(b) + "]")
+                                  : ("sm_cur_vs.vtx_strides_hi[" + std::to_string(b - 4) + "]"));
+    std::string inst_expr = use_bda ? bda_inst_expr
+                          : ((divisor == 0u) ? "sm_cur_vs.instance_idx"
                           : ((divisor > 1u) ? ("(sm_cur_vs.instance_idx + inst_local / " + std::to_string(divisor) + "u)")
-                                            : "uint(sm_iidx)");
+                                            : "uint(sm_iidx)"));
+    std::string inst_cond = use_bda ? bda_inst_cond
+                          : ("(sm_cur_vs.vtx_inst_rate_mask & (1u << " + std::to_string(b) + "u)) != 0u");
+    std::string arr_name = use_bda ? bda_arr : ("sm_vb" + std::to_string(b));
     ss << "    {\n";
-    ss << "        uint elem_i = ((sm_cur_vs.vtx_inst_rate_mask & (1u << " << b << "u)) != 0u) ? " << inst_expr << " : uint(sm_vidx);\n";
+    ss << "        uint elem_i = (" << inst_cond << ") ? " << inst_expr << " : uint(sm_vidx);\n";
     ss << "        uint byte_off = " << vb_off << " + elem_i * " << vb_str << " + " << attr->offset << "u;\n";
     ss << "        uint w0 = byte_off >> 2u;\n";
     ss << "        uint bsh = (byte_off & 3u) << 3u;\n";
     auto load_u = [&](int k) {
-        std::string cur = "sm_vb" + std::to_string(b) + "[w0 + " + std::to_string(k) + "u]";
-        std::string nxt = "sm_vb" + std::to_string(b) + "[w0 + " + std::to_string(k + 1) + "u]";
+        std::string cur = arr_name + "[w0 + " + std::to_string(k) + "u]";
+        std::string nxt = arr_name + "[w0 + " + std::to_string(k + 1) + "u]";
         return "((bsh == 0u) ? " + cur + " : ((" + cur + " >> bsh) | (" + nxt + " << (32u - bsh))))";
     };
-    auto load_u_raw = [&](int k) { return "sm_vb" + std::to_string(b) + "[w0 + " + std::to_string(k) + "u]"; };
+    auto load_u_raw = [&](int k) { return arr_name + "[w0 + " + std::to_string(k) + "u]"; };
     auto load_f = [&](int k) { return "uintBitsToFloat(" + load_u(k) + ")"; };
     auto load_d = [&](int k) { return "packDouble2x32(uvec2(" + load_u(k * 2) + ", " + load_u(k * 2 + 1) + "))"; };
     auto assign_d4 = [&](const std::string& expr) {
@@ -3981,30 +4067,109 @@ bool sm_lower_tess_eval_spirv(const std::vector<uint32_t>& in_spv,
     return compile_glsl_to_spv(ss.str(), "tes", out_comp_spv, err);
 }
 
-bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
-                             const VkSpecializationInfo*,
-                             uint32_t sm_set_idx,
-                             const SmFsCompileHints& hints,
-                             std::vector<uint32_t>& out_comp_spv,
-                             std::string& err,
-                             bool* out_fs_uses_push,
-                             bool* out_fs_has_discard,
-                             bool* out_fs_writes_depth,
-                             const std::vector<SmDynUboDesc>* dyn_ubos,
-                             bool* out_fs_batched_push_ok,
-                             SmDynUboDesc* out_batched_dyn_ubo,
-                             uint32_t* out_stride_vec4,
-                             bool enable_bindless,
-                             SmFsBindlessMeta* out_bindless,
-                             bool* out_uses_flat_or_primid) {
+static uint32_t sm_vk_vtx_attr_words(VkFormat fmt) {
+    switch (fmt) {
+        case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SNORM: case VK_FORMAT_R8_SRGB:
+        case VK_FORMAT_R8_USCALED: case VK_FORMAT_R8_SSCALED: case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT:
+        case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R8G8_SNORM: case VK_FORMAT_R8G8_SRGB:
+        case VK_FORMAT_R8G8_USCALED: case VK_FORMAT_R8G8_SSCALED: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT:
+        case VK_FORMAT_R8G8B8_UNORM: case VK_FORMAT_R8G8B8_SNORM: case VK_FORMAT_R8G8B8_SRGB:
+        case VK_FORMAT_R8G8B8_USCALED: case VK_FORMAT_R8G8B8_SSCALED: case VK_FORMAT_R8G8B8_UINT: case VK_FORMAT_R8G8B8_SINT:
+        case VK_FORMAT_B8G8R8_UNORM: case VK_FORMAT_B8G8R8_SNORM: case VK_FORMAT_B8G8R8_SRGB:
+        case VK_FORMAT_B8G8R8_USCALED: case VK_FORMAT_B8G8R8_SSCALED: case VK_FORMAT_B8G8R8_UINT: case VK_FORMAT_B8G8R8_SINT:
+        case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SNORM: case VK_FORMAT_R8G8B8A8_SRGB:
+        case VK_FORMAT_R8G8B8A8_USCALED: case VK_FORMAT_R8G8B8A8_SSCALED: case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_R8G8B8A8_SINT:
+        case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SNORM: case VK_FORMAT_B8G8R8A8_SRGB:
+        case VK_FORMAT_B8G8R8A8_USCALED: case VK_FORMAT_B8G8R8A8_SSCALED: case VK_FORMAT_B8G8R8A8_UINT: case VK_FORMAT_B8G8R8A8_SINT:
+        case VK_FORMAT_A8B8G8R8_UNORM_PACK32: case VK_FORMAT_A8B8G8R8_SNORM_PACK32: case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+        case VK_FORMAT_A8B8G8R8_USCALED_PACK32: case VK_FORMAT_A8B8G8R8_SSCALED_PACK32:
+        case VK_FORMAT_A8B8G8R8_UINT_PACK32: case VK_FORMAT_A8B8G8R8_SINT_PACK32:
+        case VK_FORMAT_A2R10G10B10_UNORM_PACK32: case VK_FORMAT_A2R10G10B10_SNORM_PACK32:
+        case VK_FORMAT_A2R10G10B10_USCALED_PACK32: case VK_FORMAT_A2R10G10B10_SSCALED_PACK32:
+        case VK_FORMAT_A2R10G10B10_UINT_PACK32: case VK_FORMAT_A2R10G10B10_SINT_PACK32:
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_A2B10G10R10_SNORM_PACK32:
+        case VK_FORMAT_A2B10G10R10_USCALED_PACK32: case VK_FORMAT_A2B10G10R10_SSCALED_PACK32:
+        case VK_FORMAT_A2B10G10R10_UINT_PACK32: case VK_FORMAT_A2B10G10R10_SINT_PACK32:
+        case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+        case VK_FORMAT_R16_UNORM: case VK_FORMAT_R16_SNORM: case VK_FORMAT_R16_USCALED: case VK_FORMAT_R16_SSCALED:
+        case VK_FORMAT_R16_UINT: case VK_FORMAT_R16_SINT: case VK_FORMAT_R16_SFLOAT:
+        case VK_FORMAT_R16G16_UNORM: case VK_FORMAT_R16G16_SNORM: case VK_FORMAT_R16G16_USCALED: case VK_FORMAT_R16G16_SSCALED:
+        case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R16G16_SFLOAT:
+        case VK_FORMAT_R32_UINT: case VK_FORMAT_R32_SINT: case VK_FORMAT_R32_SFLOAT:
+            return 1u;
+        case VK_FORMAT_R16G16B16_UNORM: case VK_FORMAT_R16G16B16_SNORM:
+        case VK_FORMAT_R16G16B16_USCALED: case VK_FORMAT_R16G16B16_SSCALED:
+        case VK_FORMAT_R16G16B16_UINT: case VK_FORMAT_R16G16B16_SINT: case VK_FORMAT_R16G16B16_SFLOAT:
+        case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_R16G16B16A16_SNORM:
+        case VK_FORMAT_R16G16B16A16_USCALED: case VK_FORMAT_R16G16B16A16_SSCALED:
+        case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_R16G16B16A16_SINT: case VK_FORMAT_R16G16B16A16_SFLOAT:
+        case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R32G32_SFLOAT:
+        case VK_FORMAT_R64_SFLOAT:
+            return 2u;
+        case VK_FORMAT_R32G32B32_UINT: case VK_FORMAT_R32G32B32_SINT: case VK_FORMAT_R32G32B32_SFLOAT:
+            return 3u;
+        case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT: case VK_FORMAT_R32G32B32A32_SFLOAT:
+        case VK_FORMAT_R64G64_SFLOAT:
+            return 4u;
+        case VK_FORMAT_R64G64B64_SFLOAT:
+            return 6u;
+        case VK_FORMAT_R64G64B64A64_SFLOAT:
+            return 8u;
+        default:
+            return 4u;
+    }
+}
+
+static bool sm_spirv_vs_fused_quad_safe(const std::vector<uint32_t>& spv) {
+    if (spv.size() < 5u || spv.size() > 2048u || spv[0] != 0x07230203u) return false;
+    // Full interprocedural side-effect analysis (SSBO/BDA/image writes, atomics): NEVER duplicate side effects per tile!
+    if (sm_analyze_fragment_spirv(spv).has_side_effects()) return false;
+    size_t p = 5;
+    while (p < spv.size()) {
+        uint32_t wc = spv[p] >> 16;
+        uint32_t op = spv[p] & 0xFFFFu;
+        if (wc == 0 || p + wc > spv.size()) return false;
+        // Reject texture/image reads in VS so we never multiply VS texture samples across screen tiles
+        if ((op >= 87u && op <= 99u) || (op >= 305u && op <= 320u)) return false;
+        p += wc;
+    }
+    return true;
+}
+
+struct SmFusedVsQuadInput {
+    const std::vector<uint32_t>* vs_spv = nullptr;
+    const SmVertexInputState*    vtx_in = nullptr;
+};
+
+static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
+                                         const VkSpecializationInfo*,
+                                         uint32_t sm_set_idx,
+                                         const SmFsCompileHints& hints,
+                                         std::vector<uint32_t>& out_comp_spv,
+                                         std::string& err,
+                                         bool* out_fs_uses_push,
+                                         bool* out_fs_has_discard,
+                                         bool* out_fs_writes_depth,
+                                         const std::vector<SmDynUboDesc>* dyn_ubos,
+                                         bool* out_fs_batched_push_ok,
+                                         SmDynUboDesc* out_batched_dyn_ubo,
+                                         uint32_t* out_stride_vec4,
+                                         bool enable_bindless,
+                                         SmFsBindlessMeta* out_bindless,
+                                         bool* out_uses_flat_or_primid,
+                                         const SmFusedVsQuadInput* fused_vs,
+                                         SmFusedVsQuadMeta* out_fused_meta) {
     SmCancelDisableGuard _cancel_guard;
+    const bool is_fused_vsfs = (fused_vs != nullptr && fused_vs->vs_spv != nullptr && fused_vs->vtx_in != nullptr);
     std::string glsl;
     std::vector<ReflectedIO> inputs, outputs;
     ReflectedBlock push_blk, dyn_ubo_blk;
     std::vector<ReflectedBlock> all_ubos;
     uint32_t used_sets = 0u;
+    std::vector<uint64_t> fs_bindings;
     if (!decompile_spirv(in_spv, glsl, inputs, outputs, err, dyn_ubos, &push_blk, &dyn_ubo_blk,
-                         enable_bindless ? &all_ubos : nullptr, &used_sets)) return false;
+                         enable_bindless ? &all_ubos : nullptr, &used_sets,
+                         is_fused_vsfs ? &fs_bindings : nullptr, nullptr)) return false;
 
     std::string user_exts;
     std::string body = strip_version_and_stage_io(glsl, user_exts);
@@ -4012,20 +4177,93 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
     bool reads_cull_dist = (body.find("gl_CullDistance") != std::string::npos);
     bool uses_frag_depth = (body.find("gl_FragDepth") != std::string::npos);
 
-    if (out_stride_vec4) {
-        if (reads_clip_dist || reads_cull_dist) {
-            *out_stride_vec4 = SM_VERT_STRIDE_VEC4;
-        } else {
-            uint32_t max_slot = 1u;
-            for (const auto& io : inputs) {
-                uint32_t elems = (io.array_size > 0) ? io.array_size : 1u;
-                for (uint32_t a = 0; a < elems; ++a) {
-                    uint32_t loc = io.location + a;
-                    if (loc < SM_MAX_VARYINGS) max_slot = std::max(max_slot, 2u + loc);
-                }
+    uint32_t fs_req_stride = 2u;
+    if (reads_clip_dist || reads_cull_dist) {
+        fs_req_stride = SM_VERT_STRIDE_VEC4;
+    } else {
+        uint32_t max_slot = 1u;
+        for (const auto& io : inputs) {
+            uint32_t elems = (io.array_size > 0) ? io.array_size : std::max(1u, io.columns);
+            for (uint32_t a = 0; a < elems; ++a) {
+                uint32_t loc = io.location + a;
+                if (loc < SM_MAX_VARYINGS) max_slot = std::max(max_slot, 2u + loc);
             }
-            *out_stride_vec4 = std::min<uint32_t>(SM_VERT_STRIDE_VEC4, std::max<uint32_t>(2u, max_slot));
         }
+        fs_req_stride = std::min<uint32_t>(SM_VERT_STRIDE_VEC4, std::max<uint32_t>(2u, max_slot));
+    }
+    if (out_stride_vec4) *out_stride_vec4 = fs_req_stride;
+
+    // v1.8 1-Dispatch Fused VS+FS Quad: decompile & validate VS with guaranteed 0 symbol/binding collisions!
+    std::string vs_user_exts, vs_body;
+    std::vector<ReflectedIO> vs_inputs, vs_outputs;
+    SmFusedVsQuadMeta fmeta{};
+    uint32_t fused_stride = fs_req_stride;
+    if (is_fused_vsfs) {
+        if (reads_clip_dist || reads_cull_dist) return false;
+        if (!sm_spirv_vs_fused_quad_safe(*fused_vs->vs_spv)) return false;
+        for (const auto& io : inputs)  if (io.basetype == SPVC_BASETYPE_STRUCT) return false;
+        for (const auto& io : outputs) if (io.basetype == SPVC_BASETYPE_STRUCT) return false;
+        std::string vs_glsl;
+        std::vector<uint64_t> vs_bindings;
+        if (!decompile_spirv(*fused_vs->vs_spv, vs_glsl, vs_inputs, vs_outputs, err,
+                             nullptr, nullptr, nullptr, nullptr, nullptr, &vs_bindings, "smv_")) return false;
+        for (const auto& io : vs_inputs)  if (io.basetype == SPVC_BASETYPE_STRUCT || io.array_size > 0u) return false;
+        for (const auto& io : vs_outputs) if (io.basetype == SPVC_BASETYPE_STRUCT) return false;
+        // Reject overlapping push constants or overlapping (set, binding) between VS and FS
+        bool fs_has_push = (glsl.find("push_constant") != std::string::npos);
+        bool vs_has_push = (vs_glsl.find("push_constant") != std::string::npos);
+        if (fs_has_push && vs_has_push) return false;
+        for (uint64_t vb : vs_bindings) {
+            for (uint64_t fb : fs_bindings) {
+                if (vb == fb) return false;
+            }
+        }
+        vs_body = strip_version_and_stage_io(vs_glsl, vs_user_exts);
+        if (vs_body.find("gl_PointSize") != std::string::npos ||
+            vs_body.find("gl_ClipDistance") != std::string::npos ||
+            vs_body.find("gl_CullDistance") != std::string::npos ||
+            vs_body.find("gl_Layer") != std::string::npos ||
+            vs_body.find("gl_ViewportIndex") != std::string::npos) return false;
+        // Map distinct vertex bindings used by VS inputs -> slots 0..1 (bail if > 2 VBs)
+        for (const auto& io : vs_inputs) {
+            uint32_t ncols = std::max(1u, io.columns);
+            uint32_t loc_step = (io.basetype == SPVC_BASETYPE_FP64 && io.vecsize >= 3u) ? 2u : 1u;
+            for (uint32_t col = 0; col < ncols; ++col) {
+                uint32_t target_loc = io.location + col * loc_step;
+                const VkVertexInputAttributeDescription* found = nullptr;
+                for (const auto& a : fused_vs->vtx_in->attrs) {
+                    if (a.location == target_loc) { found = &a; break; }
+                }
+                if (!found) continue;
+                if (found->binding >= SM_MAX_VTX_BINDINGS) return false;
+                int slot = -1;
+                for (uint8_t k = 0; k < fmeta.vb_count; ++k) {
+                    if (fmeta.vb_binds[k] == (uint8_t)found->binding) { slot = k; break; }
+                }
+                if (slot < 0) {
+                    if (fmeta.vb_count >= 2u) return false;
+                    slot = fmeta.vb_count++;
+                    fmeta.vb_binds[slot] = (uint8_t)found->binding;
+                }
+                uint32_t attr_end = (found->offset & ~3u) + sm_vk_vtx_attr_words(found->format) * 4u + ((found->offset & 3u) ? 4u : 0u);
+                if (attr_end > fmeta.vb_min_elem_bytes[slot]) fmeta.vb_min_elem_bytes[slot] = attr_end;
+            }
+        }
+        vs_body = replace_ident(vs_body, "gl_Position", "sm_gl_Position");
+        vs_body = replace_ident(vs_body, "gl_VertexIndex", "sm_vidx");
+        vs_body = replace_ident(vs_body, "gl_VertexID", "sm_vidx");
+        vs_body = replace_ident(vs_body, "gl_InstanceIndex", "sm_iidx");
+        vs_body = replace_ident(vs_body, "gl_InstanceID", "sm_iidx");
+        vs_body = replace_ident(vs_body, "gl_BaseVertex", "sm_base_vertex");
+        vs_body = replace_ident(vs_body, "gl_BaseVertexARB", "sm_base_vertex");
+        vs_body = replace_ident(vs_body, "gl_BaseInstance", "sm_base_instance");
+        vs_body = replace_ident(vs_body, "gl_BaseInstanceARB", "sm_base_instance");
+        vs_body = replace_ident(vs_body, "gl_DrawID", "int(sm_fs.qv_draw_id)");
+        vs_body = replace_ident(vs_body, "gl_DrawIDARB", "int(sm_fs.qv_draw_id)");
+        vs_body = replace_ident(vs_body, "gl_ViewIndex", "int(sm_fs.view_index)");
+        vs_body = std::regex_replace(vs_body, std::regex(R"(\bvoid\s+main\s*\(\s*\))"), "void sm_user_vs_main()");
+        fmeta.stride_vec4 = fused_stride;
+        if (out_fused_meta) *out_fused_meta = fmeta;
     }
 
     if (out_fs_uses_push) *out_fs_uses_push = (glsl.find("push_constant") != std::string::npos);
@@ -4073,7 +4311,7 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
 
     // v0.8/v1.3 Per-Draw Push-Constant, Dynamic-UBO, and Cross-Material Bindless + BDA Lowering!
     std::string push_init_code, dyn_ubo_init_code, bindless_ubo_init_code;
-    bool batched_push = rewrite_block_to_ssbo_unpack(
+    bool batched_push = is_fused_vsfs ? false : rewrite_block_to_ssbo_unpack(
         body, push_blk, true, "SmBatchPushStruct", "sm_bp_raw",
         "(sm_fs.batch_push_base + sm_draw_id) * 32u", push_init_code);
     if (out_fs_batched_push_ok) *out_fs_batched_push_ok = batched_push;
@@ -4242,13 +4480,32 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
     ss << "#extension GL_EXT_texture_shadow_lod : enable\n";
     if (uses_subpass_input) ss << "#extension GL_EXT_samplerless_texture_functions : require\n";
     if (use_bindless_set) ss << "#extension GL_EXT_nonuniform_qualifier : require\n";
-    if (use_bindless_bda) ss << "#extension GL_EXT_buffer_reference : require\n";
-    if (!user_exts.empty()) ss << user_exts;
-    emit_io_type_exts(ss, user_exts, inputs, outputs);
-    ss << "layout(local_size_x = 256) in;\n"
-       << "layout(constant_id = " << SM_FS_MODE_SPEC_ID << ") const uint SM_FS_MODE = 0u;\n\n";
+    const bool need_qvb_bda = is_fused_vsfs && (fmeta.vb_count > 0u);
+    if (use_bindless_bda || need_qvb_bda) ss << "#extension GL_EXT_buffer_reference : require\n";
+    std::string combined_exts = user_exts;
+    if (is_fused_vsfs && !vs_user_exts.empty()) {
+        std::istringstream iss_e(vs_user_exts);
+        std::string el;
+        while (std::getline(iss_e, el)) {
+            if (el.empty()) continue;
+            if (combined_exts.find(el) == std::string::npos) combined_exts += el + "\n";
+        }
+    }
+    if (!combined_exts.empty()) ss << combined_exts;
+    emit_io_type_exts(ss, combined_exts, inputs, outputs);
+    if (is_fused_vsfs) {
+        std::string cur_hdr = ss.str();
+        emit_io_type_exts(ss, cur_hdr, vs_inputs, vs_outputs);
+    }
+    ss << "layout(local_size_x = 256) in;\n";
+    if (!is_fused_vsfs)
+        ss << "layout(constant_id = " << SM_FS_MODE_SPEC_ID << ") const uint SM_FS_MODE = 0u;\n";
+    ss << "\n";
     if (use_bindless_bda) {
         ss << "layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SmBdaU32 { uint w[]; };\n";
+    }
+    if (need_qvb_bda) {
+        ss << "layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SmQuadVbU32 { uint w[]; };\n";
     }
     if (use_bindless_set) {
         uint32_t bl_set = sm_set_idx + 1u;
@@ -4264,9 +4521,11 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
        << "};\n";
 
     // SmRast v1.2 Full 8-MRT + Depth + Stencil + Active-Tile + GPU Depth-Peeling + Occlusion Queries!
-    ss << "layout(std430, set = " << sm_set_idx << ", binding = 0)  readonly buffer SmClipVertBuf    { vec4 sm_clip_verts[]; };\n";
-    ss << "layout(std430, set = " << sm_set_idx << ", binding = 1)  readonly buffer SmTriSetupBuf    { SmTriSetup sm_tris[]; };\n";
-    ss << "layout(std430, set = " << sm_set_idx << ", binding = 2)  buffer SmVisBuf                  { uint64_t sm_vis_px[]; };\n";
+    if (!is_fused_vsfs) {
+        ss << "layout(std430, set = " << sm_set_idx << ", binding = 0)  readonly buffer SmClipVertBuf    { vec4 sm_clip_verts[]; };\n";
+        ss << "layout(std430, set = " << sm_set_idx << ", binding = 1)  readonly buffer SmTriSetupBuf    { SmTriSetup sm_tris[]; };\n";
+        ss << "layout(std430, set = " << sm_set_idx << ", binding = 2)  buffer SmVisBuf                  { uint64_t sm_vis_px[]; };\n";
+    }
     for (uint32_t m = 0; m < SM_MAX_MRT; ++m) {
         ss << "layout(std430, set = " << sm_set_idx << ", binding = " << (3u + m) << ") buffer SmColor" << m << "Buf { uint sm_col" << m << "[]; };\n";
     }
@@ -4308,8 +4567,18 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
        << "    uint  ws_cursor_idx;\n"
        << "    uint  mat_filter_id;\n"
        << "    uint  line_stipple_cfg;\n"
+       << "    uint  qv_vb0_lo;\n"
+       << "    uint  qv_vb0_hi;\n"
+       << "    uint  qv_vb1_lo;\n"
+       << "    uint  qv_vb1_hi;\n"
+       << "    uint  qv_vb0_stride;\n"
+       << "    uint  qv_vb1_stride;\n"
+       << "    uint  qv_vcount;\n"
+       << "    uint  qv_fvert;\n"
+       << "    uint  qv_finst;\n"
+       << "    uint  qv_draw_id;\n"
        << "} sm_fs;\n";
-    ss << "shared uint sm_ws_idx;\n";
+    if (!is_fused_vsfs) ss << "shared uint sm_ws_idx;\n";
     ss << "shared SmTriSetup sm_qt[2];\n";
     ss << "shared SmTriSetup sm_qe[2];\n";
     ss << "shared vec4 sm_qhom_c0[2];\n";
@@ -4318,20 +4587,24 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
     ss << "shared uint sm_q_ntri;\n";
     ss << "shared uint sm_q_full;\n";
     ss << "shared uint sm_q_ftri;\n";
-    if (has_discard) {
-        ss << "shared uint sm_peel_any;\n";
-        ss << "layout(std430, set = " << sm_set_idx << ", binding = 14) buffer SmActiveTilesBuf { uint sm_active_tiles[]; };\n";
+    if (is_fused_vsfs) {
+        ss << "shared vec4 sm_qv_smem[" << (6u * fused_stride) << "u];\n";
     } else {
-        ss << "layout(std430, set = " << sm_set_idx << ", binding = 14) readonly buffer SmActiveTilesBuf { uint sm_active_tiles[]; };\n";
+        if (has_discard) {
+            ss << "shared uint sm_peel_any;\n";
+            ss << "layout(std430, set = " << sm_set_idx << ", binding = 14) buffer SmActiveTilesBuf { uint sm_active_tiles[]; };\n";
+        } else {
+            ss << "layout(std430, set = " << sm_set_idx << ", binding = 14) readonly buffer SmActiveTilesBuf { uint sm_active_tiles[]; };\n";
+        }
+        if (batched_push)
+            ss << "layout(std430, set = " << sm_set_idx << ", binding = 15) readonly buffer SmBatchPushBuf   { uint sm_bp_raw[]; };\n";
+        if (batched_dyn_ubo) {
+            ss << "layout(std430, set = " << sm_set_idx << ", binding = 16) readonly buffer SmBatchDynUboBuf { uint sm_dyn_raw[]; };\n";
+            ss << "layout(std430, set = " << sm_set_idx << ", binding = 17) readonly buffer SmBatchDynOffBuf { uint sm_dyn_off[]; };\n";
+        }
+        ss << "layout(std430, set = " << sm_set_idx << ", binding = 18) buffer SmDispCmdBuf              { uint sm_disp_cmds[]; };\n";
+        ss << "layout(std430, set = " << sm_set_idx << ", binding = 19) buffer SmOccQueryBuf             { uint sm_occ_counts[]; };\n";
     }
-    if (batched_push)
-        ss << "layout(std430, set = " << sm_set_idx << ", binding = 15) readonly buffer SmBatchPushBuf   { uint sm_bp_raw[]; };\n";
-    if (batched_dyn_ubo) {
-        ss << "layout(std430, set = " << sm_set_idx << ", binding = 16) readonly buffer SmBatchDynUboBuf { uint sm_dyn_raw[]; };\n";
-        ss << "layout(std430, set = " << sm_set_idx << ", binding = 17) readonly buffer SmBatchDynOffBuf { uint sm_dyn_off[]; };\n";
-    }
-    ss << "layout(std430, set = " << sm_set_idx << ", binding = 18) buffer SmDispCmdBuf              { uint sm_disp_cmds[]; };\n";
-    ss << "layout(std430, set = " << sm_set_idx << ", binding = 19) buffer SmOccQueryBuf             { uint sm_occ_counts[]; };\n";
     ss << "\n";
 
     ss << "uint sm_quad_lane;\n";
@@ -4532,6 +4805,94 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
             body,
             std::regex(R"(((?:imageStore|atomicAdd|atomicMin|atomicMax|atomicAnd|atomicOr|atomicXor|atomicExchange|atomicCompSwap)\s*\([^;]*\)\s*;))"),
             "if (!sm_gl_HelperInvocation) { $1 }");
+    }
+
+    if (is_fused_vsfs) {
+        ss << "vec4 sm_gl_Position;\n"
+           << "int  sm_vidx;\n"
+           << "int  sm_iidx;\n"
+           << "int  sm_base_vertex;\n"
+           << "int  sm_base_instance;\n\n";
+        ss << vs_body << "\n\n";
+        ss << "void sm_run_fused_quad_vert(uint gid) {\n"
+           << "    sm_base_instance = int(sm_fs.qv_finst);\n"
+           << "    sm_base_vertex   = int(sm_fs.qv_fvert);\n"
+           << "    sm_iidx          = int(sm_fs.qv_finst);\n"
+           << "    sm_vidx          = int(sm_fs.qv_fvert + gid);\n";
+        if (fmeta.vb_count >= 1u)
+            ss << "    SmQuadVbU32 _sm_qvb0 = SmQuadVbU32(packUint2x32(uvec2(sm_fs.qv_vb0_lo, sm_fs.qv_vb0_hi)));\n";
+        if (fmeta.vb_count >= 2u)
+            ss << "    SmQuadVbU32 _sm_qvb1 = SmQuadVbU32(packUint2x32(uvec2(sm_fs.qv_vb1_lo, sm_fs.qv_vb1_hi)));\n";
+        for (const auto& io : vs_inputs) {
+            uint32_t ncols = std::max(1u, io.columns);
+            uint32_t loc_step = (io.basetype == SPVC_BASETYPE_FP64 && io.vecsize >= 3u) ? 2u : 1u;
+            for (uint32_t col = 0; col < ncols; ++col) {
+                uint32_t target_loc = io.location + col * loc_step;
+                const VkVertexInputAttributeDescription* found = nullptr;
+                for (const auto& a : fused_vs->vtx_in->attrs) {
+                    if (a.location == target_loc) { found = &a; break; }
+                }
+                if (found) {
+                    ReflectedIO col_io = io;
+                    col_io.location = target_loc;
+                    col_io.columns = 1;
+                    if (ncols > 1u) {
+                        col_io.name = io.name + "[" + std::to_string(col) + "]";
+                        col_io.glsl_type = glsl_type_str(io.basetype, io.vecsize);
+                    }
+                    int slot = (fmeta.vb_count >= 2u && fmeta.vb_binds[1] == (uint8_t)found->binding) ? 1 : 0;
+                    std::string bda_arr    = (slot == 0) ? "_sm_qvb0.w" : "_sm_qvb1.w";
+                    std::string bda_off    = (slot == 0) ? "((sm_fs.qv_vcount >> 16u) & 3u)" : "((sm_fs.qv_vcount >> 18u) & 3u)";
+                    std::string bda_stride = (slot == 0) ? "sm_fs.qv_vb0_stride" : "sm_fs.qv_vb1_stride";
+                    std::string bda_icond  = (slot == 0) ? "((sm_fs.qv_vcount & 256u) != 0u)" : "((sm_fs.qv_vcount & 512u) != 0u)";
+                    ss << emit_attr_unpack(col_io, found, 1u, bda_arr, bda_off, bda_stride, bda_icond, "sm_fs.qv_finst");
+                }
+            }
+        }
+        ss << "    sm_user_vs_main();\n"
+           << "    uint base_slot = gid * " << fused_stride << "u;\n"
+           << "    sm_qv_smem[base_slot] = sm_gl_Position;\n";
+        for (uint32_t k = 1u; k < fused_stride; ++k)
+            ss << "    sm_qv_smem[base_slot + " << k << "u] = vec4(0.0);\n";
+        const char* vcomps = "xyzw";
+        std::unordered_map<uint32_t, std::vector<const ReflectedIO*>> vloc_map;
+        for (const auto& io : vs_outputs) {
+            if (io.array_size == 0 && io.columns <= 1u) {
+                if (1u + io.location < fused_stride) vloc_map[io.location].push_back(&io);
+            } else {
+                uint32_t n = (io.array_size > 0) ? io.array_size : io.columns;
+                for (uint32_t a = 0; a < n; ++a) {
+                    uint32_t loc = io.location + a;
+                    if (1u + loc >= fused_stride) continue;
+                    std::string expr = io.name + "[" + std::to_string(a) + "]";
+                    ss << "    sm_qv_smem[base_slot + " << (1u + loc) << "u] = "
+                       << pack_varying_to_vec4(expr, io.basetype, io.vecsize) << ";\n";
+                }
+            }
+        }
+        for (const auto& kv : vloc_map) {
+            uint32_t loc = kv.first;
+            if (kv.second.size() == 1 && kv.second[0]->component == 0) {
+                const ReflectedIO* p = kv.second[0];
+                ss << "    sm_qv_smem[base_slot + " << (1u + loc) << "u] = "
+                   << pack_varying_to_vec4(p->name, p->basetype, p->vecsize) << ";\n";
+            } else {
+                ss << "    {\n        vec4 _v = vec4(0.0);\n";
+                for (const ReflectedIO* p : kv.second) {
+                    std::string expr = p->name;
+                    if (p->basetype == SPVC_BASETYPE_INT32) expr = "intBitsToFloat(" + expr + ")";
+                    else if (p->basetype == SPVC_BASETYPE_UINT32) expr = "uintBitsToFloat(" + expr + ")";
+                    else if (p->basetype == SPVC_BASETYPE_FP16) expr = (p->vecsize == 1 ? std::string("float(") : ("vec" + std::to_string(p->vecsize) + "(")) + expr + ")";
+                    else if (p->basetype == SPVC_BASETYPE_INT16) expr = "intBitsToFloat(" + (p->vecsize == 1 ? std::string("int(") : ("ivec" + std::to_string(p->vecsize) + "(")) + expr + "))";
+                    else if (p->basetype == SPVC_BASETYPE_UINT16) expr = "uintBitsToFloat(" + (p->vecsize == 1 ? std::string("uint(") : ("uvec" + std::to_string(p->vecsize) + "(")) + expr + "))";
+                    std::string s = ".";
+                    for (uint32_t c = 0; c < p->vecsize && (p->component + c) < 4; ++c) s += vcomps[p->component + c];
+                    ss << "        _v" << s << " = " << expr << ";\n";
+                }
+                ss << "        sm_qv_smem[base_slot + " << (1u + loc) << "u] = _v;\n    }\n";
+            }
+        }
+        ss << "}\n\n";
     }
 
     ss << body << "\n\n";
@@ -4899,9 +5260,11 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
         }
         ss << "        sm_gl_FragCoord = vec4(fx, fy, pz, wsum);\n";
         ss << "        sm_gl_FragDepth = pz;\n";
-        ss << "        uint vi0 = (ts.idx.x & 0x7FFFFFu) * sm_fs.vert_stride_vec4;\n";
-        ss << "        uint vi1 = (ts.idx.y & 0x7FFFFFu) * sm_fs.vert_stride_vec4;\n";
-        ss << "        uint vi2 = (ts.idx.z & 0x7FFFFFu) * sm_fs.vert_stride_vec4;\n";
+        const std::string vbuf_name = is_fused_vsfs ? "sm_qv_smem" : "sm_clip_verts";
+        const std::string vstr_expr = is_fused_vsfs ? (std::to_string(fused_stride) + "u") : "sm_fs.vert_stride_vec4";
+        ss << "        uint vi0 = (ts.idx.x & 0x7FFFFFu) * " << vstr_expr << ";\n";
+        ss << "        uint vi1 = (ts.idx.y & 0x7FFFFFu) * " << vstr_expr << ";\n";
+        ss << "        uint vi2 = (ts.idx.z & 0x7FFFFFu) * " << vstr_expr << ";\n";
 
         if (reads_clip_dist || reads_cull_dist) {
             ss << "        if (sm_fs.vert_stride_vec4 >= 15u) {\n";
@@ -4929,28 +5292,28 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
                 }
                 ss << "        {\n";
                 if (io.basetype == SPVC_BASETYPE_INT32) {
-                    ss << "            " << dst_var << " = floatBitsToInt(sm_clip_verts[vi0 + " << off << "u]" << s << ");\n";
+                    ss << "            " << dst_var << " = floatBitsToInt(" << vbuf_name << "[vi0 + " << off << "u]" << s << ");\n";
                 } else if (io.basetype == SPVC_BASETYPE_UINT32) {
-                    ss << "            " << dst_var << " = floatBitsToUint(sm_clip_verts[vi0 + " << off << "u]" << s << ");\n";
+                    ss << "            " << dst_var << " = floatBitsToUint(" << vbuf_name << "[vi0 + " << off << "u]" << s << ");\n";
                 } else if (io.basetype == SPVC_BASETYPE_INT16) {
-                    ss << "            " << dst_var << " = " << glsl_type_str(io.basetype, io.vecsize) << "(floatBitsToInt(sm_clip_verts[vi0 + " << off << "u]" << s << "));\n";
+                    ss << "            " << dst_var << " = " << glsl_type_str(io.basetype, io.vecsize) << "(floatBitsToInt(" << vbuf_name << "[vi0 + " << off << "u]" << s << "));\n";
                 } else if (io.basetype == SPVC_BASETYPE_UINT16) {
-                    ss << "            " << dst_var << " = " << glsl_type_str(io.basetype, io.vecsize) << "(floatBitsToUint(sm_clip_verts[vi0 + " << off << "u]" << s << "));\n";
+                    ss << "            " << dst_var << " = " << glsl_type_str(io.basetype, io.vecsize) << "(floatBitsToUint(" << vbuf_name << "[vi0 + " << off << "u]" << s << "));\n";
                 } else {
                     std::string cp = (io.basetype == SPVC_BASETYPE_FP16 || io.basetype == SPVC_BASETYPE_FP64)
                         ? (glsl_type_str(io.basetype, io.vecsize) + "(") : "";
                     std::string cs = cp.empty() ? "" : ")";
                     if (io.is_flat) {
-                        ss << "            " << dst_var << " = " << cp << "sm_clip_verts[vi0 + " << off << "u]" << s << cs << ";\n";
+                        ss << "            " << dst_var << " = " << cp << vbuf_name << "[vi0 + " << off << "u]" << s << cs << ";\n";
                     } else if (io.is_noperspective) {
-                        ss << "            vec4 _v0 = sm_clip_verts[vi0 + " << off << "u];\n"
-                           << "            vec4 interp = _v0 + (sm_clip_verts[vi1 + " << off << "u] - _v0) * l1 + "
-                           << "(sm_clip_verts[vi2 + " << off << "u] - _v0) * l2;\n";
+                        ss << "            vec4 _v0 = " << vbuf_name << "[vi0 + " << off << "u];\n"
+                           << "            vec4 interp = _v0 + (" << vbuf_name << "[vi1 + " << off << "u] - _v0) * l1 + "
+                           << "(" << vbuf_name << "[vi2 + " << off << "u] - _v0) * l2;\n";
                         ss << "            " << dst_var << " = " << cp << "interp" << s << cs << ";\n";
                     } else {
-                        ss << "            vec4 _v0 = sm_clip_verts[vi0 + " << off << "u];\n"
-                           << "            vec4 interp = _v0 + (sm_clip_verts[vi1 + " << off << "u] - _v0) * b1 + "
-                           << "(sm_clip_verts[vi2 + " << off << "u] - _v0) * b2;\n";
+                        ss << "            vec4 _v0 = " << vbuf_name << "[vi0 + " << off << "u];\n"
+                           << "            vec4 interp = _v0 + (" << vbuf_name << "[vi1 + " << off << "u] - _v0) * b1 + "
+                           << "(" << vbuf_name << "[vi2 + " << off << "u] - _v0) * b2;\n";
                         ss << "            " << dst_var << " = " << cp << "interp" << s << cs << ";\n";
                     }
                 }
@@ -5088,6 +5451,7 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
     // SM_FS_MODE == 2u: Dedicated Ultra-Lean Fused-Quad FS (0 shared mem, 0 barriers,
     //                   0 VisBuf/WorkStealing/Peel/OccQuery/DepthWrite register bloat!)
     // =========================================================================
+    if (!is_fused_vsfs) {
     ss << "    if (SM_FS_MODE == 2u) {\n";
     ss << "        uvec2 p = gl_WorkGroupID.xy * 16u + uvec2(lx, ly);\n";
     ss << "        uvec2 qhdr = sm_tris[16u].idx.xy;\n";
@@ -5154,14 +5518,22 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
     ss << "        }\n";
     ss << "        return;\n";
     ss << "    }\n";
+    } // !is_fused_vsfs
 
     // =========================================================================
-    // SM_FS_MODE == 3u: v1.6 Zero-Bin Inline-Edge Fused-Quad FS
-    //   Eliminates smrast_bin dispatch + full-GPU barrier + HBM3 sm_tris traffic!
-    //   Thread 0 computes 1..2 triangles directly from sm_clip_verts into shared
-    //   memory with per-tile full-cover SAT skip and Olano-Greer exact w<=0 clip.
+    // SM_FS_MODE == 3u / v1.8 1-Dispatch Fused VS+FS Quad:
+    //   Zero VS dispatch, Zero VS->FS barrier, Zero HBM3 sm_clip_verts/sm_tris traffic!
+    //   When is_fused_vsfs: threads 0..qv_vcount-1 run VS into sm_qv_smem, barrier(),
+    //   then thread 0 runs inline triangle setup + SAT full-cover skip + shading!
     // =========================================================================
-    ss << "    if (SM_FS_MODE == 3u) {\n";
+    if (is_fused_vsfs) {
+        ss << "    {\n";
+        ss << "        uint q_vc = min(sm_fs.qv_vcount & 0xFFu, 6u);\n";
+        ss << "        if (tid < q_vc) { sm_run_fused_quad_vert(tid); }\n";
+        ss << "        barrier();\n";
+    } else {
+        ss << "    if (SM_FS_MODE == 3u) {\n";
+    }
     ss << "        uvec2 p = gl_WorkGroupID.xy * 16u + uvec2(lx, ly);\n";
     ss << "        if (tid == 0u) {\n";
     ss << "            uint qm = sm_fs.quad_meta;\n";
@@ -5173,7 +5545,8 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
     ss << "            bool q_dclamp = (qm & 2048u) != 0u;\n";
     ss << "            bool q_lpv    = (qm & 4096u) != 0u;\n";
     ss << "            bool q_pre    = (qm & 8192u) != 0u;\n";
-    ss << "            uint st = sm_fs.vert_stride_vec4;\n";
+    const std::string q_vbuf = is_fused_vsfs ? "sm_qv_smem" : "sm_clip_verts";
+    ss << "            uint st = " << (is_fused_vsfs ? (std::to_string(fused_stride) + "u") : "sm_fs.vert_stride_vec4") << ";\n";
     ss << "            uint tx0 = gl_WorkGroupID.x * 16u, ty0 = gl_WorkGroupID.y * 16u;\n";
     ss << "            uint tx1 = min(tx0 + 15u, max(sm_fs.width, 1u) - 1u);\n";
     ss << "            uint ty1 = min(ty0 + 15u, max(sm_fs.height, 1u) - 1u);\n";
@@ -5188,7 +5561,7 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
     ss << "                        else        { i0 = tk * 3u + 2u; i1 = tk * 3u;      i2 = tk * 3u + 1u; }\n";
     ss << "                    } else if (qtopo == 1u) {\n";
     ss << "                        uint par = tk & 1u;\n";
-    ss << "                        if (q_pre && tk == 1u && floatBitsToUint(sm_clip_verts[0u].w) == 0x7FC0DEADu) par = 0u;\n";
+    ss << "                        if (q_pre && tk == 1u && floatBitsToUint(" << q_vbuf << "[0u].w) == 0x7FC0DEADu) par = 0u;\n";
     ss << "                        if (par == 0u) {\n";
     ss << "                            if (!q_lpv) { i0 = tk;      i1 = tk + 1u; i2 = tk + 2u; }\n";
     ss << "                            else        { i0 = tk + 2u; i1 = tk;      i2 = tk + 1u; }\n";
@@ -5200,9 +5573,9 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
     ss << "                        if (!q_lpv) { i0 = tk + 1u; i1 = tk + 2u; i2 = 0u; }\n";
     ss << "                        else        { i0 = tk + 2u; i1 = 0u;      i2 = tk + 1u; }\n";
     ss << "                    }\n";
-    ss << "                    vec4 c0 = sm_clip_verts[i0 * st];\n";
-    ss << "                    vec4 c1 = sm_clip_verts[i1 * st];\n";
-    ss << "                    vec4 c2 = sm_clip_verts[i2 * st];\n";
+    ss << "                    vec4 c0 = " << q_vbuf << "[i0 * st];\n";
+    ss << "                    vec4 c1 = " << q_vbuf << "[i1 * st];\n";
+    ss << "                    vec4 c2 = " << q_vbuf << "[i2 * st];\n";
     ss << "                    if (q_pre && (floatBitsToUint(c0.w) == 0x7FC0DEADu || floatBitsToUint(c1.w) == 0x7FC0DEADu || floatBitsToUint(c2.w) == 0x7FC0DEADu)) continue;\n";
     ss << "                    if (any(isnan(c0)) || any(isnan(c1)) || any(isnan(c2)) || any(isinf(c0)) || any(isinf(c1)) || any(isinf(c2))) continue;\n";
     ss << "                    if (c0.w <= 1e-6 && c1.w <= 1e-6 && c2.w <= 1e-6) continue;\n";
@@ -5405,6 +5778,10 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
     // SM_FS_MODE == 0u (Non-Persistent Tile/VisBuf, 0 barrier/loop/smem)
     // SM_FS_MODE == 1u (Persistent Work-Stealing Tile/VisBuf)
     // =========================================================================
+    if (is_fused_vsfs) {
+        ss << "}\n";
+        return compile_glsl_to_spv(ss.str(), "vsfs_q", out_comp_spv, err, !g_sm_diag_en);
+    }
     ss << "    const bool sm_ws_en = (SM_FS_MODE == 1u);\n";
     ss << "    bool sm_is_ws = sm_ws_en && (sm_fs.ws_cursor_idx != 0u) && (sm_fs.direct_2d <= 1u);\n";
     ss << "    uint sm_ws_cur = sm_fs.ws_cursor_idx & 0xFFFFu;\n";
@@ -5541,6 +5918,47 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
     ss << "}\n";
 
     return compile_glsl_to_spv(ss.str(), "fs", out_comp_spv, err);
+}
+
+bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
+                             const VkSpecializationInfo* spec,
+                             uint32_t sm_set_idx,
+                             const SmFsCompileHints& hints,
+                             std::vector<uint32_t>& out_comp_spv,
+                             std::string& err,
+                             bool* out_fs_uses_push,
+                             bool* out_fs_has_discard,
+                             bool* out_fs_writes_depth,
+                             const std::vector<SmDynUboDesc>* dyn_ubos,
+                             bool* out_fs_batched_push_ok,
+                             SmDynUboDesc* out_batched_dyn_ubo,
+                             uint32_t* out_stride_vec4,
+                             bool enable_bindless,
+                             SmFsBindlessMeta* out_bindless,
+                             bool* out_uses_flat_or_primid) {
+    return sm_lower_fragment_spirv_impl(
+        in_spv, spec, sm_set_idx, hints, out_comp_spv, err,
+        out_fs_uses_push, out_fs_has_discard, out_fs_writes_depth,
+        dyn_ubos, out_fs_batched_push_ok, out_batched_dyn_ubo,
+        out_stride_vec4, enable_bindless, out_bindless, out_uses_flat_or_primid,
+        nullptr, nullptr);
+}
+
+bool sm_lower_fused_vsfs_quad_spirv(const std::vector<uint32_t>& vs_spv,
+                                    const std::vector<uint32_t>& fs_spv,
+                                    const SmVertexInputState& vtx_in,
+                                    uint32_t sm_set_idx,
+                                    const SmFsCompileHints& hints,
+                                    std::vector<uint32_t>& out_comp_spv,
+                                    std::string& err,
+                                    SmFusedVsQuadMeta* out_meta) {
+    SmFusedVsQuadInput fin{};
+    fin.vs_spv = &vs_spv;
+    fin.vtx_in = &vtx_in;
+    return sm_lower_fragment_spirv_impl(
+        fs_spv, nullptr, sm_set_idx, hints, out_comp_spv, err,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        false, nullptr, nullptr, &fin, out_meta);
 }
 
 bool sm_build_null_fs_stencil_spv(uint32_t sm_set_idx,
