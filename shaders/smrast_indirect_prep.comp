@@ -336,13 +336,14 @@ void main() {
     // v1.2 Mode 0xFFFFFFFEu: Compute-Emulated Geometry/Tessellation Shader Finalize
     if (pc.batch_slot == 0xFFFFFFFEu) {
         uint nprims = min(disp_cmds[14u], pc.max_draw_tris);
+        uint inv = max(1u, pc.draw_index);
         disp_cmds[14u] = 0u;
         tile_counts[pc.meta_idx + 0u] = 0u;
         tile_counts[pc.meta_idx + 1u] = 0u;
         tile_counts[pc.meta_idx + 2u] = nprims;
         tile_counts[pc.meta_idx + 3u] = max(nprims, 1u);
         tile_counts[pc.meta_idx + 4u] = nprims * max(pc.indexed, 1u);
-        disp_cmds[4u] = (nprims + 63u) / 64u;
+        disp_cmds[4u] = (nprims * inv + 63u) / 64u;
         disp_cmds[5u] = (nprims > 0u) ? 1u : 0u;
         disp_cmds[6u] = (nprims > 0u) ? 1u : 0u;
         disp_cmds[7u] = 0u;

@@ -174,6 +174,9 @@ void emit_interp_vert(uint dst_idx, uint ia, uint ib, float t) {
     for (uint k = 0u; k < pc.vert_stride_vec4; ++k) {
         clip_verts[base_d + k] = mix(clip_verts[base_a + k], clip_verts[base_b + k], t);
     }
+    if ((g_flags2 & 131072u) != 0u && pc.vert_stride_vec4 >= 16u) {
+        clip_verts[base_d + 15u].z = clip_verts[base_a + 15u].z;
+    }
 }
 
 void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec4 c1, vec4 c2) {
@@ -193,11 +196,15 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
     float invw2 = 1.0 / c2.w;
 
     vec2 s0 = round(vec2(g_vp_x + (c0.x * invw0 * 0.5 + 0.5) * g_vp_w,
-                         g_vp_y + (c0.y * invw0 * 0.5 + 0.5) * g_vp_h) * 16.0) * 0.0625;
+                         g_vp_y + (c0.y * invw0 * 0.5 + 0.5) * g_vp_h) * 256.0) * 0.00390625;
     vec2 s1 = round(vec2(g_vp_x + (c1.x * invw1 * 0.5 + 0.5) * g_vp_w,
-                         g_vp_y + (c1.y * invw1 * 0.5 + 0.5) * g_vp_h) * 16.0) * 0.0625;
+                         g_vp_y + (c1.y * invw1 * 0.5 + 0.5) * g_vp_h) * 256.0) * 0.00390625;
     vec2 s2 = round(vec2(g_vp_x + (c2.x * invw2 * 0.5 + 0.5) * g_vp_w,
-                         g_vp_y + (c2.y * invw2 * 0.5 + 0.5) * g_vp_h) * 16.0) * 0.0625;
+                         g_vp_y + (c2.y * invw2 * 0.5 + 0.5) * g_vp_h) * 256.0) * 0.00390625;
+
+    if ((g_flags2 & 131072u) != 0u && pc.vert_stride_vec4 >= 16u) {
+        prim_id = uint(floatBitsToInt(clip_verts[i0 * pc.vert_stride_vec4 + 15u].z));
+    }
 
     float z0 = g_vp_min_d + (c0.z * invw0) * (g_vp_max_d - g_vp_min_d);
     float z1 = g_vp_min_d + (c1.z * invw1) * (g_vp_max_d - g_vp_min_d);
@@ -392,7 +399,7 @@ void run_one_tri(uint tid, uint meta_idx, bool small_coop, uint eff_tpi, uint ef
     uint vbase      = eff_cv_base + inst_local * eff_vpi;
     uint gtid       = eff_ts_base + tid;
 
-    uint topo = (g_flags >> 8u) & 7u;
+    uint topo = ((g_flags >> 8u) & 7u) | (((g_flags2 >> 18u) & 1u) << 3u);
     bool last_pv = (g_flags2 & 1u) != 0u;
     uint i0, i1, i2;
     if (topo == 0u) {
@@ -427,6 +434,32 @@ void run_one_tri(uint tid, uint meta_idx, bool small_coop, uint eff_tpi, uint ef
             if (!last_pv) { i0 = vbase + tri_local;      i1 = vbase + tri_local + 2u; i2 = vbase + tri_local + 1u; }
             else          { i0 = vbase + tri_local + 2u; i1 = vbase + tri_local + 1u; i2 = vbase + tri_local;      }
         }
+    } else if (topo == 8u) {
+        // TRIANGLE_LIST_WITH_ADJACENCY: vertices 6p, 6p+2, 6p+4 (adjacent: +1,+3,+5)
+        uint b = vbase + tri_local * 6u;
+        if ((g_flags2 & 2u) != 0u) {
+            if (floatBitsToUint(clip_verts[(b + 1u) * pc.vert_stride_vec4].w) == 0x7FC0DEADu ||
+                floatBitsToUint(clip_verts[(b + 3u) * pc.vert_stride_vec4].w) == 0x7FC0DEADu ||
+                floatBitsToUint(clip_verts[(b + 5u) * pc.vert_stride_vec4].w) == 0x7FC0DEADu) return;
+        }
+        if (!last_pv) { i0 = b;      i1 = b + 2u; i2 = b + 4u; }
+        else          { i0 = b + 4u; i1 = b;      i2 = b + 2u; }
+    } else if (topo == 9u) {
+        // TRIANGLE_STRIP_WITH_ADJACENCY: even (2p,2p+2,2p+4), odd (2p,2p+4,2p+2); provoking = 2p (FIRST) or 2p+4 (LAST)
+        uint b = vbase + tri_local * 2u;
+        if ((g_flags2 & 2u) != 0u) {
+            if (floatBitsToUint(clip_verts[(b + 1u) * pc.vert_stride_vec4].w) == 0x7FC0DEADu ||
+                floatBitsToUint(clip_verts[(b + 3u) * pc.vert_stride_vec4].w) == 0x7FC0DEADu ||
+                floatBitsToUint(clip_verts[(b + 5u) * pc.vert_stride_vec4].w) == 0x7FC0DEADu) return;
+        }
+        uint parity = tri_local & 1u;
+        if (parity == 0u) {
+            if (!last_pv) { i0 = b;      i1 = b + 2u; i2 = b + 4u; }
+            else          { i0 = b + 4u; i1 = b;      i2 = b + 2u; }
+        } else {
+            if (!last_pv) { i0 = b;      i1 = b + 4u; i2 = b + 2u; }
+            else          { i0 = b + 4u; i1 = b + 2u; i2 = b;      }
+        }
     } else {
         // TRIANGLE_FAN: provoking vertex is tri_local+1 (FIRST) or tri_local+2 (LAST); cyclic rotation preserves exact winding!
         if (!last_pv) { i0 = vbase + tri_local + 1u; i1 = vbase + tri_local + 2u; i2 = vbase; }
@@ -441,15 +474,21 @@ void run_one_tri(uint tid, uint meta_idx, bool small_coop, uint eff_tpi, uint ef
     if (any(isnan(c0)) || any(isnan(c1)) || any(isnan(c2)) ||
         any(isinf(c0)) || any(isinf(c1)) || any(isinf(c2))) return;
 
-    // Vulkan 1.3 User Cull Distances (gl_CullDistance[0..3] stored in clip_verts[v*stride + 14]):
+    // Vulkan 1.3 Unified Packed Clip+Cull Distances (slots 13..14: Clip[0..clip_cnt-1], Cull[clip_cnt..clip_cnt+cull_cnt-1])
+    bool has_clip_d = (g_flags2 & 8u) != 0u;
+    uint clip_cnt = has_clip_d ? min(((g_flags2 >> 5u) & 7u) + 1u, 8u) : 0u;
     bool has_cull_d = (g_flags2 & 16u) != 0u;
-    if (has_cull_d) {
-        uint cull_cnt = min(((g_flags2 >> 8u) & 7u) + 1u, 4u);
-        vec4 cd0 = clip_verts[i0 * pc.vert_stride_vec4 + 14u];
-        vec4 cd1 = clip_verts[i1 * pc.vert_stride_vec4 + 14u];
-        vec4 cd2 = clip_verts[i2 * pc.vert_stride_vec4 + 14u];
+    if (has_cull_d && pc.vert_stride_vec4 >= 15u) {
+        uint cull_cnt = min(((g_flags2 >> 8u) & 7u) + 1u, 8u - clip_cnt);
+        vec4 p0a = clip_verts[i0 * pc.vert_stride_vec4 + 13u], p0b = clip_verts[i0 * pc.vert_stride_vec4 + 14u];
+        vec4 p1a = clip_verts[i1 * pc.vert_stride_vec4 + 13u], p1b = clip_verts[i1 * pc.vert_stride_vec4 + 14u];
+        vec4 p2a = clip_verts[i2 * pc.vert_stride_vec4 + 13u], p2b = clip_verts[i2 * pc.vert_stride_vec4 + 14u];
         for (uint ci = 0u; ci < cull_cnt; ++ci) {
-            if (cd0[ci] < 0.0 && cd1[ci] < 0.0 && cd2[ci] < 0.0) return;
+            uint pi = clip_cnt + ci;
+            float d0 = (pi < 4u) ? p0a[pi] : p0b[pi - 4u];
+            float d1 = (pi < 4u) ? p1a[pi] : p1b[pi - 4u];
+            float d2 = (pi < 4u) ? p2a[pi] : p2b[pi - 4u];
+            if (d0 < 0.0 && d1 < 0.0 && d2 < 0.0) return;
         }
     }
 
@@ -465,10 +504,8 @@ void run_one_tri(uint tid, uint meta_idx, bool small_coop, uint eff_tpi, uint ef
         if (c0.z > c0.w && c1.z > c1.w && c2.z > c2.w) return;
     }
 
-    bool has_clip_d = (g_flags2 & 8u) != 0u;
-    uint clip_cnt = has_clip_d ? min(((g_flags2 >> 5u) & 7u) + 1u, 8u) : 0u;
     bool all_clip_in = true;
-    if (has_clip_d) {
+    if (has_clip_d && pc.vert_stride_vec4 >= 15u) {
         vec4 cl0a = clip_verts[i0 * pc.vert_stride_vec4 + 13u];
         vec4 cl1a = clip_verts[i1 * pc.vert_stride_vec4 + 13u];
         vec4 cl2a = clip_verts[i2 * pc.vert_stride_vec4 + 13u];
@@ -496,8 +533,8 @@ void run_one_tri(uint tid, uint meta_idx, bool small_coop, uint eff_tpi, uint ef
         return;
     }
 
-    uint poly_id[10];
-    vec4 poly_pos[10];
+    uint poly_id[16];
+    vec4 poly_pos[16];
     poly_id[0] = i0; poly_id[1] = i1; poly_id[2] = i2;
     poly_pos[0] = c0; poly_pos[1] = c1; poly_pos[2] = c2;
     uint n_poly = 3u;
@@ -507,7 +544,7 @@ void run_one_tri(uint tid, uint meta_idx, bool small_coop, uint eff_tpi, uint ef
     for (uint pl = 0u; pl < total_planes && n_poly >= 3u; ++pl) {
         if (no_depth_clip && (pl == 1u || pl == 2u)) continue;
         bool all_in = true, any_in = false;
-        float dists[10];
+        float dists[16];
         for (uint e = 0u; e < n_poly; ++e) {
             vec4 p = poly_pos[e];
             float d;
@@ -530,19 +567,19 @@ void run_one_tri(uint tid, uint meta_idx, bool small_coop, uint eff_tpi, uint ef
         if (all_in) continue;
         if (!any_in) { n_poly = 0u; break; }
 
-        uint out_id[10];
-        vec4 out_pos[10];
+        uint out_id[16];
+        vec4 out_pos[16];
         uint n_out = 0u;
         for (uint e = 0u; e < n_poly; ++e) {
             uint ne = (e + 1u == n_poly) ? 0u : (e + 1u);
             float da = dists[e], db = dists[ne];
             bool a_in = (da >= 0.0), b_in = (db >= 0.0);
-            if (a_in && n_out < 10u) {
+            if (a_in && n_out < 16u) {
                 out_id[n_out] = poly_id[e];
                 out_pos[n_out] = poly_pos[e];
                 n_out++;
             }
-            if (a_in != b_in && n_out < 10u) {
+            if (a_in != b_in && n_out < 16u) {
                 float denom = da - db;
                 float t = (abs(denom) > 1e-12) ? clamp(da / denom, 0.0, 1.0) : 0.5;
                 uint vslot = small_coop ? atomicAdd(s_clip_v, 1u) : atomicAdd(tile_counts[meta_idx], 1u);

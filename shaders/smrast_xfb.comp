@@ -38,10 +38,9 @@ void store_xfb_word(uint b, uint word_idx, uint val) {
 }
 
 void main() {
-    uint nverts = (xm.vert_count == 0xFFFFFFFFu) ? tile_counts[xm.meta_idx + 4u] : xm.vert_count;
     uint vpp = max(xm.verts_per_prim, 1u);
+    uint nverts = (xm.vert_count == 0xFFFFFFFFu) ? (tile_counts[xm.meta_idx + 2u] * vpp) : xm.vert_count;
     uint nprims = nverts / vpp;
-    uint full_verts = nprims * vpp;
 
     // Determine how many complete primitives fit across all active XFB buffers
     uint fit_prims = nprims;
@@ -70,7 +69,58 @@ void main() {
 
     uint v = gl_GlobalInvocationID.x;
     if (v >= fit_verts) return;
-    uint src_base = v * xm.vert_stride_v4;
+
+    uint p  = v / vpp;
+    uint lv = v - p * vpp;
+    uint topo = xm.pad0 & 0xFFu;
+    bool last_pv = ((xm.pad0 >> 8u) & 1u) != 0u;
+    uint ppi = (xm.vert_count == 0xFFFFFFFFu) ? max(tile_counts[xm.meta_idx + 3u], 1u) : max(xm.pad1 & 0xFFFFu, 1u);
+    uint vpi = (xm.vert_count == 0xFFFFFFFFu) ? max(tile_counts[xm.meta_idx + 4u], 1u) : max((xm.pad1 >> 16u) & 0xFFFFu, 1u);
+    uint inst_local = (xm.pad1 != 0u && xm.vert_count != 0xFFFFFFFFu) ? (p / ppi) : 0u;
+    uint pl = (xm.pad1 != 0u && xm.vert_count != 0xFFFFFFFFu) ? (p - inst_local * ppi) : p;
+    uint vbase = inst_local * vpi;
+
+    uint sv_idx = vbase + v;
+    if (topo == 0u) {
+        sv_idx = vbase + pl * 3u + lv;
+    } else if (topo == 1u) {
+        if ((pl & 1u) == 0u) {
+            sv_idx = vbase + pl + lv;
+        } else if (!last_pv) {
+            sv_idx = vbase + pl + ((lv == 0u) ? 0u : ((lv == 1u) ? 2u : 1u));
+        } else {
+            sv_idx = vbase + pl + ((lv == 0u) ? 1u : ((lv == 1u) ? 0u : 2u));
+        }
+    } else if (topo == 2u) {
+        if (!last_pv) {
+            sv_idx = (lv == 2u) ? vbase : (vbase + pl + 1u + lv);
+        } else {
+            sv_idx = (lv == 0u) ? vbase : (vbase + pl + lv);
+        }
+    } else if (topo == 3u) {
+        sv_idx = vbase + pl * 2u + lv;
+    } else if (topo == 4u) {
+        sv_idx = vbase + pl + lv;
+    } else if (topo == 5u) {
+        sv_idx = vbase + pl;
+    } else if (topo == 6u) {
+        sv_idx = vbase + pl * 4u + 1u + lv;
+    } else if (topo == 7u) {
+        sv_idx = vbase + pl + 1u + lv;
+    } else if (topo == 8u) {
+        sv_idx = vbase + pl * 6u + lv * 2u;
+    } else if (topo == 9u) {
+        uint b = vbase + pl * 2u;
+        if ((pl & 1u) == 0u) {
+            sv_idx = b + lv * 2u;
+        } else if (!last_pv) {
+            sv_idx = b + ((lv == 0u) ? 0u : ((lv == 1u) ? 4u : 2u));
+        } else {
+            sv_idx = b + ((lv == 0u) ? 2u : ((lv == 1u) ? 0u : 4u));
+        }
+    }
+
+    uint src_base = sv_idx * xm.vert_stride_v4;
     for (uint a = 0u; a < xm.attr_cnt && a < 32u; ++a) {
         uvec4 at = xm.attrs[a];
         uint b = at.z & 3u;

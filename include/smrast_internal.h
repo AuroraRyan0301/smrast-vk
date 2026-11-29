@@ -382,6 +382,7 @@ struct SmImageView {
 
 struct SmSubpassDesc {
     int color_attach_idxs[SM_MAX_MRT] = {-1,-1,-1,-1,-1,-1,-1,-1};
+    int resolve_attach_idxs[SM_MAX_MRT] = {-1,-1,-1,-1,-1,-1,-1,-1};
     uint32_t color_attach_count = 0;
     int depth_attach_idx = -1;
     std::vector<int> input_attach_idxs;
@@ -608,6 +609,10 @@ struct SmPipeline {
     bool vs_writes_cull_dist = false;
     uint32_t vs_clip_count = 0;
     uint32_t vs_cull_count = 0;
+    uint32_t vs_stage_clip_count = 0;
+    uint32_t tcs_clip_count = 0;
+    bool tes_writes_clip_dist = false;
+    uint32_t tes_clip_count = 0;
     bool has_tess = false;
     bool has_tcs = false;
     uint32_t patch_control_points = 3;
@@ -621,6 +626,7 @@ struct SmPipeline {
     uint32_t tes_out_topo = 0;    // 0=TRI_LIST, 3=LINE_LIST, 5=POINT_LIST
     uint32_t tes_out_stride_vec4 = 2;
     bool has_gs = false;
+    bool gs_writes_prim_id = false;
     uint32_t gs_in_verts = 3;       // 1=points, 2=lines, 3=tris, 4=lines_adj, 6=tris_adj
     uint32_t gs_out_topo = 0;       // 0=TRI_LIST, 3=LINE_LIST, 5=POINT_LIST
     uint32_t gs_invocations = 1;
@@ -781,7 +787,7 @@ struct alignas(256) SmGsParamsUBO {
     uint32_t meta_idx;
     uint32_t clip_vert_base;
     uint32_t last_pv;            // 1 = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT
-    uint32_t pad0;
+    uint32_t flags;              // bit0 = prim_restart_en
 };
 
 struct alignas(256) SmTessParamsUBO {
@@ -1162,6 +1168,7 @@ struct SmCommandBuffer {
     bool in_dyn_rendering = false;
     SmRenderPass* cur_rp = nullptr;
     SmFramebuffer* cur_fb = nullptr;
+    VkRect2D cur_rp_area{};
     uint32_t cur_subpass = 0;
     uint32_t cur_view_mask = 0;
     uint32_t cur_view_index = 0;
@@ -1312,6 +1319,7 @@ struct SmVsLowerMeta {
     bool writes_point_size = false;
     bool writes_clip_dist = false;
     bool writes_cull_dist = false;
+    bool writes_prim_id = false;
     uint32_t clip_count = 0;
     uint32_t cull_count = 0;
     uint32_t stride_vec4 = 2;
@@ -1342,6 +1350,7 @@ struct SmGsLowerMeta {
     bool writes_point_size = false;
     bool writes_clip_dist = false;
     bool writes_cull_dist = false;
+    bool writes_prim_id = false;
     uint32_t clip_count = 0;
     uint32_t cull_count = 0;
 };
@@ -1357,6 +1366,11 @@ struct SmTessCtrlLowerMeta {
     uint32_t out_cp = 3;
     uint32_t out_stride_vec4 = 2;
     uint32_t patch_stride_vec4 = 4;
+    bool writes_point_size = false;
+    bool writes_clip_dist = false;
+    bool writes_cull_dist = false;
+    uint32_t clip_count = 0;
+    uint32_t cull_count = 0;
 };
 
 struct SmTessEvalLowerMeta {
@@ -1369,6 +1383,7 @@ struct SmTessEvalLowerMeta {
     bool writes_point_size = false;
     bool writes_clip_dist = false;
     bool writes_cull_dist = false;
+    bool writes_prim_id = false;
     uint32_t clip_count = 0;
     uint32_t cull_count = 0;
 };

@@ -49,14 +49,28 @@ void copy_vert_varyings(uint dst_idx, uint src_idx, vec4 pos) {
     for (uint k = 1u; k < pc.vert_stride_vec4; ++k) clip_verts[base_d + k] = clip_verts[base_s + k];
 }
 
+void copy_interp_vert(uint dst_idx, uint ia, uint ib, float t, vec4 pos) {
+    uint base_d = dst_idx * pc.vert_stride_vec4;
+    uint base_a = ia * pc.vert_stride_vec4;
+    uint base_b = ib * pc.vert_stride_vec4;
+    clip_verts[base_d] = pos;
+    for (uint k = 1u; k < pc.vert_stride_vec4; ++k)
+        clip_verts[base_d + k] = mix(clip_verts[base_a + k], clip_verts[base_b + k], t);
+    if ((pc.flags2 & 131072u) != 0u && pc.vert_stride_vec4 >= 16u)
+        clip_verts[base_d + 15u].z = clip_verts[base_a + 15u].z;
+}
+
 void emit_nocull_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec4 c1, vec4 c2) {
     if (!(c0.w > 1e-6 && c1.w > 1e-6 && c2.w > 1e-6)) return;
     if (any(isnan(c0)) || any(isnan(c1)) || any(isnan(c2)) ||
         any(isinf(c0)) || any(isinf(c1)) || any(isinf(c2))) return;
     float invw0 = 1.0 / c0.w, invw1 = 1.0 / c1.w, invw2 = 1.0 / c2.w;
-    vec2 s0 = round(vec2(pc.vp_x + (c0.x * invw0 * 0.5 + 0.5) * pc.vp_w, pc.vp_y + (c0.y * invw0 * 0.5 + 0.5) * pc.vp_h) * 16.0) * 0.0625;
-    vec2 s1 = round(vec2(pc.vp_x + (c1.x * invw1 * 0.5 + 0.5) * pc.vp_w, pc.vp_y + (c1.y * invw1 * 0.5 + 0.5) * pc.vp_h) * 16.0) * 0.0625;
-    vec2 s2 = round(vec2(pc.vp_x + (c2.x * invw2 * 0.5 + 0.5) * pc.vp_w, pc.vp_y + (c2.y * invw2 * 0.5 + 0.5) * pc.vp_h) * 16.0) * 0.0625;
+    vec2 s0 = round(vec2(pc.vp_x + (c0.x * invw0 * 0.5 + 0.5) * pc.vp_w, pc.vp_y + (c0.y * invw0 * 0.5 + 0.5) * pc.vp_h) * 256.0) * 0.00390625;
+    vec2 s1 = round(vec2(pc.vp_x + (c1.x * invw1 * 0.5 + 0.5) * pc.vp_w, pc.vp_y + (c1.y * invw1 * 0.5 + 0.5) * pc.vp_h) * 256.0) * 0.00390625;
+    vec2 s2 = round(vec2(pc.vp_x + (c2.x * invw2 * 0.5 + 0.5) * pc.vp_w, pc.vp_y + (c2.y * invw2 * 0.5 + 0.5) * pc.vp_h) * 256.0) * 0.00390625;
+    if ((pc.flags2 & 131072u) != 0u && pc.vert_stride_vec4 >= 16u) {
+        prim_id = uint(floatBitsToInt(clip_verts[i0 * pc.vert_stride_vec4 + 15u].z));
+    }
     float z0 = pc.vp_min_d + (c0.z * invw0) * (pc.vp_max_d - pc.vp_min_d);
     float z1 = pc.vp_min_d + (c1.z * invw1) * (pc.vp_max_d - pc.vp_min_d);
     float z2 = pc.vp_min_d + (c2.z * invw2) * (pc.vp_max_d - pc.vp_min_d);
@@ -101,23 +115,62 @@ void emit_nocull_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0,
     }
 }
 
-void emit_screen_quad(uint tid, uint prim_id, uint meta_idx, uint ia, uint ib, vec4 pa, vec4 pb, vec4 pc0, vec4 pd0) {
+void emit_screen_quad_interp(uint t0, uint t1, uint prim_id, uint meta_idx, uint ia, uint ib, float ta, float tb, vec4 pa, vec4 pb, vec4 pc0, vec4 pd0) {
     uint vslot = atomicAdd(tile_counts[meta_idx], 4u);
     if (vslot + 4u > 900000u) return;
     uint nv = pc.extra_vert_base + vslot;
-    copy_vert_varyings(nv + 0u, ia, pa);
-    copy_vert_varyings(nv + 1u, ia, pb);
-    copy_vert_varyings(nv + 2u, ib, pc0);
-    copy_vert_varyings(nv + 3u, ib, pd0);
-    emit_nocull_tri(tid, prim_id, nv + 0u, nv + 1u, nv + 2u, pa, pb, pc0);
-    uint tslot = atomicAdd(tile_counts[meta_idx + 1u], 1u);
-    if (tslot < 390000u) emit_nocull_tri(pc.extra_tri_base + tslot, prim_id, nv + 0u, nv + 2u, nv + 3u, pa, pc0, pd0);
+    if (ta == 0.0 && tb == 1.0) {
+        copy_vert_varyings(nv + 0u, ia, pa);
+        copy_vert_varyings(nv + 1u, ia, pb);
+        copy_vert_varyings(nv + 2u, ib, pc0);
+        copy_vert_varyings(nv + 3u, ib, pd0);
+    } else {
+        copy_interp_vert(nv + 0u, ia, ib, ta, pa);
+        copy_interp_vert(nv + 1u, ia, ib, ta, pb);
+        copy_interp_vert(nv + 2u, ia, ib, tb, pc0);
+        copy_interp_vert(nv + 3u, ia, ib, tb, pd0);
+    }
+    emit_nocull_tri(t0, prim_id, nv + 0u, nv + 1u, nv + 2u, pa, pb, pc0);
+    emit_nocull_tri(t1, prim_id, nv + 0u, nv + 2u, nv + 3u, pa, pc0, pd0);
 }
 
-void emit_line_seg(uint prim_id, uint meta_idx, uint i0, uint i1, bool depth_clamp) {
-    vec4 c0 = clip_verts[i0 * pc.vert_stride_vec4];
-    vec4 c1 = clip_verts[i1 * pc.vert_stride_vec4];
-    if (floatBitsToUint(c0.w) == 0x7FC0DEADu || floatBitsToUint(c1.w) == 0x7FC0DEADu) return;
+void emit_line_seg(uint t0, uint t1, uint prim_id, uint meta_idx, uint i0, uint i1, bool depth_clamp, bool swap_pv) {
+    if (swap_pv) { uint tmp = i0; i0 = i1; i1 = tmp; }
+    vec4 orig_c0 = clip_verts[i0 * pc.vert_stride_vec4];
+    vec4 orig_c1 = clip_verts[i1 * pc.vert_stride_vec4];
+    if (floatBitsToUint(orig_c0.w) == 0x7FC0DEADu || floatBitsToUint(orig_c1.w) == 0x7FC0DEADu) return;
+
+    float ta = 0.0, tb = 1.0;
+    bool has_clip_d = (pc.flags2 & 8u) != 0u;
+    uint clip_cnt = has_clip_d ? min(((pc.flags2 >> 5u) & 7u) + 1u, 8u) : 0u;
+    bool has_cull_d = (pc.flags2 & 16u) != 0u;
+    if (pc.vert_stride_vec4 >= 15u && (has_clip_d || has_cull_d)) {
+        vec4 p0a = clip_verts[i0 * pc.vert_stride_vec4 + 13u], p0b = clip_verts[i0 * pc.vert_stride_vec4 + 14u];
+        vec4 p1a = clip_verts[i1 * pc.vert_stride_vec4 + 13u], p1b = clip_verts[i1 * pc.vert_stride_vec4 + 14u];
+        if (has_cull_d) {
+            uint cull_cnt = min(((pc.flags2 >> 8u) & 7u) + 1u, 8u - clip_cnt);
+            for (uint ci = 0u; ci < cull_cnt; ++ci) {
+                uint pi = clip_cnt + ci;
+                float d0 = (pi < 4u) ? p0a[pi] : p0b[pi - 4u];
+                float d1 = (pi < 4u) ? p1a[pi] : p1b[pi - 4u];
+                if (d0 < 0.0 && d1 < 0.0) return;
+            }
+        }
+        if (has_clip_d) {
+            for (uint ci = 0u; ci < clip_cnt; ++ci) {
+                float d0 = (ci < 4u) ? p0a[ci] : p0b[ci - 4u];
+                float d1 = (ci < 4u) ? p1a[ci] : p1b[ci - 4u];
+                float da = mix(d0, d1, ta);
+                float db = mix(d0, d1, tb);
+                if (da < 0.0 && db < 0.0) return;
+                if (da < 0.0) { float f = (abs(da - db) > 1e-12) ? clamp(da / (da - db), 0.0, 1.0) : 0.5; ta = mix(ta, tb, f); }
+                else if (db < 0.0) { float f = (abs(da - db) > 1e-12) ? clamp(da / (da - db), 0.0, 1.0) : 0.5; tb = mix(ta, tb, f); }
+                if (ta >= tb) return;
+            }
+        }
+    }
+    vec4 c0 = (ta == 0.0) ? orig_c0 : mix(orig_c0, orig_c1, ta);
+    vec4 c1 = (tb == 1.0) ? orig_c1 : mix(orig_c0, orig_c1, tb);
     if (depth_clamp) {
         bool in0 = (c0.w > 1e-4), in1 = (c1.w > 1e-4);
         if (!in0 && !in1) return;
@@ -125,21 +178,21 @@ void emit_line_seg(uint prim_id, uint meta_idx, uint i0, uint i1, bool depth_cla
             float da = c0.w - 1e-4, db = c1.w - 1e-4;
             float t = clamp(da / (da - db), 0.0, 1.0);
             vec4 np = mix(c0, c1, t); np.w = max(np.w, 1e-4);
-            if (!in0) c0 = np; else c1 = np;
+            if (!in0) { c0 = np; ta = mix(ta, tb, t); } else { c1 = np; tb = mix(ta, tb, t); }
         }
     } else {
         if (c0.z < 0.0 && c1.z < 0.0) return;
         if ((c0.z < 0.0) != (c1.z < 0.0)) {
             float t = clamp(c0.z / (c0.z - c1.z), 0.0, 1.0);
             vec4 np = mix(c0, c1, t); np.z = max(np.z, 0.0);
-            if (c0.z < 0.0) c0 = np; else c1 = np;
+            if (c0.z < 0.0) { c0 = np; ta = mix(ta, tb, t); } else { c1 = np; tb = mix(ta, tb, t); }
         }
         float d0 = c0.w - c0.z, d1 = c1.w - c1.z;
         if (d0 < 0.0 && d1 < 0.0) return;
         if ((d0 < 0.0) != (d1 < 0.0)) {
             float t = clamp(d0 / (d0 - d1), 0.0, 1.0);
             vec4 np = mix(c0, c1, t); np.w = max(np.w, 1e-4); np.z = min(np.z, np.w);
-            if (d0 < 0.0) c0 = np; else c1 = np;
+            if (d0 < 0.0) { c0 = np; ta = mix(ta, tb, t); } else { c1 = np; tb = mix(ta, tb, t); }
         }
         if (c0.w <= 1e-4 || c1.w <= 1e-4) return;
     }
@@ -151,23 +204,30 @@ void emit_line_seg(uint prim_id, uint meta_idx, uint i0, uint i1, bool depth_cla
     vec2 nrm = vec2(-dir.y, dir.x) * (0.5 * max(pc.line_width, 1.0) / len);
     vec2 o0 = vec2(nrm.x * 2.0 / pc.vp_w, nrm.y * 2.0 / pc.vp_h) * c0.w;
     vec2 o1 = vec2(nrm.x * 2.0 / pc.vp_w, nrm.y * 2.0 / pc.vp_h) * c1.w;
-    uint t0 = atomicAdd(tile_counts[meta_idx + 1u], 1u);
-    if (t0 < 390000u)
-        emit_screen_quad(pc.extra_tri_base + t0, prim_id, meta_idx, i0, i1,
-                         vec4(c0.xy - o0, c0.zw), vec4(c0.xy + o0, c0.zw),
-                         vec4(c1.xy + o1, c1.zw), vec4(c1.xy - o1, c1.zw));
+    emit_screen_quad_interp(t0, t1, prim_id, meta_idx, i0, i1, ta, tb,
+                            vec4(c0.xy - o0, c0.zw), vec4(c0.xy + o0, c0.zw),
+                            vec4(c1.xy + o1, c1.zw), vec4(c1.xy - o1, c1.zw));
 }
 
-void emit_point_vert(uint prim_id, uint meta_idx, uint i0, bool depth_clamp) {
+void emit_point_vert(uint t0, uint t1, uint prim_id, uint meta_idx, uint i0, bool depth_clamp) {
     vec4 c0 = clip_verts[i0 * pc.vert_stride_vec4];
     if (floatBitsToUint(c0.w) == 0x7FC0DEADu || c0.w <= 1e-5 || (!depth_clamp && (c0.z < 0.0 || c0.z > c0.w))) return;
-    float ps = ((pc.flags & 16384u) != 0u) ? clamp(clip_verts[i0 * pc.vert_stride_vec4 + 15u].w, 1.0, 64.0) : max(pc.line_width, 1.0);
+    bool has_clip_d = (pc.flags2 & 8u) != 0u;
+    uint clip_cnt = has_clip_d ? min(((pc.flags2 >> 5u) & 7u) + 1u, 8u) : 0u;
+    bool has_cull_d = (pc.flags2 & 16u) != 0u;
+    if (pc.vert_stride_vec4 >= 15u && (has_clip_d || has_cull_d)) {
+        uint cull_cnt = has_cull_d ? min(((pc.flags2 >> 8u) & 7u) + 1u, 8u - clip_cnt) : 0u;
+        vec4 pa = clip_verts[i0 * pc.vert_stride_vec4 + 13u], pb = clip_verts[i0 * pc.vert_stride_vec4 + 14u];
+        for (uint pi = 0u; pi < clip_cnt + cull_cnt; ++pi) {
+            float d = (pi < 4u) ? pa[pi] : pb[pi - 4u];
+            if (d < 0.0) return;
+        }
+    }
+    float ps = ((pc.flags & 16384u) != 0u) ? clamp(clip_verts[i0 * pc.vert_stride_vec4 + 15u].w, 1.0, 2048.0) : max(pc.line_width, 1.0);
     vec2 h = vec2(ps / abs(pc.vp_w), ps / abs(pc.vp_h)) * c0.w;
-    uint t0 = atomicAdd(tile_counts[meta_idx + 1u], 1u);
-    if (t0 < 390000u)
-        emit_screen_quad(pc.extra_tri_base + t0, prim_id, meta_idx, i0, i0,
-                         vec4(c0.x - h.x, c0.y - h.y, c0.zw), vec4(c0.x + h.x, c0.y - h.y, c0.zw),
-                         vec4(c0.x + h.x, c0.y + h.y, c0.zw), vec4(c0.x - h.x, c0.y + h.y, c0.zw));
+    emit_screen_quad_interp(t0, t1, prim_id, meta_idx, i0, i0, 0.0, 1.0,
+                            vec4(c0.x - h.x, c0.y - h.y, c0.zw), vec4(c0.x + h.x, c0.y - h.y, c0.zw),
+                            vec4(c0.x + h.x, c0.y + h.y, c0.zw), vec4(c0.x - h.x, c0.y + h.y, c0.zw));
 }
 
 void main() {
@@ -182,17 +242,22 @@ void main() {
     uint prim_local = tid - inst_local * max(eff_tpi, 1u);
     uint vbase      = pc.clip_vert_base + inst_local * eff_vpi;
 
-    uint topo = (pc.flags >> 8u) & 7u;
+    uint topo = ((pc.flags >> 8u) & 7u) | (((pc.flags2 >> 18u) & 1u) << 3u);
+    bool last_pv     = (pc.flags2 & 1u) != 0u;
     bool depth_clamp = (pc.flags & 2048u) != 0u;
     bool poly_line   = (pc.flags2 & 8192u) != 0u;
     bool poly_point  = (pc.flags2 & 16384u) != 0u;
 
-    if ((poly_line || poly_point) && topo <= 2u) {
+    if ((poly_line || poly_point) && (topo <= 2u || topo == 8u || topo == 9u)) {
         // VK_POLYGON_MODE_LINE / VK_POLYGON_MODE_POINT wireframe & point rasterization!
         uint i0, i1, i2;
-        if (topo == 0u)      { i0 = vbase + prim_local * 3u; i1 = i0 + 1u; i2 = i0 + 2u; }
-        else if (topo == 1u) { if ((prim_local & 1u) == 0u) { i0 = vbase + prim_local; i1 = i0 + 1u; i2 = i0 + 2u; } else { i0 = vbase + prim_local; i1 = i0 + 2u; i2 = i0 + 1u; } }
-        else                 { i0 = vbase; i1 = vbase + prim_local + 1u; i2 = vbase + prim_local + 2u; }
+        if (topo == 0u)      { if (!last_pv) { i0 = vbase + prim_local * 3u; i1 = i0 + 1u; i2 = i0 + 2u; } else { i0 = vbase + prim_local * 3u + 2u; i1 = vbase + prim_local * 3u; i2 = i1 + 1u; } }
+        else if (topo == 1u) { if ((prim_local & 1u) == 0u) { if (!last_pv) { i0 = vbase + prim_local; i1 = i0 + 1u; i2 = i0 + 2u; } else { i0 = vbase + prim_local + 2u; i1 = vbase + prim_local; i2 = i1 + 1u; } }
+                               else                         { if (!last_pv) { i0 = vbase + prim_local; i1 = i0 + 2u; i2 = i0 + 1u; } else { i0 = vbase + prim_local + 2u; i1 = vbase + prim_local + 1u; i2 = vbase + prim_local; } } }
+        else if (topo == 2u) { if (!last_pv) { i0 = vbase + prim_local + 1u; i1 = vbase + prim_local + 2u; i2 = vbase; } else { i0 = vbase + prim_local + 2u; i1 = vbase; i2 = vbase + prim_local + 1u; } }
+        else if (topo == 8u) { uint b = vbase + prim_local * 6u; if (!last_pv) { i0 = b; i1 = b + 2u; i2 = b + 4u; } else { i0 = b + 4u; i1 = b; i2 = b + 2u; } }
+        else                 { uint b = vbase + prim_local * 2u; if ((prim_local & 1u) == 0u) { if (!last_pv) { i0 = b; i1 = b + 2u; i2 = b + 4u; } else { i0 = b + 4u; i1 = b; i2 = b + 2u; } }
+                                                                 else                         { if (!last_pv) { i0 = b; i1 = b + 4u; i2 = b + 2u; } else { i0 = b + 4u; i1 = b + 2u; i2 = b; } } }
         vec4 c0 = clip_verts[i0 * pc.vert_stride_vec4];
         vec4 c1 = clip_verts[i1 * pc.vert_stride_vec4];
         vec4 c2 = clip_verts[i2 * pc.vert_stride_vec4];
@@ -206,24 +271,32 @@ void main() {
             bool is_front = front_cw ? (area > 0.0) : (area < 0.0);
             if ((((pc.flags & 1u) != 0u) && !is_front) || (((pc.flags & 2u) != 0u) && is_front)) return;
         }
+        uint tb = pc.tri_setup_base + tid * 6u;
         if (poly_line) {
-            emit_line_seg(prim_local, meta_idx, i0, i1, depth_clamp);
-            emit_line_seg(prim_local, meta_idx, i1, i2, depth_clamp);
-            emit_line_seg(prim_local, meta_idx, i2, i0, depth_clamp);
+            emit_line_seg(tb + 0u, tb + 1u, prim_local, meta_idx, i0, i1, depth_clamp, false);
+            emit_line_seg(tb + 2u, tb + 3u, prim_local, meta_idx, i1, i2, depth_clamp, false);
+            emit_line_seg(tb + 4u, tb + 5u, prim_local, meta_idx, i2, i0, depth_clamp, false);
         } else {
-            emit_point_vert(prim_local, meta_idx, i0, depth_clamp);
-            emit_point_vert(prim_local, meta_idx, i1, depth_clamp);
-            emit_point_vert(prim_local, meta_idx, i2, depth_clamp);
+            emit_point_vert(tb + 0u, tb + 1u, prim_local, meta_idx, i0, depth_clamp);
+            emit_point_vert(tb + 2u, tb + 3u, prim_local, meta_idx, i1, depth_clamp);
+            emit_point_vert(tb + 4u, tb + 5u, prim_local, meta_idx, i2, depth_clamp);
         }
         return;
     }
 
+    uint t0 = pc.tri_setup_base + tid * 2u;
+    uint t1 = t0 + 1u;
     if (topo == 3u || topo == 4u) {
         uint i0 = (topo == 3u) ? (vbase + prim_local * 2u) : (vbase + prim_local);
         uint i1 = i0 + 1u;
-        emit_line_seg(prim_local, meta_idx, i0, i1, depth_clamp);
+        emit_line_seg(t0, t1, prim_local, meta_idx, i0, i1, depth_clamp, last_pv);
+    } else if (topo == 6u || topo == 7u) {
+        uint base_v = (topo == 6u) ? (vbase + prim_local * 4u) : (vbase + prim_local);
+        if (floatBitsToUint(clip_verts[(base_v + 0u) * pc.vert_stride_vec4].w) == 0x7FC0DEADu ||
+            floatBitsToUint(clip_verts[(base_v + 3u) * pc.vert_stride_vec4].w) == 0x7FC0DEADu) return;
+        emit_line_seg(t0, t1, prim_local, meta_idx, base_v + 1u, base_v + 2u, depth_clamp, last_pv);
     } else {
         uint i0 = vbase + prim_local;
-        emit_point_vert(prim_local, meta_idx, i0, depth_clamp);
+        emit_point_vert(t0, t1, prim_local, meta_idx, i0, depth_clamp);
     }
 }

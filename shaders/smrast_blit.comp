@@ -104,6 +104,35 @@ void main() {
     float fx = float(pc.sx0) + u * float(pc.sx1 - pc.sx0) - 0.5;
     float fy = float(pc.sy0) + v * float(pc.sy1 - pc.sy0) - 0.5;
 
+    if (pc.linear_filter == 3u) {
+        // Exact bit-for-bit 1:1 rectangle copy (for subpass resolve attachments across all int/uint/unorm/srgb/float formats)
+        uint sidx = uint(pc.sy0 + int(gl_GlobalInvocationID.y)) * pc.src_stride + uint(pc.sx0 + int(gl_GlobalInvocationID.x));
+        uint didx = uint(py) * pc.dst_stride + uint(px);
+        uint bpp = pc.src_fc;
+        if (bpp == 1u) {
+            uint sv = (src_px[sidx >> 2u] >> ((sidx & 3u) << 3u)) & 0xFFu;
+            uint dsh = (didx & 3u) << 3u;
+            atomicAnd(dst_px[didx >> 2u], ~(0xFFu << dsh));
+            atomicOr(dst_px[didx >> 2u], sv << dsh);
+        } else if (bpp == 2u) {
+            uint sv = (src_px[sidx >> 1u] >> ((sidx & 1u) << 4u)) & 0xFFFFu;
+            uint dsh = (didx & 1u) << 4u;
+            atomicAnd(dst_px[didx >> 1u], ~(0xFFFFu << dsh));
+            atomicOr(dst_px[didx >> 1u], sv << dsh);
+        } else if (bpp == 4u) {
+            dst_px[didx] = src_px[sidx];
+        } else if (bpp == 8u) {
+            dst_px[didx * 2u + 0u] = src_px[sidx * 2u + 0u];
+            dst_px[didx * 2u + 1u] = src_px[sidx * 2u + 1u];
+        } else if (bpp == 16u) {
+            dst_px[didx * 4u + 0u] = src_px[sidx * 4u + 0u];
+            dst_px[didx * 4u + 1u] = src_px[sidx * 4u + 1u];
+            dst_px[didx * 4u + 2u] = src_px[sidx * 4u + 2u];
+            dst_px[didx * 4u + 3u] = src_px[sidx * 4u + 3u];
+        }
+        return;
+    }
+
     vec4 col;
     if (pc.linear_filter == 2u) {
         col = load_src(pc.sx0 + int(gl_GlobalInvocationID.x), pc.sy0 + int(gl_GlobalInvocationID.y));

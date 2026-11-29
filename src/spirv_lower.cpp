@@ -2452,11 +2452,43 @@ static void sm_detect_clip_cull_counts(const std::string& raw_glsl, const std::s
         std::smatch m;
         if (std::regex_search(raw_glsl, m, std::regex(R"(float\s+gl_CullDistance\s*\[\s*(\d+)\s*\])"))) {
             uint32_t n = (uint32_t)std::strtoul(m[1].str().c_str(), nullptr, 10);
-            out_cull_cnt = std::max(1u, std::min(4u, n));
+            out_cull_cnt = std::max(1u, std::min(8u - out_clip_cnt, n));
         } else {
-            out_cull_cnt = 4u;
+            out_cull_cnt = std::max(1u, std::min(8u, 8u - out_clip_cnt));
         }
     }
+}
+
+static void sm_emit_pack_clip_cull(std::ostringstream& ss, const char* ind,
+                                   const std::string& dst13, const std::string& dst14,
+                                   const std::string& clip_arr, const std::string& cull_arr,
+                                   uint32_t clip_cnt, uint32_t cull_cnt) {
+    if (clip_cnt == 0u && cull_cnt == 0u) return;
+    ss << ind << "{\n"
+       << ind << "    float _sm_pk[8];\n"
+       << ind << "    for (uint _i = 0u; _i < 8u; ++_i) _sm_pk[_i] = 0.0;\n";
+    for (uint32_t i = 0u; i < clip_cnt && i < 8u; ++i)
+        ss << ind << "    _sm_pk[" << i << "u] = " << clip_arr << "[" << i << "u];\n";
+    for (uint32_t j = 0u; j < cull_cnt && (clip_cnt + j) < 8u; ++j)
+        ss << ind << "    _sm_pk[" << (clip_cnt + j) << "u] = " << cull_arr << "[" << j << "u];\n";
+    ss << ind << "    " << dst13 << " = vec4(_sm_pk[0u], _sm_pk[1u], _sm_pk[2u], _sm_pk[3u]);\n"
+       << ind << "    " << dst14 << " = vec4(_sm_pk[4u], _sm_pk[5u], _sm_pk[6u], _sm_pk[7u]);\n"
+       << ind << "}\n";
+}
+
+static void sm_emit_unpack_clip_cull(std::ostringstream& ss, const char* ind,
+                                     const std::string& src13, const std::string& src14,
+                                     const std::string& in_cc_expr,
+                                     const std::string& clip_arr, const std::string& cull_arr) {
+    ss << ind << "{\n"
+       << ind << "    vec4 _ca = " << src13 << ", _cb = " << src14 << ";\n"
+       << ind << "    float _pk[8] = float[8](_ca.x, _ca.y, _ca.z, _ca.w, _cb.x, _cb.y, _cb.z, _cb.w);\n"
+       << ind << "    uint _cc = " << in_cc_expr << ";\n"
+       << ind << "    for (uint _i = 0u; _i < 8u; ++_i) {\n"
+       << ind << "        " << clip_arr << "[_i] = _pk[_i];\n"
+       << ind << "        " << cull_arr << "[_i] = (_cc + _i < 8u) ? _pk[_cc + _i] : 0.0;\n"
+       << ind << "    }\n"
+       << ind << "}\n";
 }
 
 bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
@@ -2700,17 +2732,12 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
             }
         }
     }
-    if (writes_clip) {
-        ss << "    sm_clip_verts[base_slot + 13u] = vec4(sm_gl_ClipDistance[0], sm_gl_ClipDistance[1], sm_gl_ClipDistance[2], sm_gl_ClipDistance[3]);\n";
-        if (clip_cnt > 4u) {
-            ss << "    sm_clip_verts[base_slot + 14u] = vec4(sm_gl_ClipDistance[4], sm_gl_ClipDistance[5], sm_gl_ClipDistance[6], sm_gl_ClipDistance[7]);\n";
-        }
-    }
-    if (writes_cull && clip_cnt <= 4u) {
-        ss << "    sm_clip_verts[base_slot + 14u] = vec4(sm_gl_CullDistance[0], sm_gl_CullDistance[1], sm_gl_CullDistance[2], sm_gl_CullDistance[3]);\n";
+    if (writes_clip || writes_cull) {
+        sm_emit_pack_clip_cull(ss, "    ", "sm_clip_verts[base_slot + 13u]", "sm_clip_verts[base_slot + 14u]",
+                               "sm_gl_ClipDistance", "sm_gl_CullDistance", clip_cnt, cull_cnt);
     }
     if (writes_ps) {
-        ss << "    sm_clip_verts[base_slot + 15u].w = clamp(sm_gl_PointSize, 1.0, 64.0);\n";
+        ss << "    sm_clip_verts[base_slot + 15u].w = clamp(sm_gl_PointSize, 1.0, 2048.0);\n";
     }
     ss << "}\n\n";
 
@@ -2829,8 +2856,20 @@ bool sm_lower_geometry_spirv(const std::vector<uint32_t>& in_spv,
     uint32_t clip_cnt = 0, cull_cnt = 0;
     sm_detect_clip_cull_counts(glsl, body, writes_clip, writes_cull, clip_cnt, cull_cnt);
 
+    body = replace_ident(body, "gl_in", "sm_gl_in");
+    body = replace_ident(body, "gl_Position", "sm_gl_Position");
+    body = replace_ident(body, "gl_PointSize", "sm_gl_PointSize");
+    body = replace_ident(body, "gl_ClipDistance", "sm_gl_ClipDistance");
+    body = replace_ident(body, "gl_CullDistance", "sm_gl_CullDistance");
+    body = replace_ident(body, "gl_Layer", "sm_gl_Layer");
+    body = replace_ident(body, "gl_ViewportIndex", "sm_gl_ViewportIndex");
+    body = replace_ident(body, "gl_PrimitiveIDIn", "sm_prim_id_in");
+    body = replace_ident(body, "gl_InvocationID", "sm_invoc_id");
+    body = replace_ident(body, "gl_PrimitiveID", "sm_gl_PrimitiveID");
+    bool writes_prim_id = (body.find("sm_gl_PrimitiveID") != std::string::npos);
+
     uint32_t out_stride = 2u;
-    if (writes_ps || writes_clip || writes_cull) {
+    if (writes_ps || writes_clip || writes_cull || writes_prim_id) {
         out_stride = SM_VERT_STRIDE_VEC4;
     } else {
         uint32_t max_slot = 1u;
@@ -2847,20 +2886,10 @@ bool sm_lower_geometry_spirv(const std::vector<uint32_t>& in_spv,
     meta.writes_point_size = writes_ps;
     meta.writes_clip_dist  = writes_clip;
     meta.writes_cull_dist  = writes_cull;
+    meta.writes_prim_id    = writes_prim_id;
     meta.clip_count        = clip_cnt;
     meta.cull_count        = cull_cnt;
     if (out_meta) *out_meta = meta;
-
-    body = replace_ident(body, "gl_in", "sm_gl_in");
-    body = replace_ident(body, "gl_Position", "sm_gl_Position");
-    body = replace_ident(body, "gl_PointSize", "sm_gl_PointSize");
-    body = replace_ident(body, "gl_ClipDistance", "sm_gl_ClipDistance");
-    body = replace_ident(body, "gl_CullDistance", "sm_gl_CullDistance");
-    body = replace_ident(body, "gl_Layer", "sm_gl_Layer");
-    body = replace_ident(body, "gl_ViewportIndex", "sm_gl_ViewportIndex");
-    body = replace_ident(body, "gl_PrimitiveIDIn", "sm_prim_id_in");
-    body = replace_ident(body, "gl_InvocationID", "sm_invoc_id");
-    body = replace_ident(body, "gl_PrimitiveID", "sm_gl_PrimitiveID");
     body = std::regex_replace(body, std::regex(R"(\bEmitStreamVertex\s*\(\s*\d+\s*\))"), "sm_emit_vertex()");
     body = std::regex_replace(body, std::regex(R"(\bEndStreamPrimitive\s*\(\s*\d+\s*\))"), "sm_end_primitive()");
     body = replace_ident(body, "EmitVertex", "sm_emit_vertex");
@@ -2886,7 +2915,7 @@ bool sm_lower_geometry_spirv(const std::vector<uint32_t>& in_spv,
        << "    uint meta_idx;\n"
        << "    uint clip_vert_base;\n"
        << "    uint last_pv;\n"
-       << "    uint pad0;\n"
+       << "    uint flags;\n"
        << "} sm_gs;\n";
     ss << "layout(std430, set = " << sm_set_idx << ", binding = 4) readonly buffer SmTileCountBuf { uint sm_tile_counts[]; };\n\n";
 
@@ -2945,17 +2974,15 @@ bool sm_lower_geometry_spirv(const std::vector<uint32_t>& in_spv,
             }
         }
     }
-    if (writes_clip) {
-        ss << "    cur[13u] = vec4(sm_gl_ClipDistance[0], sm_gl_ClipDistance[1], sm_gl_ClipDistance[2], sm_gl_ClipDistance[3]);\n";
-        if (clip_cnt > 4u) {
-            ss << "    cur[14u] = vec4(sm_gl_ClipDistance[4], sm_gl_ClipDistance[5], sm_gl_ClipDistance[6], sm_gl_ClipDistance[7]);\n";
-        }
-    }
-    if (writes_cull && clip_cnt <= 4u) {
-        ss << "    cur[14u] = vec4(sm_gl_CullDistance[0], sm_gl_CullDistance[1], sm_gl_CullDistance[2], sm_gl_CullDistance[3]);\n";
+    if (writes_clip || writes_cull) {
+        sm_emit_pack_clip_cull(ss, "    ", "cur[13u]", "cur[14u]",
+                               "sm_gl_ClipDistance", "sm_gl_CullDistance", clip_cnt, cull_cnt);
     }
     if (writes_ps) {
-        ss << "    cur[15u].w = clamp(sm_gl_PointSize, 1.0, 64.0);\n";
+        ss << "    cur[15u].w = clamp(sm_gl_PointSize, 1.0, 2048.0);\n";
+    }
+    if (writes_prim_id) {
+        ss << "    cur[15u].z = intBitsToFloat(sm_gl_PrimitiveID);\n";
     }
 
     auto emit_write_vert = [&](const std::string& vslot_expr, const std::string& arr_name) {
@@ -3027,9 +3054,28 @@ bool sm_lower_geometry_spirv(const std::vector<uint32_t>& in_spv,
     ss << "    uint vi[6];\n";
     ss << "    for (uint k = 0u; k < 6u; ++k) vi[k] = vbase;\n";
     ss << "    uint tc = sm_gs.topo_code;\n";
+    ss << "    uint eff_parity = prim_local & 1u;\n";
+    ss << "    uint fan_center = vbase;\n";
+    ss << "    if ((sm_gs.flags & 1u) != 0u) {\n";
+    ss << "        if (tc == 1u) {\n";
+    ss << "            uint strip_start = 0u;\n";
+    ss << "            for (uint bk = 1u; bk <= prim_local; ++bk) {\n";
+    ss << "                if (floatBitsToUint(sm_vs_verts[(vbase + prim_local - bk) * sm_gs.vs_stride_vec4].w) == 0x7FC0DEADu) {\n";
+    ss << "                    strip_start = prim_local - bk + 1u; break;\n";
+    ss << "                }\n";
+    ss << "            }\n";
+    ss << "            eff_parity = (prim_local - strip_start) & 1u;\n";
+    ss << "        } else if (tc == 2u) {\n";
+    ss << "            for (uint bk = 1u; bk <= prim_local + 1u; ++bk) {\n";
+    ss << "                if (floatBitsToUint(sm_vs_verts[(vbase + prim_local + 1u - bk) * sm_gs.vs_stride_vec4].w) == 0x7FC0DEADu) {\n";
+    ss << "                    fan_center = vbase + prim_local + 2u - bk; break;\n";
+    ss << "                }\n";
+    ss << "            }\n";
+    ss << "        }\n";
+    ss << "    }\n";
     ss << "    if (tc == 0u)      { vi[0]=vbase+prim_local*3u; vi[1]=vi[0]+1u; vi[2]=vi[0]+2u; }\n";
-    ss << "    else if (tc == 1u) { if ((prim_local & 1u) == 0u) { vi[0]=vbase+prim_local; vi[1]=vi[0]+1u; vi[2]=vi[0]+2u; } else { vi[0]=vbase+prim_local+1u; vi[1]=vbase+prim_local; vi[2]=vbase+prim_local+2u; } }\n";
-    ss << "    else if (tc == 2u) { vi[0]=vbase; vi[1]=vbase+prim_local+1u; vi[2]=vbase+prim_local+2u; }\n";
+    ss << "    else if (tc == 1u) { if (eff_parity == 0u) { vi[0]=vbase+prim_local; vi[1]=vi[0]+1u; vi[2]=vi[0]+2u; } else { vi[0]=vbase+prim_local+1u; vi[1]=vbase+prim_local; vi[2]=vbase+prim_local+2u; } }\n";
+    ss << "    else if (tc == 2u) { vi[0]=fan_center; vi[1]=vbase+prim_local+1u; vi[2]=vbase+prim_local+2u; if (vi[1] == fan_center || vi[2] == fan_center) return; }\n";
     ss << "    else if (tc == 3u) { vi[0]=vbase+prim_local*2u; vi[1]=vi[0]+1u; }\n";
     ss << "    else if (tc == 4u) { vi[0]=vbase+prim_local; vi[1]=vi[0]+1u; }\n";
     ss << "    else if (tc == 5u) { vi[0]=vbase+prim_local; }\n";
@@ -3045,10 +3091,22 @@ bool sm_lower_geometry_spirv(const std::vector<uint32_t>& in_spv,
     ss << "        sm_gl_in[k].sm_gl_Position = pos;\n";
     ss << "        sm_gl_in[k].sm_gl_PointSize = (sm_gs.vs_stride_vec4 >= 16u) ? sm_vs_verts[vb + 15u].w : 1.0;\n";
     ss << "        if (sm_gs.vs_stride_vec4 >= 15u) {\n";
-    ss << "            vec4 cda = sm_vs_verts[vb + 13u], cdb = sm_vs_verts[vb + 14u];\n";
-    ss << "            sm_gl_in[k].sm_gl_ClipDistance[0]=cda.x; sm_gl_in[k].sm_gl_ClipDistance[1]=cda.y; sm_gl_in[k].sm_gl_ClipDistance[2]=cda.z; sm_gl_in[k].sm_gl_ClipDistance[3]=cda.w;\n";
-    ss << "            sm_gl_in[k].sm_gl_ClipDistance[4]=cdb.x; sm_gl_in[k].sm_gl_ClipDistance[5]=cdb.y; sm_gl_in[k].sm_gl_ClipDistance[6]=cdb.z; sm_gl_in[k].sm_gl_ClipDistance[7]=cdb.w;\n";
-    ss << "            sm_gl_in[k].sm_gl_CullDistance[0]=cdb.x; sm_gl_in[k].sm_gl_CullDistance[1]=cdb.y; sm_gl_in[k].sm_gl_CullDistance[2]=cdb.z; sm_gl_in[k].sm_gl_CullDistance[3]=cdb.w;\n";
+    sm_emit_unpack_clip_cull(ss, "            ", "sm_vs_verts[vb + 13u]", "sm_vs_verts[vb + 14u]",
+                             "((sm_gs.flags >> 4u) & 15u)",
+                             "sm_gl_in[k].sm_gl_ClipDistance", "sm_gl_in[k].sm_gl_CullDistance");
+    ss << "        }\n";
+    ss << "    }\n";
+    ss << "    if ((sm_gs.flags & 1u) != 0u) {\n";
+    ss << "        uint valid_p = 0u, run_v = 0u;\n";
+    ss << "        uint scan_end = (tc == 4u) ? (prim_local + 1u) : ((tc == 1u || tc == 2u) ? (prim_local + 2u) : ((tc == 7u) ? (prim_local + 3u) : ((tc == 9u) ? (prim_local * 2u + 5u) : prim_local)));\n";
+    ss << "        if (tc == 1u || tc == 2u || tc == 4u || tc == 7u || tc == 9u) {\n";
+    ss << "            uint need_v = (tc == 4u) ? 2u : ((tc == 1u || tc == 2u) ? 3u : ((tc == 7u) ? 4u : 6u));\n";
+    ss << "            for (uint s = 0u; s < scan_end; ++s) {\n";
+    ss << "                if (floatBitsToUint(sm_vs_verts[(vbase + s) * sm_gs.vs_stride_vec4].w) == 0x7FC0DEADu) { run_v = 0u; }\n";
+    ss << "                else { run_v++; if (run_v >= need_v && (tc != 9u || ((run_v - 6u) & 1u) == 0u)) valid_p++; }\n";
+    ss << "            }\n";
+    ss << "            sm_prim_id_in = int(valid_p);\n";
+    ss << "            sm_gl_PrimitiveID = int(valid_p);\n";
     ss << "        }\n";
     ss << "    }\n";
 
@@ -3121,6 +3179,11 @@ bool sm_lower_tess_ctrl_spirv(const std::vector<uint32_t>& in_spv,
     std::string user_exts;
     std::string body = strip_version_and_stage_io(glsl, user_exts, 32u, meta.out_cp, true);
 
+    bool writes_ps = (body.find("gl_PointSize") != std::string::npos);
+    bool writes_clip = false, writes_cull = false;
+    uint32_t clip_cnt = 0, cull_cnt = 0;
+    sm_detect_clip_cull_counts(glsl, body, writes_clip, writes_cull, clip_cnt, cull_cnt);
+
     uint32_t max_vslot = 2u, max_pslot = 2u;
     for (const auto& io : outputs) {
         if (io.is_patch) {
@@ -3131,8 +3194,14 @@ bool sm_lower_tess_ctrl_spirv(const std::vector<uint32_t>& in_spv,
             max_vslot = std::max(max_vslot, 2u + io.location + elems);
         }
     }
+    if (writes_ps || writes_clip || writes_cull) max_vslot = SM_VERT_STRIDE_VEC4;
     meta.out_stride_vec4   = std::min<uint32_t>(SM_VERT_STRIDE_VEC4, max_vslot);
     meta.patch_stride_vec4 = std::min<uint32_t>(18u, max_pslot);
+    meta.writes_point_size = writes_ps;
+    meta.writes_clip_dist  = writes_clip;
+    meta.writes_cull_dist  = writes_cull;
+    meta.clip_count        = clip_cnt;
+    meta.cull_count        = cull_cnt;
     if (out_meta) *out_meta = meta;
 
     body = replace_ident(body, "gl_in", "sm_gl_in");
@@ -3198,6 +3267,11 @@ bool sm_lower_tess_ctrl_spirv(const std::vector<uint32_t>& in_spv,
     ss << "        uint vb = (vbase + k) * sm_ts.vs_stride_vec4;\n";
     ss << "        sm_gl_in[k].sm_gl_Position = sm_vs_verts[vb];\n";
     ss << "        sm_gl_in[k].sm_gl_PointSize = (sm_ts.vs_stride_vec4 >= 16u) ? sm_vs_verts[vb + 15u].w : 1.0;\n";
+    ss << "        if (sm_ts.vs_stride_vec4 >= 15u) {\n";
+    sm_emit_unpack_clip_cull(ss, "            ", "sm_vs_verts[vb + 13u]", "sm_vs_verts[vb + 14u]",
+                             "(sm_ts.pad0 & 15u)",
+                             "sm_gl_in[k].sm_gl_ClipDistance", "sm_gl_in[k].sm_gl_CullDistance");
+    ss << "        }\n";
     for (const auto& io : inputs) {
         uint32_t inner_elems = (io.num_array_dims >= 2 && io.array_size > 0) ? io.array_size : 1u;
         bool is_2d = (io.num_array_dims >= 2);
@@ -3218,6 +3292,9 @@ bool sm_lower_tess_ctrl_spirv(const std::vector<uint32_t>& in_spv,
     ss << "    }\n";
     ss << "    sm_gl_out[iid].sm_gl_Position = vec4(0.0, 0.0, 0.0, 1.0);\n";
     ss << "    sm_gl_out[iid].sm_gl_PointSize = 1.0;\n";
+    if (writes_clip || writes_cull) {
+        ss << "    for (int ci = 0; ci < 8; ++ci) { sm_gl_out[iid].sm_gl_ClipDistance[ci] = 0.0; sm_gl_out[iid].sm_gl_CullDistance[ci] = 0.0; }\n";
+    }
     ss << "    barrier();\n";
     ss << "    sm_user_tcs_main();\n";
     ss << "    barrier();\n";
@@ -3249,6 +3326,16 @@ bool sm_lower_tess_ctrl_spirv(const std::vector<uint32_t>& in_spv,
             std::string expr = is_2d ? (io.name + "[iid][" + std::to_string(a) + "]") : (io.name + "[iid]");
             ss << "    sm_tess_patch[obase + " << (1u + loc) << "u] = " << pack_vec4_expr(io, expr) << ";\n";
         }
+    }
+    if (writes_clip || writes_cull) {
+        ss << "    if (sm_ts.tcs_vert_stride_vec4 >= 15u) {\n";
+        sm_emit_pack_clip_cull(ss, "        ", "sm_tess_patch[obase + 13u]", "sm_tess_patch[obase + 14u]",
+                               "sm_gl_out[iid].sm_gl_ClipDistance", "sm_gl_out[iid].sm_gl_CullDistance",
+                               clip_cnt, cull_cnt);
+        ss << "    }\n";
+    }
+    if (writes_ps) {
+        ss << "    if (sm_ts.tcs_vert_stride_vec4 >= 16u) sm_tess_patch[obase + 15u] = vec4(0.0, 0.0, 0.0, clamp(sm_gl_out[iid].sm_gl_PointSize, 1.0, 2048.0));\n";
     }
     ss << "}\n";
 
@@ -3408,19 +3495,15 @@ bool sm_lower_tess_eval_spirv(const std::vector<uint32_t>& in_spv,
         }
         ss << "        sm_out_verts[ob + " << (1u + loc) << "u] = _v;\n    }\n";
     }
-    if (writes_clip) {
-        ss << "    if (sm_ts.tes_out_stride_vec4 >= 16u) {\n";
-        ss << "        sm_out_verts[ob + 13u] = vec4(sm_gl_ClipDistance[0], sm_gl_ClipDistance[1], sm_gl_ClipDistance[2], sm_gl_ClipDistance[3]);\n";
-        ss << "        sm_out_verts[ob + 14u] = vec4(sm_gl_ClipDistance[4], sm_gl_ClipDistance[5], sm_gl_ClipDistance[6], sm_gl_ClipDistance[7]);\n";
+    if (writes_clip || writes_cull) {
+        ss << "    if (sm_ts.tes_out_stride_vec4 >= 15u) {\n";
+        sm_emit_pack_clip_cull(ss, "        ", "sm_out_verts[ob + 13u]", "sm_out_verts[ob + 14u]",
+                               "sm_gl_ClipDistance", "sm_gl_CullDistance", clip_cnt, cull_cnt);
         ss << "    }\n";
     }
-    if (writes_cull || writes_ps) {
+    if (writes_ps) {
         ss << "    if (sm_ts.tes_out_stride_vec4 >= 16u) {\n";
-        if (writes_cull)
-            ss << "        sm_out_verts[ob + 15u] = vec4(sm_gl_CullDistance[0], sm_gl_CullDistance[1], sm_gl_CullDistance[2], "
-               << (writes_ps ? "sm_gl_PointSize" : "sm_gl_CullDistance[3]") << ");\n";
-        else
-            ss << "        sm_out_verts[ob + 15u] = vec4(0.0, 0.0, 0.0, sm_gl_PointSize);\n";
+        ss << "        sm_out_verts[ob + 15u] = vec4(0.0, 0.0, 0.0, clamp(sm_gl_PointSize, 1.0, 2048.0));\n";
         ss << "    }\n";
     }
     ss << "}\n\n";
@@ -3486,6 +3569,12 @@ bool sm_lower_tess_eval_spirv(const std::vector<uint32_t>& in_spv,
     ss << "        for (uint k = 0u; k < ocp; ++k) {\n";
     ss << "            uint vb = pbase + sm_ts.tcs_patch_stride_vec4 + k * sm_ts.tcs_vert_stride_vec4;\n";
     ss << "            sm_gl_in[k].sm_gl_Position = sm_tess_patch[vb];\n";
+    ss << "            sm_gl_in[k].sm_gl_PointSize = (sm_ts.tcs_vert_stride_vec4 >= 16u) ? sm_tess_patch[vb + 15u].w : 1.0;\n";
+    ss << "            if (sm_ts.tcs_vert_stride_vec4 >= 15u) {\n";
+    sm_emit_unpack_clip_cull(ss, "                ", "sm_tess_patch[vb + 13u]", "sm_tess_patch[vb + 14u]",
+                             "((sm_ts.pad0 >> 4u) & 15u)",
+                             "sm_gl_in[k].sm_gl_ClipDistance", "sm_gl_in[k].sm_gl_CullDistance");
+    ss << "            }\n";
     for (const auto& io : inputs) {
         if (io.is_patch) continue;
         uint32_t inner_elems = (io.num_array_dims >= 2 && io.array_size > 0) ? io.array_size : 1u;
@@ -3510,6 +3599,12 @@ bool sm_lower_tess_eval_spirv(const std::vector<uint32_t>& in_spv,
     ss << "        for (uint k = 0u; k < ocp; ++k) {\n";
     ss << "            uint vb = (vbase + k) * sm_ts.vs_stride_vec4;\n";
     ss << "            sm_gl_in[k].sm_gl_Position = sm_vs_verts[vb];\n";
+    ss << "            sm_gl_in[k].sm_gl_PointSize = (sm_ts.vs_stride_vec4 >= 16u) ? sm_vs_verts[vb + 15u].w : 1.0;\n";
+    ss << "            if (sm_ts.vs_stride_vec4 >= 15u) {\n";
+    sm_emit_unpack_clip_cull(ss, "                ", "sm_vs_verts[vb + 13u]", "sm_vs_verts[vb + 14u]",
+                             "(sm_ts.pad0 & 15u)",
+                             "sm_gl_in[k].sm_gl_ClipDistance", "sm_gl_in[k].sm_gl_CullDistance");
+    ss << "            }\n";
     for (const auto& io : inputs) {
         if (io.is_patch) continue;
         uint32_t inner_elems = (io.num_array_dims >= 2 && io.array_size > 0) ? io.array_size : 1u;
@@ -3616,10 +3711,11 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
     std::string user_exts;
     std::string body = strip_version_and_stage_io(glsl, user_exts);
     bool reads_clip_dist = (body.find("gl_ClipDistance") != std::string::npos);
+    bool reads_cull_dist = (body.find("gl_CullDistance") != std::string::npos);
     bool uses_frag_depth = (body.find("gl_FragDepth") != std::string::npos);
 
     if (out_stride_vec4) {
-        if (reads_clip_dist) {
+        if (reads_clip_dist || reads_cull_dist) {
             *out_stride_vec4 = SM_VERT_STRIDE_VEC4;
         } else {
             uint32_t max_slot = 1u;
@@ -3821,6 +3917,24 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
         out_batched_dyn_ubo->dyn_slot = dyn_ubo_blk.dyn_slot;
     }
 
+    bool uses_subpass_input = (body.find("subpassInput") != std::string::npos) ||
+                              (body.find("subpassLoad") != std::string::npos);
+    if (uses_subpass_input) {
+        body = std::regex_replace(body, std::regex(R"(,\s*input_attachment_index\s*=\s*\d+)"), "");
+        body = std::regex_replace(body, std::regex(R"(\binput_attachment_index\s*=\s*\d+\s*,\s*)"), "");
+        body = std::regex_replace(body, std::regex(R"(\binput_attachment_index\s*=\s*\d+\s*)"), "");
+        body = std::regex_replace(body, std::regex(R"(\bsubpassInputMS\b)"), "texture2D");
+        body = std::regex_replace(body, std::regex(R"(\bisubpassInputMS\b)"), "itexture2D");
+        body = std::regex_replace(body, std::regex(R"(\busubpassInputMS\b)"), "utexture2D");
+        body = std::regex_replace(body, std::regex(R"(\bsubpassInput\b)"), "texture2D");
+        body = std::regex_replace(body, std::regex(R"(\bisubpassInput\b)"), "itexture2D");
+        body = std::regex_replace(body, std::regex(R"(\busubpassInput\b)"), "utexture2D");
+        body = std::regex_replace(body, std::regex(R"(\bsubpassLoad\s*\(\s*([^,\)]+?)\s*,\s*[^\)]+\))"),
+                                  "texelFetch($1, ivec2(sm_gl_FragCoord.xy), 0)");
+        body = std::regex_replace(body, std::regex(R"(\bsubpassLoad\s*\(\s*([^\)]+?)\s*\))"),
+                                  "texelFetch($1, ivec2(sm_gl_FragCoord.xy), 0)");
+    }
+
     std::ostringstream ss;
     ss << "#version 460\n";
     ss << "#extension GL_ARB_gpu_shader_int64 : require\n";
@@ -3828,6 +3942,7 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
     ss << "#extension GL_KHR_shader_subgroup_vote : require\n";
     ss << "#extension GL_KHR_shader_subgroup_ballot : require\n";
     ss << "#extension GL_EXT_texture_shadow_lod : enable\n";
+    if (uses_subpass_input) ss << "#extension GL_EXT_samplerless_texture_functions : require\n";
     if (use_bindless_set) ss << "#extension GL_EXT_nonuniform_qualifier : require\n";
     if (use_bindless_bda) ss << "#extension GL_EXT_buffer_reference : require\n";
     if (!user_exts.empty()) ss << user_exts;
@@ -4466,9 +4581,9 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
     ss << "                    vec3 u0 = poly_u[0],   u1 = poly_u[f - 1u],   u2 = poly_u[f];\n";
     ss << "                    if (!(p0.w > 1e-6 && p1.w > 1e-6 && p2.w > 1e-6)) continue;\n";
     ss << "                    float iw0 = 1.0 / p0.w, iw1 = 1.0 / p1.w, iw2 = 1.0 / p2.w;\n";
-    ss << "                    vec2 qs0 = round(vec2(sm_fs.quad_vp.x + (p0.x * iw0 * 0.5 + 0.5) * sm_fs.quad_vp.z, sm_fs.quad_vp.y + (p0.y * iw0 * 0.5 + 0.5) * sm_fs.quad_vp.w) * 16.0) * 0.0625;\n";
-    ss << "                    vec2 qs1 = round(vec2(sm_fs.quad_vp.x + (p1.x * iw1 * 0.5 + 0.5) * sm_fs.quad_vp.z, sm_fs.quad_vp.y + (p1.y * iw1 * 0.5 + 0.5) * sm_fs.quad_vp.w) * 16.0) * 0.0625;\n";
-    ss << "                    vec2 qs2 = round(vec2(sm_fs.quad_vp.x + (p2.x * iw2 * 0.5 + 0.5) * sm_fs.quad_vp.z, sm_fs.quad_vp.y + (p2.y * iw2 * 0.5 + 0.5) * sm_fs.quad_vp.w) * 16.0) * 0.0625;\n";
+    ss << "                    vec2 qs0 = round(vec2(sm_fs.quad_vp.x + (p0.x * iw0 * 0.5 + 0.5) * sm_fs.quad_vp.z, sm_fs.quad_vp.y + (p0.y * iw0 * 0.5 + 0.5) * sm_fs.quad_vp.w) * 256.0) * 0.00390625;\n";
+    ss << "                    vec2 qs1 = round(vec2(sm_fs.quad_vp.x + (p1.x * iw1 * 0.5 + 0.5) * sm_fs.quad_vp.z, sm_fs.quad_vp.y + (p1.y * iw1 * 0.5 + 0.5) * sm_fs.quad_vp.w) * 256.0) * 0.00390625;\n";
+    ss << "                    vec2 qs2 = round(vec2(sm_fs.quad_vp.x + (p2.x * iw2 * 0.5 + 0.5) * sm_fs.quad_vp.z, sm_fs.quad_vp.y + (p2.y * iw2 * 0.5 + 0.5) * sm_fs.quad_vp.w) * 256.0) * 0.00390625;\n";
     ss << "                    float qz0 = sm_fs.quad_z.x + (p0.z * iw0) * (sm_fs.quad_z.y - sm_fs.quad_z.x);\n";
     ss << "                    float qz1 = sm_fs.quad_z.x + (p1.z * iw1) * (sm_fs.quad_z.y - sm_fs.quad_z.x);\n";
     ss << "                    float qz2 = sm_fs.quad_z.x + (p2.z * iw2) * (sm_fs.quad_z.y - sm_fs.quad_z.x);\n";
@@ -4666,12 +4781,16 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
     ss << "        float l0 = sm_edge_eval(s1, s2, fx, fy) * ts.area.x;\n";
     ss << "        float l1 = sm_edge_eval(s2, s0, fx, fy) * ts.area.x;\n";
     ss << "        float l2 = 1.0 - l0 - l1;\n";
-    ss << "        float pz = clamp(l0 * ts.v0.z + l1 * ts.v1.z + l2 * ts.v2.z, 0.0, 1.0);\n";
-    ss << "        float w0 = l0 * ts.v0.w, w1 = l1 * ts.v1.w, w2 = l2 * ts.v2.w;\n";
-    ss << "        float wsum = w0 + w1 + w2;\n";
-    ss << "        float b0, b1, b2;\n";
-    ss << "        if (wsum > 1e-7) { float inv_wsum = 1.0 / wsum; b0 = w0 * inv_wsum; b1 = w1 * inv_wsum; b2 = w2 * inv_wsum; }\n";
-    ss << "        else             { b0 = l0; b1 = l1; b2 = l2; }\n";
+    ss << "        float pz = clamp(ts.v0.z + (ts.v1.z - ts.v0.z) * l1 + (ts.v2.z - ts.v0.z) * l2, 0.0, 1.0);\n";
+    ss << "        float b0, b1, b2, wsum;\n";
+    ss << "        if (ts.v0.w == ts.v1.w && ts.v0.w == ts.v2.w) {\n";
+    ss << "            wsum = ts.v0.w; b0 = l0; b1 = l1; b2 = l2;\n";
+    ss << "        } else {\n";
+    ss << "            float w0 = l0 * ts.v0.w, w1 = l1 * ts.v1.w, w2 = l2 * ts.v2.w;\n";
+    ss << "            wsum = w0 + w1 + w2;\n";
+    ss << "            if (wsum > 1e-7) { float inv_wsum = 1.0 / wsum; b1 = w1 * inv_wsum; b2 = w2 * inv_wsum; b0 = 1.0 - b1 - b2; }\n";
+    ss << "            else             { b0 = l0; b1 = l1; b2 = l2; }\n";
+    ss << "        }\n";
     ss << "        if (sm_fs.direct_2d == 3u) {\n";
     ss << "            vec3 ob = b0 * sm_fq_u0[eff_tri] + b1 * sm_fq_u1[eff_tri] + b2 * sm_fq_u2[eff_tri];\n";
     ss << "            b0 = ob.x; b1 = ob.y; b2 = ob.z;\n";
@@ -4684,12 +4803,13 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
     ss << "        uint vi1 = (ts.idx.y & 0x7FFFFFu) * sm_fs.vert_stride_vec4;\n";
     ss << "        uint vi2 = (ts.idx.z & 0x7FFFFFu) * sm_fs.vert_stride_vec4;\n";
 
-    if (reads_clip_dist) {
+    if (reads_clip_dist || reads_cull_dist) {
         ss << "        if (sm_fs.vert_stride_vec4 >= 15u) {\n";
-        ss << "            vec4 cda = sm_clip_verts[vi0 + 13u] * b0 + sm_clip_verts[vi1 + 13u] * b1 + sm_clip_verts[vi2 + 13u] * b2;\n";
-        ss << "            vec4 cdb = sm_clip_verts[vi0 + 14u] * b0 + sm_clip_verts[vi1 + 14u] * b1 + sm_clip_verts[vi2 + 14u] * b2;\n";
-        ss << "            sm_gl_ClipDistance[0]=cda.x; sm_gl_ClipDistance[1]=cda.y; sm_gl_ClipDistance[2]=cda.z; sm_gl_ClipDistance[3]=cda.w;\n";
-        ss << "            sm_gl_ClipDistance[4]=cdb.x; sm_gl_ClipDistance[5]=cdb.y; sm_gl_ClipDistance[6]=cdb.z; sm_gl_ClipDistance[7]=cdb.w;\n";
+        ss << "            vec4 _ca0 = sm_clip_verts[vi0 + 13u], _cb0 = sm_clip_verts[vi0 + 14u];\n";
+        ss << "            vec4 cda = _ca0 + (sm_clip_verts[vi1 + 13u] - _ca0) * b1 + (sm_clip_verts[vi2 + 13u] - _ca0) * b2;\n";
+        ss << "            vec4 cdb = _cb0 + (sm_clip_verts[vi1 + 14u] - _cb0) * b1 + (sm_clip_verts[vi2 + 14u] - _cb0) * b2;\n";
+        sm_emit_unpack_clip_cull(ss, "            ", "cda", "cdb", "((sm_fs.extra_cfg >> 16u) & 15u)",
+                                 "sm_gl_ClipDistance", "sm_gl_CullDistance");
         ss << "        }\n";
     }
 
@@ -4716,14 +4836,14 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
             } else if (io.is_flat) {
                 ss << "            " << dst_var << " = sm_clip_verts[vi0 + " << off << "u]" << s << ";\n";
             } else if (io.is_noperspective) {
-                ss << "            vec4 interp = sm_clip_verts[vi0 + " << off << "u] * l0 + "
-                   << "sm_clip_verts[vi1 + " << off << "u] * l1 + "
-                   << "sm_clip_verts[vi2 + " << off << "u] * l2;\n";
+                ss << "            vec4 _v0 = sm_clip_verts[vi0 + " << off << "u];\n"
+                   << "            vec4 interp = _v0 + (sm_clip_verts[vi1 + " << off << "u] - _v0) * l1 + "
+                   << "(sm_clip_verts[vi2 + " << off << "u] - _v0) * l2;\n";
                 ss << "            " << dst_var << " = interp" << s << ";\n";
             } else {
-                ss << "            vec4 interp = sm_clip_verts[vi0 + " << off << "u] * b0 + "
-                   << "sm_clip_verts[vi1 + " << off << "u] * b1 + "
-                   << "sm_clip_verts[vi2 + " << off << "u] * b2;\n";
+                ss << "            vec4 _v0 = sm_clip_verts[vi0 + " << off << "u];\n"
+                   << "            vec4 interp = _v0 + (sm_clip_verts[vi1 + " << off << "u] - _v0) * b1 + "
+                   << "(sm_clip_verts[vi2 + " << off << "u] - _v0) * b2;\n";
                 ss << "            " << dst_var << " = interp" << s << ";\n";
             }
             ss << "        }\n";
@@ -5050,7 +5170,7 @@ bool sm_reflect_xfb_spirv(const std::vector<uint32_t>& spv,
     for (size_t p = 5; p < spv.size(); ) {
         uint32_t w0 = spv[p], wc = w0 >> 16, op = w0 & 0xFFFFu;
         if (wc == 0 || p + wc > spv.size()) break;
-        if (op == 16 && wc >= 3 && spv[p + 2] == 53u) { // OpExecutionMode Xfb
+        if (op == 16 && wc >= 3 && spv[p + 2] == 11u) { // OpExecutionMode Xfb (SpvExecutionModeXfb = 11)
             has_xfb_mode = true;
         } else if (op == 21 || op == 22) { // OpTypeInt / OpTypeFloat
             vec_comps[spv[p + 1]] = 1u;
