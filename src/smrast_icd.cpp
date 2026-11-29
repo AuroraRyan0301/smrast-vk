@@ -1296,6 +1296,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
     }
     if (!has_r2 && spd->caps.has_robustness2) bexts.push_back(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
     if (!has_pd && spd->caps.has_push_descriptor) bexts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    auto maybe_add_bext = [&](const char* name) -> bool {
+        for (const char* e : bexts) if (strcmp(e, name) == 0) return true;
+        if (spd->caps.supports_extension(name)) { bexts.push_back(name); return true; }
+        return false;
+    };
+    maybe_add_bext(VK_NVX_BINARY_IMPORT_EXTENSION_NAME);
+    bool want_ext_mem = maybe_add_bext(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME) &&
+                        maybe_add_bext(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+    bool want_ext_sem = maybe_add_bext(VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME) &&
+                        maybe_add_bext(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
 
     VkDeviceCreateInfo bdci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f2, 0, 1, &qci, 0, nullptr,
                             (uint32_t)bexts.size(), bexts.data(), nullptr};
@@ -1339,6 +1349,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
     LOAD_D(CmdFillBuffer); LOAD_D(CmdUpdateBuffer); LOAD_D(CmdClearColorImage); LOAD_D(CmdPipelineBarrier);
     LOAD_D(GetBufferDeviceAddress);
     if (!dev->fn.GetBufferDeviceAddress) dev->fn.GetBufferDeviceAddress = (PFN_vkGetBufferDeviceAddress)gdpa(rdev, "vkGetBufferDeviceAddressKHR");
+    LOAD_D(CreateCuModuleNVX); LOAD_D(DestroyCuModuleNVX);
+    LOAD_D(CreateCuFunctionNVX); LOAD_D(DestroyCuFunctionNVX);
+    LOAD_D(CmdCuLaunchKernelNVX);
+    LOAD_D(GetMemoryFdKHR);
+    LOAD_D(GetSemaphoreFdKHR);
+    dev->hopper.has_ext_mem_fd = want_ext_mem && (dev->fn.GetMemoryFdKHR != nullptr);
+    dev->hopper.has_ext_sem_fd = want_ext_sem && (dev->fn.GetSemaphoreFdKHR != nullptr);
     dev->has_bda = (dev->fn.GetBufferDeviceAddress != nullptr) && spd->profile.enable_bda;
 #undef LOAD_D
 
@@ -1438,6 +1455,71 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit(
     __builtin_ia32_sfence(); // Flush CPU Write-Combining buffers to HBM3 BAR1 before GPU doorbell!
 #endif
     auto* q = reinterpret_cast<SmQueue*>(queue);
+    bool has_cluster_segs = false;
+    for (uint32_t i = 0; i < submitCount && !has_cluster_segs; ++i) {
+        for (uint32_t j = 0; j < pSubmits[i].commandBufferCount; ++j) {
+            if (!reinterpret_cast<SmCommandBuffer*>(pSubmits[i].pCommandBuffers[j])->cluster_segs.empty()) {
+                has_cluster_segs = true;
+                break;
+            }
+        }
+    }
+    if (has_cluster_segs) {
+        std::lock_guard<std::mutex> qlk(q->mtx);
+        VkResult r = VK_SUCCESS;
+        for (uint32_t i = 0; i < submitCount; ++i) {
+            const auto& S = pSubmits[i];
+            std::vector<VkSemaphore> cur_waits(S.pWaitSemaphores, S.pWaitSemaphores + S.waitSemaphoreCount);
+            std::vector<VkPipelineStageFlags> cur_stages;
+            cur_stages.reserve(S.waitSemaphoreCount);
+            for (uint32_t w = 0; w < S.waitSemaphoreCount; ++w)
+                cur_stages.push_back(S.pWaitDstStageMask ? sanitize_stage_mask(S.pWaitDstStageMask[w]) : (VkPipelineStageFlags)VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            for (uint32_t j = 0; j < S.commandBufferCount; ++j) {
+                auto* scb = reinterpret_cast<SmCommandBuffer*>(S.pCommandBuffers[j]);
+                for (const auto& seg : scb->cluster_segs) {
+                    VkSemaphore cu_done = VK_NULL_HANDLE;
+                    if (!sm_hopper_cluster_exec_supertile_bin_fine(
+                            q->dev, q->real_q, seg.pre_cb,
+                            seg.cu_tris_ptr, seg.cu_vis_ptr, seg.cu_depth_ptr, seg.cu_hiz_ptr,
+                            seg.total_tris, seg.W, seg.H, seg.tx, seg.ty,
+                            seg.fine_flags, seg.fine_flags2, seg.min_db, seg.max_db,
+                            &cu_done, (uint32_t)cur_waits.size(),
+                            cur_waits.empty() ? nullptr : cur_waits.data(),
+                            cur_stages.empty() ? nullptr : cur_stages.data())) {
+                        return VK_ERROR_DEVICE_LOST;
+                    }
+                    cur_waits.clear(); cur_stages.clear();
+                    if (cu_done != VK_NULL_HANDLE) {
+                        cur_waits.push_back(cu_done);
+                        cur_stages.push_back(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                    }
+                }
+                bool is_last_cb = (j + 1u == S.commandBufferCount);
+                bool is_last_sub = (i + 1u == submitCount);
+                VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr,
+                                (uint32_t)cur_waits.size(),
+                                cur_waits.empty() ? nullptr : cur_waits.data(),
+                                cur_stages.empty() ? nullptr : cur_stages.data(),
+                                1, &scb->real_cb,
+                                is_last_cb ? S.signalSemaphoreCount : 0u,
+                                is_last_cb ? S.pSignalSemaphores : nullptr};
+                r = q->dev->fn.QueueSubmit(q->real_q, 1, &si, (is_last_cb && is_last_sub) ? fence : VK_NULL_HANDLE);
+                if (r != VK_SUCCESS) return r;
+                cur_waits.clear(); cur_stages.clear();
+            }
+            if (S.commandBufferCount == 0u) {
+                VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr,
+                                (uint32_t)cur_waits.size(),
+                                cur_waits.empty() ? nullptr : cur_waits.data(),
+                                cur_stages.empty() ? nullptr : cur_stages.data(),
+                                0, nullptr, S.signalSemaphoreCount, S.pSignalSemaphores};
+                r = q->dev->fn.QueueSubmit(q->real_q, 1, &si, (i + 1u == submitCount) ? fence : VK_NULL_HANDLE);
+                if (r != VK_SUCCESS) return r;
+            }
+        }
+        if (g_sm_prof_en) g_sm_prof.submits.fetch_add(1, std::memory_order_relaxed);
+        return r;
+    }
     std::vector<VkSubmitInfo> mod(submitCount);
     std::vector<std::vector<VkCommandBuffer>> cbs(submitCount);
     std::vector<std::vector<VkPipelineStageFlags>> stages(submitCount);
@@ -1771,15 +1853,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImage(VkDevice d, const VkImageCr
     VkImage ri = VK_NULL_HANDLE;
     VkBuffer alias_buf = VK_NULL_HANDLE;
     VkDeviceMemory alias_priv_mem = VK_NULL_HANDLE;
+    VkDeviceSize alias_priv_sz = 0;
+    bool alias_exported_fd = false;
     bool linear_aliased = false;
     uint32_t row_stride_px = 0;
     VkDeviceSize row_pitch_bytes = 0;
 
     if (dev->pd->profile.enable_linear_aliasing && sm_can_linear_alias(dev, ci)) {
+            bool want_dep_exp = depth && dev->hopper.has_ext_mem_fd &&
+                                (getenv("SMRAST_HOPPER_CLUSTER") != nullptr || getenv("SMRAST_HOPPER_CLUSTER_INIT") != nullptr);
+            VkExternalMemoryImageCreateInfo emici{
+                VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, nullptr,
+                VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+            };
             VkImageCreateInfo lci = ici;
             lci.tiling = VK_IMAGE_TILING_LINEAR;
             lci.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
             lci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            if (want_dep_exp) { emici.pNext = lci.pNext; lci.pNext = &emici; }
             VkImage limg = VK_NULL_HANDLE;
             if (dev->fn.CreateImage(dev->real_dev, &lci, nullptr, &limg) == VK_SUCCESS) {
                 VkImageSubresource sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
@@ -1794,8 +1885,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImage(VkDevice d, const VkImageCr
                     (sl.rowPitch % bpp) == 0 && (sl.rowPitch % 4) == 0 &&
                     sl.rowPitch * ci->extent.height <= imr.size) {
                     VkDeviceSize bsz = std::max<VkDeviceSize>(256, std::max(imr.size, sl.rowPitch * ci->extent.height));
-                    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, bsz,
-                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                    VkBufferUsageFlags lbuf_u = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                    if (dev->has_bda) lbuf_u |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+                    VkExternalMemoryBufferCreateInfo embci{
+                        VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr,
+                        VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+                    };
+                    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, want_dep_exp ? &embci : nullptr, 0, bsz,
+                        lbuf_u,
                         VK_SHARING_MODE_EXCLUSIVE};
                     VkBuffer lbuf = VK_NULL_HANDLE;
                     if (dev->fn.CreateBuffer(dev->real_dev, &bci, nullptr, &lbuf) == VK_SUCCESS) {
@@ -1805,7 +1902,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImage(VkDevice d, const VkImageCr
                         VkDeviceSize alloc_sz = std::max(imr.size, bmr.size);
                         VkDeviceMemory pmem = VK_NULL_HANDLE;
                         if (common_bits != 0) {
-                            VkMemoryAllocateInfo pmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, alloc_sz,
+                            VkExportMemoryAllocateInfo pemai{
+                                VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, nullptr,
+                                VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+                            };
+                            VkMemoryAllocateFlagsInfo pafi{
+                                VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+                                want_dep_exp ? (void*)&pemai : nullptr,
+                                VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0
+                            };
+                            void* pmai_next = dev->has_bda ? (void*)&pafi : (want_dep_exp ? (void*)&pemai : nullptr);
+                            VkMemoryAllocateInfo pmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, pmai_next, alloc_sz,
                                 sm_find_mem_type(dev->pd, common_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
                             if (dev->fn.AllocateMemory(dev->real_dev, &pmai, nullptr, &pmem) == VK_SUCCESS) {
                                 if (dev->fn.BindImageMemory(dev->real_dev, limg, pmem, 0) == VK_SUCCESS &&
@@ -1813,6 +1920,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImage(VkDevice d, const VkImageCr
                                     ri = limg;
                                     alias_buf = lbuf;
                                     alias_priv_mem = pmem;
+                                    alias_priv_sz = alloc_sz;
+                                    alias_exported_fd = want_dep_exp;
                                     linear_aliased = true;
                                     row_pitch_bytes = sl.rowPitch;
                                     row_stride_px = (uint32_t)(sl.rowPitch / bpp);
@@ -1860,7 +1969,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImage(VkDevice d, const VkImageCr
         si->row_stride_px = row_stride_px;
         si->attach_buf = alias_buf;
         si->attach_mem = VK_NULL_HANDLE;
+        if (dev->has_bda && dev->fn.GetBufferDeviceAddress && alias_buf) {
+            VkBufferDeviceAddressInfo bdai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, alias_buf};
+            si->attach_bda = dev->fn.GetBufferDeviceAddress(dev->real_dev, &bdai);
+        }
         si->real_img_mem = alias_priv_mem;
+        if (alias_exported_fd && dev->hopper.cluster_ext_ready) {
+            sm_hopper_cluster_export_and_import_mem(dev, alias_priv_mem, alias_priv_sz,
+                                                    &si->attach_cu_ptr, &si->attach_cu_ext);
+        }
         si->attach_dirty = true;
         si->attach_mip = 0;
         si->attach_layer = 0;
@@ -1897,6 +2014,14 @@ static VKAPI_ATTR void VKAPI_CALL sm_DestroyImage(VkDevice d, VkImage i, const V
         }
     }
     if (si->attach_buf || si->hiz_buf || si->stencil_buf) sm_invalidate_ds_caches(dev);
+    if (si->attach_cu_ext || si->attach_cu_ptr) {
+        sm_hopper_cluster_free_imported_mem(dev, si->attach_cu_ext, si->attach_cu_ptr);
+        si->attach_cu_ext = nullptr; si->attach_cu_ptr = 0;
+    }
+    if (si->hiz_cu_ext || si->hiz_cu_ptr) {
+        sm_hopper_cluster_free_imported_mem(dev, si->hiz_cu_ext, si->hiz_cu_ptr);
+        si->hiz_cu_ext = nullptr; si->hiz_cu_ptr = 0;
+    }
     if (si->attach_buf)       { dev->fn.DestroyBuffer(dev->real_dev, si->attach_buf, nullptr);  if (si->attach_mem) dev->fn.FreeMemory(dev->real_dev, si->attach_mem, nullptr); }
     if (si->hiz_buf)          { dev->fn.DestroyBuffer(dev->real_dev, si->hiz_buf, nullptr);     dev->fn.FreeMemory(dev->real_dev, si->hiz_mem, nullptr); }
     if (si->stencil_buf)      { dev->fn.DestroyBuffer(dev->real_dev, si->stencil_buf, nullptr); dev->fn.FreeMemory(dev->real_dev, si->stencil_mem, nullptr); }
@@ -3382,10 +3507,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_AllocateCommandBuffers(VkDevice d, cons
         set_loader_magic_value(scb);
         scb->dev = dev;
         scb->real_cb = rcbs[i];
+        scb->owner_real_pool = ai->commandPool;
         scb->is_secondary = is_sec;
         outs[i] = reinterpret_cast<VkCommandBuffer>(scb);
     }
     return VK_SUCCESS;
+}
+static void sm_release_cb_cluster_extras(SmCommandBuffer* scb) {
+    if (!scb->extra_real_cbs.empty() && scb->owner_real_pool != VK_NULL_HANDLE) {
+        scb->dev->fn.FreeCommandBuffers(scb->dev->real_dev, scb->owner_real_pool,
+                                        (uint32_t)scb->extra_real_cbs.size(), scb->extra_real_cbs.data());
+        scb->extra_real_cbs.clear();
+    }
+    scb->cluster_segs.clear();
 }
 static VKAPI_ATTR void VKAPI_CALL sm_FreeCommandBuffers(VkDevice d, VkCommandPool p, uint32_t n, const VkCommandBuffer* cbs) {
     auto* dev = reinterpret_cast<SmDevice*>(d);
@@ -3393,6 +3527,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_FreeCommandBuffers(VkDevice d, VkCommandPoo
     rcbs.reserve(n);
     for (uint32_t i = 0; i < n; ++i) {
         auto* scb = reinterpret_cast<SmCommandBuffer*>(cbs[i]);
+        sm_release_cb_cluster_extras(scb);
         if (scb->real_cb != VK_NULL_HANDLE) rcbs.push_back(scb->real_cb);
         delete scb;
     }
@@ -3400,6 +3535,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_FreeCommandBuffers(VkDevice d, VkCommandPoo
 }
 static VKAPI_ATTR VkResult VKAPI_CALL sm_BeginCommandBuffer(VkCommandBuffer cb, const VkCommandBufferBeginInfo* bi) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    sm_release_cb_cluster_extras(scb);
     scb->sec_cmds.clear();
     scb->in_render_pass = false;
     scb->in_dyn_rendering = false;
@@ -3520,6 +3656,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_EndCommandBuffer(VkCommandBuffer cb) {
 }
 static VKAPI_ATTR VkResult VKAPI_CALL sm_ResetCommandBuffer(VkCommandBuffer cb, VkCommandBufferResetFlags f) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    sm_release_cb_cluster_extras(scb);
     scb->sec_cmds.clear();
     if (scb->is_recording) {
         scb->is_recording = false;
@@ -4705,6 +4842,13 @@ static void sm_begin_pass_clear_mrt(SmCommandBuffer* scb, SmImage* col_imgs[SM_M
             dev->fn.CmdFillBuffer(scb->real_cb, dep_img->stencil_buf, 0, (VkDeviceSize)W * H * 4ULL, clear_stencil & 0xFFu);
         }
         sm_cb_mark_xfer(scb);
+        emit_compute_barrier(scb);
+        return;
+    }
+
+    // Hopper TMA Async Bulk Clear Fast-Path (zero descriptor sets, 4TB/s HBM3 TMA bulk stores!)
+    if (sm_hopper_try_clear(scb, col_imgs, dep_img, W, H, clear_mask, clear_words, clear_depth, clear_stencil, is_partial, clear_rect)) {
+        sm_cb_mark_comp(scb);
         emit_compute_barrier(scb);
         return;
     }
@@ -6535,43 +6679,146 @@ static void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
     if (is_single_small || pass0_synced || pure_comp_reset) emit_pure_compute_barrier(scb);
     else { sm_cb_mark_comp(scb); emit_compute_barrier(scb); }
 
-    // --- PASS 2: 1 SINGLE Persistent Work-Stealing Mega-Bin Dispatch for ALL K Draws! ---
-    {
-    SmXrayGpuScope _xg_bn(sub_cb, 7, "  -> M.Bin(K=%u)", K);
-    dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE,
-                            use_mega_idx_reuse ? dev->rast.bin_bda_pipe : dev->rast.bin_pipe);
-    dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.bin_pl, 0, 1, &B.bin_ds, 0, nullptr);
+    // --- PASS 2 + PASS 3: Hopper Native sm_90a Mega-Uber / 4-SM Cluster DSMEM / Vulkan Mega-Bin ---
+    bool has_fs = (B.fs_owner_pipe && B.fs_owner_pipe->fs_comp_pipe != VK_NULL_HANDLE);
+    uint32_t fine_dop = (B.fine_rflags >> 4u) & 7u;
+    bool can_fuse_dep = (!has_fs && !is_single_small && B.eff_dwrite && B.dep_img != nullptr &&
+                         (B.fine_rflags & 8u) != 0u && (fine_dop == 1u || fine_dop == 3u || fine_dop == 4u || fine_dop == 6u));
+    uint32_t fuse_bits = can_fuse_dep ? (2048u | (B.can_use_hiz ? 4096u : 0u)) : 0u;
+    uint64_t dep_bda = B.dep_img ? B.dep_img->attach_bda : dev->rast.dummy_buf_bda;
+    uint64_t hiz_bda = (B.dep_img && B.dep_img->hiz_bda) ? B.dep_img->hiz_bda : dev->rast.dummy_buf_bda;
+    bool hopper_uber_mega_done = false;
+    bool hopper_cluster_done   = false;
+
     if (use_mega_pipe) {
         const auto& d0 = B.draws[0];
         bool uni_state = true;
-        for (uint32_t i = 1u; i < K; ++i) {
+        bool uber_draws_ok = (!B.is_blend_peel && !B.fs_has_discard && !is_single_small && !batch_early_stn && !direct_depth_only);
+        for (uint32_t i = 0u; i < K; ++i) {
             const auto& di = B.draws[i];
-            if (di.bin_rflags != d0.bin_rflags || di.bin_rflags2 != d0.bin_rflags2 ||
-                di.sc_x0 != d0.sc_x0 || di.sc_y0 != d0.sc_y0 || di.sc_x1 != d0.sc_x1 || di.sc_y1 != d0.sc_y1 ||
-                di.vp.x != d0.vp.x || di.vp.y != d0.vp.y || di.vp.width != d0.vp.width || di.vp.height != d0.vp.height ||
-                di.vp.minDepth != d0.vp.minDepth || di.vp.maxDepth != d0.vp.maxDepth ||
-                di.dbias_const != d0.dbias_const || di.dbias_slope != d0.dbias_slope || di.dbias_clamp != d0.dbias_clamp ||
-                di.min_db != d0.min_db || di.max_db != d0.max_db) { uni_state = false; break; }
+            if (i > 0u && uni_state) {
+                if (di.bin_rflags != d0.bin_rflags || di.bin_rflags2 != d0.bin_rflags2 ||
+                    di.sc_x0 != d0.sc_x0 || di.sc_y0 != d0.sc_y0 || di.sc_x1 != d0.sc_x1 || di.sc_y1 != d0.sc_y1 ||
+                    di.vp.x != d0.vp.x || di.vp.y != d0.vp.y || di.vp.width != d0.vp.width || di.vp.height != d0.vp.height ||
+                    di.vp.minDepth != d0.vp.minDepth || di.vp.maxDepth != d0.vp.maxDepth ||
+                    di.dbias_const != d0.dbias_const || di.dbias_slope != d0.dbias_slope || di.dbias_clamp != d0.dbias_clamp ||
+                    di.min_db != d0.min_db || di.max_db != d0.max_db) { uni_state = false; }
+            }
+            if (uber_draws_ok) {
+                uint32_t topo = (di.bin_rflags >> 8u) & 7u;
+                if (topo > 2u || (di.bin_rflags & (65536u | 131072u)) != 0u ||
+                    ((di.bin_rflags2 >> 5u) & 0xFu) != 0u || ((di.bin_rflags2 >> 19u) & 7u) != 0u ||
+                    (di.bin_rflags2 & 131072u) != 0u) {
+                    uber_draws_ok = false;
+                }
+            }
         }
         uint32_t b_fl  = uni_state ? d0.bin_rflags : B.fine_rflags;
         uint32_t b_fl2 = (uni_state ? (d0.bin_rflags2 | 65536u) : 0u) | 32768u |
                          ((B.fs_has_discard || B.is_blend_peel || batch_early_stn) ? 4u : 0u) |
                          (use_mega_idx_reuse ? 4194304u : 0u) |
                          (direct_depth_only ? 16777216u : 0u);
-        SmBinPC bpc = { 0u, B.vert_stride_vec4, B.W, B.H, B.tx, B.ty, SM_MAX_TRIS_PER_TILE, b_fl,
-                        d0.vp.x, d0.vp.y, d0.vp.width, d0.vp.height, d0.vp.minDepth, d0.vp.maxDepth,
-                        d0.sc_x0, d0.sc_y0, d0.sc_x1, d0.sc_y1,
-                        1u, 1u, B.extra_v_base, B.extra_t_base,
-                        d0.dbias_const, d0.dbias_slope, d0.dbias_clamp, d0.line_width,
-                        meta_base, K, b_fl2, d0.min_db, d0.max_db, cap_tiles };
-        dev->fn.CmdPushConstants(scb->real_cb, dev->rast.bin_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bpc), &bpc);
-        if (B.is_indirect) {
-            dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf, (VkDeviceSize)SM_DC_MEGA_BIN_IND * 4u);
-        } else {
+
+        // Path A (Opt-in SMRAST_HOPPER_CLUSTER=1): Real VK_KHR_external_memory_fd + VK_KHR_external_semaphore_fd
+        //   4-SM Thread Block Cluster + TMA + Cross-SM DSMEM Super-Tile Rasterizer (ZERO tile_bins HBM3 traffic!)
+        static const uint32_t kClusterMaxTris = []() -> uint32_t {
+            const char* s = getenv("SMRAST_HOPPER_CLUSTER_MAX_TRIS");
+            if (s && s[0]) { int v = atoi(s); if (v > 0) return (uint32_t)v; }
+            return 16384u;
+        }();
+        bool want_cluster = (dev->hopper.cluster_ext_ready && dev->hopper.use_cluster_dsmem &&
+                             uber_draws_ok && !scb->is_secondary && scb->owner_real_pool != VK_NULL_HANDLE &&
+                             !B.is_indirect && B.accum_tris > 0u && B.accum_tris <= kClusterMaxTris &&
+                             dev->rast.tri_setup_cu_ptr != 0 && dev->rast.vis_cu_ptr != 0 &&
+                             B.dep_img != nullptr && B.dep_img->attach_cu_ptr != 0 &&
+                             (!can_fuse_dep || !B.can_use_hiz || B.dep_img->hiz_cu_ptr != 0));
+        if (want_cluster) {
+            // Run TriSetup-only (flags2 |= 33554432u: ZERO tile_counts atomics, ZERO tile_bins HBM3 writes!)
+            SmBinPC bpc = { 0u, B.vert_stride_vec4, B.W, B.H, B.tx, B.ty, SM_MAX_TRIS_PER_TILE, b_fl,
+                            d0.vp.x, d0.vp.y, d0.vp.width, d0.vp.height, d0.vp.minDepth, d0.vp.maxDepth,
+                            d0.sc_x0, d0.sc_y0, d0.sc_x1, d0.sc_y1,
+                            1u, 1u, B.extra_v_base, B.extra_t_base,
+                            d0.dbias_const, d0.dbias_slope, d0.dbias_clamp, d0.line_width,
+                            meta_base, K, b_fl2 | 33554432u, d0.min_db, d0.max_db, cap_tiles };
+            dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                    use_mega_idx_reuse ? dev->rast.bin_bda_pipe : dev->rast.bin_pipe);
+            dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.bin_pl, 0, 1, &B.bin_ds, 0, nullptr);
+            dev->fn.CmdPushConstants(scb->real_cb, dev->rast.bin_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bpc), &bpc);
             uint32_t bin_wgs = std::min<uint32_t>(max_pers_wgs * 2u, std::max<uint32_t>(1u, (B.accum_tris + 63u) / 64u));
             dev->fn.CmdDispatch(scb->real_cb, bin_wgs, 1, 1);
+
+            // Split CB cleanly: pre_cb -> external semaphore -> 4-SM Cluster DSMEM -> external semaphore -> next_cb!
+            VkCommandBuffer next_cb = VK_NULL_HANDLE;
+            VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr,
+                                             scb->owner_real_pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+            if (dev->fn.AllocateCommandBuffers(dev->real_dev, &cbai, &next_cb) == VK_SUCCESS) {
+                VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                              VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+                if (dev->fn.EndCommandBuffer(scb->real_cb) == VK_SUCCESS &&
+                    dev->fn.BeginCommandBuffer(next_cb, &cbbi) == VK_SUCCESS) {
+                    SmClusterSegment seg{};
+                    seg.pre_cb = scb->real_cb;
+                    seg.cu_tris_ptr = dev->rast.tri_setup_cu_ptr;
+                    seg.cu_vis_ptr  = dev->rast.vis_cu_ptr;
+                    seg.cu_depth_ptr = B.dep_img->attach_cu_ptr;
+                    seg.cu_hiz_ptr   = B.dep_img->hiz_cu_ptr;
+                    seg.total_tris   = B.accum_tris;
+                    seg.W = B.W; seg.H = B.H; seg.tx = B.tx; seg.ty = B.ty;
+                    seg.fine_flags  = B.fine_rflags;
+                    seg.fine_flags2 = B.fine_rflags2 | fuse_bits;
+                    seg.min_db = B.min_db; seg.max_db = B.max_db;
+                    scb->cluster_segs.push_back(seg);
+                    scb->extra_real_cbs.push_back(scb->real_cb);
+                    scb->real_cb = next_cb;
+                    hopper_cluster_done = true;
+                } else {
+                    dev->fn.FreeCommandBuffers(dev->real_dev, scb->owner_real_pool, 1, &next_cb);
+                }
+            }
+        }
+
+        // Path B (Default on Hopper H20/H100/H200): Single-Launch Co-Resident Persistent Mega-Bin +
+        //   Sense-Reversing GPU Grid Barrier + Fine (+ Fused DepthOnly+HiZ) Uber-Kernel!
+        //   Eliminates the Mega-Bin -> Fine Vulkan pipeline barrier & launch gap completely!
+        if (!hopper_cluster_done && uber_draws_ok) {
+            uint32_t u_fine_f2 = B.fine_rflags2 | fuse_bits;
+            hopper_uber_mega_done = sm_hopper_try_uber_mega_bin_fine(
+                scb, dev->rast.clip_vert_bda, dev->rast.tri_setup_bda, dev->rast.tile_count_bda,
+                dev->rast.tile_bins_bda, dev->rast.vis_bda, dep_bda, dev->rast.active_tiles_bda,
+                hiz_bda, dev->rast.ind_disp_bda, dev->rast.mega_meta_bda,
+                use_mega_idx_reuse ? dev->rast.mega_idx_bda : 0ULL,
+                meta_base, K, B.vert_stride_vec4, B.W, B.H, B.tx, B.ty, SM_MAX_TRIS_PER_TILE,
+                b_fl, b_fl2, B.fine_rflags, u_fine_f2,
+                d0.vp.x, d0.vp.y, d0.vp.width, d0.vp.height, d0.vp.minDepth, d0.vp.maxDepth,
+                d0.sc_x0, d0.sc_y0, d0.sc_x1, d0.sc_y1,
+                d0.dbias_const, d0.dbias_slope, d0.dbias_clamp, d0.min_db, d0.max_db,
+                B.extra_v_base, B.extra_t_base, cap_tiles);
+        }
+
+        if (!hopper_cluster_done && !hopper_uber_mega_done) {
+            SmXrayGpuScope _xg_bn(sub_cb, 7, "  -> M.Bin(K=%u)", K);
+            dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                    use_mega_idx_reuse ? dev->rast.bin_bda_pipe : dev->rast.bin_pipe);
+            dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.bin_pl, 0, 1, &B.bin_ds, 0, nullptr);
+            SmBinPC bpc = { 0u, B.vert_stride_vec4, B.W, B.H, B.tx, B.ty, SM_MAX_TRIS_PER_TILE, b_fl,
+                            d0.vp.x, d0.vp.y, d0.vp.width, d0.vp.height, d0.vp.minDepth, d0.vp.maxDepth,
+                            d0.sc_x0, d0.sc_y0, d0.sc_x1, d0.sc_y1,
+                            1u, 1u, B.extra_v_base, B.extra_t_base,
+                            d0.dbias_const, d0.dbias_slope, d0.dbias_clamp, d0.line_width,
+                            meta_base, K, b_fl2, d0.min_db, d0.max_db, cap_tiles };
+            dev->fn.CmdPushConstants(scb->real_cb, dev->rast.bin_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bpc), &bpc);
+            if (B.is_indirect) {
+                dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf, (VkDeviceSize)SM_DC_MEGA_BIN_IND * 4u);
+            } else {
+                uint32_t bin_wgs = std::min<uint32_t>(max_pers_wgs * 2u, std::max<uint32_t>(1u, (B.accum_tris + 63u) / 64u));
+                dev->fn.CmdDispatch(scb->real_cb, bin_wgs, 1, 1);
+            }
         }
     } else {
+        SmXrayGpuScope _xg_bn(sub_cb, 7, "  -> M.Bin(K=%u)", K);
+        dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                use_mega_idx_reuse ? dev->rast.bin_bda_pipe : dev->rast.bin_pipe);
+        dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.bin_pl, 0, 1, &B.bin_ds, 0, nullptr);
         for (uint32_t i = 0; i < K; ++i) {
             const auto& d = B.draws[i];
             uint32_t dflags = d.bin_rflags | ((i & 0xFFu) << 20u) | (is_single_small ? 65536u : 0u);
@@ -6589,7 +6836,6 @@ static void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
             else               dev->fn.CmdDispatch(scb->real_cb, is_single_small ? 1u : ((d.total_tris + 63u) / 64u), 1, 1);
         }
     }
-    } // end M.Bin scope
     if (direct_depth_only) {
         if (B.dep_img) B.dep_img->hiz_valid = false;
         emit_draw_end_barrier(scb);
@@ -6599,7 +6845,9 @@ static void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
         B.accum_tris = 0;
         return;
     }
-    emit_bin_to_indirect_barrier(scb);
+    if (!hopper_cluster_done && !hopper_uber_mega_done) {
+        emit_bin_to_indirect_barrier(scb);
+    }
 
     const uint32_t tile_wgs = std::min<uint32_t>(max_pers_wgs, std::max<uint32_t>(1u, B.tx * B.ty));
     const VkDeviceSize pers_tile_ind_off = (VkDeviceSize)SM_DC_PERS_TILE_IND * 4u;
@@ -6718,45 +6966,62 @@ static void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
         }
     } else {
         // --- PASS 3: ONE single GPU-Driven Capped Persistent Fine Rasterizer (+ Fused DepthOnly+HiZ when depth-only!) ---
-        bool has_fs = (B.fs_owner_pipe && B.fs_owner_pipe->fs_comp_pipe != VK_NULL_HANDLE);
-        uint32_t fine_dop = (B.fine_rflags >> 4u) & 7u;
-        bool can_fuse_dep = (!has_fs && !is_single_small && B.eff_dwrite && B.dep_img != nullptr &&
-                             (B.fine_rflags & 8u) != 0u && (fine_dop == 1u || fine_dop == 3u || fine_dop == 4u || fine_dop == 6u));
-        uint32_t fuse_bits = can_fuse_dep ? (2048u | (B.can_use_hiz ? 4096u : 0u)) : 0u;
-        uint32_t fine_ws_f2 = pers_fine ? (4u | ((SM_DC_WS_FINE_0 - SM_DC_WS_BASE) << 3u)) : 0u;
-        SmFinePC fpc = { B.W, B.H, B.tx, SM_MAX_TRIS_PER_TILE,
-                         B.fine_rflags | (is_single_small ? 65536u : 0u), B.ty,
-                         0u, 0u, B.min_db, B.max_db, B.fine_rflags2 | fine_ws_f2 | fuse_bits, cap_tiles,
-                         B.stn_front_cfg, B.stn_back_cfg, B.stn_refs, b_stn_fl };
-        dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pipe);
-        dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pl, 0, 1, &B.fine_ds, 0, nullptr);
-        dev->fn.CmdPushConstants(scb->real_cb, dev->rast.fine_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
-        {
+        if (!hopper_uber_mega_done && !hopper_cluster_done) {
+            uint32_t fine_ws_f2 = pers_fine ? (4u | ((SM_DC_WS_FINE_0 - SM_DC_WS_BASE) << 3u)) : 0u;
+            SmFinePC fpc = { B.W, B.H, B.tx, SM_MAX_TRIS_PER_TILE,
+                             B.fine_rflags | (is_single_small ? 65536u : 0u), B.ty,
+                             0u, 0u, B.min_db, B.max_db, B.fine_rflags2 | fine_ws_f2 | fuse_bits, cap_tiles,
+                             B.stn_front_cfg, B.stn_back_cfg, B.stn_refs, b_stn_fl };
             SmXrayGpuScope _xg_fn(sub_cb, 7, "  -> M.Fine(fuse=%d hasFS=%d)", (int)can_fuse_dep, (int)has_fs);
-            dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf, pers_fine ? pers_tile_ind_off : 32u);
+            if (b_stn_fl != 0u ||
+                !sm_hopper_try_fine(scb, dev->rast.tri_setup_bda, dev->rast.tile_count_bda, dev->rast.tile_bins_bda,
+                                    dev->rast.vis_bda, dep_bda, dev->rast.active_tiles_bda, hiz_bda, dev->rast.ind_disp_bda,
+                                    B.W, B.H, B.tx, B.ty, SM_MAX_TRIS_PER_TILE,
+                                    fpc.flags, fpc.flags2, B.min_db, B.max_db, cap_tiles, tile_wgs)) {
+                dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pipe);
+                dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pl, 0, 1, &B.fine_ds, 0, nullptr);
+                dev->fn.CmdPushConstants(scb->real_cb, dev->rast.fine_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
+                dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf, pers_fine ? pers_tile_ind_off : 32u);
+            }
         }
         if (can_fuse_dep) {
             fused_dep_hiz_done = true;
             if (B.can_use_hiz && B.dep_img) B.dep_img->hiz_has_occluders = true;
         } else {
-            if (batch_compact_stn) emit_bin_to_indirect_barrier(scb);
-            else                   emit_pure_compute_barrier(scb);
+            if (hopper_uber_mega_done || batch_compact_stn) emit_bin_to_indirect_barrier(scb);
+            else if (!hopper_cluster_done)                  emit_pure_compute_barrier(scb);
             // --- PASS 4: ONE single Bindless Quad-FS OR Capped Persistent Depth-Only Dispatch for ALL K draws! ---
             if (has_fs) {
-                bool use_pfs = pers_fs && !batch_compact_stn;
-                bind_batch_fs(B.fs_slot, use_pfs);
-                if (use_pfs) dev->fn.CmdDispatch(scb->real_cb, tile_wgs, 1, 1);
-                else         dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf,
-                                                         batch_compact_stn ? ((VkDeviceSize)SM_DC_PEEL_HDR_BASE * 4u) : 32u);
+                if (hopper_cluster_done) {
+                    // Cluster DSMEM bypassed active_tiles -> run FS directly in coherent 2D tile grid!
+                    auto* fubo = reinterpret_cast<SmFsParamsUBO*>((uint8_t*)dev->rast.fs_ubo_ptr + B.fs_slot * sizeof(SmFsParamsUBO));
+                    fubo->direct_2d = 1u;
+                    fubo->ws_cursor_idx = 0u;
+                    bind_batch_fs(B.fs_slot, false);
+                    dev->fn.CmdDispatch(scb->real_cb, B.tx, B.ty, 1);
+                } else {
+                    bool use_pfs = pers_fs && !batch_compact_stn;
+                    bind_batch_fs(B.fs_slot, use_pfs);
+                    if (use_pfs) dev->fn.CmdDispatch(scb->real_cb, tile_wgs, 1, 1);
+                    else         dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf,
+                                                             batch_compact_stn ? ((VkDeviceSize)SM_DC_PEEL_HDR_BASE * 4u) : 32u);
+                }
                 emit_pure_compute_barrier(scb);
             } else {
                 struct { uint32_t w, h, dwrite, tx, ty, ws_cursor; } dpc = {
-                    B.W, B.H, (B.eff_dwrite && B.dep_img != nullptr) ? 1u : 0u, B.tx, B.ty, pers_dh ? SM_DC_WS_FS_0 : 0u
+                    B.W, B.H, (B.eff_dwrite && B.dep_img != nullptr) ? 1u : 0u,
+                    B.tx | (hopper_cluster_done ? 0x80000000u : 0u), B.ty,
+                    (pers_dh && !hopper_cluster_done) ? SM_DC_WS_FS_0 : 0u
                 };
-                dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.depth_only_pipe);
-                dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.depth_only_pl, 0, 1, &B.dep_ds, 0, nullptr);
-                dev->fn.CmdPushConstants(scb->real_cb, dev->rast.depth_only_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dpc), &dpc);
-                dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf, pers_dh ? pers_tile_ind_off : 32u);
+                if (!sm_hopper_try_depth_only(scb, dev->rast.tri_setup_bda, dev->rast.vis_bda, dep_bda,
+                                              dev->rast.active_tiles_bda, dev->rast.ind_disp_bda,
+                                              dpc.w, dpc.h, dpc.dwrite, B.tx, dpc.ty, hopper_cluster_done, dpc.ws_cursor, tile_wgs)) {
+                    dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.depth_only_pipe);
+                    dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.depth_only_pl, 0, 1, &B.dep_ds, 0, nullptr);
+                    dev->fn.CmdPushConstants(scb->real_cb, dev->rast.depth_only_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dpc), &dpc);
+                    if (hopper_cluster_done) dev->fn.CmdDispatch(scb->real_cb, B.tx, B.ty, 1);
+                    else                     dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf, pers_dh ? pers_tile_ind_off : 32u);
+                }
                 emit_pure_compute_barrier(scb);
             }
         }
@@ -6767,10 +7032,16 @@ static void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
         struct { uint32_t w, h, tx, d2d, ty, ws_cursor; } hpc = {
             B.W, B.H, B.tx, 0u, B.ty, pers_dh ? SM_DC_WS_HIZ : 0u
         };
-        dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.hiz_update_pipe);
-        dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.hiz_update_pl, 0, 1, &B.hiz_ds, 0, nullptr);
-        dev->fn.CmdPushConstants(scb->real_cb, dev->rast.hiz_update_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(hpc), &hpc);
-        dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf, pers_dh ? pers_tile_ind_off : 32u);
+        uint64_t dep_bda = B.dep_img ? B.dep_img->attach_bda : dev->rast.dummy_buf_bda;
+        uint64_t hiz_bda = (B.dep_img && B.dep_img->hiz_bda) ? B.dep_img->hiz_bda : dev->rast.dummy_buf_bda;
+        if (!sm_hopper_try_hiz_update(scb, dev->rast.active_tiles_bda, dep_bda, hiz_bda,
+                                      dev->rast.ind_disp_bda, dev->rast.vis_bda,
+                                      hpc.w, hpc.h, hpc.tx, hpc.ty, hpc.d2d, hpc.ws_cursor, tile_wgs)) {
+            dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.hiz_update_pipe);
+            dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.hiz_update_pl, 0, 1, &B.hiz_ds, 0, nullptr);
+            dev->fn.CmdPushConstants(scb->real_cb, dev->rast.hiz_update_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(hpc), &hpc);
+            dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf, pers_dh ? pers_tile_ind_off : 32u);
+        }
         if (B.dep_img) B.dep_img->hiz_has_occluders = true;
     }
     emit_draw_end_barrier(scb);
@@ -7223,54 +7494,90 @@ static void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmD
     } // end N.VS scope
     emit_pure_compute_barrier(scb);
 
-    // PASS 2: ONE Persistent Mega-Bin for ALL K draws across ALL M materials!
-    {
-    SmXrayGpuScope _xg_bn(sub_cb, 7, "  -> N.Bin(K=%u)", K);
+    // PASS 2 + PASS 3: Hopper Native sm_90a Mega-Uber (Mega-Bin + GridBarrier + Fine + 64-Mat Nanite Classifier) or Bin -> Fine
     const auto& d0 = *dptrs[0];
     bool uni_state = true;
-    for (uint32_t i = 1u; i < K; ++i) {
+    bool nanite_uber_ok = (!is_discard && !is_blend_peel);
+    for (uint32_t i = 0u; i < K; ++i) {
         const auto& di = *dptrs[i];
-        if (di.bin_rflags != d0.bin_rflags || di.bin_rflags2 != d0.bin_rflags2 ||
-            di.sc_x0 != d0.sc_x0 || di.sc_y0 != d0.sc_y0 || di.sc_x1 != d0.sc_x1 || di.sc_y1 != d0.sc_y1 ||
-            di.vp.x != d0.vp.x || di.vp.y != d0.vp.y || di.vp.width != d0.vp.width || di.vp.height != d0.vp.height ||
-            di.vp.minDepth != d0.vp.minDepth || di.vp.maxDepth != d0.vp.maxDepth ||
-            di.dbias_const != d0.dbias_const || di.dbias_slope != d0.dbias_slope || di.dbias_clamp != d0.dbias_clamp ||
-            di.min_db != d0.min_db || di.max_db != d0.max_db) { uni_state = false; break; }
+        if (i > 0u && uni_state) {
+            if (di.bin_rflags != d0.bin_rflags || di.bin_rflags2 != d0.bin_rflags2 ||
+                di.sc_x0 != d0.sc_x0 || di.sc_y0 != d0.sc_y0 || di.sc_x1 != d0.sc_x1 || di.sc_y1 != d0.sc_y1 ||
+                di.vp.x != d0.vp.x || di.vp.y != d0.vp.y || di.vp.width != d0.vp.width || di.vp.height != d0.vp.height ||
+                di.vp.minDepth != d0.vp.minDepth || di.vp.maxDepth != d0.vp.maxDepth ||
+                di.dbias_const != d0.dbias_const || di.dbias_slope != d0.dbias_slope || di.dbias_clamp != d0.dbias_clamp ||
+                di.min_db != d0.min_db || di.max_db != d0.max_db) { uni_state = false; }
+        }
+        if (nanite_uber_ok) {
+            uint32_t topo = (di.bin_rflags >> 8u) & 7u;
+            if (topo > 2u || (di.bin_rflags & (65536u | 131072u)) != 0u ||
+                ((di.bin_rflags2 >> 5u) & 0xFu) != 0u || ((di.bin_rflags2 >> 19u) & 7u) != 0u ||
+                (di.bin_rflags2 & 131072u) != 0u) {
+                nanite_uber_ok = false;
+            }
+        }
     }
     uint32_t b_fl  = uni_state ? d0.bin_rflags : B0.fine_rflags;
     uint32_t b_fl2 = (uni_state ? (d0.bin_rflags2 | 65536u) : 0u) | 32768u |
                      ((is_discard || is_blend_peel) ? 4u : 0u) |
                      (use_mega_idx_reuse ? 4194304u : 0u);
-    SmBinPC bpc = { 0u, common_stride, B0.W, B0.H, B0.tx, B0.ty, SM_MAX_TRIS_PER_TILE, b_fl,
-                    d0.vp.x, d0.vp.y, d0.vp.width, d0.vp.height, d0.vp.minDepth, d0.vp.maxDepth,
-                    d0.sc_x0, d0.sc_y0, d0.sc_x1, d0.sc_y1,
-                    1u, 1u, B0.extra_v_base, B0.extra_t_base,
-                    d0.dbias_const, d0.dbias_slope, d0.dbias_clamp, d0.line_width,
-                    meta_base, K, b_fl2, d0.min_db, d0.max_db, cap_tiles };
-    dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE,
-                            use_mega_idx_reuse ? dev->rast.bin_bda_pipe : dev->rast.bin_pipe);
-    dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.bin_pl, 0, 1, &B0.bin_ds, 0, nullptr);
-    dev->fn.CmdPushConstants(scb->real_cb, dev->rast.bin_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bpc), &bpc);
-    if (any_ind) dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf, (VkDeviceSize)SM_DC_MEGA_BIN_IND * 4u);
-    else         dev->fn.CmdDispatch(scb->real_cb, std::min<uint32_t>(max_pers_wgs * 2u, std::max<uint32_t>(1u, (total_t + 63u) / 64u)), 1, 1);
-    } // end N.Bin scope
-    emit_bin_to_indirect_barrier(scb);
-
-    // PASS 3: ONE Persistent Fine (+ Top-K Register Peeling if discard;/BlendPeel) + Inline 64-Bit Nanite Per-Material Tile Classifier!
+    uint64_t n_dep_bda = B0.dep_img ? B0.dep_img->attach_bda : dev->rast.dummy_buf_bda;
+    uint64_t n_hiz_bda = (B0.dep_img && B0.dep_img->hiz_bda) ? B0.dep_img->hiz_bda : dev->rast.dummy_buf_bda;
+    bool nanite_uber_done = false;
+    if (nanite_uber_ok) {
+        uint32_t u_fine_f2 = B0.fine_rflags2 | 65536u;
+        SmXrayGpuScope _xg_ub(sub_cb, 7, "  -> N.Uber(K=%u)", K);
+        nanite_uber_done = sm_hopper_try_uber_mega_bin_fine(
+            scb, dev->rast.clip_vert_bda, dev->rast.tri_setup_bda, dev->rast.tile_count_bda,
+            dev->rast.tile_bins_bda, dev->rast.vis_bda, n_dep_bda, dev->rast.active_tiles_bda,
+            n_hiz_bda, dev->rast.ind_disp_bda, dev->rast.mega_meta_bda,
+            use_mega_idx_reuse ? dev->rast.mega_idx_bda : 0ULL,
+            meta_base, K, common_stride, B0.W, B0.H, B0.tx, B0.ty, SM_MAX_TRIS_PER_TILE,
+            b_fl, b_fl2, B0.fine_rflags, u_fine_f2,
+            d0.vp.x, d0.vp.y, d0.vp.width, d0.vp.height, d0.vp.minDepth, d0.vp.maxDepth,
+            d0.sc_x0, d0.sc_y0, d0.sc_x1, d0.sc_y1,
+            d0.dbias_const, d0.dbias_slope, d0.dbias_clamp, d0.min_db, d0.max_db,
+            B0.extra_v_base, B0.extra_t_base, cap_tiles);
+    }
     const VkDeviceSize pers_tile_ind_off = (VkDeviceSize)SM_DC_PERS_TILE_IND * 4u;
-    uint32_t fine_ws_f2 = pers_fine ? (4u | ((SM_DC_WS_FINE_0 - SM_DC_WS_BASE) << 3u)) : 0u;
-    uint32_t fine_pm    = is_blend_peel ? 5u : (is_discard ? 4u : 0u);
-    uint32_t fine_f2    = B0.fine_rflags2 | fine_ws_f2 | 65536u |
-                          (per_layer_nanite ? 131072u : 0u) |
-                          (is_blend_peel ? 2u : 0u) | ((is_discard || is_blend_peel) ? ((kDP & 7u) << 13u) : 0u);
-    SmFinePC fpc = { B0.W, B0.H, B0.tx, SM_MAX_TRIS_PER_TILE, B0.fine_rflags, B0.ty,
-                     fine_pm, 0u, B0.min_db, B0.max_db, fine_f2, cap_tiles };
-    dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pipe);
-    dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pl, 0, 1, &B0.fine_ds, 0, nullptr);
-    dev->fn.CmdPushConstants(scb->real_cb, dev->rast.fine_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
-    {
+    if (!nanite_uber_done) {
+        {
+            SmXrayGpuScope _xg_bn(sub_cb, 7, "  -> N.Bin(K=%u)", K);
+            SmBinPC bpc = { 0u, common_stride, B0.W, B0.H, B0.tx, B0.ty, SM_MAX_TRIS_PER_TILE, b_fl,
+                            d0.vp.x, d0.vp.y, d0.vp.width, d0.vp.height, d0.vp.minDepth, d0.vp.maxDepth,
+                            d0.sc_x0, d0.sc_y0, d0.sc_x1, d0.sc_y1,
+                            1u, 1u, B0.extra_v_base, B0.extra_t_base,
+                            d0.dbias_const, d0.dbias_slope, d0.dbias_clamp, d0.line_width,
+                            meta_base, K, b_fl2, d0.min_db, d0.max_db, cap_tiles };
+            dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                    use_mega_idx_reuse ? dev->rast.bin_bda_pipe : dev->rast.bin_pipe);
+            dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.bin_pl, 0, 1, &B0.bin_ds, 0, nullptr);
+            dev->fn.CmdPushConstants(scb->real_cb, dev->rast.bin_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bpc), &bpc);
+            if (any_ind) dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf, (VkDeviceSize)SM_DC_MEGA_BIN_IND * 4u);
+            else         dev->fn.CmdDispatch(scb->real_cb, std::min<uint32_t>(max_pers_wgs * 2u, std::max<uint32_t>(1u, (total_t + 63u) / 64u)), 1, 1);
+        }
+        emit_bin_to_indirect_barrier(scb);
+
+        // PASS 3: ONE Persistent Fine (+ Top-K Register Peeling if discard;/BlendPeel) + Inline 64-Bit Nanite Per-Material Tile Classifier!
+        uint32_t fine_ws_f2 = pers_fine ? (4u | ((SM_DC_WS_FINE_0 - SM_DC_WS_BASE) << 3u)) : 0u;
+        uint32_t fine_pm    = is_blend_peel ? 5u : (is_discard ? 4u : 0u);
+        uint32_t fine_f2    = B0.fine_rflags2 | fine_ws_f2 | 65536u |
+                              (per_layer_nanite ? 131072u : 0u) |
+                              (is_blend_peel ? 2u : 0u) | ((is_discard || is_blend_peel) ? ((kDP & 7u) << 13u) : 0u);
+        SmFinePC fpc = { B0.W, B0.H, B0.tx, SM_MAX_TRIS_PER_TILE, B0.fine_rflags, B0.ty,
+                         fine_pm, 0u, B0.min_db, B0.max_db, fine_f2, cap_tiles };
+        uint32_t n_fine_wgs = std::min<uint32_t>(max_pers_wgs, std::max<uint32_t>(1u, num_tiles));
         SmXrayGpuScope _xg_fn(sub_cb, 7, "  -> N.Fine(pm=%u kDP=%u pl=%d)", fine_pm, kDP, (int)per_layer_nanite);
-        dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf, pers_fine ? pers_tile_ind_off : 32u);
+        if (fine_pm != 0u ||
+            !sm_hopper_try_fine(scb, dev->rast.tri_setup_bda, dev->rast.tile_count_bda, dev->rast.tile_bins_bda,
+                                dev->rast.vis_bda, n_dep_bda, dev->rast.active_tiles_bda, n_hiz_bda, dev->rast.ind_disp_bda,
+                                B0.W, B0.H, B0.tx, B0.ty, SM_MAX_TRIS_PER_TILE,
+                                fpc.flags, fpc.flags2, B0.min_db, B0.max_db, cap_tiles, n_fine_wgs)) {
+            dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pipe);
+            dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pl, 0, 1, &B0.fine_ds, 0, nullptr);
+            dev->fn.CmdPushConstants(scb->real_cb, dev->rast.fine_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
+            dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf, pers_fine ? pers_tile_ind_off : 32u);
+        }
     }
     emit_bin_to_indirect_barrier(scb);
 
@@ -7319,12 +7626,17 @@ static void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmD
     struct { uint32_t w, h, tx, d2d, ty, ws_cursor; } hpc = {
         B0.W, B0.H, B0.tx, 2u | (do_hiz ? 0u : 4u) | ((kDP & 7u) << 3u), B0.ty, pers_dh ? SM_DC_WS_HIZ : 0u
     };
-    dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.hiz_update_pipe);
-    dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.hiz_update_pl, 0, 1, &B0.hiz_ds, 0, nullptr);
-    dev->fn.CmdPushConstants(scb->real_cb, dev->rast.hiz_update_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(hpc), &hpc);
     {
         SmXrayGpuScope _xg_hz(sub_cb, 7, "  -> N.HiZ(do=%d kDP=%u)", (int)do_hiz, kDP);
-        dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf, pers_dh ? pers_tile_ind_off : 32u);
+        uint32_t n_tile_wgs = std::min<uint32_t>(max_pers_wgs, std::max<uint32_t>(1u, num_tiles));
+        if (!sm_hopper_try_hiz_update(scb, dev->rast.active_tiles_bda, n_dep_bda, n_hiz_bda,
+                                      dev->rast.ind_disp_bda, dev->rast.vis_bda,
+                                      hpc.w, hpc.h, hpc.tx, hpc.ty, hpc.d2d, hpc.ws_cursor, n_tile_wgs)) {
+            dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.hiz_update_pipe);
+            dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.hiz_update_pl, 0, 1, &B0.hiz_ds, 0, nullptr);
+            dev->fn.CmdPushConstants(scb->real_cb, dev->rast.hiz_update_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(hpc), &hpc);
+            dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf, pers_dh ? pers_tile_ind_off : 32u);
+        }
     }
     if (do_hiz && B0.dep_img) B0.dep_img->hiz_has_occluders = true;
 
@@ -9080,8 +9392,39 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
         }
     }
 
+    // --- PASS 2+3 (+4+5 if depth-only): Hopper Single-Launch Co-Resident Persistent Uber-Kernel ---
+    // Collapses Bin -> Barrier -> Fine (-> Barrier -> DepthOnly -> Barrier -> HiZ) into ONE inline PTX launch!
+    bool hopper_uber_done = false;
+    bool hopper_uber_dep_hiz_done = false;
+    static const bool kEnableHopperUber = (getenv("SMRAST_HOPPER_UBER") != nullptr && strcmp(getenv("SMRAST_HOPPER_UBER"), "1") == 0);
+    if (kEnableHopperUber && !fused_quad_inline && !fused_quad && !small_tri_coop && !use_prim_bin &&
+        !is_indirect && !use_emit && !use_single_idx_reuse && !blend_peel && !stipple_peel && !use_gs_vbuf &&
+        !direct_depth_only && !stencil_only_fine && !early_stn &&
+        !occ_active && (rflags2 & (131072u | 262144u)) == 0u && total_tris > 0u) {
+        bool u_has_fs = (!eff_no_fs && pipe->fs_comp_pipe != VK_NULL_HANDLE);
+        uint32_t u_dop = (rflags >> 4u) & 7u;
+        bool u_can_fuse_dep = (!u_has_fs && eff_dwrite && dep_img != nullptr &&
+                               (rflags & 8u) != 0u && (u_dop == 1u || u_dop == 3u || u_dop == 4u || u_dop == 6u));
+        uint32_t u_fuse_bits = u_can_fuse_dep ? (2048u | (can_use_hiz ? 4096u : 0u)) : 0u;
+        uint64_t u_dep_bda = dep_img ? dep_img->attach_bda : dev->rast.dummy_buf_bda;
+        uint64_t u_hiz_bda = (dep_img && dep_img->hiz_bda) ? dep_img->hiz_bda : dev->rast.dummy_buf_bda;
+        if (sm_hopper_try_uber_bin_fine_hiz(
+                scb, dev->rast.clip_vert_bda, dev->rast.tri_setup_bda, dev->rast.tile_count_bda,
+                dev->rast.tile_bins_bda, dev->rast.vis_bda, u_dep_bda, dev->rast.active_tiles_bda,
+                u_hiz_bda, dev->rast.ind_disp_bda, total_tris, pipe->vert_stride_vec4,
+                W, H, tx, ty, SM_MAX_TRIS_PER_TILE, rflags, rflags, fine_rflags2 | u_fuse_bits,
+                vp.x, vp.y, vp.width, vp.height, vp.minDepth, vp.maxDepth,
+                sc_x0, sc_y0, sc_x1, sc_y1, tris_per_inst, verts_per_inst,
+                eff_min_db, eff_max_db, cap_tiles)) {
+            hopper_uber_done = true;
+            hopper_uber_dep_hiz_done = u_can_fuse_dep;
+            if (u_has_fs || !u_can_fuse_dep) emit_bin_to_indirect_barrier(scb);
+            else if (can_use_hiz && dep_img) dep_img->hiz_has_occluders = true;
+        }
+    }
+
     // --- PASS 2: CUDARaster Binning + Fused Quad + Coop Small-Tri + Hi-Z + CuRast + Clip/Cull + Wireframe/Points ---
-    if (!fused_quad_inline) {
+    if (!fused_quad_inline && !hopper_uber_done) {
         bool bin_is_ind = is_indirect || use_emit;
         uint32_t single_bin_f2 = rflags2 | (use_single_idx_reuse ? 4194304u : 0u) |
                                  ((fused_quad && pipe->fs_uses_flat_or_primid) ? 8388608u : 0u);
@@ -9224,17 +9567,25 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
         dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf, 32u);
         emit_pure_compute_barrier(scb);
     } else {
-        if (!fused_quad) {
+        if (!fused_quad && !hopper_uber_done) {
             uint32_t s_fine_ws = small_pers_fine ? (4u | ((SM_DC_WS_FINE_0 - SM_DC_WS_BASE) << 3u)) : 0u;
             SmFinePC fpc = { W, H, tx, SM_MAX_TRIS_PER_TILE, rflags, ty,
                              0u, 0u, eff_min_db, eff_max_db, fine_rflags2 | s_fine_ws, cap_tiles,
                              stn_fc_packed, stn_bc_packed, stn_rf_packed, s_stn_fl };
-            dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pipe);
-            dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pl, 0, 1, &cur_fine_ds, 0, nullptr);
-            dev->fn.CmdPushConstants(scb->real_cb, dev->rast.fine_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
-            {
-                static const bool kXraySubS = (getenv("SMRAST_XRAY_SUB") != nullptr);
-                SmXrayGpuScope _xg_fn((direct_2d || is_indirect || (kXraySubS && W == 64u && H == 64u && total_tris >= 1000u)) ? scb : nullptr, 7, "  -> Fine(%ux%u d2d=%d)", W, H, (int)direct_2d);
+            uint64_t s_dep_bda = dep_img ? dep_img->attach_bda : dev->rast.dummy_buf_bda;
+            uint64_t s_hiz_bda = (dep_img && dep_img->hiz_bda) ? dep_img->hiz_bda : dev->rast.dummy_buf_bda;
+            uint32_t s_tile_wgs = std::min<uint32_t>(sm_get_persistent_wgs(dev), std::max<uint32_t>(1u, tx * ty));
+            static const bool kXraySubS = (getenv("SMRAST_XRAY_SUB") != nullptr);
+            SmXrayGpuScope _xg_fn((direct_2d || is_indirect || (kXraySubS && W == 64u && H == 64u && total_tris >= 1000u)) ? scb : nullptr, 7, "  -> Fine(%ux%u d2d=%d)", W, H, (int)direct_2d);
+            bool s_painter_only = (((rflags & 8u) == 0u) || use_late_z || (((rflags >> 4u) & 7u) == 7u));
+            if (s_stn_fl != 0u || s_painter_only ||
+                !sm_hopper_try_fine(scb, dev->rast.tri_setup_bda, dev->rast.tile_count_bda, dev->rast.tile_bins_bda,
+                                    dev->rast.vis_bda, s_dep_bda, dev->rast.active_tiles_bda, s_hiz_bda, dev->rast.ind_disp_bda,
+                                    W, H, tx, ty, SM_MAX_TRIS_PER_TILE,
+                                    fpc.flags, fpc.flags2, eff_min_db, eff_max_db, cap_tiles, s_tile_wgs)) {
+                dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pipe);
+                dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pl, 0, 1, &cur_fine_ds, 0, nullptr);
+                dev->fn.CmdPushConstants(scb->real_cb, dev->rast.fine_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
                 if (direct_2d) dev->fn.CmdDispatch(scb->real_cb, tx, ty, 1);
                 else           dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf,
                                                            small_pers_fine ? ((VkDeviceSize)SM_DC_PERS_TILE_IND * 4u) : 32u);
@@ -9276,27 +9627,38 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
             if (direct_2d) dev->fn.CmdDispatch(scb->real_cb, tx, ty, 1);
             else           dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf, 32);
             if (eff_dwrite && can_use_hiz) emit_pure_compute_barrier(scb);
-        } else {
+        } else if (!hopper_uber_dep_hiz_done) {
             struct { uint32_t w, h, dwrite, tx, ty, ws_cursor; } dpc = {
                 W, H, (eff_dwrite && dep_img != nullptr) ? 1u : 0u, tx | (direct_2d ? 0x80000000u : 0u), ty, 0u
             };
-            dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.depth_only_pipe);
-            dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.depth_only_pl, 0, 1, &cur_dep_ds, 0, nullptr);
-            dev->fn.CmdPushConstants(scb->real_cb, dev->rast.depth_only_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dpc), &dpc);
-            if (direct_2d) dev->fn.CmdDispatch(scb->real_cb, tx, ty, 1);
-            else           dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf, 32);
+            uint64_t s_dep_bda = dep_img ? dep_img->attach_bda : dev->rast.dummy_buf_bda;
+            if (!sm_hopper_try_depth_only(scb, dev->rast.tri_setup_bda, dev->rast.vis_bda, s_dep_bda,
+                                          dev->rast.active_tiles_bda, dev->rast.ind_disp_bda,
+                                          dpc.w, dpc.h, dpc.dwrite, tx, ty, direct_2d, 0u, 0u)) {
+                dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.depth_only_pipe);
+                dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.depth_only_pl, 0, 1, &cur_dep_ds, 0, nullptr);
+                dev->fn.CmdPushConstants(scb->real_cb, dev->rast.depth_only_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dpc), &dpc);
+                if (direct_2d) dev->fn.CmdDispatch(scb->real_cb, tx, ty, 1);
+                else           dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf, 32);
+            }
             if (eff_dwrite && can_use_hiz) emit_pure_compute_barrier(scb);
         }
     }
 
     // --- PASS 5: Incremental Coarse Hi-Z Refresh ---
-    if (eff_dwrite && can_use_hiz && !(!eff_no_fs && pipe->fs_comp_pipe && pipe->fs_has_discard_or_depth && depth_ordered_op)) {
+    if (!hopper_uber_dep_hiz_done && eff_dwrite && can_use_hiz && !(!eff_no_fs && pipe->fs_comp_pipe && pipe->fs_has_discard_or_depth && depth_ordered_op)) {
         struct { uint32_t w, h, tx, d2d, ty, ws_cursor; } hpc = { W, H, tx, direct_2d ? 1u : 0u, ty, 0u };
-        dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.hiz_update_pipe);
-        dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.hiz_update_pl, 0, 1, &cur_hiz_ds, 0, nullptr);
-        dev->fn.CmdPushConstants(scb->real_cb, dev->rast.hiz_update_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(hpc), &hpc);
-        if (direct_2d) dev->fn.CmdDispatch(scb->real_cb, tx, ty, 1);
-        else           dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf, 32);
+        uint64_t s_dep_bda = dep_img ? dep_img->attach_bda : dev->rast.dummy_buf_bda;
+        uint64_t s_hiz_bda = (dep_img && dep_img->hiz_bda) ? dep_img->hiz_bda : dev->rast.dummy_buf_bda;
+        if (!sm_hopper_try_hiz_update(scb, dev->rast.active_tiles_bda, s_dep_bda, s_hiz_bda,
+                                      dev->rast.ind_disp_bda, dev->rast.vis_bda,
+                                      hpc.w, hpc.h, hpc.tx, hpc.ty, hpc.d2d, 0u, 0u)) {
+            dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.hiz_update_pipe);
+            dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.hiz_update_pl, 0, 1, &cur_hiz_ds, 0, nullptr);
+            dev->fn.CmdPushConstants(scb->real_cb, dev->rast.hiz_update_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(hpc), &hpc);
+            if (direct_2d) dev->fn.CmdDispatch(scb->real_cb, tx, ty, 1);
+            else           dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf, 32);
+        }
         dep_img->hiz_has_occluders = true;
     }
     emit_draw_end_barrier(scb);

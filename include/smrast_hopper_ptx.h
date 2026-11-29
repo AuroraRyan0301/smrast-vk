@@ -1,0 +1,253 @@
+// smrast_hopper_ptx.h — Native NVIDIA Hopper (sm_90a / H20 / H100 / H200) CUDA/PTX 8.2 Backend
+// Inline VK_NVX_binary_import (zero external-memory/semaphore handoff, raw 64-bit BDA pointers) +
+// Hopper TMA Async Bulk Engine + DPX 3-way Min/Max + Hardware redux.sync + Single-Launch
+// Co-Resident Persistent Bin+GridSync+Fine+HiZ Uber-Kernel + CUDA Driver API Cluster/DSMEM Engine.
+#pragma once
+
+#include <vulkan/vulkan.h>
+#include <cstdint>
+#include <atomic>
+#include <mutex>
+#include <vector>
+
+struct SmDevice;
+struct SmCommandBuffer;
+struct SmImage;
+
+struct SmHopperStats {
+    std::atomic<uint64_t> tma_clears{0};
+    std::atomic<uint64_t> tma_copies{0};
+    std::atomic<uint64_t> hiz_redux{0};
+    std::atomic<uint64_t> depth_only{0};
+    std::atomic<uint64_t> direct_depth_only{0};
+    std::atomic<uint64_t> dpx_fine{0};
+    std::atomic<uint64_t> uber_bin_fine{0};
+    std::atomic<uint64_t> uber_mega_bin_fine{0};
+    std::atomic<uint64_t> cluster_dsmem{0};
+};
+
+struct SmHopperBackend {
+    bool enabled = false;           // Master switch (auto on Hopper + VK_NVX_binary_import + BDA)
+    bool ready = false;             // True once PTX modules compiled & sync buffers allocated
+    bool has_nvx_binary = false;    // VK_NVX_binary_import enabled on real_dev
+    bool has_cluster_launch = false;// Hopper Thread Block Cluster support (libcuda.so.1)
+    bool use_tma_clear = true;
+    bool use_hiz_redux = true;
+    bool use_depth_only = true;
+    bool use_dpx_fine = true;
+    bool use_uber_kernel = true;
+    bool use_tma_copy = true;
+
+    uint32_t sm_count = 78;         // Dynamically probed via libcuda (78 on H20, 132 on H100/H200)
+    uint32_t uber_ctas = 78;        // Co-resident CTAs for grid-barrier Uber-Kernel (1 CTA/SM guaranteed)
+    uint32_t max_smem_optin = 232448;
+    uint32_t l2_cache_bytes = 62914560;
+    uint32_t cc_major = 0;
+    uint32_t cc_minor = 0;
+
+    // Inline Vulkan-CUDA (VK_NVX_binary_import) modules & functions
+    VkCuModuleNVX   mod_tma_clear    = VK_NULL_HANDLE;
+    VkCuFunctionNVX fn_tma_clear_u32 = VK_NULL_HANDLE; // TMA bulk fill 32-bit pattern (depth/stencil/4B color/tile_counts)
+    VkCuFunctionNVX fn_tma_clear_u64 = VK_NULL_HANDLE; // TMA bulk fill 64-bit pattern (vis_px / tile_hiz / 8B color)
+    VkCuFunctionNVX fn_tma_clear_16b = VK_NULL_HANDLE; // TMA bulk fill 128-bit pattern (16B HDR color)
+    VkCuFunctionNVX fn_tma_copy_buf  = VK_NULL_HANDLE; // TMA double-buffered async bulk copy (global -> SMEM -> global)
+
+    VkCuModuleNVX   mod_hiz_redux    = VK_NULL_HANDLE;
+    VkCuFunctionNVX fn_hiz_redux     = VK_NULL_HANDLE; // Hardware redux.sync.min/max.u32 Hi-Z + optional VisBuf clear
+
+    VkCuModuleNVX   mod_depth_only   = VK_NULL_HANDLE;
+    VkCuFunctionNVX fn_depth_only    = VK_NULL_HANDLE; // Persistent work-stealing Depth-Only flush + VisBuf self-clear
+    VkCuFunctionNVX fn_direct_ddo    = VK_NULL_HANDLE; // Hopper DPX 3-way AABB + L1/L2 atomic Depth-Only fast path
+
+    VkCuModuleNVX   mod_dpx_fine     = VK_NULL_HANDLE;
+    VkCuFunctionNVX fn_dpx_fine      = VK_NULL_HANDLE; // Native sm_90a Persistent Work-Stealing Fine + Fused Depth + Redux Hi-Z
+
+    VkCuModuleNVX   mod_uber_rast    = VK_NULL_HANDLE;
+    VkCuFunctionNVX fn_uber_bin_fine = VK_NULL_HANDLE;      // Single-Launch Co-Resident Persistent Bin + GridBarrier + Fine + Depth + Hi-Z
+    VkCuModuleNVX   mod_uber_mega    = VK_NULL_HANDLE;
+    VkCuFunctionNVX fn_uber_mega_bf  = VK_NULL_HANDLE;      // Full Indirect Mega-Batch + BDA Index Reuse + Near Clip + GridBarrier + Fine + Nanite/Depth+HiZ
+
+    // Dedicated GPU-resident sync buffer for sense-reversing Grid Barrier & work-stealing cursors (4 KB, BDA)
+    // Layout (uint32_t): [0]=arrive_cnt, [1]=gen, [2]=bin_cursor, [3]=fine_cursor, [4..15]=scratch
+    VkBuffer       sync_buf = VK_NULL_HANDLE;
+    VkDeviceMemory sync_mem = VK_NULL_HANDLE;
+    uint64_t       sync_bda = 0;
+
+    // Real VK_KHR_external_memory_fd + VK_KHR_external_semaphore_fd 4-SM Cluster+DSMEM Engine state
+    bool has_ext_mem_fd = false;
+    bool has_ext_sem_fd = false;
+    bool cluster_ext_ready = false;
+    bool use_cluster_dsmem = false;
+    void* cu_stream = nullptr;
+    void* cu_cluster_raster_mod = nullptr;
+    void* cu_cluster_dsmem_fine_fn = nullptr;
+    static constexpr uint32_t CLUSTER_SEM_RING = 8;
+    VkSemaphore vk_to_cu_sem[CLUSTER_SEM_RING] = {};
+    VkSemaphore cu_to_vk_sem[CLUSTER_SEM_RING] = {};
+    void*       cu_wait_ext_sem[CLUSTER_SEM_RING] = {};
+    void*       cu_sig_ext_sem[CLUSTER_SEM_RING] = {};
+    uint32_t    cluster_sem_idx = 0;
+
+    // Optional Multi-Queue Async Compute pool (backed by H20's 8 hardware VK_QUEUE_COMPUTE_BIT queues)
+    std::vector<VkQueue> async_queues;
+    std::atomic<uint32_t> async_q_cursor{0};
+
+    // Optional libcuda.so.1 handle for Hopper Cluster + DSMEM (cuLaunchKernelEx)
+    void* libcuda_dl = nullptr;
+    void* cu_ctx = nullptr;
+    void* cu_cluster_mod = nullptr;
+    void* cu_cluster_fn = nullptr;
+
+    SmHopperStats stats;
+};
+
+// Lifecycle
+bool sm_hopper_init(SmDevice* dev);
+void sm_hopper_destroy(SmDevice* dev);
+void sm_hopper_print_stats(const SmHopperBackend& H);
+
+// Inline VK_NVX_binary_import dispatch hooks (return true if executed via Hopper PTX, false -> Vulkan fallback)
+bool sm_hopper_try_clear(SmCommandBuffer* scb,
+                         SmImage* const col_imgs[8],
+                         SmImage* dep_img,
+                         uint32_t W, uint32_t H,
+                         uint32_t clear_mask,
+                         const uint32_t clear_words[8][4],
+                         float clear_depth,
+                         uint32_t clear_stencil,
+                         bool is_partial,
+                         const uint32_t clear_rect[4]);
+
+bool sm_hopper_try_copy_buf(SmCommandBuffer* scb,
+                            uint64_t src_bda, uint64_t dst_bda,
+                            uint64_t byte_size);
+
+bool sm_hopper_try_hiz_update(SmCommandBuffer* scb,
+                              uint64_t active_tiles_bda,
+                              uint64_t depth_bda,
+                              uint64_t hiz_bda,
+                              uint64_t disp_cmds_bda,
+                              uint64_t vis_bda,
+                              uint32_t W, uint32_t H,
+                              uint32_t tx, uint32_t ty,
+                              uint32_t direct_2d_flags,
+                              uint32_t ws_cursor,
+                              uint32_t launch_wgs);
+
+bool sm_hopper_try_depth_only(SmCommandBuffer* scb,
+                              uint64_t tris_bda,
+                              uint64_t vis_bda,
+                              uint64_t depth_bda,
+                              uint64_t active_tiles_bda,
+                              uint64_t disp_cmds_bda,
+                              uint32_t W, uint32_t H,
+                              uint32_t depth_write,
+                              uint32_t tx, uint32_t ty,
+                              bool direct_2d,
+                              uint32_t ws_cursor,
+                              uint32_t launch_wgs);
+
+bool sm_hopper_try_fine(SmCommandBuffer* scb,
+                        uint64_t tris_bda,
+                        uint64_t tile_counts_bda,
+                        uint64_t tile_bins_bda,
+                        uint64_t vis_bda,
+                        uint64_t depth_bda,
+                        uint64_t active_tiles_bda,
+                        uint64_t tile_hiz_bda,
+                        uint64_t disp_cmds_bda,
+                        uint32_t W, uint32_t H,
+                        uint32_t tx, uint32_t ty,
+                        uint32_t max_tris_per_tile,
+                        uint32_t flags,
+                        uint32_t flags2,
+                        float min_db, float max_db,
+                        uint32_t meta_idx,
+                        uint32_t launch_wgs);
+
+// Single-Launch Co-Resident Persistent Uber-Kernel:
+// Fuses Bin (DPX 3-way AABB + CuRast micro-tri atomic) -> GPU Grid Barrier -> Fine (+ optional Fused Depth + Redux Hi-Z)
+bool sm_hopper_try_uber_bin_fine_hiz(SmCommandBuffer* scb,
+                                     uint64_t clip_verts_bda,
+                                     uint64_t tris_bda,
+                                     uint64_t tile_counts_bda,
+                                     uint64_t tile_bins_bda,
+                                     uint64_t vis_bda,
+                                     uint64_t depth_bda,
+                                     uint64_t active_tiles_bda,
+                                     uint64_t tile_hiz_bda,
+                                     uint64_t disp_cmds_bda,
+                                     uint32_t total_tris,
+                                     uint32_t vert_stride_vec4,
+                                     uint32_t W, uint32_t H,
+                                     uint32_t tx, uint32_t ty,
+                                     uint32_t max_tris_per_tile,
+                                     uint32_t bin_flags,
+                                     uint32_t fine_flags,
+                                     uint32_t fine_flags2,
+                                     float vp_x, float vp_y, float vp_w, float vp_h,
+                                     float vp_min_d, float vp_max_d,
+                                     int32_t sc_x0, int32_t sc_y0, int32_t sc_x1, int32_t sc_y1,
+                                     uint32_t tris_per_inst, uint32_t verts_per_inst,
+                                     float min_db, float max_db,
+                                     uint32_t meta_idx);
+
+// Standalone Hopper Thread Block Cluster + DSMEM + TMA self-test & benchmark via libcuda cuLaunchKernelEx
+bool sm_hopper_run_cluster_dsmem_selftest(SmDevice* dev, double* out_us = nullptr);
+
+// Full Indirect Mega-Batch + BDA Index Reuse + Near-Plane Clip + CuRast + GridBarrier + Fine + Nanite/Depth+HiZ
+bool sm_hopper_init_mega_uber(SmDevice* dev);
+void sm_hopper_destroy_mega_uber(SmDevice* dev);
+bool sm_hopper_try_uber_mega_bin_fine(SmCommandBuffer* scb,
+                                      uint64_t clip_verts_bda,
+                                      uint64_t tris_bda,
+                                      uint64_t tile_counts_bda,
+                                      uint64_t tile_bins_bda,
+                                      uint64_t vis_bda,
+                                      uint64_t depth_bda,
+                                      uint64_t active_tiles_bda,
+                                      uint64_t tile_hiz_bda,
+                                      uint64_t disp_cmds_bda,
+                                      uint64_t mega_meta_bda,
+                                      uint64_t mega_idx_bda,
+                                      uint32_t mega_base,
+                                      uint32_t K,
+                                      uint32_t vert_stride_vec4,
+                                      uint32_t W, uint32_t H,
+                                      uint32_t tx, uint32_t ty,
+                                      uint32_t max_tris_per_tile,
+                                      uint32_t bin_flags,
+                                      uint32_t bin_flags2,
+                                      uint32_t fine_flags,
+                                      uint32_t fine_flags2,
+                                      float vp_x, float vp_y, float vp_w, float vp_h,
+                                      float vp_min_d, float vp_max_d,
+                                      int32_t sc_x0, int32_t sc_y0, int32_t sc_x1, int32_t sc_y1,
+                                      float dbias_const, float dbias_slope, float dbias_clamp,
+                                      float min_db, float max_db,
+                                      uint32_t extra_v_base, uint32_t extra_t_base,
+                                      uint32_t meta_idx);
+
+// Real VK_KHR_external_memory_fd + VK_KHR_external_semaphore_fd 4-SM Cluster + TMA + Cross-SM DSMEM Engine
+bool sm_hopper_cluster_init(SmDevice* dev);
+void sm_hopper_cluster_destroy(SmDevice* dev);
+bool sm_hopper_cluster_export_and_import_mem(SmDevice* dev, VkDeviceMemory mem, VkDeviceSize size, uint64_t* out_cu_ptr, void** out_cu_ext_mem);
+void sm_hopper_cluster_free_imported_mem(SmDevice* dev, void* cu_ext_mem, uint64_t cu_ptr);
+bool sm_hopper_cluster_exec_supertile_bin_fine(SmDevice* dev,
+                                               VkQueue real_q,
+                                               VkCommandBuffer pre_cb,
+                                               uint64_t cu_tris_ptr,
+                                               uint64_t cu_vis_ptr,
+                                               uint64_t cu_depth_ptr,
+                                               uint64_t cu_hiz_ptr,
+                                               uint32_t total_tris,
+                                               uint32_t W, uint32_t H,
+                                               uint32_t tx, uint32_t ty,
+                                               uint32_t fine_flags,
+                                               uint32_t fine_flags2,
+                                               float min_db, float max_db,
+                                               VkSemaphore* out_wait_sem,
+                                               uint32_t in_wait_cnt = 0,
+                                               const VkSemaphore* in_wait_sems = nullptr,
+                                               const VkPipelineStageFlags* in_wait_stages = nullptr);
+

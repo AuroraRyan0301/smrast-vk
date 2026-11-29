@@ -22,6 +22,7 @@
 
 #include "smrast_caps.h"
 #include "smrast_dispatch.h"
+#include "smrast_hopper_ptx.h"
 
 #ifndef ICD_LOADER_MAGIC
 #define ICD_LOADER_MAGIC 0x01CDC0DE
@@ -282,6 +283,13 @@ struct BackendDevFns {
     PFN_vkCmdClearColorImage CmdClearColorImage = nullptr;
     PFN_vkCmdPipelineBarrier CmdPipelineBarrier = nullptr;
     PFN_vkGetBufferDeviceAddress GetBufferDeviceAddress = nullptr;
+    PFN_vkCreateCuModuleNVX CreateCuModuleNVX = nullptr;
+    PFN_vkDestroyCuModuleNVX DestroyCuModuleNVX = nullptr;
+    PFN_vkCreateCuFunctionNVX CreateCuFunctionNVX = nullptr;
+    PFN_vkDestroyCuFunctionNVX DestroyCuFunctionNVX = nullptr;
+    PFN_vkCmdCuLaunchKernelNVX CmdCuLaunchKernelNVX = nullptr;
+    PFN_vkGetMemoryFdKHR GetMemoryFdKHR = nullptr;
+    PFN_vkGetSemaphoreFdKHR GetSemaphoreFdKHR = nullptr;
 };
 
 struct SmInstance {
@@ -350,13 +358,20 @@ struct SmImage {
     VkDeviceSize row_pitch_bytes = 0;
     VkBuffer attach_buf = VK_NULL_HANDLE;
     VkDeviceMemory attach_mem = VK_NULL_HANDLE;
+    uint64_t attach_bda = 0;
+    uint64_t attach_cu_ptr = 0;
+    void*    attach_cu_ext = nullptr;
     VkBuffer hiz_buf = VK_NULL_HANDLE;
     VkDeviceMemory hiz_mem = VK_NULL_HANDLE;
+    uint64_t hiz_bda = 0;
+    uint64_t hiz_cu_ptr = 0;
+    void*    hiz_cu_ext = nullptr;
     bool hiz_valid = false;
     bool hiz_has_occluders = false;
     uint32_t hiz_tx = 0, hiz_ty = 0;
     VkBuffer stencil_buf = VK_NULL_HANDLE;
     VkDeviceMemory stencil_mem = VK_NULL_HANDLE;
+    uint64_t stencil_bda = 0;
     VkImage real_stencil_img = VK_NULL_HANDLE;
     VkDeviceMemory real_stencil_mem = VK_NULL_HANDLE;
     VkDeviceMemory real_img_mem = VK_NULL_HANDLE; // owned memory for swapchain real_img
@@ -975,6 +990,7 @@ struct SmRasterEngine {
     VkBuffer              mega_meta_buf = VK_NULL_HANDLE;
     VkDeviceMemory        mega_meta_mem = VK_NULL_HANDLE;
     SmMegaDrawMeta*       mega_meta_ptr = nullptr;
+    uint64_t              mega_meta_bda = 0;
     VkBuffer              mega_idx_buf = VK_NULL_HANDLE;
     VkDeviceMemory        mega_idx_mem = VK_NULL_HANDLE;
     SmMegaIdxMeta*        mega_idx_ptr = nullptr;
@@ -988,20 +1004,22 @@ struct SmRasterEngine {
     std::unordered_map<VkSampler, uint32_t>   bl_samp_map;
     uint32_t bl_tex_next = 1, bl_img_next = 1, bl_samp_next = 1;
 
-    VkBuffer clip_vert_buf = VK_NULL_HANDLE;   VkDeviceMemory clip_vert_mem = VK_NULL_HANDLE;
-    VkBuffer gs_vert_buf = VK_NULL_HANDLE;     VkDeviceMemory gs_vert_mem = VK_NULL_HANDLE;
+    VkBuffer clip_vert_buf = VK_NULL_HANDLE;   VkDeviceMemory clip_vert_mem = VK_NULL_HANDLE;   uint64_t clip_vert_bda = 0;
+    VkBuffer gs_vert_buf = VK_NULL_HANDLE;     VkDeviceMemory gs_vert_mem = VK_NULL_HANDLE;     uint64_t gs_vert_bda = 0;
     VkBuffer tess_patch_buf = VK_NULL_HANDLE;  VkDeviceMemory tess_patch_mem = VK_NULL_HANDLE;
-    VkBuffer tri_setup_buf = VK_NULL_HANDLE;   VkDeviceMemory tri_setup_mem = VK_NULL_HANDLE;
+    VkBuffer tri_setup_buf = VK_NULL_HANDLE;   VkDeviceMemory tri_setup_mem = VK_NULL_HANDLE;   uint64_t tri_setup_bda = 0;
+    uint64_t tri_setup_cu_ptr = 0; void* tri_setup_cu_ext = nullptr; VkDeviceSize tri_setup_mem_sz = 0;
     uint32_t cap_verts = 0;
     uint32_t cap_tris  = 0;
     uint32_t cap_gs_verts = 0;
     uint32_t cap_tess_patch_vec4 = 0;
 
-    VkBuffer tile_count_buf = VK_NULL_HANDLE;  VkDeviceMemory tile_count_mem = VK_NULL_HANDLE;
-    VkBuffer tile_bins_buf = VK_NULL_HANDLE;   VkDeviceMemory tile_bins_mem = VK_NULL_HANDLE;
-    VkBuffer active_tiles_buf = VK_NULL_HANDLE; VkDeviceMemory active_tiles_mem = VK_NULL_HANDLE;
-    VkBuffer vis_buf = VK_NULL_HANDLE;         VkDeviceMemory vis_mem = VK_NULL_HANDLE;
-    VkBuffer ind_disp_buf = VK_NULL_HANDLE;    VkDeviceMemory ind_disp_mem = VK_NULL_HANDLE;
+    VkBuffer tile_count_buf = VK_NULL_HANDLE;  VkDeviceMemory tile_count_mem = VK_NULL_HANDLE;  uint64_t tile_count_bda = 0;
+    VkBuffer tile_bins_buf = VK_NULL_HANDLE;   VkDeviceMemory tile_bins_mem = VK_NULL_HANDLE;   uint64_t tile_bins_bda = 0;
+    VkBuffer active_tiles_buf = VK_NULL_HANDLE; VkDeviceMemory active_tiles_mem = VK_NULL_HANDLE; uint64_t active_tiles_bda = 0;
+    VkBuffer vis_buf = VK_NULL_HANDLE;         VkDeviceMemory vis_mem = VK_NULL_HANDLE;         uint64_t vis_bda = 0;
+    uint64_t vis_cu_ptr = 0; void* vis_cu_ext = nullptr; VkDeviceSize vis_mem_sz = 0;
+    VkBuffer ind_disp_buf = VK_NULL_HANDLE;    VkDeviceMemory ind_disp_mem = VK_NULL_HANDLE;    uint64_t ind_disp_bda = 0;
     VkBuffer dummy_buf = VK_NULL_HANDLE;       VkDeviceMemory dummy_mem = VK_NULL_HANDLE;
 
     static constexpr uint32_t MAX_DRAWS_IN_FLIGHT = 262144;
@@ -1134,6 +1152,7 @@ struct SmDevice {
     std::unordered_map<SmVsLayoutKey, VkPipelineLayout, SmVsLayoutKeyHash> vs_layout_cache;
     std::unordered_map<SmVsPipeKey, VkPipeline, SmVsPipeKeyHash> vs_pipe_cache;
     uint32_t vs_pipe_cache_hits = 0;
+    SmHopperBackend hopper;
     std::unordered_map<VkDescriptorSetLayout, uint32_t> dsl_dyn_counts;
     std::unordered_map<VkDescriptorSetLayout, std::vector<SmDynUboDesc>> dsl_dyn_ubos;
     std::unordered_map<VkDescriptorSetLayout, std::vector<uint32_t>> ubo_arr_dsl_bindings;
@@ -1272,10 +1291,25 @@ struct SmSecCmd {
     std::vector<uint32_t> dyn_offs;
 };
 
+struct SmClusterSegment {
+    VkCommandBuffer pre_cb = VK_NULL_HANDLE;
+    uint64_t cu_tris_ptr = 0;
+    uint64_t cu_vis_ptr = 0;
+    uint64_t cu_depth_ptr = 0;
+    uint64_t cu_hiz_ptr = 0;
+    uint32_t total_tris = 0;
+    uint32_t W = 0, H = 0, tx = 0, ty = 0;
+    uint32_t fine_flags = 0, fine_flags2 = 0;
+    float min_db = 0.0f, max_db = 1.0f;
+};
+
 struct SmCommandBuffer {
     VK_LOADER_DATA loader_data;
     SmDevice* dev = nullptr;
     VkCommandBuffer real_cb = VK_NULL_HANDLE;
+    VkCommandPool owner_real_pool = VK_NULL_HANDLE;
+    std::vector<SmClusterSegment> cluster_segs;
+    std::vector<VkCommandBuffer> extra_real_cbs;
     bool is_secondary = false;
     bool is_recording = false;
     bool has_gfx_rp = false;

@@ -339,6 +339,14 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
         return;
     }
 
+    // Hopper 4-SM Cluster + DSMEM Zero-TileBin Mode (flags2 bit 25 = 33554432u):
+    //   Write TriSetup only — ZERO tile_counts atomics, ZERO tile_bins HBM3 writes!
+    //   The 4-SM Hopper Cluster consumes TriSetup directly via TMA + Cross-SM DSMEM.
+    if ((pc.flags2 & 33554432u) != 0u) {
+        tris[tid] = ts;
+        return;
+    }
+
     // v1.6 Fast 1-tile Pre-Bin Hi-Z Early-Reject BEFORE make_edge & TriSetup HBM3 store!
     if (use_hiz && tx0 == tx1 && ty0 == ty1) {
         if (!hiz_tile_pass(tri_min_z, tri_max_z, tile_hiz[ty0 * pc.tiles_x + tx0], dop)) return;
@@ -811,7 +819,7 @@ void main() {
         uint tot_tris  = min(disp_cmds[4229u], 2500000u); // SM_DC_MEGA_TOTAL_TRIS (hard clamped!)
         if (K == 0u || tot_tris == 0u) return;
         bool uni_state = (pc.flags2 & 65536u) != 0u;
-        uint uni_flags2 = pc.flags2 & ~(98304u | 4194304u);
+        uint uni_flags2 = pc.flags2 & ~(98304u | 4194304u | 33554432u);
         if (uni_state) {
             g_flags       = pc.flags;
             g_flags2      = uni_flags2;
@@ -862,6 +870,7 @@ void main() {
             if (cbase >= tot_tris) break;
             uint gid = cbase + gl_LocalInvocationIndex;
             if (gid < tot_tris) {
+                if ((pc.flags2 & 33554432u) != 0u) tris[gid].area.x = 0.0;
                 uint lo = s_bin_lo;
                 if (s_bin_same == 0u) {
                     uint hi = K - 1u;
