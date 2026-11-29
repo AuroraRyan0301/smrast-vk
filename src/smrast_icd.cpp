@@ -7810,6 +7810,32 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdCopyBufferToImage(VkCommandBuffer cb, Vk
                  r[0].imageSubresource.mipLevel);
     }
     if (di->linear_aliased && !di->real_layout_inited) sm_sync_attach_to_image(scb, di, VK_IMAGE_LAYOUT_GENERAL);
+    if ((di->is_depth || di->has_stencil) && n > 0 && r) {
+        std::vector<VkBufferImageCopy> depth_r, stn_r;
+        for (uint32_t k = 0; k < n; ++k) {
+            VkBufferImageCopy c = r[k];
+            if ((c.imageSubresource.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) && di->real_stencil_img) {
+                c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                stn_r.push_back(c);
+            } else {
+                c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                depth_r.push_back(c);
+            }
+        }
+        if (!depth_r.empty() && di->real_img) {
+            scb->dev->fn.CmdCopyBufferToImage(scb->real_cb, from_h<SmBuffer>(s)->real_buf,
+                                              di->real_img, sanitize_layout(dl), (uint32_t)depth_r.size(), depth_r.data());
+            di->attach_dirty = false;
+            di->real_img_dirty_external = true;
+            di->hiz_valid = false;
+        }
+        if (!stn_r.empty() && di->real_stencil_img) {
+            scb->dev->fn.CmdCopyBufferToImage(scb->real_cb, from_h<SmBuffer>(s)->real_buf,
+                                              di->real_stencil_img, sanitize_layout(dl), (uint32_t)stn_r.size(), stn_r.data());
+            di->stencil_dirty = false;
+        }
+        return;
+    }
     scb->dev->fn.CmdCopyBufferToImage(scb->real_cb, from_h<SmBuffer>(s)->real_buf,
                                       di->real_img, di->linear_aliased ? VK_IMAGE_LAYOUT_GENERAL : sanitize_layout(dl), n, r);
     if (di->linear_aliased) { di->attach_dirty = true; di->real_layout_inited = true; emit_compute_barrier(scb); }
@@ -7834,6 +7860,36 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdCopyImageToBuffer(VkCommandBuffer cb, Vk
         return;
     }
     if (si->linear_aliased) sm_sync_attach_to_image(scb, si, VK_IMAGE_LAYOUT_GENERAL);
+    if ((si->is_depth || si->has_stencil) && n > 0 && r) {
+        std::vector<VkBufferImageCopy> depth_r, stn_r;
+        for (uint32_t k = 0; k < n; ++k) {
+            VkBufferImageCopy c = r[k];
+            if ((c.imageSubresource.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) && si->real_stencil_img) {
+                c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                stn_r.push_back(c);
+            } else {
+                c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                depth_r.push_back(c);
+            }
+        }
+        if (!depth_r.empty() && si->real_img) {
+            if (si->attach_dirty && si->attach_buf) {
+                sm_sync_attach_to_image(scb, si, sl, (uint32_t)std::max(0, si->attach_mip), (uint32_t)std::max(0, si->attach_layer));
+                si->attach_dirty = false;
+            }
+            scb->dev->fn.CmdCopyImageToBuffer(scb->real_cb, si->real_img, sanitize_layout(sl),
+                                              from_h<SmBuffer>(d)->real_buf, (uint32_t)depth_r.size(), depth_r.data());
+        }
+        if (!stn_r.empty() && si->real_stencil_img) {
+            if (si->stencil_dirty && si->stencil_buf) {
+                sm_sync_stencil_to_image(scb, si, sl, (uint32_t)std::max(0, si->stencil_mip), (uint32_t)std::max(0, si->stencil_layer));
+                si->stencil_dirty = false;
+            }
+            scb->dev->fn.CmdCopyImageToBuffer(scb->real_cb, si->real_stencil_img, sanitize_layout(sl),
+                                              from_h<SmBuffer>(d)->real_buf, (uint32_t)stn_r.size(), stn_r.data());
+        }
+        return;
+    }
     scb->dev->fn.CmdCopyImageToBuffer(scb->real_cb, si->real_img, si->linear_aliased ? VK_IMAGE_LAYOUT_GENERAL : sanitize_layout(sl), from_h<SmBuffer>(d)->real_buf, n, r);
 }
 static VKAPI_ATTR void VKAPI_CALL sm_CmdFillBuffer(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkDeviceSize s, uint32_t v) {

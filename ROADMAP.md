@@ -5,7 +5,8 @@
 - [x] Dynamic GPU Capability Probing & Cross-Vendor Backend Profiles (`smrast_caps`)
 - [x] SPIR-V IR Fragment Semantic Analysis & Correctness-First Dual-Pipeline Dispatch (`smrast_dispatch`)
 - [x] Automated Regression + Differential Testing Suite (`scripts/run_conformance_suite.sh`)
-- [ ] Khronos `VK-GL-CTS` baseline integration & public Conformance Dashboard
+- [x] Khronos `VK-GL-CTS` baseline integration (`scripts/setup_vk_cts.sh`, `scripts/run_vk_cts.sh`) & public Conformance Dashboard (`docs/CTS_DASHBOARD.md`)
+- [ ] Expand `VK-GL-CTS` coverage across full `renderpass`, `texture`, `spirv_assembly`, and resolve remaining Stencil D24S8 known failures
 
 ## Phase 2: Modular Compiler & Cross-Vendor Verification
 - [ ] Separate shader compiler pass pipeline & persistent disk shader cache
