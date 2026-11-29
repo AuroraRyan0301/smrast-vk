@@ -438,6 +438,24 @@ static constexpr uint32_t SM_DC_MEGA_VS_IND      = 4248u; // 4 words (capped per
 static constexpr uint32_t SM_DC_PERS_TILE_IND    = 4252u; // 4 words (min(active_tiles, 156) capped persistent tile indirect!)
 static constexpr uint32_t SM_DC_WS_MEGA_VS_BASE  = 4256u; // up to 512 independent VS run cursors (4256..4767)
 static constexpr uint32_t SM_DC_WS_MEGA_VS_MAX   = 512u;
+// v1.5 GPU-Driven Indexed VS Vertex Reuse scratch & indirect words (4800..4831)
+static constexpr uint32_t SM_DC_IDX_MIN          = 4800u; // init 0xFFFFFFFFu once; self-reset by last WG
+static constexpr uint32_t SM_DC_IDX_MAX          = 4801u; // init 0; self-reset by last WG
+static constexpr uint32_t SM_DC_IDX_DONE         = 4802u; // init 0; self-reset by last WG
+static constexpr uint32_t SM_DC_IDX_ACTIVE       = 4803u; // 1 = single-draw indexed VS reuse active
+static constexpr uint32_t SM_DC_IDX_VS_IND       = 4804u; // 4 words (4804..4807): single-draw indirect VS dispatch
+static constexpr uint32_t SM_DC_IDX_LO           = 4808u; // single-draw min_idx
+static constexpr uint32_t SM_DC_IDX_SPAN         = 4809u; // single-draw span (= new verts_per_instance)
+static constexpr uint32_t SM_DC_IDX_FIRST        = 4810u; // single-draw first_index
+static constexpr uint32_t SM_DC_IDX_TYPE         = 4811u; // single-draw [0..1]=idx_type, [8]=prim_restart
+static constexpr uint32_t SM_DC_IDX_BDA_LO       = 4812u; // single-draw base index buffer BDA lo
+static constexpr uint32_t SM_DC_IDX_BDA_HI       = 4813u; // single-draw base index buffer BDA hi
+static constexpr uint32_t SM_DC_MEGA_IDX_BDA_LO  = 4814u; // fixed BDA lo of R.mega_idx_buf (init once)
+static constexpr uint32_t SM_DC_MEGA_IDX_BDA_HI  = 4815u; // fixed BDA hi of R.mega_idx_buf (init once)
+static constexpr uint32_t SM_DC_IDX_MEGA_DONE    = 4816u; // init 0; self-reset by Mode 1 last WG
+static constexpr uint32_t SM_DC_IDX_BYTE_OFF     = 4817u; // single-draw idx_buf_offset
+// v1.5 Per-Layer Nanite Multi-FS indirect dispatch headers (Layers 1..5: 6144..7423; Layer 0 stays at 5120..5375)
+static constexpr uint32_t SM_DC_NANITE_LAY_BASE  = 6144u;
 
 enum SmBindlessResKind : uint8_t {
     SM_BL_COMBINED_2D = 1,
@@ -489,6 +507,18 @@ struct alignas(128) SmMegaDrawMeta {
 };
 static_assert(sizeof(SmMegaDrawMeta) == 128, "SmMegaDrawMeta must be 128B");
 
+struct alignas(32) SmMegaIdxMeta {
+    uint32_t idx_bda_lo;   // word 0: 4B-aligned index buffer base BDA low 32
+    uint32_t idx_bda_hi;   // word 1: 4B-aligned index buffer base BDA high 32
+    uint32_t idx_byte_off; // word 2: vkCmdBindIndexBuffer byte offset
+    uint32_t first_index;  // word 3: element offset (copied from vs_ubo[4] by idx_scan for indirect!)
+    uint32_t flags;        // word 4: [0..1]=idx_type(1=u16,2=u32,3=u8), [2]=prim_restart, [3]=eligible, [4]=reuse_active
+    uint32_t min_idx;      // word 5: written by smrast_idx_scan
+    uint32_t span;         // word 6: written by smrast_idx_scan (max_idx - min_idx + 1)
+    uint32_t max_elem;     // word 7: valid index element count from idx_byte_off (bounds guard)
+};
+static_assert(sizeof(SmMegaIdxMeta) == 32, "SmMegaIdxMeta must be 32B");
+
 struct SmDsResourceRec {
     VkDescriptorType type = VK_DESCRIPTOR_TYPE_MAX_ENUM;
     VkImageView real_view = VK_NULL_HANDLE;
@@ -513,6 +543,9 @@ struct SmFsCompileHints {
     uint32_t logic_op               = 3u; // VK_LOGIC_OP_COPY
     bool     line_stipple           = false;
     bool     line_smooth            = false;
+    bool     depth_test_en          = true;
+    bool     depth_write_en         = true;
+    bool     depth_bounds_en        = true;
 };
 
 struct SmSpecCopy {
@@ -597,7 +630,12 @@ struct SmPipeline {
     VkPipeline tcs_comp_pipe = VK_NULL_HANDLE;
     VkPipeline tes_comp_pipe = VK_NULL_HANDLE;
     VkPipeline gs_comp_pipe = VK_NULL_HANDLE;
-    VkPipeline fs_comp_pipe = VK_NULL_HANDLE;
+    VkPipeline fs_comp_pipe = VK_NULL_HANDLE;      // SM_FS_MODE = 0 (Non-persistent Tile/VisBuf FS)
+    VkPipeline fs_pers_pipe = VK_NULL_HANDLE;      // SM_FS_MODE = 1 (Lazy Persistent Work-Stealing FS)
+    VkPipeline fs_quad_pipe = VK_NULL_HANDLE;      // SM_FS_MODE = 2 (Lazy Dedicated Fused-Quad FS)
+    VkShaderModule fs_comp_mod = VK_NULL_HANDLE;   // Retained for zero-recompile SpecConst specialization
+    SmSpecCopy fs_spec_copy;
+    bool fs_uses_flat_or_primid = false;
     SmVertexInputState vtx_input;
     uint32_t vtx_binding_strides[SM_MAX_VTX_BINDINGS] = {16,16,16,16,16,16,16,16};
     uint32_t vtx_inst_rate_mask = 0;
@@ -880,7 +918,14 @@ struct SmRasterEngine {
     VkDescriptorSetLayout bin_dsl = VK_NULL_HANDLE;
     VkPipelineLayout bin_pl = VK_NULL_HANDLE;
     VkPipeline bin_pipe = VK_NULL_HANDLE;
+    VkPipeline bin_bda_pipe = VK_NULL_HANDLE;
     VkPipeline prim_bin_pipe = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout idx_scan_dsl = VK_NULL_HANDLE;
+    VkPipelineLayout idx_scan_pl = VK_NULL_HANDLE;
+    VkPipeline idx_scan_pipe = VK_NULL_HANDLE;
+    VkDescriptorSet idx_scan_ds = VK_NULL_HANDLE;
+    bool idx_scan_inited = false;
 
     VkDescriptorSetLayout fine_dsl = VK_NULL_HANDLE;
     VkPipelineLayout fine_pl = VK_NULL_HANDLE;
@@ -927,6 +972,10 @@ struct SmRasterEngine {
     VkBuffer              mega_meta_buf = VK_NULL_HANDLE;
     VkDeviceMemory        mega_meta_mem = VK_NULL_HANDLE;
     SmMegaDrawMeta*       mega_meta_ptr = nullptr;
+    VkBuffer              mega_idx_buf = VK_NULL_HANDLE;
+    VkDeviceMemory        mega_idx_mem = VK_NULL_HANDLE;
+    SmMegaIdxMeta*        mega_idx_ptr = nullptr;
+    uint64_t              mega_idx_bda = 0;
     std::atomic<uint32_t> mega_meta_cursor{0};
     std::unordered_map<uint64_t, uint32_t> bl_tex_map;  // hash(view, samp, lay) -> slot 1..SM_BINDLESS_MAX_TEX-1
     std::unordered_map<VkImageView, std::vector<uint64_t>> bl_tex_view_keys;
@@ -1104,6 +1153,12 @@ struct SmBatchedDraw {
     VkViewport vp{};
     int32_t sc_x0 = 0, sc_y0 = 0, sc_x1 = 0, sc_y1 = 0;
     float dbias_const = 0.f, dbias_slope = 0.f, dbias_clamp = 0.f, line_width = 1.f;
+    uint64_t idx_bda = 0;
+    uint32_t idx_byte_off = 0;
+    uint32_t idx_first = 0;
+    uint32_t idx_max_elem = 0;
+    uint8_t  idx_type_code = 0; // 0=none, 1=u16, 2=u32, 3=u8
+    bool     idx_prim_restart = false;
 };
 
 struct SmDrawBatch {
@@ -1419,6 +1474,8 @@ struct SmFsBindlessMeta {
     std::vector<SmBindlessSlot> slots;
 };
 
+static constexpr uint32_t SM_FS_MODE_SPEC_ID = 1023u;
+
 bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
                              const VkSpecializationInfo* spec,
                              uint32_t sm_set_idx,
@@ -1433,7 +1490,8 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
                              SmDynUboDesc* out_batched_dyn_ubo = nullptr,
                              uint32_t* out_stride_vec4 = nullptr,
                              bool enable_bindless = false,
-                             SmFsBindlessMeta* out_bindless = nullptr);
+                             SmFsBindlessMeta* out_bindless = nullptr,
+                             bool* out_uses_flat_or_primid = nullptr);
 
 bool sm_build_null_fs_stencil_spv(uint32_t sm_set_idx,
                                   std::vector<uint32_t>& out_comp_spv,

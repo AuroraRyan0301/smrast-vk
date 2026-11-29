@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.5.0] - 2026-11-29
+### Added — GPU-Driven Indexed VS Vertex Reuse, Per-Layer Nanite Compaction & SpecConst Zero-SMEM Quad FS
+- **GPU-Driven Indexed VS Vertex Reuse (`shaders/smrast_idx_scan.comp`, `shaders/smrast_bin.comp` → dual `smrast_bin.comp.spv` / `smrast_bin_bda.comp.spv`, `src/spirv_lower.cpp`, `src/smrast_raster_engine.cpp`, `src/smrast_icd.cpp`)**:
+  - Zero-CPU-readback BDA index scanner for `u8`/`u16`/`u32` indices supporting `firstIndex`, `vertexOffset`, instancing, `primitiveRestartEnable`, and `last_provoking_vertex` across single draws (fused with single-draw reset in 1 dispatch), Direct/Indirect Mega-Batches, and Nanite Multi-FS (parallel per-draw scan + 256-thread Hillis-Steele vertex compaction).
+  - Eliminates `3–6×` redundant vertex shading & `clip_vert_buf` HBM3 bandwidth — pushing 1080p 995K-tri PBR (`smrast_stress_bench`) to **`0.75 ms` (`1,336.1 FPS` / `1.330 Gtris/s`, `+26.0%` over `v1.4.0`)**.
+  - Keeps `smrast_bin.comp.spv` 100% BDA-free and conditionally loads BDA pipelines only when `dev->has_bda` is true (`SMRAST_DISABLE_BDA=1` and `SMRAST_NO_IDX_REUSE=1` verified byte-exact).
+- **Per-Layer Active-Tile Compaction for Layered `discard;` & `BlendPeel` Nanite Multi-FS (`shaders/smrast_fine.comp`, `shaders/smrast_indirect_prep.comp`, `src/smrast_raster_engine.cpp`, `src/smrast_icd.cpp`)**:
+  - Expands `active_tiles_buf` to `32 MB` and adds per-layer indirect dispatch headers (`SM_DC_NANITE_LAY_BASE = 6144u`) cleared in parallel by `smrast_indirect_prep.comp`.
+  - `Fine` computes per-layer 64-bit material masks (`emit_nanite_mat_tiles_k6_per_layer`) and compacts per-layer active tiles so Layer `1..5` FS dispatches skip 70–90% empty screen tiles & HBM3 `vis_px` reads.
+- **SPIR-V Specialization-Constant 3-Mode FS, Convex-Affine Fullscreen `DrawQuad` & Hopper SMEM Spill Elimination (`include/smrast_internal.h`, `shaders/smrast_bin.comp`, `src/spirv_lower.cpp`, `src/smrast_icd.cpp`)**:
+  - Introduces `layout(constant_id = 1023) const uint SM_FS_MODE` (`0` = Non-Persistent Tile/VisBuf, `1` = Lazy Persistent Work-Stealing, `2` = Lazy Dedicated Fused-Quad FS) with zero extra `shaderc` compilation, retaining `fs_comp_mod` for on-demand specialization.
+  - Eliminates `sm_u4(uvec4[2], i)` stack-array copies, guards `sm_gl_ClipDistance[8]`/`sm_gl_CullDistance[8]`, adds compile-time `depth_test_en` / `depth_write_en` / `depth_bounds_en` hints, and zero-initializes FS outputs before `sm_user_fs_main()` — cutting `qfs` from `48 regs / 3,088 B smem` down to **`31–32 regs / 4 B smem` (100% Hopper occupancy)** and `pbr.frag` binary/SMEM by `37%` / `29%`.
+  - Adds 1-WG precomputed canonical edges (`tris[17..32]`), convex affine 2-triangle fullscreen quad detection (`TRIANGLE_LIST`/`STRIP`/`FAN` + `primitiveRestartEnable=VK_TRUE`, guarded for scissor/`flat`/`gl_PrimitiveID`), and read-only Early-Z support on non-batched quads — cutting `120× 1080p` post-process DrawQuads **`4.02×`** (`~15.80 ms` → **`3.93 ms` / `32.8 µs/quad`**) and speeding 16-Mat × 256-Draw 1080p Nanite Multi-FS to **`0.83 ms` (`1,209.7 FPS`)**.
+- **v1.5 Verification & Zero-Regression Conformance (`bench/test_v15_features.cpp`, `scripts/run_conformance_suite.sh`, `docs/CTS_DASHBOARD.md`)**:
+  - **`17 / 17` PASS** on `scripts/run_conformance_suite.sh` (`0/16,384` pixel diff vs Reference across `auto`/`optimized`/`generic` profiles; bit-exact hashes across `DISABLE_BDA=1`, `NO_IDX_REUSE=1`, `generic`, `reference`).
+  - **`16,432 / 16,432` PASS (`100.00%`, `0` Failed, `10` unavoidable spec/HW NS, `0` Crashes, `0` new Xids)** across all **36 / 36** core modules of official Khronos `VK-GL-CTS` (`vulkan-cts-1.3.9.2`).
+
 ## [1.4.0] - 2026-11-29
 ### Added — Correctness-First Architecture, Portability & Khronos VK-GL-CTS Verification
 - **Dynamic GPU Capability Probing & Backend Profiles** (`include/smrast_caps.h`, `src/smrast_caps.cpp`): removes hardcoded H20 SM counts, queue family assumptions, and extension lists; dynamically detects wave size, 64-bit atomics, BDA, Descriptor Indexing, and vendor profiles (`nvidia-h20`, `nvidia-h100`, `nvidia-rtx`, `amd-mi300x`, `amd-rdna`, `generic`).

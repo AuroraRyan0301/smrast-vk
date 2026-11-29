@@ -8,6 +8,24 @@
 //   - Watertight Top-Left Fill-Rule + 4-bit (1/16 px) Subpixel Snapping + DepthBias + DepthClamp + PrimRestart (0x7FC0DEADu)
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_EXT_shader_atomic_int64 : require
+#ifdef SMRAST_USE_BDA
+#extension GL_EXT_buffer_reference : require
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SmIdxBdaU32 { uint d[]; };
+uint sm_read_bda_idx(SmIdxBdaU32 ptr, uint byte_off, uint elem, uint itype) {
+    if (itype == 1u) {
+        uint ii = (byte_off >> 1u) + elem;
+        uint w  = ptr.d[ii >> 1u];
+        return ((ii & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u);
+    } else if (itype == 3u) {
+        uint ii = byte_off + elem;
+        uint w  = ptr.d[ii >> 2u];
+        return (w >> ((ii & 3u) << 3u)) & 0xFFu;
+    } else {
+        uint ii = (byte_off >> 2u) + elem;
+        return ptr.d[ii];
+    }
+}
+#endif
 
 layout(local_size_x = 64) in;
 
@@ -91,6 +109,11 @@ uint  g_flags, g_flags2, g_draw_id12;
 float g_vp_x, g_vp_y, g_vp_w, g_vp_h, g_vp_min_d, g_vp_max_d;
 int   g_sc_x0, g_sc_y0, g_sc_x1, g_sc_y1;
 float g_dbias_const, g_dbias_slope, g_dbias_clamp, g_min_db, g_max_db;
+#ifdef SMRAST_USE_BDA
+bool  g_idx_reuse = false;
+uint  g_idx_bda_lo = 0u, g_idx_bda_hi = 0u, g_idx_byte_off = 0u, g_idx_first = 0u, g_idx_type = 0u, g_idx_min = 0u;
+bool  g_idx_prestart = false;
+#endif
 
 bool depth_pass(float d, float ref_d, uint op) {
     if (op == 0u) return false;
@@ -273,12 +296,26 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
                     (i2 & 0x7FFFFFu) | (((prim_id >> 18u) & 0x1FFu) << 23u),
                     (uint(maxy) & 0xFFFFu) | ((g_draw_id12 & 0xFFFu) << 16u) | (is_front ? 0x80000000u : 0u));
 
-    // v0.7 Fused Quad FS Fast-Path (bit 17 = 131072u): writes TriSetup[0..7] directly for FS — ZERO Fine, ZERO VisBuf, ZERO Indirect!
+    // v1.5 Precomputed-Edge Fused Quad FS Fast-Path (bit 17 = 131072u):
+    //   1 single Bin WG computes clipped TriSetup[0..15] + canonical edges [17..32] + full-screen cover flag [16]
+    //   so all 8,160 FS WGs run with ZERO barriers, ZERO shared memory, and ZERO sm_make_edge branches!
     if ((g_flags & 131072u) != 0u) {
         // Pack painter's order (tid & 0x7Fu) into bits 24..30 so overlapping 2-tri draws obey API draw order!
         ts.idx.w = (ts.idx.w & 0x80FFFFFFu) | ((tid & 0x7Fu) << 24u);
         uint slot = atomicAdd(s_out_n, 1u);
-        if (slot < 8u) tris[slot] = ts;
+        if (slot < 16u) {
+            tris[slot] = ts;
+            TriSetup pe;
+            pe.v0   = make_edge(s1, s2);
+            pe.v1   = make_edge(s2, s0);
+            pe.v2   = make_edge(s0, s1);
+            pe.area = vec4(inv_area, float(minx), float(miny), float(maxx));
+            uint tl_m = (is_top_left(s2 - s1) ? 1u : 0u) |
+                        (is_top_left(s0 - s2) ? 2u : 0u) |
+                        (is_top_left(s1 - s0) ? 4u : 0u);
+            pe.idx  = uvec4(tl_m, uint(maxy), ts.idx.w, 0u);
+            tris[17u + slot] = pe;
+        }
         return;
     }
 
@@ -402,6 +439,50 @@ void run_one_tri(uint tid, uint meta_idx, bool small_coop, uint eff_tpi, uint ef
     uint topo = ((g_flags >> 8u) & 7u) | (((g_flags2 >> 18u) & 1u) << 3u);
     bool last_pv = (g_flags2 & 1u) != 0u;
     uint i0, i1, i2;
+#ifdef SMRAST_USE_BDA
+    if (g_idx_reuse && topo <= 2u) {
+        SmIdxBdaU32 iptr = SmIdxBdaU32(packUint2x32(uvec2(g_idx_bda_lo, g_idx_bda_hi)));
+        uint sent = (g_idx_type == 1u) ? 0xFFFFu : ((g_idx_type == 3u) ? 0xFFu : 0xFFFFFFFFu);
+        uint p0, p1, p2;
+        if (topo == 0u) {
+            if (!last_pv) { p0 = tri_local * 3u;      p1 = p0 + 1u;           p2 = p0 + 2u; }
+            else          { p0 = tri_local * 3u + 2u; p1 = tri_local * 3u;    p2 = tri_local * 3u + 1u; }
+        } else if (topo == 1u) {
+            uint parity = tri_local & 1u;
+            if (g_idx_prestart && tri_local > 0u) {
+                uint strip_start = 0u;
+                uint back_lim = min(tri_local, 256u);
+                for (uint bk = 1u; bk <= back_lim; ++bk) {
+                    if (sm_read_bda_idx(iptr, g_idx_byte_off, g_idx_first + tri_local - bk, g_idx_type) == sent) {
+                        strip_start = tri_local - bk + 1u;
+                        break;
+                    }
+                }
+                parity = (tri_local - strip_start) & 1u;
+            }
+            if (parity == 0u) {
+                if (!last_pv) { p0 = tri_local;      p1 = tri_local + 1u; p2 = tri_local + 2u; }
+                else          { p0 = tri_local + 2u; p1 = tri_local;      p2 = tri_local + 1u; }
+            } else {
+                if (!last_pv) { p0 = tri_local;      p1 = tri_local + 2u; p2 = tri_local + 1u; }
+                else          { p0 = tri_local + 2u; p1 = tri_local + 1u; p2 = tri_local;      }
+            }
+        } else {
+            if (!last_pv) { p0 = tri_local + 1u; p1 = tri_local + 2u; p2 = 0u; }
+            else          { p0 = tri_local + 2u; p1 = 0u;             p2 = tri_local + 1u; }
+        }
+        uint r0 = sm_read_bda_idx(iptr, g_idx_byte_off, g_idx_first + p0, g_idx_type);
+        uint r1 = sm_read_bda_idx(iptr, g_idx_byte_off, g_idx_first + p1, g_idx_type);
+        uint r2 = sm_read_bda_idx(iptr, g_idx_byte_off, g_idx_first + p2, g_idx_type);
+        if (g_idx_prestart && (r0 == sent || r1 == sent || r2 == sent)) return;
+        if (r0 < g_idx_min || r1 < g_idx_min || r2 < g_idx_min) return;
+        uint o0 = r0 - g_idx_min, o1 = r1 - g_idx_min, o2 = r2 - g_idx_min;
+        if (o0 >= eff_vpi || o1 >= eff_vpi || o2 >= eff_vpi) return;
+        i0 = vbase + o0;
+        i1 = vbase + o1;
+        i2 = vbase + o2;
+    } else
+#endif
     if (topo == 0u) {
         if (!last_pv) {
             i0 = vbase + tri_local * 3u + 0u;
@@ -652,7 +733,7 @@ void main() {
         bool uni_state = (pc.flags2 & 65536u) != 0u;
         if (uni_state) {
             g_flags       = pc.flags;
-            g_flags2      = pc.flags2 & ~98304u;
+            g_flags2      = pc.flags2 & ~(98304u | 4194304u);
             g_vp_x        = pc.vp_x;
             g_vp_y        = pc.vp_y;
             g_vp_w        = pc.vp_w;
@@ -672,6 +753,12 @@ void main() {
         bool batch_hiz = ((pc.flags & 8192u) != 0u) && ((pc.flags2 & 4096u) == 0u);
         uint batch_dop = (pc.flags >> 4u) & 7u;
         bool batch_d2d = (pc.flags & 32768u) != 0u;
+#ifdef SMRAST_USE_BDA
+        bool mega_idx_en = (pc.flags2 & 4194304u) != 0u;
+        SmIdxBdaU32 mega_idx_ptr = mega_idx_en
+            ? SmIdxBdaU32(packUint2x32(uvec2(disp_cmds[4814u], disp_cmds[4815u])))
+            : SmIdxBdaU32(0ul);
+#endif
         for (uint ws_it = 0u; ws_it < 65536u; ++ws_it) {
             if (gl_LocalInvocationIndex == 0u) {
                 uint cb = atomicAdd(disp_cmds[4227u], 64u); // SM_DC_WS_MEGA_BIN
@@ -729,6 +816,23 @@ void main() {
                     uint draw_tpi = mega_meta_raw[m + 25u];
                     uint draw_vpi = mega_meta_raw[m + 26u];
                     uint draw_cvb = mega_meta_raw[m + 27u];
+#ifdef SMRAST_USE_BDA
+                    g_idx_reuse = false;
+                    if (mega_idx_en) {
+                        uint ib = (mega_base + lo) * 8u;
+                        uint ifl = mega_idx_ptr.d[ib + 4u];
+                        if ((ifl & 16u) != 0u) {
+                            g_idx_reuse    = true;
+                            g_idx_bda_lo   = mega_idx_ptr.d[ib + 0u];
+                            g_idx_bda_hi   = mega_idx_ptr.d[ib + 1u];
+                            g_idx_byte_off = mega_idx_ptr.d[ib + 2u];
+                            g_idx_first    = mega_idx_ptr.d[ib + 3u];
+                            g_idx_type     = ifl & 3u;
+                            g_idx_prestart = (ifl & 4u) != 0u;
+                            g_idx_min      = mega_idx_ptr.d[ib + 5u];
+                        }
+                    }
+#endif
                     run_one_tri(gid - draw_tb, meta_idx, false, draw_tpi, draw_vpi, draw_cvb, draw_tb);
                 }
             }
@@ -795,6 +899,21 @@ void main() {
     }
 
     uint tid = gl_GlobalInvocationID.x;
+#ifdef SMRAST_USE_BDA
+    g_idx_reuse = false;
+    if ((pc.flags2 & 4194304u) != 0u && disp_cmds[4803u] != 0u) {
+        g_idx_reuse    = true;
+        g_idx_min      = disp_cmds[4808u];
+        eff_vpi        = disp_cmds[4809u];
+        g_idx_first    = disp_cmds[4810u];
+        uint tf        = disp_cmds[4811u];
+        g_idx_type     = tf & 3u;
+        g_idx_prestart = (tf & 256u) != 0u;
+        g_idx_bda_lo   = disp_cmds[4812u];
+        g_idx_bda_hi   = disp_cmds[4813u];
+        g_idx_byte_off = disp_cmds[4817u];
+    }
+#endif
     if (tid < eff_tri_count) {
         run_one_tri(tid, meta_idx, small_coop || fused_quad, eff_tpi, eff_vpi, eff_cv_base, eff_ts_base);
     }
@@ -802,7 +921,108 @@ void main() {
     if (fused_quad) {
         barrier();
         if (gl_LocalInvocationIndex == 0u) {
-            tris[8u].idx.x = min(s_out_n, 8u);
+            uint nout = min(s_out_n, 16u);
+            tris[16u].idx.x = nout;
+            uint full_cov = 0u;
+            bool sc_full = (pc.width > 0u && pc.height > 0u &&
+                            g_sc_x0 <= 0 && g_sc_y0 <= 0 &&
+                            g_sc_x1 >= int(pc.width) && g_sc_y1 >= int(pc.height));
+            float cx0 = 0.5, cy0 = 0.5;
+            float cx1 = float(pc.width) - 0.5, cy1 = float(pc.height) - 0.5;
+            if (nout == 1u && sc_full) {
+                TriSetup pe = tris[17u];
+                if (pe.area.y <= 0.0 && pe.area.z <= 0.0 &&
+                    pe.area.w >= float(pc.width - 1u) && pe.idx.y >= (pc.height - 1u)) {
+                    vec4 e0 = pe.v0, e1 = pe.v1, e2 = pe.v2;
+                    float c00 = min(min(e0.z*(cy0-e0.y)-e0.w*(cx0-e0.x), e1.z*(cy0-e1.y)-e1.w*(cx0-e1.x)), e2.z*(cy0-e2.y)-e2.w*(cx0-e2.x));
+                    float c10 = min(min(e0.z*(cy0-e0.y)-e0.w*(cx1-e0.x), e1.z*(cy0-e1.y)-e1.w*(cx1-e1.x)), e2.z*(cy0-e2.y)-e2.w*(cx1-e2.x));
+                    float c01 = min(min(e0.z*(cy1-e0.y)-e0.w*(cx0-e0.x), e1.z*(cy1-e1.y)-e1.w*(cx0-e1.x)), e2.z*(cy1-e2.y)-e2.w*(cx0-e2.x));
+                    float c11 = min(min(e0.z*(cy1-e0.y)-e0.w*(cx1-e0.x), e1.z*(cy1-e1.y)-e1.w*(cx1-e1.x)), e2.z*(cy1-e2.y)-e2.w*(cx1-e2.x));
+                    if (min(min(c00, c10), min(c01, c11)) > 0.0) full_cov = 1u;
+                }
+            } else if (nout == 2u && sc_full && (g_flags2 & 8388608u) == 0u) {
+                // Exact Convex Affine 2-Tri Fullscreen Quad Check (covers 99% of post-process TRIANGLE_STRIP/LIST/FAN quads!):
+                TriSetup t0 = tris[0u], t1 = tris[1u];
+                TriSetup p0 = tris[17u], p1 = tris[18u];
+                float w0 = t0.v0.w;
+                float weps = 1e-6 * max(1.0, abs(w0));
+                bool w_eq = ((t0.idx.w ^ t1.idx.w) & 0x80000000u) == 0u &&
+                            abs(t0.v1.w - w0) <= weps && abs(t0.v2.w - w0) <= weps &&
+                            abs(t1.v0.w - w0) <= weps && abs(t1.v1.w - w0) <= weps && abs(t1.v2.w - w0) <= weps;
+                if (w_eq) {
+                    vec3 a_pos[3] = vec3[3](t0.v0.xyz, t0.v1.xyz, t0.v2.xyz);
+                    vec3 b_pos[3] = vec3[3](t1.v0.xyz, t1.v1.xyz, t1.v2.xyz);
+                    uint a_vi[3]  = uint[3](t0.idx.x & 0x7FFFFFu, t0.idx.y & 0x7FFFFFu, t0.idx.z & 0x7FFFFFu);
+                    uint b_vi[3]  = uint[3](t1.idx.x & 0x7FFFFFu, t1.idx.y & 0x7FFFFFu, t1.idx.z & 0x7FFFFFu);
+                    uint sh_a_mask = 0u, sh_b_mask = 0u, sh_cnt = 0u;
+                    vec2 sd0 = vec2(0.0), sd1 = vec2(0.0);
+                    for (uint ia = 0u; ia < 3u; ++ia) {
+                        for (uint ib = 0u; ib < 3u; ++ib) {
+                            if ((sh_b_mask & (1u << ib)) != 0u) continue;
+                            vec3 d = abs(a_pos[ia] - b_pos[ib]);
+                            if (d.x < 1e-4 && d.y < 1e-4 && d.z < 1e-5) {
+                                bool vmatch = true;
+                                if (a_vi[ia] != b_vi[ib]) {
+                                    uint ba = a_vi[ia] * pc.vert_stride_vec4, bb = b_vi[ib] * pc.vert_stride_vec4;
+                                    for (uint k = 1u; k < pc.vert_stride_vec4; ++k) {
+                                        if (any(greaterThan(abs(clip_verts[ba + k] - clip_verts[bb + k]), vec4(1e-5)))) { vmatch = false; break; }
+                                    }
+                                }
+                                if (vmatch) {
+                                    sh_a_mask |= (1u << ia); sh_b_mask |= (1u << ib);
+                                    if (sh_cnt == 0u) sd0 = a_pos[ia].xy; else sd1 = a_pos[ia].xy;
+                                    sh_cnt++;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (sh_cnt == 2u) {
+                        uint ia_opp = ((sh_a_mask & 1u) == 0u) ? 0u : (((sh_a_mask & 2u) == 0u) ? 1u : 2u);
+                        uint ib_opp = ((sh_b_mask & 1u) == 0u) ? 0u : (((sh_b_mask & 2u) == 0u) ? 1u : 2u);
+                        vec2 q0 = sd0, q1 = a_pos[ia_opp].xy, q2 = sd1, q3 = b_pos[ib_opp].xy;
+                        vec2 d0 = q1 - q0, d1 = q2 - q1, d2 = q3 - q2, d3 = q0 - q3;
+                        float cr0 = d0.x*d1.y - d0.y*d1.x, cr1 = d1.x*d2.y - d1.y*d2.x;
+                        float cr2 = d2.x*d3.y - d2.y*d3.x, cr3 = d3.x*d0.y - d3.y*d0.x;
+                        bool convex = (cr0 > 1e-4 && cr1 > 1e-4 && cr2 > 1e-4 && cr3 > 1e-4) ||
+                                      (cr0 < -1e-4 && cr1 < -1e-4 && cr2 < -1e-4 && cr3 < -1e-4);
+                        if (convex) {
+                            vec2 corners[4] = vec2[4](vec2(cx0, cy0), vec2(cx1, cy0), vec2(cx0, cy1), vec2(cx1, cy1));
+                            bool all_cov = true;
+                            for (uint ci = 0u; ci < 4u; ++ci) {
+                                float x = corners[ci].x, y = corners[ci].y;
+                                uint m0 = p0.idx.x, m1 = p1.idx.x;
+                                float e00 = p0.v0.z*(y-p0.v0.y)-p0.v0.w*(x-p0.v0.x);
+                                float e01 = p0.v1.z*(y-p0.v1.y)-p0.v1.w*(x-p0.v1.x);
+                                float e02 = p0.v2.z*(y-p0.v2.y)-p0.v2.w*(x-p0.v2.x);
+                                bool in0 = (((m0&1u)!=0u)?(e00>=0.0):(e00>0.0)) && (((m0&2u)!=0u)?(e01>=0.0):(e01>0.0)) && (((m0&4u)!=0u)?(e02>=0.0):(e02>0.0));
+                                float e10 = p1.v0.z*(y-p1.v0.y)-p1.v0.w*(x-p1.v0.x);
+                                float e11 = p1.v1.z*(y-p1.v1.y)-p1.v1.w*(x-p1.v1.x);
+                                float e12 = p1.v2.z*(y-p1.v2.y)-p1.v2.w*(x-p1.v2.x);
+                                bool in1 = (((m1&1u)!=0u)?(e10>=0.0):(e10>0.0)) && (((m1&2u)!=0u)?(e11>=0.0):(e11>0.0)) && (((m1&4u)!=0u)?(e12>=0.0):(e12>0.0));
+                                if (!in0 && !in1) { all_cov = false; break; }
+                            }
+                            if (all_cov) {
+                                float fx = q3.x, fy = q3.y;
+                                float l0 = (p0.v0.z*(fy-p0.v0.y) - p0.v0.w*(fx-p0.v0.x)) * t0.area.x;
+                                float l1 = (p0.v1.z*(fy-p0.v1.y) - p0.v1.w*(fx-p0.v1.x)) * t0.area.x;
+                                float l2 = 1.0 - l0 - l1;
+                                float pred_z = t0.v0.z + (t0.v1.z - t0.v0.z)*l1 + (t0.v2.z - t0.v0.z)*l2;
+                                bool affine_ok = abs(pred_z - b_pos[ib_opp].z) < 1e-5;
+                                uint b0 = a_vi[0]*pc.vert_stride_vec4, b1 = a_vi[1]*pc.vert_stride_vec4, b2 = a_vi[2]*pc.vert_stride_vec4;
+                                uint bo = b_vi[ib_opp]*pc.vert_stride_vec4;
+                                for (uint k = 1u; affine_ok && k < pc.vert_stride_vec4; ++k) {
+                                    vec4 v0k = clip_verts[b0 + k];
+                                    vec4 pv = v0k + (clip_verts[b1 + k] - v0k)*l1 + (clip_verts[b2 + k] - v0k)*l2;
+                                    if (any(greaterThan(abs(pv - clip_verts[bo + k]), vec4(1e-5)))) affine_ok = false;
+                                }
+                                if (affine_ok) full_cov = 1u;
+                            }
+                        }
+                    }
+                }
+            }
+            tris[16u].idx.y = full_cov;
         }
     } else if (small_coop) {
         barrier();

@@ -100,9 +100,13 @@ void main() {
             }
         }
         if (pc.topo_code > 0u) {
-            uint M = min(pc.topo_code, 64u);
+            uint M = min(pc.topo_code & 0xFFu, 64u);
+            uint nlay = min((pc.topo_code >> 8u) & 0xFu, 6u);
             if (lid < M * 4u) {
                 disp_cmds[5120u + lid] = ((lid & 3u) == 1u || (lid & 3u) == 2u) ? 1u : 0u;
+                for (uint lay = 1u; lay < nlay; ++lay) {
+                    disp_cmds[6144u + (lay - 1u) * 256u + lid] = ((lid & 3u) == 1u || (lid & 3u) == 2u) ? 1u : 0u;
+                }
             }
             uint tot_k = min(pc.vs_ubo_word_off, 2048u);
             uint n_d2m = (tot_k + 3u) >> 2u;
@@ -205,9 +209,13 @@ void main() {
                 disp_cmds[4256u + z] = 0u;
             }
             if (pc.topo_code > 0u) {
-                uint M = min(pc.topo_code, 64u);
+                uint M = min(pc.topo_code & 0xFFu, 64u);
+                uint nlay = min((pc.topo_code >> 8u) & 0xFu, 6u);
                 if (lid < M * 4u) {
                     disp_cmds[5120u + lid] = ((lid & 3u) == 1u || (lid & 3u) == 2u) ? 1u : 0u;
+                    for (uint lay = 1u; lay < nlay; ++lay) {
+                        disp_cmds[6144u + (lay - 1u) * 256u + lid] = ((lid & 3u) == 1u || (lid & 3u) == 2u) ? 1u : 0u;
+                    }
                 }
                 uint tot_k = min(pc.indexed, 2048u);
                 uint n_d2m = (tot_k + 3u) >> 2u;

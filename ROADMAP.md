@@ -4,7 +4,7 @@
 - [x] MIT License, `ARCHITECTURE.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, GitHub Actions CI
 - [x] Dynamic GPU Capability Probing & Cross-Vendor Backend Profiles (`smrast_caps`)
 - [x] SPIR-V IR Fragment Semantic Analysis & Correctness-First Dual-Pipeline Dispatch (`smrast_dispatch`)
-- [x] Automated Regression + Differential Testing Suite (`scripts/run_conformance_suite.sh`, `16/16` PASS, `0` pixel diff vs Reference)
+- [x] Automated Regression + Differential Testing Suite (`scripts/run_conformance_suite.sh`, `17/17` PASS, `0` pixel diff vs Reference)
 - [x] Khronos `VK-GL-CTS` (`vulkan-cts-1.3.9.2`) headless build & 36-module (`16,442`-case) Conformance Dashboard (`docs/CTS_DASHBOARD.md`: **`16,432 / 16,432` = `100.00%`** excl. `10` unavoidable spec/backend-driver NotSupported, `0` Failed, `0` Crashes, `0` solvable NS remaining)
 - [x] Closed all 36 core CTS modules to `100.0%` AND cleared all `235` solvable `NotSupported` cases: Depth (`1,780/1,780`), Stencil (`12,288/12,288`), Blend + Dual-Source (`298/298`), Vertex Input Single (`428/428`, incl. `*_SRGB` & `storageInputOutput16`/FP16), Indirect Draw (`358/358`), Dynamic Rendering (`15/15`), RenderPass Subpasses + Load/Store Op None (`136/136`, incl. `D16_UNORM_S8_UINT`), Primitives (`211/211`, full `VK_EXT/KHR_line_rasterization`) + Flatshading (`15/15`) + Provoking Vertex / XFB (`63/63`), User Clip/Cull + `TCS`/`TES`/`GS` (`256/256`), Geometry Basic (`16/16`), Compute Basic (`51/51`, incl. dedicated compute-only `qf[1]` + secondary CB dispatch), and GLSL Derivatives (`132/132`)
 
@@ -19,7 +19,8 @@
 - [ ] Verify full conformance suite on NVIDIA RTX (consumer), NVIDIA H100, and AMD RDNA / MI300X (Wave64)
 
 ## Phase 3: Ecosystem, Mesh Shaders & Async Compute
-- [ ] Vertex-reuse indexed shading cache (`VS` deduplication), `VK_EXT_mesh_shader`, and `VK_EXT_descriptor_buffer` compute lowering
+- [x] GPU-driven indexed VS vertex reuse cache (`shaders/smrast_idx_scan.comp` + `smrast_bin_bda.comp.spv`), per-layer Nanite Multi-FS active-tile compaction, and SPIR-V Specialization-Constant 3-mode FS (`v1.5.0`)
+- [ ] `VK_EXT_mesh_shader` and `VK_EXT_descriptor_buffer` compute lowering
 - [ ] Async Compute Queue overlap across multi-queue compute families (`qf[2]` 8× queues)
 - [ ] Headless rendering & synthetic data generation (RGB / Depth / Instance ID) reference examples, zero-copy DMA-BUF/NVENC streaming, and Capture/Replay diagnostic tooling
 - [ ] Upstream collaboration & RFCs with the Mesa / Vulkan open-source community

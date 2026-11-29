@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 mkdir -p build
-for s in smrast_clear smrast_bin smrast_prim_bin smrast_fine smrast_indirect_prep smrast_depth_only smrast_blit smrast_hiz_update; do
+for s in smrast_clear smrast_bin smrast_prim_bin smrast_fine smrast_indirect_prep smrast_idx_scan smrast_depth_only smrast_blit smrast_hiz_update smrast_xfb; do
     glslangValidator -V --target-env vulkan1.3 "shaders/${s}.comp" -o "build/${s}.comp.spv"
 done
+glslangValidator -V --target-env vulkan1.3 -DSMRAST_USE_BDA=1 shaders/smrast_bin.comp -o build/smrast_bin_bda.comp.spv
 g++ -O3 -std=c++17 -fPIC -shared -Wl,--no-undefined \
     -Iinclude -I/usr/include/spirv_cross \
     -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-parameter -Wno-unused-function \
