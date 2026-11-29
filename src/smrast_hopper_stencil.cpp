@@ -859,14 +859,15 @@ MASK_LOOP:
     selp.u32 %r62, 1, 0, %p2; selp.u32 %r63, 1, 0, %p3; selp.u32 %r62, %r62, %r63, %p1;
     setp.ne.u32 %p1, %r62, 0; @%p1 bra MASK_LOOP;
 
-    // Interpolate d = clamp(l0*z0 + l1*z1 + l2*z2, 0.0, 1.0)
+    // Canonical depth d = clamp(z0 + (z1-z0)*l1 + (z2-z0)*l2, 0.0, 1.0)
     mov.u32 %r58, s_zinv; add.u32 %r58, %r58, %r57;
     ld.shared.v4.f32 {%f24, %f25, %f26, %f27}, [%r58];
     mul.f32 %f34, %f31, %f27; // l0
     mul.f32 %f35, %f32, %f27; // l1
     sub.f32 %f36, 1.0, %f34; sub.f32 %f36, %f36, %f35; // l2
-    mul.f32 %f37, %f34, %f24;
-    fma.rn.f32 %f37, %f35, %f25, %f37;
+    sub.f32 %f25, %f25, %f24;
+    sub.f32 %f26, %f26, %f24;
+    fma.rn.f32 %f37, %f35, %f25, %f24;
     fma.rn.f32 %f37, %f36, %f26, %f37;
     max.f32 %f37, %f37, 0.0; min.f32 %f37, %f37, 1.0; // d
     setp.ge.f32 %p1, %f37, 0.0; setp.le.f32 %p2, %f37, 1.0; and.pred %p1, %p1, %p2;
@@ -925,18 +926,11 @@ DP_N4:
     setp.eq.u32 %p1, %r23, 5; @!%p1 bra DP_N5; setp.neu.f32 %p2, %f37, %f14; selp.u32 %r75, 1, 0, %p2; bra DP_DONE;
 DP_N5:
     setp.eq.u32 %p1, %r23, 7; @%p1 bra DP_DONE;
-    mov.b32 %r76, %f37; and.b32 %r76, %r76, 0x7FFFFFFF; // du
-    mov.b32 %r77, %f14; and.b32 %r77, %r77, 0x7FFFFFFF; // ru
-    setp.eq.u32 %p1, %r23, 2; @!%p1 bra DP_N2;
-        setp.ge.u32 %p2, %r76, %r77;
-        sub.u32 %r78, %r76, %r77; sub.u32 %r79, %r77, %r76;
-        selp.u32 %r78, %r78, %r79, %p2;
-        setp.le.u32 %p2, %r78, 16; selp.u32 %r75, 1, 0, %p2; bra DP_DONE;
+    setp.eq.u32 %p1, %r23, 2; @!%p1 bra DP_N2; setp.eq.f32 %p2, %f37, %f14; selp.u32 %r75, 1, 0, %p2; bra DP_DONE;
 DP_N2:
-    setp.eq.u32 %p1, %r23, 3; @!%p1 bra DP_N3;
-        add.u32 %r78, %r77, 16; setp.le.u32 %p2, %r76, %r78; selp.u32 %r75, 1, 0, %p2; bra DP_DONE;
+    setp.eq.u32 %p1, %r23, 3; @!%p1 bra DP_N3; setp.le.f32 %p2, %f37, %f14; selp.u32 %r75, 1, 0, %p2; bra DP_DONE;
 DP_N3:
-    add.u32 %r78, %r76, 16; setp.ge.u32 %p2, %r78, %r77; selp.u32 %r75, 1, 0, %p2;
+    setp.ge.f32 %p2, %f37, %f14; selp.u32 %r75, 1, 0, %p2;
 DP_DONE:
 
     // Select sop: !spass -> fail[3..5], dpass -> pass[6..8], else -> dfail[9..11]
@@ -997,16 +991,11 @@ OWD_N4:
         setp.eq.u32 %p1, %r23, 5; @!%p1 bra OWD_N5; setp.neu.f32 %p2, %f15, %f14; selp.u32 %r75, 1, 0, %p2; bra OWD_DONE;
 OWD_N5:
         setp.eq.u32 %p1, %r23, 7; @%p1 bra OWD_DONE;
-        mov.b32 %r76, %f15; and.b32 %r76, %r76, 0x7FFFFFFF;
-        mov.b32 %r77, %f14; and.b32 %r77, %r77, 0x7FFFFFFF;
-        setp.eq.u32 %p1, %r23, 2; @!%p1 bra OWD_N2;
-            setp.ge.u32 %p2, %r76, %r77; sub.u32 %r78, %r76, %r77; sub.u32 %r79, %r77, %r76; selp.u32 %r78, %r78, %r79, %p2;
-            setp.le.u32 %p2, %r78, 16; selp.u32 %r75, 1, 0, %p2; bra OWD_DONE;
+        setp.eq.u32 %p1, %r23, 2; @!%p1 bra OWD_N2; setp.eq.f32 %p2, %f15, %f14; selp.u32 %r75, 1, 0, %p2; bra OWD_DONE;
 OWD_N2:
-        setp.eq.u32 %p1, %r23, 3; @!%p1 bra OWD_N3;
-            add.u32 %r78, %r77, 16; setp.le.u32 %p2, %r76, %r78; selp.u32 %r75, 1, 0, %p2; bra OWD_DONE;
+        setp.eq.u32 %p1, %r23, 3; @!%p1 bra OWD_N3; setp.le.f32 %p2, %f15, %f14; selp.u32 %r75, 1, 0, %p2; bra OWD_DONE;
 OWD_N3:
-        add.u32 %r78, %r76, 16; setp.ge.u32 %p2, %r78, %r77; selp.u32 %r75, 1, 0, %p2;
+        setp.ge.f32 %p2, %f15, %f14; selp.u32 %r75, 1, 0, %p2;
 OWD_DONE:
         setp.ne.u32 %p2, %r75, 0;
         bfe.u32 %r77, %r66, 6, 3;
@@ -1467,14 +1456,15 @@ F_MASK_LOOP:
     selp.u32 %r59, 1, 0, %p2; selp.u32 %r60, 1, 0, %p3; selp.u32 %r59, %r59, %r60, %p1;
     setp.ne.u32 %p1, %r59, 0; @%p1 bra F_MASK_LOOP;
 
-    // Depth interpolation
+    // Canonical depth interpolation z0 + (z1-z0)*l1 + (z2-z0)*l2
     mov.u32 %r53, s_zinv; add.u32 %r53, %r53, %r57;
     ld.shared.v4.f32 {%f10, %f11, %f12, %f13}, [%r53];
     mul.f32 %f20, %f17, %f13;
     mul.f32 %f21, %f18, %f13;
     sub.f32 %f22, 1.0, %f20; sub.f32 %f22, %f22, %f21;
-    mul.f32 %f23, %f20, %f10;
-    fma.rn.f32 %f23, %f21, %f11, %f23;
+    sub.f32 %f11, %f11, %f10;
+    sub.f32 %f12, %f12, %f10;
+    fma.rn.f32 %f23, %f21, %f11, %f10;
     fma.rn.f32 %f23, %f22, %f12, %f23;
     max.f32 %f23, %f23, 0.0; min.f32 %f23, %f23, 1.0; // d
     setp.ge.f32 %p1, %f23, 0.0; setp.le.f32 %p2, %f23, 1.0; and.pred %p1, %p1, %p2;
@@ -1530,16 +1520,11 @@ FDP4:
     setp.eq.u32 %p1, %r20, 5; @!%p1 bra FDP5; setp.neu.f32 %p2, %f23, %f3; selp.u32 %r72, 1, 0, %p2; bra FDP_D;
 FDP5:
     setp.eq.u32 %p1, %r20, 7; @%p1 bra FDP_D;
-    mov.b32 %r73, %f23; and.b32 %r73, %r73, 0x7FFFFFFF;
-    mov.b32 %r74, %f3;  and.b32 %r74, %r74, 0x7FFFFFFF;
-    setp.eq.u32 %p1, %r20, 2; @!%p1 bra FDP2;
-        setp.ge.u32 %p2, %r73, %r74; sub.u32 %r75, %r73, %r74; sub.u32 %r76, %r74, %r73; selp.u32 %r75, %r75, %r76, %p2;
-        setp.le.u32 %p2, %r75, 16; selp.u32 %r72, 1, 0, %p2; bra FDP_D;
+    setp.eq.u32 %p1, %r20, 2; @!%p1 bra FDP2; setp.eq.f32 %p2, %f23, %f3; selp.u32 %r72, 1, 0, %p2; bra FDP_D;
 FDP2:
-    setp.eq.u32 %p1, %r20, 3; @!%p1 bra FDP3;
-        add.u32 %r75, %r74, 16; setp.le.u32 %p2, %r73, %r75; selp.u32 %r72, 1, 0, %p2; bra FDP_D;
+    setp.eq.u32 %p1, %r20, 3; @!%p1 bra FDP3; setp.le.f32 %p2, %f23, %f3; selp.u32 %r72, 1, 0, %p2; bra FDP_D;
 FDP3:
-    add.u32 %r75, %r73, 16; setp.ge.u32 %p2, %r75, %r74; selp.u32 %r72, 1, 0, %p2;
+    setp.ge.f32 %p2, %f23, %f3; selp.u32 %r72, 1, 0, %p2;
 FDP_D:
 
     setp.eq.u32 %p1, %r71, 0;
@@ -1610,16 +1595,11 @@ FOWD4:
         setp.eq.u32 %p1, %r20, 5; @!%p1 bra FOWD5; setp.neu.f32 %p2, %f4, %f3; selp.u32 %r72, 1, 0, %p2; bra FOWD_D;
 FOWD5:
         setp.eq.u32 %p1, %r20, 7; @%p1 bra FOWD_D;
-        mov.b32 %r73, %f4; and.b32 %r73, %r73, 0x7FFFFFFF;
-        mov.b32 %r74, %f3; and.b32 %r74, %r74, 0x7FFFFFFF;
-        setp.eq.u32 %p1, %r20, 2; @!%p1 bra FOWD2;
-            setp.ge.u32 %p2, %r73, %r74; sub.u32 %r75, %r73, %r74; sub.u32 %r76, %r74, %r73; selp.u32 %r75, %r75, %r76, %p2;
-            setp.le.u32 %p2, %r75, 16; selp.u32 %r72, 1, 0, %p2; bra FOWD_D;
+        setp.eq.u32 %p1, %r20, 2; @!%p1 bra FOWD2; setp.eq.f32 %p2, %f4, %f3; selp.u32 %r72, 1, 0, %p2; bra FOWD_D;
 FOWD2:
-        setp.eq.u32 %p1, %r20, 3; @!%p1 bra FOWD3;
-            add.u32 %r75, %r74, 16; setp.le.u32 %p2, %r73, %r75; selp.u32 %r72, 1, 0, %p2; bra FOWD_D;
+        setp.eq.u32 %p1, %r20, 3; @!%p1 bra FOWD3; setp.le.f32 %p2, %f4, %f3; selp.u32 %r72, 1, 0, %p2; bra FOWD_D;
 FOWD3:
-        add.u32 %r75, %r73, 16; setp.ge.u32 %p2, %r75, %r74; selp.u32 %r72, 1, 0, %p2;
+        setp.ge.f32 %p2, %f4, %f3; selp.u32 %r72, 1, 0, %p2;
 FOWD_D:
         setp.ne.u32 %p2, %r72, 0;
         bfe.u32 %r74, %r63, 6, 3; bfe.u32 %r75, %r63, 9, 3;

@@ -442,21 +442,10 @@ AFTER_PX_LD:
         and.pred %p21, %p21, %p1;
 
 EFF_REF_D:
+    // Exact IEEE-754 Vulkan depth semantics (0 ULP relaxation)
     mov.f32 %f4, %f3;
-    setp.eq.u32 %p1, %r16, 6;
-    @!%p1 bra CHK_DOP3;
-        setp.gt.u32 %p2, %r26, 16;
-        sub.u32 %r31, %r26, 16; selp.u32 %r31, %r31, 0, %p2;
-        mov.b32 %f4, %r31;
-        bra SET_BEST_D;
-CHK_DOP3:
-    setp.eq.u32 %p1, %r16, 3;
-    @!%p1 bra SET_BEST_D;
-        setp.lt.u32 %p2, %r26, 0x3F7FFFF0;
-        add.u32 %r31, %r26, 16; selp.u32 %r31, %r31, 0x3F800000, %p2;
-        mov.b32 %f4, %r31;
 SET_BEST_D:
-    mov.f32 %f5, %f4;             // best_d = eff_ref_d
+    mov.f32 %f5, %f4;             // best_d = ref_d
     or.pred %p26, %p16, %p18;     // hiz_ord = hiz_less || hiz_greater
     setp.ne.u64 %p1, %rd10, 0xFFFFFFFFFFFFFFFF;
     and.pred %p1, %p1, %p20;
@@ -577,10 +566,8 @@ CLR_SUB_BAR:
         setp.ne.u32 %p1, %r15, 0;
         @%p1 bra HIZ_LT_TIGHT;
         setp.eq.u32 %p1, %r16, 1;
-        @!%p1 bra HIZ_LT_3;
+        @!%p1 bra HIZ_LT_TIGHT;
             setp.ge.f32 %p1, %f23, %f9; @%p1 bra LOAD_BAR; bra HIZ_PASSED;
-HIZ_LT_3:
-            add.u32 %r46, %r29, 16; setp.gt.u32 %p1, %r47, %r46; @%p1 bra LOAD_BAR; bra HIZ_PASSED;
 HIZ_LT_TIGHT:
         setp.gt.f32 %p1, %f23, %f9; @%p1 bra LOAD_BAR; bra HIZ_PASSED;
 
@@ -593,10 +580,8 @@ HIZ_CHK_GT:
         setp.ne.u32 %p1, %r15, 0;
         @%p1 bra HIZ_GT_TIGHT;
         setp.eq.u32 %p1, %r16, 4;
-        @!%p1 bra HIZ_GT_6;
+        @!%p1 bra HIZ_GT_TIGHT;
             setp.le.f32 %p1, %f23, %f8; @%p1 bra LOAD_BAR; bra HIZ_PASSED;
-HIZ_GT_6:
-            add.u32 %r45, %r45, 16; setp.lt.u32 %p1, %r45, %r28; @%p1 bra LOAD_BAR; bra HIZ_PASSED;
 HIZ_GT_TIGHT:
         setp.lt.f32 %p1, %f23, %f8; @%p1 bra LOAD_BAR; bra HIZ_PASSED;
 
@@ -606,10 +591,8 @@ HIZ_CHK_EQ:
         max.f32 %f23, %f23, 0f00000000; min.f32 %f23, %f23, 0f3F800000;
         max.f32 %f24, %f13, %f17; max.f32 %f24, %f24, %f21;
         max.f32 %f24, %f24, 0f00000000; min.f32 %f24, %f24, 0f3F800000;
-        mov.b32 %r45, %f23; and.b32 %r45, %r45, 0x7FFFFFFF;
-        mov.b32 %r46, %f24; and.b32 %r46, %r46, 0x7FFFFFFF;
-        add.u32 %r46, %r46, 16; setp.lt.u32 %p1, %r46, %r28;
-        add.u32 %r48, %r29, 16; setp.gt.u32 %p2, %r45, %r48;
+        setp.lt.f32 %p1, %f24, %f8;
+        setp.gt.f32 %p2, %f23, %f9;
         or.pred %p1, %p1, %p2;
         @%p1 bra LOAD_BAR;
 
@@ -766,13 +749,14 @@ TRI_LOOP:
     selp.u32 %r85, 1, 0, %p2; selp.u32 %r86, 1, 0, %p3; selp.u32 %r85, %r85, %r86, %p1;
     setp.ne.u32 %p1, %r85, 0; @%p1 bra TRI_LOOP;
 
-    // Barycentric depth & NaN guard
+    // Canonical barycentric depth z0 + (z1-z0)*l1 + (z2-z0)*l2 & NaN guard
     mov.u32 %r79, s_zinv; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
     mul.f32 %f39, %f41, %f38;
     mul.f32 %f40, %f43, %f38;
     sub.f32 %f42, 0f3F800000, %f39; sub.f32 %f42, %f42, %f40;
-    mul.f32 %f45, %f39, %f35;
-    fma.rn.f32 %f45, %f40, %f36, %f45;
+    sub.f32 %f36, %f36, %f35;
+    sub.f32 %f37, %f37, %f35;
+    fma.rn.f32 %f45, %f40, %f36, %f35;
     fma.rn.f32 %f45, %f42, %f37, %f45;
     max.f32 %f45, %f45, 0f00000000; min.f32 %f45, %f45, 0f3F800000;
     setp.ge.f32 %p1, %f45, 0f00000000; setp.le.f32 %p2, %f45, 0f3F800000;
@@ -799,11 +783,7 @@ DT_OTHER:
         setp.eq.f32 %p2, %f45, %f3; @%p2 bra TRI_LOOP;
         bra BUILD_CAND;
 DT_EQ:
-    mov.b32 %r84, %f45; and.b32 %r84, %r84, 0x7FFFFFFF;
-    setp.ge.u32 %p1, %r84, %r26;
-    sub.u32 %r85, %r84, %r26; sub.u32 %r86, %r26, %r84;
-    selp.u32 %r85, %r85, %r86, %p1;
-    setp.gt.u32 %p1, %r85, 16; @%p1 bra TRI_LOOP;
+    setp.ne.f32 %p1, %f45, %f3; @%p1 bra TRI_LOOP;
 
 BUILD_CAND:
     and.b32 %r85, %r82, 0x0FFFFFFF; // tid
@@ -1549,12 +1529,13 @@ BP_TRI_LOOP:
     mov.u32 %r79, s_zinv; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
     mul.f32 %f39, %f41, %f38; mul.f32 %f40, %f43, %f38;
     sub.f32 %f42, 0f3F800000, %f39; sub.f32 %f42, %f42, %f40;
-    mul.f32 %f45, %f39, %f35; fma.rn.f32 %f45, %f40, %f36, %f45; fma.rn.f32 %f45, %f42, %f37, %f45;
+    sub.f32 %f36, %f36, %f35; sub.f32 %f37, %f37, %f35;
+    fma.rn.f32 %f45, %f40, %f36, %f35; fma.rn.f32 %f45, %f42, %f37, %f45;
     max.f32 %f45, %f45, 0f00000000; min.f32 %f45, %f45, 0f3F800000;
     setp.ge.f32 %p1, %f45, 0f00000000; setp.le.f32 %p2, %f45, 0f3F800000;
     and.pred %p1, %p1, %p2; @!%p1 bra BP_TRI_LOOP;
 
-    // Depth test against ref_d (if dtest)
+    // Exact IEEE-754 depth test against ref_d (if dtest)
     @!%p13 bra BP_INSERT;
     setp.eq.u32 %p1, %r16, 0; @%p1 bra BP_TRI_LOOP;
     setp.eq.u32 %p1, %r16, 7; @%p1 bra BP_INSERT;
@@ -1564,15 +1545,11 @@ BPD_N1:
 BPD_N4:
     setp.eq.u32 %p1, %r16, 5; @!%p1 bra BPD_N5; setp.neu.f32 %p2, %f45, %f3; @!%p2 bra BP_TRI_LOOP; bra BP_INSERT;
 BPD_N5:
-    mov.b32 %r81, %f45; and.b32 %r81, %r81, 0x7FFFFFFF; // du
-    setp.eq.u32 %p1, %r16, 2; @!%p1 bra BPD_N2;
-        setp.ge.u32 %p2, %r81, %r26; sub.u32 %r84, %r81, %r26; sub.u32 %r86, %r26, %r81;
-        selp.u32 %r84, %r84, %r86, %p2; setp.le.u32 %p2, %r84, 16; @!%p2 bra BP_TRI_LOOP; bra BP_INSERT;
+    setp.eq.u32 %p1, %r16, 2; @!%p1 bra BPD_N2; setp.eq.f32 %p2, %f45, %f3; @!%p2 bra BP_TRI_LOOP; bra BP_INSERT;
 BPD_N2:
-    setp.eq.u32 %p1, %r16, 3; @!%p1 bra BPD_N3;
-        add.u32 %r84, %r26, 16; setp.le.u32 %p2, %r81, %r84; @!%p2 bra BP_TRI_LOOP; bra BP_INSERT;
+    setp.eq.u32 %p1, %r16, 3; @!%p1 bra BPD_N3; setp.le.f32 %p2, %f45, %f3; @!%p2 bra BP_TRI_LOOP; bra BP_INSERT;
 BPD_N3:
-    add.u32 %r84, %r81, 16; setp.ge.u32 %p2, %r84, %r26; @!%p2 bra BP_TRI_LOOP;
+    setp.ge.f32 %p2, %f45, %f3; @!%p2 bra BP_TRI_LOOP;
 
 BP_INSERT:
     // 32-bit insertion sort of %r85 (v = tid) and %r86 (mv = mat_id) into (t0..t5, m_lo/m_hi)

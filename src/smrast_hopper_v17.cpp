@@ -481,10 +481,11 @@ AFTER_IND_PARSE:
 
     @!%p6 bra SCAN_NON_U16;
     // v1.7 Hopper 4x ld.global.nc.v4.u32 + DPX vmin2/vmax2 SIMD scan (32 u16/lane = 1,024 u16/warp/iter, 4.14x faster on cold HBM3!)
-    shr.u32 %r55, %r46, 1;
-    add.u32 %r55, %r55, %r28;        // base_i = (byte_off >> 1) + first_idx
-    mul.wide.u32 %rd16, %r55, 2;
-    add.u64 %rd16, %rd15, %rd16;     // p_start = idx_bda + base_i * 2 (2B-aligned)
+    // Exact byte-addressed offset: p_start = idx_bda + byte_off + first_idx * 2 (audit-safe for any byte_off!)
+    mul.wide.u32 %rd16, %r28, 2;
+    cvt.u64.u32 %rd17, %r46;
+    add.u64 %rd16, %rd16, %rd17;
+    add.u64 %rd16, %rd15, %rd16;     // p_start = idx_bda + byte_off + first_idx * 2
     mul.wide.u32 %rd17, %r27, 2;
     add.u64 %rd17, %rd16, %rd17;     // p_end = p_start + vpi * 2
 
@@ -492,7 +493,10 @@ AFTER_IND_PARSE:
     and.b64 %rd20, %rd20, 0xFFFFFFFFFFFFFFF0; // a0 = ceil16(p_start)
     and.b64 %rd21, %rd17, 0xFFFFFFFFFFFFFFF0; // a1 = floor16(p_end)
 
-    setp.lt.u64 %p8, %rd20, %rd21;   // has 16B-aligned body?
+    and.b32 %r55, %r46, 1;
+    setp.eq.u32 %p9, %r55, 0;
+    setp.lt.u64 %p8, %rd20, %rd21;   // has 16B-aligned body && 2B-aligned byte_off?
+    and.pred %p8, %p8, %p9;
     @%p8 bra U16_ALIGNED_BODY;
 
     // Tiny draw (< 16 u16s without full 16B chunk): 1-shot parallel u16 load across lanes
@@ -1182,13 +1186,14 @@ PIXEL_LOOP:
     selp.u32 %r56, 1, 0, %p7; selp.u32 %r57, 1, 0, %p8; selp.u32 %r56, %r56, %r57, %p6;
     setp.ne.u32 %p6, %r56, 0; @%p6 bra NEXT_TRI;
 
-    // Depth clamp & NaN check (matches smrast_fine.comp lines 578-582)
+    // Canonical depth clamp & NaN check: z0 + (z1-z0)*l1 + (z2-z0)*l2
     mov.u32 %r52, s_zinv; add.u32 %r52, %r52, %r51; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r52];
     mul.f32 %f39, %f41, %f38;     // l0
     mul.f32 %f40, %f43, %f38;     // l1
     sub.f32 %f42, 0f3F800000, %f39; sub.f32 %f42, %f42, %f40; // l2
-    mul.f32 %f45, %f39, %f35;
-    fma.rn.f32 %f45, %f40, %f36, %f45;
+    sub.f32 %f36, %f36, %f35;     // z1 - z0
+    sub.f32 %f37, %f37, %f35;     // z2 - z0
+    fma.rn.f32 %f45, %f40, %f36, %f35;
     fma.rn.f32 %f45, %f42, %f37, %f45;
     max.f32 %f45, %f45, 0f00000000; min.f32 %f45, %f45, 0f3F800000;
     setp.ge.f32 %p6, %f45, 0f00000000;
@@ -1458,24 +1463,10 @@ AFTER_REF_LD:
         and.pred %p21, %p1, %p2;
 
 EFF_REF_D:
-    // 16-ULP cross-pass invariance band for GEQUAL (6) and LEQUAL (3)
+    // Exact IEEE-754 Vulkan depth semantics (0 ULP relaxation)
     mov.f32 %f4, %f3;
-    setp.eq.u32 %p1, %r16, 6;
-    @!%p1 bra CHK_DOP3;
-        setp.gt.u32 %p2, %r26, 16;
-        sub.u32 %r31, %r26, 16;
-        selp.u32 %r31, %r31, 0, %p2;
-        mov.b32 %f4, %r31;
-        bra SET_BEST_D;
-CHK_DOP3:
-    setp.eq.u32 %p1, %r16, 3;
-    @!%p1 bra SET_BEST_D;
-        setp.lt.u32 %p2, %r26, 0x3F7FFFF0; // 0x3F800000 - 16
-        add.u32 %r31, %r26, 16;
-        selp.u32 %r31, %r31, 0x3F800000, %p2;
-        mov.b32 %f4, %r31;
 SET_BEST_D:
-    mov.f32 %f5, %f4;             // best_d = eff_ref_d
+    mov.f32 %f5, %f4;             // best_d = ref_d
     // Initialize my_bkey_p4 (%r88): pre-edge Top-K depth key + 4-ULP margin
     max.f32 %f10, %f5, 0f00000000; min.f32 %f10, %f10, 0f3F800000;
     mov.b32 %r88, %f10; and.b32 %r88, %r88, 0x7FFFFFFF;
@@ -1566,15 +1557,13 @@ CLR_SUB_BAR:
     ld.global.nc.v4.f32 {%f15, %f16, %f17, %f18}, [%rd15+16]; // s1.x, s1.y, z1, invw1
     ld.global.nc.v4.f32 {%f19, %f20, %f21, %f22}, [%rd15+32]; // s2.x, s2.y, z2, invw2
 
-    // Hi-Z Pre-Cull + Precompute tri_best_key (%r47) for pre-edge depth reject!
+    // Exact IEEE-754 Hi-Z Pre-Cull + Precompute tri_best_key (%r47) for pre-edge depth reject!
     @!%p16 bra HIZ_CHK_GT;
         min.f32 %f23, %f13, %f17; min.f32 %f23, %f23, %f21;
         max.f32 %f23, %f23, 0f00000000; min.f32 %f23, %f23, 0f3F800000; // tri_min_z
         mov.b32 %r47, %f23; and.b32 %r47, %r47, 0x7FFFFFFF;             // tri_best_key (LESS)
         @%p19 setp.ge.f32 %p1, %f23, %f9;
-        @%p19 bra HIZ_DO_CULL;
-        add.u32 %r46, %r29, 16;
-        setp.gt.u32 %p1, %r47, %r46;
+        @!%p19 setp.gt.f32 %p1, %f23, %f9;
         bra HIZ_DO_CULL;
 
 HIZ_CHK_GT:
@@ -1584,9 +1573,7 @@ HIZ_CHK_GT:
         mov.b32 %r45, %f23; and.b32 %r45, %r45, 0x7FFFFFFF;
         sub.u32 %r47, 0x3F800000, %r45;                                 // tri_best_key (GREATER)
         @%p19 setp.le.f32 %p1, %f23, %f8;
-        @%p19 bra HIZ_DO_CULL;
-        add.u32 %r45, %r45, 16;
-        setp.lt.u32 %p1, %r45, %r28;
+        @!%p19 setp.lt.f32 %p1, %f23, %f8;
         bra HIZ_DO_CULL;
 
 HIZ_CHK_EQ:
@@ -1594,10 +1581,8 @@ HIZ_CHK_EQ:
     max.f32 %f23, %f23, 0f00000000; min.f32 %f23, %f23, 0f3F800000;
     max.f32 %f24, %f13, %f17; max.f32 %f24, %f24, %f21;
     max.f32 %f24, %f24, 0f00000000; min.f32 %f24, %f24, 0f3F800000;
-    mov.b32 %r45, %f23; and.b32 %r45, %r45, 0x7FFFFFFF; // tmin_u
-    mov.b32 %r46, %f24; and.b32 %r46, %r46, 0x7FFFFFFF; // tmax_u
-    add.u32 %r46, %r46, 16; setp.lt.u32 %p1, %r46, %r28;
-    add.u32 %r47, %r29, 16; setp.gt.u32 %p2, %r45, %r47;
+    setp.lt.f32 %p1, %f24, %f8;
+    setp.gt.f32 %p2, %f23, %f9;
     or.pred %p1, %p1, %p2;
     mov.u32 %r47, 0; // EQUAL: never rejected by s_tkey
 
@@ -1777,13 +1762,14 @@ TRI_LOOP:
     selp.u32 %r85, 1, 0, %p2; selp.u32 %r86, 1, 0, %p3; selp.u32 %r85, %r85, %r86, %p1;
     setp.ne.u32 %p1, %r85, 0; @%p1 bra TRI_LOOP;
 
-    // Interpolate depth & NaN check
+    // Canonical interpolate depth z0 + (z1-z0)*l1 + (z2-z0)*l2 & NaN check
     mov.u32 %r79, s_zinv; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
     mul.f32 %f39, %f41, %f38;     // l0
     mul.f32 %f40, %f43, %f38;     // l1
     sub.f32 %f42, 0f3F800000, %f39; sub.f32 %f42, %f42, %f40; // l2
-    mul.f32 %f45, %f39, %f35;
-    fma.rn.f32 %f45, %f40, %f36, %f45;
+    sub.f32 %f36, %f36, %f35;     // z1 - z0
+    sub.f32 %f37, %f37, %f35;     // z2 - z0
+    fma.rn.f32 %f45, %f40, %f36, %f35;
     fma.rn.f32 %f45, %f42, %f37, %f45;
     max.f32 %f45, %f45, 0f00000000; min.f32 %f45, %f45, 0f3F800000;
     setp.ge.f32 %p1, %f45, 0f00000000;
@@ -1808,12 +1794,7 @@ DTEST_GT:
         bra BUILD_CAND;
 
 DTEST_EQ:
-    mov.b32 %r84, %f45; and.b32 %r84, %r84, 0x7FFFFFFF;
-    setp.ge.u32 %p1, %r84, %r26;
-    sub.u32 %r85, %r84, %r26;
-    sub.u32 %r86, %r26, %r84;
-    selp.u32 %r85, %r85, %r86, %p1;
-    setp.gt.u32 %p1, %r85, 16;
+    setp.ne.f32 %p1, %f45, %f3;
     @%p1 bra TRI_LOOP;
 
 BUILD_CAND:

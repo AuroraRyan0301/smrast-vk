@@ -176,6 +176,7 @@ SINGLE_CNT_OK:
             st.shared.u32 [s_dm+48], %r28;
             st.shared.u32 [s_dm+52], %r29;
             st.shared.u32 [s_dm+56], %r21;
+            st.shared.u32 [s_dm+60], 0;
 SINGLE_NO_IDX:
         st.shared.u32 [s_dm+28], %r19;
 
@@ -260,6 +261,7 @@ DM_NO_SEEN:
                 and.b32 %r31, %r30, 3;            st.shared.u32 [s_dm+48], %r31;
                 bfe.u32 %r31, %r30, 2, 1;         st.shared.u32 [s_dm+52], %r31;
                 ld.global.nc.u32 %r31, [%rd8+20]; st.shared.u32 [s_dm+56], %r31;
+                ld.global.nc.u32 %r31, [%rd8+28]; st.shared.u32 [s_dm+60], %r31;
 DM_NO_IDX:
             st.shared.u32 [s_dm+28], %r29;
 CHUNK_BAR:
@@ -309,6 +311,7 @@ LOAD_SDM:
     ld.shared.u32 %r36, [s_dm+48];
     ld.shared.u32 %r37, [s_dm+52];
     ld.shared.u32 %r38, [s_dm+56];
+    ld.shared.u32 %r49, [s_dm+60];
     bra GOT_DRAW_META;
 
 PER_THREAD_BS:
@@ -359,6 +362,7 @@ PT_NO_SEEN:
         and.b32 %r36, %r42, 3;
         bfe.u32 %r37, %r42, 2, 1;
         ld.global.nc.u32 %r38, [%rd8+20];
+        ld.global.nc.u32 %r49, [%rd8+28];
 
 GOT_DRAW_META:
     @!%p20 bra SINGLE_TID;
@@ -413,13 +417,13 @@ BDA_NOT_LIST:
 BDA_BK_LOOP:
             setp.gt.u32 %p3, %r62, %r61; @%p3 bra BDA_BK_DONE;
             sub.u32 %r63, %r44, %r62; add.u32 %r64, %r35, %r63;
+            setp.ne.u32 %p4, %r49, 0; setp.ge.u32 %p5, %r64, %r49; and.pred %p4, %p4, %p5; @%p4 bra POST_FAST_BAR;
             setp.eq.u32 %p4, %r36, 1; @!%p4 bra BK_NOT16;
-                shr.u32 %r65, %r34, 1; add.u32 %r65, %r65, %r64;
-                shr.u32 %r66, %r65, 1; mul.wide.u32 %rd11, %r66, 4; add.u64 %rd11, %rd10, %rd11;
+                shl.b32 %r65, %r64, 1; add.u32 %r65, %r34, %r65;
+                shr.u32 %r66, %r65, 2; mul.wide.u32 %rd11, %r66, 4; add.u64 %rd11, %rd10, %rd11;
                 ld.global.nc.u32 %r67, [%rd11];
-                and.b32 %r68, %r65, 1; setp.eq.u32 %p5, %r68, 0;
-                and.b32 %r69, %r67, 0xFFFF; shr.u32 %r70, %r67, 16;
-                selp.u32 %r67, %r69, %r70, %p5; bra BK_GOT_IDX;
+                and.b32 %r68, %r65, 2; shl.b32 %r68, %r68, 3;
+                shr.u32 %r67, %r67, %r68; and.b32 %r67, %r67, 0xFFFF; bra BK_GOT_IDX;
 BK_NOT16:
             setp.eq.u32 %p4, %r36, 3; @!%p4 bra BK_IS32;
                 add.u32 %r65, %r34, %r64;
@@ -427,8 +431,8 @@ BK_NOT16:
                 ld.global.nc.u32 %r67, [%rd11];
                 and.b32 %r68, %r65, 3; shl.b32 %r68, %r68, 3; shr.u32 %r67, %r67, %r68; and.b32 %r67, %r67, 0xFF; bra BK_GOT_IDX;
 BK_IS32:
-            shr.u32 %r65, %r34, 2; add.u32 %r65, %r65, %r64;
-            mul.wide.u32 %rd11, %r65, 4; add.u64 %rd11, %rd10, %rd11;
+            shl.b32 %r65, %r64, 2; add.u32 %r65, %r34, %r65;
+            shr.u32 %r66, %r65, 2; mul.wide.u32 %rd11, %r66, 4; add.u64 %rd11, %rd10, %rd11;
             ld.global.nc.u32 %r67, [%rd11];
 BK_GOT_IDX:
             setp.eq.u32 %p4, %r67, %r48;
@@ -459,14 +463,22 @@ BDA_FAN:
     selp.u32 %r58, %r54, 0,    %p1;
 
 BDA_FETCH:
+    max.u32 %r59, %r56, %r57; max.u32 %r59, %r59, %r58;
+    setp.ne.u32 %p2, %r49, 0;
+    @!%p2 bra BDA_BOUNDS_OK;
+        setp.gt.u32 %p3, %r35, %r49; @%p3 bra POST_FAST_BAR;
+        sub.u32 %r60, %r49, %r35;
+        setp.ge.u32 %p3, %r59, %r60; @%p3 bra POST_FAST_BAR;
+BDA_BOUNDS_OK:
     setp.eq.u32 %p2, %r36, 1; setp.le.u32 %p3, %r46, 1; and.pred %p2, %p2, %p3;
+    and.b32 %r59, %r34, 1; setp.eq.u32 %p3, %r59, 0; and.pred %p2, %p2, %p3;
     @!%p2 bra BDA_FETCH_GEN;
         setp.eq.u32 %p3, %r46, 0; mul.lo.u32 %r59, %r44, 3; selp.u32 %r59, %r59, %r44, %p3;
-        shr.u32 %r60, %r34, 1; add.u32 %r60, %r60, %r35; add.u32 %r60, %r60, %r59;
-        shr.u32 %r61, %r60, 1; mul.wide.u32 %rd11, %r61, 4; add.u64 %rd11, %rd10, %rd11;
+        add.u32 %r60, %r35, %r59; shl.b32 %r60, %r60, 1; add.u32 %r60, %r34, %r60;
+        shr.u32 %r61, %r60, 2; mul.wide.u32 %rd11, %r61, 4; add.u64 %rd11, %rd10, %rd11;
         ld.global.nc.u32 %r62, [%rd11+0];
         ld.global.nc.u32 %r63, [%rd11+4];
-        and.b32 %r64, %r60, 1; setp.eq.u32 %p3, %r64, 0;
+        and.b32 %r64, %r60, 2; setp.eq.u32 %p3, %r64, 0;
         and.b32 %r65, %r62, 0xFFFF; shr.u32 %r66, %r62, 16;
         and.b32 %r67, %r63, 0xFFFF; shr.u32 %r68, %r63, 16;
         selp.u32 %r69, %r65, %r66, %p3;
@@ -481,16 +493,12 @@ BDA_FETCH:
 BDA_FETCH_GEN:
     add.u32 %r56, %r35, %r56; add.u32 %r57, %r35, %r57; add.u32 %r58, %r35, %r58;
     setp.eq.u32 %p2, %r36, 1; @!%p2 bra BF_NOT16;
-        shr.u32 %r63, %r34, 1;
-        add.u32 %r64, %r63, %r56; shr.u32 %r65, %r64, 1; mul.wide.u32 %rd11, %r65, 4; add.u64 %rd11, %rd10, %rd11;
-        ld.global.nc.u32 %r60, [%rd11]; and.b32 %r66, %r64, 1; setp.eq.u32 %p3, %r66, 0;
-        and.b32 %r67, %r60, 0xFFFF; shr.u32 %r68, %r60, 16; selp.u32 %r60, %r67, %r68, %p3;
-        add.u32 %r64, %r63, %r57; shr.u32 %r65, %r64, 1; mul.wide.u32 %rd11, %r65, 4; add.u64 %rd11, %rd10, %rd11;
-        ld.global.nc.u32 %r61, [%rd11]; and.b32 %r66, %r64, 1; setp.eq.u32 %p3, %r66, 0;
-        and.b32 %r67, %r61, 0xFFFF; shr.u32 %r68, %r61, 16; selp.u32 %r61, %r67, %r68, %p3;
-        add.u32 %r64, %r63, %r58; shr.u32 %r65, %r64, 1; mul.wide.u32 %rd11, %r65, 4; add.u64 %rd11, %rd10, %rd11;
-        ld.global.nc.u32 %r62, [%rd11]; and.b32 %r66, %r64, 1; setp.eq.u32 %p3, %r66, 0;
-        and.b32 %r67, %r62, 0xFFFF; shr.u32 %r68, %r62, 16; selp.u32 %r62, %r67, %r68, %p3;
+        shl.b32 %r64, %r56, 1; add.u32 %r64, %r34, %r64; shr.u32 %r65, %r64, 2; mul.wide.u32 %rd11, %r65, 4; add.u64 %rd11, %rd10, %rd11;
+        ld.global.nc.u32 %r60, [%rd11]; and.b32 %r66, %r64, 2; shl.b32 %r66, %r66, 3; shr.u32 %r60, %r60, %r66; and.b32 %r60, %r60, 0xFFFF;
+        shl.b32 %r64, %r57, 1; add.u32 %r64, %r34, %r64; shr.u32 %r65, %r64, 2; mul.wide.u32 %rd11, %r65, 4; add.u64 %rd11, %rd10, %rd11;
+        ld.global.nc.u32 %r61, [%rd11]; and.b32 %r66, %r64, 2; shl.b32 %r66, %r66, 3; shr.u32 %r61, %r61, %r66; and.b32 %r61, %r61, 0xFFFF;
+        shl.b32 %r64, %r58, 1; add.u32 %r64, %r34, %r64; shr.u32 %r65, %r64, 2; mul.wide.u32 %rd11, %r65, 4; add.u64 %rd11, %rd10, %rd11;
+        ld.global.nc.u32 %r62, [%rd11]; and.b32 %r66, %r64, 2; shl.b32 %r66, %r66, 3; shr.u32 %r62, %r62, %r66; and.b32 %r62, %r62, 0xFFFF;
         bra BDA_CHECK_IDX;
 BF_NOT16:
     setp.eq.u32 %p2, %r36, 3; @!%p2 bra BF_IS32;
@@ -502,10 +510,9 @@ BF_NOT16:
         ld.global.nc.u32 %r62, [%rd11]; and.b32 %r66, %r64, 3; shl.b32 %r66, %r66, 3; shr.u32 %r62, %r62, %r66; and.b32 %r62, %r62, 0xFF;
         bra BDA_CHECK_IDX;
 BF_IS32:
-    shr.u32 %r63, %r34, 2;
-    add.u32 %r64, %r63, %r56; mul.wide.u32 %rd11, %r64, 4; add.u64 %rd11, %rd10, %rd11; ld.global.nc.u32 %r60, [%rd11];
-    add.u32 %r64, %r63, %r57; mul.wide.u32 %rd11, %r64, 4; add.u64 %rd11, %rd10, %rd11; ld.global.nc.u32 %r61, [%rd11];
-    add.u32 %r64, %r63, %r58; mul.wide.u32 %rd11, %r64, 4; add.u64 %rd11, %rd10, %rd11; ld.global.nc.u32 %r62, [%rd11];
+    shl.b32 %r64, %r56, 2; add.u32 %r64, %r34, %r64; shr.u32 %r65, %r64, 2; mul.wide.u32 %rd11, %r65, 4; add.u64 %rd11, %rd10, %rd11; ld.global.nc.u32 %r60, [%rd11];
+    shl.b32 %r64, %r57, 2; add.u32 %r64, %r34, %r64; shr.u32 %r65, %r64, 2; mul.wide.u32 %rd11, %r65, 4; add.u64 %rd11, %rd10, %rd11; ld.global.nc.u32 %r61, [%rd11];
+    shl.b32 %r64, %r58, 2; add.u32 %r64, %r34, %r64; shr.u32 %r65, %r64, 2; mul.wide.u32 %rd11, %r65, 4; add.u64 %rd11, %rd10, %rd11; ld.global.nc.u32 %r62, [%rd11];
 
 BDA_CHECK_IDX:
     setp.ne.u32 %p2, %r37, 0;
@@ -828,19 +835,12 @@ PT_NO_DBIAS:
 H1_N1:
         setp.eq.u32 %p1, %r65, 4; @!%p1 bra H1_N4; setp.gt.f32 %p2, %f47, %f48; @!%p2 bra PT_DONE; bra PT_SKIP_1T_HIZ;
 H1_N4:
-        mov.b32 %r55, %f46; and.b32 %r55, %r55, 0x7FFFFFFF;
-        mov.b32 %r56, %f47; and.b32 %r56, %r56, 0x7FFFFFFF;
-        max.f32 %f48, %f48, 0.0; min.f32 %f48, %f48, 1.0;
-        max.f32 %f49, %f49, 0.0; min.f32 %f49, %f49, 1.0;
-        mov.b32 %r66, %f48; and.b32 %r66, %r66, 0x7FFFFFFF;
-        mov.b32 %r67, %f49; and.b32 %r67, %r67, 0x7FFFFFFF;
-        setp.eq.u32 %p1, %r65, 3; @!%p1 bra H1_N3; add.u32 %r68, %r67, 16; setp.le.u32 %p2, %r55, %r68; @!%p2 bra PT_DONE; bra PT_SKIP_1T_HIZ;
+        setp.eq.u32 %p1, %r65, 3; @!%p1 bra H1_N3; setp.le.f32 %p2, %f46, %f49; @!%p2 bra PT_DONE; bra PT_SKIP_1T_HIZ;
 H1_N3:
-        setp.eq.u32 %p1, %r65, 6; @!%p1 bra H1_N6; add.u32 %r68, %r56, 16; setp.ge.u32 %p2, %r68, %r66; @!%p2 bra PT_DONE; bra PT_SKIP_1T_HIZ;
+        setp.eq.u32 %p1, %r65, 6; @!%p1 bra H1_N6; setp.ge.f32 %p2, %f47, %f48; @!%p2 bra PT_DONE; bra PT_SKIP_1T_HIZ;
 H1_N6:
         setp.eq.u32 %p1, %r65, 2; @!%p1 bra PT_SKIP_1T_HIZ;
-        add.u32 %r68, %r56, 16; setp.ge.u32 %p2, %r68, %r66;
-        add.u32 %r68, %r67, 16; setp.le.u32 %p3, %r55, %r68;
+        setp.ge.f32 %p2, %f47, %f48; setp.le.f32 %p3, %f46, %f49;
         and.pred %p2, %p2, %p3; @!%p2 bra PT_DONE;
 PT_SKIP_1T_HIZ:
 
@@ -871,19 +871,12 @@ CHZ_X:
 CH1:
         setp.eq.u32 %p1, %r65, 4; @!%p1 bra CH4; setp.gt.f32 %p2, %f47, %f48; selp.u32 %r69, 1, 0, %p2; bra CH_OK;
 CH4:
-        mov.b32 %r55, %f46; and.b32 %r55, %r55, 0x7FFFFFFF;
-        mov.b32 %r56, %f47; and.b32 %r56, %r56, 0x7FFFFFFF;
-        max.f32 %f48, %f48, 0.0; min.f32 %f48, %f48, 1.0;
-        max.f32 %f49, %f49, 0.0; min.f32 %f49, %f49, 1.0;
-        mov.b32 %r70, %f48; and.b32 %r70, %r70, 0x7FFFFFFF;
-        mov.b32 %r71, %f49; and.b32 %r71, %r71, 0x7FFFFFFF;
-        setp.eq.u32 %p1, %r65, 3; @!%p1 bra CH3; add.u32 %r72, %r71, 16; setp.le.u32 %p2, %r55, %r72; selp.u32 %r69, 1, 0, %p2; bra CH_OK;
+        setp.eq.u32 %p1, %r65, 3; @!%p1 bra CH3; setp.le.f32 %p2, %f46, %f49; selp.u32 %r69, 1, 0, %p2; bra CH_OK;
 CH3:
-        setp.eq.u32 %p1, %r65, 6; @!%p1 bra CH6; add.u32 %r72, %r56, 16; setp.ge.u32 %p2, %r72, %r70; selp.u32 %r69, 1, 0, %p2; bra CH_OK;
+        setp.eq.u32 %p1, %r65, 6; @!%p1 bra CH6; setp.ge.f32 %p2, %f47, %f48; selp.u32 %r69, 1, 0, %p2; bra CH_OK;
 CH6:
         setp.eq.u32 %p1, %r65, 2; @!%p1 bra CH_OK;
-        add.u32 %r72, %r56, 16; setp.ge.u32 %p2, %r72, %r70;
-        add.u32 %r72, %r71, 16; setp.le.u32 %p3, %r55, %r72;
+        setp.ge.f32 %p2, %f47, %f48; setp.le.f32 %p3, %f46, %f49;
         and.pred %p2, %p2, %p3; selp.u32 %r69, 1, 0, %p2;
 CH_OK:
         setp.ne.u32 %p1, %r69, 0;
@@ -979,9 +972,10 @@ CR_X_LOOP:
     mul.f32 %f67, %f67, %f45;
     mul.f32 %f13, %f13, %f45;
     sub.f32 %f14, 1.0, %f67; sub.f32 %f14, %f14, %f13;
-    mul.f32 %f15, %f67, %f39;
-    fma.rn.f32 %f15, %f13, %f40, %f15;
-    fma.rn.f32 %f15, %f14, %f41, %f15;
+    sub.f32 %f66, %f40, %f39;
+    fma.rn.f32 %f15, %f13, %f66, %f39;
+    sub.f32 %f66, %f41, %f39;
+    fma.rn.f32 %f15, %f14, %f66, %f15;
     max.f32 %f15, %f15, 0.0; min.f32 %f15, %f15, 1.0;
     setp.ge.f32 %p1, %f15, 0.0; setp.le.f32 %p2, %f15, 1.0; and.pred %p1, %p1, %p2;
     @!%p1 bra CR_X_NEXT;
@@ -1004,16 +998,11 @@ CRD4:
         setp.eq.u32 %p1, %r65, 5; @!%p1 bra CRD5; setp.neu.f32 %p2, %f15, %f67; @!%p2 bra CR_X_NEXT; bra CR_PACK;
 CRD5:
         setp.eq.u32 %p1, %r65, 7; @%p1 bra CR_PACK;
-        mov.b32 %r74, %f15; and.b32 %r74, %r74, 0x7FFFFFFF;
-        mov.b32 %r75, %f67; and.b32 %r75, %r75, 0x7FFFFFFF;
-        setp.eq.u32 %p1, %r65, 2; @!%p1 bra CRD2;
-            setp.ge.u32 %p2, %r74, %r75; sub.u32 %r76, %r74, %r75; sub.u32 %r77, %r75, %r74; selp.u32 %r76, %r76, %r77, %p2;
-            setp.le.u32 %p2, %r76, 16; @!%p2 bra CR_X_NEXT; bra CR_PACK;
+        setp.eq.u32 %p1, %r65, 2; @!%p1 bra CRD2; setp.eq.f32 %p2, %f15, %f67; @!%p2 bra CR_X_NEXT; bra CR_PACK;
 CRD2:
-        setp.eq.u32 %p1, %r65, 3; @!%p1 bra CRD3;
-            add.u32 %r76, %r75, 16; setp.le.u32 %p2, %r74, %r76; @!%p2 bra CR_X_NEXT; bra CR_PACK;
+        setp.eq.u32 %p1, %r65, 3; @!%p1 bra CRD3; setp.le.f32 %p2, %f15, %f67; @!%p2 bra CR_X_NEXT; bra CR_PACK;
 CRD3:
-        add.u32 %r76, %r74, 16; setp.ge.u32 %p2, %r76, %r75; @!%p2 bra CR_X_NEXT;
+        setp.ge.f32 %p2, %f15, %f67; @!%p2 bra CR_X_NEXT;
 
 CR_PACK:
     setp.eq.u32 %p1, %r65, 7; not.pred %p2, %p7; or.pred %p1, %p1, %p2;
@@ -1138,19 +1127,12 @@ SB_X:
 SBH1:
         setp.eq.u32 %p1, %r65, 4; @!%p1 bra SBH4; setp.gt.f32 %p2, %f47, %f48; @!%p2 bra SB_XN; bra SB_DO_BIN;
 SBH4:
-        mov.b32 %r54, %f46; and.b32 %r54, %r54, 0x7FFFFFFF;
-        mov.b32 %r55, %f47; and.b32 %r55, %r55, 0x7FFFFFFF;
-        max.f32 %f48, %f48, 0.0; min.f32 %f48, %f48, 1.0;
-        max.f32 %f49, %f49, 0.0; min.f32 %f49, %f49, 1.0;
-        mov.b32 %r56, %f48; and.b32 %r56, %r56, 0x7FFFFFFF;
-        mov.b32 %r71, %f49; and.b32 %r71, %r71, 0x7FFFFFFF;
-        setp.eq.u32 %p1, %r65, 3; @!%p1 bra SBH3; add.u32 %r72, %r71, 16; setp.le.u32 %p2, %r54, %r72; @!%p2 bra SB_XN; bra SB_DO_BIN;
+        setp.eq.u32 %p1, %r65, 3; @!%p1 bra SBH3; setp.le.f32 %p2, %f46, %f49; @!%p2 bra SB_XN; bra SB_DO_BIN;
 SBH3:
-        setp.eq.u32 %p1, %r65, 6; @!%p1 bra SBH6; add.u32 %r72, %r55, 16; setp.ge.u32 %p2, %r72, %r56; @!%p2 bra SB_XN; bra SB_DO_BIN;
+        setp.eq.u32 %p1, %r65, 6; @!%p1 bra SBH6; setp.ge.f32 %p2, %f47, %f48; @!%p2 bra SB_XN; bra SB_DO_BIN;
 SBH6:
         setp.eq.u32 %p1, %r65, 2; @!%p1 bra SB_DO_BIN;
-        add.u32 %r72, %r55, 16; setp.ge.u32 %p2, %r72, %r56;
-        add.u32 %r72, %r71, 16; setp.le.u32 %p3, %r54, %r72;
+        setp.ge.f32 %p2, %f47, %f48; setp.le.f32 %p3, %f46, %f49;
         and.pred %p2, %p2, %p3; @!%p2 bra SB_XN;
 
 SB_DO_BIN:
@@ -1166,13 +1148,14 @@ SB_DO_BIN:
 SB_TS_OK:
     mul.wide.u32 %rd14, %r79, 4; add.u64 %rd14, %rd3, %rd14;
     atom.global.add.u32 %r54, [%rd14], 1;
-    setp.ge.u32 %p1, %r54, %r5; @%p1 bra SB_XN;
+    setp.ge.u32 %p1, %r54, %r5; @%p1 bra SB_OVERFLOW;
     mul.wide.u32 %rd15, %r79, %r5;
     cvt.u64.u32 %rd16, %r54;
     add.u64 %rd15, %rd15, %rd16;
     shl.b64 %rd15, %rd15, 2; add.u64 %rd15, %rd12, %rd15;
     st.global.u32 [%rd15], %r41;
     setp.ne.u32 %p1, %r54, 0; @%p1 bra SB_XN;
+SB_MARK_ACTIVE:
     @%p10 bra SB_XN;
     add.u32 %r55, %r9, 8; add.u32 %r55, %r55, %r79;
     mul.wide.u32 %rd14, %r55, 4; add.u64 %rd14, %rd3, %rd14;
@@ -1193,6 +1176,109 @@ SB_XN:
 SB_YN:
     add.u32 %r75, %r75, 1;
     bra SB_Y;
+
+    // Cold Out-of-Line Lossless Tile-Bin Overflow Fallback (serial path)
+SB_OVERFLOW:
+    add.u32 %r54, %r9, 7; mul.wide.u32 %rd14, %r54, 4; add.u64 %rd14, %rd3, %rd14;
+    atom.global.add.u32 %r55, [%rd14], 1;
+    @%p11 bra SB_XN;
+    shl.b32 %r54, %r77, 4; mov.b32 %rs12, %r54; add.s32 %rs14, %rs12, 15;
+    max.s32 %rs12, %rs12, %rs8;
+    mov.b32 %rs16, %r1; sub.s32 %rs16, %rs16, 1; min.s32 %rs14, %rs14, %rs16; min.s32 %rs14, %rs14, %rs9;
+    shl.b32 %r54, %r75, 4; mov.b32 %rs13, %r54; add.s32 %rs15, %rs13, 15;
+    max.s32 %rs13, %rs13, %rs10;
+    mov.b32 %rs16, %r2; sub.s32 %rs16, %rs16, 1; min.s32 %rs15, %rs15, %rs16; min.s32 %rs15, %rs15, %rs11;
+    setp.gt.s32 %p1, %rs12, %rs14; setp.gt.s32 %p2, %rs13, %rs15; or.pred %p1, %p1, %p2;
+    @%p1 bra SB_MARK_ACTIVE;
+    setp.eq.u32 %p14, %r65, 4; setp.eq.u32 %p1, %r65, 6; or.pred %p14, %p14, %p1;
+    and.b32 %r54, %r66, 1; setp.ne.u32 %p15, %r54, 0;
+    and.b32 %r54, %r66, 2; setp.ne.u32 %p16, %r54, 0;
+    and.b32 %r54, %r66, 4; setp.ne.u32 %p17, %r54, 0;
+    mov.f32 %f48, 0.0; mov.f32 %f49, 1.0;
+    @!%p12 bra SBO_DB_OK;
+        @!%p21 bra SBO_PD_DB;
+            ld.param.f32 %f48, [p_min_db]; ld.param.f32 %f49, [p_max_db]; bra SBO_DB_OK;
+SBO_PD_DB:
+            ld.param.u64 %rd14, [p_mega_meta];
+            add.u32 %r54, %r15, %r22; mul.wide.u32 %rd15, %r54, 128; add.u64 %rd14, %rd14, %rd15;
+            ld.global.nc.f32 %f48, [%rd14+84]; ld.global.nc.f32 %f49, [%rd14+88];
+SBO_DB_OK:
+    ld.param.u64 %rd14, [p_depth];
+    ld.param.u64 %rd15, [p_vis];
+    mov.s32 %rs16, %rs13;
+SBO_Y:
+    setp.gt.s32 %p1, %rs16, %rs15; @%p1 bra SB_MARK_ACTIVE;
+    cvt.rn.f32.s32 %f1, %rs16; add.f32 %f1, %f1, 0.5;
+    sub.f32 %f2, %f1, %f51; mul.f32 %f2, %f52, %f2;
+    sub.f32 %f3, %f1, %f55; mul.f32 %f3, %f56, %f3;
+    sub.f32 %f4, %f1, %f59; mul.f32 %f4, %f60, %f4;
+    mov.b32 %r71, %rs16; mul.lo.u32 %r71, %r71, %r1;
+    mov.s32 %rs17, %rs12;
+SBO_X:
+    setp.gt.s32 %p1, %rs17, %rs14; @%p1 bra SBO_YN;
+    cvt.rn.f32.s32 %f5, %rs17; add.f32 %f5, %f5, 0.5;
+    sub.f32 %f6, %f5, %f50; mul.f32 %f6, %f53, %f6; sub.f32 %f6, %f2, %f6;
+    setp.lt.f32 %p1, %f6, 0.0; setp.le.f32 %p2, %f6, 0.0;
+    selp.u32 %r54, 1, 0, %p1; selp.u32 %r55, 1, 0, %p2; selp.u32 %r54, %r54, %r55, %p15;
+    setp.ne.u32 %p1, %r54, 0; @%p1 bra SBO_XN;
+    sub.f32 %f7, %f5, %f54; mul.f32 %f7, %f57, %f7; sub.f32 %f7, %f3, %f7;
+    setp.lt.f32 %p1, %f7, 0.0; setp.le.f32 %p2, %f7, 0.0;
+    selp.u32 %r54, 1, 0, %p1; selp.u32 %r55, 1, 0, %p2; selp.u32 %r54, %r54, %r55, %p16;
+    setp.ne.u32 %p1, %r54, 0; @%p1 bra SBO_XN;
+    sub.f32 %f8, %f5, %f58; mul.f32 %f8, %f61, %f8; sub.f32 %f8, %f4, %f8;
+    setp.lt.f32 %p1, %f8, 0.0; setp.le.f32 %p2, %f8, 0.0;
+    selp.u32 %r54, 1, 0, %p1; selp.u32 %r55, 1, 0, %p2; selp.u32 %r54, %r54, %r55, %p17;
+    setp.ne.u32 %p1, %r54, 0; @%p1 bra SBO_XN;
+    mul.f32 %f6, %f6, %f45;
+    mul.f32 %f7, %f7, %f45;
+    sub.f32 %f8, 1.0, %f6; sub.f32 %f8, %f8, %f7;
+    sub.f32 %f11, %f40, %f39; fma.rn.f32 %f9, %f7, %f11, %f39;
+    sub.f32 %f11, %f41, %f39; fma.rn.f32 %f9, %f8, %f11, %f9;
+    max.f32 %f9, %f9, 0.0; min.f32 %f9, %f9, 1.0;
+    setp.ge.f32 %p1, %f9, 0.0; setp.le.f32 %p2, %f9, 1.0; and.pred %p1, %p1, %p2;
+    @!%p1 bra SBO_XN;
+    mov.b32 %r72, %rs17; add.u32 %r72, %r71, %r72;
+    or.pred %p1, %p7, %p12;
+    @!%p1 bra SBO_PACK;
+        mul.wide.u32 %rd16, %r72, 4; add.u64 %rd16, %rd14, %rd16;
+        ld.global.nc.f32 %f10, [%rd16];
+        @!%p12 bra SBO_DT;
+            setp.lt.f32 %p1, %f10, %f48; setp.gt.f32 %p2, %f10, %f49; or.pred %p1, %p1, %p2;
+            @%p1 bra SBO_XN;
+SBO_DT:
+        @!%p7 bra SBO_PACK;
+        setp.eq.u32 %p1, %r65, 0; @%p1 bra SBO_XN;
+        setp.eq.u32 %p1, %r65, 1; @!%p1 bra SBOD1; setp.lt.f32 %p2, %f9, %f10; @!%p2 bra SBO_XN; bra SBO_PACK;
+SBOD1:
+        setp.eq.u32 %p1, %r65, 4; @!%p1 bra SBOD4; setp.gt.f32 %p2, %f9, %f10; @!%p2 bra SBO_XN; bra SBO_PACK;
+SBOD4:
+        setp.eq.u32 %p1, %r65, 5; @!%p1 bra SBOD5; setp.neu.f32 %p2, %f9, %f10; @!%p2 bra SBO_XN; bra SBO_PACK;
+SBOD5:
+        setp.eq.u32 %p1, %r65, 7; @%p1 bra SBO_PACK;
+        setp.eq.u32 %p1, %r65, 2; @!%p1 bra SBOD2; setp.eq.f32 %p2, %f9, %f10; @!%p2 bra SBO_XN; bra SBO_PACK;
+SBOD2:
+        setp.eq.u32 %p1, %r65, 3; @!%p1 bra SBOD3; setp.le.f32 %p2, %f9, %f10; @!%p2 bra SBO_XN; bra SBO_PACK;
+SBOD3:
+        setp.ge.f32 %p2, %f9, %f10; @!%p2 bra SBO_XN;
+SBO_PACK:
+    setp.eq.u32 %p1, %r65, 7; not.pred %p2, %p7; or.pred %p1, %p1, %p2;
+    @!%p1 bra SBO_PACK_Z;
+        not.b32 %r54, %r41; bra SBO_PACK_DO;
+SBO_PACK_Z:
+        mov.b32 %r54, %f9; and.b32 %r54, %r54, 0x7FFFFFFF;
+        sub.u32 %r55, 0x3F800000, %r54; selp.u32 %r54, %r55, %r54, %p14;
+SBO_PACK_DO:
+    mov.b64 %rd16, {%r41, %r54};
+    mul.wide.u32 %rd17, %r72, 8; add.u64 %rd17, %rd15, %rd17;
+    ld.global.u64 %rd18, [%rd17];
+    setp.lt.u64 %p1, %rd16, %rd18; @!%p1 bra SBO_XN;
+    atom.global.min.u64 %rd18, [%rd17], %rd16;
+SBO_XN:
+    add.s32 %rs17, %rs17, 1;
+    bra SBO_X;
+SBO_YN:
+    add.s32 %rs16, %rs16, 1;
+    bra SBO_Y;
 
 PT_DONE:
     setp.ne.u32 %p1, %r80, 0;
@@ -1495,31 +1581,25 @@ BIG_TLOOP:
 BH1:
         setp.eq.u32 %p1, %r83, 4; @!%p1 bra BH4; setp.gt.f32 %p2, %f47, %f48; @!%p2 bra BIG_TNEXT; bra BIG_DO_BIN;
 BH4:
-        mov.b32 %r54, %f46; and.b32 %r54, %r54, 0x7FFFFFFF;
-        mov.b32 %r55, %f47; and.b32 %r55, %r55, 0x7FFFFFFF;
-        max.f32 %f48, %f48, 0.0; min.f32 %f48, %f48, 1.0;
-        max.f32 %f49, %f49, 0.0; min.f32 %f49, %f49, 1.0;
-        mov.b32 %r56, %f48; and.b32 %r56, %r56, 0x7FFFFFFF;
-        mov.b32 %r71, %f49; and.b32 %r71, %r71, 0x7FFFFFFF;
-        setp.eq.u32 %p1, %r83, 3; @!%p1 bra BH3; add.u32 %r72, %r71, 16; setp.le.u32 %p2, %r54, %r72; @!%p2 bra BIG_TNEXT; bra BIG_DO_BIN;
+        setp.eq.u32 %p1, %r83, 3; @!%p1 bra BH3; setp.le.f32 %p2, %f46, %f49; @!%p2 bra BIG_TNEXT; bra BIG_DO_BIN;
 BH3:
-        setp.eq.u32 %p1, %r83, 6; @!%p1 bra BH6; add.u32 %r72, %r55, 16; setp.ge.u32 %p2, %r72, %r56; @!%p2 bra BIG_TNEXT; bra BIG_DO_BIN;
+        setp.eq.u32 %p1, %r83, 6; @!%p1 bra BH6; setp.ge.f32 %p2, %f47, %f48; @!%p2 bra BIG_TNEXT; bra BIG_DO_BIN;
 BH6:
         setp.eq.u32 %p1, %r83, 2; @!%p1 bra BIG_DO_BIN;
-        add.u32 %r72, %r55, 16; setp.ge.u32 %p2, %r72, %r56;
-        add.u32 %r72, %r71, 16; setp.le.u32 %p3, %r54, %r72;
+        setp.ge.f32 %p2, %f47, %f48; setp.le.f32 %p3, %f46, %f49;
         and.pred %p2, %p2, %p3; @!%p2 bra BIG_TNEXT;
 
 BIG_DO_BIN:
     mul.wide.u32 %rd14, %r79, 4; add.u64 %rd14, %rd3, %rd14;
     atom.global.add.u32 %r54, [%rd14], 1;
-    setp.ge.u32 %p1, %r54, %r5; @%p1 bra BIG_TNEXT;
+    setp.ge.u32 %p1, %r54, %r5; @%p1 bra BIG_OVERFLOW;
     mul.wide.u32 %rd15, %r79, %r5;
     cvt.u64.u32 %rd16, %r54;
     add.u64 %rd15, %rd15, %rd16;
     shl.b64 %rd15, %rd15, 2; add.u64 %rd15, %rd12, %rd15;
     st.global.u32 [%rd15], %r41;
     setp.ne.u32 %p1, %r54, 0; @%p1 bra BIG_TNEXT;
+BIG_MARK_ACTIVE:
     @%p25 bra BIG_TNEXT;
     add.u32 %r55, %r9, 8; add.u32 %r55, %r55, %r79;
     mul.wide.u32 %rd14, %r55, 4; add.u64 %rd14, %rd3, %rd14;
@@ -1552,6 +1632,117 @@ BIG_DONE:
 CHUNK_NEXT_FAST:
     @!%p20 add.u32 %r18, %r18, %r19;
     bra CHUNK_LOOP;
+
+    // Cold Out-of-Line Lossless Tile-Bin Overflow Fallback (cooperative big-tri path)
+BIG_OVERFLOW:
+    add.u32 %r54, %r9, 7; mul.wide.u32 %rd14, %r54, 4; add.u64 %rd14, %rd3, %rd14;
+    atom.global.add.u32 %r55, [%rd14], 1;
+    and.b32 %r54, %r8, 4; setp.ne.u32 %p1, %r54, 0; @%p1 bra BIG_TNEXT;
+    mul.wide.u32 %rd14, %r41, 80; add.u64 %rd14, %rd2, %rd14;
+    ld.global.nc.f32 %f39, [%rd14+8];
+    ld.global.nc.f32 %f40, [%rd14+24];
+    ld.global.nc.f32 %f41, [%rd14+40];
+    ld.global.nc.v4.f32 {%f45, %f1, %f2, %f3}, [%rd14+48];
+    cvt.rzi.s32.f32 %rs8,  %f1;
+    cvt.rzi.s32.f32 %rs10, %f2;
+    cvt.rzi.s32.f32 %rs9,  %f3;
+    ld.global.nc.u32 %r54, [%rd14+76]; and.b32 %r54, %r54, 0xFFFF; mov.b32 %rs11, %r54;
+    shl.b32 %r54, %r77, 4; mov.b32 %rs12, %r54; add.s32 %rs14, %rs12, 15;
+    max.s32 %rs12, %rs12, %rs8;
+    mov.b32 %rs16, %r1; sub.s32 %rs16, %rs16, 1; min.s32 %rs14, %rs14, %rs16; min.s32 %rs14, %rs14, %rs9;
+    shl.b32 %r54, %r75, 4; mov.b32 %rs13, %r54; add.s32 %rs15, %rs13, 15;
+    max.s32 %rs13, %rs13, %rs10;
+    mov.b32 %rs16, %r2; sub.s32 %rs16, %rs16, 1; min.s32 %rs15, %rs15, %rs16; min.s32 %rs15, %rs15, %rs11;
+    setp.gt.s32 %p1, %rs12, %rs14; setp.gt.s32 %p2, %rs13, %rs15; or.pred %p1, %p1, %p2;
+    @%p1 bra BIG_MARK_ACTIVE;
+    and.b32 %r54, %r7, 8; setp.ne.u32 %p7, %r54, 0;
+    and.b32 %r54, %r8, 4096; setp.eq.u32 %p1, %r54, 0; and.pred %p7, %p7, %p1;
+    and.b32 %r54, %r8, 2048; setp.ne.u32 %p12, %r54, 0;
+    setp.eq.u32 %p14, %r83, 4; setp.eq.u32 %p1, %r83, 6; or.pred %p14, %p14, %p1;
+    sub.f32 %f1, %f29, %f27; sub.f32 %f2, %f30, %f28;
+    setp.lt.f32 %p15, %f2, 0.0; setp.eq.f32 %p1, %f2, 0.0; setp.gt.f32 %p2, %f1, 0.0; and.pred %p1, %p1, %p2; or.pred %p15, %p15, %p1;
+    sub.f32 %f1, %f25, %f29; sub.f32 %f2, %f26, %f30;
+    setp.lt.f32 %p16, %f2, 0.0; setp.eq.f32 %p1, %f2, 0.0; setp.gt.f32 %p2, %f1, 0.0; and.pred %p1, %p1, %p2; or.pred %p16, %p16, %p1;
+    sub.f32 %f1, %f27, %f25; sub.f32 %f2, %f28, %f26;
+    setp.lt.f32 %p17, %f2, 0.0; setp.eq.f32 %p1, %f2, 0.0; setp.gt.f32 %p2, %f1, 0.0; and.pred %p1, %p1, %p2; or.pred %p17, %p17, %p1;
+    ld.param.f32 %f48, [p_min_db];
+    ld.param.f32 %f49, [p_max_db];
+    ld.param.u64 %rd14, [p_depth];
+    ld.param.u64 %rd15, [p_vis];
+    mov.s32 %rs16, %rs13;
+BGO_Y:
+    setp.gt.s32 %p1, %rs16, %rs15; @%p1 bra BIG_MARK_ACTIVE;
+    cvt.rn.f32.s32 %f1, %rs16; add.f32 %f1, %f1, 0.5;
+    sub.f32 %f2, %f1, %f51; mul.f32 %f2, %f52, %f2;
+    sub.f32 %f3, %f1, %f55; mul.f32 %f3, %f56, %f3;
+    sub.f32 %f4, %f1, %f59; mul.f32 %f4, %f60, %f4;
+    mov.b32 %r71, %rs16; mul.lo.u32 %r71, %r71, %r1;
+    mov.s32 %rs17, %rs12;
+BGO_X:
+    setp.gt.s32 %p1, %rs17, %rs14; @%p1 bra BGO_YN;
+    cvt.rn.f32.s32 %f5, %rs17; add.f32 %f5, %f5, 0.5;
+    sub.f32 %f6, %f5, %f50; mul.f32 %f6, %f53, %f6; sub.f32 %f6, %f2, %f6;
+    setp.lt.f32 %p1, %f6, 0.0; setp.le.f32 %p2, %f6, 0.0;
+    selp.u32 %r54, 1, 0, %p1; selp.u32 %r55, 1, 0, %p2; selp.u32 %r54, %r54, %r55, %p15;
+    setp.ne.u32 %p1, %r54, 0; @%p1 bra BGO_XN;
+    sub.f32 %f7, %f5, %f54; mul.f32 %f7, %f57, %f7; sub.f32 %f7, %f3, %f7;
+    setp.lt.f32 %p1, %f7, 0.0; setp.le.f32 %p2, %f7, 0.0;
+    selp.u32 %r54, 1, 0, %p1; selp.u32 %r55, 1, 0, %p2; selp.u32 %r54, %r54, %r55, %p16;
+    setp.ne.u32 %p1, %r54, 0; @%p1 bra BGO_XN;
+    sub.f32 %f8, %f5, %f58; mul.f32 %f8, %f61, %f8; sub.f32 %f8, %f4, %f8;
+    setp.lt.f32 %p1, %f8, 0.0; setp.le.f32 %p2, %f8, 0.0;
+    selp.u32 %r54, 1, 0, %p1; selp.u32 %r55, 1, 0, %p2; selp.u32 %r54, %r54, %r55, %p17;
+    setp.ne.u32 %p1, %r54, 0; @%p1 bra BGO_XN;
+    mul.f32 %f6, %f6, %f45;
+    mul.f32 %f7, %f7, %f45;
+    sub.f32 %f8, 1.0, %f6; sub.f32 %f8, %f8, %f7;
+    sub.f32 %f11, %f40, %f39; fma.rn.f32 %f9, %f7, %f11, %f39;
+    sub.f32 %f11, %f41, %f39; fma.rn.f32 %f9, %f8, %f11, %f9;
+    max.f32 %f9, %f9, 0.0; min.f32 %f9, %f9, 1.0;
+    setp.ge.f32 %p1, %f9, 0.0; setp.le.f32 %p2, %f9, 1.0; and.pred %p1, %p1, %p2;
+    @!%p1 bra BGO_XN;
+    mov.b32 %r72, %rs17; add.u32 %r72, %r71, %r72;
+    or.pred %p1, %p7, %p12;
+    @!%p1 bra BGO_PACK;
+        mul.wide.u32 %rd16, %r72, 4; add.u64 %rd16, %rd14, %rd16;
+        ld.global.nc.f32 %f10, [%rd16];
+        @!%p12 bra BGO_DT;
+            setp.lt.f32 %p1, %f10, %f48; setp.gt.f32 %p2, %f10, %f49; or.pred %p1, %p1, %p2;
+            @%p1 bra BGO_XN;
+BGO_DT:
+        @!%p7 bra BGO_PACK;
+        setp.eq.u32 %p1, %r83, 0; @%p1 bra BGO_XN;
+        setp.eq.u32 %p1, %r83, 1; @!%p1 bra BGOD1; setp.lt.f32 %p2, %f9, %f10; @!%p2 bra BGO_XN; bra BGO_PACK;
+BGOD1:
+        setp.eq.u32 %p1, %r83, 4; @!%p1 bra BGOD4; setp.gt.f32 %p2, %f9, %f10; @!%p2 bra BGO_XN; bra BGO_PACK;
+BGOD4:
+        setp.eq.u32 %p1, %r83, 5; @!%p1 bra BGOD5; setp.neu.f32 %p2, %f9, %f10; @!%p2 bra BGO_XN; bra BGO_PACK;
+BGOD5:
+        setp.eq.u32 %p1, %r83, 7; @%p1 bra BGO_PACK;
+        setp.eq.u32 %p1, %r83, 2; @!%p1 bra BGOD2; setp.eq.f32 %p2, %f9, %f10; @!%p2 bra BGO_XN; bra BGO_PACK;
+BGOD2:
+        setp.eq.u32 %p1, %r83, 3; @!%p1 bra BGOD3; setp.le.f32 %p2, %f9, %f10; @!%p2 bra BGO_XN; bra BGO_PACK;
+BGOD3:
+        setp.ge.f32 %p2, %f9, %f10; @!%p2 bra BGO_XN;
+BGO_PACK:
+    setp.eq.u32 %p1, %r83, 7; not.pred %p2, %p7; or.pred %p1, %p1, %p2;
+    @!%p1 bra BGO_PACK_Z;
+        not.b32 %r54, %r41; bra BGO_PACK_DO;
+BGO_PACK_Z:
+        mov.b32 %r54, %f9; and.b32 %r54, %r54, 0x7FFFFFFF;
+        sub.u32 %r55, 0x3F800000, %r54; selp.u32 %r54, %r55, %r54, %p14;
+BGO_PACK_DO:
+    mov.b64 %rd16, {%r41, %r54};
+    mul.wide.u32 %rd17, %r72, 8; add.u64 %rd17, %rd15, %rd17;
+    ld.global.u64 %rd18, [%rd17];
+    setp.lt.u64 %p1, %rd16, %rd18; @!%p1 bra BGO_XN;
+    atom.global.min.u64 %rd18, [%rd17], %rd16;
+BGO_XN:
+    add.s32 %rs17, %rs17, 1;
+    bra BGO_X;
+BGO_YN:
+    add.s32 %rs16, %rs16, 1;
+    bra BGO_Y;
 
 EXIT:
     ret;
