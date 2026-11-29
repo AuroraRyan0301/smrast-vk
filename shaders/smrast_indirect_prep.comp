@@ -1,8 +1,12 @@
 #version 460
-// smrast_indirect_prep.comp — GPU-Driven Indirect & IndirectCount Draw Dispatcher (Zero CPU Readback!)
-// Reads VkDrawIndirectCommand / VkDrawIndexedIndirectCommand + optional GPU Count Buffer from H20 HBM3,
-// patches SmVsParamsUBO[slot] + tile_counts tail metadata, and emits VkDispatchIndirectCommands!
-layout(local_size_x = 1) in;
+// smrast_indirect_prep.comp — SmRast-VK v1.3 GPU-Driven Indirect & Mega-Batch Dispatcher (Zero CPU Readback!)
+//   - Mode 0xFFFFFFFAu (v1.3 Mega-IndPrep): 256-thread parallel indirect parsing + shared-memory prefix sum
+//     for up to 2,048 indirect draws in ONE single Compute Dispatch!
+//   - Mode 0xFFFFFFFCu: Conditional Dispatch predicate
+//   - Mode 0xFFFFFFFDu: vkCmdDrawIndirectByteCountEXT
+//   - Mode 0xFFFFFFFEu: Compute-Emulated GS/Tess Finalize
+//   - Mode 0xFFFFFFFFu / 0..255: Legacy single / slot indirect prep
+layout(local_size_x = 256) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer IndirectBuf { uint ind_raw[]; };
 layout(std430, set = 0, binding = 1) buffer VsUboRawBuf          { uint vs_ubo_raw[]; };
@@ -10,24 +14,233 @@ layout(std430, set = 0, binding = 2) buffer TileCountBuf         { uint tile_cou
 layout(std430, set = 0, binding = 3) buffer DispCmdBuf           { uint disp_cmds[]; };
 layout(std430, set = 0, binding = 4) readonly buffer CountBuf    { uint draw_count_raw[]; };
 layout(std430, set = 0, binding = 5) readonly buffer CondBuf     { uint cond_raw[]; };
+layout(std430, set = 0, binding = 6) buffer MegaMetaBuf          { uint mega_meta_raw[]; };
 
 layout(push_constant) uniform IndPrepPC {
-    uint ind_word_offset;  // byte_offset >> 2 (or direct dispatch X for mode 0xFFFFFFFCu)
-    uint vs_ubo_word_off;  // (slot * 256) >> 2 (or direct dispatch Y for mode 0xFFFFFFFCu)
-    uint meta_idx;         // tiles_x * tiles_y (or direct dispatch Z for mode 0xFFFFFFFCu)
-    uint indexed;          // 0=DrawIndirect, 1=DrawIndexedIndirect (mode 0xFFFFFFFCu: 0=direct, 1=indirect)
+    uint ind_word_offset;  // byte_offset >> 2 (or mega_meta_base in mode 0xFFFFFFFAu)
+    uint vs_ubo_word_off;  // (slot * 256) >> 2 (or K in mode 0xFFFFFFFAu)
+    uint meta_idx;         // tiles_x * tiles_y
+    uint indexed;          // 0=DrawIndirect, 1=DrawIndexedIndirect
     uint topo_code;        // 0=LIST, 1=STRIP, 2=FAN
     uint max_draw_verts;
     uint max_draw_tris;
     uint count_word_off;   // 0xFFFFFFFFu = no count buffer
-    uint draw_index;       // index of this draw within IndirectCount batch
-    uint batch_slot;       // 0xFFFFFFFFu = single legacy indirect draw; 0..255 = batched indirect slot k!
+    uint draw_index;       // index of this draw within IndirectCount batch (or run_start in mode 0xFFFFFFFAu)
+    uint batch_slot;       // 0xFFFFFFFAu=Mega-IndPrep, 0xFFFFFFFCu=CondDisp, 0xFFFFFFFDu=ByteCnt, 0xFFFFFFFEu=GsFin, 0xFFFFFFFFu=Single, 0..255=Slot
     uint cond_word_off;    // 0xFFFFFFFFu = no conditional rendering; bit31=active, bit30=inverted, [29:0]=word_off
 } pc;
 
+shared uint s_v_sum[256];
+shared uint s_t_sum[256];
+shared uint s_v_base_glob;
+shared uint s_t_base_glob;
+
+void compute_counts(uint count_v_or_i, uint inst_count, uint topo_packed, uint max_v, uint max_t,
+                    out uint total_verts, out uint total_tris, out uint tpi, out uint vpi) {
+    if (count_v_or_i > 0x08000000u || inst_count > 0x01000000u) {
+        count_v_or_i = 0u;
+        inst_count = 0u;
+    }
+    uint topo = topo_packed & 0xFFu;
+    uint icp  = max(1u, topo_packed >> 8u);
+    tpi = 0u; vpi = 0u;
+    if (inst_count > 0u) {
+        if (topo == 0u && count_v_or_i >= 3u)                  { tpi = count_v_or_i / 3u;       vpi = tpi * 3u; }
+        else if ((topo == 1u || topo == 2u) && count_v_or_i >= 3u) { tpi = count_v_or_i - 2u;   vpi = count_v_or_i; }
+        else if (topo == 3u && count_v_or_i >= 2u)             { tpi = count_v_or_i / 2u;       vpi = tpi * 2u; }
+        else if (topo == 4u && count_v_or_i >= 2u)             { tpi = count_v_or_i - 1u;       vpi = count_v_or_i; }
+        else if (topo == 5u && count_v_or_i >= 1u)             { tpi = count_v_or_i;            vpi = count_v_or_i; }
+        else if (topo == 6u && count_v_or_i >= 4u)             { tpi = count_v_or_i / 4u;       vpi = tpi * 4u; }
+        else if (topo == 7u && count_v_or_i >= 4u)             { tpi = count_v_or_i - 3u;       vpi = count_v_or_i; }
+        else if (topo == 8u && count_v_or_i >= 6u)             { tpi = count_v_or_i / 6u;       vpi = tpi * 6u; }
+        else if (topo == 9u && count_v_or_i >= 6u)             { tpi = (count_v_or_i - 4u) / 2u; vpi = count_v_or_i; }
+        else if (topo == 10u && count_v_or_i >= icp)           { tpi = count_v_or_i / icp;      vpi = tpi * icp; }
+    }
+    total_verts = 0u; total_tris = 0u;
+    if (tpi > 0u && vpi > 0u) {
+        uint max_iv = max_v / vpi;
+        uint max_it = max_t / tpi;
+        uint max_i  = min(max_iv, max_it);
+        if (max_i == 0u) {
+            total_verts = min(vpi, max_v);
+            total_tris  = min(tpi, max_t);
+        } else {
+            uint eff_i = min(inst_count, max_i);
+            total_verts = vpi * eff_i;
+            total_tris  = tpi * eff_i;
+        }
+    }
+}
+
 void main() {
+    uint lid = gl_LocalInvocationIndex;
+
+    // v1.3 Mode 0xFFFFFFFAu: Parallel 256-Thread Mega-IndPrep (up to 2,048 indirect draws in 1 Dispatch!)
+    //   pc.ind_word_offset = mega_meta_base (draw slot offset in SmMegaDrawMeta[])
+    //   pc.vs_ubo_word_off = run_count (number of draws in this indirect-buffer run, 1..2048)
+    //   pc.draw_index      = run_start (0..K-1 offset within mega_meta_base)
+    if (pc.batch_slot == 0xFFFFFFFAu) {
+        uint meta_base = pc.ind_word_offset + pc.draw_index;
+        uint run_cnt   = min(pc.vs_ubo_word_off, 2048u);
+        uint per_t     = (run_cnt + 255u) >> 8u; // 1..8 draws per thread
+        uint i0        = lid * per_t;
+        uint i1        = min(i0 + per_t, run_cnt);
+
+        uint loc_v[8], loc_t[8], loc_tpi[8], loc_vpi[8];
+        uint loc_fv[8], loc_fi[8], loc_vo[8], loc_finst[8], loc_vslot[8], loc_idx[8];
+        uint sum_v = 0u, sum_t = 0u;
+
+        for (uint k = 0u; k < 8u; ++k) {
+            uint idx = i0 + k;
+            if (idx >= i1) break;
+            uint m = (meta_base + idx) * 32u;
+            uint ind_w   = mega_meta_raw[m + 0u];
+            uint cnt_w   = mega_meta_raw[m + 1u];
+            uint d_idx   = mega_meta_raw[m + 2u];
+            uint vslot   = mega_meta_raw[m + 3u];
+            uint is_idx  = mega_meta_raw[m + 4u];
+            uint topo    = mega_meta_raw[m + 5u];
+            loc_vslot[k] = vslot;
+            loc_idx[k]   = is_idx;
+
+            uint tv, tt, tpi, vpi;
+            uint fv = 0u, vo = 0u, finst = 0u;
+            if (ind_w == 0xFFFFFFFFu) {
+                // Direct draw merged into mixed Indirect+Direct Mega-Batch: reuse pre-populated CPU counts!
+                tv  = mega_meta_raw[m + 23u];
+                tt  = mega_meta_raw[m + 24u];
+                tpi = mega_meta_raw[m + 25u];
+                vpi = mega_meta_raw[m + 26u];
+            } else {
+                bool act = true;
+                if (cnt_w != 0xFFFFFFFFu) act = (d_idx < draw_count_raw[cnt_w]);
+                uint cv = 0u, ic = 0u;
+                if (act) {
+                    cv = ind_raw[ind_w + 0u];
+                    ic = ind_raw[ind_w + 1u];
+                    fv = ind_raw[ind_w + 2u];
+                    if (is_idx != 0u) {
+                        vo    = ind_raw[ind_w + 3u];
+                        finst = ind_raw[ind_w + 4u];
+                    } else {
+                        finst = ind_raw[ind_w + 3u];
+                    }
+                }
+                compute_counts(cv, ic, topo, pc.max_draw_verts, pc.max_draw_tris, tv, tt, tpi, vpi);
+            }
+            loc_v[k] = tv; loc_t[k] = tt; loc_tpi[k] = tpi; loc_vpi[k] = vpi;
+            loc_fv[k] = (is_idx == 0u) ? fv : 0u;
+            loc_fi[k] = (is_idx != 0u) ? fv : 0u;
+            loc_vo[k] = vo;
+            loc_finst[k] = finst;
+            if (ind_w == 0xFFFFFFFFu) loc_idx[k] = 2u; // sentinel: direct draw (only patch clip_vert_base!)
+            sum_v += tv;
+            sum_t += tt;
+        }
+
+        if (pc.draw_index == 0u) {
+            // Compute-inline zeroing of tile meta, active-tile header, peel headers, WS cursors & VS run cursors
+            // (eliminates 4-5 vkCmdUpdateBuffer DMA transfers + TRANSFER->COMPUTE barrier on every indirect Mega-Batch!)
+            if (lid == 0u) {
+                tile_counts[pc.meta_idx + 0u] = 0u;
+                tile_counts[pc.meta_idx + 1u] = 0u;
+                disp_cmds[8u] = 0u;  disp_cmds[9u] = 1u;  disp_cmds[10u] = 1u; disp_cmds[11u] = 0u;
+                disp_cmds[12u] = 0u; disp_cmds[13u] = 0u; disp_cmds[14u] = 0u; disp_cmds[15u] = 0u;
+            }
+            if (lid < 20u) {
+                disp_cmds[4200u + lid] = ((lid & 3u) == 1u || (lid & 3u) == 2u) ? 1u : 0u;
+            }
+            if (lid < 32u) {
+                disp_cmds[4224u + lid] = (lid == 29u || lid == 30u) ? 1u : 0u;
+            }
+            uint n_vsc = (pc.cond_word_off == 0xFFFFFFFFu) ? 0u : min(pc.cond_word_off, 512u);
+            for (uint z = lid; z < n_vsc; z += 256u) {
+                disp_cmds[4256u + z] = 0u;
+            }
+        }
+
+        s_v_sum[lid] = sum_v;
+        s_t_sum[lid] = sum_t;
+        if (lid == 0u) {
+            s_v_base_glob = (pc.draw_index == 0u) ? 0u : disp_cmds[12u];
+            s_t_base_glob = (pc.draw_index == 0u) ? 0u : disp_cmds[13u];
+        }
+        barrier();
+
+        // Exclusive scan across 256 thread sums in shared memory (Hillis-Steele, 8 steps)
+        for (uint off = 1u; off < 256u; off <<= 1u) {
+            uint pv = (lid >= off) ? s_v_sum[lid - off] : 0u;
+            uint pt = (lid >= off) ? s_t_sum[lid - off] : 0u;
+            barrier();
+            s_v_sum[lid] += pv;
+            s_t_sum[lid] += pt;
+            barrier();
+        }
+
+        uint my_v_off = s_v_base_glob + s_v_sum[lid] - sum_v;
+        uint my_t_off = s_t_base_glob + s_t_sum[lid] - sum_t;
+
+        for (uint k = 0u; k < 8u; ++k) {
+            uint idx = i0 + k;
+            if (idx >= i1) break;
+            uint tv = loc_v[k];
+            uint tt = loc_t[k];
+            uint vb = min(my_v_off, pc.max_draw_verts);
+            uint tb = min(my_t_off, pc.max_draw_tris);
+            if (vb >= pc.max_draw_verts || tv > pc.max_draw_verts - vb ||
+                tb >= pc.max_draw_tris  || tt > pc.max_draw_tris  - tb) {
+                tv = 0u; tt = 0u;
+            }
+            my_v_off = vb + tv;
+            my_t_off = tb + tt;
+
+            uint m = (meta_base + idx) * 32u;
+            mega_meta_raw[m + 23u] = tv;
+            mega_meta_raw[m + 24u] = tt;
+            mega_meta_raw[m + 25u] = max(loc_tpi[k], 1u);
+            mega_meta_raw[m + 26u] = max(loc_vpi[k], 1u);
+            mega_meta_raw[m + 27u] = vb;
+            mega_meta_raw[m + 28u] = tb;
+            mega_meta_raw[m + 29u] = tb + tt; // tri_prefix_end (monotone non-decreasing!)
+            mega_meta_raw[m + 30u] = vb + tv; // vert_prefix_end (monotone non-decreasing!)
+
+            uint b = loc_vslot[k] * 64u;
+            if (loc_idx[k] != 2u) {
+                vs_ubo_raw[b + 0u]  = tv;
+                vs_ubo_raw[b + 1u]  = loc_fv[k];
+                vs_ubo_raw[b + 2u]  = loc_finst[k];
+                vs_ubo_raw[b + 4u]  = loc_fi[k];
+                vs_ubo_raw[b + 5u]  = loc_vo[k];
+                vs_ubo_raw[b + 16u] = max(loc_vpi[k], 1u);
+            }
+            vs_ubo_raw[b + 19u] = vb;
+        }
+
+        barrier();
+        if (lid == 255u) {
+            uint new_tot_v = min(s_v_base_glob + s_v_sum[255u], pc.max_draw_verts);
+            uint new_tot_t = min(s_t_base_glob + s_t_sum[255u], pc.max_draw_tris);
+            disp_cmds[12u] = new_tot_v;
+            disp_cmds[13u] = new_tot_t;
+            disp_cmds[4229u] = new_tot_t; // SM_DC_MEGA_TOTAL_TRIS
+            disp_cmds[4230u] = new_tot_v; // SM_DC_MEGA_TOTAL_VERTS
+            uint bin_wgs = min((new_tot_t + 63u) >> 6u, 156u);
+            uint vs_wgs  = min((new_tot_v + 63u) >> 6u, 156u);
+            disp_cmds[4244u] = bin_wgs;
+            disp_cmds[4245u] = (bin_wgs > 0u) ? 1u : 0u;
+            disp_cmds[4246u] = (bin_wgs > 0u) ? 1u : 0u;
+            disp_cmds[4247u] = 0u;
+            disp_cmds[4248u] = vs_wgs;
+            disp_cmds[4249u] = (vs_wgs > 0u) ? 1u : 0u;
+            disp_cmds[4250u] = (vs_wgs > 0u) ? 1u : 0u;
+            disp_cmds[4251u] = 0u;
+        }
+        return;
+    }
+
+    if (lid > 0u) return;
+
     // v1.2 Mode 0xFFFFFFFCu: Pure-Compute VK_EXT_conditional_rendering for CmdDispatch / CmdDispatchIndirect!
-    // Emits predicated VkDispatchIndirectCommand at disp_cmds[4144..4146] (0,0,0 when predicate fails).
     if (pc.batch_slot == 0xFFFFFFFCu) {
         bool pass = true;
         if (pc.cond_word_off != 0xFFFFFFFFu && (pc.cond_word_off & 0x80000000u) != 0u) {
@@ -53,8 +266,7 @@ void main() {
         disp_cmds[4147u] = 0u;
         return;
     }
-    // v1.2 Mode 0xFFFFFFFEu: Compute-Emulated Geometry Shader Finalize (zero CPU readback!)
-    // Reads GPU emitted primitive count from disp_cmds[14], sets Bin indirect dispatch & resets counter!
+    // v1.2 Mode 0xFFFFFFFEu: Compute-Emulated Geometry/Tessellation Shader Finalize
     if (pc.batch_slot == 0xFFFFFFFEu) {
         uint nprims = min(disp_cmds[14u], pc.max_draw_tris);
         disp_cmds[14u] = 0u;
@@ -62,7 +274,7 @@ void main() {
         tile_counts[pc.meta_idx + 1u] = 0u;
         tile_counts[pc.meta_idx + 2u] = nprims;
         tile_counts[pc.meta_idx + 3u] = max(nprims, 1u);
-        tile_counts[pc.meta_idx + 4u] = nprims * max(pc.indexed, 1u); // pc.indexed carries verts_per_out_prim (3/2/1)
+        tile_counts[pc.meta_idx + 4u] = nprims * max(pc.indexed, 1u);
         disp_cmds[4u] = (nprims + 63u) / 64u;
         disp_cmds[5u] = (nprims > 0u) ? 1u : 0u;
         disp_cmds[6u] = (nprims > 0u) ? 1u : 0u;
@@ -73,7 +285,7 @@ void main() {
         disp_cmds[11u] = 0u;
         return;
     }
-    // v1.2 Mode 0xFFFFFFFDu: vkCmdDrawIndirectByteCountEXT -> build standard VkDrawIndirectCommand at disp_cmds[4128..4131]!
+    // v1.2 Mode 0xFFFFFFFDu: vkCmdDrawIndirectByteCountEXT
     if (pc.batch_slot == 0xFFFFFFFDu) {
         uint byte_cnt   = ind_raw[pc.ind_word_offset];
         uint cnt_off    = disp_cmds[4136u];
@@ -96,7 +308,6 @@ void main() {
 
     bool active_draw = true;
     if (pc.cond_word_off != 0xFFFFFFFFu && (pc.cond_word_off & 0x80000000u) != 0u) {
-        // VK_EXT_conditional_rendering predicate check (orthogonal to DrawIndirectCount!)
         bool inv = (pc.cond_word_off & 0x40000000u) != 0u;
         uint pv = cond_raw[pc.cond_word_off & 0x3FFFFFFFu];
         active_draw = inv ? (pv == 0u) : (pv != 0u);
@@ -116,63 +327,9 @@ void main() {
         }
     }
 
-    // Guard against uninitialized/sentinel garbage in indirect argument buffers (prevents multi-million WG hang!)
-    if (count_v_or_i > 0x08000000u || inst_count > 0x01000000u) {
-        count_v_or_i = 0u;
-        inst_count = 0u;
-    }
-
-    uint topo = pc.topo_code & 0xFFu;
-    uint icp  = max(1u, pc.topo_code >> 8u);
-    uint tpi = 0u, vpi = 0u;
-    if (inst_count > 0u) {
-        if (topo == 0u && count_v_or_i >= 3u) {
-            tpi = count_v_or_i / 3u;
-            vpi = tpi * 3u;
-        } else if ((topo == 1u || topo == 2u) && count_v_or_i >= 3u) {
-            tpi = count_v_or_i - 2u;
-            vpi = count_v_or_i;
-        } else if (topo == 3u && count_v_or_i >= 2u) {
-            tpi = count_v_or_i / 2u;
-            vpi = tpi * 2u;
-        } else if (topo == 4u && count_v_or_i >= 2u) {
-            tpi = count_v_or_i - 1u;
-            vpi = count_v_or_i;
-        } else if (topo == 5u && count_v_or_i >= 1u) {
-            tpi = count_v_or_i;
-            vpi = count_v_or_i;
-        } else if (topo == 6u && count_v_or_i >= 4u) {
-            tpi = count_v_or_i / 4u;
-            vpi = tpi * 4u;
-        } else if (topo == 7u && count_v_or_i >= 4u) {
-            tpi = count_v_or_i - 3u;
-            vpi = count_v_or_i;
-        } else if (topo == 8u && count_v_or_i >= 6u) {
-            tpi = count_v_or_i / 6u;
-            vpi = tpi * 6u;
-        } else if (topo == 9u && count_v_or_i >= 6u) {
-            tpi = (count_v_or_i - 4u) / 2u;
-            vpi = count_v_or_i;
-        } else if (topo == 10u && count_v_or_i >= icp) {
-            tpi = count_v_or_i / icp;
-            vpi = tpi * icp;
-        }
-    }
-
-    uint total_verts = 0u, total_tris = 0u;
-    if (tpi > 0u && vpi > 0u) {
-        uint max_iv = pc.max_draw_verts / vpi;
-        uint max_it = pc.max_draw_tris / tpi;
-        uint max_i  = min(max_iv, max_it);
-        if (max_i == 0u) {
-            total_verts = min(vpi, pc.max_draw_verts);
-            total_tris  = min(tpi, pc.max_draw_tris);
-        } else {
-            uint eff_i = min(inst_count, max_i);
-            total_verts = vpi * eff_i;
-            total_tris  = tpi * eff_i;
-        }
-    }
+    uint total_verts, total_tris, tpi, vpi;
+    compute_counts(count_v_or_i, inst_count, pc.topo_code, pc.max_draw_verts, pc.max_draw_tris,
+                   total_verts, total_tris, tpi, vpi);
 
     uint v_base = 0u, t_base = 0u;
     if (pc.batch_slot != 0xFFFFFFFFu && total_verts > 0u && total_tris > 0u) {
@@ -180,10 +337,7 @@ void main() {
         t_base = atomicAdd(disp_cmds[13u], total_tris);
         if (v_base >= pc.max_draw_verts || total_verts > pc.max_draw_verts - v_base ||
             t_base >= pc.max_draw_tris  || total_tris  > pc.max_draw_tris  - t_base) {
-            total_verts = 0u;
-            total_tris  = 0u;
-            v_base = 0u;
-            t_base = 0u;
+            total_verts = 0u; total_tris = 0u; v_base = 0u; t_base = 0u;
         }
     }
 
@@ -197,7 +351,6 @@ void main() {
     vs_ubo_raw[b + 19u] = v_base;
 
     if (pc.batch_slot == 0xFFFFFFFFu) {
-        // v0.9 Zero-DMA reset of clip-tail + active-tile indirect header directly on-GPU!
         tile_counts[pc.meta_idx + 0u] = 0u;
         tile_counts[pc.meta_idx + 1u] = 0u;
         tile_counts[pc.meta_idx + 2u] = total_tris;
@@ -219,7 +372,6 @@ void main() {
         disp_cmds[10u] = 1u;
         disp_cmds[11u] = 0u;
 
-        // Indirect Tessellation (TCS 1 WG/patch; also read as exact patch count by TCS & TES)
         disp_cmds[16u] = total_tris;
         disp_cmds[17u] = (total_tris > 0u) ? 1u : 0u;
         disp_cmds[18u] = (total_tris > 0u) ? 1u : 0u;

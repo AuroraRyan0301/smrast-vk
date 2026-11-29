@@ -414,6 +414,9 @@ void sm_wsi_blit_to_surface(SmSwapchain* sc, SmImage* img, SmQueue* present_q,
             uint64_t dind = take(g_sm_prof.draws_indirect);
             uint64_t ddep = take(g_sm_prof.draws_depth_only);
             uint64_t dbat = take(g_sm_prof.draws_batchable);
+            uint64_t mbat = take(g_sm_prof.mega_batches);
+            uint64_t mdrw = take(g_sm_prof.mega_draws_merged);
+            uint64_t mbl  = take(g_sm_prof.bindless_draws);
             uint64_t acs  = take(g_sm_prof.app_dispatches);
             uint64_t blt  = take(g_sm_prof.blits);
             uint64_t cpy  = take(g_sm_prof.copies);
@@ -425,14 +428,28 @@ void sm_wsi_blit_to_surface(SmSwapchain* sc, SmImage* img, SmQueue* present_q,
             fprintf(stderr,
                 "[SmRast-PROF] F#%llu: %.2f FPS (%.1f ms/f) | WSI(gpu=%.1fms x11=%.1fms shm=%d) Wait(f=%.1fms s=%.1fms) | "
                 "RP=%.1f (clr=%.1f skip=%.1f) Sync(i2a=%.1f a2i=%.1f skip=%.1f) | "
-                "Draws=%.1f (quad=%.1f ind=%.1f dep=%.1f batchable=%.1f) AppCS=%.1f Blit=%.1f Cpy=%.1f Sub=%.1f\n",
+                "Draws=%.1f (quad=%.1f ind=%.1f dep=%.1f batchable=%.1f) Mega(b=%.1f d=%.1f bl=%.1f) AppCS=%.1f Blit=%.1f Cpy=%.1f Sub=%.1f\n",
                 (unsigned long long)sc->present_frames, fps, ms_pf,
                 wgu * invf / 1000.0, wxu * invf / 1000.0, sc->use_shm ? 1 : 0,
                 wfu * invf / 1000.0, wsu * invf / 1000.0,
                 rp * invf, rclr * invf, rsk * invf,
                 si2a * invf, sa2i * invf, sask * invf,
                 dr * invf, dsm * invf, dind * invf, ddep * invf, dbat * invf,
+                mbat * invf, mdrw * invf, mbl * invf,
                 acs * invf, blt * invf, cpy * invf, sub * invf);
+            if (g_sm_diag_en) {
+                fprintf(stderr,
+                    "[SmRast-DIAG] F#%llu: Breaks(ind=%.1f fspipe=%.1f rtds=%.1f nonbl_set=%.1f push=%.1f state=%.1f cap=%.1f ext=%.1f) "
+                    "NonBatch(blend=%.1f dtest=%.1f pushdesc=%.1f other=%.1f) VsRuns=%.1f BlFull=%.1f\n",
+                    (unsigned long long)sc->present_frames,
+                    take(g_sm_prof.brk_ind) * invf, take(g_sm_prof.brk_fspipe) * invf,
+                    take(g_sm_prof.brk_rtds) * invf, take(g_sm_prof.brk_nonbl_set) * invf,
+                    take(g_sm_prof.brk_push) * invf, take(g_sm_prof.brk_state) * invf,
+                    take(g_sm_prof.brk_cap) * invf, take(g_sm_prof.brk_ext) * invf,
+                    take(g_sm_prof.nb_blend) * invf, take(g_sm_prof.nb_dtest) * invf,
+                    take(g_sm_prof.nb_pushdesc) * invf, take(g_sm_prof.nb_other) * invf,
+                    take(g_sm_prof.vs_runs_total) * invf, take(g_sm_prof.bl_full_set_draws) * invf);
+            }
             fflush(stderr);
             g_prof_last_report_us = t2;
             g_prof_last_frames = sc->present_frames;

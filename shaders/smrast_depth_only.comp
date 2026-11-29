@@ -1,6 +1,6 @@
 #version 460
-// smrast_depth_only.comp — SmRast-VK v0.6:
-//   Hybrid Active-Tile / Coherent-2D Depth-Only Pass + Self-Clearing 64-bit VisBuf
+// smrast_depth_only.comp — SmRast-VK v1.3:
+//   Persistent Work-Stealing & Hybrid Active-Tile / Coherent-2D Depth-Only Pass + Self-Clearing 64-bit VisBuf
 #extension GL_ARB_gpu_shader_int64 : require
 layout(local_size_x = 16, local_size_y = 16) in;
 
@@ -12,30 +12,25 @@ layout(std430, set = 0, binding = 0) readonly buffer TriSetupBuf    { SmTriSetup
 layout(std430, set = 0, binding = 1) buffer VisBuf                  { uint64_t sm_vis_px[]; };
 layout(std430, set = 0, binding = 2) writeonly buffer DepthBuf      { float sm_depth_px[]; };
 layout(std430, set = 0, binding = 3) readonly buffer ActiveTilesBuf { uint sm_active_tiles[]; };
+layout(std430, set = 0, binding = 4) buffer DispCmdBuf              { uint disp_cmds[]; };
 
 layout(push_constant) uniform DepthOnlyPC {
     uint width;
     uint height;
     uint depth_write;
-    uint tiles_x; // bit31 = direct_2d mode
+    uint tiles_x;   // bit31 = direct_2d mode
+    uint tiles_y;
+    uint ws_cursor; // 0 = legacy 1-WG/tile, >0 = disp_cmds[] persistent work-stealing cursor
 } pc;
+
+shared uint s_work_idx;
 
 vec4 make_edge(vec2 a, vec2 b) {
     if (a.y < b.y || (a.y == b.y && a.x < b.x)) { vec2 d = b - a; return vec4(a.x, a.y, d.x, d.y); }
     else { vec2 d = a - b; return vec4(b.x, b.y, -d.x, -d.y); }
 }
 
-void main() {
-    uint tx, ty;
-    if ((pc.tiles_x & 0x80000000u) != 0u) {
-        tx = gl_WorkGroupID.x;
-        ty = gl_WorkGroupID.y;
-    } else {
-        uint tile_id = sm_active_tiles[gl_WorkGroupID.x];
-        uint tw = pc.tiles_x & 0x7FFFFFFFu;
-        tx = tile_id % tw;
-        ty = tile_id / tw;
-    }
+void run_tile(uint tx, uint ty) {
     uvec2 p = uvec2(tx * 16u + gl_LocalInvocationID.x, ty * 16u + gl_LocalInvocationID.y);
     if (p.x >= pc.width || p.y >= pc.height) return;
     uint pidx = p.y * pc.width + p.x;
@@ -54,4 +49,35 @@ void main() {
     float l2 = 1.0 - l0 - l1;
     float pz = clamp(l0 * ts.v0.z + l1 * ts.v1.z + l2 * ts.v2.z, 0.0, 1.0);
     sm_depth_px[pidx] = pz;
+}
+
+void main() {
+    bool direct_2d = (pc.tiles_x & 0x80000000u) != 0u;
+    uint tw = pc.tiles_x & 0x7FFFFFFFu;
+    if (pc.ws_cursor == 0u) {
+        uint tx, ty;
+        if (direct_2d) {
+            tx = gl_WorkGroupID.x;
+            ty = gl_WorkGroupID.y;
+        } else {
+            uint tile_id = sm_active_tiles[gl_WorkGroupID.x];
+            tx = tile_id % tw;
+            ty = tile_id / tw;
+        }
+        run_tile(tx, ty);
+        return;
+    }
+
+    uint max_tiles = tw * pc.tiles_y;
+    uint n_active = direct_2d ? max_tiles : min(disp_cmds[8u], max_tiles);
+    if (n_active == 0u) return;
+    for (uint ws_it = 0u; ws_it < 65536u; ++ws_it) {
+        if (gl_LocalInvocationIndex == 0u) s_work_idx = atomicAdd(disp_cmds[pc.ws_cursor], 1u);
+        barrier();
+        uint widx = s_work_idx;
+        if (widx >= n_active) break;
+        uint tile_id = direct_2d ? widx : sm_active_tiles[widx];
+        if (tile_id < max_tiles) run_tile(tile_id % tw, tile_id / tw);
+        barrier();
+    }
 }

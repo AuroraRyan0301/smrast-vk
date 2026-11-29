@@ -23,9 +23,9 @@ layout(std430, set = 0, binding = 0) readonly buffer TriSetupBuf    { TriSetup t
 layout(std430, set = 0, binding = 1) buffer TileCountBuf            { uint tile_counts[]; };
 layout(std430, set = 0, binding = 2) readonly buffer TileBinsBuf    { uint tile_bins[]; };
 layout(std430, set = 0, binding = 3) buffer VisBuf                  { uint64_t vis_px[]; };
-layout(std430, set = 0, binding = 4) readonly buffer DepthBuf       { float depth_px[]; };
+layout(std430, set = 0, binding = 4) buffer DepthBuf                { float depth_px[]; };
 layout(std430, set = 0, binding = 5) buffer ActiveTilesBuf          { uint active_tiles[]; };
-layout(std430, set = 0, binding = 6) readonly buffer TileHizBuf     { vec2 tile_hiz[]; };
+layout(std430, set = 0, binding = 6) buffer TileHizBuf              { vec2 tile_hiz[]; };
 layout(std430, set = 0, binding = 7) buffer DispCmdBuf              { uint disp_cmds[]; };
 
 layout(push_constant) uniform FineParams {
@@ -56,6 +56,7 @@ shared float s_warp_zmin[32];
 shared float s_warp_zmax[32];
 shared float s_tile_zmin;
 shared float s_tile_zmax;
+shared uint  s_work_idx;
 
 bool depth_pass(float d, float ref_d, uint op) {
     if (op == 0u) return false;
@@ -100,20 +101,7 @@ void pack_tri_to_shared(uint slot, uint tid, TriSetup t) {
     s_tid_tl[slot] = (tid & 0x1FFFFFFFu) | (tl_mask << 29u);
 }
 
-void main() {
-    bool direct_2d        = (pc.flags & 32768u) != 0u;
-    bool small_tri_direct = (pc.flags & 65536u) != 0u;
-    uint tile_x, tile_y, tile_id;
-    if (direct_2d) {
-        tile_x = gl_WorkGroupID.x;
-        tile_y = gl_WorkGroupID.y;
-        tile_id = tile_y * pc.tiles_x + tile_x;
-    } else {
-        tile_id = active_tiles[pc.active_base + gl_WorkGroupID.x];
-        tile_x = tile_id % pc.tiles_x;
-        tile_y = tile_id / pc.tiles_x;
-    }
-
+void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small_tri_direct) {
     uint local_tid = gl_LocalInvocationIndex; // 0..255
     uint flag_idx = pc.meta_idx + 8u + tile_id;
     uvec2 p = uvec2(tile_x * 16u + gl_LocalInvocationID.x, tile_y * 16u + gl_LocalInvocationID.y);
@@ -128,6 +116,10 @@ void main() {
         }
         return;
     }
+    bool direct_dep_w = (pc.peel_mode == 0u) && !small_tri_direct && ((pc.flags2 & 2048u) != 0u);
+    bool direct_hiz_w = direct_dep_w && ((pc.flags2 & 4096u) != 0u);
+    uint dop_early    = (pc.flags >> 4u) & 7u;
+    bool gw_early     = (dop_early == 4u || dop_early == 6u);
     float tx0 = float(tile_x * 16u), ty0 = float(tile_y * 16u);
     float tx1 = tx0 + 16.0, ty1 = ty0 + 16.0;
 
@@ -152,6 +144,31 @@ void main() {
         total = min(tile_counts[tile_id], pc.max_tris_per_tile);
         if (total == 0u) {
             if (pc.peel_mode == 0u && !direct_2d && local_tid == 0u) tile_counts[flag_idx] = 0u;
+            if (!direct_dep_w) return;
+            // Fused DepthOnly+HiZ fast flush for CuRast-only micro-triangle tiles (total==0, vis_px may be populated!)
+            float cur_d = in_bounds ? depth_px[pidx] : 0.0;
+            if (in_bounds) {
+                uint64_t ov = vis_px[pidx];
+                if (ov != 0xFFFFFFFFFFFFFFFFul) {
+                    vis_px[pidx] = 0xFFFFFFFFFFFFFFFFul;
+                    uint raw_d = uint(ov >> 32);
+                    if (raw_d <= 0x3F800000u) {
+                        cur_d = uintBitsToFloat(gw_early ? (0x3F800000u - raw_d) : raw_d);
+                        depth_px[pidx] = cur_d;
+                    }
+                }
+            }
+            if (direct_hiz_w) {
+                float wmin = subgroupMin(in_bounds ? cur_d : 1e30);
+                float wmax = subgroupMax(in_bounds ? cur_d : -1e30);
+                if (subgroupElect()) { s_warp_zmin[gl_SubgroupID] = wmin; s_warp_zmax[gl_SubgroupID] = wmax; }
+                barrier();
+                if (local_tid == 0u) {
+                    float mn = 1e30, mx = -1e30;
+                    for (uint w = 0u; w < gl_NumSubgroups; ++w) { mn = min(mn, s_warp_zmin[w]); mx = max(mx, s_warp_zmax[w]); }
+                    tile_hiz[tile_id] = vec2(mn, mx);
+                }
+            }
             return;
         }
     }
@@ -179,9 +196,10 @@ void main() {
 
     float ref_d = in_bounds ? depth_px[pidx] : (greater_wins ? 1.0 : 0.0);
     bool db_ok = (!db_en) || (ref_d >= pc.min_db && ref_d <= pc.max_db);
-    uint64_t prev_vis = (in_bounds && pc.peel_mode == 2u) ? vis_px[pidx] : 0ul;
+    uint64_t orig_vis = in_bounds ? vis_px[pidx] : 0xFFFFFFFFFFFFFFFFul;
+    uint64_t prev_vis = (pc.peel_mode == 2u) ? orig_vis : 0ul;
     bool peel_active = (pc.peel_mode != 2u) ? (in_bounds && db_ok) : (in_bounds && db_ok && prev_vis != 0xFFFFFFFFFFFFFFFFul);
-    uint64_t best = (pc.peel_mode == 2u) ? 0xFFFFFFFFFFFFFFFFul : (in_bounds ? vis_px[pidx] : 0xFFFFFFFFFFFFFFFFul);
+    uint64_t best = (pc.peel_mode == 2u) ? 0xFFFFFFFFFFFFFFFFul : orig_vis;
     bool has_more = false;
     uint bin_base = tile_id * pc.max_tris_per_tile;
 
@@ -388,9 +406,76 @@ void main() {
         }
     }
 
-    if (pc.peel_mode == 2u) {
+    if (direct_dep_w) {
+        // v1.3g Fused Single-Pass DepthOnly + HiZ: writes depth_px & tile_hiz directly from registers (0 VisBuf round-trip!)
+        float final_d = ref_d;
+        if (in_bounds) {
+            if (orig_vis != 0xFFFFFFFFFFFFFFFFul) vis_px[pidx] = 0xFFFFFFFFFFFFFFFFul;
+            if (best != 0xFFFFFFFFFFFFFFFFul) {
+                uint raw_d = uint(best >> 32);
+                if (raw_d <= 0x3F800000u) {
+                    final_d = uintBitsToFloat(greater_wins ? (0x3F800000u - raw_d) : raw_d);
+                    depth_px[pidx] = final_d;
+                }
+            }
+        }
+        if (direct_hiz_w) {
+            float wmin = subgroupMin(in_bounds ? final_d : 1e30);
+            float wmax = subgroupMax(in_bounds ? final_d : -1e30);
+            if (subgroupElect()) { s_warp_zmin[gl_SubgroupID] = wmin; s_warp_zmax[gl_SubgroupID] = wmax; }
+            barrier();
+            if (local_tid == 0u) {
+                float mn = 1e30, mx = -1e30;
+                for (uint w = 0u; w < gl_NumSubgroups; ++w) { mn = min(mn, s_warp_zmin[w]); mx = max(mx, s_warp_zmax[w]); }
+                tile_hiz[tile_id] = vec2(mn, mx);
+            }
+        }
+    } else if (pc.peel_mode == 2u) {
         if (in_bounds) vis_px[pidx] = peel_active ? best : 0xFFFFFFFFFFFFFFFFul; // ALWAYS write (guaranteed zero VisBuf leaks even when !db_ok!)
     } else if (in_bounds && best != 0xFFFFFFFFFFFFFFFFul) {
         vis_px[pidx] = best;
+    }
+}
+
+void main() {
+    bool direct_2d        = (pc.flags & 32768u) != 0u;
+    bool small_tri_direct = (pc.flags & 65536u) != 0u;
+    bool persistent_ws    = (pc.flags2 & 4u) != 0u;
+
+    if (!persistent_ws) {
+        uint tile_x, tile_y, tile_id;
+        if (direct_2d) {
+            tile_x = gl_WorkGroupID.x;
+            tile_y = gl_WorkGroupID.y;
+            tile_id = tile_y * pc.tiles_x + tile_x;
+        } else {
+            tile_id = active_tiles[pc.active_base + gl_WorkGroupID.x];
+            tile_x = tile_id % pc.tiles_x;
+            tile_y = tile_id / pc.tiles_x;
+        }
+        run_tile(tile_id, tile_x, tile_y, direct_2d, small_tri_direct);
+        return;
+    }
+
+    // v1.3 CudaRaster-Style Persistent Work-Stealing Tile Loop (zero DRAW_INDIRECT stalls, zero wave-tail stalls!)
+    uint cursor_word = 4224u + ((pc.flags2 >> 3u) & 31u);
+    uint hdr_sel     = (pc.flags2 >> 8u) & 7u;
+    uint max_tiles   = pc.tiles_x * pc.tiles_y;
+    uint n_active    = direct_2d ? max_tiles
+                                 : min((hdr_sel == 0u) ? disp_cmds[8u] : disp_cmds[4200u + (hdr_sel - 1u) * 4u], max_tiles);
+    if (n_active == 0u) return;
+
+    for (uint ws_it = 0u; ws_it < 65536u; ++ws_it) {
+        if (gl_LocalInvocationIndex == 0u) s_work_idx = atomicAdd(disp_cmds[cursor_word], 1u);
+        barrier();
+        uint widx = s_work_idx;
+        if (widx >= n_active) break;
+        uint tile_id = direct_2d ? widx : active_tiles[pc.active_base + widx];
+        if (tile_id < max_tiles) {
+            uint tile_x  = tile_id % pc.tiles_x;
+            uint tile_y  = tile_id / pc.tiles_x;
+            run_tile(tile_id, tile_x, tile_y, direct_2d, small_tri_direct);
+        }
+        barrier();
     }
 }
