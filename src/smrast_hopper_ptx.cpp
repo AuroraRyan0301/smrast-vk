@@ -2735,8 +2735,14 @@ bool sm_hopper_init(SmDevice* dev) {
     if (getenv("SMRAST_HOPPER_NO_UBER"))      H.use_uber_kernel = false;
     if (getenv("SMRAST_HOPPER_NO_COPY"))      H.use_tma_copy    = false;
 
-    // 1. Allocate zero-initialized 4 KB GPU-resident sync buffer (BDA) for sense-reversing Grid Barrier
-    {
+    // 1. Bind 4 KB PURE DEVICE_LOCAL GPU-resident sync buffer (BDA) for L2-cached atomics & sense-reversing Grid Barrier!
+    //    CRITICAL: Must NEVER use HOST_VISIBLE|HOST_COHERENT BAR1 memory (82x slower on GPU atomics: 27 us vs 2,234 us!).
+    //    Reuse the zero-initialized tail 4 KB (words 64512..65535) of R.ind_disp_buf (256 KB pure DEVICE_LOCAL HBM3).
+    if (dev->rast.ind_disp_bda != 0) {
+        H.sync_buf = VK_NULL_HANDLE;
+        H.sync_mem = VK_NULL_HANDLE;
+        H.sync_bda = dev->rast.ind_disp_bda + 64512ULL * 4ULL;
+    } else {
         VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, 4096,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
             VK_SHARING_MODE_EXCLUSIVE};
@@ -2784,6 +2790,7 @@ bool sm_hopper_init(SmDevice* dev) {
         get_nvx_fn(dev, H.mod_uber_rast, "hopper_uber_bin_fine_hiz", &H.fn_uber_bin_fine);
     }
     bool ok_mega = sm_hopper_init_mega_uber(dev);
+    bool ok_v17  = sm_hopper_init_v17(dev);
     bool ok_cluster = sm_hopper_cluster_init(dev);
     if (ok_cluster) {
         if (dev->rast.tri_setup_mem && dev->rast.tri_setup_mem_sz && !dev->rast.tri_setup_cu_ptr) {
@@ -2803,11 +2810,11 @@ bool sm_hopper_init(SmDevice* dev) {
     }
 
     H.enabled = true;
-    H.ready = (H.fn_tma_clear_u32 || H.fn_hiz_redux || H.fn_depth_only || H.fn_dpx_fine || H.fn_uber_bin_fine || H.fn_uber_mega_bf);
+    H.ready = (H.fn_tma_clear_u32 || H.fn_hiz_redux || H.fn_depth_only || H.fn_dpx_fine || H.fn_uber_bin_fine || H.fn_uber_mega_bf || ok_v17);
     if (H.ready && (getenv("SMRAST_PROF") || getenv("SMRAST_DEBUG_CAPS") || getenv("SMRAST_HOPPER_DEBUG"))) {
         fprintf(stderr,
                 "[SmRast-Hopper] ACTIVE: sm_%u%u (%u SMs, %u KB SMEM, %u MB L2, Cluster=%d/%d, AsyncQ=%zu) | "
-                "PTX 8.2 JIT %.1f ms | TMA=%d HiZ=%d Dep=%d Fine=%d Uber(%u CTAs)=%d MegaUber=%d\n",
+                "PTX 8.2 JIT %.1f ms | TMA=%d HiZ=%d Dep=%d Fine=%d Uber(%u CTAs)=%d MegaUber=%d FusedIP=%d SubPaint=%d\n",
                 H.cc_major, H.cc_minor, H.sm_count, H.max_smem_optin / 1024u, H.l2_cache_bytes / (1024u * 1024u),
                 (int)H.has_cluster_launch, (int)ok_cluster, H.async_queues.size(), ms,
                 (int)(H.fn_tma_clear_u32 != VK_NULL_HANDLE),
@@ -2816,7 +2823,9 @@ bool sm_hopper_init(SmDevice* dev) {
                 (int)(H.fn_dpx_fine != VK_NULL_HANDLE),
                 H.uber_ctas,
                 (int)(H.fn_uber_bin_fine != VK_NULL_HANDLE),
-                (int)ok_mega);
+                (int)ok_mega,
+                (int)(H.fn_fused_ip != VK_NULL_HANDLE),
+                (int)(H.fn_painter_sub != VK_NULL_HANDLE));
     }
     return H.ready;
 }
@@ -2825,7 +2834,7 @@ void sm_hopper_print_stats(const SmHopperBackend& H) {
     if (!H.ready) return;
     fprintf(stderr,
             "[SmRast-Hopper-STATS] tma_clear=%llu tma_copy=%llu hiz_redux=%llu dep_only=%llu "
-            "dpx_fine=%llu uber_bin_fine=%llu uber_mega=%llu cluster_dsmem=%llu\n",
+            "dpx_fine=%llu uber_bin_fine=%llu uber_mega=%llu cluster_dsmem=%llu fused_ip=%llu sub_paint=%llu\n",
             (unsigned long long)H.stats.tma_clears.load(),
             (unsigned long long)H.stats.tma_copies.load(),
             (unsigned long long)H.stats.hiz_redux.load(),
@@ -2833,7 +2842,9 @@ void sm_hopper_print_stats(const SmHopperBackend& H) {
             (unsigned long long)H.stats.dpx_fine.load(),
             (unsigned long long)H.stats.uber_bin_fine.load(),
             (unsigned long long)H.stats.uber_mega_bin_fine.load(),
-            (unsigned long long)H.stats.cluster_dsmem.load());
+            (unsigned long long)H.stats.cluster_dsmem.load(),
+            (unsigned long long)H.stats.fused_indprep_idxscan.load(),
+            (unsigned long long)H.stats.painter_subtile_fine.load());
 }
 
 void sm_hopper_destroy(SmDevice* dev) {
@@ -2841,6 +2852,7 @@ void sm_hopper_destroy(SmDevice* dev) {
     if (getenv("SMRAST_HOPPER_DEBUG") || getenv("SMRAST_PROF")) {
         sm_hopper_print_stats(H);
     }
+    sm_hopper_destroy_v17(dev);
     sm_hopper_destroy_mega_uber(dev);
     if (dev->rast.tri_setup_cu_ext || dev->rast.tri_setup_cu_ptr) {
         sm_hopper_cluster_free_imported_mem(dev, dev->rast.tri_setup_cu_ext, dev->rast.tri_setup_cu_ptr);

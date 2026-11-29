@@ -995,6 +995,10 @@ struct SmRasterEngine {
     VkDeviceMemory        mega_idx_mem = VK_NULL_HANDLE;
     SmMegaIdxMeta*        mega_idx_ptr = nullptr;
     uint64_t              mega_idx_bda = 0;
+    VkBuffer              mega_ind_bda_buf = VK_NULL_HANDLE;
+    VkDeviceMemory        mega_ind_bda_mem = VK_NULL_HANDLE;
+    uint64_t*             mega_ind_bda_ptr = nullptr; // 2x u64/draw: {ind_buf_bda, cnt_buf_bda}
+    uint64_t              mega_ind_bda_bda = 0;
     std::atomic<uint32_t> mega_meta_cursor{0};
     std::unordered_map<uint64_t, uint32_t> bl_tex_map;  // hash(view, samp, lay) -> slot 1..SM_BINDLESS_MAX_TEX-1
     std::unordered_map<VkImageView, std::vector<uint64_t>> bl_tex_view_keys;
@@ -1026,7 +1030,7 @@ struct SmRasterEngine {
     static constexpr uint32_t MAX_DS_RING         = 32768;
     static constexpr uint32_t MAX_IND_SLOTS       = 32768;
     static constexpr uint32_t MAX_AUX_SLOTS       = 8192;
-    VkBuffer vs_ubo_buf = VK_NULL_HANDLE;      VkDeviceMemory vs_ubo_mem = VK_NULL_HANDLE; void* vs_ubo_ptr = nullptr;
+    VkBuffer vs_ubo_buf = VK_NULL_HANDLE;      VkDeviceMemory vs_ubo_mem = VK_NULL_HANDLE; void* vs_ubo_ptr = nullptr; uint64_t vs_ubo_bda = 0;
     VkBuffer gs_ubo_buf = VK_NULL_HANDLE;      VkDeviceMemory gs_ubo_mem = VK_NULL_HANDLE; void* gs_ubo_ptr = nullptr;
     VkBuffer tess_ubo_buf = VK_NULL_HANDLE;    VkDeviceMemory tess_ubo_mem = VK_NULL_HANDLE; void* tess_ubo_ptr = nullptr;
     VkBuffer fs_ubo_buf = VK_NULL_HANDLE;      VkDeviceMemory fs_ubo_mem = VK_NULL_HANDLE; void* fs_ubo_ptr = nullptr;
@@ -1186,6 +1190,8 @@ struct SmPushDescSet {
 struct SmBatchedDraw {
     bool is_indirect = false;
     VkDescriptorSet ind_prep_ds = VK_NULL_HANDLE;
+    uint64_t ind_buf_bda = 0;
+    uint64_t cnt_buf_bda = 0;
     uint32_t ind_w_off = 0;
     uint32_t count_w_off = 0xFFFFFFFFu;
     uint32_t draw_idx = 0;

@@ -24,6 +24,8 @@ struct SmHopperStats {
     std::atomic<uint64_t> uber_bin_fine{0};
     std::atomic<uint64_t> uber_mega_bin_fine{0};
     std::atomic<uint64_t> cluster_dsmem{0};
+    std::atomic<uint64_t> fused_indprep_idxscan{0};
+    std::atomic<uint64_t> painter_subtile_fine{0};
 };
 
 struct SmHopperBackend {
@@ -66,6 +68,10 @@ struct SmHopperBackend {
     VkCuFunctionNVX fn_uber_bin_fine = VK_NULL_HANDLE;      // Single-Launch Co-Resident Persistent Bin + GridBarrier + Fine + Depth + Hi-Z
     VkCuModuleNVX   mod_uber_mega    = VK_NULL_HANDLE;
     VkCuFunctionNVX fn_uber_mega_bf  = VK_NULL_HANDLE;      // Full Indirect Mega-Batch + BDA Index Reuse + Near Clip + GridBarrier + Fine + Nanite/Depth+HiZ
+    VkCuModuleNVX   mod_fused_ip     = VK_NULL_HANDLE;
+    VkCuFunctionNVX fn_fused_ip      = VK_NULL_HANDLE;      // v1.7 Fused Reset + Parallel BDA IndPrep + 1-Warp-Per-Draw redux.sync IdxScan
+    VkCuModuleNVX   mod_painter_sub  = VK_NULL_HANDLE;
+    VkCuFunctionNVX fn_painter_sub   = VK_NULL_HANDLE;      // v1.7 4-Way 8x8 Sub-Tile Reverse Painter-Only Fine (64 CTAs on 64x64!)
 
     // Dedicated GPU-resident sync buffer for sense-reversing Grid Barrier & work-stealing cursors (4 KB, BDA)
     // Layout (uint32_t): [0]=arrive_cnt, [1]=gen, [2]=bin_cursor, [3]=fine_cursor, [4..15]=scratch
@@ -227,6 +233,32 @@ bool sm_hopper_try_uber_mega_bin_fine(SmCommandBuffer* scb,
                                       float min_db, float max_db,
                                       uint32_t extra_v_base, uint32_t extra_t_base,
                                       uint32_t meta_idx);
+
+// v1.7 Native Hopper sm_90a Live-Gameplay Accelerators (src/smrast_hopper_v17.cpp)
+bool sm_hopper_init_v17(SmDevice* dev);
+void sm_hopper_destroy_v17(SmDevice* dev);
+bool sm_hopper_try_fused_indprep_idxscan(SmCommandBuffer* scb,
+                                         uint32_t meta_base,
+                                         uint32_t K,
+                                         uint32_t max_verts,
+                                         uint32_t max_tris,
+                                         uint32_t meta_idx,
+                                         uint32_t num_ws_vs_runs,
+                                         uint32_t nanite_topo_packed,
+                                         uint32_t mode_flags);
+bool sm_hopper_try_painter_subtile_fine(SmCommandBuffer* scb,
+                                        uint64_t tris_bda,
+                                        uint64_t tile_counts_bda,
+                                        uint64_t tile_bins_bda,
+                                        uint64_t vis_bda,
+                                        uint64_t depth_bda,
+                                        uint32_t W, uint32_t H_px,
+                                        uint32_t tx, uint32_t ty,
+                                        uint32_t max_tris_per_tile,
+                                        uint32_t flags,
+                                        uint32_t flags2,
+                                        float min_db, float max_db,
+                                        uint32_t meta_idx);
 
 // Real VK_KHR_external_memory_fd + VK_KHR_external_semaphore_fd 4-SM Cluster + TMA + Cross-SM DSMEM Engine
 bool sm_hopper_cluster_init(SmDevice* dev);

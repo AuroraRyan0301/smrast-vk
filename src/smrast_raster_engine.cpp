@@ -446,7 +446,7 @@ bool sm_init_raster_engine(SmDevice* dev) {
                                      ? (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | hv) : hv;
     // VS, GS, Tess & FS param buffers use STORAGE_BUFFER_BIT (zero UBO bank contention at set>=5 for vkd3d-proton!)
     if (!create_buf(dev, (VkDeviceSize)SmRasterEngine::MAX_DRAWS_IN_FLIGHT * sizeof(SmVsParamsUBO),
-                    VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hv, R.vs_ubo_buf, R.vs_ubo_mem, &R.vs_ubo_ptr, hv_rebar)) return false;
+                    VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hv, R.vs_ubo_buf, R.vs_ubo_mem, &R.vs_ubo_ptr, hv_rebar, &R.vs_ubo_bda)) return false;
     if (!create_buf(dev, (VkDeviceSize)SmRasterEngine::MAX_DRAWS_IN_FLIGHT * sizeof(SmGsParamsUBO),
                     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hv, R.gs_ubo_buf, R.gs_ubo_mem, &R.gs_ubo_ptr, hv_rebar)) return false;
     if (!create_buf(dev, (VkDeviceSize)SmRasterEngine::MAX_DRAWS_IN_FLIGHT * sizeof(SmTessParamsUBO),
@@ -465,6 +465,13 @@ bool sm_init_raster_engine(SmDevice* dev) {
     if (!create_buf(dev, (VkDeviceSize)SmRasterEngine::MAX_DRAWS_IN_FLIGHT * sizeof(SmMegaDrawMeta),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hv, R.mega_meta_buf, R.mega_meta_mem, &mega_p, hv_rebar, &R.mega_meta_bda)) return false;
     R.mega_meta_ptr = reinterpret_cast<SmMegaDrawMeta*>(mega_p);
+    if (dev->has_bda && dev->fn.GetBufferDeviceAddress) {
+        void* ind_bda_p = nullptr;
+        if (create_buf(dev, (VkDeviceSize)SmRasterEngine::MAX_DRAWS_IN_FLIGHT * 16ULL,
+                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hv, R.mega_ind_bda_buf, R.mega_ind_bda_mem, &ind_bda_p, hv_rebar, &R.mega_ind_bda_bda)) {
+            R.mega_ind_bda_ptr = reinterpret_cast<uint64_t*>(ind_bda_p);
+        }
+    }
     if (dev->has_bda && dev->fn.GetBufferDeviceAddress) {
         VkDeviceSize misz = (VkDeviceSize)SmRasterEngine::MAX_DRAWS_IN_FLIGHT * sizeof(SmMegaIdxMeta);
         VkBufferCreateInfo mbci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, misz,
@@ -783,6 +790,8 @@ void sm_destroy_raster_engine(SmDevice* dev) {
     if (R.idx_scan_dsl)   { dev->fn.DestroyDescriptorSetLayout(dev->real_dev, R.idx_scan_dsl, nullptr); R.idx_scan_dsl = VK_NULL_HANDLE; }
     if (R.mega_idx_buf)   { dev->fn.DestroyBuffer(dev->real_dev, R.mega_idx_buf, nullptr); R.mega_idx_buf = VK_NULL_HANDLE; }
     if (R.mega_idx_mem)   { dev->fn.FreeMemory(dev->real_dev, R.mega_idx_mem, nullptr); R.mega_idx_mem = VK_NULL_HANDLE; }
+    if (R.mega_ind_bda_buf) { dev->fn.DestroyBuffer(dev->real_dev, R.mega_ind_bda_buf, nullptr); R.mega_ind_bda_buf = VK_NULL_HANDLE; }
+    if (R.mega_ind_bda_mem) { dev->fn.FreeMemory(dev->real_dev, R.mega_ind_bda_mem, nullptr); R.mega_ind_bda_mem = VK_NULL_HANDLE; }
     if (R.dummy_tex_view) { dev->fn.DestroyImageView(dev->real_dev, R.dummy_tex_view, nullptr); R.dummy_tex_view = VK_NULL_HANDLE; }
     if (R.dummy_tex_img)  { dev->fn.DestroyImage(dev->real_dev, R.dummy_tex_img, nullptr); R.dummy_tex_img = VK_NULL_HANDLE; }
     if (R.dummy_tex_mem)  { dev->fn.FreeMemory(dev->real_dev, R.dummy_tex_mem, nullptr); R.dummy_tex_mem = VK_NULL_HANDLE; }
