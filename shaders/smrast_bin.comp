@@ -42,7 +42,7 @@ layout(std430, set = 0, binding = 1) buffer TriSetupBuf         { TriSetup tris[
 layout(std430, set = 0, binding = 2) buffer TileCountBuf        { uint tile_counts[]; };
 layout(std430, set = 0, binding = 3) buffer TileBinsBuf         { uint tile_bins[]; };
 layout(std430, set = 0, binding = 4) buffer VisBuf              { uint64_t vis_px[]; };
-layout(std430, set = 0, binding = 5) readonly buffer DepthBuf   { float depth_px[]; };
+layout(std430, set = 0, binding = 5) buffer DepthBuf            { uint depth_u32[]; };
 layout(std430, set = 0, binding = 6) writeonly buffer ActBuf    { uint active_tiles[]; };
 layout(std430, set = 0, binding = 7) buffer DispCmdBuf          { uint disp_cmds[]; };
 layout(std430, set = 0, binding = 8) readonly buffer TileHizBuf { vec2 tile_hiz[]; };
@@ -133,6 +133,13 @@ bool depth_pass(float d, float ref_d, uint op) {
 
 bool hiz_tile_pass(float tri_min_z, float tri_max_z, vec2 hz, uint dop) {
     if (dop == 1u) return tri_min_z <  hz.y;
+    if (dop == 2u) {
+        uint tmin_u = floatBitsToUint(tri_min_z) & 0x7FFFFFFFu;
+        uint tmax_u = floatBitsToUint(tri_max_z) & 0x7FFFFFFFu;
+        uint hmin_u = floatBitsToUint(clamp(hz.x, 0.0, 1.0)) & 0x7FFFFFFFu;
+        uint hmax_u = floatBitsToUint(clamp(hz.y, 0.0, 1.0)) & 0x7FFFFFFFu;
+        return (tmax_u + 16u >= hmin_u) && (tmin_u <= hmax_u + 16u);
+    }
     if (dop == 3u) return (floatBitsToUint(tri_min_z) & 0x7FFFFFFFu) <= (floatBitsToUint(hz.y) & 0x7FFFFFFFu) + 16u;
     if (dop == 4u) return tri_max_z >  hz.x;
     if (dop == 6u) return (floatBitsToUint(tri_max_z) & 0x7FFFFFFFu) + 16u >= (floatBitsToUint(hz.x) & 0x7FFFFFFFu);
@@ -225,14 +232,6 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
     vec2 s2 = round(vec2(g_vp_x + (c2.x * invw2 * 0.5 + 0.5) * g_vp_w,
                          g_vp_y + (c2.y * invw2 * 0.5 + 0.5) * g_vp_h) * 256.0) * 0.00390625;
 
-    if ((g_flags2 & 131072u) != 0u && pc.vert_stride_vec4 >= 16u) {
-        prim_id = uint(floatBitsToInt(clip_verts[i0 * pc.vert_stride_vec4 + 15u].z));
-    }
-
-    float z0 = g_vp_min_d + (c0.z * invw0) * (g_vp_max_d - g_vp_min_d);
-    float z1 = g_vp_min_d + (c1.z * invw1) * (g_vp_max_d - g_vp_min_d);
-    float z2 = g_vp_min_d + (c2.z * invw2) * (g_vp_max_d - g_vp_min_d);
-
     float area = (s1.x - s0.x) * (s2.y - s0.y) - (s1.y - s0.y) * (s2.x - s0.x);
     if (!(abs(area) >= 1e-6)) return;
 
@@ -241,6 +240,14 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
     bool cull_back  = (g_flags & 1u) != 0u;
     bool cull_front = (g_flags & 2u) != 0u;
     if ((cull_back && !is_front) || (cull_front && is_front)) return;
+
+    if ((g_flags2 & 131072u) != 0u && pc.vert_stride_vec4 >= 16u) {
+        prim_id = uint(floatBitsToInt(clip_verts[i0 * pc.vert_stride_vec4 + 15u].z));
+    }
+
+    float z0 = g_vp_min_d + (c0.z * invw0) * (g_vp_max_d - g_vp_min_d);
+    float z1 = g_vp_min_d + (c1.z * invw1) * (g_vp_max_d - g_vp_min_d);
+    float z2 = g_vp_min_d + (c2.z * invw2) * (g_vp_max_d - g_vp_min_d);
 
     if (area < 0.0) {
         vec2 ts = s1; s1 = s2; s2 = ts;
@@ -332,39 +339,94 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
         return;
     }
 
+    // v1.6 Fast 1-tile Pre-Bin Hi-Z Early-Reject BEFORE make_edge & TriSetup HBM3 store!
+    if (use_hiz && tx0 == tx1 && ty0 == ty1) {
+        if (!hiz_tile_pass(tri_min_z, tri_max_z, tile_hiz[ty0 * pc.tiles_x + tx0], dop)) return;
+    }
+
     int bw = maxx - minx + 1;
     int bh = maxy - miny + 1;
+    bool is_direct_dep = (g_flags2 & 16777216u) != 0u;
+    bool is_curast = !is_direct_dep && !peel_mode && (bw * bh <= 128);
+    if (is_curast && use_hiz && (tx0 != tx1 || ty0 != ty1)) {
+        bool any_pass = false;
+        for (uint ty = ty0; ty <= ty1 && !any_pass; ++ty) {
+            for (uint tx = tx0; tx <= tx1; ++tx) {
+                if (hiz_tile_pass(tri_min_z, tri_max_z, tile_hiz[ty * pc.tiles_x + tx], dop)) {
+                    any_pass = true;
+                    break;
+                }
+            }
+        }
+        if (!any_pass) return;
+    }
+
     vec4 e0 = make_edge(s1, s2);
     vec4 e1 = make_edge(s2, s0);
     vec4 e2 = make_edge(s0, s1);
 
-    // v0.9 CuRast Micro-Triangle Fast-Path (disabled during peel_mode so ALL tris enter tile_bins for exact GPU depth peeling!)
-    if (!peel_mode && bw * bh <= 128) {
-        if (use_hiz) {
-            bool any_pass = false;
-            for (uint ty = ty0; ty <= ty1 && !any_pass; ++ty) {
-                for (uint tx = tx0; tx <= tx1; ++tx) {
-                    if (hiz_tile_pass(tri_min_z, tri_max_z, tile_hiz[ty * pc.tiles_x + tx], dop)) {
-                        any_pass = true;
-                        break;
+    // v1.6 Direct L1/L2 Parallel Atomic Depth-Only Fast-Path (flags2 bit 24 = 16777216u, tiny RTs W*H <= 16384):
+    //   Saturates all 78 SMs across per-triangle WGs directly into L2-resident depth_u32[] with ZERO tile_bins/Fine/DepthOnly!
+    if (is_direct_dep) {
+        bool greater_wins = (dop == 4u || dop == 6u);
+        bool tl0 = is_top_left(s2 - s1), tl1 = is_top_left(s0 - s2), tl2 = is_top_left(s1 - s0);
+        float dz1 = z1 - z0, dz2 = z2 - z0;
+        for (int py = miny; py <= maxy; ++py) {
+            float fy = float(py) + 0.5;
+            float r0 = e0.z * (fy - e0.y) - e0.w * ((float(minx) + 0.5) - e0.x);
+            float r1 = e1.z * (fy - e1.y) - e1.w * ((float(minx) + 0.5) - e1.x);
+            float r2 = e2.z * (fy - e2.y) - e2.w * ((float(minx) + 0.5) - e2.x);
+            uint row_base = uint(py) * pc.width;
+            for (int px = minx; px <= maxx; ++px) {
+                if ((tl0 ? (r0 >= 0.0) : (r0 > 0.0)) &&
+                    (tl1 ? (r1 >= 0.0) : (r1 > 0.0)) &&
+                    (tl2 ? (r2 >= 0.0) : (r2 > 0.0))) {
+                    float l1 = r1 * inv_area;
+                    float l2 = r2 * inv_area;
+                    float d = clamp(z0 + l1 * dz1 + l2 * dz2, 0.0, 1.0);
+                    if (d >= 0.0 && d <= 1.0) {
+                        uint pidx = row_base + uint(px);
+                        uint old_u = depth_u32[pidx];
+                        bool db_ok = true;
+                        if (db_en) {
+                            float rz = uintBitsToFloat(old_u);
+                            db_ok = (rz >= g_min_db && rz <= g_max_db);
+                        }
+                        if (db_ok) {
+                            uint du = floatBitsToUint(d) & 0x7FFFFFFFu;
+                            if (greater_wins) {
+                                if (du > old_u) atomicMax(depth_u32[pidx], du);
+                            } else {
+                                if (du < old_u) atomicMin(depth_u32[pidx], du);
+                            }
+                        }
                     }
                 }
+                r0 -= e0.w;
+                r1 -= e1.w;
+                r2 -= e2.w;
             }
-            if (!any_pass) return;
         }
-        tris[tid] = ts;
+        return;
+    }
+
+    // v0.9/v1.6 CuRast Micro-Triangle Fast-Path (hoisted Y-edge ALU + deferred TriSetup write ONLY on pixel hit!)
+    if (is_curast) {
         bool greater_wins = (dop == 4u || dop == 6u);
         bool tl0 = is_top_left(s2 - s1), tl1 = is_top_left(s0 - s2), tl2 = is_top_left(s1 - s0);
         bool wrote_any = false;
         for (int py = miny; py <= maxy; ++py) {
             float fy = float(py) + 0.5;
+            float ry0 = e0.z * (fy - e0.y);
+            float ry1 = e1.z * (fy - e1.y);
+            float ry2 = e2.z * (fy - e2.y);
             for (int px = minx; px <= maxx; ++px) {
                 float fx = float(px) + 0.5;
-                float ev0 = e0.z * (fy - e0.y) - e0.w * (fx - e0.x);
+                float ev0 = ry0 - e0.w * (fx - e0.x);
                 if (tl0 ? (ev0 < 0.0) : (ev0 <= 0.0)) continue;
-                float ev1 = e1.z * (fy - e1.y) - e1.w * (fx - e1.x);
+                float ev1 = ry1 - e1.w * (fx - e1.x);
                 if (tl1 ? (ev1 < 0.0) : (ev1 <= 0.0)) continue;
-                float ev2 = e2.z * (fy - e2.y) - e2.w * (fx - e2.x);
+                float ev2 = ry2 - e2.w * (fx - e2.x);
                 if (tl2 ? (ev2 < 0.0) : (ev2 <= 0.0)) continue;
                 float l0 = ev0 * inv_area;
                 float l1 = ev1 * inv_area;
@@ -372,11 +434,11 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
                 float d = clamp(l0 * z0 + l1 * z1 + l2 * z2, 0.0, 1.0);
                 if (!(d >= 0.0 && d <= 1.0)) continue;
                 uint pidx = uint(py) * pc.width + uint(px);
+                float cur_depth = uintBitsToFloat(depth_u32[pidx]);
                 if (db_en) {
-                    float rz = depth_px[pidx];
-                    if (rz < g_min_db || rz > g_max_db) continue;
+                    if (cur_depth < g_min_db || cur_depth > g_max_db) continue;
                 }
-                if (dtest && !depth_pass(d, depth_px[pidx], dop)) continue;
+                if (dtest && !depth_pass(d, cur_depth, dop)) continue;
                 uint64_t packed;
                 if (!dtest || dop == 7u) {
                     // Painter's order: upper 32 bits = ~tid (larger tid wins atomicMin), low 32 bits = tid
@@ -392,10 +454,13 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
                 }
             }
         }
-        if (wrote_any && !direct_2d) {
-            for (uint ty = ty0; ty <= ty1; ++ty) {
-                for (uint tx = tx0; tx <= tx1; ++tx) {
-                    mark_tile_active(ty * pc.tiles_x + tx);
+        if (wrote_any) {
+            tris[tid] = ts; // Defer 80-byte HBM3 store until at least 1 pixel wins vis_px (skips 60-80% culled/subpixel tris!)
+            if (!direct_2d) {
+                for (uint ty = ty0; ty <= ty1; ++ty) {
+                    for (uint tx = tx0; tx <= tx1; ++tx) {
+                        mark_tile_active(ty * pc.tiles_x + tx);
+                    }
                 }
             }
         }
@@ -471,9 +536,24 @@ void run_one_tri(uint tid, uint meta_idx, bool small_coop, uint eff_tpi, uint ef
             if (!last_pv) { p0 = tri_local + 1u; p1 = tri_local + 2u; p2 = 0u; }
             else          { p0 = tri_local + 2u; p1 = 0u;             p2 = tri_local + 1u; }
         }
-        uint r0 = sm_read_bda_idx(iptr, g_idx_byte_off, g_idx_first + p0, g_idx_type);
-        uint r1 = sm_read_bda_idx(iptr, g_idx_byte_off, g_idx_first + p1, g_idx_type);
-        uint r2 = sm_read_bda_idx(iptr, g_idx_byte_off, g_idx_first + p2, g_idx_type);
+        uint r0, r1, r2;
+        if (g_idx_type == 1u && topo <= 1u) {
+            // 2-load aligned uint32 fetch for 3 consecutive uint16 indices (33% fewer BDA loads on LIST & STRIP!)
+            uint base_p = (topo == 0u) ? (tri_local * 3u) : tri_local;
+            uint ii = (g_idx_byte_off >> 1u) + g_idx_first + base_p;
+            uint w0 = iptr.d[ii >> 1u];
+            uint w1 = iptr.d[(ii >> 1u) + 1u];
+            uint a0 = ((ii & 1u) == 0u) ? (w0 & 0xFFFFu) : (w0 >> 16u);
+            uint a1 = ((ii & 1u) == 0u) ? (w0 >> 16u)    : (w1 & 0xFFFFu);
+            uint a2 = ((ii & 1u) == 0u) ? (w1 & 0xFFFFu) : (w1 >> 16u);
+            r0 = (p0 == base_p) ? a0 : ((p0 == base_p + 1u) ? a1 : a2);
+            r1 = (p1 == base_p) ? a0 : ((p1 == base_p + 1u) ? a1 : a2);
+            r2 = (p2 == base_p) ? a0 : ((p2 == base_p + 1u) ? a1 : a2);
+        } else {
+            r0 = sm_read_bda_idx(iptr, g_idx_byte_off, g_idx_first + p0, g_idx_type);
+            r1 = sm_read_bda_idx(iptr, g_idx_byte_off, g_idx_first + p1, g_idx_type);
+            r2 = sm_read_bda_idx(iptr, g_idx_byte_off, g_idx_first + p2, g_idx_type);
+        }
         if (g_idx_prestart && (r0 == sent || r1 == sent || r2 == sent)) return;
         if (r0 < g_idx_min || r1 < g_idx_min || r2 < g_idx_min) return;
         uint o0 = r0 - g_idx_min, o1 = r1 - g_idx_min, o2 = r2 - g_idx_min;
@@ -731,9 +811,10 @@ void main() {
         uint tot_tris  = min(disp_cmds[4229u], 2500000u); // SM_DC_MEGA_TOTAL_TRIS (hard clamped!)
         if (K == 0u || tot_tris == 0u) return;
         bool uni_state = (pc.flags2 & 65536u) != 0u;
+        uint uni_flags2 = pc.flags2 & ~(98304u | 4194304u);
         if (uni_state) {
             g_flags       = pc.flags;
-            g_flags2      = pc.flags2 & ~(98304u | 4194304u);
+            g_flags2      = uni_flags2;
             g_vp_x        = pc.vp_x;
             g_vp_y        = pc.vp_y;
             g_vp_w        = pc.vp_w;
@@ -759,11 +840,12 @@ void main() {
             ? SmIdxBdaU32(packUint2x32(uvec2(disp_cmds[4814u], disp_cmds[4815u])))
             : SmIdxBdaU32(0ul);
 #endif
+        if (gl_LocalInvocationIndex == 0u) s_big_cnt = 0u;
+        barrier();
         for (uint ws_it = 0u; ws_it < 65536u; ++ws_it) {
             if (gl_LocalInvocationIndex == 0u) {
                 uint cb = atomicAdd(disp_cmds[4227u], 64u); // SM_DC_WS_MEGA_BIN
                 s_mega_chunk = cb;
-                s_big_cnt = 0u;
                 if (cb < tot_tris) {
                     uint lo0 = 0u, hi0 = K - 1u;
                     while (lo0 < hi0) {
@@ -796,7 +878,7 @@ void main() {
                     g_draw_id12 = lo & 0xFFFu;
                     if (!uni_state) {
                         g_flags       = mega_meta_raw[m + 6u];
-                        g_flags2      = mega_meta_raw[m + 7u];
+                        g_flags2      = mega_meta_raw[m + 7u] | (pc.flags2 & 16777216u);
                         g_vp_x        = uintBitsToFloat(mega_meta_raw[m + 8u]);
                         g_vp_y        = uintBitsToFloat(mega_meta_raw[m + 9u]);
                         g_vp_w        = uintBitsToFloat(mega_meta_raw[m + 10u]);
@@ -821,6 +903,7 @@ void main() {
                     if (mega_idx_en) {
                         uint ib = (mega_base + lo) * 8u;
                         uint ifl = mega_idx_ptr.d[ib + 4u];
+                        if (uni_state) g_flags2 = ((ifl & 8u) != 0u && (ifl & 4u) == 0u) ? (uni_flags2 & ~2u) : uni_flags2;
                         if ((ifl & 16u) != 0u) {
                             g_idx_reuse    = true;
                             g_idx_bda_lo   = mega_idx_ptr.d[ib + 0u];
@@ -837,8 +920,11 @@ void main() {
                 }
             }
             barrier();
-            flush_big_tris(batch_hiz, batch_dop, batch_d2d);
-            barrier();
+            if (s_big_cnt > 0u) {
+                flush_big_tris(batch_hiz, batch_dop, batch_d2d);
+                barrier();
+                if (gl_LocalInvocationIndex == 0u) s_big_cnt = 0u;
+            }
         }
         return;
     }
@@ -1043,6 +1129,10 @@ void main() {
             disp_cmds[8u] = ntiles;
             disp_cmds[9u] = 1u;
             disp_cmds[10u] = 1u;
+            disp_cmds[4200u] = 0u;
+            disp_cmds[4201u] = 1u;
+            disp_cmds[4202u] = 1u;
+            disp_cmds[4203u] = 0u;
             disp_cmds[4224u] = 0u;
             disp_cmds[4225u] = 0u;
             disp_cmds[4226u] = 0u;

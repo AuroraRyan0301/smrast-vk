@@ -626,13 +626,16 @@ struct SmPipeline {
     VkPipeline real_compute_pipe = VK_NULL_HANDLE;
 
     SmPipelineLayout* layout = nullptr;
+    VkPipelineLayout vs_canon_layout = VK_NULL_HANDLE; // v1.6 canonical VS layout (unused FS sets -> empty_dsl)
     VkPipeline vs_comp_pipe = VK_NULL_HANDLE;
+    bool vs_pipe_cached = false;                       // owned by SmDevice::vs_pipe_cache if true
     VkPipeline tcs_comp_pipe = VK_NULL_HANDLE;
     VkPipeline tes_comp_pipe = VK_NULL_HANDLE;
     VkPipeline gs_comp_pipe = VK_NULL_HANDLE;
     VkPipeline fs_comp_pipe = VK_NULL_HANDLE;      // SM_FS_MODE = 0 (Non-persistent Tile/VisBuf FS)
     VkPipeline fs_pers_pipe = VK_NULL_HANDLE;      // SM_FS_MODE = 1 (Lazy Persistent Work-Stealing FS)
     VkPipeline fs_quad_pipe = VK_NULL_HANDLE;      // SM_FS_MODE = 2 (Lazy Dedicated Fused-Quad FS)
+    VkPipeline fs_quad_inline_pipe = VK_NULL_HANDLE; // SM_FS_MODE = 3 (Lazy Zero-Bin Inline-Edge Fused-Quad FS)
     VkShaderModule fs_comp_mod = VK_NULL_HANDLE;   // Retained for zero-recompile SpecConst specialization
     SmSpecCopy fs_spec_copy;
     bool fs_uses_flat_or_primid = false;
@@ -1076,6 +1079,46 @@ struct SmDsBufBinding {
     VkDeviceSize base_offset = 0;
 };
 
+struct SmVsLayoutKey {
+    uint32_t sm_set_index = 0;
+    uint32_t push_off = 0;
+    uint32_t push_size = 0;
+    std::vector<uint64_t> dsl_ids; // 0 for sets unused by VS (-> empty_dsl), else monotonic dsl_id
+    bool operator==(const SmVsLayoutKey& o) const {
+        return sm_set_index == o.sm_set_index && push_off == o.push_off &&
+               push_size == o.push_size && dsl_ids == o.dsl_ids;
+    }
+};
+struct SmVsLayoutKeyHash {
+    size_t operator()(const SmVsLayoutKey& k) const {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        auto mix = [&](uint64_t v) { h ^= v; h *= 0x100000001b3ULL; };
+        mix(k.sm_set_index); mix(k.push_off); mix(k.push_size);
+        for (uint64_t d : k.dsl_ids) mix(d);
+        return (size_t)h;
+    }
+};
+struct SmVsPipeKey {
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    std::vector<uint32_t> spv;
+    std::vector<uint8_t>  spec_blob;
+    bool operator==(const SmVsPipeKey& o) const {
+        return layout == o.layout && spv == o.spv && spec_blob == o.spec_blob;
+    }
+};
+struct SmVsPipeKeyHash {
+    size_t operator()(const SmVsPipeKey& k) const {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        auto mix = [&](uint64_t v) { h ^= v; h *= 0x100000001b3ULL; };
+        mix((uint64_t)(uintptr_t)k.layout);
+        mix((uint64_t)k.spv.size());
+        for (uint32_t w : k.spv) mix(w);
+        mix((uint64_t)k.spec_blob.size());
+        for (uint8_t b : k.spec_blob) mix(b);
+        return (size_t)h;
+    }
+};
+
 struct SmDevice {
     VK_LOADER_DATA loader_data;
     SmPhysicalDevice* pd = nullptr;
@@ -1085,6 +1128,12 @@ struct SmDevice {
     std::vector<SmQueue*> queues;
     std::vector<SmQueue*> qf_queues[2];
     SmRasterEngine rast;
+    VkDescriptorSetLayout empty_dsl = VK_NULL_HANDLE; // v1.6 zero-binding placeholder for FS-only sets in canonical VS layouts
+    uint64_t dsl_id_seq = 1;
+    std::unordered_map<VkDescriptorSetLayout, uint64_t> dsl_id_map;
+    std::unordered_map<SmVsLayoutKey, VkPipelineLayout, SmVsLayoutKeyHash> vs_layout_cache;
+    std::unordered_map<SmVsPipeKey, VkPipeline, SmVsPipeKeyHash> vs_pipe_cache;
+    uint32_t vs_pipe_cache_hits = 0;
     std::unordered_map<VkDescriptorSetLayout, uint32_t> dsl_dyn_counts;
     std::unordered_map<VkDescriptorSetLayout, std::vector<SmDynUboDesc>> dsl_dyn_ubos;
     std::unordered_map<VkDescriptorSetLayout, std::vector<uint32_t>> ubo_arr_dsl_bindings;
@@ -1178,6 +1227,10 @@ struct SmDrawBatch {
     uint32_t fs_peel_slots[6] = {0, 0, 0, 0, 0, 0};
     uint32_t fine_rflags = 0;
     uint32_t fine_rflags2 = 0;
+    uint32_t stn_front_cfg = 0;
+    uint32_t stn_back_cfg = 0;
+    uint32_t stn_refs = 0;
+    uint32_t stn_flags = 0;
     float min_db = 0.0f, max_db = 1.0f;
     uint32_t extra_v_base = 0, extra_t_base = 0;
     bool eff_dwrite = false;
@@ -1226,6 +1279,10 @@ struct SmCommandBuffer {
     bool is_secondary = false;
     bool is_recording = false;
     bool has_gfx_rp = false;
+    // v1.6 Provably-sound 3-bit barrier coalescer state (eliminates redundant inter-pass/EndRP/linear-alias barriers)
+    bool cb_comp_for_comp = true;
+    bool cb_comp_for_xfer = true;
+    bool cb_xfer_dirty    = true;
     std::vector<SmSecCmd> sec_cmds;
 
     bool in_render_pass = false;
@@ -1526,4 +1583,5 @@ struct SmProfCounters {
 };
 extern bool g_sm_prof_en;
 extern bool g_sm_diag_en;
+extern std::atomic<int> g_sm_xray_frames;
 extern SmProfCounters g_sm_prof;

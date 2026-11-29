@@ -55,6 +55,7 @@ constexpr uint32_t kStoragePhysicalStorageBuffer = 5349;
 // Decorations & BuiltIns
 constexpr uint32_t kDecorationBufferBlock = 3;
 constexpr uint32_t kDecorationBuiltIn = 11;
+constexpr uint32_t kBuiltInSampleMask = 20;
 constexpr uint32_t kBuiltInFragDepth = 22;
 
 // Execution Modes
@@ -101,8 +102,9 @@ SmShaderSemantics sm_analyze_fragment_spirv(const std::vector<uint32_t>& spv) {
         } else if (op == kOpDecorate && wc >= 3) {
             uint32_t target = spv[i + 1];
             uint32_t dec = spv[i + 2];
-            if (dec == kDecorationBuiltIn && wc >= 4 && spv[i + 3] == kBuiltInFragDepth) {
-                sem.writes_depth = true;
+            if (dec == kDecorationBuiltIn && wc >= 4) {
+                if (spv[i + 3] == kBuiltInFragDepth) sem.writes_depth = true;
+                else if (spv[i + 3] == kBuiltInSampleMask) sem.writes_sample_mask = true;
             } else if (dec == kDecorationBufferBlock) {
                 buffer_block_types.insert(target);
             }

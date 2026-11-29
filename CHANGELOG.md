@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.6.0] - 2026-11-30
+### Added — Zero-Bubble Execution, Draw-Call Compression & Live Gameplay Throughput Breakthrough (`+17.9%` / `30+ FPS`)
+- **Pipelined WSI Present & 3-Bit Compute/Transfer Barrier Coalescer (`src/smrast_wsi.cpp`, `include/smrast_internal.h`, `src/smrast_icd.cpp`)**:
+  - Pipelines WSI `vkQueuePresentKHR` host readback across frames (`WSI gpu wait`: `36.4–37.4 ms` → **`7.1–9.9 ms`**) so CPU frame recording and GPU rasterization overlap instead of draining the queue every frame.
+  - Introduces a 3-bit dirty-state barrier coalescer (`cb_xfer_dirty`, `cb_comp_for_comp`, `cb_comp_for_xfer`) plus `emit_compute_ready_barrier(scb)` that eliminates **~460 duplicate full-GPU barriers per frame** across MegaBatches, Nanite Multi-FS, Single Draws, and back-to-back independent `AppCS` dispatches while keeping Transfer consumers strictly synchronized.
+- **1-Pass Inline Stencil-Only Mode 6 & Early-Stencil Tile Rejection/Compaction (`shaders/smrast_fine.comp`, `src/smrast_raster_engine.cpp`, `src/smrast_icd.cpp`)**:
+  - Adds binding 8 (`StencilBuf`) and 64 B push constants to `Fine` (`peel_mode = 6u`) for zero-VisBuf, zero-FS-dispatch inline stencil rasterization covering BOTH commutative shadow volumes (Carmack's Reverse `INCR_WRAP`/`DECR_WRAP`) AND non-commutative overwrite volumes (`stn_ow_last`: exact max-`tid` last-triangle semantics for `ALWAYS + REPLACE/ZERO` light-volume marking).
+  - Adds early-stencil tile rejection before `small_tri_direct` triangle setup loads and active-tile compaction (`early_stn` + `compact_stn`), skipping 80–95% of masked deferred-lighting shading work.
+- **Direct L1/L2 Depth-Only, Effective No-FS (`eff_no_fs`), Zero-Bin Inline-Edge Small Quads & Reverse-Order `painter_only` Early-Cull (`shaders/smrast_bin.comp`, `shaders/smrast_fine.comp`, `src/spirv_lower.cpp`, `src/smrast_icd.cpp`)**:
+  - Detects dummy fragment shaders on depth-only passes (`eff_no_fs`, audited via `writes_sample_mask` / side-effects / `discard;` / `gl_FragDepth`) and routes tiny-RT depth-only draws (`W*H <= 16384`) through parallel L1/L2 atomic `direct_depth_only` directly in `Bin` (zero `tile_bins` / `Fine` / `DepthOnly`).
+  - Adds `SM_FS_MODE == 3u` Zero-Bin Inline-Edge Fused-Quad FS for tiny render targets (`W*H <= 16384`) with exact Olano-Greer `w <= 0` homogeneous adjoint edge rasterization.
+  - Adds reverse-order `painter_only` early-cull in `smrast_fine.comp` (skipping `tid < tile_min_tid` before HBM3 `tris[tid]` loads and `tid < best_tid` before edge evaluation), cutting `64×64` software-occlusion `Fine` cost **`-38.2%` (`1.78 → 1.10 ms/f`)**.
+- **Warp-Stealing `IdxScan`, `Bin` ALU/Store Deferral, `Fine` `BATCH=128` 2D `8×4` Sub-Tile Remapping & Canonical VS Cache (`shaders/smrast_idx_scan.comp`, `shaders/smrast_bin.comp`, `shaders/smrast_fine.comp`, `src/smrast_icd.cpp`)**:
+  - Upgrades `smrast_idx_scan.comp` Mode 1 to 1-Warp-Per-Draw work-stealing (`0` barriers, `0` shared mem), 2× `uint16` vectorized word loads in both Mode 0 & Mode 1, dynamic `seen_sent` primitive-restart elimination, and 2-barrier `subgroupInclusiveAdd` prefix compaction (skipping redundant UBO stores on culled draws).
+  - Upgrades `smrast_bin.comp` with 2-load aligned `uint16` BDA fetches, early backface/degenerate culling before depth/edge setup, fast 1-tile Hi-Z before `make_edge`, deferred `tris[tid]` HBM3 writes on CuRast micro-triangles, exact 16-ULP `VK_COMPARE_OP_EQUAL` Pre-Bin/Fine Hi-Z, and zero-barrier `s_big_cnt == 0`.
+  - Upgrades `smrast_fine.comp` to `BATCH = 128u` with `8×4` 2D sub-tile warp remapping (`s_sub[8][4]`), pre-resolved `s_mat_id[BATCH]` (eliminating per-pixel HBM3 `tris[]` reads in Nanite classify), empty `sp_peel` `vis_px` write skipping, and useless inter-batch Hi-Z tightening removal on `sp_discard`.
+  - Adds cross-pipeline canonical VS pipeline/layout caching (`vs_layout_cache` / `vs_pipe_cache`), `(ind_prep_ds, sm_vs_run_less)` draw sorting, and fixes indirect `M.VS`/`N.VS` single-draw under-occupancy (`8u → 78u/32u` min WGs, cutting indirect VS latency in half `2.78 → 1.38 ms/f`).
+  - Adds quiet zero-overwrite multi-frame GPU timestamp profiling (`SMRAST_XRAY_QUIET=1` & `SMRAST_XRAY_SUB=1`).
+- **Live Gameplay & Conformance Verification (`bench/test_v16_features.cpp`, `scripts/run_conformance_suite.sh`, `docs/CTS_DASHBOARD.md`)**:
+  - **Live Commercial AAA DX11 Open-World Gameplay (solo uncontended NVIDIA H20, `1280×720`, ~14,500 draws/f)**: **`25.77–26.23 FPS` (`38.1–39.4 ms/f`) → `30.20–30.51 FPS` sustained / `30.74 FPS` peak (`32.5–33.1 ms/f`, `+17.9%` / `-5.9 ms/f`, pure GPU `33.34 ms/f`)**, breaking the **30+ FPS** real-time threshold with `0` Xids and pixel-identical visuals.
+  - **`20 / 20` PASS** on `scripts/run_conformance_suite.sh` (`0` diff pixels across all 5 differential comparisons including `v1.6` Reference vs Auto and Reference vs No-FastPaths) and **`16,432 / 16,432` (`100.00%`, `0` Failed, `0` Crashes, `0` new Xids, `563.2s`)** across all **36 / 36** core modules of official Khronos `VK-GL-CTS` (`vulkan-cts-1.3.9.2`).
+
 ## [1.5.0] - 2026-11-29
 ### Added — GPU-Driven Indexed VS Vertex Reuse, Per-Layer Nanite Compaction & SpecConst Zero-SMEM Quad FS
 - **GPU-Driven Indexed VS Vertex Reuse (`shaders/smrast_idx_scan.comp`, `shaders/smrast_bin.comp` → dual `smrast_bin.comp.spv` / `smrast_bin_bda.comp.spv`, `src/spirv_lower.cpp`, `src/smrast_raster_engine.cpp`, `src/smrast_icd.cpp`)**:

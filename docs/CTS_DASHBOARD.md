@@ -7,12 +7,12 @@
 | Field | Value |
 | :--- | :--- |
 | **CTS Version** | `vulkan-cts-1.3.9.2` (official Khronos `VK-GL-CTS`) |
-| **Suite Scope** | `extended` (36 core modules, `16,442` total cases, `574.0s`) |
-| **SmRast-VK Commit** | `v1.5.0` (`main` — zero-regression 36-module `16,432/16,432` validation) |
+| **Suite Scope** | `extended` (36 core modules, `16,442` total cases, `563.2s`) |
+| **SmRast-VK Commit** | `v1.6.0` (`main` — zero-regression 36-module `16,432/16,432` validation) |
 | **GPU** | `NVIDIA H20` |
 | **NVIDIA Driver** | `535.161.08` |
 | **Raster Path Mode** | `auto` |
-| **Run Date** | `2026-11-29 13:43 UTC` |
+| **Run Date** | `2026-11-29 17:23 UTC` |
 
 ## Module Baseline Summary
 

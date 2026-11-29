@@ -29,6 +29,7 @@ struct SmShaderSemantics {
     bool has_discard              = false; // OpKill / OpTerminateInvocation
     bool has_demote               = false; // OpDemoteToHelperInvocation
     bool writes_depth             = false; // BuiltIn FragDepth
+    bool writes_sample_mask       = false; // BuiltIn SampleMask (output)
     bool has_storage_buffer_write = false; // OpStore to StorageBuffer / PhysicalStorageBuffer
     bool has_storage_image_write  = false; // OpImageWrite
     bool has_atomic_ops           = false; // OpAtomic*

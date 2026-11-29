@@ -229,7 +229,11 @@ void sm_wsi_blit_to_surface(SmSwapchain* sc, SmImage* img, SmQueue* present_q,
     // 1. Pipelined 2-slot Present Ring (for >=3 swapchain images):
     //    Submit Frame N's GPU->Host DMA copy asynchronously, then wait & XShmPutImage Frame N-1!
     //    Completely hides X11 swizzle/blit + CPU command recording behind GPU compute execution!
-    bool pipeline_ok = (sc->images.size() >= 3u && sc->present_fences[0] && sc->present_fences[1] && !getenv("SMRAST_XRAY"));
+    //    v1.6: Only fall back to synchronous wait during actively triggered X-Ray capture frames (g_sm_xray_frames > 0).
+    static const bool kNoPipePresent = (getenv("SMRAST_NO_PIPELINE_PRESENT") != nullptr);
+    bool pipeline_ok = (!kNoPipePresent && sc->images.size() >= 3u &&
+                        sc->present_fences[0] && sc->present_fences[1] &&
+                        g_sm_xray_frames.load(std::memory_order_relaxed) <= 0);
     uint32_t cur  = sc->present_ring_idx & 1u;
     uint32_t prev = 1u - cur;
     sc->present_ring_idx++;
@@ -300,6 +304,10 @@ void sm_wsi_blit_to_surface(SmSwapchain* sc, SmImage* img, SmQueue* present_q,
             sc->pending_present_img[prev] = nullptr;
         }
     } else {
+        if (sc->pending_present_img[prev] && sc->present_fences[prev]) {
+            dev->fn.WaitForFences(dev->real_dev, 1, &sc->present_fences[prev], VK_TRUE, UINT64_MAX);
+            sc->pending_present_img[prev] = nullptr;
+        }
         if (sc->present_fences[cur]) dev->fn.WaitForFences(dev->real_dev, 1, &sc->present_fences[cur], VK_TRUE, UINT64_MAX);
         else { std::lock_guard<std::mutex> qlk(pq->mtx); dev->fn.QueueWaitIdle(pq->real_q); }
         blit_img = img;

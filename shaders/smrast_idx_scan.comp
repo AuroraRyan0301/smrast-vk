@@ -13,6 +13,8 @@
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_ballot : require
 
 layout(local_size_x = 256) in;
 
@@ -41,6 +43,7 @@ layout(push_constant) uniform IdxScanPC {
 
 shared uint s_wmin[32];
 shared uint s_wmax[32];
+shared uint s_wsent[32];
 shared uint s_is_last;
 shared uint s_v_sum[256];
 
@@ -86,22 +89,53 @@ void main() {
 
         uint loc_min = 0xFFFFFFFFu;
         uint loc_max = 0u;
+        bool loc_sent = false;
         if (bounds_ok) {
             SmIdxBdaU32 ptr = SmIdxBdaU32(packUint2x32(uvec2(bda_lo, bda_hi)));
             uint stride = num_wgs * 256u;
-            for (uint i = wid * 256u + lid; i < orig_vpi; i += stride) {
-                uint v = read_idx(ptr, byte_off, first_idx + i, itype);
-                if (prestart && v == sent) continue;
-                loc_min = min(loc_min, v);
-                loc_max = max(loc_max, v);
+            if (itype == 1u) {
+                uint base_i = (byte_off >> 1u) + first_idx;
+                uint end_i  = base_i + orig_vpi;
+                uint w0 = (base_i + 1u) >> 1u;
+                uint w1 = end_i >> 1u;
+                if (wid == 0u && lid == 0u) {
+                    if ((base_i & 1u) != 0u && orig_vpi > 0u) {
+                        uint v = ptr.d[base_i >> 1u] >> 16u;
+                        if (prestart && v == sent) loc_sent = true;
+                        else { loc_min = min(loc_min, v); loc_max = max(loc_max, v); }
+                    }
+                    if ((end_i & 1u) != 0u && (end_i - 1u) >= base_i && !((base_i & 1u) != 0u && orig_vpi == 1u)) {
+                        uint v = ptr.d[(end_i - 1u) >> 1u] & 0xFFFFu;
+                        if (prestart && v == sent) loc_sent = true;
+                        else { loc_min = min(loc_min, v); loc_max = max(loc_max, v); }
+                    }
+                }
+                for (uint wi = w0 + wid * 256u + lid; wi < w1; wi += stride) {
+                    uint w  = ptr.d[wi];
+                    uint v0 = w & 0xFFFFu;
+                    uint v1 = w >> 16u;
+                    if (prestart && v0 == sent) loc_sent = true;
+                    else { loc_min = min(loc_min, v0); loc_max = max(loc_max, v0); }
+                    if (prestart && v1 == sent) loc_sent = true;
+                    else { loc_min = min(loc_min, v1); loc_max = max(loc_max, v1); }
+                }
+            } else {
+                for (uint i = wid * 256u + lid; i < orig_vpi; i += stride) {
+                    uint v = read_idx(ptr, byte_off, first_idx + i, itype);
+                    if (prestart && v == sent) { loc_sent = true; continue; }
+                    loc_min = min(loc_min, v);
+                    loc_max = max(loc_max, v);
+                }
             }
         }
 
-        uint wmin = subgroupMin(loc_min);
-        uint wmax = subgroupMax(loc_max);
+        uint wmin  = subgroupMin(loc_min);
+        uint wmax  = subgroupMax(loc_max);
+        uint wsent = subgroupAny(loc_sent) ? 1u : 0u;
         if (subgroupElect()) {
-            s_wmin[gl_SubgroupID] = wmin;
-            s_wmax[gl_SubgroupID] = wmax;
+            s_wmin[gl_SubgroupID]  = wmin;
+            s_wmax[gl_SubgroupID]  = wmax;
+            s_wsent[gl_SubgroupID] = wsent;
         }
         if (lid == 0u) s_is_last = 0u;
         barrier();
@@ -109,14 +143,17 @@ void main() {
         if (lid == 0u) {
             uint gmin = 0xFFFFFFFFu;
             uint gmax = 0u;
+            uint gsent = 0u;
             for (uint s = 0u; s < gl_NumSubgroups; ++s) {
-                gmin = min(gmin, s_wmin[s]);
-                gmax = max(gmax, s_wmax[s]);
+                gmin  = min(gmin, s_wmin[s]);
+                gmax  = max(gmax, s_wmax[s]);
+                gsent |= s_wsent[s];
             }
             if (gmin <= gmax) {
                 atomicMin(disp_cmds[4800u], gmin);
                 atomicMax(disp_cmds[4801u], gmax);
             }
+            if (gsent != 0u) atomicOr(disp_cmds[4818u], 1u);
             memoryBarrierBuffer();
             uint done = atomicAdd(disp_cmds[4802u], 1u) + 1u;
             if (done == num_wgs) {
@@ -133,10 +170,12 @@ void main() {
         if (lid == 0u) {
             uint lo = disp_cmds[4800u];
             uint hi = disp_cmds[4801u];
+            uint any_sent = disp_cmds[4818u];
             // Self-reset scratch atomics for next draw immediately!
             disp_cmds[4800u] = 0xFFFFFFFFu;
             disp_cmds[4801u] = 0u;
             disp_cmds[4802u] = 0u;
+            disp_cmds[4818u] = 0u;
 
             bool profitable = bounds_ok && (lo <= hi) && ((hi - lo) < orig_vpi);
             uint span = profitable ? (hi - lo + 1u) : orig_vpi;
@@ -154,7 +193,7 @@ void main() {
                 disp_cmds[4808u] = lo;
                 disp_cmds[4809u] = span;
                 disp_cmds[4810u] = first_idx;
-                disp_cmds[4811u] = itype | (prestart ? 256u : 0u);
+                disp_cmds[4811u] = itype | ((prestart && any_sent != 0u) ? 256u : 0u);
                 disp_cmds[4812u] = bda_lo;
                 disp_cmds[4813u] = bda_hi;
                 disp_cmds[4817u] = byte_off;
@@ -193,8 +232,16 @@ void main() {
     uint max_verts = pc.p3;
     if (K == 0u) return;
 
-    // Step 1: Each WG cooperatively scans its strided subset of draws (wid, wid+num_wgs, ...)
-    for (uint d = wid; d < K; d += num_wgs) {
+    // Step 1 (v1.6 1-Warp-Per-Draw Work-Stealing): ZERO barriers per draw, ZERO shared mem, 8x higher parallelism,
+    //   ZERO static-assignment stragglers on heterogeneous indirect batches (up to 1,248 concurrent draws on H20)!
+    uint lane  = gl_SubgroupInvocationID;
+    uint sg_sz = gl_SubgroupSize;
+    for (uint iter = 0u; iter < 2048u; ++iter) {
+        uint d = 0u;
+        if (subgroupElect()) d = atomicAdd(disp_cmds[4819u], 1u);
+        d = subgroupBroadcastFirst(d);
+        if (d >= K) break;
+
         uint ib = (meta_base + d) * 8u;
         uint fl = mega_idx_raw[ib + 4u];
         if ((fl & 8u) == 0u) continue; // not eligible
@@ -202,6 +249,10 @@ void main() {
         uint mb       = (meta_base + d) * 32u;
         uint orig_tv  = mega_meta_raw[mb + 23u];
         uint orig_vpi = mega_meta_raw[mb + 26u];
+        if (orig_vpi < 12u || orig_tv < orig_vpi || (orig_tv % orig_vpi) != 0u) {
+            if (subgroupElect() && (fl & 16u) != 0u) mega_idx_raw[ib + 4u] = fl & ~16u;
+            continue;
+        }
         uint vslot    = mega_meta_raw[mb + 3u];
         uint bda_lo   = mega_idx_raw[ib + 0u];
         uint bda_hi   = mega_idx_raw[ib + 1u];
@@ -210,10 +261,9 @@ void main() {
         // Read authoritative first_index from vs_ubo (updated by Mega-IndPrep for indirect draws!)
         uint first_idx = vs_ubo_raw[vslot * 64u + 4u];
 
-        bool ok = (orig_vpi >= 12u) && (orig_tv >= orig_vpi) && ((orig_tv % orig_vpi) == 0u) &&
-                  (orig_vpi <= max_elem) && (first_idx <= max_elem - orig_vpi) && ((bda_lo | bda_hi) != 0u);
+        bool ok = (orig_vpi <= max_elem) && (first_idx <= max_elem - orig_vpi) && ((bda_lo | bda_hi) != 0u);
         if (!ok) {
-            if (lid == 0u) mega_idx_raw[ib + 4u] = fl & ~16u;
+            if (subgroupElect()) mega_idx_raw[ib + 4u] = fl & ~16u;
             continue;
         }
 
@@ -224,27 +274,52 @@ void main() {
 
         uint loc_min = 0xFFFFFFFFu;
         uint loc_max = 0u;
-        for (uint i = lid; i < orig_vpi; i += 256u) {
-            uint v = read_idx(ptr, byte_off, first_idx + i, itype);
-            if (prestart && v == sent) continue;
-            loc_min = min(loc_min, v);
-            loc_max = max(loc_max, v);
+        bool loc_sent = false;
+        if (itype == 1u) {
+            uint base_i = (byte_off >> 1u) + first_idx;
+            uint end_i  = base_i + orig_vpi;
+            uint w0 = (base_i + 1u) >> 1u;
+            uint w1 = end_i >> 1u;
+            if (lane == 0u) {
+                if ((base_i & 1u) != 0u && orig_vpi > 0u) {
+                    uint v = ptr.d[base_i >> 1u] >> 16u;
+                    if (prestart && v == sent) loc_sent = true;
+                    else { loc_min = min(loc_min, v); loc_max = max(loc_max, v); }
+                }
+                if ((end_i & 1u) != 0u && (end_i - 1u) >= base_i && !((base_i & 1u) != 0u && orig_vpi == 1u)) {
+                    uint v = ptr.d[(end_i - 1u) >> 1u] & 0xFFFFu;
+                    if (prestart && v == sent) loc_sent = true;
+                    else { loc_min = min(loc_min, v); loc_max = max(loc_max, v); }
+                }
+            }
+            for (uint wi = w0 + lane; wi < w1; wi += sg_sz) {
+                uint w  = ptr.d[wi];
+                uint v0 = w & 0xFFFFu;
+                uint v1 = w >> 16u;
+                if (prestart && v0 == sent) loc_sent = true;
+                else { loc_min = min(loc_min, v0); loc_max = max(loc_max, v0); }
+                if (prestart && v1 == sent) loc_sent = true;
+                else { loc_min = min(loc_min, v1); loc_max = max(loc_max, v1); }
+            }
+        } else {
+            for (uint i = lane; i < orig_vpi; i += sg_sz) {
+                uint v = read_idx(ptr, byte_off, first_idx + i, itype);
+                if (prestart && v == sent) { loc_sent = true; continue; }
+                loc_min = min(loc_min, v);
+                loc_max = max(loc_max, v);
+            }
         }
 
-        uint wmin = subgroupMin(loc_min);
-        uint wmax = subgroupMax(loc_max);
+        uint gmin  = subgroupMin(loc_min);
+        uint gmax  = subgroupMax(loc_max);
+        bool gsent = subgroupAny(loc_sent);
+
         if (subgroupElect()) {
-            s_wmin[gl_SubgroupID] = wmin;
-            s_wmax[gl_SubgroupID] = wmax;
-        }
-        barrier();
-
-        if (lid == 0u) {
-            uint gmin = 0xFFFFFFFFu;
-            uint gmax = 0u;
-            for (uint s = 0u; s < gl_NumSubgroups; ++s) {
-                gmin = min(gmin, s_wmin[s]);
-                gmax = max(gmax, s_wmax[s]);
+            // v1.6 Dynamic Primitive-Restart Elimination: if full scan saw 0 sentinels, strip prestart flag so
+            // smrast_bin skips its 256-iter backward linear parity scan on every triangle!
+            if (prestart && !gsent) {
+                fl &= ~4u;
+                mega_meta_raw[mb + 7u] &= ~2u;
             }
             bool profitable = (gmin <= gmax) && ((gmax - gmin) < orig_vpi);
             uint span = profitable ? (gmax - gmin + 1u) : orig_vpi;
@@ -257,10 +332,10 @@ void main() {
                 mega_idx_raw[ib + 4u] = fl & ~16u;
             }
         }
-        barrier();
     }
 
-    // Step 2: Global WG completion barrier; last WG runs 256-thread Hillis-Steele vertex compaction!
+    // Step 2: Global WG completion barrier; last WG self-resets cursors & runs 256-thread Hillis-Steele compaction!
+    barrier();
     if (lid == 0u) {
         s_is_last = 0u;
         memoryBarrierBuffer();
@@ -268,6 +343,7 @@ void main() {
         if (done == num_wgs) {
             s_is_last = 1u;
             disp_cmds[4816u] = 0u;
+            disp_cmds[4819u] = 0u;
             memoryBarrierBuffer();
         }
     }
@@ -278,7 +354,7 @@ void main() {
     uint i0 = lid * per_t;
     uint i1 = min(i0 + per_t, K);
 
-    uint loc_tv[8], loc_vpi[8], loc_vslot[8], loc_lo[8], loc_act[8];
+    uint loc_tv[8], loc_orig_tv[8], loc_vpi[8], loc_vslot[8], loc_lo[8], loc_act[8];
     uint sum_v = 0u;
     for (uint k = 0u; k < 8u; ++k) {
         uint d = i0 + k;
@@ -286,6 +362,11 @@ void main() {
         uint mb = (meta_base + d) * 32u;
         uint ib = (meta_base + d) * 8u;
         uint orig_tv  = mega_meta_raw[mb + 23u];
+        loc_orig_tv[k] = orig_tv;
+        if (orig_tv == 0u) {
+            loc_tv[k] = 0u; loc_vpi[k] = 1u; loc_vslot[k] = 0u; loc_lo[k] = 0u; loc_act[k] = 0u;
+            continue;
+        }
         uint orig_vpi = mega_meta_raw[mb + 26u];
         uint vslot    = mega_meta_raw[mb + 3u];
         uint fl       = mega_idx_raw[ib + 4u];
@@ -302,16 +383,21 @@ void main() {
         sum_v += new_tv;
     }
 
-    s_v_sum[lid] = sum_v;
+    // v1.6 2-Barrier Subgroup-Accelerated Prefix Sum (replaces 16-barrier Hillis-Steele, 100% portable!)
+    uint sg_inc = subgroupInclusiveAdd(sum_v);
+    if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u) s_wmin[gl_SubgroupID] = sg_inc;
     barrier();
-    for (uint off = 1u; off < 256u; off <<= 1u) {
-        uint pv = (lid >= off) ? s_v_sum[lid - off] : 0u;
-        barrier();
-        s_v_sum[lid] += pv;
-        barrier();
+    if (lid == 0u) {
+        uint acc = 0u;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+            s_wmax[s] = acc;
+            acc += s_wmin[s];
+        }
+        s_wmax[31u] = acc;
     }
+    barrier();
 
-    uint my_v_off = s_v_sum[lid] - sum_v;
+    uint my_v_off = s_wmax[gl_SubgroupID] + sg_inc - sum_v;
     for (uint k = 0u; k < 8u; ++k) {
         uint d = i0 + k;
         if (d >= i1) break;
@@ -321,6 +407,12 @@ void main() {
         my_v_off = vb + tv;
 
         uint mb = (meta_base + d) * 32u;
+        if (tv == 0u && loc_orig_tv[k] == 0u) {
+            // Culled draw fast path: skip 7 redundant HBM3 stores (vs_ubo & mega_meta already zeroed by IndPrep!)
+            mega_meta_raw[mb + 27u] = vb;
+            mega_meta_raw[mb + 30u] = vb;
+            continue;
+        }
         mega_meta_raw[mb + 23u] = tv;
         mega_meta_raw[mb + 26u] = loc_vpi[k];
         mega_meta_raw[mb + 27u] = vb;
@@ -336,9 +428,8 @@ void main() {
         }
     }
 
-    barrier();
-    if (lid == 255u) {
-        uint new_tot_v = min(s_v_sum[255u], max_verts);
+    if (lid == 0u) {
+        uint new_tot_v = min(s_wmax[31u], max_verts);
         disp_cmds[12u]   = new_tot_v;
         disp_cmds[4230u] = new_tot_v; // SM_DC_MEGA_TOTAL_VERTS
         uint vs_wgs = min((new_tot_v + 63u) >> 6u, 312u);

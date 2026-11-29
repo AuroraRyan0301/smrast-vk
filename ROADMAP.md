@@ -4,7 +4,7 @@
 - [x] MIT License, `ARCHITECTURE.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, GitHub Actions CI
 - [x] Dynamic GPU Capability Probing & Cross-Vendor Backend Profiles (`smrast_caps`)
 - [x] SPIR-V IR Fragment Semantic Analysis & Correctness-First Dual-Pipeline Dispatch (`smrast_dispatch`)
-- [x] Automated Regression + Differential Testing Suite (`scripts/run_conformance_suite.sh`, `17/17` PASS, `0` pixel diff vs Reference)
+- [x] Automated Regression + Differential Testing Suite (`scripts/run_conformance_suite.sh`, `20/20` PASS, `0` pixel diff vs Reference)
 - [x] Khronos `VK-GL-CTS` (`vulkan-cts-1.3.9.2`) headless build & 36-module (`16,442`-case) Conformance Dashboard (`docs/CTS_DASHBOARD.md`: **`16,432 / 16,432` = `100.00%`** excl. `10` unavoidable spec/backend-driver NotSupported, `0` Failed, `0` Crashes, `0` solvable NS remaining)
 - [x] Closed all 36 core CTS modules to `100.0%` AND cleared all `235` solvable `NotSupported` cases: Depth (`1,780/1,780`), Stencil (`12,288/12,288`), Blend + Dual-Source (`298/298`), Vertex Input Single (`428/428`, incl. `*_SRGB` & `storageInputOutput16`/FP16), Indirect Draw (`358/358`), Dynamic Rendering (`15/15`), RenderPass Subpasses + Load/Store Op None (`136/136`, incl. `D16_UNORM_S8_UINT`), Primitives (`211/211`, full `VK_EXT/KHR_line_rasterization`) + Flatshading (`15/15`) + Provoking Vertex / XFB (`63/63`), User Clip/Cull + `TCS`/`TES`/`GS` (`256/256`), Geometry Basic (`16/16`), Compute Basic (`51/51`, incl. dedicated compute-only `qf[1]` + secondary CB dispatch), and GLSL Derivatives (`132/132`)
 
@@ -20,6 +20,7 @@
 
 ## Phase 3: Ecosystem, Mesh Shaders & Async Compute
 - [x] GPU-driven indexed VS vertex reuse cache (`shaders/smrast_idx_scan.comp` + `smrast_bin_bda.comp.spv`), per-layer Nanite Multi-FS active-tile compaction, and SPIR-V Specialization-Constant 3-mode FS (`v1.5.0`)
+- [x] Zero-Bubble execution & draw-call compression (`v1.6.0`): pipelined WSI Present, 3-bit barrier coalescer + `emit_compute_ready_barrier`, 1-pass inline Stencil-Only Mode 6 (`stn_ow_last` + Carmack) & Early-Stencil tile compaction, Direct L1/L2 Depth-Only (`eff_no_fs`), `SM_FS_MODE=3` inline-edge small quads, reverse-order `painter_only` early-cull, 1-warp-per-draw `IdxScan` + dynamic `seen_sent` prim-restart elimination, `BATCH=128` `8×4` sub-tile `Fine` (`s_mat_id`), canonical VS cache + `VsSort`, and indirect VS SM occupancy fix (pushing dense 14.5K-draw AAA open-world 720p gameplay past `30+ FPS` on solo H20)
 - [ ] `VK_EXT_mesh_shader` and `VK_EXT_descriptor_buffer` compute lowering
 - [ ] Async Compute Queue overlap across multi-queue compute families (`qf[2]` 8× queues)
 - [ ] Headless rendering & synthetic data generation (RGB / Depth / Instance ID) reference examples, zero-copy DMA-BUF/NVENC streaming, and Capture/Replay diagnostic tooling
