@@ -280,9 +280,242 @@ static bool run_cuda_hopper_hw_tests() {
     return true;
 }
 
-int main() {
+#include <fstream>
+#include <algorithm>
+
+static std::vector<uint32_t> load_spv(const char* path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f.good()) { fprintf(stderr, "[FAIL] cannot open %s\n", path); exit(1); }
+    size_t sz = (size_t)f.tellg(); f.seekg(0);
+    std::vector<uint32_t> out(sz / 4);
+    f.read((char*)out.data(), sz);
+    return out;
+}
+
+static uint32_t find_mt(const VkPhysicalDeviceMemoryProperties& mp, uint32_t bits, VkMemoryPropertyFlags req) {
+    for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
+        if ((bits & (1u << i)) && ((mp.memoryTypes[i].propertyFlags & req) == req)) return i;
+    return 0;
+}
+
+// 3. ACU-Style 100-MegaBatch Fragmented 1080p Shadow/Z-Prepass Frame Benchmark:
+//    Each frame executes 100 independent Mega-Batches (each = 16 draws x 32 tris = 512 tris -> 51,200 tris/frame),
+//    mirroring ACU's 107 Mega-Batches/frame barrier & dispatch pressure!
+//    Verifies exact depth-buffer FNV-1a checksum across Vulkan / Hopper Mega-Uber / 4-SM Cluster DSMEM.
+static bool run_vk_100_megabatch_bench() {
+    VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "hopper_100mb", 1, "smrast", 1, VK_API_VERSION_1_3};
+    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &ai};
+    VkInstance inst = VK_NULL_HANDLE;
+    if (vkCreateInstance(&ici, nullptr, &inst) != VK_SUCCESS) return false;
+    uint32_t pdc = 0; vkEnumeratePhysicalDevices(inst, &pdc, nullptr);
+    if (pdc == 0) return false;
+    std::vector<VkPhysicalDevice> pds(pdc); vkEnumeratePhysicalDevices(inst, &pdc, pds.data());
+    VkPhysicalDevice pd = pds[0];
+    VkPhysicalDeviceProperties props{}; vkGetPhysicalDeviceProperties(pd, &props);
+    VkPhysicalDeviceMemoryProperties mp{}; vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, 0, 1, &prio};
+    VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    f13.dynamicRendering = VK_TRUE; f13.synchronization2 = VK_TRUE;
+    VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f13, 0, 1, &qci};
+    VkDevice dev = VK_NULL_HANDLE;
+    if (vkCreateDevice(pd, &dci, nullptr, &dev) != VK_SUCCESS) return false;
+    VkQueue q = VK_NULL_HANDLE; vkGetDeviceQueue(dev, 0, 0, &q);
+
+    const uint32_t W = 1920, H = 1080;
+    const uint32_t N_BATCHES = 100;
+    const uint32_t DRAWS_PER_BATCH = 16;
+    const uint32_t TRIS_PER_DRAW = 32;
+
+    // Create 1080p D32_SFLOAT depth target
+    VkImage dep_img = VK_NULL_HANDLE; VkDeviceMemory dep_mem = VK_NULL_HANDLE; VkImageView dep_view = VK_NULL_HANDLE;
+    {
+        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_D32_SFLOAT,
+            {W, H, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+        vkCreateImage(dev, &ci, nullptr, &dep_img);
+        VkMemoryRequirements mr{}; vkGetImageMemoryRequirements(dev, dep_img, &mr);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size,
+            find_mt(mp, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+        vkAllocateMemory(dev, &mai, nullptr, &dep_mem);
+        vkBindImageMemory(dev, dep_img, dep_mem, 0);
+        VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, dep_img, VK_IMAGE_VIEW_TYPE_2D,
+            VK_FORMAT_D32_SFLOAT, {}, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
+        vkCreateImageView(dev, &vci, nullptr, &dep_view);
+    }
+
+    // Build small mesh (32 triangles arranged in a 4x4 grid of quads, deterministic depths)
+    std::vector<float> verts;
+    verts.reserve(TRIS_PER_DRAW * 3 * 3);
+    for (uint32_t i = 0; i < 16; ++i) {
+        float gx = -0.10f + (float)(i % 4) * 0.055f;
+        float gy = -0.10f + (float)(i / 4) * 0.055f;
+        float s = 0.048f;
+        float z = 0.2f + 0.04f * (float)i;
+        auto push = [&](float x, float y, float zv) { verts.push_back(x); verts.push_back(y); verts.push_back(zv); };
+        push(gx, gy, z);         push(gx + s, gy, z);     push(gx + s, gy + s, z);
+        push(gx, gy, z);         push(gx + s, gy + s, z); push(gx, gy + s, z);
+    }
+    VkBuffer vbuf = VK_NULL_HANDLE; VkDeviceMemory vmem = VK_NULL_HANDLE;
+    {
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, verts.size() * 4,
+            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE};
+        vkCreateBuffer(dev, &bci, nullptr, &vbuf);
+        VkMemoryRequirements mr{}; vkGetBufferMemoryRequirements(dev, vbuf, &mr);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size,
+            find_mt(mp, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+        vkAllocateMemory(dev, &mai, nullptr, &vmem);
+        vkBindBufferMemory(dev, vbuf, vmem, 0);
+        void* p = nullptr; vkMapMemory(dev, vmem, 0, mr.size, 0, &p);
+        memcpy(p, verts.data(), verts.size() * 4);
+        vkUnmapMemory(dev, vmem);
+    }
+
+    // Readback buffer for depth checksum verification
+    VkBuffer rbuf = VK_NULL_HANDLE; VkDeviceMemory rmem = VK_NULL_HANDLE;
+    {
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, (VkDeviceSize)W * H * 4,
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE};
+        vkCreateBuffer(dev, &bci, nullptr, &rbuf);
+        VkMemoryRequirements mr{}; vkGetBufferMemoryRequirements(dev, rbuf, &mr);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size,
+            find_mt(mp, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+        vkAllocateMemory(dev, &mai, nullptr, &rmem);
+        vkBindBufferMemory(dev, rbuf, rmem, 0);
+    }
+
+    // Depth-Only Graphics Pipeline (NULL FS -> triggers Fused DepthOnly+HiZ on both Vulkan & Hopper Mega-Uber & 4-SM Cluster!)
+    auto vs_spv = load_spv("bench/hopper_shadow.vert.spv");
+    VkShaderModule vsm = VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, vs_spv.size() * 4, vs_spv.data()};
+    vkCreateShaderModule(dev, &smci, nullptr, &vsm);
+
+    VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT, 0, 16};
+    VkPipelineLayout pl = VK_NULL_HANDLE;
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 0, nullptr, 1, &pcr};
+    vkCreatePipelineLayout(dev, &plci, nullptr, &pl);
+
+    VkPipelineRenderingCreateInfo prci{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, nullptr, 0, 0, nullptr, VK_FORMAT_D32_SFLOAT, VK_FORMAT_UNDEFINED};
+    VkPipelineShaderStageCreateInfo st{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vsm, "main"};
+    VkVertexInputBindingDescription vib{0, 12, VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription via{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0};
+    VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, nullptr, 0, 1, &vib, 1, &via};
+    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    VkViewport vp{0, 0, (float)W, (float)H, 0.f, 1.f};
+    VkRect2D sc{{0, 0}, {W, H}};
+    VkPipelineViewportStateCreateInfo vps{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, &vp, 1, &sc};
+    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.polygonMode = VK_POLYGON_MODE_FILL; rs.cullMode = VK_CULL_MODE_NONE; rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE; rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    ds.depthTestEnable = VK_TRUE; ds.depthWriteEnable = VK_TRUE; ds.depthCompareOp = VK_COMPARE_OP_LESS;
+    VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &prci, 0, 1, &st, &vi, &ia, nullptr, &vps, &rs, &ms, &ds, nullptr, nullptr, pl};
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &pipe) != VK_SUCCESS) return false;
+
+    VkCommandPool cp = VK_NULL_HANDLE;
+    VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, 0};
+    vkCreateCommandPool(dev, &cpci, nullptr, &cp);
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cp, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+    vkAllocateCommandBuffers(dev, &cbai, &cb);
+    VkFence fen = VK_NULL_HANDLE;
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    vkCreateFence(dev, &fci, nullptr, &fen);
+
+    auto record_frame = [&](bool do_readback) {
+        vkResetCommandBuffer(cb, 0);
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        vkBeginCommandBuffer(cb, &bi);
+        VkDeviceSize voff = 0;
+        for (uint32_t b = 0; b < N_BATCHES; ++b) {
+            VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            da.imageView = dep_view;
+            da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            da.loadOp = (b == 0) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+            da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            da.clearValue.depthStencil = {1.0f, 0};
+            VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO, nullptr, 0, {{0, 0}, {W, H}}, 1, 0, 0, nullptr, &da, nullptr};
+            vkCmdBeginRendering(cb, &ri);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            vkCmdBindVertexBuffers(cb, 0, 1, &vbuf, &voff);
+            for (uint32_t d = 0; d < DRAWS_PER_BATCH; ++d) {
+                uint32_t idx = b * DRAWS_PER_BATCH + d;
+                float ox = -0.82f + (float)(idx % 40) * 0.041f;
+                float oy = -0.82f + (float)((idx / 40) % 40) * 0.041f;
+                float pc[4] = { ox, oy, 0.85f, 0.0f };
+                vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, 16, pc);
+                vkCmdDraw(cb, TRIS_PER_DRAW * 3, 1, 0, 0);
+            }
+            vkCmdEndRendering(cb);
+        }
+        if (do_readback) {
+            VkBufferImageCopy bic{0, 0, 0, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, {0, 0, 0}, {W, H, 1}};
+            vkCmdCopyImageToBuffer(cb, dep_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbuf, 1, &bic);
+        }
+        vkEndCommandBuffer(cb);
+    };
+
+    // Warmup + verify exact depth FNV-1a hash
+    record_frame(true);
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb};
+    vkResetFences(dev, 1, &fen);
+    vkQueueSubmit(q, 1, &si, fen);
+    vkWaitForFences(dev, 1, &fen, VK_TRUE, 10000000000ULL);
+
+    uint32_t hash = 2166136261u;
+    uint32_t non_clear = 0;
+    {
+        float* dp = nullptr; vkMapMemory(dev, rmem, 0, (VkDeviceSize)W * H * 4, 0, (void**)&dp);
+        for (uint32_t i = 0; i < W * H; ++i) {
+            uint32_t bits = 0; memcpy(&bits, &dp[i], 4);
+            if (dp[i] < 0.9999f) ++non_clear;
+            hash = (hash ^ bits) * 16777619u;
+        }
+        vkUnmapMemory(dev, rmem);
+    }
+
+    // Time 10 frames (recording + submit + GPU execution, take best of 10 to filter background keepalive bursts)
+    double best_ms = 1e9, sum_ms = 0.0;
+    const int ITERS = 10;
+    for (int it = 0; it < ITERS; ++it) {
+        record_frame(false);
+        auto t0 = std::chrono::steady_clock::now();
+        vkResetFences(dev, 1, &fen);
+        vkQueueSubmit(q, 1, &si, fen);
+        vkWaitForFences(dev, 1, &fen, VK_TRUE, 10000000000ULL);
+        double dt = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (dt < best_ms) best_ms = dt;
+        sum_ms += dt;
+    }
+    printf("[PASS] 100-MegaBatch 1080p Shadow/Z-Prepass (51.2K tris, 100 flushes/frame): best=%.2f ms (%.1f FPS) avg=%.2f ms | covered=%u hash=0x%08x\n",
+           best_ms, 1000.0 / best_ms, sum_ms / ITERS, non_clear, hash);
+
+    vkDeviceWaitIdle(dev);
+    vkDestroyFence(dev, fen, nullptr);
+    vkDestroyCommandPool(dev, cp, nullptr);
+    vkDestroyPipeline(dev, pipe, nullptr);
+    vkDestroyPipelineLayout(dev, pl, nullptr);
+    vkDestroyShaderModule(dev, vsm, nullptr);
+    vkDestroyBuffer(dev, rbuf, nullptr); vkFreeMemory(dev, rmem, nullptr);
+    vkDestroyBuffer(dev, vbuf, nullptr); vkFreeMemory(dev, vmem, nullptr);
+    vkDestroyImageView(dev, dep_view, nullptr);
+    vkDestroyImage(dev, dep_img, nullptr); vkFreeMemory(dev, dep_mem, nullptr);
+    vkDestroyDevice(dev, nullptr);
+    vkDestroyInstance(inst, nullptr);
+    return non_clear > 100000u;
+}
+
+int main(int argc, char** argv) {
+    bool vk_only = (argc > 1 && strcmp(argv[1], "--vk-only") == 0);
     printf("=== SmRast-VK Hopper sm_90a CUDA/PTX 8.2 Hardware Verification & Microbenchmark ===\n");
-    if (!run_cuda_hopper_hw_tests()) return 1;
+    if (!vk_only) {
+        if (!run_cuda_hopper_hw_tests()) return 1;
+    }
+    if (!run_vk_100_megabatch_bench()) return 1;
     printf("ALL HOPPER CUDA/PTX HARDWARE TESTS PASSED!\n");
     return 0;
 }

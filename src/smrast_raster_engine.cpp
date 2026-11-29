@@ -42,20 +42,38 @@ uint32_t sm_find_mem_type_prefer(SmPhysicalDevice* pd, uint32_t bits, VkMemoryPr
 
 static bool create_buf(SmDevice* dev, VkDeviceSize sz, VkBufferUsageFlags usage,
                        VkMemoryPropertyFlags mem_props, VkBuffer& buf, VkDeviceMemory& mem, void** mapped = nullptr,
-                       VkMemoryPropertyFlags prefer_props = 0, uint64_t* out_bda = nullptr) {
+                       VkMemoryPropertyFlags prefer_props = 0, uint64_t* out_bda = nullptr,
+                       bool export_fd = false, uint64_t* out_cu_ptr = nullptr, void** out_cu_ext = nullptr,
+                       VkDeviceSize* out_mem_sz = nullptr) {
     bool use_bda = (out_bda != nullptr) && dev->has_bda && (dev->fn.GetBufferDeviceAddress != nullptr);
     if (use_bda) usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, sz, usage, VK_SHARING_MODE_EXCLUSIVE};
+    bool want_exp = export_fd && dev->hopper.has_ext_mem_fd &&
+                    (getenv("SMRAST_HOPPER_CLUSTER") != nullptr || getenv("SMRAST_HOPPER_CLUSTER_INIT") != nullptr);
+    VkExternalMemoryBufferCreateInfo embci{
+        VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr,
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+    };
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, want_exp ? &embci : nullptr, 0, sz, usage, VK_SHARING_MODE_EXCLUSIVE};
     if (dev->fn.CreateBuffer(dev->real_dev, &bci, nullptr, &buf) != VK_SUCCESS) return false;
     VkMemoryRequirements mr{};
     dev->fn.GetBufferMemoryRequirements(dev->real_dev, buf, &mr);
     uint32_t mt = (prefer_props != 0)
                   ? sm_find_mem_type_prefer(dev->pd, mr.memoryTypeBits, prefer_props, mem_props)
                   : sm_find_mem_type(dev->pd, mr.memoryTypeBits, mem_props);
-    VkMemoryAllocateFlagsInfo afi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
-    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, use_bda ? &afi : nullptr, mr.size, mt};
+    VkExportMemoryAllocateInfo emai{
+        VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, nullptr,
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+    };
+    VkMemoryAllocateFlagsInfo afi{
+        VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+        want_exp ? (void*)&emai : nullptr,
+        VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0
+    };
+    void* mai_next = use_bda ? (void*)&afi : (want_exp ? (void*)&emai : nullptr);
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, mai_next, mr.size, mt};
     if (dev->fn.AllocateMemory(dev->real_dev, &mai, nullptr, &mem) != VK_SUCCESS) return false;
     if (dev->fn.BindBufferMemory(dev->real_dev, buf, mem, 0) != VK_SUCCESS) return false;
+    if (out_mem_sz) *out_mem_sz = mr.size;
     if (out_bda) {
         if (use_bda) {
             VkBufferDeviceAddressInfo bdai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buf};
@@ -63,6 +81,9 @@ static bool create_buf(SmDevice* dev, VkDeviceSize sz, VkBufferUsageFlags usage,
         } else {
             *out_bda = 0;
         }
+    }
+    if (want_exp && out_cu_ptr && out_cu_ext && dev->hopper.cluster_ext_ready) {
+        sm_hopper_cluster_export_and_import_mem(dev, mem, mr.size, out_cu_ptr, out_cu_ext);
     }
     if (mapped) {
         if (dev->fn.MapMemory(dev->real_dev, mem, 0, sz, 0, mapped) != VK_SUCCESS) return false;
@@ -81,7 +102,9 @@ bool sm_ensure_image_attach_buf(SmDevice* dev, SmImage* img) {
         if (!create_buf(dev, sz,
                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                        img->attach_buf, img->attach_mem, nullptr, 0, &img->attach_bda)) return false;
+                        img->attach_buf, img->attach_mem, nullptr, 0, &img->attach_bda,
+                        img->is_depth, img->is_depth ? &img->attach_cu_ptr : nullptr,
+                        img->is_depth ? &img->attach_cu_ext : nullptr)) return false;
     }
     if (img->is_depth && img->hiz_buf == VK_NULL_HANDLE && img->extent.width > 0 && img->extent.height > 0) {
         uint32_t tx = (img->extent.width + 15u) / 16u;
@@ -90,7 +113,8 @@ bool sm_ensure_image_attach_buf(SmDevice* dev, SmImage* img) {
         create_buf(dev, hsz,
                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                   img->hiz_buf, img->hiz_mem, nullptr, 0, &img->hiz_bda);
+                   img->hiz_buf, img->hiz_mem, nullptr, 0, &img->hiz_bda,
+                   true, &img->hiz_cu_ptr, &img->hiz_cu_ext);
     }
     return true;
 }
@@ -152,7 +176,8 @@ bool sm_ensure_geom_capacity(SmDevice* dev, uint32_t need_verts, uint32_t need_t
     if (!create_buf(dev, (VkDeviceSize)nv * SM_VERT_STRIDE_VEC4 * 16, ssbo_u,
                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, R.clip_vert_buf, R.clip_vert_mem, nullptr, 0, &R.clip_vert_bda)) return false;
     if (!create_buf(dev, (VkDeviceSize)nt * 80, ssbo_u,
-                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, R.tri_setup_buf, R.tri_setup_mem, nullptr, 0, &R.tri_setup_bda)) return false;
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, R.tri_setup_buf, R.tri_setup_mem, nullptr, 0, &R.tri_setup_bda,
+                    true, &R.tri_setup_cu_ptr, &R.tri_setup_cu_ext, &R.tri_setup_mem_sz)) return false;
     R.cap_verts = nv;
     R.cap_tris  = nt;
     return true;
@@ -438,7 +463,7 @@ bool sm_init_raster_engine(SmDevice* dev) {
     R.batch_dyn_off_ptr = reinterpret_cast<uint32_t*>(dyn_off_p);
     void* mega_p = nullptr;
     if (!create_buf(dev, (VkDeviceSize)SmRasterEngine::MAX_DRAWS_IN_FLIGHT * sizeof(SmMegaDrawMeta),
-                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hv, R.mega_meta_buf, R.mega_meta_mem, &mega_p, hv_rebar)) return false;
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hv, R.mega_meta_buf, R.mega_meta_mem, &mega_p, hv_rebar, &R.mega_meta_bda)) return false;
     R.mega_meta_ptr = reinterpret_cast<SmMegaDrawMeta*>(mega_p);
     if (dev->has_bda && dev->fn.GetBufferDeviceAddress) {
         VkDeviceSize misz = (VkDeviceSize)SmRasterEngine::MAX_DRAWS_IN_FLIGHT * sizeof(SmMegaIdxMeta);
@@ -627,7 +652,9 @@ bool sm_ensure_vis_size(SmDevice* dev, uint32_t w, uint32_t h) {
     VkBuffer new_vis = VK_NULL_HANDLE, new_tc = VK_NULL_HANDLE, new_tb = VK_NULL_HANDLE, new_at = VK_NULL_HANDLE;
     VkDeviceMemory new_vis_m = VK_NULL_HANDLE, new_tc_m = VK_NULL_HANDLE, new_tb_m = VK_NULL_HANDLE, new_at_m = VK_NULL_HANDLE;
     uint64_t new_vis_bda = 0, new_tc_bda = 0, new_tb_bda = 0, new_at_bda = 0;
-    if (!create_buf(dev, (VkDeviceSize)nw * nh * 8, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, new_vis, new_vis_m, nullptr, 0, &new_vis_bda)) return false;
+    uint64_t new_vis_cu_ptr = 0; void* new_vis_cu_ext = nullptr; VkDeviceSize new_vis_mem_sz = 0;
+    if (!create_buf(dev, (VkDeviceSize)nw * nh * 8, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, new_vis, new_vis_m, nullptr, 0, &new_vis_bda,
+                    true, &new_vis_cu_ptr, &new_vis_cu_ext, &new_vis_mem_sz)) return false;
     if (!create_buf(dev, (VkDeviceSize)(num_tiles * 2 + 16) * 4, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, new_tc, new_tc_m, nullptr, 0, &new_tc_bda)) return false;
     if (!create_buf(dev, (VkDeviceSize)num_tiles * SM_MAX_TRIS_PER_TILE * 4, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, new_tb, new_tb_m, nullptr, 0, &new_tb_bda)) return false;
     VkDeviceSize at_bytes = std::max<VkDeviceSize>(32ull * 1024ull * 1024ull, (VkDeviceSize)num_tiles * 6ull * 4ull);
@@ -702,6 +729,7 @@ bool sm_ensure_vis_size(SmDevice* dev, uint32_t w, uint32_t h) {
             R.retired_bufs.push_back({R.active_tiles_buf, R.active_tiles_mem});
         }
         R.vis_buf = new_vis; R.vis_mem = new_vis_m; R.vis_bda = new_vis_bda;
+        R.vis_cu_ptr = new_vis_cu_ptr; R.vis_cu_ext = new_vis_cu_ext; R.vis_mem_sz = new_vis_mem_sz;
         R.tile_count_buf = new_tc; R.tile_count_mem = new_tc_m; R.tile_count_bda = new_tc_bda;
         R.tile_bins_buf = new_tb; R.tile_bins_mem = new_tb_m; R.tile_bins_bda = new_tb_bda;
         R.active_tiles_buf = new_at; R.active_tiles_mem = new_at_m; R.active_tiles_bda = new_at_bda;

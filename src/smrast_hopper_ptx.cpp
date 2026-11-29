@@ -792,6 +792,8 @@ static const char* kPtxDpxFine = R"PTX(
     .shared .align 4  .u32 s_work_idx;
     .shared .align 4  .f32 s_tile_zmin;
     .shared .align 4  .f32 s_tile_zmax;
+    .shared .align 4  .u32 s_mat_lo;
+    .shared .align 4  .u32 s_mat_hi;
 
     .reg .u64 %rd<22>;
     .reg .u32 %r<72>;
@@ -963,8 +965,19 @@ RUN_TILE:
     
 _PB_6:
     setp.eq.u32 %p10, %r17, 0;
+    @!%p10 bra CURAST_DEP_ONLY;
+    // Check Nanite 64-Material Classifier (flags2 bit 16 = 65536) on CuRast-only tile!
+    and.b32 %r39, %r7, 65536;
+    setp.eq.u32 %p10, %r39, 0;
     @%p10 bra TILE_DONE;
+    mov.u64 %rd15, 0xFFFFFFFFFFFFFFFF;
+    @!%p9 bra NANITE_CLS;
+    mul.wide.u32 %rd13, %r36, 8;
+    add.u64 %rd13, %rd4, %rd13;
+    ld.global.u64 %rd15, [%rd13];
+    bra NANITE_CLS;
 
+CURAST_DEP_ONLY:
     // Fused DepthOnly+HiZ fast flush for CuRast-only micro-triangle tile
     mov.f32 %f3, 0f00000000;
     @!%p9 bra _PB_7;
@@ -1623,7 +1636,72 @@ BATCH_DONE:
         st.global.u64 [%rd12], %rd15;
     
 _PB_45:
-    bra CLEAR_TILE_CNT;
+    and.b32 %r55, %r7, 65536;     // nanite_cls (flags2 bit 16)
+    setp.eq.u32 %p13, %r55, 0;
+    @%p13 bra CLEAR_TILE_CNT;
+
+NANITE_CLS:
+    // Hopper Hardware redux.sync.or.b32 Nanite 64-Material Inline Tile Classifier!
+    setp.eq.u32 %p13, %r9, 0;
+    @!%p13 bra NCLS_S1;
+    st.shared.u32 [s_mat_lo], 0;
+    st.shared.u32 [s_mat_hi], 0;
+NCLS_S1:
+    bar.sync 0;
+    mov.u32 %r55, 0; mov.u32 %r56, 0;
+    setp.ne.u64 %p13, %rd15, 0xFFFFFFFFFFFFFFFF;
+    and.pred %p13, %p13, %p9;
+    @!%p13 bra NCLS_S2;
+    cvt.u32.u64 %r57, %rd15;
+    mul.wide.u32 %rd12, %r57, 80; add.u64 %rd12, %rd1, %rd12;
+    ld.global.nc.u32 %r58, [%rd12+76];
+    shr.u32 %r58, %r58, 16; and.b32 %r58, %r58, 0xFFF; // did
+    shr.u32 %r59, %r58, 2; add.u32 %r59, %r59, 5632;
+    mul.wide.u32 %rd12, %r59, 4; add.u64 %rd12, %rd8, %rd12;
+    ld.global.nc.u32 %r60, [%rd12];
+    and.b32 %r61, %r58, 3; shl.b32 %r61, %r61, 3;
+    shr.u32 %r60, %r60, %r61; and.b32 %r60, %r60, 63; // m (0..63)
+    setp.lt.u32 %p14, %r60, 32;
+    @!%p14 bra NCLS_HI;
+    shl.b32 %r55, 1, %r60; bra NCLS_S2;
+NCLS_HI:
+    sub.u32 %r60, %r60, 32; shl.b32 %r56, 1, %r60;
+NCLS_S2:
+    redux.sync.or.b32 %r57, %r55, 0xffffffff;
+    redux.sync.or.b32 %r58, %r56, 0xffffffff;
+    setp.eq.u32 %p13, %r13, 0;
+    @!%p13 bra NCLS_S3;
+    setp.ne.u32 %p14, %r57, 0; @%p14 atom.shared.or.b32 %r59, [s_mat_lo], %r57;
+    setp.ne.u32 %p14, %r58, 0; @%p14 atom.shared.or.b32 %r59, [s_mat_hi], %r58;
+NCLS_S3:
+    bar.sync 0;
+    setp.eq.u32 %p13, %r9, 0;
+    @!%p13 bra CLEAR_TILE_CNT;
+    ld.shared.u32 %r55, [s_mat_lo];
+    ld.shared.u32 %r56, [s_mat_hi];
+NCLS_LO_L:
+    setp.eq.u32 %p13, %r55, 0; @%p13 bra NCLS_HI_L;
+    brev.b32 %r57, %r55; clz.b32 %r58, %r57; // m = findLSB
+    sub.u32 %r59, %r55, 1; and.b32 %r55, %r55, %r59;
+    shl.b32 %r60, %r58, 2; add.u32 %r60, %r60, 5120;
+    mul.wide.u32 %rd12, %r60, 4; add.u64 %rd12, %rd8, %rd12;
+    atom.global.add.u32 %r61, [%rd12], 1;
+    add.u32 %r62, %r58, 1; mul.lo.u32 %r62, %r62, %r14; add.u32 %r62, %r62, %r61;
+    mul.wide.u32 %rd12, %r62, 4; add.u64 %rd12, %rd6, %rd12;
+    st.global.u32 [%rd12], %r29;
+    bra NCLS_LO_L;
+NCLS_HI_L:
+    setp.eq.u32 %p13, %r56, 0; @%p13 bra CLEAR_TILE_CNT;
+    brev.b32 %r57, %r56; clz.b32 %r58, %r57;
+    sub.u32 %r59, %r56, 1; and.b32 %r56, %r56, %r59;
+    add.u32 %r58, %r58, 32;
+    shl.b32 %r60, %r58, 2; add.u32 %r60, %r60, 5120;
+    mul.wide.u32 %rd12, %r60, 4; add.u64 %rd12, %rd8, %rd12;
+    atom.global.add.u32 %r61, [%rd12], 1;
+    add.u32 %r62, %r58, 1; mul.lo.u32 %r62, %r62, %r14; add.u32 %r62, %r62, %r61;
+    mul.wide.u32 %rd12, %r62, 4; add.u64 %rd12, %rd6, %rd12;
+    st.global.u32 [%rd12], %r29;
+    bra NCLS_HI_L;
 
 FUSED_DEPTH_OUT:
     mov.f32 %f44, %f11;           // out_d = ref_d
@@ -1788,6 +1866,8 @@ static const char* kPtxUberBinFineHiz = R"PTX(
     .shared .align 4  .u32 s_work_idx;
     .shared .align 4  .f32 s_tile_zmin;
     .shared .align 4  .f32 s_tile_zmax;
+    .shared .align 4  .u32 s_mat_lo;
+    .shared .align 4  .u32 s_mat_hi;
 
     .reg .u64 %rd<24>;
     .reg .u32 %r<80>;
@@ -2703,6 +2783,18 @@ bool sm_hopper_init(SmDevice* dev) {
     if (ok_uber) {
         get_nvx_fn(dev, H.mod_uber_rast, "hopper_uber_bin_fine_hiz", &H.fn_uber_bin_fine);
     }
+    bool ok_mega = sm_hopper_init_mega_uber(dev);
+    bool ok_cluster = sm_hopper_cluster_init(dev);
+    if (ok_cluster) {
+        if (dev->rast.tri_setup_mem && dev->rast.tri_setup_mem_sz && !dev->rast.tri_setup_cu_ptr) {
+            sm_hopper_cluster_export_and_import_mem(dev, dev->rast.tri_setup_mem, dev->rast.tri_setup_mem_sz,
+                                                    &dev->rast.tri_setup_cu_ptr, &dev->rast.tri_setup_cu_ext);
+        }
+        if (dev->rast.vis_mem && dev->rast.vis_mem_sz && !dev->rast.vis_cu_ptr) {
+            sm_hopper_cluster_export_and_import_mem(dev, dev->rast.vis_mem, dev->rast.vis_mem_sz,
+                                                    &dev->rast.vis_cu_ptr, &dev->rast.vis_cu_ext);
+        }
+    }
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
     // Populate Multi-Queue Async Compute pool from H20's backend compute queues
@@ -2711,19 +2803,20 @@ bool sm_hopper_init(SmDevice* dev) {
     }
 
     H.enabled = true;
-    H.ready = (H.fn_tma_clear_u32 || H.fn_hiz_redux || H.fn_depth_only || H.fn_dpx_fine || H.fn_uber_bin_fine);
+    H.ready = (H.fn_tma_clear_u32 || H.fn_hiz_redux || H.fn_depth_only || H.fn_dpx_fine || H.fn_uber_bin_fine || H.fn_uber_mega_bf);
     if (H.ready && (getenv("SMRAST_PROF") || getenv("SMRAST_DEBUG_CAPS") || getenv("SMRAST_HOPPER_DEBUG"))) {
         fprintf(stderr,
-                "[SmRast-Hopper] ACTIVE: sm_%u%u (%u SMs, %u KB SMEM, %u MB L2, Cluster=%d, AsyncQ=%zu) | "
-                "PTX 8.2 JIT %.1f ms | TMA=%d HiZ=%d Dep=%d Fine=%d Uber(%u CTAs)=%d\n",
+                "[SmRast-Hopper] ACTIVE: sm_%u%u (%u SMs, %u KB SMEM, %u MB L2, Cluster=%d/%d, AsyncQ=%zu) | "
+                "PTX 8.2 JIT %.1f ms | TMA=%d HiZ=%d Dep=%d Fine=%d Uber(%u CTAs)=%d MegaUber=%d\n",
                 H.cc_major, H.cc_minor, H.sm_count, H.max_smem_optin / 1024u, H.l2_cache_bytes / (1024u * 1024u),
-                (int)H.has_cluster_launch, H.async_queues.size(), ms,
+                (int)H.has_cluster_launch, (int)ok_cluster, H.async_queues.size(), ms,
                 (int)(H.fn_tma_clear_u32 != VK_NULL_HANDLE),
                 (int)(H.fn_hiz_redux != VK_NULL_HANDLE),
                 (int)(H.fn_depth_only != VK_NULL_HANDLE),
                 (int)(H.fn_dpx_fine != VK_NULL_HANDLE),
                 H.uber_ctas,
-                (int)(H.fn_uber_bin_fine != VK_NULL_HANDLE));
+                (int)(H.fn_uber_bin_fine != VK_NULL_HANDLE),
+                (int)ok_mega);
     }
     return H.ready;
 }
@@ -2732,13 +2825,14 @@ void sm_hopper_print_stats(const SmHopperBackend& H) {
     if (!H.ready) return;
     fprintf(stderr,
             "[SmRast-Hopper-STATS] tma_clear=%llu tma_copy=%llu hiz_redux=%llu dep_only=%llu "
-            "dpx_fine=%llu uber_bin_fine=%llu cluster_dsmem=%llu\n",
+            "dpx_fine=%llu uber_bin_fine=%llu uber_mega=%llu cluster_dsmem=%llu\n",
             (unsigned long long)H.stats.tma_clears.load(),
             (unsigned long long)H.stats.tma_copies.load(),
             (unsigned long long)H.stats.hiz_redux.load(),
             (unsigned long long)H.stats.depth_only.load(),
             (unsigned long long)H.stats.dpx_fine.load(),
             (unsigned long long)H.stats.uber_bin_fine.load(),
+            (unsigned long long)H.stats.uber_mega_bin_fine.load(),
             (unsigned long long)H.stats.cluster_dsmem.load());
 }
 
@@ -2747,6 +2841,16 @@ void sm_hopper_destroy(SmDevice* dev) {
     if (getenv("SMRAST_HOPPER_DEBUG") || getenv("SMRAST_PROF")) {
         sm_hopper_print_stats(H);
     }
+    sm_hopper_destroy_mega_uber(dev);
+    if (dev->rast.tri_setup_cu_ext || dev->rast.tri_setup_cu_ptr) {
+        sm_hopper_cluster_free_imported_mem(dev, dev->rast.tri_setup_cu_ext, dev->rast.tri_setup_cu_ptr);
+        dev->rast.tri_setup_cu_ext = nullptr; dev->rast.tri_setup_cu_ptr = 0;
+    }
+    if (dev->rast.vis_cu_ext || dev->rast.vis_cu_ptr) {
+        sm_hopper_cluster_free_imported_mem(dev, dev->rast.vis_cu_ext, dev->rast.vis_cu_ptr);
+        dev->rast.vis_cu_ext = nullptr; dev->rast.vis_cu_ptr = 0;
+    }
+    sm_hopper_cluster_destroy(dev);
     auto dfn = [&](VkCuFunctionNVX& f) {
         if (f && dev->fn.DestroyCuFunctionNVX) { dev->fn.DestroyCuFunctionNVX(dev->real_dev, f, nullptr); f = VK_NULL_HANDLE; }
     };
@@ -2973,9 +3077,9 @@ bool sm_hopper_try_fine(SmCommandBuffer* scb,
     if (!H.ready || !H.use_dpx_fine || !H.fn_dpx_fine) return false;
     if (tris_bda == 0 || tile_counts_bda == 0 || tile_bins_bda == 0 || vis_bda == 0 || depth_bda == 0 || disp_cmds_bda == 0)
         return false;
-    // Guard: handle standard peel_mode==0, !small_tri_direct, !nanite_cls, !blend_order
+    // Guard: handle standard peel_mode==0, !small_tri_direct, !per_layer_nanite, !blend_order
     if ((flags & 65536u) != 0u) return false;     // small_tri_direct -> Vulkan fallback
-    if ((flags2 & 65536u) != 0u) return false;    // nanite_cls -> Vulkan fallback
+    if ((flags2 & 131072u) != 0u) return false;   // per_layer_nanite -> Vulkan fallback
     if ((flags2 & 2u) != 0u) return false;        // blend_order -> Vulkan fallback
     bool is_d2d = (flags & 32768u) != 0u;
     bool use_ws = (flags2 & 4u) != 0u;

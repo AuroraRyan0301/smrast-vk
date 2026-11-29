@@ -22,6 +22,7 @@ struct SmHopperStats {
     std::atomic<uint64_t> direct_depth_only{0};
     std::atomic<uint64_t> dpx_fine{0};
     std::atomic<uint64_t> uber_bin_fine{0};
+    std::atomic<uint64_t> uber_mega_bin_fine{0};
     std::atomic<uint64_t> cluster_dsmem{0};
 };
 
@@ -62,13 +63,30 @@ struct SmHopperBackend {
     VkCuFunctionNVX fn_dpx_fine      = VK_NULL_HANDLE; // Native sm_90a Persistent Work-Stealing Fine + Fused Depth + Redux Hi-Z
 
     VkCuModuleNVX   mod_uber_rast    = VK_NULL_HANDLE;
-    VkCuFunctionNVX fn_uber_bin_fine = VK_NULL_HANDLE; // Single-Launch Co-Resident Persistent Bin + GridBarrier + Fine + Depth + Hi-Z
+    VkCuFunctionNVX fn_uber_bin_fine = VK_NULL_HANDLE;      // Single-Launch Co-Resident Persistent Bin + GridBarrier + Fine + Depth + Hi-Z
+    VkCuModuleNVX   mod_uber_mega    = VK_NULL_HANDLE;
+    VkCuFunctionNVX fn_uber_mega_bf  = VK_NULL_HANDLE;      // Full Indirect Mega-Batch + BDA Index Reuse + Near Clip + GridBarrier + Fine + Nanite/Depth+HiZ
 
     // Dedicated GPU-resident sync buffer for sense-reversing Grid Barrier & work-stealing cursors (4 KB, BDA)
     // Layout (uint32_t): [0]=arrive_cnt, [1]=gen, [2]=bin_cursor, [3]=fine_cursor, [4..15]=scratch
     VkBuffer       sync_buf = VK_NULL_HANDLE;
     VkDeviceMemory sync_mem = VK_NULL_HANDLE;
     uint64_t       sync_bda = 0;
+
+    // Real VK_KHR_external_memory_fd + VK_KHR_external_semaphore_fd 4-SM Cluster+DSMEM Engine state
+    bool has_ext_mem_fd = false;
+    bool has_ext_sem_fd = false;
+    bool cluster_ext_ready = false;
+    bool use_cluster_dsmem = false;
+    void* cu_stream = nullptr;
+    void* cu_cluster_raster_mod = nullptr;
+    void* cu_cluster_dsmem_fine_fn = nullptr;
+    static constexpr uint32_t CLUSTER_SEM_RING = 8;
+    VkSemaphore vk_to_cu_sem[CLUSTER_SEM_RING] = {};
+    VkSemaphore cu_to_vk_sem[CLUSTER_SEM_RING] = {};
+    void*       cu_wait_ext_sem[CLUSTER_SEM_RING] = {};
+    void*       cu_sig_ext_sem[CLUSTER_SEM_RING] = {};
+    uint32_t    cluster_sem_idx = 0;
 
     // Optional Multi-Queue Async Compute pool (backed by H20's 8 hardware VK_QUEUE_COMPUTE_BIT queues)
     std::vector<VkQueue> async_queues;
@@ -176,3 +194,60 @@ bool sm_hopper_try_uber_bin_fine_hiz(SmCommandBuffer* scb,
 
 // Standalone Hopper Thread Block Cluster + DSMEM + TMA self-test & benchmark via libcuda cuLaunchKernelEx
 bool sm_hopper_run_cluster_dsmem_selftest(SmDevice* dev, double* out_us = nullptr);
+
+// Full Indirect Mega-Batch + BDA Index Reuse + Near-Plane Clip + CuRast + GridBarrier + Fine + Nanite/Depth+HiZ
+bool sm_hopper_init_mega_uber(SmDevice* dev);
+void sm_hopper_destroy_mega_uber(SmDevice* dev);
+bool sm_hopper_try_uber_mega_bin_fine(SmCommandBuffer* scb,
+                                      uint64_t clip_verts_bda,
+                                      uint64_t tris_bda,
+                                      uint64_t tile_counts_bda,
+                                      uint64_t tile_bins_bda,
+                                      uint64_t vis_bda,
+                                      uint64_t depth_bda,
+                                      uint64_t active_tiles_bda,
+                                      uint64_t tile_hiz_bda,
+                                      uint64_t disp_cmds_bda,
+                                      uint64_t mega_meta_bda,
+                                      uint64_t mega_idx_bda,
+                                      uint32_t mega_base,
+                                      uint32_t K,
+                                      uint32_t vert_stride_vec4,
+                                      uint32_t W, uint32_t H,
+                                      uint32_t tx, uint32_t ty,
+                                      uint32_t max_tris_per_tile,
+                                      uint32_t bin_flags,
+                                      uint32_t bin_flags2,
+                                      uint32_t fine_flags,
+                                      uint32_t fine_flags2,
+                                      float vp_x, float vp_y, float vp_w, float vp_h,
+                                      float vp_min_d, float vp_max_d,
+                                      int32_t sc_x0, int32_t sc_y0, int32_t sc_x1, int32_t sc_y1,
+                                      float dbias_const, float dbias_slope, float dbias_clamp,
+                                      float min_db, float max_db,
+                                      uint32_t extra_v_base, uint32_t extra_t_base,
+                                      uint32_t meta_idx);
+
+// Real VK_KHR_external_memory_fd + VK_KHR_external_semaphore_fd 4-SM Cluster + TMA + Cross-SM DSMEM Engine
+bool sm_hopper_cluster_init(SmDevice* dev);
+void sm_hopper_cluster_destroy(SmDevice* dev);
+bool sm_hopper_cluster_export_and_import_mem(SmDevice* dev, VkDeviceMemory mem, VkDeviceSize size, uint64_t* out_cu_ptr, void** out_cu_ext_mem);
+void sm_hopper_cluster_free_imported_mem(SmDevice* dev, void* cu_ext_mem, uint64_t cu_ptr);
+bool sm_hopper_cluster_exec_supertile_bin_fine(SmDevice* dev,
+                                               VkQueue real_q,
+                                               VkCommandBuffer pre_cb,
+                                               uint64_t cu_tris_ptr,
+                                               uint64_t cu_vis_ptr,
+                                               uint64_t cu_depth_ptr,
+                                               uint64_t cu_hiz_ptr,
+                                               uint32_t total_tris,
+                                               uint32_t W, uint32_t H,
+                                               uint32_t tx, uint32_t ty,
+                                               uint32_t fine_flags,
+                                               uint32_t fine_flags2,
+                                               float min_db, float max_db,
+                                               VkSemaphore* out_wait_sem,
+                                               uint32_t in_wait_cnt = 0,
+                                               const VkSemaphore* in_wait_sems = nullptr,
+                                               const VkPipelineStageFlags* in_wait_stages = nullptr);
+
