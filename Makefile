@@ -6,7 +6,7 @@ GLSLANG := glslangValidator
 BUILD_DIR := build
 TARGET := $(BUILD_DIR)/libvulkan_smrast.so
 SHADERS := $(BUILD_DIR)/smrast_clear.comp.spv $(BUILD_DIR)/smrast_bin.comp.spv $(BUILD_DIR)/smrast_bin_bda.comp.spv $(BUILD_DIR)/smrast_prim_bin.comp.spv $(BUILD_DIR)/smrast_fine.comp.spv $(BUILD_DIR)/smrast_indirect_prep.comp.spv $(BUILD_DIR)/smrast_idx_scan.comp.spv $(BUILD_DIR)/smrast_depth_only.comp.spv $(BUILD_DIR)/smrast_blit.comp.spv $(BUILD_DIR)/smrast_hiz_update.comp.spv $(BUILD_DIR)/smrast_xfb.comp.spv
-SRCS := src/smrast_icd.cpp src/smrast_raster_engine.cpp src/spirv_lower.cpp src/smrast_wsi.cpp src/smrast_caps.cpp src/smrast_dispatch.cpp src/smrast_hopper_ptx.cpp src/smrast_hopper_uber.cpp src/smrast_hopper_cluster.cpp src/smrast_hopper_v17.cpp src/smrast_hopper_stencil.cpp src/smrast_hopper_bin.cpp
+SRCS := src/smrast_icd.cpp src/smrast_raster_engine.cpp src/spirv_lower.cpp src/smrast_wsi.cpp src/smrast_caps.cpp src/smrast_dispatch.cpp src/smrast_hopper_ptx.cpp src/smrast_hopper_uber.cpp src/smrast_hopper_cluster.cpp src/smrast_hopper_v17.cpp src/smrast_hopper_stencil.cpp src/smrast_hopper_bin.cpp src/smrast_hopper_fine_v17.cpp
 OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(SRCS))
 
 all: $(TARGET) $(SHADERS) bench

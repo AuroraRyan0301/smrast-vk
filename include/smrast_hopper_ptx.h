@@ -30,6 +30,8 @@ struct SmHopperStats {
     std::atomic<uint64_t> small_stencil_only{0};
     std::atomic<uint64_t> dpx_fine_stencil{0};
     std::atomic<uint64_t> dpx_bin{0};
+    std::atomic<uint64_t> dpx_fine_v17{0};
+    std::atomic<uint64_t> dpx_fine_bpeel{0};
 };
 
 struct SmHopperBackend {
@@ -83,7 +85,11 @@ struct SmHopperBackend {
     VkCuModuleNVX   mod_fine_stn     = VK_NULL_HANDLE;
     VkCuFunctionNVX fn_fine_stn      = VK_NULL_HANDLE;      // v1.7 Dedicated sm_90a Mode-6 Stencil-Only Fine (BATCH=128, 8x4 s_sub)
     VkCuModuleNVX   mod_dpx_bin      = VK_NULL_HANDLE;
-    VkCuFunctionNVX fn_dpx_bin       = VK_NULL_HANDLE;      // v1.7 0-local 256-thread Hopper sm_90a DPX Mega-Bin & Single-Bin
+    VkCuFunctionNVX fn_dpx_bin       = VK_NULL_HANDLE;      // v1.7 1.8KB-SMEM 8-CTA/SM Hopper sm_90a DPX Mega-Bin & Single-Bin
+    VkCuModuleNVX   mod_dpx_fine_v17 = VK_NULL_HANDLE;
+    VkCuFunctionNVX fn_dpx_fine_v17  = VK_NULL_HANDLE;      // v1.7 Upgraded Mode-0 Fine (BATCH=128, 8x4 s_sub, s_tkey, HiZ-EQ, Early/Compact Stn)
+    VkCuModuleNVX   mod_dpx_fine_bpeel = VK_NULL_HANDLE;
+    VkCuFunctionNVX fn_dpx_fine_bpeel  = VK_NULL_HANDLE;    // v1.7 Mode-5 sp_blend Fine (32-bit Top-K t0..t5, k=2..6, Early/Compact Stn, Nanite PL)
 
     // Dedicated GPU-resident sync buffer for sense-reversing Grid Barrier & work-stealing cursors (4 KB, BDA)
     // Layout (uint32_t): [0]=arrive_cnt, [1]=gen, [2]=bin_cursor, [3]=fine_cursor, [4..15]=scratch
@@ -363,6 +369,53 @@ bool sm_hopper_try_dpx_bin(SmCommandBuffer* scb,
                            uint32_t base0, uint32_t base1,
                            uint32_t meta_idx,
                            uint32_t grid_ctas);
+
+// v1.7 Native Hopper sm_90a Upgraded Mode-0 & Mode-5 Fine Rasterizers (src/smrast_hopper_fine_v17.cpp)
+bool sm_hopper_init_fine_v17(SmDevice* dev);
+void sm_hopper_destroy_fine_v17(SmDevice* dev);
+bool sm_hopper_try_fine_v17(SmCommandBuffer* scb,
+                            uint64_t tris_bda,
+                            uint64_t tile_counts_bda,
+                            uint64_t tile_bins_bda,
+                            uint64_t vis_bda,
+                            uint64_t depth_bda,
+                            uint64_t active_tiles_bda,
+                            uint64_t tile_hiz_bda,
+                            uint64_t disp_cmds_bda,
+                            uint64_t stencil_bda,
+                            uint32_t W, uint32_t H_px,
+                            uint32_t tx, uint32_t ty,
+                            uint32_t max_tris_per_tile,
+                            uint32_t flags,
+                            uint32_t flags2,
+                            float min_db, float max_db,
+                            uint32_t meta_idx,
+                            uint32_t stn_front_cfg,
+                            uint32_t stn_back_cfg,
+                            uint32_t stn_refs,
+                            uint32_t stn_flags,
+                            uint32_t launch_wgs);
+bool sm_hopper_try_fine_bpeel(SmCommandBuffer* scb,
+                              uint64_t tris_bda,
+                              uint64_t tile_counts_bda,
+                              uint64_t tile_bins_bda,
+                              uint64_t vis_bda,
+                              uint64_t depth_bda,
+                              uint64_t active_tiles_bda,
+                              uint64_t disp_cmds_bda,
+                              uint64_t stencil_bda,
+                              uint32_t W, uint32_t H_px,
+                              uint32_t tx, uint32_t ty,
+                              uint32_t max_tris_per_tile,
+                              uint32_t flags,
+                              uint32_t flags2,
+                              float min_db, float max_db,
+                              uint32_t meta_idx,
+                              uint32_t stn_front_cfg,
+                              uint32_t stn_back_cfg,
+                              uint32_t stn_refs,
+                              uint32_t stn_flags,
+                              uint32_t launch_wgs);
 
 // Real VK_KHR_external_memory_fd + VK_KHR_external_semaphore_fd 4-SM Cluster + TMA + Cross-SM DSMEM Engine
 bool sm_hopper_cluster_init(SmDevice* dev);

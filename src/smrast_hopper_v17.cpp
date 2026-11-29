@@ -1300,6 +1300,8 @@ static const char* kPtxDpxFineSp = R"PTX(
     .param .u32 p_flags2,
     .param .u32 p_meta_idx
 )
+.maxntid 256, 1, 1
+.minnctapersm 4
 {
     .shared .align 16 .b8 s_e0[2048];     // 128 * 16B
     .shared .align 16 .b8 s_e1[2048];     // 128 * 16B
@@ -1307,6 +1309,7 @@ static const char* kPtxDpxFineSp = R"PTX(
     .shared .align 16 .b8 s_zinv[2048];   // 128 * 16B
     .shared .align 4  .u32 s_tid_tl[128]; // 512B
     .shared .align 4  .u32 s_mb[128];     // 512B: cx0|(cx1<<4)|(cy0<<8)|(cy1<<12)|(mat_id<<16)
+    .shared .align 4  .u32 s_tkey[128];   // 512B: tri_best_key (pre-edge Top-K depth early-reject!)
     .shared .align 4  .u32 s_sub[32];     // 128B: 8 sub-tiles x 4 uint32 words
     .shared .align 4  .u32 s_valid_cnt;
     .shared .align 4  .u32 s_work_idx;
@@ -1318,17 +1321,13 @@ static const char* kPtxDpxFineSp = R"PTX(
     .shared .align 4  .u32 s_mhi[4];
 
     .reg .u64 %rd<22>;
-    .reg .u32 %r<88>;
+    .reg .u32 %r<90>;
     .reg .f32 %f<48>;
     .reg .pred %p<28>;
 
     ld.param.u64 %rd1, [p_tris];
     ld.param.u64 %rd2, [p_tile_counts];
     ld.param.u64 %rd3, [p_tile_bins];
-    ld.param.u64 %rd4, [p_vis];
-    ld.param.u64 %rd5, [p_depth];
-    ld.param.u64 %rd6, [p_active_tiles];
-    ld.param.u64 %rd7, [p_tile_hiz];
     ld.param.u64 %rd8, [p_disp_cmds];
 
     ld.param.u32 %r1, [p_width];
@@ -1390,8 +1389,9 @@ WS_WAIT:
     setp.ge.u32 %p1, %r31, %r18;
     @%p1 bra EXIT;
     @%p10 mov.u32 %r19, %r31;
+    @!%p10 ld.param.u64 %rd14, [p_active_tiles];
     @!%p10 mul.wide.u32 %rd13, %r31, 4;
-    @!%p10 add.u64 %rd13, %rd6, %rd13;
+    @!%p10 add.u64 %rd13, %rd14, %rd13;
     @!%p10 ld.global.nc.u32 %r19, [%rd13]; // tile_id
     setp.ge.u32 %p1, %r19, %r14;
     @%p1 bra NEXT_TILE;
@@ -1405,8 +1405,9 @@ NON_PERS_TILE:
     @%p10 mov.u32 %r21, %ctaid.y;
     @%p10 mad.lo.u32 %r19, %r21, %r3, %r20;
     @!%p10 mov.u32 %r31, %ctaid.x;
+    @!%p10 ld.param.u64 %rd14, [p_active_tiles];
     @!%p10 mul.wide.u32 %rd13, %r31, 4;
-    @!%p10 add.u64 %rd13, %rd6, %rd13;
+    @!%p10 add.u64 %rd13, %rd14, %rd13;
     @!%p10 ld.global.nc.u32 %r19, [%rd13];
     @!%p10 div.u32 %r21, %r19, %r3;
     @!%p10 mul.lo.u32 %r20, %r21, %r3;
@@ -1444,7 +1445,8 @@ TILE_NONEMPTY:
     // Load ref_d & check depth bounds
     selp.f32 %f3, 0f3F800000, 0f00000000, %p17; // default (greater ? 1.0 : 0.0)
     @!%p20 bra AFTER_REF_LD;
-        mul.wide.u32 %rd14, %r25, 4; add.u64 %rd14, %rd5, %rd14;
+        ld.param.u64 %rd15, [p_depth];
+        mul.wide.u32 %rd14, %r25, 4; add.u64 %rd14, %rd15, %rd14;
         ld.global.nc.f32 %f3, [%rd14];
 AFTER_REF_LD:
     mov.b32 %r26, %f3; and.b32 %r26, %r26, 0x7FFFFFFF; // ref_u
@@ -1474,9 +1476,17 @@ CHK_DOP3:
         mov.b32 %f4, %r31;
 SET_BEST_D:
     mov.f32 %f5, %f4;             // best_d = eff_ref_d
+    // Initialize my_bkey_p4 (%r88): pre-edge Top-K depth key + 4-ULP margin
+    max.f32 %f10, %f5, 0f00000000; min.f32 %f10, %f10, 0f3F800000;
+    mov.b32 %r88, %f10; and.b32 %r88, %r88, 0x7FFFFFFF;
+    sub.u32 %r31, 0x3F800000, %r88;
+    selp.u32 %r88, %r31, %r88, %p17;
+    add.u32 %r88, %r88, 4;
+    @%p18 mov.u32 %r88, 0xFFFFFFFF;
 
     // Initial Tile Hi-Z Bounds (prebin tile_hiz[] OR 1-cycle Hopper redux.sync.min/max.u32!)
     @!%p13 bra COMPUTE_HIZ_REDUX;
+        ld.param.u64 %rd7, [p_tile_hiz];
         mul.wide.u32 %rd14, %r19, 8; add.u64 %rd14, %rd7, %rd14;
         ld.global.nc.v2.f32 {%f8, %f9}, [%rd14]; // tile_zmin, tile_zmax
         max.f32 %f10, %f8, 0f00000000; min.f32 %f10, %f10, 0f3F800000;
@@ -1556,24 +1566,25 @@ CLR_SUB_BAR:
     ld.global.nc.v4.f32 {%f15, %f16, %f17, %f18}, [%rd15+16]; // s1.x, s1.y, z1, invw1
     ld.global.nc.v4.f32 {%f19, %f20, %f21, %f22}, [%rd15+32]; // s2.x, s2.y, z2, invw2
 
-    // Hi-Z Pre-Cull (exact match to smrast_fine.comp lines 510-536, tightened==false for sp_discard)
+    // Hi-Z Pre-Cull + Precompute tri_best_key (%r47) for pre-edge depth reject!
     @!%p16 bra HIZ_CHK_GT;
         min.f32 %f23, %f13, %f17; min.f32 %f23, %f23, %f21;
         max.f32 %f23, %f23, 0f00000000; min.f32 %f23, %f23, 0f3F800000; // tri_min_z
+        mov.b32 %r47, %f23; and.b32 %r47, %r47, 0x7FFFFFFF;             // tri_best_key (LESS)
         @%p19 setp.ge.f32 %p1, %f23, %f9;
         @%p19 bra HIZ_DO_CULL;
-        mov.b32 %r45, %f23; and.b32 %r45, %r45, 0x7FFFFFFF;
         add.u32 %r46, %r29, 16;
-        setp.gt.u32 %p1, %r45, %r46;
+        setp.gt.u32 %p1, %r47, %r46;
         bra HIZ_DO_CULL;
 
 HIZ_CHK_GT:
     @!%p17 bra HIZ_CHK_EQ;
         max.f32 %f23, %f13, %f17; max.f32 %f23, %f23, %f21;
         max.f32 %f23, %f23, 0f00000000; min.f32 %f23, %f23, 0f3F800000; // tri_max_z
+        mov.b32 %r45, %f23; and.b32 %r45, %r45, 0x7FFFFFFF;
+        sub.u32 %r47, 0x3F800000, %r45;                                 // tri_best_key (GREATER)
         @%p19 setp.le.f32 %p1, %f23, %f8;
         @%p19 bra HIZ_DO_CULL;
-        mov.b32 %r45, %f23; and.b32 %r45, %r45, 0x7FFFFFFF;
         add.u32 %r45, %r45, 16;
         setp.lt.u32 %p1, %r45, %r28;
         bra HIZ_DO_CULL;
@@ -1588,6 +1599,7 @@ HIZ_CHK_EQ:
     add.u32 %r46, %r46, 16; setp.lt.u32 %p1, %r46, %r28;
     add.u32 %r47, %r29, 16; setp.gt.u32 %p2, %r45, %r47;
     or.pred %p1, %p1, %p2;
+    mov.u32 %r47, 0; // EQUAL: never rejected by s_tkey
 
 HIZ_DO_CULL:
     @%p1 bra LOAD_BAR;
@@ -1669,6 +1681,7 @@ PACK_MB:
     shl.b32 %r59, %r58, 2;
     mov.u32 %r60, s_tid_tl; add.u32 %r60, %r60, %r59; st.shared.u32 [%r60], %r56;
     mov.u32 %r60, s_mb;     add.u32 %r60, %r60, %r59; st.shared.u32 [%r60], %r55;
+    mov.u32 %r60, s_tkey;   add.u32 %r60, %r60, %r59; st.shared.u32 [%r60], %r47;
 
     // Populate 8x4 sub-tile bitmask s_sub[(ry<<1)|rx][slot>>5]
     shr.u32 %r50, %r50, 3;        // rx0 (0..1)
@@ -1727,6 +1740,11 @@ TRI_LOOP:
     bfe.u32 %r81, %r80, 4, 4;     setp.gt.u32 %p2, %r12, %r81; or.pred %p1, %p1, %p2;
     bfe.u32 %r81, %r80, 8, 4;     setp.lt.u32 %p2, %r13, %r81; or.pred %p1, %p1, %p2;
     bfe.u32 %r81, %r80, 12, 4;    setp.gt.u32 %p2, %r13, %r81; or.pred %p1, %p1, %p2;
+    @%p1 bra TRI_LOOP;
+
+    // Pre-edge Top-K depth key early-reject (skips occluded foliage leaves BEFORE s_e0/s_e1/s_e2!)
+    mov.u32 %r79, s_tkey; add.u32 %r79, %r79, %r78; ld.shared.u32 %r81, [%r79];
+    setp.gt.u32 %p1, %r81, %r88;
     @%p1 bra TRI_LOOP;
 
     mov.u32 %r79, s_tid_tl; add.u32 %r79, %r79, %r78; ld.shared.u32 %r82, [%r79]; // tt
@@ -1802,11 +1820,12 @@ BUILD_CAND:
     mov.b32 %r84, %f45; and.b32 %r84, %r84, 0x7FFFFFFF; // du
     sub.u32 %r85, 0x3F800000, %r84;
     selp.u32 %r84, %r85, %r84, %p17; // greater_wins ? (0x3F800000 - du) : du
+    mov.u32 %r89, %r84;              // save cand_key for my_bkey_p4 update
     and.b32 %r85, %r82, 0x0FFFFFFF;  // tid
     mov.b64 %rd17, {%r85, %r84};     // cand = (d_u32 << 32) | tid
     shr.u32 %r86, %r80, 16; and.b32 %r86, %r86, 255; // mk = mat_id (0..63 or 255)
 
-    // Register Top-K (k=1..3) insertion + best_d tightening!
+    // Register Top-K (k=1..3) insertion + best_d & my_bkey_p4 tightening!
     setp.lt.u64 %p1, %rd17, %rd10;
     @!%p1 bra CHK_TOP1;
         mov.u64 %rd12, %rd11;
@@ -1816,14 +1835,18 @@ BUILD_CAND:
         or.b32  %r30, %r30, %r86;
         setp.eq.u32 %p2, %r17, 1;
         @%p2 mov.f32 %f5, %f45;
+        @%p2 add.u32 %r89, %r89, 4;
+        @%p2 selp.u32 %r88, %r88, %r89, %p18;
         @%p2 bra TRI_LOOP;
         setp.eq.u32 %p2, %r17, 2;
         selp.b64 %rd18, %rd11, %rd12, %p2; // top1 if k==2 else top2
         setp.eq.u64 %p3, %rd18, 0xFFFFFFFFFFFFFFFF;
         @%p3 bra TRI_LOOP;
-        mov.b64 {%r84, %r85}, %rd18;       // %r85 = raw_d
+        mov.b64 {%r84, %r85}, %rd18;       // %r85 = raw_d (already in key space!)
         setp.le.u32 %p3, %r85, 0x3F800000;
         @!%p3 bra TRI_LOOP;
+        add.u32 %r89, %r85, 4;
+        @!%p18 mov.u32 %r88, %r89;
         sub.u32 %r84, 0x3F800000, %r85;
         selp.u32 %r85, %r84, %r85, %p17;
         mov.b32 %f5, %r85;
@@ -1842,12 +1865,16 @@ CHK_TOP1:
         or.b32  %r30, %r84, %r87; or.b32 %r30, %r30, %r85;
         setp.eq.u32 %p2, %r17, 2;
         @%p2 mov.f32 %f5, %f45;
+        @%p2 add.u32 %r89, %r89, 4;
+        @%p2 selp.u32 %r88, %r88, %r89, %p18;
         @%p2 bra TRI_LOOP;
         setp.eq.u64 %p3, %rd12, 0xFFFFFFFFFFFFFFFF;
         @%p3 bra TRI_LOOP;
         mov.b64 {%r84, %r85}, %rd12;
         setp.le.u32 %p3, %r85, 0x3F800000;
         @!%p3 bra TRI_LOOP;
+        add.u32 %r89, %r85, 4;
+        @!%p18 mov.u32 %r88, %r89;
         sub.u32 %r84, 0x3F800000, %r85;
         selp.u32 %r85, %r84, %r85, %p17;
         mov.b32 %f5, %r85;
@@ -1863,6 +1890,8 @@ CHK_TOP2:
         shl.b32 %r87, %r86, 16;
         or.b32  %r30, %r84, %r87;
         mov.f32 %f5, %f45;
+        add.u32 %r89, %r89, 4;
+        @!%p18 mov.u32 %r88, %r89;
         bra TRI_LOOP;
 
 NEXT_PH:
@@ -1891,7 +1920,8 @@ WRITE_VIS:
     @!%p20 bra NANITE_CLS;
     setp.eq.u64 %p1, %rd10, 0xFFFFFFFFFFFFFFFF;
     @%p1 bra NANITE_CLS;
-        mul.wide.u32 %rd14, %r25, 8; add.u64 %rd14, %rd4, %rd14;
+        ld.param.u64 %rd16, [p_vis];
+        mul.wide.u32 %rd14, %r25, 8; add.u64 %rd14, %rd16, %rd14;
         st.global.u64 [%rd14], %rd10;
         setp.lt.u32 %p1, %r17, 2;
         setp.eq.u64 %p2, %rd11, 0xFFFFFFFFFFFFFFFF;
@@ -1994,6 +2024,7 @@ NAN_PL_BAR:
 NAN_EMIT_LO:
     setp.eq.u32 %p1, %r49, 0;
     @%p1 bra NAN_EMIT_HI;
+    ld.param.u64 %rd16, [p_active_tiles];
     brev.b32 %r52, %r49; clz.b32 %r53, %r52; // bit (0..31)
     sub.u32 %r52, %r49, 1; and.b32 %r49, %r49, %r52;
     shl.b32 %r54, %r53, 2; add.u32 %r54, %r47, %r54;
@@ -2001,13 +2032,14 @@ NAN_EMIT_LO:
     atom.global.add.u32 %r55, [%rd14], 1;    // slot
     add.u32 %r56, %r48, %r53;
     mad.lo.u32 %r56, %r56, %r14, %r55;
-    mul.wide.u32 %rd14, %r56, 4; add.u64 %rd14, %rd6, %rd14;
+    mul.wide.u32 %rd14, %r56, 4; add.u64 %rd14, %rd16, %rd14;
     st.global.u32 [%rd14], %r19;
     bra NAN_EMIT_LO;
 
 NAN_EMIT_HI:
     setp.eq.u32 %p1, %r50, 0;
     @%p1 bra NEXT_TILE;
+    ld.param.u64 %rd16, [p_active_tiles];
     brev.b32 %r52, %r50; clz.b32 %r53, %r52;
     sub.u32 %r52, %r50, 1; and.b32 %r50, %r50, %r52;
     add.u32 %r53, %r53, 32;                  // mid (32..63)
@@ -2016,7 +2048,7 @@ NAN_EMIT_HI:
     atom.global.add.u32 %r55, [%rd14], 1;
     add.u32 %r56, %r48, %r53;
     mad.lo.u32 %r56, %r56, %r14, %r55;
-    mul.wide.u32 %rd14, %r56, 4; add.u64 %rd14, %rd6, %rd14;
+    mul.wide.u32 %rd14, %r56, 4; add.u64 %rd14, %rd16, %rd14;
     st.global.u32 [%rd14], %r19;
     bra NAN_EMIT_HI;
 
