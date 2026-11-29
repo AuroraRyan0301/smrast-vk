@@ -32,16 +32,19 @@ run_case() {
     fi
 }
 
-echo "=== 1. Feature & Regression Tests (v0.4 .. v1.7) ==="
+echo "=== 1. Feature & Regression Tests (v0.4 .. v1.7 + Audit Hardening) ==="
 for t in test_v04_features test_v05_features test_v06_features test_v07_features \
          test_v08_features test_v09_features test_v10_features test_v11_features \
          test_v12_features test_v13_features test_v14_features \
          test_v14_correctness_and_portability test_v15_features test_v16_features \
-         test_vk13_game_features test_hopper_cuda; do
+         test_vk13_game_features test_hopper_cuda test_audit_hardening; do
     if [ -x "${BUILD_DIR}/${t}" ]; then
         run_case "${t}" "${BUILD_DIR}/${t}"
     fi
 done
+if [ -x "${BUILD_DIR}/test_audit_hardening" ]; then
+    run_case "test_audit_hardening_nohopper" env SMRAST_HOPPER_PTX=0 "${BUILD_DIR}/test_audit_hardening"
+fi
 
 echo ""
 echo "=== 2. Differential Testing (Reference vs Auto vs Optimized vs Generic Profile & v1.6/v1.7 Hopper PTX) ==="

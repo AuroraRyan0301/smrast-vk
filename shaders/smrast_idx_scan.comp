@@ -49,16 +49,16 @@ shared uint s_v_sum[256];
 
 uint read_idx(SmIdxBdaU32 ptr, uint byte_off, uint elem, uint itype) {
     if (itype == 1u) {
-        uint ii = (byte_off >> 1u) + elem;
-        uint w  = ptr.d[ii >> 1u];
-        return ((ii & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u);
+        uint bp = byte_off + elem * 2u;
+        uint w  = ptr.d[bp >> 2u];
+        return (w >> ((bp & 2u) << 3u)) & 0xFFFFu;
     } else if (itype == 3u) {
-        uint ii = byte_off + elem;
-        uint w  = ptr.d[ii >> 2u];
-        return (w >> ((ii & 3u) << 3u)) & 0xFFu;
+        uint bp = byte_off + elem;
+        uint w  = ptr.d[bp >> 2u];
+        return (w >> ((bp & 3u) << 3u)) & 0xFFu;
     } else {
-        uint ii = (byte_off >> 2u) + elem;
-        return ptr.d[ii];
+        uint bp = byte_off + elem * 4u;
+        return ptr.d[bp >> 2u];
     }
 }
 

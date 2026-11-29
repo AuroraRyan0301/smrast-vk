@@ -358,8 +358,9 @@ int main() {
 
         float z_pre = 0.0005f;
         uint32_t zu = 0; memcpy(&zu, &z_pre, 4);
-        zu -= 4u; // simulate 4-ULP cross-pass VS contraction drift
-        float z_gb = 0.f; memcpy(&z_gb, &zu, 4);
+        zu -= 4u; // 4 ULPs behind z_pre: MUST be rejected under exact IEEE-754 GREATER_OR_EQUAL!
+        float z_behind = 0.f; memcpy(&z_behind, &zu, 4);
+        float z_gb = z_pre;   // exact cross-pass invariance (0 ULP drift via unified canonical depth formula)
         float z_nan = NAN;
 
         VK_CHK(vkBeginCommandBuffer(cb, &cbbi));
@@ -382,8 +383,8 @@ int main() {
         vkCmdDraw(cb, 6, 1, 0, 0);
         vkCmdEndRendering(cb);
 
-        // Pass 2: G-Buffer Pass writes z=z_pre - 4 ULP (blue) -> must pass cross-pass GREATER_OR_EQUAL invariance!
-        // Plus Pass 3 (pipeline switch): NaN quad must be safely rejected and never overwrite valid pixels!
+        // Pass 2: G-Buffer Pass writes exact z=z_pre (blue) -> must pass exact 0-ULP GREATER_OR_EQUAL invariance!
+        // Plus -4 ULP quad (red) & NaN quad (yellow) must both be safely rejected and never overwrite blue!
         VkRenderingAttachmentInfo ca2 = ca1; ca2.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         VkRenderingAttachmentInfo da2 = da1; da2.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         VkRenderingInfo ri2{VK_STRUCTURE_TYPE_RENDERING_INFO, nullptr, 0, {{0,0},{W,H}}, 1, 0, 1, &ca2, &da2};
@@ -392,6 +393,10 @@ int main() {
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p_gb);
         float pc2[8] = {-1.f, -1.f, 1.f, 1.f, z_gb, 0.2f, 0.6f, 0.9f};
         vkCmdPushConstants(cb, pl_pc, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, pc2);
+        vkCmdDraw(cb, 6, 1, 0, 0);
+        // -4 ULP behind quad must NOT falsely pass GREATER_OR_EQUAL!
+        float pc2b[8] = {-1.f, -1.f, 1.f, 1.f, z_behind, 1.f, 0.f, 0.f};
+        vkCmdPushConstants(cb, pl_pc, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, pc2b);
         vkCmdDraw(cb, 6, 1, 0, 0);
         // NaN quad on distinct pipeline (flushes separately) must not clobber blue!
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p_nan);
@@ -408,7 +413,7 @@ int main() {
             const uint8_t* p = (const uint8_t*)rb.ptr + i * 4;
             if (abs((int)p[0] - 51) <= 2 && abs((int)p[1] - 153) <= 2 && abs((int)p[2] - 230) <= 2) ok_px++;
         }
-        printf("[3] Lossless 31-bit Reversed-Z + 4-ULP Cross-Pass Invariance + NaN Guard: %u/%u pixels OK\n", ok_px, W * H);
+        printf("[3] Lossless 31-bit Reversed-Z + Exact 0-ULP Cross-Pass Invariance + NaN Guard: %u/%u pixels OK\n", ok_px, W * H);
         if (ok_px != W * H) { fprintf(stderr, "FAIL [3]: Reversed-Z invariance or NaN guard failed!\n"); exit(1); }
     }
 

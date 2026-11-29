@@ -267,6 +267,16 @@ struct BackendDevFns {
     PFN_vkWaitForFences WaitForFences = nullptr;
     PFN_vkCreateSemaphore CreateSemaphore = nullptr;
     PFN_vkDestroySemaphore DestroySemaphore = nullptr;
+    PFN_vkGetSemaphoreCounterValue GetSemaphoreCounterValue = nullptr;
+    PFN_vkWaitSemaphores WaitSemaphores = nullptr;
+    PFN_vkSignalSemaphore SignalSemaphore = nullptr;
+    PFN_vkCreateEvent CreateEvent = nullptr;
+    PFN_vkDestroyEvent DestroyEvent = nullptr;
+    PFN_vkGetEventStatus GetEventStatus = nullptr;
+    PFN_vkSetEvent SetEvent = nullptr;
+    PFN_vkResetEvent ResetEvent = nullptr;
+    PFN_vkCreateQueryPool CreateQueryPool = nullptr;
+    PFN_vkCreateBufferView CreateBufferView = nullptr;
 
     PFN_vkCmdBindPipeline CmdBindPipeline = nullptr;
     PFN_vkCmdBindDescriptorSets CmdBindDescriptorSets = nullptr;

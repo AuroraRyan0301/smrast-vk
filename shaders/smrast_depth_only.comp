@@ -47,7 +47,7 @@ void run_tile(uint tx, uint ty) {
     float l0 = (e0.z * (fy - e0.y) - e0.w * (fx - e0.x)) * ts.area.x;
     float l1 = (e1.z * (fy - e1.y) - e1.w * (fx - e1.x)) * ts.area.x;
     float l2 = 1.0 - l0 - l1;
-    float pz = clamp(l0 * ts.v0.z + l1 * ts.v1.z + l2 * ts.v2.z, 0.0, 1.0);
+    float pz = clamp(ts.v0.z + (ts.v1.z - ts.v0.z) * l1 + (ts.v2.z - ts.v0.z) * l2, 0.0, 1.0);
     sm_depth_px[pidx] = pz;
 }
 
