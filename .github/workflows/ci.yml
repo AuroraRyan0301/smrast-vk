@@ -1,0 +1,39 @@
+name: Build & Shader Validation CI
+
+on:
+  push:
+    branches: ["main", "feat/**"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Vulkan & Compiler Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            glslang-tools \
+            libvulkan-dev \
+            libspirv-cross-c-shared-dev \
+            libshaderc-dev \
+            libxcb1-dev \
+            libxcb-shm0-dev \
+            libx11-dev \
+            libxext-dev
+
+      - name: Build SmRast-VK ICD, Compute Shaders & Benchmarks
+        run: make -j$(nproc)
+
+      - name: Verify Artifacts
+        run: |
+          test -f build/libvulkan_smrast.so
+          test -f build/test_v14_features
+          test -f build/test_v14_correctness_and_portability
+          test -f build/smrast_stress_bench
+          ls -lh build/*.so build/*.spv

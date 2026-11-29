@@ -1263,6 +1263,7 @@ struct ReflectedIO {
     uint32_t index = 0;
     uint32_t component = 0;
     uint32_t vecsize = 4;
+    uint32_t columns = 1;
     uint32_t num_array_dims = 0;
     uint32_t array_size = 0;  // dim 0 (innermost; for 1D GS inputs this is input prim vertex count!)
     uint32_t array_size2 = 0; // dim 1 (outermost for 2D GS array inputs)
@@ -1274,8 +1275,9 @@ struct ReflectedIO {
 };
 
 static std::string glsl_type_str(spvc_basetype bt, uint32_t vecsize) {
-    if (bt == SPVC_BASETYPE_INT32)  return (vecsize == 1) ? "int"  : ("ivec" + std::to_string(vecsize));
-    if (bt == SPVC_BASETYPE_UINT32) return (vecsize == 1) ? "uint" : ("uvec" + std::to_string(vecsize));
+    if (bt == SPVC_BASETYPE_INT32)  return (vecsize == 1) ? "int"    : ("ivec" + std::to_string(vecsize));
+    if (bt == SPVC_BASETYPE_UINT32) return (vecsize == 1) ? "uint"   : ("uvec" + std::to_string(vecsize));
+    if (bt == SPVC_BASETYPE_FP64)   return (vecsize == 1) ? "double" : ("dvec" + std::to_string(vecsize));
     return (vecsize == 1) ? "float" : ("vec" + std::to_string(vecsize));
 }
 
@@ -1357,6 +1359,7 @@ static bool decompile_spirv(const std::vector<uint32_t>& spv,
             io.is_noperspective = (spvc_compiler_has_decoration(comp, list[i].id, SpvDecorationNoPerspective) == SPVC_TRUE);
             io.is_patch = (spvc_compiler_has_decoration(comp, list[i].id, SpvDecorationPatch) == SPVC_TRUE);
             io.vecsize = spvc_type_get_vector_size(t);
+            io.columns = std::max(1u, spvc_type_get_columns(t));
             unsigned ndims = spvc_type_get_num_array_dimensions(t);
             io.num_array_dims = ndims;
             if (ndims > 0) {
@@ -1365,7 +1368,9 @@ static bool decompile_spirv(const std::vector<uint32_t>& spv,
             if (ndims > 1) {
                 io.array_size2 = spvc_type_get_array_dimension(t, 1);
             }
-            io.glsl_type = glsl_type_str(io.basetype, io.vecsize);
+            io.glsl_type = (io.columns > 1u)
+                ? ((io.basetype == SPVC_BASETYPE_FP64 ? "dmat" : "mat") + std::to_string(io.columns) + "x" + std::to_string(io.vecsize))
+                : glsl_type_str(io.basetype, io.vecsize);
             dst.push_back(io);
         }
     };
@@ -1805,7 +1810,8 @@ static bool rewrite_ubo_to_bda_ref(std::string& body,
         if (blk.batchable && !has_any_arr && blk.byte_size > 0 && blk.byte_size <= 4096u) {
             std::string ref_ty = "SmBdaUbo" + std::to_string(ubo_slot);
             std::ostringstream repl;
-            repl << "layout(buffer_reference, " << qual << ", buffer_reference_align = 16) readonly buffer "
+            uint32_t align = (blk.byte_size < 16u) ? 4u : 16u;
+            repl << "layout(buffer_reference, " << qual << ", buffer_reference_align = " << align << ") readonly buffer "
                  << ref_ty << " {" << inner << "};\n"
                  << ref_ty << " " << inst << ";";
             body.replace(lp, semi - lp + 1, repl.str());
@@ -2113,6 +2119,14 @@ static std::string emit_attr_unpack(const ReflectedIO& io, const VkVertexInputAt
     };
     auto load_u_raw = [&](int k) { return "sm_vb" + std::to_string(b) + "[w0 + " + std::to_string(k) + "u]"; };
     auto load_f = [&](int k) { return "uintBitsToFloat(" + load_u(k) + ")"; };
+    auto load_d = [&](int k) { return "packDouble2x32(uvec2(" + load_u(k * 2) + ", " + load_u(k * 2 + 1) + "))"; };
+    auto assign_d4 = [&](const std::string& expr) {
+        std::string s = swiz(io.vecsize);
+        if (io.basetype == SPVC_BASETYPE_FP64)
+            ss << "        " << io.name << " = (" << expr << ")" << s << ";\n";
+        else
+            ss << "        " << io.name << " = " << io.glsl_type << "((" << expr << ")" << s << ");\n";
+    };
 
     auto assign_f4 = [&](const std::string& expr) {
         std::string s = swiz(io.vecsize);
@@ -2242,17 +2256,111 @@ static std::string emit_attr_unpack(const ReflectedIO& io, const VkVertexInputAt
         case VK_FORMAT_R32G32B32A32_SINT:
             assign_i4("ivec4(int(" + load_u(0) + "), int(" + load_u(1) + "), int(" + load_u(2) + "), int(" + load_u(3) + "))"); break;
         case VK_FORMAT_R8G8B8A8_USCALED:
+        case VK_FORMAT_A8B8G8R8_USCALED_PACK32:
             ss << "        uint pu8s = " << load_u(0) << ";\n";
             assign_f4("vec4(float(pu8s&255u), float((pu8s>>8u)&255u), float((pu8s>>16u)&255u), float((pu8s>>24u)&255u))"); break;
         case VK_FORMAT_R8G8B8A8_SSCALED:
+        case VK_FORMAT_A8B8G8R8_SSCALED_PACK32:
             ss << "        int pi8s = int(" << load_u(0) << ");\n";
             assign_f4("vec4(float(bitfieldExtract(pi8s,0,8)), float(bitfieldExtract(pi8s,8,8)), float(bitfieldExtract(pi8s,16,8)), float(bitfieldExtract(pi8s,24,8)))"); break;
+        case VK_FORMAT_R8_USCALED:
+            assign_f4("vec4(float((" + load_u_raw(0) + " >> bsh) & 255u), 0.0, 0.0, 1.0)"); break;
+        case VK_FORMAT_R8_SSCALED:
+            assign_f4("vec4(float(bitfieldExtract(int(" + load_u_raw(0) + "), int(bsh), 8)), 0.0, 0.0, 1.0)"); break;
+        case VK_FORMAT_R8G8_USCALED:
+            ss << "        uint pu82s = " << load_u(0) << ";\n";
+            assign_f4("vec4(float(pu82s&255u), float((pu82s>>8u)&255u), 0.0, 1.0)"); break;
+        case VK_FORMAT_R8G8_SSCALED:
+            ss << "        int pi82s = int(" << load_u(0) << ");\n";
+            assign_f4("vec4(float(bitfieldExtract(pi82s,0,8)), float(bitfieldExtract(pi82s,8,8)), 0.0, 1.0)"); break;
+        case VK_FORMAT_R8G8B8_UNORM:
+            ss << "        uint pu83 = " << load_u(0) << ";\n";
+            assign_f4("vec4(float(pu83&255u)/255.0, float((pu83>>8u)&255u)/255.0, float((pu83>>16u)&255u)/255.0, 1.0)"); break;
+        case VK_FORMAT_B8G8R8_UNORM:
+            ss << "        uint pb83 = " << load_u(0) << ";\n";
+            assign_f4("vec4(float((pb83>>16u)&255u)/255.0, float((pb83>>8u)&255u)/255.0, float(pb83&255u)/255.0, 1.0)"); break;
+        case VK_FORMAT_R8G8B8_SNORM:
+            ss << "        int pi83 = int(" << load_u(0) << ");\n";
+            assign_f4("vec4(max(float(bitfieldExtract(pi83,0,8))/127.0,-1.0), max(float(bitfieldExtract(pi83,8,8))/127.0,-1.0), max(float(bitfieldExtract(pi83,16,8))/127.0,-1.0), 1.0)"); break;
+        case VK_FORMAT_B8G8R8_SNORM:
+            ss << "        int pb83s = int(" << load_u(0) << ");\n";
+            assign_f4("vec4(max(float(bitfieldExtract(pb83s,16,8))/127.0,-1.0), max(float(bitfieldExtract(pb83s,8,8))/127.0,-1.0), max(float(bitfieldExtract(pb83s,0,8))/127.0,-1.0), 1.0)"); break;
+        case VK_FORMAT_R8G8B8_USCALED:
+            ss << "        uint pu83s = " << load_u(0) << ";\n";
+            assign_f4("vec4(float(pu83s&255u), float((pu83s>>8u)&255u), float((pu83s>>16u)&255u), 1.0)"); break;
+        case VK_FORMAT_B8G8R8_USCALED:
+            ss << "        uint pb83u = " << load_u(0) << ";\n";
+            assign_f4("vec4(float((pb83u>>16u)&255u), float((pb83u>>8u)&255u), float(pb83u&255u), 1.0)"); break;
+        case VK_FORMAT_R8G8B8_SSCALED:
+            ss << "        int pi83s = int(" << load_u(0) << ");\n";
+            assign_f4("vec4(float(bitfieldExtract(pi83s,0,8)), float(bitfieldExtract(pi83s,8,8)), float(bitfieldExtract(pi83s,16,8)), 1.0)"); break;
+        case VK_FORMAT_B8G8R8_SSCALED:
+            ss << "        int pb83ss = int(" << load_u(0) << ");\n";
+            assign_f4("vec4(float(bitfieldExtract(pb83ss,16,8)), float(bitfieldExtract(pb83ss,8,8)), float(bitfieldExtract(pb83ss,0,8)), 1.0)"); break;
+        case VK_FORMAT_R8G8B8_UINT:
+            ss << "        uint pu83i = " << load_u(0) << ";\n";
+            assign_u4("uvec4(pu83i&255u, (pu83i>>8u)&255u, (pu83i>>16u)&255u, 1u)"); break;
+        case VK_FORMAT_B8G8R8_UINT:
+            ss << "        uint pb83ui = " << load_u(0) << ";\n";
+            assign_u4("uvec4((pb83ui>>16u)&255u, (pb83ui>>8u)&255u, pb83ui&255u, 1u)"); break;
+        case VK_FORMAT_R8G8B8_SINT:
+            ss << "        int pi83i = int(" << load_u(0) << ");\n";
+            assign_i4("ivec4(bitfieldExtract(pi83i,0,8), bitfieldExtract(pi83i,8,8), bitfieldExtract(pi83i,16,8), 1)"); break;
+        case VK_FORMAT_B8G8R8_SINT:
+            ss << "        int pb83si = int(" << load_u(0) << ");\n";
+            assign_i4("ivec4(bitfieldExtract(pb83si,16,8), bitfieldExtract(pb83si,8,8), bitfieldExtract(pb83si,0,8), 1)"); break;
+        case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+            assign_f4("unpackUnorm4x8(" + load_u(0) + ")"); break;
+        case VK_FORMAT_A8B8G8R8_SNORM_PACK32:
+            assign_f4("unpackSnorm4x8(" + load_u(0) + ")"); break;
+        case VK_FORMAT_A8B8G8R8_UINT_PACK32:
+            ss << "        uint pab8u = " << load_u(0) << ";\n";
+            assign_u4("uvec4(pab8u&255u, (pab8u>>8u)&255u, (pab8u>>16u)&255u, (pab8u>>24u)&255u)"); break;
+        case VK_FORMAT_A8B8G8R8_SINT_PACK32:
+            ss << "        int pab8i = int(" << load_u(0) << ");\n";
+            assign_i4("ivec4(bitfieldExtract(pab8i,0,8), bitfieldExtract(pab8i,8,8), bitfieldExtract(pab8i,16,8), bitfieldExtract(pab8i,24,8))"); break;
+        case VK_FORMAT_B8G8R8A8_SNORM:
+            assign_f4("unpackSnorm4x8(" + load_u(0) + ").bgra"); break;
+        case VK_FORMAT_B8G8R8A8_USCALED:
+            ss << "        uint pb84u = " << load_u(0) << ";\n";
+            assign_f4("vec4(float((pb84u>>16u)&255u), float((pb84u>>8u)&255u), float(pb84u&255u), float((pb84u>>24u)&255u))"); break;
+        case VK_FORMAT_B8G8R8A8_SSCALED:
+            ss << "        int pb84s = int(" << load_u(0) << ");\n";
+            assign_f4("vec4(float(bitfieldExtract(pb84s,16,8)), float(bitfieldExtract(pb84s,8,8)), float(bitfieldExtract(pb84s,0,8)), float(bitfieldExtract(pb84s,24,8)))"); break;
+        case VK_FORMAT_B8G8R8A8_UINT:
+            ss << "        uint pb84ui = " << load_u(0) << ";\n";
+            assign_u4("uvec4((pb84ui>>16u)&255u, (pb84ui>>8u)&255u, pb84ui&255u, (pb84ui>>24u)&255u)"); break;
+        case VK_FORMAT_B8G8R8A8_SINT:
+            ss << "        int pb84si = int(" << load_u(0) << ");\n";
+            assign_i4("ivec4(bitfieldExtract(pb84si,16,8), bitfieldExtract(pb84si,8,8), bitfieldExtract(pb84si,0,8), bitfieldExtract(pb84si,24,8))"); break;
+        case VK_FORMAT_R16_USCALED:
+            assign_f4("vec4(float((" + load_u(0) + ") & 65535u), 0.0, 0.0, 1.0)"); break;
+        case VK_FORMAT_R16_SSCALED:
+            assign_f4("vec4(float(bitfieldExtract(int(" + load_u(0) + "), 0, 16)), 0.0, 0.0, 1.0)"); break;
         case VK_FORMAT_R16G16_USCALED:
             ss << "        uint pu16s = " << load_u(0) << ";\n";
             assign_f4("vec4(float(pu16s&65535u), float(pu16s>>16u), 0.0, 1.0)"); break;
         case VK_FORMAT_R16G16_SSCALED:
             ss << "        int pi16s = int(" << load_u(0) << ");\n";
             assign_f4("vec4(float(bitfieldExtract(pi16s,0,16)), float(bitfieldExtract(pi16s,16,16)), 0.0, 1.0)"); break;
+        case VK_FORMAT_R16G16B16_UNORM:
+            assign_f4("vec4(unpackUnorm2x16(" + load_u(0) + "), unpackUnorm2x16(" + load_u(1) + ").x, 1.0)"); break;
+        case VK_FORMAT_R16G16B16_SNORM:
+            assign_f4("vec4(unpackSnorm2x16(" + load_u(0) + "), unpackSnorm2x16(" + load_u(1) + ").x, 1.0)"); break;
+        case VK_FORMAT_R16G16B16_SFLOAT:
+            assign_f4("vec4(unpackHalf2x16(" + load_u(0) + "), unpackHalf2x16(" + load_u(1) + ").x, 1.0)"); break;
+        case VK_FORMAT_R16G16B16_USCALED:
+            ss << "        uint pu163a = " << load_u(0) << ", pu163b = " << load_u(1) << ";\n";
+            assign_f4("vec4(float(pu163a&65535u), float(pu163a>>16u), float(pu163b&65535u), 1.0)"); break;
+        case VK_FORMAT_R16G16B16_SSCALED:
+            ss << "        int pi163a = int(" << load_u(0) << "), pi163b = int(" << load_u(1) << ");\n";
+            assign_f4("vec4(float(bitfieldExtract(pi163a,0,16)), float(bitfieldExtract(pi163a,16,16)), float(bitfieldExtract(pi163b,0,16)), 1.0)"); break;
+        case VK_FORMAT_R16G16B16_UINT:
+            ss << "        uint pu163ua = " << load_u(0) << ", pu163ub = " << load_u(1) << ";\n";
+            assign_u4("uvec4(pu163ua&65535u, pu163ua>>16u, pu163ub&65535u, 1u)"); break;
+        case VK_FORMAT_R16G16B16_SINT:
+            ss << "        int pi163ia = int(" << load_u(0) << "), pi163ib = int(" << load_u(1) << ");\n";
+            assign_i4("ivec4(bitfieldExtract(pi163ia,0,16), bitfieldExtract(pi163ia,16,16), bitfieldExtract(pi163ib,0,16), 1)"); break;
         case VK_FORMAT_R16G16B16A16_USCALED:
             ss << "        uint pu16sa = " << load_u(0) << ", pu16sb = " << load_u(1) << ";\n";
             assign_f4("vec4(float(pu16sa&65535u), float(pu16sa>>16u), float(pu16sb&65535u), float(pu16sb>>16u))"); break;
@@ -2265,6 +2373,47 @@ static std::string emit_attr_unpack(const ReflectedIO& io, const VkVertexInputAt
         case VK_FORMAT_A2R10G10B10_SNORM_PACK32:
             ss << "        int p10rs = int(" << load_u(0) << ");\n";
             assign_f4("vec4(max(float(bitfieldExtract(p10rs,20,10))/511.0,-1.0), max(float(bitfieldExtract(p10rs,10,10))/511.0,-1.0), max(float(bitfieldExtract(p10rs,0,10))/511.0,-1.0), max(float(bitfieldExtract(p10rs,30,2))/1.0,-1.0))"); break;
+        case VK_FORMAT_A2R10G10B10_USCALED_PACK32:
+            ss << "        uint p10ru = " << load_u(0) << ";\n";
+            assign_f4("vec4(float((p10ru>>20u)&1023u), float((p10ru>>10u)&1023u), float(p10ru&1023u), float((p10ru>>30u)&3u))"); break;
+        case VK_FORMAT_A2R10G10B10_SSCALED_PACK32:
+            ss << "        int p10rss = int(" << load_u(0) << ");\n";
+            assign_f4("vec4(float(bitfieldExtract(p10rss,20,10)), float(bitfieldExtract(p10rss,10,10)), float(bitfieldExtract(p10rss,0,10)), float(bitfieldExtract(p10rss,30,2)))"); break;
+        case VK_FORMAT_A2R10G10B10_UINT_PACK32:
+            ss << "        uint p10rui = " << load_u(0) << ";\n";
+            assign_u4("uvec4((p10rui>>20u)&1023u, (p10rui>>10u)&1023u, p10rui&1023u, (p10rui>>30u)&3u)"); break;
+        case VK_FORMAT_A2R10G10B10_SINT_PACK32:
+            ss << "        int p10rsi = int(" << load_u(0) << ");\n";
+            assign_i4("ivec4(bitfieldExtract(p10rsi,20,10), bitfieldExtract(p10rsi,10,10), bitfieldExtract(p10rsi,0,10), bitfieldExtract(p10rsi,30,2))"); break;
+        case VK_FORMAT_A2B10G10R10_USCALED_PACK32:
+            ss << "        uint p10bu = " << load_u(0) << ";\n";
+            assign_f4("vec4(float(p10bu&1023u), float((p10bu>>10u)&1023u), float((p10bu>>20u)&1023u), float((p10bu>>30u)&3u))"); break;
+        case VK_FORMAT_A2B10G10R10_SSCALED_PACK32:
+            ss << "        int p10bss = int(" << load_u(0) << ");\n";
+            assign_f4("vec4(float(bitfieldExtract(p10bss,0,10)), float(bitfieldExtract(p10bss,10,10)), float(bitfieldExtract(p10bss,20,10)), float(bitfieldExtract(p10bss,30,2)))"); break;
+        case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+            ss << "        uint p10bui = " << load_u(0) << ";\n";
+            assign_u4("uvec4(p10bui&1023u, (p10bui>>10u)&1023u, (p10bui>>20u)&1023u, (p10bui>>30u)&3u)"); break;
+        case VK_FORMAT_A2B10G10R10_SINT_PACK32:
+            ss << "        int p10bsi = int(" << load_u(0) << ");\n";
+            assign_i4("ivec4(bitfieldExtract(p10bsi,0,10), bitfieldExtract(p10bsi,10,10), bitfieldExtract(p10bsi,20,10), bitfieldExtract(p10bsi,30,2))"); break;
+        case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+            ss << "        uint pf11 = " << load_u(0) << ";\n"
+               << "        uint er = (pf11>>6u)&31u, mr = pf11&63u;\n"
+               << "        uint eg = (pf11>>17u)&31u, mg = (pf11>>11u)&63u;\n"
+               << "        uint eb = (pf11>>27u)&31u, mb = (pf11>>22u)&31u;\n"
+               << "        float fr = (er==0u) ? (float(mr)/float(1<<20)) : uintBitsToFloat(((er+112u)<<23u)|(mr<<17u));\n"
+               << "        float fg = (eg==0u) ? (float(mg)/float(1<<20)) : uintBitsToFloat(((eg+112u)<<23u)|(mg<<17u));\n"
+               << "        float fb = (eb==0u) ? (float(mb)/float(1<<19)) : uintBitsToFloat(((eb+112u)<<23u)|(mb<<18u));\n";
+            assign_f4("vec4(fr, fg, fb, 1.0)"); break;
+        case VK_FORMAT_R64_SFLOAT:
+            assign_d4("dvec4(" + load_d(0) + ", 0.0lf, 0.0lf, 1.0lf)"); break;
+        case VK_FORMAT_R64G64_SFLOAT:
+            assign_d4("dvec4(" + load_d(0) + ", " + load_d(1) + ", 0.0lf, 1.0lf)"); break;
+        case VK_FORMAT_R64G64B64_SFLOAT:
+            assign_d4("dvec4(" + load_d(0) + ", " + load_d(1) + ", " + load_d(2) + ", 1.0lf)"); break;
+        case VK_FORMAT_R64G64B64A64_SFLOAT:
+            assign_d4("dvec4(" + load_d(0) + ", " + load_d(1) + ", " + load_d(2) + ", " + load_d(3) + ")"); break;
         default:
             fprintf(stderr, "[SmRast] WARN: unhandled vertex format=%d (binding=%u off=%u loc=%u)\n",
                     (int)attr->format, attr->binding, attr->offset, io.location);
@@ -2490,13 +2639,25 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
 
     for (const auto& io : inputs) {
         if (io.array_size > 0) continue;
-        const VkVertexInputAttributeDescription* found = nullptr;
-        for (const auto& a : vtx_in.attrs) {
-            if (a.location == io.location) { found = &a; break; }
-        }
-        if (found) {
-            uint32_t div = (found->binding < SM_MAX_VTX_BINDINGS) ? vtx_in.divisors[found->binding] : 1u;
-            ss << emit_attr_unpack(io, found, div);
+        uint32_t ncols = std::max(1u, io.columns);
+        uint32_t loc_step = (io.basetype == SPVC_BASETYPE_FP64 && io.vecsize >= 3u) ? 2u : 1u;
+        for (uint32_t col = 0; col < ncols; ++col) {
+            uint32_t target_loc = io.location + col * loc_step;
+            const VkVertexInputAttributeDescription* found = nullptr;
+            for (const auto& a : vtx_in.attrs) {
+                if (a.location == target_loc) { found = &a; break; }
+            }
+            if (found) {
+                ReflectedIO col_io = io;
+                col_io.location = target_loc;
+                col_io.columns = 1;
+                if (ncols > 1u) {
+                    col_io.name = io.name + "[" + std::to_string(col) + "]";
+                    col_io.glsl_type = glsl_type_str(io.basetype, io.vecsize);
+                }
+                uint32_t div = (found->binding < SM_MAX_VTX_BINDINGS) ? vtx_in.divisors[found->binding] : 1u;
+                ss << emit_attr_unpack(col_io, found, div);
+            }
         }
     }
 
@@ -2506,10 +2667,11 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
         const char* comps = "xyzw";
         std::unordered_map<uint32_t, std::vector<const ReflectedIO*>> loc_map;
         for (const auto& io : outputs) {
-            if (io.array_size == 0) {
+            if (io.array_size == 0 && io.columns <= 1u) {
                 if (io.location < SM_MAX_VARYINGS) loc_map[io.location].push_back(&io);
             } else {
-                for (uint32_t a = 0; a < io.array_size; ++a) {
+                uint32_t n = (io.array_size > 0) ? io.array_size : io.columns;
+                for (uint32_t a = 0; a < n; ++a) {
                     uint32_t loc = io.location + a;
                     if (loc >= SM_MAX_VARYINGS) continue;
                     std::string expr = io.name + "[" + std::to_string(a) + "]";
@@ -4533,12 +4695,12 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
 
     const char* comps = "xyzw";
     for (const auto& io : inputs) {
-        uint32_t elems = (io.array_size > 0) ? io.array_size : 1u;
+        uint32_t elems = (io.array_size > 0) ? io.array_size : std::max(1u, io.columns);
         for (uint32_t a = 0; a < elems; ++a) {
             uint32_t loc = io.location + a;
             if (loc >= SM_MAX_VARYINGS) continue;
             uint32_t off = 1u + loc;
-            std::string dst_var = (io.array_size > 0) ? (io.name + "[" + std::to_string(a) + "]") : io.name;
+            std::string dst_var = (io.array_size > 0 || io.columns > 1u) ? (io.name + "[" + std::to_string(a) + "]") : io.name;
             std::string s;
             if (io.component == 0) {
                 s = swiz(io.vecsize);
@@ -4566,6 +4728,22 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
             }
             ss << "        }\n";
         }
+    }
+
+    const SmShaderSemantics fs_sem = sm_analyze_fragment_spirv(in_spv);
+    const bool fs_has_side_effects = fs_sem.has_side_effects();
+    const bool fs_needs_quad_helpers =
+        (body.find("sm_dFdx(") != std::string::npos) ||
+        (body.find("sm_dFdy(") != std::string::npos) ||
+        (body.find("sm_fwidth(") != std::string::npos) ||
+        (body.find("subgroup") != std::string::npos);
+
+    // Vulkan Spec (Helper Invocations): helper lanes must never execute storage/image/atomic side effects.
+    if (fs_has_side_effects && fs_needs_quad_helpers) {
+        body = std::regex_replace(
+            body,
+            std::regex(R"(((?:imageStore|atomicAdd|atomicMin|atomicMax|atomicAnd|atomicOr|atomicXor|atomicExchange|atomicCompSwap)\s*\([^;]*\)\s*;))"),
+            "if (!sm_gl_HelperInvocation) { $1 }");
     }
 
     const bool early_stencil = (hints.stencil_en && !has_discard && !uses_frag_depth);
@@ -4607,7 +4785,9 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
         ss << "        }\n";
     }
     ss << "        sm_discarded = false;\n";
-    if (early_stencil) {
+    if (fs_has_side_effects && !fs_needs_quad_helpers) {
+        ss << "        if (lane_active) { sm_user_fs_main(); }\n";
+    } else if (early_stencil) {
         ss << "        if (subgroupAny(lane_active)) { sm_user_fs_main(); }\n";
     } else {
         ss << "        sm_user_fs_main();\n";

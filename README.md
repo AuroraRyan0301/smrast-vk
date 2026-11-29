@@ -6,17 +6,18 @@
 
 ## Why SmRast-VK?
 
-Datacenter Hopper GPUs (**NVIDIA H20 / H100**) and **AMD MI300X** disable or lack functioning hardware graphics/ROP pipelines (`vkQueueSubmit` on graphics queues hangs DMA on H20), forcing workloads onto CPU Lavapipe (`llvmpipe`, 0.1–10 FPS on complex 3D scenes). Yet an H20 still has **78 Hopper SMs**, **96 GB HBM3 (4.0 TB/s)**, **128 GiB Full-ReBAR BAR1**, **60 MB L2**, **8 independent pure-compute hardware queues with sparse binding (`qf[2]`)**, **64-bit buffer atomics (`VK_KHR_shader_atomic_int64`)**, **1-cycle quad subgroup shuffles**, and **working hardware TMUs (`textureGrad`)**.
+Datacenter compute GPUs (**NVIDIA H20 / H100**, **AMD MI300X**) often ship with absent, disabled, or restricted fixed-function graphics/ROP pipelines (for example, `vkQueueSubmit` on hardware graphics queues hangs DMA on NVIDIA H20), forcing headless rendering and graphics workloads onto CPU Lavapipe (`llvmpipe`, 0.1–10 FPS on complex 3D scenes). Yet an H20 still exposes **78 Hopper SMs**, **96 GB HBM3 (4.0 TB/s)**, **128 GiB Full-ReBAR BAR1**, **60 MB L2**, **8 independent pure-compute hardware queues with sparse binding (`qf[2]`)**, **64-bit buffer atomics (`VK_KHR_shader_atomic_int64`)**, **1-cycle quad subgroup shuffles**, and **working hardware TMUs (`textureGrad`)**.
 
-**SmRast-VK v1.4.0** unleashes Hopper hardware with **Nanite Deferred Multi-Material Concurrent Shading (up to 64 heterogeneous FS pipelines in 1 pass across Opaque, Alpha-Tested `discard;`, and Strict-Order `BlendPeel`)**, **Single-Pass Register Top-K Visibility Peeling**, **100% Pure-Compute Inline Reset & Pure-Compute Draw-End Barriers (zero `TRANSFER_BIT` WFI stalls)**, **Full-ReBAR HBM3 Ring Placement**, **Zero-Copy Linear-Aliased `D32_SFLOAT` Shadow Depth & `STORAGE_BIT` RTs**, and **CuRast L1/L2 Read-Before-Atomic Pre-Reject**:
+**SmRast-VK v1.4.0** combines **Correctness-First Dual-Pipeline Dispatch (`smrast_dispatch`) & Dynamic Cross-Vendor Capability Probing (`smrast_caps`)** with Hopper-class pure-compute throughput — **Nanite Deferred Multi-Material Concurrent Shading (up to 64 heterogeneous FS pipelines in 1 pass across Opaque, Alpha-Tested `discard;`, and Strict-Order `BlendPeel`)**, **Single-Pass Register Top-K Visibility Peeling**, **100% Pure-Compute Inline Reset & Pure-Compute Draw-End Barriers (zero `TRANSFER_BIT` WFI stalls)**, **Full-ReBAR HBM3 Ring Placement**, **Zero-Copy Linear-Aliased `D32_SFLOAT` Shadow Depth & `STORAGE_BIT` RTs**, and **CuRast L1/L2 Read-Before-Atomic Pre-Reject**:
+- **Official Khronos `VK-GL-CTS` (`vulkan-cts-1.3.9.2`, uncertified developer baseline on H20)**: **`15,905 / 16,197` (`98.20%` excl. `245` NotSupported, `0` Crashes, `0` Xids)** across **36 core modules (`16,442` total cases)** with **28/36 modules at `100.0%`** (including all **`12,288/12,288`** Stencil `S8`/`D24S8`/`D32FS8`, **`1,780/1,780`** Depth `D16`/`D24S8`/`D32F`/`D32FS8`, **`298/298`** Blend + Dual-Source, **`378/378`** Vertex Input, **`358/358`** Indirect Draw, and **`15/15`** Dynamic Rendering), and **`552 / 552` (`100.00%`)** on the 16-module `--quick` smoke suite — see [docs/CTS_DASHBOARD.md](docs/CTS_DASHBOARD.md).
 - **16-Material × 256-Draw 1080p Nanite Multi-FS (`test_v14_features`)**: **`0.87 ms/frame`** (**`1,143.6 FPS`**).
 - **1,000-Draw 1080p Direct & Indirect Mega-Batch (`test_v07_features`)**: **`0.86–0.87 ms/frame`** (**`1,151–1,157 FPS`** / **`1.15 Mdraws/s`**).
 - **512 Cross-Material × 16-Texture × 512 Push-Constant Mega-Batch (`test_v13_features`)**: **`0.42–0.92 ms/frame`** (**`1,087–2,380 FPS`**).
-- **1M-Tri 1080p Cook-Torrance PBR (`smrast_stress_bench`)**: **`0.95–1.33 ms/frame`** (**`754–1,048 FPS`**, up to **`1.04 Gtris/s`**) — **`100×+`** faster than 48-Core CPU Lavapipe.
+- **1M-Tri 1080p Cook-Torrance PBR (`smrast_stress_bench`)**: **`0.96–1.33 ms/frame`** (**`754–1,042 FPS`**, **`1.04 Gtris/s`**) — **`100×+`** faster than 48-Core CPU Lavapipe *(measured on shared H20 pod; background GPU contention can raise wall-clock latency)*.
 - **Ultra-Dense 14,500–16,000-Draw Commercial DX11 Deferred Workload (NVIDIA H20)**:
   - **Pure H20 GPU Frame Time (TSG-free GPU timestamp X-Ray)**: slashed **`3.97×`** from **`121.18+ ms`** (`v1.3.0`) down to **`30.51 ms`** (`~32.8 FPS` pure GPU; **`39.94 ms`** raw single-frame `SUM` including shared-pod contention, with all `14,136` indirect 3D draws completing in **`16.32 ms`**)!
   - **Live Shared-Pod Wall-Clock (under continuous ~35% background SM TSG contention)**: doubled from **`125–151 ms` (`6.6–8.0 FPS`)** in `v1.3.0` to **`64.6 ms` (`15.48 FPS`)** in `v1.4.0` (`64.16 ms` X-Ray WALL, **97–98% SM util**, **1980 MHz** pinned)!
-  - **Batching & Sync Efficiency**: `MegaBatch` count cut **`-75%`** (`415+` → `104–116`), `NonBatch(blend)` cut **`-94%`** (`306` → `17`), `SyncI2A` (`0.31 ms`), `Clear` (`0.14 ms`), `SyncA2I` (`1.02–1.34 ms`), **13/13 regression suites passing with `0` compiler warnings and `0` GPU Xid faults**.
+  - **Batching & Sync Efficiency**: `MegaBatch` count cut **`-75%`** (`415+` → `104–116`), `NonBatch(blend)` cut **`-94%`** (`306` → `17`), `SyncI2A` (`0.31 ms`), `Clear` (`0.14 ms`), `SyncA2I` (`1.02–1.34 ms`), **`16/16` conformance & differential suites passing (`0/16384` diff pixels vs Reference) with `0` compiler warnings and `0` GPU Xid faults**.
 
 | Classic Reference | Technique Integrated in SmRast-VK v1.4 |
 |---|---|
@@ -54,6 +55,11 @@ Datacenter Hopper GPUs (**NVIDIA H20 / H100**) and **AMD MI300X** disable or lac
   - Upgraded `sm_build_null_fs_stencil_spv` to persistent work-stealing (`<= 156` WGs), raised zero-binning cooperative fast-path from `<= 8` to `<= 24` tris (covering 12-tri deferred light boxes and batched `BlendPeel` light volumes), doubled `Mega-VS`/`Mega-Bin` persistent WG cap to `312` (8 warps/SM), and added `if (packed < vis_px[pidx])` L1/L2 pre-reject before 64-bit `atomicMin` in `CuRast`.
   - Auto-resolves `SMRAST_SHADER_DIR` via `dladdr()` relative to `libvulkan_smrast.so` so apps work from any working directory with zero extra env vars.
 
+### 4. Correctness-First Dual-Pipeline Dispatch, Cross-Vendor Capability Probing & Official VK-GL-CTS Verification
+- **SPIR-V IR Fragment Semantic Analysis & Dual-Pipeline Dispatch (`include/smrast_dispatch.h`, `src/smrast_dispatch.cpp`)**: Statically inspects fragment SPIR-V word streams in `O(N)` for SSBO/image writes, atomics, interlocks, `discard;`, and `gl_FragDepth`. In `SMRAST_RASTER_PATH=auto` (default), side-effect and complex-state draws automatically route to the strict draw-order Reference Path (with 2×2 quad helper-invocation side-effect guarding) while provably safe draws execute on the full `v1.4.0` Optimized Path.
+- **Dynamic GPU Capability Probing & Cross-Vendor Profiles (`include/smrast_caps.h`, `src/smrast_caps.cpp`)**: Eliminates hardcoded Hopper assumptions; dynamically selects dedicated or shared compute queues, probes wave size (Wave32/Wave64), 64-bit atomics, BDA, and Descriptor Indexing, and exposes runtime profiles (`SMRAST_PROFILE=auto|h20|h100|rtx|mi300x|rdna|generic`) plus degradation flags (`SMRAST_DISABLE_BINDLESS=1`, `SMRAST_RASTER_PATH=reference`).
+- **Official Khronos `VK-GL-CTS` Fixes (`vulkan-cts-1.3.9.2`)**: Exact compute pack/unpack for `S8_UINT` / `D16_UNORM` / `D24_UNORM` image-buffer copies, stencil-before-depth ordering (`failOp != KEEP`), complete Vulkan vertex input formats (3-component 8/16-bit, `USCALED`/`SSCALED`, packed `A2R10G10B10`/`B10G11R11`, `R64*`, `mat*`/`dmat*`), Dynamic Rendering `RESUMING`/`SUSPENDING` + `LOAD_OP_NONE`/`STORE_OP_NONE` + Secondary CB replay, and BDA sub-16B fixed-struct UBO bounds checking.
+
 ---
 
 ## Vulkan 1.3 Completeness & Feature Truthfulness Matrix
@@ -83,7 +89,7 @@ Every feature bit advertised by `SmRast-VK v1.4.0` is strictly audited against a
 
 ## Architecture (`v1.4.0`)
 
-> Deep-dive architecture, GPU timestamp profiling breakdown, multi-engine DX11/DX12 bug post-mortems, and engineering lessons are documented in **[docs/ARCHITECTURE_AND_NOTES.md](docs/ARCHITECTURE_AND_NOTES.md)**.
+> Layered ICD/Dispatch/Profile overview: **[ARCHITECTURE.md](ARCHITECTURE.md)** · Deep-dive GPU timestamp profiling, shader lowering notes, and engineering post-mortems: **[docs/ARCHITECTURE_AND_NOTES.md](docs/ARCHITECTURE_AND_NOTES.md)** · Official CTS baseline: **[docs/CTS_DASHBOARD.md](docs/CTS_DASHBOARD.md)**.
 
 ```
 Unmodified Vulkan 1.3 App / DX12 Engine (vkd3d-proton 3.1.0) / DX11 Engine (DXVK 3.1.1)
@@ -159,11 +165,22 @@ Measured on a shared H20 pod (with ~35% continuous background SM TSG contention)
 |---|---|---|---|
 | ![DX12 vkd3d-proton H20](screenshots/dx12_vkd3d_h20.png) | ![DX11 Deferred MRT H20](screenshots/dx11_deferred_mrt_h20.png) | ![1M-Tri PBR H20](screenshots/pbr_1m_h20.png) | ![vkcube H20](screenshots/vkcube_h20.png) |
 
-### 3. Feature & Regression Suites (13/13 Passing Strictly on H20 `qf[2]`, `0` Compiler Warnings, `0` Xids)
+### 3. Conformance, Differential & Official Khronos `VK-GL-CTS` Verification (H20 `qf[2]`, `0` Compiler Warnings, `0` Xids)
+
+#### A. Official Khronos `VK-GL-CTS` (`vulkan-cts-1.3.9.2` / `deqp-vk`) Baseline — **[docs/CTS_DASHBOARD.md](docs/CTS_DASHBOARD.md)**
+> **Disclaimer**: Uncertified developer baseline run using official Khronos `VK-GL-CTS` (`deqp-vk`, headless Vulkan target). Passing a subset of CTS cases does **not** constitute official Khronos Vulkan Conformance certification.
+
+- **36-Module Extended Core Graphics & Compute Suite (`16,442` total cases)**: **`15,905` Passed · `292` Failed · `245` NotSupported · `0` Crashes/Timeouts · `98.20%` Pass Rate (excl. NotSupported)** (`0` new GPU Xids).
+  - **28 / 36 Modules at `100.0%` PASS**: Stencil `S8_UINT` / `D24S8` / `D32FS8` Full Matrices (**`12,288 / 12,288`**), Depth `D16` / `D24S8` / `D32F` / `D32FS8` Compare Ops (**`1,780 / 1,780`**), Blend `RGBA8` / `RGBA16F` / Dual-Source `RGBA8` (**`298 / 298`**), Vertex Input Single Attribute (**`378 / 378`**, 50 NotSupported), Indirect Draw (**`358 / 358`**), API Device Features2 (**`142 / 142`**), GLSL Binary Add (**`120 / 120`**), Compute Basic (**`50 / 50`**), Tessellation Primitive Discard (**`44 / 44`**), Rasterization Culling & Fill Rules (**`48 / 48`**), Dynamic Rendering Basic+Resume (**`15 / 15`**), Synchronization & Occlusion Queries (**`12 / 12`**).
+  - **8 Transparently Tracked Partial-Pass Subsystems** (open items in [ROADMAP.md](ROADMAP.md)): `GLSL Derivatives fbo_float` (`129/132`, `97.7%`), `Geometry Basic` (`14/16`, `87.5%`), `RenderPass Load/Store Op None` (`34/43`, `79.1%`), `RenderPass RGBA8 Subpasses` (`45/81`, `55.6%`), `Rasterization Primitives` (`19/39`, `48.7%`), `Clipping User Clip/Cull Dist` (`88/256`, `34.4%`), `Rasterization Provoking Vertex` (`20/63`, `31.7%`), and `Rasterization Flatshading` (`4/15`, `26.7%`).
+- **16-Module Quick Smoke Suite (`--quick`, `553` cases)**: **`552 / 552` (`100.00%` excl. `1` NotSupported, `0` Failed, `0` Crashes)**.
+
+#### B. Self-Hosted Regression & Differential Suite (`scripts/run_conformance_suite.sh`: **`16 / 16` PASS**)
+- **Differential Pixel-Exact Verification (`0 / 16,384` diff pixels, `max_channel_diff == 0`)**: `SMRAST_RASTER_PATH=reference` vs `auto`, `optimized`, and `SMRAST_PROFILE=generic SMRAST_DISABLE_BINDLESS=1` (`bench/test_v14_correctness_and_portability`, incl. fragment SSBO atomic side-effect helper-invocation guarding).
 - **`bench/test_v14_features`**: **`ALL 4/4 SmRast-VK v1.4.0 FEATURE TESTS PASSED!`** — `[1]` Heterogeneous Opaque Nanite Multi-FS (16 distinct FS pipelines × `vert_stride_vec4` 2/4/6 × `cullMode` NONE/BACK, `0/16` bad), `[2]` Alpha-Tested `discard;` Nanite Multi-FS (4-material Layered Color `discard;` + Opaque-First RP Reordering + Depth-Only Atomic `atomicMax` + Zero-Copy Linear-Aliased `D32_SFLOAT` → TMU SRV), `[3]` Strict-Order Multi-FS `BlendPeel` (6 interleaved blended FS pipelines incl. `discard;`), and `[4]` Persistent 12-Tri `null_fs_stencil` Volume + `STORAGE_BIT` Linear-Aliased RT + 16-Mat × 256-Draw 1080p Nanite Multi-FS Throughput (`0.87 ms` / `1,143.6 FPS`).
 - **`bench/test_v13_features`**: **`ALL 4/4 SmRast-VK v1.3.0 FEATURE TESTS PASSED!`** — Per-Triangle 2×2 Quad Derivatives & 5-Layer Peel, Cross-Material Bindless+BDA Mega-Batching, GPU-Driven IndirectCount Persistent Work-Stealing, and Dedicated-Memory Linear-Aliased Transient G-Buffer.
 - **`bench/test_v12_features`**: **`ALL 12 v1.2.0 FEATURE GROUPS PASSED 100%!`** — Feature Truthfulness Audit, Compute GS, 3-Layer Depth-Peeling `discard;`, LogicOp, Depth Bounds, Non-Solid PolygonMode, Provoking Vertex, Clip/Cull Distances, Late-Z `gl_FragDepth`, GPU OcclusionQuery + Conditional Rendering, Secondary CBs / Multi-Subpass / Multiview, and Compute Tessellation (`TCS`+`TES`).
-- **`bench/test_v11_features` .. `bench/test_v04_features` / `bench/test_vk13_game_features` / `bench/smrast_stress_bench`**: **ALL PASS (`rc=0`, `0` Xids)**.
+- **`bench/test_v11_features` .. `bench/test_v04_features` / `bench/test_vk13_game_features` / `bench/smrast_stress_bench`**: **ALL PASS (`rc=0`, `0` Xids; 1080p 1M-Tri PBR `0.96 ms` / `1,042.1 FPS` / `1,037.32 Mtris/s` on H20)**.
 
 ---
 
@@ -171,42 +188,45 @@ Measured on a shared H20 pod (with ~35% continuous background SM TSG contention)
 
 ### Dependencies (Ubuntu 24.04 / Debian)
 ```bash
-apt-get install -y g++ glslang-tools spirv-tools libspirv-cross-c-shared-dev libshaderc-dev libvulkan-dev libxcb1-dev libxcb-shm0-dev libx11-dev libxext-dev
+apt-get install -y g++ glslang-tools spirv-tools libspirv-cross-c-shared-dev libshaderc-dev libvulkan-dev libxcb1-dev libxcb-shm0-dev libx11-dev libxext-dev python3
 ```
 
 ### Build
 ```bash
 bash build.sh
-# or: make -j8
+# or: make -j$(nproc)
 ```
 
-### Run Any Vulkan App, DX11 (DXVK), or DX12 (vkd3d-proton) Workload on Pure Compute Queue
+### Run Any Vulkan App, Conformance Suite, Benchmark, or Official VK-GL-CTS
 ```bash
 export VK_ICD_FILENAMES="$PWD/smrast_icd.json"
 export VK_DRIVER_FILES="$PWD/smrast_icd.json"
 # SMRAST_SHADER_DIR is auto-resolved relative to libvulkan_smrast.so via dladdr()
-# Optional: enable 1-frame uncapped vkCmdWriteTimestamp GPU X-Ray profiler (trigger: touch /tmp/smrast_xray.trigger)
-# export SMRAST_XRAY=1
+# Optional runtime controls:
+#   SMRAST_RASTER_PATH=auto|reference|optimized
+#   SMRAST_PROFILE=auto|h20|h100|rtx|mi300x|rdna|generic
+#   SMRAST_DISABLE_BINDLESS=1 | SMRAST_DEBUG_CAPS=1 | SMRAST_DEBUG_DISPATCH=1
+#   SMRAST_XRAY=1 (1-frame uncapped GPU timestamp profiler via: touch /tmp/smrast_xray.trigger)
 
+# 1. Run full 16/16 regression + differential suite + 1M-tri stress benchmark
+bash scripts/run_conformance_suite.sh
+
+# 2. Run standalone 1080p 1M-tri Cook-Torrance PBR benchmark
+./build/smrast_stress_bench --width 1920 --height 1080 --tris 1000000 --frames 25
+
+# 3. Build & run official Khronos VK-GL-CTS (headless Vulkan target)
+bash scripts/setup_vk_cts.sh /tmp/vk-gl-cts vulkan-cts-1.3.9.2
+bash scripts/run_vk_cts.sh /tmp/vk-gl-cts/build-vk/external/vulkancts/modules/vulkan docs/CTS_DASHBOARD.md vulkan-cts-1.3.9.2
+# (or pass --quick before the deqp-vk directory for the 16-module smoke check)
+
+# 4. Run windowed Vulkan app via AVX2 MIT-SHM WSI
 DISPLAY=:99 vkcube --width 800 --height 600 --c 60
-./build/test_v14_features
-./build/test_v13_features
-./build/test_v12_features
-./build/test_v11_features
-./build/test_v10_features
-./build/test_v09_features
-./build/test_v08_features
-./build/test_v07_features
-./build/test_v06_features
-./build/test_v05_features
-./build/test_v04_features
-./build/smrast_stress_bench 1920 1080 1000000 10
 ```
 
 ---
 
-## Roadmap (`v1.5+`)
+## Roadmap, Contributing & License
 
-1. **Vertex-Reuse Indexed Shading Cache (`VS` Deduplication) & Mesh Shaders**: Shade unique index-buffer vertices once per meshlet/draw (`3×–5×` fewer VS invocations on high-poly instanced meshes) and add `VK_EXT_mesh_shader` compute lowering + `VK_EXT_descriptor_buffer` BDA lowering.
-2. **Async Compute Queue Overlap & Multi-Submit Graph Fusion**: Exploit H20's 8 independent pure-compute hardware queues (`qf[2]`) to overlap independent shadow cascades and post-process compute dispatches.
-3. **Zero-Copy Streaming Output & Cross-Vendor CDNA3 Parity**: Direct HBM3-to-NVENC / DMA-BUF hardware video encoding bridge and Wave64 verification on AMD MI300X (`RADV`/`AMDVLK`).
+- **Roadmap**: See **[ROADMAP.md](ROADMAP.md)** for Phase 2 (closing the 8 tracked partial-pass CTS subsystems, `texture`/`spirv_assembly` CTS expansion, modular shader compiler & disk cache, cross-vendor RTX/H100/MI300X verification) and Phase 3 (indexed VS shading cache, `VK_EXT_mesh_shader`, `VK_EXT_descriptor_buffer`, multi-queue async compute overlap, and zero-copy streaming).
+- **Changelog & Contributing**: See **[CHANGELOG.md](CHANGELOG.md)** and **[CONTRIBUTING.md](CONTRIBUTING.md)**.
+- **License**: Released under the **[MIT License](LICENSE)**.
