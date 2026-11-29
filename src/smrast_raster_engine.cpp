@@ -259,7 +259,8 @@ bool sm_init_raster_engine(SmDevice* dev) {
         dev->fn.CreateDescriptorSetLayout(dev->real_dev, &ci, nullptr, &R.fs_int_dsl);
     }
     // v1.3 Global Bindless Descriptor Indexing Heap (UPDATE_AFTER_BIND + PARTIALLY_BOUND)
-    {
+    // Gated by dynamically probed DeviceCapabilities & BackendProfile.
+    if (dev->pd && dev->pd->profile.enable_bindless) {
         VkDescriptorSetLayoutBinding b[4] = {
             {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SM_BINDLESS_MAX_TEX,  VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,          SM_BINDLESS_MAX_IMG,  VK_SHADER_STAGE_COMPUTE_BIT, nullptr},

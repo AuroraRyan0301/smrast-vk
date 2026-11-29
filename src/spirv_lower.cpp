@@ -4514,6 +4514,22 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
         }
     }
 
+    const SmShaderSemantics fs_sem = sm_analyze_fragment_spirv(in_spv);
+    const bool fs_has_side_effects = fs_sem.has_side_effects();
+    const bool fs_needs_quad_helpers =
+        (body.find("sm_dFdx(") != std::string::npos) ||
+        (body.find("sm_dFdy(") != std::string::npos) ||
+        (body.find("sm_fwidth(") != std::string::npos) ||
+        (body.find("subgroup") != std::string::npos);
+
+    // Vulkan Spec (Helper Invocations): helper lanes must never execute storage/image/atomic side effects.
+    if (fs_has_side_effects && fs_needs_quad_helpers) {
+        body = std::regex_replace(
+            body,
+            std::regex(R"(((?:imageStore|atomicAdd|atomicMin|atomicMax|atomicAnd|atomicOr|atomicXor|atomicExchange|atomicCompSwap)\s*\([^;]*\)\s*;))"),
+            "if (!sm_gl_HelperInvocation) { $1 }");
+    }
+
     const bool early_stencil = (hints.stencil_en && !has_discard && !uses_frag_depth);
     if (early_stencil) {
         // Early depth-bounds & stencil test BEFORE sm_user_fs_main():
@@ -4553,7 +4569,9 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
         ss << "        }\n";
     }
     ss << "        sm_discarded = false;\n";
-    if (early_stencil) {
+    if (fs_has_side_effects && !fs_needs_quad_helpers) {
+        ss << "        if (lane_active) { sm_user_fs_main(); }\n";
+    } else if (early_stencil) {
         ss << "        if (subgroupAny(lane_active)) { sm_user_fs_main(); }\n";
     } else {
         ss << "        sm_user_fs_main();\n";

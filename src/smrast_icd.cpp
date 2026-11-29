@@ -347,37 +347,36 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateInstance(
         spd->real_pd = rpd;
         inst->fn.GetPhysicalDeviceProperties(rpd, &spd->props);
         inst->fn.GetPhysicalDeviceMemoryProperties(rpd, &spd->mem_props);
-        // Disable DEVICE_LOCAL|HOST_VISIBLE (BAR1/HVV) CPU mapping so Wine/DXVK never page-faults on H20 BAR1!
-        for (uint32_t mt = 0; mt < spd->mem_props.memoryTypeCount; ++mt) {
-            VkMemoryPropertyFlags& pf = spd->mem_props.memoryTypes[mt].propertyFlags;
-            if ((pf & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && (pf & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
-                pf = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+
+        // Dynamic GPU capability probing & cross-vendor Backend Profile (removes H20 hardcoding!)
+        spd->caps = sm_probe_device_capabilities(inst, rpd, spd->props);
+        spd->profile = sm_build_backend_profile(spd->caps);
+        spd->backend_compute_qf = spd->caps.compute_qf;
+        spd->backend_compute_qcount = spd->caps.compute_qcount;
+        spd->backend_has_sparse = spd->caps.has_sparse_binding;
+
+        // Disable DEVICE_LOCAL|HOST_VISIBLE (BAR1/HVV) CPU mapping only on Hopper datacenter GPUs where BAR1 page-faults!
+        if (spd->profile.disable_bar1_hvv) {
+            for (uint32_t mt = 0; mt < spd->mem_props.memoryTypeCount; ++mt) {
+                VkMemoryPropertyFlags& pf = spd->mem_props.memoryTypes[mt].propertyFlags;
+                if ((pf & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && (pf & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+                    pf = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+                }
             }
         }
 
-        // Find pure VK_QUEUE_COMPUTE_BIT queue family (avoids broken GH100 hardware graphics queue!)
-        uint32_t nqf = 0;
-        inst->fn.GetPhysicalDeviceQueueFamilyProperties(rpd, &nqf, nullptr);
-        std::vector<VkQueueFamilyProperties> qfs(nqf);
-        inst->fn.GetPhysicalDeviceQueueFamilyProperties(rpd, &nqf, qfs.data());
-        spd->backend_compute_qf = 0;
-        for (uint32_t i = 0; i < nqf; ++i) {
-            if ((qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
-                spd->backend_compute_qf = i;
-                break;
-            }
-        }
-        if (spd->backend_compute_qf < nqf) {
-            spd->backend_compute_qcount = std::max(1u, qfs[spd->backend_compute_qf].queueCount);
-            spd->backend_has_sparse = ((qfs[spd->backend_compute_qf].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) != 0);
-        }
         char new_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
         snprintf(new_name, sizeof(new_name), "%.200s (SmRast-VK Compute Rasterizer)", spd->props.deviceName);
         strncpy(spd->props.deviceName, new_name, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE - 1);
         spd->props.deviceName[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE - 1] = 0;
-        fprintf(stderr, "[SmRast] Initialized on %s (backend pure compute qf=%u queues=%u sparse=%d)\n",
-                spd->props.deviceName, spd->backend_compute_qf,
-                std::min(spd->backend_compute_qcount, 8u), spd->backend_has_sparse ? 1 : 0);
+        fprintf(stderr, "[SmRast] Initialized on %s (backend %s compute qf=%u queues=%u sparse=%d path=%s)\n",
+                spd->props.deviceName,
+                spd->caps.compute_qf_is_dedicated ? "pure" : "shared",
+                spd->backend_compute_qf,
+                std::min(spd->backend_compute_qcount, 8u),
+                spd->backend_has_sparse ? 1 : 0,
+                sm_raster_path_mode_name(sm_get_raster_path_mode()));
+        sm_log_device_capabilities(spd->caps, spd->profile, getenv("SMRAST_DEBUG_CAPS") != nullptr);
         inst->phys_devs.push_back(spd);
     }
 
@@ -1139,7 +1138,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
     sm_sanitize_sparse_features(spd, &f2.features);
 
     std::vector<const char*> bexts;
-    bexts.push_back(VK_KHR_SHADER_ATOMIC_INT64_EXTENSION_NAME);
+    if (spd->caps.supports_extension(VK_KHR_SHADER_ATOMIC_INT64_EXTENSION_NAME))
+        bexts.push_back(VK_KHR_SHADER_ATOMIC_INT64_EXTENSION_NAME);
     bool has_r2 = false, has_pd = false;
     if (pCreateInfo) {
         for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
@@ -1156,8 +1156,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
             bexts.push_back(e);
         }
     }
-    if (!has_r2) bexts.push_back(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
-    if (!has_pd) bexts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    if (!has_r2 && spd->caps.has_robustness2) bexts.push_back(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
+    if (!has_pd && spd->caps.has_push_descriptor) bexts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
 
     VkDeviceCreateInfo bdci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f2, 0, 1, &qci, 0, nullptr,
                             (uint32_t)bexts.size(), bexts.data(), nullptr};
@@ -1201,7 +1201,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
     LOAD_D(CmdFillBuffer); LOAD_D(CmdUpdateBuffer); LOAD_D(CmdClearColorImage); LOAD_D(CmdPipelineBarrier);
     LOAD_D(GetBufferDeviceAddress);
     if (!dev->fn.GetBufferDeviceAddress) dev->fn.GetBufferDeviceAddress = (PFN_vkGetBufferDeviceAddress)gdpa(rdev, "vkGetBufferDeviceAddressKHR");
-    dev->has_bda = (dev->fn.GetBufferDeviceAddress != nullptr);
+    dev->has_bda = (dev->fn.GetBufferDeviceAddress != nullptr) && spd->profile.enable_bda;
 #undef LOAD_D
 
     dev->queues.reserve(n_queues);
@@ -1227,6 +1227,20 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
 static VKAPI_ATTR void VKAPI_CALL sm_DestroyDevice(VkDevice device, const VkAllocationCallbacks*) {
     auto* dev = reinterpret_cast<SmDevice*>(device);
     if (!dev) return;
+    if (getenv("SMRAST_DEBUG_DISPATCH") != nullptr) {
+        fprintf(stderr,
+                "[SmRast][DispatchSummary] mode=%s opt=%llu ref=%llu (forced_ref=%llu side_fx=%llu interlock=%llu blend=%llu stencil=%llu frag_depth=%llu other=%llu)\n",
+                sm_raster_path_mode_name(sm_get_raster_path_mode()),
+                (unsigned long long)g_sm_prof.dispatch_optimized.load(),
+                (unsigned long long)g_sm_prof.dispatch_reference.load(),
+                (unsigned long long)g_sm_prof.fb_forced_ref.load(),
+                (unsigned long long)g_sm_prof.fb_side_effects.load(),
+                (unsigned long long)g_sm_prof.fb_interlock.load(),
+                (unsigned long long)g_sm_prof.fb_blend.load(),
+                (unsigned long long)g_sm_prof.fb_stencil.load(),
+                (unsigned long long)g_sm_prof.fb_frag_depth.load(),
+                (unsigned long long)g_sm_prof.fb_other.load());
+    }
     sm_destroy_raster_engine(dev);
     dev->fn.DestroyDevice(dev->real_dev, nullptr);
     for (auto* sq : dev->queues) delete sq;
@@ -1581,7 +1595,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImage(VkDevice d, const VkImageCr
     uint32_t row_stride_px = 0;
     VkDeviceSize row_pitch_bytes = 0;
 
-    if (sm_can_linear_alias(dev, ci)) {
+    if (dev->pd->profile.enable_linear_aliasing && sm_can_linear_alias(dev, ci)) {
             VkImageCreateInfo lci = ici;
             lci.tiling = VK_IMAGE_TILING_LINEAR;
             lci.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
@@ -2630,10 +2644,11 @@ static void sm_ensure_gfx_pipe_compiled(SmDevice* dev, SmPipeline* sp) {
         sp->has_xfb = sm_reflect_xfb_spirv(*xfb_spv, sp->xfb_attrs, sp->xfb_strides);
     }
     if (ok && fs_spv_ptr) {
+        sp->fs_sem = sm_analyze_fragment_spirv(*fs_spv_ptr);
         SmDynUboDesc batched_du{0, 0, 0xFFFFFFFFu};
         SmFsBindlessMeta bl_meta{};
-        bool want_bindless = (dev->rast.has_bindless && dev->has_bda && sp->layout->sm_set_index < 15u &&
-                              getenv("SMRAST_NO_BINDLESS") == nullptr);
+        bool want_bindless = (dev->rast.has_bindless && dev->has_bda && dev->pd->profile.enable_bindless &&
+                              sp->layout->sm_set_index < 15u && !sp->fs_sem.has_side_effects());
         std::vector<uint32_t> fs_comp_spv;
         std::string err;
         if (!sm_lower_fragment_spirv(*fs_spv_ptr, fs_spec, sp->layout->sm_set_index, P.fs_hints, fs_comp_spv, err,
@@ -2644,6 +2659,10 @@ static void sm_ensure_gfx_pipe_compiled(SmDevice* dev, SmPipeline* sp) {
             fprintf(stderr, "[SmRast] FS lowering failed: %s\n", err.c_str());
             ok = false;
         } else {
+            sp->fs_has_discard          = sp->fs_has_discard || sp->fs_sem.has_discard;
+            sp->fs_writes_depth         = sp->fs_writes_depth || sp->fs_sem.writes_depth;
+            sp->fs_sem.has_discard      = sp->fs_has_discard;
+            sp->fs_sem.writes_depth     = sp->fs_writes_depth;
             sp->fs_has_discard_or_depth = sp->fs_has_discard || sp->fs_writes_depth;
             sp->fs_bindless_ok          = bl_meta.bindless_ok;
             sp->fs_used_set_mask        = bl_meta.used_set_mask;
@@ -5350,7 +5369,10 @@ static bool sm_pack_bindless_mat_entry(SmDevice* dev, SmCommandBuffer* scb, cons
     return ok;
 }
 
-static inline uint32_t sm_get_persistent_wgs() {
+static inline uint32_t sm_get_persistent_wgs(const SmDevice* dev = nullptr) {
+    if (dev && dev->pd && dev->pd->profile.persistent_wgs >= 16u) {
+        return dev->pd->profile.persistent_wgs;
+    }
     static const uint32_t kWgs = []() -> uint32_t {
         const char* s = getenv("SMRAST_PERSISTENT_WGS");
         if (s && s[0]) {
@@ -5362,13 +5384,13 @@ static inline uint32_t sm_get_persistent_wgs() {
     return kWgs;
 }
 
-static inline uint32_t sm_get_pers_mask() {
+static inline uint32_t sm_get_pers_mask(const SmDevice* dev = nullptr) {
+    if (sm_get_raster_path_mode() == SmRasterPathMode::REFERENCE) return 0u;
+    if (dev && dev->pd) return dev->pd->profile.default_pers_mask;
     static const uint32_t kMask = []() -> uint32_t {
         if (getenv("SMRAST_NO_PERSISTENT") != nullptr) return 0u;
         const char* s = getenv("SMRAST_PERS_MASK");
         if (s && s[0]) return (uint32_t)strtoul(s, nullptr, 0);
-        // bit0=Mega(IndPrep+VS+Bin), bit1=Fine, bit2=QuadFS(opt-in), bit3=Depth+HiZ, bit4=BlendPeel
-        // Default 0x0B: GPU-driven capped Persistent Mega-VS + Mega-Bin + Fine + DepthOnly + HiZ (0% QuadFS TSG preemption hazard!)
         return 0x0Bu;
     }();
     return kMask;
@@ -5381,8 +5403,8 @@ static void sm_flush_draw_batch(SmCommandBuffer* scb) {
     auto* dev = scb->dev;
     const uint32_t cap_tiles = dev->rast.tiles_x * dev->rast.tiles_y;
     const uint32_t K = (uint32_t)B.draws.size();
-    const uint32_t max_pers_wgs = sm_get_persistent_wgs();
-    const uint32_t pmask = sm_get_pers_mask();
+    const uint32_t max_pers_wgs = sm_get_persistent_wgs(dev);
+    const uint32_t pmask = sm_get_pers_mask(dev);
     const bool pers_mega = (pmask & 0x01u) != 0u;
     const bool pers_fine = (pmask & 0x02u) != 0u;
     const bool pers_fs   = (pmask & 0x04u) != 0u;
@@ -6155,25 +6177,62 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
     bool depth_ordered_op = eff_dtest && dep_img != nullptr &&
                             (eff_dop == VK_COMPARE_OP_LESS || eff_dop == VK_COMPARE_OP_LESS_OR_EQUAL ||
                              eff_dop == VK_COMPARE_OP_GREATER || eff_dop == VK_COMPARE_OP_GREATER_OR_EQUAL);
-    // v1.2: GPU Depth-Peeling enables full Uber-Batching for alpha-tested `discard;` indirect & direct draws!
-    bool can_batch = (topo_code <= 2u && !use_emit && !poly_non_fill && !any_blend && !pipe->logic_op_enable &&
-                      stencil_batch_ok && !needs_stencil_dfail && depth_ordered_op && !do_xfb && !eff_rast_discard &&
-                      !pipe->fs_writes_depth && !occ_active && !scb->cond_render_active &&
-                      (is_indirect || total_tris < 65536u) && dyn_off_fit && !has_push_desc);
 
-    bool fused_quad     = (!is_indirect && !use_emit && !poly_non_fill && !occ_active &&
+    // Correctness-First Dual-Pipeline Dispatch (Reference Path vs Optimized Path)
+    SmDrawDispatchInput disp_in{};
+    disp_in.fs_sem              = pipe->fs_sem;
+    disp_in.has_fs              = (pipe->fs_comp_pipe != nullptr);
+    disp_in.any_blend           = any_blend;
+    disp_in.logic_op_enable     = pipe->logic_op_enable;
+    disp_in.stencil_batch_ok    = stencil_batch_ok;
+    disp_in.needs_stencil_dfail = needs_stencil_dfail;
+    disp_in.depth_ordered_op    = depth_ordered_op;
+    disp_in.use_late_z          = use_late_z;
+    disp_in.use_emit            = use_emit;
+    disp_in.poly_non_fill       = poly_non_fill;
+    disp_in.do_xfb              = do_xfb;
+    disp_in.rast_discard        = eff_rast_discard;
+    disp_in.occ_active          = occ_active;
+    disp_in.cond_render_active  = scb->cond_render_active;
+    disp_in.is_indirect         = is_indirect;
+    disp_in.has_push_desc       = has_push_desc;
+    disp_in.dyn_off_fit         = dyn_off_fit;
+    disp_in.topo_code           = topo_code;
+    disp_in.total_tris          = total_tris;
+
+    const SmDispatchDecision disp = sm_evaluate_draw_dispatch(disp_in, sm_get_raster_path_mode());
+    if (disp.use_reference_path) {
+        g_sm_prof.dispatch_reference.fetch_add(1, std::memory_order_relaxed);
+        switch (disp.reason) {
+            case SmDispatchFallbackReason::FORCED_REFERENCE:      g_sm_prof.fb_forced_ref.fetch_add(1, std::memory_order_relaxed); break;
+            case SmDispatchFallbackReason::FRAGMENT_SIDE_EFFECTS: g_sm_prof.fb_side_effects.fetch_add(1, std::memory_order_relaxed); break;
+            case SmDispatchFallbackReason::FRAGMENT_INTERLOCK:    g_sm_prof.fb_interlock.fetch_add(1, std::memory_order_relaxed); break;
+            case SmDispatchFallbackReason::ALPHA_BLENDING:        g_sm_prof.fb_blend.fetch_add(1, std::memory_order_relaxed); break;
+            case SmDispatchFallbackReason::COMPLEX_STENCIL:       g_sm_prof.fb_stencil.fetch_add(1, std::memory_order_relaxed); break;
+            case SmDispatchFallbackReason::FRAG_DEPTH_WRITE:      g_sm_prof.fb_frag_depth.fetch_add(1, std::memory_order_relaxed); break;
+            default:                                              g_sm_prof.fb_other.fetch_add(1, std::memory_order_relaxed); break;
+        }
+    } else {
+        g_sm_prof.dispatch_optimized.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    if (!disp.allow_hiz_cull) can_use_hiz = false;
+    bool can_batch      = disp.allow_mega_batch;
+    bool fused_quad     = disp.allow_fused_quad &&
+                          (!is_indirect && !use_emit && !poly_non_fill && !occ_active &&
                            topo_code <= 2u && total_tris <= 2u &&
                            pipe->fs_comp_pipe != nullptr && !pipe->is_null_fs_stencil &&
                            (!eff_dtest || dep_img == nullptr) && (!eff_dwrite || dep_img == nullptr));
     bool fused_quad_inline = (fused_quad && topo_code <= 1u && !eff_prim_restart && !eff_dbias_en &&
                               !pipe->vs_writes_clip_dist && !pipe->vs_writes_cull_dist);
     bool direct_2d      = (!is_indirect && !use_gs && total_tris >= 65536u);
-    // Exact back-to-front GPU blending peeling for multi-tri alpha-blended draws (6 layers for 2D !eff_dtest,
-    // 2 layers for depth-tested UI/subtitles/decals -> 100% crisp overlapping font-atlas glyphs even when depthTest=true!).
-    bool blend_peel     = (any_blend && !fused_quad && !direct_2d && !use_emit &&
+    // Exact back-to-front GPU blending peeling for multi-tri alpha-blended draws (disabled when FS has side effects!).
+    bool blend_peel     = disp.allow_blend_peel &&
+                          (any_blend && !fused_quad && !direct_2d && !use_emit &&
                            !poly_non_fill && !use_late_z && !occ_active && pipe->fs_comp_pipe != nullptr &&
                            !pipe->is_null_fs_stencil && (is_indirect || total_tris > 2u));
-    bool small_tri_coop = (!is_indirect && !use_emit && !poly_non_fill && !fused_quad && !blend_peel && topo_code <= 2u && total_tris <= 8u);
+    bool small_tri_coop = disp.allow_small_tri_coop &&
+                          (!is_indirect && !use_emit && !poly_non_fill && !fused_quad && !blend_peel && topo_code <= 2u && total_tris <= 8u);
     if (!can_batch) {
         if (g_sm_diag_en) {
             if (scb->batch.active) g_sm_prof.brk_ext.fetch_add(1, std::memory_order_relaxed);
@@ -6398,7 +6457,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
         }
         memcpy((uint8_t*)dev->rast.fs_ubo_ptr + dst_slot * sizeof(SmFsParamsUBO), &fu, sizeof(SmFsParamsUBO));
     };
-    const uint32_t pmask = sm_get_pers_mask();
+    const uint32_t pmask = disp.allow_persistent_ws ? sm_get_pers_mask(dev) : 0u;
     const bool pers_mega  = (pmask & 0x01u) != 0u;
     const bool pers_fs    = (pmask & 0x04u) != 0u;
     const bool pers_bpeel = (pmask & 0x10u) != 0u;
@@ -6985,7 +7044,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
         //        2-layer peeling for 3D depth-tested decals/particles (cuts 2,400+ empty barriers/frame!).
         const uint32_t max_bpeels = (!eff_dtest || dep_img == nullptr) ? 6u : 2u;
         const uint32_t num_tiles = tx * ty;
-        const uint32_t tile_wgs  = std::min<uint32_t>(sm_get_persistent_wgs(), std::max<uint32_t>(1u, num_tiles));
+        const uint32_t tile_wgs  = std::min<uint32_t>(sm_get_persistent_wgs(dev), std::max<uint32_t>(1u, num_tiles));
         const VkDeviceSize disp_offs[6] = {
             32u, (SM_DC_PEEL_HDR_BASE + 0u) * 4u, (SM_DC_PEEL_HDR_BASE + 4u) * 4u,
             (SM_DC_PEEL_HDR_BASE + 8u) * 4u, (SM_DC_PEEL_HDR_BASE + 12u) * 4u, (SM_DC_PEEL_HDR_BASE + 16u) * 4u

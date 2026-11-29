@@ -20,6 +20,9 @@
 #include <unordered_map>
 #include <vector>
 
+#include "smrast_caps.h"
+#include "smrast_dispatch.h"
+
 #ifndef ICD_LOADER_MAGIC
 #define ICD_LOADER_MAGIC 0x01CDC0DE
 #endif
@@ -296,6 +299,8 @@ struct SmPhysicalDevice {
     uint32_t backend_compute_qf = 2;
     uint32_t backend_compute_qcount = 1;
     bool backend_has_sparse = false;
+    SmDeviceCapabilities caps{};
+    SmBackendProfile profile{};
     VkPhysicalDeviceProperties props{};
     VkPhysicalDeviceMemoryProperties mem_props{};
 };
@@ -645,6 +650,7 @@ struct SmPipeline {
     bool fs_has_discard = false;
     bool fs_writes_depth = false;
     bool fs_has_discard_or_depth = false;
+    SmShaderSemantics fs_sem{};
     bool is_null_fs_stencil = false;
     float line_width = 1.0f;
     VkCullModeFlags cull_mode = VK_CULL_MODE_NONE;
@@ -1406,6 +1412,10 @@ struct SmProfCounters {
     std::atomic<uint64_t> brk_ind{0}, brk_fspipe{0}, brk_rtds{0}, brk_nonbl_set{0}, brk_push{0}, brk_state{0}, brk_cap{0}, brk_ext{0};
     std::atomic<uint64_t> nb_blend{0}, nb_dtest{0}, nb_pushdesc{0}, nb_other{0};
     std::atomic<uint64_t> vs_runs_total{0}, bl_full_set_draws{0};
+    // Dual-Pipeline Correctness-First Dispatch Counters
+    std::atomic<uint64_t> dispatch_optimized{0}, dispatch_reference{0};
+    std::atomic<uint64_t> fb_forced_ref{0}, fb_side_effects{0}, fb_interlock{0};
+    std::atomic<uint64_t> fb_blend{0}, fb_stencil{0}, fb_frag_depth{0}, fb_other{0};
 };
 extern bool g_sm_prof_en;
 extern bool g_sm_diag_en;
