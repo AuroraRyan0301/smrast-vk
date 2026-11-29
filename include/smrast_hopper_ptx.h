@@ -27,6 +27,8 @@ struct SmHopperStats {
     std::atomic<uint64_t> fused_indprep_idxscan{0};
     std::atomic<uint64_t> painter_subtile_fine{0};
     std::atomic<uint64_t> dpx_fine_sp{0};
+    std::atomic<uint64_t> small_stencil_only{0};
+    std::atomic<uint64_t> dpx_fine_stencil{0};
 };
 
 struct SmHopperBackend {
@@ -75,6 +77,10 @@ struct SmHopperBackend {
     VkCuFunctionNVX fn_painter_sub   = VK_NULL_HANDLE;      // v1.7 4-Way 8x8 Sub-Tile Reverse Painter-Only Fine (64 CTAs on 64x64!)
     VkCuModuleNVX   mod_dpx_fine_sp  = VK_NULL_HANDLE;
     VkCuFunctionNVX fn_dpx_fine_sp   = VK_NULL_HANDLE;      // v1.7 Dedicated sm_90a Single-Pass Top-K Discard Fine (BATCH=128, 8x4 s_sub, Nanite PL)
+    VkCuModuleNVX   mod_small_stn    = VK_NULL_HANDLE;
+    VkCuFunctionNVX fn_small_stn     = VK_NULL_HANDLE;      // v1.7 Zero-Bin Single-Launch Small-Tri Stencil-Only Rasterizer
+    VkCuModuleNVX   mod_fine_stn     = VK_NULL_HANDLE;
+    VkCuFunctionNVX fn_fine_stn      = VK_NULL_HANDLE;      // v1.7 Dedicated sm_90a Mode-6 Stencil-Only Fine (BATCH=128, 8x4 s_sub)
 
     // Dedicated GPU-resident sync buffer for sense-reversing Grid Barrier & work-stealing cursors (4 KB, BDA)
     // Layout (uint32_t): [0]=arrive_cnt, [1]=gen, [2]=bin_cursor, [3]=fine_cursor, [4..15]=scratch
@@ -279,6 +285,48 @@ bool sm_hopper_try_fine_sp(SmCommandBuffer* scb,
                            float min_db, float max_db,
                            uint32_t meta_idx,
                            uint32_t launch_wgs);
+
+// v1.7 Native Hopper sm_90a Stencil-Only Accelerators (src/smrast_hopper_stencil.cpp)
+bool sm_hopper_init_stencil(SmDevice* dev);
+void sm_hopper_destroy_stencil(SmDevice* dev);
+bool sm_hopper_try_small_stencil_only(SmCommandBuffer* scb,
+                                      uint64_t clip_verts_bda,
+                                      uint64_t depth_bda,
+                                      uint64_t stencil_bda,
+                                      uint32_t tri_count,
+                                      uint32_t vert_stride_vec4,
+                                      uint32_t W, uint32_t H_px,
+                                      uint32_t tx, uint32_t ty,
+                                      uint32_t flags,
+                                      uint32_t flags2,
+                                      float vp_x, float vp_y, float vp_w, float vp_h,
+                                      float vp_min_d, float vp_max_d,
+                                      int32_t sc_x0, int32_t sc_y0, int32_t sc_x1, int32_t sc_y1,
+                                      float min_db, float max_db,
+                                      uint32_t stn_front_cfg,
+                                      uint32_t stn_back_cfg,
+                                      uint32_t stn_refs,
+                                      uint32_t stn_flags);
+bool sm_hopper_try_fine_stencil(SmCommandBuffer* scb,
+                                uint64_t tris_bda,
+                                uint64_t tile_counts_bda,
+                                uint64_t tile_bins_bda,
+                                uint64_t depth_bda,
+                                uint64_t active_tiles_bda,
+                                uint64_t disp_cmds_bda,
+                                uint64_t stencil_bda,
+                                uint32_t W, uint32_t H_px,
+                                uint32_t tx, uint32_t ty,
+                                uint32_t max_tris_per_tile,
+                                uint32_t flags,
+                                uint32_t flags2,
+                                float min_db, float max_db,
+                                uint32_t meta_idx,
+                                uint32_t stn_front_cfg,
+                                uint32_t stn_back_cfg,
+                                uint32_t stn_refs,
+                                uint32_t stn_flags,
+                                uint32_t launch_wgs);
 
 // Real VK_KHR_external_memory_fd + VK_KHR_external_semaphore_fd 4-SM Cluster + TMA + Cross-SM DSMEM Engine
 bool sm_hopper_cluster_init(SmDevice* dev);

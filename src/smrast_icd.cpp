@@ -9619,6 +9619,26 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
         }
     }
 
+    // v1.7 Hopper Zero-Bin Single-Launch Small-Tri Stencil-Only Fast-Path (<= 12 tris: skips Bin + Bin->Fine barrier!)
+    if (stencil_only_fine && small_tri_coop && !is_indirect && !use_emit && instance_count == 1u &&
+        total_tris > 0u && total_tris <= 12u && topo_code <= 2u && !(topo_code == 2u && eff_prim_restart) &&
+        !pipe->vs_writes_clip_dist && !pipe->vs_writes_cull_dist && !eff_dbias_en && !use_gs_vbuf &&
+        dep_img != nullptr && dep_img->stencil_bda != 0ULL) {
+        uint32_t stn_rflags = rflags | ((eff_dtest && dep_img != nullptr) ? 8u : 0u);
+        uint64_t s_dep_bda = dep_img ? dep_img->attach_bda : dev->rast.dummy_buf_bda;
+        if (sm_hopper_try_small_stencil_only(
+                scb, dev->rast.clip_vert_bda, s_dep_bda, dep_img->stencil_bda,
+                total_tris, pipe->vert_stride_vec4, W, H, tx, ty,
+                stn_rflags, rflags2,
+                vp.x, vp.y, vp.width, vp.height, vp.minDepth, vp.maxDepth,
+                sc_x0, sc_y0, sc_x1, sc_y1, eff_min_db, eff_max_db,
+                stn_fc_packed, stn_bc_packed, stn_rf_packed, stn_ow_last ? 4u : 0u)) {
+            emit_draw_end_barrier(scb);
+            scb->comp_state_dirty = true;
+            return;
+        }
+    }
+
     // --- PASS 2: CUDARaster Binning + Fused Quad + Coop Small-Tri + Hi-Z + CuRast + Clip/Cull + Wireframe/Points ---
     if (!fused_quad_inline && !vs_quad_fused && !hopper_uber_done) {
         bool bin_is_ind = is_indirect || use_emit;
@@ -9659,12 +9679,22 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
         SmFinePC fpc = { W, H, tx, SM_MAX_TRIS_PER_TILE, stn_rflags, ty,
                          6u, 0u, eff_min_db, eff_max_db, fine_rflags2 | s_fine_ws, cap_tiles,
                          stn_fc_packed, stn_bc_packed, stn_rf_packed, stn_ow_last ? 4u : 0u };
-        dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pipe);
-        dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pl, 0, 1, &cur_fine_ds, 0, nullptr);
-        dev->fn.CmdPushConstants(scb->real_cb, dev->rast.fine_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
-        if (direct_2d) dev->fn.CmdDispatch(scb->real_cb, tx, ty, 1);
-        else           dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf,
-                                                   small_pers_fine ? ((VkDeviceSize)SM_DC_PERS_TILE_IND * 4u) : 32u);
+        uint64_t s_dep_bda = dep_img ? dep_img->attach_bda : dev->rast.dummy_buf_bda;
+        uint64_t s_stn_bda = dep_img ? dep_img->stencil_bda : 0ULL;
+        uint32_t s_tile_wgs = std::min<uint32_t>(sm_get_persistent_wgs(dev), std::max<uint32_t>(1u, tx * ty));
+        if (!sm_hopper_try_fine_stencil(
+                scb, dev->rast.tri_setup_bda, dev->rast.tile_count_bda, dev->rast.tile_bins_bda,
+                s_dep_bda, dev->rast.active_tiles_bda, dev->rast.ind_disp_bda, s_stn_bda,
+                W, H, tx, ty, SM_MAX_TRIS_PER_TILE,
+                fpc.flags, fpc.flags2, eff_min_db, eff_max_db, cap_tiles,
+                fpc.stn_front_cfg, fpc.stn_back_cfg, fpc.stn_refs, fpc.stn_flags, s_tile_wgs)) {
+            dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pipe);
+            dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pl, 0, 1, &cur_fine_ds, 0, nullptr);
+            dev->fn.CmdPushConstants(scb->real_cb, dev->rast.fine_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
+            if (direct_2d) dev->fn.CmdDispatch(scb->real_cb, tx, ty, 1);
+            else           dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf,
+                                                       small_pers_fine ? ((VkDeviceSize)SM_DC_PERS_TILE_IND * 4u) : 32u);
+        }
         emit_draw_end_barrier(scb);
         scb->comp_state_dirty = true;
         return;
