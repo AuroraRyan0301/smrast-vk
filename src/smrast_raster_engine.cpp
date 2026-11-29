@@ -438,6 +438,10 @@ bool sm_init_raster_engine(SmDevice* dev) {
     }
     // 256 KB indirect dispatch + batched indirect metadata + persistent work-stealing cursors & peel headers!
     if (!create_buf(dev, 262144, ssbo_u | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, R.ind_disp_buf, R.ind_disp_mem, nullptr, 0, &R.ind_disp_bda)) return false;
+    // 2 MB (65,536 x 32B) pure DEVICE_LOCAL L2-resident lock-free static index-scan cache!
+    if (dev->has_bda) {
+        create_buf(dev, 65536ULL * 32ULL, ssbo_u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, R.idx_cache_buf, R.idx_cache_mem, nullptr, 0, &R.idx_cache_bda);
+    }
 
     // v1.4 H20 Full-ReBAR HBM3 Residency: prefer DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT (128 GiB BAR1 -> 4 TB/s HBM3 + 60 MB L2!)
     // Eliminates ~370 MB/s PCIe system-RAM stalls on GPU metadata reads (vs_ubo, fs_ubo, mega_meta, bindless_mat, push)!
@@ -688,6 +692,7 @@ bool sm_ensure_vis_size(SmDevice* dev, uint32_t w, uint32_t h) {
                     dev->fn.CmdFillBuffer(tmp_cb, new_tc, 0, VK_WHOLE_SIZE, 0u);
                     if (!R.idx_scan_inited && R.ind_disp_buf) {
                         dev->fn.CmdFillBuffer(tmp_cb, R.ind_disp_buf, 0, VK_WHOLE_SIZE, 0u);
+                        if (R.idx_cache_buf) dev->fn.CmdFillBuffer(tmp_cb, R.idx_cache_buf, 0, VK_WHOLE_SIZE, 0u);
                         VkMemoryBarrier tmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
                             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
                         dev->fn.CmdPipelineBarrier(tmp_cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -790,6 +795,9 @@ void sm_destroy_raster_engine(SmDevice* dev) {
     if (R.idx_scan_dsl)   { dev->fn.DestroyDescriptorSetLayout(dev->real_dev, R.idx_scan_dsl, nullptr); R.idx_scan_dsl = VK_NULL_HANDLE; }
     if (R.mega_idx_buf)   { dev->fn.DestroyBuffer(dev->real_dev, R.mega_idx_buf, nullptr); R.mega_idx_buf = VK_NULL_HANDLE; }
     if (R.mega_idx_mem)   { dev->fn.FreeMemory(dev->real_dev, R.mega_idx_mem, nullptr); R.mega_idx_mem = VK_NULL_HANDLE; }
+    if (R.idx_cache_buf)  { dev->fn.DestroyBuffer(dev->real_dev, R.idx_cache_buf, nullptr); R.idx_cache_buf = VK_NULL_HANDLE; }
+    if (R.idx_cache_mem)  { dev->fn.FreeMemory(dev->real_dev, R.idx_cache_mem, nullptr); R.idx_cache_mem = VK_NULL_HANDLE; }
+    R.idx_cache_bda = 0;
     if (R.mega_ind_bda_buf) { dev->fn.DestroyBuffer(dev->real_dev, R.mega_ind_bda_buf, nullptr); R.mega_ind_bda_buf = VK_NULL_HANDLE; }
     if (R.mega_ind_bda_mem) { dev->fn.FreeMemory(dev->real_dev, R.mega_ind_bda_mem, nullptr); R.mega_ind_bda_mem = VK_NULL_HANDLE; }
     if (R.dummy_tex_view) { dev->fn.DestroyImageView(dev->real_dev, R.dummy_tex_view, nullptr); R.dummy_tex_view = VK_NULL_HANDLE; }

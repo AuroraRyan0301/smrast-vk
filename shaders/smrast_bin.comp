@@ -305,10 +305,10 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
         area = -area;
     }
 
-    int minx = max(g_sc_x0, int(floor(clamp(min(s0.x, min(s1.x, s2.x)), -1e6, 1e6))));
-    int miny = max(g_sc_y0, int(floor(clamp(min(s0.y, min(s1.y, s2.y)), -1e6, 1e6))));
-    int maxx = min(g_sc_x1 - 1, int(ceil(clamp(max(s0.x, max(s1.x, s2.x)), -1e6, 1e6))));
-    int maxy = min(g_sc_y1 - 1, int(ceil(clamp(max(s0.y, max(s1.y, s2.y)), -1e6, 1e6))));
+    int minx = max(0, max(g_sc_x0, int(ceil(clamp(min(s0.x, min(s1.x, s2.x)), -16384.0, 32768.0) - 0.5))));
+    int miny = max(0, max(g_sc_y0, int(ceil(clamp(min(s0.y, min(s1.y, s2.y)), -16384.0, 32768.0) - 0.5))));
+    int maxx = min(g_sc_x1 - 1, int(floor(clamp(max(s0.x, max(s1.x, s2.x)), -16384.0, 32768.0) - 0.5)));
+    int maxy = min(g_sc_y1 - 1, int(floor(clamp(max(s0.y, max(s1.y, s2.y)), -16384.0, 32768.0) - 0.5)));
     if (minx > maxx || miny > maxy) return;
 
     float inv_area = 1.0 / area;
@@ -513,7 +513,7 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
             }
         }
         if (wrote_any) {
-            tris[tid] = ts; // Defer 80-byte HBM3 store until at least 1 pixel wins vis_px (skips 60-80% culled/subpixel tris!)
+            if ((pc.flags2 & 67108864u) == 0u) tris[tid] = ts; // Skip dead 80B HBM3 store on fused depth-only!
             if (!direct_2d) {
                 for (uint ty = ty0; ty <= ty1; ++ty) {
                     for (uint tx = tx0; tx <= tx1; ++tx) {

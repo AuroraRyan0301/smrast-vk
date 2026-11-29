@@ -1562,17 +1562,40 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit(
 // =============================================================================
 // Memory, Buffer, Image, ImageView, Sampler (Native H20 HBM3 + TMUs!)
 // =============================================================================
+static inline uint32_t sm_next_idx_cache_epoch(SmDevice* dev) {
+    uint32_t g = dev->idx_cache_epoch.fetch_add(1, std::memory_order_relaxed);
+    if (g == 0u) g = dev->idx_cache_epoch.fetch_add(1, std::memory_order_relaxed);
+    return g;
+}
+static inline void sm_bump_idx_cache_gen(SmDevice* dev, SmBuffer* sb) {
+    if (sb && sb->idx_cache_eligible) sb->idx_cache_gen = sm_next_idx_cache_epoch(dev);
+}
+static inline void sm_record_mem_props(SmDevice* dev, const VkMemoryAllocateInfo* a, VkDeviceMemory m) {
+    if (!dev || !dev->pd || !a || m == VK_NULL_HANDLE) return;
+    if (a->memoryTypeIndex < dev->pd->mem_props.memoryTypeCount) {
+        VkMemoryPropertyFlags pf = dev->pd->mem_props.memoryTypes[a->memoryTypeIndex].propertyFlags;
+        std::lock_guard<std::mutex> lk(dev->mtx);
+        dev->mem_props_map[m] = pf;
+    }
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL sm_AllocateMemory(VkDevice d, const VkMemoryAllocateInfo* a, const VkAllocationCallbacks* c, VkDeviceMemory* m) {
     auto* dev = reinterpret_cast<SmDevice*>(d);
     if (!a) return dev->fn.AllocateMemory(dev->real_dev, a, c, m);
     if (!a->pNext) {
-        if (!dev->has_bda) return dev->fn.AllocateMemory(dev->real_dev, a, c, m);
+        if (!dev->has_bda) {
+            VkResult r = dev->fn.AllocateMemory(dev->real_dev, a, c, m);
+            if (r == VK_SUCCESS && m) sm_record_mem_props(dev, a, *m);
+            return r;
+        }
         VkMemoryAllocateFlagsInfo afi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
         VkMemoryAllocateInfo mai = *a;
         mai.pNext = &afi;
         if (mai.allocationSize > 0 && (mai.allocationSize & 0xFFFFULL) != 0)
             mai.allocationSize = (mai.allocationSize + 0xFFFFULL) & ~0xFFFFULL;
-        return dev->fn.AllocateMemory(dev->real_dev, &mai, c, m);
+        VkResult r = dev->fn.AllocateMemory(dev->real_dev, &mai, c, m);
+        if (r == VK_SUCCESS && m) sm_record_mem_props(dev, a, *m);
+        return r;
     }
     // Unwrap VkMemoryDedicatedAllocateInfo (SmImage*/SmBuffer* -> real Vulkan handle, and omit for linear_aliased
     // images whose VkDeviceMemory is private/dedicated!) and ensure BDA flag is set on non-import allocations.
@@ -1646,10 +1669,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_AllocateMemory(VkDevice d, const VkMemo
     if (use_oca)  link_m(&oca);
     if (use_exp)  link_m(&exp);
     if (use_imp)  link_m(&imp);
-    return dev->fn.AllocateMemory(dev->real_dev, &mai, c, m);
+    VkResult r = dev->fn.AllocateMemory(dev->real_dev, &mai, c, m);
+    if (r == VK_SUCCESS && m) sm_record_mem_props(dev, a, *m);
+    return r;
 }
 static VKAPI_ATTR void VKAPI_CALL sm_FreeMemory(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks* c) {
-    reinterpret_cast<SmDevice*>(d)->fn.FreeMemory(reinterpret_cast<SmDevice*>(d)->real_dev, m, c);
+    auto* dev = reinterpret_cast<SmDevice*>(d);
+    if (m != VK_NULL_HANDLE) {
+        std::lock_guard<std::mutex> lk(dev->mtx);
+        dev->mem_props_map.erase(m);
+    }
+    dev->fn.FreeMemory(dev->real_dev, m, c);
 }
 static VKAPI_ATTR VkResult VKAPI_CALL sm_MapMemory(VkDevice d, VkDeviceMemory m, VkDeviceSize o, VkDeviceSize s, VkMemoryMapFlags f, void** p) {
     return reinterpret_cast<SmDevice*>(d)->fn.MapMemory(reinterpret_cast<SmDevice*>(d)->real_dev, m, o, s, f, p);
@@ -1674,6 +1704,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateBuffer(VkDevice d, const VkBuffer
             else bci.pNext = nullptr;
         }
     }
+    VkBufferUsageFlags app_usage = bci.usage;
     // Every vertex/index/uniform buffer must also be readable as a STORAGE_BUFFER (+ BDA for Bindless UBO Mega-Batching!)
     bci.usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (dev->has_bda) bci.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
@@ -1689,7 +1720,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateBuffer(VkDevice d, const VkBuffer
     VkBuffer rb = VK_NULL_HANDLE;
     VkResult r = dev->fn.CreateBuffer(dev->real_dev, &bci, nullptr, &rb);
     if (r != VK_SUCCESS) return r;
-    auto* sb = new SmBuffer{rb, ci->size, bci.usage, 0};
+    auto* sb = new SmBuffer{rb, ci->size, bci.usage, 0, app_usage, 0, false};
     *out = to_h<VkBuffer>(sb);
     return VK_SUCCESS;
 }
@@ -1744,9 +1775,27 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_BindBufferMemory(VkDevice d, VkBuffer b
     auto* dev = reinterpret_cast<SmDevice*>(d);
     auto* sb = from_h<SmBuffer>(b);
     VkResult r = dev->fn.BindBufferMemory(dev->real_dev, sb->real_buf, m, o);
-    if (r == VK_SUCCESS && dev->has_bda && (sb->usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)) {
-        VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, sb->real_buf};
-        sb->bda_addr = dev->fn.GetBufferDeviceAddress(dev->real_dev, &ai);
+    if (r == VK_SUCCESS) {
+        if (dev->has_bda && (sb->usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)) {
+            VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, sb->real_buf};
+            sb->bda_addr = dev->fn.GetBufferDeviceAddress(dev->real_dev, &ai);
+        }
+        sb->idx_cache_eligible = false;
+        sb->idx_cache_gen = 0;
+        if ((sb->app_usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT) != 0 &&
+            (sb->app_usage & (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)) == 0 &&
+            m != VK_NULL_HANDLE) {
+            VkMemoryPropertyFlags pf = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+            {
+                std::lock_guard<std::mutex> lk(dev->mtx);
+                auto it = dev->mem_props_map.find(m);
+                if (it != dev->mem_props_map.end()) pf = it->second;
+            }
+            if ((pf & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0) {
+                sb->idx_cache_eligible = true;
+                sb->idx_cache_gen = sm_next_idx_cache_epoch(dev);
+            }
+        }
     }
     return r;
 }
@@ -3626,6 +3675,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_FreeCommandBuffers(VkDevice d, VkCommandPoo
 static VKAPI_ATTR VkResult VKAPI_CALL sm_BeginCommandBuffer(VkCommandBuffer cb, const VkCommandBufferBeginInfo* bi) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
     sm_release_cb_cluster_extras(scb);
+    scb->one_time_submit = (bi != nullptr && (bi->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) != 0);
     scb->sec_cmds.clear();
     scb->in_render_pass = false;
     scb->in_dyn_rendering = false;
@@ -6523,7 +6573,7 @@ static void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
                 im.first_index  = d.idx_first;
                 im.flags        = ((uint32_t)d.idx_type_code & 3u) | (d.idx_prim_restart ? 4u : 0u) | (d_elig ? 8u : 0u);
                 im.min_idx      = 0u;
-                im.span         = 0u;
+                im.span         = d.idx_cache_gen;
                 im.max_elem     = d.idx_max_elem;
                 memcpy(dev->rast.mega_idx_ptr + (meta_base + i), &im, sizeof(SmMegaIdxMeta));
             }
@@ -6872,10 +6922,12 @@ static void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
             }
         }
         uint32_t b_fl  = uni_state ? d0.bin_rflags : B.fine_rflags;
+        bool skip_curast_ts = (can_fuse_dep && !B.eff_stest && !B.is_blend_peel && !B.fs_has_discard && !batch_early_stn);
         uint32_t b_fl2 = (uni_state ? (d0.bin_rflags2 | 65536u) : 0u) | 32768u |
                          ((B.fs_has_discard || B.is_blend_peel || batch_early_stn) ? 4u : 0u) |
                          (use_mega_idx_reuse ? 4194304u : 0u) |
-                         (direct_depth_only ? 16777216u : 0u);
+                         (direct_depth_only ? 16777216u : 0u) |
+                         (skip_curast_ts ? 67108864u : 0u);
 
         // Path A (Opt-in SMRAST_HOPPER_CLUSTER=1): Real VK_KHR_external_memory_fd + VK_KHR_external_semaphore_fd
         //   4-SM Thread Block Cluster + TMA + Cross-SM DSMEM Super-Tile Rasterizer (ZERO tile_bins HBM3 traffic!)
@@ -7446,7 +7498,7 @@ static void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmD
             im.first_index  = d.idx_first;
             im.flags        = ((uint32_t)d.idx_type_code & 3u) | (d.idx_prim_restart ? 4u : 0u) | (d_elig ? 8u : 0u);
             im.min_idx      = 0u;
-            im.span         = 0u;
+            im.span         = d.idx_cache_gen;
             im.max_elem     = d.idx_max_elem;
             memcpy(dev->rast.mega_idx_ptr + (meta_base + i), &im, sizeof(SmMegaIdxMeta));
         }
@@ -9385,6 +9437,8 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
         bd.idx_first        = indexed ? first_vert_or_idx : 0u;
         bd.idx_max_elem     = (indexed && scb->idx_buf && scb->idx_buf->size > scb->idx_offset)
                               ? (uint32_t)std::min<uint64_t>((scb->idx_buf->size - scb->idx_offset) / idx_esz, 0xFFFFFFFFULL) : 0u;
+        bd.idx_cache_gen    = (indexed && scb->one_time_submit && scb->idx_buf && scb->idx_buf->idx_cache_eligible)
+                              ? scb->idx_buf->idx_cache_gen : 0u;
         bd.idx_type_code    = (uint8_t)idx_tc;
         bd.idx_prim_restart = (indexed && eff_prim_restart);
         B.accum_verts += total_verts;
@@ -10632,7 +10686,9 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdCopyBuffer(VkCommandBuffer cb, VkBuffer 
         return;
     }
     if (g_sm_prof_en) g_sm_prof.copies.fetch_add(1, std::memory_order_relaxed);
-    scb->dev->fn.CmdCopyBuffer(scb->real_cb, from_h<SmBuffer>(s)->real_buf, from_h<SmBuffer>(d)->real_buf, n, r);
+    auto* db = from_h<SmBuffer>(d);
+    sm_bump_idx_cache_gen(scb->dev, db);
+    scb->dev->fn.CmdCopyBuffer(scb->real_cb, from_h<SmBuffer>(s)->real_buf, db->real_buf, n, r);
     sm_cb_mark_xfer(scb);
 }
 static VKAPI_ATTR void VKAPI_CALL sm_CmdCopyImage(VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage d, VkImageLayout dl, uint32_t n, const VkImageCopy* r) {
@@ -10934,6 +10990,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdCopyImageToBuffer(VkCommandBuffer cb, Vk
     sm_flush_draw_batch(scb);
     auto* si = from_h<SmImage>(s);
     auto* db = from_h<SmBuffer>(d);
+    sm_bump_idx_cache_gen(scb->dev, db);
     sm_flush_pending_syncs(scb);
     if ((si->is_swapchain || si->linear_aliased) && si->attach_buf && si->array_layers == 1 &&
         (!si->linear_aliased || si->row_stride_px == si->extent.width) &&
@@ -11027,12 +11084,16 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdCopyImageToBuffer(VkCommandBuffer cb, Vk
 }
 static VKAPI_ATTR void VKAPI_CALL sm_CmdFillBuffer(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkDeviceSize s, uint32_t v) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
-    scb->dev->fn.CmdFillBuffer(scb->real_cb, from_h<SmBuffer>(b)->real_buf, o, s, v);
+    auto* sb = from_h<SmBuffer>(b);
+    sm_bump_idx_cache_gen(scb->dev, sb);
+    scb->dev->fn.CmdFillBuffer(scb->real_cb, sb->real_buf, o, s, v);
     sm_cb_mark_xfer(scb);
 }
 static VKAPI_ATTR void VKAPI_CALL sm_CmdUpdateBuffer(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkDeviceSize s, const void* d) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
-    scb->dev->fn.CmdUpdateBuffer(scb->real_cb, from_h<SmBuffer>(b)->real_buf, o, s, d);
+    auto* sb = from_h<SmBuffer>(b);
+    sm_bump_idx_cache_gen(scb->dev, sb);
+    scb->dev->fn.CmdUpdateBuffer(scb->real_cb, sb->real_buf, o, s, d);
     sm_cb_mark_xfer(scb);
 }
 static VKAPI_ATTR void VKAPI_CALL sm_CmdClearColorImage(VkCommandBuffer cb, VkImage i, VkImageLayout l, const VkClearColorValue* c, uint32_t n, const VkImageSubresourceRange* r) {

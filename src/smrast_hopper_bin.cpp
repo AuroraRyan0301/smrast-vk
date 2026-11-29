@@ -596,19 +596,20 @@ LOAD_CLIP_POS:
     mov.b32 %r56, %f12; setp.eq.u32 %p2, %r56, 0x7FC0DEAD; or.pred %p1, %p1, %p2;
     @%p1 bra POST_FAST_BAR;
 
-    mov.b32 %r54, %f1;  and.b32 %r54, %r54, 0x7F800000; setp.eq.u32 %p1, %r54, 0x7F800000;
-    mov.b32 %r54, %f2;  and.b32 %r54, %r54, 0x7F800000; setp.eq.u32 %p2, %r54, 0x7F800000; or.pred %p1, %p1, %p2;
-    mov.b32 %r54, %f3;  and.b32 %r54, %r54, 0x7F800000; setp.eq.u32 %p2, %r54, 0x7F800000; or.pred %p1, %p1, %p2;
-    mov.b32 %r54, %f4;  and.b32 %r54, %r54, 0x7F800000; setp.eq.u32 %p2, %r54, 0x7F800000; or.pred %p1, %p1, %p2;
-    mov.b32 %r54, %f5;  and.b32 %r54, %r54, 0x7F800000; setp.eq.u32 %p2, %r54, 0x7F800000; or.pred %p1, %p1, %p2;
-    mov.b32 %r54, %f6;  and.b32 %r54, %r54, 0x7F800000; setp.eq.u32 %p2, %r54, 0x7F800000; or.pred %p1, %p1, %p2;
-    mov.b32 %r54, %f7;  and.b32 %r54, %r54, 0x7F800000; setp.eq.u32 %p2, %r54, 0x7F800000; or.pred %p1, %p1, %p2;
-    mov.b32 %r54, %f8;  and.b32 %r54, %r54, 0x7F800000; setp.eq.u32 %p2, %r54, 0x7F800000; or.pred %p1, %p1, %p2;
-    mov.b32 %r54, %f9;  and.b32 %r54, %r54, 0x7F800000; setp.eq.u32 %p2, %r54, 0x7F800000; or.pred %p1, %p1, %p2;
-    mov.b32 %r54, %f10; and.b32 %r54, %r54, 0x7F800000; setp.eq.u32 %p2, %r54, 0x7F800000; or.pred %p1, %p1, %p2;
-    mov.b32 %r54, %f11; and.b32 %r54, %r54, 0x7F800000; setp.eq.u32 %p2, %r54, 0x7F800000; or.pred %p1, %p1, %p2;
-    mov.b32 %r54, %f12; and.b32 %r54, %r54, 0x7F800000; setp.eq.u32 %p2, %r54, 0x7F800000; or.pred %p1, %p1, %p2;
-    @%p1 bra POST_FAST_BAR;
+    // Fast NaN/Inf reject via max.NaN.f32(abs) + testp.finite.f32 (20 ops vs 48 ops!)
+    abs.f32 %f13, %f1;  abs.f32 %f14, %f2;  max.NaN.f32 %f13, %f13, %f14;
+    abs.f32 %f14, %f3;  max.NaN.f32 %f13, %f13, %f14;
+    abs.f32 %f14, %f4;  max.NaN.f32 %f13, %f13, %f14;
+    abs.f32 %f14, %f5;  max.NaN.f32 %f13, %f13, %f14;
+    abs.f32 %f14, %f6;  max.NaN.f32 %f13, %f13, %f14;
+    abs.f32 %f14, %f7;  max.NaN.f32 %f13, %f13, %f14;
+    abs.f32 %f14, %f8;  max.NaN.f32 %f13, %f13, %f14;
+    abs.f32 %f14, %f9;  max.NaN.f32 %f13, %f13, %f14;
+    abs.f32 %f14, %f10; max.NaN.f32 %f13, %f13, %f14;
+    abs.f32 %f14, %f11; max.NaN.f32 %f13, %f13, %f14;
+    abs.f32 %f14, %f12; max.NaN.f32 %f13, %f13, %f14;
+    testp.finite.f32 %p1, %f13;
+    @!%p1 bra POST_FAST_BAR;
 
     setp.le.f32 %p1, %f4,  0f3727C5AC;
     setp.le.f32 %p2, %f8,  0f3727C5AC; and.pred %p1, %p1, %p2;
@@ -744,24 +745,27 @@ PT_GOT_VP:
         neg.f32 %f36, %f36;
 PT_NO_SWAP:
 
-    // Hopper sm_90a DPX 3-way vmin/vmax screen AABB
-    max.f32 %f42, %f25, 0fC9742400; min.f32 %f42, %f42, 0f49742400;
-    max.f32 %f43, %f27, 0fC9742400; min.f32 %f43, %f43, 0f49742400;
-    max.f32 %f44, %f29, 0fC9742400; min.f32 %f44, %f44, 0f49742400;
-    cvt.rmi.s32.f32 %rs5, %f42; cvt.rmi.s32.f32 %rs6, %f43; cvt.rmi.s32.f32 %rs7, %f44;
-    vmin.s32.s32.s32.min %rs8, %rs5, %rs6, %rs7; max.s32 %rs8, %rs8, %rs1; max.s32 %rs8, %rs8, 0;
-    cvt.rpi.s32.f32 %rs5, %f42; cvt.rpi.s32.f32 %rs6, %f43; cvt.rpi.s32.f32 %rs7, %f44;
+    // Exact Pixel-Center Screen AABB: ceil(min_s - 0.5) .. floor(max_s - 0.5)
+    // Rejects subpixel triangles between pixel centers BEFORE Hi-Z, make_edge, CuRast & TileBin!
+    min.f32 %f42, %f25, %f27; min.f32 %f42, %f42, %f29;
+    max.f32 %f42, %f42, 0fC6800000; min.f32 %f42, %f42, 0f47000000;
+    sub.f32 %f42, %f42, 0.5;
+    cvt.rpi.s32.f32 %rs8, %f42; max.s32 %rs8, %rs8, %rs1; max.s32 %rs8, %rs8, 0;
+    max.f32 %f43, %f25, %f27; max.f32 %f43, %f43, %f29;
+    max.f32 %f43, %f43, 0fC6800000; min.f32 %f43, %f43, 0f47000000;
+    sub.f32 %f43, %f43, 0.5;
     sub.s32 %rs12, %rs3, 1;
-    vmax.s32.s32.s32.max %rs9, %rs5, %rs6, %rs7; min.s32 %rs9, %rs9, %rs12;
+    cvt.rmi.s32.f32 %rs9, %f43; min.s32 %rs9, %rs9, %rs12;
 
-    max.f32 %f42, %f26, 0fC9742400; min.f32 %f42, %f42, 0f49742400;
-    max.f32 %f43, %f28, 0fC9742400; min.f32 %f43, %f43, 0f49742400;
-    max.f32 %f44, %f30, 0fC9742400; min.f32 %f44, %f44, 0f49742400;
-    cvt.rmi.s32.f32 %rs5, %f42; cvt.rmi.s32.f32 %rs6, %f43; cvt.rmi.s32.f32 %rs7, %f44;
-    vmin.s32.s32.s32.min %rs10, %rs5, %rs6, %rs7; max.s32 %rs10, %rs10, %rs2; max.s32 %rs10, %rs10, 0;
-    cvt.rpi.s32.f32 %rs5, %f42; cvt.rpi.s32.f32 %rs6, %f43; cvt.rpi.s32.f32 %rs7, %f44;
+    min.f32 %f42, %f26, %f28; min.f32 %f42, %f42, %f30;
+    max.f32 %f42, %f42, 0fC6800000; min.f32 %f42, %f42, 0f47000000;
+    sub.f32 %f42, %f42, 0.5;
+    cvt.rpi.s32.f32 %rs10, %f42; max.s32 %rs10, %rs10, %rs2; max.s32 %rs10, %rs10, 0;
+    max.f32 %f43, %f26, %f28; max.f32 %f43, %f43, %f30;
+    max.f32 %f43, %f43, 0fC6800000; min.f32 %f43, %f43, 0f47000000;
+    sub.f32 %f43, %f43, 0.5;
     sub.s32 %rs12, %rs4, 1;
-    vmax.s32.s32.s32.max %rs11, %rs5, %rs6, %rs7; min.s32 %rs11, %rs11, %rs12;
+    cvt.rmi.s32.f32 %rs11, %f43; min.s32 %rs11, %rs11, %rs12;
 
     setp.gt.s32 %p1, %rs8, %rs9;
     setp.gt.s32 %p2, %rs10, %rs11;
@@ -1030,6 +1034,7 @@ CR_Y_NEXT:
 
 CR_Y_DONE:
     setp.eq.u32 %p1, %r71, 0; @%p1 bra PT_DONE;
+    and.b32 %r54, %r8, 67108864; setp.ne.u32 %p1, %r54, 0; @%p1 bra CR_SKIP_TS_STORE;
     mul.wide.u32 %rd14, %r41, 80; add.u64 %rd14, %rd2, %rd14;
     st.global.v4.f32 [%rd14+0],  {%f25, %f26, %f39, %f22};
     st.global.v4.f32 [%rd14+16], {%f27, %f28, %f40, %f23};
@@ -1037,6 +1042,7 @@ CR_Y_DONE:
     cvt.rn.f32.s32 %f62, %rs8; cvt.rn.f32.s32 %f63, %rs10; cvt.rn.f32.s32 %f64, %rs9;
     st.global.v4.f32 [%rd14+48], {%f45, %f62, %f63, %f64};
     st.global.v4.u32 [%rd14+64], {%r67, %r68, %r69, %r70};
+CR_SKIP_TS_STORE:
     @%p10 bra PT_DONE;
     ld.param.u64 %rd12, [p_active_tiles];
     mov.u32 %r72, %r62;

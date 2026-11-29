@@ -338,6 +338,9 @@ struct SmBuffer {
     VkDeviceSize size = 0;
     VkBufferUsageFlags usage = 0;
     uint64_t bda_addr = 0;
+    VkBufferUsageFlags app_usage = 0;
+    uint32_t idx_cache_gen = 0;
+    bool idx_cache_eligible = false;
 };
 
 struct SmImage {
@@ -1038,6 +1041,7 @@ struct SmRasterEngine {
     VkBuffer vis_buf = VK_NULL_HANDLE;         VkDeviceMemory vis_mem = VK_NULL_HANDLE;         uint64_t vis_bda = 0;
     uint64_t vis_cu_ptr = 0; void* vis_cu_ext = nullptr; VkDeviceSize vis_mem_sz = 0;
     VkBuffer ind_disp_buf = VK_NULL_HANDLE;    VkDeviceMemory ind_disp_mem = VK_NULL_HANDLE;    uint64_t ind_disp_bda = 0;
+    VkBuffer idx_cache_buf = VK_NULL_HANDLE;   VkDeviceMemory idx_cache_mem = VK_NULL_HANDLE;   uint64_t idx_cache_bda = 0;
     VkBuffer dummy_buf = VK_NULL_HANDLE;       VkDeviceMemory dummy_mem = VK_NULL_HANDLE;
 
     static constexpr uint32_t MAX_DRAWS_IN_FLIGHT = 262144;
@@ -1182,6 +1186,8 @@ struct SmDevice {
     std::atomic<uint64_t> ds_res_gen{1};                              // v1.3f: invalidates per-CB lock-free material MRU cache
     std::unordered_map<VkDescriptorSet, std::vector<SmImage*>> ds_bound_imgs;
     std::unordered_map<uint32_t, VkFormatFeatureFlags> linear_fmt_feats;
+    std::unordered_map<VkDeviceMemory, VkMemoryPropertyFlags> mem_props_map;
+    std::atomic<uint32_t> idx_cache_epoch{1};
     std::vector<SmImage*> storage_images;
     bool has_bda = false;
     std::atomic<int32_t> recording_cbs{0};
@@ -1246,6 +1252,7 @@ struct SmBatchedDraw {
     uint32_t idx_byte_off = 0;
     uint32_t idx_first = 0;
     uint32_t idx_max_elem = 0;
+    uint32_t idx_cache_gen = 0;
     uint8_t  idx_type_code = 0; // 0=none, 1=u16, 2=u32, 3=u8
     bool     idx_prim_restart = false;
 };
@@ -1333,6 +1340,7 @@ struct SmCommandBuffer {
     std::vector<VkCommandBuffer> extra_real_cbs;
     bool is_secondary = false;
     bool is_recording = false;
+    bool one_time_submit = false;
     bool has_gfx_rp = false;
     // v1.6 Provably-sound 3-bit barrier coalescer state (eliminates redundant inter-pass/EndRP/linear-alias barriers)
     bool cb_comp_for_comp = true;
