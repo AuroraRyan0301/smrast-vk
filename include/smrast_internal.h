@@ -834,6 +834,7 @@ struct alignas(512) SmFsParamsUBO {
     float    depth_bounds[2];    // minDepthBounds, maxDepthBounds
     uint32_t view_index;         // gl_ViewIndex
     uint32_t ws_cursor_idx;      // v1.3: word offset in disp_cmds[] for persistent work-stealing cursor (0 = legacy 1-WG/tile)
+    uint32_t mat_filter_id;      // v1.4: bit31=enable Nanite Multi-FS filter, bits 0..5=material ID (0..63)
 };
 
 struct alignas(256) SmClearUBO {
@@ -952,6 +953,7 @@ struct SmRasterEngine {
     std::vector<VkDescriptorSet> bin_ds;
     std::vector<VkDescriptorSet> fine_ds;
     std::vector<VkDescriptorSet> ind_prep_ds;
+    VkDescriptorSet direct_reset_ds = VK_NULL_HANDLE;
     std::vector<VkDescriptorSet> depth_only_ds;
     std::vector<VkDescriptorSet> blit_ds;
     std::vector<VkDescriptorSet> hiz_update_ds;
@@ -977,6 +979,7 @@ struct SmRasterEngine {
 
     uint32_t cur_w = 0, cur_h = 0;
     uint32_t tiles_x = 0, tiles_y = 0;
+    uint32_t cap_active_tiles = 0;
     bool vis_inited = false;
     std::vector<std::pair<VkBuffer, VkDeviceMemory>> retired_bufs;
 };
@@ -1086,6 +1089,12 @@ struct SmDrawBatch {
     bool active = false;
     bool is_indirect = false;
     bool fs_has_discard = false;
+    bool is_blend_peel = false;
+    bool eff_dtest = false;
+    bool eff_stest = false;
+    bool has_col_rt = false;
+    uint32_t fs_extra_cfg = 0;
+    SmFsParamsUBO fs_ubo_cpu{};
     SmPipeline* fs_owner_pipe = nullptr;
     uint32_t W = 0, H = 0, tx = 0, ty = 0;
     uint32_t vert_stride_vec4 = SM_VERT_STRIDE_VEC4;
@@ -1267,10 +1276,23 @@ struct SmCommandBuffer {
         bool stencil = false;
     };
     SmDrawBatch batch;
+    // v1.4 Render-Pass Multi-Bucket Opaque-First / Discard-Second Reordering Pool (eliminates K=1 fragmentation!)
+    std::vector<SmDrawBatch> rp_buckets;
+    uint64_t rp_pool_key = 0;
+    bool     rp_pool_reorderable = false;
+    uint32_t rp_pool_draws = 0;
+    // v1.4d Strict-Order Multi-FS BlendPeel Pool (coalesces heterogeneous blended decals/UI in exact API draw order!)
+    std::vector<SmDrawBatch> blend_mats;
+    std::vector<std::pair<uint16_t, uint16_t>> blend_order;
+    uint64_t blend_pool_key = 0;
+    uint32_t blend_accum_verts = 0;
+    uint32_t blend_accum_tris = 0;
+    bool     blend_any_ind = false;
     std::vector<SmPendingSync> pending_syncs;
 };
 
 uint32_t sm_find_mem_type(SmPhysicalDevice* pd, uint32_t bits, VkMemoryPropertyFlags req);
+uint32_t sm_find_mem_type_prefer(SmPhysicalDevice* pd, uint32_t bits, VkMemoryPropertyFlags prefer, VkMemoryPropertyFlags req);
 bool sm_ensure_image_attach_buf(SmDevice* dev, SmImage* img);
 bool sm_ensure_image_stencil_buf(SmDevice* dev, SmImage* img);
 bool sm_ensure_geom_capacity(SmDevice* dev, uint32_t need_verts, uint32_t need_tris);

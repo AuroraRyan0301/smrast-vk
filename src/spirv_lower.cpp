@@ -3693,7 +3693,7 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
     for (uint32_t m = 0; m < SM_MAX_MRT; ++m) {
         ss << "layout(std430, set = " << sm_set_idx << ", binding = " << (3u + m) << ") buffer SmColor" << m << "Buf { uint sm_col" << m << "[]; };\n";
     }
-    ss << "layout(std430, set = " << sm_set_idx << ", binding = 11) buffer SmDepthBuf                { float sm_depth_px[]; };\n";
+    ss << "layout(std430, set = " << sm_set_idx << ", binding = 11) buffer SmDepthBuf                { uint sm_depth_px[]; };\n";
     ss << "layout(std430, set = " << sm_set_idx << ", binding = 12) buffer SmStencilBuf              { uint sm_stencil_px[]; };\n";
     ss << "layout(std430, set = " << sm_set_idx << ", binding = 13) readonly buffer SmFsParams {\n"
        << "    uint width;\n"
@@ -3729,6 +3729,7 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
        << "    vec2  depth_bounds;\n"
        << "    uint  view_index;\n"
        << "    uint  ws_cursor_idx;\n"
+       << "    uint  mat_filter_id;\n"
        << "} sm_fs;\n";
     ss << "shared SmTriSetup sm_fq_tris[16];\n";
     ss << "shared vec3 sm_fq_u0[16];\n";
@@ -4394,6 +4395,7 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
     ss << "                if (ord >= best_ord) { best_ord = ord; my_tri = k; }\n";
     ss << "            }\n";
     ss << "        }\n";
+    const bool sp_peel_capable = (has_discard || need_any_blend);
     ss << "        active_px = (my_tri != 0xFFFFFFFFu);\n";
     ss << "    } else {\n";
     ss << "        if (sm_fs.direct_2d != 0u) {\n";
@@ -4410,12 +4412,65 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
     ss << "        }\n";
     ss << "        in_bounds = (p.x < sm_fs.width && p.y < sm_fs.height);\n";
     ss << "        pidx = in_bounds ? (p.y * sm_fs.width + p.x) : 0u;\n";
-    ss << "        uint64_t vis = in_bounds ? sm_vis_px[pidx] : 0xFFFFFFFFFFFFFFFFul;\n";
-    ss << "        orig_vis = vis;\n";
-    ss << "        active_px = in_bounds && (vis != 0xFFFFFFFFFFFFFFFFul);\n";
-    ss << "        if (active_px && (sm_fs.extra_cfg & 2048u) == 0u) sm_vis_px[pidx] = 0xFFFFFFFFFFFFFFFFul;\n";
-    ss << "        my_tri = active_px ? uint(vis & 0xFFFFFFFFul) : 0xFFFFFFFFu;\n";
+    if (!sp_peel_capable) {
+        ss << "        uint64_t vis = in_bounds ? sm_vis_px[pidx] : 0xFFFFFFFFFFFFFFFFul;\n";
+        ss << "        orig_vis = vis;\n";
+        ss << "        active_px = in_bounds && (vis != 0xFFFFFFFFFFFFFFFFul);\n";
+        ss << "        if (active_px && (sm_fs.extra_cfg & 2048u) == 0u) sm_vis_px[pidx] = 0xFFFFFFFFFFFFFFFFul;\n";
+        ss << "        my_tri = active_px ? uint(vis & 0xFFFFFFFFul) : 0xFFFFFFFFu;\n";
+        ss << "        if (active_px && (sm_fs.mat_filter_id & 0x80000000u) != 0u) {\n";
+        ss << "            uint sm_did_c = (sm_tris[my_tri].idx.w >> 16u) & 0xFFFu;\n";
+        ss << "            uint sm_mid_c = (sm_disp_cmds[5632u + (sm_did_c >> 2u)] >> ((sm_did_c & 3u) * 8u)) & 0x3Fu;\n";
+        ss << "            if (sm_mid_c != (sm_fs.mat_filter_id & 0x3Fu)) { active_px = false; my_tri = 0xFFFFFFFFu; }\n";
+        ss << "        }\n";
+    }
     ss << "    }\n";
+    ss << "    bool sm_passed_occ = false;\n";
+    if (sp_peel_capable) {
+        ss << "    uint sm_sp_k = (sm_fs.direct_2d < 2u) ? ((sm_fs.extra_cfg >> 12u) & 7u) : 0u;\n";
+        ss << "    bool sm_sp_blend = (sm_fs.extra_cfg & 32768u) != 0u;\n";
+        ss << "    bool sm_nanite_lay  = (sm_fs.direct_2d < 2u) && ((sm_fs.mat_filter_id & 0x10000000u) != 0u);\n";
+        ss << "    bool sm_nanite_blay = (sm_fs.direct_2d < 2u) && ((sm_fs.mat_filter_id & 0x08000000u) != 0u);\n";
+        ss << "    uint sm_nl = (sm_fs.mat_filter_id >> 8u) & 7u;\n";
+        ss << "    uint sm_layer_stride = sm_fs.width * sm_fs.height;\n";
+        ss << "    uint sm_num_layers = (sm_sp_k > 0u) ? sm_sp_k : 1u;\n";
+        ss << "    bool sm_px_done = false;\n";
+        ss << "    bool sm_sp_hit0 = false;\n";
+        ss << "    for (uint sm_pl = 0u; sm_pl < sm_num_layers; ++sm_pl) {\n";
+        ss << "        bool sm_vis_valid = false;\n";
+        ss << "        if (sm_fs.direct_2d < 2u) {\n";
+        ss << "            uint64_t vis = 0xFFFFFFFFFFFFFFFFul;\n";
+        ss << "            if (!sm_px_done && in_bounds) {\n";
+        ss << "                if (sm_nanite_lay) {\n";
+        ss << "                    uint64_t v0 = sm_vis_px[pidx];\n";
+        ss << "                    if (sm_nl == 0u) vis = v0;\n";
+        ss << "                    else if (v0 == 0xFFFFFFFFFFFFFFFEul) vis = sm_vis_px[sm_nl * sm_layer_stride + pidx];\n";
+        ss << "                } else if (sm_nanite_blay) {\n";
+        ss << "                    vis = sm_vis_px[sm_nl * sm_layer_stride + pidx];\n";
+        ss << "                } else {\n";
+        ss << "                    vis = sm_vis_px[sm_pl * sm_layer_stride + pidx];\n";
+        ss << "                }\n";
+        ss << "            }\n";
+        ss << "            orig_vis = vis;\n";
+        ss << "            sm_vis_valid = !sm_px_done && in_bounds && (vis != 0xFFFFFFFFFFFFFFFFul) && (vis != 0xFFFFFFFFFFFFFFFEul);\n";
+        ss << "            if (!sm_nanite_lay && !sm_nanite_blay && sm_pl == 0u && sm_vis_valid) {\n";
+        ss << "                sm_sp_hit0 = true;\n";
+        ss << "                if ((sm_fs.extra_cfg & 2048u) == 0u) sm_vis_px[pidx] = 0xFFFFFFFFFFFFFFFFul;\n";
+        ss << "            }\n";
+        ss << "            active_px = sm_vis_valid;\n";
+        ss << "            if ((sm_pl > 0u || sm_nanite_blay || (sm_nanite_lay && sm_nl > 0u)) && !subgroupAny(active_px)) break;\n";
+        ss << "            my_tri = active_px ? uint(vis & 0xFFFFFFFFul) : 0xFFFFFFFFu;\n";
+        ss << "            if (active_px && (sm_fs.mat_filter_id & 0x80000000u) != 0u) {\n";
+        ss << "                uint sm_did_c = (sm_tris[my_tri].idx.w >> 16u) & 0xFFFu;\n";
+        ss << "                uint sm_mid_c = (sm_disp_cmds[5632u + (sm_did_c >> 2u)] >> ((sm_did_c & 3u) * 8u)) & 0x3Fu;\n";
+        ss << "                if (sm_mid_c != (sm_fs.mat_filter_id & 0x3Fu)) { active_px = false; my_tri = 0xFFFFFFFFu; }\n";
+        ss << "            }\n";
+        ss << "            if ((sm_nanite_lay || sm_nanite_blay) && !subgroupAny(active_px)) break;\n";
+        ss << "        } else {\n";
+        ss << "            sm_vis_valid = active_px;\n";
+        ss << "        }\n";
+        ss << "        bool sm_px_kept = false;\n";
+    }
     // v1.3 Hardware-Exact Per-Triangle 2x2 Quad Iteration:
     //   Deduplicates distinct triangle IDs across the 4 quad lanes (sm_qn==1 for 95%+ interior quads = 0 overhead!).
     //   On boundary quads (touching/overlapping font-atlas glyphs, UV seams, alpha-cutout foliage), each triangle runs
@@ -4430,7 +4485,6 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
     ss << "    if (t1 != 0xFFFFFFFFu && t1 != t0) sm_qtris[sm_qn++] = t1;\n";
     ss << "    if (t2 != 0xFFFFFFFFu && t2 != t0 && t2 != t1) sm_qtris[sm_qn++] = t2;\n";
     ss << "    if (t3 != 0xFFFFFFFFu && t3 != t0 && t3 != t1 && t3 != t2) sm_qtris[sm_qn++] = t3;\n";
-    ss << "    bool sm_passed_occ = false;\n";
     ss << "    for (uint sm_qi = 0u; sm_qi < sm_qn; ++sm_qi) {\n";
     ss << "        uint eff_tri = sm_qtris[sm_qi];\n";
     ss << "        bool lane_active = active_px && (my_tri == eff_tri);\n";
@@ -4521,7 +4575,7 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
         // (OpGroupNonUniformUMin/UMax/BitwiseOr, WaveReadFirstLane) ignore masked-out pixels,
         // and skips sm_user_fs_main() completely on warp-uniform masked-out tiles!
         ss << "        if (lane_active && (sm_fs.extra_cfg & 512u) != 0u) {\n";
-        ss << "            float db_z = sm_depth_px[pidx];\n";
+        ss << "            float db_z = uintBitsToFloat(sm_depth_px[pidx]);\n";
         ss << "            if (db_z < sm_fs.depth_bounds.x || db_z > sm_fs.depth_bounds.y) { lane_active = false; sm_gl_HelperInvocation = true; }\n";
         ss << "        }\n";
         ss << "        if (lane_active && (sm_fs.stencil_enable & 3u) == 3u) {\n";
@@ -4535,7 +4589,7 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
         ss << "            if (spass && (sm_fs.stencil_enable & 4u) != 0u) {\n";
         ss << "                uint dop = (sm_fs.stencil_enable >> 4u) & 7u;\n";
         ss << "                float fz = pz;\n";
-        ss << "                float rz = sm_depth_px[pidx];\n";
+        ss << "                float rz = uintBitsToFloat(sm_depth_px[pidx]);\n";
         ss << "                uint du = floatBitsToUint(fz) & 0x7FFFFFFFu, ru = floatBitsToUint(rz) & 0x7FFFFFFFu;\n";
         ss << "                if (dop == 0u) dpass = false;\n";
         ss << "                else if (dop == 1u) dpass = (fz <  rz);\n";
@@ -4559,6 +4613,9 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
         ss << "        sm_user_fs_main();\n";
     }
     if (has_discard) {
+        ss << "        if (lane_active && (sm_fs.mat_filter_id & 0x10000000u) != 0u) {\n";
+        ss << "            sm_vis_px[pidx] = sm_discarded ? 0xFFFFFFFFFFFFFFFEul : 0xFFFFFFFFFFFFFFFFul;\n";
+        ss << "        }\n";
         ss << "        if (lane_active && sm_discarded && sm_fs.peel_out_hdr != 0u) {\n";
         ss << "            sm_vis_px[pidx] = orig_vis;\n";
         ss << "            atomicOr(sm_peel_any, 1u);\n";
@@ -4568,7 +4625,7 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
     if (!early_stencil) {
         // Depth bounds test for fused-quad / late-Z paths
         ss << "        if (sm_keep && (sm_fs.extra_cfg & 512u) != 0u) {\n";
-        ss << "            float db_z = sm_depth_px[pidx];\n";
+        ss << "            float db_z = uintBitsToFloat(sm_depth_px[pidx]);\n";
         ss << "            if (db_z < sm_fs.depth_bounds.x || db_z > sm_fs.depth_bounds.y) sm_keep = false;\n";
         ss << "        }\n";
         if (hints.stencil_en) {
@@ -4583,7 +4640,7 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
             ss << "            if (spass && (sm_fs.stencil_enable & 4u) != 0u) {\n";
             ss << "                uint dop = (sm_fs.stencil_enable >> 4u) & 7u;\n";
             ss << "                float fz = " << (uses_frag_depth ? "clamp(sm_gl_FragDepth, 0.0, 1.0)" : "pz") << ";\n";
-            ss << "                float rz = sm_depth_px[pidx];\n";
+            ss << "                float rz = uintBitsToFloat(sm_depth_px[pidx]);\n";
             ss << "                uint du = floatBitsToUint(fz) & 0x7FFFFFFFu, ru = floatBitsToUint(rz) & 0x7FFFFFFFu;\n";
             ss << "                if (dop == 0u) dpass = false;\n";
             ss << "                else if (dop == 1u) dpass = (fz <  rz);\n";
@@ -4605,7 +4662,7 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
         ss << "        if (sm_keep && (sm_fs.extra_cfg & 32u) != 0u && (sm_fs.stencil_enable & 3u) != 3u) {\n";
         ss << "            uint ldop = (sm_fs.extra_cfg >> 6u) & 7u;\n";
         ss << "            float fz = clamp(sm_gl_FragDepth, 0.0, 1.0);\n";
-        ss << "            float rz = sm_depth_px[pidx];\n";
+        ss << "            float rz = uintBitsToFloat(sm_depth_px[pidx]);\n";
         ss << "            bool ldpass = true;\n";
         ss << "            uint du = floatBitsToUint(fz) & 0x7FFFFFFFu, ru = floatBitsToUint(rz) & 0x7FFFFFFFu;\n";
         ss << "            if (ldop == 0u) ldpass = false;\n";
@@ -4620,12 +4677,29 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
     }
     ss << "        if (sm_keep) {\n";
     ss << "            sm_passed_occ = true;\n";
-    ss << "            if (sm_fs.depth_write != 0u) sm_depth_px[pidx] = " << (uses_frag_depth ? "clamp(sm_gl_FragDepth, 0.0, 1.0)" : "pz") << ";\n";
+    if (sp_peel_capable) ss << "            sm_px_kept = true;\n";
+    ss << "            if (sm_fs.depth_write != 0u) {\n";
+    ss << "                uint sm_zu = floatBitsToUint(" << (uses_frag_depth ? "clamp(sm_gl_FragDepth, 0.0, 1.0)" : "pz") << ");\n";
+    ss << "                if ((sm_fs.mat_filter_id & 0x40000000u) != 0u) {\n";
+    ss << "                    if ((sm_fs.mat_filter_id & 0x20000000u) != 0u) atomicMax(sm_depth_px[pidx], sm_zu);\n";
+    ss << "                    else                                           atomicMin(sm_depth_px[pidx], sm_zu);\n";
+    ss << "                } else {\n";
+    ss << "                    sm_depth_px[pidx] = sm_zu;\n";
+    ss << "                }\n";
+    ss << "            }\n";
     for (const auto& io : outputs) {
         if (io.array_size == 0 && io.index == 0 && io.location < SM_MAX_MRT) emit_rt_store((int)io.location, io);
     }
     ss << "        }\n";
     ss << "    }\n";
+    if (sp_peel_capable) {
+        ss << "        if (!sm_sp_blend) { if (sm_px_kept || !sm_vis_valid) sm_px_done = true; }\n";
+        ss << "        else              { if (!sm_vis_valid) sm_px_done = true; }\n";
+        ss << "    }\n";
+        ss << "    if (sm_sp_hit0 && sm_sp_k > 1u && (sm_fs.extra_cfg & 2048u) == 0u) {\n";
+        ss << "        for (uint sm_cl = 1u; sm_cl < sm_sp_k; ++sm_cl) sm_vis_px[sm_cl * sm_layer_stride + pidx] = 0xFFFFFFFFFFFFFFFFul;\n";
+        ss << "    }\n";
+    }
     // Warp-aggregated GPU Occlusion Query counter (zero warp divergence, 1 atomic/warp!)
     ss << "    if ((sm_fs.extra_cfg & 1024u) != 0u) {\n";
     ss << "        uint occ_c = subgroupBallotBitCount(subgroupBallot(sm_passed_occ));\n";
@@ -4670,10 +4744,12 @@ bool sm_build_null_fs_stencil_spv(uint32_t sm_set_idx,
        << "    uvec4 rt_blend_op[2]; uvec4 rt_src_alpha[2]; uvec4 rt_dst_alpha[2]; uvec4 rt_alpha_op[2];\n"
        << "    uvec4 rt_write_mask[2]; uvec4 rt_stride[2];\n"
        << "    vec4 quad_vp; ivec4 quad_sc; vec2 quad_z; uint quad_meta; uint peel_in_base;\n"
-       << "    uint peel_out_base; uint peel_out_hdr; uint extra_cfg; uint occ_query_idx; vec2 depth_bounds; uint view_index; uint extra_pad;\n"
+       << "    uint peel_out_base; uint peel_out_hdr; uint extra_cfg; uint occ_query_idx; vec2 depth_bounds; uint view_index; uint ws_cursor_idx; uint mat_filter_id;\n"
        << "} sm_fs;\n"
        << "layout(std430, set = " << sm_set_idx << ", binding = 14) readonly buffer SmActiveTilesBuf { uint sm_active_tiles[]; };\n"
+       << "layout(std430, set = " << sm_set_idx << ", binding = 18) buffer SmDispCmdBuf { uint sm_disp_cmds[]; };\n"
        << "layout(std430, set = " << sm_set_idx << ", binding = 19) buffer SmOccQueryBuf { uint sm_occ_counts[]; };\n"
+       << "shared uint sm_ws_idx;\n"
        << "vec4 sm_make_edge(vec2 a, vec2 b) {\n"
        << "    if (a.y < b.y || (a.y == b.y && a.x < b.x)) { vec2 d = b - a; return vec4(a.x, a.y, d.x, d.y); }\n"
        << "    else { vec2 d = a - b; return vec4(b.x, b.y, -d.x, -d.y); }\n"
@@ -4690,11 +4766,28 @@ bool sm_build_null_fs_stencil_spv(uint32_t sm_set_idx,
        << "    if (op == 6u) return (cur + 1u) & 0xFFu; if (op == 7u) return (cur - 1u) & 0xFFu; return cur;\n"
        << "}\n"
        << "void main() {\n"
+       << "    bool sm_is_ws = (sm_fs.ws_cursor_idx != 0u) && (sm_fs.direct_2d <= 1u);\n"
+       << "    uint sm_ws_cur = sm_fs.ws_cursor_idx & 0xFFFFu;\n"
+       << "    uint sm_ws_hdr = sm_fs.ws_cursor_idx >> 16u;\n"
+       << "    uint sm_max_tiles = sm_fs.tiles_x * ((sm_fs.height + 15u) >> 4u);\n"
+       << "    uint sm_ws_n = sm_is_ws ? ((sm_ws_hdr == 0u) ? sm_max_tiles : min(sm_disp_cmds[sm_ws_hdr], sm_max_tiles)) : 1u;\n"
+       << "    if (sm_is_ws && sm_ws_n == 0u) return;\n"
+       << "    for (uint sm_ws_iter = 0u; sm_ws_iter < 65536u; ++sm_ws_iter) {\n"
+       << "        uint sm_cur_widx = gl_WorkGroupID.x;\n"
+       << "        if (sm_is_ws) {\n"
+       << "            if (gl_LocalInvocationIndex == 0u) sm_ws_idx = atomicAdd(sm_disp_cmds[sm_ws_cur], 1u);\n"
+       << "            barrier();\n"
+       << "            sm_cur_widx = sm_ws_idx;\n"
+       << "            if (sm_cur_widx >= sm_ws_n) break;\n"
+       << "        } else if (sm_ws_iter > 0u) {\n"
+       << "            break;\n"
+       << "        }\n"
        << "    uvec2 p;\n"
        << "    if (sm_fs.direct_2d != 0u) {\n"
-       << "        p = gl_GlobalInvocationID.xy;\n"
+       << "        if (sm_is_ws) p = uvec2((sm_cur_widx % sm_fs.tiles_x) * 16u + gl_LocalInvocationID.x, (sm_cur_widx / sm_fs.tiles_x) * 16u + gl_LocalInvocationID.y);\n"
+       << "        else          p = gl_GlobalInvocationID.xy;\n"
        << "    } else {\n"
-       << "        uint tile_id = sm_active_tiles[gl_WorkGroupID.x];\n"
+       << "        uint tile_id = sm_active_tiles[sm_fs.peel_in_base + sm_cur_widx];\n"
        << "        p = uvec2((tile_id % sm_fs.tiles_x) * 16u + gl_LocalInvocationID.x, (tile_id / sm_fs.tiles_x) * 16u + gl_LocalInvocationID.y);\n"
        << "    }\n"
        << "    bool passed = false;\n"
@@ -4743,6 +4836,8 @@ bool sm_build_null_fs_stencil_spv(uint32_t sm_set_idx,
        << "    if ((sm_fs.extra_cfg & 1024u) != 0u) {\n"
        << "        uint occ_c = subgroupBallotBitCount(subgroupBallot(passed));\n"
        << "        if (subgroupElect() && occ_c > 0u) atomicAdd(sm_occ_counts[sm_fs.occ_query_idx], occ_c);\n"
+       << "    }\n"
+       << "        if (sm_is_ws) barrier();\n"
        << "    }\n"
        << "}\n";
     return compile_glsl_to_spv(ss.str(), "nullfs_stn", out_comp_spv, err);

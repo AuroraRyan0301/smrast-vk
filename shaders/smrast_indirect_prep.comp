@@ -42,7 +42,7 @@ void compute_counts(uint count_v_or_i, uint inst_count, uint topo_packed, uint m
         inst_count = 0u;
     }
     uint topo = topo_packed & 0xFFu;
-    uint icp  = max(1u, topo_packed >> 8u);
+    uint icp  = max(1u, (topo_packed >> 8u) & 0xFFu);
     tpi = 0u; vpi = 0u;
     if (inst_count > 0u) {
         if (topo == 0u && count_v_or_i >= 3u)                  { tpi = count_v_or_i / 3u;       vpi = tpi * 3u; }
@@ -74,6 +74,53 @@ void compute_counts(uint count_v_or_i, uint inst_count, uint topo_packed, uint m
 
 void main() {
     uint lid = gl_LocalInvocationIndex;
+
+    // v1.4 Mode 0xFFFFFFF9u: Pure-Compute Inline Direct/Nanite/Single Reset (ZERO vkCmdUpdateBuffer DMA handoffs!)
+    if (pc.batch_slot == 0xFFFFFFF9u) {
+        if (lid == 0u) {
+            tile_counts[pc.meta_idx + 0u] = 0u;
+            tile_counts[pc.meta_idx + 1u] = 0u;
+            disp_cmds[8u] = 0u;  disp_cmds[9u] = 1u;  disp_cmds[10u] = 1u; disp_cmds[11u] = 0u;
+            disp_cmds[12u] = 0u; disp_cmds[13u] = 0u; disp_cmds[14u] = 0u; disp_cmds[15u] = 0u;
+        }
+        if ((pc.indexed & 1u) != 0u && lid < 20u) {
+            disp_cmds[4200u + lid] = ((lid & 3u) == 1u || (lid & 3u) == 2u) ? 1u : 0u;
+        }
+        if ((pc.indexed & 2u) != 0u) {
+            if (lid < 32u) {
+                uint v = 0u;
+                if (lid == 5u) v = pc.max_draw_tris;
+                else if (lid == 6u) v = pc.max_draw_verts;
+                else if (lid == 29u || lid == 30u) v = 1u;
+                disp_cmds[4224u + lid] = v;
+            }
+            uint n_vsc = (pc.cond_word_off == 0xFFFFFFFFu) ? 0u : min(pc.cond_word_off, 512u);
+            for (uint z = lid; z < n_vsc; z += 256u) {
+                disp_cmds[4256u + z] = 0u;
+            }
+        }
+        if (pc.topo_code > 0u) {
+            uint M = min(pc.topo_code, 64u);
+            if (lid < M * 4u) {
+                disp_cmds[5120u + lid] = ((lid & 3u) == 1u || (lid & 3u) == 2u) ? 1u : 0u;
+            }
+            uint tot_k = min(pc.vs_ubo_word_off, 2048u);
+            uint n_d2m = (tot_k + 3u) >> 2u;
+            for (uint w = lid; w < n_d2m; w += 256u) {
+                uint d0 = w * 4u;
+                uint pk = 0u;
+                for (uint lane = 0u; lane < 4u; ++lane) {
+                    uint di = d0 + lane;
+                    if (di < tot_k) {
+                        uint mid = (mega_meta_raw[(pc.ind_word_offset + di) * 32u + 5u] >> 16u) & 0x3Fu;
+                        pk |= (mid << (lane * 8u));
+                    }
+                }
+                disp_cmds[5632u + w] = pk;
+            }
+        }
+        return;
+    }
 
     // v1.3 Mode 0xFFFFFFFAu: Parallel 256-Thread Mega-IndPrep (up to 2,048 indirect draws in 1 Dispatch!)
     //   pc.ind_word_offset = mega_meta_base (draw slot offset in SmMegaDrawMeta[])
@@ -157,6 +204,26 @@ void main() {
             for (uint z = lid; z < n_vsc; z += 256u) {
                 disp_cmds[4256u + z] = 0u;
             }
+            if (pc.topo_code > 0u) {
+                uint M = min(pc.topo_code, 64u);
+                if (lid < M * 4u) {
+                    disp_cmds[5120u + lid] = ((lid & 3u) == 1u || (lid & 3u) == 2u) ? 1u : 0u;
+                }
+                uint tot_k = min(pc.indexed, 2048u);
+                uint n_d2m = (tot_k + 3u) >> 2u;
+                for (uint w = lid; w < n_d2m; w += 256u) {
+                    uint d0 = w * 4u;
+                    uint pk = 0u;
+                    for (uint lane = 0u; lane < 4u; ++lane) {
+                        uint di = d0 + lane;
+                        if (di < tot_k) {
+                            uint mid = (mega_meta_raw[(pc.ind_word_offset + di) * 32u + 5u] >> 16u) & 0x3Fu;
+                            pk |= (mid << (lane * 8u));
+                        }
+                    }
+                    disp_cmds[5632u + w] = pk;
+                }
+            }
         }
 
         s_v_sum[lid] = sum_v;
@@ -224,8 +291,8 @@ void main() {
             disp_cmds[13u] = new_tot_t;
             disp_cmds[4229u] = new_tot_t; // SM_DC_MEGA_TOTAL_TRIS
             disp_cmds[4230u] = new_tot_v; // SM_DC_MEGA_TOTAL_VERTS
-            uint bin_wgs = min((new_tot_t + 63u) >> 6u, 156u);
-            uint vs_wgs  = min((new_tot_v + 63u) >> 6u, 156u);
+            uint bin_wgs = min((new_tot_t + 63u) >> 6u, 312u);
+            uint vs_wgs  = min((new_tot_v + 63u) >> 6u, 312u);
             disp_cmds[4244u] = bin_wgs;
             disp_cmds[4245u] = (bin_wgs > 0u) ? 1u : 0u;
             disp_cmds[4246u] = (bin_wgs > 0u) ? 1u : 0u;

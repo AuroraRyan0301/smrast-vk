@@ -280,7 +280,7 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
     if ((g_flags & 65536u) != 0u) {
         tris[tid] = ts;
         uint slot = atomicAdd(s_out_n, 1u);
-        if (slot < 64u) tile_bins[slot] = tid;
+        if (slot < 128u) tile_bins[slot] = tid;
         atomicMin(s_tx0, tx0);
         atomicMin(s_ty0, ty0);
         atomicMax(s_tx1, tx1);
@@ -342,8 +342,10 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
                     uint d_u32 = greater_wins ? (0x3F800000u - du) : du;
                     packed = (uint64_t(d_u32) << 32) | uint64_t(tid);
                 }
-                atomicMin(vis_px[pidx], packed);
-                wrote_any = true;
+                if (packed < vis_px[pidx]) {
+                    atomicMin(vis_px[pidx], packed);
+                    wrote_any = true;
+                }
             }
         }
         if (wrote_any && !direct_2d) {
@@ -767,7 +769,7 @@ void main() {
         }
     } else if (small_coop) {
         barrier();
-        uint out_n = min(s_out_n, 64u);
+        uint out_n = min(s_out_n, 128u);
         uint ntiles = 0u;
         if (out_n > 0u && s_tx0 <= s_tx1 && s_ty0 <= s_ty1) {
             uint bw = s_tx1 - s_tx0 + 1u;
