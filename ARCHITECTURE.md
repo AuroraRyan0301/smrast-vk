@@ -1,10 +1,10 @@
-# SmRast-VK Architecture
+# SMRast-VK Architecture
 
-SmRast-VK is an open-source, portable **Graphics-on-Compute Vulkan ICD** that emulates the Vulkan 1.3 graphics pipeline entirely on backend `VK_QUEUE_COMPUTE_BIT` queues, targeting datacenter compute GPUs (H20, H100, MI300X) as well as standard desktop GPUs for development and differential testing.
+SMRast-VK is an open-source, portable **Graphics-on-Compute Vulkan ICD** that emulates the Vulkan 1.3 graphics pipeline entirely on backend `VK_QUEUE_COMPUTE_BIT` queues, targeting datacenter compute GPUs (H20, H100, MI300X) as well as standard desktop GPUs for development and differential testing.
 
 ## Layered System Overview
 
-![SmRast-VK System Architecture](docs/figures/architecture_overview.png)
+![SMRast-VK System Architecture](docs/figures/architecture_overview.png)
 
 ![GPU-Driven Compute Rasterization Pipeline](docs/figures/compute_raster_pipeline.png)
 
