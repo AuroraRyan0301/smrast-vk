@@ -7,12 +7,12 @@
 | Field | Value |
 | :--- | :--- |
 | **CTS Version** | `vulkan-cts-1.3.9.2` (official Khronos `VK-GL-CTS`) |
-| **Suite Scope** | `extended` (36 core modules, `16,442` total cases, `646.3s`) |
-| **SmRast-VK Commit** | `v1.7.0` (`827fb92` — native Hopper `sm_90a` PTX 8.2 backend enabled, zero-regression 36-module `16,432/16,432` validation) |
+| **Suite Scope** | `extended` (36 core modules, `16,442` total cases, `658.6s`) |
+| **SmRast-VK Commit** | `v1.8.0` (`47d729d` — audit-hardened Hopper `sm_90a` PTX 8.2 backend + 1-dispatch fused `VS+FS` quad pipeline + L2 static index-scan cache enabled, zero-regression 36-module `16,432/16,432` validation) |
 | **GPU** | `NVIDIA H20` |
 | **NVIDIA Driver** | `535.161.08` |
-| **Raster Path Mode** | `auto` (Hopper PTX 8.2 active) |
-| **Run Date** | `2026-11-29 21:24 UTC` |
+| **Raster Path Mode** | `auto` (Hopper PTX 8.2 + 1-Dispatch Fused `VS+FS` Quads active) |
+| **Run Date** | `2026-11-29 23:51 UTC` |
 
 ## Module Baseline Summary
 
@@ -25,42 +25,42 @@
 
 | Module | CTS Pattern | Total | Pass | Fail | NotSupported | Crash | Pass Rate | Time | Notes |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| API Info (Core & Ext) | `dEQP-VK.api.info.extension_core_versions.*` | 1 | 1 | 0 | 0 | 0 | 100.0% | 4.5s |  |
-| API Device Features2 (All) | `dEQP-VK.api.info.get_physical_device_properties2.features.*` | 143 | 142 | 0 | 1 | 0 | 100.0% | 9.8s |  |
-| API Buffer Creation | `dEQP-VK.api.buffer.basic.*` | 3 | 2 | 0 | 1 | 0 | 100.0% | 2.3s |  |
+| API Info (Core & Ext) | `dEQP-VK.api.info.extension_core_versions.*` | 1 | 1 | 0 | 0 | 0 | 100.0% | 6.0s |  |
+| API Device Features2 (All) | `dEQP-VK.api.info.get_physical_device_properties2.features.*` | 143 | 142 | 0 | 1 | 0 | 100.0% | 8.3s |  |
+| API Buffer Creation | `dEQP-VK.api.buffer.basic.*` | 3 | 2 | 0 | 1 | 0 | 100.0% | 2.5s |  |
 | API Command Buffers | `dEQP-VK.api.command_buffers.allocate_*` | 4 | 4 | 0 | 0 | 0 | 100.0% | 2.3s |  |
 | API Copy & Blit (Buffer) | `dEQP-VK.api.copy_and_blit.core.buffer_to_buffer.*` | 4 | 4 | 0 | 0 | 0 | 100.0% | 2.3s |  |
 | Draw (Simple & Instanced) | `dEQP-VK.draw.renderpass.simple_draw.*` | 4 | 4 | 0 | 0 | 0 | 100.0% | 2.8s |  |
-| Draw (Indirect Draw All) | `dEQP-VK.draw.renderpass.indirect_draw.*` | 358 | 358 | 0 | 0 | 0 | 100.0% | 11.8s |  |
+| Draw (Indirect Draw All) | `dEQP-VK.draw.renderpass.indirect_draw.*` | 358 | 358 | 0 | 0 | 0 | 100.0% | 11.5s |  |
 | Draw (Dynamic Rendering Simple) | `dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.simple_draw.*` | 4 | 4 | 0 | 0 | 0 | 100.0% | 2.3s |  |
-| Dynamic Rendering (Basic+Resume) | `dEQP-VK.dynamic_rendering.primary_cmd_buff.basic.*` | 15 | 15 | 0 | 0 | 0 | 100.0% | 6.5s |  |
-| RenderPass (RGBA8 Subpasses) | `dEQP-VK.renderpass.dedicated_allocation.formats.r8g8b8a8_unorm.*` | 81 | 81 | 0 | 0 | 0 | 100.0% | 4.5s |  |
-| RenderPass (Load/Store Op None) | `dEQP-VK.renderpass.suballocation.load_store_op_none.*` | 55 | 55 | 0 | 0 | 0 | 100.0% | 4.3s |  |
-| Pipeline (Vertex Input All Single) | `dEQP-VK.pipeline.monolithic.vertex_input.single_attribute.*` | 428 | 428 | 0 | 0 | 0 | 100.0% | 61.8s |  |
-| Pipeline (Blend RGBA8 All) | `dEQP-VK.pipeline.monolithic.blend.format.r8g8b8a8_unorm.states.*` | 100 | 100 | 0 | 0 | 0 | 100.0% | 5.5s |  |
-| Pipeline (Blend RGBA16F All) | `dEQP-VK.pipeline.monolithic.blend.format.r16g16b16a16_sfloat.states.*` | 100 | 100 | 0 | 0 | 0 | 100.0% | 5.0s |  |
-| Pipeline (Blend Dual-Source RGBA8) | `dEQP-VK.pipeline.monolithic.blend.dual_source.format.r8g8b8a8_unorm.*` | 98 | 98 | 0 | 0 | 0 | 100.0% | 7.5s |  |
-| Pipeline (Depth D16_UNORM All) | `dEQP-VK.pipeline.monolithic.depth.format.d16_unorm.compare_ops.*` | 445 | 445 | 0 | 0 | 0 | 100.0% | 14.3s |  |
-| Pipeline (Depth D24S8 All) | `dEQP-VK.pipeline.monolithic.depth.format.d24_unorm_s8_uint.compare_ops.*` | 445 | 445 | 0 | 0 | 0 | 100.0% | 14.3s |  |
-| Pipeline (Depth D32_SFLOAT All) | `dEQP-VK.pipeline.monolithic.depth.format.d32_sfloat.compare_ops.*` | 445 | 445 | 0 | 0 | 0 | 100.0% | 13.5s |  |
-| Pipeline (Depth D32FS8 All) | `dEQP-VK.pipeline.monolithic.depth.format.d32_sfloat_s8_uint.compare_ops.*` | 445 | 445 | 0 | 0 | 0 | 100.0% | 17.3s |  |
-| Pipeline (Stencil S8_UINT Full) | `dEQP-VK.pipeline.monolithic.stencil.format.s8_uint.states.*` | 4096 | 4096 | 0 | 0 | 0 | 100.0% | 115.3s |  |
-| Pipeline (Stencil D24S8 Full) | `dEQP-VK.pipeline.monolithic.stencil.format.d24_unorm_s8_uint.states.*` | 4096 | 4096 | 0 | 0 | 0 | 100.0% | 126.6s |  |
-| Pipeline (Stencil D32FS8 Full) | `dEQP-VK.pipeline.monolithic.stencil.format.d32_sfloat_s8_uint.states.*` | 4096 | 4096 | 0 | 0 | 0 | 100.0% | 121.3s |  |
-| Rasterization (Fill Rules) | `dEQP-VK.rasterization.fill_rules.*` | 5 | 5 | 0 | 0 | 0 | 100.0% | 3.5s |  |
-| Rasterization (Culling) | `dEQP-VK.rasterization.culling.*` | 43 | 43 | 0 | 0 | 0 | 100.0% | 3.5s |  |
-| Rasterization (Primitives) | `dEQP-VK.rasterization.primitives.*` | 219 | 211 | 0 | 8 | 0 | 100.0% | 12.3s |  |
-| Rasterization (Flatshading) | `dEQP-VK.rasterization.flatshading.*` | 15 | 15 | 0 | 0 | 0 | 100.0% | 3.8s |  |
-| Rasterization (Provoking Vertex) | `dEQP-VK.rasterization.provoking_vertex.*` | 63 | 63 | 0 | 0 | 0 | 100.0% | 3.5s |  |
-| Clipping (User Clip/Cull Dist) | `dEQP-VK.clipping.user_defined.*` | 256 | 256 | 0 | 0 | 0 | 100.0% | 14.0s |  |
-| Geometry Shaders (Basic) | `dEQP-VK.geometry.basic.*` | 16 | 16 | 0 | 0 | 0 | 100.0% | 4.0s |  |
-| Tessellation (Primitive Discard) | `dEQP-VK.tessellation.primitive_discard.*` | 44 | 44 | 0 | 0 | 0 | 100.0% | 4.3s |  |
-| GLSL (Binary Add Operators) | `dEQP-VK.glsl.operator.binary_operator.add.*` | 120 | 120 | 0 | 0 | 0 | 100.0% | 15.8s |  |
-| GLSL (Derivatives dFdx/dFdy/fw) | `dEQP-VK.glsl.derivate.*.fbo_float.*` | 132 | 132 | 0 | 0 | 0 | 100.0% | 9.0s |  |
-| Query Pool (Occlusion Basic) | `dEQP-VK.query_pool.occlusion_query.basic_*` | 2 | 2 | 0 | 0 | 0 | 100.0% | 2.5s |  |
-| Synchronization (Smoke+Barriers) | `dEQP-VK.synchronization.smoke.*` | 3 | 3 | 0 | 0 | 0 | 100.0% | 6.5s |  |
-| Synchronization (Sem+Copy) | `dEQP-VK.synchronization.op.single_queue.binary_semaphore.write_clear_color_image_read_copy_image_to_buffer*` | 7 | 7 | 0 | 0 | 0 | 100.0% | 2.3s |  |
-| Compute Shaders (Basic All) | `dEQP-VK.compute.pipeline.basic.*` | 51 | 51 | 0 | 0 | 0 | 100.0% | 6.3s |  |
+| Dynamic Rendering (Basic+Resume) | `dEQP-VK.dynamic_rendering.primary_cmd_buff.basic.*` | 15 | 15 | 0 | 0 | 0 | 100.0% | 13.8s |  |
+| RenderPass (RGBA8 Subpasses) | `dEQP-VK.renderpass.dedicated_allocation.formats.r8g8b8a8_unorm.*` | 81 | 81 | 0 | 0 | 0 | 100.0% | 4.6s |  |
+| RenderPass (Load/Store Op None) | `dEQP-VK.renderpass.suballocation.load_store_op_none.*` | 55 | 55 | 0 | 0 | 0 | 100.0% | 6.5s |  |
+| Pipeline (Vertex Input All Single) | `dEQP-VK.pipeline.monolithic.vertex_input.single_attribute.*` | 428 | 428 | 0 | 0 | 0 | 100.0% | 8.0s |  |
+| Pipeline (Blend RGBA8 All) | `dEQP-VK.pipeline.monolithic.blend.format.r8g8b8a8_unorm.states.*` | 100 | 100 | 0 | 0 | 0 | 100.0% | 7.8s |  |
+| Pipeline (Blend RGBA16F All) | `dEQP-VK.pipeline.monolithic.blend.format.r16g16b16a16_sfloat.states.*` | 100 | 100 | 0 | 0 | 0 | 100.0% | 7.3s |  |
+| Pipeline (Blend Dual-Source RGBA8) | `dEQP-VK.pipeline.monolithic.blend.dual_source.format.r8g8b8a8_unorm.*` | 98 | 98 | 0 | 0 | 0 | 100.0% | 8.0s |  |
+| Pipeline (Depth D16_UNORM All) | `dEQP-VK.pipeline.monolithic.depth.format.d16_unorm.compare_ops.*` | 445 | 445 | 0 | 0 | 0 | 100.0% | 17.0s |  |
+| Pipeline (Depth D24S8 All) | `dEQP-VK.pipeline.monolithic.depth.format.d24_unorm_s8_uint.compare_ops.*` | 445 | 445 | 0 | 0 | 0 | 100.0% | 14.5s |  |
+| Pipeline (Depth D32_SFLOAT All) | `dEQP-VK.pipeline.monolithic.depth.format.d32_sfloat.compare_ops.*` | 445 | 445 | 0 | 0 | 0 | 100.0% | 14.3s |  |
+| Pipeline (Depth D32FS8 All) | `dEQP-VK.pipeline.monolithic.depth.format.d32_sfloat_s8_uint.compare_ops.*` | 445 | 445 | 0 | 0 | 0 | 100.0% | 14.5s |  |
+| Pipeline (Stencil S8_UINT Full) | `dEQP-VK.pipeline.monolithic.stencil.format.s8_uint.states.*` | 4096 | 4096 | 0 | 0 | 0 | 100.0% | 167.1s |  |
+| Pipeline (Stencil D24S8 Full) | `dEQP-VK.pipeline.monolithic.stencil.format.d24_unorm_s8_uint.states.*` | 4096 | 4096 | 0 | 0 | 0 | 100.0% | 122.3s |  |
+| Pipeline (Stencil D32FS8 Full) | `dEQP-VK.pipeline.monolithic.stencil.format.d32_sfloat_s8_uint.states.*` | 4096 | 4096 | 0 | 0 | 0 | 100.0% | 122.3s |  |
+| Rasterization (Fill Rules) | `dEQP-VK.rasterization.fill_rules.*` | 5 | 5 | 0 | 0 | 0 | 100.0% | 3.0s |  |
+| Rasterization (Culling) | `dEQP-VK.rasterization.culling.*` | 43 | 43 | 0 | 0 | 0 | 100.0% | 3.3s |  |
+| Rasterization (Primitives) | `dEQP-VK.rasterization.primitives.*` | 219 | 211 | 0 | 8 | 0 | 100.0% | 12.5s |  |
+| Rasterization (Flatshading) | `dEQP-VK.rasterization.flatshading.*` | 15 | 15 | 0 | 0 | 0 | 100.0% | 5.8s |  |
+| Rasterization (Provoking Vertex) | `dEQP-VK.rasterization.provoking_vertex.*` | 63 | 63 | 0 | 0 | 0 | 100.0% | 3.2s |  |
+| Clipping (User Clip/Cull Dist) | `dEQP-VK.clipping.user_defined.*` | 256 | 256 | 0 | 0 | 0 | 100.0% | 7.8s |  |
+| Geometry Shaders (Basic) | `dEQP-VK.geometry.basic.*` | 16 | 16 | 0 | 0 | 0 | 100.0% | 4.5s |  |
+| Tessellation (Primitive Discard) | `dEQP-VK.tessellation.primitive_discard.*` | 44 | 44 | 0 | 0 | 0 | 100.0% | 4.5s |  |
+| GLSL (Binary Add Operators) | `dEQP-VK.glsl.operator.binary_operator.add.*` | 120 | 120 | 0 | 0 | 0 | 100.0% | 13.5s |  |
+| GLSL (Derivatives dFdx/dFdy/fw) | `dEQP-VK.glsl.derivate.*.fbo_float.*` | 132 | 132 | 0 | 0 | 0 | 100.0% | 13.3s |  |
+| Query Pool (Occlusion Basic) | `dEQP-VK.query_pool.occlusion_query.basic_*` | 2 | 2 | 0 | 0 | 0 | 100.0% | 3.0s |  |
+| Synchronization (Smoke+Barriers) | `dEQP-VK.synchronization.smoke.*` | 3 | 3 | 0 | 0 | 0 | 100.0% | 9.8s |  |
+| Synchronization (Sem+Copy) | `dEQP-VK.synchronization.op.single_queue.binary_semaphore.write_clear_color_image_read_copy_image_to_buffer*` | 7 | 7 | 0 | 0 | 0 | 100.0% | 3.0s |  |
+| Compute Shaders (Basic All) | `dEQP-VK.compute.pipeline.basic.*` | 51 | 51 | 0 | 0 | 0 | 100.0% | 6.0s |  |
 
 ## Sampled Known Failures & Open Work Items
 
