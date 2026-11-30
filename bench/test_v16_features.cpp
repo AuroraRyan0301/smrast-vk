@@ -181,6 +181,7 @@ struct PipeCfg {
     VkStencilOpState stn_front{};
     VkStencilOpState stn_back{};
     VkBool32 blend = VK_FALSE;
+    bool additive_blend = false;
     VkColorComponentFlags write_mask = 0xF;
     bool has_color_att = true;
     bool has_vb = true;
@@ -231,11 +232,11 @@ static VkPipeline make_pipe(VkDevice dev, VkRenderPass rp, VkPipelineLayout pl,
     VkPipelineColorBlendAttachmentState cba{};
     cba.colorWriteMask = c.write_mask;
     cba.blendEnable = c.blend;
-    cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
-    cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    cba.srcColorBlendFactor = c.additive_blend ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_SRC_ALPHA;
+    cba.dstColorBlendFactor = c.additive_blend ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
     cba.colorBlendOp = VK_BLEND_OP_ADD;
     cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-    cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    cba.dstAlphaBlendFactor = c.additive_blend ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ZERO;
     cba.alphaBlendOp = VK_BLEND_OP_ADD;
     VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cb.attachmentCount = c.has_color_att ? 1u : 0u;
@@ -1204,6 +1205,299 @@ int main(int argc, char** argv) {
         destroy_buf(dev, cs_ssbo); destroy_buf(dev, vb4); destroy_buf(dev, ib4);
         vkDestroyFramebuffer(dev, fb, nullptr); vkDestroyRenderPass(dev, rp, nullptr);
         destroy_img(dev, col); destroy_img(dev, dep); destroy_buf(dev, rb);
+    }
+
+    // =========================================================================
+    // TEST 5 (v1.9): Coalesced Deferred Lighting Stencil-Volume + Additive Shade
+    //   20 overlapping indexed cube light volumes (per-light UBOs -> VS BDA + FS BDA,
+    //   10+ overlapping lights on center pixels -> 5-bit sp_k multi-layer vis_buf,
+    //   foreground/background/sky stencil & depth rejection, near-plane clipping,
+    //   plus exact final stencil buffer readback!)
+    // =========================================================================
+    {
+        const uint32_t W = 128, H = 128;
+        const uint32_t N_LIGHTS = 20;
+        ImgObj col = make_img(pd, dev, W, H, VK_FORMAT_R8G8B8A8_UNORM,
+                              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+        ImgObj dep = make_img(pd, dev, W, H, VK_FORMAT_D32_SFLOAT_S8_UINT,
+                              VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                              VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+        BufObj rb_col = make_buf(pd, dev, (VkDeviceSize)W * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        BufObj rb_stn = make_buf(pd, dev, (VkDeviceSize)W * H, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        VkRenderPass rp = make_rp(dev, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_D32_SFLOAT_S8_UINT, true, true);
+        VkFramebuffer fb = make_fb(dev, rp, W, H, col.view, dep.view);
+
+        // Descriptor set layout: set 0, binding 0 = per-light UBO (used in BOTH VS and FS!)
+        VkDescriptorSetLayoutBinding dslb{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
+                                          VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dslb};
+        VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+        VK_CHK(vkCreateDescriptorSetLayout(dev, &dslci, nullptr, &dsl));
+        VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl, 0, nullptr};
+        VkPipelineLayout pl = VK_NULL_HANDLE;
+        VK_CHK(vkCreatePipelineLayout(dev, &plci, nullptr, &pl));
+        VkPipelineLayoutCreateInfo pl_plain_ci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        VkPipelineLayout pl_plain = VK_NULL_HANDLE;
+        VK_CHK(vkCreatePipelineLayout(dev, &pl_plain_ci, nullptr, &pl_plain));
+
+        VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, N_LIGHTS};
+        VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, N_LIGHTS, 1, &dps};
+        VkDescriptorPool dpool = VK_NULL_HANDLE;
+        VK_CHK(vkCreateDescriptorPool(dev, &dpci, nullptr, &dpool));
+
+        struct LightUbo {
+            float xy_minmax[4]; // x0, y0, x1, y1 in NDC
+            float z_minmax[4];  // z0, z1, 0, 0
+            float color[4];     // additive RGBA
+        };
+        std::vector<BufObj> ubos(N_LIGHTS);
+        std::vector<VkDescriptorSet> dsets(N_LIGHTS, VK_NULL_HANDLE);
+        std::vector<LightUbo> ldata(N_LIGHTS);
+        for (uint32_t i = 0; i < N_LIGHTS; ++i) {
+            LightUbo u{};
+            if (i < 16u) {
+                // 4x4 overlapping grid covering [0..112, 0..112] (each tile spans 0.90 in NDC so center gets ~12 hits!)
+                uint32_t gx = i % 4u, gy = i / 4u;
+                float cx = -0.60f + gx * 0.36f;
+                float cy = -0.60f + gy * 0.36f;
+                u.xy_minmax[0] = cx - 0.50f; u.xy_minmax[1] = cy - 0.50f;
+                u.xy_minmax[2] = cx + 0.50f; u.xy_minmax[3] = cy + 0.50f;
+                u.z_minmax[0] = 0.25f; u.z_minmax[1] = 0.75f;
+                u.color[0] = 0.03f + 0.005f * (float)gx;
+                u.color[1] = 0.02f + 0.005f * (float)gy;
+                u.color[2] = 0.015f;
+                u.color[3] = 0.0f;
+            } else if (i < 19u) {
+                // 3 extra overlapping central lights covering [-0.45..0.45]^2
+                float d = (float)(i - 16u) * 0.05f;
+                u.xy_minmax[0] = -0.45f + d; u.xy_minmax[1] = -0.45f + d;
+                u.xy_minmax[2] =  0.45f + d; u.xy_minmax[3] =  0.45f + d;
+                u.z_minmax[0] = 0.28f; u.z_minmax[1] = 0.72f;
+                u.color[0] = 0.04f; u.color[1] = 0.05f; u.color[2] = 0.06f; u.color[3] = 0.0f;
+            } else {
+                // Light 19: camera-inside-volume near-plane clipped cube (z_min = -0.20, z_max = 0.78) on [-0.30..0.35]^2
+                u.xy_minmax[0] = -0.30f; u.xy_minmax[1] = -0.30f;
+                u.xy_minmax[2] =  0.35f; u.xy_minmax[3] =  0.35f;
+                u.z_minmax[0] = -0.20f; u.z_minmax[1] = 0.78f;
+                u.color[0] = 0.12f; u.color[1] = 0.04f; u.color[2] = 0.08f; u.color[3] = 0.0f;
+            }
+            ldata[i] = u;
+            ubos[i] = make_buf(pd, dev, sizeof(LightUbo), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+            memcpy(ubos[i].ptr, &u, sizeof(LightUbo));
+            VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dpool, 1, &dsl};
+            VK_CHK(vkAllocateDescriptorSets(dev, &dsai, &dsets[i]));
+            VkDescriptorBufferInfo dbi{ubos[i].buf, 0, sizeof(LightUbo)};
+            VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets[i], 0, 0, 1,
+                                     VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &dbi, nullptr};
+            vkUpdateDescriptorSets(dev, 1, &wds, 0, nullptr);
+        }
+
+        const char* vs_scene = R"(
+            #version 450
+            layout(location=0) in vec4 aPos;
+            void main() { gl_Position = aPos; }
+        )";
+        const char* fs_scene = R"(
+            #version 450
+            layout(location=0) out vec4 oCol;
+            void main() { oCol = vec4(0.05, 0.05, 0.08, 1.0); }
+        )";
+        const char* vs_light = R"(
+            #version 450
+            layout(location=0) in vec4 aPos; // unit cube in [0..1]^3
+            layout(set=0, binding=0) uniform LU {
+                vec4 xy_minmax;
+                vec4 z_minmax;
+                vec4 color;
+            } u;
+            void main() {
+                float x = mix(u.xy_minmax.x, u.xy_minmax.z, aPos.x);
+                float y = mix(u.xy_minmax.y, u.xy_minmax.w, aPos.y);
+                float z = mix(u.z_minmax.x,  u.z_minmax.y,  aPos.z);
+                gl_Position = vec4(x, y, z, 1.0);
+            }
+        )";
+        const char* fs_light = R"(
+            #version 450
+            layout(set=0, binding=0) uniform LU {
+                vec4 xy_minmax;
+                vec4 z_minmax;
+                vec4 color;
+            } u;
+            layout(location=0) out vec4 oCol;
+            void main() { oCol = u.color; }
+        )";
+        VkShaderModule sm_vs_sc = make_mod(dev, vs_scene, "vert");
+        VkShaderModule sm_fs_sc = make_mod(dev, fs_scene, "frag");
+        VkShaderModule sm_vs_lt = make_mod(dev, vs_light, "vert");
+        VkShaderModule sm_fs_lt = make_mod(dev, fs_light, "frag");
+
+        // Scene G-Buffer prepass: writes depth + sets stencil bit 2 (0x04)
+        PipeCfg cfg_sc;
+        cfg_sc.vb_stride = 16; cfg_sc.vb_pos_only = true;
+        cfg_sc.depth_test = VK_TRUE; cfg_sc.depth_write = VK_TRUE; cfg_sc.depth_op = VK_COMPARE_OP_ALWAYS;
+        cfg_sc.stencil_test = VK_TRUE;
+        cfg_sc.stn_front = {VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS, 0xFF, 0x04, 0x04};
+        cfg_sc.stn_back  = cfg_sc.stn_front;
+        VkPipeline p_scene = make_pipe(dev, rp, pl_plain, sm_vs_sc, sm_fs_sc, W, H, cfg_sc);
+
+        // Light Mark A_p: cull=FRONT (back faces at z1), GREATER depth test, pass=REPLACE(1) dfail=ZERO wm=0x01, write_mask=0
+        PipeCfg cfg_mark;
+        cfg_mark.vb_stride = 16; cfg_mark.vb_pos_only = true;
+        cfg_mark.cull = VK_CULL_MODE_FRONT_BIT;
+        cfg_mark.depth_test = VK_TRUE; cfg_mark.depth_write = VK_FALSE; cfg_mark.depth_op = VK_COMPARE_OP_GREATER;
+        cfg_mark.stencil_test = VK_TRUE;
+        cfg_mark.stn_front = {VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_ZERO, VK_COMPARE_OP_ALWAYS, 0xFF, 0x01, 0x01};
+        cfg_mark.stn_back  = cfg_mark.stn_front;
+        cfg_mark.write_mask = 0x0;
+        VkPipeline p_mark = make_pipe(dev, rp, pl, sm_vs_lt, VK_NULL_HANDLE, W, H, cfg_mark);
+
+        // Light Shade B_p: cull=BACK (front faces at z0), LESS depth test, EQUAL(0x05) cm=0x05 wm=0, additive ONE+ONE
+        PipeCfg cfg_shade;
+        cfg_shade.vb_stride = 16; cfg_shade.vb_pos_only = true;
+        cfg_shade.cull = VK_CULL_MODE_BACK_BIT;
+        cfg_shade.depth_test = VK_TRUE; cfg_shade.depth_write = VK_FALSE; cfg_shade.depth_op = VK_COMPARE_OP_LESS;
+        cfg_shade.stencil_test = VK_TRUE;
+        cfg_shade.stn_front = {VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_EQUAL, 0x05, 0x00, 0x05};
+        cfg_shade.stn_back  = cfg_shade.stn_front;
+        cfg_shade.blend = VK_TRUE; cfg_shade.additive_blend = true;
+        VkPipeline p_shade = make_pipe(dev, rp, pl, sm_vs_lt, sm_fs_lt, W, H, cfg_shade);
+
+        // Scene quads: main [0..96, 0..96] z=0.50, foreground [0..32, 0..32] z=0.15, background [0..32, 64..96] z=0.85
+        auto push_quad = [](std::vector<float>& v, float x0, float y0, float x1, float y1, float z) {
+            float q[6][4] = {
+                {x0,y0,z,1}, {x0,y1,z,1}, {x1,y0,z,1},
+                {x1,y0,z,1}, {x0,y1,z,1}, {x1,y1,z,1}
+            };
+            for (int k = 0; k < 6; ++k) v.insert(v.end(), q[k], q[k] + 4);
+        };
+        std::vector<float> sc_v;
+        push_quad(sc_v, -1.0f, -1.0f,  0.5f,  0.5f, 0.50f); // [0..96, 0..96] z=0.50
+        push_quad(sc_v, -1.0f, -1.0f, -0.5f, -0.5f, 0.15f); // [0..32, 0..32] z=0.15 (foreground!)
+        push_quad(sc_v, -1.0f,  0.0f, -0.5f,  0.5f, 0.85f); // [0..32, 64..96] z=0.85 (background!)
+        BufObj vb_sc = make_buf(pd, dev, sc_v.size() * sizeof(float), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+        memcpy(vb_sc.ptr, sc_v.data(), sc_v.size() * sizeof(float));
+
+        // Indexed unit cube [0..1]^3 with CCW outward-facing triangles in Vulkan NDC (+Y down):
+        // Front face (z=0): (0,0,0),(0,1,0),(1,1,0) has cross((0,1),(1,1)) = -1 < 0 -> wait, check Vulkan CCW with +Y down:
+        // In screen coords (x right, y down), cross = (s1.x-s0.x)*(s2.y-s0.y) - (s1.y-s0.y)*(s2.x-s0.x).
+        // Front face is CCW when area < 0! (0,0)->(1,0)->(0,1) has (1)*(1) - 0 = +1 (CW); (0,0)->(0,1)->(1,0) has 0 - 1 = -1 (CCW!).
+        const float cube_v[8][4] = {
+            {0,0,0,1}, {1,0,0,1}, {1,1,0,1}, {0,1,0,1}, // z=0 (front, near)
+            {0,0,1,1}, {1,0,1,1}, {1,1,1,1}, {0,1,1,1}, // z=1 (back, far)
+        };
+        // Outward-facing CCW (front face z=0 is CCW from -Z; back face z=1 is CW from -Z so culled by BACK, kept by FRONT!)
+        const uint16_t cube_i[36] = {
+            0,3,2, 0,2,1, // z=0 (front: CCW -> area < 0 -> FRONT face!)
+            4,5,6, 4,6,7, // z=1 (back:  CW  -> area > 0 -> BACK face!)
+            0,4,7, 0,7,3, // x=0 (left)
+            1,2,6, 1,6,5, // x=1 (right)
+            0,1,5, 0,5,4, // y=0 (top)
+            3,7,6, 3,6,2  // y=1 (bottom)
+        };
+        BufObj vb_cube = make_buf(pd, dev, sizeof(cube_v), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+        memcpy(vb_cube.ptr, cube_v, sizeof(cube_v));
+        BufObj ib_cube = make_buf(pd, dev, sizeof(cube_i), VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+        memcpy(ib_cube.ptr, cube_i, sizeof(cube_i));
+
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        VK_CHK(vkBeginCommandBuffer(cb, &bi));
+        VkClearValue cv[2]; cv[0].color = {{0,0,0,1}}; cv[1].depthStencil = {1.0f, 0};
+        VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, rp, fb, {{0, 0}, {W, H}}, 2, cv};
+        vkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        VkDeviceSize off = 0;
+
+        // 1) Scene geometry prepass
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p_scene);
+        vkCmdBindVertexBuffers(cb, 0, 1, &vb_sc.buf, &off);
+        vkCmdDraw(cb, (uint32_t)(sc_v.size() / 4), 1, 0, 0);
+
+        // 2) 20 consecutive (Mark A_p, Shade B_p) deferred light volume pairs!
+        vkCmdBindVertexBuffers(cb, 0, 1, &vb_cube.buf, &off);
+        vkCmdBindIndexBuffer(cb, ib_cube.buf, 0, VK_INDEX_TYPE_UINT16);
+        for (uint32_t i = 0; i < N_LIGHTS; ++i) {
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &dsets[i], 0, nullptr);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p_mark);
+            vkCmdDrawIndexed(cb, 36, 1, 0, 0, 0);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p_shade);
+            vkCmdDrawIndexed(cb, 36, 1, 0, 0, 0);
+        }
+
+        vkCmdEndRenderPass(cb);
+        copy_img_to_buf(cb, col.img, rb_col.buf, W, H, VK_IMAGE_ASPECT_COLOR_BIT);
+        copy_img_to_buf(cb, dep.img, rb_stn.buf, W, H, VK_IMAGE_ASPECT_STENCIL_BIT);
+        VK_CHK(vkEndCommandBuffer(cb));
+        submit_and_wait(dev, q, cb, fence);
+
+        const uint8_t* px = (const uint8_t*)rb_col.ptr;
+        const uint8_t* st = (const uint8_t*)rb_stn.ptr;
+        bool t5_ok = true;
+        // Compute exact expected additive color at any scene pixel (x, y)
+        auto exp_col_at = [&](uint32_t x, uint32_t y, float z_sc, bool has_geo, float out_c[3]) {
+            out_c[0] = has_geo ? 0.05f : 0.0f;
+            out_c[1] = has_geo ? 0.05f : 0.0f;
+            out_c[2] = has_geo ? 0.08f : 0.0f;
+            if (!has_geo) return;
+            float nx = ((float)x + 0.5f) / (float)W * 2.0f - 1.0f;
+            float ny = ((float)y + 0.5f) / (float)H * 2.0f - 1.0f;
+            for (uint32_t i = 0; i < N_LIGHTS; ++i) {
+                const auto& u = ldata[i];
+                if (nx >= u.xy_minmax[0] && nx <= u.xy_minmax[2] &&
+                    ny >= u.xy_minmax[1] && ny <= u.xy_minmax[3]) {
+                    bool mark_pass = (u.z_minmax[1] > z_sc);
+                    // Light 19 has z0 = -0.20 (behind near plane z=0 -> clipped out on front face? Wait: cube z=0 front face is at z=-0.20 -> clipped!)
+                    bool shade_z = (u.z_minmax[0] >= 0.0f) && (u.z_minmax[0] < z_sc);
+                    if (mark_pass && shade_z) {
+                        out_c[0] += u.color[0]; out_c[1] += u.color[1]; out_c[2] += u.color[2];
+                    }
+                }
+            }
+        };
+        float ec[3];
+        // Foreground (16, 16) z=0.15 -> unlit base scene (13, 13, 20, 255)
+        t5_ok &= px_near(px, W, 16, 16, 13, 13, 20, 255, 2, "5_foreground_unlit");
+        // Background (16, 80) z=0.85 -> unlit base scene (13, 13, 20, 255)
+        t5_ok &= px_near(px, W, 16, 80, 13, 13, 20, 255, 2, "5_background_unlit");
+        // Sky (112, 112) -> black (0, 0, 0, 255) and stencil == 0x00!
+        t5_ok &= px_near(px, W, 112, 112, 0, 0, 0, 255, 1, "5_sky_unlit");
+        if (st[112 * W + 112] != 0x00u) {
+            fprintf(stderr, "  STENCIL MISMATCH [5_sky_stn]: got=0x%02x exp=0x00\n", st[112 * W + 112]);
+            t5_ok = false;
+        }
+        // Center (64, 64) z=0.50 -> lit by ~12+ overlapping lights + final stencil == 0x05 (from Light 19 back face at z=0.78!)
+        exp_col_at(64, 64, 0.50f, true, ec);
+        t5_ok &= px_near(px, W, 64, 64, (int)lroundf(ec[0]*255), (int)lroundf(ec[1]*255), (int)lroundf(ec[2]*255), 255, 4, "5_center_multi_lit");
+        if (st[64 * W + 64] != 0x05u) {
+            fprintf(stderr, "  STENCIL MISMATCH [5_center_stn]: got=0x%02x exp=0x05\n", st[64 * W + 64]);
+            t5_ok = false;
+        }
+        // Background (16, 80) z=0.85 -> final stencil == 0x04 (bit 0 cleared to 0 by depthFail=ZERO, bit 2 preserved!)
+        if (st[80 * W + 16] != 0x04u) {
+            fprintf(stderr, "  STENCIL MISMATCH [5_bg_stn]: got=0x%02x exp=0x04\n", st[80 * W + 16]);
+            t5_ok = false;
+        }
+        // Expand stencil to RGBA for 0-diff dump verification against Reference & PTX=0!
+        std::vector<uint8_t> st_rgba((size_t)W * H * 4);
+        for (size_t i = 0; i < (size_t)W * H; ++i) {
+            st_rgba[i*4+0] = st[i]; st_rgba[i*4+1] = st[i]; st_rgba[i*4+2] = st[i]; st_rgba[i*4+3] = 255;
+        }
+        append_dump(dump_bytes, px, (size_t)W * H * 4);
+        append_dump(dump_bytes, st_rgba.data(), st_rgba.size());
+        printf("[Test 5] v1.9 Coalesced Deferred Lighting (20 Lights + Multi-Layer + Stencil): %s (col=0x%08x stn=0x%08x)\n",
+               t5_ok ? "PASS" : "FAIL", fnv1a(px, (size_t)W * H * 4), fnv1a(st, (size_t)W * H));
+        all_ok &= t5_ok;
+
+        vkDestroyPipeline(dev, p_scene, nullptr);
+        vkDestroyPipeline(dev, p_mark, nullptr);
+        vkDestroyPipeline(dev, p_shade, nullptr);
+        vkDestroyShaderModule(dev, sm_vs_sc, nullptr); vkDestroyShaderModule(dev, sm_fs_sc, nullptr);
+        vkDestroyShaderModule(dev, sm_vs_lt, nullptr); vkDestroyShaderModule(dev, sm_fs_lt, nullptr);
+        vkDestroyPipelineLayout(dev, pl, nullptr); vkDestroyPipelineLayout(dev, pl_plain, nullptr);
+        vkDestroyDescriptorPool(dev, dpool, nullptr); vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
+        for (auto& u : ubos) destroy_buf(dev, u);
+        destroy_buf(dev, vb_sc); destroy_buf(dev, vb_cube); destroy_buf(dev, ib_cube);
+        vkDestroyFramebuffer(dev, fb, nullptr); vkDestroyRenderPass(dev, rp, nullptr);
+        destroy_img(dev, col); destroy_img(dev, dep); destroy_buf(dev, rb_col); destroy_buf(dev, rb_stn);
     }
 
     if (!dump_path.empty()) {

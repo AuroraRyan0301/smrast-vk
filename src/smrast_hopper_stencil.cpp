@@ -1639,6 +1639,865 @@ EXIT:
 }
 )PTX";
 
+// ============================================================================
+// PTX MODULE 3: hopper_deferred_light_fine (sm_90a, PTX 8.2, 0 B .local)
+//   Coalesces N consecutive (Stencil Mark A_p, Additive Light Shade B_p) pairs
+//   into 1 single Fine rasterization pass:
+//     - Loads depth & stencil ONCE per active 16x16 tile into registers
+//     - O(total) parallel SMEM linked-list bucketing by draw_id (0..2N-1)
+//     - Loops ONLY over active pairs p touching this tile in exact API order
+//     - Simulates A_p (Mark) in-register with exact max-tid ordering
+//     - Tile-wide early-stencil skip before loading B_p (Shade) triangles
+//     - Emits passing B_p layers to vis_buf[0..K_MAX-1] + writes final stencil ONCE
+//     - Compacts surviving shade tiles to active_tiles[num_tiles..] / disp_cmds[4200]
+// ============================================================================
+static const char* kPtxDeferredLightFine = R"PTX(
+.version 8.2
+.target sm_90a
+.address_size 64
+
+.visible .entry hopper_deferred_light_fine(
+    .param .u64 p_tris,
+    .param .u64 p_tile_counts,
+    .param .u64 p_tile_bins,
+    .param .u64 p_vis,
+    .param .u64 p_depth,
+    .param .u64 p_stencil,
+    .param .u64 p_active_tiles,
+    .param .u64 p_disp_cmds,
+    .param .u32 p_width,
+    .param .u32 p_height,
+    .param .u32 p_tiles_x,
+    .param .u32 p_tiles_y,
+    .param .u32 p_max_tris,
+    .param .u32 p_meta_idx,
+    .param .u32 p_num_pairs,
+    .param .u32 p_max_layers,
+    .param .u32 p_dop_packed,
+    .param .u32 p_mark_stn_f,
+    .param .u32 p_mark_stn_b,
+    .param .u32 p_mark_stn_refs,
+    .param .u32 p_shade_stn_f,
+    .param .u32 p_shade_stn_b,
+    .param .u32 p_shade_stn_refs
+)
+.reqntid 256, 1, 1
+.minnctapersm 2
+{
+    .shared .align 4  .u32 s_head[128];     // 512 B
+    .shared .align 4  .u32 s_tids[2048];    // 8192 B
+    .shared .align 4  .u32 s_next[2048];    // 8192 B
+    .shared .align 16 .b8  s_e0[1024];      // 1024 B
+    .shared .align 16 .b8  s_e1[1024];      // 1024 B
+    .shared .align 16 .b8  s_e2[1024];      // 1024 B
+    .shared .align 16 .b8  s_zinv[1024];    // 1024 B
+    .shared .align 4  .u32 s_mb[64];        // 256 B
+    .shared .align 4  .u32 s_tid_tl[64];    // 256 B
+    .shared .align 4  .u32 s_list_tids[64]; // 256 B
+    .shared .align 4  .u32 s_sub[16];       // 64 B
+    .shared .align 4  .u32 s_work_idx;
+    .shared .align 4  .u32 s_plo;
+    .shared .align 4  .u32 s_phi;
+    .shared .align 4  .u32 s_cur_node;
+    .shared .align 4  .u32 s_batch_cnt;
+    .shared .align 4  .u32 s_valid_cnt;
+    .shared .align 4  .u32 s_any_pass;
+    .shared .align 4  .u32 s_any_shade;
+
+    .reg .u64 %rd<16>;
+    .reg .u32 %r<96>;
+    .reg .s32 %rs<6>;
+    .reg .f32 %f<48>;
+    .reg .pred %p<20>;
+
+    ld.param.u64 %rd1, [p_tris];
+    ld.param.u64 %rd2, [p_tile_counts];
+    ld.param.u64 %rd3, [p_tile_bins];
+    ld.param.u64 %rd4, [p_vis];
+    ld.param.u64 %rd5, [p_depth];
+    ld.param.u64 %rd6, [p_stencil];
+    ld.param.u64 %rd7, [p_active_tiles];
+    ld.param.u64 %rd8, [p_disp_cmds];
+
+    ld.param.u32 %r1,  [p_width];
+    ld.param.u32 %r2,  [p_height];
+    ld.param.u32 %r3,  [p_tiles_x];
+    ld.param.u32 %r4,  [p_tiles_y];
+    ld.param.u32 %r6,  [p_max_tris];
+    ld.param.u32 %r7,  [p_num_pairs];
+    ld.param.u32 %r8,  [p_max_layers];
+    ld.param.u32 %r15, [p_dop_packed];
+
+    mul.lo.u32 %r5,  %r3, %r4;    // num_tiles = tx * ty
+    mul.lo.u32 %r16, %r1, %r2;    // layer_stride = W * H
+    min.u32    %r6,  %r6, 2048;   // cap tile_bins to SMEM capacity
+
+    // 8x4 Warp-Coherent 2D Sub-Tile Thread Mapping
+    mov.u32 %r9,  %tid.x;         // lid (0..255)
+    shr.u32 %r10, %r9, 5;         // sub (0..7)
+    and.b32 %r11, %r9, 31;        // lane (0..31)
+    and.b32 %r12, %r11, 7;
+    and.b32 %r36, %r10, 1; shl.b32 %r36, %r36, 3; or.b32 %r12, %r12, %r36; // lx (0..15)
+    shr.u32 %r13, %r11, 3;
+    shr.u32 %r36, %r10, 1; shl.b32 %r36, %r36, 2; or.b32 %r13, %r13, %r36; // ly (0..15)
+
+    and.b32 %r32, %r15, 7;                         // mark_dop
+    shr.u32 %r33, %r15, 4; and.b32 %r33, %r33, 7;  // shade_dop
+    and.b32 %r36, %r15, 1024; setp.ne.u32 %p10, %r36, 0; // direct_2d
+    and.b32 %r36, %r15, 256;  setp.ne.u32 %p11, %r36, 0; // mark_dtest
+    and.b32 %r36, %r15, 512;  setp.ne.u32 %p12, %r36, 0; // shade_dtest
+    and.b32 %r36, %r15, 2048; setp.ne.u32 %p15, %r36, 0; // mark_comm_mode (1=apply-all commutative, 0=max-tid overwrite)
+
+    // Persistent Work-Stealing over active tiles (disp_cmds[8] or num_tiles if direct_2d)
+    @%p10  mov.u32 %r14, %r5;
+    @!%p10 ld.global.u32 %r14, [%rd8+32];
+    min.u32 %r14, %r14, %r5;
+    setp.eq.u32 %p1, %r14, 0;
+    @%p1 bra DL_EXIT;
+
+DL_WS_LOOP:
+    setp.ne.u32 %p1, %r9, 0;
+    @%p1 bra DL_WS_WAIT;
+        // SM_DC_WS_FINE_0 = 4224 -> offset 16896
+        atom.global.add.u32 %r36, [%rd8+16896], 1;
+        st.shared.u32 [s_work_idx], %r36;
+DL_WS_WAIT:
+    bar.sync 0;
+    ld.shared.u32 %r36, [s_work_idx];
+    setp.ge.u32 %p1, %r36, %r14;
+    @%p1 bra DL_EXIT;
+
+    @%p10 mov.u32 %r17, %r36;
+    @!%p10 mul.wide.u32 %rd9, %r36, 4;
+    @!%p10 add.u64 %rd9, %rd7, %rd9;
+    @!%p10 ld.global.nc.u32 %r17, [%rd9]; // tile_id
+    setp.ge.u32 %p1, %r17, %r5;
+    @%p1 bra DL_NEXT_TILE;
+
+    mul.wide.u32 %rd9, %r17, 4;
+    add.u64 %rd9, %rd2, %rd9;
+    ld.global.u32 %r21, [%rd9];
+    min.u32 %r21, %r21, %r6;      // total tris in this tile (capped <= 2048)
+    setp.ne.u32 %p1, %r21, 0;
+    @%p1 bra DL_TILE_START;
+        @%p10 bra DL_NEXT_TILE;
+        setp.ne.u32 %p1, %r9, 0; @%p1 bra DL_NEXT_TILE;
+        ld.param.u32 %r36, [p_meta_idx];
+        add.u32 %r36, %r36, 8; add.u32 %r36, %r36, %r17;
+        mul.wide.u32 %rd9, %r36, 4; add.u64 %rd9, %rd2, %rd9;
+        st.global.u32 [%rd9], 0;
+        bra DL_NEXT_TILE;
+
+DL_TILE_START:
+    div.u32 %r37, %r17, %r3;      // tile_y
+    mul.lo.u32 %r36, %r37, %r3;
+    sub.u32 %r36, %r17, %r36;     // tile_x
+    shl.b32 %r18, %r36, 4;        // tx0_i
+    shl.b32 %r19, %r37, 4;        // ty0_i
+    add.u32 %r38, %r18, %r12;     // px
+    add.u32 %r39, %r19, %r13;     // py
+    setp.lt.u32 %p13, %r38, %r1;
+    setp.lt.u32 %p1,  %r39, %r2;
+    and.pred %p13, %p13, %p1;     // in_bounds
+    mad.lo.u32 %r20, %r39, %r1, %r38;
+    selp.u32 %r20, %r20, 0, %p13; // pidx
+    cvt.rn.f32.u32 %f6, %r38; add.f32 %f6, %f6, 0f3F000000; // fx
+    cvt.rn.f32.u32 %f7, %r39; add.f32 %f7, %f7, 0f3F000000; // fy
+
+    // Load depth & stencil ONCE per tile into registers!
+    mov.f32 %f3, 0f00000000;
+    mov.u32 %r22, 0;
+    @!%p13 bra DL_INIT_BUCKETS;
+        mul.wide.u32 %rd9, %r20, 4;
+        add.u64 %rd10, %rd6, %rd9;
+        ld.global.u32 %r22, [%rd10];
+        and.b32 %r22, %r22, 255;  // orig_stn
+        or.pred %p1, %p11, %p12;
+        @!%p1 bra DL_INIT_BUCKETS;
+            add.u64 %rd10, %rd5, %rd9;
+            ld.global.nc.f32 %f3, [%rd10];
+
+DL_INIT_BUCKETS:
+    mov.u32 %r23, %r22;           // stn_reg = orig_stn
+    mov.u32 %r24, 0;              // layer_cnt = 0
+
+    // Init s_head[0..2N-1] = 0xFFFFFFFF & pair bitmasks = 0
+    shl.b32 %r36, %r7, 1;         // 2 * N
+    setp.lt.u32 %p1, %r9, %r36;
+    @!%p1 bra DL_INIT_B0;
+        shl.b32 %r37, %r9, 2;
+        mov.u32 %r38, s_head; add.u32 %r38, %r38, %r37;
+        st.shared.u32 [%r38], 0xFFFFFFFF;
+DL_INIT_B0:
+    setp.ne.u32 %p1, %r9, 0;
+    @%p1 bra DL_BUCKET_BAR0;
+        st.shared.u32 [s_plo], 0;
+        st.shared.u32 [s_phi], 0;
+        st.shared.u32 [s_any_shade], 0;
+DL_BUCKET_BAR0:
+    bar.sync 0;
+
+    // Parallel O(total) linked-list bucketing of tile_bins by draw_id (0..2N-1)
+    ld.param.u32 %r37, [p_max_tris];
+    mul.lo.u32 %r38, %r17, %r37;  // bin_base = tile_id * orig_max_tris
+    mov.u32 %r39, %r9;            // i = lid
+DL_BUCKET_LOOP:
+    setp.ge.u32 %p1, %r39, %r21;
+    @%p1 bra DL_BUCKET_BAR1;
+    add.u32 %r40, %r38, %r39;
+    mul.wide.u32 %rd9, %r40, 4; add.u64 %rd9, %rd3, %rd9;
+    ld.global.nc.u32 %r41, [%rd9]; // tid
+    mul.wide.u32 %rd9, %r41, 80; add.u64 %rd9, %rd1, %rd9;
+    ld.global.nc.u32 %r42, [%rd9+76];
+    shr.u32 %r42, %r42, 16; and.b32 %r42, %r42, 0xFFF; // did
+    setp.ge.u32 %p2, %r42, %r36;  // did >= 2*N?
+    @%p2 bra DL_BUCKET_NEXT;
+        shl.b32 %r43, %r39, 2;
+        mov.u32 %r44, s_tids; add.u32 %r44, %r44, %r43; st.shared.u32 [%r44], %r41;
+        shl.b32 %r45, %r42, 2;
+        mov.u32 %r46, s_head; add.u32 %r46, %r46, %r45;
+        atom.shared.exch.b32 %r47, [%r46], %r39;
+        mov.u32 %r44, s_next; add.u32 %r44, %r44, %r43; st.shared.u32 [%r44], %r47;
+        setp.lt.u32 %p3, %r42, %r7;
+        sub.u32 %r48, %r42, %r7;
+        selp.u32 %r48, %r42, %r48, %p3; // pair p (0..N-1)
+        setp.lt.u32 %p3, %r48, 32;
+        @!%p3 bra DL_SET_PHI;
+            mov.u32 %r49, 1; shl.b32 %r49, %r49, %r48;
+            atom.shared.or.b32 %r50, [s_plo], %r49;
+            bra DL_BUCKET_NEXT;
+DL_SET_PHI:
+            sub.u32 %r48, %r48, 32;
+            mov.u32 %r49, 1; shl.b32 %r49, %r49, %r48;
+            atom.shared.or.b32 %r50, [s_phi], %r49;
+DL_BUCKET_NEXT:
+    add.u32 %r39, %r39, 256;
+    bra DL_BUCKET_LOOP;
+
+DL_BUCKET_BAR1:
+    bar.sync 0;
+    ld.shared.u32 %r25, [s_plo];
+    ld.shared.u32 %r26, [s_phi];
+
+    // --- ACTIVE PAIR LOOP (strict ascending API order p = 0..N-1, skipping empty pairs!) ---
+DL_PAIR_LOOP:
+    setp.ne.u32 %p1, %r25, 0;
+    @!%p1 bra DL_TRY_PHI;
+        brev.b32 %r36, %r25;
+        clz.b32  %r27, %r36;      // cur_p (0..31)
+        sub.u32  %r36, %r25, 1;
+        and.b32  %r25, %r25, %r36;
+        bra DL_RUN_PAIR;
+DL_TRY_PHI:
+    setp.eq.u32 %p1, %r26, 0;
+    @%p1 bra DL_TILE_EPILOGUE;
+        brev.b32 %r36, %r26;
+        clz.b32  %r27, %r36;
+        add.u32  %r27, %r27, 32;  // cur_p (32..63)
+        sub.u32  %r36, %r26, 1;
+        and.b32  %r26, %r26, %r36;
+
+DL_RUN_PAIR:
+    // =========================================================================
+    // PHASE A: Mark Draw A_p (did = cur_p) -> In-Register Stencil Update!
+    // =========================================================================
+    shl.b32 %r36, %r27, 2;
+    mov.u32 %r37, s_head; add.u32 %r37, %r37, %r36;
+    ld.shared.u32 %r38, [%r37];
+    setp.eq.u32 %p1, %r38, 0xFFFFFFFF;
+    @%p1 bra DL_PHASE_B;
+
+    setp.eq.u32 %p1, %r9, 0;
+    @%p1 st.shared.u32 [s_cur_node], %r38;
+    mov.u32 %r28, 0;              // has_a_hit = 0
+    mov.u32 %r29, 0;              // best_a_tid = 0
+    mov.u32 %r30, 0;              // best_a_dpass = 0
+    mov.u32 %r31, 0;              // best_a_front = 0
+    // Pre-evaluate Mark front/back stencil compare against stn_reg (%r23) (invariant when ALWAYS/NEVER/(wm&cm)==0!)
+    mov.u32 %r34, 0;              // a_front_ok
+    mov.u32 %r35, 0;              // a_back_ok
+    @!%p13 bra DL_A_PREBAR;
+        ld.param.u32 %r39, [p_mark_stn_f];
+        ld.param.u32 %r40, [p_mark_stn_b];
+        ld.param.u32 %r41, [p_mark_stn_refs];
+        shr.u32 %r42, %r39, 16; and.b32 %r42, %r42, 255;
+        and.b32 %r43, %r41, 255; and.b32 %r43, %r43, %r42;
+        and.b32 %r44, %r23, %r42;
+        and.b32 %r45, %r39, 7;
+        setp.eq.u32 %p1, %r45, 7; selp.u32 %r34, 1, 0, %p1;
+        setp.eq.u32 %p1, %r45, 1; setp.lt.u32 %p2, %r43, %r44; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r34, 1;
+        setp.eq.u32 %p1, %r45, 2; setp.eq.u32 %p2, %r43, %r44; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r34, 1;
+        setp.eq.u32 %p1, %r45, 3; setp.le.u32 %p2, %r43, %r44; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r34, 1;
+        setp.eq.u32 %p1, %r45, 4; setp.gt.u32 %p2, %r43, %r44; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r34, 1;
+        setp.eq.u32 %p1, %r45, 5; setp.ne.u32 %p2, %r43, %r44; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r34, 1;
+        setp.eq.u32 %p1, %r45, 6; setp.ge.u32 %p2, %r43, %r44; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r34, 1;
+        shr.u32 %r42, %r40, 16; and.b32 %r42, %r42, 255;
+        shr.u32 %r43, %r41, 8;  and.b32 %r43, %r43, 255; and.b32 %r43, %r43, %r42;
+        and.b32 %r44, %r23, %r42;
+        and.b32 %r45, %r40, 7;
+        setp.eq.u32 %p1, %r45, 7; selp.u32 %r35, 1, 0, %p1;
+        setp.eq.u32 %p1, %r45, 1; setp.lt.u32 %p2, %r43, %r44; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r35, 1;
+        setp.eq.u32 %p1, %r45, 2; setp.eq.u32 %p2, %r43, %r44; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r35, 1;
+        setp.eq.u32 %p1, %r45, 3; setp.le.u32 %p2, %r43, %r44; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r35, 1;
+        setp.eq.u32 %p1, %r45, 4; setp.gt.u32 %p2, %r43, %r44; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r35, 1;
+        setp.eq.u32 %p1, %r45, 5; setp.ne.u32 %p2, %r43, %r44; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r35, 1;
+        setp.eq.u32 %p1, %r45, 6; setp.ge.u32 %p2, %r43, %r44; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r35, 1;
+DL_A_PREBAR:
+    bar.sync 0;
+
+DL_A_CHUNK:
+    setp.ne.u32 %p1, %r9, 0; @%p1 bra DL_A_CLRSUB;
+        mov.u32 %r40, 0;
+        ld.shared.u32 %r41, [s_cur_node];
+DL_A_POP:
+        setp.eq.u32 %p2, %r41, 0xFFFFFFFF;
+        setp.ge.u32 %p3, %r40, 64; or.pred %p2, %p2, %p3;
+        @%p2 bra DL_A_POP_DONE;
+        shl.b32 %r42, %r41, 2;
+        mov.u32 %r43, s_tids; add.u32 %r43, %r43, %r42; ld.shared.u32 %r44, [%r43];
+        shl.b32 %r45, %r40, 2;
+        mov.u32 %r46, s_list_tids; add.u32 %r46, %r46, %r45; st.shared.u32 [%r46], %r44;
+        mov.u32 %r43, s_next; add.u32 %r43, %r43, %r42; ld.shared.u32 %r41, [%r43];
+        add.u32 %r40, %r40, 1;
+        bra DL_A_POP;
+DL_A_POP_DONE:
+        st.shared.u32 [s_cur_node], %r41;
+        st.shared.u32 [s_batch_cnt], %r40;
+        st.shared.u32 [s_valid_cnt], 0;
+DL_A_CLRSUB:
+    setp.lt.u32 %p1, %r9, 16; @!%p1 bra DL_A_BAR0;
+        shl.b32 %r42, %r9, 2; mov.u32 %r43, s_sub; add.u32 %r43, %r43, %r42; st.shared.u32 [%r43], 0;
+DL_A_BAR0:
+    bar.sync 0;
+    ld.shared.u32 %r40, [s_batch_cnt];
+    setp.eq.u32 %p1, %r40, 0;
+    @%p1 bra DL_A_COMMIT;
+
+    // Cooperative triangle loader (<= 64 tris)
+    setp.ge.u32 %p1, %r9, %r40; @%p1 bra DL_A_BAR1;
+        shl.b32 %r42, %r9, 2; mov.u32 %r43, s_list_tids; add.u32 %r43, %r43, %r42;
+        ld.shared.u32 %r44, [%r43]; // tid
+        mul.wide.u32 %rd9, %r44, 80; add.u64 %rd9, %rd1, %rd9;
+        ld.global.nc.v4.f32 {%f11, %f12, %f13, %f14}, [%rd9+0];
+        ld.global.nc.v4.f32 {%f15, %f16, %f17, %f18}, [%rd9+16];
+        ld.global.nc.v4.f32 {%f19, %f20, %f21, %f22}, [%rd9+32];
+        ld.global.nc.v4.f32 {%f25, %f26, %f27, %f28}, [%rd9+48];
+        ld.global.nc.u32    %r48,                     [%rd9+76];
+        and.b32 %r49, %r48, 0xFFFF;
+        cvt.rzi.s32.f32 %rs1, %f26; mov.b32 %rs5, %r18; sub.s32 %rs1, %rs1, %rs5;
+        cvt.rzi.s32.f32 %rs2, %f28; sub.s32 %rs2, %rs2, %rs5;
+        cvt.rzi.s32.f32 %rs3, %f27; mov.b32 %rs5, %r19; sub.s32 %rs3, %rs3, %rs5;
+        mov.b32 %rs4, %r49; sub.s32 %rs4, %rs4, %rs5;
+        setp.le.s32 %p1, %rs1, 15; setp.ge.s32 %p2, %rs2, 0; and.pred %p1, %p1, %p2;
+        setp.le.s32 %p2, %rs3, 15; and.pred %p1, %p1, %p2;
+        setp.ge.s32 %p2, %rs4, 0;  and.pred %p1, %p1, %p2;
+        @!%p1 bra DL_A_BAR1;
+        max.s32 %rs1, %rs1, 0; min.s32 %rs2, %rs2, 15;
+        max.s32 %rs3, %rs3, 0; min.s32 %rs4, %rs4, 15;
+        mov.b32 %r50, %rs1; mov.b32 %r51, %rs2; mov.b32 %r52, %rs3; mov.b32 %r53, %rs4;
+        shr.u32 %r54, %r48, 31; // is_front (0/1)
+        shl.b32 %r55, %r51, 4; or.b32 %r55, %r55, %r50; shl.b32 %r56, %r52, 8; or.b32 %r55, %r55, %r56;
+        shl.b32 %r56, %r53, 12; or.b32 %r55, %r55, %r56; shl.b32 %r56, %r54, 16; or.b32 %r55, %r55, %r56;
+        sub.f32 %f29, %f19, %f15; sub.f32 %f30, %f20, %f16;
+        sub.f32 %f31, %f11, %f19; sub.f32 %f32, %f12, %f20;
+        sub.f32 %f33, %f15, %f11; sub.f32 %f34, %f16, %f12;
+        setp.lt.f32 %p1, %f30, 0f00000000; setp.eq.f32 %p2, %f30, 0f00000000; setp.gt.f32 %p3, %f29, 0f00000000; and.pred %p2, %p2, %p3; or.pred %p1, %p1, %p2;
+        selp.u32 %r56, 0x20000000, 0, %p1;
+        setp.lt.f32 %p1, %f32, 0f00000000; setp.eq.f32 %p2, %f32, 0f00000000; setp.gt.f32 %p3, %f31, 0f00000000; and.pred %p2, %p2, %p3; or.pred %p1, %p1, %p2;
+        selp.u32 %r57, 0x40000000, 0, %p1; or.b32 %r56, %r56, %r57;
+        setp.lt.f32 %p1, %f34, 0f00000000; setp.eq.f32 %p2, %f34, 0f00000000; setp.gt.f32 %p3, %f33, 0f00000000; and.pred %p2, %p2, %p3; or.pred %p1, %p1, %p2;
+        selp.u32 %r57, 0x80000000, 0, %p1; or.b32 %r56, %r56, %r57;
+        and.b32 %r57, %r44, 0x1FFFFFFF; or.b32 %r56, %r56, %r57;
+        atom.shared.add.u32 %r58, [s_valid_cnt], 1;
+        shl.b32 %r59, %r58, 4;
+        setp.lt.f32 %p1, %f16, %f20; setp.eq.f32 %p2, %f16, %f20; setp.lt.f32 %p3, %f15, %f19; and.pred %p2, %p2, %p3; or.pred %p1, %p1, %p2;
+        sub.f32 %f35, %f15, %f19; neg.f32 %f35, %f35; sub.f32 %f36, %f16, %f20; neg.f32 %f36, %f36;
+        selp.f32 %f37, %f15, %f19, %p1; selp.f32 %f38, %f16, %f20, %p1; selp.f32 %f39, %f29, %f35, %p1; selp.f32 %f40, %f30, %f36, %p1;
+        mov.u32 %r60, s_e0; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f37, %f38, %f39, %f40};
+        setp.lt.f32 %p1, %f20, %f12; setp.eq.f32 %p2, %f20, %f12; setp.lt.f32 %p3, %f19, %f11; and.pred %p2, %p2, %p3; or.pred %p1, %p1, %p2;
+        sub.f32 %f35, %f19, %f11; neg.f32 %f35, %f35; sub.f32 %f36, %f20, %f12; neg.f32 %f36, %f36;
+        selp.f32 %f37, %f19, %f11, %p1; selp.f32 %f38, %f20, %f12, %p1; selp.f32 %f39, %f31, %f35, %p1; selp.f32 %f40, %f32, %f36, %p1;
+        mov.u32 %r60, s_e1; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f37, %f38, %f39, %f40};
+        setp.lt.f32 %p1, %f12, %f16; setp.eq.f32 %p2, %f12, %f16; setp.lt.f32 %p3, %f11, %f15; and.pred %p2, %p2, %p3; or.pred %p1, %p1, %p2;
+        sub.f32 %f35, %f11, %f15; neg.f32 %f35, %f35; sub.f32 %f36, %f12, %f16; neg.f32 %f36, %f36;
+        selp.f32 %f37, %f11, %f15, %p1; selp.f32 %f38, %f12, %f16, %p1; selp.f32 %f39, %f33, %f35, %p1; selp.f32 %f40, %f34, %f36, %p1;
+        mov.u32 %r60, s_e2; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f37, %f38, %f39, %f40};
+        mov.u32 %r60, s_zinv; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f13, %f17, %f21, %f25};
+        shl.b32 %r59, %r58, 2;
+        mov.u32 %r60, s_tid_tl; add.u32 %r60, %r60, %r59; st.shared.u32 [%r60], %r56;
+        mov.u32 %r60, s_mb;     add.u32 %r60, %r60, %r59; st.shared.u32 [%r60], %r55;
+        shr.u32 %r50, %r50, 3; shr.u32 %r51, %r51, 3; shr.u32 %r52, %r52, 2; shr.u32 %r53, %r53, 2;
+        shr.u32 %r61, %r58, 5; and.b32 %r62, %r58, 31; mov.u32 %r63, 1; shl.b32 %r62, %r63, %r62;
+        setp.eq.u32 %p2, %r50, 0; setp.eq.u32 %p3, %r51, 1;
+        mov.u32 %r64, %r52;
+DL_A_SUB_RY:
+        setp.gt.u32 %p1, %r64, %r53; @%p1 bra DL_A_BAR1;
+        shl.b32 %r65, %r64, 2; add.u32 %r65, %r65, %r61; shl.b32 %r65, %r65, 2;
+        mov.u32 %r66, s_sub; add.u32 %r66, %r66, %r65;
+        @%p2 atom.shared.or.b32 %r67, [%r66+0], %r62;
+        @%p3 atom.shared.or.b32 %r67, [%r66+8], %r62;
+        add.u32 %r64, %r64, 1;
+        bra DL_A_SUB_RY;
+
+DL_A_BAR1:
+    bar.sync 0;
+    ld.shared.u32 %r68, [s_valid_cnt];
+    setp.eq.u32 %p1, %r68, 0; @%p1 bra DL_A_NEXT_CHUNK;
+    @!%p13 bra DL_A_NEXT_CHUNK;
+
+    shl.b32 %r69, %r10, 3; mov.u32 %r70, s_sub; add.u32 %r70, %r70, %r69;
+    mov.u32 %r71, 0;
+DL_A_PH:
+    setp.ge.u32 %p1, %r71, 2; @%p1 bra DL_A_NEXT_CHUNK;
+    shl.b32 %r72, %r71, 2; add.u32 %r73, %r70, %r72; ld.shared.u32 %r74, [%r73];
+    shl.b32 %r75, %r71, 5;
+DL_A_TRI:
+    setp.eq.u32 %p1, %r74, 0; @%p1 bra DL_A_NEXT_PH;
+    brev.b32 %r76, %r74; clz.b32 %r77, %r76; add.u32 %r77, %r77, %r75;
+    sub.u32 %r76, %r74, 1; and.b32 %r74, %r74, %r76;
+
+    shl.b32 %r78, %r77, 2;
+    mov.u32 %r79, s_mb; add.u32 %r79, %r79, %r78; ld.shared.u32 %r80, [%r79];
+    and.b32 %r81, %r80, 15;    setp.lt.u32 %p1, %r12, %r81;
+    bfe.u32 %r81, %r80, 4, 4;  setp.gt.u32 %p2, %r12, %r81; or.pred %p1, %p1, %p2;
+    bfe.u32 %r81, %r80, 8, 4;  setp.lt.u32 %p2, %r13, %r81; or.pred %p1, %p1, %p2;
+    bfe.u32 %r81, %r80, 12, 4; setp.gt.u32 %p2, %r13, %r81; or.pred %p1, %p1, %p2;
+    @%p1 bra DL_A_TRI;
+
+    mov.u32 %r79, s_tid_tl; add.u32 %r79, %r79, %r78; ld.shared.u32 %r82, [%r79];
+    and.b32 %r87, %r82, 0x1FFFFFFF; // tid
+    // Skip early only in overwrite-max-tid mode (!%p15) when already covered by a later-API-order tri of A_p!
+    @%p15 bra DL_A_NO_TID_SKIP;
+    setp.ne.u32 %p1, %r28, 0;
+    setp.le.u32 %p2, %r87, %r29;
+    and.pred %p1, %p1, %p2;
+    @%p1 bra DL_A_TRI;
+DL_A_NO_TID_SKIP:
+
+    shl.b32 %r83, %r77, 4;
+    mov.u32 %r79, s_e0; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
+    sub.f32 %f39, %f7, %f36; sub.f32 %f40, %f6, %f35;
+    mul.f32 %f41, %f37, %f39; neg.f32 %f42, %f38; fma.rn.f32 %f41, %f42, %f40, %f41;
+    and.b32 %r84, %r82, 0x20000000; setp.ne.u32 %p1, %r84, 0;
+    setp.lt.f32 %p2, %f41, 0f00000000; setp.le.f32 %p3, %f41, 0f00000000;
+    selp.u32 %r85, 1, 0, %p2; selp.u32 %r86, 1, 0, %p3; selp.u32 %r85, %r85, %r86, %p1;
+    setp.ne.u32 %p1, %r85, 0; @%p1 bra DL_A_TRI;
+
+    mov.u32 %r79, s_e1; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
+    sub.f32 %f39, %f7, %f36; sub.f32 %f40, %f6, %f35;
+    mul.f32 %f43, %f37, %f39; neg.f32 %f42, %f38; fma.rn.f32 %f43, %f42, %f40, %f43;
+    and.b32 %r84, %r82, 0x40000000; setp.ne.u32 %p1, %r84, 0;
+    setp.lt.f32 %p2, %f43, 0f00000000; setp.le.f32 %p3, %f43, 0f00000000;
+    selp.u32 %r85, 1, 0, %p2; selp.u32 %r86, 1, 0, %p3; selp.u32 %r85, %r85, %r86, %p1;
+    setp.ne.u32 %p1, %r85, 0; @%p1 bra DL_A_TRI;
+
+    mov.u32 %r79, s_e2; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
+    sub.f32 %f39, %f7, %f36; sub.f32 %f40, %f6, %f35;
+    mul.f32 %f44, %f37, %f39; neg.f32 %f42, %f38; fma.rn.f32 %f44, %f42, %f40, %f44;
+    and.b32 %r84, %r82, 0x80000000; setp.ne.u32 %p1, %r84, 0;
+    setp.lt.f32 %p2, %f44, 0f00000000; setp.le.f32 %p3, %f44, 0f00000000;
+    selp.u32 %r85, 1, 0, %p2; selp.u32 %r86, 1, 0, %p3; selp.u32 %r85, %r85, %r86, %p1;
+    setp.ne.u32 %p1, %r85, 0; @%p1 bra DL_A_TRI;
+
+    // Canonical depth interpolation + NaN check
+    mov.u32 %r79, s_zinv; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
+    mul.f32 %f39, %f41, %f38; mul.f32 %f40, %f43, %f38;
+    sub.f32 %f42, 0f3F800000, %f39; sub.f32 %f42, %f42, %f40;
+    sub.f32 %f36, %f36, %f35; sub.f32 %f37, %f37, %f35;
+    fma.rn.f32 %f45, %f40, %f36, %f35; fma.rn.f32 %f45, %f42, %f37, %f45;
+    max.f32 %f45, %f45, 0f00000000; min.f32 %f45, %f45, 0f3F800000;
+    setp.ge.f32 %p1, %f45, 0f00000000; setp.le.f32 %p2, %f45, 0f3F800000; and.pred %p1, %p1, %p2;
+    @!%p1 bra DL_A_TRI;
+
+    mov.u32 %r88, 1; // dpass
+    @!%p11 bra DL_A_UPD;
+        setp.eq.u32 %p1, %r32, 7; selp.u32 %r88, 1, 0, %p1;
+        setp.eq.u32 %p1, %r32, 1; setp.lt.f32 %p2, %f45, %f3; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r88, 1;
+        setp.eq.u32 %p1, %r32, 2; setp.eq.f32 %p2, %f45, %f3; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r88, 1;
+        setp.eq.u32 %p1, %r32, 3; setp.le.f32 %p2, %f45, %f3; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r88, 1;
+        setp.eq.u32 %p1, %r32, 4; setp.gt.f32 %p2, %f45, %f3; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r88, 1;
+        setp.eq.u32 %p1, %r32, 5; setp.ne.f32 %p2, %f45, %f3; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r88, 1;
+        setp.eq.u32 %p1, %r32, 6; setp.ge.f32 %p2, %f45, %f3; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r88, 1;
+DL_A_UPD:
+    @%p15 bra DL_A_COMM_APPLY;
+    mov.u32 %r28, 1;
+    mov.u32 %r29, %r87;
+    mov.u32 %r30, %r88;
+    shr.u32 %r31, %r80, 16; and.b32 %r31, %r31, 1;
+    bra DL_A_TRI;
+
+DL_A_COMM_APPLY:
+    // Commutative apply-all (KEEP/ZERO/REPLACE/INVERT/INCR_WRAP/DECR_WRAP) directly into stn_reg (%r23)!
+    shr.u32 %r89, %r80, 16; and.b32 %r89, %r89, 1; // is_front
+    setp.ne.u32 %p2, %r89, 0;
+    ld.param.u32 %r90, [p_mark_stn_f];
+    ld.param.u32 %r91, [p_mark_stn_b];
+    ld.param.u32 %r92, [p_mark_stn_refs];
+    selp.u32 %r90, %r90, %r91, %p2;                 // cfg
+    and.b32  %r91, %r92, 255;
+    shr.u32  %r92, %r92, 8; and.b32 %r92, %r92, 255;
+    selp.u32 %r91, %r91, %r92, %p2;                 // ref
+    selp.u32 %r92, %r34, %r35, %p2;                 // st_pass
+    shr.u32  %r93, %r90, 3; and.b32 %r93, %r93, 7;  // failOp
+    shr.u32  %r94, %r90, 6; and.b32 %r94, %r94, 7;  // passOp
+    shr.u32  %r95, %r90, 9; and.b32 %r95, %r95, 7;  // dfailOp
+    setp.ne.u32 %p3, %r88, 0;
+    selp.u32 %r94, %r94, %r95, %p3;                 // dpass ? passOp : dfailOp
+    setp.ne.u32 %p3, %r92, 0;
+    selp.u32 %r93, %r94, %r93, %p3;                 // op
+    setp.eq.u32 %p3, %r93, 0; @%p3 bra DL_A_TRI;    // KEEP -> no-op
+    shr.u32  %r94, %r90, 24; and.b32 %r94, %r94, 255; // wm
+    mov.u32  %r95, %r23;
+    setp.eq.u32 %p3, %r93, 1; @%p3 mov.u32 %r95, 0;
+    setp.eq.u32 %p3, %r93, 2; @%p3 mov.u32 %r95, %r91;
+    setp.eq.u32 %p3, %r93, 5; @%p3 not.b32 %r95, %r23;
+    setp.eq.u32 %p3, %r93, 6; @%p3 add.u32 %r95, %r23, 1;
+    setp.eq.u32 %p3, %r93, 7; @%p3 sub.u32 %r95, %r23, 1;
+    and.b32 %r95, %r95, 255;
+    not.b32 %r92, %r94; and.b32 %r92, %r92, 255;
+    and.b32 %r23, %r23, %r92;
+    and.b32 %r95, %r95, %r94;
+    or.b32  %r23, %r23, %r95;
+    bra DL_A_TRI;
+
+DL_A_NEXT_PH:
+    add.u32 %r71, %r71, 1;
+    bra DL_A_PH;
+
+DL_A_NEXT_CHUNK:
+    bar.sync 0;
+    bra DL_A_CHUNK;
+
+DL_A_COMMIT:
+    setp.eq.u32 %p1, %r28, 0;
+    @%p1 bra DL_PHASE_B;
+        ld.param.u32 %r36, [p_mark_stn_f];
+        ld.param.u32 %r37, [p_mark_stn_b];
+        ld.param.u32 %r38, [p_mark_stn_refs];
+        setp.ne.u32 %p2, %r31, 0; // best_a_front
+        selp.u32 %r39, %r36, %r37, %p2; // cfg
+        and.b32 %r40, %r38, 255;
+        shr.u32 %r41, %r38, 8; and.b32 %r41, %r41, 255;
+        selp.u32 %r40, %r40, %r41, %p2; // ref
+        selp.u32 %r45, %r34, %r35, %p2; // st_pass
+        shr.u32 %r46, %r39, 3; and.b32 %r46, %r46, 7; // failOp
+        shr.u32 %r41, %r39, 6; and.b32 %r41, %r41, 7; // passOp
+        shr.u32 %r42, %r39, 9; and.b32 %r42, %r42, 7; // dfailOp
+        setp.ne.u32 %p3, %r30, 0;
+        selp.u32 %r41, %r41, %r42, %p3; // dpass ? passOp : dfailOp
+        setp.ne.u32 %p3, %r45, 0;
+        selp.u32 %r41, %r41, %r46, %p3; // op
+        shr.u32 %r42, %r39, 24; and.b32 %r42, %r42, 255; // wm
+        mov.u32 %r43, %r23; // nv = old
+        setp.eq.u32 %p3, %r41, 1; @%p3 mov.u32 %r43, 0;     // ZERO
+        setp.eq.u32 %p3, %r41, 2; @%p3 mov.u32 %r43, %r40;  // REPLACE
+        not.b32 %r44, %r42; and.b32 %r44, %r44, 255;
+        and.b32 %r23, %r23, %r44;
+        and.b32 %r43, %r43, %r42;
+        or.b32  %r23, %r23, %r43; // updated stn_reg!
+
+    // =========================================================================
+    // PHASE B: Shade Draw B_p (did = N + cur_p) -> Early-Stencil + Depth + Emit!
+    // =========================================================================
+DL_PHASE_B:
+    add.u32 %r36, %r7, %r27;      // did_b = N + cur_p
+    shl.b32 %r36, %r36, 2;
+    mov.u32 %r37, s_head; add.u32 %r37, %r37, %r36;
+    ld.shared.u32 %r38, [%r37];
+    setp.eq.u32 %p1, %r38, 0xFFFFFFFF;
+    @%p1 bra DL_PAIR_LOOP;
+
+    // Evaluate Shade front/back stencil test against in-register stn_reg (%r23)!
+    mov.u32 %r28, 0;              // b_front_ok
+    mov.u32 %r29, 0;              // b_back_ok
+    @!%p13 bra DL_B_STN_RED;
+        ld.param.u32 %r39, [p_shade_stn_f];
+        ld.param.u32 %r40, [p_shade_stn_b];
+        ld.param.u32 %r41, [p_shade_stn_refs];
+        // Front test
+        shr.u32 %r42, %r39, 16; and.b32 %r42, %r42, 255; // fcm
+        and.b32 %r43, %r41, 255; and.b32 %r43, %r43, %r42; // fref_m
+        and.b32 %r44, %r23, %r42;                           // fold_m
+        and.b32 %r45, %r39, 7;                              // fop
+        setp.eq.u32 %p1, %r45, 7; selp.u32 %r28, 1, 0, %p1;
+        setp.eq.u32 %p1, %r45, 1; setp.lt.u32 %p2, %r43, %r44; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r28, 1;
+        setp.eq.u32 %p1, %r45, 2; setp.eq.u32 %p2, %r43, %r44; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r28, 1;
+        setp.eq.u32 %p1, %r45, 3; setp.le.u32 %p2, %r43, %r44; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r28, 1;
+        setp.eq.u32 %p1, %r45, 4; setp.gt.u32 %p2, %r43, %r44; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r28, 1;
+        setp.eq.u32 %p1, %r45, 5; setp.ne.u32 %p2, %r43, %r44; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r28, 1;
+        setp.eq.u32 %p1, %r45, 6; setp.ge.u32 %p2, %r43, %r44; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r28, 1;
+        // Back test
+        shr.u32 %r42, %r40, 16; and.b32 %r42, %r42, 255;
+        shr.u32 %r43, %r41, 8;  and.b32 %r43, %r43, 255; and.b32 %r43, %r43, %r42;
+        and.b32 %r44, %r23, %r42;
+        and.b32 %r45, %r40, 7;
+        setp.eq.u32 %p1, %r45, 7; selp.u32 %r29, 1, 0, %p1;
+        setp.eq.u32 %p1, %r45, 1; setp.lt.u32 %p2, %r43, %r44; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r29, 1;
+        setp.eq.u32 %p1, %r45, 2; setp.eq.u32 %p2, %r43, %r44; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r29, 1;
+        setp.eq.u32 %p1, %r45, 3; setp.le.u32 %p2, %r43, %r44; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r29, 1;
+        setp.eq.u32 %p1, %r45, 4; setp.gt.u32 %p2, %r43, %r44; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r29, 1;
+        setp.eq.u32 %p1, %r45, 5; setp.ne.u32 %p2, %r43, %r44; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r29, 1;
+        setp.eq.u32 %p1, %r45, 6; setp.ge.u32 %p2, %r43, %r44; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r29, 1;
+
+DL_B_STN_RED:
+    or.b32 %r42, %r28, %r29;
+    setp.ne.u32 %p14, %r42, 0;    // px_b_ok
+    setp.eq.u32 %p1, %r9, 0;
+    @%p1 st.shared.u32 [s_any_pass], 0;
+    @%p1 st.shared.u32 [s_cur_node], %r38;
+    bar.sync 0;
+    redux.sync.or.b32 %r43, %r42, 0xffffffff;
+    setp.eq.u32 %p1, %r11, 0; setp.ne.u32 %p2, %r43, 0; and.pred %p1, %p1, %p2;
+    @%p1 atom.shared.or.b32 %r44, [s_any_pass], 1;
+    bar.sync 0;
+    ld.shared.u32 %r43, [s_any_pass];
+    setp.eq.u32 %p1, %r43, 0;
+    @%p1 bra DL_PAIR_LOOP;        // Tile-wide Early-Stencil Skip!
+
+DL_B_CHUNK:
+    setp.ne.u32 %p1, %r9, 0; @%p1 bra DL_B_CLRSUB;
+        mov.u32 %r40, 0;
+        ld.shared.u32 %r41, [s_cur_node];
+DL_B_POP:
+        setp.eq.u32 %p2, %r41, 0xFFFFFFFF;
+        setp.ge.u32 %p3, %r40, 64; or.pred %p2, %p2, %p3;
+        @%p2 bra DL_B_POP_DONE;
+        shl.b32 %r42, %r41, 2;
+        mov.u32 %r43, s_tids; add.u32 %r43, %r43, %r42; ld.shared.u32 %r44, [%r43];
+        shl.b32 %r45, %r40, 2;
+        mov.u32 %r46, s_list_tids; add.u32 %r46, %r46, %r45; st.shared.u32 [%r46], %r44;
+        mov.u32 %r43, s_next; add.u32 %r43, %r43, %r42; ld.shared.u32 %r41, [%r43];
+        add.u32 %r40, %r40, 1;
+        bra DL_B_POP;
+DL_B_POP_DONE:
+        st.shared.u32 [s_cur_node], %r41;
+        st.shared.u32 [s_batch_cnt], %r40;
+        st.shared.u32 [s_valid_cnt], 0;
+DL_B_CLRSUB:
+    setp.lt.u32 %p1, %r9, 16; @!%p1 bra DL_B_BAR0;
+        shl.b32 %r42, %r9, 2; mov.u32 %r43, s_sub; add.u32 %r43, %r43, %r42; st.shared.u32 [%r43], 0;
+DL_B_BAR0:
+    bar.sync 0;
+    ld.shared.u32 %r40, [s_batch_cnt];
+    setp.eq.u32 %p1, %r40, 0;
+    @%p1 bra DL_PAIR_LOOP;
+
+    setp.ge.u32 %p1, %r9, %r40; @%p1 bra DL_B_BAR1;
+        shl.b32 %r42, %r9, 2; mov.u32 %r43, s_list_tids; add.u32 %r43, %r43, %r42;
+        ld.shared.u32 %r44, [%r43]; // tid
+        mul.wide.u32 %rd9, %r44, 80; add.u64 %rd9, %rd1, %rd9;
+        ld.global.nc.v4.f32 {%f11, %f12, %f13, %f14}, [%rd9+0];
+        ld.global.nc.v4.f32 {%f15, %f16, %f17, %f18}, [%rd9+16];
+        ld.global.nc.v4.f32 {%f19, %f20, %f21, %f22}, [%rd9+32];
+        ld.global.nc.v4.f32 {%f25, %f26, %f27, %f28}, [%rd9+48];
+        ld.global.nc.u32    %r48,                     [%rd9+76];
+        and.b32 %r49, %r48, 0xFFFF;
+        cvt.rzi.s32.f32 %rs1, %f26; mov.b32 %rs5, %r18; sub.s32 %rs1, %rs1, %rs5;
+        cvt.rzi.s32.f32 %rs2, %f28; sub.s32 %rs2, %rs2, %rs5;
+        cvt.rzi.s32.f32 %rs3, %f27; mov.b32 %rs5, %r19; sub.s32 %rs3, %rs3, %rs5;
+        mov.b32 %rs4, %r49; sub.s32 %rs4, %rs4, %rs5;
+        setp.le.s32 %p1, %rs1, 15; setp.ge.s32 %p2, %rs2, 0; and.pred %p1, %p1, %p2;
+        setp.le.s32 %p2, %rs3, 15; and.pred %p1, %p1, %p2;
+        setp.ge.s32 %p2, %rs4, 0;  and.pred %p1, %p1, %p2;
+        @!%p1 bra DL_B_BAR1;
+        max.s32 %rs1, %rs1, 0; min.s32 %rs2, %rs2, 15;
+        max.s32 %rs3, %rs3, 0; min.s32 %rs4, %rs4, 15;
+        mov.b32 %r50, %rs1; mov.b32 %r51, %rs2; mov.b32 %r52, %rs3; mov.b32 %r53, %rs4;
+        shr.u32 %r54, %r48, 31; // is_front
+        shl.b32 %r55, %r51, 4; or.b32 %r55, %r55, %r50; shl.b32 %r56, %r52, 8; or.b32 %r55, %r55, %r56;
+        shl.b32 %r56, %r53, 12; or.b32 %r55, %r55, %r56; shl.b32 %r56, %r54, 16; or.b32 %r55, %r55, %r56;
+        sub.f32 %f29, %f19, %f15; sub.f32 %f30, %f20, %f16;
+        sub.f32 %f31, %f11, %f19; sub.f32 %f32, %f12, %f20;
+        sub.f32 %f33, %f15, %f11; sub.f32 %f34, %f16, %f12;
+        setp.lt.f32 %p1, %f30, 0f00000000; setp.eq.f32 %p2, %f30, 0f00000000; setp.gt.f32 %p3, %f29, 0f00000000; and.pred %p2, %p2, %p3; or.pred %p1, %p1, %p2;
+        selp.u32 %r56, 0x20000000, 0, %p1;
+        setp.lt.f32 %p1, %f32, 0f00000000; setp.eq.f32 %p2, %f32, 0f00000000; setp.gt.f32 %p3, %f31, 0f00000000; and.pred %p2, %p2, %p3; or.pred %p1, %p1, %p2;
+        selp.u32 %r57, 0x40000000, 0, %p1; or.b32 %r56, %r56, %r57;
+        setp.lt.f32 %p1, %f34, 0f00000000; setp.eq.f32 %p2, %f34, 0f00000000; setp.gt.f32 %p3, %f33, 0f00000000; and.pred %p2, %p2, %p3; or.pred %p1, %p1, %p2;
+        selp.u32 %r57, 0x80000000, 0, %p1; or.b32 %r56, %r56, %r57;
+        and.b32 %r57, %r44, 0x1FFFFFFF; or.b32 %r56, %r56, %r57;
+        atom.shared.add.u32 %r58, [s_valid_cnt], 1;
+        shl.b32 %r59, %r58, 4;
+        setp.lt.f32 %p1, %f16, %f20; setp.eq.f32 %p2, %f16, %f20; setp.lt.f32 %p3, %f15, %f19; and.pred %p2, %p2, %p3; or.pred %p1, %p1, %p2;
+        sub.f32 %f35, %f15, %f19; neg.f32 %f35, %f35; sub.f32 %f36, %f16, %f20; neg.f32 %f36, %f36;
+        selp.f32 %f37, %f15, %f19, %p1; selp.f32 %f38, %f16, %f20, %p1; selp.f32 %f39, %f29, %f35, %p1; selp.f32 %f40, %f30, %f36, %p1;
+        mov.u32 %r60, s_e0; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f37, %f38, %f39, %f40};
+        setp.lt.f32 %p1, %f20, %f12; setp.eq.f32 %p2, %f20, %f12; setp.lt.f32 %p3, %f19, %f11; and.pred %p2, %p2, %p3; or.pred %p1, %p1, %p2;
+        sub.f32 %f35, %f19, %f11; neg.f32 %f35, %f35; sub.f32 %f36, %f20, %f12; neg.f32 %f36, %f36;
+        selp.f32 %f37, %f19, %f11, %p1; selp.f32 %f38, %f20, %f12, %p1; selp.f32 %f39, %f31, %f35, %p1; selp.f32 %f40, %f32, %f36, %p1;
+        mov.u32 %r60, s_e1; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f37, %f38, %f39, %f40};
+        setp.lt.f32 %p1, %f12, %f16; setp.eq.f32 %p2, %f12, %f16; setp.lt.f32 %p3, %f11, %f15; and.pred %p2, %p2, %p3; or.pred %p1, %p1, %p2;
+        sub.f32 %f35, %f11, %f15; neg.f32 %f35, %f35; sub.f32 %f36, %f12, %f16; neg.f32 %f36, %f36;
+        selp.f32 %f37, %f11, %f15, %p1; selp.f32 %f38, %f12, %f16, %p1; selp.f32 %f39, %f33, %f35, %p1; selp.f32 %f40, %f34, %f36, %p1;
+        mov.u32 %r60, s_e2; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f37, %f38, %f39, %f40};
+        mov.u32 %r60, s_zinv; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f13, %f17, %f21, %f25};
+        shl.b32 %r59, %r58, 2;
+        mov.u32 %r60, s_tid_tl; add.u32 %r60, %r60, %r59; st.shared.u32 [%r60], %r56;
+        mov.u32 %r60, s_mb;     add.u32 %r60, %r60, %r59; st.shared.u32 [%r60], %r55;
+        shr.u32 %r50, %r50, 3; shr.u32 %r51, %r51, 3; shr.u32 %r52, %r52, 2; shr.u32 %r53, %r53, 2;
+        shr.u32 %r61, %r58, 5; and.b32 %r62, %r58, 31; mov.u32 %r63, 1; shl.b32 %r62, %r63, %r62;
+        setp.eq.u32 %p2, %r50, 0; setp.eq.u32 %p3, %r51, 1;
+        mov.u32 %r64, %r52;
+DL_B_SUB_RY:
+        setp.gt.u32 %p1, %r64, %r53; @%p1 bra DL_B_BAR1;
+        shl.b32 %r65, %r64, 2; add.u32 %r65, %r65, %r61; shl.b32 %r65, %r65, 2;
+        mov.u32 %r66, s_sub; add.u32 %r66, %r66, %r65;
+        @%p2 atom.shared.or.b32 %r67, [%r66+0], %r62;
+        @%p3 atom.shared.or.b32 %r67, [%r66+8], %r62;
+        add.u32 %r64, %r64, 1;
+        bra DL_B_SUB_RY;
+
+DL_B_BAR1:
+    bar.sync 0;
+    ld.shared.u32 %r68, [s_valid_cnt];
+    setp.eq.u32 %p1, %r68, 0; @%p1 bra DL_B_NEXT_CHUNK;
+    @!%p14 bra DL_B_NEXT_CHUNK;
+
+    shl.b32 %r69, %r10, 3; mov.u32 %r70, s_sub; add.u32 %r70, %r70, %r69;
+    mov.u32 %r71, 0;
+DL_B_PH:
+    setp.ge.u32 %p1, %r71, 2; @%p1 bra DL_B_NEXT_CHUNK;
+    shl.b32 %r72, %r71, 2; add.u32 %r73, %r70, %r72; ld.shared.u32 %r74, [%r73];
+    shl.b32 %r75, %r71, 5;
+DL_B_TRI:
+    setp.eq.u32 %p1, %r74, 0; @%p1 bra DL_B_NEXT_PH;
+    brev.b32 %r76, %r74; clz.b32 %r77, %r76; add.u32 %r77, %r77, %r75;
+    sub.u32 %r76, %r74, 1; and.b32 %r74, %r74, %r76;
+
+    shl.b32 %r78, %r77, 2;
+    mov.u32 %r79, s_mb; add.u32 %r79, %r79, %r78; ld.shared.u32 %r80, [%r79];
+    and.b32 %r81, %r80, 15;    setp.lt.u32 %p1, %r12, %r81;
+    bfe.u32 %r81, %r80, 4, 4;  setp.gt.u32 %p2, %r12, %r81; or.pred %p1, %p1, %p2;
+    bfe.u32 %r81, %r80, 8, 4;  setp.lt.u32 %p2, %r13, %r81; or.pred %p1, %p1, %p2;
+    bfe.u32 %r81, %r80, 12, 4; setp.gt.u32 %p2, %r13, %r81; or.pred %p1, %p1, %p2;
+    @%p1 bra DL_B_TRI;
+
+    // Face-specific stencil check!
+    and.b32 %r81, %r80, 65536;
+    setp.ne.u32 %p1, %r81, 0;
+    selp.u32 %r81, %r28, %r29, %p1;
+    setp.eq.u32 %p1, %r81, 0;
+    @%p1 bra DL_B_TRI;
+
+    mov.u32 %r79, s_tid_tl; add.u32 %r79, %r79, %r78; ld.shared.u32 %r82, [%r79];
+    shl.b32 %r83, %r77, 4;
+
+    mov.u32 %r79, s_e0; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
+    sub.f32 %f39, %f7, %f36; sub.f32 %f40, %f6, %f35;
+    mul.f32 %f41, %f37, %f39; neg.f32 %f42, %f38; fma.rn.f32 %f41, %f42, %f40, %f41;
+    and.b32 %r84, %r82, 0x20000000; setp.ne.u32 %p1, %r84, 0;
+    setp.lt.f32 %p2, %f41, 0f00000000; setp.le.f32 %p3, %f41, 0f00000000;
+    selp.u32 %r85, 1, 0, %p2; selp.u32 %r86, 1, 0, %p3; selp.u32 %r85, %r85, %r86, %p1;
+    setp.ne.u32 %p1, %r85, 0; @%p1 bra DL_B_TRI;
+
+    mov.u32 %r79, s_e1; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
+    sub.f32 %f39, %f7, %f36; sub.f32 %f40, %f6, %f35;
+    mul.f32 %f43, %f37, %f39; neg.f32 %f42, %f38; fma.rn.f32 %f43, %f42, %f40, %f43;
+    and.b32 %r84, %r82, 0x40000000; setp.ne.u32 %p1, %r84, 0;
+    setp.lt.f32 %p2, %f43, 0f00000000; setp.le.f32 %p3, %f43, 0f00000000;
+    selp.u32 %r85, 1, 0, %p2; selp.u32 %r86, 1, 0, %p3; selp.u32 %r85, %r85, %r86, %p1;
+    setp.ne.u32 %p1, %r85, 0; @%p1 bra DL_B_TRI;
+
+    mov.u32 %r79, s_e2; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
+    sub.f32 %f39, %f7, %f36; sub.f32 %f40, %f6, %f35;
+    mul.f32 %f44, %f37, %f39; neg.f32 %f42, %f38; fma.rn.f32 %f44, %f42, %f40, %f44;
+    and.b32 %r84, %r82, 0x80000000; setp.ne.u32 %p1, %r84, 0;
+    setp.lt.f32 %p2, %f44, 0f00000000; setp.le.f32 %p3, %f44, 0f00000000;
+    selp.u32 %r85, 1, 0, %p2; selp.u32 %r86, 1, 0, %p3; selp.u32 %r85, %r85, %r86, %p1;
+    setp.ne.u32 %p1, %r85, 0; @%p1 bra DL_B_TRI;
+
+    mov.u32 %r79, s_zinv; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
+    mul.f32 %f39, %f41, %f38; mul.f32 %f40, %f43, %f38;
+    sub.f32 %f42, 0f3F800000, %f39; sub.f32 %f42, %f42, %f40;
+    sub.f32 %f36, %f36, %f35; sub.f32 %f37, %f37, %f35;
+    fma.rn.f32 %f45, %f40, %f36, %f35; fma.rn.f32 %f45, %f42, %f37, %f45;
+    max.f32 %f45, %f45, 0f00000000; min.f32 %f45, %f45, 0f3F800000;
+    setp.ge.f32 %p1, %f45, 0f00000000; setp.le.f32 %p2, %f45, 0f3F800000; and.pred %p1, %p1, %p2;
+    @!%p1 bra DL_B_TRI;
+
+    @!%p12 bra DL_B_EMIT;
+        setp.eq.u32 %p1, %r33, 7; selp.u32 %r88, 1, 0, %p1;
+        setp.eq.u32 %p1, %r33, 1; setp.lt.f32 %p2, %f45, %f3; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r88, 1;
+        setp.eq.u32 %p1, %r33, 2; setp.eq.f32 %p2, %f45, %f3; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r88, 1;
+        setp.eq.u32 %p1, %r33, 3; setp.le.f32 %p2, %f45, %f3; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r88, 1;
+        setp.eq.u32 %p1, %r33, 4; setp.gt.f32 %p2, %f45, %f3; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r88, 1;
+        setp.eq.u32 %p1, %r33, 5; setp.ne.f32 %p2, %f45, %f3; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r88, 1;
+        setp.eq.u32 %p1, %r33, 6; setp.ge.f32 %p2, %f45, %f3; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r88, 1;
+        setp.eq.u32 %p1, %r88, 0;
+        @%p1 bra DL_B_TRI;
+
+DL_B_EMIT:
+    setp.ge.u32 %p1, %r24, %r8;
+    @%p1 bra DL_B_TRI;
+        and.b32 %r87, %r82, 0x1FFFFFFF; // tid
+        mov.u32 %r88, 0;
+        mov.b64 %rd9, {%r87, %r88};
+        mul.wide.u32 %rd10, %r24, %r16;
+        cvt.u64.u32  %rd11, %r20;
+        add.u64 %rd10, %rd10, %rd11;
+        shl.b64 %rd10, %rd10, 3;
+        add.u64 %rd10, %rd4, %rd10;
+        st.global.u64 [%rd10], %rd9;
+        add.u32 %r24, %r24, 1;
+        bra DL_B_TRI;
+
+DL_B_NEXT_PH:
+    add.u32 %r71, %r71, 1;
+    bra DL_B_PH;
+
+DL_B_NEXT_CHUNK:
+    bar.sync 0;
+    bra DL_B_CHUNK;
+
+    // =========================================================================
+    // TILE EPILOGUE: Single stencil writeback + tile cleanup + shade compaction
+    // =========================================================================
+DL_TILE_EPILOGUE:
+    setp.ne.u32 %p1, %r23, %r22;
+    and.pred %p1, %p1, %p13;
+    @!%p1 bra DL_SHADE_RED;
+        mul.wide.u32 %rd9, %r20, 4;
+        add.u64 %rd9, %rd6, %rd9;
+        st.global.u32 [%rd9], %r23;
+
+DL_SHADE_RED:
+    setp.ne.u32 %p1, %r24, 0;
+    and.pred %p1, %p1, %p13;
+    selp.u32 %r36, 1, 0, %p1;
+    redux.sync.or.b32 %r37, %r36, 0xffffffff;
+    setp.eq.u32 %p1, %r11, 0; setp.ne.u32 %p2, %r37, 0; and.pred %p1, %p1, %p2;
+    @%p1 atom.shared.or.b32 %r38, [s_any_shade], 1;
+    bar.sync 0;
+
+    setp.ne.u32 %p1, %r9, 0;
+    @%p1 bra DL_NEXT_TILE;
+        // Self-clean tile_counts[tile_id] and active flag
+        mul.wide.u32 %rd9, %r17, 4; add.u64 %rd9, %rd2, %rd9;
+        st.global.u32 [%rd9], 0;
+        @%p10 bra DL_EMIT_TILE;
+        ld.param.u32 %r36, [p_meta_idx];
+        add.u32 %r36, %r36, 8; add.u32 %r36, %r36, %r17;
+        mul.wide.u32 %rd9, %r36, 4; add.u64 %rd9, %rd2, %rd9;
+        st.global.u32 [%rd9], 0;
+DL_EMIT_TILE:
+        ld.shared.u32 %r37, [s_any_shade];
+        setp.eq.u32 %p1, %r37, 0;
+        @%p1 bra DL_NEXT_TILE;
+        // Compact surviving shade tile into active_tiles[num_tiles + slot] & disp_cmds[4200]
+        atom.global.add.u32 %r38, [%rd8+16800], 1;
+        add.u32 %r39, %r5, %r38;
+        mul.wide.u32 %rd9, %r39, 4; add.u64 %rd9, %rd7, %rd9;
+        st.global.u32 [%rd9], %r17;
+
+DL_NEXT_TILE:
+    bar.sync 0;
+    bra DL_WS_LOOP;
+
+DL_EXIT:
+    ret;
+}
+)PTX";
+
 static bool compile_stn_module(SmDevice* dev, const char* name, const char* ptx, VkCuModuleNVX* out_mod) {
     VkCuModuleCreateInfoNVX mci{VK_STRUCTURE_TYPE_CU_MODULE_CREATE_INFO_NVX, nullptr, strlen(ptx) + 1, ptx};
     VkResult r = dev->fn.CreateCuModuleNVX(dev->real_dev, &mci, nullptr, out_mod);
@@ -1667,7 +2526,7 @@ static bool compile_stn_module(SmDevice* dev, const char* name, const char* ptx,
 bool sm_hopper_init_stencil(SmDevice* dev) {
     auto& H = dev->hopper;
     if (!dev->fn.CreateCuModuleNVX || !dev->fn.CreateCuFunctionNVX || !dev->fn.CmdCuLaunchKernelNVX) return false;
-    bool ok1 = false, ok2 = false;
+    bool ok1 = false, ok2 = false, ok3 = false;
     if (compile_stn_module(dev, "small_stencil_only", kPtxSmallStencilOnly, &H.mod_small_stn)) {
         VkCuFunctionCreateInfoNVX fci{VK_STRUCTURE_TYPE_CU_FUNCTION_CREATE_INFO_NVX, nullptr,
                                       H.mod_small_stn, "hopper_small_stencil_only"};
@@ -1678,7 +2537,12 @@ bool sm_hopper_init_stencil(SmDevice* dev) {
                                       H.mod_fine_stn, "hopper_dpx_fine_stencil"};
         ok2 = (dev->fn.CreateCuFunctionNVX(dev->real_dev, &fci, nullptr, &H.fn_fine_stn) == VK_SUCCESS);
     }
-    return ok1 || ok2;
+    if (compile_stn_module(dev, "deferred_light_fine", kPtxDeferredLightFine, &H.mod_def_light)) {
+        VkCuFunctionCreateInfoNVX fci{VK_STRUCTURE_TYPE_CU_FUNCTION_CREATE_INFO_NVX, nullptr,
+                                      H.mod_def_light, "hopper_deferred_light_fine"};
+        ok3 = (dev->fn.CreateCuFunctionNVX(dev->real_dev, &fci, nullptr, &H.fn_def_light) == VK_SUCCESS);
+    }
+    return ok1 || ok2 || ok3;
 }
 
 void sm_hopper_destroy_stencil(SmDevice* dev) {
@@ -1689,8 +2553,9 @@ void sm_hopper_destroy_stencil(SmDevice* dev) {
     auto dmod = [&](VkCuModuleNVX& m) {
         if (m && dev->fn.DestroyCuModuleNVX) { dev->fn.DestroyCuModuleNVX(dev->real_dev, m, nullptr); m = VK_NULL_HANDLE; }
     };
-    dfn(H.fn_small_stn); dmod(H.mod_small_stn);
-    dfn(H.fn_fine_stn);  dmod(H.mod_fine_stn);
+    dfn(H.fn_small_stn);  dmod(H.mod_small_stn);
+    dfn(H.fn_fine_stn);   dmod(H.mod_fine_stn);
+    dfn(H.fn_def_light);  dmod(H.mod_def_light);
 }
 
 bool sm_hopper_try_small_stencil_only(SmCommandBuffer* scb,
@@ -1787,5 +2652,54 @@ bool sm_hopper_try_fine_stencil(SmCommandBuffer* scb,
                          gx, gy, 1, 256, 1, 1, 0, 21, params, 0, nullptr};
     dev->fn.CmdCuLaunchKernelNVX(scb->real_cb, &li);
     H.stats.dpx_fine_stencil.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+bool sm_hopper_try_deferred_light_fine(SmCommandBuffer* scb,
+                                       uint64_t tris_bda,
+                                       uint64_t tile_counts_bda,
+                                       uint64_t tile_bins_bda,
+                                       uint64_t vis_bda,
+                                       uint64_t depth_bda,
+                                       uint64_t stencil_bda,
+                                       uint64_t active_tiles_bda,
+                                       uint64_t disp_cmds_bda,
+                                       uint32_t W, uint32_t H_px,
+                                       uint32_t tx, uint32_t ty,
+                                       uint32_t max_tris_per_tile,
+                                       uint32_t meta_idx,
+                                       uint32_t num_pairs,
+                                       uint32_t max_layers,
+                                       uint32_t dop_packed,
+                                       uint32_t mark_stn_f,
+                                       uint32_t mark_stn_b,
+                                       uint32_t mark_stn_refs,
+                                       uint32_t shade_stn_f,
+                                       uint32_t shade_stn_b,
+                                       uint32_t shade_stn_refs,
+                                       uint32_t launch_wgs) {
+    auto* dev = scb->dev;
+    auto& H = dev->hopper;
+    if (!H.ready || !H.fn_def_light || !H.use_dpx_fine) return false;
+    if (num_pairs == 0u || num_pairs > 64u || max_layers == 0u || max_layers > 31u) return false;
+    if (tris_bda == 0 || tile_counts_bda == 0 || tile_bins_bda == 0 ||
+        vis_bda == 0 || stencil_bda == 0 || active_tiles_bda == 0 || disp_cmds_bda == 0) return false;
+    if (((dop_packed & 768u) != 0u) && depth_bda == 0) return false;
+    if (tx == 0u || ty == 0u) return false;
+
+    uint32_t cap = std::max(launch_wgs, H.sm_count * 2u);
+    uint32_t gx = std::min<uint32_t>(cap, std::max<uint32_t>(1u, tx * ty));
+    const void* params[] = {
+        &tris_bda, &tile_counts_bda, &tile_bins_bda, &vis_bda, &depth_bda,
+        &stencil_bda, &active_tiles_bda, &disp_cmds_bda,
+        &W, &H_px, &tx, &ty, &max_tris_per_tile, &meta_idx,
+        &num_pairs, &max_layers, &dop_packed,
+        &mark_stn_f, &mark_stn_b, &mark_stn_refs,
+        &shade_stn_f, &shade_stn_b, &shade_stn_refs
+    };
+    VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX, nullptr, H.fn_def_light,
+                         gx, 1, 1, 256, 1, 1, 0, 23, params, 0, nullptr};
+    dev->fn.CmdCuLaunchKernelNVX(scb->real_cb, &li);
+    H.stats.def_light_fine.fetch_add(1, std::memory_order_relaxed);
     return true;
 }

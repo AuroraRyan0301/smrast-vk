@@ -1014,6 +1014,790 @@ P3_HDRS:
 EXIT:
     ret;
 }
+
+// ============================================================================
+// PTX MODULE 1B: hopper_fused_indprep_idxscan_1cta (sm_90a, PTX 8.2)
+//   Single-CTA (256 threads) 1-Thread-Per-Draw Fused Reset + IndPrep + L2 Cache
+//   Probe + Warp-Ballot Cooperative DPX Miss Scan + SMEM-Fused Prefix Sum +
+//   Single-Pass Vectorized BAR1 Writes (ZERO global barrier, ZERO mega_meta re-read!)
+// ============================================================================
+.visible .entry hopper_fused_indprep_idxscan_1cta(
+    .param .u64 p_mega_meta,
+    .param .u64 p_mega_idx,
+    .param .u64 p_mega_ind_bda,
+    .param .u64 p_vs_ubo,
+    .param .u64 p_disp_cmds,
+    .param .u64 p_tile_counts,
+    .param .u64 p_sync,
+    .param .u64 p_idx_cache,
+    .param .u32 p_meta_base,
+    .param .u32 p_K,
+    .param .u32 p_num_ctas,
+    .param .u32 p_max_verts,
+    .param .u32 p_max_tris,
+    .param .u32 p_meta_idx,
+    .param .u32 p_num_ws_vs,
+    .param .u32 p_nanite_packed,
+    .param .u32 p_mode_flags
+)
+.reqntid 256, 1, 1
+{
+    .shared .align 4 .u32 s_tv[2048];
+    .shared .align 4 .u32 s_tt[2048];
+    .shared .align 4 .u32 s_tpi[2048];
+    .shared .align 4 .u32 s_vpi[2048];
+    .shared .align 4 .u32 s_vslot[2048];
+    .shared .align 4 .u32 s_wv[8];
+    .shared .align 4 .u32 s_wt[8];
+    .shared .align 4 .u32 s_bv[8];
+    .shared .align 4 .u32 s_bt[8];
+    .shared .align 4 .u32 s_tot_v;
+    .shared .align 4 .u32 s_tot_t;
+
+    .reg .u64 %rd<32>;
+    .reg .u32 %r<120>;
+    .reg .pred %p<24>;
+
+    ld.param.u64 %rd1,  [p_mega_meta];
+    ld.param.u64 %rd2,  [p_mega_idx];
+    ld.param.u64 %rd3,  [p_mega_ind_bda];
+    ld.param.u64 %rd4,  [p_vs_ubo];
+    ld.param.u64 %rd5,  [p_disp_cmds];
+    ld.param.u64 %rd6,  [p_tile_counts];
+    ld.param.u64 %rd26, [p_idx_cache];
+
+    ld.param.u32 %r1, [p_meta_base];
+    ld.param.u32 %r2, [p_K];
+    ld.param.u32 %r4, [p_max_verts];
+    ld.param.u32 %r5, [p_max_tris];
+    ld.param.u32 %r6, [p_meta_idx];
+    ld.param.u32 %r7, [p_num_ws_vs];
+    ld.param.u32 %r8, [p_nanite_packed];
+    ld.param.u32 %r9, [p_mode_flags];
+
+    mov.u32 %r10, %tid.x;         // lid (0..255)
+    and.b32 %r12, %r10, 31;       // lane (0..31)
+    shr.u32 %r13, %r10, 5;        // warp (0..7)
+
+    setp.eq.u32 %p1, %r2, 0;
+    @%p1 bra S_EXIT;
+
+    // --- PHASE 0: Parallel Inline Reset (all 256 threads, 0 barriers!) ---
+    setp.ne.u32 %p1, %r10, 0;
+    @%p1 bra S_P0_PEEL;
+        mul.wide.u32 %rd8, %r6, 4;
+        add.u64 %rd8, %rd6, %rd8;
+        st.global.u32 [%rd8+0], 0;
+        st.global.u32 [%rd8+4], 0;
+        st.global.v4.u32 [%rd5+32], {0, 1, 1, 0};
+        st.global.v4.u32 [%rd5+48], {0, 0, 0, 0};
+
+S_P0_PEEL:
+    and.b32 %r14, %r9, 6;
+    setp.eq.u32 %p1, %r14, 0;
+    @%p1 bra S_P0_WS;
+    setp.ge.u32 %p1, %r10, 20;
+    @%p1 bra S_P0_WS;
+        and.b32 %r15, %r10, 3;
+        setp.eq.u32 %p2, %r15, 1;
+        setp.eq.u32 %p3, %r15, 2;
+        or.pred %p2, %p2, %p3;
+        selp.u32 %r16, 1, 0, %p2;
+        add.u32 %r15, %r10, 4200;
+        mul.wide.u32 %rd8, %r15, 4;
+        add.u64 %rd8, %rd5, %rd8;
+        st.global.u32 [%rd8], %r16;
+
+S_P0_WS:
+    setp.ge.u32 %p1, %r10, 32;
+    @%p1 bra S_P0_VSC;
+        setp.eq.u32 %p2, %r10, 29;
+        setp.eq.u32 %p3, %r10, 30;
+        or.pred %p2, %p2, %p3;
+        selp.u32 %r16, 1, 0, %p2;
+        add.u32 %r15, %r10, 4224;
+        mul.wide.u32 %rd8, %r15, 4;
+        add.u64 %rd8, %rd5, %rd8;
+        st.global.u32 [%rd8], %r16;
+
+S_P0_VSC:
+    min.u32 %r14, %r7, 512;
+    mov.u32 %r15, %r10;
+S_P0_VSC_LOOP:
+    setp.ge.u32 %p1, %r15, %r14;
+    @%p1 bra S_P0_NANITE;
+    add.u32 %r16, %r15, 4256;
+    mul.wide.u32 %rd8, %r16, 4;
+    add.u64 %rd8, %rd5, %rd8;
+    st.global.u32 [%rd8], 0;
+    add.u32 %r15, %r15, 256;
+    bra S_P0_VSC_LOOP;
+
+S_P0_NANITE:
+    setp.eq.u32 %p1, %r8, 0;
+    @%p1 bra S_P1_INIT;
+    and.b32 %r14, %r8, 255;
+    min.u32 %r14, %r14, 64;
+    shr.u32 %r15, %r8, 8;
+    and.b32 %r15, %r15, 15;
+    min.u32 %r15, %r15, 6;
+    shl.b32 %r16, %r14, 2;
+    setp.ge.u32 %p1, %r10, %r16;
+    @%p1 bra S_P0_D2M;
+        and.b32 %r17, %r10, 3;
+        setp.eq.u32 %p2, %r17, 1;
+        setp.eq.u32 %p3, %r17, 2;
+        or.pred %p2, %p2, %p3;
+        selp.u32 %r18, 1, 0, %p2;
+        add.u32 %r17, %r10, 5120;
+        mul.wide.u32 %rd8, %r17, 4;
+        add.u64 %rd8, %rd5, %rd8;
+        st.global.u32 [%rd8], %r18;
+        mov.u32 %r19, 1;
+S_P0_LAY_LOOP:
+        setp.ge.u32 %p2, %r19, %r15;
+        @%p2 bra S_P0_D2M;
+        sub.u32 %r20, %r19, 1;
+        shl.b32 %r20, %r20, 8;
+        add.u32 %r20, %r20, 6144;
+        add.u32 %r20, %r20, %r10;
+        mul.wide.u32 %rd8, %r20, 4;
+        add.u64 %rd8, %rd5, %rd8;
+        st.global.u32 [%rd8], %r18;
+        add.u32 %r19, %r19, 1;
+        bra S_P0_LAY_LOOP;
+
+S_P0_D2M:
+    add.u32 %r14, %r2, 3;
+    shr.u32 %r14, %r14, 2;
+    mov.u32 %r15, %r10;
+S_P0_D2M_LOOP:
+    setp.ge.u32 %p1, %r15, %r14;
+    @%p1 bra S_P1_INIT;
+    shl.b32 %r16, %r15, 2;
+    mov.u32 %r17, 0;
+    mov.u32 %r18, 0;
+S_P0_D2M_IN:
+    setp.ge.u32 %p2, %r18, 4;
+    @%p2 bra S_P0_D2M_ST;
+    add.u32 %r19, %r16, %r18;
+    setp.ge.u32 %p2, %r19, %r2;
+    @%p2 bra S_P0_D2M_ST;
+    add.u32 %r20, %r1, %r19;
+    mul.wide.u32 %rd8, %r20, 128;
+    add.u64 %rd8, %rd1, %rd8;
+    ld.global.nc.u32 %r21, [%rd8+20];
+    shr.u32 %r21, %r21, 16;
+    and.b32 %r21, %r21, 63;
+    shl.b32 %r22, %r18, 3;
+    shl.b32 %r21, %r21, %r22;
+    or.b32 %r17, %r17, %r21;
+    add.u32 %r18, %r18, 1;
+    bra S_P0_D2M_IN;
+S_P0_D2M_ST:
+    add.u32 %r20, %r15, 5632;
+    mul.wide.u32 %rd8, %r20, 4;
+    add.u64 %rd8, %rd5, %rd8;
+    st.global.u32 [%rd8], %r17;
+    add.u32 %r15, %r15, 256;
+    bra S_P0_D2M_LOOP;
+
+    // --- PHASE 1: 1-Thread-Per-Draw + Warp-Ballot Cooperative Cold-Miss Scan ---
+S_P1_INIT:
+    and.b32 %r23, %r9, 1;
+    setp.ne.u32 %p20, %r23, 0;
+    setp.ne.u64 %p1,  %rd2, 0;
+    and.pred %p20, %p20, %p1;     // %p20 = (do_idx_scan && mega_idx != 0)
+
+    add.u32 %r106, %r2, 255;
+    shr.u32 %r106, %r106, 8;      // per_t = (K + 255) >> 8 (1..8, uniform!)
+    mul.lo.u32 %r107, %r10, %r106;// i0 = lid * per_t
+    add.u32 %r108, %r107, %r106;
+    min.u32 %r108, %r108, %r2;    // i1 = min(i0 + per_t, K)
+    mov.u32 %r109, 0;             // step = 0
+    mov.u32 %r110, 0;             // sum_v = 0
+    mov.u32 %r111, 0;             // sum_t = 0
+
+S_STEP_LOOP:
+    setp.ge.u32 %p1, %r109, %r106;
+    @%p1 bra S_P2_WARP_SCAN;
+
+    add.u32 %r14, %r107, %r109;   // d = i0 + step
+    setp.lt.u32 %p15, %r14, %r108;// in_range
+    mov.u32 %r112, 0;             // need_scan = 0
+    mov.u32 %r113, 0;             // have_scan_res = 0
+    mov.u32 %r114, 0;             // cacheable = 0
+    mov.u32 %r24, 0; mov.u32 %r25, 0; mov.u32 %r26, 0; mov.u32 %r27, 0;
+    @!%p15 bra S_WARP_SYNC;
+
+    add.u32 %r15, %r1, %r14;      // slot = meta_base + d
+    mul.wide.u32 %rd8, %r15, 128;
+    add.u64 %rd8, %rd1, %rd8;     // mb
+    ld.global.nc.v4.u32 {%r16, %r17, %r18, %r19}, [%rd8+0];
+    ld.global.nc.v2.u32 {%r20, %r21},             [%rd8+16];
+
+    mul.wide.u32 %rd9, %r19, 256;
+    add.u64 %rd9, %rd4, %rd9;     // vs_ubo_p
+
+    setp.eq.u32 %p2, %r16, 0xFFFFFFFF;
+    @!%p2 bra S_IND_PARSE;
+        ld.global.u32 %r24, [%rd8+92];
+        ld.global.u32 %r25, [%rd8+96];
+        ld.global.u32 %r26, [%rd8+100];
+        ld.global.u32 %r27, [%rd8+104];
+        ld.global.u32 %r28, [%rd9+16];
+        bra S_AFTER_IND;
+
+S_IND_PARSE:
+    mul.wide.u32 %rd10, %r15, 16;
+    add.u64 %rd10, %rd3, %rd10;
+    ld.global.nc.v2.u64 {%rd11, %rd12}, [%rd10];
+
+    mov.u32 %r29, 0; mov.u32 %r30, 0; mov.u32 %r31, 0; mov.u32 %r32, 0; mov.u32 %r33, 0;
+    setp.eq.u64 %p3, %rd11, 0; @%p3 bra S_CC;
+    setp.eq.u32 %p3, %r17, 0xFFFFFFFF; @%p3 bra S_LD_IND;
+    setp.eq.u64 %p3, %rd12, 0; @%p3 bra S_CC;
+    mul.wide.u32 %rd13, %r17, 4; add.u64 %rd13, %rd12, %rd13;
+    ld.global.nc.u32 %r34, [%rd13];
+    setp.ge.u32 %p3, %r18, %r34; @%p3 bra S_CC;
+
+S_LD_IND:
+    mul.wide.u32 %rd13, %r16, 4; add.u64 %rd13, %rd11, %rd13;
+    ld.global.nc.u32 %r29, [%rd13+0];
+    ld.global.nc.u32 %r30, [%rd13+4];
+    ld.global.nc.u32 %r31, [%rd13+8];
+    ld.global.nc.u32 %r34, [%rd13+12];
+    setp.ne.u32 %p3, %r20, 0;
+    @%p3  mov.u32 %r32, %r34;
+    @!%p3 mov.u32 %r33, %r34;
+    @%p3  ld.global.nc.u32 %r33, [%rd13+16];
+
+S_CC:
+    setp.gt.u32 %p3, %r29, 0x08000000;
+    setp.gt.u32 %p4, %r30, 0x01000000; or.pred %p3, %p3, %p4;
+    setp.eq.u32 %p4, %r30, 0;          or.pred %p3, %p3, %p4;
+    @%p3 bra S_CC_DONE;
+    and.b32 %r35, %r21, 255;
+    setp.ne.u32 %p3, %r35, 0; @%p3 bra S_CC_T12;
+        setp.lt.u32 %p4, %r29, 3; @%p4 bra S_CC_DONE;
+        div.u32 %r26, %r29, 3; mul.lo.u32 %r27, %r26, 3; bra S_CC_INST;
+S_CC_T12:
+    setp.eq.u32 %p3, %r35, 1; setp.eq.u32 %p4, %r35, 2; or.pred %p3, %p3, %p4; @!%p3 bra S_CC_T3;
+        setp.lt.u32 %p4, %r29, 3; @%p4 bra S_CC_DONE;
+        sub.u32 %r26, %r29, 2; mov.u32 %r27, %r29; bra S_CC_INST;
+S_CC_T3:
+    setp.ne.u32 %p3, %r35, 3; @%p3 bra S_CC_T4;
+        setp.lt.u32 %p4, %r29, 2; @%p4 bra S_CC_DONE;
+        shr.u32 %r26, %r29, 1; shl.b32 %r27, %r26, 1; bra S_CC_INST;
+S_CC_T4:
+    setp.ne.u32 %p3, %r35, 4; @%p3 bra S_CC_T5;
+        setp.lt.u32 %p4, %r29, 2; @%p4 bra S_CC_DONE;
+        sub.u32 %r26, %r29, 1; mov.u32 %r27, %r29; bra S_CC_INST;
+S_CC_T5:
+    setp.ne.u32 %p3, %r35, 5; @%p3 bra S_CC_T6;
+        setp.lt.u32 %p4, %r29, 1; @%p4 bra S_CC_DONE;
+        mov.u32 %r26, %r29; mov.u32 %r27, %r29; bra S_CC_INST;
+S_CC_T6:
+    setp.ne.u32 %p3, %r35, 6; @%p3 bra S_CC_T7;
+        setp.lt.u32 %p4, %r29, 4; @%p4 bra S_CC_DONE;
+        shr.u32 %r26, %r29, 2; shl.b32 %r27, %r26, 2; bra S_CC_INST;
+S_CC_T7:
+    setp.ne.u32 %p3, %r35, 7; @%p3 bra S_CC_T8;
+        setp.lt.u32 %p4, %r29, 4; @%p4 bra S_CC_DONE;
+        sub.u32 %r26, %r29, 3; mov.u32 %r27, %r29; bra S_CC_INST;
+S_CC_T8:
+    setp.ne.u32 %p3, %r35, 8; @%p3 bra S_CC_T9;
+        setp.lt.u32 %p4, %r29, 6; @%p4 bra S_CC_DONE;
+        div.u32 %r26, %r29, 6; mul.lo.u32 %r27, %r26, 6; bra S_CC_INST;
+S_CC_T9:
+    setp.ne.u32 %p3, %r35, 9; @%p3 bra S_CC_T10;
+        setp.lt.u32 %p4, %r29, 6; @%p4 bra S_CC_DONE;
+        sub.u32 %r36, %r29, 4; shr.u32 %r26, %r36, 1; mov.u32 %r27, %r29; bra S_CC_INST;
+S_CC_T10:
+    setp.ne.u32 %p3, %r35, 10; @%p3 bra S_CC_DONE;
+        shr.u32 %r36, %r21, 8; and.b32 %r36, %r36, 255; max.u32 %r36, %r36, 1;
+        setp.lt.u32 %p4, %r29, %r36; @%p4 bra S_CC_DONE;
+        div.u32 %r26, %r29, %r36; mul.lo.u32 %r27, %r26, %r36;
+
+S_CC_INST:
+    setp.eq.u32 %p3, %r26, 0; setp.eq.u32 %p4, %r27, 0; or.pred %p3, %p3, %p4; @%p3 bra S_CC_DONE;
+    div.u32 %r36, %r4, %r27;
+    div.u32 %r37, %r5, %r26;
+    min.u32 %r38, %r36, %r37;
+    setp.eq.u32 %p3, %r38, 0; @!%p3 bra S_CC_MUL;
+        min.u32 %r24, %r27, %r4; min.u32 %r25, %r26, %r5; bra S_CC_DONE;
+S_CC_MUL:
+    min.u32 %r38, %r30, %r38;
+    mul.lo.u32 %r24, %r27, %r38;
+    mul.lo.u32 %r25, %r26, %r38;
+
+S_CC_DONE:
+    setp.ne.u32 %p3, %r20, 0;
+    selp.u32 %r28, %r31, 0, %p3;  // first_idx
+    selp.u32 %r39, 0, %r31, %p3;  // first_vert
+    setp.eq.u32 %p3, %r24, 0;
+    @!%p3 bra S_ST_VS_LIVE;
+        st.global.u32 [%rd9+0], 0;
+        bra S_WARP_SYNC;
+S_ST_VS_LIVE:
+    st.global.u32 [%rd9+4], %r39;
+    st.global.u32 [%rd9+8], %r33;
+    st.global.v2.u32 [%rd9+16], {%r28, %r32};
+
+S_AFTER_IND:
+    setp.eq.u32 %p3, %r24, 0; @%p3 bra S_WARP_SYNC;
+    @!%p20 bra S_WARP_SYNC;
+
+    mul.wide.u32 %rd14, %r15, 32;
+    add.u64 %rd14, %rd2, %rd14;   // ib
+    ld.global.nc.u32 %r40, [%rd14+16]; // fl
+    and.b32 %r41, %r40, 8;
+    setp.eq.u32 %p3, %r41, 0; @%p3 bra S_WARP_SYNC;
+
+    setp.lt.u32 %p3, %r27, 12; setp.lt.u32 %p4, %r24, %r27; or.pred %p3, %p3, %p4; @%p3 bra S_CLR_REUSE;
+    div.u32 %r42, %r24, %r27;
+    mul.lo.u32 %r43, %r42, %r27;
+    setp.ne.u32 %p3, %r43, %r24; @%p3 bra S_CLR_REUSE;
+
+    ld.global.nc.u32 %r44, [%rd14+0];  // my_bda_lo
+    ld.global.nc.u32 %r45, [%rd14+4];  // my_bda_hi
+    ld.global.nc.u32 %r46, [%rd14+8];  // my_byte_off
+    ld.global.nc.u32 %r47, [%rd14+28]; // max_elem
+    mov.b64 %rd15, {%r44, %r45};
+    setp.eq.u64 %p3, %rd15, 0; setp.gt.u32 %p4, %r27, %r47; or.pred %p3, %p3, %p4; @%p3 bra S_CLR_REUSE;
+    sub.u32 %r48, %r47, %r27;
+    setp.gt.u32 %p3, %r28, %r48; @%p3 bra S_CLR_REUSE;
+
+    // Probe 2-way L2 static index-scan cache in 1 thread!
+    ld.global.nc.u32 %r92, [%rd14+24]; // cache_gen
+    setp.ne.u32 %p3, %r92, 0;
+    setp.ne.u64 %p4, %rd26, 0;        and.pred %p3, %p3, %p4;
+    setp.ge.u32 %p4, %r27, 32;        and.pred %p3, %p3, %p4;
+    setp.lt.u32 %p4, %r27, 0x10000000; and.pred %p3, %p3, %p4;
+    selp.u32 %r114, 1, 0, %p3;    // cacheable
+    mov.u32 %r93, 2; mov.u32 %r94, 2;
+    @!%p3 bra S_MARK_MISS;
+
+    and.b32 %r49, %r40, 3;        // itype
+    and.b32 %r50, %r40, 4;        // prestart
+    setp.eq.u32 %p6, %r49, 1;
+    setp.eq.u32 %p7, %r49, 3;
+    selp.u32 %r95, 1, 2, %p6;
+    selp.u32 %r95, 0, %r95, %p7;
+    cvt.u64.u32 %rd27, %r28;
+    shl.b64 %rd27, %rd27, %r95;
+    cvt.u64.u32 %rd28, %r46;
+    add.u64 %rd27, %rd27, %rd28;
+    add.u64 %rd27, %rd15, %rd27;  // tag_a
+    shl.b32 %r96, %r49, 28;
+    setp.ne.u32 %p5, %r50, 0;
+    selp.u32 %r97, 0x40000000, 0, %p5;
+    or.b32 %r96, %r96, %r97;
+    or.b32 %r96, %r96, %r27;
+    mov.b64 %rd28, {%r96, %r92};  // tag_b
+
+    mov.b64 {%r99, %r100}, %rd27;
+    shr.u32 %r101, %r99, 3; xor.b32 %r101, %r101, %r100;
+    xor.b32 %r102, %r96, %r92;
+    mad.lo.u32 %r101, %r102, 0x9E3779B1, %r101;
+    mul.lo.u32 %r101, %r101, 0x85EBCA6B;
+    shr.u32 %r101, %r101, 16;
+    and.b32 %r101, %r101, 65535;
+    xor.b32 %r102, %r101, 1;
+    mul.wide.u32 %rd29, %r101, 32; add.u64 %rd29, %rd26, %rd29;
+    mul.wide.u32 %rd30, %r102, 32; add.u64 %rd30, %rd26, %rd30;
+
+    ld.acquire.gpu.global.u32 %r93, [%rd29+0];
+    setp.ne.u32 %p9, %r93, 2; @%p9 bra S_PROBE_W1;
+        ld.global.u64 %rd31, [%rd29+8];  setp.ne.u64 %p9, %rd31, %rd27; @%p9 bra S_PROBE_W1;
+        ld.global.u64 %rd31, [%rd29+16]; setp.ne.u64 %p9, %rd31, %rd28; @%p9 bra S_PROBE_W1;
+        ld.global.u64 %rd31, [%rd29+24];
+        mov.b64 {%r63, %r64}, %rd31;
+        shr.u32 %r65, %r64, 31; and.b32 %r64, %r64, 0x7FFFFFFF;
+        mov.u32 %r113, 1;
+        bra S_WARP_SYNC;
+
+S_PROBE_W1:
+    ld.acquire.gpu.global.u32 %r94, [%rd30+0];
+    setp.ne.u32 %p9, %r94, 2; @%p9 bra S_MARK_MISS;
+        ld.global.u64 %rd31, [%rd30+8];  setp.ne.u64 %p9, %rd31, %rd27; @%p9 bra S_MARK_MISS;
+        ld.global.u64 %rd31, [%rd30+16]; setp.ne.u64 %p9, %rd31, %rd28; @%p9 bra S_MARK_MISS;
+        ld.global.u64 %rd31, [%rd30+24];
+        mov.b64 {%r63, %r64}, %rd31;
+        shr.u32 %r65, %r64, 31; and.b32 %r64, %r64, 0x7FFFFFFF;
+        mov.u32 %r113, 1;
+        bra S_WARP_SYNC;
+
+S_MARK_MISS:
+    mov.u32 %r112, 1;             // need_scan = 1
+    bra S_WARP_SYNC;
+
+S_CLR_REUSE:
+    and.b32 %r66, %r40, 16;
+    setp.eq.u32 %p9, %r66, 0; @%p9 bra S_WARP_SYNC;
+    and.b32 %r40, %r40, 0xFFFFFFEF;
+    st.global.u32 [%rd14+16], %r40;
+
+    // --- WARP-CONVERGENT BALLOT COOPERATIVE COLD-MISS SCAN (0 overhead on 99% hits!) ---
+S_WARP_SYNC:
+    bar.warp.sync 0xffffffff;
+    setp.ne.u32 %p1, %r112, 0;
+    vote.sync.ballot.b32 %r115, %p1, 0xffffffff;
+    setp.eq.u32 %p1, %r115, 0;
+    @%p1 bra S_STEP_COMMIT;
+
+S_MISS_LOOP:
+    setp.eq.u32 %p1, %r115, 0;
+    @%p1 bra S_STEP_COMMIT;
+    brev.b32 %r48, %r115;
+    clz.b32  %r116, %r48;         // src_lane
+    sub.u32  %r48, %r115, 1;
+    and.b32  %r115, %r115, %r48;
+
+    shfl.sync.idx.b32 %r48, %r44, %r116, 31, 0xffffffff; // s_bda_lo
+    shfl.sync.idx.b32 %r49, %r45, %r116, 31, 0xffffffff; // s_bda_hi
+    shfl.sync.idx.b32 %r99, %r46, %r116, 31, 0xffffffff; // s_boff
+    shfl.sync.idx.b32 %r98, %r28, %r116, 31, 0xffffffff; // s_fidx
+    shfl.sync.idx.b32 %r97, %r27, %r116, 31, 0xffffffff; // s_vpi
+    shfl.sync.idx.b32 %r50, %r40, %r116, 31, 0xffffffff; // s_fl
+
+    mov.b64 %rd15, {%r48, %r49};
+    and.b32 %r95, %r50, 3;        // s_itype
+    and.b32 %r50, %r50, 4;        // s_prestart
+    setp.ne.u32 %p5, %r50, 0;
+    setp.eq.u32 %p6, %r95, 1;
+    setp.eq.u32 %p7, %r95, 3;
+    selp.u32 %r96, 0xFFFF, 0xFFFFFFFF, %p6;
+    selp.u32 %r96, 0xFF,   %r96,       %p7; // s_sent
+
+    mov.u32 %r52, 0xFFFFFFFF;     // loc_min
+    mov.u32 %r53, 0;              // loc_max
+    mov.u32 %r54, 0;              // loc_sent
+
+    @!%p6 bra S_SCAN_NON_U16;
+    mul.wide.u32 %rd16, %r98, 2;
+    cvt.u64.u32 %rd17, %r99;
+    add.u64 %rd16, %rd16, %rd17;
+    add.u64 %rd16, %rd15, %rd16;  // p_start
+    mul.wide.u32 %rd17, %r97, 2;
+    add.u64 %rd17, %rd16, %rd17;  // p_end
+    add.u64 %rd20, %rd16, 15;
+    and.b64 %rd20, %rd20, 0xFFFFFFFFFFFFFFF0;
+    and.b64 %rd21, %rd17, 0xFFFFFFFFFFFFFFF0;
+    and.b32 %r55, %r99, 1;
+    setp.eq.u32 %p9, %r55, 0;
+    setp.lt.u64 %p8, %rd20, %rd21;
+    and.pred %p8, %p8, %p9;
+    @%p8 bra S_U16_ALIGNED;
+        mul.wide.u32 %rd22, %r12, 2; add.u64 %rd22, %rd16, %rd22;
+        setp.ge.u64 %p9, %rd22, %rd17; @%p9 bra S_U16_RED;
+        ld.global.nc.u16 %r61, [%rd22];
+        min.u32 %r52, %r52, %r61; max.u32 %r53, %r53, %r61;
+        bra S_U16_RED;
+
+S_U16_ALIGNED:
+    mul.wide.u32 %rd22, %r12, 2;
+    add.u64 %rd23, %rd16, %rd22;
+    setp.lt.u64 %p9, %rd23, %rd20; @!%p9 bra S_U16_TAIL;
+        ld.global.nc.u16 %r61, [%rd23];
+        min.u32 %r52, %r52, %r61; max.u32 %r53, %r53, %r61;
+S_U16_TAIL:
+    add.u64 %rd23, %rd21, %rd22;
+    setp.lt.u64 %p9, %rd23, %rd17; @!%p9 bra S_U16_V4_INIT;
+        ld.global.nc.u16 %r61, [%rd23];
+        min.u32 %r52, %r52, %r61; max.u32 %r53, %r53, %r61;
+
+S_U16_V4_INIT:
+    sub.u64 %rd22, %rd21, %rd20; shr.u64 %rd22, %rd22, 4; cvt.u32.u64 %r56, %rd22;
+    mov.u32 %r57, %r12;
+    mov.u32 %r70, 0xFFFFFFFF; mov.u32 %r71, 0;
+    mov.u32 %r72, 0xFFFFFFFF; mov.u32 %r73, 0;
+S_U16_4X:
+    add.u32 %r58, %r57, 96; setp.ge.u32 %p8, %r58, %r56; @%p8 bra S_U16_1X;
+    mul.wide.u32 %rd23, %r57, 16; add.u64 %rd23, %rd20, %rd23;
+    ld.global.nc.v4.u32 {%r74, %r75, %r76, %r77}, [%rd23+0];
+    ld.global.nc.v4.u32 {%r78, %r79, %r80, %r81}, [%rd23+512];
+    ld.global.nc.v4.u32 {%r82, %r83, %r84, %r85}, [%rd23+1024];
+    ld.global.nc.v4.u32 {%r86, %r87, %r88, %r89}, [%rd23+1536];
+    vmin2.u32.u32.u32 %r70, %r70, %r74, %r70; vmax2.u32.u32.u32 %r71, %r71, %r74, %r71;
+    vmin2.u32.u32.u32 %r72, %r72, %r75, %r72; vmax2.u32.u32.u32 %r73, %r73, %r75, %r73;
+    vmin2.u32.u32.u32 %r70, %r70, %r76, %r70; vmax2.u32.u32.u32 %r71, %r71, %r76, %r71;
+    vmin2.u32.u32.u32 %r72, %r72, %r77, %r72; vmax2.u32.u32.u32 %r73, %r73, %r77, %r73;
+    vmin2.u32.u32.u32 %r70, %r70, %r78, %r70; vmax2.u32.u32.u32 %r71, %r71, %r78, %r71;
+    vmin2.u32.u32.u32 %r72, %r72, %r79, %r72; vmax2.u32.u32.u32 %r73, %r73, %r79, %r73;
+    vmin2.u32.u32.u32 %r70, %r70, %r80, %r70; vmax2.u32.u32.u32 %r71, %r71, %r80, %r71;
+    vmin2.u32.u32.u32 %r72, %r72, %r81, %r72; vmax2.u32.u32.u32 %r73, %r73, %r81, %r73;
+    vmin2.u32.u32.u32 %r70, %r70, %r82, %r70; vmax2.u32.u32.u32 %r71, %r71, %r82, %r71;
+    vmin2.u32.u32.u32 %r72, %r72, %r83, %r72; vmax2.u32.u32.u32 %r73, %r73, %r83, %r73;
+    vmin2.u32.u32.u32 %r70, %r70, %r84, %r70; vmax2.u32.u32.u32 %r71, %r71, %r84, %r71;
+    vmin2.u32.u32.u32 %r72, %r72, %r85, %r72; vmax2.u32.u32.u32 %r73, %r73, %r85, %r73;
+    vmin2.u32.u32.u32 %r70, %r70, %r86, %r70; vmax2.u32.u32.u32 %r71, %r71, %r86, %r71;
+    vmin2.u32.u32.u32 %r72, %r72, %r87, %r72; vmax2.u32.u32.u32 %r73, %r73, %r87, %r73;
+    vmin2.u32.u32.u32 %r70, %r70, %r88, %r70; vmax2.u32.u32.u32 %r71, %r71, %r88, %r71;
+    vmin2.u32.u32.u32 %r72, %r72, %r89, %r72; vmax2.u32.u32.u32 %r73, %r73, %r89, %r73;
+    add.u32 %r57, %r57, 128;
+    bra S_U16_4X;
+S_U16_1X:
+    setp.ge.u32 %p8, %r57, %r56; @%p8 bra S_U16_MERGE;
+    mul.wide.u32 %rd23, %r57, 16; add.u64 %rd23, %rd20, %rd23;
+    ld.global.nc.v4.u32 {%r74, %r75, %r76, %r77}, [%rd23+0];
+    vmin2.u32.u32.u32 %r70, %r70, %r74, %r70; vmax2.u32.u32.u32 %r71, %r71, %r74, %r71;
+    vmin2.u32.u32.u32 %r72, %r72, %r75, %r72; vmax2.u32.u32.u32 %r73, %r73, %r75, %r73;
+    vmin2.u32.u32.u32 %r70, %r70, %r76, %r70; vmax2.u32.u32.u32 %r71, %r71, %r76, %r71;
+    vmin2.u32.u32.u32 %r72, %r72, %r77, %r72; vmax2.u32.u32.u32 %r73, %r73, %r77, %r73;
+    add.u32 %r57, %r57, 32;
+    bra S_U16_1X;
+S_U16_MERGE:
+    vmin2.u32.u32.u32 %r70, %r70, %r72, %r70; vmax2.u32.u32.u32 %r71, %r71, %r73, %r71;
+    and.b32 %r74, %r70, 0xFFFF; shr.u32 %r75, %r70, 16; min.u32 %r74, %r74, %r75; min.u32 %r52, %r52, %r74;
+    and.b32 %r74, %r71, 0xFFFF; shr.u32 %r75, %r71, 16; max.u32 %r74, %r74, %r75; max.u32 %r53, %r53, %r74;
+
+S_U16_RED:
+    @!%p5 bra S_SCAN_RED;
+    redux.sync.max.u32 %r58, %r53, 0xffffffff;
+    setp.ne.u32 %p8, %r58, 0xFFFF; @%p8 bra S_SCAN_RED;
+    mov.u32 %r52, 0xFFFFFFFF; mov.u32 %r53, 0; mov.u32 %r54, 1; mov.u32 %r59, %r12;
+S_U16_SENT:
+    setp.ge.u32 %p8, %r59, %r97; @%p8 bra S_SCAN_RED;
+    mul.wide.u32 %rd23, %r59, 2; add.u64 %rd23, %rd16, %rd23;
+    ld.global.nc.u16 %r61, [%rd23];
+    setp.eq.u32 %p9, %r61, 0xFFFF;
+    @!%p9 min.u32 %r52, %r52, %r61;
+    @!%p9 max.u32 %r53, %r53, %r61;
+    add.u32 %r59, %r59, 32;
+    bra S_U16_SENT;
+
+S_SCAN_NON_U16:
+    mov.u32 %r59, %r12;
+S_NON_U16_LOOP:
+    setp.ge.u32 %p8, %r59, %r97; @%p8 bra S_SCAN_RED;
+    add.u32 %r60, %r98, %r59;
+    @!%p7 bra S_LD_U32;
+        add.u32 %r60, %r60, %r99; cvt.u64.u32 %rd16, %r60; add.u64 %rd16, %rd15, %rd16;
+        ld.global.nc.u8 %r61, [%rd16]; bra S_UPD_NON_U16;
+S_LD_U32:
+        shl.b32 %r60, %r60, 2; add.u32 %r60, %r60, %r99; cvt.u64.u32 %rd16, %r60; add.u64 %rd16, %rd15, %rd16;
+        ld.global.nc.u32 %r61, [%rd16];
+S_UPD_NON_U16:
+    setp.eq.u32 %p9, %r61, %r96; and.pred %p9, %p9, %p5;
+    @%p9  mov.u32 %r54, 1;
+    @!%p9 min.u32 %r52, %r52, %r61;
+    @!%p9 max.u32 %r53, %r53, %r61;
+    add.u32 %r59, %r59, 32;
+    bra S_NON_U16_LOOP;
+
+S_SCAN_RED:
+    redux.sync.min.u32 %r58, %r52, 0xffffffff;
+    redux.sync.max.u32 %r59, %r53, 0xffffffff;
+    redux.sync.or.b32  %r60, %r54, 0xffffffff;
+    setp.eq.u32 %p1, %r12, %r116;
+    @%p1 mov.u32 %r63, %r58;
+    @%p1 mov.u32 %r64, %r59;
+    @%p1 mov.u32 %r65, %r60;
+    bra S_MISS_LOOP;
+
+    // --- PER-STEP COMMIT (1 thread/draw, SMEM store -> 0 mega_meta writes yet!) ---
+S_STEP_COMMIT:
+    @!%p15 bra S_NEXT_STEP;
+
+    setp.eq.u32 %p1, %r112, 0; @%p1 bra S_CHK_APPLY;
+    mov.u32 %r113, 1;
+    setp.eq.u32 %p1, %r114, 0; @%p1 bra S_CHK_APPLY;
+    setp.gt.u32 %p9, %r63, %r64;
+    setp.gt.u32 %p10, %r63, 0x7FFFFFFF; or.pred %p9, %p9, %p10;
+    setp.gt.u32 %p10, %r64, 0x7FFFFFFF; or.pred %p9, %p9, %p10;
+    @%p9 bra S_CHK_APPLY;
+        shl.b32 %r99, %r65, 31; or.b32 %r99, %r99, %r64;
+        mov.b64 %rd31, {%r63, %r99};
+        setp.ne.u32 %p9, %r93, 0; @%p9 bra S_PUB_W1;
+            atom.global.cas.b32 %r100, [%rd29+0], 0, 1;
+            setp.ne.u32 %p9, %r100, 0; @%p9 bra S_PUB_W1;
+                st.global.u64 [%rd29+8],  %rd27;
+                st.global.u64 [%rd29+16], %rd28;
+                st.global.u64 [%rd29+24], %rd31;
+                st.release.gpu.global.u32 [%rd29+0], 2;
+                bra S_CHK_APPLY;
+S_PUB_W1:
+        setp.ne.u32 %p9, %r94, 0; @%p9 bra S_CHK_APPLY;
+            atom.global.cas.b32 %r100, [%rd30+0], 0, 1;
+            setp.ne.u32 %p9, %r100, 0; @%p9 bra S_CHK_APPLY;
+                st.global.u64 [%rd30+8],  %rd27;
+                st.global.u64 [%rd30+16], %rd28;
+                st.global.u64 [%rd30+24], %rd31;
+                st.release.gpu.global.u32 [%rd30+0], 2;
+
+S_CHK_APPLY:
+    setp.eq.u32 %p1, %r113, 0; @%p1 bra S_SMEM_ST;
+    and.b32 %r50, %r40, 4; setp.ne.u32 %p5, %r50, 0;
+    setp.eq.u32 %p9, %r65, 0; and.pred %p9, %p9, %p5;
+    @!%p9 bra S_CHK_PROF;
+        and.b32 %r40, %r40, 0xFFFFFFFB;
+        ld.global.u32 %r66, [%rd8+28];
+        and.b32 %r66, %r66, 0xFFFFFFFD;
+        st.global.u32 [%rd8+28], %r66;
+
+S_CHK_PROF:
+    setp.le.u32 %p9, %r63, %r64;
+    sub.u32 %r66, %r64, %r63;
+    setp.lt.u32 %p10, %r66, %r27; and.pred %p9, %p9, %p10; @!%p9 bra S_NOT_PROF;
+    add.u32 %r67, %r66, 1;        // span
+    shl.b32 %r68, %r67, 2;
+    mul.lo.u32 %r69, %r27, 3;
+    setp.lt.u32 %p9, %r68, %r69; @!%p9 bra S_NOT_PROF;
+        or.b32 %r40, %r40, 16;
+        st.global.u32 [%rd14+12], %r28;
+        st.global.v2.u32 [%rd14+16], {%r40, %r63};
+        st.global.u32 [%rd14+24], %r67;
+        mul.lo.u32 %r24, %r67, %r42;
+        mov.u32 %r27, %r67;
+        st.global.u32 [%rd9+12], 4;
+        st.global.u32 [%rd9+16], %r63;
+        bra S_SMEM_ST;
+S_NOT_PROF:
+    and.b32 %r40, %r40, 0xFFFFFFEF;
+    st.global.u32 [%rd14+16], %r40;
+
+S_SMEM_ST:
+    max.u32 %r26, %r26, 1;
+    max.u32 %r27, %r27, 1;
+    shl.b32 %r30, %r14, 2;
+    mov.u32 %r31, s_tv;    add.u32 %r31, %r31, %r30; st.shared.u32 [%r31], %r24;
+    mov.u32 %r31, s_tt;    add.u32 %r31, %r31, %r30; st.shared.u32 [%r31], %r25;
+    mov.u32 %r31, s_tpi;   add.u32 %r31, %r31, %r30; st.shared.u32 [%r31], %r26;
+    mov.u32 %r31, s_vpi;   add.u32 %r31, %r31, %r30; st.shared.u32 [%r31], %r27;
+    mov.u32 %r31, s_vslot; add.u32 %r31, %r31, %r30; st.shared.u32 [%r31], %r19;
+    add.u32 %r110, %r110, %r24;
+    add.u32 %r111, %r111, %r25;
+
+S_NEXT_STEP:
+    add.u32 %r109, %r109, 1;
+    bra S_STEP_LOOP;
+
+    // --- PHASE 2: ZERO-GLOBAL-BARRIER 2-bar.sync Dual Prefix Sum ---
+S_P2_WARP_SCAN:
+    mov.u32 %r25, %r110;
+    mov.u32 %r26, %r111;
+    shfl.sync.up.b32 %r27|%p1, %r25, 1,  0, 0xffffffff; @%p1 add.u32 %r25, %r25, %r27;
+    shfl.sync.up.b32 %r28|%p1, %r26, 1,  0, 0xffffffff; @%p1 add.u32 %r26, %r26, %r28;
+    shfl.sync.up.b32 %r27|%p1, %r25, 2,  0, 0xffffffff; @%p1 add.u32 %r25, %r25, %r27;
+    shfl.sync.up.b32 %r28|%p1, %r26, 2,  0, 0xffffffff; @%p1 add.u32 %r26, %r26, %r28;
+    shfl.sync.up.b32 %r27|%p1, %r25, 4,  0, 0xffffffff; @%p1 add.u32 %r25, %r25, %r27;
+    shfl.sync.up.b32 %r28|%p1, %r26, 4,  0, 0xffffffff; @%p1 add.u32 %r26, %r26, %r28;
+    shfl.sync.up.b32 %r27|%p1, %r25, 8,  0, 0xffffffff; @%p1 add.u32 %r25, %r25, %r27;
+    shfl.sync.up.b32 %r28|%p1, %r26, 8,  0, 0xffffffff; @%p1 add.u32 %r26, %r26, %r28;
+    shfl.sync.up.b32 %r27|%p1, %r25, 16, 0, 0xffffffff; @%p1 add.u32 %r25, %r25, %r27;
+    shfl.sync.up.b32 %r28|%p1, %r26, 16, 0, 0xffffffff; @%p1 add.u32 %r26, %r26, %r28;
+
+    setp.eq.u32 %p1, %r12, 31; @!%p1 bra S_P2_BAR1;
+        shl.b32 %r29, %r13, 2;
+        mov.u32 %r30, s_wv; add.u32 %r30, %r30, %r29; st.shared.u32 [%r30], %r25;
+        mov.u32 %r30, s_wt; add.u32 %r30, %r30, %r29; st.shared.u32 [%r30], %r26;
+S_P2_BAR1:
+    bar.sync 0;
+
+    setp.ge.u32 %p1, %r10, 8; @%p1 bra S_P2_BAR2;
+        shl.b32 %r29, %r10, 2;
+        mov.u32 %r30, s_wv; add.u32 %r30, %r30, %r29; ld.shared.u32 %r31, [%r30];
+        mov.u32 %r30, s_wt; add.u32 %r30, %r30, %r29; ld.shared.u32 %r32, [%r30];
+        mov.u32 %r33, %r31; mov.u32 %r34, %r32;
+        shfl.sync.up.b32 %r35|%p2, %r33, 1, 0, 0x000000ff; @%p2 add.u32 %r33, %r33, %r35;
+        shfl.sync.up.b32 %r36|%p2, %r34, 1, 0, 0x000000ff; @%p2 add.u32 %r34, %r34, %r36;
+        shfl.sync.up.b32 %r35|%p2, %r33, 2, 0, 0x000000ff; @%p2 add.u32 %r33, %r33, %r35;
+        shfl.sync.up.b32 %r36|%p2, %r34, 2, 0, 0x000000ff; @%p2 add.u32 %r34, %r34, %r36;
+        shfl.sync.up.b32 %r35|%p2, %r33, 4, 0, 0x000000ff; @%p2 add.u32 %r33, %r33, %r35;
+        shfl.sync.up.b32 %r36|%p2, %r34, 4, 0, 0x000000ff; @%p2 add.u32 %r34, %r34, %r36;
+        sub.u32 %r37, %r33, %r31;
+        sub.u32 %r38, %r34, %r32;
+        mov.u32 %r30, s_bv; add.u32 %r30, %r30, %r29; st.shared.u32 [%r30], %r37;
+        mov.u32 %r30, s_bt; add.u32 %r30, %r30, %r29; st.shared.u32 [%r30], %r38;
+        setp.eq.u32 %p2, %r10, 7; @!%p2 bra S_P2_BAR2;
+            st.shared.u32 [s_tot_v], %r33;
+            st.shared.u32 [s_tot_t], %r34;
+S_P2_BAR2:
+    bar.sync 0;
+
+    shl.b32 %r29, %r13, 2;
+    mov.u32 %r30, s_bv; add.u32 %r30, %r30, %r29; ld.shared.u32 %r31, [%r30];
+    mov.u32 %r30, s_bt; add.u32 %r30, %r30, %r29; ld.shared.u32 %r32, [%r30];
+    add.u32 %r31, %r31, %r25; sub.u32 %r31, %r31, %r110; // my_v_off
+    add.u32 %r32, %r32, %r26; sub.u32 %r32, %r32, %r111; // my_t_off
+
+    // --- PHASE 3: Single-Pass Vectorized BAR1 Write (0 mega_meta re-reads!) ---
+    mov.u32 %r21, %r107;
+S_P3_LOOP:
+    setp.ge.u32 %p1, %r21, %r108; @%p1 bra S_P3_HDRS;
+    shl.b32 %r29, %r21, 2;
+    mov.u32 %r30, s_tv;    add.u32 %r30, %r30, %r29; ld.shared.u32 %r33, [%r30]; // tv
+    mov.u32 %r30, s_tt;    add.u32 %r30, %r30, %r29; ld.shared.u32 %r34, [%r30]; // tt
+    mov.u32 %r30, s_tpi;   add.u32 %r30, %r30, %r29; ld.shared.u32 %r35, [%r30]; // tpi
+    mov.u32 %r30, s_vpi;   add.u32 %r30, %r30, %r29; ld.shared.u32 %r36, [%r30]; // vpi
+    mov.u32 %r30, s_vslot; add.u32 %r30, %r30, %r29; ld.shared.u32 %r44, [%r30]; // vslot
+
+    add.u32 %r22, %r1, %r21;
+    mul.wide.u32 %rd8, %r22, 128; add.u64 %rd8, %rd1, %rd8;
+
+    min.u32 %r37, %r31, %r4;      // vb
+    min.u32 %r38, %r32, %r5;      // tb
+
+    or.b32 %r39, %r33, %r34;
+    setp.ne.u32 %p2, %r39, 0; @%p2 bra S_P3_LIVE;
+        st.global.u32    [%rd8+92],  0;
+        st.global.v4.u32 [%rd8+96],  {0, %r35, %r36, %r37};
+        st.global.v2.u32 [%rd8+112], {%r38, %r38};
+        st.global.u32    [%rd8+120], %r37;
+        mov.u32 %r31, %r37;
+        mov.u32 %r32, %r38;
+        add.u32 %r21, %r21, 1;
+        bra S_P3_LOOP;
+
+S_P3_LIVE:
+    mov.u32 %r40, %r33;
+    mov.u32 %r41, %r34;
+    sub.u32 %r42, %r4, %r37;
+    sub.u32 %r43, %r5, %r38;
+    setp.ge.u32 %p2, %r37, %r4;
+    setp.gt.u32 %p3, %r40, %r42; or.pred %p2, %p2, %p3;
+    setp.ge.u32 %p3, %r38, %r5;  or.pred %p2, %p2, %p3;
+    setp.gt.u32 %p3, %r41, %r43; or.pred %p2, %p2, %p3;
+    @%p2 mov.u32 %r40, 0;
+    @%p2 mov.u32 %r41, 0;
+
+    add.u32 %r31, %r37, %r40;     // vb + tv
+    add.u32 %r32, %r38, %r41;     // tb + tt
+    st.global.u32    [%rd8+92],  %r40;
+    st.global.v4.u32 [%rd8+96],  {%r41, %r35, %r36, %r37};
+    st.global.v2.u32 [%rd8+112], {%r38, %r32};
+    st.global.u32    [%rd8+120], %r31;
+
+    mul.wide.u32 %rd9, %r44, 256; add.u64 %rd9, %rd4, %rd9;
+    st.global.u32 [%rd9+0],  %r40;
+    st.global.u32 [%rd9+64], %r36;
+    st.global.u32 [%rd9+76], %r37;
+    add.u32 %r21, %r21, 1;
+    bra S_P3_LOOP;
+
+S_P3_HDRS:
+    setp.ne.u32 %p1, %r10, 0; @%p1 bra S_EXIT;
+    ld.shared.u32 %r45, [s_tot_v];
+    ld.shared.u32 %r46, [s_tot_t];
+    min.u32 %r45, %r45, %r4;
+    min.u32 %r46, %r46, %r5;
+    st.global.v2.u32 [%rd5+48], {%r45, %r46};
+    add.u64 %rd10, %rd5, 16916;
+    st.global.u32 [%rd10+0], %r46;
+    st.global.u32 [%rd10+4], %r45;
+
+    add.u32 %r47, %r46, 63; shr.u32 %r47, %r47, 6; min.u32 %r47, %r47, 312;
+    add.u32 %r48, %r45, 63; shr.u32 %r48, %r48, 6; min.u32 %r48, %r48, 312;
+    setp.gt.u32 %p2, %r47, 0; selp.u32 %r49, 1, 0, %p2;
+    setp.gt.u32 %p3, %r48, 0; selp.u32 %r50, 1, 0, %p3;
+    add.u64 %rd10, %rd5, 16976;
+    st.global.v4.u32 [%rd10+0],  {%r47, %r49, %r49, 0};
+    st.global.v4.u32 [%rd10+16], {%r48, %r50, %r50, 0};
+
+S_EXIT:
+    ret;
+}
 )PTX";
 
 // ============================================================================
@@ -2188,6 +2972,9 @@ bool sm_hopper_init_v17(SmDevice* dev) {
         VkCuFunctionCreateInfoNVX fci{VK_STRUCTURE_TYPE_CU_FUNCTION_CREATE_INFO_NVX, nullptr,
                                       H.mod_fused_ip, "hopper_fused_indprep_idxscan"};
         ok1 = (dev->fn.CreateCuFunctionNVX(dev->real_dev, &fci, nullptr, &H.fn_fused_ip) == VK_SUCCESS);
+        VkCuFunctionCreateInfoNVX fci1{VK_STRUCTURE_TYPE_CU_FUNCTION_CREATE_INFO_NVX, nullptr,
+                                       H.mod_fused_ip, "hopper_fused_indprep_idxscan_1cta"};
+        dev->fn.CreateCuFunctionNVX(dev->real_dev, &fci1, nullptr, &H.fn_fused_ip_1cta);
     }
     if (compile_v17_module(dev, "painter_subtile_fine", kPtxPainterSubtileFine, &H.mod_painter_sub)) {
         VkCuFunctionCreateInfoNVX fci{VK_STRUCTURE_TYPE_CU_FUNCTION_CREATE_INFO_NVX, nullptr,
@@ -2210,6 +2997,7 @@ void sm_hopper_destroy_v17(SmDevice* dev) {
     auto dmod = [&](VkCuModuleNVX& m) {
         if (m && dev->fn.DestroyCuModuleNVX) { dev->fn.DestroyCuModuleNVX(dev->real_dev, m, nullptr); m = VK_NULL_HANDLE; }
     };
+    dfn(H.fn_fused_ip_1cta);
     dfn(H.fn_fused_ip);     dmod(H.mod_fused_ip);
     dfn(H.fn_painter_sub);  dmod(H.mod_painter_sub);
     dfn(H.fn_dpx_fine_sp);  dmod(H.mod_dpx_fine_sp);
@@ -2234,8 +3022,14 @@ bool sm_hopper_try_fused_indprep_idxscan(SmCommandBuffer* scb,
     if ((mode_flags & 1u) != 0u && R.mega_idx_bda == 0) return false;
 
     static const bool kNoIdxCache = (getenv("SMRAST_HOPPER_NO_IDX_CACHE") != nullptr);
+    static const bool kLegacyFip  = (getenv("SMRAST_HOPPER_FIP_LEGACY") != nullptr);
+    static const uint32_t kFip1CtaMaxK = []() -> uint32_t {
+        const char* s = getenv("SMRAST_HOPPER_FIP_1CTA_MAX");
+        return (s && s[0]) ? (uint32_t)std::clamp(atoi(s), 0, 2048) : 64u;
+    }();
+    const bool use_1cta = (!kLegacyFip && H.fn_fused_ip_1cta != VK_NULL_HANDLE && K <= kFip1CtaMaxK);
     uint32_t max_ctas = std::max(1u, H.sm_count * 2u);
-    uint32_t num_ctas = std::clamp<uint32_t>((K + 7u) / 8u, 1u, max_ctas);
+    uint32_t num_ctas = use_1cta ? 1u : std::clamp<uint32_t>((K + 7u) / 8u, 1u, max_ctas);
     uint64_t mega_idx_bda = ((mode_flags & 1u) != 0u) ? R.mega_idx_bda : 0ULL;
     uint64_t idx_cache_bda = (!kNoIdxCache && R.idx_cache_bda != 0ULL) ? R.idx_cache_bda : 0ULL;
 
@@ -2245,7 +3039,7 @@ bool sm_hopper_try_fused_indprep_idxscan(SmCommandBuffer* scb,
         &meta_base, &K, &num_ctas, &max_verts, &max_tris, &meta_idx,
         &num_ws_vs_runs, &nanite_topo_packed, &mode_flags
     };
-    VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX, nullptr, H.fn_fused_ip,
+    VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX, nullptr, use_1cta ? H.fn_fused_ip_1cta : H.fn_fused_ip,
                          num_ctas, 1, 1, 256, 1, 1, 0, 17, params, 0, nullptr};
     dev->fn.CmdCuLaunchKernelNVX(scb->real_cb, &li);
     H.stats.fused_indprep_idxscan.fetch_add(1, std::memory_order_relaxed);

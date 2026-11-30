@@ -1770,7 +1770,8 @@ static bool rewrite_ubo_to_bda_ref(std::string& body,
                                    const ReflectedBlock& blk,
                                    uint32_t ubo_slot,
                                    std::string& out_init_code,
-                                   uint32_t& out_min_bytes) {
+                                   uint32_t& out_min_bytes,
+                                   uint32_t mat_word_base = 16u) {
     out_min_bytes = 0u;
     size_t main_pos = body.find("void sm_user_fs_main()");
     if (main_pos == std::string::npos) main_pos = body.find("void sm_user_vs_main()");
@@ -1889,9 +1890,11 @@ static bool rewrite_ubo_to_bda_ref(std::string& body,
                      << vty << " " << rdfn << "(int _i)  { return " << rdfn << "(uint(_i)); }\n";
                 body = body.substr(0, lp) + repl.str() + new_rest;
                 out_init_code = "        " + pvar + " = " + ref_ty +
-                                "(packUint2x32(uvec2(sm_bl_mat[sm_bl_mat_base + " + std::to_string(16u + ubo_slot) +
-                                "u], sm_bl_mat[sm_bl_mat_base + " + std::to_string(24u + ubo_slot) + "u])));\n"
-                                "        " + nvar + " = sm_bl_mat[sm_bl_mat_base + " + std::to_string(32u + ubo_slot) + "u];\n";
+                                "(packUint2x32(uvec2(sm_bl_mat[sm_bl_mat_base + " + std::to_string(mat_word_base + ubo_slot) +
+                                "u], sm_bl_mat[sm_bl_mat_base + " + std::to_string(mat_word_base + 8u + ubo_slot) + "u])));\n"
+                                "        " + nvar + " = " +
+                                ((mat_word_base == 40u) ? "(sm_bl_mat[sm_bl_mat_base + " + std::to_string(mat_word_base + 16u + ubo_slot) + "u] & 0xFFFFu);\n"
+                                                        : "sm_bl_mat[sm_bl_mat_base + " + std::to_string(mat_word_base + 16u + ubo_slot) + "u];\n");
                 out_min_bytes = 0u;
                 return true;
             }
@@ -1909,8 +1912,8 @@ static bool rewrite_ubo_to_bda_ref(std::string& body,
                  << ref_ty << " " << inst << ";";
             body.replace(lp, semi - lp + 1, repl.str());
             out_init_code = "        " + inst + " = " + ref_ty +
-                            "(packUint2x32(uvec2(sm_bl_mat[sm_bl_mat_base + " + std::to_string(16u + ubo_slot) +
-                            "u], sm_bl_mat[sm_bl_mat_base + " + std::to_string(24u + ubo_slot) + "u])));\n";
+                            "(packUint2x32(uvec2(sm_bl_mat[sm_bl_mat_base + " + std::to_string(mat_word_base + ubo_slot) +
+                            "u], sm_bl_mat[sm_bl_mat_base + " + std::to_string(mat_word_base + 8u + ubo_slot) + "u])));\n";
             out_min_bytes = (uint32_t)blk.byte_size;
             return true;
         }
@@ -2611,13 +2614,16 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
                            std::vector<uint32_t>& out_comp_spv,
                            std::string& err,
                            SmVsLowerMeta* out_meta,
-                           const std::vector<SmDynUboDesc>* dyn_ubos) {
+                           const std::vector<SmDynUboDesc>* dyn_ubos,
+                           bool enable_vs_bda,
+                           bool enable_vs_tbuf) {
     SmCancelDisableGuard _cancel_guard;
     std::string glsl;
     std::vector<ReflectedIO> inputs, outputs;
     ReflectedBlock push_blk, dyn_ubo_blk;
+    std::vector<ReflectedBlock> all_ubos;
     uint32_t used_sets = 0u;
-    if (!decompile_spirv(in_spv, glsl, inputs, outputs, err, dyn_ubos, &push_blk, &dyn_ubo_blk, nullptr, &used_sets)) return false;
+    if (!decompile_spirv(in_spv, glsl, inputs, outputs, err, dyn_ubos, &push_blk, &dyn_ubo_blk, &all_ubos, &used_sets)) return false;
 
     std::string user_exts;
     std::string body = strip_version_and_stage_io(glsl, user_exts);
@@ -2661,14 +2667,126 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
     body = replace_ident(body, "gl_ViewIndex", "int(sm_cur_vs.view_index)");
     body = std::regex_replace(body, std::regex(R"(\bvoid\s+main\s*\(\s*\))"), "void sm_user_vs_main()");
 
-    // v1.3 Cross-Push-Constant & Dynamic-UBO Persistent Mega-VS Lowering!
-    std::string push_init_code, dyn_ubo_init_code;
+    // v1.3 Cross-Push-Constant & Dynamic-UBO + v1.9 Bindless/BDA UBO Persistent Mega-VS Lowering!
+    std::string push_init_code, dyn_ubo_init_code, vs_bda_ubo_init_code;
     bool batched_push = rewrite_block_to_ssbo_unpack(
         body, push_blk, true, "SmVsBatchPushStruct", "sm_bp_raw",
         "sm_cur_mat_slot * 32u", push_init_code);
-    bool batched_dyn_ubo = rewrite_block_to_ssbo_unpack(
-        body, dyn_ubo_blk, false, "SmVsBatchDynUboStruct", "sm_dyn_raw",
-        "sm_cur_vs.vs_dyn_ubo_off >> 2u", dyn_ubo_init_code);
+
+    bool use_vs_bda = false;
+    uint32_t vs_bl_ubo_cnt = 0u;
+    uint32_t vs_bl_mru_mask = 0u;
+    std::vector<SmBindlessSlot> vs_bl_slots;
+    if (enable_vs_bda && !all_ubos.empty()) {
+        for (const auto& ub : all_ubos) {
+            if (vs_bl_ubo_cnt >= SM_BINDLESS_MAX_UBOS || ub.set >= 8u) continue;
+            std::string uinit;
+            uint32_t min_bytes = 0u;
+            bool ok = rewrite_ubo_to_bda_ref(body, ub, vs_bl_ubo_cnt, uinit, min_bytes, 40u);
+            if (!ok && ub.batchable) {
+                min_bytes = (uint32_t)ub.byte_size;
+                std::string pre = "SmBdaU32 _ub" + std::to_string(vs_bl_ubo_cnt) +
+                                  " = SmBdaU32(packUint2x32(uvec2(sm_bl_mat[sm_bl_mat_base + " + std::to_string(40u + vs_bl_ubo_cnt) +
+                                  "u], sm_bl_mat[sm_bl_mat_base + " + std::to_string(48u + vs_bl_ubo_cnt) + "u])));";
+                ok = rewrite_block_to_ssbo_unpack(body, ub, false,
+                                                  "SmVsBlUboStruct" + std::to_string(vs_bl_ubo_cnt),
+                                                  "_ub" + std::to_string(vs_bl_ubo_cnt) + ".w",
+                                                  "0u", uinit, pre);
+            }
+            if (ok) {
+                SmBindlessSlot sl;
+                sl.kind = SM_BL_UBO_BDA;
+                sl.set = ub.set; sl.binding = ub.binding; sl.dyn_slot = ub.dyn_slot;
+                sl.slot_idx = vs_bl_ubo_cnt++;
+                sl.min_bytes = min_bytes;
+                vs_bl_slots.push_back(sl);
+                vs_bl_mru_mask |= (1u << ub.set);
+                vs_bda_ubo_init_code += uinit;
+                use_vs_bda = true;
+            }
+        }
+    }
+
+    bool use_vs_bl_heap = false;
+    bool use_vs_tbuf_k[3] = {false, false, false};
+    uint32_t vs_bl_tbuf_cnt = 0u;
+    if (enable_vs_tbuf && sm_set_idx < 15u) {
+        size_t main_pos = body.find("void sm_user_vs_main()");
+        std::string hdr_part = (main_pos != std::string::npos) ? body.substr(0, main_pos) : body;
+        std::string fn_part  = (main_pos != std::string::npos) ? body.substr(main_pos) : std::string();
+        // Only lower if no helper function takes samplerBuffer as a formal parameter
+        if (fn_part.find("samplerBuffer") == std::string::npos) {
+            std::regex re_tb(R"(\blayout\s*\(([^)]*)\)\s*uniform\s+(?:(?:highp|mediump|lowp)\s+)?(samplerBuffer|usamplerBuffer|isamplerBuffer)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;)");
+            std::smatch m;
+            struct TbMatch { size_t pos, len; uint32_t set, binding, kind; std::string name; };
+            std::vector<TbMatch> matches;
+            std::string::const_iterator s_it = hdr_part.cbegin();
+            while (std::regex_search(s_it, hdr_part.cend(), m, re_tb)) {
+                std::string lq = m[1].str();
+                std::smatch ms, mb;
+                if (std::regex_search(lq, ms, std::regex(R"(\bset\s*=\s*(\d+)\b)")) &&
+                    std::regex_search(lq, mb, std::regex(R"(\bbinding\s*=\s*(\d+)\b)"))) {
+                    uint32_t s = (uint32_t)std::strtoul(ms[1].str().c_str(), nullptr, 10);
+                    uint32_t b = (uint32_t)std::strtoul(mb[1].str().c_str(), nullptr, 10);
+                    if (s < 8u && matches.size() < SM_BINDLESS_MAX_UBOS) {
+                        std::string ty = m[2].str();
+                        uint32_t kd = (ty[0] == 'u') ? 1u : ((ty[0] == 'i') ? 2u : 0u);
+                        size_t off = (size_t)(m[0].first - hdr_part.cbegin());
+                        matches.push_back({off, (size_t)m[0].length(), s, b, kd, m[3].str()});
+                    }
+                }
+                s_it = m.suffix().first;
+            }
+            if (!matches.empty()) {
+                // Erase declarations back-to-front in hdr_part
+                for (auto it = matches.rbegin(); it != matches.rend(); ++it) {
+                    hdr_part.erase(it->pos, it->len);
+                }
+                body = hdr_part + fn_part;
+                for (const auto& tm : matches) {
+                    const char* arr_name = (tm.kind == 1u) ? "sm_bl_utbuf" : ((tm.kind == 2u) ? "sm_bl_itbuf" : "sm_bl_ftbuf");
+                    uint32_t k = vs_bl_tbuf_cnt++;
+                    std::string expr = std::string(arr_name) + "[nonuniformEXT(sm_bl_mat[sm_bl_mat_base + " +
+                                       std::to_string(56u + k) + "u] >> 16u)]";
+                    body = replace_ident(body, tm.name, expr);
+                    SmBindlessSlot sl;
+                    sl.kind = (tm.kind == 1u) ? SM_BL_TBUF_U : ((tm.kind == 2u) ? SM_BL_TBUF_I : SM_BL_TBUF_F);
+                    sl.set = tm.set; sl.binding = tm.binding; sl.slot_idx = k;
+                    vs_bl_slots.push_back(sl);
+                    vs_bl_mru_mask |= (1u << tm.set);
+                    use_vs_tbuf_k[tm.kind] = true;
+                    use_vs_bda = true;
+                    use_vs_bl_heap = true;
+                }
+            }
+        }
+    }
+
+    bool batched_dyn_ubo = false;
+    if (dyn_ubo_blk.batchable) {
+        bool already_bda = false;
+        for (const auto& sl : vs_bl_slots)
+            if (sl.set == dyn_ubo_blk.set && sl.binding == dyn_ubo_blk.binding) already_bda = true;
+        if (!already_bda) {
+            batched_dyn_ubo = rewrite_block_to_ssbo_unpack(
+                body, dyn_ubo_blk, false, "SmVsBatchDynUboStruct", "sm_dyn_raw",
+                "sm_cur_vs.vs_dyn_ubo_off >> 2u", dyn_ubo_init_code);
+        }
+    }
+
+    uint32_t eff_used_sets = used_sets;
+    if (use_vs_bda) {
+        uint32_t rem_sets = 0u;
+        std::regex re_rem_set(R"(\blayout\s*\([^)]*\bset\s*=\s*(\d+)\b)");
+        auto beg = std::sregex_iterator(body.begin(), body.end(), re_rem_set);
+        auto end = std::sregex_iterator();
+        for (auto it = beg; it != end; ++it) {
+            uint32_t s = (uint32_t)std::strtoul((*it)[1].str().c_str(), nullptr, 10);
+            if (s < 32u) rem_sets |= (1u << s);
+        }
+        eff_used_sets = rem_sets;
+    }
+
     if (out_meta) {
         out_meta->writes_point_size   = writes_ps;
         out_meta->writes_clip_dist    = writes_clip;
@@ -2682,15 +2800,37 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
         out_meta->dyn_ubo_set         = dyn_ubo_blk.set;
         out_meta->dyn_ubo_binding     = dyn_ubo_blk.binding;
         out_meta->dyn_ubo_slot        = dyn_ubo_blk.dyn_slot;
-        out_meta->used_set_mask       = used_sets;
+        out_meta->used_set_mask        = eff_used_sets;
+        out_meta->vs_bindless_ok       = use_vs_bda;
+        out_meta->vs_uses_bindless_heap= use_vs_bl_heap;
+        out_meta->vs_bindless_set_mask = vs_bl_mru_mask;
+        out_meta->vs_bindless_slots    = std::move(vs_bl_slots);
     }
 
     std::ostringstream ss;
     ss << "#version 460\n";
+    if (use_vs_bda) {
+        ss << "#extension GL_ARB_gpu_shader_int64 : require\n";
+        ss << "#extension GL_EXT_buffer_reference : require\n";
+    }
+    if (use_vs_bl_heap) {
+        ss << "#extension GL_EXT_nonuniform_qualifier : require\n";
+    }
     if (!user_exts.empty()) ss << user_exts;
     emit_io_type_exts(ss, user_exts, inputs, outputs);
     ss << "layout(local_size_x = 64) in;\n"
        << "layout(constant_id = " << SM_VS_QUAD_FUSE_SPEC_ID << ") const uint SM_VS_QUAD_FUSE = 0u;\n\n";
+    if (use_vs_bda) {
+        ss << "layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SmBdaU32 { uint w[]; };\n";
+        ss << "layout(std430, set = " << sm_set_idx << ", binding = 17) readonly buffer SmVsBlMatBuf { uint sm_bl_mat[]; };\n";
+        ss << "uint sm_bl_mat_base = 0u;\n";
+    }
+    if (use_vs_bl_heap) {
+        uint32_t bl_set = sm_set_idx + 1u;
+        if (use_vs_tbuf_k[0]) ss << "layout(set = " << bl_set << ", binding = 7) uniform samplerBuffer sm_bl_ftbuf[];\n";
+        if (use_vs_tbuf_k[1]) ss << "layout(set = " << bl_set << ", binding = 8) uniform usamplerBuffer sm_bl_utbuf[];\n";
+        if (use_vs_tbuf_k[2]) ss << "layout(set = " << bl_set << ", binding = 9) uniform isamplerBuffer sm_bl_itbuf[];\n";
+    }
     ss << "struct SmVsParamsData {\n"
        << "    uint vertex_count;\n"
        << "    uint first_vertex;\n"
@@ -2754,6 +2894,10 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
     ss << "void sm_run_one_vert(uint gid, uint sm_cur_mat_slot) {\n";
     if (batched_push)    ss << push_init_code;
     if (batched_dyn_ubo) ss << dyn_ubo_init_code;
+    if (use_vs_bda) {
+        ss << "    sm_bl_mat_base = sm_cur_mat_slot * 64u;\n";
+        ss << vs_bda_ubo_init_code;
+    }
     ss << "    uint vpi = max(sm_cur_vs.verts_per_instance, 1u);\n";
     ss << "    uint inst_local = gid / vpi;\n";
     ss << "    uint vert_local = gid - inst_local * vpi;\n";
@@ -4318,13 +4462,17 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
 
     bool use_bindless_set = false;
     bool use_bindless_bda = false;
+    bool use_bl_img3d = false;
+    bool use_bl_cube = false;
+    bool use_bl_cubearr = false;
+    bool use_bl_tbuf_k[3] = {false, false, false};
     uint32_t bl_res_cnt = 0u, bl_ubo_cnt = 0u;
     std::vector<SmBindlessSlot> bl_slots;
     if (enable_bindless && sm_set_idx < 15u) {
-        // 1. Check if any user-defined function takes a sampler2D/texture2D/sampler formal parameter (safe guard!)
-        bool has_fn_sampler_param = std::regex_search(body, std::regex(R"(\([^)]*\b(?:sampler2D|texture2D|sampler)\s+[A-Za-z_])"));
+        // 1. Check if any user-defined function takes a sampler/texture/texelBuffer formal parameter (safe guard!)
+        bool has_fn_sampler_param = std::regex_search(body, std::regex(R"(\([^)]*\b(?:sampler2D|texture2D|texture3D|textureCubeArray|textureCube|sampler|samplerBuffer|usamplerBuffer|isamplerBuffer)\s+[A-Za-z_])"));
         if (!has_fn_sampler_param) {
-            std::regex re_res_decl(R"(^\s*layout\s*\(\s*set\s*=\s*(\d+)\s*,\s*binding\s*=\s*(\d+)\s*\)\s*uniform\s+(sampler2D|texture2D|sampler)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;\s*$)");
+            std::regex re_res_decl(R"(^\s*layout\s*\(\s*set\s*=\s*(\d+)\s*,\s*binding\s*=\s*(\d+)\s*\)\s*uniform\s+(?:(?:highp|mediump|lowp)\s+)?(sampler2D|texture2D|texture3D|textureCubeArray|textureCube|sampler|samplerBuffer|usamplerBuffer|isamplerBuffer)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;\s*$)");
             std::istringstream iss_bl(body);
             std::ostringstream oss_bl;
             std::string ln;
@@ -4336,13 +4484,20 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                     uint32_t b = (uint32_t)std::strtoul(m[2].str().c_str(), nullptr, 10);
                     std::string ty = m[3].str();
                     std::string nm = m[4].str();
-                    if (s < 8u) {
+                    bool is_tb = (ty == "samplerBuffer" || ty == "usamplerBuffer" || ty == "isamplerBuffer");
+                    if (s < 8u && (!is_tb || hints.enable_tbuf)) {
                         SmBindlessSlot sl;
                         sl.set = s; sl.binding = b; sl.slot_idx = bl_res_cnt++;
                         std::string arr;
-                        if (ty == "sampler2D")      { sl.kind = SM_BL_COMBINED_2D; arr = "sm_bl_tex2d"; }
-                        else if (ty == "texture2D") { sl.kind = SM_BL_IMG_2D;      arr = "sm_bl_img2d"; }
-                        else                        { sl.kind = SM_BL_SAMPLER;     arr = "sm_bl_samp";  }
+                        if (ty == "sampler2D")             { sl.kind = SM_BL_COMBINED_2D; arr = "sm_bl_tex2d"; }
+                        else if (ty == "texture2D")        { sl.kind = SM_BL_IMG_2D;      arr = "sm_bl_img2d"; }
+                        else if (ty == "texture3D")        { sl.kind = SM_BL_IMG_3D;      arr = "sm_bl_img3d"; use_bl_img3d = true; }
+                        else if (ty == "textureCubeArray") { sl.kind = SM_BL_IMG_CUBEARR; arr = "sm_bl_cubearr"; use_bl_cubearr = true; }
+                        else if (ty == "textureCube")      { sl.kind = SM_BL_IMG_CUBE;    arr = "sm_bl_cube";  use_bl_cube = true; }
+                        else if (ty == "samplerBuffer")    { sl.kind = SM_BL_TBUF_F;      arr = "sm_bl_ftbuf"; use_bl_tbuf_k[0] = true; }
+                        else if (ty == "usamplerBuffer")   { sl.kind = SM_BL_TBUF_U;      arr = "sm_bl_utbuf"; use_bl_tbuf_k[1] = true; }
+                        else if (ty == "isamplerBuffer")   { sl.kind = SM_BL_TBUF_I;      arr = "sm_bl_itbuf"; use_bl_tbuf_k[2] = true; }
+                        else                               { sl.kind = SM_BL_SAMPLER;     arr = "sm_bl_samp";  }
                         bl_slots.push_back(sl);
                         replacements.push_back({nm, arr + "[nonuniformEXT(sm_bl_mat[sm_bl_mat_base + " + std::to_string(sl.slot_idx) + "u])]"});
                         oss_bl << "// bindless promoted: " << ty << " " << nm << " (set=" << s << ", binding=" << b << ")\n";
@@ -4513,6 +4668,12 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "layout(set = " << bl_set << ", binding = 1) uniform texture2D sm_bl_img2d[];\n";
         ss << "layout(set = " << bl_set << ", binding = 2) uniform sampler   sm_bl_samp[];\n";
         ss << "layout(std430, set = " << bl_set << ", binding = 3) readonly buffer SmBlMatBuf { uint sm_bl_mat[]; };\n";
+        if (use_bl_img3d)     ss << "layout(set = " << bl_set << ", binding = 4) uniform texture3D sm_bl_img3d[];\n";
+        if (use_bl_cube)      ss << "layout(set = " << bl_set << ", binding = 5) uniform textureCube sm_bl_cube[];\n";
+        if (use_bl_cubearr)   ss << "layout(set = " << bl_set << ", binding = 6) uniform textureCubeArray sm_bl_cubearr[];\n";
+        if (use_bl_tbuf_k[0]) ss << "layout(set = " << bl_set << ", binding = 7) uniform samplerBuffer sm_bl_ftbuf[];\n";
+        if (use_bl_tbuf_k[1]) ss << "layout(set = " << bl_set << ", binding = 8) uniform usamplerBuffer sm_bl_utbuf[];\n";
+        if (use_bl_tbuf_k[2]) ss << "layout(set = " << bl_set << ", binding = 9) uniform isamplerBuffer sm_bl_itbuf[];\n";
         ss << "uint sm_bl_mat_base = 0u;\n";
     }
 
@@ -5836,7 +5997,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     }
     ss << "    bool sm_passed_occ = false;\n";
     if (sp_peel_capable) {
-        ss << "    uint sm_sp_k = (sm_fs.extra_cfg >> 12u) & 7u;\n";
+        ss << "    uint sm_sp_k = ((sm_fs.extra_cfg >> 12u) & 7u) | (((sm_fs.extra_cfg >> 20u) & 3u) << 3u);\n";
         ss << "    bool sm_sp_blend = (sm_fs.extra_cfg & 32768u) != 0u;\n";
         ss << "    bool sm_nanite_lay  = (sm_fs.mat_filter_id & 0x10000000u) != 0u;\n";
         ss << "    bool sm_nanite_blay = (sm_fs.mat_filter_id & 0x08000000u) != 0u;\n";
@@ -5860,9 +6021,10 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "        }\n";
         ss << "        orig_vis = vis;\n";
         ss << "        bool sm_vis_valid = !sm_px_done && in_bounds && (vis != 0xFFFFFFFFFFFFFFFFul) && (vis != 0xFFFFFFFFFFFFFFFEul);\n";
-        ss << "        if (!sm_nanite_lay && !sm_nanite_blay && sm_pl == 0u && sm_vis_valid) {\n";
-        ss << "            sm_sp_hit0 = true;\n";
-        ss << "            if ((sm_fs.extra_cfg & 2048u) == 0u) sm_vis_px[pidx] = 0xFFFFFFFFFFFFFFFFul;\n";
+        ss << "        if (!sm_nanite_lay && !sm_nanite_blay && sm_vis_valid) {\n";
+        ss << "            if (sm_pl == 0u) sm_sp_hit0 = true;\n";
+        ss << "            if ((sm_pl == 0u || sm_sp_blend) && (sm_fs.extra_cfg & 2048u) == 0u)\n";
+        ss << "                sm_vis_px[sm_pl * sm_layer_stride + pidx] = 0xFFFFFFFFFFFFFFFFul;\n";
         ss << "        }\n";
         ss << "        active_px = sm_vis_valid;\n";
         ss << "        if ((sm_pl > 0u || sm_nanite_blay || (sm_nanite_lay && sm_nl > 0u)) && !subgroupAny(active_px)) break;\n";
@@ -5896,7 +6058,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "        if (!sm_sp_blend) { if (sm_px_kept || !sm_vis_valid) sm_px_done = true; }\n";
         ss << "        else              { if (!sm_vis_valid) sm_px_done = true; }\n";
         ss << "    }\n";
-        ss << "    if (sm_sp_hit0 && sm_sp_k > 1u && (sm_fs.extra_cfg & 2048u) == 0u) {\n";
+        ss << "    if (!sm_sp_blend && sm_sp_hit0 && sm_sp_k > 1u && (sm_fs.extra_cfg & 2048u) == 0u) {\n";
         ss << "        for (uint sm_cl = 1u; sm_cl < sm_sp_k; ++sm_cl) sm_vis_px[sm_cl * sm_layer_stride + pidx] = 0xFFFFFFFFFFFFFFFFul;\n";
         ss << "    }\n";
     }

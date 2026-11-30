@@ -445,6 +445,10 @@ struct SmDynUboDesc {
 static constexpr uint32_t SM_BINDLESS_MAX_TEX    = 65536;
 static constexpr uint32_t SM_BINDLESS_MAX_IMG    = 65536;
 static constexpr uint32_t SM_BINDLESS_MAX_SAMP   = 4096;
+static constexpr uint32_t SM_BINDLESS_MAX_IMG3D  = 2048;
+static constexpr uint32_t SM_BINDLESS_MAX_CUBE   = 2048;
+static constexpr uint32_t SM_BINDLESS_MAX_CUBEARR = 1024;
+static constexpr uint32_t SM_BINDLESS_MAX_TBUF   = 4096;
 static constexpr uint32_t SM_BINDLESS_MAX_RES    = 16;   // up to 16 texture/sampler slots per FS
 static constexpr uint32_t SM_BINDLESS_MAX_UBOS   = 8;    // up to 8 BDA UBO pointers per FS (fits exact 128B!)
 static constexpr uint32_t SM_MEGA_MAX_DRAWS      = 2048; // 12-bit draw_id (0..4095)
@@ -492,6 +496,12 @@ enum SmBindlessResKind : uint8_t {
     SM_BL_IMG_2D      = 2,
     SM_BL_SAMPLER     = 3,
     SM_BL_UBO_BDA     = 4,
+    SM_BL_TBUF_F      = 5,
+    SM_BL_TBUF_U      = 6,
+    SM_BL_TBUF_I      = 7,
+    SM_BL_IMG_3D      = 8,
+    SM_BL_IMG_CUBE    = 9,
+    SM_BL_IMG_CUBEARR = 10,
 };
 
 struct SmBindlessSlot {
@@ -505,10 +515,12 @@ struct SmBindlessSlot {
 
 struct alignas(256) SmBindlessMatEntry {
     uint32_t res_idx[16];     // words 0..15: bindless tex2d/img2d/sampler indices
-    uint32_t ubo_lo[8];       // words 16..23: BDA low 32 bits for up to 8 UBOs
-    uint32_t ubo_hi[8];       // words 24..31: BDA high 32 bits for up to 8 UBOs
-    uint32_t ubo_cnt[8];      // words 32..39: valid 16B (vec4) element count for robustBufferAccess2 BDA!
-    uint32_t pad[24];         // words 40..63
+    uint32_t ubo_lo[8];       // words 16..23: FS BDA low 32 bits for up to 8 UBOs
+    uint32_t ubo_hi[8];       // words 24..31: FS BDA high 32 bits for up to 8 UBOs
+    uint32_t ubo_cnt[8];      // words 32..39: FS valid 16B (vec4) element count for robustBufferAccess2 BDA!
+    uint32_t vs_ubo_lo[8];    // words 40..47: VS BDA low 32 bits for up to 8 UBOs (v1.9)
+    uint32_t vs_ubo_hi[8];    // words 48..55: VS BDA high 32 bits for up to 8 UBOs (v1.9)
+    uint32_t vs_ubo_cnt[8];   // words 56..63: VS valid 16B (vec4) element count for robustBufferAccess2 BDA!
 };
 static_assert(sizeof(SmBindlessMatEntry) == 256, "SmBindlessMatEntry must be 256B");
 
@@ -561,7 +573,13 @@ struct SmDsResourceRec {
     VkDeviceSize buf_size = 0;
     uint32_t    bl_tex_idx  = 0;
     uint32_t    bl_img_idx  = 0;
+    uint32_t    bl_img3d_idx = 0;
+    uint32_t    bl_cube_idx = 0;
+    uint32_t    bl_cubearr_idx = 0;
     uint32_t    bl_samp_idx = 0;
+    VkBufferView real_bview = VK_NULL_HANDLE;
+    uint32_t    bl_tbuf_idx = 0;
+    uint8_t     bl_tbuf_kind = 0; // 0=float/norm, 1=uint, 2=sint
 };
 
 struct SmFsCompileHints {
@@ -576,6 +594,7 @@ struct SmFsCompileHints {
     bool     depth_test_en          = true;
     bool     depth_write_en         = true;
     bool     depth_bounds_en        = true;
+    bool     enable_tbuf            = false;
 };
 
 struct SmSpecCopy {
@@ -738,6 +757,10 @@ struct SmPipeline {
     uint32_t vs_dyn_ubo_binding = 0;
     uint32_t vs_dyn_ubo_slot = 0;
     uint32_t vs_used_set_mask = 0xFFFFFFFFu;
+    bool vs_bindless_ok = false;
+    bool vs_uses_bindless_heap = false;
+    uint32_t vs_bindless_set_mask = 0u;      // bitmask of sets referenced by vs_bindless_slots (for MRU cache)
+    std::vector<SmBindlessSlot> vs_bindless_slots;
     bool fs_has_discard = false;
     bool fs_writes_depth = false;
     bool fs_has_discard_or_depth = false;
@@ -1018,10 +1041,19 @@ struct SmRasterEngine {
     VkDescriptorPool      bindless_pool = VK_NULL_HANDLE;
     VkDescriptorSet       bindless_ds = VK_NULL_HANDLE;
     bool                  has_bindless = false;
+    bool                  has_bindless_tbuf = false;
     VkImage               dummy_tex_img = VK_NULL_HANDLE;
     VkDeviceMemory        dummy_tex_mem = VK_NULL_HANDLE;
     VkImageView           dummy_tex_view = VK_NULL_HANDLE;
+    VkImage               dummy_img3d = VK_NULL_HANDLE;
+    VkDeviceMemory        dummy_img3d_mem = VK_NULL_HANDLE;
+    VkImageView           dummy_img3d_view = VK_NULL_HANDLE;
+    VkImage               dummy_cube = VK_NULL_HANDLE;
+    VkDeviceMemory        dummy_cube_mem = VK_NULL_HANDLE;
+    VkImageView           dummy_cube_view = VK_NULL_HANDLE;
+    VkImageView           dummy_cubearr_view = VK_NULL_HANDLE;
     VkSampler             dummy_sampler = VK_NULL_HANDLE;
+    VkBufferView          dummy_tbuf[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
     uint64_t              dummy_buf_bda = 0;
     VkBuffer              bindless_mat_buf = VK_NULL_HANDLE;
     VkDeviceMemory        bindless_mat_mem = VK_NULL_HANDLE;
@@ -1044,8 +1076,16 @@ struct SmRasterEngine {
     std::unordered_map<VkSampler, std::vector<uint64_t>>   bl_tex_samp_keys;
     std::unordered_map<uint64_t, uint32_t> bl_img_map;  // hash(view, lay) -> slot 1..SM_BINDLESS_MAX_IMG-1
     std::unordered_map<VkImageView, std::vector<uint64_t>> bl_img_view_keys;
+    std::unordered_map<uint64_t, uint32_t> bl_img3d_map; // hash(view, lay) -> slot 1..SM_BINDLESS_MAX_IMG3D-1
+    std::unordered_map<VkImageView, std::vector<uint64_t>> bl_img3d_view_keys;
+    std::unordered_map<uint64_t, uint32_t> bl_cube_map;  // hash(view, lay) -> slot 1..SM_BINDLESS_MAX_CUBE-1
+    std::unordered_map<VkImageView, std::vector<uint64_t>> bl_cube_view_keys;
+    std::unordered_map<uint64_t, uint32_t> bl_cubearr_map; // hash(view, lay) -> slot 1..SM_BINDLESS_MAX_CUBEARR-1
+    std::unordered_map<VkImageView, std::vector<uint64_t>> bl_cubearr_view_keys;
     std::unordered_map<VkSampler, uint32_t>   bl_samp_map;
-    uint32_t bl_tex_next = 1, bl_img_next = 1, bl_samp_next = 1;
+    std::unordered_map<VkBufferView, uint32_t> bl_tbuf_map[3]; // [0=float,1=uint,2=sint] -> slot 1..SM_BINDLESS_MAX_TBUF-1
+    uint32_t bl_tex_next = 1, bl_img_next = 1, bl_img3d_next = 1, bl_cube_next = 1, bl_cubearr_next = 1, bl_samp_next = 1;
+    uint32_t bl_tbuf_next[3] = {1, 1, 1};
 
     VkBuffer clip_vert_buf = VK_NULL_HANDLE;   VkDeviceMemory clip_vert_mem = VK_NULL_HANDLE;   uint64_t clip_vert_bda = 0;
     VkBuffer gs_vert_buf = VK_NULL_HANDLE;     VkDeviceMemory gs_vert_mem = VK_NULL_HANDLE;     uint64_t gs_vert_bda = 0;
@@ -1145,17 +1185,18 @@ struct SmVsLayoutKey {
     uint32_t sm_set_index = 0;
     uint32_t push_off = 0;
     uint32_t push_size = 0;
+    bool uses_bindless_heap = false;
     std::vector<uint64_t> dsl_ids; // 0 for sets unused by VS (-> empty_dsl), else monotonic dsl_id
     bool operator==(const SmVsLayoutKey& o) const {
         return sm_set_index == o.sm_set_index && push_off == o.push_off &&
-               push_size == o.push_size && dsl_ids == o.dsl_ids;
+               push_size == o.push_size && uses_bindless_heap == o.uses_bindless_heap && dsl_ids == o.dsl_ids;
     }
 };
 struct SmVsLayoutKeyHash {
     size_t operator()(const SmVsLayoutKey& k) const {
         uint64_t h = 0xcbf29ce484222325ULL;
         auto mix = [&](uint64_t v) { h ^= v; h *= 0x100000001b3ULL; };
-        mix(k.sm_set_index); mix(k.push_off); mix(k.push_size);
+        mix(k.sm_set_index); mix(k.push_off); mix(k.push_size); mix(k.uses_bindless_heap ? 1ULL : 0ULL);
         for (uint64_t d : k.dsl_ids) mix(d);
         return (size_t)h;
     }
@@ -1189,6 +1230,12 @@ struct SmDevice {
     SmQueue* main_queue = nullptr;
     std::vector<SmQueue*> queues;
     std::vector<SmQueue*> qf_queues[2];
+    // v1.9 Multi-Queue Async Compute DAG (dedicated internal H20 qf[2] queues + per-lane Timeline Semaphores)
+    VkSemaphore dag_lane_sem[8] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                                   VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    std::atomic<uint64_t> dag_lane_seq[8];
+    std::vector<SmQueue*> dag_async_queues;
+    std::mutex dag_submit_mtx;
     SmRasterEngine rast;
     VkDescriptorSetLayout empty_dsl = VK_NULL_HANDLE; // v1.6 zero-binding placeholder for FS-only sets in canonical VS layouts
     uint64_t dsl_id_seq = 1;
@@ -1210,12 +1257,14 @@ struct SmDevice {
     std::unordered_map<uint32_t, VkFormatFeatureFlags> linear_fmt_feats;
     std::unordered_map<VkDeviceMemory, VkMemoryPropertyFlags> mem_props_map;
     std::unordered_map<VkBufferView, SmBuffer*> buf_view_map;
+    std::unordered_map<VkBufferView, uint8_t>   buf_view_kind; // 0=float/norm, 1=uint, 2=sint
     std::vector<SmBuffer*> idx_cache_bufs;
     std::atomic<uint32_t> idx_cache_epoch{1};
     std::atomic<uint32_t> idx_cache_bumps{0};
     std::atomic<uint32_t> bda_write_epoch{1};
     std::vector<SmImage*> storage_images;
     bool has_bda = false;
+    bool has_tbuf_bindless = false;
     std::atomic<int32_t> recording_cbs{0};
     std::atomic<int32_t> recording_gfx_cbs{0};
     uint32_t compiled_gfx_pipes = 0;
@@ -1357,12 +1406,22 @@ struct SmClusterSegment {
     float min_db = 0.0f, max_db = 1.0f;
 };
 
+struct SmDagSeg {
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    uint32_t lane = 0; // 0 = caller queue, 1..N = dev->dag_async_queues[lane-1]
+    uint32_t pred_cnt = 0;
+    uint32_t preds[8] = {0};
+};
+
 struct SmCommandBuffer {
     VK_LOADER_DATA loader_data;
     SmDevice* dev = nullptr;
     VkCommandBuffer real_cb = VK_NULL_HANDLE;
     VkCommandPool owner_real_pool = VK_NULL_HANDLE;
     std::vector<SmClusterSegment> cluster_segs;
+    std::vector<SmDagSeg> dag_segs;
+    uint32_t dag_cur_pred_cnt = 0;
+    uint32_t dag_cur_preds[8] = {0};
     std::vector<VkCommandBuffer> extra_real_cbs;
     bool is_secondary = false;
     bool is_recording = false;
@@ -1514,6 +1573,53 @@ struct SmCommandBuffer {
     uint32_t blend_accum_verts = 0;
     uint32_t blend_accum_tris = 0;
     bool     blend_any_ind = false;
+
+    // v1.9 Coalesced Deferred Lighting Pool (Stencil-Volume Mark A_p + Additive Light-Shade B_p pairs)
+    struct SmLightPair {
+        SmBatchedDraw mark;
+        SmBatchedDraw shade;
+    };
+    struct SmLightBatch {
+        bool active = false;
+        bool has_pending_mark = false;
+        SmBatchedDraw pending_mark{};
+        uint32_t W = 0, H = 0, tx = 0, ty = 0;
+        uint32_t extra_v_base = 0, extra_t_base = 0;
+        SmImage* col_imgs[SM_MAX_MRT] = {nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr};
+        SmImage* dep_img = nullptr;
+        uint32_t col_count = 0;
+        uint32_t mark_dop = 0;
+        bool     mark_dtest = false;
+        bool     mark_comm_mode = false;
+        uint32_t mark_stn_front_cfg = 0;
+        uint32_t mark_stn_back_cfg = 0;
+        uint32_t mark_stn_refs = 0;
+        uint32_t mark_vert_stride = 2;
+        uint32_t shade_dop = 0;
+        bool     shade_dtest = false;
+        uint32_t shade_stn_front_cfg = 0;
+        uint32_t shade_stn_back_cfg = 0;
+        uint32_t shade_stn_refs = 0;
+        uint32_t shade_vert_stride = 2;
+        float    shade_blend_const[4] = {0.f, 0.f, 0.f, 0.f};
+        const SmPipeline* fs_owner_pipe = nullptr;
+        VkPipeline fs_pipe = VK_NULL_HANDLE;
+        VkPipelineLayout fs_layout = VK_NULL_HANDLE;
+        VkDescriptorSet fs_ds = VK_NULL_HANDLE;
+        uint32_t fs_sm_set_index = 0;
+        uint32_t fs_app_set_mask = 0;
+        VkDescriptorSet fs_app_sets[8] = {VK_NULL_HANDLE,VK_NULL_HANDLE,VK_NULL_HANDLE,VK_NULL_HANDLE,VK_NULL_HANDLE,VK_NULL_HANDLE,VK_NULL_HANDLE,VK_NULL_HANDLE};
+        uint32_t fs_app_dyn_cnt[8] = {0};
+        uint32_t fs_app_dyn_off[8][8] = {{0}};
+        uint32_t fs_push_size = 0;
+        uint8_t  fs_push_data[256] = {0};
+        uint32_t fs_slot = 0;
+        SmFsParamsUBO fs_ubo_cpu{};
+        std::vector<SmLightPair> pairs;
+        uint32_t accum_verts = 0;
+        uint32_t accum_tris = 0;
+    };
+    SmLightBatch light_batch;
     std::vector<SmPendingSync> pending_syncs;
 };
 
@@ -1541,6 +1647,10 @@ struct SmVsLowerMeta {
     uint32_t dyn_ubo_binding = 0;
     uint32_t dyn_ubo_slot = 0;
     uint32_t used_set_mask = 0xFFFFFFFFu;
+    bool vs_bindless_ok = false;
+    bool vs_uses_bindless_heap = false;
+    uint32_t vs_bindless_set_mask = 0u;
+    std::vector<SmBindlessSlot> vs_bindless_slots;
 };
 
 bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
@@ -1550,7 +1660,9 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
                            std::vector<uint32_t>& out_comp_spv,
                            std::string& err,
                            SmVsLowerMeta* out_meta = nullptr,
-                           const std::vector<SmDynUboDesc>* dyn_ubos = nullptr);
+                           const std::vector<SmDynUboDesc>* dyn_ubos = nullptr,
+                           bool enable_vs_bda = false,
+                           bool enable_vs_tbuf = false);
 
 struct SmGsLowerMeta {
     uint32_t in_verts = 3;      // 1, 2, 3, 4, 6

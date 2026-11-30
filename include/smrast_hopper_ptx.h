@@ -32,6 +32,7 @@ struct SmHopperStats {
     std::atomic<uint64_t> dpx_bin{0};
     std::atomic<uint64_t> dpx_fine_v17{0};
     std::atomic<uint64_t> dpx_fine_bpeel{0};
+    std::atomic<uint64_t> def_light_fine{0};
 };
 
 struct SmHopperBackend {
@@ -76,6 +77,7 @@ struct SmHopperBackend {
     VkCuFunctionNVX fn_uber_mega_bf  = VK_NULL_HANDLE;      // Full Indirect Mega-Batch + BDA Index Reuse + Near Clip + GridBarrier + Fine + Nanite/Depth+HiZ
     VkCuModuleNVX   mod_fused_ip     = VK_NULL_HANDLE;
     VkCuFunctionNVX fn_fused_ip      = VK_NULL_HANDLE;      // v1.7 Fused Reset + Parallel BDA IndPrep + 1-Warp-Per-Draw redux.sync IdxScan
+    VkCuFunctionNVX fn_fused_ip_1cta = VK_NULL_HANDLE;      // v1.9 Single-CTA 1-Thread-Per-Draw FusedIP + Warp-Ballot Miss Scan (0 Global Barrier!)
     VkCuModuleNVX   mod_painter_sub  = VK_NULL_HANDLE;
     VkCuFunctionNVX fn_painter_sub   = VK_NULL_HANDLE;      // v1.7 4-Way 8x8 Sub-Tile Reverse Painter-Only Fine (64 CTAs on 64x64!)
     VkCuModuleNVX   mod_dpx_fine_sp  = VK_NULL_HANDLE;
@@ -84,6 +86,8 @@ struct SmHopperBackend {
     VkCuFunctionNVX fn_small_stn     = VK_NULL_HANDLE;      // v1.7 Zero-Bin Single-Launch Small-Tri Stencil-Only Rasterizer
     VkCuModuleNVX   mod_fine_stn     = VK_NULL_HANDLE;
     VkCuFunctionNVX fn_fine_stn      = VK_NULL_HANDLE;      // v1.7 Dedicated sm_90a Mode-6 Stencil-Only Fine (BATCH=128, 8x4 s_sub)
+    VkCuModuleNVX   mod_def_light    = VK_NULL_HANDLE;
+    VkCuFunctionNVX fn_def_light     = VK_NULL_HANDLE;      // v1.9 Coalesced Deferred Lighting In-Register Stencil + Multi-Layer Light Fine
     VkCuModuleNVX   mod_dpx_bin      = VK_NULL_HANDLE;
     VkCuFunctionNVX fn_dpx_bin       = VK_NULL_HANDLE;      // v1.7 1.8KB-SMEM 8-CTA/SM Hopper sm_90a DPX Mega-Bin & Single-Bin
     VkCuModuleNVX   mod_dpx_fine_v17 = VK_NULL_HANDLE;
@@ -336,6 +340,31 @@ bool sm_hopper_try_fine_stencil(SmCommandBuffer* scb,
                                 uint32_t stn_refs,
                                 uint32_t stn_flags,
                                 uint32_t launch_wgs);
+
+// v1.9 Coalesced Deferred Lighting In-Register Stencil-Volume + Multi-Layer Additive Light-Shade Fine
+bool sm_hopper_try_deferred_light_fine(SmCommandBuffer* scb,
+                                       uint64_t tris_bda,
+                                       uint64_t tile_counts_bda,
+                                       uint64_t tile_bins_bda,
+                                       uint64_t vis_bda,
+                                       uint64_t depth_bda,
+                                       uint64_t stencil_bda,
+                                       uint64_t active_tiles_bda,
+                                       uint64_t disp_cmds_bda,
+                                       uint32_t W, uint32_t H_px,
+                                       uint32_t tx, uint32_t ty,
+                                       uint32_t max_tris_per_tile,
+                                       uint32_t meta_idx,
+                                       uint32_t num_pairs,
+                                       uint32_t max_layers,
+                                       uint32_t dop_packed,
+                                       uint32_t mark_stn_f,
+                                       uint32_t mark_stn_b,
+                                       uint32_t mark_stn_refs,
+                                       uint32_t shade_stn_f,
+                                       uint32_t shade_stn_b,
+                                       uint32_t shade_stn_refs,
+                                       uint32_t launch_wgs);
 
 // v1.7 Native Hopper sm_90a DPX Mega-Bin & Single-Bin Accelerator (src/smrast_hopper_bin.cpp)
 bool sm_hopper_init_bin(SmDevice* dev);
