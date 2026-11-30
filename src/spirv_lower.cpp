@@ -2788,6 +2788,50 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
     }
 
     if (out_meta) {
+        bool vs_reads_img = false;
+        bool vs_side_fx   = false;
+        {
+            std::unordered_set<uint32_t> non_writable_ids, buf_block_ids;
+            std::unordered_map<uint32_t, uint32_t> ptr_pointee;
+            for (size_t i = 5; i < in_spv.size(); ) {
+                uint32_t wc = in_spv[i] >> 16;
+                uint32_t op = in_spv[i] & 0xFFFFu;
+                if (wc == 0 || i + wc > in_spv.size()) break;
+                if (op == 71u && wc >= 3u) { // OpDecorate
+                    uint32_t tid = in_spv[i + 1], dec = in_spv[i + 2];
+                    if (dec == 24u) non_writable_ids.insert(tid); // NonWritable
+                    else if (dec == 3u) buf_block_ids.insert(tid); // BufferBlock
+                } else if (op == 32u && wc >= 4u) { // OpTypePointer
+                    ptr_pointee[in_spv[i + 1]] = in_spv[i + 3];
+                } else if (op == 25u && wc >= 8u) { // OpTypeImage
+                    uint32_t dim = in_spv[i + 3];
+                    uint32_t sampled = in_spv[i + 7];
+                    if (dim != 5u) vs_reads_img = true;
+                    if (sampled == 2u) vs_side_fx = true;
+                } else if (op == 99u || (op >= 228u && op <= 242u) || op == 318u || op == 319u) {
+                    vs_side_fx = true; // OpImageWrite or mutating OpAtomic*
+                }
+                i += wc;
+            }
+            if (!vs_side_fx) {
+                for (size_t i = 5; i < in_spv.size(); ) {
+                    uint32_t wc = in_spv[i] >> 16;
+                    uint32_t op = in_spv[i] & 0xFFFFu;
+                    if (wc == 0 || i + wc > in_spv.size()) break;
+                    if (op == 59u && wc >= 4u) { // OpVariable
+                        uint32_t pty = in_spv[i + 1], vid = in_spv[i + 2], sc = in_spv[i + 3];
+                        auto pit = ptr_pointee.find(pty);
+                        uint32_t base_ty = (pit != ptr_pointee.end()) ? pit->second : 0u;
+                        bool is_ssbo = (sc == 12u) || (sc == 2u && buf_block_ids.count(base_ty) > 0u);
+                        if (is_ssbo && !non_writable_ids.count(vid) && !non_writable_ids.count(base_ty)) {
+                            vs_side_fx = true;
+                            break;
+                        }
+                    }
+                    i += wc;
+                }
+            }
+        }
         out_meta->writes_point_size   = writes_ps;
         out_meta->writes_clip_dist    = writes_clip;
         out_meta->writes_cull_dist    = writes_cull;
@@ -2803,6 +2847,8 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
         out_meta->used_set_mask        = eff_used_sets;
         out_meta->vs_bindless_ok       = use_vs_bda;
         out_meta->vs_uses_bindless_heap= use_vs_bl_heap;
+        out_meta->vs_reads_img         = vs_reads_img;
+        out_meta->vs_has_side_effects  = vs_side_fx;
         out_meta->vs_bindless_set_mask = vs_bl_mru_mask;
         out_meta->vs_bindless_slots    = std::move(vs_bl_slots);
     }
@@ -4313,7 +4359,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     std::vector<uint64_t> fs_bindings;
     if (!decompile_spirv(in_spv, glsl, inputs, outputs, err, dyn_ubos, &push_blk, &dyn_ubo_blk,
                          enable_bindless ? &all_ubos : nullptr, &used_sets,
-                         is_fused_vsfs ? &fs_bindings : nullptr, nullptr)) return false;
+                         &fs_bindings, nullptr)) return false;
 
     std::string user_exts;
     std::string body = strip_version_and_stage_io(glsl, user_exts);
@@ -4417,6 +4463,12 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         out_bindless->bindless_ok = false;
         out_bindless->used_set_mask = used_sets;
         out_bindless->bindless_set_mask = 0u;
+        out_bindless->used_bindings = fs_bindings;
+        std::sort(out_bindless->used_bindings.begin(), out_bindless->used_bindings.end());
+        out_bindless->used_bindings.erase(
+            std::unique(out_bindless->used_bindings.begin(), out_bindless->used_bindings.end()),
+            out_bindless->used_bindings.end());
+        out_bindless->has_used_bindings = true;
         out_bindless->slots.clear();
     }
 

@@ -163,6 +163,19 @@ bool sm_ensure_geom_capacity(SmDevice* dev, uint32_t need_verts, uint32_t need_t
 
     uint32_t nv = std::min(SM_MAX_VERTS_PER_DRAW, std::max(need_verts, std::max(S.cap_verts * 2u, 524288u)));
     uint32_t nt = std::min(SM_MAX_TRIS_PER_DRAW,  std::max(need_tris,  std::max(S.cap_tris  * 2u, 262144u)));
+    // On >=48 GiB GPUs (e.g. 96 GB H20) at real-game resolutions (>=1024px), size wave slots 1..N-1 to
+    // 4M/1.8M up front so Indirect MegaBatches never trigger mid-frame reallocations!
+    if (slot_idx > 0u && S.clip_vert_buf == VK_NULL_HANDLE && (S.cur_w >= 1024u || S.cur_h >= 1024u) && dev->pd) {
+        uint64_t dev_vram = 0;
+        for (uint32_t hi = 0; hi < dev->pd->mem_props.memoryHeapCount; ++hi) {
+            if (dev->pd->mem_props.memoryHeaps[hi].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                dev_vram = std::max<uint64_t>(dev_vram, dev->pd->mem_props.memoryHeaps[hi].size);
+        }
+        if (dev_vram >= (48ULL << 30)) {
+            nv = std::max(nv, 4000000u);
+            nt = std::max(nt, 1800000u);
+        }
+    }
     // Always reserve extra tail space for near-plane clipped vertices/triangles!
     if (nv > SM_MAX_DRAW_VERTS) nv = SM_MAX_VERTS_PER_DRAW;
     if (nt > SM_MAX_DRAW_TRIS)  nt = SM_MAX_TRIS_PER_DRAW;
@@ -440,7 +453,9 @@ bool sm_init_raster_engine(SmDevice* dev) {
                     dev_vram = std::max<uint64_t>(dev_vram, dev->pd->mem_props.memoryHeaps[hi].size);
             }
         }
-        R.num_slots = (dev_vram >= (24ULL << 30)) ? SM_MAX_RASTER_SLOTS : 1u;
+        R.num_slots = (dev_vram >= (64ULL << 30)) ? SM_MAX_RASTER_SLOTS
+                    : ((dev_vram >= (48ULL << 30)) ? std::min<uint32_t>(8u, SM_MAX_RASTER_SLOTS)
+                    : ((dev_vram >= (24ULL << 30)) ? std::min<uint32_t>(4u, SM_MAX_RASTER_SLOTS) : 1u));
         if (const char* senv = getenv("SMRAST_NUM_SLOTS"); senv && senv[0]) {
             R.num_slots = (uint32_t)std::clamp(atoi(senv), 1, (int)SM_MAX_RASTER_SLOTS);
         }

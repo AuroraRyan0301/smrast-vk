@@ -458,6 +458,25 @@ void sm_wsi_blit_to_surface(SmSwapchain* sc, SmImage* img, SmQueue* present_q,
                     take(g_sm_prof.nb_pushdesc) * invf, take(g_sm_prof.nb_other) * invf,
                     take(g_sm_prof.vs_runs_total) * invf, take(g_sm_prof.bl_full_set_draws) * invf);
             }
+            {
+                uint64_t wdef = take(g_sm_prof.wave_rt_deferred);
+                uint64_t xdef = take(g_sm_prof.wave_cross_rp_defer);
+                uint64_t s1p  = take(g_sm_prof.wave_stage1_paired);
+                if (wdef > 0u || xdef > 0u || s1p > 0u) {
+                    fprintf(stderr,
+                        "[SmWave-PROF] F#%llu: xRP(def=%.1f mrg=%.1f | bar=%.1f cpy=%.1f dsp=%.1f nm=%.1f oth=%.1f) S1pair=%.1f | RT(def=%.1f fl=%.1f w1=%.1f w2+=%.1f j2+=%.1f | img=%.1f buf=%.1f slot=%.1f end=%.1f)\n",
+                        (unsigned long long)sc->present_frames,
+                        xdef * invf, take(g_sm_prof.wave_cross_rp_merged) * invf,
+                        take(g_sm_prof.wave_xrp_bar) * invf, take(g_sm_prof.wave_xrp_cpy) * invf,
+                        take(g_sm_prof.wave_xrp_disp) * invf, take(g_sm_prof.wave_xrp_nomatch) * invf,
+                        take(g_sm_prof.wave_xrp_other) * invf, s1p * invf,
+                        wdef * invf, take(g_sm_prof.wave_flushes) * invf,
+                        take(g_sm_prof.wave_waves_n1) * invf, take(g_sm_prof.wave_waves_n2p) * invf,
+                        take(g_sm_prof.wave_jobs_in_n2p) * invf,
+                        take(g_sm_prof.wave_flush_img) * invf, take(g_sm_prof.wave_flush_buf) * invf,
+                        take(g_sm_prof.wave_flush_slot) * invf, take(g_sm_prof.wave_flush_end) * invf);
+                }
+            }
             fflush(stderr);
             g_prof_last_report_us = t2;
             g_prof_last_frames = sc->present_frames;

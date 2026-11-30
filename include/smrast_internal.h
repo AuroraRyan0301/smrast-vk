@@ -638,10 +638,18 @@ struct SmPendingGfxCompile {
     std::vector<SmDynUboDesc> pipe_dyn_ubos;
 };
 
+struct SmDynBindSlot {
+    uint32_t binding = 0;
+    uint32_t dslot   = 0;
+    uint32_t count   = 0;
+};
+
 struct SmPipelineLayout {
     std::atomic<uint32_t> ref_cnt{1};
     VkPipelineLayout real_layout = VK_NULL_HANDLE;
     std::vector<VkDescriptorSetLayout> app_dsls;
+    std::vector<uint32_t> app_dsl_dyn_counts;
+    std::vector<std::vector<SmDynBindSlot>> app_dsl_dyn_slots;
     std::vector<VkPushConstantRange> push_ranges;
     VkPipelineLayout sm_vs_layout = VK_NULL_HANDLE;
     VkPipelineLayout sm_gs_layout = VK_NULL_HANDLE;
@@ -757,6 +765,8 @@ struct SmPipeline {
     bool fs_bindless_ok = false;
     uint32_t fs_used_set_mask = 0xFFFFFFFFu;
     uint32_t fs_bindless_set_mask = 0u;
+    std::vector<uint64_t> fs_used_bindings; // sorted ((set << 32) | binding) actually declared by FS SPIR-V
+    bool fs_has_used_bindings = false;
     std::vector<SmBindlessSlot> fs_bindless_slots;
     bool vs_uses_push_constants = true;
     bool vs_batched_push_ok = false;
@@ -767,6 +777,8 @@ struct SmPipeline {
     uint32_t vs_used_set_mask = 0xFFFFFFFFu;
     bool vs_bindless_ok = false;
     bool vs_uses_bindless_heap = false;
+    bool vs_reads_img = false;
+    bool vs_has_side_effects = false;
     uint32_t vs_bindless_set_mask = 0u;      // bitmask of sets referenced by vs_bindless_slots (for MRU cache)
     std::vector<SmBindlessSlot> vs_bindless_slots;
     bool fs_has_discard = false;
@@ -998,7 +1010,7 @@ struct alignas(256) SmClearUBO {
     uint32_t clear_rect[4];      // v1.2: x0, y0, x1, y1 (if x1 > x0, partial-rect vkCmdClearAttachments!)
 };
 
-static constexpr uint32_t SM_MAX_RASTER_SLOTS = 4u;
+static constexpr uint32_t SM_MAX_RASTER_SLOTS = 12u;
 
 struct SmRasterSlot {
     VkBuffer clip_vert_buf = VK_NULL_HANDLE;   VkDeviceMemory clip_vert_mem = VK_NULL_HANDLE;   uint64_t clip_vert_bda = 0;
@@ -1272,6 +1284,7 @@ struct SmDevice {
     SmHopperBackend hopper;
     std::unordered_map<VkDescriptorSetLayout, uint32_t> dsl_dyn_counts;
     std::unordered_map<VkDescriptorSetLayout, std::vector<SmDynUboDesc>> dsl_dyn_ubos;
+    std::unordered_map<VkDescriptorSetLayout, std::vector<SmDynBindSlot>> dsl_dyn_slots;
     std::unordered_map<VkDescriptorSetLayout, std::vector<uint32_t>> ubo_arr_dsl_bindings;
     std::unordered_map<VkDescriptorSet, std::vector<uint32_t>> ubo_arr_set_bindings;
     std::unordered_map<VkDescriptorPool, std::vector<VkDescriptorSet>> pool_ubo_arr_sets;
@@ -1289,10 +1302,26 @@ struct SmDevice {
     std::unordered_map<uint64_t, SmDsResourceRec> ds_res_bindings;    // v1.3: key = hash(ds, binding) -> bindless/BDA rec
     std::atomic<uint64_t> ds_res_gen{1};                              // v1.3f: invalidates per-CB lock-free material MRU cache
     std::unordered_map<VkDescriptorSet, std::vector<SmImage*>> ds_bound_imgs;
+    struct SmDsBufRange {
+        VkBuffer     buf = VK_NULL_HANDLE;
+        VkDeviceSize off = 0;
+        VkDeviceSize end = UINT64_MAX;
+        uint32_t     binding = 0;
+        uint8_t      writable = 0;
+        uint8_t      is_dyn = 0;
+        uint8_t      is_ubo = 0;
+        uint8_t      is_array = 0;
+    };
+    struct SmDsDagMeta {
+        std::vector<SmDsBufRange> bufs;
+        bool has_storage_img = false;
+    };
+    std::unordered_map<VkDescriptorSet, SmDsDagMeta> ds_dag_meta;
     std::unordered_map<uint32_t, VkFormatFeatureFlags> linear_fmt_feats;
     std::unordered_map<VkDeviceMemory, VkMemoryPropertyFlags> mem_props_map;
     std::unordered_map<VkBufferView, SmBuffer*> buf_view_map;
     std::unordered_map<VkBufferView, uint8_t>   buf_view_kind; // 0=float/norm, 1=uint, 2=sint
+    std::unordered_map<VkBufferView, std::pair<VkDeviceSize, VkDeviceSize>> buf_view_range;
     struct SmMemRange { VkDeviceMemory mem; VkDeviceSize start, end; };
     std::vector<SmBuffer*> idx_cache_bufs;
     std::vector<SmMemRange> bda_queried_ranges; // protected by dev->mtx; exact memory-alias tracking for BDA hazard
@@ -1347,8 +1376,9 @@ struct SmBatchedDraw {
     VkDescriptorSet vs_ds = VK_NULL_HANDLE;
     VkDescriptorSet app_sets[8] = {VK_NULL_HANDLE};
     uint32_t app_set_mask = 0;
+    static constexpr uint32_t MAX_DYN = 16u;
     uint32_t app_dyn_cnt[8] = {0};
-    uint32_t app_dyn_off[8][8] = {{0}};
+    uint32_t app_dyn_off[8][MAX_DYN] = {{0}};
     uint8_t push_data[256] = {0};
     uint32_t push_size = 0;
     uint32_t fs_dyn_ubo_byte_off = 0;
@@ -1396,6 +1426,7 @@ struct SmDrawBatch {
     bool eff_dwrite = false;
     bool can_use_hiz = false;
     SmImage* dep_img = nullptr;
+    SmImage* col_imgs[SM_MAX_MRT] = {nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr};
     VkDescriptorSet bin_ds = VK_NULL_HANDLE;
     VkDescriptorSet fine_ds = VK_NULL_HANDLE;
     VkDescriptorSet fs_ds = VK_NULL_HANDLE;
@@ -1405,7 +1436,7 @@ struct SmDrawBatch {
     VkDescriptorSet fs_app_sets[8] = {VK_NULL_HANDLE};
     uint32_t fs_app_set_mask = 0;
     uint32_t fs_app_dyn_cnt[8] = {0};
-    uint32_t fs_app_dyn_off[8][8] = {{0}};
+    uint32_t fs_app_dyn_off[8][SmBatchedDraw::MAX_DYN] = {{0}};
     uint8_t fs_push_data[256] = {0};
     uint32_t fs_push_size = 0;
     uint64_t fs_state_hash = 0;
@@ -1451,6 +1482,63 @@ struct SmDagSeg {
     uint32_t preds[8] = {0};
 };
 
+struct SmWaveMatRec {
+    SmPipeline*     fs_owner_pipe = nullptr;
+    VkDescriptorSet fs_ds = VK_NULL_HANDLE;
+    uint32_t        fs_app_set_mask = 0u;
+    VkDescriptorSet fs_app_sets[8] = {};
+    uint32_t        fs_app_dyn_cnt[8] = {};
+    uint32_t        fs_app_dyn_off[8][SmBatchedDraw::MAX_DYN] = {};
+    uint32_t        fs_push_size = 0u;
+    uint8_t         fs_push_data[128] = {};
+    uint32_t        lay_slots[6] = {};
+};
+
+struct SmWaveRtJob {
+    bool            is_nanite = false;
+    bool            is_indirect = false;
+    bool            is_discard = false;
+    bool            is_blend_peel = false;
+    bool            use_mega_idx_reuse = false;
+    bool            can_fuse_dep = false;
+    bool            do_hiz = false;
+    bool            eff_dwrite = false;
+    bool            can_use_hiz = false;
+    bool            has_fs = false;
+    bool            dpx_bin_ok = false;
+    bool            uber_ok = false;
+    bool            per_layer_nanite = false;
+    bool            depth_only_atomic = false;
+    bool            use_sp_peel = false;
+    uint32_t        slot_id = 0u;
+    uint32_t        meta_base = 0u;
+    uint32_t        K = 0u;
+    uint32_t        M = 0u;
+    uint32_t        total_tris = 0u;
+    uint32_t        vert_stride_vec4 = 0u;
+    uint32_t        W = 0u, H = 0u, tx = 0u, ty = 0u, cap_tiles = 0u;
+    uint32_t        extra_v_base = 0u, extra_t_base = 0u;
+    uint32_t        b_fl = 0u, b_fl2 = 0u;
+    uint32_t        fine_rflags = 0u, fine_rflags2 = 0u, fuse_bits = 0u;
+    uint32_t        fine_pm = 0u, kDP = 1u, num_lay_passes = 1u;
+    float           min_db = 0.0f, max_db = 1.0f;
+    VkViewport      vp0{};
+    int32_t         sc_x0 = 0, sc_y0 = 0, sc_x1 = 0, sc_y1 = 0;
+    float           dbias_const = 0.0f, dbias_slope = 0.0f, dbias_clamp = 0.0f, line_width = 1.0f;
+    float           d0_min_db = 0.0f, d0_max_db = 1.0f;
+    VkDescriptorSet bin_ds = VK_NULL_HANDLE;
+    VkDescriptorSet fine_ds = VK_NULL_HANDLE;
+    VkDescriptorSet dep_ds = VK_NULL_HANDLE;
+    VkDescriptorSet hiz_ds = VK_NULL_HANDLE;
+    SmImage*        dep_img = nullptr;
+    SmImage*        col_imgs[SM_MAX_MRT] = {};
+    int16_t         tx0 = 0, ty0 = 0, tx1 = 0, ty1 = 0;
+    std::vector<SmWaveMatRec> mats;
+    struct SmWaveBufRange { VkBuffer buf; VkDeviceSize off; VkDeviceSize end; };
+    std::vector<SmWaveBufRange> fs_read_bufs;
+    bool            war_xfer_synced = false; // true iff an explicit FRAGMENT_SHADER->TRANSFER execution barrier occurred since queued
+};
+
 struct SmCommandBuffer {
     VK_LOADER_DATA loader_data;
     SmDevice* dev = nullptr;
@@ -1460,6 +1548,26 @@ struct SmCommandBuffer {
     std::vector<SmDagSeg> dag_segs;
     uint32_t dag_cur_pred_cnt = 0;
     uint32_t dag_cur_preds[8] = {0};
+    // v2.0 Pillar A: Cross-RP Batch Coalescing (linear_aliased RPs separated by catch-all barriers)
+    bool     rp_buckets_deferred = false;
+    uint32_t deferred_rp_w = 0u, deferred_rp_h = 0u;
+    SmImage* deferred_rp_dep = nullptr;
+    uint32_t deferred_rp_dep_mip = 0u, deferred_rp_dep_lay = 0u;
+    uint32_t deferred_rp_col_cnt = 0u;
+    SmImage* deferred_rp_cols[SM_MAX_MRT] = {};
+    uint32_t deferred_rp_col_mips[SM_MAX_MRT] = {};
+    uint32_t deferred_rp_col_lays[SM_MAX_MRT] = {};
+    // v2.0 Pillar B: Single-Queue Barrierless Hopper CWD Multi-Slot Wave Engine
+    std::vector<SmWaveRtJob> wave_rt_jobs;
+    uint32_t wave_busy_slot_mask = 0u;
+    uint32_t wave_next_slot = 1u;
+    uint32_t wave_rp_slot_op = 0u;
+    uint32_t wave_rp_slot_op2 = 0u;
+    uint32_t wave_rp_slot_disc = 0u;
+    uint32_t wave_rp_op_dep_draws = 0u;
+    uint32_t wave_rp_op_col_mats = 0u;
+    bool     wave_gfx_sets_clean = false;
+    bool     wave_in_flush = false;
     std::vector<VkCommandBuffer> extra_real_cbs;
     bool is_secondary = false;
     bool is_recording = false;
@@ -1656,7 +1764,7 @@ struct SmCommandBuffer {
         uint32_t fs_app_set_mask = 0;
         VkDescriptorSet fs_app_sets[8] = {VK_NULL_HANDLE,VK_NULL_HANDLE,VK_NULL_HANDLE,VK_NULL_HANDLE,VK_NULL_HANDLE,VK_NULL_HANDLE,VK_NULL_HANDLE,VK_NULL_HANDLE};
         uint32_t fs_app_dyn_cnt[8] = {0};
-        uint32_t fs_app_dyn_off[8][8] = {{0}};
+        uint32_t fs_app_dyn_off[8][SmBatchedDraw::MAX_DYN] = {{0}};
         uint32_t fs_push_size = 0;
         uint8_t  fs_push_data[256] = {0};
         uint32_t fs_slot = 0;
@@ -1695,6 +1803,8 @@ struct SmVsLowerMeta {
     uint32_t used_set_mask = 0xFFFFFFFFu;
     bool vs_bindless_ok = false;
     bool vs_uses_bindless_heap = false;
+    bool vs_reads_img = false;
+    bool vs_has_side_effects = false;
     uint32_t vs_bindless_set_mask = 0u;
     std::vector<SmBindlessSlot> vs_bindless_slots;
 };
@@ -1775,6 +1885,8 @@ struct SmFsBindlessMeta {
     bool     bindless_ok = false;
     uint32_t used_set_mask = 0xFFFFFFFFu;
     uint32_t bindless_set_mask = 0u;
+    std::vector<uint64_t> used_bindings; // sorted ((set << 32) | binding)
+    bool     has_used_bindings = false;
     std::vector<SmBindlessSlot> slots;
 };
 
@@ -1844,6 +1956,11 @@ struct SmProfCounters {
     std::atomic<uint64_t> dispatch_optimized{0}, dispatch_reference{0};
     std::atomic<uint64_t> fb_forced_ref{0}, fb_side_effects{0}, fb_interlock{0};
     std::atomic<uint64_t> fb_blend{0}, fb_stencil{0}, fb_frag_depth{0}, fb_other{0};
+    // v2.0 Cross-RP + Single-Queue Hopper CWD Wave Engine Telemetry
+    std::atomic<uint64_t> wave_cross_rp_defer{0}, wave_cross_rp_merged{0}, wave_stage1_paired{0};
+    std::atomic<uint64_t> wave_xrp_bar{0}, wave_xrp_cpy{0}, wave_xrp_disp{0}, wave_xrp_nomatch{0}, wave_xrp_other{0};
+    std::atomic<uint64_t> wave_rt_deferred{0}, wave_flushes{0}, wave_waves_n1{0}, wave_waves_n2p{0}, wave_jobs_in_n2p{0};
+    std::atomic<uint64_t> wave_flush_img{0}, wave_flush_buf{0}, wave_flush_slot{0}, wave_flush_end{0};
 };
 extern bool g_sm_prof_en;
 extern bool g_sm_diag_en;
