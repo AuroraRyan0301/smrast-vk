@@ -18,6 +18,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "smrast_caps.h"
@@ -277,6 +278,7 @@ struct BackendDevFns {
     PFN_vkResetEvent ResetEvent = nullptr;
     PFN_vkCreateQueryPool CreateQueryPool = nullptr;
     PFN_vkCreateBufferView CreateBufferView = nullptr;
+    PFN_vkDestroyBufferView DestroyBufferView = nullptr;
 
     PFN_vkCmdBindPipeline CmdBindPipeline = nullptr;
     PFN_vkCmdBindDescriptorSets CmdBindDescriptorSets = nullptr;
@@ -340,6 +342,8 @@ struct SmBuffer {
     VkBufferUsageFlags usage = 0;
     uint64_t bda_addr = 0;
     VkBufferUsageFlags app_usage = 0;
+    uint64_t res_id = 0;
+    std::vector<VkBufferView> live_bviews; // protected by dev->mtx; O(1) cleanup on DestroyBuffer
     std::atomic<uint32_t> idx_cache_gen{0};
     std::atomic<bool> idx_cache_eligible{false};
     std::atomic<bool> app_bda_queried{false};
@@ -408,6 +412,7 @@ struct SmImageView {
     uint32_t slice_count = 1;
     VkComponentMapping components{};
     VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
+    uint64_t res_id = 0;
 };
 
 struct SmSubpassDesc {
@@ -580,6 +585,7 @@ struct SmDsResourceRec {
     VkBufferView real_bview = VK_NULL_HANDLE;
     uint32_t    bl_tbuf_idx = 0;
     uint8_t     bl_tbuf_kind = 0; // 0=float/norm, 1=uint, 2=sint
+    uint64_t    res_id = 0;       // v2.0: monotonic resource generation ID for O(1) destroy validation
 };
 
 struct SmFsCompileHints {
@@ -1179,6 +1185,7 @@ struct SmQueryPool {
 struct SmDsBufBinding {
     VkBuffer real_buf = VK_NULL_HANDLE;
     VkDeviceSize base_offset = 0;
+    uint64_t res_id = 0;
 };
 
 struct SmVsLayoutKey {
@@ -1250,7 +1257,17 @@ struct SmDevice {
     std::unordered_map<VkDescriptorSetLayout, std::vector<uint32_t>> ubo_arr_dsl_bindings;
     std::unordered_map<VkDescriptorSet, std::vector<uint32_t>> ubo_arr_set_bindings;
     std::unordered_map<VkDescriptorPool, std::vector<VkDescriptorSet>> pool_ubo_arr_sets;
+    std::atomic<bool> has_ubo_arr_sets{false};
+    std::atomic<uint64_t> next_res_id{1};
+    std::unordered_map<VkDescriptorPool, std::unordered_set<VkDescriptorSet>> pool_alloc_sets;
+    std::unordered_map<VkDescriptorSet, std::vector<uint64_t>> ds_to_res_keys;
+    std::unordered_map<VkDescriptorSet, std::vector<uint64_t>> ds_to_dyn_keys;
+    std::unordered_map<VkBuffer, uint64_t>     live_buf_id;
+    std::unordered_map<VkImageView, uint64_t>  live_iview_id;
+    std::unordered_map<VkBufferView, uint64_t> live_bview_id;
+    std::unordered_map<VkSampler, uint64_t>    live_samp_id;
     std::unordered_map<uint64_t, SmDsBufBinding> ds_dyn_ubo_bindings; // key = hash(ds, binding)
+    std::atomic<uint64_t> ds_dyn_ubo_gen{1};                          // v2.0: invalidates per-CB lock-free dyn UBO MRU
     std::unordered_map<uint64_t, SmDsResourceRec> ds_res_bindings;    // v1.3: key = hash(ds, binding) -> bindless/BDA rec
     std::atomic<uint64_t> ds_res_gen{1};                              // v1.3f: invalidates per-CB lock-free material MRU cache
     std::unordered_map<VkDescriptorSet, std::vector<SmImage*>> ds_bound_imgs;
@@ -1523,6 +1540,12 @@ struct SmCommandBuffer {
     uint32_t mat_mru_dyn_offs[4][8] = {{0}};
     bool mat_mru_ok = false;
     SmBindlessMatEntry mat_mru_entry{};
+
+    // v2.0 Lock-free per-CB 2-entry Dynamic UBO MRU Cache (0=FS, 1=VS)
+    uint64_t dyn_ubo_mru_gen = 0;
+    uint64_t dyn_ubo_mru_key[2] = {0, 0};
+    VkBuffer dyn_ubo_mru_buf[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkDeviceSize dyn_ubo_mru_off[2] = {0, 0};
 
     static constexpr uint32_t MAX_DYN_OFFS_PER_SET = 32;
     VkDescriptorSet gfx_sets[16] = {VK_NULL_HANDLE};

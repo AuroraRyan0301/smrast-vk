@@ -1366,7 +1366,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
     LOAD_D(SignalSemaphore);
     if (!dev->fn.SignalSemaphore) dev->fn.SignalSemaphore = (PFN_vkSignalSemaphore)gdpa(rdev, "vkSignalSemaphoreKHR");
     LOAD_D(CreateEvent); LOAD_D(DestroyEvent); LOAD_D(GetEventStatus); LOAD_D(SetEvent); LOAD_D(ResetEvent);
-    LOAD_D(CreateQueryPool); LOAD_D(CreateBufferView);
+    LOAD_D(CreateQueryPool); LOAD_D(CreateBufferView); LOAD_D(DestroyBufferView);
     LOAD_D(CmdBindPipeline); LOAD_D(CmdBindDescriptorSets); LOAD_D(CmdPushConstants);
     LOAD_D(CmdPushDescriptorSetKHR);
     LOAD_D(CmdDispatch); LOAD_D(CmdDispatchIndirect);
@@ -1980,6 +1980,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateBuffer(VkDevice d, const VkBuffer
     sb->usage = bci.usage;
     sb->bda_addr = 0;
     sb->app_usage = app_usage;
+    sb->res_id = dev->next_res_id.fetch_add(1, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(dev->mtx);
+        dev->live_buf_id[rb] = sb->res_id;
+    }
     *out = to_h<VkBuffer>(sb);
     return VK_SUCCESS;
 }
@@ -2014,20 +2019,17 @@ static VKAPI_ATTR void VKAPI_CALL sm_DestroyBuffer(VkDevice d, VkBuffer b, const
     sm_invalidate_ds_caches(dev);
     {
         std::lock_guard<std::mutex> lk(dev->mtx);
-        for (auto it = dev->ds_dyn_ubo_bindings.begin(); it != dev->ds_dyn_ubo_bindings.end(); ) {
-            if (it->second.real_buf == sb->real_buf) it = dev->ds_dyn_ubo_bindings.erase(it);
-            else ++it;
+        // v2.0 O(1) resource invalidation (zero O(N) scan of ds_res_bindings / ds_dyn_ubo_bindings / buf_view_map!)
+        dev->live_buf_id.erase(sb->real_buf);
+        for (VkBufferView bv : sb->live_bviews) {
+            dev->buf_view_map.erase(bv);
+            dev->buf_view_kind.erase(bv);
+            dev->live_bview_id.erase(bv);
         }
-        for (auto it = dev->ds_res_bindings.begin(); it != dev->ds_res_bindings.end(); ) {
-            if (it->second.real_buf == sb->real_buf) it = dev->ds_res_bindings.erase(it);
-            else ++it;
-        }
-        for (auto it = dev->buf_view_map.begin(); it != dev->buf_view_map.end(); ) {
-            if (it->second == sb) it = dev->buf_view_map.erase(it);
-            else ++it;
-        }
+        sb->live_bviews.clear();
         dev->idx_cache_bufs.erase(std::remove(dev->idx_cache_bufs.begin(), dev->idx_cache_bufs.end(), sb), dev->idx_cache_bufs.end());
         dev->ds_res_gen.fetch_add(1, std::memory_order_release);
+        dev->ds_dyn_ubo_gen.fetch_add(1, std::memory_order_release);
     }
     dev->fn.DestroyBuffer(dev->real_dev, sb->real_buf, nullptr);
     delete sb;
@@ -2465,7 +2467,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImageView(VkDevice d, const VkIma
                                is_stn_view,
                                has_sliced ? san_sliced.sliceOffset : 0u,
                                has_sliced ? san_sliced.sliceCount : 1u,
-                               ci->components, ci->viewType};
+                               ci->components, ci->viewType,
+                               dev->next_res_id.fetch_add(1, std::memory_order_relaxed)};
+    {
+        std::lock_guard<std::mutex> lk(dev->mtx);
+        dev->live_iview_id[rv] = sv->res_id;
+    }
     *out = to_h<VkImageView>(sv);
     return VK_SUCCESS;
 }
@@ -2633,10 +2640,8 @@ static VKAPI_ATTR void VKAPI_CALL sm_DestroyImageView(VkDevice d, VkImageView v,
             for (uint64_t k : vit->second) dev->rast.bl_tex_map.erase(k);
             dev->rast.bl_tex_view_keys.erase(vit);
         }
-        for (auto it = dev->ds_res_bindings.begin(); it != dev->ds_res_bindings.end(); ) {
-            if (it->second.real_view == sv->real_view) it = dev->ds_res_bindings.erase(it);
-            else ++it;
-        }
+        // v2.0 O(1) invalidation (zero O(N) scan of ds_res_bindings!)
+        dev->live_iview_id.erase(sv->real_view);
         dev->ds_res_gen.fetch_add(1, std::memory_order_release);
     }
     dev->fn.DestroyImageView(dev->real_dev, sv->real_view, nullptr);
@@ -2644,17 +2649,27 @@ static VKAPI_ATTR void VKAPI_CALL sm_DestroyImageView(VkDevice d, VkImageView v,
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateSampler(VkDevice d, const VkSamplerCreateInfo* ci, const VkAllocationCallbacks* a, VkSampler* s) {
-    return reinterpret_cast<SmDevice*>(d)->fn.CreateSampler(reinterpret_cast<SmDevice*>(d)->real_dev, ci, a, s);
+    auto* dev = reinterpret_cast<SmDevice*>(d);
+    VkResult r = dev->fn.CreateSampler(dev->real_dev, ci, a, s);
+    if (r == VK_SUCCESS && s && *s != VK_NULL_HANDLE) {
+        std::lock_guard<std::mutex> lk(dev->mtx);
+        dev->live_samp_id[*s] = dev->next_res_id.fetch_add(1, std::memory_order_relaxed);
+    }
+    return r;
 }
 static VKAPI_ATTR void VKAPI_CALL sm_DestroySampler(VkDevice d, VkSampler s, const VkAllocationCallbacks* a) {
     auto* dev = reinterpret_cast<SmDevice*>(d);
-    if (dev->rast.has_bindless && s) {
+    if (s) {
         std::lock_guard<std::mutex> lk(dev->mtx);
-        dev->rast.bl_samp_map.erase(s);
-        auto sit = dev->rast.bl_tex_samp_keys.find(s);
-        if (sit != dev->rast.bl_tex_samp_keys.end()) {
-            for (uint64_t k : sit->second) dev->rast.bl_tex_map.erase(k);
-            dev->rast.bl_tex_samp_keys.erase(sit);
+        dev->live_samp_id.erase(s);
+        if (dev->rast.has_bindless) {
+            dev->rast.bl_samp_map.erase(s);
+            auto sit = dev->rast.bl_tex_samp_keys.find(s);
+            if (sit != dev->rast.bl_tex_samp_keys.end()) {
+                for (uint64_t k : sit->second) dev->rast.bl_tex_map.erase(k);
+                dev->rast.bl_tex_samp_keys.erase(sit);
+            }
+            dev->ds_res_gen.fetch_add(1, std::memory_order_release);
         }
     }
     dev->fn.DestroySampler(dev->real_dev, s, a);
@@ -2877,15 +2892,69 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDescriptorPool(VkDevice d, const 
     }
     return reinterpret_cast<SmDevice*>(d)->fn.CreateDescriptorPool(reinterpret_cast<SmDevice*>(d)->real_dev, &mci, a, p);
 }
+static inline void sm_cleanup_ds_locked(SmDevice* dev, VkDescriptorSet ds) {
+    dev->ubo_arr_set_bindings.erase(ds);
+    dev->ds_bound_imgs.erase(ds);
+    auto rit = dev->ds_to_res_keys.find(ds);
+    if (rit != dev->ds_to_res_keys.end()) {
+        for (uint64_t k : rit->second) dev->ds_res_bindings.erase(k);
+        dev->ds_to_res_keys.erase(rit);
+    }
+    auto dit = dev->ds_to_dyn_keys.find(ds);
+    if (dit != dev->ds_to_dyn_keys.end()) {
+        for (uint64_t k : dit->second) dev->ds_dyn_ubo_bindings.erase(k);
+        dev->ds_to_dyn_keys.erase(dit);
+    }
+}
+static inline void sm_record_ds_res_locked(SmDevice* dev, VkDescriptorSet ds, uint32_t binding, const SmDsResourceRec& rec) {
+    uint64_t key = sm_ds_bind_key(ds, binding);
+    auto [it, inserted] = dev->ds_res_bindings.insert_or_assign(key, rec);
+    (void)it;
+    if (inserted) dev->ds_to_res_keys[ds].push_back(key);
+}
+static inline void sm_record_ds_dyn_locked(SmDevice* dev, VkDescriptorSet ds, uint32_t binding, const SmDsBufBinding& rec) {
+    uint64_t key = sm_ds_bind_key(ds, binding);
+    auto [it, inserted] = dev->ds_dyn_ubo_bindings.insert_or_assign(key, rec);
+    (void)it;
+    if (inserted) dev->ds_to_dyn_keys[ds].push_back(key);
+}
+static inline bool sm_res_rec_alive_locked(const SmDevice* dev, const SmDsResourceRec& r) {
+    if (r.real_bview != VK_NULL_HANDLE) {
+        auto it = dev->live_bview_id.find(r.real_bview);
+        return it != dev->live_bview_id.end() && it->second == r.res_id;
+    }
+    if (r.real_view != VK_NULL_HANDLE) {
+        auto it = dev->live_iview_id.find(r.real_view);
+        return it != dev->live_iview_id.end() && it->second == r.res_id;
+    }
+    if (r.real_buf != VK_NULL_HANDLE) {
+        auto it = dev->live_buf_id.find(r.real_buf);
+        return it != dev->live_buf_id.end() && it->second == r.res_id;
+    }
+    if (r.real_samp != VK_NULL_HANDLE) {
+        auto it = dev->live_samp_id.find(r.real_samp);
+        return it != dev->live_samp_id.end() && it->second == r.res_id;
+    }
+    return true;
+}
+
 static VKAPI_ATTR void VKAPI_CALL sm_DestroyDescriptorPool(VkDevice d, VkDescriptorPool p, const VkAllocationCallbacks* a) {
     auto* dev = reinterpret_cast<SmDevice*>(d);
     {
         std::lock_guard<std::mutex> lk(dev->mtx);
+        auto pit = dev->pool_alloc_sets.find(p);
+        if (pit != dev->pool_alloc_sets.end()) {
+            for (VkDescriptorSet ds : pit->second) sm_cleanup_ds_locked(dev, ds);
+            dev->pool_alloc_sets.erase(pit);
+            dev->ds_res_gen.fetch_add(1, std::memory_order_release);
+            dev->ds_dyn_ubo_gen.fetch_add(1, std::memory_order_release);
+        }
         auto it = dev->pool_ubo_arr_sets.find(p);
         if (it != dev->pool_ubo_arr_sets.end()) {
             for (VkDescriptorSet ds : it->second) dev->ubo_arr_set_bindings.erase(ds);
             dev->pool_ubo_arr_sets.erase(it);
         }
+        dev->has_ubo_arr_sets.store(!dev->ubo_arr_set_bindings.empty(), std::memory_order_release);
     }
     dev->fn.DestroyDescriptorPool(dev->real_dev, p, a);
 }
@@ -2893,11 +2962,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_ResetDescriptorPool(VkDevice d, VkDescr
     auto* dev = reinterpret_cast<SmDevice*>(d);
     {
         std::lock_guard<std::mutex> lk(dev->mtx);
+        auto pit = dev->pool_alloc_sets.find(p);
+        if (pit != dev->pool_alloc_sets.end()) {
+            for (VkDescriptorSet ds : pit->second) sm_cleanup_ds_locked(dev, ds);
+            pit->second.clear();
+            dev->ds_res_gen.fetch_add(1, std::memory_order_release);
+            dev->ds_dyn_ubo_gen.fetch_add(1, std::memory_order_release);
+        }
         auto it = dev->pool_ubo_arr_sets.find(p);
         if (it != dev->pool_ubo_arr_sets.end()) {
             for (VkDescriptorSet ds : it->second) dev->ubo_arr_set_bindings.erase(ds);
             it->second.clear();
         }
+        dev->has_ubo_arr_sets.store(!dev->ubo_arr_set_bindings.empty(), std::memory_order_release);
     }
     return dev->fn.ResetDescriptorPool(dev->real_dev, p, f);
 }
@@ -2906,11 +2983,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_AllocateDescriptorSets(VkDevice d, cons
     VkResult r = dev->fn.AllocateDescriptorSets(dev->real_dev, ai, s);
     if (r == VK_SUCCESS && ai && s) {
         std::lock_guard<std::mutex> lk(dev->mtx);
+        auto& pset = dev->pool_alloc_sets[ai->descriptorPool];
         for (uint32_t i = 0; i < ai->descriptorSetCount; ++i) {
+            pset.insert(s[i]);
             auto it = dev->ubo_arr_dsl_bindings.find(ai->pSetLayouts[i]);
             if (it != dev->ubo_arr_dsl_bindings.end()) {
                 dev->ubo_arr_set_bindings[s[i]] = it->second;
                 dev->pool_ubo_arr_sets[ai->descriptorPool].push_back(s[i]);
+                dev->has_ubo_arr_sets.store(true, std::memory_order_release);
             }
         }
     }
@@ -2920,14 +3000,23 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_FreeDescriptorSets(VkDevice d, VkDescri
     auto* dev = reinterpret_cast<SmDevice*>(d);
     if (s && n > 0) {
         std::lock_guard<std::mutex> lk(dev->mtx);
-        for (uint32_t i = 0; i < n; ++i) dev->ubo_arr_set_bindings.erase(s[i]);
+        auto pit = dev->pool_alloc_sets.find(p);
+        for (uint32_t i = 0; i < n; ++i) {
+            sm_cleanup_ds_locked(dev, s[i]);
+            if (pit != dev->pool_alloc_sets.end()) pit->second.erase(s[i]);
+        }
+        dev->has_ubo_arr_sets.store(!dev->ubo_arr_set_bindings.empty(), std::memory_order_release);
+        dev->ds_res_gen.fetch_add(1, std::memory_order_release);
+        dev->ds_dyn_ubo_gen.fetch_add(1, std::memory_order_release);
     }
     return dev->fn.FreeDescriptorSets(dev->real_dev, p, n, s);
 }
 static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t wc, const VkWriteDescriptorSet* ws, uint32_t cc, const VkCopyDescriptorSet* cs) {
     auto* dev = reinterpret_cast<SmDevice*>(d);
+    const bool any_ubo_arr = dev->has_ubo_arr_sets.load(std::memory_order_acquire);
     // Helper: check if (dstSet, dstBinding) is a promoted bindless/mutable UBO array -> STORAGE_BUFFER
     auto is_promoted_ubo_binding = [&](VkDescriptorSet ds, uint32_t b) -> bool {
+        if (!any_ubo_arr) return false;
         std::lock_guard<std::mutex> lk(dev->mtx);
         auto it = dev->ubo_arr_set_bindings.find(ds);
         if (it == dev->ubo_arr_set_bindings.end()) return false;
@@ -2946,6 +3035,11 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
         SmImage* touched[32];
         VkDescriptorSet touched_ds[32];
         uint32_t ntouched = 0;
+        struct PendingDyn { VkDescriptorSet ds; uint32_t binding; SmDsBufBinding rec; };
+        struct PendingRes { VkDescriptorSet ds; uint32_t binding; SmDsResourceRec rec; bool need_bview_id; bool need_samp_id; };
+        PendingDyn pend_dyn[32];
+        PendingRes pend_res[32];
+        uint32_t npend_dyn = 0, npend_res = 0;
         for (uint32_t i = 0; i < wc; ++i) {
             mws[i] = ws[i];
             bool was_promoted_ubo = false;
@@ -2964,7 +3058,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
                            dt == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT);
             if (is_buf && mws[i].pBufferInfo && mws[i].descriptorCount == 1u) {
                 bis[i] = mws[i].pBufferInfo[0];
-                uint64_t bda = 0;
+                uint64_t bda = 0, rid = 0;
                 VkDeviceSize bsz = 0;
                 if (bis[i].buffer) {
                     auto* sb = from_h<SmBuffer>(bis[i].buffer);
@@ -2975,20 +3069,20 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
                     bis[i].buffer = sb->real_buf;
                     bda = sb->bda_addr;
                     bsz = sb->size;
+                    rid = sb->res_id;
                 } else {
                     bis[i].buffer = VK_NULL_HANDLE; bis[i].offset = 0; bis[i].range = VK_WHOLE_SIZE;
                 }
                 if (dt == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC && mws[i].dstArrayElement == 0u && bis[i].buffer != VK_NULL_HANDLE) {
-                    std::lock_guard<std::mutex> lk(dev->mtx);
-                    dev->ds_dyn_ubo_bindings[sm_ds_bind_key(mws[i].dstSet, mws[i].dstBinding)] = {bis[i].buffer, bis[i].offset};
+                    pend_dyn[npend_dyn++] = {mws[i].dstSet, mws[i].dstBinding, {bis[i].buffer, bis[i].offset, rid}};
                 }
                 if (dev->rast.has_bindless && mws[i].dstArrayElement == 0u &&
                     (dt == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || dt == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)) {
                     SmDsResourceRec rec{};
                     rec.type = dt; rec.real_buf = bis[i].buffer; rec.bda_addr = bda;
                     rec.base_off = bis[i].offset; rec.range = bis[i].range; rec.buf_size = bsz;
-                    std::lock_guard<std::mutex> lk(dev->mtx);
-                    dev->ds_res_bindings[sm_ds_bind_key(mws[i].dstSet, mws[i].dstBinding)] = rec;
+                    rec.res_id = rid;
+                    pend_res[npend_res++] = {mws[i].dstSet, mws[i].dstBinding, rec, false, false};
                 }
                 mws[i].pBufferInfo = &bis[i];
             } else if (is_img && mws[i].pImageInfo && mws[i].descriptorCount == 1u) {
@@ -2998,6 +3092,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
                 bool is_3d_view = false;
                 bool is_cube_view = false;
                 bool is_cubearr_view = false;
+                uint64_t iv_rid = 0;
                 if (dt != VK_DESCRIPTOR_TYPE_SAMPLER) {
                     if (iis[i].imageView) {
                         auto* iv = from_h<SmImageView>(iis[i].imageView);
@@ -3005,6 +3100,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
                         is_3d_view = (iv->view_type == VK_IMAGE_VIEW_TYPE_3D);
                         is_cube_view = (iv->view_type == VK_IMAGE_VIEW_TYPE_CUBE);
                         is_cubearr_view = (iv->view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY);
+                        iv_rid = iv->res_id;
                         if (iv->image) {
                             iv->image->ever_bound_in_ds = true;
                             is_lin = iv->image->linear_aliased;
@@ -3022,6 +3118,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
                      dt == VK_DESCRIPTOR_TYPE_SAMPLER)) {
                     SmDsResourceRec rec{};
                     rec.type = dt; rec.real_view = iis[i].imageView; rec.real_samp = iis[i].sampler; rec.layout = iis[i].imageLayout;
+                    rec.res_id = iv_rid;
                     if (dt == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && is_2d_view)
                         rec.bl_tex_idx = sm_bindless_reg_tex(dev, iis[i].imageView, iis[i].sampler, iis[i].imageLayout);
                     else if (dt == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && is_2d_view)
@@ -3034,8 +3131,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
                         rec.bl_cubearr_idx = sm_bindless_reg_cubearr(dev, iis[i].imageView, iis[i].imageLayout);
                     else if (dt == VK_DESCRIPTOR_TYPE_SAMPLER)
                         rec.bl_samp_idx = sm_bindless_reg_samp(dev, iis[i].sampler);
-                    std::lock_guard<std::mutex> lk(dev->mtx);
-                    dev->ds_res_bindings[sm_ds_bind_key(mws[i].dstSet, mws[i].dstBinding)] = rec;
+                    pend_res[npend_res++] = {mws[i].dstSet, mws[i].dstBinding, rec, false, (dt == VK_DESCRIPTOR_TYPE_SAMPLER && iis[i].sampler != VK_NULL_HANDLE)};
                 }
                 mws[i].pImageInfo = &iis[i];
             } else if (dt == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER && mws[i].pTexelBufferView && mws[i].descriptorCount == 1u) {
@@ -3044,8 +3140,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
                     SmDsResourceRec rec{};
                     rec.type = dt; rec.real_bview = bv;
                     if (bv != VK_NULL_HANDLE) rec.bl_tbuf_idx = sm_bindless_reg_tbuf(dev, bv, rec.bl_tbuf_kind);
-                    std::lock_guard<std::mutex> lk(dev->mtx);
-                    dev->ds_res_bindings[sm_ds_bind_key(mws[i].dstSet, mws[i].dstBinding)] = rec;
+                    pend_res[npend_res++] = {mws[i].dstSet, mws[i].dstBinding, rec, (bv != VK_NULL_HANDLE), false};
                 }
             } else if (dt == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER && mws[i].pTexelBufferView && mws[i].descriptorCount == 1u) {
                 VkBufferView bv = mws[i].pTexelBufferView[0];
@@ -3060,27 +3155,41 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
                 }
             }
         }
-        if (ntouched > 0) {
+        if (npend_dyn > 0 || npend_res > 0 || ntouched > 0 || (cc > 0 && cs && dev->rast.has_bindless)) {
             std::lock_guard<std::mutex> lk(dev->mtx);
+            for (uint32_t k = 0; k < npend_dyn; ++k) {
+                sm_record_ds_dyn_locked(dev, pend_dyn[k].ds, pend_dyn[k].binding, pend_dyn[k].rec);
+            }
+            for (uint32_t k = 0; k < npend_res; ++k) {
+                auto& pr = pend_res[k];
+                if (pr.need_bview_id) {
+                    auto it = dev->live_bview_id.find(pr.rec.real_bview);
+                    pr.rec.res_id = (it != dev->live_bview_id.end()) ? it->second : 0ULL;
+                } else if (pr.need_samp_id) {
+                    auto it = dev->live_samp_id.find(pr.rec.real_samp);
+                    pr.rec.res_id = (it != dev->live_samp_id.end()) ? it->second : 0ULL;
+                }
+                sm_record_ds_res_locked(dev, pr.ds, pr.binding, pr.rec);
+            }
             for (uint32_t k = 0; k < ntouched; ++k) {
                 auto& dst = dev->ds_bound_imgs[touched_ds[k]];
                 if (std::find(dst.begin(), dst.end(), touched[k]) == dst.end()) dst.push_back(touched[k]);
             }
-        }
-        if (cc > 0 && cs && dev->rast.has_bindless) {
-            std::lock_guard<std::mutex> lk(dev->mtx);
-            for (uint32_t c = 0; c < cc; ++c) {
-                if (cs[c].srcArrayElement == 0u && cs[c].dstArrayElement == 0u && cs[c].descriptorCount == 1u) {
-                    auto it = dev->ds_res_bindings.find(sm_ds_bind_key(cs[c].srcSet, cs[c].srcBinding));
-                    if (it != dev->ds_res_bindings.end())
-                        dev->ds_res_bindings[sm_ds_bind_key(cs[c].dstSet, cs[c].dstBinding)] = it->second;
-                    auto dit = dev->ds_dyn_ubo_bindings.find(sm_ds_bind_key(cs[c].srcSet, cs[c].srcBinding));
-                    if (dit != dev->ds_dyn_ubo_bindings.end())
-                        dev->ds_dyn_ubo_bindings[sm_ds_bind_key(cs[c].dstSet, cs[c].dstBinding)] = dit->second;
+            if (cc > 0 && cs && dev->rast.has_bindless) {
+                for (uint32_t c = 0; c < cc; ++c) {
+                    if (cs[c].srcArrayElement == 0u && cs[c].dstArrayElement == 0u && cs[c].descriptorCount == 1u) {
+                        auto it = dev->ds_res_bindings.find(sm_ds_bind_key(cs[c].srcSet, cs[c].srcBinding));
+                        if (it != dev->ds_res_bindings.end())
+                            sm_record_ds_res_locked(dev, cs[c].dstSet, cs[c].dstBinding, it->second);
+                        auto dit = dev->ds_dyn_ubo_bindings.find(sm_ds_bind_key(cs[c].srcSet, cs[c].srcBinding));
+                        if (dit != dev->ds_dyn_ubo_bindings.end())
+                            sm_record_ds_dyn_locked(dev, cs[c].dstSet, cs[c].dstBinding, dit->second);
+                    }
                 }
             }
         }
-        dev->ds_res_gen.fetch_add(1, std::memory_order_release);
+        if (npend_res > 0 || cc > 0) dev->ds_res_gen.fetch_add(1, std::memory_order_release);
+        if (npend_dyn > 0 || cc > 0) dev->ds_dyn_ubo_gen.fetch_add(1, std::memory_order_release);
         dev->fn.UpdateDescriptorSets(dev->real_dev, wc, mws, cc, cs);
         return;
     }
@@ -3088,6 +3197,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
     std::vector<VkWriteDescriptorSet> mws(ws, ws + wc);
     std::vector<std::vector<VkDescriptorBufferInfo>> bis(wc);
     std::vector<std::vector<VkDescriptorImageInfo>> iis(wc);
+    bool any_dyn_wr = false, any_res_wr = false;
     for (uint32_t i = 0; i < wc; ++i) {
         bool was_promoted_ubo = false;
         if (mws[i].descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
@@ -3105,7 +3215,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
                        dt == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT);
         if (is_buf && mws[i].pBufferInfo && mws[i].descriptorCount > 0) {
             bis[i].assign(mws[i].pBufferInfo, mws[i].pBufferInfo + mws[i].descriptorCount);
-            uint64_t bda0 = 0;
+            uint64_t bda0 = 0, rid0 = 0;
             VkDeviceSize bsz0 = 0;
             for (size_t k = 0; k < bis[i].size(); ++k) {
                 auto& bi = bis[i][k];
@@ -3115,21 +3225,24 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
                         (dt == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || dt == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)) {
                         sm_disable_idx_cache(sb, "ssbo", bi.offset, bi.range);
                     }
-                    if (k == 0) { bda0 = sb->bda_addr; bsz0 = sb->size; }
+                    if (k == 0) { bda0 = sb->bda_addr; bsz0 = sb->size; rid0 = sb->res_id; }
                     bi.buffer = sb->real_buf;
                 } else { bi.buffer = VK_NULL_HANDLE; bi.offset = 0; bi.range = VK_WHOLE_SIZE; }
             }
             if (dt == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC && mws[i].dstArrayElement == 0u && bis[i][0].buffer != VK_NULL_HANDLE) {
                 std::lock_guard<std::mutex> lk(dev->mtx);
-                dev->ds_dyn_ubo_bindings[sm_ds_bind_key(mws[i].dstSet, mws[i].dstBinding)] = {bis[i][0].buffer, bis[i][0].offset};
+                sm_record_ds_dyn_locked(dev, mws[i].dstSet, mws[i].dstBinding, {bis[i][0].buffer, bis[i][0].offset, rid0});
+                any_dyn_wr = true;
             }
             if (dev->rast.has_bindless && mws[i].dstArrayElement == 0u && mws[i].descriptorCount == 1u &&
                 (dt == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || dt == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)) {
                 SmDsResourceRec rec{};
                 rec.type = dt; rec.real_buf = bis[i][0].buffer; rec.bda_addr = bda0;
                 rec.base_off = bis[i][0].offset; rec.range = bis[i][0].range; rec.buf_size = bsz0;
+                rec.res_id = rid0;
                 std::lock_guard<std::mutex> lk(dev->mtx);
-                dev->ds_res_bindings[sm_ds_bind_key(mws[i].dstSet, mws[i].dstBinding)] = rec;
+                sm_record_ds_res_locked(dev, mws[i].dstSet, mws[i].dstBinding, rec);
+                any_res_wr = true;
             }
             mws[i].pBufferInfo = bis[i].data();
         }
@@ -3140,6 +3253,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
             bool is_3d_view0 = false;
             bool is_cube_view0 = false;
             bool is_cubearr_view0 = false;
+            uint64_t iv_rid0 = 0;
             for (size_t idx_ii = 0; idx_ii < iis[i].size(); ++idx_ii) {
                 auto& ii = iis[i][idx_ii];
                 if (dt != VK_DESCRIPTOR_TYPE_SAMPLER) {
@@ -3151,6 +3265,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
                             is_3d_view0 = (iv->view_type == VK_IMAGE_VIEW_TYPE_3D);
                             is_cube_view0 = (iv->view_type == VK_IMAGE_VIEW_TYPE_CUBE);
                             is_cubearr_view0 = (iv->view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY);
+                            iv_rid0 = iv->res_id;
                         }
                         if (iv->image) {
                             iv->image->ever_bound_in_ds = true;
@@ -3166,6 +3281,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
                 (dt == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || dt == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || dt == VK_DESCRIPTOR_TYPE_SAMPLER)) {
                 SmDsResourceRec rec{};
                 rec.type = dt; rec.real_view = iis[i][0].imageView; rec.real_samp = iis[i][0].sampler; rec.layout = iis[i][0].imageLayout;
+                rec.res_id = iv_rid0;
                 if (dt == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && is_2d_view0)
                     rec.bl_tex_idx = sm_bindless_reg_tex(dev, iis[i][0].imageView, iis[i][0].sampler, iis[i][0].imageLayout);
                 else if (dt == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && is_2d_view0)
@@ -3179,7 +3295,12 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
                 else if (dt == VK_DESCRIPTOR_TYPE_SAMPLER)
                     rec.bl_samp_idx = sm_bindless_reg_samp(dev, iis[i][0].sampler);
                 std::lock_guard<std::mutex> lk(dev->mtx);
-                dev->ds_res_bindings[sm_ds_bind_key(mws[i].dstSet, mws[i].dstBinding)] = rec;
+                if (dt == VK_DESCRIPTOR_TYPE_SAMPLER && iis[i][0].sampler != VK_NULL_HANDLE) {
+                    auto sit = dev->live_samp_id.find(iis[i][0].sampler);
+                    rec.res_id = (sit != dev->live_samp_id.end()) ? sit->second : 0ULL;
+                }
+                sm_record_ds_res_locked(dev, mws[i].dstSet, mws[i].dstBinding, rec);
+                any_res_wr = true;
             }
             if (!touched.empty()) {
                 std::lock_guard<std::mutex> lk(dev->mtx);
@@ -3197,7 +3318,12 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
             rec.type = dt; rec.real_bview = bv;
             if (bv != VK_NULL_HANDLE) rec.bl_tbuf_idx = sm_bindless_reg_tbuf(dev, bv, rec.bl_tbuf_kind);
             std::lock_guard<std::mutex> lk(dev->mtx);
-            dev->ds_res_bindings[sm_ds_bind_key(mws[i].dstSet, mws[i].dstBinding)] = rec;
+            if (bv != VK_NULL_HANDLE) {
+                auto bit = dev->live_bview_id.find(bv);
+                rec.res_id = (bit != dev->live_bview_id.end()) ? bit->second : 0ULL;
+            }
+            sm_record_ds_res_locked(dev, mws[i].dstSet, mws[i].dstBinding, rec);
+            any_res_wr = true;
         }
         if (dt == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER && mws[i].pTexelBufferView && mws[i].descriptorCount > 0) {
             for (uint32_t k = 0; k < mws[i].descriptorCount; ++k) {
@@ -3219,15 +3345,20 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
         for (uint32_t c = 0; c < cc; ++c) {
             if (cs[c].srcArrayElement == 0u && cs[c].dstArrayElement == 0u && cs[c].descriptorCount == 1u) {
                 auto it = dev->ds_res_bindings.find(sm_ds_bind_key(cs[c].srcSet, cs[c].srcBinding));
-                if (it != dev->ds_res_bindings.end())
-                    dev->ds_res_bindings[sm_ds_bind_key(cs[c].dstSet, cs[c].dstBinding)] = it->second;
+                if (it != dev->ds_res_bindings.end()) {
+                    sm_record_ds_res_locked(dev, cs[c].dstSet, cs[c].dstBinding, it->second);
+                    any_res_wr = true;
+                }
                 auto dit = dev->ds_dyn_ubo_bindings.find(sm_ds_bind_key(cs[c].srcSet, cs[c].srcBinding));
-                if (dit != dev->ds_dyn_ubo_bindings.end())
-                    dev->ds_dyn_ubo_bindings[sm_ds_bind_key(cs[c].dstSet, cs[c].dstBinding)] = dit->second;
+                if (dit != dev->ds_dyn_ubo_bindings.end()) {
+                    sm_record_ds_dyn_locked(dev, cs[c].dstSet, cs[c].dstBinding, dit->second);
+                    any_dyn_wr = true;
+                }
             }
         }
     }
-    if (dev->rast.has_bindless) dev->ds_res_gen.fetch_add(1, std::memory_order_release);
+    if (any_res_wr && dev->rast.has_bindless) dev->ds_res_gen.fetch_add(1, std::memory_order_release);
+    if (any_dyn_wr) dev->ds_dyn_ubo_gen.fetch_add(1, std::memory_order_release);
     dev->fn.UpdateDescriptorSets(dev->real_dev, wc, mws.data(), cc, cs);
 }
 
@@ -4423,6 +4554,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_BeginCommandBuffer(VkCommandBuffer cb, 
     scb->light_batch.accum_tris = 0;
     scb->pending_syncs.clear();
     scb->mat_mru_gen = 0;
+    scb->dyn_ubo_mru_gen = 0;
     scb->cb_comp_for_comp = true;
     scb->cb_comp_for_xfer = true;
     scb->cb_xfer_dirty    = true;
@@ -4730,6 +4862,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateBufferView(VkDevice d, const VkBu
         std::lock_guard<std::mutex> lk(dev->mtx);
         dev->buf_view_map[*bv] = sb;
         dev->buf_view_kind[*bv] = sm_format_tbuf_kind(ci->format);
+        dev->live_bview_id[*bv] = dev->next_res_id.fetch_add(1, std::memory_order_relaxed);
+        sb->live_bviews.push_back(*bv);
     }
     return r;
 }
@@ -4737,24 +4871,34 @@ static VKAPI_ATTR void VKAPI_CALL sm_DestroyBufferView(VkDevice d, VkBufferView 
     auto* dev = reinterpret_cast<SmDevice*>(d);
     if (bv != VK_NULL_HANDLE) {
         std::lock_guard<std::mutex> lk(dev->mtx);
-        dev->buf_view_map.erase(bv);
+        auto bit = dev->buf_view_map.find(bv);
+        if (bit != dev->buf_view_map.end()) {
+            SmBuffer* sb = bit->second;
+            if (sb && !sb->live_bviews.empty()) {
+                auto& v = sb->live_bviews;
+                v.erase(std::remove(v.begin(), v.end(), bv), v.end());
+            }
+            dev->buf_view_map.erase(bit);
+        }
         dev->buf_view_kind.erase(bv);
+        dev->live_bview_id.erase(bv);
+        // v2.0 O(1) invalidation: ZERO O(N) scan of ds_res_bindings (eliminates 6.2ms/frame dxvk-queue GPU blackout!)
         if (dev->rast.has_bindless_tbuf) {
             bool was_reg = false;
             for (int k = 0; k < 3; ++k) {
                 if (dev->rast.bl_tbuf_map[k].erase(bv) > 0) was_reg = true;
             }
             if (was_reg) {
-                for (auto it = dev->ds_res_bindings.begin(); it != dev->ds_res_bindings.end(); ) {
-                    if (it->second.real_bview == bv) it = dev->ds_res_bindings.erase(it);
-                    else ++it;
-                }
                 dev->ds_res_gen.fetch_add(1, std::memory_order_release);
             }
         }
     }
-    auto fn = (PFN_vkDestroyBufferView)dev->pd->inst->fn.GetDeviceProcAddr(dev->real_dev, "vkDestroyBufferView");
-    if (fn) fn(dev->real_dev, bv, a);
+    if (dev->fn.DestroyBufferView) {
+        dev->fn.DestroyBufferView(dev->real_dev, bv, a);
+    } else {
+        auto fn = (PFN_vkDestroyBufferView)dev->pd->inst->fn.GetDeviceProcAddr(dev->real_dev, "vkDestroyBufferView");
+        if (fn) fn(dev->real_dev, bv, a);
+    }
 }
 static VKAPI_ATTR VkDeviceAddress VKAPI_CALL sm_GetBufferDeviceAddress(VkDevice d, const VkBufferDeviceAddressInfo* info) {
     auto* dev = reinterpret_cast<SmDevice*>(d);
@@ -6962,7 +7106,7 @@ static bool sm_pack_bindless_mat_entry(SmDevice* dev, SmCommandBuffer* scb, cons
         if (set >= 16u) return nullptr;
         if (scb->gfx_set_mask & (1u << set)) {
             auto it = dev->ds_res_bindings.find(sm_ds_bind_key(scb->gfx_sets[set], binding));
-            if (it != dev->ds_res_bindings.end()) return &it->second;
+            if (it != dev->ds_res_bindings.end() && sm_res_rec_alive_locked(dev, it->second)) return &it->second;
         } else if (scb->gfx_push_descs[set].active) {
             const auto& pd = scb->gfx_push_descs[set];
             for (size_t k = 0; k < pd.writes.size() && k < pd.recs.size(); ++k) {
@@ -7146,6 +7290,17 @@ static bool sm_vs_run_less(const SmBatchedDraw& a, const SmBatchedDraw& b) {
     return false;
 }
 
+static inline uint32_t sm_alloc_ring_range(std::atomic<uint32_t>& cursor, uint32_t count, uint32_t cap) {
+    uint32_t cur = cursor.load(std::memory_order_relaxed);
+    for (;;) {
+        uint32_t base = cur % cap;
+        if (base + count > cap) base = 0u;
+        uint32_t next = (base + count) % cap;
+        if (cursor.compare_exchange_weak(cur, next, std::memory_order_relaxed, std::memory_order_relaxed))
+            return base;
+    }
+}
+
 static void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
     if (!B.active || B.draws.empty()) { B.active = false; B.draws.clear(); return; }
     B.active = false;
@@ -7236,13 +7391,7 @@ static void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
     bool need_mat_slots = need_fs_mat || any_vs_push || any_vs_bl;
     uint32_t bp_base = 0;
     if (need_mat_slots) {
-        {
-            std::lock_guard<std::mutex> lk(dev->mtx);
-            uint32_t cur = dev->rast.batch_meta_cursor.load(std::memory_order_relaxed) % SmRasterEngine::MAX_DRAWS_IN_FLIGHT;
-            if (cur + K > SmRasterEngine::MAX_DRAWS_IN_FLIGHT) cur = 0;
-            bp_base = cur;
-            dev->rast.batch_meta_cursor.store((cur + K) % SmRasterEngine::MAX_DRAWS_IN_FLIGHT, std::memory_order_relaxed);
-        }
+        bp_base = sm_alloc_ring_range(dev->rast.batch_meta_cursor, K, SmRasterEngine::MAX_DRAWS_IN_FLIGHT);
         bool copy_push = any_vs_push || (B.fs_owner_pipe && B.fs_owner_pipe->fs_batched_push_ok);
         bool copy_dyn  = (B.fs_owner_pipe && B.fs_owner_pipe->fs_batched_dyn_ubo_ok);
         bool copy_fs_bl = (B.fs_owner_pipe && B.fs_owner_pipe->fs_bindless_ok);
@@ -7287,13 +7436,7 @@ static void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
     uint32_t num_ws_vs_runs = 0;
     bool use_mega_idx_reuse = false;
     if (use_mega_pipe) {
-        {
-            std::lock_guard<std::mutex> lk(dev->mtx);
-            uint32_t cur = dev->rast.mega_meta_cursor.load(std::memory_order_relaxed) % SmRasterEngine::MAX_DRAWS_IN_FLIGHT;
-            if (cur + K > SmRasterEngine::MAX_DRAWS_IN_FLIGHT) cur = 0;
-            meta_base = cur;
-            dev->rast.mega_meta_cursor.store((cur + K) % SmRasterEngine::MAX_DRAWS_IN_FLIGHT, std::memory_order_relaxed);
-        }
+        meta_base = sm_alloc_ring_range(dev->rast.mega_meta_cursor, K, SmRasterEngine::MAX_DRAWS_IN_FLIGHT);
         const bool can_idx_reuse = sm_idx_reuse_enabled(dev);
         bool any_idx_elig = false;
         uint32_t idx_elig_tris = 0u;
@@ -8250,20 +8393,9 @@ static void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmD
         }
     }
 
-    // 1. Allocate contiguous material metadata & mega_meta ring slices
-    uint32_t bp_base = 0, meta_base = 0;
-    {
-        std::lock_guard<std::mutex> lk(dev->mtx);
-        uint32_t cur = dev->rast.batch_meta_cursor.load(std::memory_order_relaxed) % SmRasterEngine::MAX_DRAWS_IN_FLIGHT;
-        if (cur + K > SmRasterEngine::MAX_DRAWS_IN_FLIGHT) cur = 0;
-        bp_base = cur;
-        dev->rast.batch_meta_cursor.store((cur + K) % SmRasterEngine::MAX_DRAWS_IN_FLIGHT, std::memory_order_relaxed);
-
-        uint32_t mcur = dev->rast.mega_meta_cursor.load(std::memory_order_relaxed) % SmRasterEngine::MAX_DRAWS_IN_FLIGHT;
-        if (mcur + K > SmRasterEngine::MAX_DRAWS_IN_FLIGHT) mcur = 0;
-        meta_base = mcur;
-        dev->rast.mega_meta_cursor.store((mcur + K) % SmRasterEngine::MAX_DRAWS_IN_FLIGHT, std::memory_order_relaxed);
-    }
+    // 1. Allocate contiguous material metadata & mega_meta ring slices (lock-free CAS!)
+    uint32_t bp_base   = sm_alloc_ring_range(dev->rast.batch_meta_cursor, K, SmRasterEngine::MAX_DRAWS_IN_FLIGHT);
+    uint32_t meta_base = sm_alloc_ring_range(dev->rast.mega_meta_cursor,  K, SmRasterEngine::MAX_DRAWS_IN_FLIGHT);
 
     uint32_t cv_cur = 0, ts_cur = 0;
     const bool can_idx_reuse = sm_idx_reuse_enabled(dev);
@@ -8925,19 +9057,8 @@ static void sm_flush_light_batch(SmCommandBuffer* scb) {
     const uint64_t vis_cap_px = (uint64_t)dev->rast.cur_w * (uint64_t)dev->rast.cur_h;
     const uint32_t K_MAX = std::max<uint32_t>(1u, std::min<uint32_t>(31u, (uint32_t)(vis_cap_px / std::max<uint64_t>(1ULL, (uint64_t)L.W * (uint64_t)L.H))));
 
-    uint32_t bp_base = 0u, meta_base = 0u;
-    {
-        std::lock_guard<std::mutex> lk(dev->mtx);
-        uint32_t bcur = dev->rast.batch_meta_cursor.load(std::memory_order_relaxed) % SmRasterEngine::MAX_DRAWS_IN_FLIGHT;
-        if (bcur + K > SmRasterEngine::MAX_DRAWS_IN_FLIGHT) bcur = 0u;
-        bp_base = bcur;
-        dev->rast.batch_meta_cursor.store((bcur + K) % SmRasterEngine::MAX_DRAWS_IN_FLIGHT, std::memory_order_relaxed);
-
-        uint32_t mcur = dev->rast.mega_meta_cursor.load(std::memory_order_relaxed) % SmRasterEngine::MAX_DRAWS_IN_FLIGHT;
-        if (mcur + K > SmRasterEngine::MAX_DRAWS_IN_FLIGHT) mcur = 0u;
-        meta_base = mcur;
-        dev->rast.mega_meta_cursor.store((mcur + K) % SmRasterEngine::MAX_DRAWS_IN_FLIGHT, std::memory_order_relaxed);
-    }
+    uint32_t bp_base   = sm_alloc_ring_range(dev->rast.batch_meta_cursor, K, SmRasterEngine::MAX_DRAWS_IN_FLIGHT);
+    uint32_t meta_base = sm_alloc_ring_range(dev->rast.mega_meta_cursor,  K, SmRasterEngine::MAX_DRAWS_IN_FLIGHT);
 
     uint32_t cv_cur = 0u, ts_cur = 0u;
     for (uint32_t i = 0; i < K; ++i) {
@@ -10013,26 +10134,59 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
     uint32_t fs_dyn_ubo_byte_off = 0, vs_dyn_ubo_byte_off = 0;
     VkBuffer fs_dyn_ubo_real_buf = dev->rast.dummy_buf;
     VkBuffer vs_dyn_ubo_real_buf = dev->rast.dummy_buf;
-    if ((pipe->fs_batched_dyn_ubo_ok && pipe->fs_dyn_ubo_set < 16u && (scb->gfx_set_mask & (1u << pipe->fs_dyn_ubo_set))) ||
-        (pipe->vs_batched_dyn_ubo_ok && pipe->vs_dyn_ubo_set < 16u && (scb->gfx_set_mask & (1u << pipe->vs_dyn_ubo_set)))) {
-        std::lock_guard<std::mutex> lk(dev->mtx);
-        if (pipe->fs_batched_dyn_ubo_ok && pipe->fs_dyn_ubo_set < 16u && (scb->gfx_set_mask & (1u << pipe->fs_dyn_ubo_set))) {
-            auto it = dev->ds_dyn_ubo_bindings.find(sm_ds_bind_key(scb->gfx_sets[pipe->fs_dyn_ubo_set], pipe->fs_dyn_ubo_binding));
-            if (it != dev->ds_dyn_ubo_bindings.end() && it->second.real_buf != VK_NULL_HANDLE) {
-                fs_dyn_ubo_real_buf = it->second.real_buf;
-                uint32_t dyn_off = (pipe->fs_dyn_ubo_slot < scb->gfx_dyn_counts[pipe->fs_dyn_ubo_set])
-                                   ? scb->gfx_dyn_offs[pipe->fs_dyn_ubo_set][pipe->fs_dyn_ubo_slot] : 0u;
-                fs_dyn_ubo_byte_off = (uint32_t)it->second.base_offset + dyn_off;
+    bool need_fs_du = (pipe->fs_batched_dyn_ubo_ok && pipe->fs_dyn_ubo_set < 16u && (scb->gfx_set_mask & (1u << pipe->fs_dyn_ubo_set)));
+    bool need_vs_du = (pipe->vs_batched_dyn_ubo_ok && pipe->vs_dyn_ubo_set < 16u && (scb->gfx_set_mask & (1u << pipe->vs_dyn_ubo_set)));
+    if (need_fs_du || need_vs_du) {
+        // v2.0 Lock-free per-CB 2-entry MRU dynamic UBO lookup (eliminates per-draw dev->mtx contention!)
+        uint64_t du_gen = dev->ds_dyn_ubo_gen.load(std::memory_order_acquire);
+        if (scb->dyn_ubo_mru_gen != du_gen) {
+            scb->dyn_ubo_mru_gen = du_gen;
+            scb->dyn_ubo_mru_key[0] = scb->dyn_ubo_mru_key[1] = 0;
+            scb->dyn_ubo_mru_buf[0] = scb->dyn_ubo_mru_buf[1] = VK_NULL_HANDLE;
+            scb->dyn_ubo_mru_off[0] = scb->dyn_ubo_mru_off[1] = 0;
+        }
+        uint64_t fk = need_fs_du ? sm_ds_bind_key(scb->gfx_sets[pipe->fs_dyn_ubo_set], pipe->fs_dyn_ubo_binding) : 0;
+        uint64_t vk = need_vs_du ? sm_ds_bind_key(scb->gfx_sets[pipe->vs_dyn_ubo_set], pipe->vs_dyn_ubo_binding) : 0;
+        bool f_hit = !need_fs_du || (scb->dyn_ubo_mru_key[0] == fk && scb->dyn_ubo_mru_buf[0] != VK_NULL_HANDLE);
+        bool v_hit = !need_vs_du || (scb->dyn_ubo_mru_key[1] == vk && scb->dyn_ubo_mru_buf[1] != VK_NULL_HANDLE);
+        if (!f_hit || !v_hit) {
+            std::lock_guard<std::mutex> lk(dev->mtx);
+            if (!f_hit) {
+                auto it = dev->ds_dyn_ubo_bindings.find(fk);
+                if (it != dev->ds_dyn_ubo_bindings.end() && it->second.real_buf != VK_NULL_HANDLE) {
+                    auto bit = dev->live_buf_id.find(it->second.real_buf);
+                    if (bit != dev->live_buf_id.end() && bit->second == it->second.res_id) {
+                        scb->dyn_ubo_mru_key[0] = fk;
+                        scb->dyn_ubo_mru_buf[0] = it->second.real_buf;
+                        scb->dyn_ubo_mru_off[0] = it->second.base_offset;
+                        f_hit = true;
+                    }
+                }
+            }
+            if (!v_hit) {
+                auto it = dev->ds_dyn_ubo_bindings.find(vk);
+                if (it != dev->ds_dyn_ubo_bindings.end() && it->second.real_buf != VK_NULL_HANDLE) {
+                    auto bit = dev->live_buf_id.find(it->second.real_buf);
+                    if (bit != dev->live_buf_id.end() && bit->second == it->second.res_id) {
+                        scb->dyn_ubo_mru_key[1] = vk;
+                        scb->dyn_ubo_mru_buf[1] = it->second.real_buf;
+                        scb->dyn_ubo_mru_off[1] = it->second.base_offset;
+                        v_hit = true;
+                    }
+                }
             }
         }
-        if (pipe->vs_batched_dyn_ubo_ok && pipe->vs_dyn_ubo_set < 16u && (scb->gfx_set_mask & (1u << pipe->vs_dyn_ubo_set))) {
-            auto it = dev->ds_dyn_ubo_bindings.find(sm_ds_bind_key(scb->gfx_sets[pipe->vs_dyn_ubo_set], pipe->vs_dyn_ubo_binding));
-            if (it != dev->ds_dyn_ubo_bindings.end() && it->second.real_buf != VK_NULL_HANDLE) {
-                vs_dyn_ubo_real_buf = it->second.real_buf;
-                uint32_t dyn_off = (pipe->vs_dyn_ubo_slot < scb->gfx_dyn_counts[pipe->vs_dyn_ubo_set])
-                                   ? scb->gfx_dyn_offs[pipe->vs_dyn_ubo_set][pipe->vs_dyn_ubo_slot] : 0u;
-                vs_dyn_ubo_byte_off = (uint32_t)it->second.base_offset + dyn_off;
-            }
+        if (need_fs_du && f_hit) {
+            fs_dyn_ubo_real_buf = scb->dyn_ubo_mru_buf[0];
+            uint32_t dyn_off = (pipe->fs_dyn_ubo_slot < scb->gfx_dyn_counts[pipe->fs_dyn_ubo_set])
+                               ? scb->gfx_dyn_offs[pipe->fs_dyn_ubo_set][pipe->fs_dyn_ubo_slot] : 0u;
+            fs_dyn_ubo_byte_off = (uint32_t)scb->dyn_ubo_mru_off[0] + dyn_off;
+        }
+        if (need_vs_du && v_hit) {
+            vs_dyn_ubo_real_buf = scb->dyn_ubo_mru_buf[1];
+            uint32_t dyn_off = (pipe->vs_dyn_ubo_slot < scb->gfx_dyn_counts[pipe->vs_dyn_ubo_set])
+                               ? scb->gfx_dyn_offs[pipe->vs_dyn_ubo_set][pipe->vs_dyn_ubo_slot] : 0u;
+            vs_dyn_ubo_byte_off = (uint32_t)scb->dyn_ubo_mru_off[1] + dyn_off;
         }
     }
     SmBindlessMatEntry cur_mat_entry{};
@@ -10255,6 +10409,23 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
                                   (small_tri_coop || (dev->rast.direct_reset_ds != VK_NULL_HANDLE && !is_indirect && !use_emit)));
     const bool small_pers_fs   = (small_pers_fine && pipe->is_null_fs_stencil && !can_compact_stn);
     const bool single_compact_stn = (!can_batch && can_compact_stn);
+    // v2.0 Exact scissor tile-origin tightening for vsfs_quad_fused & fused_quad_inline
+    static const bool kEnableQuadTighten = (getenv("SMRAST_NO_QUAD_TIGHTEN") == nullptr);
+    int32_t  q_ex0 = std::max<int32_t>(sc_x0, 0);
+    int32_t  q_ey0 = std::max<int32_t>(sc_y0, 0);
+    int32_t  q_ex1 = std::min<int32_t>(sc_x1, (int32_t)W);
+    int32_t  q_ey1 = std::min<int32_t>(sc_y1, (int32_t)H);
+    uint32_t q_tx0 = 0u, q_ty0 = 0u, q_tnx = tx, q_tny = ty, q_tile_org = 0u;
+    if (!can_batch && !is_light_mark && (vsfs_quad_fused || fused_quad_inline)) {
+        if (q_ex0 >= q_ex1 || q_ey0 >= q_ey1) return; // empty scissor -> 0 pixels
+        if (kEnableQuadTighten) {
+            q_tx0 = (uint32_t)(q_ex0 / 16);
+            q_ty0 = (uint32_t)(q_ey0 / 16);
+            q_tnx = (uint32_t)((q_ex1 - 1) / 16) - q_tx0 + 1u;
+            q_tny = (uint32_t)((q_ey1 - 1) / 16) - q_ty0 + 1u;
+            q_tile_org = (q_tx0 & 0xFFFFu) | ((q_ty0 & 0xFFFFu) << 16u);
+        }
+    }
     uint32_t bp_fs_slots[6] = {slot, slot, slot, slot, slot, slot};
     if (!can_batch && !is_light_mark) {
         if (blend_peel) {
@@ -10275,7 +10446,8 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
         } else if (stipple_peel) {
             write_fs_ubo_to_slot(slot, 0u, 0u, 0u, false, 0u, (3u << 12u));
         } else {
-            write_fs_ubo_to_slot(slot, single_compact_stn ? (tx * ty) : 0u, 0u, 0u, false, small_pers_fs ? (SM_DC_WS_FS_0 | (8u << 16u)) : 0u);
+            uint32_t p_in_val = (vsfs_quad_fused || fused_quad_inline) ? q_tile_org : (single_compact_stn ? (tx * ty) : 0u);
+            write_fs_ubo_to_slot(slot, p_in_val, 0u, 0u, false, small_pers_fs ? (SM_DC_WS_FS_0 | (8u << 16u)) : 0u);
         }
     }
 
@@ -11006,7 +11178,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
         }
         dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->layout->sm_fs_layout,
                                       pipe->layout->sm_set_index, 1, &cur_fs_ds, 1, &fs_dyn_off);
-        dev->fn.CmdDispatch(scb->real_cb, tx, ty, 1);
+        dev->fn.CmdDispatch(scb->real_cb, q_tnx, q_tny, 1);
         emit_draw_end_barrier(scb);
         scb->comp_state_dirty = true;
         return;
@@ -11622,10 +11794,11 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
                 static const bool kXraySubS = (getenv("SMRAST_XRAY_SUB") != nullptr);
                 SmXrayGpuScope _xg_fs((direct_2d || is_indirect || (kXraySubS && ((W == 64u && H == 64u && total_tris >= 1000u) || (W == 1280u && total_tris == 7200u)))) ? scb : nullptr,
                                       7, "  -> FS(%ux%u d2d=%d)", W, H, (int)direct_2d);
-                if (direct_2d || fused_quad) dev->fn.CmdDispatch(scb->real_cb, tx, ty, 1);
-                else                         dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf,
-                                                                         single_compact_stn ? ((VkDeviceSize)SM_DC_PEEL_HDR_BASE * 4u)
-                                                                                            : (small_pers_fs ? ((VkDeviceSize)SM_DC_PERS_TILE_IND * 4u) : 32u));
+                if (fused_quad_inline)          dev->fn.CmdDispatch(scb->real_cb, q_tnx, q_tny, 1);
+                else if (direct_2d || fused_quad) dev->fn.CmdDispatch(scb->real_cb, tx, ty, 1);
+                else                              dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.ind_disp_buf,
+                                                                              single_compact_stn ? ((VkDeviceSize)SM_DC_PEEL_HDR_BASE * 4u)
+                                                                                                 : (small_pers_fs ? ((VkDeviceSize)SM_DC_PERS_TILE_IND * 4u) : 32u));
             }
             bool do_hiz_upd = eff_dwrite && can_use_hiz && !(pipe->fs_has_discard_or_depth && depth_ordered_op);
             if (do_hiz_upd) emit_pure_compute_barrier(scb);

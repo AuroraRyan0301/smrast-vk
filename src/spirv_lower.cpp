@@ -5695,7 +5695,9 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     } else {
         ss << "    if (SM_FS_MODE == 3u) {\n";
     }
-    ss << "        uvec2 p = gl_WorkGroupID.xy * 16u + uvec2(lx, ly);\n";
+    ss << "        uint q_tx = gl_WorkGroupID.x + (sm_fs.peel_in_base & 0xFFFFu);\n";
+    ss << "        uint q_ty = gl_WorkGroupID.y + (sm_fs.peel_in_base >> 16u);\n";
+    ss << "        uvec2 p = uvec2(q_tx, q_ty) * 16u + uvec2(lx, ly);\n";
     ss << "        if (tid == 0u) {\n";
     ss << "            uint qm = sm_fs.quad_meta;\n";
     ss << "            uint ntri_in = min(qm & 15u, 2u);\n";
@@ -5708,7 +5710,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     ss << "            bool q_pre    = (qm & 8192u) != 0u;\n";
     const std::string q_vbuf = is_fused_vsfs ? "sm_qv_smem" : "sm_clip_verts";
     ss << "            uint st = " << (is_fused_vsfs ? (std::to_string(fused_stride) + "u") : "sm_fs.vert_stride_vec4") << ";\n";
-    ss << "            uint tx0 = gl_WorkGroupID.x * 16u, ty0 = gl_WorkGroupID.y * 16u;\n";
+    ss << "            uint tx0 = q_tx * 16u, ty0 = q_ty * 16u;\n";
     ss << "            uint tx1 = min(tx0 + 15u, max(sm_fs.width, 1u) - 1u);\n";
     ss << "            uint ty1 = min(ty0 + 15u, max(sm_fs.height, 1u) - 1u);\n";
     ss << "            int scx0 = max(sm_fs.quad_sc.x, 0), scy0 = max(sm_fs.quad_sc.y, 0);\n";
