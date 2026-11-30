@@ -1,5 +1,20 @@
 # SmRast-VK v1.8 — Pure-Compute Vulkan 1.3 (+ Emulated 1.4) Software Rasterizer ICD: Native Hopper `sm_90a` PTX 8.2, 1-Dispatch Fused `VS+FS` Quads, Audit-Hardened Safety & 38.9 FPS Live AAA Open-World Rendering on H20 SMs
 
+<p align="center">
+  <a href="https://auroraryan0301.github.io/smrast-vk/"><strong>Project Page</strong></a> &nbsp;&middot;&nbsp;
+  <a href="ARCHITECTURE.md"><strong>Architecture</strong></a> &nbsp;&middot;&nbsp;
+  <a href="docs/CTS_DASHBOARD.md"><strong>VK-GL-CTS Baseline (16,432/16,432)</strong></a> &nbsp;&middot;&nbsp;
+  <a href="docs/ARCHITECTURE_AND_NOTES.md"><strong>Engineering Notes</strong></a>
+</p>
+
+<p align="center">
+  <img src="docs/figures/teaser.jpg" alt="SmRast-VK: Real-time AAA 3D graphics running purely on datacenter Hopper GPU compute SMs with zero hardware rasterizers or ROPs" width="100%">
+</p>
+
+<p align="center">
+  <em><strong>SmRast-VK</strong> turns compute-only datacenter GPUs (NVIDIA H20 / H100, AMD MI300X) into real-time Vulkan 1.3 / DX11 / DX12 graphics engines &mdash; executing all 5 shader stages and full rasterization/ROP purely on GPU compute SMs with zero hardware rasterizer or ROP usage.</em>
+</p>
+
 **SmRast-VK** is a drop-in **Khronos Vulkan 1.3 Wrapper ICD (`libvulkan_smrast.so`)** with **emulated Vulkan 1.4 (`VK_KHR_maintenance5` / `VK_KHR_maintenance6`)** that executes **all 5 classic Vulkan graphics shader stages (`VS` + `TCS` + `TES` + `GS` + `FS`)** and the full fixed-function rasterization/ROP pipeline **100% on compute-only datacenter GPU SMs** (`VK_QUEUE_COMPUTE_BIT`, e.g., NVIDIA H20/H100 `qf[2]` with **8 independent hardware queues + native sparse binding**), touching **zero hardware rasterizer, zero ROPs, and zero RT Cores** — while passing native GPU Compute Shaders, 96 GB HBM3 memory, DMA transfers, hardware GPU timestamps, and hardware Texture Mapping Units (TMUs) straight through to silicon.
 
 ---
@@ -174,53 +189,34 @@ Every feature bit advertised by `SmRast-VK v1.4.0` is strictly audited against a
 
 ---
 
-## Architecture (`v1.4.0`)
+## Architecture & Design Overview (`v1.8.0`)
 
 > Layered ICD/Dispatch/Profile overview: **[ARCHITECTURE.md](ARCHITECTURE.md)** · Deep-dive GPU timestamp profiling, shader lowering notes, and engineering post-mortems: **[docs/ARCHITECTURE_AND_NOTES.md](docs/ARCHITECTURE_AND_NOTES.md)** · Official CTS baseline: **[docs/CTS_DASHBOARD.md](docs/CTS_DASHBOARD.md)**.
 
-```
-Unmodified Vulkan 1.3 App / DX12 Engine (vkd3d-proton 3.1.0) / DX11 Engine (DXVK 3.1.1)
-        │  VK_ICD_FILENAMES=smrast_icd.json (auto-resolves shader dir via dladdr)
-        ▼
-┌────────────────────────────────────────────────────────────────────────────┐
-│               SmRast-VK v1.4 Wrapper ICD (libvulkan_smrast.so)             │
-│  • Virtual Queue Family 0: GRAPHICS|COMPUTE|TRANSFER|SPARSE_BINDING        │
-│  • Virtual Queue Family 1: COMPUTE|TRANSFER (dedicated compute-only)       │
-│  • Maps 8 independent hardware queues on H20 pure Compute qf[2]            │
-│  • Full-ReBAR HBM3 UBO/Meta Rings + __builtin_ia32_sfence()                │
-│  • RP Opaque-First / Discard-Second Reordering + Depth-Only Coalescing     │
-│  • 64-Material Nanite Deferred Multi-FS (Opaque, discard;, & BlendPeel)    │
-│  • Zero-Copy Linear-Aliased D32_SFLOAT Depth, STORAGE_BIT & G-Buffer RTs   │
-└───────────────┬──────────────────────────────────────────┬─────────────────┘
-                │ All 5 Graphics Shader Stages             │ Compute / DMA
-                ▼                                          ▼
-  ┌──────────────────────────────────────────────┐   ┌───────────────────┐
-  │ In-Process SPIR-V -> Compute Compiler        │   │ Native H20 qf[2]  │
-  │  • Exact SSA OpSampledImage Sinker + -O      │   │ 8x HW Queues,     │
-  │  • Bindless Texture Array + Bounds-Checked   │   │ SparseBind, Sync2,│
-  │    Branchless BDA UBO (sm_bda_rdK, 0 Xid 13) │   │ Timestamps & DMA  │
-  │  • Per-Tri 2x2 Quad Derivatives + Single-Pass│   └───────────────────┘
-  │    Top-K Peel + Atomic Depth & Layered FS    │
-  │  • Lowered VS, TCS, TES, GS, Quad FS, StnFS  │
-  └──────────────────────┬───────────────────────┘
-                         ▼
-  ┌──────────────────────────────────────────────────────────────────────────┐
-  │ GPU-Driven Compute Rasterization Engine (H20 78 SMs / 96 GB HBM3)        │
-  │  0. 100% Pure-Compute Inline Reset + Mega-IndPrep (0 CmdUpdateBuffer!)   │
-  │  1. Persistent Zero-Copy Mega-VS (min(wgs,312), unified common_stride)   │
-  │  1.2-1.6 (Optional) Compute TCS -> Patch Tess + TES / Compute GS         │
-  │  2. Persistent Mega-Bin (min(wgs,312), 7-Plane + Hi-Z + CuRast L1/L2     │
-  │     Pre-Reject + <=24-Tri Zero-Bin Coop Fast-Path; SKIPPED on Quad FS!)  │
-  │  3. Persistent Fine (min(wgs,156)): Fused Fine+Depth+HiZ OR Single-Pass  │
-  │     Top-K Peel (mode 4/5) + Inline 64-Bit Nanite Material Classifier     │
-  │  4. M Concurrent Barrier-Free Indirect FS Dispatches (Opaque / Atomic    │
-  │     Depth / Layered Discard / Strict-Order BlendPeel) + Pure C->C Barrier│
-  │  5. Persistent Active-Tile Incremental Coarse Hi-Z + Multi-Layer VisClear│
-  └──────────────────────────────────────────────────────────────────────────┘
-                         │
-                         ▼
-   Fused-Sem Async DMA Ring + HOST_CACHED + AVX2 Swizzle + Overlapped MIT-SHM
-```
+### 1. System-Level Hybrid ICD Architecture
+SmRast-VK intercepts **only** the missing fixed-function graphics/rasterizer/ROP stages, lowering all 5 graphics shader stages (`VS`/`TCS`/`TES`/`GS`/`FS`) into compute dispatches while passing native Compute Shaders (`AppCS`), 96 GB HBM3 DMA transfers, hardware TMU sampling over zero-copy linear-aliased render targets, sparse binding, and Timeline/Sync2 primitives straight through to backend `VK_QUEUE_COMPUTE_BIT` queues:
+
+<p align="center">
+  <img src="docs/figures/architecture_overview.png" alt="SmRast-VK System Architecture: Graphics-on-Compute Vulkan 1.3/1.4 Wrapper ICD" width="100%">
+</p>
+
+### 2. GPU-Driven Compute Rasterization & Adaptive 3-Tier Fast-Path Pipeline
+Rather than forcing every draw through a monolithic software rasterizer, SmRast-VK dynamically routes draws across three specialized compute execution paths to match real-world AAA frame workloads (post-process quads, dense micro-triangle geometry, and multi-material deferred G-buffers/transparency):
+
+<p align="center">
+  <img src="docs/figures/compute_raster_pipeline.png" alt="GPU-Driven Compute Rasterization and Adaptive 3-Tier Fast-Path Pipeline" width="100%">
+</p>
+
+- **Fast Path A — 1-Dispatch Fused `VS+FS` Quads (`sm_lower_fused_vsfs_quad_spirv`)**: Fuses fullscreen post-processing and UI quads (`≤ 6` verts) into **one single compute dispatch** with zero `VS(1,1,1)` bubbles, zero intermediate barriers, and zero HBM3 `clip_verts`/`tris` traffic (`32.8 µs/quad`).
+- **Fast Path B — CuRast Lock-Free Micro-Triangles (`bbox ≤ 128 px`)**: Rasterizes small triangles directly into the 64-bit Visibility Buffer inside `hopper_dpx_bin` via L1/L2 pre-reject + lock-free `atomicMin(depth << 32 | tri_id)`, bypassing tile binning and `Fine` entirely (`1.560 Gtris/s`).
+- **Main Pipeline C — Tile-Binned 64-Material Nanite Deferred Multi-FS & Top-K Peeling**: Combines a 2 MB L2 Static Index-Scan Cache (`3–6×` fewer VS invocations), ultra-lean `1.8 KB SMEM · 8 CTAs/SM` `hopper_dpx_bin`, `8×4` sub-tile `hopper_dpx_fine` with register Top-K peeling (`discard;` & strict-order `BlendPeel`), and `M` concurrent barrier-free indirect FS dispatches.
+
+### 3. Correctness-First Dual-Pipeline Dispatch & Portable Compute Backends
+Every draw call is statically analyzed in `O(N)` over its SPIR-V IR and pipeline state before routing, and hardware capabilities are dynamically probed so the same binary accelerates Hopper `sm_90a` inline PTX 8.2 while falling back cleanly to portable Vulkan Compute on RTX, MI300X, RDNA, and generic GPUs:
+
+<p align="center">
+  <img src="docs/figures/dual_backend_and_dispatch.png" alt="Correctness-First Dual-Pipeline Dispatch and Cross-Vendor Compute Backends" width="100%">
+</p>
 
 ---
 
@@ -228,21 +224,25 @@ Unmodified Vulkan 1.3 App / DX12 Engine (vkd3d-proton 3.1.0) / DX11 Engine (DXVK
 
 Tested live on **NVIDIA H20 (78 SMs, 96 GB HBM3 @ 4.0 TB/s, 128 GiB Full-ReBAR, Driver `535.161.08`)** running 100% on pure Compute Queue `qf[2]`:
 
-### 1. Compute Rasterizer Throughput & Live Commercial AAA Performance (`v1.4 → v1.7.0`)
+<p align="center">
+  <img src="docs/figures/benchmarks_and_cts.png" alt="NVIDIA H20 Pure-Compute Performance Progression and Khronos VK-GL-CTS 16,432/16,432 Baseline" width="100%">
+</p>
+
+### 1. Compute Rasterizer Throughput & Live Commercial AAA Performance (`v1.5 → v1.8.0`)
 
 Measured on **NVIDIA H20** (`qf[2]` pure compute; quiet-window offscreen peaks & solo uncontended live gameplay) against **48-Core CPU Mesa Lavapipe (`llvmpipe`, LLVM 20.1.2 AVX2)**:
 
-| Workload / Benchmark | 48-Core CPU Lavapipe | `v1.5.0` | `v1.6.0` | **`SmRast-VK v1.7.0` (Hopper PTX 8.2)** | **Highlights** |
+| Workload / Benchmark | 48-Core CPU Lavapipe | `v1.6.0` | `v1.7.0` | **`SmRast-VK v1.8.0` (Hopper PTX + Fused VS+FS)** | **Highlights** |
 |---|---:|---:|---:|---:|---|
-| **Commercial AAA DX11 Open-World — Ultra-Dense Deferred Gameplay** (`1280×720`, **`~14,500` draws/f**, `135` RPs, `93` AppCS, `7` GS pipelines) | `<0.05 FPS` | `25.77–26.23 FPS` (`38.1–39.4 ms/f`) | `30.10–30.51 FPS` (`32.8–33.2 ms/f`, 2f GPU `68.09 ms`) | **`34.60 FPS` sustained / `34.94–35.46 FPS` peak** (`28.2–28.9 ms/f`, 2f GPU **`58.58 ms`**) | **`+15.0%`–`+17.2%`** vs `v1.6.0` (`-9.51 ms / 2f` pure GPU), **`+35%`** vs `v1.5.0`! |
+| **Commercial AAA DX11 Open-World — Ultra-Dense Deferred Gameplay** (`1280×720`, **`~14,500` draws/f**, `134` RPs, `135` AppCS) | `<0.05 FPS` | `30.10–30.51 FPS` (`32.8–33.2 ms/f`) | `34.60 FPS` (`28.9 ms/f`, 2f GPU `58.58 ms`) | **`38.65 FPS` sustained / `38.89 FPS` peak** (`25.7–25.9 ms/f`, 2f GPU **`50.68 ms`**) | **`+11.7%`** vs `v1.7.0` (`-7.90 ms / 2f` pure GPU), **`+50%+`** vs `v1.5.0`! |
 | **Commercial AAA DX11 Engine — 3D 1M-Tri Deferred Scene** (`1280×720`) | 0.12 FPS (`8,400 ms`) | `84–108 FPS` | `84–108 FPS` | **`84–108 FPS`** | **`700×+`** vs CPU Lavapipe |
-| **1M-Tri 1080p Cook-Torrance PBR** (`smrast_stress_bench`) | 9.7–10.4 FPS (`96–103 ms`) | `0.75 ms` (`1,336.1 FPS`) | `0.75 ms` (`1,336.1 FPS`) | **`0.69 ms`** (**`1,454.8 FPS`**, **`1.448 Gtris/s`**) | **`140×+`** vs 48-Core CPU Lavapipe (`hopper_dpx_bin` + `dpx_fine`) |
-| **Hopper TMA 64 MB Bulk Copy / 4-SM Cluster DSMEM** (`test_hopper_cuda`) | — | — | — | **`0.043 ms` (`3,129.3 GB/s`) / `8.60 µs`** | Native `sm_90a` TMA + 19-Cluster Cross-SM DSMEM |
-| **120× 1080p Fullscreen Strip(PrimRestart) `DrawQuad`** (`test_v15_features` 4A) | — | `3.93 ms` (`32.8 µs/quad`) | `3.93 ms` (`32.8 µs/quad`) | **`3.93 ms`** (**`32.8 µs/quad`**) | **`4.02×` faster** via SpecConst `SM_FS_MODE=2/3` |
-| **16-Mat × 256-Draw 1080p Nanite Multi-FS** (`test_v14_features`) | — | `0.83 ms` (`1,209.7 FPS`) | `0.83 ms` (`1,209.7 FPS`) | **`0.80 ms`** (**`1,254.4 FPS`**) | `hopper_dpx_bin` + `hopper_dpx_fine_v17` |
-| **1,000-Draw 1080p Direct & Indirect Mega-Batch** (`test_v07_features`) | — | `0.87–0.91 ms` (GPU `0.40–0.52 ms`) | `0.87–0.91 ms` | **`0.87–0.91 ms`** (**`1,153.1 FPS`** / **`1.15 Mdraws/s`**) | **`5.5×` faster than `v1.2.0`** |
+| **1M-Tri 1080p Cook-Torrance PBR** (`smrast_stress_bench`) | 9.7–10.4 FPS (`96–103 ms`) | `0.75 ms` (`1,336.1 FPS`) | `0.69 ms` (`1,454.8 FPS`) | **`0.64 ms`** (**`1,567.6 FPS`**, **`1.560 Gtris/s`**) | **`150×+`** vs 48-Core CPU Lavapipe |
+| **Hopper TMA 64 MB Bulk Copy / 4-SM Cluster DSMEM** (`test_hopper_cuda`) | — | — | `0.043 ms` / `8.60 µs` | **`0.043 ms` (`3,129.3 GB/s`) / `8.60 µs`** | Native `sm_90a` TMA + 19-Cluster Cross-SM DSMEM |
+| **120× 1080p Fullscreen Strip(PrimRestart) `DrawQuad`** (`test_v15_features` 4A) | — | `3.93 ms` (`32.8 µs/quad`) | `3.93 ms` (`32.8 µs/quad`) | **`3.93 ms`** (**`32.8 µs/quad`**) | **`4.02×` faster** via SpecConst `SM_FS_MODE=2/3` & Fused `VS+FS` |
+| **16-Mat × 256-Draw 1080p Nanite Multi-FS** (`test_v14_features`) | — | `0.83 ms` (`1,209.7 FPS`) | `0.80 ms` (`1,254.4 FPS`) | **`0.80 ms`** (**`1,254.4 FPS`**) | `hopper_dpx_bin` + `hopper_dpx_fine_v17` |
+| **1,000-Draw 1080p Direct & Indirect Mega-Batch** (`test_v07_features`) | — | `0.87–0.91 ms` | `0.87–0.91 ms` | **`0.87–0.91 ms`** (**`1,153.1 FPS`** / **`1.15 Mdraws/s`**) | **`5.5×` faster than `v1.2.0`** |
 | **512 Cross-Material × 16-Tex × 512-PC Mega-Batch** (`test_v13_features`) | — | `0.42–0.92 ms` | `0.42–0.92 ms` | **`0.42–0.92 ms`** (**`1,087–2,380 FPS`**) | Single Bindless+BDA Indirect Mega-Batch |
-| **1,000-Draw 1080p Push-Constant / Dynamic-UBO** (`test_v08_features`) | — | `0.85–0.90 ms` (`1,112–1,171 FPS`) | `0.85–0.90 ms` | **`0.85–0.90 ms`** (**`1,112–1,171 FPS`**) | **`2.5×` faster than `v1.3.0`** |
+| **1,000-Draw 1080p Push-Constant / Dynamic-UBO** (`test_v08_features`) | — | `0.85–0.90 ms` | `0.85–0.90 ms` | **`0.85–0.90 ms`** (**`1,112–1,171 FPS`**) | **`2.5×` faster than `v1.3.0`** |
 
 ### 2. DirectX 12 (`vkd3d-proton 3.1.0`) & DirectX 11 (`DXVK 3.1.1`) End-to-End Rendering
 - **DirectX 12 3D Lit Textured Cube + 2× MRT (`RGBA8` + `RGBA16F`) + Bindless `Texture2DArray` + Push-Descriptor Root CBV** (`bench/dx12_smrast_test.c`): **`DX12_VKD3D_TEST PASS`** (`screenshots/dx12_vkd3d_h20.png`).

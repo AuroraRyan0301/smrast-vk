@@ -4,6 +4,12 @@ SmRast-VK is an open-source, portable **Graphics-on-Compute Vulkan ICD** that em
 
 ## Layered System Overview
 
+![SmRast-VK System Architecture](docs/figures/architecture_overview.png)
+
+![GPU-Driven Compute Rasterization Pipeline](docs/figures/compute_raster_pipeline.png)
+
+![Dual-Pipeline Dispatch and Cross-Vendor Compute Backends](docs/figures/dual_backend_and_dispatch.png)
+
 ```text
 Vulkan Applications / DXVK / VKD3D / Headless Simulators
                           │
