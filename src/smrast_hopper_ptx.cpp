@@ -2772,7 +2772,7 @@ bool sm_hopper_init(SmDevice* dev) {
     if (H.ready && (getenv("SMRAST_PROF") || getenv("SMRAST_DEBUG_CAPS") || getenv("SMRAST_HOPPER_DEBUG"))) {
         fprintf(stderr,
                 "[SmRast-Hopper] ACTIVE: sm_%u%u (%u SMs, %u KB SMEM, %u MB L2, Cluster=%d/%d, AsyncQ=%zu) | "
-                "PTX 8.2 JIT %.1f ms | TMA=%d HiZ=%d Dep=%d Fine=%d Uber(%u CTAs)=%d MegaUber=%d FusedIP=%d(1cta=%d) SubPaint=%d FineSP=%d SmallStn=%d FineStn=%d DefLight=%d Bin=%d FineV17=%d BPeel=%d\n",
+                "PTX 8.2 JIT %.1f ms | TMA=%d HiZ=%d Dep=%d Fine=%d Uber(%u CTAs)=%d MegaUber=%d FusedIP=%d(1cta=%d) SubPaint=%d Paint64=%d/%d FineSP=%d SmallStn=%d FineStn=%d DefLight=%d Bin=%d FineV17=%d BPeel=%d\n",
                 H.cc_major, H.cc_minor, H.sm_count, H.max_smem_optin / 1024u, H.l2_cache_bytes / (1024u * 1024u),
                 (int)H.has_cluster_launch, (int)ok_cluster, H.async_queues.size(), ms,
                 (int)(H.fn_tma_clear_u32 != VK_NULL_HANDLE),
@@ -2785,6 +2785,8 @@ bool sm_hopper_init(SmDevice* dev) {
                 (int)(H.fn_fused_ip != VK_NULL_HANDLE),
                 (int)(H.fn_fused_ip_1cta != VK_NULL_HANDLE),
                 (int)(H.fn_painter_sub != VK_NULL_HANDLE),
+                (int)(H.fn_painter64_bin != VK_NULL_HANDLE),
+                (int)(H.fn_painter64_fine != VK_NULL_HANDLE),
                 (int)(H.fn_dpx_fine_sp != VK_NULL_HANDLE),
                 (int)(H.fn_small_stn != VK_NULL_HANDLE),
                 (int)(H.fn_fine_stn != VK_NULL_HANDLE),

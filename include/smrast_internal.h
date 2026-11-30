@@ -328,7 +328,7 @@ struct SmPhysicalDevice {
 struct SmShaderModule {
     VkShaderModule real_mod = VK_NULL_HANDLE;
     std::vector<uint32_t> spirv;
-    bool uses_bda = false;
+    uint8_t bda_write_mode = 0; // 0=no BDA write, 1=push-constant-only BDA write, 2=general BDA write
 };
 
 struct SmDescriptorUpdateTemplate {
@@ -343,6 +343,8 @@ struct SmBuffer {
     uint64_t bda_addr = 0;
     VkBufferUsageFlags app_usage = 0;
     uint64_t res_id = 0;
+    VkDeviceMemory bound_mem = VK_NULL_HANDLE;
+    VkDeviceSize bound_off = 0;
     std::vector<VkBufferView> live_bviews; // protected by dev->mtx; O(1) cleanup on DestroyBuffer
     std::atomic<uint32_t> idx_cache_gen{0};
     std::atomic<bool> idx_cache_eligible{false};
@@ -828,7 +830,7 @@ struct SmPipeline {
 
     // v1.2 Thread-safe lazy graphics pipeline lowering & compilation (eliminates multi-minute startup stalls!)
     std::atomic<bool> gfx_compiled{true};
-    bool uses_bda = false;
+    uint8_t bda_write_mode = 0; // 0=no BDA write, 1=push-constant-only BDA write, 2=general BDA write
     std::mutex compile_mtx;
     std::unique_ptr<SmPendingGfxCompile> pending;
 };
@@ -1275,9 +1277,11 @@ struct SmDevice {
     std::unordered_map<VkDeviceMemory, VkMemoryPropertyFlags> mem_props_map;
     std::unordered_map<VkBufferView, SmBuffer*> buf_view_map;
     std::unordered_map<VkBufferView, uint8_t>   buf_view_kind; // 0=float/norm, 1=uint, 2=sint
+    struct SmMemRange { VkDeviceMemory mem; VkDeviceSize start, end; };
     std::vector<SmBuffer*> idx_cache_bufs;
+    std::vector<SmMemRange> bda_queried_ranges; // protected by dev->mtx; exact memory-alias tracking for BDA hazard
+    std::atomic<bool> idx_cache_any_bda_queried{false};
     std::atomic<uint32_t> idx_cache_epoch{1};
-    std::atomic<uint32_t> idx_cache_bumps{0};
     std::atomic<uint32_t> bda_write_epoch{1};
     std::vector<SmImage*> storage_images;
     bool has_bda = false;

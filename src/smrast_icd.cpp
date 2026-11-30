@@ -1807,19 +1807,13 @@ static inline uint32_t sm_next_idx_cache_epoch(SmDevice* dev) {
     return g;
 }
 static void emit_compute_barrier(SmCommandBuffer* scb);
-static inline void sm_bump_idx_cache_gen(SmDevice* dev, SmBuffer* sb, SmCommandBuffer* scb = nullptr) {
+static inline void sm_disable_idx_cache(SmBuffer* sb, const char* /*why*/ = nullptr, VkDeviceSize /*off*/ = 0, VkDeviceSize /*rng*/ = 0);
+static inline void sm_bump_idx_cache_gen(SmDevice* dev, SmBuffer* sb, SmCommandBuffer* /*scb*/ = nullptr) {
     if (sb && sb->idx_cache_eligible.load(std::memory_order_relaxed)) {
         sb->idx_cache_gen.store(sm_next_idx_cache_epoch(dev), std::memory_order_release);
-        if (scb && !scb->is_secondary && dev->rast.idx_cache_buf) {
-            uint32_t b = dev->idx_cache_bumps.fetch_add(1, std::memory_order_relaxed) + 1u;
-            if ((b & 63u) == 0u) {
-                if (scb->cb_comp_for_xfer) emit_compute_barrier(scb);
-                dev->fn.CmdFillBuffer(scb->real_cb, dev->rast.idx_cache_buf, 0, VK_WHOLE_SIZE, 0u);
-            }
-        }
     }
 }
-static inline void sm_disable_idx_cache(SmBuffer* sb, const char* /*why*/ = nullptr, VkDeviceSize /*off*/ = 0, VkDeviceSize /*rng*/ = 0) {
+static inline void sm_disable_idx_cache(SmBuffer* sb, const char* /*why*/, VkDeviceSize /*off*/, VkDeviceSize /*rng*/) {
     if (sb && sb->idx_cache_eligible.exchange(false, std::memory_order_acq_rel)) {
         sb->idx_cache_gen.store(0u, std::memory_order_release);
     }
@@ -1932,6 +1926,12 @@ static VKAPI_ATTR void VKAPI_CALL sm_FreeMemory(VkDevice d, VkDeviceMemory m, co
     if (m != VK_NULL_HANDLE) {
         std::lock_guard<std::mutex> lk(dev->mtx);
         dev->mem_props_map.erase(m);
+        if (!dev->bda_queried_ranges.empty()) {
+            dev->bda_queried_ranges.erase(
+                std::remove_if(dev->bda_queried_ranges.begin(), dev->bda_queried_ranges.end(),
+                               [m](const SmDevice::SmMemRange& r) { return r.mem == m; }),
+                dev->bda_queried_ranges.end());
+        }
     }
     dev->fn.FreeMemory(dev->real_dev, m, c);
 }
@@ -2046,24 +2046,36 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_BindBufferMemory(VkDevice d, VkBuffer b
             VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, sb->real_buf};
             sb->bda_addr = dev->fn.GetBufferDeviceAddress(dev->real_dev, &ai);
         }
+        sb->bound_mem = m;
+        sb->bound_off = o;
         sb->idx_cache_eligible.store(false, std::memory_order_relaxed);
         sb->idx_cache_gen.store(0u, std::memory_order_relaxed);
         // Any non-HOST_VISIBLE DEVICE_LOCAL buffer with INDEX_BUFFER_BIT starts eligible; runtime hooks
-        // immediately disable caching on app BDA queries, SSBO/storage-texel/XFB bindings, and bump gen
-        // on every transfer write (Copy/Fill/Update/CopyImageToBuffer/CopyQueryPoolResults).
+        // immediately disable caching on SSBO/storage-texel/XFB bindings and track exact memory-range BDA aliasing
+        // so non-BDA static index buffers stay 100% L2-hot in the lock-free Seqlock index-scan cache!
         if ((sb->app_usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT) != 0 && m != VK_NULL_HANDLE) {
             VkMemoryPropertyFlags pf = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+            bool aliased_bda = sb->app_bda_queried.load(std::memory_order_acquire);
             {
                 std::lock_guard<std::mutex> lk(dev->mtx);
                 auto it = dev->mem_props_map.find(m);
                 if (it != dev->mem_props_map.end()) pf = it->second;
+                if ((pf & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0) {
+                    const VkDeviceSize s0 = o, e0 = o + sb->size;
+                    for (const auto& rr : dev->bda_queried_ranges) {
+                        if (rr.mem == m && rr.start < e0 && s0 < rr.end) { aliased_bda = true; break; }
+                    }
+                    if (std::find(dev->idx_cache_bufs.begin(), dev->idx_cache_bufs.end(), sb) == dev->idx_cache_bufs.end())
+                        dev->idx_cache_bufs.push_back(sb);
+                }
             }
             if ((pf & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0) {
+                if (aliased_bda) {
+                    sb->app_bda_queried.store(true, std::memory_order_release);
+                    dev->idx_cache_any_bda_queried.store(true, std::memory_order_release);
+                }
                 sb->idx_cache_gen.store(sm_next_idx_cache_epoch(dev), std::memory_order_release);
                 sb->idx_cache_eligible.store(true, std::memory_order_release);
-                std::lock_guard<std::mutex> lk(dev->mtx);
-                if (std::find(dev->idx_cache_bufs.begin(), dev->idx_cache_bufs.end(), sb) == dev->idx_cache_bufs.end())
-                    dev->idx_cache_bufs.push_back(sb);
             }
         }
     }
@@ -2681,8 +2693,8 @@ static VKAPI_ATTR void VKAPI_CALL sm_DestroySampler(VkDevice d, VkSampler s, con
 // Exact SPIR-V static type analysis: returns true ONLY if the module both declares
 // OpCapability PhysicalStorageBufferAddresses (5347) AND executes a memory write
 // (OpStore / OpCopyMemory* / mutating OpAtomic*) through a PhysicalStorageBuffer (5349) pointer!
-static inline bool sm_spirv_has_bda_cap(const uint32_t* w, size_t byte_sz) {
-    if (!w || byte_sz < 20u || w[0] != 0x07230203u) return false;
+static inline uint8_t sm_spirv_bda_write_mode(const uint32_t* w, size_t byte_sz) {
+    if (!w || byte_sz < 20u || w[0] != 0x07230203u) return 0u;
     size_t nw = byte_sz / 4u;
     uint32_t bound = w[3];
     bool has_cap = false;
@@ -2701,63 +2713,168 @@ static inline bool sm_spirv_has_bda_cap(const uint32_t* w, size_t byte_sz) {
         }
         pos += wc;
     }
-    if (!has_cap) return false;
-    if (bound == 0u || bound > 4194304u) return true; // conservative fallback on huge/malformed bound
-    std::vector<uint8_t> psb(bound, 0u); // bit0=psb_ptr_type, bit1=psb_ptr_val
+    if (!has_cap) return 0u;
+    if (bound == 0u || bound > 4194304u) return 2u; // conservative fallback on huge/malformed bound
+    constexpr uint8_t F_PSB_TYPE  = 1u << 0;
+    constexpr uint8_t F_PSB_VAL   = 1u << 1;
+    constexpr uint8_t F_PUSH_PTR  = 1u << 2;
+    constexpr uint8_t F_LOCAL_VAR = 1u << 3;
+    constexpr uint8_t F_HAS_PUSH  = 1u << 4;
+    constexpr uint8_t F_EXT_MEM   = 1u << 5;
+    std::vector<uint8_t> fl(bound, 0u);
+    std::vector<uint32_t> local_root(bound, 0u);
     bool any_psb_type = false;
     for (size_t pos = 5u; pos < nw; ) {
-        uint32_t hdr = w[pos];
-        uint32_t wc = hdr >> 16u;
-        uint32_t op = hdr & 0xFFFFu;
+        uint32_t hdr = w[pos], wc = hdr >> 16u, op = hdr & 0xFFFFu;
         if (wc == 0u || pos + wc > nw) break;
-        if (op == 32u /* OpTypePointer */ && wc >= 3u) {
+        if ((op == 32u /* OpTypePointer */ || op == 39u /* OpTypeForwardPointer */) && wc >= 3u) {
             uint32_t tid = w[pos + 1u];
-            if (w[pos + 2u] == 5349u && tid < bound) { psb[tid] |= 1u; any_psb_type = true; }
-        } else if (op == 39u /* OpTypeForwardPointer */ && wc >= 3u) {
-            uint32_t tid = w[pos + 1u];
-            if (w[pos + 2u] == 5349u && tid < bound) { psb[tid] |= 1u; any_psb_type = true; }
-        } else if (any_psb_type) {
-            switch (op) {
-                case 1u:   /* OpUndef */
-                case 46u:  /* OpConstantNull */
-                case 55u:  /* OpFunctionParameter */
-                case 57u:  /* OpFunctionCall */
-                case 59u:  /* OpVariable */
-                case 61u:  /* OpLoad */
-                case 65u:  /* OpAccessChain */
-                case 66u:  /* OpInBoundsAccessChain */
-                case 67u:  /* OpPtrAccessChain */
-                case 70u:  /* OpInBoundsPtrAccessChain */
-                case 81u:  /* OpCompositeExtract */
-                case 83u:  /* OpCopyObject */
-                case 120u: /* OpConvertUToPtr */
-                case 124u: /* OpBitcast */
-                case 169u: /* OpSelect */
-                case 245u: /* OpPhi */
-                    if (wc >= 3u) {
-                        uint32_t rt = w[pos + 1u], rid = w[pos + 2u];
-                        if (rt < bound && rid < bound && (psb[rt] & 1u)) psb[rid] |= 2u;
-                    }
-                    break;
-                case 62u:  /* OpStore */
-                case 63u:  /* OpCopyMemory */
-                case 64u:  /* OpCopyMemorySized */
-                case 228u: /* OpAtomicStore */
-                case 319u: /* OpAtomicFlagClear */
-                    if (wc >= 2u && w[pos + 1u] < bound && (psb[w[pos + 1u]] & 2u)) return true;
-                    break;
-                case 229u: case 230u: case 231u: case 232u: case 233u: case 234u: case 235u:
-                case 236u: case 237u: case 238u: case 239u: case 240u: case 241u: case 242u:
-                case 318u: /* OpAtomicFlagTestAndSet */
-                case 5614u: case 5615u: case 6035u: /* OpAtomicFMin/FMax/FAddEXT */
-                    if (wc >= 4u && w[pos + 3u] < bound && (psb[w[pos + 3u]] & 2u)) return true;
-                    break;
-                default: break;
+            if (w[pos + 2u] == 5349u && tid < bound) { fl[tid] |= F_PSB_TYPE; any_psb_type = true; }
+        } else if (op == 59u /* OpVariable */ && wc >= 4u) {
+            uint32_t rt = w[pos + 1u], rid = w[pos + 2u], sc = w[pos + 3u];
+            if (rid < bound) {
+                if (rt < bound && (fl[rt] & F_PSB_TYPE)) fl[rid] |= F_PSB_VAL;
+                if (sc == 9u /* PushConstant */) fl[rid] |= (F_PUSH_PTR | F_HAS_PUSH);
+                else if (sc == 6u /* Private */ || sc == 7u /* Function */) { fl[rid] |= F_LOCAL_VAR; local_root[rid] = rid; }
+                else if (sc == 0u || sc == 2u || sc == 4u || sc == 5u || sc == 11u || sc == 12u || sc == 5349u) fl[rid] |= F_EXT_MEM;
             }
         }
         pos += wc;
     }
-    return false;
+    if (!any_psb_type) return 0u;
+    for (int iter = 0; iter < 6; ++iter) {
+        bool changed = false;
+        auto upd = [&](uint32_t id, uint8_t bits) {
+            if (id < bound && (fl[id] & bits) != bits) { fl[id] |= bits; changed = true; }
+        };
+        for (size_t pos = 5u; pos < nw; ) {
+            uint32_t hdr = w[pos], wc = hdr >> 16u, op = hdr & 0xFFFFu;
+            if (wc == 0u || pos + wc > nw) break;
+            switch (op) {
+                case 61u: /* OpLoad */
+                    if (wc >= 4u) {
+                        uint32_t rt = w[pos + 1u], rid = w[pos + 2u], ptr = w[pos + 3u];
+                        if (rid < bound && ptr < bound) {
+                            uint8_t nf = (rt < bound && (fl[rt] & F_PSB_TYPE)) ? F_PSB_VAL : 0u;
+                            uint8_t pf = fl[ptr];
+                            if (pf & F_PUSH_PTR) nf |= F_HAS_PUSH;
+                            if (pf & F_LOCAL_VAR) {
+                                nf |= (pf & (F_HAS_PUSH | F_EXT_MEM));
+                                uint32_t lr = local_root[ptr];
+                                if (lr < bound) nf |= (fl[lr] & (F_HAS_PUSH | F_EXT_MEM));
+                            }
+                            if (pf & (F_EXT_MEM | F_PSB_VAL)) nf |= F_EXT_MEM;
+                            upd(rid, nf);
+                        }
+                    }
+                    break;
+                case 62u: /* OpStore */
+                    if (wc >= 3u) {
+                        uint32_t dst = w[pos + 1u], src = w[pos + 2u];
+                        if (dst < bound && src < bound && (fl[dst] & F_LOCAL_VAR)) {
+                            uint8_t sf = fl[src] & (F_HAS_PUSH | F_EXT_MEM);
+                            upd(dst, sf);
+                            if (local_root[dst] < bound) upd(local_root[dst], sf);
+                        }
+                    }
+                    break;
+                case 65u: case 66u: case 67u: case 70u: /* Op*AccessChain */
+                    if (wc >= 4u) {
+                        uint32_t rt = w[pos + 1u], rid = w[pos + 2u], base = w[pos + 3u];
+                        if (rid < bound && base < bound) {
+                            uint8_t nf = (rt < bound && (fl[rt] & F_PSB_TYPE)) ? F_PSB_VAL : 0u;
+                            nf |= (fl[base] & (F_PUSH_PTR | F_LOCAL_VAR | F_HAS_PUSH | F_EXT_MEM));
+                            if (local_root[base] && local_root[rid] != local_root[base]) { local_root[rid] = local_root[base]; changed = true; }
+                            for (size_t k = 4u; k < wc; ++k) if (w[pos + k] < bound && (fl[w[pos + k]] & F_EXT_MEM)) nf |= F_EXT_MEM;
+                            upd(rid, nf);
+                        }
+                    }
+                    break;
+                case 81u: case 83u: case 113u: case 114u: case 117u: case 120u: case 124u:
+                    if (wc >= 4u) {
+                        uint32_t rt = w[pos + 1u], rid = w[pos + 2u], src = w[pos + 3u];
+                        if (rid < bound && src < bound) {
+                            uint8_t nf = (rt < bound && (fl[rt] & F_PSB_TYPE)) ? F_PSB_VAL : 0u;
+                            nf |= (fl[src] & (F_HAS_PUSH | F_EXT_MEM));
+                            upd(rid, nf);
+                        }
+                    }
+                    break;
+                case 79u: /* OpVectorShuffle */
+                    if (wc >= 5u) {
+                        uint32_t rt = w[pos + 1u], rid = w[pos + 2u], s0 = w[pos + 3u], s1 = w[pos + 4u];
+                        if (rid < bound) {
+                            uint8_t nf = (rt < bound && (fl[rt] & F_PSB_TYPE)) ? F_PSB_VAL : 0u;
+                            if (s0 < bound) nf |= (fl[s0] & (F_HAS_PUSH | F_EXT_MEM));
+                            if (s1 < bound) nf |= (fl[s1] & (F_HAS_PUSH | F_EXT_MEM));
+                            upd(rid, nf);
+                        }
+                    }
+                    break;
+                case 80u: case 82u: case 128u: case 130u: case 132u: case 169u:
+                case 194u: case 195u: case 196u: case 197u: case 198u: case 199u:
+                    if (wc >= 4u) {
+                        uint32_t rt = w[pos + 1u], rid = w[pos + 2u];
+                        if (rid < bound) {
+                            uint8_t nf = (rt < bound && (fl[rt] & F_PSB_TYPE)) ? F_PSB_VAL : 0u;
+                            for (size_t k = 3u; k < wc; ++k) if (w[pos + k] < bound) nf |= (fl[w[pos + k]] & (F_HAS_PUSH | F_EXT_MEM));
+                            upd(rid, nf);
+                        }
+                    }
+                    break;
+                case 245u: /* OpPhi */
+                    if (wc >= 5u) {
+                        uint32_t rt = w[pos + 1u], rid = w[pos + 2u];
+                        if (rid < bound) {
+                            uint8_t nf = (rt < bound && (fl[rt] & F_PSB_TYPE)) ? F_PSB_VAL : 0u;
+                            for (size_t k = 3u; k + 1u < wc; k += 2u) if (w[pos + k] < bound) nf |= (fl[w[pos + k]] & (F_HAS_PUSH | F_EXT_MEM));
+                            upd(rid, nf);
+                        }
+                    }
+                    break;
+                case 1u: case 46u: case 55u: case 57u:
+                    if (wc >= 3u) {
+                        uint32_t rt = w[pos + 1u], rid = w[pos + 2u];
+                        if (rid < bound) {
+                            uint8_t nf = F_EXT_MEM | ((rt < bound && (fl[rt] & F_PSB_TYPE)) ? F_PSB_VAL : 0u);
+                            upd(rid, nf);
+                        }
+                    }
+                    break;
+                default:
+                    if (wc >= 3u && op != 32u && op != 39u && op != 59u && op != 71u && op != 72u) {
+                        uint32_t rt = w[pos + 1u], rid = w[pos + 2u];
+                        if (rt < bound && rid < bound && (fl[rt] & F_PSB_TYPE)) upd(rid, F_PSB_VAL | F_EXT_MEM);
+                    }
+                    break;
+            }
+            pos += wc;
+        }
+        if (!changed) break;
+    }
+    bool any_write = false, any_non_push = false;
+    for (size_t pos = 5u; pos < nw; ) {
+        uint32_t hdr = w[pos], wc = hdr >> 16u, op = hdr & 0xFFFFu;
+        if (wc == 0u || pos + wc > nw) break;
+        uint32_t tgt = bound;
+        switch (op) {
+            case 62u: case 63u: case 64u: case 228u: case 319u:
+                if (wc >= 2u) tgt = w[pos + 1u];
+                break;
+            case 229u: case 230u: case 231u: case 232u: case 233u: case 234u: case 235u:
+            case 236u: case 237u: case 238u: case 239u: case 240u: case 241u: case 242u:
+            case 318u: case 5614u: case 5615u: case 6035u:
+                if (wc >= 4u) tgt = w[pos + 3u];
+                break;
+            default: break;
+        }
+        if (tgt < bound && (fl[tgt] & F_PSB_VAL)) {
+            any_write = true;
+            if ((fl[tgt] & F_EXT_MEM) != 0u || (fl[tgt] & F_HAS_PUSH) == 0u) any_non_push = true;
+        }
+        pos += wc;
+    }
+    return !any_write ? 0u : (any_non_push ? 2u : 1u);
 }
 static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateShaderModule(VkDevice d, const VkShaderModuleCreateInfo* ci, const VkAllocationCallbacks*, VkShaderModule* out) {
     auto* dev = reinterpret_cast<SmDevice*>(d);
@@ -2766,7 +2883,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateShaderModule(VkDevice d, const Vk
     auto* sm = new SmShaderModule();
     sm->real_mod = rm;
     sm->spirv.assign(ci->pCode, ci->pCode + ci->codeSize / 4);
-    sm->uses_bda = sm_spirv_has_bda_cap(ci->pCode, ci->codeSize);
+    sm->bda_write_mode = sm_spirv_bda_write_mode(ci->pCode, ci->codeSize);
     *out = to_h<VkShaderModule>(sm);
     return VK_SUCCESS;
 }
@@ -3504,10 +3621,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateComputePipelines(
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo req_sg{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
         bool has_req_sg = false;
         bool spv_sanitized = false;
-        bool comp_uses_bda = false;
+        uint8_t comp_bda_mode = 0u;
         if (cis[i].stage.module != VK_NULL_HANDLE) {
             auto* smm = from_h<SmShaderModule>(cis[i].stage.module);
-            comp_uses_bda = smm->uses_bda;
+            comp_bda_mode = smm->bda_write_mode;
             if (!smm->spirv.empty()) {
                 std::vector<uint32_t> patched = smm->spirv;
                 bool p_mod = sm_promote_ubo_array_to_ssbo(patched);
@@ -3532,7 +3649,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateComputePipelines(
             for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(cis[i].stage.pNext); n; n = n->pNext) {
                 if (n->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) {
                     const auto* sci = reinterpret_cast<const VkShaderModuleCreateInfo*>(n);
-                    if (sm_spirv_has_bda_cap(sci->pCode, sci->codeSize)) comp_uses_bda = true;
+                    comp_bda_mode = std::max(comp_bda_mode, sm_spirv_bda_write_mode(sci->pCode, sci->codeSize));
                     if (sci->pCode && sci->codeSize >= 20 && (sci->codeSize % 4) == 0) {
                         std::vector<uint32_t> patched(sci->pCode, sci->pCode + (sci->codeSize / 4));
                         bool p_mod = sm_promote_ubo_array_to_ssbo(patched);
@@ -3567,7 +3684,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateComputePipelines(
         if (r != VK_SUCCESS) return r;
         auto* sp = new SmPipeline();
         sp->is_compute = true;
-        sp->uses_bda = comp_uses_bda;
+        sp->bda_write_mode = comp_bda_mode;
         sp->seq_id = g_sm_comp_pipe_seq.fetch_add(1, std::memory_order_relaxed);
         sp->real_compute_pipe = rp;
         sp->layout = from_h<SmPipelineLayout>(cis[i].layout);
@@ -4278,13 +4395,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateGraphicsPipelines(
         SmShaderModule *vs_mod = nullptr, *tcs_mod = nullptr, *tes_mod = nullptr, *gs_mod = nullptr, *fs_mod = nullptr;
         std::vector<uint32_t> vs_inline_spv, tcs_inline_spv, tes_inline_spv, gs_inline_spv, fs_inline_spv;
         const VkSpecializationInfo *vs_spec = nullptr, *tcs_spec = nullptr, *tes_spec = nullptr, *gs_spec = nullptr, *fs_spec = nullptr;
-        bool gfx_uses_bda = false;
+        uint8_t gfx_bda_mode = 0u;
         for (uint32_t s = 0; s < gci.stageCount; ++s) {
             auto extract_inline = [&](const void* pNext, std::vector<uint32_t>& dst) {
                 for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(pNext); n; n = n->pNext) {
                     if (n->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) {
                         const auto* smci = reinterpret_cast<const VkShaderModuleCreateInfo*>(n);
-                        if (sm_spirv_has_bda_cap(smci->pCode, smci->codeSize)) gfx_uses_bda = true;
+                        gfx_bda_mode = std::max(gfx_bda_mode, sm_spirv_bda_write_mode(smci->pCode, smci->codeSize));
                         if (smci->pCode && smci->codeSize >= 4)
                             dst.assign(smci->pCode, smci->pCode + smci->codeSize / 4);
                         return;
@@ -4313,10 +4430,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateGraphicsPipelines(
                 fs_spec = gci.pStages[s].pSpecializationInfo;
             }
         }
-        sp->uses_bda = gfx_uses_bda ||
-                       (vs_mod && vs_mod->uses_bda) || (tcs_mod && tcs_mod->uses_bda) ||
-                       (tes_mod && tes_mod->uses_bda) || (gs_mod && gs_mod->uses_bda) ||
-                       (fs_mod && fs_mod->uses_bda);
+        sp->bda_write_mode = std::max({gfx_bda_mode,
+                                       vs_mod  ? vs_mod->bda_write_mode  : (uint8_t)0u,
+                                       tcs_mod ? tcs_mod->bda_write_mode : (uint8_t)0u,
+                                       tes_mod ? tes_mod->bda_write_mode : (uint8_t)0u,
+                                       gs_mod  ? gs_mod->bda_write_mode  : (uint8_t)0u,
+                                       fs_mod  ? fs_mod->bda_write_mode  : (uint8_t)0u});
         const std::vector<uint32_t>* vs_spv_ptr  = vs_mod  ? &vs_mod->spirv  : (!vs_inline_spv.empty()  ? &vs_inline_spv  : nullptr);
         const std::vector<uint32_t>* tcs_spv_ptr = tcs_mod ? &tcs_mod->spirv : (!tcs_inline_spv.empty() ? &tcs_inline_spv : nullptr);
         const std::vector<uint32_t>* tes_spv_ptr = tes_mod ? &tes_mod->spirv : (!tes_inline_spv.empty() ? &tes_inline_spv : nullptr);
@@ -4902,11 +5021,28 @@ static VKAPI_ATTR void VKAPI_CALL sm_DestroyBufferView(VkDevice d, VkBufferView 
 }
 static VKAPI_ATTR VkDeviceAddress VKAPI_CALL sm_GetBufferDeviceAddress(VkDevice d, const VkBufferDeviceAddressInfo* info) {
     auto* dev = reinterpret_cast<SmDevice*>(d);
-    auto fn = (PFN_vkGetBufferDeviceAddress)dev->pd->inst->fn.GetDeviceProcAddr(dev->real_dev, "vkGetBufferDeviceAddress");
     auto* sb = from_h<SmBuffer>(info->buffer);
     sb->app_bda_queried.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(dev->mtx);
+        bool affects_ib = ((sb->app_usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT) != 0);
+        if (sb->bound_mem != VK_NULL_HANDLE && sb->size > 0) {
+            const VkDeviceSize s0 = sb->bound_off, e0 = sb->bound_off + sb->size;
+            dev->bda_queried_ranges.push_back({sb->bound_mem, s0, e0});
+            for (SmBuffer* ib : dev->idx_cache_bufs) {
+                if (!ib) continue;
+                if (ib == sb || (ib->bound_mem == sb->bound_mem && ib->bound_off < e0 && s0 < ib->bound_off + ib->size)) {
+                    ib->app_bda_queried.store(true, std::memory_order_release);
+                    affects_ib = true;
+                }
+            }
+        }
+        if (affects_ib) dev->idx_cache_any_bda_queried.store(true, std::memory_order_release);
+    }
     VkBufferDeviceAddressInfo m = *info;
     m.buffer = sb->real_buf;
+    if (dev->fn.GetBufferDeviceAddress) return dev->fn.GetBufferDeviceAddress(dev->real_dev, &m);
+    auto fn = (PFN_vkGetBufferDeviceAddress)dev->pd->inst->fn.GetDeviceProcAddr(dev->real_dev, "vkGetBufferDeviceAddress");
     return fn ? fn(dev->real_dev, &m) : 0;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDescriptorUpdateTemplate(VkDevice, const VkDescriptorUpdateTemplateCreateInfo* ci, const VkAllocationCallbacks*, VkDescriptorUpdateTemplate* out) {
@@ -9566,13 +9702,10 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
     VkBuffer cnt_real_buf = count_buf ? count_buf->real_buf : VK_NULL_HANDLE;
     uint32_t eff_count_w_off = count_buf ? (uint32_t)(count_offset >> 2) : 0xFFFFFFFFu;
     if (!pipe) return;
-    if (pipe->uses_bda) {
+    if (pipe->bda_write_mode != 0u) {
         sm_flush_draw_batch(scb);
-        dev->bda_write_epoch.fetch_add(1, std::memory_order_release);
-        if (dev->rast.idx_cache_buf) {
-            emit_compute_barrier(scb);
-            dev->fn.CmdFillBuffer(scb->real_cb, dev->rast.idx_cache_buf, 0, VK_WHOLE_SIZE, 0u);
-            sm_cb_mark_xfer(scb);
+        if (dev->idx_cache_any_bda_queried.load(std::memory_order_acquire)) {
+            dev->bda_write_epoch.fetch_add(1, std::memory_order_release);
         }
     }
     sm_ensure_gfx_pipe_compiled(dev, pipe);
@@ -10312,6 +10445,30 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
             scb->pass_wrote_col[r] = true;
         }
     }
+    // v2.0 Zero-Atomic 64-bit 8x8 Bitmask Painter64 Fast-Path (W<=64, H<=64, painter's order, e.g. ACU 64x64 920-box cascades!)
+    static const bool kNoPainter64 = (getenv("SMRAST_HOPPER_NO_PAINTER64") != nullptr);
+    const bool s_painter_only_pre = (!eff_dtest || dep_img == nullptr || use_late_z || eff_dop == VK_COMPARE_OP_ALWAYS);
+    const uint64_t p64_need_bytes = (uint64_t)(((total_tris + 31u) >> 5) * 32u +
+                                               ((((total_tris + 31u) >> 5) + 31u) & ~31u) + 8192u) * 8ULL;
+    const bool use_painter64 = (!kNoPainter64 && !ref_mode_forced && !can_batch &&
+                                !(is_light_mark || is_light_shade_cand) &&
+                                dev->hopper.ready && dev->hopper.fn_painter64_bin != VK_NULL_HANDLE &&
+                                dev->hopper.fn_painter64_fine != VK_NULL_HANDLE &&
+                                W > 0u && H > 0u && W <= 64u && H <= 64u && tx > 0u && ty > 0u && tx <= 4u && ty <= 4u &&
+                                s_painter_only_pre && !eff_stest && !blend_peel && !stipple_peel &&
+                                !stencil_only_fine && !early_stn && !occ_active && !scb->cond_render_active &&
+                                !is_indirect && !use_emit && !use_prim_bin && !use_gs && !use_tess && !do_xfb &&
+                                !eff_rast_discard && !fused_quad && !small_tri_coop && !poly_non_fill &&
+                                !pipe->vs_writes_clip_dist && !pipe->vs_writes_cull_dist && !pipe->vs_writes_point_size &&
+                                (!eff_db_en || (dep_img != nullptr && dep_img->attach_bda != 0ULL)) &&
+                                topo_code <= 2u && !(topo_code == 2u && eff_prim_restart) &&
+                                total_tris >= 64u && total_tris <= 65536u &&
+                                dev->rast.clip_vert_bda != 0ULL && dev->rast.tri_setup_bda != 0ULL &&
+                                dev->rast.tile_count_bda != 0ULL && dev->rast.tile_bins_bda != 0ULL &&
+                                dev->rast.vis_bda != 0ULL && dev->rast.ind_disp_bda != 0ULL &&
+                                p64_need_bytes <= (uint64_t)cap_tiles * (uint64_t)SM_MAX_TRIS_PER_TILE * 4ULL);
+    if (use_painter64) direct_2d = true;
+
     auto write_fs_ubo_to_slot = [&](uint32_t dst_slot, uint32_t p_in, uint32_t p_out, uint32_t p_hdr, bool keep_vis = false, uint32_t ws_cur_packed = 0u, uint32_t sp_peel_bits = 0u, SmFsParamsUBO* out_cpu = nullptr) {
         SmFsParamsUBO fu;
         fu.width = W;
@@ -11121,7 +11278,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
                               ? (uint32_t)std::min<uint64_t>((scb->idx_buf->size - scb->idx_offset) / idx_esz, 0xFFFFFFFFULL) : 0u;
         uint32_t ic_gen = 0u;
         if (indexed && scb->one_time_submit && scb->idx_buf &&
-            scb->idx_buf->idx_cache_eligible.load(std::memory_order_acquire) && !pipe->uses_bda) {
+            scb->idx_buf->idx_cache_eligible.load(std::memory_order_acquire) && pipe->bda_write_mode == 0u) {
             ic_gen = scb->idx_buf->idx_cache_gen.load(std::memory_order_acquire);
             if (ic_gen != 0u && scb->idx_buf->app_bda_queried.load(std::memory_order_acquire)) {
                 uint32_t be = dev->bda_write_epoch.load(std::memory_order_acquire);
@@ -11492,8 +11649,9 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
     // Collapses Bin -> Barrier -> Fine (-> Barrier -> DepthOnly -> Barrier -> HiZ) into ONE inline PTX launch!
     bool hopper_uber_done = false;
     bool hopper_uber_dep_hiz_done = false;
+    bool painter64_bin_ok = false;
     static const bool kEnableHopperUber = (getenv("SMRAST_HOPPER_UBER") != nullptr && strcmp(getenv("SMRAST_HOPPER_UBER"), "1") == 0);
-    if (kEnableHopperUber && !fused_quad_inline && !fused_quad && !small_tri_coop && !use_prim_bin &&
+    if (kEnableHopperUber && !use_painter64 && !fused_quad_inline && !fused_quad && !small_tri_coop && !use_prim_bin &&
         !is_indirect && !use_emit && !use_single_idx_reuse && !blend_peel && !stipple_peel && !use_gs_vbuf &&
         !direct_depth_only && !stencil_only_fine && !early_stn &&
         !occ_active && (rflags2 & (131072u | 262144u)) == 0u && total_tris > 0u) {
@@ -11558,8 +11716,19 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
             uint32_t sb_ctas = bin_is_ind
                 ? std::min<uint32_t>(std::max(1u, dev->hopper.sm_count * 6u), 468u)
                 : std::max<uint32_t>(1u, (total_tris + 127u) / 128u);
-            bool s_hopper_bin_ok = (!use_prim_bin && !fused_quad && !small_tri_coop && !direct_depth_only && !use_gs_vbuf) &&
-                sm_hopper_try_dpx_bin(
+            bool s_hopper_bin_ok = false;
+            if (use_painter64 && !bin_is_ind && !use_prim_bin && !fused_quad && !small_tri_coop && !direct_depth_only && !use_gs_vbuf) {
+                painter64_bin_ok = sm_hopper_try_painter64_bin(
+                    scb, dev->rast.clip_vert_bda, dev->rast.tri_setup_bda, dev->rast.tile_count_bda,
+                    dev->rast.tile_bins_bda, dev->rast.ind_disp_bda,
+                    total_tris, pipe->vert_stride_vec4, W, H, rflags, single_bin_f2,
+                    vp.x, vp.y, vp.width, vp.height, vp.minDepth, vp.maxDepth,
+                    sc_x0, sc_y0, sc_x1, sc_y1, tris_per_inst, verts_per_inst,
+                    extra_v_base, extra_t_base, eff_dbias_const, eff_dbias_slope, eff_dbias_clamp, cap_tiles);
+                s_hopper_bin_ok = painter64_bin_ok;
+            }
+            if (!s_hopper_bin_ok && !use_prim_bin && !fused_quad && !small_tri_coop && !direct_depth_only && !use_gs_vbuf) {
+                s_hopper_bin_ok = sm_hopper_try_dpx_bin(
                     scb, dev->rast.clip_vert_bda, dev->rast.tri_setup_bda, dev->rast.tile_count_bda,
                     dev->rast.tile_bins_bda, dev->rast.vis_bda, sb_dep_bda, dev->rast.active_tiles_bda,
                     dev->rast.ind_disp_bda, sb_hiz_bda, dev->rast.mega_meta_bda, 0ULL,
@@ -11568,6 +11737,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
                     sc_x0, sc_y0, sc_x1, sc_y1, tris_per_inst, verts_per_inst, extra_v_base, extra_t_base,
                     eff_dbias_const, eff_dbias_slope, eff_dbias_clamp, eff_min_db, eff_max_db,
                     0u, 0u, cap_tiles, sb_ctas);
+            }
             if (!s_hopper_bin_ok) {
                 dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE,
                                         use_prim_bin ? dev->rast.prim_bin_pipe : (use_single_idx_reuse ? dev->rast.bin_bda_pipe : dev->rast.bin_pipe));
@@ -11742,7 +11912,13 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
             bool s_painter_only = (((rflags & 8u) == 0u) || use_late_z || (((rflags >> 4u) & 7u) == 7u));
             bool s_hopper_fine_ok = false;
             uint64_t s_stn_bda = dep_img ? dep_img->stencil_bda : 0ULL;
-            if (s_stn_fl == 0u && s_painter_only && tx * ty <= 64u) {
+            if (painter64_bin_ok) {
+                s_hopper_fine_ok = sm_hopper_try_painter64_fine(
+                    scb, dev->rast.tri_setup_bda, dev->rast.tile_count_bda, dev->rast.tile_bins_bda,
+                    dev->rast.vis_bda, s_dep_bda, total_tris, W, H, tx, ty, fpc.flags,
+                    eff_min_db, eff_max_db, cap_tiles);
+            }
+            if (!s_hopper_fine_ok && s_stn_fl == 0u && s_painter_only && tx * ty <= 64u) {
                 s_hopper_fine_ok = sm_hopper_try_painter_subtile_fine(
                     scb, dev->rast.tri_setup_bda, dev->rast.tile_count_bda, dev->rast.tile_bins_bda,
                     dev->rast.vis_bda, s_dep_bda, W, H, tx, ty, SM_MAX_TRIS_PER_TILE,
@@ -12432,36 +12608,35 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdDispatch(VkCommandBuffer cb, uint32_t x,
         }
     }
     sm_cb_mark_comp(scb);
-    if (scb->cur_comp_pipe && scb->cur_comp_pipe->uses_bda) {
+    if (scb->cur_comp_pipe && scb->cur_comp_pipe->bda_write_mode != 0u &&
+        scb->dev->idx_cache_any_bda_queried.load(std::memory_order_acquire)) {
+        const uint8_t bmode = scb->cur_comp_pipe->bda_write_mode;
         bool any_push_d = false;
         for (uint32_t s = 0; s < 16u; ++s) if (scb->comp_push_descs[s].active) { any_push_d = true; break; }
-        bool push_only_no_overlap = false;
-        if (scb->comp_set_mask == 0u && !any_push_d) {
-            bool hit_ib = false;
-            if (scb->comp_push_size >= 8u) {
+        bool handled_exact = false;
+        if ((bmode == 1u || (scb->comp_set_mask == 0u && !any_push_d)) && scb->comp_push_size >= 8u) {
+            // Static SPIR-V proof (mode==1) or zero bound descriptor sets: BDA target can ONLY come from push constants!
+            // Bump ONLY the specific index buffer(s) whose BDA range matches, leaving all untouched static slabs L2-hot!
+            std::vector<SmBuffer*> hit_bufs;
+            {
                 std::lock_guard<std::mutex> lk(scb->dev->mtx);
-                for (uint32_t off = 0u; !hit_ib && off + 8u <= scb->comp_push_size; off += 4u) {
+                for (uint32_t off = 0u; off + 8u <= scb->comp_push_size; off += 4u) {
                     uint64_t va = 0;
                     memcpy(&va, scb->comp_push_data + off, 8u);
                     if (va < 0x10000ULL) continue;
                     for (SmBuffer* ib : scb->dev->idx_cache_bufs) {
                         if (ib && ib->idx_cache_eligible.load(std::memory_order_relaxed) &&
                             ib->bda_addr != 0ULL && va >= ib->bda_addr && va < ib->bda_addr + ib->size) {
-                            hit_ib = true;
-                            break;
+                            if (std::find(hit_bufs.begin(), hit_bufs.end(), ib) == hit_bufs.end()) hit_bufs.push_back(ib);
                         }
                     }
                 }
             }
-            push_only_no_overlap = !hit_ib;
+            for (SmBuffer* ib : hit_bufs) sm_bump_idx_cache_gen(scb->dev, ib, scb);
+            handled_exact = true;
         }
-        if (!push_only_no_overlap) {
+        if (!handled_exact) {
             scb->dev->bda_write_epoch.fetch_add(1, std::memory_order_release);
-            if (scb->dev->rast.idx_cache_buf) {
-                emit_compute_barrier(scb);
-                scb->dev->fn.CmdFillBuffer(scb->real_cb, scb->dev->rast.idx_cache_buf, 0, VK_WHOLE_SIZE, 0u);
-                sm_cb_mark_xfer(scb);
-            }
         }
     }
     sm_invalidate_storage_image_attaches(scb->dev);
@@ -12485,13 +12660,9 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdDispatchIndirect(VkCommandBuffer cb, VkB
         scb->dev->fn.CmdDispatchIndirect(scb->real_cb, from_h<SmBuffer>(b)->real_buf, o);
     }
     sm_cb_mark_comp(scb);
-    if (scb->cur_comp_pipe && scb->cur_comp_pipe->uses_bda) {
+    if (scb->cur_comp_pipe && scb->cur_comp_pipe->bda_write_mode != 0u &&
+        scb->dev->idx_cache_any_bda_queried.load(std::memory_order_acquire)) {
         scb->dev->bda_write_epoch.fetch_add(1, std::memory_order_release);
-        if (scb->dev->rast.idx_cache_buf) {
-            emit_compute_barrier(scb);
-            scb->dev->fn.CmdFillBuffer(scb->real_cb, scb->dev->rast.idx_cache_buf, 0, VK_WHOLE_SIZE, 0u);
-            sm_cb_mark_xfer(scb);
-        }
     }
     sm_invalidate_storage_image_attaches(scb->dev);
 }

@@ -33,6 +33,7 @@ struct SmHopperStats {
     std::atomic<uint64_t> dpx_fine_v17{0};
     std::atomic<uint64_t> dpx_fine_bpeel{0};
     std::atomic<uint64_t> def_light_fine{0};
+    std::atomic<uint64_t> painter64{0};
 };
 
 struct SmHopperBackend {
@@ -80,6 +81,10 @@ struct SmHopperBackend {
     VkCuFunctionNVX fn_fused_ip_1cta = VK_NULL_HANDLE;      // v1.9 Single-CTA 1-Thread-Per-Draw FusedIP + Warp-Ballot Miss Scan (0 Global Barrier!)
     VkCuModuleNVX   mod_painter_sub  = VK_NULL_HANDLE;
     VkCuFunctionNVX fn_painter_sub   = VK_NULL_HANDLE;      // v1.7 4-Way 8x8 Sub-Tile Reverse Painter-Only Fine (64 CTAs on 64x64!)
+    VkCuModuleNVX   mod_painter64_bin  = VK_NULL_HANDLE;
+    VkCuFunctionNVX fn_painter64_bin   = VK_NULL_HANDLE;    // v2.0 Zero-Atomic 64-bit 8x8 Bitmask Painter Bin (W<=64, H<=64)
+    VkCuModuleNVX   mod_painter64_fine = VK_NULL_HANDLE;
+    VkCuFunctionNVX fn_painter64_fine  = VK_NULL_HANDLE;    // v2.0 4-Warp Strict-Descending Early-Exit Painter64 Fine (256x128)
     VkCuModuleNVX   mod_dpx_fine_sp  = VK_NULL_HANDLE;
     VkCuFunctionNVX fn_dpx_fine_sp   = VK_NULL_HANDLE;      // v1.7 Dedicated sm_90a Single-Pass Top-K Discard Fine (BATCH=128, 8x4 s_sub, Nanite PL)
     VkCuModuleNVX   mod_small_stn    = VK_NULL_HANDLE;
@@ -398,6 +403,39 @@ bool sm_hopper_try_dpx_bin(SmCommandBuffer* scb,
                            uint32_t base0, uint32_t base1,
                            uint32_t meta_idx,
                            uint32_t grid_ctas);
+
+// v2.0 Native Hopper sm_90a Zero-Atomic 64-bit 8x8 Bitmask Painter64 Bin + Strict-Descending Fine (W<=64, H<=64)
+bool sm_hopper_try_painter64_bin(SmCommandBuffer* scb,
+                                 uint64_t clip_verts_bda,
+                                 uint64_t tris_bda,
+                                 uint64_t tile_counts_bda,
+                                 uint64_t tile_bins_bda,
+                                 uint64_t disp_cmds_bda,
+                                 uint32_t tri_count,
+                                 uint32_t vert_stride_vec4,
+                                 uint32_t W, uint32_t H_px,
+                                 uint32_t flags,
+                                 uint32_t flags2,
+                                 float vp_x, float vp_y, float vp_w, float vp_h,
+                                 float vp_min_d, float vp_max_d,
+                                 int32_t sc_x0, int32_t sc_y0, int32_t sc_x1, int32_t sc_y1,
+                                 uint32_t tpi, uint32_t vpi,
+                                 uint32_t extra_v_base, uint32_t extra_t_base,
+                                 float dbias_const, float dbias_slope, float dbias_clamp,
+                                 uint32_t meta_idx);
+
+bool sm_hopper_try_painter64_fine(SmCommandBuffer* scb,
+                                  uint64_t tris_bda,
+                                  uint64_t tile_counts_bda,
+                                  uint64_t tile_bins_bda,
+                                  uint64_t vis_bda,
+                                  uint64_t depth_bda,
+                                  uint32_t tri_count,
+                                  uint32_t W, uint32_t H_px,
+                                  uint32_t tx, uint32_t ty,
+                                  uint32_t flags,
+                                  float min_db, float max_db,
+                                  uint32_t meta_idx);
 
 // v1.7 Native Hopper sm_90a Upgraded Mode-0 & Mode-5 Fine Rasterizers (src/smrast_hopper_fine_v17.cpp)
 bool sm_hopper_init_fine_v17(SmDevice* dev);
