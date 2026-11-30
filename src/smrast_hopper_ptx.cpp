@@ -2693,10 +2693,10 @@ bool sm_hopper_init(SmDevice* dev) {
     // 1. Bind 4 KB PURE DEVICE_LOCAL GPU-resident sync buffer (BDA) for L2-cached atomics & sense-reversing Grid Barrier!
     //    CRITICAL: Must NEVER use HOST_VISIBLE|HOST_COHERENT BAR1 memory (82x slower on GPU atomics: 27 us vs 2,234 us!).
     //    Reuse the zero-initialized tail 4 KB (words 64512..65535) of R.ind_disp_buf (256 KB pure DEVICE_LOCAL HBM3).
-    if (dev->rast.ind_disp_bda != 0) {
+    if (dev->rast.slots[0].ind_disp_bda != 0) {
         H.sync_buf = VK_NULL_HANDLE;
         H.sync_mem = VK_NULL_HANDLE;
-        H.sync_bda = dev->rast.ind_disp_bda + 64512ULL * 4ULL;
+        H.sync_bda = dev->rast.slots[0].ind_disp_bda + 64512ULL * 4ULL;
     } else {
         VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, 4096,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
@@ -2751,13 +2751,14 @@ bool sm_hopper_init(SmDevice* dev) {
     bool ok_fv17 = sm_hopper_init_fine_v17(dev);
     bool ok_cluster = sm_hopper_cluster_init(dev);
     if (ok_cluster) {
-        if (dev->rast.tri_setup_mem && dev->rast.tri_setup_mem_sz && !dev->rast.tri_setup_cu_ptr) {
-            sm_hopper_cluster_export_and_import_mem(dev, dev->rast.tri_setup_mem, dev->rast.tri_setup_mem_sz,
-                                                    &dev->rast.tri_setup_cu_ptr, &dev->rast.tri_setup_cu_ext);
+        auto& S0 = dev->rast.slots[0];
+        if (S0.tri_setup_mem && S0.tri_setup_mem_sz && !S0.tri_setup_cu_ptr) {
+            sm_hopper_cluster_export_and_import_mem(dev, S0.tri_setup_mem, S0.tri_setup_mem_sz,
+                                                    &S0.tri_setup_cu_ptr, &S0.tri_setup_cu_ext);
         }
-        if (dev->rast.vis_mem && dev->rast.vis_mem_sz && !dev->rast.vis_cu_ptr) {
-            sm_hopper_cluster_export_and_import_mem(dev, dev->rast.vis_mem, dev->rast.vis_mem_sz,
-                                                    &dev->rast.vis_cu_ptr, &dev->rast.vis_cu_ext);
+        if (S0.vis_mem && S0.vis_mem_sz && !S0.vis_cu_ptr) {
+            sm_hopper_cluster_export_and_import_mem(dev, S0.vis_mem, S0.vis_mem_sz,
+                                                    &S0.vis_cu_ptr, &S0.vis_cu_ext);
         }
     }
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -2832,13 +2833,16 @@ void sm_hopper_destroy(SmDevice* dev) {
     sm_hopper_destroy_stencil(dev);
     sm_hopper_destroy_v17(dev);
     sm_hopper_destroy_mega_uber(dev);
-    if (dev->rast.tri_setup_cu_ext || dev->rast.tri_setup_cu_ptr) {
-        sm_hopper_cluster_free_imported_mem(dev, dev->rast.tri_setup_cu_ext, dev->rast.tri_setup_cu_ptr);
-        dev->rast.tri_setup_cu_ext = nullptr; dev->rast.tri_setup_cu_ptr = 0;
-    }
-    if (dev->rast.vis_cu_ext || dev->rast.vis_cu_ptr) {
-        sm_hopper_cluster_free_imported_mem(dev, dev->rast.vis_cu_ext, dev->rast.vis_cu_ptr);
-        dev->rast.vis_cu_ext = nullptr; dev->rast.vis_cu_ptr = 0;
+    {
+        auto& S0 = dev->rast.slots[0];
+        if (S0.tri_setup_cu_ext || S0.tri_setup_cu_ptr) {
+            sm_hopper_cluster_free_imported_mem(dev, S0.tri_setup_cu_ext, S0.tri_setup_cu_ptr);
+            S0.tri_setup_cu_ext = nullptr; S0.tri_setup_cu_ptr = 0;
+        }
+        if (S0.vis_cu_ext || S0.vis_cu_ptr) {
+            sm_hopper_cluster_free_imported_mem(dev, S0.vis_cu_ext, S0.vis_cu_ptr);
+            S0.vis_cu_ext = nullptr; S0.vis_cu_ptr = 0;
+        }
     }
     sm_hopper_cluster_destroy(dev);
     auto dfn = [&](VkCuFunctionNVX& f) {
@@ -2920,7 +2924,8 @@ bool sm_hopper_try_clear(SmCommandBuffer* scb,
         if (dep_img->attach_bda == 0 || (dep_img->attach_bda & 15ULL) != 0) return false;
         if (dep_img->hiz_buf && (dep_img->hiz_bda == 0 || (dep_img->hiz_bda & 15ULL) != 0)) return false;
     }
-    if ((clear_mask & 512u) && (dev->rast.vis_bda == 0 || dev->rast.tile_count_bda == 0)) return false;
+    auto& CS = dev->rast.slot(scb->cur_rast_slot);
+    if ((clear_mask & 512u) && (CS.vis_bda == 0 || CS.tile_count_bda == 0)) return false;
     if ((clear_mask & 1024u) && dep_img && dep_img->stencil_buf && dep_img->stencil_bda == 0) return false;
 
     const uint32_t clr_tx = (W + 15u) / 16u;
@@ -2951,9 +2956,9 @@ bool sm_hopper_try_clear(SmCommandBuffer* scb,
         }
     }
     if (clear_mask & 512u) {
-        launch_tma_u64(scb, dev->rast.vis_bda, total_px * 8ULL, 0xFFFFFFFFu, 0xFFFFFFFFu);
+        launch_tma_u64(scb, CS.vis_bda, total_px * 8ULL, 0xFFFFFFFFu, 0xFFFFFFFFu);
         uint64_t tc_bytes = (uint64_t)(clr_tx * clr_ty * 2u + 8u) * 4ULL;
-        launch_tma_u32(scb, dev->rast.tile_count_bda, tc_bytes, 0u);
+        launch_tma_u32(scb, CS.tile_count_bda, tc_bytes, 0u);
     }
     if ((clear_mask & 1024u) && dep_img && dep_img->stencil_buf && dep_img->stencil_bda) {
         launch_tma_u32(scb, dep_img->stencil_bda, total_px * 4ULL, clear_stencil & 0xFFu);
@@ -3115,10 +3120,12 @@ bool sm_hopper_try_uber_bin_fine_hiz(SmCommandBuffer* scb,
                                      int32_t sc_x0, int32_t sc_y0, int32_t sc_x1, int32_t sc_y1,
                                      uint32_t tris_per_inst, uint32_t verts_per_inst,
                                      float min_db, float max_db,
-                                     uint32_t meta_idx) {
+                                     uint32_t meta_idx,
+                                     uint64_t sync_bda) {
     auto* dev = scb->dev;
     auto& H = dev->hopper;
-    if (!H.ready || !H.use_uber_kernel || !H.fn_uber_bin_fine || H.sync_bda == 0) return false;
+    uint64_t eff_sync_bda = sync_bda ? sync_bda : H.sync_bda;
+    if (!H.ready || !H.use_uber_kernel || !H.fn_uber_bin_fine || eff_sync_bda == 0) return false;
     if (total_tris == 0 || clip_verts_bda == 0 || tris_bda == 0 || tile_counts_bda == 0 ||
         tile_bins_bda == 0 || vis_bda == 0 || depth_bda == 0 || active_tiles_bda == 0 || disp_cmds_bda == 0)
         return false;
@@ -3137,7 +3144,7 @@ bool sm_hopper_try_uber_bin_fine_hiz(SmCommandBuffer* scb,
     uint32_t grid_ctas = H.uber_ctas;
     const void* params[] = {
         &clip_verts_bda, &tris_bda, &tile_counts_bda, &tile_bins_bda, &vis_bda, &depth_bda,
-        &active_tiles_bda, &tile_hiz_bda, &disp_cmds_bda, &H.sync_bda,
+        &active_tiles_bda, &tile_hiz_bda, &disp_cmds_bda, &eff_sync_bda,
         &total_tris, &vert_stride_vec4, &W, &H_px, &tx, &ty, &max_tris_per_tile,
         &bin_flags, &fine_flags, &fine_flags2,
         &vp_x, &vp_y, &vp_w, &vp_h, &vp_min_d, &vp_max_d,

@@ -998,6 +998,33 @@ struct alignas(256) SmClearUBO {
     uint32_t clear_rect[4];      // v1.2: x0, y0, x1, y1 (if x1 > x0, partial-rect vkCmdClearAttachments!)
 };
 
+static constexpr uint32_t SM_MAX_RASTER_SLOTS = 4u;
+
+struct SmRasterSlot {
+    VkBuffer clip_vert_buf = VK_NULL_HANDLE;   VkDeviceMemory clip_vert_mem = VK_NULL_HANDLE;   uint64_t clip_vert_bda = 0;
+    VkBuffer tri_setup_buf = VK_NULL_HANDLE;   VkDeviceMemory tri_setup_mem = VK_NULL_HANDLE;   uint64_t tri_setup_bda = 0;
+    uint64_t tri_setup_cu_ptr = 0; void* tri_setup_cu_ext = nullptr; VkDeviceSize tri_setup_mem_sz = 0;
+    uint32_t cap_verts = 0;
+    uint32_t cap_tris  = 0;
+
+    VkBuffer tile_count_buf = VK_NULL_HANDLE;  VkDeviceMemory tile_count_mem = VK_NULL_HANDLE;  uint64_t tile_count_bda = 0;
+    VkBuffer tile_bins_buf = VK_NULL_HANDLE;   VkDeviceMemory tile_bins_mem = VK_NULL_HANDLE;   uint64_t tile_bins_bda = 0;
+    VkBuffer active_tiles_buf = VK_NULL_HANDLE; VkDeviceMemory active_tiles_mem = VK_NULL_HANDLE; uint64_t active_tiles_bda = 0;
+    VkBuffer vis_buf = VK_NULL_HANDLE;         VkDeviceMemory vis_mem = VK_NULL_HANDLE;         uint64_t vis_bda = 0;
+    uint64_t vis_cu_ptr = 0; void* vis_cu_ext = nullptr; VkDeviceSize vis_mem_sz = 0;
+    VkBuffer ind_disp_buf = VK_NULL_HANDLE;    VkDeviceMemory ind_disp_mem = VK_NULL_HANDLE;    uint64_t ind_disp_bda = 0;
+    uint64_t sync_bda = 0; // = ind_disp_bda + 64512ULL * 4ULL (per-slot isolated GPU sync area!)
+
+    VkDescriptorSet direct_reset_ds = VK_NULL_HANDLE;
+    VkDescriptorSet idx_scan_ds = VK_NULL_HANDLE;
+    bool idx_scan_inited = false;
+    bool vis_inited = false;
+
+    uint32_t cur_w = 0, cur_h = 0;
+    uint32_t tiles_x = 0, tiles_y = 0;
+    uint32_t cap_active_tiles = 0;
+};
+
 struct SmRasterEngine {
     VkDescriptorSetLayout clear_dsl = VK_NULL_HANDLE;
     VkPipelineLayout clear_pl = VK_NULL_HANDLE;
@@ -1012,8 +1039,6 @@ struct SmRasterEngine {
     VkDescriptorSetLayout idx_scan_dsl = VK_NULL_HANDLE;
     VkPipelineLayout idx_scan_pl = VK_NULL_HANDLE;
     VkPipeline idx_scan_pipe = VK_NULL_HANDLE;
-    VkDescriptorSet idx_scan_ds = VK_NULL_HANDLE;
-    bool idx_scan_inited = false;
 
     VkDescriptorSetLayout fine_dsl = VK_NULL_HANDLE;
     VkPipelineLayout fine_pl = VK_NULL_HANDLE;
@@ -1095,22 +1120,18 @@ struct SmRasterEngine {
     uint32_t bl_tex_next = 1, bl_img_next = 1, bl_img3d_next = 1, bl_cube_next = 1, bl_cubearr_next = 1, bl_samp_next = 1;
     uint32_t bl_tbuf_next[3] = {1, 1, 1};
 
-    VkBuffer clip_vert_buf = VK_NULL_HANDLE;   VkDeviceMemory clip_vert_mem = VK_NULL_HANDLE;   uint64_t clip_vert_bda = 0;
+    // v2.0 Indirect-First Self-Contained Multi-Slot Scratch Ring (enables cross-cascade / cross-pass concurrency!)
+    SmRasterSlot slots[SM_MAX_RASTER_SLOTS];
+    uint32_t num_slots = 1u;
+    std::atomic<uint32_t> slot_cursor{0};
+    inline SmRasterSlot& slot(uint32_t idx) { return slots[(idx < num_slots) ? idx : 0u]; }
+    inline const SmRasterSlot& slot(uint32_t idx) const { return slots[(idx < num_slots) ? idx : 0u]; }
+
     VkBuffer gs_vert_buf = VK_NULL_HANDLE;     VkDeviceMemory gs_vert_mem = VK_NULL_HANDLE;     uint64_t gs_vert_bda = 0;
     VkBuffer tess_patch_buf = VK_NULL_HANDLE;  VkDeviceMemory tess_patch_mem = VK_NULL_HANDLE;
-    VkBuffer tri_setup_buf = VK_NULL_HANDLE;   VkDeviceMemory tri_setup_mem = VK_NULL_HANDLE;   uint64_t tri_setup_bda = 0;
-    uint64_t tri_setup_cu_ptr = 0; void* tri_setup_cu_ext = nullptr; VkDeviceSize tri_setup_mem_sz = 0;
-    uint32_t cap_verts = 0;
-    uint32_t cap_tris  = 0;
     uint32_t cap_gs_verts = 0;
     uint32_t cap_tess_patch_vec4 = 0;
 
-    VkBuffer tile_count_buf = VK_NULL_HANDLE;  VkDeviceMemory tile_count_mem = VK_NULL_HANDLE;  uint64_t tile_count_bda = 0;
-    VkBuffer tile_bins_buf = VK_NULL_HANDLE;   VkDeviceMemory tile_bins_mem = VK_NULL_HANDLE;   uint64_t tile_bins_bda = 0;
-    VkBuffer active_tiles_buf = VK_NULL_HANDLE; VkDeviceMemory active_tiles_mem = VK_NULL_HANDLE; uint64_t active_tiles_bda = 0;
-    VkBuffer vis_buf = VK_NULL_HANDLE;         VkDeviceMemory vis_mem = VK_NULL_HANDLE;         uint64_t vis_bda = 0;
-    uint64_t vis_cu_ptr = 0; void* vis_cu_ext = nullptr; VkDeviceSize vis_mem_sz = 0;
-    VkBuffer ind_disp_buf = VK_NULL_HANDLE;    VkDeviceMemory ind_disp_mem = VK_NULL_HANDLE;    uint64_t ind_disp_bda = 0;
     VkBuffer idx_cache_buf = VK_NULL_HANDLE;   VkDeviceMemory idx_cache_mem = VK_NULL_HANDLE;   uint64_t idx_cache_bda = 0;
     VkBuffer dummy_buf = VK_NULL_HANDLE;       VkDeviceMemory dummy_mem = VK_NULL_HANDLE;
 
@@ -1135,7 +1156,6 @@ struct SmRasterEngine {
     std::vector<VkDescriptorSet> bin_ds;
     std::vector<VkDescriptorSet> fine_ds;
     std::vector<VkDescriptorSet> ind_prep_ds;
-    VkDescriptorSet direct_reset_ds = VK_NULL_HANDLE;
     std::vector<VkDescriptorSet> depth_only_ds;
     std::vector<VkDescriptorSet> blit_ds;
     std::vector<VkDescriptorSet> hiz_update_ds;
@@ -1159,10 +1179,6 @@ struct SmRasterEngine {
     std::unordered_map<uint64_t, VkDescriptorSet> hiz_ds_cache;
     std::unordered_map<uint64_t, VkDescriptorSet> ind_prep_ds_cache;
 
-    uint32_t cur_w = 0, cur_h = 0;
-    uint32_t tiles_x = 0, tiles_y = 0;
-    uint32_t cap_active_tiles = 0;
-    bool vis_inited = false;
     std::vector<std::pair<VkBuffer, VkDeviceMemory>> retired_bufs;
 };
 
@@ -1365,6 +1381,7 @@ struct SmDrawBatch {
     SmFsParamsUBO fs_ubo_cpu{};
     SmPipeline* fs_owner_pipe = nullptr;
     uint32_t W = 0, H = 0, tx = 0, ty = 0;
+    uint32_t slot_id = 0;
     uint32_t vert_stride_vec4 = SM_VERT_STRIDE_VEC4;
     uint32_t fs_slot = 0;
     uint32_t fs_peel_slots[6] = {0, 0, 0, 0, 0, 0};
@@ -1452,6 +1469,7 @@ struct SmCommandBuffer {
     bool cb_comp_for_comp = true;
     bool cb_comp_for_xfer = true;
     bool cb_xfer_dirty    = true;
+    uint32_t cur_rast_slot = 0;
     std::vector<SmSecCmd> sec_cmds;
 
     bool in_render_pass = false;
@@ -1611,6 +1629,7 @@ struct SmCommandBuffer {
         bool has_pending_mark = false;
         SmBatchedDraw pending_mark{};
         uint32_t W = 0, H = 0, tx = 0, ty = 0;
+        uint32_t slot_id = 0;
         uint32_t extra_v_base = 0, extra_t_base = 0;
         SmImage* col_imgs[SM_MAX_MRT] = {nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr};
         SmImage* dep_img = nullptr;
@@ -1654,10 +1673,10 @@ uint32_t sm_find_mem_type(SmPhysicalDevice* pd, uint32_t bits, VkMemoryPropertyF
 uint32_t sm_find_mem_type_prefer(SmPhysicalDevice* pd, uint32_t bits, VkMemoryPropertyFlags prefer, VkMemoryPropertyFlags req);
 bool sm_ensure_image_attach_buf(SmDevice* dev, SmImage* img);
 bool sm_ensure_image_stencil_buf(SmDevice* dev, SmImage* img);
-bool sm_ensure_geom_capacity(SmDevice* dev, uint32_t need_verts, uint32_t need_tris);
+bool sm_ensure_geom_capacity(SmDevice* dev, uint32_t need_verts, uint32_t need_tris, uint32_t slot_idx = 0u);
 bool sm_init_raster_engine(SmDevice* dev);
 void sm_destroy_raster_engine(SmDevice* dev);
-bool sm_ensure_vis_size(SmDevice* dev, uint32_t w, uint32_t h);
+bool sm_ensure_vis_size(SmDevice* dev, uint32_t w, uint32_t h, uint32_t slot_idx = 0u);
 
 struct SmVsLowerMeta {
     bool writes_point_size = false;

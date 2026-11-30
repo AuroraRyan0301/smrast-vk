@@ -223,7 +223,8 @@ bool sm_hopper_try_uber_bin_fine_hiz(SmCommandBuffer* scb,
                                      int32_t sc_x0, int32_t sc_y0, int32_t sc_x1, int32_t sc_y1,
                                      uint32_t tris_per_inst, uint32_t verts_per_inst,
                                      float min_db, float max_db,
-                                     uint32_t meta_idx);
+                                     uint32_t meta_idx,
+                                     uint64_t sync_bda = 0ULL);
 
 // Standalone Hopper Thread Block Cluster + DSMEM + TMA self-test & benchmark via libcuda cuLaunchKernelEx
 bool sm_hopper_run_cluster_dsmem_selftest(SmDevice* dev, double* out_us = nullptr);
@@ -259,7 +260,8 @@ bool sm_hopper_try_uber_mega_bin_fine(SmCommandBuffer* scb,
                                       float dbias_const, float dbias_slope, float dbias_clamp,
                                       float min_db, float max_db,
                                       uint32_t extra_v_base, uint32_t extra_t_base,
-                                      uint32_t meta_idx);
+                                      uint32_t meta_idx,
+                                      uint64_t sync_bda = 0ULL);
 
 // v1.7 Native Hopper sm_90a Live-Gameplay Accelerators (src/smrast_hopper_v17.cpp)
 bool sm_hopper_init_v17(SmDevice* dev);
@@ -272,7 +274,8 @@ bool sm_hopper_try_fused_indprep_idxscan(SmCommandBuffer* scb,
                                          uint32_t meta_idx,
                                          uint32_t num_ws_vs_runs,
                                          uint32_t nanite_topo_packed,
-                                         uint32_t mode_flags);
+                                         uint32_t mode_flags,
+                                         uint32_t slot_idx = 0u);
 bool sm_hopper_try_painter_subtile_fine(SmCommandBuffer* scb,
                                         uint64_t tris_bda,
                                         uint64_t tile_counts_bda,
@@ -285,7 +288,8 @@ bool sm_hopper_try_painter_subtile_fine(SmCommandBuffer* scb,
                                         uint32_t flags,
                                         uint32_t flags2,
                                         float min_db, float max_db,
-                                        uint32_t meta_idx);
+                                        uint32_t meta_idx,
+                                        uint64_t sync_bda = 0ULL);
 bool sm_hopper_try_fine_sp(SmCommandBuffer* scb,
                            uint64_t tris_bda,
                            uint64_t tile_counts_bda,

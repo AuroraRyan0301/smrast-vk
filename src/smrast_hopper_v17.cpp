@@ -3523,14 +3523,17 @@ bool sm_hopper_try_fused_indprep_idxscan(SmCommandBuffer* scb,
                                          uint32_t meta_idx,
                                          uint32_t num_ws_vs_runs,
                                          uint32_t nanite_topo_packed,
-                                         uint32_t mode_flags) {
+                                         uint32_t mode_flags,
+                                         uint32_t slot_idx) {
     auto* dev = scb->dev;
     auto& H = dev->hopper;
     auto& R = dev->rast;
+    auto& S = R.slot(slot_idx);
     static const bool kNoFusedIp = (getenv("SMRAST_HOPPER_NO_FUSED_IP") != nullptr);
-    if (kNoFusedIp || !H.ready || !H.fn_fused_ip || H.sync_bda == 0 || K == 0u || K > 2048u) return false;
+    uint64_t eff_sync_bda = S.sync_bda ? S.sync_bda : H.sync_bda;
+    if (kNoFusedIp || !H.ready || !H.fn_fused_ip || eff_sync_bda == 0 || K == 0u || K > 2048u) return false;
     if (R.mega_meta_bda == 0 || R.mega_ind_bda_bda == 0 || R.vs_ubo_bda == 0 ||
-        R.ind_disp_bda == 0 || R.tile_count_bda == 0) return false;
+        S.ind_disp_bda == 0 || S.tile_count_bda == 0) return false;
     if ((mode_flags & 1u) != 0u && R.mega_idx_bda == 0) return false;
 
     static const bool kNoIdxCache = (getenv("SMRAST_HOPPER_NO_IDX_CACHE") != nullptr);
@@ -3547,7 +3550,7 @@ bool sm_hopper_try_fused_indprep_idxscan(SmCommandBuffer* scb,
 
     const void* params[] = {
         &R.mega_meta_bda, &mega_idx_bda, &R.mega_ind_bda_bda, &R.vs_ubo_bda,
-        &R.ind_disp_bda, &R.tile_count_bda, &H.sync_bda, &idx_cache_bda,
+        &S.ind_disp_bda, &S.tile_count_bda, &eff_sync_bda, &idx_cache_bda,
         &meta_base, &K, &num_ctas, &max_verts, &max_tris, &meta_idx,
         &num_ws_vs_runs, &nanite_topo_packed, &mode_flags
     };
@@ -3570,11 +3573,13 @@ bool sm_hopper_try_painter_subtile_fine(SmCommandBuffer* scb,
                                         uint32_t flags,
                                         uint32_t flags2,
                                         float min_db, float max_db,
-                                        uint32_t meta_idx) {
+                                        uint32_t meta_idx,
+                                        uint64_t sync_bda) {
     auto* dev = scb->dev;
     auto& H = dev->hopper;
     static const bool kNoSubPainter = (getenv("SMRAST_HOPPER_NO_SUB_PAINTER") != nullptr);
-    if (kNoSubPainter || !H.ready || !H.fn_painter_sub || H.sync_bda == 0) return false;
+    uint64_t eff_sync_bda = sync_bda ? sync_bda : H.sync_bda;
+    if (kNoSubPainter || !H.ready || !H.fn_painter_sub || eff_sync_bda == 0) return false;
     uint32_t num_tiles = tx * ty;
     if (num_tiles == 0u || num_tiles > 64u) return false; // sync[64..127] holds up to 64 tiles (e.g. 64x64=16 tiles, 128x128=64 tiles!)
     if ((flags & 65536u) != 0u) return false; // not small_tri_direct
@@ -3585,7 +3590,7 @@ bool sm_hopper_try_painter_subtile_fine(SmCommandBuffer* scb,
 
     uint32_t grid_ctas = num_tiles * 16u; // 16x 4x4 warp-only split-warp sub-tile CTAs per 16x16 tile -> 256 CTAs on 64x64!
     const void* params[] = {
-        &tris_bda, &tile_counts_bda, &tile_bins_bda, &vis_bda, &depth_bda, &H.sync_bda,
+        &tris_bda, &tile_counts_bda, &tile_bins_bda, &vis_bda, &depth_bda, &eff_sync_bda,
         &W, &H_px, &tx, &max_tris_per_tile, &flags, &ty, &min_db, &max_db, &meta_idx
     };
     VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX, nullptr, H.fn_painter_sub,

@@ -1685,14 +1685,16 @@ bool sm_hopper_try_uber_mega_bin_fine(SmCommandBuffer* scb,
                                       float dbias_const, float dbias_slope, float dbias_clamp,
                                       float min_db, float max_db,
                                       uint32_t extra_v_base, uint32_t extra_t_base,
-                                      uint32_t meta_idx) {
+                                      uint32_t meta_idx,
+                                      uint64_t sync_bda) {
     auto* dev = scb->dev;
     auto& H = dev->hopper;
     static const bool kEnableMegaUber = []() -> bool {
         const char* s = getenv("SMRAST_HOPPER_MEGA_UBER");
         return (s && strcmp(s, "1") == 0);
     }();
-    if (!kEnableMegaUber || !H.ready || !H.use_uber_kernel || !H.fn_uber_mega_bf || H.sync_bda == 0) return false;
+    uint64_t eff_sync_bda = sync_bda ? sync_bda : H.sync_bda;
+    if (!kEnableMegaUber || !H.ready || !H.use_uber_kernel || !H.fn_uber_mega_bf || eff_sync_bda == 0) return false;
     if (K == 0 || clip_verts_bda == 0 || tris_bda == 0 || tile_counts_bda == 0 || tile_bins_bda == 0 ||
         vis_bda == 0 || depth_bda == 0 || active_tiles_bda == 0 || disp_cmds_bda == 0 || mega_meta_bda == 0)
         return false;
@@ -1712,7 +1714,7 @@ bool sm_hopper_try_uber_mega_bin_fine(SmCommandBuffer* scb,
     }
     const void* params[] = {
         &clip_verts_bda, &tris_bda, &tile_counts_bda, &tile_bins_bda, &vis_bda, &depth_bda,
-        &active_tiles_bda, &tile_hiz_bda, &disp_cmds_bda, &mega_meta_bda, &mega_idx_bda, &H.sync_bda,
+        &active_tiles_bda, &tile_hiz_bda, &disp_cmds_bda, &mega_meta_bda, &mega_idx_bda, &eff_sync_bda,
         &mega_base, &K, &vert_stride_vec4, &W, &H_px, &tx, &ty, &max_tris_per_tile,
         &bin_flags, &bin_flags2, &fine_flags, &fine_flags2,
         &vp_x, &vp_y, &vp_w, &vp_h, &vp_min_d, &vp_max_d,
