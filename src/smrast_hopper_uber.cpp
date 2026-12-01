@@ -417,7 +417,7 @@ PT_MT_MX:
     atom.global.add.u32 %r38, [disp_cmds_ptr+32], 1;
     mul.wide.u32 %rd3, %r38, 4; add.u64 %rd3, active_tiles_ptr, %rd3;
     st.global.u32 [%rd3], %r35;
-    setp.lt.u32 %p8, %r38, 156; @!%p8 bra PT_MT_MXN;
+    setp.lt.u32 %p8, %r38, 312; @!%p8 bra PT_MT_MXN;
     add.u32 %r39, %r38, 1; atom.global.max.u32 %r40, [disp_cmds_ptr+17008], %r39;
 PT_MT_MXN:
     add.u32 %r34, %r34, 1; bra PT_MT_MX;
@@ -507,7 +507,7 @@ PT_CB_HIZOK:
     atom.global.add.u32 %r40, [disp_cmds_ptr+32], 1;
     mul.wide.u32 %rd5, %r40, 4; add.u64 %rd5, active_tiles_ptr, %rd5;
     st.global.u32 [%rd5], %r35;
-    setp.lt.u32 %p8, %r40, 156; @!%p8 bra PT_CB_XN;
+    setp.lt.u32 %p8, %r40, 312; @!%p8 bra PT_CB_XN;
     add.u32 %r41, %r40, 1; atom.global.max.u32 %r42, [disp_cmds_ptr+17008], %r41;
 
 PT_CB_XN:
@@ -1144,7 +1144,7 @@ M_BIG_HIZOK:
     atom.global.add.u32 %r68, [%rd9+32], 1;
     mul.wide.u32 %rd19, %r68, 4; add.u64 %rd19, %rd7, %rd19;
     st.global.u32 [%rd19], %r63;
-    setp.lt.u32 %p8, %r68, 156; @!%p8 bra M_BIG_K_NEXT;
+    setp.lt.u32 %p8, %r68, 312; @!%p8 bra M_BIG_K_NEXT;
     add.u32 %r69, %r68, 1; atom.global.max.u32 %r67, [%rd9+17008], %r69;
 
 M_BIG_K_NEXT:

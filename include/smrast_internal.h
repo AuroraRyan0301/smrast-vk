@@ -371,12 +371,16 @@ struct SmImage {
     int32_t stencil_layer = -1;
     // v1.3 Zero-copy dedicated linear-aliased color G-Buffer & transient residency tracking
     bool linear_aliased = false;
+    bool stencil_linear_aliased = false;
+    bool stencil_layout_inited = false;
+    bool direct_storage_ok = false;
     bool is_aliased = false;
     bool ever_bound_in_ds = false;
     bool real_layout_inited = false;
     bool real_img_dirty_external = true;
     uint32_t row_stride_px = 0;
     VkDeviceSize row_pitch_bytes = 0;
+    std::unordered_map<uint64_t, VkImageView> direct_img_views; // key=(fmt<<32)|(mip<<16)|layer -> cached 2D storage view
     VkBuffer attach_buf = VK_NULL_HANDLE;
     VkDeviceMemory attach_mem = VK_NULL_HANDLE;
     uint64_t attach_bda = 0;
@@ -1090,6 +1094,9 @@ struct SmRasterEngine {
     VkImage               dummy_tex_img = VK_NULL_HANDLE;
     VkDeviceMemory        dummy_tex_mem = VK_NULL_HANDLE;
     VkImageView           dummy_tex_view = VK_NULL_HANDLE;
+    VkImage               dummy_storage_img = VK_NULL_HANDLE;
+    VkDeviceMemory        dummy_storage_mem = VK_NULL_HANDLE;
+    VkImageView           dummy_storage_view = VK_NULL_HANDLE;
     VkImage               dummy_img3d = VK_NULL_HANDLE;
     VkDeviceMemory        dummy_img3d_mem = VK_NULL_HANDLE;
     VkImageView           dummy_img3d_view = VK_NULL_HANDLE;
@@ -1318,6 +1325,7 @@ struct SmDevice {
     };
     std::unordered_map<VkDescriptorSet, SmDsDagMeta> ds_dag_meta;
     std::unordered_map<uint32_t, VkFormatFeatureFlags> linear_fmt_feats;
+    std::unordered_map<uint32_t, VkFormatFeatureFlags> optimal_fmt_feats;
     std::unordered_map<VkDeviceMemory, VkMemoryPropertyFlags> mem_props_map;
     std::unordered_map<VkBufferView, SmBuffer*> buf_view_map;
     std::unordered_map<VkBufferView, uint8_t>   buf_view_kind; // 0=float/norm, 1=uint, 2=sint
@@ -1331,6 +1339,7 @@ struct SmDevice {
     std::vector<SmImage*> storage_images;
     bool has_bda = false;
     bool has_tbuf_bindless = false;
+    bool has_storage_write_no_fmt = false;
     std::atomic<int32_t> recording_cbs{0};
     std::atomic<int32_t> recording_gfx_cbs{0};
     uint32_t compiled_gfx_pipes = 0;
@@ -1592,6 +1601,12 @@ struct SmCommandBuffer {
     SmImageView* dyn_col_views[SM_MAX_MRT] = {nullptr};
     SmImage* dyn_res_imgs[SM_MAX_MRT] = {nullptr};
     bool dyn_col_store[SM_MAX_MRT] = {true,true,true,true,true,true,true,true};
+    VkImageLayout dyn_col_layout[SM_MAX_MRT] = {};
+    uint32_t dyn_col_mip[SM_MAX_MRT] = {};
+    uint32_t dyn_col_lay[SM_MAX_MRT] = {};
+    bool deferred_i2a_col[SM_MAX_MRT] = {};
+    bool col_attach_authoritative[SM_MAX_MRT] = {};
+    bool pass_wrote_direct_img[SM_MAX_MRT] = {};
     bool dyn_dep_store = true;
     bool dyn_stn_store = true;
     bool dyn_suspending = false;
@@ -1656,20 +1671,42 @@ struct SmCommandBuffer {
     VkDeviceSize xfb_offs[4] = {0, 0, 0, 0};
     VkDeviceSize xfb_sizes[4] = {0, 0, 0, 0};
 
-    // v1.2 Lock-free per-CB 1-entry MRU Descriptor Set Cache (eliminates 99.5% of per-draw dev->mtx + hash lookups!)
+    // v1.2/v2.0 Lock-free per-CB MRU + Direct-Mapped Descriptor Set Cache (eliminates per-draw dev->mtx + hash lookups!)
     uint64_t mru_gen = 0;
     uint64_t mru_key[8] = {0,0,0,0,0,0,0,0}; // 0=vs, 1=gs, 2=fs, 3=bin, 4=fine, 5=dep, 6=hiz, 7=ind
     VkDescriptorSet mru_ds[8] = {VK_NULL_HANDLE};
+    uint64_t vs_ds_mru_key[32] = {0};
+    VkDescriptorSet vs_ds_mru_val[32] = {VK_NULL_HANDLE};
+    uint64_t ind_ds_mru_key[16] = {0};
+    VkDescriptorSet ind_ds_mru_val[16] = {VK_NULL_HANDLE};
 
-    // v1.3f Lock-free per-CB 1-entry Bindless Material MRU Cache (eliminates repeated dev->mtx + ds_res_bindings lookups!)
+    // v2.0 Lock-free per-CB 64-entry Dynamic-Offset-Aware Bindless Material Cache
+    // Keyed by (pipe, set_mask, sets[0..3]) ignoring gfx_dyn_offs so per-draw dynamic UBO offset
+    // changes hit 99%+ in L1 with ZERO dev->mtx locks and ZERO ds_res_bindings hash probes!
+    struct SmMatCacheDynSlot {
+        uint64_t bda_addr;
+        uint64_t base_off;
+        uint64_t buf_size;
+        uint64_t range;
+        uint32_t min_bytes;
+        uint8_t  set;
+        uint8_t  dyn_slot;
+        uint8_t  slot_idx;
+        uint8_t  is_vs;
+    };
+    struct SmMatCacheEntry {
+        const SmPipeline* pipe = nullptr;
+        uint32_t set_mask = 0;
+        VkDescriptorSet sets[4] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+        bool ok = false;
+        bool has_vs_bl = false;
+        uint8_t dyn_count = 0;
+        SmMatCacheDynSlot dyn[16];
+        SmBindlessMatEntry base_entry{};
+    };
+    static constexpr uint32_t MAT_CACHE_SIZE = 64u;
     uint64_t mat_mru_gen = 0;
-    const SmPipeline* mat_mru_pipe = nullptr;
-    uint32_t mat_mru_set_mask = 0;
-    VkDescriptorSet mat_mru_sets[4] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
-    uint32_t mat_mru_dyn_cnt[4] = {0, 0, 0, 0};
-    uint32_t mat_mru_dyn_offs[4][8] = {{0}};
-    bool mat_mru_ok = false;
-    SmBindlessMatEntry mat_mru_entry{};
+    std::unique_ptr<SmMatCacheEntry[]> mat_cache;
 
     // v2.0 Lock-free per-CB 2-entry Dynamic UBO MRU Cache (0=FS, 1=VS)
     uint64_t dyn_ubo_mru_gen = 0;
@@ -1924,7 +1961,8 @@ bool sm_lower_fused_vsfs_quad_spirv(const std::vector<uint32_t>& vs_spv,
                                     const SmFsCompileHints& hints,
                                     std::vector<uint32_t>& out_comp_spv,
                                     std::string& err,
-                                    SmFusedVsQuadMeta* out_meta);
+                                    SmFusedVsQuadMeta* out_meta,
+                                    bool enable_direct_storage = false);
 
 bool sm_build_null_fs_stencil_spv(uint32_t sm_set_idx,
                                   std::vector<uint32_t>& out_comp_spv,

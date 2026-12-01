@@ -181,7 +181,7 @@ void mark_tile_active(uint tile_id) {
         if (atomicExchange(tile_counts[flag_idx], 1u) == 0u) {
             uint slot = atomicAdd(disp_cmds[8u], 1u);
             active_tiles[slot] = tile_id;
-            if (slot < 156u) atomicMax(disp_cmds[4252u], slot + 1u);
+            if (slot < 312u) atomicMax(disp_cmds[4252u], slot + 1u);
         }
     }
 }
@@ -1212,7 +1212,7 @@ void main() {
             disp_cmds[4224u] = 0u;
             disp_cmds[4225u] = 0u;
             disp_cmds[4226u] = 0u;
-            uint pw = min(ntiles, 156u);
+            uint pw = min(ntiles, 312u);
             disp_cmds[4252u] = pw;
             disp_cmds[4253u] = (pw > 0u) ? 1u : 0u;
             disp_cmds[4254u] = (pw > 0u) ? 1u : 0u;

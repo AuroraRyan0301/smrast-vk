@@ -299,8 +299,8 @@ void main() {
             disp_cmds[13u] = new_tot_t;
             disp_cmds[4229u] = new_tot_t; // SM_DC_MEGA_TOTAL_TRIS
             disp_cmds[4230u] = new_tot_v; // SM_DC_MEGA_TOTAL_VERTS
-            uint bin_wgs = min((new_tot_t + 63u) >> 6u, 312u);
-            uint vs_wgs  = min((new_tot_v + 63u) >> 6u, 312u);
+            uint bin_wgs = min((new_tot_t + 63u) >> 6u, 624u);
+            uint vs_wgs  = min((new_tot_v + 127u) >> 7u, 624u);
             disp_cmds[4244u] = bin_wgs;
             disp_cmds[4245u] = (bin_wgs > 0u) ? 1u : 0u;
             disp_cmds[4246u] = (bin_wgs > 0u) ? 1u : 0u;
@@ -433,7 +433,7 @@ void main() {
         tile_counts[pc.meta_idx + 3u] = max(tpi, 1u);
         tile_counts[pc.meta_idx + 4u] = max(vpi, 1u);
 
-        disp_cmds[0u] = (total_verts + 63u) / 64u;
+        disp_cmds[0u] = (total_verts + 127u) / 128u;
         disp_cmds[1u] = (total_verts > 0u) ? 1u : 0u;
         disp_cmds[2u] = (total_verts > 0u) ? 1u : 0u;
         disp_cmds[3u] = 0u;
@@ -454,7 +454,7 @@ void main() {
         disp_cmds[19u] = 0u;
     } else {
         uint d = 16u + pc.batch_slot * 16u;
-        disp_cmds[d + 0u]  = (total_verts + 63u) / 64u;
+        disp_cmds[d + 0u]  = (total_verts + 127u) / 128u;
         disp_cmds[d + 1u]  = (total_verts > 0u) ? 1u : 0u;
         disp_cmds[d + 2u]  = (total_verts > 0u) ? 1u : 0u;
         disp_cmds[d + 3u]  = 0u;

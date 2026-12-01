@@ -1059,7 +1059,7 @@ CR_MK_X:
     atom.global.add.u32 %r77, [%rd4+32], 1;
     mul.wide.u32 %rd15, %r77, 4; add.u64 %rd15, %rd12, %rd15;
     st.global.u32 [%rd15], %r74;
-    setp.lt.u32 %p1, %r77, 156; @!%p1 bra CR_MK_XN;
+    setp.lt.u32 %p1, %r77, 312; @!%p1 bra CR_MK_XN;
     add.u32 %r77, %r77, 1;
     add.u64 %rd15, %rd4, 17008;
     atom.global.max.u32 %r78, [%rd15], %r77;
@@ -1170,7 +1170,7 @@ SB_MARK_ACTIVE:
     atom.global.add.u32 %r71, [%rd4+32], 1;
     mul.wide.u32 %rd15, %r71, 4; add.u64 %rd15, %rd13, %rd15;
     st.global.u32 [%rd15], %r79;
-    setp.lt.u32 %p1, %r71, 156; @!%p1 bra SB_XN;
+    setp.lt.u32 %p1, %r71, 312; @!%p1 bra SB_XN;
     add.u32 %r71, %r71, 1;
     add.u64 %rd15, %rd4, 17008;
     atom.global.max.u32 %r72, [%rd15], %r71;
@@ -1614,7 +1614,7 @@ BIG_MARK_ACTIVE:
     atom.global.add.u32 %r71, [%rd4+32], 1;
     mul.wide.u32 %rd15, %r71, 4; add.u64 %rd15, %rd13, %rd15;
     st.global.u32 [%rd15], %r79;
-    setp.lt.u32 %p1, %r71, 156; @!%p1 bra BIG_TNEXT;
+    setp.lt.u32 %p1, %r71, 312; @!%p1 bra BIG_TNEXT;
     add.u32 %r71, %r71, 1;
     add.u64 %rd15, %rd4, 17008;
     atom.global.max.u32 %r72, [%rd15], %r71;

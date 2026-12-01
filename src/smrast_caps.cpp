@@ -190,14 +190,14 @@ SmBackendProfile sm_build_backend_profile(const SmDeviceCapabilities& caps) {
 
     auto apply_h20 = [&]() {
         prof.profile_name = "nvidia-h20";
-        prof.persistent_wgs = 156; // 78 SMs x 2 resident 256-thread WGs/SM
+        prof.persistent_wgs = 312; // 78 SMs x 4 resident 256-thread WGs/SM (50% occupancy)
         prof.disable_bar1_hvv = true;
         prof.enable_hopper_gcc_wa = true;
         prof.enable_wave64_elect_sanitizer = (caps.subgroup_size == 32);
     };
     auto apply_h100 = [&]() {
         prof.profile_name = "nvidia-h100";
-        prof.persistent_wgs = 264; // 132 SMs x 2
+        prof.persistent_wgs = 528; // 132 SMs x 4 resident 256-thread WGs/SM (50% occupancy)
         prof.disable_bar1_hvv = true;
         prof.enable_hopper_gcc_wa = true;
         prof.enable_wave64_elect_sanitizer = (caps.subgroup_size == 32);
@@ -282,7 +282,7 @@ SmBackendProfile sm_build_backend_profile(const SmDeviceCapabilities& caps) {
     if (const char* wgs_env = getenv("SMRAST_PERSISTENT_WGS")) {
         if (wgs_env[0]) {
             int v = atoi(wgs_env);
-            if (v >= 16 && v <= 1024) prof.persistent_wgs = (uint32_t)v;
+            if (v >= 16 && v <= 2048) prof.persistent_wgs = (uint32_t)v;
         }
     }
     if (const char* pm_env = getenv("SMRAST_PERS_MASK")) {

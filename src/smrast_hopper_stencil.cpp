@@ -1682,7 +1682,7 @@ static const char* kPtxDeferredLightFine = R"PTX(
     .param .u32 p_shade_stn_refs
 )
 .reqntid 256, 1, 1
-.minnctapersm 2
+.minnctapersm 4
 {
     .shared .align 4  .u32 s_head[128];     // 512 B
     .shared .align 4  .u32 s_tids[2048];    // 8192 B
@@ -2585,7 +2585,7 @@ bool sm_hopper_try_small_stencil_only(SmCommandBuffer* scb,
     if (((flags & (8u | 262144u)) != 0u) && depth_bda == 0) return false;
     if (tx == 0u || ty == 0u) return false;
 
-    uint32_t grid_ctas = std::min<uint32_t>(std::max(1u, H.sm_count * 2u), tx * ty);
+    uint32_t grid_ctas = std::min<uint32_t>(std::max(1u, H.sm_count * 4u), tx * ty);
     const void* params[] = {
         &clip_verts_bda, &depth_bda, &stencil_bda,
         &tri_count, &vert_stride_vec4, &W, &H_px, &tx, &ty,
@@ -2687,7 +2687,8 @@ bool sm_hopper_try_deferred_light_fine(SmCommandBuffer* scb,
     if (((dop_packed & 768u) != 0u) && depth_bda == 0) return false;
     if (tx == 0u || ty == 0u) return false;
 
-    uint32_t cap = std::max(launch_wgs, H.sm_count * 2u);
+    static const bool kPersEnvDL = (getenv("SMRAST_PERSISTENT_WGS") != nullptr);
+    uint32_t cap = kPersEnvDL ? std::max(1u, launch_wgs) : std::max(launch_wgs, H.sm_count * 4u);
     uint32_t gx = std::min<uint32_t>(cap, std::max<uint32_t>(1u, tx * ty));
     const void* params[] = {
         &tris_bda, &tile_counts_bda, &tile_bins_bda, &vis_bda, &depth_bda,

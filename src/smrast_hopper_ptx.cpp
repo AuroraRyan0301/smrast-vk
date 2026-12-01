@@ -2082,7 +2082,7 @@ BIN_TX:
             mul.wide.u32 %rd18, %r57, 4;
             add.u64 %rd18, %rd7, %rd18;
             st.global.u32 [%rd18], %r52;
-            setp.lt.u32 %p7, %r57, 156;
+            setp.lt.u32 %p7, %r57, 312;
             @!%p7 bra _PB_6;
 
                 add.u32 %r58, %r57, 1;
@@ -2869,7 +2869,7 @@ static inline void launch_tma_u32(SmCommandBuffer* scb, uint64_t bda, uint64_t b
     auto* dev = scb->dev;
     auto& H = dev->hopper;
     uint32_t chunks = (uint32_t)((bytes + 4095ULL) / 4096ULL);
-    uint32_t grid = std::max(1u, std::min(chunks, H.sm_count * 2u));
+    uint32_t grid = std::max(1u, std::min(chunks, H.sm_count * 8u));
     const void* params[] = { &bda, &bytes, &pat };
     VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX, nullptr, H.fn_tma_clear_u32,
                          grid, 1, 1, 128, 1, 1, 0, 3, params, 0, nullptr};
@@ -2880,7 +2880,7 @@ static inline void launch_tma_u64(SmCommandBuffer* scb, uint64_t bda, uint64_t b
     auto* dev = scb->dev;
     auto& H = dev->hopper;
     uint32_t chunks = (uint32_t)((bytes + 4095ULL) / 4096ULL);
-    uint32_t grid = std::max(1u, std::min(chunks, H.sm_count * 2u));
+    uint32_t grid = std::max(1u, std::min(chunks, H.sm_count * 8u));
     const void* params[] = { &bda, &bytes, &lo, &hi };
     VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX, nullptr, H.fn_tma_clear_u64,
                          grid, 1, 1, 128, 1, 1, 0, 4, params, 0, nullptr};
@@ -2891,7 +2891,7 @@ static inline void launch_tma_16b(SmCommandBuffer* scb, uint64_t bda, uint64_t b
     auto* dev = scb->dev;
     auto& H = dev->hopper;
     uint32_t chunks = (uint32_t)((bytes + 4095ULL) / 4096ULL);
-    uint32_t grid = std::max(1u, std::min(chunks, H.sm_count * 2u));
+    uint32_t grid = std::max(1u, std::min(chunks, H.sm_count * 8u));
     uint32_t p0 = p[0], p1 = p[1], p2 = p[2], p3 = p[3];
     const void* params[] = { &bda, &bytes, &p0, &p1, &p2, &p3 };
     VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX, nullptr, H.fn_tma_clear_16b,
@@ -2975,7 +2975,7 @@ bool sm_hopper_try_copy_buf(SmCommandBuffer* scb, uint64_t src_bda, uint64_t dst
     if (src_bda == 0 || dst_bda == 0 || byte_size < 4096ULL) return false;
     if ((src_bda & 15ULL) != 0 || (dst_bda & 15ULL) != 0 || (byte_size & 15ULL) != 0) return false;
     uint32_t chunks = (uint32_t)((byte_size + 8191ULL) / 8192ULL);
-    uint32_t grid = std::max(1u, std::min(chunks, H.sm_count * 2u));
+    uint32_t grid = std::max(1u, std::min(chunks, H.sm_count * 8u));
     const void* params[] = { &src_bda, &dst_bda, &byte_size };
     VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX, nullptr, H.fn_tma_copy_buf,
                          grid, 1, 1, 32, 1, 1, 0, 3, params, 0, nullptr};
@@ -3004,7 +3004,9 @@ bool sm_hopper_try_hiz_update(SmCommandBuffer* scb,
     if (ws_cursor == 0 && !is_d2d) return false;
     if (ws_cursor != 0 && active_tiles_bda == 0 && !is_d2d) return false;
 
-    uint32_t gx = (ws_cursor != 0) ? std::max(1u, launch_wgs) : tx;
+    static const bool kPersEnvH = (getenv("SMRAST_PERSISTENT_WGS") != nullptr);
+    uint32_t cap = kPersEnvH ? std::max(1u, launch_wgs) : std::max(launch_wgs, H.sm_count * 8u);
+    uint32_t gx = (ws_cursor != 0) ? std::min<uint32_t>(cap, std::max<uint32_t>(1u, tx * ty)) : tx;
     uint32_t gy = (ws_cursor != 0) ? 1u : ty;
     const void* params[] = {
         &active_tiles_bda, &depth_bda, &hiz_bda, &disp_cmds_bda, &vis_bda,
@@ -3037,7 +3039,9 @@ bool sm_hopper_try_depth_only(SmCommandBuffer* scb,
     if (ws_cursor != 0 && active_tiles_bda == 0 && !direct_2d) return false;
 
     uint32_t tx_flags = tx | (direct_2d ? 0x80000000u : 0u);
-    uint32_t gx = (ws_cursor != 0) ? std::max(1u, launch_wgs) : tx;
+    static const bool kPersEnvD = (getenv("SMRAST_PERSISTENT_WGS") != nullptr);
+    uint32_t cap = kPersEnvD ? std::max(1u, launch_wgs) : std::max(launch_wgs, H.sm_count * 8u);
+    uint32_t gx = (ws_cursor != 0) ? std::min<uint32_t>(cap, std::max<uint32_t>(1u, tx * ty)) : tx;
     uint32_t gy = (ws_cursor != 0) ? 1u : ty;
     const void* params[] = {
         &tris_bda, &vis_bda, &depth_bda, &active_tiles_bda, &disp_cmds_bda,

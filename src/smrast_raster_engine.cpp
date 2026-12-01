@@ -122,6 +122,79 @@ bool sm_ensure_image_attach_buf(SmDevice* dev, SmImage* img) {
 bool sm_ensure_image_stencil_buf(SmDevice* dev, SmImage* img) {
     if (!img) return false;
     std::lock_guard<std::recursive_mutex> rlk(dev->res_mtx);
+    static const bool kEnableStnLinAlias = (getenv("SMRAST_NO_LINEAR_ALIAS") == nullptr &&
+                                            getenv("SMRAST_NO_STENCIL_ALIAS") == nullptr);
+    // v2.0 Zero-Copy Dedicated Linear-Aliased Stencil: bind R32_UINT LINEAR real_stencil_img + stencil_buf
+    // onto a single private dedicated VkDeviceMemory (ZERO SyncA2I copies, ZERO COMPUTE<->TRANSFER drains!)
+    if (kEnableStnLinAlias && img->stencil_buf == VK_NULL_HANDLE && img->real_stencil_img == VK_NULL_HANDLE &&
+        dev->pd && dev->pd->profile.enable_linear_aliasing &&
+        img->extent.width > 0 && img->extent.height > 0 && img->mip_levels <= 1u && img->array_layers <= 1u) {
+        VkFormatProperties fp{};
+        if (dev->pd->inst && dev->pd->inst->fn.GetPhysicalDeviceFormatProperties)
+            dev->pd->inst->fn.GetPhysicalDeviceFormatProperties(dev->pd->real_pd, VK_FORMAT_R32_UINT, &fp);
+        VkFormatFeatureFlags req_lf = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                      VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        if ((fp.linearTilingFeatures & req_lf) == req_lf) {
+            VkImageCreateInfo lci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, VK_IMAGE_CREATE_ALIAS_BIT,
+                                  VK_IMAGE_TYPE_2D, VK_FORMAT_R32_UINT, {img->extent.width, img->extent.height, 1},
+                                  1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_LINEAR,
+                                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                  VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+            VkImage limg = VK_NULL_HANDLE;
+            if (dev->fn.CreateImage(dev->real_dev, &lci, nullptr, &limg) == VK_SUCCESS) {
+                VkImageSubresource sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+                VkSubresourceLayout sl{};
+                dev->fn.GetImageSubresourceLayout(dev->real_dev, limg, &sub, &sl);
+                VkMemoryRequirements imr{};
+                dev->fn.GetImageMemoryRequirements(dev->real_dev, limg, &imr);
+                if (sl.offset == 0 && sl.rowPitch == (VkDeviceSize)img->extent.width * 4u &&
+                    sl.rowPitch * img->extent.height <= imr.size) {
+                    VkDeviceSize bsz = std::max<VkDeviceSize>(256, std::max(imr.size, sl.rowPitch * img->extent.height));
+                    VkBufferUsageFlags lbuf_u = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                                VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                    if (dev->has_bda) lbuf_u |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+                    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, bsz, lbuf_u, VK_SHARING_MODE_EXCLUSIVE};
+                    VkBuffer lbuf = VK_NULL_HANDLE;
+                    if (dev->fn.CreateBuffer(dev->real_dev, &bci, nullptr, &lbuf) == VK_SUCCESS) {
+                        VkMemoryRequirements bmr{};
+                        dev->fn.GetBufferMemoryRequirements(dev->real_dev, lbuf, &bmr);
+                        uint32_t common_bits = imr.memoryTypeBits & bmr.memoryTypeBits;
+                        VkDeviceSize alloc_sz = std::max(imr.size, bmr.size);
+                        VkDeviceMemory pmem = VK_NULL_HANDLE;
+                        if (common_bits != 0) {
+                            VkMemoryAllocateFlagsInfo pafi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr,
+                                                           VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
+                            VkMemoryAllocateInfo pmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                                      dev->has_bda ? (void*)&pafi : nullptr, alloc_sz,
+                                                      sm_find_mem_type(dev->pd, common_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+                            if (dev->fn.AllocateMemory(dev->real_dev, &pmai, nullptr, &pmem) == VK_SUCCESS) {
+                                if (dev->fn.BindImageMemory(dev->real_dev, limg, pmem, 0) == VK_SUCCESS &&
+                                    dev->fn.BindBufferMemory(dev->real_dev, lbuf, pmem, 0) == VK_SUCCESS) {
+                                    img->stencil_buf = lbuf;
+                                    img->stencil_mem = pmem;
+                                    img->real_stencil_img = limg;
+                                    img->real_stencil_mem = VK_NULL_HANDLE;
+                                    img->stencil_linear_aliased = true;
+                                    img->stencil_layout_inited = false;
+                                    img->stencil_dirty = true;
+                                    img->stencil_mip = 0;
+                                    img->stencil_layer = 0;
+                                    if (dev->has_bda && dev->fn.GetBufferDeviceAddress) {
+                                        VkBufferDeviceAddressInfo bdai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, lbuf};
+                                        img->stencil_bda = dev->fn.GetBufferDeviceAddress(dev->real_dev, &bdai);
+                                    }
+                                    return true;
+                                }
+                                dev->fn.FreeMemory(dev->real_dev, pmem, nullptr);
+                            }
+                        }
+                        dev->fn.DestroyBuffer(dev->real_dev, lbuf, nullptr);
+                    }
+                }
+                dev->fn.DestroyImage(dev->real_dev, limg, nullptr);
+            }
+        }
+    }
     if (img->stencil_buf == VK_NULL_HANDLE) {
         VkDeviceSize sz = (VkDeviceSize)img->extent.width * img->extent.height * 4u;
         if (sz < 256) sz = 256;
@@ -354,10 +427,12 @@ bool sm_init_raster_engine(SmDevice* dev) {
     {
         // FS internal set: 0=ClipVert/GsVert, 1=TriSetup, 2=VisBuf, 3..10=Color0..7, 11=DepthBuf, 12=StencilBuf,
         //                  13=FsParams (DYNAMIC!), 14=ActiveTiles, 15=BatchPushBuf, 16=BatchDynUboRaw, 17=BatchDynOffBuf,
-        //                  18=DispCmdBuf (GPU Depth-Peeling!), 19=OccQueryBuf (Occlusion Queries!)
-        VkDescriptorSetLayoutBinding b[20];
+        //                  18=DispCmdBuf (GPU Depth-Peeling!), 19=OccQueryBuf (Occlusion Queries!),
+        //                  20=DirectRt0StorageImg (v2.0 Zero-Copy Direct imageStore Quad Output!)
+        VkDescriptorSetLayoutBinding b[21];
         for (uint32_t i = 0; i < 20; ++i) b[i] = {i, (i == 13u) ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 20, b};
+        b[20] = {20, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 21, b};
         dev->fn.CreateDescriptorSetLayout(dev->real_dev, &ci, nullptr, &R.fs_int_dsl);
     }
     // v1.3 Global Bindless Descriptor Indexing Heap (UPDATE_AFTER_BIND + PARTIALLY_BOUND)
@@ -733,6 +808,53 @@ bool sm_init_raster_engine(SmDevice* dev) {
         }
     }
 
+    // Unconditional 1x1 R32_SFLOAT dummy storage image (GENERAL) for FS internal set binding 20
+    {
+        VkImageCreateInfo sci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_R32_SFLOAT,
+            {1, 1, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+        if (dev->fn.CreateImage(dev->real_dev, &sci, nullptr, &R.dummy_storage_img) == VK_SUCCESS) {
+            VkMemoryRequirements smr{};
+            dev->fn.GetImageMemoryRequirements(dev->real_dev, R.dummy_storage_img, &smr);
+            VkMemoryAllocateInfo smai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, smr.size,
+                sm_find_mem_type(dev->pd, smr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+            if (dev->fn.AllocateMemory(dev->real_dev, &smai, nullptr, &R.dummy_storage_mem) == VK_SUCCESS) {
+                dev->fn.BindImageMemory(dev->real_dev, R.dummy_storage_img, R.dummy_storage_mem, 0);
+                VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, R.dummy_storage_img,
+                    VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R32_SFLOAT, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+                dev->fn.CreateImageView(dev->real_dev, &ivci, nullptr, &R.dummy_storage_view);
+                if (dev->main_queue && dev->main_queue->real_q) {
+                    VkCommandPool tcp = VK_NULL_HANDLE;
+                    VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
+                        VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, dev->pd->backend_compute_qf};
+                    if (dev->fn.CreateCommandPool(dev->real_dev, &cpci, nullptr, &tcp) == VK_SUCCESS) {
+                        VkCommandBuffer tcb = VK_NULL_HANDLE;
+                        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, tcp, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+                        if (dev->fn.AllocateCommandBuffers(dev->real_dev, &cbai, &tcb) == VK_SUCCESS) {
+                            VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+                            dev->fn.BeginCommandBuffer(tcb, &cbbi);
+                            VkImageMemoryBarrier bar{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_SHADER_WRITE_BIT,
+                                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                                R.dummy_storage_img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+                            dev->fn.CmdPipelineBarrier(tcb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                                       0, 0, nullptr, 0, nullptr, 1, &bar);
+                            dev->fn.EndCommandBuffer(tcb);
+                            VkFence tf = VK_NULL_HANDLE;
+                            VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+                            if (dev->fn.CreateFence(dev->real_dev, &fci, nullptr, &tf) == VK_SUCCESS) {
+                                VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &tcb, 0, nullptr};
+                                { std::lock_guard<std::mutex> qlk(dev->main_queue->mtx); dev->fn.QueueSubmit(dev->main_queue->real_q, 1, &si, tf); }
+                                dev->fn.WaitForFences(dev->real_dev, 1, &tf, VK_TRUE, 5000000000ULL);
+                                dev->fn.DestroyFence(dev->real_dev, tf, nullptr);
+                            }
+                        }
+                        dev->fn.DestroyCommandPool(dev->real_dev, tcp, nullptr);
+                    }
+                }
+            }
+        }
+    }
+
     // 4. Batch-allocate cached DS ring pools (32,768 cached sets/stage w/ dynamic SSBO offsets -> 0 vkUpdateDescriptorSets/draw!)
     uint32_t ND = SmRasterEngine::MAX_DS_RING;
     uint32_t NI = SmRasterEngine::MAX_IND_SLOTS;
@@ -740,12 +862,13 @@ bool sm_init_raster_engine(SmDevice* dev) {
     uint32_t total_sets = ND * 7 + NI + NA * 3 + SM_MAX_RASTER_SLOTS * 2u;
     uint32_t total_ssbo = ND * (17 + 4 + 19 + 10 + 9 + 5 + 5) + (NI + SM_MAX_RASTER_SLOTS) * 7u + NA * (13 + 2 + 8) + SM_MAX_RASTER_SLOTS * 5u;
     uint32_t total_dyn_ssbo = ND * 3 + NA;
-    VkDescriptorPoolSize ps[3] = {
+    VkDescriptorPoolSize ps[4] = {
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, total_ssbo},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, total_dyn_ssbo},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, NA},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, ND},
     };
-    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, total_sets, 3, ps};
+    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, total_sets, 4, ps};
     if (dev->fn.CreateDescriptorPool(dev->real_dev, &dpci, nullptr, &R.desc_pool) != VK_SUCCESS) return false;
 
     auto alloc_batch = [&](VkDescriptorSetLayout dsl, uint32_t count, std::vector<VkDescriptorSet>& out) -> bool {
@@ -961,6 +1084,9 @@ void sm_destroy_raster_engine(SmDevice* dev) {
     if (R.dummy_tex_view) { dev->fn.DestroyImageView(dev->real_dev, R.dummy_tex_view, nullptr); R.dummy_tex_view = VK_NULL_HANDLE; }
     if (R.dummy_tex_img)  { dev->fn.DestroyImage(dev->real_dev, R.dummy_tex_img, nullptr); R.dummy_tex_img = VK_NULL_HANDLE; }
     if (R.dummy_tex_mem)  { dev->fn.FreeMemory(dev->real_dev, R.dummy_tex_mem, nullptr); R.dummy_tex_mem = VK_NULL_HANDLE; }
+    if (R.dummy_storage_view) { dev->fn.DestroyImageView(dev->real_dev, R.dummy_storage_view, nullptr); R.dummy_storage_view = VK_NULL_HANDLE; }
+    if (R.dummy_storage_img)  { dev->fn.DestroyImage(dev->real_dev, R.dummy_storage_img, nullptr); R.dummy_storage_img = VK_NULL_HANDLE; }
+    if (R.dummy_storage_mem)  { dev->fn.FreeMemory(dev->real_dev, R.dummy_storage_mem, nullptr); R.dummy_storage_mem = VK_NULL_HANDLE; }
     if (R.dummy_img3d_view) { dev->fn.DestroyImageView(dev->real_dev, R.dummy_img3d_view, nullptr); R.dummy_img3d_view = VK_NULL_HANDLE; }
     if (R.dummy_img3d)      { dev->fn.DestroyImage(dev->real_dev, R.dummy_img3d, nullptr); R.dummy_img3d = VK_NULL_HANDLE; }
     if (R.dummy_img3d_mem)  { dev->fn.FreeMemory(dev->real_dev, R.dummy_img3d_mem, nullptr); R.dummy_img3d_mem = VK_NULL_HANDLE; }

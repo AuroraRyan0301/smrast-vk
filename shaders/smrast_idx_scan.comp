@@ -200,7 +200,7 @@ void main() {
             } else {
                 disp_cmds[4803u] = 0u;
             }
-            uint vs_wgs = (eff_verts + 63u) >> 6u;
+            uint vs_wgs = (eff_verts + 127u) >> 7u;
             disp_cmds[4804u] = vs_wgs;
             disp_cmds[4805u] = (vs_wgs > 0u) ? 1u : 0u;
             disp_cmds[4806u] = (vs_wgs > 0u) ? 1u : 0u;
@@ -432,7 +432,7 @@ void main() {
         uint new_tot_v = min(s_wmax[31u], max_verts);
         disp_cmds[12u]   = new_tot_v;
         disp_cmds[4230u] = new_tot_v; // SM_DC_MEGA_TOTAL_VERTS
-        uint vs_wgs = min((new_tot_v + 63u) >> 6u, 312u);
+        uint vs_wgs = min((new_tot_v + 127u) >> 7u, 624u);
         disp_cmds[4248u] = vs_wgs;
         disp_cmds[4249u] = (vs_wgs > 0u) ? 1u : 0u;
         disp_cmds[4250u] = (vs_wgs > 0u) ? 1u : 0u;

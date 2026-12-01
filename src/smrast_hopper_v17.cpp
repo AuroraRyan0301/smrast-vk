@@ -1025,8 +1025,8 @@ P3_HDRS:
     st.global.u32 [%rd10+0], %r46; // 4229 = TOTAL_TRIS
     st.global.u32 [%rd10+4], %r45; // 4230 = TOTAL_VERTS
 
-    add.u32 %r47, %r46, 63; shr.u32 %r47, %r47, 6; min.u32 %r47, %r47, 312; // bin_wgs
-    add.u32 %r48, %r45, 63; shr.u32 %r48, %r48, 6; min.u32 %r48, %r48, 312; // vs_wgs
+    add.u32 %r47, %r46, 63; shr.u32 %r47, %r47, 6; min.u32 %r47, %r47, 624; // bin_wgs
+    add.u32 %r48, %r45, 127; shr.u32 %r48, %r48, 7; min.u32 %r48, %r48, 624; // vs_wgs
     setp.gt.u32 %p2, %r47, 0; selp.u32 %r49, 1, 0, %p2;
     setp.gt.u32 %p3, %r48, 0; selp.u32 %r50, 1, 0, %p3;
     add.u64 %rd10, %rd5, 16976;    // &disp_cmds[4244]
@@ -1835,8 +1835,8 @@ S_P3_HDRS:
     st.global.u32 [%rd10+0], %r46;
     st.global.u32 [%rd10+4], %r45;
 
-    add.u32 %r47, %r46, 63; shr.u32 %r47, %r47, 6; min.u32 %r47, %r47, 312;
-    add.u32 %r48, %r45, 63; shr.u32 %r48, %r48, 6; min.u32 %r48, %r48, 312;
+    add.u32 %r47, %r46, 63; shr.u32 %r47, %r47, 6; min.u32 %r47, %r47, 624;
+    add.u32 %r48, %r45, 127; shr.u32 %r48, %r48, 7; min.u32 %r48, %r48, 624;
     setp.gt.u32 %p2, %r47, 0; selp.u32 %r49, 1, 0, %p2;
     setp.gt.u32 %p3, %r48, 0; selp.u32 %r50, 1, 0, %p3;
     add.u64 %rd10, %rd5, 16976;

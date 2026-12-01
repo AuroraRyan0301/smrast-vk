@@ -2864,7 +2864,7 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
     }
     if (!user_exts.empty()) ss << user_exts;
     emit_io_type_exts(ss, user_exts, inputs, outputs);
-    ss << "layout(local_size_x = 64) in;\n"
+    ss << "layout(local_size_x = 128) in;\n"
        << "layout(constant_id = " << SM_VS_QUAD_FUSE_SPEC_ID << ") const uint SM_VS_QUAD_FUSE = 0u;\n\n";
     if (use_vs_bda) {
         ss << "layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SmBdaU32 { uint w[]; };\n";
@@ -3330,7 +3330,7 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
     ss << "    if (run_tot_v == 0u) return;\n";
     ss << "    for (uint ws_it = 0u; ws_it < 131072u; ++ws_it) {\n";
     ss << "        if (gl_LocalInvocationIndex == 0u) {\n";
-    ss << "            uint cb0 = atomicAdd(sm_disp_cmds[vs_cur_idx], 64u);\n";
+    ss << "            uint cb0 = atomicAdd(sm_disp_cmds[vs_cur_idx], 128u);\n";
     ss << "            s_vs_chunk = cb0;\n";
     ss << "            if (cb0 < run_tot_v) {\n";
     ss << "                uint gv0 = run_v0 + cb0;\n";
@@ -3341,7 +3341,7 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
     ss << "                    else hi0 = mid;\n";
     ss << "                }\n";
     ss << "                s_vs_lo = lo0;\n";
-    ss << "                s_vs_same = (run_cnt == 1u || sm_mega_meta[(meta_base + lo0) * 32u + 30u] >= gv0 + 64u) ? 1u : 0u;\n";
+    ss << "                s_vs_same = (run_cnt == 1u || sm_mega_meta[(meta_base + lo0) * 32u + 30u] >= gv0 + 128u) ? 1u : 0u;\n";
     ss << "            }\n";
     ss << "        }\n";
     ss << "        barrier();\n";
@@ -4329,6 +4329,7 @@ static bool sm_spirv_vs_fused_quad_safe(const std::vector<uint32_t>& spv) {
 struct SmFusedVsQuadInput {
     const std::vector<uint32_t>* vs_spv = nullptr;
     const SmVertexInputState*    vtx_in = nullptr;
+    bool                         enable_direct_storage = false;
 };
 
 static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
@@ -4741,6 +4742,9 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     }
     for (uint32_t m = 0; m < SM_MAX_MRT; ++m) {
         ss << "layout(std430, set = " << sm_set_idx << ", binding = " << (3u + m) << ") buffer SmColor" << m << "Buf { uint sm_col" << m << "[]; };\n";
+    }
+    if (is_fused_vsfs && fused_vs->enable_direct_storage) {
+        ss << "layout(set = " << sm_set_idx << ", binding = 20) writeonly uniform image2D sm_direct_rt0;\n";
     }
     ss << "layout(std430, set = " << sm_set_idx << ", binding = 11) buffer SmDepthBuf                { uint sm_depth_px[]; };\n";
     ss << "layout(std430, set = " << sm_set_idx << ", binding = 12) buffer SmStencilBuf              { uint sm_stencil_px[]; };\n";
@@ -5212,6 +5216,16 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             }
         }
 
+        const bool do_direct_img0 = (is_fused_vsfs && fused_vs->enable_direct_storage && rt_i == 0 && !hints.logic_op_en);
+        if (do_direct_img0) {
+            ss << "            if ((sm_fs.extra_cfg & 0x80000000u) != 0u) {\n"
+               << "                vec4 sm_dc = out_c;\n"
+               << "                uint sm_dfc = sm_fs.rt_fmt[0].x;\n"
+               << "                if (sm_dfc == 4u || sm_dfc == 7u || sm_dfc == 19u) sm_dc = sm_safe_f16(sm_dc);\n"
+               << "                else if (sm_dfc == 6u) sm_dc.r = (isnan(sm_dc.r) || isinf(sm_dc.r)) ? 0.0 : sm_dc.r;\n"
+               << "                imageStore(sm_direct_rt0, ivec2(p), sm_dc);\n"
+               << "            } else {\n";
+        }
         if (kfc >= 0) {
             bool need_wm = (kwm != 0xFu);
             bool need_rmw = ben || (need_wm && !hints.logic_op_en);
@@ -5371,6 +5385,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             }
             ss << "            }\n";
         }
+        if (do_direct_img0) ss << "            }\n";
         ss << "        }\n";
     };
 
@@ -6167,10 +6182,12 @@ bool sm_lower_fused_vsfs_quad_spirv(const std::vector<uint32_t>& vs_spv,
                                     const SmFsCompileHints& hints,
                                     std::vector<uint32_t>& out_comp_spv,
                                     std::string& err,
-                                    SmFusedVsQuadMeta* out_meta) {
+                                    SmFusedVsQuadMeta* out_meta,
+                                    bool enable_direct_storage) {
     SmFusedVsQuadInput fin{};
     fin.vs_spv = &vs_spv;
     fin.vtx_in = &vtx_in;
+    fin.enable_direct_storage = enable_direct_storage;
     return sm_lower_fragment_spirv_impl(
         fs_spv, nullptr, sm_set_idx, hints, out_comp_spv, err,
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
