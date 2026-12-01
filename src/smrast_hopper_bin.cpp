@@ -70,7 +70,9 @@ static const char* kPtxDpxBin = R"PTX(
     .param .f32 p_max_db,
     .param .u32 p_base0,
     .param .u32 p_base1,
-    .param .u32 p_meta_idx
+    .param .u32 p_meta_idx,
+    .param .u32 p_curast_max_px,
+    .param .u32 p_big_tri_tiles
 )
 .maxntid 128, 1, 1
 .minnctapersm 8
@@ -850,7 +852,8 @@ PT_SKIP_1T_HIZ:
     sub.s32 %rs13, %rs9,  %rs8;  add.s32 %rs13, %rs13, 1;
     sub.s32 %rs14, %rs11, %rs10; add.s32 %rs14, %rs14, 1;
     mul.lo.s32 %rs15, %rs13, %rs14;
-    setp.le.s32 %p13, %rs15, 128;
+    ld.param.u32 %r54, [p_curast_max_px];
+    setp.le.s32 %p13, %rs15, %r54;
     not.pred %p1, %p11;
     and.pred %p13, %p13, %p1;
 
@@ -1076,8 +1079,9 @@ PT_TILE_BIN:
     sub.u32 %r72, %r64, %r62; add.u32 %r72, %r72, 1;
     mul.lo.u32 %r73, %r71, %r72;
 
+    ld.param.u32 %r74, [p_big_tri_tiles];
+    setp.le.u32 %p1, %r73, %r74;
     mov.u32 %r74, 0;
-    setp.le.u32 %p1, %r73, 32;
     @%p1 bra PT_SMALL_BIN;
         mul.wide.u32 %rd14, %r41, 80; add.u64 %rd14, %rd2, %rd14;
         st.global.v4.f32 [%rd14+0],  {%f25, %f26, %f39, %f22};
@@ -1098,29 +1102,29 @@ PT_TILE_BIN:
 PT_SMALL_BIN:
     ld.param.u64 %rd12, [p_tile_bins];
     ld.param.u64 %rd13, [p_active_tiles];
+    // Hoist edge corner-select predicates once per tri (restored on cold SB_OVERFLOW exit!)
+    setp.lt.f32 %p14, %f53, 0.0;
+    setp.gt.f32 %p15, %f52, 0.0;
+    setp.lt.f32 %p16, %f57, 0.0;
+    setp.gt.f32 %p17, %f56, 0.0;
+    setp.lt.f32 %p18, %f61, 0.0;
+    setp.gt.f32 %p19, %f60, 0.0;
     mov.u32 %r75, %r62;
 SB_Y:
     setp.gt.u32 %p1, %r75, %r64; @%p1 bra PT_DONE;
     shl.b32 %r76, %r75, 4; cvt.rn.f32.u32 %f62, %r76; add.f32 %f63, %f62, 16.0;
+    // Hoist Y-edge terms dx*(fy - ay) once per tile row into dead %f42..%f44!
+    selp.f32 %f67, %f63, %f62, %p15; sub.f32 %f42, %f67, %f51; mul.f32 %f42, %f52, %f42;
+    selp.f32 %f67, %f63, %f62, %p17; sub.f32 %f43, %f67, %f55; mul.f32 %f43, %f56, %f43;
+    selp.f32 %f67, %f63, %f62, %p19; sub.f32 %f44, %f67, %f59; mul.f32 %f44, %f60, %f44;
     mov.u32 %r77, %r61;
 SB_X:
     setp.gt.u32 %p1, %r77, %r63; @%p1 bra SB_YN;
     shl.b32 %r78, %r77, 4; cvt.rn.f32.u32 %f64, %r78; add.f32 %f65, %f64, 16.0;
 
-    setp.lt.f32 %p1, %f53, 0.0; selp.f32 %f66, %f65, %f64, %p1;
-    setp.gt.f32 %p1, %f52, 0.0; selp.f32 %f67, %f63, %f62, %p1;
-    sub.f32 %f13, %f67, %f51; sub.f32 %f14, %f66, %f50; mul.f32 %f14, %f53, %f14; neg.f32 %f14, %f14;
-    fma.rn.f32 %f13, %f52, %f13, %f14; setp.lt.f32 %p1, %f13, 0.0; @%p1 bra SB_XN;
-
-    setp.lt.f32 %p1, %f57, 0.0; selp.f32 %f66, %f65, %f64, %p1;
-    setp.gt.f32 %p1, %f56, 0.0; selp.f32 %f67, %f63, %f62, %p1;
-    sub.f32 %f13, %f67, %f55; sub.f32 %f14, %f66, %f54; mul.f32 %f14, %f57, %f14; neg.f32 %f14, %f14;
-    fma.rn.f32 %f13, %f56, %f13, %f14; setp.lt.f32 %p1, %f13, 0.0; @%p1 bra SB_XN;
-
-    setp.lt.f32 %p1, %f61, 0.0; selp.f32 %f66, %f65, %f64, %p1;
-    setp.gt.f32 %p1, %f60, 0.0; selp.f32 %f67, %f63, %f62, %p1;
-    sub.f32 %f13, %f67, %f59; sub.f32 %f14, %f66, %f58; mul.f32 %f14, %f61, %f14; neg.f32 %f14, %f14;
-    fma.rn.f32 %f13, %f60, %f13, %f14; setp.lt.f32 %p1, %f13, 0.0; @%p1 bra SB_XN;
+    selp.f32 %f66, %f65, %f64, %p14; sub.f32 %f14, %f66, %f50; mul.f32 %f14, %f53, %f14; setp.lt.f32 %p1, %f42, %f14; @%p1 bra SB_XN;
+    selp.f32 %f66, %f65, %f64, %p16; sub.f32 %f14, %f66, %f54; mul.f32 %f14, %f57, %f14; setp.lt.f32 %p1, %f43, %f14; @%p1 bra SB_XN;
+    selp.f32 %f66, %f65, %f64, %p18; sub.f32 %f14, %f66, %f58; mul.f32 %f14, %f61, %f14; setp.lt.f32 %p1, %f44, %f14; @%p1 bra SB_XN;
 
     mul.lo.u32 %r79, %r75, %r3; add.u32 %r79, %r79, %r77;
     @!%p9 bra SB_DO_BIN;
@@ -1211,7 +1215,7 @@ SBO_DB_OK:
     ld.param.u64 %rd15, [p_vis];
     mov.s32 %rs16, %rs13;
 SBO_Y:
-    setp.gt.s32 %p1, %rs16, %rs15; @%p1 bra SB_MARK_ACTIVE;
+    setp.gt.s32 %p1, %rs16, %rs15; @%p1 bra SBO_DONE;
     cvt.rn.f32.s32 %f1, %rs16; add.f32 %f1, %f1, 0.5;
     sub.f32 %f2, %f1, %f51; mul.f32 %f2, %f52, %f2;
     sub.f32 %f3, %f1, %f55; mul.f32 %f3, %f56, %f3;
@@ -1283,6 +1287,13 @@ SBO_XN:
 SBO_YN:
     add.s32 %rs16, %rs16, 1;
     bra SBO_Y;
+SBO_DONE:
+    // Restore hoisted PT_SMALL_BIN corner-select predicates before returning to SB_X loop!
+    setp.lt.f32 %p14, %f53, 0.0;
+    setp.gt.f32 %p15, %f52, 0.0;
+    setp.lt.f32 %p16, %f57, 0.0;
+    setp.gt.f32 %p17, %f56, 0.0;
+    bra SB_MARK_ACTIVE;
 
 PT_DONE:
     setp.ne.u32 %p1, %r80, 0;
@@ -1551,30 +1562,45 @@ BIG_LOOP:
     sub.u32 %r87, %r63, %r61; add.u32 %r87, %r87, 1;
     sub.u32 %r88, %r64, %r62; add.u32 %r88, %r88, 1;
     mul.lo.u32 %r89, %r87, %r88;
+    cvt.rn.f32.u32 %f42, %r87; rcp.approx.f32 %f42, %f42;
+    setp.lt.f32 %p14, %f53, 0.0;
+    setp.gt.f32 %p15, %f52, 0.0;
+    setp.lt.f32 %p16, %f57, 0.0;
+    setp.gt.f32 %p17, %f56, 0.0;
+    setp.lt.f32 %p18, %f61, 0.0;
+    setp.gt.f32 %p19, %f60, 0.0;
     mov.u32 %r90, %r10; // stride 128
 BIG_TLOOP:
     setp.ge.u32 %p1, %r90, %r89; @%p1 bra BIG_NEXT;
-    div.u32 %r91, %r90, %r87;
-    mul.lo.u32 %r92, %r91, %r87; sub.u32 %r92, %r90, %r92;
+    cvt.rn.f32.u32 %f66, %r90; mul.rn.f32 %f66, %f66, %f42;
+    cvt.rzi.u32.f32 %r91, %f66;
+    mul.lo.u32 %r92, %r91, %r87;
+    setp.gt.u32 %p1, %r92, %r90;
+    @%p1 sub.u32 %r91, %r91, 1;
+    @%p1 sub.u32 %r92, %r92, %r87;
+    sub.u32 %r92, %r90, %r92;
+    setp.ge.u32 %p1, %r92, %r87;
+    @%p1 add.u32 %r91, %r91, 1;
+    @%p1 sub.u32 %r92, %r92, %r87;
     add.u32 %r77, %r61, %r92;
     add.u32 %r75, %r62, %r91;
     shl.b32 %r78, %r77, 4; cvt.rn.f32.u32 %f64, %r78; add.f32 %f65, %f64, 16.0;
     shl.b32 %r76, %r75, 4; cvt.rn.f32.u32 %f62, %r76; add.f32 %f63, %f62, 16.0;
 
-    setp.lt.f32 %p1, %f53, 0.0; selp.f32 %f66, %f65, %f64, %p1;
-    setp.gt.f32 %p1, %f52, 0.0; selp.f32 %f67, %f63, %f62, %p1;
-    sub.f32 %f13, %f67, %f51; sub.f32 %f14, %f66, %f50; mul.f32 %f14, %f53, %f14; neg.f32 %f14, %f14;
-    fma.rn.f32 %f13, %f52, %f13, %f14; setp.lt.f32 %p1, %f13, 0.0; @%p1 bra BIG_TNEXT;
+    selp.f32 %f66, %f65, %f64, %p14; selp.f32 %f67, %f63, %f62, %p15;
+    sub.f32 %f13, %f67, %f51; mul.f32 %f13, %f52, %f13;
+    sub.f32 %f14, %f66, %f50; mul.f32 %f14, %f53, %f14;
+    setp.lt.f32 %p1, %f13, %f14; @%p1 bra BIG_TNEXT;
 
-    setp.lt.f32 %p1, %f57, 0.0; selp.f32 %f66, %f65, %f64, %p1;
-    setp.gt.f32 %p1, %f56, 0.0; selp.f32 %f67, %f63, %f62, %p1;
-    sub.f32 %f13, %f67, %f55; sub.f32 %f14, %f66, %f54; mul.f32 %f14, %f57, %f14; neg.f32 %f14, %f14;
-    fma.rn.f32 %f13, %f56, %f13, %f14; setp.lt.f32 %p1, %f13, 0.0; @%p1 bra BIG_TNEXT;
+    selp.f32 %f66, %f65, %f64, %p16; selp.f32 %f67, %f63, %f62, %p17;
+    sub.f32 %f13, %f67, %f55; mul.f32 %f13, %f56, %f13;
+    sub.f32 %f14, %f66, %f54; mul.f32 %f14, %f57, %f14;
+    setp.lt.f32 %p1, %f13, %f14; @%p1 bra BIG_TNEXT;
 
-    setp.lt.f32 %p1, %f61, 0.0; selp.f32 %f66, %f65, %f64, %p1;
-    setp.gt.f32 %p1, %f60, 0.0; selp.f32 %f67, %f63, %f62, %p1;
-    sub.f32 %f13, %f67, %f59; sub.f32 %f14, %f66, %f58; mul.f32 %f14, %f61, %f14; neg.f32 %f14, %f14;
-    fma.rn.f32 %f13, %f60, %f13, %f14; setp.lt.f32 %p1, %f13, 0.0; @%p1 bra BIG_TNEXT;
+    selp.f32 %f66, %f65, %f64, %p18; selp.f32 %f67, %f63, %f62, %p19;
+    sub.f32 %f13, %f67, %f59; mul.f32 %f13, %f60, %f13;
+    sub.f32 %f14, %f66, %f58; mul.f32 %f14, %f61, %f14;
+    setp.lt.f32 %p1, %f13, %f14; @%p1 bra BIG_TNEXT;
 
     mul.lo.u32 %r79, %r75, %r3; add.u32 %r79, %r79, %r77;
     @!%p24 bra BIG_DO_BIN;
@@ -1675,7 +1701,7 @@ BIG_OVERFLOW:
     ld.param.u64 %rd15, [p_vis];
     mov.s32 %rs16, %rs13;
 BGO_Y:
-    setp.gt.s32 %p1, %rs16, %rs15; @%p1 bra BIG_MARK_ACTIVE;
+    setp.gt.s32 %p1, %rs16, %rs15; @%p1 bra BGO_DONE;
     cvt.rn.f32.s32 %f1, %rs16; add.f32 %f1, %f1, 0.5;
     sub.f32 %f2, %f1, %f51; mul.f32 %f2, %f52, %f2;
     sub.f32 %f3, %f1, %f55; mul.f32 %f3, %f56, %f3;
@@ -1747,6 +1773,13 @@ BGO_XN:
 BGO_YN:
     add.s32 %rs16, %rs16, 1;
     bra BGO_Y;
+BGO_DONE:
+    // Restore hoisted BIG_TLOOP corner-select predicates before returning!
+    setp.lt.f32 %p14, %f53, 0.0;
+    setp.gt.f32 %p15, %f52, 0.0;
+    setp.lt.f32 %p16, %f57, 0.0;
+    setp.gt.f32 %p17, %f56, 0.0;
+    bra BIG_MARK_ACTIVE;
 
 EXIT:
     ret;
@@ -2726,6 +2759,17 @@ bool sm_hopper_try_dpx_bin(SmCommandBuffer* scb,
     if ((flags & 8192u) != 0u && tile_hiz_bda == 0) return false;
     if (tx == 0u || ty == 0u || grid_ctas == 0u) return false;
 
+    static const uint32_t kCurastMaxPx = []() -> uint32_t {
+        const char* s = getenv("SMRAST_CURAST_MAX_PX");
+        return (s && s[0]) ? (uint32_t)std::clamp(atoi(s), 0, 256) : 32u;
+    }();
+    static const uint32_t kBigTriTiles = []() -> uint32_t {
+        const char* s = getenv("SMRAST_BIG_TRI_TILES");
+        return (s && s[0]) ? (uint32_t)std::clamp(atoi(s), 1, 256) : 16u;
+    }();
+    uint32_t curast_max_px = kCurastMaxPx;
+    uint32_t big_tri_tiles = kBigTriTiles;
+
     const void* params[] = {
         &clip_verts_bda, &tris_bda, &tile_counts_bda, &tile_bins_bda,
         &vis_bda, &depth_bda, &active_tiles_bda, &disp_cmds_bda,
@@ -2737,10 +2781,11 @@ bool sm_hopper_try_dpx_bin(SmCommandBuffer* scb,
         &tpi, &vpi, &extra_v_base, &extra_t_base,
         &dbias_const, &dbias_slope, &dbias_clamp,
         &min_db, &max_db,
-        &base0, &base1, &meta_idx
+        &base0, &base1, &meta_idx,
+        &curast_max_px, &big_tri_tiles
     };
     VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX, nullptr, H.fn_dpx_bin,
-                         grid_ctas, 1, 1, 128, 1, 1, 0, 42, params, 0, nullptr};
+                         grid_ctas, 1, 1, 128, 1, 1, 0, 44, params, 0, nullptr};
     dev->fn.CmdCuLaunchKernelNVX(scb->real_cb, &li);
     H.stats.dpx_bin.fetch_add(1, std::memory_order_relaxed);
     return true;

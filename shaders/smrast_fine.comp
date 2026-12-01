@@ -64,7 +64,6 @@ shared float s_warp_zmin[32];
 shared float s_warp_zmax[32];
 shared float s_tile_zmin;
 shared float s_tile_zmax;
-shared uint  s_warp_tmin[32];
 shared uint  s_tile_min_tid;
 shared uint  s_work_idx;
 shared uint  s_mat_lo;
@@ -393,7 +392,8 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
 
     bool late_z      = (pc.flags2 & 1u) != 0u;
     bool blend_order = ((pc.flags2 & 2u) != 0u) || sp_blend;
-    uint peel_out_hdr = (!sp_peel && !stencil_only && !compact_stn) ? ((pc.flags2 >> 16u) & 0xFFFFu) : 0u;
+    bool ro_painter  = (pc.peel_mode == 0u) && nanite_cls && !blend_order && !stencil_only && ((pc.flags2 & 0x04000000u) != 0u);
+    uint peel_out_hdr = (!sp_peel && !stencil_only && !compact_stn && !nanite_cls) ? ((pc.flags2 >> 16u) & 0xFFFFu) : 0u;
     if (blend_order && peel_out_hdr != 0u) {
         if (local_tid == 0u) s_peel_more = 0u;
         barrier();
@@ -429,7 +429,7 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
 
     // Intra-tile Early-Z best_d (exact IEEE-754 Vulkan depth semantics + existing CuRast/overflow hit in vis_px!)
     float best_d = ref_d;
-    if (in_bounds && best != 0xFFFFFFFFFFFFFFFFul && (hiz_less || hiz_greater)) {
+    if (in_bounds && best != 0xFFFFFFFFFFFFFFFFul && !ro_painter && (hiz_less || hiz_greater)) {
         uint raw_d = uint(best >> 32);
         if (raw_d <= 0x3F800000u) {
             float vis_d = uintBitsToFloat(greater_wins ? (0x3F800000u - raw_d) : raw_d);
@@ -471,14 +471,9 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
     uint n_batches = (total + BATCH - 1u) / BATCH;
     uint tile_min_tid = 0u;
     if (!small_tri_direct && painter_only && n_batches > 1u) {
-        uint wmin_t = subgroupMin(peel_active ? best_tid : 0xFFFFFFFFu);
-        if (subgroupElect()) s_warp_tmin[gl_SubgroupID] = wmin_t;
+        if (local_tid == 0u) s_tile_min_tid = 0xFFFFFFFFu;
         barrier();
-        if (local_tid == 0u) {
-            uint mn = 0xFFFFFFFFu;
-            for (uint w = 0u; w < gl_NumSubgroups; ++w) mn = min(mn, s_warp_tmin[w]);
-            s_tile_min_tid = mn;
-        }
+        if (peel_active) atomicMin(s_tile_min_tid, best_tid);
         barrier();
         tile_min_tid = s_tile_min_tid;
     }
@@ -603,7 +598,7 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
                     if (blend_order) {
                         // Exact API draw order (ascending tid = back-to-front multi-layer alpha-blend peeling!)
                         cand = (uint64_t(tid) << 32) | uint64_t(tid);
-                    } else if (!dtest || dop == 7u) {
+                    } else if (!dtest || dop == 7u || ro_painter) {
                         cand = (uint64_t(~tid) << 32) | uint64_t(tid);
                     } else {
                         uint du = floatBitsToUint(d) & 0x7FFFFFFFu;
@@ -662,15 +657,19 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
                         best = cand;
                         best_tid = tid;
                         if (nanite_cls) bm = s_mat_id[k];
-                        if (pc.peel_mode != 2u) best_d = d;
+                        if (pc.peel_mode != 2u && !ro_painter) best_d = d;
                     }
                 }
             }
         }
 
+        // Reconverge all warps after divergent pixel loop BEFORE subgroupMin/Max (required on Hopper ITS!)
+        if (!small_tri_direct) {
+            barrier();
+        }
         // Inter-Batch Live Hi-Z Tightening: front geometry in batch B immediately Hi-Z-culls occluded tris in batch B+1!
         // (Skip on sp_discard foliage where background sky pixels leave tile_zmax/min unchanged, saving 2 barriers/batch!)
-        if (!small_tri_direct && (bi + 1u < n_batches) && !sp_discard && (hiz_less || hiz_greater)) {
+        if (!small_tri_direct && (bi + 1u < n_batches) && !sp_discard && !ro_painter && (hiz_less || hiz_greater)) {
             if (hiz_less) {
                 float wmax = subgroupMax(in_bounds ? best_d : -1e30);
                 if (subgroupElect()) s_warp_zmax[gl_SubgroupID] = wmax;
@@ -697,18 +696,11 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
                 tightened = true;
             }
         } else if (!small_tri_direct && (bi + 1u < n_batches) && painter_only) {
-            uint wmin_t = subgroupMin(peel_active ? best_tid : 0xFFFFFFFFu);
-            if (subgroupElect()) s_warp_tmin[gl_SubgroupID] = wmin_t;
+            if (local_tid == 0u) s_tile_min_tid = 0xFFFFFFFFu;
             barrier();
-            if (local_tid == 0u) {
-                uint mn = 0xFFFFFFFFu;
-                for (uint w = 0u; w < gl_NumSubgroups; ++w) mn = min(mn, s_warp_tmin[w]);
-                s_tile_min_tid = max(tile_min_tid, mn);
-            }
+            if (peel_active) atomicMin(s_tile_min_tid, best_tid);
             barrier();
-            tile_min_tid = s_tile_min_tid;
-        } else if (!small_tri_direct) {
-            barrier();
+            tile_min_tid = max(tile_min_tid, s_tile_min_tid);
         }
     }
 
@@ -782,6 +774,7 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
             }
         }
         if (direct_hiz_w) {
+            barrier();
             float wmin = subgroupMin(in_bounds ? final_d : 1e30);
             float wmax = subgroupMax(in_bounds ? final_d : -1e30);
             if (subgroupElect()) { s_warp_zmin[gl_SubgroupID] = wmin; s_warp_zmax[gl_SubgroupID] = wmax; }

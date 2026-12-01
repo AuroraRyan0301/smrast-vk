@@ -5123,8 +5123,128 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         }
     }
 
+    const bool sp_peel_capable = (has_discard || need_any_blend);
+    std::vector<int> bacc_rts;
+    if (!is_fused_vsfs && sp_peel_capable && need_any_blend && !hints.logic_op_en) {
+        bool seen_rt[SM_MAX_MRT] = {};
+        for (const auto& io : outputs) {
+            if (io.array_size != 0 || io.index != 0 || io.location >= SM_MAX_MRT) continue;
+            int rti = (int)io.location;
+            if (seen_rt[rti]) continue;
+            int kfc = hints.rt_fmt[rti];
+            uint32_t kwm = hints.write_mask[rti] & 0xFu;
+            bool ben = hints.blend_en[rti] && !hints.logic_op_en;
+            bool is_int_io = (io.basetype == SPVC_BASETYPE_UINT32 || io.basetype == SPVC_BASETYPE_INT32 ||
+                              kfc == 11 || (kfc >= 24 && kfc <= 30));
+            if (ben && !is_int_io && !(kfc >= 0 && kwm == 0u)) {
+                seen_rt[rti] = true;
+                bacc_rts.push_back(rti);
+            }
+        }
+    }
+
+    auto emit_rt_pack_write = [&](int rt_i, int kfc, uint32_t kwm, const std::string& buf, const std::string& ind) {
+        auto apply_u32_lop = [&](const std::string& sw_expr, bool bgra_order) {
+            if (!hints.logic_op_en) {
+                ss << ind << buf << "[rpidx] = " << sw_expr << ";\n";
+            } else {
+                uint32_t bmask = 0;
+                if (!bgra_order) {
+                    if (kwm & 1u) bmask |= 0x000000FFu;
+                    if (kwm & 2u) bmask |= 0x0000FF00u;
+                    if (kwm & 4u) bmask |= 0x00FF0000u;
+                    if (kwm & 8u) bmask |= 0xFF000000u;
+                } else {
+                    if (kwm & 4u) bmask |= 0x000000FFu;
+                    if (kwm & 2u) bmask |= 0x0000FF00u;
+                    if (kwm & 1u) bmask |= 0x00FF0000u;
+                    if (kwm & 8u) bmask |= 0xFF000000u;
+                }
+                ss << ind << "{ uint sw = " << sw_expr << "; uint dw = " << buf << "[rpidx]; uint lw = sm_logic_op(" << hints.logic_op << "u, sw, dw); "
+                   << buf << "[rpidx] = (dw & ~" << bmask << "u) | (lw & " << bmask << "u); }\n";
+            }
+        };
+        if (kfc >= 0) {
+            if (kfc == 0)      apply_u32_lop("packUnorm4x8(clamp(out_c, 0.0, 1.0))", false);
+            else if (kfc == 1) apply_u32_lop("packUnorm4x8(clamp(out_c, 0.0, 1.0).bgra)", true);
+            else if (kfc == 2) { ss << ind << "{ vec4 c = clamp(out_c, 0.0, 1.0); c.rgb = vec3(sm_lin_to_srgb(c.r), sm_lin_to_srgb(c.g), sm_lin_to_srgb(c.b));\n"; apply_u32_lop("packUnorm4x8(c)", false); ss << ind << "}\n"; }
+            else if (kfc == 3) { ss << ind << "{ vec4 c = clamp(out_c, 0.0, 1.0); c.rgb = vec3(sm_lin_to_srgb(c.r), sm_lin_to_srgb(c.g), sm_lin_to_srgb(c.b));\n"; apply_u32_lop("packUnorm4x8(c.bgra)", true); ss << ind << "}\n"; }
+            else if (kfc == 4) ss << ind << "{ vec4 s16 = sm_safe_f16(out_c); " << buf << "[rpidx*2u] = packHalf2x16(s16.rg); " << buf << "[rpidx*2u+1u] = packHalf2x16(s16.ba); }\n";
+            else if (kfc == 5) ss << ind << buf << "[rpidx] = sm_f32_to_uf11(out_c.r) | (sm_f32_to_uf11(out_c.g) << 11u) | (sm_f32_to_uf10(out_c.b) << 22u);\n";
+            else if (kfc == 6) ss << ind << buf << "[rpidx] = floatBitsToUint((isnan(out_c.r) || isinf(out_c.r)) ? 0.0 : out_c.r);\n";
+            else if (kfc == 7) ss << ind << buf << "[rpidx] = packHalf2x16(sm_safe_f16(out_c).rg);\n";
+            else if (kfc == 8) ss << ind << buf << "[rpidx*4u]=floatBitsToUint(out_c.r); " << buf << "[rpidx*4u+1u]=floatBitsToUint(out_c.g); " << buf << "[rpidx*4u+2u]=floatBitsToUint(out_c.b); " << buf << "[rpidx*4u+3u]=floatBitsToUint(out_c.a);\n";
+            else if (kfc == 9) { ss << ind << "{ vec4 cl = clamp(out_c, 0.0, 1.0); uint sw9 = uint(round(cl.r*1023.0))|(uint(round(cl.g*1023.0))<<10u)|(uint(round(cl.b*1023.0))<<20u)|(uint(round(cl.a*3.0))<<30u);\n";
+                if (hints.logic_op_en) ss << ind << buf << "[rpidx] = sm_logic_op(" << hints.logic_op << "u, sw9, " << buf << "[rpidx]); }\n";
+                else ss << ind << buf << "[rpidx] = sw9; }\n"; }
+            else if (kfc == 10) ss << ind << buf << "[rpidx*2u] = floatBitsToUint(out_c.r); " << buf << "[rpidx*2u+1u] = floatBitsToUint(out_c.g);\n";
+            else if (kfc == 12) apply_u32_lop("packSnorm4x8(clamp(out_c, -1.0, 1.0))", false);
+            else if (kfc == 13) { uint32_t m13 = ((kwm&1u)?0xFFFFu:0u)|((kwm&2u)?0xFFFF0000u:0u);
+                if (hints.logic_op_en) ss << ind << "{ uint sw=packUnorm2x16(clamp(out_c.rg,0.0,1.0)); uint dw=" << buf << "[rpidx]; " << buf << "[rpidx]=(dw&~" << m13 << "u)|(sm_logic_op(" << hints.logic_op << "u,sw,dw)&" << m13 << "u); }\n";
+                else ss << ind << buf << "[rpidx] = packUnorm2x16(clamp(out_c.rg, 0.0, 1.0));\n"; }
+            else if (kfc == 14) { uint32_t m14 = ((kwm&1u)?0xFFFFu:0u)|((kwm&2u)?0xFFFF0000u:0u);
+                if (hints.logic_op_en) ss << ind << "{ uint sw=packSnorm2x16(clamp(out_c.rg,-1.0,1.0)); uint dw=" << buf << "[rpidx]; " << buf << "[rpidx]=(dw&~" << m14 << "u)|(sm_logic_op(" << hints.logic_op << "u,sw,dw)&" << m14 << "u); }\n";
+                else ss << ind << buf << "[rpidx] = packSnorm2x16(clamp(out_c.rg, -1.0, 1.0));\n"; }
+            else if (kfc == 15) {
+                if (hints.logic_op_en) ss << ind << buf << "[rpidx*2u]=sm_logic_op(" << hints.logic_op << "u,packUnorm2x16(clamp(out_c.rg,0.0,1.0))," << buf << "[rpidx*2u]); " << buf << "[rpidx*2u+1u]=sm_logic_op(" << hints.logic_op << "u,packUnorm2x16(clamp(out_c.ba,0.0,1.0))," << buf << "[rpidx*2u+1u]);\n";
+                else ss << ind << buf << "[rpidx*2u] = packUnorm2x16(clamp(out_c.rg, 0.0, 1.0)); " << buf << "[rpidx*2u+1u] = packUnorm2x16(clamp(out_c.ba, 0.0, 1.0));\n"; }
+            else if (kfc == 16) {
+                if (hints.logic_op_en) ss << ind << buf << "[rpidx*2u]=sm_logic_op(" << hints.logic_op << "u,packSnorm2x16(clamp(out_c.rg,-1.0,1.0))," << buf << "[rpidx*2u]); " << buf << "[rpidx*2u+1u]=sm_logic_op(" << hints.logic_op << "u,packSnorm2x16(clamp(out_c.ba,-1.0,1.0))," << buf << "[rpidx*2u+1u]);\n";
+                else ss << ind << buf << "[rpidx*2u] = packSnorm2x16(clamp(out_c.rg, -1.0, 1.0)); " << buf << "[rpidx*2u+1u] = packSnorm2x16(clamp(out_c.ba, -1.0, 1.0));\n"; }
+            else if (kfc == 17) ss << ind << "{ uint sh=(rpidx&3u)<<3u; uint v8=uint(round(clamp(out_c.r,0.0,1.0)*255.0))&0xFFu; " << (hints.logic_op_en ? ("v8=sm_logic_op(" + std::to_string(hints.logic_op) + "u,v8,(" + buf + "[rpidx>>2u]>>sh)&0xFFu)&0xFFu; ") : "") << "atomicAnd(" << buf << "[rpidx>>2u],~(0xFFu<<sh)); atomicOr(" << buf << "[rpidx>>2u],v8<<sh); }\n";
+            else if (kfc == 21) ss << ind << "{ uint sh=(rpidx&3u)<<3u; uint v8=uint(int(round(clamp(out_c.r,-1.0,1.0)*127.0)))&0xFFu; " << (hints.logic_op_en ? ("v8=sm_logic_op(" + std::to_string(hints.logic_op) + "u,v8,(" + buf + "[rpidx>>2u]>>sh)&0xFFu)&0xFFu; ") : "") << "atomicAnd(" << buf << "[rpidx>>2u],~(0xFFu<<sh)); atomicOr(" << buf << "[rpidx>>2u],v8<<sh); }\n";
+            else if (kfc == 18) ss << ind << "{ uint sh=(rpidx&1u)<<4u; uint v16=(uint(round(clamp(out_c.r,0.0,1.0)*255.0))&0xFFu)|((uint(round(clamp(out_c.g,0.0,1.0)*255.0))&0xFFu)<<8u); " << (hints.logic_op_en ? ("v16=sm_logic_op(" + std::to_string(hints.logic_op) + "u,v16,(" + buf + "[rpidx>>1u]>>sh)&0xFFFFu)&0xFFFFu; ") : "") << "atomicAnd(" << buf << "[rpidx>>1u],~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u],v16<<sh); }\n";
+            else if (kfc == 22) ss << ind << "{ uint sh=(rpidx&1u)<<4u; uint v16=(uint(int(round(clamp(out_c.r,-1.0,1.0)*127.0)))&0xFFu)|((uint(int(round(clamp(out_c.g,-1.0,1.0)*127.0)))&0xFFu)<<8u); " << (hints.logic_op_en ? ("v16=sm_logic_op(" + std::to_string(hints.logic_op) + "u,v16,(" + buf + "[rpidx>>1u]>>sh)&0xFFFFu)&0xFFFFu; ") : "") << "atomicAnd(" << buf << "[rpidx>>1u],~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u],v16<<sh); }\n";
+            else if (kfc == 19) ss << ind << "{ uint sh=(rpidx&1u)<<4u; uint v16=packHalf2x16(vec2(sm_safe_f16(out_c).r,0.0))&0xFFFFu; atomicAnd(" << buf << "[rpidx>>1u],~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u],v16<<sh); }\n";
+            else if (kfc == 20) ss << ind << "{ uint sh=(rpidx&1u)<<4u; uint v16=uint(round(clamp(out_c.r,0.0,1.0)*65535.0))&0xFFFFu; " << (hints.logic_op_en ? ("v16=sm_logic_op(" + std::to_string(hints.logic_op) + "u,v16,(" + buf + "[rpidx>>1u]>>sh)&0xFFFFu)&0xFFFFu; ") : "") << "atomicAnd(" << buf << "[rpidx>>1u],~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u],v16<<sh); }\n";
+            else if (kfc == 23) ss << ind << "{ uint sh=(rpidx&1u)<<4u; uint v16=uint(int(round(clamp(out_c.r,-1.0,1.0)*32767.0)))&0xFFFFu; " << (hints.logic_op_en ? ("v16=sm_logic_op(" + std::to_string(hints.logic_op) + "u,v16,(" + buf + "[rpidx>>1u]>>sh)&0xFFFFu)&0xFFFFu; ") : "") << "atomicAnd(" << buf << "[rpidx>>1u],~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u],v16<<sh); }\n";
+            else if (kfc == 31) ss << ind << "{ uint sh=(rpidx&1u)<<4u; vec3 c=clamp(out_c.rgb,0.0,1.0); uint v16=(uint(round(c.r*31.0))<<11u)|(uint(round(c.g*63.0))<<5u)|uint(round(c.b*31.0)); " << (hints.logic_op_en ? ("v16=sm_logic_op(" + std::to_string(hints.logic_op) + "u,v16,(" + buf + "[rpidx>>1u]>>sh)&0xFFFFu)&0xFFFFu; ") : "") << "atomicAnd(" << buf << "[rpidx>>1u],~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u],v16<<sh); }\n";
+            else if (kfc == 32) ss << ind << "{ uint sh=(rpidx&1u)<<4u; vec4 c=clamp(out_c,0.0,1.0); uint v16=(uint(round(c.r*15.0))<<12u)|(uint(round(c.g*15.0))<<8u)|(uint(round(c.b*15.0))<<4u)|uint(round(c.a*15.0)); " << (hints.logic_op_en ? ("v16=sm_logic_op(" + std::to_string(hints.logic_op) + "u,v16,(" + buf + "[rpidx>>1u]>>sh)&0xFFFFu)&0xFFFFu; ") : "") << "atomicAnd(" << buf << "[rpidx>>1u],~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u],v16<<sh); }\n";
+        } else {
+            ss << ind << "if (fc == 4u)       { vec4 s16 = sm_safe_f16(out_c); " << buf << "[rpidx*2u] = packHalf2x16(s16.rg); " << buf << "[rpidx*2u+1u] = packHalf2x16(s16.ba); }\n";
+            ss << ind << "else if (fc == 10u) { " << buf << "[rpidx*2u] = floatBitsToUint(out_c.r); " << buf << "[rpidx*2u+1u] = floatBitsToUint(out_c.g); }\n";
+            ss << ind << "else if (fc == 15u) { " << buf << "[rpidx*2u] = packUnorm2x16(clamp(out_c.rg,0.0,1.0)); " << buf << "[rpidx*2u+1u] = packUnorm2x16(clamp(out_c.ba,0.0,1.0)); }\n";
+            ss << ind << "else if (fc == 16u) { " << buf << "[rpidx*2u] = packSnorm2x16(clamp(out_c.rg,-1.0,1.0)); " << buf << "[rpidx*2u+1u] = packSnorm2x16(clamp(out_c.ba,-1.0,1.0)); }\n";
+            ss << ind << "else if (fc == 8u)  { " << buf << "[rpidx*4u]=floatBitsToUint(out_c.r); " << buf << "[rpidx*4u+1u]=floatBitsToUint(out_c.g); " << buf << "[rpidx*4u+2u]=floatBitsToUint(out_c.b); " << buf << "[rpidx*4u+3u]=floatBitsToUint(out_c.a); }\n";
+            ss << ind << "else if (fc == 17u) { uint sh=(rpidx&3u)<<3u; uint v8=uint(round(clamp(out_c.r,0.0,1.0)*255.0))&0xFFu; atomicAnd(" << buf << "[rpidx>>2u], ~(0xFFu<<sh)); atomicOr(" << buf << "[rpidx>>2u], v8<<sh); }\n";
+            ss << ind << "else if (fc == 21u) { uint sh=(rpidx&3u)<<3u; uint v8=uint(int(round(clamp(out_c.r,-1.0,1.0)*127.0)))&0xFFu; atomicAnd(" << buf << "[rpidx>>2u], ~(0xFFu<<sh)); atomicOr(" << buf << "[rpidx>>2u], v8<<sh); }\n";
+            ss << ind << "else if (fc == 18u) { uint sh=(rpidx&1u)<<4u; uint v16=(uint(round(clamp(out_c.r,0.0,1.0)*255.0))&0xFFu)|((uint(round(clamp(out_c.g,0.0,1.0)*255.0))&0xFFu)<<8u); atomicAnd(" << buf << "[rpidx>>1u], ~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u], v16<<sh); }\n";
+            ss << ind << "else if (fc == 22u) { uint sh=(rpidx&1u)<<4u; uint v16=(uint(int(round(clamp(out_c.r,-1.0,1.0)*127.0)))&0xFFu)|((uint(int(round(clamp(out_c.g,-1.0,1.0)*127.0)))&0xFFu)<<8u); atomicAnd(" << buf << "[rpidx>>1u], ~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u], v16<<sh); }\n";
+            ss << ind << "else if (fc == 19u) { uint sh=(rpidx&1u)<<4u; uint v16=packHalf2x16(vec2(sm_safe_f16(out_c).r,0.0))&0xFFFFu; atomicAnd(" << buf << "[rpidx>>1u], ~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u], v16<<sh); }\n";
+            ss << ind << "else if (fc == 20u) { uint sh=(rpidx&1u)<<4u; uint v16=uint(round(clamp(out_c.r,0.0,1.0)*65535.0))&0xFFFFu; atomicAnd(" << buf << "[rpidx>>1u], ~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u], v16<<sh); }\n";
+            ss << ind << "else if (fc == 23u) { uint sh=(rpidx&1u)<<4u; uint v16=uint(int(round(clamp(out_c.r,-1.0,1.0)*32767.0)))&0xFFFFu; atomicAnd(" << buf << "[rpidx>>1u], ~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u], v16<<sh); }\n";
+            ss << ind << "else if (fc == 31u) { uint sh=(rpidx&1u)<<4u; vec3 c=clamp(out_c.rgb,0.0,1.0); uint v16=(uint(round(c.r*31.0))<<11u)|(uint(round(c.g*63.0))<<5u)|uint(round(c.b*31.0)); atomicAnd(" << buf << "[rpidx>>1u], ~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u], v16<<sh); }\n";
+            ss << ind << "else if (fc == 32u) { uint sh=(rpidx&1u)<<4u; vec4 c=clamp(out_c,0.0,1.0); uint v16=(uint(round(c.r*15.0))<<12u)|(uint(round(c.g*15.0))<<8u)|(uint(round(c.b*15.0))<<4u)|uint(round(c.a*15.0)); atomicAnd(" << buf << "[rpidx>>1u], ~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u], v16<<sh); }\n";
+            if (hints.logic_op_en) {
+                ss << ind << "else { uint sw = sm_pack_u32_fmt(out_c, fc); uint dw = " << buf << "[rpidx]; uint lw = sm_logic_op(" << hints.logic_op << "u, sw, dw);\n"
+                   << ind << "       bool bgr = (fc == 1u || fc == 3u); uint bm = (bgr ? (((wm&4u)!=0u?0xFFu:0u)|((wm&2u)!=0u?0xFF00u:0u)|((wm&1u)!=0u?0xFF0000u:0u)) : (((wm&1u)!=0u?0xFFu:0u)|((wm&2u)!=0u?0xFF00u:0u)|((wm&4u)!=0u?0xFF0000u:0u))) | ((wm&8u)!=0u?0xFF000000u:0u);\n"
+                   << ind << "       " << buf << "[rpidx] = (dw & ~bm) | (lw & bm); }\n";
+            } else {
+                ss << ind << "else { " << buf << "[rpidx] = sm_pack_u32_fmt(out_c, fc); }\n";
+            }
+        }
+    };
+
+    auto emit_rt_bacc_clamp = [&](int kfc, const std::string& ind) {
+        if (kfc >= 0) {
+            if (kfc <= 3 || kfc == 9 || kfc == 13 || kfc == 15 || kfc == 17 || kfc == 18 || kfc == 20 || kfc == 31 || kfc == 32)
+                ss << ind << "out_c = clamp(out_c, 0.0, 1.0);\n";
+            else if (kfc == 12 || kfc == 14 || kfc == 16 || kfc == 21 || kfc == 22 || kfc == 23)
+                ss << ind << "out_c = clamp(out_c, -1.0, 1.0);\n";
+            else if (kfc == 4 || kfc == 7 || kfc == 19)
+                ss << ind << "out_c = sm_safe_f16(out_c);\n";
+            else if (kfc == 5)
+                ss << ind << "out_c = max(out_c, vec4(0.0));\n";
+        } else {
+            ss << ind << "if (fc <= 3u || fc == 9u || fc == 13u || fc == 15u || fc == 17u || fc == 18u || fc == 20u || fc == 31u || fc == 32u) out_c = clamp(out_c, 0.0, 1.0);\n";
+            ss << ind << "else if (fc == 12u || fc == 14u || fc == 16u || fc == 21u || fc == 22u || fc == 23u) out_c = clamp(out_c, -1.0, 1.0);\n";
+            ss << ind << "else if (fc == 4u || fc == 7u || fc == 19u) out_c = sm_safe_f16(out_c);\n";
+            ss << ind << "else if (fc == 5u) out_c = max(out_c, vec4(0.0));\n";
+        }
+    };
+
     // Per-RT write helper: compile-time specialized when format/blend/writeMask/logicOp are known!
-    auto emit_rt_store = [&](int rt_i, const ReflectedIO& io) {
+    auto emit_rt_store = [&](int rt_i, const ReflectedIO& io, bool reg_bacc_ctx) {
         std::string buf = "sm_col" + std::to_string(rt_i);
         std::string rts = std::to_string(rt_i) + "u";
         auto u4 = [&](const char* f) -> std::string {
@@ -5190,6 +5310,9 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             ss << "        }\n";
             return;
         }
+        const bool reg_bacc = (reg_bacc_ctx && ben && !is_int_io);
+        const std::string bacc_var = "sm_bacc_" + std::to_string(rt_i);
+        const std::string bacc_v   = "sm_bacc_v_" + std::to_string(rt_i);
         ss << "            vec4 out_c = ";
         if (io.vecsize == 4) ss << "vec4(" << io.name << ");\n";
         else if (io.vecsize == 3) ss << "vec4(" << io.name << ", 1.0);\n";
@@ -5231,6 +5354,11 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             bool need_rmw = ben || (need_wm && !hints.logic_op_en);
             if (need_rmw) {
                 ss << "            vec4 dst_c;\n";
+                if (reg_bacc) {
+                    ss << "            if (sm_sp_blend && !sm_nanite_blay && " << bacc_v << ") {\n"
+                       << "                dst_c = " << bacc_var << ";\n"
+                       << "            } else {\n";
+                }
                 if (kfc == 4)       ss << "            dst_c = vec4(unpackHalf2x16(" << buf << "[rpidx*2u]), unpackHalf2x16(" << buf << "[rpidx*2u+1u]));\n";
                 else if (kfc == 10) ss << "            dst_c = vec4(uintBitsToFloat(" << buf << "[rpidx*2u]), uintBitsToFloat(" << buf << "[rpidx*2u+1u]), 0.0, 1.0);\n";
                 else if (kfc == 15) ss << "            dst_c = vec4(unpackUnorm2x16(" << buf << "[rpidx*2u]), unpackUnorm2x16(" << buf << "[rpidx*2u+1u]));\n";
@@ -5256,6 +5384,9 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                 else if (kfc == 2)  ss << "            { dst_c = unpackUnorm4x8(" << buf << "[rpidx]); dst_c.rgb = vec3(sm_srgb_to_lin(dst_c.r), sm_srgb_to_lin(dst_c.g), sm_srgb_to_lin(dst_c.b)); }\n";
                 else if (kfc == 3)  ss << "            { dst_c = unpackUnorm4x8(" << buf << "[rpidx]).bgra; dst_c.rgb = vec3(sm_srgb_to_lin(dst_c.r), sm_srgb_to_lin(dst_c.g), sm_srgb_to_lin(dst_c.b)); }\n";
                 else                ss << "            dst_c = unpackUnorm4x8(" << buf << "[rpidx]);\n";
+                if (reg_bacc) {
+                    ss << "            }\n";
+                }
                 if (ben) {
                     ss << "            vec3 sf_rgb = sm_blend_factor(" << u4("rt_src_blend") << ", out_c, dst_c, src1_c).rgb;\n";
                     ss << "            vec3 df_rgb = sm_blend_factor(" << u4("rt_dst_blend") << ", out_c, dst_c, src1_c).rgb;\n";
@@ -5272,61 +5403,17 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                        << ((kwm & 8u) ? "true" : "false") << "));\n";
                 }
             }
-            auto apply_u32_lop = [&](const std::string& sw_expr, bool bgra_order) {
-                if (!hints.logic_op_en) {
-                    ss << "            " << buf << "[rpidx] = " << sw_expr << ";\n";
-                } else {
-                    uint32_t bmask = 0;
-                    if (!bgra_order) {
-                        if (kwm & 1u) bmask |= 0x000000FFu;
-                        if (kwm & 2u) bmask |= 0x0000FF00u;
-                        if (kwm & 4u) bmask |= 0x00FF0000u;
-                        if (kwm & 8u) bmask |= 0xFF000000u;
-                    } else {
-                        if (kwm & 4u) bmask |= 0x000000FFu;
-                        if (kwm & 2u) bmask |= 0x0000FF00u;
-                        if (kwm & 1u) bmask |= 0x00FF0000u;
-                        if (kwm & 8u) bmask |= 0xFF000000u;
-                    }
-                    ss << "            { uint sw = " << sw_expr << "; uint dw = " << buf << "[rpidx]; uint lw = sm_logic_op(" << hints.logic_op << "u, sw, dw); "
-                       << buf << "[rpidx] = (dw & ~" << bmask << "u) | (lw & " << bmask << "u); }\n";
-                }
-            };
-            if (kfc == 0)      apply_u32_lop("packUnorm4x8(clamp(out_c, 0.0, 1.0))", false);
-            else if (kfc == 1) apply_u32_lop("packUnorm4x8(clamp(out_c, 0.0, 1.0).bgra)", true);
-            else if (kfc == 2) { ss << "            { vec4 c = clamp(out_c, 0.0, 1.0); c.rgb = vec3(sm_lin_to_srgb(c.r), sm_lin_to_srgb(c.g), sm_lin_to_srgb(c.b));\n"; apply_u32_lop("packUnorm4x8(c)", false); ss << "            }\n"; }
-            else if (kfc == 3) { ss << "            { vec4 c = clamp(out_c, 0.0, 1.0); c.rgb = vec3(sm_lin_to_srgb(c.r), sm_lin_to_srgb(c.g), sm_lin_to_srgb(c.b));\n"; apply_u32_lop("packUnorm4x8(c.bgra)", true); ss << "            }\n"; }
-            else if (kfc == 4) ss << "            { vec4 s16 = sm_safe_f16(out_c); " << buf << "[rpidx*2u] = packHalf2x16(s16.rg); " << buf << "[rpidx*2u+1u] = packHalf2x16(s16.ba); }\n";
-            else if (kfc == 5) ss << "            " << buf << "[rpidx] = sm_f32_to_uf11(out_c.r) | (sm_f32_to_uf11(out_c.g) << 11u) | (sm_f32_to_uf10(out_c.b) << 22u);\n";
-            else if (kfc == 6) ss << "            " << buf << "[rpidx] = floatBitsToUint((isnan(out_c.r) || isinf(out_c.r)) ? 0.0 : out_c.r);\n";
-            else if (kfc == 7) ss << "            " << buf << "[rpidx] = packHalf2x16(sm_safe_f16(out_c).rg);\n";
-            else if (kfc == 8) ss << "            " << buf << "[rpidx*4u]=floatBitsToUint(out_c.r); " << buf << "[rpidx*4u+1u]=floatBitsToUint(out_c.g); " << buf << "[rpidx*4u+2u]=floatBitsToUint(out_c.b); " << buf << "[rpidx*4u+3u]=floatBitsToUint(out_c.a);\n";
-            else if (kfc == 9) { ss << "            { vec4 cl = clamp(out_c, 0.0, 1.0); uint sw9 = uint(round(cl.r*1023.0))|(uint(round(cl.g*1023.0))<<10u)|(uint(round(cl.b*1023.0))<<20u)|(uint(round(cl.a*3.0))<<30u);\n";
-                if (hints.logic_op_en) ss << "            " << buf << "[rpidx] = sm_logic_op(" << hints.logic_op << "u, sw9, " << buf << "[rpidx]); }\n";
-                else ss << "            " << buf << "[rpidx] = sw9; }\n"; }
-            else if (kfc == 10) ss << "            " << buf << "[rpidx*2u] = floatBitsToUint(out_c.r); " << buf << "[rpidx*2u+1u] = floatBitsToUint(out_c.g);\n";
-            else if (kfc == 12) apply_u32_lop("packSnorm4x8(clamp(out_c, -1.0, 1.0))", false);
-            else if (kfc == 13) { uint32_t m13 = ((kwm&1u)?0xFFFFu:0u)|((kwm&2u)?0xFFFF0000u:0u);
-                if (hints.logic_op_en) ss << "            { uint sw=packUnorm2x16(clamp(out_c.rg,0.0,1.0)); uint dw=" << buf << "[rpidx]; " << buf << "[rpidx]=(dw&~" << m13 << "u)|(sm_logic_op(" << hints.logic_op << "u,sw,dw)&" << m13 << "u); }\n";
-                else ss << "            " << buf << "[rpidx] = packUnorm2x16(clamp(out_c.rg, 0.0, 1.0));\n"; }
-            else if (kfc == 14) { uint32_t m14 = ((kwm&1u)?0xFFFFu:0u)|((kwm&2u)?0xFFFF0000u:0u);
-                if (hints.logic_op_en) ss << "            { uint sw=packSnorm2x16(clamp(out_c.rg,-1.0,1.0)); uint dw=" << buf << "[rpidx]; " << buf << "[rpidx]=(dw&~" << m14 << "u)|(sm_logic_op(" << hints.logic_op << "u,sw,dw)&" << m14 << "u); }\n";
-                else ss << "            " << buf << "[rpidx] = packSnorm2x16(clamp(out_c.rg, -1.0, 1.0));\n"; }
-            else if (kfc == 15) {
-                if (hints.logic_op_en) ss << "            " << buf << "[rpidx*2u]=sm_logic_op(" << hints.logic_op << "u,packUnorm2x16(clamp(out_c.rg,0.0,1.0))," << buf << "[rpidx*2u]); " << buf << "[rpidx*2u+1u]=sm_logic_op(" << hints.logic_op << "u,packUnorm2x16(clamp(out_c.ba,0.0,1.0))," << buf << "[rpidx*2u+1u]);\n";
-                else ss << "            " << buf << "[rpidx*2u] = packUnorm2x16(clamp(out_c.rg, 0.0, 1.0)); " << buf << "[rpidx*2u+1u] = packUnorm2x16(clamp(out_c.ba, 0.0, 1.0));\n"; }
-            else if (kfc == 16) {
-                if (hints.logic_op_en) ss << "            " << buf << "[rpidx*2u]=sm_logic_op(" << hints.logic_op << "u,packSnorm2x16(clamp(out_c.rg,-1.0,1.0))," << buf << "[rpidx*2u]); " << buf << "[rpidx*2u+1u]=sm_logic_op(" << hints.logic_op << "u,packSnorm2x16(clamp(out_c.ba,-1.0,1.0))," << buf << "[rpidx*2u+1u]);\n";
-                else ss << "            " << buf << "[rpidx*2u] = packSnorm2x16(clamp(out_c.rg, -1.0, 1.0)); " << buf << "[rpidx*2u+1u] = packSnorm2x16(clamp(out_c.ba, -1.0, 1.0));\n"; }
-            else if (kfc == 17) ss << "            { uint sh=(rpidx&3u)<<3u; uint v8=uint(round(clamp(out_c.r,0.0,1.0)*255.0))&0xFFu; " << (hints.logic_op_en ? ("v8=sm_logic_op(" + std::to_string(hints.logic_op) + "u,v8,(" + buf + "[rpidx>>2u]>>sh)&0xFFu)&0xFFu; ") : "") << "atomicAnd(" << buf << "[rpidx>>2u],~(0xFFu<<sh)); atomicOr(" << buf << "[rpidx>>2u],v8<<sh); }\n";
-            else if (kfc == 21) ss << "            { uint sh=(rpidx&3u)<<3u; uint v8=uint(int(round(clamp(out_c.r,-1.0,1.0)*127.0)))&0xFFu; " << (hints.logic_op_en ? ("v8=sm_logic_op(" + std::to_string(hints.logic_op) + "u,v8,(" + buf + "[rpidx>>2u]>>sh)&0xFFu)&0xFFu; ") : "") << "atomicAnd(" << buf << "[rpidx>>2u],~(0xFFu<<sh)); atomicOr(" << buf << "[rpidx>>2u],v8<<sh); }\n";
-            else if (kfc == 18) ss << "            { uint sh=(rpidx&1u)<<4u; uint v16=(uint(round(clamp(out_c.r,0.0,1.0)*255.0))&0xFFu)|((uint(round(clamp(out_c.g,0.0,1.0)*255.0))&0xFFu)<<8u); " << (hints.logic_op_en ? ("v16=sm_logic_op(" + std::to_string(hints.logic_op) + "u,v16,(" + buf + "[rpidx>>1u]>>sh)&0xFFFFu)&0xFFFFu; ") : "") << "atomicAnd(" << buf << "[rpidx>>1u],~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u],v16<<sh); }\n";
-            else if (kfc == 22) ss << "            { uint sh=(rpidx&1u)<<4u; uint v16=(uint(int(round(clamp(out_c.r,-1.0,1.0)*127.0)))&0xFFu)|((uint(int(round(clamp(out_c.g,-1.0,1.0)*127.0)))&0xFFu)<<8u); " << (hints.logic_op_en ? ("v16=sm_logic_op(" + std::to_string(hints.logic_op) + "u,v16,(" + buf + "[rpidx>>1u]>>sh)&0xFFFFu)&0xFFFFu; ") : "") << "atomicAnd(" << buf << "[rpidx>>1u],~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u],v16<<sh); }\n";
-            else if (kfc == 19) ss << "            { uint sh=(rpidx&1u)<<4u; uint v16=packHalf2x16(vec2(sm_safe_f16(out_c).r,0.0))&0xFFFFu; atomicAnd(" << buf << "[rpidx>>1u],~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u],v16<<sh); }\n";
-            else if (kfc == 20) ss << "            { uint sh=(rpidx&1u)<<4u; uint v16=uint(round(clamp(out_c.r,0.0,1.0)*65535.0))&0xFFFFu; " << (hints.logic_op_en ? ("v16=sm_logic_op(" + std::to_string(hints.logic_op) + "u,v16,(" + buf + "[rpidx>>1u]>>sh)&0xFFFFu)&0xFFFFu; ") : "") << "atomicAnd(" << buf << "[rpidx>>1u],~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u],v16<<sh); }\n";
-            else if (kfc == 23) ss << "            { uint sh=(rpidx&1u)<<4u; uint v16=uint(int(round(clamp(out_c.r,-1.0,1.0)*32767.0)))&0xFFFFu; " << (hints.logic_op_en ? ("v16=sm_logic_op(" + std::to_string(hints.logic_op) + "u,v16,(" + buf + "[rpidx>>1u]>>sh)&0xFFFFu)&0xFFFFu; ") : "") << "atomicAnd(" << buf << "[rpidx>>1u],~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u],v16<<sh); }\n";
-            else if (kfc == 31) ss << "            { uint sh=(rpidx&1u)<<4u; vec3 c=clamp(out_c.rgb,0.0,1.0); uint v16=(uint(round(c.r*31.0))<<11u)|(uint(round(c.g*63.0))<<5u)|uint(round(c.b*31.0)); " << (hints.logic_op_en ? ("v16=sm_logic_op(" + std::to_string(hints.logic_op) + "u,v16,(" + buf + "[rpidx>>1u]>>sh)&0xFFFFu)&0xFFFFu; ") : "") << "atomicAnd(" << buf << "[rpidx>>1u],~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u],v16<<sh); }\n";
-            else if (kfc == 32) ss << "            { uint sh=(rpidx&1u)<<4u; vec4 c=clamp(out_c,0.0,1.0); uint v16=(uint(round(c.r*15.0))<<12u)|(uint(round(c.g*15.0))<<8u)|(uint(round(c.b*15.0))<<4u)|uint(round(c.a*15.0)); " << (hints.logic_op_en ? ("v16=sm_logic_op(" + std::to_string(hints.logic_op) + "u,v16,(" + buf + "[rpidx>>1u]>>sh)&0xFFFFu)&0xFFFFu; ") : "") << "atomicAnd(" << buf << "[rpidx>>1u],~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u],v16<<sh); }\n";
+            if (reg_bacc) {
+                ss << "            if (sm_sp_blend && !sm_nanite_blay) {\n";
+                emit_rt_bacc_clamp(kfc, "                ");
+                ss << "                " << bacc_var << " = out_c;\n"
+                   << "                " << bacc_v << " = true;\n"
+                   << "            } else {\n";
+                emit_rt_pack_write(rt_i, kfc, kwm, buf, "                ");
+                ss << "            }\n";
+            } else {
+                emit_rt_pack_write(rt_i, kfc, kwm, buf, "            ");
+            }
         } else {
             ss << "            uint fc = " << u4("rt_fmt") << ";\n";
             ss << "            uint wm = " << u4("rt_write_mask") << " & 0xFu;\n";
@@ -5334,6 +5421,11 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             ss << "                bool do_bl = (" << u4("rt_blend_en") << " != 0u)" << (hints.logic_op_en ? " && false" : "") << ";\n";
             ss << "                if (do_bl || wm != 0xFu) {\n";
             ss << "                    vec4 dst_c;\n";
+            if (reg_bacc) {
+                ss << "                    if (sm_sp_blend && !sm_nanite_blay && " << bacc_v << ") {\n"
+                   << "                        dst_c = " << bacc_var << ";\n"
+                   << "                    } else {\n";
+            }
             ss << "                    if (fc == 4u)       dst_c = vec4(unpackHalf2x16(" << buf << "[rpidx*2u]), unpackHalf2x16(" << buf << "[rpidx*2u+1u]));\n";
             ss << "                    else if (fc == 10u) dst_c = vec4(uintBitsToFloat(" << buf << "[rpidx*2u]), uintBitsToFloat(" << buf << "[rpidx*2u+1u]), 0.0, 1.0);\n";
             ss << "                    else if (fc == 15u) dst_c = vec4(unpackUnorm2x16(" << buf << "[rpidx*2u]), unpackUnorm2x16(" << buf << "[rpidx*2u+1u]));\n";
@@ -5349,6 +5441,9 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             ss << "                    else if (fc == 31u) { uint w16 = (" << buf << "[rpidx>>1u] >> ((rpidx&1u)<<4u)) & 0xFFFFu; dst_c = vec4(float((w16>>11u)&31u)/31.0, float((w16>>5u)&63u)/63.0, float(w16&31u)/31.0, 1.0); }\n";
             ss << "                    else if (fc == 32u) { uint w16 = (" << buf << "[rpidx>>1u] >> ((rpidx&1u)<<4u)) & 0xFFFFu; dst_c = vec4(float((w16>>12u)&15u)/15.0, float((w16>>8u)&15u)/15.0, float((w16>>4u)&15u)/15.0, float(w16&15u)/15.0); }\n";
             ss << "                    else dst_c = sm_unpack_u32_fmt(" << buf << "[rpidx], fc);\n";
+            if (reg_bacc) {
+                ss << "                    }\n";
+            }
             if (ben) {
                 ss << "                    if (do_bl) {\n";
                 ss << "                        vec3 sf_rgb = sm_blend_factor(" << u4("rt_src_blend") << ", out_c, dst_c, src1_c).rgb;\n";
@@ -5362,26 +5457,16 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             if (!hints.logic_op_en)
                 ss << "                    if (wm != 0xFu) out_c = mix(dst_c, out_c, bvec4((wm&1u)!=0u, (wm&2u)!=0u, (wm&4u)!=0u, (wm&8u)!=0u));\n";
             ss << "                }\n";
-            ss << "                if (fc == 4u)       { vec4 s16 = sm_safe_f16(out_c); " << buf << "[rpidx*2u] = packHalf2x16(s16.rg); " << buf << "[rpidx*2u+1u] = packHalf2x16(s16.ba); }\n";
-            ss << "                else if (fc == 10u) { " << buf << "[rpidx*2u] = floatBitsToUint(out_c.r); " << buf << "[rpidx*2u+1u] = floatBitsToUint(out_c.g); }\n";
-            ss << "                else if (fc == 15u) { " << buf << "[rpidx*2u] = packUnorm2x16(clamp(out_c.rg,0.0,1.0)); " << buf << "[rpidx*2u+1u] = packUnorm2x16(clamp(out_c.ba,0.0,1.0)); }\n";
-            ss << "                else if (fc == 16u) { " << buf << "[rpidx*2u] = packSnorm2x16(clamp(out_c.rg,-1.0,1.0)); " << buf << "[rpidx*2u+1u] = packSnorm2x16(clamp(out_c.ba,-1.0,1.0)); }\n";
-            ss << "                else if (fc == 8u)  { " << buf << "[rpidx*4u]=floatBitsToUint(out_c.r); " << buf << "[rpidx*4u+1u]=floatBitsToUint(out_c.g); " << buf << "[rpidx*4u+2u]=floatBitsToUint(out_c.b); " << buf << "[rpidx*4u+3u]=floatBitsToUint(out_c.a); }\n";
-            ss << "                else if (fc == 17u) { uint sh=(rpidx&3u)<<3u; uint v8=uint(round(clamp(out_c.r,0.0,1.0)*255.0))&0xFFu; atomicAnd(" << buf << "[rpidx>>2u], ~(0xFFu<<sh)); atomicOr(" << buf << "[rpidx>>2u], v8<<sh); }\n";
-            ss << "                else if (fc == 21u) { uint sh=(rpidx&3u)<<3u; uint v8=uint(int(round(clamp(out_c.r,-1.0,1.0)*127.0)))&0xFFu; atomicAnd(" << buf << "[rpidx>>2u], ~(0xFFu<<sh)); atomicOr(" << buf << "[rpidx>>2u], v8<<sh); }\n";
-            ss << "                else if (fc == 18u) { uint sh=(rpidx&1u)<<4u; uint v16=(uint(round(clamp(out_c.r,0.0,1.0)*255.0))&0xFFu)|((uint(round(clamp(out_c.g,0.0,1.0)*255.0))&0xFFu)<<8u); atomicAnd(" << buf << "[rpidx>>1u], ~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u], v16<<sh); }\n";
-            ss << "                else if (fc == 22u) { uint sh=(rpidx&1u)<<4u; uint v16=(uint(int(round(clamp(out_c.r,-1.0,1.0)*127.0)))&0xFFu)|((uint(int(round(clamp(out_c.g,-1.0,1.0)*127.0)))&0xFFu)<<8u); atomicAnd(" << buf << "[rpidx>>1u], ~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u], v16<<sh); }\n";
-            ss << "                else if (fc == 19u) { uint sh=(rpidx&1u)<<4u; uint v16=packHalf2x16(vec2(sm_safe_f16(out_c).r,0.0))&0xFFFFu; atomicAnd(" << buf << "[rpidx>>1u], ~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u], v16<<sh); }\n";
-            ss << "                else if (fc == 20u) { uint sh=(rpidx&1u)<<4u; uint v16=uint(round(clamp(out_c.r,0.0,1.0)*65535.0))&0xFFFFu; atomicAnd(" << buf << "[rpidx>>1u], ~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u], v16<<sh); }\n";
-            ss << "                else if (fc == 23u) { uint sh=(rpidx&1u)<<4u; uint v16=uint(int(round(clamp(out_c.r,-1.0,1.0)*32767.0)))&0xFFFFu; atomicAnd(" << buf << "[rpidx>>1u], ~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u], v16<<sh); }\n";
-            ss << "                else if (fc == 31u) { uint sh=(rpidx&1u)<<4u; vec3 c=clamp(out_c.rgb,0.0,1.0); uint v16=(uint(round(c.r*31.0))<<11u)|(uint(round(c.g*63.0))<<5u)|uint(round(c.b*31.0)); atomicAnd(" << buf << "[rpidx>>1u], ~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u], v16<<sh); }\n";
-            ss << "                else if (fc == 32u) { uint sh=(rpidx&1u)<<4u; vec4 c=clamp(out_c,0.0,1.0); uint v16=(uint(round(c.r*15.0))<<12u)|(uint(round(c.g*15.0))<<8u)|(uint(round(c.b*15.0))<<4u)|uint(round(c.a*15.0)); atomicAnd(" << buf << "[rpidx>>1u], ~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u], v16<<sh); }\n";
-            if (hints.logic_op_en) {
-                ss << "                else { uint sw = sm_pack_u32_fmt(out_c, fc); uint dw = " << buf << "[rpidx]; uint lw = sm_logic_op(" << hints.logic_op << "u, sw, dw);\n"
-                   << "                       bool bgr = (fc == 1u || fc == 3u); uint bm = (bgr ? (((wm&4u)!=0u?0xFFu:0u)|((wm&2u)!=0u?0xFF00u:0u)|((wm&1u)!=0u?0xFF0000u:0u)) : (((wm&1u)!=0u?0xFFu:0u)|((wm&2u)!=0u?0xFF00u:0u)|((wm&4u)!=0u?0xFF0000u:0u))) | ((wm&8u)!=0u?0xFF000000u:0u);\n"
-                   << "                       " << buf << "[rpidx] = (dw & ~bm) | (lw & bm); }\n";
+            if (reg_bacc) {
+                ss << "                if (sm_sp_blend && !sm_nanite_blay) {\n";
+                emit_rt_bacc_clamp(-1, "                    ");
+                ss << "                    " << bacc_var << " = out_c;\n"
+                   << "                    " << bacc_v << " = true;\n"
+                   << "                } else {\n";
+                emit_rt_pack_write(rt_i, -1, 0xFu, buf, "                    ");
+                ss << "                }\n";
             } else {
-                ss << "                else { " << buf << "[rpidx] = sm_pack_u32_fmt(out_c, fc); }\n";
+                emit_rt_pack_write(rt_i, -1, 0xFu, buf, "                ");
             }
             ss << "            }\n";
         }
@@ -5407,7 +5492,6 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
        << "    if (dop == 6u) return (fz >= rz);\n"
        << "    return true;\n"
        << "}\n";
-    const bool sp_peel_capable = (has_discard || need_any_blend);
     const bool early_stencil = (hints.stencil_en && !has_discard && !uses_frag_depth);
     const char* comps = "xyzw";
 
@@ -5663,7 +5747,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             }
         }
         for (const auto& io : outputs) {
-            if (io.array_size == 0 && io.index == 0 && io.location < SM_MAX_MRT) emit_rt_store((int)io.location, io);
+            if (io.array_size == 0 && io.index == 0 && io.location < SM_MAX_MRT) emit_rt_store((int)io.location, io, !is_quad_mode && !bacc_rts.empty());
         }
         ss << "        }\n";
     };
@@ -6075,6 +6159,10 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "    uint sm_num_layers = (sm_sp_k > 0u) ? sm_sp_k : 1u;\n";
         ss << "    bool sm_px_done = false;\n";
         ss << "    bool sm_sp_hit0 = false;\n";
+        for (int rti : bacc_rts) {
+            ss << "    vec4 sm_bacc_" << rti << " = vec4(0.0);\n";
+            ss << "    bool sm_bacc_v_" << rti << " = false;\n";
+        }
         ss << "    for (uint sm_pl = 0u; sm_pl < sm_num_layers; ++sm_pl) {\n";
         ss << "        uint64_t vis = 0xFFFFFFFFFFFFFFFFul;\n";
         ss << "        if (!sm_px_done && in_bounds) {\n";
@@ -6127,6 +6215,23 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "        if (!sm_sp_blend) { if (sm_px_kept || !sm_vis_valid) sm_px_done = true; }\n";
         ss << "        else              { if (!sm_vis_valid) sm_px_done = true; }\n";
         ss << "    }\n";
+        for (int rti : bacc_rts) {
+            std::string buf = "sm_col" + std::to_string(rti);
+            auto u4 = [&](const char* f) -> std::string {
+                return std::string("sm_fs.") + f + "[" + std::to_string(rti >> 2) + "u]." + "xyzw"[rti & 3];
+            };
+            int kfc = hints.rt_fmt[rti];
+            uint32_t kwm = hints.write_mask[rti] & 0xFu;
+            ss << "    if (sm_bacc_v_" << rti << ") {\n";
+            ss << "        uint rpidx = p.y * " << u4("rt_stride") << " + p.x;\n";
+            ss << "        vec4 out_c = sm_bacc_" << rti << ";\n";
+            if (kfc < 0) {
+                ss << "        uint fc = " << u4("rt_fmt") << ";\n";
+                ss << "        uint wm = " << u4("rt_write_mask") << " & 0xFu;\n";
+            }
+            emit_rt_pack_write(rti, kfc, kwm, buf, "        ");
+            ss << "    }\n";
+        }
         ss << "    if (!sm_sp_blend && sm_sp_hit0 && sm_sp_k > 1u && (sm_fs.extra_cfg & 2048u) == 0u) {\n";
         ss << "        for (uint sm_cl = 1u; sm_cl < sm_sp_k; ++sm_cl) sm_vis_px[sm_cl * sm_layer_stride + pidx] = 0xFFFFFFFFFFFFFFFFul;\n";
         ss << "    }\n";

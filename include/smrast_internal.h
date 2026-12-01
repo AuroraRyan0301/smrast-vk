@@ -419,6 +419,9 @@ struct SmImageView {
     VkComponentMapping components{};
     VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
     uint64_t res_id = 0;
+    // v2.0 Step 4.2: Lock-free bindless 2D SAMPLED_IMAGE slot cache (eliminates per-descriptor dev->mtx locks in UpdateDescriptorSets!)
+    std::atomic<uint32_t> bl_img_slot{0};
+    std::atomic<uint32_t> bl_img_lay{0xFFFFFFFFu};
 };
 
 struct SmSubpassDesc {
@@ -723,6 +726,7 @@ struct SmPipeline {
     SmVertexInputState vtx_input;
     uint32_t vtx_binding_strides[SM_MAX_VTX_BINDINGS] = {16,16,16,16,16,16,16,16};
     uint32_t vtx_inst_rate_mask = 0;
+    uint32_t used_vb_mask = 0;
 
     VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     VkPolygonMode polygon_mode = VK_POLYGON_MODE_FILL;
@@ -1014,7 +1018,7 @@ struct alignas(256) SmClearUBO {
     uint32_t clear_rect[4];      // v1.2: x0, y0, x1, y1 (if x1 > x0, partial-rect vkCmdClearAttachments!)
 };
 
-static constexpr uint32_t SM_MAX_RASTER_SLOTS = 12u;
+static constexpr uint32_t SM_MAX_RASTER_SLOTS = 20u;
 
 struct SmRasterSlot {
     VkBuffer clip_vert_buf = VK_NULL_HANDLE;   VkDeviceMemory clip_vert_mem = VK_NULL_HANDLE;   uint64_t clip_vert_bda = 0;
@@ -1028,6 +1032,7 @@ struct SmRasterSlot {
     VkBuffer active_tiles_buf = VK_NULL_HANDLE; VkDeviceMemory active_tiles_mem = VK_NULL_HANDLE; uint64_t active_tiles_bda = 0;
     VkBuffer vis_buf = VK_NULL_HANDLE;         VkDeviceMemory vis_mem = VK_NULL_HANDLE;         uint64_t vis_bda = 0;
     uint64_t vis_cu_ptr = 0; void* vis_cu_ext = nullptr; VkDeviceSize vis_mem_sz = 0;
+    uint64_t vis_cap_px = 0;
     VkBuffer ind_disp_buf = VK_NULL_HANDLE;    VkDeviceMemory ind_disp_mem = VK_NULL_HANDLE;    uint64_t ind_disp_bda = 0;
     uint64_t sync_bda = 0; // = ind_disp_bda + 64512ULL * 4ULL (per-slot isolated GPU sync area!)
 
@@ -1298,17 +1303,20 @@ struct SmDevice {
     std::atomic<bool> has_ubo_arr_sets{false};
     std::atomic<uint64_t> next_res_id{1};
     std::unordered_map<VkDescriptorPool, std::unordered_set<VkDescriptorSet>> pool_alloc_sets;
-    std::unordered_map<VkDescriptorSet, std::vector<uint64_t>> ds_to_res_keys;
-    std::unordered_map<VkDescriptorSet, std::vector<uint64_t>> ds_to_dyn_keys;
     std::unordered_map<VkBuffer, uint64_t>     live_buf_id;
     std::unordered_map<VkImageView, uint64_t>  live_iview_id;
-    std::unordered_map<VkBufferView, uint64_t> live_bview_id;
     std::unordered_map<VkSampler, uint64_t>    live_samp_id;
-    std::unordered_map<uint64_t, SmDsBufBinding> ds_dyn_ubo_bindings; // key = hash(ds, binding)
+    struct SmBufViewMeta {
+        SmBuffer*    buf = nullptr;
+        VkDeviceSize off = 0;
+        VkDeviceSize end = UINT64_MAX;
+        uint64_t     res_id = 0;
+        uint32_t     bl_slot = 0;
+        uint8_t      kind = 0; // 0=float/norm, 1=uint, 2=sint
+    };
+    std::unordered_map<VkBufferView, SmBufViewMeta> buf_view_meta;
     std::atomic<uint64_t> ds_dyn_ubo_gen{1};                          // v2.0: invalidates per-CB lock-free dyn UBO MRU
-    std::unordered_map<uint64_t, SmDsResourceRec> ds_res_bindings;    // v1.3: key = hash(ds, binding) -> bindless/BDA rec
     std::atomic<uint64_t> ds_res_gen{1};                              // v1.3f: invalidates per-CB lock-free material MRU cache
-    std::unordered_map<VkDescriptorSet, std::vector<SmImage*>> ds_bound_imgs;
     struct SmDsBufRange {
         VkBuffer     buf = VK_NULL_HANDLE;
         VkDeviceSize off = 0;
@@ -1319,17 +1327,24 @@ struct SmDevice {
         uint8_t      is_ubo = 0;
         uint8_t      is_array = 0;
     };
-    struct SmDsDagMeta {
+    struct SmDsResEntry { uint32_t binding; SmDsResourceRec rec; };
+    struct SmDsDynEntry { uint32_t binding; SmDsBufBinding  rec; };
+    // v2.0 Step 4.3B: Consolidated per-DS metadata with recycled free-list (1 hash lookup per vkUpdateDescriptorSets, 0 malloc/free!)
+    struct SmDsMeta {
+        std::vector<SmDsResEntry> res;
+        std::vector<SmDsDynEntry> dyn;
+        std::vector<SmImage*>     imgs;
         std::vector<SmDsBufRange> bufs;
         bool has_storage_img = false;
+        bool mat_cached = false;
+        bool dyn_cached = false;
+        void clear() { res.clear(); dyn.clear(); imgs.clear(); bufs.clear(); has_storage_img = false; mat_cached = false; dyn_cached = false; }
     };
-    std::unordered_map<VkDescriptorSet, SmDsDagMeta> ds_dag_meta;
+    std::unordered_map<VkDescriptorSet, SmDsMeta*> ds_meta_map;
+    std::vector<SmDsMeta*> ds_meta_free;
     std::unordered_map<uint32_t, VkFormatFeatureFlags> linear_fmt_feats;
     std::unordered_map<uint32_t, VkFormatFeatureFlags> optimal_fmt_feats;
     std::unordered_map<VkDeviceMemory, VkMemoryPropertyFlags> mem_props_map;
-    std::unordered_map<VkBufferView, SmBuffer*> buf_view_map;
-    std::unordered_map<VkBufferView, uint8_t>   buf_view_kind; // 0=float/norm, 1=uint, 2=sint
-    std::unordered_map<VkBufferView, std::pair<VkDeviceSize, VkDeviceSize>> buf_view_range;
     struct SmMemRange { VkDeviceMemory mem; VkDeviceSize start, end; };
     std::vector<SmBuffer*> idx_cache_bufs;
     std::vector<SmMemRange> bda_queried_ranges; // protected by dev->mtx; exact memory-alias tracking for BDA hazard
@@ -1381,18 +1396,19 @@ struct SmBatchedDraw {
     float min_db = 0.0f, max_db = 1.0f;
     VkPipeline vs_pipe = VK_NULL_HANDLE;
     VkPipelineLayout vs_layout = VK_NULL_HANDLE;
+    uint64_t vs_run_key = 0;
     uint32_t sm_set_index = 0;
     VkDescriptorSet vs_ds = VK_NULL_HANDLE;
-    VkDescriptorSet app_sets[8] = {VK_NULL_HANDLE};
+    VkDescriptorSet app_sets[8];
     uint32_t app_set_mask = 0;
-    static constexpr uint32_t MAX_DYN = 16u;
-    uint32_t app_dyn_cnt[8] = {0};
-    uint32_t app_dyn_off[8][MAX_DYN] = {{0}};
-    uint8_t push_data[256] = {0};
+    static constexpr uint32_t MAX_DYN = 8u;
+    uint32_t app_dyn_cnt[8];
+    uint32_t app_dyn_off[8][MAX_DYN];
+    uint8_t push_data[256];
     uint32_t push_size = 0;
     uint32_t fs_dyn_ubo_byte_off = 0;
     uint32_t vs_dyn_ubo_byte_off = 0;
-    SmBindlessMatEntry mat_entry{};
+    SmBindlessMatEntry mat_entry;
     bool has_mat_entry = false;
     const SmPipeline* vs_owner_pipe = nullptr;
     const SmPipelineLayout* vs_pl = nullptr;
@@ -1543,7 +1559,7 @@ struct SmWaveRtJob {
     SmImage*        col_imgs[SM_MAX_MRT] = {};
     int16_t         tx0 = 0, ty0 = 0, tx1 = 0, ty1 = 0;
     std::vector<SmWaveMatRec> mats;
-    struct SmWaveBufRange { VkBuffer buf; VkDeviceSize off; VkDeviceSize end; };
+    struct SmWaveBufRange { VkBuffer buf; VkDeviceSize off; VkDeviceSize end; bool is_texel_slab = false; };
     std::vector<SmWaveBufRange> fs_read_bufs;
     bool            war_xfer_synced = false; // true iff an explicit FRAGMENT_SHADER->TRANSFER execution barrier occurred since queued
 };
@@ -1568,6 +1584,7 @@ struct SmCommandBuffer {
     uint32_t deferred_rp_col_lays[SM_MAX_MRT] = {};
     // v2.0 Pillar B: Single-Queue Barrierless Hopper CWD Multi-Slot Wave Engine
     std::vector<SmWaveRtJob> wave_rt_jobs;
+    std::vector<SmWaveRtJob::SmWaveBufRange> wave_ring_writes; // disjoint 64KB-aligned ring-slab copies since last flush
     uint32_t wave_busy_slot_mask = 0u;
     uint32_t wave_next_slot = 1u;
     uint32_t wave_rp_slot_op = 0u;
@@ -1679,6 +1696,24 @@ struct SmCommandBuffer {
     VkDescriptorSet vs_ds_mru_val[32] = {VK_NULL_HANDLE};
     uint64_t ind_ds_mru_key[16] = {0};
     VkDescriptorSet ind_ds_mru_val[16] = {VK_NULL_HANDLE};
+    // v2.0 Step 4.2: 1-entry zero-hash VS & IndPrep DS fast caches
+    VkDescriptorSet last_vs_ds = VK_NULL_HANDLE;
+    uint32_t last_vs_rslot = 0xFFFFFFFFu;
+    uint32_t last_vs_vb_mask = 0u;
+    VkBuffer last_vs_clip_buf = VK_NULL_HANDLE;
+    VkBuffer last_vs_tri_buf = VK_NULL_HANDLE;
+    VkBuffer last_vs_idx_buf = VK_NULL_HANDLE;
+    VkBuffer last_vs_dyn_buf = VK_NULL_HANDLE;
+    VkBuffer last_vs_vbs[SM_MAX_VTX_BINDINGS] = {VK_NULL_HANDLE};
+    VkDescriptorSet last_ind_ds = VK_NULL_HANDLE;
+    uint32_t last_ind_rslot = 0xFFFFFFFFu;
+    VkBuffer last_ind_tc_buf = VK_NULL_HANDLE;
+    VkBuffer last_ind_buf = VK_NULL_HANDLE;
+    VkBuffer last_ind_cnt_buf = VK_NULL_HANDLE;
+    VkBuffer last_ind_cond_buf = VK_NULL_HANDLE;
+    // v2.0 Step 4.3: 64-slot CB-local draw_cursor slab (64x fewer global atomic cacheline bounces!)
+    uint32_t draw_cursor_cur = 0u;
+    uint32_t draw_cursor_end = 0u;
 
     // v2.0 Lock-free per-CB 64-entry Dynamic-Offset-Aware Bindless Material Cache
     // Keyed by (pipe, set_mask, sets[0..3]) ignoring gfx_dyn_offs so per-draw dynamic UBO offset
@@ -1753,11 +1788,16 @@ struct SmCommandBuffer {
     SmDrawBatch batch;
     // v1.4 Render-Pass Multi-Bucket Opaque-First / Discard-Second Reordering Pool (eliminates K=1 fragmentation!)
     std::vector<SmDrawBatch> rp_buckets;
+    std::vector<SmDrawBatch> rp_bucket_pool; // v2.0 Step 4.2: preserve draws capacity across flushes (0 mmap/munmap page faults!)
+    uint64_t rp_bucket_hash[128] = {0};
+    uint32_t rp_bucket_slot[128] = {0};
+    uint32_t rp_last_bk = 0u;
     uint64_t rp_pool_key = 0;
     bool     rp_pool_reorderable = false;
     uint32_t rp_pool_draws = 0;
     // v1.4d Strict-Order Multi-FS BlendPeel Pool (coalesces heterogeneous blended decals/UI in exact API draw order!)
     std::vector<SmDrawBatch> blend_mats;
+    std::vector<SmDrawBatch> blend_mat_pool;
     std::vector<std::pair<uint16_t, uint16_t>> blend_order;
     uint64_t blend_pool_key = 0;
     uint32_t blend_accum_verts = 0;

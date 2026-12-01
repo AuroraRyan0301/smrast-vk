@@ -528,9 +528,10 @@ bool sm_init_raster_engine(SmDevice* dev) {
                     dev_vram = std::max<uint64_t>(dev_vram, dev->pd->mem_props.memoryHeaps[hi].size);
             }
         }
-        R.num_slots = (dev_vram >= (64ULL << 30)) ? SM_MAX_RASTER_SLOTS
+        R.num_slots = (dev_vram >= (80ULL << 30)) ? SM_MAX_RASTER_SLOTS
+                    : ((dev_vram >= (64ULL << 30)) ? std::min<uint32_t>(12u, SM_MAX_RASTER_SLOTS)
                     : ((dev_vram >= (48ULL << 30)) ? std::min<uint32_t>(8u, SM_MAX_RASTER_SLOTS)
-                    : ((dev_vram >= (24ULL << 30)) ? std::min<uint32_t>(4u, SM_MAX_RASTER_SLOTS) : 1u));
+                    : ((dev_vram >= (24ULL << 30)) ? std::min<uint32_t>(4u, SM_MAX_RASTER_SLOTS) : 1u)));
         if (const char* senv = getenv("SMRAST_NUM_SLOTS"); senv && senv[0]) {
             R.num_slots = (uint32_t)std::clamp(atoi(senv), 1, (int)SM_MAX_RASTER_SLOTS);
         }
@@ -917,16 +918,16 @@ bool sm_ensure_vis_size(SmDevice* dev, uint32_t w, uint32_t h, uint32_t slot_idx
     // Avoid repeated small reallocations on slots 1..N-1:
     //  - <512px (unit tests / 64x64 cascades): floor at 512x512 (~42 MB) so 6-layer sp_bpeel & K_MAX=31 light batches work identically!
     //  - >=512px (real games like 1280x720 / 2048x2048): snap to 4096x4096 on >=48 GiB GPUs (else 2048x2048) for full parity with Slot 0!
+    uint64_t dev_vram_vis = 0;
+    if (dev->pd) {
+        for (uint32_t hi = 0; hi < dev->pd->mem_props.memoryHeapCount; ++hi) {
+            if (dev->pd->mem_props.memoryHeaps[hi].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                dev_vram_vis = std::max<uint64_t>(dev_vram_vis, dev->pd->mem_props.memoryHeaps[hi].size);
+        }
+    }
     if (slot_idx > 0u) {
         if (nw >= 512u || nh >= 512u) {
-            uint64_t dev_vram = 0;
-            if (dev->pd) {
-                for (uint32_t hi = 0; hi < dev->pd->mem_props.memoryHeapCount; ++hi) {
-                    if (dev->pd->mem_props.memoryHeaps[hi].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
-                        dev_vram = std::max<uint64_t>(dev_vram, dev->pd->mem_props.memoryHeaps[hi].size);
-                }
-            }
-            uint32_t snap = (dev_vram >= (48ULL << 30)) ? 4096u : 2048u;
+            uint32_t snap = (dev_vram_vis >= (48ULL << 30)) ? 4096u : 2048u;
             if (nw < snap) nw = snap;
             if (nh < snap) nh = snap;
         } else {
@@ -944,7 +945,11 @@ bool sm_ensure_vis_size(SmDevice* dev, uint32_t w, uint32_t h, uint32_t slot_idx
     uint64_t new_vis_bda = 0, new_tc_bda = 0, new_tb_bda = 0, new_at_bda = 0;
     uint64_t new_vis_cu_ptr = 0; void* new_vis_cu_ext = nullptr; VkDeviceSize new_vis_mem_sz = 0;
     bool exp_fd = (slot_idx == 0u);
-    if (!create_buf(dev, (VkDeviceSize)nw * nh * 8, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, new_vis, new_vis_m, nullptr, 0, &new_vis_bda,
+    // Slot 0 gets 32M pixels (256 MB) on >=24 GiB GPUs so DeferredLightBatch reaches full K_MAX=31 at 720p/1080p!
+    const uint64_t new_vis_cap_px = (slot_idx == 0u && dev_vram_vis >= (24ULL << 30))
+                                    ? std::max<uint64_t>((uint64_t)nw * (uint64_t)nh, 32ULL * 1024ULL * 1024ULL)
+                                    : (uint64_t)nw * (uint64_t)nh;
+    if (!create_buf(dev, (VkDeviceSize)new_vis_cap_px * 8ULL, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, new_vis, new_vis_m, nullptr, 0, &new_vis_bda,
                     exp_fd, exp_fd ? &new_vis_cu_ptr : nullptr, exp_fd ? &new_vis_cu_ext : nullptr, exp_fd ? &new_vis_mem_sz : nullptr)) return false;
     if (!create_buf(dev, (VkDeviceSize)(num_tiles * 2 + 16) * 4, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, new_tc, new_tc_m, nullptr, 0, &new_tc_bda)) return false;
     if (!create_buf(dev, (VkDeviceSize)num_tiles * SM_MAX_TRIS_PER_TILE * 4, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, new_tb, new_tb_m, nullptr, 0, &new_tb_bda)) return false;
@@ -1021,6 +1026,7 @@ bool sm_ensure_vis_size(SmDevice* dev, uint32_t w, uint32_t h, uint32_t slot_idx
             R.retired_bufs.push_back({S.active_tiles_buf, S.active_tiles_mem});
         }
         S.vis_buf = new_vis; S.vis_mem = new_vis_m; S.vis_bda = new_vis_bda;
+        S.vis_cap_px = new_vis_cap_px;
         if (exp_fd) { S.vis_cu_ptr = new_vis_cu_ptr; S.vis_cu_ext = new_vis_cu_ext; S.vis_mem_sz = new_vis_mem_sz; }
         S.tile_count_buf = new_tc; S.tile_count_mem = new_tc_m; S.tile_count_bda = new_tc_bda;
         S.tile_bins_buf = new_tb; S.tile_bins_mem = new_tb_m; S.tile_bins_bda = new_tb_bda;
