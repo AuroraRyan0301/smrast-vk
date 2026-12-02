@@ -154,35 +154,40 @@ P0_NANITE:
     setp.eq.u32 %p1, %r8, 0;
     @%p1 bra PHASE1_START;
     and.b32 %r14, %r8, 255;       // M
-    min.u32 %r14, %r14, 64;
+    min.u32 %r14, %r14, 128;
     shr.u32 %r15, %r8, 8;
     and.b32 %r15, %r15, 15;       // nlay
     min.u32 %r15, %r15, 6;
-    shl.b32 %r16, %r14, 2;        // M * 4
-    setp.ge.u32 %p1, %r10, %r16;
+    shl.b32 %r16, %r14, 2;        // M * 4 (up to 512)
+    mov.u32 %r21, %r10;           // w = lid
+P0_HDR_LOOP:
+    setp.ge.u32 %p1, %r21, %r16;
     @%p1 bra P0_D2M;
-        and.b32 %r17, %r10, 3;
+        and.b32 %r17, %r21, 3;
         setp.eq.u32 %p2, %r17, 1;
         setp.eq.u32 %p3, %r17, 2;
         or.pred %p2, %p2, %p3;
         selp.u32 %r18, 1, 0, %p2;
-        add.u32 %r17, %r10, 5120;
+        add.u32 %r17, %r21, 5120;
         mul.wide.u32 %rd8, %r17, 4;
         add.u64 %rd8, %rd5, %rd8;
         st.global.u32 [%rd8], %r18;
         mov.u32 %r19, 1;          // lay = 1
 P0_LAY_LOOP:
         setp.ge.u32 %p2, %r19, %r15;
-        @%p2 bra P0_D2M;
+        @%p2 bra P0_HDR_NEXT;
         sub.u32 %r20, %r19, 1;
-        shl.b32 %r20, %r20, 8;    // (lay - 1) * 256
+        shl.b32 %r20, %r20, 9;    // (lay - 1) * 512
         add.u32 %r20, %r20, 6144;
-        add.u32 %r20, %r20, %r10;
+        add.u32 %r20, %r20, %r21;
         mul.wide.u32 %rd8, %r20, 4;
         add.u64 %rd8, %rd5, %rd8;
         st.global.u32 [%rd8], %r18;
         add.u32 %r19, %r19, 1;
         bra P0_LAY_LOOP;
+P0_HDR_NEXT:
+        add.u32 %r21, %r21, 256;
+        bra P0_HDR_LOOP;
 
 P0_D2M:
     add.u32 %r14, %r2, 3;
@@ -205,7 +210,7 @@ P0_D2M_IN:
     add.u64 %rd8, %rd1, %rd8;
     ld.global.nc.u32 %r21, [%rd8+20]; // word 5 (topo_code | (mat_id << 16))
     shr.u32 %r21, %r21, 16;
-    and.b32 %r21, %r21, 63;
+    and.b32 %r21, %r21, 127;
     shl.b32 %r22, %r18, 3;        // ln * 8
     shl.b32 %r21, %r21, %r22;
     or.b32 %r17, %r17, %r21;
@@ -273,6 +278,7 @@ HAVE_DRAW:
     add.u64 %rd9, %rd4, %rd9;     // vs_ubo_slot_ptr = vs_ubo + vslot*256
 
     setp.eq.u32 %p2, %r16, 0xFFFFFFFF; // is_direct?
+    not.pred %p15, %p2;                 // %p15 = is_indirect (live across Phase 1!)
     @!%p2 bra DO_INDIRECT_PARSE;
 
     // Direct draw merged in batch: reuse pre-populated CPU counts (scalar loads: +92 is 4B-aligned!)
@@ -443,18 +449,13 @@ CC_DONE:
     selp.u32 %r28, %r31, 0, %p3;  // first_idx = is_idx ? fv : 0
     selp.u32 %r39, 0, %r31, %p3;  // first_vert = is_idx ? 0 : fv
 
-    // Write indirect draw args to vs_ubo (Lane 0 only! Culled draws only write word 0 = 0!)
+    // Culled indirect draw: write vs_ubo[0] = 0 immediately; live indirect vs_ubo writes
+    // are deferred to STORE_DRAW_COUNTS_L0 AFTER idx_cache probe so fence.acq_rel.gpu
+    // never stalls waiting for 4 global vs_ubo stores to drain to L2, and vs_ubo[4] is written once!
     setp.ne.u32 %p3, %r12, 0;
     @%p3 bra AFTER_IND_PARSE;
     setp.eq.u32 %p3, %r24, 0;
-    @!%p3 bra ST_VS_IND_LIVE;
-        st.global.u32 [%rd9+0], 0;
-        bra AFTER_IND_PARSE;
-ST_VS_IND_LIVE:
-    st.global.u32 [%rd9+4],  %r39; // first_vert
-    st.global.u32 [%rd9+8],  %r33; // first_inst
-    st.global.u32 [%rd9+16], %r28; // first_idx
-    st.global.u32 [%rd9+20], %r32; // vertex_offset
+    @%p3 st.global.u32 [%rd9+0], 0;
 
 AFTER_IND_PARSE:
     // Culled indirect draw (tv == 0): skip mega_idx load/store completely!
@@ -813,14 +814,14 @@ CHK_PROFITABLE:
 
     // Profitable! Activate indexed VS vertex reuse!
     or.b32 %r40, %r40, 16;
-    st.global.u32 [%rd14+12], %r28; // ib[3] = orig first_idx
-    st.global.u32 [%rd14+16], %r40; // ib[4] = fl | 16
-    st.global.u32 [%rd14+20], %r63; // ib[5] = gmin
-    st.global.u32 [%rd14+24], %r67; // ib[6] = span
+    st.global.u32    [%rd14+12], %r28;          // ib[3] = orig first_idx
+    st.global.v2.u32 [%rd14+16], {%r40, %r63};  // ib[4..5] = {fl | 16, gmin} (16B-aligned!)
+    st.global.u32    [%rd14+24], %r67;          // ib[6] = span
     mul.lo.u32 %r24, %r67, %r42;    // tv = span * inst_c
     mov.u32 %r27, %r67;             // vpi = span
     st.global.u32 [%rd9+12], 4;     // vs_ubo[3] = indexed = 4u
-    st.global.u32 [%rd9+16], %r63;  // vs_ubo[4] = first_index = gmin
+    mov.u32 %r28, %r63;             // indirect path writes {gmin, vo} once at STORE_DRAW_COUNTS_L0!
+    @!%p15 st.global.u32 [%rd9+16], %r63; // direct draw updates vs_ubo[4] = gmin directly
     bra STORE_DRAW_COUNTS_L0;
 
 NOT_PROFITABLE:
@@ -842,12 +843,17 @@ STORE_DRAW_COUNTS:
     setp.ne.u32 %p8, %r12, 0;
     @%p8 bra STEAL_LOOP;
 STORE_DRAW_COUNTS_L0:
+    setp.ne.u32 %p8, %r24, 0;
+    and.pred %p8, %p8, %p15;        // live indirect draw -> flush deferred vs_ubo stores now!
+    @!%p8 bra SKIP_VS_IND_ST;
+        st.global.u32    [%rd9+4],  %r39;        // first_vert
+        st.global.u32    [%rd9+8],  %r33;        // first_inst
+        st.global.v2.u32 [%rd9+16], {%r28, %r32}; // {first_idx (or gmin), vertex_offset} (16B-aligned!)
+SKIP_VS_IND_ST:
     max.u32 %r26, %r26, 1;        // max(tpi, 1)
     max.u32 %r27, %r27, 1;        // max(vpi, 1)
-    st.global.u32 [%rd8+92],  %r24; // mb[23] = tv
-    st.global.u32 [%rd8+96],  %r25; // mb[24] = tt
-    st.global.u32 [%rd8+100], %r26; // mb[25] = tpi
-    st.global.u32 [%rd8+104], %r27; // mb[26] = vpi
+    st.global.u32    [%rd8+92], %r24;             // mb[23] = tv
+    st.global.v4.u32 [%rd8+96], {%r25, %r26, %r27, 0}; // mb[24..27] = {tt, tpi, vpi, 0} (16B-aligned!)
     bra STEAL_LOOP;
 
     // ------------------------------------------------------------------------
@@ -960,10 +966,8 @@ P3_WRITE_LOOP:
     add.u32 %r22, %r1, %r21;
     mul.wide.u32 %rd8, %r22, 128;
     add.u64 %rd8, %rd1, %rd8;
-    ld.global.u32 %r33, [%rd8+92];  // orig_tv
-    ld.global.u32 %r34, [%rd8+96];  // orig_tt
-    ld.global.u32 %r35, [%rd8+100]; // tpi
-    ld.global.u32 %r36, [%rd8+104]; // vpi
+    ld.global.u32    %r33,                     [%rd8+92]; // orig_tv
+    ld.global.v4.u32 {%r34, %r35, %r36, %r39}, [%rd8+96]; // orig_tt, tpi, vpi, _ (16B-aligned!)
 
     min.u32 %r37, %r31, %r4;      // vb = min(my_v_off, max_verts)
     min.u32 %r38, %r32, %r5;      // tb = min(my_t_off, max_tris)
@@ -973,8 +977,7 @@ P3_WRITE_LOOP:
     setp.ne.u32 %p2, %r39, 0;
     @%p2 bra P3_LIVE_DRAW;
         st.global.u32 [%rd8+108], %r37; // mb[27] = vb
-        st.global.u32 [%rd8+112], %r38; // mb[28] = tb
-        st.global.u32 [%rd8+116], %r38; // mb[29] = tb
+        st.global.v2.u32 [%rd8+112], {%r38, %r38}; // mb[28..29] = tb, tb (16B-aligned!)
         st.global.u32 [%rd8+120], %r37; // mb[30] = vb
         mov.u32 %r31, %r37;
         mov.u32 %r32, %r38;
@@ -998,8 +1001,7 @@ P3_LIVE_DRAW:
     @%p2 st.global.u32 [%rd8+92], %r40;
     @%p2 st.global.u32 [%rd8+96], %r41;
     st.global.u32 [%rd8+108], %r37; // mb[27] = vb
-    st.global.u32 [%rd8+112], %r38; // mb[28] = tb
-    st.global.u32 [%rd8+116], %r32; // mb[29] = tb + tt
+    st.global.v2.u32 [%rd8+112], {%r38, %r32}; // mb[28..29] = tb, tb+tt (16B-aligned!)
     st.global.u32 [%rd8+120], %r31; // mb[30] = vb + tv
 
     ld.global.nc.u32 %r44, [%rd8+12]; // vslot
@@ -1159,35 +1161,40 @@ S_P0_NANITE:
     setp.eq.u32 %p1, %r8, 0;
     @%p1 bra S_P1_INIT;
     and.b32 %r14, %r8, 255;
-    min.u32 %r14, %r14, 64;
+    min.u32 %r14, %r14, 128;
     shr.u32 %r15, %r8, 8;
     and.b32 %r15, %r15, 15;
     min.u32 %r15, %r15, 6;
     shl.b32 %r16, %r14, 2;
-    setp.ge.u32 %p1, %r10, %r16;
+    mov.u32 %r21, %r10;
+S_P0_HDR_LOOP:
+    setp.ge.u32 %p1, %r21, %r16;
     @%p1 bra S_P0_D2M;
-        and.b32 %r17, %r10, 3;
+        and.b32 %r17, %r21, 3;
         setp.eq.u32 %p2, %r17, 1;
         setp.eq.u32 %p3, %r17, 2;
         or.pred %p2, %p2, %p3;
         selp.u32 %r18, 1, 0, %p2;
-        add.u32 %r17, %r10, 5120;
+        add.u32 %r17, %r21, 5120;
         mul.wide.u32 %rd8, %r17, 4;
         add.u64 %rd8, %rd5, %rd8;
         st.global.u32 [%rd8], %r18;
         mov.u32 %r19, 1;
 S_P0_LAY_LOOP:
         setp.ge.u32 %p2, %r19, %r15;
-        @%p2 bra S_P0_D2M;
+        @%p2 bra S_P0_HDR_NEXT;
         sub.u32 %r20, %r19, 1;
-        shl.b32 %r20, %r20, 8;
+        shl.b32 %r20, %r20, 9;
         add.u32 %r20, %r20, 6144;
-        add.u32 %r20, %r20, %r10;
+        add.u32 %r20, %r20, %r21;
         mul.wide.u32 %rd8, %r20, 4;
         add.u64 %rd8, %rd5, %rd8;
         st.global.u32 [%rd8], %r18;
         add.u32 %r19, %r19, 1;
         bra S_P0_LAY_LOOP;
+S_P0_HDR_NEXT:
+        add.u32 %r21, %r21, 256;
+        bra S_P0_HDR_LOOP;
 
 S_P0_D2M:
     add.u32 %r14, %r2, 3;
@@ -1210,7 +1217,7 @@ S_P0_D2M_IN:
     add.u64 %rd8, %rd1, %rd8;
     ld.global.nc.u32 %r21, [%rd8+20];
     shr.u32 %r21, %r21, 16;
-    and.b32 %r21, %r21, 63;
+    and.b32 %r21, %r21, 127;
     shl.b32 %r22, %r18, 3;
     shl.b32 %r21, %r21, %r22;
     or.b32 %r17, %r17, %r21;
@@ -2244,21 +2251,23 @@ static const char* kPtxPainter64Fine = R"PTX(
     .param .u32 p_meta_idx
 )
 .maxntid 128, 1, 1
-.minnctapersm 4
 {
     .shared .align 16 .b8  s_e0[2048];     // 128 * 16B
     .shared .align 16 .b8  s_e1[2048];     // 128 * 16B
     .shared .align 16 .b8  s_e2[2048];     // 128 * 16B
     .shared .align 16 .b8  s_bbox[2048];   // 128 * 16B
+    .shared .align 16 .b8  s_zinv[2048];   // 128 * 16B: {v0.z, v1.z, v2.z, inv_area} (dtest mode)
     .shared .align 4  .u32 s_tid_tl[128];  // 512B
+    .shared .align 4  .u32 s_tkey[128];    // 512B: tri_best_dkey (pre-edge depth early-reject!)
     .shared .align 4  .u32 s_wcnt[4];      // 16B
     .shared .align 8  .u64 s_wbest[64];    // 512B (4 warps x 16 pixels)
     .shared .align 8  .u64 s_orig[16];     // 128B
+    .shared .align 4  .f32 s_refd[16];     // 64B (per-pixel ref_d in dtest mode)
 
     .reg .u64 %rd<18>;
-    .reg .u32 %r<76>;
-    .reg .f32 %f<48>;
-    .reg .pred %p<22>;
+    .reg .u32 %r<84>;
+    .reg .f32 %f<54>;
+    .reg .pred %p<24>;
 
     ld.param.u64 %rd1, [p_tris];
     ld.param.u64 %rd2, [p_tile_counts];
@@ -2312,6 +2321,16 @@ static const char* kPtxPainter64Fine = R"PTX(
     mov.u32 %r41, 1;
     shl.b32 %r26, %r41, %r40;     // my_bit32
 
+    // Depth test mode predicates (%p15 = dtest && dop in {1,3,4,6}, %p16 = greater_wins, %p17 = strict LESS/GREATER)
+    and.b32 %r40, %r6, 8;
+    shr.u32 %r41, %r6, 4; and.b32 %r41, %r41, 7;
+    setp.eq.u32 %p16, %r41, 4; setp.eq.u32 %p5, %r41, 6; or.pred %p16, %p16, %p5;
+    setp.eq.u32 %p6,  %r41, 1; setp.eq.u32 %p7, %r41, 3; or.pred %p6,  %p6,  %p7;
+    or.pred %p15, %p16, %p6;
+    setp.ne.u32 %p5, %r40, 0;
+    and.pred %p15, %p15, %p5;
+    setp.eq.u32 %p17, %r41, 1; setp.eq.u32 %p5, %r41, 4; or.pred %p17, %p17, %p5;
+
     // Depth bounds check (if flags & 262144)
     and.b32 %r40, %r6, 262144;
     setp.ne.u32 %p3, %r40, 0;
@@ -2329,14 +2348,23 @@ P64F_LD_ORIG:
     setp.ge.u32 %p5, %r10, 16;
     @%p5 bra P64F_ORIG_BAR;
         mov.u64 %rd9, 0xFFFFFFFFFFFFFFFF;
+        selp.f32 %f46, 0f00000000, 0f3F800000, %p16;
         @!%p2 bra P64F_ST_ORIG;
             mul.wide.u32 %rd8, %r23, 8;
             add.u64 %rd8, %rd4, %rd8;
             ld.global.u64 %rd9, [%rd8];
+            @!%p15 bra P64F_ST_ORIG;
+            mul.wide.u32 %rd8, %r23, 4;
+            add.u64 %rd8, %rd5, %rd8;
+            ld.global.f32 %f46, [%rd8];
 P64F_ST_ORIG:
         shl.b32 %r40, %r14, 3;
         mov.u32 %r41, s_orig; add.u32 %r41, %r41, %r40;
         st.shared.u64 [%r41], %rd9;
+        @!%p15 bra P64F_ORIG_BAR;
+        shl.b32 %r40, %r14, 2;
+        mov.u32 %r41, s_refd; add.u32 %r41, %r41, %r40;
+        st.shared.f32 [%r41], %f46;
 P64F_ORIG_BAR:
     bar.sync 0;
 
@@ -2344,6 +2372,10 @@ P64F_ORIG_BAR:
     mov.u32 %r41, s_orig; add.u32 %r41, %r41, %r40;
     ld.shared.u64 %rd9, [%r41];   // orig_vis
     mov.u64 %rd10, %rd9;          // best
+    mov.f32 %f45, 0f3F800000;
+    mov.f32 %f46, 0f3F800000;
+    mov.u32 %r30, 0;
+    @%p15 bra P64F_INIT_DTEST;
     setp.ne.u64 %p5, %rd10, 0xFFFFFFFFFFFFFFFF;
     and.pred %p5, %p5, %p2;
     cvt.u32.u64 %r27, %rd10;
@@ -2355,6 +2387,36 @@ P64F_ORIG_BAR:
     redux.sync.min.u32 %r30, %r32, 0xffffffff; // subtile_min_tid_p1
     setp.eq.u32 %p5, %r30, 0xFFFFFFFF;
     @%p5 bra P64F_EXIT;
+    bra P64F_INIT_DONE;
+
+P64F_INIT_DTEST:
+    vote.sync.any.pred %p5, %p4, 0xffffffff;
+    @!%p5 bra P64F_EXIT;
+    shl.b32 %r40, %r14, 2;
+    mov.u32 %r41, s_refd; add.u32 %r41, %r41, %r40;
+    ld.shared.f32 %f46, [%r41];   // ref_d
+    mov.f32 %f45, %f46;           // best_d = ref_d
+    setp.ne.u64 %p5, %rd10, 0xFFFFFFFFFFFFFFFF;
+    and.pred %p5, %p5, %p2;
+    @!%p5 bra P64F_INIT_DKEY;
+        shr.u64 %rd8, %rd10, 32; cvt.u32.u64 %r40, %rd8;
+        setp.le.u32 %p6, %r40, 0x3F800000;
+        @!%p6 bra P64F_INIT_DKEY;
+        sub.u32 %r41, 0x3F800000, %r40;
+        selp.u32 %r40, %r41, %r40, %p16;
+        mov.b32 %f47, %r40;
+        min.f32 %f48, %f46, %f47;
+        max.f32 %f49, %f46, %f47;
+        selp.f32 %f45, %f49, %f48, %p16;
+P64F_INIT_DKEY:
+    max.f32 %f47, %f45, 0f00000000;
+    min.f32 %f47, %f47, 0f3F800000;
+    mov.b32 %r27, %f47; and.b32 %r27, %r27, 0x7FFFFFFF;
+    sub.u32 %r40, 0x3F800000, %r27;
+    selp.u32 %r27, %r40, %r27, %p16; // best_hi (d_key)
+    setp.eq.f32 %p5, %f45, %f45;
+    selp.u32 %r27, %r27, 0x3F800000, %p5;
+P64F_INIT_DONE:
 
     cvt.rn.f32.u32 %f4, %r19;                     // sx0_f
     cvt.rn.f32.u32 %f5, %r20;                     // sy0_f
@@ -2406,9 +2468,11 @@ P64F_MAIN_LOOP:
     add.u32 %r38, %r37, 128;
     min.u32 %r38, %r38, %r1;      // end_excl = min(base + 128, tri_count)
 
-    // Strict Descending Coverage Early-Exit: all active pixels already have best_tid >= end_excl - 1!
+    // Strict Descending Coverage Early-Exit (painter mode only): all active pixels already have best_tid >= end_excl - 1!
+    @%p15 bra P64F_AFTER_PEARLY;
     setp.ge.u32 %p5, %r30, %r38;
     @%p5 bra P64F_WRITE_VIS;
+P64F_AFTER_PEARLY:
 
     // Uniform 4-chunk chunk_or check (0 barriers, 0 mask8 loads on empty 128-tri blocks!)
     shl.b32 %r39, %r36, 2;        // c0 = c4 * 4
@@ -2446,10 +2510,12 @@ P64F_MAIN_LOOP:
 
 P64F_BATCH_COMMON:
     @!%p10 bra P64F_BALLOT;
-    // Early-cull BEFORE TriSetup HBM3 load: skip if tid + 1 <= subtile_min_tid_p1!
+    // Early-cull BEFORE TriSetup HBM3 load (painter mode only): skip if tid + 1 <= subtile_min_tid_p1!
+    @%p15 bra P64F_LOAD_AABB;
     add.u32 %r42, %r41, 1;
     setp.gt.u32 %p10, %r42, %r30;
     @!%p10 bra P64F_BALLOT;
+P64F_LOAD_AABB:
 
     mul.wide.u32 %rd11, %r41, 80;
     add.u64 %rd11, %rd1, %rd11;
@@ -2539,6 +2605,18 @@ P64F_COMPACT:
     mov.u32 %r48, s_e2; add.u32 %r48, %r48, %r47; st.shared.v4.f32 [%r48], {%f37, %f38, %f39, %f40};
 
     mov.u32 %r48, s_bbox; add.u32 %r48, %r48, %r47; st.shared.v4.f32 [%r48], {%f11, %f12, %f15, %f16};
+    @!%p15 bra P64F_ST_TIDTL;
+        mov.u32 %r48, s_zinv; add.u32 %r48, %r48, %r47; st.shared.v4.f32 [%r48], {%f19, %f23, %f27, %f10};
+        min.f32 %f35, %f19, %f23; min.f32 %f35, %f35, %f27;
+        max.f32 %f36, %f19, %f23; max.f32 %f36, %f36, %f27;
+        selp.f32 %f35, %f36, %f35, %p16;
+        max.f32 %f35, %f35, 0f00000000; min.f32 %f35, %f35, 0f3F800000;
+        mov.b32 %r42, %f35; and.b32 %r42, %r42, 0x7FFFFFFF;
+        sub.u32 %r43, 0x3F800000, %r42;
+        selp.u32 %r42, %r43, %r42, %p16; // tri_best_dkey
+        shl.b32 %r43, %r46, 2;
+        mov.u32 %r48, s_tkey; add.u32 %r48, %r48, %r43; st.shared.u32 [%r48], %r42;
+P64F_ST_TIDTL:
     shl.b32 %r47, %r46, 2;
     mov.u32 %r48, s_tid_tl; add.u32 %r48, %r48, %r47; st.shared.u32 [%r48], %r44;
 
@@ -2552,10 +2630,19 @@ P64F_PIX_LOOP:
     setp.ge.u32 %p5, %r50, %r49;
     @%p5 bra P64F_MERGE;
     shl.b32 %r51, %r50, 2;
+    @!%p15 bra P64F_CHK_PTID;
+        mov.u32 %r52, s_tkey; add.u32 %r52, %r52, %r51; ld.shared.u32 %r55, [%r52];
+        setp.gt.u32 %p6, %r55, %r27;
+        @%p6 bra P64F_NEXT_TRI;
+        mov.u32 %r52, s_tid_tl; add.u32 %r52, %r52, %r51; ld.shared.u32 %r53, [%r52];
+        and.b32 %r54, %r53, 0x0FFFFFFF;
+        bra P64F_CHK_BBOX;
+P64F_CHK_PTID:
     mov.u32 %r52, s_tid_tl; add.u32 %r52, %r52, %r51; ld.shared.u32 %r53, [%r52];
     and.b32 %r54, %r53, 0x0FFFFFFF;
     setp.lt.u32 %p6, %r54, %r27;
     @%p6 bra P64F_NEXT_TRI;
+P64F_CHK_BBOX:
 
     shl.b32 %r51, %r50, 4;
     mov.u32 %r52, s_bbox; add.u32 %r52, %r52, %r51; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r52];
@@ -2589,6 +2676,38 @@ P64F_PIX_LOOP:
     @!%p6 setp.le.f32 %p7, %f44, 0f00000000;
     @%p7  bra P64F_NEXT_TRI;
 
+    @!%p15 bra P64F_PACK_PAINTER;
+        mov.u32 %r52, s_zinv; add.u32 %r52, %r52, %r51;
+        ld.shared.v4.f32 {%f47, %f48, %f49, %f50}, [%r52];
+        mul.f32 %f41, %f41, %f50;
+        mul.f32 %f43, %f43, %f50;
+        add.f32 %f44, %f41, %f43; sub.f32 %f44, 0f3F800000, %f44;
+        sub.f32 %f48, %f48, %f47; sub.f32 %f49, %f49, %f47;
+        fma.rn.f32 %f51, %f43, %f48, %f47;
+        fma.rn.f32 %f51, %f44, %f49, %f51;
+        max.f32 %f51, %f51, 0f00000000;
+        min.f32 %f51, %f51, 0f3F800000;
+        @%p16 bra P64F_DT_GT;
+            setp.gt.f32 %p6, %f51, %f45; @%p6 bra P64F_NEXT_TRI;
+            setp.ge.f32 %p7, %f51, %f46; and.pred %p7, %p7, %p17; @%p7 bra P64F_NEXT_TRI;
+            bra P64F_DT_PASS;
+P64F_DT_GT:
+            setp.lt.f32 %p6, %f51, %f45; @%p6 bra P64F_NEXT_TRI;
+            setp.le.f32 %p7, %f51, %f46; and.pred %p7, %p7, %p17; @%p7 bra P64F_NEXT_TRI;
+P64F_DT_PASS:
+        mov.b32 %r58, %f51;
+        and.b32 %r58, %r58, 0x7FFFFFFF;
+        sub.u32 %r59, 0x3F800000, %r58;
+        selp.u32 %r58, %r59, %r58, %p16;
+        mov.b64 %rd12, {%r54, %r58};
+        setp.lt.u64 %p6, %rd12, %rd10;
+        @!%p6 bra P64F_NEXT_TRI;
+            mov.u64 %rd10, %rd12;
+            mov.f32 %f45, %f51;
+            mov.u32 %r27, %r58;
+        bra P64F_NEXT_TRI;
+
+P64F_PACK_PAINTER:
     not.b32 %r58, %r54;
     mov.b64 %rd12, {%r54, %r58};
     setp.lt.u64 %p6, %rd12, %rd10;
@@ -2618,7 +2737,7 @@ P64F_MERGE:
 P64F_MERGE_BAR:
     bar.sync 0;
 
-    // 4-warp cross-merge into all 8 half-warps + 1-cycle redux.sync.min.u32 subtile_min_tid_p1!
+    // 4-warp cross-merge into all 8 half-warps + tight bound update!
     shl.b32 %r58, %r14, 3;
     mov.u32 %r59, s_wbest; add.u32 %r59, %r59, %r58;
     ld.shared.u64 %rd10, [%r59+0];
@@ -2626,6 +2745,7 @@ P64F_MERGE_BAR:
     ld.shared.u64 %rd12, [%r59+256]; min.u64 %rd10, %rd10, %rd12;
     ld.shared.u64 %rd12, [%r59+384]; min.u64 %rd10, %rd10, %rd12;
 
+    @%p15 bra P64F_MERGE_DTEST;
     setp.ne.u64 %p5, %rd10, 0xFFFFFFFFFFFFFFFF;
     and.pred %p5, %p5, %p2;
     cvt.u32.u64 %r27, %rd10;
@@ -2634,6 +2754,30 @@ P64F_MERGE_BAR:
     selp.u32 %r32, %r32, 0, %p5;
     selp.u32 %r32, %r32, 0xFFFFFFFF, %p4;
     redux.sync.min.u32 %r30, %r32, 0xffffffff;
+    bra P64F_BATCH_NEXT;
+
+P64F_MERGE_DTEST:
+    mov.f32 %f45, %f46;
+    setp.ne.u64 %p5, %rd10, 0xFFFFFFFFFFFFFFFF;
+    and.pred %p5, %p5, %p2;
+    @!%p5 bra P64F_MD_KEY;
+        shr.u64 %rd8, %rd10, 32; cvt.u32.u64 %r58, %rd8;
+        setp.le.u32 %p6, %r58, 0x3F800000;
+        @!%p6 bra P64F_MD_KEY;
+        sub.u32 %r59, 0x3F800000, %r58;
+        selp.u32 %r58, %r59, %r58, %p16;
+        mov.b32 %f47, %r58;
+        min.f32 %f48, %f46, %f47;
+        max.f32 %f49, %f46, %f47;
+        selp.f32 %f45, %f49, %f48, %p16;
+P64F_MD_KEY:
+    max.f32 %f47, %f45, 0f00000000;
+    min.f32 %f47, %f47, 0f3F800000;
+    mov.b32 %r27, %f47; and.b32 %r27, %r27, 0x7FFFFFFF;
+    sub.u32 %r58, 0x3F800000, %r27;
+    selp.u32 %r27, %r58, %r27, %p16;
+    setp.eq.f32 %p5, %f45, %f45;
+    selp.u32 %r27, %r27, 0x3F800000, %p5;
 
 P64F_BATCH_NEXT:
     @!%p19 bra P64F_MAIN_LOOP;
@@ -2651,6 +2795,526 @@ P64F_WRITE_VIS:
         st.global.u64 [%rd8], %rd10;
 
 P64F_EXIT:
+    ret;
+}
+)PTX";
+
+// ============================================================================
+// PTX MODULE 2C: hopper_depth64_fine (sm_90a, PTX 8.2, 64 CTAs x 64 threads = 8x8 Sub-Tile!)
+//   Dedicated Zero-Reduction, 100%-Active-Pixel Exact IEEE-754 Depth64 Fine Rasterizer for W<=64, H<=64:
+//     - Consumes hopper_painter64_bin's zero-atomic 64-bit exact 8x8 sub-tile bitmask + 32-tri chunk_or!
+//     - 64 CTAs (8x8 sub-tiles -> 82% of H20's 78 SMs!) x 64 threads (2 warps = 64 pixels, 0 idle threads!)
+//     - 0 SMEM tree reductions, 0 B .local, ~4.9 KB SMEM (.minnctapersm 8 -> 16 warps/SM!)
+//     - BATCH=64 2-warp ballot compaction + 1-load packed local 8x8 s_mb[64] + s_tkey[64] pre-edge early-Z
+//     - 1-cycle Hopper redux.sync.min/max.u32 live 2-warp sub-tile Hi-Z tightening!
+// ============================================================================
+static const char* kPtxDepth64Fine = R"PTX(
+.version 8.2
+.target sm_90a
+.address_size 64
+
+.visible .entry hopper_depth64_fine(
+    .param .u64 p_tris,
+    .param .u64 p_tile_counts,
+    .param .u64 p_tile_bins,
+    .param .u64 p_vis,
+    .param .u64 p_depth,
+    .param .u32 p_tri_count,
+    .param .u32 p_width,
+    .param .u32 p_height,
+    .param .u32 p_tiles_x,
+    .param .u32 p_tiles_y,
+    .param .u32 p_flags,
+    .param .f32 p_min_db,
+    .param .f32 p_max_db,
+    .param .u32 p_meta_idx
+)
+.maxntid 64, 1, 1
+.minnctapersm 8
+{
+    .shared .align 16 .b8  s_e0[1024];     // 64 * 16B: (ax, ay, dx, dy)
+    .shared .align 16 .b8  s_e1[1024];     // 64 * 16B
+    .shared .align 16 .b8  s_e2[1024];     // 64 * 16B
+    .shared .align 16 .b8  s_zinv[1024];   // 64 * 16B: (z0, z1, z2, inv_area)
+    .shared .align 4  .u32 s_tid_tl[64];   // 256B: tid[0..28] | tl0[29] | tl1[30] | tl2[31]
+    .shared .align 4  .u32 s_mb[64];       // 256B: cx0[0..2] | cx1[3..5] | cy0[6..8] | cy1[9..11]
+    .shared .align 4  .u32 s_tkey[64];     // 256B: tri depth-key for pre-edge early-Z reject
+    .shared .align 4  .u32 s_wcnt[2];      // 8B: 2-warp ballot counts
+    .shared .align 4  .u32 s_wz[4];        // 16B: 2-warp Hi-Z min/max
+    .shared .align 4  .u32 s_any;          // 4B: CTA active-pixel flag
+
+    .reg .u64 %rd<14>;
+    .reg .u32 %r<76>;
+    .reg .s32 %rs<8>;
+    .reg .f32 %f<52>;
+    .reg .pred %p<22>;
+
+    ld.param.u64 %rd1, [p_tris];
+    ld.param.u64 %rd2, [p_tile_counts];
+    ld.param.u64 %rd3, [p_tile_bins];
+    ld.param.u64 %rd4, [p_vis];
+    ld.param.u64 %rd5, [p_depth];
+
+    ld.param.u32 %r1, [p_tri_count];
+    ld.param.u32 %r2, [p_width];
+    ld.param.u32 %r3, [p_height];
+    ld.param.u32 %r4, [p_tiles_x];
+    ld.param.u32 %r5, [p_tiles_y];
+    ld.param.u32 %r6, [p_flags];
+    ld.param.u32 %r7, [p_meta_idx];
+    ld.param.f32 %f1, [p_min_db];
+    ld.param.f32 %f2, [p_max_db];
+
+    setp.eq.u32 %p1, %r1, 0;
+    @%p1 bra D64_EXIT;
+
+    // Decode depth op (LESS=1, LEQUAL=3, GREATER=4, GEQUAL=6) + depth_bounds
+    shr.u32 %r8, %r6, 4; and.b32 %r8, %r8, 7;
+    setp.eq.u32 %p16, %r8, 4; setp.eq.u32 %p1, %r8, 6; or.pred %p16, %p16, %p1; // %p16 = greater_wins
+    setp.eq.u32 %p17, %r8, 1; setp.eq.u32 %p1, %r8, 4; or.pred %p17, %p17, %p1; // %p17 = strict_ineq
+    and.b32 %r9, %r6, 262144; setp.ne.u32 %p18, %r9, 0;                          // %p18 = db_en
+
+    // Thread -> 8x8 pixel mapping (64 threads = 2 warps = 64 pixels!)
+    mov.u32 %r10, %tid.x;          // lid (0..63)
+    shr.u32 %r11, %r10, 5;         // warp (0..1)
+    and.b32 %r12, %r10, 31;        // lane (0..31)
+    and.b32 %r13, %r10, 7;         // lx (0..7)
+    shr.u32 %r14, %r10, 3;         // ly (0..7)
+
+    // CTA -> 8x8 sub-tile mapping (matches painter64_bin bit_idx = (sy<<3)|sx!)
+    shl.b32 %r15, %r4, 1;          // sub_tx = tx * 2 (<= 8)
+    mov.u32 %r16, %ctaid.x;
+    div.u32 %r18, %r16, %r15;      // sy (0..7)
+    mul.lo.u32 %r17, %r18, %r15;
+    sub.u32 %r17, %r16, %r17;      // sx (0..7)
+
+    shl.b32 %r19, %r17, 3;         // sx0 = sx * 8
+    shl.b32 %r20, %r18, 3;         // sy0 = sy * 8
+    add.u32 %r21, %r19, %r13;      // px
+    add.u32 %r22, %r20, %r14;      // py
+    setp.lt.u32 %p2, %r21, %r2;
+    setp.lt.u32 %p3, %r22, %r3;
+    and.pred %p2, %p2, %p3;        // %p2 = in_bounds
+    mad.lo.u32 %r26, %r22, %r2, %r21;
+    selp.u32 %r26, %r26, 0, %p2;   // pidx
+
+    // 64-bit exact 8x8 bitmask addressing
+    shl.b32 %r23, %r18, 3; or.b32 %r23, %r23, %r17; // bit_idx (0..63)
+    setp.ge.u32 %p1, %r23, 32;
+    selp.u32 %r24, 4, 0, %p1;      // word_byte_off (0 or 4)
+    and.b32 %r25, %r23, 31;
+    mov.u32 %r30, 1;
+    shl.b32 %r25, %r30, %r25;      // bit_mask
+
+    // Load orig_vis & ref_d directly into per-pixel registers (0 SMEM!)
+    mov.u64 %rd9, 0xFFFFFFFFFFFFFFFF;
+    selp.f32 %f46, 0f00000000, 0f3F800000, %p16;
+    @!%p2 bra D64_AFTER_LD;
+        mul.wide.u32 %rd8, %r26, 8; add.u64 %rd8, %rd4, %rd8;
+        ld.global.u64 %rd9, [%rd8];
+        mul.wide.u32 %rd8, %r26, 4; add.u64 %rd8, %rd5, %rd8;
+        ld.global.f32 %f46, [%rd8];
+D64_AFTER_LD:
+    mov.u64 %rd10, %rd9;           // best = orig_vis
+    mov.f32 %f45, %f46;            // best_d = ref_d
+
+    // Pixel active check (in_bounds && depth_bounds)
+    mov.pred %p4, %p2;
+    @!%p18 bra D64_CHK_ANY;
+        setp.ge.f32 %p5, %f46, %f1;
+        setp.le.f32 %p6, %f46, %f2;
+        and.pred %p5, %p5, %p6;
+        and.pred %p4, %p4, %p5;
+D64_CHK_ANY:
+    setp.eq.u32 %p1, %r10, 0;
+    @%p1 st.shared.u32 [s_any], 0;
+    bar.sync 0;
+    vote.sync.any.pred %p5, %p4, 0xffffffff;
+    setp.eq.u32 %p6, %r12, 0; and.pred %p5, %p5, %p6;
+    @%p5 st.shared.u32 [s_any], 1;
+    bar.sync 0;
+    ld.shared.u32 %r30, [s_any];
+    setp.eq.u32 %p1, %r30, 0;
+    @%p1 bra D64_EXIT;
+
+    // Tighten best_d if orig_vis already holds a winning depth (CuRast / prior pass)
+    setp.ne.u64 %p5, %rd10, 0xFFFFFFFFFFFFFFFF;
+    and.pred %p5, %p5, %p2;
+    @!%p5 bra D64_INIT_KEY;
+        shr.u64 %rd8, %rd10, 32; cvt.u32.u64 %r30, %rd8;
+        setp.le.u32 %p6, %r30, 0x3F800000;
+        @!%p6 bra D64_INIT_KEY;
+        sub.u32 %r32, 0x3F800000, %r30;
+        selp.u32 %r30, %r32, %r30, %p16;
+        mov.b32 %f47, %r30;
+        min.f32 %f48, %f46, %f47;
+        max.f32 %f49, %f46, %f47;
+        selp.f32 %f45, %f49, %f48, %p16;
+D64_INIT_KEY:
+    // Compute my_bkey_p4 (%r27) for pre-edge early-Z reject (+4 ULP safety against FMA rounding!)
+    max.f32 %f47, %f45, 0f00000000;
+    min.f32 %f47, %f47, 0f3F800000;
+    mov.b32 %r27, %f47; and.b32 %r27, %r27, 0x7FFFFFFF;
+    sub.u32 %r30, 0x3F800000, %r27;
+    selp.u32 %r27, %r30, %r27, %p16;
+    setp.eq.f32 %p5, %f45, %f45;
+    selp.u32 %r27, %r27, 0x3F800000, %p5;
+    add.u32 %r27, %r27, 4;
+
+    // Initial 2-warp sub-tile Hi-Z (tile_zmin=%f40, tile_zmax=%f41)
+    // Inactive pixels contribute 1.0 to min / 0.0 to max; NaN active pixels contribute 0.0 to min / 1.0 to max!
+    mov.b32 %r30, %f47; and.b32 %r30, %r30, 0x7FFFFFFF;
+    selp.u32 %r32, %r30, 0x00000000, %p5; // safe_min_u (NaN -> 0.0)
+    selp.u32 %r34, %r30, 0x3F800000, %p5; // safe_max_u (NaN -> 1.0)
+    selp.u32 %r32, %r32, 0x3F800000, %p4; // inactive -> 1.0 for min
+    selp.u32 %r34, %r34, 0x00000000, %p4; // inactive -> 0.0 for max
+    redux.sync.min.u32 %r32, %r32, 0xffffffff;
+    redux.sync.max.u32 %r34, %r34, 0xffffffff;
+    setp.eq.u32 %p5, %r12, 0;
+    @!%p5 bra D64_HZ0_BAR;
+        shl.b32 %r35, %r11, 2;
+        mov.u32 %r36, s_wz; add.u32 %r36, %r36, %r35; st.shared.u32 [%r36],   %r32;
+        st.shared.u32 [%r36+8], %r34;
+D64_HZ0_BAR:
+    bar.sync 0;
+    ld.shared.u32 %r32, [s_wz+0]; ld.shared.u32 %r35, [s_wz+4]; min.u32 %r32, %r32, %r35;
+    ld.shared.u32 %r34, [s_wz+8]; ld.shared.u32 %r35, [s_wz+12]; max.u32 %r34, %r34, %r35;
+    // Apply 4-ULP conservative slack to sub-tile Hi-Z bounds
+    setp.gt.u32 %p5, %r32, 4; sub.u32 %r35, %r32, 4; selp.u32 %r32, %r35, 0, %p5;
+    add.u32 %r34, %r34, 4; min.u32 %r34, %r34, 0x3F800000;
+    mov.b32 %f40, %r32; // tile_zmin
+    mov.b32 %f41, %r34; // tile_zmax
+
+    cvt.rn.f32.u32 %f4, %r19;                     // sx0_f
+    cvt.rn.f32.u32 %f5, %r20;                     // sy0_f
+    add.f32 %f6, %f4, 0f41000000;                 // sx1_f = sx0 + 8.0
+    add.f32 %f7, %f5, 0f41000000;                 // sy1_f = sy0 + 8.0
+    cvt.rn.f32.u32 %f8, %r21; add.f32 %f8, %f8, 0f3F000000; // fx = px + 0.5
+    cvt.rn.f32.u32 %f9, %r22; add.f32 %f9, %f9, 0f3F000000; // fy = py + 0.5
+
+    // Precompute n_chunks (%r28), chunk_off_bytes (%r29), extra_off_bytes (%r31)
+    add.u32 %r28, %r1, 31; shr.u32 %r28, %r28, 5;
+    shl.b32 %r29, %r28, 8;
+    add.u32 %r31, %r28, 31; and.b32 %r31, %r31, 0xFFFFFFE0; shl.b32 %r31, %r31, 3;
+    add.u32 %r31, %r29, %r31;
+
+    // Phase A: Clipped extra_list (up to 4096 extra triangles, 64/batch!)
+    add.u32 %r32, %r7, 1;
+    mul.wide.u32 %rd8, %r32, 4; add.u64 %rd8, %rd2, %rd8;
+    ld.global.nc.u32 %r33, [%rd8];
+    min.u32 %r33, %r33, 4096;      // extra_cnt
+    mov.u32 %r34, 0;               // eb = 0
+    setp.ne.u32 %p19, %r33, 0;     // in_extra_phase
+    @!%p19 bra D64_START_MAIN;
+
+D64_EXTRA_LOOP:
+    setp.ge.u32 %p5, %r34, %r33;
+    @%p5 bra D64_START_MAIN;
+    add.u32 %r35, %r34, %r10;      // ei = eb + lid
+    setp.lt.u32 %p10, %r35, %r33;
+    @!%p10 bra D64_BATCH_COMMON;
+        cvt.u64.u32 %rd8, %r31; add.u64 %rd8, %rd3, %rd8;
+        mul.wide.u32 %rd11, %r35, 16; add.u64 %rd8, %rd8, %rd11;
+        ld.global.nc.u32 %r41, [%rd8+0]; // e_tid
+        add.u32 %r42, %r24, 8;
+        cvt.u64.u32 %rd11, %r42; add.u64 %rd8, %rd8, %rd11;
+        ld.global.nc.u32 %r42, [%rd8];
+        and.b32 %r42, %r42, %r25;
+        setp.ne.u32 %p10, %r42, 0;
+        bra D64_BATCH_COMMON;
+
+D64_START_MAIN:
+    setp.ne.u32 %p19, %r10, %r10;  // in_extra_phase = false
+    mov.u32 %r36, 0;               // b = 0
+    add.u32 %r37, %r28, 1; shr.u32 %r37, %r37, 1; // n_batches = ceil(n_chunks / 2)
+
+D64_MAIN_LOOP:
+    setp.ge.u32 %p5, %r36, %r37;
+    @%p5 bra D64_WRITE_VIS;
+    shl.b32 %r38, %r36, 1;         // c0 = b * 2
+    add.u32 %r39, %r38, 1;         // c1 = c0 + 1
+    shl.b32 %r40, %r36, 6;         // base = b * 64
+    add.u32 %r36, %r36, 1;
+
+    // 2-chunk hierarchical chunk_or skip (0 barriers, 0 mask8 loads on empty 64-tri blocks!)
+    cvt.u64.u32 %rd8, %r29; add.u64 %rd8, %rd3, %rd8;
+    cvt.u64.u32 %rd11, %r24; add.u64 %rd8, %rd8, %rd11;
+    mul.wide.u32 %rd11, %r38, 8; add.u64 %rd8, %rd8, %rd11;
+
+    ld.global.nc.u32 %r64, [%rd8+0];
+    mov.u32 %r65, 0;
+    setp.lt.u32 %p5, %r39, %r28;
+    @%p5 ld.global.nc.u32 %r65, [%rd8+8];
+
+    or.b32 %r42, %r64, %r65;
+    and.b32 %r42, %r42, %r25;
+    setp.eq.u32 %p5, %r42, 0;
+    @%p5 bra D64_MAIN_LOOP;
+
+    setp.eq.u32 %p5, %r11, 0;
+    selp.u32 %r42, %r64, %r65, %p5;
+    and.b32 %r42, %r42, %r25;
+    setp.ne.u32 %p10, %r42, 0;
+
+    add.u32 %r41, %r40, %r10;      // tid = base + lid
+    setp.lt.u32 %p5, %r41, %r1;
+    and.pred %p10, %p10, %p5;
+    @!%p10 bra D64_BATCH_COMMON;
+        mul.wide.u32 %rd8, %r41, 8; add.u64 %rd8, %rd3, %rd8;
+        cvt.u64.u32 %rd11, %r24; add.u64 %rd8, %rd8, %rd11;
+        ld.global.nc.u32 %r42, [%rd8];
+        and.b32 %r42, %r42, %r25;
+        setp.ne.u32 %p10, %r42, 0;
+
+D64_BATCH_COMMON:
+    @!%p10 bra D64_BALLOT;
+    // Load TriSetup for passing triangle & apply sub-tile Hi-Z + AABB cull BEFORE SMEM compaction!
+    mul.wide.u32 %rd11, %r41, 80;
+    add.u64 %rd11, %rd1, %rd11;
+    ld.global.nc.v4.f32 {%f10, %f11, %f12, %f13}, [%rd11+0];  // x0, y0, z0, _
+    ld.global.nc.v4.f32 {%f14, %f15, %f16, %f17}, [%rd11+16]; // x1, y1, z1, _
+    ld.global.nc.v4.f32 {%f18, %f19, %f20, %f21}, [%rd11+32]; // x2, y2, z2, _
+    ld.global.nc.v4.f32 {%f22, %f23, %f24, %f25}, [%rd11+48]; // inv_area, minx, miny, maxx
+    ld.global.nc.u32    %r42,                     [%rd11+76]; // idx.w
+    and.b32 %r43, %r42, 0xFFFF;
+    cvt.rn.f32.u32 %f26, %r43;     // maxy_f
+
+    // Exact 8x8 sub-tile Hi-Z cull
+    @%p16 bra D64_LD_HZ_GT;
+        min.f32 %f27, %f12, %f16; min.f32 %f27, %f27, %f20;
+        max.f32 %f27, %f27, 0f00000000; min.f32 %f27, %f27, 0f3F800000;
+        setp.gt.f32 %p5, %f27, %f41;
+        @%p5 setp.ne.u32 %p10, %r10, %r10;
+        @%p5 bra D64_BALLOT;
+        mov.b32 %r66, %f27; and.b32 %r66, %r66, 0x7FFFFFFF; // tkey
+        bra D64_LD_AABB;
+D64_LD_HZ_GT:
+        max.f32 %f27, %f12, %f16; max.f32 %f27, %f27, %f20;
+        max.f32 %f27, %f27, 0f00000000; min.f32 %f27, %f27, 0f3F800000;
+        setp.lt.f32 %p5, %f27, %f40;
+        @%p5 setp.ne.u32 %p10, %r10, %r10;
+        @%p5 bra D64_BALLOT;
+        mov.b32 %r66, %f27; and.b32 %r66, %r66, 0x7FFFFFFF;
+        sub.u32 %r66, 0x3F800000, %r66; // tkey (greater_wins)
+
+D64_LD_AABB:
+    add.f32 %f28, %f25, 0f3F800000; // maxx + 1.0
+    add.f32 %f29, %f26, 0f3F800000; // maxy + 1.0
+    setp.lt.f32 %p5, %f23, %f6;
+    setp.gt.f32 %p6, %f28, %f4; and.pred %p5, %p5, %p6;
+    setp.lt.f32 %p6, %f24, %f7; and.pred %p5, %p5, %p6;
+    setp.gt.f32 %p6, %f29, %f5; and.pred %p10, %p5, %p6;
+
+D64_BALLOT:
+    vote.sync.ballot.b32 %r46, %p10, 0xffffffff;
+    popc.b32 %r47, %r46;
+    setp.ne.u32 %p5, %r12, 0;
+    @%p5 bra D64_CNT_BAR;
+        shl.b32 %r48, %r11, 2;
+        mov.u32 %r49, s_wcnt; add.u32 %r49, %r49, %r48;
+        st.shared.u32 [%r49], %r47;
+D64_CNT_BAR:
+    bar.sync 0;
+
+    ld.shared.u32 %r68, [s_wcnt+0];
+    ld.shared.u32 %r69, [s_wcnt+4];
+    add.u32 %r50, %r68, %r69;      // vcnt (0..64)
+    setp.eq.u32 %p5, %r50, 0;
+    @%p5 bra D64_EMPTY_NEXT;
+
+    // Compact surviving triangles into SMEM (0 atomics!)
+    @!%p10 bra D64_STORE_BAR;
+        mov.u32 %r51, 1; shl.b32 %r51, %r51, %r12; sub.u32 %r51, %r51, 1;
+        and.b32 %r51, %r46, %r51;
+        popc.b32 %r52, %r51;
+        setp.ne.u32 %p5, %r11, 0;
+        @%p5 add.u32 %r52, %r52, %r68; // compact slot (0..63)
+
+        // Pack tight local 8x8 bbox into s_mb[slot]
+        cvt.rzi.s32.f32 %rs1, %f23; mov.b32 %rs5, %r19; sub.s32 %rs1, %rs1, %rs5; max.s32 %rs1, %rs1, 0; min.s32 %rs1, %rs1, 7;
+        cvt.rzi.s32.f32 %rs2, %f25; sub.s32 %rs2, %rs2, %rs5; max.s32 %rs2, %rs2, 0; min.s32 %rs2, %rs2, 7;
+        cvt.rzi.s32.f32 %rs3, %f24; mov.b32 %rs5, %r20; sub.s32 %rs3, %rs3, %rs5; max.s32 %rs3, %rs3, 0; min.s32 %rs3, %rs3, 7;
+        mov.b32 %rs4, %r43;         sub.s32 %rs4, %rs4, %rs5; max.s32 %rs4, %rs4, 0; min.s32 %rs4, %rs4, 7;
+        mov.b32 %r53, %rs1;
+        mov.b32 %r54, %rs2; shl.b32 %r54, %r54, 3; or.b32 %r53, %r53, %r54;
+        mov.b32 %r54, %rs3; shl.b32 %r54, %r54, 6; or.b32 %r53, %r53, %r54;
+        mov.b32 %r54, %rs4; shl.b32 %r54, %r54, 9; or.b32 %r53, %r53, %r54;
+
+        shl.b32 %r55, %r52, 2;
+        mov.u32 %r56, s_mb;   add.u32 %r56, %r56, %r55; st.shared.u32 [%r56], %r53;
+        mov.u32 %r56, s_tkey; add.u32 %r56, %r56, %r55; st.shared.u32 [%r56], %r66;
+
+        // Canonical edge setup (e0 = v1->v2, e1 = v2->v0, e2 = v0->v1)
+        shl.b32 %r57, %r52, 4;
+        mov.u32 %r56, s_zinv; add.u32 %r56, %r56, %r57;
+        st.shared.v4.f32 [%r56], {%f12, %f16, %f20, %f22};
+
+        // e0: (s1 -> s2)
+        sub.f32 %f30, %f18, %f14; sub.f32 %f31, %f19, %f15;
+        setp.lt.f32 %p5, %f15, %f19; setp.eq.f32 %p6, %f15, %f19; setp.lt.f32 %p7, %f14, %f18;
+        and.pred %p6, %p6, %p7; or.pred %p5, %p5, %p6;
+        selp.f32 %f32, %f14, %f18, %p5; selp.f32 %f33, %f15, %f19, %p5;
+        mov.u32 %r56, s_e0; add.u32 %r56, %r56, %r57; st.shared.v4.f32 [%r56], {%f32, %f33, %f30, %f31};
+        setp.lt.f32 %p5, %f31, 0f00000000; setp.eq.f32 %p6, %f31, 0f00000000; setp.gt.f32 %p7, %f30, 0f00000000;
+        and.pred %p6, %p6, %p7; or.pred %p5, %p5, %p6;
+        selp.u32 %r58, 0x20000000, 0, %p5;
+
+        // e1: (s2 -> s0)
+        sub.f32 %f30, %f10, %f18; sub.f32 %f31, %f11, %f19;
+        setp.lt.f32 %p5, %f19, %f11; setp.eq.f32 %p6, %f19, %f11; setp.lt.f32 %p7, %f18, %f10;
+        and.pred %p6, %p6, %p7; or.pred %p5, %p5, %p6;
+        selp.f32 %f32, %f18, %f10, %p5; selp.f32 %f33, %f19, %f11, %p5;
+        mov.u32 %r56, s_e1; add.u32 %r56, %r56, %r57; st.shared.v4.f32 [%r56], {%f32, %f33, %f30, %f31};
+        setp.lt.f32 %p5, %f31, 0f00000000; setp.eq.f32 %p6, %f31, 0f00000000; setp.gt.f32 %p7, %f30, 0f00000000;
+        and.pred %p6, %p6, %p7; or.pred %p5, %p5, %p6;
+        selp.u32 %r59, 0x40000000, 0, %p5; or.b32 %r58, %r58, %r59;
+
+        // e2: (s0 -> s1)
+        sub.f32 %f30, %f14, %f10; sub.f32 %f31, %f15, %f11;
+        setp.lt.f32 %p5, %f11, %f15; setp.eq.f32 %p6, %f11, %f15; setp.lt.f32 %p7, %f10, %f14;
+        and.pred %p6, %p6, %p7; or.pred %p5, %p5, %p6;
+        selp.f32 %f32, %f10, %f14, %p5; selp.f32 %f33, %f11, %f15, %p5;
+        mov.u32 %r56, s_e2; add.u32 %r56, %r56, %r57; st.shared.v4.f32 [%r56], {%f32, %f33, %f30, %f31};
+        setp.lt.f32 %p5, %f31, 0f00000000; setp.eq.f32 %p6, %f31, 0f00000000; setp.gt.f32 %p7, %f30, 0f00000000;
+        and.pred %p6, %p6, %p7; or.pred %p5, %p5, %p6;
+        selp.u32 %r59, 0x80000000, 0, %p5; or.b32 %r58, %r58, %r59;
+
+        and.b32 %r59, %r41, 0x1FFFFFFF;
+        or.b32 %r58, %r58, %r59;
+        mov.u32 %r56, s_tid_tl; add.u32 %r56, %r56, %r55; st.shared.u32 [%r56], %r58;
+
+D64_STORE_BAR:
+    bar.sync 0;
+
+    // 64-Pixel Parallel Inner Loop (100% active threads, 0 SMEM reductions!)
+    @!%p4 bra D64_AFTER_PIX;
+    mov.u32 %r51, 0;
+D64_TLOOP:
+    setp.ge.u32 %p5, %r51, %r50;
+    @%p5 bra D64_AFTER_PIX;
+
+    shl.b32 %r52, %r51, 2;
+    // Fast 1-load local 8x8 bbox test
+    mov.u32 %r53, s_mb; add.u32 %r53, %r53, %r52; ld.shared.u32 %r54, [%r53];
+    and.b32 %r55, %r54, 7;        setp.lt.u32 %p5, %r13, %r55;
+    bfe.u32 %r55, %r54, 3, 3;     setp.gt.u32 %p6, %r13, %r55; or.pred %p5, %p5, %p6;
+    bfe.u32 %r55, %r54, 6, 3;     setp.lt.u32 %p6, %r14, %r55; or.pred %p5, %p5, %p6;
+    bfe.u32 %r55, %r54, 9, 3;     setp.gt.u32 %p6, %r14, %r55; or.pred %p5, %p5, %p6;
+    @%p5 bra D64_TNEXT;
+
+    // Pre-edge early-Z reject
+    mov.u32 %r53, s_tkey; add.u32 %r53, %r53, %r52; ld.shared.u32 %r55, [%r53];
+    setp.gt.u32 %p5, %r55, %r27;
+    @%p5 bra D64_TNEXT;
+
+    mov.u32 %r53, s_tid_tl; add.u32 %r53, %r53, %r52; ld.shared.u32 %r56, [%r53];
+    shl.b32 %r57, %r51, 4;
+
+    // Edge 0
+    mov.u32 %r53, s_e0; add.u32 %r53, %r53, %r57; ld.shared.v4.f32 {%f30, %f31, %f32, %f33}, [%r53];
+    sub.f32 %f34, %f9, %f31; sub.f32 %f35, %f8, %f30;
+    mul.f32 %f36, %f32, %f34; neg.f32 %f37, %f33; fma.rn.f32 %f36, %f37, %f35, %f36;
+    and.b32 %r58, %r56, 0x20000000; setp.ne.u32 %p5, %r58, 0;
+    setp.lt.f32 %p6, %f36, 0f00000000; setp.le.f32 %p7, %f36, 0f00000000;
+    selp.u32 %r59, 1, 0, %p6; selp.u32 %r60, 1, 0, %p7; selp.u32 %r59, %r59, %r60, %p5;
+    setp.ne.u32 %p5, %r59, 0; @%p5 bra D64_TNEXT;
+
+    // Edge 1
+    mov.u32 %r53, s_e1; add.u32 %r53, %r53, %r57; ld.shared.v4.f32 {%f30, %f31, %f32, %f33}, [%r53];
+    sub.f32 %f34, %f9, %f31; sub.f32 %f35, %f8, %f30;
+    mul.f32 %f38, %f32, %f34; neg.f32 %f37, %f33; fma.rn.f32 %f38, %f37, %f35, %f38;
+    and.b32 %r58, %r56, 0x40000000; setp.ne.u32 %p5, %r58, 0;
+    setp.lt.f32 %p6, %f38, 0f00000000; setp.le.f32 %p7, %f38, 0f00000000;
+    selp.u32 %r59, 1, 0, %p6; selp.u32 %r60, 1, 0, %p7; selp.u32 %r59, %r59, %r60, %p5;
+    setp.ne.u32 %p5, %r59, 0; @%p5 bra D64_TNEXT;
+
+    // Edge 2
+    mov.u32 %r53, s_e2; add.u32 %r53, %r53, %r57; ld.shared.v4.f32 {%f30, %f31, %f32, %f33}, [%r53];
+    sub.f32 %f34, %f9, %f31; sub.f32 %f35, %f8, %f30;
+    mul.f32 %f39, %f32, %f34; neg.f32 %f37, %f33; fma.rn.f32 %f39, %f37, %f35, %f39;
+    and.b32 %r58, %r56, 0x80000000; setp.ne.u32 %p5, %r58, 0;
+    setp.lt.f32 %p6, %f39, 0f00000000; setp.le.f32 %p7, %f39, 0f00000000;
+    selp.u32 %r59, 1, 0, %p6; selp.u32 %r60, 1, 0, %p7; selp.u32 %r59, %r59, %r60, %p5;
+    setp.ne.u32 %p5, %r59, 0; @%p5 bra D64_TNEXT;
+
+    // Exact barycentric depth + IEEE-754 depth test
+    mov.u32 %r53, s_zinv; add.u32 %r53, %r53, %r57; ld.shared.v4.f32 {%f30, %f31, %f32, %f33}, [%r53];
+    mul.f32 %f34, %f36, %f33; mul.f32 %f35, %f38, %f33;
+    sub.f32 %f37, 0f3F800000, %f34; sub.f32 %f37, %f37, %f35;
+    sub.f32 %f31, %f31, %f30; sub.f32 %f32, %f32, %f30;
+    fma.rn.f32 %f42, %f35, %f31, %f30; fma.rn.f32 %f42, %f37, %f32, %f42;
+    max.f32 %f42, %f42, 0f00000000; min.f32 %f42, %f42, 0f3F800000;
+    setp.ge.f32 %p5, %f42, 0f00000000; setp.le.f32 %p6, %f42, 0f3F800000; and.pred %p5, %p5, %p6;
+    @!%p5 bra D64_TNEXT;
+
+    @%p16 bra D64_DT_GT;
+        setp.gt.f32 %p5, %f42, %f45; @%p5 bra D64_TNEXT;
+        setp.ge.f32 %p6, %f42, %f46; and.pred %p6, %p6, %p17; @%p6 bra D64_TNEXT;
+        bra D64_DT_PASS;
+D64_DT_GT:
+        setp.lt.f32 %p5, %f42, %f45; @%p5 bra D64_TNEXT;
+        setp.le.f32 %p6, %f42, %f46; and.pred %p6, %p6, %p17; @%p6 bra D64_TNEXT;
+
+D64_DT_PASS:
+    and.b32 %r58, %r56, 0x1FFFFFFF; // tid
+    mov.b32 %r59, %f42; and.b32 %r59, %r59, 0x7FFFFFFF;
+    sub.u32 %r60, 0x3F800000, %r59;
+    selp.u32 %r59, %r60, %r59, %p16; // d_key
+    mov.b64 %rd12, {%r58, %r59};
+    setp.lt.u64 %p5, %rd12, %rd10;
+    @!%p5 bra D64_TNEXT;
+        mov.u64 %rd10, %rd12;
+        mov.f32 %f45, %f42;
+        add.u32 %r27, %r59, 4;
+
+D64_TNEXT:
+    add.u32 %r51, %r51, 1;
+    bra D64_TLOOP;
+
+D64_AFTER_PIX:
+    bar.sync 0;
+    // Live 2-warp sub-tile Hi-Z tightening!
+    max.f32 %f47, %f45, 0f00000000; min.f32 %f47, %f47, 0f3F800000;
+    setp.eq.f32 %p5, %f45, %f45;
+    mov.b32 %r52, %f47; and.b32 %r52, %r52, 0x7FFFFFFF;
+    selp.u32 %r53, %r52, 0x00000000, %p5;
+    selp.u32 %r54, %r52, 0x3F800000, %p5;
+    selp.u32 %r53, %r53, 0x3F800000, %p4;
+    selp.u32 %r54, %r54, 0x00000000, %p4;
+    redux.sync.min.u32 %r53, %r53, 0xffffffff;
+    redux.sync.max.u32 %r54, %r54, 0xffffffff;
+    setp.eq.u32 %p5, %r12, 0;
+    @!%p5 bra D64_HZ1_BAR;
+        shl.b32 %r55, %r11, 2;
+        mov.u32 %r56, s_wz; add.u32 %r56, %r56, %r55; st.shared.u32 [%r56], %r53;
+        st.shared.u32 [%r56+8], %r54;
+D64_HZ1_BAR:
+    bar.sync 0;
+    ld.shared.u32 %r53, [s_wz+0]; ld.shared.u32 %r55, [s_wz+4]; min.u32 %r53, %r53, %r55;
+    ld.shared.u32 %r54, [s_wz+8]; ld.shared.u32 %r55, [s_wz+12]; max.u32 %r54, %r54, %r55;
+    setp.gt.u32 %p5, %r53, 4; sub.u32 %r55, %r53, 4; selp.u32 %r53, %r55, 0, %p5;
+    add.u32 %r54, %r54, 4; min.u32 %r54, %r54, 0x3F800000;
+    mov.b32 %f40, %r53;
+    mov.b32 %f41, %r54;
+    bra D64_BATCH_NEXT;
+
+D64_EMPTY_NEXT:
+    bar.sync 0;
+
+D64_BATCH_NEXT:
+    @!%p19 bra D64_MAIN_LOOP;
+    add.u32 %r34, %r34, 64;
+    bra D64_EXTRA_LOOP;
+
+D64_WRITE_VIS:
+    @!%p2 bra D64_EXIT;
+    setp.eq.u64 %p5, %rd10, %rd9;
+    @%p5 bra D64_EXIT;
+        mul.wide.u32 %rd8, %r26, 8;
+        add.u64 %rd8, %rd4, %rd8;
+        st.global.u64 [%rd8], %rd10;
+
+D64_EXIT:
     ret;
 }
 )PTX";
@@ -2705,13 +3369,12 @@ static const char* kPtxDpxFineSp = R"PTX(
     .shared .align 4  .u32 s_tile_zmax;
     .shared .align 4  .u32 s_wzmin[8];
     .shared .align 4  .u32 s_wzmax[8];
-    .shared .align 4  .u32 s_mlo[4];
-    .shared .align 4  .u32 s_mhi[4];
+    .shared .align 4  .u32 s_mmask[16];
 
     .reg .u64 %rd<22>;
     .reg .u32 %r<90>;
     .reg .f32 %f<48>;
-    .reg .pred %p<28>;
+    .reg .pred %p<30>;
 
     ld.param.u64 %rd1, [p_tris];
     ld.param.u64 %rd2, [p_tile_counts];
@@ -2928,8 +3591,11 @@ BATCH_LOOP:
 CLR_SUB_BAR:
     bar.sync 0;
 
-    setp.ge.u32 %p1, %r9, %r41;
+    // Whole-warp uniform branch: warps 4..7 skip loader completely; warps 0..3 reconverge at SP_BALLOT_COMPACT!
+    setp.ge.u32 %p1, %r9, 128;
     @%p1 bra LOAD_BAR;
+    setp.lt.u32 %p28, %r9, %r41;
+    @!%p28 bra SP_BALLOT_COMPACT;
 
     add.u32 %r42, %r38, %r40; add.u32 %r42, %r42, %r9;
     mul.wide.u32 %rd14, %r42, 4; add.u64 %rd14, %rd3, %rd14;
@@ -2970,7 +3636,7 @@ HIZ_CHK_EQ:
     mov.u32 %r47, 0; // EQUAL: never rejected by s_tkey
 
 HIZ_DO_CULL:
-    @%p1 bra LOAD_BAR;
+    @%p1 bra SP_REJECT_TRI;
 
     ld.global.nc.v4.f32 {%f25, %f26, %f27, %f28}, [%rd15+48]; // inv_area, minx, miny, maxx
     ld.global.nc.u32    %r48,                     [%rd15+76]; // idx.w
@@ -2984,23 +3650,42 @@ HIZ_DO_CULL:
     setp.le.s32 %p1, %r50, 15; setp.ge.s32 %p2, %r51, 0; and.pred %p1, %p1, %p2;
     setp.le.s32 %p2, %r52, 15; and.pred %p1, %p1, %p2;
     setp.ge.s32 %p2, %r53, 0;  and.pred %p1, %p1, %p2;
-    @!%p1 bra LOAD_BAR;
+    @!%p1 bra SP_REJECT_TRI;
 
     // Clamp to [0..15] for packed 16-bit tile-relative bbox & 8x4 sub-tile bitmask
     max.s32 %r50, %r50, 0;             // cx0 (0..15)
     min.s32 %r51, %r51, 15;            // cx1 (0..15)
     max.s32 %r52, %r52, 0;             // cy0 (0..15)
     min.s32 %r53, %r53, 15;            // cy1 (0..15)
+    bra SP_BALLOT_COMPACT;
 
-    // Pre-resolve Nanite 6-bit mat_id if nanite_cls
+SP_REJECT_TRI:
+    setp.ne.u32 %p28, %r9, %r9; // keep = false
+
+SP_BALLOT_COMPACT:
+    // Warp-aggregated ballot compaction: 1 shared atomic per warp instead of 32!
+    vote.sync.ballot.b32 %r57, %p28, 0xffffffff;
+    setp.eq.u32 %p1, %r57, 0; @%p1 bra LOAD_BAR;
+    mov.u32 %r58, 1; shl.b32 %r58, %r58, %r11; sub.u32 %r58, %r58, 1;
+    and.b32 %r58, %r57, %r58;
+    popc.b32 %r58, %r58; // lane_rank
+    popc.b32 %r59, %r57; // warp_cnt
+    mov.u32 %r60, 0;
+    setp.eq.u32 %p1, %r11, 0;
+    @%p1 atom.shared.add.u32 %r60, [s_valid_cnt], %r59;
+    shfl.sync.idx.b32 %r60, %r60, 0, 0x1f, 0xffffffff;
+    @!%p28 bra LOAD_BAR;
+    add.u32 %r58, %r60, %r58; // compact slot (0..127)
+
+    // Pre-resolve Nanite 7-bit mat_id if nanite_cls (preserve %r58!)
     mov.u32 %r54, 255;
     @!%p14 bra PACK_MB;
         shr.u32 %r55, %r48, 16; and.b32 %r55, %r55, 0xFFF; // did
         shr.u32 %r56, %r55, 2; add.u32 %r56, %r56, 5632;
         mul.wide.u32 %rd16, %r56, 4; add.u64 %rd16, %rd8, %rd16;
         ld.global.nc.u32 %r57, [%rd16];
-        and.b32 %r58, %r55, 3; shl.b32 %r58, %r58, 3;
-        shr.u32 %r54, %r57, %r58; and.b32 %r54, %r54, 63;
+        and.b32 %r59, %r55, 3; shl.b32 %r59, %r59, 3;
+        shr.u32 %r54, %r57, %r59; and.b32 %r54, %r54, 127;
 
 PACK_MB:
     shl.b32 %r55, %r51, 4;  or.b32 %r55, %r55, %r50;
@@ -3021,7 +3706,6 @@ PACK_MB:
     selp.u32 %r57, 0x80000000, 0, %p1; or.b32 %r56, %r56, %r57;
     and.b32 %r57, %r44, 0x0FFFFFFF; or.b32 %r56, %r56, %r57; // tid_tl
 
-    atom.shared.add.u32 %r58, [s_valid_cnt], 1; // slot
     shl.b32 %r59, %r58, 4;                      // slot * 16
 
     // Canonical edge 0: make_edge(s1, s2), store -dy in .w for 0-neg FMA!
@@ -3262,7 +3946,11 @@ NEXT_PH:
     bra PH_LOOP;
 
 AFTER_PIXELS:
+    add.u32 %r39, %r39, 1;
+    setp.ge.u32 %p1, %r39, %r27;
+    @%p1 bra OUTPUT_PHASE; // skip final-batch bar.sync 0!
     bar.sync 0;
+    bra BATCH_LOOP;
 NEXT_BATCH_NOBAR:
     add.u32 %r39, %r39, 1;
     bra BATCH_LOOP;
@@ -3302,15 +3990,14 @@ WRITE_VIS:
 
 NANITE_CLS:
     @!%p14 bra NEXT_TILE;
-    setp.lt.u32 %p1, %r9, 4;
+    setp.lt.u32 %p1, %r9, 16;
     @!%p1 bra NAN_CLR_BAR;
         shl.b32 %r31, %r9, 2;
-        mov.u32 %r32, s_mlo; add.u32 %r32, %r32, %r31; st.shared.u32 [%r32], 0;
-        mov.u32 %r32, s_mhi; add.u32 %r32, %r32, %r31; st.shared.u32 [%r32], 0;
+        mov.u32 %r32, s_mmask; add.u32 %r32, %r32, %r31; st.shared.u32 [%r32], 0;
 NAN_CLR_BAR:
     bar.sync 0;
 
-    // Extract valid rm0, rm1, rm2 (0..63 or 255)
+    // Extract valid rm0, rm1, rm2 (0..127 or 255)
     setp.ne.u64 %p1, %rd10, 0xFFFFFFFFFFFFFFFF; and.pred %p1, %p1, %p20;
     and.b32 %r40, %r30, 255; selp.u32 %r40, %r40, 255, %p1;
 
@@ -3320,76 +4007,122 @@ NAN_CLR_BAR:
     setp.ge.u32 %p2, %r17, 3; setp.ne.u64 %p3, %rd12, 0xFFFFFFFFFFFFFFFF; and.pred %p2, %p2, %p3; and.pred %p2, %p2, %p20;
     shr.u32 %r42, %r30, 16; and.b32 %r42, %r42, 255; selp.u32 %r42, %r42, 255, %p2;
 
+    mov.u32 %r47, 1;
     @%p15 bra NAN_PER_LAYER;
 
-    // Flat Nanite classification (all layers OR'd into s_mlo[0]/s_mhi[0]) via 1-cycle redux.sync.or.b32!
-    mov.u32 %r43, 0; mov.u32 %r44, 0;
-    setp.lt.u32 %p1, %r40, 32; mov.u32 %r45, 1; shl.b32 %r46, %r45, %r40; @%p1 or.b32 %r43, %r43, %r46;
-    setp.ge.u32 %p1, %r40, 32; setp.lt.u32 %p2, %r40, 64; and.pred %p1, %p1, %p2; sub.u32 %r46, %r40, 32; shl.b32 %r46, %r45, %r46; @%p1 or.b32 %r44, %r44, %r46;
-    setp.lt.u32 %p1, %r41, 32; shl.b32 %r46, %r45, %r41; @%p1 or.b32 %r43, %r43, %r46;
-    setp.ge.u32 %p1, %r41, 32; setp.lt.u32 %p2, %r41, 64; and.pred %p1, %p1, %p2; sub.u32 %r46, %r41, 32; shl.b32 %r46, %r45, %r46; @%p1 or.b32 %r44, %r44, %r46;
-    setp.lt.u32 %p1, %r42, 32; shl.b32 %r46, %r45, %r42; @%p1 or.b32 %r43, %r43, %r46;
-    setp.ge.u32 %p1, %r42, 32; setp.lt.u32 %p2, %r42, 64; and.pred %p1, %p1, %p2; sub.u32 %r46, %r42, 32; shl.b32 %r46, %r45, %r46; @%p1 or.b32 %r44, %r44, %r46;
+    // Flat 128-mat Nanite classification (all layers OR'd into s_mmask[0..3]) via 1-cycle redux.sync.or.b32!
+    mov.u32 %r43, 0; mov.u32 %r44, 0; mov.u32 %r45, 0; mov.u32 %r46, 0;
+    and.b32 %r48, %r40, 31; shl.b32 %r48, %r47, %r48; shr.u32 %r49, %r40, 5;
+    setp.eq.u32 %p1, %r49, 0; @%p1 or.b32 %r43, %r43, %r48;
+    setp.eq.u32 %p1, %r49, 1; @%p1 or.b32 %r44, %r44, %r48;
+    setp.eq.u32 %p1, %r49, 2; @%p1 or.b32 %r45, %r45, %r48;
+    setp.eq.u32 %p1, %r49, 3; @%p1 or.b32 %r46, %r46, %r48;
+    and.b32 %r48, %r41, 31; shl.b32 %r48, %r47, %r48; shr.u32 %r49, %r41, 5;
+    setp.eq.u32 %p1, %r49, 0; @%p1 or.b32 %r43, %r43, %r48;
+    setp.eq.u32 %p1, %r49, 1; @%p1 or.b32 %r44, %r44, %r48;
+    setp.eq.u32 %p1, %r49, 2; @%p1 or.b32 %r45, %r45, %r48;
+    setp.eq.u32 %p1, %r49, 3; @%p1 or.b32 %r46, %r46, %r48;
+    and.b32 %r48, %r42, 31; shl.b32 %r48, %r47, %r48; shr.u32 %r49, %r42, 5;
+    setp.eq.u32 %p1, %r49, 0; @%p1 or.b32 %r43, %r43, %r48;
+    setp.eq.u32 %p1, %r49, 1; @%p1 or.b32 %r44, %r44, %r48;
+    setp.eq.u32 %p1, %r49, 2; @%p1 or.b32 %r45, %r45, %r48;
+    setp.eq.u32 %p1, %r49, 3; @%p1 or.b32 %r46, %r46, %r48;
 
     redux.sync.or.b32 %r43, %r43, 0xffffffff;
     redux.sync.or.b32 %r44, %r44, 0xffffffff;
+    redux.sync.or.b32 %r45, %r45, 0xffffffff;
+    redux.sync.or.b32 %r46, %r46, 0xffffffff;
     setp.ne.u32 %p1, %r11, 0;
     @%p1 bra NAN_FLAT_BAR;
-        setp.ne.u32 %p2, %r43, 0; @%p2 atom.shared.or.b32 %r46, [s_mlo+0], %r43;
-        setp.ne.u32 %p2, %r44, 0; @%p2 atom.shared.or.b32 %r46, [s_mhi+0], %r44;
+        setp.ne.u32 %p2, %r43, 0; @%p2 atom.shared.or.b32 %r48, [s_mmask+0],  %r43;
+        setp.ne.u32 %p2, %r44, 0; @%p2 atom.shared.or.b32 %r48, [s_mmask+4],  %r44;
+        setp.ne.u32 %p2, %r45, 0; @%p2 atom.shared.or.b32 %r48, [s_mmask+8],  %r45;
+        setp.ne.u32 %p2, %r46, 0; @%p2 atom.shared.or.b32 %r48, [s_mmask+12], %r46;
 NAN_FLAT_BAR:
     bar.sync 0;
-    setp.ne.u32 %p1, %r9, 0;
+    setp.ge.u32 %p1, %r9, 4;
     @%p1 bra NEXT_TILE;
     mov.u32 %r47, 5120;           // hbase
     mov.u32 %r48, 1;              // abase
-    ld.shared.u32 %r49, [s_mlo+0];
-    ld.shared.u32 %r50, [s_mhi+0];
-    bra NAN_EMIT_LO;
+    shl.b32 %r50, %r9, 5;         // m_off = w * 32
+    shl.b32 %r51, %r9, 2;
+    mov.u32 %r52, s_mmask; add.u32 %r52, %r52, %r51; ld.shared.u32 %r49, [%r52];
+    ld.param.u64 %rd16, [p_active_tiles];
+    bra NAN_EMIT_LOOP;
 
 NAN_PER_LAYER:
-    // Per-Layer Nanite classification (up to 3 layers in parallel via 1-cycle redux.sync.or.b32!)
-    mov.u32 %r45, 1;
+    // Per-Layer 128-mat Nanite classification (up to 3 layers) via 1-cycle redux.sync.or.b32!
     // Layer 0
-    setp.lt.u32 %p1, %r40, 32; shl.b32 %r46, %r45, %r40; selp.u32 %r43, %r46, 0, %p1;
-    setp.ge.u32 %p1, %r40, 32; setp.lt.u32 %p2, %r40, 64; and.pred %p1, %p1, %p2; sub.u32 %r46, %r40, 32; shl.b32 %r46, %r45, %r46; selp.u32 %r44, %r46, 0, %p1;
+    and.b32 %r48, %r40, 31; shl.b32 %r48, %r47, %r48; shr.u32 %r49, %r40, 5;
+    setp.eq.u32 %p1, %r49, 0; selp.u32 %r43, %r48, 0, %p1;
+    setp.eq.u32 %p1, %r49, 1; selp.u32 %r44, %r48, 0, %p1;
+    setp.eq.u32 %p1, %r49, 2; selp.u32 %r45, %r48, 0, %p1;
+    setp.eq.u32 %p1, %r49, 3; selp.u32 %r46, %r48, 0, %p1;
     redux.sync.or.b32 %r43, %r43, 0xffffffff; redux.sync.or.b32 %r44, %r44, 0xffffffff;
-    setp.eq.u32 %p1, %r11, 0; setp.ne.u32 %p2, %r43, 0; and.pred %p2, %p1, %p2; @%p2 atom.shared.or.b32 %r46, [s_mlo+0], %r43;
-    setp.ne.u32 %p2, %r44, 0; and.pred %p2, %p1, %p2; @%p2 atom.shared.or.b32 %r46, [s_mhi+0], %r44;
-    // Layer 1
+    redux.sync.or.b32 %r45, %r45, 0xffffffff; redux.sync.or.b32 %r46, %r46, 0xffffffff;
+    setp.eq.u32 %p1, %r11, 0;
+    setp.ne.u32 %p2, %r43, 0; and.pred %p2, %p1, %p2; @%p2 atom.shared.or.b32 %r48, [s_mmask+0],  %r43;
+    setp.ne.u32 %p2, %r44, 0; and.pred %p2, %p1, %p2; @%p2 atom.shared.or.b32 %r48, [s_mmask+4],  %r44;
+    setp.ne.u32 %p2, %r45, 0; and.pred %p2, %p1, %p2; @%p2 atom.shared.or.b32 %r48, [s_mmask+8],  %r45;
+    setp.ne.u32 %p2, %r46, 0; and.pred %p2, %p1, %p2; @%p2 atom.shared.or.b32 %r48, [s_mmask+12], %r46;
+    // Layer 1 (warp-wide fast skip when no pixel in this warp has a L1 hit!)
     setp.lt.u32 %p3, %r17, 2; @%p3 bra NAN_PL_BAR;
-    setp.lt.u32 %p1, %r41, 32; shl.b32 %r46, %r45, %r41; selp.u32 %r43, %r46, 0, %p1;
-    setp.ge.u32 %p1, %r41, 32; setp.lt.u32 %p2, %r41, 64; and.pred %p1, %p1, %p2; sub.u32 %r46, %r41, 32; shl.b32 %r46, %r45, %r46; selp.u32 %r44, %r46, 0, %p1;
+    setp.ne.u32 %p1, %r41, 255;
+    vote.sync.any.pred %p2, %p1, 0xffffffff;
+    @!%p2 bra NAN_PL_L2;
+    and.b32 %r48, %r41, 31; shl.b32 %r48, %r47, %r48; shr.u32 %r49, %r41, 5;
+    setp.eq.u32 %p1, %r49, 0; selp.u32 %r43, %r48, 0, %p1;
+    setp.eq.u32 %p1, %r49, 1; selp.u32 %r44, %r48, 0, %p1;
+    setp.eq.u32 %p1, %r49, 2; selp.u32 %r45, %r48, 0, %p1;
+    setp.eq.u32 %p1, %r49, 3; selp.u32 %r46, %r48, 0, %p1;
     redux.sync.or.b32 %r43, %r43, 0xffffffff; redux.sync.or.b32 %r44, %r44, 0xffffffff;
-    setp.eq.u32 %p1, %r11, 0; setp.ne.u32 %p2, %r43, 0; and.pred %p2, %p1, %p2; @%p2 atom.shared.or.b32 %r46, [s_mlo+4], %r43;
-    setp.ne.u32 %p2, %r44, 0; and.pred %p2, %p1, %p2; @%p2 atom.shared.or.b32 %r46, [s_mhi+4], %r44;
-    // Layer 2
+    redux.sync.or.b32 %r45, %r45, 0xffffffff; redux.sync.or.b32 %r46, %r46, 0xffffffff;
+    setp.eq.u32 %p1, %r11, 0;
+    setp.ne.u32 %p2, %r43, 0; and.pred %p2, %p1, %p2; @%p2 atom.shared.or.b32 %r48, [s_mmask+16], %r43;
+    setp.ne.u32 %p2, %r44, 0; and.pred %p2, %p1, %p2; @%p2 atom.shared.or.b32 %r48, [s_mmask+20], %r44;
+    setp.ne.u32 %p2, %r45, 0; and.pred %p2, %p1, %p2; @%p2 atom.shared.or.b32 %r48, [s_mmask+24], %r45;
+    setp.ne.u32 %p2, %r46, 0; and.pred %p2, %p1, %p2; @%p2 atom.shared.or.b32 %r48, [s_mmask+28], %r46;
+NAN_PL_L2:
+    // Layer 2 (warp-wide fast skip when no pixel in this warp has a L2 hit!)
     setp.lt.u32 %p3, %r17, 3; @%p3 bra NAN_PL_BAR;
-    setp.lt.u32 %p1, %r42, 32; shl.b32 %r46, %r45, %r42; selp.u32 %r43, %r46, 0, %p1;
-    setp.ge.u32 %p1, %r42, 32; setp.lt.u32 %p2, %r42, 64; and.pred %p1, %p1, %p2; sub.u32 %r46, %r42, 32; shl.b32 %r46, %r45, %r46; selp.u32 %r44, %r46, 0, %p1;
+    setp.ne.u32 %p1, %r42, 255;
+    vote.sync.any.pred %p2, %p1, 0xffffffff;
+    @!%p2 bra NAN_PL_BAR;
+    and.b32 %r48, %r42, 31; shl.b32 %r48, %r47, %r48; shr.u32 %r49, %r42, 5;
+    setp.eq.u32 %p1, %r49, 0; selp.u32 %r43, %r48, 0, %p1;
+    setp.eq.u32 %p1, %r49, 1; selp.u32 %r44, %r48, 0, %p1;
+    setp.eq.u32 %p1, %r49, 2; selp.u32 %r45, %r48, 0, %p1;
+    setp.eq.u32 %p1, %r49, 3; selp.u32 %r46, %r48, 0, %p1;
     redux.sync.or.b32 %r43, %r43, 0xffffffff; redux.sync.or.b32 %r44, %r44, 0xffffffff;
-    setp.eq.u32 %p1, %r11, 0; setp.ne.u32 %p2, %r43, 0; and.pred %p2, %p1, %p2; @%p2 atom.shared.or.b32 %r46, [s_mlo+8], %r43;
-    setp.ne.u32 %p2, %r44, 0; and.pred %p2, %p1, %p2; @%p2 atom.shared.or.b32 %r46, [s_mhi+8], %r44;
+    redux.sync.or.b32 %r45, %r45, 0xffffffff; redux.sync.or.b32 %r46, %r46, 0xffffffff;
+    setp.eq.u32 %p1, %r11, 0;
+    setp.ne.u32 %p2, %r43, 0; and.pred %p2, %p1, %p2; @%p2 atom.shared.or.b32 %r48, [s_mmask+32], %r43;
+    setp.ne.u32 %p2, %r44, 0; and.pred %p2, %p1, %p2; @%p2 atom.shared.or.b32 %r48, [s_mmask+36], %r44;
+    setp.ne.u32 %p2, %r45, 0; and.pred %p2, %p1, %p2; @%p2 atom.shared.or.b32 %r48, [s_mmask+40], %r45;
+    setp.ne.u32 %p2, %r46, 0; and.pred %p2, %p1, %p2; @%p2 atom.shared.or.b32 %r48, [s_mmask+44], %r46;
 
 NAN_PL_BAR:
     bar.sync 0;
-    setp.ge.u32 %p1, %r9, %r17;
+    shl.b32 %r46, %r17, 2;
+    setp.ge.u32 %p1, %r9, %r46;
     @%p1 bra NEXT_TILE;
-    // Thread lay = 0..sp_k-1 drains layer lay in parallel!
-    setp.eq.u32 %p2, %r9, 0;
-    sub.u32 %r46, %r9, 1; shl.b32 %r46, %r46, 8; add.u32 %r46, %r46, 6144;
-    selp.u32 %r47, 5120, %r46, %p2;    // hbase
-    shl.b32 %r48, %r9, 6; add.u32 %r48, %r48, 1; // abase = 1 + lay * 64
-    shl.b32 %r46, %r9, 2;
-    mov.u32 %r51, s_mlo; add.u32 %r51, %r51, %r46; ld.shared.u32 %r49, [%r51];
-    mov.u32 %r51, s_mhi; add.u32 %r51, %r51, %r46; ld.shared.u32 %r50, [%r51];
-
-NAN_EMIT_LO:
-    setp.eq.u32 %p1, %r49, 0;
-    @%p1 bra NAN_EMIT_HI;
+    // Threads 0..(sp_k*4-1) drain (lay, word) pairs in parallel!
+    shr.u32 %r45, %r9, 2;         // lay
+    and.b32 %r46, %r9, 3; shl.b32 %r50, %r46, 5; // m_off = w * 32
+    setp.eq.u32 %p2, %r45, 0;
+    sub.u32 %r46, %r45, 1; shl.b32 %r46, %r46, 9; add.u32 %r46, %r46, 6144;
+    selp.u32 %r47, 5120, %r46, %p2;              // hbase
+    shl.b32 %r48, %r45, 7; add.u32 %r48, %r48, 1; // abase = 1 + lay * 128
+    shl.b32 %r51, %r9, 2;
+    mov.u32 %r52, s_mmask; add.u32 %r52, %r52, %r51; ld.shared.u32 %r49, [%r52];
     ld.param.u64 %rd16, [p_active_tiles];
+
+NAN_EMIT_LOOP:
+    setp.eq.u32 %p1, %r49, 0;
+    @%p1 bra NEXT_TILE;
     brev.b32 %r52, %r49; clz.b32 %r53, %r52; // bit (0..31)
     sub.u32 %r52, %r49, 1; and.b32 %r49, %r49, %r52;
+    add.u32 %r53, %r53, %r50;                // mid (0..127)
     shl.b32 %r54, %r53, 2; add.u32 %r54, %r47, %r54;
     mul.wide.u32 %rd14, %r54, 4; add.u64 %rd14, %rd8, %rd14;
     atom.global.add.u32 %r55, [%rd14], 1;    // slot
@@ -3397,23 +4130,7 @@ NAN_EMIT_LO:
     mad.lo.u32 %r56, %r56, %r14, %r55;
     mul.wide.u32 %rd14, %r56, 4; add.u64 %rd14, %rd16, %rd14;
     st.global.u32 [%rd14], %r19;
-    bra NAN_EMIT_LO;
-
-NAN_EMIT_HI:
-    setp.eq.u32 %p1, %r50, 0;
-    @%p1 bra NEXT_TILE;
-    ld.param.u64 %rd16, [p_active_tiles];
-    brev.b32 %r52, %r50; clz.b32 %r53, %r52;
-    sub.u32 %r52, %r50, 1; and.b32 %r50, %r50, %r52;
-    add.u32 %r53, %r53, 32;                  // mid (32..63)
-    shl.b32 %r54, %r53, 2; add.u32 %r54, %r47, %r54;
-    mul.wide.u32 %rd14, %r54, 4; add.u64 %rd14, %rd8, %rd14;
-    atom.global.add.u32 %r55, [%rd14], 1;
-    add.u32 %r56, %r48, %r53;
-    mad.lo.u32 %r56, %r56, %r14, %r55;
-    mul.wide.u32 %rd14, %r56, 4; add.u64 %rd14, %rd16, %rd14;
-    st.global.u32 [%rd14], %r19;
-    bra NAN_EMIT_HI;
+    bra NAN_EMIT_LOOP;
 
 NEXT_TILE:
     @!%p11 bra EXIT;
@@ -3475,6 +4192,11 @@ bool sm_hopper_init_v17(SmDevice* dev) {
                                       H.mod_painter64_fine, "hopper_painter64_fine"};
         ok2 = (dev->fn.CreateCuFunctionNVX(dev->real_dev, &fci, nullptr, &H.fn_painter64_fine) == VK_SUCCESS) || ok2;
     }
+    if (compile_v17_module(dev, "depth64_fine", kPtxDepth64Fine, &H.mod_depth64_fine)) {
+        VkCuFunctionCreateInfoNVX fci{VK_STRUCTURE_TYPE_CU_FUNCTION_CREATE_INFO_NVX, nullptr,
+                                      H.mod_depth64_fine, "hopper_depth64_fine"};
+        ok2 = (dev->fn.CreateCuFunctionNVX(dev->real_dev, &fci, nullptr, &H.fn_depth64_fine) == VK_SUCCESS) || ok2;
+    }
     if (compile_v17_module(dev, "dpx_fine_sp", kPtxDpxFineSp, &H.mod_dpx_fine_sp)) {
         VkCuFunctionCreateInfoNVX fci{VK_STRUCTURE_TYPE_CU_FUNCTION_CREATE_INFO_NVX, nullptr,
                                       H.mod_dpx_fine_sp, "hopper_dpx_fine_sp"};
@@ -3495,6 +4217,7 @@ void sm_hopper_destroy_v17(SmDevice* dev) {
     dfn(H.fn_fused_ip);     dmod(H.mod_fused_ip);
     dfn(H.fn_painter_sub);  dmod(H.mod_painter_sub);
     dfn(H.fn_painter64_fine); dmod(H.mod_painter64_fine);
+    dfn(H.fn_depth64_fine);   dmod(H.mod_depth64_fine);
     dfn(H.fn_dpx_fine_sp);  dmod(H.mod_dpx_fine_sp);
 }
 
@@ -3525,9 +4248,13 @@ bool sm_hopper_try_fused_indprep_idxscan(SmCommandBuffer* scb,
         const char* s = getenv("SMRAST_HOPPER_FIP_1CTA_MAX");
         return (s && s[0]) ? (uint32_t)std::clamp(atoi(s), 0, 2048) : 64u;
     }();
+    static const uint32_t kFipDrawsPerCta = []() -> uint32_t {
+        const char* s = getenv("SMRAST_HOPPER_FIP_DPC");
+        return (s && s[0]) ? (uint32_t)std::clamp(atoi(s), 1, 128) : 24u;
+    }();
     const bool use_1cta = (!kLegacyFip && H.fn_fused_ip_1cta != VK_NULL_HANDLE && K <= kFip1CtaMaxK);
-    uint32_t max_ctas = std::max(1u, H.sm_count * 4u);
-    uint32_t num_ctas = use_1cta ? 1u : std::clamp<uint32_t>((K + 7u) / 8u, 1u, max_ctas);
+    uint32_t max_ctas = std::max(1u, H.sm_count); // 1 CTA/SM single-wave -> 3-4x less PHASE2_BARRIER contention!
+    uint32_t num_ctas = use_1cta ? 1u : std::clamp<uint32_t>((K + kFipDrawsPerCta - 1u) / kFipDrawsPerCta, 1u, max_ctas);
     uint64_t mega_idx_bda = ((mode_flags & 1u) != 0u) ? R.mega_idx_bda : 0ULL;
     uint64_t idx_cache_bda = (!kNoIdxCache && R.idx_cache_bda != 0ULL) ? R.idx_cache_bda : 0ULL;
 
@@ -3569,7 +4296,7 @@ bool sm_hopper_try_painter_subtile_fine(SmCommandBuffer* scb,
     if ((flags2 & (2u | 2048u | 4096u | 65536u)) != 0u) return false; // not blend_order / fused_dep / nanite_cls
     if ((flags2 >> 16u) != 0u) return false; // not peel_out_hdr
     if (tris_bda == 0 || tile_counts_bda == 0 || tile_bins_bda == 0 || vis_bda == 0) return false;
-    if ((flags & 262144u) != 0u && depth_bda == 0) return false;
+    if ((flags & (8u | 262144u)) != 0u && depth_bda == 0) return false;
 
     uint32_t grid_ctas = num_tiles * 16u; // 16x 4x4 warp-only split-warp sub-tile CTAs per 16x16 tile -> 256 CTAs on 64x64!
     const void* params[] = {
@@ -3600,7 +4327,7 @@ bool sm_hopper_try_painter64_fine(SmCommandBuffer* scb,
     if (!H.ready || !H.fn_painter64_fine || tri_count == 0u || tri_count > 65536u) return false;
     if (W == 0u || H_px == 0u || W > 64u || H_px > 64u || tx == 0u || ty == 0u || tx > 4u || ty > 4u) return false;
     if (tris_bda == 0 || tile_counts_bda == 0 || tile_bins_bda == 0 || vis_bda == 0) return false;
-    if ((flags & 262144u) != 0u && depth_bda == 0) return false;
+    if ((flags & (8u | 262144u)) != 0u && depth_bda == 0) return false;
     uint32_t grid_ctas = (tx * 4u) * (ty * 4u); // 256 CTAs x 128 threads (13.1 warps/SM) on 64x64!
     const void* params[] = {
         &tris_bda, &tile_counts_bda, &tile_bins_bda, &vis_bda, &depth_bda,
@@ -3608,6 +4335,37 @@ bool sm_hopper_try_painter64_fine(SmCommandBuffer* scb,
     };
     VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX, nullptr, H.fn_painter64_fine,
                          grid_ctas, 1, 1, 128, 1, 1, 0, 14, params, 0, nullptr};
+    dev->fn.CmdCuLaunchKernelNVX(scb->real_cb, &li);
+    return true;
+}
+
+bool sm_hopper_try_depth64_fine(SmCommandBuffer* scb,
+                                uint64_t tris_bda,
+                                uint64_t tile_counts_bda,
+                                uint64_t tile_bins_bda,
+                                uint64_t vis_bda,
+                                uint64_t depth_bda,
+                                uint32_t tri_count,
+                                uint32_t W, uint32_t H_px,
+                                uint32_t tx, uint32_t ty,
+                                uint32_t flags,
+                                float min_db, float max_db,
+                                uint32_t meta_idx) {
+    auto* dev = scb->dev;
+    auto& H = dev->hopper;
+    static const bool kNoDepth64 = (getenv("SMRAST_HOPPER_NO_DEPTH64") != nullptr);
+    if (kNoDepth64 || !H.ready || !H.fn_depth64_fine || tri_count == 0u || tri_count > 65536u) return false;
+    if (W == 0u || H_px == 0u || W > 64u || H_px > 64u || tx == 0u || ty == 0u || tx > 4u || ty > 4u) return false;
+    if (tris_bda == 0 || tile_counts_bda == 0 || tile_bins_bda == 0 || vis_bda == 0 || depth_bda == 0) return false;
+    uint32_t dop = (flags >> 4u) & 7u;
+    if (dop != 1u && dop != 3u && dop != 4u && dop != 6u) return false;
+    uint32_t grid_ctas = (tx * 2u) * (ty * 2u); // 64 CTAs x 64 threads (100% active pixels, 82% of H20's 78 SMs!)
+    const void* params[] = {
+        &tris_bda, &tile_counts_bda, &tile_bins_bda, &vis_bda, &depth_bda,
+        &tri_count, &W, &H_px, &tx, &ty, &flags, &min_db, &max_db, &meta_idx
+    };
+    VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX, nullptr, H.fn_depth64_fine,
+                         grid_ctas, 1, 1, 64, 1, 1, 0, 14, params, 0, nullptr};
     dev->fn.CmdCuLaunchKernelNVX(scb->real_cb, &li);
     return true;
 }

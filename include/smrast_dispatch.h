@@ -86,6 +86,65 @@ SmShaderSemantics sm_analyze_fragment_spirv(const std::vector<uint32_t>& spv);
 SmRasterPathMode sm_get_raster_path_mode();
 
 // Evaluates Correctness-First Dual-Pipeline dispatch policy for a draw call.
+static inline SmDispatchDecision sm_evaluate_draw_dispatch_fast(const SmDrawDispatchInput& in,
+                                                                SmRasterPathMode mode) {
+    SmDispatchDecision d{};
+    if (mode == SmRasterPathMode::REFERENCE) {
+        d.use_reference_path   = true;
+        d.allow_mega_batch     = false;
+        d.allow_hiz_cull       = false;
+        d.allow_blend_peel     = true;
+        d.allow_sp_bpeel       = false;
+        d.allow_fused_quad     = false;
+        d.allow_small_tri_coop = false;
+        d.allow_persistent_ws  = false;
+        d.reason               = SmDispatchFallbackReason::FORCED_REFERENCE;
+        return d;
+    }
+    if (mode == SmRasterPathMode::AUTO && in.has_fs && in.fs_sem.has_side_effects()) {
+        d.use_reference_path   = true;
+        d.allow_mega_batch     = false;
+        d.allow_hiz_cull       = false;
+        d.allow_blend_peel     = false;
+        d.allow_sp_bpeel       = false;
+        d.allow_fused_quad     = false;
+        d.allow_small_tri_coop = false;
+        d.allow_persistent_ws  = false;
+        d.reason               = in.fs_sem.has_fragment_interlock
+                                 ? SmDispatchFallbackReason::FRAGMENT_INTERLOCK
+                                 : SmDispatchFallbackReason::FRAGMENT_SIDE_EFFECTS;
+        return d;
+    }
+    bool batch_safe = in.batchable_blend ||
+                      (in.topo_code <= 2u && !in.use_emit && !in.poly_non_fill &&
+                       !in.any_blend && !in.logic_op_enable &&
+                       in.stencil_batch_ok && !in.needs_stencil_dfail &&
+                       (in.depth_ordered_op || in.equal_prepass_op) && !in.do_xfb && !in.rast_discard &&
+                       !in.fs_sem.writes_depth && !in.occ_active && !in.cond_render_active &&
+                       (in.is_indirect || in.total_tris < in.max_batch_tris) &&
+                       in.dyn_off_fit && !in.has_push_desc);
+    d.allow_mega_batch     = batch_safe;
+    d.allow_hiz_cull       = true;
+    d.allow_blend_peel     = true;
+    d.allow_sp_bpeel       = true;
+    d.allow_fused_quad     = true;
+    d.allow_small_tri_coop = true;
+    d.allow_persistent_ws  = true;
+    if (!batch_safe) {
+        d.use_reference_path = true;
+        if (in.any_blend)                  d.reason = SmDispatchFallbackReason::ALPHA_BLENDING;
+        else if (in.logic_op_enable)       d.reason = SmDispatchFallbackReason::LOGIC_OP;
+        else if (!in.stencil_batch_ok || in.needs_stencil_dfail)
+                                           d.reason = SmDispatchFallbackReason::COMPLEX_STENCIL;
+        else if (in.fs_sem.writes_depth)   d.reason = SmDispatchFallbackReason::FRAG_DEPTH_WRITE;
+        else if (!(in.depth_ordered_op || in.equal_prepass_op))
+                                           d.reason = SmDispatchFallbackReason::DEPTH_UNORDERED;
+        else if (in.use_emit || in.poly_non_fill || in.topo_code > 2u)
+                                           d.reason = SmDispatchFallbackReason::NON_FILL_OR_GEOM;
+        else                               d.reason = SmDispatchFallbackReason::OTHER_STATE;
+    }
+    return d;
+}
 SmDispatchDecision sm_evaluate_draw_dispatch(const SmDrawDispatchInput& in,
                                              SmRasterPathMode mode);
 

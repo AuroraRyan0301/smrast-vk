@@ -6144,13 +6144,13 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "    my_tri = active_px ? uint(vis & 0xFFFFFFFFul) : 0xFFFFFFFFu;\n";
         ss << "    if (active_px && (sm_fs.mat_filter_id & 0x80000000u) != 0u) {\n";
         ss << "        uint sm_did_c = (sm_tris[my_tri].idx.w >> 16u) & 0xFFFu;\n";
-        ss << "        uint sm_mid_c = (sm_disp_cmds[5632u + (sm_did_c >> 2u)] >> ((sm_did_c & 3u) * 8u)) & 0x3Fu;\n";
-        ss << "        if (sm_mid_c != (sm_fs.mat_filter_id & 0x3Fu)) { active_px = false; my_tri = 0xFFFFFFFFu; }\n";
+        ss << "        uint sm_mid_c = (sm_disp_cmds[5632u + (sm_did_c >> 2u)] >> ((sm_did_c & 3u) * 8u)) & 0x7Fu;\n";
+        ss << "        if (sm_mid_c != (sm_fs.mat_filter_id & 0x7Fu)) { active_px = false; my_tri = 0xFFFFFFFFu; }\n";
         ss << "    }\n";
     }
     ss << "    bool sm_passed_occ = false;\n";
     if (sp_peel_capable) {
-        ss << "    uint sm_sp_k = ((sm_fs.extra_cfg >> 12u) & 7u) | (((sm_fs.extra_cfg >> 20u) & 3u) << 3u);\n";
+        ss << "    uint sm_sp_k = ((sm_fs.extra_cfg >> 12u) & 7u) | (((sm_fs.extra_cfg >> 20u) & 7u) << 3u);\n";
         ss << "    bool sm_sp_blend = (sm_fs.extra_cfg & 32768u) != 0u;\n";
         ss << "    bool sm_nanite_lay  = (sm_fs.mat_filter_id & 0x10000000u) != 0u;\n";
         ss << "    bool sm_nanite_blay = (sm_fs.mat_filter_id & 0x08000000u) != 0u;\n";
@@ -6178,7 +6178,8 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "        }\n";
         ss << "        orig_vis = vis;\n";
         ss << "        bool sm_vis_valid = !sm_px_done && in_bounds && (vis != 0xFFFFFFFFFFFFFFFFul) && (vis != 0xFFFFFFFFFFFFFFFEul);\n";
-        ss << "        if (!sm_nanite_lay && !sm_nanite_blay && sm_vis_valid) {\n";
+        ss << "        bool sm_mat_filt = (sm_fs.mat_filter_id & 0x80000000u) != 0u;\n";
+        ss << "        if (!sm_nanite_lay && !sm_nanite_blay && sm_vis_valid && !sm_mat_filt) {\n";
         ss << "            if (sm_pl == 0u) sm_sp_hit0 = true;\n";
         ss << "            if ((sm_pl == 0u || sm_sp_blend) && (sm_fs.extra_cfg & 2048u) == 0u)\n";
         ss << "                sm_vis_px[sm_pl * sm_layer_stride + pidx] = 0xFFFFFFFFFFFFFFFFul;\n";
@@ -6186,10 +6187,15 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "        active_px = sm_vis_valid;\n";
         ss << "        if ((sm_pl > 0u || sm_nanite_blay || (sm_nanite_lay && sm_nl > 0u)) && !subgroupAny(active_px)) break;\n";
         ss << "        my_tri = active_px ? uint(vis & 0xFFFFFFFFul) : 0xFFFFFFFFu;\n";
-        ss << "        if (active_px && (sm_fs.mat_filter_id & 0x80000000u) != 0u) {\n";
+        ss << "        if (active_px && sm_mat_filt) {\n";
         ss << "            uint sm_did_c = (sm_tris[my_tri].idx.w >> 16u) & 0xFFFu;\n";
-        ss << "            uint sm_mid_c = (sm_disp_cmds[5632u + (sm_did_c >> 2u)] >> ((sm_did_c & 3u) * 8u)) & 0x3Fu;\n";
-        ss << "            if (sm_mid_c != (sm_fs.mat_filter_id & 0x3Fu)) { active_px = false; my_tri = 0xFFFFFFFFu; }\n";
+        ss << "            uint sm_mid_c = (sm_disp_cmds[5632u + (sm_did_c >> 2u)] >> ((sm_did_c & 3u) * 8u)) & 0x7Fu;\n";
+        ss << "            if (sm_mid_c != (sm_fs.mat_filter_id & 0x7Fu)) {\n";
+        ss << "                active_px = false; my_tri = 0xFFFFFFFFu;\n";
+        ss << "            } else if (!sm_nanite_lay && !sm_nanite_blay && (sm_pl == 0u || sm_sp_blend) && (sm_fs.extra_cfg & 2048u) == 0u) {\n";
+        ss << "                if (sm_pl == 0u) sm_sp_hit0 = true;\n";
+        ss << "                sm_vis_px[sm_pl * sm_layer_stride + pidx] = 0xFFFFFFFFFFFFFFFFul;\n";
+        ss << "            }\n";
         ss << "        }\n";
         ss << "        if ((sm_nanite_lay || sm_nanite_blay) && !subgroupAny(active_px)) break;\n";
         ss << "        bool sm_px_kept = false;\n";

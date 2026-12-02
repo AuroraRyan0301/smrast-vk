@@ -66,67 +66,41 @@ shared float s_tile_zmin;
 shared float s_tile_zmax;
 shared uint  s_tile_min_tid;
 shared uint  s_work_idx;
-shared uint  s_mat_lo;
-shared uint  s_mat_hi;
-shared uint  s_mlo[6];
-shared uint  s_mhi[6];
+shared uint  s_mat_mask[4];
+shared uint  s_mmask[6][4];
 
 void emit_nanite_mat_tiles_k6_per_layer_m(uint tile_id, uint local_tid, uint sp_k,
                                           uint m0, uint m1, uint m2, uint m3, uint m4, uint m5) {
-    if (local_tid < 6u) { s_mlo[local_tid] = 0u; s_mhi[local_tid] = 0u; }
+    if (local_tid < 24u) s_mmask[local_tid >> 2u][local_tid & 3u] = 0u;
     barrier();
-    {
-        uint lo = (m0 < 32u) ? (1u << m0) : 0u;
-        uint hi = (m0 >= 32u && m0 < 64u) ? (1u << (m0 - 32u)) : 0u;
-        uint wlo = subgroupOr(lo), whi = subgroupOr(hi);
-        if (subgroupElect()) { if (wlo != 0u) atomicOr(s_mlo[0], wlo); if (whi != 0u) atomicOr(s_mhi[0], whi); }
-    }
-    if (sp_k >= 2u) {
-        uint lo = (m1 < 32u) ? (1u << m1) : 0u;
-        uint hi = (m1 >= 32u && m1 < 64u) ? (1u << (m1 - 32u)) : 0u;
-        uint wlo = subgroupOr(lo), whi = subgroupOr(hi);
-        if (subgroupElect()) { if (wlo != 0u) atomicOr(s_mlo[1], wlo); if (whi != 0u) atomicOr(s_mhi[1], whi); }
-    }
-    if (sp_k >= 3u) {
-        uint lo = (m2 < 32u) ? (1u << m2) : 0u;
-        uint hi = (m2 >= 32u && m2 < 64u) ? (1u << (m2 - 32u)) : 0u;
-        uint wlo = subgroupOr(lo), whi = subgroupOr(hi);
-        if (subgroupElect()) { if (wlo != 0u) atomicOr(s_mlo[2], wlo); if (whi != 0u) atomicOr(s_mhi[2], whi); }
-    }
-    if (sp_k >= 4u) {
-        uint lo = (m3 < 32u) ? (1u << m3) : 0u;
-        uint hi = (m3 >= 32u && m3 < 64u) ? (1u << (m3 - 32u)) : 0u;
-        uint wlo = subgroupOr(lo), whi = subgroupOr(hi);
-        if (subgroupElect()) { if (wlo != 0u) atomicOr(s_mlo[3], wlo); if (whi != 0u) atomicOr(s_mhi[3], whi); }
-    }
-    if (sp_k >= 5u) {
-        uint lo = (m4 < 32u) ? (1u << m4) : 0u;
-        uint hi = (m4 >= 32u && m4 < 64u) ? (1u << (m4 - 32u)) : 0u;
-        uint wlo = subgroupOr(lo), whi = subgroupOr(hi);
-        if (subgroupElect()) { if (wlo != 0u) atomicOr(s_mlo[4], wlo); if (whi != 0u) atomicOr(s_mhi[4], whi); }
-    }
-    if (sp_k >= 6u) {
-        uint lo = (m5 < 32u) ? (1u << m5) : 0u;
-        uint hi = (m5 >= 32u && m5 < 64u) ? (1u << (m5 - 32u)) : 0u;
-        uint wlo = subgroupOr(lo), whi = subgroupOr(hi);
-        if (subgroupElect()) { if (wlo != 0u) atomicOr(s_mlo[5], wlo); if (whi != 0u) atomicOr(s_mhi[5], whi); }
-    }
-    barrier();
-    if (local_tid < sp_k) {
-        uint lay = local_tid;
-        uint num_tiles = pc.tiles_x * pc.tiles_y;
-        uint hbase = (lay == 0u) ? 5120u : (6144u + (lay - 1u) * 256u);
-        uint abase = 1u + lay * 64u;
-        uint lo = s_mlo[lay];
-        while (lo != 0u) {
-            int bit = findLSB(lo); lo &= (lo - 1u);
-            uint slot = atomicAdd(disp_cmds[hbase + uint(bit) * 4u], 1u);
-            active_tiles[(abase + uint(bit)) * num_tiles + slot] = tile_id;
+    uint ms[6] = uint[6](m0, m1, m2, m3, m4, m5);
+    for (uint lay = 0u; lay < sp_k; ++lay) {
+        uint mv = ms[lay];
+        uint wi = mv >> 5u;
+        uint bm = 1u << (mv & 31u);
+        uint w0 = subgroupOr((wi == 0u) ? bm : 0u);
+        uint w1 = subgroupOr((wi == 1u) ? bm : 0u);
+        uint w2 = subgroupOr((wi == 2u) ? bm : 0u);
+        uint w3 = subgroupOr((wi == 3u) ? bm : 0u);
+        if (subgroupElect()) {
+            if (w0 != 0u) atomicOr(s_mmask[lay][0], w0);
+            if (w1 != 0u) atomicOr(s_mmask[lay][1], w1);
+            if (w2 != 0u) atomicOr(s_mmask[lay][2], w2);
+            if (w3 != 0u) atomicOr(s_mmask[lay][3], w3);
         }
-        uint hi = s_mhi[lay];
-        while (hi != 0u) {
-            int bit = findLSB(hi); hi &= (hi - 1u);
-            uint mid = uint(bit) + 32u;
+    }
+    barrier();
+    if (local_tid < sp_k * 4u) {
+        uint lay = local_tid >> 2u;
+        uint wi  = local_tid & 3u;
+        uint num_tiles = pc.tiles_x * pc.tiles_y;
+        uint hbase = (lay == 0u) ? 5120u : (6144u + (lay - 1u) * 512u);
+        uint abase = 1u + lay * 128u;
+        uint msk = s_mmask[lay][wi];
+        uint moff = wi << 5u;
+        while (msk != 0u) {
+            int bit = findLSB(msk); msk &= (msk - 1u);
+            uint mid = moff + uint(bit);
             uint slot = atomicAdd(disp_cmds[hbase + mid * 4u], 1u);
             active_tiles[(abase + mid) * num_tiles + slot] = tile_id;
         }
@@ -135,34 +109,36 @@ void emit_nanite_mat_tiles_k6_per_layer_m(uint tile_id, uint local_tid, uint sp_
 
 void emit_nanite_mat_tiles_k6_m(uint tile_id, uint local_tid,
                                 uint m0, uint m1, uint m2, uint m3, uint m4, uint m5) {
-    if (local_tid == 0u) { s_mat_lo = 0u; s_mat_hi = 0u; }
+    if (local_tid < 4u) s_mat_mask[local_tid] = 0u;
     barrier();
-    uint lo_bits = 0u, hi_bits = 0u;
-    if (m0 < 32u) lo_bits |= (1u << m0); else if (m0 < 64u) hi_bits |= (1u << (m0 - 32u));
-    if (m1 < 32u) lo_bits |= (1u << m1); else if (m1 < 64u) hi_bits |= (1u << (m1 - 32u));
-    if (m2 < 32u) lo_bits |= (1u << m2); else if (m2 < 64u) hi_bits |= (1u << (m2 - 32u));
-    if (m3 < 32u) lo_bits |= (1u << m3); else if (m3 < 64u) hi_bits |= (1u << (m3 - 32u));
-    if (m4 < 32u) lo_bits |= (1u << m4); else if (m4 < 64u) hi_bits |= (1u << (m4 - 32u));
-    if (m5 < 32u) lo_bits |= (1u << m5); else if (m5 < 64u) hi_bits |= (1u << (m5 - 32u));
-    uint w_lo = subgroupOr(lo_bits);
-    uint w_hi = subgroupOr(hi_bits);
+    uint w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
+    uint ms[6] = uint[6](m0, m1, m2, m3, m4, m5);
+    for (uint i = 0u; i < 6u; ++i) {
+        uint mv = ms[i];
+        if (mv < 128u) {
+            uint wi = mv >> 5u;
+            uint bm = 1u << (mv & 31u);
+            if (wi == 0u) w0 |= bm;
+            else if (wi == 1u) w1 |= bm;
+            else if (wi == 2u) w2 |= bm;
+            else w3 |= bm;
+        }
+    }
+    w0 = subgroupOr(w0); w1 = subgroupOr(w1); w2 = subgroupOr(w2); w3 = subgroupOr(w3);
     if (subgroupElect()) {
-        if (w_lo != 0u) atomicOr(s_mat_lo, w_lo);
-        if (w_hi != 0u) atomicOr(s_mat_hi, w_hi);
+        if (w0 != 0u) atomicOr(s_mat_mask[0], w0);
+        if (w1 != 0u) atomicOr(s_mat_mask[1], w1);
+        if (w2 != 0u) atomicOr(s_mat_mask[2], w2);
+        if (w3 != 0u) atomicOr(s_mat_mask[3], w3);
     }
     barrier();
-    if (local_tid == 0u) {
+    if (local_tid < 4u) {
         uint num_tiles = pc.tiles_x * pc.tiles_y;
-        uint lo = s_mat_lo;
-        while (lo != 0u) {
-            int bit = findLSB(lo); lo &= (lo - 1u);
-            uint slot = atomicAdd(disp_cmds[5120u + uint(bit) * 4u], 1u);
-            active_tiles[(uint(bit) + 1u) * num_tiles + slot] = tile_id;
-        }
-        uint hi = s_mat_hi;
-        while (hi != 0u) {
-            int bit = findLSB(hi); hi &= (hi - 1u);
-            uint mid = uint(bit) + 32u;
+        uint msk = s_mat_mask[local_tid];
+        uint moff = local_tid << 5u;
+        while (msk != 0u) {
+            int bit = findLSB(msk); msk &= (msk - 1u);
+            uint mid = moff + uint(bit);
             uint slot = atomicAdd(disp_cmds[5120u + mid * 4u], 1u);
             active_tiles[(mid + 1u) * num_tiles + slot] = tile_id;
         }
@@ -173,7 +149,7 @@ void emit_nanite_mat_tiles(uint tile_id, uint local_tid, bool has_hit, uint64_t 
     uint m0 = 0xFFu;
     if (has_hit) {
         uint did = (tris[uint(hit_vis & 0xFFFFFFFFul)].idx.w >> 16u) & 0xFFFu;
-        m0 = (disp_cmds[5632u + (did >> 2u)] >> ((did & 3u) * 8u)) & 0x3Fu;
+        m0 = (disp_cmds[5632u + (did >> 2u)] >> ((did & 3u) * 8u)) & 0x7Fu;
     }
     emit_nanite_mat_tiles_k6_m(tile_id, local_tid, m0, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu);
 }
@@ -241,7 +217,7 @@ void pack_tri_to_shared(uint slot, uint tid, TriSetup t, int tx0_i, int ty0_i, b
     s_tid_tl[slot] = (tid & 0x0FFFFFFFu) | ((t.idx.w & 0x80000000u) >> 3u) | (tl_mask << 29u);
     if (resolve_mat) {
         uint did = (t.idx.w >> 16u) & 0xFFFu;
-        s_mat_id[slot] = (disp_cmds[5632u + (did >> 2u)] >> ((did & 3u) * 8u)) & 0x3Fu;
+        s_mat_id[slot] = (disp_cmds[5632u + (did >> 2u)] >> ((did & 3u) * 8u)) & 0x7Fu;
     }
     int ix0 = int(t.area.y) - tx0_i;
     int ix1 = int(t.area.w) - tx0_i;
@@ -792,10 +768,10 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
         if (nanite_cls) {
             uint fm = 0xFFu;
             if (in_bounds && best != 0xFFFFFFFFFFFFFFFFul) {
-                if (bm < 64u) fm = bm;
+                if (bm < 128u) fm = bm;
                 else {
                     uint did = (tris[uint(best & 0xFFFFFFFFul)].idx.w >> 16u) & 0xFFFu;
-                    fm = (disp_cmds[5632u + (did >> 2u)] >> ((did & 3u) * 8u)) & 0x3Fu;
+                    fm = (disp_cmds[5632u + (did >> 2u)] >> ((did & 3u) * 8u)) & 0x7Fu;
                 }
             }
             emit_nanite_mat_tiles_k6_m(tile_id, local_tid, fm, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu);

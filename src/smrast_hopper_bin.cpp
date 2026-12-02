@@ -75,12 +75,12 @@ static const char* kPtxDpxBin = R"PTX(
     .param .u32 p_big_tri_tiles
 )
 .maxntid 128, 1, 1
-.minnctapersm 8
+.minnctapersm 5
 {
-    // Ultra-lean Shared Memory (1,872 B total -> 8 CTAs/SM + 213 KB L1 cache on H20!)
-    .shared .align 4  .u32 s_big_tid[64];
-    .shared .align 16 .b8  s_big_bb[1024];    // 64 * uvec4(tx0, ty0, tx1, ty1)
-    .shared .align 8  .b8  s_big_z[512];      // 64 * vec2(tri_min_z, tri_max_z)
+    // Ultra-lean Shared Memory (3,664 B total -> 8 CTAs/SM + 200+ KB L1 cache on H20, zero big-tri overflow!)
+    .shared .align 4  .u32 s_big_tid[128];
+    .shared .align 16 .b8  s_big_bb[2048];    // 128 * uvec4(tx0, ty0, tx1, ty1)
+    .shared .align 8  .b8  s_big_z[1024];     // 128 * vec2(tri_min_z, tri_max_z)
     .shared .align 4  .u32 s_big_cnt;
     .shared .align 4  .u32 s_chunk;
     .shared .align 4  .u32 s_bin_lo;
@@ -118,7 +118,7 @@ static const char* kPtxDpxBin = R"PTX(
     and.b32 %r11, %r8, 32768;   setp.ne.u32 %p20, %r11, 0; // is_mega
     and.b32 %r11, %r8, 65536;   setp.ne.u32 %p21, %r11, 0; // uni_state
     and.b32 %r11, %r8, 4194304; setp.ne.u32 %p22, %r11, 0; // idx_reuse_en
-    and.b32 %r12, %r8, 0xFDBE7FFF; // uni_flags2
+    and.b32 %r12, %r8, 0x81BE7FFF; // uni_flags2 (mask out is_mega, uni_state, idx_reuse, skip_ts, small_chunk_16/8, direct_depth/hiz_mark)
 
     ld.param.u32 %r15, [p_base0]; // mega_base (or clip_vert_base)
     ld.param.u32 %r14, [p_base1]; // K (or tri_setup_base)
@@ -200,7 +200,15 @@ CHUNK_LOOP:
         setp.ne.u32 %p1, %r10, 0;
         @%p1 bra CHUNK_BAR;
             add.u64 %rd5, %rd4, 16908; // &disp_cmds[4227]
-            atom.global.add.u32 %r20, [%rd5], 128;
+            and.b32 %r21, %r8, 0x08000000;
+            setp.ne.u32 %p2, %r21, 0;
+            selp.u32 %r22, 16, 128, %p2;
+            and.b32 %r21, %r8, 0x40000000;
+            setp.ne.u32 %p3, %r21, 0;
+            selp.u32 %r22, 8, %r22, %p3;
+            and.pred %p2, %p2, %p3;
+            selp.u32 %r22, 1, %r22, %p2;
+            atom.global.add.u32 %r20, [%rd5], %r22;
             st.shared.u32 [s_chunk], %r20;
             setp.ge.u32 %p2, %r20, %r13;
             @%p2 bra CHUNK_BAR;
@@ -221,7 +229,10 @@ BS0_DONE:
             st.shared.u32 [s_bin_lo], %r21;
             add.u32 %r24, %r15, %r21; mul.wide.u32 %rd7, %r24, 128; add.u64 %rd7, %rd6, %rd7;
             ld.global.nc.u32 %r25, [%rd7+116];
-            add.u32 %r26, %r20, 128;
+            and.b32 %r26, %r8, 0x08000000; setp.ne.u32 %p2, %r26, 0; selp.u32 %r26, 16, 128, %p2;
+            and.b32 %r27, %r8, 0x40000000; setp.ne.u32 %p3, %r27, 0; selp.u32 %r26, 8, %r26, %p3;
+            and.pred %p2, %p2, %p3; selp.u32 %r26, 1, %r26, %p2;
+            add.u32 %r26, %r20, %r26;
             setp.eq.u32 %p2, %r14, 1;
             setp.ge.u32 %p3, %r25, %r26;
             or.pred %p2, %p2, %p3;
@@ -279,6 +290,17 @@ SINGLE_CHUNK_CHK:
     mov.u32 %r20, %r18;
 
 GOT_CHUNK:
+    and.b32 %r21, %r8, 0x08000000;
+    setp.ne.u32 %p1, %r21, 0;
+    selp.u32 %r22, 16, 128, %p1;
+    and.b32 %r21, %r8, 0x40000000;
+    setp.ne.u32 %p2, %r21, 0;
+    selp.u32 %r22, 8, %r22, %p2;
+    and.pred %p1, %p1, %p2;
+    selp.u32 %r22, 1, %r22, %p1;
+    setp.ge.u32 %p1, %r10, %r22;
+    and.pred %p1, %p1, %p20;
+    @%p1 bra POST_FAST_BAR;
     add.u32 %r21, %r20, %r10; // gid = cbase + lid
     setp.ge.u32 %p1, %r21, %r13;
     @%p1 bra POST_FAST_BAR;
@@ -944,6 +966,8 @@ CR_PD_DB:
             add.u32 %r54, %r15, %r22; mul.wide.u32 %rd13, %r54, 128; add.u64 %rd12, %rd12, %rd13;
             ld.global.nc.f32 %f48, [%rd12+84]; ld.global.nc.f32 %f49, [%rd12+88];
 CR_NO_DB:
+    and.b32 %r54, %r8, 0x10000000;
+    setp.ne.u32 %p18, %r54, 0; // direct_depth_curast (zero-visbuf direct atomic u32 on depth_buf!)
     ld.param.u64 %rd12, [p_depth];
     ld.param.u64 %rd13, [p_vis];
     // Hoist dz1, dz2 outside pixel loop (%f46/%f47 tri_min/max_z are dead once in CuRast!)
@@ -986,6 +1010,25 @@ CR_X_LOOP:
     max.f32 %f15, %f15, 0.0; min.f32 %f15, %f15, 1.0;
 
     mov.b32 %r73, %rs17; add.u32 %r73, %r72, %r73;
+    @!%p18 bra CR_VIS_PATH;
+        mov.b32 %r74, %f15; and.b32 %r74, %r74, 0x7FFFFFFF;
+        mul.wide.u32 %rd14, %r73, 4; add.u64 %rd14, %rd12, %rd14;
+        ld.global.u32 %r75, [%rd14];
+        @%p14 bra CR_DD_GT;
+            setp.lt.u32 %p1, %r74, %r75;
+            @!%p1 bra CR_X_NEXT;
+            atom.global.min.u32 %r76, [%rd14], %r74;
+            setp.lt.u32 %p1, %r74, %r76;
+            @%p1 mov.u32 %r71, 1;
+            bra CR_X_NEXT;
+CR_DD_GT:
+            setp.gt.u32 %p1, %r74, %r75;
+            @!%p1 bra CR_X_NEXT;
+            atom.global.max.u32 %r76, [%rd14], %r74;
+            setp.gt.u32 %p1, %r74, %r76;
+            @%p1 mov.u32 %r71, 1;
+            bra CR_X_NEXT;
+CR_VIS_PATH:
     or.pred %p1, %p7, %p12;
     @!%p1 bra CR_PACK;
         mul.wide.u32 %rd14, %r73, 4; add.u64 %rd14, %rd12, %rd14;
@@ -1035,6 +1078,12 @@ CR_Y_NEXT:
 
 CR_Y_DONE:
     setp.eq.u32 %p1, %r71, 0; @%p1 bra PT_DONE;
+    @!%p18 bra CR_CHK_TS_STORE;
+        and.b32 %r54, %r8, 0x20000000;
+        setp.eq.u32 %p1, %r54, 0;
+        @%p1 bra PT_DONE;
+        bra CR_SKIP_TS_STORE;
+CR_CHK_TS_STORE:
     and.b32 %r54, %r8, 67108864; setp.ne.u32 %p1, %r54, 0; @%p1 bra CR_SKIP_TS_STORE;
     mul.wide.u32 %rd14, %r41, 80; add.u64 %rd14, %rd2, %rd14;
     st.global.v4.f32 [%rd14+0],  {%f25, %f26, %f39, %f22};
@@ -1092,7 +1141,7 @@ PT_TILE_BIN:
         st.global.v4.u32 [%rd14+64], {%r67, %r68, %r69, %r70};
         mov.u32 %r74, 1;
         atom.shared.add.u32 %r75, [s_big_cnt], 1;
-        setp.ge.u32 %p2, %r75, 64;
+        setp.ge.u32 %p2, %r75, 128;
         @%p2 bra PT_SMALL_BIN;
             shl.b32 %r76, %r75, 2; mov.u32 %r77, s_big_tid; add.u32 %r77, %r77, %r76; st.shared.u32 [%r77], %r41;
             shl.b32 %r76, %r75, 4; mov.u32 %r77, s_big_bb;  add.u32 %r77, %r77, %r76; st.shared.v4.u32 [%r77], {%r61, %r62, %r63, %r64};
@@ -1102,6 +1151,50 @@ PT_TILE_BIN:
 PT_SMALL_BIN:
     ld.param.u64 %rd12, [p_tile_bins];
     ld.param.u64 %rd13, [p_active_tiles];
+    // v2.0 Strike 5.10A: Hopper Hardware match.any.sync.b32 Warp-Aggregated Single-Tile Binning!
+    // Unclipped single-tile triangles (tx0==tx1 && ty0==ty1) skip all 3 tile-corner edge tests and
+    // collapse up to 32 serialized global tile_counts atomics per warp into 1 atomic per unique tile!
+    setp.eq.u32 %p1, %r73, 1;
+    setp.eq.u32 %p2, %r80, 0;
+    and.pred %p1, %p1, %p2;
+    @!%p1 bra PT_MULTI_TILE_BIN;
+        mov.u32 %r75, %r62;
+        mov.u32 %r77, %r61;
+        mul.lo.u32 %r79, %r75, %r3; add.u32 %r79, %r79, %r77;
+        // Note: 1-tile Pre-Bin Hi-Z was already checked at PT_SKIP_1T_HIZ!
+        setp.ne.u32 %p1, %r74, 0; @%p1 bra ST_TS_OK;
+            mul.wide.u32 %rd14, %r41, 80; add.u64 %rd14, %rd2, %rd14;
+            st.global.v4.f32 [%rd14+0],  {%f25, %f26, %f39, %f22};
+            st.global.v4.f32 [%rd14+16], {%f27, %f28, %f40, %f23};
+            st.global.v4.f32 [%rd14+32], {%f29, %f30, %f41, %f24};
+            cvt.rn.f32.s32 %f66, %rs8; cvt.rn.f32.s32 %f67, %rs10; cvt.rn.f32.s32 %f13, %rs9;
+            st.global.v4.f32 [%rd14+48], {%f45, %f66, %f67, %f13};
+            st.global.v4.u32 [%rd14+64], {%r67, %r68, %r69, %r70};
+            mov.u32 %r74, 1;
+ST_TS_OK:
+        activemask.b32 %r90;
+        match.any.sync.b32 %r91, %r79, %r90;
+        brev.b32 %r92, %r91; clz.b32 %r92, %r92;          // leader lane (0..31)
+        popc.b32 %r93, %r91;                               // cnt (1..32)
+        and.b32  %r94, %r10, 31;                           // my_lane (0..31)
+        mov.u32  %r95, 1; shl.b32 %r95, %r95, %r94; sub.u32 %r95, %r95, 1;
+        and.b32  %r95, %r91, %r95; popc.b32 %r95, %r95;    // rank (0..cnt-1)
+        mul.wide.u32 %rd14, %r79, 4; add.u64 %rd14, %rd3, %rd14;
+        mov.u32 %r54, 0;
+        setp.eq.u32 %p1, %r94, %r92;
+        @%p1 atom.global.add.u32 %r54, [%rd14], %r93;
+        shfl.sync.idx.b32 %r54, %r54, %r92, 31, %r91;
+        add.u32 %r54, %r54, %r95;                          // unique slot = base + rank
+        setp.ge.u32 %p1, %r54, %r5; @%p1 bra SB_OVERFLOW;
+        mul.wide.u32 %rd15, %r79, %r5;
+        cvt.u64.u32 %rd16, %r54;
+        add.u64 %rd15, %rd15, %rd16;
+        shl.b64 %rd15, %rd15, 2; add.u64 %rd15, %rd12, %rd15;
+        st.global.u32 [%rd15], %r41;
+        setp.ne.u32 %p1, %r54, 0; @%p1 bra PT_DONE;
+        bra SB_MARK_ACTIVE;
+
+PT_MULTI_TILE_BIN:
     // Hoist edge corner-select predicates once per tri (restored on cold SB_OVERFLOW exit!)
     setp.lt.f32 %p14, %f53, 0.0;
     setp.gt.f32 %p15, %f52, 0.0;
@@ -1522,7 +1615,7 @@ FLUSH_BIG_CHK:
     setp.eq.u32 %p1, %r81, 0;
     @%p1 bra CHUNK_NEXT_FAST;
 
-    min.u32 %r81, %r81, 64;
+    min.u32 %r81, %r81, 128;
     and.b32 %r82, %r7, 8192; setp.ne.u32 %p24, %r82, 0;
     and.b32 %r82, %r8, 4096; setp.eq.u32 %p25, %r82, 0;
     and.pred %p24, %p24, %p25;
@@ -1569,9 +1662,16 @@ BIG_LOOP:
     setp.gt.f32 %p17, %f56, 0.0;
     setp.lt.f32 %p18, %f61, 0.0;
     setp.gt.f32 %p19, %f60, 0.0;
-    mov.u32 %r90, %r10; // stride 128
+    // v2.0 Strike 5.10A: Per-CTA Tile-Order Rotation (eliminates lockstep L2 atomic contention across CTAs!)
+    mov.u32 %r94, %ctaid.x;
+    mul.lo.u32 %r94, %r94, 131;
+    rem.u32 %r94, %r94, %r89;
+    mov.u32 %r93, %r10; // counter 0..total_tiles-1 (stride 128)
 BIG_TLOOP:
-    setp.ge.u32 %p1, %r90, %r89; @%p1 bra BIG_NEXT;
+    setp.ge.u32 %p1, %r93, %r89; @%p1 bra BIG_NEXT;
+    add.u32 %r90, %r93, %r94;
+    setp.ge.u32 %p1, %r90, %r89;
+    @%p1 sub.u32 %r90, %r90, %r89;
     cvt.rn.f32.u32 %f66, %r90; mul.rn.f32 %f66, %f66, %f42;
     cvt.rzi.u32.f32 %r91, %f66;
     mul.lo.u32 %r92, %r91, %r87;
@@ -1646,7 +1746,7 @@ BIG_MARK_ACTIVE:
     atom.global.max.u32 %r72, [%rd15], %r71;
 
 BIG_TNEXT:
-    add.u32 %r90, %r90, 128;
+    add.u32 %r93, %r93, 128;
     bra BIG_TLOOP;
 
 BIG_NEXT:
@@ -2763,11 +2863,15 @@ bool sm_hopper_try_dpx_bin(SmCommandBuffer* scb,
         const char* s = getenv("SMRAST_CURAST_MAX_PX");
         return (s && s[0]) ? (uint32_t)std::clamp(atoi(s), 0, 256) : 32u;
     }();
+    static const uint32_t kCurastDepMaxPx = []() -> uint32_t {
+        const char* s = getenv("SMRAST_CURAST_DEP_MAX_PX");
+        return (s && s[0]) ? (uint32_t)std::clamp(atoi(s), 0, 256) : 32u;
+    }();
     static const uint32_t kBigTriTiles = []() -> uint32_t {
         const char* s = getenv("SMRAST_BIG_TRI_TILES");
         return (s && s[0]) ? (uint32_t)std::clamp(atoi(s), 1, 256) : 16u;
     }();
-    uint32_t curast_max_px = kCurastMaxPx;
+    uint32_t curast_max_px = ((flags2 & 0x10000000u) != 0u) ? kCurastDepMaxPx : kCurastMaxPx;
     uint32_t big_tri_tiles = kBigTriTiles;
 
     const void* params[] = {

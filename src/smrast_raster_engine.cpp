@@ -945,10 +945,12 @@ bool sm_ensure_vis_size(SmDevice* dev, uint32_t w, uint32_t h, uint32_t slot_idx
     uint64_t new_vis_bda = 0, new_tc_bda = 0, new_tb_bda = 0, new_at_bda = 0;
     uint64_t new_vis_cu_ptr = 0; void* new_vis_cu_ext = nullptr; VkDeviceSize new_vis_mem_sz = 0;
     bool exp_fd = (slot_idx == 0u);
-    // Slot 0 gets 32M pixels (256 MB) on >=24 GiB GPUs so DeferredLightBatch reaches full K_MAX=31 at 720p/1080p!
-    const uint64_t new_vis_cap_px = (slot_idx == 0u && dev_vram_vis >= (24ULL << 30))
-                                    ? std::max<uint64_t>((uint64_t)nw * (uint64_t)nh, 32ULL * 1024ULL * 1024ULL)
-                                    : (uint64_t)nw * (uint64_t)nh;
+    // Slot 0 gets 60M pixels (480 MB) on >=48 GiB GPUs (H20 96 GB) -> lossless DeferredLightBatch K_MAX=63 at 720p!
+    const uint64_t new_vis_cap_px = (slot_idx == 0u && dev_vram_vis >= (48ULL << 30))
+                                    ? std::max<uint64_t>((uint64_t)nw * (uint64_t)nh, 60ULL * 1024ULL * 1024ULL)
+                                    : ((slot_idx == 0u && dev_vram_vis >= (24ULL << 30))
+                                       ? std::max<uint64_t>((uint64_t)nw * (uint64_t)nh, 32ULL * 1024ULL * 1024ULL)
+                                       : (uint64_t)nw * (uint64_t)nh);
     if (!create_buf(dev, (VkDeviceSize)new_vis_cap_px * 8ULL, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, new_vis, new_vis_m, nullptr, 0, &new_vis_bda,
                     exp_fd, exp_fd ? &new_vis_cu_ptr : nullptr, exp_fd ? &new_vis_cu_ext : nullptr, exp_fd ? &new_vis_mem_sz : nullptr)) return false;
     if (!create_buf(dev, (VkDeviceSize)(num_tiles * 2 + 16) * 4, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, new_tc, new_tc_m, nullptr, 0, &new_tc_bda)) return false;

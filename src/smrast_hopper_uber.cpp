@@ -582,8 +582,7 @@ PT_RET:
     .shared .align 4  .u32 s_bin_same;
     .shared .align 4  .f32 s_tile_zmin;
     .shared .align 4  .f32 s_tile_zmax;
-    .shared .align 4  .u32 s_mat_lo;
-    .shared .align 4  .u32 s_mat_hi;
+    .shared .align 4  .u32 s_mmask[4];
 
     .reg .u64 %rd<26>;
     .reg .u32 %r<88>;
@@ -1540,12 +1539,12 @@ M_F_OUT_VIS:
 
 M_F_NANITE_CHK:
     setp.ne.u32 %p12, %r25, 0; @!%p12 bra M_F_CLR_TC;
-    // Nanite 64-Material Inline Tile Classification via Hopper Hardware redux.sync.or.b32!
-    setp.eq.u32 %p13, %r14, 0; @!%p13 bra M_F_N1;
-    st.shared.u32 [s_mat_lo], 0; st.shared.u32 [s_mat_hi], 0;
+    // Nanite 128-Material Inline Tile Classification via Hopper Hardware redux.sync.or.b32!
+    setp.lt.u32 %p13, %r14, 4; @!%p13 bra M_F_N1;
+    shl.b32 %r52, %r14, 2; mov.u32 %r53, s_mmask; add.u32 %r53, %r53, %r52; st.shared.u32 [%r53], 0;
 M_F_N1:
     bar.sync 0;
-    mov.u32 %r52, 0; mov.u32 %r53, 0; // lo_bits, hi_bits
+    mov.u32 %r52, 0; mov.u32 %r53, 0; mov.u32 %r60, 0; mov.u32 %r61, 0;
     setp.ne.u64 %p13, %rd15, 0xFFFFFFFFFFFFFFFF; and.pred %p13, %p13, %p7;
     @!%p13 bra M_F_N2;
     cvt.u32.u64 %r54, %rd15; // winning tid
@@ -1556,38 +1555,31 @@ M_F_N1:
     mul.wide.u32 %rd13, %r56, 4; add.u64 %rd13, %rd9, %rd13;
     ld.global.nc.u32 %r57, [%rd13];
     and.b32 %r58, %r55, 3; shl.b32 %r58, %r58, 3;
-    shr.u32 %r57, %r57, %r58; and.b32 %r57, %r57, 63; // m (0..63)
-    setp.lt.u32 %p14, %r57, 32;
-    @!%p14 bra M_F_NHI;
-    shl.b32 %r52, 1, %r57; bra M_F_N2;
-M_F_NHI:
-    sub.u32 %r57, %r57, 32; shl.b32 %r53, 1, %r57;
+    shr.u32 %r57, %r57, %r58; and.b32 %r57, %r57, 127; // m (0..127)
+    and.b32 %r58, %r57, 31; mov.u32 %r59, 1; shl.b32 %r58, %r59, %r58;
+    shr.u32 %r59, %r57, 5;
+    setp.eq.u32 %p14, %r59, 0; @%p14 mov.u32 %r52, %r58;
+    setp.eq.u32 %p14, %r59, 1; @%p14 mov.u32 %r53, %r58;
+    setp.eq.u32 %p14, %r59, 2; @%p14 mov.u32 %r60, %r58;
+    setp.eq.u32 %p14, %r59, 3; @%p14 mov.u32 %r61, %r58;
 M_F_N2:
     redux.sync.or.b32 %r54, %r52, 0xffffffff;
     redux.sync.or.b32 %r55, %r53, 0xffffffff;
+    redux.sync.or.b32 %r62, %r60, 0xffffffff;
+    redux.sync.or.b32 %r63, %r61, 0xffffffff;
     setp.eq.u32 %p13, %r23, 0; @!%p13 bra M_F_N3;
-    setp.ne.u32 %p14, %r54, 0; @%p14 atom.shared.or.b32 %r56, [s_mat_lo], %r54;
-    setp.ne.u32 %p14, %r55, 0; @%p14 atom.shared.or.b32 %r56, [s_mat_hi], %r55;
+    setp.ne.u32 %p14, %r54, 0; @%p14 atom.shared.or.b32 %r56, [s_mmask+0],  %r54;
+    setp.ne.u32 %p14, %r55, 0; @%p14 atom.shared.or.b32 %r56, [s_mmask+4],  %r55;
+    setp.ne.u32 %p14, %r62, 0; @%p14 atom.shared.or.b32 %r56, [s_mmask+8],  %r62;
+    setp.ne.u32 %p14, %r63, 0; @%p14 atom.shared.or.b32 %r56, [s_mmask+12], %r63;
 M_F_N3:
     bar.sync 0;
-    setp.eq.u32 %p13, %r14, 0; @!%p13 bra M_F_CLR_TC;
-    ld.shared.u32 %r54, [s_mat_lo];
-M_F_NLO_L:
-    setp.eq.u32 %p14, %r54, 0; @%p14 bra M_F_NLO_D;
-    brev.b32 %r55, %r54; clz.b32 %r55, %r55; // findLSB
-    sub.u32 %r56, %r54, 1; and.b32 %r54, %r54, %r56;
-    shl.b32 %r57, %r55, 2; add.u32 %r57, %r57, 5120;
-    mul.wide.u32 %rd13, %r57, 4; add.u64 %rd13, %rd9, %rd13;
-    atom.global.add.u32 %r58, [%rd13], 1;
-    add.u32 %r59, %r55, 1; mad.lo.u32 %r59, %r59, %r16, %r58;
-    mul.wide.u32 %rd13, %r59, 4; add.u64 %rd13, %rd7, %rd13;
-    st.global.u32 [%rd13], %r37;
-    bra M_F_NLO_L;
-M_F_NLO_D:
-    ld.shared.u32 %r54, [s_mat_hi];
-M_F_NHI_L:
+    setp.ge.u32 %p13, %r14, 4; @%p13 bra M_F_CLR_TC;
+    shl.b32 %r60, %r14, 5; // m_off
+    shl.b32 %r55, %r14, 2; mov.u32 %r56, s_mmask; add.u32 %r56, %r56, %r55; ld.shared.u32 %r54, [%r56];
+M_F_NLP:
     setp.eq.u32 %p14, %r54, 0; @%p14 bra M_F_CLR_TC;
-    brev.b32 %r55, %r54; clz.b32 %r55, %r55; add.u32 %r55, %r55, 32;
+    brev.b32 %r55, %r54; clz.b32 %r55, %r55; add.u32 %r55, %r55, %r60; // mid (0..127)
     sub.u32 %r56, %r54, 1; and.b32 %r54, %r54, %r56;
     shl.b32 %r57, %r55, 2; add.u32 %r57, %r57, 5120;
     mul.wide.u32 %rd13, %r57, 4; add.u64 %rd13, %rd9, %rd13;
@@ -1595,7 +1587,7 @@ M_F_NHI_L:
     add.u32 %r59, %r55, 1; mad.lo.u32 %r59, %r59, %r16, %r58;
     mul.wide.u32 %rd13, %r59, 4; add.u64 %rd13, %rd7, %rd13;
     st.global.u32 [%rd13], %r37;
-    bra M_F_NHI_L;
+    bra M_F_NLP;
 
 M_F_CLR_TC:
     setp.eq.u32 %p10, %r14, 0; @!%p10 bra M_F_NEXT;

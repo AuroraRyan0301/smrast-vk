@@ -793,8 +793,7 @@ static const char* kPtxDpxFine = R"PTX(
     .shared .align 4  .u32 s_work_idx;
     .shared .align 4  .f32 s_tile_zmin;
     .shared .align 4  .f32 s_tile_zmax;
-    .shared .align 4  .u32 s_mat_lo;
-    .shared .align 4  .u32 s_mat_hi;
+    .shared .align 4  .u32 s_mmask[4];
 
     .reg .u64 %rd<22>;
     .reg .u32 %r<72>;
@@ -1596,14 +1595,13 @@ _PB_45:
     @%p13 bra CLEAR_TILE_CNT;
 
 NANITE_CLS:
-    // Hopper Hardware redux.sync.or.b32 Nanite 64-Material Inline Tile Classifier!
-    setp.eq.u32 %p13, %r9, 0;
+    // Hopper Hardware redux.sync.or.b32 Nanite 128-Material Inline Tile Classifier!
+    setp.lt.u32 %p13, %r9, 4;
     @!%p13 bra NCLS_S1;
-    st.shared.u32 [s_mat_lo], 0;
-    st.shared.u32 [s_mat_hi], 0;
+    shl.b32 %r55, %r9, 2; mov.u32 %r56, s_mmask; add.u32 %r56, %r56, %r55; st.shared.u32 [%r56], 0;
 NCLS_S1:
     bar.sync 0;
-    mov.u32 %r55, 0; mov.u32 %r56, 0;
+    mov.u32 %r55, 0; mov.u32 %r56, 0; mov.u32 %r63, 0; mov.u32 %r64, 0;
     setp.ne.u64 %p13, %rd15, 0xFFFFFFFFFFFFFFFF;
     and.pred %p13, %p13, %p9;
     @!%p13 bra NCLS_S2;
@@ -1615,48 +1613,42 @@ NCLS_S1:
     mul.wide.u32 %rd12, %r59, 4; add.u64 %rd12, %rd8, %rd12;
     ld.global.nc.u32 %r60, [%rd12];
     and.b32 %r61, %r58, 3; shl.b32 %r61, %r61, 3;
-    shr.u32 %r60, %r60, %r61; and.b32 %r60, %r60, 63; // m (0..63)
-    setp.lt.u32 %p14, %r60, 32;
-    @!%p14 bra NCLS_HI;
-    shl.b32 %r55, 1, %r60; bra NCLS_S2;
-NCLS_HI:
-    sub.u32 %r60, %r60, 32; shl.b32 %r56, 1, %r60;
+    shr.u32 %r60, %r60, %r61; and.b32 %r60, %r60, 127; // m (0..127)
+    and.b32 %r61, %r60, 31; mov.u32 %r62, 1; shl.b32 %r61, %r62, %r61;
+    shr.u32 %r62, %r60, 5;
+    setp.eq.u32 %p14, %r62, 0; @%p14 mov.u32 %r55, %r61;
+    setp.eq.u32 %p14, %r62, 1; @%p14 mov.u32 %r56, %r61;
+    setp.eq.u32 %p14, %r62, 2; @%p14 mov.u32 %r63, %r61;
+    setp.eq.u32 %p14, %r62, 3; @%p14 mov.u32 %r64, %r61;
 NCLS_S2:
     redux.sync.or.b32 %r57, %r55, 0xffffffff;
     redux.sync.or.b32 %r58, %r56, 0xffffffff;
+    redux.sync.or.b32 %r65, %r63, 0xffffffff;
+    redux.sync.or.b32 %r66, %r64, 0xffffffff;
     setp.eq.u32 %p13, %r13, 0;
     @!%p13 bra NCLS_S3;
-    setp.ne.u32 %p14, %r57, 0; @%p14 atom.shared.or.b32 %r59, [s_mat_lo], %r57;
-    setp.ne.u32 %p14, %r58, 0; @%p14 atom.shared.or.b32 %r59, [s_mat_hi], %r58;
+    setp.ne.u32 %p14, %r57, 0; @%p14 atom.shared.or.b32 %r59, [s_mmask+0],  %r57;
+    setp.ne.u32 %p14, %r58, 0; @%p14 atom.shared.or.b32 %r59, [s_mmask+4],  %r58;
+    setp.ne.u32 %p14, %r65, 0; @%p14 atom.shared.or.b32 %r59, [s_mmask+8],  %r65;
+    setp.ne.u32 %p14, %r66, 0; @%p14 atom.shared.or.b32 %r59, [s_mmask+12], %r66;
 NCLS_S3:
     bar.sync 0;
-    setp.eq.u32 %p13, %r9, 0;
-    @!%p13 bra CLEAR_TILE_CNT;
-    ld.shared.u32 %r55, [s_mat_lo];
-    ld.shared.u32 %r56, [s_mat_hi];
-NCLS_LO_L:
-    setp.eq.u32 %p13, %r55, 0; @%p13 bra NCLS_HI_L;
-    brev.b32 %r57, %r55; clz.b32 %r58, %r57; // m = findLSB
+    setp.ge.u32 %p13, %r9, 4;
+    @%p13 bra CLEAR_TILE_CNT;
+    shl.b32 %r63, %r9, 5; // m_off
+    shl.b32 %r56, %r9, 2; mov.u32 %r57, s_mmask; add.u32 %r57, %r57, %r56; ld.shared.u32 %r55, [%r57];
+NCLS_LP:
+    setp.eq.u32 %p13, %r55, 0; @%p13 bra CLEAR_TILE_CNT;
+    brev.b32 %r57, %r55; clz.b32 %r58, %r57; // bit = findLSB
     sub.u32 %r59, %r55, 1; and.b32 %r55, %r55, %r59;
+    add.u32 %r58, %r58, %r63; // mid (0..127)
     shl.b32 %r60, %r58, 2; add.u32 %r60, %r60, 5120;
     mul.wide.u32 %rd12, %r60, 4; add.u64 %rd12, %rd8, %rd12;
     atom.global.add.u32 %r61, [%rd12], 1;
     add.u32 %r62, %r58, 1; mul.lo.u32 %r62, %r62, %r14; add.u32 %r62, %r62, %r61;
     mul.wide.u32 %rd12, %r62, 4; add.u64 %rd12, %rd6, %rd12;
     st.global.u32 [%rd12], %r29;
-    bra NCLS_LO_L;
-NCLS_HI_L:
-    setp.eq.u32 %p13, %r56, 0; @%p13 bra CLEAR_TILE_CNT;
-    brev.b32 %r57, %r56; clz.b32 %r58, %r57;
-    sub.u32 %r59, %r56, 1; and.b32 %r56, %r56, %r59;
-    add.u32 %r58, %r58, 32;
-    shl.b32 %r60, %r58, 2; add.u32 %r60, %r60, 5120;
-    mul.wide.u32 %rd12, %r60, 4; add.u64 %rd12, %rd8, %rd12;
-    atom.global.add.u32 %r61, [%rd12], 1;
-    add.u32 %r62, %r58, 1; mul.lo.u32 %r62, %r62, %r14; add.u32 %r62, %r62, %r61;
-    mul.wide.u32 %rd12, %r62, 4; add.u64 %rd12, %rd6, %rd12;
-    st.global.u32 [%rd12], %r29;
-    bra NCLS_HI_L;
+    bra NCLS_LP;
 
 FUSED_DEPTH_OUT:
     mov.f32 %f44, %f11;           // out_d = ref_d
@@ -1821,8 +1813,7 @@ static const char* kPtxUberBinFineHiz = R"PTX(
     .shared .align 4  .u32 s_work_idx;
     .shared .align 4  .f32 s_tile_zmin;
     .shared .align 4  .f32 s_tile_zmax;
-    .shared .align 4  .u32 s_mat_lo;
-    .shared .align 4  .u32 s_mat_hi;
+    .shared .align 4  .u32 s_mmask[4];
 
     .reg .u64 %rd<24>;
     .reg .u32 %r<80>;

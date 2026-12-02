@@ -502,8 +502,12 @@ static constexpr uint32_t SM_DC_MEGA_IDX_BDA_LO  = 4814u; // fixed BDA lo of R.m
 static constexpr uint32_t SM_DC_MEGA_IDX_BDA_HI  = 4815u; // fixed BDA hi of R.mega_idx_buf (init once)
 static constexpr uint32_t SM_DC_IDX_MEGA_DONE    = 4816u; // init 0; self-reset by Mode 1 last WG
 static constexpr uint32_t SM_DC_IDX_BYTE_OFF     = 4817u; // single-draw idx_buf_offset
-// v1.5 Per-Layer Nanite Multi-FS indirect dispatch headers (Layers 1..5: 6144..7423; Layer 0 stays at 5120..5375)
+// v1.5 / v2.0 Per-Layer Nanite Multi-FS indirect dispatch headers (128 materials!)
+//   Layer 0: 5120..5631 (128 * 4 words), d2m: 5632..6143 (512 words = 2048 draws * 1B),
+//   Layers 1..5: 6144..8703 (5 * 512 words) — well inside 65536-word ind_disp_buf.
+static constexpr uint32_t SM_NANITE_MAX_MATS     = 128u;
 static constexpr uint32_t SM_DC_NANITE_LAY_BASE  = 6144u;
+static constexpr uint32_t SM_DC_NANITE_LAY_STRIDE = 512u;
 
 enum SmBindlessResKind : uint8_t {
     SM_BL_COMBINED_2D = 1,
@@ -527,7 +531,7 @@ struct SmBindlessSlot {
     uint32_t min_bytes = 0;          // 0 = bounds-checked vec4 array; >0 = fixed struct byte size
 };
 
-struct alignas(256) SmBindlessMatEntry {
+struct alignas(64) SmBindlessMatEntry {
     uint32_t res_idx[16];     // words 0..15: bindless tex2d/img2d/sampler indices
     uint32_t ubo_lo[8];       // words 16..23: FS BDA low 32 bits for up to 8 UBOs
     uint32_t ubo_hi[8];       // words 24..31: FS BDA high 32 bits for up to 8 UBOs
@@ -708,7 +712,9 @@ struct SmPipeline {
     VkPipeline tcs_comp_pipe = VK_NULL_HANDLE;
     VkPipeline tes_comp_pipe = VK_NULL_HANDLE;
     VkPipeline gs_comp_pipe = VK_NULL_HANDLE;
+    VkPipelineLayout fs_canon_layout = VK_NULL_HANDLE; // v2.0 canonical FS layout (unused/bindless app sets -> empty_dsl)
     VkPipeline fs_comp_pipe = VK_NULL_HANDLE;      // SM_FS_MODE = 0 (Non-persistent Tile/VisBuf FS)
+    bool fs_pipe_cached = false;                   // owned by SmDevice::fs_pipe_cache if true
     VkPipeline fs_pers_pipe = VK_NULL_HANDLE;      // SM_FS_MODE = 1 (Lazy Persistent Work-Stealing FS)
     VkPipeline fs_quad_pipe = VK_NULL_HANDLE;      // SM_FS_MODE = 2 (Lazy Dedicated Fused-Quad FS)
     VkPipeline fs_quad_inline_pipe = VK_NULL_HANDLE; // SM_FS_MODE = 3 (Lazy Zero-Bin Inline-Edge Fused-Quad FS)
@@ -788,6 +794,7 @@ struct SmPipeline {
     bool vs_reads_img = false;
     bool vs_has_side_effects = false;
     uint32_t vs_bindless_set_mask = 0u;      // bitmask of sets referenced by vs_bindless_slots (for MRU cache)
+    uint32_t all_bindless_set_mask = 0u;     // precomputed union of fs/vs bindless slot sets (eliminates per-draw loop)
     std::vector<SmBindlessSlot> vs_bindless_slots;
     bool fs_has_discard = false;
     bool fs_writes_depth = false;
@@ -987,7 +994,7 @@ struct alignas(512) SmFsParamsUBO {
     float    depth_bounds[2];    // minDepthBounds, maxDepthBounds
     uint32_t view_index;         // gl_ViewIndex
     uint32_t ws_cursor_idx;      // v1.3: word offset in disp_cmds[] for persistent work-stealing cursor (0 = legacy 1-WG/tile)
-    uint32_t mat_filter_id;      // v1.4: bit31=enable Nanite Multi-FS filter, bits 0..5=material ID (0..63)
+    uint32_t mat_filter_id;      // v2.0: bit31=enable Nanite Multi-FS filter, bits 0..6=material ID (0..127)
     uint32_t line_stipple_cfg;   // [0..15]=pattern, [16..24]=factor(1..256), bit25=stipple_en, bit26=smooth_line_en
     // v1.8 1-Dispatch Fused VS+FS Quad vertex-fetch params (fits exact 40B tail padding -> sizeof == 512B!)
     uint32_t qv_vb0_lo;
@@ -1293,6 +1300,15 @@ struct SmDevice {
     std::unordered_map<SmVsPipeKey, VkPipeline, SmVsPipeKeyHash> vs_pipe_cache;
     std::unordered_map<VkPipeline, VkPipeline> vs_quad_pipe_cache;
     uint32_t vs_pipe_cache_hits = 0;
+    struct SmFsCachedPipe {
+        VkShaderModule mod = VK_NULL_HANDLE;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        VkPipeline pipe[4] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    };
+    std::unordered_map<SmVsLayoutKey, VkPipelineLayout, SmVsLayoutKeyHash> fs_layout_cache;
+    std::unordered_map<SmVsPipeKey, SmFsCachedPipe*, SmVsPipeKeyHash> fs_pipe_cache;
+    std::unordered_map<VkPipeline, SmFsCachedPipe*> fs_cached_by_pipe;
+    uint32_t fs_pipe_cache_hits = 0;
     SmHopperBackend hopper;
     std::unordered_map<VkDescriptorSetLayout, uint32_t> dsl_dyn_counts;
     std::unordered_map<VkDescriptorSetLayout, std::vector<SmDynUboDesc>> dsl_dyn_ubos;
@@ -1335,11 +1351,19 @@ struct SmDevice {
         std::vector<SmDsDynEntry> dyn;
         std::vector<SmImage*>     imgs;
         std::vector<SmDsBufRange> bufs;
+        uint64_t res_bmask = 0ULL;
+        uint64_t buf_bmask = 0ULL;
         bool has_storage_img = false;
         bool mat_cached = false;
         bool dyn_cached = false;
-        void clear() { res.clear(); dyn.clear(); imgs.clear(); bufs.clear(); has_storage_img = false; mat_cached = false; dyn_cached = false; }
+        void clear() { res.clear(); dyn.clear(); imgs.clear(); bufs.clear(); res_bmask = 0ULL; buf_bmask = 0ULL; has_storage_img = false; mat_cached = false; dyn_cached = false; }
     };
+    struct SmSampBlCache { VkSampler samp = VK_NULL_HANDLE; uint32_t slot = 0; uint64_t res_id = 0; };
+    SmSampBlCache samp_bl_cache[64];
+    struct SmTbufBlCache { VkBufferView bv = VK_NULL_HANDLE; uint32_t slot = 0; uint8_t kind = 0; uint64_t res_id = 0; };
+    SmTbufBlCache tbuf_bl_cache[64];
+    struct SmDsMetaCache { VkDescriptorSet ds = VK_NULL_HANDLE; SmDsMeta* meta = nullptr; };
+    SmDsMetaCache ds_meta_cache[64];
     std::unordered_map<VkDescriptorSet, SmDsMeta*> ds_meta_map;
     std::vector<SmDsMeta*> ds_meta_free;
     std::unordered_map<uint32_t, VkFormatFeatureFlags> linear_fmt_feats;
@@ -1404,11 +1428,11 @@ struct SmBatchedDraw {
     static constexpr uint32_t MAX_DYN = 8u;
     uint32_t app_dyn_cnt[8];
     uint32_t app_dyn_off[8][MAX_DYN];
-    uint8_t push_data[256];
+    uint32_t push_pool_off = 0;
     uint32_t push_size = 0;
     uint32_t fs_dyn_ubo_byte_off = 0;
     uint32_t vs_dyn_ubo_byte_off = 0;
-    SmBindlessMatEntry mat_entry;
+    int32_t  mat_pool_idx = -1;
     bool has_mat_entry = false;
     const SmPipeline* vs_owner_pipe = nullptr;
     const SmPipelineLayout* vs_pl = nullptr;
@@ -1730,6 +1754,7 @@ struct SmCommandBuffer {
         uint8_t  is_vs;
     };
     struct SmMatCacheEntry {
+        uint64_t gen = 0;
         const SmPipeline* pipe = nullptr;
         uint32_t set_mask = 0;
         VkDescriptorSet sets[4] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
@@ -1739,9 +1764,39 @@ struct SmCommandBuffer {
         SmMatCacheDynSlot dyn[16];
         SmBindlessMatEntry base_entry{};
     };
-    static constexpr uint32_t MAT_CACHE_SIZE = 64u;
+    static constexpr uint32_t MAT_CACHE_SIZE = 128u;
     uint64_t mat_mru_gen = 0;
     std::unique_ptr<SmMatCacheEntry[]> mat_cache;
+
+    // v2.0 Strike 5.9: Hot Indirect Draw Fast-Path Cache (eliminates 500ns/draw overhead on consecutive indirect draws!)
+    struct SmFastIndCache {
+        bool valid = false;
+        bool vtx_off_dirty = false;
+        bool idx_off_dirty = false;
+        bool indexed = false;
+        bool inc_dep = false;
+        bool is_no_fs_pipe = false;
+        const SmPipeline* pipe = nullptr;
+        SmBuffer* ind_buf = nullptr;
+        SmBuffer* cnt_buf = nullptr;
+        uint32_t bk_idx = 0;
+        uint32_t max_k = 0;
+        uint32_t idx_esz = 4;
+        uint64_t ds_gen = 0;
+        uint64_t res_gen = 0;
+        uint64_t dyn_gen = 0;
+        SmVsParamsUBO vs_tmp{};
+        SmBatchedDraw bd_tmpl{};
+    };
+    SmFastIndCache fast_ind;
+
+    // Per-CB non-atomic profiling accumulators (flushed once in sm_EndCommandBuffer -> eliminates ~85K atomics/frame!)
+    uint32_t prof_draws_total = 0;
+    uint32_t prof_draws_small = 0;
+    uint32_t prof_draws_ind = 0;
+    uint32_t prof_draws_dep = 0;
+    uint32_t prof_draws_batch = 0;
+    uint32_t prof_disp_opt = 0;
 
     // v2.0 Lock-free per-CB 2-entry Dynamic UBO MRU Cache (0=FS, 1=VS)
     uint64_t dyn_ubo_mru_gen = 0;
@@ -1789,8 +1844,8 @@ struct SmCommandBuffer {
     // v1.4 Render-Pass Multi-Bucket Opaque-First / Discard-Second Reordering Pool (eliminates K=1 fragmentation!)
     std::vector<SmDrawBatch> rp_buckets;
     std::vector<SmDrawBatch> rp_bucket_pool; // v2.0 Step 4.2: preserve draws capacity across flushes (0 mmap/munmap page faults!)
-    uint64_t rp_bucket_hash[128] = {0};
-    uint32_t rp_bucket_slot[128] = {0};
+    uint64_t rp_bucket_hash[256] = {0};
+    uint32_t rp_bucket_slot[256] = {0};
     uint32_t rp_last_bk = 0u;
     uint64_t rp_pool_key = 0;
     bool     rp_pool_reorderable = false;
@@ -1804,10 +1859,31 @@ struct SmCommandBuffer {
     uint32_t blend_accum_tris = 0;
     bool     blend_any_ind = false;
 
-    // v1.9 Coalesced Deferred Lighting Pool (Stencil-Volume Mark A_p + Additive Light-Shade B_p pairs)
+    // v2.0 Strike 5.8: Out-of-line per-CB batch pools (shrinks SmBatchedDraw ~1,152B -> ~576B, 0 touch on depth-only draws!)
+    std::vector<SmBindlessMatEntry> batch_mat_pool;
+    std::vector<uint8_t>            batch_push_pool;
+    // v1.9/v2.0 Multi-FS Coalesced Deferred Lighting Pool (up to 8 commutative-additive FS groups in 1 Fine pass!)
+    static constexpr uint32_t SM_LIGHT_MAX_MATS = 8u;
     struct SmLightPair {
         SmBatchedDraw mark;
         SmBatchedDraw shade;
+        uint8_t mat_id = 0;
+    };
+    struct SmLightFsMat {
+        const SmPipeline* fs_owner_pipe = nullptr;
+        VkPipeline fs_pipe = VK_NULL_HANDLE;
+        VkPipelineLayout fs_layout = VK_NULL_HANDLE;
+        VkDescriptorSet fs_ds = VK_NULL_HANDLE;
+        uint32_t fs_sm_set_index = 0;
+        uint32_t fs_app_set_mask = 0;
+        VkDescriptorSet fs_app_sets[8] = {VK_NULL_HANDLE,VK_NULL_HANDLE,VK_NULL_HANDLE,VK_NULL_HANDLE,VK_NULL_HANDLE,VK_NULL_HANDLE,VK_NULL_HANDLE,VK_NULL_HANDLE};
+        uint32_t fs_app_dyn_cnt[8] = {0};
+        uint32_t fs_app_dyn_off[8][SmBatchedDraw::MAX_DYN] = {{0}};
+        uint32_t fs_push_size = 0;
+        uint8_t  fs_push_data[256] = {0};
+        uint32_t fs_slot = 0;
+        float    shade_blend_const[4] = {0.f, 0.f, 0.f, 0.f};
+        SmFsParamsUBO fs_ubo_cpu{};
     };
     struct SmLightBatch {
         bool active = false;
@@ -1832,20 +1908,7 @@ struct SmCommandBuffer {
         uint32_t shade_stn_back_cfg = 0;
         uint32_t shade_stn_refs = 0;
         uint32_t shade_vert_stride = 2;
-        float    shade_blend_const[4] = {0.f, 0.f, 0.f, 0.f};
-        const SmPipeline* fs_owner_pipe = nullptr;
-        VkPipeline fs_pipe = VK_NULL_HANDLE;
-        VkPipelineLayout fs_layout = VK_NULL_HANDLE;
-        VkDescriptorSet fs_ds = VK_NULL_HANDLE;
-        uint32_t fs_sm_set_index = 0;
-        uint32_t fs_app_set_mask = 0;
-        VkDescriptorSet fs_app_sets[8] = {VK_NULL_HANDLE,VK_NULL_HANDLE,VK_NULL_HANDLE,VK_NULL_HANDLE,VK_NULL_HANDLE,VK_NULL_HANDLE,VK_NULL_HANDLE,VK_NULL_HANDLE};
-        uint32_t fs_app_dyn_cnt[8] = {0};
-        uint32_t fs_app_dyn_off[8][SmBatchedDraw::MAX_DYN] = {{0}};
-        uint32_t fs_push_size = 0;
-        uint8_t  fs_push_data[256] = {0};
-        uint32_t fs_slot = 0;
-        SmFsParamsUBO fs_ubo_cpu{};
+        std::vector<SmLightFsMat> fs_mats;
         std::vector<SmLightPair> pairs;
         uint32_t accum_verts = 0;
         uint32_t accum_tris = 0;
