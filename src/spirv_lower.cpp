@@ -6141,7 +6141,8 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "    orig_vis = vis;\n";
         ss << "    active_px = in_bounds && (vis != 0xFFFFFFFFFFFFFFFFul);\n";
         ss << "    if (active_px && (sm_fs.extra_cfg & 2048u) == 0u) sm_vis_px[pidx] = 0xFFFFFFFFFFFFFFFFul;\n";
-        ss << "    my_tri = active_px ? uint(vis & 0xFFFFFFFFul) : 0xFFFFFFFFu;\n";
+        ss << "    uint sm_raw_lo = uint(vis & 0xFFFFFFFFul);\n";
+        ss << "    my_tri = active_px ? (((sm_raw_lo & 0x80000000u) != 0u) ? (~sm_raw_lo) : sm_raw_lo) : 0xFFFFFFFFu;\n";
         ss << "    if (active_px && (sm_fs.mat_filter_id & 0x80000000u) != 0u) {\n";
         ss << "        uint sm_did_c = (sm_tris[my_tri].idx.w >> 16u) & 0xFFFu;\n";
         ss << "        uint sm_mid_c = (sm_disp_cmds[5632u + (sm_did_c >> 2u)] >> ((sm_did_c & 3u) * 8u)) & 0x7Fu;\n";
@@ -6186,7 +6187,8 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "        }\n";
         ss << "        active_px = sm_vis_valid;\n";
         ss << "        if ((sm_pl > 0u || sm_nanite_blay || (sm_nanite_lay && sm_nl > 0u)) && !subgroupAny(active_px)) break;\n";
-        ss << "        my_tri = active_px ? uint(vis & 0xFFFFFFFFul) : 0xFFFFFFFFu;\n";
+        ss << "        uint sm_raw_lo = uint(vis & 0xFFFFFFFFul);\n";
+        ss << "        my_tri = active_px ? (((sm_raw_lo & 0x80000000u) != 0u) ? (~sm_raw_lo) : sm_raw_lo) : 0xFFFFFFFFu;\n";
         ss << "        if (active_px && sm_mat_filt) {\n";
         ss << "            uint sm_did_c = (sm_tris[my_tri].idx.w >> 16u) & 0xFFFu;\n";
         ss << "            uint sm_mid_c = (sm_disp_cmds[5632u + (sm_did_c >> 2u)] >> ((sm_did_c & 3u) * 8u)) & 0x7Fu;\n";
@@ -6380,7 +6382,8 @@ bool sm_build_null_fs_stencil_spv(uint32_t sm_set_idx,
        << "        uint64_t vis = sm_vis_px[pidx];\n"
        << "        if (vis != 0xFFFFFFFFFFFFFFFFul) {\n"
        << "            sm_vis_px[pidx] = 0xFFFFFFFFFFFFFFFFul;\n"
-       << "            uint tid = uint(vis & 0xFFFFFFFFul);\n"
+       << "            uint raw_lo = uint(vis & 0xFFFFFFFFul);\n"
+       << "            uint tid = ((raw_lo & 0x80000000u) != 0u) ? (~raw_lo) : raw_lo;\n"
        << "            SmTriSetup ts = sm_tris[tid];\n"
        << "            bool ff = (ts.idx.w & 0x80000000u) != 0u;\n"
        << "            float fx = float(p.x) + 0.5, fy = float(p.y) + 0.5;\n"

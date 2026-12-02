@@ -654,8 +654,10 @@ DO_TILE:
     setp.eq.u32 %p9, %r3, 0;
     @%p9 bra TILE_DONE;
 
-    // tid = uint32(vis)
+    // tid = decoded uint32(vis) (bit31=1 encodes ~tid for Vulkan LEQUAL/GEQUAL/EQUAL later-wins tie-break)
     cvt.u32.u64 %r23, %rd9;
+    and.b32 %r24, %r23, 0x80000000; setp.ne.u32 %p9, %r24, 0;
+    not.b32 %r24, %r23; selp.u32 %r23, %r24, %r23, %p9;
     mul.wide.u32 %rd11, %r23, 80;
     add.u64 %rd11, %rd1, %rd11;
 

@@ -148,7 +148,9 @@ void emit_nanite_mat_tiles_k6_m(uint tile_id, uint local_tid,
 void emit_nanite_mat_tiles(uint tile_id, uint local_tid, bool has_hit, uint64_t hit_vis) {
     uint m0 = 0xFFu;
     if (has_hit) {
-        uint did = (tris[uint(hit_vis & 0xFFFFFFFFul)].idx.w >> 16u) & 0xFFFu;
+        uint raw_lo = uint(hit_vis & 0xFFFFFFFFul);
+        uint htid = ((raw_lo & 0x80000000u) != 0u) ? (~raw_lo) : raw_lo;
+        uint did = (tris[htid].idx.w >> 16u) & 0xFFFu;
         m0 = (disp_cmds[5632u + (did >> 2u)] >> ((did & 3u) * 8u)) & 0x7Fu;
     }
     emit_nanite_mat_tiles_k6_m(tile_id, local_tid, m0, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu);
@@ -579,7 +581,9 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
                     } else {
                         uint du = floatBitsToUint(d) & 0x7FFFFFFFu;
                         uint d_u32 = greater_wins ? (0x3F800000u - du) : du;
-                        cand = (uint64_t(d_u32) << 32) | uint64_t(tid);
+                        // Vulkan equal-depth tie-break: LESS/GREATER keep earlier tid; LEQUAL/GEQUAL/EQUAL/NOT_EQUAL keep later tid (~tid has bit31=1).
+                        uint vis_lo = (dop == 2u || dop == 3u || dop == 5u || dop == 6u) ? (~tid) : tid;
+                        cand = (uint64_t(d_u32) << 32) | uint64_t(vis_lo);
                     }
                     if (sp_discard) {
                         if (cand < top0) {

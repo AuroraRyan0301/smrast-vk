@@ -1053,6 +1053,7 @@ CRD2:
         setp.neu.f32 %p2, %f15, %f67; @!%p2 bra CR_X_NEXT;
 
 CR_PACK:
+    mov.u32 %r75, %r41;
     setp.eq.u32 %p1, %r65, 7; not.pred %p2, %p7; or.pred %p1, %p1, %p2;
     @!%p1 bra CR_PACK_Z;
         not.b32 %r74, %r41;
@@ -1061,8 +1062,11 @@ CR_PACK_Z:
         mov.b32 %r74, %f15; and.b32 %r74, %r74, 0x7FFFFFFF;
         sub.u32 %r75, 0x3F800000, %r74;
         selp.u32 %r74, %r75, %r74, %p14;
+        setp.eq.u32 %p1, %r65, 1; setp.eq.u32 %p2, %r65, 4; or.pred %p1, %p1, %p2;
+        not.b32 %r75, %r41;
+        selp.u32 %r75, %r41, %r75, %p1;
 CR_PACK_DO:
-    mov.b64 %rd14, {%r41, %r74};
+    mov.b64 %rd14, {%r75, %r74};
     mul.wide.u32 %rd15, %r73, 8; add.u64 %rd15, %rd13, %rd15;
     ld.global.u64 %rd16, [%rd15];
     setp.lt.u64 %p1, %rd14, %rd16;
@@ -1362,14 +1366,17 @@ SBOD2:
 SBOD3:
         setp.ge.f32 %p2, %f9, %f10; @!%p2 bra SBO_XN;
 SBO_PACK:
+    mov.u32 %r55, %r41;
     setp.eq.u32 %p1, %r65, 7; not.pred %p2, %p7; or.pred %p1, %p1, %p2;
     @!%p1 bra SBO_PACK_Z;
         not.b32 %r54, %r41; bra SBO_PACK_DO;
 SBO_PACK_Z:
         mov.b32 %r54, %f9; and.b32 %r54, %r54, 0x7FFFFFFF;
         sub.u32 %r55, 0x3F800000, %r54; selp.u32 %r54, %r55, %r54, %p14;
+        setp.eq.u32 %p1, %r65, 1; setp.eq.u32 %p2, %r65, 4; or.pred %p1, %p1, %p2;
+        not.b32 %r55, %r41; selp.u32 %r55, %r41, %r55, %p1;
 SBO_PACK_DO:
-    mov.b64 %rd16, {%r41, %r54};
+    mov.b64 %rd16, {%r55, %r54};
     mul.wide.u32 %rd17, %r72, 8; add.u64 %rd17, %rd15, %rd17;
     ld.global.u64 %rd18, [%rd17];
     setp.lt.u64 %p1, %rd16, %rd18; @!%p1 bra SBO_XN;
@@ -1855,14 +1862,17 @@ BGOD2:
 BGOD3:
         setp.ge.f32 %p2, %f9, %f10; @!%p2 bra BGO_XN;
 BGO_PACK:
+    mov.u32 %r55, %r41;
     setp.eq.u32 %p1, %r83, 7; not.pred %p2, %p7; or.pred %p1, %p1, %p2;
     @!%p1 bra BGO_PACK_Z;
         not.b32 %r54, %r41; bra BGO_PACK_DO;
 BGO_PACK_Z:
         mov.b32 %r54, %f9; and.b32 %r54, %r54, 0x7FFFFFFF;
         sub.u32 %r55, 0x3F800000, %r54; selp.u32 %r54, %r55, %r54, %p14;
+        setp.eq.u32 %p1, %r83, 1; setp.eq.u32 %p2, %r83, 4; or.pred %p1, %p1, %p2;
+        not.b32 %r55, %r41; selp.u32 %r55, %r41, %r55, %p1;
 BGO_PACK_DO:
-    mov.b64 %rd16, {%r41, %r54};
+    mov.b64 %rd16, {%r55, %r54};
     mul.wide.u32 %rd17, %r72, 8; add.u64 %rd17, %rd15, %rd17;
     ld.global.u64 %rd18, [%rd17];
     setp.lt.u64 %p1, %rd16, %rd18; @!%p1 bra BGO_XN;

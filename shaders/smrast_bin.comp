@@ -236,7 +236,8 @@ void rasterize_overflow_tri_in_tile(uint tid, TriSetup ts, vec4 e0, vec4 e1, vec
             } else {
                 uint du = floatBitsToUint(d) & 0x7FFFFFFFu;
                 uint d_u32 = greater_wins ? (0x3F800000u - du) : du;
-                packed = (uint64_t(d_u32) << 32) | uint64_t(tid);
+                uint vis_lo = (dop == 2u || dop == 3u || dop == 5u || dop == 6u) ? (~tid) : tid;
+                packed = (uint64_t(d_u32) << 32) | uint64_t(vis_lo);
             }
             if (packed < vis_px[pidx]) {
                 atomicMin(vis_px[pidx], packed);
@@ -504,7 +505,8 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
                 } else {
                     uint du = floatBitsToUint(d) & 0x7FFFFFFFu;
                     uint d_u32 = greater_wins ? (0x3F800000u - du) : du;
-                    packed = (uint64_t(d_u32) << 32) | uint64_t(tid);
+                    uint vis_lo = (dop == 2u || dop == 3u || dop == 5u || dop == 6u) ? (~tid) : tid;
+                    packed = (uint64_t(d_u32) << 32) | uint64_t(vis_lo);
                 }
                 if (packed < vis_px[pidx]) {
                     atomicMin(vis_px[pidx], packed);

@@ -10177,9 +10177,11 @@ static bool sm_wave_prep_fip_one(SmCommandBuffer* scb, SmDrawBatch& B, SmWaveSta
     static const bool kNoEqualKdp1    = (getenv("SMRAST_NO_EQUAL_KDP1") != nullptr);
     const bool equal_disc_1lay = (!kNoEqualKdp1 && B.fs_has_discard && batch_has_fs &&
                                   !B.eff_dwrite && ((B.fine_rflags & 8u) != 0u) && fine_dop == 2u);
-    const uint32_t kDP = (B.fs_has_discard && batch_has_fs && !equal_disc_1lay)
-                         ? (B.has_col_rt ? kDiscardPeelsColor : std::min(kDiscardPeelsColor, 2u)) : 1u;
     const uint64_t vis_cap_px = S.vis_cap_px ? S.vis_cap_px : ((uint64_t)S.cur_w * (uint64_t)S.cur_h);
+    const uint32_t dep_kdp_max = (B.W > 0u && B.H > 0u)
+        ? std::max<uint32_t>(1u, std::min<uint32_t>(kDiscardPeelsColor, (uint32_t)(vis_cap_px / ((uint64_t)B.W * (uint64_t)B.H)))) : 1u;
+    const uint32_t kDP = (B.fs_has_discard && batch_has_fs && !equal_disc_1lay)
+                         ? (B.has_col_rt ? kDiscardPeelsColor : dep_kdp_max) : 1u;
     const bool use_sp_peel = B.fs_has_discard && batch_has_fs && !equal_disc_1lay && kSinglePassPeel && kDP <= 3u &&
                              ((uint64_t)kDP * (uint64_t)B.W * (uint64_t)B.H <= vis_cap_px);
     if (B.fs_has_discard && batch_has_fs && !equal_disc_1lay && !use_sp_peel) return false;
@@ -10634,7 +10636,10 @@ static bool sm_wave_prep_fip_nanite(SmCommandBuffer* scb, const std::vector<SmDr
     const uint32_t fine_dop = (B0.fine_rflags >> 4u) & 7u;
     const bool equal_disc_1lay = (!kNoEqualKdp1 && is_discard && !B0.eff_dwrite &&
                                   ((B0.fine_rflags & 8u) != 0u) && fine_dop == 2u);
-    const uint32_t kDP = (is_discard && !equal_disc_1lay) ? (B0.has_col_rt ? kDiscardPeelsNanite : std::min(kDiscardPeelsNanite, 2u)) : 1u;
+    const uint64_t vis_cap_px_wn = S.vis_cap_px ? S.vis_cap_px : ((uint64_t)S.cur_w * (uint64_t)S.cur_h);
+    const uint32_t dep_kdp_wn = (B0.W > 0u && B0.H > 0u)
+        ? std::max<uint32_t>(1u, std::min<uint32_t>(kDiscardPeelsNanite, (uint32_t)(vis_cap_px_wn / ((uint64_t)B0.W * (uint64_t)B0.H)))) : 1u;
+    const uint32_t kDP = (is_discard && !equal_disc_1lay) ? (B0.has_col_rt ? kDiscardPeelsNanite : dep_kdp_wn) : 1u;
     const bool greater_wins = (fine_dop == 4u || fine_dop == 6u);
     const bool depth_only_atomic = is_discard && !B0.has_col_rt && B0.eff_dwrite && !B0.eff_stest &&
                                    (fine_dop == 1u || fine_dop == 3u || fine_dop == 4u || fine_dop == 6u);
@@ -10720,7 +10725,9 @@ static bool sm_wave_prep_fip_nanite(SmCommandBuffer* scb, const std::vector<SmDr
         }
     }
     static const bool kNoVsSortNanite = (getenv("SMRAST_NO_VS_SORT") != nullptr);
-    if (!kNoVsSortNanite && K >= 4u) {
+    const bool nanite_vs_sort_ok = !B0.has_col_rt ||
+        (((B0.fine_rflags & 8u) != 0u) && (fine_dop == 1u || fine_dop == 3u || fine_dop == 4u || fine_dop == 6u));
+    if (!kNoVsSortNanite && nanite_vs_sort_ok && K >= 4u) {
         bool already_sorted = true;
         if (can_hopper_fip) {
             uint64_t prev_k = dptrs[0]->vs_run_key;
@@ -11244,8 +11251,10 @@ static void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
                 static const bool kSinglePassPeel = (getenv("SMRAST_NO_SP_PEEL") == nullptr);
                 static const bool kNoEqualKdp1    = (getenv("SMRAST_NO_EQUAL_KDP1") != nullptr);
                 const bool equal_disc_1lay = (!kNoEqualKdp1 && !B.eff_dwrite && ((B.fine_rflags & 8u) != 0u) && fine_dop_chk == 2u);
-                const uint32_t kDP = equal_disc_1lay ? 1u : (B.has_col_rt ? kDiscardPeelsColor : std::min(kDiscardPeelsColor, 2u));
                 const uint64_t vis_cap_px = S.vis_cap_px ? S.vis_cap_px : ((uint64_t)S.cur_w * (uint64_t)S.cur_h);
+                const uint32_t dep_kdp_b = (B.W > 0u && B.H > 0u)
+                    ? std::max<uint32_t>(1u, std::min<uint32_t>(kDiscardPeelsColor, (uint32_t)(vis_cap_px / ((uint64_t)B.W * (uint64_t)B.H)))) : 1u;
+                const uint32_t kDP = equal_disc_1lay ? 1u : (B.has_col_rt ? kDiscardPeelsColor : dep_kdp_b);
                 if (equal_disc_1lay || (kSinglePassPeel && kDP <= 3u && ((uint64_t)kDP * (uint64_t)B.W * (uint64_t)B.H <= vis_cap_px))) {
                     reinterpret_cast<SmFsParamsUBO*>((uint8_t*)dev->rast.fs_ubo_ptr + B.fs_slot * sizeof(SmFsParamsUBO))->batch_push_base = bp_base;
                 } else {
@@ -11900,8 +11909,10 @@ static void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
             return 3u;
         }();
         static const bool kSinglePassPeel = (getenv("SMRAST_NO_SP_PEEL") == nullptr);
-        const uint32_t kDiscardPeels = B.has_col_rt ? kDiscardPeelsColor : std::min(kDiscardPeelsColor, 2u);
         const uint64_t vis_cap_px = S.vis_cap_px ? S.vis_cap_px : ((uint64_t)S.cur_w * (uint64_t)S.cur_h);
+        const uint32_t dep_kdp_f = (B.W > 0u && B.H > 0u)
+            ? std::max<uint32_t>(1u, std::min<uint32_t>(kDiscardPeelsColor, (uint32_t)(vis_cap_px / ((uint64_t)B.W * (uint64_t)B.H)))) : 1u;
+        const uint32_t kDiscardPeels = B.has_col_rt ? kDiscardPeelsColor : dep_kdp_f;
         const bool use_sp_peel = kSinglePassPeel && kDiscardPeels <= 3u &&
                                  ((uint64_t)kDiscardPeels * (uint64_t)B.W * (uint64_t)B.H <= vis_cap_px);
         if (use_sp_peel) {
@@ -12157,8 +12168,11 @@ static void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmD
     const uint32_t fine_dop = (B0.fine_rflags >> 4u) & 7u;
     const bool equal_disc_1lay = (!kNoEqualKdp1N && is_discard && !B0.eff_dwrite &&
                                   ((B0.fine_rflags & 8u) != 0u) && fine_dop == 2u);
+    const uint64_t vis_cap_px_nm = S.vis_cap_px ? S.vis_cap_px : ((uint64_t)S.cur_w * (uint64_t)S.cur_h);
+    const uint32_t dep_kdp_nm = (B0.W > 0u && B0.H > 0u)
+        ? std::max<uint32_t>(1u, std::min<uint32_t>(kDiscardPeelsNanite, (uint32_t)(vis_cap_px_nm / ((uint64_t)B0.W * (uint64_t)B0.H)))) : 1u;
     const uint32_t kDP = is_blend_peel ? sm_blend_peel_layers(B0.eff_dtest && B0.dep_img != nullptr)
-                                       : ((is_discard && !equal_disc_1lay) ? (B0.has_col_rt ? kDiscardPeelsNanite : std::min(kDiscardPeelsNanite, 2u)) : 1u);
+                                       : ((is_discard && !equal_disc_1lay) ? (B0.has_col_rt ? kDiscardPeelsNanite : dep_kdp_nm) : 1u);
     const bool greater_wins = (fine_dop == 4u || fine_dop == 6u);
     const bool depth_only_atomic = is_discard && !B0.has_col_rt && B0.eff_dwrite && !B0.eff_stest &&
                                    (fine_dop == 1u || fine_dop == 3u || fine_dop == 4u || fine_dop == 6u);
@@ -12227,7 +12241,9 @@ static void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmD
         // v1.6/v1.7 Cross-Material Coalescing Sort (pure sm_vs_run_less when Hopper BDA FusedIP is active!)
         static const bool kNoVsSortNanite = (getenv("SMRAST_NO_VS_SORT") != nullptr);
         const uint8_t* pbase_nm = scb->batch_push_pool.empty() ? nullptr : scb->batch_push_pool.data();
-        if (!kNoVsSortNanite && K >= 4u) {
+        const bool nanite_vs_sort_ok = !B0.has_col_rt ||
+            (((B0.fine_rflags & 8u) != 0u) && (fine_dop == 1u || fine_dop == 3u || fine_dop == 4u || fine_dop == 6u));
+        if (!kNoVsSortNanite && nanite_vs_sort_ok && K >= 4u) {
             std::vector<uint32_t> perm(K);
             for (uint32_t i = 0; i < K; ++i) perm[i] = i;
             std::stable_sort(perm.begin(), perm.end(), [&](uint32_t a, uint32_t b) {
@@ -13395,7 +13411,9 @@ static void sm_flush_draw_batch(SmCommandBuffer* scb, bool rotate_slot) {
                     if (s && s[0]) { int v = atoi(s); if (v >= 1 && v <= 3) return (uint32_t)v; }
                     return 3u;
                 }();
-                const uint32_t kdp = bi.has_col_rt ? kDpColRp : std::min(kDpColRp, 2u);
+                const uint32_t dep_kdp_rp = (bi.W > 0u && bi.H > 0u)
+                    ? std::max<uint32_t>(1u, std::min<uint32_t>(kDpColRp, (uint32_t)(vis_cap_px / ((uint64_t)bi.W * (uint64_t)bi.H)))) : 1u;
+                const uint32_t kdp = bi.has_col_rt ? kDpColRp : dep_kdp_rp;
                 const uint32_t dop = (bi.fine_rflags >> 4u) & 7u;
                 const bool dop_ok  = (dop == 1u || dop == 3u || dop == 4u || dop == 6u);
                 const bool mode_ok = bi.has_col_rt || (bi.eff_dwrite && !bi.eff_stest && dop_ok);
@@ -15613,8 +15631,10 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
                 }();
                 static const bool kNoEqualKdp1D = (getenv("SMRAST_NO_EQUAL_KDP1") != nullptr);
                 const bool equal_disc_1lay = (!kNoEqualKdp1D && !eff_dwrite && eff_dtest && eff_dop == VK_COMPARE_OP_EQUAL);
-                const uint32_t kDP = equal_disc_1lay ? 1u : (any_col_rt ? kDiscardPeelsColor : std::min(kDiscardPeelsColor, 2u));
                 const uint64_t vis_cap_px = S.vis_cap_px ? S.vis_cap_px : ((uint64_t)S.cur_w * (uint64_t)S.cur_h);
+                const uint32_t dep_kdp_d = (W > 0u && H > 0u)
+                    ? std::max<uint32_t>(1u, std::min<uint32_t>(kDiscardPeelsColor, (uint32_t)(vis_cap_px / ((uint64_t)W * (uint64_t)H)))) : 1u;
+                const uint32_t kDP = equal_disc_1lay ? 1u : (any_col_rt ? kDiscardPeelsColor : dep_kdp_d);
                 if (equal_disc_1lay) {
                     B.fs_peel_slots[0] = slot;
                     B.fs_extra_cfg = write_fs_ubo_to_slot(slot, 0u, 0u, 0u, false, pers_fs ? (SM_DC_WS_FS_0 | (8u << 16u)) : 0u, 0u, &B.fs_ubo_cpu);

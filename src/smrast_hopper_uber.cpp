@@ -375,6 +375,7 @@ PT_MT_D2:
     setp.ne.f32 %p7, %f55, %f49; @%p7 bra PT_MT_XNEXT;
 
 PT_MT_DOK:
+    mov.u32 %r31, gtid;
     setp.eq.u32 %p6, %r21, 7; not.pred %p7, %p4; or.pred %p6, %p6, %p7;
     @!%p6 bra PT_MT_DPACK;
     not.b32 %r30, gtid;
@@ -382,8 +383,10 @@ PT_MT_DOK:
 PT_MT_DPACK:
     mov.b32 %r30, %f55; and.b32 %r30, %r30, 0x7FFFFFFF;
     sub.u32 %r31, 0x3F800000, %r30; selp.u32 %r30, %r31, %r30, %p13;
+    setp.eq.u32 %p6, %r21, 1; setp.eq.u32 %p7, %r21, 4; or.pred %p6, %p6, %p7;
+    not.b32 %r31, gtid; selp.u32 %r31, gtid, %r31, %p6;
 PT_MT_ATOM:
-    mov.b64 %rd3, {gtid, %r30};
+    mov.b64 %rd3, {%r31, %r30};
     mul.wide.u32 %rd4, %r29, 8; add.u64 %rd4, vis_ptr, %rd4;
     // Read-Before-Atomic L1/L2 pre-reject (eliminates redundant atomic write traffic!)
     ld.global.u64 %rd5, [%rd4];

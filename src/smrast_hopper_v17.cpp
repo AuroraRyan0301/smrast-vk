@@ -2699,7 +2699,9 @@ P64F_DT_PASS:
         and.b32 %r58, %r58, 0x7FFFFFFF;
         sub.u32 %r59, 0x3F800000, %r58;
         selp.u32 %r58, %r59, %r58, %p16;
-        mov.b64 %rd12, {%r54, %r58};
+        not.b32 %r59, %r54;
+        selp.u32 %r59, %r54, %r59, %p17;
+        mov.b64 %rd12, {%r59, %r58};
         setp.lt.u64 %p6, %rd12, %rd10;
         @!%p6 bra P64F_NEXT_TRI;
             mov.u64 %rd10, %rd12;
@@ -3260,6 +3262,8 @@ D64_DT_PASS:
     mov.b32 %r59, %f42; and.b32 %r59, %r59, 0x7FFFFFFF;
     sub.u32 %r60, 0x3F800000, %r59;
     selp.u32 %r59, %r60, %r59, %p16; // d_key
+    not.b32 %r60, %r58;
+    selp.u32 %r58, %r58, %r60, %p17; // strict LESS/GREATER -> min(tid); LEQUAL/GEQUAL -> max(tid) via ~tid
     mov.b64 %rd12, {%r58, %r59};
     setp.lt.u64 %p5, %rd12, %rd10;
     @!%p5 bra D64_TNEXT;
@@ -3869,7 +3873,9 @@ BUILD_CAND:
     selp.u32 %r84, %r85, %r84, %p17; // greater_wins ? (0x3F800000 - du) : du
     mov.u32 %r89, %r84;              // save cand_key for my_bkey_p4 update
     and.b32 %r85, %r82, 0x0FFFFFFF;  // tid
-    mov.b64 %rd17, {%r85, %r84};     // cand = (d_u32 << 32) | tid
+    not.b32 %r86, %r85;
+    selp.u32 %r85, %r85, %r86, %p19; // strict LESS/GREATER -> min(tid); LEQUAL/GEQUAL/EQUAL -> max(tid) via ~tid
+    mov.b64 %rd17, {%r85, %r84};     // cand = (d_u32 << 32) | vis_lo
     shr.u32 %r86, %r80, 16; and.b32 %r86, %r86, 255; // mk = mat_id (0..63 or 255)
 
     // Register Top-K (k=1..3) insertion + best_d & my_bkey_p4 tightening!

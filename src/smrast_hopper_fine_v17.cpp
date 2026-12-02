@@ -837,6 +837,10 @@ PACK_Z:
     mov.b32 %r84, %f45; and.b32 %r84, %r84, 0x7FFFFFFF;
     sub.u32 %r86, 0x3F800000, %r84;
     selp.u32 %r84, %r86, %r84, %p17;
+    // Vulkan equal-depth tie-break: LESS(1)/GREATER(4) keep min(tid); LEQUAL/GEQUAL/EQUAL/NOT_EQUAL keep max(tid) via ~tid (bit31=1).
+    setp.eq.u32 %p1, %r16, 1; setp.eq.u32 %p2, %r16, 4; or.pred %p1, %p1, %p2;
+    not.b32 %r86, %r85;
+    selp.u32 %r85, %r85, %r86, %p1;
 PACK_DO:
     mov.b64 %rd17, {%r85, %r84};
     setp.lt.u64 %p1, %rd17, %rd10;
@@ -1013,8 +1017,10 @@ NAN_B0:
         setp.lt.u32 %p2, %r30, 128;
         @%p2 mov.u32 %r40, %r30;
         @%p2 bra NAN_BITS;
-            // Fallback for pre-existing CuRast micro-tri hit in vis_px
+            // Fallback for pre-existing CuRast micro-tri hit in vis_px (decode bit31-inverted later-wins tid!)
             mov.b64 {%r41, %r42}, %rd10;
+            and.b32 %r43, %r41, 0x80000000; setp.ne.u32 %p2, %r43, 0;
+            not.b32 %r43, %r41; selp.u32 %r41, %r43, %r41, %p2;
             mul.wide.u32 %rd14, %r41, 80; add.u64 %rd14, %rd1, %rd14;
             ld.global.nc.u32 %r43, [%rd14+76];
             shr.u32 %r43, %r43, 16; and.b32 %r43, %r43, 0xFFF;
