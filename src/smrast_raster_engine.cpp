@@ -954,7 +954,12 @@ bool sm_ensure_vis_size(SmDevice* dev, uint32_t w, uint32_t h, uint32_t slot_idx
     if (!create_buf(dev, (VkDeviceSize)new_vis_cap_px * 8ULL, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, new_vis, new_vis_m, nullptr, 0, &new_vis_bda,
                     exp_fd, exp_fd ? &new_vis_cu_ptr : nullptr, exp_fd ? &new_vis_cu_ext : nullptr, exp_fd ? &new_vis_mem_sz : nullptr)) return false;
     if (!create_buf(dev, (VkDeviceSize)(num_tiles * 2 + 16) * 4, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, new_tc, new_tc_m, nullptr, 0, &new_tc_bda)) return false;
-    if (!create_buf(dev, (VkDeviceSize)num_tiles * SM_MAX_TRIS_PER_TILE * 4, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, new_tb, new_tb_m, nullptr, 0, &new_tb_bda)) return false;
+    uint64_t new_cap_tb = (uint64_t)num_tiles * (uint64_t)SM_MAX_TRIS_PER_TILE;
+    if (nw >= 512u || nh >= 512u) {
+        uint64_t min_tb = (dev_vram_vis >= (24ULL << 30)) ? (32ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
+        if (new_cap_tb < min_tb) new_cap_tb = min_tb;
+    }
+    if (!create_buf(dev, (VkDeviceSize)(new_cap_tb * 4ULL), u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, new_tb, new_tb_m, nullptr, 0, &new_tb_bda)) return false;
     VkDeviceSize at_bytes = std::max<VkDeviceSize>(32ull * 1024ull * 1024ull, (VkDeviceSize)num_tiles * 6ull * 4ull);
     if (!create_buf(dev, at_bytes, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, new_at, new_at_m, nullptr, 0, &new_at_bda)) return false;
     uint32_t new_cap_at = (uint32_t)(at_bytes / 4ull);
@@ -1034,6 +1039,7 @@ bool sm_ensure_vis_size(SmDevice* dev, uint32_t w, uint32_t h, uint32_t slot_idx
         S.tile_bins_buf = new_tb; S.tile_bins_mem = new_tb_m; S.tile_bins_bda = new_tb_bda;
         S.active_tiles_buf = new_at; S.active_tiles_mem = new_at_m; S.active_tiles_bda = new_at_bda;
         S.cap_active_tiles = new_cap_at;
+        S.cap_tile_bins = new_cap_tb;
         S.cur_w = nw; S.cur_h = nh;
         S.tiles_x = tx; S.tiles_y = ty;
         S.vis_inited = init_done;

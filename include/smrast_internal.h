@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -462,7 +463,7 @@ static constexpr uint32_t SM_BINDLESS_MAX_SAMP   = 4096;
 static constexpr uint32_t SM_BINDLESS_MAX_IMG3D  = 2048;
 static constexpr uint32_t SM_BINDLESS_MAX_CUBE   = 2048;
 static constexpr uint32_t SM_BINDLESS_MAX_CUBEARR = 1024;
-static constexpr uint32_t SM_BINDLESS_MAX_TBUF   = 4096;
+static constexpr uint32_t SM_BINDLESS_MAX_TBUF   = 16384;
 static constexpr uint32_t SM_BINDLESS_MAX_RES    = 16;   // up to 16 texture/sampler slots per FS
 static constexpr uint32_t SM_BINDLESS_MAX_UBOS   = 8;    // up to 8 BDA UBO pointers per FS (fits exact 128B!)
 static constexpr uint32_t SM_MEGA_MAX_DRAWS      = 2048; // 12-bit draw_id (0..4095)
@@ -1051,7 +1052,17 @@ struct SmRasterSlot {
     uint32_t cur_w = 0, cur_h = 0;
     uint32_t tiles_x = 0, tiles_y = 0;
     uint32_t cap_active_tiles = 0;
+    uint64_t cap_tile_bins = 0;
 };
+
+static inline uint32_t sm_slot_max_tris_per_tile(const SmRasterSlot& S, uint32_t tx, uint32_t ty) {
+    uint64_t nt = (uint64_t)tx * (uint64_t)ty;
+    if (nt == 0ULL || S.cap_tile_bins == 0ULL) return SM_MAX_TRIS_PER_TILE;
+    uint64_t per_t = S.cap_tile_bins / nt;
+    if (per_t < (uint64_t)SM_MAX_TRIS_PER_TILE) return SM_MAX_TRIS_PER_TILE;
+    if (per_t > 16384ULL) per_t = 16384ULL;
+    return (uint32_t)per_t;
+}
 
 struct SmRasterEngine {
     VkDescriptorSetLayout clear_dsl = VK_NULL_HANDLE;
@@ -1150,6 +1161,9 @@ struct SmRasterEngine {
     std::unordered_map<VkBufferView, uint32_t> bl_tbuf_map[3]; // [0=float,1=uint,2=sint] -> slot 1..SM_BINDLESS_MAX_TBUF-1
     uint32_t bl_tex_next = 1, bl_img_next = 1, bl_img3d_next = 1, bl_cube_next = 1, bl_cubearr_next = 1, bl_samp_next = 1;
     uint32_t bl_tbuf_next[3] = {1, 1, 1};
+    // FIFO quarantine freelists for destroyed bindless slots (prevents permanent heap exhaustion on transient views!)
+    std::deque<uint32_t> bl_tex_free, bl_img_free, bl_img3d_free, bl_cube_free, bl_cubearr_free, bl_samp_free;
+    std::deque<uint32_t> bl_tbuf_free[3];
 
     // v2.0 Indirect-First Self-Contained Multi-Slot Scratch Ring (enables cross-cascade / cross-pass concurrency!)
     SmRasterSlot slots[SM_MAX_RASTER_SLOTS];
@@ -1327,8 +1341,8 @@ struct SmDevice {
         VkDeviceSize off = 0;
         VkDeviceSize end = UINT64_MAX;
         uint64_t     res_id = 0;
-        uint32_t     bl_slot = 0;
-        uint8_t      kind = 0; // 0=float/norm, 1=uint, 2=sint
+        uint32_t     bl_slot[3] = {0, 0, 0}; // per-kind bindless slot (0=float, 1=uint, 2=sint)
+        uint8_t      kind = 0; // native VkFormat kind: 0=float/norm, 1=uint, 2=sint
     };
     std::unordered_map<VkBufferView, SmBufViewMeta> buf_view_meta;
     std::atomic<uint64_t> ds_dyn_ubo_gen{1};                          // v2.0: invalidates per-CB lock-free dyn UBO MRU
