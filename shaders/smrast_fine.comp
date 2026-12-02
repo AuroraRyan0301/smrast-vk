@@ -592,24 +592,21 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
                         cand = (uint64_t(d_u32) << 32) | uint64_t(vis_lo);
                     }
                     if (sp_discard) {
-                        if (cand < top0) {
-                            top2 = top1; top1 = top0; top0 = cand;
-                            if (nanite_cls) { m2 = m1; m1 = m0; m0 = s_mat_id[k]; }
-                            if (sp_k == 2u && top1 != 0xFFFFFFFFFFFFFFFFul) {
-                                uint rd = uint(top1 >> 32);
-                                if (rd <= 0x3F800000u) best_d = uintBitsToFloat(greater_wins ? (0x3F800000u - rd) : rd);
-                            } else if (sp_k >= 3u && top2 != 0xFFFFFFFFFFFFFFFFul) {
-                                uint rd = uint(top2 >> 32);
+                        uint64_t v = cand;
+                        uint mv = nanite_cls ? s_mat_id[k] : 0xFFu;
+                        bool ins = false;
+                        if (v < top0) { uint64_t t = top0; top0 = v; v = t; if (nanite_cls) { uint tm = m0; m0 = mv; mv = tm; } ins = true; }
+                        if (sp_k >= 2u && v < top1) { uint64_t t = top1; top1 = v; v = t; if (nanite_cls) { uint tm = m1; m1 = mv; mv = tm; } ins = true; }
+                        if (sp_k >= 3u && v < top2) { uint64_t t = top2; top2 = v; v = t; if (nanite_cls) { uint tm = m2; m2 = mv; mv = tm; } ins = true; }
+                        if (sp_k >= 4u && v < b3)   { uint64_t t = b3;   b3   = v; v = t; if (nanite_cls) { uint tm = m3; m3 = mv; mv = tm; } ins = true; }
+                        if (sp_k >= 5u && v < b4)   { uint64_t t = b4;   b4   = v; v = t; if (nanite_cls) { uint tm = m4; m4 = mv; mv = tm; } ins = true; }
+                        if (sp_k >= 6u && v < b5)   { b5 = v; if (nanite_cls) { m5 = mv; } ins = true; }
+                        if (ins) {
+                            uint64_t tail = (sp_k == 1u) ? top0 : ((sp_k == 2u) ? top1 : ((sp_k == 3u) ? top2 : ((sp_k == 4u) ? b3 : ((sp_k == 5u) ? b4 : b5))));
+                            if (tail != 0xFFFFFFFFFFFFFFFFul) {
+                                uint rd = uint(tail >> 32);
                                 if (rd <= 0x3F800000u) best_d = uintBitsToFloat(greater_wins ? (0x3F800000u - rd) : rd);
                             }
-                        } else if (sp_k >= 2u && cand < top1) {
-                            top2 = top1; top1 = cand;
-                            if (nanite_cls) { m2 = m1; m1 = s_mat_id[k]; }
-                            if (sp_k == 2u) best_d = d;
-                        } else if (sp_k >= 3u && cand < top2) {
-                            top2 = cand;
-                            if (nanite_cls) { m2 = s_mat_id[k]; }
-                            best_d = d;
                         }
                     } else if (sp_blend) {
                         if (sp_k <= 2u) {
@@ -727,19 +724,17 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
             vis_px[pidx] = top0;
             if (sp_k >= 2u && top1 != 0xFFFFFFFFFFFFFFFFul) vis_px[layer_stride + pidx] = top1;
             if (sp_k >= 3u && top2 != 0xFFFFFFFFFFFFFFFFul) vis_px[2u * layer_stride + pidx] = top2;
-            if (sp_blend) {
-                if (sp_k >= 4u && b3 != 0xFFFFFFFFFFFFFFFFul) vis_px[3u * layer_stride + pidx] = b3;
-                if (sp_k >= 5u && b4 != 0xFFFFFFFFFFFFFFFFul) vis_px[4u * layer_stride + pidx] = b4;
-                if (sp_k >= 6u && b5 != 0xFFFFFFFFFFFFFFFFul) vis_px[5u * layer_stride + pidx] = b5;
-            }
+            if (sp_k >= 4u && b3   != 0xFFFFFFFFFFFFFFFFul) vis_px[3u * layer_stride + pidx] = b3;
+            if (sp_k >= 5u && b4   != 0xFFFFFFFFFFFFFFFFul) vis_px[4u * layer_stride + pidx] = b4;
+            if (sp_k >= 6u && b5   != 0xFFFFFFFFFFFFFFFFul) vis_px[5u * layer_stride + pidx] = b5;
         }
         if (nanite_cls) {
             uint rm0 = (in_bounds && top0 != 0xFFFFFFFFFFFFFFFFul) ? m0 : 0xFFu;
             uint rm1 = (in_bounds && sp_k >= 2u && top1 != 0xFFFFFFFFFFFFFFFFul) ? m1 : 0xFFu;
             uint rm2 = (in_bounds && sp_k >= 3u && top2 != 0xFFFFFFFFFFFFFFFFul) ? m2 : 0xFFu;
-            uint rm3 = (in_bounds && sp_blend && sp_k >= 4u && b3 != 0xFFFFFFFFFFFFFFFFul) ? m3 : 0xFFu;
-            uint rm4 = (in_bounds && sp_blend && sp_k >= 5u && b4 != 0xFFFFFFFFFFFFFFFFul) ? m4 : 0xFFu;
-            uint rm5 = (in_bounds && sp_blend && sp_k >= 6u && b5 != 0xFFFFFFFFFFFFFFFFul) ? m5 : 0xFFu;
+            uint rm3 = (in_bounds && sp_k >= 4u && b3 != 0xFFFFFFFFFFFFFFFFul) ? m3 : 0xFFu;
+            uint rm4 = (in_bounds && sp_k >= 5u && b4 != 0xFFFFFFFFFFFFFFFFul) ? m4 : 0xFFu;
+            uint rm5 = (in_bounds && sp_k >= 6u && b5 != 0xFFFFFFFFFFFFFFFFul) ? m5 : 0xFFu;
             if ((pc.flags2 & 131072u) != 0u) {
                 emit_nanite_mat_tiles_k6_per_layer_m(tile_id, local_tid, min(sp_k, 6u), rm0, rm1, rm2, rm3, rm4, rm5);
             } else {

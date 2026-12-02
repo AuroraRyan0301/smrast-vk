@@ -14,10 +14,24 @@ layout(push_constant) uniform BlitPC {
     uint src_stride, dst_stride;
 } pc;
 
-float sm_uf11_to_f32(uint v) { uint e = (v >> 6u) & 31u; uint m = v & 63u; if (e == 0u) return 0.0; return uintBitsToFloat(((e + 112u) << 23u) | (m << 17u)); }
-float sm_uf10_to_f32(uint v) { uint e = (v >> 5u) & 31u; uint m = v & 31u; if (e == 0u) return 0.0; return uintBitsToFloat(((e + 112u) << 23u) | (m << 18u)); }
-uint sm_f32_to_uf11(float v) { uint u = floatBitsToUint(max(v, 0.0)); uint e = (u >> 23u) & 255u; if (e < 112u) return 0u; if (e >= 143u) return 0x7FFu; return ((e - 112u) << 6u) | ((u >> 17u) & 63u); }
-uint sm_f32_to_uf10(float v) { uint u = floatBitsToUint(max(v, 0.0)); uint e = (u >> 23u) & 255u; if (e < 112u) return 0u; if (e >= 143u) return 0x3FFu; return ((e - 112u) << 5u) | ((u >> 18u) & 31u); }
+float sm_uf11_to_f32(uint v) { uint e = (v >> 6u) & 31u; uint m = v & 63u; if (e == 0u) return float(m) * exp2(-20.0); if (e == 31u) return 65024.0; return uintBitsToFloat(((e + 112u) << 23u) | (m << 17u)); }
+float sm_uf10_to_f32(uint v) { uint e = (v >> 5u) & 31u; uint m = v & 31u; if (e == 0u) return float(m) * exp2(-19.0); if (e == 31u) return 64512.0; return uintBitsToFloat(((e + 112u) << 23u) | (m << 18u)); }
+uint sm_f32_to_uf11(float v) {
+    if (isnan(v) || v <= 0.0) return 0u;
+    if (isinf(v) || v >= 65024.0) return 0x7BFu;
+    uint u = floatBitsToUint(v);
+    uint e = (u >> 23u) & 255u;
+    if (e < 113u) return uint(v * 1048576.0);
+    return min(((e - 112u) << 6u) | ((u >> 17u) & 63u), 0x7BFu);
+}
+uint sm_f32_to_uf10(float v) {
+    if (isnan(v) || v <= 0.0) return 0u;
+    if (isinf(v) || v >= 64512.0) return 0x3DFu;
+    uint u = floatBitsToUint(v);
+    uint e = (u >> 23u) & 255u;
+    if (e < 113u) return uint(v * 524288.0);
+    return min(((e - 112u) << 5u) | ((u >> 18u) & 31u), 0x3DFu);
+}
 float sm_lin_to_srgb(float x) { return (x <= 0.0031308) ? (x * 12.92) : (1.055 * pow(max(x, 0.0), 1.0/2.4) - 0.055); }
 float sm_srgb_to_lin(float x) { return (x <= 0.04045) ? (x / 12.92) : pow((x + 0.055) / 1.055, 2.4); }
 
@@ -105,30 +119,40 @@ void main() {
     float fy = float(pc.sy0) + v * float(pc.sy1 - pc.sy0) - 0.5;
 
     if (pc.linear_filter == 3u) {
-        // Exact bit-for-bit 1:1 rectangle copy (for subpass resolve attachments across all int/uint/unorm/srgb/float formats)
+        // Exact bit-for-bit 1:1 rectangle copy (for subpass resolve & linear_aliased CopyBufferToImage across all formats)
         uint sidx = uint(pc.sy0 + int(gl_GlobalInvocationID.y)) * pc.src_stride + uint(pc.sx0 + int(gl_GlobalInvocationID.x));
         uint didx = uint(py) * pc.dst_stride + uint(px);
+        uint s_boff = (pc.pad >> 8u) & 255u;
+        uint d_boff = pc.pad & 255u;
         uint bpp = pc.src_fc;
         if (bpp == 1u) {
-            uint sv = (src_px[sidx >> 2u] >> ((sidx & 3u) << 3u)) & 0xFFu;
-            uint dsh = (didx & 3u) << 3u;
-            atomicAnd(dst_px[didx >> 2u], ~(0xFFu << dsh));
-            atomicOr(dst_px[didx >> 2u], sv << dsh);
+            uint sb = sidx + s_boff;
+            uint db = didx + d_boff;
+            uint sv = (src_px[sb >> 2u] >> ((sb & 3u) << 3u)) & 0xFFu;
+            uint dsh = (db & 3u) << 3u;
+            atomicAnd(dst_px[db >> 2u], ~(0xFFu << dsh));
+            atomicOr(dst_px[db >> 2u], sv << dsh);
         } else if (bpp == 2u) {
-            uint sv = (src_px[sidx >> 1u] >> ((sidx & 1u) << 4u)) & 0xFFFFu;
-            uint dsh = (didx & 1u) << 4u;
-            atomicAnd(dst_px[didx >> 1u], ~(0xFFFFu << dsh));
-            atomicOr(dst_px[didx >> 1u], sv << dsh);
+            uint sh = sidx + (s_boff >> 1u);
+            uint dh = didx + (d_boff >> 1u);
+            uint sv = (src_px[sh >> 1u] >> ((sh & 1u) << 4u)) & 0xFFFFu;
+            uint dsh = (dh & 1u) << 4u;
+            atomicAnd(dst_px[dh >> 1u], ~(0xFFFFu << dsh));
+            atomicOr(dst_px[dh >> 1u], sv << dsh);
         } else if (bpp == 4u) {
-            dst_px[didx] = src_px[sidx];
+            dst_px[didx + (d_boff >> 2u)] = src_px[sidx + (s_boff >> 2u)];
         } else if (bpp == 8u) {
-            dst_px[didx * 2u + 0u] = src_px[sidx * 2u + 0u];
-            dst_px[didx * 2u + 1u] = src_px[sidx * 2u + 1u];
+            uint sw = sidx * 2u + (s_boff >> 2u);
+            uint dw = didx * 2u + (d_boff >> 2u);
+            dst_px[dw + 0u] = src_px[sw + 0u];
+            dst_px[dw + 1u] = src_px[sw + 1u];
         } else if (bpp == 16u) {
-            dst_px[didx * 4u + 0u] = src_px[sidx * 4u + 0u];
-            dst_px[didx * 4u + 1u] = src_px[sidx * 4u + 1u];
-            dst_px[didx * 4u + 2u] = src_px[sidx * 4u + 2u];
-            dst_px[didx * 4u + 3u] = src_px[sidx * 4u + 3u];
+            uint sw = sidx * 4u + (s_boff >> 2u);
+            uint dw = didx * 4u + (d_boff >> 2u);
+            dst_px[dw + 0u] = src_px[sw + 0u];
+            dst_px[dw + 1u] = src_px[sw + 1u];
+            dst_px[dw + 2u] = src_px[sw + 2u];
+            dst_px[dw + 3u] = src_px[sw + 3u];
         }
         return;
     }

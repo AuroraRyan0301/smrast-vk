@@ -662,6 +662,7 @@ struct SmPipelineLayout {
     std::vector<VkDescriptorSetLayout> app_dsls;
     std::vector<uint32_t> app_dsl_dyn_counts;
     std::vector<std::vector<SmDynBindSlot>> app_dsl_dyn_slots;
+    std::vector<std::vector<SmDynUboDesc>> app_dsl_dyn_ubos;
     std::vector<VkPushConstantRange> push_ranges;
     VkPipelineLayout sm_vs_layout = VK_NULL_HANDLE;
     VkPipelineLayout sm_gs_layout = VK_NULL_HANDLE;
@@ -1223,6 +1224,10 @@ struct SmRasterEngine {
     std::unordered_map<uint64_t, VkDescriptorSet> dep_ds_cache;
     std::unordered_map<uint64_t, VkDescriptorSet> hiz_ds_cache;
     std::unordered_map<uint64_t, VkDescriptorSet> ind_prep_ds_cache;
+
+    VkBuffer blit_scratch_buf = VK_NULL_HANDLE;
+    VkDeviceMemory blit_scratch_mem = VK_NULL_HANDLE;
+    VkDeviceSize blit_scratch_sz = 0;
 
     std::vector<std::pair<VkBuffer, VkDeviceMemory>> retired_bufs;
 };
@@ -1934,6 +1939,7 @@ struct SmCommandBuffer {
 uint32_t sm_find_mem_type(SmPhysicalDevice* pd, uint32_t bits, VkMemoryPropertyFlags req);
 uint32_t sm_find_mem_type_prefer(SmPhysicalDevice* pd, uint32_t bits, VkMemoryPropertyFlags prefer, VkMemoryPropertyFlags req);
 bool sm_ensure_image_attach_buf(SmDevice* dev, SmImage* img);
+VkBuffer sm_ensure_blit_scratch(SmDevice* dev, VkDeviceSize min_sz);
 bool sm_ensure_image_stencil_buf(SmDevice* dev, SmImage* img);
 bool sm_ensure_geom_capacity(SmDevice* dev, uint32_t need_verts, uint32_t need_tris, uint32_t slot_idx = 0u);
 bool sm_init_raster_engine(SmDevice* dev);

@@ -1138,7 +1138,7 @@ static bool compile_glsl_to_spv(const std::string& glsl, const char* tag,
 
     // 2. Warm disk cache (<0.1 ms, written atomically via rename so 16 threads never race!)
     char spv_path[256];
-    snprintf(spv_path, sizeof(spv_path), "/tmp/smrast_v13f_cache_%s_%016llx.spv", tag, (unsigned long long)h);
+    snprintf(spv_path, sizeof(spv_path), "/tmp/smrast_v13h_cache_%s_%016llx.spv", tag, (unsigned long long)h);
     {
         std::ifstream cached(spv_path, std::ios::binary | std::ios::ate);
         if (cached.good()) {
@@ -4901,10 +4901,24 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "float sm_srgb_to_lin(float x) { return (x <= 0.04045) ? (x / 12.92) : pow((max(x, 0.0) + 0.055) / 1.055, 2.4); }\n";
     }
     if (need_r11g11b10) {
-        ss << "uint sm_f32_to_uf11(float v) { if (isnan(v) || isinf(v) || v <= 0.0) return 0u; uint u = floatBitsToUint(v); uint e = (u >> 23u) & 255u; if (e < 112u) return 0u; if (e >= 143u) return 0x7BFu; return ((e - 112u) << 6u) | ((u >> 17u) & 63u); }\n";
-        ss << "uint sm_f32_to_uf10(float v) { if (isnan(v) || isinf(v) || v <= 0.0) return 0u; uint u = floatBitsToUint(v); uint e = (u >> 23u) & 255u; if (e < 112u) return 0u; if (e >= 143u) return 0x3DFu; return ((e - 112u) << 5u) | ((u >> 18u) & 31u); }\n";
-        ss << "float sm_uf11_to_f32(uint v) { uint e = (v >> 6u) & 31u; uint m = v & 63u; if (e == 0u) return float(m) * exp2(-20.0); if (e == 31u) return 65024.0; return uintBitsToFloat(((e + 112u) << 23u) | (m << 17u)); }\n";
-        ss << "float sm_uf10_to_f32(uint v) { uint e = (v >> 5u) & 31u; uint m = v & 31u; if (e == 0u) return float(m) * exp2(-19.0); if (e == 31u) return 64512.0; return uintBitsToFloat(((e + 112u) << 23u) | (m << 18u)); }\n";
+        ss << "uint sm_f32_to_uf11(float v) {\n"
+           << "    if (isnan(v) || v <= 0.0) return 0u;\n"
+           << "    if (isinf(v) || v >= 65024.0) return 0x7BFu;\n"
+           << "    uint u = floatBitsToUint(v);\n"
+           << "    uint e = (u >> 23u) & 255u;\n"
+           << "    if (e < 113u) return uint(v * 1048576.0);\n"
+           << "    return min(((e - 112u) << 6u) | ((u >> 17u) & 63u), 0x7BFu);\n"
+           << "}\n"
+           << "uint sm_f32_to_uf10(float v) {\n"
+           << "    if (isnan(v) || v <= 0.0) return 0u;\n"
+           << "    if (isinf(v) || v >= 64512.0) return 0x3DFu;\n"
+           << "    uint u = floatBitsToUint(v);\n"
+           << "    uint e = (u >> 23u) & 255u;\n"
+           << "    if (e < 113u) return uint(v * 524288.0);\n"
+           << "    return min(((e - 112u) << 5u) | ((u >> 18u) & 31u), 0x3DFu);\n"
+           << "}\n"
+           << "float sm_uf11_to_f32(uint v) { uint e = (v >> 6u) & 31u; uint m = v & 63u; if (e == 0u) return float(m) * exp2(-20.0); if (e == 31u) return 65024.0; return uintBitsToFloat(((e + 112u) << 23u) | (m << 17u)); }\n"
+           << "float sm_uf10_to_f32(uint v) { uint e = (v >> 5u) & 31u; uint m = v & 31u; if (e == 0u) return float(m) * exp2(-19.0); if (e == 31u) return 64512.0; return uintBitsToFloat(((e + 112u) << 23u) | (m << 18u)); }\n";
     }
     if (need_dyn_fmt) {
         ss << "uint sm_pack_u32_fmt(vec4 c, uint fc) {\n"

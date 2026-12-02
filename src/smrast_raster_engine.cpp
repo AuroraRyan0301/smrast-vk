@@ -71,7 +71,14 @@ static bool create_buf(SmDevice* dev, VkDeviceSize sz, VkBufferUsageFlags usage,
     };
     void* mai_next = use_bda ? (void*)&afi : (want_exp ? (void*)&emai : nullptr);
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, mai_next, mr.size, mt};
-    if (dev->fn.AllocateMemory(dev->real_dev, &mai, nullptr, &mem) != VK_SUCCESS) return false;
+    if (dev->fn.AllocateMemory(dev->real_dev, &mai, nullptr, &mem) != VK_SUCCESS) {
+        if (prefer_props != 0 && prefer_props != mem_props) {
+            mai.memoryTypeIndex = sm_find_mem_type(dev->pd, mr.memoryTypeBits, mem_props);
+            if (dev->fn.AllocateMemory(dev->real_dev, &mai, nullptr, &mem) != VK_SUCCESS) return false;
+        } else {
+            return false;
+        }
+    }
     if (dev->fn.BindBufferMemory(dev->real_dev, buf, mem, 0) != VK_SUCCESS) return false;
     if (out_mem_sz) *out_mem_sz = mr.size;
     if (out_bda) {
@@ -117,6 +124,30 @@ bool sm_ensure_image_attach_buf(SmDevice* dev, SmImage* img) {
                    true, &img->hiz_cu_ptr, &img->hiz_cu_ext);
     }
     return true;
+}
+
+VkBuffer sm_ensure_blit_scratch(SmDevice* dev, VkDeviceSize min_sz) {
+    if (!dev) return VK_NULL_HANDLE;
+    std::lock_guard<std::recursive_mutex> rlk(dev->res_mtx);
+    auto& R = dev->rast;
+    if (R.blit_scratch_buf != VK_NULL_HANDLE && R.blit_scratch_sz >= min_sz) {
+        return R.blit_scratch_buf;
+    }
+    VkDeviceSize alloc_sz = std::max<VkDeviceSize>((min_sz + 15ull) & ~15ull, 4ull * 1024ull * 1024ull);
+    VkBuffer nb = VK_NULL_HANDLE;
+    VkDeviceMemory nm = VK_NULL_HANDLE;
+    if (!create_buf(dev, alloc_sz,
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, nb, nm)) {
+        return VK_NULL_HANDLE;
+    }
+    if (R.blit_scratch_buf != VK_NULL_HANDLE) {
+        R.retired_bufs.push_back({R.blit_scratch_buf, R.blit_scratch_mem});
+    }
+    R.blit_scratch_buf = nb;
+    R.blit_scratch_mem = nm;
+    R.blit_scratch_sz = alloc_sz;
+    return nb;
 }
 
 bool sm_ensure_image_stencil_buf(SmDevice* dev, SmImage* img) {
@@ -946,11 +977,15 @@ bool sm_ensure_vis_size(SmDevice* dev, uint32_t w, uint32_t h, uint32_t slot_idx
     uint64_t new_vis_cu_ptr = 0; void* new_vis_cu_ext = nullptr; VkDeviceSize new_vis_mem_sz = 0;
     bool exp_fd = (slot_idx == 0u);
     // Slot 0 gets 60M pixels (480 MB) on >=48 GiB GPUs (H20 96 GB) -> lossless DeferredLightBatch K_MAX=63 at 720p!
+    // Auxiliary slots (slot_idx > 0) always reserve at least 6 layers for <=512px targets (12 MB) and 6*w*h (capped at 16M px
+    // on <48 GiB GPUs) so 6-layer single-pass discard/blend peeling never overflows vis_buf regardless of slot assignment.
+    const uint64_t want_6lay_px = 6ULL * (uint64_t)std::max(w, 512u) * (uint64_t)std::max(h, 512u);
+    const uint64_t aux_6lay_px  = std::min<uint64_t>(want_6lay_px, (dev_vram_vis >= (48ULL << 30)) ? (32ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL));
     const uint64_t new_vis_cap_px = (slot_idx == 0u && dev_vram_vis >= (48ULL << 30))
                                     ? std::max<uint64_t>((uint64_t)nw * (uint64_t)nh, 60ULL * 1024ULL * 1024ULL)
                                     : ((slot_idx == 0u && dev_vram_vis >= (24ULL << 30))
                                        ? std::max<uint64_t>((uint64_t)nw * (uint64_t)nh, 32ULL * 1024ULL * 1024ULL)
-                                       : (uint64_t)nw * (uint64_t)nh);
+                                       : std::max<uint64_t>((uint64_t)nw * (uint64_t)nh, aux_6lay_px));
     if (!create_buf(dev, (VkDeviceSize)new_vis_cap_px * 8ULL, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, new_vis, new_vis_m, nullptr, 0, &new_vis_bda,
                     exp_fd, exp_fd ? &new_vis_cu_ptr : nullptr, exp_fd ? &new_vis_cu_ext : nullptr, exp_fd ? &new_vis_mem_sz : nullptr)) return false;
     if (!create_buf(dev, (VkDeviceSize)(num_tiles * 2 + 16) * 4, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, new_tc, new_tc_m, nullptr, 0, &new_tc_bda)) return false;
@@ -1136,6 +1171,8 @@ void sm_destroy_raster_engine(SmDevice* dev) {
         dbuf(S.vis_buf, S.vis_mem);
         dbuf(S.ind_disp_buf, S.ind_disp_mem);
     }
+    dbuf(R.blit_scratch_buf, R.blit_scratch_mem);
+    R.blit_scratch_sz = 0;
     for (auto& rb : R.retired_bufs) {
         if (rb.first)  dev->fn.DestroyBuffer(dev->real_dev, rb.first, nullptr);
         if (rb.second) dev->fn.FreeMemory(dev->real_dev, rb.second, nullptr);
