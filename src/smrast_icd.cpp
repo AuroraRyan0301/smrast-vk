@@ -7230,6 +7230,7 @@ static void sm_begin_pass_clear_mrt(SmCommandBuffer* scb, SmImage* col_imgs[SM_M
     // Hopper TMA Async Bulk Clear Fast-Path (zero descriptor sets, 4TB/s HBM3 TMA bulk stores!)
     emit_compute_ready_barrier(scb);
     if (sm_hopper_try_clear(scb, col_imgs, dep_img, W, H, clear_mask, clear_words, clear_depth, clear_stencil, is_partial, clear_rect)) {
+        scb->comp_state_dirty = true;
         sm_cb_mark_comp(scb);
         return;
     }
@@ -9144,7 +9145,7 @@ static inline uint32_t sm_alloc_ring_range(std::atomic<uint32_t>& cursor, uint32
 // =============================================================================
 static void sm_wave_emit_one_bin(SmCommandBuffer* scb, const SmWaveRtJob& J, size_t wave_n,
                                  uint32_t max_pers_wgs, uint32_t bin_ctas_per_sm, uint32_t wave_split_ctas,
-                                 bool& out_dpx_ok) {
+                                 bool& out_dpx_ok, bool disable_curast = false) {
     auto* dev = scb->dev;
     auto& S = dev->rast.slot(J.slot_id);
     uint64_t dep_bda = J.dep_img ? J.dep_img->attach_bda : dev->rast.dummy_buf_bda;
@@ -9157,13 +9158,14 @@ static void sm_wave_emit_one_bin(SmCommandBuffer* scb, const SmWaveRtJob& J, siz
         ? bin_cap
         : std::min<uint32_t>(bin_cap, std::max<uint32_t>(1u, (J.total_tris + 127u) / 128u));
     const uint32_t j_max_tpt = sm_slot_max_tris_per_tile(S, J.tx, J.ty);
+    const uint32_t eff_b_fl2 = disable_curast ? (J.b_fl2 | 0x80000000u) : J.b_fl2;
     bool ok = J.dpx_bin_ok && sm_hopper_try_dpx_bin(
         scb, S.clip_vert_bda, S.tri_setup_bda, S.tile_count_bda,
         S.tile_bins_bda, S.vis_bda, dep_bda, S.active_tiles_bda,
         S.ind_disp_bda, hiz_bda, dev->rast.mega_meta_bda,
         J.use_mega_idx_reuse ? dev->rast.mega_idx_bda : 0ULL,
         0u, J.vert_stride_vec4, J.W, J.H, J.tx, J.ty, j_max_tpt,
-        J.b_fl, J.b_fl2, J.vp0.x, J.vp0.y, J.vp0.width, J.vp0.height, J.vp0.minDepth, J.vp0.maxDepth,
+        J.b_fl, eff_b_fl2, J.vp0.x, J.vp0.y, J.vp0.width, J.vp0.height, J.vp0.minDepth, J.vp0.maxDepth,
         J.sc_x0, J.sc_y0, J.sc_x1, J.sc_y1, 1u, 1u, J.extra_v_base, J.extra_t_base,
         J.dbias_const, J.dbias_slope, J.dbias_clamp, J.d0_min_db, J.d0_max_db,
         J.meta_base, J.K, J.cap_tiles, hbin_ctas);
@@ -9173,7 +9175,7 @@ static void sm_wave_emit_one_bin(SmCommandBuffer* scb, const SmWaveRtJob& J, siz
                         J.sc_x0, J.sc_y0, J.sc_x1, J.sc_y1,
                         1u, 1u, J.extra_v_base, J.extra_t_base,
                         J.dbias_const, J.dbias_slope, J.dbias_clamp, J.line_width,
-                        J.meta_base, J.K, J.b_fl2 & ~0x30000000u, J.d0_min_db, J.d0_max_db, J.cap_tiles };
+                        J.meta_base, J.K, eff_b_fl2 & ~0x30000000u, J.d0_min_db, J.d0_max_db, J.cap_tiles };
         dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE,
                                 J.use_mega_idx_reuse ? dev->rast.bin_bda_pipe : dev->rast.bin_pipe);
         dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.bin_pl, 0, 1, &J.bin_ds, 0, nullptr);
@@ -9181,6 +9183,7 @@ static void sm_wave_emit_one_bin(SmCommandBuffer* scb, const SmWaveRtJob& J, siz
         if (J.is_indirect) dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, (VkDeviceSize)SM_DC_MEGA_BIN_IND * 4u);
         else               dev->fn.CmdDispatch(scb->real_cb, std::min<uint32_t>(max_pers_wgs * 2u, std::max<uint32_t>(1u, (J.total_tris + 63u) / 64u)), 1, 1);
     }
+    scb->comp_state_dirty = true;
     out_dpx_ok = ok;
 }
 
@@ -9209,6 +9212,7 @@ static void sm_wave_emit_one_hiz(SmCommandBuffer* scb, const SmWaveRtJob& J, siz
         dev->fn.CmdPushConstants(scb->real_cb, dev->rast.hiz_update_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(hpc), &hpc);
         dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, pers_dh ? (VkDeviceSize)SM_DC_PERS_TILE_IND * 4u : 32u);
     }
+    scb->comp_state_dirty = true;
     if (eff_do_hiz && J.dep_img) J.dep_img->hiz_has_occluders = true;
 }
 
@@ -9769,29 +9773,44 @@ static void sm_wave_flush_all(SmCommandBuffer* scb, uint32_t reason_code) {
         // W.Bin ONLY reads clip_verts + conservative hiz_buf and writes per-slot tile_bins/tri_setup!
         if (!kNoWaveBinHoist && remaining > wave.size()) {
             std::vector<size_t> hoist_idxs;
+            std::vector<uint8_t> hoist_no_curast;
             hoist_idxs.reserve(remaining);
+            hoist_no_curast.reserve(remaining);
             for (size_t i = 0; i < total; ++i) {
                 if (done[i] || bin_hoisted[i]) continue;
                 const auto& J = scb->wave_rt_jobs[i];
                 if (!J.dpx_bin_ok || (J.b_fl2 & 0x10000000u) != 0u) continue;
                 bool prebin_hiz = (J.b_fl & 8192u) != 0u;
                 if (prebin_hiz && (!J.dep_img || !J.dep_img->hiz_has_occluders)) continue;
-                // Ensure no earlier un-done job on same dep_img uses a non-monotonic or opposite depth op!
+                // Ensure no earlier un-done job on same dep_img uses a non-monotonic or opposite depth op,
+                // AND track whether any earlier un-done job writes J.dep_img (so hoisted Bin MUST disable CuRast
+                // instead of committing micro-tris against stale pre-wave depth_buf into vis_px!).
                 bool hiz_safe = true;
-                if (prebin_hiz && J.dep_img) {
+                bool has_earlier_dep_write = false;
+                if (J.dep_img) {
                     uint32_t jdop = (J.fine_rflags >> 4u) & 7u;
                     bool jmono = (jdop == 1u || jdop == 3u || jdop == 4u || jdop == 6u);
-                    for (size_t j = 0; j < i && hiz_safe; ++j) {
+                    for (size_t j = 0; j < i; ++j) {
                         if (done[j]) continue;
                         const auto& P = scb->wave_rt_jobs[j];
-                        if (P.dep_img != J.dep_img || !P.eff_dwrite) continue;
-                        uint32_t pdop = (P.fine_rflags >> 4u) & 7u;
-                        if (!jmono || (P.fine_rflags & 8u) == 0u || ((pdop == 1u || pdop == 3u) != (jdop == 1u || jdop == 3u)) ||
-                            !(pdop == 1u || pdop == 3u || pdop == 4u || pdop == 6u))
-                            hiz_safe = false;
+                        bool p_writes_j_dep = (P.dep_img == J.dep_img && P.eff_dwrite);
+                        for (uint32_t r = 0; !p_writes_j_dep && r < SM_MAX_MRT; ++r)
+                            if (P.col_imgs[r] == J.dep_img) p_writes_j_dep = true;
+                        if (!p_writes_j_dep) continue;
+                        has_earlier_dep_write = true;
+                        if (prebin_hiz && hiz_safe) {
+                            uint32_t pdop = (P.fine_rflags >> 4u) & 7u;
+                            if (P.dep_img != J.dep_img || !jmono || (P.fine_rflags & 8u) == 0u ||
+                                ((pdop == 1u || pdop == 3u) != (jdop == 1u || jdop == 3u)) ||
+                                !(pdop == 1u || pdop == 3u || pdop == 4u || pdop == 6u))
+                                hiz_safe = false;
+                        }
                     }
                 }
-                if (hiz_safe) hoist_idxs.push_back(i);
+                if (hiz_safe) {
+                    hoist_idxs.push_back(i);
+                    hoist_no_curast.push_back(has_earlier_dep_write ? 1u : 0u);
+                }
             }
             // Only hoist if it actually spans >= 2 jobs AND includes at least 1 job outside current wave!
             bool any_in_wave = false, any_after_wave = false;
@@ -9808,10 +9827,12 @@ static void sm_wave_flush_all(SmCommandBuffer* scb, uint32_t reason_code) {
                     SmXrayGpuScope _xg_hb(scb, 1, "WaveBinHoist(N=%zu K=%u %ux%u)",
                                           hoist_idxs.size(), h_sum_k,
                                           scb->wave_rt_jobs[hoist_idxs[0]].W, scb->wave_rt_jobs[hoist_idxs[0]].H);
-                    for (size_t idx : hoist_idxs) {
+                    for (size_t hi = 0; hi < hoist_idxs.size(); ++hi) {
+                        size_t idx = hoist_idxs[hi];
                         bool ok = false;
                         sm_wave_emit_one_bin(scb, scb->wave_rt_jobs[idx], hoist_idxs.size(),
-                                             max_pers_wgs_all, kBinCtasPerSmAll, kWaveSplitCtasAll, ok);
+                                             max_pers_wgs_all, kBinCtasPerSmAll, kWaveSplitCtasAll, ok,
+                                             hoist_no_curast[hi] != 0u);
                         bin_hoisted[idx] = 1u;
                     }
                 }
@@ -10141,6 +10162,7 @@ static void sm_wave_emit_vs_runs(SmCommandBuffer* scb, const SmWaveStage1State& 
             }
         }
     }
+    scb->comp_state_dirty = true;
 }
 
 static bool sm_wave_prep_fip_one(SmCommandBuffer* scb, SmDrawBatch& B, SmWaveStage1State& st,
@@ -10612,6 +10634,7 @@ static bool sm_wave_prep_fip_one(SmCommandBuffer* scb, SmDrawBatch& B, SmWaveSta
         J.mats.push_back(mr);
         sm_wave_collect_job_fs_read_bufs(dev, J, fs_buf_refs);
     }
+    scb->comp_state_dirty = true;
     return true;
 }
 
@@ -11109,6 +11132,7 @@ static bool sm_wave_prep_fip_nanite(SmCommandBuffer* scb, const std::vector<SmDr
         J.tx0 = 0; J.ty0 = 0; J.tx1 = (int16_t)B0.tx; J.ty1 = (int16_t)B0.ty;
     }
     sm_wave_collect_job_fs_read_bufs(dev, J, fs_buf_refs);
+    scb->comp_state_dirty = true;
     return true;
 }
 
@@ -13516,6 +13540,7 @@ static void sm_flush_draw_batch(SmCommandBuffer* scb, bool rotate_slot) {
                             sm_wave_emit_vs_runs(scb, st, last_vp, last_vpl, last_sets);
                         }
                     }
+                    scb->comp_state_dirty = true;
                     emit_pure_compute_barrier(scb);
                     if (states.size() >= 2u && g_sm_prof_en)
                         g_sm_prof.wave_stage1_paired.fetch_add(1, std::memory_order_relaxed);

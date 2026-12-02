@@ -118,7 +118,7 @@ static const char* kPtxDpxBin = R"PTX(
     and.b32 %r11, %r8, 32768;   setp.ne.u32 %p20, %r11, 0; // is_mega
     and.b32 %r11, %r8, 65536;   setp.ne.u32 %p21, %r11, 0; // uni_state
     and.b32 %r11, %r8, 4194304; setp.ne.u32 %p22, %r11, 0; // idx_reuse_en
-    and.b32 %r12, %r8, 0x81BE7FFF; // uni_flags2 (mask out is_mega, uni_state, idx_reuse, skip_ts, small_chunk_16/8, direct_depth/hiz_mark)
+    and.b32 %r12, %r8, 0x01BE7FFF; // uni_flags2 (mask out is_mega, uni_state, idx_reuse, skip_ts, small_chunk_16/8, direct_depth/hiz_mark, no_curast)
 
     ld.param.u32 %r15, [p_base0]; // mega_base (or clip_vert_base)
     ld.param.u32 %r14, [p_base1]; // K (or tri_setup_base)
@@ -2881,7 +2881,7 @@ bool sm_hopper_try_dpx_bin(SmCommandBuffer* scb,
         const char* s = getenv("SMRAST_BIG_TRI_TILES");
         return (s && s[0]) ? (uint32_t)std::clamp(atoi(s), 1, 256) : 16u;
     }();
-    uint32_t curast_max_px = ((flags2 & 0x10000000u) != 0u) ? kCurastDepMaxPx : kCurastMaxPx;
+    uint32_t curast_max_px = ((flags2 & 0x80000000u) != 0u) ? 0u : (((flags2 & 0x10000000u) != 0u) ? kCurastDepMaxPx : kCurastMaxPx);
     uint32_t big_tri_tiles = kBigTriTiles;
 
     const void* params[] = {

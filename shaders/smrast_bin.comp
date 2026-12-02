@@ -404,7 +404,7 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
     int bw = maxx - minx + 1;
     int bh = maxy - miny + 1;
     bool is_direct_dep = (g_flags2 & 16777216u) != 0u;
-    bool is_curast = !is_direct_dep && !peel_mode && (bw * bh <= 128);
+    bool is_curast = !is_direct_dep && !peel_mode && ((pc.flags2 & 0x80000000u) == 0u) && (bw * bh <= 128);
     if (is_curast && use_hiz && (tx0 != tx1 || ty0 != ty1)) {
         bool any_pass = false;
         for (uint ty = ty0; ty <= ty1 && !any_pass; ++ty) {
@@ -883,7 +883,7 @@ void main() {
         uint tot_tris  = min(disp_cmds[4229u], 2500000u); // SM_DC_MEGA_TOTAL_TRIS (hard clamped!)
         if (K == 0u || tot_tris == 0u) return;
         bool uni_state = (pc.flags2 & 65536u) != 0u;
-        uint uni_flags2 = pc.flags2 & ~(98304u | 4194304u | 33554432u);
+        uint uni_flags2 = pc.flags2 & ~(98304u | 4194304u | 33554432u | 0x80000000u);
         if (uni_state) {
             g_flags       = pc.flags;
             g_flags2      = uni_flags2;

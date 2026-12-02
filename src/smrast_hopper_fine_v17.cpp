@@ -467,16 +467,28 @@ SET_BEST_D:
     mov.f32 %f5, %f4;             // best_d = ref_d
     or.pred %p26, %p16, %p18;     // hiz_ord = hiz_less || hiz_greater
     @%p28 bra INIT_BKEY;
-    setp.ne.u64 %p1, %rd10, 0xFFFFFFFFFFFFFFFF;
-    and.pred %p1, %p1, %p20;
-    and.pred %p1, %p1, %p26;
+    and.pred %p1, %p27, %p20;     // orig_vis_valid && in_bounds
     @!%p1 bra INIT_BKEY;
         mov.b64 {%r31, %r32}, %rd10;
         setp.gt.u32 %p2, %r32, 0x3F800000;
         @%p2 bra INIT_BKEY;
             sub.u32 %r33, 0x3F800000, %r32;
             selp.u32 %r32, %r33, %r32, %p17;
-            mov.b32 %f10, %r32;
+            mov.b32 %f10, %r32;   // vis_d
+            @!%p13 bra SET_BEST_D_UPD;
+            // Re-validate pre-existing vis_px hit (SB_OVERFLOW / CuRast) against current ref_d
+            setp.eq.u32 %p2, %r16, 7;
+            setp.eq.u32 %p3, %r16, 1; setp.lt.f32 %p4, %f10, %f4; and.pred %p3, %p3, %p4; or.pred %p2, %p2, %p3;
+            setp.eq.u32 %p3, %r16, 2; setp.eq.f32 %p4, %f10, %f4; and.pred %p3, %p3, %p4; or.pred %p2, %p2, %p3;
+            setp.eq.u32 %p3, %r16, 3; setp.le.f32 %p4, %f10, %f4; and.pred %p3, %p3, %p4; or.pred %p2, %p2, %p3;
+            setp.eq.u32 %p3, %r16, 4; setp.gt.f32 %p4, %f10, %f4; and.pred %p3, %p3, %p4; or.pred %p2, %p2, %p3;
+            setp.eq.u32 %p3, %r16, 5; setp.ne.f32 %p4, %f10, %f4; and.pred %p3, %p3, %p4; or.pred %p2, %p2, %p3;
+            setp.eq.u32 %p3, %r16, 6; setp.ge.f32 %p4, %f10, %f4; and.pred %p3, %p3, %p4; or.pred %p2, %p2, %p3;
+            @%p2 bra SET_BEST_D_UPD;
+                mov.u64 %rd10, 0xFFFFFFFFFFFFFFFF;
+                bra INIT_BKEY;
+SET_BEST_D_UPD:
+            @!%p26 bra INIT_BKEY;
             min.f32 %f11, %f4, %f10;
             max.f32 %f12, %f4, %f10;
             selp.f32 %f5, %f11, %f12, %p16;
@@ -994,8 +1006,9 @@ WHIZ_B1:
 
 OUT_NORMAL_VIS:
     @!%p20 bra OUT_CHK_NANITE;
-    setp.eq.u64 %p1, %rd10, 0xFFFFFFFFFFFFFFFF;
-    @%p1 bra OUT_CHK_NANITE;
+    setp.ne.u64 %p1, %rd10, 0xFFFFFFFFFFFFFFFF;
+    or.pred %p1, %p1, %p27;
+    @!%p1 bra OUT_CHK_NANITE;
         ld.param.u64 %rd13, [p_vis];
         mul.wide.u32 %rd14, %r25, 8; add.u64 %rd14, %rd13, %rd14;
         st.global.u64 [%rd14], %rd10;

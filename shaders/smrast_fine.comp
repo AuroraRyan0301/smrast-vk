@@ -405,13 +405,19 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
     bool has_more = false;
     uint bin_base = tile_id * pc.max_tris_per_tile;
 
-    // Intra-tile Early-Z best_d (exact IEEE-754 Vulkan depth semantics + existing CuRast/overflow hit in vis_px!)
+    // Intra-tile Early-Z best_d (exact IEEE-754 Vulkan depth semantics + re-validate existing vis_px hit vs current ref_d!)
     float best_d = ref_d;
-    if (in_bounds && best != 0xFFFFFFFFFFFFFFFFul && !ro_painter && (hiz_less || hiz_greater)) {
+    bool orig_vis_valid = (in_bounds && best != 0xFFFFFFFFFFFFFFFFul);
+    if (orig_vis_valid && !ro_painter) {
         uint raw_d = uint(best >> 32);
         if (raw_d <= 0x3F800000u) {
             float vis_d = uintBitsToFloat(greater_wins ? (0x3F800000u - raw_d) : raw_d);
-            best_d = hiz_less ? min(ref_d, vis_d) : max(ref_d, vis_d);
+            if (dtest && !depth_pass(vis_d, ref_d, dop)) {
+                best = 0xFFFFFFFFFFFFFFFFul;
+                best_tid = 0u;
+            } else if (hiz_less || hiz_greater) {
+                best_d = hiz_less ? min(ref_d, vis_d) : max(ref_d, vis_d);
+            }
         }
     }
 
@@ -768,13 +774,15 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
     } else if (pc.peel_mode == 2u) {
         if (in_bounds) vis_px[pidx] = peel_active ? best : 0xFFFFFFFFFFFFFFFFul; // ALWAYS write (guaranteed zero VisBuf leaks even when !db_ok!)
     } else {
-        if (in_bounds && best != 0xFFFFFFFFFFFFFFFFul) vis_px[pidx] = best;
+        if (in_bounds && (best != 0xFFFFFFFFFFFFFFFFul || orig_vis_valid)) vis_px[pidx] = best;
         if (nanite_cls) {
             uint fm = 0xFFu;
             if (in_bounds && best != 0xFFFFFFFFFFFFFFFFul) {
                 if (bm < 128u) fm = bm;
                 else {
-                    uint did = (tris[uint(best & 0xFFFFFFFFul)].idx.w >> 16u) & 0xFFFu;
+                    uint raw_lo = uint(best & 0xFFFFFFFFul);
+                    uint wtid = ((raw_lo & 0x80000000u) != 0u) ? ~raw_lo : raw_lo;
+                    uint did = (tris[wtid].idx.w >> 16u) & 0xFFFu;
                     fm = (disp_cmds[5632u + (did >> 2u)] >> ((did & 3u) * 8u)) & 0x7Fu;
                 }
             }

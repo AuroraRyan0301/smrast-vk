@@ -57,6 +57,7 @@ static const char* kPtxTmaClearAndCopy = R"PTX(
     add.u32 %r7, %r5, %r6;
     st.shared.v4.u32 [%r7],    {%r1, %r1, %r1, %r1};
     st.shared.v4.u32 [%r7+16], {%r1, %r1, %r1, %r1};
+    fence.proxy.async.shared::cta;
     bar.sync 0;
 
     // Only thread 0 issues hardware TMA async bulk stores (zero register/ALU contention!)
@@ -128,6 +129,7 @@ DONE:
     add.u32 %r7, %r5, %r6;
     st.shared.v4.u32 [%r7],    {%r1, %r9, %r1, %r9};
     st.shared.v4.u32 [%r7+16], {%r1, %r9, %r1, %r9};
+    fence.proxy.async.shared::cta;
     bar.sync 0;
 
     setp.ne.u32 %p1, %r2, 0;
@@ -197,6 +199,7 @@ DONE:
     add.u32 %r7, %r5, %r6;
     st.shared.v4.u32 [%r7],    {%r1, %r9, %r10, %r11};
     st.shared.v4.u32 [%r7+16], {%r1, %r9, %r10, %r11};
+    fence.proxy.async.shared::cta;
     bar.sync 0;
 
     setp.ne.u32 %p1, %r2, 0;
@@ -1095,12 +1098,11 @@ _PB_14:
     // Exact IEEE-754 Vulkan depth semantics (0 ULP relaxation)
     mov.f32 %f12, %f11;           // eff_ref_d = ref_d
 
-    // best_d accounts for existing CuRast micro-tri hit in orig_vis
+    // best_d accounts for existing CuRast/SB_OVERFLOW hit in orig_vis, re-validated against current ref_d
     mov.f32 %f13, %f12;           // best_d
     or.pred %p11, %p3, %p4;       // hiz_any = hiz_less || hiz_greater
     setp.ne.u64 %p12, %rd15, 0xFFFFFFFFFFFFFFFF;
     and.pred %p12, %p12, %p9;
-    and.pred %p12, %p12, %p11;
     @!%p12 bra _PB_17;
 
         shr.u64 %rd16, %rd15, 32;
@@ -1110,7 +1112,20 @@ _PB_14:
 
             sub.u32 %r40, 0x3F800000, %r39;
             selp.u32 %r39, %r40, %r39, %p2;
-            mov.b32 %f14, %r39;
+            mov.b32 %f14, %r39;   // vis_d
+            @!%p1 bra _PB_17_UPD;
+            setp.eq.u32 %p13, %r21, 7;
+            setp.eq.u32 %p14, %r21, 1; setp.lt.f32 %p15, %f14, %f12; and.pred %p14, %p14, %p15; or.pred %p13, %p13, %p14;
+            setp.eq.u32 %p14, %r21, 2; setp.eq.f32 %p15, %f14, %f12; and.pred %p14, %p14, %p15; or.pred %p13, %p13, %p14;
+            setp.eq.u32 %p14, %r21, 3; setp.le.f32 %p15, %f14, %f12; and.pred %p14, %p14, %p15; or.pred %p13, %p13, %p14;
+            setp.eq.u32 %p14, %r21, 4; setp.gt.f32 %p15, %f14, %f12; and.pred %p14, %p14, %p15; or.pred %p13, %p13, %p14;
+            setp.eq.u32 %p14, %r21, 5; setp.ne.f32 %p15, %f14, %f12; and.pred %p14, %p14, %p15; or.pred %p13, %p13, %p14;
+            setp.eq.u32 %p14, %r21, 6; setp.ge.f32 %p15, %f14, %f12; and.pred %p14, %p14, %p15; or.pred %p13, %p13, %p14;
+            @%p13 bra _PB_17_UPD;
+                mov.u64 %rd15, 0xFFFFFFFFFFFFFFFF;
+                bra _PB_18;
+_PB_17_UPD:
+            @!%p11 bra _PB_18;
             min.f32 %f15, %f12, %f14;
             max.f32 %f16, %f12, %f14;
             selp.f32 %f13, %f15, %f16, %p3;
@@ -1608,6 +1623,8 @@ NCLS_S1:
     and.pred %p13, %p13, %p9;
     @!%p13 bra NCLS_S2;
     cvt.u32.u64 %r57, %rd15;
+    and.b32 %r58, %r57, 0x80000000; setp.ne.u32 %p14, %r58, 0;
+    not.b32 %r58, %r57; selp.u32 %r57, %r58, %r57, %p14;
     mul.wide.u32 %rd12, %r57, 80; add.u64 %rd12, %rd1, %rd12;
     ld.global.nc.u32 %r58, [%rd12+76];
     shr.u32 %r58, %r58, 16; and.b32 %r58, %r58, 0xFFF; // did
@@ -1654,19 +1671,20 @@ NCLS_LP:
 
 FUSED_DEPTH_OUT:
     mov.f32 %f44, %f11;           // out_d = ref_d
+    setp.ne.u64 %p14, %rd14, 0xFFFFFFFFFFFFFFFF;
+    and.pred %p14, %p14, %p9;
+    @!%p14 bra _PB_47;
+
+        mul.wide.u32 %rd12, %r36, 8;
+        add.u64 %rd12, %rd4, %rd12;
+        mov.u64 %rd16, 0xFFFFFFFFFFFFFFFF;
+        st.global.u64 [%rd12], %rd16;
+    
+_PB_47:
     setp.ne.u64 %p13, %rd15, 0xFFFFFFFFFFFFFFFF;
     and.pred %p13, %p13, %p9;
     @!%p13 bra _PB_46;
 
-        setp.ne.u64 %p14, %rd14, 0xFFFFFFFFFFFFFFFF;
-        @!%p14 bra _PB_47;
-
-            mul.wide.u32 %rd12, %r36, 8;
-            add.u64 %rd12, %rd4, %rd12;
-            mov.u64 %rd16, 0xFFFFFFFFFFFFFFFF;
-            st.global.u64 [%rd12], %rd16;
-        
-_PB_47:
         shr.u64 %rd16, %rd15, 32;
         cvt.u32.u64 %r55, %rd16;
         setp.le.u32 %p14, %r55, 0x3F800000;

@@ -1448,6 +1448,10 @@ M_F_DOK:
     @!%p12 bra M_F_PACKD;
     not.b32 %r60, %r59; bra M_F_PACK;
 M_F_PACKD:
+    // Equal-depth later-wins tie-break (Vulkan LEQUAL/GEQUAL/EQUAL/ALWAYS): bit31-inverted ~tid
+    setp.eq.u32 %p12, %r30, 3; setp.eq.u32 %p13, %r30, 6; or.pred %p12, %p12, %p13;
+    setp.eq.u32 %p13, %r30, 2; or.pred %p12, %p12, %p13;
+    not.b32 %r61, %r59; selp.u32 %r59, %r61, %r59, %p12;
     mov.b32 %r60, %f58; and.b32 %r60, %r60, 0x7FFFFFFF;
     sub.u32 %r61, 0x3F800000, %r60; selp.u32 %r60, %r61, %r60, %p2;
 M_F_PACK:
@@ -1550,7 +1554,9 @@ M_F_N1:
     mov.u32 %r52, 0; mov.u32 %r53, 0; mov.u32 %r60, 0; mov.u32 %r61, 0;
     setp.ne.u64 %p13, %rd15, 0xFFFFFFFFFFFFFFFF; and.pred %p13, %p13, %p7;
     @!%p13 bra M_F_N2;
-    cvt.u32.u64 %r54, %rd15; // winning tid
+    cvt.u32.u64 %r54, %rd15; // winning tid (decode bit31-inverted later-wins tid!)
+    and.b32 %r55, %r54, 0x80000000; setp.ne.u32 %p14, %r55, 0;
+    not.b32 %r55, %r54; selp.u32 %r54, %r55, %r54, %p14;
     mul.wide.u32 %rd13, %r54, 80; add.u64 %rd13, %rd2, %rd13;
     ld.global.nc.u32 %r55, [%rd13+76]; // idx.w
     shr.u32 %r55, %r55, 16; and.b32 %r55, %r55, 0xFFF; // did
