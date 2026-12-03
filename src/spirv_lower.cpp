@@ -6380,6 +6380,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "    uint sm_num_layers = (sm_sp_k > 0u) ? sm_sp_k : 1u;\n";
         ss << "    bool sm_px_done = false;\n";
         ss << "    bool sm_sp_hit0 = false;\n";
+        ss << "    bool sm_sp_last_hit = false;\n";
         for (int rti : bacc_rts) {
             ss << "    vec4 sm_bacc_" << rti << " = vec4(0.0);\n";
             ss << "    bool sm_bacc_v_" << rti << " = false;\n";
@@ -6402,6 +6403,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "        bool sm_mat_filt = (sm_fs.mat_filter_id & 0x80000000u) != 0u;\n";
         ss << "        if (!sm_nanite_lay && !sm_nanite_blay && sm_vis_valid && !sm_mat_filt) {\n";
         ss << "            if (sm_pl == 0u) sm_sp_hit0 = true;\n";
+        ss << "            if (sm_pl + 1u == sm_sp_k) sm_sp_last_hit = true;\n";
         ss << "            if ((sm_pl == 0u || sm_sp_blend) && (sm_fs.extra_cfg & 2048u) == 0u &&\n";
         ss << "                !((sm_fs.extra_cfg & 8388608u) != 0u && sm_sp_blend && sm_pl + 1u == sm_sp_k))\n";
         ss << "                sm_vis_px[sm_pl * sm_layer_stride + pidx] = 0xFFFFFFFFFFFFFFFFul;\n";
@@ -6462,7 +6464,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             ss << "    }\n";
         }
         ss << "    if (!sm_sp_blend && sm_sp_hit0 && sm_sp_k > 1u && (sm_fs.extra_cfg & 2048u) == 0u) {\n";
-        ss << "        if ((sm_fs.extra_cfg & 8388608u) != 0u && !sm_px_done) {\n";
+        ss << "        if ((sm_fs.extra_cfg & 8388608u) != 0u && !sm_px_done && sm_sp_last_hit) {\n";
         ss << "            sm_vis_px[pidx] = 0xFFFFFFFFFFFFFFFEul;\n";
         ss << "            for (uint sm_cl = 1u; sm_cl + 1u < sm_sp_k; ++sm_cl) sm_vis_px[sm_cl * sm_layer_stride + pidx] = 0xFFFFFFFFFFFFFFFFul;\n";
         ss << "        } else {\n";

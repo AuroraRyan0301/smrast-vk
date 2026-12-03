@@ -1802,15 +1802,33 @@ BP_OUTPUT:
         bar.sync 0;
         and.pred %p2, %p25, %p20;
         vote.sync.any.pred %p3, %p2, 0xffffffff;
+        // Also check non-Nanite tail_filled (slot[sp_k - 1] != 0xFFFFFFFF) so cleanup(4216) always clears preserved cutoff slot!
+        mov.u32 %r81, %r88;
+        setp.eq.u32 %p1, %r17, 2; selp.u32 %r81, %r89, %r81, %p1;
+        setp.eq.u32 %p1, %r17, 3; selp.u32 %r81, %r90, %r81, %p1;
+        setp.eq.u32 %p1, %r17, 4; selp.u32 %r81, %r91, %r81, %p1;
+        setp.eq.u32 %p1, %r17, 5; selp.u32 %r81, %r92, %r81, %p1;
+        setp.eq.u32 %p1, %r17, 6; selp.u32 %r81, %r93, %r81, %p1;
+        setp.ne.u32 %p2, %r81, 0xFFFFFFFF;
+        not.pred %p4, %p14;
+        and.pred %p2, %p2, %p20;
+        and.pred %p2, %p2, %p4;
+        vote.sync.any.pred %p4, %p2, 0xffffffff;
+        selp.u32 %r31, 1, 0, %p3;
+        selp.u32 %r32, 2, 0, %p4;
+        or.b32 %r31, %r31, %r32;
         setp.eq.u32 %p2, %r11, 0;
+        setp.ne.u32 %p3, %r31, 0;
         and.pred %p2, %p2, %p3;
-        @%p2 atom.shared.or.b32 %r31, [s_any], 1;
+        @%p2 atom.shared.or.b32 %r32, [s_any], %r31;
         bar.sync 0;
-        ld.shared.u32 %r31, [s_any];
-        setp.eq.u32 %p1, %r31, 0;
+        ld.shared.u32 %r33, [s_any];
+        setp.eq.u32 %p1, %r33, 0;
         @%p1 bra BP_OUT_CLR_TC;
+            and.b32 %r32, %r33, 1;
+            setp.ne.u32 %p4, %r32, 0; // need_round1
             setp.ne.u32 %p2, %r9, 0;
-            @%p2 bra BP_WRITE_VIS;
+            @%p2 bra BP_OVF_TAIL;
                 // clean_base = (nanite_cls ? (1 + (per_layer ? sp_k : 1)*128) : 2) * num_tiles
                 selp.u32 %r31, %r17, 1, %p15;
                 shl.b32  %r31, %r31, 7;
@@ -1825,14 +1843,16 @@ BP_OUTPUT:
                 add.u32 %r32, %r31, %r32;
                 mul.wide.u32 %rd11, %r32, 4; add.u64 %rd11, %rd10, %rd11;
                 st.global.u32 [%rd11], %r19;
-                // disp_cmds[4200] -> active_tiles[clean_base + num_tiles + oslot] = tile_id
-                add.u64 %rd11, %rd13, 16800;      // 4200 * 4
-                atom.global.add.u32 %r32, [%rd11], 1;
-                add.u32 %r31, %r31, %r14;         // out_base = clean_base + num_tiles
-                add.u32 %r32, %r31, %r32;
-                mul.wide.u32 %rd11, %r32, 4; add.u64 %rd11, %rd10, %rd11;
-                st.global.u32 [%rd11], %r19;
-                bra BP_WRITE_VIS;
+                @!%p4 bra BP_OVF_TAIL;
+                    // disp_cmds[4200] -> active_tiles[clean_base + num_tiles + oslot] = tile_id
+                    add.u64 %rd11, %rd13, 16800;      // 4200 * 4
+                    atom.global.add.u32 %r32, [%rd11], 1;
+                    add.u32 %r31, %r31, %r14;         // out_base = clean_base + num_tiles
+                    add.u32 %r32, %r31, %r32;
+                    mul.wide.u32 %rd11, %r32, 4; add.u64 %rd11, %rd10, %rd11;
+                    st.global.u32 [%rd11], %r19;
+BP_OVF_TAIL:
+            @%p4 bra BP_WRITE_VIS;
 
 BP_OUT_CLR_TC:
     setp.ne.u32 %p1, %r9, 0; @%p1 bra BP_WRITE_VIS;

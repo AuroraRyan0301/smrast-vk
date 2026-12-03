@@ -404,6 +404,7 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
     bool stn_best_f = true;
     uint sp_layer_stride = pc.width * pc.height;
     uint64_t orig_vis = (!sp_peel && !stencil_only && in_bounds) ? vis_px[pidx] : 0xFFFFFFFFFFFFFFFFul;
+    if (orig_vis == 0xFFFFFFFFFFFFFFFEul) orig_vis = 0xFFFFFFFFFFFFFFFFul;
     uint64_t prev_vis = (pc.peel_mode == 2u) ? orig_vis : 0ul;
     bool peel_active = (pc.peel_mode != 2u) ? (in_bounds && db_ok && stn_px_ok) : (in_bounds && db_ok && stn_px_ok && prev_vis != 0xFFFFFFFFFFFFFFFFul);
     if (sp_cont_round) {
@@ -774,15 +775,23 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
 
     // Sparse-tile overflow detection for lossless sp_discard / sp_blend continuation rounds!
     // Exact has_more: ZERO false-positive Round 1 launches when a pixel has <= sp_k triangles!
+    // For non-Nanite Round 0, also emit any tile where a pixel filled all sp_k slots to cleanup(4216)
+    // so Round 0 FS's preserved cutoff/sentinel slot is guaranteed cleaned with zero vis_px leaks!
     bool sp_keep_tc = false;
     if (sp_ovf_emit && sp_ovf_out_sel >= 1u) {
         bool px_ovf = in_bounds && has_more;
-        if (subgroupAny(px_ovf)) {
-            if (subgroupElect()) atomicOr(s_peel_more, 1u);
+        uint64_t last_slot = (sp_k == 1u) ? top0 : ((sp_k == 2u) ? top1 : ((sp_k == 3u) ? top2 :
+                             ((sp_k == 4u) ? b3 : ((sp_k == 5u) ? b4 : b5))));
+        bool px_full = !sp_cont_round && !nanite_cls && in_bounds && (last_slot != 0xFFFFFFFFFFFFFFFFul);
+        uint m_bits = (subgroupAny(px_ovf) ? 1u : 0u) | (subgroupAny(px_full) ? 2u : 0u);
+        if (m_bits != 0u && subgroupElect()) {
+            atomicOr(s_peel_more, m_bits);
         }
         barrier();
-        if (s_peel_more != 0u) {
-            sp_keep_tc = true;
+        uint pm_res = s_peel_more;
+        if ((pm_res & 3u) != 0u) {
+            bool need_round1 = ((pm_res & 1u) != 0u);
+            if (need_round1) sp_keep_tc = true;
             if (local_tid == 0u) {
                 uint nt = pc.tiles_x * pc.tiles_y;
                 uint out_hdr = 4200u + (sp_ovf_out_sel - 1u) * 4u;
@@ -795,8 +804,10 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
                 } else {
                     out_base = ((sp_ovf_out_sel & 1u) == 0u) ? (pc.active_base + nt) : (pc.active_base - nt);
                 }
-                uint oslot = atomicAdd(disp_cmds[out_hdr], 1u);
-                active_tiles[out_base + oslot] = tile_id;
+                if (need_round1) {
+                    uint oslot = atomicAdd(disp_cmds[out_hdr], 1u);
+                    active_tiles[out_base + oslot] = tile_id;
+                }
             }
         }
     }
