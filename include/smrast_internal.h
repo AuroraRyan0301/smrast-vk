@@ -12,12 +12,14 @@
 #include <xcb/shm.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -863,7 +865,10 @@ struct SmPipeline {
     VkRect2D static_scissor{};
     uint32_t dyn_state_mask = 0; // bitmask of VkDynamicState entries declared by this pipeline
 
-    // v1.2 Thread-safe lazy graphics pipeline lowering & compilation (eliminates multi-minute startup stalls!)
+    // v1.2/v2.0 Thread-safe lazy & async background graphics pipeline compilation
+    std::atomic<uint32_t> ref_cnt{1};
+    std::atomic<bool> destroyed{false};
+    std::atomic<uint8_t> async_enq_mask{0};
     std::atomic<bool> gfx_compiled{true};
     uint8_t bda_write_mode = 0; // 0=no BDA write, 1=push-constant-only BDA write, 2=general BDA write
     std::mutex compile_mtx;
@@ -1408,6 +1413,19 @@ struct SmDevice {
     std::atomic<int32_t> recording_gfx_cbs{0};
     uint32_t compiled_gfx_pipes = 0;
     uint32_t failed_gfx_pipes = 0;
+    VkPipelineCache internal_pipe_cache = VK_NULL_HANDLE;
+    std::atomic<uint32_t> pcache_dirty_cnt{0};
+    std::atomic<uint32_t> pcache_saved_cnt{0};
+    std::mutex pcache_save_mtx;
+    struct SmAsyncCompileJob {
+        SmPipeline* sp = nullptr;
+        uint8_t kind = 0; // 0=base+pers+m4, 1..4=fs_mode, 5=vs_quad_fuse, 6=vsfs_quad
+    };
+    std::mutex async_mtx;
+    std::condition_variable async_cv;
+    std::deque<SmAsyncCompileJob> async_q;
+    std::vector<std::thread> async_workers;
+    bool async_stop = false;
     std::mutex mtx;
     std::recursive_mutex res_mtx;
 };
