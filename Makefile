@@ -26,7 +26,10 @@ $(BUILD_DIR)/smrast_bin_bda.comp.spv: shaders/smrast_bin.comp | $(BUILD_DIR)
 $(BUILD_DIR)/%.comp.spv: shaders/%.comp | $(BUILD_DIR)
 	$(GLSLANG) --target-env vulkan1.3 -V $< -o $@
 
-bench: $(BUILD_DIR)/smrast_stress_bench $(BUILD_DIR)/test_vk13_game_features $(BUILD_DIR)/test_v04_features $(BUILD_DIR)/test_v05_features $(BUILD_DIR)/test_v06_features $(BUILD_DIR)/test_v07_features $(BUILD_DIR)/test_v08_features $(BUILD_DIR)/test_v09_features $(BUILD_DIR)/test_v10_features $(BUILD_DIR)/test_v11_features $(BUILD_DIR)/test_v12_features $(BUILD_DIR)/test_v13_features $(BUILD_DIR)/test_v14_features $(BUILD_DIR)/test_v14_correctness_and_portability $(BUILD_DIR)/test_v15_features $(BUILD_DIR)/test_v16_features $(BUILD_DIR)/test_hopper_cuda $(BUILD_DIR)/test_audit_hardening
+bench: $(BUILD_DIR)/smrast_stress_bench $(BUILD_DIR)/test_vk13_game_features $(BUILD_DIR)/test_v04_features $(BUILD_DIR)/test_v05_features $(BUILD_DIR)/test_v06_features $(BUILD_DIR)/test_v07_features $(BUILD_DIR)/test_v08_features $(BUILD_DIR)/test_v09_features $(BUILD_DIR)/test_v10_features $(BUILD_DIR)/test_v11_features $(BUILD_DIR)/test_v12_features $(BUILD_DIR)/test_v13_features $(BUILD_DIR)/test_v14_features $(BUILD_DIR)/test_v14_correctness_and_portability $(BUILD_DIR)/test_v15_features $(BUILD_DIR)/test_v16_features $(BUILD_DIR)/test_hopper_cuda $(BUILD_DIR)/test_audit_hardening $(BUILD_DIR)/test_lossless_diff
+
+$(BUILD_DIR)/test_lossless_diff: bench/test_lossless_diff.cpp | $(BUILD_DIR)
+	$(CXX) -O3 -std=c++17 -Wall -Wextra bench/test_lossless_diff.cpp -o $@ -lvulkan -lm
 
 $(BUILD_DIR)/test_audit_hardening: bench/test_audit_hardening.cpp $(BUILD_DIR)/smrast_dispatch.o include/smrast_dispatch.h | $(BUILD_DIR)
 	$(CXX) -O3 -std=c++17 -Iinclude bench/test_audit_hardening.cpp $(BUILD_DIR)/smrast_dispatch.o -o $@ -lvulkan -lm

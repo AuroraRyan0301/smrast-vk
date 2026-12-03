@@ -1476,6 +1476,7 @@ BP_HIZ_DONE:
     mov.u32 %r93, 0xFFFFFFFF; // t5
     mov.u32 %r94, 0x00FFFFFF; // m0 | (m1<<8) | (m2<<16)
     mov.u32 %r95, 0x00FFFFFF; // m3 | (m4<<8) | (m5<<16)
+    setp.eq.u32 %p25, %r1, 0; // exact has_more = false (zero false-positive overflow!)
 
     mul.lo.u32 %r38, %r19, %r4;
     add.u32 %r27, %r22, 63; shr.u32 %r27, %r27, 6;
@@ -1663,6 +1664,7 @@ BP_TRI_LOOP:
     setp.eq.u32 %p1, %r17, 4; @%p1 mov.u32 %r81, %r91;
     setp.eq.u32 %p1, %r17, 5; @%p1 mov.u32 %r81, %r92;
     setp.ge.u32 %p1, %r85, %r81;
+    or.pred %p25, %p25, %p1;      // exact has_more: >sp_k candidate triggers sparse continuation!
     @%p1 bra BP_TRI_LOOP;
 
     shl.b32 %r83, %r77, 4;
@@ -1734,7 +1736,7 @@ BPI_1:
             and.b32 %r84, %r94, 0xFFFF00FF; shl.b32 %r87, %r86, 8; or.b32 %r94, %r84, %r87;
             mov.u32 %r86, %r81;
 BPI_2:
-    setp.lt.u32 %p2, %r17, 3; @%p2 bra BP_TRI_LOOP;
+    setp.lt.u32 %p2, %r17, 3; @%p2 bra BP_CHK_MORE;
     setp.lt.u32 %p1, %r85, %r90;
     @!%p1 bra BPI_3;
         mov.u32 %r81, %r90; mov.u32 %r90, %r85; mov.u32 %r85, %r81;
@@ -1743,7 +1745,7 @@ BPI_2:
             and.b32 %r84, %r94, 0xFF00FFFF; shl.b32 %r87, %r86, 16; or.b32 %r94, %r84, %r87;
             mov.u32 %r86, %r81;
 BPI_3:
-    setp.lt.u32 %p2, %r17, 4; @%p2 bra BP_TRI_LOOP;
+    setp.lt.u32 %p2, %r17, 4; @%p2 bra BP_CHK_MORE;
     setp.lt.u32 %p1, %r85, %r91;
     @!%p1 bra BPI_4;
         mov.u32 %r81, %r91; mov.u32 %r91, %r85; mov.u32 %r85, %r81;
@@ -1752,7 +1754,7 @@ BPI_3:
             and.b32 %r84, %r95, 0xFFFFFF00; or.b32 %r95, %r84, %r86;
             mov.u32 %r86, %r81;
 BPI_4:
-    setp.lt.u32 %p2, %r17, 5; @%p2 bra BP_TRI_LOOP;
+    setp.lt.u32 %p2, %r17, 5; @%p2 bra BP_CHK_MORE;
     setp.lt.u32 %p1, %r85, %r92;
     @!%p1 bra BPI_5;
         mov.u32 %r81, %r92; mov.u32 %r92, %r85; mov.u32 %r85, %r81;
@@ -1761,13 +1763,16 @@ BPI_4:
             and.b32 %r84, %r95, 0xFFFF00FF; shl.b32 %r87, %r86, 8; or.b32 %r95, %r84, %r87;
             mov.u32 %r86, %r81;
 BPI_5:
-    setp.lt.u32 %p2, %r17, 6; @%p2 bra BP_TRI_LOOP;
+    setp.lt.u32 %p2, %r17, 6; @%p2 bra BP_CHK_MORE;
     setp.lt.u32 %p1, %r85, %r93;
-    @!%p1 bra BP_TRI_LOOP;
-        mov.u32 %r93, %r85;
-        @!%p14 bra BP_TRI_LOOP;
+    @!%p1 bra BP_CHK_MORE;
+        mov.u32 %r81, %r93; mov.u32 %r93, %r85; mov.u32 %r85, %r81;
+        @!%p14 bra BP_CHK_MORE;
             and.b32 %r84, %r95, 0xFF00FFFF; shl.b32 %r87, %r86, 16; or.b32 %r95, %r84, %r87;
-        bra BP_TRI_LOOP;
+BP_CHK_MORE:
+    setp.ne.u32 %p1, %r85, 0xFFFFFFFF;
+    or.pred %p25, %p25, %p1;
+    bra BP_TRI_LOOP;
 
 BP_NEXT_PH:
     add.u32 %r71, %r71, 1;
@@ -1789,6 +1794,47 @@ BP_NEXT_NOBAR:
     // =========================================================================
 BP_OUTPUT:
     @%p12 bra BP_WRITE_VIS;
+    and.b32 %r31, %r7, 0x00040000; // sp_ovf_emit
+    setp.ne.u32 %p1, %r31, 0;
+    @!%p1 bra BP_OUT_CLR_TC;
+        setp.eq.u32 %p2, %r9, 0;
+        @%p2 st.shared.u32 [s_any], 0;
+        bar.sync 0;
+        and.pred %p2, %p25, %p20;
+        vote.sync.any.pred %p3, %p2, 0xffffffff;
+        setp.eq.u32 %p2, %r11, 0;
+        and.pred %p2, %p2, %p3;
+        @%p2 atom.shared.or.b32 %r31, [s_any], 1;
+        bar.sync 0;
+        ld.shared.u32 %r31, [s_any];
+        setp.eq.u32 %p1, %r31, 0;
+        @%p1 bra BP_OUT_CLR_TC;
+            setp.ne.u32 %p2, %r9, 0;
+            @%p2 bra BP_WRITE_VIS;
+                // clean_base = (nanite_cls ? (1 + (per_layer ? sp_k : 1)*128) : 2) * num_tiles
+                selp.u32 %r31, %r17, 1, %p15;
+                shl.b32  %r31, %r31, 7;
+                add.u32  %r31, %r31, 1;
+                selp.u32 %r31, %r31, 2, %p14;
+                mul.lo.u32 %r31, %r31, %r14;      // clean_base
+                ld.param.u64 %rd10, [p_active_tiles];
+                ld.param.u64 %rd13, [p_disp_cmds];
+                // disp_cmds[4216] -> active_tiles[clean_base + cslot] = tile_id
+                add.u64 %rd11, %rd13, 16864;      // 4216 * 4
+                atom.global.add.u32 %r32, [%rd11], 1;
+                add.u32 %r32, %r31, %r32;
+                mul.wide.u32 %rd11, %r32, 4; add.u64 %rd11, %rd10, %rd11;
+                st.global.u32 [%rd11], %r19;
+                // disp_cmds[4200] -> active_tiles[clean_base + num_tiles + oslot] = tile_id
+                add.u64 %rd11, %rd13, 16800;      // 4200 * 4
+                atom.global.add.u32 %r32, [%rd11], 1;
+                add.u32 %r31, %r31, %r14;         // out_base = clean_base + num_tiles
+                add.u32 %r32, %r31, %r32;
+                mul.wide.u32 %rd11, %r32, 4; add.u64 %rd11, %rd10, %rd11;
+                st.global.u32 [%rd11], %r19;
+                bra BP_WRITE_VIS;
+
+BP_OUT_CLR_TC:
     setp.ne.u32 %p1, %r9, 0; @%p1 bra BP_WRITE_VIS;
         mul.wide.u32 %rd10, %r19, 4; add.u64 %rd10, %rd2, %rd10;
         st.global.u32 [%rd10], 0;
@@ -2180,6 +2226,7 @@ bool sm_hopper_try_fine_bpeel(SmCommandBuffer* scb,
     if (kNoFineBpeel || !H.ready || !H.fn_dpx_fine_bpeel || !H.use_dpx_fine) return false;
     uint32_t sp_k = (flags2 >> 13u) & 7u;
     if (sp_k < 2u || sp_k > 6u) return false;
+    if ((flags2 & 0x00080000u) != 0u) return false; // sp_cont_round uses GLSL fine_pipe (Round 0 sp_ovf_emit runs on Hopper PTX!)
     if (((flags2 >> 8u) & 7u) != 0u) return false; // hdr_sel != 0
     bool direct_2d = (flags & 32768u) != 0u;
     bool pers_ws   = (flags2 & 4u) != 0u;

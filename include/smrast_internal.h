@@ -470,6 +470,7 @@ static constexpr uint32_t SM_MEGA_MAX_DRAWS      = 2048; // 12-bit draw_id (0..4
 static constexpr uint32_t SM_PERSISTENT_WGS      = 156;  // 78 H20 SMs x 2 resident 256-thread WGs/SM (preemption-friendly!)
 
 // Fixed word indices in ind_disp_buf (256 KB = 65536 uint32 words)
+static constexpr uint32_t SM_DC_OVF_FS_HDR_BASE  = 4184u; // 4 surviving-hit FS headers (ovf round 1..4): 4184, 4188, 4192, 4196
 static constexpr uint32_t SM_DC_PEEL_HDR_BASE    = 4200u; // 5 peel headers (iter 1..5): 4200, 4204, 4208, 4212, 4216
 static constexpr uint32_t SM_DC_WS_BASE          = 4224u; // 32-word block zeroed per batch
 static constexpr uint32_t SM_DC_WS_FINE_0        = 4224u;
@@ -509,6 +510,8 @@ static constexpr uint32_t SM_DC_IDX_BYTE_OFF     = 4817u; // single-draw idx_buf
 static constexpr uint32_t SM_NANITE_MAX_MATS     = 128u;
 static constexpr uint32_t SM_DC_NANITE_LAY_BASE  = 6144u;
 static constexpr uint32_t SM_DC_NANITE_LAY_STRIDE = 512u;
+static constexpr uint32_t SM_DC_NANITE_OVF_BASE  = 8704u; // 4 ovf rounds x 6 layers x 128 mats x 4 words = 12288 words (8704..20991)
+static constexpr uint32_t SM_DC_NANITE_OVF_RSTRIDE = 3072u; // 6 * 512 words per overflow round
 
 enum SmBindlessResKind : uint8_t {
     SM_BL_COMBINED_2D = 1,
@@ -615,6 +618,7 @@ struct SmFsCompileHints {
     bool     depth_write_en         = true;
     bool     depth_bounds_en        = true;
     bool     enable_tbuf            = false;
+    bool     enable_fused_blend     = false;
 };
 
 struct SmSpecCopy {
@@ -720,6 +724,7 @@ struct SmPipeline {
     VkPipeline fs_pers_pipe = VK_NULL_HANDLE;      // SM_FS_MODE = 1 (Lazy Persistent Work-Stealing FS)
     VkPipeline fs_quad_pipe = VK_NULL_HANDLE;      // SM_FS_MODE = 2 (Lazy Dedicated Fused-Quad FS)
     VkPipeline fs_quad_inline_pipe = VK_NULL_HANDLE; // SM_FS_MODE = 3 (Lazy Zero-Bin Inline-Edge Fused-Quad FS)
+    VkPipeline fs_fused_blend_pipe = VK_NULL_HANDLE; // SM_FS_MODE = 4 (Lazy Tile-SRAM Fused Raster + Inline FS for Unlimited Blend Layers)
     VkPipeline vsfs_quad_pipe = VK_NULL_HANDLE;    // v1.8 Lazy 1-Dispatch Fused VS+FS Quad Pipeline ((VkPipeline)1 = unfusible)
     uint8_t    vsfs_vb_count = 0;                  // 0..2 distinct vertex bindings used by vsfs_quad_pipe
     uint8_t    vsfs_vb_binds[2] = {0, 0};          // Vulkan VB binding indices (0..7)
@@ -731,6 +736,7 @@ struct SmPipeline {
     VkShaderModule fs_comp_mod = VK_NULL_HANDLE;   // Retained for zero-recompile SpecConst specialization
     SmSpecCopy fs_spec_copy;
     bool fs_uses_flat_or_primid = false;
+    bool fs_fused_blend_ok = false;
     SmVertexInputState vtx_input;
     uint32_t vtx_binding_strides[SM_MAX_VTX_BINDINGS] = {16,16,16,16,16,16,16,16};
     uint32_t vtx_inst_rate_mask = 0;
@@ -1322,7 +1328,7 @@ struct SmDevice {
     struct SmFsCachedPipe {
         VkShaderModule mod = VK_NULL_HANDLE;
         VkPipelineLayout layout = VK_NULL_HANDLE;
-        VkPipeline pipe[4] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+        VkPipeline pipe[5] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
     };
     std::unordered_map<SmVsLayoutKey, VkPipelineLayout, SmVsLayoutKeyHash> fs_layout_cache;
     std::unordered_map<SmVsPipeKey, SmFsCachedPipe*, SmVsPipeKeyHash> fs_pipe_cache;
@@ -1560,6 +1566,7 @@ struct SmWaveMatRec {
     uint32_t        fs_push_size = 0u;
     uint8_t         fs_push_data[128] = {};
     uint32_t        lay_slots[6] = {};
+    uint32_t        lay_slots_ovf[6] = {};
 };
 
 struct SmWaveRtJob {
@@ -1567,6 +1574,7 @@ struct SmWaveRtJob {
     bool            is_indirect = false;
     bool            is_discard = false;
     bool            is_blend_peel = false;
+    bool            sp_ovf_ok = false;
     bool            use_mega_idx_reuse = false;
     bool            can_fuse_dep = false;
     bool            do_hiz = false;
@@ -1931,6 +1939,7 @@ struct SmCommandBuffer {
         std::vector<SmLightPair> pairs;
         uint32_t accum_verts = 0;
         uint32_t accum_tris = 0;
+        uint32_t accum_hits = 0;
     };
     SmLightBatch light_batch;
     std::vector<SmPendingSync> pending_syncs;
@@ -2047,6 +2056,7 @@ struct SmFsBindlessMeta {
     uint32_t bindless_set_mask = 0u;
     std::vector<uint64_t> used_bindings; // sorted ((set << 32) | binding)
     bool     has_used_bindings = false;
+    bool     fused_blend_ok = false;
     std::vector<SmBindlessSlot> slots;
 };
 

@@ -113,14 +113,14 @@ P0_PEEL:
     and.b32 %r14, %r9, 6;         // reset_peel || is_indirect
     setp.eq.u32 %p1, %r14, 0;
     @%p1 bra P0_WS;
-    setp.ge.u32 %p1, %r10, 20;
+    setp.ge.u32 %p1, %r10, 36;
     @%p1 bra P0_WS;
         and.b32 %r15, %r10, 3;
         setp.eq.u32 %p2, %r15, 1;
         setp.eq.u32 %p3, %r15, 2;
         or.pred %p2, %p2, %p3;
         selp.u32 %r16, 1, 0, %p2;
-        add.u32 %r15, %r10, 4200;
+        add.u32 %r15, %r10, 4184;
         mul.wide.u32 %rd8, %r15, 4;
         add.u64 %rd8, %rd5, %rd8;
         st.global.u32 [%rd8], %r16;
@@ -158,6 +158,10 @@ P0_NANITE:
     shr.u32 %r15, %r8, 8;
     and.b32 %r15, %r15, 15;       // nlay
     min.u32 %r15, %r15, 6;
+    shr.u32 %r22, %r8, 12;
+    and.b32 %r22, %r22, 15;       // novf (0..4)
+    min.u32 %r22, %r22, 4;
+    max.u32 %r23, %r15, 1;        // ovf_nlay = max(nlay, 1)
     shl.b32 %r16, %r14, 2;        // M * 4 (up to 512)
     mov.u32 %r21, %r10;           // w = lid
 P0_HDR_LOOP:
@@ -175,7 +179,7 @@ P0_HDR_LOOP:
         mov.u32 %r19, 1;          // lay = 1
 P0_LAY_LOOP:
         setp.ge.u32 %p2, %r19, %r15;
-        @%p2 bra P0_HDR_NEXT;
+        @%p2 bra P0_OVF_INIT;
         sub.u32 %r20, %r19, 1;
         shl.b32 %r20, %r20, 9;    // (lay - 1) * 512
         add.u32 %r20, %r20, 6144;
@@ -185,6 +189,30 @@ P0_LAY_LOOP:
         st.global.u32 [%rd8], %r18;
         add.u32 %r19, %r19, 1;
         bra P0_LAY_LOOP;
+P0_OVF_INIT:
+        setp.eq.u32 %p2, %r22, 0;
+        @%p2 bra P0_HDR_NEXT;
+        mov.u32 %r24, 0;          // r = 0..novf-1
+P0_OVF_RLOOP:
+        setp.ge.u32 %p2, %r24, %r22;
+        @%p2 bra P0_HDR_NEXT;
+        mul.lo.u32 %r25, %r24, 3072;
+        add.u32 %r25, %r25, 8704;
+        add.u32 %r25, %r25, %r21;
+        mov.u32 %r19, 0;          // lay = 0..ovf_nlay-1
+P0_OVF_LLOOP:
+        setp.ge.u32 %p2, %r19, %r23;
+        @%p2 bra P0_OVF_RNEXT;
+        shl.b32 %r20, %r19, 9;
+        add.u32 %r20, %r20, %r25;
+        mul.wide.u32 %rd8, %r20, 4;
+        add.u64 %rd8, %rd5, %rd8;
+        st.global.u32 [%rd8], %r18;
+        add.u32 %r19, %r19, 1;
+        bra P0_OVF_LLOOP;
+P0_OVF_RNEXT:
+        add.u32 %r24, %r24, 1;
+        bra P0_OVF_RLOOP;
 P0_HDR_NEXT:
         add.u32 %r21, %r21, 256;
         bra P0_HDR_LOOP;
@@ -1120,14 +1148,14 @@ S_P0_PEEL:
     and.b32 %r14, %r9, 6;
     setp.eq.u32 %p1, %r14, 0;
     @%p1 bra S_P0_WS;
-    setp.ge.u32 %p1, %r10, 20;
+    setp.ge.u32 %p1, %r10, 36;
     @%p1 bra S_P0_WS;
         and.b32 %r15, %r10, 3;
         setp.eq.u32 %p2, %r15, 1;
         setp.eq.u32 %p3, %r15, 2;
         or.pred %p2, %p2, %p3;
         selp.u32 %r16, 1, 0, %p2;
-        add.u32 %r15, %r10, 4200;
+        add.u32 %r15, %r10, 4184;
         mul.wide.u32 %rd8, %r15, 4;
         add.u64 %rd8, %rd5, %rd8;
         st.global.u32 [%rd8], %r16;
@@ -1165,6 +1193,10 @@ S_P0_NANITE:
     shr.u32 %r15, %r8, 8;
     and.b32 %r15, %r15, 15;
     min.u32 %r15, %r15, 6;
+    shr.u32 %r22, %r8, 12;
+    and.b32 %r22, %r22, 15;
+    min.u32 %r22, %r22, 4;
+    max.u32 %r23, %r15, 1;
     shl.b32 %r16, %r14, 2;
     mov.u32 %r21, %r10;
 S_P0_HDR_LOOP:
@@ -1182,7 +1214,7 @@ S_P0_HDR_LOOP:
         mov.u32 %r19, 1;
 S_P0_LAY_LOOP:
         setp.ge.u32 %p2, %r19, %r15;
-        @%p2 bra S_P0_HDR_NEXT;
+        @%p2 bra S_P0_OVF_INIT;
         sub.u32 %r20, %r19, 1;
         shl.b32 %r20, %r20, 9;
         add.u32 %r20, %r20, 6144;
@@ -1192,6 +1224,30 @@ S_P0_LAY_LOOP:
         st.global.u32 [%rd8], %r18;
         add.u32 %r19, %r19, 1;
         bra S_P0_LAY_LOOP;
+S_P0_OVF_INIT:
+        setp.eq.u32 %p2, %r22, 0;
+        @%p2 bra S_P0_HDR_NEXT;
+        mov.u32 %r24, 0;
+S_P0_OVF_RLOOP:
+        setp.ge.u32 %p2, %r24, %r22;
+        @%p2 bra S_P0_HDR_NEXT;
+        mul.lo.u32 %r25, %r24, 3072;
+        add.u32 %r25, %r25, 8704;
+        add.u32 %r25, %r25, %r21;
+        mov.u32 %r19, 0;
+S_P0_OVF_LLOOP:
+        setp.ge.u32 %p2, %r19, %r23;
+        @%p2 bra S_P0_OVF_RNEXT;
+        shl.b32 %r20, %r19, 9;
+        add.u32 %r20, %r20, %r25;
+        mul.wide.u32 %rd8, %r20, 4;
+        add.u64 %rd8, %rd5, %rd8;
+        st.global.u32 [%rd8], %r18;
+        add.u32 %r19, %r19, 1;
+        bra S_P0_OVF_LLOOP;
+S_P0_OVF_RNEXT:
+        add.u32 %r24, %r24, 1;
+        bra S_P0_OVF_RLOOP;
 S_P0_HDR_NEXT:
         add.u32 %r21, %r21, 256;
         bra S_P0_HDR_LOOP;
@@ -3524,6 +3580,7 @@ SET_BEST_D:
     selp.u32 %r88, %r31, %r88, %p17;
     add.u32 %r88, %r88, 4;
     @%p18 mov.u32 %r88, 0xFFFFFFFF;
+    mov.u32 %r91, %r88;           // initial ref_d key + 4 ULP (opaque wall bound for exact has_more!)
 
     // Initial Tile Hi-Z Bounds (prebin tile_hiz[] OR 1-cycle Hopper redux.sync.min/max.u32!)
     @!%p13 bra COMPUTE_HIZ_REDUX;
@@ -3578,6 +3635,8 @@ HIZ_READY:
     mov.u64 %rd24, 0xFFFFFFFFFFFFFFFF; // top5
     mov.u32 %r30,  0x00FFFFFF;         // packed m_pack0 = m0 | (m1<<8) | (m2<<16)
     mov.u32 %r90,  0x00FFFFFF;         // packed m_pack1 = m3 | (m4<<8) | (m5<<16)
+    setp.eq.u32 %p25, %r1, 0;          // exact has_more = false (zero false-positive overflow!)
+    setp.eq.u32 %p26, %r1, 0;          // tail_filled = false (all sp_k slots not yet occupied)
 
     mul.lo.u32 %r38, %r19, %r4;        // bin_base = tile_id * max_tris
     add.u32 %r27, %r22, 127; shr.u32 %r27, %r27, 7; // n_batches = (total + 127) >> 7
@@ -3806,7 +3865,12 @@ TRI_LOOP:
     // Pre-edge Top-K depth key early-reject (skips occluded foliage leaves BEFORE s_e0/s_e1/s_e2!)
     mov.u32 %r79, s_tkey; add.u32 %r79, %r79, %r78; ld.shared.u32 %r81, [%r79];
     setp.gt.u32 %p1, %r81, %r88;
-    @%p1 bra TRI_LOOP;
+    @!%p1 bra SP_PRE_OK;
+        setp.le.u32 %p2, %r81, %r91;   // strictly in front of pre-existing opaque depth (not wall-occluded!)
+        and.pred %p2, %p2, %p26;       // AND all sp_k slots are already occupied -> genuine >sp_k overflow!
+        or.pred %p25, %p25, %p2;
+        bra TRI_LOOP;
+SP_PRE_OK:
 
     mov.u32 %r79, s_tid_tl; add.u32 %r79, %r79, %r78; ld.shared.u32 %r82, [%r79]; // tt
     shl.b32 %r83, %r77, 4;        // k * 16
@@ -3851,21 +3915,31 @@ TRI_LOOP:
     and.pred %p1, %p1, %p2;
     @!%p1 bra TRI_LOOP;
 
-    // Intra-tile Early-Z reject against tightest Top-K winning depth best_d!
+    // Intra-tile Early-Z reject against tightest Top-K winning depth best_d (+ exact has_more tracking)!
     @!%p16 bra DTEST_GT;
         setp.gt.f32 %p1, %f45, %f5;
         setp.ge.f32 %p2, %f45, %f3; and.pred %p2, %p2, %p19;
-        or.pred %p1, %p1, %p2;
-        @%p1 bra TRI_LOOP;
-        bra BUILD_CAND;
+        or.pred %p3, %p1, %p2;
+        @!%p3 bra BUILD_CAND;
+            setp.le.f32 %p3, %f45, %f3;
+            not.pred %p2, %p2;
+            and.pred %p3, %p3, %p2;
+            and.pred %p3, %p3, %p1;
+            or.pred %p25, %p25, %p3;
+            bra TRI_LOOP;
 
 DTEST_GT:
     @!%p17 bra DTEST_EQ;
         setp.lt.f32 %p1, %f45, %f5;
         setp.le.f32 %p2, %f45, %f3; and.pred %p2, %p2, %p19;
-        or.pred %p1, %p1, %p2;
-        @%p1 bra TRI_LOOP;
-        bra BUILD_CAND;
+        or.pred %p3, %p1, %p2;
+        @!%p3 bra BUILD_CAND;
+            setp.ge.f32 %p3, %f45, %f3;
+            not.pred %p2, %p2;
+            and.pred %p3, %p3, %p2;
+            and.pred %p3, %p3, %p1;
+            or.pred %p25, %p25, %p3;
+            bra TRI_LOOP;
 
 DTEST_EQ:
     setp.ne.f32 %p1, %f45, %f3;
@@ -3945,12 +4019,14 @@ SP_INS5:
     setp.lt.u64 %p1, %rd17, %rd24;
     and.pred %p1, %p1, %p2;
     @!%p1 bra SP_TIGHTEN;
-        mov.u64 %rd24, %rd17;
+        mov.u64 %rd18, %rd24; mov.u64 %rd24, %rd17; mov.u64 %rd17, %rd18;
         and.b32 %r85, %r90, 0xFF00FFFF;
         shl.b32 %r87, %r86, 16;
         or.b32  %r90, %r85, %r87;
         mov.pred %p4, %p1;
 SP_TIGHTEN:
+    setp.ne.u64 %p2, %rd17, 0xFFFFFFFFFFFFFFFF;
+    or.pred %p25, %p25, %p2;
     @!%p4 bra TRI_LOOP;
         mov.u64 %rd18, %rd24;
         setp.eq.u32 %p2, %r17, 5; selp.b64 %rd18, %rd23, %rd18, %p2;
@@ -3960,6 +4036,7 @@ SP_TIGHTEN:
         setp.eq.u32 %p2, %r17, 1; selp.b64 %rd18, %rd10, %rd18, %p2;
         setp.eq.u64 %p3, %rd18, 0xFFFFFFFFFFFFFFFF;
         @%p3 bra TRI_LOOP;
+        setp.ne.u32 %p26, %r1, 0;          // tail_filled = true (all sp_k slots now occupied)
         mov.b64 {%r84, %r85}, %rd18;       // %r85 = raw_d (already in key space!)
         setp.le.u32 %p3, %r85, 0x3F800000;
         @!%p3 bra TRI_LOOP;
@@ -3985,9 +4062,51 @@ NEXT_BATCH_NOBAR:
     bra BATCH_LOOP;
 
     // ------------------------------------------------------------------------
-    // OUTPUT PHASE: Self-clear tile_counts + sparse vis_px writes + Nanite classify
+    // OUTPUT PHASE: Sparse-tile overflow emit + Self-clear tile_counts + vis_px + Nanite classify
     // ------------------------------------------------------------------------
 OUTPUT_PHASE:
+    and.b32 %r31, %r7, 0x00040000; // sp_ovf_emit
+    setp.ne.u32 %p1, %r31, 0;
+    @!%p1 bra OUT_CLR_TC;
+        // Exact CTA check: did ANY in-bounds pixel actually overflow (> sp_k candidates)?
+        setp.eq.u32 %p2, %r9, 0;
+        @%p2 st.shared.u32 [s_tile_zmax], 0;
+        bar.sync 0;
+        and.pred %p2, %p25, %p20;
+        vote.sync.any.pred %p3, %p2, 0xffffffff;
+        setp.eq.u32 %p2, %r11, 0;
+        and.pred %p2, %p2, %p3;
+        @%p2 atom.shared.or.b32 %r31, [s_tile_zmax], 1;
+        bar.sync 0;
+        ld.shared.u32 %r31, [s_tile_zmax];
+        setp.eq.u32 %p1, %r31, 0;
+        @%p1 bra OUT_CLR_TC;
+            // Overflow tile (<1-3% of tiles): keep tile_counts intact, emit tile_id to cleanup(4216) & round1(4200)!
+            setp.ne.u32 %p2, %r9, 0;
+            @%p2 bra WRITE_VIS;
+                // clean_base = (nanite_cls ? (1 + (per_layer ? sp_k : 1)*128) : 2) * num_tiles
+                selp.u32 %r31, %r17, 1, %p15;
+                shl.b32  %r31, %r31, 7;
+                add.u32  %r31, %r31, 1;
+                selp.u32 %r31, %r31, 2, %p14;
+                mul.lo.u32 %r31, %r31, %r14;      // clean_base
+                ld.param.u64 %rd16, [p_active_tiles];
+                // disp_cmds[4216] -> active_tiles[clean_base + cslot] = tile_id
+                add.u64 %rd14, %rd8, 16864;       // 4216 * 4
+                atom.global.add.u32 %r32, [%rd14], 1;
+                add.u32 %r32, %r31, %r32;
+                mul.wide.u32 %rd14, %r32, 4; add.u64 %rd14, %rd16, %rd14;
+                st.global.u32 [%rd14], %r19;
+                // disp_cmds[4200] -> active_tiles[clean_base + num_tiles + oslot] = tile_id
+                add.u64 %rd14, %rd8, 16800;       // 4200 * 4
+                atom.global.add.u32 %r32, [%rd14], 1;
+                add.u32 %r31, %r31, %r14;         // out_base = clean_base + num_tiles
+                add.u32 %r32, %r31, %r32;
+                mul.wide.u32 %rd14, %r32, 4; add.u64 %rd14, %rd16, %rd14;
+                st.global.u32 [%rd14], %r19;
+                bra WRITE_VIS;
+
+OUT_CLR_TC:
     setp.ne.u32 %p1, %r9, 0;
     @%p1 bra WRITE_VIS;
         st.global.u32 [%rd13], 0;     // tile_counts[tile_id] = 0
@@ -4513,7 +4632,7 @@ bool sm_hopper_try_fine_sp(SmCommandBuffer* scb,
     static const bool kNoFineSp = (getenv("SMRAST_HOPPER_NO_FINE_SP") != nullptr);
     if (kNoFineSp || !H.ready || !H.fn_dpx_fine_sp || !H.use_dpx_fine) return false;
     if ((flags & 65536u) != 0u) return false;       // not small_tri_direct
-    if ((flags2 & (1u | 2u | 2048u | 4096u)) != 0u) return false; // not late_z, blend_order, fused_dep
+    if ((flags2 & (1u | 2u | 2048u | 4096u | 0x00080000u)) != 0u) return false; // not late_z, blend_order, fused_dep, sp_cont_round
     if ((flags & 8u) == 0u) return false;           // requires dtest
     uint32_t dop  = (flags >> 4u) & 7u;
     if (dop != 1u && dop != 2u && dop != 3u && dop != 4u && dop != 6u) return false;

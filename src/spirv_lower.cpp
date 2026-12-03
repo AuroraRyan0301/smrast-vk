@@ -1138,7 +1138,7 @@ static bool compile_glsl_to_spv(const std::string& glsl, const char* tag,
 
     // 2. Warm disk cache (<0.1 ms, written atomically via rename so 16 threads never race!)
     char spv_path[256];
-    snprintf(spv_path, sizeof(spv_path), "/tmp/smrast_v13h_cache_%s_%016llx.spv", tag, (unsigned long long)h);
+    snprintf(spv_path, sizeof(spv_path), "/tmp/smrast_v13i_cache_%s_%016llx.spv", tag, (unsigned long long)h);
     {
         std::ifstream cached(spv_path, std::ios::binary | std::ios::ate);
         if (cached.good()) {
@@ -4679,6 +4679,32 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                                   "texelFetch($1, ivec2(sm_gl_FragCoord.xy), 0)");
     }
 
+    const SmShaderSemantics fs_sem = sm_analyze_fragment_spirv(in_spv);
+    const bool fs_has_side_effects = fs_sem.has_side_effects();
+    bool early_any_blend = false;
+    std::vector<int> bacc_rts;
+    if (!is_fused_vsfs && !hints.logic_op_en) {
+        bool seen_rt[SM_MAX_MRT] = {};
+        for (const auto& io : outputs) {
+            if (io.array_size != 0 || io.index != 0 || io.location >= SM_MAX_MRT) continue;
+            int rti = (int)io.location;
+            if (seen_rt[rti]) continue;
+            int kfc = hints.rt_fmt[rti];
+            uint32_t kwm = hints.write_mask[rti] & 0xFu;
+            bool ben = hints.blend_en[rti];
+            if (ben) early_any_blend = true;
+            bool is_int_io = (io.basetype == SPVC_BASETYPE_UINT32 || io.basetype == SPVC_BASETYPE_INT32 ||
+                              kfc == 11 || (kfc >= 24 && kfc <= 30));
+            if (ben && !is_int_io && !(kfc >= 0 && kwm == 0u)) {
+                seen_rt[rti] = true;
+                bacc_rts.push_back(rti);
+            }
+        }
+    }
+    const bool enable_fused_blend_m4 = (!is_fused_vsfs && hints.enable_fused_blend && early_any_blend &&
+                                        !bacc_rts.empty() && !uses_frag_depth && !fs_has_side_effects && !hints.logic_op_en);
+    if (out_bindless) out_bindless->fused_blend_ok = enable_fused_blend_m4;
+
     std::ostringstream ss;
     ss << "#version 460\n";
     ss << "#extension GL_ARB_gpu_shader_int64 : require\n";
@@ -4689,7 +4715,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     if (uses_subpass_input) ss << "#extension GL_EXT_samplerless_texture_functions : require\n";
     if (use_bindless_set) ss << "#extension GL_EXT_nonuniform_qualifier : require\n";
     const bool need_qvb_bda = is_fused_vsfs && (fmeta.vb_count > 0u);
-    if (use_bindless_bda || need_qvb_bda) ss << "#extension GL_EXT_buffer_reference : require\n";
+    if (use_bindless_bda || need_qvb_bda || enable_fused_blend_m4) ss << "#extension GL_EXT_buffer_reference : require\n";
     std::string combined_exts = user_exts;
     if (is_fused_vsfs && !vs_user_exts.empty()) {
         std::istringstream iss_e(vs_user_exts);
@@ -4714,6 +4740,10 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     }
     if (need_qvb_bda) {
         ss << "layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SmQuadVbU32 { uint w[]; };\n";
+    }
+    if (enable_fused_blend_m4) {
+        ss << "layout(buffer_reference, std430, buffer_reference_align = 4) buffer SmFbU32RW { uint w[]; };\n";
+        ss << "layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SmFbU32RO { uint w[]; };\n";
     }
     if (use_bindless_set) {
         uint32_t bl_set = sm_set_idx + 1u;
@@ -4804,6 +4834,15 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     ss << "shared uint sm_q_ntri;\n";
     ss << "shared uint sm_q_full;\n";
     ss << "shared uint sm_q_ftri;\n";
+    if (enable_fused_blend_m4) {
+        ss << "shared uint sm_fb_tids[2048];\n";
+        ss << "shared vec4 sm_fb_e0[64];\n";
+        ss << "shared vec4 sm_fb_e1[64];\n";
+        ss << "shared vec4 sm_fb_e2[64];\n";
+        ss << "shared vec4 sm_fb_zinv[64];\n";
+        ss << "shared vec4 sm_fb_bb[64];\n";
+        ss << "shared uint sm_fb_tl[64];\n";
+    }
     if (is_fused_vsfs) {
         ss << "shared vec4 sm_qv_smem[" << (6u * fused_stride) << "u];\n";
     } else {
@@ -5012,8 +5051,6 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
            << "}\n\n";
     }
 
-    const SmShaderSemantics fs_sem = sm_analyze_fragment_spirv(in_spv);
-    const bool fs_has_side_effects = fs_sem.has_side_effects();
     const bool fs_needs_quad_helpers =
         (body.find("sm_dFdx(") != std::string::npos) ||
         (body.find("sm_dFdy(") != std::string::npos) ||
@@ -5138,24 +5175,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     }
 
     const bool sp_peel_capable = (has_discard || need_any_blend);
-    std::vector<int> bacc_rts;
-    if (!is_fused_vsfs && sp_peel_capable && need_any_blend && !hints.logic_op_en) {
-        bool seen_rt[SM_MAX_MRT] = {};
-        for (const auto& io : outputs) {
-            if (io.array_size != 0 || io.index != 0 || io.location >= SM_MAX_MRT) continue;
-            int rti = (int)io.location;
-            if (seen_rt[rti]) continue;
-            int kfc = hints.rt_fmt[rti];
-            uint32_t kwm = hints.write_mask[rti] & 0xFu;
-            bool ben = hints.blend_en[rti] && !hints.logic_op_en;
-            bool is_int_io = (io.basetype == SPVC_BASETYPE_UINT32 || io.basetype == SPVC_BASETYPE_INT32 ||
-                              kfc == 11 || (kfc >= 24 && kfc <= 30));
-            if (ben && !is_int_io && !(kfc >= 0 && kwm == 0u)) {
-                seen_rt[rti] = true;
-                bacc_rts.push_back(rti);
-            }
-        }
-    }
+    if (!sp_peel_capable || !need_any_blend) bacc_rts.clear();
 
     auto emit_rt_pack_write = [&](int rt_i, int kfc, uint32_t kwm, const std::string& buf, const std::string& ind) {
         auto apply_u32_lop = [&](const std::string& sw_expr, bool bgra_order) {
@@ -5241,7 +5261,9 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
 
     auto emit_rt_bacc_clamp = [&](int kfc, const std::string& ind) {
         if (kfc >= 0) {
-            if (kfc <= 3 || kfc == 9 || kfc == 13 || kfc == 15 || kfc == 17 || kfc == 18 || kfc == 20 || kfc == 31 || kfc == 32)
+            if (kfc == 0 || kfc == 1)
+                ss << ind << "out_c = round(clamp(out_c, 0.0, 1.0) * 255.0) * (1.0 / 255.0);\n";
+            else if (kfc <= 3 || kfc == 9 || kfc == 13 || kfc == 15 || kfc == 17 || kfc == 18 || kfc == 20 || kfc == 31 || kfc == 32)
                 ss << ind << "out_c = clamp(out_c, 0.0, 1.0);\n";
             else if (kfc == 12 || kfc == 14 || kfc == 16 || kfc == 21 || kfc == 22 || kfc == 23)
                 ss << ind << "out_c = clamp(out_c, -1.0, 1.0);\n";
@@ -6110,6 +6132,147 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "}\n";
         return compile_glsl_to_spv(ss.str(), "vsfs_q", out_comp_spv, err, !g_sm_diag_en);
     }
+
+    // =========================================================================
+    // SM_FS_MODE == 4u: Tile-SRAM Fused Raster + Inline FS for Homogeneous Alpha-Blend!
+    //   Zero Fine pass, Zero Fine->FS barrier, Zero vis_px traffic, UNLIMITED exact layers (up to 2048/tile),
+    //   strict ascending tid order via parallel SMEM Bitonic sort, exact 2x2 quad Helper Lanes for dFdx/dFdy!
+    // =========================================================================
+    if (enable_fused_blend_m4) {
+        ss << "    if (SM_FS_MODE == 4u) {\n";
+        ss << "        uint sm_tile_id = sm_active_tiles[sm_fs.peel_in_base + gl_WorkGroupID.x];\n";
+        ss << "        uvec2 p = uvec2((sm_tile_id % sm_fs.tiles_x) * 16u + lx, (sm_tile_id / sm_fs.tiles_x) * 16u + ly);\n";
+        ss << "        bool in_bounds = (p.x < sm_fs.width && p.y < sm_fs.height);\n";
+        ss << "        uint pidx = in_bounds ? (p.y * sm_fs.width + p.x) : 0u;\n";
+        ss << "        float qfx = float(p.x) + 0.5, qfy = float(p.y) + 0.5;\n";
+        ss << "        SmFbU32RW _fb_tc = SmFbU32RW(packUint2x32(uvec2(sm_fs.qv_vb0_lo, sm_fs.qv_vb0_hi)));\n";
+        ss << "        SmFbU32RO _fb_tb = SmFbU32RO(packUint2x32(uvec2(sm_fs.qv_vb1_lo, sm_fs.qv_vb1_hi)));\n";
+        ss << "        uint fb_max_tpt = sm_fs.qv_vb0_stride;\n";
+        ss << "        if (tid == 0u) {\n";
+        ss << "            sm_q_ntri = min(_fb_tc.w[sm_tile_id], min(fb_max_tpt, 2048u));\n";
+        ss << "            _fb_tc.w[sm_tile_id] = 0u;\n";
+        ss << "            _fb_tc.w[sm_fs.qv_vb1_stride + 8u + sm_tile_id] = 0u;\n";
+        ss << "        }\n";
+        ss << "        barrier();\n";
+        ss << "        uint sm_fb_total = sm_q_ntri;\n";
+        ss << "        if (sm_fb_total == 0u) return;\n";
+        ss << "        uint bin_base = sm_tile_id * fb_max_tpt;\n";
+        ss << "        uint n_pow2 = 1u;\n";
+        ss << "        while (n_pow2 < sm_fb_total) n_pow2 <<= 1u;\n";
+        ss << "        for (uint idx = tid; idx < n_pow2; idx += 256u) {\n";
+        ss << "            sm_fb_tids[idx] = (idx < sm_fb_total) ? _fb_tb.w[bin_base + idx] : 0xFFFFFFFFu;\n";
+        ss << "        }\n";
+        ss << "        barrier();\n";
+        ss << "        if (sm_fb_total > 1u) {\n";
+        ss << "            uint half_n = n_pow2 >> 1u;\n";
+        ss << "            for (uint sk = 2u; sk <= n_pow2; sk <<= 1u) {\n";
+        ss << "                for (uint sj = sk >> 1u; sj > 0u; sj >>= 1u) {\n";
+        ss << "                    for (uint sp = tid; sp < half_n; sp += 256u) {\n";
+        ss << "                        uint lo = sp & (sj - 1u);\n";
+        ss << "                        uint si = ((sp - lo) << 1u) | lo;\n";
+        ss << "                        uint sx = si | sj;\n";
+        ss << "                        uint va = sm_fb_tids[si];\n";
+        ss << "                        uint vb = sm_fb_tids[sx];\n";
+        ss << "                        bool asc = ((si & sk) == 0u);\n";
+        ss << "                        if (asc ? (va > vb) : (va < vb)) { sm_fb_tids[si] = vb; sm_fb_tids[sx] = va; }\n";
+        ss << "                    }\n";
+        ss << "                    barrier();\n";
+        ss << "                }\n";
+        ss << "            }\n";
+        ss << "        }\n";
+        ss << "        uint fb_flags = sm_fs.qv_vcount;\n";
+        ss << "        bool fb_dtest = (fb_flags & 8u) != 0u;\n";
+        ss << "        uint fb_dop   = (fb_flags >> 4u) & 7u;\n";
+        ss << "        bool fb_db_en = (fb_flags & 262144u) != 0u;\n";
+        ss << "        float fb_ref_d = in_bounds ? uintBitsToFloat(sm_depth_px[pidx]) : 1.0;\n";
+        ss << "        bool fb_px_en = in_bounds && ((!fb_db_en) || (fb_ref_d >= sm_fs.depth_bounds.x && fb_ref_d <= sm_fs.depth_bounds.y));\n";
+        ss << "        bool sm_sp_blend = true;\n";
+        ss << "        bool sm_nanite_blay = false;\n";
+        ss << "        bool sm_passed_occ = false;\n";
+        ss << "        bool sm_px_kept = false;\n";
+        ss << "        uint64_t orig_vis = 0xFFFFFFFFFFFFFFFFul;\n";
+        for (int rti : bacc_rts) {
+            ss << "        vec4 sm_bacc_" << rti << " = vec4(0.0);\n";
+            ss << "        bool sm_bacc_v_" << rti << " = false;\n";
+        }
+        ss << "        for (uint fb_base = 0u; fb_base < sm_fb_total; fb_base += 64u) {\n";
+        ss << "            uint fb_cnt = min(64u, sm_fb_total - fb_base);\n";
+        ss << "            if (tid < fb_cnt) {\n";
+        ss << "                SmTriSetup bt = sm_tris[sm_fb_tids[fb_base + tid]];\n";
+        ss << "                vec2 bs0 = bt.v0.xy, bs1 = bt.v1.xy, bs2 = bt.v2.xy;\n";
+        ss << "                sm_fb_e0[tid]   = sm_make_edge(bs1, bs2);\n";
+        ss << "                sm_fb_e1[tid]   = sm_make_edge(bs2, bs0);\n";
+        ss << "                sm_fb_e2[tid]   = sm_make_edge(bs0, bs1);\n";
+        ss << "                sm_fb_zinv[tid] = vec4(bt.v0.z, bt.v1.z - bt.v0.z, bt.v2.z - bt.v0.z, bt.area.x);\n";
+        ss << "                sm_fb_bb[tid]   = vec4(bt.area.y, bt.area.z, bt.area.w + 1.0, float(bt.idx.w & 0xFFFFu) + 1.0);\n";
+        ss << "                sm_fb_tl[tid]   = (sm_is_top_left(bs2 - bs1) ? 1u : 0u) | (sm_is_top_left(bs0 - bs2) ? 2u : 0u) | (sm_is_top_left(bs1 - bs0) ? 4u : 0u);\n";
+        ss << "            }\n";
+        ss << "            barrier();\n";
+        ss << "            for (uint bk = 0u; bk < fb_cnt; ++bk) {\n";
+        ss << "                bool lane_active = false;\n";
+        ss << "                if (fb_px_en) {\n";
+        ss << "                    vec4 bb = sm_fb_bb[bk];\n";
+        ss << "                    if (qfx >= bb.x && qfx <= bb.z && qfy >= bb.y && qfy <= bb.w) {\n";
+        ss << "                        uint tlm = sm_fb_tl[bk];\n";
+        ss << "                        vec4 ep0 = sm_fb_e0[bk];\n";
+        ss << "                        float e0 = ep0.z * (qfy - ep0.y) - ep0.w * (qfx - ep0.x);\n";
+        ss << "                        if (((tlm & 1u) != 0u) ? (e0 >= 0.0) : (e0 > 0.0)) {\n";
+        ss << "                            vec4 ep1 = sm_fb_e1[bk];\n";
+        ss << "                            float e1 = ep1.z * (qfy - ep1.y) - ep1.w * (qfx - ep1.x);\n";
+        ss << "                            if (((tlm & 2u) != 0u) ? (e1 >= 0.0) : (e1 > 0.0)) {\n";
+        ss << "                                vec4 ep2 = sm_fb_e2[bk];\n";
+        ss << "                                float e2 = ep2.z * (qfy - ep2.y) - ep2.w * (qfx - ep2.x);\n";
+        ss << "                                if (((tlm & 4u) != 0u) ? (e2 >= 0.0) : (e2 > 0.0)) {\n";
+        ss << "                                    if (fb_dtest) {\n";
+        ss << "                                        vec4 zi = sm_fb_zinv[bk];\n";
+        ss << "                                        float l0 = e0 * zi.w, l1 = e1 * zi.w, l2 = 1.0 - l0 - l1;\n";
+        ss << "                                        float fd = clamp(zi.x + zi.y * l1 + zi.z * l2, 0.0, 1.0);\n";
+        ss << "                                        lane_active = sm_depth_cmp(fd, fb_ref_d, fb_dop);\n";
+        ss << "                                    } else {\n";
+        ss << "                                        lane_active = true;\n";
+        ss << "                                    }\n";
+        ss << "                                }\n";
+        ss << "                            }\n";
+        ss << "                        }\n";
+        ss << "                    }\n";
+        ss << "                }\n";
+        ss << "                if (!subgroupAny(lane_active)) continue;\n";
+        ss << "                uint cur_tid = sm_fb_tids[fb_base + bk];\n";
+        ss << "                sm_gl_HelperInvocation = !lane_active;\n";
+        ss << "                sm_gl_SampleMask[0] = 1;\n";
+        ss << "                sm_px_kept = false;\n";
+        emit_shade_body("cur_tid", false, false);
+        ss << "                if (sm_px_kept && sm_fs.depth_write != 0u) {\n";
+        ss << "                    fb_ref_d = sm_gl_FragDepth;\n";
+        ss << "                    if (fb_db_en) fb_px_en = in_bounds && (fb_ref_d >= sm_fs.depth_bounds.x && fb_ref_d <= sm_fs.depth_bounds.y);\n";
+        ss << "                }\n";
+        ss << "            }\n";
+        ss << "            if (fb_base + 64u < sm_fb_total) barrier();\n";
+        ss << "        }\n";
+        for (int rti : bacc_rts) {
+            std::string buf = "sm_col" + std::to_string(rti);
+            auto u4 = [&](const char* f) -> std::string {
+                return std::string("sm_fs.") + f + "[" + std::to_string(rti >> 2) + "u]." + "xyzw"[rti & 3];
+            };
+            int kfc = hints.rt_fmt[rti];
+            uint32_t kwm = hints.write_mask[rti] & 0xFu;
+            ss << "        if (sm_bacc_v_" << rti << ") {\n";
+            ss << "            uint rpidx = p.y * " << u4("rt_stride") << " + p.x;\n";
+            ss << "            vec4 out_c = sm_bacc_" << rti << ";\n";
+            if (kfc < 0) {
+                ss << "            uint fc = " << u4("rt_fmt") << ";\n";
+                ss << "            uint wm = " << u4("rt_write_mask") << " & 0xFu;\n";
+            }
+            emit_rt_pack_write(rti, kfc, kwm, buf, "            ");
+            ss << "        }\n";
+        }
+        ss << "        if ((sm_fs.extra_cfg & 1024u) != 0u) {\n";
+        ss << "            uint occ_c = subgroupBallotBitCount(subgroupBallot(sm_passed_occ));\n";
+        ss << "            if (subgroupElect() && occ_c > 0u) atomicAdd(sm_occ_counts[sm_fs.occ_query_idx], occ_c);\n";
+        ss << "        }\n";
+        ss << "        return;\n";
+        ss << "    }\n";
+    }
     ss << "    const bool sm_ws_en = (SM_FS_MODE == 1u);\n";
     ss << "    bool sm_is_ws = sm_ws_en && (sm_fs.ws_cursor_idx != 0u) && (sm_fs.direct_2d <= 1u);\n";
     ss << "    uint sm_ws_cur = sm_fs.ws_cursor_idx & 0xFFFFu;\n";
@@ -6196,7 +6359,8 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "        bool sm_mat_filt = (sm_fs.mat_filter_id & 0x80000000u) != 0u;\n";
         ss << "        if (!sm_nanite_lay && !sm_nanite_blay && sm_vis_valid && !sm_mat_filt) {\n";
         ss << "            if (sm_pl == 0u) sm_sp_hit0 = true;\n";
-        ss << "            if ((sm_pl == 0u || sm_sp_blend) && (sm_fs.extra_cfg & 2048u) == 0u)\n";
+        ss << "            if ((sm_pl == 0u || sm_sp_blend) && (sm_fs.extra_cfg & 2048u) == 0u &&\n";
+        ss << "                !((sm_fs.extra_cfg & 8388608u) != 0u && sm_sp_blend && sm_pl + 1u == sm_sp_k))\n";
         ss << "                sm_vis_px[sm_pl * sm_layer_stride + pidx] = 0xFFFFFFFFFFFFFFFFul;\n";
         ss << "        }\n";
         ss << "        active_px = sm_vis_valid;\n";
@@ -6255,7 +6419,12 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             ss << "    }\n";
         }
         ss << "    if (!sm_sp_blend && sm_sp_hit0 && sm_sp_k > 1u && (sm_fs.extra_cfg & 2048u) == 0u) {\n";
-        ss << "        for (uint sm_cl = 1u; sm_cl < sm_sp_k; ++sm_cl) sm_vis_px[sm_cl * sm_layer_stride + pidx] = 0xFFFFFFFFFFFFFFFFul;\n";
+        ss << "        if ((sm_fs.extra_cfg & 8388608u) != 0u && !sm_px_done) {\n";
+        ss << "            sm_vis_px[pidx] = 0xFFFFFFFFFFFFFFFEul;\n";
+        ss << "            for (uint sm_cl = 1u; sm_cl + 1u < sm_sp_k; ++sm_cl) sm_vis_px[sm_cl * sm_layer_stride + pidx] = 0xFFFFFFFFFFFFFFFFul;\n";
+        ss << "        } else {\n";
+        ss << "            for (uint sm_cl = 1u; sm_cl < sm_sp_k; ++sm_cl) sm_vis_px[sm_cl * sm_layer_stride + pidx] = 0xFFFFFFFFFFFFFFFFul;\n";
+        ss << "        }\n";
         ss << "    }\n";
     }
     ss << "    if ((sm_fs.extra_cfg & 1024u) != 0u) {\n";
