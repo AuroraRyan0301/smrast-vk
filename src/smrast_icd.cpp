@@ -4395,7 +4395,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateComputePipelines(
 static std::atomic<bool> g_sm_process_exiting{false};
 static std::once_flag g_sm_atexit_once;
 
-static constexpr const char* SM_NV_PCACHE_PATH = "/tmp/smrast_v13k_nv_pcache.bin";
+static constexpr const char* SM_NV_PCACHE_PATH = "/tmp/smrast_v13l_nv_pcache.bin";
 
 static void sm_load_internal_pipe_cache(SmDevice* dev) {
     if (!dev || !dev->fn.CreatePipelineCache) return;
@@ -4497,7 +4497,7 @@ static void sm_start_async_compiler(SmDevice* dev) {
                         if (!sp->destroyed.load(std::memory_order_acquire) && !g_sm_process_exiting.load(std::memory_order_acquire) &&
                             sp->fs_comp_pipe != VK_NULL_HANDLE && sp->fs_comp_mod != VK_NULL_HANDLE) {
                             sm_get_fs_mode_pipe(dev, sp, 1u, false);
-                            if (sp->fs_fused_blend_ok && !sp->destroyed.load(std::memory_order_acquire)) {
+                            if ((sp->fs_fused_blend_ok || sp->fs_fused_depth_ok) && !sp->destroyed.load(std::memory_order_acquire)) {
                                 sm_get_fs_mode_pipe(dev, sp, 4u, false);
                             }
                         }
@@ -5077,6 +5077,7 @@ static void sm_ensure_gfx_pipe_compiled(SmDevice* dev, SmPipeline* sp) {
             sp->fs_sem.writes_depth     = sp->fs_writes_depth;
             sp->fs_has_discard_or_depth = sp->fs_has_discard || sp->fs_writes_depth;
             sp->fs_fused_blend_ok       = bl_meta.fused_blend_ok;
+            sp->fs_fused_depth_ok       = bl_meta.fused_depth_ok;
             sp->fs_bindless_ok          = bl_meta.bindless_ok;
             sp->fs_used_set_mask        = bl_meta.used_set_mask;
             sp->fs_bindless_set_mask    = bl_meta.bindless_set_mask;
@@ -14676,16 +14677,16 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
                             topo_code <= 2u && total_tris <= 2u &&
                             !eff_no_fs && pipe->fs_comp_pipe != nullptr && !pipe->is_null_fs_stencil &&
                             (fq_no_depth || fq_ro_dtest));
-    bool blend_peel_elig = (any_blend && !fused_quad_elig && !direct_2d && !use_emit &&
+    bool blend_peel_elig = (any_blend && !fused_quad_elig && !direct_2d &&
                             !poly_non_fill && !use_late_z && !occ_active && !eff_no_fs && pipe->fs_comp_pipe != nullptr &&
-                            !pipe->is_null_fs_stencil && (is_indirect || total_tris > 2u));
+                            !pipe->is_null_fs_stencil && (is_indirect || use_emit || total_tris > 2u));
     static const bool kSinglePassPeelDraw = (getenv("SMRAST_NO_SP_PEEL") == nullptr);
     static const bool kBatchBlendPeel     = (getenv("SMRAST_NO_BATCH_BLEND") == nullptr);
     const uint32_t max_bpeels_cur = sm_blend_peel_layers(eff_dtest && dep_img != nullptr);
     const uint64_t init_vis_cap_px = S_init.vis_cap_px ? S_init.vis_cap_px : ((uint64_t)S_init.cur_w * (uint64_t)S_init.cur_h);
     const bool sp_bpeel_elig = blend_peel_elig && kSinglePassPeelDraw &&
                                ((uint64_t)max_bpeels_cur * (uint64_t)W * (uint64_t)H <= init_vis_cap_px);
-    bool batchable_blend_elig = (kBatchBlendPeel && sp_bpeel_elig && !pipe->logic_op_enable &&
+    bool batchable_blend_elig = (kBatchBlendPeel && sp_bpeel_elig && !use_emit && !pipe->logic_op_enable &&
                                  stencil_batch_ok && !needs_stencil_dfail && !do_xfb && !eff_rast_discard &&
                                  !pipe->fs_writes_depth && !scb->cond_render_active &&
                                  (is_indirect || total_tris < max_batch_tris) && dyn_off_fit && !has_push_desc);
@@ -14789,19 +14790,25 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
         if (vsfs_quad_elig && vsfs_pipe == VK_NULL_HANDLE) q_rej_mask |= 32u;
         if (!vs_quad_elig && q_rej_mask == 0u) q_rej_mask |= 64u;
     }
-    // Exact back-to-front GPU blending peeling for multi-tri alpha-blended draws (disabled when FS has side effects!).
+    // Exact back-to-front GPU blending peeling for multi-tri alpha-blended draws (including GS emitted draws; disabled when FS has side effects!).
     bool blend_peel     = disp.allow_blend_peel &&
-                          (any_blend && !fused_quad && !direct_2d && !use_emit &&
+                          (any_blend && !fused_quad && !direct_2d &&
                            !poly_non_fill && !use_late_z && !occ_active && !eff_no_fs && pipe->fs_comp_pipe != nullptr &&
-                           !pipe->is_null_fs_stencil && (is_indirect || total_tris > 2u));
+                           !pipe->is_null_fs_stencil && (is_indirect || use_emit || total_tris > 2u));
+    // Exact multi-triangle Tile-SRAM Mode 4 for DepthReplacing (gl_FragDepth) shaders with Late-Z depth testing!
+    static const bool kNoFusedDepth = (getenv("SMRAST_NO_FUSED_DEPTH") != nullptr);
+    bool want_fused_depth_m4 = (!kNoFusedDepth && dev->has_bda && use_late_z && !fused_quad && !direct_2d &&
+                                !poly_non_fill && !eff_stest && !eff_no_fs && !blend_peel &&
+                                pipe->fs_comp_pipe != VK_NULL_HANDLE && pipe->fs_fused_depth_ok &&
+                                !pipe->is_null_fs_stencil);
     const bool use_sp_bpeel = blend_peel && disp.allow_sp_bpeel && kSinglePassPeelDraw &&
                               ((uint64_t)max_bpeels_cur * (uint64_t)W * (uint64_t)H <= init_vis_cap_px);
-    const bool stipple_peel = (eff_line_stipple_en && !blend_peel && !fused_quad && !direct_2d && !use_late_z &&
+    const bool stipple_peel = (eff_line_stipple_en && !blend_peel && !want_fused_depth_m4 && !fused_quad && !direct_2d && !use_late_z &&
                                !occ_active && !eff_no_fs && pipe->fs_comp_pipe != nullptr && !pipe->is_null_fs_stencil &&
                                ((uint64_t)3u * (uint64_t)W * (uint64_t)H <= init_vis_cap_px));
     bool batchable_blend = can_batch && batchable_blend_elig;
     bool small_tri_coop = disp.allow_small_tri_coop &&
-                          (!is_indirect && !use_emit && !poly_non_fill && !do_xfb && !fused_quad && !blend_peel && topo_code <= 2u && total_tris <= 24u);
+                          (!is_indirect && !use_emit && !poly_non_fill && !do_xfb && !fused_quad && !blend_peel && !want_fused_depth_m4 && topo_code <= 2u && total_tris <= 24u);
     static const bool kNoFineStencil = (getenv("SMRAST_NO_FINE_STENCIL") != nullptr);
     const bool ref_mode_forced = (rmode == SmRasterPathMode::REFERENCE);
     // Exact order-independence check for 1-pass inline stencil-only rasterization (supports Carmack's Reverse & bitplane marking 100% exactly!)
@@ -15310,7 +15317,8 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
     const bool s_p64_ok = (s_painter_only_pre && dev->hopper.fn_painter64_fine != VK_NULL_HANDLE);
     const uint64_t p64_need_bytes = (uint64_t)(((total_tris + 31u) >> 5) * 32u +
                                                ((((total_tris + 31u) >> 5) + 31u) & ~31u) + 8192u) * 8ULL;
-    const bool use_painter64 = (!kNoPainter64 && !ref_mode_forced && !can_batch &&
+    if (want_fused_depth_m4 && (S.tile_count_bda == 0ULL || S.tile_bins_bda == 0ULL)) want_fused_depth_m4 = false;
+    const bool use_painter64 = (!kNoPainter64 && !ref_mode_forced && !can_batch && !want_fused_depth_m4 &&
                                 !(is_light_mark || is_light_shade_cand) &&
                                 dev->hopper.ready && dev->hopper.fn_painter64_bin != VK_NULL_HANDLE &&
                                 W > 0u && H > 0u && W <= 64u && H <= 64u && tx > 0u && ty > 0u && tx <= 4u && ty <= 4u &&
@@ -15447,7 +15455,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
     uint32_t s_bp_ovf_slot = slot;
     uint32_t s_slot_extra_cfg = 0u;
     const bool s_sp_bpeel_ovf = (!can_batch && !is_light_mark && blend_peel && use_sp_bpeel && !single_compact_stn &&
-                                 (is_indirect || total_tris > max_bpeels_cur) &&
+                                 (is_indirect || use_emit || total_tris > max_bpeels_cur) &&
                                  sm_sp_ovf_fits(S, tx * ty, false, false, max_bpeels_cur));
     const uint32_t s_bp_clean_base = s_sp_bpeel_ovf ? sm_sp_ovf_clean_base(tx * ty, false, false, max_bpeels_cur) : 0u;
     if (!can_batch && !is_light_mark) {
@@ -15476,7 +15484,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
             write_fs_ubo_to_slot(slot, 0u, 0u, 0u, false, 0u, (3u << 12u));
         } else {
             uint32_t p_in_val = (vsfs_quad_fused || fused_quad_inline) ? q_tile_org : (single_compact_stn ? (tx * ty) : 0u);
-            write_fs_ubo_to_slot(slot, p_in_val, 0u, 0u, false, small_pers_fs ? (SM_DC_WS_FS_0 | (8u << 16u)) : 0u);
+            s_slot_extra_cfg = write_fs_ubo_to_slot(slot, p_in_val, 0u, 0u, false, small_pers_fs ? (SM_DC_WS_FS_0 | (8u << 16u)) : 0u);
         }
     }
 
@@ -15747,7 +15755,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
         rflags2 |= 16u | (((pipe->vs_cull_count - 1u) & 7u) << 8u);
     if (eff_db_en)                         rflags2 |= 2048u;
     if (use_late_z)                        rflags2 |= 4096u;
-    if (blend_peel)                        rflags2 |= 4u; // v1.4: disable CuRast bypass so Single-Pass Top-K captures ALL layers!
+    if (blend_peel || want_fused_depth_m4) rflags2 |= 4u; // v1.4/v2.0: disable CuRast bypass so Mode 4 / Top-K captures ALL triangles!
     if (poly_non_fill) {
         rflags2 |= (pipe->polygon_mode == VK_POLYGON_MODE_LINE) ? 8192u : 16384u;
     }
@@ -16913,7 +16921,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
     bool painter64_bin_ok = false;
     static const bool kEnableHopperUber = (getenv("SMRAST_HOPPER_UBER") != nullptr && strcmp(getenv("SMRAST_HOPPER_UBER"), "1") == 0);
     if (kEnableHopperUber && !use_painter64 && !fused_quad_inline && !fused_quad && !small_tri_coop && !use_prim_bin &&
-        !is_indirect && !use_emit && !use_single_idx_reuse && !blend_peel && !stipple_peel && !use_gs_vbuf &&
+        !is_indirect && !use_emit && !use_single_idx_reuse && !blend_peel && !want_fused_depth_m4 && !stipple_peel && !use_gs_vbuf &&
         !direct_depth_only && !stencil_only_fine && !early_stn &&
         !occ_active && (rflags2 & (131072u | 262144u)) == 0u && total_tris > 0u) {
         bool u_has_fs = (!eff_no_fs && pipe->fs_comp_pipe != VK_NULL_HANDLE);
@@ -17053,11 +17061,11 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
         return;
     } else if (blend_peel) {
         static const bool kNoFusedBlendS = (getenv("SMRAST_NO_FUSED_BLEND") != nullptr);
-        const bool can_s_fused_m4 = (!kNoFusedBlendS && dev->has_bda && !is_indirect && !use_emit &&
+        const bool can_s_fused_m4 = (!kNoFusedBlendS && dev->has_bda && !is_indirect &&
                                      !eff_stest && !pipe->fs_writes_depth &&
                                      pipe->fs_fused_blend_ok &&
                                      S.tile_count_bda != 0ULL && S.tile_bins_bda != 0ULL &&
-                                     total_tris <= 2048u);
+                                     (use_emit || total_tris <= 2048u || s_max_tpt <= 2048u));
         VkPipeline s_m4_pipe = can_s_fused_m4 ? sm_get_fs_mode_pipe(dev, pipe, 4u, false) : VK_NULL_HANDLE;
         if (s_m4_pipe != VK_NULL_HANDLE && s_m4_pipe != pipe->fs_comp_pipe) {
             auto* fup = reinterpret_cast<SmFsParamsUBO*>((uint8_t*)dev->rast.fs_ubo_ptr + slot * sizeof(SmFsParamsUBO));
@@ -17238,6 +17246,33 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
         }
         dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, 32u);
         emit_pure_compute_barrier(scb);
+    } else if (want_fused_depth_m4) {
+        VkPipeline s_m4_pipe = sm_get_fs_mode_pipe(dev, pipe, 4u, false);
+        if (s_m4_pipe != VK_NULL_HANDLE && s_m4_pipe != pipe->fs_comp_pipe) {
+            auto* fup = reinterpret_cast<SmFsParamsUBO*>((uint8_t*)dev->rast.fs_ubo_ptr + slot * sizeof(SmFsParamsUBO));
+            fup->peel_in_base  = 0u;
+            fup->ws_cursor_idx = 0u;
+            fup->extra_cfg     = (s_slot_extra_cfg & ~8388608u) | (any_blend ? 32768u : 0u);
+            fup->qv_vb0_lo     = (uint32_t)(S.tile_count_bda & 0xFFFFFFFFULL);
+            fup->qv_vb0_hi     = (uint32_t)(S.tile_count_bda >> 32);
+            fup->qv_vb1_lo     = (uint32_t)(S.tile_bins_bda & 0xFFFFFFFFULL);
+            fup->qv_vb1_hi     = (uint32_t)(S.tile_bins_bda >> 32);
+            fup->qv_vb0_stride = s_max_tpt;
+            fup->qv_vb1_stride = cap_tiles;
+            fup->qv_vcount     = rflags;
+            fup->qv_fvert      = ty;
+            fup->qv_finst      = fine_rflags2;
+            dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, s_m4_pipe);
+            bind_fs_app_sets_and_push();
+            dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, single_fs_pl,
+                                          pipe->layout->sm_set_index, 1, &cur_fs_ds, 1, &fs_dyn_off);
+            if (pipe->fs_bindless_ok && dev->rast.bindless_ds) {
+                dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, single_fs_pl,
+                                              pipe->layout->sm_set_index + 1u, 1, &dev->rast.bindless_ds, 0, nullptr);
+            }
+            dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, 32u);
+            emit_pure_compute_barrier(scb);
+        }
     } else {
         if (!fused_quad && !hopper_uber_done) {
             uint32_t s_fine_ws = small_pers_fine ? (4u | ((SM_DC_WS_FINE_0 - SM_DC_WS_BASE) << 3u)) : 0u;
@@ -17355,7 +17390,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
     }
 
     // --- PASS 5: Incremental Coarse Hi-Z Refresh ---
-    if (!hopper_uber_dep_hiz_done && eff_dwrite && can_use_hiz && !(!eff_no_fs && pipe->fs_comp_pipe && pipe->fs_has_discard_or_depth && depth_ordered_op)) {
+    if (!hopper_uber_dep_hiz_done && eff_dwrite && can_use_hiz && !(!eff_no_fs && pipe->fs_comp_pipe && pipe->fs_has_discard_or_depth && depth_ordered_op && !want_fused_depth_m4)) {
         struct { uint32_t w, h, tx, d2d, ty, ws_cursor; } hpc = { W, H, tx, direct_2d ? 1u : 0u, ty, 0u };
         uint64_t s_dep_bda = dep_img ? dep_img->attach_bda : dev->rast.dummy_buf_bda;
         uint64_t s_hiz_bda = (dep_img && dep_img->hiz_bda) ? dep_img->hiz_bda : dev->rast.dummy_buf_bda;

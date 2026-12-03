@@ -739,6 +739,7 @@ struct SmPipeline {
     SmSpecCopy fs_spec_copy;
     bool fs_uses_flat_or_primid = false;
     bool fs_fused_blend_ok = false;
+    bool fs_fused_depth_ok = false;
     SmVertexInputState vtx_input;
     uint32_t vtx_binding_strides[SM_MAX_VTX_BINDINGS] = {16,16,16,16,16,16,16,16};
     uint32_t vtx_inst_rate_mask = 0;
@@ -2075,6 +2076,7 @@ struct SmFsBindlessMeta {
     std::vector<uint64_t> used_bindings; // sorted ((set << 32) | binding)
     bool     has_used_bindings = false;
     bool     fused_blend_ok = false;
+    bool     fused_depth_ok = false;
     std::vector<SmBindlessSlot> slots;
 };
 
