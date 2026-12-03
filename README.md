@@ -111,9 +111,13 @@ Measured on our primary datacenter testbed (**NVIDIA H20**, 78 SMs, 96 GB HBM3, 
   - **`16,432 / 16,432` (`100.00%` excl. `10` unavoidable spec/backend-driver NotSupported)** across **36 / 36** core modules (`0` Failed, `0` Crashes, `0` Xids): Stencil `12,288/12,288`, Depth `1,780/1,780`, Vertex Input `428/428`, Indirect Draw `358/358`, Rasterization & Lines `337/337`, Blend & Dual-Source `298/298`, User Clip/Cull `256/256`, GLSL Ops & Derivatives `252/252`, RenderPass / Dynamic Rendering / GS / Tessellation / Compute `435/435`.
 - **Self-Hosted Conformance, Audit-Hardening & Differential Suite**: **`33 / 33` PASS** (`16` `PTX=1` + `16` `PTX=0` + `test_hopper_cuda`), `0` compiler warnings (`-Wall -Wextra`), and **8,000+ production DX12 pipelines** verified across 8 modern engines via `vkd3d-proton`.
 
-| DirectX 12 (`vkd3d-proton 3.1.0`) on Compute SMs | DirectX 11 Deferred HDR PBR (`DXVK 3.1.1`) | 1080p 1M-Tri PBR (`1,568 FPS`) | `vkcube` (`AVX2 MIT-SHM` WSI) |
+| 1080p 1M-Tri PBR (`1,568 FPS`) | DirectX 12 (`vkd3d-proton 3.1.0`) | DirectX 11 Deferred HDR PBR (`DXVK 3.1.1`) | Khronos `DamagedHelmet` PBR |
 |---|---|---|---|
-| ![DX12 vkd3d-proton](screenshots/dx12_vkd3d_h20.png) | ![DX11 Deferred MRT](screenshots/dx11_deferred_mrt_h20.png) | ![1M-Tri PBR](screenshots/pbr_1m_h20.png) | ![vkcube](screenshots/vkcube_h20.png) |
+| ![1M-Tri PBR](screenshots/pbr_1m_h20.png) | ![DX12 vkd3d-proton](screenshots/dx12_vkd3d_h20.png) | ![DX11 Deferred MRT](screenshots/dx11_deferred_mrt_h20.png) | ![Khronos DamagedHelmet PBR](screenshots/damaged_helmet_pbr.jpg) |
+
+| Interior · Khronos / Crytek `Sponza` | Exterior · Alpine Peaks & Glacial Lake | Flame · Blackbody Volumetric Fire | Volume · Nubis Clouds & God-Rays |
+|---|---|---|---|
+| ![Sponza Interior](screenshots/sponza_interior.jpg) | ![Alpine Sunset Exterior](screenshots/alpine_sunset_exterior.jpg) | ![Volumetric Fire](screenshots/volumetric_fire_plume.jpg) | ![Volumetric Clouds](screenshots/volumetric_clouds_godrays.jpg) |
 
 ---
 
