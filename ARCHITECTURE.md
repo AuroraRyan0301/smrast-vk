@@ -1,6 +1,6 @@
 # SMRast-VK Architecture
 
-SMRast-VK is an open-source, portable **Graphics-on-Compute Vulkan ICD** that emulates the Vulkan 1.3 graphics pipeline entirely on backend `VK_QUEUE_COMPUTE_BIT` queues, targeting datacenter compute GPUs (H20, H100, MI300X) as well as standard desktop GPUs for development and differential testing.
+SMRast-VK is an open-source, portable **Graphics-on-Compute Vulkan ICD** that emulates the Vulkan 1.3 (+ emulated 1.4) graphics pipeline entirely on backend `VK_QUEUE_COMPUTE_BIT` queues, targeting any compute-only datacenter GPU (e.g., NVIDIA H20/H100, AMD MI300X) as well as standard desktop GPUs for development and differential testing.
 
 ## Layered System Overview
 
@@ -25,16 +25,19 @@ Vulkan Applications / DXVK / VKD3D / Headless Simulators
 │ 2. Shader Compiler & IR      │  │ 3. Correctness-First Dispatch  │
 │    (src/spirv_lower.cpp)     │  │    (src/smrast_dispatch.cpp)   │
 │    VS/TCS/TES/GS/FS -> CS    │  │    SPIR-V Semantic Analysis    │
-│    Shader Cache              │  │    Reference vs Optimized Path │
+│    Persistent VkPipelineCache│  │    Reference vs Optimized Path │
+│    4-Thread Async Precompile │  │    0-ULP Markstein Depth Math  │
 └──────────────┬───────────────┘  └───────────────┬────────────────┘
                └─────────────────┬────────────────┘
                                  ▼
 ┌──────────────────────────────────────────────────────────┐
 │ 4. Compute Raster Engine (src/smrast_raster_engine.cpp,  │
-│    shaders/*.comp)                                       │
+│    shaders/*.comp, src/smrast_hopper_*.cpp)              │
+│    - 20-Slot Multi-Pass Wave Engine (WaveVS + WaveRT)    │
 │    - Reference Path: Draw-order preserving, safe sync    │
-│    - Optimized Path: VisBuf 64-bit AtomicMin, Tile Bin,  │
-│      Hi-Z, Bindless+BDA Mega-Batch, Persistent WS        │
+│    - Optimized Path: Fused VS+FS Quads, CuRast, 128-Mat  │
+│      Nanite VisBuf, Lossless Overflow Peel, Mode 4       │
+│      Tile-SRAM Fused Blend, Hi-Z, Bindless+BDA MegaBatch │
 └─────────────────────────┬────────────────────────────────┘
                           ▼
 ┌──────────────────────────────────────────────────────────┐
