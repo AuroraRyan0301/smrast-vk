@@ -740,8 +740,10 @@ PT_GOT_VP:
 
     sub.f32 %f31, %f27, %f25; sub.f32 %f32, %f30, %f26;
     sub.f32 %f33, %f28, %f26; sub.f32 %f34, %f29, %f25;
-    mul.f32 %f35, %f33, %f34; neg.f32 %f35, %f35;
-    fma.rn.f32 %f36, %f31, %f32, %f35; // area
+    mul.rn.f32 %f35, %f33, %f34; neg.f32 %f36, %f35;
+    fma.rn.f32 %f37, %f33, %f34, %f36;
+    fma.rn.f32 %f36, %f31, %f32, %f36;
+    sub.rn.f32 %f36, %f36, %f37; // exact Kahan 2-FMA area
     abs.f32 %f37, %f36;
     setp.ge.f32 %p1, %f37, 0f358637BD;
     @!%p1 bra PT_DONE;
@@ -2365,8 +2367,10 @@ P64_PT_FRUST_OK:
 
     sub.f32 %f31, %f27, %f25; sub.f32 %f32, %f30, %f26;
     sub.f32 %f33, %f28, %f26; sub.f32 %f34, %f29, %f25;
-    mul.f32 %f35, %f33, %f34; neg.f32 %f35, %f35;
-    fma.rn.f32 %f36, %f31, %f32, %f35; // area
+    mul.rn.f32 %f35, %f33, %f34; neg.f32 %f36, %f35;
+    fma.rn.f32 %f37, %f33, %f34, %f36;
+    fma.rn.f32 %f36, %f31, %f32, %f36;
+    sub.rn.f32 %f36, %f36, %f37; // exact Kahan 2-FMA area
     abs.f32 %f37, %f36;
     setp.ge.f32 %p1, %f37, 0f358637BD;
     @!%p1 bra P64_PT_DONE;

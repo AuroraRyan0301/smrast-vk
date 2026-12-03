@@ -211,16 +211,16 @@ void rasterize_overflow_tri_in_tile(uint tid, TriSetup ts, vec4 e0, vec4 e1, vec
     precise float dz1 = z1 - z0, dz2 = z2 - z0;
     for (int py = y0; py <= y1; ++py) {
         float fy = float(py) + 0.5;
-        precise float ry0 = e0.z * (fy - e0.y);
-        precise float ry1 = e1.z * (fy - e1.y);
-        precise float ry2 = e2.z * (fy - e2.y);
+        precise float dy0 = fy - e0.y, ry0 = e0.z * dy0, ey0 = fma(e0.z, dy0, -ry0);
+        precise float dy1 = fy - e1.y, ry1 = e1.z * dy1, ey1 = fma(e1.z, dy1, -ry1);
+        precise float dy2 = fy - e2.y, ry2 = e2.z * dy2, ey2 = fma(e2.z, dy2, -ry2);
         for (int px = x0; px <= x1; ++px) {
             float fx = float(px) + 0.5;
-            precise float ev0 = fma(-e0.w, fx - e0.x, ry0);
+            precise float ev0 = fma(-e0.w, fx - e0.x, ry0) + ey0;
             if (tl0 ? (ev0 < 0.0) : (ev0 <= 0.0)) continue;
-            precise float ev1 = fma(-e1.w, fx - e1.x, ry1);
+            precise float ev1 = fma(-e1.w, fx - e1.x, ry1) + ey1;
             if (tl1 ? (ev1 < 0.0) : (ev1 <= 0.0)) continue;
-            precise float ev2 = fma(-e2.w, fx - e2.x, ry2);
+            precise float ev2 = fma(-e2.w, fx - e2.x, ry2) + ey2;
             if (tl2 ? (ev2 < 0.0) : (ev2 <= 0.0)) continue;
             precise float l0 = ev0 * inv_area;
             precise float l1 = ev1 * inv_area;
@@ -305,8 +305,9 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
     vec2 s0 = vec2(s0x, s0y), s1 = vec2(s1x, s1y), s2 = vec2(s2x, s2y);
 
     precise float a_dx1 = s1.x - s0.x, a_dy2 = s2.y - s0.y;
-    precise float a_neg = -((s1.y - s0.y) * (s2.x - s0.x));
-    precise float area = fma(a_dx1, a_dy2, a_neg);
+    precise float a_dy1 = s1.y - s0.y, a_dx2 = s2.x - s0.x;
+    precise float a_cd  = a_dy1 * a_dx2;
+    precise float area  = fma(a_dx1, a_dy2, -a_cd) + fma(-a_dy1, a_dx2, a_cd);
     if (!(abs(area) >= 1e-6)) return;
 
     bool front_cw = (g_flags & 4u) != 0u;
@@ -467,17 +468,17 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
         precise float dz1 = z1 - z0, dz2 = z2 - z0;
         for (int py = miny; py <= maxy; ++py) {
             float fy = float(py) + 0.5;
-            precise float ry0 = e0.z * (fy - e0.y);
-            precise float ry1 = e1.z * (fy - e1.y);
-            precise float ry2 = e2.z * (fy - e2.y);
+            precise float dy0 = fy - e0.y, ry0 = e0.z * dy0, ey0 = fma(e0.z, dy0, -ry0);
+            precise float dy1 = fy - e1.y, ry1 = e1.z * dy1, ey1 = fma(e1.z, dy1, -ry1);
+            precise float dy2 = fy - e2.y, ry2 = e2.z * dy2, ey2 = fma(e2.z, dy2, -ry2);
             uint row_base = uint(py) * pc.width;
             for (int px = minx; px <= maxx; ++px) {
                 float fx = float(px) + 0.5;
-                precise float ev0 = fma(-e0.w, fx - e0.x, ry0);
+                precise float ev0 = fma(-e0.w, fx - e0.x, ry0) + ey0;
                 if (tl0 ? (ev0 < 0.0) : (ev0 <= 0.0)) continue;
-                precise float ev1 = fma(-e1.w, fx - e1.x, ry1);
+                precise float ev1 = fma(-e1.w, fx - e1.x, ry1) + ey1;
                 if (tl1 ? (ev1 < 0.0) : (ev1 <= 0.0)) continue;
-                precise float ev2 = fma(-e2.w, fx - e2.x, ry2);
+                precise float ev2 = fma(-e2.w, fx - e2.x, ry2) + ey2;
                 if (tl2 ? (ev2 < 0.0) : (ev2 <= 0.0)) continue;
                 precise float l0 = ev0 * inv_area;
                 precise float l1 = ev1 * inv_area;
@@ -513,16 +514,16 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
         bool wrote_any = false;
         for (int py = miny; py <= maxy; ++py) {
             float fy = float(py) + 0.5;
-            precise float ry0 = e0.z * (fy - e0.y);
-            precise float ry1 = e1.z * (fy - e1.y);
-            precise float ry2 = e2.z * (fy - e2.y);
+            precise float dy0 = fy - e0.y, ry0 = e0.z * dy0, ey0 = fma(e0.z, dy0, -ry0);
+            precise float dy1 = fy - e1.y, ry1 = e1.z * dy1, ey1 = fma(e1.z, dy1, -ry1);
+            precise float dy2 = fy - e2.y, ry2 = e2.z * dy2, ey2 = fma(e2.z, dy2, -ry2);
             for (int px = minx; px <= maxx; ++px) {
                 float fx = float(px) + 0.5;
-                precise float ev0 = fma(-e0.w, fx - e0.x, ry0);
+                precise float ev0 = fma(-e0.w, fx - e0.x, ry0) + ey0;
                 if (tl0 ? (ev0 < 0.0) : (ev0 <= 0.0)) continue;
-                precise float ev1 = fma(-e1.w, fx - e1.x, ry1);
+                precise float ev1 = fma(-e1.w, fx - e1.x, ry1) + ey1;
                 if (tl1 ? (ev1 < 0.0) : (ev1 <= 0.0)) continue;
-                precise float ev2 = fma(-e2.w, fx - e2.x, ry2);
+                precise float ev2 = fma(-e2.w, fx - e2.x, ry2) + ey2;
                 if (tl2 ? (ev2 < 0.0) : (ev2 <= 0.0)) continue;
                 precise float l0 = ev0 * inv_area;
                 precise float l1 = ev1 * inv_area;

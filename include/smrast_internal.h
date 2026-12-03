@@ -506,13 +506,15 @@ static constexpr uint32_t SM_DC_MEGA_IDX_BDA_LO  = 4814u; // fixed BDA lo of R.m
 static constexpr uint32_t SM_DC_MEGA_IDX_BDA_HI  = 4815u; // fixed BDA hi of R.mega_idx_buf (init once)
 static constexpr uint32_t SM_DC_IDX_MEGA_DONE    = 4816u; // init 0; self-reset by Mode 1 last WG
 static constexpr uint32_t SM_DC_IDX_BYTE_OFF     = 4817u; // single-draw idx_buf_offset
+static constexpr uint32_t SM_DC_OVF_FS_HDR_EXT   = 4832u; // 4 extra surviving-hit FS headers (ovf round 5..8): 4832, 4836, 4840, 4844
+static constexpr uint32_t SM_DC_PEEL_HDR_EXT     = 4848u; // 4 extra peel headers (ovf round 5..8): 4848, 4852, 4856, 4860
 // v1.5 / v2.0 Per-Layer Nanite Multi-FS indirect dispatch headers (128 materials!)
 //   Layer 0: 5120..5631 (128 * 4 words), d2m: 5632..6143 (512 words = 2048 draws * 1B),
 //   Layers 1..5: 6144..8703 (5 * 512 words) — well inside 65536-word ind_disp_buf.
 static constexpr uint32_t SM_NANITE_MAX_MATS     = 128u;
 static constexpr uint32_t SM_DC_NANITE_LAY_BASE  = 6144u;
 static constexpr uint32_t SM_DC_NANITE_LAY_STRIDE = 512u;
-static constexpr uint32_t SM_DC_NANITE_OVF_BASE  = 8704u; // 4 ovf rounds x 6 layers x 128 mats x 4 words = 12288 words (8704..20991)
+static constexpr uint32_t SM_DC_NANITE_OVF_BASE  = 8704u; // up to 8 ovf rounds x 6 layers x 128 mats x 4 words = 24576 words (8704..33279)
 static constexpr uint32_t SM_DC_NANITE_OVF_RSTRIDE = 3072u; // 6 * 512 words per overflow round
 
 enum SmBindlessResKind : uint8_t {

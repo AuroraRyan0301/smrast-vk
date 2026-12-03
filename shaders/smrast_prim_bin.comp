@@ -87,7 +87,9 @@ void emit_nocull_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0,
     precise float z0 = fma(c0.z * invw0, z_scale, pc.vp_min_d);
     precise float z1 = fma(c1.z * invw1, z_scale, pc.vp_min_d);
     precise float z2 = fma(c2.z * invw2, z_scale, pc.vp_min_d);
-    precise float area = fma(s1.x - s0.x, s2.y - s0.y, -((s1.y - s0.y) * (s2.x - s0.x)));
+    precise float a_dx1 = s1.x - s0.x, a_dy2 = s2.y - s0.y, a_dy1 = s1.y - s0.y, a_dx2 = s2.x - s0.x;
+    precise float a_cd  = a_dy1 * a_dx2;
+    precise float area  = fma(a_dx1, a_dy2, -a_cd) + fma(-a_dy1, a_dx2, a_cd);
     if (abs(area) < 1e-6) return;
     if (area < 0.0) {
         vec2 ts = s1; s1 = s2; s2 = ts;

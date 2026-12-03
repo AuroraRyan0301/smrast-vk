@@ -270,7 +270,8 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
     bool sp_peel        = sp_discard || sp_blend;
     bool sp_ovf_emit    = sp_peel && !small_tri_direct && ((pc.flags2 & 0x00040000u) != 0u);
     bool sp_cont_round  = sp_peel && !small_tri_direct && ((pc.flags2 & 0x00080000u) != 0u);
-    uint sp_ovf_out_sel = sp_ovf_emit ? ((pc.flags2 >> 20u) & 7u) : 0u;
+    uint sp_ovf_sel4    = ((pc.flags2 >> 20u) & 7u) | (((pc.flags2 & 0x01000000u) != 0u) ? 8u : 0u);
+    uint sp_ovf_out_sel = sp_ovf_emit ? sp_ovf_sel4 : 0u;
     bool sp_final_round = sp_peel && !small_tri_direct && ((pc.flags2 & 0x00800000u) != 0u);
     bool stencil_only   = (pc.peel_mode == 6u);
     bool stn_ow_last    = stencil_only && ((pc.stn_flags & 4u) != 0u);
@@ -608,15 +609,21 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
                     if (fx < bb.x || fx > bb.z || fy < bb.y || fy > bb.w) continue;
 
                     vec4 ep0 = s_e0[k];
-                    precise float e0 = fma(-ep0.w, fx - ep0.x, ep0.z * (fy - ep0.y));
+                    precise float dx0 = fx - ep0.x, dy0 = fy - ep0.y;
+                    precise float cd0 = ep0.w * dx0;
+                    precise float e0 = fma(ep0.z, dy0, -cd0) + fma(-ep0.w, dx0, cd0);
                     if (((tt & 0x20000000u) != 0u) ? (e0 < 0.0) : (e0 <= 0.0)) continue;
 
                     vec4 ep1 = s_e1[k];
-                    precise float e1 = fma(-ep1.w, fx - ep1.x, ep1.z * (fy - ep1.y));
+                    precise float dx1 = fx - ep1.x, dy1 = fy - ep1.y;
+                    precise float cd1 = ep1.w * dx1;
+                    precise float e1 = fma(ep1.z, dy1, -cd1) + fma(-ep1.w, dx1, cd1);
                     if (((tt & 0x40000000u) != 0u) ? (e1 < 0.0) : (e1 <= 0.0)) continue;
 
                     vec4 ep2 = s_e2[k];
-                    precise float e2 = fma(-ep2.w, fx - ep2.x, ep2.z * (fy - ep2.y));
+                    precise float dx2 = fx - ep2.x, dy2 = fy - ep2.y;
+                    precise float cd2 = ep2.w * dx2;
+                    precise float e2 = fma(ep2.z, dy2, -cd2) + fma(-ep2.w, dx2, cd2);
                     if (((tt & 0x80000000u) != 0u) ? (e2 < 0.0) : (e2 <= 0.0)) continue;
 
                     vec4 zi = s_zinv[k];
@@ -794,7 +801,8 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
             if (need_round1) sp_keep_tc = true;
             if (local_tid == 0u) {
                 uint nt = pc.tiles_x * pc.tiles_y;
-                uint out_hdr = 4200u + (sp_ovf_out_sel - 1u) * 4u;
+                uint out_hdr = (sp_ovf_out_sel <= 4u) ? (4200u + (sp_ovf_out_sel - 1u) * 4u)
+                                                      : (4848u + (sp_ovf_out_sel - 5u) * 4u);
                 uint out_base;
                 if (!sp_cont_round) {
                     uint clean_base = (nanite_cls ? (1u + (((pc.flags2 & 131072u) != 0u) ? sp_k : 1u) * 128u) : 2u) * nt;
@@ -817,7 +825,7 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
     bool sp_cont_any_hit = true;
     uint sp_cont_r = 0u;
     if (sp_cont_round) {
-        sp_cont_r = sp_ovf_emit ? (sp_ovf_out_sel - 1u) : ((pc.flags2 >> 20u) & 7u);
+        sp_cont_r = sp_ovf_emit ? (sp_ovf_out_sel - 1u) : sp_ovf_sel4;
         if (local_tid == 0u) s_tile_min_tid = 0u;
         barrier();
         bool px_hit = in_bounds && (top0 != 0xFFFFFFFFFFFFFFFFul);
@@ -826,11 +834,13 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
         }
         barrier();
         sp_cont_any_hit = (s_tile_min_tid != 0u);
-        if (!nanite_cls && sp_cont_any_hit && local_tid == 0u && sp_cont_r >= 1u && sp_cont_r <= 4u) {
+        if (!nanite_cls && sp_cont_any_hit && local_tid == 0u && sp_cont_r >= 1u && sp_cont_r <= 8u) {
             uint nt = pc.tiles_x * pc.tiles_y;
             uint pp = (sp_cont_r - 1u) & 1u;
             uint fs_hit_base = pc.active_base + (2u - pp) * nt;
-            uint fslot = atomicAdd(disp_cmds[4184u + (sp_cont_r - 1u) * 4u], 1u);
+            uint fs_hdr = (sp_cont_r <= 4u) ? (4184u + (sp_cont_r - 1u) * 4u)
+                                            : (4832u + (sp_cont_r - 5u) * 4u);
+            uint fslot = atomicAdd(disp_cmds[fs_hdr], 1u);
             active_tiles[fs_hit_base + fslot] = tile_id;
         }
     }
@@ -883,7 +893,7 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
             uint rm3 = (in_bounds && sp_k >= 4u && b3 != 0xFFFFFFFFFFFFFFFFul) ? m3 : 0xFFu;
             uint rm4 = (in_bounds && sp_k >= 5u && b4 != 0xFFFFFFFFFFFFFFFFul) ? m4 : 0xFFu;
             uint rm5 = (in_bounds && sp_k >= 6u && b5 != 0xFFFFFFFFFFFFFFFFul) ? m5 : 0xFFu;
-            uint ovf_rbase = (sp_cont_round && sp_cont_r >= 1u && sp_cont_r <= 4u) ? (8704u + (sp_cont_r - 1u) * 3072u) : 0u;
+            uint ovf_rbase = (sp_cont_round && sp_cont_r >= 1u && sp_cont_r <= 8u) ? (8704u + (sp_cont_r - 1u) * 3072u) : 0u;
             if ((pc.flags2 & 131072u) != 0u) {
                 emit_nanite_mat_tiles_k6_per_layer_m(tile_id, local_tid, min(sp_k, 6u), ovf_rbase, rm0, rm1, rm2, rm3, rm4, rm5);
             } else {

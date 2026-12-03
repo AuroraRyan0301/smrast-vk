@@ -778,10 +778,11 @@ TRI_LOOP:
     mov.u32 %r79, s_tid_tl; add.u32 %r79, %r79, %r78; ld.shared.u32 %r82, [%r79];
     shl.b32 %r83, %r77, 4;
 
-    // Edge 0 (-dy pre-negated in s_e0.w, 3-insn predicated top-left!)
+    // Edge 0 (-dy pre-negated in s_e0.w, exact Kahan 2-FMA + 3-insn predicated top-left!)
     mov.u32 %r79, s_e0; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
     sub.f32 %f39, %f7, %f36; sub.f32 %f40, %f6, %f35;
-    mul.f32 %f41, %f37, %f39; fma.rn.f32 %f41, %f38, %f40, %f41;
+    mul.rn.f32 %f41, %f38, %f40; neg.f32 %f42, %f41; fma.rn.f32 %f42, %f38, %f40, %f42;
+    fma.rn.f32 %f41, %f37, %f39, %f41; add.rn.f32 %f41, %f41, %f42;
     and.b32 %r84, %r82, 0x20000000; setp.ne.u32 %p1, %r84, 0;
     @%p1  setp.lt.f32 %p2, %f41, 0f00000000;
     @!%p1 setp.le.f32 %p2, %f41, 0f00000000;
@@ -790,7 +791,8 @@ TRI_LOOP:
     // Edge 1
     mov.u32 %r79, s_e1; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
     sub.f32 %f39, %f7, %f36; sub.f32 %f40, %f6, %f35;
-    mul.f32 %f43, %f37, %f39; fma.rn.f32 %f43, %f38, %f40, %f43;
+    mul.rn.f32 %f43, %f38, %f40; neg.f32 %f42, %f43; fma.rn.f32 %f42, %f38, %f40, %f42;
+    fma.rn.f32 %f43, %f37, %f39, %f43; add.rn.f32 %f43, %f43, %f42;
     and.b32 %r84, %r82, 0x40000000; setp.ne.u32 %p1, %r84, 0;
     @%p1  setp.lt.f32 %p2, %f43, 0f00000000;
     @!%p1 setp.le.f32 %p2, %f43, 0f00000000;
@@ -799,7 +801,8 @@ TRI_LOOP:
     // Edge 2
     mov.u32 %r79, s_e2; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
     sub.f32 %f39, %f7, %f36; sub.f32 %f40, %f6, %f35;
-    mul.f32 %f44, %f37, %f39; fma.rn.f32 %f44, %f38, %f40, %f44;
+    mul.rn.f32 %f44, %f38, %f40; neg.f32 %f42, %f44; fma.rn.f32 %f42, %f38, %f40, %f42;
+    fma.rn.f32 %f44, %f37, %f39, %f44; add.rn.f32 %f44, %f44, %f42;
     and.b32 %r84, %r82, 0x80000000; setp.ne.u32 %p1, %r84, 0;
     @%p1  setp.lt.f32 %p2, %f44, 0f00000000;
     @!%p1 setp.le.f32 %p2, %f44, 0f00000000;
@@ -1670,7 +1673,8 @@ BP_TRI_LOOP:
     shl.b32 %r83, %r77, 4;
     mov.u32 %r79, s_e0; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
     sub.f32 %f39, %f7, %f36; sub.f32 %f40, %f6, %f35;
-    mul.f32 %f41, %f37, %f39; fma.rn.f32 %f41, %f38, %f40, %f41;
+    mul.rn.f32 %f41, %f38, %f40; neg.f32 %f42, %f41; fma.rn.f32 %f42, %f38, %f40, %f42;
+    fma.rn.f32 %f41, %f37, %f39, %f41; add.rn.f32 %f41, %f41, %f42;
     and.b32 %r84, %r82, 0x20000000; setp.ne.u32 %p1, %r84, 0;
     @%p1  setp.lt.f32 %p2, %f41, 0f00000000;
     @!%p1 setp.le.f32 %p2, %f41, 0f00000000;
@@ -1678,7 +1682,8 @@ BP_TRI_LOOP:
 
     mov.u32 %r79, s_e1; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
     sub.f32 %f39, %f7, %f36; sub.f32 %f40, %f6, %f35;
-    mul.f32 %f43, %f37, %f39; fma.rn.f32 %f43, %f38, %f40, %f43;
+    mul.rn.f32 %f43, %f38, %f40; neg.f32 %f42, %f43; fma.rn.f32 %f42, %f38, %f40, %f42;
+    fma.rn.f32 %f43, %f37, %f39, %f43; add.rn.f32 %f43, %f43, %f42;
     and.b32 %r84, %r82, 0x40000000; setp.ne.u32 %p1, %r84, 0;
     @%p1  setp.lt.f32 %p2, %f43, 0f00000000;
     @!%p1 setp.le.f32 %p2, %f43, 0f00000000;
@@ -1686,7 +1691,8 @@ BP_TRI_LOOP:
 
     mov.u32 %r79, s_e2; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
     sub.f32 %f39, %f7, %f36; sub.f32 %f40, %f6, %f35;
-    mul.f32 %f44, %f37, %f39; fma.rn.f32 %f44, %f38, %f40, %f44;
+    mul.rn.f32 %f44, %f38, %f40; neg.f32 %f42, %f44; fma.rn.f32 %f42, %f38, %f40, %f42;
+    fma.rn.f32 %f44, %f37, %f39, %f44; add.rn.f32 %f44, %f44, %f42;
     and.b32 %r84, %r82, 0x80000000; setp.ne.u32 %p1, %r84, 0;
     @%p1  setp.lt.f32 %p2, %f44, 0f00000000;
     @!%p1 setp.le.f32 %p2, %f44, 0f00000000;

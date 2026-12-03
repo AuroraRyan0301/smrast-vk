@@ -215,7 +215,9 @@ void main() {
             }
         }
         if ((reset_fl & 1u) != 0u && lid < 36u) {
-            disp_cmds[4184u + lid] = ((lid & 3u) == 1u || (lid & 3u) == 2u) ? 1u : 0u;
+            uint pv = ((lid & 3u) == 1u || (lid & 3u) == 2u) ? 1u : 0u;
+            disp_cmds[4184u + lid] = pv;
+            if (lid < 32u) disp_cmds[4832u + lid] = pv;
         }
         if ((reset_fl & 2u) != 0u && lid < 32u) {
             disp_cmds[4224u + lid] = (lid == 29u || lid == 30u) ? 1u : 0u;

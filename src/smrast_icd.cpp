@@ -9388,10 +9388,19 @@ static inline uint32_t sm_sp_ovf_rounds() {
     static const uint32_t kOvfRounds = []() -> uint32_t {
         if (getenv("SMRAST_NO_SP_OVF") != nullptr) return 0u;
         const char* s = getenv("SMRAST_SP_OVF_ROUNDS");
-        if (s && s[0]) return (uint32_t)std::clamp(atoi(s), 0, 4);
-        return 4u; // Round 0 + 4 sparse continuation rounds = 30 exact layers (0 WGs when Round 0 solves depth!)
+        if (s && s[0]) return (uint32_t)std::clamp(atoi(s), 0, 8);
+        return 8u; // Round 0 + 8 sparse continuation rounds = 54 exact layers (0 WGs on rounds already solved!)
     }();
     return kOvfRounds;
+}
+static inline uint32_t sm_sp_ovf_peel_hdr(uint32_t r) {
+    return (r <= 4u) ? (SM_DC_PEEL_HDR_BASE + (r - 1u) * 4u) : (SM_DC_PEEL_HDR_EXT + (r - 5u) * 4u);
+}
+static inline uint32_t sm_sp_ovf_fs_hdr(uint32_t r) {
+    return (r <= 4u) ? (SM_DC_OVF_FS_HDR_BASE + (r - 1u) * 4u) : (SM_DC_OVF_FS_HDR_EXT + (r - 5u) * 4u);
+}
+static inline uint32_t sm_sp_ovf_sel_bits(uint32_t sel) {
+    return ((sel & 7u) << 20u) | (((sel >> 3u) & 1u) << 24u);
 }
 static inline uint32_t sm_sp_ovf_clean_base(uint32_t num_tiles, bool is_nanite, bool per_layer, uint32_t sp_k) {
     return (is_nanite ? (1u + (per_layer ? sp_k : 1u) * SM_NANITE_MAX_MATS) : 2u) * num_tiles;
@@ -9408,6 +9417,7 @@ static inline void sm_zero_peel_hdrs_buf(SmDevice* dev, VkCommandBuffer cb, VkBu
         0u,1u,1u,0u, 0u,1u,1u,0u, 0u,1u,1u,0u, 0u,1u,1u,0u, 0u,1u,1u,0u
     };
     dev->fn.CmdUpdateBuffer(cb, ind_disp_buf, (VkDeviceSize)SM_DC_OVF_FS_HDR_BASE * 4u, sizeof(kZeroPeelHdrs), kZeroPeelHdrs);
+    dev->fn.CmdUpdateBuffer(cb, ind_disp_buf, (VkDeviceSize)SM_DC_OVF_FS_HDR_EXT * 4u, 32u * 4u, kZeroPeelHdrs);
 }
 
 // =============================================================================
@@ -9889,8 +9899,8 @@ static void sm_wave_exec_stage2_wave(SmCommandBuffer* scb, const std::vector<SmW
         }
         for (uint32_t r = 1u; r <= n_ovf_w; ++r) {
             const uint32_t pp = (r - 1u) & 1u;
-            const VkDeviceSize in_hdr_off = (VkDeviceSize)(SM_DC_PEEL_HDR_BASE + (r - 1u) * 4u) * 4u;
-            const VkDeviceSize fs_hdr_off = (VkDeviceSize)(SM_DC_OVF_FS_HDR_BASE + (r - 1u) * 4u) * 4u;
+            const VkDeviceSize in_hdr_off = (VkDeviceSize)sm_sp_ovf_peel_hdr(r) * 4u;
+            const VkDeviceSize fs_hdr_off = (VkDeviceSize)sm_sp_ovf_fs_hdr(r) * 4u;
             const bool is_last = (r == n_ovf_w);
             bool bound_fine = false;
             for (auto* jp : wave) {
@@ -9903,7 +9913,7 @@ static void sm_wave_exec_stage2_wave(SmCommandBuffer* scb, const std::vector<SmW
                 const uint32_t in_base = clean_base + (1u + pp) * nt;
                 uint32_t cf2 = J.fine_rflags2 | ((J.kDP & 7u) << 13u) | 0x00080000u |
                                (J.is_nanite ? (65536u | (J.per_layer_nanite ? 131072u : 0u)) : 0u) |
-                               (is_last ? (0x00800000u | ((r & 7u) << 20u)) : (0x00040000u | (((r + 1u) & 7u) << 20u)));
+                               (is_last ? (0x00800000u | sm_sp_ovf_sel_bits(r)) : (0x00040000u | sm_sp_ovf_sel_bits(r + 1u)));
                 SmFinePC cfpc = { J.W, J.H, J.tx, j_max_tpt, J.fine_rflags, J.ty,
                                   4u, in_base, J.min_db, J.max_db, cf2, J.cap_tiles };
                 if (!bound_fine) {
@@ -12427,11 +12437,11 @@ static void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
             for (uint32_t r = 1u; r <= n_ovf; ++r) {
                 const uint32_t pp = (r - 1u) & 1u;
                 const uint32_t in_base = b_clean_base + (1u + pp) * nt;
-                const VkDeviceSize in_hdr_off = (VkDeviceSize)(SM_DC_PEEL_HDR_BASE + (r - 1u) * 4u) * 4u;
-                const VkDeviceSize fs_hdr_off = (VkDeviceSize)(SM_DC_OVF_FS_HDR_BASE + (r - 1u) * 4u) * 4u;
+                const VkDeviceSize in_hdr_off = (VkDeviceSize)sm_sp_ovf_peel_hdr(r) * 4u;
+                const VkDeviceSize fs_hdr_off = (VkDeviceSize)sm_sp_ovf_fs_hdr(r) * 4u;
                 const bool is_last = (r == n_ovf);
                 uint32_t cf2 = B.fine_rflags2 | 2u | ((sp_k & 7u) << 13u) | 0x00080000u |
-                               (is_last ? (0x00800000u | ((r & 7u) << 20u)) : (0x00040000u | (((r + 1u) & 7u) << 20u)));
+                               (is_last ? (0x00800000u | sm_sp_ovf_sel_bits(r)) : (0x00040000u | sm_sp_ovf_sel_bits(r + 1u)));
                 SmFinePC cfpc = { B.W, B.H, B.tx, b_max_tpt, B.fine_rflags, B.ty,
                                   5u, in_base, B.min_db, B.max_db, cf2, cap_tiles,
                                   B.stn_front_cfg, B.stn_back_cfg, B.stn_refs, b_stn_fl };
@@ -12508,11 +12518,11 @@ static void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
                 for (uint32_t r = 1u; r <= n_ovf; ++r) {
                     const uint32_t pp = (r - 1u) & 1u;
                     const uint32_t in_base = b_clean_base + (1u + pp) * nt;
-                    const VkDeviceSize in_hdr_off = (VkDeviceSize)(SM_DC_PEEL_HDR_BASE + (r - 1u) * 4u) * 4u;
-                    const VkDeviceSize fs_hdr_off = (VkDeviceSize)(SM_DC_OVF_FS_HDR_BASE + (r - 1u) * 4u) * 4u;
+                    const VkDeviceSize in_hdr_off = (VkDeviceSize)sm_sp_ovf_peel_hdr(r) * 4u;
+                    const VkDeviceSize fs_hdr_off = (VkDeviceSize)sm_sp_ovf_fs_hdr(r) * 4u;
                     const bool is_last = (r == n_ovf);
                     uint32_t cf2 = B.fine_rflags2 | ((kDiscardPeels & 7u) << 13u) | 0x00080000u |
-                                   (is_last ? (0x00800000u | ((r & 7u) << 20u)) : (0x00040000u | (((r + 1u) & 7u) << 20u)));
+                                   (is_last ? (0x00800000u | sm_sp_ovf_sel_bits(r)) : (0x00040000u | sm_sp_ovf_sel_bits(r + 1u)));
                     SmFinePC cfpc = { B.W, B.H, B.tx, b_max_tpt, B.fine_rflags, B.ty,
                                       4u, in_base, B.min_db, B.max_db, cf2, cap_tiles };
                     dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pipe);
@@ -13503,10 +13513,10 @@ static void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmD
         for (uint32_t r = 1u; r <= n_ovf; ++r) {
             const uint32_t pp = (r - 1u) & 1u;
             const uint32_t in_base = nanite_clean_base + (1u + pp) * num_tiles;
-            const VkDeviceSize in_hdr_off = (VkDeviceSize)(SM_DC_PEEL_HDR_BASE + (r - 1u) * 4u) * 4u;
+            const VkDeviceSize in_hdr_off = (VkDeviceSize)sm_sp_ovf_peel_hdr(r) * 4u;
             const bool is_last = (r == n_ovf);
             uint32_t cf2 = ovf_base_f2 | 0x00080000u |
-                           (is_last ? (0x00800000u | ((r & 7u) << 20u)) : (0x00040000u | (((r + 1u) & 7u) << 20u)));
+                           (is_last ? (0x00800000u | sm_sp_ovf_sel_bits(r)) : (0x00040000u | sm_sp_ovf_sel_bits(r + 1u)));
             SmFinePC cfpc = { B0.W, B0.H, B0.tx, n_max_tpt, B0.fine_rflags, B0.ty,
                               ovf_pm, in_base, B0.min_db, B0.max_db, cf2, cap_tiles };
             dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pipe);
@@ -17151,11 +17161,11 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
                 for (uint32_t r = 1u; r <= n_ovf; ++r) {
                     const uint32_t pp = (r - 1u) & 1u;
                     const uint32_t in_base = s_bp_clean_base + (1u + pp) * nt;
-                    const VkDeviceSize in_hdr_off = (VkDeviceSize)(SM_DC_PEEL_HDR_BASE + (r - 1u) * 4u) * 4u;
-                    const VkDeviceSize fs_hdr_off = (VkDeviceSize)(SM_DC_OVF_FS_HDR_BASE + (r - 1u) * 4u) * 4u;
+                    const VkDeviceSize in_hdr_off = (VkDeviceSize)sm_sp_ovf_peel_hdr(r) * 4u;
+                    const VkDeviceSize fs_hdr_off = (VkDeviceSize)sm_sp_ovf_fs_hdr(r) * 4u;
                     const bool is_last = (r == n_ovf);
                     uint32_t cf2 = fine_rflags2 | 2u | ((max_bpeels & 7u) << 13u) | 0x00080000u |
-                                   (is_last ? (0x00800000u | ((r & 7u) << 20u)) : (0x00040000u | (((r + 1u) & 7u) << 20u)));
+                                   (is_last ? (0x00800000u | sm_sp_ovf_sel_bits(r)) : (0x00040000u | sm_sp_ovf_sel_bits(r + 1u)));
                     SmFinePC cfpc = { W, H, tx, s_max_tpt, rflags, ty,
                                       5u, in_base, eff_min_db, eff_max_db, cf2, cap_tiles,
                                       stn_fc_packed, stn_bc_packed, stn_rf_packed, s_stn_fl };

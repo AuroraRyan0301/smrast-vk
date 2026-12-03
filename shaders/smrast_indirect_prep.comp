@@ -84,7 +84,9 @@ void main() {
             disp_cmds[12u] = 0u; disp_cmds[13u] = 0u; disp_cmds[14u] = 0u; disp_cmds[15u] = 0u;
         }
         if ((pc.indexed & 1u) != 0u && lid < 36u) {
-            disp_cmds[4184u + lid] = ((lid & 3u) == 1u || (lid & 3u) == 2u) ? 1u : 0u;
+            uint pv = ((lid & 3u) == 1u || (lid & 3u) == 2u) ? 1u : 0u;
+            disp_cmds[4184u + lid] = pv;
+            if (lid < 32u) disp_cmds[4832u + lid] = pv;
         }
         if ((pc.indexed & 2u) != 0u) {
             if (lid < 32u) {
@@ -102,7 +104,7 @@ void main() {
         if (pc.topo_code > 0u) {
             uint M = min(pc.topo_code & 0xFFu, 128u);
             uint nlay = min((pc.topo_code >> 8u) & 0xFu, 6u);
-            uint novf = min((pc.topo_code >> 12u) & 0xFu, 4u);
+            uint novf = min((pc.topo_code >> 12u) & 0xFu, 8u);
             uint ovf_nlay = max(nlay, 1u);
             for (uint w = lid; w < M * 4u; w += 256u) {
                 uint v = ((w & 3u) == 1u || (w & 3u) == 2u) ? 1u : 0u;
@@ -208,7 +210,9 @@ void main() {
                 disp_cmds[12u] = 0u; disp_cmds[13u] = 0u; disp_cmds[14u] = 0u; disp_cmds[15u] = 0u;
             }
             if (lid < 36u) {
-                disp_cmds[4184u + lid] = ((lid & 3u) == 1u || (lid & 3u) == 2u) ? 1u : 0u;
+                uint pv = ((lid & 3u) == 1u || (lid & 3u) == 2u) ? 1u : 0u;
+                disp_cmds[4184u + lid] = pv;
+                if (lid < 32u) disp_cmds[4832u + lid] = pv;
             }
             if (lid < 32u) {
                 disp_cmds[4224u + lid] = (lid == 29u || lid == 30u) ? 1u : 0u;
@@ -220,7 +224,7 @@ void main() {
             if (pc.topo_code > 0u) {
                 uint M = min(pc.topo_code & 0xFFu, 128u);
                 uint nlay = min((pc.topo_code >> 8u) & 0xFu, 6u);
-                uint novf = min((pc.topo_code >> 12u) & 0xFu, 4u);
+                uint novf = min((pc.topo_code >> 12u) & 0xFu, 8u);
                 uint ovf_nlay = max(nlay, 1u);
                 for (uint w = lid; w < M * 4u; w += 256u) {
                     uint v = ((w & 3u) == 1u || (w & 3u) == 2u) ? 1u : 0u;
