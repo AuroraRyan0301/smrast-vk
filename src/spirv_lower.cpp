@@ -4934,6 +4934,8 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     }
 
     ss << "vec4 sm_safe_f16(vec4 v) { bvec4 bad = bvec4(isnan(v.x)||isinf(v.x), isnan(v.y)||isinf(v.y), isnan(v.z)||isinf(v.z), isnan(v.w)||isinf(v.w)); return clamp(mix(v, vec4(0.0), bad), vec4(-65504.0), vec4(65504.0)); }\n";
+    ss << "uint sm_f32_to_f16_rtz(float v) { uint u = floatBitsToUint(v); uint s = (u >> 16u) & 0x8000u; uint a = u & 0x7FFFFFFFu; uint e = a >> 23u; if (e < 113u) return s | uint(abs(v) * 16777216.0); return s | ((e - 112u) << 10u) | ((a >> 13u) & 0x3FFu); }\n";
+    ss << "uint sm_pack_f16x2_rtz(vec2 v) { return sm_f32_to_f16_rtz(v.x) | (sm_f32_to_f16_rtz(v.y) << 16u); }\n";
     if (need_logic_op) {
         ss << "uint sm_logic_op(uint op, uint s, uint d) {\n"
            << "    if (op == 0u)  return 0u;\n"
@@ -4982,7 +4984,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "uint sm_pack_u32_fmt(vec4 c, uint fc) {\n"
            << "    if (fc == 5u)  return sm_f32_to_uf11(c.r) | (sm_f32_to_uf11(c.g) << 11u) | (sm_f32_to_uf10(c.b) << 22u);\n"
            << "    if (fc == 6u)  return floatBitsToUint((isnan(c.r) || isinf(c.r)) ? 0.0 : c.r);\n"
-           << "    if (fc == 7u)  return packHalf2x16(sm_safe_f16(c).rg);\n"
+           << "    if (fc == 7u)  return sm_pack_f16x2_rtz(sm_safe_f16(c).rg);\n"
            << "    if (fc == 9u)  { vec4 cl = clamp(c, 0.0, 1.0); return uint(round(cl.r*1023.0)) | (uint(round(cl.g*1023.0))<<10u) | (uint(round(cl.b*1023.0))<<20u) | (uint(round(cl.a*3.0))<<30u); }\n"
            << "    if (fc == 11u) return uint(c.r);\n"
            << "    if (fc == 12u) return packSnorm4x8(clamp(c, -1.0, 1.0));\n"
@@ -5222,10 +5224,10 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             else if (kfc == 1) apply_u32_lop("packUnorm4x8(clamp(out_c, 0.0, 1.0).bgra)", true);
             else if (kfc == 2) { ss << ind << "{ vec4 c = clamp(out_c, 0.0, 1.0); c.rgb = vec3(sm_lin_to_srgb(c.r), sm_lin_to_srgb(c.g), sm_lin_to_srgb(c.b));\n"; apply_u32_lop("packUnorm4x8(c)", false); ss << ind << "}\n"; }
             else if (kfc == 3) { ss << ind << "{ vec4 c = clamp(out_c, 0.0, 1.0); c.rgb = vec3(sm_lin_to_srgb(c.r), sm_lin_to_srgb(c.g), sm_lin_to_srgb(c.b));\n"; apply_u32_lop("packUnorm4x8(c.bgra)", true); ss << ind << "}\n"; }
-            else if (kfc == 4) ss << ind << "{ vec4 s16 = sm_safe_f16(out_c); " << buf << "[rpidx*2u] = packHalf2x16(s16.rg); " << buf << "[rpidx*2u+1u] = packHalf2x16(s16.ba); }\n";
+            else if (kfc == 4) ss << ind << "{ vec4 s16 = sm_safe_f16(out_c); " << buf << "[rpidx*2u] = sm_pack_f16x2_rtz(s16.rg); " << buf << "[rpidx*2u+1u] = sm_pack_f16x2_rtz(s16.ba); }\n";
             else if (kfc == 5) ss << ind << buf << "[rpidx] = sm_f32_to_uf11(out_c.r) | (sm_f32_to_uf11(out_c.g) << 11u) | (sm_f32_to_uf10(out_c.b) << 22u);\n";
             else if (kfc == 6) ss << ind << buf << "[rpidx] = floatBitsToUint((isnan(out_c.r) || isinf(out_c.r)) ? 0.0 : out_c.r);\n";
-            else if (kfc == 7) ss << ind << buf << "[rpidx] = packHalf2x16(sm_safe_f16(out_c).rg);\n";
+            else if (kfc == 7) ss << ind << buf << "[rpidx] = sm_pack_f16x2_rtz(sm_safe_f16(out_c).rg);\n";
             else if (kfc == 8) ss << ind << buf << "[rpidx*4u]=floatBitsToUint(out_c.r); " << buf << "[rpidx*4u+1u]=floatBitsToUint(out_c.g); " << buf << "[rpidx*4u+2u]=floatBitsToUint(out_c.b); " << buf << "[rpidx*4u+3u]=floatBitsToUint(out_c.a);\n";
             else if (kfc == 9) { ss << ind << "{ vec4 cl = clamp(out_c, 0.0, 1.0); uint sw9 = uint(round(cl.r*1023.0))|(uint(round(cl.g*1023.0))<<10u)|(uint(round(cl.b*1023.0))<<20u)|(uint(round(cl.a*3.0))<<30u);\n";
                 if (hints.logic_op_en) ss << ind << buf << "[rpidx] = sm_logic_op(" << hints.logic_op << "u, sw9, " << buf << "[rpidx]); }\n";
@@ -5248,13 +5250,13 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             else if (kfc == 21) ss << ind << "{ uint sh=(rpidx&3u)<<3u; uint v8=uint(int(round(clamp(out_c.r,-1.0,1.0)*127.0)))&0xFFu; " << (hints.logic_op_en ? ("v8=sm_logic_op(" + std::to_string(hints.logic_op) + "u,v8,(" + buf + "[rpidx>>2u]>>sh)&0xFFu)&0xFFu; ") : "") << "atomicAnd(" << buf << "[rpidx>>2u],~(0xFFu<<sh)); atomicOr(" << buf << "[rpidx>>2u],v8<<sh); }\n";
             else if (kfc == 18) ss << ind << "{ uint sh=(rpidx&1u)<<4u; uint v16=(uint(round(clamp(out_c.r,0.0,1.0)*255.0))&0xFFu)|((uint(round(clamp(out_c.g,0.0,1.0)*255.0))&0xFFu)<<8u); " << (hints.logic_op_en ? ("v16=sm_logic_op(" + std::to_string(hints.logic_op) + "u,v16,(" + buf + "[rpidx>>1u]>>sh)&0xFFFFu)&0xFFFFu; ") : "") << "atomicAnd(" << buf << "[rpidx>>1u],~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u],v16<<sh); }\n";
             else if (kfc == 22) ss << ind << "{ uint sh=(rpidx&1u)<<4u; uint v16=(uint(int(round(clamp(out_c.r,-1.0,1.0)*127.0)))&0xFFu)|((uint(int(round(clamp(out_c.g,-1.0,1.0)*127.0)))&0xFFu)<<8u); " << (hints.logic_op_en ? ("v16=sm_logic_op(" + std::to_string(hints.logic_op) + "u,v16,(" + buf + "[rpidx>>1u]>>sh)&0xFFFFu)&0xFFFFu; ") : "") << "atomicAnd(" << buf << "[rpidx>>1u],~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u],v16<<sh); }\n";
-            else if (kfc == 19) ss << ind << "{ uint sh=(rpidx&1u)<<4u; uint v16=packHalf2x16(vec2(sm_safe_f16(out_c).r,0.0))&0xFFFFu; atomicAnd(" << buf << "[rpidx>>1u],~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u],v16<<sh); }\n";
+            else if (kfc == 19) ss << ind << "{ uint sh=(rpidx&1u)<<4u; uint v16=sm_f32_to_f16_rtz(sm_safe_f16(out_c).r)&0xFFFFu; atomicAnd(" << buf << "[rpidx>>1u],~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u],v16<<sh); }\n";
             else if (kfc == 20) ss << ind << "{ uint sh=(rpidx&1u)<<4u; uint v16=uint(round(clamp(out_c.r,0.0,1.0)*65535.0))&0xFFFFu; " << (hints.logic_op_en ? ("v16=sm_logic_op(" + std::to_string(hints.logic_op) + "u,v16,(" + buf + "[rpidx>>1u]>>sh)&0xFFFFu)&0xFFFFu; ") : "") << "atomicAnd(" << buf << "[rpidx>>1u],~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u],v16<<sh); }\n";
             else if (kfc == 23) ss << ind << "{ uint sh=(rpidx&1u)<<4u; uint v16=uint(int(round(clamp(out_c.r,-1.0,1.0)*32767.0)))&0xFFFFu; " << (hints.logic_op_en ? ("v16=sm_logic_op(" + std::to_string(hints.logic_op) + "u,v16,(" + buf + "[rpidx>>1u]>>sh)&0xFFFFu)&0xFFFFu; ") : "") << "atomicAnd(" << buf << "[rpidx>>1u],~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u],v16<<sh); }\n";
             else if (kfc == 31) ss << ind << "{ uint sh=(rpidx&1u)<<4u; vec3 c=clamp(out_c.rgb,0.0,1.0); uint v16=(uint(round(c.r*31.0))<<11u)|(uint(round(c.g*63.0))<<5u)|uint(round(c.b*31.0)); " << (hints.logic_op_en ? ("v16=sm_logic_op(" + std::to_string(hints.logic_op) + "u,v16,(" + buf + "[rpidx>>1u]>>sh)&0xFFFFu)&0xFFFFu; ") : "") << "atomicAnd(" << buf << "[rpidx>>1u],~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u],v16<<sh); }\n";
             else if (kfc == 32) ss << ind << "{ uint sh=(rpidx&1u)<<4u; vec4 c=clamp(out_c,0.0,1.0); uint v16=(uint(round(c.r*15.0))<<12u)|(uint(round(c.g*15.0))<<8u)|(uint(round(c.b*15.0))<<4u)|uint(round(c.a*15.0)); " << (hints.logic_op_en ? ("v16=sm_logic_op(" + std::to_string(hints.logic_op) + "u,v16,(" + buf + "[rpidx>>1u]>>sh)&0xFFFFu)&0xFFFFu; ") : "") << "atomicAnd(" << buf << "[rpidx>>1u],~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u],v16<<sh); }\n";
         } else {
-            ss << ind << "if (fc == 4u)       { vec4 s16 = sm_safe_f16(out_c); " << buf << "[rpidx*2u] = packHalf2x16(s16.rg); " << buf << "[rpidx*2u+1u] = packHalf2x16(s16.ba); }\n";
+            ss << ind << "if (fc == 4u)       { vec4 s16 = sm_safe_f16(out_c); " << buf << "[rpidx*2u] = sm_pack_f16x2_rtz(s16.rg); " << buf << "[rpidx*2u+1u] = sm_pack_f16x2_rtz(s16.ba); }\n";
             ss << ind << "else if (fc == 10u) { " << buf << "[rpidx*2u] = floatBitsToUint(out_c.r); " << buf << "[rpidx*2u+1u] = floatBitsToUint(out_c.g); }\n";
             ss << ind << "else if (fc == 15u) { " << buf << "[rpidx*2u] = packUnorm2x16(clamp(out_c.rg,0.0,1.0)); " << buf << "[rpidx*2u+1u] = packUnorm2x16(clamp(out_c.ba,0.0,1.0)); }\n";
             ss << ind << "else if (fc == 16u) { " << buf << "[rpidx*2u] = packSnorm2x16(clamp(out_c.rg,-1.0,1.0)); " << buf << "[rpidx*2u+1u] = packSnorm2x16(clamp(out_c.ba,-1.0,1.0)); }\n";
@@ -5263,7 +5265,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             ss << ind << "else if (fc == 21u) { uint sh=(rpidx&3u)<<3u; uint v8=uint(int(round(clamp(out_c.r,-1.0,1.0)*127.0)))&0xFFu; atomicAnd(" << buf << "[rpidx>>2u], ~(0xFFu<<sh)); atomicOr(" << buf << "[rpidx>>2u], v8<<sh); }\n";
             ss << ind << "else if (fc == 18u) { uint sh=(rpidx&1u)<<4u; uint v16=(uint(round(clamp(out_c.r,0.0,1.0)*255.0))&0xFFu)|((uint(round(clamp(out_c.g,0.0,1.0)*255.0))&0xFFu)<<8u); atomicAnd(" << buf << "[rpidx>>1u], ~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u], v16<<sh); }\n";
             ss << ind << "else if (fc == 22u) { uint sh=(rpidx&1u)<<4u; uint v16=(uint(int(round(clamp(out_c.r,-1.0,1.0)*127.0)))&0xFFu)|((uint(int(round(clamp(out_c.g,-1.0,1.0)*127.0)))&0xFFu)<<8u); atomicAnd(" << buf << "[rpidx>>1u], ~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u], v16<<sh); }\n";
-            ss << ind << "else if (fc == 19u) { uint sh=(rpidx&1u)<<4u; uint v16=packHalf2x16(vec2(sm_safe_f16(out_c).r,0.0))&0xFFFFu; atomicAnd(" << buf << "[rpidx>>1u], ~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u], v16<<sh); }\n";
+            ss << ind << "else if (fc == 19u) { uint sh=(rpidx&1u)<<4u; uint v16=sm_f32_to_f16_rtz(sm_safe_f16(out_c).r)&0xFFFFu; atomicAnd(" << buf << "[rpidx>>1u], ~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u], v16<<sh); }\n";
             ss << ind << "else if (fc == 20u) { uint sh=(rpidx&1u)<<4u; uint v16=uint(round(clamp(out_c.r,0.0,1.0)*65535.0))&0xFFFFu; atomicAnd(" << buf << "[rpidx>>1u], ~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u], v16<<sh); }\n";
             ss << ind << "else if (fc == 23u) { uint sh=(rpidx&1u)<<4u; uint v16=uint(int(round(clamp(out_c.r,-1.0,1.0)*32767.0)))&0xFFFFu; atomicAnd(" << buf << "[rpidx>>1u], ~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u], v16<<sh); }\n";
             ss << ind << "else if (fc == 31u) { uint sh=(rpidx&1u)<<4u; vec3 c=clamp(out_c.rgb,0.0,1.0); uint v16=(uint(round(c.r*31.0))<<11u)|(uint(round(c.g*63.0))<<5u)|uint(round(c.b*31.0)); atomicAnd(" << buf << "[rpidx>>1u], ~(0xFFFFu<<sh)); atomicOr(" << buf << "[rpidx>>1u], v16<<sh); }\n";

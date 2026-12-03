@@ -344,7 +344,18 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
         float dzdx = (-(s2.y - s1.y) * z0 - (s0.y - s2.y) * z1 - (s1.y - s0.y) * z2) * inv_area;
         float dzdy = ( (s2.x - s1.x) * z0 + (s0.x - s2.x) * z1 + (s1.x - s0.x) * z2) * inv_area;
         float max_slope = max(abs(dzdx), abs(dzdy));
-        float bias = g_dbias_const * 5.9604645e-8 + g_dbias_slope * max_slope;
+        float db_r = 5.9604645e-8; // 2^-24 (D24_UNORM)
+        if ((g_flags & 524288u) != 0u) {
+            // Vulkan §25.8.3 D32_SFLOAT: r = 2^(max_exp(|z0|,|z1|,|z2|) - 23)
+            float mz = max(abs(z0), max(abs(z1), abs(z2)));
+            uint eb = (floatBitsToUint(mz) >> 23u) & 0xFFu;
+            if (eb > 23u)      db_r = uintBitsToFloat((eb - 23u) << 23u);
+            else if (eb >= 1u) db_r = uintBitsToFloat(1u << (eb - 1u));
+            else               db_r = uintBitsToFloat(1u);
+        } else if ((g_flags & 1048576u) != 0u) {
+            db_r = 1.52587890625e-5; // 2^-16 (D16_UNORM)
+        }
+        float bias = g_dbias_const * db_r + g_dbias_slope * max_slope;
         if (g_dbias_clamp > 0.0) bias = min(bias, g_dbias_clamp);
         else if (g_dbias_clamp < 0.0) bias = max(bias, g_dbias_clamp);
         z0 += bias; z1 += bias; z2 += bias;

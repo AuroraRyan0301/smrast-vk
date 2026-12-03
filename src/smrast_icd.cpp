@@ -9389,7 +9389,7 @@ static inline uint32_t sm_sp_ovf_rounds() {
         if (getenv("SMRAST_NO_SP_OVF") != nullptr) return 0u;
         const char* s = getenv("SMRAST_SP_OVF_ROUNDS");
         if (s && s[0]) return (uint32_t)std::clamp(atoi(s), 0, 4);
-        return 2u; // Round 0 + 2 sparse continuation rounds = 18 exact layers (up to 4 = 30 via env!)
+        return 4u; // Round 0 + 4 sparse continuation rounds = 30 exact layers (0 WGs when Round 0 solves depth!)
     }();
     return kOvfRounds;
 }
@@ -11110,7 +11110,8 @@ static bool sm_wave_prep_fip_nanite(SmCommandBuffer* scb, const std::vector<SmDr
                          ? sm_clamp_kdp_to_vis(kDiscardPeelsNanite, B0.W, B0.H, vis_cap_px_wn) : 1u;
     const bool greater_wins = (fine_dop == 4u || fine_dop == 6u);
     const bool depth_only_atomic = is_discard && !B0.has_col_rt && B0.eff_dwrite && !B0.eff_stest &&
-                                   (fine_dop == 1u || fine_dop == 3u || fine_dop == 4u || fine_dop == 6u);
+                                   (fine_dop == 1u || fine_dop == 3u || fine_dop == 4u || fine_dop == 6u) &&
+                                   !sm_sp_ovf_fits(S, B0.tx * B0.ty, true, false, kDP);
 
     bool any_ind = false;
     uint32_t K = 0u, common_stride = B0.vert_stride_vec4;
@@ -11194,7 +11195,7 @@ static bool sm_wave_prep_fip_nanite(SmCommandBuffer* scb, const std::vector<SmDr
     }
     static const bool kNoVsSortNanite = (getenv("SMRAST_NO_VS_SORT") != nullptr);
     const bool nanite_vs_sort_ok = !B0.has_col_rt ||
-        (((B0.fine_rflags & 8u) != 0u) && (fine_dop == 1u || fine_dop == 3u || fine_dop == 4u || fine_dop == 6u));
+        (((B0.fine_rflags & 8u) != 0u) && (fine_dop == 1u || fine_dop == 4u));
     if (!kNoVsSortNanite && nanite_vs_sort_ok && K >= 4u) {
         bool already_sorted = true;
         if (can_hopper_fip) {
@@ -11293,7 +11294,8 @@ static bool sm_wave_prep_fip_nanite(SmCommandBuffer* scb, const std::vector<SmDr
         for (uint32_t i = 0; i < K; ++i) {
             const auto& d = *dptrs[i];
             uint32_t m = dmats[i];
-            const bool need_vstride = (d.vs_owner_pipe ? d.vs_owner_pipe->vert_stride_vec4 : mats[m]->vert_stride_vec4) != common_stride;
+            const bool need_vstride = (mats[m]->vert_stride_vec4 != common_stride) ||
+                                      (d.vs_owner_pipe && d.vs_owner_pipe->vert_stride_vec4 != common_stride);
             if (need_vstride || (!any_ind && cv_p != d.clip_vert_base)) {
                 auto* vup = reinterpret_cast<SmVsParamsUBO*>((uint8_t*)dev->rast.vs_ubo_ptr + d.vs_slot * sizeof(SmVsParamsUBO));
                 if (need_vstride) vup->vert_stride_vec4 = common_stride;
@@ -12765,7 +12767,8 @@ static void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmD
                                        : ((is_discard && !equal_disc_1lay) ? sm_clamp_kdp_to_vis(kDiscardPeelsNanite, B0.W, B0.H, vis_cap_px_nm) : 1u);
     const bool greater_wins = (fine_dop == 4u || fine_dop == 6u);
     const bool depth_only_atomic = is_discard && !B0.has_col_rt && B0.eff_dwrite && !B0.eff_stest &&
-                                   (fine_dop == 1u || fine_dop == 3u || fine_dop == 4u || fine_dop == 6u);
+                                   (fine_dop == 1u || fine_dop == 3u || fine_dop == 4u || fine_dop == 6u) &&
+                                   !sm_sp_ovf_fits(S, B0.tx * B0.ty, true, false, kDP);
 
     bool any_ind = false;
     uint32_t K = 0;
@@ -12832,7 +12835,7 @@ static void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmD
         static const bool kNoVsSortNanite = (getenv("SMRAST_NO_VS_SORT") != nullptr);
         const uint8_t* pbase_nm = scb->batch_push_pool.empty() ? nullptr : scb->batch_push_pool.data();
         const bool nanite_vs_sort_ok = !B0.has_col_rt ||
-            (((B0.fine_rflags & 8u) != 0u) && (fine_dop == 1u || fine_dop == 3u || fine_dop == 4u || fine_dop == 6u));
+            (((B0.fine_rflags & 8u) != 0u) && (fine_dop == 1u || fine_dop == 4u));
         if (!kNoVsSortNanite && nanite_vs_sort_ok && K >= 4u) {
             std::vector<uint32_t> perm(K);
             for (uint32_t i = 0; i < K; ++i) perm[i] = i;
@@ -14033,7 +14036,7 @@ static void sm_flush_draw_batch(SmCommandBuffer* scb, bool rotate_slot) {
                     groups.push_back({false, &bi, {}, bi.slot_id});
                     continue;
                 }
-                if (!bi.hiz_ds) {
+                if (!bi.hiz_ds || bi.eff_stest) {
                     claimed[i] = 1u;
                     groups.push_back({false, &bi, {}, bi.slot_id});
                     continue;
@@ -14054,7 +14057,7 @@ static void sm_flush_draw_batch(SmCommandBuffer* scb, bool rotate_slot) {
                     auto& bj = scb->rp_buckets[j];
                     if (!bj.active || bj.fs_has_discard || bj.is_blend_peel || bj.draws.empty()) continue;
                     if (!bj.fs_owner_pipe || !bj.fs_owner_pipe->fs_comp_pipe) continue;
-                    if (bj.slot_id != bi.slot_id ||
+                    if (bj.slot_id != bi.slot_id || bj.eff_stest ||
                         bj.W != bi.W || bj.H != bi.H || bj.bin_ds != bi.bin_ds || bj.fine_ds != bi.fine_ds ||
                         bj.hiz_ds != bi.hiz_ds || bj.dep_img != bi.dep_img ||
                         (bj.fine_rflags & kFineMask) != (bi.fine_rflags & kFineMask) ||
@@ -15740,7 +15743,13 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
     rflags |= (((uint32_t)eff_dop & 7u) << 4u);
     rflags |= ((bin_topo_code & 7u) << 8u);
     if (!pipe->depth_clip)                 rflags |= 2048u;
-    if (eff_dbias_active)                  rflags |= 4096u;
+    if (eff_dbias_active) {
+        rflags |= 4096u;
+        if (dep_img->format == VK_FORMAT_D32_SFLOAT || dep_img->format == VK_FORMAT_D32_SFLOAT_S8_UINT)
+            rflags |= 524288u;  // bit19: D32_SFLOAT depth bias r = 2^(max_exp - 23)
+        else if (dep_img->format == VK_FORMAT_D16_UNORM || dep_img->format == VK_FORMAT_D16_UNORM_S8_UINT)
+            rflags |= 1048576u; // bit20: D16_UNORM depth bias r = 2^-16
+    }
     if (use_prebin_hiz)                    rflags |= 8192u;
     if (pipe->vs_writes_point_size)        rflags |= 16384u;
     if (direct_2d)                         rflags |= 32768u;

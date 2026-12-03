@@ -246,7 +246,24 @@ PT_NO_FLIP:
     sub.f32 %f29, %f9,  %f7;  fma.rn.f32 %f28, %f29, %f15, %f28;
     mul.f32 %f28, %f28, %f26; abs.f32 %f28, %f28; // |dzdy|
     max.f32 %f27, %f27, %f28;
-    mul.f32 %f28, dbias_const, 0f33800000; // 5.9604645e-8
+    mov.f32 %f28, 0f33800000; // 2^-24 (D24_UNORM)
+    and.b32 %r8, g_flags, 1048576; setp.ne.u32 %p2, %r8, 0;
+    @%p2 mov.f32 %f28, 0f37800000; // 2^-16 (D16_UNORM)
+    and.b32 %r8, g_flags, 524288;  setp.ne.u32 %p2, %r8, 0;
+    @!%p2 bra PT_U_DB_GOT_R;
+    abs.f32 %f28, %f13; abs.f32 %f29, %f14; max.f32 %f28, %f28, %f29;
+    abs.f32 %f29, %f15; max.f32 %f28, %f28, %f29;
+    mov.b32 %r8, %f28; bfe.u32 %r8, %r8, 23, 8;
+    setp.gt.u32 %p1, %r8, 23;
+    @%p1 sub.u32 %r8, %r8, 23;
+    @%p1 shl.b32 %r8, %r8, 23;
+    @!%p1 setp.ge.u32 %p2, %r8, 1;
+    @!%p1 sub.u32 %r8, %r8, 1;
+    @!%p1 shl.b32 %r8, 1, %r8;
+    @!%p1 selp.u32 %r8, %r8, 1, %p2;
+    mov.b32 %f28, %r8;
+PT_U_DB_GOT_R:
+    mul.f32 %f28, dbias_const, %f28;
     fma.rn.f32 %f28, dbias_slope, %f27, %f28;
     setp.gt.f32 %p2, dbias_clamp, 0f00000000;
     @!%p2 bra PT_DB_NEG;

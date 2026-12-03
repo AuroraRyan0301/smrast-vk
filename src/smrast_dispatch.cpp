@@ -48,7 +48,7 @@ constexpr uint16_t kOpPhi = 245;
 constexpr uint16_t kOpKill = 252;
 constexpr uint16_t kOpReturnValue = 254;
 constexpr uint16_t kOpTerminateInvocation = 4416;
-constexpr uint16_t kOpDemoteToHelperInvocation = 5338;
+constexpr uint16_t kOpDemoteToHelperInvocation = 5380;
 constexpr uint16_t kOpBeginInvocationInterlockEXT = 5364;
 
 // Atomic opcodes (Core + EXT_shader_atomic_float)
