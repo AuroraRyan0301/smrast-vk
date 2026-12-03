@@ -508,6 +508,7 @@ static constexpr uint32_t SM_DC_IDX_MEGA_DONE    = 4816u; // init 0; self-reset 
 static constexpr uint32_t SM_DC_IDX_BYTE_OFF     = 4817u; // single-draw idx_buf_offset
 static constexpr uint32_t SM_DC_OVF_FS_HDR_EXT   = 4832u; // 4 extra surviving-hit FS headers (ovf round 5..8): 4832, 4836, 4840, 4844
 static constexpr uint32_t SM_DC_PEEL_HDR_EXT     = 4848u; // 4 extra peel headers (ovf round 5..8): 4848, 4852, 4856, 4860
+static constexpr uint32_t SM_DC_M4_YSLICE_DONE   = 4864u; // 32 atomic self-clearing tile completion counters for Mode 4 Y-slice depth-only draws (4864..4895)
 // v1.5 / v2.0 Per-Layer Nanite Multi-FS indirect dispatch headers (128 materials!)
 //   Layer 0: 5120..5631 (128 * 4 words), d2m: 5632..6143 (512 words = 2048 draws * 1B),
 //   Layers 1..5: 6144..8703 (5 * 512 words) — well inside 65536-word ind_disp_buf.

@@ -9389,9 +9389,18 @@ static inline uint32_t sm_sp_ovf_rounds() {
         if (getenv("SMRAST_NO_SP_OVF") != nullptr) return 0u;
         const char* s = getenv("SMRAST_SP_OVF_ROUNDS");
         if (s && s[0]) return (uint32_t)std::clamp(atoi(s), 0, 8);
-        return 8u; // Round 0 + 8 sparse continuation rounds = 54 exact layers (0 WGs on rounds already solved!)
+        return 8u; // Round 0 + 8 sparse continuation rounds = 54 exact discard layers (0 WGs on rounds already solved!)
     }();
     return kOvfRounds;
+}
+static inline uint32_t sm_sp_ovf_rounds_blend() {
+    static const uint32_t kBlendOvfRounds = []() -> uint32_t {
+        if (getenv("SMRAST_NO_SP_OVF") != nullptr) return 0u;
+        const char* s = getenv("SMRAST_SP_OVF_BLEND_ROUNDS");
+        if (s && s[0]) return (uint32_t)std::clamp(atoi(s), 0, 8);
+        return 4u; // Round 0 + 4 sparse continuation rounds = 30 exact blend layers (avoids 8-round barrier tax on hundreds of particle draws while staying 30-layer lossless!)
+    }();
+    return kBlendOvfRounds;
 }
 static inline uint32_t sm_sp_ovf_peel_hdr(uint32_t r) {
     return (r <= 4u) ? (SM_DC_PEEL_HDR_BASE + (r - 1u) * 4u) : (SM_DC_PEEL_HDR_EXT + (r - 5u) * 4u);
@@ -9405,8 +9414,9 @@ static inline uint32_t sm_sp_ovf_sel_bits(uint32_t sel) {
 static inline uint32_t sm_sp_ovf_clean_base(uint32_t num_tiles, bool is_nanite, bool per_layer, uint32_t sp_k) {
     return (is_nanite ? (1u + (per_layer ? sp_k : 1u) * SM_NANITE_MAX_MATS) : 2u) * num_tiles;
 }
-static inline bool sm_sp_ovf_fits(const SmRasterSlot& S, uint32_t num_tiles, bool is_nanite, bool per_layer, uint32_t sp_k) {
-    if (sm_sp_ovf_rounds() == 0u || sp_k < 2u || sp_k > 6u || num_tiles == 0u) return false;
+static inline bool sm_sp_ovf_fits(const SmRasterSlot& S, uint32_t num_tiles, bool is_nanite, bool per_layer, uint32_t sp_k, bool is_blend = false) {
+    const uint32_t nr = is_blend ? sm_sp_ovf_rounds_blend() : sm_sp_ovf_rounds();
+    if (nr == 0u || sp_k < 2u || sp_k > 6u || num_tiles == 0u) return false;
     uint64_t clean_base = (uint64_t)sm_sp_ovf_clean_base(num_tiles, is_nanite, per_layer, sp_k);
     uint64_t extra_sl = is_nanite ? 3ULL : 4ULL; // Nanite reuses per-mat active_tiles slices!
     return (clean_base + extra_sl * (uint64_t)num_tiles) <= (uint64_t)S.cap_active_tiles;
@@ -12390,7 +12400,7 @@ static void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
         const uint32_t nt = B.tx * B.ty;
         const bool b_ovf = !batch_compact_stn && !is_single_small &&
                            (B.is_indirect || B.accum_tris > sp_k) &&
-                           sm_sp_ovf_fits(S, nt, false, false, sp_k);
+                           sm_sp_ovf_fits(S, nt, false, false, sp_k, true);
         const uint32_t b_clean_base = b_ovf ? sm_sp_ovf_clean_base(nt, false, false, sp_k) : 0u;
         uint32_t ovf_slot = B.fs_slot;
         if (b_ovf) {
@@ -12432,7 +12442,7 @@ static void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
         dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf,
                                     batch_compact_stn ? ((VkDeviceSize)SM_DC_PEEL_HDR_BASE * 4u) : 32u);
         if (b_ovf) {
-            const uint32_t n_ovf = sm_sp_ovf_rounds();
+            const uint32_t n_ovf = sm_sp_ovf_rounds_blend();
             emit_bin_to_indirect_barrier(scb);
             for (uint32_t r = 1u; r <= n_ovf; ++r) {
                 const uint32_t pp = (r - 1u) & 1u;
@@ -12970,12 +12980,13 @@ static void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmD
     // and dispatches from its own indirect header (5120 / 6144+...), skipping 70-90% empty Layer 1..5 tiles!
     const bool per_layer_nanite = ((is_blend_peel || (is_discard && !equal_disc_1lay && !depth_only_atomic)) && kDP > 1u &&
                                    ((uint64_t)(1u + kDP * SM_NANITE_MAX_MATS) * (uint64_t)num_tiles <= (uint64_t)S.cap_active_tiles));
+    const uint32_t n_ovf_nm     = is_blend_peel ? sm_sp_ovf_rounds_blend() : sm_sp_ovf_rounds();
     const bool nanite_ovf_ok    = ((is_blend_peel || (is_discard && !equal_disc_1lay && !depth_only_atomic)) &&
                                    (any_ind || total_t > kDP) &&
-                                   sm_sp_ovf_fits(S, num_tiles, true, per_layer_nanite, kDP));
+                                   sm_sp_ovf_fits(S, num_tiles, true, per_layer_nanite, kDP, is_blend_peel));
     const uint32_t nanite_clean_base = nanite_ovf_ok ? sm_sp_ovf_clean_base(num_tiles, true, per_layer_nanite, kDP) : 0u;
     const uint32_t nanite_topo_packed = (M & 0xFFu) | (per_layer_nanite ? ((kDP & 0xFu) << 8u) : 0u) |
-                                        (nanite_ovf_ok ? ((sm_sp_ovf_rounds() & 0xFu) << 12u) : 0u);
+                                        (nanite_ovf_ok ? ((n_ovf_nm & 0xFu) << 12u) : 0u);
     uint32_t lay_slots[6][SM_NANITE_MAX_MATS];
     for (uint32_t m = 0; m < M; ++m) {
         if ((!is_discard && !is_blend_peel) || equal_disc_1lay || depth_only_atomic) {
@@ -13107,7 +13118,7 @@ static void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmD
         if (nanite_ovf_ok) {
             sm_zero_peel_hdrs_buf(dev, scb->real_cb, S.ind_disp_buf);
             uint32_t ovf_nl = per_layer_nanite ? kDP : 1u;
-            for (uint32_t r = 0u; r < sm_sp_ovf_rounds(); ++r) {
+            for (uint32_t r = 0u; r < n_ovf_nm; ++r) {
                 for (uint32_t lay = 0u; lay < ovf_nl; ++lay)
                     dev->fn.CmdUpdateBuffer(scb->real_cb, S.ind_disp_buf,
                         (VkDeviceSize)(SM_DC_NANITE_OVF_BASE + r * SM_DC_NANITE_OVF_RSTRIDE + lay * SM_DC_NANITE_LAY_STRIDE) * 4u, M * 16u, mdisp_init);
@@ -13506,7 +13517,7 @@ static void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmD
     }
     if (nanite_ovf_ok) {
         // PASS 4.5: Lossless Sparse-Tile Overflow Continuation for NaniteDiscard & NaniteBlend (0 WGs when Round 0 solved depth!)
-        const uint32_t n_ovf = sm_sp_ovf_rounds();
+        const uint32_t n_ovf = n_ovf_nm;
         const uint32_t ovf_pm = is_blend_peel ? 5u : 4u;
         const uint32_t ovf_base_f2 = B0.fine_rflags2 | 65536u | (per_layer_nanite ? 131072u : 0u) |
                                      (is_blend_peel ? 2u : 0u) | ((kDP & 7u) << 13u);
@@ -13978,6 +13989,35 @@ static void sm_flush_draw_batch(SmCommandBuffer* scb, bool rotate_slot) {
 
         // 1) Opaque geometry FIRST: coalesce depth-only opaque buckets & Nanite Multi-FS color buckets!
         if (kEnableNanite && pers_mega && scb->rp_buckets.size() >= 2u) {
+            // Exact lossless stencil-write-only check for Opaque Nanite Multi-FS coalescing:
+            //   mode 0: no stencil test/write (or compareOp==ALWAYS + all ops KEEP / writeMask==0)
+            //   mode 1: compareOp==ALWAYS, failOp==KEEP, depthFailOp==KEEP on both faces (Fine never tests/mutates stencil;
+            //           ONLY the winning frontmost triangle executes FS with its own per-material stencil cfg/ref!)
+            //   mode -1: actual stencil test / RMW op / depthFailOp!=KEEP -> never coalesce into Opaque Nanite.
+            auto stn_opaque_nanite_info = [](const SmDrawBatch& b, uint32_t& out_wm, bool& out_uncond_ow) -> int {
+                out_wm = 0u; out_uncond_ow = false;
+                if (!b.eff_stest) return 0;
+                auto chk_face = [](uint32_t cfg, uint32_t& wm, bool& ow, bool& noop) -> bool {
+                    uint32_t cmp   = cfg & 7u;
+                    uint32_t sfail = (cfg >> 3u) & 7u;
+                    uint32_t pass  = (cfg >> 6u) & 7u;
+                    uint32_t dfail = (cfg >> 9u) & 7u;
+                    wm = (cfg >> 24u) & 0xFFu;
+                    if (cmp != (uint32_t)VK_COMPARE_OP_ALWAYS ||
+                        sfail != (uint32_t)VK_STENCIL_OP_KEEP ||
+                        dfail != (uint32_t)VK_STENCIL_OP_KEEP) return false;
+                    noop = (wm == 0u || pass == (uint32_t)VK_STENCIL_OP_KEEP);
+                    ow   = noop || (pass == (uint32_t)VK_STENCIL_OP_REPLACE || pass == (uint32_t)VK_STENCIL_OP_ZERO);
+                    return true;
+                };
+                uint32_t fwm = 0u, bwm = 0u;
+                bool fow = false, bow = false, fnoop = false, bnoop = false;
+                if (!chk_face(b.stn_front_cfg, fwm, fow, fnoop) || !chk_face(b.stn_back_cfg, bwm, bow, bnoop)) return -1;
+                if (fnoop && bnoop) return 0;
+                out_wm = fwm;
+                out_uncond_ow = fow && bow && (fwm == bwm) && !fnoop && !bnoop;
+                return 1;
+            };
             std::vector<SmDrawBatch*> grp;
             grp.reserve(SM_NANITE_MAX_MATS);
             for (size_t i = 0; i < scb->rp_buckets.size(); ++i) {
@@ -14046,7 +14086,10 @@ static void sm_flush_draw_batch(SmCommandBuffer* scb, bool rotate_slot) {
                     groups.push_back({false, &bi, {}, bi.slot_id});
                     continue;
                 }
-                if (!bi.hiz_ds || bi.eff_stest) {
+                uint32_t i_stn_wm = 0u;
+                bool i_stn_ow = false;
+                const int i_stn_mode = stn_opaque_nanite_info(bi, i_stn_wm, i_stn_ow);
+                if (!bi.hiz_ds || i_stn_mode < 0) {
                     claimed[i] = 1u;
                     groups.push_back({false, &bi, {}, bi.slot_id});
                     continue;
@@ -14067,7 +14110,14 @@ static void sm_flush_draw_batch(SmCommandBuffer* scb, bool rotate_slot) {
                     auto& bj = scb->rp_buckets[j];
                     if (!bj.active || bj.fs_has_discard || bj.is_blend_peel || bj.draws.empty()) continue;
                     if (!bj.fs_owner_pipe || !bj.fs_owner_pipe->fs_comp_pipe) continue;
-                    if (bj.slot_id != bi.slot_id || bj.eff_stest ||
+                    uint32_t j_stn_wm = 0u;
+                    bool j_stn_ow = false;
+                    const int j_stn_mode = stn_opaque_nanite_info(bj, j_stn_wm, j_stn_ow);
+                    const bool stn_compat = (j_stn_mode == i_stn_mode) &&
+                        (i_stn_mode == 0 ||
+                         (bj.stn_front_cfg == bi.stn_front_cfg && bj.stn_back_cfg == bi.stn_back_cfg && bj.stn_refs == bi.stn_refs) ||
+                         (i_stn_ow && j_stn_ow && j_stn_wm == i_stn_wm));
+                    if (bj.slot_id != bi.slot_id || !stn_compat ||
                         bj.W != bi.W || bj.H != bi.H || bj.bin_ds != bi.bin_ds || bj.fine_ds != bi.fine_ds ||
                         bj.hiz_ds != bi.hiz_ds || bj.dep_img != bi.dep_img ||
                         (bj.fine_rflags & kFineMask) != (bi.fine_rflags & kFineMask) ||
@@ -15469,7 +15519,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
     uint32_t s_slot_extra_cfg = 0u;
     const bool s_sp_bpeel_ovf = (!can_batch && !is_light_mark && blend_peel && use_sp_bpeel && !single_compact_stn &&
                                  (is_indirect || use_emit || total_tris > max_bpeels_cur) &&
-                                 sm_sp_ovf_fits(S, tx * ty, false, false, max_bpeels_cur));
+                                 sm_sp_ovf_fits(S, tx * ty, false, false, max_bpeels_cur, true));
     const uint32_t s_bp_clean_base = s_sp_bpeel_ovf ? sm_sp_ovf_clean_base(tx * ty, false, false, max_bpeels_cur) : 0u;
     if (!can_batch && !is_light_mark) {
         if (blend_peel) {
@@ -17155,7 +17205,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
                                             single_compact_stn ? ((VkDeviceSize)SM_DC_PEEL_HDR_BASE * 4u) : 32u);
             }
             if (s_sp_bpeel_ovf) {
-                const uint32_t n_ovf = sm_sp_ovf_rounds();
+                const uint32_t n_ovf = sm_sp_ovf_rounds_blend();
                 const uint32_t nt = tx * ty;
                 emit_bin_to_indirect_barrier(scb);
                 for (uint32_t r = 1u; r <= n_ovf; ++r) {
@@ -17289,7 +17339,17 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
                 dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, single_fs_pl,
                                               pipe->layout->sm_set_index + 1u, 1, &dev->rast.bindless_ds, 0, nullptr);
             }
-            dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, 32u);
+            const bool m4_yslice_ok = (!any_col_rt && !any_blend && eff_dwrite && !eff_stest &&
+                                       !pipe->fs_sem.has_side_effects() && !is_indirect &&
+                                       (eff_dop == VK_COMPARE_OP_LESS || eff_dop == VK_COMPARE_OP_LESS_OR_EQUAL ||
+                                        eff_dop == VK_COMPARE_OP_GREATER || eff_dop == VK_COMPARE_OP_GREATER_OR_EQUAL) &&
+                                       tx * ty > 0u && tx * ty <= 32u && total_tris >= 1024u);
+            if (m4_yslice_ok) {
+                const uint32_t y_slices = (tx * ty <= 16u) ? 4u : 2u;
+                dev->fn.CmdDispatch(scb->real_cb, tx * ty, y_slices, 1u);
+            } else {
+                dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, 32u);
+            }
             emit_pure_compute_barrier(scb);
         }
     } else {

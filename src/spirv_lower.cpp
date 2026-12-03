@@ -5833,7 +5833,11 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         if (!is_quad_mode && uses_frag_depth && hints.depth_test_en) {
             ss << "        if (sm_keep && (sm_fs.extra_cfg & 32u) != 0u && (sm_fs.stencil_enable & 3u) != 3u) {\n";
             ss << "            uint ldop = (sm_fs.extra_cfg >> 6u) & 7u;\n";
-            ss << "            if (!sm_depth_cmp(clamp(sm_gl_FragDepth, 0.0, 1.0), uintBitsToFloat(sm_depth_px[pidx]), ldop)) sm_keep = false;\n";
+            if (in_m4) {
+                ss << "            if (!sm_depth_cmp(clamp(sm_gl_FragDepth, 0.0, 1.0), fb_ref_d, ldop)) sm_keep = false;\n";
+            } else {
+                ss << "            if (!sm_depth_cmp(clamp(sm_gl_FragDepth, 0.0, 1.0), uintBitsToFloat(sm_depth_px[pidx]), ldop)) sm_keep = false;\n";
+            }
             ss << "        }\n";
         }
         ss << "        if (sm_keep) {\n";
@@ -5841,15 +5845,19 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             ss << "            sm_passed_occ = true;\n";
             if (sp_peel_capable || in_m4) ss << "            sm_px_kept = true;\n";
             if (hints.depth_write_en) {
-                ss << "            if (sm_fs.depth_write != 0u) {\n";
-                ss << "                uint sm_zu = floatBitsToUint(" << (uses_frag_depth ? "clamp(sm_gl_FragDepth, 0.0, 1.0)" : "pz") << ");\n";
-                ss << "                if ((sm_fs.mat_filter_id & 0x40000000u) != 0u) {\n";
-                ss << "                    if ((sm_fs.mat_filter_id & 0x20000000u) != 0u) atomicMax(sm_depth_px[pidx], sm_zu);\n";
-                ss << "                    else                                           atomicMin(sm_depth_px[pidx], sm_zu);\n";
-                ss << "                } else {\n";
-                ss << "                    sm_depth_px[pidx] = sm_zu;\n";
-                ss << "                }\n";
-                ss << "            }\n";
+                if (in_m4 && uses_frag_depth && !early_any_blend && !fs_has_side_effects) {
+                    ss << "            if (sm_fs.depth_write != 0u) fb_depth_dirty = true;\n";
+                } else {
+                    ss << "            if (sm_fs.depth_write != 0u) {\n";
+                    ss << "                uint sm_zu = floatBitsToUint(" << (uses_frag_depth ? "clamp(sm_gl_FragDepth, 0.0, 1.0)" : "pz") << ");\n";
+                    ss << "                if ((sm_fs.mat_filter_id & 0x40000000u) != 0u) {\n";
+                    ss << "                    if ((sm_fs.mat_filter_id & 0x20000000u) != 0u) atomicMax(sm_depth_px[pidx], sm_zu);\n";
+                    ss << "                    else                                           atomicMin(sm_depth_px[pidx], sm_zu);\n";
+                    ss << "                } else {\n";
+                    ss << "                    sm_depth_px[pidx] = sm_zu;\n";
+                    ss << "                }\n";
+                    ss << "            }\n";
+                }
             }
         }
         for (const auto& io : outputs) {
@@ -6215,7 +6223,8 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     // =========================================================================
     if (enable_m4) {
         ss << "    if (SM_FS_MODE == 4u) {\n";
-        ss << "        uint sm_tile_id = sm_active_tiles[sm_fs.peel_in_base + gl_WorkGroupID.x];\n";
+        ss << "        bool fb_yslice = (gl_NumWorkGroups.y > 1u);\n";
+        ss << "        uint sm_tile_id = fb_yslice ? gl_WorkGroupID.x : sm_active_tiles[sm_fs.peel_in_base + gl_WorkGroupID.x];\n";
         ss << "        uvec2 p = uvec2((sm_tile_id % sm_fs.tiles_x) * 16u + lx, (sm_tile_id / sm_fs.tiles_x) * 16u + ly);\n";
         ss << "        bool in_bounds = (p.x < sm_fs.width && p.y < sm_fs.height);\n";
         ss << "        uint pidx = in_bounds ? (p.y * sm_fs.width + p.x) : 0u;\n";
@@ -6225,14 +6234,17 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "        uint fb_max_tpt = sm_fs.qv_vb0_stride;\n";
         ss << "        if (tid == 0u) {\n";
         ss << "            sm_q_ntri = min(_fb_tc.w[sm_tile_id], fb_max_tpt);\n";
-        ss << "            _fb_tc.w[sm_tile_id] = 0u;\n";
-        ss << "            _fb_tc.w[sm_fs.qv_vb1_stride + 8u + sm_tile_id] = 0u;\n";
+        ss << "            if (!fb_yslice) {\n";
+        ss << "                _fb_tc.w[sm_tile_id] = 0u;\n";
+        ss << "                _fb_tc.w[sm_fs.qv_vb1_stride + 8u + sm_tile_id] = 0u;\n";
+        ss << "            }\n";
         ss << "        }\n";
         ss << "        barrier();\n";
         ss << "        uint sm_fb_total = sm_q_ntri;\n";
         ss << "        if (sm_fb_total == 0u) return;\n";
         ss << "        uint bin_base = sm_tile_id * fb_max_tpt;\n";
-        ss << "        bool fb_use_sort = (sm_fb_total <= 2048u);\n";
+        ss << "        bool fb_depth_only_comm = " << ((uses_frag_depth && !early_any_blend && !fs_has_side_effects) ? "((sm_fs.rt_active_mask == 0u) && ((sm_fs.stencil_enable & 3u) != 3u))" : "false") << ";\n";
+        ss << "        bool fb_use_sort = !fb_depth_only_comm && !fb_yslice && (sm_fb_total <= 2048u);\n";
         ss << "        if (fb_use_sort) {\n";
         ss << "            uint n_pow2 = 1u;\n";
         ss << "            while (n_pow2 < sm_fb_total) n_pow2 <<= 1u;\n";
@@ -6268,12 +6280,15 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "        bool sm_nanite_blay = false;\n";
         ss << "        bool sm_passed_occ = false;\n";
         ss << "        bool sm_px_kept = false;\n";
+        ss << "        bool fb_depth_dirty = false;\n";
         ss << "        uint64_t orig_vis = 0xFFFFFFFFFFFFFFFFul;\n";
         for (int rti : bacc_rts) {
             ss << "        vec4 sm_bacc_" << rti << " = vec4(0.0);\n";
             ss << "        bool sm_bacc_v_" << rti << " = false;\n";
         }
-        ss << "        for (uint fb_base = 0u; fb_base < sm_fb_total; fb_base += 64u) {\n";
+        ss << "        uint fb_base_start = fb_yslice ? (gl_WorkGroupID.y * 64u) : 0u;\n";
+        ss << "        uint fb_base_step  = fb_yslice ? (gl_NumWorkGroups.y * 64u) : 64u;\n";
+        ss << "        for (uint fb_base = fb_base_start; fb_base < sm_fb_total; fb_base += fb_base_step) {\n";
         ss << "            uint fb_cnt = min(64u, sm_fb_total - fb_base);\n";
         ss << "            if (tid < fb_cnt) {\n";
         ss << "                uint _btid = fb_use_sort ? sm_fb_tids[fb_base + tid] : _fb_tb.w[bin_base + fb_base + tid];\n";
@@ -6324,7 +6339,29 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "                    if (fb_db_en) fb_px_en = in_bounds && (fb_ref_d >= sm_fs.depth_bounds.x && fb_ref_d <= sm_fs.depth_bounds.y);\n";
         ss << "                }\n";
         ss << "            }\n";
-        ss << "            if (fb_base + 64u < sm_fb_total) barrier();\n";
+        ss << "            if (fb_base + fb_base_step < sm_fb_total) barrier();\n";
+        ss << "        }\n";
+        if (uses_frag_depth && !early_any_blend && !fs_has_side_effects && hints.depth_write_en) {
+            ss << "        if (fb_depth_dirty && sm_fs.depth_write != 0u) {\n";
+            ss << "            uint sm_zu = floatBitsToUint(fb_ref_d);\n";
+            ss << "            if (fb_yslice) {\n";
+            ss << "                uint ldop = (sm_fs.extra_cfg >> 6u) & 7u;\n";
+            ss << "                if (ldop == 4u || ldop == 6u) atomicMax(sm_depth_px[pidx], sm_zu);\n";
+            ss << "                else                          atomicMin(sm_depth_px[pidx], sm_zu);\n";
+            ss << "            } else {\n";
+            ss << "                sm_depth_px[pidx] = sm_zu;\n";
+            ss << "            }\n";
+            ss << "        }\n";
+        }
+        ss << "        if (fb_yslice) {\n";
+        ss << "            barrier();\n";
+        ss << "            if (tid == 0u && sm_tile_id < 32u) {\n";
+        ss << "                if (atomicAdd(sm_disp_cmds[4864u + sm_tile_id], 1u) + 1u == gl_NumWorkGroups.y) {\n";
+        ss << "                    _fb_tc.w[sm_tile_id] = 0u;\n";
+        ss << "                    _fb_tc.w[sm_fs.qv_vb1_stride + 8u + sm_tile_id] = 0u;\n";
+        ss << "                    sm_disp_cmds[4864u + sm_tile_id] = 0u;\n";
+        ss << "                }\n";
+        ss << "            }\n";
         ss << "        }\n";
         for (int rti : bacc_rts) {
             std::string buf = "sm_col" + std::to_string(rti);
