@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <em><strong>SMRast-VK</strong> turns <strong>any compute-only datacenter GPU</strong> into a real-time Vulkan 1.3 / DX11 / DX12 graphics engine &mdash; running <strong>Assassin's Creed Unity at ~60 FPS</strong> (<code>58.4&ndash;67.7 FPS</code>, ~14,500 draws/frame) purely on GPU compute SMs with <strong>zero hardware rasterizers, zero ROPs, and zero RT cores</strong>.</em>
+  <em><strong>SMRast-VK</strong> is a general-purpose software rasterizer ICD that turns <strong>any compute-only datacenter GPU</strong> into a real-time Vulkan 1.3 / DX11 / DX12 engine for AAA games and 3D workloads &mdash; reaching <strong>~60 FPS in Assassin's Creed Unity</strong> (<code>58.4&ndash;67.7 FPS</code>, ~14,500 draws/frame) purely on GPU compute SMs with <strong>zero hardware rasterizers, zero ROPs, and zero RT cores</strong>.</em>
 </p>
 
 ---
@@ -176,7 +176,18 @@ DISPLAY=:99 vkcube --width 800 --height 600 --c 60
 
 ---
 
-## Documentation, Roadmap & License
+## Roadmap: Next Up — Pure-Compute Software Ray Tracing
+
+With pure-compute rasterization reaching 60 FPS on dense AAA games and sub-1-LSB parity against hardware Vulkan, the next major milestone is **Pure-Compute Software Ray Tracing** on compute-only datacenter GPUs (zero RT Cores required):
+- **`VK_KHR_acceleration_structure`**: GPU-driven BLAS/TLAS BVH construction and refit (LBVH / PLOC / wide BVH) over 64-bit BDA.
+- **`VK_KHR_ray_query`**: SPIR-V lowering of `OpRayQuery*` instructions into SMEM-assisted compute BVH traversal for inline RT shadows, reflections, and GI inside any graphics or compute shader.
+- **`VK_KHR_ray_tracing_pipeline`**: Wavefront compute lowering of `RGEN` / `RMISS` / `RCHIT` / `RAHIT` / `RINT` stages and Shader Binding Tables (SBT), enabling full hybrid Software Rasterization + Software Ray Tracing on any datacenter GPU.
+
+See **[ROADMAP.md](ROADMAP.md)** for full details.
+
+---
+
+## Documentation & License
 
 - **Architecture & Engineering Notes**: [ARCHITECTURE.md](ARCHITECTURE.md) · [docs/ARCHITECTURE_AND_NOTES.md](docs/ARCHITECTURE_AND_NOTES.md) · [docs/CTS_DASHBOARD.md](docs/CTS_DASHBOARD.md)
 - **Roadmap, Changelog & Contributing**: [ROADMAP.md](ROADMAP.md) · [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md)
