@@ -44,10 +44,14 @@ void run_tile(uint tx, uint ty) {
     vec2 s0 = ts.v0.xy, s1 = ts.v1.xy, s2 = ts.v2.xy;
     vec4 e0 = make_edge(s1, s2);
     vec4 e1 = make_edge(s2, s0);
-    float l0 = (e0.z * (fy - e0.y) - e0.w * (fx - e0.x)) * ts.area.x;
-    float l1 = (e1.z * (fy - e1.y) - e1.w * (fx - e1.x)) * ts.area.x;
-    float l2 = 1.0 - l0 - l1;
-    float pz = clamp(ts.v0.z + (ts.v1.z - ts.v0.z) * l1 + (ts.v2.z - ts.v0.z) * l2, 0.0, 1.0);
+    precise float ev0 = fma(-e0.w, fx - e0.x, e0.z * (fy - e0.y));
+    precise float ev1 = fma(-e1.w, fx - e1.x, e1.z * (fy - e1.y));
+    precise float l0 = ev0 * ts.area.x;
+    precise float l1 = ev1 * ts.area.x;
+    precise float l2 = (1.0 - l0) - l1;
+    precise float dz1 = ts.v1.z - ts.v0.z;
+    precise float dz2 = ts.v2.z - ts.v0.z;
+    precise float pz = clamp(fma(l2, dz2, fma(l1, dz1, ts.v0.z)), 0.0, 1.0);
     sm_depth_px[pidx] = pz;
 }
 

@@ -970,9 +970,12 @@ CR_NO_DB:
     setp.ne.u32 %p18, %r54, 0; // direct_depth_curast (zero-visbuf direct atomic u32 on depth_buf!)
     ld.param.u64 %rd12, [p_depth];
     ld.param.u64 %rd13, [p_vis];
-    // Hoist dz1, dz2 outside pixel loop (%f46/%f47 tri_min/max_z are dead once in CuRast!)
+    // Hoist dz1, dz2 & negated edge-w outside pixel loop (0-ULP bit-identical to hopper_dpx_fine_v17!)
     sub.f32 %f46, %f40, %f39;
     sub.f32 %f47, %f41, %f39;
+    neg.f32 %f53, %f53;
+    neg.f32 %f57, %f57;
+    neg.f32 %f61, %f61;
     mov.u32 %r71, 0;
     mov.s32 %rs16, %rs10;
 CR_Y_LOOP:
@@ -987,17 +990,17 @@ CR_X_LOOP:
     setp.gt.s32 %p1, %rs17, %rs9; @%p1 bra CR_Y_NEXT;
     cvt.rn.f32.s32 %f66, %rs17; add.f32 %f66, %f66, 0.5;
 
-    sub.f32 %f67, %f66, %f50; mul.f32 %f67, %f53, %f67; sub.f32 %f67, %f63, %f67;
+    sub.f32 %f67, %f66, %f50; fma.rn.f32 %f67, %f53, %f67, %f63;
     @%p15  setp.lt.f32 %p1, %f67, 0.0;
     @!%p15 setp.le.f32 %p1, %f67, 0.0;
     @%p1 bra CR_X_NEXT;
 
-    sub.f32 %f13, %f66, %f54; mul.f32 %f13, %f57, %f13; sub.f32 %f13, %f64, %f13;
+    sub.f32 %f13, %f66, %f54; fma.rn.f32 %f13, %f57, %f13, %f64;
     @%p16  setp.lt.f32 %p1, %f13, 0.0;
     @!%p16 setp.le.f32 %p1, %f13, 0.0;
     @%p1 bra CR_X_NEXT;
 
-    sub.f32 %f14, %f66, %f58; mul.f32 %f14, %f61, %f14; sub.f32 %f14, %f65, %f14;
+    sub.f32 %f14, %f66, %f58; fma.rn.f32 %f14, %f61, %f14, %f65;
     @%p17  setp.lt.f32 %p1, %f14, 0.0;
     @!%p17 setp.le.f32 %p1, %f14, 0.0;
     @%p1 bra CR_X_NEXT;

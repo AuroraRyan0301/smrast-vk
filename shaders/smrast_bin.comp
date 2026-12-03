@@ -208,23 +208,24 @@ void rasterize_overflow_tri_in_tile(uint tid, TriSetup ts, vec4 e0, vec4 e1, vec
     bool tl2 = is_top_left(ts.v1.xy - ts.v0.xy);
     float inv_area = ts.area.x;
     float z0 = ts.v0.z, z1 = ts.v1.z, z2 = ts.v2.z;
+    precise float dz1 = z1 - z0, dz2 = z2 - z0;
     for (int py = y0; py <= y1; ++py) {
         float fy = float(py) + 0.5;
-        float ry0 = e0.z * (fy - e0.y);
-        float ry1 = e1.z * (fy - e1.y);
-        float ry2 = e2.z * (fy - e2.y);
+        precise float ry0 = e0.z * (fy - e0.y);
+        precise float ry1 = e1.z * (fy - e1.y);
+        precise float ry2 = e2.z * (fy - e2.y);
         for (int px = x0; px <= x1; ++px) {
             float fx = float(px) + 0.5;
-            float ev0 = ry0 - e0.w * (fx - e0.x);
+            precise float ev0 = fma(-e0.w, fx - e0.x, ry0);
             if (tl0 ? (ev0 < 0.0) : (ev0 <= 0.0)) continue;
-            float ev1 = ry1 - e1.w * (fx - e1.x);
+            precise float ev1 = fma(-e1.w, fx - e1.x, ry1);
             if (tl1 ? (ev1 < 0.0) : (ev1 <= 0.0)) continue;
-            float ev2 = ry2 - e2.w * (fx - e2.x);
+            precise float ev2 = fma(-e2.w, fx - e2.x, ry2);
             if (tl2 ? (ev2 < 0.0) : (ev2 <= 0.0)) continue;
-            float l0 = ev0 * inv_area;
-            float l1 = ev1 * inv_area;
-            float l2 = 1.0 - l0 - l1;
-            float d = clamp(z0 + (z1 - z0) * l1 + (z2 - z0) * l2, 0.0, 1.0);
+            precise float l0 = ev0 * inv_area;
+            precise float l1 = ev1 * inv_area;
+            precise float l2 = (1.0 - l0) - l1;
+            precise float d = clamp(fma(l2, dz2, fma(l1, dz1, z0)), 0.0, 1.0);
             if (!(d >= 0.0 && d <= 1.0)) continue;
             uint pidx = uint(py) * pc.width + uint(px);
             float cur_depth = uintBitsToFloat(depth_u32[pidx]);
@@ -258,6 +259,26 @@ void emit_interp_vert(uint dst_idx, uint ia, uint ib, float t) {
     }
 }
 
+// Exact IEEE-754 round-to-nearest-even reciprocal & division (0-ULP match with PTX rcp.rn.f32 / div.rn.f32).
+// Vulkan SPIR-V compilers lower even `precise float r = 1.0 / x` to MUFU.RCP (±1-2 ULP).
+// Two Markstein FMA Newton-Raphson residual steps guarantee bit-exact RN(1/x) in pure FP32.
+float sm_rcp_rn(float x) {
+    precise float r = 1.0 / x;
+    precise float e0 = fma(-x, r, 1.0);
+    r = fma(r, e0, r);
+    precise float e1 = fma(-x, r, 1.0);
+    r = fma(r, e1, r);
+    return r;
+}
+
+float sm_div_rn(float a, float b) {
+    precise float r = sm_rcp_rn(b);
+    precise float q = a * r;
+    precise float rem = fma(-b, q, a);
+    q = fma(r, rem, q);
+    return q;
+}
+
 void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec4 c1, vec4 c2) {
     if (!(c0.w > 1e-6 && c1.w > 1e-6 && c2.w > 1e-6)) return;
     if (any(isnan(c0)) || any(isnan(c1)) || any(isnan(c2)) ||
@@ -270,18 +291,22 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
         (c0.y >  c0.w && c1.y >  c1.w && c2.y >  c2.w) ||
         (!depth_clamp && c0.z > c0.w && c1.z > c1.w && c2.z > c2.w)) return;
 
-    float invw0 = 1.0 / c0.w;
-    float invw1 = 1.0 / c1.w;
-    float invw2 = 1.0 / c2.w;
+    // Canonical IEEE-754 0-ULP invariant triangle setup (bit-identical to Hopper PTX rcp.rn.f32 + fma.rn.f32!)
+    precise float invw0 = sm_rcp_rn(c0.w);
+    precise float invw1 = sm_rcp_rn(c1.w);
+    precise float invw2 = sm_rcp_rn(c2.w);
 
-    vec2 s0 = round(vec2(g_vp_x + (c0.x * invw0 * 0.5 + 0.5) * g_vp_w,
-                         g_vp_y + (c0.y * invw0 * 0.5 + 0.5) * g_vp_h) * 256.0) * 0.00390625;
-    vec2 s1 = round(vec2(g_vp_x + (c1.x * invw1 * 0.5 + 0.5) * g_vp_w,
-                         g_vp_y + (c1.y * invw1 * 0.5 + 0.5) * g_vp_h) * 256.0) * 0.00390625;
-    vec2 s2 = round(vec2(g_vp_x + (c2.x * invw2 * 0.5 + 0.5) * g_vp_w,
-                         g_vp_y + (c2.y * invw2 * 0.5 + 0.5) * g_vp_h) * 256.0) * 0.00390625;
+    precise float s0x = roundEven(fma(fma(c0.x * invw0, 0.5, 0.5), g_vp_w, g_vp_x) * 256.0) * 0.00390625;
+    precise float s0y = roundEven(fma(fma(c0.y * invw0, 0.5, 0.5), g_vp_h, g_vp_y) * 256.0) * 0.00390625;
+    precise float s1x = roundEven(fma(fma(c1.x * invw1, 0.5, 0.5), g_vp_w, g_vp_x) * 256.0) * 0.00390625;
+    precise float s1y = roundEven(fma(fma(c1.y * invw1, 0.5, 0.5), g_vp_h, g_vp_y) * 256.0) * 0.00390625;
+    precise float s2x = roundEven(fma(fma(c2.x * invw2, 0.5, 0.5), g_vp_w, g_vp_x) * 256.0) * 0.00390625;
+    precise float s2y = roundEven(fma(fma(c2.y * invw2, 0.5, 0.5), g_vp_h, g_vp_y) * 256.0) * 0.00390625;
+    vec2 s0 = vec2(s0x, s0y), s1 = vec2(s1x, s1y), s2 = vec2(s2x, s2y);
 
-    float area = (s1.x - s0.x) * (s2.y - s0.y) - (s1.y - s0.y) * (s2.x - s0.x);
+    precise float a_dx1 = s1.x - s0.x, a_dy2 = s2.y - s0.y;
+    precise float a_neg = -((s1.y - s0.y) * (s2.x - s0.x));
+    precise float area = fma(a_dx1, a_dy2, a_neg);
     if (!(abs(area) >= 1e-6)) return;
 
     bool front_cw = (g_flags & 4u) != 0u;
@@ -294,9 +319,10 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
         prim_id = uint(floatBitsToInt(clip_verts[i0 * pc.vert_stride_vec4 + 15u].z));
     }
 
-    float z0 = g_vp_min_d + (c0.z * invw0) * (g_vp_max_d - g_vp_min_d);
-    float z1 = g_vp_min_d + (c1.z * invw1) * (g_vp_max_d - g_vp_min_d);
-    float z2 = g_vp_min_d + (c2.z * invw2) * (g_vp_max_d - g_vp_min_d);
+    precise float z_span = g_vp_max_d - g_vp_min_d;
+    precise float z0 = fma(c0.z * invw0, z_span, g_vp_min_d);
+    precise float z1 = fma(c1.z * invw1, z_span, g_vp_min_d);
+    precise float z2 = fma(c2.z * invw2, z_span, g_vp_min_d);
 
     if (area < 0.0) {
         vec2 ts = s1; s1 = s2; s2 = ts;
@@ -312,7 +338,7 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
     int maxy = min(g_sc_y1 - 1, int(floor(clamp(max(s0.y, max(s1.y, s2.y)), -16384.0, 32768.0) - 0.5)));
     if (minx > maxx || miny > maxy) return;
 
-    float inv_area = 1.0 / area;
+    precise float inv_area = sm_rcp_rn(area);
 
     if ((g_flags & 4096u) != 0u) {
         float dzdx = (-(s2.y - s1.y) * z0 - (s0.y - s2.y) * z1 - (s1.y - s0.y) * z2) * inv_area;
@@ -427,25 +453,25 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
     if (is_direct_dep) {
         bool greater_wins = (dop == 4u || dop == 6u);
         bool tl0 = is_top_left(s2 - s1), tl1 = is_top_left(s0 - s2), tl2 = is_top_left(s1 - s0);
-        float dz1 = z1 - z0, dz2 = z2 - z0;
+        precise float dz1 = z1 - z0, dz2 = z2 - z0;
         for (int py = miny; py <= maxy; ++py) {
             float fy = float(py) + 0.5;
-            float ry0 = e0.z * (fy - e0.y);
-            float ry1 = e1.z * (fy - e1.y);
-            float ry2 = e2.z * (fy - e2.y);
+            precise float ry0 = e0.z * (fy - e0.y);
+            precise float ry1 = e1.z * (fy - e1.y);
+            precise float ry2 = e2.z * (fy - e2.y);
             uint row_base = uint(py) * pc.width;
             for (int px = minx; px <= maxx; ++px) {
                 float fx = float(px) + 0.5;
-                float ev0 = ry0 - e0.w * (fx - e0.x);
+                precise float ev0 = fma(-e0.w, fx - e0.x, ry0);
                 if (tl0 ? (ev0 < 0.0) : (ev0 <= 0.0)) continue;
-                float ev1 = ry1 - e1.w * (fx - e1.x);
+                precise float ev1 = fma(-e1.w, fx - e1.x, ry1);
                 if (tl1 ? (ev1 < 0.0) : (ev1 <= 0.0)) continue;
-                float ev2 = ry2 - e2.w * (fx - e2.x);
+                precise float ev2 = fma(-e2.w, fx - e2.x, ry2);
                 if (tl2 ? (ev2 < 0.0) : (ev2 <= 0.0)) continue;
-                float l0 = ev0 * inv_area;
-                float l1 = ev1 * inv_area;
-                float l2 = 1.0 - l0 - l1;
-                float d = clamp(z0 + dz1 * l1 + dz2 * l2, 0.0, 1.0);
+                precise float l0 = ev0 * inv_area;
+                precise float l1 = ev1 * inv_area;
+                precise float l2 = (1.0 - l0) - l1;
+                precise float d = clamp(fma(l2, dz2, fma(l1, dz1, z0)), 0.0, 1.0);
                 if (d >= 0.0 && d <= 1.0) {
                     uint pidx = row_base + uint(px);
                     uint old_u = depth_u32[pidx];
@@ -472,25 +498,25 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
     if (is_curast) {
         bool greater_wins = (dop == 4u || dop == 6u);
         bool tl0 = is_top_left(s2 - s1), tl1 = is_top_left(s0 - s2), tl2 = is_top_left(s1 - s0);
-        float dz1 = z1 - z0, dz2 = z2 - z0;
+        precise float dz1 = z1 - z0, dz2 = z2 - z0;
         bool wrote_any = false;
         for (int py = miny; py <= maxy; ++py) {
             float fy = float(py) + 0.5;
-            float ry0 = e0.z * (fy - e0.y);
-            float ry1 = e1.z * (fy - e1.y);
-            float ry2 = e2.z * (fy - e2.y);
+            precise float ry0 = e0.z * (fy - e0.y);
+            precise float ry1 = e1.z * (fy - e1.y);
+            precise float ry2 = e2.z * (fy - e2.y);
             for (int px = minx; px <= maxx; ++px) {
                 float fx = float(px) + 0.5;
-                float ev0 = ry0 - e0.w * (fx - e0.x);
+                precise float ev0 = fma(-e0.w, fx - e0.x, ry0);
                 if (tl0 ? (ev0 < 0.0) : (ev0 <= 0.0)) continue;
-                float ev1 = ry1 - e1.w * (fx - e1.x);
+                precise float ev1 = fma(-e1.w, fx - e1.x, ry1);
                 if (tl1 ? (ev1 < 0.0) : (ev1 <= 0.0)) continue;
-                float ev2 = ry2 - e2.w * (fx - e2.x);
+                precise float ev2 = fma(-e2.w, fx - e2.x, ry2);
                 if (tl2 ? (ev2 < 0.0) : (ev2 <= 0.0)) continue;
-                float l0 = ev0 * inv_area;
-                float l1 = ev1 * inv_area;
-                float l2 = 1.0 - l0 - l1;
-                float d = clamp(z0 + dz1 * l1 + dz2 * l2, 0.0, 1.0);
+                precise float l0 = ev0 * inv_area;
+                precise float l1 = ev1 * inv_area;
+                precise float l2 = (1.0 - l0) - l1;
+                precise float d = clamp(fma(l2, dz2, fma(l1, dz1, z0)), 0.0, 1.0);
                 if (!(d >= 0.0 && d <= 1.0)) continue;
                 uint pidx = uint(py) * pc.width + uint(px);
                 float cur_depth = uintBitsToFloat(depth_u32[pidx]);
@@ -808,8 +834,8 @@ void run_one_tri(uint tid, uint meta_idx, bool small_coop, uint eff_tpi, uint ef
                 n_out++;
             }
             if (a_in != b_in && n_out < 16u) {
-                float denom = da - db;
-                float t = (abs(denom) > 1e-12) ? clamp(da / denom, 0.0, 1.0) : 0.5;
+                precise float denom = da - db;
+                precise float t = (abs(denom) > 1e-12) ? clamp(sm_div_rn(da, denom), 0.0, 1.0) : 0.5;
                 uint vslot = small_coop ? atomicAdd(s_clip_v, 1u) : atomicAdd(tile_counts[meta_idx], 1u);
                 if (vslot >= 900000u) return;
                 uint nv = pc.extra_vert_base + vslot;

@@ -221,13 +221,14 @@ static VkPipeline make_pipe(const Ctx& C, VkPipelineLayout pl, VkShaderModule vs
 }
 
 static std::vector<uint8_t> run_and_readback(Ctx& C, const char* dump_name,
-                                             const std::function<void(VkCommandBuffer)>& rec) {
+                                             const std::function<void(VkCommandBuffer)>& rec,
+                                             float clear_depth = 1.0f) {
     VK_CHK(vkResetCommandBuffer(C.cb, 0));
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
     VK_CHK(vkBeginCommandBuffer(C.cb, &bi));
     VkClearValue clears[2];
     clears[0].color = {{0.05f, 0.07f, 0.11f, 1.0f}};
-    clears[1].depthStencil = {1.0f, 0u};
+    clears[1].depthStencil = {clear_depth, 0u};
     VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, C.rp, C.fb, {{0, 0}, {C.W, C.H}}, 2, clears};
     vkCmdBeginRenderPass(C.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
     rec(C.cb);
@@ -718,6 +719,115 @@ void main() {
         vkDestroyBuffer(C.dev, vb_o.buf, nullptr); vkFreeMemory(C.dev, vb_o.mem, nullptr);
     }
 
-    printf("[test_lossless_diff] SUMMARY: %d/5 PASS (%d failures)\n", 5 - failures, failures);
+    // -------------------------------------------------------------------------
+    // Case 6: UE4 Reverse-Z Depth Prepass (64 tris -> Hopper PTX) vs BasePass
+    //         (24 tris -> small_tri_coop GLSL smrast_bin + 8 tris -> Fused Quad)
+    //         under strict VK_COMPARE_OP_EQUAL! Any ±1 ULP depth divergence
+    //         rejects pixels and leaves dark clear-color voids/zebra stripes.
+    // -------------------------------------------------------------------------
+    {
+        VkPipeline pipe_revz_prepass = make_pipe(C, pl, vs_m, fs_op_m, true, true, VK_COMPARE_OP_GREATER_OR_EQUAL,
+                                                 false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, false, false, stn_noop, stn_noop);
+        VkPipeline pipe_revz_base_eq = make_pipe(C, pl, vs_m, fs_op_m, true, false, VK_COMPARE_OP_EQUAL,
+                                                 false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, true, false, stn_noop, stn_noop);
+        auto make_persp_vtx = [](float ndc_x, float ndc_y, float r, float g, float b) -> Vtx {
+            // Non-power-of-two perspective W (1.37..39.7) + sloped Reverse-Z (0.04..0.96)
+            float w = 1.37f + 19.31f * (ndc_x + 1.0f) + 9.73f * (ndc_y + 1.0f) + 2.19f * ndc_x * ndc_y;
+            float ndc_z = 0.51f + 0.27f * ndc_x - 0.19f * ndc_y + 0.03f * ndc_x * ndc_y;
+            return Vtx{ndc_x * w, ndc_y * w, ndc_z * w, w, r, g, b, 1.0f, 0, 0, 0, 0};
+        };
+        auto emit_grid = [&](std::vector<Vtx>& dst, int nx, int ny, float x0, float x1, float y0, float y1,
+                             float r, float g, float b) {
+            for (int iy = 0; iy < ny; ++iy) {
+                for (int ix = 0; ix < nx; ++ix) {
+                    float ax = x0 + (x1 - x0) * (float)ix / (float)nx;
+                    float bx = x0 + (x1 - x0) * (float)(ix + 1) / (float)nx;
+                    float ay = y0 + (y1 - y0) * (float)iy / (float)ny;
+                    float by = y0 + (y1 - y0) * (float)(iy + 1) / (float)ny;
+                    Vtx v00 = make_persp_vtx(ax, ay, r, g, b);
+                    Vtx v10 = make_persp_vtx(bx, ay, r, g, b);
+                    Vtx v01 = make_persp_vtx(ax, by, r, g, b);
+                    Vtx v11 = make_persp_vtx(bx, by, r, g, b);
+                    dst.push_back(v00); dst.push_back(v10); dst.push_back(v11);
+                    dst.push_back(v00); dst.push_back(v11); dst.push_back(v01);
+                }
+            }
+        };
+        std::vector<Vtx> v_top24, v_bot8, v_prepass64;
+        // Top half: 6x2 quads = 24 triangles (hits small_tri_coop GLSL smrast_bin.comp!)
+        emit_grid(v_top24, 6, 2, -0.875f, 0.875f, -0.875f, 0.0f, 0.15f, 0.92f, 0.25f);
+        // Bottom half: 2x2 quads = 8 triangles (hits Fused Quad / is_single_small!)
+        emit_grid(v_bot8,  2, 2, -0.875f, 0.875f,  0.0f,   0.875f, 0.22f, 0.72f, 0.95f);
+        // Prepass: all 32 triangles + 32 corner tris = 64 triangles (>24 -> Hopper PTX Bin + Fine!)
+        v_prepass64.insert(v_prepass64.end(), v_top24.begin(), v_top24.end());
+        v_prepass64.insert(v_prepass64.end(), v_bot8.begin(), v_bot8.end());
+        for (int k = 0; k < 32; ++k) {
+            float ox = -0.99f + 0.001f * (float)(k & 7);
+            float oy = -0.99f + 0.001f * (float)(k >> 3);
+            v_prepass64.push_back(make_persp_vtx(ox,          oy,          0.5f, 0.5f, 0.5f));
+            v_prepass64.push_back(make_persp_vtx(ox + 0.008f, oy,          0.5f, 0.5f, 0.5f));
+            v_prepass64.push_back(make_persp_vtx(ox,          oy + 0.008f, 0.5f, 0.5f, 0.5f));
+        }
+        BufObj vb_pre = make_buf(C.pd, C.dev, v_prepass64.size() * sizeof(Vtx), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+        BufObj vb_t24 = make_buf(C.pd, C.dev, v_top24.size() * sizeof(Vtx), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+        BufObj vb_b8  = make_buf(C.pd, C.dev, v_bot8.size() * sizeof(Vtx), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+        memcpy(vb_pre.ptr, v_prepass64.data(), v_prepass64.size() * sizeof(Vtx));
+        memcpy(vb_t24.ptr, v_top24.data(), v_top24.size() * sizeof(Vtx));
+        memcpy(vb_b8.ptr,  v_bot8.data(),  v_bot8.size() * sizeof(Vtx));
+
+        auto px_a = run_and_readback(C, "case6_prepass_24vs64_eq", [&](VkCommandBuffer cb) {
+            float pc[4] = {0, 0, 0, 0};
+            VkDeviceSize off = 0;
+            vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, pc);
+            // Pass 1: Depth Prepass (64 tris -> Hopper PTX Bin + Fine)
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_revz_prepass);
+            vkCmdBindVertexBuffers(cb, 0, 1, &vb_pre.buf, &off);
+            vkCmdDraw(cb, (uint32_t)v_prepass64.size(), 1, 0, 0);
+            // Pass 2a: Solo BasePass 24 tris (small_tri_coop GLSL smrast_bin.comp) with strict EQUAL
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_revz_base_eq);
+            vkCmdBindVertexBuffers(cb, 0, 1, &vb_t24.buf, &off);
+            vkCmdDraw(cb, (uint32_t)v_top24.size(), 1, 0, 0);
+        }, 0.0f);
+
+        auto px_b = run_and_readback(C, "case6_prepass_8vs64_eq", [&](VkCommandBuffer cb) {
+            float pc[4] = {0, 0, 0, 0};
+            VkDeviceSize off = 0;
+            vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, pc);
+            // Pass 1: Depth Prepass (64 tris -> Hopper PTX Bin + Fine)
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_revz_prepass);
+            vkCmdBindVertexBuffers(cb, 0, 1, &vb_pre.buf, &off);
+            vkCmdDraw(cb, (uint32_t)v_prepass64.size(), 1, 0, 0);
+            // Pass 2b: Solo BasePass 8 tris (Fused Quad / is_single_small) with strict EQUAL
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_revz_base_eq);
+            vkCmdBindVertexBuffers(cb, 0, 1, &vb_b8.buf, &off);
+            vkCmdDraw(cb, (uint32_t)v_bot8.size(), 1, 0, 0);
+        }, 0.0f);
+
+        uint32_t top_bad = 0, bot_bad = 0;
+        for (uint32_t y = 20; y < 126; ++y) {
+            for (uint32_t x = 20; x < 236; ++x) {
+                const uint8_t* p = &px_a[(y * C.W + x) * 4u];
+                if (p[1] < 200) top_bad++; // expected green ~(38,235,64)
+            }
+        }
+        for (uint32_t y = 130; y < 236; ++y) {
+            for (uint32_t x = 20; x < 236; ++x) {
+                const uint8_t* p = &px_b[(y * C.W + x) * 4u];
+                if (p[2] < 200) bot_bad++; // expected cyan ~(56,184,242)
+            }
+        }
+        bool ok = (top_bad == 0 && bot_bad == 0);
+        printf("[Case 6: prepass_24vs64_revz_eq] %s | top24_bad=%u/22896 bot8_bad=%u/22896 hash_a=%016llx hash_b=%016llx\n",
+               ok ? "PASS" : "FAIL", top_bad, bot_bad,
+               (unsigned long long)hash_rgba(px_a), (unsigned long long)hash_rgba(px_b));
+        if (!ok) failures++;
+        vkDestroyBuffer(C.dev, vb_pre.buf, nullptr); vkFreeMemory(C.dev, vb_pre.mem, nullptr);
+        vkDestroyBuffer(C.dev, vb_t24.buf, nullptr); vkFreeMemory(C.dev, vb_t24.mem, nullptr);
+        vkDestroyBuffer(C.dev, vb_b8.buf, nullptr);  vkFreeMemory(C.dev, vb_b8.mem, nullptr);
+        vkDestroyPipeline(C.dev, pipe_revz_prepass, nullptr);
+        vkDestroyPipeline(C.dev, pipe_revz_base_eq, nullptr);
+    }
+
+    printf("[test_lossless_diff] SUMMARY: %d/6 PASS (%d failures)\n", 6 - failures, failures);
     return failures ? 1 : 0;
 }

@@ -607,22 +607,24 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
                     if (fx < bb.x || fx > bb.z || fy < bb.y || fy > bb.w) continue;
 
                     vec4 ep0 = s_e0[k];
-                    float e0 = ep0.z * (fy - ep0.y) - ep0.w * (fx - ep0.x);
+                    precise float e0 = fma(-ep0.w, fx - ep0.x, ep0.z * (fy - ep0.y));
                     if (((tt & 0x20000000u) != 0u) ? (e0 < 0.0) : (e0 <= 0.0)) continue;
 
                     vec4 ep1 = s_e1[k];
-                    float e1 = ep1.z * (fy - ep1.y) - ep1.w * (fx - ep1.x);
+                    precise float e1 = fma(-ep1.w, fx - ep1.x, ep1.z * (fy - ep1.y));
                     if (((tt & 0x40000000u) != 0u) ? (e1 < 0.0) : (e1 <= 0.0)) continue;
 
                     vec4 ep2 = s_e2[k];
-                    float e2 = ep2.z * (fy - ep2.y) - ep2.w * (fx - ep2.x);
+                    precise float e2 = fma(-ep2.w, fx - ep2.x, ep2.z * (fy - ep2.y));
                     if (((tt & 0x80000000u) != 0u) ? (e2 < 0.0) : (e2 <= 0.0)) continue;
 
                     vec4 zi = s_zinv[k];
-                    float l0 = e0 * zi.w;
-                    float l1 = e1 * zi.w;
-                    float l2 = 1.0 - l0 - l1;
-                    float d = clamp(zi.x + (zi.y - zi.x) * l1 + (zi.z - zi.x) * l2, 0.0, 1.0);
+                    precise float l0 = e0 * zi.w;
+                    precise float l1 = e1 * zi.w;
+                    precise float l2 = (1.0 - l0) - l1;
+                    precise float dz1 = zi.y - zi.x;
+                    precise float dz2 = zi.z - zi.x;
+                    precise float d = clamp(fma(l2, dz2, fma(l1, dz1, zi.x)), 0.0, 1.0);
                     if (!(d >= 0.0 && d <= 1.0)) continue;
 
                     // v1.6 Mode 6: 1-Pass Inline Stencil-Only Rasterization (exact front+back Z-fail/Z-pass in registers!)

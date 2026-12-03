@@ -60,21 +60,34 @@ void copy_interp_vert(uint dst_idx, uint ia, uint ib, float t, vec4 pos) {
         clip_verts[base_d + 15u].z = clip_verts[base_a + 15u].z;
 }
 
+float sm_rcp_rn(float x) {
+    precise float r = 1.0 / x;
+    precise float e0 = fma(-x, r, 1.0);
+    r = fma(r, e0, r);
+    precise float e1 = fma(-x, r, 1.0);
+    r = fma(r, e1, r);
+    return r;
+}
+
 void emit_nocull_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec4 c1, vec4 c2) {
     if (!(c0.w > 1e-6 && c1.w > 1e-6 && c2.w > 1e-6)) return;
     if (any(isnan(c0)) || any(isnan(c1)) || any(isnan(c2)) ||
         any(isinf(c0)) || any(isinf(c1)) || any(isinf(c2))) return;
-    float invw0 = 1.0 / c0.w, invw1 = 1.0 / c1.w, invw2 = 1.0 / c2.w;
-    vec2 s0 = round(vec2(pc.vp_x + (c0.x * invw0 * 0.5 + 0.5) * pc.vp_w, pc.vp_y + (c0.y * invw0 * 0.5 + 0.5) * pc.vp_h) * 256.0) * 0.00390625;
-    vec2 s1 = round(vec2(pc.vp_x + (c1.x * invw1 * 0.5 + 0.5) * pc.vp_w, pc.vp_y + (c1.y * invw1 * 0.5 + 0.5) * pc.vp_h) * 256.0) * 0.00390625;
-    vec2 s2 = round(vec2(pc.vp_x + (c2.x * invw2 * 0.5 + 0.5) * pc.vp_w, pc.vp_y + (c2.y * invw2 * 0.5 + 0.5) * pc.vp_h) * 256.0) * 0.00390625;
+    precise float invw0 = sm_rcp_rn(c0.w), invw1 = sm_rcp_rn(c1.w), invw2 = sm_rcp_rn(c2.w);
+    precise vec2 s0 = roundEven(vec2(fma(fma(c0.x * invw0, 0.5, 0.5), pc.vp_w, pc.vp_x),
+                                     fma(fma(c0.y * invw0, 0.5, 0.5), pc.vp_h, pc.vp_y)) * 256.0) * 0.00390625;
+    precise vec2 s1 = roundEven(vec2(fma(fma(c1.x * invw1, 0.5, 0.5), pc.vp_w, pc.vp_x),
+                                     fma(fma(c1.y * invw1, 0.5, 0.5), pc.vp_h, pc.vp_y)) * 256.0) * 0.00390625;
+    precise vec2 s2 = roundEven(vec2(fma(fma(c2.x * invw2, 0.5, 0.5), pc.vp_w, pc.vp_x),
+                                     fma(fma(c2.y * invw2, 0.5, 0.5), pc.vp_h, pc.vp_y)) * 256.0) * 0.00390625;
     if ((pc.flags2 & 131072u) != 0u && pc.vert_stride_vec4 >= 16u) {
         prim_id = uint(floatBitsToInt(clip_verts[i0 * pc.vert_stride_vec4 + 15u].z));
     }
-    float z0 = pc.vp_min_d + (c0.z * invw0) * (pc.vp_max_d - pc.vp_min_d);
-    float z1 = pc.vp_min_d + (c1.z * invw1) * (pc.vp_max_d - pc.vp_min_d);
-    float z2 = pc.vp_min_d + (c2.z * invw2) * (pc.vp_max_d - pc.vp_min_d);
-    float area = (s1.x - s0.x) * (s2.y - s0.y) - (s1.y - s0.y) * (s2.x - s0.x);
+    precise float z_scale = pc.vp_max_d - pc.vp_min_d;
+    precise float z0 = fma(c0.z * invw0, z_scale, pc.vp_min_d);
+    precise float z1 = fma(c1.z * invw1, z_scale, pc.vp_min_d);
+    precise float z2 = fma(c2.z * invw2, z_scale, pc.vp_min_d);
+    precise float area = fma(s1.x - s0.x, s2.y - s0.y, -((s1.y - s0.y) * (s2.x - s0.x)));
     if (abs(area) < 1e-6) return;
     if (area < 0.0) {
         vec2 ts = s1; s1 = s2; s2 = ts;
@@ -89,9 +102,10 @@ void emit_nocull_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0,
     int maxy = min(pc.sc_y1 - 1, int(ceil(max(s0.y, max(s1.y, s2.y)))));
     if (minx > maxx || miny > maxy) return;
 
+    precise float inv_area = sm_rcp_rn(area);
     TriSetup ts;
     ts.v0 = vec4(s0, z0, invw0); ts.v1 = vec4(s1, z1, invw1); ts.v2 = vec4(s2, z2, invw2);
-    ts.area = vec4(1.0 / area, float(minx), float(miny), float(maxx));
+    ts.area = vec4(inv_area, float(minx), float(miny), float(maxx));
     ts.idx = uvec4((i0 & 0x7FFFFFu) | ((prim_id & 0x1FFu) << 23u),
                    (i1 & 0x7FFFFFu) | (((prim_id >> 9u) & 0x1FFu) << 23u),
                    (i2 & 0x7FFFFFu) | (((prim_id >> 18u) & 0x1FFu) << 23u),
