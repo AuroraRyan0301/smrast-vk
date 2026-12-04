@@ -363,6 +363,7 @@ struct SmImage {
     uint32_t array_layers = 1;
     VkImageUsageFlags usage = 0;
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    uint32_t msaa_scale = 1; // 2 for 2x/4x MSAA spatially packed as (2W x 2H)
     bool is_swapchain = false;
     bool is_depth = false;
     bool has_stencil = false;
@@ -813,6 +814,7 @@ struct SmPipeline {
     uint32_t all_bindless_set_mask = 0u;     // precomputed union of fs/vs bindless slot sets (eliminates per-draw loop)
     std::vector<SmBindlessSlot> vs_bindless_slots;
     bool fs_has_discard = false;
+    bool sample_shading = false; // VK sampleShadingEnable or SPIR-V SampleRateShading/Sample decoration
     bool fs_writes_depth = false;
     bool fs_has_discard_or_depth = false;
     SmShaderSemantics fs_sem{};

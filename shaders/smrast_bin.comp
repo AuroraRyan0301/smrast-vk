@@ -333,10 +333,13 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
         area = -area;
     }
 
-    int minx = max(0, max(g_sc_x0, int(ceil(clamp(min(s0.x, min(s1.x, s2.x)), -16384.0, 32768.0) - 0.5))));
-    int miny = max(0, max(g_sc_y0, int(ceil(clamp(min(s0.y, min(s1.y, s2.y)), -16384.0, 32768.0) - 0.5))));
-    int maxx = min(g_sc_x1 - 1, int(floor(clamp(max(s0.x, max(s1.x, s2.x)), -16384.0, 32768.0) - 0.5)));
-    int maxy = min(g_sc_y1 - 1, int(floor(clamp(max(s0.y, max(s1.y, s2.y)), -16384.0, 32768.0) - 0.5)));
+    bool is_msaa4 = (g_flags & 0x10000000u) != 0u;
+    float bb_min_off = is_msaa4 ? 0.75 : 0.5;
+    float bb_max_off = is_msaa4 ? 0.25 : 0.5;
+    int minx = max(0, max(g_sc_x0, int(ceil(clamp(min(s0.x, min(s1.x, s2.x)), -16384.0, 32768.0) - bb_min_off))));
+    int miny = max(0, max(g_sc_y0, int(ceil(clamp(min(s0.y, min(s1.y, s2.y)), -16384.0, 32768.0) - bb_min_off))));
+    int maxx = min(g_sc_x1 - 1, int(floor(clamp(max(s0.x, max(s1.x, s2.x)), -16384.0, 32768.0) - bb_max_off)));
+    int maxy = min(g_sc_y1 - 1, int(floor(clamp(max(s0.y, max(s1.y, s2.y)), -16384.0, 32768.0) - bb_max_off)));
     if (minx > maxx || miny > maxy) return;
 
     precise float inv_area = sm_rcp_rn(area);
@@ -441,8 +444,8 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
 
     int bw = maxx - minx + 1;
     int bh = maxy - miny + 1;
-    bool is_direct_dep = (g_flags2 & 16777216u) != 0u;
-    bool is_curast = !is_direct_dep && !peel_mode && ((pc.flags2 & 0x80000000u) == 0u) && (bw * bh <= 128);
+    bool is_direct_dep = !is_msaa4 && ((g_flags2 & 16777216u) != 0u);
+    bool is_curast = !is_msaa4 && !is_direct_dep && !peel_mode && ((pc.flags2 & 0x80000000u) == 0u) && (bw * bh <= 128);
     if (is_curast && use_hiz && (tx0 != tx1 || ty0 != ty1)) {
         bool any_pass = false;
         for (uint ty = ty0; ty <= ty1 && !any_pass; ++ty) {

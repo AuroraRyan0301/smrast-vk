@@ -2106,7 +2106,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_AllocateMemory(VkDevice d, const VkMemo
             bool skip_dai = false;
             if (dai.image != VK_NULL_HANDLE) {
                 auto* si = from_h<SmImage>(dai.image);
-                if (si && si->linear_aliased) {
+                if (si && (si->linear_aliased || si->msaa_scale > 1u)) {
                     skip_dai = true;
                 } else {
                     dai.image = si ? si->real_img : VK_NULL_HANDLE;
@@ -2481,12 +2481,25 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImage(VkDevice d, const VkImageCr
     VkImageCreateInfo ici = *ci;
     bool depth = is_depth_format(ci->format);
     bool stencil = is_stencil_format(ci->format);
+    static const bool kNoMsaa4 = (getenv("SMRAST_NO_MSAA4") != nullptr);
+    uint32_t msaa_scale = 1u;
+    if (!kNoMsaa4 &&
+        (ci->samples == VK_SAMPLE_COUNT_2_BIT || ci->samples == VK_SAMPLE_COUNT_4_BIT) &&
+        ci->imageType == VK_IMAGE_TYPE_2D && ci->mipLevels == 1u &&
+        ci->arrayLayers == 1u && ci->extent.depth == 1u &&
+        (ci->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                      VK_IMAGE_CREATE_SPARSE_ALIASED_BIT | VK_IMAGE_CREATE_PROTECTED_BIT)) == 0u &&
+        ci->extent.width <= 4096u && ci->extent.height <= 4096u) {
+        msaa_scale = 2u;
+    }
     // Strip GRAPHICS attachment bits & MSAA samples when creating real H20 image; add transfer bits for clean Compute interop!
     ici.usage = (ci->usage & ~(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
                                VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT))
               | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (ci->usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) ici.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
     ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.extent.width  *= msaa_scale;
+    ici.extent.height *= msaa_scale;
     if (depth) {
         // Store depth in real H20 image as R32_SFLOAT if sampled/transfer, and linear attach_buf for rasterizer
         ici.format = VK_FORMAT_R32_SFLOAT;
@@ -2496,6 +2509,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImage(VkDevice d, const VkImageCr
     }
     ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ici.queueFamilyIndexCount = 0; ici.pQueueFamilyIndices = nullptr;
+
+    VkImageCreateInfo ci_phys = *ci;
+    ci_phys.extent = ici.extent;
+    ci_phys.samples = VK_SAMPLE_COUNT_1_BIT;
 
     // v1.3 Safe Dedicated-Memory Zero-Copy Linear-Aliased Color G-Buffer Fast-Path:
     //   Back LINEAR real_img + attach_buf on a private dedicated SmRast-owned VkDeviceMemory
@@ -2510,7 +2527,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImage(VkDevice d, const VkImageCr
     uint32_t row_stride_px = 0;
     VkDeviceSize row_pitch_bytes = 0;
 
-    if (dev->pd->profile.enable_linear_aliasing && sm_can_linear_alias(dev, ci)) {
+    if (dev->pd->profile.enable_linear_aliasing && sm_can_linear_alias(dev, &ci_phys)) {
             bool want_dep_exp = depth && dev->hopper.has_ext_mem_fd &&
                                 (getenv("SMRAST_HOPPER_CLUSTER") != nullptr || getenv("SMRAST_HOPPER_CLUSTER_INIT") != nullptr);
             VkExternalMemoryImageCreateInfo emici{
@@ -2530,12 +2547,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImage(VkDevice d, const VkImageCr
                 VkMemoryRequirements imr{};
                 dev->fn.GetImageMemoryRequirements(dev->real_dev, limg, &imr);
                 uint32_t bpp = depth ? 4u : sm_format_bpp(ci->format);
-                bool pitch_ok = depth ? (sl.rowPitch == (VkDeviceSize)ci->extent.width * 4u)
-                                      : (sl.rowPitch >= (VkDeviceSize)ci->extent.width * bpp);
+                bool pitch_ok = depth ? (sl.rowPitch == (VkDeviceSize)ici.extent.width * 4u)
+                                      : (sl.rowPitch >= (VkDeviceSize)ici.extent.width * bpp);
                 if (sl.offset == 0 && pitch_ok &&
                     (sl.rowPitch % bpp) == 0 && (sl.rowPitch % 4) == 0 &&
-                    sl.rowPitch * ci->extent.height <= imr.size) {
-                    VkDeviceSize bsz = std::max<VkDeviceSize>(256, std::max(imr.size, sl.rowPitch * ci->extent.height));
+                    sl.rowPitch * ici.extent.height <= imr.size) {
+                    VkDeviceSize bsz = std::max<VkDeviceSize>(256, std::max(imr.size, sl.rowPitch * ici.extent.height));
                     VkBufferUsageFlags lbuf_u = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
                     if (dev->has_bda) lbuf_u |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
                     VkExternalMemoryBufferCreateInfo embci{
@@ -2626,11 +2643,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImage(VkDevice d, const VkImageCr
     si->direct_storage_ok = direct_storage_ok;
     si->image_type = ci->imageType;
     si->format = ci->format;
-    si->extent = ci->extent;
+    si->extent = ici.extent;
     si->mip_levels = ci->mipLevels;
     si->array_layers = ci->arrayLayers;
     si->usage = ci->usage;
     si->samples = ci->samples;
+    si->msaa_scale = msaa_scale;
     si->is_depth = depth;
     si->has_stencil = stencil;
     si->is_aliased = ((ci->flags & VK_IMAGE_CREATE_ALIAS_BIT) != 0);
@@ -2654,6 +2672,21 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImage(VkDevice d, const VkImageCr
         si->attach_layer = 0;
         si->real_img_dirty_external = false;
         if (depth) sm_ensure_image_attach_buf(dev, si); // allocates hiz_buf while keeping alias_buf!
+    } else if (msaa_scale > 1u && ri != VK_NULL_HANDLE) {
+        // Always back spatial-packed 2Wx2H MSAA images on private SmRast-owned VkDeviceMemory so
+        // .gfxr replays (whose recorded app allocations may be sized for 1x) never OOB-bind!
+        VkMemoryRequirements imr{};
+        dev->fn.GetImageMemoryRequirements(dev->real_dev, ri, &imr);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, imr.size,
+            sm_find_mem_type(dev->pd, imr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+        VkDeviceMemory pmem = VK_NULL_HANDLE;
+        if (dev->fn.AllocateMemory(dev->real_dev, &mai, nullptr, &pmem) == VK_SUCCESS) {
+            if (dev->fn.BindImageMemory(dev->real_dev, ri, pmem, 0) == VK_SUCCESS) {
+                si->real_img_mem = pmem;
+            } else {
+                dev->fn.FreeMemory(dev->real_dev, pmem, nullptr);
+            }
+        }
     }
     if (ci->usage & VK_IMAGE_USAGE_STORAGE_BIT) {
         std::lock_guard<std::mutex> lk(dev->mtx);
@@ -2721,8 +2754,8 @@ static VKAPI_ATTR void VKAPI_CALL sm_GetImageMemoryRequirements(VkDevice d, VkIm
 static VKAPI_ATTR VkResult VKAPI_CALL sm_BindImageMemory(VkDevice d, VkImage i, VkDeviceMemory m, VkDeviceSize o) {
     auto* dev = reinterpret_cast<SmDevice*>(d);
     auto* si = from_h<SmImage>(i);
-    // v1.3 Safe Dedicated-Memory Linear-Aliasing: real_img & attach_buf are ALREADY bound to private si->real_img_mem!
-    if (si->linear_aliased && si->real_img_mem != VK_NULL_HANDLE) {
+    // v1.3/v2.0 Safe Dedicated-Memory Linear-Aliasing / MSAA4: real_img is ALREADY bound to private si->real_img_mem!
+    if (si->real_img_mem != VK_NULL_HANDLE) {
         return VK_SUCCESS;
     }
     VkResult r = dev->fn.BindImageMemory(dev->real_dev, si->real_img, m, o);
@@ -4378,10 +4411,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateFramebuffer(VkDevice, const VkFra
     fb->rp = from_h<SmRenderPass>(ci->renderPass);
     fb->width = ci->width;
     fb->height = ci->height;
+    uint32_t fb_msaa = 1u;
     if (ci->pAttachments) {
-        for (uint32_t i = 0; i < ci->attachmentCount; ++i)
-            fb->attachments.push_back(from_h<SmImageView>(ci->pAttachments[i]));
+        for (uint32_t i = 0; i < ci->attachmentCount; ++i) {
+            auto* iv = from_h<SmImageView>(ci->pAttachments[i]);
+            fb->attachments.push_back(iv);
+            if (iv && iv->image && iv->image->msaa_scale > fb_msaa) fb_msaa = iv->image->msaa_scale;
+        }
     }
+    fb->width  *= fb_msaa;
+    fb->height *= fb_msaa;
     *out = to_h<VkFramebuffer>(fb);
     return VK_SUCCESS;
 }
@@ -5576,6 +5615,22 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateGraphicsPipelines(
         const std::vector<uint32_t>* tes_spv_ptr = tes_mod ? &tes_mod->spirv : (!tes_inline_spv.empty() ? &tes_inline_spv : nullptr);
         const std::vector<uint32_t>* gs_spv_ptr  = gs_mod  ? &gs_mod->spirv  : (!gs_inline_spv.empty()  ? &gs_inline_spv  : nullptr);
         const std::vector<uint32_t>* fs_spv_ptr  = fs_mod  ? &fs_mod->spirv  : (!fs_inline_spv.empty()  ? &fs_inline_spv  : nullptr);
+        if (gci.pMultisampleState && gci.pMultisampleState->sampleShadingEnable == VK_TRUE &&
+            gci.pMultisampleState->minSampleShading > 0.0f) {
+            sp->sample_shading = true;
+        }
+        if (!sp->sample_shading && fs_spv_ptr && fs_spv_ptr->size() >= 5 && (*fs_spv_ptr)[0] == 0x07230203u) {
+            const auto& fw = *fs_spv_ptr;
+            for (size_t p = 5; p < fw.size(); ) {
+                uint32_t wc = fw[p] >> 16, op = fw[p] & 0xFFFFu;
+                if (wc == 0 || p + wc > fw.size()) break;
+                if (op == 17u && wc >= 2u && fw[p + 1] == 35u) { sp->sample_shading = true; break; } // OpCapability SampleRateShading
+                if (op == 71u && wc >= 3u && fw[p + 2] == 17u) { sp->sample_shading = true; break; } // OpDecorate Sample
+                if (op == 71u && wc >= 4u && fw[p + 2] == 11u && (fw[p + 3] == 18u || fw[p + 3] == 19u)) { sp->sample_shading = true; break; } // BuiltIn SampleId / SamplePosition
+                if (op == 54u) break; // OpFunction
+                p += wc;
+            }
+        }
 
         auto pend = std::make_unique<SmPendingGfxCompile>();
         if (vs_spv_ptr)  pend->vs_spv  = *vs_spv_ptr;
@@ -6918,6 +6973,54 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
                                  bool indexed, SmBuffer* indirect_buf, VkDeviceSize indirect_offset,
                                  SmBuffer* count_buf = nullptr, VkDeviceSize count_offset = 0, uint32_t draw_idx = 0);
 
+static void sm_sync_image_to_attach(SmCommandBuffer* scb, SmImage* img, VkImageLayout cur_layout, uint32_t mip, uint32_t layer);
+static void sm_cancel_pending_sync(SmCommandBuffer* scb, SmImage* img, bool color, bool stencil);
+
+static void sm_resolve_msaa4_buf(SmCommandBuffer* scb, SmImage* si, SmImage* di,
+                                 uint32_t smip, uint32_t dmip,
+                                 int32_t sx0, int32_t sy0, int32_t sx1, int32_t sy1,
+                                 int32_t dx0, int32_t dy0, int32_t dx1, int32_t dy1) {
+    auto* dev = scb->dev;
+    if (!si || !di || !si->attach_buf || !di->attach_buf) return;
+    int dw = std::abs(dx1 - dx0), dh = std::abs(dy1 - dy0);
+    if (dw <= 0 || dh <= 0) return;
+    uint32_t sw_mip = std::max(1u, si->extent.width >> smip);
+    uint32_t sh_mip = std::max(1u, si->extent.height >> smip);
+    uint32_t dw_mip = std::max(1u, di->extent.width >> dmip);
+    uint32_t dh_mip = std::max(1u, di->extent.height >> dmip);
+    uint32_t si_st = (si->linear_aliased && smip == 0u) ? si->row_stride_px : sw_mip;
+    uint32_t di_st = (di->linear_aliased && dmip == 0u) ? di->row_stride_px : dw_mip;
+    uint32_t src_fc = si->is_depth ? 6u : sm_format_code(si->format);
+    uint32_t dst_fc = di->is_depth ? 6u : sm_format_code(di->format);
+    uint32_t bslot = 0;
+    {
+        std::lock_guard<std::mutex> lk(dev->mtx);
+        bslot = dev->rast.blit_cursor % SmRasterEngine::MAX_AUX_SLOTS;
+        dev->rast.blit_cursor++;
+        VkDescriptorBufferInfo bi[2] = { {si->attach_buf, 0, VK_WHOLE_SIZE}, {di->attach_buf, 0, VK_WHOLE_SIZE} };
+        VkWriteDescriptorSet ws[2] = {
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dev->rast.blit_ds[bslot], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bi[0]},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dev->rast.blit_ds[bslot], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bi[1]},
+        };
+        dev->fn.UpdateDescriptorSets(dev->real_dev, 2, ws, 0, nullptr);
+    }
+    struct {
+        uint32_t sw, sh, dw, dh;
+        int32_t sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1;
+        uint32_t sfc, dfc, lin, pad;
+        uint32_t sstride, dstride;
+    } pc = { sw_mip, sh_mip, dw_mip, dh_mip, sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1,
+             src_fc, dst_fc, 1u, 0u, si_st, di_st };
+    emit_compute_barrier(scb);
+    dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.blit_pipe);
+    dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.blit_pl, 0, 1, &dev->rast.blit_ds[bslot], 0, nullptr);
+    dev->fn.CmdPushConstants(scb->real_cb, dev->rast.blit_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    dev->fn.CmdDispatch(scb->real_cb, ((uint32_t)dw + 15u) / 16u, ((uint32_t)dh + 15u) / 16u, 1u);
+    sm_cb_mark_comp(scb);
+    scb->comp_state_dirty = true;
+    emit_compute_barrier(scb);
+}
+
 static VKAPI_ATTR void VKAPI_CALL sm_CmdResolveImage(VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage d, VkImageLayout dl, uint32_t n, const VkImageResolve* r) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
     sm_flush_draw_batch(scb);
@@ -6926,6 +7029,34 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdResolveImage(VkCommandBuffer cb, VkImage
     if (!si || !di) return;
     sm_wave_flush_if_img(scb, si);
     sm_wave_flush_if_img(scb, di);
+    if (si->msaa_scale == 2u && di->msaa_scale == 1u && n > 0 && r) {
+        sm_flush_pending_syncs(scb);
+        sm_cancel_pending_sync(scb, di, true, false);
+        sm_ensure_image_attach_buf(scb->dev, si);
+        sm_ensure_image_attach_buf(scb->dev, di);
+        if (si->attach_buf && di->attach_buf) {
+            for (uint32_t ri = 0; ri < n; ++ri) {
+                uint32_t smip = r[ri].srcSubresource.mipLevel;
+                uint32_t dmip = r[ri].dstSubresource.mipLevel;
+                uint32_t slay = r[ri].srcSubresource.baseArrayLayer;
+                uint32_t dlay = r[ri].dstSubresource.baseArrayLayer;
+                if (!si->is_swapchain && !si->linear_aliased && si->real_img && !si->attach_dirty) {
+                    sm_sync_image_to_attach(scb, si, sl, smip, slay);
+                }
+                int32_t sx0 = r[ri].srcOffset.x * 2, sy0 = r[ri].srcOffset.y * 2;
+                int32_t sx1 = sx0 + (int32_t)r[ri].extent.width * 2, sy1 = sy0 + (int32_t)r[ri].extent.height * 2;
+                int32_t dx0 = r[ri].dstOffset.x, dy0 = r[ri].dstOffset.y;
+                int32_t dx1 = dx0 + (int32_t)r[ri].extent.width, dy1 = dy0 + (int32_t)r[ri].extent.height;
+                sm_resolve_msaa4_buf(scb, si, di, smip, dmip, sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1);
+                di->attach_dirty = true;
+                di->attach_mip = (int32_t)dmip;
+                di->attach_layer = (int32_t)dlay;
+                di->real_img_dirty_external = false;
+                sm_sync_attach_to_image(scb, di, dl, dmip, dlay);
+            }
+            return;
+        }
+    }
     if (si->attach_buf) {
         sm_ensure_image_attach_buf(scb->dev, di);
         uint32_t si_st = si->linear_aliased ? si->row_stride_px : si->extent.width;
@@ -7024,11 +7155,14 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdClearAttachments(VkCommandBuffer cb, uin
         sm_begin_pass_clear_mrt(scb, col_imgs, dep_img, W, H, clear_mask, clear_words, clear_depth, clear_stencil, nullptr);
         return;
     }
+    uint32_t pass_msaa = (dep_img && dep_img->msaa_scale > 1u) ? dep_img->msaa_scale : 1u;
+    for (uint32_t c = 0; pass_msaa == 1u && c < SM_MAX_MRT; ++c)
+        if (col_imgs[c] && col_imgs[c]->msaa_scale > 1u) pass_msaa = col_imgs[c]->msaa_scale;
     for (uint32_t r = 0; r < rectCount; ++r) {
-        int32_t x0 = std::max(0, pRects[r].rect.offset.x);
-        int32_t y0 = std::max(0, pRects[r].rect.offset.y);
-        int32_t x1 = std::min((int32_t)W, pRects[r].rect.offset.x + (int32_t)pRects[r].rect.extent.width);
-        int32_t y1 = std::min((int32_t)H, pRects[r].rect.offset.y + (int32_t)pRects[r].rect.extent.height);
+        int32_t x0 = std::max(0, pRects[r].rect.offset.x * (int32_t)pass_msaa);
+        int32_t y0 = std::max(0, pRects[r].rect.offset.y * (int32_t)pass_msaa);
+        int32_t x1 = std::min((int32_t)W, (int32_t)std::min<int64_t>((int64_t)W, ((int64_t)pRects[r].rect.offset.x + (int64_t)pRects[r].rect.extent.width) * (int64_t)pass_msaa));
+        int32_t y1 = std::min((int32_t)H, (int32_t)std::min<int64_t>((int64_t)H, ((int64_t)pRects[r].rect.offset.y + (int64_t)pRects[r].rect.extent.height) * (int64_t)pass_msaa));
         if (x1 <= x0 || y1 <= y0) continue;
         uint32_t crect[4] = {(uint32_t)x0, (uint32_t)y0, (uint32_t)x1, (uint32_t)y1};
         bool full = (x0 == 0 && y0 == 0 && x1 == (int32_t)W && y1 == (int32_t)H);
@@ -8199,6 +8333,19 @@ static void sm_resolve_subpass_attachments(SmCommandBuffer* scb) {
         uint32_t sh = std::max(1u, sim->extent.height >> civ->base_mip);
         uint32_t dw = std::max(1u, dim->extent.width >> riv->base_mip);
         uint32_t dh = std::max(1u, dim->extent.height >> riv->base_mip);
+        if (sim->msaa_scale == 2u && dim->msaa_scale == 1u && sw == dw * 2u && sh == dh * 2u) {
+            int32_t rx0 = std::clamp<int32_t>(scb->cur_rp_area.offset.x >> 1, 0, (int32_t)dw);
+            int32_t ry0 = std::clamp<int32_t>(scb->cur_rp_area.offset.y >> 1, 0, (int32_t)dh);
+            int32_t rx1 = std::clamp<int32_t>((scb->cur_rp_area.offset.x + (int32_t)scb->cur_rp_area.extent.width) >> 1, rx0, (int32_t)dw);
+            int32_t ry1 = std::clamp<int32_t>((scb->cur_rp_area.offset.y + (int32_t)scb->cur_rp_area.extent.height) >> 1, ry0, (int32_t)dh);
+            if (rx1 <= rx0 || ry1 <= ry0) continue;
+            sm_resolve_msaa4_buf(scb, sim, dim, civ->base_mip, riv->base_mip,
+                                 rx0 * 2, ry0 * 2, rx1 * 2, ry1 * 2, rx0, ry0, rx1, ry1);
+            dim->attach_dirty = true;
+            dim->attach_mip = (int32_t)riv->base_mip;
+            dim->attach_layer = (int32_t)((dim->image_type == VK_IMAGE_TYPE_3D) ? riv->slice_offset : riv->base_layer);
+            continue;
+        }
         int32_t rx0 = std::clamp<int32_t>(scb->cur_rp_area.offset.x, 0, (int32_t)std::min(sw, dw));
         int32_t ry0 = std::clamp<int32_t>(scb->cur_rp_area.offset.y, 0, (int32_t)std::min(sh, dh));
         int32_t rx1 = std::clamp<int32_t>(scb->cur_rp_area.offset.x + (int32_t)scb->cur_rp_area.extent.width, rx0, (int32_t)std::min(sw, dw));
@@ -8232,6 +8379,17 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdBeginRenderPass(
     scb->cur_rp = rp;
     scb->cur_fb = fb;
     scb->cur_rp_area = bi->renderArea;
+    {
+        uint32_t rp_msaa = 1u;
+        for (auto* aiv : fb->attachments)
+            if (aiv && aiv->image && aiv->image->msaa_scale > rp_msaa) rp_msaa = aiv->image->msaa_scale;
+        if (rp_msaa > 1u) {
+            scb->cur_rp_area.offset.x *= (int32_t)rp_msaa;
+            scb->cur_rp_area.offset.y *= (int32_t)rp_msaa;
+            scb->cur_rp_area.extent.width *= rp_msaa;
+            scb->cur_rp_area.extent.height *= rp_msaa;
+        }
+    }
     scb->cur_subpass = 0;
     scb->cur_view_mask = !rp->subpasses.empty() ? rp->subpasses[0].view_mask : 0u;
     scb->cur_view_index = 0;
@@ -8928,7 +9086,23 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdEndRendering(VkCommandBuffer cb) {
                     sm_wave_flush_if_img(scb, col);
                     sm_wave_flush_if_img(scb, res);
                     sm_ensure_image_attach_buf(scb->dev, res);
-                    if (col->format == res->format && col->extent.width == res->extent.width && col->extent.height == res->extent.height) {
+                    if (col->msaa_scale == 2u && res->msaa_scale == 1u &&
+                        col->extent.width == res->extent.width * 2u && col->extent.height == res->extent.height * 2u &&
+                        res->attach_buf) {
+                        uint32_t sw = std::max(1u, col->extent.width >> mip);
+                        uint32_t sh = std::max(1u, col->extent.height >> mip);
+                        uint32_t dw = std::max(1u, res->extent.width >> mip);
+                        uint32_t dh = std::max(1u, res->extent.height >> mip);
+                        sm_resolve_msaa4_buf(scb, col, res, mip, mip, 0, 0, (int32_t)sw, (int32_t)sh, 0, 0, (int32_t)dw, (int32_t)dh);
+                        res->attach_dirty = true;
+                        res->attach_mip = (int32_t)mip;
+                        res->attach_layer = (int32_t)lay;
+                        res->real_img_dirty_external = false;
+                        if (!res->is_swapchain && res->real_img) {
+                            if (res->linear_aliased) sm_sync_attach_to_image(scb, res, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 0);
+                            else if (njobs < 12) immediate_jobs[njobs++] = {res->attach_buf, res->real_img, dw, dh, mip, lay, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, res->image_type == VK_IMAGE_TYPE_3D, res};
+                        }
+                    } else if (col->format == res->format && col->extent.width == res->extent.width && col->extent.height == res->extent.height) {
                         uint32_t c_st = col->linear_aliased ? col->row_stride_px : col->extent.width;
                         uint32_t r_st = res->linear_aliased ? res->row_stride_px : res->extent.width;
                         uint32_t bpp = sm_format_bpp(col->format);
@@ -14699,12 +14873,37 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
         total_tris  = std::min(tris_per_inst  * eff_inst, SM_MAX_DRAW_TRIS);
     }
 
-    VkViewport vp = ((dmask & (1u << 0u)) || !pipe->has_static_vp)
-                    ? (scb->has_vp ? scb->cur_vp : (pipe->has_static_vp ? pipe->static_vp : VkViewport{0, 0, (float)W, (float)H, 0.0f, 1.0f}))
-                    : pipe->static_vp;
-    VkRect2D sc   = ((dmask & (1u << 1u)) || !pipe->has_static_scissor)
-                    ? (scb->has_scissor ? scb->cur_scissor : (pipe->has_static_scissor ? pipe->static_scissor : VkRect2D{{0, 0}, {W, H}}))
-                    : pipe->static_scissor;
+    uint32_t pass_msaa = (dep_img && dep_img->msaa_scale > 1u) ? dep_img->msaa_scale : 1u;
+    for (uint32_t r = 0; pass_msaa == 1u && r < num_col; ++r)
+        if (col_imgs[r] && col_imgs[r]->msaa_scale > 1u) pass_msaa = col_imgs[r]->msaa_scale;
+    bool vp_from_app = false;
+    VkViewport vp{};
+    if ((dmask & (1u << 0u)) || !pipe->has_static_vp) {
+        if (scb->has_vp) { vp = scb->cur_vp; vp_from_app = true; }
+        else if (pipe->has_static_vp) { vp = pipe->static_vp; vp_from_app = true; }
+        else { vp = VkViewport{0, 0, (float)W, (float)H, 0.0f, 1.0f}; }
+    } else {
+        vp = pipe->static_vp; vp_from_app = true;
+    }
+    if (vp_from_app && pass_msaa > 1u) {
+        vp.x *= (float)pass_msaa; vp.y *= (float)pass_msaa;
+        vp.width *= (float)pass_msaa; vp.height *= (float)pass_msaa;
+    }
+    bool sc_from_app = false;
+    VkRect2D sc{};
+    if ((dmask & (1u << 1u)) || !pipe->has_static_scissor) {
+        if (scb->has_scissor) { sc = scb->cur_scissor; sc_from_app = true; }
+        else if (pipe->has_static_scissor) { sc = pipe->static_scissor; sc_from_app = true; }
+        else { sc = VkRect2D{{0, 0}, {W, H}}; }
+    } else {
+        sc = pipe->static_scissor; sc_from_app = true;
+    }
+    if (sc_from_app && pass_msaa > 1u) {
+        sc.offset.x = (int32_t)std::clamp<int64_t>((int64_t)sc.offset.x * pass_msaa, -(int64_t)W, (int64_t)W);
+        sc.offset.y = (int32_t)std::clamp<int64_t>((int64_t)sc.offset.y * pass_msaa, -(int64_t)H, (int64_t)H);
+        sc.extent.width  = (uint32_t)std::min<uint64_t>((uint64_t)sc.extent.width  * pass_msaa, (uint64_t)W * 2u);
+        sc.extent.height = (uint32_t)std::min<uint64_t>((uint64_t)sc.extent.height * pass_msaa, (uint64_t)H * 2u);
+    }
     bool has_any_attach = (dep_img != nullptr);
     for (uint32_t r = 0; !has_any_attach && r < num_col; ++r)
         if (col_imgs[r] != nullptr) has_any_attach = true;
@@ -14920,7 +15119,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
     disp_in.total_tris          = total_tris;
     disp_in.max_batch_tris      = max_batch_tris;
 
-    const SmRasterPathMode rmode = sm_get_raster_path_mode();
+    const SmRasterPathMode rmode = (pass_msaa > 1u) ? SmRasterPathMode::REFERENCE : sm_get_raster_path_mode();
     const SmDispatchDecision disp = sm_evaluate_draw_dispatch_fast(disp_in, rmode);
     static const bool kDebugDispatch = (getenv("SMRAST_DEBUG_DISPATCH") != nullptr);
     if (g_sm_prof_en || kDebugDispatch) {
@@ -14940,7 +15139,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
         }
     }
 
-    if (!disp.allow_hiz_cull) can_use_hiz = false;
+    if (!disp.allow_hiz_cull || pass_msaa > 1u) { can_use_hiz = false; use_prebin_hiz = false; }
     bool can_batch      = disp.allow_mega_batch && !use_prim_bin;
     bool fused_quad     = disp.allow_fused_quad && fused_quad_elig && !can_batch;
     static const bool kNoVsFsQuadFuse = (getenv("SMRAST_NO_VSFS_QUAD") != nullptr);
@@ -15589,6 +15788,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
                            (occ_active ? 1024u : 0u) |
                            (keep_vis ? 2048u : 0u) |
                            ((pre_fs_cc & 15u) << 16u) |
+                           ((pass_msaa > 1u) ? (0x01000000u | (pipe->sample_shading ? 0x02000000u : 0u)) : 0u) |
                            (can_direct_img_quad ? 0x80000000u : 0u) |
                            sp_peel_bits;
         fu.occ_query_idx   = occ_active ? scb->active_occ_idx : 0u;
@@ -15955,6 +16155,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
     if (pipe->vs_writes_point_size)        rflags |= 16384u;
     if (direct_2d)                         rflags |= 32768u;
     if (eff_db_en)                         rflags |= 262144u; // Fine bit18 = depth_bounds_en
+    if (pass_msaa > 1u)                    rflags |= 0x10000000u; // bit28 = spatial-packed 4x MSAA (bits 20..27 are g_draw_id12!)
 
     uint32_t rflags2 = 0;
     if (pipe->last_provoking_vertex)       rflags2 |= 1u;
@@ -17130,7 +17331,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
     bool hopper_uber_dep_hiz_done = false;
     bool painter64_bin_ok = false;
     static const bool kEnableHopperUber = (getenv("SMRAST_HOPPER_UBER") != nullptr && strcmp(getenv("SMRAST_HOPPER_UBER"), "1") == 0);
-    if (kEnableHopperUber && !use_painter64 && !fused_quad_inline && !fused_quad && !small_tri_coop && !use_prim_bin &&
+    if (kEnableHopperUber && pass_msaa == 1u && !use_painter64 && !fused_quad_inline && !fused_quad && !small_tri_coop && !use_prim_bin &&
         !is_indirect && !use_emit && !use_single_idx_reuse && !blend_peel && !want_fused_depth_m4 && !stipple_peel && !use_gs_vbuf &&
         !direct_depth_only && !stencil_only_fine && !early_stn &&
         !occ_active && (rflags2 & (131072u | 262144u)) == 0u && total_tris > 0u) {
@@ -17209,7 +17410,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
                     extra_v_base, extra_t_base, eff_dbias_const, eff_dbias_slope, eff_dbias_clamp, cap_tiles);
                 s_hopper_bin_ok = painter64_bin_ok;
             }
-            if (!s_hopper_bin_ok && !use_prim_bin && !fused_quad && !small_tri_coop && !direct_depth_only && !use_gs_vbuf) {
+            if (!s_hopper_bin_ok && pass_msaa == 1u && !use_prim_bin && !fused_quad && !small_tri_coop && !direct_depth_only && !use_gs_vbuf) {
                 s_hopper_bin_ok = sm_hopper_try_dpx_bin(
                     scb, S.clip_vert_bda, S.tri_setup_bda, S.tile_count_bda,
                     S.tile_bins_bda, S.vis_bda, sb_dep_bda, S.active_tiles_bda,
@@ -17316,7 +17517,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
             uint32_t s_tile_wgs = std::min<uint32_t>(sm_get_persistent_wgs(dev), std::max<uint32_t>(1u, tx * ty));
             {
                 SmXrayGpuScope _xg_bfn((kXraySubS && W == 1280u && total_tris == 7200u) ? scb : nullptr, 7, "  -> BPeelFine(k=%u)", max_bpeels);
-                if (!sm_hopper_try_fine_bpeel(
+                if (pass_msaa > 1u || !sm_hopper_try_fine_bpeel(
                         scb, S.tri_setup_bda, S.tile_count_bda, S.tile_bins_bda,
                         S.vis_bda, s_dep_bda, S.active_tiles_bda, S.ind_disp_bda, s_stn_bda,
                         W, H, tx, ty, s_max_tpt,
@@ -17524,13 +17725,13 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
                         eff_min_db, eff_max_db, cap_tiles);
                 }
             }
-            if (!s_hopper_fine_ok && s_stn_fl == 0u && s_painter_only && tx * ty <= 64u) {
+            if (!s_hopper_fine_ok && pass_msaa == 1u && s_stn_fl == 0u && s_painter_only && tx * ty <= 64u) {
                 s_hopper_fine_ok = sm_hopper_try_painter_subtile_fine(
                     scb, S.tri_setup_bda, S.tile_count_bda, S.tile_bins_bda,
                     S.vis_bda, s_dep_bda, W, H, tx, ty, s_max_tpt,
                     fpc.flags, fpc.flags2, eff_min_db, eff_max_db, cap_tiles, S.sync_bda);
             }
-            if (!s_hopper_fine_ok) {
+            if (!s_hopper_fine_ok && pass_msaa == 1u) {
                 s_hopper_fine_ok = sm_hopper_try_fine_v17(
                     scb, S.tri_setup_bda, S.tile_count_bda, S.tile_bins_bda,
                     S.vis_bda, s_dep_bda, S.active_tiles_bda, s_hiz_bda, S.ind_disp_bda, s_stn_bda,
@@ -17538,7 +17739,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
                     fpc.flags, fpc.flags2, eff_min_db, eff_max_db, cap_tiles,
                     fpc.stn_front_cfg, fpc.stn_back_cfg, fpc.stn_refs, fpc.stn_flags, s_tile_wgs);
             }
-            if (!s_hopper_fine_ok && s_stn_fl == 0u && !s_painter_only && (fpc.flags & 65536u) == 0u) {
+            if (!s_hopper_fine_ok && pass_msaa == 1u && s_stn_fl == 0u && !s_painter_only && (fpc.flags & 65536u) == 0u) {
                 s_hopper_fine_ok = sm_hopper_try_fine(
                     scb, S.tri_setup_bda, S.tile_count_bda, S.tile_bins_bda,
                     S.vis_bda, s_dep_bda, S.active_tiles_bda, s_hiz_bda, S.ind_disp_bda,
@@ -17594,10 +17795,10 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
             if (eff_dwrite && can_use_hiz) emit_pure_compute_barrier(scb);
         } else if (!hopper_uber_dep_hiz_done) {
             struct { uint32_t w, h, dwrite, tx, ty, ws_cursor; } dpc = {
-                W, H, (eff_dwrite && dep_img != nullptr) ? 1u : 0u, tx | (direct_2d ? 0x80000000u : 0u), ty, 0u
+                W, H, ((eff_dwrite && dep_img != nullptr) ? 1u : 0u) | ((pass_msaa > 1u) ? 2u : 0u), tx | (direct_2d ? 0x80000000u : 0u), ty, 0u
             };
             uint64_t s_dep_bda = dep_img ? dep_img->attach_bda : dev->rast.dummy_buf_bda;
-            if (!sm_hopper_try_depth_only(scb, S.tri_setup_bda, S.vis_bda, s_dep_bda,
+            if (pass_msaa > 1u || !sm_hopper_try_depth_only(scb, S.tri_setup_bda, S.vis_bda, s_dep_bda,
                                           S.active_tiles_bda, S.ind_disp_bda,
                                           dpc.w, dpc.h, dpc.dwrite, tx, ty, direct_2d, 0u, 0u)) {
                 dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.depth_only_pipe);
@@ -18461,6 +18662,18 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdCopyImage(VkCommandBuffer cb, VkImage s,
     if (!copy_depth_or_color) return;
     uint32_t si_st = si->linear_aliased ? si->row_stride_px : si->extent.width;
     uint32_t di_st = di->linear_aliased ? di->row_stride_px : di->extent.width;
+    std::vector<VkImageCopy> scaled_r;
+    if (n > 0 && r && (si->msaa_scale > 1u || di->msaa_scale > 1u)) {
+        scaled_r.assign(r, r + n);
+        uint32_t sm = si->msaa_scale, dm = di->msaa_scale;
+        for (auto& c : scaled_r) {
+            c.srcOffset.x *= (int32_t)sm; c.srcOffset.y *= (int32_t)sm;
+            c.dstOffset.x *= (int32_t)dm; c.dstOffset.y *= (int32_t)dm;
+            c.extent.width  *= std::max(sm, dm);
+            c.extent.height *= std::max(sm, dm);
+        }
+        r = scaled_r.data();
+    }
     bool full_mip0_copy = (n == 1 && r &&
                            r[0].srcSubresource.mipLevel == 0 && r[0].dstSubresource.mipLevel == 0 &&
                            r[0].srcSubresource.baseArrayLayer == 0 && r[0].dstSubresource.baseArrayLayer == 0 &&
@@ -18985,6 +19198,18 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdBlitImage(
     sm_flush_pending_syncs(scb);
     if (di) sm_cancel_pending_sync(scb, di, true, false);
     if (!si || !di || regionCount == 0 || !regions) return;
+    std::vector<VkImageBlit> scaled_regions;
+    if (si->msaa_scale > 1u || di->msaa_scale > 1u) {
+        scaled_regions.assign(regions, regions + regionCount);
+        int32_t sm = (int32_t)si->msaa_scale, dm = (int32_t)di->msaa_scale;
+        for (auto& reg : scaled_regions) {
+            reg.srcOffsets[0].x *= sm; reg.srcOffsets[0].y *= sm;
+            reg.srcOffsets[1].x *= sm; reg.srcOffsets[1].y *= sm;
+            reg.dstOffsets[0].x *= dm; reg.dstOffsets[0].y *= dm;
+            reg.dstOffsets[1].x *= dm; reg.dstOffsets[1].y *= dm;
+        }
+        regions = scaled_regions.data();
+    }
     SM_TRACE("BlitImage(s=%ux%u f=%d ad=%d -> d=%ux%u f=%d sc=%d n=%u)",
              si->extent.width, si->extent.height, (int)si->format, (int)si->attach_dirty,
              di->extent.width, di->extent.height, (int)di->format, (int)di->is_swapchain, regionCount);

@@ -378,6 +378,10 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
 
     float fx = float(p.x) + 0.5;
     float fy = float(p.y) + 0.5;
+    if ((pc.flags & 0x10000000u) != 0u) {
+        fx += ((p.y & 1u) == 0u) ? 0.25 : -0.25;
+        fy += ((p.x & 1u) == 0u) ? -0.25 : 0.25;
+    }
 
     bool late_z      = (pc.flags2 & 1u) != 0u;
     bool blend_order = ((pc.flags2 & 2u) != 0u) || sp_blend;

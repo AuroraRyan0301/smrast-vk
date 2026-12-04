@@ -783,7 +783,8 @@ bool sm_sanitize_divergent_workgroup_barrier(std::vector<uint32_t>& spv) {
     // frontier-PHI ladders that can still miscompile on Hopper 535 drivers after CFG rewrites.
     {
         SmCancelDisableGuard _cg;
-        uint64_t h = fnv1a_64(spv.data(), spv.size() * 4) ^ 0x53414E4353313201ULL;
+        static const bool kSanNoMsaa4 = (getenv("SMRAST_NO_MSAA4") != nullptr);
+        uint64_t h = fnv1a_64(spv.data(), spv.size() * 4) ^ (kSanNoMsaa4 ? 0x53414E4353313201ULL : 0x53414E4353313202ULL);
         {
             std::lock_guard<std::mutex> lk(g_spv_cache_mtx);
             auto it = g_spv_mem_cache.find(h);
@@ -793,7 +794,7 @@ bool sm_sanitize_divergent_workgroup_barrier(std::vector<uint32_t>& spv) {
             }
         }
         char spv_path[256];
-        snprintf(spv_path, sizeof(spv_path), "/tmp/smrast_v12t_cache_san_%016llx.spv", (unsigned long long)h);
+        snprintf(spv_path, sizeof(spv_path), "/tmp/smrast_v12u_cache_san_%016llx.spv", (unsigned long long)h);
         {
             std::ifstream cached(spv_path, std::ios::binary | std::ios::ate);
             if (cached.good()) {
@@ -863,10 +864,13 @@ bool sm_sanitize_divergent_workgroup_barrier(std::vector<uint32_t>& spv) {
     return true;
 }
 
-// Lower multisampled OpTypeImage (MS=1) and all multisample image ops to single-sampled (MS=0)
-// so shaders match SmRast-VK's 1x compute-emulated real_img without Hopper TMU undefined sample reads.
+// Lower multisampled OpTypeImage (MS=1) and all multisample image ops to single-sampled (MS=0).
+// For 2D non-arrayed MSAA images, SmRast-VK spatially packs 4x (or 2x) samples into a (2W x 2H)
+// single-sampled image where logical texel (x, y) sample s maps to physical ((x<<1)|(s&1), (y<<1)|((s>>1)&1)).
+// Unless SMRAST_NO_MSAA4 is set, OpImageFetch/OpImageQuerySize/OpImageQuerySamples are remapped exactly.
 bool sm_lower_msaa_image_to_1x(std::vector<uint32_t>& spv) {
     if (spv.size() < 5 || spv[0] != 0x07230203u) return false;
+    static const bool kNoMsaa4 = (getenv("SMRAST_NO_MSAA4") != nullptr);
 
     auto make_img_key = [](const std::vector<uint32_t>& s, size_t p, uint32_t wc) -> std::string {
         // Key by (sampled_ty, dim, depth, arrayed, MS=0, sampled, fmt, optional_access)
@@ -881,9 +885,12 @@ bool sm_lower_msaa_image_to_1x(std::vector<uint32_t>& spv) {
 
     std::unordered_map<std::string, uint32_t> ms0_img_by_key;
     std::unordered_set<uint32_t> ms_img_types;
+    std::unordered_set<uint32_t> ms_2d_img_types;
     std::unordered_set<uint32_t> ms_sampled1_img_types;
     std::unordered_map<uint32_t, uint32_t> img_type_remap; // dropped duplicate MS=1 OpTypeImage -> existing MS=0 id
     std::unordered_map<uint32_t, uint32_t> ptr_pointee;
+    std::unordered_map<uint32_t, uint32_t> vec_elem_type;
+    std::unordered_map<uint32_t, uint32_t> vec_len;
     std::unordered_map<uint32_t, uint32_t> val_type;
     std::unordered_map<uint64_t, uint32_t> const_map; // ((uint64_t)ty << 32) | val -> id
     uint32_t i32_type_id = 0, u32_type_id = 0;
@@ -908,6 +915,7 @@ bool sm_lower_msaa_image_to_1x(std::vector<uint32_t>& spv) {
         if (op == 25u && wc >= 9u && spv[p + 6] == 1u) { // OpTypeImage with MS == 1
             uint32_t tid = spv[p + 1];
             ms_img_types.insert(tid);
+            if (spv[p + 3] == 1u && spv[p + 5] == 0u) ms_2d_img_types.insert(tid); // Dim2D, non-arrayed
             if (spv[p + 7] == 1u) ms_sampled1_img_types.insert(tid);
             std::string key = make_img_key(spv, p, wc);
             auto it = ms0_img_by_key.find(key);
@@ -919,15 +927,18 @@ bool sm_lower_msaa_image_to_1x(std::vector<uint32_t>& spv) {
         } else if (op == 21u && wc == 4u && spv[p + 2] == 32u) { // OpTypeInt 32
             if (spv[p + 3] == 1u && i32_type_id == 0) i32_type_id = spv[p + 1];
             if (spv[p + 3] == 0u && u32_type_id == 0) u32_type_id = spv[p + 1];
+        } else if (op == 23u && wc == 4u) { // OpTypeVector %id %elem_ty %len
+            vec_elem_type[spv[p + 1]] = spv[p + 2];
+            vec_len[spv[p + 1]] = spv[p + 3];
         } else if (op == 32u && wc == 4u) { // OpTypePointer
             ptr_pointee[spv[p + 1]] = spv[p + 3];
         } else if (op == 43u && wc == 4u) { // OpConstant (32-bit)
             const_map[((uint64_t)spv[p + 1] << 32) | (uint64_t)spv[p + 3]] = spv[p + 2];
             val_type[spv[p + 2]] = spv[p + 1];
-        } else if (wc >= 3u && (op == 44u || op == 55u || op == 57u || op == 59u || op == 61u ||
-                                op == 65u || op == 66u || op == 67u || op == 81u || op == 83u ||
-                                op == 86u || op == 95u || op == 98u || op == 100u || op == 104u ||
-                                op == 107u || op == 124u || op == 169u || op == 245u || op == 313u || op == 320u)) {
+        } else if (wc >= 3u && (op == 1u || op == 12u || (op >= 44u && op <= 46u) ||
+                                (op >= 50u && op <= 52u) || op == 55u || op == 57u || op == 59u || op == 61u ||
+                                (op >= 65u && op <= 68u) || (op >= 77u && op <= 107u && op != 99u) ||
+                                (op >= 109u && op <= 207u) || op == 245u || (op >= 305u && op <= 322u))) {
             val_type[spv[p + 2]] = spv[p + 1];
         }
         p += wc;
@@ -971,12 +982,59 @@ bool sm_lower_msaa_image_to_1x(std::vector<uint32_t>& spv) {
             bit == 0x0200u || bit == 0x10000u) return 1u;
         return 0u;
     };
+    auto emit_msaa4_coord = [&](std::vector<uint32_t>& dst, uint32_t coord_id, uint32_t sample_id) -> uint32_t {
+        auto ctit = val_type.find(coord_id);
+        if (ctit == val_type.end()) return coord_id;
+        uint32_t coord_ty = ctit->second;
+        auto etit = vec_elem_type.find(coord_ty);
+        auto vlit = vec_len.find(coord_ty);
+        if (etit == vec_elem_type.end() || vlit == vec_len.end() || vlit->second < 2u) return coord_id;
+        uint32_t elem_ty = etit->second;
+        uint32_t vlen = vlit->second;
+        uint32_t c1 = get_or_make_const(elem_ty, 1u);
+
+        uint32_t cx = next_id++, cy = next_id++;
+        dst.push_back((5u << 16) | 81u); dst.push_back(elem_ty); dst.push_back(cx); dst.push_back(coord_id); dst.push_back(0u);
+        dst.push_back((5u << 16) | 81u); dst.push_back(elem_ty); dst.push_back(cy); dst.push_back(coord_id); dst.push_back(1u);
+        uint32_t cx2 = next_id++, cy2 = next_id++;
+        dst.push_back((5u << 16) | 196u); dst.push_back(elem_ty); dst.push_back(cx2); dst.push_back(cx); dst.push_back(c1);
+        dst.push_back((5u << 16) | 196u); dst.push_back(elem_ty); dst.push_back(cy2); dst.push_back(cy); dst.push_back(c1);
+
+        uint32_t nx = cx2, ny = cy2;
+        if (sample_id != 0u) {
+            uint32_t s_val = sample_id;
+            auto stit = val_type.find(sample_id);
+            if (stit != val_type.end() && stit->second != elem_ty) {
+                s_val = next_id++;
+                dst.push_back((4u << 16) | 124u); dst.push_back(elem_ty); dst.push_back(s_val); dst.push_back(sample_id);
+            }
+            uint32_t sx = next_id++, s_hi = next_id++, sy = next_id++;
+            dst.push_back((5u << 16) | 199u); dst.push_back(elem_ty); dst.push_back(sx);   dst.push_back(s_val); dst.push_back(c1);
+            dst.push_back((5u << 16) | 194u); dst.push_back(elem_ty); dst.push_back(s_hi); dst.push_back(s_val); dst.push_back(c1);
+            dst.push_back((5u << 16) | 199u); dst.push_back(elem_ty); dst.push_back(sy);   dst.push_back(s_hi);  dst.push_back(c1);
+            nx = next_id++; ny = next_id++;
+            dst.push_back((5u << 16) | 197u); dst.push_back(elem_ty); dst.push_back(nx); dst.push_back(cx2); dst.push_back(sx);
+            dst.push_back((5u << 16) | 197u); dst.push_back(elem_ty); dst.push_back(ny); dst.push_back(cy2); dst.push_back(sy);
+        }
+        std::vector<uint32_t> comps = { nx, ny };
+        for (uint32_t k = 2u; k < vlen; ++k) {
+            uint32_t ck = next_id++;
+            dst.push_back((5u << 16) | 81u); dst.push_back(elem_ty); dst.push_back(ck); dst.push_back(coord_id); dst.push_back(k);
+            comps.push_back(ck);
+        }
+        uint32_t ncoord = next_id++;
+        dst.push_back(((3u + vlen) << 16) | 80u); // OpCompositeConstruct
+        dst.push_back(coord_ty);
+        dst.push_back(ncoord);
+        for (uint32_t cid : comps) dst.push_back(cid);
+        return ncoord;
+    };
 
     // Build pre-function section and function-body section separately so any newly
     // created OpTypeInt / OpConstant lands cleanly right before first OpFunction.
     std::vector<uint32_t> head, body;
     head.reserve(first_func_pos + 16);
-    body.reserve(spv.size() - first_func_pos + 64);
+    body.reserve(spv.size() - first_func_pos + 128);
     for (size_t h = 0; h < 5; ++h) head.push_back(spv[h]);
 
     for (size_t p = 5; p < spv.size(); ) {
@@ -1006,7 +1064,35 @@ bool sm_lower_msaa_image_to_1x(std::vector<uint32_t>& spv) {
             dst[base + 3] = remap_ty(dst[base + 3]);
         } else if (op == 104u && wc == 4u) { // OpImageQuerySize %rt %res %img
             auto it = val_type.find(spv[p + 3]);
-            if (it != val_type.end() && ms_sampled1_img_types.count(it->second)) {
+            bool is_ms_s1 = (it != val_type.end() && ms_sampled1_img_types.count(it->second) != 0u);
+            bool is_ms_2d = (!kNoMsaa4 && it != val_type.end() && ms_2d_img_types.count(it->second) != 0u);
+            if (is_ms_2d) {
+                uint32_t rt = spv[p + 1], res = spv[p + 2];
+                auto etit = vec_elem_type.find(rt);
+                auto vlit = vec_len.find(rt);
+                if (etit != vec_elem_type.end() && vlit != vec_len.end() && vlit->second == 2u) {
+                    uint32_t raw_id = next_id++;
+                    if (is_ms_s1) {
+                        uint32_t z_id = get_or_make_const(get_or_make_int_type(), 0u);
+                        dst.push_back((5u << 16) | 103u); dst.push_back(rt); dst.push_back(raw_id); dst.push_back(spv[p + 3]); dst.push_back(z_id);
+                    } else {
+                        dst.push_back((4u << 16) | 104u); dst.push_back(rt); dst.push_back(raw_id); dst.push_back(spv[p + 3]);
+                    }
+                    uint32_t elem_ty = etit->second;
+                    uint32_t c1 = get_or_make_const(elem_ty, 1u);
+                    uint32_t rx = next_id++, ry = next_id++, sx = next_id++, sy = next_id++;
+                    dst.push_back((5u << 16) | 81u);  dst.push_back(elem_ty); dst.push_back(rx); dst.push_back(raw_id); dst.push_back(0u);
+                    dst.push_back((5u << 16) | 81u);  dst.push_back(elem_ty); dst.push_back(ry); dst.push_back(raw_id); dst.push_back(1u);
+                    dst.push_back((5u << 16) | 194u); dst.push_back(elem_ty); dst.push_back(sx); dst.push_back(rx);     dst.push_back(c1);
+                    dst.push_back((5u << 16) | 194u); dst.push_back(elem_ty); dst.push_back(sy); dst.push_back(ry);     dst.push_back(c1);
+                    dst.push_back((5u << 16) | 80u);  dst.push_back(rt);      dst.push_back(res); dst.push_back(sx);    dst.push_back(sy);
+                } else if (is_ms_s1) {
+                    uint32_t z_id = get_or_make_const(get_or_make_int_type(), 0u);
+                    dst.push_back((5u << 16) | 103u); dst.push_back(rt); dst.push_back(res); dst.push_back(spv[p + 3]); dst.push_back(z_id);
+                } else {
+                    dst.insert(dst.end(), spv.begin() + p, spv.begin() + p + wc);
+                }
+            } else if (is_ms_s1) {
                 uint32_t z_id = get_or_make_const(get_or_make_int_type(), 0u);
                 dst.push_back((5u << 16) | 103u); // OpImageQuerySizeLod %rt %res %img %lod0
                 dst.push_back(spv[p + 1]);
@@ -1016,12 +1102,14 @@ bool sm_lower_msaa_image_to_1x(std::vector<uint32_t>& spv) {
             } else {
                 dst.insert(dst.end(), spv.begin() + p, spv.begin() + p + wc);
             }
-        } else if (op == 107u && wc == 4u) { // OpImageQuerySamples %rt %res %img -> 1
-            uint32_t c1 = get_or_make_const(spv[p + 1], 1u);
-            dst.push_back((4u << 16) | 83u); // OpCopyObject %rt %res %c1
+        } else if (op == 107u && wc == 4u) { // OpImageQuerySamples %rt %res %img
+            auto it = val_type.find(spv[p + 3]);
+            bool is_ms_2d = (!kNoMsaa4 && it != val_type.end() && ms_2d_img_types.count(it->second) != 0u);
+            uint32_t cn = get_or_make_const(spv[p + 1], is_ms_2d ? 4u : 1u);
+            dst.push_back((4u << 16) | 83u); // OpCopyObject %rt %res %cn
             dst.push_back(spv[p + 1]);
             dst.push_back(spv[p + 2]);
-            dst.push_back(c1);
+            dst.push_back(cn);
         } else if (op == 67u && wc == 6u) { // OpImageTexelPointer %rt %res %img_ptr %coord %sample
             bool is_ms_ptr = false;
             auto it = val_type.find(spv[p + 3]);
@@ -1037,12 +1125,14 @@ bool sm_lower_msaa_image_to_1x(std::vector<uint32_t>& spv) {
             }
         } else if ((op == 95u || op == 313u) && wc >= 5u) { // OpImageFetch / OpImageSparseFetch
             auto it = val_type.find(spv[p + 3]);
+            bool is_ms_2d = (!kNoMsaa4 && it != val_type.end() && ms_2d_img_types.count(it->second) != 0u);
             bool is_ms = (it != val_type.end() && ms_img_types.count(it->second)) ||
                          (wc > 5u && (spv[p + 5] & 0x40u) != 0u);
             if (is_ms) {
                 uint32_t old_mask = (wc > 5u) ? spv[p + 5] : 0u;
                 uint32_t new_mask = (old_mask & ~0x40u) | 0x02u; // Drop Sample, ensure Lod=0
                 uint32_t z_id = get_or_make_const(get_or_make_int_type(), 0u);
+                uint32_t sample_id = 0u;
                 std::vector<uint32_t> ops;
                 size_t cur = p + 6;
                 for (uint32_t b = 0; b < 32; ++b) {
@@ -1050,6 +1140,7 @@ bool sm_lower_msaa_image_to_1x(std::vector<uint32_t>& spv) {
                     if (old_mask & bit) {
                         uint32_t nw = img_op_bit_words(bit);
                         if (bit == 0x40u) {
+                            if (nw >= 1u && cur < p + wc) sample_id = spv[cur];
                             cur += nw; // Strip Sample operand word
                         } else {
                             for (uint32_t k = 0; k < nw && cur < p + wc; ++k) ops.push_back(spv[cur++]);
@@ -1059,12 +1150,13 @@ bool sm_lower_msaa_image_to_1x(std::vector<uint32_t>& spv) {
                     }
                 }
                 while (cur < p + wc) ops.push_back(spv[cur++]);
+                uint32_t eff_coord = is_ms_2d ? emit_msaa4_coord(dst, spv[p + 4], sample_id) : spv[p + 4];
                 uint32_t nwc = 6u + (uint32_t)ops.size();
                 dst.push_back((nwc << 16) | op);
                 dst.push_back(spv[p + 1]);
                 dst.push_back(spv[p + 2]);
                 dst.push_back(spv[p + 3]);
-                dst.push_back(spv[p + 4]);
+                dst.push_back(eff_coord);
                 dst.push_back(new_mask);
                 dst.insert(dst.end(), ops.begin(), ops.end());
             } else {
@@ -1072,9 +1164,14 @@ bool sm_lower_msaa_image_to_1x(std::vector<uint32_t>& spv) {
             }
         } else if ((op == 98u || op == 320u || op == 99u) && wc >= 5u) { // OpImageRead / SparseRead / Write
             uint32_t midx = (op == 99u) ? 4u : 5u;
-            if (wc > midx && (spv[p + midx] & 0x40u) != 0u) {
-                uint32_t old_mask = spv[p + midx];
+            uint32_t img_idx = (op == 99u) ? 1u : 3u;
+            uint32_t coord_idx = (op == 99u) ? 2u : 4u;
+            auto it = val_type.find(spv[p + img_idx]);
+            bool is_ms_2d = (!kNoMsaa4 && it != val_type.end() && ms_2d_img_types.count(it->second) != 0u);
+            if ((wc > midx && (spv[p + midx] & 0x40u) != 0u) || is_ms_2d) {
+                uint32_t old_mask = (wc > midx) ? spv[p + midx] : 0u;
                 uint32_t new_mask = old_mask & ~0x40u;
+                uint32_t sample_id = 0u;
                 std::vector<uint32_t> ops;
                 size_t cur = p + midx + 1;
                 for (uint32_t b = 0; b < 32; ++b) {
@@ -1082,6 +1179,7 @@ bool sm_lower_msaa_image_to_1x(std::vector<uint32_t>& spv) {
                     if (old_mask & bit) {
                         uint32_t nw = img_op_bit_words(bit);
                         if (bit == 0x40u) {
+                            if (nw >= 1u && cur < p + wc) sample_id = spv[cur];
                             cur += nw; // Strip Sample operand word
                         } else {
                             for (uint32_t k = 0; k < nw && cur < p + wc; ++k) ops.push_back(spv[cur++]);
@@ -1089,13 +1187,14 @@ bool sm_lower_msaa_image_to_1x(std::vector<uint32_t>& spv) {
                     }
                 }
                 while (cur < p + wc) ops.push_back(spv[cur++]);
+                uint32_t eff_coord = is_ms_2d ? emit_msaa4_coord(dst, spv[p + coord_idx], sample_id) : spv[p + coord_idx];
                 if (new_mask == 0u && ops.empty()) {
                     dst.push_back((midx << 16) | op);
-                    for (uint32_t k = 1; k < midx; ++k) dst.push_back(spv[p + k]);
+                    for (uint32_t k = 1; k < midx; ++k) dst.push_back((k == coord_idx) ? eff_coord : spv[p + k]);
                 } else {
                     uint32_t nwc = midx + 1u + (uint32_t)ops.size();
                     dst.push_back((nwc << 16) | op);
-                    for (uint32_t k = 1; k < midx; ++k) dst.push_back(spv[p + k]);
+                    for (uint32_t k = 1; k < midx; ++k) dst.push_back((k == coord_idx) ? eff_coord : spv[p + k]);
                     dst.push_back(new_mask);
                     dst.insert(dst.end(), ops.begin(), ops.end());
                 }
@@ -1124,7 +1223,8 @@ bool sm_lower_msaa_image_to_1x(std::vector<uint32_t>& spv) {
 static bool compile_glsl_to_spv(const std::string& glsl, const char* tag,
                                 std::vector<uint32_t>& out_spv, std::string& err,
                                 bool quiet_on_fail = false) {
-    uint64_t h = fnv1a_64(glsl.data(), glsl.size());
+    static const bool kSpvNoMsaa4 = (getenv("SMRAST_NO_MSAA4") != nullptr);
+    uint64_t h = fnv1a_64(glsl.data(), glsl.size()) ^ (kSpvNoMsaa4 ? 0x4D53414130000001ULL : 0x4D53414134000002ULL);
 
     // 1. Hot in-memory cache (<1 microsecond)
     {
@@ -1138,7 +1238,7 @@ static bool compile_glsl_to_spv(const std::string& glsl, const char* tag,
 
     // 2. Warm disk cache (<0.1 ms, written atomically via rename so 16 threads never race!)
     char spv_path[256];
-    snprintf(spv_path, sizeof(spv_path), "/tmp/smrast_v13l_cache_%s_%016llx.spv", tag, (unsigned long long)h);
+    snprintf(spv_path, sizeof(spv_path), "/tmp/smrast_v13m_cache_%s_%016llx.spv", tag, (unsigned long long)h);
     {
         std::ifstream cached(spv_path, std::ios::binary | std::ios::ate);
         if (cached.good()) {
@@ -4495,7 +4595,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     body = replace_ident(body, "gl_SampleMask", "sm_gl_SampleMask");
     body = replace_ident(body, "gl_SampleMaskIn", "sm_gl_SampleMaskIn");
     body = replace_ident(body, "gl_SampleID", "sm_gl_SampleID");
-    body = replace_ident(body, "gl_SamplePosition", "vec2(0.5)");
+    body = replace_ident(body, "gl_SamplePosition", "sm_gl_SamplePosition");
     body = replace_ident(body, "gl_Layer", "sm_gl_Layer");
     body = replace_ident(body, "gl_ViewportIndex", "sm_gl_ViewportIndex");
     body = replace_ident(body, "gl_PrimitiveID", "sm_gl_PrimitiveID");
@@ -4893,6 +4993,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     ss << "int sm_gl_SampleMask[1];\n";
     ss << "int sm_gl_SampleMaskIn[1] = int[1](1);\n";
     ss << "int sm_gl_SampleID = 0;\n";
+    ss << "vec2 sm_gl_SamplePosition = vec2(0.5);\n";
     ss << "int sm_gl_Layer = 0;\n";
     ss << "int sm_gl_ViewportIndex = 0;\n";
     ss << "int sm_gl_PrimitiveID = 0;\n";
@@ -4905,26 +5006,29 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     // 1-cycle Branchless Hopper/Blackwell Quad Subgroup Derivatives:
     // NVIDIA hardware OpImageSampleImplicitLod / dFdx / dFdxCoarse use coarse quad differences
     // (lane1 - lane0 for dPdx, lane2 - lane0 for dPdy); explicit dFdxFine/dFdyFine use per-row/col swaps.
-    ss << "float sm_dFdx(float v) { return subgroupQuadBroadcast(v, 1u) - subgroupQuadBroadcast(v, 0u); }\n";
-    ss << "vec2  sm_dFdx(vec2  v) { return subgroupQuadBroadcast(v, 1u) - subgroupQuadBroadcast(v, 0u); }\n";
-    ss << "vec3  sm_dFdx(vec3  v) { return subgroupQuadBroadcast(v, 1u) - subgroupQuadBroadcast(v, 0u); }\n";
-    ss << "vec4  sm_dFdx(vec4  v) { return subgroupQuadBroadcast(v, 1u) - subgroupQuadBroadcast(v, 0u); }\n";
-    ss << "float sm_dFdy(float v) { return subgroupQuadBroadcast(v, 2u) - subgroupQuadBroadcast(v, 0u); }\n";
-    ss << "vec2  sm_dFdy(vec2  v) { return subgroupQuadBroadcast(v, 2u) - subgroupQuadBroadcast(v, 0u); }\n";
-    ss << "vec3  sm_dFdy(vec3  v) { return subgroupQuadBroadcast(v, 2u) - subgroupQuadBroadcast(v, 0u); }\n";
-    ss << "vec4  sm_dFdy(vec4  v) { return subgroupQuadBroadcast(v, 2u) - subgroupQuadBroadcast(v, 0u); }\n";
+    // For spatial-packed 4x MSAA (extra_cfg & 0x01000000u), the 4 quad lanes hold the 4 Vulkan standard
+    // sample positions of ONE logical pixel: d1 = 0.5*dx + 0.25*dy, d2 = -0.25*dx + 0.5*dy,
+    // whose exact inverse Jacobian is dx = 1.6*d1 - 0.8*d2, dy = 0.8*d1 + 1.6*d2.
+    ss << "float sm_dFdx(float v) { float v0 = subgroupQuadBroadcast(v, 0u); float d1 = subgroupQuadBroadcast(v, 1u) - v0; if ((sm_fs.extra_cfg & 0x01000000u) != 0u) return 1.6 * d1 - 0.8 * (subgroupQuadBroadcast(v, 2u) - v0); return d1; }\n";
+    ss << "vec2  sm_dFdx(vec2  v) { vec2  v0 = subgroupQuadBroadcast(v, 0u); vec2  d1 = subgroupQuadBroadcast(v, 1u) - v0; if ((sm_fs.extra_cfg & 0x01000000u) != 0u) return 1.6 * d1 - 0.8 * (subgroupQuadBroadcast(v, 2u) - v0); return d1; }\n";
+    ss << "vec3  sm_dFdx(vec3  v) { vec3  v0 = subgroupQuadBroadcast(v, 0u); vec3  d1 = subgroupQuadBroadcast(v, 1u) - v0; if ((sm_fs.extra_cfg & 0x01000000u) != 0u) return 1.6 * d1 - 0.8 * (subgroupQuadBroadcast(v, 2u) - v0); return d1; }\n";
+    ss << "vec4  sm_dFdx(vec4  v) { vec4  v0 = subgroupQuadBroadcast(v, 0u); vec4  d1 = subgroupQuadBroadcast(v, 1u) - v0; if ((sm_fs.extra_cfg & 0x01000000u) != 0u) return 1.6 * d1 - 0.8 * (subgroupQuadBroadcast(v, 2u) - v0); return d1; }\n";
+    ss << "float sm_dFdy(float v) { float v0 = subgroupQuadBroadcast(v, 0u); float d2 = subgroupQuadBroadcast(v, 2u) - v0; if ((sm_fs.extra_cfg & 0x01000000u) != 0u) return 0.8 * (subgroupQuadBroadcast(v, 1u) - v0) + 1.6 * d2; return d2; }\n";
+    ss << "vec2  sm_dFdy(vec2  v) { vec2  v0 = subgroupQuadBroadcast(v, 0u); vec2  d2 = subgroupQuadBroadcast(v, 2u) - v0; if ((sm_fs.extra_cfg & 0x01000000u) != 0u) return 0.8 * (subgroupQuadBroadcast(v, 1u) - v0) + 1.6 * d2; return d2; }\n";
+    ss << "vec3  sm_dFdy(vec3  v) { vec3  v0 = subgroupQuadBroadcast(v, 0u); vec3  d2 = subgroupQuadBroadcast(v, 2u) - v0; if ((sm_fs.extra_cfg & 0x01000000u) != 0u) return 0.8 * (subgroupQuadBroadcast(v, 1u) - v0) + 1.6 * d2; return d2; }\n";
+    ss << "vec4  sm_dFdy(vec4  v) { vec4  v0 = subgroupQuadBroadcast(v, 0u); vec4  d2 = subgroupQuadBroadcast(v, 2u) - v0; if ((sm_fs.extra_cfg & 0x01000000u) != 0u) return 0.8 * (subgroupQuadBroadcast(v, 1u) - v0) + 1.6 * d2; return d2; }\n";
     ss << "float sm_fwidth(float v) { return abs(sm_dFdx(v)) + abs(sm_dFdy(v)); }\n";
     ss << "vec2  sm_fwidth(vec2  v) { return abs(sm_dFdx(v)) + abs(sm_dFdy(v)); }\n";
     ss << "vec3  sm_fwidth(vec3  v) { return abs(sm_dFdx(v)) + abs(sm_dFdy(v)); }\n";
     ss << "vec4  sm_fwidth(vec4  v) { return abs(sm_dFdx(v)) + abs(sm_dFdy(v)); }\n";
-    ss << "float sm_dFdxFine(float v) { return (subgroupQuadSwapHorizontal(v) - v) * (1.0 - 2.0 * float(sm_quad_lane & 1u)); }\n";
-    ss << "vec2  sm_dFdxFine(vec2  v) { return (subgroupQuadSwapHorizontal(v) - v) * (1.0 - 2.0 * float(sm_quad_lane & 1u)); }\n";
-    ss << "vec3  sm_dFdxFine(vec3  v) { return (subgroupQuadSwapHorizontal(v) - v) * (1.0 - 2.0 * float(sm_quad_lane & 1u)); }\n";
-    ss << "vec4  sm_dFdxFine(vec4  v) { return (subgroupQuadSwapHorizontal(v) - v) * (1.0 - 2.0 * float(sm_quad_lane & 1u)); }\n";
-    ss << "float sm_dFdyFine(float v) { return (subgroupQuadSwapVertical(v)   - v) * (1.0 - 2.0 * float((sm_quad_lane >> 1u) & 1u)); }\n";
-    ss << "vec2  sm_dFdyFine(vec2  v) { return (subgroupQuadSwapVertical(v)   - v) * (1.0 - 2.0 * float((sm_quad_lane >> 1u) & 1u)); }\n";
-    ss << "vec3  sm_dFdyFine(vec3  v) { return (subgroupQuadSwapVertical(v)   - v) * (1.0 - 2.0 * float((sm_quad_lane >> 1u) & 1u)); }\n";
-    ss << "vec4  sm_dFdyFine(vec4  v) { return (subgroupQuadSwapVertical(v)   - v) * (1.0 - 2.0 * float((sm_quad_lane >> 1u) & 1u)); }\n";
+    ss << "float sm_dFdxFine(float v) { if ((sm_fs.extra_cfg & 0x01000000u) != 0u) return sm_dFdx(v); return (subgroupQuadSwapHorizontal(v) - v) * (1.0 - 2.0 * float(sm_quad_lane & 1u)); }\n";
+    ss << "vec2  sm_dFdxFine(vec2  v) { if ((sm_fs.extra_cfg & 0x01000000u) != 0u) return sm_dFdx(v); return (subgroupQuadSwapHorizontal(v) - v) * (1.0 - 2.0 * float(sm_quad_lane & 1u)); }\n";
+    ss << "vec3  sm_dFdxFine(vec3  v) { if ((sm_fs.extra_cfg & 0x01000000u) != 0u) return sm_dFdx(v); return (subgroupQuadSwapHorizontal(v) - v) * (1.0 - 2.0 * float(sm_quad_lane & 1u)); }\n";
+    ss << "vec4  sm_dFdxFine(vec4  v) { if ((sm_fs.extra_cfg & 0x01000000u) != 0u) return sm_dFdx(v); return (subgroupQuadSwapHorizontal(v) - v) * (1.0 - 2.0 * float(sm_quad_lane & 1u)); }\n";
+    ss << "float sm_dFdyFine(float v) { if ((sm_fs.extra_cfg & 0x01000000u) != 0u) return sm_dFdy(v); return (subgroupQuadSwapVertical(v)   - v) * (1.0 - 2.0 * float((sm_quad_lane >> 1u) & 1u)); }\n";
+    ss << "vec2  sm_dFdyFine(vec2  v) { if ((sm_fs.extra_cfg & 0x01000000u) != 0u) return sm_dFdy(v); return (subgroupQuadSwapVertical(v)   - v) * (1.0 - 2.0 * float((sm_quad_lane >> 1u) & 1u)); }\n";
+    ss << "vec3  sm_dFdyFine(vec3  v) { if ((sm_fs.extra_cfg & 0x01000000u) != 0u) return sm_dFdy(v); return (subgroupQuadSwapVertical(v)   - v) * (1.0 - 2.0 * float((sm_quad_lane >> 1u) & 1u)); }\n";
+    ss << "vec4  sm_dFdyFine(vec4  v) { if ((sm_fs.extra_cfg & 0x01000000u) != 0u) return sm_dFdy(v); return (subgroupQuadSwapVertical(v)   - v) * (1.0 - 2.0 * float((sm_quad_lane >> 1u) & 1u)); }\n";
     ss << "float sm_fwidthFine(float v) { return abs(sm_dFdxFine(v)) + abs(sm_dFdyFine(v)); }\n";
     ss << "vec2  sm_fwidthFine(vec2  v) { return abs(sm_dFdxFine(v)) + abs(sm_dFdyFine(v)); }\n";
     ss << "vec3  sm_fwidthFine(vec3  v) { return abs(sm_dFdxFine(v)) + abs(sm_dFdyFine(v)); }\n";
@@ -5612,6 +5716,10 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "        sm_gl_PrimitiveID = int((ts.idx.x >> 23u) | ((ts.idx.y >> 23u) << 9u) | ((ts.idx.z >> 23u) << 18u));\n";
         ss << "        sm_gl_FrontFacing = (ts.idx.w & 0x80000000u) != 0u;\n";
         ss << "        float fx = float(p.x) + 0.5, fy = float(p.y) + 0.5;\n";
+        ss << "        if ((sm_fs.extra_cfg & 0x01000000u) != 0u) {\n";
+        ss << "            fx += ((p.y & 1u) == 0u) ? 0.25 : -0.25;\n";
+        ss << "            fy += ((p.x & 1u) == 0u) ? -0.25 : 0.25;\n";
+        ss << "        }\n";
         ss << "        precise float l0, l1, l2, pz;\n";
         ss << "        float b0, b1, b2, wsum;\n";
         if (use_shared_q && !is_full_cov) {
@@ -5676,7 +5784,14 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             ss << "            else             { b0 = l0; b1 = l1; b2 = l2; }\n";
             ss << "        }\n";
         }
-        ss << "        sm_gl_FragCoord = vec4(fx, fy, pz, wsum);\n";
+        ss << "        if ((sm_fs.extra_cfg & 0x01000000u) != 0u) {\n";
+        ss << "            uint _sid = ((p.y & 1u) << 1u) | (p.x & 1u);\n";
+        ss << "            sm_gl_SampleID = int(_sid);\n";
+        ss << "            sm_gl_SamplePosition = vec2(fx * 0.5 - float(p.x >> 1u), fy * 0.5 - float(p.y >> 1u));\n";
+        ss << "            sm_gl_FragCoord = ((sm_fs.extra_cfg & 0x02000000u) != 0u) ? vec4(fx * 0.5, fy * 0.5, pz, wsum) : vec4(float(p.x >> 1u) + 0.5, float(p.y >> 1u) + 0.5, pz, wsum);\n";
+        ss << "        } else {\n";
+        ss << "            sm_gl_FragCoord = vec4(fx, fy, pz, wsum);\n";
+        ss << "        }\n";
         ss << "        sm_gl_FragDepth = pz;\n";
         const std::string vbuf_name = is_fused_vsfs ? "sm_qv_smem" : "sm_clip_verts";
         const std::string vstr_expr = is_fused_vsfs ? (std::to_string(fused_stride) + "u") : "sm_fs.vert_stride_vec4";
@@ -5897,6 +6012,10 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     ss << "        uint my_tri = 0xFFFFFFFFu;\n";
     ss << "        if (in_bounds) {\n";
     ss << "            float qfx = float(p.x) + 0.5, qfy = float(p.y) + 0.5;\n";
+    ss << "            if ((sm_fs.extra_cfg & 0x01000000u) != 0u) {\n";
+    ss << "                qfx += ((p.y & 1u) == 0u) ? 0.25 : -0.25;\n";
+    ss << "                qfy += ((p.x & 1u) == 0u) ? -0.25 : 0.25;\n";
+    ss << "            }\n";
     ss << "            uint best_ord = 0u;\n";
     if (hints.depth_test_en) {
         ss << "            bool multi_dt = ((sm_fs.extra_cfg & 32u) != 0u) && (ntri > 1u);\n";
@@ -6131,6 +6250,10 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     ss << "        uint my_tri = 0xFFFFFFFFu;\n";
     ss << "        if (in_bounds) {\n";
     ss << "            float qfx = float(p.x) + 0.5, qfy = float(p.y) + 0.5;\n";
+    ss << "            if ((sm_fs.extra_cfg & 0x01000000u) != 0u) {\n";
+    ss << "                qfx += ((p.y & 1u) == 0u) ? 0.25 : -0.25;\n";
+    ss << "                qfy += ((p.x & 1u) == 0u) ? -0.25 : 0.25;\n";
+    ss << "            }\n";
     ss << "            uint best_ord = 0u;\n";
     if (hints.depth_test_en) {
         ss << "            bool multi_dt = ((sm_fs.extra_cfg & 32u) != 0u) && (ntri > 1u);\n";
@@ -6230,6 +6353,10 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "        bool in_bounds = (p.x < sm_fs.width && p.y < sm_fs.height);\n";
         ss << "        uint pidx = in_bounds ? (p.y * sm_fs.width + p.x) : 0u;\n";
         ss << "        float qfx = float(p.x) + 0.5, qfy = float(p.y) + 0.5;\n";
+        ss << "        if ((sm_fs.extra_cfg & 0x01000000u) != 0u) {\n";
+        ss << "            qfx += ((p.y & 1u) == 0u) ? 0.25 : -0.25;\n";
+        ss << "            qfy += ((p.x & 1u) == 0u) ? -0.25 : 0.25;\n";
+        ss << "        }\n";
         ss << "        SmFbU32RW _fb_tc = SmFbU32RW(packUint2x32(uvec2(sm_fs.qv_vb0_lo, sm_fs.qv_vb0_hi)));\n";
         ss << "        SmFbU32RO _fb_tb = SmFbU32RO(packUint2x32(uvec2(sm_fs.qv_vb1_lo, sm_fs.qv_vb1_hi)));\n";
         ss << "        uint fb_max_tpt = sm_fs.qv_vb0_stride;\n";
@@ -6692,6 +6819,10 @@ bool sm_build_null_fs_stencil_spv(uint32_t sm_set_idx,
        << "            SmTriSetup ts = sm_tris[tid];\n"
        << "            bool ff = (ts.idx.w & 0x80000000u) != 0u;\n"
        << "            float fx = float(p.x) + 0.5, fy = float(p.y) + 0.5;\n"
+       << "            if ((sm_fs.extra_cfg & 0x01000000u) != 0u) {\n"
+       << "                fx += ((p.y & 1u) == 0u) ? 0.25 : -0.25;\n"
+       << "                fy += ((p.x & 1u) == 0u) ? -0.25 : 0.25;\n"
+       << "            }\n"
        << "            vec2 s0 = ts.v0.xy, s1 = ts.v1.xy, s2 = ts.v2.xy;\n"
        << "            precise float l0 = sm_edge_eval(s1, s2, fx, fy) * ts.area.x;\n"
        << "            precise float l1 = sm_edge_eval(s2, s0, fx, fy) * ts.area.x;\n"
