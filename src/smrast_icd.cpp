@@ -9891,7 +9891,7 @@ static void sm_wave_exec_stage2_wave(SmCommandBuffer* scb, const std::vector<SmW
         for (size_t wi = 0; wi < wave.size(); ++wi) {
             auto* jp = wave[wi];
             if (!jp->sp_ovf_ok || jp->can_fuse_dep) continue;
-            max_ovf_lay = std::max(max_ovf_lay, jp->is_nanite ? jp->kDP : 1u);
+            max_ovf_lay = std::max(max_ovf_lay, jp->is_nanite ? (jp->depth_only_atomic ? 1u : jp->kDP) : 1u);
             const uint32_t nm = (uint32_t)jp->mats.size();
             auto& ord = ovf_m_ord[wi];
             ord.resize(nm);
@@ -9922,6 +9922,7 @@ static void sm_wave_exec_stage2_wave(SmCommandBuffer* scb, const std::vector<SmW
                 const uint32_t clean_base = sm_sp_ovf_clean_base(nt, J.is_nanite, J.per_layer_nanite, J.kDP);
                 const uint32_t in_base = clean_base + (1u + pp) * nt;
                 uint32_t cf2 = J.fine_rflags2 | ((J.kDP & 7u) << 13u) | 0x00080000u |
+                               (J.depth_only_atomic ? 0x02000000u : 0u) |
                                (J.is_nanite ? (65536u | (J.per_layer_nanite ? 131072u : 0u)) : 0u) |
                                (is_last ? (0x00800000u | sm_sp_ovf_sel_bits(r)) : (0x00040000u | sm_sp_ovf_sel_bits(r + 1u)));
                 SmFinePC cfpc = { J.W, J.H, J.tx, j_max_tpt, J.fine_rflags, J.ty,
@@ -9945,7 +9946,7 @@ static void sm_wave_exec_stage2_wave(SmCommandBuffer* scb, const std::vector<SmW
                     auto* jp = wave[wi];
                     if (!jp->sp_ovf_ok || jp->can_fuse_dep) continue;
                     const auto& J = *jp;
-                    const uint32_t n_lay_r = J.is_nanite ? J.kDP : 1u;
+                    const uint32_t n_lay_r = J.is_nanite ? (J.depth_only_atomic ? 1u : J.kDP) : 1u;
                     if (L >= n_lay_r) continue;
                     auto& S = dev->rast.slot(J.slot_id);
                     const auto& m_ord = ovf_m_ord[wi];
@@ -11130,8 +11131,7 @@ static bool sm_wave_prep_fip_nanite(SmCommandBuffer* scb, const std::vector<SmDr
                          ? sm_clamp_kdp_to_vis(kDiscardPeelsNanite, B0.W, B0.H, vis_cap_px_wn) : 1u;
     const bool greater_wins = (fine_dop == 4u || fine_dop == 6u);
     const bool depth_only_atomic = is_discard && !B0.has_col_rt && B0.eff_dwrite && !B0.eff_stest &&
-                                   (fine_dop == 1u || fine_dop == 3u || fine_dop == 4u || fine_dop == 6u) &&
-                                   !sm_sp_ovf_fits(S, B0.tx * B0.ty, true, false, kDP);
+                                   (fine_dop == 1u || fine_dop == 3u || fine_dop == 4u || fine_dop == 6u);
 
     bool any_ind = false;
     uint32_t K = 0u, common_stride = B0.vert_stride_vec4;
@@ -11379,7 +11379,7 @@ static bool sm_wave_prep_fip_nanite(SmCommandBuffer* scb, const std::vector<SmDr
     auto& J = st.rt_job;
     J = SmWaveRtJob{};
     J.mats.resize(M);
-    const bool nanite_ovf_ok = (is_discard && !equal_disc_1lay && !depth_only_atomic) &&
+    const bool nanite_ovf_ok = (is_discard && !equal_disc_1lay) &&
                                (any_ind || total_t > kDP) &&
                                sm_sp_ovf_fits(S, num_tiles, true, per_layer_nanite, kDP);
     const uint32_t nanite_topo_packed = (M & 0xFFu) | (per_layer_nanite ? ((kDP & 0xFu) << 8u) : 0u) |
@@ -12787,8 +12787,7 @@ static void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmD
                                        : ((is_discard && !equal_disc_1lay) ? sm_clamp_kdp_to_vis(kDiscardPeelsNanite, B0.W, B0.H, vis_cap_px_nm) : 1u);
     const bool greater_wins = (fine_dop == 4u || fine_dop == 6u);
     const bool depth_only_atomic = is_discard && !B0.has_col_rt && B0.eff_dwrite && !B0.eff_stest &&
-                                   (fine_dop == 1u || fine_dop == 3u || fine_dop == 4u || fine_dop == 6u) &&
-                                   !sm_sp_ovf_fits(S, B0.tx * B0.ty, true, false, kDP);
+                                   (fine_dop == 1u || fine_dop == 3u || fine_dop == 4u || fine_dop == 6u);
 
     bool any_ind = false;
     uint32_t K = 0;
@@ -12981,7 +12980,7 @@ static void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmD
     const bool per_layer_nanite = ((is_blend_peel || (is_discard && !equal_disc_1lay && !depth_only_atomic)) && kDP > 1u &&
                                    ((uint64_t)(1u + kDP * SM_NANITE_MAX_MATS) * (uint64_t)num_tiles <= (uint64_t)S.cap_active_tiles));
     const uint32_t n_ovf_nm     = is_blend_peel ? sm_sp_ovf_rounds_blend() : sm_sp_ovf_rounds();
-    const bool nanite_ovf_ok    = ((is_blend_peel || (is_discard && !equal_disc_1lay && !depth_only_atomic)) &&
+    const bool nanite_ovf_ok    = ((is_blend_peel || (is_discard && !equal_disc_1lay)) &&
                                    (any_ind || total_t > kDP) &&
                                    sm_sp_ovf_fits(S, num_tiles, true, per_layer_nanite, kDP, is_blend_peel));
     const uint32_t nanite_clean_base = nanite_ovf_ok ? sm_sp_ovf_clean_base(num_tiles, true, per_layer_nanite, kDP) : 0u;
@@ -13519,8 +13518,10 @@ static void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmD
         // PASS 4.5: Lossless Sparse-Tile Overflow Continuation for NaniteDiscard & NaniteBlend (0 WGs when Round 0 solved depth!)
         const uint32_t n_ovf = n_ovf_nm;
         const uint32_t ovf_pm = is_blend_peel ? 5u : 4u;
+        const uint32_t n_ovf_lay = depth_only_atomic ? 1u : kDP;
         const uint32_t ovf_base_f2 = B0.fine_rflags2 | 65536u | (per_layer_nanite ? 131072u : 0u) |
-                                     (is_blend_peel ? 2u : 0u) | ((kDP & 7u) << 13u);
+                                     (is_blend_peel ? 2u : 0u) | (depth_only_atomic ? 0x02000000u : 0u) |
+                                     ((kDP & 7u) << 13u);
         for (uint32_t r = 1u; r <= n_ovf; ++r) {
             const uint32_t pp = (r - 1u) & 1u;
             const uint32_t in_base = nanite_clean_base + (1u + pp) * num_tiles;
@@ -13536,7 +13537,7 @@ static void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmD
             dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, in_hdr_off);
             emit_bin_to_indirect_barrier(scb);
 
-            for (uint32_t L = 0u; L < kDP; ++L) {
+            for (uint32_t L = 0u; L < n_ovf_lay; ++L) {
                 const uint32_t ovf_mhdr_base = SM_DC_NANITE_OVF_BASE + (r - 1u) * SM_DC_NANITE_OVF_RSTRIDE +
                                                (per_layer_nanite ? (L * SM_DC_NANITE_LAY_STRIDE) : 0u);
                 VkPipeline last_fpipe = VK_NULL_HANDLE;
@@ -17345,7 +17346,8 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
                                         eff_dop == VK_COMPARE_OP_GREATER || eff_dop == VK_COMPARE_OP_GREATER_OR_EQUAL) &&
                                        tx * ty > 0u && tx * ty <= 32u && total_tris >= 1024u);
             if (m4_yslice_ok) {
-                const uint32_t y_slices = (tx * ty <= 16u) ? 4u : 2u;
+                const uint32_t y_slices = (tx * ty <= 16u) ? ((total_tris >= 2048u) ? 16u : 8u)
+                                                           : ((total_tris >= 2048u) ? 8u  : 4u);
                 dev->fn.CmdDispatch(scb->real_cb, tx * ty, y_slices, 1u);
             } else {
                 dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, 32u);

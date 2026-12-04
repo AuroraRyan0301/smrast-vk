@@ -270,6 +270,7 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
     bool sp_peel        = sp_discard || sp_blend;
     bool sp_ovf_emit    = sp_peel && !small_tri_direct && ((pc.flags2 & 0x00040000u) != 0u);
     bool sp_cont_round  = sp_peel && !small_tri_direct && ((pc.flags2 & 0x00080000u) != 0u);
+    bool sp_depth_atomic_cont = sp_discard && sp_cont_round && ((pc.flags2 & 0x02000000u) != 0u);
     uint sp_ovf_sel4    = ((pc.flags2 >> 20u) & 7u) | (((pc.flags2 & 0x01000000u) != 0u) ? 8u : 0u);
     uint sp_ovf_out_sel = sp_ovf_emit ? sp_ovf_sel4 : 0u;
     bool sp_final_round = sp_peel && !small_tri_direct && ((pc.flags2 & 0x00800000u) != 0u);
@@ -412,7 +413,14 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
         bool c_act = false;
         if (in_bounds && db_ok && stn_px_ok && sp_k >= 1u) {
             uint64_t pcut = vis_px[(sp_k - 1u) * sp_layer_stride + pidx];
-            if (sp_discard) {
+            if (sp_depth_atomic_cont) {
+                if (pcut != 0xFFFFFFFFFFFFFFFFul) {
+                    uint raw_pcut_d = uint(pcut >> 32);
+                    float pcut_d = uintBitsToFloat(greater_wins ? (0x3F800000u - raw_pcut_d) : raw_pcut_d);
+                    bool still_needed = !dtest || (greater_wins ? (ref_d < pcut_d) : (ref_d > pcut_d));
+                    if (still_needed) { prev_vis = pcut; c_act = true; }
+                }
+            } else if (sp_discard) {
                 uint64_t v0 = vis_px[pidx];
                 if (v0 == 0xFFFFFFFFFFFFFFFEul && pcut != 0xFFFFFFFFFFFFFFFFul) { prev_vis = pcut; c_act = true; }
             } else {

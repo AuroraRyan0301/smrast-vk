@@ -4731,6 +4731,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     ss << "#extension GL_KHR_shader_subgroup_quad : require\n";
     ss << "#extension GL_KHR_shader_subgroup_vote : require\n";
     ss << "#extension GL_KHR_shader_subgroup_ballot : require\n";
+    ss << "#extension GL_KHR_shader_subgroup_arithmetic : require\n";
     ss << "#extension GL_EXT_texture_shadow_lod : enable\n";
     if (uses_subpass_input) ss << "#extension GL_EXT_samplerless_texture_functions : require\n";
     if (use_bindless_set) ss << "#extension GL_EXT_nonuniform_qualifier : require\n";
@@ -6286,6 +6287,8 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             ss << "        vec4 sm_bacc_" << rti << " = vec4(0.0);\n";
             ss << "        bool sm_bacc_v_" << rti << " = false;\n";
         }
+        ss << "        vec2 fb_wmin = vec2(subgroupMin(qfx), subgroupMin(qfy));\n";
+        ss << "        vec2 fb_wmax = vec2(subgroupMax(qfx), subgroupMax(qfy));\n";
         ss << "        uint fb_base_start = fb_yslice ? (gl_WorkGroupID.y * 64u) : 0u;\n";
         ss << "        uint fb_base_step  = fb_yslice ? (gl_NumWorkGroups.y * 64u) : 64u;\n";
         ss << "        for (uint fb_base = fb_base_start; fb_base < sm_fb_total; fb_base += fb_base_step) {\n";
@@ -6304,9 +6307,10 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "            }\n";
         ss << "            barrier();\n";
         ss << "            for (uint bk = 0u; bk < fb_cnt; ++bk) {\n";
+        ss << "                vec4 bb = sm_fb_bb[bk];\n";
+        ss << "                if (fb_wmax.x < bb.x || fb_wmin.x > bb.z || fb_wmax.y < bb.y || fb_wmin.y > bb.w) continue;\n";
         ss << "                bool lane_active = false;\n";
         ss << "                if (fb_px_en) {\n";
-        ss << "                    vec4 bb = sm_fb_bb[bk];\n";
         ss << "                    if (qfx >= bb.x && qfx <= bb.z && qfy >= bb.y && qfy <= bb.w) {\n";
         ss << "                        uint tlm = sm_fb_tl[bk];\n";
         ss << "                        precise float e0 = sm_kahan_edge(sm_fb_e0[bk], qfx, qfy);\n";
@@ -6405,8 +6409,10 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     ss << "            break;\n";
     ss << "        }\n";
     if (has_discard) {
-        ss << "        if (tid == 0u) sm_peel_any = 0u;\n";
-        ss << "        barrier();\n";
+        ss << "        if (sm_fs.peel_out_hdr != 0u) {\n";
+        ss << "            if (tid == 0u) sm_peel_any = 0u;\n";
+        ss << "            barrier();\n";
+        ss << "        }\n";
     }
     ss << "    uvec2 p;\n";
     ss << "    uint sm_tile_id = 0u;\n";
