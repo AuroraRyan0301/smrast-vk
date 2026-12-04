@@ -665,6 +665,7 @@ struct SmDynBindSlot {
     uint32_t count   = 0;
 };
 
+struct SmImmutSampSlot { uint32_t binding; VkSampler samp; };
 struct SmPipelineLayout {
     std::atomic<uint32_t> ref_cnt{1};
     VkPipelineLayout real_layout = VK_NULL_HANDLE;
@@ -672,6 +673,7 @@ struct SmPipelineLayout {
     std::vector<uint32_t> app_dsl_dyn_counts;
     std::vector<std::vector<SmDynBindSlot>> app_dsl_dyn_slots;
     std::vector<std::vector<SmDynUboDesc>> app_dsl_dyn_ubos;
+    std::vector<std::vector<SmImmutSampSlot>> app_dsl_immut_samps;
     std::vector<VkPushConstantRange> push_ranges;
     VkPipelineLayout sm_vs_layout = VK_NULL_HANDLE;
     VkPipelineLayout sm_gs_layout = VK_NULL_HANDLE;
@@ -1347,6 +1349,7 @@ struct SmDevice {
     std::unordered_map<VkDescriptorSetLayout, uint32_t> dsl_dyn_counts;
     std::unordered_map<VkDescriptorSetLayout, std::vector<SmDynUboDesc>> dsl_dyn_ubos;
     std::unordered_map<VkDescriptorSetLayout, std::vector<SmDynBindSlot>> dsl_dyn_slots;
+    std::unordered_map<VkDescriptorSetLayout, std::vector<SmImmutSampSlot>> dsl_immut_samps;
     std::unordered_map<VkDescriptorSetLayout, std::vector<uint32_t>> ubo_arr_dsl_bindings;
     std::unordered_map<VkDescriptorSet, std::vector<uint32_t>> ubo_arr_set_bindings;
     std::unordered_map<VkDescriptorPool, std::vector<VkDescriptorSet>> pool_ubo_arr_sets;
@@ -1388,9 +1391,11 @@ struct SmDevice {
         uint64_t res_bmask = 0ULL;
         uint64_t buf_bmask = 0ULL;
         bool has_storage_img = false;
+        bool imgs_overflow = false;
+        bool bufs_overflow = false;
         bool mat_cached = false;
         bool dyn_cached = false;
-        void clear() { res.clear(); dyn.clear(); imgs.clear(); bufs.clear(); res_bmask = 0ULL; buf_bmask = 0ULL; has_storage_img = false; mat_cached = false; dyn_cached = false; }
+        void clear() { res.clear(); dyn.clear(); imgs.clear(); bufs.clear(); res_bmask = 0ULL; buf_bmask = 0ULL; has_storage_img = false; imgs_overflow = false; bufs_overflow = false; mat_cached = false; dyn_cached = false; }
     };
     struct SmSampBlCache { VkSampler samp = VK_NULL_HANDLE; uint32_t slot = 0; uint64_t res_id = 0; };
     SmSampBlCache samp_bl_cache[64];
@@ -1603,6 +1608,7 @@ struct SmWaveRtJob {
     bool            eff_dwrite = false;
     bool            can_use_hiz = false;
     bool            has_fs = false;
+    bool            fs_reads_any_buf = false;
     bool            dpx_bin_ok = false;
     bool            uber_ok = false;
     bool            per_layer_nanite = false;

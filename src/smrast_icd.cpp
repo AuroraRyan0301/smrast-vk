@@ -831,15 +831,39 @@ static VKAPI_ATTR void VKAPI_CALL sm_GetPhysicalDeviceQueueFamilyProperties2(
     *pCount = tmp_n;
 }
 
+static inline void sm_apply_vram_cap(VkPhysicalDeviceMemoryProperties& mp, VkPhysicalDeviceMemoryBudgetPropertiesEXT* mb = nullptr) {
+    static const uint64_t kVramCapBytes = []() -> uint64_t {
+        const char* s = getenv("SMRAST_VRAM_CAP_MB");
+        if (!s || !s[0]) return 0ULL;
+        long long v = atoll(s);
+        return (v > 0) ? ((uint64_t)v << 20) : 0ULL;
+    }();
+    if (!kVramCapBytes) return;
+    for (uint32_t i = 0; i < mp.memoryHeapCount; ++i) {
+        if (mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+            if (mp.memoryHeaps[i].size > kVramCapBytes) mp.memoryHeaps[i].size = kVramCapBytes;
+            if (mb && mb->heapBudget[i] > kVramCapBytes) mb->heapBudget[i] = kVramCapBytes;
+        }
+    }
+}
 static VKAPI_ATTR void VKAPI_CALL sm_GetPhysicalDeviceMemoryProperties(VkPhysicalDevice pd, VkPhysicalDeviceMemoryProperties* m) {
     auto* spd = reinterpret_cast<SmPhysicalDevice*>(pd);
     *m = spd->mem_props;
+    sm_apply_vram_cap(*m);
 }
 
 static VKAPI_ATTR void VKAPI_CALL sm_GetPhysicalDeviceMemoryProperties2(VkPhysicalDevice pd, VkPhysicalDeviceMemoryProperties2* m) {
     auto* spd = reinterpret_cast<SmPhysicalDevice*>(pd);
     spd->inst->fn.GetPhysicalDeviceMemoryProperties2(spd->real_pd, m);
     m->memoryProperties = spd->mem_props;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT* mb = nullptr;
+    for (auto* p = reinterpret_cast<VkBaseOutStructure*>(m->pNext); p; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT) {
+            mb = reinterpret_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(p);
+            break;
+        }
+    }
+    sm_apply_vram_cap(m->memoryProperties, mb);
 }
 
 static inline bool sm_format_is_srgb_vertex(VkFormat f) {
@@ -2421,10 +2445,10 @@ static bool sm_can_linear_alias(SmDevice* dev, const VkImageCreateInfo* ci) {
                       VK_IMAGE_CREATE_SPARSE_ALIASED_BIT | VK_IMAGE_CREATE_PROTECTED_BIT |
                       VK_IMAGE_CREATE_ALIAS_BIT)) != 0) return reject("flags");
     if (sm_format_bpp(ci->format) != sm_format_exact_bpp(ci->format)) return reject("bpp");
+    if ((ci->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0) return reject("storage_lin");
     VkFormatFeatureFlags lf = sm_get_linear_fmt_feats(dev, ci->format);
     VkFormatFeatureFlags req_lf = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-    if ((ci->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0) req_lf |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
-    if ((lf & req_lf) != req_lf) return reject((ci->usage & VK_IMAGE_USAGE_STORAGE_BIT) ? "storage_lin" : "lin_feats");
+    if ((lf & req_lf) != req_lf) return reject("lin_feats");
     // If MUTABLE_FORMAT_BIT with format list (e.g. DXVK _TYPELESS UNORM/SRGB G-Buffers), verify all view formats support LINEAR sampling + identical bpp
     if (ci->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) {
         uint32_t base_bpp = sm_format_exact_bpp(ci->format);
@@ -3292,9 +3316,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDescriptorSetLayout(VkDevice d, c
             bf_ci = reinterpret_cast<const VkDescriptorSetLayoutBindingFlagsCreateInfo*>(pn);
     }
     std::vector<uint32_t> promo_bindings;
+    std::vector<SmImmutSampSlot> immut_samps;
     for (uint32_t i = 0; i < ci->bindingCount; ++i) {
         b[i] = ci->pBindings[i];
         b[i].stageFlags = (VkShaderStageFlags)VK_SHADER_STAGE_COMPUTE_BIT;
+        if (b[i].pImmutableSamplers && b[i].descriptorCount >= 1u && b[i].pImmutableSamplers[0] != VK_NULL_HANDLE &&
+            (b[i].descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER || b[i].descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)) {
+            immut_samps.push_back({b[i].binding, b[i].pImmutableSamplers[0]});
+        }
         if (b[i].descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
             b[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
         }
@@ -3341,6 +3370,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDescriptorSetLayout(VkDevice d, c
         if (!dyn_ubos.empty()) dev->dsl_dyn_ubos[*out] = std::move(dyn_ubos);
         if (!dyn_slots.empty()) dev->dsl_dyn_slots[*out] = std::move(dyn_slots);
         if (!promo_bindings.empty()) dev->ubo_arr_dsl_bindings[*out] = std::move(promo_bindings);
+        if (!immut_samps.empty()) dev->dsl_immut_samps[*out] = std::move(immut_samps);
     }
     return r;
 }
@@ -3353,6 +3383,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_DestroyDescriptorSetLayout(VkDevice d, VkDe
         dev->dsl_dyn_ubos.erase(l);
         dev->dsl_dyn_slots.erase(l);
         dev->ubo_arr_dsl_bindings.erase(l);
+        dev->dsl_immut_samps.erase(l);
     }
     dev->fn.DestroyDescriptorSetLayout(dev->real_dev, l, a);
 }
@@ -3625,9 +3656,11 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
         PendingBv  pend_bv[128];
         uint32_t npend_dyn = 0, npend_res = 0, npend_dag = 0, npend_bv = 0;
         auto add_dag_buf = [](SmDevice::SmDsMeta& dm, const SmDevice::SmDsBufRange& br) {
+            if (dm.bufs_overflow) return;
             if (br.binding < 64u && !br.is_array) {
                 uint64_t bit = 1ULL << br.binding;
                 if ((dm.buf_bmask & bit) == 0ULL) {
+                    if (dm.bufs.size() >= 64u) { dm.bufs.clear(); dm.bufs_overflow = true; return; }
                     dm.buf_bmask |= bit;
                     dm.bufs.push_back(br);
                     return;
@@ -3648,6 +3681,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
                     return;
                 }
             }
+            if (dm.bufs.size() >= 64u) { dm.bufs.clear(); dm.bufs_overflow = true; return; }
             if (br.binding < 64u) dm.buf_bmask |= (1ULL << br.binding);
             dm.bufs.push_back(br);
         };
@@ -3698,7 +3732,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
                     pend_dag[npend_dag++] = {mws[i].dstSet, {bis[i].buffer, bo, be, mws[i].dstBinding, (uint8_t)(wr ? 1u : 0u), (uint8_t)(is_dyn ? 1u : 0u), (uint8_t)(is_ubo ? 1u : 0u), is_arr}, false};
                 }
                 if (dev->rast.has_bindless && mws[i].dstArrayElement == 0u &&
-                    (dt == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || dt == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)) {
+                    (was_promoted_ubo || dt == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || dt == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)) {
                     SmDsResourceRec rec{};
                     rec.type = dt; rec.real_buf = bis[i].buffer; rec.bda_addr = bda;
                     rec.base_off = bis[i].offset; rec.range = bis[i].range; rec.buf_size = bsz;
@@ -3873,10 +3907,13 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
                 if (sm_record_ds_res_in_meta(get_m(pr.ds), pr.binding, pr.rec)) res_mutated = true;
             }
             for (uint32_t k = 0; k < ntouched; ++k) {
-                auto& dst = get_m(touched_ds[k])->imgs;
+                auto* dm = get_m(touched_ds[k]);
+                if (dm->imgs_overflow) continue;
+                auto& dst = dm->imgs;
                 if ((!dst.empty() && dst.back() == touched[k]) ||
                     std::find(dst.begin(), dst.end(), touched[k]) != dst.end()) continue;
-                dst.push_back(touched[k]);
+                if (dst.size() >= 64u) { dst.clear(); dm->imgs_overflow = true; }
+                else dst.push_back(touched[k]);
             }
             for (uint32_t k = 0; k < npend_dag; ++k) {
                 auto* dm = get_m(pend_dag[k].ds);
@@ -3884,18 +3921,41 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
                 if (pend_dag[k].br.buf != VK_NULL_HANDLE) add_dag_buf(*dm, pend_dag[k].br);
             }
             if (cc > 0 && cs) {
+                VkDescriptorSet prev_ss = VK_NULL_HANDLE, prev_ds = VK_NULL_HANDLE;
+                uint32_t prev_sb = UINT32_MAX, prev_db = UINT32_MAX;
                 for (uint32_t c = 0; c < cc; ++c) {
                     const auto* sm = sm_find_ds_meta_locked(dev, cs[c].srcSet);
                     if (!sm) continue;
                     auto* dm = get_m(cs[c].dstSet);
-                    for (SmImage* im : sm->imgs)
-                        if (std::find(dm->imgs.begin(), dm->imgs.end(), im) == dm->imgs.end()) dm->imgs.push_back(im);
-                    if (sm->has_storage_img) dm->has_storage_img = true;
-                    for (auto br : sm->bufs) {
-                        if (br.binding == cs[c].srcBinding) {
-                            br.binding = cs[c].dstBinding;
-                            if (cs[c].dstArrayElement > 0u || cs[c].descriptorCount > 1u) br.is_array = 1u;
-                            add_dag_buf(*dm, br);
+                    bool same_pair = (cs[c].srcSet == prev_ss && cs[c].dstSet == prev_ds);
+                    bool same_bind = (same_pair && cs[c].srcBinding == prev_sb && cs[c].dstBinding == prev_db);
+                    prev_ss = cs[c].srcSet; prev_ds = cs[c].dstSet;
+                    prev_sb = cs[c].srcBinding; prev_db = cs[c].dstBinding;
+                    if (!same_pair) {
+                        if (sm->has_storage_img) dm->has_storage_img = true;
+                        if (sm->imgs_overflow) {
+                            dm->imgs.clear(); dm->imgs_overflow = true;
+                        } else if (!dm->imgs_overflow) {
+                            for (SmImage* im : sm->imgs) {
+                                if (std::find(dm->imgs.begin(), dm->imgs.end(), im) == dm->imgs.end()) {
+                                    if (dm->imgs.size() >= 64u) { dm->imgs.clear(); dm->imgs_overflow = true; break; }
+                                    dm->imgs.push_back(im);
+                                }
+                            }
+                        }
+                    }
+                    if (!same_bind) {
+                        if (sm->bufs_overflow) {
+                            dm->bufs.clear(); dm->bufs_overflow = true;
+                        } else if (!dm->bufs_overflow) {
+                            for (auto br : sm->bufs) {
+                                if (br.binding == cs[c].srcBinding) {
+                                    br.binding = cs[c].dstBinding;
+                                    if (cs[c].dstArrayElement > 0u || cs[c].descriptorCount > 1u) br.is_array = 1u;
+                                    add_dag_buf(*dm, br);
+                                    if (dm->bufs_overflow) break;
+                                }
+                            }
                         }
                     }
                     if (dev->rast.has_bindless && cs[c].srcArrayElement == 0u && cs[c].dstArrayElement == 0u && cs[c].descriptorCount == 1u) {
@@ -3929,6 +3989,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
     std::vector<std::vector<VkDescriptorBufferInfo>> bis(wc);
     std::vector<std::vector<VkDescriptorImageInfo>> iis(wc);
     auto add_dag_buf_slow = [](SmDevice::SmDsMeta& dm, const SmDevice::SmDsBufRange& br) {
+        if (dm.bufs_overflow) return;
         for (auto& e : dm.bufs) {
             if (e.binding == br.binding && !e.is_array && !br.is_array) {
                 e = br;
@@ -3944,6 +4005,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
                 return;
             }
         }
+        if (dm.bufs.size() >= 64u) { dm.bufs.clear(); dm.bufs_overflow = true; return; }
         dm.bufs.push_back(br);
     };
     bool any_dyn_wr = false, any_res_wr = false;
@@ -3996,7 +4058,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
                     add_dag_buf_slow(*dm, {bi.buffer, bo, be, mws[i].dstBinding, (uint8_t)(wr ? 1u : 0u), (uint8_t)(is_dyn ? 1u : 0u), (uint8_t)(is_ubo ? 1u : 0u), is_arr});
                 }
                 if (dev->rast.has_bindless && mws[i].dstArrayElement == 0u && mws[i].descriptorCount == 1u &&
-                    (dt == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || dt == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)) {
+                    (was_promoted_ubo || dt == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || dt == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)) {
                     SmDsResourceRec rec{};
                     rec.type = dt; rec.real_buf = bis[i][0].buffer; rec.bda_addr = bda0;
                     rec.base_off = bis[i][0].offset; rec.range = bis[i][0].range; rec.buf_size = bsz0;
@@ -4070,8 +4132,13 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
                     if (sm_record_ds_res_in_meta(dm, mws[i].dstBinding, img_rec)) any_res_wr = true;
                 }
                 if (dt == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) dm->has_storage_img = true;
-                for (SmImage* img : touched) {
-                    if (std::find(dm->imgs.begin(), dm->imgs.end(), img) == dm->imgs.end()) dm->imgs.push_back(img);
+                if (!dm->imgs_overflow) {
+                    for (SmImage* img : touched) {
+                        if (std::find(dm->imgs.begin(), dm->imgs.end(), img) == dm->imgs.end()) {
+                            if (dm->imgs.size() >= 64u) { dm->imgs.clear(); dm->imgs_overflow = true; break; }
+                            dm->imgs.push_back(img);
+                        }
+                    }
                 }
             }
             mws[i].pImageInfo = iis[i].data();
@@ -4123,18 +4190,41 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
     }
     if (cc > 0 && cs) {
         std::lock_guard<std::mutex> lk(dev->mtx);
+        VkDescriptorSet prev_ss = VK_NULL_HANDLE, prev_ds = VK_NULL_HANDLE;
+        uint32_t prev_sb = UINT32_MAX, prev_db = UINT32_MAX;
         for (uint32_t c = 0; c < cc; ++c) {
             const auto* sm = sm_find_ds_meta_locked(dev, cs[c].srcSet);
             if (!sm) continue;
             auto* dm = sm_get_or_alloc_ds_meta_locked(dev, cs[c].dstSet);
-            for (SmImage* im : sm->imgs)
-                if (std::find(dm->imgs.begin(), dm->imgs.end(), im) == dm->imgs.end()) dm->imgs.push_back(im);
-            if (sm->has_storage_img) dm->has_storage_img = true;
-            for (auto br : sm->bufs) {
-                if (br.binding == cs[c].srcBinding) {
-                    br.binding = cs[c].dstBinding;
-                    if (cs[c].dstArrayElement > 0u || cs[c].descriptorCount > 1u) br.is_array = 1u;
-                    add_dag_buf_slow(*dm, br);
+            bool same_pair = (cs[c].srcSet == prev_ss && cs[c].dstSet == prev_ds);
+            bool same_bind = (same_pair && cs[c].srcBinding == prev_sb && cs[c].dstBinding == prev_db);
+            prev_ss = cs[c].srcSet; prev_ds = cs[c].dstSet;
+            prev_sb = cs[c].srcBinding; prev_db = cs[c].dstBinding;
+            if (!same_pair) {
+                if (sm->has_storage_img) dm->has_storage_img = true;
+                if (sm->imgs_overflow) {
+                    dm->imgs.clear(); dm->imgs_overflow = true;
+                } else if (!dm->imgs_overflow) {
+                    for (SmImage* im : sm->imgs) {
+                        if (std::find(dm->imgs.begin(), dm->imgs.end(), im) == dm->imgs.end()) {
+                            if (dm->imgs.size() >= 64u) { dm->imgs.clear(); dm->imgs_overflow = true; break; }
+                            dm->imgs.push_back(im);
+                        }
+                    }
+                }
+            }
+            if (!same_bind) {
+                if (sm->bufs_overflow) {
+                    dm->bufs.clear(); dm->bufs_overflow = true;
+                } else if (!dm->bufs_overflow) {
+                    for (auto br : sm->bufs) {
+                        if (br.binding == cs[c].srcBinding) {
+                            br.binding = cs[c].dstBinding;
+                            if (cs[c].dstArrayElement > 0u || cs[c].descriptorCount > 1u) br.is_array = 1u;
+                            add_dag_buf_slow(*dm, br);
+                            if (dm->bufs_overflow) break;
+                        }
+                    }
                 }
             }
             if (dev->rast.has_bindless && cs[c].srcArrayElement == 0u && cs[c].dstArrayElement == 0u && cs[c].descriptorCount == 1u) {
@@ -4168,6 +4258,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreatePipelineLayout(VkDevice d, const 
     pl->app_dsl_dyn_counts.resize(pl->app_dsls.size(), 0u);
     pl->app_dsl_dyn_slots.resize(pl->app_dsls.size());
     pl->app_dsl_dyn_ubos.resize(pl->app_dsls.size());
+    pl->app_dsl_immut_samps.resize(pl->app_dsls.size());
     {
         std::lock_guard<std::mutex> lk(dev->mtx);
         for (size_t s = 0; s < pl->app_dsls.size(); ++s) {
@@ -4177,6 +4268,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreatePipelineLayout(VkDevice d, const 
             if (sit != dev->dsl_dyn_slots.end()) pl->app_dsl_dyn_slots[s] = sit->second;
             auto uit = dev->dsl_dyn_ubos.find(pl->app_dsls[s]);
             if (uit != dev->dsl_dyn_ubos.end()) pl->app_dsl_dyn_ubos[s] = uit->second;
+            auto iit = dev->dsl_immut_samps.find(pl->app_dsls[s]);
+            if (iit != dev->dsl_immut_samps.end()) pl->app_dsl_immut_samps[s] = iit->second;
         }
     }
     pl->sm_set_index = ci->setLayoutCount;
@@ -5918,6 +6011,10 @@ static void sm_wave_flush_if_buf_write(SmCommandBuffer* scb, VkBuffer real_buf,
     for (const auto& j : scb->wave_rt_jobs) {
         if (!j.has_fs) continue;
         if (require_war && !j.war_xfer_synced) continue;
+        if (j.fs_reads_any_buf) {
+            sm_wave_flush_all(scb, 2u);
+            return;
+        }
         for (const auto& r : j.fs_read_bufs) {
             if (r.buf == real_buf && r.off < w_end && w_off < r.end) {
                 if (ring_cand && !ring_overlap && r.is_texel_slab) {
@@ -5956,6 +6053,9 @@ static void sm_wave_flush_for_ds(SmCommandBuffer* scb, uint32_t set_mask, const 
             if ((set_mask & (1u << s)) && sets[s] != VK_NULL_HANDLE) {
                 const auto* dm = sm_find_ds_meta_locked(dev, sets[s]);
                 if (dm) {
+                    if (dm->imgs_overflow) {
+                        hit_img = true; break;
+                    }
                     for (SmImage* im : dm->imgs) {
                         for (const auto& j : scb->wave_rt_jobs) {
                             if (sm_wave_job_writes_img(j, im)) { hit_img = true; dbg_img = im; break; }
@@ -5965,6 +6065,10 @@ static void sm_wave_flush_for_ds(SmCommandBuffer* scb, uint32_t set_mask, const 
                     if (is_compute && !hit_img) {
                         if (dm->has_storage_img && dm->imgs.empty()) {
                             hit_img = true; break;
+                        }
+                        if (dm->bufs_overflow) {
+                            for (const auto& j : scb->wave_rt_jobs) { if (j.has_fs) { hit_buf = true; break; } }
+                            if (hit_buf) break;
                         }
                         const SmPipelineLayout* cpl = scb->cur_comp_pipe ? scb->cur_comp_pipe->layout : nullptr;
                         for (const auto& br : dm->bufs) {
@@ -5990,6 +6094,7 @@ static void sm_wave_flush_for_ds(SmCommandBuffer* scb, uint32_t set_mask, const 
                             }
                             for (const auto& j : scb->wave_rt_jobs) {
                                 if (!j.has_fs) continue;
+                                if (j.fs_reads_any_buf) { hit_buf = true; dbg_buf = br.buf; break; }
                                 for (const auto& r : j.fs_read_bufs) {
                                     if (r.buf == br.buf && r.off < we && wo < r.end) {
                                         hit_buf = true; dbg_buf = br.buf;
@@ -9059,13 +9164,38 @@ static bool sm_pack_bindless_mat_entry(SmDevice* dev, SmCommandBuffer* scb, cons
     uint32_t dyn_n = 0u;
     bool cache_ok_entry = can_mru;
 
+    auto find_immut_samp = [&](uint32_t set, uint32_t binding) -> VkSampler {
+        if (!pipe->layout || set >= pipe->layout->app_dsl_immut_samps.size()) return VK_NULL_HANDLE;
+        for (const auto& is : pipe->layout->app_dsl_immut_samps[set]) {
+            if (is.binding == binding) return is.samp;
+        }
+        return VK_NULL_HANDLE;
+    };
+
     bool ok = true;
     if (has_fs_bl) {
         for (const auto& sl : pipe->fs_bindless_slots) {
             const SmDsResourceRec* rec = find_res_rec(sl.set, sl.binding);
-            if (!rec) continue;
+            if (!rec) {
+                if (sl.kind == SM_BL_SAMPLER && sl.slot_idx < SM_BINDLESS_MAX_RES) {
+                    VkSampler isamp = find_immut_samp(sl.set, sl.binding);
+                    if (isamp != VK_NULL_HANDLE) {
+                        if (!lk.owns_lock()) lk.lock();
+                        out.res_idx[sl.slot_idx] = sm_bindless_reg_samp_locked(dev, isamp);
+                    }
+                }
+                continue;
+            }
             if (sl.kind == SM_BL_COMBINED_2D && sl.slot_idx < SM_BINDLESS_MAX_RES) {
-                out.res_idx[sl.slot_idx] = rec->bl_tex_idx;
+                uint32_t tidx = rec->bl_tex_idx;
+                if (tidx == 0u && rec->real_view != VK_NULL_HANDLE && rec->real_samp == VK_NULL_HANDLE) {
+                    VkSampler isamp = find_immut_samp(sl.set, sl.binding);
+                    if (isamp != VK_NULL_HANDLE) {
+                        if (!lk.owns_lock()) lk.lock();
+                        tidx = sm_bindless_reg_tex_locked(dev, rec->real_view, isamp, rec->layout);
+                    }
+                }
+                out.res_idx[sl.slot_idx] = tidx;
             } else if (sl.kind == SM_BL_IMG_2D && sl.slot_idx < SM_BINDLESS_MAX_RES) {
                 out.res_idx[sl.slot_idx] = rec->bl_img_idx;
             } else if (sl.kind == SM_BL_IMG_3D && sl.slot_idx < SM_BINDLESS_MAX_RES) {
@@ -9075,7 +9205,15 @@ static bool sm_pack_bindless_mat_entry(SmDevice* dev, SmCommandBuffer* scb, cons
             } else if (sl.kind == SM_BL_IMG_CUBEARR && sl.slot_idx < SM_BINDLESS_MAX_RES) {
                 out.res_idx[sl.slot_idx] = rec->bl_cubearr_idx;
             } else if (sl.kind == SM_BL_SAMPLER && sl.slot_idx < SM_BINDLESS_MAX_RES) {
-                out.res_idx[sl.slot_idx] = rec->bl_samp_idx;
+                uint32_t sidx = rec->bl_samp_idx;
+                if (sidx == 0u) {
+                    VkSampler isamp = find_immut_samp(sl.set, sl.binding);
+                    if (isamp != VK_NULL_HANDLE) {
+                        if (!lk.owns_lock()) lk.lock();
+                        sidx = sm_bindless_reg_samp_locked(dev, isamp);
+                    }
+                }
+                out.res_idx[sl.slot_idx] = sidx;
             } else if ((sl.kind == SM_BL_TBUF_F || sl.kind == SM_BL_TBUF_U || sl.kind == SM_BL_TBUF_I) && sl.slot_idx < SM_BINDLESS_MAX_RES) {
                 uint8_t exp_k = (sl.kind == SM_BL_TBUF_U) ? 1u : ((sl.kind == SM_BL_TBUF_I) ? 2u : 0u);
                 uint32_t tidx = 0u;
@@ -10434,6 +10572,7 @@ static inline void sm_wave_collect_job_fs_read_bufs(SmDevice* dev, SmWaveRtJob& 
     for (const auto& ref : fs_refs) {
         const auto* dm = sm_find_ds_meta_locked(dev, ref.ds);
         if (!dm) continue;
+        if (dm->bufs_overflow) { job.fs_reads_any_buf = true; continue; }
         const SmPipeline* fp = ref.pipe;
         const SmPipelineLayout* fpl = fp ? fp->layout : nullptr;
         bool check_all = (!fp || !fp->fs_has_used_bindings);
@@ -10497,6 +10636,7 @@ static void sm_wave_check_vs_img_hazards(SmCommandBuffer* scb, const std::vector
         for (VkDescriptorSet ds : vs_img_ds) {
             const auto* dm = sm_find_ds_meta_locked(dev, ds);
             if (!dm) continue;
+            if (dm->imgs_overflow) { hit = true; break; }
             for (SmImage* im : dm->imgs) {
                 for (const auto& j : scb->wave_rt_jobs)
                     if (sm_wave_job_writes_img(j, im)) { hit = true; break; }
