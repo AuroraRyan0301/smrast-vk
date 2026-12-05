@@ -50,12 +50,13 @@ static uint64_t fnv1a_64(const void* data, size_t len) {
 static std::mutex g_spv_cache_mtx;
 static std::unordered_map<uint64_t, std::vector<uint32_t>> g_spv_mem_cache;
 
-// Thread-local in-process shaderc compiler (zero fork/exec, lock-free parallel PSO builds for DXVK!)
-struct ThreadLocalShaderc {
+// Process-lifetime in-process shaderc compiler (zero fork/exec; avoids thread-exit shaderc_compiler_release()
+// tearing down glslang global state concurrently with active worker threads!).
+struct GlobalShaderc {
     shaderc_compiler_t compiler = nullptr;
     shaderc_compile_options_t opts = nullptr;
     shaderc_compile_options_t opts_zero = nullptr;
-    ThreadLocalShaderc() {
+    GlobalShaderc() {
         compiler = shaderc_compiler_initialize();
         opts = shaderc_compile_options_initialize();
         shaderc_compile_options_set_target_env(opts, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_3);
@@ -67,12 +68,11 @@ struct ThreadLocalShaderc {
         shaderc_compile_options_set_target_spirv(opts_zero, shaderc_spirv_version_1_6);
         shaderc_compile_options_set_optimization_level(opts_zero, shaderc_optimization_level_zero);
     }
-    ~ThreadLocalShaderc() {
-        if (opts) shaderc_compile_options_release(opts);
-        if (opts_zero) shaderc_compile_options_release(opts_zero);
-        if (compiler) shaderc_compiler_release(compiler);
-    }
 };
+static GlobalShaderc& sm_get_shaderc() {
+    static GlobalShaderc* g = new GlobalShaderc();
+    return *g;
+}
 
 static std::atomic<uint64_t> g_tmp_seq{0};
 
@@ -826,7 +826,7 @@ bool sm_sanitize_divergent_workgroup_barrier(std::vector<uint32_t>& spv) {
             spvc_compiler_options_set_bool(opts, SPVC_COMPILER_OPTION_GLSL_VULKAN_SEMANTICS, SPVC_TRUE);
             spvc_compiler_install_compiler_options(comp, opts);
             if (spvc_compiler_compile(comp, &compiled_glsl) == SPVC_SUCCESS && compiled_glsl && compiled_glsl[0]) {
-                thread_local ThreadLocalShaderc sc;
+                GlobalShaderc& sc = sm_get_shaderc();
                 char fname[64];
                 snprintf(fname, sizeof(fname), "smrast_san_%016llx.comp", (unsigned long long)h);
                 shaderc_compilation_result_t res = shaderc_compile_into_spv(
@@ -1259,7 +1259,7 @@ static bool compile_glsl_to_spv(const std::string& glsl, const char* tag,
 
     // 3. Fast in-process libshaderc compilation (zero fork/exec; auto-fallback to -O0 + sink + spirv-opt -O if
     //    glslang emitted a cross-block OpSampledImage before shaderc's internal optimizer could run!)
-    thread_local ThreadLocalShaderc sc;
+    GlobalShaderc& sc = sm_get_shaderc();
     char fname[64];
     snprintf(fname, sizeof(fname), "smrast_%s_%016llx.comp", tag, (unsigned long long)h);
     bool used_o0_fallback = false;
@@ -3646,7 +3646,7 @@ bool sm_lower_geometry_spirv(const std::vector<uint32_t>& in_spv,
             uint32_t loc = io.location + a;
             if (loc >= SM_MAX_VARYINGS || (1u + loc) >= out_stride) continue;
             std::string expr = (io.array_size > 0) ? (io.name + "[" + std::to_string(a) + "]") : io.name;
-            if (io.component == 0) {
+            if (io.component == 0 && io.vecsize == 4) {
                 ss << "    cur[" << (1u + loc) << "u] = "
                    << pack_varying_to_vec4(expr, io.basetype, io.vecsize) << ";\n";
             } else {
@@ -3882,7 +3882,7 @@ bool sm_lower_tess_ctrl_spirv(const std::vector<uint32_t>& in_spv,
     }
     if (writes_ps || writes_clip || writes_cull) max_vslot = SM_VERT_STRIDE_VEC4;
     meta.out_stride_vec4   = std::min<uint32_t>(SM_VERT_STRIDE_VEC4, max_vslot);
-    meta.patch_stride_vec4 = std::min<uint32_t>(18u, max_pslot);
+    meta.patch_stride_vec4 = std::min<uint32_t>(34u, max_pslot);
     meta.writes_point_size = writes_ps;
     meta.writes_clip_dist  = writes_clip;
     meta.writes_cull_dist  = writes_cull;
@@ -3989,28 +3989,72 @@ bool sm_lower_tess_ctrl_spirv(const std::vector<uint32_t>& in_spv,
     ss << "    if (iid == 0u) {\n";
     ss << "        sm_tess_patch[pbase + 0u] = vec4(sm_tess_outer[0], sm_tess_outer[1], sm_tess_outer[2], sm_tess_outer[3]);\n";
     ss << "        sm_tess_patch[pbase + 1u] = vec4(sm_tess_inner[0], sm_tess_inner[1], 0.0, 0.0);\n";
-    for (const auto& io : outputs) {
-        if (!io.is_patch) continue;
-        uint32_t elems = (io.array_size > 0) ? io.array_size : 1u;
-        for (uint32_t a = 0; a < elems; ++a) {
-            uint32_t slot = 2u + io.location + a;
-            if (slot >= meta.patch_stride_vec4) continue;
-            std::string expr = (io.array_size > 0) ? (io.name + "[" + std::to_string(a) + "]") : io.name;
-            ss << "        sm_tess_patch[pbase + " << slot << "u] = " << pack_vec4_expr(io, expr) << ";\n";
+    {
+        struct TcsOutElem { const ReflectedIO* io; std::string expr; };
+        std::map<uint32_t, std::vector<TcsOutElem>> patch_slots;
+        for (const auto& io : outputs) {
+            if (!io.is_patch) continue;
+            uint32_t elems = (io.array_size > 0) ? io.array_size : 1u;
+            for (uint32_t a = 0; a < elems; ++a) {
+                uint32_t slot = 2u + io.location + a;
+                if (slot >= meta.patch_stride_vec4) continue;
+                std::string expr = (io.array_size > 0) ? (io.name + "[" + std::to_string(a) + "]") : io.name;
+                patch_slots[slot].push_back({&io, expr});
+            }
+        }
+        for (const auto& kv : patch_slots) {
+            if (kv.second.size() == 1 && kv.second[0].io->component == 0) {
+                ss << "        sm_tess_patch[pbase + " << kv.first << "u] = "
+                   << pack_vec4_expr(*kv.second[0].io, kv.second[0].expr) << ";\n";
+            } else {
+                ss << "        {\n            vec4 _v = vec4(0.0);\n";
+                for (const auto& e : kv.second) {
+                    std::string fexpr = e.expr;
+                    if (e.io->basetype == SPVC_BASETYPE_INT32) fexpr = "intBitsToFloat(" + fexpr + ")";
+                    else if (e.io->basetype == SPVC_BASETYPE_UINT32) fexpr = "uintBitsToFloat(" + fexpr + ")";
+                    else if (e.io->basetype == SPVC_BASETYPE_FP16) fexpr = (e.io->vecsize == 1 ? std::string("float(") : ("vec" + std::to_string(e.io->vecsize) + "(")) + fexpr + ")";
+                    std::string s = ".";
+                    for (uint32_t c = 0; c < e.io->vecsize && (e.io->component + c) < 4; ++c) s += comps[e.io->component + c];
+                    ss << "            _v" << s << " = " << fexpr << ";\n";
+                }
+                ss << "            sm_tess_patch[pbase + " << kv.first << "u] = _v;\n        }\n";
+            }
         }
     }
     ss << "    }\n";
     ss << "    uint obase = pbase + sm_ts.tcs_patch_stride_vec4 + iid * sm_ts.tcs_vert_stride_vec4;\n";
     ss << "    sm_tess_patch[obase + 0u] = sm_gl_out[iid].sm_gl_Position;\n";
-    for (const auto& io : outputs) {
-        if (io.is_patch) continue;
-        uint32_t inner_elems = (io.num_array_dims >= 2 && io.array_size > 0) ? io.array_size : 1u;
-        bool is_2d = (io.num_array_dims >= 2);
-        for (uint32_t a = 0; a < inner_elems; ++a) {
-            uint32_t loc = io.location + a;
-            if (loc >= SM_MAX_VARYINGS || (1u + loc) >= meta.out_stride_vec4) continue;
-            std::string expr = is_2d ? (io.name + "[iid][" + std::to_string(a) + "]") : (io.name + "[iid]");
-            ss << "    sm_tess_patch[obase + " << (1u + loc) << "u] = " << pack_vec4_expr(io, expr) << ";\n";
+    {
+        struct TcsOutElem { const ReflectedIO* io; std::string expr; };
+        std::map<uint32_t, std::vector<TcsOutElem>> vert_slots;
+        for (const auto& io : outputs) {
+            if (io.is_patch) continue;
+            uint32_t inner_elems = (io.num_array_dims >= 2 && io.array_size > 0) ? io.array_size : 1u;
+            bool is_2d = (io.num_array_dims >= 2);
+            for (uint32_t a = 0; a < inner_elems; ++a) {
+                uint32_t loc = io.location + a;
+                if (loc >= SM_MAX_VARYINGS || (1u + loc) >= meta.out_stride_vec4) continue;
+                std::string expr = is_2d ? (io.name + "[iid][" + std::to_string(a) + "]") : (io.name + "[iid]");
+                vert_slots[1u + loc].push_back({&io, expr});
+            }
+        }
+        for (const auto& kv : vert_slots) {
+            if (kv.second.size() == 1 && kv.second[0].io->component == 0) {
+                ss << "    sm_tess_patch[obase + " << kv.first << "u] = "
+                   << pack_vec4_expr(*kv.second[0].io, kv.second[0].expr) << ";\n";
+            } else {
+                ss << "    {\n        vec4 _v = vec4(0.0);\n";
+                for (const auto& e : kv.second) {
+                    std::string fexpr = e.expr;
+                    if (e.io->basetype == SPVC_BASETYPE_INT32) fexpr = "intBitsToFloat(" + fexpr + ")";
+                    else if (e.io->basetype == SPVC_BASETYPE_UINT32) fexpr = "uintBitsToFloat(" + fexpr + ")";
+                    else if (e.io->basetype == SPVC_BASETYPE_FP16) fexpr = (e.io->vecsize == 1 ? std::string("float(") : ("vec" + std::to_string(e.io->vecsize) + "(")) + fexpr + ")";
+                    std::string s = ".";
+                    for (uint32_t c = 0; c < e.io->vecsize && (e.io->component + c) < 4; ++c) s += comps[e.io->component + c];
+                    ss << "        _v" << s << " = " << fexpr << ";\n";
+                }
+                ss << "        sm_tess_patch[obase + " << kv.first << "u] = _v;\n    }\n";
+            }
         }
     }
     if (writes_clip || writes_cull) {
@@ -4196,27 +4240,32 @@ bool sm_lower_tess_eval_spirv(const std::vector<uint32_t>& in_spv,
     ss << "}\n\n";
 
     ss << "int sm_quant_tess(float lvl) {\n";
-    ss << "    float c = clamp(lvl, 1.0, 8.0);\n";
-    ss << "    if (sm_ts.spacing == 1u) { int n = int(ceil(c)); if (n > 1 && (n & 1) != 0) n++; return min(n, 8); }\n";
-    ss << "    if (sm_ts.spacing == 2u) { int n = int(ceil(c)); if ((n & 1) == 0) n++; return min(n, 7); }\n";
-    ss << "    return clamp(int(ceil(c)), 1, 8);\n";
+    ss << "    float c = clamp(lvl, 1.0, 16.0);\n";
+    ss << "    if (sm_ts.spacing == 1u) { int n = int(ceil(c)); if (n > 1 && (n & 1) != 0) n++; return min(n, 16); }\n";
+    ss << "    if (sm_ts.spacing == 2u) { int n = int(ceil(c)); if ((n & 1) == 0) n++; return min(n, 15); }\n";
+    ss << "    return clamp(int(ceil(c)), 1, 16);\n";
     ss << "}\n";
 
     if (meta.out_topo == 0u) {
         ss << "void sm_emit_tri(vec3 a, vec3 b, vec3 c) {\n";
         ss << "    uint pslot = atomicAdd(sm_disp_cmds[14u], 1u);\n";
         ss << "    if (pslot >= sm_ts.max_out_prims) return;\n";
-        ss << "    if ((sm_ts.flags & 1u) != 0u) {\n";
-        ss << "        sm_eval_and_store(a, pslot * 3u + 0u); sm_eval_and_store(b, pslot * 3u + 1u); sm_eval_and_store(c, pslot * 3u + 2u);\n";
-        ss << "    } else {\n";
-        ss << "        sm_eval_and_store(a, pslot * 3u + 0u); sm_eval_and_store(c, pslot * 3u + 1u); sm_eval_and_store(b, pslot * 3u + 2u);\n";
+        ss << "    vec3 pts[3];\n";
+        ss << "    pts[0] = a;\n";
+        ss << "    if ((sm_ts.flags & 1u) != 0u) { pts[1] = b; pts[2] = c; }\n";
+        ss << "    else { pts[1] = c; pts[2] = b; }\n";
+        ss << "    for (uint sm_vk = 0u; sm_vk < 3u; ++sm_vk) {\n";
+        ss << "        sm_eval_and_store(pts[sm_vk], pslot * 3u + sm_vk);\n";
         ss << "    }\n";
         ss << "}\n";
     } else if (meta.out_topo == 3u) {
         ss << "void sm_emit_line(vec3 a, vec3 b) {\n";
         ss << "    uint pslot = atomicAdd(sm_disp_cmds[14u], 1u);\n";
         ss << "    if (pslot >= sm_ts.max_out_prims) return;\n";
-        ss << "    sm_eval_and_store(a, pslot * 2u + 0u); sm_eval_and_store(b, pslot * 2u + 1u);\n";
+        ss << "    vec3 pts[2]; pts[0] = a; pts[1] = b;\n";
+        ss << "    for (uint sm_vk = 0u; sm_vk < 2u; ++sm_vk) {\n";
+        ss << "        sm_eval_and_store(pts[sm_vk], pslot * 2u + sm_vk);\n";
+        ss << "    }\n";
         ss << "}\n";
     } else {
         ss << "void sm_emit_pt(vec3 a) {\n";
@@ -4243,7 +4292,9 @@ bool sm_lower_tess_eval_spirv(const std::vector<uint32_t>& in_spv,
     for (const auto& io : inputs) {
         if (!io.is_patch) continue;
         uint32_t elems = (io.array_size > 0) ? io.array_size : 1u;
-        std::string s = (io.component == 0) ? swiz(io.vecsize) : ("." + std::string(1, comps[io.component]));
+        std::string s;
+        if (io.component == 0) s = swiz(io.vecsize);
+        else { s = "."; for (uint32_t c = 0; c < io.vecsize && (io.component + c) < 4; ++c) s += comps[io.component + c]; }
         for (uint32_t a = 0; a < elems; ++a) {
             uint32_t slot = 2u + io.location + a;
             std::string dst = (io.array_size > 0) ? (io.name + "[" + std::to_string(a) + "]") : io.name;
@@ -4327,10 +4378,10 @@ bool sm_lower_tess_eval_spirv(const std::vector<uint32_t>& in_spv,
             ss << "            vec3 p00 = vec3(float(i)*invN, float(j)*invN, max(0.0, 1.0 - float(i+j)*invN));\n";
             ss << "            vec3 p10 = vec3(float(i+1)*invN, float(j)*invN, max(0.0, 1.0 - float(i+1+j)*invN));\n";
             ss << "            vec3 p01 = vec3(float(i)*invN, float(j+1)*invN, max(0.0, 1.0 - float(i+j+1)*invN));\n";
-            ss << "            sm_emit_tri(p00, p10, p01);\n";
-            ss << "            if (i + j + 2 <= N) {\n";
-            ss << "                vec3 p11 = vec3(float(i+1)*invN, float(j+1)*invN, max(0.0, 1.0 - float(i+j+2)*invN));\n";
-            ss << "                sm_emit_tri(p10, p11, p01);\n";
+            ss << "            vec3 p11 = vec3(float(i+1)*invN, float(j+1)*invN, max(0.0, 1.0 - float(i+j+2)*invN));\n";
+            ss << "            int ntri = (i + j + 2 <= N) ? 2 : 1;\n";
+            ss << "            for (int st = 0; st < ntri; ++st) {\n";
+            ss << "                sm_emit_tri((st == 0) ? p00 : p10, (st == 0) ? p10 : p11, p01);\n";
             ss << "            }\n";
             ss << "        }\n";
             ss << "    }\n";
@@ -4348,8 +4399,9 @@ bool sm_lower_tess_eval_spirv(const std::vector<uint32_t>& in_spv,
             ss << "        vec3 p10 = vec3(float(i+1)*iu, float(j)*iv,   0.0);\n";
             ss << "        vec3 p01 = vec3(float(i)*iu,   float(j+1)*iv, 0.0);\n";
             ss << "        vec3 p11 = vec3(float(i+1)*iu, float(j+1)*iv, 0.0);\n";
-            ss << "        sm_emit_tri(p00, p10, p11);\n";
-            ss << "        sm_emit_tri(p00, p11, p01);\n";
+            ss << "        for (int st = 0; st < 2; ++st) {\n";
+            ss << "            sm_emit_tri(p00, (st == 0) ? p10 : p11, (st == 0) ? p11 : p01);\n";
+            ss << "        }\n";
             ss << "    }\n";
         }
     } else { // Isolines

@@ -571,7 +571,13 @@ bool sm_init_raster_engine(SmDevice* dev) {
     if (!sm_ensure_geom_capacity(dev, 4000000, 1800000, 0u)) return false;
 
     VkBufferUsageFlags ssbo_u = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    R.cap_gs_verts = 1500000u;
+    {
+        uint64_t dev_vram = 0;
+        for (uint32_t h = 0; h < dev->pd->mem_props.memoryHeapCount; ++h)
+            if (dev->pd->mem_props.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                dev_vram = std::max(dev_vram, (uint64_t)dev->pd->mem_props.memoryHeaps[h].size);
+        R.cap_gs_verts = (dev_vram >= (24ULL << 30)) ? 3000000u : 1500000u;
+    }
     if (!create_buf(dev, (VkDeviceSize)R.cap_gs_verts * SM_VERT_STRIDE_VEC4 * 16, ssbo_u,
                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, R.gs_vert_buf, R.gs_vert_mem, nullptr, 0, &R.gs_vert_bda)) return false;
     R.cap_tess_patch_vec4 = 2097152u; // 32 MB intermediate TCS -> TES patch storage on H20 HBM3

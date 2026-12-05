@@ -2025,6 +2025,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit(
     }
     if (g_sm_prof_en) g_sm_prof.submits.fetch_add(1, std::memory_order_relaxed);
     SM_TRACE("QueueSubmit(n=%u, fence=%p) -> %d", submitCount, (void*)fence, (int)r);
+    if (r == VK_ERROR_DEVICE_LOST) q->dev->device_lost.store(true, std::memory_order_release);
     if (r != VK_SUCCESS) fprintf(stderr, "[SmRast] ERROR: QueueSubmit returned %d\n", (int)r);
     return r;
 }
@@ -5422,6 +5423,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateGraphicsPipelines(
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);
     struct CancelRestore { int st; ~CancelRestore() { pthread_setcancelstate(st, nullptr); } } _cr{old_cancel};
     auto* dev = reinterpret_cast<SmDevice*>(d);
+    if (dev->device_lost.load(std::memory_order_acquire)) {
+        for (uint32_t i = 0; i < count; ++i) outs[i] = VK_NULL_HANDLE;
+        return VK_ERROR_DEVICE_LOST;
+    }
     for (uint32_t i = 0; i < count; ++i) {
         const auto& gci = cis[i];
         auto* sp = new SmPipeline();
@@ -19976,6 +19981,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit2(
                  count ? submits[0].signalSemaphoreInfoCount : 0,
                  (count && submits[0].signalSemaphoreInfoCount && submits[0].pSignalSemaphoreInfos) ? (unsigned long long)submits[0].pSignalSemaphoreInfos[0].value : 0ull,
                  (void*)fence, (int)r);
+        if (r == VK_ERROR_DEVICE_LOST) q->dev->device_lost.store(true, std::memory_order_release);
         if (r != VK_SUCCESS) fprintf(stderr, "[SmRast] ERROR: QueueSubmit2 returned %d\n", (int)r);
         return r;
     }

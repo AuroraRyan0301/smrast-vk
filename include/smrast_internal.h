@@ -1321,6 +1321,7 @@ struct SmDevice {
     SmPhysicalDevice* pd = nullptr;
     BackendDevFns fn;
     VkDevice real_dev = VK_NULL_HANDLE;
+    std::atomic<bool> device_lost{false};
     SmQueue* main_queue = nullptr;
     std::vector<SmQueue*> queues;
     std::vector<SmQueue*> qf_queues[2];
