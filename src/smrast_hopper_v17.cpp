@@ -4566,6 +4566,7 @@ bool sm_hopper_try_painter_subtile_fine(SmCommandBuffer* scb,
     static const bool kNoSubPainter = (getenv("SMRAST_HOPPER_NO_SUB_PAINTER") != nullptr);
     uint64_t eff_sync_bda = sync_bda ? sync_bda : H.sync_bda;
     if (kNoSubPainter || !H.ready || !H.fn_painter_sub || eff_sync_bda == 0) return false;
+    if ((flags & 0x30000000u) != 0u) return false; // MSAA 2x/4x uses portable GLSL
     uint32_t num_tiles = tx * ty;
     if (num_tiles == 0u || num_tiles > 64u) return false; // sync[64..127] holds up to 64 tiles (e.g. 64x64=16 tiles, 128x128=64 tiles!)
     if ((flags & 65536u) != 0u) return false; // not small_tri_direct
@@ -4601,6 +4602,7 @@ bool sm_hopper_try_painter64_fine(SmCommandBuffer* scb,
     auto* dev = scb->dev;
     auto& H = dev->hopper;
     if (!H.ready || !H.fn_painter64_fine || tri_count == 0u || tri_count > 65536u) return false;
+    if ((flags & 0x30000000u) != 0u) return false; // MSAA 2x/4x uses portable GLSL
     if (W == 0u || H_px == 0u || W > 64u || H_px > 64u || tx == 0u || ty == 0u || tx > 4u || ty > 4u) return false;
     if (tris_bda == 0 || tile_counts_bda == 0 || tile_bins_bda == 0 || vis_bda == 0) return false;
     if ((flags & (8u | 262144u)) != 0u && depth_bda == 0) return false;
@@ -4631,6 +4633,7 @@ bool sm_hopper_try_depth64_fine(SmCommandBuffer* scb,
     auto& H = dev->hopper;
     static const bool kNoDepth64 = (getenv("SMRAST_HOPPER_NO_DEPTH64") != nullptr);
     if (kNoDepth64 || !H.ready || !H.fn_depth64_fine || tri_count == 0u || tri_count > 65536u) return false;
+    if ((flags & 0x30000000u) != 0u) return false; // MSAA 2x/4x uses portable GLSL
     if (W == 0u || H_px == 0u || W > 64u || H_px > 64u || tx == 0u || ty == 0u || tx > 4u || ty > 4u) return false;
     if (tris_bda == 0 || tile_counts_bda == 0 || tile_bins_bda == 0 || vis_bda == 0 || depth_bda == 0) return false;
     uint32_t dop = (flags >> 4u) & 7u;
@@ -4667,6 +4670,7 @@ bool sm_hopper_try_fine_sp(SmCommandBuffer* scb,
     auto& H = dev->hopper;
     static const bool kNoFineSp = (getenv("SMRAST_HOPPER_NO_FINE_SP") != nullptr);
     if (kNoFineSp || !H.ready || !H.fn_dpx_fine_sp || !H.use_dpx_fine) return false;
+    if ((flags & 0x30000000u) != 0u) return false; // MSAA 2x/4x uses portable GLSL
     if ((flags & 65536u) != 0u) return false;       // not small_tri_direct
     if ((flags2 & (1u | 2u | 2048u | 4096u | 0x00080000u)) != 0u) return false; // not late_z, blend_order, fused_dep, sp_cont_round
     if ((flags & 8u) == 0u) return false;           // requires dtest

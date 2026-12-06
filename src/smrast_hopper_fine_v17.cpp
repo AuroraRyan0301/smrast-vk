@@ -2196,6 +2196,7 @@ bool sm_hopper_try_fine_v17(SmCommandBuffer* scb,
     auto& H = dev->hopper;
     static const bool kNoFineV17 = (getenv("SMRAST_HOPPER_NO_FINE_V17") != nullptr);
     if (kNoFineV17 || !H.ready || !H.fn_dpx_fine_v17 || !H.use_dpx_fine) return false;
+    if ((flags & 0x30000000u) != 0u) return false; // MSAA 2x/4x uses portable GLSL
     if ((flags2 & 2u) != 0u) return false; // blend_order uses bpeel or Vulkan peel
     if (((flags2 >> 8u) & 7u) != 0u) return false; // hdr_sel != 0
     if (((flags2 & ~0x0E000000u) >> 16u) != 0u && (flags2 & 65536u) == 0u) return false; // peel_out_hdr (non-nanite)
@@ -2250,6 +2251,7 @@ bool sm_hopper_try_fine_bpeel(SmCommandBuffer* scb,
     auto& H = dev->hopper;
     static const bool kNoFineBpeel = (getenv("SMRAST_HOPPER_NO_FINE_BPEEL") != nullptr);
     if (kNoFineBpeel || !H.ready || !H.fn_dpx_fine_bpeel || !H.use_dpx_fine) return false;
+    if ((flags & 0x30000000u) != 0u) return false; // MSAA 2x/4x uses portable GLSL
     uint32_t sp_k = (flags2 >> 13u) & 7u;
     if (sp_k < 2u || sp_k > 6u) return false;
     if ((flags2 & 0x00080000u) != 0u) return false; // sp_cont_round uses GLSL fine_pipe (Round 0 sp_ovf_emit runs on Hopper PTX!)

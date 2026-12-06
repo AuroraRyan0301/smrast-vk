@@ -551,7 +551,7 @@ static const char* kPtxDepthOnly = R"PTX(
     .shared .align 4 .u32 s_work_idx;
     .reg .u64 %rd<16>;
     .reg .u32 %r<32>;
-    .reg .f32 %f<32>;
+    .reg .f32 %f<34>;
     .reg .pred %p<14>;
 
     ld.param.u64 %rd1, [tris_ptr];
@@ -695,8 +695,9 @@ _PB_6:
         sub.f32 %f19, %f14, %f9;   // fx - s2.x
     
 _PB_7:
-    mul.f32 %f20, %f17, %f19;
-    neg.f32 %f20, %f20; fma.rn.f32 %f21, %f16, %f18, %f20; // e0 = dx*(fy-ay) - dy*(fx-ax)
+    mul.rn.f32 %f20, %f17, %f19;
+    neg.f32 %f32, %f20; fma.rn.f32 %f32, %f17, %f19, %f32;
+    neg.f32 %f20, %f20; fma.rn.f32 %f21, %f16, %f18, %f20; sub.rn.f32 %f21, %f21, %f32; // e0 exact Kahan 2-FMA
     mul.f32 %f21, %f21, %f13;           // l0 = e0 * inv_area
 
     // Canonical edge e1 = make_edge(s2, s0)
@@ -721,12 +722,13 @@ _PB_8:
         sub.f32 %f19, %f14, %f1;
     
 _PB_9:
-    mul.f32 %f20, %f17, %f19;
-    neg.f32 %f20, %f20; fma.rn.f32 %f22, %f16, %f18, %f20;
+    mul.rn.f32 %f20, %f17, %f19;
+    neg.f32 %f32, %f20; fma.rn.f32 %f32, %f17, %f19, %f32;
+    neg.f32 %f20, %f20; fma.rn.f32 %f22, %f16, %f18, %f20; sub.rn.f32 %f22, %f22, %f32;
     mul.f32 %f22, %f22, %f13;           // l1 = e1 * inv_area
 
-    add.f32 %f23, %f21, %f22;
-    sub.f32 %f23, 0f3F800000, %f23;     // l2 = 1.0 - l0 - l1
+    sub.f32 %f23, 0f3F800000, %f21;
+    sub.f32 %f23, %f23, %f22;           // l2 = (1.0 - l0) - l1
 
     sub.f32 %f16, %f7, %f3;             // z1 - z0
     sub.f32 %f17, %f11, %f3;            // z2 - z0
@@ -802,7 +804,7 @@ static const char* kPtxDpxFine = R"PTX(
 
     .reg .u64 %rd<22>;
     .reg .u32 %r<72>;
-    .reg .f32 %f<64>;
+    .reg .f32 %f<66>;
     .reg .pred %p<28>;
 
     ld.param.u64 %rd1, [tris_ptr];
@@ -1386,13 +1388,14 @@ TRI_LOOP:
     mov.u32 %r58, s_tid_tl; add.u32 %r58, %r58, %r57;
     ld.shared.u32 %r59, [%r58];   // tt
 
-    // Edge 0
+    // Edge 0 (exact Kahan 2-FMA)
     mov.u32 %r56, s_e0; add.u32 %r56, %r56, %r55;
     ld.shared.v4.f32 {%f48, %f49, %f50, %f51}, [%r56];
     sub.f32 %f52, %f8, %f49;      // fy - ay
     sub.f32 %f53, %f7, %f48;      // fx - ax
-    mul.f32 %f54, %f51, %f53;
-    neg.f32 %f54, %f54; fma.rn.f32 %f55, %f50, %f52, %f54; // e0
+    mul.rn.f32 %f54, %f51, %f53;
+    neg.f32 %f64, %f54; fma.rn.f32 %f64, %f51, %f53, %f64;
+    neg.f32 %f54, %f54; fma.rn.f32 %f55, %f50, %f52, %f54; sub.rn.f32 %f55, %f55, %f64; // e0
     and.b32 %r60, %r59, 0x20000000;
     setp.ne.u32 %p13, %r60, 0;
     setp.lt.f32 %p14, %f55, 0f00000000;
@@ -1403,13 +1406,14 @@ TRI_LOOP:
     setp.ne.u32 %p14, %r61, 0;
     @%p14 bra NEXT_TRI;
 
-    // Edge 1
+    // Edge 1 (exact Kahan 2-FMA)
     mov.u32 %r56, s_e1; add.u32 %r56, %r56, %r55;
     ld.shared.v4.f32 {%f48, %f49, %f50, %f51}, [%r56];
     sub.f32 %f52, %f8, %f49;
     sub.f32 %f53, %f7, %f48;
-    mul.f32 %f54, %f51, %f53;
-    neg.f32 %f54, %f54; fma.rn.f32 %f56, %f50, %f52, %f54; // e1
+    mul.rn.f32 %f54, %f51, %f53;
+    neg.f32 %f64, %f54; fma.rn.f32 %f64, %f51, %f53, %f64;
+    neg.f32 %f54, %f54; fma.rn.f32 %f56, %f50, %f52, %f54; sub.rn.f32 %f56, %f56, %f64; // e1
     and.b32 %r60, %r59, 0x40000000;
     setp.ne.u32 %p13, %r60, 0;
     setp.lt.f32 %p14, %f56, 0f00000000;
@@ -1420,13 +1424,14 @@ TRI_LOOP:
     setp.ne.u32 %p14, %r61, 0;
     @%p14 bra NEXT_TRI;
 
-    // Edge 2
+    // Edge 2 (exact Kahan 2-FMA)
     mov.u32 %r56, s_e2; add.u32 %r56, %r56, %r55;
     ld.shared.v4.f32 {%f48, %f49, %f50, %f51}, [%r56];
     sub.f32 %f52, %f8, %f49;
     sub.f32 %f53, %f7, %f48;
-    mul.f32 %f54, %f51, %f53;
-    neg.f32 %f54, %f54; fma.rn.f32 %f57, %f50, %f52, %f54; // e2
+    mul.rn.f32 %f54, %f51, %f53;
+    neg.f32 %f64, %f54; fma.rn.f32 %f64, %f51, %f53, %f64;
+    neg.f32 %f54, %f54; fma.rn.f32 %f57, %f50, %f52, %f54; sub.rn.f32 %f57, %f57, %f64; // e2
     and.b32 %r60, %r59, 0x80000000;
     setp.ne.u32 %p13, %r60, 0;
     setp.lt.f32 %p14, %f57, 0f00000000;
@@ -1442,8 +1447,8 @@ TRI_LOOP:
     ld.shared.v4.f32 {%f48, %f49, %f50, %f51}, [%r56]; // z0, z1, z2, inv_area
     mul.f32 %f55, %f55, %f51;     // l0
     mul.f32 %f56, %f56, %f51;     // l1
-    add.f32 %f57, %f55, %f56;
-    sub.f32 %f57, 0f3F800000, %f57; // l2 = 1 - l0 - l1
+    sub.f32 %f57, 0f3F800000, %f55;
+    sub.f32 %f57, %f57, %f56;     // l2 = (1 - l0) - l1
     sub.f32 %f49, %f49, %f48;       // z1 - z0
     sub.f32 %f50, %f50, %f48;       // z2 - z0
     fma.rn.f32 %f58, %f56, %f49, %f48;
@@ -1838,7 +1843,7 @@ static const char* kPtxUberBinFineHiz = R"PTX(
     .reg .u64 %rd<24>;
     .reg .u32 %r<80>;
     .reg .s32 %s<24>;
-    .reg .f32 %f<68>;
+    .reg .f32 %f<70>;
     .reg .pred %p<28>;
 
     ld.param.u64 %rd1,  [clip_verts_ptr];
@@ -1968,11 +1973,12 @@ _PB_2:
     mul.f32 %f35, %f16, %f26; fma.rn.f32 %f35, %f35, %f7, %f5; // z1
     mul.f32 %f36, %f20, %f27; fma.rn.f32 %f36, %f36, %f7, %f5; // z2
 
-    // Signed area = (s1.x - s0.x)*(s2.y - s0.y) - (s1.y - s0.y)*(s2.x - s0.x)
+    // Signed area = (s1.x - s0.x)*(s2.y - s0.y) - (s1.y - s0.y)*(s2.x - s0.x) (exact Kahan 2-FMA)
     sub.f32 %f37, %f30, %f28; sub.f32 %f38, %f33, %f29;
     sub.f32 %f39, %f31, %f29; sub.f32 %f40, %f32, %f28;
-    mul.f32 %f41, %f39, %f40;
-    neg.f32 %f41, %f41; fma.rn.f32 %f42, %f37, %f38, %f41; // area
+    mul.rn.f32 %f41, %f39, %f40;
+    neg.f32 %f68, %f41; fma.rn.f32 %f68, %f39, %f40, %f68;
+    neg.f32 %f41, %f41; fma.rn.f32 %f42, %f37, %f38, %f41; sub.rn.f32 %f42, %f42, %f68; // area
     abs.f32 %f43, %f42;
     setp.lt.f32 %p3, %f43, 0f358637BD;
     @%p3 bra BIN_NEXT;
@@ -2334,27 +2340,28 @@ UB_TRI_LOOP:
     shl.b32 %r55, %r52, 2; mov.u32 %r56, s_tid_tl; add.u32 %r56, %r56, %r55; ld.shared.u32 %r57, [%r56];
 
     mov.u32 %r54, s_e0; add.u32 %r54, %r54, %r53; ld.shared.v4.f32 {%f48, %f49, %f50, %f51}, [%r54];
-    sub.f32 %f52, %f8, %f49; sub.f32 %f53, %f7, %f48; mul.f32 %f54, %f51, %f53; neg.f32 %f54, %f54; fma.rn.f32 %f55, %f50, %f52, %f54;
+    sub.f32 %f52, %f8, %f49; sub.f32 %f53, %f7, %f48; mul.rn.f32 %f54, %f51, %f53; neg.f32 %f68, %f54; fma.rn.f32 %f68, %f51, %f53, %f68; neg.f32 %f54, %f54; fma.rn.f32 %f55, %f50, %f52, %f54; sub.rn.f32 %f55, %f55, %f68;
     and.b32 %r58, %r57, 0x20000000; setp.ne.u32 %p12, %r58, 0;
     setp.lt.f32 %p13, %f55, 0f00000000; setp.le.f32 %p14, %f55, 0f00000000;
     selp.u32 %r59, 1, 0, %p13; selp.u32 %r60, 1, 0, %p14; selp.u32 %r59, %r59, %r60, %p12; setp.ne.u32 %p13, %r59, 0; @%p13 bra UB_NEXT_TRI;
 
     mov.u32 %r54, s_e1; add.u32 %r54, %r54, %r53; ld.shared.v4.f32 {%f48, %f49, %f50, %f51}, [%r54];
-    sub.f32 %f52, %f8, %f49; sub.f32 %f53, %f7, %f48; mul.f32 %f54, %f51, %f53; neg.f32 %f54, %f54; fma.rn.f32 %f56, %f50, %f52, %f54;
+    sub.f32 %f52, %f8, %f49; sub.f32 %f53, %f7, %f48; mul.rn.f32 %f54, %f51, %f53; neg.f32 %f68, %f54; fma.rn.f32 %f68, %f51, %f53, %f68; neg.f32 %f54, %f54; fma.rn.f32 %f56, %f50, %f52, %f54; sub.rn.f32 %f56, %f56, %f68;
     and.b32 %r58, %r57, 0x40000000; setp.ne.u32 %p12, %r58, 0;
     setp.lt.f32 %p13, %f56, 0f00000000; setp.le.f32 %p14, %f56, 0f00000000;
     selp.u32 %r59, 1, 0, %p13; selp.u32 %r60, 1, 0, %p14; selp.u32 %r59, %r59, %r60, %p12; setp.ne.u32 %p13, %r59, 0; @%p13 bra UB_NEXT_TRI;
 
     mov.u32 %r54, s_e2; add.u32 %r54, %r54, %r53; ld.shared.v4.f32 {%f48, %f49, %f50, %f51}, [%r54];
-    sub.f32 %f52, %f8, %f49; sub.f32 %f53, %f7, %f48; mul.f32 %f54, %f51, %f53; neg.f32 %f54, %f54; fma.rn.f32 %f57, %f50, %f52, %f54;
+    sub.f32 %f52, %f8, %f49; sub.f32 %f53, %f7, %f48; mul.rn.f32 %f54, %f51, %f53; neg.f32 %f68, %f54; fma.rn.f32 %f68, %f51, %f53, %f68; neg.f32 %f54, %f54; fma.rn.f32 %f57, %f50, %f52, %f54; sub.rn.f32 %f57, %f57, %f68;
     and.b32 %r58, %r57, 0x80000000; setp.ne.u32 %p12, %r58, 0;
     setp.lt.f32 %p13, %f57, 0f00000000; setp.le.f32 %p14, %f57, 0f00000000;
     selp.u32 %r59, 1, 0, %p13; selp.u32 %r60, 1, 0, %p14; selp.u32 %r59, %r59, %r60, %p12; setp.ne.u32 %p13, %r59, 0; @%p13 bra UB_NEXT_TRI;
 
     mov.u32 %r54, s_zinv; add.u32 %r54, %r54, %r53; ld.shared.v4.f32 {%f48, %f49, %f50, %f51}, [%r54];
     mul.f32 %f55, %f55, %f51; mul.f32 %f56, %f56, %f51;
-    add.f32 %f57, %f55, %f56; sub.f32 %f57, 0f3F800000, %f57;
-    mul.f32 %f58, %f55, %f48; fma.rn.f32 %f58, %f56, %f49, %f58; fma.rn.f32 %f58, %f57, %f50, %f58;
+    sub.f32 %f57, 0f3F800000, %f55; sub.f32 %f57, %f57, %f56;
+    sub.f32 %f49, %f49, %f48; sub.f32 %f50, %f50, %f48;
+    fma.rn.f32 %f58, %f56, %f49, %f48; fma.rn.f32 %f58, %f57, %f50, %f58;
     max.f32 %f58, %f58, 0f00000000; min.f32 %f58, %f58, 0f3F800000;
 
     @!%p3 bra _PB_11;
@@ -3045,6 +3052,7 @@ bool sm_hopper_try_depth_only(SmCommandBuffer* scb,
     auto* dev = scb->dev;
     auto& H = dev->hopper;
     if (!H.ready || !H.use_depth_only || !H.fn_depth_only) return false;
+    if ((depth_write & 6u) != 0u) return false; // MSAA 2x/4x uses portable GLSL
     if (tris_bda == 0 || vis_bda == 0 || depth_bda == 0 || disp_cmds_bda == 0) return false;
     if (ws_cursor == 0 && !direct_2d) return false;
     if (ws_cursor != 0 && active_tiles_bda == 0 && !direct_2d) return false;
@@ -3087,7 +3095,8 @@ bool sm_hopper_try_fine(SmCommandBuffer* scb,
     if (!H.ready || !H.use_dpx_fine || !H.fn_dpx_fine) return false;
     if (tris_bda == 0 || tile_counts_bda == 0 || tile_bins_bda == 0 || vis_bda == 0 || depth_bda == 0 || disp_cmds_bda == 0)
         return false;
-    // Guard: handle standard peel_mode==0, !small_tri_direct, !per_layer_nanite, !blend_order
+    // Guard: handle standard peel_mode==0, !MSAA, !small_tri_direct, !per_layer_nanite, !blend_order
+    if ((flags & 0x30000000u) != 0u) return false; // MSAA 2x/4x -> Vulkan fallback
     if ((flags & 65536u) != 0u) return false;     // small_tri_direct -> Vulkan fallback
     if ((flags2 & 131072u) != 0u) return false;   // per_layer_nanite -> Vulkan fallback
     if ((flags2 & 2u) != 0u) return false;        // blend_order -> Vulkan fallback
@@ -3148,6 +3157,7 @@ bool sm_hopper_try_uber_bin_fine_hiz(SmCommandBuffer* scb,
     // no user clip/cull distances, depth_op in {LESS, LEQUAL, GREATER, GEQUAL, ALWAYS} or !dtest
     uint32_t topo = (bin_flags >> 8u) & 7u;
     if (topo != 0u) return false;
+    if (((bin_flags | fine_flags) & 0x30000000u) != 0u) return false; // MSAA 2x/4x -> Vulkan fallback
     if ((bin_flags & (4096u | 65536u | 131072u)) != 0u) return false;
     if ((fine_flags & 65536u) != 0u) return false;
     if ((fine_flags2 & (2u | 65536u)) != 0u) return false;

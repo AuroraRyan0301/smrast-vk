@@ -38,7 +38,8 @@ void run_tile(uint tx, uint ty) {
     if (vis == 0xFFFFFFFFFFFFFFFFul) return;
     sm_vis_px[pidx] = 0xFFFFFFFFFFFFFFFFul;
     if ((pc.depth_write & 1u) == 0u) return;
-    uint tid = uint(vis & 0xFFFFFFFFul);
+    uint raw_lo = uint(vis & 0xFFFFFFFFul);
+    uint tid = ((raw_lo & 0x80000000u) != 0u) ? (~raw_lo) : raw_lo;
     SmTriSetup ts = sm_tris[tid];
     float fx = float(p.x) + 0.5, fy = float(p.y) + 0.5;
     if ((pc.depth_write & 2u) != 0u) {

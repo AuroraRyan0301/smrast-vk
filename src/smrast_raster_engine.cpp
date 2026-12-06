@@ -265,8 +265,10 @@ bool sm_ensure_geom_capacity(SmDevice* dev, uint32_t need_verts, uint32_t need_t
     if (need_verts <= S.cap_verts && need_tris <= S.cap_tris && S.clip_vert_buf != VK_NULL_HANDLE)
         return true;
 
-    uint32_t nv = std::min(SM_MAX_VERTS_PER_DRAW, std::max(need_verts, std::max(S.cap_verts * 2u, 524288u)));
-    uint32_t nt = std::min(SM_MAX_TRIS_PER_DRAW,  std::max(need_tris,  std::max(S.cap_tris  * 2u, 262144u)));
+    // BUG #3 FIX: Bin/Hopper PTX clip reserves write up to 900k extra verts & 390k extra tris above extra_v/t_base;
+    // guarantee minimum 1,048,576 verts & 524,288 tris so clip tails can NEVER OOB!
+    uint32_t nv = std::min(SM_MAX_VERTS_PER_DRAW, std::max(need_verts, std::max(S.cap_verts * 2u, 1048576u)));
+    uint32_t nt = std::min(SM_MAX_TRIS_PER_DRAW,  std::max(need_tris,  std::max(S.cap_tris  * 2u, 524288u)));
     // On >=48 GiB GPUs (e.g. 96 GB H20) at real-game resolutions (>=1024px), size wave slots 1..N-1 to
     // 4M/1.8M up front so Indirect MegaBatches never trigger mid-frame reallocations!
     if (slot_idx > 0u && S.clip_vert_buf == VK_NULL_HANDLE && (S.cur_w >= 1024u || S.cur_h >= 1024u) && dev->pd) {
@@ -470,6 +472,11 @@ bool sm_init_raster_engine(SmDevice* dev) {
     // Gated by dynamically probed DeviceCapabilities & BackendProfile.
     if (dev->pd && dev->pd->profile.enable_bindless) {
         const bool use_tbuf = (dev->has_tbuf_bindless && dev->fn.CreateBufferView != nullptr);
+        const uint32_t non_tbuf_sampled = SM_BINDLESS_MAX_TEX + SM_BINDLESS_MAX_IMG +
+                                          SM_BINDLESS_MAX_IMG3D + SM_BINDLESS_MAX_CUBE + SM_BINDLESS_MAX_CUBEARR;
+        const uint32_t avail_tbuf = (dev->max_uab_sampled_images > non_tbuf_sampled + 3072u)
+                                    ? ((dev->max_uab_sampled_images - non_tbuf_sampled) / 3u) : 1024u;
+        R.bl_max_tbuf = std::min<uint32_t>(SM_BINDLESS_MAX_TBUF, avail_tbuf);
         const uint32_t nb = use_tbuf ? 10u : 7u;
         VkDescriptorSetLayoutBinding b[10] = {
             {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SM_BINDLESS_MAX_TEX,     VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -479,9 +486,9 @@ bool sm_init_raster_engine(SmDevice* dev) {
             {4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,          SM_BINDLESS_MAX_IMG3D,   VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {5, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,          SM_BINDLESS_MAX_CUBE,    VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {6, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,          SM_BINDLESS_MAX_CUBEARR, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {7, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,   SM_BINDLESS_MAX_TBUF,    VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {8, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,   SM_BINDLESS_MAX_TBUF,    VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {9, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,   SM_BINDLESS_MAX_TBUF,    VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {7, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,   R.bl_max_tbuf,           VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {8, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,   R.bl_max_tbuf,           VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {9, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,   R.bl_max_tbuf,           VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         };
         VkDescriptorBindingFlags bf[10] = {
             VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
@@ -701,7 +708,7 @@ bool sm_init_raster_engine(SmDevice* dev) {
             {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,          SM_BINDLESS_MAX_IMG + SM_BINDLESS_MAX_IMG3D + SM_BINDLESS_MAX_CUBE + SM_BINDLESS_MAX_CUBEARR},
             {VK_DESCRIPTOR_TYPE_SAMPLER,                SM_BINDLESS_MAX_SAMP},
             {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         1},
-            {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,   SM_BINDLESS_MAX_TBUF * 3u},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,   R.bl_max_tbuf * 3u},
         };
         VkDescriptorPoolCreateInfo bpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr,
             VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT, 1, np, bps};

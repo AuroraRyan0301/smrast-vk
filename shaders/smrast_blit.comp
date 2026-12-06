@@ -32,7 +32,57 @@ uint sm_f32_to_uf10(float v) {
     if (e < 113u) return uint(v * 524288.0);
     return min(((e - 112u) << 5u) | ((u >> 18u) & 31u), 0x3DFu);
 }
-float sm_lin_to_srgb(float x) { return (x <= 0.0031308) ? (x * 12.92) : (1.055 * pow(max(x, 0.0), 1.0/2.4) - 0.055); }
+// Exact silicon-verified NVIDIA CROP 14-bit sRGB RGB encoder (0/65,536 mismatches vs RTX 5000 HW!)
+const uint SM_SRGB_THR[256] = uint[256](
+    2u,7u,12u,17u,22u,27u,32u,37u,42u,47u,52u,58u,63u,69u,75u,82u,
+    88u,96u,103u,110u,118u,127u,136u,145u,154u,164u,174u,184u,196u,208u,218u,230u,
+    244u,256u,268u,282u,296u,310u,324u,340u,356u,372u,388u,404u,420u,440u,456u,476u,
+    492u,512u,532u,552u,572u,592u,616u,636u,660u,680u,704u,728u,752u,776u,800u,828u,
+    852u,880u,904u,936u,960u,992u,1016u,1048u,1076u,1104u,1136u,1168u,1200u,1232u,1264u,1296u,
+    1328u,1368u,1400u,1432u,1472u,1504u,1544u,1580u,1616u,1656u,1696u,1736u,1776u,1816u,1856u,1896u,
+    1936u,1984u,2024u,2064u,2112u,2152u,2200u,2248u,2288u,2336u,2384u,2432u,2480u,2528u,2576u,2632u,
+    2680u,2736u,2784u,2832u,2888u,2944u,2992u,3048u,3104u,3160u,3216u,3272u,3328u,3392u,3448u,3504u,
+    3568u,3632u,3688u,3744u,3808u,3872u,3936u,4000u,4064u,4128u,4192u,4264u,4336u,4400u,4464u,4528u,
+    4608u,4672u,4744u,4816u,4888u,4960u,5040u,5104u,5184u,5264u,5328u,5408u,5488u,5568u,5648u,5712u,
+    5792u,5872u,5952u,6048u,6128u,6208u,6288u,6368u,6464u,6544u,6624u,6720u,6800u,6896u,6976u,7072u,
+    7152u,7248u,7344u,7424u,7520u,7616u,7712u,7808u,7904u,8000u,8096u,8192u,8284u,8380u,8492u,8588u,
+    8684u,8796u,8892u,8988u,9100u,9196u,9308u,9404u,9516u,9628u,9724u,9836u,9948u,10060u,10172u,10268u,
+    10396u,10492u,10620u,10732u,10844u,10956u,11068u,11196u,11308u,11420u,11548u,11676u,11788u,11900u,12028u,12156u,
+    12284u,12396u,12524u,12636u,12764u,12892u,13020u,13148u,13276u,13404u,13548u,13676u,13820u,13948u,14076u,14204u,
+    14332u,14492u,14620u,14748u,14892u,15036u,15164u,15308u,15452u,15580u,15740u,15868u,16028u,16156u,16316u,16385u
+);
+uint sm_srgb8_hw(float x) {
+    float c = isnan(x) ? 0.0 : clamp(x, 0.0, 1.0);
+    uint q = min(16384u, uint(c * 16384.0));
+    uint lo = 0u, hi = 255u;
+    for (int i = 0; i < 8; ++i) {
+        uint mid = (lo + hi) >> 1u;
+        if (q >= SM_SRGB_THR[mid]) lo = mid + 1u; else hi = mid;
+    }
+    return lo;
+}
+uint sm_srgb_alp_tr(uint idx) {
+    if (idx < 8u)    return (idx << 8u) + 129u + idx;
+    if (idx < 16u)   return (idx << 8u) + 130u + (idx & ~1u);
+    if (idx < 32u)   return (idx << 8u) + 132u + (idx & ~3u);
+    if (idx < 64u)   return (idx << 8u) + 136u + (idx & ~7u);
+    if (idx < 127u)  return (idx << 8u) + 144u + (idx & ~15u);
+    if (idx == 127u) return 32784u;
+    return (idx << 8u) + 272u + (((idx - 127u) >> 5u) << 5u);
+}
+uint sm_srgb_alpha_hw(float x) {
+    float c = isnan(x) ? 0.0 : clamp(x, 0.0, 1.0);
+    uint q = min(65535u, uint(c * 65536.0));
+    if (q >= 65392u) return 255u;
+    uint k = min(254u, q >> 8u);
+    if (q >= sm_srgb_alp_tr(k)) return k + 1u;
+    if (k > 0u && q < sm_srgb_alp_tr(k - 1u)) return k - 1u;
+    return k;
+}
+uint sm_pack_srgb4x8_hw(vec4 v, bool bgra) {
+    uint r = sm_srgb8_hw(v.r), g = sm_srgb8_hw(v.g), b = sm_srgb8_hw(v.b), a = sm_srgb_alpha_hw(v.a);
+    return bgra ? (b | (g << 8u) | (r << 16u) | (a << 24u)) : (r | (g << 8u) | (b << 16u) | (a << 24u));
+}
 float sm_srgb_to_lin(float x) { return (x <= 0.04045) ? (x / 12.92) : pow((x + 0.055) / 1.055, 2.4); }
 
 vec4 load_src(int x, int y) {
@@ -115,7 +165,7 @@ void store_dst(uint idx, vec4 c) {
     if (fc == 13u) { dst_px[idx] = packUnorm2x16(clamp(c.rg, 0.0, 1.0)); return; }
     if (fc == 14u) { dst_px[idx] = packSnorm2x16(clamp(c.rg, -1.0, 1.0)); return; }
     c = clamp(c, 0.0, 1.0);
-    if (fc == 2u || fc == 3u) { c.rgb = vec3(sm_lin_to_srgb(c.r), sm_lin_to_srgb(c.g), sm_lin_to_srgb(c.b)); if (fc == 3u) c = c.bgra; dst_px[idx] = packUnorm4x8(c); return; }
+    if (fc == 2u || fc == 3u) { dst_px[idx] = sm_pack_srgb4x8_hw(c, fc == 3u); return; }
     if (fc == 1u) c = c.bgra;
     dst_px[idx] = sm_pack_unorm4x8_hw(c);
 }

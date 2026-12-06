@@ -318,9 +318,10 @@ DO_EMIT_TRI:
 
     sub.f32 %f39, %f35, %f33; sub.f32 %f40, %f38, %f34;
     sub.f32 %f41, %f36, %f34; sub.f32 %f42, %f37, %f33;
-    mul.f32 %f43, %f41, %f42;
+    mul.rn.f32 %f43, %f41, %f42;
+    neg.f32 %f45, %f43; fma.rn.f32 %f45, %f41, %f42, %f45;
     neg.f32 %f43, %f43;
-    fma.rn.f32 %f44, %f39, %f40, %f43; // area = (s1.x-s0.x)*(s2.y-s0.y) - (s1.y-s0.y)*(s2.x-s0.x)
+    fma.rn.f32 %f44, %f39, %f40, %f43; sub.rn.f32 %f44, %f44, %f45; // exact Kahan 2-FMA area
     abs.f32 %f45, %f44;
     setp.ge.f32 %p3, %f45, 0f358637BD; // abs(area) >= 1e-6
     @!%p3 bra EMIT_DONE;
@@ -745,7 +746,7 @@ SUB_RY_NEXT:
 SUB_BLD_BAR:
     bar.sync 0;
 
-    // Fetch warp's 64-bit mask (m0, m1) — skip ALL HBM3 reads if empty!
+    // Fetch warp's 64-bit mask (m0, m1) - skip ALL HBM3 reads if empty!
     shl.b32 %r37, %r26, 3; // sub * 8 bytes
     mov.u32 %r38, s_sub; add.u32 %r38, %r38, %r37;
     ld.shared.u32 %r40, [%r38+0];
@@ -820,12 +821,12 @@ MASK_LOOP:
     mov.u32 %r58, s_tl_f; add.u32 %r58, %r58, %r59;
     ld.shared.u32 %r60, [%r58];
 
-    // Edge 0
+    // Edge 0 (exact Kahan 2-FMA)
     mov.u32 %r58, s_e0; add.u32 %r58, %r58, %r57;
     ld.shared.v4.f32 {%f24, %f25, %f26, %f27}, [%r58];
     sub.f32 %f28, %f17, %f25; sub.f32 %f29, %f16, %f24;
-    mul.f32 %f30, %f27, %f29; neg.f32 %f30, %f30;
-    fma.rn.f32 %f31, %f26, %f28, %f30; // e0
+    mul.rn.f32 %f30, %f27, %f29; neg.f32 %f38, %f30; fma.rn.f32 %f38, %f27, %f29, %f38;
+    neg.f32 %f30, %f30; fma.rn.f32 %f31, %f26, %f28, %f30; sub.rn.f32 %f31, %f31, %f38; // e0
     and.b32 %r61, %r60, 1;
     setp.ne.u32 %p1, %r61, 0;
     setp.lt.f32 %p2, %f31, 0.0;
@@ -833,12 +834,12 @@ MASK_LOOP:
     selp.u32 %r62, 1, 0, %p2; selp.u32 %r63, 1, 0, %p3; selp.u32 %r62, %r62, %r63, %p1;
     setp.ne.u32 %p1, %r62, 0; @%p1 bra MASK_LOOP;
 
-    // Edge 1
+    // Edge 1 (exact Kahan 2-FMA)
     mov.u32 %r58, s_e1; add.u32 %r58, %r58, %r57;
     ld.shared.v4.f32 {%f24, %f25, %f26, %f27}, [%r58];
     sub.f32 %f28, %f17, %f25; sub.f32 %f29, %f16, %f24;
-    mul.f32 %f30, %f27, %f29; neg.f32 %f30, %f30;
-    fma.rn.f32 %f32, %f26, %f28, %f30; // e1
+    mul.rn.f32 %f30, %f27, %f29; neg.f32 %f38, %f30; fma.rn.f32 %f38, %f27, %f29, %f38;
+    neg.f32 %f30, %f30; fma.rn.f32 %f32, %f26, %f28, %f30; sub.rn.f32 %f32, %f32, %f38; // e1
     and.b32 %r61, %r60, 2;
     setp.ne.u32 %p1, %r61, 0;
     setp.lt.f32 %p2, %f32, 0.0;
@@ -846,12 +847,12 @@ MASK_LOOP:
     selp.u32 %r62, 1, 0, %p2; selp.u32 %r63, 1, 0, %p3; selp.u32 %r62, %r62, %r63, %p1;
     setp.ne.u32 %p1, %r62, 0; @%p1 bra MASK_LOOP;
 
-    // Edge 2
+    // Edge 2 (exact Kahan 2-FMA)
     mov.u32 %r58, s_e2; add.u32 %r58, %r58, %r57;
     ld.shared.v4.f32 {%f24, %f25, %f26, %f27}, [%r58];
     sub.f32 %f28, %f17, %f25; sub.f32 %f29, %f16, %f24;
-    mul.f32 %f30, %f27, %f29; neg.f32 %f30, %f30;
-    fma.rn.f32 %f33, %f26, %f28, %f30; // e2
+    mul.rn.f32 %f30, %f27, %f29; neg.f32 %f38, %f30; fma.rn.f32 %f38, %f27, %f29, %f38;
+    neg.f32 %f30, %f30; fma.rn.f32 %f33, %f26, %f28, %f30; sub.rn.f32 %f33, %f33, %f38; // e2
     and.b32 %r61, %r60, 4;
     setp.ne.u32 %p1, %r61, 0;
     setp.lt.f32 %p2, %f33, 0.0;
@@ -1420,36 +1421,36 @@ F_MASK_LOOP:
     ld.shared.u32 %r56, [%r53]; // tt
     shl.b32 %r57, %r51, 4;      // k * 16
 
-    // Edge 0
+    // Edge 0 (exact Kahan 2-FMA)
     mov.u32 %r53, s_e0; add.u32 %r53, %r53, %r57;
     ld.shared.v4.f32 {%f10, %f11, %f12, %f13}, [%r53];
     sub.f32 %f14, %f6, %f11; sub.f32 %f15, %f5, %f10;
-    mul.f32 %f16, %f13, %f15; neg.f32 %f16, %f16;
-    fma.rn.f32 %f17, %f12, %f14, %f16; // e0
+    mul.rn.f32 %f16, %f13, %f15; neg.f32 %f24, %f16; fma.rn.f32 %f24, %f13, %f15, %f24;
+    neg.f32 %f16, %f16; fma.rn.f32 %f17, %f12, %f14, %f16; sub.rn.f32 %f17, %f17, %f24; // e0
     and.b32 %r58, %r56, 0x20000000;
     setp.ne.u32 %p1, %r58, 0;
     setp.lt.f32 %p2, %f17, 0.0; setp.le.f32 %p3, %f17, 0.0;
     selp.u32 %r59, 1, 0, %p2; selp.u32 %r60, 1, 0, %p3; selp.u32 %r59, %r59, %r60, %p1;
     setp.ne.u32 %p1, %r59, 0; @%p1 bra F_MASK_LOOP;
 
-    // Edge 1
+    // Edge 1 (exact Kahan 2-FMA)
     mov.u32 %r53, s_e1; add.u32 %r53, %r53, %r57;
     ld.shared.v4.f32 {%f10, %f11, %f12, %f13}, [%r53];
     sub.f32 %f14, %f6, %f11; sub.f32 %f15, %f5, %f10;
-    mul.f32 %f16, %f13, %f15; neg.f32 %f16, %f16;
-    fma.rn.f32 %f18, %f12, %f14, %f16; // e1
+    mul.rn.f32 %f16, %f13, %f15; neg.f32 %f24, %f16; fma.rn.f32 %f24, %f13, %f15, %f24;
+    neg.f32 %f16, %f16; fma.rn.f32 %f18, %f12, %f14, %f16; sub.rn.f32 %f18, %f18, %f24; // e1
     and.b32 %r58, %r56, 0x40000000;
     setp.ne.u32 %p1, %r58, 0;
     setp.lt.f32 %p2, %f18, 0.0; setp.le.f32 %p3, %f18, 0.0;
     selp.u32 %r59, 1, 0, %p2; selp.u32 %r60, 1, 0, %p3; selp.u32 %r59, %r59, %r60, %p1;
     setp.ne.u32 %p1, %r59, 0; @%p1 bra F_MASK_LOOP;
 
-    // Edge 2
+    // Edge 2 (exact Kahan 2-FMA)
     mov.u32 %r53, s_e2; add.u32 %r53, %r53, %r57;
     ld.shared.v4.f32 {%f10, %f11, %f12, %f13}, [%r53];
     sub.f32 %f14, %f6, %f11; sub.f32 %f15, %f5, %f10;
-    mul.f32 %f16, %f13, %f15; neg.f32 %f16, %f16;
-    fma.rn.f32 %f19, %f12, %f14, %f16; // e2
+    mul.rn.f32 %f16, %f13, %f15; neg.f32 %f24, %f16; fma.rn.f32 %f24, %f13, %f15, %f24;
+    neg.f32 %f16, %f16; fma.rn.f32 %f19, %f12, %f14, %f16; sub.rn.f32 %f19, %f19, %f24; // e2
     and.b32 %r58, %r56, 0x80000000;
     setp.ne.u32 %p1, %r58, 0;
     setp.lt.f32 %p2, %f19, 0.0; setp.le.f32 %p3, %f19, 0.0;
@@ -2080,7 +2081,8 @@ DL_A_NO_TID_SKIP:
     shl.b32 %r83, %r77, 4;
     mov.u32 %r79, s_e0; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
     sub.f32 %f39, %f7, %f36; sub.f32 %f40, %f6, %f35;
-    mul.f32 %f41, %f37, %f39; fma.rn.f32 %f41, %f38, %f40, %f41;
+    mul.rn.f32 %f41, %f38, %f40; neg.f32 %f42, %f41; fma.rn.f32 %f42, %f38, %f40, %f42;
+    fma.rn.f32 %f41, %f37, %f39, %f41; add.rn.f32 %f41, %f41, %f42;
     and.b32 %r84, %r82, 0x20000000; setp.ne.u32 %p1, %r84, 0;
     @%p1  setp.lt.f32 %p2, %f41, 0f00000000;
     @!%p1 setp.le.f32 %p2, %f41, 0f00000000;
@@ -2088,7 +2090,8 @@ DL_A_NO_TID_SKIP:
 
     mov.u32 %r79, s_e1; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
     sub.f32 %f39, %f7, %f36; sub.f32 %f40, %f6, %f35;
-    mul.f32 %f43, %f37, %f39; fma.rn.f32 %f43, %f38, %f40, %f43;
+    mul.rn.f32 %f43, %f38, %f40; neg.f32 %f42, %f43; fma.rn.f32 %f42, %f38, %f40, %f42;
+    fma.rn.f32 %f43, %f37, %f39, %f43; add.rn.f32 %f43, %f43, %f42;
     and.b32 %r84, %r82, 0x40000000; setp.ne.u32 %p1, %r84, 0;
     @%p1  setp.lt.f32 %p2, %f43, 0f00000000;
     @!%p1 setp.le.f32 %p2, %f43, 0f00000000;
@@ -2096,7 +2099,8 @@ DL_A_NO_TID_SKIP:
 
     mov.u32 %r79, s_e2; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
     sub.f32 %f39, %f7, %f36; sub.f32 %f40, %f6, %f35;
-    mul.f32 %f44, %f37, %f39; fma.rn.f32 %f44, %f38, %f40, %f44;
+    mul.rn.f32 %f44, %f38, %f40; neg.f32 %f42, %f44; fma.rn.f32 %f42, %f38, %f40, %f42;
+    fma.rn.f32 %f44, %f37, %f39, %f44; add.rn.f32 %f44, %f44, %f42;
     and.b32 %r84, %r82, 0x80000000; setp.ne.u32 %p1, %r84, 0;
     @%p1  setp.lt.f32 %p2, %f44, 0f00000000;
     @!%p1 setp.le.f32 %p2, %f44, 0f00000000;
@@ -2390,7 +2394,8 @@ DL_B_TRI:
 
     mov.u32 %r79, s_e0; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
     sub.f32 %f39, %f7, %f36; sub.f32 %f40, %f6, %f35;
-    mul.f32 %f41, %f37, %f39; fma.rn.f32 %f41, %f38, %f40, %f41;
+    mul.rn.f32 %f41, %f38, %f40; neg.f32 %f42, %f41; fma.rn.f32 %f42, %f38, %f40, %f42;
+    fma.rn.f32 %f41, %f37, %f39, %f41; add.rn.f32 %f41, %f41, %f42;
     and.b32 %r84, %r82, 0x20000000; setp.ne.u32 %p1, %r84, 0;
     @%p1  setp.lt.f32 %p2, %f41, 0f00000000;
     @!%p1 setp.le.f32 %p2, %f41, 0f00000000;
@@ -2398,7 +2403,8 @@ DL_B_TRI:
 
     mov.u32 %r79, s_e1; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
     sub.f32 %f39, %f7, %f36; sub.f32 %f40, %f6, %f35;
-    mul.f32 %f43, %f37, %f39; fma.rn.f32 %f43, %f38, %f40, %f43;
+    mul.rn.f32 %f43, %f38, %f40; neg.f32 %f42, %f43; fma.rn.f32 %f42, %f38, %f40, %f42;
+    fma.rn.f32 %f43, %f37, %f39, %f43; add.rn.f32 %f43, %f43, %f42;
     and.b32 %r84, %r82, 0x40000000; setp.ne.u32 %p1, %r84, 0;
     @%p1  setp.lt.f32 %p2, %f43, 0f00000000;
     @!%p1 setp.le.f32 %p2, %f43, 0f00000000;
@@ -2406,7 +2412,8 @@ DL_B_TRI:
 
     mov.u32 %r79, s_e2; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
     sub.f32 %f39, %f7, %f36; sub.f32 %f40, %f6, %f35;
-    mul.f32 %f44, %f37, %f39; fma.rn.f32 %f44, %f38, %f40, %f44;
+    mul.rn.f32 %f44, %f38, %f40; neg.f32 %f42, %f44; fma.rn.f32 %f42, %f38, %f40, %f42;
+    fma.rn.f32 %f44, %f37, %f39, %f44; add.rn.f32 %f44, %f44, %f42;
     and.b32 %r84, %r82, 0x80000000; setp.ne.u32 %p1, %r84, 0;
     @%p1  setp.lt.f32 %p2, %f44, 0f00000000;
     @!%p1 setp.le.f32 %p2, %f44, 0f00000000;
@@ -2586,6 +2593,7 @@ bool sm_hopper_try_small_stencil_only(SmCommandBuffer* scb,
     auto& H = dev->hopper;
     static const bool kNoSmallStn = (getenv("SMRAST_HOPPER_NO_SMALL_STN") != nullptr);
     if (kNoSmallStn || !H.ready || !H.fn_small_stn) return false;
+    if ((flags & 0x30000000u) != 0u) return false; // MSAA 2x/4x uses portable GLSL
     if (tri_count == 0u || tri_count > 12u) return false;
     if (clip_verts_bda == 0 || stencil_bda == 0) return false;
     if (((flags & (8u | 262144u)) != 0u) && depth_bda == 0) return false;
@@ -2632,6 +2640,7 @@ bool sm_hopper_try_fine_stencil(SmCommandBuffer* scb,
     auto& H = dev->hopper;
     static const bool kNoFineStn = (getenv("SMRAST_HOPPER_NO_FINE_STN") != nullptr);
     if (kNoFineStn || !H.ready || !H.fn_fine_stn || !H.use_dpx_fine) return false;
+    if ((flags & 0x30000000u) != 0u) return false; // MSAA 2x/4x uses portable GLSL
     bool direct_2d = (flags & 32768u) != 0u;
     bool pers_ws   = (flags2 & 4u) != 0u;
     if (!pers_ws && !direct_2d) return false; // non-persistent indirect uses Vulkan fallback

@@ -100,6 +100,7 @@ shared uint  s_big_cnt;
 shared uint  s_big_tid[64];
 shared uvec4 s_big_bb[64];
 shared vec2  s_big_z[64];
+shared vec2  s_big_db[64];
 shared uint  s_mega_chunk;
 shared uint  s_bin_lo;
 shared uint  s_bin_same;
@@ -209,18 +210,30 @@ void rasterize_overflow_tri_in_tile(uint tid, TriSetup ts, vec4 e0, vec4 e1, vec
     float inv_area = ts.area.x;
     float z0 = ts.v0.z, z1 = ts.v1.z, z2 = ts.v2.z;
     precise float dz1 = z1 - z0, dz2 = z2 - z0;
+    bool is_msaa4 = (pc.flags & 0x10000000u) != 0u;
+    bool is_msaa2 = is_msaa4 && ((pc.flags & 0x20000000u) != 0u);
     for (int py = y0; py <= y1; ++py) {
-        float fy = float(py) + 0.5;
-        precise float dy0 = fy - e0.y, ry0 = e0.z * dy0, ey0 = fma(e0.z, dy0, -ry0);
-        precise float dy1 = fy - e1.y, ry1 = e1.z * dy1, ey1 = fma(e1.z, dy1, -ry1);
-        precise float dy2 = fy - e2.y, ry2 = e2.z * dy2, ey2 = fma(e2.z, dy2, -ry2);
+        if (is_msaa2 && ((py & 1) != 0)) continue;
         for (int px = x0; px <= x1; ++px) {
             float fx = float(px) + 0.5;
-            precise float ev0 = fma(-e0.w, fx - e0.x, ry0) + ey0;
+            float fy = float(py) + 0.5;
+            if (is_msaa4) {
+                if (is_msaa2) {
+                    fx += ((px & 1) == 0) ? 1.0 : -1.0;
+                    fy += ((px & 1) == 0) ? 1.0 : 0.0;
+                } else {
+                    fx += ((py & 1) == 0) ? 0.25 : -0.25;
+                    fy += ((px & 1) == 0) ? -0.25 : 0.25;
+                }
+            }
+            precise float dx0 = fx - e0.x, dy0 = fy - e0.y, cd0 = e0.w * dx0;
+            precise float ev0 = fma(e0.z, dy0, -cd0) + fma(-e0.w, dx0, cd0);
             if (tl0 ? (ev0 < 0.0) : (ev0 <= 0.0)) continue;
-            precise float ev1 = fma(-e1.w, fx - e1.x, ry1) + ey1;
+            precise float dx1 = fx - e1.x, dy1 = fy - e1.y, cd1 = e1.w * dx1;
+            precise float ev1 = fma(e1.z, dy1, -cd1) + fma(-e1.w, dx1, cd1);
             if (tl1 ? (ev1 < 0.0) : (ev1 <= 0.0)) continue;
-            precise float ev2 = fma(-e2.w, fx - e2.x, ry2) + ey2;
+            precise float dx2 = fx - e2.x, dy2 = fy - e2.y, cd2 = e2.w * dx2;
+            precise float ev2 = fma(e2.z, dy2, -cd2) + fma(-e2.w, dx2, cd2);
             if (tl2 ? (ev2 < 0.0) : (ev2 <= 0.0)) continue;
             precise float l0 = ev0 * inv_area;
             precise float l1 = ev1 * inv_area;
@@ -252,7 +265,14 @@ void emit_interp_vert(uint dst_idx, uint ia, uint ib, float t) {
     uint base_a = ia * pc.vert_stride_vec4;
     uint base_b = ib * pc.vert_stride_vec4;
     for (uint k = 0u; k < pc.vert_stride_vec4; ++k) {
-        clip_verts[base_d + k] = mix(clip_verts[base_a + k], clip_verts[base_b + k], t);
+        vec4 ca = clip_verts[base_a + k], cb = clip_verts[base_b + k];
+        uvec4 ua = floatBitsToUint(ca), ub = floatBitsToUint(cb);
+        uvec4 um = floatBitsToUint(mix(ca, cb, t));
+        clip_verts[base_d + k] = uintBitsToFloat(uvec4(
+            (ua.x == ub.x) ? ua.x : um.x,
+            (ua.y == ub.y) ? ua.y : um.y,
+            (ua.z == ub.z) ? ua.z : um.z,
+            (ua.w == ub.w) ? ua.w : um.w));
     }
     if ((g_flags2 & 131072u) != 0u && pc.vert_stride_vec4 >= 16u) {
         clip_verts[base_d + 15u].z = clip_verts[base_a + 15u].z;
@@ -296,12 +316,14 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
     precise float invw1 = sm_rcp_rn(c1.w);
     precise float invw2 = sm_rcp_rn(c2.w);
 
-    precise float s0x = roundEven(fma(fma(c0.x * invw0, 0.5, 0.5), g_vp_w, g_vp_x) * 256.0) * 0.00390625;
-    precise float s0y = roundEven(fma(fma(c0.y * invw0, 0.5, 0.5), g_vp_h, g_vp_y) * 256.0) * 0.00390625;
-    precise float s1x = roundEven(fma(fma(c1.x * invw1, 0.5, 0.5), g_vp_w, g_vp_x) * 256.0) * 0.00390625;
-    precise float s1y = roundEven(fma(fma(c1.y * invw1, 0.5, 0.5), g_vp_h, g_vp_y) * 256.0) * 0.00390625;
-    precise float s2x = roundEven(fma(fma(c2.x * invw2, 0.5, 0.5), g_vp_w, g_vp_x) * 256.0) * 0.00390625;
-    precise float s2y = roundEven(fma(fma(c2.y * invw2, 0.5, 0.5), g_vp_h, g_vp_y) * 256.0) * 0.00390625;
+    float sub_snap  = ((g_flags & 0x10000000u) != 0u) ? 128.0 : 256.0;
+    float sub_isnap = ((g_flags & 0x10000000u) != 0u) ? 0.0078125 : 0.00390625;
+    precise float s0x = roundEven(fma(fma(c0.x * invw0, 0.5, 0.5), g_vp_w, g_vp_x) * sub_snap) * sub_isnap;
+    precise float s0y = roundEven(fma(fma(c0.y * invw0, 0.5, 0.5), g_vp_h, g_vp_y) * sub_snap) * sub_isnap;
+    precise float s1x = roundEven(fma(fma(c1.x * invw1, 0.5, 0.5), g_vp_w, g_vp_x) * sub_snap) * sub_isnap;
+    precise float s1y = roundEven(fma(fma(c1.y * invw1, 0.5, 0.5), g_vp_h, g_vp_y) * sub_snap) * sub_isnap;
+    precise float s2x = roundEven(fma(fma(c2.x * invw2, 0.5, 0.5), g_vp_w, g_vp_x) * sub_snap) * sub_isnap;
+    precise float s2y = roundEven(fma(fma(c2.y * invw2, 0.5, 0.5), g_vp_h, g_vp_y) * sub_snap) * sub_isnap;
     vec2 s0 = vec2(s0x, s0y), s1 = vec2(s1x, s1y), s2 = vec2(s2x, s2y);
 
     precise float a_dx1 = s1.x - s0.x, a_dy2 = s2.y - s0.y;
@@ -339,16 +361,16 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
     float bb_max_off = is_msaa2 ? 0.5 : (is_msaa4 ? 0.25 : 0.5);
     int minx = max(0, max(g_sc_x0, int(ceil(clamp(min(s0.x, min(s1.x, s2.x)), -16384.0, 32768.0) - bb_min_off))));
     int miny = max(0, max(g_sc_y0, int(ceil(clamp(min(s0.y, min(s1.y, s2.y)), -16384.0, 32768.0) - bb_min_off))));
-    int maxx = min(g_sc_x1 - 1, int(floor(clamp(max(s0.x, max(s1.x, s2.x)), -16384.0, 32768.0) - bb_max_off)));
-    int maxy = min(g_sc_y1 - 1, int(floor(clamp(max(s0.y, max(s1.y, s2.y)), -16384.0, 32768.0) - bb_max_off)));
+    int maxx = min(int(pc.width)  - 1, min(g_sc_x1 - 1, int(floor(clamp(max(s0.x, max(s1.x, s2.x)), -16384.0, 32768.0) - bb_max_off))));
+    int maxy = min(int(pc.height) - 1, min(g_sc_y1 - 1, int(floor(clamp(max(s0.y, max(s1.y, s2.y)), -16384.0, 32768.0) - bb_max_off))));
     if (minx > maxx || miny > maxy) return;
     if (is_msaa2) {
         // 2x MSAA maps sample 0 -> (0.75,0.75) and sample 1 -> (0.25,0.25) inside each 2x2 pixel block,
         // so snap bbox outward to full 2x2 pixel boundaries before tile binning & s_bbox/s_sub culling.
         minx = max(0, max(g_sc_x0, minx & ~1));
         miny = max(0, max(g_sc_y0, miny & ~1));
-        maxx = min(g_sc_x1 - 1, maxx | 1);
-        maxy = min(g_sc_y1 - 1, maxy | 1);
+        maxx = min(int(pc.width)  - 1, min(g_sc_x1 - 1, maxx | 1));
+        maxy = min(int(pc.height) - 1, min(g_sc_y1 - 1, maxy | 1));
         if (minx > maxx || miny > maxy) return;
     }
 
@@ -586,6 +608,7 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
             s_big_tid[bslot] = tid;
             s_big_bb[bslot]  = uvec4(tx0, ty0, tx1, ty1);
             s_big_z[bslot]   = vec2(tri_min_z, tri_max_z);
+            s_big_db[bslot]  = vec2(g_min_db, g_max_db);
             return;
         }
     }
@@ -894,6 +917,7 @@ void flush_big_tris(bool use_hiz, uint dop, bool direct_2d, bool dtest, bool pee
             uvec4 bb  = s_big_bb[b];
             if (bb.x > bb.z || bb.y > bb.w || bb.z >= pc.tiles_x || bb.w >= pc.tiles_y) continue;
             vec2 bz   = s_big_z[b];
+            vec2 bdb  = s_big_db[b];
             TriSetup bts = tris[btid];
             vec4 be0 = make_edge(bts.v1.xy, bts.v2.xy);
             vec4 be1 = make_edge(bts.v2.xy, bts.v0.xy);
@@ -912,7 +936,7 @@ void flush_big_tris(bool use_hiz, uint dop, bool direct_2d, bool dtest, bool pee
                     tile_bins[tile_id * pc.max_tris_per_tile + slot] = btid;
                     if (slot == 0u && !direct_2d) mark_tile_active(tile_id);
                 } else if (!peel_mode) {
-                    rasterize_overflow_tri_in_tile(btid, bts, be0, be1, be2, tx, ty, dtest, dop, db_en, pc.min_db, pc.max_db);
+                    rasterize_overflow_tri_in_tile(btid, bts, be0, be1, be2, tx, ty, dtest, dop, db_en, bdb.x, bdb.y);
                     if (!direct_2d) mark_tile_active(tile_id);
                 } else {
                     atomicAdd(tile_counts[pc.meta_idx + 7u], 1u);

@@ -469,11 +469,27 @@ void main() {
         disp_cmds[9u]  = 1u;
         disp_cmds[10u] = 1u;
         disp_cmds[11u] = 0u;
+        disp_cmds[12u] = 0u;
+        disp_cmds[13u] = 0u;
+        disp_cmds[14u] = 0u;
+        disp_cmds[15u] = 0u;
 
         disp_cmds[16u] = total_tris;
         disp_cmds[17u] = (total_tris > 0u) ? 1u : 0u;
         disp_cmds[18u] = (total_tris > 0u) ? 1u : 0u;
         disp_cmds[19u] = 0u;
+
+        // BUG #4 FIX: Single-draw indirect skips S.direct_reset_ds; ALWAYS reset all work-stealing,
+        // persistent tile-dispatch, overflow-FS, and peel indirect headers here so prior draws'
+        // stale cursors never steal/drop tiles in REF or AUTO single-draw indirect mode!
+        for (uint k = 0u; k < 36u; ++k) {
+            uint pv = ((k & 3u) == 1u || (k & 3u) == 2u) ? 1u : 0u;
+            disp_cmds[4184u + k] = pv;
+            if (k < 32u) disp_cmds[4832u + k] = pv;
+        }
+        for (uint k = 0u; k < 32u; ++k) {
+            disp_cmds[4224u + k] = (k == 29u || k == 30u) ? 1u : 0u;
+        }
     } else {
         uint d = 16u + pc.batch_slot * 16u;
         disp_cmds[d + 0u]  = (total_verts + 127u) / 128u;

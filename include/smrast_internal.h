@@ -471,7 +471,7 @@ static constexpr uint32_t SM_BINDLESS_MAX_SAMP   = 4096;
 static constexpr uint32_t SM_BINDLESS_MAX_IMG3D  = 2048;
 static constexpr uint32_t SM_BINDLESS_MAX_CUBE   = 2048;
 static constexpr uint32_t SM_BINDLESS_MAX_CUBEARR = 1024;
-static constexpr uint32_t SM_BINDLESS_MAX_TBUF   = 16384;
+static constexpr uint32_t SM_BINDLESS_MAX_TBUF   = 131072; // dynamically clamped to device maxPerStageDescriptorUpdateAfterBindSampledImages!
 static constexpr uint32_t SM_BINDLESS_MAX_RES    = 16;   // up to 16 texture/sampler slots per FS
 static constexpr uint32_t SM_BINDLESS_MAX_UBOS   = 8;    // up to 8 BDA UBO pointers per FS (fits exact 128B!)
 static constexpr uint32_t SM_MEGA_MAX_DRAWS      = 2048; // 12-bit draw_id (0..4095)
@@ -742,6 +742,10 @@ struct SmPipeline {
     VkPipeline fs_quad_pipe = VK_NULL_HANDLE;      // SM_FS_MODE = 2 (Lazy Dedicated Fused-Quad FS)
     VkPipeline fs_quad_inline_pipe = VK_NULL_HANDLE; // SM_FS_MODE = 3 (Lazy Zero-Bin Inline-Edge Fused-Quad FS)
     VkPipeline fs_fused_blend_pipe = VK_NULL_HANDLE; // SM_FS_MODE = 4 (Lazy Tile-SRAM Fused Raster + Inline FS for Unlimited Blend Layers)
+    VkPipeline fs_nobind_pipe = VK_NULL_HANDLE;      // Fail-closed lazy direct-descriptor FS fallback (when bindless heap full / view-type mismatch)
+    VkPipeline vs_nobind_pipe = VK_NULL_HANDLE;      // Fail-closed lazy direct-descriptor VS fallback
+    bool       nobind_fallback_tried = false;
+    std::vector<SmDynUboDesc> pipe_dyn_ubos_copy;    // retained for lazy direct-descriptor fallback when bindless_ok
     VkPipeline vsfs_quad_pipe = VK_NULL_HANDLE;    // v1.8 Lazy 1-Dispatch Fused VS+FS Quad Pipeline ((VkPipeline)1 = unfusible)
     uint8_t    vsfs_vb_count = 0;                  // 0..2 distinct vertex bindings used by vsfs_quad_pipe
     uint8_t    vsfs_vb_binds[2] = {0, 0};          // Vulkan VB binding indices (0..7)
@@ -787,6 +791,7 @@ struct SmPipeline {
     uint32_t tes_out_stride_vec4 = 2;
     bool has_gs = false;
     bool gs_writes_prim_id = false;
+    bool gs_writes_layer = false;
     uint32_t gs_in_verts = 3;       // 1=points, 2=lines, 3=tris, 4=lines_adj, 6=tris_adj
     uint32_t gs_out_topo = 0;       // 0=TRI_LIST, 3=LINE_LIST, 5=POINT_LIST
     uint32_t gs_invocations = 1;
@@ -1088,7 +1093,7 @@ static inline uint32_t sm_slot_max_tris_per_tile(const SmRasterSlot& S, uint32_t
     uint64_t nt = (uint64_t)tx * (uint64_t)ty;
     if (nt == 0ULL || S.cap_tile_bins == 0ULL) return SM_MAX_TRIS_PER_TILE;
     uint64_t per_t = S.cap_tile_bins / nt;
-    if (per_t < (uint64_t)SM_MAX_TRIS_PER_TILE) return SM_MAX_TRIS_PER_TILE;
+    if (per_t < 1ULL) return 1u;
     if (per_t > 16384ULL) per_t = 16384ULL;
     return (uint32_t)per_t;
 }
@@ -1145,6 +1150,7 @@ struct SmRasterEngine {
     VkDescriptorSet       bindless_ds = VK_NULL_HANDLE;
     bool                  has_bindless = false;
     bool                  has_bindless_tbuf = false;
+    uint32_t              bl_max_tbuf = SM_BINDLESS_MAX_TBUF;
     VkImage               dummy_tex_img = VK_NULL_HANDLE;
     VkDeviceMemory        dummy_tex_mem = VK_NULL_HANDLE;
     VkImageView           dummy_tex_view = VK_NULL_HANDLE;
@@ -1434,6 +1440,7 @@ struct SmDevice {
     std::vector<SmImage*> aliased_images; // protected by dev->mtx; exact memory-range overlap tracking for DX12 Placed Resources
     bool has_bda = false;
     bool has_tbuf_bindless = false;
+    uint32_t max_uab_sampled_images = 1048576u;
     bool has_storage_write_no_fmt = false;
     bool linear_storage_image_coherent = false;
     std::atomic<int32_t> recording_cbs{0};
@@ -1710,6 +1717,18 @@ struct SmCommandBuffer {
     uint32_t cur_subpass = 0;
     uint32_t cur_view_mask = 0;
     uint32_t cur_view_index = 0;
+    uint32_t cur_layer_count = 1;
+    uint32_t cur_target_layer = 0;
+    bool     layer_filter_active = false;
+    bool     did_layered_sync = false;
+    uint32_t layered_clear_mask = 0;
+    uint32_t layered_clear_words[SM_MAX_MRT][4] = {{0}};
+    float    layered_clear_depth = 1.0f;
+    uint32_t layered_clear_stencil = 0;
+    uint64_t layered_touched_mask = 0ULL;
+    VkAttachmentLoadOp layered_col_load_op[SM_MAX_MRT] = {};
+    VkAttachmentLoadOp layered_dep_load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    VkAttachmentLoadOp layered_stn_load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     SmImage* dyn_col_imgs[SM_MAX_MRT] = {nullptr};
     SmImageView* dyn_col_views[SM_MAX_MRT] = {nullptr};
     SmImage* dyn_res_imgs[SM_MAX_MRT] = {nullptr};
@@ -2006,6 +2025,7 @@ struct SmVsLowerMeta {
     bool writes_clip_dist = false;
     bool writes_cull_dist = false;
     bool writes_prim_id = false;
+    bool writes_layer = false;
     uint32_t clip_count = 0;
     uint32_t cull_count = 0;
     uint32_t stride_vec4 = 2;
@@ -2045,6 +2065,7 @@ struct SmGsLowerMeta {
     bool writes_clip_dist = false;
     bool writes_cull_dist = false;
     bool writes_prim_id = false;
+    bool writes_layer = false;
     uint32_t clip_count = 0;
     uint32_t cull_count = 0;
 };
@@ -2078,6 +2099,7 @@ struct SmTessEvalLowerMeta {
     bool writes_clip_dist = false;
     bool writes_cull_dist = false;
     bool writes_prim_id = false;
+    bool writes_layer = false;
     uint32_t clip_count = 0;
     uint32_t cull_count = 0;
 };

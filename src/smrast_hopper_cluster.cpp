@@ -224,7 +224,7 @@ static const char* kPtxClusterDsmemSuperTileRaster = R"PTX(
 
     .reg .u64 %rd<16>;
     .reg .u32 %r<72>;
-    .reg .f32 %f<56>;
+    .reg .f32 %f<58>;
     .reg .pred %p<24>;
 
     ld.param.u64 %rd1, [tris_ptr];
@@ -510,9 +510,9 @@ CL_TRI_LOOP:
     shl.b32 %r71, %r68, 2; add.u32 %r70, %r67, %r71;
     ld.shared::cluster.u32 %r56, [%r70]; // tid_tl
 
-    // Evaluate e0 = dx0 * (fy - ay0) - dy0 * (fx - ax0)
+    // Evaluate e0 = dx0 * (fy - ay0) - dy0 * (fx - ax0) (exact Kahan 2-FMA)
     sub.f32 %f35, %f7, %f12; sub.f32 %f36, %f8, %f13;
-    mul.f32 %f37, %f15, %f35; neg.f32 %f37, %f37; fma.rn.f32 %f38, %f14, %f36, %f37; // e0
+    mul.rn.f32 %f37, %f15, %f35; neg.f32 %f56, %f37; fma.rn.f32 %f56, %f15, %f35, %f56; neg.f32 %f37, %f37; fma.rn.f32 %f38, %f14, %f36, %f37; sub.rn.f32 %f38, %f38, %f56; // e0
     and.b32 %r54, %r56, 0x20000000;
     setp.ne.u32 %p8, %r54, 0;
     setp.lt.f32 %p9, %f38, 0f00000000;
@@ -520,9 +520,9 @@ CL_TRI_LOOP:
     @!%p8 mov.pred %p9, %p10;
     @%p9 bra CL_TRI_NEXT;
 
-    // Evaluate e1 = dx1 * (fy - ay1) - dy1 * (fx - ax1)
+    // Evaluate e1 = dx1 * (fy - ay1) - dy1 * (fx - ax1) (exact Kahan 2-FMA)
     sub.f32 %f35, %f7, %f16; sub.f32 %f36, %f8, %f17;
-    mul.f32 %f37, %f19, %f35; neg.f32 %f37, %f37; fma.rn.f32 %f39, %f18, %f36, %f37; // e1
+    mul.rn.f32 %f37, %f19, %f35; neg.f32 %f56, %f37; fma.rn.f32 %f56, %f19, %f35, %f56; neg.f32 %f37, %f37; fma.rn.f32 %f39, %f18, %f36, %f37; sub.rn.f32 %f39, %f39, %f56; // e1
     and.b32 %r54, %r56, 0x40000000;
     setp.ne.u32 %p8, %r54, 0;
     setp.lt.f32 %p9, %f39, 0f00000000;
@@ -530,9 +530,9 @@ CL_TRI_LOOP:
     @!%p8 mov.pred %p9, %p10;
     @%p9 bra CL_TRI_NEXT;
 
-    // Evaluate e2 = dx2 * (fy - ay2) - dy2 * (fx - ax2)
+    // Evaluate e2 = dx2 * (fy - ay2) - dy2 * (fx - ax2) (exact Kahan 2-FMA)
     sub.f32 %f35, %f7, %f20; sub.f32 %f36, %f8, %f21;
-    mul.f32 %f37, %f23, %f35; neg.f32 %f37, %f37; fma.rn.f32 %f40, %f22, %f36, %f37; // e2
+    mul.rn.f32 %f37, %f23, %f35; neg.f32 %f56, %f37; fma.rn.f32 %f56, %f23, %f35, %f56; neg.f32 %f37, %f37; fma.rn.f32 %f40, %f22, %f36, %f37; sub.rn.f32 %f40, %f40, %f56; // e2
     and.b32 %r54, %r56, 0x80000000;
     setp.ne.u32 %p8, %r54, 0;
     setp.lt.f32 %p9, %f40, 0f00000000;
@@ -544,7 +544,7 @@ CL_TRI_LOOP:
     add.u32 %r70, %r66, %r69; ld.shared::cluster.v4.f32 {%f41, %f42, %f43, %f44}, [%r70]; // z0,z1,z2,inv_area
     mul.f32 %f45, %f38, %f44; // l0
     mul.f32 %f46, %f39, %f44; // l1
-    add.f32 %f47, %f45, %f46; sub.f32 %f47, 0f3F800000, %f47; // l2
+    sub.f32 %f47, 0f3F800000, %f45; sub.f32 %f47, %f47, %f46; // l2
     sub.f32 %f42, %f42, %f41;
     sub.f32 %f43, %f43, %f41;
     fma.rn.f32 %f48, %f46, %f42, %f41;
@@ -872,6 +872,7 @@ bool sm_hopper_cluster_exec_supertile_bin_fine(SmDevice* dev,
                                                const VkPipelineStageFlags* in_wait_stages) {
     auto& H = dev->hopper;
     if (!H.cluster_ext_ready || !H.cu_cluster_dsmem_fine_fn || !H.cu_stream) return false;
+    if ((fine_flags & 0x30000000u) != 0u) return false; // MSAA 2x/4x uses portable GLSL
     if (total_tris == 0 || cu_tris_ptr == 0 || cu_vis_ptr == 0 || cu_depth_ptr == 0) return false;
     if ((fine_flags2 & 4096u) != 0u && cu_hiz_ptr == 0) return false;
 
