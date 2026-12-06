@@ -699,7 +699,7 @@ void sm_tap_on_end_rp(SmCommandBuffer* scb) {
     bool dump_preui = (cap_mode && full_res && log.draw_count > 0 &&
         ((g_tap.preui_rp >= 0 && (int32_t)rp_idx == g_tap.preui_rp) ||
          (g_tap.preui_rp < 0 && g_tap.preui_first_fs == 0 && cc == 2 && log.color_fmts[0] == VK_FORMAT_R8G8B8A8_UNORM && log.color_fmts[1] == VK_FORMAT_R8G8B8A8_UNORM)));
-    bool dump_gbuf = (cap_mode && full_res && log.draw_count > 0 &&
+    bool dump_gbuf = (cap_mode && !g_tap.pass2_active && full_res && log.draw_count > 0 &&
         ((g_tap.gbuf_rp >= 0 && (int32_t)rp_idx == g_tap.gbuf_rp) ||
          (g_tap.gbuf_rp < 0 && cc == 5 && dim != nullptr)));
     bool dump_swap = (cap_mode && !g_tap.pass2_active && full_res && log.draw_count > 0 && cc >= 1 && log.color_swapchain[0]);
@@ -863,9 +863,10 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
         // 3. Same-Frame Dual-Execute: 1-frame warmup so ALL CBs of Frame N+1 are mirrored, then Pass 2 (vis) + Pass 3 (hidden)!
         if (mode == 3 && g_tap.dual_warmup > 0) {
             g_tap.dual_warmup--;
+            for (SmCommandBuffer* cb : g_tap.dual_submit_order) g_tap.dual_cbs.erase(cb);
             g_tap.dual_submit_order.clear();
-            fprintf(stderr, "[SmTap] Frame %llu DUAL warmup done; next frame will run full Pass 2 (vis) + Pass 3 (hidden)\n",
-                    (unsigned long long)fid);
+            fprintf(stderr, "[SmTap] Frame %llu DUAL warmup done (remaining unsubmitted CBs=%zu); next frame will run Pass 2 (vis) + Pass 3 (hidden)\n",
+                    (unsigned long long)fid, g_tap.dual_cbs.size());
         } else if (mode == 3 && g_tap.dual_replay_fn && !g_tap.dual_submit_order.empty()) {
             std::vector<const std::vector<SmSecCmd>*> ordered;
             ordered.reserve(g_tap.dual_submit_order.size());
