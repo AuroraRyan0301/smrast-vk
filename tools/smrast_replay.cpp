@@ -1299,21 +1299,23 @@ int main(int argc, char** argv) {
         std::string init_path = dir + "/init.smcl.zst";
         struct stat st{};
         if (stat(init_path.c_str(), &st) != 0) init_path = dir + "/init.smcl";
-        std::vector<uint8_t> init_pkt;
-        if (!zstd.read_file(init_path, init_pkt) || init_pkt.size() < 16) {
-            fprintf(stderr, "[smrast_replay] ERROR: missing or unreadable %s\n", init_path.c_str());
-            return 2;
-        }
-        Cursor ic{init_pkt.data(), init_pkt.size(), 0, true};
-        uint64_t im = ic.u64(); uint32_t iv = ic.u32(); (void)ic.u32();
-        if (im != 0x003230494C434D53ull || iv != 2u) {
-            fprintf(stderr, "[smrast_replay] ERROR: bad init.smcl header\n");
-            return 2;
-        }
         size_t rendered = 0;
-        if (!eng.exec_stream(ic, pool_dir, zstd, "", 0, rendered)) {
-            fprintf(stderr, "[smrast_replay] ERROR: failed replaying init.smcl\n");
-            return 2;
+        if (stat(init_path.c_str(), &st) == 0) {
+            std::vector<uint8_t> init_pkt;
+            if (!zstd.read_file(init_path, init_pkt) || init_pkt.size() < 16) {
+                fprintf(stderr, "[smrast_replay] ERROR: unreadable %s\n", init_path.c_str());
+                return 2;
+            }
+            Cursor ic{init_pkt.data(), init_pkt.size(), 0, true};
+            uint64_t im = ic.u64(); uint32_t iv = ic.u32(); (void)ic.u32();
+            if (im != 0x003230494C434D53ull || iv != 2u) {
+                fprintf(stderr, "[smrast_replay] ERROR: bad init.smcl header\n");
+                return 2;
+            }
+            if (!eng.exec_stream(ic, pool_dir, zstd, "", 0, rendered)) {
+                fprintf(stderr, "[smrast_replay] ERROR: failed replaying init.smcl\n");
+                return 2;
+            }
         }
         printf("[smrast_replay --render] Reconstructed init objects: mems=%zu bufs=%zu imgs=%zu views=%zu mods=%zu pipes=%zu dss=%zu\n",
                eng.mems.size(), eng.bufs.size(), eng.imgs.size(), eng.views.size(), eng.mods.size(), eng.pipes.size(), eng.dss.size());
