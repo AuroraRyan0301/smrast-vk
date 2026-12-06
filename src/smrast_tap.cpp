@@ -569,7 +569,8 @@ void sm_tap_on_begin_rp(SmCommandBuffer* scb) {
         }
     }
     scb->tap_rp_idx = log.rp_idx;
-    bool is_gbuf_rp = (log.width >= 1280u && log.height >= 720u && log.color_count == 5u && log.depth_fmt != VK_FORMAT_UNDEFINED);
+    bool p2_auto = (t_pass2_active && !g_tap.pass2_apply_skip && g_tap.dual_auto_roi_en);
+    bool is_gbuf_rp = (log.width >= 1280u && log.height >= 720u && (log.color_count == 5u || (p2_auto && log.color_count == 0u)) && log.depth_fmt != VK_FORMAT_UNDEFINED);
     scb->tap_in_gbuf_rp = is_gbuf_rp;
     if (is_gbuf_rp && !g_tap.id_buf_cleared_this_frame && ensure_id_pipeline_locked(scb->dev)) {
         VkDeviceSize clear_bytes = (VkDeviceSize)log.width * (VkDeviceSize)log.height * 4ull;
@@ -760,7 +761,7 @@ void sm_tap_on_end_rp(SmCommandBuffer* scb) {
         ((g_tap.preui_rp >= 0 && (int32_t)rp_idx == g_tap.preui_rp) ||
          (g_tap.preui_rp < 0 && g_tap.preui_first_fs == 0 && cc == 2 && log.color_fmts[0] == VK_FORMAT_R8G8B8A8_UNORM && log.color_fmts[1] == VK_FORMAT_R8G8B8A8_UNORM)));
     bool p2_gbuf_id = (t_pass2_active && !g_tap.pass2_apply_skip && g_tap.dual_auto_roi_en &&
-        full_res && log.draw_count > 0 && cc == 5 && dim != nullptr);
+        full_res && log.draw_count > 0 && (cc == 5 || cc == 0) && dim != nullptr);
     bool dump_gbuf = (cap_mode && !t_pass2_active && full_res && log.draw_count > 0 &&
         ((g_tap.gbuf_rp >= 0 && (int32_t)rp_idx == g_tap.gbuf_rp) ||
          (g_tap.gbuf_rp < 0 && cc == 5 && dim != nullptr)));
@@ -1064,17 +1065,21 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
                     g_tap.mtx.lock();
                     run_pass(false, "p2vis");
                     if (g_tap.dual_auto_roi_en && g_tap.staging_ptr) {
-                        // Auto-select foreground draw_ids from p2vis's exact draw_id + Reverse-Z depth map!
-                        const TapCopySlot* id_slot = nullptr;
-                        const TapCopySlot* dep_slot = nullptr;
-                        for (const auto& s : g_tap.copies) {
-                            if (strstr(s.tag, "gbuf_drawid")) id_slot = &s;
-                            if (strstr(s.tag, "gbuf_depth"))  dep_slot = &s;
-                        }
-                        if (id_slot && dep_slot && id_slot->width == dep_slot->width && id_slot->height == dep_slot->height) {
-                            const uint32_t W = id_slot->width, H = id_slot->height;
-                            const uint32_t* ids = reinterpret_cast<const uint32_t*>(g_tap.staging_ptr + id_slot->offset);
-                            const float* dep = reinterpret_cast<const float*>(g_tap.staging_ptr + dep_slot->offset);
+                        // Scan ALL (gbuf_drawid, gbuf_depth) RP pairs (including Z-Prepass rp17 + G-Buffer rp18..62!)
+                        g_tap.dual_skip_draws.clear();
+                        size_t total_sel_px = 0;
+                        size_t rps_scanned = 0;
+                        for (const auto& id_s : g_tap.copies) {
+                            if (!strstr(id_s.tag, "gbuf_drawid")) continue;
+                            const TapCopySlot* dep_s = nullptr;
+                            for (const auto& ds : g_tap.copies) {
+                                if (ds.rp_idx == id_s.rp_idx && strstr(ds.tag, "gbuf_depth")) { dep_s = &ds; break; }
+                            }
+                            if (!dep_s || id_s.width != dep_s->width || id_s.height != dep_s->height) continue;
+                            rps_scanned++;
+                            const uint32_t W = id_s.width, H = id_s.height;
+                            const uint32_t* ids = reinterpret_cast<const uint32_t*>(g_tap.staging_ptr + id_s.offset);
+                            const float* dep = reinterpret_cast<const float*>(g_tap.staging_ptr + dep_s->offset);
                             std::unordered_map<uint32_t, uint32_t> tot_px, roi_px;
                             for (uint32_t y = 0; y < H; ++y) {
                                 bool in_y = (y >= g_tap.dual_roi_y0 && y <= g_tap.dual_roi_y1);
@@ -1088,19 +1093,16 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
                                     }
                                 }
                             }
-                            g_tap.dual_skip_draws.clear();
-                            size_t sel_px = 0;
                             for (const auto& kv : roi_px) {
                                 uint32_t did = kv.first, rpx = kv.second, tpx = tot_px[did];
                                 if (rpx >= 16u && (uint64_t)rpx * 100ull >= (uint64_t)tpx * 60ull) {
-                                    g_tap.dual_skip_draws.insert(did);
-                                    sel_px += tpx;
+                                    if (g_tap.dual_skip_draws.insert(did).second) total_sel_px += tpx;
                                 }
                             }
-                            fprintf(stderr, "[SmTap] Frame %llu Auto-ROI[%u,%u,%u,%u z>=%.4f] selected %zu foreground draw_ids (%zu px) for p3hid!\n",
-                                    (unsigned long long)fid, g_tap.dual_roi_x0, g_tap.dual_roi_y0, g_tap.dual_roi_x1, g_tap.dual_roi_y1,
-                                    g_tap.dual_roi_min_z, g_tap.dual_skip_draws.size(), sel_px);
                         }
+                        fprintf(stderr, "[SmTap] Frame %llu Auto-ROI[%u,%u,%u,%u z>=%.4f] scanned %zu RPs -> selected %zu foreground draw_ids (%zu px) for p3hid!\n",
+                                (unsigned long long)fid, g_tap.dual_roi_x0, g_tap.dual_roi_y0, g_tap.dual_roi_x1, g_tap.dual_roi_y1,
+                                g_tap.dual_roi_min_z, rps_scanned, g_tap.dual_skip_draws.size(), total_sel_px);
                     }
                     run_pass(true,  "p3hid");
                     g_tap.mtx.unlock();
