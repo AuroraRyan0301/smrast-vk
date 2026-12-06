@@ -6020,7 +6020,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                 ss << "        }\n";
             }
         }
-        if (!is_quad_mode && uses_frag_depth && hints.depth_test_en) {
+        if (uses_frag_depth && hints.depth_test_en) {
             ss << "        if (sm_keep && (sm_fs.extra_cfg & 32u) != 0u && (sm_fs.stencil_enable & 3u) != 3u) {\n";
             ss << "            uint ldop = (sm_fs.extra_cfg >> 6u) & 7u;\n";
             if (in_m4) {
@@ -6049,6 +6049,10 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                     ss << "            }\n";
                 }
             }
+        } else if (hints.depth_write_en) {
+            ss << "            if (sm_fs.depth_write != 0u) {\n";
+            ss << "                sm_depth_px[pidx] = floatBitsToUint(" << (uses_frag_depth ? "clamp(sm_gl_FragDepth, 0.0, 1.0)" : "pz") << ");\n";
+            ss << "            }\n";
         }
         for (const auto& io : outputs) {
             if (io.array_size == 0 && io.index == 0 && io.location < SM_MAX_MRT) emit_rt_store((int)io.location, io, !is_quad_mode && !bacc_rts.empty());
@@ -6091,7 +6095,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     ss << "                qfy += ((p.x & 1u) == 0u) ? -0.25 : 0.25;\n";
     ss << "            }\n";
     ss << "            uint best_ord = 0u;\n";
-    if (hints.depth_test_en) {
+    if (hints.depth_test_en && !uses_frag_depth) {
         ss << "            bool multi_dt = ((sm_fs.extra_cfg & 32u) != 0u) && (ntri > 1u);\n";
         ss << "            uint fq_dop = (sm_fs.extra_cfg >> 6u) & 7u;\n";
         ss << "            float fq_rz = multi_dt ? uintBitsToFloat(sm_depth_px[pidx]) : 0.0;\n";
@@ -6106,7 +6110,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     ss << "                if (((tlm & 2u) != 0u) ? (e1 < 0.0) : (e1 <= 0.0)) continue;\n";
     ss << "                precise float e2 = sm_kahan_edge(pe.v2, qfx, qfy);\n";
     ss << "                if (((tlm & 4u) != 0u) ? (e2 < 0.0) : (e2 <= 0.0)) continue;\n";
-    if (hints.depth_test_en) {
+    if (hints.depth_test_en && !uses_frag_depth) {
         ss << "                if (multi_dt) {\n";
         ss << "                    SmTriSetup qt = sm_tris[k];\n";
         ss << "                    float ql0 = e0 * pe.area.x, ql1 = e1 * pe.area.x, ql2 = 1.0 - ql0 - ql1;\n";
@@ -6329,7 +6333,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     ss << "                qfy += ((p.x & 1u) == 0u) ? -0.25 : 0.25;\n";
     ss << "            }\n";
     ss << "            uint best_ord = 0u;\n";
-    if (hints.depth_test_en) {
+    if (hints.depth_test_en && !uses_frag_depth) {
         ss << "            bool multi_dt = ((sm_fs.extra_cfg & 32u) != 0u) && (ntri > 1u);\n";
         ss << "            uint fq_dop = (sm_fs.extra_cfg >> 6u) & 7u;\n";
         ss << "            float fq_rz = multi_dt ? uintBitsToFloat(sm_depth_px[pidx]) : 0.0;\n";
@@ -6350,7 +6354,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     ss << "                    if (!(hw > 1e-7)) continue;\n";
     ss << "                    float hnz = (hb0 * sm_qhom_c0[k].z + hb1 * sm_qhom_c1[k].z + hb2 * sm_qhom_c2[k].z) / hw;\n";
     ss << "                    if ((pe.idx.w & 2u) != 0u && (hnz < 0.0 || hnz > 1.0)) continue;\n";
-    if (hints.depth_test_en) {
+    if (hints.depth_test_en && !uses_frag_depth) {
         ss << "                    if (multi_dt) {\n";
         ss << "                        float qz = clamp(sm_fs.quad_z.x + hnz * (sm_fs.quad_z.y - sm_fs.quad_z.x), 0.0, 1.0);\n";
         ss << "                        if (!sm_depth_cmp(qz, fq_rz, fq_dop)) continue;\n";
@@ -6366,10 +6370,10 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     ss << "                    if (((tlm & 4u) != 0u) ? (e2 < 0.0) : (e2 <= 0.0)) continue;\n";
     ss << "                    if ((pe.idx.w & 2u) != 0u) {\n";
     ss << "                        precise float ql0 = e0 * pe.area.x, ql1 = e1 * pe.area.x, ql2 = (1.0 - ql0) - ql1;\n";
-    ss << "                        float qnz = sm_qhom_c0[k].x * ql0 + sm_qhom_c0[k].y * ql1 + sm_qhom_c0[k].z * ql2;\n";
+    ss << "                        float qnz = sm_qhom_c0[k].x * ql0 + sm_qhom_c1[k].y * ql1 + sm_qhom_c2[k].z * ql2;\n";
     ss << "                        if (qnz < 0.0 || qnz > 1.0) continue;\n";
     ss << "                    }\n";
-    if (hints.depth_test_en) {
+    if (hints.depth_test_en && !uses_frag_depth) {
         ss << "                    if (multi_dt) {\n";
         ss << "                        SmTriSetup qt = sm_qt[k];\n";
         ss << "                        precise float ql0 = e0 * pe.area.x, ql1 = e1 * pe.area.x, ql2 = (1.0 - ql0) - ql1;\n";

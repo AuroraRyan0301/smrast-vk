@@ -15557,12 +15557,14 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
                              eff_sf.passOp == eff_sb.passOp)));
     const uint32_t max_batch_tris = 262144u;
     bool direct_2d      = (!is_indirect && !use_gs && total_tris >= max_batch_tris);
+    static const bool kNoFqDepthWrite = (getenv("SMRAST_NO_FQ_DEPTH_WRITE") != nullptr);
     bool fq_no_depth    = (!eff_dtest || dep_img == nullptr) && (!eff_dwrite || dep_img == nullptr);
     bool fq_ro_dtest    = (eff_dtest && dep_img != nullptr && !eff_dwrite && !pipe->fs_writes_depth && fq_ro_stest_ok);
+    bool fq_1tri_depth  = (!kNoFqDepthWrite && total_tris == 1u && dep_img != nullptr && !eff_db_en && fq_ro_stest_ok);
     bool fused_quad_elig = (!is_indirect && !use_emit && !poly_non_fill && !occ_active && !do_xfb &&
                             topo_code <= 2u && total_tris <= 2u &&
                             !eff_no_fs && pipe->fs_comp_pipe != nullptr && !pipe->is_null_fs_stencil &&
-                            (fq_no_depth || fq_ro_dtest));
+                            (fq_no_depth || fq_ro_dtest || fq_1tri_depth));
     bool blend_peel_elig = (any_blend && !fused_quad_elig && !direct_2d &&
                             !poly_non_fill && !use_late_z && !occ_active && !eff_no_fs && pipe->fs_comp_pipe != nullptr &&
                             !pipe->is_null_fs_stencil && (is_indirect || use_emit || total_tris > 2u));
@@ -16229,7 +16231,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
         fu.vert_stride_vec4 = pipe->vert_stride_vec4;
         fu.depth_write = (eff_dwrite && dep_img != nullptr) ? 1u : 0u;
         fu.rt_active_mask = 0;
-        bool fq_stn_dtest_inline = (fused_quad && fq_ro_dtest && eff_stest && dep_img && dep_img->stencil_buf &&
+        bool fq_stn_dtest_inline = (fused_quad && (fq_ro_dtest || (fq_1tri_depth && eff_dtest)) && eff_stest && dep_img && dep_img->stencil_buf &&
                                     (stn_can_write(eff_sf) || stn_can_write(eff_sb)));
         fu.stencil_enable = (eff_stest ? 1u : 0u) | ((dep_img && dep_img->stencil_buf) ? 2u : 0u) |
                             ((needs_stencil_dfail || fq_stn_dtest_inline) ? (4u | (((uint32_t)eff_dop & 7u) << 4u)) : 0u);
@@ -16264,7 +16266,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
         fu.peel_out_base = p_out;
         fu.peel_out_hdr  = p_hdr;
         uint32_t pre_fs_cc = pipe->vs_writes_clip_dist ? pipe->vs_clip_count : 0u;
-        bool fq_need_dtest = (fused_quad && fq_ro_dtest && eff_dop != VK_COMPARE_OP_ALWAYS);
+        bool fq_need_dtest = (fused_quad && (fq_ro_dtest || (fq_1tri_depth && eff_dtest)) && eff_dop != VK_COMPARE_OP_ALWAYS);
         fu.extra_cfg     = (pipe->logic_op_enable ? (1u | (((uint32_t)pipe->logic_op & 15u) << 1u)) : 0u) |
                            ((use_late_z || fq_need_dtest) ? (32u | (((uint32_t)eff_dop & 7u) << 6u)) : 0u) |
                            ((eff_db_en && (fused_quad || use_late_z)) ? 512u : 0u) |
@@ -17481,6 +17483,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
         dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->layout->sm_fs_layout,
                                       pipe->layout->sm_set_index, 1, &cur_fs_ds, 1, &fs_dyn_off);
         dev->fn.CmdDispatch(scb->real_cb, q_tnx, q_tny, 1);
+        if (eff_dwrite && dep_img) dep_img->hiz_valid = false;
         sm_cb_mark_comp(scb);
         scb->comp_state_dirty = true;
         sm_advance_rast_slot(scb);
@@ -18274,7 +18277,8 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
                                                                               single_compact_stn ? ((VkDeviceSize)SM_DC_PEEL_HDR_BASE * 4u)
                                                                                                  : (small_pers_fs ? ((VkDeviceSize)SM_DC_PERS_TILE_IND * 4u) : 32u));
             }
-            bool do_hiz_upd = eff_dwrite && can_use_hiz && !(pipe->fs_has_discard_or_depth && depth_ordered_op);
+            if (fused_quad && eff_dwrite && dep_img) dep_img->hiz_valid = false;
+            bool do_hiz_upd = !fused_quad && eff_dwrite && can_use_hiz && !(pipe->fs_has_discard_or_depth && depth_ordered_op);
             if (do_hiz_upd) emit_pure_compute_barrier(scb);
         } else if (occ_active && dev->rast.null_fs_occ_pipe) {
             // Null-FS Occlusion Query draw: count passing samples into sm_occ_counts AND clear vis_px (0 VisBuf leaks!)
@@ -18303,7 +18307,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
     }
 
     // --- PASS 5: Incremental Coarse Hi-Z Refresh ---
-    if (!hopper_uber_dep_hiz_done && eff_dwrite && can_use_hiz && !(!eff_no_fs && pipe->fs_comp_pipe && pipe->fs_has_discard_or_depth && depth_ordered_op && !want_fused_depth_m4)) {
+    if (!fused_quad && !hopper_uber_dep_hiz_done && eff_dwrite && can_use_hiz && !(!eff_no_fs && pipe->fs_comp_pipe && pipe->fs_has_discard_or_depth && depth_ordered_op && !want_fused_depth_m4)) {
         struct { uint32_t w, h, tx, d2d, ty, ws_cursor; } hpc = { W, H, tx, direct_2d ? 1u : 0u, ty, 0u };
         uint64_t s_dep_bda = dep_img ? dep_img->attach_bda : dev->rast.dummy_buf_bda;
         uint64_t s_hiz_bda = (dep_img && dep_img->hiz_bda) ? dep_img->hiz_bda : dev->rast.dummy_buf_bda;
@@ -18337,7 +18341,7 @@ static void sm_execute_mdi_fast(SmCommandBuffer* scb, SmBuffer* sb, VkDeviceSize
     }
     auto* dev = scb->dev;
     static const bool kMdiGpuCompact = (getenv("SMRAST_NO_MDI_COMPACT") == nullptr);
-    const bool can_gpu_compact = (kMdiGpuCompact && drawCount >= 16u &&
+    const bool can_gpu_compact = (kMdiGpuCompact && drawCount >= 8u &&
                                   dev->has_bda && dev->rast.mdi_compact_pipe != VK_NULL_HANDLE &&
                                   dev->rast.mega_meta_bda != 0ULL && dev->rast.vs_ubo_bda != 0ULL &&
                                   sb->bda_addr != 0ULL && (!ctb || ctb->bda_addr != 0ULL) &&
@@ -18360,8 +18364,19 @@ static void sm_execute_mdi_fast(SmCommandBuffer* scb, SmBuffer* sb, VkDeviceSize
                 const bool any_vs_sf = (B.draws.size() == 1u && B.draws[0].vs_owner_pipe &&
                                         (B.draws[0].vs_owner_pipe->vs_has_side_effects || B.draws[0].vs_owner_pipe->bda_write_mode != 0u));
                 const bool any_fs_sf = (B.fs_owner_pipe && B.fs_owner_pipe->fs_sem.has_side_effects());
+                bool discard_fip_ok = !B.fs_has_discard || !batch_has_fs;
+                if (!discard_fip_ok && B.slot_id != 0u) {
+                    const auto& S_chk = dev->rast.slot(B.slot_id);
+                    const uint32_t fine_dop = (B.fine_rflags >> 4u) & 7u;
+                    static const bool kSinglePassPeelMdi = (getenv("SMRAST_NO_SP_PEEL") == nullptr);
+                    static const bool kNoEqualKdp1Mdi    = (getenv("SMRAST_NO_EQUAL_KDP1") != nullptr);
+                    const bool eq_disc = (!kNoEqualKdp1Mdi && !B.eff_dwrite && ((B.fine_rflags & 8u) != 0u) && fine_dop == 2u);
+                    const uint64_t vcap = S_chk.vis_cap_px ? S_chk.vis_cap_px : ((uint64_t)S_chk.cur_w * (uint64_t)S_chk.cur_h);
+                    const uint32_t kdp = eq_disc ? 1u : sm_clamp_kdp_to_vis(sm_discard_peel_layers(), B.W, B.H, vcap);
+                    discard_fip_ok = eq_disc || (kSinglePassPeelMdi && kdp <= 6u && ((uint64_t)kdp * (uint64_t)B.W * (uint64_t)B.H <= vcap));
+                }
                 if (B.active && B.draws.size() == 1u && B.slot_id != 0u &&
-                    !B.is_blend_peel && !B.fs_has_discard && !batch_early_stn && !small_dep &&
+                    !B.is_blend_peel && discard_fip_ok && !batch_early_stn && !small_dep &&
                     !any_vs_sf && !any_fs_sf &&
                     dev->rast.slot(B.slot_id).tile_count_bda != 0ULL &&
                     dev->rast.slot(B.slot_id).ind_disp_bda != 0ULL) {
@@ -20540,19 +20555,19 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier2(VkCommandBuffer cb, con
         if (!scb->wave_rt_jobs.empty() && di->memoryBarrierCount > 0) {
             constexpr VkPipelineStageFlags2 kDstCompStage2 =
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-            bool any_aliased = false;
+            bool any_aliased = false, any_fs_job = false;
             for (const auto& j : scb->wave_rt_jobs) {
-                if (j.dep_img && j.dep_img->has_mem_alias_overlap) { any_aliased = true; break; }
-                for (uint32_t r = 0; r < SM_MAX_MRT; ++r)
-                    if (j.col_imgs[r] && j.col_imgs[r]->has_mem_alias_overlap) { any_aliased = true; break; }
-                if (any_aliased) break;
+                if (j.has_fs) any_fs_job = true;
+                if (j.dep_img && j.dep_img->has_mem_alias_overlap) any_aliased = true;
+                for (uint32_t r = 0; r < SM_MAX_MRT && !any_aliased; ++r)
+                    if (j.col_imgs[r] && j.col_imgs[r]->has_mem_alias_overlap) any_aliased = true;
             }
             for (uint32_t i = 0; i < di->memoryBarrierCount; ++i) {
                 const auto& m = di->pMemoryBarriers[i];
                 VkAccessFlags2 sa = m.srcAccessMask;
                 VkAccessFlags2 da = m.dstAccessMask;
                 bool bindless_raw = sm_dx12_barrier_sync_enabled() && ((sa & kAttachOnlyAccess) != 0ULL) && ((da & ~kAttachOnlyAccess) != 0ULL);
-                bool bindless_war = sm_dx12_barrier_sync_enabled() && ((m.srcStageMask & kSrcFsStage2) != 0ULL) &&
+                bool bindless_war = sm_dx12_barrier_sync_enabled() && any_fs_job && ((m.srcStageMask & kSrcFsStage2) != 0ULL) &&
                                     ((m.dstStageMask & kDstCompStage2) != 0ULL) && ((da & kBufWriteAccess) != 0ULL);
                 if ((da & kHostAccess) != 0ULL || (any_aliased && (da & ~kAttachOnlyAccess) != 0ULL) ||
                     bindless_raw || bindless_war) {
@@ -21041,16 +21056,16 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier(
         if (!scb->wave_rt_jobs.empty() && mbc > 0) {
             constexpr VkPipelineStageFlags kDstCompStage =
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-            bool any_aliased = false;
+            bool any_aliased = false, any_fs_job = false;
             for (const auto& j : scb->wave_rt_jobs) {
-                if (j.dep_img && j.dep_img->has_mem_alias_overlap) { any_aliased = true; break; }
-                for (uint32_t r = 0; r < SM_MAX_MRT; ++r)
-                    if (j.col_imgs[r] && j.col_imgs[r]->has_mem_alias_overlap) { any_aliased = true; break; }
-                if (any_aliased) break;
+                if (j.has_fs) any_fs_job = true;
+                if (j.dep_img && j.dep_img->has_mem_alias_overlap) any_aliased = true;
+                for (uint32_t r = 0; r < SM_MAX_MRT && !any_aliased; ++r)
+                    if (j.col_imgs[r] && j.col_imgs[r]->has_mem_alias_overlap) any_aliased = true;
             }
             for (uint32_t i = 0; i < mbc; ++i) {
                 bool bindless_raw = sm_dx12_barrier_sync_enabled() && ((mbs[i].srcAccessMask & kAttachOnlyA) != 0u) && ((mbs[i].dstAccessMask & ~kAttachOnlyA) != 0u);
-                bool bindless_war = sm_dx12_barrier_sync_enabled() && ((srcS & kSrcFsStage) != 0u) &&
+                bool bindless_war = sm_dx12_barrier_sync_enabled() && any_fs_job && ((srcS & kSrcFsStage) != 0u) &&
                                     ((dstS & kDstCompStage) != 0u) && ((mbs[i].dstAccessMask & kBufWriteA) != 0u);
                 if ((mbs[i].dstAccessMask & kHostA) != 0u || (any_aliased && (mbs[i].dstAccessMask & ~kAttachOnlyA) != 0u) ||
                     bindless_raw || bindless_war) {
