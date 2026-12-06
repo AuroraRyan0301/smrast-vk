@@ -2333,7 +2333,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_BindBufferMemory(VkDevice d, VkBuffer b
         }
         sb->bound_mem = m;
         sb->bound_off = o;
-        if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_bind_buffer_mem(m, sb->usage);
+        if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_bind_buffer_mem(m, sb->usage, o, sb->size);
         sb->idx_cache_eligible.store(false, std::memory_order_relaxed);
         sb->idx_cache_gen.store(0u, std::memory_order_relaxed);
         // Any non-HOST_VISIBLE DEVICE_LOCAL buffer with INDEX_BUFFER_BIT starts eligible; runtime hooks
@@ -17972,9 +17972,10 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdDrawIndirect(VkCommandBuffer cb, VkBuffe
         scb->sec_cmds.push_back(std::move(c));
         return;
     }
-    if (__builtin_expect(g_sm_tap_enabled, 0) && sm_tap_on_draw(scb, 0, drawCount, false, sm_flush_draw_batch)) return;
-    if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_draw(scb, SMCL_OP_DRAW_IND, drawCount, stride, 0, 0, 0, (uint64_t)(uintptr_t)buf, offset);
     auto* sb = from_h<SmBuffer>(buf);
+    uint64_t ind_key = sb ? ((uint64_t)(uintptr_t)sb->real_buf ^ (offset * 0x9E3779B97F4A7C15ull)) : 0ull;
+    if (__builtin_expect(g_sm_tap_enabled, 0) && sm_tap_on_draw(scb, 0, drawCount, false, sm_flush_draw_batch, ind_key)) return;
+    if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_draw(scb, SMCL_OP_DRAW_IND, drawCount, stride, 0, 0, 0, (uint64_t)(uintptr_t)buf, offset);
     uint32_t st = stride ? stride : sizeof(VkDrawIndirectCommand);
     for (uint32_t i = 0; i < drawCount; ++i)
         sm_execute_draw_core(scb, 0, 1, 0, 0, 0, false, sb, offset + (VkDeviceSize)i * st, nullptr, 0, i);
@@ -17986,9 +17987,10 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdDrawIndexedIndirect(VkCommandBuffer cb, 
         scb->sec_cmds.push_back(std::move(c));
         return;
     }
-    if (__builtin_expect(g_sm_tap_enabled, 0) && sm_tap_on_draw(scb, 0, drawCount, true, sm_flush_draw_batch)) return;
-    if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_draw(scb, SMCL_OP_DRAW_IDX_IND, drawCount, stride, 0, 0, 0, (uint64_t)(uintptr_t)buf, offset);
     auto* sb = from_h<SmBuffer>(buf);
+    uint64_t ind_key = sb ? ((uint64_t)(uintptr_t)sb->real_buf ^ (offset * 0x9E3779B97F4A7C15ull)) : 0ull;
+    if (__builtin_expect(g_sm_tap_enabled, 0) && sm_tap_on_draw(scb, 0, drawCount, true, sm_flush_draw_batch, ind_key)) return;
+    if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_draw(scb, SMCL_OP_DRAW_IDX_IND, drawCount, stride, 0, 0, 0, (uint64_t)(uintptr_t)buf, offset);
     uint32_t st = stride ? stride : sizeof(VkDrawIndexedIndirectCommand);
     for (uint32_t i = 0; i < drawCount; ++i)
         sm_execute_draw_core(scb, 0, 1, 0, 0, 0, true, sb, offset + (VkDeviceSize)i * st, nullptr, 0, i);

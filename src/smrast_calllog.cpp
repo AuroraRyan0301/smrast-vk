@@ -87,6 +87,8 @@ struct CallLogState {
     // Mapped HOST_VISIBLE memory regions for exact byte-span delta tracking
     std::unordered_map<VkDeviceMemory, VkDeviceSize> alloc_sizes;
     std::unordered_map<VkDeviceMemory, VkBufferUsageFlags> mem_usage;
+    std::unordered_map<VkDeviceMemory, std::vector<std::pair<VkDeviceSize, VkDeviceSize>>> mem_active_ranges;
+    std::unordered_map<VkDeviceMemory, bool> mem_has_any_bind;
     std::unordered_map<VkDeviceMemory, MappedRegion> mapped;
 
     // Active frame command stream (split by RP blocks for inter-frame deduplication)
@@ -195,33 +197,58 @@ static void capture_mapped_deltas_locked() {
             }
             continue;
         }
-        // Scan in 64-byte chunks to emit ONLY exact changed spans!
+        // Scan ONLY non-staging bound buffer sub-ranges within DXVK HOST_VISIBLE slabs (falls back to full range if no binds recorded)
         const uint8_t* src = r.host_ptr;
         uint8_t* dst = r.shadow.data();
         const size_t total = r.shadow.size();
-        size_t pos = 0;
-        while (pos < total) {
-            size_t step = std::min(kChunk, total - pos);
-            if (std::memcmp(src + pos, dst + pos, step) == 0) {
+        std::vector<std::pair<size_t, size_t>> scan_ranges;
+        auto hbit = g_cl.mem_has_any_bind.find(mem);
+        if (hbit != g_cl.mem_has_any_bind.end() && hbit->second) {
+            auto arit = g_cl.mem_active_ranges.find(mem);
+            if (arit == g_cl.mem_active_ranges.end() || arit->second.empty()) continue;
+            for (const auto& rg : arit->second) {
+                if (rg.second <= r.offset || rg.first >= r.offset + total) continue;
+                size_t lo = (rg.first > r.offset) ? (size_t)(rg.first - r.offset) : 0u;
+                size_t hi = (size_t)std::min<VkDeviceSize>(rg.second - r.offset, (VkDeviceSize)total);
+                if (lo < hi) scan_ranges.push_back({lo, hi});
+            }
+            if (scan_ranges.empty()) continue;
+            std::sort(scan_ranges.begin(), scan_ranges.end());
+            std::vector<std::pair<size_t, size_t>> merged;
+            for (const auto& rg : scan_ranges) {
+                if (merged.empty() || rg.first > merged.back().second) merged.push_back(rg);
+                else if (rg.second > merged.back().second) merged.back().second = rg.second;
+            }
+            scan_ranges.swap(merged);
+        } else {
+            scan_ranges.push_back({0u, total});
+        }
+        for (const auto& rg : scan_ranges) {
+            size_t pos = rg.first;
+            const size_t end = rg.second;
+            while (pos < end) {
+                size_t step = std::min(kChunk, end - pos);
+                if (std::memcmp(src + pos, dst + pos, step) == 0) {
+                    pos += step;
+                    continue;
+                }
+                // Coalesce contiguous dirty chunks into a single span
+                size_t span_start = pos;
                 pos += step;
-                continue;
+                while (pos < end) {
+                    size_t s2 = std::min(kChunk, end - pos);
+                    if (std::memcmp(src + pos, dst + pos, s2) == 0) break;
+                    pos += s2;
+                }
+                size_t span_len = pos - span_start;
+                std::memcpy(dst + span_start, src + span_start, span_len);
+                append_u8(g_cl.cur_stream, SMCL_OP_BUF_DELTA);
+                append_u64(g_cl.cur_stream, (uint64_t)(uintptr_t)mem);
+                append_u64(g_cl.cur_stream, r.offset + span_start);
+                append_u32(g_cl.cur_stream, (uint32_t)span_len);
+                append_bytes(g_cl.cur_stream, src + span_start, span_len);
+                g_cl.frame_buf_delta_bytes += span_len;
             }
-            // Coalesce contiguous dirty chunks into a single span
-            size_t span_start = pos;
-            pos += step;
-            while (pos < total) {
-                size_t s2 = std::min(kChunk, total - pos);
-                if (std::memcmp(src + pos, dst + pos, s2) == 0) break;
-                pos += s2;
-            }
-            size_t span_len = pos - span_start;
-            std::memcpy(dst + span_start, src + span_start, span_len);
-            append_u8(g_cl.cur_stream, SMCL_OP_BUF_DELTA);
-            append_u64(g_cl.cur_stream, (uint64_t)(uintptr_t)mem);
-            append_u64(g_cl.cur_stream, r.offset + span_start);
-            append_u32(g_cl.cur_stream, (uint32_t)span_len);
-            append_bytes(g_cl.cur_stream, src + span_start, span_len);
-            g_cl.frame_buf_delta_bytes += span_len;
         }
     }
 }
@@ -287,13 +314,20 @@ void sm_calllog_on_free_memory(VkDeviceMemory mem) {
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     g_cl.alloc_sizes.erase(mem);
     g_cl.mem_usage.erase(mem);
+    g_cl.mem_active_ranges.erase(mem);
+    g_cl.mem_has_any_bind.erase(mem);
     g_cl.mapped.erase(mem);
 }
 
-void sm_calllog_on_bind_buffer_mem(VkDeviceMemory mem, VkBufferUsageFlags usage) {
+void sm_calllog_on_bind_buffer_mem(VkDeviceMemory mem, VkBufferUsageFlags usage, VkDeviceSize offset, VkDeviceSize size) {
     if (!g_sm_calllog_enabled || !mem) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     g_cl.mem_usage[mem] |= usage;
+    g_cl.mem_has_any_bind[mem] = true;
+    bool pure_staging = (usage != 0 && (usage & ~(VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)) == 0);
+    if (!pure_staging && size > 0) {
+        g_cl.mem_active_ranges[mem].push_back({offset, offset + size});
+    }
 }
 
 void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize offset, VkDeviceSize size) {

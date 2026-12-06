@@ -66,6 +66,7 @@ struct TapDrawMeta {
     uint8_t  indexed = 0;
     uint64_t vb0_key = 0;
     uint64_t ib_key = 0;
+    uint64_t ind_key = 0;
 };
 
 struct TapState {
@@ -87,6 +88,7 @@ struct TapState {
     // Same-frame dual-execute state (mode == 3): Pass 1 warms up, Pass 2 (vis) & Pass 3 (hidden) replay exact same CBs
     std::unordered_set<uint64_t> dual_skip_vb0;
     std::unordered_set<uint64_t> dual_skip_ib;
+    std::unordered_set<uint64_t> dual_skip_ind;
     std::unordered_set<uint64_t> dual_skip_fs;
     std::unordered_set<uint32_t> dual_skip_draws;
     int  dual_warmup = 0;
@@ -412,6 +414,10 @@ static void poll_req_file_locked() {
         g_tap.dual_skip_ib.clear();
         parse_hex_set(cmd.c_str() + 13, g_tap.dual_skip_ib);
         fprintf(stderr, "[SmTap] Updated dual_skip_ib count=%zu\n", g_tap.dual_skip_ib.size());
+    } else if (cmd.rfind("dual_skip_ind ", 0) == 0) {
+        g_tap.dual_skip_ind.clear();
+        parse_hex_set(cmd.c_str() + 14, g_tap.dual_skip_ind);
+        fprintf(stderr, "[SmTap] Updated dual_skip_ind count=%zu\n", g_tap.dual_skip_ind.size());
     } else if (cmd.rfind("dual_skip_fs ", 0) == 0) {
         g_tap.dual_skip_fs.clear();
         parse_hex_set(cmd.c_str() + 13, g_tap.dual_skip_fs);
@@ -564,7 +570,7 @@ void sm_tap_on_begin_rp(SmCommandBuffer* scb) {
     g_tap.rps.push_back(std::move(log));
 }
 
-bool sm_tap_on_draw(SmCommandBuffer* scb, uint32_t vert_or_idx_cnt, uint32_t inst_cnt, bool indexed, void (*flush_fn)(SmCommandBuffer*, bool)) {
+bool sm_tap_on_draw(SmCommandBuffer* scb, uint32_t vert_or_idx_cnt, uint32_t inst_cnt, bool indexed, void (*flush_fn)(SmCommandBuffer*, bool), uint64_t ind_key) {
     if (!scb || !scb->cur_gfx_pipe) return false;
     SmPipeline* sp = scb->cur_gfx_pipe;
 
@@ -585,6 +591,7 @@ bool sm_tap_on_draw(SmCommandBuffer* scb, uint32_t vert_or_idx_cnt, uint32_t ins
         if (vb0_key && g_tap.skip_vb0.count(vb0_key)) return true;
         if (t_pass2_active && g_tap.pass2_apply_skip && vb0_key && g_tap.dual_skip_vb0.count(vb0_key)) { g_tap.pass2_skipped++; return true; }
         if (t_pass2_active && g_tap.pass2_apply_skip && ib_key && g_tap.dual_skip_ib.count(ib_key)) { g_tap.pass2_skipped++; return true; }
+        if (t_pass2_active && g_tap.pass2_apply_skip && ind_key && g_tap.dual_skip_ind.count(ind_key)) { g_tap.pass2_skipped++; return true; }
         if (t_pass2_active && g_tap.pass2_apply_skip && sp->fs_spv_hash && g_tap.dual_skip_fs.count(sp->fs_spv_hash)) { g_tap.pass2_skipped++; return true; }
     }
 
@@ -634,6 +641,7 @@ bool sm_tap_on_draw(SmCommandBuffer* scb, uint32_t vert_or_idx_cnt, uint32_t ins
         dm.indexed = indexed ? 1u : 0u;
         dm.vb0_key = vb0_key;
         dm.ib_key = ib_key;
+        dm.ind_key = ind_key;
         g_tap.draws.push_back(dm);
     }
 
@@ -946,9 +954,9 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
             FILE* df = fopen(dpath, "w");
             if (df) {
                 for (const auto& d : g_tap.draws) {
-                    fprintf(df, "{\"id\":%u,\"rp\":%u,\"vs\":\"%016llx\",\"fs\":\"%016llx\",\"idx\":%u,\"cnt\":%u,\"inst\":%u,\"vb0\":\"%016llx\",\"ib\":\"%016llx\"}\n",
+                    fprintf(df, "{\"id\":%u,\"rp\":%u,\"vs\":\"%016llx\",\"fs\":\"%016llx\",\"idx\":%u,\"cnt\":%u,\"inst\":%u,\"vb0\":\"%016llx\",\"ib\":\"%016llx\",\"ind\":\"%016llx\"}\n",
                             d.draw_id, d.rp_idx, (unsigned long long)d.vs_hash, (unsigned long long)d.fs_hash,
-                            (unsigned)d.indexed, d.cnt, d.inst, (unsigned long long)d.vb0_key, (unsigned long long)d.ib_key);
+                            (unsigned)d.indexed, d.cnt, d.inst, (unsigned long long)d.vb0_key, (unsigned long long)d.ib_key, (unsigned long long)d.ind_key);
                 }
                 fclose(df);
             }
