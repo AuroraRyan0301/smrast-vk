@@ -71,6 +71,7 @@ struct RpBlock {
 struct CallLogState {
     std::mutex mtx;
     bool inited = false;
+    bool recording = false; // armed via SMRAST_CALLLOG_AUTO=1 or <dir>/calllog.req ("start"/"stop")
     std::string dir;
     std::string pool_dir;
     uint32_t gop_interval = 300;
@@ -245,9 +246,10 @@ void sm_calllog_init_env() {
 
     std::string idx_path = g_cl.dir + "/index.jsonl";
     g_cl.index_f = fopen(idx_path.c_str(), "a");
+    if (const char* a = getenv("SMRAST_CALLLOG_AUTO"); a && atoi(a) != 0) g_cl.recording = true;
     g_sm_calllog_enabled = true;
-    fprintf(stderr, "[SmCallLog] Enabled dir=%s pool=%s zstd=%d gop=%u\n",
-            g_cl.dir.c_str(), g_cl.pool_dir.c_str(), (int)g_cl.zstd.ready(), g_cl.gop_interval);
+    fprintf(stderr, "[SmCallLog] Enabled dir=%s pool=%s zstd=%d gop=%u recording=%d\n",
+            g_cl.dir.c_str(), g_cl.pool_dir.c_str(), (int)g_cl.zstd.ready(), g_cl.gop_interval, (int)g_cl.recording);
 }
 
 void sm_calllog_shutdown() {
@@ -335,6 +337,7 @@ void sm_calllog_on_copy_buf_to_img(SmCommandBuffer* /*scb*/, SmBuffer* src, SmIm
 void sm_calllog_on_begin_rendering(SmCommandBuffer* /*scb*/, const VkRenderingInfo* ri) {
     if (!g_sm_calllog_enabled || !ri) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
+    if (!g_cl.recording) return;
     g_cl.in_rp_block = true;
     g_cl.active_rp_buf.clear();
     append_u8(g_cl.active_rp_buf, SMCL_OP_BEGIN_RENDERING);
@@ -376,6 +379,7 @@ void sm_calllog_on_bind_pipe(SmCommandBuffer* /*scb*/, VkPipelineBindPoint bp, V
 void sm_calllog_on_draw(SmCommandBuffer* /*scb*/, uint8_t op, uint32_t a, uint32_t b, uint32_t c, int32_t d, uint32_t e, uint64_t ind_buf, uint64_t ind_off) {
     if (!g_sm_calllog_enabled) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
+    if (!g_cl.recording) return;
     auto& s = active_sink_locked();
     append_u8(s, op);
     append_u32(s, a); append_u32(s, b); append_u32(s, c); append_i32(s, d); append_u32(s, e);
@@ -389,6 +393,7 @@ void sm_calllog_on_draw(SmCommandBuffer* /*scb*/, uint8_t op, uint32_t a, uint32
 void sm_calllog_on_dispatch(SmCommandBuffer* /*scb*/, uint32_t gx, uint32_t gy, uint32_t gz, uint64_t ind_buf, uint64_t ind_off) {
     if (!g_sm_calllog_enabled) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
+    if (!g_cl.recording) return;
     auto& s = active_sink_locked();
     if (ind_buf) {
         append_u8(s, SMCL_OP_DISPATCH_IND);
@@ -402,14 +407,31 @@ void sm_calllog_on_dispatch(SmCommandBuffer* /*scb*/, uint32_t gx, uint32_t gy, 
 }
 
 void sm_calllog_on_submit(SmDevice* /*dev*/, SmCommandBuffer* const* /*cbs*/, uint32_t /*count*/) {
-    if (!g_sm_calllog_enabled) return;
-    std::lock_guard<std::mutex> lk(g_cl.mtx);
-    capture_mapped_deltas_locked();
+    // Delta capture runs once per Present (not 10x per frame on every QueueSubmit2!) for ~10x speedup.
 }
 
 void sm_calllog_on_present(SmDevice* /*dev*/, uint64_t frame_id) {
     if (!g_sm_calllog_enabled) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
+    // Poll <dir>/calllog.req for "start" / "stop"
+    std::string req = g_cl.dir + "/calllog.req";
+    if (access(req.c_str(), F_OK) == 0) {
+        FILE* rf = fopen(req.c_str(), "r");
+        char buf[64]{};
+        if (rf) { if (fgets(buf, sizeof(buf), rf)) {} fclose(rf); }
+        unlink(req.c_str());
+        if (strncmp(buf, "start", 5) == 0) {
+            g_cl.recording = true;
+            g_cl.cur_stream.clear(); g_cl.cur_rp_blocks.clear(); g_cl.prev_frame_rp_hashes.clear();
+            fprintf(stderr, "[SmCallLog] Recording STARTED at frame %llu\n", (unsigned long long)frame_id);
+        } else if (strncmp(buf, "stop", 4) == 0) {
+            g_cl.recording = false;
+            if (g_cl.index_f) fflush(g_cl.index_f);
+            fprintf(stderr, "[SmCallLog] Recording STOPPED at frame %llu\n", (unsigned long long)frame_id);
+        }
+    }
+    if (!g_cl.recording) return;
+    capture_mapped_deltas_locked();
     if (g_cl.cur_stream.empty()) return;
 
     bool is_gop = (g_cl.gop_interval > 0 && (frame_id % g_cl.gop_interval) == 0);
