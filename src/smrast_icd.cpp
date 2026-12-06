@@ -5,6 +5,7 @@
 
 #include "smrast_internal.h"
 #include "smrast_tap.h"
+#include "smrast_calllog.h"
 #include <dlfcn.h>
 #include <pthread.h>
 #include <sys/syscall.h>
@@ -489,6 +490,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateInstance(
         g_sm_prof_en = true;
     }
     sm_tap_init_env();
+    sm_calllog_init_env();
     const char* backend_path = getenv("SMRAST_BACKEND_ICD");
     void* dl = nullptr;
     if (backend_path && backend_path[0]) {
@@ -1927,6 +1929,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit(
             }
         }
     }
+    if (__builtin_expect(g_sm_calllog_enabled, 0)) {
+        for (uint32_t i = 0; i < submitCount; ++i) {
+            if (pSubmits[i].commandBufferCount > 0 && pSubmits[i].pCommandBuffers) {
+                sm_calllog_on_submit(q->dev, reinterpret_cast<SmCommandBuffer* const*>(pSubmits[i].pCommandBuffers),
+                                     pSubmits[i].commandBufferCount);
+            }
+        }
+    }
     for (uint32_t i = 0; i < submitCount; ++i) {
         for (uint32_t j = 0; j < pSubmits[i].commandBufferCount; ++j) {
             auto* scb = reinterpret_cast<SmCommandBuffer*>(pSubmits[i].pCommandBuffers[j]);
@@ -2174,11 +2184,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_AllocateMemory(VkDevice d, const VkMemo
     if (use_exp)  link_m(&exp);
     if (use_imp)  link_m(&imp);
     VkResult r = dev->fn.AllocateMemory(dev->real_dev, &mai, c, m);
-    if (r == VK_SUCCESS && m) sm_record_mem_props(dev, a, *m);
+    if (r == VK_SUCCESS && m) {
+        sm_record_mem_props(dev, a, *m);
+        if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_alloc_memory(*m, a ? a->allocationSize : 0);
+    }
     return r;
 }
 static VKAPI_ATTR void VKAPI_CALL sm_FreeMemory(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks* c) {
     auto* dev = reinterpret_cast<SmDevice*>(d);
+    if (__builtin_expect(g_sm_calllog_enabled, 0) && m != VK_NULL_HANDLE) sm_calllog_on_free_memory(m);
     if (m != VK_NULL_HANDLE) {
         std::lock_guard<std::mutex> lk(dev->mtx);
         dev->mem_props_map.erase(m);
@@ -2192,9 +2206,12 @@ static VKAPI_ATTR void VKAPI_CALL sm_FreeMemory(VkDevice d, VkDeviceMemory m, co
     dev->fn.FreeMemory(dev->real_dev, m, c);
 }
 static VKAPI_ATTR VkResult VKAPI_CALL sm_MapMemory(VkDevice d, VkDeviceMemory m, VkDeviceSize o, VkDeviceSize s, VkMemoryMapFlags f, void** p) {
-    return reinterpret_cast<SmDevice*>(d)->fn.MapMemory(reinterpret_cast<SmDevice*>(d)->real_dev, m, o, s, f, p);
+    VkResult r = reinterpret_cast<SmDevice*>(d)->fn.MapMemory(reinterpret_cast<SmDevice*>(d)->real_dev, m, o, s, f, p);
+    if (__builtin_expect(g_sm_calllog_enabled, 0) && r == VK_SUCCESS && p && *p) sm_calllog_on_map_memory(m, *p, o, s);
+    return r;
 }
 static VKAPI_ATTR void VKAPI_CALL sm_UnmapMemory(VkDevice d, VkDeviceMemory m) {
+    if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_unmap_memory(m);
     reinterpret_cast<SmDevice*>(d)->fn.UnmapMemory(reinterpret_cast<SmDevice*>(d)->real_dev, m);
 }
 static VKAPI_ATTR VkResult VKAPI_CALL sm_FlushMappedMemoryRanges(VkDevice d, uint32_t n, const VkMappedMemoryRange* r) {
@@ -3349,6 +3366,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateShaderModule(VkDevice d, const Vk
     sm->spirv.assign(ci->pCode, ci->pCode + ci->codeSize / 4);
     sm->bda_write_mode = sm_spirv_bda_write_mode(ci->pCode, ci->codeSize);
     *out = to_h<VkShaderModule>(sm);
+    if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_shader_module((uint64_t)(uintptr_t)(*out), ci->pCode, ci->codeSize);
     return VK_SUCCESS;
 }
 static VKAPI_ATTR void VKAPI_CALL sm_DestroyShaderModule(VkDevice d, VkShaderModule m, const VkAllocationCallbacks*) {
@@ -8573,6 +8591,10 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdBeginRenderPass(
     sm_begin_pass_clear_mrt(scb, col_imgs, dep_img, fb->width, fb->height, clear_mask, clear_words, clear_depth, clear_stencil);
     sm_sync_subpass_inputs(scb);
     if (__builtin_expect(g_sm_tap_enabled, 0)) sm_tap_on_begin_rp(scb);
+    if (__builtin_expect(g_sm_calllog_enabled, 0) && scb->in_dyn_rendering) {
+        VkRenderingInfo ri_cl{}; ri_cl.renderArea.extent = {scb->dyn_w, scb->dyn_h}; ri_cl.colorAttachmentCount = scb->dyn_col_count;
+        sm_calllog_on_begin_rendering(scb, &ri_cl);
+    }
 }
 
 static VKAPI_ATTR void VKAPI_CALL sm_CmdEndRenderPass(VkCommandBuffer cb) {
@@ -8583,6 +8605,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdEndRenderPass(VkCommandBuffer cb) {
         if (!scb->wave_rt_jobs.empty()) sm_wave_flush_all(scb, 4u);
         sm_tap_on_end_rp(scb);
     }
+    if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_end_rendering(scb);
     if (scb->cur_rp && scb->cur_fb) {
         bool is_multiview = (scb->cur_view_mask != 0u);
         SmSyncJob jobs[12];
@@ -9058,6 +9081,10 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdBeginRendering(VkCommandBuffer cb, const
             clear_mask, (ri->colorAttachmentCount > 0 && ri->pColorAttachments) ? (int)ri->pColorAttachments[0].loadOp : -1);
     sm_begin_pass_clear_mrt(scb, scb->dyn_col_imgs, scb->dyn_dep_img, scb->dyn_w, scb->dyn_h, clear_mask, clear_words, clear_depth, clear_stencil);
     if (__builtin_expect(g_sm_tap_enabled, 0)) sm_tap_on_begin_rp(scb);
+    if (__builtin_expect(g_sm_calllog_enabled, 0) && scb->in_dyn_rendering) {
+        VkRenderingInfo ri_cl{}; ri_cl.renderArea.extent = {scb->dyn_w, scb->dyn_h}; ri_cl.colorAttachmentCount = scb->dyn_col_count;
+        sm_calllog_on_begin_rendering(scb, &ri_cl);
+    }
 }
 
 static VKAPI_ATTR void VKAPI_CALL sm_CmdEndRendering(VkCommandBuffer cb) {
@@ -9108,6 +9135,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdEndRendering(VkCommandBuffer cb) {
         if (!scb->wave_rt_jobs.empty()) sm_wave_flush_all(scb, 4u);
         sm_tap_on_end_rp(scb);
     }
+    if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_end_rendering(scb);
     if (scb->in_dyn_rendering) {
         SmSyncJob immediate_jobs[12];
         uint32_t njobs = 0;
@@ -17917,6 +17945,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdDrawIndirect(VkCommandBuffer cb, VkBuffe
         return;
     }
     if (__builtin_expect(g_sm_tap_enabled, 0) && sm_tap_on_draw(scb, 0, drawCount, false, sm_flush_draw_batch)) return;
+    if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_draw(scb, SMCL_OP_DRAW_IND, drawCount, stride, 0, 0, 0, (uint64_t)(uintptr_t)buf, offset);
     auto* sb = from_h<SmBuffer>(buf);
     uint32_t st = stride ? stride : sizeof(VkDrawIndirectCommand);
     for (uint32_t i = 0; i < drawCount; ++i)
@@ -17930,6 +17959,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdDrawIndexedIndirect(VkCommandBuffer cb, 
         return;
     }
     if (__builtin_expect(g_sm_tap_enabled, 0) && sm_tap_on_draw(scb, 0, drawCount, true, sm_flush_draw_batch)) return;
+    if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_draw(scb, SMCL_OP_DRAW_IDX_IND, drawCount, stride, 0, 0, 0, (uint64_t)(uintptr_t)buf, offset);
     auto* sb = from_h<SmBuffer>(buf);
     uint32_t st = stride ? stride : sizeof(VkDrawIndexedIndirectCommand);
     for (uint32_t i = 0; i < drawCount; ++i)
@@ -18414,6 +18444,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdDraw(VkCommandBuffer cb, uint32_t vc, ui
         return;
     }
     if (__builtin_expect(g_sm_tap_enabled, 0) && sm_tap_on_draw(scb, vc, ic, false, sm_flush_draw_batch)) return;
+    if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_draw(scb, SMCL_OP_DRAW, vc, ic, fv, 0, fi, 0, 0);
     if (sm_try_split_non_opaque_draw(scb, vc, ic, fv, 0, fi, false)) return;
     sm_execute_draw_compute(scb, vc, ic, fv, 0, fi, false);
 }
@@ -18425,6 +18456,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdDrawIndexed(VkCommandBuffer cb, uint32_t
         return;
     }
     if (__builtin_expect(g_sm_tap_enabled, 0) && sm_tap_on_draw(scb, idxc, ic, true, sm_flush_draw_batch)) return;
+    if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_draw(scb, SMCL_OP_DRAW_IDX, idxc, ic, fidx, voff, fi, 0, 0);
     if (sm_try_split_non_opaque_draw(scb, idxc, ic, fidx, voff, fi, true)) return;
     sm_execute_draw_compute(scb, idxc, ic, fidx, voff, fi, true);
 }
@@ -18539,6 +18571,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdDispatch(VkCommandBuffer cb, uint32_t x,
         scb->sec_cmds.push_back(std::move(c));
         return;
     }
+    if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_dispatch(scb, x, y, z, 0, 0);
     bool had_def_rp = scb->rp_buckets_deferred;
     if (scb->rp_buckets_deferred) {
         scb->rp_buckets_deferred = false;
@@ -20021,6 +20054,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit2(
             }
         }
     }
+    if (__builtin_expect(g_sm_calllog_enabled, 0)) {
+        sm_calllog_on_submit(q->dev, nullptr, 0);
+    }
     if (q->dev->fn.QueueSubmit2) {
         bool has_dag_segs = false;
         for (uint32_t i = 0; i < count && !has_dag_segs; ++i) {
@@ -20565,6 +20601,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_QueuePresentKHR(VkQueue queue, const Vk
             if (wc > 0) sem_fused = true;
             sm_wsi_blit_to_surface(sc, sc->images[idx], q, wc, wc ? pi->pWaitSemaphores : nullptr);
             if (__builtin_expect(g_sm_tap_enabled, 0)) sm_tap_on_present(q, sc, sc->images[idx]);
+            if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_present(q->dev, sc->present_frames);
         }
         if (pi->pResults) pi->pResults[i] = VK_SUCCESS;
         SM_GRAPH("PRESENT");
