@@ -21176,8 +21176,11 @@ static void sm_dual_replay_exec(SmQueue* q, const std::vector<const std::vector<
     if (sm_AllocateCommandBuffers(reinterpret_cast<VkDevice>(dev), &cbai, &rcb) == VK_SUCCESS && rcb) {
         auto* scb = reinterpret_cast<SmCommandBuffer*>(rcb);
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-        for (const auto* vec : cbs) {
+        for (size_t ci = 0; ci < cbs.size(); ++ci) {
+            if (sm_tap_pass2_preui_done()) break;
+            const auto* vec = cbs[ci];
             if (!vec || vec->empty()) continue;
+            fprintf(stderr, "[DualReplay] cb %zu/%zu cmds=%zu\n", ci, cbs.size(), vec->size()); fflush(stderr);
             dev->fn.ResetCommandBuffer(scb->real_cb, 0);
             if (sm_BeginCommandBuffer(rcb, &bi) == VK_SUCCESS) {
                 sm_replay_cmds_vec(scb, *vec);

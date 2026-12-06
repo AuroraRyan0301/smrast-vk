@@ -87,6 +87,7 @@ struct TapState {
     int  dual_warmup = 0;
     bool pass2_active = false;
     bool pass2_apply_skip = false;
+    bool pass2_preui_done = false;
     void (*dual_replay_fn)(SmQueue* q, const std::vector<const std::vector<SmSecCmd>*>& cbs) = nullptr;
     std::unordered_map<SmCommandBuffer*, std::vector<SmSecCmd>> dual_cbs;
     std::vector<SmCommandBuffer*> dual_submit_order;
@@ -713,7 +714,10 @@ void sm_tap_on_end_rp(SmCommandBuffer* scb) {
         if (!im || im->extent.width < 640u) continue;
         char tag[32];
         if (dump_swap && i == 0) snprintf(tag, sizeof(tag), "rp%03u_swap", rp_idx);
-        else if (dump_preui && i == 0) snprintf(tag, sizeof(tag), "rp%03u_preui", rp_idx);
+        else if (dump_preui && i == 0) {
+            snprintf(tag, sizeof(tag), "rp%03u_preui", rp_idx);
+            if (g_tap.pass2_active) g_tap.pass2_preui_done = true;
+        }
         else if (dump_gbuf) snprintf(tag, sizeof(tag), "rp%03u_gbuf_c%u", rp_idx, i);
         else snprintf(tag, sizeof(tag), "rp%03u_c%u", rp_idx, i);
         record_image_copy_locked(scb, im, rp_idx, i, false, tag);
@@ -743,6 +747,10 @@ void sm_tap_set_dual_replay_fn(void (*fn)(SmQueue* q, const std::vector<const st
 
 bool sm_tap_is_pass2_active() {
     return g_tap.pass2_active;
+}
+
+bool sm_tap_pass2_preui_done() {
+    return g_tap.pass2_preui_done;
 }
 
 void sm_tap_on_submit(SmCommandBuffer* const* cbs, uint32_t count) {
@@ -889,6 +897,7 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
                 auto run_pass = [&](bool apply_skip, const char* suffix) {
                     g_tap.pass2_active = true;
                     g_tap.pass2_apply_skip = apply_skip;
+                    g_tap.pass2_preui_done = false;
                     g_tap.rps.clear(); g_tap.draws.clear(); g_tap.copies.clear();
                     g_tap.staging_used = 0; g_tap.next_rp_idx = 0; g_tap.next_draw_id = 0;
                     g_tap.preui_captured_this_frame = false; g_tap.id_buf_cleared_this_frame = false;

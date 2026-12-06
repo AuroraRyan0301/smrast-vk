@@ -52,3 +52,4 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* present_img);
 void sm_tap_register_dual_cb(SmCommandBuffer* scb, std::vector<SmSecCmd>&& cmds);
 void sm_tap_set_dual_replay_fn(void (*fn)(SmQueue* q, const std::vector<const std::vector<SmSecCmd>*>& cbs));
 bool sm_tap_is_pass2_active();
+bool sm_tap_pass2_preui_done();
