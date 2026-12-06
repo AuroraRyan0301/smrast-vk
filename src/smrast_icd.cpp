@@ -6,6 +6,7 @@
 #include "smrast_internal.h"
 #include "smrast_tap.h"
 #include "smrast_calllog.h"
+static void sm_dual_replay_exec(SmQueue* q, const std::vector<const std::vector<SmSecCmd>*>& cbs);
 #include <dlfcn.h>
 #include <pthread.h>
 #include <sys/syscall.h>
@@ -489,7 +490,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateInstance(
         g_sm_diag_en = true;
         g_sm_prof_en = true;
     }
-static void sm_dual_replay_exec(SmQueue* q, const std::vector<const std::vector<SmSecCmd>*>& cbs);
     sm_tap_init_env();
     sm_tap_set_dual_replay_fn(sm_dual_replay_exec);
     sm_calllog_init_env();
@@ -21168,7 +21168,7 @@ static void sm_replay_secondary_cb(SmCommandBuffer* primary, SmCommandBuffer* se
 static void sm_dual_replay_exec(SmQueue* q, const std::vector<const std::vector<SmSecCmd>*>& cbs) {
     if (!q || !q->dev || cbs.empty()) return;
     SmDevice* dev = q->dev;
-    VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, q->family_index};
+    VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, 0u};
     VkCommandPool pool = VK_NULL_HANDLE;
     if (sm_CreateCommandPool(reinterpret_cast<VkDevice>(dev), &cpci, nullptr, &pool) != VK_SUCCESS) return;
     VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
