@@ -59,6 +59,7 @@ enum SmClOp : uint8_t {
     SMCL_OP_SUBMIT_CB_POOL      = 0x51, // 128-bit pool hash (.cb.zst) + raw_len (content-addressed CB dedup!)
     SMCL_OP_PRESENT             = 0x52, // present_img_id, w, h, fmt
     SMCL_OP_CREATE_BUF_VIEW     = 0x53, // bv_id, buf_id, fmt, offset, range
+    SMCL_OP_FREE_MEM            = 0x54, // mem_id (prevents zombie VRAM + pointer-reuse aliasing!)
 };
 
 // Lifecycle

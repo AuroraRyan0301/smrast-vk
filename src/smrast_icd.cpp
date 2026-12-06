@@ -19853,13 +19853,18 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdSetScissorWithCount(VkCommandBuffer cb, 
 }
 static VKAPI_ATTR void VKAPI_CALL sm_CmdBindVertexBuffers2(
         VkCommandBuffer cb, uint32_t first, uint32_t count, const VkBuffer* bufs, const VkDeviceSize* offs,
-        const VkDeviceSize*, const VkDeviceSize* pStrides) {
+        const VkDeviceSize* pSizes, const VkDeviceSize* pStrides) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
     sm_CmdBindVertexBuffers(cb, first, count, bufs, offs);
-    if (pStrides && scb->is_secondary) {
+    if ((pStrides || pSizes) && scb->is_secondary) {
         SmSecCmd c{}; c.type = SmSecCmd::BIND_VB2_STRIDE; c.u[0] = first; c.u[1] = count;
-        c.blob.resize(count * sizeof(VkDeviceSize));
-        memcpy(c.blob.data(), pStrides, count * sizeof(VkDeviceSize));
+        c.u[2] = pStrides ? 1u : 0u;
+        c.u[3] = pSizes ? 1u : 0u;
+        size_t sz_st = pStrides ? count * sizeof(VkDeviceSize) : 0u;
+        size_t sz_sz = pSizes   ? count * sizeof(VkDeviceSize) : 0u;
+        c.blob.resize(sz_st + sz_sz);
+        if (pStrides) memcpy(c.blob.data(), pStrides, sz_st);
+        if (pSizes)   memcpy(c.blob.data() + sz_st, pSizes, sz_sz);
         scb->sec_cmds.push_back(std::move(c));
     }
     if (pStrides && !scb->is_secondary) {
@@ -21445,12 +21450,15 @@ static void sm_replay_cmds_vec(SmCommandBuffer* primary, const std::vector<SmSec
                     (VkImage)(uintptr_t)c.h[1], (VkImageLayout)c.u[1], c.u[2],
                     reinterpret_cast<const VkImageResolve*>(c.blob.data())); break;
             case SmSecCmd::BIND_VB2_STRIDE: {
-                const auto* strides = reinterpret_cast<const VkDeviceSize*>(c.blob.data());
-                for (uint32_t i = 0; i < c.u[1] && (c.u[0] + i) < SM_MAX_VTX_BINDINGS; ++i) {
-                    primary->dyn_vtx_strides[c.u[0] + i] = (uint32_t)strides[i];
-                    primary->has_dyn_vtx_stride[c.u[0] + i] = true;
+                bool has_strides = (c.u[2] != 0u || (c.u[2] == 0u && c.u[3] == 0u));
+                if (has_strides && c.blob.size() >= c.u[1] * sizeof(VkDeviceSize)) {
+                    const auto* strides = reinterpret_cast<const VkDeviceSize*>(c.blob.data());
+                    for (uint32_t i = 0; i < c.u[1] && (c.u[0] + i) < SM_MAX_VTX_BINDINGS; ++i) {
+                        primary->dyn_vtx_strides[c.u[0] + i] = (uint32_t)strides[i];
+                        primary->has_dyn_vtx_stride[c.u[0] + i] = true;
+                    }
+                    primary->fast_ind.valid = false;
                 }
-                primary->fast_ind.valid = false;
                 break;
             }
             case SmSecCmd::PUSH_DESC: {

@@ -223,6 +223,7 @@ struct VkReplayEngine {
     }
 
     bool init(const std::string& icd_path) {
+        setenv("SMRAST_NO_COND_RENDER", "1", 0);
         lib = dlopen(icd_path.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!lib) { fprintf(stderr, "[replay] dlopen(%s) failed: %s\n", icd_path.c_str(), dlerror()); return false; }
         gipa = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vk_icdGetInstanceProcAddr");
@@ -497,15 +498,26 @@ struct VkReplayEngine {
                 }
                 case SmSecCmd::BIND_VB2_STRIDE: {
                     uint32_t first = cmd.u[0], cnt = cmd.u[1];
-                    if (CmdBindVertexBuffers2 && cnt > 0 && cmd.blob.size() >= cnt * sizeof(VkDeviceSize)) {
-                        const VkDeviceSize* strides = reinterpret_cast<const VkDeviceSize*>(cmd.blob.data());
+                    bool has_st = (cmd.u[2] != 0u || (cmd.u[2] == 0u && cmd.u[3] == 0u));
+                    bool has_sz = (cmd.u[3] != 0u);
+                    size_t off = 0u;
+                    const VkDeviceSize* strides = nullptr;
+                    const VkDeviceSize* sizes = nullptr;
+                    if (has_st && cnt > 0 && cmd.blob.size() >= off + cnt * sizeof(VkDeviceSize)) {
+                        strides = reinterpret_cast<const VkDeviceSize*>(cmd.blob.data() + off);
+                        off += cnt * sizeof(VkDeviceSize);
+                    }
+                    if (has_sz && cnt > 0 && cmd.blob.size() >= off + cnt * sizeof(VkDeviceSize)) {
+                        sizes = reinterpret_cast<const VkDeviceSize*>(cmd.blob.data() + off);
+                    }
+                    if (CmdBindVertexBuffers2 && cnt > 0 && (strides || sizes)) {
                         std::vector<VkBuffer> live_b(cnt);
                         std::vector<VkDeviceSize> live_o(cnt);
                         for (uint32_t k = 0; k < cnt; ++k) {
                             live_b[k] = (first + k < 16 && last_vb[first + k]) ? last_vb[first + k] : dummy_buf;
                             live_o[k] = (first + k < 16) ? last_vb_off[first + k] : 0;
                         }
-                        CmdBindVertexBuffers2(cb, first, cnt, live_b.data(), live_o.data(), nullptr, strides);
+                        CmdBindVertexBuffers2(cb, first, cnt, live_b.data(), live_o.data(), sizes, strides);
                     }
                     break;
                 }
@@ -776,6 +788,16 @@ struct VkReplayEngine {
                 case SMCL_OP_ALLOC_MEM: {
                     uint64_t id = c.u64(), sz = c.u64();
                     uint32_t mti = c.u32(), hv = c.u32();
+                    auto old = mems.find(id);
+                    if (old != mems.end()) {
+                        if (mapped_ptrs.count(id)) {
+                            if (UnmapMemory) UnmapMemory(dev, old->second);
+                            mapped_ptrs.erase(id);
+                        }
+                        if (FreeMemory) FreeMemory(dev, old->second, nullptr);
+                        mems.erase(old);
+                        mem_sizes.erase(id);
+                    }
                     uint32_t use_mti = (mti < mem_props.memoryTypeCount) ? mti :
                         find_mem_type(0xFFFFFFFFu, hv ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
                     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, sz, use_mti};
@@ -791,6 +813,20 @@ struct VkReplayEngine {
                             }
                         }
                     }
+                    break;
+                }
+                case SMCL_OP_FREE_MEM: {
+                    uint64_t id = c.u64();
+                    auto old = mems.find(id);
+                    if (old != mems.end()) {
+                        if (mapped_ptrs.count(id)) {
+                            if (UnmapMemory) UnmapMemory(dev, old->second);
+                            mapped_ptrs.erase(id);
+                        }
+                        if (FreeMemory) FreeMemory(dev, old->second, nullptr);
+                        mems.erase(old);
+                    }
+                    mem_sizes.erase(id);
                     break;
                 }
                 case SMCL_OP_CREATE_BUFFER: {
@@ -1176,6 +1212,7 @@ struct VkReplayEngine {
                             if (rendered_cnt <= 5 || (rendered_cnt % 15) == 0) {
                                 printf("[smrast_replay --render] Frame %llu -> %s (%ux%u, mean=%.2f)\n",
                                        (unsigned long long)fid, opath, w, h, mean);
+                                fflush(stdout);
                             }
                         }
                     }
@@ -1280,6 +1317,8 @@ int main(int argc, char** argv) {
         }
         printf("[smrast_replay --render] Reconstructed init objects: mems=%zu bufs=%zu imgs=%zu views=%zu mods=%zu pipes=%zu dss=%zu\n",
                eng.mems.size(), eng.bufs.size(), eng.imgs.size(), eng.views.size(), eng.mods.size(), eng.pipes.size(), eng.dss.size());
+        fflush(stdout);
+        size_t fi = 0;
         for (const auto& fn : frame_files) {
             std::vector<uint8_t> pkt;
             if (!zstd.read_file(dir + "/" + fn, pkt) || pkt.size() < 28) continue;
@@ -1287,6 +1326,12 @@ int main(int argc, char** argv) {
             uint64_t magic = fc.u64(), fid = fc.u64(); (void)fc.u32(); (void)fc.u32(); (void)fc.u32();
             if (magic != 0x0031304C434D53ull) continue;
             eng.exec_stream(fc, pool_dir, zstd, render_out, fid, rendered, dump_from);
+            fi++;
+            if ((fi % 100) == 0) {
+                printf("[smrast_replay --render] Progress: %zu/%zu frames (fid=%llu, pipes=%zu, mems=%zu, rendered=%zu)\n",
+                       fi, frame_files.size(), (unsigned long long)fid, eng.pipes.size(), eng.mems.size(), rendered);
+                fflush(stdout);
+            }
         }
         printf("[smrast_replay --render] DONE! Offline-rendered %zu/%zu frames -> %s\n",
                rendered, frame_files.size(), render_out.c_str());
@@ -1297,16 +1342,81 @@ int main(int argc, char** argv) {
     // Fast Decode & Verify Mode (--verify)
     ReplayStats st{};
     std::unordered_map<uint64_t, std::vector<uint8_t>> vmem;
-    for (const auto& fn : frame_files) {
-        std::vector<uint8_t> pkt;
-        if (!zstd.read_file(dir + "/" + fn, pkt) || pkt.size() < 28) { st.decode_errors++; continue; }
-        Cursor c{pkt.data(), pkt.size(), 0, true};
-        uint64_t magic = c.u64(); (void)c.u64(); uint32_t is_gop = c.u32(); (void)c.u32(); (void)c.u32();
-        if (magic != 0x0031304C434D53ull) { st.decode_errors++; continue; }
-        st.frames++; if (is_gop) st.gops++; st.raw_bytes += pkt.size();
+    auto verify_stream = [&](Cursor& c, bool is_init) {
+        auto skip_stage_extras = [&]() {
+            uint8_t has_inline = c.u8();
+            if (has_inline) {
+                uint64_t h0 = c.u64(), h1 = c.u64();
+                if (find_pool_file(pool_dir, h0, h1, "spv").empty()) st.pool_missing++;
+            }
+            uint8_t has_spec = c.u8();
+            if (has_spec) {
+                uint32_t ec = c.u32();
+                c.bytes(ec * sizeof(VkSpecializationMapEntry));
+                uint32_t dsz = c.u32();
+                c.bytes(dsz);
+            }
+        };
         while (c.ok && c.off < c.len) {
             uint8_t op = c.u8();
+            if (is_init) st.init_ops++;
             switch (op) {
+                case SMCL_OP_ALLOC_MEM: (void)c.u64(); (void)c.u64(); (void)c.u32(); (void)c.u32(); break;
+                case SMCL_OP_FREE_MEM: (void)c.u64(); break;
+                case SMCL_OP_CREATE_BUFFER: (void)c.u64(); (void)c.u64(); (void)c.u32(); (void)c.u32(); break;
+                case SMCL_OP_BIND_BUF_MEM: (void)c.u64(); (void)c.u64(); (void)c.u64(); break;
+                case SMCL_OP_CREATE_IMAGE: (void)c.u64(); c.bytes(11 * 4); break;
+                case SMCL_OP_BIND_IMG_MEM: (void)c.u64(); (void)c.u64(); (void)c.u64(); break;
+                case SMCL_OP_CREATE_SWAPCHAIN_IMG: (void)c.u64(); c.bytes(12); break;
+                case SMCL_OP_CREATE_IMG_VIEW: (void)c.u64(); (void)c.u64(); c.bytes(7 * 4); break;
+                case SMCL_OP_CREATE_BUF_VIEW: (void)c.u64(); (void)c.u64(); (void)c.u32(); (void)c.u64(); (void)c.u64(); break;
+                case SMCL_OP_CREATE_SAMPLER: (void)c.u64(); c.bytes(sizeof(VkSamplerCreateInfo)); break;
+                case SMCL_OP_SHADER_MODULE: {
+                    (void)c.u64(); (void)c.u32(); uint64_t h0 = c.u64(), h1 = c.u64();
+                    st.shaders++;
+                    if (find_pool_file(pool_dir, h0, h1, "spv").empty()) st.pool_missing++;
+                    break;
+                }
+                case SMCL_OP_CREATE_DSL: { (void)c.u64(); (void)c.u32(); uint32_t cnt = c.u32(); c.bytes(cnt * 16); break; }
+                case SMCL_OP_CREATE_PIPE_LAYOUT: {
+                    (void)c.u64(); uint32_t sc = c.u32(); c.bytes(sc * 8);
+                    uint32_t pc = c.u32(); c.bytes(pc * sizeof(VkPushConstantRange));
+                    break;
+                }
+                case SMCL_OP_CREATE_RENDER_PASS: {
+                    (void)c.u64(); uint32_t ac = c.u32(); c.bytes(ac * sizeof(VkAttachmentDescription));
+                    uint32_t sc = c.u32();
+                    for (uint32_t s = 0; s < sc; ++s) {
+                        uint32_t cc = c.u32(); c.bytes(cc * sizeof(VkAttachmentReference));
+                        uint32_t hd = c.u32(); if (hd) c.bytes(sizeof(VkAttachmentReference));
+                        uint32_t ic = c.u32(); c.bytes(ic * sizeof(VkAttachmentReference));
+                    }
+                    break;
+                }
+                case SMCL_OP_CREATE_FRAMEBUFFER: { (void)c.u64(); (void)c.u64(); c.bytes(12); uint32_t ac = c.u32(); c.bytes(ac * 8); break; }
+                case SMCL_OP_CREATE_GFX_PIPE: {
+                    (void)c.u64(); (void)c.u64(); (void)c.u64(); (void)c.u32();
+                    uint32_t stc = c.u32();
+                    for (uint32_t i = 0; i < stc; ++i) { (void)c.u32(); (void)c.u64(); (void)c.str(); skip_stage_extras(); }
+                    uint32_t vbc = c.u32(); c.bytes(vbc * sizeof(VkVertexInputBindingDescription));
+                    uint32_t vac = c.u32(); c.bytes(vac * sizeof(VkVertexInputAttributeDescription));
+                    c.bytes(sizeof(VkPipelineInputAssemblyStateCreateInfo));
+                    c.bytes(sizeof(VkPipelineRasterizationStateCreateInfo));
+                    uint32_t hds = c.u32(); if (hds) c.bytes(sizeof(VkPipelineDepthStencilStateCreateInfo));
+                    uint32_t cbc = c.u32(); c.bytes(cbc * sizeof(VkPipelineColorBlendAttachmentState));
+                    c.bytes(16 + 8); // blendConstants + logicOpEnable + logicOp
+                    uint32_t has_svp = c.u32(); if (has_svp) c.bytes(sizeof(VkViewport));
+                    uint32_t has_ssc = c.u32(); if (has_ssc) c.bytes(sizeof(VkRect2D));
+                    uint32_t dsc = c.u32(); c.bytes(dsc * sizeof(VkDynamicState));
+                    uint32_t has_dr = c.u32();
+                    if (has_dr) { uint32_t dc = c.u32(); c.bytes(dc * sizeof(VkFormat) + 8); }
+                    break;
+                }
+                case SMCL_OP_CREATE_COMP_PIPE: {
+                    (void)c.u64(); (void)c.u64(); (void)c.u64(); (void)c.str(); skip_stage_extras();
+                    break;
+                }
+                case SMCL_OP_ALLOC_DS: (void)c.u64(); (void)c.u64(); break;
                 case SMCL_OP_POOL_BLOB_REF: {
                     uint64_t mem = c.u64(), off = c.u64(); (void)c.u64(); uint64_t h0 = c.u64(), h1 = c.u64();
                     st.pool_refs++;
@@ -1335,7 +1445,6 @@ int main(int argc, char** argv) {
                     }
                     break;
                 }
-                case SMCL_OP_SHADER_MODULE: { (void)c.u64(); (void)c.u32(); uint64_t h0 = c.u64(), h1 = c.u64(); st.shaders++; if (find_pool_file(pool_dir, h0, h1, "spv").empty()) st.pool_missing++; break; }
                 case SMCL_OP_UPDATE_DS: {
                     uint32_t wc = c.u32();
                     for (uint32_t i = 0; i < wc; ++i) {
@@ -1367,6 +1476,27 @@ int main(int argc, char** argv) {
             }
         }
         if (!c.ok) st.decode_errors++;
+    };
+    {
+        std::string init_path = dir + "/init.smcl.zst";
+        struct stat ist{};
+        if (stat(init_path.c_str(), &ist) != 0) init_path = dir + "/init.smcl";
+        std::vector<uint8_t> ipkt;
+        if (stat(init_path.c_str(), &ist) == 0 && zstd.read_file(init_path, ipkt) && ipkt.size() >= 16) {
+            Cursor ic{ipkt.data(), ipkt.size(), 0, true};
+            uint64_t im = ic.u64(); uint32_t iv = ic.u32(); (void)ic.u32();
+            if (im == 0x003230494C434D53ull && iv == 2u) verify_stream(ic, true);
+            else st.decode_errors++;
+        }
+    }
+    for (const auto& fn : frame_files) {
+        std::vector<uint8_t> pkt;
+        if (!zstd.read_file(dir + "/" + fn, pkt) || pkt.size() < 28) { st.decode_errors++; continue; }
+        Cursor c{pkt.data(), pkt.size(), 0, true};
+        uint64_t magic = c.u64(); (void)c.u64(); uint32_t is_gop = c.u32(); (void)c.u32(); (void)c.u32();
+        if (magic != 0x0031304C434D53ull) { st.decode_errors++; continue; }
+        st.frames++; if (is_gop) st.gops++; st.raw_bytes += pkt.size();
+        verify_stream(c, false);
     }
     printf("[smrast_replay] Dir: %s\n", dir.c_str());
     printf("  Frames: %llu (GOPs=%llu, Presents=%llu), Raw=%.2f MB, DecodeErrors=%llu\n",
