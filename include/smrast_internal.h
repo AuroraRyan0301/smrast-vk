@@ -713,6 +713,8 @@ struct alignas(256) SmXfbDrawMeta {
 struct SmPipeline {
     bool is_compute = false;
     uint32_t seq_id = 0;
+    uint64_t vs_spv_hash = 0;
+    uint64_t fs_spv_hash = 0;
     VkPipeline real_compute_pipe = VK_NULL_HANDLE;
 
     SmPipelineLayout* layout = nullptr;
@@ -1693,6 +1695,7 @@ struct SmCommandBuffer {
     SmRenderPass* cur_rp = nullptr;
     SmFramebuffer* cur_fb = nullptr;
     VkRect2D cur_rp_area{};
+    uint32_t tap_rp_idx = 0;
     uint32_t cur_subpass = 0;
     uint32_t cur_view_mask = 0;
     uint32_t cur_view_index = 0;

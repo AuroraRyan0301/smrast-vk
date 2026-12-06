@@ -1,0 +1,515 @@
+#include "smrast_internal.h"
+#include "smrast_tap.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <unordered_set>
+#include <mutex>
+#include <algorithm>
+#include <unistd.h>
+#include <sys/stat.h>
+
+bool g_sm_tap_enabled = false;
+std::atomic<int> g_sm_tap_mode{0};
+
+namespace {
+
+constexpr uint64_t kTapMagic = 0x0031305041544D53ull; // "SMTAP01\0"
+constexpr VkDeviceSize kStagingCapacity = 512ull * 1024ull * 1024ull; // 512 MB staging pool
+
+struct TapCopySlot {
+    uint32_t rp_idx = 0;
+    uint32_t att_idx = 0; // 0..7 color, 0xFFFF depth, 0xFFFE pre_ui_midpass
+    uint32_t width = 0;
+    uint32_t height = 0;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    uint32_t bpp = 4;
+    VkDeviceSize offset = 0;
+    VkDeviceSize size = 0;
+    char tag[32]{};
+};
+
+struct TapRpLog {
+    uint32_t rp_idx = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t color_count = 0;
+    VkFormat color_fmts[SM_MAX_MRT]{};
+    bool color_swapchain[SM_MAX_MRT]{};
+    bool color_wrote[SM_MAX_MRT]{};
+    VkFormat depth_fmt = VK_FORMAT_UNDEFINED;
+    bool depth_wrote = false;
+    uint32_t draw_count = 0;
+    uint64_t vert_count = 0;
+    bool any_blend = false;
+    bool any_depth_write = false;
+    uint64_t first_vs = 0, first_fs = 0;
+    uint64_t last_vs = 0, last_fs = 0;
+    std::vector<uint64_t> uniq_fs;
+};
+
+struct TapState {
+    std::mutex mtx;
+    std::string dir;
+    bool inited = false;
+    bool continuous = false;
+    uint64_t auto_probe_frame = 0;
+
+    // Configured capture filters (env or tap.req)
+    int32_t preui_rp = -1;
+    uint64_t preui_first_fs = 0;
+    int32_t gbuf_rp = -1;
+    std::unordered_set<uint64_t> skip_fs;
+    std::unordered_set<uint64_t> skip_vs;
+
+    // Per-device staging buffer (lazily allocated)
+    SmDevice* dev = nullptr;
+    VkBuffer staging_buf = VK_NULL_HANDLE;
+    VkDeviceMemory staging_mem = VK_NULL_HANDLE;
+    uint8_t* staging_ptr = nullptr;
+    VkDeviceSize staging_used = 0;
+
+    // Active frame state
+    uint64_t frame_id = 0;
+    uint32_t next_rp_idx = 0;
+    bool preui_captured_this_frame = false;
+    std::vector<TapRpLog> rps;
+    std::vector<TapCopySlot> copies;
+};
+
+TapState g_tap;
+
+static void parse_hex_set(const char* s, std::unordered_set<uint64_t>& out) {
+    if (!s || !*s) return;
+    std::string str(s);
+    size_t pos = 0;
+    while (pos < str.size()) {
+        size_t comma = str.find(',', pos);
+        std::string tok = (comma == std::string::npos) ? str.substr(pos) : str.substr(pos, comma - pos);
+        if (!tok.empty()) {
+            uint64_t v = strtoull(tok.c_str(), nullptr, 16);
+            if (v) out.insert(v);
+        }
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+}
+
+static bool ensure_staging_locked(SmDevice* dev) {
+    if (g_tap.staging_buf && g_tap.dev == dev) return true;
+    if (!dev || !dev->real_dev || !dev->pd) return false;
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = kStagingCapacity;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (dev->fn.CreateBuffer(dev->real_dev, &bci, nullptr, &g_tap.staging_buf) != VK_SUCCESS)
+        return false;
+    VkMemoryRequirements mr{};
+    dev->fn.GetBufferMemoryRequirements(dev->real_dev, g_tap.staging_buf, &mr);
+    uint32_t mt = sm_find_mem_type(dev->pd, mr.memoryTypeBits,
+                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mt};
+    if (dev->fn.AllocateMemory(dev->real_dev, &mai, nullptr, &g_tap.staging_mem) != VK_SUCCESS) {
+        dev->fn.DestroyBuffer(dev->real_dev, g_tap.staging_buf, nullptr);
+        g_tap.staging_buf = VK_NULL_HANDLE;
+        return false;
+    }
+    dev->fn.BindBufferMemory(dev->real_dev, g_tap.staging_buf, g_tap.staging_mem, 0);
+    void* ptr = nullptr;
+    if (dev->fn.MapMemory(dev->real_dev, g_tap.staging_mem, 0, kStagingCapacity, 0, &ptr) != VK_SUCCESS) {
+        dev->fn.DestroyBuffer(dev->real_dev, g_tap.staging_buf, nullptr);
+        dev->fn.FreeMemory(dev->real_dev, g_tap.staging_mem, nullptr);
+        g_tap.staging_buf = VK_NULL_HANDLE;
+        g_tap.staging_mem = VK_NULL_HANDLE;
+        return false;
+    }
+    g_tap.staging_ptr = (uint8_t*)ptr;
+    g_tap.dev = dev;
+    g_tap.staging_used = 0;
+    fprintf(stderr, "[SmTap] Allocated %llu MB host-visible staging buffer\n",
+            (unsigned long long)(kStagingCapacity >> 20));
+    return true;
+}
+
+static bool record_image_copy_locked(SmCommandBuffer* scb, SmImage* im, uint32_t rp_idx, uint32_t att_idx,
+                                     bool is_depth, const char* tag) {
+    if (!scb || !im || !scb->dev || !scb->real_cb) return false;
+    if (!ensure_staging_locked(scb->dev)) return false;
+
+    uint32_t w = im->extent.width;
+    uint32_t h = im->extent.height;
+    uint32_t bpp = is_depth ? 4u : sm_format_bpp(im->format);
+    if (bpp == 0 || w == 0 || h == 0) return false;
+    VkDeviceSize bytes = (VkDeviceSize)w * (VkDeviceSize)h * (VkDeviceSize)bpp;
+    VkDeviceSize aligned_off = (g_tap.staging_used + 255ull) & ~255ull;
+    if (aligned_off + bytes > kStagingCapacity) return false;
+
+    auto* dev = scb->dev;
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                       VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                       VK_ACCESS_TRANSFER_READ_BIT};
+    dev->fn.CmdPipelineBarrier(scb->real_cb,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+
+    if (im->attach_buf && (im->attach_dirty || !im->real_img || !im->real_layout_inited || is_depth)) {
+        // Note: if msaa_scale > 1, attach_buf is 2W x 2H spatially packed; prefer real_img if resolved.
+        if (im->msaa_scale == 1u) {
+            VkBufferCopy cp{0, aligned_off, bytes};
+            dev->fn.CmdCopyBuffer(scb->real_cb, im->attach_buf, g_tap.staging_buf, 1, &cp);
+        } else {
+            return false;
+        }
+    } else if (im->real_img) {
+        VkImageAspectFlags aspect = is_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+        VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+            VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+            VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im->real_img,
+            {aspect, 0, 1, 0, 1}};
+        dev->fn.CmdPipelineBarrier(scb->real_cb,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &ib);
+        VkBufferImageCopy bic{};
+        bic.bufferOffset = aligned_off;
+        bic.imageSubresource = {aspect, 0, 0, 1};
+        bic.imageExtent = {w, h, 1};
+        dev->fn.CmdCopyImageToBuffer(scb->real_cb, im->real_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                     g_tap.staging_buf, 1, &bic);
+        ib.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        dev->fn.CmdPipelineBarrier(scb->real_cb,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 0, nullptr, 0, nullptr, 1, &ib);
+    } else {
+        return false;
+    }
+
+    TapCopySlot slot{};
+    slot.rp_idx = rp_idx;
+    slot.att_idx = att_idx;
+    slot.width = w;
+    slot.height = h;
+    slot.format = im->format;
+    slot.bpp = bpp;
+    slot.offset = aligned_off;
+    slot.size = bytes;
+    snprintf(slot.tag, sizeof(slot.tag), "%s", tag ? tag : "att");
+    g_tap.copies.push_back(slot);
+    g_tap.staging_used = aligned_off + bytes;
+    return true;
+}
+
+static void poll_req_file_locked() {
+    std::string req_path = g_tap.dir + "/tap.req";
+    if (access(req_path.c_str(), F_OK) != 0) return;
+    FILE* f = fopen(req_path.c_str(), "r");
+    std::string cmd;
+    if (f) {
+        char buf[512]{};
+        if (fgets(buf, sizeof(buf), f)) cmd = buf;
+        fclose(f);
+    }
+    unlink(req_path.c_str());
+    while (!cmd.empty() && (cmd.back() == '\n' || cmd.back() == '\r' || cmd.back() == ' ')) cmd.pop_back();
+    if (cmd.empty() || cmd == "probe") {
+        g_sm_tap_mode.store(1, std::memory_order_release);
+        fprintf(stderr, "[SmTap] Triggered PROBE for next frame\n");
+    } else if (cmd.rfind("capture", 0) == 0) {
+        g_sm_tap_mode.store(2, std::memory_order_release);
+        fprintf(stderr, "[SmTap] Triggered CAPTURE for next frame\n");
+    } else if (cmd.rfind("skip_fs ", 0) == 0) {
+        g_tap.skip_fs.clear();
+        parse_hex_set(cmd.c_str() + 8, g_tap.skip_fs);
+        fprintf(stderr, "[SmTap] Updated skip_fs count=%zu\n", g_tap.skip_fs.size());
+    } else if (cmd.rfind("skip_vs ", 0) == 0) {
+        g_tap.skip_vs.clear();
+        parse_hex_set(cmd.c_str() + 8, g_tap.skip_vs);
+        fprintf(stderr, "[SmTap] Updated skip_vs count=%zu\n", g_tap.skip_vs.size());
+    } else if (cmd.rfind("preui_fs ", 0) == 0) {
+        g_tap.preui_first_fs = strtoull(cmd.c_str() + 9, nullptr, 16);
+        fprintf(stderr, "[SmTap] Updated preui_first_fs=0x%llx\n", (unsigned long long)g_tap.preui_first_fs);
+    } else if (cmd.rfind("preui_rp ", 0) == 0) {
+        g_tap.preui_rp = atoi(cmd.c_str() + 9);
+        fprintf(stderr, "[SmTap] Updated preui_rp=%d\n", g_tap.preui_rp);
+    } else if (cmd.rfind("gbuf_rp ", 0) == 0) {
+        g_tap.gbuf_rp = atoi(cmd.c_str() + 8);
+        fprintf(stderr, "[SmTap] Updated gbuf_rp=%d\n", g_tap.gbuf_rp);
+    }
+}
+
+} // namespace
+
+uint64_t sm_tap_hash_spv(const uint32_t* words, size_t count) {
+    if (!words || count == 0) return 0;
+    uint64_t h = 14695981039346656037ull;
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(words);
+    size_t n = count * 4;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+void sm_tap_init_env() {
+    std::lock_guard<std::mutex> lk(g_tap.mtx);
+    if (g_tap.inited) return;
+    g_tap.inited = true;
+    const char* d = getenv("SMRAST_TAP_DIR");
+    if (!d || !*d) return;
+    g_tap.dir = d;
+    mkdir(g_tap.dir.c_str(), 0755);
+    g_sm_tap_enabled = true;
+    if (const char* s = getenv("SMRAST_TAP_CONTINUOUS")) g_tap.continuous = (atoi(s) != 0);
+    if (const char* s = getenv("SMRAST_TAP_AUTO_PROBE_FRAME")) g_tap.auto_probe_frame = strtoull(s, nullptr, 10);
+    if (const char* s = getenv("SMRAST_TAP_PREUI_RP")) g_tap.preui_rp = atoi(s);
+    if (const char* s = getenv("SMRAST_TAP_GBUF_RP")) g_tap.gbuf_rp = atoi(s);
+    if (const char* s = getenv("SMRAST_TAP_PREUI_FS")) g_tap.preui_first_fs = strtoull(s, nullptr, 16);
+    parse_hex_set(getenv("SMRAST_TAP_SKIP_FS"), g_tap.skip_fs);
+    parse_hex_set(getenv("SMRAST_TAP_SKIP_VS"), g_tap.skip_vs);
+    if (g_tap.continuous) g_sm_tap_mode.store(2, std::memory_order_release);
+    fprintf(stderr, "[SmTap] Enabled dir=%s continuous=%d auto_probe_frame=%llu preui_rp=%d preui_fs=0x%llx gbuf_rp=%d skip_fs=%zu skip_vs=%zu\n",
+            g_tap.dir.c_str(), (int)g_tap.continuous, (unsigned long long)g_tap.auto_probe_frame,
+            g_tap.preui_rp, (unsigned long long)g_tap.preui_first_fs, g_tap.gbuf_rp,
+            g_tap.skip_fs.size(), g_tap.skip_vs.size());
+}
+
+void sm_tap_destroy_device(SmDevice* dev) {
+    std::lock_guard<std::mutex> lk(g_tap.mtx);
+    if (!dev || g_tap.dev != dev) return;
+    if (g_tap.staging_mem) {
+        dev->fn.UnmapMemory(dev->real_dev, g_tap.staging_mem);
+        dev->fn.FreeMemory(dev->real_dev, g_tap.staging_mem, nullptr);
+        g_tap.staging_mem = VK_NULL_HANDLE;
+    }
+    if (g_tap.staging_buf) {
+        dev->fn.DestroyBuffer(dev->real_dev, g_tap.staging_buf, nullptr);
+        g_tap.staging_buf = VK_NULL_HANDLE;
+    }
+    g_tap.staging_ptr = nullptr;
+    g_tap.dev = nullptr;
+}
+
+void sm_tap_on_begin_rp(SmCommandBuffer* scb) {
+    int mode = g_sm_tap_mode.load(std::memory_order_acquire);
+    if (mode == 0 || !scb || !scb->cur_rp || !scb->cur_fb) return;
+    std::lock_guard<std::mutex> lk(g_tap.mtx);
+    TapRpLog log{};
+    log.rp_idx = g_tap.next_rp_idx++;
+    log.width = scb->cur_rp_area.extent.width;
+    log.height = scb->cur_rp_area.extent.height;
+    const auto* rp = scb->cur_rp;
+    const auto* fb = scb->cur_fb;
+    uint32_t cc = std::min(rp->color_attach_count, (uint32_t)SM_MAX_MRT);
+    log.color_count = cc;
+    for (uint32_t i = 0; i < cc; ++i) {
+        int aidx = rp->color_attach_idxs[i];
+        if (aidx >= 0 && (size_t)aidx < fb->attachments.size() && fb->attachments[aidx] && fb->attachments[aidx]->image) {
+            SmImage* im = fb->attachments[aidx]->image;
+            log.color_fmts[i] = im->format;
+            log.color_swapchain[i] = im->is_swapchain;
+        }
+    }
+    if (rp->depth_attach_idx >= 0 && (size_t)rp->depth_attach_idx < fb->attachments.size() &&
+        fb->attachments[rp->depth_attach_idx] && fb->attachments[rp->depth_attach_idx]->image) {
+        log.depth_fmt = fb->attachments[rp->depth_attach_idx]->image->format;
+    }
+    scb->tap_rp_idx = log.rp_idx;
+    g_tap.rps.push_back(std::move(log));
+}
+
+bool sm_tap_on_draw(SmCommandBuffer* scb, uint32_t vert_or_idx_cnt, uint32_t inst_cnt, bool /*indexed*/, void (*flush_fn)(SmCommandBuffer*, bool)) {
+    if (!scb || !scb->cur_gfx_pipe) return false;
+    SmPipeline* sp = scb->cur_gfx_pipe;
+
+    // Fast skip-hash check (works even when mode == 0 for replay draw filtering!)
+    if (!g_tap.skip_fs.empty() || !g_tap.skip_vs.empty()) {
+        std::lock_guard<std::mutex> lk(g_tap.mtx);
+        if (sp->fs_spv_hash && g_tap.skip_fs.count(sp->fs_spv_hash)) return true;
+        if (sp->vs_spv_hash && g_tap.skip_vs.count(sp->vs_spv_hash)) return true;
+    }
+
+    int mode = g_sm_tap_mode.load(std::memory_order_acquire);
+    if (mode == 0) return false;
+
+    bool do_preui = false;
+    {
+        std::lock_guard<std::mutex> lk(g_tap.mtx);
+        if (g_tap.preui_first_fs != 0 && sp->fs_spv_hash == g_tap.preui_first_fs &&
+            !g_tap.preui_captured_this_frame && scb->cur_rp && scb->cur_fb) {
+            g_tap.preui_captured_this_frame = true;
+            do_preui = true;
+        }
+    }
+    if (do_preui) {
+        if (flush_fn) flush_fn(scb, false);
+        std::lock_guard<std::mutex> lk(g_tap.mtx);
+        int aidx = (scb->cur_rp->color_attach_count > 0) ? scb->cur_rp->color_attach_idxs[0] : -1;
+        if (aidx >= 0 && (size_t)aidx < scb->cur_fb->attachments.size() && scb->cur_fb->attachments[aidx]) {
+            SmImage* im = scb->cur_fb->attachments[aidx]->image;
+            record_image_copy_locked(scb, im, scb->tap_rp_idx, 0xFFFEu, false, "preui");
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(g_tap.mtx);
+
+    if (scb->tap_rp_idx < g_tap.rps.size()) {
+        auto& log = g_tap.rps[scb->tap_rp_idx];
+        log.draw_count++;
+        log.vert_count += (uint64_t)vert_or_idx_cnt * (uint64_t)std::max(1u, inst_cnt);
+        if (sp->blend_enable[0]) log.any_blend = true;
+        if (sp->depth_write && sp->depth_test) log.any_depth_write = true;
+        if (log.draw_count == 1) {
+            log.first_vs = sp->vs_spv_hash;
+            log.first_fs = sp->fs_spv_hash;
+        }
+        log.last_vs = sp->vs_spv_hash;
+        log.last_fs = sp->fs_spv_hash;
+        if (sp->fs_spv_hash && log.uniq_fs.size() < 32 &&
+            std::find(log.uniq_fs.begin(), log.uniq_fs.end(), sp->fs_spv_hash) == log.uniq_fs.end()) {
+            log.uniq_fs.push_back(sp->fs_spv_hash);
+        }
+    }
+    return false;
+}
+
+void sm_tap_on_end_rp(SmCommandBuffer* scb) {
+    int mode = g_sm_tap_mode.load(std::memory_order_acquire);
+    if (mode == 0 || !scb || !scb->cur_rp || !scb->cur_fb) return;
+
+    std::lock_guard<std::mutex> lk(g_tap.mtx);
+    uint32_t rp_idx = scb->tap_rp_idx;
+    if (rp_idx >= g_tap.rps.size()) return;
+    auto& log = g_tap.rps[rp_idx];
+
+    const auto* rp = scb->cur_rp;
+    const auto* fb = scb->cur_fb;
+    uint32_t cc = std::min(rp->color_attach_count, (uint32_t)SM_MAX_MRT);
+    for (uint32_t i = 0; i < cc; ++i) log.color_wrote[i] = scb->pass_wrote_col[i];
+    log.depth_wrote = scb->pass_wrote_dep;
+
+    bool full_res = (log.width >= 1280u && log.height >= 720u);
+    bool dump_all = (mode == 1 && full_res && log.draw_count > 0);
+    bool dump_preui = (mode == 2 && g_tap.preui_rp >= 0 && (int32_t)rp_idx == g_tap.preui_rp);
+    bool dump_gbuf = (mode == 2 && g_tap.gbuf_rp >= 0 && (int32_t)rp_idx == g_tap.gbuf_rp);
+
+    if (!dump_all && !dump_preui && !dump_gbuf) return;
+
+    for (uint32_t i = 0; i < cc; ++i) {
+        if (!scb->pass_wrote_col[i] && !dump_preui && !dump_gbuf) continue;
+        int aidx = rp->color_attach_idxs[i];
+        if (aidx < 0 || (size_t)aidx >= fb->attachments.size() || !fb->attachments[aidx]) continue;
+        SmImage* im = fb->attachments[aidx]->image;
+        if (!im || im->extent.width < 640u) continue;
+        char tag[32];
+        if (dump_preui && i == 0) snprintf(tag, sizeof(tag), "preui");
+        else if (dump_gbuf) snprintf(tag, sizeof(tag), "gbuf_c%u", i);
+        else snprintf(tag, sizeof(tag), "rp%03u_c%u", rp_idx, i);
+        record_image_copy_locked(scb, im, rp_idx, i, false, tag);
+    }
+
+    if ((dump_all || dump_gbuf) && rp->depth_attach_idx >= 0 &&
+        (size_t)rp->depth_attach_idx < fb->attachments.size() && fb->attachments[rp->depth_attach_idx]) {
+        SmImage* dim = fb->attachments[rp->depth_attach_idx]->image;
+        if (dim && dim->extent.width >= 640u && (scb->pass_wrote_dep || dump_gbuf)) {
+            char tag[32];
+            snprintf(tag, sizeof(tag), dump_gbuf ? "gbuf_depth" : "rp%03u_depth", rp_idx);
+            record_image_copy_locked(scb, dim, rp_idx, 0xFFFFu, true, tag);
+        }
+    }
+}
+
+void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
+    if (!g_sm_tap_enabled) return;
+    std::lock_guard<std::mutex> lk(g_tap.mtx);
+    uint64_t fid = sc ? sc->present_frames : g_tap.frame_id;
+    int mode = g_sm_tap_mode.load(std::memory_order_acquire);
+
+    if (mode != 0 && (!g_tap.rps.empty() || !g_tap.copies.empty())) {
+        if (q && q->dev) {
+            std::lock_guard<std::mutex> qlk(q->mtx);
+            q->dev->fn.QueueWaitIdle(q->real_q);
+        }
+
+        // 1. Write pass_map JSON on probe frames
+        if (mode == 1) {
+            char jpath[512];
+            snprintf(jpath, sizeof(jpath), "%s/pass_map_f%06llu.json", g_tap.dir.c_str(), (unsigned long long)fid);
+            FILE* jf = fopen(jpath, "w");
+            if (jf) {
+                fprintf(jf, "{\"frame_id\":%llu,\"rp_count\":%zu,\"copies\":%zu,\"rps\":[\n",
+                        (unsigned long long)fid, g_tap.rps.size(), g_tap.copies.size());
+                for (size_t i = 0; i < g_tap.rps.size(); ++i) {
+                    const auto& r = g_tap.rps[i];
+                    fprintf(jf, "  {\"rp\":%u,\"w\":%u,\"h\":%u,\"cc\":%u,\"draws\":%u,\"verts\":%llu,"
+                                "\"blend\":%d,\"dwrite\":%d,\"dfmt\":%u,\"dwrote\":%d,"
+                                "\"first_vs\":\"%016llx\",\"first_fs\":\"%016llx\","
+                                "\"last_vs\":\"%016llx\",\"last_fs\":\"%016llx\",\"cfmts\":[",
+                            r.rp_idx, r.width, r.height, r.color_count, r.draw_count,
+                            (unsigned long long)r.vert_count, (int)r.any_blend, (int)r.any_depth_write,
+                            (unsigned)r.depth_fmt, (int)r.depth_wrote,
+                            (unsigned long long)r.first_vs, (unsigned long long)r.first_fs,
+                            (unsigned long long)r.last_vs, (unsigned long long)r.last_fs);
+                    for (uint32_t c = 0; c < r.color_count; ++c)
+                        fprintf(jf, "%s%u", c ? "," : "", (unsigned)r.color_fmts[c]);
+                    fprintf(jf, "],\"cswap\":[");
+                    for (uint32_t c = 0; c < r.color_count; ++c)
+                        fprintf(jf, "%s%d", c ? "," : "", (int)r.color_swapchain[c]);
+                    fprintf(jf, "],\"uniq_fs\":[");
+                    for (size_t u = 0; u < r.uniq_fs.size(); ++u)
+                        fprintf(jf, "%s\"%016llx\"", u ? "," : "", (unsigned long long)r.uniq_fs[u]);
+                    fprintf(jf, "]}%s\n", (i + 1 < g_tap.rps.size()) ? "," : "");
+                }
+                fprintf(jf, "]}\n");
+                fclose(jf);
+                fprintf(stderr, "[SmTap] Wrote %s (%zu RPs, %zu planes, %.1f MB)\n",
+                        jpath, g_tap.rps.size(), g_tap.copies.size(), (double)g_tap.staging_used / (1024.0 * 1024.0));
+            }
+        }
+
+        // 2. Write captured binary planes
+        if (g_tap.staging_ptr) {
+            for (const auto& s : g_tap.copies) {
+                char bpath[512];
+                snprintf(bpath, sizeof(bpath), "%s/f%06llu_%s_fmt%u.bin",
+                         g_tap.dir.c_str(), (unsigned long long)fid, s.tag, (unsigned)s.format);
+                FILE* bf = fopen(bpath, "wb");
+                if (bf) {
+                    SmTapFileHeader hdr{kTapMagic, fid, s.rp_idx, s.att_idx, s.width, s.height, (uint32_t)s.format, s.bpp};
+                    fwrite(&hdr, sizeof(hdr), 1, bf);
+                    fwrite(g_tap.staging_ptr + s.offset, 1, (size_t)s.size, bf);
+                    fclose(bf);
+                }
+            }
+        }
+
+        g_tap.rps.clear();
+        g_tap.copies.clear();
+        g_tap.staging_used = 0;
+        g_tap.next_rp_idx = 0;
+        g_tap.preui_captured_this_frame = false;
+
+        if (!g_tap.continuous) {
+            g_sm_tap_mode.store(0, std::memory_order_release);
+        }
+    } else {
+        g_tap.rps.clear();
+        g_tap.copies.clear();
+        g_tap.staging_used = 0;
+        g_tap.next_rp_idx = 0;
+        g_tap.preui_captured_this_frame = false;
+    }
+
+    g_tap.frame_id = fid + 1;
+    if (g_tap.auto_probe_frame != 0 && g_tap.frame_id == g_tap.auto_probe_frame) {
+        g_sm_tap_mode.store(1, std::memory_order_release);
+        fprintf(stderr, "[SmTap] Auto-probe armed for frame %llu\n", (unsigned long long)g_tap.frame_id);
+    }
+    poll_req_file_locked();
+}

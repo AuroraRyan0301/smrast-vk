@@ -1,0 +1,44 @@
+#pragma once
+#include <cstdint>
+#include <atomic>
+#include <vulkan/vulkan.h>
+
+struct SmDevice;
+struct SmCommandBuffer;
+struct SmPipeline;
+struct SmQueue;
+struct SmSwapchain;
+struct SmImage;
+
+// Fast-path global flag: false unless SMRAST_TAP_DIR is set in environment.
+extern bool g_sm_tap_enabled;
+extern std::atomic<int> g_sm_tap_mode; // 0=idle, 1=probe, 2=capture
+
+// 32-byte binary header prepended to every dumped plane (.bin)
+struct SmTapFileHeader {
+    uint64_t magic;      // 0x0031305041544D53ull ("SMTAP01\0")
+    uint64_t frame_id;
+    uint32_t rp_idx;
+    uint32_t att_idx;    // 0..7 color attachment, 0xFFFF = depth, 0xFFFE = pre_ui_midpass
+    uint32_t width;
+    uint32_t height;
+    uint32_t vk_format;
+    uint32_t bpp;
+};
+static_assert(sizeof(SmTapFileHeader) == 40, "SmTapFileHeader size");
+
+uint64_t sm_tap_hash_spv(const uint32_t* words, size_t count);
+
+// Lifecycle
+void sm_tap_init_env();
+void sm_tap_destroy_device(SmDevice* dev);
+
+// Recording hooks (called only when __builtin_expect(g_sm_tap_enabled, 0))
+void sm_tap_on_begin_rp(SmCommandBuffer* scb);
+// Returns true if this draw should be skipped (e.g. skip-hash filter).
+// Also triggers mid-pass Pre-UI snapshot right BEFORE the first UI draw when configured.
+bool sm_tap_on_draw(SmCommandBuffer* scb, uint32_t vert_or_idx_cnt, uint32_t inst_cnt, bool indexed, void (*flush_fn)(SmCommandBuffer*, bool));
+void sm_tap_on_end_rp(SmCommandBuffer* scb);
+
+// Present hook: flushes captured staging buffers to disk and polls tap.req for next frame.
+void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* present_img);

@@ -4,6 +4,7 @@
 // while passing Compute Shaders, HBM3 Memory, Buffers, Hardware Textures/Samplers, and DMA straight through!
 
 #include "smrast_internal.h"
+#include "smrast_tap.h"
 #include <dlfcn.h>
 #include <pthread.h>
 #include <sys/syscall.h>
@@ -481,6 +482,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateInstance(
         g_sm_diag_en = true;
         g_sm_prof_en = true;
     }
+    sm_tap_init_env();
     const char* backend_path = getenv("SMRAST_BACKEND_ICD");
     void* dl = nullptr;
     if (backend_path && backend_path[0]) {
@@ -1645,6 +1647,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_DestroyDevice(VkDevice device, const VkAllo
     auto* dev = reinterpret_cast<SmDevice*>(device);
     if (!dev) return;
     sm_stop_async_compiler(dev);
+    sm_tap_destroy_device(dev);
     sm_save_internal_pipe_cache(dev);
     if (getenv("SMRAST_DEBUG_DISPATCH") != nullptr) {
         fprintf(stderr,
@@ -5620,6 +5623,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateGraphicsPipelines(
         const std::vector<uint32_t>* tes_spv_ptr = tes_mod ? &tes_mod->spirv : (!tes_inline_spv.empty() ? &tes_inline_spv : nullptr);
         const std::vector<uint32_t>* gs_spv_ptr  = gs_mod  ? &gs_mod->spirv  : (!gs_inline_spv.empty()  ? &gs_inline_spv  : nullptr);
         const std::vector<uint32_t>* fs_spv_ptr  = fs_mod  ? &fs_mod->spirv  : (!fs_inline_spv.empty()  ? &fs_inline_spv  : nullptr);
+        if (vs_spv_ptr) sp->vs_spv_hash = sm_tap_hash_spv(vs_spv_ptr->data(), vs_spv_ptr->size());
+        if (fs_spv_ptr) sp->fs_spv_hash = sm_tap_hash_spv(fs_spv_ptr->data(), fs_spv_ptr->size());
         if (gci.pMultisampleState && gci.pMultisampleState->sampleShadingEnable == VK_TRUE &&
             gci.pMultisampleState->minSampleShading > 0.0f) {
             sp->sample_shading = true;
@@ -8542,12 +8547,14 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdBeginRenderPass(
             dep_img ? (int)dep_img->format : -1, clear_mask);
     sm_begin_pass_clear_mrt(scb, col_imgs, dep_img, fb->width, fb->height, clear_mask, clear_words, clear_depth, clear_stencil);
     sm_sync_subpass_inputs(scb);
+    if (__builtin_expect(g_sm_tap_enabled, 0)) sm_tap_on_begin_rp(scb);
 }
 
 static VKAPI_ATTR void VKAPI_CALL sm_CmdEndRenderPass(VkCommandBuffer cb) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
     sm_flush_draw_batch(scb);
     sm_resolve_subpass_attachments(scb);
+    if (__builtin_expect(g_sm_tap_enabled, 0)) sm_tap_on_end_rp(scb);
     if (scb->cur_rp && scb->cur_fb) {
         bool is_multiview = (scb->cur_view_mask != 0u);
         SmSyncJob jobs[12];
@@ -18343,6 +18350,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdDraw(VkCommandBuffer cb, uint32_t vc, ui
         scb->sec_cmds.push_back(std::move(c));
         return;
     }
+    if (__builtin_expect(g_sm_tap_enabled, 0) && sm_tap_on_draw(scb, vc, ic, false, sm_flush_draw_batch)) return;
     if (sm_try_split_non_opaque_draw(scb, vc, ic, fv, 0, fi, false)) return;
     sm_execute_draw_compute(scb, vc, ic, fv, 0, fi, false);
 }
@@ -18353,6 +18361,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdDrawIndexed(VkCommandBuffer cb, uint32_t
         scb->sec_cmds.push_back(std::move(c));
         return;
     }
+    if (__builtin_expect(g_sm_tap_enabled, 0) && sm_tap_on_draw(scb, idxc, ic, true, sm_flush_draw_batch)) return;
     if (sm_try_split_non_opaque_draw(scb, idxc, ic, fidx, voff, fi, true)) return;
     sm_execute_draw_compute(scb, idxc, ic, fidx, voff, fi, true);
 }
@@ -20469,6 +20478,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_QueuePresentKHR(VkQueue queue, const Vk
             uint32_t wc = (!sem_fused && pi->waitSemaphoreCount > 0 && pi->waitSemaphoreCount <= 8u) ? pi->waitSemaphoreCount : 0u;
             if (wc > 0) sem_fused = true;
             sm_wsi_blit_to_surface(sc, sc->images[idx], q, wc, wc ? pi->pWaitSemaphores : nullptr);
+            if (__builtin_expect(g_sm_tap_enabled, 0)) sm_tap_on_present(q, sc, sc->images[idx]);
         }
         if (pi->pResults) pi->pResults[i] = VK_SUCCESS;
         SM_GRAPH("PRESENT");
