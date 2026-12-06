@@ -475,7 +475,7 @@ void sm_tap_destroy_device(SmDevice* dev) {
 
 void sm_tap_on_begin_rp(SmCommandBuffer* scb) {
     int mode = g_sm_tap_mode.load(std::memory_order_acquire);
-    if (mode == 0 || !scb) return;
+    if ((mode == 0 && !g_tap.pass2_active) || !scb) return;
     if (!scb->in_dyn_rendering && (!scb->cur_rp || !scb->cur_fb)) return;
     std::lock_guard<std::mutex> lk(g_tap.mtx);
     TapRpLog log{};
@@ -551,7 +551,7 @@ bool sm_tap_on_draw(SmCommandBuffer* scb, uint32_t vert_or_idx_cnt, uint32_t ins
     }
 
     int mode = g_sm_tap_mode.load(std::memory_order_acquire);
-    if (mode == 0) return false;
+    if (mode == 0 && !g_tap.pass2_active) return false;
 
     bool do_preui = false;
     {
@@ -662,7 +662,7 @@ void sm_tap_stamp_vis_ids(SmCommandBuffer* scb, uint32_t slot_idx, uint32_t W, u
 
 void sm_tap_on_end_rp(SmCommandBuffer* scb) {
     int mode = g_sm_tap_mode.load(std::memory_order_acquire);
-    if (mode == 0 || !scb) return;
+    if ((mode == 0 && !g_tap.pass2_active) || !scb) return;
     if (!scb->in_dyn_rendering && (!scb->cur_rp || !scb->cur_fb)) return;
 
     std::lock_guard<std::mutex> lk(g_tap.mtx);
@@ -695,7 +695,7 @@ void sm_tap_on_end_rp(SmCommandBuffer* scb) {
 
     bool full_res = (log.width >= 1280u && log.height >= 720u);
     bool dump_all = (mode == 1 && full_res && log.draw_count > 0);
-    bool cap_mode = (mode == 2 || mode == 3);
+    bool cap_mode = (mode == 2 || mode == 3 || g_tap.pass2_active);
     bool dump_preui = (cap_mode && full_res && log.draw_count > 0 &&
         ((g_tap.preui_rp >= 0 && (int32_t)rp_idx == g_tap.preui_rp) ||
          (g_tap.preui_rp < 0 && g_tap.preui_first_fs == 0 && cc == 2 && log.color_fmts[0] == VK_FORMAT_R8G8B8A8_UNORM && log.color_fmts[1] == VK_FORMAT_R8G8B8A8_UNORM)));
@@ -868,13 +868,23 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
             fprintf(stderr, "[SmTap] Frame %llu DUAL warmup done (remaining unsubmitted CBs=%zu); next frame will run Pass 2 (vis) + Pass 3 (hidden)\n",
                     (unsigned long long)fid, g_tap.dual_cbs.size());
         } else if (mode == 3 && g_tap.dual_replay_fn && !g_tap.dual_submit_order.empty()) {
-            std::vector<const std::vector<SmSecCmd>*> ordered;
-            ordered.reserve(g_tap.dual_submit_order.size());
+            // Stop mirroring new CBs immediately so background threads cannot mutate dual_cbs during Pass 2/3!
+            if (!g_tap.continuous) g_sm_tap_mode.store(0, std::memory_order_release);
+            // Take local owned copies of the submitted CBs (zero dangling pointers if dual_cbs is cleared/rehashed!)
+            std::vector<std::vector<SmSecCmd>> owned_cbs;
+            std::unordered_set<SmCommandBuffer*> seen_cb;
             for (SmCommandBuffer* cb : g_tap.dual_submit_order) {
+                if (!seen_cb.insert(cb).second) continue;
                 auto it = g_tap.dual_cbs.find(cb);
-                if (it != g_tap.dual_cbs.end() && !it->second.empty()) ordered.push_back(&it->second);
+                if (it != g_tap.dual_cbs.end() && !it->second.empty()) owned_cbs.push_back(std::move(it->second));
             }
-            if (!ordered.empty()) {
+            g_tap.dual_cbs.clear();
+            g_tap.dual_submit_order.clear();
+
+            if (!owned_cbs.empty()) {
+                std::vector<const std::vector<SmSecCmd>*> ordered;
+                ordered.reserve(owned_cbs.size());
+                for (const auto& v : owned_cbs) ordered.push_back(&v);
                 auto replay_fn = g_tap.dual_replay_fn;
                 auto run_pass = [&](bool apply_skip, const char* suffix) {
                     g_tap.pass2_active = true;
@@ -912,9 +922,6 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
                 g_tap.staging_used = 0; g_tap.next_rp_idx = 0; g_tap.next_draw_id = 0;
                 g_tap.preui_captured_this_frame = false; g_tap.id_buf_cleared_this_frame = false;
             }
-            g_tap.dual_cbs.clear();
-            g_tap.dual_submit_order.clear();
-            if (!g_tap.continuous) g_sm_tap_mode.store(0, std::memory_order_release);
         } else if (!g_tap.continuous && mode != 0) {
             g_sm_tap_mode.store(0, std::memory_order_release);
         }
