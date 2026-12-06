@@ -885,6 +885,28 @@ void sm_calllog_on_copy_buf(SmCommandBuffer* /*scb*/, SmBuffer* src, SmBuffer* d
     if (!g_sm_calllog_enabled || !src || !dst || !regions || region_cnt == 0) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     if (!g_cl.recording) return;
+    // Capture exact copied slice of mapped staging source into deduplicated pool BEFORE CB submit!
+    if (src->bound_mem) {
+        auto mit = g_cl.mapped.find(src->bound_mem);
+        if (mit != g_cl.mapped.end() && mit->second.host_ptr) {
+            const auto& r = mit->second;
+            for (uint32_t i = 0; i < region_cnt; ++i) {
+                VkDeviceSize abs_off = src->bound_off + regions[i].srcOffset;
+                VkDeviceSize sz = regions[i].size;
+                if (sz > 0 && sz <= 64ull * 1024ull * 1024ull && abs_off >= r.offset && (abs_off + sz) <= (r.offset + r.size)) {
+                    const uint8_t* ptr = r.host_ptr + (abs_off - r.offset);
+                    Hash128 h = store_pool_blob_locked(ptr, (size_t)sz, "mem");
+                    append_u8(g_cl.cur_stream, SMCL_OP_POOL_BLOB_REF);
+                    append_u64(g_cl.cur_stream, (uint64_t)(uintptr_t)src->bound_mem);
+                    append_u64(g_cl.cur_stream, abs_off);
+                    append_u64(g_cl.cur_stream, sz);
+                    append_u64(g_cl.cur_stream, h.h0);
+                    append_u64(g_cl.cur_stream, h.h1);
+                    g_cl.frame_buf_delta_bytes += sz;
+                }
+            }
+        }
+    }
     auto& s = active_sink_locked();
     append_u8(s, SMCL_OP_COPY_BUF);
     append_u64(s, (uint64_t)(uintptr_t)src->real_buf);
@@ -901,6 +923,39 @@ void sm_calllog_on_copy_buf_to_img(SmCommandBuffer* /*scb*/, SmBuffer* src, SmIm
     if (!g_sm_calllog_enabled || !src || !dst || !regions || region_cnt == 0) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     if (!g_cl.recording) return;
+    // Capture exact copied texture upload slice of mapped staging source into deduplicated pool!
+    if (src->bound_mem) {
+        auto mit = g_cl.mapped.find(src->bound_mem);
+        if (mit != g_cl.mapped.end() && mit->second.host_ptr) {
+            const auto& r = mit->second;
+            for (uint32_t i = 0; i < region_cnt; ++i) {
+                uint32_t rw = regions[i].bufferRowLength ? regions[i].bufferRowLength : regions[i].imageExtent.width;
+                uint32_t rh = regions[i].bufferImageHeight ? regions[i].bufferImageHeight : regions[i].imageExtent.height;
+                uint32_t layers = std::max(1u, regions[i].imageSubresource.layerCount);
+                uint32_t depth = std::max(1u, regions[i].imageExtent.depth);
+                // Conservative upper bound (<=16 bytes/px for RGBA32F, clamped to mapped buffer remaining)
+                VkDeviceSize abs_off = src->bound_off + regions[i].bufferOffset;
+                VkDeviceSize est_sz = (VkDeviceSize)rw * rh * depth * layers * 4ull;
+                if (dst->format >= VK_FORMAT_R16G16B16A16_UNORM && dst->format <= VK_FORMAT_R16G16B16A16_SFLOAT) est_sz *= 2ull;
+                else if (dst->format >= VK_FORMAT_R32G32B32A32_UINT && dst->format <= VK_FORMAT_R32G32B32A32_SFLOAT) est_sz *= 4ull;
+                if (abs_off >= r.offset && abs_off < r.offset + r.size) {
+                    VkDeviceSize max_avail = (r.offset + r.size) - abs_off;
+                    VkDeviceSize sz = std::min(est_sz, std::min(max_avail, 64ull * 1024ull * 1024ull));
+                    if (sz > 0) {
+                        const uint8_t* ptr = r.host_ptr + (abs_off - r.offset);
+                        Hash128 h = store_pool_blob_locked(ptr, (size_t)sz, "mem");
+                        append_u8(g_cl.cur_stream, SMCL_OP_POOL_BLOB_REF);
+                        append_u64(g_cl.cur_stream, (uint64_t)(uintptr_t)src->bound_mem);
+                        append_u64(g_cl.cur_stream, abs_off);
+                        append_u64(g_cl.cur_stream, sz);
+                        append_u64(g_cl.cur_stream, h.h0);
+                        append_u64(g_cl.cur_stream, h.h1);
+                        g_cl.frame_buf_delta_bytes += sz;
+                    }
+                }
+            }
+        }
+    }
     auto& s = active_sink_locked();
     append_u8(s, SMCL_OP_COPY_BUF_TO_IMG);
     append_u64(s, (uint64_t)(uintptr_t)src->real_buf);
