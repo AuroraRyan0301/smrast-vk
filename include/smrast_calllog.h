@@ -58,6 +58,7 @@ enum SmClOp : uint8_t {
     SMCL_OP_SUBMIT_CB_INLINE    = 0x50, // raw_len + serialized SmSecCmd[]
     SMCL_OP_SUBMIT_CB_POOL      = 0x51, // 128-bit pool hash (.cb.zst) + raw_len (content-addressed CB dedup!)
     SMCL_OP_PRESENT             = 0x52, // present_img_id, w, h, fmt
+    SMCL_OP_CREATE_BUF_VIEW     = 0x53, // bv_id, buf_id, fmt, offset, range
 };
 
 // Lifecycle
@@ -74,6 +75,7 @@ void sm_calllog_on_create_image(VkImage img, const VkImageCreateInfo* ci);
 void sm_calllog_on_bind_image_mem(VkImage img, VkDeviceMemory mem, VkDeviceSize offset);
 void sm_calllog_on_swapchain_image(VkImage img, VkFormat fmt, uint32_t w, uint32_t h);
 void sm_calllog_on_create_image_view(VkImageView view, const VkImageViewCreateInfo* ci);
+void sm_calllog_on_create_buffer_view(VkBufferView bv, const VkBufferViewCreateInfo* ci);
 void sm_calllog_on_create_sampler(VkSampler samp, const VkSamplerCreateInfo* ci);
 void sm_calllog_on_shader_module(uint64_t mod_handle, const uint32_t* code, size_t code_bytes);
 void sm_calllog_on_create_dsl(VkDescriptorSetLayout dsl, const VkDescriptorSetLayoutCreateInfo* ci);

@@ -6718,6 +6718,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateBufferView(VkDevice d, const VkBu
         VkDeviceSize bve = (ci->range == VK_WHOLE_SIZE) ? UINT64_MAX : (ci->offset + ci->range);
         uint64_t rid = dev->next_res_id.fetch_add(1, std::memory_order_relaxed);
         dev->buf_view_meta[*bv] = {sb, ci->offset, bve, rid, {0u, 0u, 0u}, sm_format_tbuf_kind(ci->format)};
+        if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_create_buffer_view(*bv, ci);
         sb->live_bviews.push_back(*bv);
     }
     return r;

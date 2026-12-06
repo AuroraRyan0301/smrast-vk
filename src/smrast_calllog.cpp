@@ -620,6 +620,18 @@ void sm_calllog_on_create_image_view(VkImageView view, const VkImageViewCreateIn
     g_cl.init_dirty = true;
 }
 
+void sm_calllog_on_create_buffer_view(VkBufferView bv, const VkBufferViewCreateInfo* ci) {
+    if (!g_sm_calllog_enabled || !bv || !ci) return;
+    std::lock_guard<std::mutex> lk(g_cl.mtx);
+    append_u8(g_cl.init_stream, SMCL_OP_CREATE_BUF_VIEW);
+    append_u64(g_cl.init_stream, (uint64_t)(uintptr_t)bv);
+    append_u64(g_cl.init_stream, (uint64_t)(uintptr_t)ci->buffer);
+    append_u32(g_cl.init_stream, (uint32_t)ci->format);
+    append_u64(g_cl.init_stream, ci->offset);
+    append_u64(g_cl.init_stream, ci->range);
+    g_cl.init_dirty = true;
+}
+
 void sm_calllog_on_create_sampler(VkSampler samp, const VkSamplerCreateInfo* ci) {
     if (!g_sm_calllog_enabled || !samp || !ci) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
@@ -816,6 +828,7 @@ void sm_calllog_on_update_ds(uint32_t write_cnt, const VkWriteDescriptorSet* wri
         uint8_t kind = 0;
         if (w.pBufferInfo) kind = 1;
         else if (w.pImageInfo) kind = 2;
+        else if (w.pTexelBufferView) kind = 3;
         append_u8(dst, kind);
         if (kind == 1) {
             for (uint32_t k = 0; k < w.descriptorCount; ++k) {
@@ -828,6 +841,10 @@ void sm_calllog_on_update_ds(uint32_t write_cnt, const VkWriteDescriptorSet* wri
                 append_u64(dst, (uint64_t)(uintptr_t)w.pImageInfo[k].sampler);
                 append_u64(dst, (uint64_t)(uintptr_t)w.pImageInfo[k].imageView);
                 append_u32(dst, (uint32_t)w.pImageInfo[k].imageLayout);
+            }
+        } else if (kind == 3) {
+            for (uint32_t k = 0; k < w.descriptorCount; ++k) {
+                append_u64(dst, (uint64_t)(uintptr_t)w.pTexelBufferView[k]);
             }
         }
     }

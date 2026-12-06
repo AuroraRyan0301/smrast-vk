@@ -155,12 +155,13 @@ struct VkReplayEngine {
     DECL_VK(AllocateMemory); DECL_VK(FreeMemory); DECL_VK(MapMemory); DECL_VK(UnmapMemory);
     DECL_VK(CreateBuffer); DECL_VK(BindBufferMemory); DECL_VK(GetBufferMemoryRequirements);
     DECL_VK(CreateImage); DECL_VK(BindImageMemory); DECL_VK(GetImageMemoryRequirements);
-    DECL_VK(CreateImageView); DECL_VK(CreateSampler); DECL_VK(CreateShaderModule);
+    DECL_VK(CreateImageView); DECL_VK(CreateBufferView); DECL_VK(CreateSampler); DECL_VK(CreateShaderModule);
     DECL_VK(CreateDescriptorSetLayout); DECL_VK(CreatePipelineLayout);
     DECL_VK(CreateRenderPass); DECL_VK(CreateFramebuffer);
     DECL_VK(CreateGraphicsPipelines); DECL_VK(CreateComputePipelines);
     DECL_VK(CreateDescriptorPool); DECL_VK(AllocateDescriptorSets); DECL_VK(UpdateDescriptorSets);
     DECL_VK(CmdBindPipeline); DECL_VK(CmdBindDescriptorSets); DECL_VK(CmdPushConstants);
+    DECL_VK(CmdPushDescriptorSetKHR); DECL_VK(CmdBindVertexBuffers2);
     DECL_VK(CmdSetViewport); DECL_VK(CmdSetScissor); DECL_VK(CmdSetLineWidth);
     DECL_VK(CmdSetDepthBias); DECL_VK(CmdSetBlendConstants); DECL_VK(CmdSetDepthBounds);
     DECL_VK(CmdSetStencilCompareMask); DECL_VK(CmdSetStencilWriteMask); DECL_VK(CmdSetStencilReference);
@@ -186,6 +187,7 @@ struct VkReplayEngine {
     std::unordered_map<uint64_t, VkBuffer> bufs;
     std::unordered_map<uint64_t, VkImage> imgs;
     std::unordered_map<uint64_t, VkImageView> views;
+    std::unordered_map<uint64_t, VkBufferView> bviews;
     std::unordered_map<uint64_t, VkSampler> samps;
     std::unordered_map<uint64_t, VkShaderModule> mods;
     std::unordered_map<uint64_t, VkDescriptorSetLayout> dsls;
@@ -240,12 +242,13 @@ struct VkReplayEngine {
         LOAD_D(AllocateMemory); LOAD_D(FreeMemory); LOAD_D(MapMemory); LOAD_D(UnmapMemory);
         LOAD_D(CreateBuffer); LOAD_D(BindBufferMemory); LOAD_D(GetBufferMemoryRequirements);
         LOAD_D(CreateImage); LOAD_D(BindImageMemory); LOAD_D(GetImageMemoryRequirements);
-        LOAD_D(CreateImageView); LOAD_D(CreateSampler); LOAD_D(CreateShaderModule);
+        LOAD_D(CreateImageView); LOAD_D(CreateBufferView); LOAD_D(CreateSampler); LOAD_D(CreateShaderModule);
         LOAD_D(CreateDescriptorSetLayout); LOAD_D(CreatePipelineLayout);
         LOAD_D(CreateRenderPass); LOAD_D(CreateFramebuffer);
         LOAD_D(CreateGraphicsPipelines); LOAD_D(CreateComputePipelines);
         LOAD_D(CreateDescriptorPool); LOAD_D(AllocateDescriptorSets); LOAD_D(UpdateDescriptorSets);
         LOAD_D(CmdBindPipeline); LOAD_D(CmdBindDescriptorSets); LOAD_D(CmdPushConstants);
+        LOAD_D(CmdPushDescriptorSetKHR); LOAD_D(CmdBindVertexBuffers2);
         LOAD_D(CmdSetViewport); LOAD_D(CmdSetScissor); LOAD_D(CmdSetLineWidth);
         LOAD_D(CmdSetDepthBias); LOAD_D(CmdSetBlendConstants); LOAD_D(CmdSetDepthBounds);
         LOAD_D(CmdSetStencilCompareMask); LOAD_D(CmdSetStencilWriteMask); LOAD_D(CmdSetStencilReference);
@@ -528,6 +531,52 @@ struct VkReplayEngine {
                     CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
                     break;
                 }
+                case SmSecCmd::PUSH_DESC: {
+                    if (CmdPushDescriptorSetKHR && cmd.u[2] > 0 && cmd.blob.size() >= cmd.u[2] * sizeof(VkWriteDescriptorSet)) {
+                        VkPipelineLayout pl = lookup(pls, cmd.h[0]);
+                        uint32_t wc = cmd.u[2];
+                        std::vector<VkWriteDescriptorSet> ws(wc);
+                        std::memcpy(ws.data(), cmd.blob.data(), wc * sizeof(VkWriteDescriptorSet));
+                        size_t off = wc * sizeof(VkWriteDescriptorSet);
+                        std::vector<std::vector<VkDescriptorBufferInfo>> bis(wc);
+                        std::vector<std::vector<VkDescriptorImageInfo>> iis(wc);
+                        std::vector<std::vector<VkBufferView>> tvs(wc);
+                        for (uint32_t k = 0; k < wc; ++k) {
+                            ws[k].pNext = nullptr;
+                            ws[k].dstSet = VK_NULL_HANDLE;
+                            uint32_t dc = ws[k].descriptorCount;
+                            if (ws[k].pBufferInfo && off + dc * sizeof(VkDescriptorBufferInfo) <= cmd.blob.size()) {
+                                bis[k].resize(dc);
+                                std::memcpy(bis[k].data(), cmd.blob.data() + off, dc * sizeof(VkDescriptorBufferInfo));
+                                off += dc * sizeof(VkDescriptorBufferInfo);
+                                for (uint32_t j = 0; j < dc; ++j) bis[k][j].buffer = lookup(bufs, (uint64_t)(uintptr_t)bis[k][j].buffer);
+                                ws[k].pBufferInfo = bis[k].data();
+                                ws[k].pImageInfo = nullptr; ws[k].pTexelBufferView = nullptr;
+                            } else if (ws[k].pImageInfo && off + dc * sizeof(VkDescriptorImageInfo) <= cmd.blob.size()) {
+                                iis[k].resize(dc);
+                                std::memcpy(iis[k].data(), cmd.blob.data() + off, dc * sizeof(VkDescriptorImageInfo));
+                                off += dc * sizeof(VkDescriptorImageInfo);
+                                for (uint32_t j = 0; j < dc; ++j) {
+                                    iis[k][j].sampler = lookup(samps, (uint64_t)(uintptr_t)iis[k][j].sampler);
+                                    iis[k][j].imageView = lookup(views, (uint64_t)(uintptr_t)iis[k][j].imageView);
+                                }
+                                ws[k].pImageInfo = iis[k].data();
+                                ws[k].pBufferInfo = nullptr; ws[k].pTexelBufferView = nullptr;
+                            } else if (ws[k].pTexelBufferView && off + dc * sizeof(VkBufferView) <= cmd.blob.size()) {
+                                tvs[k].resize(dc);
+                                std::memcpy(tvs[k].data(), cmd.blob.data() + off, dc * sizeof(VkBufferView));
+                                off += dc * sizeof(VkBufferView);
+                                for (uint32_t j = 0; j < dc; ++j) tvs[k][j] = lookup(bviews, (uint64_t)(uintptr_t)tvs[k][j]);
+                                ws[k].pTexelBufferView = tvs[k].data();
+                                ws[k].pBufferInfo = nullptr; ws[k].pImageInfo = nullptr;
+                            } else {
+                                ws[k].pBufferInfo = nullptr; ws[k].pImageInfo = nullptr; ws[k].pTexelBufferView = nullptr;
+                            }
+                        }
+                        if (pl) CmdPushDescriptorSetKHR(cb, (VkPipelineBindPoint)cmd.u[0], pl, cmd.u[1], wc, ws.data());
+                    }
+                    break;
+                }
                 default: break;
             }
         }
@@ -660,6 +709,17 @@ struct VkReplayEngine {
                     vci.subresourceRange.layerCount = c.u32();
                     VkImageView v = VK_NULL_HANDLE;
                     if (vci.image && CreateImageView(dev, &vci, nullptr, &v) == VK_SUCCESS && v) views[vid] = v;
+                    break;
+                }
+                case SMCL_OP_CREATE_BUF_VIEW: {
+                    uint64_t bvid = c.u64(), bid = c.u64();
+                    VkBufferViewCreateInfo bvci{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
+                    bvci.buffer = lookup(bufs, bid);
+                    bvci.format = (VkFormat)c.u32();
+                    bvci.offset = c.u64();
+                    bvci.range = c.u64();
+                    VkBufferView bv = VK_NULL_HANDLE;
+                    if (bvci.buffer && CreateBufferView && CreateBufferView(dev, &bvci, nullptr, &bv) == VK_SUCCESS && bv) bviews[bvid] = bv;
                     break;
                 }
                 case SMCL_OP_CREATE_SAMPLER: {
@@ -824,6 +884,7 @@ struct VkReplayEngine {
                     std::vector<VkWriteDescriptorSet> ws;
                     std::vector<std::vector<VkDescriptorBufferInfo>> bis(wc);
                     std::vector<std::vector<VkDescriptorImageInfo>> iis(wc);
+                    std::vector<std::vector<VkBufferView>> tvs(wc);
                     for (uint32_t i = 0; i < wc; ++i) {
                         uint64_t dsid = c.u64();
                         uint32_t b = c.u32(), ae = c.u32(), dc = c.u32(), dt = c.u32();
@@ -847,8 +908,12 @@ struct VkReplayEngine {
                                 iis[i][k].imageLayout = (VkImageLayout)c.u32();
                             }
                             w.pImageInfo = iis[i].data();
+                        } else if (kind == 3) {
+                            tvs[i].resize(dc);
+                            for (uint32_t k = 0; k < dc; ++k) tvs[i][k] = lookup(bviews, c.u64());
+                            w.pTexelBufferView = tvs[i].data();
                         }
-                        if (w.dstSet && (w.pBufferInfo || w.pImageInfo)) ws.push_back(w);
+                        if (w.dstSet && (w.pBufferInfo || w.pImageInfo || w.pTexelBufferView)) ws.push_back(w);
                     }
                     if (!ws.empty()) UpdateDescriptorSets(dev, (uint32_t)ws.size(), ws.data(), 0, nullptr);
                     break;
@@ -1058,6 +1123,7 @@ int main(int argc, char** argv) {
                         (void)c.u64(); (void)c.u32(); (void)c.u32(); uint32_t dc = c.u32(); (void)c.u32(); uint8_t kind = c.u8();
                         if (kind == 1) c.bytes(dc * 24);
                         else if (kind == 2) c.bytes(dc * 20);
+                        else if (kind == 3) c.bytes(dc * 8);
                     }
                     break;
                 }
