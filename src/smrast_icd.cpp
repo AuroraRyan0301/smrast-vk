@@ -489,7 +489,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateInstance(
         g_sm_diag_en = true;
         g_sm_prof_en = true;
     }
+static void sm_dual_replay_exec(SmQueue* q, const std::vector<const std::vector<SmSecCmd>*>& cbs);
     sm_tap_init_env();
+    sm_tap_set_dual_replay_fn(sm_dual_replay_exec);
     sm_calllog_init_env();
     const char* backend_path = getenv("SMRAST_BACKEND_ICD");
     void* dl = nullptr;
@@ -5957,12 +5959,20 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_BeginCommandBuffer(VkCommandBuffer cb, 
     scb->cb_comp_for_xfer = true;
     scb->cb_xfer_dirty    = true;
     scb->cur_rast_slot    = 0u;
+    scb->dual_mirror      = false;
     if (scb->is_secondary) return VK_SUCCESS;
     if (!scb->is_recording) {
         scb->is_recording = true;
         scb->dev->recording_cbs.fetch_add(1, std::memory_order_relaxed);
     }
-    return scb->dev->fn.BeginCommandBuffer(scb->real_cb, bi);
+    VkResult r = scb->dev->fn.BeginCommandBuffer(scb->real_cb, bi);
+    if (__builtin_expect(g_sm_tap_enabled && r == VK_SUCCESS && !sm_tap_is_pass2_active() &&
+                         g_sm_tap_mode.load(std::memory_order_acquire) == 3, 0)) {
+        scb->dual_mirror = true;
+        scb->is_secondary = true;
+        scb->sec_cmds.clear();
+    }
+    return r;
 }
 static void sm_flush_draw_batch(SmCommandBuffer* scb, bool rotate_slot = true);
 static void sm_flush_pending_syncs(SmCommandBuffer* scb, SmImage* only_img = nullptr);
@@ -6284,9 +6294,18 @@ static inline void sm_ensure_slot_vis_ready(SmCommandBuffer* scb, uint32_t W, ui
         emit_compute_barrier(scb);
     }
 }
+static void sm_replay_cmds_vec(SmCommandBuffer* primary, const std::vector<SmSecCmd>& cmds);
 static VKAPI_ATTR VkResult VKAPI_CALL sm_EndCommandBuffer(VkCommandBuffer cb) {
     SmCpuScope _cs_ecb(g_sm_cpu_prof.endcb_ns, &g_sm_cpu_prof.endcb_n);
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (__builtin_expect(scb->dual_mirror, 0)) {
+        std::vector<SmSecCmd> saved = std::move(scb->sec_cmds);
+        scb->sec_cmds.clear();
+        scb->is_secondary = false;
+        scb->dual_mirror = false;
+        sm_replay_cmds_vec(scb, saved);
+        sm_tap_register_dual_cb(scb, std::move(saved));
+    }
     if (scb->is_secondary) return VK_SUCCESS;
     sm_flush_draw_batch(scb);
     scb->fast_ind.valid = false;
@@ -18055,6 +18074,30 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdPushDescriptorSetKHR(
     if (!pWrites || writeCount == 0 || set >= 16) return;
     SM_TRACE("PushDescSet(bp=%d set=%u n=%u b0=%u type0=%d)", (int)bp, set, writeCount, pWrites[0].dstBinding, (int)pWrites[0].descriptorType);
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (scb->is_secondary) {
+        SmSecCmd c{}; c.type = SmSecCmd::PUSH_DESC;
+        c.h[0] = (uint64_t)(uintptr_t)layout;
+        c.u[0] = (uint32_t)bp; c.u[1] = set; c.u[2] = writeCount;
+        // Pack: writeCount * VkWriteDescriptorSet, then per-write payload (image/buffer/texel infos)
+        size_t pay = writeCount * sizeof(VkWriteDescriptorSet);
+        for (uint32_t i = 0; i < writeCount; ++i) {
+            const auto& w = pWrites[i];
+            if (w.pImageInfo) pay += w.descriptorCount * sizeof(VkDescriptorImageInfo);
+            if (w.pBufferInfo) pay += w.descriptorCount * sizeof(VkDescriptorBufferInfo);
+            if (w.pTexelBufferView) pay += w.descriptorCount * sizeof(VkBufferView);
+        }
+        c.blob.resize(pay);
+        memcpy(c.blob.data(), pWrites, writeCount * sizeof(VkWriteDescriptorSet));
+        size_t off = writeCount * sizeof(VkWriteDescriptorSet);
+        for (uint32_t i = 0; i < writeCount; ++i) {
+            const auto& w = pWrites[i];
+            if (w.pImageInfo) { size_t sz = w.descriptorCount * sizeof(VkDescriptorImageInfo); memcpy(c.blob.data() + off, w.pImageInfo, sz); off += sz; }
+            if (w.pBufferInfo) { size_t sz = w.descriptorCount * sizeof(VkDescriptorBufferInfo); memcpy(c.blob.data() + off, w.pBufferInfo, sz); off += sz; }
+            if (w.pTexelBufferView) { size_t sz = w.descriptorCount * sizeof(VkBufferView); memcpy(c.blob.data() + off, w.pTexelBufferView, sz); off += sz; }
+        }
+        scb->sec_cmds.push_back(std::move(c));
+        return;
+    }
     auto* pl = from_h<SmPipelineLayout>(layout);
     SmPushDescSet& dst = (bp == VK_PIPELINE_BIND_POINT_GRAPHICS) ? scb->gfx_push_descs[set] : scb->comp_push_descs[set];
     if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS) { scb->gfx_set_mask &= ~(1u << set); scb->wave_gfx_sets_clean = false; scb->fast_ind.valid = false; }
@@ -19200,6 +19243,11 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdCopyImageToBuffer(VkCommandBuffer cb, Vk
 }
 static VKAPI_ATTR void VKAPI_CALL sm_CmdFillBuffer(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkDeviceSize s, uint32_t v) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (scb->is_secondary) {
+        SmSecCmd c{}; c.type = SmSecCmd::FILL_BUF; c.h[0] = (uint64_t)(uintptr_t)b; c.off[0] = o; c.off[1] = s; c.u[0] = v;
+        scb->sec_cmds.push_back(std::move(c));
+        return;
+    }
     if (scb->rp_buckets_deferred) {
         scb->rp_buckets_deferred = false;
         if (g_sm_prof_en) g_sm_prof.wave_xrp_cpy.fetch_add(1, std::memory_order_relaxed);
@@ -19217,6 +19265,12 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdFillBuffer(VkCommandBuffer cb, VkBuffer 
 }
 static VKAPI_ATTR void VKAPI_CALL sm_CmdUpdateBuffer(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkDeviceSize s, const void* d) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (scb->is_secondary) {
+        SmSecCmd c{}; c.type = SmSecCmd::UPD_BUF; c.h[0] = (uint64_t)(uintptr_t)b; c.off[0] = o; c.off[1] = s;
+        if (s && d) { c.blob.resize((size_t)s); memcpy(c.blob.data(), d, (size_t)s); }
+        scb->sec_cmds.push_back(std::move(c));
+        return;
+    }
     if (scb->rp_buckets_deferred) {
         scb->rp_buckets_deferred = false;
         if (g_sm_prof_en) g_sm_prof.wave_xrp_cpy.fetch_add(1, std::memory_order_relaxed);
@@ -19234,6 +19288,14 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdUpdateBuffer(VkCommandBuffer cb, VkBuffe
 }
 static VKAPI_ATTR void VKAPI_CALL sm_CmdClearColorImage(VkCommandBuffer cb, VkImage i, VkImageLayout l, const VkClearColorValue* c, uint32_t n, const VkImageSubresourceRange* r) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (scb->is_secondary) {
+        SmSecCmd cmd{}; cmd.type = SmSecCmd::CLR_COL; cmd.h[0] = (uint64_t)(uintptr_t)i; cmd.u[0] = (uint32_t)l; cmd.u[1] = n;
+        cmd.blob.resize(sizeof(VkClearColorValue) + n * sizeof(VkImageSubresourceRange));
+        if (c) memcpy(cmd.blob.data(), c, sizeof(VkClearColorValue));
+        if (n && r) memcpy(cmd.blob.data() + sizeof(VkClearColorValue), r, n * sizeof(VkImageSubresourceRange));
+        scb->sec_cmds.push_back(std::move(cmd));
+        return;
+    }
     sm_flush_draw_batch(scb);
     auto* img = from_h<SmImage>(i);
     sm_wave_flush_if_img(scb, img);
@@ -19264,6 +19326,14 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdClearColorImage(VkCommandBuffer cb, VkIm
 }
 static VKAPI_ATTR void VKAPI_CALL sm_CmdClearDepthStencilImage(VkCommandBuffer cb, VkImage i, VkImageLayout l, const VkClearDepthStencilValue* ds, uint32_t n, const VkImageSubresourceRange* r) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (scb->is_secondary) {
+        SmSecCmd cmd{}; cmd.type = SmSecCmd::CLR_DEP; cmd.h[0] = (uint64_t)(uintptr_t)i; cmd.u[0] = (uint32_t)l; cmd.u[1] = n;
+        cmd.blob.resize(sizeof(VkClearDepthStencilValue) + n * sizeof(VkImageSubresourceRange));
+        if (ds) memcpy(cmd.blob.data(), ds, sizeof(VkClearDepthStencilValue));
+        if (n && r) memcpy(cmd.blob.data() + sizeof(VkClearDepthStencilValue), r, n * sizeof(VkImageSubresourceRange));
+        scb->sec_cmds.push_back(std::move(cmd));
+        return;
+    }
     sm_flush_draw_batch(scb);
     auto* img = from_h<SmImage>(i);
     sm_wave_flush_if_img(scb, img);
@@ -19298,6 +19368,13 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdBlitImage(
         VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage d, VkImageLayout dl,
         uint32_t regionCount, const VkImageBlit* regions, VkFilter filter) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (scb->is_secondary) {
+        SmSecCmd c{}; c.type = SmSecCmd::BLIT_IMG; c.h[0] = (uint64_t)(uintptr_t)s; c.h[1] = (uint64_t)(uintptr_t)d;
+        c.u[0] = (uint32_t)sl; c.u[1] = (uint32_t)dl; c.u[2] = regionCount; c.u[3] = (uint32_t)filter;
+        if (regionCount && regions) { c.blob.resize(regionCount * sizeof(VkImageBlit)); memcpy(c.blob.data(), regions, regionCount * sizeof(VkImageBlit)); }
+        scb->sec_cmds.push_back(std::move(c));
+        return;
+    }
     sm_flush_draw_batch(scb);
     if (g_sm_prof_en) g_sm_prof.blits.fetch_add(1, std::memory_order_relaxed);
     auto* dev = scb->dev;
@@ -19500,6 +19577,12 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdBindVertexBuffers2(
         const VkDeviceSize*, const VkDeviceSize* pStrides) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
     sm_CmdBindVertexBuffers(cb, first, count, bufs, offs);
+    if (pStrides && scb->is_secondary) {
+        SmSecCmd c{}; c.type = SmSecCmd::BIND_VB2_STRIDE; c.u[0] = first; c.u[1] = count;
+        c.blob.resize(count * sizeof(VkDeviceSize));
+        memcpy(c.blob.data(), pStrides, count * sizeof(VkDeviceSize));
+        scb->sec_cmds.push_back(std::move(c));
+    }
     if (pStrides && !scb->is_secondary) {
         bool str_changed = false;
         for (uint32_t i = 0; i < count && (first + i) < SM_MAX_VTX_BINDINGS; ++i) {
@@ -20922,9 +21005,9 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdNextSubpass(VkCommandBuffer cb, VkSubpas
     }
 }
 
-static void sm_replay_secondary_cb(SmCommandBuffer* primary, SmCommandBuffer* sec) {
+static void sm_replay_cmds_vec(SmCommandBuffer* primary, const std::vector<SmSecCmd>& cmds) {
     VkCommandBuffer pcb = reinterpret_cast<VkCommandBuffer>(primary);
-    for (const auto& c : sec->sec_cmds) {
+    for (const auto& c : cmds) {
         switch (c.type) {
             case SmSecCmd::BIND_PIPE:
                 sm_CmdBindPipeline(pcb, (VkPipelineBindPoint)c.u[0], (VkPipeline)(uintptr_t)c.h[0]); break;
@@ -21036,9 +21119,78 @@ static void sm_replay_secondary_cb(SmCommandBuffer* primary, SmCommandBuffer* se
             case SmSecCmd::COPY_BUF:
                 sm_CmdCopyBuffer(pcb, (VkBuffer)(uintptr_t)c.h[0], (VkBuffer)(uintptr_t)c.h[1],
                     c.u[0], reinterpret_cast<const VkBufferCopy*>(c.blob.data())); break;
+            case SmSecCmd::FILL_BUF:
+                sm_CmdFillBuffer(pcb, (VkBuffer)(uintptr_t)c.h[0], c.off[0], c.off[1], c.u[0]); break;
+            case SmSecCmd::UPD_BUF:
+                sm_CmdUpdateBuffer(pcb, (VkBuffer)(uintptr_t)c.h[0], c.off[0], c.off[1], c.blob.data()); break;
+            case SmSecCmd::CLR_COL:
+                sm_CmdClearColorImage(pcb, (VkImage)(uintptr_t)c.h[0], (VkImageLayout)c.u[0],
+                    reinterpret_cast<const VkClearColorValue*>(c.blob.data()), c.u[1],
+                    c.u[1] ? reinterpret_cast<const VkImageSubresourceRange*>(c.blob.data() + sizeof(VkClearColorValue)) : nullptr); break;
+            case SmSecCmd::CLR_DEP:
+                sm_CmdClearDepthStencilImage(pcb, (VkImage)(uintptr_t)c.h[0], (VkImageLayout)c.u[0],
+                    reinterpret_cast<const VkClearDepthStencilValue*>(c.blob.data()), c.u[1],
+                    c.u[1] ? reinterpret_cast<const VkImageSubresourceRange*>(c.blob.data() + sizeof(VkClearDepthStencilValue)) : nullptr); break;
+            case SmSecCmd::BLIT_IMG:
+                sm_CmdBlitImage(pcb, (VkImage)(uintptr_t)c.h[0], (VkImageLayout)c.u[0],
+                    (VkImage)(uintptr_t)c.h[1], (VkImageLayout)c.u[1], c.u[2],
+                    reinterpret_cast<const VkImageBlit*>(c.blob.data()), (VkFilter)c.u[3]); break;
+            case SmSecCmd::BIND_VB2_STRIDE: {
+                const auto* strides = reinterpret_cast<const VkDeviceSize*>(c.blob.data());
+                for (uint32_t i = 0; i < c.u[1] && (c.u[0] + i) < SM_MAX_VTX_BINDINGS; ++i) {
+                    primary->dyn_vtx_strides[c.u[0] + i] = (uint32_t)strides[i];
+                    primary->has_dyn_vtx_stride[c.u[0] + i] = true;
+                }
+                primary->fast_ind.valid = false;
+                break;
+            }
+            case SmSecCmd::PUSH_DESC: {
+                uint32_t wc = c.u[2];
+                std::vector<VkWriteDescriptorSet> ws(wc);
+                memcpy(ws.data(), c.blob.data(), wc * sizeof(VkWriteDescriptorSet));
+                size_t off = wc * sizeof(VkWriteDescriptorSet);
+                for (uint32_t i = 0; i < wc; ++i) {
+                    ws[i].pNext = nullptr;
+                    if (ws[i].pImageInfo) { ws[i].pImageInfo = reinterpret_cast<const VkDescriptorImageInfo*>(c.blob.data() + off); off += ws[i].descriptorCount * sizeof(VkDescriptorImageInfo); }
+                    if (ws[i].pBufferInfo) { ws[i].pBufferInfo = reinterpret_cast<const VkDescriptorBufferInfo*>(c.blob.data() + off); off += ws[i].descriptorCount * sizeof(VkDescriptorBufferInfo); }
+                    if (ws[i].pTexelBufferView) { ws[i].pTexelBufferView = reinterpret_cast<const VkBufferView*>(c.blob.data() + off); off += ws[i].descriptorCount * sizeof(VkBufferView); }
+                }
+                sm_CmdPushDescriptorSetKHR(pcb, (VkPipelineBindPoint)c.u[0], (VkPipelineLayout)(uintptr_t)c.h[0], c.u[1], wc, ws.data());
+                break;
+            }
             default: break;
         }
     }
+}
+static void sm_replay_secondary_cb(SmCommandBuffer* primary, SmCommandBuffer* sec) {
+    sm_replay_cmds_vec(primary, sec->sec_cmds);
+}
+static void sm_dual_replay_exec(SmQueue* q, const std::vector<const std::vector<SmSecCmd>*>& cbs) {
+    if (!q || !q->dev || cbs.empty()) return;
+    SmDevice* dev = q->dev;
+    VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, q->family_index};
+    VkCommandPool pool = VK_NULL_HANDLE;
+    if (sm_CreateCommandPool(reinterpret_cast<VkDevice>(dev), &cpci, nullptr, &pool) != VK_SUCCESS) return;
+    VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+    VkCommandBuffer rcb = VK_NULL_HANDLE;
+    if (sm_AllocateCommandBuffers(reinterpret_cast<VkDevice>(dev), &cbai, &rcb) == VK_SUCCESS && rcb) {
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+        if (sm_BeginCommandBuffer(rcb, &bi) == VK_SUCCESS) {
+            auto* scb = reinterpret_cast<SmCommandBuffer*>(rcb);
+            for (const auto* vec : cbs) sm_replay_cmds_vec(scb, *vec);
+            sm_EndCommandBuffer(rcb);
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &scb->real_cb;
+            {
+                std::lock_guard<std::mutex> qlk(q->mtx);
+                dev->fn.QueueSubmit(q->real_q, 1, &si, VK_NULL_HANDLE);
+                dev->fn.QueueWaitIdle(q->real_q);
+            }
+        }
+        sm_FreeCommandBuffers(reinterpret_cast<VkDevice>(dev), pool, 1, &rcb);
+    }
+    sm_DestroyCommandPool(reinterpret_cast<VkDevice>(dev), pool, nullptr);
 }
 
 // =============================================================================

@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <atomic>
+#include <vector>
 #include <vulkan/vulkan.h>
 
 struct SmDevice;
@@ -9,10 +10,11 @@ struct SmPipeline;
 struct SmQueue;
 struct SmSwapchain;
 struct SmImage;
+struct SmSecCmd;
 
 // Fast-path global flag: false unless SMRAST_TAP_DIR is set in environment.
 extern bool g_sm_tap_enabled;
-extern std::atomic<int> g_sm_tap_mode; // 0=idle, 1=probe, 2=capture
+extern std::atomic<int> g_sm_tap_mode; // 0=idle, 1=probe, 2=capture, 3=dual (same-frame pass1+pass2)
 
 // 32-byte binary header prepended to every dumped plane (.bin)
 struct SmTapFileHeader {
@@ -45,3 +47,8 @@ void sm_tap_on_end_rp(SmCommandBuffer* scb);
 // Submit & Present hooks: track which CBs have actually been submitted to GPU before flushing staging buffers.
 void sm_tap_on_submit(SmCommandBuffer* const* cbs, uint32_t count);
 void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* present_img);
+
+// Same-frame dual-execute hooks (mode == 3): mirror primary CB commands for Pass 2 replay with player-draw filter
+void sm_tap_register_dual_cb(SmCommandBuffer* scb, std::vector<SmSecCmd>&& cmds);
+void sm_tap_set_dual_replay_fn(void (*fn)(SmQueue* q, const std::vector<const std::vector<SmSecCmd>*>& cbs));
+bool sm_tap_is_pass2_active();
