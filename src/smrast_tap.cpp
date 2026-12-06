@@ -1041,6 +1041,7 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
                     size_t pw = 0;
                     if (g_tap.staging_ptr) {
                         for (const auto& s : g_tap.copies) {
+                            if (g_tap.dual_auto_roi_en && !strstr(s.tag, "preui")) continue;
                             char bpath[512];
                             snprintf(bpath, sizeof(bpath), "%s/f%06llu_%s_%s_fmt%u.bin",
                                      g_tap.dir.c_str(), (unsigned long long)fid, s.tag, suffix, (unsigned)s.format);
