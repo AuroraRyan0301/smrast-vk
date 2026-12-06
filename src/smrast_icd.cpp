@@ -233,6 +233,12 @@ static bool sm_trace_on() {
     return en != 0 && g_sm_trace_cnt.load(std::memory_order_relaxed) < 600;
 }
 #define SM_TRACE(fmt, ...) do { if (sm_trace_on()) { uint32_t _i = g_sm_trace_cnt.fetch_add(1); fprintf(stderr, "[SmTrace#%03u] " fmt "\n", _i, ##__VA_ARGS__); fflush(stderr); } } while (0)
+static bool sm_trace_sync_on() {
+    static int en = -1;
+    if (en < 0) en = getenv("SMRAST_TRACE_SYNC") ? 1 : 0;
+    return en != 0;
+}
+#define SM_TRACE_SYNC(fmt, ...) do { if (__builtin_expect(sm_trace_sync_on(), 0)) { fprintf(stderr, "[SmSync] " fmt "\n", ##__VA_ARGS__); fflush(stderr); } } while (0)
 #define SM_XRAY(fmt, ...) do { if (!g_sm_xray_quiet && g_sm_xray_frames.load(std::memory_order_relaxed) > 0) { fprintf(stderr, "[SmXRay] " fmt "\n", ##__VA_ARGS__); } } while (0)
 static inline bool sm_graph_dump_active() {
     static const bool kEn = (getenv("SMRAST_DUMP_GRAPH") != nullptr);
@@ -1729,14 +1735,20 @@ static VKAPI_ATTR void VKAPI_CALL sm_GetDeviceQueue(VkDevice device, uint32_t qu
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL sm_DeviceWaitIdle(VkDevice device) {
+    SM_TRACE_SYNC("DeviceWaitIdle enter");
     auto* dev = reinterpret_cast<SmDevice*>(device);
-    return dev->fn.DeviceWaitIdle(dev->real_dev);
+    VkResult r = dev->fn.DeviceWaitIdle(dev->real_dev);
+    SM_TRACE_SYNC("DeviceWaitIdle -> %d", (int)r);
+    return r;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL sm_QueueWaitIdle(VkQueue queue) {
+    SM_TRACE_SYNC("QueueWaitIdle(q=%p) enter", (void*)queue);
     auto* q = reinterpret_cast<SmQueue*>(queue);
     std::lock_guard<std::mutex> qlk(q->mtx);
-    return q->dev->fn.QueueWaitIdle(q->real_q);
+    VkResult r = q->dev->fn.QueueWaitIdle(q->real_q);
+    SM_TRACE_SYNC("QueueWaitIdle(q=%p) -> %d", (void*)queue, (int)r);
+    return r;
 }
 
 // v1.9 Multi-Queue Async Compute DAG Submission Engine (H20 8x qf[2] + Hardware Timeline Semaphore!)
@@ -1890,6 +1902,7 @@ static VkResult sm_dag_execute_submit2(SmQueue* q, uint32_t count, const VkSubmi
 
 static VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit(
         VkQueue queue, uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence) {
+    SM_TRACE_SYNC("QueueSubmit(q=%p, n=%u, fence=%p) enter", (void*)queue, submitCount, (void*)fence);
 #if defined(__x86_64__) || defined(_M_X64)
     __builtin_ia32_sfence(); // Flush CPU Write-Combining buffers to HBM3 BAR1 before GPU doorbell!
 #endif
@@ -6351,6 +6364,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_GetFenceStatus(VkDevice d, VkFence f) {
 }
 static VKAPI_ATTR VkResult VKAPI_CALL sm_WaitForFences(VkDevice d, uint32_t n, const VkFence* f, VkBool32 all, uint64_t t) {
     SM_TRACE("WaitForFences(n=%u, timeout=%llu) enter", n, (unsigned long long)t);
+    SM_TRACE_SYNC("WaitForFences(n=%u, f0=%p, all=%u, t=%llu) enter", n, n ? (void*)f[0] : nullptr, (unsigned)all, (unsigned long long)t);
     uint64_t t0 = (g_sm_prof_en || g_sm_tldiag_env) ? sm_prof_now_us() : 0;
     VkResult r = reinterpret_cast<SmDevice*>(d)->fn.WaitForFences(reinterpret_cast<SmDevice*>(d)->real_dev, n, f, all, t);
     if (g_sm_prof_en || g_sm_tldiag_env) {
@@ -6359,6 +6373,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_WaitForFences(VkDevice d, uint32_t n, c
         sm_tldiag_rec("WAIT_FENCE", t0, dt, n, t, (uint64_t)r);
     }
     SM_TRACE("WaitForFences -> %d", (int)r);
+    SM_TRACE_SYNC("WaitForFences -> %d", (int)r);
     return r;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateSemaphore(VkDevice d, const VkSemaphoreCreateInfo* ci, const VkAllocationCallbacks* a, VkSemaphore* s) {
@@ -6383,6 +6398,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_WaitSemaphores(VkDevice d, const VkSema
     }
     uint64_t wval0 = (wi && wi->semaphoreCount && wi->pValues) ? wi->pValues[0] : 0ull;
     SM_TRACE("WaitSemaphores(n=%u, val0=%llu, timeout=%llu) enter", wi ? wi->semaphoreCount : 0, (unsigned long long)wval0, (unsigned long long)t);
+    SM_TRACE_SYNC("WaitSemaphores(n=%u, s0=%p, val0=%llu, t=%llu) enter", wi ? wi->semaphoreCount : 0, (wi && wi->semaphoreCount) ? (void*)wi->pSemaphores[0] : nullptr, (unsigned long long)wval0, (unsigned long long)t);
     uint64_t t0 = (g_sm_prof_en || g_sm_tldiag_env) ? sm_prof_now_us() : 0;
     VkResult r = dev->fn.WaitSemaphores(dev->real_dev, wi, t);
     if (g_sm_prof_en || g_sm_tldiag_env) {
@@ -6391,6 +6407,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_WaitSemaphores(VkDevice d, const VkSema
         sm_tldiag_rec("WAIT_SEM", t0, dt, wi ? wi->semaphoreCount : 0, wval0, (uint64_t)r);
     }
     SM_TRACE("WaitSemaphores -> %d", (int)r);
+    SM_TRACE_SYNC("WaitSemaphores -> %d", (int)r);
     return r;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL sm_SignalSemaphore(VkDevice d, const VkSemaphoreSignalInfo* si) {
@@ -19940,6 +19957,19 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier2(VkCommandBuffer cb, con
 
 static VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit2(
         VkQueue queue, uint32_t count, const VkSubmitInfo2* submits, VkFence fence) {
+    if (__builtin_expect(sm_trace_sync_on(), 0)) {
+        fprintf(stderr, "[SmSync] QueueSubmit2(q=%p, n=%u, fence=%p)", (void*)queue, count, (void*)fence);
+        for (uint32_t i = 0; i < count; ++i) {
+            fprintf(stderr, " [%u:cb=%u w(", i, submits[i].commandBufferInfoCount);
+            for (uint32_t j = 0; j < submits[i].waitSemaphoreInfoCount; ++j)
+                fprintf(stderr, "%s%p=%llu", j ? "," : "", (void*)submits[i].pWaitSemaphoreInfos[j].semaphore, (unsigned long long)submits[i].pWaitSemaphoreInfos[j].value);
+            fprintf(stderr, ") s(");
+            for (uint32_t j = 0; j < submits[i].signalSemaphoreInfoCount; ++j)
+                fprintf(stderr, "%s%p=%llu", j ? "," : "", (void*)submits[i].pSignalSemaphoreInfos[j].semaphore, (unsigned long long)submits[i].pSignalSemaphoreInfos[j].value);
+            fprintf(stderr, ")]");
+        }
+        fprintf(stderr, "\n"); fflush(stderr);
+    }
 #if defined(__x86_64__) || defined(_M_X64)
     __builtin_ia32_sfence();
 #endif

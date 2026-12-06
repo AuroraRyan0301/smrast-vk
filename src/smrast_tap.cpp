@@ -361,7 +361,10 @@ bool sm_tap_on_draw(SmCommandBuffer* scb, uint32_t vert_or_idx_cnt, uint32_t ins
     bool do_preui = false;
     {
         std::lock_guard<std::mutex> lk(g_tap.mtx);
-        if (g_tap.preui_first_fs != 0 && sp->fs_spv_hash == g_tap.preui_first_fs &&
+        bool match_preui_fs = (g_tap.preui_first_fs != 0 &&
+            (sp->fs_spv_hash == g_tap.preui_first_fs ||
+             (g_tap.preui_first_fs <= 0xFFFFFFFFull && (sp->fs_spv_hash & 0xFFFFFFFFull) == g_tap.preui_first_fs)));
+        if (match_preui_fs &&
             !g_tap.preui_captured_this_frame && (scb->in_dyn_rendering || (scb->cur_rp && scb->cur_fb))) {
             g_tap.preui_captured_this_frame = true;
             do_preui = true;
@@ -438,25 +441,32 @@ void sm_tap_on_end_rp(SmCommandBuffer* scb) {
 
     bool full_res = (log.width >= 1280u && log.height >= 720u);
     bool dump_all = (mode == 1 && full_res && log.draw_count > 0);
-    bool dump_preui = (mode == 2 && g_tap.preui_rp >= 0 && (int32_t)rp_idx == g_tap.preui_rp);
-    bool dump_gbuf = (mode == 2 && g_tap.gbuf_rp >= 0 && (int32_t)rp_idx == g_tap.gbuf_rp);
+    bool dump_preui = (mode == 2 && full_res && log.draw_count > 0 &&
+        ((g_tap.preui_rp >= 0 && (int32_t)rp_idx == g_tap.preui_rp) ||
+         (g_tap.preui_rp < 0 && g_tap.preui_first_fs == 0 && cc == 2 && log.color_fmts[0] == VK_FORMAT_R8G8B8A8_UNORM && log.color_fmts[1] == VK_FORMAT_R8G8B8A8_UNORM)));
+    bool dump_gbuf = (mode == 2 && full_res && log.draw_count > 0 &&
+        ((g_tap.gbuf_rp >= 0 && (int32_t)rp_idx == g_tap.gbuf_rp) ||
+         (g_tap.gbuf_rp < 0 && cc == 5 && dim != nullptr)));
+    bool dump_swap = (mode == 2 && full_res && log.draw_count > 0 && cc >= 1 && log.color_swapchain[0]);
 
-    if (!dump_all && !dump_preui && !dump_gbuf) return;
+    if (!dump_all && !dump_preui && !dump_gbuf && !dump_swap) return;
 
     for (uint32_t i = 0; i < cc; ++i) {
-        if (!scb->pass_wrote_col[i] && !dump_preui && !dump_gbuf) continue;
+        if (!scb->pass_wrote_col[i] && !dump_preui && !dump_gbuf && !dump_swap) continue;
+        if (dump_swap && i > 0) continue;
         SmImage* im = col_imgs[i];
         if (!im || im->extent.width < 640u) continue;
         char tag[32];
-        if (dump_preui && i == 0) snprintf(tag, sizeof(tag), "preui");
-        else if (dump_gbuf) snprintf(tag, sizeof(tag), "gbuf_c%u", i);
+        if (dump_swap && i == 0) snprintf(tag, sizeof(tag), "rp%03u_swap", rp_idx);
+        else if (dump_preui && i == 0) snprintf(tag, sizeof(tag), "rp%03u_preui", rp_idx);
+        else if (dump_gbuf) snprintf(tag, sizeof(tag), "rp%03u_gbuf_c%u", rp_idx, i);
         else snprintf(tag, sizeof(tag), "rp%03u_c%u", rp_idx, i);
         record_image_copy_locked(scb, im, rp_idx, i, false, tag);
     }
 
     if ((dump_all || dump_gbuf) && dim && dim->extent.width >= 640u && (scb->pass_wrote_dep || dump_gbuf)) {
         char tag[32];
-        snprintf(tag, sizeof(tag), dump_gbuf ? "gbuf_depth" : "rp%03u_depth", rp_idx);
+        snprintf(tag, sizeof(tag), dump_gbuf ? "rp%03u_gbuf_depth" : "rp%03u_depth", rp_idx);
         record_image_copy_locked(scb, dim, rp_idx, 0xFFFFu, true, tag);
     }
 }
