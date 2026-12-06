@@ -147,6 +147,20 @@ struct CallLogState {
     bool w_busy = false;
     bool w_started = false;
     std::thread w_thread;
+
+    ~CallLogState() {
+        g_sm_calllog_enabled = false;
+        if (w_started) {
+            {
+                std::lock_guard<std::mutex> lk(w_mtx);
+                w_stop = true;
+            }
+            w_cv.notify_all();
+            if (w_thread.joinable()) w_thread.join();
+            w_started = false;
+        }
+        if (index_f) { fflush(index_f); fclose(index_f); index_f = nullptr; }
+    }
 };
 
 CallLogState g_cl;
