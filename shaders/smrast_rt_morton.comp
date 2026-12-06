@@ -1,0 +1,103 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+
+// SMRast-RT Morton Code Generator & Active-Leaf Compaction
+// Converts sortable-uint scene AABB -> float, computes 30-bit Morton keys, and compacts active leaves.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+struct SmAsHeader {
+    uint magic;
+    uint as_type;
+    uint leaf_count;
+    uint node_count;
+    uint nodes_offset;
+    uint leaves_offset;
+    uint root_node_idx;
+    uint build_flags;
+    uint scene_min_u[3];
+    uint active_leaf_count;
+    uint scene_max_u[3];
+    uint pad0;
+};
+
+struct SmRtAabb {
+    vec3 bmin; float pad0;
+    vec3 bmax; float pad1;
+};
+
+struct SmRtKeyId {
+    uint key;
+    uint id;
+};
+
+layout(buffer_reference, scalar) buffer HeaderRef { SmAsHeader h; };
+layout(buffer_reference, scalar) readonly buffer AabbRef { SmRtAabb d[]; };
+layout(buffer_reference, scalar) buffer KeyIdRef { SmRtKeyId d[]; };
+
+layout(push_constant, scalar) uniform Push {
+    uint64_t header_bda;
+    uint64_t aabb_bda;
+    uint64_t key_id_bda;
+    uint total_leaves;
+    uint padded_pow2;
+};
+
+float sortable_to_float(uint u) {
+    uint orig = ((u & 0x80000000u) != 0u) ? (u ^ 0x80000000u) : ~u;
+    return uintBitsToFloat(orig);
+}
+
+uint expand_bits_10(uint v) {
+    v = (v * 0x00010001u) & 0xFF0000FFu;
+    v = (v * 0x00000101u) & 0x0F00F00Fu;
+    v = (v * 0x00000011u) & 0xC30C30C3u;
+    v = (v * 0x00000005u) & 0x49249249u;
+    return v;
+}
+
+uint morton3d_30(vec3 p) {
+    uint x = uint(clamp(p.x * 1024.0, 0.0, 1023.0));
+    uint y = uint(clamp(p.y * 1024.0, 0.0, 1023.0));
+    uint z = uint(clamp(p.z * 1024.0, 0.0, 1023.0));
+    return (expand_bits_10(x) << 2u) | (expand_bits_10(y) << 1u) | expand_bits_10(z);
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= padded_pow2) return;
+    HeaderRef hdr = HeaderRef(header_bda);
+    KeyIdRef kids = KeyIdRef(key_id_bda);
+
+    if (gid >= total_leaves) {
+        kids.d[gid].key = 0xFFFFFFFFu;
+        kids.d[gid].id  = 0xFFFFFFFFu;
+        return;
+    }
+
+    AabbRef aabbs = AabbRef(aabb_bda);
+    vec3 bmin = aabbs.d[gid].bmin;
+    vec3 bmax = aabbs.d[gid].bmax;
+    if (bmin.x > bmax.x) {
+        kids.d[gid].key = 0xFFFFFFFFu;
+        kids.d[gid].id  = 0xFFFFFFFFu;
+        return;
+    }
+
+    vec3 smin = vec3(sortable_to_float(hdr.h.scene_min_u[0]),
+                     sortable_to_float(hdr.h.scene_min_u[1]),
+                     sortable_to_float(hdr.h.scene_min_u[2]));
+    vec3 smax = vec3(sortable_to_float(hdr.h.scene_max_u[0]),
+                     sortable_to_float(hdr.h.scene_max_u[1]),
+                     sortable_to_float(hdr.h.scene_max_u[2]));
+    vec3 ext = max(smax - smin, vec3(1e-6));
+    vec3 c = ((bmin + bmax) * 0.5 - smin) / ext;
+    uint m = morton3d_30(c);
+    // Keep bit 31 clear (0x7FFFFFFF) so 0xFFFFFFFF sentinel always sorts strictly last!
+    kids.d[gid].key = m & 0x7FFFFFFFu;
+    kids.d[gid].id  = gid;
+    atomicAdd(hdr.h.active_leaf_count, 1u);
+}

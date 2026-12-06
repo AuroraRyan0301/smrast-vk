@@ -670,6 +670,26 @@ static VKAPI_ATTR void VKAPI_CALL sm_GetPhysicalDeviceProperties2(VkPhysicalDevi
             tfp->transformFeedbackDraw = VK_TRUE;
         } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_PROPERTIES_EXT) {
             reinterpret_cast<VkPhysicalDeviceLineRasterizationPropertiesEXT*>(next)->lineSubPixelPrecisionBits = 8u;
+        } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR && sm_rt_enabled()) {
+            auto* asp = reinterpret_cast<VkPhysicalDeviceAccelerationStructurePropertiesKHR*>(next);
+            asp->maxGeometryCount = (1ULL << 24);
+            asp->maxInstanceCount = (1ULL << 24);
+            asp->maxPrimitiveCount = (1ULL << 29);
+            asp->maxPerStageDescriptorAccelerationStructures = 16;
+            asp->maxPerStageDescriptorUpdateAfterBindAccelerationStructures = 500000;
+            asp->maxDescriptorSetAccelerationStructures = 16;
+            asp->maxDescriptorSetUpdateAfterBindAccelerationStructures = 500000;
+            asp->minAccelerationStructureScratchOffsetAlignment = 256;
+        } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR && sm_rt_enabled()) {
+            auto* rtp = reinterpret_cast<VkPhysicalDeviceRayTracingPipelinePropertiesKHR*>(next);
+            rtp->shaderGroupHandleSize = 32;
+            rtp->maxRayRecursionDepth = 4;
+            rtp->maxShaderGroupStride = 4096;
+            rtp->shaderGroupBaseAlignment = 64;
+            rtp->shaderGroupHandleCaptureReplaySize = 32;
+            rtp->maxRayDispatchInvocationCount = (1u << 30);
+            rtp->shaderGroupHandleAlignment = 32;
+            rtp->maxRayHitAttributeSize = 32;
         }
     }
 }
@@ -781,6 +801,22 @@ static VKAPI_ATTR void VKAPI_CALL sm_GetPhysicalDeviceFeatures2(VkPhysicalDevice
             lr->stippledRectangularLines = VK_TRUE;
             lr->stippledBresenhamLines   = VK_TRUE;
             lr->stippledSmoothLines      = VK_TRUE;
+        } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR && sm_rt_enabled()) {
+            auto* asf = reinterpret_cast<VkPhysicalDeviceAccelerationStructureFeaturesKHR*>(next);
+            asf->accelerationStructure = VK_TRUE;
+            asf->accelerationStructureCaptureReplay = VK_FALSE;
+            asf->accelerationStructureIndirectBuild = VK_TRUE;
+            asf->accelerationStructureHostCommands = VK_FALSE;
+            asf->descriptorBindingAccelerationStructureUpdateAfterBind = VK_TRUE;
+        } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR && sm_rt_enabled()) {
+            reinterpret_cast<VkPhysicalDeviceRayQueryFeaturesKHR*>(next)->rayQuery = VK_TRUE;
+        } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR && sm_rt_enabled()) {
+            auto* rtf = reinterpret_cast<VkPhysicalDeviceRayTracingPipelineFeaturesKHR*>(next);
+            rtf->rayTracingPipeline = VK_TRUE;
+            rtf->rayTracingPipelineShaderGroupHandleCaptureReplay = VK_FALSE;
+            rtf->rayTracingPipelineShaderGroupHandleCaptureReplayMixed = VK_FALSE;
+            rtf->rayTracingPipelineTraceRaysIndirect = VK_TRUE;
+            rtf->rayTraversalPrimitiveCulling = VK_TRUE;
         }
     }
 }
@@ -1179,6 +1215,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_EnumerateDeviceExtensionProperties(
     if (!has_drua)   add_ext("VK_EXT_dynamic_rendering_unused_attachments", 1);
     if (!has_lr_ext) add_ext("VK_EXT_line_rasterization", 1);
     if (!has_lr_khr) add_ext("VK_KHR_line_rasterization", 1);
+    if (sm_rt_enabled()) {
+        add_ext(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME, 4);
+        add_ext(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, 13);
+        add_ext(VK_KHR_RAY_QUERY_EXTENSION_NAME, 1);
+        add_ext(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME, 1);
+        add_ext(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME, 1);
+    }
     if (!pProps) { *pCount = (uint32_t)exts.size(); return VK_SUCCESS; }
     uint32_t copy = std::min(*pCount, (uint32_t)exts.size());
     memcpy(pProps, exts.data(), copy * sizeof(VkExtensionProperties));
@@ -1483,7 +1526,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
                        n->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR &&
                        n->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR &&
                        n->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT &&
-                       n->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT) {
+                       n->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT &&
+                       n->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR &&
+                       n->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR &&
+                       n->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR) {
                 fprintf(stderr, "[SmRast] NOTE: CreateDevice unhandled pNext sType=%u\n", (unsigned)n->sType);
             }
         }
@@ -1510,6 +1556,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
             if (strcmp(e, "VK_EXT_dynamic_rendering_unused_attachments") == 0) continue;
             if (strcmp(e, "VK_EXT_line_rasterization") == 0) continue;
             if (strcmp(e, "VK_KHR_line_rasterization") == 0) continue;
+            if (strcmp(e, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) == 0) continue;
+            if (strcmp(e, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) == 0) continue;
+            if (strcmp(e, VK_KHR_RAY_QUERY_EXTENSION_NAME) == 0) continue;
+            if (strcmp(e, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME) == 0) continue;
+            if (strcmp(e, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) == 0) continue;
             if (strcmp(e, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME) == 0) has_r2 = true;
             if (strcmp(e, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) == 0) has_pd = true;
             bexts.push_back(e);
@@ -1657,6 +1708,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_DestroyDevice(VkDevice device, const VkAllo
     auto* dev = reinterpret_cast<SmDevice*>(device);
     if (!dev) return;
     sm_stop_async_compiler(dev);
+    sm_rt_destroy(dev);
     sm_tap_destroy_device(dev);
     sm_save_internal_pipe_cache(dev);
     if (getenv("SMRAST_DEBUG_DISPATCH") != nullptr) {
@@ -2256,6 +2308,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateBuffer(VkDevice d, const VkBuffer
     }
     VkBufferUsageFlags app_usage = bci.usage;
     // Every vertex/index/uniform buffer must also be readable as a STORAGE_BUFFER (+ BDA for Bindless UBO Mega-Batching!)
+    // Strip emulated RT buffer usage bits before forwarding to compute-only backend device!
+    bci.usage &= ~(VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+                   VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+                   VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR);
     bci.usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (dev->has_bda) bci.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     // Pad physical VkBuffer size to 16-byte alignment (while preserving logical sb->size = ci->size)
@@ -3433,6 +3489,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDescriptorSetLayout(VkDevice d, c
         if (b[i].descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
             b[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
         }
+        if (b[i].descriptorType == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) {
+            b[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        }
         bool is_var_cnt = (bf_ci && i < bf_ci->bindingCount &&
                            (bf_ci->pBindingFlags[i] & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) != 0);
         if (b[i].descriptorType == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
@@ -3504,6 +3563,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDescriptorPool(VkDevice d, const 
     for (uint32_t i = 0; i < ci->poolSizeCount; ++i) {
         if (ci->pPoolSizes[i].type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && ci->pPoolSizes[i].descriptorCount > 1u)
             extra_sb += ci->pPoolSizes[i].descriptorCount;
+        if (ci->pPoolSizes[i].type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) {
+            extra_sb += ci->pPoolSizes[i].descriptorCount;
+            has_inp = true;
+        }
         if (ci->pPoolSizes[i].type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
             extra_si += ci->pPoolSizes[i].descriptorCount;
             has_inp = true;
@@ -3511,7 +3574,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDescriptorPool(VkDevice d, const 
     }
     if (extra_sb > 0 || has_inp) {
         for (uint32_t i = 0; i < ci->poolSizeCount; ++i) {
-            if (ci->pPoolSizes[i].type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) continue;
+            if (ci->pPoolSizes[i].type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT ||
+                ci->pPoolSizes[i].type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) continue;
             ps.push_back(ci->pPoolSizes[i]);
         }
         if (extra_sb > 0) {
@@ -3804,6 +3868,22 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
             }
             bool was_input_att = (mws[i].descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT);
             if (was_input_att) mws[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+            if (mws[i].descriptorType == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) {
+                VkAccelerationStructureKHR as_h = VK_NULL_HANDLE;
+                for (const auto* pn = reinterpret_cast<const VkBaseInStructure*>(mws[i].pNext); pn; pn = pn->pNext) {
+                    if (pn->sType == VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR) {
+                        const auto* was = reinterpret_cast<const VkWriteDescriptorSetAccelerationStructureKHR*>(pn);
+                        if (was->accelerationStructureCount > 0 && was->pAccelerationStructures)
+                            as_h = was->pAccelerationStructures[0];
+                        break;
+                    }
+                }
+                bis[i] = sm_rt_get_as_desc_buf(dev, as_h);
+                mws[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                mws[i].pNext = nullptr;
+                mws[i].pBufferInfo = &bis[i];
+                continue;
+            }
             VkDescriptorType dt = mws[i].descriptorType;
             bool is_buf = (dt == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || dt == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
                            dt == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC || dt == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC);
@@ -4127,6 +4207,25 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
         }
         bool was_input_att = (mws[i].descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT);
         if (was_input_att) mws[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        if (mws[i].descriptorType == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) {
+            const VkWriteDescriptorSetAccelerationStructureKHR* was = nullptr;
+            for (const auto* pn = reinterpret_cast<const VkBaseInStructure*>(mws[i].pNext); pn; pn = pn->pNext) {
+                if (pn->sType == VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR) {
+                    was = reinterpret_cast<const VkWriteDescriptorSetAccelerationStructureKHR*>(pn);
+                    break;
+                }
+            }
+            bis[i].resize(mws[i].descriptorCount);
+            for (uint32_t j = 0; j < mws[i].descriptorCount; ++j) {
+                VkAccelerationStructureKHR as_h = (was && j < was->accelerationStructureCount && was->pAccelerationStructures)
+                    ? was->pAccelerationStructures[j] : VK_NULL_HANDLE;
+                bis[i][j] = sm_rt_get_as_desc_buf(dev, as_h);
+            }
+            mws[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            mws[i].pNext = nullptr;
+            mws[i].pBufferInfo = bis[i].data();
+            continue;
+        }
         VkDescriptorType dt = mws[i].descriptorType;
         bool is_buf = (dt == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || dt == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
                        dt == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC || dt == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC);
@@ -4561,6 +4660,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateComputePipelines(
             if (!smm->spirv.empty()) {
                 std::vector<uint32_t> patched = smm->spirv;
                 bool p_mod = sm_promote_ubo_array_to_ssbo(patched);
+                if (sm_lower_ray_query_spirv(patched, 0u)) { p_mod = true; spv_sanitized = true; }
                 if (sm_lower_msaa_image_to_1x(patched)) p_mod = true;
                 if (sm_sanitize_divergent_workgroup_barrier(patched)) { p_mod = true; spv_sanitized = true; }
                 if (p_mod) {
@@ -4586,6 +4686,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateComputePipelines(
                     if (sci->pCode && sci->codeSize >= 20 && (sci->codeSize % 4) == 0) {
                         std::vector<uint32_t> patched(sci->pCode, sci->pCode + (sci->codeSize / 4));
                         bool p_mod = sm_promote_ubo_array_to_ssbo(patched);
+                        if (sm_lower_ray_query_spirv(patched, 0u)) { p_mod = true; spv_sanitized = true; }
                         if (sm_lower_msaa_image_to_1x(patched)) p_mod = true;
                         if (sm_sanitize_divergent_workgroup_barrier(patched)) { p_mod = true; spv_sanitized = true; }
                         if (p_mod) {
@@ -18129,6 +18230,10 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdBindPipeline(VkCommandBuffer cb, VkPipel
     if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS) {
         if (scb->cur_gfx_pipe != sp) scb->fast_ind.valid = false;
         scb->cur_gfx_pipe = sp;
+    } else if (bp == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {
+        scb->cur_rt_pipe = sp;
+        if (sp && sp->real_compute_pipe)
+            scb->dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, sp->real_compute_pipe);
     } else {
         scb->cur_comp_pipe = sp;
         scb->dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, sp->real_compute_pipe);
@@ -21745,6 +21850,28 @@ static PFN_vkVoidFunction sm_lookup_fn(const char* name) {
     if (strcmp(name, "vkCmdPushDescriptorSetWithTemplate") == 0) return (PFN_vkVoidFunction)sm_CmdPushDescriptorSetWithTemplateKHR;
     if (strcmp(name, "vkCmdPushDescriptorSet2") == 0) return (PFN_vkVoidFunction)sm_CmdPushDescriptorSet2KHR;
     if (strcmp(name, "vkCmdPushDescriptorSetWithTemplate2") == 0) return (PFN_vkVoidFunction)sm_CmdPushDescriptorSetWithTemplate2KHR;
+    // SMRast-RT: Pure-Compute Software Ray Tracing entrypoints
+    if (strcmp(name, "vkCreateDeferredOperationKHR") == 0) return (PFN_vkVoidFunction)sm_CreateDeferredOperationKHR;
+    if (strcmp(name, "vkDestroyDeferredOperationKHR") == 0) return (PFN_vkVoidFunction)sm_DestroyDeferredOperationKHR;
+    if (strcmp(name, "vkGetDeferredOperationMaxConcurrencyKHR") == 0) return (PFN_vkVoidFunction)sm_GetDeferredOperationMaxConcurrencyKHR;
+    if (strcmp(name, "vkGetDeferredOperationResultKHR") == 0) return (PFN_vkVoidFunction)sm_GetDeferredOperationResultKHR;
+    if (strcmp(name, "vkDeferredOperationJoinKHR") == 0) return (PFN_vkVoidFunction)sm_DeferredOperationJoinKHR;
+    if (strcmp(name, "vkGetAccelerationStructureBuildSizesKHR") == 0) return (PFN_vkVoidFunction)sm_GetAccelerationStructureBuildSizesKHR;
+    if (strcmp(name, "vkCreateAccelerationStructureKHR") == 0) return (PFN_vkVoidFunction)sm_CreateAccelerationStructureKHR;
+    if (strcmp(name, "vkDestroyAccelerationStructureKHR") == 0) return (PFN_vkVoidFunction)sm_DestroyAccelerationStructureKHR;
+    if (strcmp(name, "vkGetAccelerationStructureDeviceAddressKHR") == 0) return (PFN_vkVoidFunction)sm_GetAccelerationStructureDeviceAddressKHR;
+    if (strcmp(name, "vkCmdBuildAccelerationStructuresKHR") == 0) return (PFN_vkVoidFunction)sm_CmdBuildAccelerationStructuresKHR;
+    if (strcmp(name, "vkCmdBuildAccelerationStructuresIndirectKHR") == 0) return (PFN_vkVoidFunction)sm_CmdBuildAccelerationStructuresIndirectKHR;
+    if (strcmp(name, "vkCmdCopyAccelerationStructureKHR") == 0) return (PFN_vkVoidFunction)sm_CmdCopyAccelerationStructureKHR;
+    if (strcmp(name, "vkCmdWriteAccelerationStructuresPropertiesKHR") == 0) return (PFN_vkVoidFunction)sm_CmdWriteAccelerationStructuresPropertiesKHR;
+    if (strcmp(name, "vkGetDeviceAccelerationStructureCompatibilityKHR") == 0) return (PFN_vkVoidFunction)sm_GetDeviceAccelerationStructureCompatibilityKHR;
+    if (strcmp(name, "vkCreateRayTracingPipelinesKHR") == 0) return (PFN_vkVoidFunction)sm_CreateRayTracingPipelinesKHR;
+    if (strcmp(name, "vkGetRayTracingShaderGroupHandlesKHR") == 0) return (PFN_vkVoidFunction)sm_GetRayTracingShaderGroupHandlesKHR;
+    if (strcmp(name, "vkGetRayTracingCaptureReplayShaderGroupHandlesKHR") == 0) return (PFN_vkVoidFunction)sm_GetRayTracingShaderGroupHandlesKHR;
+    if (strcmp(name, "vkGetRayTracingShaderGroupStackSizeKHR") == 0) return (PFN_vkVoidFunction)sm_GetRayTracingShaderGroupStackSizeKHR;
+    if (strcmp(name, "vkCmdSetRayTracingPipelineStackSizeKHR") == 0) return (PFN_vkVoidFunction)sm_CmdSetRayTracingPipelineStackSizeKHR;
+    if (strcmp(name, "vkCmdTraceRaysKHR") == 0) return (PFN_vkVoidFunction)sm_CmdTraceRaysKHR;
+    if (strcmp(name, "vkCmdTraceRaysIndirectKHR") == 0) return (PFN_vkVoidFunction)sm_CmdTraceRaysIndirectKHR;
     if (getenv("SMRAST_LOG_MISSING")) fprintf(stderr, "[SmRast] MISSING FN: %s\n", name);
     return nullptr;
 }

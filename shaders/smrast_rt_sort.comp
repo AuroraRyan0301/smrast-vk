@@ -1,0 +1,98 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+
+// SMRast-RT GPU Bitonic Merge Sort (shared-memory local sort up to 512 + global merge steps)
+// Sorts SmRtKeyId { key, id } pairs ascending by (key, id) in-place over 64-bit BDA.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct SmRtKeyId {
+    uint key;
+    uint id;
+};
+
+layout(buffer_reference, scalar) buffer KeyIdRef { SmRtKeyId d[]; };
+
+layout(push_constant, scalar) uniform Push {
+    uint64_t key_id_bda;
+    uint count_pow2;
+    uint mode; // 0 = local 512-element SMEM sort, 1 = global merge step (k, j), 2 = local sub-merge (k, j <= 256)
+    uint k_val;
+    uint j_val;
+};
+
+shared SmRtKeyId s_buf[512];
+
+bool lt_pair(SmRtKeyId a, SmRtKeyId b) {
+    return (a.key < b.key) || (a.key == b.key && a.id < b.id);
+}
+
+void main() {
+    KeyIdRef arr = KeyIdRef(key_id_bda);
+
+    if (mode == 0u) {
+        // Full bitonic sort of 512-element tiles in shared memory (2 elements per thread)
+        uint base = gl_WorkGroupID.x * 512u;
+        uint tid = gl_LocalInvocationID.x;
+        s_buf[tid]        = (base + tid        < count_pow2) ? arr.d[base + tid]        : SmRtKeyId(0xFFFFFFFFu, 0xFFFFFFFFu);
+        s_buf[tid + 256u] = (base + tid + 256u < count_pow2) ? arr.d[base + tid + 256u] : SmRtKeyId(0xFFFFFFFFu, 0xFFFFFFFFu);
+        barrier();
+
+        for (uint k = 2u; k <= 512u; k <<= 1u) {
+            for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+                uint pos = ((tid & ~(j - 1u)) << 1u) | (tid & (j - 1u));
+                uint partner = pos ^ j;
+                bool asc = (((base + pos) & k) == 0u);
+                SmRtKeyId a = s_buf[pos];
+                SmRtKeyId b = s_buf[partner];
+                if (asc ? lt_pair(b, a) : lt_pair(a, b)) {
+                    s_buf[pos] = b;
+                    s_buf[partner] = a;
+                }
+                barrier();
+            }
+        }
+
+        if (base + tid        < count_pow2) arr.d[base + tid]        = s_buf[tid];
+        if (base + tid + 256u < count_pow2) arr.d[base + tid + 256u] = s_buf[tid + 256u];
+    } else if (mode == 1u) {
+        // Global single compare-exchange step (j >= 512)
+        uint tid = gl_GlobalInvocationID.x;
+        uint pos = ((tid & ~(j_val - 1u)) << 1u) | (tid & (j_val - 1u));
+        uint partner = pos ^ j_val;
+        if (partner >= count_pow2) return;
+        bool asc = ((pos & k_val) == 0u);
+        SmRtKeyId a = arr.d[pos];
+        SmRtKeyId b = arr.d[partner];
+        if (asc ? lt_pair(b, a) : lt_pair(a, b)) {
+            arr.d[pos] = b;
+            arr.d[partner] = a;
+        }
+    } else {
+        // Local sub-merge in SMEM for j = 256, 128, ..., 1 with fixed outer k_val
+        uint base = gl_WorkGroupID.x * 512u;
+        uint tid = gl_LocalInvocationID.x;
+        s_buf[tid]        = (base + tid        < count_pow2) ? arr.d[base + tid]        : SmRtKeyId(0xFFFFFFFFu, 0xFFFFFFFFu);
+        s_buf[tid + 256u] = (base + tid + 256u < count_pow2) ? arr.d[base + tid + 256u] : SmRtKeyId(0xFFFFFFFFu, 0xFFFFFFFFu);
+        barrier();
+
+        bool asc = (((base) & k_val) == 0u);
+        for (uint j = 256u; j > 0u; j >>= 1u) {
+            uint pos = ((tid & ~(j - 1u)) << 1u) | (tid & (j - 1u));
+            uint partner = pos ^ j;
+            SmRtKeyId a = s_buf[pos];
+            SmRtKeyId b = s_buf[partner];
+            if (asc ? lt_pair(b, a) : lt_pair(a, b)) {
+                s_buf[pos] = b;
+                s_buf[partner] = a;
+            }
+            barrier();
+        }
+
+        if (base + tid        < count_pow2) arr.d[base + tid]        = s_buf[tid];
+        if (base + tid + 256u < count_pow2) arr.d[base + tid + 256u] = s_buf[tid + 256u];
+    }
+}

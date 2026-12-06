@@ -1,0 +1,105 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT topLevelAS;
+layout(set = 0, binding = 1) writeonly buffer OutBuf { uint pixels[]; };
+
+void main() {
+    uvec2 pix = gl_GlobalInvocationID.xy;
+    if (pix.x >= 512u || pix.y >= 512u) return;
+
+    vec2 uv = (vec2(pix) + 0.5) / 512.0;
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    vec3 ro = vec3(0.0, 0.8, 5.2);
+    vec3 rd = normalize(vec3(ndc.x * 0.72, ndc.y * 0.72 - 0.14, -1.0));
+
+    // Trace primary ray with cullMask = 0x01 (must skip instance 4 which has mask 0x02!)
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsNoneEXT, 0x01u, ro, 0.001, rd, 100.0);
+    while (rayQueryProceedEXT(rq)) {
+        uint ctype = rayQueryGetIntersectionTypeEXT(rq, false);
+        if (ctype == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            // Non-opaque checkerboard cutout quad (customIdx == 3)
+            vec2 b = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+            int pid = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+            vec2 q = (pid == 0) ? vec2(b.x + b.y, b.y) : vec2(b.y, b.x + b.y);
+            int cx = int(floor(q.x * 6.0));
+            int cy = int(floor(q.y * 6.0));
+            if (((cx + cy) & 1) == 0) {
+                rayQueryConfirmIntersectionEXT(rq);
+            }
+        } else if (ctype == gl_RayQueryCandidateIntersectionAABBEXT) {
+            // Procedural unit sphere in object space
+            vec3 oro = rayQueryGetIntersectionObjectRayOriginEXT(rq, false);
+            vec3 ord = rayQueryGetIntersectionObjectRayDirectionEXT(rq, false);
+            float a = dot(ord, ord);
+            float hb = dot(oro, ord);
+            float c = dot(oro, oro) - 0.85 * 0.85;
+            float disc = hb * hb - a * c;
+            if (disc >= 0.0) {
+                float t = (-hb - sqrt(disc)) / a;
+                if (t >= rayQueryGetRayTMinEXT(rq)) {
+                    rayQueryGenerateIntersectionEXT(rq, t);
+                }
+            }
+        }
+    }
+
+    vec3 col = mix(vec3(0.12, 0.18, 0.30), vec3(0.45, 0.68, 0.92), clamp(uv.y, 0.0, 1.0));
+    uint tag = 0u;
+    uint hitType = rayQueryGetIntersectionTypeEXT(rq, true);
+    if (hitType != gl_RayQueryCommittedIntersectionNoneEXT) {
+        float t = rayQueryGetIntersectionTEXT(rq, true);
+        int cid = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+        tag = uint(cid);
+        vec3 hp = ro + rd * t;
+        vec3 n = vec3(0.0, 1.0, 0.0);
+        vec3 albedo = vec3(0.75);
+
+        if (cid == 1) {
+            // Floor checkerboard
+            int fx = int(floor(hp.x * 1.2));
+            int fz = int(floor(hp.z * 1.2));
+            albedo = (((fx + fz) & 1) == 0) ? vec3(0.82, 0.80, 0.76) : vec3(0.45, 0.48, 0.52);
+            n = vec3(0.0, 1.0, 0.0);
+        } else if (cid == 2) {
+            // Rotated cube: shade using barycentrics + primitive ID
+            vec2 b = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+            albedo = vec3(0.85, 0.25 + 0.45 * b.x, 0.20 + 0.45 * b.y);
+            mat4x3 otw = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
+            int pid = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+            vec3 ln = (pid < 2) ? vec3(0,0,-1) : (pid < 4) ? vec3(0,0,1) : (pid < 6) ? vec3(0,-1,0) :
+                      (pid < 8) ? vec3(0,1,0) : (pid < 10) ? vec3(-1,0,0) : vec3(1,0,0);
+            n = normalize(mat3(otw) * ln);
+        } else if (cid == 3) {
+            // Cutout quad
+            albedo = vec3(0.20, 0.85, 0.42);
+            n = vec3(0.0, 0.0, 1.0);
+        } else if (cid == 4) {
+            // Procedural sphere
+            mat4x3 wto = rayQueryGetIntersectionWorldToObjectEXT(rq, true);
+            vec3 op = wto * vec4(hp, 1.0);
+            n = normalize(op);
+            albedo = vec3(0.25, 0.55, 0.95);
+        } else {
+            albedo = vec3(1.0, 0.0, 1.0); // masked-out cube error color!
+        }
+
+        vec3 ldir = normalize(vec3(0.6, 1.1, 0.7));
+        // RT shadow ray (TerminateOnFirstHit + Opaque)
+        rayQueryEXT sq;
+        rayQueryInitializeEXT(sq, topLevelAS,
+            gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT, 0x01u,
+            hp + n * 0.01, 0.001, ldir, 50.0);
+        while (rayQueryProceedEXT(sq)) {}
+        bool occluded = (rayQueryGetIntersectionTypeEXT(sq, true) != gl_RayQueryCommittedIntersectionNoneEXT);
+        float ndl = max(dot(n, ldir), 0.0);
+        float lit = 0.22 + (occluded ? 0.0 : 0.78 * ndl);
+        col = albedo * lit;
+    }
+
+    uvec4 u8 = uvec4(clamp(col * 255.0 + 0.5, 0.0, 255.0), float(tag));
+    pixels[pix.y * 512u + pix.x] = (u8.r) | (u8.g << 8u) | (u8.b << 16u) | (u8.a << 24u);
+}

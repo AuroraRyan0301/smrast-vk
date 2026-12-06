@@ -1,0 +1,220 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+
+// SMRast-RT Karras 2012 Parallel LBVH Builder + Bottom-Up Aila-Laine Dual-Child AABB Refitter
+// Adapted from Mesa MIT src/vulkan/runtime/bvh/lbvh_main.comp & tinybvh BVH_GPU layout.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+struct SmAsHeader {
+    uint magic;
+    uint as_type;
+    uint leaf_count;
+    uint node_count;
+    uint nodes_offset;
+    uint leaves_offset;
+    uint root_node_idx;
+    uint build_flags;
+    uint scene_min_u[3]; // float bits after finalize
+    uint active_leaf_count;
+    uint scene_max_u[3]; // float bits after finalize
+    uint pad0;
+};
+
+struct SmRtBvh2Node {
+    vec3 lmin; uint left_child;  // bit 31 = 1 -> leaf_idx, bit 31 = 0 -> internal node idx; 0xFFFFFFFF = empty
+    vec3 lmax; uint right_child;
+    vec3 rmin; uint parent_idx;
+    vec3 rmax; uint flags;
+};
+
+struct SmRtAabb {
+    vec3 bmin; float pad0;
+    vec3 bmax; float pad1;
+};
+
+struct SmRtKeyId {
+    uint key;
+    uint id;
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer HeaderRef { SmAsHeader h; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer NodeRef   { SmRtBvh2Node d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer AabbRef   { SmRtAabb d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer KeyIdRef { SmRtKeyId d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer U32Ref    { uint d[]; };
+
+layout(push_constant, scalar) uniform Push {
+    uint64_t header_bda;
+    uint64_t nodes_bda;
+    uint64_t aabb_bda;        // leaf AABBs [0..total_leaves-1]
+    uint64_t key_id_bda;      // sorted (morton, leaf_id) [0..active_leaf_count-1]
+    uint64_t scratch_bda;     // [0..total_leaves-1]: leaf_parent; [total_leaves..2*total_leaves-1]: node_visits; [2*total_leaves..]: node_aabb (SmRtAabb)
+    uint total_leaves;
+    uint mode;                // 0 = Karras LBVH topology, 1 = Bottom-up AABB refit & finalize
+};
+
+int lcp(KeyIdRef kids, int i, uint key_i, int j, int n) {
+    if (j < 0 || j >= n) return -1;
+    uint key_j = kids.d[j].key;
+    uint diff = key_i ^ key_j;
+    int ret = 0;
+    if (diff == 0u) {
+        ret = 32;
+        diff = uint(i) ^ uint(j);
+    }
+    return ret + 31 - findMSB(diff);
+}
+
+void main() {
+    HeaderRef hdr = HeaderRef(header_bda);
+    NodeRef nodes = NodeRef(nodes_bda);
+    AabbRef leaf_aabbs = AabbRef(aabb_bda);
+    KeyIdRef kids = KeyIdRef(key_id_bda);
+
+    uint n_act = hdr.h.active_leaf_count;
+    uint64_t leaf_parent_bda = scratch_bda;
+    uint64_t node_visit_bda  = scratch_bda + uint64_t(total_leaves) * 4ul;
+    uint64_t node_aabb_bda   = (scratch_bda + uint64_t(total_leaves) * 8ul + 15ul) & ~15ul;
+    U32Ref leaf_parent = U32Ref(leaf_parent_bda);
+    U32Ref node_visits = U32Ref(node_visit_bda);
+    AabbRef node_aabbs = AabbRef(node_aabb_bda);
+
+    uint gid = gl_GlobalInvocationID.x;
+
+    if (mode == 0u) {
+        if (n_act == 0u) {
+            if (gid == 0u) {
+                hdr.h.root_node_idx = 0xFFFFFFFFu;
+                hdr.h.node_count = 0u;
+                hdr.h.scene_min_u[0] = floatBitsToUint(0.0);
+                hdr.h.scene_min_u[1] = floatBitsToUint(0.0);
+                hdr.h.scene_min_u[2] = floatBitsToUint(0.0);
+                hdr.h.scene_max_u[0] = floatBitsToUint(0.0);
+                hdr.h.scene_max_u[1] = floatBitsToUint(0.0);
+                hdr.h.scene_max_u[2] = floatBitsToUint(0.0);
+            }
+            return;
+        }
+        if (n_act == 1u) {
+            if (gid == 0u) {
+                uint lid = kids.d[0].id;
+                vec3 bmin = leaf_aabbs.d[lid].bmin;
+                vec3 bmax = leaf_aabbs.d[lid].bmax;
+                nodes.d[0].lmin = bmin; nodes.d[0].left_child  = lid | 0x80000000u;
+                nodes.d[0].lmax = bmax; nodes.d[0].right_child = 0xFFFFFFFFu;
+                nodes.d[0].rmin = vec3(1e30); nodes.d[0].parent_idx = 0xFFFFFFFFu;
+                nodes.d[0].rmax = vec3(-1e30); nodes.d[0].flags = 0u;
+                leaf_parent.d[lid] = 0u;
+                hdr.h.root_node_idx = 0u;
+                hdr.h.node_count = 1u;
+                hdr.h.scene_min_u[0] = floatBitsToUint(bmin.x);
+                hdr.h.scene_min_u[1] = floatBitsToUint(bmin.y);
+                hdr.h.scene_min_u[2] = floatBitsToUint(bmin.z);
+                hdr.h.scene_max_u[0] = floatBitsToUint(bmax.x);
+                hdr.h.scene_max_u[1] = floatBitsToUint(bmax.y);
+                hdr.h.scene_max_u[2] = floatBitsToUint(bmax.z);
+            }
+            return;
+        }
+
+        uint internal_cnt = n_act - 1u;
+        if (gid >= internal_cnt) return;
+
+        int i = int(gid);
+        int n = int(n_act);
+        uint key_i = kids.d[i].key;
+        int d = (lcp(kids, i, key_i, i + 1, n) > lcp(kids, i, key_i, i - 1, n)) ? 1 : -1;
+        int lcp_min = lcp(kids, i, key_i, i - d, n);
+
+        int lmax = 2;
+        while (lcp(kids, i, key_i, i + lmax * d, n) > lcp_min) lmax <<= 1;
+
+        int l = 0;
+        for (int t = lmax >> 1; t >= 1; t >>= 1) {
+            if (lcp(kids, i, key_i, i + (l + t) * d, n) > lcp_min) l += t;
+        }
+        int j = i + l * d;
+        int lcp_node = lcp(kids, i, key_i, j, n);
+
+        int s = 0;
+        if (l > 0) {
+            int t = (l + 1) >> 1;
+            for (int iter = 0; iter < 32; ++iter) {
+                if (lcp(kids, i, key_i, i + (s + t) * d, n) > lcp_node) s += t;
+                if (t <= 1) break;
+                t = (t + 1) >> 1;
+            }
+        }
+        int split = i + s * d + min(d, 0);
+
+        uint left_c  = (min(i, j) == split)     ? (kids.d[split].id | 0x80000000u)     : uint(split);
+        uint right_c = (max(i, j) == split + 1) ? (kids.d[split + 1].id | 0x80000000u) : uint(split + 1);
+
+        nodes.d[gid].left_child  = left_c;
+        nodes.d[gid].right_child = right_c;
+        nodes.d[gid].flags = 0u;
+        node_visits.d[gid] = 0u;
+
+        if ((left_c & 0x80000000u) != 0u) leaf_parent.d[left_c & 0x7FFFFFFFu] = gid;
+        else nodes.d[left_c].parent_idx = gid;
+
+        if ((right_c & 0x80000000u) != 0u) leaf_parent.d[right_c & 0x7FFFFFFFu] = gid;
+        else nodes.d[right_c].parent_idx = gid;
+
+        if (gid == 0u) {
+            nodes.d[0].parent_idx = 0xFFFFFFFFu;
+            hdr.h.root_node_idx = 0u;
+            hdr.h.node_count = internal_cnt;
+        }
+    } else {
+        // Mode 1: Bottom-up AABB refit + Aila-Laine dual-child packing
+        if (n_act <= 1u) return;
+        if (gid >= n_act) return;
+
+        uint lid = kids.d[gid].id;
+        uint cur = leaf_parent.d[lid];
+
+        while (cur != 0xFFFFFFFFu) {
+            // Memory barrier before atomic increment so sibling's AABB writes are visible!
+            memoryBarrierBuffer();
+            uint prev = atomicAdd(node_visits.d[cur], 1u);
+            if (prev == 0u) {
+                // First child to arrive: stop, let second child merge both!
+                break;
+            }
+            memoryBarrierBuffer();
+
+            uint lc = nodes.d[cur].left_child;
+            uint rc = nodes.d[cur].right_child;
+            vec3 lmin = ((lc & 0x80000000u) != 0u) ? leaf_aabbs.d[lc & 0x7FFFFFFFu].bmin : node_aabbs.d[lc].bmin;
+            vec3 lmax = ((lc & 0x80000000u) != 0u) ? leaf_aabbs.d[lc & 0x7FFFFFFFu].bmax : node_aabbs.d[lc].bmax;
+            vec3 rmin = ((rc & 0x80000000u) != 0u) ? leaf_aabbs.d[rc & 0x7FFFFFFFu].bmin : node_aabbs.d[rc].bmin;
+            vec3 rmax = ((rc & 0x80000000u) != 0u) ? leaf_aabbs.d[rc & 0x7FFFFFFFu].bmax : node_aabbs.d[rc].bmax;
+
+            nodes.d[cur].lmin = lmin;
+            nodes.d[cur].lmax = lmax;
+            nodes.d[cur].rmin = rmin;
+            nodes.d[cur].rmax = rmax;
+
+            vec3 pmin = min(lmin, rmin);
+            vec3 pmax = max(lmax, rmax);
+            node_aabbs.d[cur].bmin = pmin;
+            node_aabbs.d[cur].bmax = pmax;
+
+            uint par = nodes.d[cur].parent_idx;
+            if (par == 0xFFFFFFFFu) {
+                hdr.h.scene_min_u[0] = floatBitsToUint(pmin.x);
+                hdr.h.scene_min_u[1] = floatBitsToUint(pmin.y);
+                hdr.h.scene_min_u[2] = floatBitsToUint(pmin.z);
+                hdr.h.scene_max_u[0] = floatBitsToUint(pmax.x);
+                hdr.h.scene_max_u[1] = floatBitsToUint(pmax.y);
+                hdr.h.scene_max_u[2] = floatBitsToUint(pmax.z);
+            }
+            cur = par;
+        }
+    }
+}

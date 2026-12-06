@@ -27,6 +27,7 @@
 #include "smrast_caps.h"
 #include "smrast_dispatch.h"
 #include "smrast_hopper_ptx.h"
+#include "smrast_rt.h"
 
 #ifndef ICD_LOADER_MAGIC
 #define ICD_LOADER_MAGIC 0x01CDC0DE
@@ -712,6 +713,8 @@ struct alignas(256) SmXfbDrawMeta {
 
 struct SmPipeline {
     bool is_compute = false;
+    bool is_rt_pipe = false;
+    uint32_t rt_group_count = 0;
     uint32_t seq_id = 0;
     uint64_t vs_spv_hash = 0;
     uint64_t fs_spv_hash = 0;
@@ -1351,6 +1354,7 @@ struct SmDevice {
     std::unordered_map<VkPipeline, SmFsCachedPipe*> fs_cached_by_pipe;
     uint32_t fs_pipe_cache_hits = 0;
     SmHopperBackend hopper;
+    SmRtEngine rt;
     std::unordered_map<VkDescriptorSetLayout, uint32_t> dsl_dyn_counts;
     std::unordered_map<VkDescriptorSetLayout, std::vector<SmDynUboDesc>> dsl_dyn_ubos;
     std::unordered_map<VkDescriptorSetLayout, std::vector<SmDynBindSlot>> dsl_dyn_slots;
@@ -1710,6 +1714,7 @@ struct SmCommandBuffer {
     uint32_t dyn_w = 0, dyn_h = 0;
     SmPipeline* cur_gfx_pipe = nullptr;
     SmPipeline* cur_comp_pipe = nullptr;
+    SmPipeline* cur_rt_pipe = nullptr;
     SmPipeline* last_draw_pipe = nullptr;
     uint64_t last_draw_state_hash = 0;
 
@@ -2131,6 +2136,8 @@ bool sm_reflect_xfb_spirv(const std::vector<uint32_t>& spv,
 bool sm_promote_ubo_array_to_ssbo(std::vector<uint32_t>& spv);
 bool sm_sanitize_divergent_workgroup_barrier(std::vector<uint32_t>& spv);
 bool sm_lower_msaa_image_to_1x(std::vector<uint32_t>& spv);
+bool sm_compile_glsl_stage_to_spv(const std::string& glsl, uint32_t stage_hint, const char* tag,
+                                  std::vector<uint32_t>& out_spv, std::string& err);
 
 void sm_wsi_blit_to_surface(SmSwapchain* sc, SmImage* img, SmQueue* present_q,
                             uint32_t wait_sem_cnt = 0, const VkSemaphore* wait_sems = nullptr);

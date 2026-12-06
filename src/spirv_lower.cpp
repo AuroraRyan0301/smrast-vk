@@ -1437,10 +1437,32 @@ static bool decompile_spirv(const std::vector<uint32_t>& spv,
                             uint32_t* out_used_sets = nullptr,
                             std::vector<uint64_t>* out_bindings = nullptr,
                             const char* name_prefix = nullptr) {
+    // Pure-compute inline VK_KHR_ray_query lowering for graphics shaders (VS/FS/etc.)
+    std::vector<uint32_t> rq_lowered_spv;
+    const std::vector<uint32_t>* use_spv = &spv;
+    if (sm_spirv_uses_ray_query(spv.data(), spv.size())) {
+        uint32_t stage_hint = 2u; // default Fragment
+        for (size_t i = 5; i < spv.size(); ) {
+            uint32_t w = spv[i], op = w & 0xFFFFu, wc = w >> 16u;
+            if (wc == 0 || i + wc > spv.size()) break;
+            if (op == 15u && wc >= 2u) { // OpEntryPoint
+                if (spv[i + 1] == 0u) stage_hint = 1u;      // Vertex
+                else if (spv[i + 1] == 4u) stage_hint = 2u; // Fragment
+                else if (spv[i + 1] == 5u) stage_hint = 0u; // GLCompute
+                break;
+            }
+            if (op == 54u) break;
+            i += wc;
+        }
+        rq_lowered_spv = spv;
+        if (sm_lower_ray_query_spirv(rq_lowered_spv, stage_hint)) {
+            use_spv = &rq_lowered_spv;
+        }
+    }
     spvc_context ctx = nullptr;
     if (spvc_context_create(&ctx) != SPVC_SUCCESS) { err = "spvc_context_create failed"; return false; }
     spvc_parsed_ir ir = nullptr;
-    if (spvc_context_parse_spirv(ctx, spv.data(), spv.size(), &ir) != SPVC_SUCCESS) {
+    if (spvc_context_parse_spirv(ctx, use_spv->data(), use_spv->size(), &ir) != SPVC_SUCCESS) {
         err = "spvc_context_parse_spirv failed";
         spvc_context_destroy(ctx);
         return false;
@@ -7019,4 +7041,27 @@ bool sm_reflect_xfb_spirv(const std::vector<uint32_t>& spv,
         }
     }
     return !out_attrs.empty();
+}
+
+bool sm_compile_glsl_stage_to_spv(const std::string& glsl, uint32_t stage_hint, const char* tag,
+                                  std::vector<uint32_t>& out_spv, std::string& err) {
+    if (stage_hint == 0u) {
+        return compile_glsl_to_spv(glsl, tag, out_spv, err);
+    }
+    shaderc_shader_kind kind = shaderc_compute_shader;
+    if (stage_hint == 1u) kind = shaderc_vertex_shader;
+    else if (stage_hint == 2u) kind = shaderc_fragment_shader;
+    GlobalShaderc& sc = sm_get_shaderc();
+    shaderc_compilation_result_t res = shaderc_compile_into_spv(
+        sc.compiler, glsl.data(), glsl.size(), kind, tag ? tag : "smrast_rt.glsl", "main", sc.opts);
+    if (!res || shaderc_result_get_compilation_status(res) != shaderc_compilation_status_success) {
+        if (res) { err = shaderc_result_get_error_message(res); shaderc_result_release(res); }
+        else err = "shaderc returned null result";
+        return false;
+    }
+    size_t nbytes = shaderc_result_get_length(res);
+    const uint32_t* words = reinterpret_cast<const uint32_t*>(shaderc_result_get_bytes(res));
+    out_spv.assign(words, words + nbytes / 4);
+    shaderc_result_release(res);
+    return !out_spv.empty();
 }

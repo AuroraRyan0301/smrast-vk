@@ -1,0 +1,295 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+
+// SMRast-RT Leaf Builder (adapted from Mesa MIT src/vulkan/runtime/bvh/leaf.h)
+// Builds 64-byte BLAS triangle/AABB leaves or 128-byte TLAS instance leaves over raw 64-bit BDA,
+// and computes exact scene AABB via order-preserving float->sortable-uint atomics.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+struct SmAsHeader {
+    uint magic;
+    uint as_type;           // 0 = BLAS, 1 = TLAS
+    uint leaf_count;
+    uint node_count;
+    uint nodes_offset;
+    uint leaves_offset;
+    uint root_node_idx;
+    uint build_flags;
+    uint scene_min_u[3];    // sortable uint during build, float bits after finalize
+    uint active_leaf_count;
+    uint scene_max_u[3];
+    uint pad0;
+};
+
+struct SmRtTriLeaf {
+    vec3 v0;  uint primitive_id;
+    vec3 e1;  uint geom_id_and_flags; // low 28 bits = geom_id, bit 28 = OPAQUE, bit 29 = NO_DUP_ANYHIT
+    vec3 e2;  uint prim_type;         // 0 = triangle, 1 = AABB
+    vec3 pad; uint is_active;         // 1 = active, 0 = inactive (NaN/degenerate)
+};
+
+struct SmRtInstLeaf {
+    vec4 inv_row0;
+    vec4 inv_row1;
+    vec4 inv_row2;
+    vec4 otw_row0;
+    vec4 otw_row1;
+    vec4 otw_row2;
+    uint64_t blas_bda;
+    uint custom_idx_and_mask;  // low 24 = customIdx, high 8 = mask
+    uint sbt_off_and_flags;    // low 24 = sbtOffset, high 8 = instance flags
+    uint instance_id;
+    uint is_active;
+    uint pad0;
+    uint pad1;
+};
+
+struct SmRtAabb {
+    vec3 bmin; float pad0;
+    vec3 bmax; float pad1;
+};
+
+struct VkInstRaw {
+    float mat[12]; // 3x4 row-major object-to-world
+    uint custom_idx_and_mask;
+    uint sbt_off_and_flags;
+    uint64_t blas_bda;
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer HeaderRef   { SmAsHeader h; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer TriLeafRef  { SmRtTriLeaf d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer InstLeafRef { SmRtInstLeaf d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer AabbRef     { SmRtAabb d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32Ref  { uint d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Ref  { float d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U64Ref  { uint64_t d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer VkInstRef { VkInstRaw d[]; };
+
+layout(push_constant, scalar) uniform Push {
+    uint64_t dst_header_bda;
+    uint64_t dst_leaves_bda;
+    uint64_t dst_aabb_bda;
+    uint64_t data_bda;       // vertex data (tri), AABB data, or instance array/ptr array
+    uint64_t index_bda;      // index buffer BDA (0 if none)
+    uint64_t transform_bda;  // optional 3x4 float matrix BDA (0 if none)
+    uint first_leaf;         // destination leaf offset for this geometry
+    uint prim_count;         // primitives in this geometry
+    uint geom_id_and_flags;  // low 28 = geom_id, bit 28 = OPAQUE
+    uint geom_type;          // 0 = TRIANGLES, 1 = AABBS, 2 = INSTANCES, 3 = INSTANCES_ARRAY_OF_PTRS
+    uint vertex_format;      // 0=R32G32B32_SF, 1=R32G32_SF, 2=R16G16B16A16_SF, 3=R16G16B16A16_SNORM
+    uint index_type;         // 0=NONE, 1=UINT16, 2=UINT32
+    uint vertex_stride;      // byte stride
+    uint first_vertex;       // vertex offset (added to indices)
+};
+
+uint float_to_sortable(float f) {
+    uint u = floatBitsToUint(f);
+    return ((u & 0x80000000u) != 0u) ? ~u : (u ^ 0x80000000u);
+}
+
+uint load_u16_at(uint64_t base_addr, uint elem_idx) {
+    uint byte_off = elem_idx * 2u;
+    uint word = U32Ref(base_addr + uint64_t(byte_off & ~3u)).d[0];
+    return ((byte_off & 2u) != 0u) ? (word >> 16u) : (word & 0xFFFFu);
+}
+
+vec3 load_vertex(uint idx) {
+    uint64_t addr = data_bda + uint64_t(idx) * uint64_t(vertex_stride);
+    if (vertex_format == 0u) {
+        F32Ref r = F32Ref(addr);
+        return vec3(r.d[0], r.d[1], r.d[2]);
+    } else if (vertex_format == 1u) {
+        F32Ref r = F32Ref(addr);
+        return vec3(r.d[0], r.d[1], 0.0);
+    } else if (vertex_format == 2u) {
+        U32Ref r = U32Ref(addr);
+        vec2 xy = unpackHalf2x16(r.d[0]);
+        vec2 zw = unpackHalf2x16(r.d[1]);
+        return vec3(xy, zw.x);
+    } else {
+        U32Ref r = U32Ref(addr);
+        vec2 xy = unpackSnorm2x16(r.d[0]);
+        vec2 zw = unpackSnorm2x16(r.d[1]);
+        return vec3(xy, zw.x);
+    }
+}
+
+void expand_scene_aabb(vec3 bmin, vec3 bmax) {
+    HeaderRef hdr = HeaderRef(dst_header_bda);
+    atomicMin(hdr.h.scene_min_u[0], float_to_sortable(bmin.x));
+    atomicMin(hdr.h.scene_min_u[1], float_to_sortable(bmin.y));
+    atomicMin(hdr.h.scene_min_u[2], float_to_sortable(bmin.z));
+    atomicMax(hdr.h.scene_max_u[0], float_to_sortable(bmax.x));
+    atomicMax(hdr.h.scene_max_u[1], float_to_sortable(bmax.y));
+    atomicMax(hdr.h.scene_max_u[2], float_to_sortable(bmax.z));
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= prim_count) return;
+    uint leaf_idx = first_leaf + gid;
+    AabbRef aabbs = AabbRef(dst_aabb_bda);
+
+    if (geom_type == 0u) {
+        // Triangles
+        uint i0, i1, i2;
+        if (index_type == 0u) {
+            i0 = gid * 3u + 0u;
+            i1 = gid * 3u + 1u;
+            i2 = gid * 3u + 2u;
+        } else if (index_type == 1u) {
+            i0 = load_u16_at(index_bda, gid * 3u + 0u);
+            i1 = load_u16_at(index_bda, gid * 3u + 1u);
+            i2 = load_u16_at(index_bda, gid * 3u + 2u);
+        } else {
+            U32Ref ir = U32Ref(index_bda);
+            i0 = ir.d[gid * 3u + 0u];
+            i1 = ir.d[gid * 3u + 1u];
+            i2 = ir.d[gid * 3u + 2u];
+        }
+        vec3 p0 = load_vertex(i0 + first_vertex);
+        vec3 p1 = load_vertex(i1 + first_vertex);
+        vec3 p2 = load_vertex(i2 + first_vertex);
+        if (transform_bda != 0ul) {
+            F32Ref m = F32Ref(transform_bda);
+            vec4 r0 = vec4(m.d[0], m.d[1], m.d[2],  m.d[3]);
+            vec4 r1 = vec4(m.d[4], m.d[5], m.d[6],  m.d[7]);
+            vec4 r2 = vec4(m.d[8], m.d[9], m.d[10], m.d[11]);
+            p0 = vec3(dot(r0, vec4(p0, 1.0)), dot(r1, vec4(p0, 1.0)), dot(r2, vec4(p0, 1.0)));
+            p1 = vec3(dot(r0, vec4(p1, 1.0)), dot(r1, vec4(p1, 1.0)), dot(r2, vec4(p1, 1.0)));
+            p2 = vec3(dot(r0, vec4(p2, 1.0)), dot(r1, vec4(p2, 1.0)), dot(r2, vec4(p2, 1.0)));
+        }
+        bool ok = !(any(isnan(p0)) || any(isnan(p1)) || any(isnan(p2)));
+        TriLeafRef leaves = TriLeafRef(dst_leaves_bda);
+        if (!ok) {
+            leaves.d[leaf_idx].v0 = vec3(0.0);
+            leaves.d[leaf_idx].e1 = vec3(0.0);
+            leaves.d[leaf_idx].e2 = vec3(0.0);
+            leaves.d[leaf_idx].primitive_id = gid;
+            leaves.d[leaf_idx].geom_id_and_flags = geom_id_and_flags;
+            leaves.d[leaf_idx].prim_type = 0u;
+            leaves.d[leaf_idx].is_active = 0u;
+            aabbs.d[leaf_idx].bmin = vec3(1e30);
+            aabbs.d[leaf_idx].bmax = vec3(-1e30);
+            return;
+        }
+        vec3 bmin = min(min(p0, p1), p2);
+        vec3 bmax = max(max(p0, p1), p2);
+        leaves.d[leaf_idx].v0 = p0;
+        leaves.d[leaf_idx].e1 = p1 - p0;
+        leaves.d[leaf_idx].e2 = p2 - p0;
+        leaves.d[leaf_idx].primitive_id = gid;
+        leaves.d[leaf_idx].geom_id_and_flags = geom_id_and_flags;
+        leaves.d[leaf_idx].prim_type = 0u;
+        leaves.d[leaf_idx].pad = vec3(0.0);
+        leaves.d[leaf_idx].is_active = 1u;
+        aabbs.d[leaf_idx].bmin = bmin;
+        aabbs.d[leaf_idx].bmax = bmax;
+        expand_scene_aabb(bmin, bmax);
+    } else if (geom_type == 1u) {
+        // Procedural AABBs
+        uint64_t addr = data_bda + uint64_t(gid) * uint64_t(vertex_stride);
+        F32Ref r = F32Ref(addr);
+        vec3 bmin = vec3(r.d[0], r.d[1], r.d[2]);
+        vec3 bmax = vec3(r.d[3], r.d[4], r.d[5]);
+        bool ok = !(any(isnan(bmin)) || any(isnan(bmax)));
+        TriLeafRef leaves = TriLeafRef(dst_leaves_bda);
+        leaves.d[leaf_idx].v0 = ok ? bmin : vec3(0.0);
+        leaves.d[leaf_idx].e1 = ok ? bmax : vec3(0.0);
+        leaves.d[leaf_idx].e2 = vec3(0.0);
+        leaves.d[leaf_idx].primitive_id = gid;
+        leaves.d[leaf_idx].geom_id_and_flags = geom_id_and_flags;
+        leaves.d[leaf_idx].prim_type = 1u;
+        leaves.d[leaf_idx].pad = vec3(0.0);
+        leaves.d[leaf_idx].is_active = ok ? 1u : 0u;
+        aabbs.d[leaf_idx].bmin = ok ? bmin : vec3(1e30);
+        aabbs.d[leaf_idx].bmax = ok ? bmax : vec3(-1e30);
+        if (ok) expand_scene_aabb(bmin, bmax);
+    } else {
+        // TLAS Instances (geom_type == 2 array, 3 array of pointers)
+        VkInstRaw inst;
+        if (geom_type == 2u) {
+            VkInstRef ir = VkInstRef(data_bda);
+            inst = ir.d[gid];
+        } else {
+            U64Ref pr = U64Ref(data_bda);
+            uint64_t ptr = pr.d[gid];
+            if (ptr == 0ul) {
+                InstLeafRef leaves = InstLeafRef(dst_leaves_bda);
+                leaves.d[leaf_idx].is_active = 0u;
+                leaves.d[leaf_idx].blas_bda = 0ul;
+                aabbs.d[leaf_idx].bmin = vec3(1e30);
+                aabbs.d[leaf_idx].bmax = vec3(-1e30);
+                return;
+            }
+            VkInstRef ir = VkInstRef(ptr);
+            inst = ir.d[0];
+        }
+        InstLeafRef leaves = InstLeafRef(dst_leaves_bda);
+        uint mask = inst.custom_idx_and_mask >> 24u;
+        if (inst.blas_bda == 0ul || mask == 0u) {
+            leaves.d[leaf_idx].is_active = 0u;
+            leaves.d[leaf_idx].blas_bda = 0ul;
+            aabbs.d[leaf_idx].bmin = vec3(1e30);
+            aabbs.d[leaf_idx].bmax = vec3(-1e30);
+            return;
+        }
+        HeaderRef bhdr = HeaderRef(inst.blas_bda);
+        if (bhdr.h.active_leaf_count == 0u) {
+            leaves.d[leaf_idx].is_active = 0u;
+            leaves.d[leaf_idx].blas_bda = 0ul;
+            aabbs.d[leaf_idx].bmin = vec3(1e30);
+            aabbs.d[leaf_idx].bmax = vec3(-1e30);
+            return;
+        }
+        vec3 blas_min = vec3(uintBitsToFloat(bhdr.h.scene_min_u[0]),
+                             uintBitsToFloat(bhdr.h.scene_min_u[1]),
+                             uintBitsToFloat(bhdr.h.scene_min_u[2]));
+        vec3 blas_max = vec3(uintBitsToFloat(bhdr.h.scene_max_u[0]),
+                             uintBitsToFloat(bhdr.h.scene_max_u[1]),
+                             uintBitsToFloat(bhdr.h.scene_max_u[2]));
+        vec4 r0 = vec4(inst.mat[0], inst.mat[1], inst.mat[2],  inst.mat[3]);
+        vec4 r1 = vec4(inst.mat[4], inst.mat[5], inst.mat[6],  inst.mat[7]);
+        vec4 r2 = vec4(inst.mat[8], inst.mat[9], inst.mat[10], inst.mat[11]);
+
+        // Exact OBB -> AABB transform (zeux / Mesa leaf.h)
+        vec3 bc = (blas_min + blas_max) * 0.5;
+        vec3 be = (blas_max - blas_min) * 0.5;
+        vec3 wc = vec3(dot(r0, vec4(bc, 1.0)), dot(r1, vec4(bc, 1.0)), dot(r2, vec4(bc, 1.0)));
+        vec3 we = vec3(dot(abs(r0.xyz), be), dot(abs(r1.xyz), be), dot(abs(r2.xyz), be));
+        vec3 bmin = wc - we;
+        vec3 bmax = wc + we;
+
+        // Invert 3x4 affine object-to-world matrix
+        mat3 m3 = mat3(
+            vec3(r0.x, r1.x, r2.x),
+            vec3(r0.y, r1.y, r2.y),
+            vec3(r0.z, r1.z, r2.z)
+        );
+        mat3 inv3 = inverse(m3);
+        vec3 t = vec3(r0.w, r1.w, r2.w);
+        vec3 it = -(inv3 * t);
+        // Store row-major inverse
+        leaves.d[leaf_idx].inv_row0 = vec4(inv3[0].x, inv3[1].x, inv3[2].x, it.x);
+        leaves.d[leaf_idx].inv_row1 = vec4(inv3[0].y, inv3[1].y, inv3[2].y, it.y);
+        leaves.d[leaf_idx].inv_row2 = vec4(inv3[0].z, inv3[1].z, inv3[2].z, it.z);
+        leaves.d[leaf_idx].otw_row0 = r0;
+        leaves.d[leaf_idx].otw_row1 = r1;
+        leaves.d[leaf_idx].otw_row2 = r2;
+        leaves.d[leaf_idx].blas_bda = inst.blas_bda;
+        leaves.d[leaf_idx].custom_idx_and_mask = inst.custom_idx_and_mask;
+        leaves.d[leaf_idx].sbt_off_and_flags = inst.sbt_off_and_flags;
+        leaves.d[leaf_idx].instance_id = gid;
+        leaves.d[leaf_idx].is_active = 1u;
+        leaves.d[leaf_idx].pad0 = 0u;
+        leaves.d[leaf_idx].pad1 = 0u;
+
+        aabbs.d[leaf_idx].bmin = bmin;
+        aabbs.d[leaf_idx].bmax = bmax;
+        expand_scene_aabb(bmin, bmax);
+    }
+}

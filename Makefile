@@ -5,8 +5,8 @@ GLSLANG := glslangValidator
 
 BUILD_DIR := build
 TARGET := $(BUILD_DIR)/libvulkan_smrast.so
-SHADERS := $(BUILD_DIR)/smrast_clear.comp.spv $(BUILD_DIR)/smrast_bin.comp.spv $(BUILD_DIR)/smrast_bin_bda.comp.spv $(BUILD_DIR)/smrast_prim_bin.comp.spv $(BUILD_DIR)/smrast_fine.comp.spv $(BUILD_DIR)/smrast_indirect_prep.comp.spv $(BUILD_DIR)/smrast_idx_scan.comp.spv $(BUILD_DIR)/smrast_depth_only.comp.spv $(BUILD_DIR)/smrast_blit.comp.spv $(BUILD_DIR)/smrast_hiz_update.comp.spv $(BUILD_DIR)/smrast_xfb.comp.spv $(BUILD_DIR)/smrast_tap_id.comp.spv
-SRCS := src/smrast_icd.cpp src/smrast_raster_engine.cpp src/spirv_lower.cpp src/smrast_wsi.cpp src/smrast_caps.cpp src/smrast_dispatch.cpp src/smrast_tap.cpp src/smrast_calllog.cpp src/smrast_hopper_ptx.cpp src/smrast_hopper_uber.cpp src/smrast_hopper_cluster.cpp src/smrast_hopper_v17.cpp src/smrast_hopper_stencil.cpp src/smrast_hopper_bin.cpp src/smrast_hopper_fine_v17.cpp
+SHADERS := $(BUILD_DIR)/smrast_clear.comp.spv $(BUILD_DIR)/smrast_bin.comp.spv $(BUILD_DIR)/smrast_bin_bda.comp.spv $(BUILD_DIR)/smrast_prim_bin.comp.spv $(BUILD_DIR)/smrast_fine.comp.spv $(BUILD_DIR)/smrast_indirect_prep.comp.spv $(BUILD_DIR)/smrast_idx_scan.comp.spv $(BUILD_DIR)/smrast_depth_only.comp.spv $(BUILD_DIR)/smrast_blit.comp.spv $(BUILD_DIR)/smrast_hiz_update.comp.spv $(BUILD_DIR)/smrast_xfb.comp.spv $(BUILD_DIR)/smrast_tap_id.comp.spv $(BUILD_DIR)/smrast_rt_leaf.comp.spv $(BUILD_DIR)/smrast_rt_morton.comp.spv $(BUILD_DIR)/smrast_rt_sort.comp.spv $(BUILD_DIR)/smrast_rt_lbvh.comp.spv
+SRCS := src/smrast_icd.cpp src/smrast_raster_engine.cpp src/spirv_lower.cpp src/smrast_wsi.cpp src/smrast_caps.cpp src/smrast_dispatch.cpp src/smrast_tap.cpp src/smrast_calllog.cpp src/smrast_rt.cpp src/smrast_hopper_ptx.cpp src/smrast_hopper_uber.cpp src/smrast_hopper_cluster.cpp src/smrast_hopper_v17.cpp src/smrast_hopper_stencil.cpp src/smrast_hopper_bin.cpp src/smrast_hopper_fine_v17.cpp
 OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(SRCS))
 
 all: $(TARGET) $(SHADERS) bench
@@ -14,7 +14,7 @@ all: $(TARGET) $(SHADERS) bench
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/%.o: src/%.cpp include/smrast_internal.h include/smrast_caps.h include/smrast_dispatch.h include/smrast_tap.h include/smrast_hopper_ptx.h | $(BUILD_DIR)
+$(BUILD_DIR)/%.o: src/%.cpp include/smrast_internal.h include/smrast_caps.h include/smrast_dispatch.h include/smrast_tap.h include/smrast_hopper_ptx.h include/smrast_rt.h | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(TARGET): $(OBJS) | $(BUILD_DIR)
@@ -29,7 +29,11 @@ $(BUILD_DIR)/smrast_bin_bda.comp.spv: shaders/smrast_bin.comp | $(BUILD_DIR)
 $(BUILD_DIR)/%.comp.spv: shaders/%.comp | $(BUILD_DIR)
 	$(GLSLANG) --target-env vulkan1.3 -V $< -o $@
 
-bench: $(BUILD_DIR)/smrast_stress_bench $(BUILD_DIR)/test_vk13_game_features $(BUILD_DIR)/test_v04_features $(BUILD_DIR)/test_v05_features $(BUILD_DIR)/test_v06_features $(BUILD_DIR)/test_v07_features $(BUILD_DIR)/test_v08_features $(BUILD_DIR)/test_v09_features $(BUILD_DIR)/test_v10_features $(BUILD_DIR)/test_v11_features $(BUILD_DIR)/test_v12_features $(BUILD_DIR)/test_v13_features $(BUILD_DIR)/test_v14_features $(BUILD_DIR)/test_v14_correctness_and_portability $(BUILD_DIR)/test_v15_features $(BUILD_DIR)/test_v16_features $(BUILD_DIR)/test_hopper_cuda $(BUILD_DIR)/test_audit_hardening $(BUILD_DIR)/test_lossless_diff
+bench: $(BUILD_DIR)/smrast_stress_bench $(BUILD_DIR)/test_vk13_game_features $(BUILD_DIR)/test_v04_features $(BUILD_DIR)/test_v05_features $(BUILD_DIR)/test_v06_features $(BUILD_DIR)/test_v07_features $(BUILD_DIR)/test_v08_features $(BUILD_DIR)/test_v09_features $(BUILD_DIR)/test_v10_features $(BUILD_DIR)/test_v11_features $(BUILD_DIR)/test_v12_features $(BUILD_DIR)/test_v13_features $(BUILD_DIR)/test_v14_features $(BUILD_DIR)/test_v14_correctness_and_portability $(BUILD_DIR)/test_v15_features $(BUILD_DIR)/test_v16_features $(BUILD_DIR)/test_hopper_cuda $(BUILD_DIR)/test_audit_hardening $(BUILD_DIR)/test_lossless_diff $(BUILD_DIR)/test_rt_sw
+
+$(BUILD_DIR)/test_rt_sw: bench/test_rt_sw.cpp bench/rt_rayquery.comp | $(BUILD_DIR)
+	$(GLSLANG) --target-env vulkan1.3 -V bench/rt_rayquery.comp -o bench/rt_rayquery.comp.spv
+	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers bench/test_rt_sw.cpp -o $@ -lvulkan -lm
 
 $(BUILD_DIR)/test_lossless_diff: bench/test_lossless_diff.cpp | $(BUILD_DIR)
 	$(CXX) -O3 -std=c++17 -Wall -Wextra bench/test_lossless_diff.cpp -o $@ -lvulkan -lm
