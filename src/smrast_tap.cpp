@@ -86,11 +86,14 @@ struct TapState {
 
     // Same-frame dual-execute state (mode == 3): Pass 1 warms up, Pass 2 (vis) & Pass 3 (hidden) replay exact same CBs
     std::unordered_set<uint64_t> dual_skip_vb0;
+    std::unordered_set<uint64_t> dual_skip_ib;
+    std::unordered_set<uint64_t> dual_skip_fs;
     std::unordered_set<uint32_t> dual_skip_draws;
     int  dual_warmup = 0;
     bool pass2_active = false;
     bool pass2_apply_skip = false;
     bool pass2_preui_done = false;
+    uint32_t pass2_skipped = 0;
     void (*dual_replay_fn)(SmQueue* q, const std::vector<const std::vector<SmSecCmd>*>& cbs) = nullptr;
     std::unordered_map<SmCommandBuffer*, std::vector<SmSecCmd>> dual_cbs;
     std::vector<SmCommandBuffer*> dual_submit_order;
@@ -370,13 +373,26 @@ static bool record_image_copy_locked(SmCommandBuffer* scb, SmImage* im, uint32_t
     return true;
 }
 
+static void parse_dec_set(const char* s, std::unordered_set<uint32_t>& out) {
+    if (!s || !*s) return;
+    while (*s) {
+        while (*s == ' ' || *s == ',' || *s == ';') ++s;
+        if (!*s) break;
+        char* end = nullptr;
+        unsigned long v = strtoul(s, &end, 10);
+        if (end != s) out.insert((uint32_t)v);
+        if (end == s) break;
+        s = end;
+    }
+}
+
 static void poll_req_file_locked() {
     std::string req_path = g_tap.dir + "/tap.req";
     if (access(req_path.c_str(), F_OK) != 0) return;
     FILE* f = fopen(req_path.c_str(), "r");
     std::string cmd;
     if (f) {
-        char buf[512]{};
+        char buf[16384]{};
         if (fgets(buf, sizeof(buf), f)) cmd = buf;
         fclose(f);
     }
@@ -392,6 +408,18 @@ static void poll_req_file_locked() {
         g_tap.dual_skip_vb0.clear();
         parse_hex_set(cmd.c_str() + 14, g_tap.dual_skip_vb0);
         fprintf(stderr, "[SmTap] Updated dual_skip_vb0 count=%zu\n", g_tap.dual_skip_vb0.size());
+    } else if (cmd.rfind("dual_skip_ib ", 0) == 0) {
+        g_tap.dual_skip_ib.clear();
+        parse_hex_set(cmd.c_str() + 13, g_tap.dual_skip_ib);
+        fprintf(stderr, "[SmTap] Updated dual_skip_ib count=%zu\n", g_tap.dual_skip_ib.size());
+    } else if (cmd.rfind("dual_skip_fs ", 0) == 0) {
+        g_tap.dual_skip_fs.clear();
+        parse_hex_set(cmd.c_str() + 13, g_tap.dual_skip_fs);
+        fprintf(stderr, "[SmTap] Updated dual_skip_fs count=%zu\n", g_tap.dual_skip_fs.size());
+    } else if (cmd.rfind("dual_skip_draws ", 0) == 0) {
+        g_tap.dual_skip_draws.clear();
+        parse_dec_set(cmd.c_str() + 16, g_tap.dual_skip_draws);
+        fprintf(stderr, "[SmTap] Updated dual_skip_draws count=%zu\n", g_tap.dual_skip_draws.size());
     } else if (cmd.rfind("dual", 0) == 0) {
         g_tap.dual_warmup = 1;
         g_tap.dual_cbs.clear();
@@ -555,7 +583,9 @@ bool sm_tap_on_draw(SmCommandBuffer* scb, uint32_t vert_or_idx_cnt, uint32_t ins
         if (sp->fs_spv_hash && g_tap.skip_fs.count(sp->fs_spv_hash)) return true;
         if (sp->vs_spv_hash && g_tap.skip_vs.count(sp->vs_spv_hash)) return true;
         if (vb0_key && g_tap.skip_vb0.count(vb0_key)) return true;
-        if (t_pass2_active && g_tap.pass2_apply_skip && vb0_key && g_tap.dual_skip_vb0.count(vb0_key)) return true;
+        if (t_pass2_active && g_tap.pass2_apply_skip && vb0_key && g_tap.dual_skip_vb0.count(vb0_key)) { g_tap.pass2_skipped++; return true; }
+        if (t_pass2_active && g_tap.pass2_apply_skip && ib_key && g_tap.dual_skip_ib.count(ib_key)) { g_tap.pass2_skipped++; return true; }
+        if (t_pass2_active && g_tap.pass2_apply_skip && sp->fs_spv_hash && g_tap.dual_skip_fs.count(sp->fs_spv_hash)) { g_tap.pass2_skipped++; return true; }
     }
 
     int mode = g_sm_tap_mode.load(std::memory_order_acquire);
@@ -591,7 +621,7 @@ bool sm_tap_on_draw(SmCommandBuffer* scb, uint32_t vert_or_idx_cnt, uint32_t ins
     uint32_t gid = g_tap.next_draw_id++;
     scb->tap_cur_draw_id = gid;
     if (!g_tap.skip_draws.empty() && g_tap.skip_draws.count(gid)) return true;
-    if (t_pass2_active && g_tap.pass2_apply_skip && !g_tap.dual_skip_draws.empty() && g_tap.dual_skip_draws.count(gid)) return true;
+    if (t_pass2_active && g_tap.pass2_apply_skip && !g_tap.dual_skip_draws.empty() && g_tap.dual_skip_draws.count(gid)) { g_tap.pass2_skipped++; return true; }
 
     if (scb->tap_in_gbuf_rp || g_tap.draws.size() < 65536u) {
         TapDrawMeta dm{};
@@ -973,6 +1003,7 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
                     g_tap.pass2_active = true;
                     g_tap.pass2_apply_skip = apply_skip;
                     g_tap.pass2_preui_done = false;
+                    g_tap.pass2_skipped = 0;
                     g_tap.rps.clear(); g_tap.draws.clear(); g_tap.copies.clear();
                     g_tap.staging_used = 0; g_tap.next_rp_idx = 0; g_tap.next_draw_id = 0;
                     g_tap.preui_captured_this_frame = false; g_tap.id_buf_cleared_this_frame = false;
@@ -996,8 +1027,9 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
                             }
                         }
                     }
-                    fprintf(stderr, "[SmTap] Frame %llu DUAL %s: replayed %zu CBs, wrote %zu planes (apply_skip=%d, skip_vb0=%zu)\n",
-                            (unsigned long long)fid, suffix, ordered.size(), pw, (int)apply_skip, g_tap.dual_skip_vb0.size());
+                    fprintf(stderr, "[SmTap] Frame %llu DUAL %s: replayed %zu CBs, wrote %zu planes (apply_skip=%d, skipped=%u, skip_vb0=%zu, skip_ib=%zu, skip_draws=%zu)\n",
+                            (unsigned long long)fid, suffix, ordered.size(), pw, (int)apply_skip, g_tap.pass2_skipped,
+                            g_tap.dual_skip_vb0.size(), g_tap.dual_skip_ib.size(), g_tap.dual_skip_draws.size());
                 };
                 // Hold q->mtx across BOTH p2vis and p3hid so dxvk-submit cannot interleave Frame N+1 CBs or wait-semaphores onto q->real_q!
                 g_tap.mtx.unlock();
