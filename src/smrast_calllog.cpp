@@ -86,6 +86,7 @@ struct CallLogState {
 
     // Mapped HOST_VISIBLE memory regions for exact byte-span delta tracking
     std::unordered_map<VkDeviceMemory, VkDeviceSize> alloc_sizes;
+    std::unordered_map<VkDeviceMemory, VkBufferUsageFlags> mem_usage;
     std::unordered_map<VkDeviceMemory, MappedRegion> mapped;
 
     // Active frame command stream (split by RP blocks for inter-frame deduplication)
@@ -168,6 +169,12 @@ static void capture_mapped_deltas_locked() {
         VkDeviceMemory mem = kv.first;
         auto& r = kv.second;
         if (!r.host_ptr || r.size == 0 || r.size > 256ull * 1024ull * 1024ull) continue;
+        // Skip pure transfer/staging ring buffers (already captured via COPY_BUF / COPY_BUF_TO_IMG!)
+        auto uit = g_cl.mem_usage.find(mem);
+        if (uit != g_cl.mem_usage.end() && uit->second != 0 &&
+            (uit->second & ~(VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)) == 0) {
+            continue;
+        }
         if (!r.shadow_valid || r.shadow.size() != r.size) {
             r.shadow.resize((size_t)r.size);
             std::memcpy(r.shadow.data(), r.host_ptr, (size_t)r.size);
@@ -279,7 +286,14 @@ void sm_calllog_on_free_memory(VkDeviceMemory mem) {
     if (!g_sm_calllog_enabled || !mem) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     g_cl.alloc_sizes.erase(mem);
+    g_cl.mem_usage.erase(mem);
     g_cl.mapped.erase(mem);
+}
+
+void sm_calllog_on_bind_buffer_mem(VkDeviceMemory mem, VkBufferUsageFlags usage) {
+    if (!g_sm_calllog_enabled || !mem) return;
+    std::lock_guard<std::mutex> lk(g_cl.mtx);
+    g_cl.mem_usage[mem] |= usage;
 }
 
 void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize offset, VkDeviceSize size) {
@@ -306,6 +320,7 @@ void sm_calllog_on_unmap_memory(VkDeviceMemory mem) {
 void sm_calllog_on_copy_buf(SmCommandBuffer* /*scb*/, SmBuffer* src, SmBuffer* dst, uint32_t region_cnt, const VkBufferCopy* regions) {
     if (!g_sm_calllog_enabled || !src || !dst || !regions || region_cnt == 0) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
+    if (!g_cl.recording) return;
     auto& s = active_sink_locked();
     append_u8(s, SMCL_OP_COPY_BUF);
     append_u64(s, (uint64_t)(uintptr_t)src->real_buf);
@@ -321,6 +336,7 @@ void sm_calllog_on_copy_buf(SmCommandBuffer* /*scb*/, SmBuffer* src, SmBuffer* d
 void sm_calllog_on_copy_buf_to_img(SmCommandBuffer* /*scb*/, SmBuffer* src, SmImage* dst, uint32_t region_cnt, const VkBufferImageCopy* regions) {
     if (!g_sm_calllog_enabled || !src || !dst || !regions || region_cnt == 0) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
+    if (!g_cl.recording) return;
     auto& s = active_sink_locked();
     append_u8(s, SMCL_OP_COPY_BUF_TO_IMG);
     append_u64(s, (uint64_t)(uintptr_t)src->real_buf);
@@ -370,6 +386,7 @@ void sm_calllog_on_end_rendering(SmCommandBuffer* /*scb*/) {
 void sm_calllog_on_bind_pipe(SmCommandBuffer* /*scb*/, VkPipelineBindPoint bp, VkPipeline pipe) {
     if (!g_sm_calllog_enabled) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
+    if (!g_cl.recording) return;
     auto& s = active_sink_locked();
     append_u8(s, SMCL_OP_BIND_PIPE);
     append_u8(s, (uint8_t)bp);

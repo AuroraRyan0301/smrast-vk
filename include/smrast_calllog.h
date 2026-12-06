@@ -47,6 +47,7 @@ void sm_calllog_shutdown();
 // Resource Pool deduplication hooks
 void sm_calllog_on_alloc_memory(VkDeviceMemory mem, VkDeviceSize size);
 void sm_calllog_on_free_memory(VkDeviceMemory mem);
+void sm_calllog_on_bind_buffer_mem(VkDeviceMemory mem, VkBufferUsageFlags usage);
 void sm_calllog_on_shader_module(uint64_t mod_handle, const uint32_t* code, size_t code_bytes);
 void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize offset, VkDeviceSize size);
 void sm_calllog_on_unmap_memory(VkDeviceMemory mem);

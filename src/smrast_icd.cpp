@@ -2333,6 +2333,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_BindBufferMemory(VkDevice d, VkBuffer b
         }
         sb->bound_mem = m;
         sb->bound_off = o;
+        if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_bind_buffer_mem(m, sb->usage);
         sb->idx_cache_eligible.store(false, std::memory_order_relaxed);
         sb->idx_cache_gen.store(0u, std::memory_order_relaxed);
         // Any non-HOST_VISIBLE DEVICE_LOCAL buffer with INDEX_BUFFER_BIT starts eligible; runtime hooks
