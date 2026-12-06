@@ -356,9 +356,9 @@ static void scan_single_mapped_locked(VkDeviceMemory mem, const MappedRegion& r,
     }
 }
 
-static void capture_mapped_deltas_locked() {
+static void capture_mapped_deltas_locked(std::vector<uint8_t>& sink) {
     for (auto& kv : g_cl.mapped) {
-        scan_single_mapped_locked(kv.first, kv.second, g_cl.cur_stream);
+        scan_single_mapped_locked(kv.first, kv.second, sink);
     }
 }
 
@@ -1032,7 +1032,8 @@ void sm_calllog_on_present(SmDevice* /*dev*/, uint64_t frame_id, SmImage* presen
     }
     if (!g_cl.recording) return;
     uint64_t pt0 = cl_now_us();
-    capture_mapped_deltas_locked();
+    std::vector<uint8_t> pre_mem;
+    capture_mapped_deltas_locked(pre_mem);
     uint64_t scan_us = cl_now_us() - pt0;
 
     if (present_img) {
@@ -1042,18 +1043,20 @@ void sm_calllog_on_present(SmDevice* /*dev*/, uint64_t frame_id, SmImage* presen
         append_u32(g_cl.cur_stream, present_img->extent.height);
         append_u32(g_cl.cur_stream, (uint32_t)present_img->format);
     }
-    if (g_cl.cur_stream.empty()) return;
+    if (pre_mem.empty() && g_cl.cur_stream.empty()) return;
 
     enqueue_init_flush_locked();
 
     bool is_gop = (g_cl.gop_interval > 0 && (frame_id % g_cl.gop_interval) == 0);
     std::vector<uint8_t> pkt;
-    pkt.reserve(g_cl.cur_stream.size() + 32);
+    pkt.reserve(pre_mem.size() + g_cl.cur_stream.size() + 32);
     append_u64(pkt, 0x0031304C434D53ull); // "SMCL01\0"
     append_u64(pkt, frame_id);
     append_u32(pkt, is_gop ? 1u : 0u);
     append_u32(pkt, g_cl.frame_draws);
     append_u32(pkt, g_cl.frame_dispatches);
+    // CRITICAL: prepend mapped memory deltas BEFORE submitted CBs so Frame N sees Frame N's exact UBO/VB data (0-frame lag)!
+    append_bytes(pkt, pre_mem.data(), pre_mem.size());
     append_bytes(pkt, g_cl.cur_stream.data(), g_cl.cur_stream.size());
 
     char fpath[512];
