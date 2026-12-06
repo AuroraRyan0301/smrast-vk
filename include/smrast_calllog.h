@@ -71,6 +71,7 @@ void sm_calllog_on_alloc_memory(VkDeviceMemory mem, VkDeviceSize size, uint32_t 
 void sm_calllog_on_free_memory(VkDeviceMemory mem);
 void sm_calllog_on_create_buffer(VkBuffer buf, const VkBufferCreateInfo* ci);
 void sm_calllog_on_bind_buffer_mem(VkBuffer buf, VkDeviceMemory mem, VkBufferUsageFlags usage, VkDeviceSize offset, VkDeviceSize size);
+void sm_calllog_on_get_bda(VkBuffer buf);
 void sm_calllog_on_create_image(VkImage img, const VkImageCreateInfo* ci);
 void sm_calllog_on_bind_image_mem(VkImage img, VkDeviceMemory mem, VkDeviceSize offset);
 void sm_calllog_on_swapchain_image(VkImage img, VkFormat fmt, uint32_t w, uint32_t h);

@@ -6776,6 +6776,7 @@ static VKAPI_ATTR VkDeviceAddress VKAPI_CALL sm_GetBufferDeviceAddress(VkDevice 
     auto* dev = reinterpret_cast<SmDevice*>(d);
     auto* sb = from_h<SmBuffer>(info->buffer);
     sb->app_bda_queried.store(true, std::memory_order_release);
+    if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_get_bda(info->buffer);
     {
         std::lock_guard<std::mutex> lk(dev->mtx);
         bool affects_ib = ((sb->app_usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT) != 0);

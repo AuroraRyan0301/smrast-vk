@@ -630,9 +630,6 @@ void sm_calllog_on_bind_buffer_mem(VkBuffer buf, VkDeviceMemory mem, VkBufferUsa
     if (!pure_staging && size > 0) {
         g_cl.mem_active_ranges[mem].push_back({offset, offset + size});
     }
-    if ((app_u & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) && size > 0) {
-        g_cl.mem_bda_ranges[mem].push_back({offset, offset + size});
-    }
     if (buf) {
         g_cl.buf_bindings[buf] = {mem, offset, size, app_u};
         append_u8(g_cl.init_stream, SMCL_OP_BIND_BUF_MEM);
@@ -640,6 +637,15 @@ void sm_calllog_on_bind_buffer_mem(VkBuffer buf, VkDeviceMemory mem, VkBufferUsa
         append_u64(g_cl.init_stream, (uint64_t)(uintptr_t)mem);
         append_u64(g_cl.init_stream, offset);
         g_cl.init_dirty = true;
+    }
+}
+
+void sm_calllog_on_get_bda(VkBuffer buf) {
+    if (!g_sm_calllog_enabled || !buf) return;
+    std::lock_guard<std::mutex> lk(g_cl.mtx);
+    auto bit = g_cl.buf_bindings.find(buf);
+    if (bit != g_cl.buf_bindings.end() && bit->second.size > 0) {
+        g_cl.mem_bda_ranges[bit->second.mem].push_back({bit->second.off, bit->second.off + bit->second.size});
     }
 }
 

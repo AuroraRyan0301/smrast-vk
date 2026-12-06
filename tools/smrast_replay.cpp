@@ -769,7 +769,7 @@ struct VkReplayEngine {
     }
 
     bool exec_stream(Cursor& c, const std::string& pool_dir, const ZstdDec& zstd,
-                     const std::string& render_out, uint64_t fid, size_t& rendered_cnt) {
+                     const std::string& render_out, uint64_t fid, size_t& rendered_cnt, uint64_t dump_from = 0) {
         while (c.ok && c.off < c.len) {
             uint8_t op = c.u8();
             switch (op) {
@@ -1167,7 +1167,7 @@ struct VkReplayEngine {
                 }
                 case SMCL_OP_PRESENT: {
                     uint64_t iid = c.u64(); uint32_t w = c.u32(), h = c.u32(), fmt = c.u32();
-                    if (!render_out.empty()) {
+                    if (!render_out.empty() && fid >= dump_from) {
                         char opath[512];
                         snprintf(opath, sizeof(opath), "%s/replay_f%06llu.ppm", render_out.c_str(), (unsigned long long)fid);
                         double mean = 0.0;
@@ -1230,12 +1230,13 @@ int main(int argc, char** argv) {
     std::string pool_dir = dir + "/pool";
     std::string vk_icd, render_out;
     bool verify_mem = false;
-    uint64_t max_frames = 0;
+    uint64_t max_frames = 0, dump_from = 0;
     for (int i = 2; i < argc; ++i) {
         if (strcmp(argv[i], "--verify") == 0) verify_mem = true;
         else if ((strcmp(argv[i], "--vk-check") == 0 || strcmp(argv[i], "--icd") == 0) && i + 1 < argc) vk_icd = argv[++i];
         else if (strcmp(argv[i], "--render") == 0 && i + 1 < argc) render_out = argv[++i];
         else if (strcmp(argv[i], "--max-frames") == 0 && i + 1 < argc) max_frames = strtoull(argv[++i], nullptr, 10);
+        else if (strcmp(argv[i], "--dump-from") == 0 && i + 1 < argc) dump_from = strtoull(argv[++i], nullptr, 10);
     }
 
     ZstdDec zstd;
@@ -1285,7 +1286,7 @@ int main(int argc, char** argv) {
             Cursor fc{pkt.data(), pkt.size(), 0, true};
             uint64_t magic = fc.u64(), fid = fc.u64(); (void)fc.u32(); (void)fc.u32(); (void)fc.u32();
             if (magic != 0x0031304C434D53ull) continue;
-            eng.exec_stream(fc, pool_dir, zstd, render_out, fid, rendered);
+            eng.exec_stream(fc, pool_dir, zstd, render_out, fid, rendered, dump_from);
         }
         printf("[smrast_replay --render] DONE! Offline-rendered %zu/%zu frames -> %s\n",
                rendered, frame_files.size(), render_out.c_str());
