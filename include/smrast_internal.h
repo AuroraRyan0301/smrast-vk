@@ -1493,6 +1493,7 @@ struct SmBatchedDraw {
     bool has_mat_entry = false;
     const SmPipeline* vs_owner_pipe = nullptr;
     const SmPipelineLayout* vs_pl = nullptr;
+    uint32_t tap_global_draw_id = 0xFFFFFFFFu;
     VkViewport vp{};
     int32_t sc_x0 = 0, sc_y0 = 0, sc_x1 = 0, sc_y1 = 0;
     float dbias_const = 0.f, dbias_slope = 0.f, dbias_clamp = 0.f, line_width = 1.f;
@@ -1696,6 +1697,8 @@ struct SmCommandBuffer {
     SmFramebuffer* cur_fb = nullptr;
     VkRect2D cur_rp_area{};
     uint32_t tap_rp_idx = 0;
+    uint32_t tap_cur_draw_id = 0xFFFFFFFFu;
+    bool tap_in_gbuf_rp = false;
     uint32_t cur_subpass = 0;
     uint32_t cur_view_mask = 0;
     uint32_t cur_view_index = 0;

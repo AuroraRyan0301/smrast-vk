@@ -52,6 +52,18 @@ struct TapRpLog {
     std::vector<uint64_t> uniq_fs;
 };
 
+struct TapDrawMeta {
+    uint32_t draw_id = 0;
+    uint32_t rp_idx = 0;
+    uint64_t vs_hash = 0;
+    uint64_t fs_hash = 0;
+    uint32_t cnt = 0;
+    uint32_t inst = 0;
+    uint8_t  indexed = 0;
+    uint64_t vb0_key = 0;
+    uint64_t ib_key = 0;
+};
+
 struct TapState {
     std::mutex mtx;
     std::string dir;
@@ -65,6 +77,8 @@ struct TapState {
     int32_t gbuf_rp = -1;
     std::unordered_set<uint64_t> skip_fs;
     std::unordered_set<uint64_t> skip_vs;
+    std::unordered_set<uint64_t> skip_vb0;
+    std::unordered_set<uint32_t> skip_draws;
 
     // Per-device staging buffer (lazily allocated)
     SmDevice* dev = nullptr;
@@ -73,11 +87,30 @@ struct TapState {
     uint8_t* staging_ptr = nullptr;
     VkDeviceSize staging_used = 0;
 
+    // Per-pixel draw_id GPU stamper (lazily allocated)
+    VkShaderModule id_mod = VK_NULL_HANDLE;
+    VkDescriptorSetLayout id_dsl = VK_NULL_HANDLE;
+    VkPipelineLayout id_pl = VK_NULL_HANDLE;
+    VkPipeline id_pipe = VK_NULL_HANDLE;
+    VkDescriptorPool id_dp = VK_NULL_HANDLE;
+    static constexpr uint32_t kIdDsRing = 256u;
+    VkDescriptorSet id_ds[kIdDsRing]{};
+    uint32_t id_ds_cursor = 0;
+    VkBuffer id_buf = VK_NULL_HANDLE;
+    VkDeviceMemory id_mem = VK_NULL_HANDLE;
+    VkDeviceSize id_buf_cap = 0;
+    VkBuffer map_buf = VK_NULL_HANDLE;
+    VkDeviceMemory map_mem = VK_NULL_HANDLE;
+    bool id_init_failed = false;
+
     // Active frame state
     uint64_t frame_id = 0;
     uint32_t next_rp_idx = 0;
+    uint32_t next_draw_id = 0;
     bool preui_captured_this_frame = false;
+    bool id_buf_cleared_this_frame = false;
     std::vector<TapRpLog> rps;
+    std::vector<TapDrawMeta> draws;
     std::vector<TapCopySlot> copies;
 };
 
@@ -132,6 +165,115 @@ static bool ensure_staging_locked(SmDevice* dev) {
     g_tap.staging_used = 0;
     fprintf(stderr, "[SmTap] Allocated %llu MB host-visible staging buffer\n",
             (unsigned long long)(kStagingCapacity >> 20));
+    return true;
+}
+
+static bool ensure_id_pipeline_locked(SmDevice* dev) {
+    if (g_tap.id_pipe && g_tap.dev == dev) return true;
+    if (g_tap.id_init_failed || !dev || !dev->real_dev || !dev->pd) return false;
+    if (!ensure_staging_locked(dev)) return false;
+
+    std::string spv_path;
+    if (const char* sd = getenv("SMRAST_SHADER_DIR"); sd && *sd)
+        spv_path = std::string(sd) + "/smrast_tap_id.comp.spv";
+    else
+        spv_path = "/workspace/smrast-vk/build/smrast_tap_id.comp.spv";
+    FILE* f = fopen(spv_path.c_str(), "rb");
+    if (!f) {
+        fprintf(stderr, "[SmTap] WARN: cannot open %s (draw_id export disabled)\n", spv_path.c_str());
+        g_tap.id_init_failed = true;
+        return false;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    std::vector<uint32_t> code((size_t)sz / 4u);
+    if (sz <= 0 || fread(code.data(), 1, (size_t)sz, f) != (size_t)sz) {
+        fclose(f);
+        g_tap.id_init_failed = true;
+        return false;
+    }
+    fclose(f);
+
+    VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, (size_t)sz, code.data()};
+    if (dev->fn.CreateShaderModule(dev->real_dev, &smci, nullptr, &g_tap.id_mod) != VK_SUCCESS) {
+        g_tap.id_init_failed = true; return false;
+    }
+    VkDescriptorSetLayoutBinding b[4]{};
+    for (uint32_t i = 0; i < 4; ++i) {
+        b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    }
+    VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 4, b};
+    dev->fn.CreateDescriptorSetLayout(dev->real_dev, &dslci, nullptr, &g_tap.id_dsl);
+    VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &g_tap.id_dsl, 1, &pcr};
+    dev->fn.CreatePipelineLayout(dev->real_dev, &plci, nullptr, &g_tap.id_pl);
+    VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    cpci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, g_tap.id_mod, "main", nullptr};
+    cpci.layout = g_tap.id_pl;
+    if (dev->fn.CreateComputePipelines(dev->real_dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &g_tap.id_pipe) != VK_SUCCESS) {
+        g_tap.id_init_failed = true; return false;
+    }
+
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4u * TapState::kIdDsRing};
+    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, TapState::kIdDsRing, 1, &ps};
+    dev->fn.CreateDescriptorPool(dev->real_dev, &dpci, nullptr, &g_tap.id_dp);
+    std::vector<VkDescriptorSetLayout> dsls(TapState::kIdDsRing, g_tap.id_dsl);
+    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, g_tap.id_dp, TapState::kIdDsRing, dsls.data()};
+    dev->fn.AllocateDescriptorSets(dev->real_dev, &dsai, g_tap.id_ds);
+
+    auto alloc_dev_buf = [&](VkDeviceSize bytes, VkBufferUsageFlags usage, VkBuffer& buf, VkDeviceMemory& mem) -> bool {
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, bytes, usage, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+        if (dev->fn.CreateBuffer(dev->real_dev, &bci, nullptr, &buf) != VK_SUCCESS) return false;
+        VkMemoryRequirements mr{};
+        dev->fn.GetBufferMemoryRequirements(dev->real_dev, buf, &mr);
+        uint32_t mt = sm_find_mem_type(dev->pd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mt};
+        if (dev->fn.AllocateMemory(dev->real_dev, &mai, nullptr, &mem) != VK_SUCCESS) return false;
+        dev->fn.BindBufferMemory(dev->real_dev, buf, mem, 0);
+        return true;
+    };
+    g_tap.id_buf_cap = 3840ull * 2160ull * 4ull;
+    if (!alloc_dev_buf(g_tap.id_buf_cap, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, g_tap.id_buf, g_tap.id_mem) ||
+        !alloc_dev_buf(4096ull * 4ull, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, g_tap.map_buf, g_tap.map_mem)) {
+        g_tap.id_init_failed = true; return false;
+    }
+    fprintf(stderr, "[SmTap] Per-pixel draw_id GPU stamper ready (%s)\n", spv_path.c_str());
+    return true;
+}
+
+static bool record_drawid_copy_locked(SmCommandBuffer* scb, uint32_t rp_idx, uint32_t w, uint32_t h) {
+    if (!scb || !scb->dev || !scb->real_cb || !g_tap.id_buf) return false;
+    if (!ensure_staging_locked(scb->dev)) return false;
+    VkDeviceSize bytes = (VkDeviceSize)w * (VkDeviceSize)h * 4ull;
+    if (bytes == 0 || bytes > g_tap.id_buf_cap) return false;
+    VkDeviceSize aligned_off = (g_tap.staging_used + 255ull) & ~255ull;
+    if (aligned_off + bytes > kStagingCapacity) return false;
+
+    auto* dev = scb->dev;
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                       VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                       VK_ACCESS_TRANSFER_READ_BIT};
+    dev->fn.CmdPipelineBarrier(scb->real_cb,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    VkBufferCopy bc{0, aligned_off, bytes};
+    dev->fn.CmdCopyBuffer(scb->real_cb, g_tap.id_buf, g_tap.staging_buf, 1, &bc);
+
+    TapCopySlot slot{};
+    slot.scb = scb;
+    slot.submitted = false;
+    slot.rp_idx = rp_idx;
+    slot.att_idx = 0xFFFDu;
+    slot.width = w;
+    slot.height = h;
+    slot.format = VK_FORMAT_R32_UINT;
+    slot.bpp = 4;
+    slot.offset = aligned_off;
+    slot.size = bytes;
+    snprintf(slot.tag, sizeof(slot.tag), "rp%03u_gbuf_drawid", rp_idx);
+    g_tap.copies.push_back(slot);
+    g_tap.staging_used = aligned_off + bytes;
     return true;
 }
 
@@ -277,16 +419,26 @@ void sm_tap_init_env() {
     if (const char* s = getenv("SMRAST_TAP_PREUI_FS")) g_tap.preui_first_fs = strtoull(s, nullptr, 16);
     parse_hex_set(getenv("SMRAST_TAP_SKIP_FS"), g_tap.skip_fs);
     parse_hex_set(getenv("SMRAST_TAP_SKIP_VS"), g_tap.skip_vs);
+    parse_hex_set(getenv("SMRAST_TAP_SKIP_VB0"), g_tap.skip_vb0);
     if (g_tap.continuous) g_sm_tap_mode.store(2, std::memory_order_release);
-    fprintf(stderr, "[SmTap] Enabled dir=%s continuous=%d auto_probe_frame=%llu preui_rp=%d preui_fs=0x%llx gbuf_rp=%d skip_fs=%zu skip_vs=%zu\n",
+    fprintf(stderr, "[SmTap] Enabled dir=%s continuous=%d auto_probe_frame=%llu preui_rp=%d preui_fs=0x%llx gbuf_rp=%d skip_fs=%zu skip_vs=%zu skip_vb0=%zu\n",
             g_tap.dir.c_str(), (int)g_tap.continuous, (unsigned long long)g_tap.auto_probe_frame,
             g_tap.preui_rp, (unsigned long long)g_tap.preui_first_fs, g_tap.gbuf_rp,
-            g_tap.skip_fs.size(), g_tap.skip_vs.size());
+            g_tap.skip_fs.size(), g_tap.skip_vs.size(), g_tap.skip_vb0.size());
 }
 
 void sm_tap_destroy_device(SmDevice* dev) {
     std::lock_guard<std::mutex> lk(g_tap.mtx);
     if (!dev || g_tap.dev != dev) return;
+    if (g_tap.id_pipe) { dev->fn.DestroyPipeline(dev->real_dev, g_tap.id_pipe, nullptr); g_tap.id_pipe = VK_NULL_HANDLE; }
+    if (g_tap.id_pl)   { dev->fn.DestroyPipelineLayout(dev->real_dev, g_tap.id_pl, nullptr); g_tap.id_pl = VK_NULL_HANDLE; }
+    if (g_tap.id_dsl)  { dev->fn.DestroyDescriptorSetLayout(dev->real_dev, g_tap.id_dsl, nullptr); g_tap.id_dsl = VK_NULL_HANDLE; }
+    if (g_tap.id_mod)  { dev->fn.DestroyShaderModule(dev->real_dev, g_tap.id_mod, nullptr); g_tap.id_mod = VK_NULL_HANDLE; }
+    if (g_tap.id_dp)   { dev->fn.DestroyDescriptorPool(dev->real_dev, g_tap.id_dp, nullptr); g_tap.id_dp = VK_NULL_HANDLE; }
+    if (g_tap.id_buf)  { dev->fn.DestroyBuffer(dev->real_dev, g_tap.id_buf, nullptr); g_tap.id_buf = VK_NULL_HANDLE; }
+    if (g_tap.id_mem)  { dev->fn.FreeMemory(dev->real_dev, g_tap.id_mem, nullptr); g_tap.id_mem = VK_NULL_HANDLE; }
+    if (g_tap.map_buf) { dev->fn.DestroyBuffer(dev->real_dev, g_tap.map_buf, nullptr); g_tap.map_buf = VK_NULL_HANDLE; }
+    if (g_tap.map_mem) { dev->fn.FreeMemory(dev->real_dev, g_tap.map_mem, nullptr); g_tap.map_mem = VK_NULL_HANDLE; }
     if (g_tap.staging_mem) {
         dev->fn.UnmapMemory(dev->real_dev, g_tap.staging_mem);
         dev->fn.FreeMemory(dev->real_dev, g_tap.staging_mem, nullptr);
@@ -341,18 +493,39 @@ void sm_tap_on_begin_rp(SmCommandBuffer* scb) {
         }
     }
     scb->tap_rp_idx = log.rp_idx;
+    bool is_gbuf_rp = (log.width >= 1280u && log.height >= 720u && log.color_count == 5u && log.depth_fmt != VK_FORMAT_UNDEFINED);
+    scb->tap_in_gbuf_rp = is_gbuf_rp;
+    if (is_gbuf_rp && !g_tap.id_buf_cleared_this_frame && ensure_id_pipeline_locked(scb->dev)) {
+        VkDeviceSize clear_bytes = (VkDeviceSize)log.width * (VkDeviceSize)log.height * 4ull;
+        if (clear_bytes <= g_tap.id_buf_cap) {
+            scb->dev->fn.CmdFillBuffer(scb->real_cb, g_tap.id_buf, 0, clear_bytes, 0xFFFFFFFFu);
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT};
+            scb->dev->fn.CmdPipelineBarrier(scb->real_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+            g_tap.id_buf_cleared_this_frame = true;
+        }
+    }
     g_tap.rps.push_back(std::move(log));
 }
 
-bool sm_tap_on_draw(SmCommandBuffer* scb, uint32_t vert_or_idx_cnt, uint32_t inst_cnt, bool /*indexed*/, void (*flush_fn)(SmCommandBuffer*, bool)) {
+bool sm_tap_on_draw(SmCommandBuffer* scb, uint32_t vert_or_idx_cnt, uint32_t inst_cnt, bool indexed, void (*flush_fn)(SmCommandBuffer*, bool)) {
     if (!scb || !scb->cur_gfx_pipe) return false;
     SmPipeline* sp = scb->cur_gfx_pipe;
 
-    // Fast skip-hash check (works even when mode == 0 for replay draw filtering!)
-    if (!g_tap.skip_fs.empty() || !g_tap.skip_vs.empty()) {
+    uint64_t vb0_key = 0;
+    if (scb->vb[0]) {
+        vb0_key = (uint64_t)(uintptr_t)scb->vb[0]->real_buf ^ (scb->vb_off[0] * 0x9E3779B97F4A7C15ull);
+    }
+    uint64_t ib_key = 0;
+    if (scb->ib) {
+        ib_key = (uint64_t)(uintptr_t)scb->ib->real_buf ^ (scb->ib_off * 0x9E3779B97F4A7C15ull);
+    }
+
+    // Fast skip-hash / skip-vb0 check (works even when mode == 0 for replay draw filtering!)
+    if (!g_tap.skip_fs.empty() || !g_tap.skip_vs.empty() || !g_tap.skip_vb0.empty()) {
         std::lock_guard<std::mutex> lk(g_tap.mtx);
         if (sp->fs_spv_hash && g_tap.skip_fs.count(sp->fs_spv_hash)) return true;
         if (sp->vs_spv_hash && g_tap.skip_vs.count(sp->vs_spv_hash)) return true;
+        if (vb0_key && g_tap.skip_vb0.count(vb0_key)) return true;
     }
 
     int mode = g_sm_tap_mode.load(std::memory_order_acquire);
@@ -385,6 +558,23 @@ bool sm_tap_on_draw(SmCommandBuffer* scb, uint32_t vert_or_idx_cnt, uint32_t ins
     }
 
     std::lock_guard<std::mutex> lk(g_tap.mtx);
+    uint32_t gid = g_tap.next_draw_id++;
+    scb->tap_cur_draw_id = gid;
+    if (!g_tap.skip_draws.empty() && g_tap.skip_draws.count(gid)) return true;
+
+    if (scb->tap_in_gbuf_rp || g_tap.draws.size() < 65536u) {
+        TapDrawMeta dm{};
+        dm.draw_id = gid;
+        dm.rp_idx = scb->tap_rp_idx;
+        dm.vs_hash = sp->vs_spv_hash;
+        dm.fs_hash = sp->fs_spv_hash;
+        dm.cnt = vert_or_idx_cnt;
+        dm.inst = inst_cnt;
+        dm.indexed = indexed ? 1u : 0u;
+        dm.vb0_key = vb0_key;
+        dm.ib_key = ib_key;
+        g_tap.draws.push_back(dm);
+    }
 
     if (scb->tap_rp_idx < g_tap.rps.size()) {
         auto& log = g_tap.rps[scb->tap_rp_idx];
@@ -404,6 +594,47 @@ bool sm_tap_on_draw(SmCommandBuffer* scb, uint32_t vert_or_idx_cnt, uint32_t ins
         }
     }
     return false;
+}
+
+void sm_tap_stamp_vis_ids(SmCommandBuffer* scb, uint32_t slot_idx, uint32_t W, uint32_t H,
+                          const uint32_t* local_to_global, uint32_t map_count, uint32_t fallback_id) {
+    if (!g_sm_tap_enabled || !scb || !scb->tap_in_gbuf_rp || !scb->dev || !scb->real_cb) return;
+    if (g_sm_tap_mode.load(std::memory_order_acquire) == 0) return;
+    std::lock_guard<std::mutex> lk(g_tap.mtx);
+    if (!ensure_id_pipeline_locked(scb->dev)) return;
+    auto* dev = scb->dev;
+    auto& S = dev->rast.slot(slot_idx);
+    if (!S.vis_buf || !S.tri_setup_buf) return;
+
+    uint32_t cnt = std::min(map_count, 4096u);
+    if (cnt > 0 && local_to_global) {
+        dev->fn.CmdUpdateBuffer(scb->real_cb, g_tap.map_buf, 0, (VkDeviceSize)cnt * 4ull, local_to_global);
+        VkMemoryBarrier tb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
+        dev->fn.CmdPipelineBarrier(scb->real_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &tb, 0, nullptr, 0, nullptr);
+    }
+
+    VkDescriptorSet ds = g_tap.id_ds[g_tap.id_ds_cursor++ % TapState::kIdDsRing];
+    VkDescriptorBufferInfo bi[4] = {
+        {S.vis_buf, 0, VK_WHOLE_SIZE},
+        {S.tri_setup_buf, 0, VK_WHOLE_SIZE},
+        {g_tap.map_buf, 0, VK_WHOLE_SIZE},
+        {g_tap.id_buf, 0, VK_WHOLE_SIZE}
+    };
+    VkWriteDescriptorSet w[4]{};
+    for (uint32_t i = 0; i < 4; ++i) {
+        w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, i, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bi[i], nullptr};
+    }
+    dev->fn.UpdateDescriptorSets(dev->real_dev, 4, w, 0, nullptr);
+
+    struct { uint32_t width, height, map_count, base_id; } pc = {W, H, cnt, fallback_id};
+    dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_tap.id_pipe);
+    dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_tap.id_pl, 0, 1, &ds, 0, nullptr);
+    dev->fn.CmdPushConstants(scb->real_cb, g_tap.id_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    dev->fn.CmdDispatch(scb->real_cb, (W + 15u) / 16u, (H + 15u) / 16u, 1u);
+
+    VkMemoryBarrier cb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+    dev->fn.CmdPipelineBarrier(scb->real_cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &cb, 0, nullptr, 0, nullptr);
+    scb->comp_state_dirty = true;
 }
 
 void sm_tap_on_end_rp(SmCommandBuffer* scb) {
@@ -469,6 +700,10 @@ void sm_tap_on_end_rp(SmCommandBuffer* scb) {
         snprintf(tag, sizeof(tag), dump_gbuf ? "rp%03u_gbuf_depth" : "rp%03u_depth", rp_idx);
         record_image_copy_locked(scb, dim, rp_idx, 0xFFFFu, true, tag);
     }
+    if (dump_gbuf && g_tap.id_buf_cleared_this_frame) {
+        record_drawid_copy_locked(scb, rp_idx, log.width, log.height);
+    }
+    scb->tap_in_gbuf_rp = false;
 }
 
 void sm_tap_on_submit(SmCommandBuffer* const* cbs, uint32_t count) {
@@ -556,25 +791,44 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
                 }
             }
         }
+        if (written > 0 && !g_tap.draws.empty()) {
+            char dpath[512];
+            snprintf(dpath, sizeof(dpath), "%s/f%06llu_draws.jsonl", g_tap.dir.c_str(), (unsigned long long)fid);
+            FILE* df = fopen(dpath, "w");
+            if (df) {
+                for (const auto& d : g_tap.draws) {
+                    fprintf(df, "{\"id\":%u,\"rp\":%u,\"vs\":\"%016llx\",\"fs\":\"%016llx\",\"idx\":%u,\"cnt\":%u,\"inst\":%u,\"vb0\":\"%016llx\",\"ib\":\"%016llx\"}\n",
+                            d.draw_id, d.rp_idx, (unsigned long long)d.vs_hash, (unsigned long long)d.fs_hash,
+                            (unsigned)d.indexed, d.cnt, d.inst, (unsigned long long)d.vb0_key, (unsigned long long)d.ib_key);
+                }
+                fclose(df);
+            }
+        }
         if (written > 0 || !remaining.empty()) {
-            fprintf(stderr, "[SmTap] Frame %llu: wrote %zu submitted planes, carried %zu pending next-frame planes\n",
-                    (unsigned long long)fid, written, remaining.size());
+            fprintf(stderr, "[SmTap] Frame %llu: wrote %zu submitted planes (%zu draws), carried %zu pending next-frame planes\n",
+                    (unsigned long long)fid, written, g_tap.draws.size(), remaining.size());
         }
 
         g_tap.rps.clear();
+        g_tap.draws.clear();
         g_tap.copies = std::move(remaining);
         if (g_tap.copies.empty()) g_tap.staging_used = 0;
         g_tap.next_rp_idx = 0;
+        g_tap.next_draw_id = 0;
         g_tap.preui_captured_this_frame = false;
+        g_tap.id_buf_cleared_this_frame = false;
 
         if (!g_tap.continuous && mode != 0) {
             g_sm_tap_mode.store(0, std::memory_order_release);
         }
     } else {
         g_tap.rps.clear();
+        g_tap.draws.clear();
         if (g_tap.copies.empty()) g_tap.staging_used = 0;
         g_tap.next_rp_idx = 0;
+        g_tap.next_draw_id = 0;
         g_tap.preui_captured_this_frame = false;
+        g_tap.id_buf_cleared_this_frame = false;
     }
 
     g_tap.frame_id = fid + 1;

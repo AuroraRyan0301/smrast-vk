@@ -5955,13 +5955,13 @@ static void emit_compute_barrier(SmCommandBuffer* scb);
 // =============================================================================
 static inline bool sm_cross_rp_enabled(const SmCommandBuffer* scb) {
     static const bool kNoCrossRp = (getenv("SMRAST_NO_CROSS_RP") != nullptr);
-    return !kNoCrossRp && scb != nullptr && !scb->is_secondary;
+    return !kNoCrossRp && scb != nullptr && !scb->is_secondary && !scb->tap_in_gbuf_rp;
 }
 static inline bool sm_wave_cwd_enabled(const SmDevice* dev, const SmCommandBuffer* scb) {
     static const bool kNoWaveCwd = (getenv("SMRAST_NO_WAVE_CWD") != nullptr);
     static const bool kWantCluster = (getenv("SMRAST_HOPPER_CLUSTER") != nullptr);
     return !kNoWaveCwd && !kWantCluster && dev != nullptr && scb != nullptr &&
-           !scb->is_secondary && dev->rast.num_slots >= 4u && scb->cluster_segs.empty();
+           !scb->is_secondary && !scb->tap_in_gbuf_rp && dev->rast.num_slots >= 4u && scb->cluster_segs.empty();
 }
 static inline bool sm_wave_rects_overlap(int16_t ax0, int16_t ay0, int16_t ax1, int16_t ay1,
                                          int16_t bx0, int16_t by0, int16_t bx1, int16_t by1) {
@@ -12990,6 +12990,13 @@ static void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
         } else {
             if (hopper_uber_mega_done || batch_compact_stn) emit_bin_to_indirect_barrier(scb);
             else if (!hopper_cluster_done)                  emit_pure_compute_barrier(scb);
+            if (__builtin_expect(g_sm_tap_enabled && scb->tap_in_gbuf_rp, 0) && has_fs) {
+                uint32_t max_di = 0;
+                for (uint32_t i = 0; i < K; ++i) if (B.draws[i].draw_idx < 4096u) max_di = std::max(max_di, B.draws[i].draw_idx + 1u);
+                std::vector<uint32_t> dmap(max_di, 0xFFFFFFFFu);
+                for (uint32_t i = 0; i < K; ++i) if (B.draws[i].draw_idx < max_di) dmap[B.draws[i].draw_idx] = B.draws[i].tap_global_draw_id;
+                sm_tap_stamp_vis_ids(scb, B.slot_id, B.W, B.H, dmap.data(), max_di, 0xFFFFFFFFu);
+            }
             // --- PASS 4: ONE single Bindless Quad-FS OR Capped Persistent Depth-Only Dispatch for ALL K draws! ---
             if (has_fs) {
                 if (hopper_cluster_done) {
@@ -13777,6 +13784,17 @@ static void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmD
 
     // PASS 4: M CONCURRENT BARRIER-FREE Indirect FS Dispatches (Multi-Queue DAG Fan-Out + Descriptor Bind Dedup!)
     const uint32_t num_lay_passes = (is_blend_peel || (is_discard && !equal_disc_1lay && !depth_only_atomic)) ? kDP : 1u;
+    if (__builtin_expect(g_sm_tap_enabled && scb->tap_in_gbuf_rp, 0)) {
+        uint32_t max_di = 0;
+        for (uint32_t m = 0; m < M; ++m)
+            for (const auto& di : mats[m]->draws)
+                if (di.draw_idx < 4096u) max_di = std::max(max_di, di.draw_idx + 1u);
+        std::vector<uint32_t> dmap(max_di, 0xFFFFFFFFu);
+        for (uint32_t m = 0; m < M; ++m)
+            for (const auto& di : mats[m]->draws)
+                if (di.draw_idx < max_di) dmap[di.draw_idx] = di.tap_global_draw_id;
+        sm_tap_stamp_vis_ids(scb, B0.slot_id, B0.W, B0.H, dmap.data(), max_di, 0xFFFFFFFFu);
+    }
     {
     SmXrayGpuScope _xg_fs(sub_cb, 7, "  -> N.FS(M=%u L=%u doa=%d)", M, num_lay_passes, (int)depth_only_atomic);
     static const uint32_t kDagFsLanes = []() -> uint32_t {
@@ -14787,6 +14805,8 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
             bd.ind_w_off   = (uint32_t)(indirect_offset >> 2);
             bd.count_w_off = count_buf ? (uint32_t)(count_offset >> 2) : 0xFFFFFFFFu;
             bd.draw_idx    = draw_idx;
+        bd.tap_global_draw_id = scb->tap_cur_draw_id;
+            bd.tap_global_draw_id = scb->tap_cur_draw_id;
             scb->rp_pool_draws++;
             if (scb->fast_ind.inc_dep) scb->wave_rp_op_dep_draws++;
             if (g_sm_prof_en) {
@@ -16231,6 +16251,8 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
             bd.ind_w_off   = 0xFFFFFFFFu;
             bd.count_w_off = 0xFFFFFFFFu;
             bd.draw_idx    = draw_idx;
+        bd.tap_global_draw_id = scb->tap_cur_draw_id;
+            bd.tap_global_draw_id = scb->tap_cur_draw_id;
             bd.indexed     = indexed ? 1u : 0u;
             bd.topo_code   = topo_code;
             bd.vs_slot = slot; bd.total_verts = total_verts; bd.total_tris = total_tris;
@@ -16873,6 +16895,7 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
         bd.ind_w_off   = is_indirect ? (uint32_t)(indirect_offset >> 2) : 0xFFFFFFFFu;
         bd.count_w_off = is_indirect ? eff_count_w_off : 0xFFFFFFFFu;
         bd.draw_idx    = draw_idx;
+        bd.tap_global_draw_id = scb->tap_cur_draw_id;
         bd.indexed     = indexed ? 1u : 0u;
         bd.topo_code   = topo_code;
         bd.vs_slot = slot; bd.total_verts = total_verts; bd.total_tris = total_tris;
@@ -17806,6 +17829,10 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
 
         // --- PASS 4: Hybrid Active-Tile / Coherent-2D / SpecConst Dedicated Fused-Quad FS (SM_FS_MODE=2/3) ---
         if (!eff_no_fs && pipe->fs_comp_pipe) {
+            if (__builtin_expect(g_sm_tap_enabled && scb->tap_in_gbuf_rp, 0) && !fused_quad) {
+                uint32_t gid = scb->tap_cur_draw_id;
+                sm_tap_stamp_vis_ids(scb, rslot, W, H, &gid, 1u, gid);
+            }
             VkPipeline fs_exec_pipe = fused_quad_inline
                 ? sm_get_fs_mode_pipe(dev, pipe, 3u)
                 : (fused_quad

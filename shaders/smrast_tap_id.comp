@@ -1,0 +1,36 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+layout(local_size_x = 16, local_size_y = 16) in;
+
+struct TriSetup {
+    vec4 v0;
+    vec4 v1;
+    vec4 v2;
+    vec4 area;
+    uvec4 idx; // i0, i1, i2, maxy[0..15] | draw_id[16..27] | is_front[31]
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer VisBuf      { uint64_t vis_px[]; };
+layout(std430, set = 0, binding = 1) readonly buffer TriSetupBuf { TriSetup tris[]; };
+layout(std430, set = 0, binding = 2) readonly buffer DrawMapBuf  { uint draw_map[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer OutIdBuf   { uint out_id[]; };
+
+layout(push_constant) uniform PC {
+    uint width;
+    uint height;
+    uint map_count;
+    uint base_id;
+} pc;
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= pc.width || y >= pc.height) return;
+    uint pidx = y * pc.width + x;
+    uint64_t vis = vis_px[pidx];
+    if (vis == 0xFFFFFFFFFFFFFFFFul || vis == 0xFFFFFFFFFFFFFFFEul) return;
+    uint raw_lo = uint(vis & 0xFFFFFFFFul);
+    uint my_tri = ((raw_lo & 0x80000000u) != 0u) ? (~raw_lo) : raw_lo;
+    uint local_did = (tris[my_tri].idx.w >> 16u) & 0xFFFu;
+    out_id[pidx] = (local_did < pc.map_count) ? draw_map[local_did] : (pc.base_id + local_did);
+}

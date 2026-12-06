@@ -35,9 +35,11 @@ void sm_tap_destroy_device(SmDevice* dev);
 
 // Recording hooks (called only when __builtin_expect(g_sm_tap_enabled, 0))
 void sm_tap_on_begin_rp(SmCommandBuffer* scb);
-// Returns true if this draw should be skipped (e.g. skip-hash filter).
+// Returns true if this draw should be skipped (e.g. skip-hash / skip-draw filter).
 // Also triggers mid-pass Pre-UI snapshot right BEFORE the first UI draw when configured.
 bool sm_tap_on_draw(SmCommandBuffer* scb, uint32_t vert_or_idx_cnt, uint32_t inst_cnt, bool indexed, void (*flush_fn)(SmCommandBuffer*, bool));
+void sm_tap_stamp_vis_ids(SmCommandBuffer* scb, uint32_t slot_idx, uint32_t W, uint32_t H,
+                          const uint32_t* local_to_global, uint32_t map_count, uint32_t fallback_id);
 void sm_tap_on_end_rp(SmCommandBuffer* scb);
 
 // Submit & Present hooks: track which CBs have actually been submitted to GPU before flushing staging buffers.
