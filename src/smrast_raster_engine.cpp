@@ -526,11 +526,17 @@ bool sm_init_raster_engine(SmDevice* dev) {
     R.xfb_pipe        = make_internal_pipe(dev, p_xfb,   R.xfb_pl);
     if (!R.clear_pipe || !R.bin_pipe || !R.prim_bin_pipe || !R.fine_pipe || !R.ind_prep_pipe || !R.depth_only_pipe || !R.blit_pipe || !R.hiz_update_pipe || !R.xfb_pipe) return false;
     if (dev->has_bda) {
-        char p_bin_bda[512], p_iscan[512];
+        char p_bin_bda[512], p_iscan[512], p_mdi[512];
         snprintf(p_bin_bda, sizeof(p_bin_bda), "%s/smrast_bin_bda.comp.spv", shader_dir);
         snprintf(p_iscan,   sizeof(p_iscan),   "%s/smrast_idx_scan.comp.spv", shader_dir);
+        snprintf(p_mdi,     sizeof(p_mdi),     "%s/smrast_mdi_compact.comp.spv", shader_dir);
         R.bin_bda_pipe  = make_internal_pipe(dev, p_bin_bda, R.bin_pl);
         R.idx_scan_pipe = make_internal_pipe(dev, p_iscan,   R.idx_scan_pl);
+        VkPushConstantRange mdi_pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 128};
+        VkPipelineLayoutCreateInfo mplci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 0, nullptr, 1, &mdi_pcr};
+        if (dev->fn.CreatePipelineLayout(dev->real_dev, &mplci, nullptr, &R.mdi_compact_pl) == VK_SUCCESS) {
+            R.mdi_compact_pipe = make_internal_pipe(dev, p_mdi, R.mdi_compact_pl);
+        }
     }
     {
         VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &R.fs_int_dsl, 0, nullptr};
@@ -640,10 +646,10 @@ bool sm_init_raster_engine(SmDevice* dev) {
     if (!create_buf(dev, (VkDeviceSize)SmRasterEngine::MAX_AUX_SLOTS * sizeof(SmClearUBO),
                     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, hv, R.clr_ubo_buf, R.clr_ubo_mem, &R.clr_ubo_ptr, hv_rebar)) return false;
     if (!create_buf(dev, (VkDeviceSize)SmRasterEngine::MAX_DRAWS_IN_FLIGHT * 128u,
-                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hv, R.batch_push_buf, R.batch_push_mem, &R.batch_push_ptr, hv_rebar)) return false;
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hv, R.batch_push_buf, R.batch_push_mem, &R.batch_push_ptr, hv_rebar, &R.batch_push_bda)) return false;
     void* dyn_off_p = nullptr;
     if (!create_buf(dev, (VkDeviceSize)SmRasterEngine::MAX_DRAWS_IN_FLIGHT * sizeof(uint32_t),
-                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hv, R.batch_dyn_off_buf, R.batch_dyn_off_mem, &dyn_off_p, hv_rebar)) return false;
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hv, R.batch_dyn_off_buf, R.batch_dyn_off_mem, &dyn_off_p, hv_rebar, &R.batch_dyn_off_bda)) return false;
     R.batch_dyn_off_ptr = reinterpret_cast<uint32_t*>(dyn_off_p);
     void* mega_p = nullptr;
     if (!create_buf(dev, (VkDeviceSize)SmRasterEngine::MAX_DRAWS_IN_FLIGHT * sizeof(SmMegaDrawMeta),
@@ -681,7 +687,7 @@ bool sm_init_raster_engine(SmDevice* dev) {
     }
     void* bl_mat_p = nullptr;
     if (!create_buf(dev, (VkDeviceSize)SmRasterEngine::MAX_DRAWS_IN_FLIGHT * sizeof(SmBindlessMatEntry),
-                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hv, R.bindless_mat_buf, R.bindless_mat_mem, &bl_mat_p, hv_rebar)) return false;
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hv, R.bindless_mat_buf, R.bindless_mat_mem, &bl_mat_p, hv_rebar, &R.bindless_mat_bda)) return false;
     R.bindless_mat_ptr = reinterpret_cast<SmBindlessMatEntry*>(bl_mat_p);
     if (!create_buf(dev, 256, ssbo_u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, R.xfb_state_buf, R.xfb_state_mem)) return false;
     if (!create_buf(dev, (VkDeviceSize)SmRasterEngine::MAX_AUX_SLOTS * sizeof(SmXfbDrawMeta),
@@ -1125,7 +1131,8 @@ void sm_destroy_raster_engine(SmDevice* dev) {
     dev->fn.DeviceWaitIdle(dev->real_dev);
     sm_hopper_destroy(dev);
     auto dpipe = [&](VkPipeline& p) { if (p) { dev->fn.DestroyPipeline(dev->real_dev, p, nullptr); p = VK_NULL_HANDLE; } };
-    dpipe(R.clear_pipe); dpipe(R.bin_pipe); dpipe(R.bin_bda_pipe); dpipe(R.prim_bin_pipe); dpipe(R.fine_pipe); dpipe(R.ind_prep_pipe); dpipe(R.idx_scan_pipe);
+    dpipe(R.clear_pipe); dpipe(R.bin_pipe); dpipe(R.bin_bda_pipe); dpipe(R.prim_bin_pipe); dpipe(R.fine_pipe); dpipe(R.ind_prep_pipe); dpipe(R.mdi_compact_pipe); dpipe(R.idx_scan_pipe);
+    if (R.mdi_compact_pl) { dev->fn.DestroyPipelineLayout(dev->real_dev, R.mdi_compact_pl, nullptr); R.mdi_compact_pl = VK_NULL_HANDLE; }
     dpipe(R.depth_only_pipe); dpipe(R.blit_pipe); dpipe(R.hiz_update_pipe); dpipe(R.xfb_pipe); dpipe(R.null_fs_occ_pipe);
     if (R.idx_scan_pl)    { dev->fn.DestroyPipelineLayout(dev->real_dev, R.idx_scan_pl, nullptr); R.idx_scan_pl = VK_NULL_HANDLE; }
     if (R.idx_scan_dsl)   { dev->fn.DestroyDescriptorSetLayout(dev->real_dev, R.idx_scan_dsl, nullptr); R.idx_scan_dsl = VK_NULL_HANDLE; }

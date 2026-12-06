@@ -380,6 +380,10 @@ struct SmImage {
     bool stencil_layout_inited = false;
     bool direct_storage_ok = false;
     bool is_aliased = false;
+    bool has_mem_alias_overlap = false; // true ONLY when another live image overlaps [bound_off, bound_off+bound_size) on bound_mem
+    VkDeviceMemory bound_mem = VK_NULL_HANDLE;
+    VkDeviceSize bound_off = 0;
+    VkDeviceSize bound_size = 0;
     bool ever_bound_in_ds = false;
     bool real_layout_inited = false;
     bool real_img_dirty_external = true;
@@ -1111,6 +1115,8 @@ struct SmRasterEngine {
     VkDescriptorSetLayout ind_prep_dsl = VK_NULL_HANDLE;
     VkPipelineLayout ind_prep_pl = VK_NULL_HANDLE;
     VkPipeline ind_prep_pipe = VK_NULL_HANDLE;
+    VkPipelineLayout mdi_compact_pl = VK_NULL_HANDLE;
+    VkPipeline mdi_compact_pipe = VK_NULL_HANDLE;
 
     VkDescriptorSetLayout depth_only_dsl = VK_NULL_HANDLE;
     VkPipelineLayout depth_only_pl = VK_NULL_HANDLE;
@@ -1156,6 +1162,7 @@ struct SmRasterEngine {
     VkBufferView          dummy_tbuf[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
     uint64_t              dummy_buf_bda = 0;
     VkBuffer              bindless_mat_buf = VK_NULL_HANDLE;
+    uint64_t              bindless_mat_bda = 0;
     VkDeviceMemory        bindless_mat_mem = VK_NULL_HANDLE;
     SmBindlessMatEntry*   bindless_mat_ptr = nullptr;
     VkBuffer              mega_meta_buf = VK_NULL_HANDLE;
@@ -1214,8 +1221,8 @@ struct SmRasterEngine {
     VkBuffer tess_ubo_buf = VK_NULL_HANDLE;    VkDeviceMemory tess_ubo_mem = VK_NULL_HANDLE; void* tess_ubo_ptr = nullptr;
     VkBuffer fs_ubo_buf = VK_NULL_HANDLE;      VkDeviceMemory fs_ubo_mem = VK_NULL_HANDLE; void* fs_ubo_ptr = nullptr;
     VkBuffer clr_ubo_buf = VK_NULL_HANDLE;     VkDeviceMemory clr_ubo_mem = VK_NULL_HANDLE; void* clr_ubo_ptr = nullptr;
-    VkBuffer batch_push_buf = VK_NULL_HANDLE;  VkDeviceMemory batch_push_mem = VK_NULL_HANDLE; void* batch_push_ptr = nullptr;
-    VkBuffer batch_dyn_off_buf = VK_NULL_HANDLE; VkDeviceMemory batch_dyn_off_mem = VK_NULL_HANDLE; uint32_t* batch_dyn_off_ptr = nullptr;
+    VkBuffer batch_push_buf = VK_NULL_HANDLE;  VkDeviceMemory batch_push_mem = VK_NULL_HANDLE; void* batch_push_ptr = nullptr; uint64_t batch_push_bda = 0;
+    VkBuffer batch_dyn_off_buf = VK_NULL_HANDLE; VkDeviceMemory batch_dyn_off_mem = VK_NULL_HANDLE; uint32_t* batch_dyn_off_ptr = nullptr; uint64_t batch_dyn_off_bda = 0;
     VkBuffer xfb_state_buf = VK_NULL_HANDLE;   VkDeviceMemory xfb_state_mem = VK_NULL_HANDLE;
     VkBuffer xfb_meta_buf = VK_NULL_HANDLE;    VkDeviceMemory xfb_meta_mem = VK_NULL_HANDLE; void* xfb_meta_ptr = nullptr;
     std::atomic<uint32_t> batch_meta_cursor{0};
@@ -1424,6 +1431,7 @@ struct SmDevice {
     std::atomic<uint32_t> idx_cache_epoch{1};
     std::atomic<uint32_t> bda_write_epoch{1};
     std::vector<SmImage*> storage_images;
+    std::vector<SmImage*> aliased_images; // protected by dev->mtx; exact memory-range overlap tracking for DX12 Placed Resources
     bool has_bda = false;
     bool has_tbuf_bindless = false;
     bool has_storage_write_no_fmt = false;
@@ -1513,6 +1521,14 @@ struct SmBatchedDraw {
 struct SmDrawBatch {
     bool active = false;
     bool is_indirect = false;
+    bool is_mdi_gpu_compact = false;
+    bool mdi_indexed = false;
+    uint64_t mdi_ind_bda = 0;
+    uint64_t mdi_cnt_bda = 0;
+    uint32_t mdi_draw_count = 0;
+    uint32_t mdi_base_draw_id = 0;
+    uint32_t mdi_stride_words = 0;
+    uint32_t mdi_vslot_base = 0;
     bool fs_has_discard = false;
     bool is_blend_peel = false;
     bool eff_dtest = false;

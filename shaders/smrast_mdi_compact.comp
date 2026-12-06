@@ -1,0 +1,297 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+
+// smrast_mdi_compact.comp — Zero-CPU-Loop GPU Multi-Draw-Indirect Stream Compaction
+// Processes up to 2,048 draws from a single vkCmdDraw(Indexed)Indirect(Count) call in ONE
+// 256-thread compute dispatch via 64-bit BDA:
+//   - Reads countBuf[countOff] (if present) and skips all culled/empty (cv==0 || ic==0) draws
+//   - Preserves 100% strict draw_id ordering via Hillis-Steele shared-memory exclusive scan
+//   - Clones template SmMegaDrawMeta (128B), SmVsParamsUBO (256B), and optional batched
+//     push/dyn/bindless material entries ONLY for surviving draws
+//   - Pads tail SmMegaDrawMeta prefix-end entries so existing VS/Bin/Hopper-PTX kernels work unmodified
+//   - Emits 0 workgroups to VS/Bin/Fine/FS when all draws in the chunk are culled!
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32RoRef { uint d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer U32RwRef          { uint d[]; };
+
+layout(push_constant, scalar) uniform MdiCompactPC {
+    uint64_t ind_bda;          // base BDA of indirect buffer + byte offset of draw 0 of this chunk
+    uint64_t count_bda;        // BDA of count uint32 (0 if no count buffer)
+    uint64_t mega_meta_bda;    // base BDA of mega_meta_buf
+    uint64_t vs_ubo_bda;       // base BDA of vs_ubo_buf
+    uint64_t tile_count_bda;   // base BDA of S.tile_count_buf
+    uint64_t disp_cmds_bda;    // base BDA of S.ind_disp_buf
+    uint64_t batch_push_bda;   // base BDA of batch_push_buf (0 if unused)
+    uint64_t batch_dyn_bda;    // base BDA of batch_dyn_off_buf (0 if unused)
+    uint64_t bindless_mat_bda; // base BDA of bindless_mat_buf (0 if unused)
+    uint meta_base;            // template & compacted output start index in SmMegaDrawMeta[]
+    uint vslot_base;           // template & compacted output start index in SmVsParamsUBO[] (contiguous!)
+    uint bp_base;              // template & compacted output start index in batch material buffers
+    uint mdi_count;            // number of draws in this chunk (1..2048)
+    uint mdi_base_draw_id;     // starting gl_DrawID of this chunk
+    uint ind_stride_words;     // stride in uint32 words
+    uint packed_cfg;           // bit0=indexed, [8:1]=topo, [16:9]=icp, bit17=copy_push, bit18=copy_dyn, bit19=copy_bl_mat, bit20=fs_has_discard
+    uint max_draw_verts;       // cap_verts
+    uint max_draw_tris;        // cap_tris
+    uint meta_idx;             // tiles_x * tiles_y
+} pc;
+
+shared uint s_meta_tmpl[32];
+shared uint s_ubo_tmpl[64];
+shared uint s_push_tmpl[32];
+shared uint s_bl_tmpl[64];
+shared uint s_dyn_tmpl;
+shared uint s_act[256];
+shared uint s_v[256];
+shared uint s_t[256];
+
+void compute_counts(uint count_v_or_i, uint inst_count, uint topo, uint icp, uint max_v, uint max_t,
+                    out uint total_verts, out uint total_tris, out uint tpi, out uint vpi) {
+    if (count_v_or_i > 0x08000000u || inst_count > 0x01000000u) {
+        count_v_or_i = 0u;
+        inst_count = 0u;
+    }
+    icp = max(1u, icp);
+    tpi = 0u; vpi = 0u;
+    if (inst_count > 0u) {
+        if (topo == 0u && count_v_or_i >= 3u)                  { tpi = count_v_or_i / 3u;       vpi = tpi * 3u; }
+        else if ((topo == 1u || topo == 2u) && count_v_or_i >= 3u) { tpi = count_v_or_i - 2u;   vpi = count_v_or_i; }
+        else if (topo == 3u && count_v_or_i >= 2u)             { tpi = count_v_or_i / 2u;       vpi = tpi * 2u; }
+        else if (topo == 4u && count_v_or_i >= 2u)             { tpi = count_v_or_i - 1u;       vpi = count_v_or_i; }
+        else if (topo == 5u && count_v_or_i >= 1u)             { tpi = count_v_or_i;            vpi = count_v_or_i; }
+        else if (topo == 6u && count_v_or_i >= 4u)             { tpi = count_v_or_i / 4u;       vpi = tpi * 4u; }
+        else if (topo == 7u && count_v_or_i >= 4u)             { tpi = count_v_or_i - 3u;       vpi = count_v_or_i; }
+        else if (topo == 8u && count_v_or_i >= 6u)             { tpi = count_v_or_i / 6u;       vpi = tpi * 6u; }
+        else if (topo == 9u && count_v_or_i >= 6u)             { tpi = (count_v_or_i - 4u) / 2u; vpi = count_v_or_i; }
+        else if (topo == 10u && count_v_or_i >= icp)           { tpi = count_v_or_i / icp;      vpi = tpi * icp; }
+    }
+    total_verts = 0u; total_tris = 0u;
+    if (tpi > 0u && vpi > 0u) {
+        uint max_iv = max_v / vpi;
+        uint max_it = max_t / tpi;
+        uint max_i  = min(max_iv, max_it);
+        if (max_i == 0u) {
+            total_verts = min(vpi, max_v);
+            total_tris  = min(tpi, max_t);
+        } else {
+            uint eff_i = min(inst_count, max_i);
+            total_verts = vpi * eff_i;
+            total_tris  = tpi * eff_i;
+        }
+    }
+}
+
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+    U32RwRef meta_buf = U32RwRef(pc.mega_meta_bda);
+    U32RwRef ubo_buf  = U32RwRef(pc.vs_ubo_bda);
+    U32RwRef tile_cnt = U32RwRef(pc.tile_count_bda);
+    U32RwRef disp_cmd = U32RwRef(pc.disp_cmds_bda);
+
+    bool is_indexed  = (pc.packed_cfg & 1u) != 0u;
+    uint topo        = (pc.packed_cfg >> 1u) & 0xFFu;
+    uint icp         = (pc.packed_cfg >> 9u) & 0xFFu;
+    bool copy_push   = ((pc.packed_cfg & (1u << 17u)) != 0u) && (pc.batch_push_bda != 0ul);
+    bool copy_dyn    = ((pc.packed_cfg & (1u << 18u)) != 0u) && (pc.batch_dyn_bda != 0ul);
+    bool copy_bl_mat = ((pc.packed_cfg & (1u << 19u)) != 0u) && (pc.bindless_mat_bda != 0ul);
+
+    // 1. Load templates into SMEM before overwriting slot 0
+    if (lid < 32u) s_meta_tmpl[lid] = meta_buf.d[pc.meta_base * 32u + lid];
+    if (lid < 64u) s_ubo_tmpl[lid]  = ubo_buf.d[pc.vslot_base * 64u + lid];
+    if (copy_push && lid < 32u)   s_push_tmpl[lid] = U32RwRef(pc.batch_push_bda).d[pc.bp_base * 32u + lid];
+    if (copy_bl_mat && lid < 64u) s_bl_tmpl[lid]   = U32RwRef(pc.bindless_mat_bda).d[pc.bp_base * 64u + lid];
+    if (copy_dyn && lid == 0u)    s_dyn_tmpl       = U32RwRef(pc.batch_dyn_bda).d[pc.bp_base];
+
+    // Inline reset of tile meta, active-tile header, peel headers, WS cursors & VS run cursor #0
+    if (lid == 0u) {
+        tile_cnt.d[pc.meta_idx + 0u] = 0u;
+        tile_cnt.d[pc.meta_idx + 1u] = 0u;
+        disp_cmd.d[8u] = 0u;  disp_cmd.d[9u] = 1u;  disp_cmd.d[10u] = 1u; disp_cmd.d[11u] = 0u;
+        disp_cmd.d[12u] = 0u; disp_cmd.d[13u] = 0u; disp_cmd.d[14u] = 0u; disp_cmd.d[15u] = 0u;
+        disp_cmd.d[4256u] = 0u; // SM_DC_WS_MEGA_VS_BASE[0]
+    }
+    if (lid < 36u) {
+        uint pv = ((lid & 3u) == 1u || (lid & 3u) == 2u) ? 1u : 0u;
+        disp_cmd.d[4184u + lid] = pv;
+        if (lid < 32u) disp_cmd.d[4832u + lid] = pv;
+    }
+    if (lid < 32u) {
+        disp_cmd.d[4224u + lid] = (lid == 29u || lid == 30u) ? 1u : 0u;
+    }
+    barrier();
+
+    // 2. Determine active count in this chunk from optional count_bda
+    uint chunk_cnt = min(pc.mdi_count, 2048u);
+    uint eff_cnt = chunk_cnt;
+    if (pc.count_bda != 0ul) {
+        uint total_cnt = U32RoRef(pc.count_bda).d[0];
+        eff_cnt = (total_cnt > pc.mdi_base_draw_id) ? min(chunk_cnt, total_cnt - pc.mdi_base_draw_id) : 0u;
+    }
+
+    uint per_t = (chunk_cnt + 255u) >> 8u; // 1..8 draws per thread
+    uint i0 = lid * per_t;
+    uint i1 = min(i0 + per_t, eff_cnt);
+
+    uint loc_v[8], loc_t[8], loc_tpi[8], loc_vpi[8];
+    uint loc_fv[8], loc_fi[8], loc_vo[8], loc_finst[8], loc_did[8];
+    uint sum_act = 0u, sum_v = 0u, sum_t = 0u;
+
+    U32RoRef ind_buf = U32RoRef(pc.ind_bda);
+    for (uint k = 0u; k < 8u; ++k) {
+        uint idx = i0 + k;
+        if (idx >= i1) { loc_v[k] = 0u; loc_t[k] = 0u; continue; }
+        uint w = idx * pc.ind_stride_words;
+        uint cv = ind_buf.d[w + 0u];
+        uint ic = ind_buf.d[w + 1u];
+        if (cv == 0u || ic == 0u) {
+            loc_v[k] = 0u; loc_t[k] = 0u;
+            continue;
+        }
+        uint fv = ind_buf.d[w + 2u];
+        uint vo = 0u, finst = 0u;
+        if (is_indexed) {
+            vo    = ind_buf.d[w + 3u];
+            finst = ind_buf.d[w + 4u];
+        } else {
+            finst = ind_buf.d[w + 3u];
+        }
+        uint tv, tt, tpi, vpi;
+        compute_counts(cv, ic, topo, icp, pc.max_draw_verts, pc.max_draw_tris, tv, tt, tpi, vpi);
+        loc_v[k] = tv; loc_t[k] = tt; loc_tpi[k] = tpi; loc_vpi[k] = vpi;
+        loc_fv[k] = !is_indexed ? fv : 0u;
+        loc_fi[k] =  is_indexed ? fv : 0u;
+        loc_vo[k] = vo;
+        loc_finst[k] = finst;
+        loc_did[k] = pc.mdi_base_draw_id + idx;
+        if (tv > 0u && tt > 0u) {
+            sum_act++;
+            sum_v += tv;
+            sum_t += tt;
+        }
+    }
+
+    // 3. Hillis-Steele exclusive prefix sum across 256 threads (strict original draw_id order!)
+    s_act[lid] = sum_act;
+    s_v[lid]   = sum_v;
+    s_t[lid]   = sum_t;
+    barrier();
+    for (uint off = 1u; off < 256u; off <<= 1u) {
+        uint pa = (lid >= off) ? s_act[lid - off] : 0u;
+        uint pv = (lid >= off) ? s_v[lid - off]   : 0u;
+        uint pt = (lid >= off) ? s_t[lid - off]   : 0u;
+        barrier();
+        s_act[lid] += pa;
+        s_v[lid]   += pv;
+        s_t[lid]   += pt;
+        barrier();
+    }
+
+    uint total_act = s_act[255u];
+    uint total_v   = min(s_v[255u], pc.max_draw_verts);
+    uint total_t   = min(s_t[255u], pc.max_draw_tris);
+
+    uint my_slot  = s_act[lid] - sum_act;
+    uint my_v_off = s_v[lid]   - sum_v;
+    uint my_t_off = s_t[lid]   - sum_t;
+
+    // 4. Write ONLY surviving non-empty draws into compacted [meta_base .. meta_base + total_act - 1]
+    for (uint k = 0u; k < 8u; ++k) {
+        uint idx = i0 + k;
+        if (idx >= i1) break;
+        uint tv = loc_v[k];
+        uint tt = loc_t[k];
+        if (tv == 0u || tt == 0u) continue;
+        uint vb = min(my_v_off, pc.max_draw_verts);
+        uint tb = min(my_t_off, pc.max_draw_tris);
+        if (vb >= pc.max_draw_verts || tv > pc.max_draw_verts - vb ||
+            tb >= pc.max_draw_tris  || tt > pc.max_draw_tris  - tb) {
+            tv = 0u; tt = 0u;
+        }
+        my_v_off = vb + tv;
+        my_t_off = tb + tt;
+
+        uint slot_k = my_slot++;
+        uint out_m  = (pc.meta_base + slot_k) * 32u;
+        uint out_vs = pc.vslot_base + slot_k;
+        uint out_u  = out_vs * 64u;
+        uint out_bp = pc.bp_base + slot_k;
+
+        for (uint w = 0u; w < 23u; ++w) {
+            meta_buf.d[out_m + w] = (w == 3u) ? out_vs : s_meta_tmpl[w];
+        }
+        meta_buf.d[out_m + 23u] = tv;
+        meta_buf.d[out_m + 24u] = tt;
+        meta_buf.d[out_m + 25u] = max(loc_tpi[k], 1u);
+        meta_buf.d[out_m + 26u] = max(loc_vpi[k], 1u);
+        meta_buf.d[out_m + 27u] = vb;
+        meta_buf.d[out_m + 28u] = tb;
+        meta_buf.d[out_m + 29u] = tb + tt;
+        meta_buf.d[out_m + 30u] = vb + tv;
+        meta_buf.d[out_m + 31u] = out_bp;
+
+        for (uint w = 0u; w < 34u; ++w) {
+            uint val = s_ubo_tmpl[w];
+            if      (w == 0u)  val = tv;
+            else if (w == 1u)  val = loc_fv[k];
+            else if (w == 2u)  val = loc_finst[k];
+            else if (w == 4u)  val = loc_fi[k];
+            else if (w == 5u)  val = loc_vo[k];
+            else if (w == 16u) val = max(loc_vpi[k], 1u);
+            else if (w == 19u) val = vb;
+            else if (w == 29u) val = loc_did[k];
+            else if (w == 31u && (copy_push || copy_bl_mat)) val = out_bp;
+            else if (w == 33u) val = out_vs;
+            ubo_buf.d[out_u + w] = val;
+        }
+        if (slot_k > 0u) {
+            if (copy_push) {
+                U32RwRef pb = U32RwRef(pc.batch_push_bda);
+                for (uint w = 0u; w < 32u; ++w) pb.d[out_bp * 32u + w] = s_push_tmpl[w];
+            }
+            if (copy_dyn) {
+                U32RwRef db = U32RwRef(pc.batch_dyn_bda);
+                db.d[out_bp] = s_dyn_tmpl;
+            }
+            if (copy_bl_mat) {
+                U32RwRef bb = U32RwRef(pc.bindless_mat_bda);
+                for (uint w = 0u; w < 64u; ++w) bb.d[out_bp * 64u + w] = s_bl_tmpl[w];
+            }
+        }
+    }
+
+    // 5. Cooperatively pad tail prefix-end slots [total_act .. chunk_cnt - 1]
+    for (uint s = total_act + lid; s < chunk_cnt; s += 256u) {
+        uint out_m = (pc.meta_base + s) * 32u;
+        meta_buf.d[out_m + 23u] = 0u;
+        meta_buf.d[out_m + 24u] = 0u;
+        meta_buf.d[out_m + 25u] = 1u;
+        meta_buf.d[out_m + 26u] = 1u;
+        meta_buf.d[out_m + 27u] = total_v;
+        meta_buf.d[out_m + 28u] = total_t;
+        meta_buf.d[out_m + 29u] = total_t;
+        meta_buf.d[out_m + 30u] = total_v;
+    }
+
+    // 6. Emit final indirect dispatch args for VS & Bin (0 workgroups if 100% culled!)
+    if (lid == 255u) {
+        disp_cmd.d[12u]   = total_v;
+        disp_cmd.d[13u]   = total_t;
+        disp_cmd.d[4229u] = total_t; // SM_DC_MEGA_TOTAL_TRIS
+        disp_cmd.d[4230u] = total_v; // SM_DC_MEGA_TOTAL_VERTS
+        uint bin_wgs = min((total_t + 63u) >> 6u, 624u);
+        uint vs_wgs  = min((total_v + 127u) >> 7u, 624u);
+        disp_cmd.d[4244u] = bin_wgs;
+        disp_cmd.d[4245u] = (bin_wgs > 0u) ? 1u : 0u;
+        disp_cmd.d[4246u] = (bin_wgs > 0u) ? 1u : 0u;
+        disp_cmd.d[4247u] = 0u;
+        disp_cmd.d[4248u] = vs_wgs;
+        disp_cmd.d[4249u] = (vs_wgs > 0u) ? 1u : 0u;
+        disp_cmd.d[4250u] = (vs_wgs > 0u) ? 1u : 0u;
+        disp_cmd.d[4251u] = 0u;
+    }
+}
