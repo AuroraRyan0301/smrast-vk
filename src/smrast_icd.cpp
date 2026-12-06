@@ -2089,10 +2089,15 @@ static inline void sm_disable_idx_cache(SmBuffer* sb, const char* /*why*/, VkDev
 }
 static inline void sm_record_mem_props(SmDevice* dev, const VkMemoryAllocateInfo* a, VkDeviceMemory m) {
     if (!dev || !dev->pd || !a || m == VK_NULL_HANDLE) return;
+    VkMemoryPropertyFlags pf = 0;
     if (a->memoryTypeIndex < dev->pd->mem_props.memoryTypeCount) {
-        VkMemoryPropertyFlags pf = dev->pd->mem_props.memoryTypes[a->memoryTypeIndex].propertyFlags;
+        pf = dev->pd->mem_props.memoryTypes[a->memoryTypeIndex].propertyFlags;
         std::lock_guard<std::mutex> lk(dev->mtx);
         dev->mem_props_map[m] = pf;
+    }
+    if (__builtin_expect(g_sm_calllog_enabled, 0)) {
+        sm_calllog_on_alloc_memory(m, a->allocationSize, a->memoryTypeIndex,
+            (pf & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ? 1u : 0u);
     }
 }
 
@@ -2189,12 +2194,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_AllocateMemory(VkDevice d, const VkMemo
     VkResult r = dev->fn.AllocateMemory(dev->real_dev, &mai, c, m);
     if (r == VK_SUCCESS && m) {
         sm_record_mem_props(dev, a, *m);
-        if (__builtin_expect(g_sm_calllog_enabled, 0)) {
-            uint32_t mti = a ? a->memoryTypeIndex : 0u;
-            uint32_t hv = (mti < dev->pd->mem_props.memoryTypeCount &&
-                (dev->pd->mem_props.memoryTypes[mti].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) ? 1u : 0u;
-            sm_calllog_on_alloc_memory(*m, a ? a->allocationSize : 0, mti, hv);
-        }
     }
     return r;
 }
