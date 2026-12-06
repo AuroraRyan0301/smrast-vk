@@ -298,27 +298,43 @@ void sm_tap_destroy_device(SmDevice* dev) {
 
 void sm_tap_on_begin_rp(SmCommandBuffer* scb) {
     int mode = g_sm_tap_mode.load(std::memory_order_acquire);
-    if (mode == 0 || !scb || !scb->cur_rp || !scb->cur_fb) return;
+    if (mode == 0 || !scb) return;
+    if (!scb->in_dyn_rendering && (!scb->cur_rp || !scb->cur_fb)) return;
     std::lock_guard<std::mutex> lk(g_tap.mtx);
     TapRpLog log{};
     log.rp_idx = g_tap.next_rp_idx++;
-    log.width = scb->cur_rp_area.extent.width;
-    log.height = scb->cur_rp_area.extent.height;
-    const auto* rp = scb->cur_rp;
-    const auto* fb = scb->cur_fb;
-    uint32_t cc = std::min(rp->color_attach_count, (uint32_t)SM_MAX_MRT);
-    log.color_count = cc;
-    for (uint32_t i = 0; i < cc; ++i) {
-        int aidx = rp->color_attach_idxs[i];
-        if (aidx >= 0 && (size_t)aidx < fb->attachments.size() && fb->attachments[aidx] && fb->attachments[aidx]->image) {
-            SmImage* im = fb->attachments[aidx]->image;
-            log.color_fmts[i] = im->format;
-            log.color_swapchain[i] = im->is_swapchain;
+    if (scb->in_dyn_rendering) {
+        log.width = scb->dyn_w;
+        log.height = scb->dyn_h;
+        uint32_t cc = std::min(scb->dyn_col_count, (uint32_t)SM_MAX_MRT);
+        log.color_count = cc;
+        for (uint32_t i = 0; i < cc; ++i) {
+            SmImage* im = scb->dyn_col_imgs[i];
+            if (im) {
+                log.color_fmts[i] = im->format;
+                log.color_swapchain[i] = im->is_swapchain;
+            }
         }
-    }
-    if (rp->depth_attach_idx >= 0 && (size_t)rp->depth_attach_idx < fb->attachments.size() &&
-        fb->attachments[rp->depth_attach_idx] && fb->attachments[rp->depth_attach_idx]->image) {
-        log.depth_fmt = fb->attachments[rp->depth_attach_idx]->image->format;
+        if (scb->dyn_dep_img) log.depth_fmt = scb->dyn_dep_img->format;
+    } else {
+        log.width = scb->cur_rp_area.extent.width;
+        log.height = scb->cur_rp_area.extent.height;
+        const auto* rp = scb->cur_rp;
+        const auto* fb = scb->cur_fb;
+        uint32_t cc = std::min(rp->color_attach_count, (uint32_t)SM_MAX_MRT);
+        log.color_count = cc;
+        for (uint32_t i = 0; i < cc; ++i) {
+            int aidx = rp->color_attach_idxs[i];
+            if (aidx >= 0 && (size_t)aidx < fb->attachments.size() && fb->attachments[aidx] && fb->attachments[aidx]->image) {
+                SmImage* im = fb->attachments[aidx]->image;
+                log.color_fmts[i] = im->format;
+                log.color_swapchain[i] = im->is_swapchain;
+            }
+        }
+        if (rp->depth_attach_idx >= 0 && (size_t)rp->depth_attach_idx < fb->attachments.size() &&
+            fb->attachments[rp->depth_attach_idx] && fb->attachments[rp->depth_attach_idx]->image) {
+            log.depth_fmt = fb->attachments[rp->depth_attach_idx]->image->format;
+        }
     }
     scb->tap_rp_idx = log.rp_idx;
     g_tap.rps.push_back(std::move(log));
@@ -342,7 +358,7 @@ bool sm_tap_on_draw(SmCommandBuffer* scb, uint32_t vert_or_idx_cnt, uint32_t ins
     {
         std::lock_guard<std::mutex> lk(g_tap.mtx);
         if (g_tap.preui_first_fs != 0 && sp->fs_spv_hash == g_tap.preui_first_fs &&
-            !g_tap.preui_captured_this_frame && scb->cur_rp && scb->cur_fb) {
+            !g_tap.preui_captured_this_frame && (scb->in_dyn_rendering || (scb->cur_rp && scb->cur_fb))) {
             g_tap.preui_captured_this_frame = true;
             do_preui = true;
         }
@@ -350,11 +366,15 @@ bool sm_tap_on_draw(SmCommandBuffer* scb, uint32_t vert_or_idx_cnt, uint32_t ins
     if (do_preui) {
         if (flush_fn) flush_fn(scb, false);
         std::lock_guard<std::mutex> lk(g_tap.mtx);
-        int aidx = (scb->cur_rp->color_attach_count > 0) ? scb->cur_rp->color_attach_idxs[0] : -1;
-        if (aidx >= 0 && (size_t)aidx < scb->cur_fb->attachments.size() && scb->cur_fb->attachments[aidx]) {
-            SmImage* im = scb->cur_fb->attachments[aidx]->image;
-            record_image_copy_locked(scb, im, scb->tap_rp_idx, 0xFFFEu, false, "preui");
+        SmImage* im = nullptr;
+        if (scb->in_dyn_rendering) {
+            im = (scb->dyn_col_count > 0) ? scb->dyn_col_imgs[0] : nullptr;
+        } else if (scb->cur_rp && scb->cur_fb) {
+            int aidx = (scb->cur_rp->color_attach_count > 0) ? scb->cur_rp->color_attach_idxs[0] : -1;
+            if (aidx >= 0 && (size_t)aidx < scb->cur_fb->attachments.size() && scb->cur_fb->attachments[aidx])
+                im = scb->cur_fb->attachments[aidx]->image;
         }
+        if (im) record_image_copy_locked(scb, im, scb->tap_rp_idx, 0xFFFEu, false, "preui");
     }
 
     std::lock_guard<std::mutex> lk(g_tap.mtx);
@@ -381,16 +401,34 @@ bool sm_tap_on_draw(SmCommandBuffer* scb, uint32_t vert_or_idx_cnt, uint32_t ins
 
 void sm_tap_on_end_rp(SmCommandBuffer* scb) {
     int mode = g_sm_tap_mode.load(std::memory_order_acquire);
-    if (mode == 0 || !scb || !scb->cur_rp || !scb->cur_fb) return;
+    if (mode == 0 || !scb) return;
+    if (!scb->in_dyn_rendering && (!scb->cur_rp || !scb->cur_fb)) return;
 
     std::lock_guard<std::mutex> lk(g_tap.mtx);
     uint32_t rp_idx = scb->tap_rp_idx;
     if (rp_idx >= g_tap.rps.size()) return;
     auto& log = g_tap.rps[rp_idx];
 
-    const auto* rp = scb->cur_rp;
-    const auto* fb = scb->cur_fb;
-    uint32_t cc = std::min(rp->color_attach_count, (uint32_t)SM_MAX_MRT);
+    SmImage* col_imgs[SM_MAX_MRT]{};
+    SmImage* dim = nullptr;
+    uint32_t cc = 0;
+    if (scb->in_dyn_rendering) {
+        cc = std::min(scb->dyn_col_count, (uint32_t)SM_MAX_MRT);
+        for (uint32_t i = 0; i < cc; ++i) col_imgs[i] = scb->dyn_col_imgs[i];
+        dim = scb->dyn_dep_img;
+    } else {
+        const auto* rp = scb->cur_rp;
+        const auto* fb = scb->cur_fb;
+        cc = std::min(rp->color_attach_count, (uint32_t)SM_MAX_MRT);
+        for (uint32_t i = 0; i < cc; ++i) {
+            int aidx = rp->color_attach_idxs[i];
+            if (aidx >= 0 && (size_t)aidx < fb->attachments.size() && fb->attachments[aidx])
+                col_imgs[i] = fb->attachments[aidx]->image;
+        }
+        if (rp->depth_attach_idx >= 0 && (size_t)rp->depth_attach_idx < fb->attachments.size() && fb->attachments[rp->depth_attach_idx])
+            dim = fb->attachments[rp->depth_attach_idx]->image;
+    }
+
     for (uint32_t i = 0; i < cc; ++i) log.color_wrote[i] = scb->pass_wrote_col[i];
     log.depth_wrote = scb->pass_wrote_dep;
 
@@ -403,9 +441,7 @@ void sm_tap_on_end_rp(SmCommandBuffer* scb) {
 
     for (uint32_t i = 0; i < cc; ++i) {
         if (!scb->pass_wrote_col[i] && !dump_preui && !dump_gbuf) continue;
-        int aidx = rp->color_attach_idxs[i];
-        if (aidx < 0 || (size_t)aidx >= fb->attachments.size() || !fb->attachments[aidx]) continue;
-        SmImage* im = fb->attachments[aidx]->image;
+        SmImage* im = col_imgs[i];
         if (!im || im->extent.width < 640u) continue;
         char tag[32];
         if (dump_preui && i == 0) snprintf(tag, sizeof(tag), "preui");
@@ -414,14 +450,10 @@ void sm_tap_on_end_rp(SmCommandBuffer* scb) {
         record_image_copy_locked(scb, im, rp_idx, i, false, tag);
     }
 
-    if ((dump_all || dump_gbuf) && rp->depth_attach_idx >= 0 &&
-        (size_t)rp->depth_attach_idx < fb->attachments.size() && fb->attachments[rp->depth_attach_idx]) {
-        SmImage* dim = fb->attachments[rp->depth_attach_idx]->image;
-        if (dim && dim->extent.width >= 640u && (scb->pass_wrote_dep || dump_gbuf)) {
-            char tag[32];
-            snprintf(tag, sizeof(tag), dump_gbuf ? "gbuf_depth" : "rp%03u_depth", rp_idx);
-            record_image_copy_locked(scb, dim, rp_idx, 0xFFFFu, true, tag);
-        }
+    if ((dump_all || dump_gbuf) && dim && dim->extent.width >= 640u && (scb->pass_wrote_dep || dump_gbuf)) {
+        char tag[32];
+        snprintf(tag, sizeof(tag), dump_gbuf ? "gbuf_depth" : "rp%03u_depth", rp_idx);
+        record_image_copy_locked(scb, dim, rp_idx, 0xFFFFu, true, tag);
     }
 }
 

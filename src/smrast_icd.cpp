@@ -9029,6 +9029,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdBeginRendering(VkCommandBuffer cb, const
             scb->dyn_col_imgs[0] ? (int)scb->dyn_col_imgs[0]->is_swapchain : 0,
             clear_mask, (ri->colorAttachmentCount > 0 && ri->pColorAttachments) ? (int)ri->pColorAttachments[0].loadOp : -1);
     sm_begin_pass_clear_mrt(scb, scb->dyn_col_imgs, scb->dyn_dep_img, scb->dyn_w, scb->dyn_h, clear_mask, clear_words, clear_depth, clear_stencil);
+    if (__builtin_expect(g_sm_tap_enabled, 0)) sm_tap_on_begin_rp(scb);
 }
 
 static VKAPI_ATTR void VKAPI_CALL sm_CmdEndRendering(VkCommandBuffer cb) {
@@ -9038,7 +9039,8 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdEndRendering(VkCommandBuffer cb) {
     if (scb->is_secondary) { SmSecCmd c{}; c.type = SmSecCmd::END_REND; scb->sec_cmds.push_back(std::move(c)); return; }
     // v2.0 Pillar A: Cross-RP Batch Coalescing for back-to-back linear_aliased Dynamic Rendering passes!
     bool can_defer_rp = false;
-    if (sm_cross_rp_enabled(scb) && scb->in_dyn_rendering && !scb->dyn_suspending && scb->cur_view_mask == 0u &&
+    if (sm_cross_rp_enabled(scb) && !(__builtin_expect(g_sm_tap_enabled, 0) && g_sm_tap_mode.load(std::memory_order_acquire) != 0) &&
+        scb->in_dyn_rendering && !scb->dyn_suspending && scb->cur_view_mask == 0u &&
         !scb->rp_buckets.empty() && scb->rp_pool_reorderable &&
         !scb->batch.active && scb->blend_mats.empty() && !scb->light_batch.active && !scb->pass_wrote_stn) {
         can_defer_rp = true;
@@ -9074,6 +9076,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdEndRendering(VkCommandBuffer cb) {
         return;
     }
     sm_flush_draw_batch(scb);
+    if (__builtin_expect(g_sm_tap_enabled, 0)) sm_tap_on_end_rp(scb);
     if (scb->in_dyn_rendering) {
         SmSyncJob immediate_jobs[12];
         uint32_t njobs = 0;
