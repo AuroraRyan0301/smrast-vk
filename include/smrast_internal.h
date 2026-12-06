@@ -1560,7 +1560,8 @@ struct SmSecCmd {
         SET_PREST, SET_LW, SET_LSTIP, SET_BCONST, BIND_VB, BIND_IB, DRAW, DRAW_IDX,
         DRAW_IND, DRAW_IDX_IND, CLEAR_ATT, BEGIN_Q, END_Q, DISPATCH, DISPATCH_IND, BARRIER,
         BEGIN_REND, END_REND, COPY_IMG_TO_BUF, COPY_BUF_TO_IMG, COPY_BUF,
-        FILL_BUF, UPD_BUF, CLR_COL, CLR_DEP, BLIT_IMG, PUSH_DESC, BIND_VB2_STRIDE
+        FILL_BUF, UPD_BUF, CLR_COL, CLR_DEP, BLIT_IMG, PUSH_DESC, BIND_VB2_STRIDE,
+        BEGIN_RP, END_RP, COPY_IMG
     } type;
     uint32_t u[8] = {0};
     int32_t  i[4] = {0};
@@ -1701,6 +1702,7 @@ struct SmCommandBuffer {
     uint32_t tap_cur_draw_id = 0xFFFFFFFFu;
     bool tap_in_gbuf_rp = false;
     bool dual_mirror = false;
+    bool calllog_mirror = false;
     uint32_t cur_subpass = 0;
     uint32_t cur_view_mask = 0;
     uint32_t cur_view_index = 0;

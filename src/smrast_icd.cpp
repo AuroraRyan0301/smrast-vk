@@ -2189,7 +2189,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_AllocateMemory(VkDevice d, const VkMemo
     VkResult r = dev->fn.AllocateMemory(dev->real_dev, &mai, c, m);
     if (r == VK_SUCCESS && m) {
         sm_record_mem_props(dev, a, *m);
-        if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_alloc_memory(*m, a ? a->allocationSize : 0);
+        if (__builtin_expect(g_sm_calllog_enabled, 0)) {
+            uint32_t mti = a ? a->memoryTypeIndex : 0u;
+            uint32_t hv = (mti < dev->pd->mem_props.memoryTypeCount &&
+                (dev->pd->mem_props.memoryTypes[mti].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) ? 1u : 0u;
+            sm_calllog_on_alloc_memory(*m, a ? a->allocationSize : 0, mti, hv);
+        }
     }
     return r;
 }
@@ -2262,6 +2267,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateBuffer(VkDevice d, const VkBuffer
         dev->live_buf_id[rb] = sb->res_id;
     }
     *out = to_h<VkBuffer>(sb);
+    if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_create_buffer(*out, ci);
     return VK_SUCCESS;
 }
 static inline void sm_invalidate_ds_caches(SmDevice* dev) {
@@ -2333,7 +2339,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_BindBufferMemory(VkDevice d, VkBuffer b
         }
         sb->bound_mem = m;
         sb->bound_off = o;
-        if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_bind_buffer_mem(m, sb->usage, o, sb->size);
+        if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_bind_buffer_mem(b, m, sb->usage, o, sb->size);
         sb->idx_cache_eligible.store(false, std::memory_order_relaxed);
         sb->idx_cache_gen.store(0u, std::memory_order_relaxed);
         // Any non-HOST_VISIBLE DEVICE_LOCAL buffer with INDEX_BUFFER_BIT starts eligible; runtime hooks
@@ -2746,6 +2752,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImage(VkDevice d, const VkImageCr
              ci->extent.width, ci->extent.height, ci->mipLevels, ci->arrayLayers,
              (int)ci->format, (unsigned)ci->usage, (int)ci->tiling, (int)linear_aliased, row_stride_px);
     *out = to_h<VkImage>(si);
+    if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_create_image(*out, ci);
     return VK_SUCCESS;
 }
 static VKAPI_ATTR void VKAPI_CALL sm_DestroyImage(VkDevice d, VkImage i, const VkAllocationCallbacks*) {
@@ -2802,12 +2809,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_BindImageMemory(VkDevice d, VkImage i, 
     auto* si = from_h<SmImage>(i);
     // v1.3/v2.0 Safe Dedicated-Memory Linear-Aliasing / MSAA4: real_img is ALREADY bound to private si->real_img_mem!
     if (si->real_img_mem != VK_NULL_HANDLE) {
+        if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_bind_image_mem(i, m, o);
         return VK_SUCCESS;
     }
     VkResult r = dev->fn.BindImageMemory(dev->real_dev, si->real_img, m, o);
     if (r == VK_SUCCESS && si->linear_aliased && si->attach_buf) {
         r = dev->fn.BindBufferMemory(dev->real_dev, si->attach_buf, m, o);
     }
+    if (r == VK_SUCCESS && __builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_bind_image_mem(i, m, o);
     return r;
 }
 static VKAPI_ATTR void VKAPI_CALL sm_GetImageSubresourceLayout(VkDevice d, VkImage i, const VkImageSubresource* sr, VkSubresourceLayout* l) {
@@ -2890,6 +2899,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImageView(VkDevice d, const VkIma
         dev->live_iview_id[rv] = sv->res_id;
     }
     *out = to_h<VkImageView>(sv);
+    if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_create_image_view(*out, ci);
     return VK_SUCCESS;
 }
 static inline uint32_t sm_bl_alloc_slot(uint32_t& next, uint32_t max_slots, std::deque<uint32_t>& free_q) {
@@ -3150,6 +3160,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateSampler(VkDevice d, const VkSampl
     if (r == VK_SUCCESS && s && *s != VK_NULL_HANDLE) {
         std::lock_guard<std::mutex> lk(dev->mtx);
         dev->live_samp_id[*s] = dev->next_res_id.fetch_add(1, std::memory_order_relaxed);
+        if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_create_sampler(*s, ci);
     }
     return r;
 }
@@ -3452,6 +3463,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDescriptorSetLayout(VkDevice d, c
         if (!promo_bindings.empty()) dev->ubo_arr_dsl_bindings[*out] = std::move(promo_bindings);
         if (!immut_samps.empty()) dev->dsl_immut_samps[*out] = std::move(immut_samps);
     }
+    if (r == VK_SUCCESS && *out && __builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_create_dsl(*out, ci);
     return r;
 }
 static VKAPI_ATTR void VKAPI_CALL sm_DestroyDescriptorSetLayout(VkDevice d, VkDescriptorSetLayout l, const VkAllocationCallbacks* a) {
@@ -3675,6 +3687,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_AllocateDescriptorSets(VkDevice d, cons
         auto& pset = dev->pool_alloc_sets[ai->descriptorPool];
         for (uint32_t i = 0; i < ai->descriptorSetCount; ++i) {
             pset.insert(s[i]);
+            if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_alloc_ds(s[i], ai->pSetLayouts[i]);
             auto it = dev->ubo_arr_dsl_bindings.find(ai->pSetLayouts[i]);
             if (it != dev->ubo_arr_dsl_bindings.end()) {
                 dev->ubo_arr_set_bindings[s[i]] = it->second;
@@ -3702,6 +3715,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_FreeDescriptorSets(VkDevice d, VkDescri
 }
 static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t wc, const VkWriteDescriptorSet* ws, uint32_t cc, const VkCopyDescriptorSet* cs) {
     SmCpuScope _cs_uds(g_sm_cpu_prof.upd_ds_ns, &g_sm_cpu_prof.upd_ds_n);
+    if (__builtin_expect(g_sm_calllog_enabled, 0) && wc > 0 && ws) sm_calllog_on_update_ds(wc, ws);
     auto* dev = reinterpret_cast<SmDevice*>(d);
     const bool any_ubo_arr = dev->has_ubo_arr_sets.load(std::memory_order_acquire);
     // Helper: check if (dstSet, dstBinding) is a promoted bindless/mutable UBO array -> STORAGE_BUFFER
@@ -4396,6 +4410,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreatePipelineLayout(VkDevice d, const 
     dev->fn.CreatePipelineLayout(dev->real_dev, &fci, nullptr, &pl->sm_fs_layout);
 
     *out = to_h<VkPipelineLayout>(pl);
+    if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_create_pipe_layout(*out, ci);
     return VK_SUCCESS;
 }
 static void sm_release_pipeline_layout(SmDevice* dev, SmPipelineLayout* pl) {
@@ -4447,6 +4462,33 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateRenderPass(VkDevice, const VkRend
         rp->depth_attach_idx = rp->subpasses[0].depth_attach_idx;
     }
     *out = to_h<VkRenderPass>(rp);
+    if (__builtin_expect(g_sm_calllog_enabled, 0) && ci) {
+        std::vector<VkAttachmentDescription> atts(ci->attachmentCount);
+        for (uint32_t i = 0; i < ci->attachmentCount; ++i) {
+            const auto& s = ci->pAttachments[i];
+            atts[i] = {s.flags, s.format, s.samples, s.loadOp, s.storeOp, s.stencilLoadOp, s.stencilStoreOp, s.initialLayout, s.finalLayout};
+        }
+        std::vector<std::vector<VkAttachmentReference>> col_refs(ci->subpassCount), inp_refs(ci->subpassCount);
+        std::vector<VkAttachmentReference> dep_refs(ci->subpassCount);
+        std::vector<VkSubpassDescription> sps(ci->subpassCount);
+        for (uint32_t s = 0; s < ci->subpassCount; ++s) {
+            const auto& sp = ci->pSubpasses[s];
+            sps[s].flags = sp.flags; sps[s].pipelineBindPoint = sp.pipelineBindPoint;
+            col_refs[s].resize(sp.colorAttachmentCount);
+            for (uint32_t c = 0; c < sp.colorAttachmentCount; ++c) col_refs[s][c] = {sp.pColorAttachments[c].attachment, sp.pColorAttachments[c].layout};
+            sps[s].colorAttachmentCount = sp.colorAttachmentCount; sps[s].pColorAttachments = col_refs[s].data();
+            inp_refs[s].resize(sp.inputAttachmentCount);
+            for (uint32_t k = 0; k < sp.inputAttachmentCount; ++k) inp_refs[s][k] = {sp.pInputAttachments[k].attachment, sp.pInputAttachments[k].layout};
+            sps[s].inputAttachmentCount = sp.inputAttachmentCount; sps[s].pInputAttachments = inp_refs[s].data();
+            if (sp.pDepthStencilAttachment) {
+                dep_refs[s] = {sp.pDepthStencilAttachment->attachment, sp.pDepthStencilAttachment->layout};
+                sps[s].pDepthStencilAttachment = &dep_refs[s];
+            }
+        }
+        VkRenderPassCreateInfo rp1{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, ci->flags,
+            (uint32_t)atts.size(), atts.data(), (uint32_t)sps.size(), sps.data(), 0, nullptr};
+        sm_calllog_on_create_render_pass(*out, &rp1);
+    }
     return VK_SUCCESS;
 }
 static VKAPI_ATTR void VKAPI_CALL sm_DestroyRenderPass(VkDevice, VkRenderPass rp, const VkAllocationCallbacks*) {
@@ -4469,6 +4511,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateFramebuffer(VkDevice, const VkFra
     fb->width  *= fb_msaa;
     fb->height *= fb_msaa;
     *out = to_h<VkFramebuffer>(fb);
+    if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_create_framebuffer(*out, ci);
     return VK_SUCCESS;
 }
 static VKAPI_ATTR void VKAPI_CALL sm_DestroyFramebuffer(VkDevice, VkFramebuffer fb, const VkAllocationCallbacks*) {
@@ -4567,6 +4610,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateComputePipelines(
         sp->layout = from_h<SmPipelineLayout>(cis[i].layout);
         if (sp->layout) sp->layout->ref_cnt.fetch_add(1, std::memory_order_relaxed);
         outs[i] = to_h<VkPipeline>(sp);
+        if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_create_comp_pipe(outs[i], &cis[i]);
     }
     return VK_SUCCESS;
 }
@@ -5745,6 +5789,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateGraphicsPipelines(
         if (kEagerPipe) sm_ensure_gfx_pipe_compiled(dev, sp);
         else            sm_enqueue_async_compile(dev, sp, 0u);
         outs[i] = to_h<VkPipeline>(sp);
+        if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_create_gfx_pipe(outs[i], &gci);
     }
     return VK_SUCCESS;
 }
@@ -5962,15 +6007,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_BeginCommandBuffer(VkCommandBuffer cb, 
     scb->cb_xfer_dirty    = true;
     scb->cur_rast_slot    = 0u;
     scb->dual_mirror      = false;
+    scb->calllog_mirror   = false;
     if (scb->is_secondary) return VK_SUCCESS;
     if (!scb->is_recording) {
         scb->is_recording = true;
         scb->dev->recording_cbs.fetch_add(1, std::memory_order_relaxed);
     }
     VkResult r = scb->dev->fn.BeginCommandBuffer(scb->real_cb, bi);
-    if (__builtin_expect(g_sm_tap_enabled && r == VK_SUCCESS && !sm_tap_is_pass2_active() &&
-                         g_sm_tap_mode.load(std::memory_order_acquire) == 3, 0)) {
-        scb->dual_mirror = true;
+    if (__builtin_expect(r == VK_SUCCESS && !sm_tap_is_pass2_active() &&
+                         ((g_sm_tap_enabled && g_sm_tap_mode.load(std::memory_order_acquire) == 3) ||
+                          (g_sm_calllog_enabled && sm_calllog_is_recording())), 0)) {
+        if (g_sm_tap_enabled && g_sm_tap_mode.load(std::memory_order_acquire) == 3) scb->dual_mirror = true;
+        if (g_sm_calllog_enabled && sm_calllog_is_recording()) scb->calllog_mirror = true;
         scb->is_secondary = true;
         scb->sec_cmds.clear();
     }
@@ -6300,13 +6348,17 @@ static void sm_replay_cmds_vec(SmCommandBuffer* primary, const std::vector<SmSec
 static VKAPI_ATTR VkResult VKAPI_CALL sm_EndCommandBuffer(VkCommandBuffer cb) {
     SmCpuScope _cs_ecb(g_sm_cpu_prof.endcb_ns, &g_sm_cpu_prof.endcb_n);
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
-    if (__builtin_expect(scb->dual_mirror, 0)) {
+    if (__builtin_expect(scb->dual_mirror || scb->calllog_mirror, 0)) {
+        bool do_dual = scb->dual_mirror;
+        bool do_cl = scb->calllog_mirror;
         std::vector<SmSecCmd> saved = std::move(scb->sec_cmds);
         scb->sec_cmds.clear();
         scb->is_secondary = false;
         scb->dual_mirror = false;
+        scb->calllog_mirror = false;
         sm_replay_cmds_vec(scb, saved);
-        sm_tap_register_dual_cb(scb, std::move(saved));
+        if (do_cl)   sm_calllog_register_cb(scb, saved);
+        if (do_dual) sm_tap_register_dual_cb(scb, std::move(saved));
     }
     if (scb->is_secondary) return VK_SUCCESS;
     sm_flush_draw_batch(scb);
@@ -8448,6 +8500,20 @@ static void sm_resolve_subpass_attachments(SmCommandBuffer* scb) {
 static VKAPI_ATTR void VKAPI_CALL sm_CmdBeginRenderPass(
         VkCommandBuffer cb, const VkRenderPassBeginInfo* bi, VkSubpassContents) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (scb->is_secondary && bi) {
+        SmSecCmd c{}; c.type = SmSecCmd::BEGIN_RP;
+        c.h[0] = (uint64_t)(uintptr_t)bi->renderPass;
+        c.h[1] = (uint64_t)(uintptr_t)bi->framebuffer;
+        c.i[0] = bi->renderArea.offset.x; c.i[1] = bi->renderArea.offset.y;
+        c.u[0] = bi->renderArea.extent.width; c.u[1] = bi->renderArea.extent.height;
+        c.u[2] = bi->clearValueCount;
+        if (bi->clearValueCount > 0 && bi->pClearValues) {
+            c.blob.resize(bi->clearValueCount * sizeof(VkClearValue));
+            memcpy(c.blob.data(), bi->pClearValues, c.blob.size());
+        }
+        scb->sec_cmds.push_back(std::move(c));
+        return;
+    }
     if (!scb->has_gfx_rp) {
         scb->has_gfx_rp = true;
         scb->dev->recording_gfx_cbs.fetch_add(1, std::memory_order_relaxed);
@@ -8627,6 +8693,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdBeginRenderPass(
 
 static VKAPI_ATTR void VKAPI_CALL sm_CmdEndRenderPass(VkCommandBuffer cb) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (scb->is_secondary) { SmSecCmd c{}; c.type = SmSecCmd::END_RP; scb->sec_cmds.push_back(std::move(c)); return; }
     sm_flush_draw_batch(scb);
     sm_resolve_subpass_attachments(scb);
     if (__builtin_expect(g_sm_tap_enabled, 0) && (g_sm_tap_mode.load(std::memory_order_acquire) != 0 || sm_tap_is_pass2_active())) {
@@ -8733,6 +8800,33 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateRenderPass2(
     }
     (void)d; (void)a;
     *out = to_h<VkRenderPass>(rp);
+    if (__builtin_expect(g_sm_calllog_enabled, 0) && ci) {
+        std::vector<VkAttachmentDescription> atts(ci->attachmentCount);
+        for (uint32_t i = 0; i < ci->attachmentCount; ++i) {
+            const auto& s = ci->pAttachments[i];
+            atts[i] = {s.flags, s.format, s.samples, s.loadOp, s.storeOp, s.stencilLoadOp, s.stencilStoreOp, s.initialLayout, s.finalLayout};
+        }
+        std::vector<std::vector<VkAttachmentReference>> col_refs(ci->subpassCount), inp_refs(ci->subpassCount);
+        std::vector<VkAttachmentReference> dep_refs(ci->subpassCount);
+        std::vector<VkSubpassDescription> sps(ci->subpassCount);
+        for (uint32_t s = 0; s < ci->subpassCount; ++s) {
+            const auto& sp = ci->pSubpasses[s];
+            sps[s].flags = sp.flags; sps[s].pipelineBindPoint = sp.pipelineBindPoint;
+            col_refs[s].resize(sp.colorAttachmentCount);
+            for (uint32_t c = 0; c < sp.colorAttachmentCount; ++c) col_refs[s][c] = {sp.pColorAttachments[c].attachment, sp.pColorAttachments[c].layout};
+            sps[s].colorAttachmentCount = sp.colorAttachmentCount; sps[s].pColorAttachments = col_refs[s].data();
+            inp_refs[s].resize(sp.inputAttachmentCount);
+            for (uint32_t k = 0; k < sp.inputAttachmentCount; ++k) inp_refs[s][k] = {sp.pInputAttachments[k].attachment, sp.pInputAttachments[k].layout};
+            sps[s].inputAttachmentCount = sp.inputAttachmentCount; sps[s].pInputAttachments = inp_refs[s].data();
+            if (sp.pDepthStencilAttachment) {
+                dep_refs[s] = {sp.pDepthStencilAttachment->attachment, sp.pDepthStencilAttachment->layout};
+                sps[s].pDepthStencilAttachment = &dep_refs[s];
+            }
+        }
+        VkRenderPassCreateInfo rp1{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, ci->flags,
+            (uint32_t)atts.size(), atts.data(), (uint32_t)sps.size(), sps.data(), 0, nullptr};
+        sm_calllog_on_create_render_pass(*out, &rp1);
+    }
     return VK_SUCCESS;
 }
 static VKAPI_ATTR void VKAPI_CALL sm_CmdBeginRenderPass2(VkCommandBuffer cb, const VkRenderPassBeginInfo* bi, const VkSubpassBeginInfo*) {
@@ -20150,7 +20244,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit2(
         }
     }
     if (__builtin_expect(g_sm_calllog_enabled, 0)) {
-        sm_calllog_on_submit(q->dev, nullptr, 0);
+        for (uint32_t i = 0; i < count; ++i) {
+            if (submits[i].commandBufferInfoCount > 0 && submits[i].pCommandBufferInfos) {
+                std::vector<SmCommandBuffer*> scbs(submits[i].commandBufferInfoCount);
+                for (uint32_t j = 0; j < submits[i].commandBufferInfoCount; ++j)
+                    scbs[j] = reinterpret_cast<SmCommandBuffer*>(submits[i].pCommandBufferInfos[j].commandBuffer);
+                sm_calllog_on_submit(q->dev, scbs.data(), (uint32_t)scbs.size());
+            }
+        }
     }
     if (q->dev->fn.QueueSubmit2) {
         bool has_dag_segs = false;
@@ -20585,6 +20686,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateSwapchainKHR(VkDevice d, const Vk
         img->extent = {sc->extent.width, sc->extent.height, 1};
         img->usage = ci->imageUsage;
         img->is_swapchain = true;
+        if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_swapchain_image(to_h<VkImage>(img), sc->format, sc->extent.width, sc->extent.height);
 
         // Backing VkImage (MUTABLE_FORMAT for VK_KHR_swapchain_mutable_format UNORM/SRGB views!) + linear attach_buf + host staging
         VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, VK_IMAGE_TYPE_2D, sc->format,
@@ -20696,7 +20798,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_QueuePresentKHR(VkQueue queue, const Vk
             if (wc > 0) sem_fused = true;
             sm_wsi_blit_to_surface(sc, sc->images[idx], q, wc, wc ? pi->pWaitSemaphores : nullptr);
             if (__builtin_expect(g_sm_tap_enabled, 0)) sm_tap_on_present(q, sc, sc->images[idx]);
-            if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_present(q->dev, sc->present_frames);
+            if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_present(q->dev, sc->present_frames, sc->images[idx]);
         }
         if (pi->pResults) pi->pResults[i] = VK_SUCCESS;
         SM_GRAPH("PRESENT");
@@ -21099,6 +21201,19 @@ static void sm_replay_cmds_vec(SmCommandBuffer* primary, const std::vector<SmSec
             }
             case SmSecCmd::END_REND:
                 sm_CmdEndRendering(pcb); break;
+            case SmSecCmd::BEGIN_RP: {
+                VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+                rbi.renderPass = (VkRenderPass)(uintptr_t)c.h[0];
+                rbi.framebuffer = (VkFramebuffer)(uintptr_t)c.h[1];
+                rbi.renderArea = {{c.i[0], c.i[1]}, {c.u[0], c.u[1]}};
+                rbi.clearValueCount = c.u[2];
+                rbi.pClearValues = (c.u[2] && c.blob.size() >= c.u[2] * sizeof(VkClearValue))
+                    ? reinterpret_cast<const VkClearValue*>(c.blob.data()) : nullptr;
+                sm_CmdBeginRenderPass(pcb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+                break;
+            }
+            case SmSecCmd::END_RP:
+                sm_CmdEndRenderPass(pcb); break;
             case SmSecCmd::COPY_BUF_TO_IMG:
                 sm_CmdCopyBufferToImage(pcb, (VkBuffer)(uintptr_t)c.h[0], (VkImage)(uintptr_t)c.h[1],
                     (VkImageLayout)c.u[0], c.u[1], reinterpret_cast<const VkBufferImageCopy*>(c.blob.data())); break;
