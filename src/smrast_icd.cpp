@@ -2101,22 +2101,37 @@ static inline void sm_record_mem_props(SmDevice* dev, const VkMemoryAllocateInfo
     }
 }
 
+static inline uint32_t sm_calllog_upgrade_host_cached_mti(SmDevice* dev, uint32_t mti, bool is_image_dedicated) {
+    if (!g_sm_calllog_enabled || is_image_dedicated || !dev || !dev->pd) return mti;
+    const auto& mp = dev->pd->mem_props;
+    if (mti >= mp.memoryTypeCount) return mti;
+    VkMemoryPropertyFlags pf = mp.memoryTypes[mti].propertyFlags;
+    if ((pf & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !(pf & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) {
+        VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+            if ((mp.memoryTypes[i].propertyFlags & want) == want) return i;
+        }
+    }
+    return mti;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL sm_AllocateMemory(VkDevice d, const VkMemoryAllocateInfo* a, const VkAllocationCallbacks* c, VkDeviceMemory* m) {
     auto* dev = reinterpret_cast<SmDevice*>(d);
     if (!a) return dev->fn.AllocateMemory(dev->real_dev, a, c, m);
     if (!a->pNext) {
+        VkMemoryAllocateInfo mai = *a;
+        mai.memoryTypeIndex = sm_calllog_upgrade_host_cached_mti(dev, mai.memoryTypeIndex, false);
         if (!dev->has_bda) {
-            VkResult r = dev->fn.AllocateMemory(dev->real_dev, a, c, m);
-            if (r == VK_SUCCESS && m) sm_record_mem_props(dev, a, *m);
+            VkResult r = dev->fn.AllocateMemory(dev->real_dev, &mai, c, m);
+            if (r == VK_SUCCESS && m) sm_record_mem_props(dev, &mai, *m);
             return r;
         }
         VkMemoryAllocateFlagsInfo afi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
-        VkMemoryAllocateInfo mai = *a;
         mai.pNext = &afi;
         if (mai.allocationSize > 0 && (mai.allocationSize & 0xFFFFULL) != 0)
             mai.allocationSize = (mai.allocationSize + 0xFFFFULL) & ~0xFFFFULL;
         VkResult r = dev->fn.AllocateMemory(dev->real_dev, &mai, c, m);
-        if (r == VK_SUCCESS && m) sm_record_mem_props(dev, a, *m);
+        if (r == VK_SUCCESS && m) sm_record_mem_props(dev, &mai, *m);
         return r;
     }
     // Unwrap VkMemoryDedicatedAllocateInfo (SmImage*/SmBuffer* -> real Vulkan handle, and omit for linear_aliased
@@ -2191,9 +2206,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_AllocateMemory(VkDevice d, const VkMemo
     if (use_oca)  link_m(&oca);
     if (use_exp)  link_m(&exp);
     if (use_imp)  link_m(&imp);
+    mai.memoryTypeIndex = sm_calllog_upgrade_host_cached_mti(dev, mai.memoryTypeIndex, (use_dai && dai.image != VK_NULL_HANDLE));
     VkResult r = dev->fn.AllocateMemory(dev->real_dev, &mai, c, m);
     if (r == VK_SUCCESS && m) {
-        sm_record_mem_props(dev, a, *m);
+        sm_record_mem_props(dev, &mai, *m);
     }
     return r;
 }
@@ -7156,6 +7172,17 @@ static void sm_resolve_msaa4_buf(SmCommandBuffer* scb, SmImage* si, SmImage* di,
 
 static VKAPI_ATTR void VKAPI_CALL sm_CmdResolveImage(VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage d, VkImageLayout dl, uint32_t n, const VkImageResolve* r) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (scb->is_secondary) {
+        if (n > 0 && r) {
+            SmSecCmd c{}; c.type = SmSecCmd::RESOLVE_IMG;
+            c.h[0] = (uint64_t)(uintptr_t)s; c.h[1] = (uint64_t)(uintptr_t)d;
+            c.u[0] = (uint32_t)sl; c.u[1] = (uint32_t)dl; c.u[2] = n;
+            c.blob.resize(n * sizeof(VkImageResolve));
+            memcpy(c.blob.data(), r, n * sizeof(VkImageResolve));
+            scb->sec_cmds.push_back(std::move(c));
+        }
+        return;
+    }
     sm_flush_draw_batch(scb);
     auto* si = from_h<SmImage>(s);
     auto* di = from_h<SmImage>(d);
@@ -18183,22 +18210,50 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdPushDescriptorSetKHR(
         SmSecCmd c{}; c.type = SmSecCmd::PUSH_DESC;
         c.h[0] = (uint64_t)(uintptr_t)layout;
         c.u[0] = (uint32_t)bp; c.u[1] = set; c.u[2] = writeCount;
-        // Pack: writeCount * VkWriteDescriptorSet, then per-write payload (image/buffer/texel infos)
+        // Pack strictly according to w.descriptorType (Vulkan spec: other union pointers may hold garbage!)
+        auto desc_kind = [](VkDescriptorType dt) -> int {
+            switch (dt) {
+                case VK_DESCRIPTOR_TYPE_SAMPLER:
+                case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+                case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+                case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+                case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: return 2;
+                case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+                case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: return 3;
+                case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+                case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+                case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+                case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: return 1;
+                default: return 0;
+            }
+        };
         size_t pay = writeCount * sizeof(VkWriteDescriptorSet);
         for (uint32_t i = 0; i < writeCount; ++i) {
             const auto& w = pWrites[i];
-            if (w.pImageInfo) pay += w.descriptorCount * sizeof(VkDescriptorImageInfo);
-            if (w.pBufferInfo) pay += w.descriptorCount * sizeof(VkDescriptorBufferInfo);
-            if (w.pTexelBufferView) pay += w.descriptorCount * sizeof(VkBufferView);
+            int k = desc_kind(w.descriptorType);
+            if (k == 2 && w.pImageInfo) pay += w.descriptorCount * sizeof(VkDescriptorImageInfo);
+            else if (k == 1 && w.pBufferInfo) pay += w.descriptorCount * sizeof(VkDescriptorBufferInfo);
+            else if (k == 3 && w.pTexelBufferView) pay += w.descriptorCount * sizeof(VkBufferView);
         }
         c.blob.resize(pay);
         memcpy(c.blob.data(), pWrites, writeCount * sizeof(VkWriteDescriptorSet));
+        auto* ws_dst = reinterpret_cast<VkWriteDescriptorSet*>(c.blob.data());
         size_t off = writeCount * sizeof(VkWriteDescriptorSet);
         for (uint32_t i = 0; i < writeCount; ++i) {
             const auto& w = pWrites[i];
-            if (w.pImageInfo) { size_t sz = w.descriptorCount * sizeof(VkDescriptorImageInfo); memcpy(c.blob.data() + off, w.pImageInfo, sz); off += sz; }
-            if (w.pBufferInfo) { size_t sz = w.descriptorCount * sizeof(VkDescriptorBufferInfo); memcpy(c.blob.data() + off, w.pBufferInfo, sz); off += sz; }
-            if (w.pTexelBufferView) { size_t sz = w.descriptorCount * sizeof(VkBufferView); memcpy(c.blob.data() + off, w.pTexelBufferView, sz); off += sz; }
+            int k = desc_kind(w.descriptorType);
+            ws_dst[i].pNext = nullptr;
+            ws_dst[i].pImageInfo = nullptr; ws_dst[i].pBufferInfo = nullptr; ws_dst[i].pTexelBufferView = nullptr;
+            if (k == 2 && w.pImageInfo) {
+                ws_dst[i].pImageInfo = reinterpret_cast<const VkDescriptorImageInfo*>((uintptr_t)1);
+                size_t sz = w.descriptorCount * sizeof(VkDescriptorImageInfo); memcpy(c.blob.data() + off, w.pImageInfo, sz); off += sz;
+            } else if (k == 1 && w.pBufferInfo) {
+                ws_dst[i].pBufferInfo = reinterpret_cast<const VkDescriptorBufferInfo*>((uintptr_t)1);
+                size_t sz = w.descriptorCount * sizeof(VkDescriptorBufferInfo); memcpy(c.blob.data() + off, w.pBufferInfo, sz); off += sz;
+            } else if (k == 3 && w.pTexelBufferView) {
+                ws_dst[i].pTexelBufferView = reinterpret_cast<const VkBufferView*>((uintptr_t)1);
+                size_t sz = w.descriptorCount * sizeof(VkBufferView); memcpy(c.blob.data() + off, w.pTexelBufferView, sz); off += sz;
+            }
         }
         scb->sec_cmds.push_back(std::move(c));
         return;
@@ -18874,6 +18929,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdCopyBuffer(VkCommandBuffer cb, VkBuffer 
     if (g_sm_prof_en) g_sm_prof.copies.fetch_add(1, std::memory_order_relaxed);
     auto* sb = from_h<SmBuffer>(s);
     auto* db = from_h<SmBuffer>(d);
+    if (__builtin_expect(g_sm_calllog_enabled, 0) && n > 0 && r) sm_calllog_on_copy_buf(scb, sb, db, n, r);
     const bool allow_ring_pass = (sb != db);
     if (!scb->wave_rt_jobs.empty() && n > 0 && r) {
         for (uint32_t k = 0; k < n && !scb->wave_rt_jobs.empty(); ++k)
@@ -18893,6 +18949,17 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdCopyBuffer(VkCommandBuffer cb, VkBuffer 
 }
 static VKAPI_ATTR void VKAPI_CALL sm_CmdCopyImage(VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage d, VkImageLayout dl, uint32_t n, const VkImageCopy* r) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (scb->is_secondary) {
+        if (n > 0 && r) {
+            SmSecCmd c{}; c.type = SmSecCmd::COPY_IMG;
+            c.h[0] = (uint64_t)(uintptr_t)s; c.h[1] = (uint64_t)(uintptr_t)d;
+            c.u[0] = (uint32_t)sl; c.u[1] = (uint32_t)dl; c.u[2] = n;
+            c.blob.resize(n * sizeof(VkImageCopy));
+            memcpy(c.blob.data(), r, n * sizeof(VkImageCopy));
+            scb->sec_cmds.push_back(std::move(c));
+        }
+        return;
+    }
     sm_flush_draw_batch(scb);
     auto* si = from_h<SmImage>(s);
     auto* di = from_h<SmImage>(d);
@@ -19108,6 +19175,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdCopyBufferToImage(VkCommandBuffer cb, Vk
     sm_flush_draw_batch(scb);
     auto* di = from_h<SmImage>(d);
     auto* sb = from_h<SmBuffer>(s);
+    if (__builtin_expect(g_sm_calllog_enabled, 0) && n > 0 && r) sm_calllog_on_copy_buf_to_img(scb, sb, di, n, r);
     sm_wave_flush_if_img(scb, di);
     sm_flush_pending_syncs(scb);
     if (scb->has_gfx_rp) emit_compute_barrier(scb);
@@ -21262,6 +21330,14 @@ static void sm_replay_cmds_vec(SmCommandBuffer* primary, const std::vector<SmSec
                 sm_CmdBlitImage(pcb, (VkImage)(uintptr_t)c.h[0], (VkImageLayout)c.u[0],
                     (VkImage)(uintptr_t)c.h[1], (VkImageLayout)c.u[1], c.u[2],
                     reinterpret_cast<const VkImageBlit*>(c.blob.data()), (VkFilter)c.u[3]); break;
+            case SmSecCmd::COPY_IMG:
+                sm_CmdCopyImage(pcb, (VkImage)(uintptr_t)c.h[0], (VkImageLayout)c.u[0],
+                    (VkImage)(uintptr_t)c.h[1], (VkImageLayout)c.u[1], c.u[2],
+                    reinterpret_cast<const VkImageCopy*>(c.blob.data())); break;
+            case SmSecCmd::RESOLVE_IMG:
+                sm_CmdResolveImage(pcb, (VkImage)(uintptr_t)c.h[0], (VkImageLayout)c.u[0],
+                    (VkImage)(uintptr_t)c.h[1], (VkImageLayout)c.u[1], c.u[2],
+                    reinterpret_cast<const VkImageResolve*>(c.blob.data())); break;
             case SmSecCmd::BIND_VB2_STRIDE: {
                 const auto* strides = reinterpret_cast<const VkDeviceSize*>(c.blob.data());
                 for (uint32_t i = 0; i < c.u[1] && (c.u[0] + i) < SM_MAX_VTX_BINDINGS; ++i) {
