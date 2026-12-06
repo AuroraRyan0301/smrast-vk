@@ -1435,6 +1435,7 @@ struct SmDevice {
     bool has_bda = false;
     bool has_tbuf_bindless = false;
     bool has_storage_write_no_fmt = false;
+    bool linear_storage_image_coherent = false;
     std::atomic<int32_t> recording_cbs{0};
     std::atomic<int32_t> recording_gfx_cbs{0};
     uint32_t compiled_gfx_pipes = 0;

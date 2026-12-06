@@ -42,8 +42,13 @@ void run_tile(uint tx, uint ty) {
     SmTriSetup ts = sm_tris[tid];
     float fx = float(p.x) + 0.5, fy = float(p.y) + 0.5;
     if ((pc.depth_write & 2u) != 0u) {
-        fx += ((p.y & 1u) == 0u) ? 0.25 : -0.25;
-        fy += ((p.x & 1u) == 0u) ? -0.25 : 0.25;
+        if ((pc.depth_write & 4u) != 0u) {
+            fx += ((p.x & 1u) == 0u) ? 1.0 : -1.0;
+            fy += ((p.x & 1u) == 0u) ? (((p.y & 1u) == 0u) ? 1.0 : -1.0) : 0.0;
+        } else {
+            fx += ((p.y & 1u) == 0u) ? 0.25 : -0.25;
+            fy += ((p.x & 1u) == 0u) ? -0.25 : 0.25;
+        }
     }
     vec2 s0 = ts.v0.xy, s1 = ts.v1.xy, s2 = ts.v2.xy;
     vec4 e0 = make_edge(s1, s2);

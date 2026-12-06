@@ -60,6 +60,11 @@ enum SmClOp : uint8_t {
     SMCL_OP_PRESENT             = 0x52, // present_img_id, w, h, fmt
     SMCL_OP_CREATE_BUF_VIEW     = 0x53, // bv_id, buf_id, fmt, offset, range
     SMCL_OP_FREE_MEM            = 0x54, // mem_id (prevents zombie VRAM + pointer-reuse aliasing!)
+    SMCL_OP_GET_BDA             = 0x55, // buf_id, rec_bda, buf_size (cross-GPU BDA relocation!)
+    SMCL_OP_CREATE_IMAGE_V2     = 0x56, // SMCL_OP_CREATE_IMAGE + VkImageFormatListCreateInfo
+    SMCL_OP_CREATE_IMG_VIEW_V2  = 0x57, // SMCL_OP_CREATE_IMG_VIEW + Usage / MinLod / Sliced pNext
+    SMCL_OP_CREATE_SAMPLER_V2   = 0x58, // SMCL_OP_CREATE_SAMPLER + CustomBorderColor / ReductionMode pNext
+    SMCL_OP_CREATE_GFX_PIPE_V2  = 0x59, // SMCL_OP_CREATE_GFX_PIPE + MSAA / Tess / VertexDivisor / Rast/VP pNext
 };
 
 // Lifecycle
@@ -72,7 +77,7 @@ void sm_calllog_on_alloc_memory(VkDeviceMemory mem, VkDeviceSize size, uint32_t 
 void sm_calllog_on_free_memory(VkDeviceMemory mem);
 void sm_calllog_on_create_buffer(VkBuffer buf, const VkBufferCreateInfo* ci);
 void sm_calllog_on_bind_buffer_mem(VkBuffer buf, VkDeviceMemory mem, VkBufferUsageFlags usage, VkDeviceSize offset, VkDeviceSize size);
-void sm_calllog_on_get_bda(VkBuffer buf);
+void sm_calllog_on_get_bda(VkBuffer buf, VkDeviceAddress bda = 0);
 void sm_calllog_on_create_image(VkImage img, const VkImageCreateInfo* ci);
 void sm_calllog_on_bind_image_mem(VkImage img, VkDeviceMemory mem, VkDeviceSize offset);
 void sm_calllog_on_swapchain_image(VkImage img, VkFormat fmt, uint32_t w, uint32_t h);

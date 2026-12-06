@@ -904,12 +904,21 @@ void sm_calllog_on_bind_buffer_mem(VkBuffer buf, VkDeviceMemory mem, VkBufferUsa
     }
 }
 
-void sm_calllog_on_get_bda(VkBuffer buf) {
+void sm_calllog_on_get_bda(VkBuffer buf, VkDeviceAddress bda) {
     if (!g_sm_calllog_enabled || !buf) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
+    VkDeviceSize bsz = 0;
     auto bit = g_cl.buf_bindings.find(buf);
     if (bit != g_cl.buf_bindings.end() && bit->second.size > 0) {
+        bsz = bit->second.size;
         g_cl.mem_bda_ranges[bit->second.mem].push_back({bit->second.off, bit->second.off + bit->second.size});
+    }
+    if (bda != 0ULL) {
+        auto& dst = obj_sink_locked();
+        append_u8(dst, SMCL_OP_GET_BDA);
+        append_u64(dst, (uint64_t)(uintptr_t)buf);
+        append_u64(dst, (uint64_t)bda);
+        append_u64(dst, (uint64_t)bsz);
     }
 }
 
@@ -918,8 +927,16 @@ void sm_calllog_on_create_image(VkImage img, const VkImageCreateInfo* ci) {
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     g_cl.img_formats[img] = ci->format;
     g_cl.img_infos[img] = {ci->format, ci->extent.width, ci->extent.height, ci->extent.depth, ci->mipLevels, ci->arrayLayers};
+    const VkImageFormatListCreateInfo* fl = nullptr;
+    for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(ci->pNext); n; n = n->pNext) {
+        if (n->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
+            fl = reinterpret_cast<const VkImageFormatListCreateInfo*>(n);
+            break;
+        }
+    }
+    uint32_t vfc = (fl && fl->pViewFormats) ? fl->viewFormatCount : 0u;
     auto& dst = obj_sink_locked();
-    append_u8(dst, SMCL_OP_CREATE_IMAGE);
+    append_u8(dst, vfc ? SMCL_OP_CREATE_IMAGE_V2 : SMCL_OP_CREATE_IMAGE);
     append_u64(dst, (uint64_t)(uintptr_t)img);
     append_u32(dst, (uint32_t)ci->imageType);
     append_u32(dst, (uint32_t)ci->format);
@@ -932,6 +949,10 @@ void sm_calllog_on_create_image(VkImage img, const VkImageCreateInfo* ci) {
     append_u32(dst, (uint32_t)ci->tiling);
     append_u32(dst, (uint32_t)ci->usage);
     append_u32(dst, (uint32_t)ci->flags);
+    if (vfc) {
+        append_u32(dst, vfc);
+        append_bytes(dst, fl->pViewFormats, vfc * sizeof(VkFormat));
+    }
 }
 
 void sm_calllog_on_bind_image_mem(VkImage img, VkDeviceMemory mem, VkDeviceSize offset) {
@@ -970,8 +991,26 @@ void sm_calllog_on_create_image_view(VkImageView view, const VkImageViewCreateIn
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     g_cl.obj_gen[(uint64_t)(uintptr_t)view] = ++g_cl.next_obj_gen;
     g_cl.iview_imgs[view] = ci->image;
+    uint8_t ext_mask = 0u;
+    VkImageUsageFlags ivu_usage = 0u;
+    float min_lod = 0.0f;
+    uint32_t slice_off = 0u, slice_cnt = 1u;
+    for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(ci->pNext); n; n = n->pNext) {
+        if (n->sType == VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO) {
+            ivu_usage = reinterpret_cast<const VkImageViewUsageCreateInfo*>(n)->usage;
+            ext_mask |= 1u;
+        } else if (n->sType == VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT) {
+            min_lod = reinterpret_cast<const VkImageViewMinLodCreateInfoEXT*>(n)->minLod;
+            ext_mask |= 2u;
+        } else if (n->sType == VK_STRUCTURE_TYPE_IMAGE_VIEW_SLICED_CREATE_INFO_EXT) {
+            const auto* sl = reinterpret_cast<const VkImageViewSlicedCreateInfoEXT*>(n);
+            slice_off = sl->sliceOffset;
+            slice_cnt = sl->sliceCount;
+            ext_mask |= 4u;
+        }
+    }
     auto& dst = obj_sink_locked();
-    append_u8(dst, SMCL_OP_CREATE_IMG_VIEW);
+    append_u8(dst, ext_mask ? SMCL_OP_CREATE_IMG_VIEW_V2 : SMCL_OP_CREATE_IMG_VIEW);
     append_u64(dst, (uint64_t)(uintptr_t)view);
     append_u64(dst, (uint64_t)(uintptr_t)ci->image);
     append_u32(dst, (uint32_t)ci->viewType);
@@ -985,6 +1024,12 @@ void sm_calllog_on_create_image_view(VkImageView view, const VkImageViewCreateIn
     append_u8(dst, (uint8_t)ci->components.g);
     append_u8(dst, (uint8_t)ci->components.b);
     append_u8(dst, (uint8_t)ci->components.a);
+    if (ext_mask) {
+        append_u8(dst, ext_mask);
+        if (ext_mask & 1u) append_u32(dst, (uint32_t)ivu_usage);
+        if (ext_mask & 2u) append_bytes(dst, &min_lod, sizeof(min_lod));
+        if (ext_mask & 4u) { append_u32(dst, slice_off); append_u32(dst, slice_cnt); }
+    }
 }
 
 void sm_calllog_on_create_buffer_view(VkBufferView bv, const VkBufferViewCreateInfo* ci) {
@@ -1005,12 +1050,32 @@ void sm_calllog_on_create_sampler(VkSampler samp, const VkSamplerCreateInfo* ci)
     if (!g_sm_calllog_enabled || !samp || !ci) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     g_cl.obj_gen[(uint64_t)(uintptr_t)samp] = ++g_cl.next_obj_gen;
+    uint8_t ext_mask = 0u;
+    VkClearColorValue cbc_val{};
+    VkFormat cbc_fmt = VK_FORMAT_UNDEFINED;
+    VkSamplerReductionMode red_mode = VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
+    for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(ci->pNext); n; n = n->pNext) {
+        if (n->sType == VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT) {
+            const auto* cbc = reinterpret_cast<const VkSamplerCustomBorderColorCreateInfoEXT*>(n);
+            cbc_val = cbc->customBorderColor;
+            cbc_fmt = cbc->format;
+            ext_mask |= 1u;
+        } else if (n->sType == VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO) {
+            red_mode = reinterpret_cast<const VkSamplerReductionModeCreateInfo*>(n)->reductionMode;
+            ext_mask |= 2u;
+        }
+    }
     VkSamplerCreateInfo pod = *ci;
     pod.pNext = nullptr;
     auto& dst = obj_sink_locked();
-    append_u8(dst, SMCL_OP_CREATE_SAMPLER);
+    append_u8(dst, ext_mask ? SMCL_OP_CREATE_SAMPLER_V2 : SMCL_OP_CREATE_SAMPLER);
     append_u64(dst, (uint64_t)(uintptr_t)samp);
     append_bytes(dst, &pod, sizeof(pod));
+    if (ext_mask) {
+        append_u8(dst, ext_mask);
+        if (ext_mask & 1u) { append_bytes(dst, &cbc_val, sizeof(cbc_val)); append_u32(dst, (uint32_t)cbc_fmt); }
+        if (ext_mask & 2u) append_u32(dst, (uint32_t)red_mode);
+    }
 }
 
 void sm_calllog_on_shader_module(uint64_t mod_handle, const uint32_t* code, size_t code_bytes) {
@@ -1136,7 +1201,7 @@ void sm_calllog_on_create_gfx_pipe(VkPipeline pipe, const VkGraphicsPipelineCrea
     if (!g_sm_calllog_enabled || !pipe || !ci) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     auto& dst = obj_sink_locked();
-    append_u8(dst, SMCL_OP_CREATE_GFX_PIPE);
+    append_u8(dst, SMCL_OP_CREATE_GFX_PIPE_V2);
     append_u64(dst, (uint64_t)(uintptr_t)pipe);
     append_u64(dst, (uint64_t)(uintptr_t)ci->layout);
     append_u64(dst, (uint64_t)(uintptr_t)ci->renderPass);
@@ -1217,6 +1282,78 @@ void sm_calllog_on_create_gfx_pipe(VkPipeline pipe, const VkGraphicsPipelineCrea
         append_u32(dst, (uint32_t)pri->stencilAttachmentFormat);
     } else {
         append_u32(dst, 0u);
+    }
+    // SMCL_OP_CREATE_GFX_PIPE_V2 lossless extension payload (MSAA, Tess, VertexDivisor, Rast/VP pNext, viewMask)
+    uint32_t ext_mask = 0u;
+    const VkPipelineVertexInputDivisorStateCreateInfoEXT* vdiv = nullptr;
+    if (ci->pVertexInputState) {
+        for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(ci->pVertexInputState->pNext); n; n = n->pNext) {
+            if (n->sType == VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT) {
+                vdiv = reinterpret_cast<const VkPipelineVertexInputDivisorStateCreateInfoEXT*>(n);
+                break;
+            }
+        }
+    }
+    const VkPipelineRasterizationDepthClipStateCreateInfoEXT* dclip = nullptr;
+    const VkPipelineRasterizationProvokingVertexStateCreateInfoEXT* pvert = nullptr;
+    const VkPipelineRasterizationLineStateCreateInfoEXT* lstate = nullptr;
+    if (ci->pRasterizationState) {
+        for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(ci->pRasterizationState->pNext); n; n = n->pNext) {
+            if (n->sType == VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT)
+                dclip = reinterpret_cast<const VkPipelineRasterizationDepthClipStateCreateInfoEXT*>(n);
+            else if (n->sType == VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT)
+                pvert = reinterpret_cast<const VkPipelineRasterizationProvokingVertexStateCreateInfoEXT*>(n);
+            else if (n->sType == VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT)
+                lstate = reinterpret_cast<const VkPipelineRasterizationLineStateCreateInfoEXT*>(n);
+        }
+    }
+    const VkPipelineViewportDepthClipControlCreateInfoEXT* vp_dcc = nullptr;
+    if (ci->pViewportState) {
+        for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(ci->pViewportState->pNext); n; n = n->pNext) {
+            if (n->sType == VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT) {
+                vp_dcc = reinterpret_cast<const VkPipelineViewportDepthClipControlCreateInfoEXT*>(n);
+                break;
+            }
+        }
+    }
+    if (ci->pMultisampleState) ext_mask |= (1u << 0);
+    if (ci->pTessellationState && ci->pTessellationState->patchControlPoints > 0) ext_mask |= (1u << 1);
+    if (vdiv && vdiv->vertexBindingDivisorCount > 0 && vdiv->pVertexBindingDivisors) ext_mask |= (1u << 2);
+    if (dclip) ext_mask |= (1u << 3);
+    if (pvert) ext_mask |= (1u << 4);
+    if (vp_dcc) ext_mask |= (1u << 5);
+    ext_mask |= (1u << 6); // always include viewMask + vpCount + scCount
+    if (lstate) ext_mask |= (1u << 7);
+    append_u32(dst, ext_mask);
+    if (ext_mask & (1u << 0)) {
+        VkPipelineMultisampleStateCreateInfo ms = *ci->pMultisampleState;
+        uint32_t smask = ms.pSampleMask ? ms.pSampleMask[0] : 0xFFFFFFFFu;
+        uint8_t has_smask = ms.pSampleMask ? 1u : 0u;
+        ms.pNext = nullptr; ms.pSampleMask = nullptr;
+        append_bytes(dst, &ms, sizeof(ms));
+        append_u8(dst, has_smask);
+        append_u32(dst, smask);
+    }
+    if (ext_mask & (1u << 1)) {
+        append_u32(dst, ci->pTessellationState->patchControlPoints);
+    }
+    if (ext_mask & (1u << 2)) {
+        append_u32(dst, vdiv->vertexBindingDivisorCount);
+        append_bytes(dst, vdiv->pVertexBindingDivisors, vdiv->vertexBindingDivisorCount * sizeof(VkVertexInputBindingDivisorDescriptionEXT));
+    }
+    if (ext_mask & (1u << 3)) append_u32(dst, (uint32_t)dclip->depthClipEnable);
+    if (ext_mask & (1u << 4)) append_u32(dst, (uint32_t)pvert->provokingVertexMode);
+    if (ext_mask & (1u << 5)) append_u32(dst, (uint32_t)vp_dcc->negativeOneToOne);
+    if (ext_mask & (1u << 6)) {
+        append_u32(dst, pri ? pri->viewMask : 0u);
+        append_u32(dst, ci->pViewportState ? ci->pViewportState->viewportCount : 0u);
+        append_u32(dst, ci->pViewportState ? ci->pViewportState->scissorCount : 0u);
+    }
+    if (ext_mask & (1u << 7)) {
+        append_u32(dst, (uint32_t)lstate->lineRasterizationMode);
+        append_u32(dst, (uint32_t)lstate->stippledLineEnable);
+        append_u32(dst, lstate->lineStippleFactor);
+        append_u32(dst, (uint32_t)lstate->lineStipplePattern);
     }
 }
 

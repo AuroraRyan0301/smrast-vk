@@ -175,6 +175,11 @@ void main() {
     vec4 col;
     if (pc.linear_filter == 2u) {
         col = load_src(pc.sx0 + int(gl_GlobalInvocationID.x), pc.sy0 + int(gl_GlobalInvocationID.y));
+    } else if (pc.linear_filter == 4u) {
+        // 2x MSAA resolve: exact average of Sample 0 (2x+0, 2y+0) and Sample 1 (2x+1, 2y+0)
+        int bx = pc.sx0 + int(gl_GlobalInvocationID.x) * 2;
+        int by = pc.sy0 + int(gl_GlobalInvocationID.y) * 2;
+        col = 0.5 * (load_src(bx, by) + load_src(bx + 1, by));
     } else if (pc.linear_filter != 0u) {
         int x0 = int(floor(fx)), y0 = int(floor(fy));
         float tx = fx - float(x0), ty = fy - float(y0);

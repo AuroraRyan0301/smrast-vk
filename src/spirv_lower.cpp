@@ -5083,14 +5083,20 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     // For spatial-packed 4x MSAA (extra_cfg & 0x01000000u), the 4 quad lanes hold the 4 Vulkan standard
     // sample positions of ONE logical pixel: d1 = 0.5*dx + 0.25*dy, d2 = -0.25*dx + 0.5*dy,
     // whose exact inverse Jacobian is dx = 1.6*d1 - 0.8*d2, dy = 0.8*d1 + 1.6*d2.
-    ss << "float sm_dFdx(float v) { float v0 = subgroupQuadBroadcast(v, 0u); float d1 = subgroupQuadBroadcast(v, 1u) - v0; if ((sm_fs.extra_cfg & 0x01000000u) != 0u) return 1.6 * d1 - 0.8 * (subgroupQuadBroadcast(v, 2u) - v0); return d1; }\n";
-    ss << "vec2  sm_dFdx(vec2  v) { vec2  v0 = subgroupQuadBroadcast(v, 0u); vec2  d1 = subgroupQuadBroadcast(v, 1u) - v0; if ((sm_fs.extra_cfg & 0x01000000u) != 0u) return 1.6 * d1 - 0.8 * (subgroupQuadBroadcast(v, 2u) - v0); return d1; }\n";
-    ss << "vec3  sm_dFdx(vec3  v) { vec3  v0 = subgroupQuadBroadcast(v, 0u); vec3  d1 = subgroupQuadBroadcast(v, 1u) - v0; if ((sm_fs.extra_cfg & 0x01000000u) != 0u) return 1.6 * d1 - 0.8 * (subgroupQuadBroadcast(v, 2u) - v0); return d1; }\n";
-    ss << "vec4  sm_dFdx(vec4  v) { vec4  v0 = subgroupQuadBroadcast(v, 0u); vec4  d1 = subgroupQuadBroadcast(v, 1u) - v0; if ((sm_fs.extra_cfg & 0x01000000u) != 0u) return 1.6 * d1 - 0.8 * (subgroupQuadBroadcast(v, 2u) - v0); return d1; }\n";
-    ss << "float sm_dFdy(float v) { float v0 = subgroupQuadBroadcast(v, 0u); float d2 = subgroupQuadBroadcast(v, 2u) - v0; if ((sm_fs.extra_cfg & 0x01000000u) != 0u) return 0.8 * (subgroupQuadBroadcast(v, 1u) - v0) + 1.6 * d2; return d2; }\n";
-    ss << "vec2  sm_dFdy(vec2  v) { vec2  v0 = subgroupQuadBroadcast(v, 0u); vec2  d2 = subgroupQuadBroadcast(v, 2u) - v0; if ((sm_fs.extra_cfg & 0x01000000u) != 0u) return 0.8 * (subgroupQuadBroadcast(v, 1u) - v0) + 1.6 * d2; return d2; }\n";
-    ss << "vec3  sm_dFdy(vec3  v) { vec3  v0 = subgroupQuadBroadcast(v, 0u); vec3  d2 = subgroupQuadBroadcast(v, 2u) - v0; if ((sm_fs.extra_cfg & 0x01000000u) != 0u) return 0.8 * (subgroupQuadBroadcast(v, 1u) - v0) + 1.6 * d2; return d2; }\n";
-    ss << "vec4  sm_dFdy(vec4  v) { vec4  v0 = subgroupQuadBroadcast(v, 0u); vec4  d2 = subgroupQuadBroadcast(v, 2u) - v0; if ((sm_fs.extra_cfg & 0x01000000u) != 0u) return 0.8 * (subgroupQuadBroadcast(v, 1u) - v0) + 1.6 * d2; return d2; }\n";
+    // For spatial-packed 2x MSAA (extra_cfg & 0x04000000u):
+    //   - sample_shading=false (extra_cfg & 0x02000000u == 0u): per Vulkan 1.3 §27.4 & §15.5, active lanes 0&1
+    //     interpolate varyings at pixel center (X+0.5,Y+0.5), helper lane 2 at (X+1.5,Y+0.5), helper lane 3 at (X+0.5,Y+1.5),
+    //     giving exact 1-pixel derivatives dFdx = v2 - v0 and dFdy = v3 - v0.
+    //   - sample_shading=true (extra_cfg & 0x02000000u != 0u): lane0=(0.75,0.75), lane1=(0.25,0.25), lane2=(0.75,0.25),
+    //     d1 = -0.5*dx - 0.5*dy, d2 = -0.5*dy -> exact inverse Jacobian: dx = 2.0*(d2 - d1), dy = -2.0*d2.
+    ss << "float sm_dFdx(float v) { float v0 = subgroupQuadBroadcast(v, 0u); if ((sm_fs.extra_cfg & 0x01000000u) != 0u) { float d2 = subgroupQuadBroadcast(v, 2u) - v0; if ((sm_fs.extra_cfg & 0x04000000u) != 0u) return ((sm_fs.extra_cfg & 0x02000000u) == 0u) ? d2 : (2.0 * (d2 - (subgroupQuadBroadcast(v, 1u) - v0))); return 1.6 * (subgroupQuadBroadcast(v, 1u) - v0) - 0.8 * d2; } return subgroupQuadBroadcast(v, 1u) - v0; }\n";
+    ss << "vec2  sm_dFdx(vec2  v) { vec2  v0 = subgroupQuadBroadcast(v, 0u); if ((sm_fs.extra_cfg & 0x01000000u) != 0u) { vec2  d2 = subgroupQuadBroadcast(v, 2u) - v0; if ((sm_fs.extra_cfg & 0x04000000u) != 0u) return ((sm_fs.extra_cfg & 0x02000000u) == 0u) ? d2 : (2.0 * (d2 - (subgroupQuadBroadcast(v, 1u) - v0))); return 1.6 * (subgroupQuadBroadcast(v, 1u) - v0) - 0.8 * d2; } return subgroupQuadBroadcast(v, 1u) - v0; }\n";
+    ss << "vec3  sm_dFdx(vec3  v) { vec3  v0 = subgroupQuadBroadcast(v, 0u); if ((sm_fs.extra_cfg & 0x01000000u) != 0u) { vec3  d2 = subgroupQuadBroadcast(v, 2u) - v0; if ((sm_fs.extra_cfg & 0x04000000u) != 0u) return ((sm_fs.extra_cfg & 0x02000000u) == 0u) ? d2 : (2.0 * (d2 - (subgroupQuadBroadcast(v, 1u) - v0))); return 1.6 * (subgroupQuadBroadcast(v, 1u) - v0) - 0.8 * d2; } return subgroupQuadBroadcast(v, 1u) - v0; }\n";
+    ss << "vec4  sm_dFdx(vec4  v) { vec4  v0 = subgroupQuadBroadcast(v, 0u); if ((sm_fs.extra_cfg & 0x01000000u) != 0u) { vec4  d2 = subgroupQuadBroadcast(v, 2u) - v0; if ((sm_fs.extra_cfg & 0x04000000u) != 0u) return ((sm_fs.extra_cfg & 0x02000000u) == 0u) ? d2 : (2.0 * (d2 - (subgroupQuadBroadcast(v, 1u) - v0))); return 1.6 * (subgroupQuadBroadcast(v, 1u) - v0) - 0.8 * d2; } return subgroupQuadBroadcast(v, 1u) - v0; }\n";
+    ss << "float sm_dFdy(float v) { float v0 = subgroupQuadBroadcast(v, 0u); if ((sm_fs.extra_cfg & 0x01000000u) != 0u) { if ((sm_fs.extra_cfg & 0x04000000u) != 0u) return ((sm_fs.extra_cfg & 0x02000000u) == 0u) ? (subgroupQuadBroadcast(v, 3u) - v0) : (-2.0 * (subgroupQuadBroadcast(v, 2u) - v0)); return 0.8 * (subgroupQuadBroadcast(v, 1u) - v0) + 1.6 * (subgroupQuadBroadcast(v, 2u) - v0); } return subgroupQuadBroadcast(v, 2u) - v0; }\n";
+    ss << "vec2  sm_dFdy(vec2  v) { vec2  v0 = subgroupQuadBroadcast(v, 0u); if ((sm_fs.extra_cfg & 0x01000000u) != 0u) { if ((sm_fs.extra_cfg & 0x04000000u) != 0u) return ((sm_fs.extra_cfg & 0x02000000u) == 0u) ? (subgroupQuadBroadcast(v, 3u) - v0) : (-2.0 * (subgroupQuadBroadcast(v, 2u) - v0)); return 0.8 * (subgroupQuadBroadcast(v, 1u) - v0) + 1.6 * (subgroupQuadBroadcast(v, 2u) - v0); } return subgroupQuadBroadcast(v, 2u) - v0; }\n";
+    ss << "vec3  sm_dFdy(vec3  v) { vec3  v0 = subgroupQuadBroadcast(v, 0u); if ((sm_fs.extra_cfg & 0x01000000u) != 0u) { if ((sm_fs.extra_cfg & 0x04000000u) != 0u) return ((sm_fs.extra_cfg & 0x02000000u) == 0u) ? (subgroupQuadBroadcast(v, 3u) - v0) : (-2.0 * (subgroupQuadBroadcast(v, 2u) - v0)); return 0.8 * (subgroupQuadBroadcast(v, 1u) - v0) + 1.6 * (subgroupQuadBroadcast(v, 2u) - v0); } return subgroupQuadBroadcast(v, 2u) - v0; }\n";
+    ss << "vec4  sm_dFdy(vec4  v) { vec4  v0 = subgroupQuadBroadcast(v, 0u); if ((sm_fs.extra_cfg & 0x01000000u) != 0u) { if ((sm_fs.extra_cfg & 0x04000000u) != 0u) return ((sm_fs.extra_cfg & 0x02000000u) == 0u) ? (subgroupQuadBroadcast(v, 3u) - v0) : (-2.0 * (subgroupQuadBroadcast(v, 2u) - v0)); return 0.8 * (subgroupQuadBroadcast(v, 1u) - v0) + 1.6 * (subgroupQuadBroadcast(v, 2u) - v0); } return subgroupQuadBroadcast(v, 2u) - v0; }\n";
     ss << "float sm_fwidth(float v) { return abs(sm_dFdx(v)) + abs(sm_dFdy(v)); }\n";
     ss << "vec2  sm_fwidth(vec2  v) { return abs(sm_dFdx(v)) + abs(sm_dFdy(v)); }\n";
     ss << "vec3  sm_fwidth(vec3  v) { return abs(sm_dFdx(v)) + abs(sm_dFdy(v)); }\n";
@@ -5650,13 +5656,26 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                     ss << "            }\n";
                 }
                 if (ben) {
-                    if (kfc == 4 || kfc == 7 || kfc == 19) {
+                    const bool kfc_unorm = (kfc <= 3 || kfc == 9 || kfc == 13 || kfc == 15 || kfc == 17 || kfc == 18 || kfc == 20 || kfc == 31 || kfc == 32);
+                    const bool kfc_snorm = (kfc == 12 || kfc == 14 || kfc == 16 || kfc == 21 || kfc == 22 || kfc == 23);
+                    if (kfc_unorm) {
+                        ss << "            out_c = clamp(out_c, 0.0, 1.0);\n";
+                        if (rt_i == 0 && dual_src1) ss << "            src1_c = clamp(src1_c, 0.0, 1.0);\n";
+                    } else if (kfc_snorm) {
+                        ss << "            out_c = clamp(out_c, -1.0, 1.0);\n";
+                        if (rt_i == 0 && dual_src1) ss << "            src1_c = clamp(src1_c, -1.0, 1.0);\n";
+                    } else if (kfc == 4 || kfc == 7 || kfc == 19) {
                         ss << "            { vec4 _s16 = sm_safe_f16(out_c); out_c = vec4(unpackHalf2x16(sm_pack_f16x2_rtz(_s16.rg)), unpackHalf2x16(sm_pack_f16x2_rtz(_s16.ba))); }\n";
                     }
                     ss << "            vec3 sf_rgb = sm_blend_factor(" << u4("rt_src_blend") << ", out_c, dst_c, src1_c).rgb;\n";
                     ss << "            vec3 df_rgb = sm_blend_factor(" << u4("rt_dst_blend") << ", out_c, dst_c, src1_c).rgb;\n";
                     ss << "            float sf_a  = sm_blend_factor(" << u4("rt_src_alpha") << ", out_c, dst_c, src1_c).a;\n";
                     ss << "            float df_a  = sm_blend_factor(" << u4("rt_dst_alpha") << ", out_c, dst_c, src1_c).a;\n";
+                    if (kfc_unorm) {
+                        ss << "            sf_rgb = clamp(sf_rgb, 0.0, 1.0); df_rgb = clamp(df_rgb, 0.0, 1.0); sf_a = clamp(sf_a, 0.0, 1.0); df_a = clamp(df_a, 0.0, 1.0);\n";
+                    } else if (kfc_snorm) {
+                        ss << "            sf_rgb = clamp(sf_rgb, -1.0, 1.0); df_rgb = clamp(df_rgb, -1.0, 1.0); sf_a = clamp(sf_a, -1.0, 1.0); df_a = clamp(df_a, -1.0, 1.0);\n";
+                    }
                     ss << "            out_c = vec4(sm_blend_combine3(" << u4("rt_blend_op") << ", out_c.rgb, dst_c.rgb, sf_rgb, df_rgb), "
                        << "sm_blend_combine1(" << u4("rt_alpha_op") << ", out_c.a, dst_c.a, sf_a, df_a));\n";
                 }
@@ -5711,11 +5730,21 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             }
             if (ben) {
                 ss << "                    if (do_bl) {\n";
-                ss << "                        if (fc == 4u || fc == 7u || fc == 19u) { vec4 _s16 = sm_safe_f16(out_c); out_c = vec4(unpackHalf2x16(sm_pack_f16x2_rtz(_s16.rg)), unpackHalf2x16(sm_pack_f16x2_rtz(_s16.ba))); }\n";
+                ss << "                        bool _bl_unorm = (fc <= 3u || fc == 9u || fc == 13u || fc == 15u || fc == 17u || fc == 18u || fc == 20u || fc == 31u || fc == 32u);\n";
+                ss << "                        bool _bl_snorm = (!_bl_unorm) && (fc == 12u || fc == 14u || fc == 16u || fc == 21u || fc == 22u || fc == 23u);\n";
+                ss << "                        if (_bl_unorm) { out_c = clamp(out_c, 0.0, 1.0);";
+                if (rt_i == 0 && dual_src1) ss << " src1_c = clamp(src1_c, 0.0, 1.0);";
+                ss << " }\n";
+                ss << "                        else if (_bl_snorm) { out_c = clamp(out_c, -1.0, 1.0);";
+                if (rt_i == 0 && dual_src1) ss << " src1_c = clamp(src1_c, -1.0, 1.0);";
+                ss << " }\n";
+                ss << "                        else if (fc == 4u || fc == 7u || fc == 19u) { vec4 _s16 = sm_safe_f16(out_c); out_c = vec4(unpackHalf2x16(sm_pack_f16x2_rtz(_s16.rg)), unpackHalf2x16(sm_pack_f16x2_rtz(_s16.ba))); }\n";
                 ss << "                        vec3 sf_rgb = sm_blend_factor(" << u4("rt_src_blend") << ", out_c, dst_c, src1_c).rgb;\n";
                 ss << "                        vec3 df_rgb = sm_blend_factor(" << u4("rt_dst_blend") << ", out_c, dst_c, src1_c).rgb;\n";
                 ss << "                        float sf_a  = sm_blend_factor(" << u4("rt_src_alpha") << ", out_c, dst_c, src1_c).a;\n";
                 ss << "                        float df_a  = sm_blend_factor(" << u4("rt_dst_alpha") << ", out_c, dst_c, src1_c).a;\n";
+                ss << "                        if (_bl_unorm) { sf_rgb = clamp(sf_rgb, 0.0, 1.0); df_rgb = clamp(df_rgb, 0.0, 1.0); sf_a = clamp(sf_a, 0.0, 1.0); df_a = clamp(df_a, 0.0, 1.0); }\n";
+                ss << "                        else if (_bl_snorm) { sf_rgb = clamp(sf_rgb, -1.0, 1.0); df_rgb = clamp(df_rgb, -1.0, 1.0); sf_a = clamp(sf_a, -1.0, 1.0); df_a = clamp(df_a, -1.0, 1.0); }\n";
                 ss << "                        out_c = vec4(sm_blend_combine3(" << u4("rt_blend_op") << ", out_c.rgb, dst_c.rgb, sf_rgb, df_rgb), "
                    << "sm_blend_combine1(" << u4("rt_alpha_op") << ", out_c.a, dst_c.a, sf_a, df_a));\n";
                 ss << "                    }\n";
@@ -5791,10 +5820,23 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "        sm_gl_FrontFacing = (ts.idx.w & 0x80000000u) != 0u;\n";
         ss << "        float fx = float(p.x) + 0.5, fy = float(p.y) + 0.5;\n";
         ss << "        if ((sm_fs.extra_cfg & 0x01000000u) != 0u) {\n";
-        ss << "            fx += ((p.y & 1u) == 0u) ? 0.25 : -0.25;\n";
-        ss << "            fy += ((p.x & 1u) == 0u) ? -0.25 : 0.25;\n";
+        ss << "            if ((sm_fs.extra_cfg & 0x04000000u) != 0u) {\n";
+        ss << "                fx += ((p.x & 1u) == 0u) ? 1.0 : -1.0;\n";
+        ss << "                fy += ((p.x & 1u) == 0u) ? (((p.y & 1u) == 0u) ? 1.0 : -1.0) : 0.0;\n";
+        ss << "            } else {\n";
+        ss << "                fx += ((p.y & 1u) == 0u) ? 0.25 : -0.25;\n";
+        ss << "                fy += ((p.x & 1u) == 0u) ? -0.25 : 0.25;\n";
+        ss << "            }\n";
+        ss << "        }\n";
+        ss << "        bool sm_m2_ctr = ((sm_fs.extra_cfg & 0x07000000u) == 0x05000000u);\n";
+        ss << "        float vfx = fx, vfy = fy;\n";
+        ss << "        if (sm_m2_ctr) {\n";
+        ss << "            float _bx = float(p.x & ~1u), _by = float(p.y & ~1u);\n";
+        ss << "            vfx = _bx + (((p.y & 1u) != 0u && (p.x & 1u) == 0u) ? 3.0 : 1.0);\n";
+        ss << "            vfy = _by + (((p.y & 1u) != 0u && (p.x & 1u) != 0u) ? 3.0 : 1.0);\n";
         ss << "        }\n";
         ss << "        precise float l0, l1, l2, pz;\n";
+        ss << "        precise float vl0, vl1, vl2, vpz;\n";
         ss << "        float b0, b1, b2, wsum;\n";
         if (use_shared_q && !is_full_cov) {
             ss << "        SmTriSetup pe_b = sm_qe[" << eff_tri_expr << "];\n";
@@ -5811,6 +5853,19 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             ss << "            l0 = b0 * _hc0.w * _ihw; l1 = b1 * _hc1.w * _ihw; l2 = (1.0 - l0) - l1;\n";
             ss << "            float _hndc_z = (b0 * _hc0.z + b1 * _hc1.z + b2 * _hc2.z) * _ihw;\n";
             ss << "            pz = clamp(fma(_hndc_z, sm_fs.quad_z.y - sm_fs.quad_z.x, sm_fs.quad_z.x), 0.0, 1.0);\n";
+            ss << "            if (sm_m2_ctr) {\n";
+            ss << "                vec3 _vqpt = vec3(vfx, vfy, 1.0);\n";
+            ss << "                float _vhe0 = dot(pe_b.v0.xyz, _vqpt), _vhe1 = dot(pe_b.v1.xyz, _vqpt), _vhe2 = dot(pe_b.v2.xyz, _vqpt);\n";
+            ss << "                float _vhs = _vhe0 + _vhe1 + _vhe2;\n";
+            ss << "                float _vihs = (abs(_vhs) > 1e-12) ? (1.0 / _vhs) : 0.0;\n";
+            ss << "                b0 = _vhe0 * _vihs; b1 = _vhe1 * _vihs; b2 = 1.0 - b0 - b1;\n";
+            ss << "                float _vhw = b0 * _hc0.w + b1 * _hc1.w + b2 * _hc2.w;\n";
+            ss << "                float _vihw = (_vhw > 1e-7) ? (1.0 / _vhw) : 1.0;\n";
+            ss << "                wsum = _vihw;\n";
+            ss << "                vl0 = b0 * _hc0.w * _vihw; vl1 = b1 * _hc1.w * _vihw; vl2 = (1.0 - vl0) - vl1;\n";
+            ss << "                float _vhndc_z = (b0 * _hc0.z + b1 * _hc1.z + b2 * _hc2.z) * _vihw;\n";
+            ss << "                vpz = clamp(fma(_vhndc_z, sm_fs.quad_z.y - sm_fs.quad_z.x, sm_fs.quad_z.x), 0.0, 1.0);\n";
+            ss << "            } else { vl0 = l0; vl1 = l1; vl2 = l2; vpz = pz; }\n";
             ss << "        } else {\n";
             ss << "            precise float _ev0 = sm_kahan_edge(pe_b.v0, fx, fy);\n";
             ss << "            precise float _ev1 = sm_kahan_edge(pe_b.v1, fx, fy);\n";
@@ -5819,13 +5874,19 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             ss << "            l2 = (1.0 - l0) - l1;\n";
             ss << "            precise float _dz1 = ts.v1.z - ts.v0.z, _dz2 = ts.v2.z - ts.v0.z;\n";
             ss << "            pz = clamp(fma(l2, _dz2, fma(l1, _dz1, ts.v0.z)), 0.0, 1.0);\n";
+            ss << "            if (sm_m2_ctr) {\n";
+            ss << "                vl0 = sm_kahan_edge(pe_b.v0, vfx, vfy) * ts.area.x;\n";
+            ss << "                vl1 = sm_kahan_edge(pe_b.v1, vfx, vfy) * ts.area.x;\n";
+            ss << "                vl2 = (1.0 - vl0) - vl1;\n";
+            ss << "                vpz = clamp(fma(vl2, _dz2, fma(vl1, _dz1, ts.v0.z)), 0.0, 1.0);\n";
+            ss << "            } else { vl0 = l0; vl1 = l1; vl2 = l2; vpz = pz; }\n";
             ss << "            if (ts.v0.w == ts.v1.w && ts.v0.w == ts.v2.w) {\n";
-            ss << "                wsum = ts.v0.w; b0 = l0; b1 = l1; b2 = l2;\n";
+            ss << "                wsum = ts.v0.w; b0 = vl0; b1 = vl1; b2 = vl2;\n";
             ss << "            } else {\n";
-            ss << "                float w0 = l0 * ts.v0.w, w1 = l1 * ts.v1.w, w2 = l2 * ts.v2.w;\n";
+            ss << "                float w0 = vl0 * ts.v0.w, w1 = vl1 * ts.v1.w, w2 = vl2 * ts.v2.w;\n";
             ss << "                wsum = w0 + w1 + w2;\n";
             ss << "                if (wsum > 1e-7) { float inv_wsum = 1.0 / wsum; b1 = w1 * inv_wsum; b2 = w2 * inv_wsum; b0 = 1.0 - b1 - b2; }\n";
-            ss << "                else             { b0 = l0; b1 = l1; b2 = l2; }\n";
+            ss << "                else             { b0 = vl0; b1 = vl1; b2 = vl2; }\n";
             ss << "            }\n";
             ss << "        }\n";
         } else {
@@ -5841,28 +5902,43 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                 ss << "        precise float _ev1 = sm_kahan_edge(pe_b.v1, fx, fy);\n";
                 ss << "        l0 = _ev0 * ts.area.x;\n";
                 ss << "        l1 = _ev1 * ts.area.x;\n";
+                ss << "        l2 = (1.0 - l0) - l1;\n";
+                ss << "        precise float _dz1 = ts.v1.z - ts.v0.z, _dz2 = ts.v2.z - ts.v0.z;\n";
+                ss << "        pz = clamp(fma(l2, _dz2, fma(l1, _dz1, ts.v0.z)), 0.0, 1.0);\n";
+                ss << "        if (sm_m2_ctr) {\n";
+                ss << "            vl0 = sm_kahan_edge(pe_b.v0, vfx, vfy) * ts.area.x;\n";
+                ss << "            vl1 = sm_kahan_edge(pe_b.v1, vfx, vfy) * ts.area.x;\n";
+                ss << "            vl2 = (1.0 - vl0) - vl1;\n";
+                ss << "            vpz = clamp(fma(vl2, _dz2, fma(vl1, _dz1, ts.v0.z)), 0.0, 1.0);\n";
+                ss << "        } else { vl0 = l0; vl1 = l1; vl2 = l2; vpz = pz; }\n";
             } else {
                 ss << "        vec2 s0 = ts.v0.xy, s1 = ts.v1.xy, s2 = ts.v2.xy;\n";
                 ss << "        l0 = sm_edge_eval(s1, s2, fx, fy) * ts.area.x;\n";
                 ss << "        l1 = sm_edge_eval(s2, s0, fx, fy) * ts.area.x;\n";
+                ss << "        l2 = (1.0 - l0) - l1;\n";
+                ss << "        precise float _dz1 = ts.v1.z - ts.v0.z, _dz2 = ts.v2.z - ts.v0.z;\n";
+                ss << "        pz = clamp(fma(l2, _dz2, fma(l1, _dz1, ts.v0.z)), 0.0, 1.0);\n";
+                ss << "        if (sm_m2_ctr) {\n";
+                ss << "            vl0 = sm_edge_eval(s1, s2, vfx, vfy) * ts.area.x;\n";
+                ss << "            vl1 = sm_edge_eval(s2, s0, vfx, vfy) * ts.area.x;\n";
+                ss << "            vl2 = (1.0 - vl0) - vl1;\n";
+                ss << "            vpz = clamp(fma(vl2, _dz2, fma(vl1, _dz1, ts.v0.z)), 0.0, 1.0);\n";
+                ss << "        } else { vl0 = l0; vl1 = l1; vl2 = l2; vpz = pz; }\n";
             }
-            ss << "        l2 = (1.0 - l0) - l1;\n";
-            ss << "        precise float _dz1 = ts.v1.z - ts.v0.z, _dz2 = ts.v2.z - ts.v0.z;\n";
-            ss << "        pz = clamp(fma(l2, _dz2, fma(l1, _dz1, ts.v0.z)), 0.0, 1.0);\n";
             ss << "        if (ts.v0.w == ts.v1.w && ts.v0.w == ts.v2.w) {\n";
-            ss << "            wsum = ts.v0.w; b0 = l0; b1 = l1; b2 = l2;\n";
+            ss << "            wsum = ts.v0.w; b0 = vl0; b1 = vl1; b2 = vl2;\n";
             ss << "        } else {\n";
-            ss << "            float w0 = l0 * ts.v0.w, w1 = l1 * ts.v1.w, w2 = l2 * ts.v2.w;\n";
+            ss << "            float w0 = vl0 * ts.v0.w, w1 = vl1 * ts.v1.w, w2 = vl2 * ts.v2.w;\n";
             ss << "            wsum = w0 + w1 + w2;\n";
             ss << "            if (wsum > 1e-7) { float inv_wsum = 1.0 / wsum; b1 = w1 * inv_wsum; b2 = w2 * inv_wsum; b0 = 1.0 - b1 - b2; }\n";
-            ss << "            else             { b0 = l0; b1 = l1; b2 = l2; }\n";
+            ss << "            else             { b0 = vl0; b1 = vl1; b2 = vl2; }\n";
             ss << "        }\n";
         }
         ss << "        if ((sm_fs.extra_cfg & 0x01000000u) != 0u) {\n";
         ss << "            uint _sid = ((p.y & 1u) << 1u) | (p.x & 1u);\n";
         ss << "            sm_gl_SampleID = int(_sid);\n";
         ss << "            sm_gl_SamplePosition = vec2(fx * 0.5 - float(p.x >> 1u), fy * 0.5 - float(p.y >> 1u));\n";
-        ss << "            sm_gl_FragCoord = ((sm_fs.extra_cfg & 0x02000000u) != 0u) ? vec4(fx * 0.5, fy * 0.5, pz, wsum) : vec4(float(p.x >> 1u) + 0.5, float(p.y >> 1u) + 0.5, pz, wsum);\n";
+        ss << "            sm_gl_FragCoord = sm_m2_ctr ? vec4(vfx * 0.5, vfy * 0.5, vpz, wsum) : (((sm_fs.extra_cfg & 0x02000000u) != 0u) ? vec4(fx * 0.5, fy * 0.5, pz, wsum) : vec4(float(p.x >> 1u) + 0.5, float(p.y >> 1u) + 0.5, pz, wsum));\n";
         ss << "        } else {\n";
         ss << "            sm_gl_FragCoord = vec4(fx, fy, pz, wsum);\n";
         ss << "        }\n";
@@ -5914,8 +5990,8 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                         ss << "            " << dst_var << " = " << cp << vbuf_name << "[vi0 + " << off << "u]" << s << cs << ";\n";
                     } else if (io.is_noperspective) {
                         ss << "            vec4 _v0 = " << vbuf_name << "[vi0 + " << off << "u];\n"
-                           << "            vec4 interp = _v0 + (" << vbuf_name << "[vi1 + " << off << "u] - _v0) * l1 + "
-                           << "(" << vbuf_name << "[vi2 + " << off << "u] - _v0) * l2;\n";
+                           << "            vec4 interp = _v0 + (" << vbuf_name << "[vi1 + " << off << "u] - _v0) * vl1 + "
+                           << "(" << vbuf_name << "[vi2 + " << off << "u] - _v0) * vl2;\n";
                         ss << "            " << dst_var << " = " << cp << "interp" << s << cs << ";\n";
                     } else {
                         ss << "            vec4 _v0 = " << vbuf_name << "[vi0 + " << off << "u];\n"
@@ -6091,8 +6167,13 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     ss << "        if (in_bounds) {\n";
     ss << "            float qfx = float(p.x) + 0.5, qfy = float(p.y) + 0.5;\n";
     ss << "            if ((sm_fs.extra_cfg & 0x01000000u) != 0u) {\n";
-    ss << "                qfx += ((p.y & 1u) == 0u) ? 0.25 : -0.25;\n";
-    ss << "                qfy += ((p.x & 1u) == 0u) ? -0.25 : 0.25;\n";
+    ss << "                if ((sm_fs.extra_cfg & 0x04000000u) != 0u) {\n";
+    ss << "                    qfx += ((p.x & 1u) == 0u) ? 1.0 : -1.0;\n";
+    ss << "                    qfy += ((p.x & 1u) == 0u) ? (((p.y & 1u) == 0u) ? 1.0 : -1.0) : 0.0;\n";
+    ss << "                } else {\n";
+    ss << "                    qfx += ((p.y & 1u) == 0u) ? 0.25 : -0.25;\n";
+    ss << "                    qfy += ((p.x & 1u) == 0u) ? -0.25 : 0.25;\n";
+    ss << "                }\n";
     ss << "            }\n";
     ss << "            uint best_ord = 0u;\n";
     if (hints.depth_test_en && !uses_frag_depth) {
@@ -6329,8 +6410,13 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     ss << "        if (in_bounds) {\n";
     ss << "            float qfx = float(p.x) + 0.5, qfy = float(p.y) + 0.5;\n";
     ss << "            if ((sm_fs.extra_cfg & 0x01000000u) != 0u) {\n";
-    ss << "                qfx += ((p.y & 1u) == 0u) ? 0.25 : -0.25;\n";
-    ss << "                qfy += ((p.x & 1u) == 0u) ? -0.25 : 0.25;\n";
+    ss << "                if ((sm_fs.extra_cfg & 0x04000000u) != 0u) {\n";
+    ss << "                    qfx += ((p.x & 1u) == 0u) ? 1.0 : -1.0;\n";
+    ss << "                    qfy += ((p.x & 1u) == 0u) ? (((p.y & 1u) == 0u) ? 1.0 : -1.0) : 0.0;\n";
+    ss << "                } else {\n";
+    ss << "                    qfx += ((p.y & 1u) == 0u) ? 0.25 : -0.25;\n";
+    ss << "                    qfy += ((p.x & 1u) == 0u) ? -0.25 : 0.25;\n";
+    ss << "                }\n";
     ss << "            }\n";
     ss << "            uint best_ord = 0u;\n";
     if (hints.depth_test_en && !uses_frag_depth) {
@@ -6432,8 +6518,13 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "        uint pidx = in_bounds ? (p.y * sm_fs.width + p.x) : 0u;\n";
         ss << "        float qfx = float(p.x) + 0.5, qfy = float(p.y) + 0.5;\n";
         ss << "        if ((sm_fs.extra_cfg & 0x01000000u) != 0u) {\n";
-        ss << "            qfx += ((p.y & 1u) == 0u) ? 0.25 : -0.25;\n";
-        ss << "            qfy += ((p.x & 1u) == 0u) ? -0.25 : 0.25;\n";
+        ss << "            if ((sm_fs.extra_cfg & 0x04000000u) != 0u) {\n";
+        ss << "                qfx += ((p.x & 1u) == 0u) ? 1.0 : -1.0;\n";
+        ss << "                qfy += ((p.x & 1u) == 0u) ? (((p.y & 1u) == 0u) ? 1.0 : -1.0) : 0.0;\n";
+        ss << "            } else {\n";
+        ss << "                qfx += ((p.y & 1u) == 0u) ? 0.25 : -0.25;\n";
+        ss << "                qfy += ((p.x & 1u) == 0u) ? -0.25 : 0.25;\n";
+        ss << "            }\n";
         ss << "        }\n";
         ss << "        SmFbU32RW _fb_tc = SmFbU32RW(packUint2x32(uvec2(sm_fs.qv_vb0_lo, sm_fs.qv_vb0_hi)));\n";
         ss << "        SmFbU32RO _fb_tb = SmFbU32RO(packUint2x32(uvec2(sm_fs.qv_vb1_lo, sm_fs.qv_vb1_hi)));\n";
@@ -6898,8 +6989,13 @@ bool sm_build_null_fs_stencil_spv(uint32_t sm_set_idx,
        << "            bool ff = (ts.idx.w & 0x80000000u) != 0u;\n"
        << "            float fx = float(p.x) + 0.5, fy = float(p.y) + 0.5;\n"
        << "            if ((sm_fs.extra_cfg & 0x01000000u) != 0u) {\n"
-       << "                fx += ((p.y & 1u) == 0u) ? 0.25 : -0.25;\n"
-       << "                fy += ((p.x & 1u) == 0u) ? -0.25 : 0.25;\n"
+       << "                if ((sm_fs.extra_cfg & 0x04000000u) != 0u) {\n"
+       << "                    fx += ((p.x & 1u) == 0u) ? 1.0 : -1.0;\n"
+       << "                    fy += ((p.x & 1u) == 0u) ? (((p.y & 1u) == 0u) ? 1.0 : -1.0) : 0.0;\n"
+       << "                } else {\n"
+       << "                    fx += ((p.y & 1u) == 0u) ? 0.25 : -0.25;\n"
+       << "                    fy += ((p.x & 1u) == 0u) ? -0.25 : 0.25;\n"
+       << "                }\n"
        << "            }\n"
        << "            vec2 s0 = ts.v0.xy, s1 = ts.v1.xy, s2 = ts.v2.xy;\n"
        << "            precise float l0 = sm_edge_eval(s1, s2, fx, fy) * ts.area.x;\n"
