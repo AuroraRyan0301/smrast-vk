@@ -1930,6 +1930,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit(
                                  pSubmits[i].commandBufferCount);
             }
         }
+        sm_tap_on_submit_sync(fence, nullptr, 0);
     }
     if (__builtin_expect(g_sm_calllog_enabled, 0)) {
         for (uint32_t i = 0; i < submitCount; ++i) {
@@ -6397,9 +6398,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_ResetFences(VkDevice d, uint32_t n, con
     return reinterpret_cast<SmDevice*>(d)->fn.ResetFences(reinterpret_cast<SmDevice*>(d)->real_dev, n, f);
 }
 static VKAPI_ATTR VkResult VKAPI_CALL sm_GetFenceStatus(VkDevice d, VkFence f) {
+    if (__builtin_expect(g_sm_tap_enabled, 0) && sm_tap_is_fence_held(f)) return VK_NOT_READY;
     return reinterpret_cast<SmDevice*>(d)->fn.GetFenceStatus(reinterpret_cast<SmDevice*>(d)->real_dev, f);
 }
 static VKAPI_ATTR VkResult VKAPI_CALL sm_WaitForFences(VkDevice d, uint32_t n, const VkFence* f, VkBool32 all, uint64_t t) {
+    if (__builtin_expect(g_sm_tap_enabled, 0)) sm_tap_wait_if_fences_held(n, f);
     SM_TRACE("WaitForFences(n=%u, timeout=%llu) enter", n, (unsigned long long)t);
     SM_TRACE_SYNC("WaitForFences(n=%u, f0=%p, all=%u, t=%llu) enter", n, n ? (void*)f[0] : nullptr, (unsigned)all, (unsigned long long)t);
     uint64_t t0 = (g_sm_prof_en || g_sm_tldiag_env) ? sm_prof_now_us() : 0;
@@ -6425,7 +6428,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_GetSemaphoreCounterValue(VkDevice d, Vk
         fprintf(stderr, "[SmRast] ERROR: vkGetSemaphoreCounterValue unsupported by backend device!\n");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    return dev->fn.GetSemaphoreCounterValue(dev->real_dev, s, v);
+    VkResult r = dev->fn.GetSemaphoreCounterValue(dev->real_dev, s, v);
+    if (__builtin_expect(g_sm_tap_enabled && r == VK_SUCCESS && v != nullptr, 0)) {
+        *v = sm_tap_clamp_sem_value(s, *v);
+    }
+    return r;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL sm_WaitSemaphores(VkDevice d, const VkSemaphoreWaitInfo* wi, uint64_t t) {
     auto* dev = reinterpret_cast<SmDevice*>(d);
@@ -6433,6 +6440,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_WaitSemaphores(VkDevice d, const VkSema
         fprintf(stderr, "[SmRast] ERROR: vkWaitSemaphores unsupported by backend device!\n");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
+    if (__builtin_expect(g_sm_tap_enabled, 0)) sm_tap_wait_if_sems_held(wi);
     uint64_t wval0 = (wi && wi->semaphoreCount && wi->pValues) ? wi->pValues[0] : 0ull;
     SM_TRACE("WaitSemaphores(n=%u, val0=%llu, timeout=%llu) enter", wi ? wi->semaphoreCount : 0, (unsigned long long)wval0, (unsigned long long)t);
     SM_TRACE_SYNC("WaitSemaphores(n=%u, s0=%p, val0=%llu, t=%llu) enter", wi ? wi->semaphoreCount : 0, (wi && wi->semaphoreCount) ? (void*)wi->pSemaphores[0] : nullptr, (unsigned long long)wval0, (unsigned long long)t);
@@ -20135,6 +20143,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit2(
                     scbs[j] = reinterpret_cast<SmCommandBuffer*>(submits[i].pCommandBufferInfos[j].commandBuffer);
                 sm_tap_on_submit(scbs.data(), (uint32_t)scbs.size());
             }
+            sm_tap_on_submit_sync(fence, submits[i].pSignalSemaphoreInfos, submits[i].signalSemaphoreInfoCount);
         }
     }
     if (__builtin_expect(g_sm_calllog_enabled, 0)) {

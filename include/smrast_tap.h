@@ -53,3 +53,8 @@ void sm_tap_register_dual_cb(SmCommandBuffer* scb, std::vector<SmSecCmd>&& cmds)
 void sm_tap_set_dual_replay_fn(void (*fn)(SmQueue* q, const std::vector<const std::vector<SmSecCmd>*>& cbs));
 bool sm_tap_is_pass2_active();
 bool sm_tap_pass2_preui_done();
+void sm_tap_on_submit_sync(VkFence fence, const VkSemaphoreSubmitInfo* sig_sems, uint32_t sig_cnt);
+bool sm_tap_is_fence_held(VkFence f);
+void sm_tap_wait_if_fences_held(uint32_t n, const VkFence* f);
+uint64_t sm_tap_clamp_sem_value(VkSemaphore s, uint64_t val);
+void sm_tap_wait_if_sems_held(const VkSemaphoreWaitInfo* wi);

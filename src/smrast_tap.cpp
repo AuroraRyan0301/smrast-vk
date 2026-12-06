@@ -8,6 +8,8 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <mutex>
+#include <condition_variable>
+#include <chrono>
 #include <algorithm>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -92,6 +94,10 @@ struct TapState {
     void (*dual_replay_fn)(SmQueue* q, const std::vector<const std::vector<SmSecCmd>*>& cbs) = nullptr;
     std::unordered_map<SmCommandBuffer*, std::vector<SmSecCmd>> dual_cbs;
     std::vector<SmCommandBuffer*> dual_submit_order;
+    std::condition_variable dual_cv;
+    bool dual_hold_active = false;
+    std::unordered_set<VkFence> dual_held_fences;
+    std::unordered_map<VkSemaphore, uint64_t> dual_held_sem_min;
 
     // Per-device staging buffer (lazily allocated)
     SmDevice* dev = nullptr;
@@ -754,6 +760,68 @@ bool sm_tap_pass2_preui_done() {
     return g_tap.pass2_preui_done;
 }
 
+void sm_tap_on_submit_sync(VkFence fence, const VkSemaphoreSubmitInfo* sig_sems, uint32_t sig_cnt) {
+    if (!g_sm_tap_enabled) return;
+    if (g_sm_tap_mode.load(std::memory_order_acquire) != 3) return;
+    std::lock_guard<std::mutex> lk(g_tap.mtx);
+    if (!g_tap.dual_hold_active) return;
+    if (fence) g_tap.dual_held_fences.insert(fence);
+    if (sig_sems && sig_cnt > 0) {
+        for (uint32_t i = 0; i < sig_cnt; ++i) {
+            if (sig_sems[i].semaphore && sig_sems[i].value > 0) {
+                auto it = g_tap.dual_held_sem_min.find(sig_sems[i].semaphore);
+                if (it == g_tap.dual_held_sem_min.end() || sig_sems[i].value < it->second) {
+                    g_tap.dual_held_sem_min[sig_sems[i].semaphore] = sig_sems[i].value;
+                }
+            }
+        }
+    }
+}
+
+bool sm_tap_is_fence_held(VkFence f) {
+    if (!g_sm_tap_enabled || !f) return false;
+    std::lock_guard<std::mutex> lk(g_tap.mtx);
+    return g_tap.dual_hold_active && g_tap.dual_held_fences.count(f) != 0;
+}
+
+void sm_tap_wait_if_fences_held(uint32_t n, const VkFence* f) {
+    if (!g_sm_tap_enabled || !f || n == 0) return;
+    std::unique_lock<std::mutex> lk(g_tap.mtx);
+    if (!g_tap.dual_hold_active) return;
+    bool hit = false;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (g_tap.dual_held_fences.count(f[i])) { hit = true; break; }
+    }
+    if (hit) {
+        g_tap.dual_cv.wait_for(lk, std::chrono::milliseconds(3000), [] { return !g_tap.dual_hold_active; });
+    }
+}
+
+uint64_t sm_tap_clamp_sem_value(VkSemaphore s, uint64_t val) {
+    if (!g_sm_tap_enabled || !s) return val;
+    std::lock_guard<std::mutex> lk(g_tap.mtx);
+    if (!g_tap.dual_hold_active) return val;
+    auto it = g_tap.dual_held_sem_min.find(s);
+    if (it != g_tap.dual_held_sem_min.end() && val >= it->second) {
+        return (it->second > 0) ? (it->second - 1ull) : 0ull;
+    }
+    return val;
+}
+
+void sm_tap_wait_if_sems_held(const VkSemaphoreWaitInfo* wi) {
+    if (!g_sm_tap_enabled || !wi || !wi->pSemaphores || !wi->pValues || wi->semaphoreCount == 0) return;
+    std::unique_lock<std::mutex> lk(g_tap.mtx);
+    if (!g_tap.dual_hold_active) return;
+    bool hit = false;
+    for (uint32_t i = 0; i < wi->semaphoreCount; ++i) {
+        auto it = g_tap.dual_held_sem_min.find(wi->pSemaphores[i]);
+        if (it != g_tap.dual_held_sem_min.end() && wi->pValues[i] >= it->second) { hit = true; break; }
+    }
+    if (hit) {
+        g_tap.dual_cv.wait_for(lk, std::chrono::milliseconds(3000), [] { return !g_tap.dual_hold_active; });
+    }
+}
+
 void sm_tap_on_submit(SmCommandBuffer* const* cbs, uint32_t count) {
     if (!g_sm_tap_enabled || !cbs || count == 0) return;
     std::lock_guard<std::mutex> lk(g_tap.mtx);
@@ -874,8 +942,13 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
             g_tap.dual_warmup--;
             for (SmCommandBuffer* cb : g_tap.dual_submit_order) g_tap.dual_cbs.erase(cb);
             g_tap.dual_submit_order.clear();
-            fprintf(stderr, "[SmTap] Frame %llu DUAL warmup done (remaining unsubmitted CBs=%zu); next frame will run Pass 2 (vis) + Pass 3 (hidden)\n",
-                    (unsigned long long)fid, g_tap.dual_cbs.size());
+            if (g_tap.dual_warmup == 0) {
+                g_tap.dual_hold_active = true;
+                g_tap.dual_held_fences.clear();
+                g_tap.dual_held_sem_min.clear();
+            }
+            fprintf(stderr, "[SmTap] Frame %llu DUAL warmup done (remaining unsubmitted CBs=%zu, hold_sync=%d); next frame will run Pass 2 (vis) + Pass 3 (hidden)\n",
+                    (unsigned long long)fid, g_tap.dual_cbs.size(), (int)g_tap.dual_hold_active);
         } else if (mode == 3 && g_tap.dual_replay_fn && !g_tap.dual_submit_order.empty()) {
             // Stop mirroring new CBs immediately so background threads cannot mutate dual_cbs during Pass 2/3!
             if (!g_tap.continuous) g_sm_tap_mode.store(0, std::memory_order_release);
@@ -938,6 +1011,10 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
                 g_tap.mtx.lock();
                 g_tap.pass2_active = false;
                 g_tap.pass2_apply_skip = false;
+                g_tap.dual_hold_active = false;
+                g_tap.dual_held_fences.clear();
+                g_tap.dual_held_sem_min.clear();
+                g_tap.dual_cv.notify_all();
                 g_tap.rps.clear(); g_tap.draws.clear(); g_tap.copies.clear();
                 g_tap.staging_used = 0; g_tap.next_rp_idx = 0; g_tap.next_draw_id = 0;
                 g_tap.preui_captured_this_frame = false; g_tap.id_buf_cleared_this_frame = false;
