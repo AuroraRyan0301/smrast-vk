@@ -512,12 +512,12 @@ bool sm_tap_on_draw(SmCommandBuffer* scb, uint32_t vert_or_idx_cnt, uint32_t ins
     SmPipeline* sp = scb->cur_gfx_pipe;
 
     uint64_t vb0_key = 0;
-    if (scb->vb[0]) {
-        vb0_key = (uint64_t)(uintptr_t)scb->vb[0]->real_buf ^ (scb->vb_off[0] * 0x9E3779B97F4A7C15ull);
+    if (scb->vtx_bufs[0]) {
+        vb0_key = (uint64_t)(uintptr_t)scb->vtx_bufs[0]->real_buf ^ (scb->vtx_offsets[0] * 0x9E3779B97F4A7C15ull);
     }
     uint64_t ib_key = 0;
-    if (scb->ib) {
-        ib_key = (uint64_t)(uintptr_t)scb->ib->real_buf ^ (scb->ib_off * 0x9E3779B97F4A7C15ull);
+    if (scb->idx_buf) {
+        ib_key = (uint64_t)(uintptr_t)scb->idx_buf->real_buf ^ (scb->idx_offset * 0x9E3779B97F4A7C15ull);
     }
 
     // Fast skip-hash / skip-vb0 check (works even when mode == 0 for replay draw filtering!)
