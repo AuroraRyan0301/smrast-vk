@@ -127,7 +127,8 @@ struct CallLogState {
     uint64_t pool_misses = 0;
     uint64_t pool_raw_bytes = 0;
     std::atomic<uint64_t> pool_disk_bytes{0};
-    bool any_shader_uses_bda = false;
+    std::unordered_set<uint64_t> bda_mods;
+    std::unordered_set<VkPipeline> bda_pipes;
 
     // Mapped HOST_VISIBLE memory regions + persistent shadows across map/unmap
     struct BufBinding { VkDeviceMemory mem; VkDeviceSize off; VkDeviceSize size; VkBufferUsageFlags usage; };
@@ -138,11 +139,13 @@ struct CallLogState {
         VkBuffer ib; VkDeviceSize ib_off; uint32_t ib_type;
         uint32_t idx_cnt; uint32_t first_idx; int32_t vtx_off;
     };
+    struct CbDsBind { std::vector<VkDescriptorSet> sets; std::vector<uint32_t> dyn_offs; };
     struct CbImgCopy { VkBuffer src; VkImage dst; VkBufferImageCopy reg; };
     struct ImgInfo { VkFormat fmt; uint32_t w, h, d, mips, layers; };
     struct ImgBinding { VkDeviceMemory mem; VkDeviceSize off; VkDeviceSize size; };
     struct CbScanMeta {
         bool has_gpu_work = false;
+        bool uses_bda_pipe = false;
         std::vector<CbBufSlice> slices;
         std::vector<CbDrawIdxVb> draw_idx_vbs;
         std::vector<CbBufSlice> copy_buf_slices;
@@ -150,7 +153,7 @@ struct CallLogState {
         std::vector<VkBufferView> bv_binds;
         std::vector<VkImageView> iv_binds;
         std::vector<VkImage> img_binds;
-        std::vector<std::pair<VkDescriptorSet, std::vector<uint32_t>>> ds_binds;
+        std::vector<CbDsBind> ds_binds;
     };
     struct BViewSlice { VkBuffer buf; VkDeviceSize off; VkDeviceSize range; };
     std::unordered_map<uint64_t, uint64_t> obj_gen;
@@ -851,9 +854,8 @@ void sm_calllog_on_create_sampler(VkSampler samp, const VkSamplerCreateInfo* ci)
 void sm_calllog_on_shader_module(uint64_t mod_handle, const uint32_t* code, size_t code_bytes) {
     if (!g_sm_calllog_enabled || !code || code_bytes == 0) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
-    if (!g_cl.any_shader_uses_bda && spirv_uses_physical_storage_buffer(code, code_bytes)) {
-        g_cl.any_shader_uses_bda = true;
-    }
+    if (spirv_uses_physical_storage_buffer(code, code_bytes)) g_cl.bda_mods.insert(mod_handle);
+    else g_cl.bda_mods.erase(mod_handle);
     Hash128 h = store_pool_blob_locked(code, code_bytes, "spv");
     auto& dst = obj_sink_locked();
     append_u8(dst, SMCL_OP_SHADER_MODULE);
@@ -933,8 +935,9 @@ void sm_calllog_on_create_framebuffer(VkFramebuffer fb, const VkFramebufferCreat
         append_u64(dst, (uint64_t)(uintptr_t)ci->pAttachments[i]);
 }
 
-static void append_shader_stage_extras_locked(std::vector<uint8_t>& out, const VkPipelineShaderStageCreateInfo& st) {
+static bool append_shader_stage_extras_locked(std::vector<uint8_t>& out, const VkPipelineShaderStageCreateInfo& st) {
     // 1. VK_KHR_maintenance5 inline VkShaderModuleCreateInfo in pNext (used by DXVK 2.x!)
+    bool stage_uses_bda = (st.module != VK_NULL_HANDLE && g_cl.bda_mods.count((uint64_t)(uintptr_t)st.module) != 0);
     const VkShaderModuleCreateInfo* inline_sm = nullptr;
     if (st.module == VK_NULL_HANDLE && st.pNext) {
         for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(st.pNext); n; n = n->pNext) {
@@ -945,9 +948,7 @@ static void append_shader_stage_extras_locked(std::vector<uint8_t>& out, const V
         }
     }
     if (inline_sm && inline_sm->pCode && inline_sm->codeSize >= 4) {
-        if (!g_cl.any_shader_uses_bda && spirv_uses_physical_storage_buffer(inline_sm->pCode, inline_sm->codeSize)) {
-            g_cl.any_shader_uses_bda = true;
-        }
+        if (spirv_uses_physical_storage_buffer(inline_sm->pCode, inline_sm->codeSize)) stage_uses_bda = true;
         Hash128 h = store_pool_blob_locked(inline_sm->pCode, inline_sm->codeSize, "spv");
         append_u8(out, 1u);
         append_u64(out, h.h0);
@@ -966,6 +967,7 @@ static void append_shader_stage_extras_locked(std::vector<uint8_t>& out, const V
     } else {
         append_u8(out, 0u);
     }
+    return stage_uses_bda;
 }
 
 void sm_calllog_on_create_gfx_pipe(VkPipeline pipe, const VkGraphicsPipelineCreateInfo* ci) {
@@ -979,12 +981,15 @@ void sm_calllog_on_create_gfx_pipe(VkPipeline pipe, const VkGraphicsPipelineCrea
     append_u32(dst, ci->subpass);
     uint32_t stc = (ci->pStages) ? ci->stageCount : 0u;
     append_u32(dst, stc);
+    bool pipe_bda = false;
     for (uint32_t i = 0; i < stc; ++i) {
         append_u32(dst, (uint32_t)ci->pStages[i].stage);
         append_u64(dst, (uint64_t)(uintptr_t)ci->pStages[i].module);
         append_str(dst, ci->pStages[i].pName);
-        append_shader_stage_extras_locked(dst, ci->pStages[i]);
+        if (append_shader_stage_extras_locked(dst, ci->pStages[i])) pipe_bda = true;
     }
+    if (pipe_bda) g_cl.bda_pipes.insert(pipe);
+    else g_cl.bda_pipes.erase(pipe);
     uint32_t vbc = (ci->pVertexInputState && ci->pVertexInputState->pVertexBindingDescriptions) ? ci->pVertexInputState->vertexBindingDescriptionCount : 0u;
     uint32_t vac = (ci->pVertexInputState && ci->pVertexInputState->pVertexAttributeDescriptions) ? ci->pVertexInputState->vertexAttributeDescriptionCount : 0u;
     CallLogState::PipeVtxInfo pvi{};
@@ -1062,7 +1067,8 @@ void sm_calllog_on_create_comp_pipe(VkPipeline pipe, const VkComputePipelineCrea
     append_u64(dst, (uint64_t)(uintptr_t)ci->layout);
     append_u64(dst, (uint64_t)(uintptr_t)ci->stage.module);
     append_str(dst, ci->stage.pName);
-    append_shader_stage_extras_locked(dst, ci->stage);
+    if (append_shader_stage_extras_locked(dst, ci->stage)) g_cl.bda_pipes.insert(pipe);
+    else g_cl.bda_pipes.erase(pipe);
 }
 
 void sm_calllog_on_alloc_ds(VkDescriptorSet ds, VkDescriptorSetLayout dsl) {
@@ -1280,6 +1286,7 @@ void sm_calllog_register_cb(SmCommandBuffer* scb, const std::vector<SmSecCmd>& c
         uint32_t idx_cnt; uint32_t inst_cnt; uint32_t first_idx; int32_t vtx_off; uint32_t first_inst;
     };
     std::vector<PendingDrawIdxVb> pending_didx;
+    std::vector<VkPipeline> bound_pipes;
     append_u32(bin, (uint32_t)cmds.size());
     for (const auto& c : cmds) {
         append_u8(bin, (uint8_t)c.type);
@@ -1293,9 +1300,12 @@ void sm_calllog_register_cb(SmCommandBuffer* scb, const std::vector<SmSecCmd>& c
         append_u32(bin, (uint32_t)c.dyn_offs.size());
         if (!c.dyn_offs.empty()) append_bytes(bin, c.dyn_offs.data(), c.dyn_offs.size() * sizeof(uint32_t));
         switch (c.type) {
-            case SmSecCmd::BIND_PIPE:
-                if (c.u[0] == (uint32_t)VK_PIPELINE_BIND_POINT_GRAPHICS) cur_pipe = (VkPipeline)(uintptr_t)c.h[0];
+            case SmSecCmd::BIND_PIPE: {
+                VkPipeline bp = (VkPipeline)(uintptr_t)c.h[0];
+                if (bp) bound_pipes.push_back(bp);
+                if (c.u[0] == (uint32_t)VK_PIPELINE_BIND_POINT_GRAPHICS) cur_pipe = bp;
                 break;
+            }
             case SmSecCmd::DRAW: {
                 meta.has_gpu_work = true;
                 uint64_t max_el = (uint64_t)c.u[2] + (uint64_t)c.u[0] + (uint64_t)c.u[3] + (uint64_t)c.u[1];
@@ -1388,9 +1398,11 @@ void sm_calllog_register_cb(SmCommandBuffer* scb, const std::vector<SmSecCmd>& c
                 uint32_t cnt = c.u[2];
                 if (cnt && c.blob.size() >= cnt * 8u) {
                     const uint64_t* sets = reinterpret_cast<const uint64_t*>(c.blob.data());
-                    for (uint32_t k = 0; k < cnt; ++k) {
-                        if (sets[k]) meta.ds_binds.push_back({(VkDescriptorSet)(uintptr_t)sets[k], c.dyn_offs});
-                    }
+                    CallLogState::CbDsBind dsb;
+                    dsb.sets.reserve(cnt);
+                    for (uint32_t k = 0; k < cnt; ++k) dsb.sets.push_back((VkDescriptorSet)(uintptr_t)sets[k]);
+                    dsb.dyn_offs = c.dyn_offs;
+                    meta.ds_binds.push_back(std::move(dsb));
                 }
                 break;
             }
@@ -1449,6 +1461,9 @@ void sm_calllog_register_cb(SmCommandBuffer* scb, const std::vector<SmSecCmd>& c
         }
     }
     std::lock_guard<std::mutex> lk(g_cl.mtx);
+    for (VkPipeline p : bound_pipes) {
+        if (g_cl.bda_pipes.count(p)) { meta.uses_bda_pipe = true; break; }
+    }
     for (const auto& pd : pending_didx) {
         auto pit = g_cl.pipe_vtx_info.find(pd.pipe);
         VkDeviceSize stride = pd.vb_stride;
@@ -1691,24 +1706,27 @@ void sm_calllog_on_submit(SmDevice* /*dev*/, SmCommandBuffer* const* cbs, uint32
                         add_buf_range(bvit->second.buf, bvit->second.off, bvit->second.range, bvit->second.range != VK_WHOLE_SIZE);
                 }
                 for (const auto& db : m.ds_binds) {
-                    auto dit = g_cl.ds_bufs.find(db.first);
-                    if (dit != g_cl.ds_bufs.end()) {
-                        std::vector<std::pair<uint64_t, CallLogState::DsBufEntry>> sorted_ds(dit->second.begin(), dit->second.end());
-                        std::sort(sorted_ds.begin(), sorted_ds.end(), [](const auto& a, const auto& b){ return a.first < b.first; });
-                        size_t dyn_i = 0;
-                        for (const auto& kv : sorted_ds) {
-                            const auto& e = kv.second;
-                            VkDeviceSize off = e.off;
-                            if (e.is_dyn && dyn_i < db.second.size()) off += db.second[dyn_i++];
-                            add_buf_range(e.buf, off, e.range, e.range != VK_WHOLE_SIZE);
+                    size_t dyn_i = 0;
+                    for (VkDescriptorSet ds : db.sets) {
+                        if (!ds) continue;
+                        auto dit = g_cl.ds_bufs.find(ds);
+                        if (dit != g_cl.ds_bufs.end()) {
+                            std::vector<std::pair<uint64_t, CallLogState::DsBufEntry>> sorted_ds(dit->second.begin(), dit->second.end());
+                            std::sort(sorted_ds.begin(), sorted_ds.end(), [](const auto& a, const auto& b){ return a.first < b.first; });
+                            for (const auto& kv : sorted_ds) {
+                                const auto& e = kv.second;
+                                VkDeviceSize off = e.off;
+                                if (e.is_dyn && dyn_i < db.dyn_offs.size()) off += db.dyn_offs[dyn_i++];
+                                add_buf_range(e.buf, off, e.range, e.range != VK_WHOLE_SIZE);
+                            }
+                        }
+                        auto iit = g_cl.ds_imgs.find(ds);
+                        if (iit != g_cl.ds_imgs.end()) {
+                            for (const auto& kv : iit->second) add_iv_range(kv.second);
                         }
                     }
-                    auto iit = g_cl.ds_imgs.find(db.first);
-                    if (iit != g_cl.ds_imgs.end()) {
-                        for (const auto& kv : iit->second) add_iv_range(kv.second);
-                    }
                 }
-                if (g_cl.any_shader_uses_bda) {
+                if (m.uses_bda_pipe) {
                     for (const auto& kv : g_cl.mem_bda_ranges) {
                         auto mpit = g_cl.mapped.find(kv.first);
                         if (mpit == g_cl.mapped.end() || !mpit->second.host_ptr) continue;
