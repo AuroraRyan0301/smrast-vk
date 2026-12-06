@@ -8554,7 +8554,10 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdEndRenderPass(VkCommandBuffer cb) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
     sm_flush_draw_batch(scb);
     sm_resolve_subpass_attachments(scb);
-    if (__builtin_expect(g_sm_tap_enabled, 0)) sm_tap_on_end_rp(scb);
+    if (__builtin_expect(g_sm_tap_enabled, 0) && g_sm_tap_mode.load(std::memory_order_acquire) != 0) {
+        if (!scb->wave_rt_jobs.empty()) sm_wave_flush_all(scb, 4u);
+        sm_tap_on_end_rp(scb);
+    }
     if (scb->cur_rp && scb->cur_fb) {
         bool is_multiview = (scb->cur_view_mask != 0u);
         SmSyncJob jobs[12];
@@ -9076,7 +9079,10 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdEndRendering(VkCommandBuffer cb) {
         return;
     }
     sm_flush_draw_batch(scb);
-    if (__builtin_expect(g_sm_tap_enabled, 0)) sm_tap_on_end_rp(scb);
+    if (__builtin_expect(g_sm_tap_enabled, 0) && g_sm_tap_mode.load(std::memory_order_acquire) != 0) {
+        if (!scb->wave_rt_jobs.empty()) sm_wave_flush_all(scb, 4u);
+        sm_tap_on_end_rp(scb);
+    }
     if (scb->in_dyn_rendering) {
         SmSyncJob immediate_jobs[12];
         uint32_t njobs = 0;
