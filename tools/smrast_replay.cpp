@@ -53,7 +53,7 @@ struct ZstdDec {
         std::vector<uint8_t> raw((size_t)sz);
         if (fread(raw.data(), 1, (size_t)sz, f) != (size_t)sz) { fclose(f); return false; }
         fclose(f);
-        bool is_zst = (path.size() > 4 && path.compare(path.size() - 4, 4, ".zst") == 0);
+        bool is_zst = (raw.size() >= 4 && raw[0] == 0x28 && raw[1] == 0xB5 && raw[2] == 0x2F && raw[3] == 0xFD);
         if (!is_zst) { out = std::move(raw); return true; }
         if (!decompress) return false;
         unsigned long long dsz = content_size(raw.data(), raw.size());
@@ -1289,7 +1289,8 @@ int main(int argc, char** argv) {
         }
         printf("[smrast_replay --render] DONE! Offline-rendered %zu/%zu frames -> %s\n",
                rendered, frame_files.size(), render_out.c_str());
-        return (rendered > 0) ? 0 : 2;
+        fflush(stdout); fflush(stderr);
+        _exit((rendered > 0) ? 0 : 2);
     }
 
     // Fast Decode & Verify Mode (--verify)
