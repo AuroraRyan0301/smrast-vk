@@ -8620,7 +8620,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdEndRenderPass(VkCommandBuffer cb) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
     sm_flush_draw_batch(scb);
     sm_resolve_subpass_attachments(scb);
-    if (__builtin_expect(g_sm_tap_enabled, 0) && g_sm_tap_mode.load(std::memory_order_acquire) != 0) {
+    if (__builtin_expect(g_sm_tap_enabled, 0) && (g_sm_tap_mode.load(std::memory_order_acquire) != 0 || sm_tap_is_pass2_active())) {
         if (!scb->wave_rt_jobs.empty()) sm_wave_flush_all(scb, 4u);
         sm_tap_on_end_rp(scb);
     }
@@ -9113,7 +9113,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdEndRendering(VkCommandBuffer cb) {
     if (scb->is_secondary) { SmSecCmd c{}; c.type = SmSecCmd::END_REND; scb->sec_cmds.push_back(std::move(c)); return; }
     // v2.0 Pillar A: Cross-RP Batch Coalescing for back-to-back linear_aliased Dynamic Rendering passes!
     bool can_defer_rp = false;
-    if (sm_cross_rp_enabled(scb) && !(__builtin_expect(g_sm_tap_enabled, 0) && g_sm_tap_mode.load(std::memory_order_acquire) != 0) &&
+    if (sm_cross_rp_enabled(scb) && !(__builtin_expect(g_sm_tap_enabled, 0) && (g_sm_tap_mode.load(std::memory_order_acquire) != 0 || sm_tap_is_pass2_active())) &&
         scb->in_dyn_rendering && !scb->dyn_suspending && scb->cur_view_mask == 0u &&
         !scb->rp_buckets.empty() && scb->rp_pool_reorderable &&
         !scb->batch.active && scb->blend_mats.empty() && !scb->light_batch.active && !scb->pass_wrote_stn) {
@@ -9150,7 +9150,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdEndRendering(VkCommandBuffer cb) {
         return;
     }
     sm_flush_draw_batch(scb);
-    if (__builtin_expect(g_sm_tap_enabled, 0) && g_sm_tap_mode.load(std::memory_order_acquire) != 0) {
+    if (__builtin_expect(g_sm_tap_enabled, 0) && (g_sm_tap_mode.load(std::memory_order_acquire) != 0 || sm_tap_is_pass2_active())) {
         if (!scb->wave_rt_jobs.empty()) sm_wave_flush_all(scb, 4u);
         sm_tap_on_end_rp(scb);
     }
@@ -21168,21 +21168,23 @@ static void sm_replay_secondary_cb(SmCommandBuffer* primary, SmCommandBuffer* se
 static void sm_dual_replay_exec(SmQueue* q, const std::vector<const std::vector<SmSecCmd>*>& cbs) {
     if (!q || !q->dev || cbs.empty()) return;
     SmDevice* dev = q->dev;
-    VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, 0u};
+    VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, 0u};
     VkCommandPool pool = VK_NULL_HANDLE;
     if (sm_CreateCommandPool(reinterpret_cast<VkDevice>(dev), &cpci, nullptr, &pool) != VK_SUCCESS) return;
     VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
     VkCommandBuffer rcb = VK_NULL_HANDLE;
     if (sm_AllocateCommandBuffers(reinterpret_cast<VkDevice>(dev), &cbai, &rcb) == VK_SUCCESS && rcb) {
+        auto* scb = reinterpret_cast<SmCommandBuffer*>(rcb);
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-        if (sm_BeginCommandBuffer(rcb, &bi) == VK_SUCCESS) {
-            auto* scb = reinterpret_cast<SmCommandBuffer*>(rcb);
-            for (const auto* vec : cbs) sm_replay_cmds_vec(scb, *vec);
-            sm_EndCommandBuffer(rcb);
-            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-            si.commandBufferCount = 1;
-            si.pCommandBuffers = &scb->real_cb;
-            {
+        for (const auto* vec : cbs) {
+            if (!vec || vec->empty()) continue;
+            dev->fn.ResetCommandBuffer(scb->real_cb, 0);
+            if (sm_BeginCommandBuffer(rcb, &bi) == VK_SUCCESS) {
+                sm_replay_cmds_vec(scb, *vec);
+                sm_EndCommandBuffer(rcb);
+                VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                si.commandBufferCount = 1;
+                si.pCommandBuffers = &scb->real_cb;
                 std::lock_guard<std::mutex> qlk(q->mtx);
                 dev->fn.QueueSubmit(q->real_q, 1, &si, VK_NULL_HANDLE);
                 dev->fn.QueueWaitIdle(q->real_q);
