@@ -21189,7 +21189,7 @@ static void sm_dual_replay_exec(SmQueue* q, const std::vector<const std::vector<
                 VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
                 si.commandBufferCount = 1;
                 si.pCommandBuffers = &scb->real_cb;
-                std::lock_guard<std::mutex> qlk(q->mtx);
+                // Caller (sm_tap_on_present) holds q->mtx across both p2vis & p3hid!
                 dev->fn.QueueSubmit(q->real_q, 1, &si, VK_NULL_HANDLE);
                 dev->fn.QueueWaitIdle(q->real_q);
                 fprintf(stderr, " done\n"); fflush(stderr);

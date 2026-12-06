@@ -926,8 +926,16 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
                     fprintf(stderr, "[SmTap] Frame %llu DUAL %s: replayed %zu CBs, wrote %zu planes (apply_skip=%d, skip_vb0=%zu)\n",
                             (unsigned long long)fid, suffix, ordered.size(), pw, (int)apply_skip, g_tap.dual_skip_vb0.size());
                 };
-                run_pass(false, "p2vis");
-                run_pass(true,  "p3hid");
+                // Hold q->mtx across BOTH p2vis and p3hid so dxvk-submit cannot interleave Frame N+1 CBs or wait-semaphores onto q->real_q!
+                g_tap.mtx.unlock();
+                {
+                    std::lock_guard<std::mutex> qlk(q->mtx);
+                    g_tap.mtx.lock();
+                    run_pass(false, "p2vis");
+                    run_pass(true,  "p3hid");
+                    g_tap.mtx.unlock();
+                }
+                g_tap.mtx.lock();
                 g_tap.pass2_active = false;
                 g_tap.pass2_apply_skip = false;
                 g_tap.rps.clear(); g_tap.draws.clear(); g_tap.copies.clear();
