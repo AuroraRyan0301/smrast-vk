@@ -897,6 +897,10 @@ struct VkReplayEngine {
                     vci.subresourceRange.levelCount = c.u32();
                     vci.subresourceRange.baseArrayLayer = c.u32();
                     vci.subresourceRange.layerCount = c.u32();
+                    vci.components.r = (VkComponentSwizzle)c.u8();
+                    vci.components.g = (VkComponentSwizzle)c.u8();
+                    vci.components.b = (VkComponentSwizzle)c.u8();
+                    vci.components.a = (VkComponentSwizzle)c.u8();
                     VkImageView v = VK_NULL_HANDLE;
                     if (vci.image && CreateImageView(dev, &vci, nullptr, &v) == VK_SUCCESS && v) views[vid] = v;
                     break;
@@ -1370,7 +1374,7 @@ int main(int argc, char** argv) {
                 case SMCL_OP_CREATE_IMAGE: (void)c.u64(); c.bytes(11 * 4); break;
                 case SMCL_OP_BIND_IMG_MEM: (void)c.u64(); (void)c.u64(); (void)c.u64(); break;
                 case SMCL_OP_CREATE_SWAPCHAIN_IMG: (void)c.u64(); c.bytes(12); break;
-                case SMCL_OP_CREATE_IMG_VIEW: (void)c.u64(); (void)c.u64(); c.bytes(7 * 4); break;
+                case SMCL_OP_CREATE_IMG_VIEW: (void)c.u64(); (void)c.u64(); c.bytes(7 * 4 + 4); break;
                 case SMCL_OP_CREATE_BUF_VIEW: (void)c.u64(); (void)c.u64(); (void)c.u32(); (void)c.u64(); (void)c.u64(); break;
                 case SMCL_OP_CREATE_SAMPLER: (void)c.u64(); c.bytes(sizeof(VkSamplerCreateInfo)); break;
                 case SMCL_OP_SHADER_MODULE: {

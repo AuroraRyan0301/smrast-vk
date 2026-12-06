@@ -13,6 +13,7 @@
 #include <deque>
 #include <chrono>
 #include <algorithm>
+#include <atomic>
 #include <dlfcn.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -48,6 +49,8 @@ static inline uint64_t cl_now_us() {
 
 struct WriteJob {
     bool is_init = false;
+    bool is_pool = false;
+    bool use_zstd = true;
     uint64_t frame_id = 0;
     bool is_gop = false;
     std::string path;
@@ -123,7 +126,8 @@ struct CallLogState {
     uint64_t pool_hits = 0;
     uint64_t pool_misses = 0;
     uint64_t pool_raw_bytes = 0;
-    uint64_t pool_disk_bytes = 0;
+    std::atomic<uint64_t> pool_disk_bytes{0};
+    bool any_shader_uses_bda = false;
 
     // Mapped HOST_VISIBLE memory regions + persistent shadows across map/unmap
     struct BufBinding { VkDeviceMemory mem; VkDeviceSize off; VkDeviceSize size; VkBufferUsageFlags usage; };
@@ -268,6 +272,26 @@ static std::vector<uint8_t>& obj_sink_locked() {
     return g_cl.recording ? g_cl.cur_stream : g_cl.init_stream;
 }
 
+static bool spirv_uses_physical_storage_buffer(const void* code, size_t byte_len) {
+    if (!code || byte_len < 20) return false;
+    const uint32_t* w = reinterpret_cast<const uint32_t*>(code);
+    if (w[0] != 0x07230203u) return false;
+    size_t n = byte_len / 4u;
+    size_t i = 5u;
+    while (i < n) {
+        uint32_t wc = w[i] >> 16;
+        uint32_t op = w[i] & 0xFFFFu;
+        if (wc == 0 || i + wc > n) break;
+        if (op == 17u && wc >= 2u) { // OpCapability
+            if (w[i + 1] == 5347u) return true; // PhysicalStorageBufferAddresses
+        } else if (op == 14u) { // OpMemoryModel (all OpCapability precede this per SPIR-V §2.4)
+            break;
+        }
+        i += wc;
+    }
+    return false;
+}
+
 static Hash128 store_pool_blob_locked(const void* data, size_t len, const char* ext) {
     Hash128 h = hash128(data, len);
     uint64_t key = h.h0 ^ (h.h1 * 0x9E3779B97F4A7C15ull);
@@ -288,6 +312,20 @@ static Hash128 store_pool_blob_locked(const void* data, size_t len, const char* 
         g_cl.pool_hits++;
         return h;
     }
+    if (g_cl.w_started) {
+        WriteJob pj;
+        pj.is_pool = true;
+        pj.use_zstd = do_zstd;
+        pj.path = path;
+        pj.pkt.resize(len);
+        if (len) std::memcpy(pj.pkt.data(), data, len);
+        {
+            std::lock_guard<std::mutex> wlk(g_cl.w_mtx);
+            g_cl.w_queue.push_back(std::move(pj));
+        }
+        g_cl.w_cv.notify_one();
+        return h;
+    }
     FILE* f = fopen(path, "wb");
     if (!f) return h;
     if (do_zstd) {
@@ -296,13 +334,13 @@ static Hash128 store_pool_blob_locked(const void* data, size_t len, const char* 
         size_t csz = g_cl.zstd.compress(comp.data(), bound, data, len, g_cl.zstd.level);
         if (!g_cl.zstd.is_err(csz)) {
             fwrite(comp.data(), 1, csz, f);
-            g_cl.pool_disk_bytes += csz;
+            g_cl.pool_disk_bytes.fetch_add(csz, std::memory_order_relaxed);
             fclose(f);
             return h;
         }
     }
     fwrite(data, 1, len, f);
-    g_cl.pool_disk_bytes += len;
+    g_cl.pool_disk_bytes.fetch_add(len, std::memory_order_relaxed);
     fclose(f);
     return h;
 }
@@ -464,7 +502,7 @@ static void writer_loop() {
         size_t disk_bytes = job.pkt.size();
         FILE* f = fopen(job.path.c_str(), "wb");
         if (f) {
-            if (g_cl.zstd.ready()) {
+            if (job.use_zstd && g_cl.zstd.ready()) {
                 size_t bound = g_cl.zstd.bound(job.pkt.size());
                 if (comp_buf.size() < bound) comp_buf.resize(bound);
                 size_t csz = (cctx && g_cl.zstd.compress_cctx)
@@ -482,7 +520,9 @@ static void writer_loop() {
             fclose(f);
         }
         uint64_t write_us = cl_now_us() - wt0;
-        if (!job.is_init && g_cl.index_f) {
+        if (job.is_pool) {
+            g_cl.pool_disk_bytes.fetch_add(disk_bytes, std::memory_order_relaxed);
+        } else if (!job.is_init && g_cl.index_f) {
             fprintf(g_cl.index_f,
                     "{\"frame\":%llu,\"gop\":%d,\"raw_b\":%zu,\"disk_b\":%zu,\"delta_b\":%llu,\"draws\":%u,\"dispatches\":%u,\"rp_cnt\":%zu,\"rp_rep\":%u,\"scan_us\":%llu,\"present_us\":%llu,\"write_us\":%llu,\"pool_hits\":%llu,\"pool_misses\":%llu,\"pool_disk_b\":%llu}\n",
                     (unsigned long long)job.frame_id, (int)job.is_gop, job.pkt.size(), disk_bytes,
@@ -490,7 +530,7 @@ static void writer_loop() {
                     job.rp_cnt, job.rp_rep,
                     (unsigned long long)job.scan_us, (unsigned long long)job.present_us, (unsigned long long)write_us,
                     (unsigned long long)job.pool_hits, (unsigned long long)job.pool_misses,
-                    (unsigned long long)job.pool_disk_b);
+                    (unsigned long long)g_cl.pool_disk_bytes.load(std::memory_order_relaxed));
             if ((job.frame_id % 15u) == 0u) fflush(g_cl.index_f);
         }
         {
@@ -776,6 +816,10 @@ void sm_calllog_on_create_image_view(VkImageView view, const VkImageViewCreateIn
     append_u32(dst, ci->subresourceRange.levelCount);
     append_u32(dst, ci->subresourceRange.baseArrayLayer);
     append_u32(dst, ci->subresourceRange.layerCount);
+    append_u8(dst, (uint8_t)ci->components.r);
+    append_u8(dst, (uint8_t)ci->components.g);
+    append_u8(dst, (uint8_t)ci->components.b);
+    append_u8(dst, (uint8_t)ci->components.a);
 }
 
 void sm_calllog_on_create_buffer_view(VkBufferView bv, const VkBufferViewCreateInfo* ci) {
@@ -807,6 +851,9 @@ void sm_calllog_on_create_sampler(VkSampler samp, const VkSamplerCreateInfo* ci)
 void sm_calllog_on_shader_module(uint64_t mod_handle, const uint32_t* code, size_t code_bytes) {
     if (!g_sm_calllog_enabled || !code || code_bytes == 0) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
+    if (!g_cl.any_shader_uses_bda && spirv_uses_physical_storage_buffer(code, code_bytes)) {
+        g_cl.any_shader_uses_bda = true;
+    }
     Hash128 h = store_pool_blob_locked(code, code_bytes, "spv");
     auto& dst = obj_sink_locked();
     append_u8(dst, SMCL_OP_SHADER_MODULE);
@@ -898,6 +945,9 @@ static void append_shader_stage_extras_locked(std::vector<uint8_t>& out, const V
         }
     }
     if (inline_sm && inline_sm->pCode && inline_sm->codeSize >= 4) {
+        if (!g_cl.any_shader_uses_bda && spirv_uses_physical_storage_buffer(inline_sm->pCode, inline_sm->codeSize)) {
+            g_cl.any_shader_uses_bda = true;
+        }
         Hash128 h = store_pool_blob_locked(inline_sm->pCode, inline_sm->codeSize, "spv");
         append_u8(out, 1u);
         append_u64(out, h.h0);
@@ -1658,15 +1708,17 @@ void sm_calllog_on_submit(SmDevice* /*dev*/, SmCommandBuffer* const* cbs, uint32
                         for (const auto& kv : iit->second) add_iv_range(kv.second);
                     }
                 }
-                for (const auto& kv : g_cl.mem_bda_ranges) {
-                    auto mpit = g_cl.mapped.find(kv.first);
-                    if (mpit == g_cl.mapped.end() || !mpit->second.host_ptr) continue;
-                    const auto& r = mpit->second;
-                    for (const auto& rg : kv.second) {
-                        if (rg.second <= r.offset || rg.first >= r.offset + r.size) continue;
-                        size_t lo = (rg.first > r.offset) ? (size_t)(rg.first - r.offset) : 0u;
-                        size_t hi = (size_t)std::min<VkDeviceSize>(rg.second - r.offset, r.size);
-                        if (lo < hi) per_mem[kv.first].push_back({lo, hi});
+                if (g_cl.any_shader_uses_bda) {
+                    for (const auto& kv : g_cl.mem_bda_ranges) {
+                        auto mpit = g_cl.mapped.find(kv.first);
+                        if (mpit == g_cl.mapped.end() || !mpit->second.host_ptr) continue;
+                        const auto& r = mpit->second;
+                        for (const auto& rg : kv.second) {
+                            if (rg.second <= r.offset || rg.first >= r.offset + r.size) continue;
+                            size_t lo = (rg.first > r.offset) ? (size_t)(rg.first - r.offset) : 0u;
+                            size_t hi = (size_t)std::min<VkDeviceSize>(rg.second - r.offset, r.size);
+                            if (lo < hi) per_mem[kv.first].push_back({lo, hi});
+                        }
                     }
                 }
             }
@@ -1770,12 +1822,12 @@ void sm_calllog_on_present(SmDevice* /*dev*/, uint64_t frame_id, SmImage* presen
     job.present_us = cl_now_us() - pt0;
     job.pool_hits = g_cl.pool_hits;
     job.pool_misses = g_cl.pool_misses;
-    job.pool_disk_b = g_cl.pool_disk_bytes;
+    job.pool_disk_b = g_cl.pool_disk_bytes.load(std::memory_order_relaxed);
 
     {
         std::unique_lock<std::mutex> wlk(g_cl.w_mtx);
-        if (g_cl.w_queue.size() >= 64u) {
-            g_cl.w_drain_cv.wait(wlk, [] { return g_cl.w_queue.size() < 32u || g_cl.w_stop; });
+        if (g_cl.w_queue.size() >= 1024u) {
+            g_cl.w_drain_cv.wait(wlk, [] { return g_cl.w_queue.size() < 512u || g_cl.w_stop; });
         }
         g_cl.w_queue.push_back(std::move(job));
     }
