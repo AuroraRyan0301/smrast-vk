@@ -20,8 +20,8 @@ $(BUILD_DIR)/%.o: src/%.cpp include/smrast_internal.h include/smrast_caps.h incl
 $(TARGET): $(OBJS) | $(BUILD_DIR)
 	$(CXX) $(OBJS) -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/smrast_replay: tools/smrast_replay.cpp include/smrast_calllog.h | $(BUILD_DIR)
-	$(CXX) -O3 -std=c++17 -Wall -Wextra -Iinclude tools/smrast_replay.cpp -o $@ -ldl
+$(BUILD_DIR)/smrast_replay: tools/smrast_replay.cpp include/smrast_calllog.h include/smrast_seccmd.h | $(BUILD_DIR)
+	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude tools/smrast_replay.cpp -o $@ -ldl
 
 $(BUILD_DIR)/smrast_bin_bda.comp.spv: shaders/smrast_bin.comp | $(BUILD_DIR)
 	$(GLSLANG) --target-env vulkan1.3 -DSMRAST_USE_BDA=1 -V $< -o $@

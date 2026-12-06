@@ -8,7 +8,7 @@
 // completely WITHOUT the game executable, and dumps rendered frames as lossless PNGs!
 
 #include "smrast_calllog.h"
-#include "smrast_internal.h"
+#include "smrast_seccmd.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
