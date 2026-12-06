@@ -247,7 +247,8 @@ int main(int argc, char** argv) {
                     (void)sz;
                     break;
                 }
-                case SMCL_OP_BUF_DELTA: {
+                case SMCL_OP_BUF_DELTA:
+                case SMCL_OP_BUF_DELTA_XOR: {
                     uint64_t mem = c.u64(), off = c.u64();
                     uint32_t slen = c.u32();
                     const uint8_t* ptr = c.bytes(slen);
@@ -256,7 +257,11 @@ int main(int argc, char** argv) {
                     if (verify_mem && ptr) {
                         auto& dst = vmem[mem];
                         if (dst.size() < off + slen) dst.resize((size_t)(off + slen));
-                        std::memcpy(dst.data() + off, ptr, slen);
+                        if (op == SMCL_OP_BUF_DELTA_XOR) {
+                            for (uint32_t k = 0; k < slen; ++k) dst[off + k] ^= ptr[k];
+                        } else {
+                            std::memcpy(dst.data() + off, ptr, slen);
+                        }
                     }
                     break;
                 }

@@ -8,6 +8,10 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <mutex>
+#include <condition_variable>
+#include <thread>
+#include <deque>
+#include <chrono>
 #include <algorithm>
 #include <dlfcn.h>
 #include <sys/stat.h>
@@ -18,16 +22,45 @@ bool g_sm_calllog_enabled = false;
 namespace {
 
 // Optional runtime-loaded libzstd.so.1 (zero build-time header dependency)
-using PfnZstdCompress = size_t(*)(void*, size_t, const void*, size_t, int);
-using PfnZstdBound    = size_t(*)(size_t);
-using PfnZstdIsErr    = unsigned(*)(size_t);
+using PfnZstdCompress     = size_t(*)(void*, size_t, const void*, size_t, int);
+using PfnZstdBound        = size_t(*)(size_t);
+using PfnZstdIsErr        = unsigned(*)(size_t);
+using PfnZstdCreateCCtx   = void*(*)();
+using PfnZstdFreeCCtx     = size_t(*)(void*);
+using PfnZstdCompressCCtx = size_t(*)(void*, void*, size_t, const void*, size_t, int);
 
 struct ZstdApi {
     void* lib = nullptr;
     PfnZstdCompress compress = nullptr;
     PfnZstdBound bound = nullptr;
     PfnZstdIsErr is_err = nullptr;
+    PfnZstdCreateCCtx create_cctx = nullptr;
+    PfnZstdFreeCCtx free_cctx = nullptr;
+    PfnZstdCompressCCtx compress_cctx = nullptr;
+    int level = 1;
     bool ready() const { return compress && bound && is_err; }
+};
+
+static inline uint64_t cl_now_us() {
+    using namespace std::chrono;
+    return (uint64_t)duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+struct WriteJob {
+    uint64_t frame_id = 0;
+    bool is_gop = false;
+    std::string path;
+    std::vector<uint8_t> pkt;
+    uint64_t delta_b = 0;
+    uint32_t draws = 0;
+    uint32_t dispatches = 0;
+    size_t rp_cnt = 0;
+    uint32_t rp_rep = 0;
+    uint64_t scan_us = 0;
+    uint64_t present_us = 0;
+    uint64_t pool_hits = 0;
+    uint64_t pool_misses = 0;
+    uint64_t pool_disk_b = 0;
 };
 
 struct Hash128 {
@@ -104,6 +137,16 @@ struct CallLogState {
     uint32_t frame_dispatches = 0;
     uint32_t frame_rp_repeats = 0;
     FILE* index_f = nullptr;
+
+    // Async background zstd compression + disk writer (keeps Present thread < 2ms/frame!)
+    std::mutex w_mtx;
+    std::condition_variable w_cv;
+    std::condition_variable w_drain_cv;
+    std::deque<WriteJob> w_queue;
+    bool w_stop = false;
+    bool w_busy = false;
+    bool w_started = false;
+    std::thread w_thread;
 };
 
 CallLogState g_cl;
@@ -241,16 +284,87 @@ static void capture_mapped_deltas_locked() {
                     pos += s2;
                 }
                 size_t span_len = pos - span_start;
-                std::memcpy(dst + span_start, src + span_start, span_len);
-                append_u8(g_cl.cur_stream, SMCL_OP_BUF_DELTA);
+                append_u8(g_cl.cur_stream, SMCL_OP_BUF_DELTA_XOR);
                 append_u64(g_cl.cur_stream, (uint64_t)(uintptr_t)mem);
                 append_u64(g_cl.cur_stream, r.offset + span_start);
                 append_u32(g_cl.cur_stream, (uint32_t)span_len);
-                append_bytes(g_cl.cur_stream, src + span_start, span_len);
+                size_t out_off = g_cl.cur_stream.size();
+                g_cl.cur_stream.resize(out_off + span_len);
+                uint8_t* xout = g_cl.cur_stream.data() + out_off;
+                const uint8_t* sp = src + span_start;
+                uint8_t* dp = dst + span_start;
+                for (size_t k = 0; k < span_len; ++k) {
+                    uint8_t nv = sp[k];
+                    xout[k] = nv ^ dp[k];
+                    dp[k] = nv;
+                }
                 g_cl.frame_buf_delta_bytes += span_len;
             }
         }
     }
+}
+
+static void writer_loop() {
+    void* cctx = (g_cl.zstd.create_cctx) ? g_cl.zstd.create_cctx() : nullptr;
+    std::vector<uint8_t> comp_buf;
+    for (;;) {
+        WriteJob job;
+        {
+            std::unique_lock<std::mutex> lk(g_cl.w_mtx);
+            g_cl.w_cv.wait(lk, [] { return g_cl.w_stop || !g_cl.w_queue.empty(); });
+            if (g_cl.w_queue.empty()) {
+                if (g_cl.w_stop) break;
+                continue;
+            }
+            job = std::move(g_cl.w_queue.front());
+            g_cl.w_queue.pop_front();
+            g_cl.w_busy = true;
+        }
+        uint64_t wt0 = cl_now_us();
+        size_t disk_bytes = job.pkt.size();
+        FILE* f = fopen(job.path.c_str(), "wb");
+        if (f) {
+            if (g_cl.zstd.ready()) {
+                size_t bound = g_cl.zstd.bound(job.pkt.size());
+                if (comp_buf.size() < bound) comp_buf.resize(bound);
+                size_t csz = (cctx && g_cl.zstd.compress_cctx)
+                    ? g_cl.zstd.compress_cctx(cctx, comp_buf.data(), bound, job.pkt.data(), job.pkt.size(), g_cl.zstd.level)
+                    : g_cl.zstd.compress(comp_buf.data(), bound, job.pkt.data(), job.pkt.size(), g_cl.zstd.level);
+                if (!g_cl.zstd.is_err(csz)) {
+                    fwrite(comp_buf.data(), 1, csz, f);
+                    disk_bytes = csz;
+                } else {
+                    fwrite(job.pkt.data(), 1, job.pkt.size(), f);
+                }
+            } else {
+                fwrite(job.pkt.data(), 1, job.pkt.size(), f);
+            }
+            fclose(f);
+        }
+        uint64_t write_us = cl_now_us() - wt0;
+        if (g_cl.index_f) {
+            fprintf(g_cl.index_f,
+                    "{\"frame\":%llu,\"gop\":%d,\"raw_b\":%zu,\"disk_b\":%zu,\"delta_b\":%llu,\"draws\":%u,\"dispatches\":%u,\"rp_cnt\":%zu,\"rp_rep\":%u,\"scan_us\":%llu,\"present_us\":%llu,\"write_us\":%llu,\"pool_hits\":%llu,\"pool_misses\":%llu,\"pool_disk_b\":%llu}\n",
+                    (unsigned long long)job.frame_id, (int)job.is_gop, job.pkt.size(), disk_bytes,
+                    (unsigned long long)job.delta_b, job.draws, job.dispatches,
+                    job.rp_cnt, job.rp_rep,
+                    (unsigned long long)job.scan_us, (unsigned long long)job.present_us, (unsigned long long)write_us,
+                    (unsigned long long)job.pool_hits, (unsigned long long)job.pool_misses,
+                    (unsigned long long)job.pool_disk_b);
+            if ((job.frame_id % 15u) == 0u) fflush(g_cl.index_f);
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_cl.w_mtx);
+            g_cl.w_busy = false;
+            if (g_cl.w_queue.empty()) g_cl.w_drain_cv.notify_all();
+        }
+    }
+    if (cctx && g_cl.zstd.free_cctx) g_cl.zstd.free_cctx(cctx);
+}
+
+static void drain_writer() {
+    std::unique_lock<std::mutex> lk(g_cl.w_mtx);
+    g_cl.w_drain_cv.wait(lk, [] { return g_cl.w_queue.empty() && !g_cl.w_busy; });
 }
 
 } // namespace
@@ -270,26 +384,48 @@ void sm_calllog_init_env() {
         int gv = atoi(g);
         if (gv > 0) g_cl.gop_interval = (uint32_t)gv;
     }
+    if (const char* lv = getenv("SMRAST_CALLLOG_ZSTD_LEVEL"); lv && *lv) {
+        int v = atoi(lv);
+        if (v >= 1 && v <= 19) g_cl.zstd.level = v;
+    }
 
     g_cl.zstd.lib = dlopen("libzstd.so.1", RTLD_LAZY | RTLD_LOCAL);
     if (g_cl.zstd.lib) {
-        g_cl.zstd.compress = (PfnZstdCompress)dlsym(g_cl.zstd.lib, "ZSTD_compress");
-        g_cl.zstd.bound    = (PfnZstdBound)dlsym(g_cl.zstd.lib, "ZSTD_compressBound");
-        g_cl.zstd.is_err   = (PfnZstdIsErr)dlsym(g_cl.zstd.lib, "ZSTD_isError");
+        g_cl.zstd.compress      = (PfnZstdCompress)dlsym(g_cl.zstd.lib, "ZSTD_compress");
+        g_cl.zstd.bound         = (PfnZstdBound)dlsym(g_cl.zstd.lib, "ZSTD_compressBound");
+        g_cl.zstd.is_err        = (PfnZstdIsErr)dlsym(g_cl.zstd.lib, "ZSTD_isError");
+        g_cl.zstd.create_cctx   = (PfnZstdCreateCCtx)dlsym(g_cl.zstd.lib, "ZSTD_createCCtx");
+        g_cl.zstd.free_cctx     = (PfnZstdFreeCCtx)dlsym(g_cl.zstd.lib, "ZSTD_freeCCtx");
+        g_cl.zstd.compress_cctx = (PfnZstdCompressCCtx)dlsym(g_cl.zstd.lib, "ZSTD_compressCCtx");
     }
 
     std::string idx_path = g_cl.dir + "/index.jsonl";
     g_cl.index_f = fopen(idx_path.c_str(), "a");
     if (const char* a = getenv("SMRAST_CALLLOG_AUTO"); a && atoi(a) != 0) g_cl.recording = true;
+    g_cl.w_stop = false;
+    g_cl.w_started = true;
+    g_cl.w_thread = std::thread(writer_loop);
     g_sm_calllog_enabled = true;
-    fprintf(stderr, "[SmCallLog] Enabled dir=%s pool=%s zstd=%d gop=%u recording=%d\n",
-            g_cl.dir.c_str(), g_cl.pool_dir.c_str(), (int)g_cl.zstd.ready(), g_cl.gop_interval, (int)g_cl.recording);
+    fprintf(stderr, "[SmCallLog] Enabled dir=%s pool=%s zstd=%d(L%d,async=1) gop=%u recording=%d\n",
+            g_cl.dir.c_str(), g_cl.pool_dir.c_str(), (int)g_cl.zstd.ready(), g_cl.zstd.level, g_cl.gop_interval, (int)g_cl.recording);
 }
 
 void sm_calllog_shutdown() {
+    {
+        std::lock_guard<std::mutex> lk(g_cl.mtx);
+        g_sm_calllog_enabled = false;
+    }
+    if (g_cl.w_started) {
+        {
+            std::lock_guard<std::mutex> lk(g_cl.w_mtx);
+            g_cl.w_stop = true;
+        }
+        g_cl.w_cv.notify_all();
+        if (g_cl.w_thread.joinable()) g_cl.w_thread.join();
+        g_cl.w_started = false;
+    }
     std::lock_guard<std::mutex> lk(g_cl.mtx);
-    if (g_cl.index_f) { fclose(g_cl.index_f); g_cl.index_f = nullptr; }
-    g_sm_calllog_enabled = false;
+    if (g_cl.index_f) { fflush(g_cl.index_f); fclose(g_cl.index_f); g_cl.index_f = nullptr; }
 }
 
 void sm_calllog_on_shader_module(uint64_t mod_handle, const uint32_t* code, size_t code_bytes) {
@@ -477,12 +613,15 @@ void sm_calllog_on_present(SmDevice* /*dev*/, uint64_t frame_id) {
             fprintf(stderr, "[SmCallLog] Recording STARTED at frame %llu\n", (unsigned long long)frame_id);
         } else if (strncmp(buf, "stop", 4) == 0) {
             g_cl.recording = false;
+            drain_writer();
             if (g_cl.index_f) fflush(g_cl.index_f);
-            fprintf(stderr, "[SmCallLog] Recording STOPPED at frame %llu\n", (unsigned long long)frame_id);
+            fprintf(stderr, "[SmCallLog] Recording STOPPED at frame %llu (async queue drained)\n", (unsigned long long)frame_id);
         }
     }
     if (!g_cl.recording) return;
+    uint64_t pt0 = cl_now_us();
     capture_mapped_deltas_locked();
+    uint64_t scan_us = cl_now_us() - pt0;
     if (g_cl.cur_stream.empty()) return;
 
     bool is_gop = (g_cl.gop_interval > 0 && (frame_id % g_cl.gop_interval) == 0);
@@ -498,35 +637,32 @@ void sm_calllog_on_present(SmDevice* /*dev*/, uint64_t frame_id) {
     char fpath[512];
     snprintf(fpath, sizeof(fpath), "%s/f%06llu.smcl%s",
              g_cl.dir.c_str(), (unsigned long long)frame_id, g_cl.zstd.ready() ? ".zst" : "");
-    size_t disk_bytes = pkt.size();
-    FILE* f = fopen(fpath, "wb");
-    if (f) {
-        if (g_cl.zstd.ready()) {
-            size_t bound = g_cl.zstd.bound(pkt.size());
-            std::vector<uint8_t> comp(bound);
-            size_t csz = g_cl.zstd.compress(comp.data(), bound, pkt.data(), pkt.size(), 3);
-            if (!g_cl.zstd.is_err(csz)) {
-                fwrite(comp.data(), 1, csz, f);
-                disk_bytes = csz;
-            } else {
-                fwrite(pkt.data(), 1, pkt.size(), f);
-            }
-        } else {
-            fwrite(pkt.data(), 1, pkt.size(), f);
-        }
-        fclose(f);
-    }
 
-    if (g_cl.index_f) {
-        fprintf(g_cl.index_f,
-                "{\"frame\":%llu,\"gop\":%d,\"raw_b\":%zu,\"disk_b\":%zu,\"delta_b\":%llu,\"draws\":%u,\"dispatches\":%u,\"rp_cnt\":%zu,\"rp_rep\":%u,\"pool_hits\":%llu,\"pool_misses\":%llu,\"pool_disk_b\":%llu}\n",
-                (unsigned long long)frame_id, (int)is_gop, pkt.size(), disk_bytes,
-                (unsigned long long)g_cl.frame_buf_delta_bytes, g_cl.frame_draws, g_cl.frame_dispatches,
-                g_cl.cur_rp_blocks.size(), g_cl.frame_rp_repeats,
-                (unsigned long long)g_cl.pool_hits, (unsigned long long)g_cl.pool_misses,
-                (unsigned long long)g_cl.pool_disk_bytes);
-        if ((frame_id % 30u) == 0u) fflush(g_cl.index_f);
+    WriteJob job;
+    job.frame_id = frame_id;
+    job.is_gop = is_gop;
+    job.path = fpath;
+    job.pkt = std::move(pkt);
+    job.delta_b = g_cl.frame_buf_delta_bytes;
+    job.draws = g_cl.frame_draws;
+    job.dispatches = g_cl.frame_dispatches;
+    job.rp_cnt = g_cl.cur_rp_blocks.size();
+    job.rp_rep = g_cl.frame_rp_repeats;
+    job.scan_us = scan_us;
+    job.present_us = cl_now_us() - pt0;
+    job.pool_hits = g_cl.pool_hits;
+    job.pool_misses = g_cl.pool_misses;
+    job.pool_disk_b = g_cl.pool_disk_bytes;
+
+    {
+        std::unique_lock<std::mutex> wlk(g_cl.w_mtx);
+        // Backpressure only if disk falls >64 frames behind
+        if (g_cl.w_queue.size() >= 64u) {
+            g_cl.w_drain_cv.wait(wlk, [] { return g_cl.w_queue.size() < 32u || g_cl.w_stop; });
+        }
+        g_cl.w_queue.push_back(std::move(job));
     }
+    g_cl.w_cv.notify_one();
 
     // Rotate RP block hashes for next frame's inter-frame delta (reset on GOP!)
     g_cl.prev_frame_rp_hashes.clear();

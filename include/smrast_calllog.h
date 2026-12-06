@@ -24,6 +24,7 @@ enum SmClOp : uint8_t {
     SMCL_OP_CREATE_IMAGE    = 0x07,
     SMCL_OP_COPY_BUF        = 0x08,
     SMCL_OP_COPY_BUF_TO_IMG = 0x09,
+    SMCL_OP_BUF_DELTA_XOR   = 0x0A, // exact XOR delta (new ^ old) of host-visible memory span for 2-3x better zstd ratio
     SMCL_OP_BEGIN_RENDERING = 0x10,
     SMCL_OP_END_RENDERING   = 0x11,
     SMCL_OP_BIND_PIPE       = 0x12,
