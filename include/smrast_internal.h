@@ -1692,6 +1692,7 @@ struct SmCommandBuffer {
     bool cb_comp_for_comp = true;
     bool cb_comp_for_xfer = true;
     bool cb_xfer_dirty    = true;
+    bool ran_bindless_comp = false;
     uint32_t cur_rast_slot = 0;
     std::vector<SmSecCmd> sec_cmds;
 

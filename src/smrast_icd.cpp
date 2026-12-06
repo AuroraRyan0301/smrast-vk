@@ -2582,9 +2582,10 @@ static bool sm_can_linear_alias(SmDevice* dev, const VkImageCreateInfo* ci) {
         if (ci->samples != VK_SAMPLE_COUNT_1_BIT || ci->imageType != VK_IMAGE_TYPE_2D ||
             ci->mipLevels != 1 || ci->arrayLayers != 1 || ci->extent.depth != 1 ||
             ci->extent.width < 64 || ci->extent.height < 64 || ci->tiling != VK_IMAGE_TILING_OPTIMAL) return false;
+        static const bool kNoAliasRtLin = (getenv("SMRAST_NO_ALIAS_RT_LINEAR") != nullptr);
         if ((ci->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
                           VK_IMAGE_CREATE_SPARSE_ALIASED_BIT | VK_IMAGE_CREATE_PROTECTED_BIT |
-                          VK_IMAGE_CREATE_ALIAS_BIT)) != 0) return false;
+                          (kNoAliasRtLin ? (uint32_t)VK_IMAGE_CREATE_ALIAS_BIT : 0u))) != 0) return false;
         if ((ci->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0) return false;
         VkFormatFeatureFlags lf = sm_get_linear_fmt_feats(dev, VK_FORMAT_R32_SFLOAT);
         VkFormatFeatureFlags req_lf = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
@@ -2599,9 +2600,10 @@ static bool sm_can_linear_alias(SmDevice* dev, const VkImageCreateInfo* ci) {
     }
     if (ci->extent.width == 0 || ci->extent.height == 0) return false;
     if (ci->tiling != VK_IMAGE_TILING_OPTIMAL) return reject("tiling");
+    static const bool kNoAliasRtLinCol = (getenv("SMRAST_NO_ALIAS_RT_LINEAR") != nullptr);
     if ((ci->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
                       VK_IMAGE_CREATE_SPARSE_ALIASED_BIT | VK_IMAGE_CREATE_PROTECTED_BIT |
-                      VK_IMAGE_CREATE_ALIAS_BIT)) != 0) return reject("flags");
+                      (kNoAliasRtLinCol ? (uint32_t)VK_IMAGE_CREATE_ALIAS_BIT : 0u))) != 0) return reject("flags");
     if (sm_format_bpp(ci->format) != sm_format_exact_bpp(ci->format)) return reject("bpp");
     VkFormatFeatureFlags lf = sm_get_linear_fmt_feats(dev, ci->format);
     VkFormatFeatureFlags req_lf = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
@@ -2621,7 +2623,10 @@ static bool sm_can_linear_alias(SmDevice* dev, const VkImageCreateInfo* ci) {
                 for (uint32_t i = 0; i < fl->viewFormatCount && fl->pViewFormats; ++i) {
                     VkFormat vf = fl->pViewFormats[i];
                     if (sm_format_exact_bpp(vf) != base_bpp) return reject("mut_bpp");
-                    if ((sm_get_linear_fmt_feats(dev, vf) & mreq) != mreq) return reject("mut_feats");
+                    const bool vf_srgb = (vf == VK_FORMAT_R8G8B8A8_SRGB || vf == VK_FORMAT_B8G8R8A8_SRGB ||
+                                          vf == VK_FORMAT_A8B8G8R8_SRGB_PACK32 || vf == VK_FORMAT_R8_SRGB || vf == VK_FORMAT_R8G8_SRGB);
+                    VkFormatFeatureFlags vreq = vf_srgb ? (VkFormatFeatureFlags)VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT : mreq;
+                    if ((sm_get_linear_fmt_feats(dev, vf) & vreq) != vreq) return reject("mut_feats");
                 }
             }
         }
@@ -2698,6 +2703,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImage(VkDevice d, const VkImageCr
             VkImageCreateInfo lci = ici;
             lci.tiling = VK_IMAGE_TILING_LINEAR;
             lci.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
+            if (lci.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) lci.flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
             lci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
             if (want_dep_exp) { emici.pNext = lci.pNext; lci.pNext = &emici; }
             VkImage limg = VK_NULL_HANDLE;
@@ -5221,6 +5227,11 @@ static void sm_ensure_gfx_pipe_compiled(SmDevice* dev, SmPipeline* sp) {
     struct CancelRestore { int st; ~CancelRestore() { pthread_setcancelstate(st, nullptr); } } _cr{old_cancel};
 
     SmPendingGfxCompile& P = *sp->pending;
+    if (!sp->layout) {
+        sp->pending.reset();
+        sp->gfx_compiled.store(true, std::memory_order_release);
+        return;
+    }
     const std::vector<uint32_t>* vs_spv_ptr  = P.vs_spv.empty()  ? nullptr : &P.vs_spv;
     const std::vector<uint32_t>* tcs_spv_ptr = P.tcs_spv.empty() ? nullptr : &P.tcs_spv;
     const std::vector<uint32_t>* tes_spv_ptr = P.tes_spv.empty() ? nullptr : &P.tes_spv;
@@ -5959,10 +5970,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateGraphicsPipelines(
         }
         // Populate pipe_dyn_ubos UNCONDITIONALLY (including depth-only / shadow-only pipelines with no FS!)
         // from the PipelineLayout's snapshotted app_dsl_dyn_ubos (safe even if app destroyed the DSLs!).
-        for (uint32_t s = 0; s < sp->layout->app_dsl_dyn_ubos.size(); ++s) {
-            for (auto du : sp->layout->app_dsl_dyn_ubos[s]) {
-                du.set = s;
-                pend->pipe_dyn_ubos.push_back(du);
+        if (sp->layout) {
+            for (uint32_t s = 0; s < sp->layout->app_dsl_dyn_ubos.size(); ++s) {
+                for (auto du : sp->layout->app_dsl_dyn_ubos[s]) {
+                    du.set = s;
+                    pend->pipe_dyn_ubos.push_back(du);
+                }
             }
         }
         sp->pending = std::move(pend);
@@ -6068,6 +6081,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_BeginCommandBuffer(VkCommandBuffer cb, 
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
     sm_release_cb_cluster_extras(scb);
     scb->one_time_submit = (bi != nullptr && (bi->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) != 0);
+    scb->ran_bindless_comp = false;
     scb->sec_cmds.clear();
     scb->in_render_pass = false;
     scb->in_dyn_rendering = false;
@@ -6535,6 +6549,7 @@ static inline void sm_ensure_slot_vis_ready(SmCommandBuffer* scb, uint32_t W, ui
     }
 }
 static void sm_replay_cmds_vec(SmCommandBuffer* primary, const std::vector<SmSecCmd>& cmds);
+static void sm_invalidate_storage_image_attaches(SmDevice* dev);
 static VKAPI_ATTR VkResult VKAPI_CALL sm_EndCommandBuffer(VkCommandBuffer cb) {
     SmCpuScope _cs_ecb(g_sm_cpu_prof.endcb_ns, &g_sm_cpu_prof.endcb_n);
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
@@ -6565,6 +6580,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_EndCommandBuffer(VkCommandBuffer cb) {
     }
     if (!scb->wave_rt_jobs.empty()) sm_wave_flush_all(scb, 4u);
     sm_flush_pending_syncs(scb);
+    if (scb->ran_bindless_comp) {
+        sm_invalidate_storage_image_attaches(scb->dev);
+        scb->ran_bindless_comp = false;
+    }
     if (scb->has_gfx_rp) emit_compute_barrier(scb);
     if (scb->is_recording) {
         scb->is_recording = false;
@@ -6579,6 +6598,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_EndCommandBuffer(VkCommandBuffer cb) {
 static inline void sm_recycle_batch_vec(std::vector<SmDrawBatch>& active_vec, std::vector<SmDrawBatch>& pool_vec) {
     for (auto& bk : active_vec) {
         bk.active = false;
+        bk.is_mdi_gpu_compact = false;
         bk.draws.clear();
         bk.accum_verts = 0u;
         bk.accum_tris  = 0u;
@@ -6601,6 +6621,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_ResetCommandBuffer(VkCommandBuffer cb, 
     scb->last_ind_ds = VK_NULL_HANDLE;
     scb->last_ind_rslot = 0xFFFFFFFFu;
     scb->rp_buckets_deferred = false;
+    scb->ran_bindless_comp = false;
     scb->wave_rt_jobs.clear();
     scb->wave_ring_writes.clear();
     scb->wave_busy_slot_mask = 0u;
@@ -7731,6 +7752,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_GetDeviceImageMemoryRequirements(VkDevice d
     if (alias) {
         ici.tiling = VK_IMAGE_TILING_LINEAR;
         ici.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
+        if (ici.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) ici.flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
         ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     }
     VkDeviceImageMemoryRequirements m = *info; m.pCreateInfo = &ici;
@@ -9297,7 +9319,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdBeginRendering(VkCommandBuffer cb, const
                    (!ci_img->is_swapchain || ci_img->real_layout_inited) &&
                    !has_col_same_cb[i] && ci_img->real_img) {
             bool resident_ok = (!dyn_resuming && !ci_img->has_mem_alias_overlap && !ci_img->is_swapchain &&
-                                (sm_dx12_barrier_sync_enabled() || !(ci_img->usage & VK_IMAGE_USAGE_STORAGE_BIT)) &&
+                                !(ci_img->usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
                                 ci_img->attach_dirty && ci_img->attach_mip == (int32_t)col_eff_mip[i] &&
                                 ci_img->attach_layer == (int32_t)col_eff_lay[i] && !ci_img->real_img_dirty_external &&
                                 scb->dev->recording_gfx_cbs.load(std::memory_order_relaxed) <= 1);
@@ -9340,7 +9362,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdBeginRendering(VkCommandBuffer cb, const
         } else if ((eff_lo == VK_ATTACHMENT_LOAD_OP_LOAD || eff_lo == kDynLoadNone) &&
                    !has_dep_same_cb && di_img->real_img) {
             bool resident_ok = (!dyn_resuming && !di_img->has_mem_alias_overlap &&
-                                (sm_dx12_barrier_sync_enabled() || !(di_img->usage & VK_IMAGE_USAGE_STORAGE_BIT)) &&
+                                !(di_img->usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
                                 di_img->attach_dirty && di_img->attach_mip == (int32_t)dep_mip &&
                                 di_img->attach_layer == (int32_t)dep_lay && !di_img->real_img_dirty_external &&
                                 scb->dev->recording_gfx_cbs.load(std::memory_order_relaxed) <= 1);
@@ -19089,9 +19111,10 @@ static void sm_invalidate_comp_storage_images(SmCommandBuffer* scb) {
             const auto* dm = sm_find_ds_meta_locked(dev, scb->comp_sets[s]);
             if (dm) {
                 if (dm->imgs_overflow) {
-                    // DX12 Bindless Heap: explicit vkCmdPipelineBarrier(2) invalidates any storage image
-                    // written by compute before it is loaded as a graphics attachment!
-                    continue;
+                    // DX12 Bindless Heap: multi-threaded CB recording may record LOAD_OP_LOAD on another CB
+                    // before EndCommandBuffer runs, so invalidate non-linear_aliased storage images eagerly.
+                    need_all = true;
+                    break;
                 }
                 if (dm->has_storage_img && dm->imgs.empty()) { need_all = true; break; }
                 for (SmImage* img : dm->imgs) {
@@ -19137,7 +19160,7 @@ static void sm_flush_comp_bound_syncs(SmCommandBuffer* scb) {
             if ((scb->comp_set_mask & (1u << s)) && scb->comp_sets[s] != VK_NULL_HANDLE) {
                 const auto* dm = sm_find_ds_meta_locked(dev, scb->comp_sets[s]);
                 if (dm) {
-                    if (dm->imgs_overflow) continue;
+                    if (dm->imgs_overflow) { flush_all = true; break; }
                     if (dm->has_storage_img && dm->imgs.empty()) { flush_all = true; break; }
                     for (SmImage* im : dm->imgs) {
                         for (const auto& ps : scb->pending_syncs) {
@@ -20551,18 +20574,26 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier2(VkCommandBuffer cb, con
     if (sm_dx12_barrier_sync_enabled()) {
         constexpr VkAccessFlags2 kExtImgWrite2 =
             VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
-            VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+            VK_ACCESS_2_TRANSFER_WRITE_BIT;
         constexpr VkPipelineStageFlags2 kCompSrc2 =
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+            VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
+            VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT;
         constexpr VkPipelineStageFlags2 kAttachDst2 =
             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
-            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+            VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
+            VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT;
         for (uint32_t i = 0; i < di->imageMemoryBarrierCount; ++i) {
             const auto& b = di->pImageMemoryBarriers[i];
             auto* si = from_h<SmImage>(b.image);
-            if (!si || si->linear_aliased) continue;
-            if ((b.srcAccessMask & kExtImgWrite2) != 0ULL ||
+            if (!si || si->linear_aliased || si->is_swapchain) continue;
+            bool ext_wr = ((b.srcAccessMask & kExtImgWrite2) != 0ULL) ||
+                          (((b.srcAccessMask & VK_ACCESS_2_MEMORY_WRITE_BIT) != 0ULL) &&
+                           ((b.srcStageMask & (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
+                                               VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT)) != 0ULL));
+            if (ext_wr ||
                 ((si->usage & VK_IMAGE_USAGE_STORAGE_BIT) && b.oldLayout == VK_IMAGE_LAYOUT_GENERAL &&
                  b.newLayout != VK_IMAGE_LAYOUT_GENERAL)) {
                 si->attach_dirty = false;
@@ -20574,6 +20605,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier2(VkCommandBuffer cb, con
             if ((m.srcStageMask & kCompSrc2) != 0ULL && (m.srcAccessMask & kExtImgWrite2) != 0ULL &&
                 (m.dstStageMask & kAttachDst2) != 0ULL) {
                 sm_invalidate_storage_image_attaches(scb->dev);
+                scb->ran_bindless_comp = false;
                 break;
             }
         }
@@ -21037,17 +21069,21 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier(
     }
     if (sm_dx12_barrier_sync_enabled()) {
         constexpr VkAccessFlags kExtImgWrite =
-            VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
         constexpr VkPipelineStageFlags kCompSrc =
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT |
+            VK_PIPELINE_STAGE_TRANSFER_BIT;
         constexpr VkPipelineStageFlags kAttachDst =
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT |
             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         for (uint32_t i = 0; i < ibc; ++i) {
             auto* si = from_h<SmImage>(ibs[i].image);
-            if (!si || si->linear_aliased) continue;
-            if ((ibs[i].srcAccessMask & kExtImgWrite) != 0u ||
+            if (!si || si->linear_aliased || si->is_swapchain) continue;
+            bool ext_wr = ((ibs[i].srcAccessMask & kExtImgWrite) != 0u) ||
+                          (((ibs[i].srcAccessMask & VK_ACCESS_MEMORY_WRITE_BIT) != 0u) &&
+                           ((srcS & (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)) != 0u));
+            if (ext_wr ||
                 ((si->usage & VK_IMAGE_USAGE_STORAGE_BIT) && ibs[i].oldLayout == VK_IMAGE_LAYOUT_GENERAL &&
                  ibs[i].newLayout != VK_IMAGE_LAYOUT_GENERAL)) {
                 si->attach_dirty = false;
