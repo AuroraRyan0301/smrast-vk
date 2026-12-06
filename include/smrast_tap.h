@@ -40,5 +40,6 @@ void sm_tap_on_begin_rp(SmCommandBuffer* scb);
 bool sm_tap_on_draw(SmCommandBuffer* scb, uint32_t vert_or_idx_cnt, uint32_t inst_cnt, bool indexed, void (*flush_fn)(SmCommandBuffer*, bool));
 void sm_tap_on_end_rp(SmCommandBuffer* scb);
 
-// Present hook: flushes captured staging buffers to disk and polls tap.req for next frame.
+// Submit & Present hooks: track which CBs have actually been submitted to GPU before flushing staging buffers.
+void sm_tap_on_submit(SmCommandBuffer* const* cbs, uint32_t count);
 void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* present_img);

@@ -1906,6 +1906,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit(
     }
     bool has_cluster_segs = false;
     bool has_dag_segs = false;
+    if (__builtin_expect(g_sm_tap_enabled, 0)) {
+        for (uint32_t i = 0; i < submitCount; ++i) {
+            if (pSubmits[i].commandBufferCount > 0 && pSubmits[i].pCommandBuffers) {
+                sm_tap_on_submit(reinterpret_cast<SmCommandBuffer* const*>(pSubmits[i].pCommandBuffers),
+                                 pSubmits[i].commandBufferCount);
+            }
+        }
+    }
     for (uint32_t i = 0; i < submitCount; ++i) {
         for (uint32_t j = 0; j < pSubmits[i].commandBufferCount; ++j) {
             auto* scb = reinterpret_cast<SmCommandBuffer*>(pSubmits[i].pCommandBuffers[j]);
@@ -19944,6 +19952,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit2(
             for (uint32_t j = 0; j < submits[i].commandBufferInfoCount; ++j)
                 fprintf(stderr, "%s%p", j ? "," : "", (void*)submits[i].pCommandBufferInfos[j].commandBuffer);
             fprintf(stderr, ")\n");
+        }
+    }
+    if (__builtin_expect(g_sm_tap_enabled, 0)) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (submits[i].commandBufferInfoCount > 0 && submits[i].pCommandBufferInfos) {
+                std::vector<SmCommandBuffer*> scbs(submits[i].commandBufferInfoCount);
+                for (uint32_t j = 0; j < submits[i].commandBufferInfoCount; ++j)
+                    scbs[j] = reinterpret_cast<SmCommandBuffer*>(submits[i].pCommandBufferInfos[j].commandBuffer);
+                sm_tap_on_submit(scbs.data(), (uint32_t)scbs.size());
+            }
         }
     }
     if (q->dev->fn.QueueSubmit2) {

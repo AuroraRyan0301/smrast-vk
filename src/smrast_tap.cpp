@@ -20,6 +20,8 @@ constexpr uint64_t kTapMagic = 0x0031305041544D53ull; // "SMTAP01\0"
 constexpr VkDeviceSize kStagingCapacity = 512ull * 1024ull * 1024ull; // 512 MB staging pool
 
 struct TapCopySlot {
+    SmCommandBuffer* scb = nullptr;
+    bool submitted = false;
     uint32_t rp_idx = 0;
     uint32_t att_idx = 0; // 0..7 color, 0xFFFF depth, 0xFFFE pre_ui_midpass
     uint32_t width = 0;
@@ -191,6 +193,8 @@ static bool record_image_copy_locked(SmCommandBuffer* scb, SmImage* im, uint32_t
     }
 
     TapCopySlot slot{};
+    slot.scb = scb;
+    slot.submitted = false;
     slot.rp_idx = rp_idx;
     slot.att_idx = att_idx;
     slot.width = w;
@@ -457,20 +461,35 @@ void sm_tap_on_end_rp(SmCommandBuffer* scb) {
     }
 }
 
+void sm_tap_on_submit(SmCommandBuffer* const* cbs, uint32_t count) {
+    if (!g_sm_tap_enabled || !cbs || count == 0) return;
+    std::lock_guard<std::mutex> lk(g_tap.mtx);
+    for (uint32_t i = 0; i < count; ++i) {
+        SmCommandBuffer* cb = cbs[i];
+        if (!cb) continue;
+        for (auto& s : g_tap.copies) {
+            if (s.scb == cb) s.submitted = true;
+        }
+    }
+}
+
 void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
     if (!g_sm_tap_enabled) return;
     std::lock_guard<std::mutex> lk(g_tap.mtx);
     uint64_t fid = sc ? sc->present_frames : g_tap.frame_id;
     int mode = g_sm_tap_mode.load(std::memory_order_acquire);
 
-    if (mode != 0 && (!g_tap.rps.empty() || !g_tap.copies.empty())) {
+    bool any_submitted = false;
+    for (const auto& s : g_tap.copies) if (s.submitted) { any_submitted = true; break; }
+
+    if ((mode != 0 || any_submitted) && (!g_tap.rps.empty() || any_submitted)) {
         if (q && q->dev) {
             std::lock_guard<std::mutex> qlk(q->mtx);
             q->dev->fn.QueueWaitIdle(q->real_q);
         }
 
         // 1. Write pass_map JSON on probe frames
-        if (mode == 1) {
+        if (mode == 1 && !g_tap.rps.empty()) {
             char jpath[512];
             snprintf(jpath, sizeof(jpath), "%s/pass_map_f%06llu.json", g_tap.dir.c_str(), (unsigned long long)fid);
             FILE* jf = fopen(jpath, "w");
@@ -500,14 +519,20 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
                 }
                 fprintf(jf, "]}\n");
                 fclose(jf);
-                fprintf(stderr, "[SmTap] Wrote %s (%zu RPs, %zu planes, %.1f MB)\n",
+                fprintf(stderr, "[SmTap] Wrote %s (%zu RPs, %zu total copies, %.1f MB)\n",
                         jpath, g_tap.rps.size(), g_tap.copies.size(), (double)g_tap.staging_used / (1024.0 * 1024.0));
             }
         }
 
-        // 2. Write captured binary planes
+        // 2. Write ONLY submitted copies (GPU has finished them!); carry unsubmitted next-frame copies over!
+        std::vector<TapCopySlot> remaining;
+        size_t written = 0;
         if (g_tap.staging_ptr) {
             for (const auto& s : g_tap.copies) {
+                if (!s.submitted) {
+                    remaining.push_back(s);
+                    continue;
+                }
                 char bpath[512];
                 snprintf(bpath, sizeof(bpath), "%s/f%06llu_%s_fmt%u.bin",
                          g_tap.dir.c_str(), (unsigned long long)fid, s.tag, (unsigned)s.format);
@@ -517,23 +542,27 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
                     fwrite(&hdr, sizeof(hdr), 1, bf);
                     fwrite(g_tap.staging_ptr + s.offset, 1, (size_t)s.size, bf);
                     fclose(bf);
+                    written++;
                 }
             }
         }
+        if (written > 0 || !remaining.empty()) {
+            fprintf(stderr, "[SmTap] Frame %llu: wrote %zu submitted planes, carried %zu pending next-frame planes\n",
+                    (unsigned long long)fid, written, remaining.size());
+        }
 
         g_tap.rps.clear();
-        g_tap.copies.clear();
-        g_tap.staging_used = 0;
+        g_tap.copies = std::move(remaining);
+        if (g_tap.copies.empty()) g_tap.staging_used = 0;
         g_tap.next_rp_idx = 0;
         g_tap.preui_captured_this_frame = false;
 
-        if (!g_tap.continuous) {
+        if (!g_tap.continuous && mode != 0) {
             g_sm_tap_mode.store(0, std::memory_order_release);
         }
     } else {
         g_tap.rps.clear();
-        g_tap.copies.clear();
-        g_tap.staging_used = 0;
+        if (g_tap.copies.empty()) g_tap.staging_used = 0;
         g_tap.next_rp_idx = 0;
         g_tap.preui_captured_this_frame = false;
     }
