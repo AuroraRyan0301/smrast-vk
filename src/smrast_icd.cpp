@@ -2153,8 +2153,8 @@ static inline void sm_record_mem_props(SmDevice* dev, const VkMemoryAllocateInfo
     }
 }
 
-static inline uint32_t sm_calllog_upgrade_host_cached_mti(SmDevice* dev, uint32_t mti, bool is_image_dedicated) {
-    if (!g_sm_calllog_enabled || is_image_dedicated || !dev || !dev->pd) return mti;
+static inline uint32_t sm_calllog_upgrade_host_cached_mti(SmDevice* dev, uint32_t mti, bool /*is_image_dedicated*/) {
+    if (!g_sm_calllog_enabled || !dev || !dev->pd) return mti;
     const auto& mp = dev->pd->mem_props;
     if (mti >= mp.memoryTypeCount) return mti;
     VkMemoryPropertyFlags pf = mp.memoryTypes[mti].propertyFlags;
@@ -2258,8 +2258,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_AllocateMemory(VkDevice d, const VkMemo
     if (use_oca)  link_m(&oca);
     if (use_exp)  link_m(&exp);
     if (use_imp)  link_m(&imp);
-    mai.memoryTypeIndex = sm_calllog_upgrade_host_cached_mti(dev, mai.memoryTypeIndex, (use_dai && dai.image != VK_NULL_HANDLE));
+    uint32_t orig_mti = mai.memoryTypeIndex;
+    mai.memoryTypeIndex = sm_calllog_upgrade_host_cached_mti(dev, orig_mti, (use_dai && dai.image != VK_NULL_HANDLE));
     VkResult r = dev->fn.AllocateMemory(dev->real_dev, &mai, c, m);
+    if (r != VK_SUCCESS && mai.memoryTypeIndex != orig_mti) {
+        mai.memoryTypeIndex = orig_mti;
+        r = dev->fn.AllocateMemory(dev->real_dev, &mai, c, m);
+    }
     if (r == VK_SUCCESS && m) {
         sm_record_mem_props(dev, &mai, *m);
     }

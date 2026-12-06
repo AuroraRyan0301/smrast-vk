@@ -1670,6 +1670,7 @@ void sm_calllog_on_submit(SmDevice* /*dev*/, SmCommandBuffer* const* cbs, uint32
                     }
                 }
             }
+            size_t total_scan_b = 0;
             for (auto& kv : per_mem) {
                 auto mpit = g_cl.mapped.find(kv.first);
                 if (mpit == g_cl.mapped.end()) continue;
@@ -1680,7 +1681,16 @@ void sm_calllog_on_submit(SmDevice* /*dev*/, SmCommandBuffer* const* cbs, uint32
                     if (merged.empty() || rg.first > merged.back().second) merged.push_back(rg);
                     else if (rg.second > merged.back().second) merged.back().second = rg.second;
                 }
+                for (const auto& rg : merged) total_scan_b += (rg.second - rg.first);
                 scan_mapped_ranges_locked(kv.first, mpit->second, merged, g_cl.cur_stream);
+            }
+            static int s_slow_log = 0;
+            uint64_t sub_us = cl_now_us() - st0;
+            if (sub_us > 8000 && s_slow_log < 5) {
+                s_slow_log++;
+                fprintf(stderr, "[SmCallLog] Slow submit scan: %llu us, mems=%zu, total_scan=%.2f MB (slices=%zu didx=%zu ds=%zu imgs=%zu bda=%zu)\n",
+                        (unsigned long long)sub_us, per_mem.size(), (double)total_scan_b / (1024.0 * 1024.0),
+                        m.slices.size(), m.draw_idx_vbs.size(), m.ds_binds.size(), m.img_binds.size() + m.iv_binds.size(), g_cl.mem_bda_ranges.size());
             }
         }
         auto it = g_cl.cb_blobs.find(cbs[i]);
