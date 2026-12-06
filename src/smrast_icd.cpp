@@ -17858,6 +17858,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdDrawIndirect(VkCommandBuffer cb, VkBuffe
         scb->sec_cmds.push_back(std::move(c));
         return;
     }
+    if (__builtin_expect(g_sm_tap_enabled, 0) && sm_tap_on_draw(scb, 0, drawCount, false, sm_flush_draw_batch)) return;
     auto* sb = from_h<SmBuffer>(buf);
     uint32_t st = stride ? stride : sizeof(VkDrawIndirectCommand);
     for (uint32_t i = 0; i < drawCount; ++i)
@@ -17870,6 +17871,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdDrawIndexedIndirect(VkCommandBuffer cb, 
         scb->sec_cmds.push_back(std::move(c));
         return;
     }
+    if (__builtin_expect(g_sm_tap_enabled, 0) && sm_tap_on_draw(scb, 0, drawCount, true, sm_flush_draw_batch)) return;
     auto* sb = from_h<SmBuffer>(buf);
     uint32_t st = stride ? stride : sizeof(VkDrawIndexedIndirectCommand);
     for (uint32_t i = 0; i < drawCount; ++i)
