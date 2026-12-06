@@ -14,6 +14,7 @@
 
 bool g_sm_tap_enabled = false;
 std::atomic<int> g_sm_tap_mode{0};
+static thread_local bool t_pass2_active = false;
 
 namespace {
 
@@ -476,7 +477,7 @@ void sm_tap_destroy_device(SmDevice* dev) {
 
 void sm_tap_on_begin_rp(SmCommandBuffer* scb) {
     int mode = g_sm_tap_mode.load(std::memory_order_acquire);
-    if ((mode == 0 && !g_tap.pass2_active) || !scb) return;
+    if ((mode == 0 && !t_pass2_active) || !scb) return;
     if (!scb->in_dyn_rendering && (!scb->cur_rp || !scb->cur_fb)) return;
     std::lock_guard<std::mutex> lk(g_tap.mtx);
     TapRpLog log{};
@@ -543,16 +544,16 @@ bool sm_tap_on_draw(SmCommandBuffer* scb, uint32_t vert_or_idx_cnt, uint32_t ins
     }
 
     // Fast skip-hash / skip-vb0 check (works even when mode == 0 for replay draw filtering!)
-    if (!g_tap.skip_fs.empty() || !g_tap.skip_vs.empty() || !g_tap.skip_vb0.empty() || g_tap.pass2_apply_skip) {
+    if (!g_tap.skip_fs.empty() || !g_tap.skip_vs.empty() || !g_tap.skip_vb0.empty() || (t_pass2_active && g_tap.pass2_apply_skip)) {
         std::lock_guard<std::mutex> lk(g_tap.mtx);
         if (sp->fs_spv_hash && g_tap.skip_fs.count(sp->fs_spv_hash)) return true;
         if (sp->vs_spv_hash && g_tap.skip_vs.count(sp->vs_spv_hash)) return true;
         if (vb0_key && g_tap.skip_vb0.count(vb0_key)) return true;
-        if (g_tap.pass2_apply_skip && vb0_key && g_tap.dual_skip_vb0.count(vb0_key)) return true;
+        if (t_pass2_active && g_tap.pass2_apply_skip && vb0_key && g_tap.dual_skip_vb0.count(vb0_key)) return true;
     }
 
     int mode = g_sm_tap_mode.load(std::memory_order_acquire);
-    if (mode == 0 && !g_tap.pass2_active) return false;
+    if (mode == 0 && !t_pass2_active) return false;
 
     bool do_preui = false;
     {
@@ -584,7 +585,7 @@ bool sm_tap_on_draw(SmCommandBuffer* scb, uint32_t vert_or_idx_cnt, uint32_t ins
     uint32_t gid = g_tap.next_draw_id++;
     scb->tap_cur_draw_id = gid;
     if (!g_tap.skip_draws.empty() && g_tap.skip_draws.count(gid)) return true;
-    if (g_tap.pass2_apply_skip && !g_tap.dual_skip_draws.empty() && g_tap.dual_skip_draws.count(gid)) return true;
+    if (t_pass2_active && g_tap.pass2_apply_skip && !g_tap.dual_skip_draws.empty() && g_tap.dual_skip_draws.count(gid)) return true;
 
     if (scb->tap_in_gbuf_rp || g_tap.draws.size() < 65536u) {
         TapDrawMeta dm{};
@@ -663,7 +664,7 @@ void sm_tap_stamp_vis_ids(SmCommandBuffer* scb, uint32_t slot_idx, uint32_t W, u
 
 void sm_tap_on_end_rp(SmCommandBuffer* scb) {
     int mode = g_sm_tap_mode.load(std::memory_order_acquire);
-    if ((mode == 0 && !g_tap.pass2_active) || !scb) return;
+    if ((mode == 0 && !t_pass2_active) || !scb) return;
     if (!scb->in_dyn_rendering && (!scb->cur_rp || !scb->cur_fb)) return;
 
     std::lock_guard<std::mutex> lk(g_tap.mtx);
@@ -696,14 +697,14 @@ void sm_tap_on_end_rp(SmCommandBuffer* scb) {
 
     bool full_res = (log.width >= 1280u && log.height >= 720u);
     bool dump_all = (mode == 1 && full_res && log.draw_count > 0);
-    bool cap_mode = (mode == 2 || mode == 3 || g_tap.pass2_active);
+    bool cap_mode = (mode == 2 || mode == 3 || t_pass2_active);
     bool dump_preui = (cap_mode && full_res && log.draw_count > 0 &&
         ((g_tap.preui_rp >= 0 && (int32_t)rp_idx == g_tap.preui_rp) ||
          (g_tap.preui_rp < 0 && g_tap.preui_first_fs == 0 && cc == 2 && log.color_fmts[0] == VK_FORMAT_R8G8B8A8_UNORM && log.color_fmts[1] == VK_FORMAT_R8G8B8A8_UNORM)));
-    bool dump_gbuf = (cap_mode && !g_tap.pass2_active && full_res && log.draw_count > 0 &&
+    bool dump_gbuf = (cap_mode && !t_pass2_active && full_res && log.draw_count > 0 &&
         ((g_tap.gbuf_rp >= 0 && (int32_t)rp_idx == g_tap.gbuf_rp) ||
          (g_tap.gbuf_rp < 0 && cc == 5 && dim != nullptr)));
-    bool dump_swap = (cap_mode && !g_tap.pass2_active && full_res && log.draw_count > 0 && cc >= 1 && log.color_swapchain[0]);
+    bool dump_swap = (cap_mode && !t_pass2_active && full_res && log.draw_count > 0 && cc >= 1 && log.color_swapchain[0]);
 
     if (!dump_all && !dump_preui && !dump_gbuf && !dump_swap) return;
 
@@ -716,7 +717,7 @@ void sm_tap_on_end_rp(SmCommandBuffer* scb) {
         if (dump_swap && i == 0) snprintf(tag, sizeof(tag), "rp%03u_swap", rp_idx);
         else if (dump_preui && i == 0) {
             snprintf(tag, sizeof(tag), "rp%03u_preui", rp_idx);
-            if (g_tap.pass2_active) g_tap.pass2_preui_done = true;
+            if (t_pass2_active) g_tap.pass2_preui_done = true;
         }
         else if (dump_gbuf) snprintf(tag, sizeof(tag), "rp%03u_gbuf_c%u", rp_idx, i);
         else snprintf(tag, sizeof(tag), "rp%03u_c%u", rp_idx, i);
@@ -746,7 +747,7 @@ void sm_tap_set_dual_replay_fn(void (*fn)(SmQueue* q, const std::vector<const st
 }
 
 bool sm_tap_is_pass2_active() {
-    return g_tap.pass2_active;
+    return t_pass2_active;
 }
 
 bool sm_tap_pass2_preui_done() {
@@ -895,6 +896,7 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
                 for (const auto& v : owned_cbs) ordered.push_back(&v);
                 auto replay_fn = g_tap.dual_replay_fn;
                 auto run_pass = [&](bool apply_skip, const char* suffix) {
+                    t_pass2_active = true;
                     g_tap.pass2_active = true;
                     g_tap.pass2_apply_skip = apply_skip;
                     g_tap.pass2_preui_done = false;
@@ -904,6 +906,7 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
                     g_tap.mtx.unlock();
                     replay_fn(q, ordered);
                     g_tap.mtx.lock();
+                    t_pass2_active = false;
                     size_t pw = 0;
                     if (g_tap.staging_ptr) {
                         for (const auto& s : g_tap.copies) {

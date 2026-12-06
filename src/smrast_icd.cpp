@@ -21180,17 +21180,19 @@ static void sm_dual_replay_exec(SmQueue* q, const std::vector<const std::vector<
             if (sm_tap_pass2_preui_done()) break;
             const auto* vec = cbs[ci];
             if (!vec || vec->empty()) continue;
-            fprintf(stderr, "[DualReplay] cb %zu/%zu cmds=%zu\n", ci, cbs.size(), vec->size()); fflush(stderr);
+            fprintf(stderr, "[DualReplay] cb %zu/%zu cmds=%zu rec...", ci, cbs.size(), vec->size()); fflush(stderr);
             dev->fn.ResetCommandBuffer(scb->real_cb, 0);
             if (sm_BeginCommandBuffer(rcb, &bi) == VK_SUCCESS) {
                 sm_replay_cmds_vec(scb, *vec);
                 sm_EndCommandBuffer(rcb);
+                fprintf(stderr, " sub..."); fflush(stderr);
                 VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
                 si.commandBufferCount = 1;
                 si.pCommandBuffers = &scb->real_cb;
                 std::lock_guard<std::mutex> qlk(q->mtx);
                 dev->fn.QueueSubmit(q->real_q, 1, &si, VK_NULL_HANDLE);
                 dev->fn.QueueWaitIdle(q->real_q);
+                fprintf(stderr, " done\n"); fflush(stderr);
             }
         }
         sm_FreeCommandBuffers(reinterpret_cast<VkDevice>(dev), pool, 1, &rcb);
