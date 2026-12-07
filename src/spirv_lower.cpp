@@ -1220,6 +1220,497 @@ bool sm_lower_msaa_image_to_1x(std::vector<uint32_t>& spv) {
     return true;
 }
 
+// =============================================================================
+// Wave A4: 1:1 Spec-Compliant SPIR-V Binary Lowering for SM 6.6-6.8 / VK 1.4
+//   - SPV_KHR_compute_shader_derivatives -> SPV_NV_compute_shader_derivatives
+//   - SPV_KHR_quad_control (QuadAll/QuadAny) -> active-lane SubgroupBallot quad mask
+//   - SPV_KHR_maximal_reconvergence -> Hopper native structured-CFG reconvergence
+//   - SPV_KHR_float_controls2 -> strict NoContraction + IEEE-754 refinement
+//   - SPV_KHR_subgroup_rotate (unclustered & clustered) -> OpGroupNonUniformShuffle
+//   - SPV_KHR_expect_assume -> OpCopyObject / drop AssumeTrue hint
+//   - SPV_KHR_cooperative_matrix -> SPV_NV_cooperative_matrix (Hopper Tensor Cores!)
+// =============================================================================
+bool sm_lower_wave_a4_spirv(std::vector<uint32_t>& spv, uint32_t lower_mask) {
+    if (lower_mask == 0u || spv.size() < 5u || spv[0] != 0x07230203u) return false;
+
+    auto read_spv_str = [](const uint32_t* p, uint32_t nw) -> std::string {
+        std::string s;
+        for (uint32_t w = 0; w < nw; ++w) {
+            uint32_t v = p[w];
+            for (int b = 0; b < 4; ++b) {
+                char c = (char)((v >> (b * 8)) & 0xFFu);
+                if (c == 0) return s;
+                s.push_back(c);
+            }
+        }
+        return s;
+    };
+    auto push_op = [](std::vector<uint32_t>& o, uint16_t op, std::initializer_list<uint32_t> args) {
+        o.push_back((((uint32_t)args.size() + 1u) << 16) | (uint32_t)op);
+        for (uint32_t a : args) o.push_back(a);
+    };
+    auto push_str_op = [](std::vector<uint32_t>& o, uint16_t op, const char* str) {
+        size_t len = strlen(str) + 1u;
+        uint32_t nw = (uint32_t)((len + 3u) / 4u);
+        o.push_back(((nw + 1u) << 16) | (uint32_t)op);
+        for (uint32_t w = 0; w < nw; ++w) {
+            uint32_t word = 0u;
+            for (uint32_t b = 0; b < 4u; ++b) {
+                size_t idx = (size_t)w * 4u + b;
+                if (idx < len) word |= ((uint32_t)(uint8_t)str[idx]) << (b * 8u);
+            }
+            o.push_back(word);
+        }
+    };
+
+    // Pass 1: Detect active Wave A4 extensions/capabilities/opcodes & gather existing types/constants/builtins
+    bool need_cs_deriv = false, need_quad = false, need_max_reconv = false;
+    bool need_fc2 = false, need_rot = false, need_expect = false, need_coop = false;
+    bool has_quad_ops = false, has_rot_ops = false;
+    bool has_cap_gn = false, has_cap_ballot = false, has_cap_shuffle = false;
+
+    uint32_t bool_ty = 0u, u32_ty = 0u, sint32_ty = 0u, uvec4_ty = 0u, ptr_in_u32_ty = 0u;
+    uint32_t true_id = 0u, false_id = 0u;
+    std::unordered_map<uint32_t, uint32_t> u32_consts;    // val -> id
+    std::unordered_map<uint32_t, uint32_t> all_int_consts; // id -> 32-bit literal val
+    std::unordered_set<uint32_t> sint32_ids;
+    std::unordered_map<uint32_t, uint32_t> builtin_decs;  // var_id -> BuiltIn enum
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> ptr_types; // pid -> (sc, pointee)
+    std::unordered_set<uint32_t> input_vars;
+
+    struct CoopKey {
+        uint32_t comp, scope, rows, cols;
+        bool operator==(const CoopKey& o) const {
+            return comp == o.comp && scope == o.scope && rows == o.rows && cols == o.cols;
+        }
+    };
+    struct CoopKeyHash {
+        size_t operator()(const CoopKey& k) const {
+            return ((size_t)k.comp * 2654435761u) ^ ((size_t)k.scope * 40503u) ^ ((size_t)k.rows << 8) ^ (size_t)k.cols;
+        }
+    };
+    std::unordered_map<CoopKey, uint32_t, CoopKeyHash> coop_canon;
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> coop_dims; // mat_ty -> (rows_id, cols_id)
+    std::unordered_map<uint32_t, uint32_t> type_remap; // dup_id -> canon_id
+    std::unordered_set<uint32_t> dropped_ids;
+
+    for (size_t p = 5; p < spv.size(); ) {
+        uint32_t wc = spv[p] >> 16, op = spv[p] & 0xFFFFu;
+        if (wc == 0 || p + wc > spv.size()) return false;
+        if (op == 17u && wc >= 2u) {
+            uint32_t cap = spv[p + 1];
+            if (cap == 61u) has_cap_gn = true;
+            else if (cap == 64u) has_cap_ballot = true;
+            else if (cap == 65u) has_cap_shuffle = true;
+            else if (cap == 5087u && (lower_mask & SM_A4_LOWER_QUAD_CTRL)) need_quad = true;
+            else if (cap == 6029u && (lower_mask & SM_A4_LOWER_FLOAT_CTRL2)) need_fc2 = true;
+            else if (cap == 6026u && (lower_mask & SM_A4_LOWER_SUBGRP_ROT)) need_rot = true;
+            else if (cap == 5629u && (lower_mask & SM_A4_LOWER_EXPECT_ASSUME)) need_expect = true;
+            else if (cap == 6022u && (lower_mask & SM_A4_LOWER_COOP_MAT)) need_coop = true;
+        } else if (op == 10u && wc >= 2u) {
+            std::string ext = read_spv_str(&spv[p + 1], wc - 1u);
+            if (ext == "SPV_KHR_compute_shader_derivatives" && (lower_mask & SM_A4_LOWER_CS_DERIV)) need_cs_deriv = true;
+            else if (ext == "SPV_KHR_quad_control" && (lower_mask & SM_A4_LOWER_QUAD_CTRL)) need_quad = true;
+            else if (ext == "SPV_KHR_maximal_reconvergence" && (lower_mask & SM_A4_LOWER_MAX_RECONV)) need_max_reconv = true;
+            else if (ext == "SPV_KHR_float_controls2" && (lower_mask & SM_A4_LOWER_FLOAT_CTRL2)) need_fc2 = true;
+            else if (ext == "SPV_KHR_subgroup_rotate" && (lower_mask & SM_A4_LOWER_SUBGRP_ROT)) need_rot = true;
+            else if (ext == "SPV_KHR_expect_assume" && (lower_mask & SM_A4_LOWER_EXPECT_ASSUME)) need_expect = true;
+            else if (ext == "SPV_KHR_cooperative_matrix" && (lower_mask & SM_A4_LOWER_COOP_MAT)) need_coop = true;
+        } else if (op == 16u && wc >= 3u) {
+            uint32_t m = spv[p + 2];
+            if (m == 6023u && (lower_mask & SM_A4_LOWER_MAX_RECONV)) need_max_reconv = true;
+            else if (m == 6028u && (lower_mask & SM_A4_LOWER_FLOAT_CTRL2)) need_fc2 = true;
+            else if ((m == 5088u || m == 5089u) && (lower_mask & SM_A4_LOWER_QUAD_CTRL)) need_quad = true;
+        } else if (op == 71u && wc >= 3u) {
+            if (spv[p + 2] == 11u && wc >= 4u) builtin_decs[spv[p + 1]] = spv[p + 3]; // BuiltIn
+            if (spv[p + 2] == 40u && (lower_mask & SM_A4_LOWER_FLOAT_CTRL2)) need_fc2 = true; // FPFastMathMode
+        } else if (op == 20u && wc == 2u) {
+            if (bool_ty == 0u) bool_ty = spv[p + 1];
+        } else if (op == 21u && wc == 4u) {
+            if (spv[p + 2] == 32u && spv[p + 3] == 0u && u32_ty == 0u) u32_ty = spv[p + 1];
+            else if (spv[p + 2] == 32u && spv[p + 3] == 1u && sint32_ty == 0u) sint32_ty = spv[p + 1];
+        } else if (op == 23u && wc == 4u) {
+            if (u32_ty && spv[p + 2] == u32_ty && spv[p + 3] == 4u && uvec4_ty == 0u) uvec4_ty = spv[p + 1];
+        } else if (op == 32u && wc == 4u) {
+            ptr_types[spv[p + 1]] = {spv[p + 2], spv[p + 3]};
+            if (u32_ty && spv[p + 2] == 1u && spv[p + 3] == u32_ty && ptr_in_u32_ty == 0u) ptr_in_u32_ty = spv[p + 1];
+        } else if (op == 41u && wc == 3u) {
+            if (bool_ty && spv[p + 1] == bool_ty && true_id == 0u) true_id = spv[p + 2];
+        } else if (op == 42u && wc == 3u) {
+            if (bool_ty && spv[p + 1] == bool_ty && false_id == 0u) false_id = spv[p + 2];
+        } else if (op == 43u && wc == 4u) {
+            all_int_consts[spv[p + 2]] = spv[p + 3];
+            if (u32_ty && spv[p + 1] == u32_ty && !u32_consts.count(spv[p + 3])) u32_consts[spv[p + 3]] = spv[p + 2];
+            if (sint32_ty && spv[p + 1] == sint32_ty) sint32_ids.insert(spv[p + 2]);
+        } else if (op == 59u && wc >= 4u) {
+            if (spv[p + 3] == 1u) input_vars.insert(spv[p + 2]);
+        } else if (op == 4456u && wc >= 7u && (lower_mask & SM_A4_LOWER_COOP_MAT)) {
+            need_coop = true;
+            uint32_t mid = spv[p + 1];
+            CoopKey ck{spv[p + 2], spv[p + 3], spv[p + 4], spv[p + 5]};
+            coop_dims[mid] = {spv[p + 4], spv[p + 5]};
+            auto it = coop_canon.find(ck);
+            if (it == coop_canon.end()) {
+                coop_canon[ck] = mid;
+            } else {
+                type_remap[mid] = it->second;
+                dropped_ids.insert(mid);
+            }
+        } else if ((op == 4457u || op == 4458u || op == 4459u || op == 4460u) && (lower_mask & SM_A4_LOWER_COOP_MAT)) {
+            need_coop = true;
+        } else if ((op == 5110u || op == 5111u) && (lower_mask & SM_A4_LOWER_QUAD_CTRL)) {
+            need_quad = true;
+            has_quad_ops = true;
+        } else if (op == 4431u && (lower_mask & SM_A4_LOWER_SUBGRP_ROT)) {
+            need_rot = true;
+            has_rot_ops = true;
+        } else if ((op == 5630u || op == 5631u) && (lower_mask & SM_A4_LOWER_EXPECT_ASSUME)) {
+            need_expect = true;
+        }
+        // Track sint32 SSA results (for OpGroupNonUniformRotateKHR delta/cluster bitcast safety)
+        if (sint32_ty && wc >= 3u && spv[p + 1] == sint32_ty &&
+            op > 39u && !(op >= 71u && op <= 75u) && op != 62u && op != 4458u && op != 5360u && op != 5630u &&
+            !(op >= 248u && op <= 255u)) {
+            sint32_ids.insert(spv[p + 2]);
+        }
+        p += wc;
+    }
+
+    if (!need_cs_deriv && !need_quad && !need_max_reconv && !need_fc2 && !need_rot && !need_expect && !need_coop)
+        return false;
+
+    // Resolve duplicate OpTypePointer pointing to deduplicated OpTypeCooperativeMatrixKHR
+    if (need_coop && !type_remap.empty()) {
+        std::unordered_map<uint64_t, uint32_t> ptr_canon;
+        for (size_t p = 5; p < spv.size(); ) {
+            uint32_t wc = spv[p] >> 16, op = spv[p] & 0xFFFFu;
+            if (op == 32u && wc == 4u) {
+                uint32_t pid = spv[p + 1], sc = spv[p + 2], pt = spv[p + 3];
+                auto rit = type_remap.find(pt);
+                uint32_t rpt = (rit != type_remap.end()) ? rit->second : pt;
+                uint64_t pk = ((uint64_t)sc << 32) | (uint64_t)rpt;
+                auto cit = ptr_canon.find(pk);
+                if (cit == ptr_canon.end()) {
+                    ptr_canon[pk] = pid;
+                } else if (rit != type_remap.end()) {
+                    type_remap[pid] = cit->second;
+                    dropped_ids.insert(pid);
+                }
+            }
+            p += wc;
+        }
+    }
+
+    auto remap_ty = [&](uint32_t id) -> uint32_t {
+        auto it = type_remap.find(id);
+        return (it != type_remap.end()) ? it->second : id;
+    };
+
+    // Locate existing BuiltIn Input variables for SubgroupLocalInvocationId (41) and SubgroupSize (36)
+    uint32_t var_sli = 0u, var_sgsz = 0u;
+    for (uint32_t vid : input_vars) {
+        auto it = builtin_decs.find(vid);
+        if (it != builtin_decs.end()) {
+            if (it->second == 41u) var_sli = vid;
+            else if (it->second == 36u) var_sgsz = vid;
+        }
+    }
+
+    uint32_t next_id = spv[3];
+    bool make_bool = false, make_u32 = false, make_uvec4 = false, make_ptr_in_u32 = false;
+    bool make_true = false, make_false = false;
+    bool make_var_sli = false, make_var_sgsz = false;
+    std::vector<std::pair<uint32_t, uint32_t>> new_u32_consts; // (id, val)
+    auto ensure_u32_const = [&](uint32_t val) -> uint32_t {
+        auto it = u32_consts.find(val);
+        if (it != u32_consts.end()) return it->second;
+        uint32_t id = next_id++;
+        u32_consts[val] = id;
+        new_u32_consts.push_back({id, val});
+        return id;
+    };
+
+    if (has_quad_ops || need_coop) {
+        if (bool_ty == 0u) { bool_ty = next_id++; make_bool = true; }
+        if (true_id == 0u) { true_id = next_id++; make_true = true; }
+    }
+    if (need_coop) {
+        if (false_id == 0u) { false_id = next_id++; make_false = true; }
+    }
+    uint32_t c_u0 = 0u, c_u1 = 0u, c_u3 = 0u, c_u5 = 0u, c_u15 = 0u, c_u28 = 0u;
+    if (has_quad_ops || has_rot_ops) {
+        if (u32_ty == 0u)        { u32_ty = next_id++; make_u32 = true; }
+        if (ptr_in_u32_ty == 0u) { ptr_in_u32_ty = next_id++; make_ptr_in_u32 = true; }
+        if (var_sli == 0u)       { var_sli = next_id++; make_var_sli = true; }
+    }
+    if (has_quad_ops) {
+        if (uvec4_ty == 0u) { uvec4_ty = next_id++; make_uvec4 = true; }
+        c_u0  = ensure_u32_const(0u);
+        c_u3  = ensure_u32_const(3u);
+        c_u5  = ensure_u32_const(5u);
+        c_u15 = ensure_u32_const(15u);
+        c_u28 = ensure_u32_const(28u);
+    }
+    if (has_rot_ops) {
+        if (var_sgsz == 0u) { var_sgsz = next_id++; make_var_sgsz = true; }
+        c_u1 = ensure_u32_const(1u);
+    }
+
+    bool add_cap_gn      = (has_quad_ops || has_rot_ops) && !has_cap_gn;
+    bool add_cap_ballot  = has_quad_ops && !has_cap_ballot;
+    bool add_cap_shuffle = has_rot_ops  && !has_cap_shuffle;
+
+    // Pass 2: Rebuild valid SPIR-V stream preserving strict §2.4 section ordering
+    std::vector<uint32_t> out;
+    out.reserve(spv.size() + 128u);
+    for (size_t h = 0; h < 5; ++h) out.push_back(spv[h]);
+
+    bool caps_flushed = false, decs_flushed = false, decls_flushed = false;
+    auto flush_caps = [&]() {
+        if (caps_flushed) return;
+        caps_flushed = true;
+        if (add_cap_gn)      push_op(out, 17u, {61u});
+        if (add_cap_ballot)  push_op(out, 17u, {64u});
+        if (add_cap_shuffle) push_op(out, 17u, {65u});
+    };
+    auto flush_decs = [&]() {
+        if (decs_flushed) return;
+        decs_flushed = true;
+        if (make_var_sli)  push_op(out, 71u, {var_sli, 11u, 41u});
+        if (make_var_sgsz) push_op(out, 71u, {var_sgsz, 11u, 36u});
+    };
+    auto flush_decls = [&]() {
+        if (decls_flushed) return;
+        decls_flushed = true;
+        if (make_bool)       push_op(out, 20u, {bool_ty});
+        if (make_u32)        push_op(out, 21u, {u32_ty, 32u, 0u});
+        if (make_uvec4)      push_op(out, 23u, {uvec4_ty, u32_ty, 4u});
+        if (make_ptr_in_u32) push_op(out, 32u, {ptr_in_u32_ty, 1u, u32_ty});
+        if (make_true)       push_op(out, 41u, {bool_ty, true_id});
+        if (make_false)      push_op(out, 42u, {bool_ty, false_id});
+        for (const auto& kv : new_u32_consts) push_op(out, 43u, {u32_ty, kv.first, kv.second});
+        if (make_var_sli)    push_op(out, 59u, {ptr_in_u32_ty, var_sli, 1u});
+        if (make_var_sgsz)   push_op(out, 59u, {ptr_in_u32_ty, var_sgsz, 1u});
+    };
+
+    bool in_func = false;
+    for (size_t p = 5; p < spv.size(); ) {
+        uint32_t wc = spv[p] >> 16, op = spv[p] & 0xFFFFu;
+        if (wc == 0 || p + wc > spv.size()) break;
+
+        if (!caps_flushed && op != 17u) flush_caps();
+        if (!decs_flushed && ((op >= 19u && op <= 59u) || op == 4456u || op == 5358u)) flush_decs();
+        if (!decls_flushed && op == 54u) flush_decls();
+        if (op == 54u) in_func = true;
+
+        // 1. Capabilities
+        if (op == 17u && wc >= 2u) {
+            uint32_t cap = spv[p + 1];
+            if ((cap == 5087u && need_quad) || (cap == 6029u && need_fc2) ||
+                (cap == 6026u && need_rot)  || (cap == 5629u && need_expect)) {
+                p += wc; continue;
+            }
+            if (cap == 6022u && need_coop) {
+                push_op(out, 17u, {5357u}); // CooperativeMatrixNV
+                p += wc; continue;
+            }
+        }
+        // 2. Extensions
+        if (op == 10u && wc >= 2u) {
+            std::string ext = read_spv_str(&spv[p + 1], wc - 1u);
+            if (ext == "SPV_KHR_compute_shader_derivatives" && need_cs_deriv) {
+                push_str_op(out, 10u, "SPV_NV_compute_shader_derivatives");
+                p += wc; continue;
+            }
+            if (ext == "SPV_KHR_cooperative_matrix" && need_coop) {
+                push_str_op(out, 10u, "SPV_NV_cooperative_matrix");
+                p += wc; continue;
+            }
+            if ((ext == "SPV_KHR_quad_control" && need_quad) ||
+                (ext == "SPV_KHR_maximal_reconvergence" && need_max_reconv) ||
+                (ext == "SPV_KHR_float_controls2" && need_fc2) ||
+                (ext == "SPV_KHR_subgroup_rotate" && need_rot) ||
+                (ext == "SPV_KHR_expect_assume" && need_expect)) {
+                p += wc; continue;
+            }
+        }
+        // 3. EntryPoints: append newly created BuiltIn Input variables for SPIR-V 1.4+ compliance
+        if (op == 15u && wc >= 4u && (make_var_sli || make_var_sgsz)) {
+            uint32_t k = 3u;
+            while (k < wc) {
+                uint32_t w = spv[p + k++];
+                if ((w & 0xFFu) == 0u || ((w >> 8) & 0xFFu) == 0u ||
+                    ((w >> 16) & 0xFFu) == 0u || ((w >> 24) & 0xFFu) == 0u) break;
+            }
+            bool has_sli = false, has_sgsz = false;
+            for (uint32_t j = k; j < wc; ++j) {
+                if (spv[p + j] == var_sli) has_sli = true;
+                if (spv[p + j] == var_sgsz) has_sgsz = true;
+            }
+            std::vector<uint32_t> ep(spv.begin() + p, spv.begin() + p + wc);
+            if (make_var_sli && !has_sli) ep.push_back(var_sli);
+            if (make_var_sgsz && !has_sgsz) ep.push_back(var_sgsz);
+            ep[0] = (((uint32_t)ep.size()) << 16) | 15u;
+            out.insert(out.end(), ep.begin(), ep.end());
+            p += wc; continue;
+        }
+        // 4. ExecutionModes
+        if (op == 16u && wc >= 3u) {
+            uint32_t m = spv[p + 2];
+            if ((m == 6023u && need_max_reconv) ||
+                (m == 6028u && need_fc2) ||
+                ((m == 5088u || m == 5089u) && need_quad)) {
+                p += wc; continue;
+            }
+        }
+        // 5. Debug / Annotations on dropped deduplicated CoopMat types or FloatControls2
+        if ((op == 5u || op == 6u || op == 71u || op == 72u || op == 332u || op == 5632u) &&
+            wc >= 2u && dropped_ids.count(spv[p + 1])) {
+            p += wc; continue;
+        }
+        if (op == 71u && wc >= 4u && spv[p + 2] == 40u && need_fc2) { // OpDecorate %id FPFastMathMode %mask
+            if (spv[p + 3] == 0u) {
+                push_op(out, 71u, {spv[p + 1], 42u}); // OpDecorate %id NoContraction
+            }
+            p += wc; continue;
+        }
+        // 6. Cooperative Matrix KHR -> NV Type / Instruction lowering
+        if (op == 4456u && wc >= 7u && need_coop) {
+            if (!dropped_ids.count(spv[p + 1])) {
+                push_op(out, 5358u, {spv[p + 1], spv[p + 2], spv[p + 3], spv[p + 4], spv[p + 5]});
+            }
+            p += wc; continue;
+        }
+        if (op == 32u && wc == 4u && need_coop) {
+            if (!dropped_ids.count(spv[p + 1])) {
+                push_op(out, 32u, {spv[p + 1], spv[p + 2], remap_ty(spv[p + 3])});
+            }
+            p += wc; continue;
+        }
+        if (op == 4457u && wc >= 5u && need_coop) { // OpCooperativeMatrixLoadKHR -> NV
+            uint32_t rt = remap_ty(spv[p + 1]), rid = spv[p + 2], ptr = spv[p + 3], lay_id = spv[p + 4];
+            uint32_t lay_val = all_int_consts.count(lay_id) ? all_int_consts[lay_id] : 0u;
+            uint32_t col_maj = (lay_val != 0u) ? true_id : false_id;
+            uint32_t stride = (wc >= 6u) ? spv[p + 5] : (coop_dims.count(spv[p + 1]) ?
+                              (lay_val ? coop_dims[spv[p + 1]].first : coop_dims[spv[p + 1]].second) : spv[p + 4]);
+            std::vector<uint32_t> ins = {0u, rt, rid, ptr, stride, col_maj};
+            for (uint32_t k = 6u; k < wc; ++k) ins.push_back(spv[p + k]);
+            ins[0] = (((uint32_t)ins.size()) << 16) | 5359u;
+            out.insert(out.end(), ins.begin(), ins.end());
+            p += wc; continue;
+        }
+        if (op == 4458u && wc >= 4u && need_coop) { // OpCooperativeMatrixStoreKHR -> NV
+            uint32_t ptr = spv[p + 1], obj = spv[p + 2], lay_id = spv[p + 3];
+            uint32_t lay_val = all_int_consts.count(lay_id) ? all_int_consts[lay_id] : 0u;
+            uint32_t col_maj = (lay_val != 0u) ? true_id : false_id;
+            uint32_t stride = (wc >= 5u) ? spv[p + 4] : lay_id;
+            std::vector<uint32_t> ins = {0u, ptr, obj, stride, col_maj};
+            for (uint32_t k = 5u; k < wc; ++k) ins.push_back(spv[p + k]);
+            ins[0] = (((uint32_t)ins.size()) << 16) | 5360u;
+            out.insert(out.end(), ins.begin(), ins.end());
+            p += wc; continue;
+        }
+        if (op == 4459u && wc >= 6u && need_coop) { // OpCooperativeMatrixMulAddKHR -> NV
+            push_op(out, 5361u, {remap_ty(spv[p + 1]), spv[p + 2], spv[p + 3], spv[p + 4], spv[p + 5]});
+            p += wc; continue;
+        }
+        if (op == 4460u && wc == 4u && need_coop) { // OpCooperativeMatrixLengthKHR -> NV
+            push_op(out, 5362u, {spv[p + 1], spv[p + 2], remap_ty(spv[p + 3])});
+            p += wc; continue;
+        }
+        // 7. Expect / Assume lowering
+        if (op == 5630u && need_expect) { // OpAssumeTrueKHR -> drop
+            p += wc; continue;
+        }
+        if (op == 5631u && wc == 5u && need_expect) { // OpExpectKHR %ty %id %val %exp -> OpCopyObject
+            push_op(out, 83u, {remap_ty(spv[p + 1]), spv[p + 2], spv[p + 3]});
+            p += wc; continue;
+        }
+        // 8. Quad Control (QuadAll / QuadAny) -> active-lane SubgroupBallot quad mask
+        if ((op == 5110u || op == 5111u) && wc == 4u && need_quad) {
+            uint32_t rt = spv[p + 1], rid = spv[p + 2], pred = spv[p + 3];
+            uint32_t id_lane = next_id++, id_widx = next_id++, id_base = next_id++, id_qmask = next_id++;
+            uint32_t id_pb = next_id++, id_pw = next_id++, id_pq = next_id++;
+            push_op(out, 61u,  {u32_ty, id_lane, var_sli});                   // lane = Load %var_sli
+            push_op(out, 194u, {u32_ty, id_widx, id_lane, c_u5});             // widx = lane >> 5
+            push_op(out, 199u, {u32_ty, id_base, id_lane, c_u28});            // base = lane & 28
+            push_op(out, 196u, {u32_ty, id_qmask, c_u15, id_base});           // qmask = 15 << base
+            push_op(out, 339u, {uvec4_ty, id_pb, c_u3, pred});                // pb = Ballot(Subgroup, pred)
+            push_op(out, 77u,  {u32_ty, id_pw, id_pb, id_widx});              // pw = pb[widx]
+            push_op(out, 199u, {u32_ty, id_pq, id_pw, id_qmask});             // pq = pw & qmask
+            if (op == 5111u) { // QuadAny: (pw & qmask) != 0
+                push_op(out, 171u, {rt, rid, id_pq, c_u0});
+            } else {           // QuadAll: (pw & qmask) == (aw & qmask)
+                uint32_t id_ab = next_id++, id_aw = next_id++, id_aq = next_id++;
+                push_op(out, 339u, {uvec4_ty, id_ab, c_u3, true_id});         // ab = Ballot(Subgroup, true)
+                push_op(out, 77u,  {u32_ty, id_aw, id_ab, id_widx});          // aw = ab[widx]
+                push_op(out, 199u, {u32_ty, id_aq, id_aw, id_qmask});         // aq = aw & qmask
+                push_op(out, 170u, {rt, rid, id_pq, id_aq});                  // pq == aq
+            }
+            p += wc; continue;
+        }
+        // 9. Subgroup Rotate (unclustered & clustered) -> OpGroupNonUniformShuffle
+        if (op == 4431u && wc >= 6u && need_rot) {
+            uint32_t rt = remap_ty(spv[p + 1]), rid = spv[p + 2], scope = spv[p + 3];
+            uint32_t val = spv[p + 4], delta = spv[p + 5];
+            uint32_t delta_u = delta;
+            if (sint32_ids.count(delta)) {
+                delta_u = next_id++;
+                push_op(out, 124u, {u32_ty, delta_u, delta}); // Bitcast sint32 -> u32
+            }
+            uint32_t id_lane = next_id++, id_sum = next_id++, id_src = next_id++;
+            push_op(out, 61u,  {u32_ty, id_lane, var_sli});
+            push_op(out, 128u, {u32_ty, id_sum, id_lane, delta_u});           // lane + delta
+            if (wc >= 7u) {
+                uint32_t cl = spv[p + 6];
+                uint32_t cl_u = cl;
+                if (sint32_ids.count(cl)) {
+                    cl_u = next_id++;
+                    push_op(out, 124u, {u32_ty, cl_u, cl});
+                }
+                uint32_t id_mask = next_id++, id_nmask = next_id++, id_base = next_id++, id_off = next_id++;
+                push_op(out, 130u, {u32_ty, id_mask, cl_u, c_u1});            // mask = cl - 1
+                push_op(out, 200u, {u32_ty, id_nmask, id_mask});              // ~mask
+                push_op(out, 199u, {u32_ty, id_base, id_lane, id_nmask});     // lane & ~mask
+                push_op(out, 199u, {u32_ty, id_off, id_sum, id_mask});        // (lane + delta) & mask
+                push_op(out, 197u, {u32_ty, id_src, id_base, id_off});        // base | off
+            } else {
+                uint32_t id_sz = next_id++, id_mask = next_id++;
+                push_op(out, 61u,  {u32_ty, id_sz, var_sgsz});
+                push_op(out, 130u, {u32_ty, id_mask, id_sz, c_u1});           // sgsz - 1
+                push_op(out, 199u, {u32_ty, id_src, id_sum, id_mask});        // (lane + delta) & (sgsz - 1)
+            }
+            push_op(out, 345u, {rt, rid, scope, val, id_src});                // OpGroupNonUniformShuffle
+            p += wc; continue;
+        }
+
+        // Default: copy instruction, remapping any deduplicated CoopMat / Pointer type IDs
+        size_t base = out.size();
+        out.insert(out.end(), spv.begin() + p, spv.begin() + p + wc);
+        if (!type_remap.empty()) {
+            if ((op == 28u || op == 29u) && wc >= 3u) {
+                out[base + 2] = remap_ty(out[base + 2]);
+            } else if ((op == 30u || op == 33u) && wc >= 3u) {
+                for (uint32_t k = 2u; k < wc; ++k) out[base + k] = remap_ty(out[base + k]);
+            } else if (op == 54u && wc >= 5u) {
+                out[base + 1] = remap_ty(out[base + 1]);
+                out[base + 4] = remap_ty(out[base + 4]);
+            } else if (in_func && wc >= 3u && op != 8u && op != 62u && op != 4458u && op != 5360u && !(op >= 248u && op <= 255u)) {
+                out[base + 1] = remap_ty(out[base + 1]);
+            } else if (!in_func && (op == 59u || op == 44u || op == 46u || op == 1u) && wc >= 3u) {
+                out[base + 1] = remap_ty(out[base + 1]);
+            }
+        }
+        p += wc;
+    }
+    if (!caps_flushed)  flush_caps();
+    if (!decs_flushed)  flush_decs();
+    if (!decls_flushed) flush_decls();
+    out[3] = next_id;
+    spv.swap(out);
+    return true;
+}
+
 static bool compile_glsl_to_spv(const std::string& glsl, const char* tag,
                                 std::vector<uint32_t>& out_spv, std::string& err,
                                 bool quiet_on_fail = false) {
@@ -1439,24 +1930,31 @@ static bool decompile_spirv(const std::vector<uint32_t>& spv,
                             uint32_t* out_used_sets = nullptr,
                             std::vector<uint64_t>* out_bindings = nullptr,
                             const char* name_prefix = nullptr) {
-    // Pure-compute inline VK_KHR_ray_query lowering for graphics shaders (VS/FS/etc.)
+    // Wave A4 + RayQuery binary pre-lowering before SPIRV-Cross (handles VK 1.4 / SM 6.6-6.8 ops cleanly!)
     std::vector<uint32_t> rq_lowered_spv;
     const std::vector<uint32_t>* use_spv = &spv;
-    if (sm_spirv_uses_ray_query(spv.data(), spv.size())) {
+    {
+        std::vector<uint32_t> tmp = spv;
+        if (sm_lower_wave_a4_spirv(tmp, SM_A4_LOWER_ALL_NON_COOP)) {
+            rq_lowered_spv = std::move(tmp);
+            use_spv = &rq_lowered_spv;
+        }
+    }
+    if (sm_spirv_uses_ray_query(use_spv->data(), use_spv->size())) {
         uint32_t stage_hint = 2u; // default Fragment
-        for (size_t i = 5; i < spv.size(); ) {
-            uint32_t w = spv[i], op = w & 0xFFFFu, wc = w >> 16u;
-            if (wc == 0 || i + wc > spv.size()) break;
+        for (size_t i = 5; i < use_spv->size(); ) {
+            uint32_t w = (*use_spv)[i], op = w & 0xFFFFu, wc = w >> 16u;
+            if (wc == 0 || i + wc > use_spv->size()) break;
             if (op == 15u && wc >= 2u) { // OpEntryPoint
-                if (spv[i + 1] == 0u) stage_hint = 1u;      // Vertex
-                else if (spv[i + 1] == 4u) stage_hint = 2u; // Fragment
-                else if (spv[i + 1] == 5u) stage_hint = 0u; // GLCompute
+                if ((*use_spv)[i + 1] == 0u) stage_hint = 1u;      // Vertex
+                else if ((*use_spv)[i + 1] == 4u) stage_hint = 2u; // Fragment
+                else if ((*use_spv)[i + 1] == 5u) stage_hint = 0u; // GLCompute
                 break;
             }
             if (op == 54u) break;
             i += wc;
         }
-        rq_lowered_spv = spv;
+        if (use_spv != &rq_lowered_spv) rq_lowered_spv = *use_spv;
         if (sm_lower_ray_query_spirv(rq_lowered_spv, stage_hint)) {
             use_spv = &rq_lowered_spv;
         }
@@ -4758,6 +5256,16 @@ bool sm_lower_task_spirv(const std::vector<uint32_t>& in_spv,
     SmCancelDisableGuard _cancel_guard;
     SmTaskLowerMeta meta{};
     sm_parse_spv_local_size(in_spv, spec_info, meta.local_x, meta.local_y, meta.local_z);
+    uint32_t deriv_mode = 0u; // 1=quads, 2=linear
+    for (size_t p = 5; p < in_spv.size(); ) {
+        uint32_t wc = in_spv[p] >> 16, op = in_spv[p] & 0xFFFFu;
+        if (wc == 0 || p + wc > in_spv.size()) break;
+        if (op == 16u && wc >= 3u) {
+            if (in_spv[p + 2] == 5289u) deriv_mode = 1u;
+            else if (in_spv[p + 2] == 5290u) deriv_mode = 2u;
+        }
+        p += wc;
+    }
 
     std::string glsl;
     std::vector<ReflectedIO> inputs, outputs;
@@ -4770,8 +5278,8 @@ bool sm_lower_task_spirv(const std::vector<uint32_t>& in_spv,
         std::ostringstream oss, exts;
         std::string line;
         std::regex re_ver(R"(^\s*#version\b.*)");
-        std::regex re_lsize(R"(^\s*layout\s*\([^)]*local_size_[xyz]\s*=[^)]*\)\s*in\s*;)");
-        std::regex re_ext_drop(R"(^\s*#extension\s+(?:GL_EXT_mesh_shader|GL_NV_mesh_shader|GL_EXT_fragment_shading_rate)\b.*)");
+        std::regex re_lsize(R"(^\s*layout\s*\([^)]*(?:local_size_[xyz]\s*=|derivative_group_)[^)]*\)\s*in\s*;)");
+        std::regex re_ext_drop(R"(^\s*#extension\s+(?:GL_EXT_mesh_shader|GL_NV_mesh_shader|GL_EXT_fragment_shading_rate|GL_KHR_compute_shader_derivatives|GL_NV_compute_shader_derivatives)\b.*)");
         std::regex re_ext_any(R"(^\s*#extension\b.*)");
         while (std::getline(iss, line)) {
             if (std::regex_match(line, re_ver)) continue;
@@ -4780,6 +5288,7 @@ bool sm_lower_task_spirv(const std::vector<uint32_t>& in_spv,
             if (std::regex_match(line, re_ext_any)) { exts << line << "\n"; continue; }
             oss << line << "\n";
         }
+        if (deriv_mode != 0u) exts << "#extension GL_NV_compute_shader_derivatives : require\n";
         user_exts = exts.str();
         body = oss.str();
     }
@@ -4830,7 +5339,8 @@ bool sm_lower_task_spirv(const std::vector<uint32_t>& in_spv,
        << "#extension GL_EXT_buffer_reference : require\n"
        << "#extension GL_EXT_shader_atomic_int64 : require\n";
     if (!user_exts.empty()) ss << user_exts;
-    ss << "layout(local_size_x = " << meta.local_x << ", local_size_y = " << meta.local_y << ", local_size_z = " << meta.local_z << ") in;\n\n"
+    ss << "layout(local_size_x = " << meta.local_x << ", local_size_y = " << meta.local_y << ", local_size_z = " << meta.local_z
+       << (deriv_mode == 1u ? ", derivative_group_quadsNV" : (deriv_mode == 2u ? ", derivative_group_linearNV" : "")) << ") in;\n\n"
        << "layout(buffer_reference, std430, buffer_reference_align = 8) buffer SmQ64Buf { uint64_t v[]; };\n"
        << "layout(std430, set = " << sm_set_idx << ", binding = 0) buffer SmMeshTaskBuf { uint sm_mt_words[]; };\n"
        << "layout(std430, set = " << sm_set_idx << ", binding = 1) writeonly buffer SmGsVertBuf { vec4 sm_gs_verts[]; };\n"
@@ -4867,6 +5377,7 @@ bool sm_lower_mesh_spirv(const std::vector<uint32_t>& in_spv,
     SmCancelDisableGuard _cancel_guard;
     SmMeshLowerMeta meta{};
     sm_parse_spv_local_size(in_spv, spec_info, meta.local_x, meta.local_y, meta.local_z);
+    uint32_t deriv_mode = 0u;
     if (in_spv.size() >= 5 && in_spv[0] == 0x07230203u) {
         for (size_t p = 5; p < in_spv.size(); ) {
             uint32_t wc = in_spv[p] >> 16, op = in_spv[p] & 0xFFFFu;
@@ -4883,6 +5394,10 @@ bool sm_lower_mesh_spirv(const std::vector<uint32_t>& in_spv,
                     meta.out_topo = 3u;
                 } else if (mode == 5272u || mode == 5298u || mode == 29u) { // OutputTrianglesEXT
                     meta.out_topo = 0u;
+                } else if (mode == 5289u) {
+                    deriv_mode = 1u;
+                } else if (mode == 5290u) {
+                    deriv_mode = 2u;
                 }
             }
             p += wc;
@@ -4900,10 +5415,10 @@ bool sm_lower_mesh_spirv(const std::vector<uint32_t>& in_spv,
         std::ostringstream oss, exts;
         std::string line;
         std::regex re_ver(R"(^\s*#version\b.*)");
-        std::regex re_lsize(R"(^\s*layout\s*\([^)]*local_size_[xyz]\s*=[^)]*\)\s*in\s*;)");
+        std::regex re_lsize(R"(^\s*layout\s*\([^)]*(?:local_size_[xyz]\s*=|derivative_group_)[^)]*\)\s*in\s*;)");
         std::regex re_mout(R"(^\s*layout\s*\([^)]*(?:max_vertices|max_primitives|triangles|lines|points)[^)]*\)\s*out\s*;)");
         std::regex re_out_var(R"(^\s*(?:(?:perprimitiveEXT|perprimitiveNV)\s+)?layout\s*\([^)]*location\s*=\s*\d+[^)]*\)\s*(?:(?:flat|noperspective|smooth|centroid|sample|invariant|precise|perprimitiveEXT|perprimitiveNV)\s+)*out\s+(.+);)");
-        std::regex re_ext_drop(R"(^\s*#extension\s+(?:GL_EXT_mesh_shader|GL_NV_mesh_shader|GL_EXT_fragment_shading_rate)\b.*)");
+        std::regex re_ext_drop(R"(^\s*#extension\s+(?:GL_EXT_mesh_shader|GL_NV_mesh_shader|GL_EXT_fragment_shading_rate|GL_KHR_compute_shader_derivatives|GL_NV_compute_shader_derivatives)\b.*)");
         std::regex re_ext_any(R"(^\s*#extension\b.*)");
         std::regex re_builtin_io(R"(^\s*(?:layout\s*\([^)]*\)\s*)?(?:(?:flat|noperspective|smooth|centroid|sample|invariant|precise|perprimitiveEXT|perprimitiveNV)\s+)*(?:in|out)\s+[^;{]*\bgl_[A-Za-z0-9_]+\b[^;{]*;)");
         while (std::getline(iss, line)) {
@@ -4926,6 +5441,7 @@ bool sm_lower_mesh_spirv(const std::vector<uint32_t>& in_spv,
             }
             oss << line << "\n";
         }
+        if (deriv_mode != 0u) exts << "#extension GL_NV_compute_shader_derivatives : require\n";
         user_exts = exts.str();
         body = oss.str();
     }
@@ -5001,7 +5517,8 @@ bool sm_lower_mesh_spirv(const std::vector<uint32_t>& in_spv,
        << "#extension GL_EXT_shader_atomic_int64 : require\n";
     if (!user_exts.empty()) ss << user_exts;
     emit_io_type_exts(ss, user_exts, inputs, outputs);
-    ss << "layout(local_size_x = " << meta.local_x << ", local_size_y = " << meta.local_y << ", local_size_z = " << meta.local_z << ") in;\n\n"
+    ss << "layout(local_size_x = " << meta.local_x << ", local_size_y = " << meta.local_y << ", local_size_z = " << meta.local_z
+       << (deriv_mode == 1u ? ", derivative_group_quadsNV" : (deriv_mode == 2u ? ", derivative_group_linearNV" : "")) << ") in;\n\n"
        << "layout(buffer_reference, std430, buffer_reference_align = 8) buffer SmQ64Buf { uint64_t v[]; };\n"
        << "layout(std430, set = " << sm_set_idx << ", binding = 0) readonly buffer SmMeshTaskBuf { uint sm_mt_words[]; };\n"
        << "layout(std430, set = " << sm_set_idx << ", binding = 1) writeonly buffer SmGsVertBuf { vec4 sm_gs_verts[]; };\n"

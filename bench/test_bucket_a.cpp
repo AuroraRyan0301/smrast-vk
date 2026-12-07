@@ -31,6 +31,12 @@
 //   A3_03_rt_position_fetch       VK_KHR_ray_tracing_position_fetch (RayQuery + RT Pipeline RCHIT exact triangle vertex positions)
 //   A3_04_opacity_micromap        VK_EXT_opacity_micromap (subdiv 1 & 2 Bird-Curve 0xA659, 4-state + Force2State, special indices -1..-4, host+dev build)
 //   A3_05_rt_invocation_reorder   VK_NV_ray_tracing_invocation_reorder (hitObjectNV TraceRay/IsHit/IsMiss/IsEmpty/Getters/reorderThreadNV/ExecuteShader)
+// Wave A4 tests:
+//   A4_01_compute_derivatives     VK_KHR_compute_shader_derivatives (genuine SPV_KHR Quads + Linear dFdx/dFdy/fwidth in Compute)
+//   A4_02_quad_ctrl_reconv        VK_KHR_shader_quad_control + VK_KHR_shader_maximal_reconvergence (convergent + divergent QuadAll/QuadAny)
+//   A4_03_rotate_expect_fc2       VK_KHR_shader_subgroup_rotate (unclustered+clustered+neg delta+vec4) + expect_assume + float_controls2
+//   A4_04_cooperative_matrix      VK_KHR_cooperative_matrix (16x16x16 FP16*FP16+FP32->FP32 Row+ColMajor on Blackwell/Hopper Tensor Cores)
+//   A4_05_af_partitioned_sm       VK_EXT_shader_atomic_float (f32/f64 atomicAdd) + VK_NV_shader_subgroup_partitioned + VK_NV_shader_sm_builtins
 
 #include <vulkan/vulkan.h>
 #ifndef VK_KHR_dynamic_rendering_local_read
@@ -52,6 +58,58 @@ typedef struct VkRenderingInputAttachmentIndexInfoKHR {
 } VkRenderingInputAttachmentIndexInfoKHR;
 typedef void (VKAPI_PTR *PFN_vkCmdSetRenderingAttachmentLocationsKHR)(VkCommandBuffer, const VkRenderingAttachmentLocationInfoKHR*);
 typedef void (VKAPI_PTR *PFN_vkCmdSetRenderingInputAttachmentIndicesKHR)(VkCommandBuffer, const VkRenderingInputAttachmentIndexInfoKHR*);
+#endif
+#ifndef VK_KHR_compute_shader_derivatives
+#define VK_KHR_compute_shader_derivatives 1
+#define VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME "VK_KHR_compute_shader_derivatives"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR   ((VkStructureType)1000201000)
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_PROPERTIES_KHR ((VkStructureType)1000511000)
+typedef VkPhysicalDeviceComputeShaderDerivativesFeaturesNV VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR;
+typedef struct VkPhysicalDeviceComputeShaderDerivativesPropertiesKHR {
+    VkStructureType sType; void* pNext; VkBool32 meshAndTaskShaderDerivatives;
+} VkPhysicalDeviceComputeShaderDerivativesPropertiesKHR;
+#endif
+#ifndef VK_KHR_shader_quad_control
+#define VK_KHR_shader_quad_control 1
+#define VK_KHR_SHADER_QUAD_CONTROL_EXTENSION_NAME "VK_KHR_shader_quad_control"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_QUAD_CONTROL_FEATURES_KHR ((VkStructureType)1000235000)
+typedef struct VkPhysicalDeviceShaderQuadControlFeaturesKHR {
+    VkStructureType sType; void* pNext; VkBool32 shaderQuadControl;
+} VkPhysicalDeviceShaderQuadControlFeaturesKHR;
+#endif
+#ifndef VK_KHR_shader_maximal_reconvergence
+#define VK_KHR_shader_maximal_reconvergence 1
+#define VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME "VK_KHR_shader_maximal_reconvergence"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR ((VkStructureType)1000434000)
+typedef struct VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR {
+    VkStructureType sType; void* pNext; VkBool32 shaderMaximalReconvergence;
+} VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR;
+#endif
+#ifndef VK_KHR_shader_float_controls2
+#define VK_KHR_shader_float_controls2 1
+#define VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME "VK_KHR_shader_float_controls2"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR ((VkStructureType)1000528000)
+typedef struct VkPhysicalDeviceShaderFloatControls2FeaturesKHR {
+    VkStructureType sType; void* pNext; VkBool32 shaderFloatControls2;
+} VkPhysicalDeviceShaderFloatControls2FeaturesKHR;
+#endif
+#ifndef VK_KHR_shader_subgroup_rotate
+#define VK_KHR_shader_subgroup_rotate 1
+#define VK_KHR_SHADER_SUBGROUP_ROTATE_EXTENSION_NAME "VK_KHR_shader_subgroup_rotate"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR ((VkStructureType)1000416000)
+#define VK_SUBGROUP_FEATURE_ROTATE_BIT_KHR           ((VkSubgroupFeatureFlagBits)0x00000200)
+#define VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR ((VkSubgroupFeatureFlagBits)0x00000400)
+typedef struct VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR {
+    VkStructureType sType; void* pNext; VkBool32 shaderSubgroupRotate; VkBool32 shaderSubgroupRotateClustered;
+} VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR;
+#endif
+#ifndef VK_KHR_shader_expect_assume
+#define VK_KHR_shader_expect_assume 1
+#define VK_KHR_SHADER_EXPECT_ASSUME_EXTENSION_NAME "VK_KHR_shader_expect_assume"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR ((VkStructureType)1000544000)
+typedef struct VkPhysicalDeviceShaderExpectAssumeFeaturesKHR {
+    VkStructureType sType; void* pNext; VkBool32 shaderExpectAssume;
+} VkPhysicalDeviceShaderExpectAssumeFeaturesKHR;
 #endif
 #include <cstdio>
 #include <cstdlib>
@@ -312,6 +370,7 @@ struct VkCtx {
     PFN_vkCmdBuildMicromapsEXT pfnCmdBuildMM = nullptr;
     PFN_vkBuildMicromapsEXT pfnBuildMM = nullptr;
     PFN_vkCmdWriteMicromapsPropertiesEXT pfnCmdWriteMMProps = nullptr;
+    PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR pfnGetCoopMatPropsKHR = nullptr;
     uint32_t rt_handle_sz = 32u;
     uint32_t rt_handle_align = 32u;
     uint32_t rt_base_align = 64u;
@@ -3801,6 +3860,423 @@ void main() { pay = vec4(0.25, 0.5, 0.75, 0.0); }
     destroy_as(c, tlas); destroy_as(c, blas);
 }
 
+// ============================================================================
+// Wave A4 SPIR-V Patching Helpers (emit genuine SPV_KHR_* binaries for GT & H20!)
+// ============================================================================
+static std::vector<uint32_t> spv_replace_ext(const std::vector<uint32_t>& in, const char* from_ext, const char* to_ext) {
+    auto push_str = [](std::vector<uint32_t>& o, const char* s) {
+        size_t len = strlen(s) + 1u;
+        uint32_t nw = (uint32_t)((len + 3u) / 4u);
+        o.push_back(((nw + 1u) << 16) | 10u);
+        for (uint32_t w = 0; w < nw; ++w) {
+            uint32_t word = 0u;
+            for (uint32_t b = 0; b < 4u; ++b) {
+                size_t idx = (size_t)w * 4u + b;
+                if (idx < len) word |= ((uint32_t)(uint8_t)s[idx]) << (b * 8u);
+            }
+            o.push_back(word);
+        }
+    };
+    std::vector<uint32_t> out(in.begin(), in.begin() + 5);
+    for (size_t p = 5; p < in.size(); ) {
+        uint32_t wc = in[p] >> 16, op = in[p] & 0xFFFFu;
+        if (op == 10u && wc >= 2u) {
+            std::string s;
+            for (uint32_t w = 1; w < wc; ++w) {
+                uint32_t v = in[p + w];
+                for (int b = 0; b < 4; ++b) {
+                    char ch = (char)((v >> (b * 8)) & 0xFFu);
+                    if (!ch) goto done_str;
+                    s.push_back(ch);
+                }
+            }
+        done_str:
+            if (s == from_ext) { push_str(out, to_ext); p += wc; continue; }
+        }
+        out.insert(out.end(), in.begin() + p, in.begin() + p + wc);
+        p += wc;
+    }
+    return out;
+}
+
+static std::vector<uint32_t> spv_add_ext_cap_emode(const std::vector<uint32_t>& in,
+                                                   uint32_t add_cap, const char* add_ext,
+                                                   uint32_t add_emode, bool decorate_fmul_strict = false) {
+    auto push_str = [](std::vector<uint32_t>& o, const char* s) {
+        size_t len = strlen(s) + 1u;
+        uint32_t nw = (uint32_t)((len + 3u) / 4u);
+        o.push_back(((nw + 1u) << 16) | 10u);
+        for (uint32_t w = 0; w < nw; ++w) {
+            uint32_t word = 0u;
+            for (uint32_t b = 0; b < 4u; ++b) {
+                size_t idx = (size_t)w * 4u + b;
+                if (idx < len) word |= ((uint32_t)(uint8_t)s[idx]) << (b * 8u);
+            }
+            o.push_back(word);
+        }
+    };
+    uint32_t entry_id = 0u, f32_ty = 0u;
+    std::vector<uint32_t> fmul_ids;
+    for (size_t p = 5; p < in.size(); ) {
+        uint32_t wc = in[p] >> 16, op = in[p] & 0xFFFFu;
+        if (op == 15u && wc >= 3u && entry_id == 0u) entry_id = in[p + 2];
+        if (op == 22u && wc == 3u && in[p + 2] == 32u && f32_ty == 0u) f32_ty = in[p + 1];
+        if (decorate_fmul_strict && (op == 133u || op == 131u) && wc >= 5u && f32_ty && in[p + 1] == f32_ty) {
+            fmul_ids.push_back(in[p + 2]); // OpFMul / OpFSub
+        }
+        p += wc;
+    }
+    std::vector<uint32_t> out(in.begin(), in.begin() + 5);
+    bool ins_cap = (add_cap == 0u), ins_ext = (add_ext == nullptr), ins_em = (add_emode == 0u);
+    bool ins_dec = !decorate_fmul_strict || fmul_ids.empty();
+    for (size_t p = 5; p < in.size(); ) {
+        uint32_t wc = in[p] >> 16, op = in[p] & 0xFFFFu;
+        if (!ins_cap && op != 17u) {
+            out.push_back((2u << 16) | 17u); out.push_back(add_cap); ins_cap = true;
+        }
+        if (!ins_ext && op != 17u && op != 10u) {
+            push_str(out, add_ext); ins_ext = true;
+        }
+        if (!ins_em && entry_id && op != 17u && op != 10u && op != 11u && op != 14u && op != 15u && op != 16u && op != 331u) {
+            if (add_emode == 6028u && f32_ty) { // FPFastMathDefault %entry %f32 0 (strict)
+                out.push_back((5u << 16) | 16u); out.push_back(entry_id); out.push_back(6028u); out.push_back(f32_ty); out.push_back(0u);
+            } else if (add_emode != 6028u) {
+                out.push_back((3u << 16) | 16u); out.push_back(entry_id); out.push_back(add_emode);
+            }
+            ins_em = true;
+        }
+        if (!ins_dec && op >= 19u && op <= 59u) {
+            for (uint32_t fid : fmul_ids) {
+                out.push_back((4u << 16) | 71u); out.push_back(fid); out.push_back(40u); out.push_back(0u); // FPFastMathMode None
+            }
+            ins_dec = true;
+        }
+        out.insert(out.end(), in.begin() + p, in.begin() + p + wc);
+        p += wc;
+    }
+    return out;
+}
+
+static VkShaderModule make_mod_spv(VkDevice dev, const std::vector<uint32_t>& spv) {
+    VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, spv.size() * 4, spv.data()};
+    VkShaderModule m = VK_NULL_HANDLE;
+    VK_CHK(vkCreateShaderModule(dev, &ci, nullptr, &m));
+    return m;
+}
+
+static void run_simple_cs(VkCtx& c, const std::vector<uint32_t>& spv,
+                          const std::vector<BufObj*>& bufs, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1) {
+    VkShaderModule sm = make_mod_spv(c.dev, spv);
+    std::vector<VkDescriptorSetLayoutBinding> b(bufs.size());
+    for (size_t i = 0; i < bufs.size(); ++i)
+        b[i] = {(uint32_t)i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, (uint32_t)b.size(), b.data()};
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE; VK_CHK(vkCreateDescriptorSetLayout(c.dev, &dslci, nullptr, &dsl));
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl, 0, nullptr};
+    VkPipelineLayout pl = VK_NULL_HANDLE; VK_CHK(vkCreatePipelineLayout(c.dev, &plci, nullptr, &pl));
+    VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", nullptr}, pl, VK_NULL_HANDLE, -1};
+    VkPipeline pipe = VK_NULL_HANDLE; VK_CHK(vkCreateComputePipelines(c.dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipe));
+    VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (uint32_t)bufs.size()};
+    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 1, &dps};
+    VkDescriptorPool dp = VK_NULL_HANDLE; VK_CHK(vkCreateDescriptorPool(c.dev, &dpci, nullptr, &dp));
+    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dp, 1, &dsl};
+    VkDescriptorSet ds = VK_NULL_HANDLE; VK_CHK(vkAllocateDescriptorSets(c.dev, &dsai, &ds));
+    std::vector<VkDescriptorBufferInfo> dbis(bufs.size());
+    std::vector<VkWriteDescriptorSet> ws(bufs.size());
+    for (size_t i = 0; i < bufs.size(); ++i) {
+        dbis[i] = {bufs[i]->buf, 0, bufs[i]->sz};
+        ws[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, (uint32_t)i, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbis[i]};
+    }
+    vkUpdateDescriptorSets(c.dev, (uint32_t)ws.size(), ws.data(), 0, nullptr);
+    VkCommandBuffer cmd = begin_one_time(c);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, nullptr);
+    vkCmdDispatch(cmd, gx, gy, gz);
+    end_and_wait(c, cmd);
+    vkDestroyPipeline(c.dev, pipe, nullptr); vkDestroyPipelineLayout(c.dev, pl, nullptr);
+    vkDestroyDescriptorPool(c.dev, dp, nullptr); vkDestroyDescriptorSetLayout(c.dev, dsl, nullptr);
+    vkDestroyShaderModule(c.dev, sm, nullptr);
+}
+
+// ============================================================================
+// A4_01: VK_KHR_compute_shader_derivatives (Quads + Linear genuine SPV_KHR)
+// ============================================================================
+static void test_a4_01_compute_derivatives(VkCtx& c) {
+    const char* cs_quads = R"(#version 460
+#extension GL_NV_compute_shader_derivatives : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(derivative_group_quadsNV) in;
+layout(set = 0, binding = 0, std430) buffer Out { vec4 o[]; };
+void main() {
+    float x = float(gl_LocalInvocationID.x);
+    float y = float(gl_LocalInvocationID.y);
+    float f = x * x * 0.5 + x * 3.0 + y * 7.0 + x * y * 0.25;
+    o[gl_LocalInvocationIndex] = vec4(dFdx(f), dFdy(f), fwidth(f), dFdxFine(f) - dFdyFine(f));
+}
+)";
+    const char* cs_lin = R"(#version 460
+#extension GL_NV_compute_shader_derivatives : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(derivative_group_linearNV) in;
+layout(set = 0, binding = 0, std430) buffer Out { vec4 o[]; };
+void main() {
+    float li = float(gl_LocalInvocationIndex);
+    float f = li * 2.5 + float(gl_LocalInvocationID.y) * 1.25;
+    o[gl_LocalInvocationIndex] = vec4(dFdx(f), dFdy(f), fwidth(f), dFdxCoarse(f));
+}
+)";
+    // Convert compiled NV SPIR-V extension string -> genuine SPV_KHR_compute_shader_derivatives!
+    auto spv_q = spv_replace_ext(compile_glsl(cs_quads, "comp"), "SPV_NV_compute_shader_derivatives", "SPV_KHR_compute_shader_derivatives");
+    auto spv_l = spv_replace_ext(compile_glsl(cs_lin, "comp"),   "SPV_NV_compute_shader_derivatives", "SPV_KHR_compute_shader_derivatives");
+    BufObj oq = make_buf(c, 64 * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    BufObj ol = make_buf(c, 64 * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    run_simple_cs(c, spv_q, {&oq}, 1);
+    run_simple_cs(c, spv_l, {&ol}, 1);
+    const float* pq = (const float*)oq.ptr;
+    const float* pl = (const float*)ol.ptr;
+    // At (0,0)-(1,0): f(0,0)=0, f(1,0)=3.5 -> dFdx=3.5; f(0,1)=7 -> dFdy=7.0
+    // Linear group: quad0=(0,1,2,3) -> dFdx = f(1)-f(0) = 2.5, dFdy = f(2)-f(0) = 5.0
+    printf("  cs_deriv: quads[0]=(%.2f,%.2f,%.2f) linear[0]=(%.2f,%.2f,%.2f)\n",
+           pq[0], pq[1], pq[2], pl[0], pl[1], pl[2]);
+    bool ok = (fabsf(pq[0] - 3.5f) < 1e-4f && fabsf(pq[1] - 7.0f) < 1e-4f &&
+               fabsf(pl[0] - 2.5f) < 1e-4f && fabsf(pl[1] - 5.0f) < 1e-4f);
+    ok = gt_compare_f32("A4_01_cs_deriv_quads",  pq, 64 * 4, 1e-5f) && ok;
+    ok = gt_compare_f32("A4_01_cs_deriv_linear", pl, 64 * 4, 1e-5f) && ok;
+    record_test("A4_01_compute_derivatives", ok);
+    destroy_buf(c, oq); destroy_buf(c, ol);
+}
+
+// ============================================================================
+// A4_02: VK_KHR_shader_quad_control + VK_KHR_shader_maximal_reconvergence
+// ============================================================================
+static void test_a4_02_quad_control(VkCtx& c) {
+    const char* cs_src = R"(#version 460
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_quad : require
+#extension GL_EXT_shader_quad_control : require
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0, std430) buffer Out { uint o[]; };
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    uint q = i >> 2u;
+    uint l = i & 3u;
+    // Quad 0: all true; Quad 1: 0,1,2 true, 3 false; Quad 2: all false; Quad 3: only 2 true; Quad 4..7: pattern
+    bool p = (q == 0u) ? true :
+             (q == 1u) ? (l < 3u) :
+             (q == 2u) ? false :
+             (q == 3u) ? (l == 2u) :
+             ((q & 1u) != 0u ? (l != 0u) : true);
+    uint full_all = subgroupQuadAll(p) ? 1u : 0u;
+    uint full_any = subgroupQuadAny(p) ? 2u : 0u;
+    // Divergent partially-active quad test: disable lane 3 of every quad!
+    // In Quad 1 (l<3 is true for active lanes 0,1,2), QuadAll MUST become true!
+    uint div_bits = 0u;
+    if (l != 3u) {
+        if (subgroupQuadAll(p)) div_bits |= 4u;
+        if (subgroupQuadAny(p)) div_bits |= 8u;
+    }
+    o[i] = full_all | full_any | div_bits;
+}
+)";
+    // Inject genuine SPV_KHR_maximal_reconvergence + OpExecutionMode MaximallyReconvergesKHR (6023)!
+    auto spv = spv_add_ext_cap_emode(compile_glsl(cs_src, "comp"), 0u, "SPV_KHR_maximal_reconvergence", 6023u, false);
+    BufObj out = make_buf(c, 32 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    run_simple_cs(c, spv, {&out}, 1);
+    const uint32_t* pu = (const uint32_t*)out.ptr;
+    // Quad 0 lane 0: full(1|2)=3, div(4|8)=12 -> 15
+    // Quad 1 lane 0: full(0|2)=2, div(4|8)=12 -> 14 (lane 3 excluded -> active lanes 0,1,2 are ALL true!)
+    // Quad 1 lane 3: full(0|2)=2, div=0 -> 2
+    // Quad 2 lane 0: 0
+    // Quad 3 lane 0: full(0|2)=2, div(0|8)=8 -> 10
+    printf("  quad_ctrl: q0l0=0x%x q1l0=0x%x q1l3=0x%x q2l0=0x%x q3l0=0x%x\n",
+           pu[0], pu[4], pu[7], pu[8], pu[12]);
+    bool ok = (pu[0] == 0xFu && pu[4] == 0xEu && pu[7] == 0x2u && pu[8] == 0x0u && pu[12] == 0xAu);
+    ok = gt_compare_u32("A4_02_quad_ctrl", pu, 32) && ok;
+    record_test("A4_02_quad_ctrl_reconv", ok);
+    destroy_buf(c, out);
+}
+
+// ============================================================================
+// A4_03: VK_KHR_shader_subgroup_rotate + expect_assume + float_controls2
+// ============================================================================
+static void test_a4_03_rotate_expect_fc2(VkCtx& c) {
+    const char* cs_src = R"(#version 460
+#extension GL_KHR_shader_subgroup_rotate : require
+#extension GL_EXT_expect_assume : require
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0, std430) buffer OutU { uint ou[]; };
+layout(set = 0, binding = 1, std430) buffer OutF { vec4 of[]; };
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    assumeEXT(i < 32u);
+    uint ei = expectEXT(i, 0u);
+    uint r_pos = subgroupRotate(ei * 10u + 1u, 3);
+    uint r_neg = subgroupRotate(ei * 10u + 1u, -2);
+    uint c4    = subgroupClusteredRotate(ei, 1, 4);
+    uint c8    = subgroupClusteredRotate(ei, -1, 8);
+    ou[i] = r_pos + r_neg * 1000u + c4 * 1000000u + c8 * 100000000u;
+
+    vec4 v = vec4(float(ei) + 0.25, float(ei) * 0.5, float(ei) * 1.5, 1.0);
+    vec4 vr = subgroupClusteredRotate(v, 2, 4);
+    // Strict no-contraction float test: (a*b) - (c*d) where a=c=1.000001, b=d=1.000001 -> exact 0.0
+    float a = 1.0 + float(ei + 1u) * 1e-6;
+    float prod1 = a * a;
+    float prod2 = a * a;
+    float diff = prod1 - prod2;
+    of[i] = vec4(vr.xyz, diff);
+}
+)";
+    // Inject genuine SPV_KHR_float_controls2 (Cap 6029 + FPFastMathDefault 6028 + FPFastMathMode None on fmul/fsub)!
+    auto spv = spv_add_ext_cap_emode(compile_glsl(cs_src, "comp"), 6029u, "SPV_KHR_float_controls2", 6028u, true);
+    BufObj ou = make_buf(c, 32 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    BufObj of = make_buf(c, 32 * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    run_simple_cs(c, spv, {&ou, &of}, 1);
+    const uint32_t* pu = (const uint32_t*)ou.ptr;
+    const float* pf = (const float*)of.ptr;
+    // Lane 0: r_pos = lane 3 -> 31, r_neg = lane 30 -> 301, c4 = lane 1 -> 1, c8 = lane 7 -> 7
+    uint32_t exp0 = 31u + 301u * 1000u + 1u * 1000000u + 7u * 100000000u;
+    printf("  rot_exp_fc2: lane0=0x%x (exp=0x%x) vr0=(%.2f,%.2f,%.2f) strict_diff=%.1g\n",
+           pu[0], exp0, pf[0], pf[1], pf[2], pf[3]);
+    bool ok = (pu[0] == exp0 && fabsf(pf[0] - 2.25f) < 1e-5f && pf[3] == 0.0f);
+    ok = gt_compare_u32("A4_03_rot_u32", pu, 32) && ok;
+    ok = gt_compare_f32("A4_03_rot_vec4_fc2", pf, 32 * 4, 1e-6f) && ok;
+    record_test("A4_03_rotate_expect_fc2", ok);
+    destroy_buf(c, ou); destroy_buf(c, of);
+}
+
+// ============================================================================
+// A4_04: VK_KHR_cooperative_matrix (16x16x16 FP16*FP16+FP32->FP32 Tensor Cores!)
+// ============================================================================
+static uint16_t f32_to_f16(float f) {
+    uint32_t x; memcpy(&x, &f, 4);
+    uint32_t s = (x >> 16) & 0x8000u;
+    int e = (int)((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t m = x & 0x7FFFFFu;
+    if (e <= 0) return (uint16_t)s;
+    if (e >= 31) return (uint16_t)(s | 0x7C00u);
+    return (uint16_t)(s | ((uint32_t)e << 10) | (m >> 13));
+}
+
+static void test_a4_04_cooperative_matrix(VkCtx& c) {
+    uint32_t prop_cnt = 0;
+    VK_CHK(c.pfnGetCoopMatPropsKHR(c.pd, &prop_cnt, nullptr));
+    std::vector<VkCooperativeMatrixPropertiesKHR> props(prop_cnt);
+    for (auto& p : props) p.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+    if (prop_cnt > 0) VK_CHK(c.pfnGetCoopMatPropsKHR(c.pd, &prop_cnt, props.data()));
+    bool has_16x16x16_f16_f32 = false;
+    for (const auto& p : props) {
+        if (p.MSize == 16 && p.NSize == 16 && p.KSize == 16 &&
+            p.AType == VK_COMPONENT_TYPE_FLOAT16_KHR && p.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+            p.CType == VK_COMPONENT_TYPE_FLOAT32_KHR && p.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+            p.scope == VK_SCOPE_SUBGROUP_KHR) {
+            has_16x16x16_f16_f32 = true; break;
+        }
+    }
+
+    const char* cs_coop = R"(#version 460
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0, std430) readonly buffer BufA { float16_t A[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufB { float16_t B_col[]; };
+layout(set = 0, binding = 2, std430) buffer BufC { float C[]; };
+layout(set = 0, binding = 3, std430) buffer BufMeta { uint meta[]; };
+void main() {
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;
+    coopmat<float,     gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mC;
+    coopMatLoad(mA, A,     0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(mB, B_col, 0, 16, gl_CooperativeMatrixLayoutColumnMajor);
+    coopMatLoad(mC, C,     0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    mC = coopMatMulAdd(mA, mB, mC);
+    coopMatStore(mC, C, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    if (gl_LocalInvocationID.x == 0u) meta[0] = uint(mC.length());
+}
+)";
+    // Exact integer/half-integer values in FP16 -> ZERO rounding error across Blackwell & Hopper Tensor Cores!
+    std::vector<uint16_t> hA(256), hB_col(256);
+    std::vector<float> fA(256), fB(256), fC_init(256), fC_ref(256, 0.0f);
+    for (int r = 0; r < 16; ++r) {
+        for (int k = 0; k < 16; ++k) {
+            float va = (float)(((r * 3 + k * 5) % 9) - 4) * 0.5f;
+            float vb = (float)(((k * 7 + r * 2) % 7) - 3) * 0.5f;
+            fA[r * 16 + k] = va;
+            fB[r * 16 + k] = vb; // logical B[row=r][col=k]
+            hA[r * 16 + k] = f32_to_f16(va);
+            hB_col[k * 16 + r] = f32_to_f16(vb); // ColumnMajor storage: col k, row r!
+            fC_init[r * 16 + k] = (float)(r - k) * 0.25f;
+        }
+    }
+    for (int r = 0; r < 16; ++r) {
+        for (int col = 0; col < 16; ++col) {
+            float acc = fC_init[r * 16 + col];
+            for (int k = 0; k < 16; ++k) acc += fA[r * 16 + k] * fB[k * 16 + col];
+            fC_ref[r * 16 + col] = acc;
+        }
+    }
+    BufObj bA = make_buf(c, 256 * 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hA.data());
+    BufObj bB = make_buf(c, 256 * 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hB_col.data());
+    BufObj bC = make_buf(c, 256 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, fC_init.data());
+    BufObj bM = make_buf(c, 16,      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    run_simple_cs(c, compile_glsl(cs_coop, "comp"), {&bA, &bB, &bC, &bM}, 1);
+    const float* pC = (const float*)bC.ptr;
+    uint32_t mlen = ((const uint32_t*)bM.ptr)[0];
+    float max_cpu_err = 0.0f;
+    for (int i = 0; i < 256; ++i) max_cpu_err = std::max(max_cpu_err, fabsf(pC[i] - fC_ref[i]));
+    printf("  coop_mat: shapes=%u has_16x16x16=%d len=%u max_cpu_err=%.6g C[0]=%.2f(ref=%.2f)\n",
+           prop_cnt, (int)has_16x16x16_f16_f32, mlen, max_cpu_err, pC[0], fC_ref[0]);
+    bool ok = (prop_cnt > 0 && has_16x16x16_f16_f32 && mlen == 8u && max_cpu_err < 1e-4f);
+    ok = gt_compare_f32("A4_04_coop_mat_16x16", pC, 256, 1e-4f) && ok;
+    record_test("A4_04_cooperative_matrix", ok);
+    destroy_buf(c, bA); destroy_buf(c, bB); destroy_buf(c, bC); destroy_buf(c, bM);
+}
+
+// ============================================================================
+// A4_05: VK_EXT_shader_atomic_float + VK_NV_shader_subgroup_partitioned + VK_NV_shader_sm_builtins
+// ============================================================================
+static void test_a4_05_af2_partitioned_sm(VkCtx& c) {
+    const char* cs_src = R"(#version 460
+#extension GL_EXT_shader_atomic_float : require
+#extension GL_NV_shader_subgroup_partitioned : require
+#extension GL_NV_shader_sm_builtins : require
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0, std430) buffer BF { float f[]; };
+layout(set = 0, binding = 1, std430) buffer BU { uint u[]; };
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    atomicAdd(f[0], float(i + 1u) * 0.5); // sum(1..32)*0.5 = 528*0.5 = 264.0 exact!
+    atomicAdd(f[1], float((i & 3u) + 1u) * 0.25); // 8 * (1+2+3+4)*0.25 = 20.0 exact!
+    uvec4 part = subgroupPartitionNV(i & 3u);
+    uint psum = subgroupPartitionedAddNV(i + 1u, part);
+    uint pmax = subgroupPartitionedMaxNV(i + 1u, part);
+    bool sm_ok = (gl_SMCountNV > 0u) && (gl_WarpsPerSMNV > 0u) &&
+                 (gl_SMIDNV < gl_SMCountNV) && (gl_WarpIDNV < gl_WarpsPerSMNV);
+    u[i] = psum + pmax * 1000u + (sm_ok ? 1000000u : 0u);
+    if (i == 0u) {
+        u[32] = gl_SMCountNV;
+        u[33] = gl_WarpsPerSMNV;
+    }
+}
+)";
+    float f_init[2] = {0.0f, 0.0f};
+    BufObj bF = make_buf(c, 8, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, f_init);
+    BufObj bU = make_buf(c, 34 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    run_simple_cs(c, compile_glsl(cs_src, "comp"), {&bF, &bU}, 1);
+    const float* pf = (const float*)bF.ptr;
+    const uint32_t* pu = (const uint32_t*)bU.ptr;
+    // Group (i&3==0): lanes {0,4,8,12,16,20,24,28} -> values {1,5,9,13,17,21,25,29}: sum=120, max=29 -> 1029120
+    printf("  af_part_sm: fsum0=%.1f fsum1=%.1f u[0]=%u sm_cnt=%u warps_per_sm=%u\n",
+           pf[0], pf[1], pu[0], pu[32], pu[33]);
+    bool ok = (fabsf(pf[0] - 264.0f) < 1e-4f && fabsf(pf[1] - 20.0f) < 1e-4f &&
+               pu[0] == 1029120u && pu[32] > 0u && pu[33] > 0u);
+    ok = gt_compare_f32("A4_05_af_floats", pf, 2, 1e-5f) && ok;
+    ok = gt_compare_u32("A4_05_part_u32", pu, 32) && ok;
+    record_test("A4_05_af_partitioned_sm", ok);
+    destroy_buf(c, bF); destroy_buf(c, bU);
+}
+
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--dump-gt") == 0 && i + 1 < argc) { g_dump_dir = argv[++i]; ensure_dir(g_dump_dir); }
@@ -3860,6 +4336,16 @@ int main(int argc, char** argv) {
         VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME,
         VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME,
         VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME,
+        VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME,
+        VK_KHR_SHADER_QUAD_CONTROL_EXTENSION_NAME,
+        VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME,
+        VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME,
+        VK_KHR_SHADER_SUBGROUP_ROTATE_EXTENSION_NAME,
+        VK_KHR_SHADER_EXPECT_ASSUME_EXTENSION_NAME,
+        VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME,
+        VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME,
+        VK_NV_SHADER_SUBGROUP_PARTITIONED_EXTENSION_NAME,
+        VK_NV_SHADER_SM_BUILTINS_EXTENSION_NAME,
     };
     uint32_t ext_cnt = 0;
     VK_CHK(vkEnumerateDeviceExtensionProperties(c.pd, nullptr, &ext_cnt, nullptr));
@@ -3871,8 +4357,12 @@ int main(int argc, char** argv) {
         if (!found) { fprintf(stderr, "MISSING REQUIRED EXTENSION: %s\n", req); return 2; }
     }
 
-    // Query Wave A2 + Wave A3 properties
-    VkPhysicalDeviceRayTracingInvocationReorderPropertiesNV p_ser{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_PROPERTIES_NV, nullptr};
+    // Query Wave A2 + Wave A3 + Wave A4 properties
+    VkPhysicalDeviceShaderSMBuiltinsPropertiesNV p_smb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV, nullptr};
+    VkPhysicalDeviceCooperativeMatrixPropertiesKHR p_cm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR, &p_smb};
+    VkPhysicalDeviceComputeShaderDerivativesPropertiesKHR p_csd{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_PROPERTIES_KHR, &p_cm};
+    VkPhysicalDeviceSubgroupProperties p_sg{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES, &p_csd};
+    VkPhysicalDeviceRayTracingInvocationReorderPropertiesNV p_ser{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_PROPERTIES_NV, &p_sg};
     VkPhysicalDeviceOpacityMicromapPropertiesEXT p_omm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_PROPERTIES_EXT, &p_ser};
     VkPhysicalDeviceRayTracingPipelinePropertiesKHR p_rtp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR, &p_omm};
     VkPhysicalDeviceMeshShaderPropertiesEXT p_ms{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT, &p_rtp};
@@ -3900,9 +4390,21 @@ int main(int argc, char** argv) {
            c.rt_handle_sz, c.rt_handle_align, c.rt_base_align,
            p_omm.maxOpacity2StateSubdivisionLevel, p_omm.maxOpacity4StateSubdivisionLevel,
            (unsigned)p_ser.rayTracingInvocationReorderReorderingHint);
+    printf("  a4_props: sg_ops=0x%x cs_deriv_mesh=%u coop_stages=0x%x sm=(cnt=%u warps=%u)\n",
+           (unsigned)p_sg.supportedOperations, (unsigned)p_csd.meshAndTaskShaderDerivatives,
+           (unsigned)p_cm.cooperativeMatrixSupportedStages, p_smb.shaderSMCount, p_smb.shaderWarpsPerSM);
 
-    // Query & verify Wave A1 + Wave A2 + Wave A3 feature structs
-    VkPhysicalDeviceRayTracingInvocationReorderFeaturesNV f_ser{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV, nullptr};
+    // Query & verify Wave A1 + Wave A2 + Wave A3 + Wave A4 feature structs
+    VkPhysicalDeviceShaderSMBuiltinsFeaturesNV f_smb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_FEATURES_NV, nullptr};
+    VkPhysicalDeviceShaderAtomicFloatFeaturesEXT f_af{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT, &f_smb};
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR f_cm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR, &f_af};
+    VkPhysicalDeviceShaderExpectAssumeFeaturesKHR f_ea{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR, &f_cm};
+    VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR f_sr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR, &f_ea};
+    VkPhysicalDeviceShaderFloatControls2FeaturesKHR f_fc2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR, &f_sr};
+    VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR f_mr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR, &f_fc2};
+    VkPhysicalDeviceShaderQuadControlFeaturesKHR f_qc{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_QUAD_CONTROL_FEATURES_KHR, &f_mr};
+    VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR f_csd{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR, &f_qc};
+    VkPhysicalDeviceRayTracingInvocationReorderFeaturesNV f_ser{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV, &f_csd};
     VkPhysicalDeviceOpacityMicromapFeaturesEXT f_omm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT, &f_ser};
     VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR f_rpf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR, &f_omm};
     VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR f_rm1{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_MAINTENANCE_1_FEATURES_KHR, &f_rpf};
@@ -3955,8 +4457,14 @@ int main(int argc, char** argv) {
         !f_as.accelerationStructure || !f_rq.rayQuery || !f_rtp.rayTracingPipeline ||
         !f_rm1.rayTracingMaintenance1 || !f_rm1.rayTracingPipelineTraceRaysIndirect2 ||
         !f_rpf.rayTracingPositionFetch || !f_omm.micromap ||
-        !f_ser.rayTracingInvocationReorder) {
-        fprintf(stderr, "REQUIRED WAVE A1/A2/A3 FEATURE NOT SUPPORTED!\n");
+        !f_ser.rayTracingInvocationReorder ||
+        !f_csd.computeDerivativeGroupQuads || !f_csd.computeDerivativeGroupLinear ||
+        !f_qc.shaderQuadControl || !f_mr.shaderMaximalReconvergence ||
+        !f_fc2.shaderFloatControls2 || !f_sr.shaderSubgroupRotate || !f_sr.shaderSubgroupRotateClustered ||
+        !f_ea.shaderExpectAssume || !f_cm.cooperativeMatrix ||
+        !f_af.shaderBufferFloat32AtomicAdd ||
+        !f_smb.shaderSMBuiltins) {
+        fprintf(stderr, "REQUIRED WAVE A1/A2/A3/A4 FEATURE NOT SUPPORTED!\n");
         return 4;
     }
 
@@ -4006,6 +4514,7 @@ int main(int argc, char** argv) {
     c.pfnCmdBuildMM = (PFN_vkCmdBuildMicromapsEXT)vkGetDeviceProcAddr(c.dev, "vkCmdBuildMicromapsEXT");
     c.pfnBuildMM = (PFN_vkBuildMicromapsEXT)vkGetDeviceProcAddr(c.dev, "vkBuildMicromapsEXT");
     c.pfnCmdWriteMMProps = (PFN_vkCmdWriteMicromapsPropertiesEXT)vkGetDeviceProcAddr(c.dev, "vkCmdWriteMicromapsPropertiesEXT");
+    c.pfnGetCoopMatPropsKHR = (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)vkGetInstanceProcAddr(c.inst, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
 
     if (!c.pfnCmdSetDepthBias2EXT || !c.pfnCmdSetColorWriteEnableEXT || !c.pfnCmdDrawMultiEXT ||
         !c.pfnCmdDrawMultiIndexedEXT || !c.pfnCmdSetDiscardRectangleEXT || !c.pfnCmdSetDiscardRectangleEnableEXT ||
@@ -4017,7 +4526,8 @@ int main(int argc, char** argv) {
         !c.pfnCmdDrawMeshTasksEXT || !c.pfnCmdDrawMeshTasksIndirectEXT || !c.pfnCmdDrawMeshTasksIndirectCountEXT ||
         !c.pfnGetASBuildSizes || !c.pfnCreateAS || !c.pfnDestroyAS || !c.pfnGetASAddr || !c.pfnCmdBuildAS || !c.pfnCmdWriteASProps ||
         !c.pfnCreateRTPipes || !c.pfnGetRTGroupHandles || !c.pfnCmdTraceRays || !c.pfnCmdTraceRaysInd || !c.pfnCmdTraceRaysInd2 ||
-        !c.pfnGetMMBuildSizes || !c.pfnCreateMM || !c.pfnDestroyMM || !c.pfnCmdBuildMM || !c.pfnBuildMM || !c.pfnCmdWriteMMProps) {
+        !c.pfnGetMMBuildSizes || !c.pfnCreateMM || !c.pfnDestroyMM || !c.pfnCmdBuildMM || !c.pfnBuildMM || !c.pfnCmdWriteMMProps ||
+        !c.pfnGetCoopMatPropsKHR) {
         fprintf(stderr, "MISSING REQUIRED DEVICE/INSTANCE PROC ADDR!\n");
         return 3;
     }
@@ -4047,11 +4557,17 @@ int main(int argc, char** argv) {
     test_a3_03_rt_position_fetch(c);
     test_a3_04_opacity_micromap(c);
     test_a3_05_rt_invocation_reorder(c);
+    // Wave A4 (5 tests)
+    test_a4_01_compute_derivatives(c);
+    test_a4_02_quad_control(c);
+    test_a4_03_rotate_expect_fc2(c);
+    test_a4_04_cooperative_matrix(c);
+    test_a4_05_af2_partitioned_sm(c);
 
     vkDestroyCommandPool(c.dev, c.cp, nullptr);
     vkDestroyDevice(c.dev, nullptr);
     vkDestroyInstance(c.inst, nullptr);
 
-    printf("=== Wave A1+A2+A3 Summary: %d PASSED, %d FAILED ===\n", g_pass_cnt, g_fail_cnt);
+    printf("=== Wave A1+A2+A3+A4 Summary: %d PASSED, %d FAILED ===\n", g_pass_cnt, g_fail_cnt);
     return g_fail_cnt ? 1 : 0;
 }

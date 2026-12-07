@@ -709,6 +709,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateInstance(
     LOAD_I(EnumerateDeviceExtensionProperties);
     LOAD_I(CreateDevice);
     LOAD_I(GetDeviceProcAddr);
+    LOAD_I(GetPhysicalDeviceCooperativeMatrixPropertiesKHR);
+    LOAD_I(GetPhysicalDeviceCooperativeMatrixPropertiesNV);
 #undef LOAD_I
 
     uint32_t nd = 0;
@@ -945,8 +947,71 @@ static VKAPI_ATTR void VKAPI_CALL sm_GetPhysicalDeviceProperties2(VkPhysicalDevi
             auto* srp = reinterpret_cast<VkPhysicalDeviceRayTracingInvocationReorderPropertiesEXT*>(next);
             srp->rayTracingInvocationReorderReorderingHint = VK_RAY_TRACING_INVOCATION_REORDER_MODE_REORDER_EXT;
             srp->maxShaderBindingTableRecordIndex = 65535u;
+        } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES) {
+            auto* sgp = reinterpret_cast<VkPhysicalDeviceSubgroupProperties*>(next);
+            sgp->supportedOperations |= (VkSubgroupFeatureFlags)(VK_SUBGROUP_FEATURE_ROTATE_BIT_KHR | VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR);
+            if (spd->caps.supports_extension(VK_NV_SHADER_SUBGROUP_PARTITIONED_EXTENSION_NAME))
+                sgp->supportedOperations |= (VkSubgroupFeatureFlags)VK_SUBGROUP_FEATURE_PARTITIONED_BIT_NV;
+        } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_PROPERTIES_KHR) {
+            reinterpret_cast<VkPhysicalDeviceComputeShaderDerivativesPropertiesKHR*>(next)->meshAndTaskShaderDerivatives = VK_TRUE;
+        } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR) {
+            auto* cmp = reinterpret_cast<VkPhysicalDeviceCooperativeMatrixPropertiesKHR*>(next);
+            if (!spd->caps.supports_extension(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) &&
+                spd->caps.supports_extension(VK_NV_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
+                VkPhysicalDeviceCooperativeMatrixPropertiesNV nv_cmp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_NV};
+                VkPhysicalDeviceProperties2 q2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &nv_cmp};
+                spd->inst->fn.GetPhysicalDeviceProperties2(spd->real_pd, &q2);
+                cmp->cooperativeMatrixSupportedStages = nv_cmp.cooperativeMatrixSupportedStages ? nv_cmp.cooperativeMatrixSupportedStages : (VkShaderStageFlags)VK_SHADER_STAGE_COMPUTE_BIT;
+            }
         }
     }
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL sm_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+        VkPhysicalDevice pd, uint32_t* pPropertyCount, VkCooperativeMatrixPropertiesKHR* pProperties) {
+    auto* spd = reinterpret_cast<SmPhysicalDevice*>(pd);
+    if (spd->caps.supports_extension(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) &&
+        spd->inst->fn.GetPhysicalDeviceCooperativeMatrixPropertiesKHR) {
+        return spd->inst->fn.GetPhysicalDeviceCooperativeMatrixPropertiesKHR(spd->real_pd, pPropertyCount, pProperties);
+    }
+    if (spd->caps.supports_extension(VK_NV_COOPERATIVE_MATRIX_EXTENSION_NAME) &&
+        spd->inst->fn.GetPhysicalDeviceCooperativeMatrixPropertiesNV) {
+        uint32_t nv_cnt = 0u;
+        VkResult r = spd->inst->fn.GetPhysicalDeviceCooperativeMatrixPropertiesNV(spd->real_pd, &nv_cnt, nullptr);
+        if (r != VK_SUCCESS) return r;
+        if (!pProperties) { *pPropertyCount = nv_cnt; return VK_SUCCESS; }
+        std::vector<VkCooperativeMatrixPropertiesNV> nv_props(nv_cnt);
+        for (auto& e : nv_props) e.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_NV;
+        r = spd->inst->fn.GetPhysicalDeviceCooperativeMatrixPropertiesNV(spd->real_pd, &nv_cnt, nv_props.data());
+        if (r != VK_SUCCESS && r != VK_INCOMPLETE) return r;
+        uint32_t copy = std::min(*pPropertyCount, nv_cnt);
+        for (uint32_t i = 0; i < copy; ++i) {
+            pProperties[i].sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+            pProperties[i].MSize = nv_props[i].MSize;
+            pProperties[i].NSize = nv_props[i].NSize;
+            pProperties[i].KSize = nv_props[i].KSize;
+            pProperties[i].AType = nv_props[i].AType;
+            pProperties[i].BType = nv_props[i].BType;
+            pProperties[i].CType = nv_props[i].CType;
+            pProperties[i].ResultType = nv_props[i].DType;
+            pProperties[i].saturatingAccumulation = VK_FALSE;
+            pProperties[i].scope = nv_props[i].scope;
+        }
+        *pPropertyCount = copy;
+        return (copy < nv_cnt) ? VK_INCOMPLETE : VK_SUCCESS;
+    }
+    *pPropertyCount = 0u;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL sm_GetPhysicalDeviceCooperativeMatrixPropertiesNV(
+        VkPhysicalDevice pd, uint32_t* pPropertyCount, VkCooperativeMatrixPropertiesNV* pProperties) {
+    auto* spd = reinterpret_cast<SmPhysicalDevice*>(pd);
+    if (spd->inst->fn.GetPhysicalDeviceCooperativeMatrixPropertiesNV) {
+        return spd->inst->fn.GetPhysicalDeviceCooperativeMatrixPropertiesNV(spd->real_pd, pPropertyCount, pProperties);
+    }
+    *pPropertyCount = 0u;
+    return VK_SUCCESS;
 }
 
 static void sm_sanitize_sparse_features(const SmPhysicalDevice* spd, VkPhysicalDeviceFeatures* f) {
@@ -1132,6 +1197,28 @@ static VKAPI_ATTR void VKAPI_CALL sm_GetPhysicalDeviceFeatures2(VkPhysicalDevice
             reinterpret_cast<VkPhysicalDeviceRayTracingInvocationReorderFeaturesNV*>(next)->rayTracingInvocationReorder = VK_TRUE;
         } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_EXT && sm_rt_enabled()) {
             reinterpret_cast<VkPhysicalDeviceRayTracingInvocationReorderFeaturesEXT*>(next)->rayTracingInvocationReorder = VK_TRUE;
+        } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_QUAD_CONTROL_FEATURES_KHR) {
+            reinterpret_cast<VkPhysicalDeviceShaderQuadControlFeaturesKHR*>(next)->shaderQuadControl = VK_TRUE;
+        } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR) {
+            reinterpret_cast<VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR*>(next)->shaderMaximalReconvergence = VK_TRUE;
+        } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR) {
+            reinterpret_cast<VkPhysicalDeviceShaderFloatControls2FeaturesKHR*>(next)->shaderFloatControls2 = VK_TRUE;
+        } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR) {
+            auto* srf = reinterpret_cast<VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR*>(next);
+            srf->shaderSubgroupRotate = VK_TRUE;
+            srf->shaderSubgroupRotateClustered = VK_TRUE;
+        } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR) {
+            reinterpret_cast<VkPhysicalDeviceShaderExpectAssumeFeaturesKHR*>(next)->shaderExpectAssume = VK_TRUE;
+        } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR) {
+            auto* cmf = reinterpret_cast<VkPhysicalDeviceCooperativeMatrixFeaturesKHR*>(next);
+            if (!spd->caps.supports_extension(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) &&
+                spd->caps.supports_extension(VK_NV_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
+                VkPhysicalDeviceCooperativeMatrixFeaturesNV nv_cmf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_NV};
+                VkPhysicalDeviceFeatures2 qf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &nv_cmf};
+                spd->inst->fn.GetPhysicalDeviceFeatures2(spd->real_pd, &qf);
+                cmf->cooperativeMatrix = nv_cmf.cooperativeMatrix;
+                cmf->cooperativeMatrixRobustBufferAccess = nv_cmf.cooperativeMatrixRobustBufferAccess;
+            }
         }
     }
 }
@@ -1489,7 +1576,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_EnumerateDeviceExtensionProperties(
             "VK_EXT_4444_formats",
             "VK_EXT_shader_image_atomic_int64",
             "VK_EXT_shader_atomic_float",
+            "VK_EXT_shader_atomic_float2",
             "VK_NV_compute_shader_derivatives",
+            "VK_KHR_compute_shader_derivatives",
+            "VK_KHR_shader_quad_control",
+            "VK_KHR_shader_maximal_reconvergence",
+            "VK_KHR_shader_float_controls2",
+            "VK_KHR_shader_subgroup_rotate",
+            "VK_KHR_shader_expect_assume",
+            "VK_KHR_cooperative_matrix",
+            "VK_NV_cooperative_matrix",
+            "VK_NV_shader_subgroup_partitioned",
+            "VK_NV_shader_sm_builtins",
             "VK_EXT_image_robustness",
             "VK_EXT_image_sliced_view_of_3d",
             "VK_EXT_non_seamless_cube_map",
@@ -1575,6 +1673,20 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_EnumerateDeviceExtensionProperties(
         add_ext(VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME, 1);
         add_ext(VK_EXT_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME, 1);
     }
+    // Wave A4: SM 6.6-6.8 / VK 1.4 Compute & SPIR-V Extensions (native on 595; 1:1 SPIR-V lowered on H20 535!)
+    if (spd->caps.supports_extension(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME) ||
+        spd->caps.supports_extension(VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME)) {
+        add_ext(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME, 1);
+    }
+    if (spd->caps.supports_extension(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) ||
+        spd->caps.supports_extension(VK_NV_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
+        add_ext(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME, 2);
+    }
+    add_ext(VK_KHR_SHADER_QUAD_CONTROL_EXTENSION_NAME, 1);
+    add_ext(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME, 1);
+    add_ext(VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME, 1);
+    add_ext(VK_KHR_SHADER_SUBGROUP_ROTATE_EXTENSION_NAME, 2);
+    add_ext(VK_KHR_SHADER_EXPECT_ASSUME_EXTENSION_NAME, 1);
     if (!pProps) { *pCount = (uint32_t)exts.size(); return VK_SUCCESS; }
     uint32_t copy = std::min(*pCount, (uint32_t)exts.size());
     memcpy(pProps, exts.data(), copy * sizeof(VkExtensionProperties));
@@ -1656,7 +1768,27 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
     VkPhysicalDeviceIndexTypeUint8FeaturesEXT iu8{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT};
     VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT sia64{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
     VkPhysicalDeviceShaderAtomicFloatFeaturesEXT saf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT};
+    VkPhysicalDeviceShaderAtomicFloat2FeaturesEXT saf2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_2_FEATURES_EXT};
+    VkPhysicalDeviceShaderSMBuiltinsFeaturesNV ssmb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_FEATURES_NV};
     VkPhysicalDeviceComputeShaderDerivativesFeaturesNV csd{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_NV};
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR cmkhr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+    VkPhysicalDeviceCooperativeMatrixFeaturesNV cmnv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_NV};
+    VkPhysicalDeviceShaderQuadControlFeaturesKHR sqc{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_QUAD_CONTROL_FEATURES_KHR};
+    VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR smr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR};
+    VkPhysicalDeviceShaderFloatControls2FeaturesKHR sfc2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR};
+    VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR ssr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR};
+    VkPhysicalDeviceShaderExpectAssumeFeaturesKHR sea{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR};
+    const bool force_a4_lower = (getenv("SMRAST_FORCE_A4_LOWER") != nullptr);
+    const bool be_has_cs_deriv_khr = !force_a4_lower && spd->caps.supports_extension(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+    const bool be_has_cs_deriv_nv  = spd->caps.supports_extension(VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+    const bool be_has_quad_ctrl    = !force_a4_lower && spd->caps.supports_extension(VK_KHR_SHADER_QUAD_CONTROL_EXTENSION_NAME);
+    const bool be_has_max_reconv   = !force_a4_lower && spd->caps.supports_extension(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME);
+    const bool be_has_fc2          = !force_a4_lower && spd->caps.supports_extension(VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME);
+    const bool be_has_subgrp_rot   = !force_a4_lower && spd->caps.supports_extension(VK_KHR_SHADER_SUBGROUP_ROTATE_EXTENSION_NAME);
+    const bool be_has_expect       = !force_a4_lower && spd->caps.supports_extension(VK_KHR_SHADER_EXPECT_ASSUME_EXTENSION_NAME);
+    const bool be_has_coop_khr     = !force_a4_lower && spd->caps.supports_extension(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+    const bool be_has_coop_nv      = spd->caps.supports_extension(VK_NV_COOPERATIVE_MATRIX_EXTENSION_NAME);
+    bool need_bext_cs_deriv_nv = false, need_bext_coop_nv = false;
     VkPhysicalDeviceShaderClockFeaturesKHR sclk{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR};
     VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wmel{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR};
     VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR ssucf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR};
@@ -1844,8 +1976,41 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
                 sia64 = *reinterpret_cast<const VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT*>(n); chain_tail(&sia64);
             } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT) {
                 saf = *reinterpret_cast<const VkPhysicalDeviceShaderAtomicFloatFeaturesEXT*>(n); chain_tail(&saf);
+            } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_2_FEATURES_EXT) {
+                saf2 = *reinterpret_cast<const VkPhysicalDeviceShaderAtomicFloat2FeaturesEXT*>(n); chain_tail(&saf2);
+            } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_FEATURES_NV) {
+                ssmb = *reinterpret_cast<const VkPhysicalDeviceShaderSMBuiltinsFeaturesNV*>(n); chain_tail(&ssmb);
             } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_NV) {
-                csd = *reinterpret_cast<const VkPhysicalDeviceComputeShaderDerivativesFeaturesNV*>(n); chain_tail(&csd);
+                csd = *reinterpret_cast<const VkPhysicalDeviceComputeShaderDerivativesFeaturesNV*>(n);
+                if (be_has_cs_deriv_khr || be_has_cs_deriv_nv) chain_tail(&csd);
+                if (!be_has_cs_deriv_khr && be_has_cs_deriv_nv) need_bext_cs_deriv_nv = true;
+            } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR) {
+                const auto* src = reinterpret_cast<const VkPhysicalDeviceCooperativeMatrixFeaturesKHR*>(n);
+                if (be_has_coop_khr) {
+                    cmkhr = *src; chain_tail(&cmkhr);
+                } else if (be_has_coop_nv) {
+                    cmnv.cooperativeMatrix = src->cooperativeMatrix;
+                    cmnv.cooperativeMatrixRobustBufferAccess = src->cooperativeMatrixRobustBufferAccess;
+                    chain_tail(&cmnv);
+                    need_bext_coop_nv = true;
+                }
+                if (q12.vulkanMemoryModel) f12.vulkanMemoryModel = VK_TRUE;
+                if (q12.vulkanMemoryModelDeviceScope) f12.vulkanMemoryModelDeviceScope = VK_TRUE;
+            } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_NV) {
+                if (be_has_coop_nv) {
+                    cmnv = *reinterpret_cast<const VkPhysicalDeviceCooperativeMatrixFeaturesNV*>(n); chain_tail(&cmnv);
+                    need_bext_coop_nv = true;
+                }
+            } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_QUAD_CONTROL_FEATURES_KHR) {
+                if (be_has_quad_ctrl) { sqc = *reinterpret_cast<const VkPhysicalDeviceShaderQuadControlFeaturesKHR*>(n); chain_tail(&sqc); }
+            } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR) {
+                if (be_has_max_reconv) { smr = *reinterpret_cast<const VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR*>(n); chain_tail(&smr); }
+            } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR) {
+                if (be_has_fc2) { sfc2 = *reinterpret_cast<const VkPhysicalDeviceShaderFloatControls2FeaturesKHR*>(n); chain_tail(&sfc2); }
+            } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR) {
+                if (be_has_subgrp_rot) { ssr = *reinterpret_cast<const VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR*>(n); chain_tail(&ssr); }
+            } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR) {
+                if (be_has_expect) { sea = *reinterpret_cast<const VkPhysicalDeviceShaderExpectAssumeFeaturesKHR*>(n); chain_tail(&sea); }
             } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR) {
                 sclk = *reinterpret_cast<const VkPhysicalDeviceShaderClockFeaturesKHR*>(n); chain_tail(&sclk);
             } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR) {
@@ -1900,7 +2065,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
                        n->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR &&
                        n->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT &&
                        n->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV &&
-                       n->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_EXT) {
+                       n->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_EXT &&
+                       n->sType != VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO) {
                 fprintf(stderr, "[SmRast] NOTE: CreateDevice unhandled pNext sType=%u\n", (unsigned)n->sType);
             }
         }
@@ -1958,6 +2124,21 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
             if (strcmp(e, VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME) == 0) continue;
             if (strcmp(e, VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME) == 0) continue;
             if (strcmp(e, VK_EXT_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME) == 0) continue;
+            if (strcmp(e, VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME) == 0) {
+                if (be_has_cs_deriv_khr) bexts.push_back(e);
+                else if (be_has_cs_deriv_nv) need_bext_cs_deriv_nv = true;
+                continue;
+            }
+            if (strcmp(e, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) == 0) {
+                if (be_has_coop_khr) bexts.push_back(e);
+                else if (be_has_coop_nv) need_bext_coop_nv = true;
+                continue;
+            }
+            if (strcmp(e, VK_KHR_SHADER_QUAD_CONTROL_EXTENSION_NAME) == 0) { if (be_has_quad_ctrl) bexts.push_back(e); continue; }
+            if (strcmp(e, VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME) == 0) { if (be_has_max_reconv) bexts.push_back(e); continue; }
+            if (strcmp(e, VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME) == 0) { if (be_has_fc2) bexts.push_back(e); continue; }
+            if (strcmp(e, VK_KHR_SHADER_SUBGROUP_ROTATE_EXTENSION_NAME) == 0) { if (be_has_subgrp_rot) bexts.push_back(e); continue; }
+            if (strcmp(e, VK_KHR_SHADER_EXPECT_ASSUME_EXTENSION_NAME) == 0) { if (be_has_expect) bexts.push_back(e); continue; }
             if (strcmp(e, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME) == 0) has_r2 = true;
             if (strcmp(e, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) == 0) has_pd = true;
             bexts.push_back(e);
@@ -1970,6 +2151,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
         if (spd->caps.supports_extension(name)) { bexts.push_back(name); return true; }
         return false;
     };
+    if (need_bext_cs_deriv_nv) maybe_add_bext(VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+    if (need_bext_coop_nv)     maybe_add_bext(VK_NV_COOPERATIVE_MATRIX_EXTENSION_NAME);
     maybe_add_bext(VK_NVX_BINARY_IMPORT_EXTENSION_NAME);
     bool want_ext_mem = maybe_add_bext(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME) &&
                         maybe_add_bext(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
@@ -1991,6 +2174,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
     dev->real_dev = rdev;
     dev->has_dyn_rend_local_read = req_dyn_rend_lr;
     dev->has_storage_write_no_fmt = (f2.features.shaderStorageImageWriteWithoutFormat == VK_TRUE);
+    dev->a4_lower_mask =
+        (!be_has_cs_deriv_khr ? SM_A4_LOWER_CS_DERIV      : 0u) |
+        (!be_has_quad_ctrl    ? SM_A4_LOWER_QUAD_CTRL     : 0u) |
+        (!be_has_max_reconv   ? SM_A4_LOWER_MAX_RECONV    : 0u) |
+        (!be_has_fc2          ? SM_A4_LOWER_FLOAT_CTRL2   : 0u) |
+        (!be_has_subgrp_rot   ? SM_A4_LOWER_SUBGRP_ROT    : 0u) |
+        (!be_has_expect       ? SM_A4_LOWER_EXPECT_ASSUME : 0u) |
+        (!be_has_coop_khr     ? SM_A4_LOWER_COOP_MAT      : 0u);
     auto gdpa = spd->inst->fn.GetDeviceProcAddr;
 #define LOAD_D(name) dev->fn.name = (PFN_vk##name)gdpa(rdev, "vk" #name)
     LOAD_D(DestroyDevice); LOAD_D(GetDeviceQueue); LOAD_D(DeviceWaitIdle);
@@ -5863,6 +6054,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateComputePipelines(
                 sm_spirv_extract_local_size(smm->spirv.data(), smm->spirv.size(), cis[i].stage.pSpecializationInfo, comp_ls);
                 std::vector<uint32_t> patched = smm->spirv;
                 bool p_mod = sm_promote_ubo_array_to_ssbo(patched);
+                if (sm_lower_wave_a4_spirv(patched, dev->a4_lower_mask)) { p_mod = true; spv_sanitized = true; }
                 if (sm_lower_ray_query_spirv(patched, 0u)) { p_mod = true; spv_sanitized = true; }
                 if (sm_lower_msaa_image_to_1x(patched)) p_mod = true;
                 if (sm_sanitize_divergent_workgroup_barrier(patched)) { p_mod = true; spv_sanitized = true; }
@@ -5891,6 +6083,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateComputePipelines(
                         sm_spirv_extract_local_size(sci->pCode, sci->codeSize / 4, cis[i].stage.pSpecializationInfo, comp_ls);
                         std::vector<uint32_t> patched(sci->pCode, sci->pCode + (sci->codeSize / 4));
                         bool p_mod = sm_promote_ubo_array_to_ssbo(patched);
+                        if (sm_lower_wave_a4_spirv(patched, dev->a4_lower_mask)) { p_mod = true; spv_sanitized = true; }
                         if (sm_lower_ray_query_spirv(patched, 0u)) { p_mod = true; spv_sanitized = true; }
                         if (sm_lower_msaa_image_to_1x(patched)) p_mod = true;
                         if (sm_sanitize_divergent_workgroup_barrier(patched)) { p_mod = true; spv_sanitized = true; }
@@ -27161,6 +27354,8 @@ static PFN_vkVoidFunction sm_lookup_fn(const char* name) {
     if (strcmp(name, "vkCmdWriteMicromapsPropertiesEXT") == 0) return (PFN_vkVoidFunction)sm_CmdWriteMicromapsPropertiesEXT;
     if (strcmp(name, "vkGetDeviceMicromapCompatibilityEXT") == 0) return (PFN_vkVoidFunction)sm_GetDeviceMicromapCompatibilityEXT;
     if (strcmp(name, "vkGetMicromapBuildSizesEXT") == 0) return (PFN_vkVoidFunction)sm_GetMicromapBuildSizesEXT;
+    if (strcmp(name, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR") == 0) return (PFN_vkVoidFunction)sm_GetPhysicalDeviceCooperativeMatrixPropertiesKHR;
+    if (strcmp(name, "vkGetPhysicalDeviceCooperativeMatrixPropertiesNV") == 0) return (PFN_vkVoidFunction)sm_GetPhysicalDeviceCooperativeMatrixPropertiesNV;
     if (getenv("SMRAST_LOG_MISSING")) fprintf(stderr, "[SmRast] MISSING FN: %s\n", name);
     return nullptr;
 }

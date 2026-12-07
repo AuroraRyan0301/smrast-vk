@@ -84,6 +84,88 @@ typedef struct VkPhysicalDeviceRayTracingInvocationReorderPropertiesEXT {
 } VkPhysicalDeviceRayTracingInvocationReorderPropertiesEXT;
 #endif
 
+// Compat definitions for Wave A4 Vulkan 1.4 / KHR compute/SPIR-V extensions (added after Vulkan 1.3.275)
+#ifndef VK_KHR_compute_shader_derivatives
+#define VK_KHR_compute_shader_derivatives 1
+#define VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME "VK_KHR_compute_shader_derivatives"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR   ((VkStructureType)1000201000)
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_PROPERTIES_KHR ((VkStructureType)1000511000)
+typedef VkPhysicalDeviceComputeShaderDerivativesFeaturesNV VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR;
+typedef struct VkPhysicalDeviceComputeShaderDerivativesPropertiesKHR {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        meshAndTaskShaderDerivatives;
+} VkPhysicalDeviceComputeShaderDerivativesPropertiesKHR;
+#endif
+
+#ifndef VK_KHR_shader_quad_control
+#define VK_KHR_shader_quad_control 1
+#define VK_KHR_SHADER_QUAD_CONTROL_EXTENSION_NAME "VK_KHR_shader_quad_control"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_QUAD_CONTROL_FEATURES_KHR ((VkStructureType)1000235000)
+typedef struct VkPhysicalDeviceShaderQuadControlFeaturesKHR {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        shaderQuadControl;
+} VkPhysicalDeviceShaderQuadControlFeaturesKHR;
+#endif
+
+#ifndef VK_KHR_shader_maximal_reconvergence
+#define VK_KHR_shader_maximal_reconvergence 1
+#define VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME "VK_KHR_shader_maximal_reconvergence"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR ((VkStructureType)1000434000)
+typedef struct VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        shaderMaximalReconvergence;
+} VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR;
+#endif
+
+#ifndef VK_KHR_shader_float_controls2
+#define VK_KHR_shader_float_controls2 1
+#define VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME "VK_KHR_shader_float_controls2"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR ((VkStructureType)1000528000)
+typedef struct VkPhysicalDeviceShaderFloatControls2FeaturesKHR {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        shaderFloatControls2;
+} VkPhysicalDeviceShaderFloatControls2FeaturesKHR;
+#endif
+
+#ifndef VK_KHR_shader_subgroup_rotate
+#define VK_KHR_shader_subgroup_rotate 1
+#define VK_KHR_SHADER_SUBGROUP_ROTATE_EXTENSION_NAME "VK_KHR_shader_subgroup_rotate"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR ((VkStructureType)1000416000)
+#define VK_SUBGROUP_FEATURE_ROTATE_BIT_KHR           ((VkSubgroupFeatureFlagBits)0x00000200)
+#define VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR ((VkSubgroupFeatureFlagBits)0x00000400)
+typedef struct VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        shaderSubgroupRotate;
+    VkBool32        shaderSubgroupRotateClustered;
+} VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR;
+#endif
+
+#ifndef VK_KHR_shader_expect_assume
+#define VK_KHR_shader_expect_assume 1
+#define VK_KHR_SHADER_EXPECT_ASSUME_EXTENSION_NAME "VK_KHR_shader_expect_assume"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR ((VkStructureType)1000544000)
+typedef struct VkPhysicalDeviceShaderExpectAssumeFeaturesKHR {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        shaderExpectAssume;
+} VkPhysicalDeviceShaderExpectAssumeFeaturesKHR;
+#endif
+
+static constexpr uint32_t SM_A4_LOWER_CS_DERIV      = (1u << 0u);
+static constexpr uint32_t SM_A4_LOWER_QUAD_CTRL     = (1u << 1u);
+static constexpr uint32_t SM_A4_LOWER_MAX_RECONV    = (1u << 2u);
+static constexpr uint32_t SM_A4_LOWER_FLOAT_CTRL2   = (1u << 3u);
+static constexpr uint32_t SM_A4_LOWER_SUBGRP_ROT    = (1u << 4u);
+static constexpr uint32_t SM_A4_LOWER_EXPECT_ASSUME = (1u << 5u);
+static constexpr uint32_t SM_A4_LOWER_COOP_MAT      = (1u << 6u);
+static constexpr uint32_t SM_A4_LOWER_ALL_NON_COOP  = 0x3Fu;
+static constexpr uint32_t SM_A4_LOWER_ALL           = 0x7Fu;
+
 static constexpr uint32_t SM_MAX_MRT            = 8;
 static constexpr uint32_t SM_MAX_VARYINGS       = 15;
 static constexpr uint32_t SM_VERT_STRIDE_VEC4   = 1 + SM_MAX_VARYINGS; // 16 vec4 = 256 bytes
@@ -254,6 +336,8 @@ struct BackendInstFns {
     PFN_vkEnumerateDeviceExtensionProperties EnumerateDeviceExtensionProperties = nullptr;
     PFN_vkCreateDevice CreateDevice = nullptr;
     PFN_vkGetDeviceProcAddr GetDeviceProcAddr = nullptr;
+    PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR GetPhysicalDeviceCooperativeMatrixPropertiesKHR = nullptr;
+    PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesNV  GetPhysicalDeviceCooperativeMatrixPropertiesNV  = nullptr;
 };
 
 struct BackendDevFns {
@@ -1644,6 +1728,7 @@ struct SmDevice {
     std::deque<SmAsyncCompileJob> async_q;
     std::vector<std::thread> async_workers;
     bool async_stop = false;
+    uint32_t a4_lower_mask = 0u;
     std::mutex mtx;
     std::recursive_mutex res_mtx;
 };
@@ -2454,6 +2539,7 @@ bool sm_reflect_xfb_spirv(const std::vector<uint32_t>& spv,
 bool sm_promote_ubo_array_to_ssbo(std::vector<uint32_t>& spv);
 bool sm_sanitize_divergent_workgroup_barrier(std::vector<uint32_t>& spv);
 bool sm_lower_msaa_image_to_1x(std::vector<uint32_t>& spv);
+bool sm_lower_wave_a4_spirv(std::vector<uint32_t>& spv, uint32_t lower_mask);
 bool sm_compile_glsl_stage_to_spv(const std::string& glsl, uint32_t stage_hint, const char* tag,
                                   std::vector<uint32_t>& out_spv, std::string& err);
 
