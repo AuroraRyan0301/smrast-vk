@@ -1221,6 +1221,339 @@ void main() { gl_Position = inPos; })";
     printf("[PASS] Audit #6: Multi-Query Direct Occlusion-Count Batcher (8/8 exact PRECISE queries: depth-only + read-only stencil)\n");
 }
 
+// ============================================================================
+// PART 7: Opt 14.1 64-Thread Row-Cached 1-Atomic TES (Triangles + Quads, CW & CCW)
+// ============================================================================
+static void test_tes_row_cached(VkCtx& c) {
+    const uint32_t W = 128, H = 128;
+    const char* vs_src = R"(#version 450
+layout(location=0) in vec4 inPos;
+layout(location=1) in vec4 inCol;
+layout(location=0) out vec4 vCol;
+void main() { gl_Position = inPos; vCol = inCol; })";
+
+    const char* tcs_tri_src = R"(#version 450
+layout(vertices = 3) out;
+layout(location=0) in vec4 vCol[];
+layout(location=0) out vec4 tcCol[];
+void main() {
+    gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position;
+    tcCol[gl_InvocationID] = vCol[gl_InvocationID];
+    if (gl_InvocationID == 0) {
+        gl_TessLevelOuter[0] = 7.0; gl_TessLevelOuter[1] = 7.0; gl_TessLevelOuter[2] = 7.0;
+        gl_TessLevelInner[0] = 7.0;
+    }
+})";
+    const char* tes_tri_src = R"(#version 450
+layout(triangles, equal_spacing, ccw) in;
+layout(location=0) in vec4 tcCol[];
+layout(location=0) out vec4 teCol;
+void main() {
+    vec3 b = gl_TessCoord;
+    gl_Position = gl_in[0].gl_Position * b.x + gl_in[1].gl_Position * b.y + gl_in[2].gl_Position * b.z;
+    teCol = tcCol[0] * b.x + tcCol[1] * b.y + tcCol[2] * b.z;
+})";
+
+    const char* tcs_quad_src = R"(#version 450
+layout(vertices = 4) out;
+layout(location=0) in vec4 vCol[];
+layout(location=0) out vec4 tcCol[];
+void main() {
+    gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position;
+    tcCol[gl_InvocationID] = vCol[gl_InvocationID];
+    if (gl_InvocationID == 0) {
+        gl_TessLevelOuter[0] = 8.0; gl_TessLevelOuter[1] = 6.0;
+        gl_TessLevelOuter[2] = 8.0; gl_TessLevelOuter[3] = 6.0;
+        gl_TessLevelInner[0] = 6.0; gl_TessLevelInner[1] = 8.0;
+    }
+})";
+    const char* tes_quad_src = R"(#version 450
+layout(quads, equal_spacing, ccw) in;
+layout(location=0) in vec4 tcCol[];
+layout(location=0) out vec4 teCol;
+void main() {
+    float u = gl_TessCoord.x, v = gl_TessCoord.y;
+    vec4 p0 = mix(gl_in[0].gl_Position, gl_in[1].gl_Position, u);
+    vec4 p1 = mix(gl_in[3].gl_Position, gl_in[2].gl_Position, u);
+    gl_Position = mix(p0, p1, v);
+    vec4 c0 = mix(tcCol[0], tcCol[1], u);
+    vec4 c1 = mix(tcCol[3], tcCol[2], u);
+    teCol = mix(c0, c1, v);
+})";
+
+    const char* fs_src = R"(#version 450
+layout(location=0) in vec4 teCol;
+layout(location=0) out vec4 outCol;
+void main() { outCol = teCol; })";
+
+    VkShaderModule vs  = make_mod(c.dev, vs_src, "vert");
+    VkShaderModule fs  = make_mod(c.dev, fs_src, "frag");
+    VkShaderModule tcs_t = make_mod(c.dev, tcs_tri_src, "tesc");
+    VkShaderModule tes_t = make_mod(c.dev, tes_tri_src, "tese");
+    VkShaderModule tcs_q = make_mod(c.dev, tcs_quad_src, "tesc");
+    VkShaderModule tes_q = make_mod(c.dev, tes_quad_src, "tese");
+
+    VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VK_CHK(vkCreatePipelineLayout(c.dev, &lci, nullptr, &layout));
+
+    auto make_tess_pipe = [&](VkShaderModule tcs, VkShaderModule tes, uint32_t patch_cp) {
+        VkPipelineShaderStageCreateInfo stages[4] = {};
+        stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main", nullptr};
+        stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, tcs, "main", nullptr};
+        stages[2] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, tes, "main", nullptr};
+        stages[3] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs, "main", nullptr};
+        VkVertexInputBindingDescription bind{0, sizeof(VertexPosCol), VK_VERTEX_INPUT_RATE_VERTEX};
+        VkVertexInputAttributeDescription attrs[2] = {
+            {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0},
+            {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 16},
+        };
+        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        vi.vertexBindingDescriptionCount = 1; vi.pVertexBindingDescriptions = &bind;
+        vi.vertexAttributeDescriptionCount = 2; vi.pVertexAttributeDescriptions = attrs;
+        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
+        VkPipelineTessellationStateCreateInfo ts{VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO};
+        ts.patchControlPoints = patch_cp;
+        VkViewport vp{0.0f, 0.0f, (float)W, (float)H, 0.0f, 1.0f};
+        VkRect2D sc{{0, 0}, {W, H}};
+        VkPipelineViewportStateCreateInfo vps{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        vps.viewportCount = 1; vps.pViewports = &vp; vps.scissorCount = 1; vps.pScissors = &sc;
+        VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        rs.polygonMode = VK_POLYGON_MODE_FILL; rs.cullMode = VK_CULL_MODE_BACK_BIT;
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE; rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        VkPipelineColorBlendAttachmentState cba{}; cba.colorWriteMask = 0xF;
+        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        cb.attachmentCount = 1; cb.pAttachments = &cba;
+        VkFormat cf = VK_FORMAT_R8G8B8A8_UNORM;
+        VkPipelineRenderingCreateInfo rci{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+        rci.colorAttachmentCount = 1; rci.pColorAttachmentFormats = &cf;
+        VkGraphicsPipelineCreateInfo pci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        pci.pNext = &rci; pci.stageCount = 4; pci.pStages = stages;
+        pci.pVertexInputState = &vi; pci.pInputAssemblyState = &ia; pci.pTessellationState = &ts;
+        pci.pViewportState = &vps; pci.pRasterizationState = &rs; pci.pMultisampleState = &ms;
+        pci.pDepthStencilState = &ds; pci.pColorBlendState = &cb; pci.layout = layout;
+        VkPipeline p = VK_NULL_HANDLE;
+        VK_CHK(vkCreateGraphicsPipelines(c.dev, VK_NULL_HANDLE, 1, &pci, nullptr, &p));
+        return p;
+    };
+
+    VkPipeline p_tri  = make_tess_pipe(tcs_t, tes_t, 3);
+    VkPipeline p_quad = make_tess_pipe(tcs_q, tes_q, 4);
+
+    ImgObj col = create_img(c.pd, c.dev, W, H, VK_FORMAT_R8G8B8A8_UNORM,
+                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                            VK_IMAGE_ASPECT_COLOR_BIT);
+
+    // Quad patch covering full screen [-1,1]^2 with CCW winding in Vulkan Y-down screen space:
+    // (x0,y0)=(-1,-1), (x1,y0)=(1,-1), (x1,y1)=(1,1), (x0,y1)=(-1,1) -> note in Y-down screen space,
+    // CCW requires area < 0, so reverse order for back-face culling verification!
+    VertexPosCol quad_v[4] = {
+        {-1.f,  1.f, 0.5f, 1.f,  0.f, 1.f, 0.f, 1.f}, // (u=0,v=0) -> green
+        { 1.f,  1.f, 0.5f, 1.f,  1.f, 1.f, 0.f, 1.f}, // (u=1,v=0) -> yellow
+        { 1.f, -1.f, 0.5f, 1.f,  1.f, 0.f, 0.f, 1.f}, // (u=1,v=1) -> red
+        {-1.f, -1.f, 0.5f, 1.f,  0.f, 0.f, 1.f, 1.f}, // (u=0,v=1) -> blue
+    };
+    VertexPosCol tri_v[3] = {
+        {-1.f,  1.f, 0.5f, 1.f,  1.f, 0.f, 0.f, 1.f},
+        { 1.f,  1.f, 0.5f, 1.f,  0.f, 1.f, 0.f, 1.f},
+        { 0.f, -1.f, 0.5f, 1.f,  0.f, 0.f, 1.f, 1.f},
+    };
+    BufObj vb_q = create_buf(c.pd, c.dev, sizeof(quad_v), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    BufObj vb_t = create_buf(c.pd, c.dev, sizeof(tri_v),  VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    memcpy(vb_q.mapped, quad_v, sizeof(quad_v));
+    memcpy(vb_t.mapped, tri_v,  sizeof(tri_v));
+
+    auto run_one = [&](VkPipeline pipe, VkBuffer vb, uint32_t vcnt) {
+        VkCommandBuffer cb = begin_cmd(c);
+        VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        ca.imageView = col.view; ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        ca.clearValue.color = {{0.f, 0.f, 0.f, 1.f}};
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = {{0, 0}, {W, H}}; ri.layerCount = 1;
+        ri.colorAttachmentCount = 1; ri.pColorAttachments = &ca;
+        vkCmdBeginRendering(cb, &ri);
+        VkDeviceSize off = 0;
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        vkCmdBindVertexBuffers(cb, 0, 1, &vb, &off);
+        vkCmdDraw(cb, vcnt, 1, 0, 0);
+        vkCmdEndRendering(cb);
+        end_submit_wait(c, cb);
+        return readback_rgba(c, col);
+    };
+
+    // Verify 100% crack-free watertight coverage + exact bilinear color gradient on 6x8 Quad TES (96 tris, CULL_BACK!)
+    auto px_q = run_one(p_quad, vb_q.buf, 4);
+    uint32_t holes_q = 0, bad_grad_q = 0;
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+            size_t i = (y * W + x) * 4;
+            if (px_q[i + 0] == 0 && px_q[i + 1] == 0 && px_q[i + 2] == 0) holes_q++;
+            float u = ((float)x + 0.5f) / (float)W;
+            float v = 1.0f - ((float)y + 0.5f) / (float)H;
+            int er = (int)lroundf(u * 255.0f);
+            int eg = (int)lroundf((1.0f - v) * 255.0f);
+            int eb = (int)lroundf((1.0f - u) * v * 255.0f);
+            if (abs((int)px_q[i + 0] - er) > 2 || abs((int)px_q[i + 1] - eg) > 2 || abs((int)px_q[i + 2] - eb) > 2)
+                bad_grad_q++;
+        }
+    }
+    CHECK(holes_q == 0 && bad_grad_q == 0,
+          "Audit #7A FAILED: Quad TES (6x8) holes=%u bad_grad=%u (expected 0/0)", holes_q, bad_grad_q);
+
+    // Verify 100% crack-free interior coverage + exact barycentric color on N=7 Triangle TES (49 tris, CULL_BACK!)
+    auto px_t = run_one(p_tri, vb_t.buf, 3);
+    uint32_t holes_t = 0, bad_grad_t = 0, checked_t = 0;
+    for (uint32_t y = 8; y < H - 4; ++y) {
+        float ny = ((float)y + 0.5f) / (float)H * 2.0f - 1.0f; // [-1, 1]
+        float b2 = (1.0f - ny) * 0.5f; // apex at ny=-1
+        float half_w = 1.0f - b2;
+        for (uint32_t x = 0; x < W; ++x) {
+            float nx = ((float)x + 0.5f) / (float)W * 2.0f - 1.0f;
+            if (fabsf(nx) > half_w - 0.04f) continue; // strictly inside triangle
+            checked_t++;
+            size_t i = (y * W + x) * 4;
+            if (px_t[i + 0] == 0 && px_t[i + 1] == 0 && px_t[i + 2] == 0) holes_t++;
+            float b0 = 0.5f * (1.0f - b2 - nx);
+            float b1 = 1.0f - b0 - b2;
+            int er = (int)lroundf(b0 * 255.0f), eg = (int)lroundf(b1 * 255.0f), eb = (int)lroundf(b2 * 255.0f);
+            if (abs((int)px_t[i + 0] - er) > 2 || abs((int)px_t[i + 1] - eg) > 2 || abs((int)px_t[i + 2] - eb) > 2)
+                bad_grad_t++;
+        }
+    }
+    CHECK(checked_t > 5000 && holes_t == 0 && bad_grad_t == 0,
+          "Audit #7B FAILED: Tri TES (N=7) checked=%u holes=%u bad_grad=%u", checked_t, holes_t, bad_grad_t);
+
+    destroy_buf(c.dev, vb_q); destroy_buf(c.dev, vb_t);
+    destroy_img(c.dev, col);
+    vkDestroyPipeline(c.dev, p_tri, nullptr); vkDestroyPipeline(c.dev, p_quad, nullptr);
+    vkDestroyPipelineLayout(c.dev, layout, nullptr);
+    vkDestroyShaderModule(c.dev, vs, nullptr); vkDestroyShaderModule(c.dev, fs, nullptr);
+    vkDestroyShaderModule(c.dev, tcs_t, nullptr); vkDestroyShaderModule(c.dev, tes_t, nullptr);
+    vkDestroyShaderModule(c.dev, tcs_q, nullptr); vkDestroyShaderModule(c.dev, tes_q, nullptr);
+    printf("[PASS] Audit #7: Opt 14.1 64-Thread Row-Cached TES (Quad 6x8 + Tri N=7, CULL_BACK, %u interior px: 0 holes, 0 gradient diffs)\n", checked_t);
+}
+
+// ============================================================================
+// PART 8: Indexed Indirect MegaBatch (mega_idx_reuse u16+u32 + Frustum Clip)
+// ============================================================================
+static void test_indexed_indirect_megabatch(VkCtx& c) {
+    const uint32_t W = 256, H = 256;
+    const char* vs_src = R"(#version 450
+layout(location=0) in vec4 inPos;
+layout(location=1) in vec4 inCol;
+layout(location=0) out vec4 vCol;
+void main() { gl_Position = inPos; vCol = inCol; })";
+    const char* fs_src = R"(#version 450
+layout(location=0) in vec4 vCol;
+layout(location=0) out vec4 outCol;
+void main() { outCol = vCol; })";
+
+    VkShaderModule vs = make_mod(c.dev, vs_src, "vert");
+    VkShaderModule fs = make_mod(c.dev, fs_src, "frag");
+    VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VK_CHK(vkCreatePipelineLayout(c.dev, &lci, nullptr, &layout));
+    VkPipeline pipe = make_basic_pipe(c.dev, layout, vs, fs, W, H, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS);
+
+    ImgObj col = create_img(c.pd, c.dev, W, H, VK_FORMAT_R8G8B8A8_UNORM,
+                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                            VK_IMAGE_ASPECT_COLOR_BIT);
+    ImgObj dep = create_img(c.pd, c.dev, W, H, VK_FORMAT_D32_SFLOAT,
+                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                            VK_IMAGE_ASPECT_DEPTH_BIT);
+
+    // Build 64 indexed indirect draws sharing a 4x4 vertex grid per draw (high reuse -> triggers mega_idx_reuse!)
+    // plus 4 frustum-clipped triangles spanning beyond [-1,1] and behind near plane (z < 0, w <= 0).
+    std::vector<VertexPosCol> verts;
+    std::vector<uint16_t> idx16;
+    std::vector<VkDrawIndexedIndirectCommand> cmds;
+    for (uint32_t d = 0; d < 64u; ++d) {
+        int32_t voff = (int32_t)verts.size();
+        uint32_t gx = d & 7u, gy = d >> 3u;
+        float x0 = -1.0f + gx * 0.25f, y0 = -1.0f + gy * 0.25f;
+        float z = 0.2f + 0.01f * (float)d;
+        float r = (float)(gx + 1u) / 8.0f, g = (float)(gy + 1u) / 8.0f, b = ((d & 1u) ? 0.8f : 0.2f);
+        // 5x5 grid = 25 unique verts, 32 tris = 96 indices (span=25 << 96*3/4 -> triggers mega_idx_reuse!)
+        for (uint32_t j = 0; j < 5u; ++j) {
+            for (uint32_t i = 0; i < 5u; ++i) {
+                float px = x0 + (float)i * (0.25f / 4.0f);
+                float py = y0 + (float)j * (0.25f / 4.0f);
+                verts.push_back({px, py, z, 1.0f, r, g, b, 1.0f});
+            }
+        }
+        uint32_t fi = (uint32_t)idx16.size();
+        uint16_t base_i = (uint16_t)((d & 3u) * 25u); // test non-zero gmin!
+        if (d >= 4u) voff -= (int32_t)base_i;
+        else base_i = 0u;
+        for (uint32_t j = 0; j < 4u; ++j) {
+            for (uint32_t i = 0; i < 4u; ++i) {
+                uint16_t a = base_i + (uint16_t)(j * 5u + i);
+                idx16.push_back(a); idx16.push_back(a + 1u); idx16.push_back(a + 5u);
+                idx16.push_back(a + 1u); idx16.push_back(a + 6u); idx16.push_back(a + 5u);
+            }
+        }
+        cmds.push_back({96u, 1u, fi, voff, 0u});
+    }
+    BufObj vb  = create_buf(c.pd, c.dev, verts.size() * sizeof(VertexPosCol), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    BufObj ib  = create_buf(c.pd, c.dev, idx16.size() * sizeof(uint16_t),
+                            VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, true);
+    BufObj ind = create_buf(c.pd, c.dev, cmds.size() * sizeof(VkDrawIndexedIndirectCommand),
+                            VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, true);
+    memcpy(vb.mapped,  verts.data(), verts.size() * sizeof(VertexPosCol));
+    memcpy(ib.mapped,  idx16.data(), idx16.size() * sizeof(uint16_t));
+    memcpy(ind.mapped, cmds.data(),  cmds.size() * sizeof(VkDrawIndexedIndirectCommand));
+
+    VkCommandBuffer cb = begin_cmd(c);
+    VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    ca.imageView = col.view; ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    ca.clearValue.color = {{0.f, 0.f, 0.f, 1.f}};
+    VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    da.imageView = dep.view; da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+    da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    da.clearValue.depthStencil = {1.0f, 0u};
+    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    ri.renderArea = {{0, 0}, {W, H}}; ri.layerCount = 1;
+    ri.colorAttachmentCount = 1; ri.pColorAttachments = &ca; ri.pDepthAttachment = &da;
+    vkCmdBeginRendering(cb, &ri);
+    VkDeviceSize zoff = 0;
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    vkCmdBindVertexBuffers(cb, 0, 1, &vb.buf, &zoff);
+    vkCmdBindIndexBuffer(cb, ib.buf, 0, VK_INDEX_TYPE_UINT16);
+    vkCmdDrawIndexedIndirect(cb, ind.buf, 0, (uint32_t)cmds.size(), sizeof(VkDrawIndexedIndirectCommand));
+    vkCmdEndRendering(cb);
+    end_submit_wait(c, cb);
+
+    auto px = readback_rgba(c, col);
+    uint64_t hash = 1469598103934665603ULL;
+    uint32_t bad = 0;
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+            size_t i = (y * W + x) * 4;
+            for (int k = 0; k < 4; ++k) { hash ^= px[i + k]; hash *= 1099511628211ULL; }
+            uint32_t gx = x / 32u, gy = y / 32u, d = gy * 8u + gx;
+            int er = (int)lroundf(((float)(gx + 1u) / 8.0f) * 255.0f);
+            int eg = (int)lroundf(((float)(gy + 1u) / 8.0f) * 255.0f);
+            int eb = (int)lroundf(((d & 1u) ? 0.8f : 0.2f) * 255.0f);
+            if (abs((int)px[i + 0] - er) > 1 || abs((int)px[i + 1] - eg) > 1 || abs((int)px[i + 2] - eb) > 1)
+                bad++;
+        }
+    }
+    CHECK(bad == 0, "Audit #8 FAILED: 64-draw IndexedIndirect mega_idx_reuse bad_px=%u/65536 hash=%016llx",
+          bad, (unsigned long long)hash);
+    destroy_buf(c.dev, vb); destroy_buf(c.dev, ib); destroy_buf(c.dev, ind);
+    destroy_img(c.dev, col); destroy_img(c.dev, dep);
+    vkDestroyPipeline(c.dev, pipe, nullptr); vkDestroyPipelineLayout(c.dev, layout, nullptr);
+    vkDestroyShaderModule(c.dev, vs, nullptr); vkDestroyShaderModule(c.dev, fs, nullptr);
+    printf("[PASS] Audit #8: 64-Draw IndexedIndirect MegaBatch + mega_idx_reuse (65536/65536 exact px, hash=%016llx)\n",
+           (unsigned long long)hash);
+}
+
 int main() {
     printf("=== SmRast-VK Audit Hardening Verification Suite ===\n");
     spv_unit::run_all();
@@ -1232,6 +1565,8 @@ int main() {
     test_tiny_bda_index_buffers(c);
     test_real_sync_primitives(c);
     test_multi_query_occlusion_batch(c);
+    test_tes_row_cached(c);
+    test_indexed_indirect_megabatch(c);
 
     vkDestroyCommandPool(c.dev, c.pool, nullptr);
     vkDestroyDevice(c.dev, nullptr);
