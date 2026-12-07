@@ -281,6 +281,7 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
     bool sp_final_round = sp_peel && !small_tri_direct && ((pc.flags2 & 0x00800000u) != 0u);
     bool stencil_only   = (pc.peel_mode == 6u);
     bool occ_direct     = (pc.peel_mode == 7u);
+    bool occ_single_q   = occ_direct && ((pc.flags2 & 0x04000000u) != 0u);
     bool stn_ow_last    = stencil_only && ((pc.stn_flags & 4u) != 0u);
     bool early_stn      = !stencil_only && ((pc.stn_flags & 1u) != 0u);
     bool compact_stn    = early_stn && !occ_direct && ((pc.stn_flags & 2u) != 0u);
@@ -366,6 +367,10 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
             }
             return;
         }
+    }
+    if (occ_single_q) {
+        if (local_tid == 0u) s_peel_more = 0u;
+        barrier();
     }
 
     int tx0_i = int(tile_x * 16u);
@@ -679,7 +684,10 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
                         }
                     }
                     uint w_cnt = subgroupBallotBitCount(subgroupBallot(hit));
-                    if (w_cnt != 0u && subgroupElect()) atomicAdd(occ_counts[s_mat_id[k]], w_cnt);
+                    if (w_cnt != 0u && subgroupElect()) {
+                        if (occ_single_q) atomicAdd(s_peel_more, w_cnt);
+                        else              atomicAdd(occ_counts[s_mat_id[k]], w_cnt);
+                    }
                 }
             }
         } else if (peel_active) {
@@ -867,6 +875,12 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
             if (peel_active) atomicMin(s_tile_min_tid, best_tid);
             barrier();
             tile_min_tid = max(tile_min_tid, s_tile_min_tid);
+        }
+    }
+    if (occ_single_q) {
+        barrier();
+        if (local_tid == 0u && s_peel_more != 0u) {
+            atomicAdd(occ_counts[disp_cmds[5632u]], s_peel_more);
         }
     }
 

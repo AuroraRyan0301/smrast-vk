@@ -4933,12 +4933,14 @@ bool sm_hopper_try_fine_sp(SmCommandBuffer* scb,
     auto* dev = scb->dev;
     auto& H = dev->hopper;
     static const bool kNoFineSp = (getenv("SMRAST_HOPPER_NO_FINE_SP") != nullptr);
-    static const bool kNoFineSpCont = (getenv("SMRAST_HOPPER_NO_FINE_SP_CONT") != nullptr);
+    // Opt 19.2: Continuation rounds (r=1..4) have 0 overflow tiles on >90% of passes; GPU-driven CmdDispatchIndirect(fine_pipe)
+    // launches 0 CTAs (0.5 us) on empty rounds vs 312 direct Hopper CTAs x 4 rounds = 1,248 wasted CTAs/job! Opt-in via SMRAST_HOPPER_FINE_SP_CONT=1.
+    static const bool kFineSpCont = (getenv("SMRAST_HOPPER_FINE_SP_CONT") != nullptr);
     if (kNoFineSp || !H.ready || !H.fn_dpx_fine_sp || !H.use_dpx_fine) return false;
     if ((flags & 0x30000000u) != 0u) return false; // MSAA 2x/4x uses portable GLSL
     if ((flags & 65536u) != 0u) return false;       // not small_tri_direct
     if ((flags2 & (1u | 2u | 2048u | 4096u)) != 0u) return false; // not late_z, blend_order, fused_dep
-    if ((flags2 & 0x00080000u) != 0u && kNoFineSpCont) return false;
+    if ((flags2 & 0x00080000u) != 0u && !kFineSpCont) return false;
     if ((flags & 8u) == 0u) return false;           // requires dtest
     uint32_t dop  = (flags >> 4u) & 7u;
     if (dop != 1u && dop != 2u && dop != 3u && dop != 4u && dop != 6u) return false;

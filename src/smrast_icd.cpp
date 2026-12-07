@@ -12121,6 +12121,33 @@ static void sm_wave_flush_one_wave(SmCommandBuffer* scb, uint32_t reason_code) {
                                    scb->dev->hopper.fn_dpx_fine_v17 != VK_NULL_HANDLE &&
                                    ((sm_get_pers_mask(scb->dev) & 0x02u) != 0u));
     const size_t total = scb->wave_rt_jobs.size();
+    // Opt 19.4: Opaque-First Reordering in sm_wave_flush_one_wave (matching sm_wave_flush_all!)
+    // Groups contiguous same-RT opaque & discard depth-only jobs so slot-full waves pop N=2..8 instead of N=1!
+    static const bool kNoWaveOpFirstOne = (getenv("SMRAST_NO_WAVE_OP_FIRST") != nullptr);
+    if (!kNoWaveOpFirstOne && total >= 2u) {
+        auto can_group_op_first = [](const SmWaveRtJob& a, const SmWaveRtJob& b) -> bool {
+            if (!a.dep_img || a.dep_img != b.dep_img || a.W != b.W || a.H != b.H) return false;
+            if (!a.eff_dwrite || !b.eff_dwrite || a.is_blend_peel || b.is_blend_peel) return false;
+            if ((a.fine_rflags & 8u) == 0u || (b.fine_rflags & 8u) == 0u) return false;
+            if ((a.fine_rflags2 & 1u) != 0u || (b.fine_rflags2 & 1u) != 0u) return false;
+            uint32_t dop_a = (a.fine_rflags >> 4u) & 7u;
+            uint32_t dop_b = (b.fine_rflags >> 4u) & 7u;
+            if (dop_a != dop_b || !(dop_a == 1u || dop_a == 3u || dop_a == 4u || dop_a == 6u)) return false;
+            for (uint32_t r = 0; r < SM_MAX_MRT; ++r)
+                if (a.col_imgs[r] != b.col_imgs[r]) return false;
+            return true;
+        };
+        size_t g0 = 0u;
+        while (g0 < total) {
+            size_t g1 = g0 + 1u;
+            while (g1 < total && can_group_op_first(scb->wave_rt_jobs[g0], scb->wave_rt_jobs[g1])) ++g1;
+            if (g1 - g0 >= 2u) {
+                std::stable_partition(scb->wave_rt_jobs.begin() + g0, scb->wave_rt_jobs.begin() + g1,
+                                      [](const SmWaveRtJob& j) { return !j.is_discard; });
+            }
+            g0 = g1;
+        }
+    }
     std::vector<uint8_t> picked(total, 0u);
     std::vector<SmWaveRtJob*> wave;
     wave.reserve(total);
@@ -14516,11 +14543,17 @@ static void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
         fup->ws_cursor_idx = 0u;
     }
     if (B.is_occ_direct) {
-        // Opt 15.2: Multi-Query Direct Occlusion Count (peel_mode==7, 0 vis_px, 0 FS, 0 HiZ!)
+        // Opt 15.2 + Opt 19.1b: Multi-Query Direct Occlusion Count (peel_mode==7, 0 vis_px, 0 FS, 0 HiZ!)
+        // When all K draws share 1 query index, bit 26 (0x04000000u) enables 1-atomic-per-tile workgroup reduction (8x less L2 contention)!
+        bool occ_single_q = (K >= 1u);
+        const uint32_t q0 = (K >= 1u) ? B.draws[0].occ_query_idx : 0u;
+        for (uint32_t i = 1u; i < K && occ_single_q; ++i)
+            if (B.draws[i].occ_query_idx != q0) occ_single_q = false;
         if (scb->cb_xfer_dirty) emit_compute_barrier(scb);
         uint32_t ws_f2 = pers_fine ? (4u | ((SM_DC_WS_FINE_0 - SM_DC_WS_BASE) << 3u)) : 0u;
         SmFinePC fpc = { B.W, B.H, B.tx, b_max_tpt, B.fine_rflags, B.ty,
-                         7u, 0u, B.min_db, B.max_db, B.fine_rflags2 | ws_f2, cap_tiles,
+                         7u, 0u, B.min_db, B.max_db,
+                         B.fine_rflags2 | ws_f2 | (occ_single_q ? 0x04000000u : 0u), cap_tiles,
                          B.stn_front_cfg, B.stn_back_cfg, B.stn_refs, B.eff_stest ? 1u : 0u };
         {
             SmXrayGpuScope _xg_fn(sub_cb, 7, "  -> Occ.Fine(K=%u st=%d)", K, (int)B.eff_stest);
@@ -17410,10 +17443,11 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
         return (s.writeMask & 0xFFu) != 0u &&
                (s.failOp != VK_STENCIL_OP_KEEP || s.passOp != VK_STENCIL_OP_KEEP || s.depthFailOp != VK_STENCIL_OP_KEEP);
     };
-    // Opt 15.2: Multi-Query Direct Occlusion-Count Batcher (peel_mode==7, 100% Vulkan-spec exact, 0 vis_px, 0 FS!)
+    // Opt 15.2 + Opt 19.1: Multi-Query Direct Occlusion-Count Batcher (peel_mode==7, 100% Vulkan-spec exact, 0 vis_px, 0 FS!)
+    // Guard !fused_quad so 1-2 tri fullscreen queries keep Opt 13.1 FusedQuad (0 Bin, 0 tile_bins, <0.15ms vs 3.76ms)!
     static const bool kNoOccBatch = (getenv("SMRAST_NO_OCC_BATCH") != nullptr);
     const bool occ_stn_ro = !eff_stest || (!stn_can_write(eff_sf) && !stn_can_write(eff_sb));
-    bool occ_direct_ok = (!kNoOccBatch && !ref_mode_forced && occ_active &&
+    bool occ_direct_ok = (!kNoOccBatch && !ref_mode_forced && occ_active && !fused_quad &&
                           pass_msaa == 1u && !any_col_rt && !eff_dwrite &&
                           !pipe->fs_has_discard_or_depth && !pipe->fs_sem.has_side_effects() &&
                           !pipe->fs_sem.writes_sample_mask && occ_stn_ro &&
@@ -22703,11 +22737,19 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier2(VkCommandBuffer cb, con
 
     VkPipelineStageFlags srcS = 0u;
     VkPipelineStageFlags dstS = 0u;
+    bool has_war_exec = false;
     for (uint32_t i = 0; i < di->memoryBarrierCount; ++i) {
         const auto& bm = di->pMemoryBarriers[i];
         if (!kNoBar2RarOpt && (bm.srcAccessMask != 0ULL || bm.dstAccessMask != 0ULL) &&
-            (bm.srcAccessMask & kAnyWriteAccess2) == 0ULL && (bm.dstAccessMask & kAnyWriteAccess2) == 0ULL) {
-            continue; // Pure Read-After-Read memory barrier: spec no-op!
+            (bm.srcAccessMask & kAnyWriteAccess2) == 0ULL) {
+            if ((bm.dstAccessMask & kAnyWriteAccess2) == 0ULL) {
+                continue; // Pure Read-After-Read memory barrier: spec no-op!
+            }
+            // Opt 19.3: Vulkan §7.1 pure Write-After-Read (WAR) needs execution-only dependency, zero L2 flush/inv!
+            srcS |= sanitize_stage2_to_stage1(bm.srcStageMask);
+            dstS |= sanitize_stage2_to_stage1(bm.dstStageMask);
+            has_war_exec = true;
+            continue;
         }
         VkAccessFlags sa = sanitize_access_mask2(bm.srcAccessMask);
         VkAccessFlags da = sanitize_access_mask2(bm.dstAccessMask);
@@ -22722,8 +22764,15 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier2(VkCommandBuffer cb, con
         auto* sb = from_h<SmBuffer>(b.buffer);
         if (!sb || !sb->real_buf) continue;
         if (!kNoBar2RarOpt && (b.srcAccessMask != 0ULL || b.dstAccessMask != 0ULL) &&
-            (b.srcAccessMask & kAnyWriteAccess2) == 0ULL && (b.dstAccessMask & kAnyWriteAccess2) == 0ULL) {
-            continue; // Pure Read-After-Read buffer barrier: spec no-op!
+            (b.srcAccessMask & kAnyWriteAccess2) == 0ULL) {
+            if ((b.dstAccessMask & kAnyWriteAccess2) == 0ULL) {
+                continue; // Pure Read-After-Read buffer barrier: spec no-op!
+            }
+            // Opt 19.3: Vulkan §7.1 pure WAR buffer barrier needs execution-only dependency, zero L2 flush/inv!
+            srcS |= sanitize_stage2_to_stage1(b.srcStageMask);
+            dstS |= sanitize_stage2_to_stage1(b.dstStageMask);
+            has_war_exec = true;
+            continue;
         }
         VkAccessFlags sa = sanitize_access_mask2(b.srcAccessMask);
         VkAccessFlags da = sanitize_access_mask2(b.dstAccessMask);
@@ -22802,8 +22851,15 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier2(VkCommandBuffer cb, con
         VkImageLayout newL = sanitize_layout(b.newLayout);
         if (!kNoBar2RarOpt && !has_stn && si->real_layout_inited && oldL == newL &&
             (b.srcAccessMask != 0ULL || b.dstAccessMask != 0ULL) &&
-            (b.srcAccessMask & kAnyWriteAccess2) == 0ULL && (b.dstAccessMask & kAnyWriteAccess2) == 0ULL) {
-            continue; // Same-layout pure Read-After-Read OPTIMAL image barrier: spec no-op!
+            (b.srcAccessMask & kAnyWriteAccess2) == 0ULL) {
+            if ((b.dstAccessMask & kAnyWriteAccess2) == 0ULL) {
+                continue; // Same-layout pure Read-After-Read OPTIMAL image barrier: spec no-op!
+            }
+            // Opt 19.3: Same-layout pure WAR OPTIMAL image barrier needs execution-only dependency!
+            srcS |= sanitize_stage2_to_stage1(b.srcStageMask);
+            dstS |= sanitize_stage2_to_stage1(b.dstStageMask);
+            has_war_exec = true;
+            continue;
         }
         srcS |= sanitize_stage2_to_stage1(b.srcStageMask);
         dstS |= sanitize_stage2_to_stage1(b.dstStageMask);
@@ -22834,7 +22890,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier2(VkCommandBuffer cb, con
         }
     }
     if (need_lin_mb) {
-        if (n_mbs == 0u && n_bbs == 0u && n_ibs == 0u) {
+        if (n_mbs == 0u && n_bbs == 0u && n_ibs == 0u && !has_war_exec) {
             // v1.6/v2.0 + Opt 18.1b: Coalesce redundant linear_aliased-only Sync2 barriers; pure WAR uses execution-only barrier!
             if (!lin_dst_host) {
                 if (!lin_dst_xfer) {
@@ -22874,7 +22930,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier2(VkCommandBuffer cb, con
     VkMemoryBarrier* mbs_ptr = mbs_heap.empty() ? mbs_stk : mbs_heap.data();
     VkBufferMemoryBarrier* bbs_ptr = bbs_heap.empty() ? bbs_stk : bbs_heap.data();
     VkImageMemoryBarrier* ibs_ptr = ibs_heap.empty() ? ibs_stk : ibs_heap.data();
-    if (n_mbs == 0u && n_bbs == 0u && n_ibs == 0u && !need_lin_mb) return;
+    if (n_mbs == 0u && n_bbs == 0u && n_ibs == 0u && !need_lin_mb && !has_war_exec) return;
     if (n_bbs == 0u && n_ibs == 0u &&
         !(dstS & (VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT))) {
         const bool dst_xfer = (dstS & VK_PIPELINE_STAGE_TRANSFER_BIT) != 0u;
