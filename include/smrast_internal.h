@@ -1398,7 +1398,8 @@ struct SmDevice {
     };
     std::unordered_map<VkBufferView, SmBufViewMeta> buf_view_meta;
     std::atomic<uint64_t> ds_dyn_ubo_gen{1};                          // v2.0: invalidates per-CB lock-free dyn UBO MRU
-    std::atomic<uint64_t> ds_res_gen{1};                              // v1.3f: invalidates per-CB lock-free material MRU cache
+    std::atomic<uint64_t> ds_res_gen{1};                              // v1.3f: invalidates fast_ind & legacy checks
+    std::atomic<uint64_t> ds_destroy_gen{1};                          // Opt 25.2: bumped ONLY on resource destruction (lock-free per-DS mat_cache!)
     struct SmDsBufRange {
         VkBuffer     buf = VK_NULL_HANDLE;
         VkDeviceSize off = 0;
@@ -1425,7 +1426,8 @@ struct SmDevice {
         bool mat_cached = false;
         bool dyn_cached = false;
         uint8_t fast_flags = 0u; // bit0=imgs_ovf, bit1=bufs_ovf, bit2=has_stor_img, bit5=has_any_img, bit6=has_any_buf
-        void clear() { res.clear(); dyn.clear(); imgs.clear(); bufs.clear(); res_bmask = 0ULL; buf_bmask = 0ULL; has_storage_img = false; imgs_overflow = false; bufs_overflow = false; mat_cached = false; dyn_cached = false; fast_flags = 0u; }
+        std::atomic<uint64_t> res_gen{1ULL}; // Opt 25.2: per-DS lock-free mat_cache invalidation generation
+        void clear() { res.clear(); dyn.clear(); imgs.clear(); bufs.clear(); res_bmask = 0ULL; buf_bmask = 0ULL; has_storage_img = false; imgs_overflow = false; bufs_overflow = false; mat_cached = false; dyn_cached = false; fast_flags = 0u; res_gen.fetch_add(1ULL, std::memory_order_release); }
     };
     // DX12 Opt Pack v7.1: Lock-free O(1) open-addressed seqlock cache for hot bindless/heap VkDescriptorSets
     // (eliminates global dev->mtx contention across 16k+ vkd3d-proton vkUpdateDescriptorSets / vkCopyDescriptorSets / frame!)
@@ -1882,17 +1884,19 @@ struct SmCommandBuffer {
         uint8_t  is_vs;
     };
     struct SmMatCacheEntry {
-        uint64_t gen = 0;
+        uint64_t destroy_gen = 0;
         const SmPipeline* pipe = nullptr;
         uint32_t set_mask = 0;
         VkDescriptorSet sets[4] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+        SmDevice::SmDsMeta* set_metas[4] = {nullptr, nullptr, nullptr, nullptr};
+        uint64_t set_gens[4] = {0, 0, 0, 0};
         bool ok = false;
         bool has_vs_bl = false;
         uint8_t dyn_count = 0;
         SmMatCacheDynSlot dyn[16];
         SmBindlessMatEntry base_entry{};
     };
-    static constexpr uint32_t MAT_CACHE_SIZE = 128u;
+    static constexpr uint32_t MAT_CACHE_SIZE = 512u; // Opt 25.2: 512-entry lock-free per-DS-gen material cache
     uint64_t mat_mru_gen = 0;
     std::unique_ptr<SmMatCacheEntry[]> mat_cache;
 

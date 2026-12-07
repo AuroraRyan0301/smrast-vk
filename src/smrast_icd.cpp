@@ -2718,6 +2718,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_DestroyBuffer(VkDevice d, VkBuffer b, const
         sb->live_bviews.clear();
         dev->idx_cache_bufs.erase(std::remove(dev->idx_cache_bufs.begin(), dev->idx_cache_bufs.end(), sb), dev->idx_cache_bufs.end());
         dev->ds_res_gen.fetch_add(1, std::memory_order_release);
+        dev->ds_destroy_gen.fetch_add(1, std::memory_order_release);
         dev->ds_dyn_ubo_gen.fetch_add(1, std::memory_order_release);
     }
     dev->fn.DestroyBuffer(dev->real_dev, sb->real_buf, nullptr);
@@ -3621,6 +3622,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_DestroyImageView(VkDevice d, VkImageView v,
         // v2.0 O(1) invalidation (zero O(N) scan of ds_res_bindings!)
         dev->live_iview_id.erase(sv->real_view);
         dev->ds_res_gen.fetch_add(1, std::memory_order_release);
+        dev->ds_destroy_gen.fetch_add(1, std::memory_order_release);
     }
     dev->fn.DestroyImageView(dev->real_dev, sv->real_view, nullptr);
     delete sv;
@@ -3650,6 +3652,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_DestroySampler(VkDevice d, VkSampler s, con
                 dev->rast.bl_tex_samp_keys.erase(sit);
             }
             dev->ds_res_gen.fetch_add(1, std::memory_order_release);
+            dev->ds_destroy_gen.fetch_add(1, std::memory_order_release);
         }
     }
     dev->fn.DestroySampler(dev->real_dev, s, a);
@@ -4193,12 +4196,9 @@ static inline void sm_cleanup_ds_locked(SmDevice* dev, VkDescriptorSet ds) {
     if (it != dev->ds_meta_map.end()) {
         SmDevice::SmDsMeta* m = it->second;
         dev->ds_meta_map.erase(it);
-        if (dev->ds_meta_free.size() < 4096u) {
-            m->clear();
-            dev->ds_meta_free.push_back(m);
-        } else {
-            delete m;
-        }
+        // Opt 25.2: Keep SmDsMeta alive in free-list until vkDestroyDevice so lock-free per-DS mat_cache pointers never dangle!
+        m->clear();
+        dev->ds_meta_free.push_back(m);
     }
 }
 static inline bool sm_record_ds_res_in_meta(SmDevice::SmDsMeta* m, uint32_t binding, const SmDsResourceRec& rec) {
@@ -4208,6 +4208,7 @@ static inline bool sm_record_ds_res_in_meta(SmDevice::SmDsMeta* m, uint32_t bind
         if ((m->res_bmask & bit) == 0ULL) {
             m->res_bmask |= bit;
             m->res.push_back({binding, rec});
+            m->res_gen.fetch_add(1ULL, std::memory_order_release);
             return was_cached;
         }
     }
@@ -4215,10 +4216,12 @@ static inline bool sm_record_ds_res_in_meta(SmDevice::SmDsMeta* m, uint32_t bind
         if (e.binding == binding) {
             if (memcmp(&e.rec, &rec, sizeof(rec)) == 0) return false;
             e.rec = rec;
+            m->res_gen.fetch_add(1ULL, std::memory_order_release);
             return was_cached;
         }
     }
     m->res.push_back({binding, rec});
+    m->res_gen.fetch_add(1ULL, std::memory_order_release);
     return was_cached;
 }
 static inline bool sm_record_ds_dyn_in_meta(SmDevice::SmDsMeta* m, uint32_t binding, const SmDsBufBinding& rec) {
@@ -7926,6 +7929,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_DestroyBufferView(VkDevice d, VkBufferView 
             }
             if (was_reg) {
                 dev->ds_res_gen.fetch_add(1, std::memory_order_release);
+                dev->ds_destroy_gen.fetch_add(1, std::memory_order_release);
             }
         }
     }
@@ -9117,6 +9121,31 @@ static void sm_begin_pass_clear_mrt(SmCommandBuffer* scb, SmImage* col_imgs[SM_M
     sm_cb_mark_comp(scb);
 }
 
+static void sm_sync_audit_rec(const char* dir, const SmImage* img) {
+    static const bool kSyncAudit = (getenv("SMRAST_SYNC_AUDIT") != nullptr);
+    if (!__builtin_expect(kSyncAudit, 0) || !img) return;
+    static std::mutex s_mtx;
+    static std::unordered_map<std::string, uint32_t> s_cnt;
+    static uint32_t s_tot = 0u;
+    char key[96];
+    snprintf(key, sizeof(key), "%s %ux%u fmt=%d m=%u l=%u t=%d u=0x%x ag=%d",
+             dir, img->extent.width, img->extent.height, (int)img->format,
+             img->mip_levels, img->array_layers, (int)img->image_type,
+             (unsigned)img->usage, (int)sm_img_always_general(img));
+    std::lock_guard<std::mutex> lk(s_mtx);
+    s_cnt[key]++;
+    if ((++s_tot % 4000u) == 0u) {
+        std::vector<std::pair<uint32_t, std::string>> v;
+        v.reserve(s_cnt.size());
+        for (const auto& kv : s_cnt) v.push_back({kv.second, kv.first});
+        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b){ return a.first > b.first; });
+        fprintf(stderr, "[SmSyncAudit] total=%u top12:\n", s_tot);
+        for (size_t i = 0; i < v.size() && i < 12u; ++i)
+            fprintf(stderr, "  %6u | %s\n", v[i].first, v[i].second.c_str());
+        fflush(stderr);
+    }
+}
+
 static void sm_sync_image_to_attach(SmCommandBuffer* scb, SmImage* img, VkImageLayout cur_layout, uint32_t mip = 0, uint32_t layer = 0) {
     if (!img || !img->real_img || img->extent.width == 0 || img->extent.height == 0) return;
     if (img->linear_aliased) {
@@ -9130,6 +9159,7 @@ static void sm_sync_image_to_attach(SmCommandBuffer* scb, SmImage* img, VkImageL
     }
     sm_wave_flush_if_img(scb, img);
     if (g_sm_prof_en) g_sm_prof.sync_i2a.fetch_add(1, std::memory_order_relaxed);
+    sm_sync_audit_rec("I2A", img);
     SM_GRAPH("SYNC_I2A(cb=%p img=%p %ux%u lay=%u/%u mip=%u)",
              (void*)scb, (void*)img, img->extent.width >> mip, img->extent.height >> mip, layer, img->array_layers, mip);
     SmXrayGpuScope _xg_i2a(scb, 5, "SyncI2A(%ux%u fmt=%d m=%u/%u l=%u/%u t=%d)",
@@ -9216,6 +9246,7 @@ static void sm_sync_images_to_attach_batch(SmCommandBuffer* scb, const SmI2AJob*
         return;
     }
     if (g_sm_prof_en) g_sm_prof.sync_i2a.fetch_add(n, std::memory_order_relaxed);
+    for (uint32_t ii = 0u; ii < n; ++ii) sm_sync_audit_rec("I2A", active[ii].img);
     SmXrayGpuScope _xg_i2a(scb, 5, "SyncI2ABatch(n=%u %ux%u fmt=%d)",
                            n, active[0].img->extent.width >> active[0].mip,
                            active[0].img->extent.height >> active[0].mip, (int)active[0].img->format);
@@ -9334,6 +9365,7 @@ static void sm_sync_attach_to_image(SmCommandBuffer* scb, SmImage* img, VkImageL
     }
     sm_wave_flush_if_img(scb, img);
     if (g_sm_prof_en) g_sm_prof.sync_a2i.fetch_add(1, std::memory_order_relaxed);
+    sm_sync_audit_rec("A2I", img);
     uint32_t mw = std::max(1u, img->extent.width >> mip);
     uint32_t mh = std::max(1u, img->extent.height >> mip);
     bool is_3d = (img->image_type == VK_IMAGE_TYPE_3D);
@@ -9398,6 +9430,7 @@ static void sm_sync_attaches_batch(SmCommandBuffer* scb, const SmSyncJob* jobs, 
     }
     auto* dev = scb->dev;
     if (g_sm_prof_en) g_sm_prof.sync_a2i.fetch_add(count, std::memory_order_relaxed);
+    for (uint32_t ii = 0u; ii < count; ++ii) sm_sync_audit_rec("A2I", jobs[ii].sm_img);
     SM_GRAPH("SYNC_A2I(cb=%p n=%u %ux%u dst0=%p lay0=%u mip0=%u)",
              (void*)scb, count, jobs[0].mw, jobs[0].mh, (void*)jobs[0].dst_img, jobs[0].layer, jobs[0].mip);
     SmXrayGpuScope _xg_a2i(scb, 4, "SyncA2I(n=%u %ux%u fmt=%d m=%u/%u l=%u/%u t=%d)",
@@ -10935,7 +10968,8 @@ static bool sm_pack_bindless_mat_entry(SmDevice* dev, SmCommandBuffer* scb, cons
         return true;
     }
 
-    // v2.0 Lock-free per-CB 512-entry Dynamic-Offset-Aware Bindless Material Cache (zero per-draw slot loops!)
+    // Opt 25.2: Lock-free per-CB 512-entry Per-DS-Gen Dynamic-Offset-Aware Bindless Material Cache
+    // (survives unrelated w16 descriptor updates & frame boundaries with ZERO dev->mtx locks!)
     uint32_t bl_smask = pipe->all_bindless_set_mask;
     bool can_mru = ((bl_smask & ~0xFu) == 0u);
     if (can_mru) {
@@ -10943,7 +10977,7 @@ static bool sm_pack_bindless_mat_entry(SmDevice* dev, SmCommandBuffer* scb, cons
             if ((bl_smask & (1u << s)) && scb->gfx_push_descs[s].active) { can_mru = false; break; }
         }
     }
-    uint64_t cur_gen = dev->ds_res_gen.load(std::memory_order_acquire) + 1ULL;
+    uint64_t cur_dgen = dev->ds_destroy_gen.load(std::memory_order_acquire);
     const uint32_t eff_smask = scb->gfx_set_mask & bl_smask;
     uint32_t mc_idx = 0u;
     if (can_mru) {
@@ -10959,13 +10993,17 @@ static bool sm_pack_bindless_mat_entry(SmDevice* dev, SmCommandBuffer* scb, cons
         }
         mc_idx = (uint32_t)((mh ^ (mh >> 16) ^ (mh >> 32)) & (SmCommandBuffer::MAT_CACHE_SIZE - 1u));
         const auto& ce = scb->mat_cache[mc_idx];
-        if (ce.gen == cur_gen && ce.pipe == pipe && ce.set_mask == eff_smask) {
+        if (ce.ok && ce.destroy_gen == cur_dgen && ce.pipe == pipe && ce.set_mask == eff_smask) {
             bool hit = true;
             for (uint32_t s = 0; s < 4u; ++s) {
-                if ((eff_smask & (1u << s)) && ce.sets[s] != scb->gfx_sets[s]) { hit = false; break; }
+                if (eff_smask & (1u << s)) {
+                    if (ce.sets[s] != scb->gfx_sets[s] || !ce.set_metas[s] ||
+                        ce.set_metas[s]->res_gen.load(std::memory_order_acquire) != ce.set_gens[s]) {
+                        hit = false; break;
+                    }
+                }
             }
             if (hit) {
-                if (!ce.ok) return false;
                 memcpy(&out, &ce.base_entry, copy_full_mat ? sizeof(SmBindlessMatEntry) : offsetof(SmBindlessMatEntry, vs_ubo_lo));
                 for (uint32_t di = 0; di < ce.dyn_count; ++di) {
                     const auto& d = ce.dyn[di];
@@ -11023,8 +11061,7 @@ static bool sm_pack_bindless_mat_entry(SmDevice* dev, SmCommandBuffer* scb, cons
             uint32_t s = (uint32_t)__builtin_ctz(sm);
             sm &= (sm - 1u);
             if (s < 16u && scb->gfx_sets[s] != VK_NULL_HANDLE) {
-                auto it = dev->ds_meta_map.find(scb->gfx_sets[s]);
-                if (it != dev->ds_meta_map.end()) set_metas[s] = it->second;
+                set_metas[s] = sm_find_ds_meta_locked(dev, scb->gfx_sets[s]);
             }
         }
     }
@@ -11199,20 +11236,28 @@ static bool sm_pack_bindless_mat_entry(SmDevice* dev, SmCommandBuffer* scb, cons
         }
     }
     if (ok && cache_ok_entry && scb->mat_cache) {
+        auto& ce = scb->mat_cache[mc_idx];
         if (eff_smask) {
             if (!lk.owns_lock()) lk.lock();
             for (uint32_t s = 0; s < 4u; ++s) {
                 if ((eff_smask & (1u << s)) && scb->gfx_sets[s] != VK_NULL_HANDLE) {
                     auto* dm = set_metas[s] ? set_metas[s] : sm_get_or_alloc_ds_meta_locked(dev, scb->gfx_sets[s]);
                     dm->mat_cached = true;
+                    ce.sets[s] = scb->gfx_sets[s];
+                    ce.set_metas[s] = dm;
+                    ce.set_gens[s] = dm->res_gen.load(std::memory_order_acquire);
+                } else {
+                    ce.sets[s] = VK_NULL_HANDLE;
+                    ce.set_metas[s] = nullptr;
+                    ce.set_gens[s] = 0ULL;
                 }
             }
+        } else {
+            for (uint32_t s = 0; s < 4u; ++s) { ce.sets[s] = VK_NULL_HANDLE; ce.set_metas[s] = nullptr; ce.set_gens[s] = 0ULL; }
         }
-        auto& ce = scb->mat_cache[mc_idx];
-        ce.gen = cur_gen;
+        ce.destroy_gen = dev->ds_destroy_gen.load(std::memory_order_acquire);
         ce.pipe = pipe;
         ce.set_mask = eff_smask;
-        for (uint32_t s = 0; s < 4u; ++s) ce.sets[s] = (eff_smask & (1u << s)) ? scb->gfx_sets[s] : VK_NULL_HANDLE;
         ce.ok = true;
         ce.has_vs_bl = copy_full_mat;
         ce.dyn_count = (uint8_t)dyn_n;
@@ -22976,8 +23021,18 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier2(VkCommandBuffer cb, con
     static const bool kBarProf = (getenv("SMRAST_BAR_PROF") != nullptr);
     if (__builtin_expect(kBarProf, 0)) {
         static std::atomic<uint64_t> bp_emit{0}, bp_mb{0}, bp_bb{0}, bp_ib{0}, bp_ib_same{0}, bp_war{0}, bp_lin{0};
+        static std::atomic<uint64_t> bp_mb_cs{0}, bp_mb_cs_nobda{0}, bp_mb_xfer{0};
         bp_emit.fetch_add(1, std::memory_order_relaxed);
-        if (n_mbs) bp_mb.fetch_add(1, std::memory_order_relaxed);
+        if (n_mbs) {
+            bp_mb.fetch_add(1, std::memory_order_relaxed);
+            if (n_bbs == 0u && n_ibs == 0u && srcS == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT && dstS == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) {
+                bp_mb_cs.fetch_add(1, std::memory_order_relaxed);
+                if (!scb->cur_comp_pipe || scb->cur_comp_pipe->bda_write_mode == 0u)
+                    bp_mb_cs_nobda.fetch_add(1, std::memory_order_relaxed);
+            } else if ((srcS | dstS) & VK_PIPELINE_STAGE_TRANSFER_BIT) {
+                bp_mb_xfer.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         if (n_bbs) bp_bb.fetch_add(1, std::memory_order_relaxed);
         if (n_ibs) {
             bp_ib.fetch_add(1, std::memory_order_relaxed);
@@ -22989,8 +23044,11 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier2(VkCommandBuffer cb, con
         if (need_lin_mb) bp_lin.fetch_add(1, std::memory_order_relaxed);
         uint64_t n_e = bp_emit.load(std::memory_order_relaxed);
         if ((n_e % 20000ULL) == 0ULL) {
-            fprintf(stderr, "[SmBar2-PROF] emit=%llu (mb=%llu bb=%llu ib=%llu[sameLay=%llu] warOnly=%llu linMb=%llu)\n",
+            fprintf(stderr, "[SmBar2-PROF] emit=%llu (mb=%llu[cs2cs=%llu nobda=%llu xfer=%llu] bb=%llu ib=%llu[sameLay=%llu] warOnly=%llu linMb=%llu)\n",
                     (unsigned long long)n_e, (unsigned long long)bp_mb.load(std::memory_order_relaxed),
+                    (unsigned long long)bp_mb_cs.load(std::memory_order_relaxed),
+                    (unsigned long long)bp_mb_cs_nobda.load(std::memory_order_relaxed),
+                    (unsigned long long)bp_mb_xfer.load(std::memory_order_relaxed),
                     (unsigned long long)bp_bb.load(std::memory_order_relaxed), (unsigned long long)bp_ib.load(std::memory_order_relaxed),
                     (unsigned long long)bp_ib_same.load(std::memory_order_relaxed), (unsigned long long)bp_war.load(std::memory_order_relaxed),
                     (unsigned long long)bp_lin.load(std::memory_order_relaxed));

@@ -58,14 +58,14 @@ static const char* kPtxDpxFineV17 = R"PTX(
 .maxntid 256, 1, 1
 .minnctapersm 4
 {
-    .shared .align 16 .b8 s_e0[2048];     // 128 * 16B
-    .shared .align 16 .b8 s_e1[2048];     // 128 * 16B
-    .shared .align 16 .b8 s_e2[2048];     // 128 * 16B
-    .shared .align 16 .b8 s_zinv[2048];   // 128 * 16B
-    .shared .align 4  .u32 s_tid_tl[128]; // 512B
-    .shared .align 4  .u32 s_mb[128];     // 512B: cx0|(cx1<<4)|(cy0<<8)|(cy1<<12)|(mat_id<<16)
-    .shared .align 4  .u32 s_tkey[128];   // 512B: tri_best_key for pre-edge early-Z reject
-    .shared .align 4  .u32 s_sub[32];     // 128B: 8 sub-tiles x 4 uint32 words
+    .shared .align 16 .b8 s_e0[4096];     // Opt 25.1: 256 * 16B (full-CTA 8-warp cooperative loader!)
+    .shared .align 16 .b8 s_e1[4096];     // 256 * 16B
+    .shared .align 16 .b8 s_e2[4096];     // 256 * 16B
+    .shared .align 16 .b8 s_zinv[4096];   // 256 * 16B
+    .shared .align 4  .u32 s_tid_tl[256]; // 1024B
+    .shared .align 4  .u32 s_mb[256];     // 1024B: cx0|(cx1<<4)|(cy0<<8)|(cy1<<12)|(mat_id<<16)
+    .shared .align 4  .u32 s_tkey[256];   // 1024B: tri_best_key for pre-edge early-Z reject
+    .shared .align 4  .u32 s_sub[64];     // 256B: 8 sub-tiles x 8 uint32 words (256 tris)
     .shared .align 4  .u32 s_valid_cnt;
     .shared .align 4  .u32 s_work_idx;
     .shared .align 4  .u32 s_tile_zmin;
@@ -346,7 +346,7 @@ CHK_SMALL_DIRECT:
     @!%p12 bra LOAD_PIXEL_STATE;
     setp.eq.u32 %p1, %r9, 0;
     @%p1 st.shared.u32 [s_valid_cnt], 0;
-    setp.lt.u32 %p1, %r9, 32;
+    setp.lt.u32 %p1, %r9, 64;
     @!%p1 bra STD_CLR_BAR;
         shl.b32 %r31, %r9, 2; mov.u32 %r32, s_sub; add.u32 %r32, %r32, %r31; st.shared.u32 [%r32], 0;
 STD_CLR_BAR:
@@ -418,10 +418,10 @@ STD_CLR_BAR:
         mov.u32 %r64, %r52;
 STD_RY:
         setp.gt.u32 %p1, %r64, %r53; @%p1 bra STD_LOAD_BAR;
-        shl.b32 %r65, %r64, 3; add.u32 %r65, %r65, %r61; shl.b32 %r65, %r65, 2;
+        shl.b32 %r65, %r64, 4; add.u32 %r65, %r65, %r61; shl.b32 %r65, %r65, 2;
         mov.u32 %r66, s_sub; add.u32 %r66, %r66, %r65;
         @%p2 atom.shared.or.b32 %r67, [%r66+0],  %r62;
-        @%p3 atom.shared.or.b32 %r67, [%r66+16], %r62;
+        @%p3 atom.shared.or.b32 %r67, [%r66+32], %r62;
         add.u32 %r64, %r64, 1;
         bra STD_RY;
 STD_LOAD_BAR:
@@ -555,35 +555,32 @@ HIZ_BAR2:
 
 HIZ_DONE:
     mul.lo.u32 %r38, %r19, %r4;   // bin_base = tile_id * max_tris
-    add.u32 %r27, %r22, 127; shr.u32 %r27, %r27, 7; // n_batches (BATCH=128)
+    add.u32 %r27, %r22, 255; shr.u32 %r27, %r27, 8; // Opt 25.1: n_batches (BATCH=256)
     @%p12 mov.u32 %r27, 1;
     mov.u32 %r39, 0;              // bi = 0
     mov.u32 %r15, 0;              // tightened = 0
 
     // =========================================================================
-    // BATCH LOOP (BATCH = 128, 4-warp ballot compaction + 8x4 sub-tile bitmask, ~10 KB SMEM!)
+    // BATCH LOOP (Opt 25.1: BATCH = 256, 8-warp full-CTA ballot compaction, ~19.8 KB SMEM = 4 CTAs/SM!)
     // =========================================================================
 BATCH_LOOP:
     setp.ge.u32 %p1, %r39, %r27;
     @%p1 bra OUTPUT_PHASE;
     @%p12 bra START_PIXELS;
 
-    shl.b32 %r40, %r39, 7;        // base = bi * 128
+    shl.b32 %r40, %r39, 8;        // base = bi * 256
     sub.u32 %r41, %r22, %r40;
-    min.u32 %r41, %r41, 128;      // count = min(128, total - base)
+    min.u32 %r41, %r41, 256;      // count = min(256, total - base)
 
     setp.eq.u32 %p1, %r9, 0;
     @%p1 st.shared.u32 [s_valid_cnt], 0;
-    setp.lt.u32 %p1, %r9, 32;
+    setp.lt.u32 %p1, %r9, 64;
     @!%p1 bra CLR_SUB_BAR;
         shl.b32 %r42, %r9, 2; mov.u32 %r43, s_sub; add.u32 %r43, %r43, %r42; st.shared.u32 [%r43], 0;
 CLR_SUB_BAR:
     bar.sync 0;
 
-    // Whole-warp uniform branch: warps 4..7 (lid >= 128) skip loader completely
-    setp.ge.u32 %p1, %r9, 128;
-    @%p1 bra LOAD_BAR;
-    // Warps 0..3 (lid < 128) ALL reconverge at BALLOT_COMPACT with %p29 = keep!
+    // Opt 25.1: All 8 warps (lid 0..255) cooperatively load/cull/setup 256 tris/batch!
     setp.lt.u32 %p29, %r9, %r41;
     @!%p29 bra BALLOT_COMPACT;
 
@@ -732,10 +729,10 @@ PACK_MB:
     mov.u32 %r64, %r52;
 SUB_RY:
     setp.gt.u32 %p1, %r64, %r53; @%p1 bra LOAD_BAR;
-    shl.b32 %r65, %r64, 3; add.u32 %r65, %r65, %r61; shl.b32 %r65, %r65, 2;
+    shl.b32 %r65, %r64, 4; add.u32 %r65, %r65, %r61; shl.b32 %r65, %r65, 2;
     mov.u32 %r66, s_sub; add.u32 %r66, %r66, %r65;
     @%p2 atom.shared.or.b32 %r67, [%r66+0],  %r62;
-    @%p3 atom.shared.or.b32 %r67, [%r66+16], %r62;
+    @%p3 atom.shared.or.b32 %r67, [%r66+32], %r62;
     add.u32 %r64, %r64, 1;
     bra SUB_RY;
 
@@ -747,11 +744,11 @@ LOAD_BAR:
 
 START_PIXELS:
     @!%p21 bra AFTER_PIXELS;
-    shl.b32 %r69, %r10, 4;
+    shl.b32 %r69, %r10, 5;
     mov.u32 %r70, s_sub; add.u32 %r70, %r70, %r69;
     mov.u32 %r71, 0;
 PH_LOOP:
-    setp.ge.u32 %p1, %r71, 4; @%p1 bra AFTER_PIXELS;
+    setp.ge.u32 %p1, %r71, 8; @%p1 bra AFTER_PIXELS;
     shl.b32 %r72, %r71, 2; add.u32 %r73, %r70, %r72;
     ld.shared.u32 %r74, [%r73];
     shl.b32 %r75, %r71, 5;
@@ -878,6 +875,10 @@ AFTER_PIXELS:
     add.u32 %r42, %r39, 1;
     setp.lt.u32 %p1, %r42, %r27;
     and.pred %p1, %p1, %p26;
+    // Opt 25.1: Tighten Hi-Z every 2nd 256-tri batch (512-tri cadence, 2x fewer Hi-Z redux barriers!)
+    and.b32 %r43, %r42, 1;
+    setp.eq.u32 %p2, %r43, 1;
+    and.pred %p1, %p1, %p2;
     @!%p1 bra SYNC_NEXT_BATCH;
 
     // 1-Cycle Hopper Hardware redux.sync Inter-Batch Live Hi-Z Tightening!
