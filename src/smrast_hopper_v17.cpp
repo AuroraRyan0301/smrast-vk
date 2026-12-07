@@ -3499,6 +3499,7 @@ static const char* kPtxDpxFineSp = R"PTX(
     setp.eq.u32 %p17, %r16, 4; setp.eq.u32 %p1, %r16, 6; or.pred %p17, %p17, %p1; // hiz_greater
     setp.eq.u32 %p18, %r16, 2;                                                     // hiz_equal
     setp.eq.u32 %p19, %r16, 1; setp.eq.u32 %p1, %r16, 4; or.pred %p19, %p19, %p1; // strict_op (LT or GT)
+    and.b32 %r31, %r7, 0x00040000; setp.ne.u32 %p29, %r31, 0;                      // sp_ovf_emit
 
     @!%p11 bra NON_PERS_TILE;
     // Persistent Work-Stealing setup
@@ -3658,6 +3659,7 @@ HIZ_READY:
     mov.u32 %r90,  0x00FFFFFF;         // packed m_pack1 = m3 | (m4<<8) | (m5<<16)
     setp.eq.u32 %p25, %r1, 0;          // exact has_more = false (zero false-positive overflow!)
     setp.eq.u32 %p26, %r1, 0;          // tail_filled = false (all sp_k slots not yet occupied)
+    setp.eq.u32 %p27, %r1, 0;          // tightened = false (Opt 15.1 inter-batch Hi-Z tightening)
 
     mul.lo.u32 %r38, %r19, %r4;        // bin_base = tile_id * max_tris
     add.u32 %r27, %r22, 127; shr.u32 %r27, %r27, 7; // n_batches = (total + 127) >> 7
@@ -3699,8 +3701,9 @@ CLR_SUB_BAR:
         min.f32 %f23, %f13, %f17; min.f32 %f23, %f23, %f21;
         max.f32 %f23, %f23, 0f00000000; min.f32 %f23, %f23, 0f3F800000; // tri_min_z
         mov.b32 %r47, %f23; and.b32 %r47, %r47, 0x7FFFFFFF;             // tri_best_key (LESS)
-        @%p19 setp.ge.f32 %p1, %f23, %f9;
-        @!%p19 setp.gt.f32 %p1, %f23, %f9;
+        not.pred %p2, %p27; and.pred %p2, %p19, %p2;                    // strict_op && !tightened
+        @%p2  setp.ge.f32 %p1, %f23, %f9;
+        @!%p2 setp.gt.f32 %p1, %f23, %f9;
         bra HIZ_DO_CULL;
 
 HIZ_CHK_GT:
@@ -3709,8 +3712,9 @@ HIZ_CHK_GT:
         max.f32 %f23, %f23, 0f00000000; min.f32 %f23, %f23, 0f3F800000; // tri_max_z
         mov.b32 %r45, %f23; and.b32 %r45, %r45, 0x7FFFFFFF;
         sub.u32 %r47, 0x3F800000, %r45;                                 // tri_best_key (GREATER)
-        @%p19 setp.le.f32 %p1, %f23, %f8;
-        @!%p19 setp.lt.f32 %p1, %f23, %f8;
+        not.pred %p2, %p27; and.pred %p2, %p19, %p2;                    // strict_op && !tightened
+        @%p2  setp.le.f32 %p1, %f23, %f8;
+        @!%p2 setp.lt.f32 %p1, %f23, %f8;
         bra HIZ_DO_CULL;
 
 HIZ_CHK_EQ:
@@ -4080,7 +4084,69 @@ AFTER_PIXELS:
     setp.ge.u32 %p1, %r39, %r27;
     @%p1 bra OUTPUT_PHASE; // skip final-batch bar.sync 0!
     bar.sync 0;
-    bra BATCH_LOOP;
+    // Opt 15.1: 1-Cycle Hopper redux.sync Inter-Batch Hi-Z Tightening for sp_discard (100% bit-exact!)
+    or.pred %p1, %p16, %p17;
+    @!%p1 bra BATCH_LOOP;
+    not.pred %p2, %p29;
+    or.pred  %p2, %p2, %p25;
+    and.pred %p2, %p2, %p26;            // can_tight = tail_filled && (!sp_ovf_emit || has_more)
+    selp.f32 %f10, %f5, %f3, %p2;       // tight_d = can_tight ? best_d : ref_d
+    max.f32 %f10, %f10, 0f00000000; min.f32 %f10, %f10, 0f3F800000;
+    mov.b32 %r31, %f10; and.b32 %r31, %r31, 0x7FFFFFFF;
+    @!%p16 bra SP_TIGHT_GT;
+        selp.u32 %r33, %r31, 0, %p20;
+        redux.sync.max.u32 %r35, %r33, 0xffffffff;
+        setp.ne.u32 %p1, %r11, 0;
+        @%p1 bra SP_TIGHT_LT_B1;
+            shl.b32 %r36, %r10, 2;
+            mov.u32 %r37, s_wzmax; add.u32 %r37, %r37, %r36; st.shared.u32 [%r37], %r35;
+SP_TIGHT_LT_B1:
+        bar.sync 0;
+        setp.ne.u32 %p1, %r9, 0;
+        @%p1 bra SP_TIGHT_LT_B2;
+            ld.shared.u32 %r35, [s_wzmax+0];
+            ld.shared.u32 %r37, [s_wzmax+4];  max.u32 %r35, %r35, %r37;
+            ld.shared.u32 %r37, [s_wzmax+8];  max.u32 %r35, %r35, %r37;
+            ld.shared.u32 %r37, [s_wzmax+12]; max.u32 %r35, %r35, %r37;
+            ld.shared.u32 %r37, [s_wzmax+16]; max.u32 %r35, %r35, %r37;
+            ld.shared.u32 %r37, [s_wzmax+20]; max.u32 %r35, %r35, %r37;
+            ld.shared.u32 %r37, [s_wzmax+24]; max.u32 %r35, %r35, %r37;
+            ld.shared.u32 %r37, [s_wzmax+28]; max.u32 %r35, %r35, %r37;
+            min.u32 %r35, %r29, %r35;
+            st.shared.u32 [s_tile_zmax], %r35;
+SP_TIGHT_LT_B2:
+        bar.sync 0;
+        ld.shared.u32 %r29, [s_tile_zmax];
+        mov.b32 %f9, %r29;
+        setp.ne.u32 %p27, %r1, 0;       // tightened = true
+        bra BATCH_LOOP;
+SP_TIGHT_GT:
+        selp.u32 %r32, %r31, 0x3F800000, %p20;
+        redux.sync.min.u32 %r34, %r32, 0xffffffff;
+        setp.ne.u32 %p1, %r11, 0;
+        @%p1 bra SP_TIGHT_GT_B1;
+            shl.b32 %r36, %r10, 2;
+            mov.u32 %r37, s_wzmin; add.u32 %r37, %r37, %r36; st.shared.u32 [%r37], %r34;
+SP_TIGHT_GT_B1:
+        bar.sync 0;
+        setp.ne.u32 %p1, %r9, 0;
+        @%p1 bra SP_TIGHT_GT_B2;
+            ld.shared.u32 %r34, [s_wzmin+0];
+            ld.shared.u32 %r36, [s_wzmin+4];  min.u32 %r34, %r34, %r36;
+            ld.shared.u32 %r36, [s_wzmin+8];  min.u32 %r34, %r34, %r36;
+            ld.shared.u32 %r36, [s_wzmin+12]; min.u32 %r34, %r34, %r36;
+            ld.shared.u32 %r36, [s_wzmin+16]; min.u32 %r34, %r34, %r36;
+            ld.shared.u32 %r36, [s_wzmin+20]; min.u32 %r34, %r34, %r36;
+            ld.shared.u32 %r36, [s_wzmin+24]; min.u32 %r34, %r34, %r36;
+            ld.shared.u32 %r36, [s_wzmin+28]; min.u32 %r34, %r34, %r36;
+            max.u32 %r34, %r28, %r34;
+            st.shared.u32 [s_tile_zmin], %r34;
+SP_TIGHT_GT_B2:
+        bar.sync 0;
+        ld.shared.u32 %r28, [s_tile_zmin];
+        mov.b32 %f8, %r28;
+        setp.ne.u32 %p27, %r1, 0;       // tightened = true
+        bra BATCH_LOOP;
 NEXT_BATCH_NOBAR:
     add.u32 %r39, %r39, 1;
     bra BATCH_LOOP;

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 
 enum class SmRasterPathMode : uint8_t {
@@ -101,19 +102,38 @@ static inline SmDispatchDecision sm_evaluate_draw_dispatch_fast(const SmDrawDisp
         d.reason               = SmDispatchFallbackReason::FORCED_REFERENCE;
         return d;
     }
+    // Opt 15.3 + 15.3b: Vulkan spec mandates early depth/stencil test BEFORE FS execution when EarlyFragmentTests is set.
+    // For read-only EQUAL Z-prepass G-Buffer draws with EarlyFragmentTests and imageStore-only feedback (no SSBO write,
+    // no atomics, no interlock, no discard/depth-write), batching via MegaBatch/NaniteMultiFS eliminates 500+ serial
+    // 5-barrier single-draw flushes per frame (12.65 ms/f on AC Shadows) while preserving exact winning-pixel G-Buffer
+    // and VT feedback semantics.
     if (mode == SmRasterPathMode::AUTO && in.has_fs && in.fs_sem.has_side_effects()) {
-        d.use_reference_path   = true;
-        d.allow_mega_batch     = false;
-        d.allow_hiz_cull       = false;
-        d.allow_blend_peel     = false;
-        d.allow_sp_bpeel       = false;
-        d.allow_fused_quad     = false;
-        d.allow_small_tri_coop = false;
-        d.allow_persistent_ws  = false;
-        d.reason               = in.fs_sem.has_fragment_interlock
-                                 ? SmDispatchFallbackReason::FRAGMENT_INTERLOCK
-                                 : SmDispatchFallbackReason::FRAGMENT_SIDE_EFFECTS;
-        return d;
+        static const bool kNoSeEqualBatch = (getenv("SMRAST_NO_SE_EQUAL_BATCH") != nullptr);
+        const bool se_equal_prepass_img_ok =
+            (!kNoSeEqualBatch && in.equal_prepass_op &&
+             in.fs_sem.has_early_fragment_tests && !in.fs_sem.has_fragment_interlock &&
+             !in.fs_sem.has_storage_buffer_write && !in.fs_sem.has_atomic_ops &&
+             !in.fs_sem.has_discard && !in.fs_sem.writes_depth &&
+             in.topo_code <= 2u && !in.use_emit && !in.poly_non_fill &&
+             !in.any_blend && !in.logic_op_enable &&
+             in.stencil_batch_ok && !in.needs_stencil_dfail &&
+             !in.do_xfb && !in.rast_discard && !in.occ_active && !in.cond_render_active &&
+             (in.is_indirect || in.total_tris < in.max_batch_tris) &&
+             in.dyn_off_fit && !in.has_push_desc);
+        if (!se_equal_prepass_img_ok) {
+            d.use_reference_path   = true;
+            d.allow_mega_batch     = false;
+            d.allow_hiz_cull       = !in.fs_sem.has_fragment_interlock && in.fs_sem.has_early_fragment_tests;
+            d.allow_blend_peel     = false;
+            d.allow_sp_bpeel       = false;
+            d.allow_fused_quad     = false;
+            d.allow_small_tri_coop = false;
+            d.allow_persistent_ws  = false;
+            d.reason               = in.fs_sem.has_fragment_interlock
+                                     ? SmDispatchFallbackReason::FRAGMENT_INTERLOCK
+                                     : SmDispatchFallbackReason::FRAGMENT_SIDE_EFFECTS;
+            return d;
+        }
     }
     bool batch_safe = in.batchable_blend ||
                       (in.topo_code <= 2u && !in.use_emit && !in.poly_non_fill &&

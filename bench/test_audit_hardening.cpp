@@ -1078,6 +1078,149 @@ static void test_real_sync_primitives(VkCtx& c) {
     printf("[PASS] Audit #4: Real Timeline Semaphores (TIMEOUT/host-signal/GPU-chain) & VkEvent (RESET/SET/RESET/CmdSetEvent) verified\n");
 }
 
+// ============================================================================
+// PART 6: Multi-Query Direct Occlusion-Count Batcher (Opt 15.2, peel_mode=7)
+// ============================================================================
+static void test_multi_query_occlusion_batch(VkCtx& c) {
+    const uint32_t W = 128, H = 128;
+    const char* vs_src = R"(#version 450
+layout(location=0) in vec4 inPos;
+layout(location=1) in vec4 inCol;
+void main() { gl_Position = inPos; })";
+    VkShaderModule vs = make_mod(c.dev, vs_src, "vert");
+    VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VK_CHK(vkCreatePipelineLayout(c.dev, &lci, nullptr, &layout));
+
+    auto make_ds_pipe = [&](VkBool32 dw, VkCompareOp dop, VkBool32 st_en, VkCompareOp st_cmp, VkStencilOp st_pass, uint32_t st_ref, uint32_t st_wm) {
+        VkPipelineShaderStageCreateInfo st{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        st.stage = VK_SHADER_STAGE_VERTEX_BIT; st.module = vs; st.pName = "main";
+        VkVertexInputBindingDescription bind{0, sizeof(VertexPosCol), VK_VERTEX_INPUT_RATE_VERTEX};
+        VkVertexInputAttributeDescription attrs[2] = {
+            {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0},
+            {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 16},
+        };
+        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        vi.vertexBindingDescriptionCount = 1; vi.pVertexBindingDescriptions = &bind;
+        vi.vertexAttributeDescriptionCount = 2; vi.pVertexAttributeDescriptions = attrs;
+        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkViewport vp{0.0f, 0.0f, (float)W, (float)H, 0.0f, 1.0f};
+        VkRect2D sc{{0, 0}, {W, H}};
+        VkPipelineViewportStateCreateInfo vps{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        vps.viewportCount = 1; vps.pViewports = &vp; vps.scissorCount = 1; vps.pScissors = &sc;
+        VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        rs.polygonMode = VK_POLYGON_MODE_FILL; rs.cullMode = VK_CULL_MODE_NONE;
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE; rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkStencilOpState sop{VK_STENCIL_OP_KEEP, st_pass, VK_STENCIL_OP_KEEP, st_cmp, 0xFFu, st_wm, st_ref};
+        VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        ds.depthTestEnable = VK_TRUE; ds.depthWriteEnable = dw; ds.depthCompareOp = dop;
+        ds.stencilTestEnable = st_en; ds.front = sop; ds.back = sop;
+        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        VkPipelineRenderingCreateInfo rci{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+        rci.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT_S8_UINT;
+        rci.stencilAttachmentFormat = VK_FORMAT_D32_SFLOAT_S8_UINT;
+        VkGraphicsPipelineCreateInfo pci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        pci.pNext = &rci; pci.stageCount = 1; pci.pStages = &st;
+        pci.pVertexInputState = &vi; pci.pInputAssemblyState = &ia; pci.pViewportState = &vps;
+        pci.pRasterizationState = &rs; pci.pMultisampleState = &ms; pci.pDepthStencilState = &ds;
+        pci.pColorBlendState = &cb; pci.layout = layout;
+        VkPipeline p = VK_NULL_HANDLE;
+        VK_CHK(vkCreateGraphicsPipelines(c.dev, VK_NULL_HANDLE, 1, &pci, nullptr, &p));
+        return p;
+    };
+    VkPipeline p_dep_write = make_ds_pipe(VK_TRUE,  VK_COMPARE_OP_ALWAYS, VK_FALSE, VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_KEEP,    0u, 0x00u);
+    VkPipeline p_stn_write = make_ds_pipe(VK_FALSE, VK_COMPARE_OP_ALWAYS, VK_TRUE,  VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE, 1u, 0xFFu);
+    VkPipeline p_occ_d     = make_ds_pipe(VK_FALSE, VK_COMPARE_OP_LESS,   VK_FALSE, VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_KEEP,    0u, 0x00u);
+    VkPipeline p_occ_ds    = make_ds_pipe(VK_FALSE, VK_COMPARE_OP_LESS,   VK_TRUE,  VK_COMPARE_OP_EQUAL,  VK_STENCIL_OP_KEEP,    1u, 0x00u);
+
+    ImgObj ds_img = create_img(c.pd, c.dev, W, H, VK_FORMAT_D32_SFLOAT_S8_UINT,
+                               VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                               VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+    std::vector<VertexPosCol> verts;
+    auto push_quad = [&](float x0, float y0, float x1, float y1, float z) {
+        uint32_t base = (uint32_t)verts.size();
+        verts.push_back({x0, y0, z, 1.f, 0,0,0,1});
+        verts.push_back({x1, y0, z, 1.f, 0,0,0,1});
+        verts.push_back({x1, y1, z, 1.f, 0,0,0,1});
+        verts.push_back({x0, y0, z, 1.f, 0,0,0,1});
+        verts.push_back({x1, y1, z, 1.f, 0,0,0,1});
+        verts.push_back({x0, y1, z, 1.f, 0,0,0,1});
+        return base;
+    };
+    uint32_t v_occ_left = push_quad(-1.f, -1.f,  0.f,  1.f, 0.5f);  // left half: z = 0.5 (64*128 = 8192 px)
+    uint32_t v_stn_top  = push_quad(-1.f, -1.f,  1.f,  0.f, 0.5f);  // top half: stencil = 1 (128*64 = 8192 px)
+    uint32_t v_q_front  = push_quad(-1.f, -1.f,  1.f,  1.f, 0.25f); // full screen z=0.25 -> passes all 16384 (or 8192 w/ stn)
+    uint32_t v_q_back   = push_quad(-1.f, -1.f,  1.f,  1.f, 0.75f); // full screen z=0.75 -> passes right half 8192 (or 4096 w/ stn)
+    uint32_t v_q_lback  = push_quad(-1.f, -1.f,  0.f,  1.f, 0.75f); // left half z=0.75 -> 0 px (100% occluded!)
+    uint32_t v_q_rfront = push_quad( 0.f, -1.f,  1.f,  1.f, 0.25f); // right half z=0.25 -> 8192 (or 4096 w/ stn)
+    BufObj vb = create_buf(c.pd, c.dev, verts.size() * sizeof(VertexPosCol), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    memcpy(vb.mapped, verts.data(), verts.size() * sizeof(VertexPosCol));
+
+    const uint32_t NQ = 8u;
+    VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qci.queryType = VK_QUERY_TYPE_OCCLUSION; qci.queryCount = NQ;
+    VkQueryPool qp = VK_NULL_HANDLE;
+    VK_CHK(vkCreateQueryPool(c.dev, &qci, nullptr, &qp));
+    BufObj qres = create_buf(c.pd, c.dev, NQ * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    memset(qres.mapped, 0xCC, NQ * 4u);
+
+    VkCommandBuffer cb = begin_cmd(c);
+    vkCmdResetQueryPool(cb, qp, 0, NQ);
+    VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    da.imageView = ds_img.view; da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    da.clearValue.depthStencil = {1.0f, 0u};
+    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    ri.renderArea = {{0, 0}, {W, H}}; ri.layerCount = 1;
+    ri.pDepthAttachment = &da; ri.pStencilAttachment = &da;
+    vkCmdBeginRendering(cb, &ri);
+    VkDeviceSize zoff = 0;
+    vkCmdBindVertexBuffers(cb, 0, 1, &vb.buf, &zoff);
+    // Write occluder depth (left half z=0.5) & stencil (top half s=1)
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p_dep_write);
+    vkCmdDraw(cb, 6, 1, v_occ_left, 0);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p_stn_write);
+    vkCmdDraw(cb, 6, 1, v_stn_top, 0);
+    // 4 consecutive depth-only read-only occlusion queries (batched into 1 OccBatch!)
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p_occ_d);
+    const uint32_t voffs_d[4] = {v_q_front, v_q_back, v_q_lback, v_q_rfront};
+    for (uint32_t q = 0; q < 4u; ++q) {
+        vkCmdBeginQuery(cb, qp, q, VK_QUERY_CONTROL_PRECISE_BIT);
+        vkCmdDraw(cb, 6, 1, voffs_d[q], 0);
+        vkCmdEndQuery(cb, qp, q);
+    }
+    // 4 consecutive depth+stencil read-only occlusion queries (batched into 1 OccBatch with early_stn!)
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p_occ_ds);
+    for (uint32_t q = 0; q < 4u; ++q) {
+        vkCmdBeginQuery(cb, qp, 4u + q, VK_QUERY_CONTROL_PRECISE_BIT);
+        vkCmdDraw(cb, 6, 1, voffs_d[q], 0);
+        vkCmdEndQuery(cb, qp, 4u + q);
+    }
+    vkCmdEndRendering(cb);
+    vkCmdCopyQueryPoolResults(cb, qp, 0, NQ, qres.buf, 0, 4, VK_QUERY_RESULT_WAIT_BIT);
+    end_submit_wait(c, cb);
+
+    const uint32_t expected[NQ] = {16384u, 8192u, 0u, 8192u, 8192u, 4096u, 0u, 4096u};
+    const uint32_t* got = reinterpret_cast<const uint32_t*>(qres.mapped);
+    for (uint32_t q = 0; q < NQ; ++q) {
+        CHECK(got[q] == expected[q], "Audit #6 FAILED: query[%u]=%u expected=%u", q, got[q], expected[q]);
+    }
+    vkDestroyQueryPool(c.dev, qp, nullptr);
+    destroy_buf(c.dev, qres);
+    destroy_buf(c.dev, vb);
+    destroy_img(c.dev, ds_img);
+    vkDestroyPipeline(c.dev, p_dep_write, nullptr);
+    vkDestroyPipeline(c.dev, p_stn_write, nullptr);
+    vkDestroyPipeline(c.dev, p_occ_d, nullptr);
+    vkDestroyPipeline(c.dev, p_occ_ds, nullptr);
+    vkDestroyPipelineLayout(c.dev, layout, nullptr);
+    vkDestroyShaderModule(c.dev, vs, nullptr);
+    printf("[PASS] Audit #6: Multi-Query Direct Occlusion-Count Batcher (8/8 exact PRECISE queries: depth-only + read-only stencil)\n");
+}
+
 int main() {
     printf("=== SmRast-VK Audit Hardening Verification Suite ===\n");
     spv_unit::run_all();
@@ -1088,6 +1231,7 @@ int main() {
     test_tile_bin_overflow(c);
     test_tiny_bda_index_buffers(c);
     test_real_sync_primitives(c);
+    test_multi_query_occlusion_batch(c);
 
     vkDestroyCommandPool(c.dev, c.pool, nullptr);
     vkDestroyDevice(c.dev, nullptr);

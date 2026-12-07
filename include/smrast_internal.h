@@ -1548,11 +1548,14 @@ struct SmBatchedDraw {
     uint32_t idx_cache_gen = 0;
     uint8_t  idx_type_code = 0; // 0=none, 1=u16, 2=u32, 3=u8
     bool     idx_prim_restart = false;
+    uint32_t occ_query_idx = 0; // Opt 15.2: per-draw occlusion query index for Multi-Query OccBatch
 };
 
 struct SmDrawBatch {
     bool active = false;
     bool is_indirect = false;
+    bool is_occ_direct = false;
+    SmQueryPool* occ_qp = nullptr;
     bool is_mdi_gpu_compact = false;
     bool mdi_indexed = false;
     uint64_t mdi_ind_bda = 0;
@@ -1966,6 +1969,7 @@ struct SmCommandBuffer {
         bool stencil = false;
     };
     SmDrawBatch batch;
+    SmDrawBatch occ_batch; // Opt 15.2: Multi-Query Direct Occlusion-Count Batcher (peel_mode==7)
     // v1.4 Render-Pass Multi-Bucket Opaque-First / Discard-Second Reordering Pool (eliminates K=1 fragmentation!)
     std::vector<SmDrawBatch> rp_buckets;
     std::vector<SmDrawBatch> rp_bucket_pool; // v2.0 Step 4.2: preserve draws capacity across flushes (0 mmap/munmap page faults!)
