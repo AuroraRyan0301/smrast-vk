@@ -48,7 +48,7 @@ struct SmRtEngine {
     VkPipeline sort_pipe = VK_NULL_HANDLE;
     VkPipeline lbvh_pipe = VK_NULL_HANDLE;
     // Shared host-visible slab storing { uint64_t as_bda; uint64_t pad; } for AS descriptor shadowing
-    static constexpr uint32_t MAX_AS_HANDLES = 8192u;
+    static constexpr uint32_t MAX_AS_HANDLES = 32768u;
     VkBuffer as_handle_slab = VK_NULL_HANDLE;
     VkDeviceMemory as_handle_mem = VK_NULL_HANDLE;
     uint64_t* as_handle_ptr = nullptr;

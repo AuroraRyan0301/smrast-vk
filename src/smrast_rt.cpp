@@ -306,6 +306,12 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdBuildAccelerationStructuresKHR(
     if (!pInfos || !ppBuildRangeInfos || infoCount == 0u) return;
     if (!sm_rt_ensure_pipelines(dev)) return;
 
+    static std::atomic<uint64_t> s_build_calls{0};
+    static std::atomic<uint64_t> s_blas_builds{0};
+    static std::atomic<uint64_t> s_tlas_builds{0};
+    static std::atomic<uint64_t> s_total_leaves_built{0};
+    static const bool kRtDbg = (getenv("SMRAST_RT_DBG") != nullptr);
+    uint64_t call_id = s_build_calls.fetch_add(1, std::memory_order_relaxed);
     for (uint32_t bi = 0; bi < infoCount; ++bi) {
         const auto& info = pInfos[bi];
         const auto* ranges = ppBuildRangeInfos[bi];
@@ -315,6 +321,16 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdBuildAccelerationStructuresKHR(
         bool is_tlas = (info.type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR);
         uint32_t total_leaves = 0u;
         for (uint32_t g = 0; g < info.geometryCount; ++g) total_leaves += ranges[g].primitiveCount;
+        if (is_tlas) s_tlas_builds.fetch_add(1, std::memory_order_relaxed);
+        else         s_blas_builds.fetch_add(1, std::memory_order_relaxed);
+        s_total_leaves_built.fetch_add(total_leaves, std::memory_order_relaxed);
+        if (kRtDbg && (call_id < 20 || (call_id % 200) == 0) && bi == 0) {
+            fprintf(stderr, "[SMRast-RT] CmdBuildAS #%llu (infos=%u) %s geoms=%u leaves=%u mode=%d dst_bda=%llx | tot(BLAS=%llu TLAS=%llu leaves=%llu)\n",
+                    (unsigned long long)call_id, infoCount, is_tlas ? "TLAS" : "BLAS",
+                    info.geometryCount, total_leaves, (int)info.mode, (unsigned long long)dst_as->bda,
+                    (unsigned long long)s_blas_builds.load(), (unsigned long long)s_tlas_builds.load(),
+                    (unsigned long long)s_total_leaves_built.load());
+        }
         uint32_t n_alloc = std::max(1u, total_leaves);
         uint32_t n_pow2  = sm_next_pow2(n_alloc);
 
@@ -524,6 +540,8 @@ static const char* kSmRayQueryRuntimeGlsl = R"SMRT(
 #define gl_RayFlagsCullFrontFacingTrianglesEXT  32u
 #define gl_RayFlagsCullOpaqueEXT                64u
 #define gl_RayFlagsCullNoOpaqueEXT              128u
+#define gl_RayFlagsSkipTrianglesEXT             256u
+#define gl_RayFlagsSkipAABBEXT                  512u
 #define gl_RayQueryCandidateIntersectionTriangleEXT 0u
 #define gl_RayQueryCandidateIntersectionAABBEXT     1u
 #define gl_RayQueryCommittedIntersectionNoneEXT      0u
@@ -711,6 +729,7 @@ bool rayQueryProceedEXT(inout SmRayQuery rq) {
                 if (!is_opaque && (rq.ray_flags & gl_RayFlagsCullNoOpaqueEXT) != 0u) continue;
 
                 if (lf.prim_type == 0u) {
+                    if ((rq.ray_flags & gl_RayFlagsSkipTrianglesEXT) != 0u) continue;
                     // Watertight Moller-Trumbore
                     vec3 h = cross(rq.o_dir, lf.e2);
                     float det = dot(lf.e1, h);
@@ -755,6 +774,7 @@ bool rayQueryProceedEXT(inout SmRayQuery rq) {
                         return true;
                     }
                 } else {
+                    if ((rq.ray_flags & gl_RayFlagsSkipAABBEXT) != 0u) continue;
                     float th;
                     if (_sm_aabb_hit(lf.v0, lf.e1, rq.o_orig, rq.o_inv_dir, rq.t_min, rq.t_max, th)) {
                         rq.cand_type      = gl_RayQueryCandidateIntersectionAABBEXT;
@@ -896,6 +916,8 @@ float rayQueryGetRayTMinEXT(SmRayQuery rq) { return rq.t_min; }
 uint  rayQueryGetRayFlagsEXT(SmRayQuery rq) { return rq.ray_flags; }
 vec3  rayQueryGetWorldRayOriginEXT(SmRayQuery rq) { return rq.w_orig; }
 vec3  rayQueryGetWorldRayDirectionEXT(SmRayQuery rq) { return rq.w_dir; }
+uint64_t _sm_as_to_u64(uint64_t v) { return v; }
+uint64_t _sm_as_to_u64(uvec2 v) { return packUint2x32(v); }
 // === End SMRast-RT Pure-Compute Software RayQuery Engine ===
 )SMRT";
 
@@ -918,9 +940,11 @@ bool sm_spirv_uses_ray_query(const uint32_t* words, size_t word_count) {
 
 static std::string sm_rewrite_ray_query_glsl(const std::string& glsl_in) {
     std::string s = glsl_in;
-    // Strip ray_query extension lines
+    // Strip ray_query / ray_tracing extension lines & primitive_culling qualifier
     s = std::regex_replace(s, std::regex(R"(#extension\s+GL_EXT_ray_query\s*:\s*\w+\s*\n?)"), "");
+    s = std::regex_replace(s, std::regex(R"(#extension\s+GL_EXT_ray_tracing\s*:\s*\w+\s*\n?)"), "");
     s = std::regex_replace(s, std::regex(R"(#extension\s+GL_EXT_ray_flags_primitive_culling\s*:\s*\w+\s*\n?)"), "");
+    s = std::regex_replace(s, std::regex(R"(layout\s*\(\s*primitive_culling\s*\)\s*;\s*\n?)"), "");
 
     // Collect and rewrite: layout(set = S, binding = B) uniform accelerationStructureEXT NAME[...];
     std::vector<std::string> as_names;
@@ -942,16 +966,20 @@ static std::string sm_rewrite_ray_query_glsl(const std::string& glsl_in) {
     out.append(it, s.cend());
     s = std::move(out);
 
+    // Handle DX12 / vkd3d-proton OpConvertUToAccelerationStructureKHR: accelerationStructureEXT(uvec2 / uint64_t)
+    s = std::regex_replace(s, std::regex(R"(\baccelerationStructureEXT\s*\()"), "_sm_as_to_u64(");
+    // Replace any remaining accelerationStructureEXT variable/param type with uint64_t
+    s = std::regex_replace(s, std::regex(R"(\baccelerationStructureEXT\b)"), "uint64_t");
+
     // Replace rayQueryEXT type with SmRayQuery
     s = std::regex_replace(s, std::regex(R"(\brayQueryEXT\b)"), "SmRayQuery");
 
     // Rewrite rayQueryInitializeEXT(rq, AS_EXPR, ...) -> rayQueryInitializeEXT(rq, (AS_EXPR).bda, ...)
-    // Handle both scalar `topLevelAS` and array `topLevelAS[idx]` cleanly by parsing call arguments!
+    // Skip .bda if AS_EXPR is already a 64-bit BDA via _sm_as_to_u64(...) or a local uint64_t variable!
     size_t pos = 0;
     const std::string call_tok = "rayQueryInitializeEXT(";
     while ((pos = s.find(call_tok, pos)) != std::string::npos) {
         size_t start = pos + call_tok.size();
-        // Skip arg 0 up to first top-level comma
         int depth = 0;
         size_t c1 = std::string::npos, c2 = std::string::npos;
         for (size_t k = start; k < s.size(); ++k) {
@@ -967,7 +995,13 @@ static std::string sm_rewrite_ray_query_glsl(const std::string& glsl_in) {
         }
         if (c1 != std::string::npos && c2 != std::string::npos) {
             std::string arg1 = s.substr(c1 + 1, c2 - c1 - 1);
-            if (arg1.find(".bda") == std::string::npos) {
+            bool needs_bda = false;
+            if (arg1.find(".bda") == std::string::npos && arg1.find("_sm_as_to_u64(") == std::string::npos) {
+                for (const auto& an : as_names) {
+                    if (arg1.find(an) != std::string::npos) { needs_bda = true; break; }
+                }
+            }
+            if (needs_bda) {
                 std::string repl = "(" + arg1 + ").bda";
                 s.replace(c1 + 1, c2 - c1 - 1, repl);
                 pos = c1 + 1 + repl.size();
@@ -1038,9 +1072,22 @@ bool sm_lower_ray_query_spirv(std::vector<uint32_t>& spv, uint32_t spv_stage_hin
 
     std::vector<uint32_t> out_spv;
     std::string err;
+    static std::atomic<uint32_t> s_rq_ok{0}, s_rq_fail{0};
+    static const bool kRtDbgRq = (getenv("SMRAST_RT_DBG") != nullptr);
     if (!sm_compile_glsl_stage_to_spv(lowered, spv_stage_hint, "rt_rq", out_spv, err)) {
-        fprintf(stderr, "[SMRast-RT] Failed to recompile lowered RayQuery GLSL: %s\n", err.c_str());
+        uint32_t fid = s_rq_fail.fetch_add(1, std::memory_order_relaxed);
+        fprintf(stderr, "[SMRast-RT] Failed to recompile lowered RayQuery GLSL (#%u stage=%u): %s\n",
+                fid, spv_stage_hint, err.c_str());
+        if (kRtDbgRq && fid < 4u) {
+            std::ofstream df("/tmp/smrast_rt_fail_" + std::to_string(fid) + ".glsl");
+            if (df) df << lowered;
+        }
         return false;
+    }
+    uint32_t oid = s_rq_ok.fetch_add(1, std::memory_order_relaxed);
+    if (kRtDbgRq && (oid < 20u || (oid % 25u) == 0u)) {
+        fprintf(stderr, "[SMRast-RT] Lowered RayQuery shader #%u OK (stage=%u, in=%zu words -> out=%zu words)\n",
+                oid, spv_stage_hint, spv.size(), out_spv.size());
     }
     spv = std::move(out_spv);
     return true;
@@ -1055,6 +1102,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateRayTracingPipelinesKHR(
         const VkAllocationCallbacks*, VkPipeline* pPipelines) {
     auto* dev = reinterpret_cast<SmDevice*>(d);
     if (!pCreateInfos || !pPipelines) return VK_ERROR_INITIALIZATION_FAILED;
+    static const bool kRtDbgPipe = (getenv("SMRAST_RT_DBG") != nullptr);
     for (uint32_t i = 0; i < createInfoCount; ++i) {
         auto* sp = new SmPipeline();
         sp->is_compute = true;
@@ -1062,6 +1110,10 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateRayTracingPipelinesKHR(
         sp->layout = reinterpret_cast<SmPipelineLayout*>(pCreateInfos[i].layout);
         if (sp->layout) sp->layout->ref_cnt.fetch_add(1, std::memory_order_relaxed);
         sp->rt_group_count = pCreateInfos[i].groupCount;
+        if (kRtDbgPipe) {
+            fprintf(stderr, "[SMRast-RT] CreateRayTracingPipelinesKHR[%u]: stages=%u groups=%u maxRec=%u\n",
+                    i, pCreateInfos[i].stageCount, pCreateInfos[i].groupCount, pCreateInfos[i].maxPipelineRayRecursionDepth);
+        }
         // Store lowered RGEN/RMISS/RCHIT metadata for TraceRaysKHR execution
         pPipelines[i] = reinterpret_cast<VkPipeline>(sp);
         (void)dev;
@@ -1096,7 +1148,15 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdTraceRaysKHR(
         const VkStridedDeviceAddressRegionKHR*,
         const VkStridedDeviceAddressRegionKHR*,
         uint32_t width, uint32_t height, uint32_t depth) {
+    static std::atomic<uint64_t> s_tr_calls{0};
+    static const bool kRtDbgTr = (getenv("SMRAST_RT_DBG") != nullptr);
+    uint64_t tid = s_tr_calls.fetch_add(1, std::memory_order_relaxed);
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (kRtDbgTr && (tid < 10 || (tid % 200) == 0)) {
+        fprintf(stderr, "[SMRast-RT] CmdTraceRaysKHR #%llu (%ux%ux%u, pipe=%p)\n",
+                (unsigned long long)tid, width, height, depth,
+                (void*)(scb && scb->cur_rt_pipe ? scb->cur_rt_pipe->real_compute_pipe : VK_NULL_HANDLE));
+    }
     if (!scb || !scb->cur_rt_pipe || !scb->cur_rt_pipe->real_compute_pipe) return;
     if (width == 0u || height == 0u || depth == 0u) return;
     scb->dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, scb->cur_rt_pipe->real_compute_pipe);
@@ -1110,4 +1170,10 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdTraceRaysIndirectKHR(
         const VkStridedDeviceAddressRegionKHR*,
         const VkStridedDeviceAddressRegionKHR*,
         VkDeviceAddress) {
+    static std::atomic<uint64_t> s_tri_calls{0};
+    static const bool kRtDbgTri = (getenv("SMRAST_RT_DBG") != nullptr);
+    uint64_t tid = s_tri_calls.fetch_add(1, std::memory_order_relaxed);
+    if (kRtDbgTri && (tid < 10 || (tid % 200) == 0)) {
+        fprintf(stderr, "[SMRast-RT] CmdTraceRaysIndirectKHR #%llu\n", (unsigned long long)tid);
+    }
 }

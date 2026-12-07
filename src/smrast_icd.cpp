@@ -3883,6 +3883,58 @@ static VKAPI_ATTR void VKAPI_CALL sm_DestroyShaderModule(VkDevice d, VkShaderMod
     delete sm;
 }
 
+struct SmSanitizedMutPNext {
+    VkMutableDescriptorTypeCreateInfoEXT mut_copy{};
+    std::vector<VkMutableDescriptorTypeListEXT> lists;
+    std::vector<std::vector<VkDescriptorType>> types;
+    VkDescriptorSetLayoutBindingFlagsCreateInfo bf_copy{};
+    const void* sanitize(const void* orig_pNext) {
+        const VkMutableDescriptorTypeCreateInfoEXT* mut = nullptr;
+        const VkDescriptorSetLayoutBindingFlagsCreateInfo* bf = nullptr;
+        bool need = false;
+        for (const auto* pn = reinterpret_cast<const VkBaseInStructure*>(orig_pNext); pn; pn = pn->pNext) {
+            if (pn->sType == VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT) {
+                mut = reinterpret_cast<const VkMutableDescriptorTypeCreateInfoEXT*>(pn);
+                for (uint32_t i = 0; i < mut->mutableDescriptorTypeListCount; ++i) {
+                    const auto& l = mut->pMutableDescriptorTypeLists[i];
+                    for (uint32_t j = 0; j < l.descriptorTypeCount; ++j) {
+                        if (l.pDescriptorTypes[j] == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR ||
+                            l.pDescriptorTypes[j] == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
+                            need = true;
+                        }
+                    }
+                }
+            } else if (pn->sType == VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO) {
+                bf = reinterpret_cast<const VkDescriptorSetLayoutBindingFlagsCreateInfo*>(pn);
+            }
+        }
+        if (!need || !mut) return orig_pNext;
+        lists.resize(mut->mutableDescriptorTypeListCount);
+        types.resize(mut->mutableDescriptorTypeListCount);
+        for (uint32_t i = 0; i < mut->mutableDescriptorTypeListCount; ++i) {
+            const auto& l = mut->pMutableDescriptorTypeLists[i];
+            for (uint32_t j = 0; j < l.descriptorTypeCount; ++j) {
+                VkDescriptorType dt = l.pDescriptorTypes[j];
+                if (dt == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) dt = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                else if (dt == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)      dt = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+                if (std::find(types[i].begin(), types[i].end(), dt) == types[i].end()) types[i].push_back(dt);
+            }
+            lists[i].descriptorTypeCount = (uint32_t)types[i].size();
+            lists[i].pDescriptorTypes = types[i].data();
+        }
+        mut_copy = *mut;
+        mut_copy.mutableDescriptorTypeListCount = (uint32_t)lists.size();
+        mut_copy.pMutableDescriptorTypeLists = lists.data();
+        mut_copy.pNext = nullptr;
+        if (bf) {
+            bf_copy = *bf;
+            bf_copy.pNext = &mut_copy;
+            return &bf_copy;
+        }
+        return &mut_copy;
+    }
+};
+
 static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDescriptorSetLayout(VkDevice d, const VkDescriptorSetLayoutCreateInfo* ci, const VkAllocationCallbacks*, VkDescriptorSetLayout* out) {
     auto* dev = reinterpret_cast<SmDevice*>(d);
     // Allow every descriptor binding (UBO, SSBO, Sampler) to be accessed from COMPUTE stage too!
@@ -3953,6 +4005,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDescriptorSetLayout(VkDevice d, c
         dslot += kv.second.descriptorCount;
     }
     VkDescriptorSetLayoutCreateInfo mci = *ci;
+    SmSanitizedMutPNext mut_san;
+    mci.pNext = mut_san.sanitize(ci->pNext);
     mci.pBindings = b.data();
     VkResult r = dev->fn.CreateDescriptorSetLayout(dev->real_dev, &mci, nullptr, out);
     if (r == VK_SUCCESS && *out) {
@@ -4024,6 +4078,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDescriptorPool(VkDevice d, const 
         mci.poolSizeCount = (uint32_t)ps.size();
         mci.pPoolSizes = ps.data();
     }
+    SmSanitizedMutPNext mut_san;
+    mci.pNext = mut_san.sanitize(ci->pNext);
     return reinterpret_cast<SmDevice*>(d)->fn.CreateDescriptorPool(reinterpret_cast<SmDevice*>(d)->real_dev, &mci, a, p);
 }
 static inline uint32_t sm_ds_cache_idx(VkDescriptorSet ds) {
