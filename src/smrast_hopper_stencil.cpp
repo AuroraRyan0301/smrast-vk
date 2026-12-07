@@ -2512,26 +2512,7 @@ DL_EXIT:
 )PTX";
 
 static bool compile_stn_module(SmDevice* dev, const char* name, const char* ptx, VkCuModuleNVX* out_mod) {
-    VkCuModuleCreateInfoNVX mci{VK_STRUCTURE_TYPE_CU_MODULE_CREATE_INFO_NVX, nullptr, strlen(ptx) + 1, ptx};
-    VkResult r = dev->fn.CreateCuModuleNVX(dev->real_dev, &mci, nullptr, out_mod);
-    if (r != VK_SUCCESS || *out_mod == VK_NULL_HANDLE) {
-        fprintf(stderr, "[SmRast-Hopper] CreateCuModuleNVX(%s) failed: %d\n", name, (int)r);
-        if (dev->hopper.libcuda_dl) {
-            typedef int (*PfnMod)(void**, const void*, unsigned int, int*, void**);
-            auto pMod = (PfnMod)dlsym(dev->hopper.libcuda_dl, "cuModuleLoadDataEx");
-            if (pMod) {
-                char ebuf[4096] = {};
-                int opts[2] = {5, 6};
-                void* vals[2] = {ebuf, (void*)(uintptr_t)sizeof(ebuf)};
-                void* m = nullptr;
-                pMod(&m, ptx, 2, opts, vals);
-                if (ebuf[0]) fprintf(stderr, "[SmRast-Hopper] ptxas(%s): %s\n", name, ebuf);
-            }
-        }
-        *out_mod = VK_NULL_HANDLE;
-        return false;
-    }
-    return true;
+    return sm_hopper_compile_ptx_module(dev, name, ptx, out_mod);
 }
 
 } // namespace

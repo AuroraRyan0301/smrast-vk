@@ -1638,24 +1638,7 @@ M_EXIT:
 bool sm_hopper_init_mega_uber(SmDevice* dev) {
     auto& H = dev->hopper;
     if (!dev->fn.CreateCuModuleNVX || !dev->fn.CreateCuFunctionNVX) return false;
-    VkCuModuleCreateInfoNVX mci{VK_STRUCTURE_TYPE_CU_MODULE_CREATE_INFO_NVX, nullptr,
-                                strlen(kPtxUberMegaBinFine) + 1, kPtxUberMegaBinFine};
-    VkResult r = dev->fn.CreateCuModuleNVX(dev->real_dev, &mci, nullptr, &H.mod_uber_mega);
-    if (r != VK_SUCCESS) {
-        fprintf(stderr, "[SmRast-Hopper] WARN: vkCreateCuModuleNVX(uber_mega) failed (%d)\n", r);
-        if (H.libcuda_dl) {
-            using CUres = int;
-            auto pRet = (CUres(*)(void**, int))dlsym(H.libcuda_dl, "cuDevicePrimaryCtxRetain");
-            auto pSet = (CUres(*)(void*))dlsym(H.libcuda_dl, "cuCtxSetCurrent");
-            auto pMod = (CUres(*)(void**, const void*, unsigned, int*, void**))dlsym(H.libcuda_dl, "cuModuleLoadDataEx");
-            if (pRet && pSet && pMod) {
-                void* c = nullptr; pRet(&c, 0); pSet(c);
-                char ebuf[4096] = {0}; int opts[2] = {5, 6}; void* vals[2] = {ebuf, (void*)sizeof(ebuf)};
-                void* m = nullptr; pMod(&m, kPtxUberMegaBinFine, 2, opts, vals);
-                if (ebuf[0]) fprintf(stderr, "[SmRast-Hopper] ptxas(uber_mega): %s\n", ebuf);
-            }
-        }
-        H.mod_uber_mega = VK_NULL_HANDLE;
+    if (!sm_hopper_compile_ptx_module(dev, "uber_mega", kPtxUberMegaBinFine, &H.mod_uber_mega)) {
         return false;
     }
     VkCuFunctionCreateInfoNVX fci{VK_STRUCTURE_TYPE_CU_FUNCTION_CREATE_INFO_NVX, nullptr,

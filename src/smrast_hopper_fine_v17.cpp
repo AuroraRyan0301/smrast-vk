@@ -80,6 +80,7 @@ static const char* kPtxDpxFineV17 = R"PTX(
     .reg .s32 %rs<6>;
     .reg .f32 %f<48>;
     .reg .pred %p<32>;
+    /*L2_INIT*/
 
     // Keep ONLY 3 core BDA pointers persistent across TRI_LOOP; load all others on demand (0 B .local spill!)
     ld.param.u64 %rd1, [p_tris];
@@ -438,11 +439,11 @@ LOAD_PIXEL_STATE:
     @!%p20 bra AFTER_PX_LD;
         ld.param.u64 %rd13, [p_depth];
         mul.wide.u32 %rd14, %r25, 4; add.u64 %rd14, %rd13, %rd14;
-        ld.global.nc.f32 %f3, [%rd14];
+        ld.global.nc/*L2P*/.f32 %f3, [%rd14]/*EL*/;
         @%p30 bra AFTER_PX_LD;
         ld.param.u64 %rd13, [p_vis];
         mul.wide.u32 %rd14, %r25, 8; add.u64 %rd14, %rd13, %rd14;
-        ld.global.u64 %rd10, [%rd14];
+        ld.global/*L2P*/.u64 %rd10, [%rd14]/*EL*/;
 AFTER_PX_LD:
     setp.ne.u64 %p27, %rd10, 0xFFFFFFFFFFFFFFFF; // orig_vis_valid (1-bit pred replaces 64-bit %rd11!)
     mov.u32 %r30, 255;            // bm = 255 (unresolved until hit in SMEM)
@@ -588,12 +589,12 @@ CLR_SUB_BAR:
 
     add.u32 %r42, %r38, %r40; add.u32 %r42, %r42, %r9;
     mul.wide.u32 %rd14, %r42, 4; add.u64 %rd14, %rd3, %rd14;
-    ld.global.nc.u32 %r44, [%rd14]; // tid
+    ld.global.nc/*L2P_256*/.u32 %r44, [%rd14]/*EF*/; // tid
 
     mul.wide.u32 %rd15, %r44, 80; add.u64 %rd15, %rd1, %rd15;
-    ld.global.nc.v4.f32 {%f11, %f12, %f13, %f14}, [%rd15+0];
-    ld.global.nc.v4.f32 {%f15, %f16, %f17, %f18}, [%rd15+16];
-    ld.global.nc.v4.f32 {%f19, %f20, %f21, %f22}, [%rd15+32];
+    ld.global.nc/*L2P_256*/.v4.f32 {%f11, %f12, %f13, %f14}, [%rd15+0]/*EF*/;
+    ld.global.nc/*L2P*/.v4.f32 {%f15, %f16, %f17, %f18}, [%rd15+16]/*EF*/;
+    ld.global.nc/*L2P*/.v4.f32 {%f19, %f20, %f21, %f22}, [%rd15+32]/*EF*/;
 
     mov.u32 %r47, 0; // default s_tkey = 0
     @!%p16 bra HIZ_CHK_GT;
@@ -634,8 +635,8 @@ HIZ_CHK_EQ:
         @%p1 bra REJECT_TRI;
 
 HIZ_PASSED:
-    ld.global.nc.v4.f32 {%f25, %f26, %f27, %f28}, [%rd15+48]; // inv_area, minx, miny, maxx
-    ld.global.nc.u32    %r48,                     [%rd15+76]; // idx.w
+    ld.global.nc/*L2P*/.v4.f32 {%f25, %f26, %f27, %f28}, [%rd15+48]/*EF*/; // inv_area, minx, miny, maxx
+    ld.global.nc/*L2P*/.u32    %r48,                     [%rd15+76]/*EF*/; // idx.w
     and.b32 %r49, %r48, 0xFFFF;
 
     cvt.rzi.s32.f32 %rs1, %f26; mov.b32 %rs5, %r23; sub.s32 %rs1, %rs1, %rs5;
@@ -967,7 +968,7 @@ OUT_FUSED_DEP:
             mov.b32 %f3, %r32;
             ld.param.u64 %rd13, [p_depth];
             mul.wide.u32 %rd14, %r25, 4; add.u64 %rd14, %rd13, %rd14;
-            @!%p31 st.global.f32 [%rd14], %f3;
+            @!%p31 st.global/*L2P*/.f32 [%rd14], %f3/*EL*/;
             @!%p31 bra OUT_FUSED_HIZ;
             @%p17  red.global.max.u32 [%rd14], %r32;
             @!%p17 red.global.min.u32 [%rd14], %r32;
@@ -1014,7 +1015,7 @@ OUT_NORMAL_VIS:
     @!%p1 bra OUT_CHK_NANITE;
         ld.param.u64 %rd13, [p_vis];
         mul.wide.u32 %rd14, %r25, 8; add.u64 %rd14, %rd13, %rd14;
-        st.global.u64 [%rd14], %rd10;
+        st.global/*L2P*/.u64 [%rd14], %rd10/*EL*/;
 
 OUT_CHK_NANITE:
     @!%p14 bra CHK_COMPACT_STN;
@@ -1175,6 +1176,7 @@ static const char* kPtxDpxFineBpeel = R"PTX(
     .reg .s32 %rs<6>;
     .reg .f32 %f<46>;
     .reg .pred %p<30>;
+    /*L2_INIT*/
 
     // Keep ONLY 3 core BDA pointers persistent across BP_TRI_LOOP; load all others on demand (0 B .local spill!)
     ld.param.u64 %rd1, [p_tris];
@@ -1505,11 +1507,11 @@ BP_CLR_BAR:
 
     add.u32 %r42, %r38, %r40; add.u32 %r42, %r42, %r9;
     mul.wide.u32 %rd10, %r42, 4; add.u64 %rd10, %rd3, %rd10;
-    ld.global.nc.u32 %r44, [%rd10];
+    ld.global.nc/*L2P_256*/.u32 %r44, [%rd10]/*EF*/;
     mul.wide.u32 %rd11, %r44, 80; add.u64 %rd11, %rd1, %rd11;
-    ld.global.nc.v4.f32 {%f11, %f12, %f13, %f14}, [%rd11+0];
-    ld.global.nc.v4.f32 {%f15, %f16, %f17, %f18}, [%rd11+16];
-    ld.global.nc.v4.f32 {%f19, %f20, %f21, %f22}, [%rd11+32];
+    ld.global.nc/*L2P_256*/.v4.f32 {%f11, %f12, %f13, %f14}, [%rd11+0]/*EF*/;
+    ld.global.nc/*L2P*/.v4.f32 {%f15, %f16, %f17, %f18}, [%rd11+16]/*EF*/;
+    ld.global.nc/*L2P*/.v4.f32 {%f19, %f20, %f21, %f22}, [%rd11+32]/*EF*/;
 
     // Exact Loader Tile Hi-Z Cull (before loading +48/+76 & before SMEM!)
     @!%p22 bra BP_HIZ_GT;
@@ -1539,8 +1541,8 @@ BP_HIZ_EQ:
         @%p1 bra BP_REJECT_TRI;
 
 BP_HIZ_OK:
-    ld.global.nc.v4.f32 {%f25, %f26, %f27, %f28}, [%rd11+48];
-    ld.global.nc.u32    %r48,                     [%rd11+76];
+    ld.global.nc/*L2P*/.v4.f32 {%f25, %f26, %f27, %f28}, [%rd11+48]/*EF*/;
+    ld.global.nc/*L2P*/.u32    %r48,                     [%rd11+76]/*EF*/;
     and.b32 %r49, %r48, 0xFFFF;
 
     cvt.rzi.s32.f32 %rs1, %f26; mov.b32 %rs5, %r23; sub.s32 %rs1, %rs1, %rs5;
@@ -1877,17 +1879,17 @@ BP_WRITE_VIS:
         mul.wide.u32 %rd10, %r25, 8; add.u64 %rd10, %rd13, %rd10;
         mul.lo.u32 %r31, %r1, %r2;
         mul.wide.u32 %rd11, %r31, 8; // layer_stride * 8
-        mov.b64 %rd12, {%r88, %r88}; st.global.u64 [%rd10], %rd12;
+        mov.b64 %rd12, {%r88, %r88}; st.global/*L2P*/.u64 [%rd10], %rd12/*EL*/;
         setp.lt.u32 %p1, %r17, 2; setp.eq.u32 %p2, %r89, 0xFFFFFFFF; or.pred %p1, %p1, %p2; @%p1 bra BP_NANITE;
-            add.u64 %rd10, %rd10, %rd11; mov.b64 %rd12, {%r89, %r89}; st.global.u64 [%rd10], %rd12;
+            add.u64 %rd10, %rd10, %rd11; mov.b64 %rd12, {%r89, %r89}; st.global/*L2P*/.u64 [%rd10], %rd12/*EL*/;
         setp.lt.u32 %p1, %r17, 3; setp.eq.u32 %p2, %r90, 0xFFFFFFFF; or.pred %p1, %p1, %p2; @%p1 bra BP_NANITE;
-            add.u64 %rd10, %rd10, %rd11; mov.b64 %rd12, {%r90, %r90}; st.global.u64 [%rd10], %rd12;
+            add.u64 %rd10, %rd10, %rd11; mov.b64 %rd12, {%r90, %r90}; st.global/*L2P*/.u64 [%rd10], %rd12/*EL*/;
         setp.lt.u32 %p1, %r17, 4; setp.eq.u32 %p2, %r91, 0xFFFFFFFF; or.pred %p1, %p1, %p2; @%p1 bra BP_NANITE;
-            add.u64 %rd10, %rd10, %rd11; mov.b64 %rd12, {%r91, %r91}; st.global.u64 [%rd10], %rd12;
+            add.u64 %rd10, %rd10, %rd11; mov.b64 %rd12, {%r91, %r91}; st.global/*L2P*/.u64 [%rd10], %rd12/*EL*/;
         setp.lt.u32 %p1, %r17, 5; setp.eq.u32 %p2, %r92, 0xFFFFFFFF; or.pred %p1, %p1, %p2; @%p1 bra BP_NANITE;
-            add.u64 %rd10, %rd10, %rd11; mov.b64 %rd12, {%r92, %r92}; st.global.u64 [%rd10], %rd12;
+            add.u64 %rd10, %rd10, %rd11; mov.b64 %rd12, {%r92, %r92}; st.global/*L2P*/.u64 [%rd10], %rd12/*EL*/;
         setp.lt.u32 %p1, %r17, 6; setp.eq.u32 %p2, %r93, 0xFFFFFFFF; or.pred %p1, %p1, %p2; @%p1 bra BP_NANITE;
-            add.u64 %rd10, %rd10, %rd11; mov.b64 %rd12, {%r93, %r93}; st.global.u64 [%rd10], %rd12;
+            add.u64 %rd10, %rd10, %rd11; mov.b64 %rd12, {%r93, %r93}; st.global/*L2P*/.u64 [%rd10], %rd12/*EL*/;
 
 BP_NANITE:
     @!%p14 bra BP_COMPACT_STN;
@@ -2145,12 +2147,12 @@ bool sm_hopper_init_fine_v17(SmDevice* dev) {
     auto& H = dev->hopper;
     if (!dev->fn.CreateCuModuleNVX || !dev->fn.CreateCuFunctionNVX || !dev->fn.CmdCuLaunchKernelNVX) return false;
     bool ok1 = false, ok2 = false;
-    if (compile_fine_v17_module(dev, "dpx_fine_v17", kPtxDpxFineV17, &H.mod_dpx_fine_v17)) {
+    if (sm_hopper_compile_ptx_module(dev, "dpx_fine_v17", kPtxDpxFineV17, &H.mod_dpx_fine_v17)) {
         VkCuFunctionCreateInfoNVX fci{VK_STRUCTURE_TYPE_CU_FUNCTION_CREATE_INFO_NVX, nullptr,
                                       H.mod_dpx_fine_v17, "hopper_dpx_fine_v17"};
         ok1 = (dev->fn.CreateCuFunctionNVX(dev->real_dev, &fci, nullptr, &H.fn_dpx_fine_v17) == VK_SUCCESS);
     }
-    if (compile_fine_v17_module(dev, "dpx_fine_bpeel", kPtxDpxFineBpeel, &H.mod_dpx_fine_bpeel)) {
+    if (sm_hopper_compile_ptx_module(dev, "dpx_fine_bpeel", kPtxDpxFineBpeel, &H.mod_dpx_fine_bpeel)) {
         VkCuFunctionCreateInfoNVX fci{VK_STRUCTURE_TYPE_CU_FUNCTION_CREATE_INFO_NVX, nullptr,
                                       H.mod_dpx_fine_bpeel, "hopper_dpx_fine_bpeel"};
         ok2 = (dev->fn.CreateCuFunctionNVX(dev->real_dev, &fci, nullptr, &H.fn_dpx_fine_bpeel) == VK_SUCCESS);
@@ -2217,7 +2219,8 @@ bool sm_hopper_try_fine_v17(SmCommandBuffer* scb,
         &W, &H_px, &tx, &max_tris_per_tile, &flags, &ty, &min_db, &max_db,
         &flags2, &meta_idx, &stn_front_cfg, &stn_back_cfg, &stn_refs, &stn_flags
     };
-    uint32_t gx = pers_ws ? std::max(1u, launch_wgs) : tx;
+    uint32_t cap = std::max(launch_wgs, H.sm_count * 4u);
+    uint32_t gx = pers_ws ? std::min<uint32_t>(cap, std::max<uint32_t>(1u, tx * ty)) : tx;
     uint32_t gy = pers_ws ? 1u : ty;
     VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX, nullptr, H.fn_dpx_fine_v17,
                          gx, gy, 1, 256, 1, 1, 0, 23, params, 0, nullptr};
@@ -2272,7 +2275,8 @@ bool sm_hopper_try_fine_bpeel(SmCommandBuffer* scb,
         &W, &H_px, &tx, &max_tris_per_tile, &flags, &ty, &min_db, &max_db,
         &flags2, &meta_idx, &stn_front_cfg, &stn_back_cfg, &stn_refs, &stn_flags
     };
-    uint32_t gx = pers_ws ? std::max(1u, launch_wgs) : tx;
+    uint32_t cap = std::max(launch_wgs, H.sm_count * 4u);
+    uint32_t gx = pers_ws ? std::min<uint32_t>(cap, std::max<uint32_t>(1u, tx * ty)) : tx;
     uint32_t gy = pers_ws ? 1u : ty;
     VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX, nullptr, H.fn_dpx_fine_bpeel,
                          gx, gy, 1, 256, 1, 1, 0, 22, params, 0, nullptr};

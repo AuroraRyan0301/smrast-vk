@@ -140,6 +140,8 @@ struct SmHopperBackend {
 bool sm_hopper_init(SmDevice* dev);
 void sm_hopper_destroy(SmDevice* dev);
 void sm_hopper_print_stats(const SmHopperBackend& H);
+// Opt 16.1: Shared PTX 8.2 compiler with Hopper 60MB L2 cache policy expansion & safe automatic fallback
+bool sm_hopper_compile_ptx_module(SmDevice* dev, const char* name, const char* raw_ptx, VkCuModuleNVX* out_mod);
 
 // Inline VK_NVX_binary_import dispatch hooks (return true if executed via Hopper PTX, false -> Vulkan fallback)
 bool sm_hopper_try_clear(SmCommandBuffer* scb,
@@ -308,7 +310,9 @@ bool sm_hopper_try_fine_sp(SmCommandBuffer* scb,
                            uint32_t flags2,
                            float min_db, float max_db,
                            uint32_t meta_idx,
-                           uint32_t launch_wgs);
+                           uint32_t launch_wgs,
+                           uint32_t active_base = 0u,
+                           uint32_t in_hdr_idx = 8u);
 
 // v1.7 Native Hopper sm_90a Stencil-Only Accelerators (src/smrast_hopper_stencil.cpp)
 bool sm_hopper_init_stencil(SmDevice* dev);

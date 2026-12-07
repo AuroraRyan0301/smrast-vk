@@ -97,6 +97,7 @@ static const char* kPtxDpxBin = R"PTX(
     .reg .s32 %rs<18>;
     .reg .f32 %f<72>;
     .reg .pred %p<26>;
+    /*L2_INIT*/
 
     // Keep only 4 core BDA pointers persistent; load remaining 7 from L0 constant bank .param on demand!
     ld.param.u64 %rd1, [p_clip_verts];
@@ -610,11 +611,11 @@ LIN_FAN:
 
 LOAD_CLIP_POS:
     mul.lo.u32 %r53, %r50, %r6; mul.wide.u32 %rd11, %r53, 16; add.u64 %rd11, %rd1, %rd11;
-    ld.global.nc.v4.f32 {%f1, %f2, %f3, %f4}, [%rd11];
+    ld.global.nc/*L2P_256*/.v4.f32 {%f1, %f2, %f3, %f4}, [%rd11]/*EF*/;
     mul.lo.u32 %r53, %r51, %r6; mul.wide.u32 %rd11, %r53, 16; add.u64 %rd11, %rd1, %rd11;
-    ld.global.nc.v4.f32 {%f5, %f6, %f7, %f8}, [%rd11];
+    ld.global.nc/*L2P_256*/.v4.f32 {%f5, %f6, %f7, %f8}, [%rd11]/*EF*/;
     mul.lo.u32 %r53, %r52, %r6; mul.wide.u32 %rd11, %r53, 16; add.u64 %rd11, %rd1, %rd11;
-    ld.global.nc.v4.f32 {%f9, %f10, %f11, %f12}, [%rd11];
+    ld.global.nc/*L2P_256*/.v4.f32 {%f9, %f10, %f11, %f12}, [%rd11]/*EF*/;
 
     mov.b32 %r54, %f4;  setp.eq.u32 %p1, %r54, 0x7FC0DEAD;
     mov.b32 %r55, %f8;  setp.eq.u32 %p2, %r55, 0x7FC0DEAD; or.pred %p1, %p1, %p2;
@@ -879,7 +880,7 @@ PT_NO_DBIAS:
         ld.param.u64 %rd12, [p_tile_hiz];
         mul.lo.u32 %r54, %r62, %r3; add.u32 %r54, %r54, %r61;
         mul.wide.u32 %rd13, %r54, 8; add.u64 %rd12, %rd12, %rd13;
-        ld.global.nc.v2.f32 {%f48, %f49}, [%rd12];
+        ld.global.nc/*L2P*/.v2.f32 {%f48, %f49}, [%rd12]/*EL*/;
         setp.eq.u32 %p1, %r65, 4; @!%p1 bra H1_N4; setp.gt.f32 %p2, %f47, %f48; @!%p2 bra PT_DONE; bra PT_SKIP_1T_HIZ;
 H1_N4:
         setp.eq.u32 %p1, %r65, 6; @!%p1 bra H1_N6; setp.ge.f32 %p2, %f47, %f48; @!%p2 bra PT_DONE; bra PT_SKIP_1T_HIZ;
@@ -915,7 +916,7 @@ CHZ_X:
         setp.gt.u32 %p1, %r68, %r63; @%p1 bra CHZ_YN;
         mul.lo.u32 %r54, %r67, %r3; add.u32 %r54, %r54, %r68;
         mul.wide.u32 %rd13, %r54, 8; add.u64 %rd13, %rd12, %rd13;
-        ld.global.nc.v2.f32 {%f48, %f49}, [%rd13];
+        ld.global.nc/*L2P*/.v2.f32 {%f48, %f49}, [%rd13]/*EL*/;
         mov.u32 %r69, 1;
         setp.eq.u32 %p1, %r65, 1; @!%p1 bra CH1; setp.lt.f32 %p2, %f46, %f49; selp.u32 %r69, 1, 0, %p2; bra CH_OK;
 CH1:
@@ -2854,12 +2855,12 @@ bool sm_hopper_init_bin(SmDevice* dev) {
     auto& H = dev->hopper;
     if (!dev->fn.CreateCuModuleNVX || !dev->fn.CreateCuFunctionNVX || !dev->fn.CmdCuLaunchKernelNVX) return false;
     bool ok1 = false, ok2 = false;
-    if (compile_bin_module(dev, "dpx_bin", kPtxDpxBin, &H.mod_dpx_bin)) {
+    if (sm_hopper_compile_ptx_module(dev, "dpx_bin", kPtxDpxBin, &H.mod_dpx_bin)) {
         VkCuFunctionCreateInfoNVX fci{VK_STRUCTURE_TYPE_CU_FUNCTION_CREATE_INFO_NVX, nullptr,
                                       H.mod_dpx_bin, "hopper_dpx_bin"};
         ok1 = (dev->fn.CreateCuFunctionNVX(dev->real_dev, &fci, nullptr, &H.fn_dpx_bin) == VK_SUCCESS);
     }
-    if (compile_bin_module(dev, "painter64_bin", kPtxPainter64Bin, &H.mod_painter64_bin)) {
+    if (sm_hopper_compile_ptx_module(dev, "painter64_bin", kPtxPainter64Bin, &H.mod_painter64_bin)) {
         VkCuFunctionCreateInfoNVX fci{VK_STRUCTURE_TYPE_CU_FUNCTION_CREATE_INFO_NVX, nullptr,
                                       H.mod_painter64_bin, "hopper_painter64_bin"};
         ok2 = (dev->fn.CreateCuFunctionNVX(dev->real_dev, &fci, nullptr, &H.fn_painter64_bin) == VK_SUCCESS);

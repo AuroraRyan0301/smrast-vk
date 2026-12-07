@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <cmath>
 #include <chrono>
 #include <algorithm>
@@ -2618,26 +2619,7 @@ struct CUlaunchConfig_compat {
 };
 
 static bool compile_nvx_module(SmDevice* dev, const char* name, const char* ptx, VkCuModuleNVX* out_mod) {
-    if (!dev->fn.CreateCuModuleNVX) return false;
-    VkCuModuleCreateInfoNVX mci{VK_STRUCTURE_TYPE_CU_MODULE_CREATE_INFO_NVX, nullptr, strlen(ptx) + 1, ptx};
-    VkResult r = dev->fn.CreateCuModuleNVX(dev->real_dev, &mci, nullptr, out_mod);
-    if (r != VK_SUCCESS) {
-        fprintf(stderr, "[SmRast-Hopper] WARN: vkCreateCuModuleNVX(%s) failed (%d)\n", name, r);
-        if (dev->hopper.libcuda_dl) {
-            auto pRet = (CUresult(*)(CUcontext*, CUdevice))dlsym(dev->hopper.libcuda_dl, "cuDevicePrimaryCtxRetain");
-            auto pSet = (CUresult(*)(CUcontext))dlsym(dev->hopper.libcuda_dl, "cuCtxSetCurrent");
-            auto pMod = (CUresult(*)(CUmodule*, const void*, unsigned, int*, void**))dlsym(dev->hopper.libcuda_dl, "cuModuleLoadDataEx");
-            if (pRet && pSet && pMod) {
-                CUcontext c = nullptr; pRet(&c, 0); pSet(c);
-                char ebuf[2048] = {0}; int opts[2] = {5, 6}; void* vals[2] = {ebuf, (void*)sizeof(ebuf)};
-                CUmodule m = nullptr; pMod(&m, ptx, 2, opts, vals);
-                if (ebuf[0]) fprintf(stderr, "[SmRast-Hopper] ptxas(%s): %s\n", name, ebuf);
-            }
-        }
-        *out_mod = VK_NULL_HANDLE;
-        return false;
-    }
-    return true;
+    return sm_hopper_compile_ptx_module(dev, name, ptx, out_mod);
 }
 
 static bool get_nvx_fn(SmDevice* dev, VkCuModuleNVX mod, const char* fn_name, VkCuFunctionNVX* out_fn) {
@@ -3290,4 +3272,80 @@ bool sm_hopper_run_cluster_dsmem_selftest(SmDevice* dev, double* out_us) {
     }
     if (ok) H.stats.cluster_dsmem.fetch_add(1, std::memory_order_relaxed);
     return ok;
+}
+
+// Opt 16.1: Hopper sm_90a / Blackwell sm_90 60MB L2 Cache Policy & L2::256B Prefetch Expansion + Automatic Safe Fallback
+static std::string sm_hopper_expand_l2_ptx(const char* raw_ptx, bool enable_l2, bool portable_sm90) {
+    std::string out(raw_ptx);
+    auto rep_all = [&](const char* tok, const char* val) {
+        size_t tlen = strlen(tok), vlen = strlen(val), pos = 0;
+        while ((pos = out.find(tok, pos)) != std::string::npos) {
+            out.replace(pos, tlen, val);
+            pos += vlen;
+        }
+    };
+    if (portable_sm90) {
+        rep_all(".target sm_90a", ".target sm_90");
+    }
+    if (enable_l2) {
+        rep_all("/*L2_INIT*/",
+                ".reg .u64 %rd_ef, %rd_el;\n"
+                "    createpolicy.fractional.L2::evict_first.b64 %rd_ef, 1.0;\n"
+                "    createpolicy.fractional.L2::evict_last.b64 %rd_el, 1.0;");
+        rep_all("/*L2P_256*/", ".L2::cache_hint.L2::256B");
+        rep_all("/*L2P*/",     ".L2::cache_hint");
+        rep_all("/*EF*/",      ", %rd_ef");
+        rep_all("/*EL*/",      ", %rd_el");
+    } else {
+        rep_all("/*L2_INIT*/", "");
+        rep_all("/*L2P_256*/", "");
+        rep_all("/*L2P*/",     "");
+        rep_all("/*EF*/",      "");
+        rep_all("/*EL*/",      "");
+    }
+    return out;
+}
+
+bool sm_hopper_compile_ptx_module(SmDevice* dev, const char* name, const char* raw_ptx, VkCuModuleNVX* out_mod) {
+    if (!dev->fn.CreateCuModuleNVX) return false;
+    static const bool kNoHopperL2 = (getenv("SMRAST_NO_HOPPER_L2") != nullptr);
+    const bool has_l2_tok = (strstr(raw_ptx, "/*L2_INIT*/") != nullptr);
+    // Keep .target sm_90a on Hopper (cc 9.x); rewrite to forward-compatible .target sm_90 on Blackwell+ (cc >= 10.x)!
+    const bool portable_sm90 = (dev->hopper.cc_major >= 10u);
+    auto try_once = [&](const char* ptx, bool log_err) -> bool {
+        VkCuModuleCreateInfoNVX mci{VK_STRUCTURE_TYPE_CU_MODULE_CREATE_INFO_NVX, nullptr, strlen(ptx) + 1, ptx};
+        VkResult r = dev->fn.CreateCuModuleNVX(dev->real_dev, &mci, nullptr, out_mod);
+        if (r == VK_SUCCESS && *out_mod != VK_NULL_HANDLE) return true;
+        if (log_err) {
+            fprintf(stderr, "[SmRast-Hopper] CreateCuModuleNVX(%s) failed: %d\n", name, (int)r);
+            if (dev->hopper.libcuda_dl) {
+                auto pRet = (CUresult(*)(CUcontext*, CUdevice))dlsym(dev->hopper.libcuda_dl, "cuDevicePrimaryCtxRetain");
+                auto pSet = (CUresult(*)(CUcontext))dlsym(dev->hopper.libcuda_dl, "cuCtxSetCurrent");
+                auto pMod = (CUresult(*)(CUmodule*, const void*, unsigned, int*, void**))dlsym(dev->hopper.libcuda_dl, "cuModuleLoadDataEx");
+                if (pRet && pSet && pMod) {
+                    CUcontext c = nullptr; pRet(&c, 0); pSet(c);
+                    char ebuf[4096] = {};
+                    int opts[2] = {5, 6};
+                    void* vals[2] = {ebuf, (void*)(uintptr_t)sizeof(ebuf)};
+                    CUmodule m = nullptr;
+                    pMod(&m, ptx, 2, opts, vals);
+                    if (ebuf[0]) fprintf(stderr, "[SmRast-Hopper] ptxas(%s): %s\n", name, ebuf);
+                }
+            }
+        }
+        *out_mod = VK_NULL_HANDLE;
+        return false;
+    };
+    if (!has_l2_tok) {
+        if (!portable_sm90) return try_once(raw_ptx, true);
+        std::string port_ptx = sm_hopper_expand_l2_ptx(raw_ptx, false, true);
+        return try_once(port_ptx.c_str(), true);
+    }
+    if (!kNoHopperL2) {
+        std::string l2_ptx = sm_hopper_expand_l2_ptx(raw_ptx, true, portable_sm90);
+        if (try_once(l2_ptx.c_str(), false)) return true;
+        fprintf(stderr, "[SmRast-Hopper] WARN: L2 cache policy compilation failed for %s, falling back to plain PTX\n", name);
+    }
+    std::string plain_ptx = sm_hopper_expand_l2_ptx(raw_ptx, false, portable_sm90);
+    return try_once(plain_ptx.c_str(), true);
 }
