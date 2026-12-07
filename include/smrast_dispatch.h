@@ -36,6 +36,7 @@ struct SmShaderSemantics {
     bool has_atomic_ops           = false; // OpAtomic*
     bool has_fragment_interlock   = false; // PixelInterlock* / OpBeginInvocationInterlockEXT
     bool has_early_fragment_tests = false; // ExecutionMode EarlyFragmentTests
+    bool has_post_depth_coverage  = false; // ExecutionMode PostDepthCoverage (4446)
 
     bool has_side_effects() const {
         return has_storage_buffer_write || has_storage_image_write ||

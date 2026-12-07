@@ -92,6 +92,7 @@ constexpr uint32_t kBuiltInFragDepth = 22;
 
 // Execution Modes
 constexpr uint32_t kExecModeEarlyFragmentTests = 9;
+constexpr uint32_t kExecModePostDepthCoverage = 4446;
 constexpr uint32_t kExecModePixelInterlockOrderedEXT = 5366;
 constexpr uint32_t kExecModePixelInterlockUnorderedEXT = 5367;
 constexpr uint32_t kExecModeSampleInterlockOrderedEXT = 5368;
@@ -152,6 +153,9 @@ SmShaderSemantics sm_analyze_fragment_spirv(const std::vector<uint32_t>& spv) {
         if (op == kOpExecutionMode && wc >= 3) {
             uint32_t mode = spv[i + 2];
             if (mode == kExecModeEarlyFragmentTests) {
+                sem.has_early_fragment_tests = true;
+            } else if (mode == kExecModePostDepthCoverage) {
+                sem.has_post_depth_coverage = true;
                 sem.has_early_fragment_tests = true;
             } else if (mode >= kExecModePixelInterlockOrderedEXT &&
                        mode <= kExecModeShadingRateInterlockUnorderedEXT) {

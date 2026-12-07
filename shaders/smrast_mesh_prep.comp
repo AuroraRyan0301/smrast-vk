@@ -1,0 +1,59 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+
+// SmRast-VK Wave A3 Mesh Shader GPU Draw Prep (Direct, Indirect, IndirectCount)
+// Resets mesh_task_buf header + disp_cmds + tile_counts meta, and prepares indirect dispatch dims!
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer U32Ref { uint d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32RoRef { uint d[]; };
+
+layout(push_constant, scalar) uniform Push {
+    uint64_t task_buf_bda;   // mesh_task_buf: [0..2]=mesh indirect disp (0,1,1), [3]=num_tasks (0)
+    uint64_t disp_cmds_bda;  // slot ind_disp_buf: [0..2]=task/mesh ind disp, [8..11]=active_tiles, [14]=emitted_prims
+    uint64_t tile_cnt_bda;   // slot tile_count_buf
+    uint64_t ind_buf_bda;    // app indirect VkDrawMeshTasksIndirectCommandEXT buffer (0 if direct)
+    uint64_t cnt_buf_bda;    // app count buffer (0 if !indirectCount)
+    uint meta_idx;           // cap_tiles
+    uint draw_idx;           // draw index within multi-draw indirect
+    uint ind_stride;         // byte stride in ind_buf
+    uint gx;                 // direct groupCountX
+    uint gy;                 // direct groupCountY
+    uint gz;                 // direct groupCountZ
+    uint flags;              // bit0=reset_emitted_prims, bit1=is_indirect, bit2=has_cnt_buf
+};
+
+void main() {
+    if (task_buf_bda != 0ul) {
+        U32Ref tb = U32Ref(task_buf_bda);
+        tb.d[0] = 0u; tb.d[1] = 1u; tb.d[2] = 1u; tb.d[3] = 0u;
+        tb.d[4] = 0u; tb.d[5] = 0u; tb.d[6] = 0u; tb.d[7] = 0u;
+    }
+    U32Ref dc = U32Ref(disp_cmds_bda);
+    if ((flags & 1u) != 0u) {
+        dc.d[8]  = 0u; dc.d[9]  = 1u; dc.d[10] = 1u; dc.d[11] = 0u;
+        dc.d[12] = 0u; dc.d[13] = 0u; dc.d[14] = 0u; dc.d[15] = 0u;
+        U32Ref tc = U32Ref(tile_cnt_bda);
+        tc.d[meta_idx]      = 0u;
+        tc.d[meta_idx + 1u] = 0u;
+    }
+    uint ox = gx, oy = gy, oz = gz;
+    if ((flags & 2u) != 0u && ind_buf_bda != 0ul) {
+        bool is_active = true;
+        if ((flags & 4u) != 0u && cnt_buf_bda != 0ul) {
+            uint cnt = U32RoRef(cnt_buf_bda).d[0];
+            if (draw_idx >= cnt) is_active = false;
+        }
+        if (is_active) {
+            U32RoRef ib = U32RoRef(ind_buf_bda + uint64_t(draw_idx) * uint64_t(ind_stride));
+            ox = ib.d[0]; oy = ib.d[1]; oz = ib.d[2];
+        } else {
+            ox = 0u; oy = 0u; oz = 0u;
+        }
+    }
+    dc.d[0] = ox; dc.d[1] = oy; dc.d[2] = oz; dc.d[3] = 0u;
+}

@@ -34,6 +34,138 @@
 #define ICD_LOADER_MAGIC 0x01CDC0DE
 #endif
 
+#ifndef VK_KHR_dynamic_rendering_local_read
+#define VK_KHR_dynamic_rendering_local_read 1
+#define VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME "VK_KHR_dynamic_rendering_local_read"
+#define VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR ((VkImageLayout)1000232000)
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR ((VkStructureType)1000232000)
+#define VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR ((VkStructureType)1000232001)
+#define VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO_KHR ((VkStructureType)1000232002)
+typedef struct VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        dynamicRenderingLocalRead;
+} VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR;
+typedef struct VkRenderingAttachmentLocationInfoKHR {
+    VkStructureType sType;
+    const void*     pNext;
+    uint32_t        colorAttachmentCount;
+    const uint32_t* pColorAttachmentLocations;
+} VkRenderingAttachmentLocationInfoKHR;
+typedef struct VkRenderingInputAttachmentIndexInfoKHR {
+    VkStructureType sType;
+    const void*     pNext;
+    uint32_t        colorAttachmentCount;
+    const uint32_t* pColorAttachmentInputIndices;
+    const uint32_t* pDepthInputAttachmentIndex;
+    const uint32_t* pStencilInputAttachmentIndex;
+} VkRenderingInputAttachmentIndexInfoKHR;
+#endif
+
+// Compat definitions for VK_EXT_ray_tracing_invocation_reorder (added after Vulkan 1.3.275)
+#ifndef VK_EXT_ray_tracing_invocation_reorder
+#define VK_EXT_ray_tracing_invocation_reorder 1
+#define VK_EXT_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME "VK_EXT_ray_tracing_invocation_reorder"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_EXT   ((VkStructureType)1000581000)
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_PROPERTIES_EXT ((VkStructureType)1000581001)
+typedef VkRayTracingInvocationReorderModeNV VkRayTracingInvocationReorderModeEXT;
+#define VK_RAY_TRACING_INVOCATION_REORDER_MODE_NONE_EXT    VK_RAY_TRACING_INVOCATION_REORDER_MODE_NONE_NV
+#define VK_RAY_TRACING_INVOCATION_REORDER_MODE_REORDER_EXT VK_RAY_TRACING_INVOCATION_REORDER_MODE_REORDER_NV
+typedef struct VkPhysicalDeviceRayTracingInvocationReorderFeaturesEXT {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        rayTracingInvocationReorder;
+} VkPhysicalDeviceRayTracingInvocationReorderFeaturesEXT;
+typedef struct VkPhysicalDeviceRayTracingInvocationReorderPropertiesEXT {
+    VkStructureType                      sType;
+    void*                                pNext;
+    VkRayTracingInvocationReorderModeEXT rayTracingInvocationReorderReorderingHint;
+    uint32_t                             maxShaderBindingTableRecordIndex;
+} VkPhysicalDeviceRayTracingInvocationReorderPropertiesEXT;
+#endif
+
+// Compat definitions for Wave A4 Vulkan 1.4 / KHR compute/SPIR-V extensions (added after Vulkan 1.3.275)
+#ifndef VK_KHR_compute_shader_derivatives
+#define VK_KHR_compute_shader_derivatives 1
+#define VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME "VK_KHR_compute_shader_derivatives"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR   ((VkStructureType)1000201000)
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_PROPERTIES_KHR ((VkStructureType)1000511000)
+typedef VkPhysicalDeviceComputeShaderDerivativesFeaturesNV VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR;
+typedef struct VkPhysicalDeviceComputeShaderDerivativesPropertiesKHR {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        meshAndTaskShaderDerivatives;
+} VkPhysicalDeviceComputeShaderDerivativesPropertiesKHR;
+#endif
+
+#ifndef VK_KHR_shader_quad_control
+#define VK_KHR_shader_quad_control 1
+#define VK_KHR_SHADER_QUAD_CONTROL_EXTENSION_NAME "VK_KHR_shader_quad_control"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_QUAD_CONTROL_FEATURES_KHR ((VkStructureType)1000235000)
+typedef struct VkPhysicalDeviceShaderQuadControlFeaturesKHR {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        shaderQuadControl;
+} VkPhysicalDeviceShaderQuadControlFeaturesKHR;
+#endif
+
+#ifndef VK_KHR_shader_maximal_reconvergence
+#define VK_KHR_shader_maximal_reconvergence 1
+#define VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME "VK_KHR_shader_maximal_reconvergence"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR ((VkStructureType)1000434000)
+typedef struct VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        shaderMaximalReconvergence;
+} VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR;
+#endif
+
+#ifndef VK_KHR_shader_float_controls2
+#define VK_KHR_shader_float_controls2 1
+#define VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME "VK_KHR_shader_float_controls2"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR ((VkStructureType)1000528000)
+typedef struct VkPhysicalDeviceShaderFloatControls2FeaturesKHR {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        shaderFloatControls2;
+} VkPhysicalDeviceShaderFloatControls2FeaturesKHR;
+#endif
+
+#ifndef VK_KHR_shader_subgroup_rotate
+#define VK_KHR_shader_subgroup_rotate 1
+#define VK_KHR_SHADER_SUBGROUP_ROTATE_EXTENSION_NAME "VK_KHR_shader_subgroup_rotate"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR ((VkStructureType)1000416000)
+#define VK_SUBGROUP_FEATURE_ROTATE_BIT_KHR           ((VkSubgroupFeatureFlagBits)0x00000200)
+#define VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR ((VkSubgroupFeatureFlagBits)0x00000400)
+typedef struct VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        shaderSubgroupRotate;
+    VkBool32        shaderSubgroupRotateClustered;
+} VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR;
+#endif
+
+#ifndef VK_KHR_shader_expect_assume
+#define VK_KHR_shader_expect_assume 1
+#define VK_KHR_SHADER_EXPECT_ASSUME_EXTENSION_NAME "VK_KHR_shader_expect_assume"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR ((VkStructureType)1000544000)
+typedef struct VkPhysicalDeviceShaderExpectAssumeFeaturesKHR {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        shaderExpectAssume;
+} VkPhysicalDeviceShaderExpectAssumeFeaturesKHR;
+#endif
+
+static constexpr uint32_t SM_A4_LOWER_CS_DERIV      = (1u << 0u);
+static constexpr uint32_t SM_A4_LOWER_QUAD_CTRL     = (1u << 1u);
+static constexpr uint32_t SM_A4_LOWER_MAX_RECONV    = (1u << 2u);
+static constexpr uint32_t SM_A4_LOWER_FLOAT_CTRL2   = (1u << 3u);
+static constexpr uint32_t SM_A4_LOWER_SUBGRP_ROT    = (1u << 4u);
+static constexpr uint32_t SM_A4_LOWER_EXPECT_ASSUME = (1u << 5u);
+static constexpr uint32_t SM_A4_LOWER_COOP_MAT      = (1u << 6u);
+static constexpr uint32_t SM_A4_LOWER_ALL_NON_COOP  = 0x3Fu;
+static constexpr uint32_t SM_A4_LOWER_ALL           = 0x7Fu;
+
 static constexpr uint32_t SM_MAX_MRT            = 8;
 static constexpr uint32_t SM_MAX_VARYINGS       = 15;
 static constexpr uint32_t SM_VERT_STRIDE_VEC4   = 1 + SM_MAX_VARYINGS; // 16 vec4 = 256 bytes
@@ -204,6 +336,8 @@ struct BackendInstFns {
     PFN_vkEnumerateDeviceExtensionProperties EnumerateDeviceExtensionProperties = nullptr;
     PFN_vkCreateDevice CreateDevice = nullptr;
     PFN_vkGetDeviceProcAddr GetDeviceProcAddr = nullptr;
+    PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR GetPhysicalDeviceCooperativeMatrixPropertiesKHR = nullptr;
+    PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesNV  GetPhysicalDeviceCooperativeMatrixPropertiesNV  = nullptr;
 };
 
 struct BackendDevFns {
@@ -445,6 +579,9 @@ struct SmSubpassDesc {
     int depth_attach_idx = -1;
     std::vector<int> input_attach_idxs;
     uint32_t view_mask = 0;
+    int vrs_attach_idx = -1;
+    uint32_t vrs_texel_w = 16u;
+    uint32_t vrs_texel_h = 16u;
 };
 
 struct SmRenderPass {
@@ -636,6 +773,12 @@ struct SmFsCompileHints {
     bool     enable_tbuf            = false;
     bool     enable_fused_blend     = false;
     bool     enable_direct_storage  = false;
+    bool     alpha_to_one           = false;
+    bool     has_discard_rects      = false;
+    bool     enable_pstats_bda      = false;
+    bool     has_adv_blend          = false;
+    bool     has_wave_a2_m4         = false;
+    bool     has_vrs                = false;
 };
 
 struct SmSpecCopy {
@@ -664,8 +807,8 @@ struct SmSpecCopy {
 };
 
 struct SmPendingGfxCompile {
-    std::vector<uint32_t> vs_spv, tcs_spv, tes_spv, gs_spv, fs_spv;
-    SmSpecCopy vs_spec, tcs_spec, tes_spec, gs_spec, fs_spec;
+    std::vector<uint32_t> vs_spv, tcs_spv, tes_spv, gs_spv, task_spv, mesh_spv, fs_spv;
+    SmSpecCopy vs_spec, tcs_spec, tes_spec, gs_spec, task_spec, mesh_spec, fs_spec;
     SmFsCompileHints fs_hints;
     bool has_dyn_stencil = false;
     std::vector<SmDynUboDesc> pipe_dyn_ubos;
@@ -725,6 +868,8 @@ struct SmPipeline {
     bool is_compute = false;
     bool is_rt_pipe = false;
     uint32_t rt_group_count = 0;
+    VkPipelineLayout rt_comp_layout = VK_NULL_HANDLE;
+    uint32_t rt_set_index = 0;
     uint32_t seq_id = 0;
     uint64_t vs_spv_hash = 0;
     uint64_t fs_spv_hash = 0;
@@ -741,6 +886,8 @@ struct SmPipeline {
     VkPipeline tcs_comp_pipe = VK_NULL_HANDLE;
     VkPipeline tes_comp_pipe = VK_NULL_HANDLE;
     VkPipeline gs_comp_pipe = VK_NULL_HANDLE;
+    VkPipeline task_comp_pipe = VK_NULL_HANDLE;
+    VkPipeline mesh_comp_pipe = VK_NULL_HANDLE;
     VkPipelineLayout fs_canon_layout = VK_NULL_HANDLE; // v2.0 canonical FS layout (unused/bindless app sets -> empty_dsl)
     VkPipeline fs_comp_pipe = VK_NULL_HANDLE;      // SM_FS_MODE = 0 (Non-persistent Tile/VisBuf FS)
     bool fs_pipe_cached = false;                   // owned by SmDevice::fs_pipe_cache if true
@@ -802,6 +949,16 @@ struct SmPipeline {
     uint32_t gs_out_topo = 0;       // 0=TRI_LIST, 3=LINE_LIST, 5=POINT_LIST
     uint32_t gs_invocations = 1;
     uint32_t gs_max_verts = 3;
+    bool has_mesh = false;
+    bool has_task = false;
+    bool mesh_writes_prim_id = false;
+    bool mesh_writes_layer = false;
+    bool mesh_writes_vrs = false;
+    uint32_t mesh_out_topo = 0;     // 0=TRI_LIST, 3=LINE_LIST, 5=POINT_LIST
+    uint32_t mesh_max_verts = 3;
+    uint32_t mesh_max_prims = 1;
+    uint32_t task_local_size[3] = {1, 1, 1};
+    uint32_t mesh_local_size[3] = {1, 1, 1};
     uint32_t vs_out_stride_vec4 = SM_VERT_STRIDE_VEC4;
     uint32_t vert_stride_vec4 = SM_VERT_STRIDE_VEC4; // stride consumed by Bin & FS (GS out if has_gs, else VS out)
     bool has_xfb = false;
@@ -892,6 +1049,48 @@ struct SmPipeline {
     bool has_static_scissor = false;
     VkRect2D static_scissor{};
     uint32_t dyn_state_mask = 0; // bitmask of VkDynamicState entries declared by this pipeline
+    uint32_t dyn_state_mask2 = 0; // extended dynamic states: b0=CWE, b1=DRECT, b2=DRECT_EN, b3=DRECT_MODE, b4=VTX_IN, b5=SAMPLE_LOCS, b6=VRS
+
+    // Wave A1: Compute workgroup size + Core/EXT Raster & Dynamic Vertex Input state
+    uint32_t comp_local_size[3] = {1u, 1u, 1u};
+    VkSampleCountFlagBits rasterization_samples = VK_SAMPLE_COUNT_1_BIT;
+    bool alpha_to_one = false;
+    VkDepthBiasRepresentationEXT depth_bias_repr = VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT;
+    bool depth_bias_exact = false;
+    bool color_write_enable[SM_MAX_MRT] = {true,true,true,true,true,true,true,true};
+    bool discard_rect_enable = false;
+    VkDiscardRectangleModeEXT discard_rect_mode = VK_DISCARD_RECTANGLE_MODE_EXCLUSIVE_EXT;
+    uint32_t discard_rect_count = 0;
+    VkRect2D discard_rects[8] = {};
+    bool has_dyn_vtx_input = false;
+    std::vector<uint32_t> vs_dyn_orig_spv;
+    struct SmDynVsEntry {
+        VkPipeline pipe = VK_NULL_HANDLE;
+        uint32_t used_vb_mask = 0;
+        uint32_t inst_mask = 0;
+        uint32_t strides[SM_MAX_VTX_BINDINGS] = {16,16,16,16,16,16,16,16};
+    };
+    std::unordered_map<uint64_t, SmDynVsEntry> dyn_vs_cache;
+
+    // Wave A2: Conservative Raster, Sample Locations, VRS, Advanced Blend, Dynamic Rendering Local Read
+    uint32_t cons_rast_mode = 0u; // 0=DISABLED, 1=OVERESTIMATE, 2=UNDERESTIMATE
+    float    cons_over_extra = 0.0f;
+    bool     sample_locs_en = false;
+    VkSampleCountFlagBits sample_locs_per_px = VK_SAMPLE_COUNT_1_BIT;
+    float    sample_locs[4][2] = {{0.5f,0.5f},{0.5f,0.5f},{0.5f,0.5f},{0.5f,0.5f}};
+    bool     has_vrs_state = false;
+    uint32_t vrs_w = 1u, vrs_h = 1u;
+    VkFragmentShadingRateCombinerOpKHR vrs_comb[2] = {
+        VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR, VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR};
+    bool     vs_writes_prim_vrs = false;
+    bool     has_adv_blend = false;
+    bool     adv_src_premul = true;
+    bool     adv_dst_premul = true;
+    VkBlendOverlapEXT adv_overlap = VK_BLEND_OVERLAP_UNCORRELATED_EXT;
+    bool     has_rend_att_locs = false;
+    uint32_t rend_att_locs[SM_MAX_MRT] = {0,1,2,3,4,5,6,7};
+    bool     has_rend_in_att_idxs = false;
+    uint32_t rend_in_att_idxs[SM_MAX_MRT] = {0,1,2,3,4,5,6,7};
 
     // v1.2/v2.0 Thread-safe lazy & async background graphics pipeline compilation
     std::atomic<uint32_t> ref_cnt{1};
@@ -977,7 +1176,20 @@ struct alignas(256) SmGsParamsUBO {
     uint32_t meta_idx;
     uint32_t clip_vert_base;
     uint32_t last_pv;            // 1 = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT
-    uint32_t flags;              // bit0 = prim_restart_en
+    uint32_t flags;              // bit0 = prim_restart_en; Mesh: bit0=has_task, bit1=pstats_en, bit2=pgen_en, bit3=mesh_pgen_en
+    // Wave A3 Task/Mesh BDA extensions (fits well inside alignas(256)!)
+    uint32_t task_pay_bda_lo;
+    uint32_t task_pay_bda_hi;
+    uint32_t pstats_bda_lo;
+    uint32_t pstats_bda_hi;
+    uint32_t pgen_bda_lo;
+    uint32_t pgen_bda_hi;
+    uint32_t mesh_pgen_bda_lo;
+    uint32_t mesh_pgen_bda_hi;
+    uint32_t draw_id;
+    uint32_t view_index;
+    uint32_t max_tasks;
+    uint32_t pad_mesh;
 };
 
 struct alignas(256) SmTessParamsUBO {
@@ -998,7 +1210,7 @@ struct alignas(256) SmTessParamsUBO {
     uint32_t pad0, pad1;
 };
 
-struct alignas(512) SmFsParamsUBO {
+struct alignas(256) SmFsParamsUBO {
     uint32_t width;
     uint32_t height;
     uint32_t vert_stride_vec4;
@@ -1038,7 +1250,7 @@ struct alignas(512) SmFsParamsUBO {
     uint32_t ws_cursor_idx;      // v1.3: word offset in disp_cmds[] for persistent work-stealing cursor (0 = legacy 1-WG/tile)
     uint32_t mat_filter_id;      // v2.0: bit31=enable Nanite Multi-FS filter, bits 0..6=material ID (0..127)
     uint32_t line_stipple_cfg;   // [0..15]=pattern, [16..24]=factor(1..256), bit25=stipple_en, bit26=smooth_line_en
-    // v1.8 1-Dispatch Fused VS+FS Quad vertex-fetch params (fits exact 40B tail padding -> sizeof == 512B!)
+    // v1.8 1-Dispatch Fused VS+FS Quad vertex-fetch params (bytes 472..511)
     uint32_t qv_vb0_lo;
     uint32_t qv_vb0_hi;
     uint32_t qv_vb1_lo;
@@ -1049,8 +1261,25 @@ struct alignas(512) SmFsParamsUBO {
     uint32_t qv_fvert;           // first_vertex
     uint32_t qv_finst;           // first_instance
     uint32_t qv_draw_id;         // gl_DrawID
+    // Bucket A Extension Block (bytes 512..767 = 256B, 16-byte std430 aligned)
+    uint32_t extra_cfg2;         // b0=front_cw, b1=alpha_to_one, b2=drect_en, b3=drect_excl, b4..7=drect_cnt, b8=pstats_fs_en, b9=interlock, b10=post_dep_cov, b11=sample_locs, b12..13=cons_mode, b14=vrs_en
+    uint32_t pstats_query_slot;  // uint64 slot index into pstats BDA buffer (query_idx*16 + 7)
+    uint32_t pstats_bda_lo;
+    uint32_t pstats_bda_hi;
+    int32_t  discard_rects[8][4]; // ivec4[8]: {x0, y0, x1, y1} (bytes 528..655)
+    float    sample_locs[4][2];   // vec2[4]: custom sample offsets in [0,1] (bytes 656..687)
+    float    cons_over_extra;     // conservative rasterization overestimation extra size (bytes 688..691)
+    uint32_t vrs_comb_ops;        // shading rate combiner ops (bytes 692..695)
+    uint32_t vrs_img_bda_lo;      // shading rate attachment BDA lo (bytes 696..699)
+    uint32_t vrs_img_bda_hi;      // shading rate attachment BDA hi (bytes 700..703)
+    uint32_t vrs_texel_w;         // bytes 704..707
+    uint32_t vrs_texel_h;         // bytes 708..711
+    uint32_t vrs_stride;          // bytes 712..715
+    uint32_t adv_blend_cfg;       // bytes 716..719
+    uint32_t dyn_rt_loc_map[8];   // uvec4[2]: dynamic rendering local read color location map (bytes 720..751)
+    uint32_t fs_ext_pad[4];       // pad to exact 768B (bytes 752..767)
 };
-static_assert(sizeof(SmFsParamsUBO) == 512, "SmFsParamsUBO must be 512B");
+static_assert(sizeof(SmFsParamsUBO) == 768, "SmFsParamsUBO must be 768B");
 
 struct alignas(256) SmClearUBO {
     uint32_t width;
@@ -1149,6 +1378,11 @@ struct SmRasterEngine {
     VkPipelineLayout null_fs_occ_pl = VK_NULL_HANDLE;
     VkPipeline null_fs_occ_pipe = VK_NULL_HANDLE;
 
+    VkPipelineLayout qadd_pl = VK_NULL_HANDLE;
+    VkPipeline qadd_pipe = VK_NULL_HANDLE;
+    VkPipelineLayout mesh_prep_pl = VK_NULL_HANDLE;
+    VkPipeline mesh_prep_pipe = VK_NULL_HANDLE;
+
     VkDescriptorSetLayout vs_int_dsl = VK_NULL_HANDLE;
     VkDescriptorSetLayout gs_int_dsl = VK_NULL_HANDLE;
     VkDescriptorSetLayout fs_int_dsl = VK_NULL_HANDLE;
@@ -1219,8 +1453,10 @@ struct SmRasterEngine {
 
     VkBuffer gs_vert_buf = VK_NULL_HANDLE;     VkDeviceMemory gs_vert_mem = VK_NULL_HANDLE;     uint64_t gs_vert_bda = 0;
     VkBuffer tess_patch_buf = VK_NULL_HANDLE;  VkDeviceMemory tess_patch_mem = VK_NULL_HANDLE;
+    VkBuffer mesh_task_buf = VK_NULL_HANDLE;   VkDeviceMemory mesh_task_mem = VK_NULL_HANDLE;   uint64_t mesh_task_bda = 0;
     uint32_t cap_gs_verts = 0;
     uint32_t cap_tess_patch_vec4 = 0;
+    uint32_t cap_mesh_tasks = 0;
 
     VkBuffer idx_cache_buf = VK_NULL_HANDLE;   VkDeviceMemory idx_cache_mem = VK_NULL_HANDLE;   uint64_t idx_cache_bda = 0;
     VkBuffer dummy_buf = VK_NULL_HANDLE;       VkDeviceMemory dummy_mem = VK_NULL_HANDLE;
@@ -1289,10 +1525,13 @@ struct SmQueryPool {
     VkQueryPool real_qp = VK_NULL_HANDLE;
     VkQueryType orig_type = VK_QUERY_TYPE_TIMESTAMP;
     uint32_t query_count = 0;
-    // v1.2 Real GPU Occlusion Query counter buffer (host-visible + coherent uint32_t per query!)
+    VkQueryPipelineStatisticFlags pstats_flags = 0;
+    // v1.2 Real GPU Occlusion / XFB / PipelineStatistics / PrimitivesGenerated counter buffer (host-visible + coherent + BDA)
     VkBuffer occ_buf = VK_NULL_HANDLE;
     VkDeviceMemory occ_mem = VK_NULL_HANDLE;
     uint32_t* occ_ptr = nullptr;
+    uint64_t occ_bda = 0;
+    uint32_t query_stride_u32 = 1u;
 };
 
 struct SmDsBufBinding {
@@ -1456,6 +1695,7 @@ struct SmDevice {
     std::unordered_map<uint32_t, VkFormatFeatureFlags> linear_fmt_feats;
     std::unordered_map<uint32_t, VkFormatFeatureFlags> optimal_fmt_feats;
     std::unordered_map<VkDeviceMemory, VkMemoryPropertyFlags> mem_props_map;
+    std::unordered_map<VkDeviceMemory, std::pair<void*, VkDeviceSize>> mem_mapped_map;
     struct SmMemRange { VkDeviceMemory mem; VkDeviceSize start, end; };
     std::vector<SmBuffer*> idx_cache_bufs;
     std::vector<SmMemRange> bda_queried_ranges; // protected by dev->mtx; exact memory-alias tracking for BDA hazard
@@ -1466,6 +1706,7 @@ struct SmDevice {
     std::vector<SmImage*> aliased_images; // protected by dev->mtx; exact memory-range overlap tracking for DX12 Placed Resources
     bool has_bda = false;
     bool has_tbuf_bindless = false;
+    bool has_dyn_rend_local_read = false;
     uint32_t max_uab_sampled_images = 1048576u;
     bool has_storage_write_no_fmt = false;
     bool linear_storage_image_coherent = false;
@@ -1487,6 +1728,7 @@ struct SmDevice {
     std::deque<SmAsyncCompileJob> async_q;
     std::vector<std::thread> async_workers;
     bool async_stop = false;
+    uint32_t a4_lower_mask = 0u;
     std::mutex mtx;
     std::recursive_mutex res_mtx;
 };
@@ -1819,12 +2061,31 @@ struct SmCommandBuffer {
     bool has_dyn_depth_bounds_en = false; bool dyn_depth_bounds_en = false;
     bool has_dyn_depth_bounds = false;    float dyn_min_depth_bounds = 0.0f, dyn_max_depth_bounds = 1.0f;
     bool has_dyn_depth_bias = false;  float dyn_depth_bias_const = 0.f, dyn_depth_bias_clamp = 0.f, dyn_depth_bias_slope = 0.f;
+    bool has_dyn_depth_bias_repr = false; VkDepthBiasRepresentationEXT dyn_depth_bias_repr = VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT; bool dyn_depth_bias_exact = false;
     bool has_dyn_depth_bias_en = false; bool dyn_depth_bias_en = false;
+    bool has_dyn_cwe = false; uint32_t dyn_cwe_cnt = 0; bool dyn_cwe[SM_MAX_MRT] = {true,true,true,true,true,true,true,true};
+    bool has_dyn_drect = false; uint32_t dyn_drect_mask = 0; VkRect2D dyn_drects[8] = {};
+    bool has_dyn_drect_en = false; bool dyn_drect_en = false;
+    bool has_dyn_drect_mode = false; VkDiscardRectangleModeEXT dyn_drect_mode = VK_DISCARD_RECTANGLE_MODE_EXCLUSIVE_EXT;
+    bool has_dyn_vtx_input = false; SmVertexInputState dyn_vtx_input; uint64_t dyn_vtx_input_hash = 0;
+    uint32_t dyn_vtx_input_strides[SM_MAX_VTX_BINDINGS] = {16,16,16,16,16,16,16,16};
+    uint32_t dyn_vtx_input_inst_mask = 0; uint32_t dyn_vtx_input_vb_mask = 0;
     bool has_dyn_rast_discard = false;  bool dyn_rast_discard = false;
     bool has_dyn_prim_restart = false;  bool dyn_prim_restart = false;
     bool has_dyn_line_width = false;    float dyn_line_width = 1.0f;
     bool has_dyn_line_stipple = false;  uint32_t dyn_line_stipple_factor = 1u; uint16_t dyn_line_stipple_pattern = 0xFFFFu;
     bool has_dyn_blend_const = false; float dyn_blend_const[4] = {0.f, 0.f, 0.f, 0.f};
+
+    // Wave A2 Dynamic State: Sample Locations, Fragment Shading Rate, Dynamic Rendering Local Read
+    bool has_dyn_sample_locs = false; uint32_t dyn_sample_locs_cnt = 1u; float dyn_sample_locs[4][2] = {};
+    bool has_dyn_sample_locs_en = false; bool dyn_sample_locs_en = false;
+    bool has_dyn_vrs = false; uint32_t dyn_vrs_w = 1u, dyn_vrs_h = 1u;
+    VkFragmentShadingRateCombinerOpKHR dyn_vrs_comb[2] = {
+        VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR, VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR};
+    SmImage* dyn_vrs_img = nullptr; SmImageView* dyn_vrs_view = nullptr;
+    uint32_t dyn_vrs_texel_w = 16u, dyn_vrs_texel_h = 16u;
+    bool has_dyn_att_locs = false; uint32_t dyn_att_locs[SM_MAX_MRT] = {0,1,2,3,4,5,6,7};
+    bool has_dyn_in_att_idxs = false; uint32_t dyn_in_att_idxs[SM_MAX_MRT] = {0,1,2,3,4,5,6,7};
 
     bool has_dyn_stencil_test = false;       bool dyn_stencil_test = false;
     bool has_dyn_stencil_op[2] = {false, false};
@@ -1836,11 +2097,18 @@ struct SmCommandBuffer {
     bool has_dyn_stencil_cmask[2] = {false, false}; uint32_t dyn_stencil_cmask[2] = {0xFF, 0xFF};
     bool has_dyn_stencil_wmask[2] = {false, false}; uint32_t dyn_stencil_wmask[2] = {0xFF, 0xFF};
 
-    // v1.2 Active Occlusion Query, Conditional Rendering & Transform Feedback state
+    // v1.2/Wave A1 Active Occlusion, PipelineStatistics, PrimitivesGenerated, XFB & Conditional Rendering state
     SmQueryPool* active_occ_qp = nullptr;
     uint32_t active_occ_idx = 0;
     SmQueryPool* active_xfb_qp = nullptr;
     uint32_t active_xfb_idx = 0;
+    SmQueryPool* active_pstats_qp = nullptr;
+    uint32_t active_pstats_idx = 0;
+    SmQueryPool* active_pgen_qp = nullptr;
+    uint32_t active_pgen_idx = 0;
+    uint32_t active_pgen_stream = 0;
+    SmQueryPool* active_mesh_pgen_qp = nullptr;
+    uint32_t active_mesh_pgen_idx = 0;
     bool cond_render_active = false;
     SmBuffer* cond_render_buf = nullptr;
     VkDeviceSize cond_render_off = 0;
@@ -1966,6 +2234,14 @@ struct SmCommandBuffer {
     uint32_t comp_push_size = 0;
     bool comp_state_dirty = false;
 
+    // Wave A3 App Ray Tracing state mirror (used by sm_CmdTraceRays*KHR)
+    VkDescriptorSet rt_sets[16] = {VK_NULL_HANDLE};
+    uint32_t rt_set_mask = 0;
+    uint32_t rt_dyn_counts[16] = {0};
+    uint32_t rt_dyn_offs[16][MAX_DYN_OFFS_PER_SET] = {{0}};
+    uint8_t rt_push_data[256] = {0};
+    uint32_t rt_push_size = 0;
+
     SmBuffer* vtx_bufs[SM_MAX_VTX_BINDINGS] = {nullptr};
     VkDeviceSize vtx_offsets[SM_MAX_VTX_BINDINGS] = {0};
     uint32_t dyn_vtx_strides[SM_MAX_VTX_BINDINGS] = {0};
@@ -2074,6 +2350,7 @@ bool sm_ensure_vis_size(SmDevice* dev, uint32_t w, uint32_t h, uint32_t slot_idx
 
 struct SmVsLowerMeta {
     bool writes_point_size = false;
+    bool writes_prim_vrs = false;
     bool writes_clip_dist = false;
     bool writes_cull_dist = false;
     bool writes_prim_id = false;
@@ -2128,6 +2405,40 @@ bool sm_lower_geometry_spirv(const std::vector<uint32_t>& in_spv,
                              std::vector<uint32_t>& out_comp_spv,
                              std::string& err,
                              SmGsLowerMeta* out_meta = nullptr);
+
+struct SmTaskLowerMeta {
+    uint32_t local_x = 1, local_y = 1, local_z = 1;
+    bool has_task_payload = false;
+};
+struct SmMeshLowerMeta {
+    uint32_t local_x = 1, local_y = 1, local_z = 1;
+    uint32_t max_verts = 3;
+    uint32_t max_prims = 1;
+    uint32_t out_topo = 0;      // 0=TRI_LIST, 3=LINE_LIST, 5=POINT_LIST
+    uint32_t out_stride_vec4 = 2;
+    bool has_task_payload = false;
+    bool writes_point_size = false;
+    bool writes_clip_dist = false;
+    bool writes_cull_dist = false;
+    bool writes_prim_id = false;
+    bool writes_layer = false;
+    bool writes_vrs = false;
+    uint32_t clip_count = 0;
+    uint32_t cull_count = 0;
+};
+bool sm_lower_task_spirv(const std::vector<uint32_t>& in_spv,
+                         const VkSpecializationInfo* spec,
+                         uint32_t sm_set_idx,
+                         std::vector<uint32_t>& out_comp_spv,
+                         std::string& err,
+                         SmTaskLowerMeta* out_meta = nullptr);
+bool sm_lower_mesh_spirv(const std::vector<uint32_t>& in_spv,
+                         const VkSpecializationInfo* spec,
+                         uint32_t sm_set_idx,
+                         bool has_task_shader,
+                         std::vector<uint32_t>& out_comp_spv,
+                         std::string& err,
+                         SmMeshLowerMeta* out_meta = nullptr);
 
 struct SmTessCtrlLowerMeta {
     uint32_t out_cp = 3;
@@ -2228,6 +2539,7 @@ bool sm_reflect_xfb_spirv(const std::vector<uint32_t>& spv,
 bool sm_promote_ubo_array_to_ssbo(std::vector<uint32_t>& spv);
 bool sm_sanitize_divergent_workgroup_barrier(std::vector<uint32_t>& spv);
 bool sm_lower_msaa_image_to_1x(std::vector<uint32_t>& spv);
+bool sm_lower_wave_a4_spirv(std::vector<uint32_t>& spv, uint32_t lower_mask);
 bool sm_compile_glsl_stage_to_spv(const std::string& glsl, uint32_t stage_hint, const char* tag,
                                   std::vector<uint32_t>& out_spv, std::string& err);
 

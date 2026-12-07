@@ -1220,6 +1220,497 @@ bool sm_lower_msaa_image_to_1x(std::vector<uint32_t>& spv) {
     return true;
 }
 
+// =============================================================================
+// Wave A4: 1:1 Spec-Compliant SPIR-V Binary Lowering for SM 6.6-6.8 / VK 1.4
+//   - SPV_KHR_compute_shader_derivatives -> SPV_NV_compute_shader_derivatives
+//   - SPV_KHR_quad_control (QuadAll/QuadAny) -> active-lane SubgroupBallot quad mask
+//   - SPV_KHR_maximal_reconvergence -> Hopper native structured-CFG reconvergence
+//   - SPV_KHR_float_controls2 -> strict NoContraction + IEEE-754 refinement
+//   - SPV_KHR_subgroup_rotate (unclustered & clustered) -> OpGroupNonUniformShuffle
+//   - SPV_KHR_expect_assume -> OpCopyObject / drop AssumeTrue hint
+//   - SPV_KHR_cooperative_matrix -> SPV_NV_cooperative_matrix (Hopper Tensor Cores!)
+// =============================================================================
+bool sm_lower_wave_a4_spirv(std::vector<uint32_t>& spv, uint32_t lower_mask) {
+    if (lower_mask == 0u || spv.size() < 5u || spv[0] != 0x07230203u) return false;
+
+    auto read_spv_str = [](const uint32_t* p, uint32_t nw) -> std::string {
+        std::string s;
+        for (uint32_t w = 0; w < nw; ++w) {
+            uint32_t v = p[w];
+            for (int b = 0; b < 4; ++b) {
+                char c = (char)((v >> (b * 8)) & 0xFFu);
+                if (c == 0) return s;
+                s.push_back(c);
+            }
+        }
+        return s;
+    };
+    auto push_op = [](std::vector<uint32_t>& o, uint16_t op, std::initializer_list<uint32_t> args) {
+        o.push_back((((uint32_t)args.size() + 1u) << 16) | (uint32_t)op);
+        for (uint32_t a : args) o.push_back(a);
+    };
+    auto push_str_op = [](std::vector<uint32_t>& o, uint16_t op, const char* str) {
+        size_t len = strlen(str) + 1u;
+        uint32_t nw = (uint32_t)((len + 3u) / 4u);
+        o.push_back(((nw + 1u) << 16) | (uint32_t)op);
+        for (uint32_t w = 0; w < nw; ++w) {
+            uint32_t word = 0u;
+            for (uint32_t b = 0; b < 4u; ++b) {
+                size_t idx = (size_t)w * 4u + b;
+                if (idx < len) word |= ((uint32_t)(uint8_t)str[idx]) << (b * 8u);
+            }
+            o.push_back(word);
+        }
+    };
+
+    // Pass 1: Detect active Wave A4 extensions/capabilities/opcodes & gather existing types/constants/builtins
+    bool need_cs_deriv = false, need_quad = false, need_max_reconv = false;
+    bool need_fc2 = false, need_rot = false, need_expect = false, need_coop = false;
+    bool has_quad_ops = false, has_rot_ops = false;
+    bool has_cap_gn = false, has_cap_ballot = false, has_cap_shuffle = false;
+
+    uint32_t bool_ty = 0u, u32_ty = 0u, sint32_ty = 0u, uvec4_ty = 0u, ptr_in_u32_ty = 0u;
+    uint32_t true_id = 0u, false_id = 0u;
+    std::unordered_map<uint32_t, uint32_t> u32_consts;    // val -> id
+    std::unordered_map<uint32_t, uint32_t> all_int_consts; // id -> 32-bit literal val
+    std::unordered_set<uint32_t> sint32_ids;
+    std::unordered_map<uint32_t, uint32_t> builtin_decs;  // var_id -> BuiltIn enum
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> ptr_types; // pid -> (sc, pointee)
+    std::unordered_set<uint32_t> input_vars;
+
+    struct CoopKey {
+        uint32_t comp, scope, rows, cols;
+        bool operator==(const CoopKey& o) const {
+            return comp == o.comp && scope == o.scope && rows == o.rows && cols == o.cols;
+        }
+    };
+    struct CoopKeyHash {
+        size_t operator()(const CoopKey& k) const {
+            return ((size_t)k.comp * 2654435761u) ^ ((size_t)k.scope * 40503u) ^ ((size_t)k.rows << 8) ^ (size_t)k.cols;
+        }
+    };
+    std::unordered_map<CoopKey, uint32_t, CoopKeyHash> coop_canon;
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> coop_dims; // mat_ty -> (rows_id, cols_id)
+    std::unordered_map<uint32_t, uint32_t> type_remap; // dup_id -> canon_id
+    std::unordered_set<uint32_t> dropped_ids;
+
+    for (size_t p = 5; p < spv.size(); ) {
+        uint32_t wc = spv[p] >> 16, op = spv[p] & 0xFFFFu;
+        if (wc == 0 || p + wc > spv.size()) return false;
+        if (op == 17u && wc >= 2u) {
+            uint32_t cap = spv[p + 1];
+            if (cap == 61u) has_cap_gn = true;
+            else if (cap == 64u) has_cap_ballot = true;
+            else if (cap == 65u) has_cap_shuffle = true;
+            else if (cap == 5087u && (lower_mask & SM_A4_LOWER_QUAD_CTRL)) need_quad = true;
+            else if (cap == 6029u && (lower_mask & SM_A4_LOWER_FLOAT_CTRL2)) need_fc2 = true;
+            else if (cap == 6026u && (lower_mask & SM_A4_LOWER_SUBGRP_ROT)) need_rot = true;
+            else if (cap == 5629u && (lower_mask & SM_A4_LOWER_EXPECT_ASSUME)) need_expect = true;
+            else if (cap == 6022u && (lower_mask & SM_A4_LOWER_COOP_MAT)) need_coop = true;
+        } else if (op == 10u && wc >= 2u) {
+            std::string ext = read_spv_str(&spv[p + 1], wc - 1u);
+            if (ext == "SPV_KHR_compute_shader_derivatives" && (lower_mask & SM_A4_LOWER_CS_DERIV)) need_cs_deriv = true;
+            else if (ext == "SPV_KHR_quad_control" && (lower_mask & SM_A4_LOWER_QUAD_CTRL)) need_quad = true;
+            else if (ext == "SPV_KHR_maximal_reconvergence" && (lower_mask & SM_A4_LOWER_MAX_RECONV)) need_max_reconv = true;
+            else if (ext == "SPV_KHR_float_controls2" && (lower_mask & SM_A4_LOWER_FLOAT_CTRL2)) need_fc2 = true;
+            else if (ext == "SPV_KHR_subgroup_rotate" && (lower_mask & SM_A4_LOWER_SUBGRP_ROT)) need_rot = true;
+            else if (ext == "SPV_KHR_expect_assume" && (lower_mask & SM_A4_LOWER_EXPECT_ASSUME)) need_expect = true;
+            else if (ext == "SPV_KHR_cooperative_matrix" && (lower_mask & SM_A4_LOWER_COOP_MAT)) need_coop = true;
+        } else if (op == 16u && wc >= 3u) {
+            uint32_t m = spv[p + 2];
+            if (m == 6023u && (lower_mask & SM_A4_LOWER_MAX_RECONV)) need_max_reconv = true;
+            else if (m == 6028u && (lower_mask & SM_A4_LOWER_FLOAT_CTRL2)) need_fc2 = true;
+            else if ((m == 5088u || m == 5089u) && (lower_mask & SM_A4_LOWER_QUAD_CTRL)) need_quad = true;
+        } else if (op == 71u && wc >= 3u) {
+            if (spv[p + 2] == 11u && wc >= 4u) builtin_decs[spv[p + 1]] = spv[p + 3]; // BuiltIn
+            if (spv[p + 2] == 40u && (lower_mask & SM_A4_LOWER_FLOAT_CTRL2)) need_fc2 = true; // FPFastMathMode
+        } else if (op == 20u && wc == 2u) {
+            if (bool_ty == 0u) bool_ty = spv[p + 1];
+        } else if (op == 21u && wc == 4u) {
+            if (spv[p + 2] == 32u && spv[p + 3] == 0u && u32_ty == 0u) u32_ty = spv[p + 1];
+            else if (spv[p + 2] == 32u && spv[p + 3] == 1u && sint32_ty == 0u) sint32_ty = spv[p + 1];
+        } else if (op == 23u && wc == 4u) {
+            if (u32_ty && spv[p + 2] == u32_ty && spv[p + 3] == 4u && uvec4_ty == 0u) uvec4_ty = spv[p + 1];
+        } else if (op == 32u && wc == 4u) {
+            ptr_types[spv[p + 1]] = {spv[p + 2], spv[p + 3]};
+            if (u32_ty && spv[p + 2] == 1u && spv[p + 3] == u32_ty && ptr_in_u32_ty == 0u) ptr_in_u32_ty = spv[p + 1];
+        } else if (op == 41u && wc == 3u) {
+            if (bool_ty && spv[p + 1] == bool_ty && true_id == 0u) true_id = spv[p + 2];
+        } else if (op == 42u && wc == 3u) {
+            if (bool_ty && spv[p + 1] == bool_ty && false_id == 0u) false_id = spv[p + 2];
+        } else if (op == 43u && wc == 4u) {
+            all_int_consts[spv[p + 2]] = spv[p + 3];
+            if (u32_ty && spv[p + 1] == u32_ty && !u32_consts.count(spv[p + 3])) u32_consts[spv[p + 3]] = spv[p + 2];
+            if (sint32_ty && spv[p + 1] == sint32_ty) sint32_ids.insert(spv[p + 2]);
+        } else if (op == 59u && wc >= 4u) {
+            if (spv[p + 3] == 1u) input_vars.insert(spv[p + 2]);
+        } else if (op == 4456u && wc >= 7u && (lower_mask & SM_A4_LOWER_COOP_MAT)) {
+            need_coop = true;
+            uint32_t mid = spv[p + 1];
+            CoopKey ck{spv[p + 2], spv[p + 3], spv[p + 4], spv[p + 5]};
+            coop_dims[mid] = {spv[p + 4], spv[p + 5]};
+            auto it = coop_canon.find(ck);
+            if (it == coop_canon.end()) {
+                coop_canon[ck] = mid;
+            } else {
+                type_remap[mid] = it->second;
+                dropped_ids.insert(mid);
+            }
+        } else if ((op == 4457u || op == 4458u || op == 4459u || op == 4460u) && (lower_mask & SM_A4_LOWER_COOP_MAT)) {
+            need_coop = true;
+        } else if ((op == 5110u || op == 5111u) && (lower_mask & SM_A4_LOWER_QUAD_CTRL)) {
+            need_quad = true;
+            has_quad_ops = true;
+        } else if (op == 4431u && (lower_mask & SM_A4_LOWER_SUBGRP_ROT)) {
+            need_rot = true;
+            has_rot_ops = true;
+        } else if ((op == 5630u || op == 5631u) && (lower_mask & SM_A4_LOWER_EXPECT_ASSUME)) {
+            need_expect = true;
+        }
+        // Track sint32 SSA results (for OpGroupNonUniformRotateKHR delta/cluster bitcast safety)
+        if (sint32_ty && wc >= 3u && spv[p + 1] == sint32_ty &&
+            op > 39u && !(op >= 71u && op <= 75u) && op != 62u && op != 4458u && op != 5360u && op != 5630u &&
+            !(op >= 248u && op <= 255u)) {
+            sint32_ids.insert(spv[p + 2]);
+        }
+        p += wc;
+    }
+
+    if (!need_cs_deriv && !need_quad && !need_max_reconv && !need_fc2 && !need_rot && !need_expect && !need_coop)
+        return false;
+
+    // Resolve duplicate OpTypePointer pointing to deduplicated OpTypeCooperativeMatrixKHR
+    if (need_coop && !type_remap.empty()) {
+        std::unordered_map<uint64_t, uint32_t> ptr_canon;
+        for (size_t p = 5; p < spv.size(); ) {
+            uint32_t wc = spv[p] >> 16, op = spv[p] & 0xFFFFu;
+            if (op == 32u && wc == 4u) {
+                uint32_t pid = spv[p + 1], sc = spv[p + 2], pt = spv[p + 3];
+                auto rit = type_remap.find(pt);
+                uint32_t rpt = (rit != type_remap.end()) ? rit->second : pt;
+                uint64_t pk = ((uint64_t)sc << 32) | (uint64_t)rpt;
+                auto cit = ptr_canon.find(pk);
+                if (cit == ptr_canon.end()) {
+                    ptr_canon[pk] = pid;
+                } else if (rit != type_remap.end()) {
+                    type_remap[pid] = cit->second;
+                    dropped_ids.insert(pid);
+                }
+            }
+            p += wc;
+        }
+    }
+
+    auto remap_ty = [&](uint32_t id) -> uint32_t {
+        auto it = type_remap.find(id);
+        return (it != type_remap.end()) ? it->second : id;
+    };
+
+    // Locate existing BuiltIn Input variables for SubgroupLocalInvocationId (41) and SubgroupSize (36)
+    uint32_t var_sli = 0u, var_sgsz = 0u;
+    for (uint32_t vid : input_vars) {
+        auto it = builtin_decs.find(vid);
+        if (it != builtin_decs.end()) {
+            if (it->second == 41u) var_sli = vid;
+            else if (it->second == 36u) var_sgsz = vid;
+        }
+    }
+
+    uint32_t next_id = spv[3];
+    bool make_bool = false, make_u32 = false, make_uvec4 = false, make_ptr_in_u32 = false;
+    bool make_true = false, make_false = false;
+    bool make_var_sli = false, make_var_sgsz = false;
+    std::vector<std::pair<uint32_t, uint32_t>> new_u32_consts; // (id, val)
+    auto ensure_u32_const = [&](uint32_t val) -> uint32_t {
+        auto it = u32_consts.find(val);
+        if (it != u32_consts.end()) return it->second;
+        uint32_t id = next_id++;
+        u32_consts[val] = id;
+        new_u32_consts.push_back({id, val});
+        return id;
+    };
+
+    if (has_quad_ops || need_coop) {
+        if (bool_ty == 0u) { bool_ty = next_id++; make_bool = true; }
+        if (true_id == 0u) { true_id = next_id++; make_true = true; }
+    }
+    if (need_coop) {
+        if (false_id == 0u) { false_id = next_id++; make_false = true; }
+    }
+    uint32_t c_u0 = 0u, c_u1 = 0u, c_u3 = 0u, c_u5 = 0u, c_u15 = 0u, c_u28 = 0u;
+    if (has_quad_ops || has_rot_ops) {
+        if (u32_ty == 0u)        { u32_ty = next_id++; make_u32 = true; }
+        if (ptr_in_u32_ty == 0u) { ptr_in_u32_ty = next_id++; make_ptr_in_u32 = true; }
+        if (var_sli == 0u)       { var_sli = next_id++; make_var_sli = true; }
+    }
+    if (has_quad_ops) {
+        if (uvec4_ty == 0u) { uvec4_ty = next_id++; make_uvec4 = true; }
+        c_u0  = ensure_u32_const(0u);
+        c_u3  = ensure_u32_const(3u);
+        c_u5  = ensure_u32_const(5u);
+        c_u15 = ensure_u32_const(15u);
+        c_u28 = ensure_u32_const(28u);
+    }
+    if (has_rot_ops) {
+        if (var_sgsz == 0u) { var_sgsz = next_id++; make_var_sgsz = true; }
+        c_u1 = ensure_u32_const(1u);
+    }
+
+    bool add_cap_gn      = (has_quad_ops || has_rot_ops) && !has_cap_gn;
+    bool add_cap_ballot  = has_quad_ops && !has_cap_ballot;
+    bool add_cap_shuffle = has_rot_ops  && !has_cap_shuffle;
+
+    // Pass 2: Rebuild valid SPIR-V stream preserving strict §2.4 section ordering
+    std::vector<uint32_t> out;
+    out.reserve(spv.size() + 128u);
+    for (size_t h = 0; h < 5; ++h) out.push_back(spv[h]);
+
+    bool caps_flushed = false, decs_flushed = false, decls_flushed = false;
+    auto flush_caps = [&]() {
+        if (caps_flushed) return;
+        caps_flushed = true;
+        if (add_cap_gn)      push_op(out, 17u, {61u});
+        if (add_cap_ballot)  push_op(out, 17u, {64u});
+        if (add_cap_shuffle) push_op(out, 17u, {65u});
+    };
+    auto flush_decs = [&]() {
+        if (decs_flushed) return;
+        decs_flushed = true;
+        if (make_var_sli)  push_op(out, 71u, {var_sli, 11u, 41u});
+        if (make_var_sgsz) push_op(out, 71u, {var_sgsz, 11u, 36u});
+    };
+    auto flush_decls = [&]() {
+        if (decls_flushed) return;
+        decls_flushed = true;
+        if (make_bool)       push_op(out, 20u, {bool_ty});
+        if (make_u32)        push_op(out, 21u, {u32_ty, 32u, 0u});
+        if (make_uvec4)      push_op(out, 23u, {uvec4_ty, u32_ty, 4u});
+        if (make_ptr_in_u32) push_op(out, 32u, {ptr_in_u32_ty, 1u, u32_ty});
+        if (make_true)       push_op(out, 41u, {bool_ty, true_id});
+        if (make_false)      push_op(out, 42u, {bool_ty, false_id});
+        for (const auto& kv : new_u32_consts) push_op(out, 43u, {u32_ty, kv.first, kv.second});
+        if (make_var_sli)    push_op(out, 59u, {ptr_in_u32_ty, var_sli, 1u});
+        if (make_var_sgsz)   push_op(out, 59u, {ptr_in_u32_ty, var_sgsz, 1u});
+    };
+
+    bool in_func = false;
+    for (size_t p = 5; p < spv.size(); ) {
+        uint32_t wc = spv[p] >> 16, op = spv[p] & 0xFFFFu;
+        if (wc == 0 || p + wc > spv.size()) break;
+
+        if (!caps_flushed && op != 17u) flush_caps();
+        if (!decs_flushed && ((op >= 19u && op <= 59u) || op == 4456u || op == 5358u)) flush_decs();
+        if (!decls_flushed && op == 54u) flush_decls();
+        if (op == 54u) in_func = true;
+
+        // 1. Capabilities
+        if (op == 17u && wc >= 2u) {
+            uint32_t cap = spv[p + 1];
+            if ((cap == 5087u && need_quad) || (cap == 6029u && need_fc2) ||
+                (cap == 6026u && need_rot)  || (cap == 5629u && need_expect)) {
+                p += wc; continue;
+            }
+            if (cap == 6022u && need_coop) {
+                push_op(out, 17u, {5357u}); // CooperativeMatrixNV
+                p += wc; continue;
+            }
+        }
+        // 2. Extensions
+        if (op == 10u && wc >= 2u) {
+            std::string ext = read_spv_str(&spv[p + 1], wc - 1u);
+            if (ext == "SPV_KHR_compute_shader_derivatives" && need_cs_deriv) {
+                push_str_op(out, 10u, "SPV_NV_compute_shader_derivatives");
+                p += wc; continue;
+            }
+            if (ext == "SPV_KHR_cooperative_matrix" && need_coop) {
+                push_str_op(out, 10u, "SPV_NV_cooperative_matrix");
+                p += wc; continue;
+            }
+            if ((ext == "SPV_KHR_quad_control" && need_quad) ||
+                (ext == "SPV_KHR_maximal_reconvergence" && need_max_reconv) ||
+                (ext == "SPV_KHR_float_controls2" && need_fc2) ||
+                (ext == "SPV_KHR_subgroup_rotate" && need_rot) ||
+                (ext == "SPV_KHR_expect_assume" && need_expect)) {
+                p += wc; continue;
+            }
+        }
+        // 3. EntryPoints: append newly created BuiltIn Input variables for SPIR-V 1.4+ compliance
+        if (op == 15u && wc >= 4u && (make_var_sli || make_var_sgsz)) {
+            uint32_t k = 3u;
+            while (k < wc) {
+                uint32_t w = spv[p + k++];
+                if ((w & 0xFFu) == 0u || ((w >> 8) & 0xFFu) == 0u ||
+                    ((w >> 16) & 0xFFu) == 0u || ((w >> 24) & 0xFFu) == 0u) break;
+            }
+            bool has_sli = false, has_sgsz = false;
+            for (uint32_t j = k; j < wc; ++j) {
+                if (spv[p + j] == var_sli) has_sli = true;
+                if (spv[p + j] == var_sgsz) has_sgsz = true;
+            }
+            std::vector<uint32_t> ep(spv.begin() + p, spv.begin() + p + wc);
+            if (make_var_sli && !has_sli) ep.push_back(var_sli);
+            if (make_var_sgsz && !has_sgsz) ep.push_back(var_sgsz);
+            ep[0] = (((uint32_t)ep.size()) << 16) | 15u;
+            out.insert(out.end(), ep.begin(), ep.end());
+            p += wc; continue;
+        }
+        // 4. ExecutionModes
+        if (op == 16u && wc >= 3u) {
+            uint32_t m = spv[p + 2];
+            if ((m == 6023u && need_max_reconv) ||
+                (m == 6028u && need_fc2) ||
+                ((m == 5088u || m == 5089u) && need_quad)) {
+                p += wc; continue;
+            }
+        }
+        // 5. Debug / Annotations on dropped deduplicated CoopMat types or FloatControls2
+        if ((op == 5u || op == 6u || op == 71u || op == 72u || op == 332u || op == 5632u) &&
+            wc >= 2u && dropped_ids.count(spv[p + 1])) {
+            p += wc; continue;
+        }
+        if (op == 71u && wc >= 4u && spv[p + 2] == 40u && need_fc2) { // OpDecorate %id FPFastMathMode %mask
+            if (spv[p + 3] == 0u) {
+                push_op(out, 71u, {spv[p + 1], 42u}); // OpDecorate %id NoContraction
+            }
+            p += wc; continue;
+        }
+        // 6. Cooperative Matrix KHR -> NV Type / Instruction lowering
+        if (op == 4456u && wc >= 7u && need_coop) {
+            if (!dropped_ids.count(spv[p + 1])) {
+                push_op(out, 5358u, {spv[p + 1], spv[p + 2], spv[p + 3], spv[p + 4], spv[p + 5]});
+            }
+            p += wc; continue;
+        }
+        if (op == 32u && wc == 4u && need_coop) {
+            if (!dropped_ids.count(spv[p + 1])) {
+                push_op(out, 32u, {spv[p + 1], spv[p + 2], remap_ty(spv[p + 3])});
+            }
+            p += wc; continue;
+        }
+        if (op == 4457u && wc >= 5u && need_coop) { // OpCooperativeMatrixLoadKHR -> NV
+            uint32_t rt = remap_ty(spv[p + 1]), rid = spv[p + 2], ptr = spv[p + 3], lay_id = spv[p + 4];
+            uint32_t lay_val = all_int_consts.count(lay_id) ? all_int_consts[lay_id] : 0u;
+            uint32_t col_maj = (lay_val != 0u) ? true_id : false_id;
+            uint32_t stride = (wc >= 6u) ? spv[p + 5] : (coop_dims.count(spv[p + 1]) ?
+                              (lay_val ? coop_dims[spv[p + 1]].first : coop_dims[spv[p + 1]].second) : spv[p + 4]);
+            std::vector<uint32_t> ins = {0u, rt, rid, ptr, stride, col_maj};
+            for (uint32_t k = 6u; k < wc; ++k) ins.push_back(spv[p + k]);
+            ins[0] = (((uint32_t)ins.size()) << 16) | 5359u;
+            out.insert(out.end(), ins.begin(), ins.end());
+            p += wc; continue;
+        }
+        if (op == 4458u && wc >= 4u && need_coop) { // OpCooperativeMatrixStoreKHR -> NV
+            uint32_t ptr = spv[p + 1], obj = spv[p + 2], lay_id = spv[p + 3];
+            uint32_t lay_val = all_int_consts.count(lay_id) ? all_int_consts[lay_id] : 0u;
+            uint32_t col_maj = (lay_val != 0u) ? true_id : false_id;
+            uint32_t stride = (wc >= 5u) ? spv[p + 4] : lay_id;
+            std::vector<uint32_t> ins = {0u, ptr, obj, stride, col_maj};
+            for (uint32_t k = 5u; k < wc; ++k) ins.push_back(spv[p + k]);
+            ins[0] = (((uint32_t)ins.size()) << 16) | 5360u;
+            out.insert(out.end(), ins.begin(), ins.end());
+            p += wc; continue;
+        }
+        if (op == 4459u && wc >= 6u && need_coop) { // OpCooperativeMatrixMulAddKHR -> NV
+            push_op(out, 5361u, {remap_ty(spv[p + 1]), spv[p + 2], spv[p + 3], spv[p + 4], spv[p + 5]});
+            p += wc; continue;
+        }
+        if (op == 4460u && wc == 4u && need_coop) { // OpCooperativeMatrixLengthKHR -> NV
+            push_op(out, 5362u, {spv[p + 1], spv[p + 2], remap_ty(spv[p + 3])});
+            p += wc; continue;
+        }
+        // 7. Expect / Assume lowering
+        if (op == 5630u && need_expect) { // OpAssumeTrueKHR -> drop
+            p += wc; continue;
+        }
+        if (op == 5631u && wc == 5u && need_expect) { // OpExpectKHR %ty %id %val %exp -> OpCopyObject
+            push_op(out, 83u, {remap_ty(spv[p + 1]), spv[p + 2], spv[p + 3]});
+            p += wc; continue;
+        }
+        // 8. Quad Control (QuadAll / QuadAny) -> active-lane SubgroupBallot quad mask
+        if ((op == 5110u || op == 5111u) && wc == 4u && need_quad) {
+            uint32_t rt = spv[p + 1], rid = spv[p + 2], pred = spv[p + 3];
+            uint32_t id_lane = next_id++, id_widx = next_id++, id_base = next_id++, id_qmask = next_id++;
+            uint32_t id_pb = next_id++, id_pw = next_id++, id_pq = next_id++;
+            push_op(out, 61u,  {u32_ty, id_lane, var_sli});                   // lane = Load %var_sli
+            push_op(out, 194u, {u32_ty, id_widx, id_lane, c_u5});             // widx = lane >> 5
+            push_op(out, 199u, {u32_ty, id_base, id_lane, c_u28});            // base = lane & 28
+            push_op(out, 196u, {u32_ty, id_qmask, c_u15, id_base});           // qmask = 15 << base
+            push_op(out, 339u, {uvec4_ty, id_pb, c_u3, pred});                // pb = Ballot(Subgroup, pred)
+            push_op(out, 77u,  {u32_ty, id_pw, id_pb, id_widx});              // pw = pb[widx]
+            push_op(out, 199u, {u32_ty, id_pq, id_pw, id_qmask});             // pq = pw & qmask
+            if (op == 5111u) { // QuadAny: (pw & qmask) != 0
+                push_op(out, 171u, {rt, rid, id_pq, c_u0});
+            } else {           // QuadAll: (pw & qmask) == (aw & qmask)
+                uint32_t id_ab = next_id++, id_aw = next_id++, id_aq = next_id++;
+                push_op(out, 339u, {uvec4_ty, id_ab, c_u3, true_id});         // ab = Ballot(Subgroup, true)
+                push_op(out, 77u,  {u32_ty, id_aw, id_ab, id_widx});          // aw = ab[widx]
+                push_op(out, 199u, {u32_ty, id_aq, id_aw, id_qmask});         // aq = aw & qmask
+                push_op(out, 170u, {rt, rid, id_pq, id_aq});                  // pq == aq
+            }
+            p += wc; continue;
+        }
+        // 9. Subgroup Rotate (unclustered & clustered) -> OpGroupNonUniformShuffle
+        if (op == 4431u && wc >= 6u && need_rot) {
+            uint32_t rt = remap_ty(spv[p + 1]), rid = spv[p + 2], scope = spv[p + 3];
+            uint32_t val = spv[p + 4], delta = spv[p + 5];
+            uint32_t delta_u = delta;
+            if (sint32_ids.count(delta)) {
+                delta_u = next_id++;
+                push_op(out, 124u, {u32_ty, delta_u, delta}); // Bitcast sint32 -> u32
+            }
+            uint32_t id_lane = next_id++, id_sum = next_id++, id_src = next_id++;
+            push_op(out, 61u,  {u32_ty, id_lane, var_sli});
+            push_op(out, 128u, {u32_ty, id_sum, id_lane, delta_u});           // lane + delta
+            if (wc >= 7u) {
+                uint32_t cl = spv[p + 6];
+                uint32_t cl_u = cl;
+                if (sint32_ids.count(cl)) {
+                    cl_u = next_id++;
+                    push_op(out, 124u, {u32_ty, cl_u, cl});
+                }
+                uint32_t id_mask = next_id++, id_nmask = next_id++, id_base = next_id++, id_off = next_id++;
+                push_op(out, 130u, {u32_ty, id_mask, cl_u, c_u1});            // mask = cl - 1
+                push_op(out, 200u, {u32_ty, id_nmask, id_mask});              // ~mask
+                push_op(out, 199u, {u32_ty, id_base, id_lane, id_nmask});     // lane & ~mask
+                push_op(out, 199u, {u32_ty, id_off, id_sum, id_mask});        // (lane + delta) & mask
+                push_op(out, 197u, {u32_ty, id_src, id_base, id_off});        // base | off
+            } else {
+                uint32_t id_sz = next_id++, id_mask = next_id++;
+                push_op(out, 61u,  {u32_ty, id_sz, var_sgsz});
+                push_op(out, 130u, {u32_ty, id_mask, id_sz, c_u1});           // sgsz - 1
+                push_op(out, 199u, {u32_ty, id_src, id_sum, id_mask});        // (lane + delta) & (sgsz - 1)
+            }
+            push_op(out, 345u, {rt, rid, scope, val, id_src});                // OpGroupNonUniformShuffle
+            p += wc; continue;
+        }
+
+        // Default: copy instruction, remapping any deduplicated CoopMat / Pointer type IDs
+        size_t base = out.size();
+        out.insert(out.end(), spv.begin() + p, spv.begin() + p + wc);
+        if (!type_remap.empty()) {
+            if ((op == 28u || op == 29u) && wc >= 3u) {
+                out[base + 2] = remap_ty(out[base + 2]);
+            } else if ((op == 30u || op == 33u) && wc >= 3u) {
+                for (uint32_t k = 2u; k < wc; ++k) out[base + k] = remap_ty(out[base + k]);
+            } else if (op == 54u && wc >= 5u) {
+                out[base + 1] = remap_ty(out[base + 1]);
+                out[base + 4] = remap_ty(out[base + 4]);
+            } else if (in_func && wc >= 3u && op != 8u && op != 62u && op != 4458u && op != 5360u && !(op >= 248u && op <= 255u)) {
+                out[base + 1] = remap_ty(out[base + 1]);
+            } else if (!in_func && (op == 59u || op == 44u || op == 46u || op == 1u) && wc >= 3u) {
+                out[base + 1] = remap_ty(out[base + 1]);
+            }
+        }
+        p += wc;
+    }
+    if (!caps_flushed)  flush_caps();
+    if (!decs_flushed)  flush_decs();
+    if (!decls_flushed) flush_decls();
+    out[3] = next_id;
+    spv.swap(out);
+    return true;
+}
+
 static bool compile_glsl_to_spv(const std::string& glsl, const char* tag,
                                 std::vector<uint32_t>& out_spv, std::string& err,
                                 bool quiet_on_fail = false) {
@@ -1376,6 +1867,8 @@ struct ReflectedIO {
     bool is_flat = false;
     bool is_noperspective = false;
     bool is_patch = false;
+    bool is_pervertex = false;
+    bool is_perprim = false;
     std::string glsl_type;
 };
 
@@ -1437,24 +1930,31 @@ static bool decompile_spirv(const std::vector<uint32_t>& spv,
                             uint32_t* out_used_sets = nullptr,
                             std::vector<uint64_t>* out_bindings = nullptr,
                             const char* name_prefix = nullptr) {
-    // Pure-compute inline VK_KHR_ray_query lowering for graphics shaders (VS/FS/etc.)
+    // Wave A4 + RayQuery binary pre-lowering before SPIRV-Cross (handles VK 1.4 / SM 6.6-6.8 ops cleanly!)
     std::vector<uint32_t> rq_lowered_spv;
     const std::vector<uint32_t>* use_spv = &spv;
-    if (sm_spirv_uses_ray_query(spv.data(), spv.size())) {
+    {
+        std::vector<uint32_t> tmp = spv;
+        if (sm_lower_wave_a4_spirv(tmp, SM_A4_LOWER_ALL_NON_COOP)) {
+            rq_lowered_spv = std::move(tmp);
+            use_spv = &rq_lowered_spv;
+        }
+    }
+    if (sm_spirv_uses_ray_query(use_spv->data(), use_spv->size())) {
         uint32_t stage_hint = 2u; // default Fragment
-        for (size_t i = 5; i < spv.size(); ) {
-            uint32_t w = spv[i], op = w & 0xFFFFu, wc = w >> 16u;
-            if (wc == 0 || i + wc > spv.size()) break;
+        for (size_t i = 5; i < use_spv->size(); ) {
+            uint32_t w = (*use_spv)[i], op = w & 0xFFFFu, wc = w >> 16u;
+            if (wc == 0 || i + wc > use_spv->size()) break;
             if (op == 15u && wc >= 2u) { // OpEntryPoint
-                if (spv[i + 1] == 0u) stage_hint = 1u;      // Vertex
-                else if (spv[i + 1] == 4u) stage_hint = 2u; // Fragment
-                else if (spv[i + 1] == 5u) stage_hint = 0u; // GLCompute
+                if ((*use_spv)[i + 1] == 0u) stage_hint = 1u;      // Vertex
+                else if ((*use_spv)[i + 1] == 4u) stage_hint = 2u; // Fragment
+                else if ((*use_spv)[i + 1] == 5u) stage_hint = 0u; // GLCompute
                 break;
             }
             if (op == 54u) break;
             i += wc;
         }
-        rq_lowered_spv = spv;
+        if (use_spv != &rq_lowered_spv) rq_lowered_spv = *use_spv;
         if (sm_lower_ray_query_spirv(rq_lowered_spv, stage_hint)) {
             use_spv = &rq_lowered_spv;
         }
@@ -1506,6 +2006,9 @@ static bool decompile_spirv(const std::vector<uint32_t>& spv,
             io.is_flat = (spvc_compiler_has_decoration(comp, list[i].id, SpvDecorationFlat) == SPVC_TRUE);
             io.is_noperspective = (spvc_compiler_has_decoration(comp, list[i].id, SpvDecorationNoPerspective) == SPVC_TRUE);
             io.is_patch = (spvc_compiler_has_decoration(comp, list[i].id, SpvDecorationPatch) == SPVC_TRUE);
+            io.is_pervertex = (spvc_compiler_has_decoration(comp, list[i].id, (SpvDecoration)5285) == SPVC_TRUE); // SpvDecorationPerVertexKHR/NV
+            io.is_perprim = (spvc_compiler_has_decoration(comp, list[i].id, (SpvDecoration)5271) == SPVC_TRUE); // SpvDecorationPerPrimitiveEXT/NV
+            if (io.is_perprim) io.is_flat = true;
             io.vecsize = spvc_type_get_vector_size(t);
             io.columns = std::max(1u, spvc_type_get_columns(t));
             unsigned ndims = spvc_type_get_num_array_dimensions(t);
@@ -2249,20 +2752,32 @@ static std::string strip_version_and_stage_io(const std::string& glsl, std::stri
     std::ostringstream ext_ss;
     std::string line;
     std::regex re_ver(R"(^\s*#version\b.*)");
-    std::regex re_in(R"(^\s*(?:patch\s+)?layout\s*\([^)]*location\s*=\s*\d+[^)]*\)\s*(?:(?:flat|noperspective|smooth|centroid|sample|invariant|precise|patch)\s+)*in\s+(.+);)");
-    std::regex re_out(R"(^\s*(?:patch\s+)?layout\s*\([^)]*location\s*=\s*\d+[^)]*\)\s*(?:(?:flat|noperspective|smooth|centroid|sample|invariant|precise|patch)\s+)*out\s+(.+);)");
+    std::regex re_in(R"(^\s*(?:(?:patch|pervertexEXT|pervertexNV|perprimitiveEXT|perprimitiveNV)\s+)?layout\s*\([^)]*location\s*=\s*\d+[^)]*\)\s*(?:(?:flat|noperspective|smooth|centroid|sample|invariant|precise|patch|pervertexEXT|pervertexNV|perprimitiveEXT|perprimitiveNV)\s+)*in\s+(.+);)");
+    std::regex re_out(R"(^\s*(?:(?:patch|perprimitiveEXT|perprimitiveNV)\s+)?layout\s*\([^)]*location\s*=\s*\d+[^)]*\)\s*(?:(?:flat|noperspective|smooth|centroid|sample|invariant|precise|patch|perprimitiveEXT|perprimitiveNV)\s+)*out\s+(.+);)");
     std::regex re_qual_line(R"(^\s*(?:invariant|precise)\s+[A-Za-z_][A-Za-z0-9_]*\s*;)");
-    std::regex re_fs_layout(R"(^\s*layout\s*\([^)]*(?:early_fragment_tests|origin_upper_left|pixel_center_integer|depth_any|depth_greater|depth_less|depth_unchanged)[^)]*\)\s*(?:in|out)\b.*;)");
+    std::regex re_fs_layout(R"(^\s*layout\s*\([^)]*(?:early_fragment_tests|origin_upper_left|pixel_center_integer|depth_any|depth_greater|depth_less|depth_unchanged|post_depth_coverage|pixel_interlock_ordered|pixel_interlock_unordered|sample_interlock_ordered|sample_interlock_unordered|shading_rate_interlock_ordered|shading_rate_interlock_unordered|blend_support_[A-Za-z0-9_]+)[^)]*\)\s*(?:in|out)\b.*;)");
     std::regex re_gs_layout(R"(^\s*layout\s*\([^)]*(?:points|lines|lines_adjacency|triangles|triangles_adjacency|line_strip|triangle_strip|max_vertices|invocations|vertices|quads|isolines|equal_spacing|fractional_even_spacing|fractional_odd_spacing|cw|ccw|point_mode|xfb_buffer|xfb_stride)[^)]*\)\s*(?:in|out)\s*;)");
     std::regex re_xfb_out_stmt(R"(^\s*layout\s*\([^)]*(?:xfb_buffer|xfb_stride)[^)]*\)\s*out\s*;)");
     std::regex re_perv(R"(^\s*(?:in|out)\s+gl_PerVertex\b.*)");
     // Strip bare built-in stage I/O redeclarations (e.g. `out float gl_ClipDistance[8];`, `in float gl_CullDistance[4];`)
     std::regex re_builtin_io(R"(^\s*(?:layout\s*\([^)]*\)\s*)?(?:(?:flat|noperspective|smooth|centroid|sample|invariant|precise|patch)\s+)*(?:in|out)\s+[^;{]*\bgl_[A-Za-z0-9_]+\b[^;{]*;)");
-    std::regex re_ext_fs(R"(^\s*#extension\s+(?:GL_ARB_fragment_shader_interlock|GL_EXT_demote_to_helper_invocation|GL_ARB_derivative_control|GL_EXT_fragment_shader_barycentric|GL_NV_fragment_shader_barycentric|GL_EXT_post_depth_coverage)\b.*)");
+    std::regex re_ext_fs(R"(^\s*#extension\s+(?:GL_ARB_fragment_shader_interlock|GL_INTEL_fragment_shader_ordering|GL_EXT_demote_to_helper_invocation|GL_ARB_derivative_control|GL_EXT_fragment_shader_barycentric|GL_NV_fragment_shader_barycentric|GL_EXT_post_depth_coverage|GL_EXT_fragment_shading_rate|GL_EXT_mesh_shader|GL_NV_mesh_shader|GL_NV_conservative_rasterization|GL_NV_conservative_raster_underestimation|GL_EXT_conservative_rasterization|GL_EXT_fragment_fully_covered|GL_KHR_blend_equation_advanced|GL_NV_blend_equation_advanced|GL_EXT_blend_equation_advanced)\b.*)");
     std::regex re_ext_any(R"(^\s*#extension\b.*)");
     bool skip_perv_block = false;
+    int  skip_interlock_if = 0;
 
     while (std::getline(iss, line)) {
+        if (skip_interlock_if > 0) {
+            if (line.find("#if") != std::string::npos && line.find("#elif") == std::string::npos) skip_interlock_if++;
+            else if (line.find("#endif") != std::string::npos) skip_interlock_if--;
+            continue;
+        }
+        if (line.find("#if") != std::string::npos &&
+            (line.find("GL_ARB_fragment_shader_interlock") != std::string::npos ||
+             line.find("GL_INTEL_fragment_shader_ordering") != std::string::npos)) {
+            skip_interlock_if = 1;
+            continue;
+        }
         if (skip_perv_block) {
             if (line.find('}') != std::string::npos && line.find(';') != std::string::npos) skip_perv_block = false;
             continue;
@@ -2288,6 +2803,9 @@ static std::string strip_version_and_stage_io(const std::string& glsl, std::stri
             if (gs_in_verts > 0) {
                 size_t ub = decl.find("[]");
                 if (ub != std::string::npos) decl.replace(ub, 2, "[" + std::to_string(gs_in_verts) + "]");
+            } else if (line.find("pervertex") != std::string::npos) {
+                size_t ub = decl.find("[]");
+                if (ub != std::string::npos) decl.replace(ub, 2, "[3]");
             }
             oss << decl << "; // lowered stage input\n";
             continue;
@@ -2751,12 +3269,13 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
     std::string body = strip_version_and_stage_io(glsl, user_exts);
 
     bool writes_ps = (body.find("gl_PointSize") != std::string::npos);
+    bool writes_prim_vrs = (body.find("gl_PrimitiveShadingRateEXT") != std::string::npos);
     bool writes_clip = false, writes_cull = false;
     uint32_t clip_cnt = 0, cull_cnt = 0;
     sm_detect_clip_cull_counts(glsl, body, writes_clip, writes_cull, clip_cnt, cull_cnt);
 
     uint32_t stride_v4 = 2u;
-    if (writes_ps || writes_clip || writes_cull) {
+    if (writes_ps || writes_prim_vrs || writes_clip || writes_cull) {
         stride_v4 = SM_VERT_STRIDE_VEC4;
     } else {
         uint32_t max_slot = 1u; // slot 0 = gl_Position
@@ -2772,6 +3291,7 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
 
     body = replace_ident(body, "gl_Position", "sm_gl_Position");
     body = replace_ident(body, "gl_PointSize", "sm_gl_PointSize");
+    body = replace_ident(body, "gl_PrimitiveShadingRateEXT", "sm_gl_PrimitiveShadingRate");
     body = replace_ident(body, "gl_ClipDistance", "sm_gl_ClipDistance");
     body = replace_ident(body, "gl_CullDistance", "sm_gl_CullDistance");
     body = replace_ident(body, "gl_Layer", "sm_gl_Layer");
@@ -2955,6 +3475,7 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
             }
         }
         out_meta->writes_point_size   = writes_ps;
+        out_meta->writes_prim_vrs     = writes_prim_vrs;
         out_meta->writes_clip_dist    = writes_clip;
         out_meta->writes_cull_dist    = writes_cull;
         out_meta->clip_count          = clip_cnt;
@@ -3053,6 +3574,7 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
     ss << "float sm_gl_CullDistance[8];\n";
     ss << "int sm_gl_Layer = 0;\n";
     ss << "int sm_gl_ViewportIndex = 0;\n";
+    ss << "int sm_gl_PrimitiveShadingRate = 0;\n";
     ss << "int sm_vidx;\n";
     ss << "int sm_iidx;\n";
     ss << "int sm_base_vertex;\n";
@@ -3175,6 +3697,9 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
     }
     if (writes_ps) {
         ss << "    sm_clip_verts[base_slot + 15u].w = clamp(sm_gl_PointSize, 1.0, 2048.0);\n";
+    }
+    if (writes_prim_vrs) {
+        ss << "    sm_clip_verts[base_slot + 15u].y = uintBitsToFloat(uint(sm_gl_PrimitiveShadingRate));\n";
     }
     ss << "}\n\n";
 
@@ -3568,6 +4093,7 @@ bool sm_lower_geometry_spirv(const std::vector<uint32_t>& in_spv,
     body = replace_ident(body, "gl_in", "sm_gl_in");
     body = replace_ident(body, "gl_Position", "sm_gl_Position");
     body = replace_ident(body, "gl_PointSize", "sm_gl_PointSize");
+    body = replace_ident(body, "gl_PrimitiveShadingRateEXT", "sm_gl_PrimitiveShadingRate");
     body = replace_ident(body, "gl_ClipDistance", "sm_gl_ClipDistance");
     body = replace_ident(body, "gl_CullDistance", "sm_gl_CullDistance");
     body = replace_ident(body, "gl_Layer", "sm_gl_Layer");
@@ -3644,6 +4170,7 @@ bool sm_lower_geometry_spirv(const std::vector<uint32_t>& in_spv,
     ss << "float sm_gl_CullDistance[8];\n";
     ss << "int sm_gl_Layer = 0;\n";
     ss << "int sm_gl_ViewportIndex = 0;\n";
+    ss << "int sm_gl_PrimitiveShadingRate = 0;\n";
     ss << "int sm_prim_id_in = 0;\n";
     ss << "int sm_invoc_id = 0;\n";
     ss << "int sm_gl_PrimitiveID = 0;\n";
@@ -3936,6 +4463,7 @@ bool sm_lower_tess_ctrl_spirv(const std::vector<uint32_t>& in_spv,
     body = replace_ident(body, "gl_out", "sm_gl_out");
     body = replace_ident(body, "gl_Position", "sm_gl_Position");
     body = replace_ident(body, "gl_PointSize", "sm_gl_PointSize");
+    body = replace_ident(body, "gl_PrimitiveShadingRateEXT", "sm_gl_PrimitiveShadingRate");
     body = replace_ident(body, "gl_ClipDistance", "sm_gl_ClipDistance");
     body = replace_ident(body, "gl_CullDistance", "sm_gl_CullDistance");
     body = replace_ident(body, "gl_TessLevelOuter", "sm_tess_outer");
@@ -4186,6 +4714,7 @@ bool sm_lower_tess_eval_spirv(const std::vector<uint32_t>& in_spv,
     body = replace_ident(body, "gl_in", "sm_gl_in");
     body = replace_ident(body, "gl_Position", "sm_gl_Position");
     body = replace_ident(body, "gl_PointSize", "sm_gl_PointSize");
+    body = replace_ident(body, "gl_PrimitiveShadingRateEXT", "sm_gl_PrimitiveShadingRate");
     body = replace_ident(body, "gl_ClipDistance", "sm_gl_ClipDistance");
     body = replace_ident(body, "gl_CullDistance", "sm_gl_CullDistance");
     body = replace_ident(body, "gl_TessCoord", "sm_gl_TessCoord");
@@ -4226,6 +4755,7 @@ bool sm_lower_tess_eval_spirv(const std::vector<uint32_t>& in_spv,
     ss << "float sm_gl_PointSize = 1.0;\n";
     ss << "float sm_gl_ClipDistance[8];\n";
     ss << "float sm_gl_CullDistance[8];\n";
+    ss << "int sm_gl_PrimitiveShadingRate = 0;\n";
     ss << "int sm_prim_id = 0;\n";
     if (wg_row_cached) {
         ss << "shared uint sm_sbase_prim;\n";
@@ -4647,6 +5177,536 @@ static bool sm_spirv_vs_fused_quad_safe(const std::vector<uint32_t>& spv) {
     return true;
 }
 
+// ============================================================================
+// Wave A3: VK_EXT_mesh_shader (Task + Mesh -> gs_vert_buf -> Bin/Fine/Mode4/FS)
+// ============================================================================
+static std::string sm_extract_task_payload_decl(const std::string& glsl, std::string& out_type, std::string& out_name, std::string& out_arr) {
+    std::istringstream iss(glsl);
+    std::ostringstream oss;
+    std::string line;
+    std::regex re_pay(R"(^\s*taskPayloadSharedEXT\s+([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)(\s*\[[^\]]*\])?\s*;)");
+    while (std::getline(iss, line)) {
+        std::smatch m;
+        if (std::regex_match(line, m, re_pay)) {
+            out_type = m[1].str();
+            out_name = m[2].str();
+            out_arr  = m[3].matched ? m[3].str() : "";
+            oss << "shared " << out_type << " " << out_name << out_arr << ";\n";
+            oss << "layout(buffer_reference, std430, buffer_reference_align = 16) buffer _SmTaskPayRef { "
+                << out_type << " val" << out_arr << "; };\n";
+        } else {
+            oss << line << "\n";
+        }
+    }
+    return oss.str();
+}
+
+static void sm_parse_spv_local_size(const std::vector<uint32_t>& in_spv,
+                                    const VkSpecializationInfo* spec_info,
+                                    uint32_t& local_x, uint32_t& local_y, uint32_t& local_z) {
+    if (in_spv.size() < 5 || in_spv[0] != 0x07230203u) return;
+    std::unordered_map<uint32_t, uint32_t> const_u32;
+    std::unordered_map<uint32_t, uint32_t> id_to_spec_id;
+    uint32_t ls_id_x = 0u, ls_id_y = 0u, ls_id_z = 0u;
+    for (size_t p = 5; p < in_spv.size(); ) {
+        uint32_t wc = in_spv[p] >> 16, op = in_spv[p] & 0xFFFFu;
+        if (wc == 0 || p + wc > in_spv.size()) break;
+        if (op == 16u && wc >= 6u && in_spv[p + 2] == 17u) { // OpExecutionMode LocalSize
+            local_x = std::max(1u, in_spv[p + 3]);
+            local_y = std::max(1u, in_spv[p + 4]);
+            local_z = std::max(1u, in_spv[p + 5]);
+        } else if (op == 331u && wc >= 6u && in_spv[p + 2] == 38u) { // OpExecutionModeId LocalSizeId
+            ls_id_x = in_spv[p + 3];
+            ls_id_y = in_spv[p + 4];
+            ls_id_z = in_spv[p + 5];
+        } else if (op == 71u && wc >= 4u && in_spv[p + 2] == 1u) { // OpDecorate SpecId
+            id_to_spec_id[in_spv[p + 1]] = in_spv[p + 3];
+        } else if ((op == 43u || op == 50u) && wc >= 4u) { // OpConstant / OpSpecConstant
+            uint32_t cid = in_spv[p + 2];
+            uint32_t val = in_spv[p + 3];
+            if (op == 50u && spec_info && spec_info->pMapEntries && spec_info->pData) {
+                auto sit = id_to_spec_id.find(cid);
+                if (sit != id_to_spec_id.end()) {
+                    for (uint32_t e = 0; e < spec_info->mapEntryCount; ++e) {
+                        const auto& me = spec_info->pMapEntries[e];
+                        if (me.constantID == sit->second && me.size == 4u && me.offset + 4u <= spec_info->dataSize) {
+                            memcpy(&val, (const uint8_t*)spec_info->pData + me.offset, 4u);
+                            break;
+                        }
+                    }
+                }
+            }
+            const_u32[cid] = val;
+        }
+        p += wc;
+    }
+    if (ls_id_x || ls_id_y || ls_id_z) {
+        auto ix = const_u32.find(ls_id_x); if (ix != const_u32.end()) local_x = std::max(1u, ix->second);
+        auto iy = const_u32.find(ls_id_y); if (iy != const_u32.end()) local_y = std::max(1u, iy->second);
+        auto iz = const_u32.find(ls_id_z); if (iz != const_u32.end()) local_z = std::max(1u, iz->second);
+    }
+}
+
+bool sm_lower_task_spirv(const std::vector<uint32_t>& in_spv,
+                         const VkSpecializationInfo* spec_info,
+                         uint32_t sm_set_idx,
+                         std::vector<uint32_t>& out_comp_spv,
+                         std::string& err,
+                         SmTaskLowerMeta* out_meta) {
+    SmCancelDisableGuard _cancel_guard;
+    SmTaskLowerMeta meta{};
+    sm_parse_spv_local_size(in_spv, spec_info, meta.local_x, meta.local_y, meta.local_z);
+    uint32_t deriv_mode = 0u; // 1=quads, 2=linear
+    for (size_t p = 5; p < in_spv.size(); ) {
+        uint32_t wc = in_spv[p] >> 16, op = in_spv[p] & 0xFFFFu;
+        if (wc == 0 || p + wc > in_spv.size()) break;
+        if (op == 16u && wc >= 3u) {
+            if (in_spv[p + 2] == 5289u) deriv_mode = 1u;
+            else if (in_spv[p + 2] == 5290u) deriv_mode = 2u;
+        }
+        p += wc;
+    }
+
+    std::string glsl;
+    std::vector<ReflectedIO> inputs, outputs;
+    if (!decompile_spirv(in_spv, glsl, inputs, outputs, err)) return false;
+
+    std::string user_exts;
+    std::string body;
+    {
+        std::istringstream iss(glsl);
+        std::ostringstream oss, exts;
+        std::string line;
+        std::regex re_ver(R"(^\s*#version\b.*)");
+        std::regex re_lsize(R"(^\s*layout\s*\([^)]*(?:local_size_[xyz]\s*=|derivative_group_)[^)]*\)\s*in\s*;)");
+        std::regex re_ext_drop(R"(^\s*#extension\s+(?:GL_EXT_mesh_shader|GL_NV_mesh_shader|GL_EXT_fragment_shading_rate|GL_KHR_compute_shader_derivatives|GL_NV_compute_shader_derivatives)\b.*)");
+        std::regex re_ext_any(R"(^\s*#extension\b.*)");
+        while (std::getline(iss, line)) {
+            if (std::regex_match(line, re_ver)) continue;
+            if (std::regex_match(line, re_lsize)) continue;
+            if (std::regex_match(line, re_ext_drop)) continue;
+            if (std::regex_match(line, re_ext_any)) { exts << line << "\n"; continue; }
+            oss << line << "\n";
+        }
+        if (deriv_mode != 0u) exts << "#extension GL_NV_compute_shader_derivatives : require\n";
+        user_exts = exts.str();
+        body = oss.str();
+    }
+
+    std::string pay_type, pay_name, pay_arr;
+    body = sm_extract_task_payload_decl(body, pay_type, pay_name, pay_arr);
+    meta.has_task_payload = !pay_name.empty();
+    if (out_meta) *out_meta = meta;
+
+    body = replace_ident(body, "EmitMeshTasksEXT", "sm_emit_mesh_tasks");
+    body = replace_ident(body, "gl_DrawID", "int(sm_gs.draw_id)");
+    body = replace_ident(body, "gl_ViewIndex", "int(sm_gs.view_index)");
+    body = std::regex_replace(body, std::regex(R"(\bvoid\s+main\s*\(\s*\))"), "void sm_user_task_main()");
+
+    // Insert sm_emit_mesh_tasks right before sm_user_task_main() so payload struct & _SmTaskPayRef are in scope!
+    std::ostringstream emit_fn;
+    emit_fn << "void sm_emit_mesh_tasks(uint gx, uint gy, uint gz) {\n"
+            << "    barrier();\n"
+            << "    if (gl_LocalInvocationIndex == 0u) {\n"
+            << "        uint total = gx * gy * gz;\n"
+            << "        if (total > 0u) {\n"
+            << "            uint slot = atomicAdd(sm_mt_words[3u], 1u);\n"
+            << "            if (slot < sm_gs.max_tasks) {\n"
+            << "                uint mbase = atomicAdd(sm_mt_words[0u], total);\n"
+            << "                uint eo = 16u + slot * 8u;\n"
+            << "                sm_mt_words[eo + 0u] = gx;\n"
+            << "                sm_mt_words[eo + 1u] = gy;\n"
+            << "                sm_mt_words[eo + 2u] = gz;\n"
+            << "                sm_mt_words[eo + 3u] = mbase;\n"
+            << "                sm_mt_words[eo + 4u] = slot;\n"
+            << "                sm_mt_words[eo + 5u] = total;\n";
+    if (meta.has_task_payload) {
+        emit_fn << "                uint64_t pay_addr = packUint2x32(uvec2(sm_gs.task_pay_bda_lo, sm_gs.task_pay_bda_hi)) + 65536ul + uint64_t(slot) * 16384ul;\n"
+                << "                _SmTaskPayRef(pay_addr).val = " << pay_name << ";\n";
+    }
+    emit_fn << "            }\n"
+            << "        }\n"
+            << "    }\n"
+            << "    barrier();\n"
+            << "}\n\n";
+    size_t mpos = body.find("void sm_user_task_main()");
+    if (mpos != std::string::npos) body.insert(mpos, emit_fn.str());
+    else body = emit_fn.str() + body;
+
+    std::ostringstream ss;
+    ss << "#version 460\n"
+       << "#extension GL_ARB_gpu_shader_int64 : require\n"
+       << "#extension GL_EXT_buffer_reference : require\n"
+       << "#extension GL_EXT_shader_atomic_int64 : require\n";
+    if (!user_exts.empty()) ss << user_exts;
+    ss << "layout(local_size_x = " << meta.local_x << ", local_size_y = " << meta.local_y << ", local_size_z = " << meta.local_z
+       << (deriv_mode == 1u ? ", derivative_group_quadsNV" : (deriv_mode == 2u ? ", derivative_group_linearNV" : "")) << ") in;\n\n"
+       << "layout(buffer_reference, std430, buffer_reference_align = 8) buffer SmQ64Buf { uint64_t v[]; };\n"
+       << "layout(std430, set = " << sm_set_idx << ", binding = 0) buffer SmMeshTaskBuf { uint sm_mt_words[]; };\n"
+       << "layout(std430, set = " << sm_set_idx << ", binding = 1) writeonly buffer SmGsVertBuf { vec4 sm_gs_verts[]; };\n"
+       << "layout(std430, set = " << sm_set_idx << ", binding = 2) buffer SmDispCmdBuf { uint sm_disp_cmds[]; };\n"
+       << "layout(std430, set = " << sm_set_idx << ", binding = 3) readonly buffer SmGsParams {\n"
+       << "    uint prim_count, prims_per_inst, verts_per_inst, topo_code;\n"
+       << "    uint vs_stride_vec4, gs_stride_vec4, max_out_prims, invocations;\n"
+       << "    uint meta_idx, clip_vert_base, last_pv, flags;\n"
+       << "    uint task_pay_bda_lo, task_pay_bda_hi;\n"
+       << "    uint pstats_bda_lo, pstats_bda_hi;\n"
+       << "    uint pgen_bda_lo, pgen_bda_hi;\n"
+       << "    uint mesh_pgen_bda_lo, mesh_pgen_bda_hi;\n"
+       << "    uint draw_id, view_index, max_tasks, pad_mesh;\n"
+       << "} sm_gs;\n"
+       << "layout(std430, set = " << sm_set_idx << ", binding = 4) readonly buffer SmTileCountBuf { uint sm_tile_counts[]; };\n\n"
+       << body << "\n"
+       << "void main() {\n"
+       << "    if (gl_LocalInvocationIndex == 0u && (sm_gs.flags & 2u) != 0u) {\n"
+       << "        SmQ64Buf _pq = SmQ64Buf(packUint2x32(uvec2(sm_gs.pstats_bda_lo, sm_gs.pstats_bda_hi)));\n"
+       << "        atomicAdd(_pq.v[11u], " << (meta.local_x * meta.local_y * meta.local_z) << "ul);\n"
+       << "    }\n"
+       << "    sm_user_task_main();\n"
+       << "}\n";
+    return compile_glsl_to_spv(ss.str(), "task", out_comp_spv, err);
+}
+
+bool sm_lower_mesh_spirv(const std::vector<uint32_t>& in_spv,
+                         const VkSpecializationInfo* spec_info,
+                         uint32_t sm_set_idx,
+                         bool has_task_shader,
+                         std::vector<uint32_t>& out_comp_spv,
+                         std::string& err,
+                         SmMeshLowerMeta* out_meta) {
+    SmCancelDisableGuard _cancel_guard;
+    SmMeshLowerMeta meta{};
+    sm_parse_spv_local_size(in_spv, spec_info, meta.local_x, meta.local_y, meta.local_z);
+    uint32_t deriv_mode = 0u;
+    if (in_spv.size() >= 5 && in_spv[0] == 0x07230203u) {
+        for (size_t p = 5; p < in_spv.size(); ) {
+            uint32_t wc = in_spv[p] >> 16, op = in_spv[p] & 0xFFFFu;
+            if (wc == 0 || p + wc > in_spv.size()) break;
+            if (op == 16u && wc >= 3u) { // OpExecutionMode
+                uint32_t mode = in_spv[p + 2];
+                if (mode == 26u && wc >= 4u) { // OutputVertices
+                    meta.max_verts = std::max(1u, in_spv[p + 3]);
+                } else if (mode == 5270u && wc >= 4u) { // OutputPrimitivesEXT / NV
+                    meta.max_prims = std::max(1u, in_spv[p + 3]);
+                } else if (mode == 27u) { // OutputPoints
+                    meta.out_topo = 5u;
+                } else if (mode == 5269u || mode == 28u) { // OutputLinesEXT
+                    meta.out_topo = 3u;
+                } else if (mode == 5272u || mode == 5298u || mode == 29u) { // OutputTrianglesEXT
+                    meta.out_topo = 0u;
+                } else if (mode == 5289u) {
+                    deriv_mode = 1u;
+                } else if (mode == 5290u) {
+                    deriv_mode = 2u;
+                }
+            }
+            p += wc;
+        }
+    }
+
+    std::string glsl;
+    std::vector<ReflectedIO> inputs, outputs;
+    if (!decompile_spirv(in_spv, glsl, inputs, outputs, err)) return false;
+
+    std::string user_exts;
+    std::string body;
+    {
+        std::istringstream iss(glsl);
+        std::ostringstream oss, exts;
+        std::string line;
+        std::regex re_ver(R"(^\s*#version\b.*)");
+        std::regex re_lsize(R"(^\s*layout\s*\([^)]*(?:local_size_[xyz]\s*=|derivative_group_)[^)]*\)\s*in\s*;)");
+        std::regex re_mout(R"(^\s*layout\s*\([^)]*(?:max_vertices|max_primitives|triangles|lines|points)[^)]*\)\s*out\s*;)");
+        std::regex re_out_var(R"(^\s*(?:(?:perprimitiveEXT|perprimitiveNV)\s+)?layout\s*\([^)]*location\s*=\s*\d+[^)]*\)\s*(?:(?:flat|noperspective|smooth|centroid|sample|invariant|precise|perprimitiveEXT|perprimitiveNV)\s+)*out\s+(.+);)");
+        std::regex re_ext_drop(R"(^\s*#extension\s+(?:GL_EXT_mesh_shader|GL_NV_mesh_shader|GL_EXT_fragment_shading_rate|GL_KHR_compute_shader_derivatives|GL_NV_compute_shader_derivatives)\b.*)");
+        std::regex re_ext_any(R"(^\s*#extension\b.*)");
+        std::regex re_builtin_io(R"(^\s*(?:layout\s*\([^)]*\)\s*)?(?:(?:flat|noperspective|smooth|centroid|sample|invariant|precise|perprimitiveEXT|perprimitiveNV)\s+)*(?:in|out)\s+[^;{]*\bgl_[A-Za-z0-9_]+\b[^;{]*;)");
+        while (std::getline(iss, line)) {
+            if (std::regex_match(line, re_ver)) continue;
+            if (std::regex_match(line, re_lsize)) continue;
+            if (std::regex_match(line, re_mout)) continue;
+            if (std::regex_match(line, re_ext_drop)) continue;
+            if (std::regex_match(line, re_ext_any)) { exts << line << "\n"; continue; }
+            if (std::regex_match(line, re_builtin_io)) continue;
+            std::smatch m;
+            if (std::regex_match(line, m, re_out_var)) {
+                std::string decl = m[1].str();
+                bool is_pp = (line.find("perprimitive") != std::string::npos);
+                size_t ub = decl.find("[]");
+                if (ub != std::string::npos) {
+                    decl.replace(ub, 2, "[" + std::to_string(is_pp ? meta.max_prims : meta.max_verts) + "]");
+                }
+                oss << "shared " << decl << ";\n";
+                continue;
+            }
+            oss << line << "\n";
+        }
+        if (deriv_mode != 0u) exts << "#extension GL_NV_compute_shader_derivatives : require\n";
+        user_exts = exts.str();
+        body = oss.str();
+    }
+
+    std::string pay_type, pay_name, pay_arr;
+    body = sm_extract_task_payload_decl(body, pay_type, pay_name, pay_arr);
+    meta.has_task_payload = !pay_name.empty();
+
+    bool writes_ps = (body.find("gl_PointSize") != std::string::npos);
+    bool writes_clip = false, writes_cull = false;
+    uint32_t clip_cnt = 0, cull_cnt = 0;
+    sm_detect_clip_cull_counts(glsl, body, writes_clip, writes_cull, clip_cnt, cull_cnt);
+    bool writes_prim_id = (body.find("gl_PrimitiveID") != std::string::npos);
+    bool writes_layer   = (body.find("gl_Layer") != std::string::npos);
+    bool writes_vrs     = (body.find("gl_PrimitiveShadingRateEXT") != std::string::npos);
+
+    uint32_t out_stride = 2u;
+    if (writes_ps || writes_clip || writes_cull || writes_prim_id || writes_vrs) {
+        out_stride = SM_VERT_STRIDE_VEC4;
+    } else {
+        uint32_t max_slot = 1u;
+        for (const auto& io : outputs) {
+            uint32_t elems = (io.num_array_dims >= 2 && io.array_size > 0) ? io.array_size : 1u;
+            for (uint32_t a = 0; a < elems; ++a) {
+                uint32_t loc = io.location + a;
+                if (loc < SM_MAX_VARYINGS) max_slot = std::max(max_slot, 2u + loc);
+            }
+        }
+        out_stride = std::min<uint32_t>(SM_VERT_STRIDE_VEC4, std::max<uint32_t>(2u, max_slot));
+    }
+    meta.out_stride_vec4   = out_stride;
+    meta.writes_point_size = writes_ps;
+    meta.writes_clip_dist  = writes_clip;
+    meta.writes_cull_dist  = writes_cull;
+    meta.writes_prim_id    = writes_prim_id;
+    meta.writes_layer      = writes_layer;
+    meta.writes_vrs        = writes_vrs;
+    meta.clip_count        = clip_cnt;
+    meta.cull_count        = cull_cnt;
+    if (out_meta) *out_meta = meta;
+
+    body = replace_ident(body, "gl_MeshVerticesEXT", "sm_mv");
+    body = replace_ident(body, "gl_MeshPrimitivesEXT", "sm_mp");
+    body = replace_ident(body, "gl_PrimitiveTriangleIndicesEXT", "sm_mp_tri");
+    body = replace_ident(body, "gl_PrimitiveLineIndicesEXT", "sm_mp_line");
+    body = replace_ident(body, "gl_PrimitivePointIndicesEXT", "sm_mp_pt");
+    body = replace_ident(body, "SetMeshOutputsEXT", "sm_set_mesh_outputs");
+    body = replace_ident(body, "gl_Position", "sm_gl_Position");
+    body = replace_ident(body, "gl_PointSize", "sm_gl_PointSize");
+    body = replace_ident(body, "gl_ClipDistance", "sm_gl_ClipDistance");
+    body = replace_ident(body, "gl_CullDistance", "sm_gl_CullDistance");
+    body = replace_ident(body, "gl_PrimitiveID", "sm_gl_PrimitiveID");
+    body = replace_ident(body, "gl_Layer", "sm_gl_Layer");
+    body = replace_ident(body, "gl_ViewportIndex", "sm_gl_ViewportIndex");
+    body = replace_ident(body, "gl_CullPrimitiveEXT", "sm_gl_CullPrimitive");
+    body = replace_ident(body, "gl_PrimitiveShadingRateEXT", "sm_gl_PrimitiveShadingRate");
+    body = replace_ident(body, "gl_DrawID", "int(sm_gs.draw_id)");
+    body = replace_ident(body, "gl_ViewIndex", "int(sm_gs.view_index)");
+    if (has_task_shader) {
+        body = replace_ident(body, "gl_WorkGroupID", "sm_gl_WorkGroupID");
+        body = replace_ident(body, "gl_NumWorkGroups", "sm_gl_NumWorkGroups");
+        body = replace_ident(body, "gl_GlobalInvocationID", "sm_gl_GlobalInvocationID");
+    }
+    body = std::regex_replace(body, std::regex(R"(\bvoid\s+main\s*\(\s*\))"), "void sm_user_mesh_main()");
+
+    uint32_t wg_threads = meta.local_x * meta.local_y * meta.local_z;
+    uint32_t vpp = (meta.out_topo == 5u) ? 1u : ((meta.out_topo == 3u) ? 2u : 3u);
+
+    std::ostringstream ss;
+    ss << "#version 460\n"
+       << "#extension GL_ARB_gpu_shader_int64 : require\n"
+       << "#extension GL_EXT_buffer_reference : require\n"
+       << "#extension GL_EXT_shader_atomic_int64 : require\n";
+    if (!user_exts.empty()) ss << user_exts;
+    emit_io_type_exts(ss, user_exts, inputs, outputs);
+    ss << "layout(local_size_x = " << meta.local_x << ", local_size_y = " << meta.local_y << ", local_size_z = " << meta.local_z
+       << (deriv_mode == 1u ? ", derivative_group_quadsNV" : (deriv_mode == 2u ? ", derivative_group_linearNV" : "")) << ") in;\n\n"
+       << "layout(buffer_reference, std430, buffer_reference_align = 8) buffer SmQ64Buf { uint64_t v[]; };\n"
+       << "layout(std430, set = " << sm_set_idx << ", binding = 0) readonly buffer SmMeshTaskBuf { uint sm_mt_words[]; };\n"
+       << "layout(std430, set = " << sm_set_idx << ", binding = 1) writeonly buffer SmGsVertBuf { vec4 sm_gs_verts[]; };\n"
+       << "layout(std430, set = " << sm_set_idx << ", binding = 2) buffer SmDispCmdBuf { uint sm_disp_cmds[]; };\n"
+       << "layout(std430, set = " << sm_set_idx << ", binding = 3) readonly buffer SmGsParams {\n"
+       << "    uint prim_count, prims_per_inst, verts_per_inst, topo_code;\n"
+       << "    uint vs_stride_vec4, gs_stride_vec4, max_out_prims, invocations;\n"
+       << "    uint meta_idx, clip_vert_base, last_pv, flags;\n"
+       << "    uint task_pay_bda_lo, task_pay_bda_hi;\n"
+       << "    uint pstats_bda_lo, pstats_bda_hi;\n"
+       << "    uint pgen_bda_lo, pgen_bda_hi;\n"
+       << "    uint mesh_pgen_bda_lo, mesh_pgen_bda_hi;\n"
+       << "    uint draw_id, view_index, max_tasks, pad_mesh;\n"
+       << "} sm_gs;\n"
+       << "layout(std430, set = " << sm_set_idx << ", binding = 4) readonly buffer SmTileCountBuf { uint sm_tile_counts[]; };\n\n";
+
+    ss << "struct SmMeshVertBuiltin {\n"
+       << "    vec4 sm_gl_Position;\n";
+    if (writes_ps)   ss << "    float sm_gl_PointSize;\n";
+    if (writes_clip) ss << "    float sm_gl_ClipDistance[8];\n";
+    if (writes_cull) ss << "    float sm_gl_CullDistance[8];\n";
+    ss << "};\n"
+       << "shared SmMeshVertBuiltin sm_mv[" << meta.max_verts << "];\n"
+       << "struct SmMeshPrimBuiltin {\n"
+       << "    int sm_gl_PrimitiveID;\n"
+       << "    int sm_gl_Layer;\n"
+       << "    int sm_gl_ViewportIndex;\n"
+       << "    bool sm_gl_CullPrimitive;\n"
+       << "    int sm_gl_PrimitiveShadingRate;\n"
+       << "};\n"
+       << "shared SmMeshPrimBuiltin sm_mp[" << meta.max_prims << "];\n";
+    if (meta.out_topo == 0u)      ss << "shared uvec3 sm_mp_tri[" << meta.max_prims << "];\n";
+    else if (meta.out_topo == 3u) ss << "shared uvec2 sm_mp_line[" << meta.max_prims << "];\n";
+    else                          ss << "shared uint sm_mp_pt[" << meta.max_prims << "];\n";
+    ss << "shared uint sm_mesh_vc, sm_mesh_pc, sm_mesh_base_prim, sm_mesh_live_cnt;\n"
+       << "shared uint sm_mesh_live_idx[" << meta.max_prims << "];\n";
+    if (has_task_shader) {
+        ss << "uvec3 sm_gl_WorkGroupID;\n"
+           << "uvec3 sm_gl_NumWorkGroups;\n"
+           << "uvec3 sm_gl_GlobalInvocationID;\n"
+           << "shared uint sm_task_slot;\n";
+    }
+    ss << "void sm_set_mesh_outputs(uint vc, uint pc) {\n"
+       << "    if (gl_LocalInvocationIndex == 0u) {\n"
+       << "        sm_mesh_vc = min(vc, " << meta.max_verts << "u);\n"
+       << "        sm_mesh_pc = min(pc, " << meta.max_prims << "u);\n"
+       << "    }\n"
+       << "}\n\n"
+       << body << "\n";
+
+    ss << "void main() {\n"
+       << "    uint lid = gl_LocalInvocationIndex;\n";
+    if (has_task_shader) {
+        ss << "    if (lid == 0u) sm_task_slot = 0xFFFFFFFFu;\n"
+           << "    barrier();\n"
+           << "    {\n"
+           << "        uint ntasks = min(sm_mt_words[3u], sm_gs.max_tasks);\n"
+           << "        uint fwg = gl_WorkGroupID.x;\n"
+           << "        for (uint s = lid; s < ntasks; s += " << wg_threads << "u) {\n"
+           << "            uint eo = 16u + s * 8u;\n"
+           << "            uint mb = sm_mt_words[eo + 3u];\n"
+           << "            uint tot = sm_mt_words[eo + 5u];\n"
+           << "            if (fwg >= mb && fwg < mb + tot) sm_task_slot = s;\n"
+           << "        }\n"
+           << "    }\n"
+           << "    barrier();\n"
+           << "    if (sm_task_slot == 0xFFFFFFFFu) return;\n";
+        if (meta.has_task_payload) {
+            ss << "    if (lid == 0u) {\n"
+               << "        uint pslot = sm_mt_words[16u + sm_task_slot * 8u + 4u];\n"
+               << "        uint64_t pay_addr = packUint2x32(uvec2(sm_gs.task_pay_bda_lo, sm_gs.task_pay_bda_hi)) + 65536ul + uint64_t(pslot) * 16384ul;\n"
+               << "        " << pay_name << " = _SmTaskPayRef(pay_addr).val;\n"
+               << "    }\n"
+               << "    barrier();\n";
+        }
+        ss << "    {\n"
+           << "        uint eo = 16u + sm_task_slot * 8u;\n"
+           << "        uint gx = max(sm_mt_words[eo + 0u], 1u);\n"
+           << "        uint gy = max(sm_mt_words[eo + 1u], 1u);\n"
+           << "        uint gz = max(sm_mt_words[eo + 2u], 1u);\n"
+           << "        uint rem = gl_WorkGroupID.x - sm_mt_words[eo + 3u];\n"
+           << "        sm_gl_NumWorkGroups = uvec3(gx, gy, gz);\n"
+           << "        sm_gl_WorkGroupID = uvec3(rem % gx, (rem / gx) % gy, rem / (gx * gy));\n"
+           << "        sm_gl_GlobalInvocationID = sm_gl_WorkGroupID * uvec3(" << meta.local_x << "u, " << meta.local_y << "u, " << meta.local_z << "u) + gl_LocalInvocationID;\n"
+           << "    }\n";
+    }
+    ss << "    if (lid == 0u) {\n"
+       << "        sm_mesh_vc = 0u; sm_mesh_pc = 0u; sm_mesh_live_cnt = 0u;\n"
+       << "        if ((sm_gs.flags & 2u) != 0u) {\n"
+       << "            SmQ64Buf _pq = SmQ64Buf(packUint2x32(uvec2(sm_gs.pstats_bda_lo, sm_gs.pstats_bda_hi)));\n"
+       << "            atomicAdd(_pq.v[12u], " << wg_threads << "ul);\n"
+       << "        }\n"
+       << "    }\n"
+       << "    for (uint pi = lid; pi < " << meta.max_prims << "u; pi += " << wg_threads << "u) {\n"
+       << "        sm_mp[pi].sm_gl_PrimitiveID = int(pi);\n"
+       << "        sm_mp[pi].sm_gl_Layer = 0;\n"
+       << "        sm_mp[pi].sm_gl_ViewportIndex = 0;\n"
+       << "        sm_mp[pi].sm_gl_CullPrimitive = false;\n"
+       << "        sm_mp[pi].sm_gl_PrimitiveShadingRate = 0;\n"
+       << "    }\n";
+    if (writes_ps) {
+        ss << "    for (uint vi = lid; vi < " << meta.max_verts << "u; vi += " << wg_threads << "u) sm_mv[vi].sm_gl_PointSize = 1.0;\n";
+    }
+    ss << "    barrier();\n"
+       << "    sm_user_mesh_main();\n"
+       << "    barrier();\n"
+       << "    if (lid == 0u) {\n"
+       << "        uint live = 0u;\n"
+       << "        bool lfilt = (sm_gs.flags & 0x100u) != 0u;\n"
+       << "        uint tlay = sm_gs.flags >> 16u;\n"
+       << "        for (uint p = 0u; p < sm_mesh_pc; ++p) {\n"
+       << "            if (sm_mp[p].sm_gl_CullPrimitive) continue;\n"
+       << "            if (lfilt && uint(sm_mp[p].sm_gl_Layer) != tlay) continue;\n"
+       << "            sm_mesh_live_idx[live++] = p;\n"
+       << "        }\n"
+       << "        sm_mesh_live_cnt = live;\n"
+       << "        sm_mesh_base_prim = (live > 0u) ? atomicAdd(sm_disp_cmds[14u], live) : 0u;\n"
+       << "        if (sm_mesh_pc > 0u && (sm_gs.flags & 8u) != 0u) {\n"
+       << "            SmQ64Buf _mp = SmQ64Buf(packUint2x32(uvec2(sm_gs.mesh_pgen_bda_lo, sm_gs.mesh_pgen_bda_hi)));\n"
+       << "            atomicAdd(_mp.v[0u], uint64_t(sm_mesh_pc));\n"
+       << "        }\n"
+       << "        if (live > 0u) {\n"
+       << "            if ((sm_gs.flags & 2u) != 0u && (sm_gs.flags & 16u) == 0u) {\n"
+       << "                SmQ64Buf _pq = SmQ64Buf(packUint2x32(uvec2(sm_gs.pstats_bda_lo, sm_gs.pstats_bda_hi)));\n"
+       << "                atomicAdd(_pq.v[5u], uint64_t(live));\n"
+       << "                atomicAdd(_pq.v[6u], uint64_t(live));\n"
+       << "            }\n"
+       << "            if ((sm_gs.flags & 4u) != 0u) {\n"
+       << "                SmQ64Buf _pg = SmQ64Buf(packUint2x32(uvec2(sm_gs.pgen_bda_lo, sm_gs.pgen_bda_hi)));\n"
+       << "                atomicAdd(_pg.v[0u], uint64_t(live));\n"
+       << "            }\n"
+       << "        }\n"
+       << "    }\n"
+       << "    barrier();\n"
+       << "    for (uint k = lid; k < sm_mesh_live_cnt; k += " << wg_threads << "u) {\n"
+       << "        uint out_p = sm_mesh_base_prim + k;\n"
+       << "        if (out_p >= sm_gs.max_out_prims) continue;\n"
+       << "        uint p = sm_mesh_live_idx[k];\n";
+    if (meta.out_topo == 0u) {
+        ss << "        uvec3 idx = min(sm_mp_tri[p], uvec3(" << (meta.max_verts - 1u) << "u));\n"
+           << "        uint vi_arr[3] = uint[3](idx.x, idx.y, idx.z);\n";
+    } else if (meta.out_topo == 3u) {
+        ss << "        uvec2 idx = min(sm_mp_line[p], uvec2(" << (meta.max_verts - 1u) << "u));\n"
+           << "        uint vi_arr[2] = uint[2](idx.x, idx.y);\n";
+    } else {
+        ss << "        uint idx = min(sm_mp_pt[p], " << (meta.max_verts - 1u) << "u);\n"
+           << "        uint vi_arr[1] = uint[1](idx);\n";
+    }
+    ss << "        for (uint c = 0u; c < " << vpp << "u; ++c) {\n"
+       << "            uint vi = vi_arr[c];\n"
+       << "            uint base = (out_p * " << vpp << "u + c) * sm_gs.gs_stride_vec4;\n"
+       << "            sm_gs_verts[base + 0u] = sm_mv[vi].sm_gl_Position;\n";
+    if (out_stride > 1u) {
+        ss << "            for (uint s = 1u; s < sm_gs.gs_stride_vec4; ++s) sm_gs_verts[base + s] = vec4(0.0);\n";
+    }
+    const char* comps_m = "xyzw";
+    for (const auto& io : outputs) {
+        uint32_t elems = (io.num_array_dims >= 2 && io.array_size > 0) ? io.array_size : 1u;
+        bool is_2d = (io.num_array_dims >= 2);
+        std::string idx_expr = io.is_perprim ? "p" : "vi";
+        for (uint32_t a = 0; a < elems; ++a) {
+            uint32_t loc = io.location + a;
+            if (loc >= SM_MAX_VARYINGS) continue;
+            uint32_t off = 1u + loc;
+            std::string src = is_2d ? (io.name + "[" + idx_expr + "][" + std::to_string(a) + "]")
+                                    : (io.name + "[" + idx_expr + "]");
+            if (io.component == 0 && io.vecsize == 4) {
+                ss << "            sm_gs_verts[base + " << off << "u] = " << pack_varying_to_vec4(src, io.basetype, io.vecsize) << ";\n";
+            } else {
+                std::string sw = ".";
+                for (uint32_t ci = 0; ci < io.vecsize && (io.component + ci) < 4; ++ci) sw += comps_m[io.component + ci];
+                ss << "            sm_gs_verts[base + " << off << "u]" << sw << " = " << pack_varying_to_vec4(src, io.basetype, io.vecsize) << swiz(io.vecsize) << ";\n";
+            }
+        }
+    }
+    if (writes_clip || writes_cull) {
+        sm_emit_pack_clip_cull(ss, "            ", "sm_gs_verts[base + 13u]", "sm_gs_verts[base + 14u]",
+                               "sm_mv[vi].sm_gl_ClipDistance", "sm_mv[vi].sm_gl_CullDistance", clip_cnt, cull_cnt);
+    }
+    if (writes_ps)      ss << "            sm_gs_verts[base + 15u].w = clamp(sm_mv[vi].sm_gl_PointSize, 1.0, 2048.0);\n";
+    if (writes_prim_id) ss << "            sm_gs_verts[base + 15u].z = intBitsToFloat(sm_mp[p].sm_gl_PrimitiveID);\n";
+    if (writes_vrs)     ss << "            sm_gs_verts[base + 15u].y = uintBitsToFloat(uint(sm_mp[p].sm_gl_PrimitiveShadingRate));\n";
+    ss << "        }\n"
+       << "    }\n"
+       << "}\n";
+    return compile_glsl_to_spv(ss.str(), "mesh", out_comp_spv, err);
+}
+
 struct SmFusedVsQuadInput {
     const std::vector<uint32_t>* vs_spv = nullptr;
     const SmVertexInputState*    vtx_in = nullptr;
@@ -4695,7 +5755,9 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     } else {
         uint32_t max_slot = 1u;
         for (const auto& io : inputs) {
-            uint32_t elems = (io.array_size > 0) ? io.array_size : std::max(1u, io.columns);
+            uint32_t elems = io.is_pervertex
+                ? ((io.num_array_dims >= 2 && io.array_size > 0) ? io.array_size : std::max(1u, io.columns))
+                : ((io.array_size > 0) ? io.array_size : std::max(1u, io.columns));
             for (uint32_t a = 0; a < elems; ++a) {
                 uint32_t loc = io.location + a;
                 if (loc < SM_MAX_VARYINGS) max_slot = std::max(max_slot, 2u + loc);
@@ -4711,9 +5773,12 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     SmFusedVsQuadMeta fmeta{};
     uint32_t fused_stride = fs_req_stride;
     if (is_fused_vsfs) {
-        if (reads_clip_dist || reads_cull_dist) return false;
+        if (reads_clip_dist || reads_cull_dist || hints.alpha_to_one || hints.has_discard_rects ||
+            hints.has_adv_blend || hints.has_wave_a2_m4 || hints.has_vrs) return false;
+        if (body.find("gl_BaryCoord") != std::string::npos || body.find("gl_FullyCovered") != std::string::npos ||
+            body.find("gl_ShadingRate") != std::string::npos || body.find("InvocationInterlock") != std::string::npos) return false;
         if (!sm_spirv_vs_fused_quad_safe(*fused_vs->vs_spv)) return false;
-        for (const auto& io : inputs)  if (io.basetype == SPVC_BASETYPE_STRUCT) return false;
+        for (const auto& io : inputs)  if (io.basetype == SPVC_BASETYPE_STRUCT || io.is_pervertex) return false;
         for (const auto& io : outputs) if (io.basetype == SPVC_BASETYPE_STRUCT) return false;
         std::string vs_glsl;
         std::vector<uint64_t> vs_bindings;
@@ -4810,6 +5875,21 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     body = replace_ident(body, "gl_CullDistance", "sm_gl_CullDistance");
     body = replace_ident(body, "gl_PointCoord", "vec2(0.5)");
     body = replace_ident(body, "gl_ViewIndex", "int(sm_fs.view_index)");
+    body = replace_ident(body, "gl_BaryCoordKHR", "sm_gl_BaryCoord");
+    body = replace_ident(body, "gl_BaryCoordEXT", "sm_gl_BaryCoord");
+    body = replace_ident(body, "gl_BaryCoordNV", "sm_gl_BaryCoord");
+    body = replace_ident(body, "gl_BaryCoordNoPerspKHR", "sm_gl_BaryCoordNoPersp");
+    body = replace_ident(body, "gl_BaryCoordNoPerspEXT", "sm_gl_BaryCoordNoPersp");
+    body = replace_ident(body, "gl_BaryCoordNoPerspNV", "sm_gl_BaryCoordNoPersp");
+    body = replace_ident(body, "gl_FullyCoveredEXT", "sm_gl_FullyCoveredEXT");
+    body = replace_ident(body, "gl_FragFullyCoveredNV", "sm_gl_FullyCoveredEXT");
+    body = replace_ident(body, "gl_ShadingRateEXT", "sm_gl_ShadingRateEXT");
+    body = std::regex_replace(body, std::regex(R"(\b(?:SPIRV_Cross_)?beginInvocationInterlock(?:ARB|NV)?\s*\(\s*\)\s*;)"),
+                              "{ memoryBarrierBuffer(); memoryBarrierImage(); }");
+    body = std::regex_replace(body, std::regex(R"(\b(?:SPIRV_Cross_)?endInvocationInterlock(?:ARB|NV)?\s*\(\s*\)\s*;)"),
+                              "{ memoryBarrierBuffer(); memoryBarrierImage(); }");
+    body = std::regex_replace(body, std::regex(R"(\bbeginFragmentShaderOrderingINTEL\s*\(\s*\)\s*;)"),
+                              "{ memoryBarrierBuffer(); memoryBarrierImage(); }");
     body = replace_ident(body, "dFdx", "sm_dFdx");
     body = replace_ident(body, "dFdy", "sm_dFdy");
     body = replace_ident(body, "dFdxFine", "sm_dFdxFine");
@@ -4822,7 +5902,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     body = rewrite_texture_calls(body);
     body = std::regex_replace(body, std::regex(R"(\bdemote\s*;)"), "{ sm_discarded = true; sm_gl_HelperInvocation = true; }");
     body = std::regex_replace(body, std::regex(R"(\bdiscard\s*;)"), "{ sm_discarded = true; sm_gl_HelperInvocation = true; }");
-    bool has_discard = (body.find("sm_discarded = true;") != std::string::npos) || hints.line_stipple;
+    bool has_discard = (body.find("sm_discarded = true;") != std::string::npos) || hints.line_stipple || hints.has_discard_rects;
     if (out_fs_has_discard)  *out_fs_has_discard  = has_discard;
     if (out_fs_writes_depth) *out_fs_writes_depth = uses_frag_depth;
     body = std::regex_replace(body, std::regex(R"(\bvoid\s+main\s*\(\s*\))"), "void sm_user_fs_main()");
@@ -5037,7 +6117,9 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                                         !bacc_rts.empty() && !uses_frag_depth && !fs_has_side_effects && !hints.logic_op_en);
     const bool enable_fused_depth_m4 = (!is_fused_vsfs && hints.enable_fused_blend && m4_shader_safe && uses_frag_depth &&
                                         !fs_has_side_effects && !hints.logic_op_en);
-    const bool enable_m4 = enable_fused_blend_m4 || enable_fused_depth_m4;
+    const bool enable_wave_a2_m4 = (!is_fused_vsfs && (hints.has_wave_a2_m4 || hints.has_adv_blend || hints.has_vrs ||
+                                    fs_sem.has_fragment_interlock || fs_sem.has_post_depth_coverage));
+    const bool enable_m4 = enable_fused_blend_m4 || enable_fused_depth_m4 || enable_wave_a2_m4;
     if (out_bindless) {
         out_bindless->fused_blend_ok = enable_fused_blend_m4;
         out_bindless->fused_depth_ok = enable_fused_depth_m4;
@@ -5054,7 +6136,9 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     if (uses_subpass_input) ss << "#extension GL_EXT_samplerless_texture_functions : require\n";
     if (use_bindless_set) ss << "#extension GL_EXT_nonuniform_qualifier : require\n";
     const bool need_qvb_bda = is_fused_vsfs && (fmeta.vb_count > 0u);
-    if (use_bindless_bda || need_qvb_bda || enable_m4) ss << "#extension GL_EXT_buffer_reference : require\n";
+    const bool enable_pstats_bda = (!is_fused_vsfs && hints.enable_pstats_bda);
+    if (use_bindless_bda || need_qvb_bda || enable_m4 || enable_pstats_bda) ss << "#extension GL_EXT_buffer_reference : require\n";
+    if (enable_pstats_bda) ss << "#extension GL_EXT_shader_atomic_int64 : require\n";
     std::string combined_exts = user_exts;
     if (is_fused_vsfs && !vs_user_exts.empty()) {
         std::istringstream iss_e(vs_user_exts);
@@ -5083,6 +6167,9 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     if (enable_m4) {
         ss << "layout(buffer_reference, std430, buffer_reference_align = 4) buffer SmFbU32RW { uint w[]; };\n";
         ss << "layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SmFbU32RO { uint w[]; };\n";
+    }
+    if (enable_pstats_bda) {
+        ss << "layout(buffer_reference, std430, buffer_reference_align = 8) buffer SmQ64Buf { uint64_t v[]; };\n";
     }
     if (use_bindless_set) {
         uint32_t bl_set = sm_set_idx + 1u;
@@ -5164,6 +6251,22 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
        << "    uint  qv_fvert;\n"
        << "    uint  qv_finst;\n"
        << "    uint  qv_draw_id;\n"
+       << "    uint  extra_cfg2;\n"
+       << "    uint  pstats_query_slot;\n"
+       << "    uint  pstats_bda_lo;\n"
+       << "    uint  pstats_bda_hi;\n"
+       << "    ivec4 discard_rects[8];\n"
+       << "    vec2  sample_locs[4];\n"
+       << "    float cons_over_extra;\n"
+       << "    uint  vrs_comb_ops;\n"
+       << "    uint  vrs_img_bda_lo;\n"
+       << "    uint  vrs_img_bda_hi;\n"
+       << "    uint  vrs_texel_w;\n"
+       << "    uint  vrs_texel_h;\n"
+       << "    uint  vrs_stride;\n"
+       << "    uint  adv_blend_cfg;\n"
+       << "    uvec4 dyn_rt_loc_map[2];\n"
+       << "    uvec4 fs_ext_pad;\n"
        << "} sm_fs;\n";
     if (!is_fused_vsfs) ss << "shared uint sm_ws_idx;\n";
     ss << "shared SmTriSetup sm_qt[2];\n";
@@ -5183,6 +6286,16 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "shared vec4 sm_fb_zinv[64];\n";
         ss << "shared vec4 sm_fb_bb[64];\n";
         ss << "shared uint sm_fb_tl[64];\n";
+        if (hints.has_vrs) {
+            ss << "shared uint sm_vrs_any;\n";
+            ss << "shared uint sm_vrs_ldr[256];\n";
+            if (uses_frag_depth) ss << "shared float sm_vrs_dep[256];\n";
+            for (const auto& io : outputs) {
+                if (io.array_size == 0 && io.index == 0 && io.location < SM_MAX_MRT) {
+                    ss << "shared vec4 sm_vrs_out_" << io.location << "[256];\n";
+                }
+            }
+        }
     }
     if (is_fused_vsfs) {
         ss << "shared vec4 sm_qv_smem[" << (6u * fused_stride) << "u];\n";
@@ -5216,6 +6329,10 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     ss << "int sm_gl_Layer = 0;\n";
     ss << "int sm_gl_ViewportIndex = 0;\n";
     ss << "int sm_gl_PrimitiveID = 0;\n";
+    ss << "vec3 sm_gl_BaryCoord = vec3(1.0, 0.0, 0.0);\n";
+    ss << "vec3 sm_gl_BaryCoordNoPersp = vec3(1.0, 0.0, 0.0);\n";
+    ss << "bool sm_gl_FullyCoveredEXT = false;\n";
+    ss << "int sm_gl_ShadingRateEXT = 0;\n";
     if (reads_clip_dist || reads_cull_dist) {
         ss << "float sm_gl_ClipDistance[8];\n";
         ss << "float sm_gl_CullDistance[8];\n";
@@ -5444,6 +6561,108 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
            << "    return rs * sf + rd * df;\n"
            << "}\n\n";
     }
+    if (hints.has_adv_blend) {
+        // Khronos Vulkan Spec §29.1.2 VK_EXT_blend_operation_advanced (all 46 ops, exact HSL & overlap modes)
+        ss << "float sm_hsl_lum(vec3 c) { return dot(c, vec3(0.3, 0.59, 0.11)); }\n"
+           << "float sm_hsl_sat(vec3 c) { return max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b)); }\n"
+           << "vec3 sm_hsl_clip(vec3 c) {\n"
+           << "    float l = sm_hsl_lum(c), n = min(c.r, min(c.g, c.b)), x = max(c.r, max(c.g, c.b));\n"
+           << "    if (n < 0.0 && l != n) c = vec3(l) + ((c - vec3(l)) * l) / (l - n);\n"
+           << "    if (x > 1.0 && x != l) c = vec3(l) + ((c - vec3(l)) * (1.0 - l)) / (x - l);\n"
+           << "    return c;\n"
+           << "}\n"
+           << "vec3 sm_hsl_setlum(vec3 c, float l) { return sm_hsl_clip(c + vec3(l - sm_hsl_lum(c))); }\n"
+           << "vec3 sm_hsl_setsat(vec3 c, float s) {\n"
+           << "    float mn = min(c.r, min(c.g, c.b)), mx = max(c.r, max(c.g, c.b));\n"
+           << "    if (mx <= mn) return vec3(0.0);\n"
+           << "    return (c - vec3(mn)) * (s / (mx - mn));\n"
+           << "}\n"
+           << "float sm_adv_chan(uint op, float cs, float cd) {\n"
+           << "    if (op == 12u) return cs * cd;\n"
+           << "    if (op == 13u) return cs + cd - cs * cd;\n"
+           << "    if (op == 14u) return (cd <= 0.5) ? (2.0 * cs * cd) : (1.0 - 2.0 * (1.0 - cs) * (1.0 - cd));\n"
+           << "    if (op == 15u) return min(cs, cd);\n"
+           << "    if (op == 16u) return max(cs, cd);\n"
+           << "    if (op == 17u) return (cd <= 0.0) ? 0.0 : ((cs >= 1.0) ? 1.0 : min(1.0, cd / (1.0 - cs)));\n"
+           << "    if (op == 18u) return (cd >= 1.0) ? 1.0 : ((cs <= 0.0) ? 0.0 : (1.0 - min(1.0, (1.0 - cd) / cs)));\n"
+           << "    if (op == 19u) return (cs <= 0.5) ? (2.0 * cs * cd) : (1.0 - 2.0 * (1.0 - cs) * (1.0 - cd));\n"
+           << "    if (op == 20u) {\n"
+           << "        if (cs <= 0.5) return cd - (1.0 - 2.0 * cs) * cd * (1.0 - cd);\n"
+           << "        if (cd <= 0.25) return cd + (2.0 * cs - 1.0) * cd * ((16.0 * cd - 12.0) * cd + 3.0);\n"
+           << "        return cd + (2.0 * cs - 1.0) * (sqrt(max(cd, 0.0)) - cd);\n"
+           << "    }\n"
+           << "    if (op == 21u) return abs(cd - cs);\n"
+           << "    if (op == 22u) return cs + cd - 2.0 * cs * cd;\n"
+           << "    if (op == 23u) return 1.0 - cd;\n"
+           << "    if (op == 24u) return cs * (1.0 - cd);\n"
+           << "    if (op == 25u) return min(1.0, cs + cd);\n"
+           << "    if (op == 26u) return max(0.0, cs + cd - 1.0);\n"
+           << "    if (op == 27u) return (cs <= 0.5) ? ((cs <= 0.0) ? 0.0 : (1.0 - min(1.0, (1.0 - cd) / (2.0 * cs))))\n"
+           << "                                      : ((cs >= 1.0) ? 1.0 : min(1.0, cd / (2.0 * (1.0 - cs))));\n"
+           << "    if (op == 28u) return clamp(2.0 * cs + cd - 1.0, 0.0, 1.0);\n"
+           << "    if (op == 29u) return (2.0 * cs - 1.0 > cd) ? (2.0 * cs - 1.0) : ((2.0 * cs < cd) ? (2.0 * cs) : cd);\n"
+           << "    if (op == 30u) return ((cs + cd) >= 1.0) ? 1.0 : 0.0;\n"
+           << "    if (op == 41u) return clamp(0.5 + 2.0 * (cd - 0.5) * (cs - 0.5), 0.0, 1.0);\n"
+           << "    if (op == 42u) return 1.0 - cd;\n"
+           << "    return cs;\n"
+           << "}\n"
+           << "vec4 sm_adv_blend(uint op, vec4 src, vec4 dst, uint cfg) {\n"
+           << "    bool src_pre = (cfg & 1u) != 0u;\n"
+           << "    bool dst_pre = (cfg & 2u) != 0u;\n"
+           << "    uint ov = (cfg >> 2u) & 3u;\n"
+           << "    float as_v = clamp(src.a, 0.0, 1.0), ad_v = clamp(dst.a, 0.0, 1.0);\n"
+           << "    vec3 sp = src_pre ? src.rgb : (src.rgb * as_v);\n"
+           << "    vec3 dp = dst_pre ? dst.rgb : (dst.rgb * ad_v);\n"
+           << "    vec3 cs = src_pre ? ((as_v > 0.0) ? clamp(src.rgb / as_v, 0.0, 1.0) : vec3(0.0)) : clamp(src.rgb, 0.0, 1.0);\n"
+           << "    vec3 cd = dst_pre ? ((ad_v > 0.0) ? clamp(dst.rgb / ad_v, 0.0, 1.0) : vec3(0.0)) : clamp(dst.rgb, 0.0, 1.0);\n"
+           << "    if (op == 35u) return vec4(sp + dp, as_v + ad_v);\n"
+           << "    if (op == 36u) return min(vec4(1.0), vec4(sp + dp, as_v + ad_v));\n"
+           << "    if (op == 37u) { float ra = min(1.0, as_v + ad_v); return vec4(min(vec3(ra), sp + dp), ra); }\n"
+           << "    if (op == 38u) { float ra = min(1.0, as_v + ad_v); return vec4(max(vec3(0.0), vec3(ra) - ((vec3(as_v) - sp) + (vec3(ad_v) - dp))), ra); }\n"
+           << "    if (op == 39u) return vec4(dp - sp, ad_v - as_v);\n"
+           << "    if (op == 40u) return max(vec4(0.0), vec4(dp - sp, ad_v - as_v));\n"
+           << "    if (op == 43u) return vec4(sp.r, dp.g, dp.b, ad_v);\n"
+           << "    if (op == 44u) return vec4(dp.r, sp.g, dp.b, ad_v);\n"
+           << "    if (op == 45u) return vec4(dp.r, dp.g, sp.b, ad_v);\n"
+           << "    float p0, p1, p2;\n"
+           << "    if (ov == 1u)      { p0 = max(as_v + ad_v - 1.0, 0.0); p1 = min(as_v, 1.0 - ad_v); p2 = min(ad_v, 1.0 - as_v); }\n"
+           << "    else if (ov == 2u) { p0 = min(as_v, ad_v); p1 = max(as_v - ad_v, 0.0); p2 = max(ad_v - as_v, 0.0); }\n"
+           << "    else               { p0 = as_v * ad_v; p1 = as_v * (1.0 - ad_v); p2 = ad_v * (1.0 - as_v); }\n"
+           << "    float X = 1.0, Y = 1.0, Z = 1.0;\n"
+           << "    vec3 f = vec3(0.0);\n"
+           << "    if (op == 0u)      { X = 0.0; Y = 0.0; Z = 0.0; }\n"
+           << "    else if (op == 1u) { Y = 1.0; Z = 0.0; f = cs; }\n"
+           << "    else if (op == 2u) { Y = 0.0; Z = 1.0; f = cd; }\n"
+           << "    else if (op == 3u) { f = cs; }\n"
+           << "    else if (op == 4u) { f = cd; }\n"
+           << "    else if (op == 5u) { Y = 0.0; Z = 0.0; f = cs; }\n"
+           << "    else if (op == 6u) { Y = 0.0; Z = 0.0; f = cd; }\n"
+           << "    else if (op == 7u) { X = 0.0; Y = 1.0; Z = 0.0; }\n"
+           << "    else if (op == 8u) { X = 0.0; Y = 0.0; Z = 1.0; }\n"
+           << "    else if (op == 9u) { Y = 0.0; Z = 1.0; f = cs; }\n"
+           << "    else if (op == 10u){ Y = 1.0; Z = 0.0; f = cd; }\n"
+           << "    else if (op == 11u){ X = 0.0; Y = 1.0; Z = 1.0; }\n"
+           << "    else if (op == 31u){ f = sm_hsl_setlum(sm_hsl_setsat(cs, sm_hsl_sat(cd)), sm_hsl_lum(cd)); }\n"
+           << "    else if (op == 32u){ f = sm_hsl_setlum(sm_hsl_setsat(cd, sm_hsl_sat(cs)), sm_hsl_lum(cd)); }\n"
+           << "    else if (op == 33u){ f = sm_hsl_setlum(cs, sm_hsl_lum(cd)); }\n"
+           << "    else if (op == 34u){ f = sm_hsl_setlum(cd, sm_hsl_lum(cs)); }\n"
+           << "    else {\n"
+           << "        if (op == 23u || op == 24u || op == 41u) Y = 0.0;\n"
+           << "        f = vec3(sm_adv_chan(op, cs.r, cd.r), sm_adv_chan(op, cs.g, cd.g), sm_adv_chan(op, cs.b, cd.b));\n"
+           << "    }\n"
+           << "    return vec4(f * p0 + Y * cs * p1 + Z * cd * p2, X * p0 + Y * p1 + Z * p2);\n"
+           << "}\n\n";
+    }
+    if (hints.has_vrs) {
+        ss << "uvec2 sm_vrs_comb(uint op, uvec2 a, uvec2 b) {\n"
+           << "    if (op == 1u) return b;\n"
+           << "    if (op == 2u) return min(a, b);\n"
+           << "    if (op == 3u) return max(a, b);\n"
+           << "    if (op == 4u) return min(a * b, uvec2(4u));\n"
+           << "    return a;\n"
+           << "}\n"
+           << "uint sm_vrs_log2(uint v) { return (v >= 4u) ? 2u : ((v >= 2u) ? 1u : 0u); }\n\n";
+    }
     if (hints.stencil_en) {
         ss << "bool sm_stencil_cmp(uint op, uint ref_m, uint val_m) {\n"
            << "    if (op == 0u) return false;\n"
@@ -5467,9 +6686,11 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
            << "}\n\n";
     }
 
-    bool uses_flat_or_primid = reads_clip_dist || reads_cull_dist || (body.find("sm_gl_PrimitiveID") != std::string::npos);
+    bool uses_flat_or_primid = reads_clip_dist || reads_cull_dist ||
+                               (body.find("sm_gl_PrimitiveID") != std::string::npos) ||
+                               (body.find("sm_gl_BaryCoord") != std::string::npos);
     for (const auto& io : inputs) {
-        if (io.is_flat || io.basetype == SPVC_BASETYPE_INT32 || io.basetype == SPVC_BASETYPE_UINT32 ||
+        if (io.is_flat || io.is_pervertex || io.basetype == SPVC_BASETYPE_INT32 || io.basetype == SPVC_BASETYPE_UINT32 ||
             io.basetype == SPVC_BASETYPE_INT16 || io.basetype == SPVC_BASETYPE_UINT16) {
             uses_flat_or_primid = true;
             break;
@@ -5781,6 +7002,9 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                << "                out_c.a *= _cov;\n"
                << "            }\n";
         }
+        if (hints.alpha_to_one) {
+            ss << "            if ((sm_fs.extra_cfg2 & 2u) != 0u) out_c.a = 1.0;\n";
+        }
         if (ben) {
             ss << "            vec4 src1_c = ";
             if (rt_i == 0 && dual_src1) {
@@ -5853,6 +7077,13 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                     } else if (kfc == 4 || kfc == 7 || kfc == 19) {
                         ss << "            { vec4 _s16 = sm_safe_f16(out_c); out_c = vec4(unpackHalf2x16(sm_pack_f16x2_rtz(_s16.rg)), unpackHalf2x16(sm_pack_f16x2_rtz(_s16.ba))); }\n";
                     }
+                    if (hints.has_adv_blend) {
+                        ss << "            uint _bop = " << u4("rt_blend_op") << ";\n"
+                           << "            if (_bop >= 16u) {\n";
+                        if (kfc <= 3) ss << "                out_c = roundEven(clamp(out_c, 0.0, 1.0) * 255.0) * (1.0 / 255.0);\n";
+                        ss << "                out_c = sm_adv_blend(_bop - 16u, out_c, dst_c, sm_fs.adv_blend_cfg);\n"
+                           << "            } else {\n";
+                    }
                     ss << "            vec3 sf_rgb = sm_blend_factor(" << u4("rt_src_blend") << ", out_c, dst_c, src1_c).rgb;\n";
                     ss << "            vec3 df_rgb = sm_blend_factor(" << u4("rt_dst_blend") << ", out_c, dst_c, src1_c).rgb;\n";
                     ss << "            float sf_a  = sm_blend_factor(" << u4("rt_src_alpha") << ", out_c, dst_c, src1_c).a;\n";
@@ -5864,6 +7095,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                     }
                     ss << "            out_c = vec4(sm_blend_combine3(" << u4("rt_blend_op") << ", out_c.rgb, dst_c.rgb, sf_rgb, df_rgb), "
                        << "sm_blend_combine1(" << u4("rt_alpha_op") << ", out_c.a, dst_c.a, sf_a, df_a));\n";
+                    if (hints.has_adv_blend) ss << "            }\n";
                 }
                 if (need_wm && !hints.logic_op_en) {
                     ss << "            out_c = mix(dst_c, out_c, bvec4("
@@ -5925,6 +7157,13 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                 if (rt_i == 0 && dual_src1) ss << " src1_c = clamp(src1_c, -1.0, 1.0);";
                 ss << " }\n";
                 ss << "                        else if (fc == 4u || fc == 7u || fc == 19u) { vec4 _s16 = sm_safe_f16(out_c); out_c = vec4(unpackHalf2x16(sm_pack_f16x2_rtz(_s16.rg)), unpackHalf2x16(sm_pack_f16x2_rtz(_s16.ba))); }\n";
+                if (hints.has_adv_blend) {
+                    ss << "                        uint _bop = " << u4("rt_blend_op") << ";\n"
+                       << "                        if (_bop >= 16u) {\n"
+                       << "                            if (fc <= 3u) out_c = roundEven(clamp(out_c, 0.0, 1.0) * 255.0) * (1.0 / 255.0);\n"
+                       << "                            out_c = sm_adv_blend(_bop - 16u, out_c, dst_c, sm_fs.adv_blend_cfg);\n"
+                       << "                        } else {\n";
+                }
                 ss << "                        vec3 sf_rgb = sm_blend_factor(" << u4("rt_src_blend") << ", out_c, dst_c, src1_c).rgb;\n";
                 ss << "                        vec3 df_rgb = sm_blend_factor(" << u4("rt_dst_blend") << ", out_c, dst_c, src1_c).rgb;\n";
                 ss << "                        float sf_a  = sm_blend_factor(" << u4("rt_src_alpha") << ", out_c, dst_c, src1_c).a;\n";
@@ -5933,6 +7172,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                 ss << "                        else if (_bl_snorm) { sf_rgb = clamp(sf_rgb, -1.0, 1.0); df_rgb = clamp(df_rgb, -1.0, 1.0); sf_a = clamp(sf_a, -1.0, 1.0); df_a = clamp(df_a, -1.0, 1.0); }\n";
                 ss << "                        out_c = vec4(sm_blend_combine3(" << u4("rt_blend_op") << ", out_c.rgb, dst_c.rgb, sf_rgb, df_rgb), "
                    << "sm_blend_combine1(" << u4("rt_alpha_op") << ", out_c.a, dst_c.a, sf_a, df_a));\n";
+                if (hints.has_adv_blend) ss << "                        }\n";
                 ss << "                    }\n";
             }
             if (!hints.logic_op_en)
@@ -6006,7 +7246,17 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "        sm_gl_Layer = int(sm_fs.view_index);\n";
         ss << "        sm_gl_FrontFacing = (ts.idx.w & 0x80000000u) != 0u;\n";
         ss << "        float fx = float(p.x) + 0.5, fy = float(p.y) + 0.5;\n";
-        ss << "        if ((sm_fs.extra_cfg & 0x01000000u) != 0u) {\n";
+        ss << "        if ((sm_fs.extra_cfg2 & 2048u) != 0u) {\n";
+        ss << "            if ((sm_fs.extra_cfg & 0x01000000u) != 0u) {\n";
+        ss << "                uint _sl_id = ((p.y & 1u) << 1u) | (p.x & 1u);\n";
+        ss << "                vec2 _sl = sm_fs.sample_locs[_sl_id];\n";
+        ss << "                fx = float(p.x & ~1u) + _sl.x * 2.0;\n";
+        ss << "                fy = float(p.y & ~1u) + _sl.y * 2.0;\n";
+        ss << "            } else {\n";
+        ss << "                fx = float(p.x) + sm_fs.sample_locs[0].x;\n";
+        ss << "                fy = float(p.y) + sm_fs.sample_locs[0].y;\n";
+        ss << "            }\n";
+        ss << "        } else if ((sm_fs.extra_cfg & 0x01000000u) != 0u) {\n";
         ss << "            if ((sm_fs.extra_cfg & 0x04000000u) != 0u) {\n";
         ss << "                fx += ((p.x & 1u) == 0u) ? 1.0 : -1.0;\n";
         ss << "                fy += ((p.x & 1u) == 0u) ? (((p.y & 1u) == 0u) ? 1.0 : -1.0) : 0.0;\n";
@@ -6015,6 +7265,10 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "                fy += ((p.x & 1u) == 0u) ? -0.25 : 0.25;\n";
         ss << "            }\n";
         ss << "        }\n";
+        if (in_m4 && hints.has_vrs) {
+            ss << "        float _sm_vrs_fx = fx, _sm_vrs_fy = fy;\n"
+               << "        if (sm_vrs_coarse && (sm_vrs_rw > 1u || sm_vrs_rh > 1u)) { fx = sm_vrs_cxy.x; fy = sm_vrs_cxy.y; }\n";
+        }
         ss << "        bool sm_m2_ctr = ((sm_fs.extra_cfg & 0x07000000u) == 0x05000000u);\n";
         ss << "        float vfx = fx, vfy = fy;\n";
         ss << "        if (sm_m2_ctr) {\n";
@@ -6092,6 +7346,21 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                 ss << "        l2 = (1.0 - l0) - l1;\n";
                 ss << "        precise float _dz1 = ts.v1.z - ts.v0.z, _dz2 = ts.v2.z - ts.v0.z;\n";
                 ss << "        pz = clamp(fma(l2, _dz2, fma(l1, _dz1, ts.v0.z)), 0.0, 1.0);\n";
+                if (in_m4) {
+                    ss << "        if (((sm_fs.extra_cfg2 >> 12u) & 3u) == 1u) {\n"
+                       << "            float _czmn = clamp(min(ts.v0.z, min(ts.v1.z, ts.v2.z)), 0.0, 1.0);\n"
+                       << "            float _czmx = clamp(max(ts.v0.z, max(ts.v1.z, ts.v2.z)), 0.0, 1.0);\n"
+                       << "            pz = clamp(pz, _czmn, _czmx);\n"
+                       << "        }\n";
+                }
+                if (in_m4 && hints.has_vrs) {
+                    ss << "        if (sm_vrs_coarse) {\n"
+                       << "            precise float _fl0 = sm_edge_eval(s1, s2, _sm_vrs_fx, _sm_vrs_fy) * ts.area.x;\n"
+                       << "            precise float _fl1 = sm_edge_eval(s2, s0, _sm_vrs_fx, _sm_vrs_fy) * ts.area.x;\n"
+                       << "            precise float _fl2 = (1.0 - _fl0) - _fl1;\n"
+                       << "            pz = clamp(fma(_fl2, _dz2, fma(_fl1, _dz1, ts.v0.z)), 0.0, 1.0);\n"
+                       << "        }\n";
+                }
                 ss << "        if (sm_m2_ctr) {\n";
                 ss << "            vl0 = sm_kahan_edge(pe_b.v0, vfx, vfy) * ts.area.x;\n";
                 ss << "            vl1 = sm_kahan_edge(pe_b.v1, vfx, vfy) * ts.area.x;\n";
@@ -6105,6 +7374,21 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                 ss << "        l2 = (1.0 - l0) - l1;\n";
                 ss << "        precise float _dz1 = ts.v1.z - ts.v0.z, _dz2 = ts.v2.z - ts.v0.z;\n";
                 ss << "        pz = clamp(fma(l2, _dz2, fma(l1, _dz1, ts.v0.z)), 0.0, 1.0);\n";
+                if (in_m4) {
+                    ss << "        if (((sm_fs.extra_cfg2 >> 12u) & 3u) == 1u) {\n"
+                       << "            float _czmn = clamp(min(ts.v0.z, min(ts.v1.z, ts.v2.z)), 0.0, 1.0);\n"
+                       << "            float _czmx = clamp(max(ts.v0.z, max(ts.v1.z, ts.v2.z)), 0.0, 1.0);\n"
+                       << "            pz = clamp(pz, _czmn, _czmx);\n"
+                       << "        }\n";
+                }
+                if (in_m4 && hints.has_vrs) {
+                    ss << "        if (sm_vrs_coarse) {\n"
+                       << "            precise float _fl0 = sm_edge_eval(s1, s2, _sm_vrs_fx, _sm_vrs_fy) * ts.area.x;\n"
+                       << "            precise float _fl1 = sm_edge_eval(s2, s0, _sm_vrs_fx, _sm_vrs_fy) * ts.area.x;\n"
+                       << "            precise float _fl2 = (1.0 - _fl0) - _fl1;\n"
+                       << "            pz = clamp(fma(_fl2, _dz2, fma(_fl1, _dz1, ts.v0.z)), 0.0, 1.0);\n"
+                       << "        }\n";
+                }
                 ss << "        if (sm_m2_ctr) {\n";
                 ss << "            vl0 = sm_edge_eval(s1, s2, vfx, vfy) * ts.area.x;\n";
                 ss << "            vl1 = sm_edge_eval(s2, s0, vfx, vfy) * ts.area.x;\n";
@@ -6124,9 +7408,10 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "        if ((sm_fs.extra_cfg & 0x01000000u) != 0u) {\n";
         ss << "            uint _sid = ((p.y & 1u) << 1u) | (p.x & 1u);\n";
         ss << "            sm_gl_SampleID = int(_sid);\n";
-        ss << "            sm_gl_SamplePosition = vec2(fx * 0.5 - float(p.x >> 1u), fy * 0.5 - float(p.y >> 1u));\n";
+        ss << "            sm_gl_SamplePosition = ((sm_fs.extra_cfg2 & 2048u) != 0u) ? sm_fs.sample_locs[_sid] : vec2(fx * 0.5 - float(p.x >> 1u), fy * 0.5 - float(p.y >> 1u));\n";
         ss << "            sm_gl_FragCoord = sm_m2_ctr ? vec4(vfx * 0.5, vfy * 0.5, vpz, wsum) : (((sm_fs.extra_cfg & 0x02000000u) != 0u) ? vec4(fx * 0.5, fy * 0.5, pz, wsum) : vec4(float(p.x >> 1u) + 0.5, float(p.y >> 1u) + 0.5, pz, wsum));\n";
         ss << "        } else {\n";
+        ss << "            sm_gl_SamplePosition = ((sm_fs.extra_cfg2 & 2048u) != 0u) ? sm_fs.sample_locs[0] : vec2(0.5);\n";
         ss << "            sm_gl_FragCoord = vec4(fx, fy, pz, wsum);\n";
         ss << "        }\n";
         ss << "        sm_gl_FragDepth = pz;\n";
@@ -6135,6 +7420,12 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "        uint vi0 = (ts.idx.x & 0x7FFFFFu) * " << vstr_expr << ";\n";
         ss << "        uint vi1 = (ts.idx.y & 0x7FFFFFu) * " << vstr_expr << ";\n";
         ss << "        uint vi2 = (ts.idx.z & 0x7FFFFFu) * " << vstr_expr << ";\n";
+        ss << "        bool _sm_bary_sw = (sm_gl_FrontFacing != ((sm_fs.extra_cfg2 & 1u) != 0u));\n";
+        ss << "        bool _sm_bary_ur = ((sm_fs.extra_cfg2 & 32768u) != 0u);\n";
+        ss << "        vec3 _sm_bp = _sm_bary_sw ? vec3(b0, b2, b1)   : vec3(b0, b1, b2);\n";
+        ss << "        vec3 _sm_bn = _sm_bary_sw ? vec3(vl0, vl2, vl1) : vec3(vl0, vl1, vl2);\n";
+        ss << "        sm_gl_BaryCoord        = _sm_bary_ur ? _sm_bp.yzx : _sm_bp;\n";
+        ss << "        sm_gl_BaryCoordNoPersp = _sm_bary_ur ? _sm_bn.yzx : _sm_bn;\n";
 
         if (reads_clip_dist || reads_cull_dist) {
             ss << "        if (sm_fs.vert_stride_vec4 >= 15u) {\n";
@@ -6147,6 +7438,49 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         }
 
         for (const auto& io : inputs) {
+            if (io.is_pervertex) {
+                uint32_t pv_inner = (io.num_array_dims >= 2 && io.array_size > 0) ? io.array_size : 1u;
+                bool pv_is_2d = (io.num_array_dims >= 2);
+                uint32_t pv_vcount = (io.num_array_dims >= 2 && io.array_size2 > 0) ? io.array_size2 : ((io.array_size > 0) ? io.array_size : 3u);
+                if (pv_vcount > 3u) pv_vcount = 3u;
+                std::string s;
+                if (io.component == 0) {
+                    s = swiz(io.vecsize);
+                } else {
+                    s = ".";
+                    for (uint32_t c = 0; c < io.vecsize && (io.component + c) < 4; ++c) s += comps[io.component + c];
+                }
+                ss << "        {\n"
+                   << "            uint _pva = vi0, _pvb = _sm_bary_sw ? vi2 : vi1, _pvc = _sm_bary_sw ? vi1 : vi2;\n"
+                   << "            uint _pvi[3] = _sm_bary_ur ? uint[3](_pvb, _pvc, _pva) : uint[3](_pva, _pvb, _pvc);\n";
+                for (uint32_t v = 0; v < pv_vcount; ++v) {
+                    for (uint32_t a = 0; a < pv_inner; ++a) {
+                        uint32_t loc = io.location + a;
+                        if (loc >= SM_MAX_VARYINGS) continue;
+                        uint32_t off = 1u + loc;
+                        std::string dst_var = pv_is_2d
+                            ? (io.name + "[" + std::to_string(v) + "][" + std::to_string(a) + "]")
+                            : (io.name + "[" + std::to_string(v) + "]");
+                        std::string src_e = vbuf_name + "[_pvi[" + std::to_string(v) + "u] + " + std::to_string(off) + "u]" + s;
+                        if (io.basetype == SPVC_BASETYPE_INT32)
+                            ss << "            " << dst_var << " = floatBitsToInt(" << src_e << ");\n";
+                        else if (io.basetype == SPVC_BASETYPE_UINT32)
+                            ss << "            " << dst_var << " = floatBitsToUint(" << src_e << ");\n";
+                        else if (io.basetype == SPVC_BASETYPE_INT16)
+                            ss << "            " << dst_var << " = " << glsl_type_str(io.basetype, io.vecsize) << "(floatBitsToInt(" << src_e << "));\n";
+                        else if (io.basetype == SPVC_BASETYPE_UINT16)
+                            ss << "            " << dst_var << " = " << glsl_type_str(io.basetype, io.vecsize) << "(floatBitsToUint(" << src_e << "));\n";
+                        else {
+                            std::string cp = (io.basetype == SPVC_BASETYPE_FP16 || io.basetype == SPVC_BASETYPE_FP64)
+                                ? (glsl_type_str(io.basetype, io.vecsize) + "(") : "";
+                            std::string cs = cp.empty() ? "" : ")";
+                            ss << "            " << dst_var << " = " << cp << src_e << cs << ";\n";
+                        }
+                    }
+                }
+                ss << "        }\n";
+                continue;
+            }
             uint32_t elems = (io.array_size > 0) ? io.array_size : std::max(1u, io.columns);
             for (uint32_t a = 0; a < elems; ++a) {
                 uint32_t loc = io.location + a;
@@ -6191,6 +7525,21 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             }
         }
 
+        if (hints.has_discard_rects) {
+            ss << "        if (lane_active && (sm_fs.extra_cfg2 & 4u) != 0u) {\n"
+               << "            ivec2 _drp = ((sm_fs.extra_cfg & 0x01000000u) != 0u) ? ivec2(p >> 1u) : ivec2(p);\n"
+               << "            uint _drn = min((sm_fs.extra_cfg2 >> 4u) & 15u, 8u);\n"
+               << "            bool _dr_excl = (sm_fs.extra_cfg2 & 8u) != 0u;\n"
+               << "            bool _dr_hit = false;\n"
+               << "            for (uint _di = 0u; _di < _drn; ++_di) {\n"
+               << "                ivec4 _dr = sm_fs.discard_rects[_di];\n"
+               << "                if (_drp.x >= _dr.x && _drp.x < _dr.z && _drp.y >= _dr.y && _drp.y < _dr.w) { _dr_hit = true; break; }\n"
+               << "            }\n"
+               << "            bool _dr_pass = _dr_excl ? !_dr_hit : _dr_hit;\n"
+               << "            if (!_dr_pass) { lane_active = false; sm_gl_HelperInvocation = true; }\n"
+               << "        }\n";
+        }
+
         if (early_stencil) {
             ss << "        if (lane_active && (sm_fs.extra_cfg & 512u) != 0u) {\n";
             ss << "            float db_z = uintBitsToFloat(sm_depth_px[pidx]);\n";
@@ -6213,6 +7562,13 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             ss << "            if (wmask != 0u) sm_stencil_px[pidx] = (old_s & (~wmask & 0xFFu)) | (new_s & wmask);\n";
             ss << "            if (!spass || !dpass) { lane_active = false; sm_gl_HelperInvocation = true; }\n";
             ss << "        }\n";
+            if (in_m4) {
+                ss << "        if ((sm_fs.extra_cfg2 & 1024u) != 0u && (sm_fs.extra_cfg & 0x01000000u) != 0u) {\n"
+                   << "            uint _sb2 = lane_active ? (1u << sm_quad_lane) : 0u;\n"
+                   << "            uint _sm2 = _sb2 | subgroupQuadSwapHorizontal(_sb2); _sm2 |= subgroupQuadSwapVertical(_sm2);\n"
+                   << "            sm_gl_SampleMaskIn[0] = int(_sm2);\n"
+                   << "        }\n";
+            }
         }
         // v1.5 Inline Read-Only Early-Z for Fused Quad FS (skybox, deferred lighting, fog, SSAO, SSR quads!)
         if (is_quad_mode && !uses_frag_depth && hints.depth_test_en) {
@@ -6229,7 +7585,52 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         }
         ss << "        sm_gl_FragDepth = pz;\n";
         ss << "        sm_discarded = false;\n";
-        if (!fs_needs_quad_helpers) {
+        if (enable_pstats_bda) {
+            ss << "        if ((sm_fs.extra_cfg2 & 256u) != 0u) {\n"
+               << "            uint _pfs_c = subgroupBallotBitCount(subgroupBallot(lane_active));\n"
+               << "            if (subgroupElect() && _pfs_c > 0u) {\n"
+               << "                SmQ64Buf _pq = SmQ64Buf(packUint2x32(uvec2(sm_fs.pstats_bda_lo, sm_fs.pstats_bda_hi)));\n"
+               << "                atomicAdd(_pq.v[sm_fs.pstats_query_slot], uint64_t(_pfs_c));\n"
+               << "            }\n"
+               << "        }\n";
+        }
+        if (in_m4 && hints.has_vrs) {
+            ss << "        if (sm_vrs_coarse) {\n"
+               << "            if (sm_vrs_is_ldr) {\n"
+               << "                sm_user_fs_main();\n"
+               << "                sm_vrs_ldr[sm_vrs_bid] = sm_discarded ? 0u : 1u;\n";
+            if (uses_frag_depth) ss << "                sm_vrs_dep[sm_vrs_bid] = sm_gl_FragDepth;\n";
+            for (const auto& io : outputs) {
+                if (io.array_size == 0 && io.index == 0 && io.location < SM_MAX_MRT) {
+                    ss << "                sm_vrs_out_" << io.location << "[sm_vrs_bid] = "
+                       << pack_varying_to_vec4(io.name, io.basetype, io.vecsize) << ";\n";
+                }
+            }
+            ss << "            }\n"
+               << "            barrier();\n"
+               << "            if (lane_active) {\n"
+               << "                sm_discarded = (sm_vrs_ldr[sm_vrs_bid] == 0u);\n";
+            if (uses_frag_depth) ss << "                sm_gl_FragDepth = sm_vrs_dep[sm_vrs_bid];\n";
+            for (const auto& io : outputs) {
+                if (io.array_size == 0 && io.index == 0 && io.location < SM_MAX_MRT) {
+                    std::string sv = "sm_vrs_out_" + std::to_string(io.location) + "[sm_vrs_bid]" + swiz(io.vecsize);
+                    if (io.basetype == SPVC_BASETYPE_INT32)
+                        ss << "                " << io.name << " = floatBitsToInt(" << sv << ");\n";
+                    else if (io.basetype == SPVC_BASETYPE_UINT32)
+                        ss << "                " << io.name << " = floatBitsToUint(" << sv << ");\n";
+                    else if (io.basetype == SPVC_BASETYPE_FP16)
+                        ss << "                " << io.name << " = " << glsl_type_str(io.basetype, io.vecsize) << "(" << sv << ");\n";
+                    else
+                        ss << "                " << io.name << " = " << sv << ";\n";
+                }
+            }
+            ss << "            }\n"
+               << "            barrier();\n"
+               << "        } else {\n";
+            if (!fs_needs_quad_helpers) ss << "            if (lane_active) { sm_user_fs_main(); }\n";
+            else                        ss << "            if (subgroupAny(lane_active)) { sm_user_fs_main(); }\n";
+            ss << "        }\n";
+        } else if (!fs_needs_quad_helpers) {
             ss << "        if (lane_active) { sm_user_fs_main(); }\n";
         } else {
             ss << "        if (subgroupAny(lane_active)) { sm_user_fs_main(); }\n";
@@ -6722,7 +8123,17 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "        bool in_bounds = (p.x < sm_fs.width && p.y < sm_fs.height);\n";
         ss << "        uint pidx = in_bounds ? (p.y * sm_fs.width + p.x) : 0u;\n";
         ss << "        float qfx = float(p.x) + 0.5, qfy = float(p.y) + 0.5;\n";
-        ss << "        if ((sm_fs.extra_cfg & 0x01000000u) != 0u) {\n";
+        ss << "        if ((sm_fs.extra_cfg2 & 2048u) != 0u) {\n";
+        ss << "            if ((sm_fs.extra_cfg & 0x01000000u) != 0u) {\n";
+        ss << "                uint _sl_id = ((p.y & 1u) << 1u) | (p.x & 1u);\n";
+        ss << "                vec2 _sl = sm_fs.sample_locs[_sl_id];\n";
+        ss << "                qfx = float(p.x & ~1u) + _sl.x * 2.0;\n";
+        ss << "                qfy = float(p.y & ~1u) + _sl.y * 2.0;\n";
+        ss << "            } else {\n";
+        ss << "                qfx = float(p.x) + sm_fs.sample_locs[0].x;\n";
+        ss << "                qfy = float(p.y) + sm_fs.sample_locs[0].y;\n";
+        ss << "            }\n";
+        ss << "        } else if ((sm_fs.extra_cfg & 0x01000000u) != 0u) {\n";
         ss << "            if ((sm_fs.extra_cfg & 0x04000000u) != 0u) {\n";
         ss << "                qfx += ((p.x & 1u) == 0u) ? 1.0 : -1.0;\n";
         ss << "                qfy += ((p.x & 1u) == 0u) ? (((p.y & 1u) == 0u) ? 1.0 : -1.0) : 0.0;\n";
@@ -6811,32 +8222,108 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "            barrier();\n";
         ss << "            for (uint bk = 0u; bk < fb_cnt; ++bk) {\n";
         ss << "                vec4 bb = sm_fb_bb[bk];\n";
-        ss << "                if (fb_wmax.x < bb.x || fb_wmin.x > bb.z || fb_wmax.y < bb.y || fb_wmin.y > bb.w) continue;\n";
+        if (!hints.has_vrs) {
+            ss << "                if (fb_wmax.x < bb.x || fb_wmin.x > bb.z || fb_wmax.y < bb.y || fb_wmin.y > bb.w) continue;\n";
+        }
+        ss << "                bool cov_ok = false;\n";
         ss << "                bool lane_active = false;\n";
+        ss << "                sm_gl_FullyCoveredEXT = false;\n";
+        ss << "                uint fb_cons = (sm_fs.extra_cfg2 >> 12u) & 3u;\n";
         ss << "                if (fb_px_en) {\n";
         ss << "                    if (qfx >= bb.x && qfx <= bb.z && qfy >= bb.y && qfy <= bb.w) {\n";
         ss << "                        uint tlm = sm_fb_tl[bk];\n";
-        ss << "                        precise float e0 = sm_kahan_edge(sm_fb_e0[bk], qfx, qfy);\n";
-        ss << "                        if (((tlm & 1u) != 0u) ? (e0 >= 0.0) : (e0 > 0.0)) {\n";
-        ss << "                            precise float e1 = sm_kahan_edge(sm_fb_e1[bk], qfx, qfy);\n";
-        ss << "                            if (((tlm & 2u) != 0u) ? (e1 >= 0.0) : (e1 > 0.0)) {\n";
-        ss << "                                precise float e2 = sm_kahan_edge(sm_fb_e2[bk], qfx, qfy);\n";
-        ss << "                                if (((tlm & 4u) != 0u) ? (e2 >= 0.0) : (e2 > 0.0)) {\n";
-        ss << "                                    if (fb_dtest) {\n";
-        ss << "                                        vec4 zi = sm_fb_zinv[bk];\n";
-        ss << "                                        precise float l0 = e0 * zi.w, l1 = e1 * zi.w, l2 = (1.0 - l0) - l1;\n";
-        ss << "                                        precise float fd = clamp(fma(l2, zi.z, fma(l1, zi.y, zi.x)), 0.0, 1.0);\n";
-        ss << "                                        lane_active = sm_depth_cmp(fd, fb_ref_d, fb_dop);\n";
-        ss << "                                    } else {\n";
-        ss << "                                        lane_active = true;\n";
-        ss << "                                    }\n";
+        ss << "                        vec4 se0 = sm_fb_e0[bk], se1 = sm_fb_e1[bk], se2 = sm_fb_e2[bk];\n";
+        ss << "                        precise float e0 = sm_kahan_edge(se0, qfx, qfy);\n";
+        ss << "                        precise float e1 = sm_kahan_edge(se1, qfx, qfy);\n";
+        ss << "                        precise float e2 = sm_kahan_edge(se2, qfx, qfy);\n";
+        ss << "                        if (fb_cons == 0u) {\n";
+        ss << "                            cov_ok = ((((tlm & 1u) != 0u) ? (e0 >= 0.0) : (e0 > 0.0)) &&\n";
+        ss << "                                      (((tlm & 2u) != 0u) ? (e1 >= 0.0) : (e1 > 0.0)) &&\n";
+        ss << "                                      (((tlm & 4u) != 0u) ? (e2 >= 0.0) : (e2 > 0.0)));\n";
+        ss << "                        } else {\n";
+        ss << "                            bool _cms = (sm_fs.extra_cfg & 0x01000000u) != 0u;\n";
+        ss << "                            float _pcx = _cms ? (float(p.x & ~1u) + 1.0) : (float(p.x) + 0.5);\n";
+        ss << "                            float _pcy = _cms ? (float(p.y & ~1u) + 1.0) : (float(p.y) + 0.5);\n";
+        ss << "                            float _ph  = _cms ? 1.0 : 0.5;\n";
+        ss << "                            precise float ce0 = sm_kahan_edge(se0, _pcx, _pcy);\n";
+        ss << "                            precise float ce1 = sm_kahan_edge(se1, _pcx, _pcy);\n";
+        ss << "                            precise float ce2 = sm_kahan_edge(se2, _pcx, _pcy);\n";
+        ss << "                            float m0 = abs(se0.z) + abs(se0.w), m1 = abs(se1.z) + abs(se1.w), m2 = abs(se2.z) + abs(se2.w);\n";
+        ss << "                            bool _fc = (ce0 - _ph * m0 >= 0.0) && (ce1 - _ph * m1 >= 0.0) && (ce2 - _ph * m2 >= 0.0);\n";
+        ss << "                            sm_gl_FullyCoveredEXT = _fc;\n";
+        ss << "                            if (fb_cons == 1u) {\n";
+        ss << "                                float _ch = (_cms ? 2.0 : 1.0) * (0.5 + sm_fs.cons_over_extra);\n";
+        ss << "                                SmTriSetup _ct = sm_tris[sm_fb_chunk_tids[bk]];\n";
+        ss << "                                vec2 _tmn = min(_ct.v0.xy, min(_ct.v1.xy, _ct.v2.xy));\n";
+        ss << "                                vec2 _tmx = max(_ct.v0.xy, max(_ct.v1.xy, _ct.v2.xy));\n";
+        ss << "                                bool _aabb = (_pcx + _ch >= _tmn.x) && (_pcx - _ch <= _tmx.x) && (_pcy + _ch >= _tmn.y) && (_pcy - _ch <= _tmx.y);\n";
+        ss << "                                cov_ok = _aabb && (ce0 + _ch * m0 >= 0.0) && (ce1 + _ch * m1 >= 0.0) && (ce2 + _ch * m2 >= 0.0);\n";
+        ss << "                            } else {\n";
+        ss << "                                cov_ok = _fc;\n";
+        ss << "                            }\n";
+        ss << "                        }\n";
+        ss << "                        if (cov_ok) {\n";
+        ss << "                            if (fb_dtest) {\n";
+        ss << "                                vec4 zi = sm_fb_zinv[bk];\n";
+        ss << "                                precise float l0 = e0 * zi.w, l1 = e1 * zi.w, l2 = (1.0 - l0) - l1;\n";
+        ss << "                                precise float fd = clamp(fma(l2, zi.z, fma(l1, zi.y, zi.x)), 0.0, 1.0);\n";
+        ss << "                                if (fb_cons == 1u) {\n";
+        ss << "                                    float _z1 = zi.x + zi.y, _z2 = zi.x + zi.z;\n";
+        ss << "                                    fd = clamp(fd, clamp(min(zi.x, min(_z1, _z2)), 0.0, 1.0), clamp(max(zi.x, max(_z1, _z2)), 0.0, 1.0));\n";
         ss << "                                }\n";
+        ss << "                                lane_active = sm_depth_cmp(fd, fb_ref_d, fb_dop);\n";
+        ss << "                            } else {\n";
+        ss << "                                lane_active = true;\n";
         ss << "                            }\n";
         ss << "                        }\n";
         ss << "                    }\n";
         ss << "                }\n";
-        ss << "                if (!subgroupAny(lane_active)) continue;\n";
         ss << "                uint cur_tid = sm_fb_chunk_tids[bk];\n";
+        if (hints.has_vrs) {
+            ss << "                uvec2 _vr = uvec2(1u << ((sm_fs.vrs_comb_ops >> 10u) & 3u), 1u << ((sm_fs.vrs_comb_ops >> 8u) & 3u));\n";
+            ss << "                if ((sm_fs.vrs_comb_ops & 4096u) != 0u && sm_fs.vert_stride_vec4 >= 16u) {\n";
+            ss << "                    uint _pvi0 = (sm_tris[cur_tid].idx.x & 0x7FFFFFu) * sm_fs.vert_stride_vec4;\n";
+            ss << "                    uint _pvr = floatBitsToUint(sm_clip_verts[_pvi0 + 15u].y);\n";
+            ss << "                    _vr = sm_vrs_comb(sm_fs.vrs_comb_ops & 7u, _vr, uvec2(1u << ((_pvr >> 2u) & 3u), 1u << (_pvr & 3u)));\n";
+            ss << "                }\n";
+            ss << "                if ((sm_fs.vrs_comb_ops & 8192u) != 0u && in_bounds) {\n";
+            ss << "                    uvec2 _ap = ((sm_fs.extra_cfg & 0x01000000u) != 0u) ? (p >> 1u) : p;\n";
+            ss << "                    uint _atx = _ap.x / max(sm_fs.vrs_texel_w, 1u);\n";
+            ss << "                    uint _aty = _ap.y / max(sm_fs.vrs_texel_h, 1u);\n";
+            ss << "                    uint _ai = _aty * sm_fs.vrs_stride + _atx;\n";
+            ss << "                    SmFbU32RO _vb = SmFbU32RO(packUint2x32(uvec2(sm_fs.vrs_img_bda_lo, sm_fs.vrs_img_bda_hi)));\n";
+            ss << "                    uint _ar = (_vb.w[_ai >> 2u] >> ((_ai & 3u) << 3u)) & 0xFFu;\n";
+            ss << "                    _vr = sm_vrs_comb((sm_fs.vrs_comb_ops >> 4u) & 7u, _vr, uvec2(1u << ((_ar >> 2u) & 3u), 1u << (_ar & 3u)));\n";
+            ss << "                }\n";
+            ss << "                uint sm_vrs_rw = clamp(_vr.x, 1u, 4u), sm_vrs_rh = clamp(_vr.y, 1u, 4u);\n";
+            ss << "                sm_gl_ShadingRateEXT = int((sm_vrs_log2(sm_vrs_rw) << 2u) | sm_vrs_log2(sm_vrs_rh));\n";
+            ss << "                uint _vms = ((sm_fs.extra_cfg & 0x01000000u) != 0u) ? 2u : 1u;\n";
+            ss << "                uint _brw = sm_vrs_rw * _vms, _brh = sm_vrs_rh * _vms;\n";
+            ss << "                if (tid == 0u) sm_vrs_any = 0u;\n";
+            ss << "                sm_vrs_ldr[tid] = 0xFFFFFFFFu;\n";
+            ss << "                barrier();\n";
+            ss << "                uint sm_vrs_bid = (ly & ~(_brh - 1u)) * 16u + (lx & ~(_brw - 1u));\n";
+            ss << "                if (lane_active) {\n";
+            ss << "                    atomicOr(sm_vrs_any, (sm_vrs_rw > 1u || sm_vrs_rh > 1u) ? 2u : 1u);\n";
+            ss << "                    atomicMin(sm_vrs_ldr[sm_vrs_bid], tid);\n";
+            ss << "                }\n";
+            ss << "                barrier();\n";
+            ss << "                if (sm_vrs_any == 0u) continue;\n";
+            ss << "                bool sm_vrs_coarse = ((sm_vrs_any & 2u) != 0u);\n";
+            ss << "                bool sm_vrs_is_ldr = (sm_vrs_ldr[sm_vrs_bid] == tid);\n";
+            ss << "                vec2 sm_vrs_cxy = vec2(float(p.x & ~(_brw - 1u)) + 0.5 * float(_brw), float(p.y & ~(_brh - 1u)) + 0.5 * float(_brh));\n";
+        } else {
+            ss << "                if (!subgroupAny(lane_active)) continue;\n";
+        }
+        ss << "                if ((sm_fs.extra_cfg & 0x01000000u) != 0u) {\n";
+        ss << "                    uint _sb = ((sm_fs.extra_cfg2 & 1024u) != 0u) ? (lane_active ? (1u << sm_quad_lane) : 0u)\n";
+        ss << "                                                                  : (cov_ok ? (1u << sm_quad_lane) : 0u);\n";
+        ss << "                    uint _sm = _sb | subgroupQuadSwapHorizontal(_sb);\n";
+        ss << "                    _sm |= subgroupQuadSwapVertical(_sm);\n";
+        ss << "                    sm_gl_SampleMaskIn[0] = int(_sm);\n";
+        ss << "                } else {\n";
+        ss << "                    sm_gl_SampleMaskIn[0] = lane_active ? 1 : 0;\n";
+        ss << "                }\n";
         ss << "                sm_gl_HelperInvocation = !lane_active;\n";
         ss << "                sm_gl_SampleMask[0] = 1;\n";
         ss << "                sm_px_kept = false;\n";
@@ -7138,7 +8625,11 @@ bool sm_build_null_fs_stencil_spv(uint32_t sm_set_idx,
        << "    uvec4 rt_blend_op[2]; uvec4 rt_src_alpha[2]; uvec4 rt_dst_alpha[2]; uvec4 rt_alpha_op[2];\n"
        << "    uvec4 rt_write_mask[2]; uvec4 rt_stride[2];\n"
        << "    vec4 quad_vp; ivec4 quad_sc; vec2 quad_z; uint quad_meta; uint peel_in_base;\n"
-       << "    uint peel_out_base; uint peel_out_hdr; uint extra_cfg; uint occ_query_idx; vec2 depth_bounds; uint view_index; uint ws_cursor_idx; uint mat_filter_id;\n"
+       << "    uint peel_out_base; uint peel_out_hdr; uint extra_cfg; uint occ_query_idx; vec2 depth_bounds; uint view_index; uint ws_cursor_idx; uint mat_filter_id; uint line_stipple_cfg;\n"
+       << "    uint qv_vb0_lo; uint qv_vb0_hi; uint qv_vb1_lo; uint qv_vb1_hi; uint qv_vb0_stride; uint qv_vb1_stride; uint qv_vcount; uint qv_fvert; uint qv_finst; uint qv_draw_id;\n"
+       << "    uint extra_cfg2; uint pstats_query_slot; uint pstats_bda_lo; uint pstats_bda_hi;\n"
+       << "    ivec4 discard_rects[8]; vec2 sample_locs[4]; float cons_over_extra; uint vrs_comb_ops;\n"
+       << "    uint vrs_img_bda_lo; uint vrs_img_bda_hi; uint vrs_texel_w; uint vrs_texel_h; uint vrs_stride; uint adv_blend_cfg; uvec4 dyn_rt_loc_map[2]; uvec4 fs_ext_pad;\n"
        << "} sm_fs;\n"
        << "layout(std430, set = " << sm_set_idx << ", binding = 14) readonly buffer SmActiveTilesBuf { uint sm_active_tiles[]; };\n"
        << "layout(std430, set = " << sm_set_idx << ", binding = 18) buffer SmDispCmdBuf { uint sm_disp_cmds[]; };\n"
@@ -7211,7 +8702,18 @@ bool sm_build_null_fs_stencil_spv(uint32_t sm_set_idx,
        << "            precise float _dz1 = ts.v1.z - ts.v0.z, _dz2 = ts.v2.z - ts.v0.z;\n"
        << "            precise float pz = clamp(fma(l2, _dz2, fma(l1, _dz1, ts.v0.z)), 0.0, 1.0);\n"
        << "            bool keep = true;\n"
-       << "            if ((sm_fs.stencil_enable & 3u) == 3u) {\n"
+       << "            if ((sm_fs.extra_cfg2 & 4u) != 0u) {\n"
+       << "                ivec2 _drp = ((sm_fs.extra_cfg & 0x01000000u) != 0u) ? ivec2(p >> 1u) : ivec2(p);\n"
+       << "                uint _drn = min((sm_fs.extra_cfg2 >> 4u) & 15u, 8u);\n"
+       << "                bool _dr_excl = (sm_fs.extra_cfg2 & 8u) != 0u;\n"
+       << "                bool _dr_hit = false;\n"
+       << "                for (uint _di = 0u; _di < _drn; ++_di) {\n"
+       << "                    ivec4 _dr = sm_fs.discard_rects[_di];\n"
+       << "                    if (_drp.x >= _dr.x && _drp.x < _dr.z && _drp.y >= _dr.y && _drp.y < _dr.w) { _dr_hit = true; break; }\n"
+       << "                }\n"
+       << "                if (_dr_excl ? _dr_hit : !_dr_hit) keep = false;\n"
+       << "            }\n"
+       << "            if (keep && (sm_fs.stencil_enable & 3u) == 3u) {\n"
        << "                uint scfg = ff ? sm_fs.stencil_front_cfg : sm_fs.stencil_back_cfg;\n"
        << "                uint sref = ff ? (sm_fs.stencil_refs & 0xFFu) : ((sm_fs.stencil_refs >> 8u) & 0xFFu);\n"
        << "                uint cmask = (scfg >> 16u) & 0xFFu;\n"
