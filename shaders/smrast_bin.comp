@@ -274,8 +274,9 @@ void emit_interp_vert(uint dst_idx, uint ia, uint ib, float t) {
             (ua.z == ub.z) ? ua.z : um.z,
             (ua.w == ub.w) ? ua.w : um.w));
     }
-    if ((g_flags2 & 131072u) != 0u && pc.vert_stride_vec4 >= 16u) {
-        clip_verts[base_d + 15u].z = clip_verts[base_a + 15u].z;
+    if (pc.vert_stride_vec4 >= 16u) {
+        clip_verts[base_d + 15u].y = clip_verts[base_a + 15u].y;
+        if ((g_flags2 & 131072u) != 0u) clip_verts[base_d + 15u].z = clip_verts[base_a + 15u].z;
     }
 }
 

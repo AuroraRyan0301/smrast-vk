@@ -29,7 +29,7 @@ struct SmRtTriLeaf {
     vec3 v0;  uint primitive_id;
     vec3 e1;  uint geom_id_and_flags; // low 28 bits = geom_id, bit 28 = OPAQUE, bit 29 = NO_DUP_ANYHIT
     vec3 e2;  uint prim_type;         // 0 = triangle, 1 = AABB
-    vec3 pad; uint is_active;         // 1 = active, 0 = inactive (NaN/degenerate)
+    uint omm_lo; uint omm_hi; uint omm_tri_idx; uint is_active; // Wave A3: OMM BDA + tri index (0 if no OMM)
 };
 
 struct SmRtInstLeaf {
@@ -84,6 +84,12 @@ layout(push_constant, scalar) uniform Push {
     uint index_type;         // 0=NONE, 1=UINT16, 2=UINT32
     uint vertex_stride;      // byte stride
     uint first_vertex;       // vertex offset (added to indices)
+    uint64_t omm_bda;        // Wave A3: optional VkMicromapEXT BDA (0 if none)
+    uint64_t omm_idx_bda;    // optional OMM index buffer BDA (0 if sequential)
+    uint omm_idx_type;       // 0=NONE, 1=UINT16(signed), 2=UINT32(signed)
+    uint omm_idx_stride;     // byte stride of OMM index buffer
+    uint omm_base_tri;       // baseTriangle offset
+    uint omm_pad;
 };
 
 uint float_to_sortable(float f) {
@@ -185,7 +191,27 @@ void main() {
         leaves.d[leaf_idx].primitive_id = gid;
         leaves.d[leaf_idx].geom_id_and_flags = geom_id_and_flags;
         leaves.d[leaf_idx].prim_type = 0u;
-        leaves.d[leaf_idx].pad = vec3(0.0);
+        if (omm_bda != 0ul) {
+            uint otri = omm_base_tri + gid;
+            if (omm_idx_type == 1u && omm_idx_bda != 0ul) {
+                uint64_t oa = omm_idx_bda + uint64_t(gid) * uint64_t(max(omm_idx_stride, 2u));
+                uint word = U32Ref(oa & ~3ul).d[0];
+                uint u16 = ((uint(oa) & 2u) != 0u) ? (word >> 16u) : (word & 0xFFFFu);
+                int s16 = bitfieldExtract(int(u16), 0, 16);
+                otri = (s16 < 0) ? uint(s16) : (omm_base_tri + uint(s16));
+            } else if (omm_idx_type == 2u && omm_idx_bda != 0ul) {
+                uint64_t oa = omm_idx_bda + uint64_t(gid) * uint64_t(max(omm_idx_stride, 4u));
+                int s32 = int(U32Ref(oa).d[0]);
+                otri = (s32 < 0) ? uint(s32) : (omm_base_tri + uint(s32));
+            }
+            leaves.d[leaf_idx].omm_lo      = uint(omm_bda & 0xFFFFFFFFul);
+            leaves.d[leaf_idx].omm_hi      = uint(omm_bda >> 32ul);
+            leaves.d[leaf_idx].omm_tri_idx = otri;
+        } else {
+            leaves.d[leaf_idx].omm_lo      = 0u;
+            leaves.d[leaf_idx].omm_hi      = 0u;
+            leaves.d[leaf_idx].omm_tri_idx = 0u;
+        }
         leaves.d[leaf_idx].is_active = 1u;
         aabbs.d[leaf_idx].bmin = bmin;
         aabbs.d[leaf_idx].bmax = bmax;
@@ -204,7 +230,9 @@ void main() {
         leaves.d[leaf_idx].primitive_id = gid;
         leaves.d[leaf_idx].geom_id_and_flags = geom_id_and_flags;
         leaves.d[leaf_idx].prim_type = 1u;
-        leaves.d[leaf_idx].pad = vec3(0.0);
+        leaves.d[leaf_idx].omm_lo = 0u;
+        leaves.d[leaf_idx].omm_hi = 0u;
+        leaves.d[leaf_idx].omm_tri_idx = 0u;
         leaves.d[leaf_idx].is_active = ok ? 1u : 0u;
         aabbs.d[leaf_idx].bmin = ok ? bmin : vec3(1e30);
         aabbs.d[leaf_idx].bmax = ok ? bmax : vec3(-1e30);

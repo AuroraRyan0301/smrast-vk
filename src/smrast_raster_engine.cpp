@@ -554,6 +554,13 @@ bool sm_init_raster_engine(SmDevice* dev) {
         if (dev->fn.CreatePipelineLayout(dev->real_dev, &qplci, nullptr, &R.qadd_pl) == VK_SUCCESS) {
             R.qadd_pipe = make_internal_pipe(dev, p_qadd, R.qadd_pl);
         }
+        char p_mp[512];
+        snprintf(p_mp, sizeof(p_mp), "%s/smrast_mesh_prep.comp.spv", shader_dir);
+        VkPushConstantRange mp_pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 80};
+        VkPipelineLayoutCreateInfo mpci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 0, nullptr, 1, &mp_pcr};
+        if (dev->fn.CreatePipelineLayout(dev->real_dev, &mpci, nullptr, &R.mesh_prep_pl) == VK_SUCCESS) {
+            R.mesh_prep_pipe = make_internal_pipe(dev, p_mp, R.mesh_prep_pl);
+        }
     }
     {
         VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &R.fs_int_dsl, 0, nullptr};
@@ -606,6 +613,10 @@ bool sm_init_raster_engine(SmDevice* dev) {
     R.cap_tess_patch_vec4 = 2097152u; // 32 MB intermediate TCS -> TES patch storage on H20 HBM3
     if (!create_buf(dev, (VkDeviceSize)R.cap_tess_patch_vec4 * 16, ssbo_u,
                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, R.tess_patch_buf, R.tess_patch_mem)) return false;
+    R.cap_mesh_tasks = 1020u; // 64KB header+entries + 1020 * 16KB Task->Mesh payload slab (~16MB)
+    if (!create_buf(dev, (VkDeviceSize)65536ull + (VkDeviceSize)R.cap_mesh_tasks * 16384ull,
+                    ssbo_u | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, R.mesh_task_buf, R.mesh_task_mem, nullptr, 0, &R.mesh_task_bda)) return false;
     if (!create_buf(dev, 65536, ssbo_u | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | (dev->has_bda ? (VkBufferUsageFlags)VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : (VkBufferUsageFlags)0u),
                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, R.dummy_buf, R.dummy_mem)) return false;
     if (dev->has_bda && dev->fn.GetBufferDeviceAddress) {
@@ -1151,9 +1162,10 @@ void sm_destroy_raster_engine(SmDevice* dev) {
     dev->fn.DeviceWaitIdle(dev->real_dev);
     sm_hopper_destroy(dev);
     auto dpipe = [&](VkPipeline& p) { if (p) { dev->fn.DestroyPipeline(dev->real_dev, p, nullptr); p = VK_NULL_HANDLE; } };
-    dpipe(R.clear_pipe); dpipe(R.bin_pipe); dpipe(R.bin_bda_pipe); dpipe(R.prim_bin_pipe); dpipe(R.fine_pipe); dpipe(R.ind_prep_pipe); dpipe(R.mdi_compact_pipe); dpipe(R.qadd_pipe); dpipe(R.idx_scan_pipe);
+    dpipe(R.clear_pipe); dpipe(R.bin_pipe); dpipe(R.bin_bda_pipe); dpipe(R.prim_bin_pipe); dpipe(R.fine_pipe); dpipe(R.ind_prep_pipe); dpipe(R.mdi_compact_pipe); dpipe(R.qadd_pipe); dpipe(R.mesh_prep_pipe); dpipe(R.idx_scan_pipe);
     if (R.mdi_compact_pl) { dev->fn.DestroyPipelineLayout(dev->real_dev, R.mdi_compact_pl, nullptr); R.mdi_compact_pl = VK_NULL_HANDLE; }
     if (R.qadd_pl)        { dev->fn.DestroyPipelineLayout(dev->real_dev, R.qadd_pl, nullptr);        R.qadd_pl = VK_NULL_HANDLE; }
+    if (R.mesh_prep_pl)   { dev->fn.DestroyPipelineLayout(dev->real_dev, R.mesh_prep_pl, nullptr);   R.mesh_prep_pl = VK_NULL_HANDLE; }
     dpipe(R.depth_only_pipe); dpipe(R.blit_pipe); dpipe(R.hiz_update_pipe); dpipe(R.xfb_pipe); dpipe(R.null_fs_occ_pipe);
     if (R.idx_scan_pl)    { dev->fn.DestroyPipelineLayout(dev->real_dev, R.idx_scan_pl, nullptr); R.idx_scan_pl = VK_NULL_HANDLE; }
     if (R.idx_scan_dsl)   { dev->fn.DestroyDescriptorSetLayout(dev->real_dev, R.idx_scan_dsl, nullptr); R.idx_scan_dsl = VK_NULL_HANDLE; }
@@ -1205,6 +1217,8 @@ void sm_destroy_raster_engine(SmDevice* dev) {
         dbuf(S.vis_buf, S.vis_mem);
         dbuf(S.ind_disp_buf, S.ind_disp_mem);
     }
+    dbuf(R.mesh_task_buf, R.mesh_task_mem);
+    R.mesh_task_bda = 0;
     dbuf(R.blit_scratch_buf, R.blit_scratch_mem);
     R.blit_scratch_sz = 0;
     for (auto& rb : R.retired_bufs) {

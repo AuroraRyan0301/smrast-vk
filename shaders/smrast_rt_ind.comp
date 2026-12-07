@@ -1,0 +1,86 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+
+// SMRast-RT TraceRaysIndirect & TraceRaysIndirect2 GPU Dispatch Prep (ZERO CPU Readback!)
+// Populates VkDispatchIndirectCommand + SmRtDispatchParams from GPU BDA!
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+struct SmRtDispatchParams {
+    uint64_t rgen_addr;  uint64_t rgen_size;  uint64_t rgen_stride;
+    uint64_t miss_addr;  uint64_t miss_size;  uint64_t miss_stride;
+    uint64_t hit_addr;   uint64_t hit_size;   uint64_t hit_stride;
+    uint64_t call_addr;  uint64_t call_size;  uint64_t call_stride;
+    uint width;
+    uint height;
+    uint depth;
+    uint pad0;
+};
+
+struct VkTraceRaysInd2Raw {
+    uint64_t rgen_addr;  uint64_t rgen_size;
+    uint64_t miss_addr;  uint64_t miss_size;  uint64_t miss_stride;
+    uint64_t hit_addr;   uint64_t hit_size;   uint64_t hit_stride;
+    uint64_t call_addr;  uint64_t call_size;  uint64_t call_stride;
+    uint width;
+    uint height;
+    uint depth;
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer U32Ref { uint d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32RoRef { uint d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer ParamsRef { SmRtDispatchParams p; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Ind2Ref { VkTraceRaysInd2Raw c; };
+
+layout(push_constant, scalar) uniform Push {
+    uint64_t src_ind_bda;
+    uint64_t dst_disp_bda;   // 3 x uint32 VkDispatchIndirectCommand
+    uint64_t dst_params_bda; // SmRtDispatchParams (112 bytes)
+    uint mode;               // 0 = TraceRaysIndirect (w,h,d only), 1 = TraceRaysIndirect2 (full SBT + w,h,d)
+    uint pad0;
+};
+
+void main() {
+    ParamsRef dst_p = ParamsRef(dst_params_bda);
+    U32Ref    disp  = U32Ref(dst_disp_bda);
+    uint w = 0u, h = 0u, d = 0u;
+    if (mode == 0u) {
+        U32RoRef ind = U32RoRef(src_ind_bda);
+        w = ind.d[0];
+        h = ind.d[1];
+        d = ind.d[2];
+        dst_p.p.width  = w;
+        dst_p.p.height = h;
+        dst_p.p.depth  = d;
+    } else {
+        Ind2Ref ind = Ind2Ref(src_ind_bda);
+        dst_p.p.rgen_addr   = ind.c.rgen_addr;
+        dst_p.p.rgen_size   = ind.c.rgen_size;
+        dst_p.p.rgen_stride = ind.c.rgen_size;
+        dst_p.p.miss_addr   = ind.c.miss_addr;
+        dst_p.p.miss_size   = ind.c.miss_size;
+        dst_p.p.miss_stride = ind.c.miss_stride;
+        dst_p.p.hit_addr    = ind.c.hit_addr;
+        dst_p.p.hit_size    = ind.c.hit_size;
+        dst_p.p.hit_stride  = ind.c.hit_stride;
+        dst_p.p.call_addr   = ind.c.call_addr;
+        dst_p.p.call_size   = ind.c.call_size;
+        dst_p.p.call_stride = ind.c.call_stride;
+        w = ind.c.width;
+        h = ind.c.height;
+        d = ind.c.depth;
+        dst_p.p.width  = w;
+        dst_p.p.height = h;
+        dst_p.p.depth  = d;
+    }
+    if (w == 0u || h == 0u || d == 0u) {
+        disp.d[0] = 0u; disp.d[1] = 0u; disp.d[2] = 0u;
+    } else {
+        disp.d[0] = (w + 7u) >> 3u;
+        disp.d[1] = (h + 7u) >> 3u;
+        disp.d[2] = d;
+    }
+}

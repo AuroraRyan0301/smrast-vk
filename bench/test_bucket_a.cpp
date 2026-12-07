@@ -25,6 +25,12 @@
 //   A2_05_fragment_shading_rate   VK_KHR_fragment_shading_rate (Attachment R8_UINT + Dynamic + Primitive + Combiners + Fine Depth)
 //   A2_06_blend_op_advanced       VK_EXT_blend_operation_advanced (16 ops: Porter-Duff, RGB, HSL, Disjoint/Conjoint, Coherent 2-tri)
 //   A2_07_dyn_rendering_local_rd  VK_KHR_dynamic_rendering_local_read (AttachmentLocations swap + BY_REGION barrier + subpassLoad)
+// Wave A3 tests:
+//   A3_01_mesh_shader             VK_EXT_mesh_shader (Task+Mesh amplification, payload, perprimitiveEXT, CullPrimitive, Indirect/Count, VRS, Queries)
+//   A3_02_rt_maintenance1         VK_KHR_ray_tracing_maintenance1 + RT Pipeline (TraceRays + Indirect + Indirect2 + AS Size/Ptr Queries)
+//   A3_03_rt_position_fetch       VK_KHR_ray_tracing_position_fetch (RayQuery + RT Pipeline RCHIT exact triangle vertex positions)
+//   A3_04_opacity_micromap        VK_EXT_opacity_micromap (subdiv 1 & 2 Bird-Curve 0xA659, 4-state + Force2State, special indices -1..-4, host+dev build)
+//   A3_05_rt_invocation_reorder   VK_NV_ray_tracing_invocation_reorder (hitObjectNV TraceRay/IsHit/IsMiss/IsEmpty/Getters/reorderThreadNV/ExecuteShader)
 
 #include <vulkan/vulkan.h>
 #ifndef VK_KHR_dynamic_rendering_local_read
@@ -284,6 +290,32 @@ struct VkCtx {
     bool has_cons_under = false;
     bool has_cons_fully_cov = false;
     float max_cons_extra = 0.0f;
+
+    // Wave A3 function pointers & RT properties
+    PFN_vkCmdDrawMeshTasksEXT pfnCmdDrawMeshTasksEXT = nullptr;
+    PFN_vkCmdDrawMeshTasksIndirectEXT pfnCmdDrawMeshTasksIndirectEXT = nullptr;
+    PFN_vkCmdDrawMeshTasksIndirectCountEXT pfnCmdDrawMeshTasksIndirectCountEXT = nullptr;
+    PFN_vkGetAccelerationStructureBuildSizesKHR pfnGetASBuildSizes = nullptr;
+    PFN_vkCreateAccelerationStructureKHR pfnCreateAS = nullptr;
+    PFN_vkDestroyAccelerationStructureKHR pfnDestroyAS = nullptr;
+    PFN_vkGetAccelerationStructureDeviceAddressKHR pfnGetASAddr = nullptr;
+    PFN_vkCmdBuildAccelerationStructuresKHR pfnCmdBuildAS = nullptr;
+    PFN_vkCmdWriteAccelerationStructuresPropertiesKHR pfnCmdWriteASProps = nullptr;
+    PFN_vkCreateRayTracingPipelinesKHR pfnCreateRTPipes = nullptr;
+    PFN_vkGetRayTracingShaderGroupHandlesKHR pfnGetRTGroupHandles = nullptr;
+    PFN_vkCmdTraceRaysKHR pfnCmdTraceRays = nullptr;
+    PFN_vkCmdTraceRaysIndirectKHR pfnCmdTraceRaysInd = nullptr;
+    PFN_vkCmdTraceRaysIndirect2KHR pfnCmdTraceRaysInd2 = nullptr;
+    PFN_vkGetMicromapBuildSizesEXT pfnGetMMBuildSizes = nullptr;
+    PFN_vkCreateMicromapEXT pfnCreateMM = nullptr;
+    PFN_vkDestroyMicromapEXT pfnDestroyMM = nullptr;
+    PFN_vkCmdBuildMicromapsEXT pfnCmdBuildMM = nullptr;
+    PFN_vkBuildMicromapsEXT pfnBuildMM = nullptr;
+    PFN_vkCmdWriteMicromapsPropertiesEXT pfnCmdWriteMMProps = nullptr;
+    uint32_t rt_handle_sz = 32u;
+    uint32_t rt_handle_align = 32u;
+    uint32_t rt_base_align = 64u;
+    bool has_omm_host_cmds = false;
 };
 
 static uint32_t find_mem(VkPhysicalDevice pd, uint32_t bits, VkMemoryPropertyFlags req) {
@@ -309,6 +341,7 @@ struct BufObj {
     VkDeviceMemory mem = VK_NULL_HANDLE;
     void* ptr = nullptr;
     VkDeviceSize sz = 0;
+    uint64_t bda = 0;
 };
 
 static ImgObj make_img(VkCtx& c, uint32_t w, uint32_t h, VkFormat fmt,
@@ -343,13 +376,19 @@ static BufObj make_buf(VkCtx& c, VkDeviceSize sz, VkBufferUsageFlags usage, cons
     VK_CHK(vkCreateBuffer(c.dev, &ci, nullptr, &o.buf));
     VkMemoryRequirements mr{};
     vkGetBufferMemoryRequirements(c.dev, o.buf, &mr);
-    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size,
+    bool want_bda = (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0;
+    VkMemoryAllocateFlagsInfo afi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, want_bda ? &afi : nullptr, mr.size,
                             find_mem(c.pd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
     VK_CHK(vkAllocateMemory(c.dev, &ai, nullptr, &o.mem));
     VK_CHK(vkBindBufferMemory(c.dev, o.buf, o.mem, 0));
     VK_CHK(vkMapMemory(c.dev, o.mem, 0, sz, 0, &o.ptr));
     if (init_data) memcpy(o.ptr, init_data, (size_t)sz);
     else memset(o.ptr, 0, (size_t)sz);
+    if (want_bda) {
+        VkBufferDeviceAddressInfo bdi{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, o.buf};
+        o.bda = vkGetBufferDeviceAddress(c.dev, &bdi);
+    }
     return o;
 }
 
@@ -2686,6 +2725,1082 @@ void main() {
     destroy_img(c, img0); destroy_img(c, img1);
 }
 
+// ============================================================================
+// Wave A3 Helpers (AS Build + SBT Alignment)
+// ============================================================================
+static uint32_t align_u32(uint32_t v, uint32_t a) { return (v + a - 1u) & ~(a - 1u); }
+
+struct AsObj {
+    VkAccelerationStructureKHR as = VK_NULL_HANDLE;
+    BufObj buf;
+    uint64_t bda = 0;
+};
+
+static void destroy_as(VkCtx& c, AsObj& o) {
+    if (o.as) c.pfnDestroyAS(c.dev, o.as, nullptr);
+    destroy_buf(c, o.buf);
+    o = {};
+}
+
+static AsObj build_blas_tris(VkCtx& c, const std::vector<float>& verts_xyz,
+                             VkBuildAccelerationStructureFlagsKHR build_flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
+                             VkGeometryFlagsKHR geom_flags = VK_GEOMETRY_OPAQUE_BIT_KHR,
+                             const VkAccelerationStructureTrianglesOpacityMicromapEXT* omm_ext = nullptr) {
+    uint32_t nverts = (uint32_t)(verts_xyz.size() / 3);
+    uint32_t ntris = nverts / 3;
+    BufObj vbuf = make_buf(c, verts_xyz.size() * sizeof(float),
+        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+        verts_xyz.data());
+    VkAccelerationStructureGeometryKHR geom{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+    geom.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+    geom.flags = geom_flags;
+    geom.geometry.triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+    geom.geometry.triangles.pNext = omm_ext;
+    geom.geometry.triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+    geom.geometry.triangles.vertexData.deviceAddress = vbuf.bda;
+    geom.geometry.triangles.vertexStride = 12;
+    geom.geometry.triangles.maxVertex = nverts - 1u;
+    geom.geometry.triangles.indexType = VK_INDEX_TYPE_NONE_KHR;
+
+    VkAccelerationStructureBuildGeometryInfoKHR bgi{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+    bgi.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+    bgi.flags = build_flags;
+    bgi.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+    bgi.geometryCount = 1;
+    bgi.pGeometries = &geom;
+
+    VkAccelerationStructureBuildSizesInfoKHR sz{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+    c.pfnGetASBuildSizes(c.dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bgi, &ntris, &sz);
+
+    AsObj out{};
+    out.buf = make_buf(c, std::max<VkDeviceSize>(sz.accelerationStructureSize, 256),
+        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    VkAccelerationStructureCreateInfoKHR asci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
+    asci.buffer = out.buf.buf;
+    asci.size = sz.accelerationStructureSize;
+    asci.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+    VK_CHK(c.pfnCreateAS(c.dev, &asci, nullptr, &out.as));
+
+    BufObj scratch = make_buf(c, std::max<VkDeviceSize>(sz.buildScratchSize, 4096) + 256,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    uint64_t scr_addr = (scratch.bda + 255ull) & ~255ull;
+    bgi.dstAccelerationStructure = out.as;
+    bgi.scratchData.deviceAddress = scr_addr;
+
+    VkAccelerationStructureBuildRangeInfoKHR rng{ntris, 0, 0, 0};
+    const VkAccelerationStructureBuildRangeInfoKHR* prng = &rng;
+    VkCommandBuffer cmd = begin_one_time(c);
+    c.pfnCmdBuildAS(cmd, 1, &bgi, &prng);
+    end_and_wait(c, cmd);
+
+    VkAccelerationStructureDeviceAddressInfoKHR dai{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR, nullptr, out.as};
+    out.bda = c.pfnGetASAddr(c.dev, &dai);
+    destroy_buf(c, scratch);
+    destroy_buf(c, vbuf);
+    return out;
+}
+
+static AsObj build_tlas_insts(VkCtx& c, const std::vector<VkAccelerationStructureInstanceKHR>& insts) {
+    uint32_t ninst = (uint32_t)insts.size();
+    BufObj ibuf = make_buf(c, insts.size() * sizeof(VkAccelerationStructureInstanceKHR),
+        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+        insts.data());
+    VkAccelerationStructureGeometryKHR geom{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+    geom.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+    geom.geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+    geom.geometry.instances.arrayOfPointers = VK_FALSE;
+    geom.geometry.instances.data.deviceAddress = ibuf.bda;
+
+    VkAccelerationStructureBuildGeometryInfoKHR bgi{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+    bgi.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+    bgi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+    bgi.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+    bgi.geometryCount = 1;
+    bgi.pGeometries = &geom;
+
+    VkAccelerationStructureBuildSizesInfoKHR sz{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+    c.pfnGetASBuildSizes(c.dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bgi, &ninst, &sz);
+
+    AsObj out{};
+    out.buf = make_buf(c, std::max<VkDeviceSize>(sz.accelerationStructureSize, 256),
+        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    VkAccelerationStructureCreateInfoKHR asci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
+    asci.buffer = out.buf.buf;
+    asci.size = sz.accelerationStructureSize;
+    asci.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+    VK_CHK(c.pfnCreateAS(c.dev, &asci, nullptr, &out.as));
+
+    BufObj scratch = make_buf(c, std::max<VkDeviceSize>(sz.buildScratchSize, 4096) + 256,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    uint64_t scr_addr = (scratch.bda + 255ull) & ~255ull;
+    bgi.dstAccelerationStructure = out.as;
+    bgi.scratchData.deviceAddress = scr_addr;
+
+    VkAccelerationStructureBuildRangeInfoKHR rng{ninst, 0, 0, 0};
+    const VkAccelerationStructureBuildRangeInfoKHR* prng = &rng;
+    VkCommandBuffer cmd = begin_one_time(c);
+    c.pfnCmdBuildAS(cmd, 1, &bgi, &prng);
+    end_and_wait(c, cmd);
+
+    VkAccelerationStructureDeviceAddressInfoKHR dai{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR, nullptr, out.as};
+    out.bda = c.pfnGetASAddr(c.dev, &dai);
+    destroy_buf(c, scratch);
+    destroy_buf(c, ibuf);
+    return out;
+}
+
+// ============================================================================
+// A3_01: VK_EXT_mesh_shader (Task+Mesh, Payload, PerPrim, CullPrim, Indirect/Count, VRS, Queries)
+// ============================================================================
+static void test_a3_01_mesh_shader(VkCtx& c) {
+    const uint32_t W = 64, H = 64;
+    ImgObj imgA = make_img(c, W, H, VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    ImgObj imgB = make_img(c, W, H, VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    VkRenderPass rp = make_rp_color_depth(c, 1, VK_FORMAT_R8G8B8A8_UNORM, false);
+    VkFramebuffer fbA = make_fb(c, rp, {imgA.view}, W, H);
+    VkFramebuffer fbB = make_fb(c, rp, {imgB.view}, W, H);
+
+    const char* taskA = R"(#version 460
+#extension GL_EXT_mesh_shader : require
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+struct TaskPay {
+    uint tile_x;
+    vec2 bias;
+};
+taskPayloadSharedEXT TaskPay pay;
+void main() {
+    pay.tile_x = gl_WorkGroupID.x;
+    pay.bias = vec2(float(gl_WorkGroupID.x) * 0.4 + 0.1, 0.25);
+    EmitMeshTasksEXT(2u, 1u, 1u);
+}
+)";
+    const char* meshA = R"(#version 460
+#extension GL_EXT_mesh_shader : require
+layout(local_size_x = 4, local_size_y = 1, local_size_z = 1) in;
+layout(triangles, max_vertices = 9, max_primitives = 3) out;
+struct TaskPay {
+    uint tile_x;
+    vec2 bias;
+};
+taskPayloadSharedEXT TaskPay pay;
+layout(location = 0) out vec2 v_uv[];
+layout(location = 1) perprimitiveEXT out vec4 p_col[];
+void main() {
+    SetMeshOutputsEXT(9u, 3u);
+    if (gl_LocalInvocationIndex == 0u) {
+        uint tx = pay.tile_x;
+        uint ty = gl_WorkGroupID.x;
+        float x0 = -1.0 + float(tx);
+        float x1 = x0 + 1.0;
+        float y0 = -1.0 + float(ty);
+        float y1 = y0 + 1.0;
+        gl_MeshVerticesEXT[0].gl_Position = vec4(x0, y0, 0.5, 1.0); v_uv[0] = vec2(0.0, 0.0);
+        gl_MeshVerticesEXT[1].gl_Position = vec4(x1, y0, 0.5, 1.0); v_uv[1] = vec2(1.0, 0.0);
+        gl_MeshVerticesEXT[2].gl_Position = vec4(x0, y1, 0.5, 1.0); v_uv[2] = vec2(0.0, 1.0);
+        gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0u, 1u, 2u);
+        gl_MeshPrimitivesEXT[0].gl_PrimitiveID = int(tx * 10u + ty * 2u + 0u);
+        gl_MeshPrimitivesEXT[0].gl_CullPrimitiveEXT = false;
+        p_col[0] = vec4(pay.bias.x, 0.2 + 0.5 * float(ty), 0.75, 1.0);
+        gl_MeshVerticesEXT[3].gl_Position = vec4(x1, y0, 0.5, 1.0); v_uv[3] = vec2(1.0, 0.0);
+        gl_MeshVerticesEXT[4].gl_Position = vec4(x1, y1, 0.5, 1.0); v_uv[4] = vec2(1.0, 1.0);
+        gl_MeshVerticesEXT[5].gl_Position = vec4(x0, y1, 0.5, 1.0); v_uv[5] = vec2(0.0, 1.0);
+        gl_PrimitiveTriangleIndicesEXT[1] = uvec3(3u, 4u, 5u);
+        gl_MeshPrimitivesEXT[1].gl_PrimitiveID = int(tx * 10u + ty * 2u + 1u);
+        gl_MeshPrimitivesEXT[1].gl_CullPrimitiveEXT = false;
+        p_col[1] = vec4(0.85, pay.bias.y + 0.3 * float(ty), 0.15 + 0.4 * float(tx), 1.0);
+        gl_MeshVerticesEXT[6].gl_Position = vec4(x0, y0, 0.2, 1.0); v_uv[6] = vec2(0.0, 0.0);
+        gl_MeshVerticesEXT[7].gl_Position = vec4(x1, y0, 0.2, 1.0); v_uv[7] = vec2(1.0, 0.0);
+        gl_MeshVerticesEXT[8].gl_Position = vec4(x1, y1, 0.2, 1.0); v_uv[8] = vec2(1.0, 1.0);
+        gl_PrimitiveTriangleIndicesEXT[2] = uvec3(6u, 7u, 8u);
+        gl_MeshPrimitivesEXT[2].gl_PrimitiveID = 99;
+        gl_MeshPrimitivesEXT[2].gl_CullPrimitiveEXT = true;
+        p_col[2] = vec4(0.0, 1.0, 0.0, 1.0);
+    }
+}
+)";
+    const char* fragA = R"(#version 460
+#extension GL_EXT_mesh_shader : require
+layout(location = 0) in vec2 v_uv;
+layout(location = 1) perprimitiveEXT in vec4 p_col;
+layout(location = 0) out vec4 o;
+void main() {
+    float pid_f = float(gl_PrimitiveID & 31) / 31.0;
+    o = vec4(p_col.r * 0.7 + v_uv.x * 0.25, p_col.g * 0.7 + v_uv.y * 0.25, p_col.b * 0.6 + pid_f * 0.35, 1.0);
+}
+)";
+
+    const char* meshB = R"(#version 460
+#extension GL_EXT_mesh_shader : require
+#extension GL_EXT_fragment_shading_rate : require
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+layout(triangles, max_vertices = 4, max_primitives = 2) out;
+layout(location = 0) perprimitiveEXT out uint p_drawid[];
+void main() {
+    SetMeshOutputsEXT(4u, 2u);
+    float x0 = (gl_DrawID == 0) ? -1.0 : ((gl_DrawID == 1) ? 0.0 : -1.0);
+    float x1 = (gl_DrawID == 0) ?  0.0 : 1.0;
+    gl_MeshVerticesEXT[0].gl_Position = vec4(x0, -1.0, 0.5, 1.0);
+    gl_MeshVerticesEXT[1].gl_Position = vec4(x1, -1.0, 0.5, 1.0);
+    gl_MeshVerticesEXT[2].gl_Position = vec4(x1,  1.0, 0.5, 1.0);
+    gl_MeshVerticesEXT[3].gl_Position = vec4(x0,  1.0, 0.5, 1.0);
+    gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0u, 1u, 2u);
+    gl_PrimitiveTriangleIndicesEXT[1] = uvec3(0u, 2u, 3u);
+    int rate = (gl_DrawID == 0) ? 0 : (gl_ShadingRateFlag2HorizontalPixelsEXT | gl_ShadingRateFlag2VerticalPixelsEXT);
+    gl_MeshPrimitivesEXT[0].gl_PrimitiveShadingRateEXT = rate;
+    gl_MeshPrimitivesEXT[1].gl_PrimitiveShadingRateEXT = rate;
+    p_drawid[0] = uint(gl_DrawID);
+    p_drawid[1] = uint(gl_DrawID);
+}
+)";
+    const char* fragB = R"(#version 460
+#extension GL_EXT_mesh_shader : require
+#extension GL_EXT_fragment_shading_rate : require
+layout(location = 0) flat in uint p_drawid;
+layout(location = 0) out vec4 o;
+void main() {
+    if (p_drawid >= 2u) { o = vec4(1.0, 0.0, 0.0, 1.0); return; }
+    o = vec4(float(p_drawid) * 0.5 + 0.25, float(gl_ShadingRateEXT) / 15.0, 0.8, 1.0);
+}
+)";
+
+    VkShaderModule tmA = make_mod(c.dev, taskA, "task"), mmA = make_mod(c.dev, meshA, "mesh"), fmA = make_mod(c.dev, fragA, "frag");
+    VkShaderModule mmB = make_mod(c.dev, meshB, "mesh"), fmB = make_mod(c.dev, fragB, "frag");
+
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    VkPipelineLayout pl = VK_NULL_HANDLE;
+    VK_CHK(vkCreatePipelineLayout(c.dev, &plci, nullptr, &pl));
+
+    VkViewport vp0{0, 0, (float)W, (float)H, 0.0f, 1.0f};
+    VkRect2D sc0{{0, 0}, {W, H}};
+    VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, &vp0, 1, &sc0};
+    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, nullptr, 0,
+        VK_FALSE, VK_FALSE, VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, VK_FALSE, 0, 0, 0, 1.0f};
+    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, nullptr, 0, VK_SAMPLE_COUNT_1_BIT};
+    VkPipelineColorBlendAttachmentState cba{}; cba.colorWriteMask = 0xF;
+    VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_LOGIC_OP_COPY, 1, &cba};
+
+    VkPipelineShaderStageCreateInfo stA[3] = {
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_TASK_BIT_EXT, tmA, "main", nullptr},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_MESH_BIT_EXT, mmA, "main", nullptr},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fmA, "main", nullptr},
+    };
+    VkGraphicsPipelineCreateInfo pciA{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, nullptr, 0, 3, stA, nullptr, nullptr, nullptr, &vp, &rs, &ms, nullptr, &cb, nullptr, pl, rp, 0};
+    VkPipeline pA = VK_NULL_HANDLE;
+    VK_CHK(vkCreateGraphicsPipelines(c.dev, VK_NULL_HANDLE, 1, &pciA, nullptr, &pA));
+
+    VkPipelineShaderStageCreateInfo stB[2] = {
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_MESH_BIT_EXT, mmB, "main", nullptr},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fmB, "main", nullptr},
+    };
+    VkPipelineFragmentShadingRateStateCreateInfoKHR vrsB{VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR, nullptr,
+        {1, 1}, {VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR, VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR}};
+    VkGraphicsPipelineCreateInfo pciB{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &vrsB, 0, 2, stB, nullptr, nullptr, nullptr, &vp, &rs, &ms, nullptr, &cb, nullptr, pl, rp, 0};
+    VkPipeline pB = VK_NULL_HANDLE;
+    VK_CHK(vkCreateGraphicsPipelines(c.dev, VK_NULL_HANDLE, 1, &pciB, nullptr, &pB));
+
+    VkQueryPoolCreateInfo qp_mp_ci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT, 1, 0};
+    VkQueryPool qp_mp = VK_NULL_HANDLE;
+    VK_CHK(vkCreateQueryPool(c.dev, &qp_mp_ci, nullptr, &qp_mp));
+
+    VkQueryPoolCreateInfo qp_ps_ci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_PIPELINE_STATISTICS, 1,
+        VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT | VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT};
+    VkQueryPool qp_ps = VK_NULL_HANDLE;
+    VK_CHK(vkCreateQueryPool(c.dev, &qp_ps_ci, nullptr, &qp_ps));
+
+    struct MeshIndCmd { uint32_t x, y, z, pad; } cmds[3] = {{1,1,1,0}, {1,1,1,0}, {1,1,1,0}};
+    uint32_t draw_cnt = 2u;
+    BufObj ind_buf = make_buf(c, sizeof(cmds), VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, cmds);
+    BufObj cnt_buf = make_buf(c, 4, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, &draw_cnt);
+
+    VkCommandBuffer cmd = begin_one_time(c);
+    vkCmdResetQueryPool(cmd, qp_mp, 0, 1);
+    vkCmdResetQueryPool(cmd, qp_ps, 0, 1);
+    VkClearValue cv{}; cv.color = {{0, 0, 0, 1}};
+    VkRenderPassBeginInfo rpbiA{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, rp, fbA, {{0,0},{W,H}}, 1, &cv};
+    vkCmdBeginRenderPass(cmd, &rpbiA, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pA);
+    vkCmdBeginQuery(cmd, qp_mp, 0, 0);
+    vkCmdBeginQuery(cmd, qp_ps, 0, 0);
+    c.pfnCmdDrawMeshTasksEXT(cmd, 2, 1, 1);
+    vkCmdEndQuery(cmd, qp_ps, 0);
+    vkCmdEndQuery(cmd, qp_mp, 0);
+    vkCmdEndRenderPass(cmd);
+
+    VkRenderPassBeginInfo rpbiB{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, rp, fbB, {{0,0},{W,H}}, 1, &cv};
+    vkCmdBeginRenderPass(cmd, &rpbiB, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pB);
+    c.pfnCmdDrawMeshTasksIndirectCountEXT(cmd, ind_buf.buf, 0, cnt_buf.buf, 0, 3, sizeof(MeshIndCmd));
+    vkCmdEndRenderPass(cmd);
+    end_and_wait(c, cmd);
+
+    uint64_t mp_val = 0, ps_vals[2] = {0, 0};
+    VK_CHK(vkGetQueryPoolResults(c.dev, qp_mp, 0, 1, sizeof(mp_val), &mp_val, sizeof(mp_val), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+    VK_CHK(vkGetQueryPoolResults(c.dev, qp_ps, 0, 1, sizeof(ps_vals), ps_vals, sizeof(ps_vals), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+
+    std::vector<uint8_t> pixA(W * H * 4), pixB(W * H * 4);
+    readback_img(c, imgA, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, pixA.data(), pixA.size());
+    readback_img(c, imgB, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, pixB.data(), pixB.size());
+
+    bool no_green_leak = true;
+    for (size_t i = 0; i < W * H; ++i) {
+        if (pixA[i*4+0] < 10 && pixA[i*4+1] > 230 && pixA[i*4+2] < 10) no_green_leak = false;
+    }
+    uint8_t* pL = &pixB[(32 * W + 16) * 4];
+    uint8_t* pR = &pixB[(32 * W + 48) * 4];
+    printf("  mesh: mp_gen=%llu task_inv=%llu mesh_inv=%llu no_cull_leak=%d indB_L=(%u,%u,%u) indB_R=(%u,%u,%u)\n",
+           (unsigned long long)mp_val, (unsigned long long)ps_vals[0], (unsigned long long)ps_vals[1], (int)no_green_leak,
+           pL[0], pL[1], pL[2], pR[0], pR[1], pR[2]);
+    uint32_t qdump[3] = {(uint32_t)mp_val, (uint32_t)ps_vals[0], (uint32_t)ps_vals[1]};
+    bool ok = no_green_leak && (mp_val >= 8u) && (pL[0] > 50 && pL[0] < 80 && pL[1] == 0) && (pR[0] > 180 && pR[1] > 70);
+    ok = gt_compare_u8("A3_01_mesh_task", pixA.data(), pixA.size(), 1) && ok;
+    ok = gt_compare_u8("A3_01_mesh_ind_vrs", pixB.data(), pixB.size(), 1) && ok;
+    ok = gt_compare_u32("A3_01_mesh_queries", qdump, 3) && ok;
+    record_test("A3_01_mesh_shader", ok);
+
+    vkDestroyQueryPool(c.dev, qp_mp, nullptr); vkDestroyQueryPool(c.dev, qp_ps, nullptr);
+    destroy_buf(c, ind_buf); destroy_buf(c, cnt_buf);
+    vkDestroyPipeline(c.dev, pA, nullptr); vkDestroyPipeline(c.dev, pB, nullptr);
+    vkDestroyPipelineLayout(c.dev, pl, nullptr);
+    vkDestroyShaderModule(c.dev, tmA, nullptr); vkDestroyShaderModule(c.dev, mmA, nullptr); vkDestroyShaderModule(c.dev, fmA, nullptr);
+    vkDestroyShaderModule(c.dev, mmB, nullptr); vkDestroyShaderModule(c.dev, fmB, nullptr);
+    vkDestroyFramebuffer(c.dev, fbA, nullptr); vkDestroyFramebuffer(c.dev, fbB, nullptr);
+    vkDestroyRenderPass(c.dev, rp, nullptr);
+    destroy_img(c, imgA); destroy_img(c, imgB);
+}
+
+// ============================================================================
+// A3_02: VK_KHR_ray_tracing_maintenance1 + RT Pipeline (TraceRays/Indirect/Indirect2 + AS Queries)
+// ============================================================================
+static void test_a3_02_rt_maintenance1(VkCtx& c) {
+    const uint32_t W = 32, H = 32;
+    std::vector<float> tris = {
+        -0.8f, -0.8f, 1.5f,   0.0f, -0.8f, 1.5f,  -0.4f,  0.8f, 1.5f,
+        -0.1f, -0.5f, 2.0f,   0.8f, -0.5f, 2.0f,   0.35f, 0.7f, 2.0f,
+    };
+    AsObj blas = build_blas_tris(c, tris);
+    VkAccelerationStructureInstanceKHR insts[2]{};
+    for (int i = 0; i < 2; ++i) {
+        insts[i].transform.matrix[0][0] = 1.0f;
+        insts[i].transform.matrix[1][1] = 1.0f;
+        insts[i].transform.matrix[2][2] = 1.0f;
+        insts[i].transform.matrix[0][3] = (i == 0) ? -0.15f : 0.15f;
+        insts[i].transform.matrix[2][3] = (i == 0) ? 0.0f : 0.4f;
+        insts[i].instanceCustomIndex = (i == 0) ? 10u : 20u;
+        insts[i].mask = 0xFF;
+        insts[i].flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+        insts[i].accelerationStructureReference = blas.bda;
+    }
+    AsObj tlas = build_tlas_insts(c, {insts[0], insts[1]});
+
+    VkQueryPoolCreateInfo qci_sz{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR, 2, 0};
+    VkQueryPoolCreateInfo qci_bp{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR, 1, 0};
+    VkQueryPool qp_sz = VK_NULL_HANDLE, qp_bp = VK_NULL_HANDLE;
+    VK_CHK(vkCreateQueryPool(c.dev, &qci_sz, nullptr, &qp_sz));
+    VK_CHK(vkCreateQueryPool(c.dev, &qci_bp, nullptr, &qp_bp));
+    {
+        VkCommandBuffer cmd = begin_one_time(c);
+        vkCmdResetQueryPool(cmd, qp_sz, 0, 2);
+        vkCmdResetQueryPool(cmd, qp_bp, 0, 1);
+        VkAccelerationStructureKHR arr[2] = {blas.as, tlas.as};
+        c.pfnCmdWriteASProps(cmd, 2, arr, VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR, qp_sz, 0);
+        c.pfnCmdWriteASProps(cmd, 1, &tlas.as, VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR, qp_bp, 0);
+        end_and_wait(c, cmd);
+    }
+    uint64_t as_sz[2] = {0, 0}, blas_ptrs = 0;
+    VK_CHK(vkGetQueryPoolResults(c.dev, qp_sz, 0, 2, sizeof(as_sz), as_sz, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+    VK_CHK(vkGetQueryPoolResults(c.dev, qp_bp, 0, 1, sizeof(blas_ptrs), &blas_ptrs, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+
+    const char* rgen_src = R"(#version 460
+#extension GL_EXT_ray_tracing : require
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
+layout(set = 0, binding = 1, std430) buffer OutBuf { vec4 px[]; };
+layout(location = 0) rayPayloadEXT vec4 pay;
+void main() {
+    vec2 uv = (vec2(gl_LaunchIDEXT.xy) + 0.5) / vec2(gl_LaunchSizeEXT.xy);
+    vec3 orig = vec3(uv * 2.0 - 1.0, 0.0);
+    pay = vec4(0.0);
+    traceRayEXT(tlas, gl_RayFlagsOpaqueEXT, 0xFF, 0, 0, 0, orig, 0.01, vec3(0.0, 0.0, 1.0), 10.0, 0);
+    px[gl_LaunchIDEXT.y * gl_LaunchSizeEXT.x + gl_LaunchIDEXT.x] = pay;
+}
+)";
+    const char* rchit_src = R"(#version 460
+#extension GL_EXT_ray_tracing : require
+layout(shaderRecordEXT, std430) buffer HitRec { vec4 tint; };
+layout(location = 0) rayPayloadInEXT vec4 pay;
+hitAttributeEXT vec2 attribs;
+void main() {
+    pay = vec4(float(gl_InstanceCustomIndexEXT) * 0.01 + tint.r,
+               attribs.x + tint.g,
+               attribs.y + float(gl_PrimitiveID) * 0.25,
+               gl_HitTEXT);
+}
+)";
+    const char* rmiss_src = R"(#version 460
+#extension GL_EXT_ray_tracing : require
+layout(shaderRecordEXT, std430) buffer MissRec { vec4 bg; };
+layout(location = 0) rayPayloadInEXT vec4 pay;
+void main() { pay = bg; }
+)";
+    VkShaderModule mrgen = make_mod(c.dev, rgen_src, "rgen");
+    VkShaderModule mrchit = make_mod(c.dev, rchit_src, "rchit");
+    VkShaderModule mrmiss = make_mod(c.dev, rmiss_src, "rmiss");
+
+    VkDescriptorSetLayoutBinding b[2] = {
+        {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_RAYGEN_BIT_KHR, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_RAYGEN_BIT_KHR, nullptr},
+    };
+    VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, b};
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE; VK_CHK(vkCreateDescriptorSetLayout(c.dev, &dslci, nullptr, &dsl));
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl, 0, nullptr};
+    VkPipelineLayout pl = VK_NULL_HANDLE; VK_CHK(vkCreatePipelineLayout(c.dev, &plci, nullptr, &pl));
+
+    VkPipelineShaderStageCreateInfo st[3] = {
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_RAYGEN_BIT_KHR, mrgen, "main", nullptr},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_MISS_BIT_KHR, mrmiss, "main", nullptr},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, mrchit, "main", nullptr},
+    };
+    VkRayTracingShaderGroupCreateInfoKHR grps[3] = {
+        {VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR, nullptr, VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR, 0, VK_SHADER_UNUSED_KHR, VK_SHADER_UNUSED_KHR, VK_SHADER_UNUSED_KHR},
+        {VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR, nullptr, VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR, 1, VK_SHADER_UNUSED_KHR, VK_SHADER_UNUSED_KHR, VK_SHADER_UNUSED_KHR},
+        {VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR, nullptr, VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR, VK_SHADER_UNUSED_KHR, 2, VK_SHADER_UNUSED_KHR, VK_SHADER_UNUSED_KHR},
+    };
+    VkRayTracingPipelineCreateInfoKHR rtci{VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR, nullptr, 0, 3, st, 3, grps, 1, nullptr, nullptr, nullptr, pl, VK_NULL_HANDLE, -1};
+    VkPipeline rtp = VK_NULL_HANDLE;
+    VK_CHK(c.pfnCreateRTPipes(c.dev, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &rtci, nullptr, &rtp));
+
+    uint32_t hsz = c.rt_handle_sz;
+    uint32_t rgen_st = align_u32(hsz, c.rt_handle_align);
+    uint32_t miss_st = align_u32(hsz + 16u, c.rt_handle_align);
+    uint32_t hit_st  = align_u32(hsz + 16u, c.rt_handle_align);
+    uint32_t off_miss = align_u32(rgen_st, c.rt_base_align);
+    uint32_t off_hit  = align_u32(off_miss + miss_st, c.rt_base_align);
+    uint32_t sbt_tot  = off_hit + hit_st;
+    std::vector<uint8_t> handles(3u * hsz);
+    VK_CHK(c.pfnGetRTGroupHandles(c.dev, rtp, 0, 3, handles.size(), handles.data()));
+    std::vector<uint8_t> sbt_data(sbt_tot, 0);
+    memcpy(sbt_data.data() + 0, handles.data() + 0 * hsz, hsz);
+    memcpy(sbt_data.data() + off_miss, handles.data() + 1 * hsz, hsz);
+    float miss_bg[4] = {0.11f, 0.22f, 0.33f, 9.0f};
+    memcpy(sbt_data.data() + off_miss + hsz, miss_bg, 16);
+    memcpy(sbt_data.data() + off_hit, handles.data() + 2 * hsz, hsz);
+    float hit_tint[4] = {0.05f, 0.15f, 0.0f, 0.0f};
+    memcpy(sbt_data.data() + off_hit + hsz, hit_tint, 16);
+    BufObj sbt_buf = make_buf(c, sbt_tot, VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, sbt_data.data());
+
+    VkStridedDeviceAddressRegionKHR r_rgen{sbt_buf.bda, rgen_st, rgen_st};
+    VkStridedDeviceAddressRegionKHR r_miss{sbt_buf.bda + off_miss, miss_st, miss_st};
+    VkStridedDeviceAddressRegionKHR r_hit {sbt_buf.bda + off_hit,  hit_st,  hit_st};
+    VkStridedDeviceAddressRegionKHR r_call{0, 0, 0};
+
+    VkTraceRaysIndirectCommandKHR ind1{W, H, 1};
+    VkTraceRaysIndirectCommand2KHR ind2{
+        r_rgen.deviceAddress, r_rgen.size,
+        r_miss.deviceAddress, r_miss.size, r_miss.stride,
+        r_hit.deviceAddress,  r_hit.size,  r_hit.stride,
+        0, 0, 0, W, H, 1};
+    BufObj ind1_buf = make_buf(c, sizeof(ind1), VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, &ind1);
+    BufObj ind2_buf = make_buf(c, sizeof(ind2), VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, &ind2);
+
+    BufObj out0 = make_buf(c, W * H * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    BufObj out1 = make_buf(c, W * H * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    BufObj out2 = make_buf(c, W * H * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+
+    VkDescriptorPoolSize dps[2] = {{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 3}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3}};
+    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 3, 2, dps};
+    VkDescriptorPool dp = VK_NULL_HANDLE; VK_CHK(vkCreateDescriptorPool(c.dev, &dpci, nullptr, &dp));
+    VkDescriptorSetLayout dsls[3] = {dsl, dsl, dsl};
+    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dp, 3, dsls};
+    VkDescriptorSet dsets[3]{}; VK_CHK(vkAllocateDescriptorSets(c.dev, &dsai, dsets));
+    BufObj* outs[3] = {&out0, &out1, &out2};
+    for (int i = 0; i < 3; ++i) {
+        VkWriteDescriptorSetAccelerationStructureKHR was{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR, nullptr, 1, &tlas.as};
+        VkDescriptorBufferInfo dbi{outs[i]->buf, 0, outs[i]->sz};
+        VkWriteDescriptorSet w[2] = {
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, &was, dsets[i], 0, 0, 1, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets[i], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbi},
+        };
+        vkUpdateDescriptorSets(c.dev, 2, w, 0, nullptr);
+    }
+
+    VkCommandBuffer cmd = begin_one_time(c);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, rtp);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, pl, 0, 1, &dsets[0], 0, nullptr);
+    c.pfnCmdTraceRays(cmd, &r_rgen, &r_miss, &r_hit, &r_call, W, H, 1);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, pl, 0, 1, &dsets[1], 0, nullptr);
+    c.pfnCmdTraceRaysInd(cmd, &r_rgen, &r_miss, &r_hit, &r_call, ind1_buf.bda);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, pl, 0, 1, &dsets[2], 0, nullptr);
+    c.pfnCmdTraceRaysInd2(cmd, ind2_buf.bda);
+    end_and_wait(c, cmd);
+
+    const float* p0 = reinterpret_cast<const float*>(out0.ptr);
+    const float* p1 = reinterpret_cast<const float*>(out1.ptr);
+    const float* p2 = reinterpret_cast<const float*>(out2.ptr);
+    bool match1 = (memcmp(p0, p1, W * H * 16) == 0);
+    bool match2 = (memcmp(p0, p2, W * H * 16) == 0);
+    int hits = 0, misses = 0;
+    for (uint32_t i = 0; i < W * H; ++i) {
+        if (p0[i * 4 + 3] < 5.0f) hits++; else misses++;
+    }
+    printf("  rt_m1: as_sz=(%llu,%llu) blas_ptrs=%llu hits=%d misses=%d ind1_eq=%d ind2_eq=%d\n",
+           (unsigned long long)as_sz[0], (unsigned long long)as_sz[1], (unsigned long long)blas_ptrs,
+           hits, misses, (int)match1, (int)match2);
+    bool ok = (as_sz[0] > 0 && as_sz[1] > 0 && blas_ptrs == 2 && hits > 100 && misses > 100 && match1 && match2);
+    ok = gt_compare_f32("A3_02_rt_m1_trace", p0, W * H * 4, 1e-4f) && ok;
+    record_test("A3_02_rt_maintenance1", ok);
+
+    vkDestroyQueryPool(c.dev, qp_sz, nullptr); vkDestroyQueryPool(c.dev, qp_bp, nullptr);
+    vkDestroyPipeline(c.dev, rtp, nullptr); vkDestroyPipelineLayout(c.dev, pl, nullptr);
+    vkDestroyDescriptorPool(c.dev, dp, nullptr); vkDestroyDescriptorSetLayout(c.dev, dsl, nullptr);
+    vkDestroyShaderModule(c.dev, mrgen, nullptr); vkDestroyShaderModule(c.dev, mrchit, nullptr); vkDestroyShaderModule(c.dev, mrmiss, nullptr);
+    destroy_buf(c, sbt_buf); destroy_buf(c, ind1_buf); destroy_buf(c, ind2_buf);
+    destroy_buf(c, out0); destroy_buf(c, out1); destroy_buf(c, out2);
+    destroy_as(c, tlas); destroy_as(c, blas);
+}
+
+// ============================================================================
+// A3_03: VK_KHR_ray_tracing_position_fetch (RayQuery + RT Pipeline RCHIT)
+// ============================================================================
+static void test_a3_03_rt_position_fetch(VkCtx& c) {
+    const uint32_t W = 16, H = 16;
+    std::vector<float> tris = {
+        -0.9f, -0.7f, 1.5f,   0.1f, -0.4f, 2.0f,  -0.3f,  0.8f, 1.7f,
+         0.15f,-0.8f, 1.8f,   0.95f,-0.2f, 1.4f,   0.4f,  0.9f, 2.2f,
+    };
+    AsObj blas = build_blas_tris(c, tris,
+        VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_KHR);
+    VkAccelerationStructureInstanceKHR inst{};
+    inst.transform.matrix[0][0] = 1.0f; inst.transform.matrix[1][1] = 1.0f; inst.transform.matrix[2][2] = 1.0f;
+    inst.mask = 0xFF;
+    inst.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+    inst.accelerationStructureReference = blas.bda;
+    AsObj tlas = build_tlas_insts(c, {inst});
+
+    const char* rq_comp = R"(#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_ray_tracing_position_fetch : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
+layout(set = 0, binding = 1, std430) buffer OutBuf { vec4 res[]; };
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= 16u || gid.y >= 16u) return;
+    vec2 uv = (vec2(gid) + 0.5) / 16.0;
+    vec3 orig = vec3(uv * 2.0 - 1.0, 0.0);
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, tlas, gl_RayFlagsOpaqueEXT, 0xFF, orig, 0.01, vec3(0,0,1), 10.0);
+    while (rayQueryProceedEXT(rq)) {}
+    uint base = (gid.y * 16u + gid.x) * 3u;
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        vec3 pos[3];
+        rayQueryGetIntersectionTriangleVertexPositionsEXT(rq, true, pos);
+        res[base + 0u] = vec4(pos[0], 1.0);
+        res[base + 1u] = vec4(pos[1], 1.0);
+        res[base + 2u] = vec4(pos[2], 1.0);
+    } else {
+        res[base + 0u] = vec4(0.0);
+        res[base + 1u] = vec4(0.0);
+        res[base + 2u] = vec4(0.0);
+    }
+}
+)";
+    const char* rgen_src = R"(#version 460
+#extension GL_EXT_ray_tracing : require
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
+layout(set = 0, binding = 1, std430) buffer OutBuf { vec4 res[]; };
+struct PosPay { vec4 p0, p1, p2; };
+layout(location = 0) rayPayloadEXT PosPay pay;
+void main() {
+    vec2 uv = (vec2(gl_LaunchIDEXT.xy) + 0.5) / vec2(gl_LaunchSizeEXT.xy);
+    vec3 orig = vec3(uv * 2.0 - 1.0, 0.0);
+    pay.p0 = vec4(0.0); pay.p1 = vec4(0.0); pay.p2 = vec4(0.0);
+    traceRayEXT(tlas, gl_RayFlagsOpaqueEXT, 0xFF, 0, 0, 0, orig, 0.01, vec3(0,0,1), 10.0, 0);
+    uint base = (gl_LaunchIDEXT.y * gl_LaunchSizeEXT.x + gl_LaunchIDEXT.x) * 3u;
+    res[base + 0u] = pay.p0;
+    res[base + 1u] = pay.p1;
+    res[base + 2u] = pay.p2;
+}
+)";
+    const char* rchit_src = R"(#version 460
+#extension GL_EXT_ray_tracing : require
+#extension GL_EXT_ray_tracing_position_fetch : require
+struct PosPay { vec4 p0, p1, p2; };
+layout(location = 0) rayPayloadInEXT PosPay pay;
+void main() {
+    pay.p0 = vec4(gl_HitTriangleVertexPositionsEXT[0], 1.0);
+    pay.p1 = vec4(gl_HitTriangleVertexPositionsEXT[1], 1.0);
+    pay.p2 = vec4(gl_HitTriangleVertexPositionsEXT[2], 1.0);
+}
+)";
+    const char* rmiss_src = R"(#version 460
+#extension GL_EXT_ray_tracing : require
+struct PosPay { vec4 p0, p1, p2; };
+layout(location = 0) rayPayloadInEXT PosPay pay;
+void main() { pay.p0 = vec4(0.0); pay.p1 = vec4(0.0); pay.p2 = vec4(0.0); }
+)";
+    VkShaderModule mcomp = make_mod(c.dev, rq_comp, "comp");
+    VkShaderModule mrgen = make_mod(c.dev, rgen_src, "rgen");
+    VkShaderModule mrchit = make_mod(c.dev, rchit_src, "rchit");
+    VkShaderModule mrmiss = make_mod(c.dev, rmiss_src, "rmiss");
+
+    VkDescriptorSetLayoutBinding b[2] = {
+        {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_RAYGEN_BIT_KHR, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_RAYGEN_BIT_KHR, nullptr},
+    };
+    VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, b};
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE; VK_CHK(vkCreateDescriptorSetLayout(c.dev, &dslci, nullptr, &dsl));
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl, 0, nullptr};
+    VkPipelineLayout pl = VK_NULL_HANDLE; VK_CHK(vkCreatePipelineLayout(c.dev, &plci, nullptr, &pl));
+
+    VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, mcomp, "main", nullptr}, pl};
+    VkPipeline cp_rq = VK_NULL_HANDLE; VK_CHK(vkCreateComputePipelines(c.dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &cp_rq));
+
+    VkPipelineShaderStageCreateInfo st[3] = {
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_RAYGEN_BIT_KHR, mrgen, "main", nullptr},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_MISS_BIT_KHR, mrmiss, "main", nullptr},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, mrchit, "main", nullptr},
+    };
+    VkRayTracingShaderGroupCreateInfoKHR grps[3] = {
+        {VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR, nullptr, VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR, 0, VK_SHADER_UNUSED_KHR, VK_SHADER_UNUSED_KHR, VK_SHADER_UNUSED_KHR},
+        {VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR, nullptr, VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR, 1, VK_SHADER_UNUSED_KHR, VK_SHADER_UNUSED_KHR, VK_SHADER_UNUSED_KHR},
+        {VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR, nullptr, VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR, VK_SHADER_UNUSED_KHR, 2, VK_SHADER_UNUSED_KHR, VK_SHADER_UNUSED_KHR},
+    };
+    VkRayTracingPipelineCreateInfoKHR rtci{VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR, nullptr, 0, 3, st, 3, grps, 1, nullptr, nullptr, nullptr, pl, VK_NULL_HANDLE, -1};
+    VkPipeline rtp = VK_NULL_HANDLE; VK_CHK(c.pfnCreateRTPipes(c.dev, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &rtci, nullptr, &rtp));
+
+    uint32_t hsz = c.rt_handle_sz, hst = align_u32(hsz, c.rt_handle_align);
+    uint32_t off1 = align_u32(hst, c.rt_base_align), off2 = align_u32(off1 + hst, c.rt_base_align);
+    std::vector<uint8_t> handles(3u * hsz), sbt_data(off2 + hst, 0);
+    VK_CHK(c.pfnGetRTGroupHandles(c.dev, rtp, 0, 3, handles.size(), handles.data()));
+    memcpy(sbt_data.data(), handles.data(), hsz);
+    memcpy(sbt_data.data() + off1, handles.data() + hsz, hsz);
+    memcpy(sbt_data.data() + off2, handles.data() + 2 * hsz, hsz);
+    BufObj sbt_buf = make_buf(c, sbt_data.size(), VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, sbt_data.data());
+    VkStridedDeviceAddressRegionKHR r_rgen{sbt_buf.bda, hst, hst}, r_miss{sbt_buf.bda + off1, hst, hst}, r_hit{sbt_buf.bda + off2, hst, hst}, r_call{};
+
+    BufObj out_rq = make_buf(c, W * H * 3 * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    BufObj out_rt = make_buf(c, W * H * 3 * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    VkDescriptorPoolSize dps[2] = {{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 2}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2}};
+    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 2, 2, dps};
+    VkDescriptorPool dp = VK_NULL_HANDLE; VK_CHK(vkCreateDescriptorPool(c.dev, &dpci, nullptr, &dp));
+    VkDescriptorSetLayout dsls[2] = {dsl, dsl};
+    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dp, 2, dsls};
+    VkDescriptorSet dsets[2]{}; VK_CHK(vkAllocateDescriptorSets(c.dev, &dsai, dsets));
+    BufObj* outs[2] = {&out_rq, &out_rt};
+    for (int i = 0; i < 2; ++i) {
+        VkWriteDescriptorSetAccelerationStructureKHR was{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR, nullptr, 1, &tlas.as};
+        VkDescriptorBufferInfo dbi{outs[i]->buf, 0, outs[i]->sz};
+        VkWriteDescriptorSet w[2] = {
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, &was, dsets[i], 0, 0, 1, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets[i], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbi},
+        };
+        vkUpdateDescriptorSets(c.dev, 2, w, 0, nullptr);
+    }
+
+    VkCommandBuffer cmd = begin_one_time(c);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cp_rq);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &dsets[0], 0, nullptr);
+    vkCmdDispatch(cmd, W / 8, H / 8, 1);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, rtp);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, pl, 0, 1, &dsets[1], 0, nullptr);
+    c.pfnCmdTraceRays(cmd, &r_rgen, &r_miss, &r_hit, &r_call, W, H, 1);
+    end_and_wait(c, cmd);
+
+    const float* frq = reinterpret_cast<const float*>(out_rq.ptr);
+    const float* frt = reinterpret_cast<const float*>(out_rt.ptr);
+    bool rq_rt_eq = (memcmp(frq, frt, W * H * 3 * 16) == 0);
+    int hit_cnt = 0;
+    for (uint32_t i = 0; i < W * H; ++i) if (frq[i * 12 + 3] > 0.5f) hit_cnt++;
+    printf("  pos_fetch: hits=%d/%u rq_eq_rt=%d\n", hit_cnt, W * H, (int)rq_rt_eq);
+    bool ok = (hit_cnt > 40 && rq_rt_eq);
+    ok = gt_compare_f32("A3_03_posfetch_rq", frq, W * H * 12, 1e-6f) && ok;
+    ok = gt_compare_f32("A3_03_posfetch_rt", frt, W * H * 12, 1e-6f) && ok;
+    record_test("A3_03_rt_position_fetch", ok);
+
+    vkDestroyPipeline(c.dev, cp_rq, nullptr); vkDestroyPipeline(c.dev, rtp, nullptr);
+    vkDestroyPipelineLayout(c.dev, pl, nullptr);
+    vkDestroyDescriptorPool(c.dev, dp, nullptr); vkDestroyDescriptorSetLayout(c.dev, dsl, nullptr);
+    vkDestroyShaderModule(c.dev, mcomp, nullptr); vkDestroyShaderModule(c.dev, mrgen, nullptr);
+    vkDestroyShaderModule(c.dev, mrchit, nullptr); vkDestroyShaderModule(c.dev, mrmiss, nullptr);
+    destroy_buf(c, sbt_buf); destroy_buf(c, out_rq); destroy_buf(c, out_rt);
+    destroy_as(c, tlas); destroy_as(c, blas);
+}
+
+// ============================================================================
+// A3_04: VK_EXT_opacity_micromap (subdiv 1 & 2 Bird-Curve 0xA659, 4-state + Force2State, Special -1..-4)
+// ============================================================================
+static void test_a3_04_opacity_micromap(VkCtx& c) {
+    const uint32_t W = 32, H = 32;
+    struct MmObj { VkMicromapEXT mm = VK_NULL_HANDLE; BufObj buf; };
+    auto build_mm = [&](const std::vector<VkMicromapUsageEXT>& usages,
+                        const std::vector<VkMicromapTriangleEXT>& tris_mm,
+                        const std::vector<uint8_t>& raw_data, bool host_build) -> MmObj {
+        VkMicromapBuildInfoEXT bi{VK_STRUCTURE_TYPE_MICROMAP_BUILD_INFO_EXT};
+        bi.type = VK_MICROMAP_TYPE_OPACITY_MICROMAP_EXT;
+        bi.flags = VK_BUILD_MICROMAP_ALLOW_COMPACTION_BIT_EXT;
+        bi.mode = VK_BUILD_MICROMAP_MODE_BUILD_EXT;
+        bi.usageCountsCount = (uint32_t)usages.size();
+        bi.pUsageCounts = usages.data();
+        VkMicromapBuildSizesInfoEXT bsz{VK_STRUCTURE_TYPE_MICROMAP_BUILD_SIZES_INFO_EXT};
+        c.pfnGetMMBuildSizes(c.dev, host_build ? VK_ACCELERATION_STRUCTURE_BUILD_TYPE_HOST_KHR : VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bi, &bsz);
+
+        MmObj out{};
+        out.buf = make_buf(c, std::max<VkDeviceSize>(bsz.micromapSize, 256),
+            VK_BUFFER_USAGE_MICROMAP_STORAGE_BIT_EXT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+        VkMicromapCreateInfoEXT mci{VK_STRUCTURE_TYPE_MICROMAP_CREATE_INFO_EXT};
+        mci.buffer = out.buf.buf; mci.size = bsz.micromapSize; mci.type = VK_MICROMAP_TYPE_OPACITY_MICROMAP_EXT;
+        VK_CHK(c.pfnCreateMM(c.dev, &mci, nullptr, &out.mm));
+        bi.dstMicromap = out.mm;
+        bi.triangleArrayStride = sizeof(VkMicromapTriangleEXT);
+
+        if (host_build) {
+            std::vector<uint8_t> scr(std::max<size_t>((size_t)bsz.buildScratchSize, 4096) + 256, 0);
+            bi.data.hostAddress = raw_data.data();
+            bi.triangleArray.hostAddress = tris_mm.data();
+            bi.scratchData.hostAddress = (void*)(((uintptr_t)scr.data() + 255u) & ~255ull);
+            VK_CHK(c.pfnBuildMM(c.dev, VK_NULL_HANDLE, 1, &bi));
+        } else {
+            BufObj dbuf = make_buf(c, std::max<size_t>(raw_data.size(), 16),
+                VK_BUFFER_USAGE_MICROMAP_BUILD_INPUT_READ_ONLY_BIT_EXT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, raw_data.data());
+            BufObj tbuf = make_buf(c, tris_mm.size() * sizeof(VkMicromapTriangleEXT),
+                VK_BUFFER_USAGE_MICROMAP_BUILD_INPUT_READ_ONLY_BIT_EXT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, tris_mm.data());
+            BufObj scr = make_buf(c, std::max<VkDeviceSize>(bsz.buildScratchSize, 4096) + 256,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+            bi.data.deviceAddress = dbuf.bda;
+            bi.triangleArray.deviceAddress = tbuf.bda;
+            bi.scratchData.deviceAddress = (scr.bda + 255ull) & ~255ull;
+            VkCommandBuffer cmd = begin_one_time(c);
+            c.pfnCmdBuildMM(cmd, 1, &bi);
+            end_and_wait(c, cmd);
+            destroy_buf(c, scr); destroy_buf(c, tbuf); destroy_buf(c, dbuf);
+        }
+        return out;
+    };
+
+    std::vector<uint8_t> mm_bytes = {
+        0x0Au, 0x00u, 0x00u, 0x00u,
+        0x59u, 0xA6u, 0x00u, 0x00u,
+        0xE4u, 0x00u, 0x00u, 0x00u,
+    };
+    std::vector<VkMicromapTriangleEXT> mm_tris = {
+        {0u, 1u, VK_OPACITY_MICROMAP_FORMAT_2_STATE_EXT},
+        {4u, 2u, VK_OPACITY_MICROMAP_FORMAT_2_STATE_EXT},
+        {8u, 1u, VK_OPACITY_MICROMAP_FORMAT_4_STATE_EXT},
+    };
+    std::vector<VkMicromapUsageEXT> mm_usages = {
+        {1u, 1u, VK_OPACITY_MICROMAP_FORMAT_2_STATE_EXT},
+        {1u, 2u, VK_OPACITY_MICROMAP_FORMAT_2_STATE_EXT},
+        {1u, 1u, VK_OPACITY_MICROMAP_FORMAT_4_STATE_EXT},
+    };
+    MmObj mm_dev  = build_mm(mm_usages, mm_tris, mm_bytes, false);
+    MmObj mm_host = build_mm(mm_usages, mm_tris, mm_bytes, c.has_omm_host_cmds);
+
+    VkQueryPoolCreateInfo mqci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_MICROMAP_COMPACTED_SIZE_EXT, 1, 0};
+    VkQueryPool mqp = VK_NULL_HANDLE;
+    uint64_t mm_ser_sz = 1;
+    VkResult mqr = vkCreateQueryPool(c.dev, &mqci, nullptr, &mqp);
+    if (mqr == VK_SUCCESS && mqp != VK_NULL_HANDLE) {
+        VkCommandBuffer cmd = begin_one_time(c);
+        vkCmdResetQueryPool(cmd, mqp, 0, 1);
+        c.pfnCmdWriteMMProps(cmd, 1, &mm_dev.mm, VK_QUERY_TYPE_MICROMAP_COMPACTED_SIZE_EXT, mqp, 0);
+        end_and_wait(c, cmd);
+        mm_ser_sz = 0;
+        VK_CHK(vkGetQueryPoolResults(c.dev, mqp, 0, 1, sizeof(mm_ser_sz), &mm_ser_sz, sizeof(mm_ser_sz), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+    } else {
+        printf("  [NOTE] vkCreateQueryPool(MICROMAP_COMPACTED_SIZE_EXT) returned %d on this ICD\n", (int)mqr);
+    }
+
+    std::vector<float> omm_verts = {
+        -0.95f, -0.95f, 1.0f,  -0.05f, -0.95f, 1.0f,  -0.50f, -0.05f, 1.0f,
+         0.05f, -0.95f, 1.0f,   0.95f, -0.95f, 1.0f,   0.50f, -0.05f, 1.0f,
+        -0.95f,  0.05f, 1.0f,  -0.05f,  0.05f, 1.0f,  -0.50f,  0.95f, 1.0f,
+         0.05f,  0.05f, 1.0f,   0.25f,  0.05f, 1.0f,   0.15f,  0.95f, 1.0f,
+         0.27f,  0.05f, 1.0f,   0.47f,  0.05f, 1.0f,   0.37f,  0.95f, 1.0f,
+         0.49f,  0.05f, 1.0f,   0.69f,  0.05f, 1.0f,   0.59f,  0.95f, 1.0f,
+         0.71f,  0.05f, 1.0f,   0.95f,  0.05f, 1.0f,   0.83f,  0.95f, 1.0f,
+    };
+    int16_t idx_arr[7] = {
+        0, 1, 2,
+        (int16_t)VK_OPACITY_MICROMAP_SPECIAL_INDEX_FULLY_TRANSPARENT_EXT,
+        (int16_t)VK_OPACITY_MICROMAP_SPECIAL_INDEX_FULLY_OPAQUE_EXT,
+        (int16_t)VK_OPACITY_MICROMAP_SPECIAL_INDEX_FULLY_UNKNOWN_TRANSPARENT_EXT,
+        (int16_t)VK_OPACITY_MICROMAP_SPECIAL_INDEX_FULLY_UNKNOWN_OPAQUE_EXT,
+    };
+    BufObj idx_buf = make_buf(c, sizeof(idx_arr),
+        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, idx_arr);
+
+    VkMicromapUsageEXT blas_usages[3] = {
+        {1u, 1u, VK_OPACITY_MICROMAP_FORMAT_2_STATE_EXT},
+        {1u, 2u, VK_OPACITY_MICROMAP_FORMAT_2_STATE_EXT},
+        {1u, 1u, VK_OPACITY_MICROMAP_FORMAT_4_STATE_EXT},
+    };
+    VkAccelerationStructureTrianglesOpacityMicromapEXT omm_ext_dev{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_TRIANGLES_OPACITY_MICROMAP_EXT};
+    omm_ext_dev.indexType = VK_INDEX_TYPE_UINT16;
+    omm_ext_dev.indexBuffer.deviceAddress = idx_buf.bda;
+    omm_ext_dev.indexStride = sizeof(int16_t);
+    omm_ext_dev.baseTriangle = 0;
+    omm_ext_dev.usageCountsCount = 3;
+    omm_ext_dev.pUsageCounts = blas_usages;
+    omm_ext_dev.micromap = mm_dev.mm;
+
+    VkAccelerationStructureTrianglesOpacityMicromapEXT omm_ext_host = omm_ext_dev;
+    omm_ext_host.micromap = mm_host.mm;
+
+    AsObj blas_dev  = build_blas_tris(c, omm_verts, VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR, 0, &omm_ext_dev);
+    AsObj blas_host = build_blas_tris(c, omm_verts, VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR, 0, &omm_ext_host);
+
+    VkAccelerationStructureInstanceKHR inst_d{};
+    inst_d.transform.matrix[0][0] = 1.0f; inst_d.transform.matrix[1][1] = 1.0f; inst_d.transform.matrix[2][2] = 1.0f;
+    inst_d.mask = 0xFF; inst_d.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+    inst_d.accelerationStructureReference = blas_dev.bda;
+    VkAccelerationStructureInstanceKHR inst_h = inst_d;
+    inst_h.accelerationStructureReference = blas_host.bda;
+    AsObj tlas_dev  = build_tlas_insts(c, {inst_d});
+    AsObj tlas_host = build_tlas_insts(c, {inst_h});
+
+    const char* rq_omm = R"(#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_opacity_micromap : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
+layout(set = 0, binding = 1, std430) buffer OutBuf { uint res[]; };
+layout(push_constant) uniform PC { uint rflags; } pc;
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= 32u || gid.y >= 32u) return;
+    vec2 uv = (vec2(gid) + 0.5) / 32.0;
+    vec3 orig = vec3(uv * 2.0 - 1.0, 0.0);
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, tlas, pc.rflags, 0xFF, orig, 0.01, vec3(0,0,1), 10.0);
+    uint cand_hits = 0u;
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            cand_hits++;
+            rayQueryConfirmIntersectionEXT(rq);
+        }
+    }
+    uint hit = (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) ? 1u : 0u;
+    uint pid = hit != 0u ? uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true)) : 0xFu;
+    res[gid.y * 32u + gid.x] = (hit << 8u) | (cand_hits << 4u) | (pid & 0xFu);
+}
+)";
+    VkShaderModule mcomp = make_mod(c.dev, rq_omm, "comp");
+    VkDescriptorSetLayoutBinding b[2] = {
+        {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    };
+    VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, b};
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE; VK_CHK(vkCreateDescriptorSetLayout(c.dev, &dslci, nullptr, &dsl));
+    VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 4};
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl, 1, &pcr};
+    VkPipelineLayout pl = VK_NULL_HANDLE; VK_CHK(vkCreatePipelineLayout(c.dev, &plci, nullptr, &pl));
+    VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, mcomp, "main", nullptr}, pl};
+    VkPipeline pipe = VK_NULL_HANDLE; VK_CHK(vkCreateComputePipelines(c.dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipe));
+
+    BufObj out_norm = make_buf(c, W * H * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    BufObj out_f2s  = make_buf(c, W * H * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    BufObj out_host = make_buf(c, W * H * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+
+    VkDescriptorPoolSize dps[2] = {{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 3}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3}};
+    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 3, 2, dps};
+    VkDescriptorPool dp = VK_NULL_HANDLE; VK_CHK(vkCreateDescriptorPool(c.dev, &dpci, nullptr, &dp));
+    VkDescriptorSetLayout dsls[3] = {dsl, dsl, dsl};
+    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dp, 3, dsls};
+    VkDescriptorSet dsets[3]{}; VK_CHK(vkAllocateDescriptorSets(c.dev, &dsai, dsets));
+    VkAccelerationStructureKHR tlas_arr[3] = {tlas_dev.as, tlas_dev.as, tlas_host.as};
+    BufObj* out_arr[3] = {&out_norm, &out_f2s, &out_host};
+    for (int i = 0; i < 3; ++i) {
+        VkWriteDescriptorSetAccelerationStructureKHR was{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR, nullptr, 1, &tlas_arr[i]};
+        VkDescriptorBufferInfo dbi{out_arr[i]->buf, 0, out_arr[i]->sz};
+        VkWriteDescriptorSet w[2] = {
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, &was, dsets[i], 0, 0, 1, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets[i], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbi},
+        };
+        vkUpdateDescriptorSets(c.dev, 2, w, 0, nullptr);
+    }
+
+    VkCommandBuffer cmd = begin_one_time(c);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    uint32_t fl0 = 0u, fl_f2s = 0x400u;
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &dsets[0], 0, nullptr);
+    vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &fl0);
+    vkCmdDispatch(cmd, W / 8, H / 8, 1);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &dsets[1], 0, nullptr);
+    vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &fl_f2s);
+    vkCmdDispatch(cmd, W / 8, H / 8, 1);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &dsets[2], 0, nullptr);
+    vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &fl0);
+    vkCmdDispatch(cmd, W / 8, H / 8, 1);
+    end_and_wait(c, cmd);
+
+    const uint32_t* rn = reinterpret_cast<const uint32_t*>(out_norm.ptr);
+    const uint32_t* rf = reinterpret_cast<const uint32_t*>(out_f2s.ptr);
+    const uint32_t* rh = reinterpret_cast<const uint32_t*>(out_host.ptr);
+    bool dev_eq_host = (memcmp(rn, rh, W * H * 4) == 0);
+    int n_op = 0, n_cand = 0, f2s_cand = 0;
+    for (uint32_t i = 0; i < W * H; ++i) {
+        if ((rn[i] >> 8) & 1u) { if ((rn[i] >> 4) & 0xFu) n_cand++; else n_op++; }
+        if ((rf[i] >> 4) & 0xFu) f2s_cand++;
+    }
+    printf("  omm: ser_sz=%llu dev_eq_host=%d norm=(op=%d,cand=%d) force2state_cand=%d (expect 0)\n",
+           (unsigned long long)mm_ser_sz, (int)dev_eq_host, n_op, n_cand, f2s_cand);
+    bool ok = (mm_ser_sz > 0 && dev_eq_host && n_op > 50 && n_cand > 20 && f2s_cand == 0);
+    ok = gt_compare_u32("A3_04_omm_norm", rn, W * H) && ok;
+    ok = gt_compare_u32("A3_04_omm_force2state", rf, W * H) && ok;
+    record_test("A3_04_opacity_micromap", ok);
+
+    if (mqp) vkDestroyQueryPool(c.dev, mqp, nullptr);
+    vkDestroyPipeline(c.dev, pipe, nullptr); vkDestroyPipelineLayout(c.dev, pl, nullptr);
+    vkDestroyDescriptorPool(c.dev, dp, nullptr); vkDestroyDescriptorSetLayout(c.dev, dsl, nullptr);
+    vkDestroyShaderModule(c.dev, mcomp, nullptr);
+    destroy_buf(c, out_norm); destroy_buf(c, out_f2s); destroy_buf(c, out_host); destroy_buf(c, idx_buf);
+    destroy_as(c, tlas_dev); destroy_as(c, tlas_host); destroy_as(c, blas_dev); destroy_as(c, blas_host);
+    c.pfnDestroyMM(c.dev, mm_dev.mm, nullptr); destroy_buf(c, mm_dev.buf);
+    c.pfnDestroyMM(c.dev, mm_host.mm, nullptr); destroy_buf(c, mm_host.buf);
+}
+
+// ============================================================================
+// A3_05: VK_NV_ray_tracing_invocation_reorder (hitObjectNV + reorderThreadNV + ExecuteShader)
+// ============================================================================
+static void test_a3_05_rt_invocation_reorder(VkCtx& c) {
+    const uint32_t W = 32, H = 32;
+    std::vector<float> tris = {
+        -0.85f, -0.85f, 1.5f,   0.15f, -0.85f, 1.5f,  -0.35f, 0.85f, 1.5f,
+         0.05f, -0.60f, 2.0f,   0.90f, -0.60f, 2.0f,   0.45f, 0.80f, 2.0f,
+    };
+    AsObj blas = build_blas_tris(c, tris);
+    VkAccelerationStructureInstanceKHR insts[2]{};
+    for (int i = 0; i < 2; ++i) {
+        insts[i].transform.matrix[0][0] = 1.0f;
+        insts[i].transform.matrix[1][1] = 1.0f;
+        insts[i].transform.matrix[2][2] = 1.0f;
+        insts[i].transform.matrix[0][3] = (i == 0) ? -0.1f : 0.1f;
+        insts[i].transform.matrix[2][3] = (i == 0) ? 0.0f : 0.35f;
+        insts[i].instanceCustomIndex = (i == 0) ? 3u : 7u;
+        insts[i].mask = 0xFF;
+        insts[i].flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+        insts[i].accelerationStructureReference = blas.bda;
+    }
+    AsObj tlas = build_tlas_insts(c, {insts[0], insts[1]});
+
+    const char* rgen_ser = R"(#version 460
+#extension GL_EXT_ray_tracing : require
+#extension GL_NV_shader_invocation_reorder : require
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
+layout(set = 0, binding = 1, std430) buffer OutBuf { vec4 px[]; };
+layout(location = 0) rayPayloadEXT vec4 pay;
+void main() {
+    vec2 uv = (vec2(gl_LaunchIDEXT.xy) + 0.5) / vec2(gl_LaunchSizeEXT.xy);
+    vec3 orig = vec3(uv * 2.0 - 1.0, 0.0);
+    hitObjectNV hObj;
+    hitObjectRecordEmptyNV(hObj);
+    float was_empty = hitObjectIsEmptyNV(hObj) ? 1.0 : 0.0;
+    hitObjectTraceRayNV(hObj, tlas, gl_RayFlagsOpaqueEXT, 0xFF, 0, 0, 0, orig, 0.01, vec3(0,0,1), 10.0, 0);
+    uint hint = 0u;
+    float meta = 0.0;
+    if (hitObjectIsHitNV(hObj)) {
+        uint ci = hitObjectGetInstanceCustomIndexNV(hObj);
+        uint pi = hitObjectGetPrimitiveIndexNV(hObj);
+        hint = ci + pi + 1u;
+        meta = float(ci * 10u + pi) + was_empty * 0.5;
+    } else if (hitObjectIsMissNV(hObj)) {
+        meta = -1.0 * was_empty;
+    }
+    reorderThreadNV(hObj, hint, 4u);
+    pay = vec4(0.0);
+    hitObjectExecuteShaderNV(hObj, 0);
+    px[gl_LaunchIDEXT.y * gl_LaunchSizeEXT.x + gl_LaunchIDEXT.x] = vec4(pay.rgb, meta);
+}
+)";
+    const char* rchit_ser = R"(#version 460
+#extension GL_EXT_ray_tracing : require
+layout(location = 0) rayPayloadInEXT vec4 pay;
+hitAttributeEXT vec2 bary;
+void main() {
+    pay = vec4(bary.x, bary.y, float(gl_InstanceCustomIndexEXT) * 0.1 + gl_HitTEXT * 0.1, 1.0);
+}
+)";
+    const char* rmiss_ser = R"(#version 460
+#extension GL_EXT_ray_tracing : require
+layout(location = 0) rayPayloadInEXT vec4 pay;
+void main() { pay = vec4(0.25, 0.5, 0.75, 0.0); }
+)";
+    VkShaderModule mrgen = make_mod(c.dev, rgen_ser, "rgen");
+    VkShaderModule mrchit = make_mod(c.dev, rchit_ser, "rchit");
+    VkShaderModule mrmiss = make_mod(c.dev, rmiss_ser, "rmiss");
+
+    VkDescriptorSetLayoutBinding b[2] = {
+        {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_RAYGEN_BIT_KHR, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_RAYGEN_BIT_KHR, nullptr},
+    };
+    VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, b};
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE; VK_CHK(vkCreateDescriptorSetLayout(c.dev, &dslci, nullptr, &dsl));
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl, 0, nullptr};
+    VkPipelineLayout pl = VK_NULL_HANDLE; VK_CHK(vkCreatePipelineLayout(c.dev, &plci, nullptr, &pl));
+
+    VkPipelineShaderStageCreateInfo st[3] = {
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_RAYGEN_BIT_KHR, mrgen, "main", nullptr},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_MISS_BIT_KHR, mrmiss, "main", nullptr},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, mrchit, "main", nullptr},
+    };
+    VkRayTracingShaderGroupCreateInfoKHR grps[3] = {
+        {VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR, nullptr, VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR, 0, VK_SHADER_UNUSED_KHR, VK_SHADER_UNUSED_KHR, VK_SHADER_UNUSED_KHR},
+        {VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR, nullptr, VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR, 1, VK_SHADER_UNUSED_KHR, VK_SHADER_UNUSED_KHR, VK_SHADER_UNUSED_KHR},
+        {VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR, nullptr, VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR, VK_SHADER_UNUSED_KHR, 2, VK_SHADER_UNUSED_KHR, VK_SHADER_UNUSED_KHR},
+    };
+    VkRayTracingPipelineCreateInfoKHR rtci{VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR, nullptr, 0, 3, st, 3, grps, 1, nullptr, nullptr, nullptr, pl, VK_NULL_HANDLE, -1};
+    VkPipeline rtp = VK_NULL_HANDLE; VK_CHK(c.pfnCreateRTPipes(c.dev, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &rtci, nullptr, &rtp));
+
+    uint32_t hsz = c.rt_handle_sz, hst = align_u32(hsz, c.rt_handle_align);
+    uint32_t off1 = align_u32(hst, c.rt_base_align), off2 = align_u32(off1 + hst, c.rt_base_align);
+    std::vector<uint8_t> handles(3u * hsz), sbt_data(off2 + hst, 0);
+    VK_CHK(c.pfnGetRTGroupHandles(c.dev, rtp, 0, 3, handles.size(), handles.data()));
+    memcpy(sbt_data.data(), handles.data(), hsz);
+    memcpy(sbt_data.data() + off1, handles.data() + hsz, hsz);
+    memcpy(sbt_data.data() + off2, handles.data() + 2 * hsz, hsz);
+    BufObj sbt_buf = make_buf(c, sbt_data.size(), VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, sbt_data.data());
+    VkStridedDeviceAddressRegionKHR r_rgen{sbt_buf.bda, hst, hst}, r_miss{sbt_buf.bda + off1, hst, hst}, r_hit{sbt_buf.bda + off2, hst, hst}, r_call{};
+
+    BufObj out_buf = make_buf(c, W * H * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    VkDescriptorPoolSize dps[2] = {{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
+    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 2, dps};
+    VkDescriptorPool dp = VK_NULL_HANDLE; VK_CHK(vkCreateDescriptorPool(c.dev, &dpci, nullptr, &dp));
+    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dp, 1, &dsl};
+    VkDescriptorSet ds = VK_NULL_HANDLE; VK_CHK(vkAllocateDescriptorSets(c.dev, &dsai, &ds));
+    VkWriteDescriptorSetAccelerationStructureKHR was{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR, nullptr, 1, &tlas.as};
+    VkDescriptorBufferInfo dbi{out_buf.buf, 0, out_buf.sz};
+    VkWriteDescriptorSet w[2] = {
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, &was, ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbi},
+    };
+    vkUpdateDescriptorSets(c.dev, 2, w, 0, nullptr);
+
+    VkCommandBuffer cmd = begin_one_time(c);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, rtp);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, pl, 0, 1, &ds, 0, nullptr);
+    c.pfnCmdTraceRays(cmd, &r_rgen, &r_miss, &r_hit, &r_call, W, H, 1);
+    end_and_wait(c, cmd);
+
+    const float* pf = reinterpret_cast<const float*>(out_buf.ptr);
+    int hits = 0, misses = 0;
+    for (uint32_t i = 0; i < W * H; ++i) {
+        if (pf[i * 4 + 3] > 0.0f) hits++; else if (pf[i * 4 + 3] == -1.0f) misses++;
+    }
+    printf("  ser: hits=%d misses=%d (total=%u)\n", hits, misses, W * H);
+    bool ok = (hits > 100 && misses > 100 && (hits + misses == (int)(W * H)));
+    ok = gt_compare_f32("A3_05_ser_hitobj", pf, W * H * 4, 1e-4f) && ok;
+    record_test("A3_05_rt_invocation_reorder", ok);
+
+    vkDestroyPipeline(c.dev, rtp, nullptr); vkDestroyPipelineLayout(c.dev, pl, nullptr);
+    vkDestroyDescriptorPool(c.dev, dp, nullptr); vkDestroyDescriptorSetLayout(c.dev, dsl, nullptr);
+    vkDestroyShaderModule(c.dev, mrgen, nullptr); vkDestroyShaderModule(c.dev, mrchit, nullptr); vkDestroyShaderModule(c.dev, mrmiss, nullptr);
+    destroy_buf(c, sbt_buf); destroy_buf(c, out_buf);
+    destroy_as(c, tlas); destroy_as(c, blas);
+}
+
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--dump-gt") == 0 && i + 1 < argc) { g_dump_dir = argv[++i]; ensure_dir(g_dump_dir); }
@@ -2736,6 +3851,15 @@ int main(int argc, char** argv) {
         VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME,
         VK_EXT_BLEND_OPERATION_ADVANCED_EXTENSION_NAME,
         VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME,
+        VK_EXT_MESH_SHADER_EXTENSION_NAME,
+        VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
+        VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
+        VK_KHR_RAY_QUERY_EXTENSION_NAME,
+        VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME,
+        VK_KHR_RAY_TRACING_MAINTENANCE_1_EXTENSION_NAME,
+        VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME,
+        VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME,
+        VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME,
     };
     uint32_t ext_cnt = 0;
     VK_CHK(vkEnumerateDeviceExtensionProperties(c.pd, nullptr, &ext_cnt, nullptr));
@@ -2747,8 +3871,12 @@ int main(int argc, char** argv) {
         if (!found) { fprintf(stderr, "MISSING REQUIRED EXTENSION: %s\n", req); return 2; }
     }
 
-    // Query Wave A2 properties
-    VkPhysicalDeviceBlendOperationAdvancedPropertiesEXT p_adv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BLEND_OPERATION_ADVANCED_PROPERTIES_EXT, nullptr};
+    // Query Wave A2 + Wave A3 properties
+    VkPhysicalDeviceRayTracingInvocationReorderPropertiesNV p_ser{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_PROPERTIES_NV, nullptr};
+    VkPhysicalDeviceOpacityMicromapPropertiesEXT p_omm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_PROPERTIES_EXT, &p_ser};
+    VkPhysicalDeviceRayTracingPipelinePropertiesKHR p_rtp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR, &p_omm};
+    VkPhysicalDeviceMeshShaderPropertiesEXT p_ms{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT, &p_rtp};
+    VkPhysicalDeviceBlendOperationAdvancedPropertiesEXT p_adv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BLEND_OPERATION_ADVANCED_PROPERTIES_EXT, &p_ms};
     VkPhysicalDeviceFragmentShadingRatePropertiesKHR p_vrs{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_PROPERTIES_KHR, &p_adv};
     VkPhysicalDeviceSampleLocationsPropertiesEXT p_sl{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT, &p_vrs};
     VkPhysicalDeviceConservativeRasterizationPropertiesEXT p_cr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONSERVATIVE_RASTERIZATION_PROPERTIES_EXT, &p_sl};
@@ -2757,6 +3885,9 @@ int main(int argc, char** argv) {
     c.has_cons_under = (p_cr.primitiveUnderestimation == VK_TRUE);
     c.has_cons_fully_cov = (p_cr.fullyCoveredFragmentShaderInputVariable == VK_TRUE);
     c.max_cons_extra = p_cr.maxExtraPrimitiveOverestimationSize;
+    c.rt_handle_sz = p_rtp.shaderGroupHandleSize ? p_rtp.shaderGroupHandleSize : 32u;
+    c.rt_handle_align = p_rtp.shaderGroupHandleAlignment ? p_rtp.shaderGroupHandleAlignment : 32u;
+    c.rt_base_align = p_rtp.shaderGroupBaseAlignment ? p_rtp.shaderGroupBaseAlignment : 64u;
     printf("  a2_props: cons=(over=%.4f maxEx=%.2f under=%u fullCov=%u) sloc=(cnt=0x%x var=%u) vrs=(max=%ux%u tex=%ux%u..%ux%u) adv=(all=%u corr=%u)\n",
            p_cr.primitiveOverestimationSize, p_cr.maxExtraPrimitiveOverestimationSize, p_cr.primitiveUnderestimation, p_cr.fullyCoveredFragmentShaderInputVariable,
            p_sl.sampleLocationSampleCounts, p_sl.variableSampleLocations,
@@ -2764,9 +3895,22 @@ int main(int argc, char** argv) {
            p_vrs.minFragmentShadingRateAttachmentTexelSize.width, p_vrs.minFragmentShadingRateAttachmentTexelSize.height,
            p_vrs.maxFragmentShadingRateAttachmentTexelSize.width, p_vrs.maxFragmentShadingRateAttachmentTexelSize.height,
            p_adv.advancedBlendAllOperations, p_adv.advancedBlendCorrelatedOverlap);
+    printf("  a3_props: mesh=(maxV=%u maxP=%u pay=%u) rt=(hsz=%u halign=%u balign=%u) omm=(s2=%u s4=%u) ser_hint=%u\n",
+           p_ms.maxMeshOutputVertices, p_ms.maxMeshOutputPrimitives, p_ms.maxTaskPayloadSize,
+           c.rt_handle_sz, c.rt_handle_align, c.rt_base_align,
+           p_omm.maxOpacity2StateSubdivisionLevel, p_omm.maxOpacity4StateSubdivisionLevel,
+           (unsigned)p_ser.rayTracingInvocationReorderReorderingHint);
 
-    // Query & verify Wave A1 + Wave A2 feature structs
-    VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR f_lr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR, nullptr};
+    // Query & verify Wave A1 + Wave A2 + Wave A3 feature structs
+    VkPhysicalDeviceRayTracingInvocationReorderFeaturesNV f_ser{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV, nullptr};
+    VkPhysicalDeviceOpacityMicromapFeaturesEXT f_omm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT, &f_ser};
+    VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR f_rpf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR, &f_omm};
+    VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR f_rm1{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_MAINTENANCE_1_FEATURES_KHR, &f_rpf};
+    VkPhysicalDeviceRayTracingPipelineFeaturesKHR f_rtp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR, &f_rm1};
+    VkPhysicalDeviceRayQueryFeaturesKHR f_rq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR, &f_rtp};
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR f_as{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, &f_rq};
+    VkPhysicalDeviceMeshShaderFeaturesEXT f_ms{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT, &f_as};
+    VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR f_lr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR, &f_ms};
     VkPhysicalDeviceBlendOperationAdvancedFeaturesEXT f_adv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BLEND_OPERATION_ADVANCED_FEATURES_EXT, &f_lr};
     VkPhysicalDeviceFragmentShadingRateFeaturesKHR f_vrs{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR, &f_adv};
     VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT f_int{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT, &f_vrs};
@@ -2779,10 +3923,11 @@ int main(int argc, char** argv) {
     VkPhysicalDeviceProvokingVertexFeaturesEXT f_pv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT, &f_dbc};
     VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR f_bary{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR, &f_pv};
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &f_bary};
-    VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &f13};
+    VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
+    VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &f12};
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f11};
     vkGetPhysicalDeviceFeatures2(c.pd, &f2);
-    printf("  feats: bary=%u pv=%u dbc=(%u,%u,%u,%u) cwe=%u md=%u pgq=(%u,%u) ncb=(%u,%u,%u) vid=%u | int=(%u,%u,%u) vrs=(%u,%u,%u) advC=%u lr=%u\n",
+    printf("  feats: bary=%u pv=%u dbc=(%u,%u,%u,%u) cwe=%u md=%u pgq=(%u,%u) ncb=(%u,%u,%u) vid=%u | int=(%u,%u,%u) vrs=(%u,%u,%u) advC=%u lr=%u | ms=(%u,%u,%u,%u) rt=(%u,%u,%u,%u,%u,%u)\n",
            f_bary.fragmentShaderBarycentric, f_pv.provokingVertexLast,
            f_dbc.depthBiasControl, f_dbc.leastRepresentableValueForceUnormRepresentation, f_dbc.floatRepresentation, f_dbc.depthBiasExact,
            f_cwe.colorWriteEnable, f_md.multiDraw,
@@ -2791,8 +3936,12 @@ int main(int argc, char** argv) {
            f_vid.vertexInputDynamicState,
            f_int.fragmentShaderPixelInterlock, f_int.fragmentShaderSampleInterlock, f_int.fragmentShaderShadingRateInterlock,
            f_vrs.pipelineFragmentShadingRate, f_vrs.primitiveFragmentShadingRate, f_vrs.attachmentFragmentShadingRate,
-           f_adv.advancedBlendCoherentOperations, f_lr.dynamicRenderingLocalRead);
+           f_adv.advancedBlendCoherentOperations, f_lr.dynamicRenderingLocalRead,
+           f_ms.taskShader, f_ms.meshShader, f_ms.primitiveFragmentShadingRateMeshShader, f_ms.meshShaderQueries,
+           f_as.accelerationStructure, f_rq.rayQuery, f_rtp.rayTracingPipeline,
+           f_rm1.rayTracingPipelineTraceRaysIndirect2, f_rpf.rayTracingPositionFetch, f_omm.micromap);
     c.has_dbias_float = (f_dbc.floatRepresentation == VK_TRUE);
+    c.has_omm_host_cmds = (f_omm.micromapHostCommands == VK_TRUE);
     if (!f_bary.fragmentShaderBarycentric || !f_pv.provokingVertexLast ||
         !f_dbc.depthBiasControl || !f_dbc.leastRepresentableValueForceUnormRepresentation ||
         !f_cwe.colorWriteEnable || !f_md.multiDraw ||
@@ -2801,8 +3950,13 @@ int main(int argc, char** argv) {
         !f_vid.vertexInputDynamicState ||
         !f2.features.alphaToOne || !f2.features.variableMultisampleRate || !f2.features.pipelineStatisticsQuery || !f2.features.inheritedQueries ||
         !f_int.fragmentShaderPixelInterlock || !f_vrs.pipelineFragmentShadingRate || !f_vrs.primitiveFragmentShadingRate || !f_vrs.attachmentFragmentShadingRate ||
-        !f_adv.advancedBlendCoherentOperations || !f_lr.dynamicRenderingLocalRead) {
-        fprintf(stderr, "REQUIRED WAVE A1/A2 FEATURE NOT SUPPORTED!\n");
+        !f_adv.advancedBlendCoherentOperations || !f_lr.dynamicRenderingLocalRead ||
+        !f_ms.taskShader || !f_ms.meshShader || !f_ms.meshShaderQueries ||
+        !f_as.accelerationStructure || !f_rq.rayQuery || !f_rtp.rayTracingPipeline ||
+        !f_rm1.rayTracingMaintenance1 || !f_rm1.rayTracingPipelineTraceRaysIndirect2 ||
+        !f_rpf.rayTracingPositionFetch || !f_omm.micromap ||
+        !f_ser.rayTracingInvocationReorder) {
+        fprintf(stderr, "REQUIRED WAVE A1/A2/A3 FEATURE NOT SUPPORTED!\n");
         return 4;
     }
 
@@ -2832,6 +3986,26 @@ int main(int argc, char** argv) {
     c.pfnCmdSetFragmentShadingRateKHR = (PFN_vkCmdSetFragmentShadingRateKHR)vkGetDeviceProcAddr(c.dev, "vkCmdSetFragmentShadingRateKHR");
     c.pfnCmdSetRenderingAttachmentLocationsKHR = (PFN_vkCmdSetRenderingAttachmentLocationsKHR)vkGetDeviceProcAddr(c.dev, "vkCmdSetRenderingAttachmentLocationsKHR");
     c.pfnCmdSetRenderingInputAttachmentIndicesKHR = (PFN_vkCmdSetRenderingInputAttachmentIndicesKHR)vkGetDeviceProcAddr(c.dev, "vkCmdSetRenderingInputAttachmentIndicesKHR");
+    c.pfnCmdDrawMeshTasksEXT = (PFN_vkCmdDrawMeshTasksEXT)vkGetDeviceProcAddr(c.dev, "vkCmdDrawMeshTasksEXT");
+    c.pfnCmdDrawMeshTasksIndirectEXT = (PFN_vkCmdDrawMeshTasksIndirectEXT)vkGetDeviceProcAddr(c.dev, "vkCmdDrawMeshTasksIndirectEXT");
+    c.pfnCmdDrawMeshTasksIndirectCountEXT = (PFN_vkCmdDrawMeshTasksIndirectCountEXT)vkGetDeviceProcAddr(c.dev, "vkCmdDrawMeshTasksIndirectCountEXT");
+    c.pfnGetASBuildSizes = (PFN_vkGetAccelerationStructureBuildSizesKHR)vkGetDeviceProcAddr(c.dev, "vkGetAccelerationStructureBuildSizesKHR");
+    c.pfnCreateAS = (PFN_vkCreateAccelerationStructureKHR)vkGetDeviceProcAddr(c.dev, "vkCreateAccelerationStructureKHR");
+    c.pfnDestroyAS = (PFN_vkDestroyAccelerationStructureKHR)vkGetDeviceProcAddr(c.dev, "vkDestroyAccelerationStructureKHR");
+    c.pfnGetASAddr = (PFN_vkGetAccelerationStructureDeviceAddressKHR)vkGetDeviceProcAddr(c.dev, "vkGetAccelerationStructureDeviceAddressKHR");
+    c.pfnCmdBuildAS = (PFN_vkCmdBuildAccelerationStructuresKHR)vkGetDeviceProcAddr(c.dev, "vkCmdBuildAccelerationStructuresKHR");
+    c.pfnCmdWriteASProps = (PFN_vkCmdWriteAccelerationStructuresPropertiesKHR)vkGetDeviceProcAddr(c.dev, "vkCmdWriteAccelerationStructuresPropertiesKHR");
+    c.pfnCreateRTPipes = (PFN_vkCreateRayTracingPipelinesKHR)vkGetDeviceProcAddr(c.dev, "vkCreateRayTracingPipelinesKHR");
+    c.pfnGetRTGroupHandles = (PFN_vkGetRayTracingShaderGroupHandlesKHR)vkGetDeviceProcAddr(c.dev, "vkGetRayTracingShaderGroupHandlesKHR");
+    c.pfnCmdTraceRays = (PFN_vkCmdTraceRaysKHR)vkGetDeviceProcAddr(c.dev, "vkCmdTraceRaysKHR");
+    c.pfnCmdTraceRaysInd = (PFN_vkCmdTraceRaysIndirectKHR)vkGetDeviceProcAddr(c.dev, "vkCmdTraceRaysIndirectKHR");
+    c.pfnCmdTraceRaysInd2 = (PFN_vkCmdTraceRaysIndirect2KHR)vkGetDeviceProcAddr(c.dev, "vkCmdTraceRaysIndirect2KHR");
+    c.pfnGetMMBuildSizes = (PFN_vkGetMicromapBuildSizesEXT)vkGetDeviceProcAddr(c.dev, "vkGetMicromapBuildSizesEXT");
+    c.pfnCreateMM = (PFN_vkCreateMicromapEXT)vkGetDeviceProcAddr(c.dev, "vkCreateMicromapEXT");
+    c.pfnDestroyMM = (PFN_vkDestroyMicromapEXT)vkGetDeviceProcAddr(c.dev, "vkDestroyMicromapEXT");
+    c.pfnCmdBuildMM = (PFN_vkCmdBuildMicromapsEXT)vkGetDeviceProcAddr(c.dev, "vkCmdBuildMicromapsEXT");
+    c.pfnBuildMM = (PFN_vkBuildMicromapsEXT)vkGetDeviceProcAddr(c.dev, "vkBuildMicromapsEXT");
+    c.pfnCmdWriteMMProps = (PFN_vkCmdWriteMicromapsPropertiesEXT)vkGetDeviceProcAddr(c.dev, "vkCmdWriteMicromapsPropertiesEXT");
 
     if (!c.pfnCmdSetDepthBias2EXT || !c.pfnCmdSetColorWriteEnableEXT || !c.pfnCmdDrawMultiEXT ||
         !c.pfnCmdDrawMultiIndexedEXT || !c.pfnCmdSetDiscardRectangleEXT || !c.pfnCmdSetDiscardRectangleEnableEXT ||
@@ -2839,7 +4013,11 @@ int main(int argc, char** argv) {
         !c.pfnCmdBeginQueryIndexedEXT || !c.pfnCmdEndQueryIndexedEXT ||
         !c.pfnGetPhysicalDeviceMultisamplePropertiesEXT || !c.pfnCmdSetSampleLocationsEXT ||
         !c.pfnGetPhysicalDeviceFragmentShadingRatesKHR || !c.pfnCmdSetFragmentShadingRateKHR ||
-        !c.pfnCmdSetRenderingAttachmentLocationsKHR || !c.pfnCmdSetRenderingInputAttachmentIndicesKHR) {
+        !c.pfnCmdSetRenderingAttachmentLocationsKHR || !c.pfnCmdSetRenderingInputAttachmentIndicesKHR ||
+        !c.pfnCmdDrawMeshTasksEXT || !c.pfnCmdDrawMeshTasksIndirectEXT || !c.pfnCmdDrawMeshTasksIndirectCountEXT ||
+        !c.pfnGetASBuildSizes || !c.pfnCreateAS || !c.pfnDestroyAS || !c.pfnGetASAddr || !c.pfnCmdBuildAS || !c.pfnCmdWriteASProps ||
+        !c.pfnCreateRTPipes || !c.pfnGetRTGroupHandles || !c.pfnCmdTraceRays || !c.pfnCmdTraceRaysInd || !c.pfnCmdTraceRaysInd2 ||
+        !c.pfnGetMMBuildSizes || !c.pfnCreateMM || !c.pfnDestroyMM || !c.pfnCmdBuildMM || !c.pfnBuildMM || !c.pfnCmdWriteMMProps) {
         fprintf(stderr, "MISSING REQUIRED DEVICE/INSTANCE PROC ADDR!\n");
         return 3;
     }
@@ -2863,11 +4041,17 @@ int main(int argc, char** argv) {
     test_a2_05_fragment_shading_rate(c);
     test_a2_06_blend_op_advanced(c);
     test_a2_07_dyn_rendering_local_read(c);
+    // Wave A3 (5 tests)
+    test_a3_01_mesh_shader(c);
+    test_a3_02_rt_maintenance1(c);
+    test_a3_03_rt_position_fetch(c);
+    test_a3_04_opacity_micromap(c);
+    test_a3_05_rt_invocation_reorder(c);
 
     vkDestroyCommandPool(c.dev, c.cp, nullptr);
     vkDestroyDevice(c.dev, nullptr);
     vkDestroyInstance(c.inst, nullptr);
 
-    printf("=== Wave A1+A2 Summary: %d PASSED, %d FAILED ===\n", g_pass_cnt, g_fail_cnt);
+    printf("=== Wave A1+A2+A3 Summary: %d PASSED, %d FAILED ===\n", g_pass_cnt, g_fail_cnt);
     return g_fail_cnt ? 1 : 0;
 }

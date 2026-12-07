@@ -62,6 +62,28 @@ typedef struct VkRenderingInputAttachmentIndexInfoKHR {
 } VkRenderingInputAttachmentIndexInfoKHR;
 #endif
 
+// Compat definitions for VK_EXT_ray_tracing_invocation_reorder (added after Vulkan 1.3.275)
+#ifndef VK_EXT_ray_tracing_invocation_reorder
+#define VK_EXT_ray_tracing_invocation_reorder 1
+#define VK_EXT_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME "VK_EXT_ray_tracing_invocation_reorder"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_EXT   ((VkStructureType)1000581000)
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_PROPERTIES_EXT ((VkStructureType)1000581001)
+typedef VkRayTracingInvocationReorderModeNV VkRayTracingInvocationReorderModeEXT;
+#define VK_RAY_TRACING_INVOCATION_REORDER_MODE_NONE_EXT    VK_RAY_TRACING_INVOCATION_REORDER_MODE_NONE_NV
+#define VK_RAY_TRACING_INVOCATION_REORDER_MODE_REORDER_EXT VK_RAY_TRACING_INVOCATION_REORDER_MODE_REORDER_NV
+typedef struct VkPhysicalDeviceRayTracingInvocationReorderFeaturesEXT {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        rayTracingInvocationReorder;
+} VkPhysicalDeviceRayTracingInvocationReorderFeaturesEXT;
+typedef struct VkPhysicalDeviceRayTracingInvocationReorderPropertiesEXT {
+    VkStructureType                      sType;
+    void*                                pNext;
+    VkRayTracingInvocationReorderModeEXT rayTracingInvocationReorderReorderingHint;
+    uint32_t                             maxShaderBindingTableRecordIndex;
+} VkPhysicalDeviceRayTracingInvocationReorderPropertiesEXT;
+#endif
+
 static constexpr uint32_t SM_MAX_MRT            = 8;
 static constexpr uint32_t SM_MAX_VARYINGS       = 15;
 static constexpr uint32_t SM_VERT_STRIDE_VEC4   = 1 + SM_MAX_VARYINGS; // 16 vec4 = 256 bytes
@@ -701,8 +723,8 @@ struct SmSpecCopy {
 };
 
 struct SmPendingGfxCompile {
-    std::vector<uint32_t> vs_spv, tcs_spv, tes_spv, gs_spv, fs_spv;
-    SmSpecCopy vs_spec, tcs_spec, tes_spec, gs_spec, fs_spec;
+    std::vector<uint32_t> vs_spv, tcs_spv, tes_spv, gs_spv, task_spv, mesh_spv, fs_spv;
+    SmSpecCopy vs_spec, tcs_spec, tes_spec, gs_spec, task_spec, mesh_spec, fs_spec;
     SmFsCompileHints fs_hints;
     bool has_dyn_stencil = false;
     std::vector<SmDynUboDesc> pipe_dyn_ubos;
@@ -762,6 +784,8 @@ struct SmPipeline {
     bool is_compute = false;
     bool is_rt_pipe = false;
     uint32_t rt_group_count = 0;
+    VkPipelineLayout rt_comp_layout = VK_NULL_HANDLE;
+    uint32_t rt_set_index = 0;
     uint32_t seq_id = 0;
     uint64_t vs_spv_hash = 0;
     uint64_t fs_spv_hash = 0;
@@ -778,6 +802,8 @@ struct SmPipeline {
     VkPipeline tcs_comp_pipe = VK_NULL_HANDLE;
     VkPipeline tes_comp_pipe = VK_NULL_HANDLE;
     VkPipeline gs_comp_pipe = VK_NULL_HANDLE;
+    VkPipeline task_comp_pipe = VK_NULL_HANDLE;
+    VkPipeline mesh_comp_pipe = VK_NULL_HANDLE;
     VkPipelineLayout fs_canon_layout = VK_NULL_HANDLE; // v2.0 canonical FS layout (unused/bindless app sets -> empty_dsl)
     VkPipeline fs_comp_pipe = VK_NULL_HANDLE;      // SM_FS_MODE = 0 (Non-persistent Tile/VisBuf FS)
     bool fs_pipe_cached = false;                   // owned by SmDevice::fs_pipe_cache if true
@@ -839,6 +865,16 @@ struct SmPipeline {
     uint32_t gs_out_topo = 0;       // 0=TRI_LIST, 3=LINE_LIST, 5=POINT_LIST
     uint32_t gs_invocations = 1;
     uint32_t gs_max_verts = 3;
+    bool has_mesh = false;
+    bool has_task = false;
+    bool mesh_writes_prim_id = false;
+    bool mesh_writes_layer = false;
+    bool mesh_writes_vrs = false;
+    uint32_t mesh_out_topo = 0;     // 0=TRI_LIST, 3=LINE_LIST, 5=POINT_LIST
+    uint32_t mesh_max_verts = 3;
+    uint32_t mesh_max_prims = 1;
+    uint32_t task_local_size[3] = {1, 1, 1};
+    uint32_t mesh_local_size[3] = {1, 1, 1};
     uint32_t vs_out_stride_vec4 = SM_VERT_STRIDE_VEC4;
     uint32_t vert_stride_vec4 = SM_VERT_STRIDE_VEC4; // stride consumed by Bin & FS (GS out if has_gs, else VS out)
     bool has_xfb = false;
@@ -1056,7 +1092,20 @@ struct alignas(256) SmGsParamsUBO {
     uint32_t meta_idx;
     uint32_t clip_vert_base;
     uint32_t last_pv;            // 1 = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT
-    uint32_t flags;              // bit0 = prim_restart_en
+    uint32_t flags;              // bit0 = prim_restart_en; Mesh: bit0=has_task, bit1=pstats_en, bit2=pgen_en, bit3=mesh_pgen_en
+    // Wave A3 Task/Mesh BDA extensions (fits well inside alignas(256)!)
+    uint32_t task_pay_bda_lo;
+    uint32_t task_pay_bda_hi;
+    uint32_t pstats_bda_lo;
+    uint32_t pstats_bda_hi;
+    uint32_t pgen_bda_lo;
+    uint32_t pgen_bda_hi;
+    uint32_t mesh_pgen_bda_lo;
+    uint32_t mesh_pgen_bda_hi;
+    uint32_t draw_id;
+    uint32_t view_index;
+    uint32_t max_tasks;
+    uint32_t pad_mesh;
 };
 
 struct alignas(256) SmTessParamsUBO {
@@ -1247,6 +1296,8 @@ struct SmRasterEngine {
 
     VkPipelineLayout qadd_pl = VK_NULL_HANDLE;
     VkPipeline qadd_pipe = VK_NULL_HANDLE;
+    VkPipelineLayout mesh_prep_pl = VK_NULL_HANDLE;
+    VkPipeline mesh_prep_pipe = VK_NULL_HANDLE;
 
     VkDescriptorSetLayout vs_int_dsl = VK_NULL_HANDLE;
     VkDescriptorSetLayout gs_int_dsl = VK_NULL_HANDLE;
@@ -1318,8 +1369,10 @@ struct SmRasterEngine {
 
     VkBuffer gs_vert_buf = VK_NULL_HANDLE;     VkDeviceMemory gs_vert_mem = VK_NULL_HANDLE;     uint64_t gs_vert_bda = 0;
     VkBuffer tess_patch_buf = VK_NULL_HANDLE;  VkDeviceMemory tess_patch_mem = VK_NULL_HANDLE;
+    VkBuffer mesh_task_buf = VK_NULL_HANDLE;   VkDeviceMemory mesh_task_mem = VK_NULL_HANDLE;   uint64_t mesh_task_bda = 0;
     uint32_t cap_gs_verts = 0;
     uint32_t cap_tess_patch_vec4 = 0;
+    uint32_t cap_mesh_tasks = 0;
 
     VkBuffer idx_cache_buf = VK_NULL_HANDLE;   VkDeviceMemory idx_cache_mem = VK_NULL_HANDLE;   uint64_t idx_cache_bda = 0;
     VkBuffer dummy_buf = VK_NULL_HANDLE;       VkDeviceMemory dummy_mem = VK_NULL_HANDLE;
@@ -1558,6 +1611,7 @@ struct SmDevice {
     std::unordered_map<uint32_t, VkFormatFeatureFlags> linear_fmt_feats;
     std::unordered_map<uint32_t, VkFormatFeatureFlags> optimal_fmt_feats;
     std::unordered_map<VkDeviceMemory, VkMemoryPropertyFlags> mem_props_map;
+    std::unordered_map<VkDeviceMemory, std::pair<void*, VkDeviceSize>> mem_mapped_map;
     struct SmMemRange { VkDeviceMemory mem; VkDeviceSize start, end; };
     std::vector<SmBuffer*> idx_cache_bufs;
     std::vector<SmMemRange> bda_queried_ranges; // protected by dev->mtx; exact memory-alias tracking for BDA hazard
@@ -1968,6 +2022,8 @@ struct SmCommandBuffer {
     SmQueryPool* active_pgen_qp = nullptr;
     uint32_t active_pgen_idx = 0;
     uint32_t active_pgen_stream = 0;
+    SmQueryPool* active_mesh_pgen_qp = nullptr;
+    uint32_t active_mesh_pgen_idx = 0;
     bool cond_render_active = false;
     SmBuffer* cond_render_buf = nullptr;
     VkDeviceSize cond_render_off = 0;
@@ -2092,6 +2148,14 @@ struct SmCommandBuffer {
     uint8_t comp_push_data[256] = {0};
     uint32_t comp_push_size = 0;
     bool comp_state_dirty = false;
+
+    // Wave A3 App Ray Tracing state mirror (used by sm_CmdTraceRays*KHR)
+    VkDescriptorSet rt_sets[16] = {VK_NULL_HANDLE};
+    uint32_t rt_set_mask = 0;
+    uint32_t rt_dyn_counts[16] = {0};
+    uint32_t rt_dyn_offs[16][MAX_DYN_OFFS_PER_SET] = {{0}};
+    uint8_t rt_push_data[256] = {0};
+    uint32_t rt_push_size = 0;
 
     SmBuffer* vtx_bufs[SM_MAX_VTX_BINDINGS] = {nullptr};
     VkDeviceSize vtx_offsets[SM_MAX_VTX_BINDINGS] = {0};
@@ -2256,6 +2320,40 @@ bool sm_lower_geometry_spirv(const std::vector<uint32_t>& in_spv,
                              std::vector<uint32_t>& out_comp_spv,
                              std::string& err,
                              SmGsLowerMeta* out_meta = nullptr);
+
+struct SmTaskLowerMeta {
+    uint32_t local_x = 1, local_y = 1, local_z = 1;
+    bool has_task_payload = false;
+};
+struct SmMeshLowerMeta {
+    uint32_t local_x = 1, local_y = 1, local_z = 1;
+    uint32_t max_verts = 3;
+    uint32_t max_prims = 1;
+    uint32_t out_topo = 0;      // 0=TRI_LIST, 3=LINE_LIST, 5=POINT_LIST
+    uint32_t out_stride_vec4 = 2;
+    bool has_task_payload = false;
+    bool writes_point_size = false;
+    bool writes_clip_dist = false;
+    bool writes_cull_dist = false;
+    bool writes_prim_id = false;
+    bool writes_layer = false;
+    bool writes_vrs = false;
+    uint32_t clip_count = 0;
+    uint32_t cull_count = 0;
+};
+bool sm_lower_task_spirv(const std::vector<uint32_t>& in_spv,
+                         const VkSpecializationInfo* spec,
+                         uint32_t sm_set_idx,
+                         std::vector<uint32_t>& out_comp_spv,
+                         std::string& err,
+                         SmTaskLowerMeta* out_meta = nullptr);
+bool sm_lower_mesh_spirv(const std::vector<uint32_t>& in_spv,
+                         const VkSpecializationInfo* spec,
+                         uint32_t sm_set_idx,
+                         bool has_task_shader,
+                         std::vector<uint32_t>& out_comp_spv,
+                         std::string& err,
+                         SmMeshLowerMeta* out_meta = nullptr);
 
 struct SmTessCtrlLowerMeta {
     uint32_t out_cp = 3;
