@@ -3438,14 +3438,14 @@ static const char* kPtxDpxFineSp = R"PTX(
 .maxntid 256, 1, 1
 .minnctapersm 4
 {
-    .shared .align 16 .b8 s_e0[2048];     // 128 * 16B
-    .shared .align 16 .b8 s_e1[2048];     // 128 * 16B
-    .shared .align 16 .b8 s_e2[2048];     // 128 * 16B
-    .shared .align 16 .b8 s_zinv[2048];   // 128 * 16B
-    .shared .align 4  .u32 s_tid_tl[128]; // 512B
-    .shared .align 4  .u32 s_mb[128];     // 512B: cx0|(cx1<<4)|(cy0<<8)|(cy1<<12)|(mat_id<<16)
-    .shared .align 4  .u32 s_tkey[128];   // 512B: tri_best_key (pre-edge Top-K depth early-reject!)
-    .shared .align 4  .u32 s_sub[32];     // 128B: 8 sub-tiles x 4 uint32 words
+    .shared .align 16 .b8 s_e0[4096];     // Opt 22.1b: 256 * 16B (all 8 warps load cooperatively!)
+    .shared .align 16 .b8 s_e1[4096];     // 256 * 16B
+    .shared .align 16 .b8 s_e2[4096];     // 256 * 16B
+    .shared .align 16 .b8 s_zinv[4096];   // 256 * 16B
+    .shared .align 4  .u32 s_tid_tl[256]; // 1024B
+    .shared .align 4  .u32 s_mb[256];     // 1024B: cx0|(cx1<<4)|(cy0<<8)|(cy1<<12)|(mat_id<<16)
+    .shared .align 4  .u32 s_tkey[256];   // 1024B: tri_best_key (pre-edge Top-K depth early-reject!)
+    .shared .align 4  .u32 s_sub[64];     // 256B: 8 sub-tiles x 8 uint32 words (256 bits/sub-tile)
     .shared .align 4  .u32 s_valid_cnt;
     .shared .align 4  .u32 s_work_idx;
     .shared .align 4  .u32 s_tile_zmin;
@@ -3793,28 +3793,26 @@ CONT_PZ_DONE:
     setp.eq.u32 %p27, %r1, 0;          // tightened = false (Opt 15.1 inter-batch Hi-Z tightening)
 
     mul.lo.u32 %r38, %r19, %r4;        // bin_base = tile_id * max_tris
-    add.u32 %r27, %r22, 127; shr.u32 %r27, %r27, 7; // n_batches = (total + 127) >> 7
+    add.u32 %r27, %r22, 255; shr.u32 %r27, %r27, 8; // Opt 22.1b: n_batches = (total + 255) >> 8
     mov.u32 %r39, 0;                   // bi = 0
 
 BATCH_LOOP:
     setp.ge.u32 %p1, %r39, %r27;
     @%p1 bra OUTPUT_PHASE;
-    shl.b32 %r40, %r39, 7;             // base = bi * 128
+    shl.b32 %r40, %r39, 8;             // base = bi * 256
     sub.u32 %r41, %r22, %r40;
-    min.u32 %r41, %r41, 128;           // count = min(128, total - base)
+    min.u32 %r41, %r41, 256;           // count = min(256, total - base)
 
     setp.eq.u32 %p1, %r9, 0;
     @%p1 st.shared.u32 [s_valid_cnt], 0;
-    setp.lt.u32 %p1, %r9, 32;
+    setp.lt.u32 %p1, %r9, 64;
     @!%p1 bra CLR_SUB_BAR;
         shl.b32 %r42, %r9, 2;
         mov.u32 %r43, s_sub; add.u32 %r43, %r43, %r42; st.shared.u32 [%r43], 0;
 CLR_SUB_BAR:
     bar.sync 0;
 
-    // Whole-warp uniform branch: warps 4..7 skip loader completely; warps 0..3 reconverge at SP_BALLOT_COMPACT!
-    setp.ge.u32 %p1, %r9, 128;
-    @%p1 bra LOAD_BAR;
+    // Opt 22.1b: All 8 warps (256 threads) cooperatively load/cull/setup 256 tris/batch!
     setp.lt.u32 %p28, %r9, %r41;
     @!%p28 bra SP_BALLOT_COMPACT;
 
@@ -3998,12 +3996,12 @@ PACK_MB:
 SUB_RY_LOOP:
     setp.gt.u32 %p1, %r64, %r53;
     @%p1 bra LOAD_BAR;
-    shl.b32 %r65, %r64, 3;        // (ry * 2) * 4
+    shl.b32 %r65, %r64, 4;        // (ry * 2) * 8 words (Opt 22.1b: 256 bits/sub-tile)
     add.u32 %r65, %r65, %r61;
     shl.b32 %r65, %r65, 2;
     mov.u32 %r66, s_sub; add.u32 %r66, %r66, %r65;
     @%p22 atom.shared.or.b32 %r67, [%r66+0],  %r62;
-    @%p23 atom.shared.or.b32 %r67, [%r66+16], %r62;
+    @%p23 atom.shared.or.b32 %r67, [%r66+32], %r62;
     add.u32 %r64, %r64, 1;
     bra SUB_RY_LOOP;
 
@@ -4014,12 +4012,12 @@ LOAD_BAR:
     @%p1 bra NEXT_BATCH_NOBAR;
 
     @!%p21 bra AFTER_PIXELS;
-    // Sparse Warp-Uniform 8x4 Sub-Tile Bitmask Loop (ph = 0..3 -> 0..127)
-    shl.b32 %r69, %r10, 4;        // sub * 16 bytes
+    // Sparse Warp-Uniform 8x4 Sub-Tile Bitmask Loop (ph = 0..7 -> 0..255)
+    shl.b32 %r69, %r10, 5;        // sub * 32 bytes (8 uint32 words)
     mov.u32 %r70, s_sub; add.u32 %r70, %r70, %r69;
     mov.u32 %r71, 0;              // ph = 0
 PH_LOOP:
-    setp.ge.u32 %p1, %r71, 4;
+    setp.ge.u32 %p1, %r71, 8;
     @%p1 bra AFTER_PIXELS;
     shl.b32 %r72, %r71, 2;
     add.u32 %r73, %r70, %r72;
@@ -4044,15 +4042,18 @@ TRI_LOOP:
     bfe.u32 %r81, %r80, 12, 4;    setp.gt.u32 %p2, %r13, %r81; or.pred %p1, %p1, %p2;
     @%p1 bra TRI_LOOP;
 
-    // Pre-edge Top-K depth key early-reject (skips occluded foliage leaves BEFORE s_e0/s_e1/s_e2!)
+    // Opt 22.1a: Exact pre-edge Top-K depth key early-reject (ZERO false-positive has_more on AABB misses!)
+    //   (a) strictly behind pre-existing opaque wall ref_d (%r81 > %r91) -> ALWAYS reject (never sets has_more!)
+    //   (b) behind current Top-K tail best_d (%r81 > %r88) AND (!sp_ovf_emit || has_more already true) -> reject!
+    //   Otherwise run exact Kahan edge test so %p25 is ONLY set by genuine pixel hits (100% bit-exact!).
     mov.u32 %r79, s_tkey; add.u32 %r79, %r79, %r78; ld.shared.u32 %r81, [%r79];
+    setp.gt.u32 %p1, %r81, %r91;
+    @%p1 bra TRI_LOOP;
     setp.gt.u32 %p1, %r81, %r88;
-    @!%p1 bra SP_PRE_OK;
-        setp.le.u32 %p2, %r81, %r91;   // strictly in front of pre-existing opaque depth (not wall-occluded!)
-        and.pred %p2, %p2, %p26;       // AND all sp_k slots are already occupied -> genuine >sp_k overflow!
-        or.pred %p25, %p25, %p2;
-        bra TRI_LOOP;
-SP_PRE_OK:
+    not.pred %p2, %p29;
+    or.pred  %p2, %p2, %p25;
+    and.pred %p1, %p1, %p2;
+    @%p1 bra TRI_LOOP;
 
     mov.u32 %r79, s_tid_tl; add.u32 %r79, %r79, %r78; ld.shared.u32 %r82, [%r79]; // tt
     shl.b32 %r83, %r77, 4;        // k * 16
@@ -4245,8 +4246,8 @@ AFTER_PIXELS:
     setp.ge.u32 %p1, %r39, %r27;
     @%p1 bra OUTPUT_PHASE; // skip final-batch bar.sync 0!
     bar.sync 0;
-    // Opt 15.1 + Opt 20.1c: 1-Cycle Hopper redux.sync Inter-Batch Hi-Z Tightening every 4th batch (bi=0,4,8...) - 75% fewer CTA barriers!
-    and.b32 %r31, %r39, 3;
+    // Opt 15.1 + Opt 20.1c + Opt 22.1b: Inter-Batch Hi-Z Tightening every 2nd 256-tri batch (512-tri cadence!)
+    and.b32 %r31, %r39, 1;
     setp.ne.u32 %p1, %r31, 1;
     @%p1 bra BATCH_LOOP;
     or.pred %p1, %p16, %p17;

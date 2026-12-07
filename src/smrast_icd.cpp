@@ -14650,12 +14650,16 @@ static void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
         if (batch_compact_stn) emit_bin_to_indirect_barrier(scb);
         else                   emit_pure_compute_barrier(scb);
 
-        bind_batch_fs(B.fs_slot, false);
-        dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf,
-                                    batch_compact_stn ? ((VkDeviceSize)SM_DC_PEEL_HDR_BASE * 4u) : 32u);
+        {
+            SmXrayGpuScope _xg_mfs(sub_cb, 7, "  -> M.FS(bpeel r=0)");
+            bind_batch_fs(B.fs_slot, false);
+            dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf,
+                                        batch_compact_stn ? ((VkDeviceSize)SM_DC_PEEL_HDR_BASE * 4u) : 32u);
+        }
         if (b_ovf) {
             const uint32_t n_ovf = sm_sp_ovf_rounds_blend();
             emit_bin_to_indirect_barrier(scb);
+            SmXrayGpuScope _xg_movf(sub_cb, 7, "  -> M.Ovf(bpeel r=%u)", n_ovf);
             for (uint32_t r = 1u; r <= n_ovf; ++r) {
                 const uint32_t pp = (r - 1u) & 1u;
                 const uint32_t in_base = b_clean_base + (1u + pp) * nt;
@@ -22969,6 +22973,30 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier2(VkCommandBuffer cb, con
     }
     if (srcS == 0u) srcS = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
     if (dstS == 0u) dstS = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+    static const bool kBarProf = (getenv("SMRAST_BAR_PROF") != nullptr);
+    if (__builtin_expect(kBarProf, 0)) {
+        static std::atomic<uint64_t> bp_emit{0}, bp_mb{0}, bp_bb{0}, bp_ib{0}, bp_ib_same{0}, bp_war{0}, bp_lin{0};
+        bp_emit.fetch_add(1, std::memory_order_relaxed);
+        if (n_mbs) bp_mb.fetch_add(1, std::memory_order_relaxed);
+        if (n_bbs) bp_bb.fetch_add(1, std::memory_order_relaxed);
+        if (n_ibs) {
+            bp_ib.fetch_add(1, std::memory_order_relaxed);
+            bool all_same = true;
+            for (uint32_t ii = 0; ii < n_ibs; ++ii) if (ibs_ptr[ii].oldLayout != ibs_ptr[ii].newLayout) { all_same = false; break; }
+            if (all_same) bp_ib_same.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (has_war_exec && n_mbs == 0u && n_bbs == 0u && n_ibs == 0u) bp_war.fetch_add(1, std::memory_order_relaxed);
+        if (need_lin_mb) bp_lin.fetch_add(1, std::memory_order_relaxed);
+        uint64_t n_e = bp_emit.load(std::memory_order_relaxed);
+        if ((n_e % 20000ULL) == 0ULL) {
+            fprintf(stderr, "[SmBar2-PROF] emit=%llu (mb=%llu bb=%llu ib=%llu[sameLay=%llu] warOnly=%llu linMb=%llu)\n",
+                    (unsigned long long)n_e, (unsigned long long)bp_mb.load(std::memory_order_relaxed),
+                    (unsigned long long)bp_bb.load(std::memory_order_relaxed), (unsigned long long)bp_ib.load(std::memory_order_relaxed),
+                    (unsigned long long)bp_ib_same.load(std::memory_order_relaxed), (unsigned long long)bp_war.load(std::memory_order_relaxed),
+                    (unsigned long long)bp_lin.load(std::memory_order_relaxed));
+            fflush(stderr);
+        }
+    }
     scb->dev->fn.CmdPipelineBarrier(scb->real_cb, srcS, dstS, di->dependencyFlags,
                                     n_mbs, mbs_ptr, n_bbs, bbs_ptr, n_ibs, ibs_ptr);
     if (n_mbs > 0u) {
