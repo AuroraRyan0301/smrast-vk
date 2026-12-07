@@ -34,6 +34,34 @@
 #define ICD_LOADER_MAGIC 0x01CDC0DE
 #endif
 
+#ifndef VK_KHR_dynamic_rendering_local_read
+#define VK_KHR_dynamic_rendering_local_read 1
+#define VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME "VK_KHR_dynamic_rendering_local_read"
+#define VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR ((VkImageLayout)1000232000)
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR ((VkStructureType)1000232000)
+#define VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR ((VkStructureType)1000232001)
+#define VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO_KHR ((VkStructureType)1000232002)
+typedef struct VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        dynamicRenderingLocalRead;
+} VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR;
+typedef struct VkRenderingAttachmentLocationInfoKHR {
+    VkStructureType sType;
+    const void*     pNext;
+    uint32_t        colorAttachmentCount;
+    const uint32_t* pColorAttachmentLocations;
+} VkRenderingAttachmentLocationInfoKHR;
+typedef struct VkRenderingInputAttachmentIndexInfoKHR {
+    VkStructureType sType;
+    const void*     pNext;
+    uint32_t        colorAttachmentCount;
+    const uint32_t* pColorAttachmentInputIndices;
+    const uint32_t* pDepthInputAttachmentIndex;
+    const uint32_t* pStencilInputAttachmentIndex;
+} VkRenderingInputAttachmentIndexInfoKHR;
+#endif
+
 static constexpr uint32_t SM_MAX_MRT            = 8;
 static constexpr uint32_t SM_MAX_VARYINGS       = 15;
 static constexpr uint32_t SM_VERT_STRIDE_VEC4   = 1 + SM_MAX_VARYINGS; // 16 vec4 = 256 bytes
@@ -445,6 +473,9 @@ struct SmSubpassDesc {
     int depth_attach_idx = -1;
     std::vector<int> input_attach_idxs;
     uint32_t view_mask = 0;
+    int vrs_attach_idx = -1;
+    uint32_t vrs_texel_w = 16u;
+    uint32_t vrs_texel_h = 16u;
 };
 
 struct SmRenderPass {
@@ -639,6 +670,9 @@ struct SmFsCompileHints {
     bool     alpha_to_one           = false;
     bool     has_discard_rects      = false;
     bool     enable_pstats_bda      = false;
+    bool     has_adv_blend          = false;
+    bool     has_wave_a2_m4         = false;
+    bool     has_vrs                = false;
 };
 
 struct SmSpecCopy {
@@ -917,6 +951,26 @@ struct SmPipeline {
         uint32_t strides[SM_MAX_VTX_BINDINGS] = {16,16,16,16,16,16,16,16};
     };
     std::unordered_map<uint64_t, SmDynVsEntry> dyn_vs_cache;
+
+    // Wave A2: Conservative Raster, Sample Locations, VRS, Advanced Blend, Dynamic Rendering Local Read
+    uint32_t cons_rast_mode = 0u; // 0=DISABLED, 1=OVERESTIMATE, 2=UNDERESTIMATE
+    float    cons_over_extra = 0.0f;
+    bool     sample_locs_en = false;
+    VkSampleCountFlagBits sample_locs_per_px = VK_SAMPLE_COUNT_1_BIT;
+    float    sample_locs[4][2] = {{0.5f,0.5f},{0.5f,0.5f},{0.5f,0.5f},{0.5f,0.5f}};
+    bool     has_vrs_state = false;
+    uint32_t vrs_w = 1u, vrs_h = 1u;
+    VkFragmentShadingRateCombinerOpKHR vrs_comb[2] = {
+        VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR, VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR};
+    bool     vs_writes_prim_vrs = false;
+    bool     has_adv_blend = false;
+    bool     adv_src_premul = true;
+    bool     adv_dst_premul = true;
+    VkBlendOverlapEXT adv_overlap = VK_BLEND_OVERLAP_UNCORRELATED_EXT;
+    bool     has_rend_att_locs = false;
+    uint32_t rend_att_locs[SM_MAX_MRT] = {0,1,2,3,4,5,6,7};
+    bool     has_rend_in_att_idxs = false;
+    uint32_t rend_in_att_idxs[SM_MAX_MRT] = {0,1,2,3,4,5,6,7};
 
     // v1.2/v2.0 Thread-safe lazy & async background graphics pipeline compilation
     std::atomic<uint32_t> ref_cnt{1};
@@ -1514,6 +1568,7 @@ struct SmDevice {
     std::vector<SmImage*> aliased_images; // protected by dev->mtx; exact memory-range overlap tracking for DX12 Placed Resources
     bool has_bda = false;
     bool has_tbuf_bindless = false;
+    bool has_dyn_rend_local_read = false;
     uint32_t max_uab_sampled_images = 1048576u;
     bool has_storage_write_no_fmt = false;
     bool linear_storage_image_coherent = false;
@@ -1882,6 +1937,17 @@ struct SmCommandBuffer {
     bool has_dyn_line_stipple = false;  uint32_t dyn_line_stipple_factor = 1u; uint16_t dyn_line_stipple_pattern = 0xFFFFu;
     bool has_dyn_blend_const = false; float dyn_blend_const[4] = {0.f, 0.f, 0.f, 0.f};
 
+    // Wave A2 Dynamic State: Sample Locations, Fragment Shading Rate, Dynamic Rendering Local Read
+    bool has_dyn_sample_locs = false; uint32_t dyn_sample_locs_cnt = 1u; float dyn_sample_locs[4][2] = {};
+    bool has_dyn_sample_locs_en = false; bool dyn_sample_locs_en = false;
+    bool has_dyn_vrs = false; uint32_t dyn_vrs_w = 1u, dyn_vrs_h = 1u;
+    VkFragmentShadingRateCombinerOpKHR dyn_vrs_comb[2] = {
+        VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR, VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR};
+    SmImage* dyn_vrs_img = nullptr; SmImageView* dyn_vrs_view = nullptr;
+    uint32_t dyn_vrs_texel_w = 16u, dyn_vrs_texel_h = 16u;
+    bool has_dyn_att_locs = false; uint32_t dyn_att_locs[SM_MAX_MRT] = {0,1,2,3,4,5,6,7};
+    bool has_dyn_in_att_idxs = false; uint32_t dyn_in_att_idxs[SM_MAX_MRT] = {0,1,2,3,4,5,6,7};
+
     bool has_dyn_stencil_test = false;       bool dyn_stencil_test = false;
     bool has_dyn_stencil_op[2] = {false, false};
     VkStencilOp dyn_stencil_fail[2] = {VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP};
@@ -2135,6 +2201,7 @@ bool sm_ensure_vis_size(SmDevice* dev, uint32_t w, uint32_t h, uint32_t slot_idx
 
 struct SmVsLowerMeta {
     bool writes_point_size = false;
+    bool writes_prim_vrs = false;
     bool writes_clip_dist = false;
     bool writes_cull_dist = false;
     bool writes_prim_id = false;
