@@ -1379,6 +1379,7 @@ struct SmDevice {
     std::unordered_map<VkDescriptorSetLayout, std::vector<SmDynBindSlot>> dsl_dyn_slots;
     std::unordered_map<VkDescriptorSetLayout, std::vector<SmImmutSampSlot>> dsl_immut_samps;
     std::unordered_map<VkDescriptorSetLayout, std::vector<uint32_t>> ubo_arr_dsl_bindings;
+    std::unordered_set<VkDescriptorSetLayout> bindless_heap_dsls;
     std::unordered_map<VkDescriptorSet, std::vector<uint32_t>> ubo_arr_set_bindings;
     std::unordered_map<VkDescriptorPool, std::vector<VkDescriptorSet>> pool_ubo_arr_sets;
     std::atomic<bool> has_ubo_arr_sets{false};
@@ -1719,6 +1720,8 @@ struct SmCommandBuffer {
     bool     force_new_mdi_bucket = false;
     uint32_t wave_rp_op_dep_draws = 0u;
     uint32_t wave_rp_op_col_mats = 0u;
+    uint32_t wave_rp_disc_draws = 0u;
+    uint32_t wave_rp_disc_mats = 0u;
     bool     wave_gfx_sets_clean = false;
     bool     wave_in_flush = false;
     std::vector<VkCommandBuffer> extra_real_cbs;

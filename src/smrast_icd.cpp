@@ -2886,7 +2886,7 @@ static bool sm_can_linear_alias(SmDevice* dev, const VkImageCreateInfo* ci) {
         if (ci->samples != VK_SAMPLE_COUNT_1_BIT || ci->imageType != VK_IMAGE_TYPE_2D ||
             ci->mipLevels != 1 || ci->arrayLayers != 1 || ci->extent.depth != 1 ||
             ci->extent.width < 64 || ci->extent.height < 64 || ci->tiling != VK_IMAGE_TILING_OPTIMAL) return false;
-        static const bool kAllowAliasRtLin = (getenv("SMRAST_ALLOW_ALIAS_RT_LINEAR") != nullptr);
+        static const bool kAllowAliasRtLin = (getenv("SMRAST_NO_ALIAS_RT_LINEAR") == nullptr);
         if ((ci->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
                           VK_IMAGE_CREATE_SPARSE_ALIASED_BIT | VK_IMAGE_CREATE_PROTECTED_BIT |
                           (kAllowAliasRtLin ? 0u : (uint32_t)VK_IMAGE_CREATE_ALIAS_BIT))) != 0) return false;
@@ -2904,12 +2904,13 @@ static bool sm_can_linear_alias(SmDevice* dev, const VkImageCreateInfo* ci) {
     }
     if (ci->extent.width == 0 || ci->extent.height == 0) return false;
     if (ci->tiling != VK_IMAGE_TILING_OPTIMAL) return reject("tiling");
-    // DX12 Placed Resources (VK_IMAGE_CREATE_ALIAS_BIT): keep opt-in via SMRAST_ALLOW_ALIAS_RT_LINEAR=1
-    // because DX12 frame-graph heap aliasing can cause cross-resource memory hazards / device_lost on Placed RTs.
-    static const bool kAllowAliasRtLinCol = (getenv("SMRAST_ALLOW_ALIAS_RT_LINEAR") != nullptr);
+    // Opt 14.4: DX12 Placed Resources (VK_IMAGE_CREATE_ALIAS_BIT) >= 128x128 without STORAGE_BIT use private dedicated
+    // alias_priv_mem (zero heap overlap, zero linear_storage_image_coherent hazard, opt-out via SMRAST_NO_ALIAS_RT_LINEAR=1).
+    static const bool kAllowAliasRtLinCol = (getenv("SMRAST_NO_ALIAS_RT_LINEAR") == nullptr);
+    const bool allow_alias_col = kAllowAliasRtLinCol && ci->extent.width >= 128u && ci->extent.height >= 128u;
     if ((ci->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
                       VK_IMAGE_CREATE_SPARSE_ALIASED_BIT | VK_IMAGE_CREATE_PROTECTED_BIT |
-                      (kAllowAliasRtLinCol ? 0u : (uint32_t)VK_IMAGE_CREATE_ALIAS_BIT))) != 0) return reject("flags");
+                      (allow_alias_col ? 0u : (uint32_t)VK_IMAGE_CREATE_ALIAS_BIT))) != 0) return reject("flags");
     if (sm_format_bpp(ci->format) != sm_format_exact_bpp(ci->format)) return reject("bpp");
     VkFormatFeatureFlags lf = sm_get_linear_fmt_feats(dev, ci->format);
     VkFormatFeatureFlags req_lf = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
@@ -3875,6 +3876,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDescriptorSetLayout(VkDevice d, c
     }
     std::vector<uint32_t> promo_bindings;
     std::vector<SmImmutSampSlot> immut_samps;
+    bool is_bindless_heap = false;
     for (uint32_t i = 0; i < ci->bindingCount; ++i) {
         b[i] = ci->pBindings[i];
         b[i].stageFlags = (VkShaderStageFlags)VK_SHADER_STAGE_COMPUTE_BIT;
@@ -3888,8 +3890,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDescriptorSetLayout(VkDevice d, c
         if (b[i].descriptorType == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) {
             b[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         }
-        bool is_var_cnt = (bf_ci && i < bf_ci->bindingCount &&
-                           (bf_ci->pBindingFlags[i] & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) != 0);
+        VkDescriptorBindingFlags bfl = (bf_ci && i < bf_ci->bindingCount) ? bf_ci->pBindingFlags[i] : 0u;
+        bool is_var_cnt = ((bfl & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) != 0u);
+        // Opt 14.2: Only mark genuine giant DX12 descriptor heaps (>=4096 descriptors) as overflow on alloc;
+        // NEVER mark small 1..64-entry UPDATE_AFTER_BIND/MUTABLE sets that rely on exact per-resource hazard tracking!
+        if (b[i].descriptorCount >= 4096u) {
+            is_bindless_heap = true;
+        }
         if (b[i].descriptorType == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
             bool has_ubo = false, has_ssbo = false;
             if (mut_ci && i < mut_ci->mutableDescriptorTypeListCount) {
@@ -3931,6 +3938,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDescriptorSetLayout(VkDevice d, c
         if (!dyn_ubos.empty()) dev->dsl_dyn_ubos[*out] = std::move(dyn_ubos);
         if (!dyn_slots.empty()) dev->dsl_dyn_slots[*out] = std::move(dyn_slots);
         if (!promo_bindings.empty()) dev->ubo_arr_dsl_bindings[*out] = std::move(promo_bindings);
+        if (is_bindless_heap) dev->bindless_heap_dsls.insert(*out);
         if (!immut_samps.empty()) dev->dsl_immut_samps[*out] = std::move(immut_samps);
     }
     if (r == VK_SUCCESS && *out && __builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_create_dsl(*out, ci);
@@ -3945,6 +3953,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_DestroyDescriptorSetLayout(VkDevice d, VkDe
         dev->dsl_dyn_ubos.erase(l);
         dev->dsl_dyn_slots.erase(l);
         dev->ubo_arr_dsl_bindings.erase(l);
+        dev->bindless_heap_dsls.erase(l);
         dev->dsl_immut_samps.erase(l);
     }
     dev->fn.DestroyDescriptorSetLayout(dev->real_dev, l, a);
@@ -4316,6 +4325,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_AllocateDescriptorSets(VkDevice d, cons
             pset.insert(s[i]);
             if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_alloc_ds(s[i], ai->pSetLayouts[i]);
             auto it = dev->ubo_arr_dsl_bindings.find(ai->pSetLayouts[i]);
+            const bool is_bl_heap = (dev->bindless_heap_dsls.count(ai->pSetLayouts[i]) > 0u);
+            uint32_t fast_fl = 0u;
+            if (is_bl_heap) {
+                SmDevice::SmDsMeta* dm = sm_get_or_alloc_ds_meta_locked(dev, s[i]);
+                dm->imgs_overflow = true;
+                dm->bufs_overflow = true;
+                dm->has_storage_img = true;
+                fast_fl = 0x07u;
+            }
             if (it != dev->ubo_arr_dsl_bindings.end()) {
                 dev->ubo_arr_set_bindings[s[i]] = it->second;
                 dev->pool_ubo_arr_sets[ai->descriptorPool].push_back(s[i]);
@@ -4326,7 +4344,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_AllocateDescriptorSets(VkDevice d, cons
                     if (pb < 64u) bm |= (1ULL << pb);
                     else hi = true;
                 }
-                sm_ds_fast_upsert_locked(dev, s[i], 0u, true, bm, hi);
+                sm_ds_fast_upsert_locked(dev, s[i], fast_fl, true, bm, hi);
+            } else if (is_bl_heap) {
+                sm_ds_fast_upsert_locked(dev, s[i], fast_fl, false, 0ULL, false);
             }
         }
     }
@@ -7001,6 +7021,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_BeginCommandBuffer(VkCommandBuffer cb, 
     scb->force_new_mdi_bucket = false;
     scb->wave_rp_op_dep_draws = 0u;
     scb->wave_rp_op_col_mats = 0u;
+    scb->wave_rp_disc_draws = 0u;
+    scb->wave_rp_disc_mats = 0u;
     scb->wave_gfx_sets_clean = false;
     scb->wave_in_flush = false;
     scb->blend_mats.clear();
@@ -7512,6 +7534,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_ResetCommandBuffer(VkCommandBuffer cb, 
     scb->wave_rp_mdi_slot_mask = 0u;
     scb->force_new_mdi_bucket = false;
     scb->wave_rp_op_dep_draws = scb->wave_rp_op_col_mats = 0u;
+    scb->wave_rp_disc_draws = scb->wave_rp_disc_mats = 0u;
     scb->wave_gfx_sets_clean = false;
     scb->wave_in_flush = false;
     scb->light_batch.active = false;
@@ -16392,6 +16415,8 @@ static void sm_flush_draw_batch(SmCommandBuffer* scb, bool rotate_slot) {
         scb->wave_rp_mdi_slot_mask = 0u;
         scb->wave_rp_op_dep_draws = 0u;
         scb->wave_rp_op_col_mats = 0u;
+        scb->wave_rp_disc_draws = 0u;
+        scb->wave_rp_disc_mats = 0u;
     }
     if (!scb->blend_mats.empty()) {
         did_flush = true;
@@ -17357,22 +17382,45 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
             } else {
                 const bool is_disc_draw = (!eff_no_fs && pipe->fs_has_discard);
                 if (is_disc_draw) {
+                    bool need_disc_roll = (scb->wave_rp_slot_disc != 0u) &&
+                                          (scb->wave_rp_disc_draws >= SM_MEGA_MAX_DRAWS || scb->wave_rp_disc_mats >= SM_NANITE_MAX_MATS);
+                    if (need_disc_roll) {
+                        scb->wave_rp_mdi_slot_mask |= (1u << scb->wave_rp_slot_disc);
+                        uint32_t ns = sm_wave_alloc_slot(scb, sm_wave_rp_exclude_mask(scb));
+                        if (ns == 0u && !scb->rp_buckets.empty()) {
+                            sm_flush_draw_batch(scb, false);
+                            ns = sm_wave_alloc_slot(scb, sm_wave_rp_exclude_mask(scb));
+                        }
+                        if (ns != 0u) {
+                            scb->wave_rp_slot_disc = ns;
+                            scb->wave_rp_disc_draws = 0u;
+                            scb->wave_rp_disc_mats = 0u;
+                        }
+                    }
                     if (scb->wave_rp_slot_disc == 0u)
                         scb->wave_rp_slot_disc = sm_wave_alloc_slot(scb, sm_wave_rp_exclude_mask(scb));
                     rslot = scb->wave_rp_slot_disc;
                 } else {
+                    bool need_op_roll = (scb->wave_rp_slot_op != 0u) &&
+                                        ((eff_no_fs || !pipe->fs_comp_pipe)
+                                         ? (scb->wave_rp_op_dep_draws >= SM_MEGA_MAX_DRAWS)
+                                         : (scb->wave_rp_op_col_mats >= SM_NANITE_MAX_MATS));
+                    if (need_op_roll) {
+                        scb->wave_rp_mdi_slot_mask |= (1u << scb->wave_rp_slot_op);
+                        uint32_t ns = sm_wave_alloc_slot(scb, sm_wave_rp_exclude_mask(scb));
+                        if (ns == 0u && !scb->rp_buckets.empty()) {
+                            sm_flush_draw_batch(scb, false);
+                            ns = sm_wave_alloc_slot(scb, sm_wave_rp_exclude_mask(scb));
+                        }
+                        if (ns != 0u) {
+                            scb->wave_rp_slot_op = ns;
+                            scb->wave_rp_op_dep_draws = 0u;
+                            scb->wave_rp_op_col_mats = 0u;
+                        }
+                    }
                     if (scb->wave_rp_slot_op == 0u)
                         scb->wave_rp_slot_op = sm_wave_alloc_slot(scb, sm_wave_rp_exclude_mask(scb));
-                    bool need_op2 = (eff_no_fs || !pipe->fs_comp_pipe)
-                                    ? (scb->wave_rp_op_dep_draws >= SM_MEGA_MAX_DRAWS)
-                                    : (scb->wave_rp_op_col_mats >= SM_NANITE_MAX_MATS);
-                    if (need_op2) {
-                        if (scb->wave_rp_slot_op2 == 0u)
-                            scb->wave_rp_slot_op2 = sm_wave_alloc_slot(scb, sm_wave_rp_exclude_mask(scb));
-                        rslot = (scb->wave_rp_slot_op2 != 0u) ? scb->wave_rp_slot_op2 : scb->wave_rp_slot_op;
-                    } else {
-                        rslot = scb->wave_rp_slot_op;
-                    }
+                    rslot = scb->wave_rp_slot_op;
                 }
             }
         } else {
@@ -18645,9 +18693,16 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
                 is_new_bk = true;
             }
             scb->rp_pool_draws++;
-            if (wave_on && rslot == scb->wave_rp_slot_op && !(!eff_no_fs && pipe->fs_has_discard)) {
-                if (eff_no_fs || !pipe->fs_comp_pipe) scb->wave_rp_op_dep_draws++;
-                else if (is_new_bk) scb->wave_rp_op_col_mats++;
+            if (wave_on) {
+                if (!(!eff_no_fs && pipe->fs_has_discard)) {
+                    if (rslot == scb->wave_rp_slot_op) {
+                        if (eff_no_fs || !pipe->fs_comp_pipe) scb->wave_rp_op_dep_draws++;
+                        else if (is_new_bk) scb->wave_rp_op_col_mats++;
+                    }
+                } else if (rslot == scb->wave_rp_slot_disc) {
+                    scb->wave_rp_disc_draws++;
+                    if (is_new_bk) scb->wave_rp_disc_mats++;
+                }
             }
         } else if (blend_pool_ok || ro_painter_pool_ok) {
             if (scb->batch.active || !scb->rp_buckets.empty()) sm_flush_draw_batch(scb, false);
@@ -19222,7 +19277,9 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
     // --- PASS 1.2 & 1.3: Compute-Emulated Tessellation Shaders (TCS + Fixed-Function GPU Patch Tessellator + TES) ---
     uint32_t tess_dyn_off = slot * (uint32_t)sizeof(SmTessParamsUBO);
     if (use_tess) {
+        static const bool kXraySubT = (getenv("SMRAST_XRAY_SUB") != nullptr);
         if (pipe->has_tcs && pipe->tcs_comp_pipe) {
+            SmXrayGpuScope _xg_tcs((g_sm_fault_trace_en || kXraySubT) ? scb : nullptr, 7, "  -> TCS(p=%u)", total_tris);
             dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->tcs_comp_pipe);
             bind_app_sets_and_push(pipe->layout->sm_gs_layout);
             dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->layout->sm_gs_layout,
@@ -19231,13 +19288,17 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
             else             dev->fn.CmdDispatch(scb->real_cb, std::max(1u, total_tris), 1, 1);
             emit_pure_compute_barrier(scb);
         }
-        dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->tes_comp_pipe);
-        bind_app_sets_and_push(pipe->layout->sm_gs_layout);
-        dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->layout->sm_gs_layout,
-                                      pipe->layout->sm_set_index, 1, &cur_tess_ds, 1, &tess_dyn_off);
-        if (is_indirect) dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, 4u * 4u);
-        else             dev->fn.CmdDispatch(scb->real_cb, (std::max(1u, total_tris) + 63u) / 64u, 1, 1);
-        emit_pure_compute_barrier(scb);
+        {
+            SmXrayGpuScope _xg_tes((g_sm_fault_trace_en || kXraySubT) ? scb : nullptr, 7, "  -> TES(p=%u)", total_tris);
+            dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->tes_comp_pipe);
+            bind_app_sets_and_push(pipe->layout->sm_gs_layout);
+            dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->layout->sm_gs_layout,
+                                          pipe->layout->sm_set_index, 1, &cur_tess_ds, 1, &tess_dyn_off);
+            // Opt 14.1: 1 workgroup (64 threads) per patch for parallel row-cached 1-atomic TES!
+            if (is_indirect) dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, 16u * 4u);
+            else             dev->fn.CmdDispatch(scb->real_cb, std::max(1u, total_tris), 1, 1);
+            emit_pure_compute_barrier(scb);
+        }
     }
 
     // --- PASS 1.4: Tess -> GS Finalize (when BOTH Tessellation + Geometry Shaders are active!) ---
