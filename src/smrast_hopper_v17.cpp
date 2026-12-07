@@ -4993,7 +4993,9 @@ bool sm_hopper_try_fine_sp(SmCommandBuffer* scb,
             return (s && s[0]) ? std::clamp(atoi(s), 0, 8) : -1;
         }();
         uint32_t mult = (kFineMultEnv >= 0) ? (uint32_t)kFineMultEnv : ((H.cc_major == 9u) ? 4u : 0u);
+        if ((flags2 & 0x00080000u) != 0u && kFineMultEnv < 0) mult = 1u; // Opt 21.2: 78 CTAs (1/SM) on sparse cont rounds!
         uint32_t cap = (mult > 0u) ? std::max(launch_wgs, H.sm_count * mult) : std::max(1u, launch_wgs);
+        if ((flags2 & 0x00080000u) != 0u && kFineMultEnv < 0) cap = std::min<uint32_t>(cap, std::max<uint32_t>(1u, H.sm_count));
         gx = std::min<uint32_t>(cap, std::max<uint32_t>(1u, tx * ty));
         gy = 1u;
     }

@@ -505,7 +505,9 @@ bool sm_hopper_try_fine_bpeel(SmCommandBuffer* scb,
                               uint32_t stn_back_cfg,
                               uint32_t stn_refs,
                               uint32_t stn_flags,
-                              uint32_t launch_wgs);
+                              uint32_t launch_wgs,
+                              uint32_t active_base = 0u,
+                              uint32_t in_hdr_idx = 8u);
 
 // Real VK_KHR_external_memory_fd + VK_KHR_external_semaphore_fd 4-SM Cluster + TMA + Cross-SM DSMEM Engine
 bool sm_hopper_cluster_init(SmDevice* dev);

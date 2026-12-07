@@ -14659,18 +14659,33 @@ static void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
             for (uint32_t r = 1u; r <= n_ovf; ++r) {
                 const uint32_t pp = (r - 1u) & 1u;
                 const uint32_t in_base = b_clean_base + (1u + pp) * nt;
-                const VkDeviceSize in_hdr_off = (VkDeviceSize)sm_sp_ovf_peel_hdr(r) * 4u;
+                const uint32_t in_hdr = sm_sp_ovf_peel_hdr(r);
+                const VkDeviceSize in_hdr_off = (VkDeviceSize)in_hdr * 4u;
                 const VkDeviceSize fs_hdr_off = (VkDeviceSize)sm_sp_ovf_fs_hdr(r) * 4u;
                 const bool is_last = (r == n_ovf);
                 uint32_t cf2 = B.fine_rflags2 | 2u | ((sp_k & 7u) << 13u) | 0x00080000u |
                                (is_last ? (0x00800000u | sm_sp_ovf_sel_bits(r)) : (0x00040000u | sm_sp_ovf_sel_bits(r + 1u)));
-                SmFinePC cfpc = { B.W, B.H, B.tx, b_max_tpt, B.fine_rflags, B.ty,
-                                  5u, in_base, B.min_db, B.max_db, cf2, cap_tiles,
-                                  B.stn_front_cfg, B.stn_back_cfg, B.stn_refs, b_stn_fl };
-                dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pipe);
-                dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pl, 0, 1, &B.fine_ds, 0, nullptr);
-                dev->fn.CmdPushConstants(scb->real_cb, dev->rast.fine_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cfpc), &cfpc);
-                dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, in_hdr_off);
+                bool bp_ovf_ok = false;
+                if (pers_fine && r <= 8u) {
+                    const uint32_t ovf_ws_f2 = 4u | (((SM_DC_WS_PEEL_FINE + (r - 1u)) - SM_DC_WS_BASE) << 3u);
+                    const uint64_t b_stn_bda = B.dep_img ? B.dep_img->stencil_bda : 0ULL;
+                    bp_ovf_ok = sm_hopper_try_fine_bpeel(
+                        scb, S.tri_setup_bda, S.tile_count_bda, S.tile_bins_bda,
+                        S.vis_bda, dep_bda, S.active_tiles_bda, S.ind_disp_bda, b_stn_bda,
+                        B.W, B.H, B.tx, B.ty, b_max_tpt,
+                        B.fine_rflags & ~32768u, cf2 | ovf_ws_f2, B.min_db, B.max_db, cap_tiles,
+                        B.stn_front_cfg, B.stn_back_cfg, B.stn_refs, b_stn_fl, tile_wgs,
+                        in_base, in_hdr);
+                }
+                if (!bp_ovf_ok) {
+                    SmFinePC cfpc = { B.W, B.H, B.tx, b_max_tpt, B.fine_rflags, B.ty,
+                                      5u, in_base, B.min_db, B.max_db, cf2, cap_tiles,
+                                      B.stn_front_cfg, B.stn_back_cfg, B.stn_refs, b_stn_fl };
+                    dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pipe);
+                    dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pl, 0, 1, &B.fine_ds, 0, nullptr);
+                    dev->fn.CmdPushConstants(scb->real_cb, dev->rast.fine_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cfpc), &cfpc);
+                    dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, in_hdr_off);
+                }
                 emit_bin_to_indirect_barrier(scb);
 
                 bind_batch_fs(ovf_slot, false);
