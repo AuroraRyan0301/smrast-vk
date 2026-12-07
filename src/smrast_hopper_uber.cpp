@@ -1711,6 +1711,7 @@ bool sm_hopper_try_uber_mega_bin_fine(SmCommandBuffer* scb,
                                       uint64_t sync_bda) {
     auto* dev = scb->dev;
     auto& H = dev->hopper;
+    if (((bin_flags | fine_flags) & 0x10000000u) != 0u) return false;
     static const bool kEnableMegaUber = []() -> bool {
         const char* s = getenv("SMRAST_HOPPER_MEGA_UBER");
         return (s && strcmp(s, "1") == 0);

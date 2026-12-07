@@ -405,7 +405,8 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
     bool hiz_equal   = dtest && !blend_order && !stencil_only && (dop == 2u) && (pc.peel_mode != 2u);
     bool use_prebin_hiz = ((pc.flags & 8192u) != 0u) && !late_z && !blend_order && !stencil_only && (pc.peel_mode != 2u) && !sp_cont_round;
 
-    float ref_d = in_bounds ? depth_px[pidx] : (greater_wins ? 1.0 : 0.0);
+    bool need_ref_d = dtest || db_en || direct_dep_w;
+    float ref_d = (in_bounds && need_ref_d) ? depth_px[pidx] : (greater_wins ? 1.0 : 0.0);
     bool db_ok = (!db_en) || (ref_d >= pc.min_db && ref_d <= pc.max_db);
     uint orig_s = (stencil_only && in_bounds) ? (stencil_px[pidx] & 0xFFu) : 0u;
     uint cur_s  = orig_s;

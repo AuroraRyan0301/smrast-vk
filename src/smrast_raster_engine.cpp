@@ -313,9 +313,12 @@ bool sm_ensure_geom_capacity(SmDevice* dev, uint32_t need_verts, uint32_t need_t
         if (exp_fd) { S.tri_setup_cu_ptr = new_ts_cu; S.tri_setup_cu_ext = new_ts_ext; S.tri_setup_mem_sz = new_ts_msz; }
         S.cap_verts = nv;
         S.cap_tris  = nt;
-        R.vs_ds_cache.clear(); R.bin_ds_cache.clear(); R.fine_ds_cache.clear();
-        R.fs_ds_cache.clear(); R.gs_ds_cache.clear();  R.dep_ds_cache.clear();
-        R.ds_cache_gen.fetch_add(1, std::memory_order_release);
+        {
+            std::unique_lock<std::shared_mutex> dlk(R.ds_pool_mtx);
+            R.vs_ds_cache.clear(); R.bin_ds_cache.clear(); R.fine_ds_cache.clear();
+            R.fs_ds_cache.clear(); R.gs_ds_cache.clear();  R.dep_ds_cache.clear();
+            R.ds_cache_gen.fetch_add(1, std::memory_order_release);
+        }
     }
     return true;
 }
@@ -1098,14 +1101,17 @@ bool sm_ensure_vis_size(SmDevice* dev, uint32_t w, uint32_t h, uint32_t slot_idx
         S.tiles_x = tx; S.tiles_y = ty;
         S.vis_inited = init_done;
         if (init_done && did_idx_init) S.idx_scan_inited = true;
-        R.bin_ds_cache.clear();
-        R.fine_ds_cache.clear();
-        R.fs_ds_cache.clear();
-        R.gs_ds_cache.clear();
-        R.dep_ds_cache.clear();
-        R.hiz_ds_cache.clear();
-        R.ind_prep_ds_cache.clear();
-        R.ds_cache_gen.fetch_add(1, std::memory_order_release);
+        {
+            std::unique_lock<std::shared_mutex> dlk(R.ds_pool_mtx);
+            R.bin_ds_cache.clear();
+            R.fine_ds_cache.clear();
+            R.fs_ds_cache.clear();
+            R.gs_ds_cache.clear();
+            R.dep_ds_cache.clear();
+            R.hiz_ds_cache.clear();
+            R.ind_prep_ds_cache.clear();
+            R.ds_cache_gen.fetch_add(1, std::memory_order_release);
+        }
         if (S.direct_reset_ds) {
             VkBuffer rbufs[7] = {R.dummy_buf, R.vs_ubo_buf, S.tile_count_buf, S.ind_disp_buf, R.dummy_buf, R.dummy_buf, R.mega_meta_buf};
             VkDescriptorBufferInfo rbi[7];

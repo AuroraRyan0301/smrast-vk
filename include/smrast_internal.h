@@ -18,6 +18,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -298,6 +299,8 @@ struct BackendDevFns {
     PFN_vkCmdUpdateBuffer CmdUpdateBuffer = nullptr;
     PFN_vkCmdClearColorImage CmdClearColorImage = nullptr;
     PFN_vkCmdPipelineBarrier CmdPipelineBarrier = nullptr;
+    PFN_vkCmdWriteTimestamp CmdWriteTimestamp = nullptr;
+    PFN_vkCmdWriteTimestamp2 CmdWriteTimestamp2 = nullptr;
     PFN_vkGetBufferDeviceAddress GetBufferDeviceAddress = nullptr;
     PFN_vkCreateCuModuleNVX CreateCuModuleNVX = nullptr;
     PFN_vkDestroyCuModuleNVX DestroyCuModuleNVX = nullptr;
@@ -408,7 +411,8 @@ struct SmImage {
     uint64_t stencil_bda = 0;
     VkImage real_stencil_img = VK_NULL_HANDLE;
     VkDeviceMemory real_stencil_mem = VK_NULL_HANDLE;
-    VkDeviceMemory real_img_mem = VK_NULL_HANDLE; // owned memory for swapchain real_img
+    VkDeviceMemory real_img_mem = VK_NULL_HANDLE; // owned memory for swapchain/linear-aliased real_img
+    uint64_t alias_priv_tracked_sz = 0; // non-zero when accounted in dev->alias_priv_bytes
     VkBuffer host_buf = VK_NULL_HANDLE;
     VkDeviceMemory host_mem = VK_NULL_HANDLE;
     void* host_ptr = nullptr;
@@ -630,6 +634,7 @@ struct SmFsCompileHints {
     bool     depth_bounds_en        = true;
     bool     enable_tbuf            = false;
     bool     enable_fused_blend     = false;
+    bool     enable_direct_storage  = false;
 };
 
 struct SmSpecCopy {
@@ -1253,6 +1258,7 @@ struct SmRasterEngine {
     uint32_t xfb_ds_cursor = 0;
     uint32_t vs_ds_cursor = 0, gs_ds_cursor = 0, fs_ds_cursor = 0, bin_ds_cursor = 0, fine_ds_cursor = 0, dep_ds_cursor = 0, hiz_ds_cursor = 0;
     std::atomic<uint64_t> ds_cache_gen{1};
+    std::shared_mutex ds_pool_mtx;
     std::unordered_map<uint64_t, VkDescriptorSet> vs_ds_cache;
     std::unordered_map<uint64_t, VkDescriptorSet> gs_ds_cache;
     std::unordered_map<uint64_t, VkDescriptorSet> fs_ds_cache;
@@ -1417,8 +1423,23 @@ struct SmDevice {
         bool bufs_overflow = false;
         bool mat_cached = false;
         bool dyn_cached = false;
-        void clear() { res.clear(); dyn.clear(); imgs.clear(); bufs.clear(); res_bmask = 0ULL; buf_bmask = 0ULL; has_storage_img = false; imgs_overflow = false; bufs_overflow = false; mat_cached = false; dyn_cached = false; }
+        uint8_t fast_flags = 0u; // bit0=imgs_ovf, bit1=bufs_ovf, bit2=has_stor_img, bit5=has_any_img, bit6=has_any_buf
+        void clear() { res.clear(); dyn.clear(); imgs.clear(); bufs.clear(); res_bmask = 0ULL; buf_bmask = 0ULL; has_storage_img = false; imgs_overflow = false; bufs_overflow = false; mat_cached = false; dyn_cached = false; fast_flags = 0u; }
     };
+    // DX12 Opt Pack v7.1: Lock-free O(1) open-addressed seqlock cache for hot bindless/heap VkDescriptorSets
+    // (eliminates global dev->mtx contention across 16k+ vkd3d-proton vkUpdateDescriptorSets / vkCopyDescriptorSets / frame!)
+    static constexpr uint32_t DS_FAST_CAP = 512u; // power of 2
+    struct SmDsFastEntry {
+        std::atomic<uint64_t> ds{0ULL};
+        std::atomic<uint64_t> promo_bmask{0ULL};
+        std::atomic<uint32_t> flags{0u}; // bit0=imgs_ovf, bit1=bufs_ovf, bit2=has_stor_img, bit3=has_promo_ubo, bit4=promo_bmask_hi, bit5=has_any_img, bit6=has_any_buf
+        std::atomic<uint32_t> pad{0u};
+    };
+    std::atomic<uint64_t> ds_fast_seq{0ULL}; // even=stable, odd=writer under dev->mtx
+    std::atomic<uint32_t> ds_fast_cnt{0u};
+    std::atomic<bool>     ds_fast_ubo_exact{true};
+    std::atomic<bool>     ds_fast_meta_exact{true}; // true iff EVERY live DS with (has_any_img|has_any_buf|has_stor_img) is in ds_fast[]
+    SmDsFastEntry         ds_fast[DS_FAST_CAP];
     struct SmSampBlCache { VkSampler samp = VK_NULL_HANDLE; uint32_t slot = 0; uint64_t res_id = 0; };
     SmSampBlCache samp_bl_cache[64];
     struct SmTbufBlCache { VkBufferView bv = VK_NULL_HANDLE; uint32_t slot = 0; uint8_t kind = 0; uint64_t res_id = 0; };
@@ -1445,6 +1466,7 @@ struct SmDevice {
     bool linear_storage_image_coherent = false;
     std::atomic<int32_t> recording_cbs{0};
     std::atomic<int32_t> recording_gfx_cbs{0};
+    std::atomic<uint64_t> alias_priv_bytes{0}; // total live private linear-alias VRAM bytes for ALIAS_BIT Placed RTs
     uint32_t compiled_gfx_pipes = 0;
     uint32_t failed_gfx_pipes = 0;
     VkPipelineCache internal_pipe_cache = VK_NULL_HANDLE;
@@ -1470,6 +1492,7 @@ struct SmPushDescSet {
     std::vector<VkWriteDescriptorSet> writes;
     std::vector<std::vector<VkDescriptorBufferInfo>> bufs;
     std::vector<std::vector<VkDescriptorImageInfo>>  imgs;
+    std::vector<std::vector<SmImage*>>               sm_imgs;
     std::vector<std::vector<VkBufferView>>           bvs;
     std::vector<SmDsResourceRec>                     recs;
 };
@@ -1670,8 +1693,11 @@ struct SmCommandBuffer {
     std::vector<SmDagSeg> dag_segs;
     uint32_t dag_cur_pred_cnt = 0;
     uint32_t dag_cur_preds[8] = {0};
-    // v2.0 Pillar A: Cross-RP Batch Coalescing (linear_aliased RPs separated by catch-all barriers)
+    // v2.0/v5 Pillar A: Cross-RP Batch Coalescing (linear_aliased & OPTIMAL RPs across catch-all/UAV barriers)
     bool     rp_buckets_deferred = false;
+    bool     deferred_rp_has_opt_sync = false;
+    bool     deferred_rp_dep_sync = false;
+    bool     deferred_rp_dep_wrote = false;
     uint32_t deferred_rp_w = 0u, deferred_rp_h = 0u;
     SmImage* deferred_rp_dep = nullptr;
     uint32_t deferred_rp_dep_mip = 0u, deferred_rp_dep_lay = 0u;
@@ -1679,6 +1705,8 @@ struct SmCommandBuffer {
     SmImage* deferred_rp_cols[SM_MAX_MRT] = {};
     uint32_t deferred_rp_col_mips[SM_MAX_MRT] = {};
     uint32_t deferred_rp_col_lays[SM_MAX_MRT] = {};
+    bool     deferred_rp_col_sync[SM_MAX_MRT] = {};
+    bool     deferred_rp_col_wrote[SM_MAX_MRT] = {};
     // v2.0 Pillar B: Single-Queue Barrierless Hopper CWD Multi-Slot Wave Engine
     std::vector<SmWaveRtJob> wave_rt_jobs;
     std::vector<SmWaveRtJob::SmWaveBufRange> wave_ring_writes; // disjoint 64KB-aligned ring-slab copies since last flush
@@ -1687,6 +1715,8 @@ struct SmCommandBuffer {
     uint32_t wave_rp_slot_op = 0u;
     uint32_t wave_rp_slot_op2 = 0u;
     uint32_t wave_rp_slot_disc = 0u;
+    uint32_t wave_rp_mdi_slot_mask = 0u;
+    bool     force_new_mdi_bucket = false;
     uint32_t wave_rp_op_dep_draws = 0u;
     uint32_t wave_rp_op_col_mats = 0u;
     bool     wave_gfx_sets_clean = false;
@@ -1804,14 +1834,14 @@ struct SmCommandBuffer {
     VkDeviceSize xfb_offs[4] = {0, 0, 0, 0};
     VkDeviceSize xfb_sizes[4] = {0, 0, 0, 0};
 
-    // v1.2/v2.0 Lock-free per-CB MRU + Direct-Mapped Descriptor Set Cache (eliminates per-draw dev->mtx + hash lookups!)
+    // v1.2/v2.0/v10 Lock-free per-CB 64-entry Direct-Mapped Descriptor Set Caches (eliminates per-draw dev->mtx contention!)
     uint64_t mru_gen = 0;
-    uint64_t mru_key[8] = {0,0,0,0,0,0,0,0}; // 0=vs, 1=gs, 2=fs, 3=bin, 4=fine, 5=dep, 6=hiz, 7=ind
-    VkDescriptorSet mru_ds[8] = {VK_NULL_HANDLE};
-    uint64_t vs_ds_mru_key[32] = {0};
-    VkDescriptorSet vs_ds_mru_val[32] = {VK_NULL_HANDLE};
-    uint64_t ind_ds_mru_key[16] = {0};
-    VkDescriptorSet ind_ds_mru_val[16] = {VK_NULL_HANDLE};
+    uint64_t mru_key[8][64] = {{0}}; // 0=vs, 1=gs, 2=fs, 3=bin, 4=fine, 5=dep, 6=hiz, 7=ind
+    VkDescriptorSet mru_ds[8][64] = {{VK_NULL_HANDLE}};
+    uint64_t vs_ds_mru_key[128] = {0};
+    VkDescriptorSet vs_ds_mru_val[128] = {VK_NULL_HANDLE};
+    uint64_t ind_ds_mru_key[64] = {0};
+    VkDescriptorSet ind_ds_mru_val[64] = {VK_NULL_HANDLE};
     // v2.0 Step 4.2: 1-entry zero-hash VS & IndPrep DS fast caches
     VkDescriptorSet last_vs_ds = VK_NULL_HANDLE;
     uint32_t last_vs_rslot = 0xFFFFFFFFu;
