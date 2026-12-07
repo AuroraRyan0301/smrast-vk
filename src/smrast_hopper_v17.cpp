@@ -3453,6 +3453,7 @@ static const char* kPtxDpxFineSp = R"PTX(
     .shared .align 4  .u32 s_act_mask;    // Opt 20.1b: (act_row_mask<<16) | act_col_or for sp_cont_round exact bbox culling
     .shared .align 4  .u32 s_wzmin[8];
     .shared .align 4  .u32 s_wzmax[8];
+    .shared .align 4  .u32 s_sub_k[8];    // Opt 27.2: per-8x4-sub-tile monotonic Hi-Z depth key + 4 ULP!
     .shared .align 4  .u32 s_mmask[24];
 
     .reg .u64 %rd<26>;
@@ -3700,6 +3701,13 @@ SET_BEST_D:
         mov.b32 %r28, %f10; and.b32 %r28, %r28, 0x7FFFFFFF; // hmin_u
         max.f32 %f10, %f9, 0f00000000; min.f32 %f10, %f10, 0f3F800000;
         mov.b32 %r29, %f10; and.b32 %r29, %r29, 0x7FFFFFFF; // hmax_u
+        setp.lt.u32 %p1, %r9, 8;
+        @!%p1 bra HIZ_READY;
+            add.u32 %r34, %r29, 4;
+            sub.u32 %r35, 0x3F800000, %r28; add.u32 %r35, %r35, 4;
+            selp.u32 %r34, %r34, %r35, %p16;
+            @%p18 mov.u32 %r34, 0xFFFFFFFF;
+            shl.b32 %r36, %r9, 2; mov.u32 %r37, s_sub_k; add.u32 %r37, %r37, %r36; st.shared.u32 [%r37], %r34;
         bra HIZ_READY;
 
 COMPUTE_HIZ_REDUX:
@@ -3715,6 +3723,11 @@ COMPUTE_HIZ_REDUX:
         shl.b32 %r36, %r10, 2;
         mov.u32 %r37, s_wzmin; add.u32 %r37, %r37, %r36; st.shared.u32 [%r37], %r34;
         mov.u32 %r37, s_wzmax; add.u32 %r37, %r37, %r36; st.shared.u32 [%r37], %r35;
+        add.u32 %r32, %r35, 4;
+        sub.u32 %r33, 0x3F800000, %r34; add.u32 %r33, %r33, 4;
+        selp.u32 %r32, %r32, %r33, %p16;
+        @%p18 mov.u32 %r32, 0xFFFFFFFF;
+        mov.u32 %r37, s_sub_k; add.u32 %r37, %r37, %r36; st.shared.u32 [%r37], %r32;
 HIZ_BAR1:
     bar.sync 0;
     setp.ne.u32 %p1, %r9, 0;
@@ -4016,8 +4029,18 @@ SUB_RY_LOOP:
     add.u32 %r65, %r65, %r61;
     shl.b32 %r65, %r65, 2;
     mov.u32 %r66, s_sub; add.u32 %r66, %r66, %r65;
-    @%p22 atom.shared.or.b32 %r67, [%r66+0],  %r62;
-    @%p23 atom.shared.or.b32 %r67, [%r66+32], %r62;
+    // Opt 27.2: Exact per-8x4-sub-tile Hi-Z filter (culls occluded tris on 7/8 wall sub-tiles even when 1 sub-tile sees sky!)
+    shl.b32 %r55, %r64, 3; mov.u32 %r56, s_sub_k; add.u32 %r56, %r56, %r55;
+    @!%p22 bra SUB_RY_R;
+        ld.shared.u32 %r57, [%r56+0];
+        setp.le.u32 %p1, %r47, %r57;
+        @%p1 atom.shared.or.b32 %r67, [%r66+0],  %r62;
+SUB_RY_R:
+    @!%p23 bra SUB_RY_NXT;
+        ld.shared.u32 %r57, [%r56+4];
+        setp.le.u32 %p1, %r47, %r57;
+        @%p1 atom.shared.or.b32 %r67, [%r66+32], %r62;
+SUB_RY_NXT:
     add.u32 %r64, %r64, 1;
     bra SUB_RY_LOOP;
 
@@ -4282,6 +4305,9 @@ AFTER_PIXELS:
         @%p1 bra SP_TIGHT_LT_B1;
             shl.b32 %r36, %r10, 2;
             mov.u32 %r37, s_wzmax; add.u32 %r37, %r37, %r36; st.shared.u32 [%r37], %r35;
+            add.u32 %r34, %r35, 4;
+            mov.u32 %r37, s_sub_k; add.u32 %r37, %r37, %r36;
+            ld.shared.u32 %r33, [%r37]; min.u32 %r34, %r33, %r34; st.shared.u32 [%r37], %r34;
 SP_TIGHT_LT_B1:
         bar.sync 0;
         setp.ne.u32 %p1, %r9, 0;
@@ -4309,6 +4335,9 @@ SP_TIGHT_GT:
         @%p1 bra SP_TIGHT_GT_B1;
             shl.b32 %r36, %r10, 2;
             mov.u32 %r37, s_wzmin; add.u32 %r37, %r37, %r36; st.shared.u32 [%r37], %r34;
+            sub.u32 %r35, 0x3F800000, %r34; add.u32 %r35, %r35, 4;
+            mov.u32 %r37, s_sub_k; add.u32 %r37, %r37, %r36;
+            ld.shared.u32 %r33, [%r37]; min.u32 %r35, %r33, %r35; st.shared.u32 [%r37], %r35;
 SP_TIGHT_GT_B1:
         bar.sync 0;
         setp.ne.u32 %p1, %r9, 0;
