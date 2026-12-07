@@ -2689,6 +2689,9 @@ bool sm_hopper_init(SmDevice* dev) {
     if (getenv("SMRAST_HOPPER_NO_FINE"))      H.use_dpx_fine    = false;
     if (getenv("SMRAST_HOPPER_NO_UBER"))      H.use_uber_kernel = false;
     if (getenv("SMRAST_HOPPER_NO_COPY"))      H.use_tma_copy    = false;
+    // On Blackwell+ (cc >= 10), spin-wait multi-CTA grid barriers tuned for sm_90a occupancy can deadlock
+    // under desktop preemption / different SMEM-reg limits; disable uber grid-barrier by default on cc >= 10.
+    if (H.cc_major >= 10u && !getenv("SMRAST_HOPPER_UBER")) H.use_uber_kernel = false;
 
     // 1. Bind 4 KB PURE DEVICE_LOCAL GPU-resident sync buffer (BDA) for L2-cached atomics & sense-reversing Grid Barrier!
     //    CRITICAL: Must NEVER use HOST_VISIBLE|HOST_COHERENT BAR1 memory (82x slower on GPU atomics: 27 us vs 2,234 us!).

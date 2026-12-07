@@ -2219,7 +2219,12 @@ bool sm_hopper_try_fine_v17(SmCommandBuffer* scb,
         &W, &H_px, &tx, &max_tris_per_tile, &flags, &ty, &min_db, &max_db,
         &flags2, &meta_idx, &stn_front_cfg, &stn_back_cfg, &stn_refs, &stn_flags
     };
-    uint32_t cap = std::max(launch_wgs, H.sm_count * 4u);
+    static const int kFineMultEnv17 = []() -> int {
+        const char* s = getenv("SMRAST_HOPPER_FINE_CTA_MULT");
+        return (s && s[0]) ? std::clamp(atoi(s), 0, 8) : -1;
+    }();
+    uint32_t mult = (kFineMultEnv17 >= 0) ? (uint32_t)kFineMultEnv17 : ((H.cc_major == 9u) ? 4u : 0u);
+    uint32_t cap = (mult > 0u) ? std::max(launch_wgs, H.sm_count * mult) : std::max(1u, launch_wgs);
     uint32_t gx = pers_ws ? std::min<uint32_t>(cap, std::max<uint32_t>(1u, tx * ty)) : tx;
     uint32_t gy = pers_ws ? 1u : ty;
     VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX, nullptr, H.fn_dpx_fine_v17,
@@ -2275,7 +2280,12 @@ bool sm_hopper_try_fine_bpeel(SmCommandBuffer* scb,
         &W, &H_px, &tx, &max_tris_per_tile, &flags, &ty, &min_db, &max_db,
         &flags2, &meta_idx, &stn_front_cfg, &stn_back_cfg, &stn_refs, &stn_flags
     };
-    uint32_t cap = std::max(launch_wgs, H.sm_count * 4u);
+    static const int kFineMultEnv17 = []() -> int {
+        const char* s = getenv("SMRAST_HOPPER_FINE_CTA_MULT");
+        return (s && s[0]) ? std::clamp(atoi(s), 0, 8) : -1;
+    }();
+    uint32_t mult = (kFineMultEnv17 >= 0) ? (uint32_t)kFineMultEnv17 : ((H.cc_major == 9u) ? 4u : 0u);
+    uint32_t cap = (mult > 0u) ? std::max(launch_wgs, H.sm_count * mult) : std::max(1u, launch_wgs);
     uint32_t gx = pers_ws ? std::min<uint32_t>(cap, std::max<uint32_t>(1u, tx * ty)) : tx;
     uint32_t gy = pers_ws ? 1u : ty;
     VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX, nullptr, H.fn_dpx_fine_bpeel,

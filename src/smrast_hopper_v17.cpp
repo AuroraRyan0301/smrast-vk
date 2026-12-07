@@ -4789,6 +4789,8 @@ bool sm_hopper_try_fused_indprep_idxscan(SmCommandBuffer* scb,
         return (s && s[0]) ? (uint32_t)std::clamp(atoi(s), 1, 128) : 24u;
     }();
     const bool use_1cta = (!kLegacyFip && H.fn_fused_ip_1cta != VK_NULL_HANDLE && K <= kFip1CtaMaxK);
+    // Multi-CTA fused_ip uses a spin-wait PHASE2_BARRIER tuned for sm_90a; on cc >= 10 fall back to parallel GLSL for K > 64.
+    if (!use_1cta && H.cc_major >= 10u && !getenv("SMRAST_HOPPER_FIP_MULTI")) return false;
     uint32_t max_ctas = std::max(1u, H.sm_count); // 1 CTA/SM single-wave -> 3-4x less PHASE2_BARRIER contention!
     uint32_t num_ctas = use_1cta ? 1u : std::clamp<uint32_t>((K + kFipDrawsPerCta - 1u) / kFipDrawsPerCta, 1u, max_ctas);
     uint64_t mega_idx_bda = ((mode_flags & 1u) != 0u) ? R.mega_idx_bda : 0ULL;
@@ -4953,8 +4955,14 @@ bool sm_hopper_try_fine_sp(SmCommandBuffer* scb,
     uint32_t gx = direct_2d ? tx : 1u;
     uint32_t gy = direct_2d ? ty : 1u;
     if (pers_ws) {
-        // Higher SM occupancy (up to 4 CTAs/SM = 312 CTAs on H20) hides HBM3 tris[] latency on dense foliage!
-        uint32_t cap = std::max(launch_wgs, H.sm_count * 4u);
+        // Higher SM occupancy (up to 4 CTAs/SM = 312 CTAs on headless H20) hides HBM3 tris[] latency;
+        // on Blackwell desktop (cc >= 10) keep preemption-friendly launch_wgs unless overridden!
+        static const int kFineMultEnv = []() -> int {
+            const char* s = getenv("SMRAST_HOPPER_FINE_CTA_MULT");
+            return (s && s[0]) ? std::clamp(atoi(s), 0, 8) : -1;
+        }();
+        uint32_t mult = (kFineMultEnv >= 0) ? (uint32_t)kFineMultEnv : ((H.cc_major == 9u) ? 4u : 0u);
+        uint32_t cap = (mult > 0u) ? std::max(launch_wgs, H.sm_count * mult) : std::max(1u, launch_wgs);
         gx = std::min<uint32_t>(cap, std::max<uint32_t>(1u, tx * ty));
         gy = 1u;
     }

@@ -1065,7 +1065,7 @@ struct alignas(256) SmClearUBO {
     uint32_t clear_rect[4];      // v1.2: x0, y0, x1, y1 (if x1 > x0, partial-rect vkCmdClearAttachments!)
 };
 
-static constexpr uint32_t SM_MAX_RASTER_SLOTS = 20u;
+static constexpr uint32_t SM_MAX_RASTER_SLOTS = 28u;
 
 struct SmRasterSlot {
     VkBuffer clip_vert_buf = VK_NULL_HANDLE;   VkDeviceMemory clip_vert_mem = VK_NULL_HANDLE;   uint64_t clip_vert_bda = 0;

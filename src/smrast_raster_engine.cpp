@@ -576,7 +576,7 @@ bool sm_init_raster_engine(SmDevice* dev) {
             }
         }
         R.num_slots = (dev_vram >= (80ULL << 30)) ? SM_MAX_RASTER_SLOTS
-                    : ((dev_vram >= (64ULL << 30)) ? std::min<uint32_t>(12u, SM_MAX_RASTER_SLOTS)
+                    : ((dev_vram >= (64ULL << 30)) ? std::min<uint32_t>(16u, SM_MAX_RASTER_SLOTS)
                     : ((dev_vram >= (48ULL << 30)) ? std::min<uint32_t>(8u, SM_MAX_RASTER_SLOTS)
                     : ((dev_vram >= (24ULL << 30)) ? std::min<uint32_t>(4u, SM_MAX_RASTER_SLOTS) : 1u)));
         if (const char* senv = getenv("SMRAST_NUM_SLOTS"); senv && senv[0]) {

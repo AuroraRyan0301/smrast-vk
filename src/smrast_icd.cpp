@@ -38,6 +38,7 @@ struct SmCpuProf {
     std::atomic<uint64_t> flush_ns{0}, flush_n{0};
     std::atomic<uint64_t> wave_fl_ns{0}, wave_fl_n{0};
     std::atomic<uint64_t> upd_ds_ns{0}, upd_ds_real_ns{0}, upd_ds_n{0}, upd_ds_slow_n{0};
+    std::atomic<uint64_t> upd_ds_cp_fast_n{0}, upd_ds_w16_fast_n{0}, upd_ds_flk_n{0}, upd_ds_fnlk_n{0};
     std::atomic<uint64_t> bind_ds_ns{0}, bind_ds_n{0};
     std::atomic<uint64_t> bar_ns{0}, bar_n{0};
     std::atomic<uint64_t> rp_ns{0}, rp_n{0};
@@ -2904,10 +2905,10 @@ static bool sm_can_linear_alias(SmDevice* dev, const VkImageCreateInfo* ci) {
     }
     if (ci->extent.width == 0 || ci->extent.height == 0) return false;
     if (ci->tiling != VK_IMAGE_TILING_OPTIMAL) return reject("tiling");
-    // Opt 14.4: DX12 Placed Resources (VK_IMAGE_CREATE_ALIAS_BIT) >= 128x128 without STORAGE_BIT use private dedicated
-    // alias_priv_mem (zero heap overlap, zero linear_storage_image_coherent hazard, opt-out via SMRAST_NO_ALIAS_RT_LINEAR=1).
+    // Opt 14.4 + Opt 17.3a: DX12 Placed Resources (VK_IMAGE_CREATE_ALIAS_BIT) >= 32x32 (including STORAGE_BIT when
+    // linear_storage_image_coherent==true!) use private dedicated alias_priv_mem -> zero SyncI2A/SyncA2I copies!
     static const bool kAllowAliasRtLinCol = (getenv("SMRAST_NO_ALIAS_RT_LINEAR") == nullptr);
-    const bool allow_alias_col = kAllowAliasRtLinCol && ci->extent.width >= 128u && ci->extent.height >= 128u;
+    const bool allow_alias_col = kAllowAliasRtLinCol && ci->extent.width >= 32u && ci->extent.height >= 32u;
     if ((ci->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
                       VK_IMAGE_CREATE_SPARSE_ALIASED_BIT | VK_IMAGE_CREATE_PROTECTED_BIT |
                       (allow_alias_col ? 0u : (uint32_t)VK_IMAGE_CREATE_ALIAS_BIT))) != 0) return reject("flags");
@@ -2915,7 +2916,10 @@ static bool sm_can_linear_alias(SmDevice* dev, const VkImageCreateInfo* ci) {
     VkFormatFeatureFlags lf = sm_get_linear_fmt_feats(dev, ci->format);
     VkFormatFeatureFlags req_lf = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     if ((ci->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0) {
-        if (!dev->linear_storage_image_coherent || (ci->flags & VK_IMAGE_CREATE_ALIAS_BIT) != 0 ||
+        static const bool kNoStorageAliasRt = (getenv("SMRAST_NO_STORAGE_ALIAS_RT") != nullptr);
+        const bool alias_storage_ok = allow_alias_col && !kNoStorageAliasRt;
+        if (!dev->linear_storage_image_coherent ||
+            (!alias_storage_ok && (ci->flags & VK_IMAGE_CREATE_ALIAS_BIT) != 0) ||
             getenv("SMRAST_NO_STORAGE_LINEAR_ALIAS") != nullptr)
             return reject("storage_lin");
         req_lf |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
@@ -4375,33 +4379,53 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
     if (__builtin_expect(wc == 0u && cc > 0u && cs != nullptr && kOptV7, 1)) {
         const bool has_bl = dev->rast.has_bindless;
         bool all_noop = true;
+        VkDescriptorSet c_last_src = VK_NULL_HANDLE, c_last_dst = VK_NULL_HANDLE;
+        int c_last_csr = -1, c_last_cdr = -1;
+        uint32_t c_last_csf = 0u, c_last_cdf = 0u;
+        bool c_last_cme = false;
         for (uint32_t c = 0; c < cc; ++c) {
-            if (has_bl && cs[c].srcArrayElement == 0u && cs[c].dstArrayElement == 0u && cs[c].descriptorCount == 1u) {
-                all_noop = false; break;
+            if (cs[c].srcSet != c_last_src) {
+                uint64_t cpm = 0ULL; bool cue = false;
+                c_last_src = cs[c].srcSet;
+                c_last_csr = sm_ds_fast_lookup(dev, c_last_src, c_last_csf, cpm, cue, c_last_cme);
             }
-            uint32_t csf = 0u, cdf = 0u;
-            uint64_t cpm = 0ULL;
-            bool cue = false, cme = false;
-            int csr = sm_ds_fast_lookup(dev, cs[c].srcSet, csf, cpm, cue, cme);
-            if (csr < 0) { all_noop = false; break; }
-            if (csr == 0) {
-                if (!cme) { all_noop = false; break; }
+            if (c_last_csr < 0) { all_noop = false; break; }
+            if (has_bl && cs[c].srcArrayElement == 0u && cs[c].dstArrayElement == 0u && cs[c].descriptorCount == 1u) {
+                // Only skip bindless-slot-0 copy if BOTH src and dst are overflowed giant bindless heaps!
+                if (c_last_csr != 1 || (c_last_csf & 0x03u) != 0x03u) { all_noop = false; break; }
+                if (cs[c].dstSet != c_last_dst) {
+                    uint64_t cpm = 0ULL; bool cue = false, cme2 = false;
+                    c_last_dst = cs[c].dstSet;
+                    c_last_cdr = sm_ds_fast_lookup(dev, c_last_dst, c_last_cdf, cpm, cue, cme2);
+                }
+                if (c_last_cdr != 1 || (c_last_cdf & 0x03u) != 0x03u) { all_noop = false; break; }
+            }
+            if (c_last_csr == 0) {
+                if (!c_last_cme) { all_noop = false; break; }
                 continue;
             }
-            const bool s_img  = (csf & 0x20u) != 0u;
-            const bool s_buf  = (csf & 0x40u) != 0u;
-            const bool s_stor = (csf & 0x04u) != 0u;
+            const bool s_img  = (c_last_csf & 0x20u) != 0u;
+            const bool s_buf  = (c_last_csf & 0x40u) != 0u;
+            const bool s_stor = (c_last_csf & 0x04u) != 0u;
             if (!s_img && !s_buf && !s_stor) continue;
-            int cdr = sm_ds_fast_lookup(dev, cs[c].dstSet, cdf, cpm, cue, cme);
-            if (cdr != 1 || (s_img && (cdf & 0x01u) == 0u) || (s_buf && (cdf & 0x02u) == 0u) || (s_stor && (cdf & 0x04u) == 0u)) {
+            if (cs[c].dstSet != c_last_dst) {
+                uint64_t cpm = 0ULL; bool cue = false, cme2 = false;
+                c_last_dst = cs[c].dstSet;
+                c_last_cdr = sm_ds_fast_lookup(dev, c_last_dst, c_last_cdf, cpm, cue, cme2);
+            }
+            if (c_last_cdr != 1 || (s_img && (c_last_cdf & 0x01u) == 0u) || (s_buf && (c_last_cdf & 0x02u) == 0u) || (s_stor && (c_last_cdf & 0x04u) == 0u)) {
                 all_noop = false; break;
             }
         }
         if (__builtin_expect(all_noop, 1)) {
             if (__builtin_expect(g_sm_cpu_prof_env, 0)) {
-                SmCpuScope _cs_uds(g_sm_cpu_prof.upd_ds_ns, &g_sm_cpu_prof.upd_ds_n);
-                SmCpuScope _cs_udr(g_sm_cpu_prof.upd_ds_real_ns);
+                uint64_t t0 = sm_prof_now_ns();
                 dev->fn.UpdateDescriptorSets(dev->real_dev, 0u, nullptr, cc, cs);
+                uint64_t dt = sm_prof_now_ns() - t0;
+                g_sm_cpu_prof.upd_ds_ns.fetch_add(dt, std::memory_order_relaxed);
+                g_sm_cpu_prof.upd_ds_real_ns.fetch_add(dt, std::memory_order_relaxed);
+                g_sm_cpu_prof.upd_ds_n.fetch_add(1, std::memory_order_relaxed);
+                g_sm_cpu_prof.upd_ds_cp_fast_n.fetch_add(1, std::memory_order_relaxed);
             } else {
                 dev->fn.UpdateDescriptorSets(dev->real_dev, 0u, nullptr, cc, cs);
             }
@@ -4475,9 +4499,13 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
         }
         if (all_b_ok) {
             if (__builtin_expect(g_sm_cpu_prof_env, 0)) {
-                SmCpuScope _cs_uds(g_sm_cpu_prof.upd_ds_ns, &g_sm_cpu_prof.upd_ds_n);
-                SmCpuScope _cs_udr(g_sm_cpu_prof.upd_ds_real_ns);
+                uint64_t t0 = sm_prof_now_ns();
                 dev->fn.UpdateDescriptorSets(dev->real_dev, wc, mws16, 0u, nullptr);
+                uint64_t dt = sm_prof_now_ns() - t0;
+                g_sm_cpu_prof.upd_ds_ns.fetch_add(dt, std::memory_order_relaxed);
+                g_sm_cpu_prof.upd_ds_real_ns.fetch_add(dt, std::memory_order_relaxed);
+                g_sm_cpu_prof.upd_ds_n.fetch_add(1, std::memory_order_relaxed);
+                g_sm_cpu_prof.upd_ds_w16_fast_n.fetch_add(1, std::memory_order_relaxed);
             } else {
                 dev->fn.UpdateDescriptorSets(dev->real_dev, wc, mws16, 0u, nullptr);
             }
@@ -4775,6 +4803,10 @@ static VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t w
         }
         bool res_mutated = false, dyn_mutated = false;
         const bool need_mtx = (npend_dyn > 0 || npend_res > 0 || ntouched > 0 || npend_dag > 0 || npend_bv > 0 || need_copy_lock);
+        if (__builtin_expect(g_sm_cpu_prof_env, 0)) {
+            if (need_mtx) g_sm_cpu_prof.upd_ds_flk_n.fetch_add(1, std::memory_order_relaxed);
+            else          g_sm_cpu_prof.upd_ds_fnlk_n.fetch_add(1, std::memory_order_relaxed);
+        }
         if (g_sm_diag_en) {
             static std::atomic<uint64_t> d_nolock{0}, d_locked{0}, d_dyn{0}, d_res{0}, d_img{0}, d_dag{0}, d_bv{0}, d_cc{0};
             if (!need_mtx) d_nolock.fetch_add(1, std::memory_order_relaxed);
@@ -23514,13 +23546,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_QueuePresentKHR(VkQueue queue, const Vk
                 double inv = 1.0 / 30.0e6; // ns -> ms/frame
                 double inc = 1.0 / 30.0;
                 fprintf(stderr,
-                    "[SmCpuProf] F#%llu: draw=%.2fms(%.0f fast=%.0f | ds=%.2f mat=%.2f ubo=%.2f) flush=%.2fms(%.0f | wfl=%.2f/%.0f) updDS=%.2fms(%.0f slow=%.0f | real=%.2f) bindDS=%.2fms(%.0f) bar2=%.2fms(%.0f) rp=%.2fms(%.0f) endCB=%.2fms(%.0f)\n",
+                    "[SmCpuProf] F#%llu: draw=%.2fms(%.0f fast=%.0f | ds=%.2f mat=%.2f ubo=%.2f) flush=%.2fms(%.0f | wfl=%.2f/%.0f) updDS=%.2fms(%.0f cp=%.0f w16=%.0f nlk=%.0f lk=%.0f slow=%.0f | real=%.2f) bindDS=%.2fms(%.0f) bar2=%.2fms(%.0f) rp=%.2fms(%.0f) endCB=%.2fms(%.0f)\n",
                     (unsigned long long)sc->present_frames,
                     tk(g_sm_cpu_prof.draw_ns) * inv, tk(g_sm_cpu_prof.draw_n) * inc, tk(g_sm_cpu_prof.draw_fast_n) * inc,
                     tk(g_sm_cpu_prof.draw_ds_ns) * inv, tk(g_sm_cpu_prof.draw_mat_ns) * inv, tk(g_sm_cpu_prof.draw_ubo_ns) * inv,
                     tk(g_sm_cpu_prof.flush_ns) * inv, tk(g_sm_cpu_prof.flush_n) * inc,
                     tk(g_sm_cpu_prof.wave_fl_ns) * inv, tk(g_sm_cpu_prof.wave_fl_n) * inc,
-                    tk(g_sm_cpu_prof.upd_ds_ns) * inv, tk(g_sm_cpu_prof.upd_ds_n) * inc, tk(g_sm_cpu_prof.upd_ds_slow_n) * inc, tk(g_sm_cpu_prof.upd_ds_real_ns) * inv,
+                    tk(g_sm_cpu_prof.upd_ds_ns) * inv, tk(g_sm_cpu_prof.upd_ds_n) * inc,
+                    tk(g_sm_cpu_prof.upd_ds_cp_fast_n) * inc, tk(g_sm_cpu_prof.upd_ds_w16_fast_n) * inc,
+                    tk(g_sm_cpu_prof.upd_ds_fnlk_n) * inc, tk(g_sm_cpu_prof.upd_ds_flk_n) * inc,
+                    tk(g_sm_cpu_prof.upd_ds_slow_n) * inc, tk(g_sm_cpu_prof.upd_ds_real_ns) * inv,
                     tk(g_sm_cpu_prof.bind_ds_ns) * inv, tk(g_sm_cpu_prof.bind_ds_n) * inc,
                     tk(g_sm_cpu_prof.bar_ns) * inv, tk(g_sm_cpu_prof.bar_n) * inc,
                     tk(g_sm_cpu_prof.rp_ns) * inv, tk(g_sm_cpu_prof.rp_n) * inc,
