@@ -613,6 +613,7 @@ PT_RET:
     .reg .s32 %s<16>;
     .reg .f32 %f<70>;
     .reg .pred %p<28>;
+    /*L2_INIT*/
 
     ld.param.u64 %rd1,  [clip_verts_ptr];
     ld.param.u64 %rd2,  [tris_ptr];
@@ -899,9 +900,9 @@ M_VERTS_READY:
     mul.wide.u32 %rd16, %r56, %r59; add.u64 %rd16, %rd1, %rd16;
     mul.wide.u32 %rd17, %r57, %r59; add.u64 %rd17, %rd1, %rd17;
     mul.wide.u32 %rd18, %r58, %r59; add.u64 %rd18, %rd1, %rd18;
-    ld.global.nc.v4.f32 {%f12, %f13, %f14, %f15}, [%rd16]; // c0
-    ld.global.nc.v4.f32 {%f16, %f17, %f18, %f19}, [%rd17]; // c1
-    ld.global.nc.v4.f32 {%f20, %f21, %f22, %f23}, [%rd18]; // c2
+    ld.global.nc/*L2P_256*/.v4.f32 {%f12, %f13, %f14, %f15}, [%rd16]/*EF*/; // c0
+    ld.global.nc/*L2P_256*/.v4.f32 {%f16, %f17, %f18, %f19}, [%rd17]/*EF*/; // c1
+    ld.global.nc/*L2P_256*/.v4.f32 {%f20, %f21, %f22, %f23}, [%rd18]/*EF*/; // c2
 
     // Fast-path: check if ALL 3 vertices are strictly inside near/far clip planes (99.5% of tris!)
     setp.ge.f32 %p4, %f15, 0f38D1B717; // w >= 1e-4
@@ -1276,8 +1277,8 @@ M_F_GOTT:
     selp.f32 %f11, 0f3F800000, 0f00000000, %p2;
     mov.u64 %rd14, 0xFFFFFFFFFFFFFFFF;
     @!%p7 bra M_F_AFTER_LOAD_PX;
-    mul.wide.u32 %rd15, %r44, 4; add.u64 %rd15, %rd6, %rd15; ld.global.f32 %f11, [%rd15];
-    mul.wide.u32 %rd16, %r44, 8; add.u64 %rd16, %rd5, %rd16; ld.global.u64 %rd14, [%rd16];
+    mul.wide.u32 %rd15, %r44, 4; add.u64 %rd15, %rd6, %rd15; ld.global/*L2P*/.f32 %f11, [%rd15]/*EL*/;
+    mul.wide.u32 %rd16, %r44, 8; add.u64 %rd16, %rd5, %rd16; ld.global/*L2P*/.u64 %rd14, [%rd16]/*EL*/;
 M_F_AFTER_LOAD_PX:
     mov.u64 %rd15, %rd14; // best = orig_vis
 
@@ -1312,7 +1313,7 @@ M_F_HIZINIT:
     mov.f32 %f17, 0f00000000; mov.f32 %f18, 0f3F800000;
     @!%p11 bra M_F_BLOOP_INIT;
     @!%p5 bra M_F_HIZ_REDUX;
-    mul.wide.u32 %rd13, %r37, 8; add.u64 %rd13, %rd8, %rd13; ld.global.nc.v2.f32 {%f17, %f18}, [%rd13];
+    mul.wide.u32 %rd13, %r37, 8; add.u64 %rd13, %rd8, %rd13; ld.global.nc/*L2P*/.v2.f32 {%f17, %f18}, [%rd13]/*EL*/;
     bra M_F_BLOOP_INIT;
 M_F_HIZ_REDUX:
     mov.u32 %r46, 0x7F7FFFFF; mov.u32 %r47, 0;
@@ -1349,13 +1350,13 @@ M_F_BLOOP:
     setp.lt.u32 %p10, %r14, %r51; @!%p10 bra M_F_ALOAD;
     add.u32 %r52, %r49, %r50; add.u32 %r52, %r52, %r14;
     mul.wide.u32 %rd13, %r52, 4; add.u64 %rd13, %rd4, %rd13;
-    ld.global.nc.u32 %r53, [%rd13]; // tid
+    ld.global.nc/*L2P_256*/.u32 %r53, [%rd13]/*EF*/; // tid
     mul.wide.u32 %rd16, %r53, 80; add.u64 %rd16, %rd2, %rd16;
-    ld.global.nc.v4.f32 {%f20, %f21, %f22, %f23}, [%rd16];
-    ld.global.nc.v4.f32 {%f24, %f25, %f26, %f27}, [%rd16+16];
-    ld.global.nc.v4.f32 {%f28, %f29, %f30, %f31}, [%rd16+32];
-    ld.global.nc.v4.f32 {%f32, %f33, %f34, %f35}, [%rd16+48];
-    ld.global.nc.u32    %r54,                     [%rd16+76];
+    ld.global.nc/*L2P_256*/.v4.f32 {%f20, %f21, %f22, %f23}, [%rd16]/*EF*/;
+    ld.global.nc/*L2P*/.v4.f32 {%f24, %f25, %f26, %f27}, [%rd16+16]/*EF*/;
+    ld.global.nc/*L2P*/.v4.f32 {%f28, %f29, %f30, %f31}, [%rd16+32]/*EF*/;
+    ld.global.nc/*L2P*/.v4.f32 {%f32, %f33, %f34, %f35}, [%rd16+48]/*EF*/;
+    ld.global.nc/*L2P*/.u32    %r54,                     [%rd16+76]/*EF*/;
 
     // Loader-time Hi-Z cull (exact IEEE-754)
     @!%p3 bra M_F_HC4;
@@ -1537,7 +1538,7 @@ M_F_OUT_DWR:
     setp.le.u32 %p13, %r52, 0x3F800000; @!%p13 bra M_F_OUT_HIZ;
     sub.u32 %r53, 0x3F800000, %r52; selp.u32 %r52, %r53, %r52, %p2;
     mov.b32 %f44, %r52;
-    mul.wide.u32 %rd13, %r44, 4; add.u64 %rd13, %rd6, %rd13; st.global.f32 [%rd13], %f44;
+    mul.wide.u32 %rd13, %r44, 4; add.u64 %rd13, %rd6, %rd13; st.global/*L2P*/.f32 [%rd13], %f44/*EL*/;
 M_F_OUT_HIZ:
     setp.eq.u32 %p12, %r27, 0; @%p12 bra M_F_CLR_TC;
     mov.u32 %r52, 0x7F7FFFFF; mov.u32 %r53, 0;
@@ -1556,14 +1557,14 @@ M_F_OH2:
     mov.u32 %r57, s_wmax; add.u32 %r57, %r57, %r56; ld.shared.u32 %r59, [%r57];
     redux.sync.min.u32 %r60, %r58, 0x000000ff; redux.sync.max.u32 %r61, %r59, 0x000000ff;
     setp.eq.u32 %p14, %r14, 0; @!%p14 bra M_F_CLR_TC;
-    mul.wide.u32 %rd13, %r37, 8; add.u64 %rd13, %rd8, %rd13; st.global.v2.u32 [%rd13], {%r60, %r61};
+    mul.wide.u32 %rd13, %r37, 8; add.u64 %rd13, %rd8, %rd13; st.global/*L2P*/.v2.u32 [%rd13], {%r60, %r61}/*EL*/;
     bra M_F_CLR_TC;
 
 M_F_OUT_VIS:
     // Case B: Write winning VisBuf (if changed) + Optional Nanite 64-Material Inline Tile Classifier!
     setp.ne.u64 %p12, %rd15, %rd14; and.pred %p12, %p12, %p7;
     @!%p12 bra M_F_NANITE_CHK;
-    mul.wide.u32 %rd13, %r44, 8; add.u64 %rd13, %rd5, %rd13; st.global.u64 [%rd13], %rd15;
+    mul.wide.u32 %rd13, %r44, 8; add.u64 %rd13, %rd5, %rd13; st.global/*L2P*/.u64 [%rd13], %rd15/*EL*/;
 
 M_F_NANITE_CHK:
     setp.ne.u32 %p12, %r25, 0; @!%p12 bra M_F_CLR_TC;
