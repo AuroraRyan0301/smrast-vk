@@ -1183,7 +1183,7 @@ static const char* kPtxDpxFineBpeel = R"PTX(
 
     .reg .u64 %rd<16>;
     .reg .u32 %r<96>;
-    .reg .u32 %r_pcut, %r_rkey, %r_tcut;
+    .reg .u32 %r_pcut, %r_rkey, %r_tcut, %r_b6, %r_b7, %r_b8, %r_b9;
     .reg .s32 %rs<6>;
     .reg .f32 %f<46>;
     .reg .pred %p<30>;
@@ -1213,7 +1213,9 @@ static const char* kPtxDpxFineBpeel = R"PTX(
 
     mul.lo.u32 %r14, %r3, %r6;    // num_tiles
     shr.u32 %r16, %r5, 4;  and.b32 %r16, %r16, 7; // dop (0..7)
-    shr.u32 %r17, %r7, 13; and.b32 %r17, %r17, 7; // sp_k (2..6)
+    shr.u32 %r17, %r7, 13; and.b32 %r17, %r17, 7;
+    shr.u32 %r31, %r7, 25; and.b32 %r31, %r31, 8;
+    or.b32  %r17, %r17, %r31; // sp_k (2..10)
 
     and.b32 %r31, %r5, 32768;  setp.ne.u32 %p10, %r31, 0; // direct_2d
     and.b32 %r31, %r7, 4;      setp.ne.u32 %p11, %r31, 0; // persistent_ws
@@ -1584,6 +1586,10 @@ BP_RKEY_DONE:
     mov.u32 %r91, 0xFFFFFFFF; // t3
     mov.u32 %r92, 0xFFFFFFFF; // t4
     mov.u32 %r93, 0xFFFFFFFF; // t5
+    mov.u32 %r_b6, 0xFFFFFFFF; // t6
+    mov.u32 %r_b7, 0xFFFFFFFF; // t7
+    mov.u32 %r_b8, 0xFFFFFFFF; // t8
+    mov.u32 %r_b9, 0xFFFFFFFF; // t9
     mov.u32 %r94, 0x00FFFFFF; // m0 | (m1<<8) | (m2<<16)
     mov.u32 %r95, 0x00FFFFFF; // m3 | (m4<<8) | (m5<<16)
     mov.u32 %r_tcut, 0xFFFFFFFF; // Opt 27.1b: hoisted per-pixel cutoff (t_last once has_more==true)
@@ -2022,18 +2028,42 @@ BPI_4:
 BPI_5:
     setp.lt.u32 %p2, %r17, 6; @%p2 bra BP_CHK_MORE;
     setp.lt.u32 %p1, %r85, %r93;
-    @!%p1 bra BP_CHK_MORE;
+    @!%p1 bra BPI_6;
         mov.u32 %r81, %r93; mov.u32 %r93, %r85; mov.u32 %r85, %r81;
-        @!%p14 bra BP_CHK_MORE;
+        @!%p14 bra BPI_6;
             and.b32 %r84, %r95, 0xFF00FFFF; shl.b32 %r87, %r86, 16; or.b32 %r95, %r84, %r87;
+BPI_6:
+    setp.lt.u32 %p2, %r17, 7; @%p2 bra BP_CHK_MORE;
+    setp.lt.u32 %p1, %r85, %r_b6;
+    @!%p1 bra BPI_7;
+        mov.u32 %r81, %r_b6; mov.u32 %r_b6, %r85; mov.u32 %r85, %r81;
+BPI_7:
+    setp.lt.u32 %p2, %r17, 8; @%p2 bra BP_CHK_MORE;
+    setp.lt.u32 %p1, %r85, %r_b7;
+    @!%p1 bra BPI_8;
+        mov.u32 %r81, %r_b7; mov.u32 %r_b7, %r85; mov.u32 %r85, %r81;
+BPI_8:
+    setp.lt.u32 %p2, %r17, 9; @%p2 bra BP_CHK_MORE;
+    setp.lt.u32 %p1, %r85, %r_b8;
+    @!%p1 bra BPI_9;
+        mov.u32 %r81, %r_b8; mov.u32 %r_b8, %r85; mov.u32 %r85, %r81;
+BPI_9:
+    setp.lt.u32 %p2, %r17, 10; @%p2 bra BP_CHK_MORE;
+    setp.lt.u32 %p1, %r85, %r_b9;
+    @!%p1 bra BP_CHK_MORE;
+        mov.u32 %r81, %r_b9; mov.u32 %r_b9, %r85; mov.u32 %r85, %r81;
 BP_CHK_MORE:
     setp.ne.u32 %p1, %r85, 0xFFFFFFFF;
     or.pred %p25, %p25, %p1;
     @!%p25 bra BP_TRI_LOOP;
-        setp.eq.u32 %p1, %r17, 2; selp.u32 %r_tcut, %r89, %r93, %p1;
+        setp.eq.u32 %p1, %r17, 2; selp.u32 %r_tcut, %r89, %r_b9, %p1;
         setp.eq.u32 %p1, %r17, 3; @%p1 mov.u32 %r_tcut, %r90;
         setp.eq.u32 %p1, %r17, 4; @%p1 mov.u32 %r_tcut, %r91;
         setp.eq.u32 %p1, %r17, 5; @%p1 mov.u32 %r_tcut, %r92;
+        setp.eq.u32 %p1, %r17, 6; @%p1 mov.u32 %r_tcut, %r93;
+        setp.eq.u32 %p1, %r17, 7; @%p1 mov.u32 %r_tcut, %r_b6;
+        setp.eq.u32 %p1, %r17, 8; @%p1 mov.u32 %r_tcut, %r_b7;
+        setp.eq.u32 %p1, %r17, 9; @%p1 mov.u32 %r_tcut, %r_b8;
     bra BP_TRI_LOOP;
 
 BP_NEXT_PH:
@@ -2093,6 +2123,10 @@ BP_OUTPUT:
         setp.eq.u32 %p1, %r17, 4; selp.u32 %r81, %r91, %r81, %p1;
         setp.eq.u32 %p1, %r17, 5; selp.u32 %r81, %r92, %r81, %p1;
         setp.eq.u32 %p1, %r17, 6; selp.u32 %r81, %r93, %r81, %p1;
+        setp.eq.u32 %p1, %r17, 7; selp.u32 %r81, %r_b6, %r81, %p1;
+        setp.eq.u32 %p1, %r17, 8; selp.u32 %r81, %r_b7, %r81, %p1;
+        setp.eq.u32 %p1, %r17, 9; selp.u32 %r81, %r_b8, %r81, %p1;
+        setp.eq.u32 %p1, %r17, 10; selp.u32 %r81, %r_b9, %r81, %p1;
         setp.ne.u32 %p2, %r81, 0xFFFFFFFF;
         not.pred %p4, %p14;
         not.pred %p1, %p_cont;
@@ -2222,6 +2256,14 @@ BP_WRITE_VIS:
             add.u64 %rd10, %rd10, %rd11; mov.b64 %rd12, {%r92, %r92}; st.global/*L2P*/.u64 [%rd10], %rd12/*EL*/;
         setp.lt.u32 %p1, %r17, 6; setp.eq.u32 %p2, %r93, 0xFFFFFFFF; or.pred %p1, %p1, %p2; @%p1 bra BP_NANITE;
             add.u64 %rd10, %rd10, %rd11; mov.b64 %rd12, {%r93, %r93}; st.global/*L2P*/.u64 [%rd10], %rd12/*EL*/;
+        setp.lt.u32 %p1, %r17, 7; setp.eq.u32 %p2, %r_b6, 0xFFFFFFFF; or.pred %p1, %p1, %p2; @%p1 bra BP_NANITE;
+            add.u64 %rd10, %rd10, %rd11; mov.b64 %rd12, {%r_b6, %r_b6}; st.global/*L2P*/.u64 [%rd10], %rd12/*EL*/;
+        setp.lt.u32 %p1, %r17, 8; setp.eq.u32 %p2, %r_b7, 0xFFFFFFFF; or.pred %p1, %p1, %p2; @%p1 bra BP_NANITE;
+            add.u64 %rd10, %rd10, %rd11; mov.b64 %rd12, {%r_b7, %r_b7}; st.global/*L2P*/.u64 [%rd10], %rd12/*EL*/;
+        setp.lt.u32 %p1, %r17, 9; setp.eq.u32 %p2, %r_b8, 0xFFFFFFFF; or.pred %p1, %p1, %p2; @%p1 bra BP_NANITE;
+            add.u64 %rd10, %rd10, %rd11; mov.b64 %rd12, {%r_b8, %r_b8}; st.global/*L2P*/.u64 [%rd10], %rd12/*EL*/;
+        setp.lt.u32 %p1, %r17, 10; setp.eq.u32 %p2, %r_b9, 0xFFFFFFFF; or.pred %p1, %p1, %p2; @%p1 bra BP_NANITE;
+            add.u64 %rd10, %rd10, %rd11; mov.b64 %rd12, {%r_b9, %r_b9}; st.global/*L2P*/.u64 [%rd10], %rd12/*EL*/;
         bra BP_NANITE;
 BP_WVIS_CONT:
     @!%p_chit bra BP_NANITE;
@@ -2240,6 +2282,14 @@ BP_WVIS_CONT:
             add.u64 %rd10, %rd10, %rd11; mov.b64 %rd12, {%r92, %r92}; st.global/*L2P*/.u64 [%rd10], %rd12/*EL*/;
         setp.lt.u32 %p1, %r17, 6; @%p1 bra BP_NANITE;
             add.u64 %rd10, %rd10, %rd11; mov.b64 %rd12, {%r93, %r93}; st.global/*L2P*/.u64 [%rd10], %rd12/*EL*/;
+        setp.lt.u32 %p1, %r17, 7; @%p1 bra BP_NANITE;
+            add.u64 %rd10, %rd10, %rd11; mov.b64 %rd12, {%r_b6, %r_b6}; st.global/*L2P*/.u64 [%rd10], %rd12/*EL*/;
+        setp.lt.u32 %p1, %r17, 8; @%p1 bra BP_NANITE;
+            add.u64 %rd10, %rd10, %rd11; mov.b64 %rd12, {%r_b7, %r_b7}; st.global/*L2P*/.u64 [%rd10], %rd12/*EL*/;
+        setp.lt.u32 %p1, %r17, 9; @%p1 bra BP_NANITE;
+            add.u64 %rd10, %rd10, %rd11; mov.b64 %rd12, {%r_b8, %r_b8}; st.global/*L2P*/.u64 [%rd10], %rd12/*EL*/;
+        setp.lt.u32 %p1, %r17, 10; @%p1 bra BP_NANITE;
+            add.u64 %rd10, %rd10, %rd11; mov.b64 %rd12, {%r_b9, %r_b9}; st.global/*L2P*/.u64 [%rd10], %rd12/*EL*/;
 
 BP_NANITE:
     @!%p14 bra BP_COMPACT_STN;
@@ -2620,8 +2670,9 @@ bool sm_hopper_try_fine_bpeel(SmCommandBuffer* scb,
     static const bool kNoFineBpeelCont = (getenv("SMRAST_HOPPER_NO_FINE_BPEEL_CONT") != nullptr);
     if (kNoFineBpeel || !H.ready || !H.fn_dpx_fine_bpeel || !H.use_dpx_fine) return false;
     if ((flags & 0x30000000u) != 0u) return false; // MSAA 2x/4x uses portable GLSL
-    uint32_t sp_k = (flags2 >> 13u) & 7u;
-    if (sp_k < 2u || sp_k > 6u) return false;
+    uint32_t sp_k = ((flags2 >> 13u) & 7u) | (((flags2 >> 28u) & 1u) << 3u);
+    if (sp_k < 2u || sp_k > 10u) return false;
+    if (sp_k > 6u && (flags2 & 65536u) != 0u) return false;
     if ((flags2 & 0x00080000u) != 0u && (kNoFineBpeelCont || (flags2 & 65536u) != 0u)) return false; // Opt 21.1b: Hopper PTX cont rounds for non-Nanite bpeel!
     if (((flags2 >> 8u) & 7u) != 0u) return false; // hdr_sel != 0
     bool direct_2d = (flags & 32768u) != 0u;

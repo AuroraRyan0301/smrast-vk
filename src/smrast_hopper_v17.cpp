@@ -3457,8 +3457,9 @@ static const char* kPtxDpxFineSp = R"PTX(
     .shared .align 4  .u32 s_mmask[24];
 
     .reg .u64 %rd<26>;
-    .reg .u64 %rd_pvis;
+    .reg .u64 %rd_pvis, %rd_t6, %rd_t7, %rd_t8, %rd_t9;
     .reg .u32 %r<96>;
+    .reg .u32 %r_m69;
     .reg .f32 %f<48>;
     .reg .f32 %f_pzmin, %f_pzmax;
     .reg .pred %p<30>;
@@ -3493,7 +3494,9 @@ static const char* kPtxDpxFineSp = R"PTX(
     mul.lo.u32 %r14, %r3, %r6;    // num_tiles = tx * ty
     mul.lo.u32 %r15, %r1, %r2;    // layer_stride = W * H
     shr.u32 %r16, %r5, 4; and.b32 %r16, %r16, 7;  // dop (1,2,3,4,6)
-    shr.u32 %r17, %r7, 13; and.b32 %r17, %r17, 7; // sp_k (1..3)
+    shr.u32 %r17, %r7, 13; and.b32 %r17, %r17, 7;
+    shr.u32 %r31, %r7, 25; and.b32 %r31, %r31, 8;
+    or.b32  %r17, %r17, %r31; // sp_k (1..10)
 
     // Uniform CTA predicates (%p10..%p19)
     and.b32 %r31, %r5, 32768;  setp.ne.u32 %p10, %r31, 0; // direct_2d
@@ -3799,8 +3802,13 @@ CONT_PZ_DONE:
     mov.u64 %rd22, 0xFFFFFFFFFFFFFFFF; // top3
     mov.u64 %rd23, 0xFFFFFFFFFFFFFFFF; // top4
     mov.u64 %rd24, 0xFFFFFFFFFFFFFFFF; // top5
+    mov.u64 %rd_t6, 0xFFFFFFFFFFFFFFFF; // top6
+    mov.u64 %rd_t7, 0xFFFFFFFFFFFFFFFF; // top7
+    mov.u64 %rd_t8, 0xFFFFFFFFFFFFFFFF; // top8
+    mov.u64 %rd_t9, 0xFFFFFFFFFFFFFFFF; // top9
     mov.u32 %r30,  0x00FFFFFF;         // packed m_pack0 = m0 | (m1<<8) | (m2<<16)
     mov.u32 %r90,  0x00FFFFFF;         // packed m_pack1 = m3 | (m4<<8) | (m5<<16)
+    mov.u32 %r_m69, 0xFFFFFFFF;        // packed m_pack2 = m6 | (m7<<8) | (m8<<16) | (m9<<24)
     setp.eq.u32 %p25, %r1, 0;          // exact has_more = false (zero false-positive overflow!)
     setp.eq.u32 %p26, %r1, 0;          // tail_filled = false (all sp_k slots not yet occupied)
     setp.eq.u32 %p27, %r1, 0;          // tightened = false (Opt 15.1 inter-batch Hi-Z tightening)
@@ -4247,22 +4255,69 @@ SP_INS5:
     setp.ge.u32 %p2, %r17, 6;
     setp.lt.u64 %p1, %rd17, %rd24;
     and.pred %p1, %p1, %p2;
-    @!%p1 bra SP_TIGHTEN;
+    @!%p1 bra SP_INS6;
         mov.u64 %rd18, %rd24; mov.u64 %rd24, %rd17; mov.u64 %rd17, %rd18;
+        shr.u32 %r84, %r90, 16; and.b32 %r84, %r84, 0xFF;
         and.b32 %r85, %r90, 0xFF00FFFF;
         shl.b32 %r87, %r86, 16;
         or.b32  %r90, %r85, %r87;
+        mov.u32 %r86, %r84;
+        mov.pred %p4, %p1;
+SP_INS6:
+    setp.lt.u32 %p2, %r17, 7; @%p2 bra SP_TIGHTEN;
+    setp.lt.u64 %p1, %rd17, %rd_t6;
+    @!%p1 bra SP_INS7;
+        mov.u64 %rd18, %rd_t6; mov.u64 %rd_t6, %rd17; mov.u64 %rd17, %rd18;
+        and.b32 %r84, %r_m69, 0xFF;
+        and.b32 %r85, %r_m69, 0xFFFFFF00;
+        or.b32  %r_m69, %r85, %r86;
+        mov.u32 %r86, %r84;
+        mov.pred %p4, %p1;
+SP_INS7:
+    setp.lt.u32 %p2, %r17, 8; @%p2 bra SP_TIGHTEN;
+    setp.lt.u64 %p1, %rd17, %rd_t7;
+    @!%p1 bra SP_INS8;
+        mov.u64 %rd18, %rd_t7; mov.u64 %rd_t7, %rd17; mov.u64 %rd17, %rd18;
+        shr.u32 %r84, %r_m69, 8; and.b32 %r84, %r84, 0xFF;
+        and.b32 %r85, %r_m69, 0xFFFF00FF;
+        shl.b32 %r87, %r86, 8;
+        or.b32  %r_m69, %r85, %r87;
+        mov.u32 %r86, %r84;
+        mov.pred %p4, %p1;
+SP_INS8:
+    setp.lt.u32 %p2, %r17, 9; @%p2 bra SP_TIGHTEN;
+    setp.lt.u64 %p1, %rd17, %rd_t8;
+    @!%p1 bra SP_INS9;
+        mov.u64 %rd18, %rd_t8; mov.u64 %rd_t8, %rd17; mov.u64 %rd17, %rd18;
+        shr.u32 %r84, %r_m69, 16; and.b32 %r84, %r84, 0xFF;
+        and.b32 %r85, %r_m69, 0xFF00FFFF;
+        shl.b32 %r87, %r86, 16;
+        or.b32  %r_m69, %r85, %r87;
+        mov.u32 %r86, %r84;
+        mov.pred %p4, %p1;
+SP_INS9:
+    setp.lt.u32 %p2, %r17, 10; @%p2 bra SP_TIGHTEN;
+    setp.lt.u64 %p1, %rd17, %rd_t9;
+    @!%p1 bra SP_TIGHTEN;
+        mov.u64 %rd18, %rd_t9; mov.u64 %rd_t9, %rd17; mov.u64 %rd17, %rd18;
+        and.b32 %r85, %r_m69, 0x00FFFFFF;
+        shl.b32 %r87, %r86, 24;
+        or.b32  %r_m69, %r85, %r87;
         mov.pred %p4, %p1;
 SP_TIGHTEN:
     setp.ne.u64 %p2, %rd17, 0xFFFFFFFFFFFFFFFF;
     or.pred %p25, %p25, %p2;
     @!%p4 bra TRI_LOOP;
-        mov.u64 %rd18, %rd24;
-        setp.eq.u32 %p2, %r17, 5; selp.b64 %rd18, %rd23, %rd18, %p2;
-        setp.eq.u32 %p2, %r17, 4; selp.b64 %rd18, %rd22, %rd18, %p2;
-        setp.eq.u32 %p2, %r17, 3; selp.b64 %rd18, %rd12, %rd18, %p2;
-        setp.eq.u32 %p2, %r17, 2; selp.b64 %rd18, %rd11, %rd18, %p2;
-        setp.eq.u32 %p2, %r17, 1; selp.b64 %rd18, %rd10, %rd18, %p2;
+        mov.u64 %rd18, %rd_t9;
+        setp.eq.u32 %p2, %r17, 9; selp.b64 %rd18, %rd_t8, %rd18, %p2;
+        setp.eq.u32 %p2, %r17, 8; selp.b64 %rd18, %rd_t7, %rd18, %p2;
+        setp.eq.u32 %p2, %r17, 7; selp.b64 %rd18, %rd_t6, %rd18, %p2;
+        setp.eq.u32 %p2, %r17, 6; selp.b64 %rd18, %rd24,  %rd18, %p2;
+        setp.eq.u32 %p2, %r17, 5; selp.b64 %rd18, %rd23,  %rd18, %p2;
+        setp.eq.u32 %p2, %r17, 4; selp.b64 %rd18, %rd22,  %rd18, %p2;
+        setp.eq.u32 %p2, %r17, 3; selp.b64 %rd18, %rd12,  %rd18, %p2;
+        setp.eq.u32 %p2, %r17, 2; selp.b64 %rd18, %rd11,  %rd18, %p2;
+        setp.eq.u32 %p2, %r17, 1; selp.b64 %rd18, %rd10,  %rd18, %p2;
         setp.eq.u64 %p3, %rd18, 0xFFFFFFFFFFFFFFFF;
         @%p3 bra TRI_LOOP;
         setp.ne.u32 %p26, %r1, 0;          // tail_filled = true (all sp_k slots now occupied)
@@ -4533,6 +4588,30 @@ WRITE_VIS:
                         @%p1 bra NANITE_CLS;
                             add.u64 %rd14, %rd14, %rd15;
                             st.global/*L2P*/.u64 [%rd14], %rd24/*EL*/;
+                            setp.lt.u32 %p1, %r17, 7;
+                            setp.eq.u64 %p2, %rd_t6, 0xFFFFFFFFFFFFFFFF;
+                            @!%p_cont or.pred %p1, %p1, %p2;
+                            @%p1 bra NANITE_CLS;
+                                add.u64 %rd14, %rd14, %rd15;
+                                st.global/*L2P*/.u64 [%rd14], %rd_t6/*EL*/;
+                                setp.lt.u32 %p1, %r17, 8;
+                                setp.eq.u64 %p2, %rd_t7, 0xFFFFFFFFFFFFFFFF;
+                                @!%p_cont or.pred %p1, %p1, %p2;
+                                @%p1 bra NANITE_CLS;
+                                    add.u64 %rd14, %rd14, %rd15;
+                                    st.global/*L2P*/.u64 [%rd14], %rd_t7/*EL*/;
+                                    setp.lt.u32 %p1, %r17, 9;
+                                    setp.eq.u64 %p2, %rd_t8, 0xFFFFFFFFFFFFFFFF;
+                                    @!%p_cont or.pred %p1, %p1, %p2;
+                                    @%p1 bra NANITE_CLS;
+                                        add.u64 %rd14, %rd14, %rd15;
+                                        st.global/*L2P*/.u64 [%rd14], %rd_t8/*EL*/;
+                                        setp.lt.u32 %p1, %r17, 10;
+                                        setp.eq.u64 %p2, %rd_t9, 0xFFFFFFFFFFFFFFFF;
+                                        @!%p_cont or.pred %p1, %p1, %p2;
+                                        @%p1 bra NANITE_CLS;
+                                            add.u64 %rd14, %rd14, %rd15;
+                                            st.global/*L2P*/.u64 [%rd14], %rd_t9/*EL*/;
 
 NANITE_CLS:
     @!%p14 bra NEXT_TILE;
@@ -4599,6 +4678,36 @@ NAN_CLR_BAR:
     setp.eq.u32 %p1, %r49, 1; @%p1 or.b32 %r44, %r44, %r48;
     setp.eq.u32 %p1, %r49, 2; @%p1 or.b32 %r45, %r45, %r48;
     setp.eq.u32 %p1, %r49, 3; @%p1 or.b32 %r46, %r46, %r48;
+    setp.lt.u32 %p2, %r17, 7; @%p2 bra NAN_FLAT_REDUX;
+        setp.ge.u32 %p2, %r17, 7; setp.ne.u64 %p3, %rd_t6, 0xFFFFFFFFFFFFFFFF; and.pred %p2, %p2, %p3; and.pred %p2, %p2, %p20;
+        and.b32 %r50, %r_m69, 255; selp.u32 %r50, %r50, 255, %p2;
+        and.b32 %r48, %r50, 31; shl.b32 %r48, %r47, %r48; shr.u32 %r49, %r50, 5;
+        setp.eq.u32 %p1, %r49, 0; @%p1 or.b32 %r43, %r43, %r48;
+        setp.eq.u32 %p1, %r49, 1; @%p1 or.b32 %r44, %r44, %r48;
+        setp.eq.u32 %p1, %r49, 2; @%p1 or.b32 %r45, %r45, %r48;
+        setp.eq.u32 %p1, %r49, 3; @%p1 or.b32 %r46, %r46, %r48;
+        setp.ge.u32 %p2, %r17, 8; setp.ne.u64 %p3, %rd_t7, 0xFFFFFFFFFFFFFFFF; and.pred %p2, %p2, %p3; and.pred %p2, %p2, %p20;
+        shr.u32 %r50, %r_m69, 8; and.b32 %r50, %r50, 255; selp.u32 %r50, %r50, 255, %p2;
+        and.b32 %r48, %r50, 31; shl.b32 %r48, %r47, %r48; shr.u32 %r49, %r50, 5;
+        setp.eq.u32 %p1, %r49, 0; @%p1 or.b32 %r43, %r43, %r48;
+        setp.eq.u32 %p1, %r49, 1; @%p1 or.b32 %r44, %r44, %r48;
+        setp.eq.u32 %p1, %r49, 2; @%p1 or.b32 %r45, %r45, %r48;
+        setp.eq.u32 %p1, %r49, 3; @%p1 or.b32 %r46, %r46, %r48;
+        setp.ge.u32 %p2, %r17, 9; setp.ne.u64 %p3, %rd_t8, 0xFFFFFFFFFFFFFFFF; and.pred %p2, %p2, %p3; and.pred %p2, %p2, %p20;
+        shr.u32 %r50, %r_m69, 16; and.b32 %r50, %r50, 255; selp.u32 %r50, %r50, 255, %p2;
+        and.b32 %r48, %r50, 31; shl.b32 %r48, %r47, %r48; shr.u32 %r49, %r50, 5;
+        setp.eq.u32 %p1, %r49, 0; @%p1 or.b32 %r43, %r43, %r48;
+        setp.eq.u32 %p1, %r49, 1; @%p1 or.b32 %r44, %r44, %r48;
+        setp.eq.u32 %p1, %r49, 2; @%p1 or.b32 %r45, %r45, %r48;
+        setp.eq.u32 %p1, %r49, 3; @%p1 or.b32 %r46, %r46, %r48;
+        setp.ge.u32 %p2, %r17, 10; setp.ne.u64 %p3, %rd_t9, 0xFFFFFFFFFFFFFFFF; and.pred %p2, %p2, %p3; and.pred %p2, %p2, %p20;
+        shr.u32 %r50, %r_m69, 24; and.b32 %r50, %r50, 255; selp.u32 %r50, %r50, 255, %p2;
+        and.b32 %r48, %r50, 31; shl.b32 %r48, %r47, %r48; shr.u32 %r49, %r50, 5;
+        setp.eq.u32 %p1, %r49, 0; @%p1 or.b32 %r43, %r43, %r48;
+        setp.eq.u32 %p1, %r49, 1; @%p1 or.b32 %r44, %r44, %r48;
+        setp.eq.u32 %p1, %r49, 2; @%p1 or.b32 %r45, %r45, %r48;
+        setp.eq.u32 %p1, %r49, 3; @%p1 or.b32 %r46, %r46, %r48;
+NAN_FLAT_REDUX:
 
     redux.sync.or.b32 %r43, %r43, 0xffffffff;
     redux.sync.or.b32 %r44, %r44, 0xffffffff;
@@ -5019,8 +5128,9 @@ bool sm_hopper_try_fine_sp(SmCommandBuffer* scb,
     if ((flags & 8u) == 0u) return false;           // requires dtest
     uint32_t dop  = (flags >> 4u) & 7u;
     if (dop != 1u && dop != 2u && dop != 3u && dop != 4u && dop != 6u) return false;
-    uint32_t sp_k = (flags2 >> 13u) & 7u;
-    if (sp_k < 1u || sp_k > 6u) return false;
+    uint32_t sp_k = ((flags2 >> 13u) & 7u) | (((flags2 >> 28u) & 1u) << 3u);
+    if (sp_k < 1u || sp_k > 10u) return false;
+    if (sp_k > 6u && (flags2 & 131072u) != 0u) return false; // per_layer_nanite supports <= 6 layers
     bool direct_2d = (flags & 32768u) != 0u;
     bool pers_ws   = (flags2 & 4u) != 0u;
     if (!pers_ws && !direct_2d) return false;       // indirect non-persistent uses Vulkan fallback

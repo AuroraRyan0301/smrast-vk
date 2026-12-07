@@ -29,7 +29,7 @@ void run_tile(uint tile_id, uint tx, uint ty) {
     uvec2 p = uvec2(tx * 16u + gl_LocalInvocationID.x, ty * 16u + gl_LocalInvocationID.y);
     bool in_b = (p.x < pc.width && p.y < pc.height);
     uint pidx = in_b ? (p.y * pc.width + p.x) : 0u;
-    uint clr_layers = (pc.direct_2d >> 3u) & 7u;
+    uint clr_layers = (pc.direct_2d >> 3u) & 15u;
     if (clr_layers == 0u && (pc.direct_2d & 2u) != 0u) clr_layers = 1u;
     if (clr_layers > 0u && in_b) {
         uint lstride = pc.width * pc.height;

@@ -999,9 +999,10 @@ bool sm_ensure_vis_size(SmDevice* dev, uint32_t w, uint32_t h, uint32_t slot_idx
     uint64_t new_vis_cu_ptr = 0; void* new_vis_cu_ext = nullptr; VkDeviceSize new_vis_mem_sz = 0;
     bool exp_fd = (slot_idx == 0u);
     // Slot 0 gets 60M pixels (480 MB) on >=48 GiB GPUs (H20 96 GB) -> lossless DeferredLightBatch K_MAX=63 at 720p!
-    // Auxiliary slots (slot_idx > 0) always reserve at least 6 layers for <=512px targets (12 MB) and 6*w*h (capped at 16M px
-    // on <48 GiB GPUs) so 6-layer single-pass discard/blend peeling never overflows vis_buf regardless of slot assignment.
-    const uint64_t want_6lay_px = 6ULL * (uint64_t)std::max(w, 512u) * (uint64_t)std::max(h, 512u);
+    // Opt 33.1: On >=48 GiB GPUs reserve 10 layers for auxiliary wave slots (capped at 32M px) so 10-layer sp_k=10
+    // + 2-round overflow (30 exact lossless layers) works on every wave slot without vis_buf overflow!
+    const uint64_t aux_lay_mult = (dev_vram_vis >= (48ULL << 30)) ? 10ULL : 6ULL;
+    const uint64_t want_6lay_px = aux_lay_mult * (uint64_t)std::max(w, 512u) * (uint64_t)std::max(h, 512u);
     const uint64_t aux_6lay_px  = std::min<uint64_t>(want_6lay_px, (dev_vram_vis >= (48ULL << 30)) ? (32ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL));
     const uint64_t new_vis_cap_px = (slot_idx == 0u && dev_vram_vis >= (48ULL << 30))
                                     ? std::max<uint64_t>((uint64_t)nw * (uint64_t)nh, 60ULL * 1024ULL * 1024ULL)

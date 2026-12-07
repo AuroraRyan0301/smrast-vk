@@ -417,9 +417,9 @@ static const char* kPtxHizRedux = R"PTX(
     shr.u32 %r10, %r7, 5;         // warp_id = tid >> 5 (0..7)
     and.b32 %r11, %r7, 31;        // lane_id = tid & 31
 
-    // clr_layers = (flags >> 3) & 7; if (0 && (flags & 2)) clr_layers = 1
+    // clr_layers = (flags >> 3) & 15; if (0 && (flags & 2)) clr_layers = 1
     shr.u32 %r12, %r4, 3;
-    and.b32 %r12, %r12, 7;
+    and.b32 %r12, %r12, 15;
     and.b32 %r13, %r4, 2;
     setp.eq.u32 %p1, %r12, 0;
     setp.ne.u32 %p2, %r13, 0;
