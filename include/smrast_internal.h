@@ -1743,6 +1743,8 @@ struct SmCommandBuffer {
     bool cb_xfer_for_comp = true;             // Opt 28.1: exact TRANSFER -> COMPUTE dirty bit
     bool cb_xfer_for_xfer = true;             // Opt 28.1: exact TRANSFER -> TRANSFER dirty bit
     bool cb_xfer_for_ind  = true;             // Opt 28.1: exact TRANSFER -> DRAW_INDIRECT dirty bit
+    bool cb_comp_emulated_xfer = false;       // Opt 29.1: true iff a Compute BDA copy emulated a TRANSFER write since last sync
+    bool cb_bda_cpy_need_bar = true;          // Opt 30.1: true iff a deferred COMPUTE->TRANSFER barrier is pending before next CopyBufBDA
     VkPipelineStageFlags cb_deferred_bar_dst = 0u; // Opt 26.1: deferred TRANSFER | DRAW_INDIRECT dst stages from ALL_COMMANDS barriers
     bool ran_bindless_comp = false;
     uint32_t cur_rast_slot = 0;

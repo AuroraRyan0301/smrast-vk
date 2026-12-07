@@ -61,6 +61,7 @@ struct SmHopperBackend {
     VkCuFunctionNVX fn_tma_clear_u64 = VK_NULL_HANDLE; // TMA bulk fill 64-bit pattern (vis_px / tile_hiz / 8B color)
     VkCuFunctionNVX fn_tma_clear_16b = VK_NULL_HANDLE; // TMA bulk fill 128-bit pattern (16B HDR color)
     VkCuFunctionNVX fn_tma_copy_buf  = VK_NULL_HANDLE; // TMA double-buffered async bulk copy (global -> SMEM -> global)
+    VkCuFunctionNVX fn_bda_copy_buf  = VK_NULL_HANDLE; // Opt 29.1: 256-thread vectorized BDA compute copy (any alignment/mem type, 0 CE handoff!)
 
     VkCuModuleNVX   mod_hiz_redux    = VK_NULL_HANDLE;
     VkCuFunctionNVX fn_hiz_redux     = VK_NULL_HANDLE; // Hardware redux.sync.min/max.u32 Hi-Z + optional VisBuf clear
@@ -158,6 +159,10 @@ bool sm_hopper_try_clear(SmCommandBuffer* scb,
 bool sm_hopper_try_copy_buf(SmCommandBuffer* scb,
                             uint64_t src_bda, uint64_t dst_bda,
                             uint64_t byte_size);
+
+bool sm_hopper_try_bda_copy_buf(SmCommandBuffer* scb,
+                                uint64_t src_bda, uint64_t dst_bda,
+                                uint64_t byte_size);
 
 bool sm_hopper_try_hiz_update(SmCommandBuffer* scb,
                               uint64_t active_tiles_bda,

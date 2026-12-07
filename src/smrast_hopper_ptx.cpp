@@ -294,6 +294,77 @@ COPY_DONE:
 DONE:
     ret;
 }
+
+// Opt 29.1: 256-thread vectorized BDA compute buffer copy (works on ALL BDA memory: DEVICE_LOCAL & HOST_VISIBLE,
+// ANY size & ANY alignment; stays 100% L2-hot on Hopper Compute Engine with ZERO GR<->CE copy-engine handoffs!)
+.visible .entry hopper_bda_copy_buf(
+    .param .u64 src_ptr,
+    .param .u64 dst_ptr,
+    .param .u64 total_bytes
+)
+.reqntid 256, 1, 1
+{
+    .reg .u64 %rd<12>;
+    .reg .u32 %r<16>;
+    .reg .pred %p<6>;
+
+    ld.param.u64 %rd1, [src_ptr];
+    ld.param.u64 %rd2, [dst_ptr];
+    ld.param.u64 %rd3, [total_bytes];
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    mov.u32 %r5, %nctaid.x;
+    mul.lo.u32 %r6, %r5, %r2;
+
+    or.b64 %rd4, %rd1, %rd2;
+    or.b64 %rd4, %rd4, %rd3;
+    and.b64 %rd5, %rd4, 15;
+    setp.ne.u64 %p1, %rd5, 0;
+    @%p1 bra BDA_CHK_4B;
+        cvt.u64.u32 %rd6, %r4; shl.b64 %rd6, %rd6, 4;
+        cvt.u64.u32 %rd7, %r6; shl.b64 %rd7, %rd7, 4;
+BDA_LP_16B:
+        setp.ge.u64 %p2, %rd6, %rd3; @%p2 bra BDA_DONE;
+        add.u64 %rd8, %rd1, %rd6;
+        add.u64 %rd9, %rd2, %rd6;
+        ld.global.v4.u32 {%r8, %r9, %r10, %r11}, [%rd8];
+        st.global.v4.u32 [%rd9], {%r8, %r9, %r10, %r11};
+        add.u64 %rd6, %rd6, %rd7;
+        bra BDA_LP_16B;
+
+BDA_CHK_4B:
+    and.b64 %rd5, %rd4, 3;
+    setp.ne.u64 %p1, %rd5, 0;
+    @%p1 bra BDA_DO_1B;
+        cvt.u64.u32 %rd6, %r4; shl.b64 %rd6, %rd6, 2;
+        cvt.u64.u32 %rd7, %r6; shl.b64 %rd7, %rd7, 2;
+BDA_LP_4B:
+        setp.ge.u64 %p2, %rd6, %rd3; @%p2 bra BDA_DONE;
+        add.u64 %rd8, %rd1, %rd6;
+        add.u64 %rd9, %rd2, %rd6;
+        ld.global.u32 %r8, [%rd8];
+        st.global.u32 [%rd9], %r8;
+        add.u64 %rd6, %rd6, %rd7;
+        bra BDA_LP_4B;
+
+BDA_DO_1B:
+    cvt.u64.u32 %rd6, %r4;
+    cvt.u64.u32 %rd7, %r6;
+BDA_LP_1B:
+    setp.ge.u64 %p2, %rd6, %rd3; @%p2 bra BDA_DONE;
+    add.u64 %rd8, %rd1, %rd6;
+    add.u64 %rd9, %rd2, %rd6;
+    ld.global.u8 %r8, [%rd8];
+    st.global.u8 [%rd9], %r8;
+    add.u64 %rd6, %rd6, %rd7;
+    bra BDA_LP_1B;
+
+BDA_DONE:
+    ret;
+}
 )PTX";
 
 // --- Module B: Hopper Hardware Warp-Reduction Hi-Z Updater (+ Optional VisBuf Clear) ---
@@ -2730,6 +2801,7 @@ bool sm_hopper_init(SmDevice* dev) {
         get_nvx_fn(dev, H.mod_tma_clear, "hopper_tma_clear_u64", &H.fn_tma_clear_u64);
         get_nvx_fn(dev, H.mod_tma_clear, "hopper_tma_clear_16b", &H.fn_tma_clear_16b);
         get_nvx_fn(dev, H.mod_tma_clear, "hopper_tma_copy_buf",  &H.fn_tma_copy_buf);
+        get_nvx_fn(dev, H.mod_tma_clear, "hopper_bda_copy_buf",  &H.fn_bda_copy_buf);
     }
     bool ok_hiz  = compile_nvx_module(dev, "hiz_redux", kPtxHizRedux, &H.mod_hiz_redux);
     if (ok_hiz) {
@@ -2854,7 +2926,7 @@ void sm_hopper_destroy(SmDevice* dev) {
     auto dmod = [&](VkCuModuleNVX& m) {
         if (m && dev->fn.DestroyCuModuleNVX) { dev->fn.DestroyCuModuleNVX(dev->real_dev, m, nullptr); m = VK_NULL_HANDLE; }
     };
-    dfn(H.fn_tma_clear_u32); dfn(H.fn_tma_clear_u64); dfn(H.fn_tma_clear_16b); dfn(H.fn_tma_copy_buf);
+    dfn(H.fn_tma_clear_u32); dfn(H.fn_tma_clear_u64); dfn(H.fn_tma_clear_16b); dfn(H.fn_tma_copy_buf); dfn(H.fn_bda_copy_buf);
     dfn(H.fn_hiz_redux); dfn(H.fn_depth_only); dfn(H.fn_direct_ddo); dfn(H.fn_dpx_fine); dfn(H.fn_uber_bin_fine);
     dmod(H.mod_tma_clear); dmod(H.mod_hiz_redux); dmod(H.mod_depth_only); dmod(H.mod_dpx_fine); dmod(H.mod_uber_rast);
     if (H.sync_buf) { dev->fn.DestroyBuffer(dev->real_dev, H.sync_buf, nullptr); H.sync_buf = VK_NULL_HANDLE; }
@@ -2982,6 +3054,24 @@ bool sm_hopper_try_copy_buf(SmCommandBuffer* scb, uint64_t src_bda, uint64_t dst
     const void* params[] = { &src_bda, &dst_bda, &byte_size };
     VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX, nullptr, H.fn_tma_copy_buf,
                          grid, 1, 1, 32, 1, 1, 0, 3, params, 0, nullptr};
+    dev->fn.CmdCuLaunchKernelNVX(scb->real_cb, &li);
+    H.stats.tma_copies.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+bool sm_hopper_try_bda_copy_buf(SmCommandBuffer* scb, uint64_t src_bda, uint64_t dst_bda, uint64_t byte_size) {
+    auto* dev = scb->dev;
+    auto& H = dev->hopper;
+    if (!H.ready || !H.use_tma_copy || !H.fn_bda_copy_buf) return false;
+    if (src_bda == 0 || dst_bda == 0 || byte_size == 0) return false;
+    const uint64_t align_or = src_bda | dst_bda | byte_size;
+    const uint64_t n_items = ((align_or & 15ULL) == 0ULL) ? (byte_size >> 4u)
+                           : (((align_or & 3ULL) == 0ULL) ? (byte_size >> 2u) : byte_size);
+    const uint32_t max_g = std::max(1u, H.sm_count * 4u);
+    const uint32_t grid = (uint32_t)std::max<uint64_t>(1ULL, std::min<uint64_t>((n_items + 255ULL) >> 8u, max_g));
+    const void* params[] = { &src_bda, &dst_bda, &byte_size };
+    VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX, nullptr, H.fn_bda_copy_buf,
+                         grid, 1, 1, 256, 1, 1, 0, 3, params, 0, nullptr};
     dev->fn.CmdCuLaunchKernelNVX(scb->real_cb, &li);
     H.stats.tma_copies.fetch_add(1, std::memory_order_relaxed);
     return true;

@@ -2573,8 +2573,15 @@ bool sm_hopper_try_fine_v17(SmCommandBuffer* scb,
         const char* s = getenv("SMRAST_HOPPER_FINE_CTA_MULT");
         return (s && s[0]) ? std::clamp(atoi(s), 0, 8) : -1;
     }();
+    static const int kOvfMultEnv17 = []() -> int {
+        const char* s = getenv("SMRAST_HOPPER_OVF_CTA_MULT");
+        return (s && s[0]) ? std::clamp(atoi(s), 1, 8) : 1;
+    }();
+    const bool is_ovf_cont = (flags2 & 0x00080000u) != 0u;
     uint32_t mult = (kFineMultEnv17 >= 0) ? (uint32_t)kFineMultEnv17 : ((H.cc_major == 9u) ? 4u : 0u);
-    uint32_t cap = (mult > 0u) ? std::max(launch_wgs, H.sm_count * mult) : std::max(1u, launch_wgs);
+    uint32_t cap = is_ovf_cont
+        ? std::max(1u, H.sm_count * (uint32_t)kOvfMultEnv17)
+        : ((mult > 0u) ? std::max(launch_wgs, H.sm_count * mult) : std::max(1u, launch_wgs));
     uint32_t gx = pers_ws ? std::min<uint32_t>(cap, std::max<uint32_t>(1u, tx * ty)) : tx;
     uint32_t gy = pers_ws ? 1u : ty;
     VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX, nullptr, H.fn_dpx_fine_v17,
@@ -2638,8 +2645,15 @@ bool sm_hopper_try_fine_bpeel(SmCommandBuffer* scb,
         const char* s = getenv("SMRAST_HOPPER_FINE_CTA_MULT");
         return (s && s[0]) ? std::clamp(atoi(s), 0, 8) : -1;
     }();
+    static const int kOvfMultEnv17 = []() -> int {
+        const char* s = getenv("SMRAST_HOPPER_OVF_CTA_MULT");
+        return (s && s[0]) ? std::clamp(atoi(s), 1, 8) : 1;
+    }();
+    const bool is_ovf_cont = (flags2 & 0x00080000u) != 0u;
     uint32_t mult = (kFineMultEnv17 >= 0) ? (uint32_t)kFineMultEnv17 : ((H.cc_major == 9u) ? 4u : 0u);
-    uint32_t cap = (mult > 0u) ? std::max(launch_wgs, H.sm_count * mult) : std::max(1u, launch_wgs);
+    uint32_t cap = is_ovf_cont
+        ? std::max(1u, H.sm_count * (uint32_t)kOvfMultEnv17)
+        : ((mult > 0u) ? std::max(launch_wgs, H.sm_count * mult) : std::max(1u, launch_wgs));
     uint32_t gx = pers_ws ? std::min<uint32_t>(cap, std::max<uint32_t>(1u, tx * ty)) : tx;
     uint32_t gy = pers_ws ? 1u : ty;
     VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX, nullptr, H.fn_dpx_fine_bpeel,
