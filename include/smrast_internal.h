@@ -1736,11 +1736,13 @@ struct SmCommandBuffer {
     bool is_recording = false;
     bool one_time_submit = false;
     bool has_gfx_rp = false;
-    // v1.6 Provably-sound 3-bit barrier coalescer state (eliminates redundant inter-pass/EndRP/linear-alias barriers)
+    // v1.6/v26/v28 Provably-sound consumer-scoped barrier coalescer state (eliminates redundant inter-pass/EndRP/linear-alias/xfer barriers)
     bool cb_comp_for_comp = true;
     bool cb_comp_for_xfer = true;
     bool cb_comp_for_ind  = true;             // Opt 26.1: exact compute -> DRAW_INDIRECT dirty bit
-    bool cb_xfer_dirty    = true;
+    bool cb_xfer_for_comp = true;             // Opt 28.1: exact TRANSFER -> COMPUTE dirty bit
+    bool cb_xfer_for_xfer = true;             // Opt 28.1: exact TRANSFER -> TRANSFER dirty bit
+    bool cb_xfer_for_ind  = true;             // Opt 28.1: exact TRANSFER -> DRAW_INDIRECT dirty bit
     VkPipelineStageFlags cb_deferred_bar_dst = 0u; // Opt 26.1: deferred TRANSFER | DRAW_INDIRECT dst stages from ALL_COMMANDS barriers
     bool ran_bindless_comp = false;
     uint32_t cur_rast_slot = 0;

@@ -1174,6 +1174,8 @@ static const char* kPtxDpxFineBpeel = R"PTX(
     .shared .align 4  .u32 s_min_cut;     // Opt 21.1b: min prev_cut_tid across active pixels (pre-load tri reject!)
     .shared .align 4  .u32 s_max_cut;     // Opt 24.1b: max t_last across active pixels when all have has_more==true!
     .shared .align 4  .u32 s_min_wcut;    // Opt 27.1a: min of per-sub-tile s_wzmax[0..7] (triggers pre-load bbox/sub-tile cull!)
+    .shared .align 4  .u32 s_wlo[8];      // Opt 28.2: per-8x4 sub-tile inclusive lower tid bound (0 in r0, pcut+1 in cont, 0xFFFFFFFF if inactive)
+    .shared .align 4  .u32 s_sub_kref[8]; // Opt 28.2: per-8x4 sub-tile static Hi-Z key bound (pass iff tri_best_key < s_sub_kref[sub])
     .shared .align 4  .u32 s_wzmin[8];
     .shared .align 4  .u32 s_wzmax[8];
     .shared .align 4  .u32 s_any;
@@ -1185,7 +1187,7 @@ static const char* kPtxDpxFineBpeel = R"PTX(
     .reg .s32 %rs<6>;
     .reg .f32 %f<46>;
     .reg .pred %p<30>;
-    .reg .pred %p_cont, %p_chit, %p_ktc, %p_bbd;
+    .reg .pred %p_cont, %p_chit, %p_ktc, %p_bbd, %p_shiz;
     /*L2_INIT*/
 
     // Keep ONLY 3 core BDA pointers persistent across BP_TRI_LOOP; load all others on demand (0 B .local spill!)
@@ -1483,8 +1485,18 @@ BP_CONT_REDUX:
         shl.b32 %r35, %r35, 16; or.b32 %r34, %r34, %r35;
         selp.u32 %r32, %r_pcut, 0xFFFFFFFF, %p21;
         redux.sync.min.u32 %r35, %r32, 0xffffffff;
+        // Opt 28.2: Store per-8x4 sub-tile inclusive lower tid bound s_wlo[sub] (0xFFFFFFFF if sub-tile inactive)
+        setp.eq.u32 %p2, %r11, 0;
+        @!%p2 bra BP_CONT_WLO_SKIP;
+            setp.eq.u32 %p3, %r35, 0xFFFFFFFF;
+            add.u32 %r36, %r35, 1;
+            selp.u32 %r36, 0xFFFFFFFF, %r36, %p3;
+            shl.b32 %r37, %r10, 2;
+            mov.u32 %r38, s_wlo; add.u32 %r38, %r38, %r37;
+            st.shared.u32 [%r38], %r36;
+BP_CONT_WLO_SKIP:
         setp.ne.u32 %p1, %r34, 0;
-        setp.eq.u32 %p2, %r11, 0; and.pred %p1, %p1, %p2;
+        and.pred %p1, %p1, %p2;
         @%p1 atom.shared.or.b32 %r31, [s_act_mask], %r34;
         @%p1 atom.shared.min.u32 %r31, [s_min_cut], %r35;
         @%p1 st.shared.u32 [s_any], 1;
@@ -1505,9 +1517,10 @@ BP_CONT_ZCLR:
             add.u32 %r32, %r32, 1;
             bra BP_CONT_ZCLR;
 BP_CONT_DONE:
-    // Exact Tile Hi-Z ONLY on dense tiles (total >= 16: zero extra bar.sync 0 on sparse smoke/decal tiles!)
+    // Exact Tile Hi-Z + Opt 28.2 Per-8x4 Sub-Tile Static Hi-Z s_sub_kref[8] on dense tiles (total >= 16)
     mov.f32 %f8, 0f00000000;      // tile_zmin
     mov.f32 %f9, 0f3F800000;      // tile_zmax
+    setp.ne.u32 %p_shiz, %r9, %r9; // false
     @%p12 bra BP_HIZ_DONE;
     setp.lt.u32 %p1, %r22, 16;
     @%p1 bra BP_HIZ_DONE;
@@ -1519,11 +1532,21 @@ BP_CONT_DONE:
         selp.u32 %r33, %r31, 0,          %p21;
         redux.sync.min.u32 %r34, %r32, 0xffffffff;
         redux.sync.max.u32 %r35, %r33, 0xffffffff;
+        vote.sync.any.pred %p3, %p21, 0xffffffff;
+        or.pred %p_shiz, %p22, %p23;
         setp.ne.u32 %p1, %r11, 0;
         @%p1 bra BP_HIZ_BAR1;
             shl.b32 %r36, %r10, 2;
             mov.u32 %r37, s_wzmin; add.u32 %r37, %r37, %r36; st.shared.u32 [%r37], %r34;
             mov.u32 %r37, s_wzmax; add.u32 %r37, %r37, %r36; st.shared.u32 [%r37], %r35;
+            @!%p_shiz bra BP_HIZ_BAR1;
+                sub.u32 %r38, 0x3F800000, %r34;
+                selp.u32 %r38, %r38, %r35, %p23; // base key bound (LT/LE: wzmax, GT/GE: 0x3F800000 - wzmin)
+                setp.eq.u32 %p1, %r16, 3; setp.eq.u32 %p2, %r16, 6; or.pred %p1, %p1, %p2; // LEQUAL or GEQUAL
+                add.u32 %r37, %r38, 1;
+                selp.u32 %r38, %r37, %r38, %p1;
+                selp.u32 %r38, %r38, 0, %p3; // inactive sub-tile -> 0 (never passes tri_best_key < 0)
+                mov.u32 %r37, s_sub_kref; add.u32 %r37, %r37, %r36; st.shared.u32 [%r37], %r38;
 BP_HIZ_BAR1:
         bar.sync 0;
         setp.ge.u32 %p1, %r9, 8;
@@ -1582,7 +1605,14 @@ BP_BATCH_LOOP:
     @%p2 st.shared.u32 [s_min_wcut], 0xFFFFFFFF;
     setp.lt.u32 %p1, %r9, 8; setp.eq.u32 %p2, %r39, 0; and.pred %p1, %p1, %p2;
     @!%p1 bra BP_CLR_SUB;
-        shl.b32 %r42, %r9, 2; mov.u32 %r43, s_wzmax; add.u32 %r43, %r43, %r42; st.shared.u32 [%r43], 0xFFFFFFFF;
+        shl.b32 %r42, %r9, 2;
+        mov.u32 %r43, s_wzmax; add.u32 %r43, %r43, %r42; st.shared.u32 [%r43], 0xFFFFFFFF;
+        @!%p_cont mov.u32 %r43, s_wlo;
+        @!%p_cont add.u32 %r43, %r43, %r42;
+        @!%p_cont st.shared.u32 [%r43], 0;
+        @!%p_shiz mov.u32 %r43, s_sub_kref;
+        @!%p_shiz add.u32 %r43, %r43, %r42;
+        @!%p_shiz st.shared.u32 [%r43], 0xFFFFFFFF;
 BP_CLR_SUB:
     setp.lt.u32 %p1, %r9, 64;
     @!%p1 bra BP_CLR_BAR;
@@ -1643,23 +1673,36 @@ BP_CHK_EARLY_BB:
             and.b32 %r55, %r55, %r54;
             setp.eq.u32 %p1, %r55, 0; @%p1 bra BP_REJECT_TRI;
 BP_WPRE_CHK:
+        // Opt 28.2: Compute exact 8-bit live sub-tile mask (%r49) checking s_wlo[sub] <= tid < s_wzmax[sub]
+        // Rejects inactive sub-tiles, already-shaded sub-tiles (r>=1), AND saturated sub-tiles BEFORE 48B s0/s1/s2!
         shr.u32 %r54, %r50, 3; shr.u32 %r55, %r51, 3;
         shr.u32 %r56, %r52, 2; shr.u32 %r57, %r53, 2;
         setp.eq.u32 %p2, %r54, 0; setp.eq.u32 %p3, %r55, 1;
-        mov.u32 %r58, 0;
+        mov.u32 %r49, 0;
 BP_WPRE_LP:
         setp.gt.u32 %p1, %r56, %r57; @%p1 bra BP_WPRE_END;
-        shl.b32 %r59, %r56, 3; mov.u32 %r60, s_wzmax; add.u32 %r60, %r60, %r59;
+        shl.b32 %r59, %r56, 3;
+        mov.u32 %r60, s_wzmax; add.u32 %r60, %r60, %r59;
+        mov.u32 %r62, s_wlo;   add.u32 %r62, %r62, %r59;
+        shl.b32 %r63, %r56, 1;
+        mov.u32 %r58, 1; shl.b32 %r58, %r58, %r63;
         @!%p2 bra BP_WPRE_R;
-            ld.shared.u32 %r61, [%r60+0]; max.u32 %r58, %r58, %r61;
+            ld.shared.u32 %r61, [%r60+0]; setp.lt.u32 %p1, %r44, %r61;
+            ld.shared.u32 %r61, [%r62+0]; setp.ge.u32 %p4, %r44, %r61;
+            and.pred %p1, %p1, %p4;
+            @%p1 or.b32 %r49, %r49, %r58;
 BP_WPRE_R:
         @!%p3 bra BP_WPRE_N;
-            ld.shared.u32 %r61, [%r60+4]; max.u32 %r58, %r58, %r61;
+            shl.b32 %r58, %r58, 1;
+            ld.shared.u32 %r61, [%r60+4]; setp.lt.u32 %p1, %r44, %r61;
+            ld.shared.u32 %r61, [%r62+4]; setp.ge.u32 %p4, %r44, %r61;
+            and.pred %p1, %p1, %p4;
+            @%p1 or.b32 %r49, %r49, %r58;
 BP_WPRE_N:
         add.u32 %r56, %r56, 1;
         bra BP_WPRE_LP;
 BP_WPRE_END:
-        setp.ge.u32 %p1, %r44, %r58; @%p1 bra BP_REJECT_TRI;
+        setp.eq.u32 %p1, %r49, 0; @%p1 bra BP_REJECT_TRI;
         bra BP_LD_S012;
 BP_LD_TRI:
     mul.wide.u32 %rd11, %r44, 80; add.u64 %rd11, %rd1, %rd11;
@@ -1700,7 +1743,7 @@ BP_HIZ_EQ:
         @%p1 bra BP_REJECT_TRI;
 
 BP_HIZ_OK:
-    @%p_bbd bra BP_BALLOT_COMPACT; // Opt 24.1c/27.1a: bbox + s_act_mask + s_wzmax already validated before s0/s1/s2!
+    @%p_bbd bra BP_SUBMASK_SHIZ; // Opt 24.1c/27.1a/28.2: bbox + s_wlo + s_wzmax already built %r49 before s0/s1/s2!
     ld.global.nc/*L2P*/.v4.f32 {%f25, %f26, %f27, %f28}, [%rd11+48]/*EF*/;
     ld.global.nc/*L2P*/.u32    %r48,                     [%rd11+76]/*EF*/;
     and.b32 %r49, %r48, 0xFFFF;
@@ -1717,6 +1760,49 @@ BP_HIZ_OK:
     max.s32 %rs1, %rs1, 0; min.s32 %rs2, %rs2, 15;
     max.s32 %rs3, %rs3, 0; min.s32 %rs4, %rs4, 15;
     mov.b32 %r50, %rs1; mov.b32 %r51, %rs2; mov.b32 %r52, %rs3; mov.b32 %r53, %rs4;
+    // Build exact 8-bit live sub-tile mask (%r49) for !%p_bbd (checks s_wzmax + s_sub_kref)
+    shr.u32 %r54, %r50, 3; shr.u32 %r55, %r51, 3;
+    shr.u32 %r56, %r52, 2; shr.u32 %r57, %r53, 2;
+    setp.eq.u32 %p2, %r54, 0; setp.eq.u32 %p3, %r55, 1;
+    mov.u32 %r49, 0;
+BP_SM_LP:
+    setp.gt.u32 %p1, %r56, %r57; @%p1 bra BP_SM_END;
+    shl.b32 %r59, %r56, 3;
+    mov.u32 %r60, s_sub_kref; add.u32 %r60, %r60, %r59;
+    shl.b32 %r63, %r56, 1;
+    mov.u32 %r58, 1; shl.b32 %r58, %r58, %r63;
+    @!%p2 bra BP_SM_R;
+        ld.shared.u32 %r61, [%r60+0]; setp.lt.u32 %p1, %r47, %r61;
+        @%p1 or.b32 %r49, %r49, %r58;
+BP_SM_R:
+    @!%p3 bra BP_SM_N;
+        shl.b32 %r58, %r58, 1;
+        ld.shared.u32 %r61, [%r60+4]; setp.lt.u32 %p1, %r47, %r61;
+        @%p1 or.b32 %r49, %r49, %r58;
+BP_SM_N:
+    add.u32 %r56, %r56, 1;
+    bra BP_SM_LP;
+BP_SM_END:
+    setp.eq.u32 %p1, %r49, 0; @%p1 bra BP_REJECT_TRI;
+    bra BP_BALLOT_COMPACT;
+
+BP_SUBMASK_SHIZ:
+    // Filter %p_bbd's %r49 against per-sub-tile static Hi-Z s_sub_kref[8] (rejects occluded sub-tiles before ballot/edges!)
+    @!%p_shiz bra BP_BALLOT_COMPACT;
+    mov.u32 %r54, %r49;
+    mov.u32 %r49, 0;
+BP_SHIZ_F_LP:
+    setp.eq.u32 %p1, %r54, 0; @%p1 bra BP_SHIZ_F_END;
+    brev.b32 %r55, %r54; clz.b32 %r55, %r55;
+    sub.u32 %r56, %r54, 1; and.b32 %r54, %r54, %r56;
+    shl.b32 %r57, %r55, 2; mov.u32 %r58, s_sub_kref; add.u32 %r58, %r58, %r57;
+    ld.shared.u32 %r59, [%r58];
+    setp.lt.u32 %p1, %r47, %r59;
+    mov.u32 %r60, 1; shl.b32 %r60, %r60, %r55;
+    @%p1 or.b32 %r49, %r49, %r60;
+    bra BP_SHIZ_F_LP;
+BP_SHIZ_F_END:
+    setp.eq.u32 %p1, %r49, 0; @%p1 bra BP_REJECT_TRI;
     bra BP_BALLOT_COMPACT;
 
 BP_REJECT_TRI:
@@ -1779,28 +1865,17 @@ BP_PACK_MB:
     mov.u32 %r60, s_tid_tl; add.u32 %r60, %r60, %r59; st.shared.u32 [%r60], %r56;
     mov.u32 %r60, s_mb;     add.u32 %r60, %r60, %r59; st.shared.u32 [%r60], %r55;
     mov.u32 %r60, s_tkey;   add.u32 %r60, %r60, %r59; st.shared.u32 [%r60], %r47;
-    shr.u32 %r50, %r50, 3; shr.u32 %r51, %r51, 3; shr.u32 %r52, %r52, 2; shr.u32 %r53, %r53, 2;
-    shr.u32 %r61, %r58, 5; and.b32 %r62, %r58, 31; mov.u32 %r63, 1; shl.b32 %r62, %r63, %r62;
-    setp.eq.u32 %p2, %r50, 0; setp.eq.u32 %p3, %r51, 1;
-    mov.u32 %r64, %r52;
-BP_SUB_RY:
-    setp.gt.u32 %p1, %r64, %r53; @%p1 bra BP_LOAD_BAR;
-    shl.b32 %r65, %r64, 4; add.u32 %r65, %r65, %r61; shl.b32 %r65, %r65, 2;
-    mov.u32 %r66, s_sub; add.u32 %r66, %r66, %r65;
-    // Opt 27.1a: Filter s_sub bit by per-sub-tile cutoff s_wzmax[sub] (skips saturated warps!)
-    shl.b32 %r55, %r64, 3; mov.u32 %r56, s_wzmax; add.u32 %r56, %r56, %r55;
-    @!%p2 bra BP_SUB_R;
-        ld.shared.u32 %r57, [%r56+0];
-        setp.lt.u32 %p1, %r44, %r57;
-        @%p1 atom.shared.or.b32 %r67, [%r66+0], %r62;
-BP_SUB_R:
-    @!%p3 bra BP_SUB_NXT;
-        ld.shared.u32 %r57, [%r56+4];
-        setp.lt.u32 %p1, %r44, %r57;
-        @%p1 atom.shared.or.b32 %r67, [%r66+32], %r62;
-BP_SUB_NXT:
-    add.u32 %r64, %r64, 1;
-    bra BP_SUB_RY;
+    // Opt 28.2: Scatter s_sub bits strictly for live sub-tiles in %r49 (0 SMEM reads!)
+    shr.u32 %r61, %r58, 5; shl.b32 %r61, %r61, 2;
+    and.b32 %r62, %r58, 31; mov.u32 %r63, 1; shl.b32 %r62, %r63, %r62;
+    mov.u32 %r64, s_sub; add.u32 %r64, %r64, %r61;
+BP_SUB_LP:
+    setp.eq.u32 %p1, %r49, 0; @%p1 bra BP_LOAD_BAR;
+    brev.b32 %r65, %r49; clz.b32 %r65, %r65;
+    sub.u32 %r66, %r49, 1; and.b32 %r49, %r49, %r66;
+    shl.b32 %r65, %r65, 5; add.u32 %r65, %r64, %r65;
+    atom.shared.or.b32 %r67, [%r65], %r62;
+    bra BP_SUB_LP;
 
 BP_LOAD_BAR:
     bar.sync 0;
