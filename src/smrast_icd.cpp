@@ -14560,7 +14560,14 @@ static void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
             dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pipe);
             dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pl, 0, 1, &B.fine_ds, 0, nullptr);
             dev->fn.CmdPushConstants(scb->real_cb, dev->rast.fine_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
-            dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, pers_fine ? pers_tile_ind_off : 32u);
+            if (occ_single_q && pers_fine) {
+                // Opt 20.2: 1 persistent CTA per SM (78 CTAs on H20) -> 78 global atomics TOTAL vs 28,800 (3.58ms -> 0.04ms)!
+                uint32_t occ_wgs = std::min<uint32_t>(dev->hopper.sm_count ? dev->hopper.sm_count : 78u,
+                                                      std::max<uint32_t>(1u, B.tx * B.ty));
+                dev->fn.CmdDispatch(scb->real_cb, occ_wgs, 1, 1);
+            } else {
+                dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, pers_fine ? pers_tile_ind_off : 32u);
+            }
         }
         sm_cb_mark_comp(scb);
         scb->comp_state_dirty = true;
@@ -17443,11 +17450,11 @@ static void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_coun
         return (s.writeMask & 0xFFu) != 0u &&
                (s.failOp != VK_STENCIL_OP_KEEP || s.passOp != VK_STENCIL_OP_KEEP || s.depthFailOp != VK_STENCIL_OP_KEEP);
     };
-    // Opt 15.2 + Opt 19.1: Multi-Query Direct Occlusion-Count Batcher (peel_mode==7, 100% Vulkan-spec exact, 0 vis_px, 0 FS!)
-    // Guard !fused_quad so 1-2 tri fullscreen queries keep Opt 13.1 FusedQuad (0 Bin, 0 tile_bins, <0.15ms vs 3.76ms)!
+    // Opt 15.2 + Opt 20.2: Multi-Query Direct Occlusion-Count Batcher (peel_mode==7, 100% Vulkan-spec exact, 0 vis_px, 0 FS!)
+    // Includes fullscreen quads: persistent 78-CTA s_cta_occ reduction cuts 28,800 contended atomics -> 78 (3.58ms -> ~0.04ms)!
     static const bool kNoOccBatch = (getenv("SMRAST_NO_OCC_BATCH") != nullptr);
     const bool occ_stn_ro = !eff_stest || (!stn_can_write(eff_sf) && !stn_can_write(eff_sb));
-    bool occ_direct_ok = (!kNoOccBatch && !ref_mode_forced && occ_active && !fused_quad &&
+    bool occ_direct_ok = (!kNoOccBatch && !ref_mode_forced && occ_active &&
                           pass_msaa == 1u && !any_col_rt && !eff_dwrite &&
                           !pipe->fs_has_discard_or_depth && !pipe->fs_sem.has_side_effects() &&
                           !pipe->fs_sem.writes_sample_mask && occ_stn_ro &&

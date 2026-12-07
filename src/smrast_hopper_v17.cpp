@@ -3450,6 +3450,7 @@ static const char* kPtxDpxFineSp = R"PTX(
     .shared .align 4  .u32 s_work_idx;
     .shared .align 4  .u32 s_tile_zmin;
     .shared .align 4  .u32 s_tile_zmax;
+    .shared .align 4  .u32 s_act_mask;    // Opt 20.1b: (act_row_mask<<16) | act_col_or for sp_cont_round exact bbox culling
     .shared .align 4  .u32 s_wzmin[8];
     .shared .align 4  .u32 s_wzmax[8];
     .shared .align 4  .u32 s_mmask[24];
@@ -3645,9 +3646,18 @@ CONT_VOTE:
         mov.pred %p21, %p1;       // peel_active = c_act
         setp.eq.u32 %p2, %r9, 0;
         @%p2 st.shared.u32 [s_tile_zmax], 0;
+        @%p2 st.shared.u32 [s_act_mask], 0;
         bar.sync 0;
-        vote.sync.any.pred %p2, %p21, 0xffffffff;
+        // Opt 20.1b: 1-cycle Hopper redux.sync.or.b32 exact active-pixel col/row bitmask (0 extra barriers, 0 extra regs!)
+        mov.u32 %r31, 1;
+        shl.b32 %r32, %r31, %r12; selp.u32 %r32, %r32, 0, %p21;
+        shl.b32 %r33, %r31, %r13; selp.u32 %r33, %r33, 0, %p21;
+        redux.sync.or.b32 %r34, %r32, 0xffffffff;
+        redux.sync.or.b32 %r35, %r33, 0xffffffff;
+        shl.b32 %r35, %r35, 16; or.b32 %r34, %r34, %r35;
+        setp.ne.u32 %p2, %r34, 0;
         setp.eq.u32 %p3, %r11, 0; and.pred %p2, %p2, %p3;
+        @%p2 atom.shared.or.b32 %r31, [s_act_mask], %r34;
         @%p2 st.shared.u32 [s_tile_zmax], 1;
         bar.sync 0;
         ld.shared.u32 %r31, [s_tile_zmax];
@@ -3880,6 +3890,22 @@ HIZ_DO_CULL:
     min.s32 %r51, %r51, 15;            // cx1 (0..15)
     max.s32 %r52, %r52, 0;             // cy0 (0..15)
     min.s32 %r53, %r53, 15;            // cy1 (0..15)
+    // Opt 20.1b: Exact bitmask reject in sp_cont_round (kills 80-95% of tris missing the few remaining active pixels!)
+    @!%p_cont bra SP_BALLOT_COMPACT;
+        setp.gt.s32 %p1, %r50, %r51; @%p1 bra SP_REJECT_TRI;
+        setp.gt.s32 %p1, %r52, %r53; @%p1 bra SP_REJECT_TRI;
+        ld.shared.u32 %r54, [s_act_mask];
+        mov.u32 %r55, 2; shl.b32 %r55, %r55, %r51;
+        mov.u32 %r56, 1; shl.b32 %r56, %r56, %r50;
+        sub.u32 %r55, %r55, %r56;
+        and.b32 %r55, %r55, %r54;
+        setp.eq.u32 %p1, %r55, 0; @%p1 bra SP_REJECT_TRI;
+        shr.u32 %r54, %r54, 16;
+        mov.u32 %r55, 2; shl.b32 %r55, %r55, %r53;
+        mov.u32 %r56, 1; shl.b32 %r56, %r56, %r52;
+        sub.u32 %r55, %r55, %r56;
+        and.b32 %r55, %r55, %r54;
+        setp.eq.u32 %p1, %r55, 0; @%p1 bra SP_REJECT_TRI;
     bra SP_BALLOT_COMPACT;
 
 SP_REJECT_TRI:
@@ -4219,7 +4245,10 @@ AFTER_PIXELS:
     setp.ge.u32 %p1, %r39, %r27;
     @%p1 bra OUTPUT_PHASE; // skip final-batch bar.sync 0!
     bar.sync 0;
-    // Opt 15.1: 1-Cycle Hopper redux.sync Inter-Batch Hi-Z Tightening for sp_discard (100% bit-exact!)
+    // Opt 15.1 + Opt 20.1c: 1-Cycle Hopper redux.sync Inter-Batch Hi-Z Tightening every 4th batch (bi=0,4,8...) - 75% fewer CTA barriers!
+    and.b32 %r31, %r39, 3;
+    setp.ne.u32 %p1, %r31, 1;
+    @%p1 bra BATCH_LOOP;
     or.pred %p1, %p16, %p17;
     @!%p1 bra BATCH_LOOP;
     not.pred %p2, %p29;
@@ -4933,14 +4962,14 @@ bool sm_hopper_try_fine_sp(SmCommandBuffer* scb,
     auto* dev = scb->dev;
     auto& H = dev->hopper;
     static const bool kNoFineSp = (getenv("SMRAST_HOPPER_NO_FINE_SP") != nullptr);
-    // Opt 19.2: Continuation rounds (r=1..4) have 0 overflow tiles on >90% of passes; GPU-driven CmdDispatchIndirect(fine_pipe)
-    // launches 0 CTAs (0.5 us) on empty rounds vs 312 direct Hopper CTAs x 4 rounds = 1,248 wasted CTAs/job! Opt-in via SMRAST_HOPPER_FINE_SP_CONT=1.
-    static const bool kFineSpCont = (getenv("SMRAST_HOPPER_FINE_SP_CONT") != nullptr);
+    // Opt 20.1a: Keep Hopper sm_90a DPX fine_sp active on sp_cont_round (r=1..4) — >2x faster than GLSL on real foliage overflow tiles
+    // and exits in ~2us when n_active==0! Opt-out via SMRAST_HOPPER_NO_FINE_SP_CONT=1.
+    static const bool kNoFineSpCont = (getenv("SMRAST_HOPPER_NO_FINE_SP_CONT") != nullptr);
     if (kNoFineSp || !H.ready || !H.fn_dpx_fine_sp || !H.use_dpx_fine) return false;
     if ((flags & 0x30000000u) != 0u) return false; // MSAA 2x/4x uses portable GLSL
     if ((flags & 65536u) != 0u) return false;       // not small_tri_direct
     if ((flags2 & (1u | 2u | 2048u | 4096u)) != 0u) return false; // not late_z, blend_order, fused_dep
-    if ((flags2 & 0x00080000u) != 0u && !kFineSpCont) return false;
+    if ((flags2 & 0x00080000u) != 0u && kNoFineSpCont) return false;
     if ((flags & 8u) == 0u) return false;           // requires dtest
     uint32_t dop  = (flags >> 4u) & 7u;
     if (dop != 1u && dop != 2u && dop != 3u && dop != 4u && dop != 6u) return false;

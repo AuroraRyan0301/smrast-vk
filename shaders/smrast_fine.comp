@@ -68,6 +68,7 @@ shared float s_tile_zmin;
 shared float s_tile_zmax;
 shared uint  s_tile_min_tid;
 shared uint  s_work_idx;
+shared uint  s_cta_occ;
 shared uint  s_mat_mask[4];
 shared uint  s_mmask[6][4];
 
@@ -368,10 +369,7 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
             return;
         }
     }
-    if (occ_single_q) {
-        if (local_tid == 0u) s_peel_more = 0u;
-        barrier();
-    }
+    if (local_tid == 0u) s_peel_more = 0u;
 
     int tx0_i = int(tile_x * 16u);
     int ty0_i = int(tile_y * 16u);
@@ -685,7 +683,7 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
                     }
                     uint w_cnt = subgroupBallotBitCount(subgroupBallot(hit));
                     if (w_cnt != 0u && subgroupElect()) {
-                        if (occ_single_q) atomicAdd(s_peel_more, w_cnt);
+                        if (occ_single_q) atomicAdd(s_cta_occ, w_cnt);
                         else              atomicAdd(occ_counts[s_mat_id[k]], w_cnt);
                     }
                 }
@@ -877,12 +875,7 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
             tile_min_tid = max(tile_min_tid, s_tile_min_tid);
         }
     }
-    if (occ_single_q) {
-        barrier();
-        if (local_tid == 0u && s_peel_more != 0u) {
-            atomicAdd(occ_counts[disp_cmds[5632u]], s_peel_more);
-        }
-    }
+    // Opt 20.2: occ_single_q flushes s_cta_occ ONCE per persistent CTA in main() (78 global atomics total vs 28,800!)
 
     // Sparse-tile overflow detection for lossless sp_discard / sp_blend continuation rounds!
     // Exact has_more: ZERO false-positive Round 1 launches when a pixel has <= sp_k triangles!
@@ -1070,6 +1063,11 @@ void main() {
     bool direct_2d        = (pc.flags & 32768u) != 0u;
     bool small_tri_direct = (pc.flags & 65536u) != 0u;
     bool persistent_ws    = (pc.flags2 & 4u) != 0u;
+    bool occ_single_q     = (pc.peel_mode == 7u) && ((pc.flags2 & 0x04000000u) != 0u);
+    if (occ_single_q) {
+        if (gl_LocalInvocationIndex == 0u) s_cta_occ = 0u;
+        barrier();
+    }
 
     if (!persistent_ws) {
         uint tile_x, tile_y, tile_id;
@@ -1083,6 +1081,10 @@ void main() {
             tile_y = tile_id / pc.tiles_x;
         }
         run_tile(tile_id, tile_x, tile_y, direct_2d, small_tri_direct);
+        if (occ_single_q) {
+            barrier();
+            if (gl_LocalInvocationIndex == 0u && s_cta_occ != 0u) atomicAdd(occ_counts[disp_cmds[5632u]], s_cta_occ);
+        }
         return;
     }
 
@@ -1106,5 +1108,9 @@ void main() {
             run_tile(tile_id, tile_x, tile_y, direct_2d, small_tri_direct);
         }
         barrier();
+    }
+    if (occ_single_q) {
+        barrier();
+        if (gl_LocalInvocationIndex == 0u && s_cta_occ != 0u) atomicAdd(occ_counts[disp_cmds[5632u]], s_cta_occ);
     }
 }
