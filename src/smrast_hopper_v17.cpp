@@ -3821,6 +3821,37 @@ CLR_SUB_BAR:
     ld.global.nc/*L2P_256*/.u32 %r44, [%rd14]/*EF*/;    // tid
 
     mul.wide.u32 %rd15, %r44, 80; add.u64 %rd15, %rd1, %rd15;
+    // Opt 23.2b: On sp_cont_round check s_act_mask BEFORE loading 48B s0/s1/s2 (rejects 85-95% of tris with 2.5x less HBM3!)
+    @!%p_cont bra SP_LD_S012;
+        ld.global.nc/*L2P*/.v4.f32 {%f25, %f26, %f27, %f28}, [%rd15+48]/*EF*/;
+        ld.global.nc/*L2P*/.u32    %r48,                     [%rd15+76]/*EF*/;
+        and.b32 %r49, %r48, 0xFFFF;
+        cvt.rzi.s32.f32 %r50, %f26; sub.s32 %r50, %r50, %r23;
+        cvt.rzi.s32.f32 %r51, %f28; sub.s32 %r51, %r51, %r23;
+        cvt.rzi.s32.f32 %r52, %f27; sub.s32 %r52, %r52, %r24;
+        sub.s32 %r53, %r49, %r24;
+        setp.le.s32 %p1, %r50, 15; setp.ge.s32 %p2, %r51, 0; and.pred %p1, %p1, %p2;
+        setp.le.s32 %p2, %r52, 15; and.pred %p1, %p1, %p2;
+        setp.ge.s32 %p2, %r53, 0;  and.pred %p1, %p1, %p2;
+        @!%p1 bra SP_REJECT_TRI;
+        max.s32 %r50, %r50, 0; min.s32 %r51, %r51, 15;
+        max.s32 %r52, %r52, 0; min.s32 %r53, %r53, 15;
+        setp.gt.s32 %p1, %r50, %r51; @%p1 bra SP_REJECT_TRI;
+        setp.gt.s32 %p1, %r52, %r53; @%p1 bra SP_REJECT_TRI;
+        ld.shared.u32 %r54, [s_act_mask];
+        mov.u32 %r55, 2; shl.b32 %r55, %r55, %r51;
+        mov.u32 %r56, 1; shl.b32 %r56, %r56, %r50;
+        sub.u32 %r55, %r55, %r56;
+        and.b32 %r55, %r55, %r54;
+        setp.eq.u32 %p1, %r55, 0; @%p1 bra SP_REJECT_TRI;
+        shr.u32 %r54, %r54, 16;
+        mov.u32 %r55, 2; shl.b32 %r55, %r55, %r53;
+        mov.u32 %r56, 1; shl.b32 %r56, %r56, %r52;
+        sub.u32 %r55, %r55, %r56;
+        and.b32 %r55, %r55, %r54;
+        setp.eq.u32 %p1, %r55, 0; @%p1 bra SP_REJECT_TRI;
+
+SP_LD_S012:
     ld.global.nc/*L2P_256*/.v4.f32 {%f11, %f12, %f13, %f14}, [%rd15+0]/*EF*/;  // s0.x, s0.y, z0, invw0
     ld.global.nc/*L2P*/.v4.f32 {%f15, %f16, %f17, %f18}, [%rd15+16]/*EF*/; // s1.x, s1.y, z1, invw1
     ld.global.nc/*L2P*/.v4.f32 {%f19, %f20, %f21, %f22}, [%rd15+32]/*EF*/; // s2.x, s2.y, z2, invw2
@@ -3868,6 +3899,7 @@ HIZ_CHK_EQ:
 
 HIZ_DO_CULL:
     @%p1 bra SP_REJECT_TRI;
+    @%p_cont bra SP_BALLOT_COMPACT; // Opt 23.2b: bbox + s_act_mask already validated in SP_CONT_EARLY_BBOX!
 
     ld.global.nc/*L2P*/.v4.f32 {%f25, %f26, %f27, %f28}, [%rd15+48]/*EF*/; // inv_area, minx, miny, maxx
     ld.global.nc/*L2P*/.u32    %r48,                     [%rd15+76]/*EF*/; // idx.w
@@ -3888,22 +3920,6 @@ HIZ_DO_CULL:
     min.s32 %r51, %r51, 15;            // cx1 (0..15)
     max.s32 %r52, %r52, 0;             // cy0 (0..15)
     min.s32 %r53, %r53, 15;            // cy1 (0..15)
-    // Opt 20.1b: Exact bitmask reject in sp_cont_round (kills 80-95% of tris missing the few remaining active pixels!)
-    @!%p_cont bra SP_BALLOT_COMPACT;
-        setp.gt.s32 %p1, %r50, %r51; @%p1 bra SP_REJECT_TRI;
-        setp.gt.s32 %p1, %r52, %r53; @%p1 bra SP_REJECT_TRI;
-        ld.shared.u32 %r54, [s_act_mask];
-        mov.u32 %r55, 2; shl.b32 %r55, %r55, %r51;
-        mov.u32 %r56, 1; shl.b32 %r56, %r56, %r50;
-        sub.u32 %r55, %r55, %r56;
-        and.b32 %r55, %r55, %r54;
-        setp.eq.u32 %p1, %r55, 0; @%p1 bra SP_REJECT_TRI;
-        shr.u32 %r54, %r54, 16;
-        mov.u32 %r55, 2; shl.b32 %r55, %r55, %r53;
-        mov.u32 %r56, 1; shl.b32 %r56, %r56, %r52;
-        sub.u32 %r55, %r55, %r56;
-        and.b32 %r55, %r55, %r54;
-        setp.eq.u32 %p1, %r55, 0; @%p1 bra SP_REJECT_TRI;
     bra SP_BALLOT_COMPACT;
 
 SP_REJECT_TRI:
@@ -4994,9 +5010,7 @@ bool sm_hopper_try_fine_sp(SmCommandBuffer* scb,
             return (s && s[0]) ? std::clamp(atoi(s), 0, 8) : -1;
         }();
         uint32_t mult = (kFineMultEnv >= 0) ? (uint32_t)kFineMultEnv : ((H.cc_major == 9u) ? 4u : 0u);
-        if ((flags2 & 0x00080000u) != 0u && kFineMultEnv < 0) mult = 1u; // Opt 21.2: 78 CTAs (1/SM) on sparse cont rounds!
         uint32_t cap = (mult > 0u) ? std::max(launch_wgs, H.sm_count * mult) : std::max(1u, launch_wgs);
-        if ((flags2 & 0x00080000u) != 0u && kFineMultEnv < 0) cap = std::min<uint32_t>(cap, std::max<uint32_t>(1u, H.sm_count));
         gx = std::min<uint32_t>(cap, std::max<uint32_t>(1u, tx * ty));
         gy = 1u;
     }

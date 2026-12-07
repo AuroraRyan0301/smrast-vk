@@ -14035,7 +14035,7 @@ static void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
 
     // --- PASS 0 / 0.5 / 0.75: v1.7 Hopper Single-Launch Fused Reset + BDA IndPrep + redux.sync IdxScan ---
     static const bool kXraySubM = (getenv("SMRAST_XRAY_SUB") != nullptr);
-    SmCommandBuffer* sub_cb = (kXraySubM && K >= 100u) ? scb : nullptr;
+    SmCommandBuffer* sub_cb = (kXraySubM && (K >= 100u || B.is_blend_peel)) ? scb : nullptr;
     bool hopper_fip_done = false;
     if (can_hopper_fip && (B.is_indirect || use_mega_idx_reuse)) {
         uint32_t fip_flags = (use_mega_idx_reuse ? 1u : 0u) |

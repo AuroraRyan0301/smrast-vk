@@ -1157,13 +1157,13 @@ static const char* kPtxDpxFineBpeel = R"PTX(
 .maxntid 256, 1, 1
 .minnctapersm 4
 {
-    .shared .align 16 .b8 s_e0[1024];     // 64 * 16B (4.8 KB SMEM -> high occupancy + 2-word s_sub!)
-    .shared .align 16 .b8 s_e1[1024];     // 64 * 16B
-    .shared .align 16 .b8 s_e2[1024];     // 64 * 16B
-    .shared .align 16 .b8 s_zinv[1024];   // 64 * 16B
-    .shared .align 4  .u32 s_tid_tl[64];  // 256B
-    .shared .align 4  .u32 s_mb[64];      // 256B: cx0|(cx1<<4)|(cy0<<8)|(cy1<<12)|(mat_id<<16)
-    .shared .align 4  .u32 s_sub[16];     // 64B: 8 sub-tiles x 2 uint32 words
+    .shared .align 16 .b8 s_e0[4096];     // Opt 23.1: 256 * 16B (all 8 warps load cooperatively, 4x fewer barriers!)
+    .shared .align 16 .b8 s_e1[4096];     // 256 * 16B
+    .shared .align 16 .b8 s_e2[4096];     // 256 * 16B
+    .shared .align 16 .b8 s_zinv[4096];   // 256 * 16B
+    .shared .align 4  .u32 s_tid_tl[256]; // 1024B
+    .shared .align 4  .u32 s_mb[256];     // 1024B: cx0|(cx1<<4)|(cy0<<8)|(cy1<<12)|(mat_id<<16)
+    .shared .align 4  .u32 s_sub[64];     // 256B: 8 sub-tiles x 8 uint32 words (256 bits/sub-tile)
     .shared .align 4  .u32 s_valid_cnt;
     .shared .align 4  .u32 s_work_idx;
     .shared .align 4  .u32 s_tile_zmin;
@@ -1362,7 +1362,7 @@ BP_ESTN_RED:
 BP_CHK_STD:
     @!%p12 bra BP_INIT_STATE;
     setp.eq.u32 %p1, %r9, 0; @%p1 st.shared.u32 [s_valid_cnt], 0;
-    setp.lt.u32 %p1, %r9, 16;
+    setp.lt.u32 %p1, %r9, 64;
     @!%p1 bra BP_STD_BAR0;
         shl.b32 %r31, %r9, 2; mov.u32 %r32, s_sub; add.u32 %r32, %r32, %r31; st.shared.u32 [%r32], 0;
 BP_STD_BAR0:
@@ -1426,10 +1426,10 @@ BP_STD_BAR0:
         mov.u32 %r64, %r52;
 BP_STD_RY:
         setp.gt.u32 %p1, %r64, %r53; @%p1 bra BP_STD_BAR1;
-        shl.b32 %r65, %r64, 2; add.u32 %r65, %r65, %r61; shl.b32 %r65, %r65, 2;
+        shl.b32 %r65, %r64, 4; add.u32 %r65, %r65, %r61; shl.b32 %r65, %r65, 2;
         mov.u32 %r66, s_sub; add.u32 %r66, %r66, %r65;
         @%p2 atom.shared.or.b32 %r67, [%r66+0], %r62;
-        @%p3 atom.shared.or.b32 %r67, [%r66+8], %r62;
+        @%p3 atom.shared.or.b32 %r67, [%r66+32], %r62;
         add.u32 %r64, %r64, 1;
         bra BP_STD_RY;
 BP_STD_BAR1:
@@ -1551,7 +1551,7 @@ BP_HIZ_DONE:
     setp.eq.u32 %p25, %r1, 0; // exact has_more = false (zero false-positive overflow!)
 
     mul.lo.u32 %r38, %r19, %r4;
-    add.u32 %r27, %r22, 63; shr.u32 %r27, %r27, 6;
+    add.u32 %r27, %r22, 255; shr.u32 %r27, %r27, 8;
     @%p12 mov.u32 %r27, 1;
     mov.u32 %r39, 0;
 
@@ -1559,16 +1559,15 @@ BP_BATCH_LOOP:
     setp.ge.u32 %p1, %r39, %r27; @%p1 bra BP_OUTPUT;
     @%p12 bra BP_PIXELS;
 
-    shl.b32 %r40, %r39, 6; sub.u32 %r41, %r22, %r40; min.u32 %r41, %r41, 64;
+    shl.b32 %r40, %r39, 8; sub.u32 %r41, %r22, %r40; min.u32 %r41, %r41, 256;
     setp.eq.u32 %p1, %r9, 0; @%p1 st.shared.u32 [s_valid_cnt], 0;
-    setp.lt.u32 %p1, %r9, 16;
+    setp.lt.u32 %p1, %r9, 64;
     @!%p1 bra BP_CLR_BAR;
         shl.b32 %r42, %r9, 2; mov.u32 %r43, s_sub; add.u32 %r43, %r43, %r42; st.shared.u32 [%r43], 0;
 BP_CLR_BAR:
     bar.sync 0;
 
-    // Whole-warp uniform branch: warps 2..7 skip loader completely; warps 0..1 reconverge at BP_BALLOT_COMPACT!
-    setp.ge.u32 %p1, %r9, 64; @%p1 bra BP_LOAD_BAR;
+    // Opt 23.1: All 8 warps (256 threads) cooperatively load/cull/setup 256 tris/batch!
     setp.lt.u32 %p29, %r9, %r41;
     @!%p29 bra BP_BALLOT_COMPACT;
 
@@ -1712,10 +1711,10 @@ BP_PACK_MB:
     mov.u32 %r64, %r52;
 BP_SUB_RY:
     setp.gt.u32 %p1, %r64, %r53; @%p1 bra BP_LOAD_BAR;
-    shl.b32 %r65, %r64, 2; add.u32 %r65, %r65, %r61; shl.b32 %r65, %r65, 2;
+    shl.b32 %r65, %r64, 4; add.u32 %r65, %r65, %r61; shl.b32 %r65, %r65, 2;
     mov.u32 %r66, s_sub; add.u32 %r66, %r66, %r65;
     @%p2 atom.shared.or.b32 %r67, [%r66+0], %r62;
-    @%p3 atom.shared.or.b32 %r67, [%r66+8], %r62;
+    @%p3 atom.shared.or.b32 %r67, [%r66+32], %r62;
     add.u32 %r64, %r64, 1;
     bra BP_SUB_RY;
 
@@ -1726,11 +1725,11 @@ BP_LOAD_BAR:
 
 BP_PIXELS:
     @!%p21 bra BP_AFTER_PX;
-    shl.b32 %r69, %r10, 3;
+    shl.b32 %r69, %r10, 5;
     mov.u32 %r70, s_sub; add.u32 %r70, %r70, %r69;
     mov.u32 %r71, 0;
 BP_PH_LOOP:
-    setp.ge.u32 %p1, %r71, 2; @%p1 bra BP_AFTER_PX;
+    setp.ge.u32 %p1, %r71, 8; @%p1 bra BP_AFTER_PX;
     shl.b32 %r72, %r71, 2; add.u32 %r73, %r70, %r72;
     ld.shared.u32 %r74, [%r73];
     shl.b32 %r75, %r71, 5;
@@ -2456,9 +2455,7 @@ bool sm_hopper_try_fine_bpeel(SmCommandBuffer* scb,
         return (s && s[0]) ? std::clamp(atoi(s), 0, 8) : -1;
     }();
     uint32_t mult = (kFineMultEnv17 >= 0) ? (uint32_t)kFineMultEnv17 : ((H.cc_major == 9u) ? 4u : 0u);
-    if ((flags2 & 0x00080000u) != 0u && kFineMultEnv17 < 0) mult = 1u; // Opt 21.1b: 78 CTAs (1/SM) on sparse cont rounds!
     uint32_t cap = (mult > 0u) ? std::max(launch_wgs, H.sm_count * mult) : std::max(1u, launch_wgs);
-    if ((flags2 & 0x00080000u) != 0u && kFineMultEnv17 < 0) cap = std::min<uint32_t>(cap, std::max<uint32_t>(1u, H.sm_count));
     uint32_t gx = pers_ws ? std::min<uint32_t>(cap, std::max<uint32_t>(1u, tx * ty)) : tx;
     uint32_t gy = pers_ws ? 1u : ty;
     VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX, nullptr, H.fn_dpx_fine_bpeel,
