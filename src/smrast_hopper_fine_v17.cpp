@@ -1163,6 +1163,7 @@ static const char* kPtxDpxFineBpeel = R"PTX(
     .shared .align 16 .b8 s_zinv[4096];   // 256 * 16B
     .shared .align 4  .u32 s_tid_tl[256]; // 1024B
     .shared .align 4  .u32 s_mb[256];     // 1024B: cx0|(cx1<<4)|(cy0<<8)|(cy1<<12)|(mat_id<<16)
+    .shared .align 4  .u32 s_tkey[256];   // Opt 24.1a: 1024B pre-edge per-pixel ref_d depth key!
     .shared .align 4  .u32 s_sub[64];     // 256B: 8 sub-tiles x 8 uint32 words (256 bits/sub-tile)
     .shared .align 4  .u32 s_valid_cnt;
     .shared .align 4  .u32 s_work_idx;
@@ -1170,6 +1171,7 @@ static const char* kPtxDpxFineBpeel = R"PTX(
     .shared .align 4  .u32 s_tile_zmax;
     .shared .align 4  .u32 s_act_mask;    // Opt 21.1b: (act_row_mask<<16) | act_col_or for sp_cont_round
     .shared .align 4  .u32 s_min_cut;     // Opt 21.1b: min prev_cut_tid across active pixels (pre-load tri reject!)
+    .shared .align 4  .u32 s_max_cut;     // Opt 24.1b: max t_last across active pixels when all have has_more==true!
     .shared .align 4  .u32 s_wzmin[8];
     .shared .align 4  .u32 s_wzmax[8];
     .shared .align 4  .u32 s_any;
@@ -1177,7 +1179,7 @@ static const char* kPtxDpxFineBpeel = R"PTX(
 
     .reg .u64 %rd<16>;
     .reg .u32 %r<96>;
-    .reg .u32 %r_pcut;
+    .reg .u32 %r_pcut, %r_rkey;
     .reg .s32 %rs<6>;
     .reg .f32 %f<46>;
     .reg .pred %p<30>;
@@ -1539,6 +1541,17 @@ BP_HIZ_BAR2:
         mov.b32 %f8, %r28;
         mov.b32 %f9, %r29;
 BP_HIZ_DONE:
+    // Opt 24.1a: Precompute per-pixel ref_d key + 4 ULP margin for 2-cycle pre-edge occlusion reject!
+    mov.u32 %r_rkey, 0xFFFFFFFF;
+    @%p12 bra BP_RKEY_DONE;
+    or.pred %p1, %p22, %p23;
+    @!%p1 bra BP_RKEY_DONE;
+        max.f32 %f10, %f3, 0f00000000; min.f32 %f10, %f10, 0f3F800000;
+        mov.b32 %r31, %f10; and.b32 %r31, %r31, 0x7FFFFFFF;
+        sub.u32 %r32, 0x3F800000, %r31;
+        selp.u32 %r_rkey, %r32, %r31, %p23;
+        add.u32 %r_rkey, %r_rkey, 4;
+BP_RKEY_DONE:
     // 6x 32-bit ascending-tid registers (%r88..%r93) + 2x packed 8-bit mat_ids (%r94, %r95)
     mov.u32 %r88, 0xFFFFFFFF; // t0
     mov.u32 %r89, 0xFFFFFFFF; // t1
@@ -1561,6 +1574,7 @@ BP_BATCH_LOOP:
 
     shl.b32 %r40, %r39, 8; sub.u32 %r41, %r22, %r40; min.u32 %r41, %r41, 256;
     setp.eq.u32 %p1, %r9, 0; @%p1 st.shared.u32 [s_valid_cnt], 0;
+    setp.eq.u32 %p2, %r39, 0; and.pred %p2, %p1, %p2; @%p2 st.shared.u32 [s_max_cut], 0xFFFFFFFF;
     setp.lt.u32 %p1, %r9, 64;
     @!%p1 bra BP_CLR_BAR;
         shl.b32 %r42, %r9, 2; mov.u32 %r43, s_sub; add.u32 %r43, %r43, %r42; st.shared.u32 [%r43], 0;
@@ -1574,20 +1588,58 @@ BP_CLR_BAR:
     add.u32 %r42, %r38, %r40; add.u32 %r42, %r42, %r9;
     mul.wide.u32 %rd10, %r42, 4; add.u64 %rd10, %rd3, %rd10;
     ld.global.nc/*L2P_256*/.u32 %r44, [%rd10]/*EF*/;
+    // Opt 24.1b: Exact s_max_cut pre-load reject (skips 80B tris[] once all active pixels have sp_k + has_more!)
+    ld.shared.u32 %r45, [s_max_cut];
+    setp.ge.u32 %p1, %r44, %r45;
+    @%p1 bra BP_REJECT_TRI;
     @!%p_cont bra BP_LD_TRI;
         ld.shared.u32 %r45, [s_min_cut];
         setp.le.u32 %p1, %r44, %r45;
         @%p1 bra BP_REJECT_TRI;
+        // Opt 24.1c: Check s_act_mask BEFORE loading 48B s0/s1/s2 on sp_cont_round!
+        mul.wide.u32 %rd11, %r44, 80; add.u64 %rd11, %rd1, %rd11;
+        ld.global.nc/*L2P*/.v4.f32 {%f25, %f26, %f27, %f28}, [%rd11+48]/*EF*/;
+        ld.global.nc/*L2P*/.u32    %r48,                     [%rd11+76]/*EF*/;
+        and.b32 %r49, %r48, 0xFFFF;
+        cvt.rzi.s32.f32 %rs1, %f26; mov.b32 %rs5, %r23; sub.s32 %rs1, %rs1, %rs5;
+        cvt.rzi.s32.f32 %rs2, %f28; sub.s32 %rs2, %rs2, %rs5;
+        cvt.rzi.s32.f32 %rs3, %f27; mov.b32 %rs5, %r24; sub.s32 %rs3, %rs3, %rs5;
+        mov.b32 %rs4, %r49; sub.s32 %rs4, %rs4, %rs5;
+        setp.le.s32 %p1, %rs1, 15; setp.ge.s32 %p2, %rs2, 0; and.pred %p1, %p1, %p2;
+        setp.le.s32 %p2, %rs3, 15; and.pred %p1, %p1, %p2;
+        setp.ge.s32 %p2, %rs4, 0;  and.pred %p1, %p1, %p2;
+        @!%p1 bra BP_REJECT_TRI;
+        max.s32 %rs1, %rs1, 0; min.s32 %rs2, %rs2, 15;
+        max.s32 %rs3, %rs3, 0; min.s32 %rs4, %rs4, 15;
+        setp.gt.s32 %p1, %rs1, %rs2; @%p1 bra BP_REJECT_TRI;
+        setp.gt.s32 %p1, %rs3, %rs4; @%p1 bra BP_REJECT_TRI;
+        mov.b32 %r50, %rs1; mov.b32 %r51, %rs2; mov.b32 %r52, %rs3; mov.b32 %r53, %rs4;
+        ld.shared.u32 %r54, [s_act_mask];
+        mov.u32 %r55, 2; shl.b32 %r55, %r55, %r51;
+        mov.u32 %r56, 1; shl.b32 %r56, %r56, %r50;
+        sub.u32 %r55, %r55, %r56;
+        and.b32 %r55, %r55, %r54;
+        setp.eq.u32 %p1, %r55, 0; @%p1 bra BP_REJECT_TRI;
+        shr.u32 %r54, %r54, 16;
+        mov.u32 %r55, 2; shl.b32 %r55, %r55, %r53;
+        mov.u32 %r56, 1; shl.b32 %r56, %r56, %r52;
+        sub.u32 %r55, %r55, %r56;
+        and.b32 %r55, %r55, %r54;
+        setp.eq.u32 %p1, %r55, 0; @%p1 bra BP_REJECT_TRI;
+        bra BP_LD_S012;
 BP_LD_TRI:
     mul.wide.u32 %rd11, %r44, 80; add.u64 %rd11, %rd1, %rd11;
+BP_LD_S012:
     ld.global.nc/*L2P_256*/.v4.f32 {%f11, %f12, %f13, %f14}, [%rd11+0]/*EF*/;
     ld.global.nc/*L2P*/.v4.f32 {%f15, %f16, %f17, %f18}, [%rd11+16]/*EF*/;
     ld.global.nc/*L2P*/.v4.f32 {%f19, %f20, %f21, %f22}, [%rd11+32]/*EF*/;
 
-    // Exact Loader Tile Hi-Z Cull (before loading +48/+76 & before SMEM!)
+    // Exact Loader Tile Hi-Z Cull + Opt 24.1a tri_best_key (%r47) for 2-cycle per-pixel pre-edge occlusion reject!
+    mov.u32 %r47, 0;
     @!%p22 bra BP_HIZ_GT;
         min.f32 %f23, %f13, %f17; min.f32 %f23, %f23, %f21;
         max.f32 %f23, %f23, 0f00000000; min.f32 %f23, %f23, 0f3F800000;
+        mov.b32 %r47, %f23; and.b32 %r47, %r47, 0x7FFFFFFF;
         setp.eq.u32 %p1, %r16, 1;
         @!%p1 bra BP_HIZ_LE;
             setp.ge.f32 %p1, %f23, %f9; @%p1 bra BP_REJECT_TRI; bra BP_HIZ_OK;
@@ -1597,6 +1649,8 @@ BP_HIZ_GT:
     @!%p23 bra BP_HIZ_EQ;
         max.f32 %f23, %f13, %f17; max.f32 %f23, %f23, %f21;
         max.f32 %f23, %f23, 0f00000000; min.f32 %f23, %f23, 0f3F800000;
+        mov.b32 %r45, %f23; and.b32 %r45, %r45, 0x7FFFFFFF;
+        sub.u32 %r47, 0x3F800000, %r45;
         setp.eq.u32 %p1, %r16, 4;
         @!%p1 bra BP_HIZ_GE;
             setp.le.f32 %p1, %f23, %f8; @%p1 bra BP_REJECT_TRI; bra BP_HIZ_OK;
@@ -1612,6 +1666,7 @@ BP_HIZ_EQ:
         @%p1 bra BP_REJECT_TRI;
 
 BP_HIZ_OK:
+    @%p_cont bra BP_BALLOT_COMPACT; // Opt 24.1c: bbox + s_act_mask already validated before s0/s1/s2!
     ld.global.nc/*L2P*/.v4.f32 {%f25, %f26, %f27, %f28}, [%rd11+48]/*EF*/;
     ld.global.nc/*L2P*/.u32    %r48,                     [%rd11+76]/*EF*/;
     and.b32 %r49, %r48, 0xFFFF;
@@ -1628,22 +1683,6 @@ BP_HIZ_OK:
     max.s32 %rs1, %rs1, 0; min.s32 %rs2, %rs2, 15;
     max.s32 %rs3, %rs3, 0; min.s32 %rs4, %rs4, 15;
     mov.b32 %r50, %rs1; mov.b32 %r51, %rs2; mov.b32 %r52, %rs3; mov.b32 %r53, %rs4;
-    // Opt 21.1b: Exact col/row active-pixel bitmask reject in sp_cont_round!
-    @!%p_cont bra BP_BALLOT_COMPACT;
-        setp.gt.s32 %p1, %rs1, %rs2; @%p1 bra BP_REJECT_TRI;
-        setp.gt.s32 %p1, %rs3, %rs4; @%p1 bra BP_REJECT_TRI;
-        ld.shared.u32 %r54, [s_act_mask];
-        mov.u32 %r55, 2; shl.b32 %r55, %r55, %r51;
-        mov.u32 %r56, 1; shl.b32 %r56, %r56, %r50;
-        sub.u32 %r55, %r55, %r56;
-        and.b32 %r55, %r55, %r54;
-        setp.eq.u32 %p1, %r55, 0; @%p1 bra BP_REJECT_TRI;
-        shr.u32 %r54, %r54, 16;
-        mov.u32 %r55, 2; shl.b32 %r55, %r55, %r53;
-        mov.u32 %r56, 1; shl.b32 %r56, %r56, %r52;
-        sub.u32 %r55, %r55, %r56;
-        and.b32 %r55, %r55, %r54;
-        setp.eq.u32 %p1, %r55, 0; @%p1 bra BP_REJECT_TRI;
     bra BP_BALLOT_COMPACT;
 
 BP_REJECT_TRI:
@@ -1705,6 +1744,7 @@ BP_PACK_MB:
     shl.b32 %r59, %r58, 2;
     mov.u32 %r60, s_tid_tl; add.u32 %r60, %r60, %r59; st.shared.u32 [%r60], %r56;
     mov.u32 %r60, s_mb;     add.u32 %r60, %r60, %r59; st.shared.u32 [%r60], %r55;
+    mov.u32 %r60, s_tkey;   add.u32 %r60, %r60, %r59; st.shared.u32 [%r60], %r47;
     shr.u32 %r50, %r50, 3; shr.u32 %r51, %r51, 3; shr.u32 %r52, %r52, 2; shr.u32 %r53, %r53, 2;
     shr.u32 %r61, %r58, 5; and.b32 %r62, %r58, 31; mov.u32 %r63, 1; shl.b32 %r62, %r63, %r62;
     setp.eq.u32 %p2, %r50, 0; setp.eq.u32 %p3, %r51, 1;
@@ -1746,6 +1786,11 @@ BP_TRI_LOOP:
     bfe.u32 %r81, %r80, 4, 4;  setp.gt.u32 %p2, %r12, %r81; or.pred %p1, %p1, %p2;
     bfe.u32 %r81, %r80, 8, 4;  setp.lt.u32 %p2, %r13, %r81; or.pred %p1, %p1, %p2;
     bfe.u32 %r81, %r80, 12, 4; setp.gt.u32 %p2, %r13, %r81; or.pred %p1, %p1, %p2;
+    @%p1 bra BP_TRI_LOOP;
+
+    // Opt 24.1a: Exact 2-cycle pre-edge per-pixel ref_d occlusion reject (skips 3x Kahan edges on occluded quads/hair!)
+    mov.u32 %r79, s_tkey; add.u32 %r79, %r79, %r78; ld.shared.u32 %r81, [%r79];
+    setp.gt.u32 %p1, %r81, %r_rkey;
     @%p1 bra BP_TRI_LOOP;
 
     mov.u32 %r79, s_tid_tl; add.u32 %r79, %r79, %r78; ld.shared.u32 %r82, [%r79];
@@ -1881,7 +1926,31 @@ BP_AFTER_PX:
     add.u32 %r39, %r39, 1;
     setp.ge.u32 %p1, %r39, %r27;
     @%p1 bra BP_OUTPUT;
+    // Opt 24.1b: Exact zero-extra-barrier s_max_cut inter-batch tightening!
+    setp.eq.u32 %p1, %r17, 2; selp.u32 %r81, %r89, %r93, %p1;
+    setp.eq.u32 %p1, %r17, 3; @%p1 mov.u32 %r81, %r90;
+    setp.eq.u32 %p1, %r17, 4; @%p1 mov.u32 %r81, %r91;
+    setp.eq.u32 %p1, %r17, 5; @%p1 mov.u32 %r81, %r92;
+    selp.u32 %r81, %r81, 0xFFFFFFFF, %p25;
+    selp.u32 %r81, %r81, 0, %p21;
+    redux.sync.max.u32 %r34, %r81, 0xffffffff;
+    setp.eq.u32 %p1, %r11, 0;
+    @!%p1 bra BP_MCUT_BAR;
+        shl.b32 %r36, %r10, 2;
+        mov.u32 %r37, s_wzmax; add.u32 %r37, %r37, %r36; st.shared.u32 [%r37], %r34;
+BP_MCUT_BAR:
     bar.sync 0;
+    setp.ne.u32 %p1, %r9, 0;
+    @%p1 bra BP_BATCH_LOOP;
+        ld.shared.u32 %r34, [s_wzmax+0];
+        ld.shared.u32 %r35, [s_wzmax+4];  max.u32 %r34, %r34, %r35;
+        ld.shared.u32 %r35, [s_wzmax+8];  max.u32 %r34, %r34, %r35;
+        ld.shared.u32 %r35, [s_wzmax+12]; max.u32 %r34, %r34, %r35;
+        ld.shared.u32 %r35, [s_wzmax+16]; max.u32 %r34, %r34, %r35;
+        ld.shared.u32 %r35, [s_wzmax+20]; max.u32 %r34, %r34, %r35;
+        ld.shared.u32 %r35, [s_wzmax+24]; max.u32 %r34, %r34, %r35;
+        ld.shared.u32 %r35, [s_wzmax+28]; max.u32 %r34, %r34, %r35;
+        st.shared.u32 [s_max_cut], %r34;
     bra BP_BATCH_LOOP;
 BP_NEXT_NOBAR:
     add.u32 %r39, %r39, 1;
