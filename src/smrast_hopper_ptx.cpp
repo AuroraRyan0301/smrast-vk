@@ -3043,6 +3043,19 @@ bool sm_hopper_try_clear(SmCommandBuffer* scb,
     return true;
 }
 
+bool sm_hopper_try_clear_u32_range(SmCommandBuffer* scb,
+                                   uint64_t dst_bda,
+                                   uint64_t byte_size,
+                                   uint32_t value) {
+    auto* dev = scb->dev;
+    auto& H = dev->hopper;
+    if (!H.ready || !H.use_tma_clear || !H.fn_tma_clear_u32) return false;
+    if (dst_bda == 0 || (dst_bda & 15ULL) != 0 || byte_size == 0 || (byte_size & 3ULL) != 0) return false;
+    launch_tma_u32(scb, dst_bda, byte_size, value);
+    H.stats.tma_clears.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 bool sm_hopper_try_copy_buf(SmCommandBuffer* scb, uint64_t src_bda, uint64_t dst_bda, uint64_t byte_size) {
     auto* dev = scb->dev;
     auto& H = dev->hopper;

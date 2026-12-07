@@ -156,6 +156,11 @@ bool sm_hopper_try_clear(SmCommandBuffer* scb,
                          bool is_partial,
                          const uint32_t clear_rect[4]);
 
+bool sm_hopper_try_clear_u32_range(SmCommandBuffer* scb,
+                                   uint64_t dst_bda,
+                                   uint64_t byte_size,
+                                   uint32_t value);
+
 bool sm_hopper_try_copy_buf(SmCommandBuffer* scb,
                             uint64_t src_bda, uint64_t dst_bda,
                             uint64_t byte_size);
