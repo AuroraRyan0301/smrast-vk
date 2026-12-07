@@ -547,6 +547,13 @@ bool sm_init_raster_engine(SmDevice* dev) {
         if (dev->fn.CreatePipelineLayout(dev->real_dev, &mplci, nullptr, &R.mdi_compact_pl) == VK_SUCCESS) {
             R.mdi_compact_pipe = make_internal_pipe(dev, p_mdi, R.mdi_compact_pl);
         }
+        char p_qadd[512];
+        snprintf(p_qadd, sizeof(p_qadd), "%s/smrast_qadd.comp.spv", shader_dir);
+        VkPushConstantRange qadd_pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 80};
+        VkPipelineLayoutCreateInfo qplci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 0, nullptr, 1, &qadd_pcr};
+        if (dev->fn.CreatePipelineLayout(dev->real_dev, &qplci, nullptr, &R.qadd_pl) == VK_SUCCESS) {
+            R.qadd_pipe = make_internal_pipe(dev, p_qadd, R.qadd_pl);
+        }
     }
     {
         VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &R.fs_int_dsl, 0, nullptr};
@@ -1144,8 +1151,9 @@ void sm_destroy_raster_engine(SmDevice* dev) {
     dev->fn.DeviceWaitIdle(dev->real_dev);
     sm_hopper_destroy(dev);
     auto dpipe = [&](VkPipeline& p) { if (p) { dev->fn.DestroyPipeline(dev->real_dev, p, nullptr); p = VK_NULL_HANDLE; } };
-    dpipe(R.clear_pipe); dpipe(R.bin_pipe); dpipe(R.bin_bda_pipe); dpipe(R.prim_bin_pipe); dpipe(R.fine_pipe); dpipe(R.ind_prep_pipe); dpipe(R.mdi_compact_pipe); dpipe(R.idx_scan_pipe);
+    dpipe(R.clear_pipe); dpipe(R.bin_pipe); dpipe(R.bin_bda_pipe); dpipe(R.prim_bin_pipe); dpipe(R.fine_pipe); dpipe(R.ind_prep_pipe); dpipe(R.mdi_compact_pipe); dpipe(R.qadd_pipe); dpipe(R.idx_scan_pipe);
     if (R.mdi_compact_pl) { dev->fn.DestroyPipelineLayout(dev->real_dev, R.mdi_compact_pl, nullptr); R.mdi_compact_pl = VK_NULL_HANDLE; }
+    if (R.qadd_pl)        { dev->fn.DestroyPipelineLayout(dev->real_dev, R.qadd_pl, nullptr);        R.qadd_pl = VK_NULL_HANDLE; }
     dpipe(R.depth_only_pipe); dpipe(R.blit_pipe); dpipe(R.hiz_update_pipe); dpipe(R.xfb_pipe); dpipe(R.null_fs_occ_pipe);
     if (R.idx_scan_pl)    { dev->fn.DestroyPipelineLayout(dev->real_dev, R.idx_scan_pl, nullptr); R.idx_scan_pl = VK_NULL_HANDLE; }
     if (R.idx_scan_dsl)   { dev->fn.DestroyDescriptorSetLayout(dev->real_dev, R.idx_scan_dsl, nullptr); R.idx_scan_dsl = VK_NULL_HANDLE; }

@@ -1376,6 +1376,7 @@ struct ReflectedIO {
     bool is_flat = false;
     bool is_noperspective = false;
     bool is_patch = false;
+    bool is_pervertex = false;
     std::string glsl_type;
 };
 
@@ -1506,6 +1507,7 @@ static bool decompile_spirv(const std::vector<uint32_t>& spv,
             io.is_flat = (spvc_compiler_has_decoration(comp, list[i].id, SpvDecorationFlat) == SPVC_TRUE);
             io.is_noperspective = (spvc_compiler_has_decoration(comp, list[i].id, SpvDecorationNoPerspective) == SPVC_TRUE);
             io.is_patch = (spvc_compiler_has_decoration(comp, list[i].id, SpvDecorationPatch) == SPVC_TRUE);
+            io.is_pervertex = (spvc_compiler_has_decoration(comp, list[i].id, (SpvDecoration)5285) == SPVC_TRUE); // SpvDecorationPerVertexKHR/NV
             io.vecsize = spvc_type_get_vector_size(t);
             io.columns = std::max(1u, spvc_type_get_columns(t));
             unsigned ndims = spvc_type_get_num_array_dimensions(t);
@@ -2249,7 +2251,7 @@ static std::string strip_version_and_stage_io(const std::string& glsl, std::stri
     std::ostringstream ext_ss;
     std::string line;
     std::regex re_ver(R"(^\s*#version\b.*)");
-    std::regex re_in(R"(^\s*(?:patch\s+)?layout\s*\([^)]*location\s*=\s*\d+[^)]*\)\s*(?:(?:flat|noperspective|smooth|centroid|sample|invariant|precise|patch)\s+)*in\s+(.+);)");
+    std::regex re_in(R"(^\s*(?:(?:patch|pervertexEXT|pervertexNV)\s+)?layout\s*\([^)]*location\s*=\s*\d+[^)]*\)\s*(?:(?:flat|noperspective|smooth|centroid|sample|invariant|precise|patch|pervertexEXT|pervertexNV)\s+)*in\s+(.+);)");
     std::regex re_out(R"(^\s*(?:patch\s+)?layout\s*\([^)]*location\s*=\s*\d+[^)]*\)\s*(?:(?:flat|noperspective|smooth|centroid|sample|invariant|precise|patch)\s+)*out\s+(.+);)");
     std::regex re_qual_line(R"(^\s*(?:invariant|precise)\s+[A-Za-z_][A-Za-z0-9_]*\s*;)");
     std::regex re_fs_layout(R"(^\s*layout\s*\([^)]*(?:early_fragment_tests|origin_upper_left|pixel_center_integer|depth_any|depth_greater|depth_less|depth_unchanged)[^)]*\)\s*(?:in|out)\b.*;)");
@@ -2288,6 +2290,9 @@ static std::string strip_version_and_stage_io(const std::string& glsl, std::stri
             if (gs_in_verts > 0) {
                 size_t ub = decl.find("[]");
                 if (ub != std::string::npos) decl.replace(ub, 2, "[" + std::to_string(gs_in_verts) + "]");
+            } else if (line.find("pervertex") != std::string::npos) {
+                size_t ub = decl.find("[]");
+                if (ub != std::string::npos) decl.replace(ub, 2, "[3]");
             }
             oss << decl << "; // lowered stage input\n";
             continue;
@@ -4695,7 +4700,9 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     } else {
         uint32_t max_slot = 1u;
         for (const auto& io : inputs) {
-            uint32_t elems = (io.array_size > 0) ? io.array_size : std::max(1u, io.columns);
+            uint32_t elems = io.is_pervertex
+                ? ((io.num_array_dims >= 2 && io.array_size > 0) ? io.array_size : std::max(1u, io.columns))
+                : ((io.array_size > 0) ? io.array_size : std::max(1u, io.columns));
             for (uint32_t a = 0; a < elems; ++a) {
                 uint32_t loc = io.location + a;
                 if (loc < SM_MAX_VARYINGS) max_slot = std::max(max_slot, 2u + loc);
@@ -4711,9 +4718,10 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     SmFusedVsQuadMeta fmeta{};
     uint32_t fused_stride = fs_req_stride;
     if (is_fused_vsfs) {
-        if (reads_clip_dist || reads_cull_dist) return false;
+        if (reads_clip_dist || reads_cull_dist || hints.alpha_to_one || hints.has_discard_rects) return false;
+        if (body.find("gl_BaryCoord") != std::string::npos) return false;
         if (!sm_spirv_vs_fused_quad_safe(*fused_vs->vs_spv)) return false;
-        for (const auto& io : inputs)  if (io.basetype == SPVC_BASETYPE_STRUCT) return false;
+        for (const auto& io : inputs)  if (io.basetype == SPVC_BASETYPE_STRUCT || io.is_pervertex) return false;
         for (const auto& io : outputs) if (io.basetype == SPVC_BASETYPE_STRUCT) return false;
         std::string vs_glsl;
         std::vector<uint64_t> vs_bindings;
@@ -4810,6 +4818,12 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     body = replace_ident(body, "gl_CullDistance", "sm_gl_CullDistance");
     body = replace_ident(body, "gl_PointCoord", "vec2(0.5)");
     body = replace_ident(body, "gl_ViewIndex", "int(sm_fs.view_index)");
+    body = replace_ident(body, "gl_BaryCoordKHR", "sm_gl_BaryCoord");
+    body = replace_ident(body, "gl_BaryCoordEXT", "sm_gl_BaryCoord");
+    body = replace_ident(body, "gl_BaryCoordNV", "sm_gl_BaryCoord");
+    body = replace_ident(body, "gl_BaryCoordNoPerspKHR", "sm_gl_BaryCoordNoPersp");
+    body = replace_ident(body, "gl_BaryCoordNoPerspEXT", "sm_gl_BaryCoordNoPersp");
+    body = replace_ident(body, "gl_BaryCoordNoPerspNV", "sm_gl_BaryCoordNoPersp");
     body = replace_ident(body, "dFdx", "sm_dFdx");
     body = replace_ident(body, "dFdy", "sm_dFdy");
     body = replace_ident(body, "dFdxFine", "sm_dFdxFine");
@@ -4822,7 +4836,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     body = rewrite_texture_calls(body);
     body = std::regex_replace(body, std::regex(R"(\bdemote\s*;)"), "{ sm_discarded = true; sm_gl_HelperInvocation = true; }");
     body = std::regex_replace(body, std::regex(R"(\bdiscard\s*;)"), "{ sm_discarded = true; sm_gl_HelperInvocation = true; }");
-    bool has_discard = (body.find("sm_discarded = true;") != std::string::npos) || hints.line_stipple;
+    bool has_discard = (body.find("sm_discarded = true;") != std::string::npos) || hints.line_stipple || hints.has_discard_rects;
     if (out_fs_has_discard)  *out_fs_has_discard  = has_discard;
     if (out_fs_writes_depth) *out_fs_writes_depth = uses_frag_depth;
     body = std::regex_replace(body, std::regex(R"(\bvoid\s+main\s*\(\s*\))"), "void sm_user_fs_main()");
@@ -5054,7 +5068,9 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     if (uses_subpass_input) ss << "#extension GL_EXT_samplerless_texture_functions : require\n";
     if (use_bindless_set) ss << "#extension GL_EXT_nonuniform_qualifier : require\n";
     const bool need_qvb_bda = is_fused_vsfs && (fmeta.vb_count > 0u);
-    if (use_bindless_bda || need_qvb_bda || enable_m4) ss << "#extension GL_EXT_buffer_reference : require\n";
+    const bool enable_pstats_bda = (!is_fused_vsfs && hints.enable_pstats_bda);
+    if (use_bindless_bda || need_qvb_bda || enable_m4 || enable_pstats_bda) ss << "#extension GL_EXT_buffer_reference : require\n";
+    if (enable_pstats_bda) ss << "#extension GL_EXT_shader_atomic_int64 : require\n";
     std::string combined_exts = user_exts;
     if (is_fused_vsfs && !vs_user_exts.empty()) {
         std::istringstream iss_e(vs_user_exts);
@@ -5083,6 +5099,9 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     if (enable_m4) {
         ss << "layout(buffer_reference, std430, buffer_reference_align = 4) buffer SmFbU32RW { uint w[]; };\n";
         ss << "layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SmFbU32RO { uint w[]; };\n";
+    }
+    if (enable_pstats_bda) {
+        ss << "layout(buffer_reference, std430, buffer_reference_align = 8) buffer SmQ64Buf { uint64_t v[]; };\n";
     }
     if (use_bindless_set) {
         uint32_t bl_set = sm_set_idx + 1u;
@@ -5164,6 +5183,22 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
        << "    uint  qv_fvert;\n"
        << "    uint  qv_finst;\n"
        << "    uint  qv_draw_id;\n"
+       << "    uint  extra_cfg2;\n"
+       << "    uint  pstats_query_slot;\n"
+       << "    uint  pstats_bda_lo;\n"
+       << "    uint  pstats_bda_hi;\n"
+       << "    ivec4 discard_rects[8];\n"
+       << "    vec2  sample_locs[4];\n"
+       << "    float cons_over_extra;\n"
+       << "    uint  vrs_comb_ops;\n"
+       << "    uint  vrs_img_bda_lo;\n"
+       << "    uint  vrs_img_bda_hi;\n"
+       << "    uint  vrs_texel_w;\n"
+       << "    uint  vrs_texel_h;\n"
+       << "    uint  vrs_stride;\n"
+       << "    uint  adv_blend_cfg;\n"
+       << "    uvec4 dyn_rt_loc_map[2];\n"
+       << "    uvec4 fs_ext_pad;\n"
        << "} sm_fs;\n";
     if (!is_fused_vsfs) ss << "shared uint sm_ws_idx;\n";
     ss << "shared SmTriSetup sm_qt[2];\n";
@@ -5216,6 +5251,8 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     ss << "int sm_gl_Layer = 0;\n";
     ss << "int sm_gl_ViewportIndex = 0;\n";
     ss << "int sm_gl_PrimitiveID = 0;\n";
+    ss << "vec3 sm_gl_BaryCoord = vec3(1.0, 0.0, 0.0);\n";
+    ss << "vec3 sm_gl_BaryCoordNoPersp = vec3(1.0, 0.0, 0.0);\n";
     if (reads_clip_dist || reads_cull_dist) {
         ss << "float sm_gl_ClipDistance[8];\n";
         ss << "float sm_gl_CullDistance[8];\n";
@@ -5467,9 +5504,11 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
            << "}\n\n";
     }
 
-    bool uses_flat_or_primid = reads_clip_dist || reads_cull_dist || (body.find("sm_gl_PrimitiveID") != std::string::npos);
+    bool uses_flat_or_primid = reads_clip_dist || reads_cull_dist ||
+                               (body.find("sm_gl_PrimitiveID") != std::string::npos) ||
+                               (body.find("sm_gl_BaryCoord") != std::string::npos);
     for (const auto& io : inputs) {
-        if (io.is_flat || io.basetype == SPVC_BASETYPE_INT32 || io.basetype == SPVC_BASETYPE_UINT32 ||
+        if (io.is_flat || io.is_pervertex || io.basetype == SPVC_BASETYPE_INT32 || io.basetype == SPVC_BASETYPE_UINT32 ||
             io.basetype == SPVC_BASETYPE_INT16 || io.basetype == SPVC_BASETYPE_UINT16) {
             uses_flat_or_primid = true;
             break;
@@ -5780,6 +5819,9 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                << "                float _cov = clamp((_hw + 0.6 - abs(_vp)) / 1.2, 0.0, 1.0);\n"
                << "                out_c.a *= _cov;\n"
                << "            }\n";
+        }
+        if (hints.alpha_to_one) {
+            ss << "            if ((sm_fs.extra_cfg2 & 2u) != 0u) out_c.a = 1.0;\n";
         }
         if (ben) {
             ss << "            vec4 src1_c = ";
@@ -6135,6 +6177,12 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "        uint vi0 = (ts.idx.x & 0x7FFFFFu) * " << vstr_expr << ";\n";
         ss << "        uint vi1 = (ts.idx.y & 0x7FFFFFu) * " << vstr_expr << ";\n";
         ss << "        uint vi2 = (ts.idx.z & 0x7FFFFFu) * " << vstr_expr << ";\n";
+        ss << "        bool _sm_bary_sw = (sm_gl_FrontFacing != ((sm_fs.extra_cfg2 & 1u) != 0u));\n";
+        ss << "        bool _sm_bary_ur = ((sm_fs.extra_cfg2 & 32768u) != 0u);\n";
+        ss << "        vec3 _sm_bp = _sm_bary_sw ? vec3(b0, b2, b1)   : vec3(b0, b1, b2);\n";
+        ss << "        vec3 _sm_bn = _sm_bary_sw ? vec3(vl0, vl2, vl1) : vec3(vl0, vl1, vl2);\n";
+        ss << "        sm_gl_BaryCoord        = _sm_bary_ur ? _sm_bp.yzx : _sm_bp;\n";
+        ss << "        sm_gl_BaryCoordNoPersp = _sm_bary_ur ? _sm_bn.yzx : _sm_bn;\n";
 
         if (reads_clip_dist || reads_cull_dist) {
             ss << "        if (sm_fs.vert_stride_vec4 >= 15u) {\n";
@@ -6147,6 +6195,49 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         }
 
         for (const auto& io : inputs) {
+            if (io.is_pervertex) {
+                uint32_t pv_inner = (io.num_array_dims >= 2 && io.array_size > 0) ? io.array_size : 1u;
+                bool pv_is_2d = (io.num_array_dims >= 2);
+                uint32_t pv_vcount = (io.num_array_dims >= 2 && io.array_size2 > 0) ? io.array_size2 : ((io.array_size > 0) ? io.array_size : 3u);
+                if (pv_vcount > 3u) pv_vcount = 3u;
+                std::string s;
+                if (io.component == 0) {
+                    s = swiz(io.vecsize);
+                } else {
+                    s = ".";
+                    for (uint32_t c = 0; c < io.vecsize && (io.component + c) < 4; ++c) s += comps[io.component + c];
+                }
+                ss << "        {\n"
+                   << "            uint _pva = vi0, _pvb = _sm_bary_sw ? vi2 : vi1, _pvc = _sm_bary_sw ? vi1 : vi2;\n"
+                   << "            uint _pvi[3] = _sm_bary_ur ? uint[3](_pvb, _pvc, _pva) : uint[3](_pva, _pvb, _pvc);\n";
+                for (uint32_t v = 0; v < pv_vcount; ++v) {
+                    for (uint32_t a = 0; a < pv_inner; ++a) {
+                        uint32_t loc = io.location + a;
+                        if (loc >= SM_MAX_VARYINGS) continue;
+                        uint32_t off = 1u + loc;
+                        std::string dst_var = pv_is_2d
+                            ? (io.name + "[" + std::to_string(v) + "][" + std::to_string(a) + "]")
+                            : (io.name + "[" + std::to_string(v) + "]");
+                        std::string src_e = vbuf_name + "[_pvi[" + std::to_string(v) + "u] + " + std::to_string(off) + "u]" + s;
+                        if (io.basetype == SPVC_BASETYPE_INT32)
+                            ss << "            " << dst_var << " = floatBitsToInt(" << src_e << ");\n";
+                        else if (io.basetype == SPVC_BASETYPE_UINT32)
+                            ss << "            " << dst_var << " = floatBitsToUint(" << src_e << ");\n";
+                        else if (io.basetype == SPVC_BASETYPE_INT16)
+                            ss << "            " << dst_var << " = " << glsl_type_str(io.basetype, io.vecsize) << "(floatBitsToInt(" << src_e << "));\n";
+                        else if (io.basetype == SPVC_BASETYPE_UINT16)
+                            ss << "            " << dst_var << " = " << glsl_type_str(io.basetype, io.vecsize) << "(floatBitsToUint(" << src_e << "));\n";
+                        else {
+                            std::string cp = (io.basetype == SPVC_BASETYPE_FP16 || io.basetype == SPVC_BASETYPE_FP64)
+                                ? (glsl_type_str(io.basetype, io.vecsize) + "(") : "";
+                            std::string cs = cp.empty() ? "" : ")";
+                            ss << "            " << dst_var << " = " << cp << src_e << cs << ";\n";
+                        }
+                    }
+                }
+                ss << "        }\n";
+                continue;
+            }
             uint32_t elems = (io.array_size > 0) ? io.array_size : std::max(1u, io.columns);
             for (uint32_t a = 0; a < elems; ++a) {
                 uint32_t loc = io.location + a;
@@ -6191,6 +6282,21 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             }
         }
 
+        if (hints.has_discard_rects) {
+            ss << "        if (lane_active && (sm_fs.extra_cfg2 & 4u) != 0u) {\n"
+               << "            ivec2 _drp = ((sm_fs.extra_cfg & 0x01000000u) != 0u) ? ivec2(p >> 1u) : ivec2(p);\n"
+               << "            uint _drn = min((sm_fs.extra_cfg2 >> 4u) & 15u, 8u);\n"
+               << "            bool _dr_excl = (sm_fs.extra_cfg2 & 8u) != 0u;\n"
+               << "            bool _dr_hit = false;\n"
+               << "            for (uint _di = 0u; _di < _drn; ++_di) {\n"
+               << "                ivec4 _dr = sm_fs.discard_rects[_di];\n"
+               << "                if (_drp.x >= _dr.x && _drp.x < _dr.z && _drp.y >= _dr.y && _drp.y < _dr.w) { _dr_hit = true; break; }\n"
+               << "            }\n"
+               << "            bool _dr_pass = _dr_excl ? !_dr_hit : _dr_hit;\n"
+               << "            if (!_dr_pass) { lane_active = false; sm_gl_HelperInvocation = true; }\n"
+               << "        }\n";
+        }
+
         if (early_stencil) {
             ss << "        if (lane_active && (sm_fs.extra_cfg & 512u) != 0u) {\n";
             ss << "            float db_z = uintBitsToFloat(sm_depth_px[pidx]);\n";
@@ -6229,6 +6335,15 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         }
         ss << "        sm_gl_FragDepth = pz;\n";
         ss << "        sm_discarded = false;\n";
+        if (enable_pstats_bda) {
+            ss << "        if ((sm_fs.extra_cfg2 & 256u) != 0u) {\n"
+               << "            uint _pfs_c = subgroupBallotBitCount(subgroupBallot(lane_active));\n"
+               << "            if (subgroupElect() && _pfs_c > 0u) {\n"
+               << "                SmQ64Buf _pq = SmQ64Buf(packUint2x32(uvec2(sm_fs.pstats_bda_lo, sm_fs.pstats_bda_hi)));\n"
+               << "                atomicAdd(_pq.v[sm_fs.pstats_query_slot], uint64_t(_pfs_c));\n"
+               << "            }\n"
+               << "        }\n";
+        }
         if (!fs_needs_quad_helpers) {
             ss << "        if (lane_active) { sm_user_fs_main(); }\n";
         } else {
@@ -7138,7 +7253,11 @@ bool sm_build_null_fs_stencil_spv(uint32_t sm_set_idx,
        << "    uvec4 rt_blend_op[2]; uvec4 rt_src_alpha[2]; uvec4 rt_dst_alpha[2]; uvec4 rt_alpha_op[2];\n"
        << "    uvec4 rt_write_mask[2]; uvec4 rt_stride[2];\n"
        << "    vec4 quad_vp; ivec4 quad_sc; vec2 quad_z; uint quad_meta; uint peel_in_base;\n"
-       << "    uint peel_out_base; uint peel_out_hdr; uint extra_cfg; uint occ_query_idx; vec2 depth_bounds; uint view_index; uint ws_cursor_idx; uint mat_filter_id;\n"
+       << "    uint peel_out_base; uint peel_out_hdr; uint extra_cfg; uint occ_query_idx; vec2 depth_bounds; uint view_index; uint ws_cursor_idx; uint mat_filter_id; uint line_stipple_cfg;\n"
+       << "    uint qv_vb0_lo; uint qv_vb0_hi; uint qv_vb1_lo; uint qv_vb1_hi; uint qv_vb0_stride; uint qv_vb1_stride; uint qv_vcount; uint qv_fvert; uint qv_finst; uint qv_draw_id;\n"
+       << "    uint extra_cfg2; uint pstats_query_slot; uint pstats_bda_lo; uint pstats_bda_hi;\n"
+       << "    ivec4 discard_rects[8]; vec2 sample_locs[4]; float cons_over_extra; uint vrs_comb_ops;\n"
+       << "    uint vrs_img_bda_lo; uint vrs_img_bda_hi; uint vrs_texel_w; uint vrs_texel_h; uint vrs_stride; uint adv_blend_cfg; uvec4 dyn_rt_loc_map[2]; uvec4 fs_ext_pad;\n"
        << "} sm_fs;\n"
        << "layout(std430, set = " << sm_set_idx << ", binding = 14) readonly buffer SmActiveTilesBuf { uint sm_active_tiles[]; };\n"
        << "layout(std430, set = " << sm_set_idx << ", binding = 18) buffer SmDispCmdBuf { uint sm_disp_cmds[]; };\n"
@@ -7211,7 +7330,18 @@ bool sm_build_null_fs_stencil_spv(uint32_t sm_set_idx,
        << "            precise float _dz1 = ts.v1.z - ts.v0.z, _dz2 = ts.v2.z - ts.v0.z;\n"
        << "            precise float pz = clamp(fma(l2, _dz2, fma(l1, _dz1, ts.v0.z)), 0.0, 1.0);\n"
        << "            bool keep = true;\n"
-       << "            if ((sm_fs.stencil_enable & 3u) == 3u) {\n"
+       << "            if ((sm_fs.extra_cfg2 & 4u) != 0u) {\n"
+       << "                ivec2 _drp = ((sm_fs.extra_cfg & 0x01000000u) != 0u) ? ivec2(p >> 1u) : ivec2(p);\n"
+       << "                uint _drn = min((sm_fs.extra_cfg2 >> 4u) & 15u, 8u);\n"
+       << "                bool _dr_excl = (sm_fs.extra_cfg2 & 8u) != 0u;\n"
+       << "                bool _dr_hit = false;\n"
+       << "                for (uint _di = 0u; _di < _drn; ++_di) {\n"
+       << "                    ivec4 _dr = sm_fs.discard_rects[_di];\n"
+       << "                    if (_drp.x >= _dr.x && _drp.x < _dr.z && _drp.y >= _dr.y && _drp.y < _dr.w) { _dr_hit = true; break; }\n"
+       << "                }\n"
+       << "                if (_dr_excl ? _dr_hit : !_dr_hit) keep = false;\n"
+       << "            }\n"
+       << "            if (keep && (sm_fs.stencil_enable & 3u) == 3u) {\n"
        << "                uint scfg = ff ? sm_fs.stencil_front_cfg : sm_fs.stencil_back_cfg;\n"
        << "                uint sref = ff ? (sm_fs.stencil_refs & 0xFFu) : ((sm_fs.stencil_refs >> 8u) & 0xFFu);\n"
        << "                uint cmask = (scfg >> 16u) & 0xFFu;\n"

@@ -636,6 +636,9 @@ struct SmFsCompileHints {
     bool     enable_tbuf            = false;
     bool     enable_fused_blend     = false;
     bool     enable_direct_storage  = false;
+    bool     alpha_to_one           = false;
+    bool     has_discard_rects      = false;
+    bool     enable_pstats_bda      = false;
 };
 
 struct SmSpecCopy {
@@ -892,6 +895,28 @@ struct SmPipeline {
     bool has_static_scissor = false;
     VkRect2D static_scissor{};
     uint32_t dyn_state_mask = 0; // bitmask of VkDynamicState entries declared by this pipeline
+    uint32_t dyn_state_mask2 = 0; // extended dynamic states: b0=CWE, b1=DRECT, b2=DRECT_EN, b3=DRECT_MODE, b4=VTX_IN, b5=SAMPLE_LOCS, b6=VRS
+
+    // Wave A1: Compute workgroup size + Core/EXT Raster & Dynamic Vertex Input state
+    uint32_t comp_local_size[3] = {1u, 1u, 1u};
+    VkSampleCountFlagBits rasterization_samples = VK_SAMPLE_COUNT_1_BIT;
+    bool alpha_to_one = false;
+    VkDepthBiasRepresentationEXT depth_bias_repr = VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT;
+    bool depth_bias_exact = false;
+    bool color_write_enable[SM_MAX_MRT] = {true,true,true,true,true,true,true,true};
+    bool discard_rect_enable = false;
+    VkDiscardRectangleModeEXT discard_rect_mode = VK_DISCARD_RECTANGLE_MODE_EXCLUSIVE_EXT;
+    uint32_t discard_rect_count = 0;
+    VkRect2D discard_rects[8] = {};
+    bool has_dyn_vtx_input = false;
+    std::vector<uint32_t> vs_dyn_orig_spv;
+    struct SmDynVsEntry {
+        VkPipeline pipe = VK_NULL_HANDLE;
+        uint32_t used_vb_mask = 0;
+        uint32_t inst_mask = 0;
+        uint32_t strides[SM_MAX_VTX_BINDINGS] = {16,16,16,16,16,16,16,16};
+    };
+    std::unordered_map<uint64_t, SmDynVsEntry> dyn_vs_cache;
 
     // v1.2/v2.0 Thread-safe lazy & async background graphics pipeline compilation
     std::atomic<uint32_t> ref_cnt{1};
@@ -998,7 +1023,7 @@ struct alignas(256) SmTessParamsUBO {
     uint32_t pad0, pad1;
 };
 
-struct alignas(512) SmFsParamsUBO {
+struct alignas(256) SmFsParamsUBO {
     uint32_t width;
     uint32_t height;
     uint32_t vert_stride_vec4;
@@ -1038,7 +1063,7 @@ struct alignas(512) SmFsParamsUBO {
     uint32_t ws_cursor_idx;      // v1.3: word offset in disp_cmds[] for persistent work-stealing cursor (0 = legacy 1-WG/tile)
     uint32_t mat_filter_id;      // v2.0: bit31=enable Nanite Multi-FS filter, bits 0..6=material ID (0..127)
     uint32_t line_stipple_cfg;   // [0..15]=pattern, [16..24]=factor(1..256), bit25=stipple_en, bit26=smooth_line_en
-    // v1.8 1-Dispatch Fused VS+FS Quad vertex-fetch params (fits exact 40B tail padding -> sizeof == 512B!)
+    // v1.8 1-Dispatch Fused VS+FS Quad vertex-fetch params (bytes 472..511)
     uint32_t qv_vb0_lo;
     uint32_t qv_vb0_hi;
     uint32_t qv_vb1_lo;
@@ -1049,8 +1074,25 @@ struct alignas(512) SmFsParamsUBO {
     uint32_t qv_fvert;           // first_vertex
     uint32_t qv_finst;           // first_instance
     uint32_t qv_draw_id;         // gl_DrawID
+    // Bucket A Extension Block (bytes 512..767 = 256B, 16-byte std430 aligned)
+    uint32_t extra_cfg2;         // b0=front_cw, b1=alpha_to_one, b2=drect_en, b3=drect_excl, b4..7=drect_cnt, b8=pstats_fs_en, b9=interlock, b10=post_dep_cov, b11=sample_locs, b12..13=cons_mode, b14=vrs_en
+    uint32_t pstats_query_slot;  // uint64 slot index into pstats BDA buffer (query_idx*16 + 7)
+    uint32_t pstats_bda_lo;
+    uint32_t pstats_bda_hi;
+    int32_t  discard_rects[8][4]; // ivec4[8]: {x0, y0, x1, y1} (bytes 528..655)
+    float    sample_locs[4][2];   // vec2[4]: custom sample offsets in [0,1] (bytes 656..687)
+    float    cons_over_extra;     // conservative rasterization overestimation extra size (bytes 688..691)
+    uint32_t vrs_comb_ops;        // shading rate combiner ops (bytes 692..695)
+    uint32_t vrs_img_bda_lo;      // shading rate attachment BDA lo (bytes 696..699)
+    uint32_t vrs_img_bda_hi;      // shading rate attachment BDA hi (bytes 700..703)
+    uint32_t vrs_texel_w;         // bytes 704..707
+    uint32_t vrs_texel_h;         // bytes 708..711
+    uint32_t vrs_stride;          // bytes 712..715
+    uint32_t adv_blend_cfg;       // bytes 716..719
+    uint32_t dyn_rt_loc_map[8];   // uvec4[2]: dynamic rendering local read color location map (bytes 720..751)
+    uint32_t fs_ext_pad[4];       // pad to exact 768B (bytes 752..767)
 };
-static_assert(sizeof(SmFsParamsUBO) == 512, "SmFsParamsUBO must be 512B");
+static_assert(sizeof(SmFsParamsUBO) == 768, "SmFsParamsUBO must be 768B");
 
 struct alignas(256) SmClearUBO {
     uint32_t width;
@@ -1148,6 +1190,9 @@ struct SmRasterEngine {
 
     VkPipelineLayout null_fs_occ_pl = VK_NULL_HANDLE;
     VkPipeline null_fs_occ_pipe = VK_NULL_HANDLE;
+
+    VkPipelineLayout qadd_pl = VK_NULL_HANDLE;
+    VkPipeline qadd_pipe = VK_NULL_HANDLE;
 
     VkDescriptorSetLayout vs_int_dsl = VK_NULL_HANDLE;
     VkDescriptorSetLayout gs_int_dsl = VK_NULL_HANDLE;
@@ -1289,10 +1334,13 @@ struct SmQueryPool {
     VkQueryPool real_qp = VK_NULL_HANDLE;
     VkQueryType orig_type = VK_QUERY_TYPE_TIMESTAMP;
     uint32_t query_count = 0;
-    // v1.2 Real GPU Occlusion Query counter buffer (host-visible + coherent uint32_t per query!)
+    VkQueryPipelineStatisticFlags pstats_flags = 0;
+    // v1.2 Real GPU Occlusion / XFB / PipelineStatistics / PrimitivesGenerated counter buffer (host-visible + coherent + BDA)
     VkBuffer occ_buf = VK_NULL_HANDLE;
     VkDeviceMemory occ_mem = VK_NULL_HANDLE;
     uint32_t* occ_ptr = nullptr;
+    uint64_t occ_bda = 0;
+    uint32_t query_stride_u32 = 1u;
 };
 
 struct SmDsBufBinding {
@@ -1819,7 +1867,15 @@ struct SmCommandBuffer {
     bool has_dyn_depth_bounds_en = false; bool dyn_depth_bounds_en = false;
     bool has_dyn_depth_bounds = false;    float dyn_min_depth_bounds = 0.0f, dyn_max_depth_bounds = 1.0f;
     bool has_dyn_depth_bias = false;  float dyn_depth_bias_const = 0.f, dyn_depth_bias_clamp = 0.f, dyn_depth_bias_slope = 0.f;
+    bool has_dyn_depth_bias_repr = false; VkDepthBiasRepresentationEXT dyn_depth_bias_repr = VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT; bool dyn_depth_bias_exact = false;
     bool has_dyn_depth_bias_en = false; bool dyn_depth_bias_en = false;
+    bool has_dyn_cwe = false; uint32_t dyn_cwe_cnt = 0; bool dyn_cwe[SM_MAX_MRT] = {true,true,true,true,true,true,true,true};
+    bool has_dyn_drect = false; uint32_t dyn_drect_mask = 0; VkRect2D dyn_drects[8] = {};
+    bool has_dyn_drect_en = false; bool dyn_drect_en = false;
+    bool has_dyn_drect_mode = false; VkDiscardRectangleModeEXT dyn_drect_mode = VK_DISCARD_RECTANGLE_MODE_EXCLUSIVE_EXT;
+    bool has_dyn_vtx_input = false; SmVertexInputState dyn_vtx_input; uint64_t dyn_vtx_input_hash = 0;
+    uint32_t dyn_vtx_input_strides[SM_MAX_VTX_BINDINGS] = {16,16,16,16,16,16,16,16};
+    uint32_t dyn_vtx_input_inst_mask = 0; uint32_t dyn_vtx_input_vb_mask = 0;
     bool has_dyn_rast_discard = false;  bool dyn_rast_discard = false;
     bool has_dyn_prim_restart = false;  bool dyn_prim_restart = false;
     bool has_dyn_line_width = false;    float dyn_line_width = 1.0f;
@@ -1836,11 +1892,16 @@ struct SmCommandBuffer {
     bool has_dyn_stencil_cmask[2] = {false, false}; uint32_t dyn_stencil_cmask[2] = {0xFF, 0xFF};
     bool has_dyn_stencil_wmask[2] = {false, false}; uint32_t dyn_stencil_wmask[2] = {0xFF, 0xFF};
 
-    // v1.2 Active Occlusion Query, Conditional Rendering & Transform Feedback state
+    // v1.2/Wave A1 Active Occlusion, PipelineStatistics, PrimitivesGenerated, XFB & Conditional Rendering state
     SmQueryPool* active_occ_qp = nullptr;
     uint32_t active_occ_idx = 0;
     SmQueryPool* active_xfb_qp = nullptr;
     uint32_t active_xfb_idx = 0;
+    SmQueryPool* active_pstats_qp = nullptr;
+    uint32_t active_pstats_idx = 0;
+    SmQueryPool* active_pgen_qp = nullptr;
+    uint32_t active_pgen_idx = 0;
+    uint32_t active_pgen_stream = 0;
     bool cond_render_active = false;
     SmBuffer* cond_render_buf = nullptr;
     VkDeviceSize cond_render_off = 0;

@@ -1,0 +1,79 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_atomic_int64 : require
+
+// Exact GPU-ordered 64-bit atomic counter updater AND bit-packed GPU result copier
+// for VK_QUERY_TYPE_PIPELINE_STATISTICS and VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT.
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer SmQ64Buf {
+    uint64_t v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer SmQ32Buf {
+    uint v[];
+};
+
+layout(push_constant) uniform QAddPC {
+    uint64_t bda;
+    uint     base_slot;
+    uint     mask;       // bit31=0: ADD mode (bits 0..15 select slots); bit31=1: COPY mode
+    uint     vals[16];
+} pc;
+
+void main() {
+    if (pc.bda == 0ul) return;
+    if ((pc.mask & 0x80000000u) == 0u) {
+        if (pc.mask == 0u) return;
+        SmQ64Buf dst = SmQ64Buf(pc.bda);
+        uint m = pc.mask & 0xFFFFu;
+        while (m != 0u) {
+            int b = findLSB(m);
+            m &= (m - 1u);
+            uint inc = pc.vals[b];
+            if (inc != 0u) {
+                atomicAdd(dst.v[pc.base_slot + uint(b)], uint64_t(inc));
+            }
+        }
+        return;
+    }
+
+    // COPY mode: gl_GlobalInvocationID.x = query offset [0..queryCount-1]
+    uint qi = gl_GlobalInvocationID.x;
+    uint first_q    = pc.vals[2];
+    uint q_count    = pc.vals[3];
+    if (qi >= q_count) return;
+    uint64_t dst_va = packUint2x32(uvec2(pc.vals[0], pc.vals[1]));
+    if (dst_va == 0ul) return;
+    uint src_stride = pc.vals[4]; // uint64 elements per query (16 for pstats, 4 for pgen)
+    uint dst_stride = pc.vals[5]; // bytes per query
+    uint stat_mask  = pc.vals[6];
+    uint flags      = pc.vals[7]; // bit0=is64, bit1=with_avail
+    bool is64       = (flags & 1u) != 0u;
+    bool with_avail = (flags & 2u) != 0u;
+
+    SmQ64Buf src = SmQ64Buf(pc.bda);
+    uint64_t q_dst_va = dst_va + uint64_t(qi) * uint64_t(dst_stride);
+    uint src_base = (first_q + qi) * src_stride;
+    uint out_idx = 0u;
+
+    if (is64) {
+        SmQ64Buf dst64 = SmQ64Buf(q_dst_va);
+        uint m = stat_mask;
+        while (m != 0u) {
+            int b = findLSB(m);
+            m &= (m - 1u);
+            dst64.v[out_idx++] = src.v[src_base + uint(b)];
+        }
+        if (with_avail) dst64.v[out_idx++] = 1ul;
+    } else {
+        SmQ32Buf dst32 = SmQ32Buf(q_dst_va);
+        uint m = stat_mask;
+        while (m != 0u) {
+            int b = findLSB(m);
+            m &= (m - 1u);
+            dst32.v[out_idx++] = uint(src.v[src_base + uint(b)] & 0xFFFFFFFFul);
+        }
+        if (with_avail) dst32.v[out_idx++] = 1u;
+    }
+}

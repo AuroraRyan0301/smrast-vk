@@ -380,8 +380,10 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
         float dzdx = (-(s2.y - s1.y) * z0 - (s0.y - s2.y) * z1 - (s1.y - s0.y) * z2) * inv_area;
         float dzdy = ( (s2.x - s1.x) * z0 + (s0.x - s2.x) * z1 + (s1.x - s0.x) * z2) * inv_area;
         float max_slope = max(abs(dzdx), abs(dzdy));
-        float db_r = 5.9604645e-8; // 2^-24 (D24_UNORM)
-        if ((g_flags & 524288u) != 0u) {
+        float db_r = 5.9604645e-8; // 2^-24 (D24_UNORM / FORCE_UNORM D32F)
+        if ((g_flags & 1572864u) == 1572864u) {
+            db_r = 1.0; // VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT
+        } else if ((g_flags & 524288u) != 0u) {
             // Vulkan §25.8.3 D32_SFLOAT: r = 2^(max_exp(|z0|,|z1|,|z2|) - 23)
             float mz = max(abs(z0), max(abs(z1), abs(z2)));
             uint eb = (floatBitsToUint(mz) >> 23u) & 0xFFu;
