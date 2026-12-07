@@ -417,6 +417,8 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
     bool hiz_less    = dtest && !blend_order && !stencil_only && (dop == 1u || dop == 3u) && (pc.peel_mode != 2u);
     bool hiz_greater = dtest && !blend_order && !stencil_only && (dop == 4u || dop == 6u) && (pc.peel_mode != 2u);
     bool hiz_equal   = dtest && !blend_order && !stencil_only && (dop == 2u) && (pc.peel_mode != 2u);
+    bool blend_hiz_less    = sp_blend && dtest && !late_z && (dop == 1u || dop == 3u);
+    bool blend_hiz_greater = sp_blend && dtest && !late_z && (dop == 4u || dop == 6u);
     bool use_prebin_hiz = ((pc.flags & 8192u) != 0u) && !late_z && !blend_order && !stencil_only && (pc.peel_mode != 2u) && !sp_cont_round;
 
     bool need_ref_d = dtest || db_en || direct_dep_w;
@@ -498,7 +500,7 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
     float tile_zmin = 0.0, tile_zmax = 1.0;
     float tile_prev_zmin = 0.0, tile_prev_zmax = 1.0;
     uint  tile_min_prev_tid = 0u;
-    if (hiz_less || hiz_greater || hiz_equal) {
+    if (hiz_less || hiz_greater || hiz_equal || blend_hiz_less || blend_hiz_greater) {
         if (use_prebin_hiz) {
             vec2 hz = tile_hiz[tile_id];
             tile_zmin = hz.x;
@@ -551,7 +553,8 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
             tile_prev_zmin = s_tile_zmin;
             tile_prev_zmax = s_tile_zmax;
         }
-    } else if (sp_cont_round && sp_blend) {
+    }
+    if (sp_cont_round && sp_blend) {
         if (local_tid == 0u) s_tile_min_tid = 0xFFFFFFFFu;
         barrier();
         uint pt = peel_active ? uint(prev_vis & 0xFFFFFFFFul) : 0xFFFFFFFFu;
@@ -584,7 +587,7 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
                 if (!(painter_only && tid < tile_min_tid) && !(sp_cont_round && sp_blend && tile_min_prev_tid > 0u && tid <= tile_min_prev_tid)) {
                     TriSetup t = tris[tid];
                     bool pass = true;
-                    if (hiz_less) {
+                    if (hiz_less || blend_hiz_less) {
                         float tri_min_z = clamp(min(t.v0.z, min(t.v1.z, t.v2.z)), 0.0, 1.0);
                         if (!tightened && dop == 1u) {
                             if (tri_min_z >= tile_zmax) pass = false;
@@ -595,7 +598,7 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
                             float tri_max_z = clamp(max(t.v0.z, max(t.v1.z, t.v2.z)), 0.0, 1.0);
                             if (tri_max_z < tile_prev_zmin) pass = false;
                         }
-                    } else if (hiz_greater) {
+                    } else if (hiz_greater || blend_hiz_greater) {
                         float tri_max_z = clamp(max(t.v0.z, max(t.v1.z, t.v2.z)), 0.0, 1.0);
                         if (!tightened && dop == 4u) {
                             if (tri_max_z <= tile_zmin) pass = false;
