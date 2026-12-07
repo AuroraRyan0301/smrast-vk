@@ -336,6 +336,7 @@ struct SmShaderModule {
     VkShaderModule real_mod = VK_NULL_HANDLE;
     std::vector<uint32_t> spirv;
     uint8_t bda_write_mode = 0; // 0=no BDA write, 1=push-constant-only BDA write, 2=general BDA write
+    bool writes_storage_img = true; // Opt 26.2: static SPIR-V OpImageWrite / OpImageTexelPointer analysis
 };
 
 struct SmDescriptorUpdateTemplate {
@@ -898,6 +899,7 @@ struct SmPipeline {
     std::atomic<uint8_t> async_enq_mask{0};
     std::atomic<bool> gfx_compiled{true};
     uint8_t bda_write_mode = 0; // 0=no BDA write, 1=push-constant-only BDA write, 2=general BDA write
+    bool writes_storage_img = true; // Opt 26.2: static SPIR-V OpImageWrite / OpImageTexelPointer analysis
     std::mutex compile_mtx;
     std::unique_ptr<SmPendingGfxCompile> pending;
 };
@@ -1737,7 +1739,9 @@ struct SmCommandBuffer {
     // v1.6 Provably-sound 3-bit barrier coalescer state (eliminates redundant inter-pass/EndRP/linear-alias barriers)
     bool cb_comp_for_comp = true;
     bool cb_comp_for_xfer = true;
+    bool cb_comp_for_ind  = true;             // Opt 26.1: exact compute -> DRAW_INDIRECT dirty bit
     bool cb_xfer_dirty    = true;
+    VkPipelineStageFlags cb_deferred_bar_dst = 0u; // Opt 26.1: deferred TRANSFER | DRAW_INDIRECT dst stages from ALL_COMMANDS barriers
     bool ran_bindless_comp = false;
     uint32_t cur_rast_slot = 0;
     std::vector<SmSecCmd> sec_cmds;
@@ -1887,16 +1891,18 @@ struct SmCommandBuffer {
         uint64_t destroy_gen = 0;
         const SmPipeline* pipe = nullptr;
         uint32_t set_mask = 0;
-        VkDescriptorSet sets[4] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
-        SmDevice::SmDsMeta* set_metas[4] = {nullptr, nullptr, nullptr, nullptr};
-        uint64_t set_gens[4] = {0, 0, 0, 0};
+        uint32_t push_mask = 0;
+        VkDescriptorSet sets[8] = {};
+        SmDevice::SmDsMeta* set_metas[8] = {};
+        uint64_t set_gens[8] = {};
+        uint32_t push_gens[8] = {};
         bool ok = false;
         bool has_vs_bl = false;
         uint8_t dyn_count = 0;
         SmMatCacheDynSlot dyn[16];
         SmBindlessMatEntry base_entry{};
     };
-    static constexpr uint32_t MAT_CACHE_SIZE = 512u; // Opt 25.2: 512-entry lock-free per-DS-gen material cache
+    static constexpr uint32_t MAT_CACHE_SIZE = 512u; // Opt 25.2/26.3: 512-entry lock-free 8-set+push-desc material cache
     uint64_t mat_mru_gen = 0;
     std::unique_ptr<SmMatCacheEntry[]> mat_cache;
 
@@ -1942,6 +1948,7 @@ struct SmCommandBuffer {
     uint32_t gfx_dyn_counts[16] = {0};
     uint32_t gfx_dyn_offs[16][MAX_DYN_OFFS_PER_SET] = {{0}};
     SmPushDescSet gfx_push_descs[16];
+    uint32_t gfx_push_gen[16] = {}; // Opt 26.3: bumped on vkCmdPushDescriptorSetKHR(GRAPHICS) for lock-free mat_cache!
     uint8_t push_data[256] = {0};
     uint32_t push_size = 0;
 
