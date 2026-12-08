@@ -1,0 +1,72 @@
+{
+  "suite": "smrast_vk_3way_ac_suite",
+  "description": "RTX_NATIVE_HW (GT) vs RTX_SMRAST vs H20_SMRAST on Assassin's Creed Unity (DX11/DXVK via .gfxr) & Assassin's Creed Shadows (DX12/vkd3d-proton via SmCallLog v3.0)",
+  "spots": [
+    {
+      "name": "acu_spot1_paris_street",
+      "type": "gfxr",
+      "game": "Assassin's Creed Unity (DX11)",
+      "cache_group": "ac_unity",
+      "description": "Paris sunlit avenue, hay cart, volumetric shafts, foliage shadows, crowd",
+      "trace": "acu_spot1_paris_street.gfxr",
+      "total_frames": 45,
+      "eval_frames": "1,12,23,34,45",
+      "mfr_range": "1-46"
+    },
+    {
+      "name": "acu_spot2_paris_plaza",
+      "type": "gfxr",
+      "game": "Assassin's Creed Unity (DX11)",
+      "cache_group": "ac_unity",
+      "description": "Parisian BLANCHON storefront, cafe tables, carriage, dog, Arno profile",
+      "trace": "acu_spot2_paris_plaza.gfxr",
+      "total_frames": 45,
+      "eval_frames": "1,12,23,34,45",
+      "mfr_range": "1-46"
+    },
+    {
+      "name": "acu_spot3_paris_motion",
+      "type": "gfxr",
+      "game": "Assassin's Creed Unity (DX11)",
+      "cache_group": "ac_unity",
+      "description": "Stone doorway architecture detail and sunlit square dense crowd",
+      "trace": "acu_spot3_paris_motion.gfxr",
+      "total_frames": 45,
+      "eval_frames": "1,12,23,34,45",
+      "mfr_range": "1-46"
+    },
+    {
+      "name": "acs_spot1_kyoto_honnoji_gate",
+      "type": "smcalllog",
+      "game": "Assassin's Creed Shadows (DX12)",
+      "cache_group": "ac_shadows",
+      "description": "1581 Kyoto Honnoji Temple Gate exterior: Oda Nobunaga horseback, samurai guards, bowing crowd, volumetric sunbeams, wet courtyard reflections",
+      "calllog": "acs_kyoto",
+      "total_frames": 36,
+      "eval_frames": "1415,1425,1435,1445,1450",
+      "mfr_range": "1415-1450"
+    },
+    {
+      "name": "acs_spot2_kyoto_courtyard",
+      "type": "smcalllog",
+      "game": "Assassin's Creed Shadows (DX12)",
+      "cache_group": "ac_shadows",
+      "description": "1581 Kyoto Honnoji courtyard: Jesuit priests against Japanese tiled walls, strand hair/beard, subsurface skin scattering",
+      "calllog": "acs_kyoto",
+      "total_frames": 14,
+      "eval_frames": "1456,1459,1462,1465,1468",
+      "mfr_range": "1455-1468"
+    },
+    {
+      "name": "acs_spot3_kyoto_yasuke",
+      "type": "smcalllog",
+      "game": "Assassin's Creed Shadows (DX12)",
+      "cache_group": "ac_shadows",
+      "description": "1581 Kyoto Honnoji close-up: Yasuke portrait, skin pores, eye specular, dreadlocks, red silk brocade, depth of field",
+      "calllog": "acs_kyoto",
+      "total_frames": 12,
+      "eval_frames": "1470,1473,1475,1478,1480",
+      "mfr_range": "1469-1480"
+    }
+  ]
+}

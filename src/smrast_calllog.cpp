@@ -159,11 +159,13 @@ struct CallLogState {
     std::unordered_map<uint64_t, uint64_t> obj_gen;
     uint64_t next_obj_gen = 1u;
     std::unordered_map<VkDeviceMemory, VkDeviceSize> alloc_sizes;
+    std::unordered_set<VkDeviceMemory> hv_mems;
     std::unordered_map<VkDeviceMemory, VkBufferUsageFlags> mem_usage;
     std::unordered_map<VkDeviceMemory, std::vector<std::pair<VkDeviceSize, VkDeviceSize>>> mem_active_ranges;
     std::unordered_map<VkDeviceMemory, std::vector<std::pair<VkDeviceSize, VkDeviceSize>>> mem_bda_ranges;
     std::unordered_map<VkDeviceMemory, bool> mem_has_any_bind;
     std::unordered_map<VkBuffer, VkBufferUsageFlags> buf_app_usage;
+    std::unordered_map<VkBuffer, VkDeviceSize> buf_sizes;
     std::unordered_map<VkBuffer, BufBinding> buf_bindings;
     std::unordered_map<VkImage, VkFormat> img_formats;
     std::unordered_map<VkImage, ImgInfo> img_infos;
@@ -171,6 +173,7 @@ struct CallLogState {
     std::unordered_map<VkImageView, VkImage> iview_imgs;
     struct PipeVtxInfo { uint32_t inst_mask = 0u; uint32_t strides[16]{}; };
     std::unordered_map<VkBufferView, BViewSlice> bview_slices;
+    // O(1) bindless-safe tracking: only HOST_VISIBLE buffer/image descriptors are stored here!
     std::unordered_map<VkDescriptorSet, std::unordered_map<uint64_t, DsBufEntry>> ds_bufs;
     std::unordered_map<VkDescriptorSet, std::unordered_map<uint64_t, VkImageView>> ds_imgs;
     std::unordered_map<VkDescriptorSet, std::unordered_map<uint64_t, uint64_t>> ds_write_hashes;
@@ -187,6 +190,7 @@ struct CallLogState {
     std::vector<RpBlock> cur_rp_blocks;
     std::vector<uint8_t> active_rp_buf;
     bool in_rp_block = false;
+    SmCommandBuffer* rp_owner = nullptr;
     std::unordered_set<uint64_t> prev_frame_rp_hashes;
 
     // Per-frame telemetry
@@ -362,8 +366,8 @@ static void append_str(std::vector<uint8_t>& v, const char* s) {
     if (len) append_bytes(v, s, len);
 }
 
-static std::vector<uint8_t>& active_sink_locked() {
-    return g_cl.in_rp_block ? g_cl.active_rp_buf : g_cl.cur_stream;
+static std::vector<uint8_t>& active_sink_locked(SmCommandBuffer* scb = nullptr) {
+    return (g_cl.in_rp_block && (!scb || g_cl.rp_owner == scb)) ? g_cl.active_rp_buf : g_cl.cur_stream;
 }
 
 // Chronological object lifecycle sink: pre-recording objects -> init.smcl;
@@ -579,7 +583,7 @@ static void scan_mapped_ranges_locked(VkDeviceMemory mem, const MappedRegion& r,
 }
 
 static void scan_single_mapped_locked(VkDeviceMemory mem, const MappedRegion& r, std::vector<uint8_t>& sink) {
-    if (!r.host_ptr || r.size == 0 || r.size > 256ull * 1024ull * 1024ull) return;
+    if (!r.host_ptr || r.size == 0 || r.size > 2048ull * 1024ull * 1024ull) return;
     // Skip pure transfer/staging memory allocations
     auto uit = g_cl.mem_usage.find(mem);
     if (uit != g_cl.mem_usage.end() && uit->second != 0 &&
@@ -710,6 +714,15 @@ void sm_calllog_init_env() {
     g_cl.inited = true;
     const char* d = getenv("SMRAST_CALLLOG_DIR");
     if (!d || !*d) return;
+    if (const char* pf = getenv("SMRAST_CALLLOG_PROC"); pf && *pf) {
+        char cmdline[4096]{};
+        FILE* cf = fopen("/proc/self/cmdline", "rb");
+        size_t n = 0;
+        if (cf) { n = fread(cmdline, 1, sizeof(cmdline) - 1, cf); fclose(cf); }
+        for (size_t i = 0; i < n; ++i) if (cmdline[i] == '\0') cmdline[i] = ' ';
+        cmdline[n] = '\0';
+        if (!strstr(cmdline, pf)) return;
+    }
     g_cl.dir = d;
     mkdir(g_cl.dir.c_str(), 0755);
     const char* p = getenv("SMRAST_CALLLOG_POOL");
@@ -742,7 +755,7 @@ void sm_calllog_init_env() {
     g_cl.w_started = true;
     g_cl.w_thread = std::thread(writer_loop);
     g_sm_calllog_enabled = true;
-    fprintf(stderr, "[SmCallLog] Enabled v2.5 dir=%s pool=%s zstd=%d(L%d,async=1,scan_threads=%d) gop=%u recording=%d\n",
+    fprintf(stderr, "[SmCallLog] Enabled v3.0 dir=%s pool=%s zstd=%d(L%d,async=1,scan_threads=%d) gop=%u recording=%d\n",
             g_cl.dir.c_str(), g_cl.pool_dir.c_str(), (int)g_cl.zstd.ready(), g_cl.zstd.level, CallLogState::kScanThreads, g_cl.gop_interval, (int)g_cl.recording);
 }
 
@@ -799,16 +812,31 @@ bool sm_calllog_is_recording() {
 // =============================================================================
 // .smcl v2 Object Creation Hooks (persisted in <dir>/init.smcl.zst + <pool>)
 // =============================================================================
-void sm_calllog_on_alloc_memory(VkDeviceMemory mem, VkDeviceSize size, uint32_t mem_type_idx, uint32_t host_visible) {
+void sm_calllog_on_alloc_memory(VkDeviceMemory mem, VkDeviceSize size, uint32_t mem_type_idx, uint32_t host_visible,
+                                uint32_t alloc_flags, uint64_t opaque_addr, VkImage ded_img, VkBuffer ded_buf) {
     if (!g_sm_calllog_enabled || !mem) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     g_cl.alloc_sizes[mem] = size;
+    if (host_visible) g_cl.hv_mems.insert(mem);
+    else g_cl.hv_mems.erase(mem);
     auto& dst = obj_sink_locked();
-    append_u8(dst, SMCL_OP_ALLOC_MEM);
-    append_u64(dst, (uint64_t)(uintptr_t)mem);
-    append_u64(dst, size);
-    append_u32(dst, mem_type_idx);
-    append_u32(dst, host_visible);
+    if (alloc_flags != 0u || opaque_addr != 0ULL || ded_img != VK_NULL_HANDLE || ded_buf != VK_NULL_HANDLE) {
+        append_u8(dst, SMCL_OP_ALLOC_MEM_V2);
+        append_u64(dst, (uint64_t)(uintptr_t)mem);
+        append_u64(dst, size);
+        append_u32(dst, mem_type_idx);
+        append_u32(dst, host_visible);
+        append_u32(dst, alloc_flags);
+        append_u64(dst, opaque_addr);
+        append_u64(dst, (uint64_t)(uintptr_t)ded_img);
+        append_u64(dst, (uint64_t)(uintptr_t)ded_buf);
+    } else {
+        append_u8(dst, SMCL_OP_ALLOC_MEM);
+        append_u64(dst, (uint64_t)(uintptr_t)mem);
+        append_u64(dst, size);
+        append_u32(dst, mem_type_idx);
+        append_u32(dst, host_visible);
+    }
 }
 
 void sm_calllog_on_free_memory(VkDeviceMemory mem) {
@@ -818,12 +846,43 @@ void sm_calllog_on_free_memory(VkDeviceMemory mem) {
     append_u8(dst, SMCL_OP_FREE_MEM);
     append_u64(dst, (uint64_t)(uintptr_t)mem);
     g_cl.alloc_sizes.erase(mem);
+    g_cl.hv_mems.erase(mem);
     g_cl.mem_usage.erase(mem);
     g_cl.mem_active_ranges.erase(mem);
     g_cl.mem_bda_ranges.erase(mem);
     g_cl.mem_has_any_bind.erase(mem);
     g_cl.mapped.erase(mem);
     g_cl.shadows.erase(mem);
+}
+
+void sm_calllog_on_destroy_obj(SmClDestroyKind kind, uint64_t handle_id) {
+    if (!g_sm_calllog_enabled || !handle_id) return;
+    std::lock_guard<std::mutex> lk(g_cl.mtx);
+    auto& dst = obj_sink_locked();
+    append_u8(dst, SMCL_OP_DESTROY_OBJ);
+    append_u8(dst, (uint8_t)kind);
+    append_u64(dst, handle_id);
+    if (kind == SMCL_DESTROY_BUF) {
+        VkBuffer b = (VkBuffer)(uintptr_t)handle_id;
+        g_cl.buf_app_usage.erase(b);
+        g_cl.buf_sizes.erase(b);
+        g_cl.buf_bindings.erase(b);
+    } else if (kind == SMCL_DESTROY_IMG) {
+        VkImage im = (VkImage)(uintptr_t)handle_id;
+        g_cl.img_formats.erase(im);
+        g_cl.img_infos.erase(im);
+        g_cl.img_bindings.erase(im);
+    } else if (kind == SMCL_DESTROY_IVIEW) {
+        g_cl.iview_imgs.erase((VkImageView)(uintptr_t)handle_id);
+    } else if (kind == SMCL_DESTROY_BVIEW) {
+        g_cl.bview_slices.erase((VkBufferView)(uintptr_t)handle_id);
+    } else if (kind == SMCL_DESTROY_MOD) {
+        g_cl.bda_mods.erase(handle_id);
+    } else if (kind == SMCL_DESTROY_PIPE) {
+        VkPipeline p = (VkPipeline)(uintptr_t)handle_id;
+        g_cl.bda_pipes.erase(p);
+        g_cl.pipe_vtx_info.erase(p);
+    }
 }
 
 static VkDeviceSize cl_vk_format_copy_bytes(VkFormat fmt, uint32_t rw, uint32_t rh, uint32_t depth, uint32_t layers) {
@@ -845,7 +904,7 @@ static VkDeviceSize cl_vk_format_copy_bytes(VkFormat fmt, uint32_t rw, uint32_t 
         case VK_FORMAT_BC7_UNORM_BLOCK: case VK_FORMAT_BC7_SRGB_BLOCK:
             return bc_sz(16ull);
         case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SNORM: case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT:
-        case VK_FORMAT_R8_SRGB: case VK_FORMAT_S8_UINT:
+        case VK_FORMAT_R8_SRGB: case VK_FORMAT_S8_UINT: case SM_VK_FORMAT_A8_UNORM:
             return (VkDeviceSize)rw * rh * d * l * 1ull;
         case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R8G8_SNORM: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT:
         case VK_FORMAT_R16_UNORM: case VK_FORMAT_R16_SNORM: case VK_FORMAT_R16_UINT: case VK_FORMAT_R16_SINT:
@@ -867,17 +926,112 @@ static VkDeviceSize cl_vk_format_copy_bytes(VkFormat fmt, uint32_t rw, uint32_t 
     }
 }
 
-void sm_calllog_on_create_buffer(VkBuffer buf, const VkBufferCreateInfo* ci) {
+void sm_calllog_on_create_buffer(VkBuffer buf, const VkBufferCreateInfo* ci, VkBufferUsageFlags merged_usage, uint64_t opaque_addr) {
     if (!g_sm_calllog_enabled || !buf || !ci) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
+    VkBufferUsageFlags u = merged_usage ? merged_usage : ci->usage;
+    for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(ci->pNext); n; n = n->pNext) {
+        if (n->sType == VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR) {
+            u |= (VkBufferUsageFlags)reinterpret_cast<const VkBufferUsageFlags2CreateInfoKHR*>(n)->usage;
+        }
+    }
     g_cl.obj_gen[(uint64_t)(uintptr_t)buf] = ++g_cl.next_obj_gen;
-    g_cl.buf_app_usage[buf] = ci->usage;
+    g_cl.buf_app_usage[buf] = u;
+    g_cl.buf_sizes[buf] = ci->size;
     auto& dst = obj_sink_locked();
-    append_u8(dst, SMCL_OP_CREATE_BUFFER);
-    append_u64(dst, (uint64_t)(uintptr_t)buf);
-    append_u64(dst, ci->size);
-    append_u32(dst, (uint32_t)ci->usage);
-    append_u32(dst, (uint32_t)ci->sharingMode);
+    if (ci->flags != 0u || opaque_addr != 0ULL) {
+        append_u8(dst, SMCL_OP_CREATE_BUFFER_V2);
+        append_u64(dst, (uint64_t)(uintptr_t)buf);
+        append_u64(dst, ci->size);
+        append_u32(dst, (uint32_t)u);
+        append_u32(dst, (uint32_t)ci->sharingMode);
+        append_u32(dst, (uint32_t)ci->flags);
+        append_u64(dst, opaque_addr);
+    } else {
+        append_u8(dst, SMCL_OP_CREATE_BUFFER);
+        append_u64(dst, (uint64_t)(uintptr_t)buf);
+        append_u64(dst, ci->size);
+        append_u32(dst, (uint32_t)u);
+        append_u32(dst, (uint32_t)ci->sharingMode);
+    }
+}
+
+static void add_bda_range_locked(VkDeviceMemory mem, VkDeviceSize lo, VkDeviceSize hi) {
+    if (!mem || hi <= lo) return;
+    auto& v = g_cl.mem_bda_ranges[mem];
+    for (auto& rg : v) {
+        if (lo <= rg.second && hi >= rg.first) {
+            if (lo < rg.first) rg.first = lo;
+            if (hi > rg.second) rg.second = hi;
+            return;
+        }
+    }
+    v.push_back({lo, hi});
+}
+
+void sm_calllog_on_bind_sparse(uint32_t bind_info_cnt, const VkBindSparseInfo* infos) {
+    if (!g_sm_calllog_enabled || !infos || bind_info_cnt == 0u) return;
+    std::lock_guard<std::mutex> lk(g_cl.mtx);
+    bool any_work = false;
+    for (uint32_t i = 0; i < bind_info_cnt; ++i) {
+        if (infos[i].bufferBindCount || infos[i].imageOpaqueBindCount || infos[i].imageBindCount) {
+            any_work = true;
+            break;
+        }
+    }
+    if (!any_work) return;
+    auto& dst = obj_sink_locked();
+    append_u8(dst, SMCL_OP_QUEUE_BIND_SPARSE);
+    append_u32(dst, bind_info_cnt);
+    for (uint32_t i = 0; i < bind_info_cnt; ++i) {
+        const auto& bi = infos[i];
+        append_u32(dst, bi.bufferBindCount);
+        for (uint32_t j = 0; j < bi.bufferBindCount; ++j) {
+            const auto& bb = bi.pBufferBinds[j];
+            append_u64(dst, (uint64_t)(uintptr_t)bb.buffer);
+            append_u32(dst, bb.bindCount);
+            for (uint32_t k = 0; k < bb.bindCount; ++k) {
+                const auto& b = bb.pBinds[k];
+                append_u64(dst, b.resourceOffset);
+                append_u64(dst, b.size);
+                append_u64(dst, (uint64_t)(uintptr_t)b.memory);
+                append_u64(dst, b.memoryOffset);
+                append_u32(dst, (uint32_t)b.flags);
+                if (b.memory && g_cl.hv_mems.count(b.memory) && b.size > 0) {
+                    add_bda_range_locked(b.memory, b.memoryOffset, b.memoryOffset + b.size);
+                }
+            }
+        }
+        append_u32(dst, bi.imageOpaqueBindCount);
+        for (uint32_t j = 0; j < bi.imageOpaqueBindCount; ++j) {
+            const auto& ob = bi.pImageOpaqueBinds[j];
+            append_u64(dst, (uint64_t)(uintptr_t)ob.image);
+            append_u32(dst, ob.bindCount);
+            for (uint32_t k = 0; k < ob.bindCount; ++k) {
+                const auto& b = ob.pBinds[k];
+                append_u64(dst, b.resourceOffset);
+                append_u64(dst, b.size);
+                append_u64(dst, (uint64_t)(uintptr_t)b.memory);
+                append_u64(dst, b.memoryOffset);
+                append_u32(dst, (uint32_t)b.flags);
+            }
+        }
+        append_u32(dst, bi.imageBindCount);
+        for (uint32_t j = 0; j < bi.imageBindCount; ++j) {
+            const auto& ib = bi.pImageBinds[j];
+            append_u64(dst, (uint64_t)(uintptr_t)ib.image);
+            append_u32(dst, ib.bindCount);
+            for (uint32_t k = 0; k < ib.bindCount; ++k) {
+                const auto& b = ib.pBinds[k];
+                append_bytes(dst, &b.subresource, sizeof(VkImageSubresource));
+                append_bytes(dst, &b.offset, sizeof(VkOffset3D));
+                append_bytes(dst, &b.extent, sizeof(VkExtent3D));
+                append_u64(dst, (uint64_t)(uintptr_t)b.memory);
+                append_u64(dst, b.memoryOffset);
+                append_u32(dst, (uint32_t)b.flags);
+            }
+        }
+    }
 }
 
 void sm_calllog_on_bind_buffer_mem(VkBuffer buf, VkDeviceMemory mem, VkBufferUsageFlags usage, VkDeviceSize offset, VkDeviceSize size) {
@@ -908,10 +1062,12 @@ void sm_calllog_on_get_bda(VkBuffer buf, VkDeviceAddress bda) {
     if (!g_sm_calllog_enabled || !buf) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     VkDeviceSize bsz = 0;
+    auto bsit = g_cl.buf_sizes.find(buf);
+    if (bsit != g_cl.buf_sizes.end()) bsz = bsit->second;
     auto bit = g_cl.buf_bindings.find(buf);
     if (bit != g_cl.buf_bindings.end() && bit->second.size > 0) {
-        bsz = bit->second.size;
-        g_cl.mem_bda_ranges[bit->second.mem].push_back({bit->second.off, bit->second.off + bit->second.size});
+        if (bit->second.size > bsz) bsz = bit->second.size;
+        add_bda_range_locked(bit->second.mem, bit->second.off, bit->second.off + bit->second.size);
     }
     if (bda != 0ULL) {
         auto& dst = obj_sink_locked();
@@ -1037,13 +1193,30 @@ void sm_calllog_on_create_buffer_view(VkBufferView bv, const VkBufferViewCreateI
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     g_cl.obj_gen[(uint64_t)(uintptr_t)bv] = ++g_cl.next_obj_gen;
     g_cl.bview_slices[bv] = {ci->buffer, ci->offset, ci->range};
+    uint64_t usage2 = 0ULL;
+    for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(ci->pNext); n; n = n->pNext) {
+        if (n->sType == VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR) {
+            usage2 = reinterpret_cast<const VkBufferUsageFlags2CreateInfoKHR*>(n)->usage;
+            break;
+        }
+    }
     auto& dst = obj_sink_locked();
-    append_u8(dst, SMCL_OP_CREATE_BUF_VIEW);
-    append_u64(dst, (uint64_t)(uintptr_t)bv);
-    append_u64(dst, (uint64_t)(uintptr_t)ci->buffer);
-    append_u32(dst, (uint32_t)ci->format);
-    append_u64(dst, ci->offset);
-    append_u64(dst, ci->range);
+    if (usage2 != 0ULL) {
+        append_u8(dst, SMCL_OP_CREATE_BUF_VIEW_V2);
+        append_u64(dst, (uint64_t)(uintptr_t)bv);
+        append_u64(dst, (uint64_t)(uintptr_t)ci->buffer);
+        append_u32(dst, (uint32_t)ci->format);
+        append_u64(dst, ci->offset);
+        append_u64(dst, ci->range);
+        append_u64(dst, usage2);
+    } else {
+        append_u8(dst, SMCL_OP_CREATE_BUF_VIEW);
+        append_u64(dst, (uint64_t)(uintptr_t)bv);
+        append_u64(dst, (uint64_t)(uintptr_t)ci->buffer);
+        append_u32(dst, (uint32_t)ci->format);
+        append_u64(dst, ci->offset);
+        append_u64(dst, ci->range);
+    }
 }
 
 void sm_calllog_on_create_sampler(VkSampler samp, const VkSamplerCreateInfo* ci) {
@@ -1095,17 +1268,68 @@ void sm_calllog_on_shader_module(uint64_t mod_handle, const uint32_t* code, size
 void sm_calllog_on_create_dsl(VkDescriptorSetLayout dsl, const VkDescriptorSetLayoutCreateInfo* ci) {
     if (!g_sm_calllog_enabled || !dsl || !ci) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
-    auto& dst = obj_sink_locked();
-    append_u8(dst, SMCL_OP_CREATE_DSL);
-    append_u64(dst, (uint64_t)(uintptr_t)dsl);
-    append_u32(dst, (uint32_t)ci->flags);
-    append_u32(dst, ci->bindingCount);
+    const VkDescriptorSetLayoutBindingFlagsCreateInfo* bf = nullptr;
+    const VkMutableDescriptorTypeCreateInfoEXT* mut = nullptr;
+    for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(ci->pNext); n; n = n->pNext) {
+        if (n->sType == VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO)
+            bf = reinterpret_cast<const VkDescriptorSetLayoutBindingFlagsCreateInfo*>(n);
+        else if (n->sType == VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT)
+            mut = reinterpret_cast<const VkMutableDescriptorTypeCreateInfoEXT*>(n);
+    }
+    bool any_immut = false;
     for (uint32_t i = 0; i < ci->bindingCount; ++i) {
         const auto& b = ci->pBindings[i];
-        append_u32(dst, b.binding);
-        append_u32(dst, (uint32_t)b.descriptorType);
-        append_u32(dst, b.descriptorCount);
-        append_u32(dst, (uint32_t)b.stageFlags);
+        if (b.pImmutableSamplers && b.descriptorCount > 0 &&
+            (b.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER || b.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)) {
+            any_immut = true;
+            break;
+        }
+    }
+    bool need_v2 = any_immut || (bf && bf->bindingCount > 0 && bf->pBindingFlags) ||
+                   (mut && mut->mutableDescriptorTypeListCount > 0 && mut->pMutableDescriptorTypeLists);
+    auto& dst = obj_sink_locked();
+    if (need_v2) {
+        append_u8(dst, SMCL_OP_CREATE_DSL_V2);
+        append_u64(dst, (uint64_t)(uintptr_t)dsl);
+        append_u32(dst, (uint32_t)ci->flags);
+        append_u32(dst, ci->bindingCount);
+        for (uint32_t i = 0; i < ci->bindingCount; ++i) {
+            const auto& b = ci->pBindings[i];
+            append_u32(dst, b.binding);
+            append_u32(dst, (uint32_t)b.descriptorType);
+            append_u32(dst, b.descriptorCount);
+            append_u32(dst, (uint32_t)b.stageFlags);
+            bool has_is = (b.pImmutableSamplers && b.descriptorCount > 0 &&
+                (b.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER || b.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER));
+            append_u8(dst, has_is ? 1u : 0u);
+            if (has_is) {
+                for (uint32_t k = 0; k < b.descriptorCount; ++k)
+                    append_u64(dst, (uint64_t)(uintptr_t)b.pImmutableSamplers[k]);
+            }
+        }
+        uint32_t bfc = (bf && bf->pBindingFlags) ? bf->bindingCount : 0u;
+        append_u32(dst, bfc);
+        for (uint32_t i = 0; i < bfc; ++i) append_u32(dst, (uint32_t)bf->pBindingFlags[i]);
+        uint32_t mlc = (mut && mut->pMutableDescriptorTypeLists) ? mut->mutableDescriptorTypeListCount : 0u;
+        append_u32(dst, mlc);
+        for (uint32_t i = 0; i < mlc; ++i) {
+            const auto& ml = mut->pMutableDescriptorTypeLists[i];
+            uint32_t tc = ml.pDescriptorTypes ? ml.descriptorTypeCount : 0u;
+            append_u32(dst, tc);
+            for (uint32_t k = 0; k < tc; ++k) append_u32(dst, (uint32_t)ml.pDescriptorTypes[k]);
+        }
+    } else {
+        append_u8(dst, SMCL_OP_CREATE_DSL);
+        append_u64(dst, (uint64_t)(uintptr_t)dsl);
+        append_u32(dst, (uint32_t)ci->flags);
+        append_u32(dst, ci->bindingCount);
+        for (uint32_t i = 0; i < ci->bindingCount; ++i) {
+            const auto& b = ci->pBindings[i];
+            append_u32(dst, b.binding);
+            append_u32(dst, (uint32_t)b.descriptorType);
+            append_u32(dst, b.descriptorCount);
+            append_u32(dst, (uint32_t)b.stageFlags);
+        }
     }
 }
 
@@ -1297,6 +1521,7 @@ void sm_calllog_on_create_gfx_pipe(VkPipeline pipe, const VkGraphicsPipelineCrea
     const VkPipelineRasterizationDepthClipStateCreateInfoEXT* dclip = nullptr;
     const VkPipelineRasterizationProvokingVertexStateCreateInfoEXT* pvert = nullptr;
     const VkPipelineRasterizationLineStateCreateInfoEXT* lstate = nullptr;
+    const VkPipelineRasterizationConservativeStateCreateInfoEXT* crast = nullptr;
     if (ci->pRasterizationState) {
         for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(ci->pRasterizationState->pNext); n; n = n->pNext) {
             if (n->sType == VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT)
@@ -1305,6 +1530,15 @@ void sm_calllog_on_create_gfx_pipe(VkPipeline pipe, const VkGraphicsPipelineCrea
                 pvert = reinterpret_cast<const VkPipelineRasterizationProvokingVertexStateCreateInfoEXT*>(n);
             else if (n->sType == VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT)
                 lstate = reinterpret_cast<const VkPipelineRasterizationLineStateCreateInfoEXT*>(n);
+            else if (n->sType == VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT)
+                crast = reinterpret_cast<const VkPipelineRasterizationConservativeStateCreateInfoEXT*>(n);
+        }
+    }
+    const VkPipelineFragmentShadingRateStateCreateInfoKHR* fsr = nullptr;
+    for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(ci->pNext); n; n = n->pNext) {
+        if (n->sType == VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR) {
+            fsr = reinterpret_cast<const VkPipelineFragmentShadingRateStateCreateInfoKHR*>(n);
+            break;
         }
     }
     const VkPipelineViewportDepthClipControlCreateInfoEXT* vp_dcc = nullptr;
@@ -1324,6 +1558,8 @@ void sm_calllog_on_create_gfx_pipe(VkPipeline pipe, const VkGraphicsPipelineCrea
     if (vp_dcc) ext_mask |= (1u << 5);
     ext_mask |= (1u << 6); // always include viewMask + vpCount + scCount
     if (lstate) ext_mask |= (1u << 7);
+    if (crast) ext_mask |= (1u << 8);
+    if (fsr) ext_mask |= (1u << 9);
     append_u32(dst, ext_mask);
     if (ext_mask & (1u << 0)) {
         VkPipelineMultisampleStateCreateInfo ms = *ci->pMultisampleState;
@@ -1355,6 +1591,16 @@ void sm_calllog_on_create_gfx_pipe(VkPipeline pipe, const VkGraphicsPipelineCrea
         append_u32(dst, lstate->lineStippleFactor);
         append_u32(dst, (uint32_t)lstate->lineStipplePattern);
     }
+    if (ext_mask & (1u << 8)) {
+        append_u32(dst, (uint32_t)crast->conservativeRasterizationMode);
+        append_bytes(dst, &crast->extraPrimitiveOverestimationSize, sizeof(float));
+    }
+    if (ext_mask & (1u << 9)) {
+        append_u32(dst, fsr->fragmentSize.width);
+        append_u32(dst, fsr->fragmentSize.height);
+        append_u32(dst, (uint32_t)fsr->combinerOps[0]);
+        append_u32(dst, (uint32_t)fsr->combinerOps[1]);
+    }
 }
 
 void sm_calllog_on_create_comp_pipe(VkPipeline pipe, const VkComputePipelineCreateInfo* ci) {
@@ -1370,21 +1616,44 @@ void sm_calllog_on_create_comp_pipe(VkPipeline pipe, const VkComputePipelineCrea
     else g_cl.bda_pipes.erase(pipe);
 }
 
-void sm_calllog_on_alloc_ds(VkDescriptorSet ds, VkDescriptorSetLayout dsl) {
+void sm_calllog_on_alloc_ds(VkDescriptorSet ds, VkDescriptorSetLayout dsl, uint32_t var_desc_cnt) {
     if (!g_sm_calllog_enabled || !ds || !dsl) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     g_cl.ds_write_hashes.erase(ds);
     g_cl.ds_bufs.erase(ds);
     g_cl.ds_imgs.erase(ds);
     auto& dst = obj_sink_locked();
-    append_u8(dst, SMCL_OP_ALLOC_DS);
-    append_u64(dst, (uint64_t)(uintptr_t)ds);
-    append_u64(dst, (uint64_t)(uintptr_t)dsl);
+    if (var_desc_cnt > 0u) {
+        append_u8(dst, SMCL_OP_ALLOC_DS_V2);
+        append_u64(dst, (uint64_t)(uintptr_t)ds);
+        append_u64(dst, (uint64_t)(uintptr_t)dsl);
+        append_u32(dst, var_desc_cnt);
+    } else {
+        append_u8(dst, SMCL_OP_ALLOC_DS);
+        append_u64(dst, (uint64_t)(uintptr_t)ds);
+        append_u64(dst, (uint64_t)(uintptr_t)dsl);
+    }
 }
 
-void sm_calllog_on_update_ds(uint32_t write_cnt, const VkWriteDescriptorSet* writes) {
-    if (!g_sm_calllog_enabled || !writes || write_cnt == 0) return;
+static bool buf_is_hv_locked(VkBuffer b) {
+    if (!b) return false;
+    auto it = g_cl.buf_bindings.find(b);
+    return it != g_cl.buf_bindings.end() && g_cl.hv_mems.count(it->second.mem) != 0;
+}
+
+static bool iview_is_hv_locked(VkImageView iv) {
+    if (!iv) return false;
+    auto vit = g_cl.iview_imgs.find(iv);
+    if (vit == g_cl.iview_imgs.end() || !vit->second) return false;
+    auto iit = g_cl.img_bindings.find(vit->second);
+    return iit != g_cl.img_bindings.end() && g_cl.hv_mems.count(iit->second.mem) != 0;
+}
+
+void sm_calllog_on_update_ds(uint32_t write_cnt, const VkWriteDescriptorSet* writes, uint32_t copy_cnt, const VkCopyDescriptorSet* copies) {
+    if (!g_sm_calllog_enabled) return;
+    if ((!writes || write_cnt == 0) && (!copies || copy_cnt == 0)) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
+    if (writes && write_cnt > 0) {
     std::vector<uint32_t> keep;
     keep.reserve(write_cnt);
     auto get_kind = [](const VkWriteDescriptorSet& w) -> uint8_t {
@@ -1414,6 +1683,7 @@ void sm_calllog_on_update_ds(uint32_t write_cnt, const VkWriteDescriptorSet* wri
     for (uint32_t i = 0; i < write_cnt; ++i) {
         const auto& w = writes[i];
         uint8_t kind = get_kind(w);
+        if (kind == 0) continue;
         // Generation-tagged per-element deduplication: 100% immune to handle reuse and overlapping array writes!
         auto& hmap = g_cl.ds_write_hashes[w.dstSet];
         bool all_same = (w.descriptorCount > 0);
@@ -1444,7 +1714,7 @@ void sm_calllog_on_update_ds(uint32_t write_cnt, const VkWriteDescriptorSet* wri
         if (all_same) continue;
         keep.push_back(i);
     }
-    if (keep.empty()) return;
+    if (!keep.empty()) {
     auto& dst = obj_sink_locked();
     append_u8(dst, SMCL_OP_UPDATE_DS);
     append_u32(dst, (uint32_t)keep.size());
@@ -1466,7 +1736,7 @@ void sm_calllog_on_update_ds(uint32_t write_cnt, const VkWriteDescriptorSet* wri
                 append_u64(dst, w.pBufferInfo[k].offset);
                 append_u64(dst, w.pBufferInfo[k].range);
                 uint64_t dk = ((uint64_t)w.dstBinding << 32) | (uint64_t)(w.dstArrayElement + k);
-                if (w.pBufferInfo[k].buffer) {
+                if (w.pBufferInfo[k].buffer && (is_dyn || buf_is_hv_locked(w.pBufferInfo[k].buffer))) {
                     dmap[dk] = {w.pBufferInfo[k].buffer, w.pBufferInfo[k].offset, w.pBufferInfo[k].range, is_dyn};
                 } else {
                     dmap.erase(dk);
@@ -1479,7 +1749,7 @@ void sm_calllog_on_update_ds(uint32_t write_cnt, const VkWriteDescriptorSet* wri
                 append_u64(dst, (uint64_t)(uintptr_t)w.pImageInfo[k].imageView);
                 append_u32(dst, (uint32_t)w.pImageInfo[k].imageLayout);
                 uint64_t dk = ((uint64_t)w.dstBinding << 32) | (uint64_t)(w.dstArrayElement + k);
-                if (w.pImageInfo[k].imageView) imap[dk] = w.pImageInfo[k].imageView;
+                if (w.pImageInfo[k].imageView && iview_is_hv_locked(w.pImageInfo[k].imageView)) imap[dk] = w.pImageInfo[k].imageView;
                 else imap.erase(dk);
             }
         } else if (kind == 3) {
@@ -1488,10 +1758,65 @@ void sm_calllog_on_update_ds(uint32_t write_cnt, const VkWriteDescriptorSet* wri
                 append_u64(dst, (uint64_t)(uintptr_t)w.pTexelBufferView[k]);
                 uint64_t dk = ((uint64_t)w.dstBinding << 32) | (uint64_t)(w.dstArrayElement + k);
                 auto bvit = g_cl.bview_slices.find(w.pTexelBufferView[k]);
-                if (bvit != g_cl.bview_slices.end() && bvit->second.buf) {
+                if (bvit != g_cl.bview_slices.end() && bvit->second.buf && buf_is_hv_locked(bvit->second.buf)) {
                     dmap[dk] = {bvit->second.buf, bvit->second.off, bvit->second.range, false};
                 } else {
                     dmap.erase(dk);
+                }
+            }
+        }
+    }
+    } // !keep.empty()
+    } // writes
+    if (copies && copy_cnt > 0) {
+        auto& dst = obj_sink_locked();
+        append_u8(dst, SMCL_OP_COPY_DS);
+        append_u32(dst, copy_cnt);
+        for (uint32_t i = 0; i < copy_cnt; ++i) {
+            const auto& cp = copies[i];
+            append_u64(dst, (uint64_t)(uintptr_t)cp.srcSet);
+            append_u32(dst, cp.srcBinding);
+            append_u32(dst, cp.srcArrayElement);
+            append_u64(dst, (uint64_t)(uintptr_t)cp.dstSet);
+            append_u32(dst, cp.dstBinding);
+            append_u32(dst, cp.dstArrayElement);
+            append_u32(dst, cp.descriptorCount);
+            // Snapshot src values before mutating dst maps (safe against unordered_map rehash and srcSet==dstSet!)
+            for (uint32_t k = 0; k < cp.descriptorCount; ++k) {
+                uint64_t sk = ((uint64_t)cp.srcBinding << 32) | (uint64_t)(cp.srcArrayElement + k);
+                uint64_t dk = ((uint64_t)cp.dstBinding << 32) | (uint64_t)(cp.dstArrayElement + k);
+                auto hit = g_cl.ds_write_hashes.find(cp.dstSet);
+                if (hit != g_cl.ds_write_hashes.end()) {
+                    auto shit = g_cl.ds_write_hashes.find(cp.srcSet);
+                    if (shit != g_cl.ds_write_hashes.end()) {
+                        auto se = shit->second.find(sk);
+                        if (se != shit->second.end()) { uint64_t sv = se->second; hit->second[dk] = sv; }
+                        else hit->second.erase(dk);
+                    } else {
+                        hit->second.erase(dk);
+                    }
+                }
+                auto sbit = g_cl.ds_bufs.find(cp.srcSet);
+                if (sbit != g_cl.ds_bufs.end()) {
+                    auto se = sbit->second.find(sk);
+                    if (se != sbit->second.end()) {
+                        CallLogState::DsBufEntry sv = se->second;
+                        g_cl.ds_bufs[cp.dstSet][dk] = sv;
+                    } else {
+                        auto db = g_cl.ds_bufs.find(cp.dstSet);
+                        if (db != g_cl.ds_bufs.end()) db->second.erase(dk);
+                    }
+                }
+                auto siit = g_cl.ds_imgs.find(cp.srcSet);
+                if (siit != g_cl.ds_imgs.end()) {
+                    auto se = siit->second.find(sk);
+                    if (se != siit->second.end()) {
+                        VkImageView sv = se->second;
+                        g_cl.ds_imgs[cp.dstSet][dk] = sv;
+                    } else {
+                        auto di = g_cl.ds_imgs.find(cp.dstSet);
+                        if (di != g_cl.ds_imgs.end()) di->second.erase(dk);
+                    }
                 }
             }
         }
@@ -1504,6 +1829,7 @@ void sm_calllog_on_update_ds(uint32_t write_cnt, const VkWriteDescriptorSet* wri
 void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize offset, VkDeviceSize size) {
     if (!g_sm_calllog_enabled || !mem || !host_ptr) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
+    g_cl.hv_mems.insert(mem);
     if (size == VK_WHOLE_SIZE) {
         auto it = g_cl.alloc_sizes.find(mem);
         size = (it != g_cl.alloc_sizes.end() && it->second > offset) ? (it->second - offset) : 0;
@@ -1528,11 +1854,11 @@ void sm_calllog_on_unmap_memory(VkDeviceMemory mem) {
     }
 }
 
-void sm_calllog_on_copy_buf(SmCommandBuffer* /*scb*/, SmBuffer* src, SmBuffer* dst, uint32_t region_cnt, const VkBufferCopy* regions) {
+void sm_calllog_on_copy_buf(SmCommandBuffer* scb, SmBuffer* src, SmBuffer* dst, uint32_t region_cnt, const VkBufferCopy* regions) {
     if (!g_sm_calllog_enabled || !src || !dst || !regions || region_cnt == 0) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     if (!g_cl.recording) return;
-    auto& s = active_sink_locked();
+    auto& s = active_sink_locked(scb);
     append_u8(s, SMCL_OP_COPY_BUF);
     append_u64(s, (uint64_t)(uintptr_t)src->real_buf);
     append_u64(s, (uint64_t)(uintptr_t)dst->real_buf);
@@ -1544,11 +1870,11 @@ void sm_calllog_on_copy_buf(SmCommandBuffer* /*scb*/, SmBuffer* src, SmBuffer* d
     }
 }
 
-void sm_calllog_on_copy_buf_to_img(SmCommandBuffer* /*scb*/, SmBuffer* src, SmImage* dst, uint32_t region_cnt, const VkBufferImageCopy* regions) {
+void sm_calllog_on_copy_buf_to_img(SmCommandBuffer* scb, SmBuffer* src, SmImage* dst, uint32_t region_cnt, const VkBufferImageCopy* regions) {
     if (!g_sm_calllog_enabled || !src || !dst || !regions || region_cnt == 0) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     if (!g_cl.recording) return;
-    auto& s = active_sink_locked();
+    auto& s = active_sink_locked(scb);
     append_u8(s, SMCL_OP_COPY_BUF_TO_IMG);
     append_u64(s, (uint64_t)(uintptr_t)src->real_buf);
     append_u64(s, (uint64_t)(uintptr_t)dst->real_img);
@@ -1652,6 +1978,34 @@ void sm_calllog_register_cb(SmCommandBuffer* scb, const std::vector<SmSecCmd>& c
                         meta.slices.push_back({cur_vb[b], cur_vb_off[b], has_sz ? cur_vb_size[b] : 0ull, has_sz});
                     }
                 }
+                break;
+            case SmSecCmd::DRAW_IND_CNT:
+            case SmSecCmd::DRAW_IDX_IND_CNT:
+                meta.has_gpu_work = true;
+                if (c.h[0]) meta.slices.push_back({(VkBuffer)(uintptr_t)c.h[0], c.off[0], (VkDeviceSize)std::max(1u, c.u[0]) * std::max(16u, c.u[1]), true});
+                if (c.h[1]) meta.slices.push_back({(VkBuffer)(uintptr_t)c.h[1], c.off[1], 4ull, true});
+                if (cur_ib) meta.slices.push_back({cur_ib, cur_ib_off, 0ull, false});
+                for (uint32_t b = 0; b < 16; ++b) {
+                    if ((cur_vb_mask & (1u << b)) && cur_vb[b]) {
+                        bool has_sz = (cur_vb_size[b] > 0 && cur_vb_size[b] != VK_WHOLE_SIZE);
+                        meta.slices.push_back({cur_vb[b], cur_vb_off[b], has_sz ? cur_vb_size[b] : 0ull, has_sz});
+                    }
+                }
+                break;
+            case SmSecCmd::DRAW_MESH_TASKS:
+                meta.has_gpu_work = true;
+                break;
+            case SmSecCmd::DRAW_MESH_TASKS_IND:
+                meta.has_gpu_work = true;
+                if (c.h[0]) meta.slices.push_back({(VkBuffer)(uintptr_t)c.h[0], c.off[0], (VkDeviceSize)std::max(1u, c.u[0]) * std::max(12u, c.u[1]), true});
+                break;
+            case SmSecCmd::DRAW_MESH_TASKS_IND_CNT:
+                meta.has_gpu_work = true;
+                if (c.h[0]) meta.slices.push_back({(VkBuffer)(uintptr_t)c.h[0], c.off[0], (VkDeviceSize)std::max(1u, c.u[0]) * std::max(12u, c.u[1]), true});
+                if (c.h[1]) meta.slices.push_back({(VkBuffer)(uintptr_t)c.h[1], c.off[1], 4ull, true});
+                break;
+            case SmSecCmd::BEGIN_COND_REND:
+                if (c.h[0]) meta.slices.push_back({(VkBuffer)(uintptr_t)c.h[0], c.off[0], 4ull, true});
                 break;
             case SmSecCmd::DISPATCH_IND:
                 meta.has_gpu_work = true;
@@ -1784,11 +2138,20 @@ void sm_calllog_register_cb(SmCommandBuffer* scb, const std::vector<SmSecCmd>& c
     g_cl.cb_meta[scb] = std::move(meta);
 }
 
-void sm_calllog_on_begin_rendering(SmCommandBuffer* /*scb*/, const VkRenderingInfo* ri) {
+void sm_calllog_on_reset_cb(SmCommandBuffer* scb) {
+    if (!g_sm_calllog_enabled || !scb) return;
+    std::lock_guard<std::mutex> lk(g_cl.mtx);
+    g_cl.cb_blobs.erase(scb);
+    g_cl.cb_meta.erase(scb);
+}
+
+void sm_calllog_on_begin_rendering(SmCommandBuffer* scb, const VkRenderingInfo* ri) {
     if (!g_sm_calllog_enabled || !ri) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     if (!g_cl.recording) return;
+    if (g_cl.in_rp_block && g_cl.rp_owner != scb) return;
     g_cl.in_rp_block = true;
+    g_cl.rp_owner = scb;
     g_cl.active_rp_buf.clear();
     append_u8(g_cl.active_rp_buf, SMCL_OP_BEGIN_RENDERING);
     append_u32(g_cl.active_rp_buf, ri->renderArea.extent.width);
@@ -1796,10 +2159,10 @@ void sm_calllog_on_begin_rendering(SmCommandBuffer* /*scb*/, const VkRenderingIn
     append_u32(g_cl.active_rp_buf, ri->colorAttachmentCount);
 }
 
-void sm_calllog_on_end_rendering(SmCommandBuffer* /*scb*/) {
+void sm_calllog_on_end_rendering(SmCommandBuffer* scb) {
     if (!g_sm_calllog_enabled) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
-    if (!g_cl.in_rp_block) return;
+    if (!g_cl.in_rp_block || g_cl.rp_owner != scb) return;
     append_u8(g_cl.active_rp_buf, SMCL_OP_END_RENDERING);
     Hash128 h = hash128(g_cl.active_rp_buf.data(), g_cl.active_rp_buf.size());
     uint64_t bh = h.h0 ^ h.h1;
@@ -1814,23 +2177,24 @@ void sm_calllog_on_end_rendering(SmCommandBuffer* /*scb*/) {
     g_cl.cur_rp_blocks.push_back({bh});
     g_cl.active_rp_buf.clear();
     g_cl.in_rp_block = false;
+    g_cl.rp_owner = nullptr;
 }
 
-void sm_calllog_on_bind_pipe(SmCommandBuffer* /*scb*/, VkPipelineBindPoint bp, VkPipeline pipe) {
+void sm_calllog_on_bind_pipe(SmCommandBuffer* scb, VkPipelineBindPoint bp, VkPipeline pipe) {
     if (!g_sm_calllog_enabled) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     if (!g_cl.recording) return;
-    auto& s = active_sink_locked();
+    auto& s = active_sink_locked(scb);
     append_u8(s, SMCL_OP_BIND_PIPE);
     append_u8(s, (uint8_t)bp);
     append_u64(s, (uint64_t)(uintptr_t)pipe);
 }
 
-void sm_calllog_on_draw(SmCommandBuffer* /*scb*/, uint8_t op, uint32_t a, uint32_t b, uint32_t c, int32_t d, uint32_t e, uint64_t ind_buf, uint64_t ind_off) {
+void sm_calllog_on_draw(SmCommandBuffer* scb, uint8_t op, uint32_t a, uint32_t b, uint32_t c, int32_t d, uint32_t e, uint64_t ind_buf, uint64_t ind_off) {
     if (!g_sm_calllog_enabled) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     if (!g_cl.recording) return;
-    auto& s = active_sink_locked();
+    auto& s = active_sink_locked(scb);
     append_u8(s, op);
     append_u32(s, a); append_u32(s, b); append_u32(s, c); append_i32(s, d); append_u32(s, e);
     if (op == SMCL_OP_DRAW_IND || op == SMCL_OP_DRAW_IDX_IND) {
@@ -1840,11 +2204,11 @@ void sm_calllog_on_draw(SmCommandBuffer* /*scb*/, uint8_t op, uint32_t a, uint32
     g_cl.frame_draws++;
 }
 
-void sm_calllog_on_dispatch(SmCommandBuffer* /*scb*/, uint32_t gx, uint32_t gy, uint32_t gz, uint64_t ind_buf, uint64_t ind_off) {
+void sm_calllog_on_dispatch(SmCommandBuffer* scb, uint32_t gx, uint32_t gy, uint32_t gz, uint64_t ind_buf, uint64_t ind_off) {
     if (!g_sm_calllog_enabled) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     if (!g_cl.recording) return;
-    auto& s = active_sink_locked();
+    auto& s = active_sink_locked(scb);
     if (ind_buf) {
         append_u8(s, SMCL_OP_DISPATCH_IND);
         append_u64(s, ind_buf);
@@ -1864,7 +2228,7 @@ void sm_calllog_on_submit(SmDevice* /*dev*/, SmCommandBuffer* const* cbs, uint32
     uint64_t st0 = cl_now_us();
     auto emit_exact_copy_slice = [&](VkBuffer buf, VkDeviceSize boff, VkDeviceSize bsz,
                                      std::unordered_map<VkDeviceMemory, std::vector<std::pair<size_t, size_t>>>& per_mem) {
-        if (bsz == 0 || bsz > 64ull * 1024ull * 1024ull) return;
+        if (bsz == 0 || bsz > 512ull * 1024ull * 1024ull) return;
         auto bit = g_cl.buf_bindings.find(buf);
         if (bit == g_cl.buf_bindings.end()) return;
         const auto& bb = bit->second;
@@ -1900,116 +2264,123 @@ void sm_calllog_on_submit(SmDevice* /*dev*/, SmCommandBuffer* const* cbs, uint32
         g_cl.frame_buf_delta_bytes += sz;
     };
 
+    // Batch all HOST_VISIBLE memory range scans ONCE per vkQueueSubmit across all CBs in the batch!
+    // Per Vulkan spec, CPU memory writes are only visible at vkQueueSubmit entry (never between CBs of one submit).
+    std::unordered_map<VkDeviceMemory, std::vector<std::pair<size_t, size_t>>> per_mem;
+    auto add_buf_range = [&](VkBuffer buf, VkDeviceSize boff, VkDeviceSize bsz, bool bounded) {
+        auto bit = g_cl.buf_bindings.find(buf);
+        if (bit == g_cl.buf_bindings.end()) return;
+        const auto& bb = bit->second;
+        auto mpit = g_cl.mapped.find(bb.mem);
+        if (mpit == g_cl.mapped.end() || !mpit->second.host_ptr) return;
+        const auto& r = mpit->second;
+        VkDeviceSize abs_lo = bb.off + boff;
+        VkDeviceSize abs_hi = (bounded && bsz != VK_WHOLE_SIZE)
+            ? std::min<VkDeviceSize>(bb.off + bb.size, abs_lo + bsz)
+            : (bb.off + bb.size);
+        if (abs_hi <= r.offset || abs_lo >= r.offset + r.size) return;
+        size_t lo = (abs_lo > r.offset) ? (size_t)(abs_lo - r.offset) : 0u;
+        size_t hi = (size_t)std::min<VkDeviceSize>(abs_hi - r.offset, r.size);
+        if (lo < hi) per_mem[bb.mem].push_back({lo, hi});
+    };
+    auto add_img_range = [&](VkImage img) {
+        auto iit = g_cl.img_bindings.find(img);
+        if (iit == g_cl.img_bindings.end()) return;
+        const auto& ib = iit->second;
+        auto mpit = g_cl.mapped.find(ib.mem);
+        if (mpit == g_cl.mapped.end() || !mpit->second.host_ptr) return;
+        const auto& r = mpit->second;
+        VkDeviceSize abs_lo = ib.off, abs_hi = ib.off + ib.size;
+        if (abs_hi <= r.offset || abs_lo >= r.offset + r.size) return;
+        size_t lo = (abs_lo > r.offset) ? (size_t)(abs_lo - r.offset) : 0u;
+        size_t hi = (size_t)std::min<VkDeviceSize>(abs_hi - r.offset, r.size);
+        if (lo < hi) per_mem[ib.mem].push_back({lo, hi});
+    };
+    auto add_iv_range = [&](VkImageView iv) {
+        auto vit = g_cl.iview_imgs.find(iv);
+        if (vit != g_cl.iview_imgs.end() && vit->second) add_img_range(vit->second);
+    };
+
+    bool any_bda_pipe = false;
+    std::unordered_set<VkDescriptorSet> scanned_static_ds;
     for (uint32_t i = 0; i < count; ++i) {
         auto mit = g_cl.cb_meta.find(cbs[i]);
-        if (mit != g_cl.cb_meta.end()) {
-            const auto& m = mit->second;
-            std::unordered_map<VkDeviceMemory, std::vector<std::pair<size_t, size_t>>> per_mem;
-            auto add_buf_range = [&](VkBuffer buf, VkDeviceSize boff, VkDeviceSize bsz, bool bounded) {
-                auto bit = g_cl.buf_bindings.find(buf);
-                if (bit == g_cl.buf_bindings.end()) return;
-                const auto& bb = bit->second;
-                auto mpit = g_cl.mapped.find(bb.mem);
-                if (mpit == g_cl.mapped.end() || !mpit->second.host_ptr) return;
-                const auto& r = mpit->second;
-                VkDeviceSize abs_lo = bb.off + boff;
-                VkDeviceSize abs_hi = (bounded && bsz != VK_WHOLE_SIZE)
-                    ? std::min<VkDeviceSize>(bb.off + bb.size, abs_lo + bsz)
-                    : (bb.off + bb.size);
-                if (abs_hi <= r.offset || abs_lo >= r.offset + r.size) return;
-                size_t lo = (abs_lo > r.offset) ? (size_t)(abs_lo - r.offset) : 0u;
-                size_t hi = (size_t)std::min<VkDeviceSize>(abs_hi - r.offset, r.size);
-                if (lo < hi) per_mem[bb.mem].push_back({lo, hi});
-            };
-            auto add_img_range = [&](VkImage img) {
-                auto iit = g_cl.img_bindings.find(img);
-                if (iit == g_cl.img_bindings.end()) return;
-                const auto& ib = iit->second;
-                auto mpit = g_cl.mapped.find(ib.mem);
-                if (mpit == g_cl.mapped.end() || !mpit->second.host_ptr) return;
-                const auto& r = mpit->second;
-                VkDeviceSize abs_lo = ib.off, abs_hi = ib.off + ib.size;
-                if (abs_hi <= r.offset || abs_lo >= r.offset + r.size) return;
-                size_t lo = (abs_lo > r.offset) ? (size_t)(abs_lo - r.offset) : 0u;
-                size_t hi = (size_t)std::min<VkDeviceSize>(abs_hi - r.offset, r.size);
-                if (lo < hi) per_mem[ib.mem].push_back({lo, hi});
-            };
-            auto add_iv_range = [&](VkImageView iv) {
-                auto vit = g_cl.iview_imgs.find(iv);
-                if (vit != g_cl.iview_imgs.end() && vit->second) add_img_range(vit->second);
-            };
-            // 1. Exact submit-time staging copy slices (exact VkFormat byte size!)
-            for (const auto& cs : m.copy_buf_slices) emit_exact_copy_slice(cs.buf, cs.off, cs.size, per_mem);
-            for (const auto& ci : m.copy_img_slices) {
-                auto fit = g_cl.img_formats.find(ci.dst);
-                VkFormat fmt = (fit != g_cl.img_formats.end()) ? fit->second : VK_FORMAT_R8G8B8A8_UNORM;
-                uint32_t rw = ci.reg.bufferRowLength ? ci.reg.bufferRowLength : ci.reg.imageExtent.width;
-                uint32_t rh = ci.reg.bufferImageHeight ? ci.reg.bufferImageHeight : ci.reg.imageExtent.height;
-                VkDeviceSize exact_sz = cl_vk_format_copy_bytes(fmt, rw, rh, ci.reg.imageExtent.depth, ci.reg.imageSubresource.layerCount);
-                emit_exact_copy_slice(ci.src, ci.reg.bufferOffset, exact_sz, per_mem);
-            }
-            for (VkImage im : m.img_binds) add_img_range(im);
-            // 2. Exact GPU-work bound buffer / descriptor / HOST_VISIBLE image / texel-buffer / app-BDA slices
-            if (m.has_gpu_work) {
-                for (const auto& sl : m.slices) add_buf_range(sl.buf, sl.off, sl.size, sl.bounded);
-                for (const auto& dv : m.draw_idx_vbs) {
-                    // Only inspect if VB is HOST_VISIBLE; bound via HOST_VISIBLE IB min/max index when available!
-                    auto vbit = g_cl.buf_bindings.find(dv.vb);
-                    if (vbit == g_cl.buf_bindings.end() || !g_cl.mapped.count(vbit->second.mem)) continue;
-                    bool bounded_ok = false;
-                    if (dv.ib && dv.idx_cnt > 0 && dv.idx_cnt <= 262144u && dv.vb_stride > 0) {
-                        auto ibit = g_cl.buf_bindings.find(dv.ib);
-                        if (ibit != g_cl.buf_bindings.end()) {
-                            auto imp = g_cl.mapped.find(ibit->second.mem);
-                            if (imp != g_cl.mapped.end() && imp->second.host_ptr) {
-                                VkDeviceSize es = (dv.ib_type == VK_INDEX_TYPE_UINT16) ? 2ull : 4ull;
-                                VkDeviceSize ib_abs = ibit->second.off + dv.ib_off + (uint64_t)dv.first_idx * es;
-                                VkDeviceSize ib_bytes = (uint64_t)dv.idx_cnt * es;
-                                if (ib_abs >= imp->second.offset && ib_abs + ib_bytes <= imp->second.offset + imp->second.size) {
-                                    const uint8_t* ip = imp->second.host_ptr + (ib_abs - imp->second.offset);
-                                    uint32_t mn = 0xFFFFFFFFu, mx = 0u;
-                                    if (es == 2ull) {
-                                        const uint16_t* p16 = reinterpret_cast<const uint16_t*>(ip);
-                                        for (uint32_t k = 0; k < dv.idx_cnt; ++k) {
-                                            uint32_t v = p16[k];
-                                            if (v == 0xFFFFu) continue;
-                                            if (v < mn) mn = v;
-                                            if (v > mx) mx = v;
-                                        }
-                                    } else {
-                                        const uint32_t* p32 = reinterpret_cast<const uint32_t*>(ip);
-                                        for (uint32_t k = 0; k < dv.idx_cnt; ++k) {
-                                            uint32_t v = p32[k];
-                                            if (v == 0xFFFFFFFFu) continue;
-                                            if (v < mn) mn = v;
-                                            if (v > mx) mx = v;
-                                        }
+        if (mit == g_cl.cb_meta.end()) continue;
+        const auto& m = mit->second;
+        // 1. Exact submit-time staging copy slices (exact VkFormat byte size!)
+        for (const auto& cs : m.copy_buf_slices) emit_exact_copy_slice(cs.buf, cs.off, cs.size, per_mem);
+        for (const auto& ci : m.copy_img_slices) {
+            auto fit = g_cl.img_formats.find(ci.dst);
+            VkFormat fmt = (fit != g_cl.img_formats.end()) ? fit->second : VK_FORMAT_R8G8B8A8_UNORM;
+            uint32_t rw = ci.reg.bufferRowLength ? ci.reg.bufferRowLength : ci.reg.imageExtent.width;
+            uint32_t rh = ci.reg.bufferImageHeight ? ci.reg.bufferImageHeight : ci.reg.imageExtent.height;
+            VkDeviceSize exact_sz = cl_vk_format_copy_bytes(fmt, rw, rh, ci.reg.imageExtent.depth, ci.reg.imageSubresource.layerCount);
+            emit_exact_copy_slice(ci.src, ci.reg.bufferOffset, exact_sz, per_mem);
+        }
+        for (VkImage im : m.img_binds) add_img_range(im);
+        // 2. Exact GPU-work bound buffer / descriptor / HOST_VISIBLE image / texel-buffer / app-BDA slices
+        if (m.has_gpu_work) {
+            for (const auto& sl : m.slices) add_buf_range(sl.buf, sl.off, sl.size, sl.bounded);
+            for (const auto& dv : m.draw_idx_vbs) {
+                auto vbit = g_cl.buf_bindings.find(dv.vb);
+                if (vbit == g_cl.buf_bindings.end() || !g_cl.mapped.count(vbit->second.mem)) continue;
+                bool bounded_ok = false;
+                if (dv.ib && dv.idx_cnt > 0 && dv.idx_cnt <= 262144u && dv.vb_stride > 0) {
+                    auto ibit = g_cl.buf_bindings.find(dv.ib);
+                    if (ibit != g_cl.buf_bindings.end()) {
+                        auto imp = g_cl.mapped.find(ibit->second.mem);
+                        if (imp != g_cl.mapped.end() && imp->second.host_ptr) {
+                            VkDeviceSize es = (dv.ib_type == VK_INDEX_TYPE_UINT16) ? 2ull : 4ull;
+                            VkDeviceSize ib_abs = ibit->second.off + dv.ib_off + (uint64_t)dv.first_idx * es;
+                            VkDeviceSize ib_bytes = (uint64_t)dv.idx_cnt * es;
+                            if (ib_abs >= imp->second.offset && ib_abs + ib_bytes <= imp->second.offset + imp->second.size) {
+                                const uint8_t* ip = imp->second.host_ptr + (ib_abs - imp->second.offset);
+                                uint32_t mn = 0xFFFFFFFFu, mx = 0u;
+                                if (es == 2ull) {
+                                    const uint16_t* p16 = reinterpret_cast<const uint16_t*>(ip);
+                                    for (uint32_t k = 0; k < dv.idx_cnt; ++k) {
+                                        uint32_t v = p16[k];
+                                        if (v == 0xFFFFu) continue;
+                                        if (v < mn) mn = v;
+                                        if (v > mx) mx = v;
                                     }
-                                    if (mn <= mx) {
-                                        int64_t v0 = std::max<int64_t>(0, (int64_t)mn + (int64_t)dv.vtx_off);
-                                        int64_t v1 = std::max<int64_t>(v0 + 1, (int64_t)mx + (int64_t)dv.vtx_off + 1);
-                                        add_buf_range(dv.vb, dv.vb_off + (VkDeviceSize)v0 * dv.vb_stride,
-                                                      (VkDeviceSize)(v1 - v0) * dv.vb_stride, true);
-                                        bounded_ok = true;
+                                } else {
+                                    const uint32_t* p32 = reinterpret_cast<const uint32_t*>(ip);
+                                    for (uint32_t k = 0; k < dv.idx_cnt; ++k) {
+                                        uint32_t v = p32[k];
+                                        if (v == 0xFFFFFFFFu) continue;
+                                        if (v < mn) mn = v;
+                                        if (v > mx) mx = v;
                                     }
+                                }
+                                if (mn <= mx) {
+                                    int64_t v0 = std::max<int64_t>(0, (int64_t)mn + (int64_t)dv.vtx_off);
+                                    int64_t v1 = std::max<int64_t>(v0 + 1, (int64_t)mx + (int64_t)dv.vtx_off + 1);
+                                    add_buf_range(dv.vb, dv.vb_off + (VkDeviceSize)v0 * dv.vb_stride,
+                                                  (VkDeviceSize)(v1 - v0) * dv.vb_stride, true);
+                                    bounded_ok = true;
                                 }
                             }
                         }
                     }
-                    if (!bounded_ok) add_buf_range(dv.vb, dv.vb_off, 0ull, false);
                 }
-                for (VkImageView iv : m.iv_binds) add_iv_range(iv);
-                for (VkBufferView bv : m.bv_binds) {
-                    auto bvit = g_cl.bview_slices.find(bv);
-                    if (bvit != g_cl.bview_slices.end() && bvit->second.buf)
-                        add_buf_range(bvit->second.buf, bvit->second.off, bvit->second.range, bvit->second.range != VK_WHOLE_SIZE);
-                }
-                for (const auto& db : m.ds_binds) {
-                    size_t dyn_i = 0;
-                    for (VkDescriptorSet ds : db.sets) {
-                        if (!ds) continue;
-                        auto dit = g_cl.ds_bufs.find(ds);
-                        if (dit != g_cl.ds_bufs.end()) {
+                if (!bounded_ok) add_buf_range(dv.vb, dv.vb_off, 0ull, false);
+            }
+            for (VkImageView iv : m.iv_binds) add_iv_range(iv);
+            for (VkBufferView bv : m.bv_binds) {
+                auto bvit = g_cl.bview_slices.find(bv);
+                if (bvit != g_cl.bview_slices.end() && bvit->second.buf)
+                    add_buf_range(bvit->second.buf, bvit->second.off, bvit->second.range, bvit->second.range != VK_WHOLE_SIZE);
+            }
+            for (const auto& db : m.ds_binds) {
+                size_t dyn_i = 0;
+                const bool has_dyn = !db.dyn_offs.empty();
+                for (VkDescriptorSet ds : db.sets) {
+                    if (!ds) continue;
+                    if (!has_dyn && !scanned_static_ds.insert(ds).second) continue;
+                    auto dit = g_cl.ds_bufs.find(ds);
+                    if (dit != g_cl.ds_bufs.end()) {
+                        if (has_dyn) {
                             std::vector<std::pair<uint64_t, CallLogState::DsBufEntry>> sorted_ds(dit->second.begin(), dit->second.end());
                             std::sort(sorted_ds.begin(), sorted_ds.end(), [](const auto& a, const auto& b){ return a.first < b.first; });
                             for (const auto& kv : sorted_ds) {
@@ -2018,50 +2389,58 @@ void sm_calllog_on_submit(SmDevice* /*dev*/, SmCommandBuffer* const* cbs, uint32
                                 if (e.is_dyn && dyn_i < db.dyn_offs.size()) off += db.dyn_offs[dyn_i++];
                                 add_buf_range(e.buf, off, e.range, e.range != VK_WHOLE_SIZE);
                             }
-                        }
-                        auto iit = g_cl.ds_imgs.find(ds);
-                        if (iit != g_cl.ds_imgs.end()) {
-                            for (const auto& kv : iit->second) add_iv_range(kv.second);
+                        } else {
+                            for (const auto& kv : dit->second) {
+                                const auto& e = kv.second;
+                                add_buf_range(e.buf, e.off, e.range, e.range != VK_WHOLE_SIZE);
+                            }
                         }
                     }
-                }
-                if (m.uses_bda_pipe) {
-                    for (const auto& kv : g_cl.mem_bda_ranges) {
-                        auto mpit = g_cl.mapped.find(kv.first);
-                        if (mpit == g_cl.mapped.end() || !mpit->second.host_ptr) continue;
-                        const auto& r = mpit->second;
-                        for (const auto& rg : kv.second) {
-                            if (rg.second <= r.offset || rg.first >= r.offset + r.size) continue;
-                            size_t lo = (rg.first > r.offset) ? (size_t)(rg.first - r.offset) : 0u;
-                            size_t hi = (size_t)std::min<VkDeviceSize>(rg.second - r.offset, r.size);
-                            if (lo < hi) per_mem[kv.first].push_back({lo, hi});
-                        }
+                    auto iit = g_cl.ds_imgs.find(ds);
+                    if (iit != g_cl.ds_imgs.end()) {
+                        for (const auto& kv : iit->second) add_iv_range(kv.second);
                     }
                 }
             }
-            size_t total_scan_b = 0;
-            for (auto& kv : per_mem) {
-                auto mpit = g_cl.mapped.find(kv.first);
-                if (mpit == g_cl.mapped.end()) continue;
-                auto& rgs = kv.second;
-                std::sort(rgs.begin(), rgs.end());
-                std::vector<std::pair<size_t, size_t>> merged;
-                for (const auto& rg : rgs) {
-                    if (merged.empty() || rg.first > merged.back().second) merged.push_back(rg);
-                    else if (rg.second > merged.back().second) merged.back().second = rg.second;
-                }
-                for (const auto& rg : merged) total_scan_b += (rg.second - rg.first);
-                scan_mapped_ranges_locked(kv.first, mpit->second, merged, g_cl.cur_stream);
-            }
-            static int s_slow_log = 0;
-            uint64_t sub_us = cl_now_us() - st0;
-            if (sub_us > 8000 && s_slow_log < 5) {
-                s_slow_log++;
-                fprintf(stderr, "[SmCallLog] Slow submit scan: %llu us, mems=%zu, total_scan=%.2f MB (slices=%zu didx=%zu ds=%zu imgs=%zu bda=%zu)\n",
-                        (unsigned long long)sub_us, per_mem.size(), (double)total_scan_b / (1024.0 * 1024.0),
-                        m.slices.size(), m.draw_idx_vbs.size(), m.ds_binds.size(), m.img_binds.size() + m.iv_binds.size(), g_cl.mem_bda_ranges.size());
+            if (m.uses_bda_pipe) any_bda_pipe = true;
+        }
+    }
+    if (any_bda_pipe) {
+        for (const auto& kv : g_cl.mem_bda_ranges) {
+            auto mpit = g_cl.mapped.find(kv.first);
+            if (mpit == g_cl.mapped.end() || !mpit->second.host_ptr) continue;
+            const auto& r = mpit->second;
+            for (const auto& rg : kv.second) {
+                if (rg.second <= r.offset || rg.first >= r.offset + r.size) continue;
+                size_t lo = (rg.first > r.offset) ? (size_t)(rg.first - r.offset) : 0u;
+                size_t hi = (size_t)std::min<VkDeviceSize>(rg.second - r.offset, r.size);
+                if (lo < hi) per_mem[kv.first].push_back({lo, hi});
             }
         }
+    }
+    size_t total_scan_b = 0;
+    for (auto& kv : per_mem) {
+        auto mpit = g_cl.mapped.find(kv.first);
+        if (mpit == g_cl.mapped.end()) continue;
+        auto& rgs = kv.second;
+        std::sort(rgs.begin(), rgs.end());
+        std::vector<std::pair<size_t, size_t>> merged;
+        for (const auto& rg : rgs) {
+            if (merged.empty() || rg.first > merged.back().second) merged.push_back(rg);
+            else if (rg.second > merged.back().second) merged.back().second = rg.second;
+        }
+        for (const auto& rg : merged) total_scan_b += (rg.second - rg.first);
+        scan_mapped_ranges_locked(kv.first, mpit->second, merged, g_cl.cur_stream);
+    }
+    static int s_slow_log = 0;
+    uint64_t sub_us = cl_now_us() - st0;
+    if (sub_us > 8000 && s_slow_log < 5) {
+        s_slow_log++;
+        fprintf(stderr, "[SmCallLog] Slow submit scan: %llu us, cbs=%u, mems=%zu, total_scan=%.2f MB (bda_mems=%zu)\n",
+                (unsigned long long)sub_us, count, per_mem.size(), (double)total_scan_b / (1024.0 * 1024.0),
+                g_cl.mem_bda_ranges.size());
+    }
+    for (uint32_t i = 0; i < count; ++i) {
         auto it = g_cl.cb_blobs.find(cbs[i]);
         if (it == g_cl.cb_blobs.end() || it->second.empty()) continue;
         const auto& blob = it->second;
@@ -2108,15 +2487,16 @@ void sm_calllog_on_present(SmDevice* /*dev*/, uint64_t frame_id, SmImage* presen
         append_u32(g_cl.cur_stream, (uint32_t)present_img->format);
     }
     if (g_cl.cur_stream.empty()) return;
-    g_cl.present_frames++;
+    // Strictly monotonic global frame counter so DXGI swapchain resize/recreation NEVER overwrites f000001.smcl.zst!
+    uint64_t mono_fid = ++g_cl.present_frames;
 
     enqueue_init_flush_locked();
 
-    bool is_gop = (g_cl.gop_interval > 0 && (frame_id % g_cl.gop_interval) == 0);
+    bool is_gop = (g_cl.gop_interval > 0 && (mono_fid % g_cl.gop_interval) == 0);
     std::vector<uint8_t> pkt;
     pkt.reserve(g_cl.cur_stream.size() + 32);
     append_u64(pkt, 0x0031304C434D53ull); // "SMCL01\0"
-    append_u64(pkt, frame_id);
+    append_u64(pkt, mono_fid);
     append_u32(pkt, is_gop ? 1u : 0u);
     append_u32(pkt, g_cl.frame_draws);
     append_u32(pkt, g_cl.frame_dispatches);
@@ -2124,10 +2504,10 @@ void sm_calllog_on_present(SmDevice* /*dev*/, uint64_t frame_id, SmImage* presen
 
     char fpath[512];
     snprintf(fpath, sizeof(fpath), "%s/f%06llu.smcl%s",
-             g_cl.dir.c_str(), (unsigned long long)frame_id, g_cl.zstd.ready() ? ".zst" : "");
+             g_cl.dir.c_str(), (unsigned long long)mono_fid, g_cl.zstd.ready() ? ".zst" : "");
 
     WriteJob job;
-    job.frame_id = frame_id;
+    job.frame_id = mono_fid;
     job.is_gop = is_gop;
     job.path = fpath;
     job.pkt = std::move(pkt);

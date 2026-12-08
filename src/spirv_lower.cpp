@@ -5281,11 +5281,13 @@ bool sm_lower_task_spirv(const std::vector<uint32_t>& in_spv,
         std::regex re_lsize(R"(^\s*layout\s*\([^)]*(?:local_size_[xyz]\s*=|derivative_group_)[^)]*\)\s*in\s*;)");
         std::regex re_ext_drop(R"(^\s*#extension\s+(?:GL_EXT_mesh_shader|GL_NV_mesh_shader|GL_EXT_fragment_shading_rate|GL_KHR_compute_shader_derivatives|GL_NV_compute_shader_derivatives)\b.*)");
         std::regex re_ext_any(R"(^\s*#extension\b.*)");
+        std::regex re_qual_line(R"(^\s*(?:invariant|precise)\s+[A-Za-z_][A-Za-z0-9_]*\s*;)");
         while (std::getline(iss, line)) {
             if (std::regex_match(line, re_ver)) continue;
             if (std::regex_match(line, re_lsize)) continue;
             if (std::regex_match(line, re_ext_drop)) continue;
             if (std::regex_match(line, re_ext_any)) { exts << line << "\n"; continue; }
+            if (std::regex_match(line, re_qual_line)) continue;
             oss << line << "\n";
         }
         if (deriv_mode != 0u) exts << "#extension GL_NV_compute_shader_derivatives : require\n";
@@ -5420,13 +5422,26 @@ bool sm_lower_mesh_spirv(const std::vector<uint32_t>& in_spv,
         std::regex re_out_var(R"(^\s*(?:(?:perprimitiveEXT|perprimitiveNV)\s+)?layout\s*\([^)]*location\s*=\s*\d+[^)]*\)\s*(?:(?:flat|noperspective|smooth|centroid|sample|invariant|precise|perprimitiveEXT|perprimitiveNV)\s+)*out\s+(.+);)");
         std::regex re_ext_drop(R"(^\s*#extension\s+(?:GL_EXT_mesh_shader|GL_NV_mesh_shader|GL_EXT_fragment_shading_rate|GL_KHR_compute_shader_derivatives|GL_NV_compute_shader_derivatives)\b.*)");
         std::regex re_ext_any(R"(^\s*#extension\b.*)");
+        std::regex re_qual_line(R"(^\s*(?:invariant|precise)\s+[A-Za-z_][A-Za-z0-9_]*\s*;)");
         std::regex re_builtin_io(R"(^\s*(?:layout\s*\([^)]*\)\s*)?(?:(?:flat|noperspective|smooth|centroid|sample|invariant|precise|perprimitiveEXT|perprimitiveNV)\s+)*(?:in|out)\s+[^;{]*\bgl_[A-Za-z0-9_]+\b[^;{]*;)");
+        std::regex re_builtin_blk(R"(^\s*(?:layout\s*\([^)]*\)\s*)?(?:(?:perprimitiveEXT|perprimitiveNV)\s+)*(?:in|out)\s+gl_(?:MeshPerVertexEXT|MeshPerVertexNV|MeshPerPrimitiveEXT|MeshPerPrimitiveNV|PerVertex)\b.*)");
+        bool skip_builtin_blk = false;
         while (std::getline(iss, line)) {
+            if (skip_builtin_blk) {
+                if (line.find('}') != std::string::npos && line.find(';') != std::string::npos) skip_builtin_blk = false;
+                continue;
+            }
             if (std::regex_match(line, re_ver)) continue;
             if (std::regex_match(line, re_lsize)) continue;
             if (std::regex_match(line, re_mout)) continue;
             if (std::regex_match(line, re_ext_drop)) continue;
             if (std::regex_match(line, re_ext_any)) { exts << line << "\n"; continue; }
+            if (std::regex_match(line, re_qual_line)) continue;
+            if (std::regex_match(line, re_builtin_blk)) {
+                if (!(line.find('}') != std::string::npos && line.find(';') != std::string::npos))
+                    skip_builtin_blk = true;
+                continue;
+            }
             if (std::regex_match(line, re_builtin_io)) continue;
             std::smatch m;
             if (std::regex_match(line, m, re_out_var)) {

@@ -64,7 +64,30 @@ enum SmClOp : uint8_t {
     SMCL_OP_CREATE_IMAGE_V2     = 0x56, // SMCL_OP_CREATE_IMAGE + VkImageFormatListCreateInfo
     SMCL_OP_CREATE_IMG_VIEW_V2  = 0x57, // SMCL_OP_CREATE_IMG_VIEW + Usage / MinLod / Sliced pNext
     SMCL_OP_CREATE_SAMPLER_V2   = 0x58, // SMCL_OP_CREATE_SAMPLER + CustomBorderColor / ReductionMode pNext
-    SMCL_OP_CREATE_GFX_PIPE_V2  = 0x59, // SMCL_OP_CREATE_GFX_PIPE + MSAA / Tess / VertexDivisor / Rast/VP pNext
+    SMCL_OP_CREATE_GFX_PIPE_V2  = 0x59, // SMCL_OP_CREATE_GFX_PIPE + MSAA / Tess / VertexDivisor / Rast/VP pNext / ConsRast / VRS
+    // .smcl v3 DX12 / vkd3d-proton lossless records (exact BDA capture-replay, Sparse, MutableDS, CopyDS, Destroy)
+    SMCL_OP_ALLOC_MEM_V2        = 0x5A, // mem_id, size, mti, hv, alloc_flags, opaque_addr, ded_img, ded_buf
+    SMCL_OP_CREATE_BUFFER_V2    = 0x5B, // buf_id, size, merged_usage, sharing, flags, opaque_addr
+    SMCL_OP_QUEUE_BIND_SPARSE   = 0x5C, // VkBindSparseInfo[] (sparse buffer / image opaque / image tile binds)
+    SMCL_OP_CREATE_DSL_V2       = 0x5D, // dsl_id, flags, bindings (+ immutable samplers), bindingFlags, mutableLists
+    SMCL_OP_ALLOC_DS_V2         = 0x5E, // ds_id, dsl_id, variable_descriptor_count
+    SMCL_OP_COPY_DS             = 0x5F, // VkCopyDescriptorSet[]
+    SMCL_OP_CREATE_BUF_VIEW_V2  = 0x60, // bv_id, buf_id, fmt, offset, range, usage2 (VK_KHR_maintenance5)
+    SMCL_OP_DESTROY_OBJ         = 0x61, // obj_kind(u8), obj_id(u64) (zero leak + zero handle-reuse collision)
+};
+
+enum SmClDestroyKind : uint8_t {
+    SMCL_DESTROY_BUF    = 1,
+    SMCL_DESTROY_IMG    = 2,
+    SMCL_DESTROY_IVIEW  = 3,
+    SMCL_DESTROY_BVIEW  = 4,
+    SMCL_DESTROY_MOD    = 5,
+    SMCL_DESTROY_PIPE   = 6,
+    SMCL_DESTROY_SAMP   = 7,
+    SMCL_DESTROY_DSL    = 8,
+    SMCL_DESTROY_PL     = 9,
+    SMCL_DESTROY_FB     = 10,
+    SMCL_DESTROY_RP     = 11,
 };
 
 // Lifecycle
@@ -73,10 +96,13 @@ void sm_calllog_shutdown();
 bool sm_calllog_is_recording();
 
 // Resource Pool & Object Creation hooks (always active when g_sm_calllog_enabled)
-void sm_calllog_on_alloc_memory(VkDeviceMemory mem, VkDeviceSize size, uint32_t mem_type_idx = 0, uint32_t host_visible = 0);
+void sm_calllog_on_alloc_memory(VkDeviceMemory mem, VkDeviceSize size, uint32_t mem_type_idx = 0, uint32_t host_visible = 0,
+                                uint32_t alloc_flags = 0, uint64_t opaque_addr = 0, VkImage ded_img = VK_NULL_HANDLE, VkBuffer ded_buf = VK_NULL_HANDLE);
 void sm_calllog_on_free_memory(VkDeviceMemory mem);
-void sm_calllog_on_create_buffer(VkBuffer buf, const VkBufferCreateInfo* ci);
+void sm_calllog_on_destroy_obj(SmClDestroyKind kind, uint64_t handle_id);
+void sm_calllog_on_create_buffer(VkBuffer buf, const VkBufferCreateInfo* ci, VkBufferUsageFlags merged_usage = 0, uint64_t opaque_addr = 0);
 void sm_calllog_on_bind_buffer_mem(VkBuffer buf, VkDeviceMemory mem, VkBufferUsageFlags usage, VkDeviceSize offset, VkDeviceSize size);
+void sm_calllog_on_bind_sparse(uint32_t bind_info_cnt, const VkBindSparseInfo* infos);
 void sm_calllog_on_get_bda(VkBuffer buf, VkDeviceAddress bda = 0);
 void sm_calllog_on_create_image(VkImage img, const VkImageCreateInfo* ci);
 void sm_calllog_on_bind_image_mem(VkImage img, VkDeviceMemory mem, VkDeviceSize offset);
@@ -91,8 +117,8 @@ void sm_calllog_on_create_render_pass(VkRenderPass rp, const VkRenderPassCreateI
 void sm_calllog_on_create_framebuffer(VkFramebuffer fb, const VkFramebufferCreateInfo* ci);
 void sm_calllog_on_create_gfx_pipe(VkPipeline pipe, const VkGraphicsPipelineCreateInfo* ci);
 void sm_calllog_on_create_comp_pipe(VkPipeline pipe, const VkComputePipelineCreateInfo* ci);
-void sm_calllog_on_alloc_ds(VkDescriptorSet ds, VkDescriptorSetLayout dsl);
-void sm_calllog_on_update_ds(uint32_t write_cnt, const VkWriteDescriptorSet* writes);
+void sm_calllog_on_alloc_ds(VkDescriptorSet ds, VkDescriptorSetLayout dsl, uint32_t var_desc_cnt = 0);
+void sm_calllog_on_update_ds(uint32_t write_cnt, const VkWriteDescriptorSet* writes, uint32_t copy_cnt = 0, const VkCopyDescriptorSet* copies = nullptr);
 
 // Memory map/unmap & transfer hooks
 void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize offset, VkDeviceSize size);
@@ -102,6 +128,7 @@ void sm_calllog_on_copy_buf_to_img(SmCommandBuffer* scb, SmBuffer* src, SmImage*
 
 // Command stream recording hooks (per-CB, merged on submit, delta-compressed on present)
 void sm_calllog_register_cb(SmCommandBuffer* scb, const std::vector<SmSecCmd>& cmds);
+void sm_calllog_on_reset_cb(SmCommandBuffer* scb);
 void sm_calllog_on_begin_rendering(SmCommandBuffer* scb, const VkRenderingInfo* ri);
 void sm_calllog_on_end_rendering(SmCommandBuffer* scb);
 void sm_calllog_on_bind_pipe(SmCommandBuffer* scb, VkPipelineBindPoint bp, VkPipeline pipe);

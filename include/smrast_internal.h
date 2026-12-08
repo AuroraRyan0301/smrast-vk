@@ -187,6 +187,8 @@ static constexpr uint32_t SM_MAX_VTX_BINDINGS   = 8;
 // 25=RGBA8_UINT/SINT (4B), 26=RG16_UINT/SINT (4B), 27=RGBA16_UINT/SINT (8B),
 // 28=RG32_UINT/SINT (8B), 29=RGBA32_UINT/SINT (16B), 30=A2B10G10R10_UINT (4B),
 // 31=R5G6B5_UNORM (2B), 32=R4G4B4A4/B4G4R4A4_UNORM (2B)
+static constexpr VkFormat SM_VK_FORMAT_A8_UNORM = (VkFormat)1000470001;
+
 static inline uint32_t sm_format_code(VkFormat f) {
     switch (f) {
         case VK_FORMAT_B8G8R8A8_UNORM:          return 1u;
@@ -207,6 +209,7 @@ static inline uint32_t sm_format_code(VkFormat f) {
         case VK_FORMAT_R16G16B16A16_UNORM:      return 15u;
         case VK_FORMAT_R16G16B16A16_SNORM:      return 16u;
         case VK_FORMAT_R8_UNORM:
+        case SM_VK_FORMAT_A8_UNORM:
         case VK_FORMAT_R8_SRGB:
         case VK_FORMAT_R8_UINT:
         case VK_FORMAT_R8_SINT:                 return 17u;
@@ -293,7 +296,7 @@ static inline uint32_t sm_format_bpp(VkFormat f) {
 }
 static inline uint32_t sm_format_exact_bpp(VkFormat f) {
     switch (f) {
-        case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SNORM: case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT: case VK_FORMAT_R8_SRGB:
+        case VK_FORMAT_R8_UNORM: case SM_VK_FORMAT_A8_UNORM: case VK_FORMAT_R8_SNORM: case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT: case VK_FORMAT_R8_SRGB:
             return 1u;
         case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R8G8_SNORM: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT:
         case VK_FORMAT_R16_UNORM: case VK_FORMAT_R16_SNORM: case VK_FORMAT_R16_UINT: case VK_FORMAT_R16_SINT: case VK_FORMAT_R16_SFLOAT:
@@ -436,6 +439,8 @@ struct BackendDevFns {
     PFN_vkCmdWriteTimestamp CmdWriteTimestamp = nullptr;
     PFN_vkCmdWriteTimestamp2 CmdWriteTimestamp2 = nullptr;
     PFN_vkGetBufferDeviceAddress GetBufferDeviceAddress = nullptr;
+    PFN_vkGetBufferOpaqueCaptureAddress GetBufferOpaqueCaptureAddress = nullptr;
+    PFN_vkGetDeviceMemoryOpaqueCaptureAddress GetDeviceMemoryOpaqueCaptureAddress = nullptr;
     PFN_vkCreateCuModuleNVX CreateCuModuleNVX = nullptr;
     PFN_vkDestroyCuModuleNVX DestroyCuModuleNVX = nullptr;
     PFN_vkCreateCuFunctionNVX CreateCuFunctionNVX = nullptr;
@@ -506,6 +511,9 @@ struct SmImage {
     bool is_swapchain = false;
     bool is_depth = false;
     bool has_stencil = false;
+    bool orig_pref_ded = false;
+    bool orig_req_ded = false;
+    bool a8_emulated = false;
     bool attach_dirty = false;
     int32_t attach_mip = -1;
     int32_t attach_layer = -1;
@@ -1589,7 +1597,7 @@ struct SmDevice {
     std::atomic<bool> device_lost{false};
     SmQueue* main_queue = nullptr;
     std::vector<SmQueue*> queues;
-    std::vector<SmQueue*> qf_queues[2];
+    std::vector<SmQueue*> qf_queues[3];
     // v1.9 Multi-Queue Async Compute DAG (dedicated internal H20 qf[2] queues + per-lane Timeline Semaphores)
     VkSemaphore dag_lane_sem[8] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
                                    VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
@@ -1705,6 +1713,7 @@ struct SmDevice {
     std::vector<SmImage*> storage_images;
     std::vector<SmImage*> aliased_images; // protected by dev->mtx; exact memory-range overlap tracking for DX12 Placed Resources
     bool has_bda = false;
+    bool has_bda_cr = false;
     bool has_tbuf_bindless = false;
     bool has_dyn_rend_local_read = false;
     uint32_t max_uab_sampled_images = 1048576u;
