@@ -1,0 +1,29 @@
+GLIBC_2.17 {
+    global:
+        clock_gettime;
+};
+
+PULSE_0 {
+    global:
+        pa_stream_new;
+        pa_stream_new_with_proplist;
+        pa_stream_connect_playback;
+        pa_stream_unref;
+        pa_stream_write;
+        pa_stream_writable_size;
+        pa_stream_cork;
+        pa_stream_is_corked;
+        pa_stream_disconnect;
+        pa_stream_flush;
+        pa_stream_get_time;
+        pa_stream_get_timing_info;
+        pa_stream_update_timing_info;
+        pa_stream_update_sample_rate;
+        pa_stream_set_write_callback;
+        pa_rtclock_now;
+};
+
+SMVCLOCK_1 {
+    global:
+        smrast_vclock_on_present;
+};

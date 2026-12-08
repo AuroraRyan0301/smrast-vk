@@ -1,21 +1,16 @@
 #pragma once
 #include <cstdint>
 #include <cstddef>
+#include <string>
 #include <vector>
 #include <vulkan/vulkan.h>
 
-struct SmDevice;
-struct SmCommandBuffer;
-struct SmQueue;
-struct SmBuffer;
-struct SmImage;
-struct SmPipeline;
 struct SmSecCmd;
 
 // Zero-overhead global toggle: false unless SMRAST_CALLLOG_DIR is set.
 extern bool g_sm_calllog_enabled;
 
-// Compact binary record opcodes for .smcl v2 (SmRast Call-Log: 100% offline replayable)
+// Compact binary record opcodes for .smcl v2 / v3 / v4 (SmRast Call-Log: 100% offline replayable)
 enum SmClOp : uint8_t {
     SMCL_OP_FRAME_BEGIN         = 0x01,
     SMCL_OP_FRAME_END           = 0x02,
@@ -51,7 +46,7 @@ enum SmClOp : uint8_t {
     SMCL_OP_CREATE_GFX_PIPE     = 0x4B, // pipe_id, full pipeline state + shader modules
     SMCL_OP_CREATE_COMP_PIPE    = 0x4C, // pipe_id, layout_id, cs_mod_id, entry_name
     SMCL_OP_ALLOC_DS            = 0x4D, // ds_id, dsl_id
-    SMCL_OP_UPDATE_DS           = 0x4E, // VkWriteDescriptorSet[] (buffer/image/sampler bindings)
+    SMCL_OP_UPDATE_DS           = 0x4E, // VkWriteDescriptorSet[] (buffer/image/sampler/AS bindings)
     SMCL_OP_CREATE_SWAPCHAIN_IMG= 0x4F, // img_id, fmt, w, h (offscreen replay target for swapchain image)
 
     // .smcl v2 complete command buffer execution + present records
@@ -74,26 +69,43 @@ enum SmClOp : uint8_t {
     SMCL_OP_COPY_DS             = 0x5F, // VkCopyDescriptorSet[]
     SMCL_OP_CREATE_BUF_VIEW_V2  = 0x60, // bv_id, buf_id, fmt, offset, range, usage2 (VK_KHR_maintenance5)
     SMCL_OP_DESTROY_OBJ         = 0x61, // obj_kind(u8), obj_id(u64) (zero leak + zero handle-reuse collision)
+
+    // .smcl v4 Universal HW+SW Layer: FastCDC chunk pool, QueryPool, Ray Tracing (AS/Pipeline/SBT), Micromap, VClock+Audio
+    SMCL_OP_POOL_CHUNKS_REF     = 0x62, // mem_id, base_off, chunk_cnt, [chunk_len(u32), h0(u64), h1(u64)]*
+    SMCL_OP_CREATE_QUERY_POOL   = 0x63, // qp_id, flags, queryType, queryCount, pipelineStatistics
+    SMCL_OP_HOST_RESET_QPOOL    = 0x64, // qp_id, firstQuery, queryCount
+    SMCL_OP_CREATE_AS           = 0x65, // as_id, flags, buf_id, offset, size, type, deviceAddress
+    SMCL_OP_GET_AS_BDA          = 0x66, // as_id, rec_bda, size
+    SMCL_OP_CREATE_RT_PIPE      = 0x67, // pipe_id, flags, layout, maxDepth, stages[], groups[], dynStates[]
+    SMCL_OP_RT_GROUP_HANDLES    = 0x68, // pipe_id, firstGroup, groupCount, handleSize, raw_bytes[]
+    SMCL_OP_CREATE_MICROMAP     = 0x69, // mm_id, flags, buf_id, offset, size, type, deviceAddress
+    SMCL_OP_PRESENT_V2          = 0x6A, // present_img_id, w, h, fmt, vclock_ns, audio_sample_start, audio_sample_count
 };
 
 enum SmClDestroyKind : uint8_t {
-    SMCL_DESTROY_BUF    = 1,
-    SMCL_DESTROY_IMG    = 2,
-    SMCL_DESTROY_IVIEW  = 3,
-    SMCL_DESTROY_BVIEW  = 4,
-    SMCL_DESTROY_MOD    = 5,
-    SMCL_DESTROY_PIPE   = 6,
-    SMCL_DESTROY_SAMP   = 7,
-    SMCL_DESTROY_DSL    = 8,
-    SMCL_DESTROY_PL     = 9,
-    SMCL_DESTROY_FB     = 10,
-    SMCL_DESTROY_RP     = 11,
+    SMCL_DESTROY_BUF      = 1,
+    SMCL_DESTROY_IMG      = 2,
+    SMCL_DESTROY_IVIEW    = 3,
+    SMCL_DESTROY_BVIEW    = 4,
+    SMCL_DESTROY_MOD      = 5,
+    SMCL_DESTROY_PIPE     = 6,
+    SMCL_DESTROY_SAMP     = 7,
+    SMCL_DESTROY_DSL      = 8,
+    SMCL_DESTROY_PL       = 9,
+    SMCL_DESTROY_FB       = 10,
+    SMCL_DESTROY_RP       = 11,
+    SMCL_DESTROY_QPOOL    = 12,
+    SMCL_DESTROY_AS       = 13,
+    SMCL_DESTROY_MICROMAP = 14,
 };
 
 // Lifecycle
 void sm_calllog_init_env();
 void sm_calllog_shutdown();
 bool sm_calllog_is_recording();
+uint64_t sm_calllog_next_frame_id();
+bool sm_calllog_should_dump_live_frame(uint64_t mono_fid, std::string& out_path);
+std::string sm_calllog_get_dir();
 
 // Resource Pool & Object Creation hooks (always active when g_sm_calllog_enabled)
 void sm_calllog_on_alloc_memory(VkDeviceMemory mem, VkDeviceSize size, uint32_t mem_type_idx = 0, uint32_t host_visible = 0,
@@ -120,21 +132,47 @@ void sm_calllog_on_create_comp_pipe(VkPipeline pipe, const VkComputePipelineCrea
 void sm_calllog_on_alloc_ds(VkDescriptorSet ds, VkDescriptorSetLayout dsl, uint32_t var_desc_cnt = 0);
 void sm_calllog_on_update_ds(uint32_t write_cnt, const VkWriteDescriptorSet* writes, uint32_t copy_cnt = 0, const VkCopyDescriptorSet* copies = nullptr);
 
+// v4.0 QueryPool, Acceleration Structure, RT Pipeline, SBT & Micromap hooks
+void sm_calllog_on_create_query_pool(VkQueryPool qp, const VkQueryPoolCreateInfo* ci);
+void sm_calllog_on_host_reset_query_pool(VkQueryPool qp, uint32_t first_query, uint32_t query_count);
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+void sm_calllog_on_create_as(VkAccelerationStructureKHR as, const VkAccelerationStructureCreateInfoKHR* ci, uint64_t as_bda = 0);
+void sm_calllog_on_get_as_bda(VkAccelerationStructureKHR as, VkDeviceAddress bda);
+#endif
+#ifdef VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME
+void sm_calllog_on_create_rt_pipe(VkPipeline pipe, const VkRayTracingPipelineCreateInfoKHR* ci);
+void sm_calllog_on_rt_group_handles(VkPipeline pipe, uint32_t first_group, uint32_t group_count, uint32_t handle_size, const void* data);
+#endif
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+void sm_calllog_on_create_micromap(VkMicromapEXT mm, const VkMicromapCreateInfoEXT* ci, uint64_t mm_bda = 0);
+#endif
+
 // Memory map/unmap & transfer hooks
-void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize offset, VkDeviceSize size);
+void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize offset, VkDeviceSize size, bool is_device_local = false);
 void sm_calllog_on_unmap_memory(VkDeviceMemory mem);
-void sm_calllog_on_copy_buf(SmCommandBuffer* scb, SmBuffer* src, SmBuffer* dst, uint32_t region_cnt, const VkBufferCopy* regions);
-void sm_calllog_on_copy_buf_to_img(SmCommandBuffer* scb, SmBuffer* src, SmImage* dst, uint32_t region_cnt, const VkBufferImageCopy* regions);
+void sm_calllog_on_copy_buf(void* cb_key, VkBuffer src, VkBuffer dst, uint32_t region_cnt, const VkBufferCopy* regions);
+void sm_calllog_on_copy_buf_to_img(void* cb_key, VkBuffer src, VkImage dst, uint32_t region_cnt, const VkBufferImageCopy* regions);
 
 // Command stream recording hooks (per-CB, merged on submit, delta-compressed on present)
-void sm_calllog_register_cb(SmCommandBuffer* scb, const std::vector<SmSecCmd>& cmds);
-void sm_calllog_on_reset_cb(SmCommandBuffer* scb);
-void sm_calllog_on_begin_rendering(SmCommandBuffer* scb, const VkRenderingInfo* ri);
-void sm_calllog_on_end_rendering(SmCommandBuffer* scb);
-void sm_calllog_on_bind_pipe(SmCommandBuffer* scb, VkPipelineBindPoint bp, VkPipeline pipe);
-void sm_calllog_on_draw(SmCommandBuffer* scb, uint8_t op, uint32_t a, uint32_t b, uint32_t c, int32_t d, uint32_t e, uint64_t ind_buf, uint64_t ind_off);
-void sm_calllog_on_dispatch(SmCommandBuffer* scb, uint32_t gx, uint32_t gy, uint32_t gz, uint64_t ind_buf, uint64_t ind_off);
+void sm_calllog_register_cb(void* cb_key, const std::vector<SmSecCmd>& cmds);
+void sm_calllog_on_reset_cb(void* cb_key);
+void sm_calllog_on_begin_rendering(void* cb_key, const VkRenderingInfo* ri);
+void sm_calllog_on_end_rendering(void* cb_key);
+void sm_calllog_on_bind_pipe(void* cb_key, VkPipelineBindPoint bp, VkPipeline pipe);
+void sm_calllog_on_draw(void* cb_key, uint8_t op, uint32_t a, uint32_t b, uint32_t c, int32_t d, uint32_t e, uint64_t ind_buf, uint64_t ind_off);
+void sm_calllog_on_dispatch(void* cb_key, uint32_t gx, uint32_t gy, uint32_t gz, uint64_t ind_buf, uint64_t ind_off);
 
 // Submit & Present hooks
-void sm_calllog_on_submit(SmDevice* dev, SmCommandBuffer* const* cbs, uint32_t count);
-void sm_calllog_on_present(SmDevice* dev, uint64_t frame_id, SmImage* present_img = nullptr);
+struct SmClCbRef {
+    uint64_t h0 = 0;
+    uint64_t h1 = 0;
+    uint32_t raw_len = 0;
+    uint32_t draws = 0;
+    uint32_t dispatches = 0;
+};
+void sm_calllog_harvest_dirty();
+bool sm_calllog_snapshot_cb_ref(void* cb_key, SmClCbRef& out_ref);
+void sm_calllog_emit_cb_refs(const SmClCbRef* refs, uint32_t count);
+void sm_calllog_on_submit(void* const* cb_keys, uint32_t count);
+void sm_calllog_on_present(uint64_t frame_id, VkImage present_img = VK_NULL_HANDLE, uint32_t w = 0, uint32_t h = 0, VkFormat fmt = VK_FORMAT_UNDEFINED,
+                           uint64_t vclock_ns = 0, uint64_t audio_sample_start = 0, uint32_t audio_sample_count = 0);

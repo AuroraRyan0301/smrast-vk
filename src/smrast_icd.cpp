@@ -2831,7 +2831,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit(
     if (__builtin_expect(g_sm_calllog_enabled, 0)) {
         for (uint32_t i = 0; i < submitCount; ++i) {
             if (pSubmits[i].commandBufferCount > 0 && pSubmits[i].pCommandBuffers) {
-                sm_calllog_on_submit(q->dev, reinterpret_cast<SmCommandBuffer* const*>(pSubmits[i].pCommandBuffers),
+                sm_calllog_on_submit(reinterpret_cast<void* const*>(pSubmits[i].pCommandBuffers),
                                      pSubmits[i].commandBufferCount);
             }
         }
@@ -26126,7 +26126,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdCopyBuffer(VkCommandBuffer cb, VkBuffer 
     if (g_sm_prof_en) g_sm_prof.copies.fetch_add(1, std::memory_order_relaxed);
     auto* sb = from_h<SmBuffer>(s);
     auto* db = from_h<SmBuffer>(d);
-    if (__builtin_expect(g_sm_calllog_enabled, 0) && n > 0 && r) sm_calllog_on_copy_buf(scb, sb, db, n, r);
+    if (__builtin_expect(g_sm_calllog_enabled, 0) && n > 0 && r) sm_calllog_on_copy_buf(scb, sb->real_buf, db->real_buf, n, r);
     const bool allow_ring_pass = (sb != db);
     if (!scb->wave_rt_jobs.empty() && n > 0 && r) {
         for (uint32_t k = 0; k < n && !scb->wave_rt_jobs.empty(); ++k)
@@ -26428,7 +26428,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdCopyBufferToImage(VkCommandBuffer cb, Vk
     sm_flush_deferred_bar_for_xfer(scb);
     auto* di = from_h<SmImage>(d);
     auto* sb = from_h<SmBuffer>(s);
-    if (__builtin_expect(g_sm_calllog_enabled, 0) && n > 0 && r) sm_calllog_on_copy_buf_to_img(scb, sb, di, n, r);
+    if (__builtin_expect(g_sm_calllog_enabled, 0) && n > 0 && r) sm_calllog_on_copy_buf_to_img(scb, sb->real_buf, di->real_img, n, r);
     sm_wave_flush_if_img(scb, di);
     sm_flush_pending_syncs(scb);
     if (scb->has_gfx_rp) emit_compute_barrier(scb);
@@ -28008,10 +28008,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit2(
     if (__builtin_expect(g_sm_calllog_enabled, 0)) {
         for (uint32_t i = 0; i < count; ++i) {
             if (submits[i].commandBufferInfoCount > 0 && submits[i].pCommandBufferInfos) {
-                std::vector<SmCommandBuffer*> scbs(submits[i].commandBufferInfoCount);
+                std::vector<void*> scbs(submits[i].commandBufferInfoCount);
                 for (uint32_t j = 0; j < submits[i].commandBufferInfoCount; ++j)
-                    scbs[j] = reinterpret_cast<SmCommandBuffer*>(submits[i].pCommandBufferInfos[j].commandBuffer);
-                sm_calllog_on_submit(q->dev, scbs.data(), (uint32_t)scbs.size());
+                    scbs[j] = reinterpret_cast<void*>(submits[i].pCommandBufferInfos[j].commandBuffer);
+                sm_calllog_on_submit(scbs.data(), (uint32_t)scbs.size());
             }
         }
     }
@@ -28732,7 +28732,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_QueuePresentKHR(VkQueue queue, const Vk
             if (wc > 0) sem_fused = true;
             sm_wsi_blit_to_surface(sc, sc->images[idx], q, wc, wc ? pi->pWaitSemaphores : nullptr);
             if (__builtin_expect(g_sm_tap_enabled, 0)) sm_tap_on_present(q, sc, sc->images[idx]);
-            if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_present(q->dev, sc->present_frames, sc->images[idx]);
+            if (__builtin_expect(g_sm_calllog_enabled, 0)) {
+                auto* pimg = sc->images[idx];
+                sm_calllog_on_present(sc->present_frames, to_h<VkImage>(pimg),
+                                      pimg ? pimg->extent.width : 0u, pimg ? pimg->extent.height : 0u,
+                                      pimg ? pimg->format : VK_FORMAT_UNDEFINED);
+            }
         }
         if (pi->pResults) pi->pResults[i] = VK_SUCCESS;
         SM_GRAPH("PRESENT");

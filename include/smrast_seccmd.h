@@ -16,7 +16,14 @@ struct SmSecCmd {
         SET_VTX_IN, EXEC_CMDS, BEGIN_Q_IDX, END_Q_IDX,
         SET_SAMPLE_LOCS, SET_VRS, SET_REND_ATT_LOCS, SET_REND_IN_ATT_IDXS,
         DRAW_MESH_TASKS, DRAW_MESH_TASKS_IND, DRAW_MESH_TASKS_IND_CNT,
-        DRAW_IND_CNT, DRAW_IDX_IND_CNT, BEGIN_COND_REND, END_COND_REND
+        DRAW_IND_CNT, DRAW_IDX_IND_CNT, BEGIN_COND_REND, END_COND_REND,
+        // v4.0: Queries, Ray Tracing (AS + TraceRays), Micromaps (append-only for v2/v3 compat!)
+        RESET_QPOOL, COPY_QPOOL_RES, WRITE_TS, WRITE_TS2,
+        BUILD_AS, BUILD_AS_IND, COPY_AS, WRITE_AS_PROPS,
+        TRACE_RAYS, TRACE_RAYS_IND, TRACE_RAYS_IND2, SET_RT_STACK_SIZE,
+        BUILD_MICROMAP,
+        // v4.0.1: EDS3 RasterizationSamples & EDS2 PatchControlPoints (append-only!)
+        SET_RAST_SAMPLES, SET_PATCH_CP
     } type;
     uint32_t u[8] = {0};
     int32_t  i[4] = {0};

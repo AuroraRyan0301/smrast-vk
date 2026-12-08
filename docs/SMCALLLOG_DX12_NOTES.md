@@ -52,17 +52,42 @@ All 6 spots achieved `0` replay errors and 5/5 evaluated frames per target (`90`
 
 ---
 
-## 4. Planned Future Engineering TODOs
+## 4. SmCallLog v4.0 — Hardware+Software Explicit Layer, Full RT, FastCDC, Virtual Clock & Audio
 
-### TODO #1 — `pool/` 64 KB Fixed-Page / FastCDC Content-Defined Chunking Deduplication (Open-World Fast-Travel Optimization)
+`SmCallLog v4.0` completes both v3.0 TODOs (FastCDC chunking + `VkQueryPool`) and elevates capture to an ICD-agnostic Vulkan Explicit Layer (`build/libVkLayer_SMRAST_calllog.so` + `build/VkLayer_SMRAST_calllog.json`) that captures identically on **Native RTX HW (`nvidia_icd.json`)**, **RTX SmRast (`smrast_icd.json`)**, and **Real NVIDIA H20 SmRast (`v2v_1125`)** with zero visual quality stripping (full 1080p High + RTGI, no `nodxr`).
 
-- **Problem**: In massive open-world recordings (fast-travel / high-speed traversal across hundreds of thousands of km²), individual texture uploads (`vkCmdCopyBufferToImage`) hash stably per `VkImage` mip/layer and deduplicate well across regions. However, **dynamic batching staging buffers / ring buffers / virtual-texture physical-page pools** pack meshes and texture tiles from different world sectors in varying orders and at shifting byte offsets inside a single large staging upload. Hashing each entire upload blob as one monolithic object causes hash misses and bloats `pool/` with duplicate copies of the same underlying world assets.
-- **Planned Solution**:
-  - Upgrade `SmCallLog`'s content-addressed `pool/` (`src/smrast_calllog.cpp` + `tools/smrast_replay.cpp`) from whole-upload hashing to **chunked content-addressed storage** for large buffers (`>= 128 KB`):
-    - Support **fixed 64 KB page chunking** (fast path for page-aligned virtual-texture / ring-buffer sub-allocations) and **FastCDC (Content-Defined Chunking)** (rolling Gear hash, e.g., 16 KB min / 64 KB avg / 256 KB max chunk size, similar to Git/Restic) so identical asset payloads packed at arbitrary shifting offsets still produce identical chunk hashes and hit cross-region deduplication.
-    - Store a compact chunk-manifest record (`[chunk_hash_0, chunk_hash_1, ...]`) in the frame stream instead of a single monolithic hash, reconstructing the contiguous upload buffer seamlessly at replay time.
+### 4.1 Key v4.0 Engineering Upgrades
+1. **Standalone Hardware+Software Vulkan Explicit Layer (`src/smrast_calllog_layer.cpp`)**:
+   - Intercepts all Vulkan 1.3 + DX12 (`vkd3d-proton`) creation, binding, submission, and command APIs cleanly on any ICD.
+   - Filters only 23 vendor-opaque binary/heap/NVX/`VK_KHR_maintenance10` extensions in `vkEnumerateDeviceExtensionProperties` so `vkd3d-proton` uses portable Vulkan 1.3 semantics with zero visual loss.
+   - **Multi-queue timeline-semaphore topological ordering**: tracks `vkCreateSemaphore` / `vkSignalSemaphore` / `vkQueueBindSparse` / `vkQueueSubmit2` across Graphics (`fam=0`), Transfer (`fam=1`), and Async Compute (`fam=2`) using immutable `SmClCbRef` snapshots (`{h0, h1, raw_len, draws, dispatches}`) with lock released strictly before driver calls (deadlock-free).
+   - **DX12 Split Barriers (`vkCmdWaitEvents` / `vkCmdWaitEvents2` / `vkCmdWaitEvents2KHR`)**: records split-barrier `VkDependencyInfo` layout transitions and memory/cache flushes as `SmSecCmd::BARRIER`.
+   - **Full Dynamic State & `pNext` Preservation**: `VkRenderingFragmentShadingRateAttachmentInfoKHR`, `VkDepthBiasRepresentationInfoEXT`, `VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR`, EDS2/EDS3 (`SET_RAST_SAMPLES`, `SET_PATCH_CP`), and `VkQueryPool` (`CREATE/RESET/BEGIN/END/COPY_RESULTS/WRITE_TS/WRITE_TS2`).
+2. **Full Ray Tracing v4.0 (`AS`, `RT Pipeline`, `SBT`, `RayQuery`, `Micromap`)**:
+   - Records and replays `vkCreateAccelerationStructureKHR`, `vkCmdBuildAccelerationStructures[Indirect]KHR`, `vkCmdCopyAccelerationStructureKHR`, `vkCreateRayTracingPipelinesKHR`, `vkGetRayTracingShaderGroupHandlesKHR` (automatic 32-byte cross-ICD SBT handle substitution), `vkCmdTraceRays[Indirect/Indirect2]KHR`, `OpRayQuery*`, and `VK_EXT_opacity_micromap`.
+   - Cross-ICD software-RT scratch buffer (`ensure_rt_scratch`) prevents scratch overrun when replaying HW-captured AS builds on SmRast.
+3. **Fast Dirty-Page Tracking & FastCDC Chunked Pool (`src/smrast_calllog.cpp`)**:
+   - `mprotect` Write-Watch (`SIGSEGV` asymmetric RW-lock) + SSE4.1 `MOVNTDQA` streaming readback for `DEVICE_LOCAL` WC BAR1 slabs.
+   - FastCDC rolling Gear hash (`SMCL_OP_POOL_CHUNKS_REF = 0x62`, 16 KB min / 64 KB avg / 256 KB max) deduplicates large staging uploads regardless of ring-buffer packing offsets, with extension-scoped `pool_seen_key(h, ext)` preventing cross-extension collisions (`PoolMissing=0, mem_wmiss=0`).
+4. **Deterministic Replay & Cross-ICD Portability (`tools/smrast_replay.cpp`)**:
+   - Zero-initializes all newly allocated `DEVICE_LOCAL` heaps (`CmdFillBuffer(0)`) and app-dedicated `DEVICE_LOCAL` images (`CmdClearColor/DepthStencilImage`) to match DX12/WDDM zero-page guarantees.
+   - Cross-ICD BAR1 heap fallback (`DEVICE_LOCAL|HOST_VISIBLE` → `HOST_VISIBLE|HOST_COHERENT` preserving BDA flags) and `SMRAST_REPLAY_DED_IMG=1` option for cross-ICD placed-image layout isolation (`SMRAST_REPLAY_DED_IMG=0` default preserves 1:1 placed-heap aliasing on same-ICD replay).
+5. **120.000 fps Virtual Clock & Frame-Locked 48 kHz Stereo Audio (`src/smrast_vclock_audio.cpp`)**:
+   - `LD_PRELOAD` `build/libsmrast_vclock.so` hooks `clock_gettime@@GLIBC_2.17` (scoped strictly to `ntdll.so` callers with `WINE_DISABLE_QPC_TSC=1`, armed on demand via `SMRAST_VCLOCK_ARM_FILE`) and `libpulse.so.0` (`@@PULSE_0`) playback stream pacing, draining exact `48000 / 120 = 400.000` stereo `f32le` samples per frame into `<dir>/audio.pcm` + `audio.json`.
 
-### TODO #2 — `VkQueryPool` Recording & Replay Hooks
+### 4.2 Verified v4.0 Benchmarks & Determinism Analysis
 
-- **Problem**: `SmCallLog v3.0` does not yet intercept `vkCreateQueryPool`, `vkDestroyQueryPool`, `vkCmdResetQueryPool`, `vkCmdBeginQuery`, `vkCmdEndQuery`, `vkCmdCopyQueryPoolResults`, or `vkCmdWriteTimestamp`. While AC Shadows 1581 Kyoto already achieves 48.09–49.90 dB on portrait/courtyard scenes, occlusion-query predication and minor temporal effects on exterior scenes (e.g., `acs_spot1_kyoto_honnoji_gate`, 33.20 dB) can diverge slightly when occlusion query results are not replayed.
-- **Planned Solution**: Add full `VkQueryPool` lifecycle and command records to `SmCallLog` and `tools/smrast_replay.cpp` so GPU occlusion predication and timestamp queries replay 1:1.
+- **Gate A — Same-Backend Native RTX HW Fidelity (`acs_kyoto_v4_120_exact`, 1,968 frames, 1080p High + RTGI)**:
+  - Integrity (`--verify`): `DecodeErrors=0`, `PoolMissing=0`, `bda_exact=921/921 (bda_reloc=0)`, `sparse_binds=155/155 (sparse_fail=0)`, `pipe_fail=0`, `sub_fail=0`, `miss_h=0`, `mem_wmiss=0`, `img_fb=0`, `v4(chunks=281508, as=2, qops=35830)`.
+  - 2D Menu / Transition frames (`f1000 / f1400 / f1500`): **`R1 vs R2 = inf dB` (`max=0`, 100.0% bit-exact)**; `Live vs R1 = 84.66–inf dB`.
+  - 1581 Kyoto 3D (`39` sampled frames `f1580..f1960` on idle GPU 0): `Live vs R1` median `54.82 dB` (up to `71.80 dB`), `R1 vs R2` median `58.95 dB` (up to `80.42 dB`), with `>=20`-delta pixels = `0` across 140+ Kyoto frames (`f1630, f1650..f1740, f1840..f1870`).
+  - **Root-cause of residual `R1 vs R2` floor on Blackwell HW**: Scanning all 5,877 SPIR-V shaders in AC Shadows found **276 shaders with integer atomics** (`223` `OpAtomicIAdd`, `107` `OpAtomicOr`, `32` `OpAtomicUMax`, `12` `OpAtomicUMin`, `4` `OpAtomicExchange`, `4` `OpAtomicCompareExchange`, `0` `OpReadClockKHR`). Direct hardware micro-benchmark (`atomicAdd(cnt, 1u)`) on idle RTX PRO 5000 Blackwell proved non-deterministic warp/SM atomic ordering even across identical back-to-back launches (`1` workgroup / 2 warps: `100%` order swap; `256` workgroups: `97.66%` R1≠R2, `42.97%` R2≠R3), manifesting strictly in non-commutative alpha-blended Animus pillars (`f1500`) and single world-space-locked procedural ground scatter pebbles/grass tufts baked at cell load (`f1750..f1790`).
+- **Gate B & C — Bidirectional RTX HW ↔ RTX SmRast ↔ Real H20 SmRast Verification**:
+  - **Active Ray Tracing (`test_rt_sw`, `BUILD_AS` + `RayQuery`)**: Identical live render hash `3790ce270b897ae5` on Native RTX HW (`5012 MRays/s`) and Real H20 SmRast (`1190 MRays/s`).
+    - Recorded on Native RTX HW → replayed on Native RTX HW (`as=4, bda_exact=22, sub_fail=0`), RTX SmRast (`as=4, bda_exact=18, sub_fail=0`), and **Real H20 SmRast** (`as=4, bda_exact=18, sub_fail=0`).
+    - Recorded directly on **Real H20 SmRast** → replayed on Real H20 SmRast (`as=4, bda_exact=18, sub_fail=0`) and cross-replayed back on **Native RTX HW** (`as=4, bda_exact=22, sub_fail=0`).
+  - **Vulkan 1.3 Dynamic Rendering (`test_vk13_game_features`)**: Recorded directly on Real H20 SmRast → replayed cleanly on both Real H20 SmRast and Native RTX HW (`pipes=2/2, sub_fail=0`).
+  - **Real AAA DX12 Kyoto (`acs_kyoto`, 1,392 frames, `pipes=1,313`)**: Replayed with `smrast_replay v4.0` on **Real H20 SmRast** vs **Native RTX HW (`SMRAST_REPLAY_DED_IMG=1`)** → **`42.27 dB` (`MAE = 0.70 / 255`, `bda_exact=559, bda_reloc=0, pipe_fail=0, sub_fail=0`)**.
+- **Gate D — 1080p High + RTGI + `120.000 fps` + Frame-Locked 48 kHz Stereo Audio**:
+  - 384 locked Kyoto frames (`f1582..f1965`): `dt_ns = [8333333..8333334]` (`mean = 8333333.33 ns` = exact `120.000000 fps`), `aud_cnt = 400` samples/frame on 100% of frames (`rms = 0.02024`, `peak = 0.26740`).
+  - Exported 360-frame MP4 (`1920x1080`, `h264`, `120/1 fps`, `3.000000 s`, `aac 48000 Hz stereo`, smooth monotonic motion with zero frame-pacing jitter).

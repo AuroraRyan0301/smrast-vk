@@ -1,0 +1,777 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cstdint>
+#include <cmath>
+#include <ctime>
+#include <string>
+#include <vector>
+#include <deque>
+#include <unordered_map>
+#include <mutex>
+#include <atomic>
+#include <algorithm>
+#include <dlfcn.h>
+#include <link.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+// =============================================================================
+// libsmrast_vclock.so — Deterministic 120fps Virtual QPC Clock + Frame-Locked Audio
+//
+// 1. Virtual QPC Clock (SMRAST_VIRTUAL_FPS=120 + WINE_DISABLE_QPC_TSC=1):
+//    - Intercepts clock_gettime(CLOCK_MONOTONIC[_RAW]) ONLY when the immediate
+//      caller (__builtin_return_address(0)) resides inside Wine/Proton's ntdll.so.
+//    - Vulkan drivers, vkWaitForFences, pthread, and SmCallLog always see real
+//      CLOCK_MONOTONIC (zero deadlock risk!).
+//    - Two-state FREE / LOCKED clock with automatic stall-safety unlock (>3s).
+//
+// 2. Frame-Locked Audio Capture (SMRAST_CALLLOG_AUDIO=1):
+//    - Intercepts winepulse.so's libpulse.so.0 playback stream functions while
+//      forwarding pa_mainloop/pa_context to real PipeWire/PulseAudio.
+//    - Keeps the real PulseAudio stream corked and paces WASAPI/Wwise strictly
+//      to virtual time via pa_stream_writable_size / pa_stream_get_time /
+//      pa_stream_get_timing_info.
+//    - On every vkQueuePresentKHR (smrast_vclock_on_present), drains exact
+//      48000 / vfps (= 400 @ 120fps) stereo float32 samples into <dir>/audio.pcm!
+// =============================================================================
+
+namespace {
+
+using PfnClockGettime = int(*)(clockid_t, struct timespec*);
+static PfnClockGettime g_real_clock_gettime = nullptr;
+
+static inline uint64_t real_mono_ns() {
+    struct timespec ts{};
+    if (g_real_clock_gettime) g_real_clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+// --- Process filter (matches SMRAST_CALLLOG_PROC so wineserver/helpers stay untouched!) ---
+static bool g_proc_enabled = false;
+static uint32_t g_vfps = 0;
+static uint64_t g_stall_unlock_ns = 3000ULL * 1000000ULL; // 3 seconds
+static uint64_t g_lock_start_frame = 1;
+static bool g_audio_enabled = false;
+static char g_out_dir[512]{};
+static char g_arm_file[512]{};
+static bool g_armed = true;
+
+// --- ntdll.so executable code segment cache (lock-free read on clock_gettime hot path) ---
+struct AddrRange { uintptr_t lo, hi; };
+static constexpr int kMaxNtdllRanges = 8;
+static AddrRange g_ntdll_ranges[kMaxNtdllRanges]{};
+static std::atomic<int> g_ntdll_count{0};
+static std::atomic<uint32_t> g_ntdll_probe_ctr{0};
+static std::mutex g_ntdll_mtx;
+
+static int phdr_cb(struct dl_phdr_info* info, size_t, void* data) {
+    if (!info->dlpi_name || !strstr(info->dlpi_name, "ntdll.so")) return 0;
+    auto* out = reinterpret_cast<std::vector<AddrRange>*>(data);
+    for (int i = 0; i < info->dlpi_phnum; ++i) {
+        if (info->dlpi_phdr[i].p_type == PT_LOAD && (info->dlpi_phdr[i].p_flags & PF_X)) {
+            uintptr_t lo = (uintptr_t)info->dlpi_addr + (uintptr_t)info->dlpi_phdr[i].p_vaddr;
+            uintptr_t hi = lo + (uintptr_t)info->dlpi_phdr[i].p_memsz;
+            out->push_back({lo, hi});
+        }
+    }
+    return 0;
+}
+
+static void refresh_ntdll_ranges() {
+    std::lock_guard<std::mutex> lk(g_ntdll_mtx);
+    if (g_ntdll_count.load(std::memory_order_acquire) > 0) return;
+    std::vector<AddrRange> found;
+    dl_iterate_phdr(phdr_cb, &found);
+    if (!found.empty()) {
+        int n = std::min((int)found.size(), kMaxNtdllRanges);
+        for (int i = 0; i < n; ++i) g_ntdll_ranges[i] = found[i];
+        g_ntdll_count.store(n, std::memory_order_release);
+        fprintf(stderr, "[SmVClock] Locked onto ntdll.so (%d exec segs, base=0x%llx..0x%llx) target_fps=%u audio=%d\n",
+                n, (unsigned long long)found[0].lo, (unsigned long long)found[0].hi, g_vfps, (int)g_audio_enabled);
+    }
+}
+
+static inline bool is_ntdll_caller(void* ret_addr) {
+    int n = g_ntdll_count.load(std::memory_order_acquire);
+    if (__builtin_expect(n == 0, 0)) {
+        uint32_t c = g_ntdll_probe_ctr.fetch_add(1u, std::memory_order_relaxed);
+        if ((c & 255u) == 0u) refresh_ntdll_ranges();
+        n = g_ntdll_count.load(std::memory_order_acquire);
+        if (n == 0) return false;
+    }
+    uintptr_t a = (uintptr_t)ret_addr;
+    for (int i = 0; i < n; ++i) {
+        if (a >= g_ntdll_ranges[i].lo && a < g_ntdll_ranges[i].hi) return true;
+    }
+    return false;
+}
+
+// --- Two-state FREE / LOCKED Virtual Clock ---
+struct VClockState {
+    std::mutex mtx;
+    bool locked = false;
+    uint64_t present_count = 0;
+    uint64_t locked_frame = 0;
+    uint64_t base_vns = 0;         // vns at lock entry
+    uint64_t cur_frame_vns = 0;    // exact frame virtual time
+    uint64_t last_vns = 0;         // strictly monotonic watermark
+    uint64_t last_real_ns = 0;     // real mono ns at last query or present
+    uint64_t last_present_real = 0;
+    uint32_t intra_calls = 0;
+    uint64_t qpc_intercepts = 0;
+};
+static VClockState g_vc;
+
+static uint64_t vclock_query_ns() {
+    std::lock_guard<std::mutex> lk(g_vc.mtx);
+    uint64_t rnow = real_mono_ns();
+    if (g_vc.last_real_ns == 0) {
+        g_vc.last_real_ns = rnow;
+        g_vc.last_vns = rnow;
+    }
+    g_vc.qpc_intercepts++;
+    if (g_vc.locked) {
+        // Safety valve: if game is in a loading screen / shader compile (> stall_unlock_ns without Present), revert to FREE
+        if (rnow > g_vc.last_present_real && (rnow - g_vc.last_present_real) > g_stall_unlock_ns) {
+            g_vc.locked = false;
+            g_vc.last_real_ns = rnow;
+        } else {
+            // Strictly monotonic non-decreasing within [cur_frame_vns, cur_frame_vns + 100us] (0 drift even at 500k QPC/frame!)
+            uint64_t bump = std::min<uint64_t>((uint64_t)g_vc.intra_calls, 100000ULL);
+            g_vc.intra_calls++;
+            uint64_t v = g_vc.cur_frame_vns + bump;
+            if (v < g_vc.last_vns) v = g_vc.last_vns;
+            g_vc.last_vns = v;
+            return v;
+        }
+    }
+    // FREE state: advance smoothly from last_vns by real delta
+    uint64_t dt = (rnow > g_vc.last_real_ns) ? (rnow - g_vc.last_real_ns) : 0ULL;
+    g_vc.last_real_ns = rnow;
+    g_vc.last_vns += dt;
+    return g_vc.last_vns;
+}
+
+static uint64_t vclock_step_present() {
+    std::lock_guard<std::mutex> lk(g_vc.mtx);
+    uint64_t rnow = real_mono_ns();
+    if (g_vc.last_real_ns == 0) {
+        g_vc.last_real_ns = rnow;
+        g_vc.last_vns = rnow;
+    }
+    g_vc.present_count++;
+    g_vc.last_present_real = rnow;
+    if (g_vfps == 0) return g_vc.last_vns;
+
+    if (!g_vc.locked) {
+        if (g_vc.present_count >= g_lock_start_frame) {
+            g_vc.locked = true;
+            g_vc.base_vns = g_vc.last_vns;
+            g_vc.locked_frame = 1;
+            g_vc.cur_frame_vns = g_vc.base_vns + (g_vc.locked_frame * 1000000000ULL) / (uint64_t)g_vfps;
+            if (g_vc.cur_frame_vns <= g_vc.last_vns) g_vc.cur_frame_vns = g_vc.last_vns + 1000ULL;
+            g_vc.last_vns = g_vc.cur_frame_vns;
+            g_vc.intra_calls = 0;
+        }
+        return g_vc.last_vns;
+    }
+
+    g_vc.locked_frame++;
+    uint64_t next_vns = g_vc.base_vns + (g_vc.locked_frame * 1000000000ULL) / (uint64_t)g_vfps;
+    if (next_vns <= g_vc.last_vns) next_vns = g_vc.last_vns + 1000ULL;
+    g_vc.cur_frame_vns = next_vns;
+    g_vc.last_vns = next_vns;
+    g_vc.intra_calls = 0;
+    return g_vc.cur_frame_vns;
+}
+
+// =============================================================================
+// PulseAudio ABI structs & Frame-Locked Virtual Audio Sink
+// =============================================================================
+struct PaSampleSpec {
+    int format;       // 3 = S16LE, 5 = FLOAT32LE, 7 = S32LE
+    uint32_t rate;
+    uint8_t channels;
+};
+
+struct PaBufferAttr {
+    uint32_t maxlength;
+    uint32_t tlength;
+    uint32_t prebuf;
+    uint32_t minreq;
+    uint32_t fragsize;
+};
+
+struct PaTimingInfo {
+    struct timeval timestamp;
+    int synchronized_clocks;
+    uint64_t sink_usec;
+    uint64_t source_usec;
+    uint64_t transport_usec;
+    int playing;
+    int write_index_corrupt;
+    int64_t write_index;
+    int read_index_corrupt;
+    int64_t read_index;
+    uint64_t configured_sink_usec;
+    uint64_t configured_source_usec;
+    int64_t since_underrun;
+};
+
+static constexpr int kPaSampleU8        = 0;
+static constexpr int kPaSampleS16LE     = 3;
+static constexpr int kPaSampleFloat32LE = 5;
+static constexpr int kPaSampleS32LE     = 7;
+static constexpr int kPaStreamStartCorked = 0x0001;
+
+using PfnPaStreamNew        = void*(*)(void*, const char*, const PaSampleSpec*, const void*);
+using PfnPaStreamNewProp    = void*(*)(void*, const char*, const PaSampleSpec*, const void*, void*);
+using PfnPaStreamConnPlay   = int(*)(void*, const char*, const PaBufferAttr*, int, const void*, void*);
+using PfnPaStreamUnref      = void(*)(void*);
+using PfnPaStreamWrite      = int(*)(void*, const void*, size_t, void(*)(void*), int64_t, int);
+using PfnPaStreamWritable   = size_t(*)(const void*);
+using PfnPaStreamCork       = void*(*)(void*, int, void(*)(void*, int, void*), void*);
+using PfnPaStreamIsCorked   = int(*)(const void*);
+using PfnPaStreamDisconnect = int(*)(void*);
+using PfnPaStreamFlush      = void*(*)(void*, void(*)(void*, int, void*), void*);
+using PfnPaStreamGetTime    = int(*)(const void*, uint64_t*);
+using PfnPaStreamGetTiming  = const PaTimingInfo*(*)(void*);
+using PfnPaStreamUpdTiming  = void*(*)(void*, void(*)(void*, int, void*), void*);
+using PfnPaStreamUpdRate    = void*(*)(void*, uint32_t, void(*)(void*, int, void*), void*);
+using PfnPaStreamSetWriteCb = void(*)(void*, void(*)(void*, size_t, void*), void*);
+using PfnPaRtclockNow       = uint64_t(*)();
+
+struct PulseRealApi {
+    PfnPaStreamNew stream_new = nullptr;
+    PfnPaStreamNewProp stream_new_prop = nullptr;
+    PfnPaStreamConnPlay stream_conn_play = nullptr;
+    PfnPaStreamUnref stream_unref = nullptr;
+    PfnPaStreamWrite stream_write = nullptr;
+    PfnPaStreamWritable stream_writable = nullptr;
+    PfnPaStreamCork stream_cork = nullptr;
+    PfnPaStreamIsCorked stream_is_corked = nullptr;
+    PfnPaStreamDisconnect stream_disconnect = nullptr;
+    PfnPaStreamFlush stream_flush = nullptr;
+    PfnPaStreamGetTime stream_get_time = nullptr;
+    PfnPaStreamGetTiming stream_get_timing = nullptr;
+    PfnPaStreamUpdTiming stream_upd_timing = nullptr;
+    PfnPaStreamUpdRate stream_upd_rate = nullptr;
+    PfnPaStreamSetWriteCb stream_set_write_cb = nullptr;
+    PfnPaRtclockNow rtclock_now = nullptr;
+    void* pa_lib = nullptr;
+    bool loaded = false;
+    void load() {
+        if (loaded) return;
+        loaded = true;
+        // winepulse.so is dlopen'd RTLD_LOCAL by Wine's ntdll, so libpulse.so.0 is NOT in RTLD_NEXT scope!
+        // Grab the already-loaded libpulse.so.0 handle directly via RTLD_NOLOAD (fallback RTLD_LOCAL).
+        pa_lib = dlopen("libpulse.so.0", RTLD_LAZY | RTLD_NOLOAD);
+        if (!pa_lib) pa_lib = dlopen("libpulse.so.0", RTLD_LAZY | RTLD_LOCAL);
+        auto load_pa = [&](const char* sym) -> void* {
+            void* p = pa_lib ? dlvsym(pa_lib, sym, "PULSE_0") : nullptr;
+            if (!p && pa_lib) p = dlsym(pa_lib, sym);
+            if (!p) p = dlvsym(RTLD_NEXT, sym, "PULSE_0");
+            return p ? p : dlsym(RTLD_NEXT, sym);
+        };
+        stream_new          = (PfnPaStreamNew)load_pa("pa_stream_new");
+        stream_new_prop     = (PfnPaStreamNewProp)load_pa("pa_stream_new_with_proplist");
+        stream_conn_play    = (PfnPaStreamConnPlay)load_pa("pa_stream_connect_playback");
+        stream_unref        = (PfnPaStreamUnref)load_pa("pa_stream_unref");
+        stream_write        = (PfnPaStreamWrite)load_pa("pa_stream_write");
+        stream_writable     = (PfnPaStreamWritable)load_pa("pa_stream_writable_size");
+        stream_cork         = (PfnPaStreamCork)load_pa("pa_stream_cork");
+        stream_is_corked    = (PfnPaStreamIsCorked)load_pa("pa_stream_is_corked");
+        stream_disconnect   = (PfnPaStreamDisconnect)load_pa("pa_stream_disconnect");
+        stream_flush        = (PfnPaStreamFlush)load_pa("pa_stream_flush");
+        stream_get_time     = (PfnPaStreamGetTime)load_pa("pa_stream_get_time");
+        stream_get_timing   = (PfnPaStreamGetTiming)load_pa("pa_stream_get_timing_info");
+        stream_upd_timing   = (PfnPaStreamUpdTiming)load_pa("pa_stream_update_timing_info");
+        stream_upd_rate     = (PfnPaStreamUpdRate)load_pa("pa_stream_update_sample_rate");
+        stream_set_write_cb = (PfnPaStreamSetWriteCb)load_pa("pa_stream_set_write_callback");
+        rtclock_now         = (PfnPaRtclockNow)load_pa("pa_rtclock_now");
+    }
+};
+static PulseRealApi g_pa;
+
+static uint32_t pa_bps(int fmt) {
+    switch (fmt) {
+        case kPaSampleU8: return 1u;
+        case kPaSampleS16LE: return 2u;
+        case kPaSampleFloat32LE: case kPaSampleS32LE: return 4u;
+        default: return 4u;
+    }
+}
+
+struct VirtualStream {
+    PaSampleSpec ss{kPaSampleFloat32LE, 48000u, 2u};
+    bool is_playback = false;
+    bool corked = true;
+    uint32_t frame_bytes = 8u;
+    uint32_t max_buf_frames = 1920u; // 40ms @ 48kHz virtual headroom
+    std::deque<float> stereo_q;      // interleaved L, R @ 48kHz
+    int64_t write_index = 0;
+    int64_t read_index = 0;
+    uint64_t consumed_frames = 0;
+    PaTimingInfo timing{};
+    void (*write_cb)(void*, size_t, void*) = nullptr;
+    void* write_ud = nullptr;
+};
+
+struct AudioState {
+    std::mutex mtx;
+    std::unordered_map<const void*, VirtualStream> streams;
+    FILE* pcm_f = nullptr;
+    bool meta_written = false;
+    uint64_t total_samples_written = 0;
+    uint64_t sample_rem_num = 0; // exact rational accumulator for non-integer 48000/vfps
+    uint64_t last_free_drain_ns = 0;
+    static constexpr uint32_t kOutRate = 48000u;
+
+    void ensure_file_locked() {
+        if (pcm_f || g_out_dir[0] == '\0') return;
+        mkdir(g_out_dir, 0755);
+        std::string ppath = std::string(g_out_dir) + "/audio.pcm";
+        pcm_f = fopen(ppath.c_str(), "wb");
+        if (!meta_written) {
+            meta_written = true;
+            std::string mpath = std::string(g_out_dir) + "/audio.json";
+            FILE* mf = fopen(mpath.c_str(), "w");
+            if (mf) {
+                uint32_t eff_fps = g_vfps ? g_vfps : 120u;
+                fprintf(mf, "{\"sample_rate\":%u,\"channels\":2,\"format\":\"f32le\",\"vfps\":%u,\"samples_per_frame\":%.6f}\n",
+                        kOutRate, eff_fps, (double)kOutRate / (double)eff_fps);
+                fclose(mf);
+            }
+        }
+    }
+
+    ~AudioState() {
+        if (pcm_f) { fflush(pcm_f); fclose(pcm_f); pcm_f = nullptr; }
+    }
+};
+static AudioState g_aud;
+
+static void decode_to_stereo_48k(const PaSampleSpec& ss, const void* data, size_t nbytes, std::deque<float>& out) {
+    uint32_t ch = std::max<uint32_t>(1u, ss.channels);
+    uint32_t bps = pa_bps(ss.format);
+    uint32_t fb = ch * bps;
+    if (fb == 0 || nbytes < fb) return;
+    size_t nframes = nbytes / fb;
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(data);
+
+    auto read_s = [&](size_t f, uint32_t c) -> float {
+        const uint8_t* q = p + f * fb + c * bps;
+        switch (ss.format) {
+            case kPaSampleFloat32LE: { float v; std::memcpy(&v, q, 4); return v; }
+            case kPaSampleS16LE: { int16_t v; std::memcpy(&v, q, 2); return (float)v / 32768.0f; }
+            case kPaSampleS32LE: { int32_t v; std::memcpy(&v, q, 4); return (float)((double)v / 2147483648.0); }
+            case kPaSampleU8: return ((float)q[0] - 128.0f) / 128.0f;
+            default: return 0.0f;
+        }
+    };
+
+    auto frame_lr = [&](size_t f, float& L, float& R) {
+        if (ch == 1u) {
+            L = R = read_s(f, 0);
+        } else if (ch == 2u) {
+            L = read_s(f, 0); R = read_s(f, 1);
+        } else if (ch >= 6u) {
+            // Standard 5.1/7.1 downmix (FL, FR, FC, LFE, RL, RR [, SL, SR])
+            float fl = read_s(f, 0), fr = read_s(f, 1), fc = read_s(f, 2);
+            float rl = read_s(f, 4), rr = read_s(f, 5);
+            L = fl + 0.7071f * fc + 0.7071f * rl;
+            R = fr + 0.7071f * fc + 0.7071f * rr;
+            if (ch >= 8u) { L += 0.7071f * read_s(f, 6); R += 0.7071f * read_s(f, 7); }
+        } else {
+            L = read_s(f, 0); R = read_s(f, 1);
+        }
+    };
+
+    if (ss.rate == AudioState::kOutRate || ss.rate == 0u) {
+        for (size_t f = 0; f < nframes; ++f) {
+            float L, R; frame_lr(f, L, R);
+            out.push_back(L); out.push_back(R);
+        }
+    } else {
+        // Linear resample to 48kHz
+        double ratio = (double)ss.rate / (double)AudioState::kOutRate;
+        size_t out_n = (size_t)std::llround((double)nframes / ratio);
+        for (size_t i = 0; i < out_n; ++i) {
+            double src_f = (double)i * ratio;
+            size_t f0 = std::min(nframes - 1, (size_t)src_f);
+            size_t f1 = std::min(nframes - 1, f0 + 1);
+            float t = (float)(src_f - (double)f0);
+            float L0, R0, L1, R1;
+            frame_lr(f0, L0, R0); frame_lr(f1, L1, R1);
+            out.push_back(L0 + (L1 - L0) * t);
+            out.push_back(R0 + (R1 - R0) * t);
+        }
+    }
+}
+
+static void audio_drain_frame(uint64_t& out_start, uint32_t& out_cnt, bool record_to_file) {
+    out_start = 0; out_cnt = 0;
+    if (!g_audio_enabled) return;
+    std::lock_guard<std::mutex> lk(g_aud.mtx);
+    uint32_t nsamples = 0;
+    if (record_to_file) {
+        g_aud.ensure_file_locked();
+        uint32_t eff_fps = g_vfps ? g_vfps : 120u;
+        uint64_t num = (uint64_t)AudioState::kOutRate + g_aud.sample_rem_num;
+        nsamples = (uint32_t)(num / eff_fps);
+        g_aud.sample_rem_num = num % eff_fps;
+        g_aud.last_free_drain_ns = real_mono_ns();
+        out_start = g_aud.total_samples_written;
+        out_cnt = nsamples;
+    } else {
+        // FREE mode (menus/loading before arm): drain at real wall-clock rate so Wwise audio never stalls!
+        uint64_t now = real_mono_ns();
+        uint64_t dt_ns = (g_aud.last_free_drain_ns > 0 && now > g_aud.last_free_drain_ns)
+            ? std::min<uint64_t>(now - g_aud.last_free_drain_ns, 200000000ULL) : 8333333ULL;
+        g_aud.last_free_drain_ns = now;
+        nsamples = (uint32_t)((dt_ns * AudioState::kOutRate) / 1000000000ULL);
+        if (nsamples == 0) nsamples = 400u;
+    }
+    std::vector<float> mix((size_t)nsamples * 2u, 0.0f);
+
+    for (auto& kv : g_aud.streams) {
+        VirtualStream& vs = kv.second;
+        if (!vs.is_playback || vs.corked) continue;
+        size_t avail_frames = vs.stereo_q.size() / 2u;
+        size_t take = std::min<size_t>(avail_frames, nsamples);
+        for (size_t i = 0; i < take; ++i) {
+            mix[i * 2 + 0] += vs.stereo_q.front(); vs.stereo_q.pop_front();
+            mix[i * 2 + 1] += vs.stereo_q.front(); vs.stereo_q.pop_front();
+        }
+        vs.consumed_frames += nsamples;
+        uint64_t rate_scaled = (vs.ss.rate == AudioState::kOutRate || vs.ss.rate == 0u)
+            ? nsamples : ((uint64_t)nsamples * vs.ss.rate) / AudioState::kOutRate;
+        vs.read_index += (int64_t)(rate_scaled * vs.frame_bytes);
+        if (vs.read_index > vs.write_index) vs.read_index = vs.write_index;
+    }
+
+    if (record_to_file) {
+        for (float& s : mix) {
+            if (s > 1.0f) s = 1.0f;
+            else if (s < -1.0f) s = -1.0f;
+        }
+        if (g_aud.pcm_f && !mix.empty()) {
+            fwrite(mix.data(), sizeof(float), mix.size(), g_aud.pcm_f);
+            if ((g_aud.total_samples_written % 48000u) < nsamples) fflush(g_aud.pcm_f);
+        }
+        g_aud.total_samples_written += nsamples;
+    }
+}
+
+extern "C" void smrast_vclock_on_present(uint64_t fid, uint64_t* out_vclock_ns, uint64_t* out_aud_start, uint32_t* out_aud_cnt);
+
+__attribute__((constructor))
+static void smrast_vclock_ctor() {
+    void* p_cg = dlvsym(RTLD_NEXT, "clock_gettime", "GLIBC_2.17");
+    g_real_clock_gettime = (PfnClockGettime)(p_cg ? p_cg : dlsym(RTLD_NEXT, "clock_gettime"));
+    const char* vf = getenv("SMRAST_VIRTUAL_FPS");
+    const char* au = getenv("SMRAST_CALLLOG_AUDIO");
+    const char* dr = getenv("SMRAST_CALLLOG_DIR");
+    if ((!vf || atoi(vf) <= 0) && (!au || atoi(au) == 0)) return;
+
+    if (const char* pf = getenv("SMRAST_CALLLOG_PROC"); pf && *pf) {
+        char cmdline[4096]{};
+        FILE* cf = fopen("/proc/self/cmdline", "rb");
+        size_t n = 0;
+        if (cf) { n = fread(cmdline, 1, sizeof(cmdline) - 1, cf); fclose(cf); }
+        cmdline[n] = '\0';
+        // Skip python/proton/umu/wineserver launchers via argv[0], then match target anywhere in cmdline
+        // (because constructor runs in wine64-preloader before Wine overwrites argv[0]!).
+        if (strstr(cmdline, "python") || strstr(cmdline, "umu") || strstr(cmdline, "wineserver") ||
+            strstr(cmdline, "services.exe") || strstr(cmdline, "explorer.exe") || strstr(cmdline, "wineboot")) return;
+        for (size_t i = 0; i < n; ++i) if (cmdline[i] == '\0') cmdline[i] = ' ';
+        if (!strstr(cmdline, pf)) return;
+    }
+
+    g_proc_enabled = true;
+    if (vf && atoi(vf) > 0) g_vfps = (uint32_t)atoi(vf);
+    if (const char* sm = getenv("SMRAST_VCLOCK_STALL_MS"); sm && atoi(sm) > 0)
+        g_stall_unlock_ns = (uint64_t)atoi(sm) * 1000000ULL;
+    if (const char* sf = getenv("SMRAST_VCLOCK_START_FRAME"); sf && atoi(sf) >= 1)
+        g_lock_start_frame = (uint64_t)atoi(sf);
+    if (au && atoi(au) != 0) g_audio_enabled = true;
+    if (dr && *dr) { strncpy(g_out_dir, dr, sizeof(g_out_dir) - 1); g_out_dir[sizeof(g_out_dir) - 1] = '\0'; }
+    if (const char* af = getenv("SMRAST_VCLOCK_ARM_FILE"); af && *af) {
+        strncpy(g_arm_file, af, sizeof(g_arm_file) - 1); g_arm_file[sizeof(g_arm_file) - 1] = '\0';
+        g_armed = (access(g_arm_file, F_OK) == 0);
+    }
+    refresh_ntdll_ranges();
+    char cb_buf[64];
+    snprintf(cb_buf, sizeof(cb_buf), "%d:%llx", (int)getpid(), (unsigned long long)(uintptr_t)&smrast_vclock_on_present);
+    setenv("SMRAST_VCLOCK_CB_PTR", cb_buf, 1);
+    fprintf(stderr, "[SmVClock] Initialized pid=%d vfps=%u audio=%d armed=%d dir=%s arm=%s\n",
+            (int)getpid(), g_vfps, (int)g_audio_enabled, (int)g_armed, g_out_dir, g_arm_file);
+}
+
+} // namespace
+
+// =============================================================================
+// Exported Hooks: clock_gettime + smrast_vclock_on_present + libpulse.so.0
+// =============================================================================
+extern "C" {
+
+void smrast_vclock_on_present(uint64_t fid, uint64_t* out_vclock_ns, uint64_t* out_aud_start, uint32_t* out_aud_cnt) {
+    uint64_t vns = 0, astart = 0;
+    uint32_t acnt = 0;
+    if (g_proc_enabled) {
+        if (!g_armed && g_arm_file[0] != '\0' && access(g_arm_file, F_OK) == 0) {
+            g_armed = true;
+            fprintf(stderr, "[SmVClock] ARMED at frame %llu -> locking to %u fps + frame-locked audio!\n",
+                    (unsigned long long)fid, g_vfps);
+        }
+        if (g_armed) {
+            if (g_vfps > 0) vns = vclock_step_present();
+            if (g_audio_enabled) audio_drain_frame(astart, acnt, true);
+        } else {
+            if (g_audio_enabled) audio_drain_frame(astart, acnt, false);
+        }
+    }
+    if (out_vclock_ns) *out_vclock_ns = vns;
+    if (out_aud_start) *out_aud_start = astart;
+    if (out_aud_cnt) *out_aud_cnt = acnt;
+}
+
+int clock_gettime(clockid_t clk_id, struct timespec* tp) {
+    if (!g_real_clock_gettime) {
+        void* p_cg = dlvsym(RTLD_NEXT, "clock_gettime", "GLIBC_2.17");
+        g_real_clock_gettime = (PfnClockGettime)(p_cg ? p_cg : dlsym(RTLD_NEXT, "clock_gettime"));
+    }
+    if (g_proc_enabled && g_vfps > 0 &&
+        (clk_id == CLOCK_MONOTONIC || clk_id == CLOCK_MONOTONIC_RAW || clk_id == CLOCK_MONOTONIC_COARSE) &&
+        is_ntdll_caller(__builtin_return_address(0))) {
+        uint64_t vns = vclock_query_ns();
+        tp->tv_sec = (time_t)(vns / 1000000000ULL);
+        tp->tv_nsec = (long)(vns % 1000000000ULL);
+        return 0;
+    }
+    return g_real_clock_gettime(clk_id, tp);
+}
+
+// --- PulseAudio Playback Stream Interceptors (active ONLY when g_proc_enabled && g_audio_enabled) ---
+void* pa_stream_new(void* c, const char* name, const PaSampleSpec* ss, const void* map) {
+    g_pa.load();
+    void* s = g_pa.stream_new ? g_pa.stream_new(c, name, ss, map) : nullptr;
+    if (s && g_proc_enabled && g_audio_enabled && ss) {
+        std::lock_guard<std::mutex> lk(g_aud.mtx);
+        VirtualStream& vs = g_aud.streams[s];
+        vs.ss = *ss;
+        vs.frame_bytes = std::max<uint32_t>(1u, ss->channels) * pa_bps(ss->format);
+    }
+    return s;
+}
+
+void* pa_stream_new_with_proplist(void* c, const char* name, const PaSampleSpec* ss, const void* map, void* p) {
+    g_pa.load();
+    void* s = g_pa.stream_new_prop ? g_pa.stream_new_prop(c, name, ss, map, p) : nullptr;
+    if (s && g_proc_enabled && g_audio_enabled && ss) {
+        std::lock_guard<std::mutex> lk(g_aud.mtx);
+        VirtualStream& vs = g_aud.streams[s];
+        vs.ss = *ss;
+        vs.frame_bytes = std::max<uint32_t>(1u, ss->channels) * pa_bps(ss->format);
+    }
+    return s;
+}
+
+int pa_stream_connect_playback(void* s, const char* dev, const PaBufferAttr* attr, int flags, const void* vol, void* sync) {
+    g_pa.load();
+    if (!g_pa.stream_conn_play) return -1;
+    if (g_proc_enabled && g_audio_enabled && s) {
+        // Keep the real PulseAudio stream corked so real-time audio clock never drifts vs virtual 120fps clock!
+        int r = g_pa.stream_conn_play(s, dev, attr, flags | kPaStreamStartCorked, vol, sync);
+        if (r == 0) {
+            std::lock_guard<std::mutex> lk(g_aud.mtx);
+            auto& vs = g_aud.streams[s];
+            vs.is_playback = true;
+            vs.corked = (flags & kPaStreamStartCorked) != 0;
+            if (attr && attr->tlength > 0 && attr->tlength != 0xFFFFFFFFu && vs.frame_bytes > 0) {
+                uint32_t tf = attr->tlength / vs.frame_bytes;
+                vs.max_buf_frames = std::max<uint32_t>(960u, std::min<uint32_t>(tf * 2u, 4800u));
+            }
+            fprintf(stderr, "[SmVClock-Audio] Attached virtual playback stream=%p rate=%u ch=%u fmt=%d max_buf=%u frames\n",
+                    s, vs.ss.rate, (unsigned)vs.ss.channels, vs.ss.format, vs.max_buf_frames);
+        }
+        return r;
+    }
+    return g_pa.stream_conn_play(s, dev, attr, flags, vol, sync);
+}
+
+void pa_stream_unref(void* s) {
+    g_pa.load();
+    if (g_proc_enabled && g_audio_enabled && s) {
+        // Note: stream refcount might still be > 1, so only erase on disconnect/final unref? Safe to keep small map or erase on disconnect.
+    }
+    if (g_pa.stream_unref) g_pa.stream_unref(s);
+}
+
+size_t pa_stream_writable_size(const void* s) {
+    g_pa.load();
+    if (g_proc_enabled && g_audio_enabled && s) {
+        std::lock_guard<std::mutex> lk(g_aud.mtx);
+        auto it = g_aud.streams.find(s);
+        if (it != g_aud.streams.end() && it->second.is_playback) {
+            size_t queued = it->second.stereo_q.size() / 2u;
+            if (queued >= it->second.max_buf_frames) return 0u;
+            size_t free_frames = it->second.max_buf_frames - queued;
+            return free_frames * it->second.frame_bytes;
+        }
+    }
+    return g_pa.stream_writable ? g_pa.stream_writable(s) : 0u;
+}
+
+int pa_stream_write(void* s, const void* data, size_t nbytes, void(*free_cb)(void*), int64_t offset, int seek) {
+    g_pa.load();
+    if (g_proc_enabled && g_audio_enabled && s) {
+        bool intercepted = false;
+        {
+            std::lock_guard<std::mutex> lk(g_aud.mtx);
+            auto it = g_aud.streams.find(s);
+            if (it != g_aud.streams.end() && it->second.is_playback) {
+                intercepted = true;
+                if (data && nbytes > 0) {
+                    decode_to_stereo_48k(it->second.ss, data, nbytes, it->second.stereo_q);
+                    it->second.write_index += (int64_t)nbytes;
+                }
+            }
+        }
+        if (intercepted) {
+            if (free_cb && data) free_cb(const_cast<void*>(data));
+            return 0;
+        }
+    }
+    return g_pa.stream_write ? g_pa.stream_write(s, data, nbytes, free_cb, offset, seek) : -1;
+}
+
+void* pa_stream_cork(void* s, int b, void(*cb)(void*, int, void*), void* ud) {
+    g_pa.load();
+    if (g_proc_enabled && g_audio_enabled && s) {
+        bool is_pb = false;
+        {
+            std::lock_guard<std::mutex> lk(g_aud.mtx);
+            auto it = g_aud.streams.find(s);
+            if (it != g_aud.streams.end() && it->second.is_playback) {
+                is_pb = true;
+                it->second.corked = (b != 0);
+            }
+        }
+        if (is_pb && g_pa.stream_cork) return g_pa.stream_cork(s, 1 /*keep real corked*/, cb, ud);
+    }
+    return g_pa.stream_cork ? g_pa.stream_cork(s, b, cb, ud) : nullptr;
+}
+
+int pa_stream_is_corked(const void* s) {
+    g_pa.load();
+    if (g_proc_enabled && g_audio_enabled && s) {
+        std::lock_guard<std::mutex> lk(g_aud.mtx);
+        auto it = g_aud.streams.find(s);
+        if (it != g_aud.streams.end() && it->second.is_playback) return it->second.corked ? 1 : 0;
+    }
+    return g_pa.stream_is_corked ? g_pa.stream_is_corked(s) : 0;
+}
+
+int pa_stream_disconnect(void* s) {
+    g_pa.load();
+    if (g_proc_enabled && g_audio_enabled && s) {
+        std::lock_guard<std::mutex> lk(g_aud.mtx);
+        g_aud.streams.erase(s);
+    }
+    return g_pa.stream_disconnect ? g_pa.stream_disconnect(s) : 0;
+}
+
+void* pa_stream_flush(void* s, void(*cb)(void*, int, void*), void* ud) {
+    g_pa.load();
+    if (g_proc_enabled && g_audio_enabled && s) {
+        std::lock_guard<std::mutex> lk(g_aud.mtx);
+        auto it = g_aud.streams.find(s);
+        if (it != g_aud.streams.end() && it->second.is_playback) {
+            it->second.stereo_q.clear();
+            it->second.read_index = it->second.write_index;
+        }
+    }
+    return g_pa.stream_flush ? g_pa.stream_flush(s, cb, ud) : nullptr;
+}
+
+int pa_stream_get_time(const void* s, uint64_t* r_usec) {
+    g_pa.load();
+    if (g_proc_enabled && g_audio_enabled && s && r_usec) {
+        std::lock_guard<std::mutex> lk(g_aud.mtx);
+        auto it = g_aud.streams.find(s);
+        if (it != g_aud.streams.end() && it->second.is_playback) {
+            *r_usec = (it->second.consumed_frames * 1000000ULL) / AudioState::kOutRate;
+            return 0;
+        }
+    }
+    return g_pa.stream_get_time ? g_pa.stream_get_time(s, r_usec) : -1;
+}
+
+const PaTimingInfo* pa_stream_get_timing_info(void* s) {
+    g_pa.load();
+    if (g_proc_enabled && g_audio_enabled && s) {
+        std::lock_guard<std::mutex> lk(g_aud.mtx);
+        auto it = g_aud.streams.find(s);
+        if (it != g_aud.streams.end() && it->second.is_playback) {
+            auto& ti = it->second.timing;
+            uint64_t now_us = (g_vfps > 0) ? (vclock_query_ns() / 1000ULL) : (real_mono_ns() / 1000ULL);
+            ti.timestamp.tv_sec = (time_t)(now_us / 1000000ULL);
+            ti.timestamp.tv_usec = (suseconds_t)(now_us % 1000000ULL);
+            ti.synchronized_clocks = 1;
+            ti.sink_usec = 0;
+            ti.source_usec = 0;
+            ti.transport_usec = 0;
+            ti.playing = it->second.corked ? 0 : 1;
+            ti.write_index_corrupt = 0;
+            ti.write_index = it->second.write_index;
+            ti.read_index_corrupt = 0;
+            ti.read_index = it->second.read_index;
+            ti.configured_sink_usec = 10000;
+            ti.configured_source_usec = 0;
+            ti.since_underrun = 1;
+            return &ti;
+        }
+    }
+    return g_pa.stream_get_timing ? g_pa.stream_get_timing(s) : nullptr;
+}
+
+void* pa_stream_update_timing_info(void* s, void(*cb)(void*, int, void*), void* ud) {
+    g_pa.load();
+    return g_pa.stream_upd_timing ? g_pa.stream_upd_timing(s, cb, ud) : nullptr;
+}
+
+void* pa_stream_update_sample_rate(void* s, uint32_t rate, void(*cb)(void*, int, void*), void* ud) {
+    g_pa.load();
+    if (g_proc_enabled && g_audio_enabled && s && rate > 0) {
+        std::lock_guard<std::mutex> lk(g_aud.mtx);
+        auto it = g_aud.streams.find(s);
+        if (it != g_aud.streams.end() && it->second.is_playback) it->second.ss.rate = rate;
+    }
+    return g_pa.stream_upd_rate ? g_pa.stream_upd_rate(s, rate, cb, ud) : nullptr;
+}
+
+void pa_stream_set_write_callback(void* s, void(*cb)(void*, size_t, void*), void* ud) {
+    g_pa.load();
+    if (g_proc_enabled && g_audio_enabled && s) {
+        std::lock_guard<std::mutex> lk(g_aud.mtx);
+        auto it = g_aud.streams.find(s);
+        if (it != g_aud.streams.end()) { it->second.write_cb = cb; it->second.write_ud = ud; }
+    }
+    if (g_pa.stream_set_write_cb) g_pa.stream_set_write_cb(s, cb, ud);
+}
+
+uint64_t pa_rtclock_now() {
+    g_pa.load();
+    if (g_proc_enabled && g_vfps > 0 && g_audio_enabled) {
+        return vclock_query_ns() / 1000ULL;
+    }
+    return g_pa.rtclock_now ? g_pa.rtclock_now() : (real_mono_ns() / 1000ULL);
+}
+
+} // extern "C"
