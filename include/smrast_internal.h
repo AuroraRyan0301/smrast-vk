@@ -496,6 +496,12 @@ struct SmBuffer {
     std::atomic<uint32_t> idx_cache_gen{0};
     std::atomic<bool> idx_cache_eligible{false};
     std::atomic<bool> app_bda_queried{false};
+    // Wave 3B-4 / 3H-1: 64-chunk range-based invalidation + immutable GPU snapshot ring for indirect draws
+    uint32_t idx_chunk_shift = 12u;
+    std::atomic<uint64_t> idx_chunk_disabled_mask{0ULL};
+    std::atomic<uint32_t> idx_chunk_gen[64] = {};
+    std::atomic<uint32_t> idx_snap_slot{0};
+    std::atomic_flag idx_snap_lock = ATOMIC_FLAG_INIT;
 };
 
 struct SmImage {
@@ -578,6 +584,10 @@ struct SmImageView {
     // v2.0 Step 4.2: Lock-free bindless 2D SAMPLED_IMAGE slot cache (eliminates per-descriptor dev->mtx locks in UpdateDescriptorSets!)
     std::atomic<uint32_t> bl_img_slot{0};
     std::atomic<uint32_t> bl_img_lay{0xFFFFFFFFu};
+    std::atomic<uint32_t> bl_tex_slot{0};
+    std::atomic<uint32_t> bl_tex_lay{0xFFFFFFFFu};
+    std::atomic<uint64_t> bl_tex_samp{0};
+    std::atomic<uint32_t> bl_tex_sgen{0};
 };
 
 struct SmSubpassDesc {
@@ -618,9 +628,12 @@ struct SmDynUboDesc {
 static constexpr uint32_t SM_BINDLESS_MAX_TEX    = 65536;
 static constexpr uint32_t SM_BINDLESS_MAX_IMG    = 65536;
 static constexpr uint32_t SM_BINDLESS_MAX_SAMP   = 4096;
-static constexpr uint32_t SM_BINDLESS_MAX_IMG3D  = 2048;
-static constexpr uint32_t SM_BINDLESS_MAX_CUBE   = 2048;
-static constexpr uint32_t SM_BINDLESS_MAX_CUBEARR = 1024;
+static constexpr uint32_t SM_BINDLESS_MAX_IMG3D    = 2048;
+static constexpr uint32_t SM_BINDLESS_MAX_CUBE     = 2048;
+static constexpr uint32_t SM_BINDLESS_MAX_CUBEARR  = 1024;
+static constexpr uint32_t SM_BINDLESS_MAX_UIMG3D   = 1024;
+static constexpr uint32_t SM_BINDLESS_MAX_UIMG2D   = 2048;
+static constexpr uint32_t SM_BINDLESS_MAX_IMG2DARR = 2048;
 static constexpr uint32_t SM_BINDLESS_MAX_TBUF   = 131072; // dynamically clamped to device maxPerStageDescriptorUpdateAfterBindSampledImages!
 static constexpr uint32_t SM_BINDLESS_MAX_RES    = 16;   // up to 16 texture/sampler slots per FS
 static constexpr uint32_t SM_BINDLESS_MAX_UBOS   = 8;    // up to 8 BDA UBO pointers per FS (fits exact 128B!)
@@ -665,6 +678,7 @@ static constexpr uint32_t SM_DC_IDX_BYTE_OFF     = 4817u; // single-draw idx_buf
 static constexpr uint32_t SM_DC_OVF_FS_HDR_EXT   = 4832u; // 4 extra surviving-hit FS headers (ovf round 5..8): 4832, 4836, 4840, 4844
 static constexpr uint32_t SM_DC_PEEL_HDR_EXT     = 4848u; // 4 extra peel headers (ovf round 5..8): 4848, 4852, 4856, 4860
 static constexpr uint32_t SM_DC_M4_YSLICE_DONE   = 4864u; // 32 atomic self-clearing tile completion counters for Mode 4 Y-slice depth-only draws (4864..4895)
+static constexpr uint32_t SM_DC_MDI_SCAN         = 4896u; // 8 CTAs x 4 words (4896..4927) generation-tagged decoupled lookback for multi-CTA smrast_mdi_compact.comp
 // v1.5 / v2.0 Per-Layer Nanite Multi-FS indirect dispatch headers (128 materials!)
 //   Layer 0: 5120..5631 (128 * 4 words), d2m: 5632..6143 (512 words = 2048 draws * 1B),
 //   Layers 1..5: 6144..8703 (5 * 512 words) — well inside 65536-word ind_disp_buf.
@@ -685,6 +699,10 @@ enum SmBindlessResKind : uint8_t {
     SM_BL_IMG_3D      = 8,
     SM_BL_IMG_CUBE    = 9,
     SM_BL_IMG_CUBEARR = 10,
+    SM_BL_UIMG_3D     = 11,
+    SM_BL_UIMG_2D     = 12,
+    SM_BL_IMG_2DARR   = 13,
+    SM_BL_SSBO_BDA    = 14,
 };
 
 struct SmBindlessSlot {
@@ -759,6 +777,9 @@ struct SmDsResourceRec {
     uint32_t    bl_img3d_idx = 0;
     uint32_t    bl_cube_idx = 0;
     uint32_t    bl_cubearr_idx = 0;
+    uint32_t    bl_uimg3d_idx = 0;
+    uint32_t    bl_uimg2d_idx = 0;
+    uint32_t    bl_img2darr_idx = 0;
     uint32_t    bl_samp_idx = 0;
     VkBufferView real_bview = VK_NULL_HANDLE;
     uint32_t    bl_tbuf_idx = 0;
@@ -780,6 +801,7 @@ struct SmFsCompileHints {
     bool     depth_bounds_en        = true;
     bool     enable_tbuf            = false;
     bool     enable_fused_blend     = false;
+    uint32_t subgroup_size          = 32u;
     bool     enable_direct_storage  = false;
     bool     alpha_to_one           = false;
     bool     has_discard_rects      = false;
@@ -902,7 +924,10 @@ struct SmPipeline {
     VkPipeline fs_pers_pipe = VK_NULL_HANDLE;      // SM_FS_MODE = 1 (Lazy Persistent Work-Stealing FS)
     VkPipeline fs_quad_pipe = VK_NULL_HANDLE;      // SM_FS_MODE = 2 (Lazy Dedicated Fused-Quad FS)
     VkPipeline fs_quad_inline_pipe = VK_NULL_HANDLE; // SM_FS_MODE = 3 (Lazy Zero-Bin Inline-Edge Fused-Quad FS)
-    VkPipeline fs_fused_blend_pipe = VK_NULL_HANDLE; // SM_FS_MODE = 4 (Lazy Tile-SRAM Fused Raster + Inline FS for Unlimited Blend Layers)
+    VkPipeline fs_fused_blend_pipe = VK_NULL_HANDLE; // SM_FS_MODE = 4 (Default variant mask=7)
+    VkShaderModule fs_m4_mod = VK_NULL_HANDLE;       // Wave 3E-2: Retained dedicated Mode-4 module for zero-relower SpecConst variants
+    VkPipeline fs_m4_vars[32] = {}; // [bit0=stest, bit1=dwrite, bit2=dtest, bits4:3=msaa(0=none,1=4x,2=2x,3=dyn)]
+    VkPipeline fs_mode5_atest_pipe = VK_NULL_HANDLE; // SM_FS_MODE = 5 (Lazy Tile-SRAM Commutative Inline Alpha-Test for Shadows & G-Buffer)
     VkPipeline fs_nobind_pipe = VK_NULL_HANDLE;      // Fail-closed lazy direct-descriptor FS fallback (when bindless heap full / view-type mismatch)
     VkPipeline vs_nobind_pipe = VK_NULL_HANDLE;      // Fail-closed lazy direct-descriptor VS fallback
     bool       nobind_fallback_tried = false;
@@ -920,6 +945,7 @@ struct SmPipeline {
     bool fs_uses_flat_or_primid = false;
     bool fs_fused_blend_ok = false;
     bool fs_fused_depth_ok = false;
+    bool fs_mode5_atest_ok = false;
     SmVertexInputState vtx_input;
     uint32_t vtx_binding_strides[SM_MAX_VTX_BINDINGS] = {16,16,16,16,16,16,16,16};
     uint32_t vtx_inst_rate_mask = 0;
@@ -1145,6 +1171,19 @@ struct SmSwapchain {
     void* xlib_gc = nullptr;
     void* xlib_shm_imgs[2] = {nullptr, nullptr};
     void* xlib_shminfos[2] = {nullptr, nullptr};
+    // Wave 2B-3F: Async WSI X11/XCB swizzle + MIT-SHM presenter thread (hides 1.8ms XShmPutImage off critical path!)
+    std::thread             wsi_thread;
+    std::mutex              wsi_mtx;
+    std::condition_variable wsi_cv;
+    bool                    wsi_thread_started = false;
+    bool                    wsi_async_failed = false;
+    bool                    wsi_stop = false;
+    bool                    wsi_has_job = false;
+    SmImage*                wsi_job_img = nullptr;
+    SmImage*                wsi_busy_img = nullptr;
+    uint32_t                wsi_job_w = 0;
+    uint32_t                wsi_job_h = 0;
+    bool                    wsi_job_swap = false;
 };
 
 struct alignas(256) SmVsParamsUBO {
@@ -1413,6 +1452,13 @@ struct SmRasterEngine {
     VkDeviceMemory        dummy_cube_mem = VK_NULL_HANDLE;
     VkImageView           dummy_cube_view = VK_NULL_HANDLE;
     VkImageView           dummy_cubearr_view = VK_NULL_HANDLE;
+    VkImageView           dummy_img2darr_view = VK_NULL_HANDLE;
+    VkImage               dummy_uimg2d = VK_NULL_HANDLE;
+    VkDeviceMemory        dummy_uimg2d_mem = VK_NULL_HANDLE;
+    VkImageView           dummy_uimg2d_view = VK_NULL_HANDLE;
+    VkImage               dummy_uimg3d = VK_NULL_HANDLE;
+    VkDeviceMemory        dummy_uimg3d_mem = VK_NULL_HANDLE;
+    VkImageView           dummy_uimg3d_view = VK_NULL_HANDLE;
     VkSampler             dummy_sampler = VK_NULL_HANDLE;
     VkBufferView          dummy_tbuf[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
     uint64_t              dummy_buf_bda = 0;
@@ -1433,6 +1479,7 @@ struct SmRasterEngine {
     uint64_t*             mega_ind_bda_ptr = nullptr; // 2x u64/draw: {ind_buf_bda, cnt_buf_bda}
     uint64_t              mega_ind_bda_bda = 0;
     std::atomic<uint32_t> mega_meta_cursor{0};
+    std::atomic<uint32_t> mdi_gen_cursor{1};
     std::unordered_map<uint64_t, uint32_t> bl_tex_map;  // hash(view, samp, lay) -> slot 1..SM_BINDLESS_MAX_TEX-1
     std::unordered_map<VkImageView, std::vector<uint64_t>> bl_tex_view_keys;
     std::unordered_map<VkSampler, std::vector<uint64_t>>   bl_tex_samp_keys;
@@ -1444,12 +1491,20 @@ struct SmRasterEngine {
     std::unordered_map<VkImageView, std::vector<uint64_t>> bl_cube_view_keys;
     std::unordered_map<uint64_t, uint32_t> bl_cubearr_map; // hash(view, lay) -> slot 1..SM_BINDLESS_MAX_CUBEARR-1
     std::unordered_map<VkImageView, std::vector<uint64_t>> bl_cubearr_view_keys;
+    std::unordered_map<uint64_t, uint32_t> bl_uimg3d_map;
+    std::unordered_map<VkImageView, std::vector<uint64_t>> bl_uimg3d_view_keys;
+    std::unordered_map<uint64_t, uint32_t> bl_uimg2d_map;
+    std::unordered_map<VkImageView, std::vector<uint64_t>> bl_uimg2d_view_keys;
+    std::unordered_map<uint64_t, uint32_t> bl_img2darr_map;
+    std::unordered_map<VkImageView, std::vector<uint64_t>> bl_img2darr_view_keys;
     std::unordered_map<VkSampler, uint32_t>   bl_samp_map;
     std::unordered_map<VkBufferView, uint32_t> bl_tbuf_map[3]; // [0=float,1=uint,2=sint] -> slot 1..SM_BINDLESS_MAX_TBUF-1
     uint32_t bl_tex_next = 1, bl_img_next = 1, bl_img3d_next = 1, bl_cube_next = 1, bl_cubearr_next = 1, bl_samp_next = 1;
+    uint32_t bl_uimg3d_next = 1, bl_uimg2d_next = 1, bl_img2darr_next = 1;
     uint32_t bl_tbuf_next[3] = {1, 1, 1};
     // FIFO quarantine freelists for destroyed bindless slots (prevents permanent heap exhaustion on transient views!)
     std::deque<uint32_t> bl_tex_free, bl_img_free, bl_img3d_free, bl_cube_free, bl_cubearr_free, bl_samp_free;
+    std::deque<uint32_t> bl_uimg3d_free, bl_uimg2d_free, bl_img2darr_free;
     std::deque<uint32_t> bl_tbuf_free[3];
 
     // v2.0 Indirect-First Self-Contained Multi-Slot Scratch Ring (enables cross-cascade / cross-pass concurrency!)
@@ -1467,7 +1522,11 @@ struct SmRasterEngine {
     uint32_t cap_mesh_tasks = 0;
 
     VkBuffer idx_cache_buf = VK_NULL_HANDLE;   VkDeviceMemory idx_cache_mem = VK_NULL_HANDLE;   uint64_t idx_cache_bda = 0;
+    static constexpr uint32_t IDX_SNAP_SLOTS = 16384u; // 16384 * 64 * 4B = 4 MB immutable per-buffer chunk-gen snapshots
+    VkBuffer idx_snap_buf = VK_NULL_HANDLE;    VkDeviceMemory idx_snap_mem = VK_NULL_HANDLE;    uint32_t* idx_snap_ptr = nullptr; uint64_t idx_snap_bda = 0;
+    std::atomic<uint32_t> idx_snap_cursor{1};
     VkBuffer dummy_buf = VK_NULL_HANDLE;       VkDeviceMemory dummy_mem = VK_NULL_HANDLE;
+    VkBuffer cubemap_face_buf[6] = {};         VkDeviceMemory cubemap_face_mem[6] = {};         uint64_t cubemap_face_bda[6] = {};
 
     static constexpr uint32_t MAX_DRAWS_IN_FLIGHT = 262144;
     static constexpr uint32_t MAX_DS_RING         = 32768;
@@ -1613,9 +1672,12 @@ struct SmDevice {
     std::unordered_map<VkPipeline, VkPipeline> vs_quad_pipe_cache;
     uint32_t vs_pipe_cache_hits = 0;
     struct SmFsCachedPipe {
+        std::mutex compile_mtx;
         VkShaderModule mod = VK_NULL_HANDLE;
+        VkShaderModule m4_mod = VK_NULL_HANDLE;
         VkPipelineLayout layout = VK_NULL_HANDLE;
-        VkPipeline pipe[5] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+        VkPipeline pipe[6] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+        VkPipeline m4_vars[32] = {};
     };
     std::unordered_map<SmVsLayoutKey, VkPipelineLayout, SmVsLayoutKeyHash> fs_layout_cache;
     std::unordered_map<SmVsPipeKey, SmFsCachedPipe*, SmVsPipeKeyHash> fs_pipe_cache;
@@ -1632,6 +1694,7 @@ struct SmDevice {
     std::unordered_map<VkDescriptorSet, std::vector<uint32_t>> ubo_arr_set_bindings;
     std::unordered_map<VkDescriptorPool, std::vector<VkDescriptorSet>> pool_ubo_arr_sets;
     std::atomic<bool> has_ubo_arr_sets{false};
+    std::atomic<uint32_t> samp_destroy_gen{1};
     std::atomic<uint64_t> next_res_id{1};
     std::unordered_map<VkDescriptorPool, std::unordered_set<VkDescriptorSet>> pool_alloc_sets;
     std::unordered_map<VkBuffer, uint64_t>     live_buf_id;
@@ -1708,6 +1771,9 @@ struct SmDevice {
     std::vector<SmBuffer*> idx_cache_bufs;
     std::vector<SmMemRange> bda_queried_ranges; // protected by dev->mtx; exact memory-alias tracking for BDA hazard
     std::atomic<bool> idx_cache_any_bda_queried{false};
+    std::atomic<bool> any_ds_imgs_overflow{false};
+    std::atomic<bool> any_ds_bufs_overflow{false};
+    std::atomic<bool> any_app_cs_uses_bda{false};
     std::atomic<uint32_t> idx_cache_epoch{1};
     std::atomic<uint32_t> bda_write_epoch{1};
     std::vector<SmImage*> storage_images;
@@ -1801,6 +1867,7 @@ struct SmBatchedDraw {
     uint32_t idx_first = 0;
     uint32_t idx_max_elem = 0;
     uint32_t idx_cache_gen = 0;
+    uint32_t idx_bda_epoch = 0;
     uint8_t  idx_type_code = 0; // 0=none, 1=u16, 2=u32, 3=u8
     bool     idx_prim_restart = false;
     uint32_t occ_query_idx = 0; // Opt 15.2: per-draw occlusion query index for Multi-Query OccBatch
@@ -1912,8 +1979,11 @@ struct SmWaveRtJob {
     bool            dpx_bin_ok = false;
     bool            uber_ok = false;
     bool            per_layer_nanite = false;
+    bool            m5_split_tiles = false;
     bool            depth_only_atomic = false;
     bool            use_sp_peel = false;
+    bool            mode5_atest = false;
+    bool            mode5_vis = false;
     uint32_t        slot_id = 0u;
     uint32_t        meta_base = 0u;
     uint32_t        K = 0u;
@@ -1997,6 +2067,20 @@ struct SmCommandBuffer {
     bool cb_comp_emulated_xfer = false;       // Opt 29.1: true iff a Compute BDA copy emulated a TRANSFER write since last sync
     bool cb_bda_cpy_need_bar = true;          // Opt 30.1: true iff a deferred COMPUTE->TRANSFER barrier is pending before next CopyBufBDA
     VkPipelineStageFlags cb_deferred_bar_dst = 0u; // Opt 26.1: deferred TRANSFER | DRAW_INDIRECT dst stages from ALL_COMMANDS barriers
+    // Wave 3H-6: Per-buffer transfer-write tracking (prevents unrelated 16B CopyBuf from forcing DrawQuad/Clear barriers!)
+    bool     cb_xfer_dirty      = true;
+    VkBuffer cb_xfer_wr_bufs[8] = {};
+    uint32_t cb_xfer_wr_buf_cnt = 0u;
+    bool     cb_xfer_img_dirty  = true;
+    bool     cb_xfer_buf_overflow = true;
+    // Wave 3B-2 / 3D-3: Render-Graph per-image + SSBO compute hazard tracker (elides disjoint DrawQuad / Clear / AppCS / Barrier!)
+    struct SmCompImgSub { SmImage* img; uint16_t mip; uint16_t lay; }; // 0xFFFF = wildcard
+    SmCompImgSub cb_comp_wr_imgs[32] = {};
+    uint32_t     cb_comp_wr_cnt = 0;
+    SmImage*     cb_comp_rd_imgs[64] = {};
+    uint32_t     cb_comp_rd_cnt = 0;
+    bool         cb_comp_img_unknown = true;
+    bool         cb_comp_ssbo_dirty = true;
     bool ran_bindless_comp = false;
     uint32_t cur_rast_slot = 0;
     std::vector<SmSecCmd> sec_cmds;
@@ -2333,6 +2417,7 @@ struct SmCommandBuffer {
         uint32_t mark_vert_stride = 2;
         uint32_t shade_dop = 0;
         bool     shade_dtest = false;
+        uint64_t shade_dtest_mask = 0ULL;
         uint32_t shade_stn_front_cfg = 0;
         uint32_t shade_stn_back_cfg = 0;
         uint32_t shade_stn_refs = 0;
@@ -2498,11 +2583,17 @@ struct SmFsBindlessMeta {
     bool     has_used_bindings = false;
     bool     fused_blend_ok = false;
     bool     fused_depth_ok = false;
+    bool     mode5_atest_ok = false;
     std::vector<SmBindlessSlot> slots;
 };
 
 static constexpr uint32_t SM_FS_MODE_SPEC_ID = 1023u;
 static constexpr uint32_t SM_VS_QUAD_FUSE_SPEC_ID = 1024u;
+static constexpr uint32_t SM_M4_STENCIL_SPEC_ID = 1025u;
+static constexpr uint32_t SM_M4_DWRITE_SPEC_ID  = 1026u;
+static constexpr uint32_t SM_M4_DTEST_SPEC_ID   = 1027u;
+static constexpr uint32_t SM_M4_MSAA_SPEC_ID    = 1028u;
+static constexpr uint32_t SM_M4_WG_SIZE_SPEC_ID = 1029u;
 
 bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
                              const VkSpecializationInfo* spec,
@@ -2520,6 +2611,30 @@ bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
                              bool enable_bindless = false,
                              SmFsBindlessMeta* out_bindless = nullptr,
                              bool* out_uses_flat_or_primid = nullptr);
+
+bool sm_lower_fragment_spirv_mode4(const std::vector<uint32_t>& in_spv,
+                                   const VkSpecializationInfo* spec,
+                                   uint32_t sm_set_idx,
+                                   const SmFsCompileHints& hints,
+                                   std::vector<uint32_t>& out_comp_spv,
+                                   std::string& err,
+                                   const std::vector<SmDynUboDesc>* dyn_ubos,
+                                   bool enable_bindless,
+                                   const std::vector<SmBindlessSlot>* pinned_bl_slots,
+                                   bool pinned_batched_push,
+                                   const SmDynUboDesc* pinned_dyn_ubo);
+
+bool sm_lower_fragment_spirv_mode5(const std::vector<uint32_t>& in_spv,
+                                   const VkSpecializationInfo* spec,
+                                   uint32_t sm_set_idx,
+                                   const SmFsCompileHints& hints,
+                                   std::vector<uint32_t>& out_comp_spv,
+                                   std::string& err,
+                                   const std::vector<SmDynUboDesc>* dyn_ubos,
+                                   bool enable_bindless,
+                                   const std::vector<SmBindlessSlot>* pinned_bl_slots,
+                                   bool pinned_batched_push,
+                                   const SmDynUboDesc* pinned_dyn_ubo);
 
 struct SmFusedVsQuadMeta {
     uint8_t  vb_count = 0;

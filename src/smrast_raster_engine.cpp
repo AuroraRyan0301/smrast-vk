@@ -476,38 +476,37 @@ bool sm_init_raster_engine(SmDevice* dev) {
     if (dev->pd && dev->pd->profile.enable_bindless) {
         const bool use_tbuf = (dev->has_tbuf_bindless && dev->fn.CreateBufferView != nullptr);
         const uint32_t non_tbuf_sampled = SM_BINDLESS_MAX_TEX + SM_BINDLESS_MAX_IMG +
-                                          SM_BINDLESS_MAX_IMG3D + SM_BINDLESS_MAX_CUBE + SM_BINDLESS_MAX_CUBEARR;
+                                          SM_BINDLESS_MAX_IMG3D + SM_BINDLESS_MAX_CUBE + SM_BINDLESS_MAX_CUBEARR +
+                                          SM_BINDLESS_MAX_UIMG3D + SM_BINDLESS_MAX_UIMG2D + SM_BINDLESS_MAX_IMG2DARR;
         const uint32_t avail_tbuf = (dev->max_uab_sampled_images > non_tbuf_sampled + 3072u)
                                     ? ((dev->max_uab_sampled_images - non_tbuf_sampled) / 3u) : 1024u;
         R.bl_max_tbuf = std::min<uint32_t>(SM_BINDLESS_MAX_TBUF, avail_tbuf);
-        const uint32_t nb = use_tbuf ? 10u : 7u;
-        VkDescriptorSetLayoutBinding b[10] = {
-            {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SM_BINDLESS_MAX_TEX,     VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,          SM_BINDLESS_MAX_IMG,     VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {2, VK_DESCRIPTOR_TYPE_SAMPLER,                SM_BINDLESS_MAX_SAMP,    VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         1,                       VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,          SM_BINDLESS_MAX_IMG3D,   VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {5, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,          SM_BINDLESS_MAX_CUBE,    VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {6, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,          SM_BINDLESS_MAX_CUBEARR, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {7, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,   R.bl_max_tbuf,           VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {8, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,   R.bl_max_tbuf,           VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {9, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,   R.bl_max_tbuf,           VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        const VkDescriptorBindingFlags kBlUab = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+        std::vector<VkDescriptorSetLayoutBinding> b = {
+            {0,  VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SM_BINDLESS_MAX_TEX,      VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1,  VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,          SM_BINDLESS_MAX_IMG,      VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {2,  VK_DESCRIPTOR_TYPE_SAMPLER,                SM_BINDLESS_MAX_SAMP,     VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {3,  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         1,                        VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {4,  VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,          SM_BINDLESS_MAX_IMG3D,    VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {5,  VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,          SM_BINDLESS_MAX_CUBE,     VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {6,  VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,          SM_BINDLESS_MAX_CUBEARR,  VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {10, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,          SM_BINDLESS_MAX_UIMG3D,   VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {11, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,          SM_BINDLESS_MAX_UIMG2D,   VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {12, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,          SM_BINDLESS_MAX_IMG2DARR, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         };
-        VkDescriptorBindingFlags bf[10] = {
-            VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
-            VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
-            VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
-            0,
-            VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
-            VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
-            VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
-            VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
-            VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
-            VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
+        std::vector<VkDescriptorBindingFlags> bf = {
+            kBlUab, kBlUab, kBlUab, 0, kBlUab, kBlUab, kBlUab, kBlUab, kBlUab, kBlUab
         };
-        VkDescriptorSetLayoutBindingFlagsCreateInfo bfci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, nullptr, nb, bf};
+        if (use_tbuf) {
+            b.push_back({7, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, R.bl_max_tbuf, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+            b.push_back({8, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, R.bl_max_tbuf, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+            b.push_back({9, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, R.bl_max_tbuf, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+            bf.push_back(kBlUab); bf.push_back(kBlUab); bf.push_back(kBlUab);
+        }
+        const uint32_t nb = (uint32_t)b.size();
+        VkDescriptorSetLayoutBindingFlagsCreateInfo bfci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, nullptr, nb, bf.data()};
         VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &bfci,
-            VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT, nb, b};
+            VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT, nb, b.data()};
         if (dev->fn.CreateDescriptorSetLayout(dev->real_dev, &ci, nullptr, &R.bindless_dsl) == VK_SUCCESS) {
             R.has_bindless = true;
             R.has_bindless_tbuf = use_tbuf;
@@ -645,6 +644,11 @@ bool sm_init_raster_engine(SmDevice* dev) {
         VkBufferDeviceAddressInfo bdai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, R.dummy_buf};
         R.dummy_buf_bda = dev->fn.GetBufferDeviceAddress(dev->real_dev, &bdai);
     }
+    // Wave 3D-4: 6x 64 KB per-face cubemap scratch buffers for batched 6-face layered SyncA2I (60 -> ~6 barriers!)
+    for (int f = 0; f < 6; ++f) {
+        create_buf(dev, 65536, ssbo_u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                   R.cubemap_face_buf[f], R.cubemap_face_mem[f], nullptr, 0, &R.cubemap_face_bda[f]);
+    }
     // Per-slot 256 KB indirect dispatch + batched indirect metadata + persistent WS cursors + isolated 4 KB sync_bda tail!
     for (uint32_t si = 0; si < R.num_slots; ++si) {
         auto& S = R.slots[si];
@@ -652,16 +656,20 @@ bool sm_init_raster_engine(SmDevice* dev) {
                         S.ind_disp_buf, S.ind_disp_mem, nullptr, 0, &S.ind_disp_bda)) return false;
         S.sync_bda = (S.ind_disp_bda != 0ULL) ? (S.ind_disp_bda + 64512ULL * 4ULL) : 0ULL;
     }
-    // 2 MB (65,536 x 32B) pure DEVICE_LOCAL L2-resident lock-free Seqlock static index-scan cache (shared across all slots!)
-    if (dev->has_bda) {
-        create_buf(dev, 65536ULL * 32ULL, ssbo_u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, R.idx_cache_buf, R.idx_cache_mem, nullptr, 0, &R.idx_cache_bda);
-    }
-
     // v1.4 H20 Full-ReBAR HBM3 Residency: prefer DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT (128 GiB BAR1 -> 4 TB/s HBM3 + 60 MB L2!)
-    // Eliminates ~370 MB/s PCIe system-RAM stalls on GPU metadata reads (vs_ubo, fs_ubo, mega_meta, bindless_mat, push)!
     VkMemoryPropertyFlags hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     VkMemoryPropertyFlags hv_rebar = (getenv("SMRAST_NO_REBAR") == nullptr)
                                      ? (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | hv) : hv;
+    // 2 MB (65,536 x 32B) pure DEVICE_LOCAL L2-resident lock-free Seqlock static index-scan cache + 64-chunk GPU snapshot ring!
+    if (dev->has_bda) {
+        create_buf(dev, 65536ULL * 32ULL, ssbo_u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, R.idx_cache_buf, R.idx_cache_mem, nullptr, 0, &R.idx_cache_bda);
+        void* snap_p = nullptr;
+        if (create_buf(dev, (VkDeviceSize)SmRasterEngine::IDX_SNAP_SLOTS * 64ULL * sizeof(uint32_t),
+                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hv, R.idx_snap_buf, R.idx_snap_mem, &snap_p, hv_rebar, &R.idx_snap_bda)) {
+            R.idx_snap_ptr = static_cast<uint32_t*>(snap_p);
+            if (R.idx_snap_ptr) memset(R.idx_snap_ptr, 0, 64u * sizeof(uint32_t));
+        }
+    }
     // VS, GS, Tess & FS param buffers use STORAGE_BUFFER_BIT (zero UBO bank contention at set>=5 for vkd3d-proton!)
     if (!create_buf(dev, (VkDeviceSize)SmRasterEngine::MAX_DRAWS_IN_FLIGHT * sizeof(SmVsParamsUBO),
                     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hv, R.vs_ubo_buf, R.vs_ubo_mem, &R.vs_ubo_ptr, hv_rebar, &R.vs_ubo_bda)) return false;
@@ -726,7 +734,8 @@ bool sm_init_raster_engine(SmDevice* dev) {
         const uint32_t np = R.has_bindless_tbuf ? 5u : 4u;
         VkDescriptorPoolSize bps[5] = {
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SM_BINDLESS_MAX_TEX},
-            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,          SM_BINDLESS_MAX_IMG + SM_BINDLESS_MAX_IMG3D + SM_BINDLESS_MAX_CUBE + SM_BINDLESS_MAX_CUBEARR},
+            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,          SM_BINDLESS_MAX_IMG + SM_BINDLESS_MAX_IMG3D + SM_BINDLESS_MAX_CUBE + SM_BINDLESS_MAX_CUBEARR +
+                                                        SM_BINDLESS_MAX_UIMG3D + SM_BINDLESS_MAX_UIMG2D + SM_BINDLESS_MAX_IMG2DARR},
             {VK_DESCRIPTOR_TYPE_SAMPLER,                SM_BINDLESS_MAX_SAMP},
             {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         1},
             {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,   R.bl_max_tbuf * 3u},
@@ -750,6 +759,39 @@ bool sm_init_raster_engine(SmDevice* dev) {
                         VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, R.dummy_tex_img,
                             VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
                         dev->fn.CreateImageView(dev->real_dev, &ivci, nullptr, &R.dummy_tex_view);
+                        VkImageViewCreateInfo ivcia{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, R.dummy_tex_img,
+                            VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_FORMAT_R8G8B8A8_UNORM, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+                        dev->fn.CreateImageView(dev->real_dev, &ivcia, nullptr, &R.dummy_img2darr_view);
+                    }
+                }
+                VkImageCreateInfo tciu2{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_R32_UINT,
+                    {1, 1, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+                if (dev->fn.CreateImage(dev->real_dev, &tciu2, nullptr, &R.dummy_uimg2d) == VK_SUCCESS) {
+                    VkMemoryRequirements tmru2{};
+                    dev->fn.GetImageMemoryRequirements(dev->real_dev, R.dummy_uimg2d, &tmru2);
+                    VkMemoryAllocateInfo tmaiu2{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, tmru2.size,
+                        sm_find_mem_type(dev->pd, tmru2.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+                    if (dev->fn.AllocateMemory(dev->real_dev, &tmaiu2, nullptr, &R.dummy_uimg2d_mem) == VK_SUCCESS) {
+                        dev->fn.BindImageMemory(dev->real_dev, R.dummy_uimg2d, R.dummy_uimg2d_mem, 0);
+                        VkImageViewCreateInfo ivciu2{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, R.dummy_uimg2d,
+                            VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R32_UINT, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+                        dev->fn.CreateImageView(dev->real_dev, &ivciu2, nullptr, &R.dummy_uimg2d_view);
+                    }
+                }
+                VkImageCreateInfo tciu3{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_3D, VK_FORMAT_R32_UINT,
+                    {1, 1, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+                if (dev->fn.CreateImage(dev->real_dev, &tciu3, nullptr, &R.dummy_uimg3d) == VK_SUCCESS) {
+                    VkMemoryRequirements tmru3{};
+                    dev->fn.GetImageMemoryRequirements(dev->real_dev, R.dummy_uimg3d, &tmru3);
+                    VkMemoryAllocateInfo tmaiu3{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, tmru3.size,
+                        sm_find_mem_type(dev->pd, tmru3.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+                    if (dev->fn.AllocateMemory(dev->real_dev, &tmaiu3, nullptr, &R.dummy_uimg3d_mem) == VK_SUCCESS) {
+                        dev->fn.BindImageMemory(dev->real_dev, R.dummy_uimg3d, R.dummy_uimg3d_mem, 0);
+                        VkImageViewCreateInfo ivciu3{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, R.dummy_uimg3d,
+                            VK_IMAGE_VIEW_TYPE_3D, VK_FORMAT_R32_UINT, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+                        dev->fn.CreateImageView(dev->real_dev, &ivciu3, nullptr, &R.dummy_uimg3d_view);
                     }
                 }
                 VkImageCreateInfo tci3{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM,
@@ -802,9 +844,9 @@ bool sm_init_raster_engine(SmDevice* dev) {
                             VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
                             dev->fn.BeginCommandBuffer(tcb, &cbbi);
                             VkClearColorValue zc{};
-                            VkImage dummies[3] = {R.dummy_tex_img, R.dummy_img3d, R.dummy_cube};
-                            uint32_t dlays[3]  = {1u, 1u, 6u};
-                            for (int di = 0; di < 3; ++di) {
+                            VkImage dummies[5] = {R.dummy_tex_img, R.dummy_img3d, R.dummy_cube, R.dummy_uimg2d, R.dummy_uimg3d};
+                            uint32_t dlays[5]  = {1u, 1u, 6u, 1u, 1u};
+                            for (int di = 0; di < 5; ++di) {
                                 if (!dummies[di]) continue;
                                 VkImageSubresourceRange rng{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, dlays[di]};
                                 VkImageMemoryBarrier bar{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -835,9 +877,12 @@ bool sm_init_raster_engine(SmDevice* dev) {
                     VkDescriptorImageInfo di_img3d{VK_NULL_HANDLE, R.dummy_img3d_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                     VkDescriptorImageInfo di_cube{VK_NULL_HANDLE, R.dummy_cube_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                     VkDescriptorImageInfo di_cubearr{VK_NULL_HANDLE, R.dummy_cubearr_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                    VkDescriptorImageInfo di_uimg3d{VK_NULL_HANDLE, R.dummy_uimg3d_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                    VkDescriptorImageInfo di_uimg2d{VK_NULL_HANDLE, R.dummy_uimg2d_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                    VkDescriptorImageInfo di_img2darr{VK_NULL_HANDLE, R.dummy_img2darr_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                     VkDescriptorImageInfo di_samp{R.dummy_sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
                     VkDescriptorBufferInfo bi_mat{R.bindless_mat_buf, 0, VK_WHOLE_SIZE};
-                    VkWriteDescriptorSet ws[10] = {
+                    VkWriteDescriptorSet ws[13] = {
                         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, R.bindless_ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &di_comb,  nullptr, nullptr},
                         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, R.bindless_ds, 1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,          &di_img,   nullptr, nullptr},
                         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, R.bindless_ds, 2, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLER,                &di_samp,  nullptr, nullptr},
@@ -848,6 +893,15 @@ bool sm_init_raster_engine(SmDevice* dev) {
                     uint32_t nw = 6u;
                     if (R.dummy_cubearr_view) {
                         ws[nw++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, R.bindless_ds, 6, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &di_cubearr, nullptr, nullptr};
+                    }
+                    if (R.dummy_uimg3d_view) {
+                        ws[nw++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, R.bindless_ds, 10, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &di_uimg3d, nullptr, nullptr};
+                    }
+                    if (R.dummy_uimg2d_view) {
+                        ws[nw++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, R.bindless_ds, 11, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &di_uimg2d, nullptr, nullptr};
+                    }
+                    if (R.dummy_img2darr_view) {
+                        ws[nw++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, R.bindless_ds, 12, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &di_img2darr, nullptr, nullptr};
                     }
                     if (R.has_bindless_tbuf && dev->fn.CreateBufferView && R.dummy_buf) {
                         const VkFormat dfmts[3] = {
@@ -1175,11 +1229,26 @@ void sm_destroy_raster_engine(SmDevice* dev) {
     if (R.idx_cache_buf)  { dev->fn.DestroyBuffer(dev->real_dev, R.idx_cache_buf, nullptr); R.idx_cache_buf = VK_NULL_HANDLE; }
     if (R.idx_cache_mem)  { dev->fn.FreeMemory(dev->real_dev, R.idx_cache_mem, nullptr); R.idx_cache_mem = VK_NULL_HANDLE; }
     R.idx_cache_bda = 0;
+    if (R.idx_snap_buf)   { dev->fn.DestroyBuffer(dev->real_dev, R.idx_snap_buf, nullptr); R.idx_snap_buf = VK_NULL_HANDLE; }
+    if (R.idx_snap_mem)   { dev->fn.FreeMemory(dev->real_dev, R.idx_snap_mem, nullptr); R.idx_snap_mem = VK_NULL_HANDLE; }
+    R.idx_snap_ptr = nullptr; R.idx_snap_bda = 0;
     if (R.mega_ind_bda_buf) { dev->fn.DestroyBuffer(dev->real_dev, R.mega_ind_bda_buf, nullptr); R.mega_ind_bda_buf = VK_NULL_HANDLE; }
     if (R.mega_ind_bda_mem) { dev->fn.FreeMemory(dev->real_dev, R.mega_ind_bda_mem, nullptr); R.mega_ind_bda_mem = VK_NULL_HANDLE; }
+    for (int f = 0; f < 6; ++f) {
+        if (R.cubemap_face_buf[f]) { dev->fn.DestroyBuffer(dev->real_dev, R.cubemap_face_buf[f], nullptr); R.cubemap_face_buf[f] = VK_NULL_HANDLE; }
+        if (R.cubemap_face_mem[f]) { dev->fn.FreeMemory(dev->real_dev, R.cubemap_face_mem[f], nullptr); R.cubemap_face_mem[f] = VK_NULL_HANDLE; }
+        R.cubemap_face_bda[f] = 0;
+    }
+    if (R.dummy_img2darr_view) { dev->fn.DestroyImageView(dev->real_dev, R.dummy_img2darr_view, nullptr); R.dummy_img2darr_view = VK_NULL_HANDLE; }
     if (R.dummy_tex_view) { dev->fn.DestroyImageView(dev->real_dev, R.dummy_tex_view, nullptr); R.dummy_tex_view = VK_NULL_HANDLE; }
     if (R.dummy_tex_img)  { dev->fn.DestroyImage(dev->real_dev, R.dummy_tex_img, nullptr); R.dummy_tex_img = VK_NULL_HANDLE; }
     if (R.dummy_tex_mem)  { dev->fn.FreeMemory(dev->real_dev, R.dummy_tex_mem, nullptr); R.dummy_tex_mem = VK_NULL_HANDLE; }
+    if (R.dummy_uimg2d_view) { dev->fn.DestroyImageView(dev->real_dev, R.dummy_uimg2d_view, nullptr); R.dummy_uimg2d_view = VK_NULL_HANDLE; }
+    if (R.dummy_uimg2d)      { dev->fn.DestroyImage(dev->real_dev, R.dummy_uimg2d, nullptr); R.dummy_uimg2d = VK_NULL_HANDLE; }
+    if (R.dummy_uimg2d_mem)  { dev->fn.FreeMemory(dev->real_dev, R.dummy_uimg2d_mem, nullptr); R.dummy_uimg2d_mem = VK_NULL_HANDLE; }
+    if (R.dummy_uimg3d_view) { dev->fn.DestroyImageView(dev->real_dev, R.dummy_uimg3d_view, nullptr); R.dummy_uimg3d_view = VK_NULL_HANDLE; }
+    if (R.dummy_uimg3d)      { dev->fn.DestroyImage(dev->real_dev, R.dummy_uimg3d, nullptr); R.dummy_uimg3d = VK_NULL_HANDLE; }
+    if (R.dummy_uimg3d_mem)  { dev->fn.FreeMemory(dev->real_dev, R.dummy_uimg3d_mem, nullptr); R.dummy_uimg3d_mem = VK_NULL_HANDLE; }
     if (R.dummy_storage_view) { dev->fn.DestroyImageView(dev->real_dev, R.dummy_storage_view, nullptr); R.dummy_storage_view = VK_NULL_HANDLE; }
     if (R.dummy_storage_img)  { dev->fn.DestroyImage(dev->real_dev, R.dummy_storage_img, nullptr); R.dummy_storage_img = VK_NULL_HANDLE; }
     if (R.dummy_storage_mem)  { dev->fn.FreeMemory(dev->real_dev, R.dummy_storage_mem, nullptr); R.dummy_storage_mem = VK_NULL_HANDLE; }

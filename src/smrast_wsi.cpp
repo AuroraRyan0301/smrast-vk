@@ -62,11 +62,10 @@ fail_xcb:
 static bool g_xshm_err_flag = false;
 static int xshm_err_handler(Display*, XErrorEvent*) { g_xshm_err_flag = true; return 0; }
 
-static void init_xlib_shm(SmSwapchain* sc, uint32_t w, uint32_t h) {
+static void init_xlib_shm(SmSwapchain* sc, Display* dpy, uint32_t w, uint32_t h) {
     sc->shm_checked = true;
     SmSurface* surf = sc->surface;
-    if (!surf || surf->is_xcb || !surf->xlib_dpy) return;
-    Display* dpy = surf->xlib_dpy;
+    if (!surf || surf->is_xcb || !dpy) return;
     sc->xlib_gc = (void*)XCreateGC(dpy, surf->xlib_win, 0, nullptr);
     if (!XShmQueryExtension(dpy)) return;
 
@@ -128,8 +127,24 @@ fail_xlib:
     }
 }
 
+static void sm_wsi_stop_async_thread(SmSwapchain* sc) {
+    if (!sc || !sc->wsi_thread_started) return;
+    {
+        std::lock_guard<std::mutex> lk(sc->wsi_mtx);
+        sc->wsi_stop = true;
+    }
+    sc->wsi_cv.notify_all();
+    if (sc->wsi_thread.joinable()) sc->wsi_thread.join();
+    sc->wsi_thread_started = false;
+    sc->wsi_stop = false;
+    sc->wsi_has_job = false;
+    sc->wsi_job_img = nullptr;
+    sc->wsi_busy_img = nullptr;
+}
+
 void sm_wsi_cleanup_swapchain(SmSwapchain* sc) {
     if (!sc || !sc->surface) return;
+    sm_wsi_stop_async_thread(sc);
     SmSurface* surf = sc->surface;
     if (surf->is_xcb && surf->xcb_conn) {
         if (sc->use_shm) {
@@ -215,6 +230,159 @@ static inline void sm_copy_rgba_to_bgra_fast(uint8_t* __restrict dst, const uint
     }
 }
 
+static void sm_wsi_run_x11_blit_sync(SmSwapchain* sc, SmSurface* surf, Display* xlib_dpy,
+                                     const uint8_t* src, uint32_t w, uint32_t h, size_t bytes, bool need_swap) {
+    uint32_t sidx = sc->shm_idx & 1u;
+    if (surf->is_xcb && surf->xcb_conn) {
+        if (!sc->shm_checked) init_xcb_shm(sc, bytes);
+        if (sc->use_shm && sc->shm_ptrs[sidx] && sc->shm_bytes >= bytes) {
+            if (!need_swap) {
+                memcpy(sc->shm_ptrs[sidx], src, bytes);
+            } else {
+                sm_copy_rgba_to_bgra_fast(sc->shm_ptrs[sidx], src, bytes);
+            }
+            if (sc->shm_in_flight)
+                free(xcb_get_input_focus_reply(surf->xcb_conn, xcb_get_input_focus(surf->xcb_conn), nullptr));
+            xcb_shm_put_image(surf->xcb_conn, surf->xcb_win, sc->xcb_gc,
+                              (uint16_t)w, (uint16_t)h, 0, 0, (uint16_t)w, (uint16_t)h,
+                              0, 0, 24, XCB_IMAGE_FORMAT_Z_PIXMAP, 0, sc->shm_segs[sidx], 0);
+            xcb_flush(surf->xcb_conn);
+            sc->shm_idx++;
+            sc->shm_in_flight = true;
+        } else {
+            std::vector<uint8_t> tmp;
+            if (need_swap) {
+                tmp.resize(bytes);
+                for (size_t i = 0; i < bytes; i += 4) {
+                    tmp[i+0] = src[i+2]; tmp[i+1] = src[i+1]; tmp[i+2] = src[i+0]; tmp[i+3] = 255;
+                }
+                src = tmp.data();
+            }
+            const uint32_t strip_h = 64;
+            for (uint32_t y = 0; y < h; y += strip_h) {
+                uint32_t ch = (y + strip_h <= h) ? strip_h : (h - y);
+                xcb_put_image(surf->xcb_conn, XCB_IMAGE_FORMAT_Z_PIXMAP, surf->xcb_win, sc->xcb_gc,
+                              (uint16_t)w, (uint16_t)ch, 0, (int16_t)y, 0, 24,
+                              (uint32_t)(ch * w * 4), src + (size_t)y * w * 4);
+            }
+            xcb_flush(surf->xcb_conn);
+        }
+    } else if (!surf->is_xcb && xlib_dpy) {
+        if (!sc->shm_checked) init_xlib_shm(sc, xlib_dpy, w, h);
+        if (sc->use_shm && sc->shm_ptrs[sidx] && sc->xlib_shm_imgs[sidx] && sc->xlib_gc && sc->shm_bytes >= bytes) {
+            if (!need_swap) {
+                memcpy(sc->shm_ptrs[sidx], src, bytes);
+            } else {
+                sm_copy_rgba_to_bgra_fast(sc->shm_ptrs[sidx], src, bytes);
+            }
+            if (sc->shm_in_flight) XSync(xlib_dpy, False);
+            XShmPutImage(xlib_dpy, surf->xlib_win, (GC)sc->xlib_gc, (XImage*)sc->xlib_shm_imgs[sidx],
+                         0, 0, 0, 0, w, h, False);
+            XFlush(xlib_dpy);
+            sc->shm_idx++;
+            sc->shm_in_flight = true;
+        } else {
+            std::vector<uint8_t> tmp;
+            if (need_swap) {
+                tmp.resize(bytes);
+                for (size_t i = 0; i < bytes; i += 4) {
+                    tmp[i+0] = src[i+2]; tmp[i+1] = src[i+1]; tmp[i+2] = src[i+0]; tmp[i+3] = 255;
+                }
+                src = tmp.data();
+            }
+            GC gc = sc->xlib_gc ? (GC)sc->xlib_gc : XCreateGC(xlib_dpy, surf->xlib_win, 0, nullptr);
+            int screen = DefaultScreen(xlib_dpy);
+            Visual* vis = DefaultVisual(xlib_dpy, screen);
+            XImage* xi = XCreateImage(xlib_dpy, vis, 24, ZPixmap, 0, (char*)src, w, h, 32, (int)(w * 4));
+            if (xi) {
+                XPutImage(xlib_dpy, surf->xlib_win, gc, xi, 0, 0, 0, 0, w, h);
+                xi->data = nullptr;
+                XDestroyImage(xi);
+            }
+            if (!sc->xlib_gc) XFreeGC(xlib_dpy, gc);
+            XFlush(xlib_dpy);
+        }
+    }
+}
+
+static bool sm_wsi_ensure_async_thread(SmSwapchain* sc) {
+    if (sc->wsi_thread_started) return true;
+    if (sc->wsi_async_failed || !sc->surface) return false;
+    SmSurface* surf = sc->surface;
+    Display* priv_dpy = nullptr;
+    if (!surf->is_xcb) {
+        if (!surf->xlib_dpy) { sc->wsi_async_failed = true; return false; }
+        const char* dname = DisplayString(surf->xlib_dpy);
+        priv_dpy = XOpenDisplay(dname);
+        if (!priv_dpy) { sc->wsi_async_failed = true; return false; }
+    } else if (!surf->xcb_conn) {
+        sc->wsi_async_failed = true;
+        return false;
+    }
+    sc->wsi_stop = false;
+    sc->wsi_has_job = false;
+    sc->wsi_job_img = nullptr;
+    sc->wsi_busy_img = nullptr;
+    sc->wsi_thread_started = true;
+    sc->wsi_thread = std::thread([sc, priv_dpy]() {
+        SmSurface* s = sc->surface;
+        while (true) {
+            SmImage* jimg = nullptr;
+            uint32_t jw = 0, jh = 0;
+            bool jswap = false;
+            {
+                std::unique_lock<std::mutex> lk(sc->wsi_mtx);
+                sc->wsi_cv.wait(lk, [&] { return sc->wsi_stop || sc->wsi_has_job; });
+                if (sc->wsi_stop && !sc->wsi_has_job) break;
+                jimg = sc->wsi_job_img;
+                jw = sc->wsi_job_w;
+                jh = sc->wsi_job_h;
+                jswap = sc->wsi_job_swap;
+                sc->wsi_job_img = nullptr;
+                sc->wsi_has_job = false;
+                sc->wsi_busy_img = jimg;
+            }
+            if (jimg && jimg->host_ptr) {
+                size_t jbytes = (size_t)jw * (size_t)jh * 4u;
+                sm_wsi_run_x11_blit_sync(sc, s, priv_dpy, (const uint8_t*)jimg->host_ptr, jw, jh, jbytes, jswap);
+            }
+            {
+                std::lock_guard<std::mutex> lk(sc->wsi_mtx);
+                sc->wsi_busy_img = nullptr;
+            }
+            sc->wsi_cv.notify_all();
+        }
+        // Clean up private Xlib SHM/GC/Display on thread exit before sm_wsi_cleanup_swapchain returns!
+        if (priv_dpy) {
+            if (sc->use_shm) {
+                for (int k = 0; k < 2; ++k) {
+                    if (sc->xlib_shminfos[k]) {
+                        auto* shminfo = (XShmSegmentInfo*)sc->xlib_shminfos[k];
+                        XShmDetach(priv_dpy, shminfo);
+                        XSync(priv_dpy, False);
+                        delete shminfo;
+                        sc->xlib_shminfos[k] = nullptr;
+                    }
+                    if (sc->xlib_shm_imgs[k]) {
+                        XImage* xi = (XImage*)sc->xlib_shm_imgs[k];
+                        xi->data = nullptr;
+                        XDestroyImage(xi);
+                        sc->xlib_shm_imgs[k] = nullptr;
+                    }
+                    if (sc->shm_ptrs[k]) { shmdt(sc->shm_ptrs[k]); sc->shm_ptrs[k] = nullptr; }
+                }
+                sc->use_shm = false;
+            }
+            if (sc->xlib_gc) { XFreeGC(priv_dpy, (GC)sc->xlib_gc); sc->xlib_gc = nullptr; }
+            XFlush(priv_dpy);
+            XCloseDisplay(priv_dpy);
+            sc->shm_checked = false;
+            sc->shm_in_flight = false;
+        }
+    });
+    return true;
+}
+
 void sm_wsi_blit_to_surface(SmSwapchain* sc, SmImage* img, SmQueue* present_q,
                             uint32_t wait_sem_cnt, const VkSemaphore* wait_sems) {
     if (!sc || !sc->surface || !img || !img->host_ptr) return;
@@ -231,9 +399,15 @@ void sm_wsi_blit_to_surface(SmSwapchain* sc, SmImage* img, SmQueue* present_q,
     //    Completely hides X11 swizzle/blit + CPU command recording behind GPU compute execution!
     //    v1.6: Only fall back to synchronous wait during actively triggered X-Ray capture frames (g_sm_xray_frames > 0).
     static const bool kNoPipePresent = (getenv("SMRAST_NO_PIPELINE_PRESENT") != nullptr);
+    static const bool kNoAsyncWsi    = (getenv("SMRAST_NO_ASYNC_WSI") != nullptr);
     bool pipeline_ok = (!kNoPipePresent && sc->images.size() >= 3u &&
                         sc->present_fences[0] && sc->present_fences[1] &&
                         g_sm_xray_frames.load(std::memory_order_relaxed) <= 0);
+    // Ensure async presenter thread is not still reading img->host_ptr before GPU DMA overwrites it!
+    if (sc->wsi_thread_started) {
+        std::unique_lock<std::mutex> lk(sc->wsi_mtx);
+        sc->wsi_cv.wait(lk, [&] { return sc->wsi_busy_img != img && sc->wsi_job_img != img; });
+    }
     uint32_t cur  = sc->present_ring_idx & 1u;
     uint32_t prev = 1u - cur;
     sc->present_ring_idx++;
@@ -322,77 +496,34 @@ void sm_wsi_blit_to_surface(SmSwapchain* sc, SmImage* img, SmQueue* present_q,
     bool need_swap = (sc->format == VK_FORMAT_R8G8B8A8_UNORM || sc->format == VK_FORMAT_R8G8B8A8_SRGB);
 
     SmSurface* surf = sc->surface;
-    uint32_t sidx = sc->shm_idx & 1u;
-    if (surf->is_xcb && surf->xcb_conn) {
-        if (!sc->shm_checked) init_xcb_shm(sc, bytes);
-        if (sc->use_shm && sc->shm_ptrs[sidx] && sc->shm_bytes >= bytes) {
-            // Ping-pong overlap: shm_ptrs[sidx] is already idle (from Frame N-2) -> swizzle concurrently with Frame N-1 Xvfb blit!
-            if (!need_swap) {
-                memcpy(sc->shm_ptrs[sidx], src, bytes);
-            } else {
-                sm_copy_rgba_to_bgra_fast(sc->shm_ptrs[sidx], src, bytes);
-            }
-            if (sc->shm_in_flight)
-                free(xcb_get_input_focus_reply(surf->xcb_conn, xcb_get_input_focus(surf->xcb_conn), nullptr));
-            xcb_shm_put_image(surf->xcb_conn, surf->xcb_win, sc->xcb_gc,
-                              (uint16_t)w, (uint16_t)h, 0, 0, (uint16_t)w, (uint16_t)h,
-                              0, 0, 24, XCB_IMAGE_FORMAT_Z_PIXMAP, 0, sc->shm_segs[sidx], 0);
-            xcb_flush(surf->xcb_conn);
-            sc->shm_idx++;
-            sc->shm_in_flight = true;
+    bool use_async_wsi = (!kNoAsyncWsi && pipeline_ok && (sc->wsi_thread_started || (!sc->shm_checked && sm_wsi_ensure_async_thread(sc))));
+    if (use_async_wsi) {
+        std::unique_lock<std::mutex> lk(sc->wsi_mtx);
+        sc->wsi_cv.wait(lk, [&] { return !sc->wsi_has_job; });
+        sc->wsi_job_img = blit_img;
+        sc->wsi_job_w = w;
+        sc->wsi_job_h = h;
+        sc->wsi_job_swap = need_swap;
+        sc->wsi_has_job = true;
+        lk.unlock();
+        sc->wsi_cv.notify_one();
+    } else {
+        if (sc->wsi_thread_started) {
+            // Drain async presenter cleanly before synchronous blit (e.g., X-Ray frame)
+            std::unique_lock<std::mutex> lk(sc->wsi_mtx);
+            sc->wsi_cv.wait(lk, [&] { return !sc->wsi_has_job && sc->wsi_busy_img == nullptr; });
+            // Reuse the async thread even on X-Ray frames so private Display*/SHM ownership never crosses threads!
+            sc->wsi_job_img = blit_img;
+            sc->wsi_job_w = w;
+            sc->wsi_job_h = h;
+            sc->wsi_job_swap = need_swap;
+            sc->wsi_has_job = true;
+            lk.unlock();
+            sc->wsi_cv.notify_one();
+            lk.lock();
+            sc->wsi_cv.wait(lk, [&] { return !sc->wsi_has_job && sc->wsi_busy_img == nullptr; });
         } else {
-            std::vector<uint8_t> tmp;
-            if (need_swap) {
-                tmp.resize(bytes);
-                for (size_t i = 0; i < bytes; i += 4) {
-                    tmp[i+0] = src[i+2]; tmp[i+1] = src[i+1]; tmp[i+2] = src[i+0]; tmp[i+3] = 255;
-                }
-                src = tmp.data();
-            }
-            const uint32_t strip_h = 64;
-            for (uint32_t y = 0; y < h; y += strip_h) {
-                uint32_t ch = (y + strip_h <= h) ? strip_h : (h - y);
-                xcb_put_image(surf->xcb_conn, XCB_IMAGE_FORMAT_Z_PIXMAP, surf->xcb_win, sc->xcb_gc,
-                              (uint16_t)w, (uint16_t)ch, 0, (int16_t)y, 0, 24,
-                              (uint32_t)(ch * w * 4), src + (size_t)y * w * 4);
-            }
-            xcb_flush(surf->xcb_conn);
-        }
-    } else if (!surf->is_xcb && surf->xlib_dpy) {
-        if (!sc->shm_checked) init_xlib_shm(sc, w, h);
-        if (sc->use_shm && sc->shm_ptrs[sidx] && sc->xlib_shm_imgs[sidx] && sc->xlib_gc && sc->shm_bytes >= bytes) {
-            // Ping-pong overlap: shm_ptrs[sidx] is already idle (from Frame N-2) -> AVX2 swizzle overlaps with Frame N-1 Xvfb blit!
-            if (!need_swap) {
-                memcpy(sc->shm_ptrs[sidx], src, bytes);
-            } else {
-                sm_copy_rgba_to_bgra_fast(sc->shm_ptrs[sidx], src, bytes);
-            }
-            if (sc->shm_in_flight) XSync(surf->xlib_dpy, False);
-            XShmPutImage(surf->xlib_dpy, surf->xlib_win, (GC)sc->xlib_gc, (XImage*)sc->xlib_shm_imgs[sidx],
-                         0, 0, 0, 0, w, h, False);
-            XFlush(surf->xlib_dpy);
-            sc->shm_idx++;
-            sc->shm_in_flight = true;
-        } else {
-            std::vector<uint8_t> tmp;
-            if (need_swap) {
-                tmp.resize(bytes);
-                for (size_t i = 0; i < bytes; i += 4) {
-                    tmp[i+0] = src[i+2]; tmp[i+1] = src[i+1]; tmp[i+2] = src[i+0]; tmp[i+3] = 255;
-                }
-                src = tmp.data();
-            }
-            GC gc = sc->xlib_gc ? (GC)sc->xlib_gc : XCreateGC(surf->xlib_dpy, surf->xlib_win, 0, nullptr);
-            int screen = DefaultScreen(surf->xlib_dpy);
-            Visual* vis = DefaultVisual(surf->xlib_dpy, screen);
-            XImage* xi = XCreateImage(surf->xlib_dpy, vis, 24, ZPixmap, 0, (char*)src, w, h, 32, (int)(w * 4));
-            if (xi) {
-                XPutImage(surf->xlib_dpy, surf->xlib_win, gc, xi, 0, 0, 0, 0, w, h);
-                xi->data = nullptr;
-                XDestroyImage(xi);
-            }
-            if (!sc->xlib_gc) XFreeGC(surf->xlib_dpy, gc);
-            XFlush(surf->xlib_dpy);
+            sm_wsi_run_x11_blit_sync(sc, surf, surf->xlib_dpy, src, w, h, bytes, need_swap);
         }
     }
 

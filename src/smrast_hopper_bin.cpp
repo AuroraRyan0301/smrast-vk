@@ -120,7 +120,7 @@ static const char* kPtxDpxBin = R"PTX(
     and.b32 %r11, %r8, 32768;   setp.ne.u32 %p20, %r11, 0; // is_mega
     and.b32 %r11, %r8, 65536;   setp.ne.u32 %p21, %r11, 0; // uni_state
     and.b32 %r11, %r8, 4194304; setp.ne.u32 %p22, %r11, 0; // idx_reuse_en
-    and.b32 %r12, %r8, 0x01BE7FFF; // uni_flags2 (mask out is_mega, uni_state, idx_reuse, skip_ts, small_chunk_16/8, direct_depth/hiz_mark, no_curast)
+    and.b32 %r12, %r8, 0x01BE5FFF; // uni_flags2 (mask out is_mega, uni_state, bin_mat_pack, idx_reuse, skip_ts, small_chunk_16/8, direct_depth/hiz_mark, no_curast)
 
     ld.param.u32 %r15, [p_base0]; // mega_base (or clip_vert_base)
     ld.param.u32 %r14, [p_base1]; // K (or tri_setup_base)
@@ -1029,9 +1029,9 @@ CR_X_LOOP:
     @!%p17 setp.le.f32 %p1, %f14, 0.0;
     @%p1 bra CR_X_NEXT;
 
-    mul.f32 %f67, %f67, %f45;
-    mul.f32 %f13, %f13, %f45;
-    sub.f32 %f14, 1.0, %f67; sub.f32 %f14, %f14, %f13;
+    mul.rn.f32 %f67, %f67, %f45;
+    mul.rn.f32 %f13, %f13, %f45;
+    sub.rn.f32 %f14, 1.0, %f67; sub.rn.f32 %f14, %f14, %f13;
     fma.rn.f32 %f15, %f13, %f46, %f39;
     fma.rn.f32 %f15, %f14, %f47, %f15;
     max.f32 %f15, %f15, 0.0; min.f32 %f15, %f15, 1.0;
@@ -1160,6 +1160,19 @@ CR_MK_YN:
 
     // --- Standard & Cooperative Big-Triangle Tile Binning ---
 PT_TILE_BIN:
+    mov.u32 %r96, %r41;
+    and.b32 %r74, %r8, 8192;
+    setp.eq.u32 %p1, %r74, 0;
+    @%p1 bra PT_BIN_VAL_OK;
+        shr.u32 %r74, %r30, 2; add.u32 %r74, %r74, 5632;
+        mul.wide.u32 %rd14, %r74, 4; add.u64 %rd14, %rd4, %rd14;
+        ld.global.nc.u32 %r74, [%rd14];
+        and.b32 %r75, %r30, 3; shl.b32 %r75, %r75, 3;
+        shr.u32 %r74, %r74, %r75; and.b32 %r74, %r74, 0x7F;
+        shl.b32 %r74, %r74, 24;
+        and.b32 %r96, %r41, 0x00FFFFFF;
+        or.b32  %r96, %r96, %r74;
+PT_BIN_VAL_OK:
     sub.u32 %r71, %r63, %r61; add.u32 %r71, %r71, 1;
     sub.u32 %r72, %r64, %r62; add.u32 %r72, %r72, 1;
     mul.lo.u32 %r73, %r71, %r72;
@@ -1179,7 +1192,7 @@ PT_TILE_BIN:
         atom.shared.add.u32 %r75, [s_big_cnt], 1;
         setp.ge.u32 %p2, %r75, 128;
         @%p2 bra PT_SMALL_BIN;
-            shl.b32 %r76, %r75, 2; mov.u32 %r77, s_big_tid; add.u32 %r77, %r77, %r76; st.shared.u32 [%r77], %r41;
+            shl.b32 %r76, %r75, 2; mov.u32 %r77, s_big_tid; add.u32 %r77, %r77, %r76; st.shared.u32 [%r77], %r96;
             shl.b32 %r76, %r75, 4; mov.u32 %r77, s_big_bb;  add.u32 %r77, %r77, %r76; st.shared.v4.u32 [%r77], {%r61, %r62, %r63, %r64};
             shl.b32 %r76, %r75, 3; mov.u32 %r77, s_big_z;   add.u32 %r77, %r77, %r76; st.shared.v2.f32 [%r77], {%f46, %f47};
             mov.f32 %f48, 0.0; mov.f32 %f49, 1.0;
@@ -1236,7 +1249,7 @@ ST_TS_OK:
         cvt.u64.u32 %rd16, %r54;
         add.u64 %rd15, %rd15, %rd16;
         shl.b64 %rd15, %rd15, 2; add.u64 %rd15, %rd12, %rd15;
-        st.global.u32 [%rd15], %r41;
+        st.global.u32 [%rd15], %r96;
         setp.ne.u32 %p1, %r54, 0; @%p1 bra PT_DONE;
         bra SB_MARK_ACTIVE;
 
@@ -1300,7 +1313,7 @@ SB_TS_OK:
     cvt.u64.u32 %rd16, %r54;
     add.u64 %rd15, %rd15, %rd16;
     shl.b64 %rd15, %rd15, 2; add.u64 %rd15, %rd12, %rd15;
-    st.global.u32 [%rd15], %r41;
+    st.global.u32 [%rd15], %r96;
     setp.ne.u32 %p1, %r54, 0; @%p1 bra SB_XN;
 SB_MARK_ACTIVE:
     @%p10 bra SB_XN;
@@ -1376,11 +1389,11 @@ SBO_X:
     setp.lt.f32 %p1, %f8, 0.0; setp.le.f32 %p2, %f8, 0.0;
     selp.u32 %r54, 1, 0, %p1; selp.u32 %r55, 1, 0, %p2; selp.u32 %r54, %r54, %r55, %p17;
     setp.ne.u32 %p1, %r54, 0; @%p1 bra SBO_XN;
-    mul.f32 %f6, %f6, %f45;
-    mul.f32 %f7, %f7, %f45;
-    sub.f32 %f8, 1.0, %f6; sub.f32 %f8, %f8, %f7;
-    sub.f32 %f11, %f40, %f39; fma.rn.f32 %f9, %f7, %f11, %f39;
-    sub.f32 %f11, %f41, %f39; fma.rn.f32 %f9, %f8, %f11, %f9;
+    mul.rn.f32 %f6, %f6, %f45;
+    mul.rn.f32 %f7, %f7, %f45;
+    sub.rn.f32 %f8, 1.0, %f6; sub.rn.f32 %f8, %f8, %f7;
+    sub.rn.f32 %f11, %f40, %f39; fma.rn.f32 %f9, %f7, %f11, %f39;
+    sub.rn.f32 %f11, %f41, %f39; fma.rn.f32 %f9, %f8, %f11, %f9;
     max.f32 %f9, %f9, 0.0; min.f32 %f9, %f9, 1.0;
     setp.ge.f32 %p1, %f9, 0.0; setp.le.f32 %p2, %f9, 1.0; and.pred %p1, %p1, %p2;
     @!%p1 bra SBO_XN;
@@ -1680,7 +1693,9 @@ FLUSH_BIG_CHK:
     mov.u32 %r84, 0;
 BIG_LOOP:
     setp.ge.u32 %p1, %r84, %r81; @%p1 bra BIG_DONE;
-    shl.b32 %r85, %r84, 2; mov.u32 %r86, s_big_tid; add.u32 %r86, %r86, %r85; ld.shared.u32 %r41, [%r86];
+    shl.b32 %r85, %r84, 2; mov.u32 %r86, s_big_tid; add.u32 %r86, %r86, %r85; ld.shared.u32 %r96, [%r86];
+    and.b32 %r85, %r8, 8192; setp.ne.u32 %p1, %r85, 0;
+    and.b32 %r41, %r96, 0x00FFFFFF; selp.u32 %r41, %r41, %r96, %p1;
     shl.b32 %r85, %r84, 4; mov.u32 %r86, s_big_bb;  add.u32 %r86, %r86, %r85; ld.shared.v4.u32 {%r61, %r62, %r63, %r64}, [%r86];
     setp.gt.u32 %p1, %r61, %r63; setp.gt.u32 %p2, %r62, %r64; or.pred %p1, %p1, %p2;
     setp.ge.u32 %p2, %r63, %r3; or.pred %p1, %p1, %p2;
@@ -1780,7 +1795,7 @@ BIG_DO_BIN:
     cvt.u64.u32 %rd16, %r54;
     add.u64 %rd15, %rd15, %rd16;
     shl.b64 %rd15, %rd15, 2; add.u64 %rd15, %rd12, %rd15;
-    st.global.u32 [%rd15], %r41;
+    st.global.u32 [%rd15], %r96;
     setp.ne.u32 %p1, %r54, 0; @%p1 bra BIG_TNEXT;
 BIG_MARK_ACTIVE:
     @%p25 bra BIG_TNEXT;
@@ -1876,11 +1891,11 @@ BGO_X:
     setp.lt.f32 %p1, %f8, 0.0; setp.le.f32 %p2, %f8, 0.0;
     selp.u32 %r54, 1, 0, %p1; selp.u32 %r55, 1, 0, %p2; selp.u32 %r54, %r54, %r55, %p17;
     setp.ne.u32 %p1, %r54, 0; @%p1 bra BGO_XN;
-    mul.f32 %f6, %f6, %f45;
-    mul.f32 %f7, %f7, %f45;
-    sub.f32 %f8, 1.0, %f6; sub.f32 %f8, %f8, %f7;
-    sub.f32 %f11, %f40, %f39; fma.rn.f32 %f9, %f7, %f11, %f39;
-    sub.f32 %f11, %f41, %f39; fma.rn.f32 %f9, %f8, %f11, %f9;
+    mul.rn.f32 %f6, %f6, %f45;
+    mul.rn.f32 %f7, %f7, %f45;
+    sub.rn.f32 %f8, 1.0, %f6; sub.rn.f32 %f8, %f8, %f7;
+    sub.rn.f32 %f11, %f40, %f39; fma.rn.f32 %f9, %f7, %f11, %f39;
+    sub.rn.f32 %f11, %f41, %f39; fma.rn.f32 %f9, %f8, %f11, %f9;
     max.f32 %f9, %f9, 0.0; min.f32 %f9, %f9, 1.0;
     setp.ge.f32 %p1, %f9, 0.0; setp.le.f32 %p2, %f9, 1.0; and.pred %p1, %p1, %p2;
     @!%p1 bra BGO_XN;

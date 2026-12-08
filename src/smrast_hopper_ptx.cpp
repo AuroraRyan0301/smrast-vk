@@ -770,7 +770,7 @@ _PB_7:
     mul.rn.f32 %f20, %f17, %f19;
     neg.f32 %f32, %f20; fma.rn.f32 %f32, %f17, %f19, %f32;
     neg.f32 %f20, %f20; fma.rn.f32 %f21, %f16, %f18, %f20; sub.rn.f32 %f21, %f21, %f32; // e0 exact Kahan 2-FMA
-    mul.f32 %f21, %f21, %f13;           // l0 = e0 * inv_area
+    mul.rn.f32 %f21, %f21, %f13;           // l0 = e0 * inv_area
 
     // Canonical edge e1 = make_edge(s2, s0)
     setp.lt.f32 %p10, %f10, %f2;
@@ -797,13 +797,13 @@ _PB_9:
     mul.rn.f32 %f20, %f17, %f19;
     neg.f32 %f32, %f20; fma.rn.f32 %f32, %f17, %f19, %f32;
     neg.f32 %f20, %f20; fma.rn.f32 %f22, %f16, %f18, %f20; sub.rn.f32 %f22, %f22, %f32;
-    mul.f32 %f22, %f22, %f13;           // l1 = e1 * inv_area
+    mul.rn.f32 %f22, %f22, %f13;           // l1 = e1 * inv_area
 
-    sub.f32 %f23, 0f3F800000, %f21;
-    sub.f32 %f23, %f23, %f22;           // l2 = (1.0 - l0) - l1
+    sub.rn.f32 %f23, 0f3F800000, %f21;
+    sub.rn.f32 %f23, %f23, %f22;           // l2 = (1.0 - l0) - l1
 
-    sub.f32 %f16, %f7, %f3;             // z1 - z0
-    sub.f32 %f17, %f11, %f3;            // z2 - z0
+    sub.rn.f32 %f16, %f7, %f3;             // z1 - z0
+    sub.rn.f32 %f17, %f11, %f3;            // z2 - z0
     fma.rn.f32 %f24, %f22, %f16, %f3;
     fma.rn.f32 %f24, %f23, %f17, %f24;  // pz = z0 + (z1-z0)*l1 + (z2-z0)*l2
     max.f32 %f24, %f24, 0f00000000;
@@ -1517,12 +1517,12 @@ TRI_LOOP:
     // Canonical barycentric depth interpolation: z0 + (z1-z0)*l1 + (z2-z0)*l2 (exact constant-plane invariance)
     mov.u32 %r56, s_zinv; add.u32 %r56, %r56, %r55;
     ld.shared.v4.f32 {%f48, %f49, %f50, %f51}, [%r56]; // z0, z1, z2, inv_area
-    mul.f32 %f55, %f55, %f51;     // l0
-    mul.f32 %f56, %f56, %f51;     // l1
-    sub.f32 %f57, 0f3F800000, %f55;
-    sub.f32 %f57, %f57, %f56;     // l2 = (1 - l0) - l1
-    sub.f32 %f49, %f49, %f48;       // z1 - z0
-    sub.f32 %f50, %f50, %f48;       // z2 - z0
+    mul.rn.f32 %f55, %f55, %f51;     // l0
+    mul.rn.f32 %f56, %f56, %f51;     // l1
+    sub.rn.f32 %f57, 0f3F800000, %f55;
+    sub.rn.f32 %f57, %f57, %f56;     // l2 = (1 - l0) - l1
+    sub.rn.f32 %f49, %f49, %f48;       // z1 - z0
+    sub.rn.f32 %f50, %f50, %f48;       // z2 - z0
     fma.rn.f32 %f58, %f56, %f49, %f48;
     fma.rn.f32 %f58, %f57, %f50, %f58;
     max.f32 %f58, %f58, 0f00000000;
@@ -2430,9 +2430,9 @@ UB_TRI_LOOP:
     selp.u32 %r59, 1, 0, %p13; selp.u32 %r60, 1, 0, %p14; selp.u32 %r59, %r59, %r60, %p12; setp.ne.u32 %p13, %r59, 0; @%p13 bra UB_NEXT_TRI;
 
     mov.u32 %r54, s_zinv; add.u32 %r54, %r54, %r53; ld.shared.v4.f32 {%f48, %f49, %f50, %f51}, [%r54];
-    mul.f32 %f55, %f55, %f51; mul.f32 %f56, %f56, %f51;
-    sub.f32 %f57, 0f3F800000, %f55; sub.f32 %f57, %f57, %f56;
-    sub.f32 %f49, %f49, %f48; sub.f32 %f50, %f50, %f48;
+    mul.rn.f32 %f55, %f55, %f51; mul.rn.f32 %f56, %f56, %f51;
+    sub.rn.f32 %f57, 0f3F800000, %f55; sub.rn.f32 %f57, %f57, %f56;
+    sub.rn.f32 %f49, %f49, %f48; sub.rn.f32 %f50, %f50, %f48;
     fma.rn.f32 %f58, %f56, %f49, %f48; fma.rn.f32 %f58, %f57, %f50, %f58;
     max.f32 %f58, %f58, 0f00000000; min.f32 %f58, %f58, 0f3F800000;
 
@@ -2878,7 +2878,7 @@ void sm_hopper_print_stats(const SmHopperBackend& H) {
     if (!H.ready) return;
     fprintf(stderr,
             "[SmRast-Hopper-STATS] tma_clear=%llu tma_copy=%llu hiz_redux=%llu dep_only=%llu "
-            "dpx_fine=%llu uber_bin_fine=%llu uber_mega=%llu cluster_dsmem=%llu fused_ip=%llu sub_paint=%llu fine_sp=%llu small_stn=%llu fine_stn=%llu def_light=%llu dpx_bin=%llu fine_v17=%llu fine_bpeel=%llu\n",
+            "dpx_fine=%llu uber_bin_fine=%llu uber_mega=%llu cluster_dsmem=%llu fused_ip=%llu sub_paint=%llu fine_sp=%llu small_stn=%llu fine_stn=%llu def_light=%llu dpx_bin=%llu fine_v17=%llu fine_bpeel=%llu m5_cls=%llu clr_act=%llu\n",
             (unsigned long long)H.stats.tma_clears.load(),
             (unsigned long long)H.stats.tma_copies.load(),
             (unsigned long long)H.stats.hiz_redux.load(),
@@ -2895,7 +2895,9 @@ void sm_hopper_print_stats(const SmHopperBackend& H) {
             (unsigned long long)H.stats.def_light_fine.load(),
             (unsigned long long)H.stats.dpx_bin.load(),
             (unsigned long long)H.stats.dpx_fine_v17.load(),
-            (unsigned long long)H.stats.dpx_fine_bpeel.load());
+            (unsigned long long)H.stats.dpx_fine_bpeel.load(),
+            (unsigned long long)H.stats.m5_bin_cls.load(),
+            (unsigned long long)H.stats.clear_act_tiles.load());
 }
 
 void sm_hopper_destroy(SmDevice* dev) {

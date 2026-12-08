@@ -37,6 +37,7 @@ static const char* kPtxFusedIndPrepIdxScan = R"PTX(
     .param .u64 p_tile_counts,
     .param .u64 p_sync,
     .param .u64 p_idx_cache,
+    .param .u64 p_idx_snap,
     .param .u32 p_meta_base,
     .param .u32 p_K,
     .param .u32 p_num_ctas,
@@ -543,7 +544,63 @@ AFTER_IND_PARSE:
     mov.u32 %r54, 0;              // loc_sent
 
     // Lock-free 2-way L2-resident static index-scan cache (65,536 x 32B = 2 MB pure DEVICE_LOCAL)
-    ld.global.nc.u32 %r92, [%rd14+24]; // cache_gen passed in ib[6] (0 = bypass)
+    ld.global.nc.u32 %r92, [%rd14+24]; // cache_gen passed in ib[6] (0 = bypass; bit31=1 -> GPU chunk snapshot!)
+    and.b32 %r95, %r92, 0x80000000;
+    setp.ne.u32 %p8, %r95, 0;
+    @!%p8 bra SNAP_GEN_DONE;
+        setp.ne.u32 %p8, %r12, 0;
+        @%p8 bra SNAP_GEN_BCAST;
+            ld.param.u64 %rd27, [p_idx_snap];
+            setp.eq.u64 %p9, %rd27, 0;
+            @%p9 mov.u32 %r92, 0;
+            @%p9 bra SNAP_GEN_BCAST;
+            shr.u32 %r96, %r92, 6; and.b32 %r96, %r96, 0x3FFF;
+            and.b32 %r97, %r92, 63;
+            selp.u32 %r95, 1, 2, %p6;
+            selp.u32 %r95, 0, %r95, %p7;
+            cvt.u64.u32 %rd28, %r28; shl.b64 %rd28, %rd28, %r95;
+            cvt.u64.u32 %rd29, %r46; add.u64 %rd28, %rd28, %rd29;
+            cvt.u64.u32 %rd29, %r27; shl.b64 %rd29, %rd29, %r95;
+            add.u64 %rd29, %rd28, %rd29; sub.u64 %rd29, %rd29, 1;
+            shr.u64 %rd28, %rd28, %r97; cvt.u32.u64 %r98, %rd28; min.u32 %r98, %r98, 63;
+            shr.u64 %rd29, %rd29, %r97; cvt.u32.u64 %r99, %rd29; min.u32 %r99, %r99, 63;
+            mul.wide.u32 %rd28, %r96, 256; add.u64 %rd27, %rd27, %rd28;
+            setp.ne.u32 %p9, %r98, %r99;
+            @%p9 bra SNAP_MULTI_CHUNK;
+                mul.wide.u32 %rd28, %r98, 4; add.u64 %rd28, %rd27, %rd28;
+                ld.global.nc.u32 %r92, [%rd28];
+                bra SNAP_MIX_BDA;
+SNAP_MULTI_CHUNK:
+            mov.u32 %r100, 2166136261;
+            mov.u32 %r101, %r98;
+SNAP_MC_LOOP:
+            setp.gt.u32 %p9, %r101, %r99; @%p9 bra SNAP_MC_DONE;
+            mul.wide.u32 %rd28, %r101, 4; add.u64 %rd28, %rd27, %rd28;
+            ld.global.nc.u32 %r102, [%rd28];
+            setp.eq.u32 %p9, %r102, 0;
+            @%p9 mov.u32 %r92, 0;
+            @%p9 bra SNAP_GEN_BCAST;
+            xor.b32 %r100, %r100, %r102;
+            mul.lo.u32 %r100, %r100, 16777619;
+            add.u32 %r101, %r101, 1;
+            bra SNAP_MC_LOOP;
+SNAP_MC_DONE:
+            and.b32 %r100, %r100, 0x7FFFFFFF;
+            setp.eq.u32 %p9, %r100, 0;
+            selp.u32 %r92, 1, %r100, %p9;
+SNAP_MIX_BDA:
+            setp.eq.u32 %p9, %r92, 0; @%p9 bra SNAP_GEN_BCAST;
+            ld.global.nc.u32 %r100, [%rd14+20];
+            setp.eq.u32 %p9, %r100, 0; @%p9 bra SNAP_GEN_BCAST;
+            mul.lo.u32 %r101, %r92, 0x9E3779B1;
+            mul.lo.u32 %r102, %r100, 0x85EBCA6B;
+            xor.b32 %r92, %r101, %r102;
+            and.b32 %r92, %r92, 0x7FFFFFFF;
+            setp.eq.u32 %p9, %r92, 0;
+            selp.u32 %r92, 1, %r92, %p9;
+SNAP_GEN_BCAST:
+        shfl.sync.idx.b32 %r92, %r92, 0, 31, 0xffffffff;
+SNAP_GEN_DONE:
     setp.ne.u32 %p23, %r92, 0;
     setp.ne.u64 %p8, %rd26, 0;        and.pred %p23, %p23, %p8;
     setp.ge.u32 %p8, %r27, 32;        and.pred %p23, %p23, %p8;
@@ -1088,6 +1145,7 @@ EXIT:
     .param .u64 p_tile_counts,
     .param .u64 p_sync,
     .param .u64 p_idx_cache,
+    .param .u64 p_idx_snap,
     .param .u32 p_meta_base,
     .param .u32 p_K,
     .param .u32 p_num_ctas,
@@ -1466,7 +1524,63 @@ S_AFTER_IND:
     setp.gt.u32 %p3, %r28, %r48; @%p3 bra S_CLR_REUSE;
 
     // Probe 2-way L2 static index-scan cache in 1 thread!
-    ld.global.nc.u32 %r92, [%rd14+24]; // cache_gen
+    and.b32 %r49, %r40, 3;        // itype
+    and.b32 %r50, %r40, 4;        // prestart
+    setp.eq.u32 %p6, %r49, 1;
+    setp.eq.u32 %p7, %r49, 3;
+    selp.u32 %r95, 1, 2, %p6;
+    selp.u32 %r95, 0, %r95, %p7;
+    ld.global.nc.u32 %r92, [%rd14+24]; // cache_gen (bit31=1 -> GPU chunk snapshot!)
+    and.b32 %r96, %r92, 0x80000000;
+    setp.ne.u32 %p3, %r96, 0;
+    @!%p3 bra S_SNAP_DONE;
+        ld.param.u64 %rd27, [p_idx_snap];
+        setp.eq.u64 %p4, %rd27, 0;
+        @%p4 mov.u32 %r92, 0;
+        @%p4 bra S_SNAP_DONE;
+        shr.u32 %r96, %r92, 6; and.b32 %r96, %r96, 0x3FFF;
+        and.b32 %r97, %r92, 63;
+        cvt.u64.u32 %rd28, %r28; shl.b64 %rd28, %rd28, %r95;
+        cvt.u64.u32 %rd29, %r46; add.u64 %rd28, %rd28, %rd29;
+        cvt.u64.u32 %rd29, %r27; shl.b64 %rd29, %rd29, %r95;
+        add.u64 %rd29, %rd28, %rd29; sub.u64 %rd29, %rd29, 1;
+        shr.u64 %rd28, %rd28, %r97; cvt.u32.u64 %r98, %rd28; min.u32 %r98, %r98, 63;
+        shr.u64 %rd29, %rd29, %r97; cvt.u32.u64 %r99, %rd29; min.u32 %r99, %r99, 63;
+        mul.wide.u32 %rd28, %r96, 256; add.u64 %rd27, %rd27, %rd28;
+        setp.ne.u32 %p4, %r98, %r99;
+        @%p4 bra S_SNAP_MC;
+            mul.wide.u32 %rd28, %r98, 4; add.u64 %rd28, %rd27, %rd28;
+            ld.global.nc.u32 %r92, [%rd28];
+            bra S_SNAP_BDA;
+S_SNAP_MC:
+        mov.u32 %r100, 2166136261;
+        mov.u32 %r101, %r98;
+S_SNAP_MC_L:
+        setp.gt.u32 %p4, %r101, %r99; @%p4 bra S_SNAP_MC_D;
+        mul.wide.u32 %rd28, %r101, 4; add.u64 %rd28, %rd27, %rd28;
+        ld.global.nc.u32 %r102, [%rd28];
+        setp.eq.u32 %p4, %r102, 0;
+        @%p4 mov.u32 %r92, 0;
+        @%p4 bra S_SNAP_DONE;
+        xor.b32 %r100, %r100, %r102;
+        mul.lo.u32 %r100, %r100, 16777619;
+        add.u32 %r101, %r101, 1;
+        bra S_SNAP_MC_L;
+S_SNAP_MC_D:
+        and.b32 %r100, %r100, 0x7FFFFFFF;
+        setp.eq.u32 %p4, %r100, 0;
+        selp.u32 %r92, 1, %r100, %p4;
+S_SNAP_BDA:
+        setp.eq.u32 %p4, %r92, 0; @%p4 bra S_SNAP_DONE;
+        ld.global.nc.u32 %r100, [%rd14+20];
+        setp.eq.u32 %p4, %r100, 0; @%p4 bra S_SNAP_DONE;
+        mul.lo.u32 %r101, %r92, 0x9E3779B1;
+        mul.lo.u32 %r102, %r100, 0x85EBCA6B;
+        xor.b32 %r92, %r101, %r102;
+        and.b32 %r92, %r92, 0x7FFFFFFF;
+        setp.eq.u32 %p4, %r92, 0;
+        selp.u32 %r92, 1, %r92, %p4;
+S_SNAP_DONE:
     setp.ne.u32 %p3, %r92, 0;
     setp.ne.u64 %p4, %rd26, 0;        and.pred %p3, %p3, %p4;
     setp.ge.u32 %p4, %r27, 32;        and.pred %p3, %p3, %p4;
@@ -1475,12 +1589,6 @@ S_AFTER_IND:
     mov.u32 %r93, 1; mov.u32 %r94, 1; mov.u32 %r117, 0;
     @!%p3 bra S_MARK_MISS;
 
-    and.b32 %r49, %r40, 3;        // itype
-    and.b32 %r50, %r40, 4;        // prestart
-    setp.eq.u32 %p6, %r49, 1;
-    setp.eq.u32 %p7, %r49, 3;
-    selp.u32 %r95, 1, 2, %p6;
-    selp.u32 %r95, 0, %r95, %p7;
     cvt.u64.u32 %rd27, %r28;
     shl.b64 %rd27, %rd27, %r95;
     cvt.u64.u32 %rd28, %r46;
@@ -2212,11 +2320,11 @@ PIXEL_LOOP:
 
     // Canonical depth clamp & NaN check: z0 + (z1-z0)*l1 + (z2-z0)*l2
     mov.u32 %r52, s_zinv; add.u32 %r52, %r52, %r51; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r52];
-    mul.f32 %f39, %f41, %f38;
-    mul.f32 %f40, %f43, %f38;
-    sub.f32 %f42, 0f3F800000, %f39; sub.f32 %f42, %f42, %f40;
-    sub.f32 %f36, %f36, %f35;
-    sub.f32 %f37, %f37, %f35;
+    mul.rn.f32 %f39, %f41, %f38;
+    mul.rn.f32 %f40, %f43, %f38;
+    sub.rn.f32 %f42, 0f3F800000, %f39; sub.rn.f32 %f42, %f42, %f40;
+    sub.rn.f32 %f36, %f36, %f35;
+    sub.rn.f32 %f37, %f37, %f35;
     fma.rn.f32 %f45, %f40, %f36, %f35;
     fma.rn.f32 %f45, %f42, %f37, %f45;
     max.f32 %f45, %f45, 0f00000000; min.f32 %f45, %f45, 0f3F800000;
@@ -2753,10 +2861,10 @@ P64F_CHK_BBOX:
     @!%p15 bra P64F_PACK_PAINTER;
         mov.u32 %r52, s_zinv; add.u32 %r52, %r52, %r51;
         ld.shared.v4.f32 {%f47, %f48, %f49, %f50}, [%r52];
-        mul.f32 %f41, %f41, %f50;
-        mul.f32 %f43, %f43, %f50;
-        add.f32 %f44, %f41, %f43; sub.f32 %f44, 0f3F800000, %f44;
-        sub.f32 %f48, %f48, %f47; sub.f32 %f49, %f49, %f47;
+        mul.rn.f32 %f41, %f41, %f50;
+        mul.rn.f32 %f43, %f43, %f50;
+        sub.rn.f32 %f44, 0f3F800000, %f41; sub.rn.f32 %f44, %f44, %f43;
+        sub.rn.f32 %f48, %f48, %f47; sub.rn.f32 %f49, %f49, %f47;
         fma.rn.f32 %f51, %f43, %f48, %f47;
         fma.rn.f32 %f51, %f44, %f49, %f51;
         max.f32 %f51, %f51, 0f00000000;
@@ -3318,9 +3426,9 @@ D64_TLOOP:
 
     // Exact barycentric depth + IEEE-754 depth test
     mov.u32 %r53, s_zinv; add.u32 %r53, %r53, %r57; ld.shared.v4.f32 {%f30, %f31, %f32, %f33}, [%r53];
-    mul.f32 %f34, %f36, %f33; mul.f32 %f35, %f38, %f33;
-    sub.f32 %f37, 0f3F800000, %f34; sub.f32 %f37, %f37, %f35;
-    sub.f32 %f31, %f31, %f30; sub.f32 %f32, %f32, %f30;
+    mul.rn.f32 %f34, %f36, %f33; mul.rn.f32 %f35, %f38, %f33;
+    sub.rn.f32 %f37, 0f3F800000, %f34; sub.rn.f32 %f37, %f37, %f35;
+    sub.rn.f32 %f31, %f31, %f30; sub.rn.f32 %f32, %f32, %f30;
     fma.rn.f32 %f42, %f35, %f31, %f30; fma.rn.f32 %f42, %f37, %f32, %f42;
     max.f32 %f42, %f42, 0f00000000; min.f32 %f42, %f42, 0f3F800000;
     setp.ge.f32 %p5, %f42, 0f00000000; setp.le.f32 %p6, %f42, 0f3F800000; and.pred %p5, %p5, %p6;
@@ -4137,9 +4245,9 @@ TRI_LOOP:
 
     // Canonical interpolate depth z0 + dz1*l1 + dz2*l2 & NaN check
     mov.u32 %r79, s_zinv; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
-    mul.f32 %f39, %f41, %f38;     // l0
-    mul.f32 %f40, %f43, %f38;     // l1
-    sub.f32 %f42, 0f3F800000, %f39; sub.f32 %f42, %f42, %f40; // l2
+    mul.rn.f32 %f39, %f41, %f38;     // l0
+    mul.rn.f32 %f40, %f43, %f38;     // l1
+    sub.rn.f32 %f42, 0f3F800000, %f39; sub.rn.f32 %f42, %f42, %f40; // l2
     fma.rn.f32 %f45, %f40, %f36, %f35;
     fma.rn.f32 %f45, %f42, %f37, %f45;
     max.f32 %f45, %f45, 0f00000000; min.f32 %f45, %f45, 0f3F800000;
@@ -4964,13 +5072,14 @@ bool sm_hopper_try_fused_indprep_idxscan(SmCommandBuffer* scb,
 
     static const bool kNoIdxCache = (getenv("SMRAST_HOPPER_NO_IDX_CACHE") != nullptr);
     static const bool kLegacyFip  = (getenv("SMRAST_HOPPER_FIP_LEGACY") != nullptr);
-    static const uint32_t kFip1CtaMaxK = []() -> uint32_t {
+    static const int kFip1CtaMaxKEnv = []() -> int {
         const char* s = getenv("SMRAST_HOPPER_FIP_1CTA_MAX");
-        return (s && s[0]) ? (uint32_t)std::clamp(atoi(s), 0, 2048) : 64u;
+        return (s && s[0]) ? std::clamp(atoi(s), 0, 2048) : -1;
     }();
+    const uint32_t kFip1CtaMaxK = (kFip1CtaMaxKEnv >= 0) ? (uint32_t)kFip1CtaMaxKEnv : ((H.cc_major >= 10u) ? 64u : 0u);
     static const uint32_t kFipDrawsPerCta = []() -> uint32_t {
         const char* s = getenv("SMRAST_HOPPER_FIP_DPC");
-        return (s && s[0]) ? (uint32_t)std::clamp(atoi(s), 1, 128) : 24u;
+        return (s && s[0]) ? (uint32_t)std::clamp(atoi(s), 1, 128) : 8u;
     }();
     const bool use_1cta = (!kLegacyFip && H.fn_fused_ip_1cta != VK_NULL_HANDLE && K <= kFip1CtaMaxK);
     // Multi-CTA fused_ip uses a spin-wait PHASE2_BARRIER tuned for sm_90a; on cc >= 10 fall back to parallel GLSL for K > 64.
@@ -4979,15 +5088,16 @@ bool sm_hopper_try_fused_indprep_idxscan(SmCommandBuffer* scb,
     uint32_t num_ctas = use_1cta ? 1u : std::clamp<uint32_t>((K + kFipDrawsPerCta - 1u) / kFipDrawsPerCta, 1u, max_ctas);
     uint64_t mega_idx_bda = ((mode_flags & 1u) != 0u) ? R.mega_idx_bda : 0ULL;
     uint64_t idx_cache_bda = (!kNoIdxCache && R.idx_cache_bda != 0ULL) ? R.idx_cache_bda : 0ULL;
+    uint64_t idx_snap_bda  = (!kNoIdxCache && R.idx_snap_bda  != 0ULL) ? R.idx_snap_bda  : 0ULL;
 
     const void* params[] = {
         &R.mega_meta_bda, &mega_idx_bda, &R.mega_ind_bda_bda, &R.vs_ubo_bda,
-        &S.ind_disp_bda, &S.tile_count_bda, &eff_sync_bda, &idx_cache_bda,
+        &S.ind_disp_bda, &S.tile_count_bda, &eff_sync_bda, &idx_cache_bda, &idx_snap_bda,
         &meta_base, &K, &num_ctas, &max_verts, &max_tris, &meta_idx,
         &num_ws_vs_runs, &nanite_topo_packed, &mode_flags
     };
     VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX, nullptr, use_1cta ? H.fn_fused_ip_1cta : H.fn_fused_ip,
-                         num_ctas, 1, 1, 256, 1, 1, 0, 17, params, 0, nullptr};
+                         num_ctas, 1, 1, 256, 1, 1, 0, 18, params, 0, nullptr};
     dev->fn.CmdCuLaunchKernelNVX(scb->real_cb, &li);
     H.stats.fused_indprep_idxscan.fetch_add(1, std::memory_order_relaxed);
     return true;

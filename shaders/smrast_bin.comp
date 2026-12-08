@@ -611,12 +611,16 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
         return;
     }
 
+    bool mat_pack = (pc.flags2 & 8192u) != 0u;
+    uint bin_entry = mat_pack
+        ? ((((disp_cmds[5632u + (g_draw_id12 >> 2u)] >> ((g_draw_id12 & 3u) * 8u)) & 0x7Fu) << 24u) | (tid & 0x00FFFFFFu))
+        : tid;
     uint ntiles = (tx1 - tx0 + 1u) * (ty1 - ty0 + 1u);
     if (ntiles > 32u) {
         tris[tid] = ts;
         uint bslot = atomicAdd(s_big_cnt, 1u);
         if (bslot < 64u) {
-            s_big_tid[bslot] = tid;
+            s_big_tid[bslot] = bin_entry;
             s_big_bb[bslot]  = uvec4(tx0, ty0, tx1, ty1);
             s_big_z[bslot]   = vec2(tri_min_z, tri_max_z);
             s_big_db[bslot]  = vec2(g_min_db, g_max_db);
@@ -634,7 +638,7 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
             if (!wrote_ts) { tris[tid] = ts; wrote_ts = true; }
             uint slot = atomicAdd(tile_counts[tile_id], 1u);
             if (slot < pc.max_tris_per_tile) {
-                tile_bins[tile_id * pc.max_tris_per_tile + slot] = tid;
+                tile_bins[tile_id * pc.max_tris_per_tile + slot] = bin_entry;
                 if (slot == 0u && !direct_2d) mark_tile_active(tile_id);
             } else if (!peel_mode) {
                 rasterize_overflow_tri_in_tile(tid, ts, e0, e1, e2, tx, ty, dtest, dop, db_en, g_min_db, g_max_db);
@@ -924,8 +928,10 @@ void run_one_tri(uint tid, uint meta_idx, bool small_coop, uint eff_tpi, uint ef
 void flush_big_tris(bool use_hiz, uint dop, bool direct_2d, bool dtest, bool peel_mode, bool db_en) {
     uint nbig = min(s_big_cnt, 64u);
     if (nbig > 0u) {
+        bool mat_pack = (pc.flags2 & 8192u) != 0u;
         for (uint b = 0u; b < nbig; ++b) {
-            uint btid = s_big_tid[b];
+            uint raw_btid = s_big_tid[b];
+            uint btid = mat_pack ? (raw_btid & 0x00FFFFFFu) : raw_btid;
             uvec4 bb  = s_big_bb[b];
             if (bb.x > bb.z || bb.y > bb.w || bb.z >= pc.tiles_x || bb.w >= pc.tiles_y) continue;
             vec2 bz   = s_big_z[b];
@@ -946,7 +952,7 @@ void flush_big_tris(bool use_hiz, uint dop, bool direct_2d, bool dtest, bool pee
                 if (use_hiz && !hiz_tile_pass(bz.x, bz.y, tile_hiz[tile_id], dop)) continue;
                 uint slot = atomicAdd(tile_counts[tile_id], 1u);
                 if (slot < pc.max_tris_per_tile) {
-                    tile_bins[tile_id * pc.max_tris_per_tile + slot] = btid;
+                    tile_bins[tile_id * pc.max_tris_per_tile + slot] = raw_btid;
                     if (slot == 0u && !direct_2d) mark_tile_active(tile_id);
                 } else if (!peel_mode) {
                     rasterize_overflow_tri_in_tile(btid, bts, be0, be1, be2, tx, ty, dtest, dop, db_en, bdb.x, bdb.y);
@@ -971,7 +977,7 @@ void main() {
         uint tot_tris  = min(disp_cmds[4229u], 2500000u); // SM_DC_MEGA_TOTAL_TRIS (hard clamped!)
         if (K == 0u || tot_tris == 0u) return;
         bool uni_state = (pc.flags2 & 65536u) != 0u;
-        uint uni_flags2 = pc.flags2 & ~(98304u | 4194304u | 33554432u | 0x80000000u);
+        uint uni_flags2 = pc.flags2 & ~(98304u | 8192u | 4194304u | 33554432u | 0x80000000u);
         if (uni_state) {
             g_flags       = pc.flags;
             g_flags2      = uni_flags2;

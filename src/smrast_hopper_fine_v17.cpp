@@ -406,7 +406,7 @@ STD_CLR_BAR:
         selp.f32 %f37, %f11, %f15, %p1; selp.f32 %f38, %f12, %f16, %p1;
         selp.f32 %f39, %f33, %f35, %p1; selp.f32 %f40, %f34, %f36, %p1; neg.f32 %f40, %f40;
         mov.u32 %r60, s_e2; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f37, %f38, %f39, %f40};
-        sub.f32 %f17, %f17, %f13; sub.f32 %f21, %f21, %f13;
+        sub.rn.f32 %f17, %f17, %f13; sub.rn.f32 %f21, %f21, %f13;
         mov.u32 %r60, s_zinv; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f13, %f17, %f21, %f25};
         shl.b32 %r59, %r58, 2;
         mov.u32 %r60, s_tid_tl; add.u32 %r60, %r60, %r59; st.shared.u32 [%r60], %r56;
@@ -716,7 +716,7 @@ PACK_MB:
     selp.f32 %f39, %f33, %f35, %p1; selp.f32 %f40, %f34, %f36, %p1; neg.f32 %f40, %f40;
     mov.u32 %r60, s_e2; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f37, %f38, %f39, %f40};
 
-    sub.f32 %f17, %f17, %f13; sub.f32 %f21, %f21, %f13;
+    sub.rn.f32 %f17, %f17, %f13; sub.rn.f32 %f21, %f21, %f13;
     mov.u32 %r60, s_zinv; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f13, %f17, %f21, %f25};
     shl.b32 %r59, %r58, 2;
     mov.u32 %r60, s_tid_tl; add.u32 %r60, %r60, %r59; st.shared.u32 [%r60], %r56;
@@ -806,11 +806,11 @@ TRI_LOOP:
     @!%p1 setp.le.f32 %p2, %f44, 0f00000000;
     @%p2  bra TRI_LOOP;
 
-    // Canonical barycentric depth z0 + dz1*l1 + dz2*l2 & NaN guard
+    // Canonical barycentric depth z0 + dz1*l1 + dz2*l2 & NaN guard (strict .rn prevents ptxas FMA contraction vs GLSL precise!)
     mov.u32 %r79, s_zinv; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
-    mul.f32 %f39, %f41, %f38;
-    mul.f32 %f40, %f43, %f38;
-    sub.f32 %f42, 0f3F800000, %f39; sub.f32 %f42, %f42, %f40;
+    mul.rn.f32 %f39, %f41, %f38;
+    mul.rn.f32 %f40, %f43, %f38;
+    sub.rn.f32 %f42, 0f3F800000, %f39; sub.rn.f32 %f42, %f42, %f40;
     fma.rn.f32 %f45, %f40, %f36, %f35;
     fma.rn.f32 %f45, %f42, %f37, %f45;
     max.f32 %f45, %f45, 0f00000000; min.f32 %f45, %f45, 0f3F800000;
@@ -1423,7 +1423,7 @@ BP_STD_BAR0:
         sub.f32 %f35, %f11, %f15; neg.f32 %f35, %f35; sub.f32 %f36, %f12, %f16; neg.f32 %f36, %f36;
         selp.f32 %f37, %f11, %f15, %p1; selp.f32 %f38, %f12, %f16, %p1; selp.f32 %f39, %f33, %f35, %p1; selp.f32 %f40, %f34, %f36, %p1; neg.f32 %f40, %f40;
         mov.u32 %r60, s_e2; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f37, %f38, %f39, %f40};
-        sub.f32 %f17, %f17, %f13; sub.f32 %f21, %f21, %f13;
+        sub.rn.f32 %f17, %f17, %f13; sub.rn.f32 %f21, %f21, %f13;
         mov.u32 %r60, s_zinv; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f13, %f17, %f21, %f25};
         shl.b32 %r59, %r58, 2;
         mov.u32 %r60, s_tid_tl; add.u32 %r60, %r60, %r59; st.shared.u32 [%r60], %r56;
@@ -1865,7 +1865,7 @@ BP_PACK_MB:
     sub.f32 %f35, %f11, %f15; neg.f32 %f35, %f35; sub.f32 %f36, %f12, %f16; neg.f32 %f36, %f36;
     selp.f32 %f37, %f11, %f15, %p1; selp.f32 %f38, %f12, %f16, %p1; selp.f32 %f39, %f33, %f35, %p1; selp.f32 %f40, %f34, %f36, %p1; neg.f32 %f40, %f40;
     mov.u32 %r60, s_e2; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f37, %f38, %f39, %f40};
-    sub.f32 %f17, %f17, %f13; sub.f32 %f21, %f21, %f13;
+    sub.rn.f32 %f17, %f17, %f13; sub.rn.f32 %f21, %f21, %f13;
     mov.u32 %r60, s_zinv; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f13, %f17, %f21, %f25};
     shl.b32 %r59, %r58, 2;
     mov.u32 %r60, s_tid_tl; add.u32 %r60, %r60, %r59; st.shared.u32 [%r60], %r56;
@@ -1956,8 +1956,8 @@ BP_TRI_LOOP:
     @%p2  bra BP_TRI_LOOP;
 
     mov.u32 %r79, s_zinv; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
-    mul.f32 %f39, %f41, %f38; mul.f32 %f40, %f43, %f38;
-    sub.f32 %f42, 0f3F800000, %f39; sub.f32 %f42, %f42, %f40;
+    mul.rn.f32 %f39, %f41, %f38; mul.rn.f32 %f40, %f43, %f38;
+    sub.rn.f32 %f42, 0f3F800000, %f39; sub.rn.f32 %f42, %f42, %f40;
     fma.rn.f32 %f45, %f40, %f36, %f35; fma.rn.f32 %f45, %f42, %f37, %f45;
     max.f32 %f45, %f45, 0f00000000; min.f32 %f45, %f45, 0f3F800000;
     setp.ge.f32 %p1, %f45, 0f00000000; setp.le.f32 %p2, %f45, 0f3F800000;
@@ -2541,6 +2541,1132 @@ static bool compile_fine_v17_module(SmDevice* dev, const char* name, const char*
     return true;
 }
 
+// PTX MODULE 3: hopper_clear_active_tiles (Wave 3G Fast 256-tiles/WG Mode 8 Clear)
+// ============================================================================
+static const char* kPtxClearActiveTiles = R"PTX(
+.version 8.2
+.target sm_90a
+.address_size 64
+
+.visible .entry hopper_clear_active_tiles(
+    .param .u64 p_tile_counts,
+    .param .u64 p_active_tiles,
+    .param .u64 p_disp_cmds,
+    .param .u32 p_meta_idx,
+    .param .u32 p_direct_2d,
+    .param .u32 p_num_tiles
+)
+.maxntid 256, 1, 1
+{
+    .reg .u64 %rd<8>;
+    .reg .u32 %r<12>;
+    .reg .pred %p<4>;
+
+    ld.param.u64 %rd1, [p_tile_counts];
+    ld.param.u64 %rd2, [p_active_tiles];
+    ld.param.u64 %rd3, [p_disp_cmds];
+    ld.param.u32 %r1,  [p_meta_idx];
+    ld.param.u32 %r2,  [p_direct_2d];
+    ld.param.u32 %r3,  [p_num_tiles];
+
+    setp.ne.u32 %p1, %r2, 0;
+    @%p1 mov.u32 %r4, %r3;
+    @!%p1 ld.global.u32 %r4, [%rd3 + 32];
+    setp.eq.u32 %p2, %r4, 0;
+    @%p2 bra CLR_EXIT;
+
+    mov.u32 %r5, %ctaid.x;
+    mov.u32 %r6, %tid.x;
+    mad.lo.u32 %r5, %r5, 256, %r6;
+    mov.u32 %r7, %nctaid.x;
+    shl.b32 %r7, %r7, 8;
+    add.u32 %r8, %r1, 8;
+
+CLR_LOOP:
+    setp.ge.u32 %p3, %r5, %r4;
+    @%p3 bra CLR_EXIT;
+    @%p1 mov.u32 %r9, %r5;
+    @!%p1 mul.wide.u32 %rd4, %r5, 4;
+    @!%p1 add.u64 %rd4, %rd2, %rd4;
+    @!%p1 ld.global.u32 %r9, [%rd4];
+
+    mul.wide.u32 %rd5, %r9, 4;
+    add.u64 %rd5, %rd1, %rd5;
+    st.global.u32 [%rd5], 0;
+
+    @!%p1 add.u32 %r10, %r8, %r9;
+    @!%p1 mul.wide.u32 %rd6, %r10, 4;
+    @!%p1 add.u64 %rd6, %rd1, %rd6;
+    @!%p1 st.global.u32 [%rd6], 0;
+
+    add.u32 %r5, %r5, %r7;
+    bra CLR_LOOP;
+
+CLR_EXIT:
+    ret;
+}
+)PTX";
+
+// ============================================================================
+// PTX MODULE 4: hopper_m5_bin_cls (Wave 3G Native sm_90a Mode 7 Material/Z-Bucket Classifier)
+//   - Persistent work-stealing (or grid-strided when p_ws_cursor==0)
+//   - 1-cycle redux.sync.or/min/max, popc.b32 compact rank, 0 B .local, <=48 regs, >=3 CTAs/SM
+//   - Exact 1:1 bit-exact parity with shaders/smrast_fine.comp Mode 7
+// ============================================================================
+static const char* kPtxM5BinCls = R"PTX(
+.version 8.2
+.target sm_90a
+.address_size 64
+
+.visible .entry hopper_m5_bin_cls(
+    .param .u64 p_tris,
+    .param .u64 p_tile_counts,
+    .param .u64 p_tile_bins,
+    .param .u64 p_active_tiles,
+    .param .u64 p_disp_cmds,
+    .param .u32 p_tx,
+    .param .u32 p_ty,
+    .param .u32 p_max_tris,
+    .param .u32 p_flags,
+    .param .u32 p_flags2,
+    .param .u32 p_ws_cursor
+)
+.maxntid 256, 1, 1
+.minnctapersm 3
+{
+    .shared .align 4 .u32 s_mat_mask[4];
+    .shared .align 4 .u32 s_m7_cnt[256];
+    .shared .align 4 .u32 s_m7_wsum[8];
+    .shared .align 4 .u32 s_m7_tmp[4096];
+    .shared .align 4 .u32 s_wmin[8];
+    .shared .align 4 .u32 s_wmax[8];
+    .shared .align 4 .u32 s_work_idx;
+    .shared .align 4 .u32 s_tzmin;
+    .shared .align 4 .u32 s_tzmax;
+    .shared .align 4 .u32 s_valid_cnt;
+
+    .reg .u64 %rd<14>;
+    .reg .u32 %r<72>;
+    .reg .f32 %f<10>;
+    .reg .pred %p<24>;
+
+    ld.param.u64 %rd1, [p_tris];
+    ld.param.u64 %rd2, [p_tile_counts];
+    ld.param.u64 %rd3, [p_tile_bins];
+    ld.param.u64 %rd4, [p_active_tiles];
+    ld.param.u64 %rd5, [p_disp_cmds];
+
+    ld.param.u32 %r1, [p_tx];
+    ld.param.u32 %r2, [p_ty];
+    ld.param.u32 %r3, [p_max_tris];
+    ld.param.u32 %r4, [p_flags];
+    ld.param.u32 %r5, [p_flags2];
+    ld.param.u32 %r6, [p_ws_cursor];
+
+    mul.lo.u32 %r7, %r1, %r2;           // num_tiles
+    and.b32 %r8, %r4, 32768;
+    setp.ne.u32 %p1, %r8, 0;            // p1 = direct_2d
+    @%p1 mov.u32 %r9, %r7;
+    @!%p1 ld.global.u32 %r9, [%rd5 + 32]; // r9 = n_act
+    setp.eq.u32 %p2, %r9, 0;
+    @%p2 bra M7_EXIT;
+
+    mov.u32 %r10, %tid.x;               // lid (0..255)
+    shr.u32 %r11, %r10, 5;              // warp (0..7)
+    and.b32 %r12, %r10, 31;             // lane (0..31)
+
+    // Precompute m5_split = ((flags2 & 2048) != 0) && ((flags2 & 4096) != 0)
+    and.b32 %r13, %r5, 6144;
+    setp.eq.u32 %p3, %r13, 6144;        // p3 = m5_split
+    // Wave 3H-5B: m7_full_sort = (flags2 & 8192) != 0 -> exact ascending (mat_id<<24)|tid bitonic sort up to 16,384!
+    and.b32 %r13, %r5, 8192;
+    setp.ne.u32 %p17, %r13, 0;          // p17 = m7_full_sort
+    // Precompute dop = (flags >> 4) & 7, zsort_en = (flags2 & 2048)!=0 && dop in {1,3,4,6}
+    shr.u32 %r14, %r4, 4;
+    and.b32 %r14, %r14, 7;              // r14 = dop
+    and.b32 %r15, %r5, 2048;
+    setp.ne.u32 %p4, %r15, 0;           // has_zsort_bit
+    setp.eq.u32 %p5, %r14, 1;
+    setp.eq.u32 %p6, %r14, 3;
+    or.pred %p5, %p5, %p6;
+    setp.eq.u32 %p6, %r14, 4;
+    setp.eq.u32 %p7, %r14, 6;
+    or.pred %p6, %p6, %p7;              // p6 = gw (dop==4 || dop==6)
+    or.pred %p5, %p5, %p6;
+    and.pred %p4, %p4, %p5;             // p4 = can_zsort_pass
+
+    setp.ne.u32 %p8, %r6, 0;            // p8 = use_ws
+    mov.u32 %r16, %ctaid.x;             // grid-strided idx
+    mov.u32 %r17, %nctaid.x;
+
+M7_TILE_LOOP:
+    @!%p8 bra M7_GRID_IDX;
+    setp.eq.u32 %p9, %r10, 0;
+    @!%p9 bra M7_WS_WAIT;
+    mul.wide.u32 %rd6, %r6, 4;
+    add.u64 %rd6, %rd5, %rd6;
+    atom.global.add.u32 %r18, [%rd6], 1;
+    st.shared.u32 [s_work_idx], %r18;
+M7_WS_WAIT:
+    bar.sync 0;
+    ld.shared.u32 %r18, [s_work_idx];
+    bra M7_HAVE_IDX;
+
+M7_GRID_IDX:
+    mov.u32 %r18, %r16;
+    add.u32 %r16, %r16, %r17;
+
+M7_HAVE_IDX:
+    setp.ge.u32 %p9, %r18, %r9;
+    @%p9 bra M7_EXIT;
+
+    // tile_id = direct_2d ? idx : active_tiles[idx]
+    @%p1 mov.u32 %r19, %r18;
+    @!%p1 mul.wide.u32 %rd6, %r18, 4;
+    @!%p1 add.u64 %rd6, %rd4, %rd6;
+    @!%p1 ld.global.u32 %r19, [%rd6];  // r19 = tile_id
+
+    // total = min(tile_counts[tile_id], max_tris)
+    mul.wide.u32 %rd6, %r19, 4;
+    add.u64 %rd6, %rd2, %rd6;
+    ld.global.u32 %r20, [%rd6];
+    min.u32 %r20, %r20, %r3;            // r20 = total
+    setp.eq.u32 %p9, %r20, 0;
+    @%p9 bra M7_TILE_NEXT;
+
+    // do_sort = (total > 1 && total <= 4096)
+    setp.gt.u32 %p10, %r20, 1;
+    setp.le.u32 %p11, %r20, 4096;
+    and.pred %p10, %p10, %p11;          // p10 = do_sort
+    // eff_split = m5_split && (total > 64)
+    setp.gt.u32 %p11, %r20, 64;
+    and.pred %p11, %p3, %p11;           // p11 = eff_split
+
+    setp.lt.u32 %p9, %r10, 4;
+    @%p9 mov.u32 %r21, s_mat_mask;
+    @%p9 mad.lo.u32 %r21, %r10, 4, %r21;
+    @%p9 st.shared.u32 [%r21], 0;
+    @%p11 mov.u32 %r21, s_m7_cnt;
+    @%p11 mad.lo.u32 %r21, %r10, 4, %r21;
+    @%p11 st.shared.u32 [%r21], 0;
+    bar.sync 0;
+
+    // bin_base_ptr = tile_bins + (uint64_t)(tile_id * max_tris) * 4
+    mul.wide.u32 %rd7, %r19, %r3;
+    shl.b64 %rd7, %rd7, 2;
+    add.u64 %rd7, %rd3, %rd7;           // rd7 = &tile_bins[tile_id * max_tris]
+
+    mov.u32 %r22, 0; // w0
+    mov.u32 %r23, 0; // w1
+    mov.u32 %r24, 0; // w2
+    mov.u32 %r25, 0; // w3
+    mov.u32 %r26, %r10; // i = lid
+
+M7_SCAN_LOOP:
+    setp.ge.u32 %p9, %r26, %r20;
+    @%p9 bra M7_SCAN_DONE;
+    mul.wide.u32 %rd8, %r26, 4;
+    add.u64 %rd8, %rd7, %rd8;
+    ld.global.u32 %r27, [%rd8];
+    shr.u32 %r28, %r27, 24;             // mv
+    setp.ge.u32 %p12, %r28, 128;
+    @%p12 bra M7_SCAN_CONT;
+    shr.u32 %r29, %r28, 5;              // wi (0..3)
+    and.b32 %r30, %r28, 31;
+    shl.b32 %r31, 1, %r30;              // bm
+    setp.eq.u32 %p12, %r29, 0; @%p12 or.b32 %r22, %r22, %r31;
+    setp.eq.u32 %p12, %r29, 1; @%p12 or.b32 %r23, %r23, %r31;
+    setp.eq.u32 %p12, %r29, 2; @%p12 or.b32 %r24, %r24, %r31;
+    setp.eq.u32 %p12, %r29, 3; @%p12 or.b32 %r25, %r25, %r31;
+    @!%p11 bra M7_SCAN_CONT;
+    mov.u32 %r32, s_m7_cnt;
+    mad.lo.u32 %r32, %r28, 4, %r32;
+    atom.shared.add.u32 %r33, [%r32], 1;
+M7_SCAN_CONT:
+    add.u32 %r26, %r26, 256;
+    bra M7_SCAN_LOOP;
+
+M7_SCAN_DONE:
+    redux.sync.or.b32 %r22, %r22, 0xffffffff;
+    redux.sync.or.b32 %r23, %r23, 0xffffffff;
+    redux.sync.or.b32 %r24, %r24, 0xffffffff;
+    redux.sync.or.b32 %r25, %r25, 0xffffffff;
+    setp.eq.u32 %p9, %r12, 0;
+    @!%p9 bra M7_MASK_SYNC;
+    setp.ne.u32 %p12, %r22, 0; @%p12 atom.shared.or.b32 %r33, [s_mat_mask + 0],  %r22;
+    setp.ne.u32 %p12, %r23, 0; @%p12 atom.shared.or.b32 %r33, [s_mat_mask + 4],  %r23;
+    setp.ne.u32 %p12, %r24, 0; @%p12 atom.shared.or.b32 %r33, [s_mat_mask + 8],  %r24;
+    setp.ne.u32 %p12, %r25, 0; @%p12 atom.shared.or.b32 %r33, [s_mat_mask + 12], %r25;
+M7_MASK_SYNC:
+    bar.sync 0;
+
+    // Emit per-material active tiles (threads 0..3)
+    setp.ge.u32 %p9, %r10, 4;
+    @%p9 bra M7_EMIT_DONE;
+    mov.u32 %r26, s_mat_mask;
+    mad.lo.u32 %r26, %r10, 4, %r26;
+    ld.shared.u32 %r27, [%r26];         // msk
+    shl.b32 %r28, %r10, 5;              // moff
+
+M7_EMIT_LOOP:
+    setp.eq.u32 %p12, %r27, 0;
+    @%p12 bra M7_EMIT_DONE;
+    brev.b32 %r29, %r27;
+    clz.b32 %r29, %r29;                 // bit = findLSB(msk)
+    sub.u32 %r30, %r27, 1;
+    and.b32 %r27, %r27, %r30;
+    add.u32 %r31, %r28, %r29;           // mid = moff + bit
+
+    @!%p3 bra M7_EMIT_NOSPLIT;
+    mov.u32 %r32, 1;                    // slices = 1
+    @!%p11 bra M7_EMIT_DO_SPLIT;
+    mov.u32 %r33, s_m7_cnt;
+    mad.lo.u32 %r33, %r31, 4, %r33;
+    ld.shared.u32 %r34, [%r33];         // mcnt
+    @!%p10 bra M7_EMIT_NOSORT_SL;
+    setp.gt.u32 %p12, %r34, 64;
+    @!%p12 bra M7_EMIT_CHK_EXTRA;
+    add.u32 %r32, %r34, 63;
+    shr.u32 %r32, %r32, 6;
+    min.u32 %r32, %r32, 16;
+    bra M7_EMIT_CHK_EXTRA;
+M7_EMIT_NOSORT_SL:
+    setp.gt.u32 %p12, %r20, 256;
+    @!%p12 bra M7_EMIT_CHK_EXTRA;
+    add.u32 %r32, %r20, 255;
+    shr.u32 %r32, %r32, 8;
+    min.u32 %r32, %r32, 16;
+M7_EMIT_CHK_EXTRA:
+    setp.le.u32 %p12, %r32, 1;
+    @%p12 bra M7_EMIT_DO_SPLIT;
+    sub.u32 %r35, %r32, 1;              // extra
+    mad.lo.u32 %r36, %r31, 4, 5123;     // 5120 + mid*4 + 3
+    mul.wide.u32 %rd8, %r36, 4;
+    add.u64 %rd8, %rd5, %rd8;
+    atom.global.add.u32 %r37, [%rd8], %r35;
+    add.u32 %r37, %r37, %r35;
+    setp.gt.u32 %p12, %r37, %r7;
+    @%p12 mov.u32 %r32, 1;
+M7_EMIT_DO_SPLIT:
+    mad.lo.u32 %r36, %r31, 4, 5120;
+    mul.wide.u32 %rd8, %r36, 4;
+    add.u64 %rd8, %rd5, %rd8;
+    atom.global.add.u32 %r37, [%rd8], %r32; // slot
+    // abase = num_tiles + mid * (num_tiles * 2)
+    shl.b32 %r38, %r7, 1;
+    mad.lo.u32 %r38, %r31, %r38, %r7;
+    add.u32 %r38, %r38, %r37;           // abase + slot
+    sub.u32 %r39, %r32, 1;
+    shl.b32 %r39, %r39, 26;
+    or.b32 %r39, %r39, %r19;            // tile_id | ((slices-1)<<26)
+    mov.u32 %r40, 0;
+M7_SL_LOOP:
+    setp.ge.u32 %p12, %r40, %r32;
+    @%p12 bra M7_EMIT_LOOP;
+    shl.b32 %r41, %r40, 22;
+    or.b32 %r41, %r41, %r39;
+    add.u32 %r42, %r38, %r40;
+    mul.wide.u32 %rd9, %r42, 4;
+    add.u64 %rd9, %rd4, %rd9;
+    st.global.u32 [%rd9], %r41;
+    add.u32 %r40, %r40, 1;
+    bra M7_SL_LOOP;
+
+M7_EMIT_NOSPLIT:
+    mad.lo.u32 %r36, %r31, 4, 5120;
+    mul.wide.u32 %rd8, %r36, 4;
+    add.u64 %rd8, %rd5, %rd8;
+    atom.global.add.u32 %r37, [%rd8], 1; // slot
+    add.u32 %r38, %r31, 1;
+    mad.lo.u32 %r38, %r38, %r7, %r37;
+    mul.wide.u32 %rd9, %r38, 4;
+    add.u64 %rd9, %rd4, %rd9;
+    st.global.u32 [%rd9], %r19;
+    bra M7_EMIT_LOOP;
+
+M7_EMIT_DONE:
+    @!%p17 bra M7_NO_FULLSORT;
+    setp.le.u32 %p9, %r20, 1;
+    @%p9 bra M7_TILE_NEXT;
+    // Compute smallest power-of-2 >= total (up to min(max_tris, 16384))
+    mov.u32 %r33, 2;
+M7_FS_P2:
+    setp.ge.u32 %p9, %r33, %r20;
+    @%p9 bra M7_FS_P2_D;
+    shl.b32 %r33, %r33, 1;
+    bra M7_FS_P2;
+M7_FS_P2_D:
+    setp.le.u32 %p9, %r33, %r3;
+    setp.le.u32 %p12, %r33, 16384;
+    and.pred %p9, %p9, %p12;
+    @%p9 bra M7_FULL_SORT;
+
+M7_NO_FULLSORT:
+    @!%p10 bra M7_TILE_NEXT;
+
+    // Load sm0..sm3 and compute n_mats
+    ld.shared.u32 %r22, [s_mat_mask + 0];
+    ld.shared.u32 %r23, [s_mat_mask + 4];
+    ld.shared.u32 %r24, [s_mat_mask + 8];
+    ld.shared.u32 %r25, [s_mat_mask + 12];
+    popc.b32 %r26, %r22;                // c0
+    popc.b32 %r27, %r23;                // c1
+    popc.b32 %r28, %r24;                // c2
+    popc.b32 %r29, %r25;                // c3
+    add.u32 %r30, %r26, %r27;           // c01
+    add.u32 %r31, %r30, %r28;           // c012
+    add.u32 %r32, %r31, %r29;           // r32 = n_mats
+
+    // use_zsort = can_zsort_pass && (total > 64)
+    setp.gt.u32 %p12, %r20, 64;
+    and.pred %p12, %p4, %p12;           // p12 = use_zsort
+    setp.lt.u32 %p13, %r32, 2;          // p13 = (n_mats < 2)
+    @%p12 bra M7_ZSORT;
+    @%p13 bra M7_TILE_NEXT;
+    bra M7_MSORT;
+
+// ---- Z-BUCKET + COMPACT MATERIAL RANK SORT (total > 64, dop in {1,3,4,6}) ----
+M7_ZSORT:
+    mov.u32 %r33, 0x7F7FFFFF;           // lzmin_u
+    mov.u32 %r34, 0;                    // lzmax_u
+    mov.u32 %r35, %r10;                 // i = lid
+M7_Z1_LOOP:
+    setp.ge.u32 %p9, %r35, %r20;
+    @%p9 bra M7_Z1_DONE;
+    mul.wide.u32 %rd8, %r35, 4;
+    add.u64 %rd8, %rd7, %rd8;
+    ld.global.u32 %r36, [%rd8];
+    and.b32 %r36, %r36, 0x00FFFFFF;     // t_id
+    mul.wide.u32 %rd9, %r36, 80;
+    add.u64 %rd9, %rd1, %rd9;
+    ld.global.f32 %f1, [%rd9 + 8];
+    ld.global.f32 %f2, [%rd9 + 24];
+    ld.global.f32 %f3, [%rd9 + 40];
+    @%p6  max.f32 %f4, %f1, %f2;
+    @%p6  max.f32 %f4, %f4, %f3;
+    @!%p6 min.f32 %f4, %f1, %f2;
+    @!%p6 min.f32 %f4, %f4, %f3;
+    max.f32 %f4, %f4, 0f00000000;
+    min.f32 %f4, %f4, 0f3F800000;       // clamp(zf, 0.0, 1.0)
+    mov.b32 %r37, %f4;
+    and.b32 %r37, %r37, 0x7FFFFFFF;     // zu
+    mov.u32 %r38, s_m7_tmp;
+    mad.lo.u32 %r38, %r35, 4, %r38;
+    st.shared.u32 [%r38], %r37;
+    min.u32 %r33, %r33, %r37;
+    max.u32 %r34, %r34, %r37;
+    add.u32 %r35, %r35, 256;
+    bra M7_Z1_LOOP;
+
+M7_Z1_DONE:
+    redux.sync.min.u32 %r33, %r33, 0xffffffff;
+    redux.sync.max.u32 %r34, %r34, 0xffffffff;
+    setp.eq.u32 %p9, %r12, 0;
+    @%p9 mov.u32 %r38, s_wmin;
+    @%p9 mad.lo.u32 %r38, %r11, 4, %r38;
+    @%p9 st.shared.u32 [%r38], %r33;
+    @%p9 mov.u32 %r38, s_wmax;
+    @%p9 mad.lo.u32 %r38, %r11, 4, %r38;
+    @%p9 st.shared.u32 [%r38], %r34;
+    bar.sync 0;
+
+    // Clear s_m7_cnt AFTER bar.sync (guarantees threads 0..3 finished reading s_m7_cnt!)
+    mov.u32 %r38, s_m7_cnt;
+    mad.lo.u32 %r38, %r10, 4, %r38;
+    st.shared.u32 [%r38], 0;
+
+    setp.lt.u32 %p9, %r10, 8;
+    @!%p9 bra M7_ZMM_SYNC;
+    mov.u32 %r38, s_wmin; mad.lo.u32 %r38, %r10, 4, %r38; ld.shared.u32 %r39, [%r38];
+    mov.u32 %r38, s_wmax; mad.lo.u32 %r38, %r10, 4, %r38; ld.shared.u32 %r40, [%r38];
+    redux.sync.min.u32 %r39, %r39, 0x000000ff;
+    redux.sync.max.u32 %r40, %r40, 0x000000ff;
+    setp.eq.u32 %p9, %r10, 0;
+    @%p9 st.shared.u32 [s_tzmin], %r39;
+    @%p9 st.shared.u32 [s_tzmax], %r40;
+M7_ZMM_SYNC:
+    bar.sync 0;
+
+    ld.shared.u32 %r33, [s_tzmin];      // uzmin
+    ld.shared.u32 %r34, [s_tzmax];      // uzmax
+    sub.u32 %r35, %r34, %r33;
+    max.u32 %r35, %r35, 1;              // uspan
+
+    // zshift from n_mats (r32)
+    mov.u32 %r36, 1;
+    setp.le.u32 %p9, %r32, 64; @%p9 mov.u32 %r36, 2;
+    setp.le.u32 %p9, %r32, 32; @%p9 mov.u32 %r36, 3;
+    setp.le.u32 %p9, %r32, 16; @%p9 mov.u32 %r36, 4;
+    setp.le.u32 %p9, %r32, 8;  @%p9 mov.u32 %r36, 5;
+    setp.le.u32 %p9, %r32, 4;  @%p9 mov.u32 %r36, 6;
+    setp.le.u32 %p9, %r32, 2;  @%p9 mov.u32 %r36, 7;
+    setp.le.u32 %p9, %r32, 1;  @%p9 mov.u32 %r36, 8;
+    shl.b32 %r37, 1, %r36;              // n_zb
+    sub.u32 %r38, %r37, 1;              // n_zb - 1
+    cvt.rn.f32.u32 %f5, %r37;
+    cvt.rn.f32.u32 %f6, %r35;
+    div.rn.f32 %f5, %f5, %f6;           // f5 = zscale
+
+    mov.u32 %r41, 0; // bkt0
+    mov.u32 %r42, 0; // bkt1
+    mov.u32 %r43, 0; // bkt2
+    mov.u32 %r44, 0; // bkt3
+    mov.u32 %r45, %r10; // i = lid
+    mov.u32 %r46, 0;    // k = 0
+    setp.le.u32 %p15, %r32, 1;          // p15 = (n_mats <= 1)
+
+M7_Z2_LOOP:
+    setp.ge.u32 %p9, %r45, %r20;
+    @%p9 bra M7_Z2_DONE;
+    mul.wide.u32 %rd8, %r45, 4;
+    add.u64 %rd8, %rd7, %rd8;
+    ld.global.u32 %r47, [%rd8];
+    shr.u32 %r47, %r47, 24;             // mv
+    mov.u32 %r48, s_m7_tmp;
+    mad.lo.u32 %r48, %r45, 4, %r48;
+    ld.shared.u32 %r49, [%r48];         // zu
+
+    @!%p6 bra M7_ZN_LE;
+    setp.ge.u32 %p9, %r34, %r49;
+    sub.u32 %r50, %r34, %r49;
+    selp.u32 %r50, %r50, 0, %p9;
+    bra M7_ZN_OK;
+M7_ZN_LE:
+    setp.ge.u32 %p9, %r49, %r33;
+    sub.u32 %r50, %r49, %r33;
+    selp.u32 %r50, %r50, 0, %p9;
+M7_ZN_OK:
+    cvt.rn.f32.u32 %f7, %r50;
+    mul.rn.f32 %f7, %f7, %f5;
+    cvt.rzi.u32.f32 %r51, %f7;
+    min.u32 %r51, %r51, %r38;           // zb
+
+    mov.u32 %r52, 0;                    // rk
+    @%p15 bra M7_RK_OK;
+    shr.u32 %r53, %r47, 5;              // wi
+    and.b32 %r54, %r47, 31;
+    shl.b32 %r55, 1, %r54;
+    sub.u32 %r55, %r55, 1;              // low_mask
+    setp.eq.u32 %p9, %r53, 0;
+    @%p9 mov.u32 %r56, %r22;
+    @%p9 mov.u32 %r52, 0;
+    setp.eq.u32 %p9, %r53, 1;
+    @%p9 mov.u32 %r56, %r23;
+    @%p9 mov.u32 %r52, %r26;
+    setp.eq.u32 %p9, %r53, 2;
+    @%p9 mov.u32 %r56, %r24;
+    @%p9 mov.u32 %r52, %r30;
+    setp.eq.u32 %p9, %r53, 3;
+    @%p9 mov.u32 %r56, %r25;
+    @%p9 mov.u32 %r52, %r31;
+    and.b32 %r56, %r56, %r55;
+    popc.b32 %r56, %r56;
+    add.u32 %r52, %r52, %r56;
+M7_RK_OK:
+    shl.b32 %r57, %r52, %r36;
+    or.b32 %r57, %r57, %r51;            // bkt
+
+    and.b32 %r58, %r57, 255;
+    and.b32 %r59, %r46, 3;
+    shl.b32 %r59, %r59, 3;
+    shl.b32 %r58, %r58, %r59;
+    shr.u32 %r60, %r46, 2;
+    setp.eq.u32 %p9, %r60, 0; @%p9 or.b32 %r41, %r41, %r58;
+    setp.eq.u32 %p9, %r60, 1; @%p9 or.b32 %r42, %r42, %r58;
+    setp.eq.u32 %p9, %r60, 2; @%p9 or.b32 %r43, %r43, %r58;
+    setp.eq.u32 %p9, %r60, 3; @%p9 or.b32 %r44, %r44, %r58;
+
+    setp.lt.u32 %p9, %r47, 128;
+    setp.lt.u32 %p16, %r57, 256;
+    and.pred %p9, %p9, %p16;
+    @!%p9 bra M7_Z2_CONT;
+    mov.u32 %r61, s_m7_cnt;
+    mad.lo.u32 %r61, %r57, 4, %r61;
+    atom.shared.add.u32 %r62, [%r61], 1;
+M7_Z2_CONT:
+    add.u32 %r45, %r45, 256;
+    add.u32 %r46, %r46, 1;
+    bra M7_Z2_LOOP;
+
+M7_Z2_DONE:
+    bar.sync 0;
+    // Shared 256-element exclusive prefix sum on s_m7_cnt
+    mov.u32 %r50, s_m7_cnt;
+    mad.lo.u32 %r50, %r10, 4, %r50;
+    ld.shared.u32 %r51, [%r50];         // bc
+    mov.u32 %r52, %r51;                 // inc
+    shfl.sync.up.b32 %r53|%p9, %r52, 1,  0, 0xffffffff; @%p9 add.u32 %r52, %r52, %r53;
+    shfl.sync.up.b32 %r53|%p9, %r52, 2,  0, 0xffffffff; @%p9 add.u32 %r52, %r52, %r53;
+    shfl.sync.up.b32 %r53|%p9, %r52, 4,  0, 0xffffffff; @%p9 add.u32 %r52, %r52, %r53;
+    shfl.sync.up.b32 %r53|%p9, %r52, 8,  0, 0xffffffff; @%p9 add.u32 %r52, %r52, %r53;
+    shfl.sync.up.b32 %r53|%p9, %r52, 16, 0, 0xffffffff; @%p9 add.u32 %r52, %r52, %r53;
+    sub.u32 %r54, %r52, %r51;           // w_ex
+    setp.eq.u32 %p9, %r12, 31;
+    @%p9 mov.u32 %r55, s_m7_wsum;
+    @%p9 mad.lo.u32 %r55, %r11, 4, %r55;
+    @%p9 st.shared.u32 [%r55], %r52;
+    bar.sync 0;
+
+    setp.ne.u32 %p9, %r10, 0;
+    @%p9 bra M7_ZSCAN_SYNC;
+    mov.u32 %r56, 0;
+    mov.u32 %r57, 0;
+M7_ZWS_L:
+    setp.ge.u32 %p16, %r57, 8;
+    @%p16 bra M7_ZWS_D;
+    mov.u32 %r58, s_m7_wsum; mad.lo.u32 %r58, %r57, 4, %r58;
+    ld.shared.u32 %r59, [%r58];
+    st.shared.u32 [%r58], %r56;
+    add.u32 %r56, %r56, %r59;
+    add.u32 %r57, %r57, 1;
+    bra M7_ZWS_L;
+M7_ZWS_D:
+    setp.eq.u32 %p16, %r56, %r20;
+    selp.u32 %r56, 1, 0, %p16;
+    st.shared.u32 [s_valid_cnt], %r56;
+M7_ZSCAN_SYNC:
+    bar.sync 0;
+    mov.u32 %r55, s_m7_wsum;
+    mad.lo.u32 %r55, %r11, 4, %r55;
+    ld.shared.u32 %r56, [%r55];
+    add.u32 %r56, %r56, %r54;
+    st.shared.u32 [%r50], %r56;
+    bar.sync 0;
+
+    ld.shared.u32 %r56, [s_valid_cnt];
+    setp.eq.u32 %p9, %r56, 0;
+    @%p9 bra M7_TILE_NEXT;
+
+    mov.u32 %r45, %r10;
+    mov.u32 %r46, 0;
+M7_Z3_LOOP:
+    setp.ge.u32 %p9, %r45, %r20;
+    @%p9 bra M7_Z3_DONE;
+    shr.u32 %r60, %r46, 2;
+    setp.eq.u32 %p9, %r60, 0; @%p9 mov.u32 %r58, %r41;
+    setp.eq.u32 %p9, %r60, 1; @%p9 mov.u32 %r58, %r42;
+    setp.eq.u32 %p9, %r60, 2; @%p9 mov.u32 %r58, %r43;
+    setp.eq.u32 %p9, %r60, 3; @%p9 mov.u32 %r58, %r44;
+    and.b32 %r59, %r46, 3;
+    shl.b32 %r59, %r59, 3;
+    shr.u32 %r57, %r58, %r59;
+    and.b32 %r57, %r57, 255;            // bkt
+    mov.u32 %r61, s_m7_cnt;
+    mad.lo.u32 %r61, %r57, 4, %r61;
+    atom.shared.add.u32 %r62, [%r61], 1; // dst
+    mul.wide.u32 %rd8, %r45, 4;
+    add.u64 %rd8, %rd7, %rd8;
+    ld.global.u32 %r63, [%rd8];
+    mov.u32 %r64, s_m7_tmp;
+    mad.lo.u32 %r64, %r62, 4, %r64;
+    st.shared.u32 [%r64], %r63;
+    add.u32 %r45, %r45, 256;
+    add.u32 %r46, %r46, 1;
+    bra M7_Z3_LOOP;
+
+M7_Z3_DONE:
+    bar.sync 0;
+    mov.u32 %r45, %r10;
+M7_ZWB_LOOP:
+    setp.ge.u32 %p9, %r45, %r20;
+    @%p9 bra M7_TILE_NEXT;
+    mov.u32 %r64, s_m7_tmp;
+    mad.lo.u32 %r64, %r45, 4, %r64;
+    ld.shared.u32 %r63, [%r64];
+    mul.wide.u32 %rd8, %r45, 4;
+    add.u64 %rd8, %rd7, %rd8;
+    st.global.u32 [%rd8], %r63;
+    add.u32 %r45, %r45, 256;
+    bra M7_ZWB_LOOP;
+
+// ---- MATERIAL-ONLY BUCKET SORT (n_mats >= 2, !use_zsort) ----
+M7_MSORT:
+    @%p11 bra M7_MS_HAVE_CNT;
+    mov.u32 %r50, s_m7_cnt;
+    mad.lo.u32 %r50, %r10, 4, %r50;
+    st.shared.u32 [%r50], 0;
+    bar.sync 0;
+    mov.u32 %r45, %r10;
+M7_M1_LOOP:
+    setp.ge.u32 %p9, %r45, %r20;
+    @%p9 bra M7_MS_HAVE_CNT;
+    mul.wide.u32 %rd8, %r45, 4;
+    add.u64 %rd8, %rd7, %rd8;
+    ld.global.u32 %r47, [%rd8];
+    shr.u32 %r47, %r47, 24;
+    setp.ge.u32 %p9, %r47, 128;
+    @%p9 bra M7_M1_CONT;
+    mov.u32 %r61, s_m7_cnt;
+    mad.lo.u32 %r61, %r47, 4, %r61;
+    atom.shared.add.u32 %r62, [%r61], 1;
+M7_M1_CONT:
+    add.u32 %r45, %r45, 256;
+    bra M7_M1_LOOP;
+
+M7_MS_HAVE_CNT:
+    bar.sync 0;
+    mov.u32 %r50, s_m7_cnt;
+    mad.lo.u32 %r50, %r10, 4, %r50;
+    ld.shared.u32 %r51, [%r50];
+    mov.u32 %r52, %r51;
+    shfl.sync.up.b32 %r53|%p9, %r52, 1,  0, 0xffffffff; @%p9 add.u32 %r52, %r52, %r53;
+    shfl.sync.up.b32 %r53|%p9, %r52, 2,  0, 0xffffffff; @%p9 add.u32 %r52, %r52, %r53;
+    shfl.sync.up.b32 %r53|%p9, %r52, 4,  0, 0xffffffff; @%p9 add.u32 %r52, %r52, %r53;
+    shfl.sync.up.b32 %r53|%p9, %r52, 8,  0, 0xffffffff; @%p9 add.u32 %r52, %r52, %r53;
+    shfl.sync.up.b32 %r53|%p9, %r52, 16, 0, 0xffffffff; @%p9 add.u32 %r52, %r52, %r53;
+    sub.u32 %r54, %r52, %r51;
+    setp.eq.u32 %p9, %r12, 31;
+    @%p9 mov.u32 %r55, s_m7_wsum;
+    @%p9 mad.lo.u32 %r55, %r11, 4, %r55;
+    @%p9 st.shared.u32 [%r55], %r52;
+    bar.sync 0;
+
+    setp.ne.u32 %p9, %r10, 0;
+    @%p9 bra M7_MSCAN_SYNC;
+    mov.u32 %r56, 0;
+    mov.u32 %r57, 0;
+M7_MWS_L:
+    setp.ge.u32 %p16, %r57, 8;
+    @%p16 bra M7_MWS_D;
+    mov.u32 %r58, s_m7_wsum; mad.lo.u32 %r58, %r57, 4, %r58;
+    ld.shared.u32 %r59, [%r58];
+    st.shared.u32 [%r58], %r56;
+    add.u32 %r56, %r56, %r59;
+    add.u32 %r57, %r57, 1;
+    bra M7_MWS_L;
+M7_MWS_D:
+    setp.eq.u32 %p16, %r56, %r20;
+    selp.u32 %r56, 1, 0, %p16;
+    st.shared.u32 [s_valid_cnt], %r56;
+M7_MSCAN_SYNC:
+    bar.sync 0;
+    mov.u32 %r55, s_m7_wsum;
+    mad.lo.u32 %r55, %r11, 4, %r55;
+    ld.shared.u32 %r56, [%r55];
+    add.u32 %r56, %r56, %r54;
+    st.shared.u32 [%r50], %r56;
+    bar.sync 0;
+
+    ld.shared.u32 %r56, [s_valid_cnt];
+    setp.eq.u32 %p9, %r56, 0;
+    @%p9 bra M7_TILE_NEXT;
+
+    mov.u32 %r45, %r10;
+M7_M2_LOOP:
+    setp.ge.u32 %p9, %r45, %r20;
+    @%p9 bra M7_Z3_DONE;
+    mul.wide.u32 %rd8, %r45, 4;
+    add.u64 %rd8, %rd7, %rd8;
+    ld.global.u32 %r63, [%rd8];
+    shr.u32 %r47, %r63, 24;
+    mov.u32 %r61, s_m7_cnt;
+    mad.lo.u32 %r61, %r47, 4, %r61;
+    atom.shared.add.u32 %r62, [%r61], 1;
+    mov.u32 %r64, s_m7_tmp;
+    mad.lo.u32 %r64, %r62, 4, %r64;
+    st.shared.u32 [%r64], %r63;
+    add.u32 %r45, %r45, 256;
+    bra M7_M2_LOOP;
+
+// ---- WAVE 3H-5B: FULL ASCENDING (mat_id<<24)|tid BITONIC SORT (n_pow2 <= 16384) ----
+// Eliminates FS_M4 bitonic sort AND 48-scan fb_multi_win (Vortex p=#45 14.8ms -> ~3ms)!
+M7_FULL_SORT:
+    // r33 = n_pow2 (2..16384), r20 = total, rd7 = &tile_bins[tile_id * max_tris]
+    setp.gt.u32 %p18, %r33, 4096;        // p18 = large_tile (8192 or 16384)
+    @%p18 bra M7_FS_LARGE;
+
+    // Case 1 (n_pow2 <= 4096): Load into s_m7_tmp[0..n_pow2), sort in SMEM, write back [0..total)
+    mov.u32 %r34, %r10;
+M7_FS_LD:
+    setp.ge.u32 %p9, %r34, %r33; @%p9 bra M7_FS_LD_D;
+    setp.lt.u32 %p12, %r34, %r20;
+    mov.u32 %r35, 0xFFFFFFFF;
+    @%p12 mul.wide.u32 %rd8, %r34, 4;
+    @%p12 add.u64 %rd8, %rd7, %rd8;
+    @%p12 ld.global.u32 %r35, [%rd8];
+    mov.u32 %r36, s_m7_tmp; mad.lo.u32 %r36, %r34, 4, %r36;
+    st.shared.u32 [%r36], %r35;
+    add.u32 %r34, %r34, 256;
+    bra M7_FS_LD;
+M7_FS_LD_D:
+    bar.sync 0;
+
+    // Fast already-sorted check (0 extra passes if tile_bins was already monotonic!)
+    setp.eq.u32 %p9, %r10, 0;
+    @%p9 st.shared.u32 [s_valid_cnt], 0;
+    bar.sync 0;
+    mov.u32 %r34, %r10;
+    sub.u32 %r37, %r20, 1;
+    mov.u32 %r38, 0;
+M7_FS_CHK:
+    setp.ge.u32 %p9, %r34, %r37; @%p9 bra M7_FS_CHK_D;
+    mov.u32 %r36, s_m7_tmp; mad.lo.u32 %r36, %r34, 4, %r36;
+    ld.shared.u32 %r35, [%r36];
+    ld.shared.u32 %r39, [%r36+4];
+    setp.gt.u32 %p12, %r35, %r39;
+    @%p12 mov.u32 %r38, 1;
+    add.u32 %r34, %r34, 256;
+    bra M7_FS_CHK;
+M7_FS_CHK_D:
+    redux.sync.or.b32 %r38, %r38, 0xffffffff;
+    setp.eq.u32 %p9, %r12, 0; setp.ne.u32 %p12, %r38, 0; and.pred %p9, %p9, %p12;
+    @%p9 atom.shared.or.b32 %r39, [s_valid_cnt], 1;
+    bar.sync 0;
+    ld.shared.u32 %r38, [s_valid_cnt];
+    setp.eq.u32 %p9, %r38, 0;
+    @%p9 bra M7_TILE_NEXT;
+
+    // Step 1A: Warp32 shfl.sync.bfly bitonic sort of each 32-element block (sk = 2..min(n_pow2, 32))
+    min.u32 %r40, %r33, 32;              // sk_max
+    shl.b32 %r34, %r11, 5;               // wb = warp * 32
+M7_FS_W1:
+    setp.ge.u32 %p9, %r34, %r33; @%p9 bra M7_FS_W1_D;
+    add.u32 %r35, %r34, %r12;            // gi = wb + lane
+    setp.lt.u32 %p12, %r35, %r33;
+    mov.u32 %r36, s_m7_tmp; mad.lo.u32 %r36, %r35, 4, %r36;
+    mov.u32 %r41, 0xFFFFFFFF;
+    @%p12 ld.shared.u32 %r41, [%r36];
+    mov.u32 %r42, 2;                     // sk
+M7_FS_W1_K:
+    setp.gt.u32 %p9, %r42, %r40; @%p9 bra M7_FS_W1_ST;
+    and.b32 %r43, %r35, %r42; setp.eq.u32 %p19, %r43, 0; // asc
+    shr.u32 %r44, %r42, 1;               // sj
+M7_FS_W1_J:
+    setp.eq.u32 %p9, %r44, 0; @%p9 bra M7_FS_W1_KN;
+    shfl.sync.bfly.b32 %r45, %r41, %r44, 0x1f, 0xffffffff;
+    and.b32 %r46, %r12, %r44; setp.eq.u32 %p20, %r46, 0;
+    xor.pred %p20, %p20, %p19;           // p20 = !want_min
+    min.u32 %r47, %r41, %r45; max.u32 %r48, %r41, %r45;
+    selp.u32 %r41, %r48, %r47, %p20;
+    shr.u32 %r44, %r44, 1;
+    bra M7_FS_W1_J;
+M7_FS_W1_KN:
+    shl.b32 %r42, %r42, 1;
+    bra M7_FS_W1_K;
+M7_FS_W1_ST:
+    @%p12 st.shared.u32 [%r36], %r41;
+    add.u32 %r34, %r34, 256;
+    bra M7_FS_W1;
+M7_FS_W1_D:
+    bar.sync 0;
+
+    // Step 1B: Outer merges sk = 64..n_pow2
+    shr.u32 %r49, %r33, 1;               // half_n
+    mov.u32 %r42, 64;                    // sk
+M7_FS_SK:
+    setp.gt.u32 %p9, %r42, %r33; @%p9 bra M7_Z3_DONE;
+    shr.u32 %r44, %r42, 1;               // sj
+M7_FS_SJ:
+    setp.lt.u32 %p9, %r44, 32; @%p9 bra M7_FS_WTAIL;
+    sub.u32 %r50, %r44, 1;               // sj - 1
+    mov.u32 %r51, %r10;                  // sp = lid
+M7_FS_SP:
+    setp.ge.u32 %p9, %r51, %r49; @%p9 bra M7_FS_SJ_N;
+    and.b32 %r52, %r51, %r50;            // lo
+    sub.u32 %r53, %r51, %r52; shl.b32 %r53, %r53, 1; or.b32 %r53, %r53, %r52; // si
+    or.b32  %r54, %r53, %r44;            // sx
+    mov.u32 %r55, s_m7_tmp; mad.lo.u32 %r56, %r53, 4, %r55; mad.lo.u32 %r57, %r54, 4, %r55;
+    ld.shared.u32 %r58, [%r56]; ld.shared.u32 %r59, [%r57];
+    and.b32 %r43, %r53, %r42; setp.eq.u32 %p19, %r43, 0;
+    setp.gt.u32 %p20, %r58, %r59; setp.lt.u32 %p21, %r58, %r59;
+    selp.u32 %r60, 1, 0, %p20; selp.u32 %r61, 1, 0, %p21;
+    selp.u32 %r60, %r60, %r61, %p19;
+    setp.ne.u32 %p22, %r60, 0;
+    @%p22 st.shared.u32 [%r56], %r59;
+    @%p22 st.shared.u32 [%r57], %r58;
+    add.u32 %r51, %r51, 256;
+    bra M7_FS_SP;
+M7_FS_SJ_N:
+    bar.sync 0;
+    shr.u32 %r44, %r44, 1;
+    bra M7_FS_SJ;
+
+M7_FS_WTAIL:
+    shl.b32 %r34, %r11, 5;               // wb = warp * 32
+M7_FS_WT_L:
+    setp.ge.u32 %p9, %r34, %r33; @%p9 bra M7_FS_SK_N;
+    add.u32 %r35, %r34, %r12;
+    mov.u32 %r36, s_m7_tmp; mad.lo.u32 %r36, %r35, 4, %r36;
+    ld.shared.u32 %r41, [%r36];
+    and.b32 %r43, %r35, %r42; setp.eq.u32 %p19, %r43, 0; // asc
+    mov.u32 %r44, 16;
+M7_FS_WT_J:
+    setp.eq.u32 %p9, %r44, 0; @%p9 bra M7_FS_WT_ST;
+    shfl.sync.bfly.b32 %r45, %r41, %r44, 0x1f, 0xffffffff;
+    and.b32 %r46, %r12, %r44; setp.eq.u32 %p20, %r46, 0;
+    xor.pred %p20, %p20, %p19;
+    min.u32 %r47, %r41, %r45; max.u32 %r48, %r41, %r45;
+    selp.u32 %r41, %r48, %r47, %p20;
+    shr.u32 %r44, %r44, 1;
+    bra M7_FS_WT_J;
+M7_FS_WT_ST:
+    st.shared.u32 [%r36], %r41;
+    add.u32 %r34, %r34, 256;
+    bra M7_FS_WT_L;
+M7_FS_SK_N:
+    bar.sync 0;
+    shl.b32 %r42, %r42, 1;
+    bra M7_FS_SK;
+
+    // Case 2 (n_pow2 == 8192 or 16384): 4096-chunk SMEM bitonic + L2-resident outer merges!
+M7_FS_LARGE:
+    // Pad [total..n_pow2) in L2 with 0xFFFFFFFF
+    add.u32 %r34, %r20, %r10;
+M7_FSL_PAD:
+    setp.ge.u32 %p9, %r34, %r33; @%p9 bra M7_FSL_PAD_D;
+    mul.wide.u32 %rd8, %r34, 4; add.u64 %rd8, %rd7, %rd8;
+    st.global.u32 [%rd8], 0xFFFFFFFF;
+    add.u32 %r34, %r34, 256;
+    bra M7_FSL_PAD;
+M7_FSL_PAD_D:
+    bar.sync 0;
+
+    // Step 2A: Sort each 4096-element chunk cb = 0, 4096, ..., n_pow2-4096 in s_m7_tmp
+    //   Chunk cb gets ASC if (cb & 4096) == 0, DESC if (cb & 4096) != 0!
+    mov.u32 %r65, 0;                     // cb
+M7_FSL_C1:
+    setp.ge.u32 %p9, %r65, %r33; @%p9 bra M7_FSL_MERGES;
+    mul.wide.u32 %rd10, %r65, 4; add.u64 %rd10, %rd7, %rd10; // &tile_bins[cb]
+    mov.u32 %r34, %r10;
+M7_FSL_C1_LD:
+    setp.ge.u32 %p9, %r34, 4096; @%p9 bra M7_FSL_C1_LDD;
+    mul.wide.u32 %rd8, %r34, 4; add.u64 %rd8, %rd10, %rd8;
+    ld.global.u32 %r35, [%rd8];
+    mov.u32 %r36, s_m7_tmp; mad.lo.u32 %r36, %r34, 4, %r36;
+    st.shared.u32 [%r36], %r35;
+    add.u32 %r34, %r34, 256;
+    bra M7_FSL_C1_LD;
+M7_FSL_C1_LDD:
+    bar.sync 0;
+
+    // Warp32 sort sk = 2..32 inside 4096 chunk
+    shl.b32 %r34, %r11, 5;
+M7_FSL_W1:
+    setp.ge.u32 %p9, %r34, 4096; @%p9 bra M7_FSL_W1_D;
+    add.u32 %r35, %r34, %r12;
+    mov.u32 %r36, s_m7_tmp; mad.lo.u32 %r36, %r35, 4, %r36;
+    ld.shared.u32 %r41, [%r36];
+    mov.u32 %r42, 2;
+M7_FSL_W1_K:
+    setp.gt.u32 %p9, %r42, 32; @%p9 bra M7_FSL_W1_ST;
+    and.b32 %r43, %r35, %r42; setp.eq.u32 %p19, %r43, 0;
+    shr.u32 %r44, %r42, 1;
+M7_FSL_W1_J:
+    setp.eq.u32 %p9, %r44, 0; @%p9 bra M7_FSL_W1_KN;
+    shfl.sync.bfly.b32 %r45, %r41, %r44, 0x1f, 0xffffffff;
+    and.b32 %r46, %r12, %r44; setp.eq.u32 %p20, %r46, 0;
+    xor.pred %p20, %p20, %p19;
+    min.u32 %r47, %r41, %r45; max.u32 %r48, %r41, %r45;
+    selp.u32 %r41, %r48, %r47, %p20;
+    shr.u32 %r44, %r44, 1;
+    bra M7_FSL_W1_J;
+M7_FSL_W1_KN:
+    shl.b32 %r42, %r42, 1;
+    bra M7_FSL_W1_K;
+M7_FSL_W1_ST:
+    st.shared.u32 [%r36], %r41;
+    add.u32 %r34, %r34, 256;
+    bra M7_FSL_W1;
+M7_FSL_W1_D:
+    bar.sync 0;
+
+    // Outer merges inside chunk: sk = 64..4096 (global index gi = cb + si -> asc = ((gi & sk) == 0))
+    mov.u32 %r42, 64;
+M7_FSL_C1_SK:
+    setp.gt.u32 %p9, %r42, 4096; @%p9 bra M7_FSL_C1_ST;
+    shr.u32 %r44, %r42, 1;
+M7_FSL_C1_SJ:
+    setp.lt.u32 %p9, %r44, 32; @%p9 bra M7_FSL_C1_WT;
+    sub.u32 %r50, %r44, 1;
+    mov.u32 %r51, %r10;
+M7_FSL_C1_SP:
+    setp.ge.u32 %p9, %r51, 2048; @%p9 bra M7_FSL_C1_SJN;
+    and.b32 %r52, %r51, %r50;
+    sub.u32 %r53, %r51, %r52; shl.b32 %r53, %r53, 1; or.b32 %r53, %r53, %r52;
+    or.b32  %r54, %r53, %r44;
+    mov.u32 %r55, s_m7_tmp; mad.lo.u32 %r56, %r53, 4, %r55; mad.lo.u32 %r57, %r54, 4, %r55;
+    ld.shared.u32 %r58, [%r56]; ld.shared.u32 %r59, [%r57];
+    add.u32 %r43, %r65, %r53; and.b32 %r43, %r43, %r42; setp.eq.u32 %p19, %r43, 0;
+    setp.gt.u32 %p20, %r58, %r59; setp.lt.u32 %p21, %r58, %r59;
+    selp.u32 %r60, 1, 0, %p20; selp.u32 %r61, 1, 0, %p21;
+    selp.u32 %r60, %r60, %r61, %p19;
+    setp.ne.u32 %p22, %r60, 0;
+    @%p22 st.shared.u32 [%r56], %r59;
+    @%p22 st.shared.u32 [%r57], %r58;
+    add.u32 %r51, %r51, 256;
+    bra M7_FSL_C1_SP;
+M7_FSL_C1_SJN:
+    bar.sync 0;
+    shr.u32 %r44, %r44, 1;
+    bra M7_FSL_C1_SJ;
+
+M7_FSL_C1_WT:
+    shl.b32 %r34, %r11, 5;
+M7_FSL_C1_WTL:
+    setp.ge.u32 %p9, %r34, 4096; @%p9 bra M7_FSL_C1_SKN;
+    add.u32 %r35, %r34, %r12;
+    mov.u32 %r36, s_m7_tmp; mad.lo.u32 %r36, %r35, 4, %r36;
+    ld.shared.u32 %r41, [%r36];
+    add.u32 %r43, %r65, %r35; and.b32 %r43, %r43, %r42; setp.eq.u32 %p19, %r43, 0;
+    mov.u32 %r44, 16;
+M7_FSL_C1_WTJ:
+    setp.eq.u32 %p9, %r44, 0; @%p9 bra M7_FSL_C1_WTST;
+    shfl.sync.bfly.b32 %r45, %r41, %r44, 0x1f, 0xffffffff;
+    and.b32 %r46, %r12, %r44; setp.eq.u32 %p20, %r46, 0;
+    xor.pred %p20, %p20, %p19;
+    min.u32 %r47, %r41, %r45; max.u32 %r48, %r41, %r45;
+    selp.u32 %r41, %r48, %r47, %p20;
+    shr.u32 %r44, %r44, 1;
+    bra M7_FSL_C1_WTJ;
+M7_FSL_C1_WTST:
+    st.shared.u32 [%r36], %r41;
+    add.u32 %r34, %r34, 256;
+    bra M7_FSL_C1_WTL;
+M7_FSL_C1_SKN:
+    bar.sync 0;
+    shl.b32 %r42, %r42, 1;
+    bra M7_FSL_C1_SK;
+
+M7_FSL_C1_ST:
+    mov.u32 %r34, %r10;
+M7_FSL_C1_STL:
+    setp.ge.u32 %p9, %r34, 4096; @%p9 bra M7_FSL_C1_N;
+    mov.u32 %r36, s_m7_tmp; mad.lo.u32 %r36, %r34, 4, %r36;
+    ld.shared.u32 %r35, [%r36];
+    mul.wide.u32 %rd8, %r34, 4; add.u64 %rd8, %rd10, %rd8;
+    st.global.u32 [%rd8], %r35;
+    add.u32 %r34, %r34, 256;
+    bra M7_FSL_C1_STL;
+M7_FSL_C1_N:
+    bar.sync 0;
+    add.u32 %r65, %r65, 4096;
+    bra M7_FSL_C1;
+
+    // Step 2B: Global L2 merges sk = 8192 (and 16384 if n_pow2==16384)
+M7_FSL_MERGES:
+    shr.u32 %r49, %r33, 1;               // half_n
+    mov.u32 %r66, 8192;                  // g_sk
+M7_FSL_GSK:
+    setp.gt.u32 %p9, %r66, %r33; @%p9 bra M7_TILE_NEXT;
+    shr.u32 %r44, %r66, 1;               // g_sj = 4096 or 8192
+M7_FSL_GSJ:
+    setp.lt.u32 %p9, %r44, 4096; @%p9 bra M7_FSL_INNER;
+    sub.u32 %r50, %r44, 1;
+    mov.u32 %r51, %r10;
+M7_FSL_GSP:
+    setp.ge.u32 %p9, %r51, %r49; @%p9 bra M7_FSL_GSJN;
+    and.b32 %r52, %r51, %r50;
+    sub.u32 %r53, %r51, %r52; shl.b32 %r53, %r53, 1; or.b32 %r53, %r53, %r52;
+    or.b32  %r54, %r53, %r44;
+    mul.wide.u32 %rd8, %r53, 4; add.u64 %rd8, %rd7, %rd8;
+    mul.wide.u32 %rd9, %r54, 4; add.u64 %rd9, %rd7, %rd9;
+    ld.global.u32 %r58, [%rd8]; ld.global.u32 %r59, [%rd9];
+    and.b32 %r43, %r53, %r66; setp.eq.u32 %p19, %r43, 0;
+    setp.gt.u32 %p20, %r58, %r59; setp.lt.u32 %p21, %r58, %r59;
+    selp.u32 %r60, 1, 0, %p20; selp.u32 %r61, 1, 0, %p21;
+    selp.u32 %r60, %r60, %r61, %p19;
+    setp.ne.u32 %p22, %r60, 0;
+    @%p22 st.global.u32 [%rd8], %r59;
+    @%p22 st.global.u32 [%rd9], %r58;
+    add.u32 %r51, %r51, 256;
+    bra M7_FSL_GSP;
+M7_FSL_GSJN:
+    bar.sync 0;
+    shr.u32 %r44, %r44, 1;
+    bra M7_FSL_GSJ;
+
+    // Inner sj = 2048..1 in SMEM for each 4096 chunk (uniform direction chunk_asc = ((cb & g_sk) == 0))
+M7_FSL_INNER:
+    mov.u32 %r65, 0;                     // cb
+M7_FSL_IC:
+    setp.ge.u32 %p9, %r65, %r33; @%p9 bra M7_FSL_GSKN;
+    and.b32 %r43, %r65, %r66; setp.eq.u32 %p19, %r43, 0; // chunk_asc
+    mul.wide.u32 %rd10, %r65, 4; add.u64 %rd10, %rd7, %rd10;
+    mov.u32 %r34, %r10;
+M7_FSL_IC_LD:
+    setp.ge.u32 %p9, %r34, 4096; @%p9 bra M7_FSL_IC_LDD;
+    mul.wide.u32 %rd8, %r34, 4; add.u64 %rd8, %rd10, %rd8;
+    ld.global.u32 %r35, [%rd8];
+    mov.u32 %r36, s_m7_tmp; mad.lo.u32 %r36, %r34, 4, %r36;
+    st.shared.u32 [%r36], %r35;
+    add.u32 %r34, %r34, 256;
+    bra M7_FSL_IC_LD;
+M7_FSL_IC_LDD:
+    bar.sync 0;
+    mov.u32 %r44, 2048;
+M7_FSL_IC_SJ:
+    setp.lt.u32 %p9, %r44, 32; @%p9 bra M7_FSL_IC_WT;
+    sub.u32 %r50, %r44, 1;
+    mov.u32 %r51, %r10;
+M7_FSL_IC_SP:
+    setp.ge.u32 %p9, %r51, 2048; @%p9 bra M7_FSL_IC_SJN;
+    and.b32 %r52, %r51, %r50;
+    sub.u32 %r53, %r51, %r52; shl.b32 %r53, %r53, 1; or.b32 %r53, %r53, %r52;
+    or.b32  %r54, %r53, %r44;
+    mov.u32 %r55, s_m7_tmp; mad.lo.u32 %r56, %r53, 4, %r55; mad.lo.u32 %r57, %r54, 4, %r55;
+    ld.shared.u32 %r58, [%r56]; ld.shared.u32 %r59, [%r57];
+    setp.gt.u32 %p20, %r58, %r59; setp.lt.u32 %p21, %r58, %r59;
+    selp.u32 %r60, 1, 0, %p20; selp.u32 %r61, 1, 0, %p21;
+    selp.u32 %r60, %r60, %r61, %p19;
+    setp.ne.u32 %p22, %r60, 0;
+    @%p22 st.shared.u32 [%r56], %r59;
+    @%p22 st.shared.u32 [%r57], %r58;
+    add.u32 %r51, %r51, 256;
+    bra M7_FSL_IC_SP;
+M7_FSL_IC_SJN:
+    bar.sync 0;
+    shr.u32 %r44, %r44, 1;
+    bra M7_FSL_IC_SJ;
+M7_FSL_IC_WT:
+    shl.b32 %r34, %r11, 5;
+M7_FSL_IC_WTL:
+    setp.ge.u32 %p9, %r34, 4096; @%p9 bra M7_FSL_IC_ST;
+    add.u32 %r35, %r34, %r12;
+    mov.u32 %r36, s_m7_tmp; mad.lo.u32 %r36, %r35, 4, %r36;
+    ld.shared.u32 %r41, [%r36];
+    mov.u32 %r44, 16;
+M7_FSL_IC_WTJ:
+    setp.eq.u32 %p9, %r44, 0; @%p9 bra M7_FSL_IC_WTST;
+    shfl.sync.bfly.b32 %r45, %r41, %r44, 0x1f, 0xffffffff;
+    and.b32 %r46, %r12, %r44; setp.eq.u32 %p20, %r46, 0;
+    xor.pred %p20, %p20, %p19;
+    min.u32 %r47, %r41, %r45; max.u32 %r48, %r41, %r45;
+    selp.u32 %r41, %r48, %r47, %p20;
+    shr.u32 %r44, %r44, 1;
+    bra M7_FSL_IC_WTJ;
+M7_FSL_IC_WTST:
+    st.shared.u32 [%r36], %r41;
+    add.u32 %r34, %r34, 256;
+    bra M7_FSL_IC_WTL;
+M7_FSL_IC_ST:
+    bar.sync 0;
+    mov.u32 %r34, %r10;
+M7_FSL_IC_STL:
+    setp.ge.u32 %p9, %r34, 4096; @%p9 bra M7_FSL_IC_N;
+    mov.u32 %r36, s_m7_tmp; mad.lo.u32 %r36, %r34, 4, %r36;
+    ld.shared.u32 %r35, [%r36];
+    mul.wide.u32 %rd8, %r34, 4; add.u64 %rd8, %rd10, %rd8;
+    st.global.u32 [%rd8], %r35;
+    add.u32 %r34, %r34, 256;
+    bra M7_FSL_IC_STL;
+M7_FSL_IC_N:
+    bar.sync 0;
+    add.u32 %r65, %r65, 4096;
+    bra M7_FSL_IC;
+M7_FSL_GSKN:
+    shl.b32 %r66, %r66, 1;
+    bra M7_FSL_GSK;
+
+M7_TILE_NEXT:
+    bar.sync 0;
+    bra M7_TILE_LOOP;
+
+M7_EXIT:
+    ret;
+}
+)PTX";
+
+
 } // namespace
 
 bool sm_hopper_init_fine_v17(SmDevice* dev) {
@@ -2557,6 +3683,16 @@ bool sm_hopper_init_fine_v17(SmDevice* dev) {
                                       H.mod_dpx_fine_bpeel, "hopper_dpx_fine_bpeel"};
         ok2 = (dev->fn.CreateCuFunctionNVX(dev->real_dev, &fci, nullptr, &H.fn_dpx_fine_bpeel) == VK_SUCCESS);
     }
+    if (sm_hopper_compile_ptx_module(dev, "m5_bin_cls", kPtxM5BinCls, &H.mod_m5_bin_cls)) {
+        VkCuFunctionCreateInfoNVX fci{VK_STRUCTURE_TYPE_CU_FUNCTION_CREATE_INFO_NVX, nullptr,
+                                      H.mod_m5_bin_cls, "hopper_m5_bin_cls"};
+        dev->fn.CreateCuFunctionNVX(dev->real_dev, &fci, nullptr, &H.fn_m5_bin_cls);
+    }
+    if (sm_hopper_compile_ptx_module(dev, "clear_act", kPtxClearActiveTiles, &H.mod_clear_act)) {
+        VkCuFunctionCreateInfoNVX fci{VK_STRUCTURE_TYPE_CU_FUNCTION_CREATE_INFO_NVX, nullptr,
+                                      H.mod_clear_act, "hopper_clear_active_tiles"};
+        dev->fn.CreateCuFunctionNVX(dev->real_dev, &fci, nullptr, &H.fn_clear_act);
+    }
     return ok1 || ok2;
 }
 
@@ -2570,6 +3706,8 @@ void sm_hopper_destroy_fine_v17(SmDevice* dev) {
     };
     dfn(H.fn_dpx_fine_v17);   dmod(H.mod_dpx_fine_v17);
     dfn(H.fn_dpx_fine_bpeel); dmod(H.mod_dpx_fine_bpeel);
+    dfn(H.fn_m5_bin_cls);     dmod(H.mod_m5_bin_cls);
+    dfn(H.fn_clear_act);      dmod(H.mod_clear_act);
 }
 
 bool sm_hopper_try_fine_v17(SmCommandBuffer* scb,
@@ -2711,5 +3849,57 @@ bool sm_hopper_try_fine_bpeel(SmCommandBuffer* scb,
                          gx, gy, 1, 256, 1, 1, 0, 24, params, 0, nullptr};
     dev->fn.CmdCuLaunchKernelNVX(scb->real_cb, &li);
     H.stats.dpx_fine_bpeel.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+bool sm_hopper_try_m5_bin_cls(SmCommandBuffer* scb,
+                              uint64_t tris_bda,
+                              uint64_t tile_counts_bda,
+                              uint64_t tile_bins_bda,
+                              uint64_t active_tiles_bda,
+                              uint64_t disp_cmds_bda,
+                              uint32_t tx, uint32_t ty,
+                              uint32_t max_tris_per_tile,
+                              uint32_t flags,
+                              uint32_t flags2,
+                              uint32_t ws_cursor,
+                              uint32_t launch_wgs) {
+    auto* dev = scb->dev;
+    auto& H = dev->hopper;
+    static const bool kNoM5ClsPtx = (getenv("SMRAST_HOPPER_NO_M5_CLS") != nullptr);
+    if (kNoM5ClsPtx || !H.ready || !H.fn_m5_bin_cls || !H.use_dpx_fine) return false;
+    if (tris_bda == 0 || tile_counts_bda == 0 || tile_bins_bda == 0 || active_tiles_bda == 0 || disp_cmds_bda == 0) return false;
+    if (tx == 0u || ty == 0u) return false;
+    const uint32_t gx = std::max(1u, std::min<uint32_t>(launch_wgs, tx * ty));
+    const void* params[] = {
+        &tris_bda, &tile_counts_bda, &tile_bins_bda, &active_tiles_bda, &disp_cmds_bda,
+        &tx, &ty, &max_tris_per_tile, &flags, &flags2, &ws_cursor
+    };
+    VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX, nullptr, H.fn_m5_bin_cls,
+                         gx, 1, 1, 256, 1, 1, 0, 11, params, 0, nullptr};
+    dev->fn.CmdCuLaunchKernelNVX(scb->real_cb, &li);
+    H.stats.m5_bin_cls.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+bool sm_hopper_try_clear_active_tiles(SmCommandBuffer* scb,
+                                      uint64_t tile_counts_bda,
+                                      uint64_t active_tiles_bda,
+                                      uint64_t disp_cmds_bda,
+                                      uint32_t meta_idx,
+                                      uint32_t direct_2d,
+                                      uint32_t num_tiles) {
+    auto* dev = scb->dev;
+    auto& H = dev->hopper;
+    if (!H.ready || !H.fn_clear_act || !H.use_dpx_fine) return false;
+    if (tile_counts_bda == 0 || active_tiles_bda == 0 || disp_cmds_bda == 0 || num_tiles == 0u) return false;
+    const uint32_t gx = std::max(1u, std::min<uint32_t>(H.sm_count * 4u, (num_tiles + 255u) / 256u));
+    const void* params[] = {
+        &tile_counts_bda, &active_tiles_bda, &disp_cmds_bda, &meta_idx, &direct_2d, &num_tiles
+    };
+    VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX, nullptr, H.fn_clear_act,
+                         gx, 1, 1, 256, 1, 1, 0, 6, params, 0, nullptr};
+    dev->fn.CmdCuLaunchKernelNVX(scb->real_cb, &li);
+    H.stats.clear_act_tiles.fetch_add(1, std::memory_order_relaxed);
     return true;
 }

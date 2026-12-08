@@ -366,9 +366,9 @@ PT_MT_X:
     sub.f32 %f49, %f47, %f46; sub.f32 %f50, %f48, %f45; mul.rn.f32 %f51, %f44, %f50; neg.f32 %f56, %f51; fma.rn.f32 %f56, %f44, %f50, %f56; neg.f32 %f51, %f51; fma.rn.f32 %f54, %f43, %f49, %f51; sub.rn.f32 %f54, %f54, %f56;
     setp.lt.f32 %p6, %f54, 0f00000000; setp.le.f32 %p7, %f54, 0f00000000; selp.u32 %r27, 1, 0, %p6; selp.u32 %r28, 1, 0, %p7; selp.u32 %r27, %r27, %r28, %p12; setp.ne.u32 %p6, %r27, 0; @%p6 bra PT_MT_XNEXT;
 
-    mul.f32 %f52, %f52, %f26; mul.f32 %f53, %f53, %f26;
-    sub.f32 %f54, 0f3F800000, %f52; sub.f32 %f54, %f54, %f53;
-    sub.f32 %f49, %f14, %f13; sub.f32 %f50, %f15, %f13;
+    mul.rn.f32 %f52, %f52, %f26; mul.rn.f32 %f53, %f53, %f26;
+    sub.rn.f32 %f54, 0f3F800000, %f52; sub.rn.f32 %f54, %f54, %f53;
+    sub.rn.f32 %f49, %f14, %f13; sub.rn.f32 %f50, %f15, %f13;
     fma.rn.f32 %f55, %f53, %f49, %f13; fma.rn.f32 %f55, %f54, %f50, %f55;
     max.f32 %f55, %f55, 0f00000000; min.f32 %f55, %f55, 0f3F800000; // d
 
@@ -1441,9 +1441,9 @@ M_F_TLOOP:
     selp.u32 %r60, 1, 0, %p13; selp.u32 %r61, 1, 0, %p14; selp.u32 %r60, %r60, %r61, %p12; setp.ne.u32 %p13, %r60, 0; @%p13 bra M_F_TNEXT;
 
     mov.u32 %r55, s_zinv; add.u32 %r55, %r55, %r54; ld.shared.v4.f32 {%f48, %f49, %f50, %f51}, [%r55];
-    mul.f32 %f55, %f55, %f51; mul.f32 %f56, %f56, %f51;
-    sub.f32 %f57, 0f3F800000, %f55; sub.f32 %f57, %f57, %f56;
-    sub.f32 %f49, %f49, %f48; sub.f32 %f50, %f50, %f48;
+    mul.rn.f32 %f55, %f55, %f51; mul.rn.f32 %f56, %f56, %f51;
+    sub.rn.f32 %f57, 0f3F800000, %f55; sub.rn.f32 %f57, %f57, %f56;
+    sub.rn.f32 %f49, %f49, %f48; sub.rn.f32 %f50, %f50, %f48;
     fma.rn.f32 %f58, %f56, %f49, %f48; fma.rn.f32 %f58, %f57, %f50, %f58;
     max.f32 %f58, %f58, 0f00000000; min.f32 %f58, %f58, 0f3F800000;
 

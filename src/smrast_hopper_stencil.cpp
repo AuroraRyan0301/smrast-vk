@@ -1680,7 +1680,8 @@ static const char* kPtxDeferredLightFine = R"PTX(
     .param .u32 p_mark_stn_refs,
     .param .u32 p_shade_stn_f,
     .param .u32 p_shade_stn_b,
-    .param .u32 p_shade_stn_refs
+    .param .u32 p_shade_stn_refs,
+    .param .u64 p_shade_dtest_mask
 )
 .reqntid 256, 1, 1
 .minnctapersm 4
@@ -1704,6 +1705,8 @@ static const char* kPtxDeferredLightFine = R"PTX(
     .shared .align 4  .u32 s_valid_cnt;
     .shared .align 4  .u32 s_any_pass;
     .shared .align 4  .u32 s_any_shade;
+    .shared .align 4  .u32 s_tzmin;
+    .shared .align 4  .u32 s_tzmax;
 
     .reg .u64 %rd<16>;
     .reg .u32 %r<96>;
@@ -1748,6 +1751,18 @@ static const char* kPtxDeferredLightFine = R"PTX(
     and.b32 %r36, %r15, 256;  setp.ne.u32 %p11, %r36, 0; // mark_dtest
     and.b32 %r36, %r15, 512;  setp.ne.u32 %p12, %r36, 0; // shade_dtest
     and.b32 %r36, %r15, 2048; setp.ne.u32 %p15, %r36, 0; // mark_comm_mode (1=apply-all commutative, 0=max-tid overwrite)
+    // Wave 3H-4: Precompute lossless Tile-Z Hi-Z eligibility for DL_A (%p18) and DL_B (%p19)!
+    //   DL_A may only Hi-Z cull when mark_dtest && mark_dop in {1,3,4,6} && BOTH front/back dfailOp == KEEP (0)!
+    setp.eq.u32 %p1, %r32, 1; setp.eq.u32 %p2, %r32, 3; or.pred %p18, %p1, %p2;
+    setp.eq.u32 %p1, %r32, 4; setp.eq.u32 %p2, %r32, 6; or.pred %p1, %p1, %p2;
+    or.pred %p18, %p18, %p1; and.pred %p18, %p18, %p11;
+    ld.param.u32 %r36, [p_mark_stn_f]; shr.u32 %r36, %r36, 9; and.b32 %r36, %r36, 7;
+    ld.param.u32 %r37, [p_mark_stn_b]; shr.u32 %r37, %r37, 9; and.b32 %r37, %r37, 7;
+    or.b32 %r36, %r36, %r37; setp.eq.u32 %p1, %r36, 0; and.pred %p18, %p18, %p1;
+    //   DL_B never modifies stencil, so Hi-Z cull is always exact when shade_dtest(%p17) && shade_dop in {1,3,4,6}!
+    setp.eq.u32 %p1, %r33, 1; setp.eq.u32 %p2, %r33, 3; or.pred %p19, %p1, %p2;
+    setp.eq.u32 %p1, %r33, 4; setp.eq.u32 %p2, %r33, 6; or.pred %p1, %p1, %p2;
+    or.pred %p19, %p19, %p1;
 
     // Persistent Work-Stealing over active tiles (disp_cmds[8] or num_tiles if direct_2d)
     @%p10  mov.u32 %r14, %r5;
@@ -1835,8 +1850,31 @@ DL_INIT_B0:
         st.shared.u32 [s_plo], 0;
         st.shared.u32 [s_phi], 0;
         st.shared.u32 [s_any_shade], 0;
+        st.shared.u32 [s_tzmin], 0x3F800000;
+        st.shared.u32 [s_tzmax], 0;
 DL_BUCKET_BAR0:
     bar.sync 0;
+
+    // Wave 3H-4: Zero-extra-barrier Tile-Z Hi-Z min/max reduction via 1-cycle Hopper redux.sync!
+    or.pred %p1, %p18, %p19;
+    @!%p1 bra DL_HIZ_SKIP;
+        mov.b32 %r37, %f3;
+        setp.ge.f32 %p2, %f3, 0f00000000;
+        setp.le.f32 %p3, %f3, 0f3F800000;
+        and.pred %p2, %p2, %p3;
+        and.pred %p2, %p2, %p13;
+        selp.u32 %r38, %r37, 0x3F800000, %p2;
+        selp.u32 %r39, %r37, 0,          %p2;
+        // Guard against out-of-[0,1]/NaN depth by conservatively widening [0, 1]
+        not.pred %p3, %p2; and.pred %p3, %p3, %p13;
+        @%p3 mov.u32 %r38, 0;
+        @%p3 mov.u32 %r39, 0x3F800000;
+        redux.sync.min.u32 %r38, %r38, 0xffffffff;
+        redux.sync.max.u32 %r39, %r39, 0xffffffff;
+        setp.eq.u32 %p2, %r11, 0;
+        @%p2 atom.shared.min.u32 %r37, [s_tzmin], %r38;
+        @%p2 atom.shared.max.u32 %r37, [s_tzmax], %r39;
+DL_HIZ_SKIP:
 
     // Parallel O(total) linked-list bucketing of tile_bins by draw_id (0..2N-1)
     ld.param.u32 %r37, [p_max_tris];
@@ -1879,6 +1917,8 @@ DL_BUCKET_BAR1:
     bar.sync 0;
     ld.shared.u32 %r25, [s_plo];
     ld.shared.u32 %r26, [s_phi];
+    ld.shared.f32 %f4,  [s_tzmin];
+    ld.shared.f32 %f5,  [s_tzmax];
 
     // --- ACTIVE PAIR LOOP (strict ascending API order p = 0..N-1, skipping empty pairs!) ---
 DL_PAIR_LOOP:
@@ -1944,7 +1984,7 @@ DL_RUN_PAIR:
         setp.eq.u32 %p1, %r45, 5; setp.ne.u32 %p2, %r43, %r44; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r35, 1;
         setp.eq.u32 %p1, %r45, 6; setp.ge.u32 %p2, %r43, %r44; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r35, 1;
 DL_A_PREBAR:
-    bar.sync 0;
+    // Wave 3H-4: Removed redundant bar.sync 0 (only Thread 0 writes/reads s_cur_node before DL_A_BAR0!)
 
 DL_A_CHUNK:
     setp.ne.u32 %p1, %r9, 0; @%p1 bra DL_A_CLRSUB;
@@ -1995,6 +2035,14 @@ DL_A_BAR0:
         setp.le.s32 %p2, %rs3, 15; and.pred %p1, %p1, %p2;
         setp.ge.s32 %p2, %rs4, 0;  and.pred %p1, %p1, %p2;
         @!%p1 bra DL_A_BAR1;
+        @!%p18 bra DL_A_HIZ_OK;
+            min.f32 %f29, %f13, %f17; min.f32 %f29, %f29, %f21; max.f32 %f29, %f29, 0f00000000; min.f32 %f29, %f29, 0f3F800000;
+            max.f32 %f30, %f13, %f17; max.f32 %f30, %f30, %f21; max.f32 %f30, %f30, 0f00000000; min.f32 %f30, %f30, 0f3F800000;
+            setp.eq.u32 %p2, %r32, 1; setp.ge.f32 %p3, %f29, %f5; and.pred %p2, %p2, %p3; @%p2 bra DL_A_BAR1;
+            setp.eq.u32 %p2, %r32, 3; setp.gt.f32 %p3, %f29, %f5; and.pred %p2, %p2, %p3; @%p2 bra DL_A_BAR1;
+            setp.eq.u32 %p2, %r32, 4; setp.le.f32 %p3, %f30, %f4; and.pred %p2, %p2, %p3; @%p2 bra DL_A_BAR1;
+            setp.eq.u32 %p2, %r32, 6; setp.lt.f32 %p3, %f30, %f4; and.pred %p2, %p2, %p3; @%p2 bra DL_A_BAR1;
+DL_A_HIZ_OK:
         max.s32 %rs1, %rs1, 0; min.s32 %rs2, %rs2, 15;
         max.s32 %rs3, %rs3, 0; min.s32 %rs4, %rs4, 15;
         mov.b32 %r50, %rs1; mov.b32 %r51, %rs2; mov.b32 %r52, %rs3; mov.b32 %r53, %rs4;
@@ -2108,8 +2156,8 @@ DL_A_NO_TID_SKIP:
 
     // Canonical depth interpolation + NaN check
     mov.u32 %r79, s_zinv; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
-    mul.f32 %f39, %f41, %f38; mul.f32 %f40, %f43, %f38;
-    sub.f32 %f42, 0f3F800000, %f39; sub.f32 %f42, %f42, %f40;
+    mul.rn.f32 %f39, %f41, %f38; mul.rn.f32 %f40, %f43, %f38;
+    sub.rn.f32 %f42, 0f3F800000, %f39; sub.rn.f32 %f42, %f42, %f40;
     fma.rn.f32 %f45, %f40, %f36, %f35; fma.rn.f32 %f45, %f42, %f37, %f45;
     max.f32 %f45, %f45, 0f00000000; min.f32 %f45, %f45, 0f3F800000;
     setp.ge.f32 %p1, %f45, 0f00000000; setp.le.f32 %p2, %f45, 0f3F800000; and.pred %p1, %p1, %p2;
@@ -2249,6 +2297,11 @@ DL_PHASE_B:
 DL_B_STN_RED:
     or.b32 %r42, %r28, %r29;
     setp.ne.u32 %p14, %r42, 0;    // px_b_ok
+    // Per-pair shade depth test enable bit (cur_p in %r27) -> %p17
+    ld.param.u64 %rd12, [p_shade_dtest_mask];
+    shr.b64 %rd12, %rd12, %r27;
+    and.b64 %rd12, %rd12, 1;
+    setp.ne.u64 %p17, %rd12, 0;
     setp.eq.u32 %p1, %r9, 0;
     @%p1 st.shared.u32 [s_any_pass], 0;
     @%p1 st.shared.u32 [s_cur_node], %r38;
@@ -2309,6 +2362,15 @@ DL_B_BAR0:
         setp.le.s32 %p2, %rs3, 15; and.pred %p1, %p1, %p2;
         setp.ge.s32 %p2, %rs4, 0;  and.pred %p1, %p1, %p2;
         @!%p1 bra DL_B_BAR1;
+        and.pred %p2, %p17, %p19;
+        @!%p2 bra DL_B_HIZ_OK;
+            min.f32 %f29, %f13, %f17; min.f32 %f29, %f29, %f21; max.f32 %f29, %f29, 0f00000000; min.f32 %f29, %f29, 0f3F800000;
+            max.f32 %f30, %f13, %f17; max.f32 %f30, %f30, %f21; max.f32 %f30, %f30, 0f00000000; min.f32 %f30, %f30, 0f3F800000;
+            setp.eq.u32 %p2, %r33, 1; setp.ge.f32 %p3, %f29, %f5; and.pred %p2, %p2, %p3; @%p2 bra DL_B_BAR1;
+            setp.eq.u32 %p2, %r33, 3; setp.gt.f32 %p3, %f29, %f5; and.pred %p2, %p2, %p3; @%p2 bra DL_B_BAR1;
+            setp.eq.u32 %p2, %r33, 4; setp.le.f32 %p3, %f30, %f4; and.pred %p2, %p2, %p3; @%p2 bra DL_B_BAR1;
+            setp.eq.u32 %p2, %r33, 6; setp.lt.f32 %p3, %f30, %f4; and.pred %p2, %p2, %p3; @%p2 bra DL_B_BAR1;
+DL_B_HIZ_OK:
         max.s32 %rs1, %rs1, 0; min.s32 %rs2, %rs2, 15;
         max.s32 %rs3, %rs3, 0; min.s32 %rs4, %rs4, 15;
         mov.b32 %r50, %rs1; mov.b32 %r51, %rs2; mov.b32 %r52, %rs3; mov.b32 %r53, %rs4;
@@ -2420,14 +2482,14 @@ DL_B_TRI:
     @%p2  bra DL_B_TRI;
 
     mov.u32 %r79, s_zinv; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
-    mul.f32 %f39, %f41, %f38; mul.f32 %f40, %f43, %f38;
-    sub.f32 %f42, 0f3F800000, %f39; sub.f32 %f42, %f42, %f40;
+    mul.rn.f32 %f39, %f41, %f38; mul.rn.f32 %f40, %f43, %f38;
+    sub.rn.f32 %f42, 0f3F800000, %f39; sub.rn.f32 %f42, %f42, %f40;
     fma.rn.f32 %f45, %f40, %f36, %f35; fma.rn.f32 %f45, %f42, %f37, %f45;
     max.f32 %f45, %f45, 0f00000000; min.f32 %f45, %f45, 0f3F800000;
     setp.ge.f32 %p1, %f45, 0f00000000; setp.le.f32 %p2, %f45, 0f3F800000; and.pred %p1, %p1, %p2;
     @!%p1 bra DL_B_TRI;
 
-    @!%p12 bra DL_B_EMIT;
+    @!%p17 bra DL_B_EMIT;
         setp.eq.u32 %p1, %r33, 7; selp.u32 %r88, 1, 0, %p1;
         setp.eq.u32 %p1, %r33, 1; setp.lt.f32 %p2, %f45, %f3; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r88, 1;
         setp.eq.u32 %p1, %r33, 2; setp.eq.f32 %p2, %f45, %f3; and.pred %p1, %p1, %p2; @%p1 mov.u32 %r88, 1;
@@ -2673,6 +2735,7 @@ bool sm_hopper_try_deferred_light_fine(SmCommandBuffer* scb,
                                        uint32_t shade_stn_f,
                                        uint32_t shade_stn_b,
                                        uint32_t shade_stn_refs,
+                                       uint64_t shade_dtest_mask,
                                        uint32_t launch_wgs) {
     auto* dev = scb->dev;
     auto& H = dev->hopper;
@@ -2680,7 +2743,7 @@ bool sm_hopper_try_deferred_light_fine(SmCommandBuffer* scb,
     if (num_pairs == 0u || num_pairs > 64u || max_layers == 0u || max_layers > 63u) return false;
     if (tris_bda == 0 || tile_counts_bda == 0 || tile_bins_bda == 0 ||
         vis_bda == 0 || stencil_bda == 0 || active_tiles_bda == 0 || disp_cmds_bda == 0) return false;
-    if (((dop_packed & 768u) != 0u) && depth_bda == 0) return false;
+    if ((((dop_packed & 768u) != 0u) || shade_dtest_mask != 0ULL) && depth_bda == 0) return false;
     if (tx == 0u || ty == 0u) return false;
 
     static const bool kPersEnvDL = (getenv("SMRAST_PERSISTENT_WGS") != nullptr);
@@ -2692,10 +2755,11 @@ bool sm_hopper_try_deferred_light_fine(SmCommandBuffer* scb,
         &W, &H_px, &tx, &ty, &max_tris_per_tile, &meta_idx,
         &num_pairs, &max_layers, &dop_packed,
         &mark_stn_f, &mark_stn_b, &mark_stn_refs,
-        &shade_stn_f, &shade_stn_b, &shade_stn_refs
+        &shade_stn_f, &shade_stn_b, &shade_stn_refs,
+        &shade_dtest_mask
     };
     VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX, nullptr, H.fn_def_light,
-                         gx, 1, 1, 256, 1, 1, 0, 23, params, 0, nullptr};
+                         gx, 1, 1, 256, 1, 1, 0, 24, params, 0, nullptr};
     dev->fn.CmdCuLaunchKernelNVX(scb->real_cb, &li);
     H.stats.def_light_fine.fetch_add(1, std::memory_order_relaxed);
     return true;
