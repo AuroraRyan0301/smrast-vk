@@ -89,7 +89,7 @@ struct ZstdApi {
     PfnZstdCreateCCtx create_cctx = nullptr;
     PfnZstdFreeCCtx free_cctx = nullptr;
     PfnZstdCompressCCtx compress_cctx = nullptr;
-    int level = 3;
+    int level = 1;
     bool ready() const { return compress && bound && is_err; }
 };
 
@@ -720,10 +720,6 @@ static Hash128 store_pool_blob_locked(const void* data, size_t len, const char* 
     snprintf(path, sizeof(path), "%s/%016llx%016llx.%s%s",
              g_cl.pool_dir.c_str(), (unsigned long long)h.h0, (unsigned long long)h.h1,
              eff_ext, do_zstd ? ".zst" : "");
-    if (access(path, F_OK) == 0) {
-        g_cl.pool_hits++;
-        return h;
-    }
     if (g_cl.w_started) {
         WriteJob pj;
         pj.is_pool = true;
@@ -736,6 +732,10 @@ static Hash128 store_pool_blob_locked(const void* data, size_t len, const char* 
             g_cl.w_queue.push_back(std::move(pj));
         }
         g_cl.w_cv.notify_one();
+        return h;
+    }
+    if (access(path, F_OK) == 0) {
+        g_cl.pool_hits++;
         return h;
     }
     FILE* f = fopen(path, "wb");
@@ -1166,7 +1166,8 @@ static void writer_loop() {
         }
         uint64_t wt0 = cl_now_us();
         size_t disk_bytes = job.pkt.size();
-        FILE* f = fopen(job.path.c_str(), "wb");
+        bool skip_existing_pool = (job.is_pool && access(job.path.c_str(), F_OK) == 0);
+        FILE* f = skip_existing_pool ? nullptr : fopen(job.path.c_str(), "wb");
         if (f) {
             if (job.use_zstd && g_cl.zstd.ready()) {
                 size_t bound = g_cl.zstd.bound(job.pkt.size());
@@ -3195,6 +3196,92 @@ void sm_calllog_emit_cb_refs(const SmClCbRef* refs, uint32_t count) {
         append_u64(g_cl.cur_stream, refs[i].h1);
         append_u32(g_cl.cur_stream, refs[i].raw_len);
     }
+}
+
+void sm_calllog_on_create_semaphore(VkSemaphore sem, uint8_t sem_type, uint64_t initial_val) {
+    if (!g_sm_calllog_enabled || !sem) return;
+    std::lock_guard<std::mutex> lk(g_cl.mtx);
+    auto& dst = obj_sink_locked();
+    append_u8(dst, SMCL_OP_CREATE_SEMAPHORE);
+    append_u64(dst, (uint64_t)(uintptr_t)sem);
+    append_u8(dst, sem_type);
+    append_u64(dst, initial_val);
+}
+
+void sm_calllog_on_host_signal_sem(VkSemaphore sem, uint64_t value) {
+    if (!g_sm_calllog_enabled || !sem) return;
+    std::lock_guard<std::mutex> lk(g_cl.mtx);
+    auto& dst = obj_sink_locked();
+    append_u8(dst, SMCL_OP_HOST_SIGNAL_SEM);
+    append_u64(dst, (uint64_t)(uintptr_t)sem);
+    append_u64(dst, value);
+}
+
+void sm_calllog_emit_submit_mq(uint8_t queue_slot,
+                               const SmClSemOp* waits, uint32_t wait_cnt,
+                               const SmClCbRef* cbs, uint32_t cb_cnt,
+                               const SmClSemOp* sigs, uint32_t sig_cnt) {
+    if (!g_sm_calllog_enabled) return;
+    if (wait_cnt == 0 && cb_cnt == 0 && sig_cnt == 0) return;
+    std::lock_guard<std::mutex> lk(g_cl.mtx);
+    std::vector<uint8_t>* dst_p = nullptr;
+    if (!g_cl.recording) {
+        if (g_cl.dirty_mode == DirtyMode::MEMCMP) return;
+        g_cl.init_dirty = true;
+        dst_p = &g_cl.init_stream;
+    } else {
+        dst_p = &g_cl.cur_stream;
+        for (uint32_t i = 0; i < cb_cnt; ++i) {
+            g_cl.frame_draws += cbs[i].draws;
+            g_cl.frame_dispatches += cbs[i].dispatches;
+        }
+    }
+    auto& dst = *dst_p;
+    append_u8(dst, SMCL_OP_SUBMIT_MQ);
+    append_u8(dst, queue_slot);
+    append_u32(dst, wait_cnt);
+    for (uint32_t i = 0; i < wait_cnt; ++i) {
+        append_u64(dst, waits[i].sem_id);
+        append_u64(dst, waits[i].value);
+        append_u64(dst, waits[i].stage_mask);
+    }
+    append_u32(dst, cb_cnt);
+    for (uint32_t i = 0; i < cb_cnt; ++i) {
+        append_u64(dst, cbs[i].h0);
+        append_u64(dst, cbs[i].h1);
+        append_u32(dst, cbs[i].raw_len);
+    }
+    append_u32(dst, sig_cnt);
+    for (uint32_t i = 0; i < sig_cnt; ++i) {
+        append_u64(dst, sigs[i].sem_id);
+        append_u64(dst, sigs[i].value);
+        append_u64(dst, sigs[i].stage_mask);
+    }
+}
+
+void sm_calllog_emit_bind_sparse_mq(uint8_t queue_slot,
+                                    const SmClSemOp* waits, uint32_t wait_cnt,
+                                    const SmClSemOp* sigs, uint32_t sig_cnt,
+                                    uint32_t bind_info_cnt, const VkBindSparseInfo* infos) {
+    if (!g_sm_calllog_enabled || !infos || bind_info_cnt == 0u) return;
+    std::lock_guard<std::mutex> lk(g_cl.mtx);
+    std::vector<uint8_t> sp_pkt;
+    if (!serialize_bind_sparse_locked(sp_pkt, bind_info_cnt, infos) || sp_pkt.size() <= 1) return;
+    auto& dst = obj_sink_locked();
+    append_u8(dst, SMCL_OP_BIND_SPARSE_MQ);
+    append_u8(dst, queue_slot);
+    append_u32(dst, wait_cnt);
+    for (uint32_t i = 0; i < wait_cnt; ++i) {
+        append_u64(dst, waits[i].sem_id);
+        append_u64(dst, waits[i].value);
+    }
+    append_u32(dst, sig_cnt);
+    for (uint32_t i = 0; i < sig_cnt; ++i) {
+        append_u64(dst, sigs[i].sem_id);
+        append_u64(dst, sigs[i].value);
+    }
+    // Embed exact payload after the leading SMCL_OP_QUEUE_BIND_SPARSE opcode byte
+    append_bytes(dst, sp_pkt.data() + 1, sp_pkt.size() - 1);
 }
 
 void sm_calllog_harvest_dirty() {

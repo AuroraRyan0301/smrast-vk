@@ -430,6 +430,7 @@ static uint64_t vclock_step_present() {
     if (!g_vc.locked) {
         if (g_vc.present_count >= g_lock_start_frame) {
             g_vc.locked = true;
+            g_atomic_locked.store(true, std::memory_order_release);
             g_vc.base_vns = g_vc.last_vns;
             g_vc.locked_frame = 1;
             g_vc.cur_frame_vns = g_vc.base_vns + (g_vc.locked_frame * 1000000000ULL) / (uint64_t)g_vfps;
@@ -449,6 +450,7 @@ static uint64_t vclock_step_present() {
     g_vc.cur_frame_vns = next_vns;
     g_vc.last_vns = next_vns;
     g_vc.intra_calls = 0;
+    g_atomic_locked.store(true, std::memory_order_release);
     kusd_attach_locked(g_vc.cur_frame_vns);
     kusd_update_locked(g_vc.cur_frame_vns);
     tsc_sync_locked(g_vc.cur_frame_vns, false);
@@ -836,8 +838,8 @@ static void smrast_vclock_ctor() {
         g_armed = (access(g_arm_file, F_OK) == 0);
     }
 
-    // Calibrate real TSC frequency and prepare SIGSEGV chaining (PR_SET_TSC armed lazily on first locked Present!)
-    bool want_tsc = (g_vfps > 0);
+    // Default TSC trapping OFF (saves ~35 ms/f SIGSEGV overhead; pa_context_rttime + KUSD + CLOCK_REALTIME already lock at exact 1.000x!)
+    bool want_tsc = false;
     if (const char* tv = getenv("SMRAST_VCLOCK_TSC"); tv && *tv) want_tsc = (atoi(tv) != 0);
     if (want_tsc && g_real_sigaction) {
         uint64_t t0_ns = real_mono_ns();

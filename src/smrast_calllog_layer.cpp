@@ -119,6 +119,7 @@ struct DevData {
     bool has_as_cr = false;
     bool lockstep = false;
     bool lockstep_submit = false;
+    bool mq_mode = false;
     bool want_live_dump = false;
     bool has_app_info = false;
     std::string app_name, engine_name;
@@ -134,12 +135,14 @@ struct DevData {
     std::unordered_map<VkBuffer, VkBufferUsageFlags> buf_usages;
     std::unordered_map<VkSwapchainKHR, ScInfo> swapchains;
     std::unordered_map<VkQueue, uint32_t> queue_fam;
+    std::unordered_map<uint32_t, uint8_t> qfam_to_slot;
+    std::unordered_map<VkQueue, uint8_t> queue_slot;
 
     // Per-CB lock-free recording map (shared lock on vkCmd*, exclusive lock on alloc/free/resetPool)
     std::shared_mutex cb_mtx;
     std::unordered_map<VkCommandBuffer, CbRec*> cb_map;
 
-    // Multi-queue Timeline Semaphore topological ordering (preserves exact cross-queue GPU execution order!)
+    // Multi-queue Timeline Semaphore topological ordering (legacy v4.0) + native v4.1 timeline tracking
     struct PendingSubmit {
         std::vector<SmClCbRef> cbs;
         std::vector<uint8_t> raw_ops; // serialized QueueBindSparse when parked
@@ -149,10 +152,12 @@ struct DevData {
     };
     std::mutex submit_mtx;
     std::unordered_map<uint64_t, uint64_t> sem_val;
+    std::unordered_set<uint64_t> sem_is_timeline;
     std::vector<PendingSubmit> pending_submits;
     uint64_t stat_parked_submits = 0;
     uint64_t stat_sparse_parked = 0;
     uint64_t stat_forced_drains = 0;
+    uint64_t stat_mq_submits = 0;
 
     // Live frame readback staging (owned by layer, invisible to CallLog!)
     std::mutex live_mtx;
@@ -564,15 +569,31 @@ static bool dump_live_frame_ppm(DevData* dd, VkQueue q, VkImage img, uint32_t w,
 // =============================================================================
 // Resource & Object Lifecycle Hooks
 // =============================================================================
+static uint8_t get_queue_slot(DevData* dd, VkQueue q) {
+    std::lock_guard<std::mutex> lk(dd->res_mtx);
+    auto it = dd->queue_slot.find(q);
+    return (it != dd->queue_slot.end()) ? it->second : 0u;
+}
+
 static VKAPI_ATTR void VKAPI_CALL hk_GetDeviceQueue(VkDevice d, uint32_t qf, uint32_t qi, VkQueue* q) {
     DevData* dd = get_dev(d);
     dd->GetDeviceQueue(d, qf, qi, q);
-    if (q && *q) { std::lock_guard<std::mutex> lk(dd->res_mtx); dd->queue_fam[*q] = qf; }
+    if (q && *q) {
+        std::lock_guard<std::mutex> lk(dd->res_mtx);
+        dd->queue_fam[*q] = qf;
+        auto sit = dd->qfam_to_slot.find(qf);
+        dd->queue_slot[*q] = (sit != dd->qfam_to_slot.end()) ? sit->second : 0u;
+    }
 }
 static VKAPI_ATTR void VKAPI_CALL hk_GetDeviceQueue2(VkDevice d, const VkDeviceQueueInfo2* info, VkQueue* q) {
     DevData* dd = get_dev(d);
     dd->GetDeviceQueue2(d, info, q);
-    if (q && *q && info) { std::lock_guard<std::mutex> lk(dd->res_mtx); dd->queue_fam[*q] = info->queueFamilyIndex; }
+    if (q && *q && info) {
+        std::lock_guard<std::mutex> lk(dd->res_mtx);
+        dd->queue_fam[*q] = info->queueFamilyIndex;
+        auto sit = dd->qfam_to_slot.find(info->queueFamilyIndex);
+        dd->queue_slot[*q] = (sit != dd->qfam_to_slot.end()) ? sit->second : 0u;
+    }
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL hk_AllocateMemory(
@@ -854,6 +875,45 @@ static void record_submit_entry_locked(DevData* dd, DevData::PendingSubmit&& ps)
 static VKAPI_ATTR VkResult VKAPI_CALL hk_QueueBindSparse(VkQueue q, uint32_t cnt, const VkBindSparseInfo* infos, VkFence f) {
     DevData* dd = get_dev(q);
     if (g_sm_calllog_enabled && cnt > 0 && infos) {
+        if (dd->mq_mode) {
+            uint8_t qslot = get_queue_slot(dd, q);
+            {
+                std::lock_guard<std::mutex> lk(dd->submit_mtx);
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    const VkTimelineSemaphoreSubmitInfo* tsi = nullptr;
+                    for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(infos[i].pNext); n; n = n->pNext) {
+                        if (n->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO) {
+                            tsi = reinterpret_cast<const VkTimelineSemaphoreSubmitInfo*>(n);
+                            break;
+                        }
+                    }
+                    std::vector<SmClSemOp> waits, sigs;
+                    if (tsi && tsi->pWaitSemaphoreValues && infos[i].pWaitSemaphores) {
+                        uint32_t wc = std::min(infos[i].waitSemaphoreCount, tsi->waitSemaphoreValueCount);
+                        for (uint32_t w = 0; w < wc; ++w) {
+                            uint64_t sh = (uint64_t)(uintptr_t)infos[i].pWaitSemaphores[w];
+                            if (sh && tsi->pWaitSemaphoreValues[w] > 0 && dd->sem_is_timeline.count(sh)) {
+                                waits.push_back({sh, tsi->pWaitSemaphoreValues[w], (uint64_t)VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT});
+                            }
+                        }
+                    }
+                    if (tsi && tsi->pSignalSemaphoreValues && infos[i].pSignalSemaphores) {
+                        uint32_t sc = std::min(infos[i].signalSemaphoreCount, tsi->signalSemaphoreValueCount);
+                        for (uint32_t s = 0; s < sc; ++s) {
+                            uint64_t sh = (uint64_t)(uintptr_t)infos[i].pSignalSemaphores[s];
+                            if (sh && tsi->pSignalSemaphoreValues[s] > 0 && dd->sem_is_timeline.count(sh)) {
+                                sigs.push_back({sh, tsi->pSignalSemaphoreValues[s], (uint64_t)VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT});
+                            }
+                        }
+                    }
+                    sm_calllog_emit_bind_sparse_mq(qslot, waits.data(), (uint32_t)waits.size(),
+                                                   sigs.data(), (uint32_t)sigs.size(), 1u, &infos[i]);
+                }
+            }
+            VkResult r = dd->QueueBindSparse(q, cnt, infos, f);
+            if (r == VK_SUCCESS && dd->lockstep_submit && dd->QueueWaitIdle) dd->QueueWaitIdle(q);
+            return r;
+        }
         std::unique_lock<std::mutex> lk(dd->submit_mtx);
         bool all_ready = true;
         for (uint32_t i = 0; i < cnt; ++i) {
@@ -1517,8 +1577,14 @@ static void record_submit_entry_locked(DevData* dd, DevData::PendingSubmit&& ps)
 
 static VKAPI_ATTR VkResult VKAPI_CALL hk_SignalSemaphore(VkDevice d, const VkSemaphoreSignalInfo* si) {
     DevData* dd = get_dev(d);
+    if (g_sm_calllog_enabled && dd->mq_mode && si && si->semaphore && si->value > 0) {
+        std::lock_guard<std::mutex> lk(dd->submit_mtx);
+        if (dd->sem_is_timeline.count((uint64_t)(uintptr_t)si->semaphore)) {
+            sm_calllog_on_host_signal_sem(si->semaphore, si->value);
+        }
+    }
     VkResult r = dd->SignalSemaphore(d, si);
-    if (r == VK_SUCCESS && g_sm_calllog_enabled && si && si->semaphore && si->value > 0) {
+    if (r == VK_SUCCESS && g_sm_calllog_enabled && !dd->mq_mode && si && si->semaphore && si->value > 0) {
         std::lock_guard<std::mutex> lk(dd->submit_mtx);
         uint64_t sh = (uint64_t)(uintptr_t)si->semaphore;
         if (si->value > dd->sem_val[sh]) dd->sem_val[sh] = si->value;
@@ -1528,8 +1594,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_SignalSemaphore(VkDevice d, const VkSem
 }
 static VKAPI_ATTR VkResult VKAPI_CALL hk_SignalSemaphoreKHR(VkDevice d, const VkSemaphoreSignalInfo* si) {
     DevData* dd = get_dev(d);
+    if (g_sm_calllog_enabled && dd->mq_mode && si && si->semaphore && si->value > 0) {
+        std::lock_guard<std::mutex> lk(dd->submit_mtx);
+        if (dd->sem_is_timeline.count((uint64_t)(uintptr_t)si->semaphore)) {
+            sm_calllog_on_host_signal_sem(si->semaphore, si->value);
+        }
+    }
     VkResult r = dd->SignalSemaphoreKHR(d, si);
-    if (r == VK_SUCCESS && g_sm_calllog_enabled && si && si->semaphore && si->value > 0) {
+    if (r == VK_SUCCESS && g_sm_calllog_enabled && !dd->mq_mode && si && si->semaphore && si->value > 0) {
         std::lock_guard<std::mutex> lk(dd->submit_mtx);
         uint64_t sh = (uint64_t)(uintptr_t)si->semaphore;
         if (si->value > dd->sem_val[sh]) dd->sem_val[sh] = si->value;
@@ -1545,8 +1617,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateSemaphore(VkDevice d, const VkSem
             if (n->sType == VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO) {
                 const auto* tci = reinterpret_cast<const VkSemaphoreTypeCreateInfo*>(n);
                 if (tci->semaphoreType == VK_SEMAPHORE_TYPE_TIMELINE) {
-                    std::lock_guard<std::mutex> lk(dd->submit_mtx);
-                    dd->sem_val[(uint64_t)(uintptr_t)*out] = tci->initialValue;
+                    uint64_t sh = (uint64_t)(uintptr_t)*out;
+                    {
+                        std::lock_guard<std::mutex> lk(dd->submit_mtx);
+                        dd->sem_val[sh] = tci->initialValue;
+                        dd->sem_is_timeline.insert(sh);
+                    }
+                    if (g_sm_calllog_enabled && dd->mq_mode) {
+                        sm_calllog_on_create_semaphore(*out, 1u, tci->initialValue);
+                    }
                 }
                 break;
             }
@@ -1557,8 +1636,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateSemaphore(VkDevice d, const VkSem
 static VKAPI_ATTR void VKAPI_CALL hk_DestroySemaphore(VkDevice d, VkSemaphore sem, const VkAllocationCallbacks* c) {
     DevData* dd = get_dev(d);
     if (sem) {
-        std::lock_guard<std::mutex> lk(dd->submit_mtx);
-        dd->sem_val.erase((uint64_t)(uintptr_t)sem);
+        uint64_t sh = (uint64_t)(uintptr_t)sem;
+        bool was_tl = false;
+        {
+            std::lock_guard<std::mutex> lk(dd->submit_mtx);
+            dd->sem_val.erase(sh);
+            was_tl = (dd->sem_is_timeline.erase(sh) > 0);
+        }
+        if (was_tl && g_sm_calllog_enabled && dd->mq_mode) {
+            sm_calllog_on_destroy_obj(SMCL_DESTROY_SEM, sh);
+        }
     }
     dd->DestroySemaphore(d, sem, c);
 }
@@ -1566,6 +1653,60 @@ static VKAPI_ATTR void VKAPI_CALL hk_DestroySemaphore(VkDevice d, VkSemaphore se
 static VKAPI_ATTR VkResult VKAPI_CALL hk_QueueSubmit(VkQueue q, uint32_t cnt, const VkSubmitInfo* ps, VkFence f) {
     DevData* dd = get_dev(q);
     if (g_sm_calllog_enabled && cnt > 0 && ps) {
+        if (dd->mq_mode) {
+            uint8_t qslot = get_queue_slot(dd, q);
+            {
+                std::lock_guard<std::mutex> lk(dd->submit_mtx);
+                bool any_cb = false;
+                for (uint32_t i = 0; i < cnt; ++i) if (ps[i].commandBufferCount > 0) { any_cb = true; break; }
+                if (any_cb) sm_calllog_harvest_dirty();
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    const VkTimelineSemaphoreSubmitInfo* tsi = nullptr;
+                    for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(ps[i].pNext); n; n = n->pNext) {
+                        if (n->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO) {
+                            tsi = reinterpret_cast<const VkTimelineSemaphoreSubmitInfo*>(n);
+                            break;
+                        }
+                    }
+                    std::vector<SmClCbRef> cbs;
+                    cbs.reserve(ps[i].commandBufferCount);
+                    for (uint32_t j = 0; j < ps[i].commandBufferCount; ++j) {
+                        SmClCbRef ref{};
+                        if (sm_calllog_snapshot_cb_ref((void*)ps[i].pCommandBuffers[j], ref)) cbs.push_back(ref);
+                    }
+                    std::vector<SmClSemOp> waits, sigs;
+                    if (tsi && tsi->pWaitSemaphoreValues && ps[i].pWaitSemaphores) {
+                        uint32_t wc = std::min(ps[i].waitSemaphoreCount, tsi->waitSemaphoreValueCount);
+                        for (uint32_t w = 0; w < wc; ++w) {
+                            uint64_t sh = (uint64_t)(uintptr_t)ps[i].pWaitSemaphores[w];
+                            if (sh && tsi->pWaitSemaphoreValues[w] > 0 && dd->sem_is_timeline.count(sh)) {
+                                uint64_t stg = ps[i].pWaitDstStageMask ? (uint64_t)ps[i].pWaitDstStageMask[w] : (uint64_t)VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                                waits.push_back({sh, tsi->pWaitSemaphoreValues[w], stg});
+                            }
+                        }
+                    }
+                    if (tsi && tsi->pSignalSemaphoreValues && ps[i].pSignalSemaphores) {
+                        uint32_t sc = std::min(ps[i].signalSemaphoreCount, tsi->signalSemaphoreValueCount);
+                        for (uint32_t s = 0; s < sc; ++s) {
+                            uint64_t sh = (uint64_t)(uintptr_t)ps[i].pSignalSemaphores[s];
+                            if (sh && tsi->pSignalSemaphoreValues[s] > 0 && dd->sem_is_timeline.count(sh)) {
+                                sigs.push_back({sh, tsi->pSignalSemaphoreValues[s], (uint64_t)VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT});
+                            }
+                        }
+                    }
+                    if (!cbs.empty() || !waits.empty() || !sigs.empty()) {
+                        sm_calllog_emit_submit_mq(qslot, waits.data(), (uint32_t)waits.size(),
+                                                  cbs.data(), (uint32_t)cbs.size(),
+                                                  sigs.data(), (uint32_t)sigs.size());
+                        dd->stat_mq_submits++;
+                    }
+                }
+            }
+            // Unlock submit_mtx BEFORE driver submit -> true multi-queue GPU concurrency!
+            VkResult r = dd->QueueSubmit(q, cnt, ps, f);
+            if (r == VK_SUCCESS && dd->lockstep_submit && dd->QueueWaitIdle) dd->QueueWaitIdle(q);
+            return r;
+        }
         std::unique_lock<std::mutex> lk(dd->submit_mtx);
         uint64_t parked_before = dd->stat_parked_submits;
         bool any_cb = false;
@@ -1615,6 +1756,47 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_QueueSubmit(VkQueue q, uint32_t cnt, co
 static VkResult do_QueueSubmit2(PFN_vkQueueSubmit2 fn, VkQueue q, uint32_t cnt, const VkSubmitInfo2* ps, VkFence f) {
     DevData* dd = get_dev(q);
     if (g_sm_calllog_enabled && cnt > 0 && ps && dd) {
+        if (dd->mq_mode) {
+            uint8_t qslot = get_queue_slot(dd, q);
+            {
+                std::lock_guard<std::mutex> lk(dd->submit_mtx);
+                bool any_cb = false;
+                for (uint32_t i = 0; i < cnt; ++i) if (ps[i].commandBufferInfoCount > 0) { any_cb = true; break; }
+                if (any_cb) sm_calllog_harvest_dirty();
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    std::vector<SmClCbRef> cbs;
+                    cbs.reserve(ps[i].commandBufferInfoCount);
+                    for (uint32_t j = 0; j < ps[i].commandBufferInfoCount; ++j) {
+                        SmClCbRef ref{};
+                        if (sm_calllog_snapshot_cb_ref((void*)ps[i].pCommandBufferInfos[j].commandBuffer, ref)) cbs.push_back(ref);
+                    }
+                    std::vector<SmClSemOp> waits, sigs;
+                    for (uint32_t w = 0; w < ps[i].waitSemaphoreInfoCount; ++w) {
+                        const auto& wi = ps[i].pWaitSemaphoreInfos[w];
+                        uint64_t sh = (uint64_t)(uintptr_t)wi.semaphore;
+                        if (sh && wi.value > 0 && dd->sem_is_timeline.count(sh)) {
+                            waits.push_back({sh, wi.value, wi.stageMask ? (uint64_t)wi.stageMask : (uint64_t)VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT});
+                        }
+                    }
+                    for (uint32_t s = 0; s < ps[i].signalSemaphoreInfoCount; ++s) {
+                        const auto& si = ps[i].pSignalSemaphoreInfos[s];
+                        uint64_t sh = (uint64_t)(uintptr_t)si.semaphore;
+                        if (sh && si.value > 0 && dd->sem_is_timeline.count(sh)) {
+                            sigs.push_back({sh, si.value, si.stageMask ? (uint64_t)si.stageMask : (uint64_t)VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT});
+                        }
+                    }
+                    if (!cbs.empty() || !waits.empty() || !sigs.empty()) {
+                        sm_calllog_emit_submit_mq(qslot, waits.data(), (uint32_t)waits.size(),
+                                                  cbs.data(), (uint32_t)cbs.size(),
+                                                  sigs.data(), (uint32_t)sigs.size());
+                        dd->stat_mq_submits++;
+                    }
+                }
+            }
+            VkResult r = fn(q, cnt, ps, f);
+            if (r == VK_SUCCESS && dd->lockstep_submit && dd->QueueWaitIdle) dd->QueueWaitIdle(q);
+            return r;
+        }
         std::unique_lock<std::mutex> lk(dd->submit_mtx);
         uint64_t parked_before = dd->stat_parked_submits;
         bool any_cb = false;
@@ -2712,6 +2894,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateDevice(
         sm_calllog_on_app_info(&ai);
     }
     dd->has_as_cr = enabled_as_cr;
+    const char* sq_env = getenv("SMRAST_CALLLOG_SINGLE_QUEUE");
+    bool is_sq = (sq_env && atoi(sq_env) != 0);
+    if (const char* mq_env = getenv("SMRAST_CALLLOG_MQ"); mq_env && *mq_env) {
+        dd->mq_mode = (atoi(mq_env) != 0);
+    } else {
+        dd->mq_mode = !is_sq;
+    }
     if (const char* ls = getenv("SMRAST_CALLLOG_LOCKSTEP"); ls && *ls) {
         int lv = atoi(ls);
         dd->lockstep = (lv != 0);
@@ -2720,14 +2909,31 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateDevice(
     if (const char* ld = getenv("SMRAST_CALLLOG_LIVE_DUMP"); ld && *ld) dd->want_live_dump = true;
     if (ci->queueCreateInfoCount > 0 && ci->pQueueCreateInfos) dd->graphics_qfam = ci->pQueueCreateInfos[0].queueFamilyIndex;
 
+    if (id && id->GetPhysicalDeviceQueueFamilyProperties) {
+        uint32_t qfc = 0;
+        id->GetPhysicalDeviceQueueFamilyProperties(pd, &qfc, nullptr);
+        if (qfc > 0) {
+            std::vector<VkQueueFamilyProperties> qfps(qfc);
+            id->GetPhysicalDeviceQueueFamilyProperties(pd, &qfc, qfps.data());
+            for (uint32_t qi = 0; qi < qfc; ++qi) {
+                VkQueueFlags fl = qfps[qi].queueFlags;
+                uint8_t slot = 0u;
+                if (fl & VK_QUEUE_GRAPHICS_BIT) slot = 0u;
+                else if (fl & VK_QUEUE_COMPUTE_BIT) slot = 2u;
+                else if (fl & VK_QUEUE_TRANSFER_BIT) slot = 1u;
+                dd->qfam_to_slot[qi] = slot;
+            }
+        }
+    }
     if (id && id->GetPhysicalDeviceMemoryProperties) {
         id->GetPhysicalDeviceMemoryProperties(pd, &dd->mem_props);
     }
     if (id && id->GetPhysicalDeviceProperties && g_sm_calllog_enabled) {
         VkPhysicalDeviceProperties props{};
         id->GetPhysicalDeviceProperties(pd, &props);
-        fprintf(stderr, "[SmCallLog-Layer] Attached device='%s' bda=%d bda_cr=%d as_cr=%d lockstep=%d live_dump=%d\n",
-                props.deviceName, (int)dd->has_bda, (int)dd->has_bda_cr, (int)dd->has_as_cr, (int)dd->lockstep, (int)dd->want_live_dump);
+        fprintf(stderr, "[SmCallLog-Layer] Attached device='%s' bda=%d bda_cr=%d as_cr=%d mq=%d sq=%d lockstep=%d/%d live_dump=%d\n",
+                props.deviceName, (int)dd->has_bda, (int)dd->has_bda_cr, (int)dd->has_as_cr,
+                (int)dd->mq_mode, (int)is_sq, (int)dd->lockstep, (int)dd->lockstep_submit, (int)dd->want_live_dump);
     }
 
     #define LD(n) dd->n = (PFN_vk##n)gdpa(*dev, "vk" #n)

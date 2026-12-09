@@ -80,6 +80,12 @@ enum SmClOp : uint8_t {
     SMCL_OP_RT_GROUP_HANDLES    = 0x68, // pipe_id, firstGroup, groupCount, handleSize, raw_bytes[]
     SMCL_OP_CREATE_MICROMAP     = 0x69, // mm_id, flags, buf_id, offset, size, type, deviceAddress
     SMCL_OP_PRESENT_V2          = 0x6A, // present_img_id, w, h, fmt, vclock_ns, audio_sample_start, audio_sample_count
+
+    // .smcl v4.1 Native Multi-Queue 1:1 Capture & Replay (Graphics/Transfer/AsyncCompute + Timeline Semaphores)
+    SMCL_OP_CREATE_SEMAPHORE    = 0x6B, // sem_id(u64), sem_type(u8: 0=binary, 1=timeline), initial_val(u64)
+    SMCL_OP_HOST_SIGNAL_SEM     = 0x6C, // sem_id(u64), value(u64)
+    SMCL_OP_SUBMIT_MQ           = 0x6D, // queue_slot(u8), wait_cnt(u32), [(sem,val,stage)*], cb_cnt(u32), [(h0,h1,len)*], sig_cnt(u32), [(sem,val,stage)*]
+    SMCL_OP_BIND_SPARSE_MQ      = 0x6E, // queue_slot(u8), wait_cnt(u32), [(sem,val)*], sig_cnt(u32), [(sem,val)*], bind_sparse_info_cnt + payload
 };
 
 enum SmClDestroyKind : uint8_t {
@@ -97,6 +103,7 @@ enum SmClDestroyKind : uint8_t {
     SMCL_DESTROY_QPOOL    = 12,
     SMCL_DESTROY_AS       = 13,
     SMCL_DESTROY_MICROMAP = 14,
+    SMCL_DESTROY_SEM      = 15,
 };
 
 // Lifecycle
@@ -171,6 +178,21 @@ struct SmClCbRef {
     uint32_t draws = 0;
     uint32_t dispatches = 0;
 };
+struct SmClSemOp {
+    uint64_t sem_id = 0;
+    uint64_t value = 0;
+    uint64_t stage_mask = 0;
+};
+void sm_calllog_on_create_semaphore(VkSemaphore sem, uint8_t sem_type, uint64_t initial_val);
+void sm_calllog_on_host_signal_sem(VkSemaphore sem, uint64_t value);
+void sm_calllog_emit_submit_mq(uint8_t queue_slot,
+                               const SmClSemOp* waits, uint32_t wait_cnt,
+                               const SmClCbRef* cbs, uint32_t cb_cnt,
+                               const SmClSemOp* sigs, uint32_t sig_cnt);
+void sm_calllog_emit_bind_sparse_mq(uint8_t queue_slot,
+                                    const SmClSemOp* waits, uint32_t wait_cnt,
+                                    const SmClSemOp* sigs, uint32_t sig_cnt,
+                                    uint32_t bind_info_cnt, const VkBindSparseInfo* infos);
 void sm_calllog_harvest_dirty();
 bool sm_calllog_snapshot_cb_ref(void* cb_key, SmClCbRef& out_ref);
 void sm_calllog_emit_cb_refs(const SmClCbRef* refs, uint32_t count);

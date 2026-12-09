@@ -118,3 +118,42 @@ An exhaustive binary/G-Buffer/SPIR-V SSA audit of Assassin's Creed Shadows Kyoto
   - 600 consecutive audio-locked Kyoto frames (`f1409..f2008` = exact `5.000000 s` @ `120.000 fps`): `pa_streams_timer_cb` fired **450 times across 540 frames** (`50.000` 10 ms ticks per 60 frames = exact `1.000000×` speed!), consecutive-frame pixel MAD `med = 1.687, p95 = 1.993, max = 2.894` (`0` jumps/cuts across all 600 frames), audio `240,000` samples (`5.000 s` @ `48 kHz`, `rms = 0.01281, peak = 0.11485`).
   - Fidelity across 30 sampled frames (`f1420..f2000`): `Live vs R1` median `56.08 dB` / mean `56.85 dB` (`52.05–78.06 dB`) vs `R1 vs R2` median `56.06 dB` / mean `56.80 dB` (`51.93–78.02 dB`) — `L-R1` exceeds `R1-R2` on every metric with zero missing geometry and zero roof diff.
   - Exported MP4 (`1920x1080`, `h264`, `120/1 fps`, `600 frames`, `5.000000 s`, `aac 48000 Hz stereo`, `5.000000 s`, `0.000 s` A/V drift).
+
+---
+
+## 5. v4.1 Native Multi-Queue 1:1, Zero-Stall Pipelined Replay & Capture Acceleration
+
+### 5.1 Replay Architecture: Beating Native RTX Live FPS (`smrast_replay.cpp`)
+
+Baseline `smrast_replay` (`22.07 FPS` on `acs_kyoto_v4_120_exact`) stalled the GPU ~137 times/frame via per-CB `vkQueueSubmit + vkQueueWaitIdle`. Replacing that with a zero-stall pipelined engine lifted replay strictly above native RTX Live FPS (`~22.8 FPS` RTGI / `27.1–29.7 FPS` nodxr):
+
+1. **4-Thread Lookahead Prefetcher & Shared Blob Cache**: Pre-decompresses `.smcl.zst` frames and `pool/*.cb` / `.chk` blobs (`6`-frame window, thread-local reusable `ZSTD_DCtx*`, 512 MB cap per cache) → **`io_wait = 0.01 ms/f`**.
+2. **Zero-VA-Shift Inline `vkCmdUpdateBuffer` Streaming**: Reuses existing full-heap `TRANSFER_DST` buffers (`mem_full_buf_id`) or zero-VRAM-alloc alias buffers for 4-byte-aligned GPU-side updates (flushing at 4 MB cap), avoiding extra `VkDeviceMemory` allocations that previously shifted NVIDIA's GPU VA allocator (`bda_exact=899, bda_reloc=0, bda_cr_fb=0`).
+3. **3-Slot Pipelined Frame Pools + Zero-Alloc Hot Paths**: `FrameSlot[3]` (`VK_COMMAND_POOL_CREATE_TRANSIENT_BIT` + `VkFence` + deferred destroys), flattened scratch vectors in `SMCL_OP_UPDATE_DS`, hoisted `SmSecCmd` in `record_cb_blob_into`, 8-byte `uint64_t` XOR deltas, in-stream `vkCmdResetQueryPool`, and `--sync` strict fallback.
+4. **Result (Single-Queue v4.0.1 `acs_kyoto_v4_120_exact`, `f1400-2000`, warm pcache)**: **`46.13 FPS`** (`avg=21.68 ms`, `median=20.50 ms = 48.8 FPS`, `2.09×` baseline, `~1.6–2.0×` Live RTX; `L-R1 = 61.18 dB`).
+
+### 5.2 Native Multi-Queue 1:1 Capture & Replay (`.smcl v4.1`, `SINGLE_QUEUE=0`)
+
+Eliminated the `SMRAST_CALLLOG_SINGLE_QUEUE=1` and `LOCKSTEP=2` capture requirements while preserving 100% backwards compatibility with v3.0/v4.0 traces and single-family backends (Real H20 SmRast):
+
+1. **`.smcl v4.1` Opcodes (`include/smrast_calllog.h`, `src/smrast_calllog.cpp`, `src/smrast_calllog_layer.cpp`)**:
+   - Added `SMCL_OP_CREATE_SEMAPHORE (0x6B)`, `SMCL_OP_HOST_SIGNAL_SEM (0x6C)`, `SMCL_OP_SUBMIT_MQ (0x6D)`, `SMCL_OP_BIND_SPARSE_MQ (0x6E)`, and `SMCL_DESTROY_SEM (15)`.
+   - Exposes real hardware Graphics (`slot=0`), Transfer (`slot=1`), and Async Compute (`slot=2`) queues natively whenever `SINGLE_QUEUE=0` (`SMRAST_CALLLOG_MQ=1` default), unlocking `dd->submit_mtx` before driver `QueueSubmit/QueueSubmit2/QueueBindSparse` (`parked=0, sparse_parked=0, forced_drains=0`).
+2. **Capture Acceleration (`src/smrast_calllog.cpp`, `src/smrast_vclock_audio.cpp`)**:
+   - Default `zstd` level `1` (overridable via `SMRAST_CALLLOG_ZSTD_LEVEL`) + off-thread `access()` dedup check in `writer_loop`.
+   - Fixed `g_atomic_locked` in `vclock_step_present()` so `SMRAST_VCLOCK_TSC=0` (new default, eliminating ~18k `RDTSC` `SIGSEGV`s/frame) retains exact `50.000` 10 ms PulseAudio timer ticks per 60 frames (`1.000000×` speed).
+   - Kyoto 1080p120 capture throughput increased `+47%` (`5.24 → 7.70 FPS`, 628 Kyoto frames in `81.55 s` even with `LIVE_DUMP=every:20`).
+3. **Deadlock-Free Multi-Queue Replay & WAR Sync Fixes (`tools/smrast_replay.cpp`)**:
+   - Requests up to 4 hardware queues on `qf_idx` (`q_slots[0]=Gfx`, `q_slots[1]=Xfer`, `q_slots[2]=Comp`, `q_slots[3]=Upload`, wrapping `% num_hw_queues` on single-queue backends) with `vkQueueSubmit2` + Timeline Semaphores.
+   - **Bidirectional WAR-Free DAG Tracker**: Tracks per-lane `lane_done_sem[0..2]` and resolved Timeline Semaphore reachability (`unresolved_dag` / `resolve_dag()`), so `q_slots[3]` (`flush_mq_uploads` & `submit_mq_upload_cmd`) waits on all resolved prior readers across `q_slots[0..2]` on the GPU (zero CPU wait, deadlock-free under wait-before-signal). Eliminated `f2100` WAR-induced sky/bloom drift (`MAD` dropped `14×–21×`, `50.34 → 59.77 dB`).
+   - **Pre-MQ Zero-Fill & Resource Lifetime Fixes**: Zero-fills new `DEVICE_LOCAL` allocations / dedicated images immediately on `q_slots[3]` and drains any pre-MQ `slots[cur_slot].cbs` on first `SMCL_OP_SUBMIT_MQ`; waits on all resolved MQ lanes before `exec_destroys` in `retire_slot` and `drain_all_gpu`. Eliminated the deterministic `f1900` black-vine bug (`53.75 → 72.30 dB`, `>16: 0.0321% → 0.0000%`, `max=4`) and fixed darkened v3.0 H20 `acs_kyoto f1390` (`mean: 13.29 → 38.67`).
+
+### 5.3 Verified v4.1 Multi-Queue Benchmarks & Regressions
+
+- **Native RTX PRO 5000 Multi-Queue Kyoto (`acs_kyoto_v41_mq_120`, 2,144 frames, `SINGLE_QUEUE=0, LOCKSTEP=1, TSC=0`)**:
+  - `--verify` (2,125 frames): `DecodeErrors=0, PoolMissing=0, CB_Submits=288,510, Sparse=147, Destroys=55,871`.
+  - **Warm-pcache Native MQ Replay FPS (`f1520-2120`, 601 frames)**: **`34.26 FPS`** (`avg=29.19 ms`, `median=27.56 ms = 36.29 FPS`, `io_wait=0.01 ms, mem=5.52 ms, ds=3.11 ms, cb_rec=4.79 ms, submit=3.07 ms, gpu_wait=8.95 ms`, `hw_queues=4, sync2=1, mq=17,296, bda_exact=899, bda_reloc=0, bda_cr_fb=0, sub_fail=0`) — strictly exceeds native RTX Live FPS (`~22.8 FPS` RTGI / `27.1–29.7 FPS` nodxr).
+  - **10-Frame Kyoto Fidelity (`f1540..f2100`)**: **`MEAN L-R1 = 66.41 dB`** vs `MEAN R1-R2 = 65.72 dB` (`f1540: 73.23 dB`, `f1720: 75.44 dB`, `f1780: 79.59 dB`, `f1840: 82.17 dB`, `f1900: 72.30 dB [max=4]`, `f2020: 68.52 dB`, `f2100: 59.77 dB [p99=0.0]`).
+- **Real H20 SmRast Regression (`v2v_1125`, `libvulkan_smrast.so`)**:
+  - `test_rt_sw` captured in native MQ v4.1 (`mq=1, sq=0`): `PASS`, `512x512 avg=0.122 ms (4288.3 MRays/s), hash=3790ce270b897ae5`.
+  - v3.0 `acs_kyoto` (`f1390`, 1,392 frames, `pipes=1,313`): `1280x720 mean=38.67`, `bda_exact=559, bda_reloc=0, bda_cr_fb=0, pipe_fail=0, sub_fail=0, hw_queues=4, sync2=1`.
