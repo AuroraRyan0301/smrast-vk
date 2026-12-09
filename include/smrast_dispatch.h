@@ -1,6 +1,8 @@
 // smrast_dispatch.h — SPIR-V Shader Semantic Analysis & Correctness-First Dual-Pipeline Dispatch
 #pragma once
 
+#include "smrast_config.h"
+
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
@@ -109,7 +111,7 @@ static inline SmDispatchDecision sm_evaluate_draw_dispatch_fast(const SmDrawDisp
     // 5-barrier single-draw flushes per frame (12.65 ms/f on AC Shadows) while preserving exact winning-pixel G-Buffer
     // and VT feedback semantics.
     if (mode == SmRasterPathMode::AUTO && in.has_fs && in.fs_sem.has_side_effects()) {
-        static const bool kNoSeEqualBatch = (getenv("SMRAST_NO_SE_EQUAL_BATCH") != nullptr);
+        const bool kNoSeEqualBatch = sm_config().no_se_equal_batch;
         const bool se_equal_prepass_img_ok =
             (!kNoSeEqualBatch && in.equal_prepass_op &&
              in.fs_sem.has_early_fragment_tests && !in.fs_sem.has_fragment_interlock &&

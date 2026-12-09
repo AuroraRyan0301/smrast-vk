@@ -48,7 +48,7 @@ static bool create_buf(SmDevice* dev, VkDeviceSize sz, VkBufferUsageFlags usage,
     bool use_bda = (out_bda != nullptr) && dev->has_bda && (dev->fn.GetBufferDeviceAddress != nullptr);
     if (use_bda) usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     bool want_exp = export_fd && dev->hopper.has_ext_mem_fd &&
-                    (getenv("SMRAST_HOPPER_CLUSTER") != nullptr || getenv("SMRAST_HOPPER_CLUSTER_INIT") != nullptr);
+                    (sm_config().hopper_cluster || sm_config().hopper_cluster_init);
     VkExternalMemoryBufferCreateInfo embci{
         VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr,
         VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
@@ -153,8 +153,7 @@ VkBuffer sm_ensure_blit_scratch(SmDevice* dev, VkDeviceSize min_sz) {
 bool sm_ensure_image_stencil_buf(SmDevice* dev, SmImage* img) {
     if (!img) return false;
     std::lock_guard<std::recursive_mutex> rlk(dev->res_mtx);
-    static const bool kEnableStnLinAlias = (getenv("SMRAST_NO_LINEAR_ALIAS") == nullptr &&
-                                            getenv("SMRAST_NO_STENCIL_ALIAS") == nullptr);
+    const bool kEnableStnLinAlias = (!sm_config().no_linear_alias && !sm_config().no_stencil_alias);
     // v2.0 Zero-Copy Dedicated Linear-Aliased Stencil: bind R32_UINT LINEAR real_stencil_img + stencil_buf
     // onto a single private dedicated VkDeviceMemory (ZERO SyncA2I copies, ZERO COMPUTE<->TRANSFER drains!)
     if (kEnableStnLinAlias && img->stencil_buf == VK_NULL_HANDLE && img->real_stencil_img == VK_NULL_HANDLE &&
@@ -345,7 +344,7 @@ static VkPipeline make_internal_pipe(SmDevice* dev, const char* spv_path, VkPipe
 bool sm_init_raster_engine(SmDevice* dev) {
     auto& R = dev->rast;
     std::string auto_shader_dir;
-    const char* shader_dir = getenv("SMRAST_SHADER_DIR");
+    const char* shader_dir = sm_config().shader_dir.empty() ? nullptr : sm_config().shader_dir.c_str();
     if (!shader_dir || !shader_dir[0]) {
         Dl_info dli{};
         if (dladdr((void*)&sm_init_raster_engine, &dli) && dli.dli_fname && dli.dli_fname[0]) {
@@ -592,8 +591,8 @@ bool sm_init_raster_engine(SmDevice* dev) {
                     : ((dev_vram >= (64ULL << 30)) ? std::min<uint32_t>(16u, SM_MAX_RASTER_SLOTS)
                     : ((dev_vram >= (48ULL << 30)) ? std::min<uint32_t>(8u, SM_MAX_RASTER_SLOTS)
                     : ((dev_vram >= (24ULL << 30)) ? std::min<uint32_t>(4u, SM_MAX_RASTER_SLOTS) : 1u)));
-        if (const char* senv = getenv("SMRAST_NUM_SLOTS"); senv && senv[0]) {
-            R.num_slots = (uint32_t)std::clamp(atoi(senv), 1, (int)SM_MAX_RASTER_SLOTS);
+        if (sm_config().num_slots > 0u) {
+            R.num_slots = std::clamp(sm_config().num_slots, 1u, (uint32_t)SM_MAX_RASTER_SLOTS);
         }
     }
     // Pre-allocate Slot 0: 4.0M verts + 1.8M tris + 1.5M GS-out verts on H20 HBM3; Slots 1..N-1 allocate lazily on demand!
@@ -630,7 +629,7 @@ bool sm_init_raster_engine(SmDevice* dev) {
         dev->fn.GetBufferMemoryRequirements(dev->real_dev, R.dummy_buf, &dmr);
         VkMemoryAllocateFlagsInfo dafi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
         VkMemoryPropertyFlags hv_req  = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        VkMemoryPropertyFlags hv_pref = (getenv("SMRAST_NO_REBAR") == nullptr)
+        VkMemoryPropertyFlags hv_pref = (!sm_config().no_rebar)
                                         ? (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | hv_req) : hv_req;
         VkMemoryAllocateInfo dmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &dafi, dmr.size,
             sm_find_mem_type_prefer(dev->pd, dmr.memoryTypeBits, hv_pref, hv_req)};
@@ -658,7 +657,7 @@ bool sm_init_raster_engine(SmDevice* dev) {
     }
     // v1.4 H20 Full-ReBAR HBM3 Residency: prefer DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT (128 GiB BAR1 -> 4 TB/s HBM3 + 60 MB L2!)
     VkMemoryPropertyFlags hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    VkMemoryPropertyFlags hv_rebar = (getenv("SMRAST_NO_REBAR") == nullptr)
+    VkMemoryPropertyFlags hv_rebar = (!sm_config().no_rebar)
                                      ? (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | hv) : hv;
     // 2 MB (65,536 x 32B) pure DEVICE_LOCAL L2-resident lock-free Seqlock static index-scan cache + 64-chunk GPU snapshot ring!
     if (dev->has_bda) {

@@ -398,8 +398,8 @@ void sm_wsi_blit_to_surface(SmSwapchain* sc, SmImage* img, SmQueue* present_q,
     //    Submit Frame N's GPU->Host DMA copy asynchronously, then wait & XShmPutImage Frame N-1!
     //    Completely hides X11 swizzle/blit + CPU command recording behind GPU compute execution!
     //    v1.6: Only fall back to synchronous wait during actively triggered X-Ray capture frames (g_sm_xray_frames > 0).
-    static const bool kNoPipePresent = (getenv("SMRAST_NO_PIPELINE_PRESENT") != nullptr);
-    static const bool kNoAsyncWsi    = (getenv("SMRAST_NO_ASYNC_WSI") != nullptr);
+    const bool kNoPipePresent = sm_config().no_pipeline_present;
+    const bool kNoAsyncWsi    = sm_config().no_async_wsi;
     bool pipeline_ok = (!kNoPipePresent && sc->images.size() >= 3u &&
                         sc->present_fences[0] && sc->present_fences[1] &&
                         g_sm_xray_frames.load(std::memory_order_relaxed) <= 0);

@@ -28,22 +28,41 @@ SmConfig sm_config_load_from_env() {
 
     // 1. Public Runtime & Device Selection Controls
     if (const char* s = env_nonempty("SMRAST_BACKEND_ICD"))      c.backend_icd = s;
+    if (const char* s = env_nonempty("SMRAST_SHADER_DIR"))       c.shader_dir = s;
     if (const char* s = env_nonempty("SMRAST_SHADER_CACHE_DIR")) c.shader_cache_dir = s;
+    if (const char* s = env_nonempty("SMRAST_PROFILE"))          c.profile = s;
+    if (const char* s = env_nonempty("SMRAST_RASTER_PATH"))      c.raster_path = s;
+    if (const char* s = env_nonempty("SMRAST_HOPPER_PTX"))       c.hopper_ptx = s;
     if (const char* s = env_nonempty("SMRAST_GPU_INDEX"))        c.gpu_index = std::atoi(s);
+    if (const char* s = env_nonempty("SMRAST_FORCE_COMPUTE_QF")) c.force_compute_qf = std::atoi(s);
     if (const char* s = env_nonempty("SMRAST_VRAM_CAP_MB")) {
         long long mb = std::atoll(s);
         if (mb > 0) c.vram_cap_bytes = (uint64_t)mb << 20;
     }
-    c.single_queue   = env_present("SMRAST_SINGLE_QUEUE");
-    c.no_multi_queue = env_present("SMRAST_NO_MULTI_QUEUE");
-    c.allow_bar1_hvv = env_present("SMRAST_ALLOW_BAR1_HVV");
-    c.no_async_dag   = env_present("SMRAST_NO_ASYNC_DAG");
-    c.async_dag      = env_present("SMRAST_ASYNC_DAG") && !c.no_async_dag;
-    c.no_persistent  = env_present("SMRAST_NO_PERSISTENT");
+    if (const char* s = env_nonempty("SMRAST_NUM_SLOTS")) {
+        int v = std::atoi(s);
+        if (v > 0) c.num_slots = (uint32_t)v;
+    }
+    c.single_queue         = env_present("SMRAST_SINGLE_QUEUE");
+    c.no_multi_queue       = env_present("SMRAST_NO_MULTI_QUEUE");
+    c.allow_bar1_hvv       = env_present("SMRAST_ALLOW_BAR1_HVV");
+    c.disable_bda          = env_present("SMRAST_DISABLE_BDA");
+    c.disable_bindless     = env_present("SMRAST_NO_BINDLESS") || env_present("SMRAST_DISABLE_BINDLESS");
+    c.disable_linear_alias = env_present("SMRAST_DISABLE_LINEAR_ALIAS");
+    c.no_rebar             = env_present("SMRAST_NO_REBAR");
+    c.no_stencil_alias     = env_present("SMRAST_NO_STENCIL_ALIAS");
+    c.no_rt                = env_present("SMRAST_NO_RT");
+    c.no_pipeline_present  = env_present("SMRAST_NO_PIPELINE_PRESENT");
+    c.no_async_wsi         = env_present("SMRAST_NO_ASYNC_WSI");
+    c.no_async_dag         = env_present("SMRAST_NO_ASYNC_DAG");
+    c.async_dag            = env_present("SMRAST_ASYNC_DAG") && !c.no_async_dag;
+    c.no_persistent        = env_present("SMRAST_NO_PERSISTENT");
+    c.persistent_wgs_explicit = env_present("SMRAST_PERSISTENT_WGS");
     if (const char* s = env_nonempty("SMRAST_PERSISTENT_WGS")) {
         int v = std::atoi(s);
-        if (v >= 16 && v <= 1024) c.persistent_wgs = (uint32_t)v;
+        if (v >= 16 && v <= 2048) c.persistent_wgs = (uint32_t)v;
     }
+    c.pers_mask_explicit = (env_nonempty("SMRAST_PERS_MASK") != nullptr);
     if (c.no_persistent) {
         c.pers_mask = 0u;
     } else if (const char* s = env_nonempty("SMRAST_PERS_MASK")) {
@@ -78,27 +97,60 @@ SmConfig sm_config_load_from_env() {
         c.xray_min_top_ms = ms;
         c.xray_min_sub_ms = ms;
     }
-    c.m4_inspect = env_present("SMRAST_M4_INSPECT");
-    c.m5_xray    = env_present("SMRAST_M5_XRAY");
-    c.rt_dbg     = env_present("SMRAST_RT_DBG");
+    c.m4_inspect   = env_present("SMRAST_M4_INSPECT");
+    c.m5_xray      = env_present("SMRAST_M5_XRAY");
+    c.rt_dbg       = env_present("SMRAST_RT_DBG");
+    c.hopper_debug = env_present("SMRAST_HOPPER_DEBUG");
 
 #if SMRAST_ENABLE_INTERNAL_KNOBS
     // 3. Internal Feature & Ablation Switches
     c.eager_pipe          = env_present("SMRAST_EAGER_PIPE");
     c.force_a4_lower      = env_present("SMRAST_FORCE_A4_LOWER");
-    c.hopper_cluster      = env_present("SMRAST_HOPPER_CLUSTER");
+    if (const char* s = std::getenv("SMRAST_HOPPER_CLUSTER")) {
+        c.hopper_cluster = true;
+        c.hopper_cluster_eq1 = (std::strcmp(s, "1") == 0);
+    }
     c.hopper_cluster_init = env_present("SMRAST_HOPPER_CLUSTER_INIT");
+    if (const char* s = std::getenv("SMRAST_HOPPER_MEGA_UBER")) {
+        c.hopper_mega_uber = (std::strcmp(s, "1") == 0);
+    }
     if (const char* s = std::getenv("SMRAST_HOPPER_UBER")) {
+        c.hopper_uber_present = true;
         c.hopper_uber = (std::strcmp(s, "1") == 0);
     }
-    c.hopper_no_depth64   = env_present("SMRAST_HOPPER_NO_DEPTH64");
-    c.hopper_no_dpx_bin   = env_present("SMRAST_HOPPER_NO_DPX_BIN");
-    c.hopper_no_fine_v17  = env_present("SMRAST_HOPPER_NO_FINE_V17");
-    c.hopper_no_fused_ip  = env_present("SMRAST_HOPPER_NO_FUSED_IP");
-    c.hopper_no_painter64 = env_present("SMRAST_HOPPER_NO_PAINTER64");
-    c.nanite_ind_blend    = env_present("SMRAST_NANITE_IND_BLEND");
-    c.pipe_stats          = env_present("SMRAST_PIPE_STATS");
-    c.strict_ts_flush     = env_present("SMRAST_STRICT_TS_FLUSH");
+    c.hopper_fip_legacy        = env_present("SMRAST_HOPPER_FIP_LEGACY");
+    c.hopper_fip_multi         = env_present("SMRAST_HOPPER_FIP_MULTI");
+    c.hopper_no_clear          = env_present("SMRAST_HOPPER_NO_CLEAR");
+    c.hopper_no_copy           = env_present("SMRAST_HOPPER_NO_COPY");
+    c.hopper_no_depth          = env_present("SMRAST_HOPPER_NO_DEPTH");
+    c.hopper_no_depth64        = env_present("SMRAST_HOPPER_NO_DEPTH64");
+    c.hopper_no_dpx_bin        = env_present("SMRAST_HOPPER_NO_DPX_BIN");
+    c.hopper_no_fine           = env_present("SMRAST_HOPPER_NO_FINE");
+    c.hopper_no_fine_bpeel     = env_present("SMRAST_HOPPER_NO_FINE_BPEEL");
+    c.hopper_no_fine_bpeel_cont= env_present("SMRAST_HOPPER_NO_FINE_BPEEL_CONT");
+    c.hopper_no_fine_sp        = env_present("SMRAST_HOPPER_NO_FINE_SP");
+    c.hopper_no_fine_sp_cont   = env_present("SMRAST_HOPPER_NO_FINE_SP_CONT");
+    c.hopper_no_fine_stn       = env_present("SMRAST_HOPPER_NO_FINE_STN");
+    c.hopper_no_fine_v17       = env_present("SMRAST_HOPPER_NO_FINE_V17");
+    c.hopper_no_fused_ip       = env_present("SMRAST_HOPPER_NO_FUSED_IP");
+    c.hopper_no_hiz            = env_present("SMRAST_HOPPER_NO_HIZ");
+    c.hopper_no_idx_cache      = env_present("SMRAST_HOPPER_NO_IDX_CACHE");
+    c.hopper_no_m5_cls         = env_present("SMRAST_HOPPER_NO_M5_CLS");
+    c.hopper_no_painter64      = env_present("SMRAST_HOPPER_NO_PAINTER64");
+    c.hopper_no_small_stn      = env_present("SMRAST_HOPPER_NO_SMALL_STN");
+    c.hopper_no_sub_painter    = env_present("SMRAST_HOPPER_NO_SUB_PAINTER");
+    c.hopper_no_uber           = env_present("SMRAST_HOPPER_NO_UBER");
+    c.no_hopper_l2             = env_present("SMRAST_NO_HOPPER_L2");
+    c.discard_ret              = env_present("SMRAST_DISCARD_RET");
+    c.m4_no_qbatch             = env_present("SMRAST_M4_NO_QBATCH");
+    c.q2_planar                = env_present("SMRAST_Q2_PLANAR");
+    c.no_bl_ext                = env_present("SMRAST_NO_BL_EXT");
+    c.no_dead_mrt_slice        = env_present("SMRAST_NO_DEAD_MRT_SLICE");
+    c.no_se_equal_batch        = env_present("SMRAST_NO_SE_EQUAL_BATCH");
+    c.no_trivial_fd            = env_present("SMRAST_NO_TRIVIAL_FD");
+    c.nanite_ind_blend         = env_present("SMRAST_NANITE_IND_BLEND");
+    c.pipe_stats               = env_present("SMRAST_PIPE_STATS");
+    c.strict_ts_flush          = env_present("SMRAST_STRICT_TS_FLUSH");
 
     c.no_alias_rt_linear      = env_present("SMRAST_NO_ALIAS_RT_LINEAR");
     c.no_async_compile        = env_present("SMRAST_NO_ASYNC_COMPILE");
@@ -231,6 +283,31 @@ SmConfig sm_config_load_from_env() {
         int v = std::atoi(s);
         if (v > 0) c.hopper_cluster_max_tris = (uint32_t)v;
     }
+    if (const char* s = env_nonempty("SMRAST_HOPPER_UBER_CTAS")) {
+        int v = std::atoi(s);
+        if (v >= 1) c.hopper_uber_ctas = (uint32_t)v;
+    }
+    if (const char* s = env_nonempty("SMRAST_CURAST_MAX_PX")) {
+        c.curast_max_px = (uint32_t)std::clamp(std::atoi(s), 0, 256);
+    }
+    if (const char* s = env_nonempty("SMRAST_CURAST_DEP_MAX_PX")) {
+        c.curast_dep_max_px = (uint32_t)std::clamp(std::atoi(s), 0, 256);
+    }
+    if (const char* s = env_nonempty("SMRAST_BIG_TRI_TILES")) {
+        c.big_tri_tiles = (uint32_t)std::clamp(std::atoi(s), 1, 256);
+    }
+    if (const char* s = env_nonempty("SMRAST_HOPPER_FIP_1CTA_MAX")) {
+        c.hopper_fip_1cta_max = std::atoi(s);
+    }
+    if (const char* s = env_nonempty("SMRAST_HOPPER_FIP_DPC")) {
+        c.hopper_fip_dpc = std::atoi(s);
+    }
+    if (const char* s = env_nonempty("SMRAST_HOPPER_FINE_CTA_MULT")) {
+        c.hopper_fine_cta_mult = std::clamp(std::atoi(s), 0, 8);
+    }
+    if (const char* s = env_nonempty("SMRAST_HOPPER_OVF_CTA_MULT")) {
+        c.hopper_ovf_cta_mult = std::clamp(std::atoi(s), 0, 8);
+    }
     if (const char* s = env_nonempty("SMRAST_LIGHT_MAX_PAIRS")) {
         c.light_max_pairs = (uint32_t)std::clamp(std::atoi(s), 1, 63);
     }
@@ -278,9 +355,18 @@ std::string sm_config_format_summary(const SmConfig& c) {
     };
 
     add_str("backend_icd", c.backend_icd);
+    add_str("shader_dir", c.shader_dir);
     add_str("shader_cache_dir", c.shader_cache_dir);
+    if (c.profile != def.profile) add_str("profile", c.profile);
+    add_str("raster_path", c.raster_path);
+    add_str("hopper_ptx", c.hopper_ptx);
     add_i32("gpu_index", c.gpu_index, def.gpu_index);
+    add_i32("force_compute_qf", c.force_compute_qf, def.force_compute_qf);
     add_u64("vram_cap_bytes", c.vram_cap_bytes, def.vram_cap_bytes);
+    add_u64("num_slots", c.num_slots, def.num_slots);
+    add_bool("disable_bda", c.disable_bda, def.disable_bda);
+    add_bool("disable_bindless", c.disable_bindless, def.disable_bindless);
+    add_bool("no_rt", c.no_rt, def.no_rt);
     add_bool("single_queue", c.single_queue, def.single_queue);
     add_bool("no_multi_queue", c.no_multi_queue, def.no_multi_queue);
     add_bool("async_dag", c.async_dag, def.async_dag);

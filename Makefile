@@ -11,7 +11,7 @@ CALLLOG_LAYER := $(BUILD_DIR)/libVkLayer_SMRAST_calllog.so
 CALLLOG_LAYER_JSON := $(BUILD_DIR)/VkLayer_SMRAST_calllog.json
 VCLOCK_LIB := $(BUILD_DIR)/libsmrast_vclock.so
 SHADERS := $(BUILD_DIR)/smrast_clear.comp.spv $(BUILD_DIR)/smrast_bin.comp.spv $(BUILD_DIR)/smrast_bin_bda.comp.spv $(BUILD_DIR)/smrast_prim_bin.comp.spv $(BUILD_DIR)/smrast_fine.comp.spv $(BUILD_DIR)/smrast_indirect_prep.comp.spv $(BUILD_DIR)/smrast_mdi_compact.comp.spv $(BUILD_DIR)/smrast_idx_scan.comp.spv $(BUILD_DIR)/smrast_depth_only.comp.spv $(BUILD_DIR)/smrast_blit.comp.spv $(BUILD_DIR)/smrast_hiz_update.comp.spv $(BUILD_DIR)/smrast_xfb.comp.spv $(BUILD_DIR)/smrast_tap_id.comp.spv $(BUILD_DIR)/smrast_qadd.comp.spv $(BUILD_DIR)/smrast_mesh_prep.comp.spv $(BUILD_DIR)/smrast_rt_leaf.comp.spv $(BUILD_DIR)/smrast_rt_morton.comp.spv $(BUILD_DIR)/smrast_rt_sort.comp.spv $(BUILD_DIR)/smrast_rt_lbvh.comp.spv $(BUILD_DIR)/smrast_rt_omm.comp.spv $(BUILD_DIR)/smrast_rt_ind.comp.spv
-SRCS := src/smrast_icd.cpp src/smrast_descriptors.cpp src/smrast_pipelines.cpp src/smrast_batch.cpp src/smrast_cmdbuf.cpp src/smrast_config.cpp src/smrast_batch_plan.cpp src/smrast_raster_engine.cpp src/spirv_lower.cpp src/smrast_wsi.cpp src/smrast_caps.cpp src/smrast_dispatch.cpp src/smrast_tap.cpp src/smrast_calllog.cpp src/smrast_rt.cpp src/smrast_hopper_ptx.cpp src/smrast_hopper_uber.cpp src/smrast_hopper_cluster.cpp src/smrast_hopper_v17.cpp src/smrast_hopper_stencil.cpp src/smrast_hopper_bin.cpp src/smrast_hopper_fine_v17.cpp
+SRCS := src/smrast_icd.cpp src/smrast_descriptors.cpp src/smrast_pipelines.cpp src/smrast_batch.cpp src/smrast_cmdbuf.cpp src/smrast_config.cpp src/smrast_batch_plan.cpp src/smrast_caps_profile.cpp src/smrast_spirv_ir.cpp src/smrast_raster_engine.cpp src/spirv_lower.cpp src/smrast_wsi.cpp src/smrast_caps.cpp src/smrast_dispatch.cpp src/smrast_tap.cpp src/smrast_calllog.cpp src/smrast_rt.cpp src/smrast_hopper_ptx.cpp src/smrast_hopper_uber.cpp src/smrast_hopper_cluster.cpp src/smrast_hopper_v17.cpp src/smrast_hopper_stencil.cpp src/smrast_hopper_bin.cpp src/smrast_hopper_fine_v17.cpp
 OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(SRCS))
 
 all: $(TARGET) $(CALLLOG_LAYER) $(CALLLOG_LAYER_JSON) $(VCLOCK_LIB) $(SHADERS) bench
@@ -19,7 +19,7 @@ all: $(TARGET) $(CALLLOG_LAYER) $(CALLLOG_LAYER_JSON) $(VCLOCK_LIB) $(SHADERS) b
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/%.o: src/%.cpp include/smrast_internal.h include/smrast_icd_internal.h include/smrast_flags.h include/smrast_config.h include/smrast_batch_plan.h include/smrast_caps.h include/smrast_dispatch.h include/smrast_tap.h include/smrast_hopper_ptx.h include/smrast_rt.h include/smrast_calllog.h | $(BUILD_DIR)
+$(BUILD_DIR)/%.o: src/%.cpp include/smrast_internal.h include/smrast_icd_internal.h include/smrast_flags.h include/smrast_config.h include/smrast_batch_plan.h include/smrast_caps.h include/smrast_dispatch.h include/smrast_spirv_ir.h include/smrast_tap.h include/smrast_hopper_ptx.h include/smrast_rt.h include/smrast_calllog.h | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(TARGET): $(OBJS) | $(BUILD_DIR)
@@ -61,8 +61,8 @@ $(BUILD_DIR)/test_rt_sw: bench/test_rt_sw.cpp bench/rt_rayquery.comp | $(BUILD_D
 $(BUILD_DIR)/test_lossless_diff: bench/test_lossless_diff.cpp | $(BUILD_DIR)
 	$(CXX) -O3 -std=c++17 -Wall -Wextra bench/test_lossless_diff.cpp -o $@ -lvulkan -lm
 
-$(BUILD_DIR)/test_audit_hardening: bench/test_audit_hardening.cpp $(BUILD_DIR)/smrast_dispatch.o include/smrast_dispatch.h | $(BUILD_DIR)
-	$(CXX) -O3 -std=c++17 -Iinclude bench/test_audit_hardening.cpp $(BUILD_DIR)/smrast_dispatch.o -o $@ -lvulkan -lm
+$(BUILD_DIR)/test_audit_hardening: bench/test_audit_hardening.cpp $(BUILD_DIR)/smrast_dispatch.o $(BUILD_DIR)/smrast_config.o include/smrast_dispatch.h include/smrast_config.h | $(BUILD_DIR)
+	$(CXX) -O3 -std=c++17 -Iinclude bench/test_audit_hardening.cpp $(BUILD_DIR)/smrast_dispatch.o $(BUILD_DIR)/smrast_config.o -o $@ -lvulkan -lm
 
 $(BUILD_DIR)/test_v16_features: bench/test_v16_features.cpp | $(BUILD_DIR)
 	$(CXX) -O3 -std=c++17 bench/test_v16_features.cpp -o $@ -lvulkan -lm
@@ -122,8 +122,8 @@ $(BUILD_DIR)/test_vk13_game_features: bench/test_vk13_game_features.cpp bench/in
 	$(GLSLANG) -V bench/post.frag -o bench/post.frag.spv
 	$(CXX) -O3 -std=c++17 bench/test_vk13_game_features.cpp -o $@ -lvulkan -lm
 
-UNIT_SRCS := tests/test_unit.cpp src/smrast_config.cpp src/smrast_batch_plan.cpp src/smrast_dispatch.cpp
-UNIT_HDRS := include/smrast_flags.h include/smrast_config.h include/smrast_batch_plan.h include/smrast_dispatch.h tests/doctest.h
+UNIT_SRCS := tests/test_unit.cpp src/smrast_config.cpp src/smrast_batch_plan.cpp src/smrast_dispatch.cpp src/smrast_caps_profile.cpp src/smrast_spirv_ir.cpp
+UNIT_HDRS := include/smrast_flags.h include/smrast_config.h include/smrast_batch_plan.h include/smrast_dispatch.h include/smrast_caps.h include/smrast_spirv_ir.h tests/doctest.h
 
 $(BUILD_DIR)/test_unit: $(UNIT_SRCS) $(UNIT_HDRS) | $(BUILD_DIR)
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror -Wno-unused-const-variable -Iinclude -Itests $(UNIT_SRCS) -o $@

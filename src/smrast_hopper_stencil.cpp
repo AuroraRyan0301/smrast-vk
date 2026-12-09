@@ -2634,7 +2634,7 @@ bool sm_hopper_try_small_stencil_only(SmCommandBuffer* scb,
                                       uint32_t stn_flags) {
     auto* dev = scb->dev;
     auto& H = dev->hopper;
-    static const bool kNoSmallStn = (getenv("SMRAST_HOPPER_NO_SMALL_STN") != nullptr);
+    const bool kNoSmallStn = sm_config().hopper_no_small_stn;
     if (kNoSmallStn || !H.ready || !H.fn_small_stn) return false;
     if ((flags & 0x30000000u) != 0u) return false; // MSAA 2x/4x uses portable GLSL
     if (tri_count == 0u || tri_count > 12u) return false;
@@ -2681,7 +2681,7 @@ bool sm_hopper_try_fine_stencil(SmCommandBuffer* scb,
                                 uint32_t launch_wgs) {
     auto* dev = scb->dev;
     auto& H = dev->hopper;
-    static const bool kNoFineStn = (getenv("SMRAST_HOPPER_NO_FINE_STN") != nullptr);
+    const bool kNoFineStn = sm_config().hopper_no_fine_stn;
     if (kNoFineStn || !H.ready || !H.fn_fine_stn || !H.use_dpx_fine) return false;
     if ((flags & 0x30000000u) != 0u) return false; // MSAA 2x/4x uses portable GLSL
     bool direct_2d = (flags & 32768u) != 0u;
@@ -2746,7 +2746,7 @@ bool sm_hopper_try_deferred_light_fine(SmCommandBuffer* scb,
     if ((((dop_packed & 768u) != 0u) || shade_dtest_mask != 0ULL) && depth_bda == 0) return false;
     if (tx == 0u || ty == 0u) return false;
 
-    static const bool kPersEnvDL = (getenv("SMRAST_PERSISTENT_WGS") != nullptr);
+    const bool kPersEnvDL = sm_config().persistent_wgs_explicit;
     uint32_t cap = kPersEnvDL ? std::max(1u, launch_wgs) : std::max(launch_wgs, H.sm_count * 4u);
     uint32_t gx = std::min<uint32_t>(cap, std::max<uint32_t>(1u, tx * ty));
     const void* params[] = {

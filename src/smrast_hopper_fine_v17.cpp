@@ -3734,7 +3734,7 @@ bool sm_hopper_try_fine_v17(SmCommandBuffer* scb,
                             uint32_t launch_wgs) {
     auto* dev = scb->dev;
     auto& H = dev->hopper;
-    static const bool kNoFineV17 = (getenv("SMRAST_HOPPER_NO_FINE_V17") != nullptr);
+    const bool kNoFineV17 = sm_config().hopper_no_fine_v17;
     if (kNoFineV17 || !H.ready || !H.fn_dpx_fine_v17 || !H.use_dpx_fine) return false;
     if ((flags & 0x30000000u) != 0u) return false; // MSAA 2x/4x uses portable GLSL
     if ((flags2 & 2u) != 0u) return false; // blend_order uses bpeel or Vulkan peel
@@ -3757,14 +3757,8 @@ bool sm_hopper_try_fine_v17(SmCommandBuffer* scb,
         &W, &H_px, &tx, &max_tris_per_tile, &flags, &ty, &min_db, &max_db,
         &flags2, &meta_idx, &stn_front_cfg, &stn_back_cfg, &stn_refs, &stn_flags
     };
-    static const int kFineMultEnv17 = []() -> int {
-        const char* s = getenv("SMRAST_HOPPER_FINE_CTA_MULT");
-        return (s && s[0]) ? std::clamp(atoi(s), 0, 8) : -1;
-    }();
-    static const int kOvfMultEnv17 = []() -> int {
-        const char* s = getenv("SMRAST_HOPPER_OVF_CTA_MULT");
-        return (s && s[0]) ? std::clamp(atoi(s), 1, 8) : 1;
-    }();
+    const int kFineMultEnv17 = sm_config().hopper_fine_cta_mult;
+    const int kOvfMultEnv17 = (sm_config().hopper_ovf_cta_mult >= 1) ? sm_config().hopper_ovf_cta_mult : 1;
     const bool is_ovf_cont = (flags2 & 0x00080000u) != 0u;
     uint32_t mult = (kFineMultEnv17 >= 0) ? (uint32_t)kFineMultEnv17 : ((H.cc_major == 9u) ? 4u : 0u);
     uint32_t cap = is_ovf_cont
@@ -3804,8 +3798,8 @@ bool sm_hopper_try_fine_bpeel(SmCommandBuffer* scb,
                               uint32_t in_hdr_idx) {
     auto* dev = scb->dev;
     auto& H = dev->hopper;
-    static const bool kNoFineBpeel = (getenv("SMRAST_HOPPER_NO_FINE_BPEEL") != nullptr);
-    static const bool kNoFineBpeelCont = (getenv("SMRAST_HOPPER_NO_FINE_BPEEL_CONT") != nullptr);
+    const bool kNoFineBpeel = sm_config().hopper_no_fine_bpeel;
+    const bool kNoFineBpeelCont = sm_config().hopper_no_fine_bpeel_cont;
     if (kNoFineBpeel || !H.ready || !H.fn_dpx_fine_bpeel || !H.use_dpx_fine) return false;
     if ((flags & 0x30000000u) != 0u) return false; // MSAA 2x/4x uses portable GLSL
     uint32_t sp_k = ((flags2 >> 13u) & 7u) | (((flags2 >> 28u) & 1u) << 3u);
@@ -3830,14 +3824,8 @@ bool sm_hopper_try_fine_bpeel(SmCommandBuffer* scb,
         &flags2, &meta_idx, &stn_front_cfg, &stn_back_cfg, &stn_refs, &stn_flags,
         &active_base, &in_hdr_idx
     };
-    static const int kFineMultEnv17 = []() -> int {
-        const char* s = getenv("SMRAST_HOPPER_FINE_CTA_MULT");
-        return (s && s[0]) ? std::clamp(atoi(s), 0, 8) : -1;
-    }();
-    static const int kOvfMultEnv17 = []() -> int {
-        const char* s = getenv("SMRAST_HOPPER_OVF_CTA_MULT");
-        return (s && s[0]) ? std::clamp(atoi(s), 1, 8) : 1;
-    }();
+    const int kFineMultEnv17 = sm_config().hopper_fine_cta_mult;
+    const int kOvfMultEnv17 = (sm_config().hopper_ovf_cta_mult >= 1) ? sm_config().hopper_ovf_cta_mult : 1;
     const bool is_ovf_cont = (flags2 & 0x00080000u) != 0u;
     uint32_t mult = (kFineMultEnv17 >= 0) ? (uint32_t)kFineMultEnv17 : ((H.cc_major == 9u) ? 4u : 0u);
     uint32_t cap = is_ovf_cont
@@ -3866,7 +3854,7 @@ bool sm_hopper_try_m5_bin_cls(SmCommandBuffer* scb,
                               uint32_t launch_wgs) {
     auto* dev = scb->dev;
     auto& H = dev->hopper;
-    static const bool kNoM5ClsPtx = (getenv("SMRAST_HOPPER_NO_M5_CLS") != nullptr);
+    const bool kNoM5ClsPtx = sm_config().hopper_no_m5_cls;
     if (kNoM5ClsPtx || !H.ready || !H.fn_m5_bin_cls || !H.use_dpx_fine) return false;
     if (tris_bda == 0 || tile_counts_bda == 0 || tile_bins_bda == 0 || active_tiles_bda == 0 || disp_cmds_bda == 0) return false;
     if (tx == 0u || ty == 0u) return false;

@@ -1696,10 +1696,7 @@ bool sm_hopper_try_uber_mega_bin_fine(SmCommandBuffer* scb,
     auto* dev = scb->dev;
     auto& H = dev->hopper;
     if (((bin_flags | fine_flags) & 0x10000000u) != 0u) return false;
-    static const bool kEnableMegaUber = []() -> bool {
-        const char* s = getenv("SMRAST_HOPPER_MEGA_UBER");
-        return (s && strcmp(s, "1") == 0);
-    }();
+    const bool kEnableMegaUber = sm_config().hopper_mega_uber;
     uint64_t eff_sync_bda = sync_bda ? sync_bda : H.sync_bda;
     if (!kEnableMegaUber || !H.ready || !H.use_uber_kernel || !H.fn_uber_mega_bf || eff_sync_bda == 0) return false;
     if (K == 0 || clip_verts_bda == 0 || tris_bda == 0 || tile_counts_bda == 0 || tile_bins_bda == 0 ||
@@ -1716,9 +1713,8 @@ bool sm_hopper_try_uber_mega_bin_fine(SmCommandBuffer* scb,
         return false;
 
     uint32_t grid_ctas = std::max(1u, H.sm_count * 2u); // 2 co-resident CTAs/SM guaranteed by .minnctapersm 2 (156 CTAs on H20)!
-    if (const char* uenv = getenv("SMRAST_HOPPER_UBER_CTAS"); uenv && uenv[0]) {
-        int v = atoi(uenv);
-        if (v >= 1 && v <= (int)(H.sm_count * 2u)) grid_ctas = (uint32_t)v;
+    if (sm_config().hopper_uber_ctas >= 1u && sm_config().hopper_uber_ctas <= H.sm_count * 2u) {
+        grid_ctas = sm_config().hopper_uber_ctas;
     }
     const void* params[] = {
         &clip_verts_bda, &tris_bda, &tile_counts_bda, &tile_bins_bda, &vis_bda, &depth_bda,

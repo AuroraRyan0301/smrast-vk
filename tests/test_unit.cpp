@@ -1,12 +1,17 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
+#define SMRAST_CAPS_NO_VULKAN
 #include "smrast_flags.h"
 #include "smrast_config.h"
 #include "smrast_batch_plan.h"
 #include "smrast_dispatch.h"
+#include "smrast_caps.h"
+#include "smrast_spirv_ir.h"
 
 #include <cstdlib>
+#include <cstring>
+#include <string>
 #include <vector>
 
 namespace {
@@ -142,7 +147,11 @@ TEST_CASE("smrast_config: defaults, overrides, and safe clamping") {
         CHECK_EQ(c.gpu_index, 2);
         CHECK_EQ(c.vram_cap_bytes, 4096ULL << 20);
         CHECK_EQ(c.pers_mask, 0x0Fu);
+#if SMRAST_ENABLE_INTERNAL_KNOBS
         CHECK_EQ(c.bin_ctas_per_sm, 16u);
+#else
+        CHECK_EQ(c.bin_ctas_per_sm, 5u);
+#endif
         std::string summary = sm_config_format_summary(c);
         CHECK(summary.find("gpu_index=2") != std::string::npos);
         CHECK(summary.find("pers_mask=15") != std::string::npos);
@@ -160,18 +169,31 @@ TEST_CASE("smrast_config: defaults, overrides, and safe clamping") {
         ScopedEnv spk("SMRAST_NO_OPT_V33_SPK10", "1");
         ScopedEnv v5("SMRAST_NO_OPT_V5", "1");
         SmConfig c = sm_config_load_from_env();
+#if SMRAST_ENABLE_INTERNAL_KNOBS
         CHECK_EQ(c.discard_peels, 6u);
         CHECK_EQ(c.blend_peels, 6u);
         CHECK_EQ(c.mdi_compact_min, 8u);
+#else
+        CHECK_EQ(c.discard_peels, 10u);
+        CHECK_EQ(c.blend_peels, 10u);
+        CHECK_EQ(c.mdi_compact_min, 256u);
+#endif
     }
 
     SUBCASE("NO_SP_OVF zeroes both overflow round budgets") {
         ScopedEnv novf("SMRAST_NO_SP_OVF", "1");
         SmConfig c = sm_config_load_from_env();
+#if SMRAST_ENABLE_INTERNAL_KNOBS
         CHECK_EQ(c.sp_ovf_rounds, 0u);
         CHECK_EQ(c.sp_ovf_blend_rounds, 0u);
         CHECK_EQ(sm_compute_sp_ovf_rounds(10u, false, c), 0u);
         CHECK_EQ(sm_compute_sp_ovf_rounds(10u, true, c), 0u);
+#else
+        CHECK_EQ(c.sp_ovf_rounds, 4u);
+        CHECK_EQ(c.sp_ovf_blend_rounds, 4u);
+        CHECK_EQ(sm_compute_sp_ovf_rounds(10u, false, c), 2u);
+        CHECK_EQ(sm_compute_sp_ovf_rounds(10u, true, c), 2u);
+#endif
     }
 }
 
@@ -388,4 +410,438 @@ TEST_CASE("smrast_dispatch: SPIR-V fragment analyzer and safety fallback rules")
         CHECK(dec_ref.use_reference_path);
         CHECK_EQ((uint32_t)dec_ref.reason, (uint32_t)SmDispatchFallbackReason::FORCED_REFERENCE);
     }
+}
+
+// ============================================================================
+// 6. Pure Draw Flag Builder (sm_build_draw_flags)
+// ============================================================================
+TEST_CASE("smrast_batch_plan: sm_build_draw_flags bit-exact matrix") {
+    SUBCASE("basic opaque reverse-Z draw with D32 float depth bias and MSAA 4x") {
+        SmDrawFlagInput in{};
+        in.cull_back = true;
+        in.front_cw = true;
+        in.depth_test = true;
+        in.has_depth_img = true;
+        in.depth_op = SM_CMP_GREATER;
+        in.bin_topo_code = 0u;
+        in.depth_clip = false;
+        in.depth_bias_active = true;
+        in.dbias_repr = SmDepthBiasReprKind::LEAST_REP_FORMAT;
+        in.depth_fmt = SmDepthFormatKind::FLOAT32;
+        in.use_prebin_hiz = true;
+        in.depth_bounds_en = true;
+        in.pass_msaa = 4u;
+        in.pass_msaa_2x = false;
+
+        auto out = sm_build_draw_flags(in);
+        CHECK((out.rflags & SM_RFLAG_CULL_BACK) != 0u);
+        CHECK((out.rflags & SM_RFLAG_CULL_FRONT) == 0u);
+        CHECK((out.rflags & SM_RFLAG_FRONT_CW) != 0u);
+        CHECK(sm_rflag_has_depth_test(out.rflags));
+        CHECK_EQ(sm_rflag_depth_op(out.rflags), SM_CMP_GREATER);
+        CHECK((out.rflags & SM_RFLAG_NO_DEPTH_CLIP) != 0u);
+        CHECK((out.rflags & SM_RFLAG_DEPTH_BIAS) != 0u);
+        CHECK((out.rflags & SM_RFLAG_DBIAS_D32_FLOAT) != 0u);
+        CHECK((out.rflags & SM_RFLAG_DBIAS_D16_UNORM) == 0u);
+        CHECK((out.rflags & SM_RFLAG_USE_PREBIN_HIZ) != 0u);
+        CHECK((out.rflags & SM_RFLAG_DEPTH_BOUNDS_EN) != 0u);
+        CHECK(sm_rflag_has_msaa(out.rflags));
+        CHECK_FALSE(sm_rflag_is_msaa_2x(out.rflags));
+        CHECK((out.rflags2 & SM_BIN_F2_DEPTH_BOUNDS_EN) != 0u);
+        CHECK_EQ(out.fine_rflags2, 0u);
+    }
+
+    SUBCASE("stencil dfail suppresses early depth test bit; FORCE_UNORM D16 vs FLOAT dbias") {
+        SmDrawFlagInput in{};
+        in.depth_test = true;
+        in.needs_stencil_dfail = true;
+        in.has_depth_img = true;
+        in.depth_bias_active = true;
+        in.dbias_repr = SmDepthBiasReprKind::FORCE_UNORM;
+        in.depth_fmt = SmDepthFormatKind::UNORM16;
+        in.pass_msaa = 2u;
+        in.pass_msaa_2x = true;
+
+        auto out = sm_build_draw_flags(in);
+        CHECK_FALSE(sm_rflag_has_depth_test(out.rflags));
+        CHECK_EQ(out.rflags & SM_RFLAG_DBIAS_REP_FLOAT, SM_RFLAG_DBIAS_D16_UNORM);
+        CHECK(sm_rflag_is_msaa_2x(out.rflags));
+
+        in.dbias_repr = SmDepthBiasReprKind::FLOAT;
+        auto out_f = sm_build_draw_flags(in);
+        CHECK_EQ(out_f.rflags & SM_RFLAG_DBIAS_REP_FLOAT, SM_RFLAG_DBIAS_REP_FLOAT);
+    }
+
+    SUBCASE("bin flags2 clip/cull distances, late-Z, topology bit3, lines, conservative raster") {
+        SmDrawFlagInput in{};
+        in.bin_topo_code = 10u; // bit3=1, low3=2
+        in.last_provoking_vertex = true;
+        in.indexed = true;
+        in.prim_restart = true;
+        in.vs_writes_clip_dist = true;
+        in.vs_clip_count = 4u;
+        in.vs_writes_cull_dist = true;
+        in.vs_cull_count = 2u;
+        in.use_late_z = true;
+        in.blend_peel = true;
+        in.poly_non_fill = true;
+        in.poly_is_line = true;
+        in.gs_or_mesh_prim_id = true;
+        in.is_line_draw = true;
+        in.line_mode = 2u;
+        in.line_stipple_en = true;
+        in.cons_pad = 3u;
+
+        auto out = sm_build_draw_flags(in);
+        CHECK_EQ((out.rflags & SM_RFLAG_TOPO_MASK) >> SM_RFLAG_TOPO_SHIFT, 2u);
+        CHECK((out.rflags2 & SM_BIN_F2_TOPO_BIT3) != 0u);
+        CHECK((out.rflags2 & SM_BIN_F2_LAST_PV) != 0u);
+        CHECK((out.rflags2 & SM_BIN_F2_PRIM_RESTART) != 0u);
+        CHECK((out.rflags2 & SM_BIN_F2_HAS_CLIP_DIST) != 0u);
+        CHECK_EQ((out.rflags2 >> SM_BIN_F2_CLIP_CNT_SHIFT) & 7u, 3u); // count-1
+        CHECK((out.rflags2 & SM_BIN_F2_HAS_CULL_DIST) != 0u);
+        CHECK_EQ((out.rflags2 >> SM_BIN_F2_CULL_CNT_SHIFT) & 7u, 1u); // count-1
+        CHECK((out.rflags2 & SM_BIN_F2_LATE_Z) != 0u);
+        CHECK((out.rflags2 & SM_BIN_F2_NO_CURAST_BYPASS) != 0u);
+        CHECK((out.rflags2 & SM_BIN_F2_POLY_LINE) != 0u);
+        CHECK((out.rflags2 & SM_BIN_F2_GS_PRIM_ID) != 0u);
+        CHECK_EQ((out.rflags2 >> SM_BIN_F2_LINE_MODE_SHIFT) & 3u, 2u);
+        CHECK((out.rflags2 & SM_BIN_F2_LINE_STIPPLE_EN) != 0u);
+        CHECK_EQ((out.rflags2 >> SM_BIN_F2_CONS_PAD_SHIFT) & 3u, 3u);
+        CHECK_EQ(out.fine_rflags2, SM_FINE_F2_LATE_Z);
+    }
+}
+
+// ============================================================================
+// 7. Cross-Vendor Capability Probe & Profile Matrix (smrast_caps)
+// ============================================================================
+TEST_CASE("smrast_caps: vendor classification, queue selection, and profile matrix") {
+    SUBCASE("vendor classification across NVIDIA, AMD, Intel, and Generic") {
+        CHECK(sm_classify_vendor(0x10DEu, "NVIDIA H20") == SmVendorClass::NVIDIA_HOPPER);
+        CHECK(sm_classify_vendor(0x10DEu, "NVIDIA H100 80GB HBM3") == SmVendorClass::NVIDIA_HOPPER);
+        CHECK(sm_classify_vendor(0x10DEu, "NVIDIA H200") == SmVendorClass::NVIDIA_HOPPER);
+        CHECK(sm_classify_vendor(0x10DEu, "NVIDIA GeForce RTX 5090") == SmVendorClass::NVIDIA_GENERIC);
+        CHECK(sm_classify_vendor(0x1002u, "AMD Instinct MI300X") == SmVendorClass::AMD_CDNA);
+        CHECK(sm_classify_vendor(0x1002u, "AMD Radeon RX 7900 XTX") == SmVendorClass::AMD_RDNA);
+        CHECK(sm_classify_vendor(0x8086u, "Intel(R) Arc(tm) A770") == SmVendorClass::INTEL_ARC);
+        CHECK(sm_classify_vendor(0x9999u, "Unknown Accelerator") == SmVendorClass::GENERIC);
+        CHECK_EQ(std::string(sm_vendor_class_name(SmVendorClass::NVIDIA_HOPPER)), "nvidia-hopper");
+        CHECK_EQ(std::string(sm_vendor_class_name(SmVendorClass::AMD_CDNA)), "amd-cdna");
+    }
+
+    SUBCASE("queue family selection prefers dedicated compute and honors valid forced override") {
+        SmQueueFamilyDesc qfs[3] = {
+            {0x01u | 0x02u | 0x08u, 16u}, // QF 0: Graphics+Compute+Sparse
+            {0x04u, 2u},                  // QF 1: Transfer only
+            {0x02u | 0x08u, 8u},          // QF 2: Dedicated Compute+Sparse
+        };
+        auto sel_auto = sm_select_compute_queue_family(qfs, 3u, -1);
+        CHECK_EQ(sel_auto.compute_qf, 2u);
+        CHECK_EQ(sel_auto.compute_qcount, 8u);
+        CHECK(sel_auto.compute_qf_is_dedicated);
+        CHECK(sel_auto.has_sparse_binding);
+
+        // Forced QF 0 (valid compute) overrides dedicated preference
+        auto sel_f0 = sm_select_compute_queue_family(qfs, 3u, 0);
+        CHECK_EQ(sel_f0.compute_qf, 0u);
+        CHECK_FALSE(sel_f0.compute_qf_is_dedicated);
+
+        // Forced QF 1 (transfer-only, no compute bit) falls back safely to auto
+        auto sel_f1 = sm_select_compute_queue_family(qfs, 3u, 1);
+        CHECK_EQ(sel_f1.compute_qf, 2u);
+        CHECK(sel_f1.compute_qf_is_dedicated);
+    }
+
+    SUBCASE("auto profile selection and capability gating across GPU classes") {
+        SmConfig cfg{};
+        SmDeviceCapabilities caps{};
+        caps.has_buffer_device_address = true;
+        caps.has_descriptor_indexing = true;
+        caps.has_runtime_descriptor_array = true;
+        caps.has_nonuniform_indexing = true;
+
+        // H20 vs H100 vs H200
+        caps.vendor_id = 0x10DEu;
+        caps.raw_device_name = "NVIDIA H20";
+        caps.vendor_class = sm_classify_vendor(caps.vendor_id, caps.raw_device_name);
+        caps.subgroup_size = 32u;
+        auto p_h20 = sm_build_backend_profile(caps, cfg);
+        CHECK_EQ(p_h20.profile_name, "nvidia-h20");
+        CHECK_EQ(p_h20.persistent_wgs, 312u);
+        CHECK(p_h20.disable_bar1_hvv);
+        CHECK(p_h20.enable_hopper_gcc_wa);
+        CHECK(p_h20.enable_wave64_elect_sanitizer);
+        CHECK(p_h20.enable_bda);
+        CHECK(p_h20.enable_bindless);
+
+        caps.raw_device_name = "NVIDIA H200";
+        auto p_h200 = sm_build_backend_profile(caps, cfg);
+        CHECK_EQ(p_h200.profile_name, "nvidia-h100");
+        CHECK_EQ(p_h200.persistent_wgs, 528u);
+
+        // AMD MI300X native Wave64 disables Warp32 ITS sanitizer
+        caps.vendor_id = 0x1002u;
+        caps.raw_device_name = "AMD Instinct MI300X";
+        caps.vendor_class = sm_classify_vendor(caps.vendor_id, caps.raw_device_name);
+        caps.subgroup_size = 64u;
+        auto p_mi = sm_build_backend_profile(caps, cfg);
+        CHECK_EQ(p_mi.profile_name, "amd-mi300x");
+        CHECK_EQ(p_mi.persistent_wgs, 304u);
+        CHECK_FALSE(p_mi.disable_bar1_hvv);
+        CHECK_FALSE(p_mi.enable_hopper_gcc_wa);
+        CHECK_FALSE(p_mi.enable_wave64_elect_sanitizer);
+
+        // Missing BDA disables BOTH BDA and bindless
+        caps.has_buffer_device_address = false;
+        auto p_nobda = sm_build_backend_profile(caps, cfg);
+        CHECK_FALSE(p_nobda.enable_bda);
+        CHECK_FALSE(p_nobda.enable_bindless);
+
+        // Missing nonuniform indexing disables bindless while keeping BDA
+        caps.has_buffer_device_address = true;
+        caps.has_nonuniform_indexing = false;
+        auto p_nobl = sm_build_backend_profile(caps, cfg);
+        CHECK(p_nobl.enable_bda);
+        CHECK_FALSE(p_nobl.enable_bindless);
+
+        // Explicit config overrides
+        cfg.profile = "rtx";
+        cfg.persistent_wgs = 192u;
+        cfg.no_persistent = true;
+        auto p_ov = sm_build_backend_profile(caps, cfg);
+        CHECK_EQ(p_ov.profile_name, "nvidia-rtx");
+        CHECK_EQ(p_ov.persistent_wgs, 192u);
+        CHECK_FALSE(p_ov.enable_persistent_ws);
+        CHECK_EQ(p_ov.default_pers_mask, 0u);
+    }
+}
+
+// ============================================================================
+// 8. Pure SPIR-V Binary IR Passes & Reflection (smrast_spirv_ir)
+// ============================================================================
+TEST_CASE("smrast_spirv_ir: binary IR transforms, BuiltIn reflection, and fail-closed gates") {
+    SUBCASE("malformed and truncated streams fail closed safely") {
+        std::vector<uint32_t> empty;
+        CHECK_FALSE(sm_spirv_validate_stream(empty));
+        CHECK_FALSE(sm_spirv_reflect_builtins(empty).valid);
+        CHECK_FALSE(sm_spirv_vs_fused_quad_safe(empty));
+        CHECK_EQ(sm_spirv_nop_color_output_stores(empty, true, 0u, 8u, true), 0u);
+
+        std::vector<uint32_t> bad_wc = {SM_SPIRV_MAGIC, 0x00010500u, 0u, 16u, 0u, (10u << 16u) | 17u};
+        CHECK_FALSE(sm_spirv_validate_stream(bad_wc));
+        CHECK_FALSE(sm_spirv_reflect_builtins(bad_wc).valid);
+        sm_strip_explicit_lod_bias(bad_wc); // must not crash
+        sm_sink_op_sampled_image(bad_wc);   // must not crash
+    }
+
+    SUBCASE("sm_spirv_reflect_builtins ignores unused gl_PerVertex members and detects accessed Clip/Cull") {
+        SpvBuilder b;
+        // %1 = void, %2 = func(), %3 = float, %4 = vec4, %5 = uint, %6 = const 0, %7 = const 1, %8 = const 2, %9 = const 3, %10 = const 4
+        b.emit(19, {1u});               // OpTypeVoid
+        b.emit(33, {2u, 1u});           // OpTypeFunction
+        b.emit(22, {3u, 32u});          // OpTypeFloat 32
+        b.emit(23, {4u, 3u, 4u});       // OpTypeVector float 4
+        b.emit(21, {5u, 32u, 0u});      // OpTypeInt 32 0
+        b.emit(43, {5u, 6u, 0u});       // const 0
+        b.emit(43, {5u, 7u, 1u});       // const 1
+        b.emit(43, {5u, 8u, 2u});       // const 2
+        b.emit(43, {5u, 9u, 3u});       // const 3
+        b.emit(43, {5u, 10u, 4u});      // const 4
+        b.emit(28, {11u, 3u, 10u});     // %11 = float[4]
+        b.emit(28, {12u, 3u, 8u});      // %12 = float[2]
+        b.emit(30, {13u, 4u, 3u, 11u, 12u}); // %13 = struct gl_PerVertex { vec4 Pos, float PointSize, float Clip[4], float Cull[2] }
+        b.emit(72, {13u, 0u, 11u, 0u}); // MemberDecorate Position
+        b.emit(72, {13u, 1u, 11u, 1u}); // MemberDecorate PointSize
+        b.emit(72, {13u, 2u, 11u, 3u}); // MemberDecorate ClipDistance
+        b.emit(72, {13u, 3u, 11u, 4u}); // MemberDecorate CullDistance
+        b.emit(32, {14u, 3u, 13u});     // ptr Output gl_PerVertex
+        b.emit(32, {15u, 3u, 4u});      // ptr Output vec4
+        b.emit(32, {16u, 3u, 3u});      // ptr Output float
+        b.emit(59, {14u, 17u, 3u});     // %17 = OpVariable Output gl_PerVertex
+
+        // Function accessing ONLY member 0 (Position)
+        b.emit(54, {1u, 20u, 0u, 2u});  // OpFunction
+        b.emit(248, {21u});             // OpLabel
+        b.emit(65, {15u, 22u, 17u, 6u});// OpAccessChain %17[0] (Position)
+        b.emit(253, {});                // OpReturn
+        b.emit(56, {});                 // OpFunctionEnd
+
+        auto bi0 = sm_spirv_reflect_builtins(b.words);
+        CHECK(bi0.valid);
+        CHECK_FALSE(bi0.uses_point_size);
+        CHECK_FALSE(bi0.uses_clip_distance);
+        CHECK_FALSE(bi0.uses_cull_distance);
+        CHECK_EQ(bi0.clip_distance_len, 0u);
+        CHECK_EQ(bi0.cull_distance_len, 0u);
+        CHECK_FALSE(bi0.uses_push_constant);
+
+        // Now append a second function accessing ClipDistance (member 2) & CullDistance (member 3)
+        b.emit(54, {1u, 30u, 0u, 2u});
+        b.emit(248, {31u});
+        b.emit(65, {16u, 32u, 17u, 8u, 6u}); // %17[2][0] -> ClipDistance[4]
+        b.emit(65, {16u, 33u, 17u, 9u, 6u}); // %17[3][0] -> CullDistance[2]
+        b.emit(253, {});
+        b.emit(56, {});
+
+        auto bi1 = sm_spirv_reflect_builtins(b.words);
+        CHECK(bi1.valid);
+        CHECK_FALSE(bi1.uses_point_size);
+        CHECK(bi1.uses_clip_distance);
+        CHECK(bi1.uses_cull_distance);
+        CHECK_EQ(bi1.clip_distance_len, 4u);
+        CHECK_EQ(bi1.cull_distance_len, 2u);
+    }
+
+    SUBCASE("sm_spirv_reflect_builtins distinguishes GS Input PrimitiveId vs Output PrimitiveId & detects Interlock/Push") {
+        SpvBuilder b;
+        b.emit(19, {1u});
+        b.emit(33, {2u, 1u});
+        b.emit(21, {3u, 32u, 1u});      // int
+        b.emit(32, {4u, 1u, 3u});       // ptr Input int
+        b.emit(32, {5u, 3u, 3u});       // ptr Output int
+        b.emit(32, {6u, 9u, 3u});       // ptr PushConstant int
+        b.emit(71, {10u, 11u, 7u});     // Decorate %10 BuiltIn PrimitiveId
+        b.emit(71, {11u, 11u, 7u});     // Decorate %11 BuiltIn PrimitiveId
+        b.emit(59, {4u, 10u, 1u});      // %10 = Input PrimitiveId (gl_PrimitiveIDIn)
+        b.emit(59, {5u, 11u, 3u});      // %11 = Output PrimitiveId (gl_PrimitiveID)
+        b.emit(59, {6u, 12u, 9u});      // %12 = PushConstant
+        b.emit(54, {1u, 20u, 0u, 2u});
+        b.emit(248, {21u});
+        b.emit(61, {3u, 22u, 10u});     // OpLoad %10 (Input only!)
+        b.emit(5364, {});               // OpBeginInvocationInterlockEXT
+        b.emit(253, {});
+        b.emit(56, {});
+
+        auto bi_in = sm_spirv_reflect_builtins(b.words);
+        CHECK(bi_in.uses_primitive_id);
+        CHECK_FALSE(bi_in.writes_primitive_id);
+        CHECK(bi_in.uses_push_constant);
+        CHECK(bi_in.uses_invocation_interlock);
+
+        // Now write Output %11 in another function
+        b.emit(54, {1u, 30u, 0u, 2u});
+        b.emit(248, {31u});
+        b.emit(62, {11u, 22u});         // OpStore %11
+        b.emit(253, {});
+        b.emit(56, {});
+        auto bi_out = sm_spirv_reflect_builtins(b.words);
+        CHECK(bi_out.writes_primitive_id);
+    }
+
+    SUBCASE("sm_strip_explicit_lod_bias strips Bias bit from ExplicitLod only") {
+        SpvBuilder b;
+        // OpImageSampleExplicitLod (88): %res_ty %res %sampled %coord ImageOperands=0x3 (Bias|Lod) %bias %lod
+        b.emit(88, {1u, 2u, 3u, 4u, 0x3u, 5u, 6u});
+        // OpImageSampleImplicitLod (87): %res_ty %res %sampled %coord ImageOperands=0x1 (Bias) %bias
+        b.emit(87, {1u, 7u, 3u, 4u, 0x1u, 5u});
+        sm_strip_explicit_lod_bias(b.words);
+        CHECK(sm_spirv_validate_stream(b.words));
+        // First instruction should have wc=7 (dropped %bias), mask=0x2 (Lod), operand=%6
+        CHECK_EQ(b.words[5] >> 16, 7u);
+        CHECK_EQ(b.words[5] & 0xFFFFu, 88u);
+        CHECK_EQ(b.words[10], 0x2u);
+        CHECK_EQ(b.words[11], 6u);
+        // Second instruction (ImplicitLod) must keep Bias=0x1 intact
+        CHECK_EQ(b.words[12] & 0xFFFFu, 87u);
+        CHECK_EQ(b.words[17], 0x1u);
+    }
+
+    SUBCASE("sm_parse_spv_local_size_raw resolves LocalSizeId with SpecConstant overrides") {
+        SpvBuilder b;
+        b.emit(71, {10u, 1u, 0u}); // SpecId 0 on %10
+        b.emit(71, {11u, 1u, 1u}); // SpecId 1 on %11
+        b.emit(50, {1u, 10u, 8u}); // OpSpecConstant %10 = default 8
+        b.emit(50, {1u, 11u, 4u}); // OpSpecConstant %11 = default 4
+        b.emit(43, {1u, 12u, 1u}); // OpConstant %12 = 1
+        b.emit(331, {2u, 38u, 10u, 11u, 12u}); // OpExecutionModeId LocalSizeId %10 %11 %12
+
+        uint32_t lx = 1u, ly = 1u, lz = 1u;
+        sm_parse_spv_local_size_raw(b.words, nullptr, 0u, nullptr, 0u, lx, ly, lz);
+        CHECK_EQ(lx, 8u); CHECK_EQ(ly, 4u); CHECK_EQ(lz, 1u);
+
+        uint32_t spec_vals[2] = {32u, 2u};
+        SmSpirvSpecMapEntry entries[2] = {{0u, 0u, 4u}, {1u, 4u, 4u}};
+        sm_parse_spv_local_size_raw(b.words, entries, 2u, spec_vals, sizeof(spec_vals), lx, ly, lz);
+        CHECK_EQ(lx, 32u); CHECK_EQ(ly, 2u); CHECK_EQ(lz, 1u);
+    }
+
+    SUBCASE("sm_spirv_nop_color_output_stores slices dead MRT and alpha-test while preserving BuiltIns") {
+        SpvBuilder b;
+        b.emit(22, {3u, 32u});      // float
+        b.emit(23, {4u, 3u, 4u});   // vec4
+        b.emit(32, {5u, 3u, 4u});   // ptr Output vec4
+        b.emit(32, {6u, 3u, 3u});   // ptr Output float
+        b.emit(71, {10u, 30u, 0u}); // %10 Location 0 (active)
+        b.emit(71, {11u, 30u, 1u}); // %11 Location 1 (dead MRT)
+        b.emit(71, {12u, 11u, 22u});// %12 BuiltIn FragDepth
+        b.emit(59, {5u, 10u, 3u});  // %10 Output vec4
+        b.emit(59, {5u, 11u, 3u});  // %11 Output vec4
+        b.emit(59, {6u, 12u, 3u});  // %12 Output float (BuiltIn)
+        b.emit(62, {10u, 20u});     // OpStore %10
+        b.emit(62, {11u, 21u});     // OpStore %11
+        b.emit(62, {12u, 22u});     // OpStore %12 (FragDepth)
+        b.emit(252, {});            // OpKill
+
+        // Dead-MRT slice with only Location 0 active (mask = 0x1): should NOP only store to %11
+        std::vector<uint32_t> spv_mrt = b.words;
+        CHECK_EQ(sm_spirv_nop_color_output_stores(spv_mrt, false, 0x1u, 8u, false), 1u);
+        CHECK(sm_spirv_validate_stream(spv_mrt));
+
+        // Alpha-test slice (all_color_outputs=true, require_kill=true): should NOP stores to %10 and %11, NOT %12
+        std::vector<uint32_t> spv_m5 = b.words;
+        CHECK_EQ(sm_spirv_nop_color_output_stores(spv_m5, true, 0u, 8u, true), 2u);
+        CHECK(sm_spirv_validate_stream(spv_m5));
+
+        // Fail-closed: if %11 is OpLoad-ed, neither pass may strip its store
+        b.emit(61, {4u, 25u, 11u}); // OpLoad %11
+        std::vector<uint32_t> spv_safe = b.words;
+        CHECK_EQ(sm_spirv_nop_color_output_stores(spv_safe, false, 0x1u, 8u, false), 0u);
+    }
+
+    SUBCASE("sm_spirv_vs_fused_quad_safe rejects texture reads and side effects") {
+        SpvBuilder pure_vs;
+        pure_vs.emit(19, {1u});
+        pure_vs.emit(253, {});
+        CHECK(sm_spirv_vs_fused_quad_safe(pure_vs.words));
+
+        SpvBuilder tex_vs = pure_vs;
+        tex_vs.emit(88, {1u, 2u, 3u, 4u}); // OpImageSampleExplicitLod
+        CHECK_FALSE(sm_spirv_vs_fused_quad_safe(tex_vs.words));
+
+        SpvBuilder atomic_vs = pure_vs;
+        atomic_vs.emit(234, {1u, 2u, 3u, 4u, 5u, 6u}); // OpAtomicIAdd
+        CHECK_FALSE(sm_spirv_vs_fused_quad_safe(atomic_vs.words));
+    }
+}
+
+// ============================================================================
+// 9. Expanded SmConfig Coverage (Caps, SPIR-V, Hopper PTX)
+// ============================================================================
+TEST_CASE("smrast_config: caps, SPIR-V, and Hopper PTX centralized overrides") {
+    ScopedEnv e1("SMRAST_PROFILE", "mi300x");
+    ScopedEnv e2("SMRAST_FORCE_COMPUTE_QF", "3");
+    ScopedEnv e3("SMRAST_DISABLE_BDA", "1");
+    ScopedEnv e4("SMRAST_NO_BINDLESS", "1");
+    ScopedEnv e5("SMRAST_HOPPER_PTX", "0");
+    ScopedEnv e6("SMRAST_CURAST_MAX_PX", "500");         // clamped to 256
+    ScopedEnv e7("SMRAST_HOPPER_FINE_CTA_MULT", "99");   // clamped to 8
+    ScopedEnv e8("SMRAST_NO_DEAD_MRT_SLICE", "1");
+    ScopedEnv e9("SMRAST_NO_RT", "1");
+
+    SmConfig c = sm_config_load_from_env();
+    CHECK_EQ(c.profile, "mi300x");
+    CHECK_EQ(c.force_compute_qf, 3);
+    CHECK(c.disable_bda);
+    CHECK(c.disable_bindless);
+    CHECK_EQ(c.hopper_ptx, "0");
+    CHECK(c.no_rt);
+#if SMRAST_ENABLE_INTERNAL_KNOBS
+    CHECK_EQ(c.curast_max_px, 256u);
+    CHECK_EQ(c.hopper_fine_cta_mult, 8);
+    CHECK(c.no_dead_mrt_slice);
+#else
+    CHECK_EQ(c.curast_max_px, 32u);
+    CHECK_EQ(c.hopper_fine_cta_mult, -1);
+    CHECK_FALSE(c.no_dead_mrt_slice);
+#endif
 }

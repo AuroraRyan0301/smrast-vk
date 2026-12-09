@@ -1180,12 +1180,9 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_FreeDescriptorSets(VkDevice d, VkDescriptorPoo
     }
     return dev->fn.FreeDescriptorSets(dev->real_dev, p, n, s);
 }
-VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t wc, const VkWriteDescriptorSet* ws, uint32_t cc, const VkCopyDescriptorSet* cs) {
-    auto* dev = reinterpret_cast<SmDevice*>(d);
-    static const bool kOptV7 = (!sm_config().no_opt_v7);
-    // DX12 Opt Pack v7.2: Ultra-fast zero-stack-frame early exit for pure vkCopyDescriptorSets (wc==0, cc>0),
-    // which is 99.5% of vkd3d-proton descriptor heap traffic (16k+ calls/frame)!
-    if (__builtin_expect(wc == 0u && cc > 0u && cs != nullptr && kOptV7 && !g_sm_calllog_enabled, 1)) {
+// DX12 Opt Pack v7.2: Ultra-fast zero-stack-frame early exit for pure vkCopyDescriptorSets (wc==0, cc>0),
+// which is 99.5% of vkd3d-proton descriptor heap traffic (16k+ calls/frame)!
+static bool sm_update_ds_try_copy_only_fast(SmDevice* dev, uint32_t cc, const VkCopyDescriptorSet* cs) {
         const bool has_bl = dev->rast.has_bindless;
         bool all_noop = true;
         VkDescriptorSet c_last_src = VK_NULL_HANDLE, c_last_dst = VK_NULL_HANDLE;
@@ -1238,12 +1235,14 @@ VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t wc, cons
             } else {
                 dev->fn.UpdateDescriptorSets(dev->real_dev, 0u, nullptr, cc, cs);
             }
-            return;
+            return true;
         }
-    }
-    // Opt 12.1 + Opt 15.0b: Zero-25KB-stack-frame & zero-mutex fast path for DX12 bindless heap writes
-    // (wc in 1..16, cc==0, descriptorCount==1, dstArrayElement>0 targeting overflowed bindless heaps!)
-    if (__builtin_expect(wc >= 1u && wc <= 16u && cc == 0u && ws != nullptr && kOptV7 && !g_sm_calllog_enabled, 1)) {
+    return false;
+}
+
+// Opt 12.1 + Opt 15.0b: Zero-25KB-stack-frame & zero-mutex fast path for DX12 bindless heap writes
+// (wc in 1..16, cc==0, descriptorCount==1, dstArrayElement>0 targeting overflowed bindless heaps!)
+static bool sm_update_ds_try_bindless16_fast(SmDevice* dev, uint32_t wc, const VkWriteDescriptorSet* ws) {
         bool all_b_ok = true;
         VkWriteDescriptorSet mws16[16];
         VkDescriptorImageInfo iis16[16];
@@ -1318,28 +1317,31 @@ VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t wc, cons
             } else {
                 dev->fn.UpdateDescriptorSets(dev->real_dev, wc, mws16, 0u, nullptr);
             }
-            return;
+            return true;
         }
-    }
-    SmCpuScope _cs_uds(g_sm_cpu_prof.upd_ds_ns, &g_sm_cpu_prof.upd_ds_n);
-    if (__builtin_expect(g_sm_calllog_enabled, 0) && ((wc > 0 && ws) || (cc > 0 && cs))) sm_calllog_on_update_ds(wc, ws, cc, cs);
-    const bool any_ubo_arr = dev->has_ubo_arr_sets.load(std::memory_order_acquire);
-    // 1-entry local cache over lock-free seqlock SmDsFastCache (coalesces repeated writes to same heap DS)
+    return false;
+}
+
+struct SmDsLookupCtx {
+    SmDevice* dev = nullptr;
+    bool kOptV7 = true;
+    bool any_ubo_arr = false;
     VkDescriptorSet lf_ds = VK_NULL_HANDLE;
     int lf_res = -1;
     uint32_t lf_flags = 0u;
     uint64_t lf_pmask = 0ULL;
     bool lf_ubo_ex = false, lf_stor_ex = false;
-    auto fast_get = [&](VkDescriptorSet ds) -> uint32_t {
+
+    uint32_t fast_get(VkDescriptorSet ds) {
         if (!kOptV7) return 0u;
         if (ds != lf_ds) {
             lf_ds = ds;
             lf_res = sm_ds_fast_lookup(dev, ds, lf_flags, lf_pmask, lf_ubo_ex, lf_stor_ex);
         }
         return (lf_res == 1) ? lf_flags : 0u;
-    };
-    // Helper: check if (dstSet, dstBinding) is a promoted bindless/mutable UBO array -> STORAGE_BUFFER
-    auto is_promoted_ubo_binding = [&](VkDescriptorSet ds, uint32_t b) -> bool {
+    }
+
+    bool is_promoted_ubo_binding(VkDescriptorSet ds, uint32_t b) {
         if (!any_ubo_arr) return false;
         if (kOptV7) {
             if (ds != lf_ds) {
@@ -1359,13 +1361,16 @@ VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t wc, cons
         if (it == dev->ubo_arr_set_bindings.end()) return false;
         for (uint32_t pb : it->second) if (pb == b) return true;
         return false;
-    };
-    // Fast zero-heap-allocation path for common DXVK descriptor updates (<=128 writes, descriptorCount<=1)!
-    bool fast_ok = (wc <= 128u);
-    for (uint32_t i = 0; fast_ok && i < wc; ++i) {
-        if (ws[i].descriptorCount > 1u) fast_ok = false;
     }
-    if (fast_ok) {
+};
+
+// Fast zero-heap-allocation path for common DXVK descriptor updates (<=128 writes, descriptorCount<=1)
+static void sm_update_ds_stack_fast(SmDevice* dev, SmDsLookupCtx& ctx,
+                                    uint32_t wc, const VkWriteDescriptorSet* ws,
+                                    uint32_t cc, const VkCopyDescriptorSet* cs) {
+    auto fast_get = [&](VkDescriptorSet ds) -> uint32_t { return ctx.fast_get(ds); };
+    auto is_promoted_ubo_binding = [&](VkDescriptorSet ds, uint32_t b) -> bool { return ctx.is_promoted_ubo_binding(ds, b); };
+    const bool kOptV7 = ctx.kOptV7;
         VkWriteDescriptorSet mws[128];
         VkDescriptorBufferInfo bis[128];
         VkDescriptorImageInfo  iis[128];
@@ -1839,8 +1844,13 @@ VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t wc, cons
             dev->fn.UpdateDescriptorSets(dev->real_dev, wc, mws, cc, cs);
         }
         return;
-    }
+}
 
+// General multi-descriptor / >128-write update path
+static void sm_update_ds_heap_slow(SmDevice* dev, SmDsLookupCtx& ctx,
+                                   uint32_t wc, const VkWriteDescriptorSet* ws,
+                                   uint32_t cc, const VkCopyDescriptorSet* cs) {
+    auto is_promoted_ubo_binding = [&](VkDescriptorSet ds, uint32_t b) -> bool { return ctx.is_promoted_ubo_binding(ds, b); };
     if (g_sm_cpu_prof_env) g_sm_cpu_prof.upd_ds_slow_n.fetch_add(1, std::memory_order_relaxed);
     std::vector<VkWriteDescriptorSet> mws(ws, ws + wc);
     std::vector<std::vector<VkDescriptorBufferInfo>> bis(wc);
@@ -2143,3 +2153,34 @@ VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t wc, cons
     }
 }
 
+VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t wc, const VkWriteDescriptorSet* ws, uint32_t cc, const VkCopyDescriptorSet* cs) {
+    auto* dev = reinterpret_cast<SmDevice*>(d);
+    const bool kOptV7 = (!sm_config().no_opt_v7);
+
+    if (__builtin_expect(wc == 0u && cc > 0u && cs != nullptr && kOptV7 && !g_sm_calllog_enabled, 1)) {
+        if (sm_update_ds_try_copy_only_fast(dev, cc, cs)) return;
+    }
+    if (__builtin_expect(wc >= 1u && wc <= 16u && cc == 0u && ws != nullptr && kOptV7 && !g_sm_calllog_enabled, 1)) {
+        if (sm_update_ds_try_bindless16_fast(dev, wc, ws)) return;
+    }
+
+    SmCpuScope _cs_uds(g_sm_cpu_prof.upd_ds_ns, &g_sm_cpu_prof.upd_ds_n);
+    if (__builtin_expect(g_sm_calllog_enabled, 0) && ((wc > 0u && ws) || (cc > 0u && cs))) {
+        sm_calllog_on_update_ds(wc, ws, cc, cs);
+    }
+
+    SmDsLookupCtx ctx{};
+    ctx.dev = dev;
+    ctx.kOptV7 = kOptV7;
+    ctx.any_ubo_arr = dev->has_ubo_arr_sets.load(std::memory_order_acquire);
+
+    bool fast_ok = (wc <= 128u);
+    for (uint32_t i = 0u; fast_ok && i < wc; ++i) {
+        if (ws[i].descriptorCount > 1u) fast_ok = false;
+    }
+    if (fast_ok) {
+        sm_update_ds_stack_fast(dev, ctx, wc, ws, cc, cs);
+        return;
+    }
+    sm_update_ds_heap_slow(dev, ctx, wc, ws, cc, cs);
+}

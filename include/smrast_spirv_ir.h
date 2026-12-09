@@ -1,0 +1,110 @@
+#pragma once
+
+// ============================================================================
+// smrast_spirv_ir.h — Pure SPIR-V Binary IR Passes & Analyzers
+//
+// Zero Vulkan, zero SPIRV-Cross, zero shaderc dependencies.
+// Operates directly on SPIR-V uint32_t word streams with fail-closed header
+// and instruction-length validation so every pass can be unit-tested on CPU
+// under ASan/UBSan without a GPU.
+// ============================================================================
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+static constexpr uint32_t SM_SPIRV_MAGIC = 0x07230203u;
+
+// Wave A4 SPIR-V extension lowering bitmask
+static constexpr uint32_t SM_A4_LOWER_CS_DERIV      = (1u << 0u);
+static constexpr uint32_t SM_A4_LOWER_QUAD_CTRL     = (1u << 1u);
+static constexpr uint32_t SM_A4_LOWER_MAX_RECONV    = (1u << 2u);
+static constexpr uint32_t SM_A4_LOWER_FLOAT_CTRL2   = (1u << 3u);
+static constexpr uint32_t SM_A4_LOWER_SUBGRP_ROT    = (1u << 4u);
+static constexpr uint32_t SM_A4_LOWER_EXPECT_ASSUME = (1u << 5u);
+static constexpr uint32_t SM_A4_LOWER_COOP_MAT      = (1u << 6u);
+static constexpr uint32_t SM_A4_LOWER_ALL_NON_COOP  = 0x3Fu;
+static constexpr uint32_t SM_A4_LOWER_ALL           = 0x7Fu;
+
+// Fail-closed structural validation of SPIR-V header and instruction word stream.
+bool sm_spirv_validate_stream(const std::vector<uint32_t>& spv);
+
+// Sink cross-block OpSampledImage instructions immediately before their consumers
+// (VUID-StandaloneSpirv-OpSampledImage-04651 / 06671).
+void sm_sink_op_sampled_image(std::vector<uint32_t>& spv);
+
+// Strip explicit Bias (bit 0) from OpImageSample*ExplicitLod instructions (invalid per SPIR-V spec).
+void sm_strip_explicit_lod_bias(std::vector<uint32_t>& spv);
+
+// Promote uniform buffer descriptor arrays to storage buffer arrays for bindless compatibility.
+bool sm_promote_ubo_array_to_ssbo(std::vector<uint32_t>& spv);
+
+// Pure IR pass for sanitizing divergent Workgroup OpControlBarrier instructions on Warp32 GPUs.
+// Returns true if the SPIR-V word stream was modified.
+bool sm_sanitize_divergent_workgroup_barrier_ir(std::vector<uint32_t>& spv);
+
+// Lower multisampled OpTypeImage (MS=1) and multisample image ops to single-sampled (MS=0)
+// with optional 2x2 spatial sample packing (enabled by default unless SMRAST_NO_MSAA4=1).
+bool sm_lower_msaa_image_to_1x_ex(std::vector<uint32_t>& spv, bool enable_spatial_pack);
+bool sm_lower_msaa_image_to_1x(std::vector<uint32_t>& spv);
+
+// Lower Wave A4 Vulkan 1.3/1.4 SPIR-V extensions (derivatives, quad control, maximal reconvergence,
+// float controls 2, subgroup rotate, expect/assume, cooperative matrix) directly in binary SPIR-V IR.
+bool sm_lower_wave_a4_spirv(std::vector<uint32_t>& spv, uint32_t lower_mask);
+
+// Check whether a Vertex Shader SPIR-V module is pure/side-effect-free and texture-read-free
+// so it can safely execute inside the 1-dispatch Fused VS+FS Quad kernel.
+bool sm_spirv_vs_fused_quad_safe(const std::vector<uint32_t>& spv);
+
+// Vulkan-independent specialization constant map entry (ABI-compatible fields with VkSpecializationMapEntry).
+struct SmSpirvSpecMapEntry {
+    uint32_t constant_id = 0u;
+    uint32_t offset      = 0u;
+    size_t   size        = 0u;
+};
+
+// Extract compute/task/mesh local workgroup size from OpExecutionMode(LocalSize) or
+// OpExecutionModeId(LocalSizeId), resolving SpecConstant overrides when provided.
+void sm_parse_spv_local_size_raw(const std::vector<uint32_t>& in_spv,
+                                 const SmSpirvSpecMapEntry* entries,
+                                 uint32_t entry_count,
+                                 const void* spec_data,
+                                 size_t spec_data_size,
+                                 uint32_t& local_x,
+                                 uint32_t& local_y,
+                                 uint32_t& local_z);
+
+// Pure SPIR-V IR pass: NOP OpStore instructions targeting write-only color Output variables.
+// - If `all_color_outputs == true`: strips stores to all non-BuiltIn Output variables (Mode 5 alpha-test slice).
+// - If `all_color_outputs == false`: strips stores to scalar/vector Output variables at Location < max_mrt
+//   whose bit in `active_write_mask_bits` is 0 (dead-MRT slice, fail-closed on array/struct outputs).
+// Returns the number of OpStore instructions replaced with OpNop (0 if none or fail-closed).
+uint32_t sm_spirv_nop_color_output_stores(std::vector<uint32_t>& spv,
+                                          bool all_color_outputs,
+                                          uint32_t active_write_mask_bits,
+                                          uint32_t max_mrt,
+                                          bool require_kill_op);
+
+// Pure SPIR-V IR reflection of actively referenced BuiltIn variables, PushConstants,
+// and FragmentShaderInterlock operations — replaces fragile GLSL text `body.find("gl_...")` scans.
+struct SmSpirvBuiltins {
+    bool     valid                     = false;
+    bool     uses_clip_distance        = false;
+    bool     uses_cull_distance        = false;
+    uint32_t clip_distance_len         = 0u; // 0 if unused, else clamped to [1..8]
+    uint32_t cull_distance_len         = 0u; // 0 if unused, else clamped to [1..8 - clip_distance_len]
+    bool     uses_frag_depth           = false;
+    bool     uses_point_size           = false;
+    bool     uses_primitive_id         = false;
+    bool     writes_primitive_id       = false; // Output-only BuiltIn PrimitiveId (distinguishes GS gl_PrimitiveID vs gl_PrimitiveIDIn)
+    bool     uses_layer                = false;
+    bool     uses_viewport_index       = false;
+    bool     uses_primitive_shading_rate = false;
+    bool     uses_shading_rate         = false;
+    bool     uses_bary_coord           = false;
+    bool     uses_fully_covered        = false;
+    bool     uses_invocation_interlock = false;
+    bool     uses_push_constant        = false;
+};
+
+SmSpirvBuiltins sm_spirv_reflect_builtins(const std::vector<uint32_t>& spv);

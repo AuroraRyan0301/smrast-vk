@@ -1,66 +1,12 @@
-// smrast_caps.cpp — Dynamic GPU Capability Detection & Cross-Vendor Backend Profiles
+// smrast_caps.cpp — Vulkan Physical Device Capability Probing & Logging
+// Pure vendor classification, queue-family selection, and backend profile matrix
+// live in src/smrast_caps_profile.cpp (GPU-free, unit-tested under ASan/UBSan).
 #include "smrast_internal.h"
 #include "smrast_caps.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
-
-static std::string to_lower_copy(const std::string& s) {
-    std::string out = s;
-    for (char& c : out) c = (char)std::tolower((unsigned char)c);
-    return out;
-}
-
-bool SmDeviceCapabilities::supports_extension(const char* ext_name) const {
-    if (!ext_name) return false;
-    for (const auto& e : supported_extensions) {
-        if (e == ext_name) return true;
-    }
-    return false;
-}
-
-const char* sm_vendor_class_name(SmVendorClass vc) {
-    switch (vc) {
-        case SmVendorClass::NVIDIA_HOPPER:  return "nvidia-hopper";
-        case SmVendorClass::NVIDIA_GENERIC: return "nvidia-generic";
-        case SmVendorClass::AMD_CDNA:       return "amd-cdna";
-        case SmVendorClass::AMD_RDNA:       return "amd-rdna";
-        case SmVendorClass::INTEL_ARC:      return "intel-arc";
-        default:                            return "generic";
-    }
-}
-
-static SmVendorClass classify_vendor(uint32_t vendor_id, const std::string& dev_name) {
-    std::string low = to_lower_copy(dev_name);
-    if (vendor_id == 0x10DEu) { // NVIDIA
-        if (low.find("h20") != std::string::npos ||
-            low.find("h100") != std::string::npos ||
-            low.find("h200") != std::string::npos ||
-            low.find("gh100") != std::string::npos ||
-            low.find("gh200") != std::string::npos) {
-            return SmVendorClass::NVIDIA_HOPPER;
-        }
-        return SmVendorClass::NVIDIA_GENERIC;
-    }
-    if (vendor_id == 0x1002u) { // AMD
-        if (low.find("mi300") != std::string::npos ||
-            low.find("mi325") != std::string::npos ||
-            low.find("mi250") != std::string::npos ||
-            low.find("mi210") != std::string::npos ||
-            low.find("instinct") != std::string::npos ||
-            low.find("cdna") != std::string::npos) {
-            return SmVendorClass::AMD_CDNA;
-        }
-        return SmVendorClass::AMD_RDNA;
-    }
-    if (vendor_id == 0x8086u) { // Intel
-        return SmVendorClass::INTEL_ARC;
-    }
-    return SmVendorClass::GENERIC;
-}
+#include <vector>
 
 SmDeviceCapabilities sm_probe_device_capabilities(
     const SmInstance* inst,
@@ -73,12 +19,12 @@ SmDeviceCapabilities sm_probe_device_capabilities(
     caps.api_version = base_props.apiVersion;
     caps.driver_version = base_props.driverVersion;
     caps.raw_device_name = base_props.deviceName;
-    caps.vendor_class = classify_vendor(caps.vendor_id, caps.raw_device_name);
+    caps.vendor_class = sm_classify_vendor(caps.vendor_id, caps.raw_device_name);
 
     // 1. Enumerate device extensions
     if (inst->fn.EnumerateDeviceExtensionProperties) {
-        uint32_t ext_cnt = 0;
-        if (inst->fn.EnumerateDeviceExtensionProperties(real_pd, nullptr, &ext_cnt, nullptr) == VK_SUCCESS && ext_cnt > 0) {
+        uint32_t ext_cnt = 0u;
+        if (inst->fn.EnumerateDeviceExtensionProperties(real_pd, nullptr, &ext_cnt, nullptr) == VK_SUCCESS && ext_cnt > 0u) {
             std::vector<VkExtensionProperties> exts(ext_cnt);
             if (inst->fn.EnumerateDeviceExtensionProperties(real_pd, nullptr, &ext_cnt, exts.data()) == VK_SUCCESS) {
                 caps.supported_extensions.reserve(ext_cnt);
@@ -92,44 +38,22 @@ SmDeviceCapabilities sm_probe_device_capabilities(
     caps.has_robustness2     = caps.supports_extension(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
 
     // 2. Dynamic Queue Family selection (prefer dedicated COMPUTE, fallback to any COMPUTE)
-    uint32_t nqf = 0;
+    uint32_t nqf = 0u;
     inst->fn.GetPhysicalDeviceQueueFamilyProperties(real_pd, &nqf, nullptr);
     std::vector<VkQueueFamilyProperties> qfs(nqf);
-    if (nqf > 0) inst->fn.GetPhysicalDeviceQueueFamilyProperties(real_pd, &nqf, qfs.data());
+    if (nqf > 0u) inst->fn.GetPhysicalDeviceQueueFamilyProperties(real_pd, &nqf, qfs.data());
 
-    int forced_qf = -1;
-    if (const char* env_qf = getenv("SMRAST_FORCE_COMPUTE_QF")) {
-        if (env_qf[0]) forced_qf = atoi(env_qf);
+    std::vector<SmQueueFamilyDesc> qdescs(nqf);
+    for (uint32_t i = 0u; i < nqf; ++i) {
+        qdescs[i].queue_flags = (uint32_t)qfs[i].queueFlags;
+        qdescs[i].queue_count = qfs[i].queueCount;
     }
-
-    if (forced_qf >= 0 && (uint32_t)forced_qf < nqf &&
-        (qfs[(uint32_t)forced_qf].queueFlags & VK_QUEUE_COMPUTE_BIT)) {
-        caps.compute_qf = (uint32_t)forced_qf;
-        caps.compute_qf_is_dedicated = !(qfs[caps.compute_qf].queueFlags & VK_QUEUE_GRAPHICS_BIT);
-    } else {
-        bool found_ded = false;
-        uint32_t first_compute = 0;
-        bool found_any = false;
-        for (uint32_t i = 0; i < nqf; ++i) {
-            if (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
-                if (!found_any) { first_compute = i; found_any = true; }
-                if (!(qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
-                    caps.compute_qf = i;
-                    caps.compute_qf_is_dedicated = true;
-                    found_ded = true;
-                    break;
-                }
-            }
-        }
-        if (!found_ded && found_any) {
-            caps.compute_qf = first_compute;
-            caps.compute_qf_is_dedicated = false;
-        }
-    }
-    if (caps.compute_qf < nqf) {
-        caps.compute_qcount     = std::max(1u, qfs[caps.compute_qf].queueCount);
-        caps.has_sparse_binding = ((qfs[caps.compute_qf].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) != 0);
-    }
+    const SmQueueFamilySelection qsel = sm_select_compute_queue_family(
+        qdescs.empty() ? nullptr : qdescs.data(), nqf, sm_config().force_compute_qf);
+    caps.compute_qf              = qsel.compute_qf;
+    caps.compute_qcount          = qsel.compute_qcount;
+    caps.compute_qf_is_dedicated = qsel.compute_qf_is_dedicated;
+    caps.has_sparse_binding      = qsel.has_sparse_binding;
 
     // 3. Probe Subgroup properties via GetPhysicalDeviceProperties2
     if (inst->fn.GetPhysicalDeviceProperties2) {
@@ -139,9 +63,9 @@ SmDeviceCapabilities sm_probe_device_capabilities(
         p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         p2.pNext = &sg_props;
         inst->fn.GetPhysicalDeviceProperties2(real_pd, &p2);
-        if (sg_props.subgroupSize > 0) caps.subgroup_size = sg_props.subgroupSize;
-        caps.subgroup_stages = sg_props.supportedStages;
-        caps.subgroup_ops    = sg_props.supportedOperations;
+        if (sg_props.subgroupSize > 0u) caps.subgroup_size = sg_props.subgroupSize;
+        caps.subgroup_stages = (uint32_t)sg_props.supportedStages;
+        caps.subgroup_ops    = (uint32_t)sg_props.supportedOperations;
         caps.quad_ops_in_all_stages = (sg_props.quadOperationsInAllStages == VK_TRUE);
     }
 
@@ -176,121 +100,6 @@ SmDeviceCapabilities sm_probe_device_capabilities(
     }
 
     return caps;
-}
-
-SmBackendProfile sm_build_backend_profile(const SmDeviceCapabilities& caps) {
-    SmBackendProfile prof{};
-    std::string low_name = to_lower_copy(caps.raw_device_name);
-
-    // Optional explicit profile override for cross-GPU development & testing
-    std::string forced = "auto";
-    if (const char* env_p = getenv("SMRAST_PROFILE")) {
-        if (env_p[0]) forced = to_lower_copy(env_p);
-    }
-
-    auto apply_h20 = [&]() {
-        prof.profile_name = "nvidia-h20";
-        prof.persistent_wgs = 312; // 78 SMs x 4 resident 256-thread WGs/SM (50% occupancy)
-        prof.disable_bar1_hvv = true;
-        prof.enable_hopper_gcc_wa = true;
-        prof.enable_wave64_elect_sanitizer = (caps.subgroup_size == 32);
-    };
-    auto apply_h100 = [&]() {
-        prof.profile_name = "nvidia-h100";
-        prof.persistent_wgs = 528; // 132 SMs x 4 resident 256-thread WGs/SM (50% occupancy)
-        prof.disable_bar1_hvv = true;
-        prof.enable_hopper_gcc_wa = true;
-        prof.enable_wave64_elect_sanitizer = (caps.subgroup_size == 32);
-    };
-    auto apply_rtx = [&]() {
-        prof.profile_name = "nvidia-rtx";
-        prof.persistent_wgs = 128;
-        prof.disable_bar1_hvv = false;
-        prof.enable_hopper_gcc_wa = false;
-        prof.enable_wave64_elect_sanitizer = (caps.subgroup_size == 32);
-    };
-    auto apply_mi300x = [&]() {
-        prof.profile_name = "amd-mi300x";
-        prof.persistent_wgs = 304; // 304 CUs
-        prof.disable_bar1_hvv = false;
-        prof.enable_hopper_gcc_wa = false;
-        prof.enable_wave64_elect_sanitizer = false; // Native Wave64
-    };
-    auto apply_rdna = [&]() {
-        prof.profile_name = "amd-rdna";
-        prof.persistent_wgs = 128;
-        prof.disable_bar1_hvv = false;
-        prof.enable_hopper_gcc_wa = false;
-        prof.enable_wave64_elect_sanitizer = (caps.subgroup_size == 32);
-    };
-    auto apply_generic = [&]() {
-        prof.profile_name = "generic";
-        prof.persistent_wgs = 64;
-        prof.disable_bar1_hvv = false;
-        prof.enable_hopper_gcc_wa = false;
-        prof.enable_wave64_elect_sanitizer = (caps.subgroup_size == 32);
-    };
-
-    if (forced == "h20") {
-        apply_h20();
-    } else if (forced == "h100" || forced == "h200") {
-        apply_h100();
-    } else if (forced == "rtx" || forced == "nvidia") {
-        apply_rtx();
-    } else if (forced == "mi300x" || forced == "cdna") {
-        apply_mi300x();
-    } else if (forced == "rdna" || forced == "amd") {
-        apply_rdna();
-    } else if (forced == "generic") {
-        apply_generic();
-    } else {
-        // Auto-select from probed capabilities
-        switch (caps.vendor_class) {
-            case SmVendorClass::NVIDIA_HOPPER:
-                if (low_name.find("h20") != std::string::npos && low_name.find("h200") == std::string::npos) {
-                    apply_h20();
-                } else {
-                    apply_h100();
-                }
-                break;
-            case SmVendorClass::NVIDIA_GENERIC:
-                apply_rtx();
-                break;
-            case SmVendorClass::AMD_CDNA:
-                apply_mi300x();
-                break;
-            case SmVendorClass::AMD_RDNA:
-                apply_rdna();
-                break;
-            default:
-                apply_generic();
-                break;
-        }
-    }
-
-    // Capability-gated features (never blindly assume H20 support)
-    prof.enable_bda = caps.has_buffer_device_address && (getenv("SMRAST_DISABLE_BDA") == nullptr);
-    prof.enable_bindless = prof.enable_bda &&
-                           caps.has_descriptor_indexing &&
-                           caps.has_runtime_descriptor_array &&
-                           caps.has_nonuniform_indexing &&
-                           (getenv("SMRAST_NO_BINDLESS") == nullptr) &&
-                           (getenv("SMRAST_DISABLE_BINDLESS") == nullptr);
-    prof.enable_linear_aliasing = (getenv("SMRAST_DISABLE_LINEAR_ALIAS") == nullptr);
-    prof.enable_persistent_ws = (getenv("SMRAST_NO_PERSISTENT") == nullptr);
-
-    if (const char* wgs_env = getenv("SMRAST_PERSISTENT_WGS")) {
-        if (wgs_env[0]) {
-            int v = atoi(wgs_env);
-            if (v >= 16 && v <= 2048) prof.persistent_wgs = (uint32_t)v;
-        }
-    }
-    if (const char* pm_env = getenv("SMRAST_PERS_MASK")) {
-        if (pm_env[0]) prof.default_pers_mask = (uint32_t)strtoul(pm_env, nullptr, 0);
-    }
-    if (!prof.enable_persistent_ws) prof.default_pers_mask = 0u;
-
-    return prof;
 }
 
 void sm_log_device_capabilities(const SmDeviceCapabilities& caps,

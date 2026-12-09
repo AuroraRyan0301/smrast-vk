@@ -31,6 +31,7 @@
 #include "smrast_batch_plan.h"
 #include "smrast_caps.h"
 #include "smrast_dispatch.h"
+#include "smrast_spirv_ir.h"
 #include "smrast_hopper_ptx.h"
 #include "smrast_rt.h"
 
@@ -159,16 +160,6 @@ typedef struct VkPhysicalDeviceShaderExpectAssumeFeaturesKHR {
     VkBool32        shaderExpectAssume;
 } VkPhysicalDeviceShaderExpectAssumeFeaturesKHR;
 #endif
-
-static constexpr uint32_t SM_A4_LOWER_CS_DERIV      = (1u << 0u);
-static constexpr uint32_t SM_A4_LOWER_QUAD_CTRL     = (1u << 1u);
-static constexpr uint32_t SM_A4_LOWER_MAX_RECONV    = (1u << 2u);
-static constexpr uint32_t SM_A4_LOWER_FLOAT_CTRL2   = (1u << 3u);
-static constexpr uint32_t SM_A4_LOWER_SUBGRP_ROT    = (1u << 4u);
-static constexpr uint32_t SM_A4_LOWER_EXPECT_ASSUME = (1u << 5u);
-static constexpr uint32_t SM_A4_LOWER_COOP_MAT      = (1u << 6u);
-static constexpr uint32_t SM_A4_LOWER_ALL_NON_COOP  = 0x3Fu;
-static constexpr uint32_t SM_A4_LOWER_ALL           = 0x7Fu;
 
 static constexpr uint32_t SM_MAX_MRT            = 8;
 static constexpr uint32_t SM_MAX_VARYINGS       = 15;
@@ -2741,10 +2732,7 @@ bool sm_build_null_fs_stencil_spv(uint32_t sm_set_idx,
 bool sm_reflect_xfb_spirv(const std::vector<uint32_t>& spv,
                           std::vector<SmXfbAttr>& out_attrs,
                           uint32_t out_strides[4]);
-bool sm_promote_ubo_array_to_ssbo(std::vector<uint32_t>& spv);
 bool sm_sanitize_divergent_workgroup_barrier(std::vector<uint32_t>& spv);
-bool sm_lower_msaa_image_to_1x(std::vector<uint32_t>& spv);
-bool sm_lower_wave_a4_spirv(std::vector<uint32_t>& spv, uint32_t lower_mask);
 bool sm_compile_glsl_stage_to_spv(const std::string& glsl, uint32_t stage_hint, const char* tag,
                                   std::vector<uint32_t>& out_spv, std::string& err);
 

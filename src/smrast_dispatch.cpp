@@ -438,9 +438,9 @@ SmShaderSemantics sm_analyze_fragment_spirv(const std::vector<uint32_t>& spv) {
 
 SmRasterPathMode sm_get_raster_path_mode() {
     static const SmRasterPathMode kMode = []() -> SmRasterPathMode {
-        const char* s = getenv("SMRAST_RASTER_PATH");
-        if (!s || !s[0]) return SmRasterPathMode::AUTO;
-        std::string low(s);
+        const std::string& rp = sm_config().raster_path;
+        if (rp.empty()) return SmRasterPathMode::AUTO;
+        std::string low(rp);
         for (char& c : low) c = (char)std::tolower((unsigned char)c);
         if (low == "reference" || low == "ref" || low == "safe") return SmRasterPathMode::REFERENCE;
         if (low == "optimized" || low == "opt" || low == "fast") return SmRasterPathMode::OPTIMIZED;

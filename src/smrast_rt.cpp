@@ -25,12 +25,11 @@
 #include <vector>
 
 bool sm_rt_enabled() {
-    static const bool kEnabled = (getenv("SMRAST_NO_RT") == nullptr);
-    return kEnabled;
+    return !sm_config().no_rt;
 }
 
 static std::string sm_rt_resolve_shader_dir() {
-    if (const char* env = getenv("SMRAST_SHADER_DIR"); env && env[0]) return std::string(env);
+    if (!sm_config().shader_dir.empty()) return sm_config().shader_dir;
     Dl_info dl{};
     if (dladdr((void*)&sm_rt_enabled, &dl) && dl.dli_fname) {
         std::string p(dl.dli_fname);

@@ -23,16 +23,32 @@ struct SmConfig {
     // 1. Public Runtime & Device Selection Controls
     // ------------------------------------------------------------------------
     std::string backend_icd;          // SMRAST_BACKEND_ICD
+    std::string shader_dir;           // SMRAST_SHADER_DIR
     std::string shader_cache_dir;     // SMRAST_SHADER_CACHE_DIR
+    std::string profile = "auto";     // SMRAST_PROFILE (auto|h20|h100|rtx|mi300x|rdna|intel|generic)
+    std::string raster_path;          // SMRAST_RASTER_PATH (auto|reference|optimized)
+    std::string hopper_ptx;           // SMRAST_HOPPER_PTX ("0" disables Hopper PTX)
     int32_t     gpu_index = -1;       // SMRAST_GPU_INDEX (-1 = auto/all)
+    int32_t     force_compute_qf = -1;// SMRAST_FORCE_COMPUTE_QF (-1 = auto)
     uint64_t    vram_cap_bytes = 0;   // SMRAST_VRAM_CAP_MB (0 = uncapped)
+    uint32_t    num_slots = 0;        // SMRAST_NUM_SLOTS (0 = auto)
     bool        single_queue = false; // SMRAST_SINGLE_QUEUE
     bool        no_multi_queue = false; // SMRAST_NO_MULTI_QUEUE
     bool        allow_bar1_hvv = false; // SMRAST_ALLOW_BAR1_HVV
+    bool        disable_bda = false;  // SMRAST_DISABLE_BDA
+    bool        disable_bindless = false; // SMRAST_NO_BINDLESS || SMRAST_DISABLE_BINDLESS
+    bool        disable_linear_alias = false; // SMRAST_DISABLE_LINEAR_ALIAS
+    bool        no_rebar = false;     // SMRAST_NO_REBAR
+    bool        no_stencil_alias = false; // SMRAST_NO_STENCIL_ALIAS
+    bool        no_rt = false;        // SMRAST_NO_RT
+    bool        no_pipeline_present = false; // SMRAST_NO_PIPELINE_PRESENT
+    bool        no_async_wsi = false; // SMRAST_NO_ASYNC_WSI
     bool        async_dag = false;    // SMRAST_ASYNC_DAG && !SMRAST_NO_ASYNC_DAG
     bool        no_async_dag = false; // SMRAST_NO_ASYNC_DAG
     bool        no_persistent = false;// SMRAST_NO_PERSISTENT
-    uint32_t    persistent_wgs = 0;   // SMRAST_PERSISTENT_WGS (0 = use SM_PERSISTENT_WGS default)
+    bool        persistent_wgs_explicit = false; // SMRAST_PERSISTENT_WGS present
+    uint32_t    persistent_wgs = 0;   // SMRAST_PERSISTENT_WGS (0 = use profile default, [16..2048])
+    bool        pers_mask_explicit = false; // SMRAST_PERS_MASK present
     uint32_t    pers_mask = 0x0Bu;    // SMRAST_PERS_MASK (0 if no_persistent)
 
     // ------------------------------------------------------------------------
@@ -65,6 +81,7 @@ struct SmConfig {
     bool        m4_inspect = false;   // SMRAST_M4_INSPECT
     bool        m5_xray = false;      // SMRAST_M5_XRAY
     bool        rt_dbg = false;       // SMRAST_RT_DBG
+    bool        hopper_debug = false; // SMRAST_HOPPER_DEBUG
 
     // ------------------------------------------------------------------------
     // 3. Tuning Parameters (clamped to safe bounds at startup)
@@ -83,6 +100,14 @@ struct SmConfig {
     uint32_t    dag_fs_lanes = 3u;         // SMRAST_DAG_FS_LANES [1..6]
     uint32_t    dag_fs_min_m = 16u;        // SMRAST_DAG_FS_MIN_M [>=2]
     uint32_t    hopper_cluster_max_tris = 16384u; // SMRAST_HOPPER_CLUSTER_MAX_TRIS
+    uint32_t    hopper_uber_ctas = 0u;     // SMRAST_HOPPER_UBER_CTAS (0 = auto)
+    uint32_t    curast_max_px = 32u;       // SMRAST_CURAST_MAX_PX [0..256]
+    uint32_t    curast_dep_max_px = 32u;   // SMRAST_CURAST_DEP_MAX_PX [0..256]
+    uint32_t    big_tri_tiles = 16u;       // SMRAST_BIG_TRI_TILES [1..256]
+    int32_t     hopper_fip_1cta_max = -1;  // SMRAST_HOPPER_FIP_1CTA_MAX (-1 = default)
+    int32_t     hopper_fip_dpc = -1;       // SMRAST_HOPPER_FIP_DPC (-1 = default)
+    int32_t     hopper_fine_cta_mult = -1; // SMRAST_HOPPER_FINE_CTA_MULT (-1 = default, [0..8])
+    int32_t     hopper_ovf_cta_mult = -1;  // SMRAST_HOPPER_OVF_CTA_MULT (-1 = default, [0..8])
     uint32_t    light_max_pairs = 0u;      // SMRAST_LIGHT_MAX_PAIRS [0..63]
     uint32_t    mdi_compact_min = 256u;    // SMRAST_MDI_COMPACT_MIN (8 if v5, 64 if v9)
 
@@ -92,14 +117,42 @@ struct SmConfig {
     // ------------------------------------------------------------------------
     bool        eager_pipe = false;               // SMRAST_EAGER_PIPE
     bool        force_a4_lower = false;           // SMRAST_FORCE_A4_LOWER
-    bool        hopper_cluster = false;           // SMRAST_HOPPER_CLUSTER
+    bool        hopper_cluster = false;           // SMRAST_HOPPER_CLUSTER (present)
+    bool        hopper_cluster_eq1 = false;       // SMRAST_HOPPER_CLUSTER == "1"
     bool        hopper_cluster_init = false;      // SMRAST_HOPPER_CLUSTER_INIT
+    bool        hopper_mega_uber = false;         // SMRAST_HOPPER_MEGA_UBER == "1"
     bool        hopper_uber = false;              // SMRAST_HOPPER_UBER == "1"
+    bool        hopper_uber_present = false;      // SMRAST_HOPPER_UBER != nullptr
+    bool        hopper_fip_legacy = false;        // SMRAST_HOPPER_FIP_LEGACY
+    bool        hopper_fip_multi = false;         // SMRAST_HOPPER_FIP_MULTI
+    bool        hopper_no_clear = false;          // SMRAST_HOPPER_NO_CLEAR
+    bool        hopper_no_copy = false;           // SMRAST_HOPPER_NO_COPY
+    bool        hopper_no_depth = false;          // SMRAST_HOPPER_NO_DEPTH
     bool        hopper_no_depth64 = false;        // SMRAST_HOPPER_NO_DEPTH64
     bool        hopper_no_dpx_bin = false;        // SMRAST_HOPPER_NO_DPX_BIN
+    bool        hopper_no_fine = false;           // SMRAST_HOPPER_NO_FINE
+    bool        hopper_no_fine_bpeel = false;     // SMRAST_HOPPER_NO_FINE_BPEEL
+    bool        hopper_no_fine_bpeel_cont = false;// SMRAST_HOPPER_NO_FINE_BPEEL_CONT
+    bool        hopper_no_fine_sp = false;        // SMRAST_HOPPER_NO_FINE_SP
+    bool        hopper_no_fine_sp_cont = false;   // SMRAST_HOPPER_NO_FINE_SP_CONT
+    bool        hopper_no_fine_stn = false;       // SMRAST_HOPPER_NO_FINE_STN
     bool        hopper_no_fine_v17 = false;       // SMRAST_HOPPER_NO_FINE_V17
     bool        hopper_no_fused_ip = false;       // SMRAST_HOPPER_NO_FUSED_IP
+    bool        hopper_no_hiz = false;            // SMRAST_HOPPER_NO_HIZ
+    bool        hopper_no_idx_cache = false;      // SMRAST_HOPPER_NO_IDX_CACHE
+    bool        hopper_no_m5_cls = false;         // SMRAST_HOPPER_NO_M5_CLS
     bool        hopper_no_painter64 = false;      // SMRAST_HOPPER_NO_PAINTER64
+    bool        hopper_no_small_stn = false;      // SMRAST_HOPPER_NO_SMALL_STN
+    bool        hopper_no_sub_painter = false;    // SMRAST_HOPPER_NO_SUB_PAINTER
+    bool        hopper_no_uber = false;           // SMRAST_HOPPER_NO_UBER
+    bool        no_hopper_l2 = false;             // SMRAST_NO_HOPPER_L2
+    bool        discard_ret = false;              // SMRAST_DISCARD_RET
+    bool        m4_no_qbatch = false;             // SMRAST_M4_NO_QBATCH
+    bool        q2_planar = false;                // SMRAST_Q2_PLANAR
+    bool        no_bl_ext = false;                // SMRAST_NO_BL_EXT
+    bool        no_dead_mrt_slice = false;        // SMRAST_NO_DEAD_MRT_SLICE
+    bool        no_se_equal_batch = false;        // SMRAST_NO_SE_EQUAL_BATCH
+    bool        no_trivial_fd = false;            // SMRAST_NO_TRIVIAL_FD
     bool        nanite_ind_blend = false;         // SMRAST_NANITE_IND_BLEND
     bool        pipe_stats = false;               // SMRAST_PIPE_STATS
     bool        strict_ts_flush = false;          // SMRAST_STRICT_TS_FLUSH

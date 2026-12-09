@@ -2733,8 +2733,8 @@ static void probe_libcuda_hopper(SmHopperBackend& H) {
 bool sm_hopper_init(SmDevice* dev) {
     auto& H = dev->hopper;
 
-    const char* env = getenv("SMRAST_HOPPER_PTX");
-    if (env && strcmp(env, "0") == 0) {
+    const SmConfig& cfg = sm_config();
+    if (cfg.hopper_ptx == "0") {
         return false;
     }
     if (!dev->has_bda || !dev->fn.CreateCuModuleNVX || !dev->fn.CreateCuFunctionNVX || !dev->fn.CmdCuLaunchKernelNVX) {
@@ -2743,26 +2743,25 @@ bool sm_hopper_init(SmDevice* dev) {
 
     probe_libcuda_hopper(H);
     // Require Hopper sm_90+ (or explicit SMRAST_HOPPER_PTX=1 override)
-    if (H.cc_major > 0 && H.cc_major < 9 && (!env || strcmp(env, "1") != 0)) {
+    if (H.cc_major > 0 && H.cc_major < 9 && cfg.hopper_ptx != "1") {
         return false;
     }
     H.has_nvx_binary = true;
     H.uber_ctas = std::max(1u, H.sm_count); // 1 co-resident CTA/SM guaranteed deadlock-free on Hopper!
-    if (const char* uenv = getenv("SMRAST_HOPPER_UBER_CTAS"); uenv && uenv[0]) {
-        int v = atoi(uenv);
-        if (v >= 1 && v <= (int)(H.sm_count * 2u)) H.uber_ctas = (uint32_t)v;
+    if (cfg.hopper_uber_ctas >= 1u && cfg.hopper_uber_ctas <= H.sm_count * 2u) {
+        H.uber_ctas = cfg.hopper_uber_ctas;
     }
 
     // Fine-grained toggles for A/B microbenchmarking
-    if (getenv("SMRAST_HOPPER_NO_CLEAR"))     H.use_tma_clear   = false;
-    if (getenv("SMRAST_HOPPER_NO_HIZ"))       H.use_hiz_redux   = false;
-    if (getenv("SMRAST_HOPPER_NO_DEPTH"))     H.use_depth_only  = false;
-    if (getenv("SMRAST_HOPPER_NO_FINE"))      H.use_dpx_fine    = false;
-    if (getenv("SMRAST_HOPPER_NO_UBER"))      H.use_uber_kernel = false;
-    if (getenv("SMRAST_HOPPER_NO_COPY"))      H.use_tma_copy    = false;
+    if (cfg.hopper_no_clear) H.use_tma_clear   = false;
+    if (cfg.hopper_no_hiz)   H.use_hiz_redux   = false;
+    if (cfg.hopper_no_depth) H.use_depth_only  = false;
+    if (cfg.hopper_no_fine)  H.use_dpx_fine    = false;
+    if (cfg.hopper_no_uber)  H.use_uber_kernel = false;
+    if (cfg.hopper_no_copy)  H.use_tma_copy    = false;
     // On Blackwell+ (cc >= 10), spin-wait multi-CTA grid barriers tuned for sm_90a occupancy can deadlock
     // under desktop preemption / different SMEM-reg limits; disable uber grid-barrier by default on cc >= 10.
-    if (H.cc_major >= 10u && !getenv("SMRAST_HOPPER_UBER")) H.use_uber_kernel = false;
+    if (H.cc_major >= 10u && !cfg.hopper_uber_present) H.use_uber_kernel = false;
 
     // 1. Bind 4 KB PURE DEVICE_LOCAL GPU-resident sync buffer (BDA) for L2-cached atomics & sense-reversing Grid Barrier!
     //    CRITICAL: Must NEVER use HOST_VISIBLE|HOST_COHERENT BAR1 memory (82x slower on GPU atomics: 27 us vs 2,234 us!).
@@ -2845,7 +2844,7 @@ bool sm_hopper_init(SmDevice* dev) {
 
     H.enabled = true;
     H.ready = (H.fn_tma_clear_u32 || H.fn_hiz_redux || H.fn_depth_only || H.fn_dpx_fine || H.fn_uber_bin_fine || H.fn_uber_mega_bf || ok_v17 || ok_stn || ok_bin || ok_fv17);
-    if (H.ready && (getenv("SMRAST_PROF") || getenv("SMRAST_DEBUG_CAPS") || getenv("SMRAST_HOPPER_DEBUG"))) {
+    if (H.ready && (cfg.prof || cfg.debug_caps || cfg.hopper_debug)) {
         fprintf(stderr,
                 "[SmRast-Hopper] ACTIVE: sm_%u%u (%u SMs, %u KB SMEM, %u MB L2, Cluster=%d/%d, AsyncQ=%zu) | "
                 "PTX 8.2 JIT %.1f ms | TMA=%d HiZ=%d Dep=%d Fine=%d Uber(%u CTAs)=%d MegaUber=%d FusedIP=%d(1cta=%d) SubPaint=%d Paint64=%d/%d FineSP=%d SmallStn=%d FineStn=%d DefLight=%d Bin=%d FineV17=%d BPeel=%d\n",
@@ -2902,7 +2901,7 @@ void sm_hopper_print_stats(const SmHopperBackend& H) {
 
 void sm_hopper_destroy(SmDevice* dev) {
     auto& H = dev->hopper;
-    if (getenv("SMRAST_HOPPER_DEBUG") || getenv("SMRAST_PROF")) {
+    if (sm_config().hopper_debug || sm_config().prof) {
         sm_hopper_print_stats(H);
     }
     sm_hopper_destroy_fine_v17(dev);
@@ -3112,7 +3111,7 @@ bool sm_hopper_try_hiz_update(SmCommandBuffer* scb,
     if (ws_cursor == 0 && !is_d2d) return false;
     if (ws_cursor != 0 && active_tiles_bda == 0 && !is_d2d) return false;
 
-    static const bool kPersEnvH = (getenv("SMRAST_PERSISTENT_WGS") != nullptr);
+    const bool kPersEnvH = sm_config().persistent_wgs_explicit;
     uint32_t cap = kPersEnvH ? std::max(1u, launch_wgs) : std::max(launch_wgs, H.sm_count * 8u);
     uint32_t gx = (ws_cursor != 0) ? std::min<uint32_t>(cap, std::max<uint32_t>(1u, tx * ty)) : tx;
     uint32_t gy = (ws_cursor != 0) ? 1u : ty;
@@ -3148,7 +3147,7 @@ bool sm_hopper_try_depth_only(SmCommandBuffer* scb,
     if (ws_cursor != 0 && active_tiles_bda == 0 && !direct_2d) return false;
 
     uint32_t tx_flags = tx | (direct_2d ? 0x80000000u : 0u);
-    static const bool kPersEnvD = (getenv("SMRAST_PERSISTENT_WGS") != nullptr);
+    const bool kPersEnvD = sm_config().persistent_wgs_explicit;
     uint32_t cap = kPersEnvD ? std::max(1u, launch_wgs) : std::max(launch_wgs, H.sm_count * 8u);
     uint32_t gx = (ws_cursor != 0) ? std::min<uint32_t>(cap, std::max<uint32_t>(1u, tx * ty)) : tx;
     uint32_t gy = (ws_cursor != 0) ? 1u : ty;
@@ -3416,7 +3415,7 @@ static std::string sm_hopper_expand_l2_ptx(const char* raw_ptx, bool enable_l2, 
 
 bool sm_hopper_compile_ptx_module(SmDevice* dev, const char* name, const char* raw_ptx, VkCuModuleNVX* out_mod) {
     if (!dev->fn.CreateCuModuleNVX) return false;
-    static const bool kNoHopperL2 = (getenv("SMRAST_NO_HOPPER_L2") != nullptr);
+    const bool kNoHopperL2 = sm_config().no_hopper_l2;
     const bool has_l2_tok = (strstr(raw_ptx, "/*L2_INIT*/") != nullptr);
     // Keep .target sm_90a on Hopper (cc 9.x); rewrite to forward-compatible .target sm_90 on Blackwell+ (cc >= 10.x)!
     const bool portable_sm90 = (dev->hopper.cc_major >= 10u);

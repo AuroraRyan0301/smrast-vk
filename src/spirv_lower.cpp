@@ -82,708 +82,11 @@ static GlobalShaderc& sm_get_shaderc() {
 
 static std::atomic<uint64_t> g_tmp_seq{0};
 
-// Vulkan SPIR-V spec rule (VUID-StandaloneSpirv-OpSampledImage-04651 / 06671):
-//   "All OpSampledImage instructions must be in the same basic block in which their Result <id> are consumed."
-// Complex ternary/conditional coordinate expressions inside `textureGrad(sampler2D(tex, smp), cond ? a : b, ...)`
-// cause glslang to emit OpSampledImage before the branch and OpImageSample* after the merge block, which crashes
-// NVIDIA's libnvidia-glvkspirv.so (_nv002nvvm, si_addr=0x4) when compiled at -O0!
-// Sinking each cross-block OpSampledImage immediately before its consumer instruction(s) guarantees 100% valid SPIR-V.
-static void sm_sink_op_sampled_image(std::vector<uint32_t>& spv) {
-    if (spv.size() < 5 || spv[0] != 0x07230203u) return;
-    struct Inst { uint32_t pos, wc, op; };
-    std::vector<Inst> insts;
-    insts.reserve(spv.size() / 4);
-    for (uint32_t p = 5; p < (uint32_t)spv.size(); ) {
-        uint32_t w0 = spv[p];
-        uint32_t wc = w0 >> 16;
-        uint32_t op = w0 & 0xFFFFu;
-        if (wc == 0 || p + wc > spv.size()) return; // malformed
-        insts.push_back({p, wc, op});
-        p += wc;
-    }
-
-    constexpr uint32_t kOpFunction     = 54;
-    constexpr uint32_t kOpFunctionEnd  = 56;
-    constexpr uint32_t kOpDecorate     = 71;
-    constexpr uint32_t kOpSampledImage = 86;
-    constexpr uint32_t kOpLabel        = 248;
-
-    struct SDef {
-        uint32_t inst_idx;
-        uint32_t block_id;
-        uint32_t res_type, res_id, img_id, smp_id;
-    };
-    struct SUse {
-        uint32_t inst_idx;
-        uint32_t word_k;
-        uint32_t block_id;
-    };
-
-    uint32_t id_bound = spv[3];
-    std::vector<uint8_t> skip_inst(insts.size(), 0);
-    std::unordered_map<uint32_t, std::vector<std::array<uint32_t, 5>>> insert_before;
-    std::unordered_map<uint64_t, uint32_t> rewrite_word; // (inst_idx<<32 | k) -> new_id
-    std::vector<std::pair<uint32_t, uint32_t>> cloned_ids; // (orig_id, new_id) for OpDecorate cloning
-    bool modified = false;
-
-    for (size_t i = 0; i < insts.size(); ++i) {
-        if (insts[i].op != kOpFunction) continue;
-        size_t fn_end = i + 1;
-        while (fn_end < insts.size() && insts[fn_end].op != kOpFunctionEnd) ++fn_end;
-        if (fn_end >= insts.size()) break;
-
-        std::unordered_map<uint32_t, SDef> defs;
-        uint32_t blk = 0;
-        for (size_t j = i + 1; j < fn_end; ++j) {
-            if (insts[j].op == kOpLabel) ++blk;
-            else if (insts[j].op == kOpSampledImage && insts[j].wc == 5) {
-                uint32_t p = insts[j].pos;
-                SDef d{(uint32_t)j, blk, spv[p+1], spv[p+2], spv[p+3], spv[p+4]};
-                defs[d.res_id] = d;
-            }
-        }
-        if (defs.empty()) { i = fn_end; continue; }
-
-        std::unordered_map<uint32_t, std::vector<SUse>> uses;
-        blk = 0;
-        for (size_t j = i + 1; j < fn_end; ++j) {
-            uint32_t op = insts[j].op;
-            if (op == kOpLabel) { ++blk; continue; }
-            if (op == kOpSampledImage) continue;
-            uint32_t p = insts[j].pos, wc = insts[j].wc;
-            // ONLY inspect exact SSA SampledImage operand positions (NEVER literal bitmasks like OpImageFetch ImageOperands,
-            // OpCompositeExtract indices, OpVectorShuffle components, or OpConstant literals!).
-            bool is_sampled_img_op =
-                (op >= 87u && op <= 94u) ||   // OpImageSample{,Proj}{,Dref}{Implicit,Explicit}Lod
-                op == 100u || op == 101u ||   // OpImage, OpImageQueryLod
-                (op >= 305u && op <= 312u) || // OpImageSparseSample*
-                op == 83u;                    // OpCopyObject
-            if (is_sampled_img_op && wc >= 4u) {
-                uint32_t w = spv[p + 3u];
-                if (defs.find(w) != defs.end()) uses[w].push_back({(uint32_t)j, 3u, blk});
-            } else if (op == 57u && wc >= 5u) { // OpFunctionCall arguments at k >= 4
-                for (uint32_t k = 4u; k < wc; ++k) {
-                    uint32_t w = spv[p + k];
-                    if (defs.find(w) != defs.end()) uses[w].push_back({(uint32_t)j, k, blk});
-                }
-            }
-        }
-
-        for (const auto& kv : defs) {
-            const SDef& d = kv.second;
-            auto uit = uses.find(d.res_id);
-            if (uit == uses.end() || uit->second.empty()) continue;
-            bool cross_block = false;
-            for (const auto& u : uit->second) {
-                if (u.block_id != d.block_id) { cross_block = true; break; }
-            }
-            if (!cross_block) continue;
-
-            modified = true;
-            skip_inst[d.inst_idx] = 1;
-            // Group uses by consumer instruction index so each consumer gets its OpSampledImage right before it
-            std::unordered_map<uint32_t, uint32_t> inst_to_id;
-            bool reused_orig = false;
-            for (const auto& u : uit->second) {
-                auto it_id = inst_to_id.find(u.inst_idx);
-                uint32_t use_id = 0;
-                if (it_id != inst_to_id.end()) {
-                    use_id = it_id->second;
-                } else {
-                    if (!reused_orig) {
-                        use_id = d.res_id;
-                        reused_orig = true;
-                    } else {
-                        use_id = id_bound++;
-                        cloned_ids.push_back({d.res_id, use_id});
-                    }
-                    inst_to_id[u.inst_idx] = use_id;
-                    insert_before[u.inst_idx].push_back({(5u << 16) | kOpSampledImage, d.res_type, use_id, d.img_id, d.smp_id});
-                }
-                if (use_id != d.res_id) {
-                    rewrite_word[((uint64_t)u.inst_idx << 32) | u.word_k] = use_id;
-                }
-            }
-        }
-        i = fn_end;
-    }
-
-    if (!modified) return;
-
-    // Collect any OpDecorate instructions targeting cloned original IDs
-    std::vector<std::vector<uint32_t>> extra_decs;
-    if (!cloned_ids.empty()) {
-        for (size_t i = 0; i < insts.size(); ++i) {
-            if (insts[i].op == kOpDecorate && insts[i].wc >= 3) {
-                uint32_t tgt = spv[insts[i].pos + 1];
-                for (const auto& pr : cloned_ids) {
-                    if (pr.first == tgt) {
-                        std::vector<uint32_t> dec(spv.begin() + insts[i].pos, spv.begin() + insts[i].pos + insts[i].wc);
-                        dec[1] = pr.second;
-                        extra_decs.push_back(std::move(dec));
-                    }
-                }
-            }
-        }
-    }
-
-    // Emit cloned OpDecorate instructions inside the SPIR-V Annotations section (right before types/globals!)
-    size_t insert_decs_before = insts.size();
-    if (!extra_decs.empty()) {
-        for (size_t i = 0; i < insts.size(); ++i) {
-            uint32_t op = insts[i].op;
-            if ((op >= 19 && op <= 39) || op == kOpFunction) { // first OpType* or OpFunction
-                insert_decs_before = i;
-                break;
-            }
-        }
-    }
-
-    std::vector<uint32_t> out;
-    out.reserve(spv.size() + insert_before.size() * 5 + extra_decs.size() * 4);
-    for (uint32_t h = 0; h < 5; ++h) out.push_back(spv[h]);
-    out[3] = id_bound;
-    bool emitted_extra_decs = extra_decs.empty();
-
-    for (size_t i = 0; i < insts.size(); ++i) {
-        if (!emitted_extra_decs && i == insert_decs_before) {
-            for (const auto& dec : extra_decs) out.insert(out.end(), dec.begin(), dec.end());
-            emitted_extra_decs = true;
-        }
-        if (skip_inst[i]) continue;
-        auto iit = insert_before.find((uint32_t)i);
-        if (iit != insert_before.end()) {
-            for (const auto& ins5 : iit->second) out.insert(out.end(), ins5.begin(), ins5.end());
-        }
-        uint32_t p = insts[i].pos, wc = insts[i].wc;
-        for (uint32_t k = 0; k < wc; ++k) {
-            uint32_t w = spv[p + k];
-            if (k >= 1) {
-                auto rit = rewrite_word.find(((uint64_t)i << 32) | k);
-                if (rit != rewrite_word.end()) w = rit->second;
-            }
-            out.push_back(w);
-        }
-    }
-    spv.swap(out);
-}
-
-// Khronos SPIR-V Spec Sanitizer: glslang in Compute mode can lower `textureClampARB(..., minLod, bias)` into
-// `OpImageSampleExplicitLod ... Bias|Lod|MinLod`, which violates SPIR-V (Bias is legal ONLY on ImplicitLod!).
-// Bit 0 (Bias) is always the very first image operand right after the ImageOperands mask word, so clearing
-// bit 0 and dropping word (mask_idx + 1) restores 100% spec-valid SPIR-V!
-static void sm_strip_explicit_lod_bias(std::vector<uint32_t>& spv) {
-    if (spv.size() < 5 || spv[0] != 0x07230203u) return;
-    bool need_fix = false;
-    for (size_t p = 5; p < spv.size(); ) {
-        uint32_t w0 = spv[p], wc = w0 >> 16, op = w0 & 0xFFFFu;
-        if (wc == 0 || p + wc > spv.size()) return;
-        bool is_dref = (op == 90u || op == 94u || op == 308u || op == 312u);
-        bool is_expl = is_dref || (op == 88u || op == 92u || op == 306u || op == 310u);
-        uint32_t midx = is_dref ? 6u : 5u;
-        if (is_expl && wc > midx + 1u && (spv[p + midx] & 0x1u) != 0u) { need_fix = true; break; }
-        p += wc;
-    }
-    if (!need_fix) return;
-    std::vector<uint32_t> out;
-    out.reserve(spv.size());
-    for (size_t h = 0; h < 5; ++h) out.push_back(spv[h]);
-    for (size_t p = 5; p < spv.size(); ) {
-        uint32_t w0 = spv[p], wc = w0 >> 16, op = w0 & 0xFFFFu;
-        bool is_dref = (op == 90u || op == 94u || op == 308u || op == 312u);
-        bool is_expl = is_dref || (op == 88u || op == 92u || op == 306u || op == 310u);
-        uint32_t midx = is_dref ? 6u : 5u;
-        if (is_expl && wc > midx + 1u && (spv[p + midx] & 0x1u) != 0u) {
-            out.push_back(((wc - 1u) << 16) | op);
-            for (uint32_t k = 1u; k < wc; ++k) {
-                if (k == midx) out.push_back(spv[p + k] & ~0x1u);
-                else if (k == midx + 1u) continue; // drop illegal Bias operand
-                else out.push_back(spv[p + k]);
-            }
-        } else {
-            for (uint32_t k = 0u; k < wc; ++k) out.push_back(spv[p + k]);
-        }
-        p += wc;
-    }
-    spv.swap(out);
-}
-
-// NVIDIA Hopper (GH100/H20) Graphics Constant Cache (GPCCLIENT_GCC) workaround:
-// Accessing a bindless/mutable Uniform Buffer descriptor array (`StorageClass Uniform` array of
-// `Block` structs) in compute pipelines on Hopper can trigger `Xid 31 GPCCLIENT_GCC FAULT_PDE`
-// in NVIDIA's internal constant-cache VA window. Promoting all UBO descriptor arrays (`dims >= 1`)
-// to read-only `StorageClass StorageBuffer` (with matching `VK_DESCRIPTOR_TYPE_STORAGE_BUFFER`
-// updates in `sm_UpdateDescriptorSets` / `sm_CreateDescriptorSetLayout`) routes reads through
-// 64-bit L1/L2 global loads (`LDG`) with bit-identical `Block` std140 layout, bypassing
-// `GPCCLIENT_GCC` completely. Non-array single UBOs (`dims == 0`) remain untouched.
-bool sm_promote_ubo_array_to_ssbo(std::vector<uint32_t>& spv) {
-    if (spv.size() < 5 || spv[0] != 0x07230203u) return false;
-
-    struct InstRef { size_t pos; uint32_t wc; uint32_t op; bool in_func; };
-    std::vector<InstRef> insts;
-    insts.reserve(spv.size() / 4);
-
-    bool has_cap_ubo_dyn = false, has_cap_sb_dyn = false;
-    bool has_cap_ubo_nu  = false, has_cap_sb_nu  = false;
-    bool has_ext_sb_sc   = false;
-    std::unordered_set<uint32_t> block_structs;
-    std::unordered_set<uint32_t> bufblock_structs;
-    std::unordered_set<uint32_t> nonwritable_ids;
-    std::unordered_set<uint32_t> const_ids;
-    std::unordered_map<uint32_t, uint32_t> arr_elem; // array_tid -> elem_tid
-    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> ptr_info; // ptr_tid -> {sc, pointee}
-    std::unordered_map<uint32_t, size_t> ptr_def_idx;                     // ptr_tid -> inst idx
-    std::unordered_map<uint32_t, uint32_t> existing_sb_ptr;               // pointee_tid -> existing StorageBuffer ptr_tid
-
-    auto is_header_or_annot_op = [](uint32_t op) -> bool {
-        switch (op) {
-            case 17: case 10: case 11: case 14: case 15: case 16: case 331:
-            case 2: case 3: case 4: case 5: case 6: case 7: case 330:
-            case 71: case 72: case 73: case 74: case 75: case 332: case 5632: case 5633:
-                return true;
-            default: return false;
-        }
-    };
-
-    size_t cap_insert_idx = 0;
-    size_t ext_insert_idx = 0;
-    size_t dec_insert_idx = SIZE_MAX;
-    bool in_func = false;
-
-    for (size_t p = 5; p < spv.size(); ) {
-        uint32_t w0 = spv[p], wc = w0 >> 16, op = w0 & 0xFFFFu;
-        if (wc == 0 || p + wc > spv.size()) return false;
-        if (op == 54) in_func = true;
-        size_t idx = insts.size();
-        insts.push_back({p, wc, op, in_func});
-
-        if (op == 17 && wc >= 2) { // OpCapability
-            cap_insert_idx = idx + 1;
-            ext_insert_idx = idx + 1;
-            uint32_t cap = spv[p + 1];
-            if (cap == 28u) has_cap_ubo_dyn = true;
-            else if (cap == 30u) has_cap_sb_dyn = true;
-            else if (cap == 5306u) has_cap_ubo_nu = true;
-            else if (cap == 5308u) has_cap_sb_nu = true;
-        } else if (op == 10 && wc >= 2) { // OpExtension
-            ext_insert_idx = idx + 1;
-            const char* ext = reinterpret_cast<const char*>(&spv[p + 1]);
-            size_t max_len = (size_t)(wc - 1) * 4;
-            if (strnlen(ext, max_len) == 36 && memcmp(ext, "SPV_KHR_storage_buffer_storage_class", 36) == 0)
-                has_ext_sb_sc = true;
-        }
-        if (dec_insert_idx == SIZE_MAX && !is_header_or_annot_op(op)) dec_insert_idx = idx;
-
-        if (op == 71 && wc >= 3) { // OpDecorate
-            uint32_t tid = spv[p + 1], dec = spv[p + 2];
-            if (dec == 2u) block_structs.insert(tid);
-            else if (dec == 3u) bufblock_structs.insert(tid);
-            else if (dec == 24u) nonwritable_ids.insert(tid);
-        } else if (op == 28 && wc >= 4) { // OpTypeArray
-            arr_elem[spv[p + 1]] = spv[p + 2];
-        } else if (op == 29 && wc >= 3) { // OpTypeRuntimeArray
-            arr_elem[spv[p + 1]] = spv[p + 2];
-        } else if (op == 32 && wc >= 4) { // OpTypePointer
-            uint32_t tid = spv[p + 1], sc = spv[p + 2], pt = spv[p + 3];
-            ptr_info[tid] = {sc, pt};
-            ptr_def_idx[tid] = idx;
-            if (sc == 12u) existing_sb_ptr[pt] = tid;
-        } else if ((op >= 41 && op <= 46) || (op >= 48 && op <= 52) || op == 1) {
-            if (wc >= 3) const_ids.insert(spv[p + 2]);
-        }
-        if (op == 56) in_func = false;
-        p += wc;
-    }
-    if (dec_insert_idx == SIZE_MAX) return false;
-
-    // Step 1: Identify every global OpVariable of StorageClass Uniform (2) whose pointee is an array of Block struct
-    std::unordered_map<uint32_t, uint32_t> ubo_arr_dims; // var_id -> leading array dims
-    std::unordered_set<uint32_t> promoted_ptrs;
-    std::unordered_map<size_t, uint32_t> rewrite_rtype;  // inst_idx -> old Uniform ptr_tid to convert to StorageBuffer
-    std::unordered_set<size_t> rewrite_var_sc;           // OpVariable inst_idx whose StorageClass 2 -> 12
-
-    for (size_t i = 0; i < insts.size(); ++i) {
-        const auto& ins = insts[i];
-        if (ins.op != 59 || ins.wc < 4) continue; // OpVariable
-        uint32_t ptype = spv[ins.pos + 1];
-        uint32_t vid   = spv[ins.pos + 2];
-        uint32_t sc    = spv[ins.pos + 3];
-        if (sc != 2u) continue;
-        auto pit = ptr_info.find(ptype);
-        if (pit == ptr_info.end()) continue;
-        uint32_t cur = pit->second.second;
-        uint32_t dims = 0;
-        while (true) {
-            auto ait = arr_elem.find(cur);
-            if (ait == arr_elem.end()) break;
-            cur = ait->second;
-            ++dims;
-        }
-        if (dims > 0 && block_structs.count(cur) && !bufblock_structs.count(cur)) {
-            ubo_arr_dims[vid] = dims;
-            promoted_ptrs.insert(vid);
-            rewrite_rtype[i] = ptype;
-            rewrite_var_sc.insert(i);
-        }
-    }
-    if (ubo_arr_dims.empty()) return false;
-
-    // Step 2: Propagate StorageBuffer pointer type through every derived AccessChain / CopyObject / Phi / Select
-    bool uses_dyn_idx = false;
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        for (size_t i = 0; i < insts.size(); ++i) {
-            const auto& ins = insts[i];
-            if (!ins.in_func) continue;
-            if ((ins.op == 65 || ins.op == 66 || ins.op == 67) && ins.wc >= 4) {
-                uint32_t rtype = spv[ins.pos + 1], res_id = spv[ins.pos + 2], base = spv[ins.pos + 3];
-                auto vit = ubo_arr_dims.find(base);
-                if (vit != ubo_arr_dims.end()) {
-                    uint32_t nidx = ins.wc - 4u;
-                    uint32_t check = std::min(vit->second, nidx);
-                    for (uint32_t k = 0; k < check; ++k) {
-                        if (!const_ids.count(spv[ins.pos + 4 + k])) uses_dyn_idx = true;
-                    }
-                }
-                if (promoted_ptrs.count(base) && promoted_ptrs.insert(res_id).second) {
-                    rewrite_rtype[i] = rtype;
-                    changed = true;
-                }
-            } else if (ins.op == 83 && ins.wc >= 4) { // OpCopyObject
-                uint32_t rtype = spv[ins.pos + 1], res_id = spv[ins.pos + 2], opnd = spv[ins.pos + 3];
-                if (promoted_ptrs.count(opnd) && promoted_ptrs.insert(res_id).second) {
-                    rewrite_rtype[i] = rtype;
-                    changed = true;
-                }
-            } else if (ins.op == 245 && ins.wc >= 5) { // OpPhi
-                uint32_t rtype = spv[ins.pos + 1], res_id = spv[ins.pos + 2];
-                if (!promoted_ptrs.count(res_id)) {
-                    for (uint32_t k = 3; k + 1 < ins.wc; k += 2) {
-                        if (promoted_ptrs.count(spv[ins.pos + k])) {
-                            promoted_ptrs.insert(res_id);
-                            rewrite_rtype[i] = rtype;
-                            changed = true;
-                            break;
-                        }
-                    }
-                }
-            } else if (ins.op == 169 && ins.wc >= 6) { // OpSelect
-                uint32_t rtype = spv[ins.pos + 1], res_id = spv[ins.pos + 2];
-                if (!promoted_ptrs.count(res_id) &&
-                    (promoted_ptrs.count(spv[ins.pos + 4]) || promoted_ptrs.count(spv[ins.pos + 5]))) {
-                    promoted_ptrs.insert(res_id);
-                    rewrite_rtype[i] = rtype;
-                    changed = true;
-                }
-            }
-        }
-    }
-
-    // Step 3: Map each used Uniform OpTypePointer -> existing or freshly allocated StorageBuffer OpTypePointer
-    uint32_t id_bound = spv[3];
-    std::unordered_map<uint32_t, uint32_t> uniform_to_sb_ptr; // old Uniform ptr_tid -> StorageBuffer ptr_tid
-    std::unordered_map<size_t, std::vector<std::array<uint32_t, 4>>> insert_ptr_after;
-
-    for (const auto& kv : rewrite_rtype) {
-        uint32_t old_ptid = kv.second;
-        if (uniform_to_sb_ptr.count(old_ptid)) continue;
-        auto pit = ptr_info.find(old_ptid);
-        if (pit == ptr_info.end() || pit->second.first != 2u) {
-            uniform_to_sb_ptr[old_ptid] = old_ptid;
-            continue;
-        }
-        uint32_t pointee = pit->second.second;
-        auto eit = existing_sb_ptr.find(pointee);
-        if (eit != existing_sb_ptr.end()) {
-            uniform_to_sb_ptr[old_ptid] = eit->second;
-        } else {
-            uint32_t new_ptid = id_bound++;
-            existing_sb_ptr[pointee] = new_ptid;
-            uniform_to_sb_ptr[old_ptid] = new_ptid;
-            // Emit immediately after the original OpTypePointer Uniform <pointee> so <pointee> is guaranteed defined!
-            insert_ptr_after[ptr_def_idx[old_ptid]].push_back({(4u << 16) | 32u, new_ptid, 12u, pointee});
-        }
-    }
-
-    std::vector<uint32_t> add_nonwritable;
-    for (const auto& kv : ubo_arr_dims) {
-        if (!nonwritable_ids.count(kv.first)) add_nonwritable.push_back(kv.first);
-    }
-    std::sort(add_nonwritable.begin(), add_nonwritable.end());
-
-    bool add_cap_sb_dyn = (has_cap_ubo_dyn || uses_dyn_idx) && !has_cap_sb_dyn;
-    bool add_cap_sb_nu  = has_cap_ubo_nu && !has_cap_sb_nu;
-    bool add_ext_sb_sc  = (spv[1] < 0x00010300u) && !has_ext_sb_sc;
-
-    std::vector<uint32_t> out;
-    out.reserve(spv.size() + insert_ptr_after.size() * 4 + add_nonwritable.size() * 3 + 24);
-    for (size_t h = 0; h < 5; ++h) out.push_back(spv[h]);
-    out[3] = id_bound;
-
-    auto emit_caps = [&]() {
-        if (add_cap_sb_dyn) { out.push_back((2u << 16) | 17u); out.push_back(30u); }
-        if (add_cap_sb_nu)  { out.push_back((2u << 16) | 17u); out.push_back(5308u); }
-    };
-    auto emit_ext = [&]() {
-        if (add_ext_sb_sc) {
-            static const char kExt[] = "SPV_KHR_storage_buffer_storage_class"; // 36 + NUL = 37 -> 40B = 10 words
-            uint32_t w[10] = {0};
-            memcpy(w, kExt, sizeof(kExt));
-            out.push_back((11u << 16) | 10u);
-            for (uint32_t k = 0; k < 10; ++k) out.push_back(w[k]);
-        }
-    };
-    auto emit_decs = [&]() {
-        for (uint32_t vid : add_nonwritable) {
-            out.push_back((3u << 16) | 71u);
-            out.push_back(vid);
-            out.push_back(24u); // Decoration NonWritable
-        }
-    };
-
-    bool caps_done = false, ext_done = false, decs_done = false;
-    for (size_t i = 0; i < insts.size(); ++i) {
-        if (!caps_done && i == cap_insert_idx) { emit_caps(); caps_done = true; }
-        if (!ext_done  && i == ext_insert_idx) { emit_ext();  ext_done  = true; }
-        if (!decs_done && i == dec_insert_idx) { emit_decs(); decs_done = true; }
-
-        const auto& ins = insts[i];
-        auto rwit = rewrite_rtype.find(i);
-        if (rwit != rewrite_rtype.end()) {
-            uint32_t new_ptid = uniform_to_sb_ptr[rwit->second];
-            bool is_var = rewrite_var_sc.count(i) != 0;
-            for (uint32_t k = 0; k < ins.wc; ++k) {
-                uint32_t w = spv[ins.pos + k];
-                if (k == 1) w = new_ptid;
-                else if (is_var && k == 3) w = 12u; // StorageClass StorageBuffer
-                out.push_back(w);
-            }
-        } else {
-            out.insert(out.end(), spv.begin() + ins.pos, spv.begin() + ins.pos + ins.wc);
-        }
-
-        auto npit = insert_ptr_after.find(i);
-        if (npit != insert_ptr_after.end()) {
-            for (const auto& np : npit->second) out.insert(out.end(), np.begin(), np.end());
-        }
-    }
-    if (!caps_done) emit_caps();
-    if (!ext_done)  emit_ext();
-    if (!decs_done) emit_decs();
-    spv.swap(out);
-    return true;
-}
-
-// Vulkan SPIR-V Independent-Thread-Scheduling Safety Sanitizer (Hopper/Ampere/Ada Warp32 GPUs):
-// Compute shaders authored for Wave64 (LocalSize = 64 == 1 subgroup) occasionally emit
-// `if (subgroupElect()) { init shared from read-only SSBO; } OpControlBarrier(Workgroup, Workgroup, ...)`
-// inside per-thread divergent selection blocks (`OpSelectionMerge`). On Warp32 GPUs with Independent
-// Thread Scheduling:
-//   - `OpControlBarrier(Workgroup)` (`BAR.SYNC`) deadlocks whenever only 1 of 2 warps enters the branch.
-//   - `OpControlBarrier(Subgroup)` (`WARPSYNC 0xFFFFFFFF`) deadlocks whenever only K < 32 lanes enter.
-//   - Plain `OpMemoryBarrier` without letting non-elected lanes initialize shared memory races with
-//     the elected lane's HBM loads, reading uninitialized shared memory (e.g., loop bounds -> Xid 109).
-// When the `if (subgroupElect())` then-block is statically proven pure/idempotent (only `Workgroup`
-// `OpStore`s, zero atomics, zero global/image writes, single straight-line block branching to `merge`
-// with no `OpPhi` in `merge`), removing the `subgroupElect` branch so every active lane performs the
-// cached shared-memory init itself + lowering the merge `OpControlBarrier` to `OpMemoryBarrier`
-// guarantees BOTH zero deadlock AND zero uninitialized shared-memory race!
+// Pure SPIR-V binary IR passes (sm_sink_op_sampled_image, sm_strip_explicit_lod_bias,
+// sm_promote_ubo_array_to_ssbo, sm_sanitize_divergent_workgroup_barrier_ir,
+// sm_lower_msaa_image_to_1x, sm_lower_wave_a4_spirv) live in src/smrast_spirv_ir.cpp.
 bool sm_sanitize_divergent_workgroup_barrier(std::vector<uint32_t>& spv) {
-    if (spv.size() < 5 || spv[0] != 0x07230203u) return false;
-
-    std::unordered_set<uint32_t> int32_types;
-    std::unordered_map<uint32_t, uint32_t> const_val; // id -> val
-    std::unordered_map<uint32_t, uint32_t> ptr_sc;    // ptr_type_id -> storage class
-    std::unordered_set<uint32_t> wg_ptr_vals;         // value ids pointing into StorageClass Workgroup (4)
-    bool has_barrier = false, has_elect = false;
-    bool has_local_size = false;
-    uint64_t local_size_prod = 0;
-
-    for (size_t p = 5; p < spv.size(); ) {
-        uint32_t w0 = spv[p], wc = w0 >> 16, op = w0 & 0xFFFFu;
-        if (wc == 0 || p + wc > spv.size()) return false;
-        if (op == 16u && wc >= 6u && spv[p + 2] == 17u) { // OpExecutionMode LocalSize
-            has_local_size = true;
-            local_size_prod = (uint64_t)spv[p + 3] * (uint64_t)spv[p + 4] * (uint64_t)spv[p + 5];
-        } else if (op == 21u && wc == 4u && spv[p + 2] == 32u) { // OpTypeInt 32
-            int32_types.insert(spv[p + 1]);
-        } else if (op == 32u && wc >= 4u) { // OpTypePointer
-            ptr_sc[spv[p + 1]] = spv[p + 2];
-        } else if (op == 59u && wc >= 4u && spv[p + 3] == 4u) { // OpVariable StorageClass Workgroup
-            wg_ptr_vals.insert(spv[p + 2]);
-        } else if (op == 43u && wc == 4u && int32_types.count(spv[p + 1])) { // OpConstant int32
-            const_val[spv[p + 2]] = spv[p + 3];
-        } else if (op == 224u) { // OpControlBarrier
-            has_barrier = true;
-        } else if (op == 333u) { // OpGroupNonUniformElect
-            has_elect = true;
-        }
-        p += wc;
-    }
-    if (!has_barrier || !has_elect) return false;
-    if (has_local_size && local_size_prod > 0 && local_size_prod <= 32u) return false;
-
-    std::unordered_set<size_t> drop_positions;            // OpSelectionMerge positions to remove
-    std::unordered_map<size_t, uint32_t> branch_to_then;  // OpBranchConditional pos -> unconditional OpBranch target
-    std::unordered_set<size_t> bar_to_membar;             // OpControlBarrier pos -> OpMemoryBarrier
-
-    for (size_t p = 5; p < spv.size(); ) {
-        uint32_t w0 = spv[p], wc = w0 >> 16, op = w0 & 0xFFFFu;
-        if (op != 54u) { p += wc; continue; } // OpFunction
-        p += wc;
-
-        struct Block {
-            uint32_t label = 0;
-            uint32_t merge_lbl = 0;
-            size_t   sel_merge_pos = 0;
-            size_t   term_pos = 0;
-            uint32_t term_op = 0;
-            uint32_t cond_id = 0;
-            uint32_t true_lbl = 0, false_lbl = 0;
-            uint32_t elect_res_id = 0;
-            bool is_sel = false;
-            bool has_phi = false;
-            bool pure_wg_init = true; // true iff zero atomics, zero image writes, only Workgroup stores
-            std::vector<uint32_t> succ_lbls;
-            std::vector<size_t> wg_barriers;
-        };
-        std::vector<Block> blks;
-        std::unordered_map<uint32_t, size_t> lbl_to_idx;
-        bool fn_has_bar = false, fn_has_elect = false;
-
-        while (p < spv.size()) {
-            uint32_t bw0 = spv[p], bwc = bw0 >> 16, bop = bw0 & 0xFFFFu;
-            if (bwc == 0 || p + bwc > spv.size()) return false;
-            if (bop == 56u) { p += bwc; break; } // OpFunctionEnd
-            if (bop == 248u && bwc >= 2u) { // OpLabel
-                lbl_to_idx[spv[p + 1]] = blks.size();
-                blks.push_back(Block{spv[p + 1]});
-            } else if (!blks.empty()) {
-                Block& cur = blks.back();
-                if ((bop == 65u || bop == 66u || bop == 67u) && bwc >= 4u) { // Op*AccessChain
-                    auto pit = ptr_sc.find(spv[p + 1]);
-                    if (pit != ptr_sc.end() && pit->second == 4u) wg_ptr_vals.insert(spv[p + 2]);
-                } else if (bop == 245u) { // OpPhi
-                    cur.has_phi = true;
-                } else if (bop == 62u && bwc >= 3u) { // OpStore
-                    if (!wg_ptr_vals.count(spv[p + 1])) cur.pure_wg_init = false;
-                } else if (bop == 99u || (bop >= 227u && bop <= 244u) || bop == 57u) { // OpImageWrite / OpAtomic* / OpFunctionCall
-                    cur.pure_wg_init = false;
-                } else if (bop == 247u && bwc >= 3u) { // OpSelectionMerge
-                    cur.merge_lbl = spv[p + 1];
-                    cur.sel_merge_pos = p;
-                    cur.is_sel = true;
-                } else if (bop == 246u && bwc >= 4u) { // OpLoopMerge
-                    cur.merge_lbl = spv[p + 1];
-                    cur.is_sel = false;
-                } else if (bop == 249u && bwc >= 2u) { // OpBranch
-                    cur.term_pos = p; cur.term_op = bop;
-                    cur.succ_lbls.push_back(spv[p + 1]);
-                } else if (bop == 250u && bwc >= 4u) { // OpBranchConditional
-                    cur.term_pos = p; cur.term_op = bop;
-                    cur.cond_id = spv[p + 1]; cur.true_lbl = spv[p + 2]; cur.false_lbl = spv[p + 3];
-                    cur.succ_lbls.push_back(spv[p + 2]);
-                    cur.succ_lbls.push_back(spv[p + 3]);
-                } else if (bop == 251u && bwc >= 3u) { // OpSwitch
-                    cur.term_pos = p; cur.term_op = bop;
-                    cur.succ_lbls.push_back(spv[p + 2]);
-                    for (uint32_t k = 3u; k < bwc; ++k) cur.succ_lbls.push_back(spv[p + k]);
-                } else if (bop == 333u && bwc >= 4u) { // OpGroupNonUniformElect
-                    cur.elect_res_id = spv[p + 2];
-                    fn_has_elect = true;
-                } else if (bop == 224u && bwc == 4u) { // OpControlBarrier
-                    auto cit = const_val.find(spv[p + 1]);
-                    if (cit != const_val.end() && cit->second == 2u) {
-                        cur.wg_barriers.push_back(p);
-                        fn_has_bar = true;
-                    }
-                }
-            }
-            p += bwc;
-        }
-        if (!fn_has_bar || !fn_has_elect || blks.empty()) continue;
-
-        const size_t nb = blks.size();
-        std::vector<uint32_t> sel_depth(nb, 0u);
-        std::vector<uint32_t> visited_gen(nb, 0u);
-        std::vector<size_t> queue;
-        queue.reserve(64);
-        uint32_t gen = 0;
-
-        for (size_t h = 0; h < nb; ++h) {
-            if (!blks[h].is_sel || blks[h].merge_lbl == 0u) continue;
-            auto mit = lbl_to_idx.find(blks[h].merge_lbl);
-            if (mit == lbl_to_idx.end()) continue;
-            size_t m_idx = mit->second;
-
-            ++gen;
-            queue.clear();
-            for (uint32_t sl : blks[h].succ_lbls) {
-                auto sit = lbl_to_idx.find(sl);
-                if (sit == lbl_to_idx.end() || sit->second == m_idx) continue;
-                if (visited_gen[sit->second] != gen) {
-                    visited_gen[sit->second] = gen;
-                    queue.push_back(sit->second);
-                }
-            }
-            for (size_t qi = 0; qi < queue.size(); ++qi) {
-                size_t u = queue[qi];
-                sel_depth[u]++;
-                for (uint32_t sl : blks[u].succ_lbls) {
-                    auto sit = lbl_to_idx.find(sl);
-                    if (sit == lbl_to_idx.end() || sit->second == m_idx) continue;
-                    if (visited_gen[sit->second] != gen) {
-                        visited_gen[sit->second] = gen;
-                        queue.push_back(sit->second);
-                    }
-                }
-            }
-        }
-
-        // Match exact divergent `if (subgroupElect()) { pure_wg_init; } merge: OpControlBarrier(Workgroup)` pattern!
-        for (size_t h = 0; h < nb; ++h) {
-            const Block& H = blks[h];
-            if (!H.is_sel || H.term_op != 250u || H.elect_res_id == 0u || H.cond_id != H.elect_res_id) continue;
-            if (H.false_lbl != H.merge_lbl || H.true_lbl == H.merge_lbl) continue;
-            auto tit = lbl_to_idx.find(H.true_lbl);
-            auto mit = lbl_to_idx.find(H.merge_lbl);
-            if (tit == lbl_to_idx.end() || mit == lbl_to_idx.end()) continue;
-            const Block& T = blks[tit->second];
-            const Block& M = blks[mit->second];
-            if (sel_depth[mit->second] == 0u || M.wg_barriers.empty() || M.has_phi) continue;
-            if (!T.pure_wg_init || T.term_op != 249u || T.succ_lbls.size() != 1u || T.succ_lbls[0] != H.merge_lbl) continue;
-
-            // Safe! Every active lane executes T (idempotent Workgroup shared-memory init) + OpMemoryBarrier in M!
-            drop_positions.insert(H.sel_merge_pos);
-            branch_to_then[H.term_pos] = H.true_lbl;
-            for (size_t bp : M.wg_barriers) bar_to_membar.insert(bp);
-        }
-    }
-
-    if (bar_to_membar.empty()) return false;
-
-    std::vector<uint32_t> out;
-    out.reserve(spv.size());
-    for (size_t h = 0; h < 5; ++h) out.push_back(spv[h]);
-    for (size_t p = 5; p < spv.size(); ) {
-        uint32_t wc = spv[p] >> 16;
-        if (drop_positions.count(p)) {
-            // drop OpSelectionMerge
-        } else if (branch_to_then.count(p)) {
-            out.push_back((2u << 16) | 249u); // OpBranch %then_lbl
-            out.push_back(branch_to_then[p]);
-        } else if (bar_to_membar.count(p) && wc == 4u) {
-            out.push_back((3u << 16) | 225u); // OpMemoryBarrier %mem %sem
-            out.push_back(spv[p + 2]);
-            out.push_back(spv[p + 3]);
-        } else {
-            out.insert(out.end(), spv.begin() + p, spv.begin() + p + wc);
-        }
-        p += wc;
-    }
-    spv.swap(out);
-
+    if (!sm_sanitize_divergent_workgroup_barrier_ir(spv)) return false;
     // Round-trip the sanitized compute shader through SPIRV-Cross -> shaderc (cached in-memory + on-disk)
     // to emit clean structured Logical GLSL SPIR-V 1.6 free of dead OpGroupNonUniformElect and unstructured
     // frontier-PHI ladders that can still miscompile on Hopper 535 drivers after CFG rewrites.
@@ -867,853 +170,6 @@ bool sm_sanitize_divergent_workgroup_barrier(std::vector<uint32_t>& spv) {
         }
         if (ctx) spvc_context_destroy(ctx);
     }
-    return true;
-}
-
-// Lower multisampled OpTypeImage (MS=1) and all multisample image ops to single-sampled (MS=0).
-// For 2D non-arrayed MSAA images, SmRast-VK spatially packs 4x (or 2x) samples into a (2W x 2H)
-// single-sampled image where logical texel (x, y) sample s maps to physical ((x<<1)|(s&1), (y<<1)|((s>>1)&1)).
-// Unless SMRAST_NO_MSAA4 is set, OpImageFetch/OpImageQuerySize/OpImageQuerySamples are remapped exactly.
-bool sm_lower_msaa_image_to_1x(std::vector<uint32_t>& spv) {
-    if (spv.size() < 5 || spv[0] != 0x07230203u) return false;
-    static const bool kNoMsaa4 = (sm_config().no_msaa4);
-
-    auto make_img_key = [](const std::vector<uint32_t>& s, size_t p, uint32_t wc) -> std::string {
-        // Key by (sampled_ty, dim, depth, arrayed, MS=0, sampled, fmt, optional_access)
-        std::string k;
-        k.reserve(36);
-        for (uint32_t i = 2; i < wc; ++i) {
-            uint32_t w = (i == 6u) ? 0u : s[p + i];
-            k.append((const char*)&w, 4);
-        }
-        return k;
-    };
-
-    std::unordered_map<std::string, uint32_t> ms0_img_by_key;
-    std::unordered_set<uint32_t> ms_img_types;
-    std::unordered_set<uint32_t> ms_2d_img_types;
-    std::unordered_set<uint32_t> ms_sampled1_img_types;
-    std::unordered_map<uint32_t, uint32_t> img_type_remap; // dropped duplicate MS=1 OpTypeImage -> existing MS=0 id
-    std::unordered_map<uint32_t, uint32_t> ptr_pointee;
-    std::unordered_map<uint32_t, uint32_t> vec_elem_type;
-    std::unordered_map<uint32_t, uint32_t> vec_len;
-    std::unordered_map<uint32_t, uint32_t> val_type;
-    std::unordered_map<uint64_t, uint32_t> const_map; // ((uint64_t)ty << 32) | val -> id
-    uint32_t i32_type_id = 0, u32_type_id = 0;
-    size_t first_func_pos = spv.size();
-
-    // Pre-pass 1: collect all existing MS=0 OpTypeImage declarations first so order doesn't matter!
-    for (size_t p = 5; p < spv.size(); ) {
-        uint32_t wc = spv[p] >> 16;
-        uint32_t op = spv[p] & 0xFFFFu;
-        if (wc == 0 || p + wc > spv.size()) return false;
-        if (op == 25u && wc >= 9u && spv[p + 6] == 0u) {
-            ms0_img_by_key[make_img_key(spv, p, wc)] = spv[p + 1];
-        }
-        p += wc;
-    }
-
-    // Pre-pass 2: collect MS=1 OpTypeImage (and deduplicate against MS=0), types, constants, value types.
-    for (size_t p = 5; p < spv.size(); ) {
-        uint32_t wc = spv[p] >> 16;
-        uint32_t op = spv[p] & 0xFFFFu;
-        if (op == 54u && first_func_pos == spv.size()) first_func_pos = p; // OpFunction
-        if (op == 25u && wc >= 9u && spv[p + 6] == 1u) { // OpTypeImage with MS == 1
-            uint32_t tid = spv[p + 1];
-            ms_img_types.insert(tid);
-            if (spv[p + 3] == 1u && spv[p + 5] == 0u) ms_2d_img_types.insert(tid); // Dim2D, non-arrayed
-            if (spv[p + 7] == 1u) ms_sampled1_img_types.insert(tid);
-            std::string key = make_img_key(spv, p, wc);
-            auto it = ms0_img_by_key.find(key);
-            if (it != ms0_img_by_key.end()) {
-                img_type_remap[tid] = it->second;
-            } else {
-                ms0_img_by_key[key] = tid;
-            }
-        } else if (op == 21u && wc == 4u && spv[p + 2] == 32u) { // OpTypeInt 32
-            if (spv[p + 3] == 1u && i32_type_id == 0) i32_type_id = spv[p + 1];
-            if (spv[p + 3] == 0u && u32_type_id == 0) u32_type_id = spv[p + 1];
-        } else if (op == 23u && wc == 4u) { // OpTypeVector %id %elem_ty %len
-            vec_elem_type[spv[p + 1]] = spv[p + 2];
-            vec_len[spv[p + 1]] = spv[p + 3];
-        } else if (op == 32u && wc == 4u) { // OpTypePointer
-            ptr_pointee[spv[p + 1]] = spv[p + 3];
-        } else if (op == 43u && wc == 4u) { // OpConstant (32-bit)
-            const_map[((uint64_t)spv[p + 1] << 32) | (uint64_t)spv[p + 3]] = spv[p + 2];
-            val_type[spv[p + 2]] = spv[p + 1];
-        } else if (wc >= 3u && (op == 1u || op == 12u || (op >= 44u && op <= 46u) ||
-                                (op >= 50u && op <= 52u) || op == 55u || op == 57u || op == 59u || op == 61u ||
-                                (op >= 65u && op <= 68u) || (op >= 77u && op <= 107u && op != 99u) ||
-                                (op >= 109u && op <= 207u) || op == 245u || (op >= 305u && op <= 322u))) {
-            val_type[spv[p + 2]] = spv[p + 1];
-        }
-        p += wc;
-    }
-
-    if (ms_img_types.empty()) return false;
-
-    auto remap_ty = [&](uint32_t id) -> uint32_t {
-        auto it = img_type_remap.find(id);
-        return (it != img_type_remap.end()) ? it->second : id;
-    };
-
-    uint32_t next_id = spv[3];
-    std::vector<uint32_t> extra_decls;
-    auto get_or_make_int_type = [&]() -> uint32_t {
-        if (i32_type_id) return i32_type_id;
-        if (u32_type_id) return u32_type_id;
-        i32_type_id = next_id++;
-        extra_decls.push_back((4u << 16) | 21u); // OpTypeInt %id 32 1
-        extra_decls.push_back(i32_type_id);
-        extra_decls.push_back(32u);
-        extra_decls.push_back(1u);
-        return i32_type_id;
-    };
-    auto get_or_make_const = [&](uint32_t ty_id, uint32_t val) -> uint32_t {
-        uint64_t key = ((uint64_t)ty_id << 32) | (uint64_t)val;
-        auto it = const_map.find(key);
-        if (it != const_map.end()) return it->second;
-        uint32_t cid = next_id++;
-        const_map[key] = cid;
-        extra_decls.push_back((4u << 16) | 43u); // OpConstant %ty %cid val
-        extra_decls.push_back(ty_id);
-        extra_decls.push_back(cid);
-        extra_decls.push_back(val);
-        return cid;
-    };
-    auto img_op_bit_words = [](uint32_t bit) -> uint32_t {
-        if (bit == 0x0004u) return 2u; // Grad
-        if (bit == 0x0001u || bit == 0x0002u || bit == 0x0008u || bit == 0x0010u ||
-            bit == 0x0020u || bit == 0x0040u || bit == 0x0080u || bit == 0x0100u ||
-            bit == 0x0200u || bit == 0x10000u) return 1u;
-        return 0u;
-    };
-    auto emit_msaa4_coord = [&](std::vector<uint32_t>& dst, uint32_t coord_id, uint32_t sample_id) -> uint32_t {
-        auto ctit = val_type.find(coord_id);
-        if (ctit == val_type.end()) return coord_id;
-        uint32_t coord_ty = ctit->second;
-        auto etit = vec_elem_type.find(coord_ty);
-        auto vlit = vec_len.find(coord_ty);
-        if (etit == vec_elem_type.end() || vlit == vec_len.end() || vlit->second < 2u) return coord_id;
-        uint32_t elem_ty = etit->second;
-        uint32_t vlen = vlit->second;
-        uint32_t c1 = get_or_make_const(elem_ty, 1u);
-
-        uint32_t cx = next_id++, cy = next_id++;
-        dst.push_back((5u << 16) | 81u); dst.push_back(elem_ty); dst.push_back(cx); dst.push_back(coord_id); dst.push_back(0u);
-        dst.push_back((5u << 16) | 81u); dst.push_back(elem_ty); dst.push_back(cy); dst.push_back(coord_id); dst.push_back(1u);
-        uint32_t cx2 = next_id++, cy2 = next_id++;
-        dst.push_back((5u << 16) | 196u); dst.push_back(elem_ty); dst.push_back(cx2); dst.push_back(cx); dst.push_back(c1);
-        dst.push_back((5u << 16) | 196u); dst.push_back(elem_ty); dst.push_back(cy2); dst.push_back(cy); dst.push_back(c1);
-
-        uint32_t nx = cx2, ny = cy2;
-        if (sample_id != 0u) {
-            uint32_t s_val = sample_id;
-            auto stit = val_type.find(sample_id);
-            if (stit != val_type.end() && stit->second != elem_ty) {
-                s_val = next_id++;
-                dst.push_back((4u << 16) | 124u); dst.push_back(elem_ty); dst.push_back(s_val); dst.push_back(sample_id);
-            }
-            uint32_t sx = next_id++, s_hi = next_id++, sy = next_id++;
-            dst.push_back((5u << 16) | 199u); dst.push_back(elem_ty); dst.push_back(sx);   dst.push_back(s_val); dst.push_back(c1);
-            dst.push_back((5u << 16) | 194u); dst.push_back(elem_ty); dst.push_back(s_hi); dst.push_back(s_val); dst.push_back(c1);
-            dst.push_back((5u << 16) | 199u); dst.push_back(elem_ty); dst.push_back(sy);   dst.push_back(s_hi);  dst.push_back(c1);
-            nx = next_id++; ny = next_id++;
-            dst.push_back((5u << 16) | 197u); dst.push_back(elem_ty); dst.push_back(nx); dst.push_back(cx2); dst.push_back(sx);
-            dst.push_back((5u << 16) | 197u); dst.push_back(elem_ty); dst.push_back(ny); dst.push_back(cy2); dst.push_back(sy);
-        }
-        std::vector<uint32_t> comps = { nx, ny };
-        for (uint32_t k = 2u; k < vlen; ++k) {
-            uint32_t ck = next_id++;
-            dst.push_back((5u << 16) | 81u); dst.push_back(elem_ty); dst.push_back(ck); dst.push_back(coord_id); dst.push_back(k);
-            comps.push_back(ck);
-        }
-        uint32_t ncoord = next_id++;
-        dst.push_back(((3u + vlen) << 16) | 80u); // OpCompositeConstruct
-        dst.push_back(coord_ty);
-        dst.push_back(ncoord);
-        for (uint32_t cid : comps) dst.push_back(cid);
-        return ncoord;
-    };
-
-    // Build pre-function section and function-body section separately so any newly
-    // created OpTypeInt / OpConstant lands cleanly right before first OpFunction.
-    std::vector<uint32_t> head, body;
-    head.reserve(first_func_pos + 16);
-    body.reserve(spv.size() - first_func_pos + 128);
-    for (size_t h = 0; h < 5; ++h) head.push_back(spv[h]);
-
-    for (size_t p = 5; p < spv.size(); ) {
-        uint32_t wc = spv[p] >> 16;
-        uint32_t op = spv[p] & 0xFFFFu;
-        std::vector<uint32_t>& dst = (p < first_func_pos) ? head : body;
-
-        if ((op == 5u || op == 71u || op == 332u || op == 5632u) && wc >= 2u && img_type_remap.count(spv[p + 1])) {
-            // Drop OpName / OpDecorate targeting a deduplicated OpTypeImage
-        } else if (op == 25u && wc >= 9u && spv[p + 6] == 1u) {
-            if (!img_type_remap.count(spv[p + 1])) {
-                size_t base = dst.size();
-                dst.insert(dst.end(), spv.begin() + p, spv.begin() + p + wc);
-                dst[base + 6] = 0u; // Flip MS = 1 -> MS = 0
-            }
-        } else if ((op == 27u || op == 28u || op == 29u) && wc >= 3u) {
-            size_t base = dst.size();
-            dst.insert(dst.end(), spv.begin() + p, spv.begin() + p + wc);
-            dst[base + 2] = remap_ty(dst[base + 2]);
-        } else if ((op == 30u || op == 33u) && wc >= 3u) {
-            size_t base = dst.size();
-            dst.insert(dst.end(), spv.begin() + p, spv.begin() + p + wc);
-            for (uint32_t k = 2; k < wc; ++k) dst[base + k] = remap_ty(dst[base + k]);
-        } else if (op == 32u && wc == 4u) {
-            size_t base = dst.size();
-            dst.insert(dst.end(), spv.begin() + p, spv.begin() + p + wc);
-            dst[base + 3] = remap_ty(dst[base + 3]);
-        } else if (op == 104u && wc == 4u) { // OpImageQuerySize %rt %res %img
-            auto it = val_type.find(spv[p + 3]);
-            bool is_ms_s1 = (it != val_type.end() && ms_sampled1_img_types.count(it->second) != 0u);
-            bool is_ms_2d = (!kNoMsaa4 && it != val_type.end() && ms_2d_img_types.count(it->second) != 0u);
-            if (is_ms_2d) {
-                uint32_t rt = spv[p + 1], res = spv[p + 2];
-                auto etit = vec_elem_type.find(rt);
-                auto vlit = vec_len.find(rt);
-                if (etit != vec_elem_type.end() && vlit != vec_len.end() && vlit->second == 2u) {
-                    uint32_t raw_id = next_id++;
-                    if (is_ms_s1) {
-                        uint32_t z_id = get_or_make_const(get_or_make_int_type(), 0u);
-                        dst.push_back((5u << 16) | 103u); dst.push_back(rt); dst.push_back(raw_id); dst.push_back(spv[p + 3]); dst.push_back(z_id);
-                    } else {
-                        dst.push_back((4u << 16) | 104u); dst.push_back(rt); dst.push_back(raw_id); dst.push_back(spv[p + 3]);
-                    }
-                    uint32_t elem_ty = etit->second;
-                    uint32_t c1 = get_or_make_const(elem_ty, 1u);
-                    uint32_t rx = next_id++, ry = next_id++, sx = next_id++, sy = next_id++;
-                    dst.push_back((5u << 16) | 81u);  dst.push_back(elem_ty); dst.push_back(rx); dst.push_back(raw_id); dst.push_back(0u);
-                    dst.push_back((5u << 16) | 81u);  dst.push_back(elem_ty); dst.push_back(ry); dst.push_back(raw_id); dst.push_back(1u);
-                    dst.push_back((5u << 16) | 194u); dst.push_back(elem_ty); dst.push_back(sx); dst.push_back(rx);     dst.push_back(c1);
-                    dst.push_back((5u << 16) | 194u); dst.push_back(elem_ty); dst.push_back(sy); dst.push_back(ry);     dst.push_back(c1);
-                    dst.push_back((5u << 16) | 80u);  dst.push_back(rt);      dst.push_back(res); dst.push_back(sx);    dst.push_back(sy);
-                } else if (is_ms_s1) {
-                    uint32_t z_id = get_or_make_const(get_or_make_int_type(), 0u);
-                    dst.push_back((5u << 16) | 103u); dst.push_back(rt); dst.push_back(res); dst.push_back(spv[p + 3]); dst.push_back(z_id);
-                } else {
-                    dst.insert(dst.end(), spv.begin() + p, spv.begin() + p + wc);
-                }
-            } else if (is_ms_s1) {
-                uint32_t z_id = get_or_make_const(get_or_make_int_type(), 0u);
-                dst.push_back((5u << 16) | 103u); // OpImageQuerySizeLod %rt %res %img %lod0
-                dst.push_back(spv[p + 1]);
-                dst.push_back(spv[p + 2]);
-                dst.push_back(spv[p + 3]);
-                dst.push_back(z_id);
-            } else {
-                dst.insert(dst.end(), spv.begin() + p, spv.begin() + p + wc);
-            }
-        } else if (op == 107u && wc == 4u) { // OpImageQuerySamples %rt %res %img
-            auto it = val_type.find(spv[p + 3]);
-            bool is_ms_2d = (!kNoMsaa4 && it != val_type.end() && ms_2d_img_types.count(it->second) != 0u);
-            uint32_t cn = get_or_make_const(spv[p + 1], is_ms_2d ? 4u : 1u);
-            dst.push_back((4u << 16) | 83u); // OpCopyObject %rt %res %cn
-            dst.push_back(spv[p + 1]);
-            dst.push_back(spv[p + 2]);
-            dst.push_back(cn);
-        } else if (op == 67u && wc == 6u) { // OpImageTexelPointer %rt %res %img_ptr %coord %sample
-            bool is_ms_ptr = false;
-            auto it = val_type.find(spv[p + 3]);
-            if (it != val_type.end()) {
-                auto pit = ptr_pointee.find(it->second);
-                if (pit != ptr_pointee.end() && ms_img_types.count(pit->second)) is_ms_ptr = true;
-            }
-            dst.insert(dst.end(), spv.begin() + p, spv.begin() + p + wc);
-            if (is_ms_ptr) {
-                auto sit = val_type.find(spv[p + 5]);
-                uint32_t sty = (sit != val_type.end()) ? sit->second : get_or_make_int_type();
-                dst[dst.size() - 1] = get_or_make_const(sty, 0u);
-            }
-        } else if ((op == 95u || op == 313u) && wc >= 5u) { // OpImageFetch / OpImageSparseFetch
-            auto it = val_type.find(spv[p + 3]);
-            bool is_ms_2d = (!kNoMsaa4 && it != val_type.end() && ms_2d_img_types.count(it->second) != 0u);
-            bool is_ms = (it != val_type.end() && ms_img_types.count(it->second)) ||
-                         (wc > 5u && (spv[p + 5] & 0x40u) != 0u);
-            if (is_ms) {
-                uint32_t old_mask = (wc > 5u) ? spv[p + 5] : 0u;
-                uint32_t new_mask = (old_mask & ~0x40u) | 0x02u; // Drop Sample, ensure Lod=0
-                uint32_t z_id = get_or_make_const(get_or_make_int_type(), 0u);
-                uint32_t sample_id = 0u;
-                std::vector<uint32_t> ops;
-                size_t cur = p + 6;
-                for (uint32_t b = 0; b < 32; ++b) {
-                    uint32_t bit = 1u << b;
-                    if (old_mask & bit) {
-                        uint32_t nw = img_op_bit_words(bit);
-                        if (bit == 0x40u) {
-                            if (nw >= 1u && cur < p + wc) sample_id = spv[cur];
-                            cur += nw; // Strip Sample operand word
-                        } else {
-                            for (uint32_t k = 0; k < nw && cur < p + wc; ++k) ops.push_back(spv[cur++]);
-                        }
-                    } else if (bit == 0x02u) {
-                        ops.push_back(z_id);
-                    }
-                }
-                while (cur < p + wc) ops.push_back(spv[cur++]);
-                uint32_t eff_coord = is_ms_2d ? emit_msaa4_coord(dst, spv[p + 4], sample_id) : spv[p + 4];
-                uint32_t nwc = 6u + (uint32_t)ops.size();
-                dst.push_back((nwc << 16) | op);
-                dst.push_back(spv[p + 1]);
-                dst.push_back(spv[p + 2]);
-                dst.push_back(spv[p + 3]);
-                dst.push_back(eff_coord);
-                dst.push_back(new_mask);
-                dst.insert(dst.end(), ops.begin(), ops.end());
-            } else {
-                dst.insert(dst.end(), spv.begin() + p, spv.begin() + p + wc);
-            }
-        } else if ((op == 98u || op == 320u || op == 99u) && wc >= 5u) { // OpImageRead / SparseRead / Write
-            uint32_t midx = (op == 99u) ? 4u : 5u;
-            uint32_t img_idx = (op == 99u) ? 1u : 3u;
-            uint32_t coord_idx = (op == 99u) ? 2u : 4u;
-            auto it = val_type.find(spv[p + img_idx]);
-            bool is_ms_2d = (!kNoMsaa4 && it != val_type.end() && ms_2d_img_types.count(it->second) != 0u);
-            if ((wc > midx && (spv[p + midx] & 0x40u) != 0u) || is_ms_2d) {
-                uint32_t old_mask = (wc > midx) ? spv[p + midx] : 0u;
-                uint32_t new_mask = old_mask & ~0x40u;
-                uint32_t sample_id = 0u;
-                std::vector<uint32_t> ops;
-                size_t cur = p + midx + 1;
-                for (uint32_t b = 0; b < 32; ++b) {
-                    uint32_t bit = 1u << b;
-                    if (old_mask & bit) {
-                        uint32_t nw = img_op_bit_words(bit);
-                        if (bit == 0x40u) {
-                            if (nw >= 1u && cur < p + wc) sample_id = spv[cur];
-                            cur += nw; // Strip Sample operand word
-                        } else {
-                            for (uint32_t k = 0; k < nw && cur < p + wc; ++k) ops.push_back(spv[cur++]);
-                        }
-                    }
-                }
-                while (cur < p + wc) ops.push_back(spv[cur++]);
-                uint32_t eff_coord = is_ms_2d ? emit_msaa4_coord(dst, spv[p + coord_idx], sample_id) : spv[p + coord_idx];
-                if (new_mask == 0u && ops.empty()) {
-                    dst.push_back((midx << 16) | op);
-                    for (uint32_t k = 1; k < midx; ++k) dst.push_back((k == coord_idx) ? eff_coord : spv[p + k]);
-                } else {
-                    uint32_t nwc = midx + 1u + (uint32_t)ops.size();
-                    dst.push_back((nwc << 16) | op);
-                    for (uint32_t k = 1; k < midx; ++k) dst.push_back((k == coord_idx) ? eff_coord : spv[p + k]);
-                    dst.push_back(new_mask);
-                    dst.insert(dst.end(), ops.begin(), ops.end());
-                }
-            } else {
-                dst.insert(dst.end(), spv.begin() + p, spv.begin() + p + wc);
-            }
-        } else {
-            size_t base = dst.size();
-            dst.insert(dst.end(), spv.begin() + p, spv.begin() + p + wc);
-            // Remap Result Type for any value-producing op that can yield an OpTypeImage
-            if (wc >= 3u && (op == 44u || op == 55u || op == 57u || op == 61u ||
-                             op == 81u || op == 83u || op == 100u || op == 169u || op == 245u)) {
-                dst[base + 1] = remap_ty(dst[base + 1]);
-            }
-        }
-        p += wc;
-    }
-
-    head[3] = next_id;
-    head.insert(head.end(), extra_decls.begin(), extra_decls.end());
-    head.insert(head.end(), body.begin(), body.end());
-    spv.swap(head);
-    return true;
-}
-
-// =============================================================================
-// Wave A4: 1:1 Spec-Compliant SPIR-V Binary Lowering for SM 6.6-6.8 / VK 1.4
-//   - SPV_KHR_compute_shader_derivatives -> SPV_NV_compute_shader_derivatives
-//   - SPV_KHR_quad_control (QuadAll/QuadAny) -> active-lane SubgroupBallot quad mask
-//   - SPV_KHR_maximal_reconvergence -> Hopper native structured-CFG reconvergence
-//   - SPV_KHR_float_controls2 -> strict NoContraction + IEEE-754 refinement
-//   - SPV_KHR_subgroup_rotate (unclustered & clustered) -> OpGroupNonUniformShuffle
-//   - SPV_KHR_expect_assume -> OpCopyObject / drop AssumeTrue hint
-//   - SPV_KHR_cooperative_matrix -> SPV_NV_cooperative_matrix (Hopper Tensor Cores!)
-// =============================================================================
-bool sm_lower_wave_a4_spirv(std::vector<uint32_t>& spv, uint32_t lower_mask) {
-    if (lower_mask == 0u || spv.size() < 5u || spv[0] != 0x07230203u) return false;
-
-    auto read_spv_str = [](const uint32_t* p, uint32_t nw) -> std::string {
-        std::string s;
-        for (uint32_t w = 0; w < nw; ++w) {
-            uint32_t v = p[w];
-            for (int b = 0; b < 4; ++b) {
-                char c = (char)((v >> (b * 8)) & 0xFFu);
-                if (c == 0) return s;
-                s.push_back(c);
-            }
-        }
-        return s;
-    };
-    auto push_op = [](std::vector<uint32_t>& o, uint16_t op, std::initializer_list<uint32_t> args) {
-        o.push_back((((uint32_t)args.size() + 1u) << 16) | (uint32_t)op);
-        for (uint32_t a : args) o.push_back(a);
-    };
-    auto push_str_op = [](std::vector<uint32_t>& o, uint16_t op, const char* str) {
-        size_t len = strlen(str) + 1u;
-        uint32_t nw = (uint32_t)((len + 3u) / 4u);
-        o.push_back(((nw + 1u) << 16) | (uint32_t)op);
-        for (uint32_t w = 0; w < nw; ++w) {
-            uint32_t word = 0u;
-            for (uint32_t b = 0; b < 4u; ++b) {
-                size_t idx = (size_t)w * 4u + b;
-                if (idx < len) word |= ((uint32_t)(uint8_t)str[idx]) << (b * 8u);
-            }
-            o.push_back(word);
-        }
-    };
-
-    // Pass 1: Detect active Wave A4 extensions/capabilities/opcodes & gather existing types/constants/builtins
-    bool need_cs_deriv = false, need_quad = false, need_max_reconv = false;
-    bool need_fc2 = false, need_rot = false, need_expect = false, need_coop = false;
-    bool has_quad_ops = false, has_rot_ops = false;
-    bool has_cap_gn = false, has_cap_ballot = false, has_cap_shuffle = false;
-
-    uint32_t bool_ty = 0u, u32_ty = 0u, sint32_ty = 0u, uvec4_ty = 0u, ptr_in_u32_ty = 0u;
-    uint32_t true_id = 0u, false_id = 0u;
-    std::unordered_map<uint32_t, uint32_t> u32_consts;    // val -> id
-    std::unordered_map<uint32_t, uint32_t> all_int_consts; // id -> 32-bit literal val
-    std::unordered_set<uint32_t> sint32_ids;
-    std::unordered_map<uint32_t, uint32_t> builtin_decs;  // var_id -> BuiltIn enum
-    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> ptr_types; // pid -> (sc, pointee)
-    std::unordered_set<uint32_t> input_vars;
-
-    struct CoopKey {
-        uint32_t comp, scope, rows, cols;
-        bool operator==(const CoopKey& o) const {
-            return comp == o.comp && scope == o.scope && rows == o.rows && cols == o.cols;
-        }
-    };
-    struct CoopKeyHash {
-        size_t operator()(const CoopKey& k) const {
-            return ((size_t)k.comp * 2654435761u) ^ ((size_t)k.scope * 40503u) ^ ((size_t)k.rows << 8) ^ (size_t)k.cols;
-        }
-    };
-    std::unordered_map<CoopKey, uint32_t, CoopKeyHash> coop_canon;
-    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> coop_dims; // mat_ty -> (rows_id, cols_id)
-    std::unordered_map<uint32_t, uint32_t> type_remap; // dup_id -> canon_id
-    std::unordered_set<uint32_t> dropped_ids;
-
-    for (size_t p = 5; p < spv.size(); ) {
-        uint32_t wc = spv[p] >> 16, op = spv[p] & 0xFFFFu;
-        if (wc == 0 || p + wc > spv.size()) return false;
-        if (op == 17u && wc >= 2u) {
-            uint32_t cap = spv[p + 1];
-            if (cap == 61u) has_cap_gn = true;
-            else if (cap == 64u) has_cap_ballot = true;
-            else if (cap == 65u) has_cap_shuffle = true;
-            else if (cap == 5087u && (lower_mask & SM_A4_LOWER_QUAD_CTRL)) need_quad = true;
-            else if (cap == 6029u && (lower_mask & SM_A4_LOWER_FLOAT_CTRL2)) need_fc2 = true;
-            else if (cap == 6026u && (lower_mask & SM_A4_LOWER_SUBGRP_ROT)) need_rot = true;
-            else if (cap == 5629u && (lower_mask & SM_A4_LOWER_EXPECT_ASSUME)) need_expect = true;
-            else if (cap == 6022u && (lower_mask & SM_A4_LOWER_COOP_MAT)) need_coop = true;
-        } else if (op == 10u && wc >= 2u) {
-            std::string ext = read_spv_str(&spv[p + 1], wc - 1u);
-            if (ext == "SPV_KHR_compute_shader_derivatives" && (lower_mask & SM_A4_LOWER_CS_DERIV)) need_cs_deriv = true;
-            else if (ext == "SPV_KHR_quad_control" && (lower_mask & SM_A4_LOWER_QUAD_CTRL)) need_quad = true;
-            else if (ext == "SPV_KHR_maximal_reconvergence" && (lower_mask & SM_A4_LOWER_MAX_RECONV)) need_max_reconv = true;
-            else if (ext == "SPV_KHR_float_controls2" && (lower_mask & SM_A4_LOWER_FLOAT_CTRL2)) need_fc2 = true;
-            else if (ext == "SPV_KHR_subgroup_rotate" && (lower_mask & SM_A4_LOWER_SUBGRP_ROT)) need_rot = true;
-            else if (ext == "SPV_KHR_expect_assume" && (lower_mask & SM_A4_LOWER_EXPECT_ASSUME)) need_expect = true;
-            else if (ext == "SPV_KHR_cooperative_matrix" && (lower_mask & SM_A4_LOWER_COOP_MAT)) need_coop = true;
-        } else if (op == 16u && wc >= 3u) {
-            uint32_t m = spv[p + 2];
-            if (m == 6023u && (lower_mask & SM_A4_LOWER_MAX_RECONV)) need_max_reconv = true;
-            else if (m == 6028u && (lower_mask & SM_A4_LOWER_FLOAT_CTRL2)) need_fc2 = true;
-            else if ((m == 5088u || m == 5089u) && (lower_mask & SM_A4_LOWER_QUAD_CTRL)) need_quad = true;
-        } else if (op == 71u && wc >= 3u) {
-            if (spv[p + 2] == 11u && wc >= 4u) builtin_decs[spv[p + 1]] = spv[p + 3]; // BuiltIn
-            if (spv[p + 2] == 40u && (lower_mask & SM_A4_LOWER_FLOAT_CTRL2)) need_fc2 = true; // FPFastMathMode
-        } else if (op == 20u && wc == 2u) {
-            if (bool_ty == 0u) bool_ty = spv[p + 1];
-        } else if (op == 21u && wc == 4u) {
-            if (spv[p + 2] == 32u && spv[p + 3] == 0u && u32_ty == 0u) u32_ty = spv[p + 1];
-            else if (spv[p + 2] == 32u && spv[p + 3] == 1u && sint32_ty == 0u) sint32_ty = spv[p + 1];
-        } else if (op == 23u && wc == 4u) {
-            if (u32_ty && spv[p + 2] == u32_ty && spv[p + 3] == 4u && uvec4_ty == 0u) uvec4_ty = spv[p + 1];
-        } else if (op == 32u && wc == 4u) {
-            ptr_types[spv[p + 1]] = {spv[p + 2], spv[p + 3]};
-            if (u32_ty && spv[p + 2] == 1u && spv[p + 3] == u32_ty && ptr_in_u32_ty == 0u) ptr_in_u32_ty = spv[p + 1];
-        } else if (op == 41u && wc == 3u) {
-            if (bool_ty && spv[p + 1] == bool_ty && true_id == 0u) true_id = spv[p + 2];
-        } else if (op == 42u && wc == 3u) {
-            if (bool_ty && spv[p + 1] == bool_ty && false_id == 0u) false_id = spv[p + 2];
-        } else if (op == 43u && wc == 4u) {
-            all_int_consts[spv[p + 2]] = spv[p + 3];
-            if (u32_ty && spv[p + 1] == u32_ty && !u32_consts.count(spv[p + 3])) u32_consts[spv[p + 3]] = spv[p + 2];
-            if (sint32_ty && spv[p + 1] == sint32_ty) sint32_ids.insert(spv[p + 2]);
-        } else if (op == 59u && wc >= 4u) {
-            if (spv[p + 3] == 1u) input_vars.insert(spv[p + 2]);
-        } else if (op == 4456u && wc >= 7u && (lower_mask & SM_A4_LOWER_COOP_MAT)) {
-            need_coop = true;
-            uint32_t mid = spv[p + 1];
-            CoopKey ck{spv[p + 2], spv[p + 3], spv[p + 4], spv[p + 5]};
-            coop_dims[mid] = {spv[p + 4], spv[p + 5]};
-            auto it = coop_canon.find(ck);
-            if (it == coop_canon.end()) {
-                coop_canon[ck] = mid;
-            } else {
-                type_remap[mid] = it->second;
-                dropped_ids.insert(mid);
-            }
-        } else if ((op == 4457u || op == 4458u || op == 4459u || op == 4460u) && (lower_mask & SM_A4_LOWER_COOP_MAT)) {
-            need_coop = true;
-        } else if ((op == 5110u || op == 5111u) && (lower_mask & SM_A4_LOWER_QUAD_CTRL)) {
-            need_quad = true;
-            has_quad_ops = true;
-        } else if (op == 4431u && (lower_mask & SM_A4_LOWER_SUBGRP_ROT)) {
-            need_rot = true;
-            has_rot_ops = true;
-        } else if ((op == 5630u || op == 5631u) && (lower_mask & SM_A4_LOWER_EXPECT_ASSUME)) {
-            need_expect = true;
-        }
-        // Track sint32 SSA results (for OpGroupNonUniformRotateKHR delta/cluster bitcast safety)
-        if (sint32_ty && wc >= 3u && spv[p + 1] == sint32_ty &&
-            op > 39u && !(op >= 71u && op <= 75u) && op != 62u && op != 4458u && op != 5360u && op != 5630u &&
-            !(op >= 248u && op <= 255u)) {
-            sint32_ids.insert(spv[p + 2]);
-        }
-        p += wc;
-    }
-
-    if (!need_cs_deriv && !need_quad && !need_max_reconv && !need_fc2 && !need_rot && !need_expect && !need_coop)
-        return false;
-
-    // Resolve duplicate OpTypePointer pointing to deduplicated OpTypeCooperativeMatrixKHR
-    if (need_coop && !type_remap.empty()) {
-        std::unordered_map<uint64_t, uint32_t> ptr_canon;
-        for (size_t p = 5; p < spv.size(); ) {
-            uint32_t wc = spv[p] >> 16, op = spv[p] & 0xFFFFu;
-            if (op == 32u && wc == 4u) {
-                uint32_t pid = spv[p + 1], sc = spv[p + 2], pt = spv[p + 3];
-                auto rit = type_remap.find(pt);
-                uint32_t rpt = (rit != type_remap.end()) ? rit->second : pt;
-                uint64_t pk = ((uint64_t)sc << 32) | (uint64_t)rpt;
-                auto cit = ptr_canon.find(pk);
-                if (cit == ptr_canon.end()) {
-                    ptr_canon[pk] = pid;
-                } else if (rit != type_remap.end()) {
-                    type_remap[pid] = cit->second;
-                    dropped_ids.insert(pid);
-                }
-            }
-            p += wc;
-        }
-    }
-
-    auto remap_ty = [&](uint32_t id) -> uint32_t {
-        auto it = type_remap.find(id);
-        return (it != type_remap.end()) ? it->second : id;
-    };
-
-    // Locate existing BuiltIn Input variables for SubgroupLocalInvocationId (41) and SubgroupSize (36)
-    uint32_t var_sli = 0u, var_sgsz = 0u;
-    for (uint32_t vid : input_vars) {
-        auto it = builtin_decs.find(vid);
-        if (it != builtin_decs.end()) {
-            if (it->second == 41u) var_sli = vid;
-            else if (it->second == 36u) var_sgsz = vid;
-        }
-    }
-
-    uint32_t next_id = spv[3];
-    bool make_bool = false, make_u32 = false, make_uvec4 = false, make_ptr_in_u32 = false;
-    bool make_true = false, make_false = false;
-    bool make_var_sli = false, make_var_sgsz = false;
-    std::vector<std::pair<uint32_t, uint32_t>> new_u32_consts; // (id, val)
-    auto ensure_u32_const = [&](uint32_t val) -> uint32_t {
-        auto it = u32_consts.find(val);
-        if (it != u32_consts.end()) return it->second;
-        uint32_t id = next_id++;
-        u32_consts[val] = id;
-        new_u32_consts.push_back({id, val});
-        return id;
-    };
-
-    if (has_quad_ops || need_coop) {
-        if (bool_ty == 0u) { bool_ty = next_id++; make_bool = true; }
-        if (true_id == 0u) { true_id = next_id++; make_true = true; }
-    }
-    if (need_coop) {
-        if (false_id == 0u) { false_id = next_id++; make_false = true; }
-    }
-    uint32_t c_u0 = 0u, c_u1 = 0u, c_u3 = 0u, c_u5 = 0u, c_u15 = 0u, c_u28 = 0u;
-    if (has_quad_ops || has_rot_ops) {
-        if (u32_ty == 0u)        { u32_ty = next_id++; make_u32 = true; }
-        if (ptr_in_u32_ty == 0u) { ptr_in_u32_ty = next_id++; make_ptr_in_u32 = true; }
-        if (var_sli == 0u)       { var_sli = next_id++; make_var_sli = true; }
-    }
-    if (has_quad_ops) {
-        if (uvec4_ty == 0u) { uvec4_ty = next_id++; make_uvec4 = true; }
-        c_u0  = ensure_u32_const(0u);
-        c_u3  = ensure_u32_const(3u);
-        c_u5  = ensure_u32_const(5u);
-        c_u15 = ensure_u32_const(15u);
-        c_u28 = ensure_u32_const(28u);
-    }
-    if (has_rot_ops) {
-        if (var_sgsz == 0u) { var_sgsz = next_id++; make_var_sgsz = true; }
-        c_u1 = ensure_u32_const(1u);
-    }
-
-    bool add_cap_gn      = (has_quad_ops || has_rot_ops) && !has_cap_gn;
-    bool add_cap_ballot  = has_quad_ops && !has_cap_ballot;
-    bool add_cap_shuffle = has_rot_ops  && !has_cap_shuffle;
-
-    // Pass 2: Rebuild valid SPIR-V stream preserving strict §2.4 section ordering
-    std::vector<uint32_t> out;
-    out.reserve(spv.size() + 128u);
-    for (size_t h = 0; h < 5; ++h) out.push_back(spv[h]);
-
-    bool caps_flushed = false, decs_flushed = false, decls_flushed = false;
-    auto flush_caps = [&]() {
-        if (caps_flushed) return;
-        caps_flushed = true;
-        if (add_cap_gn)      push_op(out, 17u, {61u});
-        if (add_cap_ballot)  push_op(out, 17u, {64u});
-        if (add_cap_shuffle) push_op(out, 17u, {65u});
-    };
-    auto flush_decs = [&]() {
-        if (decs_flushed) return;
-        decs_flushed = true;
-        if (make_var_sli)  push_op(out, 71u, {var_sli, 11u, 41u});
-        if (make_var_sgsz) push_op(out, 71u, {var_sgsz, 11u, 36u});
-    };
-    auto flush_decls = [&]() {
-        if (decls_flushed) return;
-        decls_flushed = true;
-        if (make_bool)       push_op(out, 20u, {bool_ty});
-        if (make_u32)        push_op(out, 21u, {u32_ty, 32u, 0u});
-        if (make_uvec4)      push_op(out, 23u, {uvec4_ty, u32_ty, 4u});
-        if (make_ptr_in_u32) push_op(out, 32u, {ptr_in_u32_ty, 1u, u32_ty});
-        if (make_true)       push_op(out, 41u, {bool_ty, true_id});
-        if (make_false)      push_op(out, 42u, {bool_ty, false_id});
-        for (const auto& kv : new_u32_consts) push_op(out, 43u, {u32_ty, kv.first, kv.second});
-        if (make_var_sli)    push_op(out, 59u, {ptr_in_u32_ty, var_sli, 1u});
-        if (make_var_sgsz)   push_op(out, 59u, {ptr_in_u32_ty, var_sgsz, 1u});
-    };
-
-    bool in_func = false;
-    for (size_t p = 5; p < spv.size(); ) {
-        uint32_t wc = spv[p] >> 16, op = spv[p] & 0xFFFFu;
-        if (wc == 0 || p + wc > spv.size()) break;
-
-        if (!caps_flushed && op != 17u) flush_caps();
-        if (!decs_flushed && ((op >= 19u && op <= 59u) || op == 4456u || op == 5358u)) flush_decs();
-        if (!decls_flushed && op == 54u) flush_decls();
-        if (op == 54u) in_func = true;
-
-        // 1. Capabilities
-        if (op == 17u && wc >= 2u) {
-            uint32_t cap = spv[p + 1];
-            if ((cap == 5087u && need_quad) || (cap == 6029u && need_fc2) ||
-                (cap == 6026u && need_rot)  || (cap == 5629u && need_expect)) {
-                p += wc; continue;
-            }
-            if (cap == 6022u && need_coop) {
-                push_op(out, 17u, {5357u}); // CooperativeMatrixNV
-                p += wc; continue;
-            }
-        }
-        // 2. Extensions
-        if (op == 10u && wc >= 2u) {
-            std::string ext = read_spv_str(&spv[p + 1], wc - 1u);
-            if (ext == "SPV_KHR_compute_shader_derivatives" && need_cs_deriv) {
-                push_str_op(out, 10u, "SPV_NV_compute_shader_derivatives");
-                p += wc; continue;
-            }
-            if (ext == "SPV_KHR_cooperative_matrix" && need_coop) {
-                push_str_op(out, 10u, "SPV_NV_cooperative_matrix");
-                p += wc; continue;
-            }
-            if ((ext == "SPV_KHR_quad_control" && need_quad) ||
-                (ext == "SPV_KHR_maximal_reconvergence" && need_max_reconv) ||
-                (ext == "SPV_KHR_float_controls2" && need_fc2) ||
-                (ext == "SPV_KHR_subgroup_rotate" && need_rot) ||
-                (ext == "SPV_KHR_expect_assume" && need_expect)) {
-                p += wc; continue;
-            }
-        }
-        // 3. EntryPoints: append newly created BuiltIn Input variables for SPIR-V 1.4+ compliance
-        if (op == 15u && wc >= 4u && (make_var_sli || make_var_sgsz)) {
-            uint32_t k = 3u;
-            while (k < wc) {
-                uint32_t w = spv[p + k++];
-                if ((w & 0xFFu) == 0u || ((w >> 8) & 0xFFu) == 0u ||
-                    ((w >> 16) & 0xFFu) == 0u || ((w >> 24) & 0xFFu) == 0u) break;
-            }
-            bool has_sli = false, has_sgsz = false;
-            for (uint32_t j = k; j < wc; ++j) {
-                if (spv[p + j] == var_sli) has_sli = true;
-                if (spv[p + j] == var_sgsz) has_sgsz = true;
-            }
-            std::vector<uint32_t> ep(spv.begin() + p, spv.begin() + p + wc);
-            if (make_var_sli && !has_sli) ep.push_back(var_sli);
-            if (make_var_sgsz && !has_sgsz) ep.push_back(var_sgsz);
-            ep[0] = (((uint32_t)ep.size()) << 16) | 15u;
-            out.insert(out.end(), ep.begin(), ep.end());
-            p += wc; continue;
-        }
-        // 4. ExecutionModes
-        if (op == 16u && wc >= 3u) {
-            uint32_t m = spv[p + 2];
-            if ((m == 6023u && need_max_reconv) ||
-                (m == 6028u && need_fc2) ||
-                ((m == 5088u || m == 5089u) && need_quad)) {
-                p += wc; continue;
-            }
-        }
-        // 5. Debug / Annotations on dropped deduplicated CoopMat types or FloatControls2
-        if ((op == 5u || op == 6u || op == 71u || op == 72u || op == 332u || op == 5632u) &&
-            wc >= 2u && dropped_ids.count(spv[p + 1])) {
-            p += wc; continue;
-        }
-        if (op == 71u && wc >= 4u && spv[p + 2] == 40u && need_fc2) { // OpDecorate %id FPFastMathMode %mask
-            if (spv[p + 3] == 0u) {
-                push_op(out, 71u, {spv[p + 1], 42u}); // OpDecorate %id NoContraction
-            }
-            p += wc; continue;
-        }
-        // 6. Cooperative Matrix KHR -> NV Type / Instruction lowering
-        if (op == 4456u && wc >= 7u && need_coop) {
-            if (!dropped_ids.count(spv[p + 1])) {
-                push_op(out, 5358u, {spv[p + 1], spv[p + 2], spv[p + 3], spv[p + 4], spv[p + 5]});
-            }
-            p += wc; continue;
-        }
-        if (op == 32u && wc == 4u && need_coop) {
-            if (!dropped_ids.count(spv[p + 1])) {
-                push_op(out, 32u, {spv[p + 1], spv[p + 2], remap_ty(spv[p + 3])});
-            }
-            p += wc; continue;
-        }
-        if (op == 4457u && wc >= 5u && need_coop) { // OpCooperativeMatrixLoadKHR -> NV
-            uint32_t rt = remap_ty(spv[p + 1]), rid = spv[p + 2], ptr = spv[p + 3], lay_id = spv[p + 4];
-            uint32_t lay_val = all_int_consts.count(lay_id) ? all_int_consts[lay_id] : 0u;
-            uint32_t col_maj = (lay_val != 0u) ? true_id : false_id;
-            uint32_t stride = (wc >= 6u) ? spv[p + 5] : (coop_dims.count(spv[p + 1]) ?
-                              (lay_val ? coop_dims[spv[p + 1]].first : coop_dims[spv[p + 1]].second) : spv[p + 4]);
-            std::vector<uint32_t> ins = {0u, rt, rid, ptr, stride, col_maj};
-            for (uint32_t k = 6u; k < wc; ++k) ins.push_back(spv[p + k]);
-            ins[0] = (((uint32_t)ins.size()) << 16) | 5359u;
-            out.insert(out.end(), ins.begin(), ins.end());
-            p += wc; continue;
-        }
-        if (op == 4458u && wc >= 4u && need_coop) { // OpCooperativeMatrixStoreKHR -> NV
-            uint32_t ptr = spv[p + 1], obj = spv[p + 2], lay_id = spv[p + 3];
-            uint32_t lay_val = all_int_consts.count(lay_id) ? all_int_consts[lay_id] : 0u;
-            uint32_t col_maj = (lay_val != 0u) ? true_id : false_id;
-            uint32_t stride = (wc >= 5u) ? spv[p + 4] : lay_id;
-            std::vector<uint32_t> ins = {0u, ptr, obj, stride, col_maj};
-            for (uint32_t k = 5u; k < wc; ++k) ins.push_back(spv[p + k]);
-            ins[0] = (((uint32_t)ins.size()) << 16) | 5360u;
-            out.insert(out.end(), ins.begin(), ins.end());
-            p += wc; continue;
-        }
-        if (op == 4459u && wc >= 6u && need_coop) { // OpCooperativeMatrixMulAddKHR -> NV
-            push_op(out, 5361u, {remap_ty(spv[p + 1]), spv[p + 2], spv[p + 3], spv[p + 4], spv[p + 5]});
-            p += wc; continue;
-        }
-        if (op == 4460u && wc == 4u && need_coop) { // OpCooperativeMatrixLengthKHR -> NV
-            push_op(out, 5362u, {spv[p + 1], spv[p + 2], remap_ty(spv[p + 3])});
-            p += wc; continue;
-        }
-        // 7. Expect / Assume lowering
-        if (op == 5630u && need_expect) { // OpAssumeTrueKHR -> drop
-            p += wc; continue;
-        }
-        if (op == 5631u && wc == 5u && need_expect) { // OpExpectKHR %ty %id %val %exp -> OpCopyObject
-            push_op(out, 83u, {remap_ty(spv[p + 1]), spv[p + 2], spv[p + 3]});
-            p += wc; continue;
-        }
-        // 8. Quad Control (QuadAll / QuadAny) -> active-lane SubgroupBallot quad mask
-        if ((op == 5110u || op == 5111u) && wc == 4u && need_quad) {
-            uint32_t rt = spv[p + 1], rid = spv[p + 2], pred = spv[p + 3];
-            uint32_t id_lane = next_id++, id_widx = next_id++, id_base = next_id++, id_qmask = next_id++;
-            uint32_t id_pb = next_id++, id_pw = next_id++, id_pq = next_id++;
-            push_op(out, 61u,  {u32_ty, id_lane, var_sli});                   // lane = Load %var_sli
-            push_op(out, 194u, {u32_ty, id_widx, id_lane, c_u5});             // widx = lane >> 5
-            push_op(out, 199u, {u32_ty, id_base, id_lane, c_u28});            // base = lane & 28
-            push_op(out, 196u, {u32_ty, id_qmask, c_u15, id_base});           // qmask = 15 << base
-            push_op(out, 339u, {uvec4_ty, id_pb, c_u3, pred});                // pb = Ballot(Subgroup, pred)
-            push_op(out, 77u,  {u32_ty, id_pw, id_pb, id_widx});              // pw = pb[widx]
-            push_op(out, 199u, {u32_ty, id_pq, id_pw, id_qmask});             // pq = pw & qmask
-            if (op == 5111u) { // QuadAny: (pw & qmask) != 0
-                push_op(out, 171u, {rt, rid, id_pq, c_u0});
-            } else {           // QuadAll: (pw & qmask) == (aw & qmask)
-                uint32_t id_ab = next_id++, id_aw = next_id++, id_aq = next_id++;
-                push_op(out, 339u, {uvec4_ty, id_ab, c_u3, true_id});         // ab = Ballot(Subgroup, true)
-                push_op(out, 77u,  {u32_ty, id_aw, id_ab, id_widx});          // aw = ab[widx]
-                push_op(out, 199u, {u32_ty, id_aq, id_aw, id_qmask});         // aq = aw & qmask
-                push_op(out, 170u, {rt, rid, id_pq, id_aq});                  // pq == aq
-            }
-            p += wc; continue;
-        }
-        // 9. Subgroup Rotate (unclustered & clustered) -> OpGroupNonUniformShuffle
-        if (op == 4431u && wc >= 6u && need_rot) {
-            uint32_t rt = remap_ty(spv[p + 1]), rid = spv[p + 2], scope = spv[p + 3];
-            uint32_t val = spv[p + 4], delta = spv[p + 5];
-            uint32_t delta_u = delta;
-            if (sint32_ids.count(delta)) {
-                delta_u = next_id++;
-                push_op(out, 124u, {u32_ty, delta_u, delta}); // Bitcast sint32 -> u32
-            }
-            uint32_t id_lane = next_id++, id_sum = next_id++, id_src = next_id++;
-            push_op(out, 61u,  {u32_ty, id_lane, var_sli});
-            push_op(out, 128u, {u32_ty, id_sum, id_lane, delta_u});           // lane + delta
-            if (wc >= 7u) {
-                uint32_t cl = spv[p + 6];
-                uint32_t cl_u = cl;
-                if (sint32_ids.count(cl)) {
-                    cl_u = next_id++;
-                    push_op(out, 124u, {u32_ty, cl_u, cl});
-                }
-                uint32_t id_mask = next_id++, id_nmask = next_id++, id_base = next_id++, id_off = next_id++;
-                push_op(out, 130u, {u32_ty, id_mask, cl_u, c_u1});            // mask = cl - 1
-                push_op(out, 200u, {u32_ty, id_nmask, id_mask});              // ~mask
-                push_op(out, 199u, {u32_ty, id_base, id_lane, id_nmask});     // lane & ~mask
-                push_op(out, 199u, {u32_ty, id_off, id_sum, id_mask});        // (lane + delta) & mask
-                push_op(out, 197u, {u32_ty, id_src, id_base, id_off});        // base | off
-            } else {
-                uint32_t id_sz = next_id++, id_mask = next_id++;
-                push_op(out, 61u,  {u32_ty, id_sz, var_sgsz});
-                push_op(out, 130u, {u32_ty, id_mask, id_sz, c_u1});           // sgsz - 1
-                push_op(out, 199u, {u32_ty, id_src, id_sum, id_mask});        // (lane + delta) & (sgsz - 1)
-            }
-            push_op(out, 345u, {rt, rid, scope, val, id_src});                // OpGroupNonUniformShuffle
-            p += wc; continue;
-        }
-
-        // Default: copy instruction, remapping any deduplicated CoopMat / Pointer type IDs
-        size_t base = out.size();
-        out.insert(out.end(), spv.begin() + p, spv.begin() + p + wc);
-        if (!type_remap.empty()) {
-            if ((op == 28u || op == 29u) && wc >= 3u) {
-                out[base + 2] = remap_ty(out[base + 2]);
-            } else if ((op == 30u || op == 33u) && wc >= 3u) {
-                for (uint32_t k = 2u; k < wc; ++k) out[base + k] = remap_ty(out[base + k]);
-            } else if (op == 54u && wc >= 5u) {
-                out[base + 1] = remap_ty(out[base + 1]);
-                out[base + 4] = remap_ty(out[base + 4]);
-            } else if (in_func && wc >= 3u && op != 8u && op != 62u && op != 4458u && op != 5360u && !(op >= 248u && op <= 255u)) {
-                out[base + 1] = remap_ty(out[base + 1]);
-            } else if (!in_func && (op == 59u || op == 44u || op == 46u || op == 1u) && wc >= 3u) {
-                out[base + 1] = remap_ty(out[base + 1]);
-            }
-        }
-        p += wc;
-    }
-    if (!caps_flushed)  flush_caps();
-    if (!decs_flushed)  flush_decs();
-    if (!decls_flushed) flush_decls();
-    out[3] = next_id;
-    spv.swap(out);
     return true;
 }
 
@@ -2532,7 +988,7 @@ static bool rewrite_ubo_to_bda_ref(std::string& body,
         }
 
         // Fast Path B: Fixed-size struct UBO (no arrays, <= 65536B) — runtime-verified `avail >= byte_size`!
-        static const bool kNoBlExtUbo = (getenv("SMRAST_NO_BL_EXT") != nullptr);
+        const bool kNoBlExtUbo = sm_config().no_bl_ext;
         const uint32_t max_struct_ubo = kNoBlExtUbo ? 4096u : 65536u;
         bool has_any_arr = false;
         for (const auto& bm : blk.members) if (bm.array_size > 0) { has_any_arr = true; break; }
@@ -3299,30 +1755,13 @@ static std::string pack_varying_to_vec4(const std::string& expr, spvc_basetype b
     return "vec4(float(" + e + "), 0.0, 0.0, 0.0)";
 }
 
-static void sm_detect_clip_cull_counts(const std::string& raw_glsl, const std::string& stripped_body,
-                                       bool& out_clip, bool& out_cull, uint32_t& out_clip_cnt, uint32_t& out_cull_cnt) {
-    out_clip = (stripped_body.find("gl_ClipDistance") != std::string::npos);
-    out_cull = (stripped_body.find("gl_CullDistance") != std::string::npos);
-    out_clip_cnt = 0;
-    out_cull_cnt = 0;
-    if (out_clip) {
-        std::smatch m;
-        if (std::regex_search(raw_glsl, m, std::regex(R"(float\s+gl_ClipDistance\s*\[\s*(\d+)\s*\])"))) {
-            uint32_t n = (uint32_t)std::strtoul(m[1].str().c_str(), nullptr, 10);
-            out_clip_cnt = std::max(1u, std::min(8u, n));
-        } else {
-            out_clip_cnt = 8u;
-        }
-    }
-    if (out_cull) {
-        std::smatch m;
-        if (std::regex_search(raw_glsl, m, std::regex(R"(float\s+gl_CullDistance\s*\[\s*(\d+)\s*\])"))) {
-            uint32_t n = (uint32_t)std::strtoul(m[1].str().c_str(), nullptr, 10);
-            out_cull_cnt = std::max(1u, std::min(8u - out_clip_cnt, n));
-        } else {
-            out_cull_cnt = std::max(1u, std::min(8u, 8u - out_clip_cnt));
-        }
-    }
+static void sm_apply_ir_clip_cull(const SmSpirvBuiltins& bi,
+                                  bool& out_clip, bool& out_cull,
+                                  uint32_t& out_clip_cnt, uint32_t& out_cull_cnt) {
+    out_clip     = bi.uses_clip_distance;
+    out_cull     = bi.uses_cull_distance;
+    out_clip_cnt = bi.clip_distance_len;
+    out_cull_cnt = bi.cull_distance_len;
 }
 
 static void sm_emit_pack_clip_cull(std::ostringstream& ss, const char* ind,
@@ -3378,11 +1817,12 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
     std::string user_exts;
     std::string body = strip_version_and_stage_io(glsl, user_exts);
 
-    bool writes_ps = (body.find("gl_PointSize") != std::string::npos);
-    bool writes_prim_vrs = (body.find("gl_PrimitiveShadingRateEXT") != std::string::npos);
+    const SmSpirvBuiltins vs_bi = sm_spirv_reflect_builtins(in_spv);
+    bool writes_ps = vs_bi.uses_point_size;
+    bool writes_prim_vrs = vs_bi.uses_primitive_shading_rate;
     bool writes_clip = false, writes_cull = false;
     uint32_t clip_cnt = 0, cull_cnt = 0;
-    sm_detect_clip_cull_counts(glsl, body, writes_clip, writes_cull, clip_cnt, cull_cnt);
+    sm_apply_ir_clip_cull(vs_bi, writes_clip, writes_cull, clip_cnt, cull_cnt);
 
     uint32_t stride_v4 = 2u;
     if (writes_ps || writes_prim_vrs || writes_clip || writes_cull) {
@@ -3591,7 +2031,7 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
         out_meta->clip_count          = clip_cnt;
         out_meta->cull_count          = cull_cnt;
         out_meta->stride_vec4         = stride_v4;
-        out_meta->uses_push_constants = (glsl.find("push_constant") != std::string::npos);
+        out_meta->uses_push_constants = vs_bi.uses_push_constant;
         out_meta->batched_push_ok     = batched_push;
         out_meta->batched_dyn_ubo_ok  = batched_dyn_ubo;
         out_meta->dyn_ubo_set         = dyn_ubo_blk.set;
@@ -4195,10 +2635,11 @@ bool sm_lower_geometry_spirv(const std::vector<uint32_t>& in_spv,
     std::string user_exts;
     std::string body = strip_version_and_stage_io(glsl, user_exts, meta.in_verts);
 
-    bool writes_ps = (body.find("gl_PointSize") != std::string::npos);
+    const SmSpirvBuiltins gs_bi = sm_spirv_reflect_builtins(in_spv);
+    bool writes_ps = gs_bi.uses_point_size;
     bool writes_clip = false, writes_cull = false;
     uint32_t clip_cnt = 0, cull_cnt = 0;
-    sm_detect_clip_cull_counts(glsl, body, writes_clip, writes_cull, clip_cnt, cull_cnt);
+    sm_apply_ir_clip_cull(gs_bi, writes_clip, writes_cull, clip_cnt, cull_cnt);
 
     body = replace_ident(body, "gl_in", "sm_gl_in");
     body = replace_ident(body, "gl_Position", "sm_gl_Position");
@@ -4211,8 +2652,8 @@ bool sm_lower_geometry_spirv(const std::vector<uint32_t>& in_spv,
     body = replace_ident(body, "gl_PrimitiveIDIn", "sm_prim_id_in");
     body = replace_ident(body, "gl_InvocationID", "sm_invoc_id");
     body = replace_ident(body, "gl_PrimitiveID", "sm_gl_PrimitiveID");
-    bool writes_prim_id = (body.find("sm_gl_PrimitiveID") != std::string::npos);
-    bool writes_layer   = (body.find("sm_gl_Layer") != std::string::npos);
+    bool writes_prim_id = gs_bi.writes_primitive_id;
+    bool writes_layer   = gs_bi.uses_layer;
 
     uint32_t out_stride = 2u;
     if (writes_ps || writes_clip || writes_cull || writes_prim_id) {
@@ -4544,10 +2985,11 @@ bool sm_lower_tess_ctrl_spirv(const std::vector<uint32_t>& in_spv,
     std::string user_exts;
     std::string body = strip_version_and_stage_io(glsl, user_exts, 32u, meta.out_cp, true);
 
-    bool writes_ps = (body.find("gl_PointSize") != std::string::npos);
+    const SmSpirvBuiltins tess_bi = sm_spirv_reflect_builtins(in_spv);
+    bool writes_ps = tess_bi.uses_point_size;
     bool writes_clip = false, writes_cull = false;
     uint32_t clip_cnt = 0, cull_cnt = 0;
-    sm_detect_clip_cull_counts(glsl, body, writes_clip, writes_cull, clip_cnt, cull_cnt);
+    sm_apply_ir_clip_cull(tess_bi, writes_clip, writes_cull, clip_cnt, cull_cnt);
 
     uint32_t max_vslot = 2u, max_pslot = 2u;
     for (const auto& io : outputs) {
@@ -4796,10 +3238,11 @@ bool sm_lower_tess_eval_spirv(const std::vector<uint32_t>& in_spv,
     std::string user_exts;
     std::string body = strip_version_and_stage_io(glsl, user_exts, 32u, 0u, false);
 
-    bool writes_ps = (body.find("gl_PointSize") != std::string::npos);
+    const SmSpirvBuiltins tess_bi = sm_spirv_reflect_builtins(in_spv);
+    bool writes_ps = tess_bi.uses_point_size;
     bool writes_clip = false, writes_cull = false;
     uint32_t clip_cnt = 0, cull_cnt = 0;
-    sm_detect_clip_cull_counts(glsl, body, writes_clip, writes_cull, clip_cnt, cull_cnt);
+    sm_apply_ir_clip_cull(tess_bi, writes_clip, writes_cull, clip_cnt, cull_cnt);
 
     uint32_t out_stride = 2u;
     if (writes_ps || writes_clip || writes_cull) {
@@ -5271,21 +3714,7 @@ static uint32_t sm_vk_vtx_attr_words(VkFormat fmt) {
     }
 }
 
-static bool sm_spirv_vs_fused_quad_safe(const std::vector<uint32_t>& spv) {
-    if (spv.size() < 5u || spv.size() > 2048u || spv[0] != 0x07230203u) return false;
-    // Full interprocedural side-effect analysis (SSBO/BDA/image writes, atomics): NEVER duplicate side effects per tile!
-    if (sm_analyze_fragment_spirv(spv).has_side_effects()) return false;
-    size_t p = 5;
-    while (p < spv.size()) {
-        uint32_t wc = spv[p] >> 16;
-        uint32_t op = spv[p] & 0xFFFFu;
-        if (wc == 0 || p + wc > spv.size()) return false;
-        // Reject texture/image reads in VS so we never multiply VS texture samples across screen tiles
-        if ((op >= 87u && op <= 99u) || (op >= 305u && op <= 320u)) return false;
-        p += wc;
-    }
-    return true;
-}
+// sm_spirv_vs_fused_quad_safe lives in src/smrast_spirv_ir.cpp.
 
 // ============================================================================
 // Wave A3: VK_EXT_mesh_shader (Task + Mesh -> gs_vert_buf -> Bin/Fine/Mode4/FS)
@@ -5314,47 +3743,21 @@ static std::string sm_extract_task_payload_decl(const std::string& glsl, std::st
 static void sm_parse_spv_local_size(const std::vector<uint32_t>& in_spv,
                                     const VkSpecializationInfo* spec_info,
                                     uint32_t& local_x, uint32_t& local_y, uint32_t& local_z) {
-    if (in_spv.size() < 5 || in_spv[0] != 0x07230203u) return;
-    std::unordered_map<uint32_t, uint32_t> const_u32;
-    std::unordered_map<uint32_t, uint32_t> id_to_spec_id;
-    uint32_t ls_id_x = 0u, ls_id_y = 0u, ls_id_z = 0u;
-    for (size_t p = 5; p < in_spv.size(); ) {
-        uint32_t wc = in_spv[p] >> 16, op = in_spv[p] & 0xFFFFu;
-        if (wc == 0 || p + wc > in_spv.size()) break;
-        if (op == 16u && wc >= 6u && in_spv[p + 2] == 17u) { // OpExecutionMode LocalSize
-            local_x = std::max(1u, in_spv[p + 3]);
-            local_y = std::max(1u, in_spv[p + 4]);
-            local_z = std::max(1u, in_spv[p + 5]);
-        } else if (op == 331u && wc >= 6u && in_spv[p + 2] == 38u) { // OpExecutionModeId LocalSizeId
-            ls_id_x = in_spv[p + 3];
-            ls_id_y = in_spv[p + 4];
-            ls_id_z = in_spv[p + 5];
-        } else if (op == 71u && wc >= 4u && in_spv[p + 2] == 1u) { // OpDecorate SpecId
-            id_to_spec_id[in_spv[p + 1]] = in_spv[p + 3];
-        } else if ((op == 43u || op == 50u) && wc >= 4u) { // OpConstant / OpSpecConstant
-            uint32_t cid = in_spv[p + 2];
-            uint32_t val = in_spv[p + 3];
-            if (op == 50u && spec_info && spec_info->pMapEntries && spec_info->pData) {
-                auto sit = id_to_spec_id.find(cid);
-                if (sit != id_to_spec_id.end()) {
-                    for (uint32_t e = 0; e < spec_info->mapEntryCount; ++e) {
-                        const auto& me = spec_info->pMapEntries[e];
-                        if (me.constantID == sit->second && me.size == 4u && me.offset + 4u <= spec_info->dataSize) {
-                            memcpy(&val, (const uint8_t*)spec_info->pData + me.offset, 4u);
-                            break;
-                        }
-                    }
-                }
-            }
-            const_u32[cid] = val;
+    std::vector<SmSpirvSpecMapEntry> entries;
+    if (spec_info && spec_info->pMapEntries && spec_info->mapEntryCount > 0u) {
+        entries.reserve(spec_info->mapEntryCount);
+        for (uint32_t e = 0u; e < spec_info->mapEntryCount; ++e) {
+            entries.push_back({spec_info->pMapEntries[e].constantID,
+                               spec_info->pMapEntries[e].offset,
+                               spec_info->pMapEntries[e].size});
         }
-        p += wc;
     }
-    if (ls_id_x || ls_id_y || ls_id_z) {
-        auto ix = const_u32.find(ls_id_x); if (ix != const_u32.end()) local_x = std::max(1u, ix->second);
-        auto iy = const_u32.find(ls_id_y); if (iy != const_u32.end()) local_y = std::max(1u, iy->second);
-        auto iz = const_u32.find(ls_id_z); if (iz != const_u32.end()) local_z = std::max(1u, iz->second);
-    }
+    sm_parse_spv_local_size_raw(in_spv,
+                                entries.empty() ? nullptr : entries.data(),
+                                (uint32_t)entries.size(),
+                                spec_info ? spec_info->pData : nullptr,
+                                spec_info ? spec_info->dataSize : 0u,
+                                local_x, local_y, local_z);
 }
 
 bool sm_lower_task_spirv(const std::vector<uint32_t>& in_spv,
@@ -5575,13 +3978,14 @@ bool sm_lower_mesh_spirv(const std::vector<uint32_t>& in_spv,
     body = sm_extract_task_payload_decl(body, pay_type, pay_name, pay_arr);
     meta.has_task_payload = !pay_name.empty();
 
-    bool writes_ps = (body.find("gl_PointSize") != std::string::npos);
+    const SmSpirvBuiltins mesh_bi = sm_spirv_reflect_builtins(in_spv);
+    bool writes_ps = mesh_bi.uses_point_size;
     bool writes_clip = false, writes_cull = false;
     uint32_t clip_cnt = 0, cull_cnt = 0;
-    sm_detect_clip_cull_counts(glsl, body, writes_clip, writes_cull, clip_cnt, cull_cnt);
-    bool writes_prim_id = (body.find("gl_PrimitiveID") != std::string::npos);
-    bool writes_layer   = (body.find("gl_Layer") != std::string::npos);
-    bool writes_vrs     = (body.find("gl_PrimitiveShadingRateEXT") != std::string::npos);
+    sm_apply_ir_clip_cull(mesh_bi, writes_clip, writes_cull, clip_cnt, cull_cnt);
+    bool writes_prim_id = mesh_bi.uses_primitive_id;
+    bool writes_layer   = mesh_bi.uses_layer;
+    bool writes_vrs     = mesh_bi.uses_primitive_shading_rate;
 
     uint32_t out_stride = 2u;
     if (writes_ps || writes_clip || writes_cull || writes_prim_id || writes_vrs) {
@@ -5852,92 +4256,9 @@ struct SmMode5LowerInput {
 // Because OpImageSampleImplicitLod is pure in SPIR-V (unlike post-lowered subgroupQuadBroadcast!),
 // spirv-opt provably deletes 100% of dead G-Buffer normal/roughness/detail textures, PBR math, and
 // unused varying loads while preserving bit-exact alpha-test discard predicates!
-static bool sm_slice_spirv_for_alpha_test(const std::vector<uint32_t>& in_spv,
-                                          std::vector<uint32_t>& out_spv) {
+static bool sm_run_spv_dce_opt(const std::vector<uint32_t>& stripped, std::vector<uint32_t>& sliced) {
 #if SM_HAS_SPV_OPT
-    if (in_spv.size() < 5 || in_spv[0] != 0x07230203u) return false;
-    std::unordered_set<uint32_t> builtin_vars;
-    std::unordered_set<uint32_t> out_vars;
-    std::unordered_map<uint32_t, uint32_t> ptr_root;
-    bool has_kill_op = false;
-    for (size_t p = 5; p < in_spv.size(); ) {
-        uint32_t w0 = in_spv[p], wc = w0 >> 16, op = w0 & 0xFFFFu;
-        if (wc == 0 || p + wc > in_spv.size()) return false;
-        if (op == 71u && wc >= 4 && in_spv[p + 2] == 11u) { // OpDecorate BuiltIn
-            builtin_vars.insert(in_spv[p + 1]);
-        } else if (op == 59u && wc >= 4 && in_spv[p + 3] == 3u) { // OpVariable StorageClassOutput
-            out_vars.insert(in_spv[p + 2]);
-        } else if (op == 252u || op == 5380u || op == 4416u) { // OpKill / OpDemoteToHelperInvocation(EXT) / OpTerminateInvocation
-            has_kill_op = true;
-        }
-        p += wc;
-    }
-    if (!has_kill_op) return false;
-    for (uint32_t bv : builtin_vars) out_vars.erase(bv);
-    if (out_vars.empty()) return false;
-    for (uint32_t ov : out_vars) ptr_root[ov] = ov;
-
-    // Fixed-point pointer alias propagation (AccessChain / CopyObject)
-    bool changed = true;
-    for (int iter = 0; iter < 8 && changed; ++iter) {
-        changed = false;
-        for (size_t p = 5; p < in_spv.size(); ) {
-            uint32_t w0 = in_spv[p], wc = w0 >> 16, op = w0 & 0xFFFFu;
-            if ((op == 65u || op == 66u || op == 67u || op == 70u || op == 83u) && wc >= 4) {
-                uint32_t res = in_spv[p + 2];
-                uint32_t base = in_spv[p + 3];
-                auto it = ptr_root.find(base);
-                if (it != ptr_root.end() && ptr_root.find(res) == ptr_root.end()) {
-                    ptr_root[res] = it->second;
-                    changed = true;
-                }
-            }
-            p += wc;
-        }
-    }
-
-    // Fail-closed safety check: never strip an Output var that is ever loaded or passed to a function/phi/select/copy
-    std::unordered_set<uint32_t> unsafe_out;
-    for (size_t p = 5; p < in_spv.size(); ) {
-        uint32_t w0 = in_spv[p], wc = w0 >> 16, op = w0 & 0xFFFFu;
-        if (op == 61u && wc >= 4) { // OpLoad
-            auto it = ptr_root.find(in_spv[p + 3]);
-            if (it != ptr_root.end()) unsafe_out.insert(it->second);
-        } else if (op == 57u && wc >= 5) { // OpFunctionCall args
-            for (uint32_t k = 4; k < wc; ++k) {
-                auto it = ptr_root.find(in_spv[p + k]);
-                if (it != ptr_root.end()) unsafe_out.insert(it->second);
-            }
-        } else if ((op == 63u || op == 64u) && wc >= 3) { // OpCopyMemory / Sized
-            for (uint32_t k = 1; k <= 2; ++k) {
-                auto it = ptr_root.find(in_spv[p + k]);
-                if (it != ptr_root.end()) unsafe_out.insert(it->second);
-            }
-        } else if ((op == 245u || op == 169u) && wc >= 4) { // OpPhi / OpSelect
-            for (uint32_t k = 3; k < wc; ++k) {
-                auto it = ptr_root.find(in_spv[p + k]);
-                if (it != ptr_root.end()) unsafe_out.insert(it->second);
-            }
-        }
-        p += wc;
-    }
-
-    std::vector<uint32_t> stripped = in_spv;
-    uint32_t n_noped = 0u;
-    for (size_t p = 5; p < stripped.size(); ) {
-        uint32_t w0 = stripped[p], wc = w0 >> 16, op = w0 & 0xFFFFu;
-        if (op == 62u && wc >= 3) { // OpStore %ptr %obj
-            auto it = ptr_root.find(stripped[p + 1]);
-            if (it != ptr_root.end() && unsafe_out.find(it->second) == unsafe_out.end()) {
-                for (uint32_t k = 0; k < wc; ++k) stripped[p + k] = 0x00010000u; // OpNop (1 word)
-                n_noped++;
-            }
-        }
-        p += wc;
-    }
-    if (n_noped == 0u) return false;
-
-    spvtools::Optimizer opt((in_spv[1] >= 0x00010600u) ? SPV_ENV_VULKAN_1_3 : SPV_ENV_VULKAN_1_2);
+    spvtools::Optimizer opt((stripped[1] >= 0x00010600u) ? SPV_ENV_VULKAN_1_3 : SPV_ENV_VULKAN_1_2);
     opt.SetMessageConsumer([](spv_message_level_t, const char*, const spv_position_t&, const char*) {});
     opt.RegisterPass(spvtools::CreateInlineExhaustivePass());
     opt.RegisterPass(spvtools::CreateEliminateDeadFunctionsPass());
@@ -5948,22 +4269,32 @@ static bool sm_slice_spirv_for_alpha_test(const std::vector<uint32_t>& in_spv,
     opt.RegisterPass(spvtools::CreateAggressiveDCEPass());
     opt.RegisterPass(spvtools::CreateDeadBranchElimPass());
     opt.RegisterPass(spvtools::CreateAggressiveDCEPass());
-
     spvtools::OptimizerOptions opt_opts;
-    opt_opts.set_run_validator(false); // DXVK hoists OpSampledImage across blocks; spirv-val rejects it, spirv-opt handles it cleanly
+    opt_opts.set_run_validator(false); // DXVK hoists OpSampledImage across blocks; spirv-opt handles it cleanly
+    return opt.Run(stripped.data(), stripped.size(), &sliced, opt_opts) && sm_spirv_validate_stream(sliced);
+#else
+    (void)stripped; (void)sliced;
+    return false;
+#endif
+}
+
+static bool sm_slice_spirv_for_alpha_test(const std::vector<uint32_t>& in_spv,
+                                          std::vector<uint32_t>& out_spv) {
+#if SM_HAS_SPV_OPT
+    std::vector<uint32_t> stripped = in_spv;
+    uint32_t n_noped = sm_spirv_nop_color_output_stores(stripped, /*all_color_outputs=*/true, 0u, SM_MAX_MRT, /*require_kill_op=*/true);
+    if (n_noped == 0u) return false;
     std::vector<uint32_t> sliced;
-    if (!opt.Run(stripped.data(), stripped.size(), &sliced, opt_opts) || sliced.size() < 5 || sliced[0] != 0x07230203u)
-        return false;
+    if (!sm_run_spv_dce_opt(stripped, sliced)) return false;
     bool still_has_kill = false;
-    for (size_t p = 5; p < sliced.size(); ) {
+    for (size_t p = 5u; p < sliced.size(); ) {
         uint32_t w0 = sliced[p], wc = w0 >> 16, op = w0 & 0xFFFFu;
-        if (wc == 0 || p + wc > sliced.size()) return false;
+        if (wc == 0u || p + wc > sliced.size()) return false;
         if (op == 252u || op == 5380u || op == 4416u) { still_has_kill = true; break; }
         p += wc;
     }
     if (!still_has_kill) return false;
-    static const bool kSliceDiag = (sm_config().perf_diag);
-    if (kSliceDiag) {
+    if (sm_config().perf_diag) {
         fprintf(stderr, "[SmSliceM5] sliced %zu -> %zu words (noped=%u)\n", in_spv.size(), sliced.size(), n_noped);
     }
     out_spv.swap(sliced);
@@ -5974,133 +4305,23 @@ static bool sm_slice_spirv_for_alpha_test(const std::vector<uint32_t>& in_spv,
 #endif
 }
 
-// Wave 3B-0: Exact In-Process SPIR-V Dead-MRT Output Slicing!
-// Strips OpStore instructions targeting write-only color Output variables whose pipeline colorWriteMask == 0
-// (or attachment slot >= colorAttachmentCount / VK_FORMAT_UNDEFINED), then runs spvtools::Optimizer DCE BEFORE
-// SPIRV-Cross. Eliminates dead texture samples, dead subgroupQuadBroadcast derivatives, dead PBR math, AND dead
-// need_dyn_fmt (33 formats + sRGB LUT) -> slashes 255-reg / 156 KB / 24 KB SMEM spills with 100% bit-exactness!
 static bool sm_slice_spirv_dead_mrt(const std::vector<uint32_t>& in_spv,
                                     const SmFsCompileHints& hints,
                                     std::vector<uint32_t>& out_spv) {
 #if SM_HAS_SPV_OPT
-    static const bool kNoDeadMrtSlice = (getenv("SMRAST_NO_DEAD_MRT_SLICE") != nullptr);
-    if (kNoDeadMrtSlice || in_spv.size() < 5 || in_spv[0] != 0x07230203u) return false;
+    if (sm_config().no_dead_mrt_slice) return false;
+    uint32_t active_mask = 0u;
     bool any_zero_wm = false;
-    for (uint32_t r = 0; r < SM_MAX_MRT; ++r) {
-        if ((hints.write_mask[r] & 0xFu) == 0u) { any_zero_wm = true; break; }
+    for (uint32_t r = 0u; r < SM_MAX_MRT; ++r) {
+        if ((hints.write_mask[r] & 0xFu) != 0u) active_mask |= (1u << r);
+        else any_zero_wm = true;
     }
     if (!any_zero_wm) return false;
-
-    std::unordered_set<uint32_t> builtin_vars;
-    std::unordered_set<uint32_t> scalar_or_vec_types;
-    std::unordered_map<uint32_t, uint32_t> ptr_pointee;
-    std::unordered_map<uint32_t, uint32_t> var_loc;
-    std::unordered_map<uint32_t, uint32_t> out_var_type;
-    for (size_t p = 5; p < in_spv.size(); ) {
-        uint32_t w0 = in_spv[p], wc = w0 >> 16, op = w0 & 0xFFFFu;
-        if (wc == 0 || p + wc > in_spv.size()) return false;
-        if (op == 21u || op == 22u || op == 23u) { // OpTypeInt / OpTypeFloat / OpTypeVector
-            scalar_or_vec_types.insert(in_spv[p + 1]);
-        } else if (op == 32u && wc >= 4) { // OpTypePointer
-            ptr_pointee[in_spv[p + 1]] = in_spv[p + 3];
-        } else if (op == 71u && wc >= 4 && in_spv[p + 2] == 11u) { // OpDecorate BuiltIn
-            builtin_vars.insert(in_spv[p + 1]);
-        } else if (op == 71u && wc >= 4 && in_spv[p + 2] == 30u) { // OpDecorate Location
-            var_loc[in_spv[p + 1]] = in_spv[p + 3];
-        } else if (op == 59u && wc >= 4 && in_spv[p + 3] == 3u) { // OpVariable StorageClassOutput
-            out_var_type[in_spv[p + 2]] = in_spv[p + 1];
-        }
-        p += wc;
-    }
-
-    std::unordered_map<uint32_t, uint32_t> ptr_root;
-    for (const auto& kv : out_var_type) {
-        uint32_t vid = kv.first;
-        if (builtin_vars.count(vid)) continue;
-        auto lit = var_loc.find(vid);
-        if (lit == var_loc.end() || lit->second >= SM_MAX_MRT) continue;
-        if ((hints.write_mask[lit->second] & 0xFu) != 0u) continue;
-        auto pit = ptr_pointee.find(kv.second);
-        if (pit == ptr_pointee.end() || !scalar_or_vec_types.count(pit->second)) continue; // fail-closed on array/struct outputs
-        ptr_root[vid] = vid;
-    }
-    if (ptr_root.empty()) return false;
-
-    bool changed = true;
-    for (int iter = 0; iter < 8 && changed; ++iter) {
-        changed = false;
-        for (size_t p = 5; p < in_spv.size(); ) {
-            uint32_t w0 = in_spv[p], wc = w0 >> 16, op = w0 & 0xFFFFu;
-            if ((op == 65u || op == 66u || op == 67u || op == 70u || op == 83u) && wc >= 4) {
-                uint32_t res = in_spv[p + 2];
-                uint32_t base = in_spv[p + 3];
-                auto it = ptr_root.find(base);
-                if (it != ptr_root.end() && ptr_root.find(res) == ptr_root.end()) {
-                    ptr_root[res] = it->second;
-                    changed = true;
-                }
-            }
-            p += wc;
-        }
-    }
-
-    std::unordered_set<uint32_t> unsafe_out;
-    for (size_t p = 5; p < in_spv.size(); ) {
-        uint32_t w0 = in_spv[p], wc = w0 >> 16, op = w0 & 0xFFFFu;
-        if (op == 61u && wc >= 4) {
-            auto it = ptr_root.find(in_spv[p + 3]);
-            if (it != ptr_root.end()) unsafe_out.insert(it->second);
-        } else if (op == 57u && wc >= 5) {
-            for (uint32_t k = 4; k < wc; ++k) {
-                auto it = ptr_root.find(in_spv[p + k]);
-                if (it != ptr_root.end()) unsafe_out.insert(it->second);
-            }
-        } else if ((op == 63u || op == 64u) && wc >= 3) {
-            for (uint32_t k = 1; k <= 2; ++k) {
-                auto it = ptr_root.find(in_spv[p + k]);
-                if (it != ptr_root.end()) unsafe_out.insert(it->second);
-            }
-        } else if ((op == 245u || op == 169u) && wc >= 4) {
-            for (uint32_t k = 3; k < wc; ++k) {
-                auto it = ptr_root.find(in_spv[p + k]);
-                if (it != ptr_root.end()) unsafe_out.insert(it->second);
-            }
-        }
-        p += wc;
-    }
-
     std::vector<uint32_t> stripped = in_spv;
-    uint32_t n_noped = 0u;
-    for (size_t p = 5; p < stripped.size(); ) {
-        uint32_t w0 = stripped[p], wc = w0 >> 16, op = w0 & 0xFFFFu;
-        if (op == 62u && wc >= 3) {
-            auto it = ptr_root.find(stripped[p + 1]);
-            if (it != ptr_root.end() && unsafe_out.find(it->second) == unsafe_out.end()) {
-                for (uint32_t k = 0; k < wc; ++k) stripped[p + k] = 0x00010000u;
-                n_noped++;
-            }
-        }
-        p += wc;
-    }
-    if (n_noped == 0u) return false;
-
-    spvtools::Optimizer opt((in_spv[1] >= 0x00010600u) ? SPV_ENV_VULKAN_1_3 : SPV_ENV_VULKAN_1_2);
-    opt.SetMessageConsumer([](spv_message_level_t, const char*, const spv_position_t&, const char*) {});
-    opt.RegisterPass(spvtools::CreateInlineExhaustivePass());
-    opt.RegisterPass(spvtools::CreateEliminateDeadFunctionsPass());
-    opt.RegisterPass(spvtools::CreateLocalAccessChainConvertPass());
-    opt.RegisterPass(spvtools::CreateLocalSingleBlockLoadStoreElimPass());
-    opt.RegisterPass(spvtools::CreateLocalSingleStoreElimPass());
-    opt.RegisterPass(spvtools::CreateSSARewritePass());
-    opt.RegisterPass(spvtools::CreateAggressiveDCEPass());
-    opt.RegisterPass(spvtools::CreateDeadBranchElimPass());
-    opt.RegisterPass(spvtools::CreateAggressiveDCEPass());
-
-    spvtools::OptimizerOptions opt_opts;
-    opt_opts.set_run_validator(false);
-    std::vector<uint32_t> sliced;
-    if (!opt.Run(stripped.data(), stripped.size(), &sliced, opt_opts) || sliced.size() < 5 || sliced[0] != 0x07230203u)
+    if (sm_spirv_nop_color_output_stores(stripped, /*all_color_outputs=*/false, active_mask, SM_MAX_MRT, /*require_kill_op=*/false) == 0u)
         return false;
+    std::vector<uint32_t> sliced;
+    if (!sm_run_spv_dce_opt(stripped, sliced)) return false;
     out_spv.swap(sliced);
     return true;
 #else
@@ -6153,9 +4374,10 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
 
     std::string user_exts;
     std::string body = strip_version_and_stage_io(glsl, user_exts);
-    bool reads_clip_dist = (body.find("gl_ClipDistance") != std::string::npos);
-    bool reads_cull_dist = (body.find("gl_CullDistance") != std::string::npos);
-    bool uses_frag_depth = (body.find("gl_FragDepth") != std::string::npos);
+    const SmSpirvBuiltins fs_bi = sm_spirv_reflect_builtins(eff_in_spv);
+    bool reads_clip_dist = fs_bi.uses_clip_distance;
+    bool reads_cull_dist = fs_bi.uses_cull_distance;
+    bool uses_frag_depth = fs_bi.uses_frag_depth;
 
     uint32_t fs_req_stride = 2u;
     if (reads_clip_dist || reads_cull_dist) {
@@ -6183,8 +4405,8 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     if (is_fused_vsfs) {
         if (reads_clip_dist || reads_cull_dist || hints.alpha_to_one || hints.has_discard_rects ||
             hints.has_adv_blend || hints.has_wave_a2_m4 || hints.has_vrs) return false;
-        if (body.find("gl_BaryCoord") != std::string::npos || body.find("gl_FullyCovered") != std::string::npos ||
-            body.find("gl_ShadingRate") != std::string::npos || body.find("InvocationInterlock") != std::string::npos) return false;
+        if (fs_bi.uses_bary_coord || fs_bi.uses_fully_covered ||
+            fs_bi.uses_shading_rate || fs_bi.uses_invocation_interlock) return false;
         if (!sm_spirv_vs_fused_quad_safe(*fused_vs->vs_spv)) return false;
         for (const auto& io : inputs)  if (io.basetype == SPVC_BASETYPE_STRUCT || io.is_pervertex) return false;
         for (const auto& io : outputs) if (io.basetype == SPVC_BASETYPE_STRUCT) return false;
@@ -6195,20 +4417,19 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         for (const auto& io : vs_inputs)  if (io.basetype == SPVC_BASETYPE_STRUCT || io.array_size > 0u) return false;
         for (const auto& io : vs_outputs) if (io.basetype == SPVC_BASETYPE_STRUCT) return false;
         // Reject overlapping push constants or overlapping (set, binding) between VS and FS
-        bool fs_has_push = (glsl.find("push_constant") != std::string::npos);
-        bool vs_has_push = (vs_glsl.find("push_constant") != std::string::npos);
-        if (fs_has_push && vs_has_push) return false;
+        const SmSpirvBuiltins fused_vs_bi = sm_spirv_reflect_builtins(*fused_vs->vs_spv);
+        if (fs_bi.uses_push_constant && fused_vs_bi.uses_push_constant) return false;
         for (uint64_t vb : vs_bindings) {
             for (uint64_t fb : fs_bindings) {
                 if (vb == fb) return false;
             }
         }
         vs_body = strip_version_and_stage_io(vs_glsl, vs_user_exts);
-        if (vs_body.find("gl_PointSize") != std::string::npos ||
-            vs_body.find("gl_ClipDistance") != std::string::npos ||
-            vs_body.find("gl_CullDistance") != std::string::npos ||
-            vs_body.find("gl_Layer") != std::string::npos ||
-            vs_body.find("gl_ViewportIndex") != std::string::npos) return false;
+        if (fused_vs_bi.uses_point_size ||
+            fused_vs_bi.uses_clip_distance ||
+            fused_vs_bi.uses_cull_distance ||
+            fused_vs_bi.uses_layer ||
+            fused_vs_bi.uses_viewport_index) return false;
         // Map distinct vertex bindings used by VS inputs -> slots 0..1 (bail if > 2 VBs)
         for (const auto& io : vs_inputs) {
             uint32_t ncols = std::max(1u, io.columns);
@@ -6251,7 +4472,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         if (out_fused_meta) *out_fused_meta = fmeta;
     }
 
-    if (out_fs_uses_push) *out_fs_uses_push = (glsl.find("push_constant") != std::string::npos);
+    if (out_fs_uses_push) *out_fs_uses_push = fs_bi.uses_push_constant;
     if (out_fs_batched_push_ok) *out_fs_batched_push_ok = false;
     if (out_batched_dyn_ubo) out_batched_dyn_ubo->dyn_slot = 0xFFFFFFFFu;
     if (out_bindless) {
@@ -6332,7 +4553,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     bool use_bl_uimg2d = false;
     bool use_bl_img2darr = false;
     bool use_bl_tbuf_k[3] = {false, false, false};
-    static const bool kNoBlExtFs = (getenv("SMRAST_NO_BL_EXT") != nullptr);
+    const bool kNoBlExtFs = sm_config().no_bl_ext;
     uint32_t bl_res_cnt = 0u, bl_ubo_cnt = 0u;
     std::vector<SmBindlessSlot> bl_slots;
     const std::vector<SmBindlessSlot>* pinned_bl = (is_ded_mode && m5_in->pinned_bl_slots) ? m5_in->pinned_bl_slots : nullptr;
@@ -7291,7 +5512,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             "if (!sm_gl_HelperInvocation) { $1 }");
     }
     // Wave 3I-4A: Quad-Safe Early-Return on `discard;` / `demote;` (opt-in: ACU shadow foliage discards at tail!).
-    static const bool kDiscardRet = (getenv("SMRAST_DISCARD_RET") != nullptr);
+    const bool kDiscardRet = sm_config().discard_ret;
     if (has_discard && !fs_has_side_effects && kDiscardRet) {
         size_t mp = body.find("void sm_user_fs_main()");
         if (mp != std::string::npos) {
@@ -7325,7 +5546,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     uint32_t tf_off = 1u;
     uint32_t tf_comp = 0u;
     bool tf_nopersp = false;
-    static const bool kNoTrivialFd = (getenv("SMRAST_NO_TRIVIAL_FD") != nullptr);
+    const bool kNoTrivialFd = sm_config().no_trivial_fd;
     if (!kNoTrivialFd && is_mode4_only && enable_m4 && uses_frag_depth && !early_any_blend && !has_discard &&
         !fs_needs_quad_helpers && !fs_has_side_effects && !hints.logic_op_en) {
         size_t mp = body.find("void sm_user_fs_main()");
@@ -10152,7 +8373,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "                bool m4_d_changed = false;\n";
         // Wave 3D-1/3I: Quad-Synchronized Mode 4 + PF 2x MSAA (tid < 64) + 1-pass trivial gl_FragDepth + Coplanar 2-tri fast path!
         ss << "                if ((SM_M4_MSAA != 2u || tid < 64u) && (sm_fb_sub[fb_sub][0] | sm_fb_sub[fb_sub][1]) != 0u) {\n";
-        static const bool kNoM4QBatch = (getenv("SMRAST_M4_NO_QBATCH") != nullptr);
+        const bool kNoM4QBatch = sm_config().m4_no_qbatch;
         const bool m4_quad_batch = (!fs_needs_quad_helpers || (!kNoM4QBatch && body.size() < 32000u));
         static const bool kPipeStatsGen = (sm_config().pipe_stats);
         if (kPipeStatsGen) {
@@ -10194,7 +8415,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             ss << "                    _q2_m = _q2_h;\n";
             ss << "                    _q2_m |= subgroupQuadSwapHorizontal(_q2_m);\n";
             ss << "                    _q2_m |= subgroupQuadSwapVertical(_q2_m);\n";
-            static const bool kQ2Planar = (getenv("SMRAST_Q2_PLANAR") != nullptr);
+            const bool kQ2Planar = sm_config().q2_planar;
             bool can_check_q2_planar = (kQ2Planar && !reads_clip_dist && !reads_cull_dist &&
                                         !sm_body_uses_ident("sm_gl_PrimitiveID"));
             std::vector<std::pair<uint32_t, bool>> q2_used_locs; // (off, is_flat)

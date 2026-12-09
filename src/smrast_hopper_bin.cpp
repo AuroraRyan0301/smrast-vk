@@ -2934,7 +2934,7 @@ bool sm_hopper_try_dpx_bin(SmCommandBuffer* scb,
                            uint32_t grid_ctas) {
     auto* dev = scb->dev;
     auto& H = dev->hopper;
-    static const bool kNoDpxBin = (getenv("SMRAST_HOPPER_NO_DPX_BIN") != nullptr);
+    const bool kNoDpxBin = sm_config().hopper_no_dpx_bin;
     if (kNoDpxBin || !H.ready || !H.fn_dpx_bin) return false;
     if ((flags & 0x30000000u) != 0u) return false; // MSAA 2x/4x uses portable GLSL
     if ((flags & (65536u | 131072u)) != 0u) return false;
@@ -2953,18 +2953,9 @@ bool sm_hopper_try_dpx_bin(SmCommandBuffer* scb,
     if ((flags & 8192u) != 0u && tile_hiz_bda == 0) return false;
     if (tx == 0u || ty == 0u || grid_ctas == 0u) return false;
 
-    static const uint32_t kCurastMaxPx = []() -> uint32_t {
-        const char* s = getenv("SMRAST_CURAST_MAX_PX");
-        return (s && s[0]) ? (uint32_t)std::clamp(atoi(s), 0, 256) : 32u;
-    }();
-    static const uint32_t kCurastDepMaxPx = []() -> uint32_t {
-        const char* s = getenv("SMRAST_CURAST_DEP_MAX_PX");
-        return (s && s[0]) ? (uint32_t)std::clamp(atoi(s), 0, 256) : 32u;
-    }();
-    static const uint32_t kBigTriTiles = []() -> uint32_t {
-        const char* s = getenv("SMRAST_BIG_TRI_TILES");
-        return (s && s[0]) ? (uint32_t)std::clamp(atoi(s), 1, 256) : 16u;
-    }();
+    const uint32_t kCurastMaxPx = sm_config().curast_max_px;
+    const uint32_t kCurastDepMaxPx = sm_config().curast_dep_max_px;
+    const uint32_t kBigTriTiles = sm_config().big_tri_tiles;
     uint32_t curast_max_px = ((flags2 & 0x80000000u) != 0u) ? 0u : (((flags2 & 0x10000000u) != 0u) ? kCurastDepMaxPx : kCurastMaxPx);
     uint32_t big_tri_tiles = kBigTriTiles;
 

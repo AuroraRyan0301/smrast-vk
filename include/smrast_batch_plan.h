@@ -106,3 +106,64 @@ struct SmBatchPlanDecision {
 
 // Pure, side-effect-free decision phase for sm_flush_one_batch.
 SmBatchPlanDecision sm_plan_one_batch(const SmBatchPlanInput& in, const SmConfig& cfg);
+
+// Pure draw raster-flag builder (extracted from sm_execute_draw_core for CPU unit testing).
+enum class SmDepthBiasReprKind : uint8_t {
+    LEAST_REP_FORMAT = 0, // VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT
+    FORCE_UNORM      = 1, // VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT
+    FLOAT            = 2, // VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT
+};
+
+enum class SmDepthFormatKind : uint8_t {
+    UNORM24 = 0, // D24_UNORM_S8 / X8_D24_UNORM (default 24-bit unorm)
+    UNORM16 = 1, // D16_UNORM / D16_UNORM_S8_UINT
+    FLOAT32 = 2, // D32_SFLOAT / D32_SFLOAT_S8_UINT
+};
+
+struct SmDrawFlagInput {
+    bool cull_back             = false;
+    bool cull_front            = false;
+    bool front_cw              = false;
+    bool depth_test            = false;
+    bool needs_stencil_dfail   = false;
+    bool has_depth_img         = false;
+    uint32_t depth_op          = 0u; // SmCompareOp 0..7
+    uint32_t bin_topo_code     = 0u; // 0..15 (bits 0..2 in rflags, bit 3 in bin rflags2)
+    bool depth_clip            = true;
+    bool depth_bias_active     = false;
+    SmDepthBiasReprKind dbias_repr = SmDepthBiasReprKind::LEAST_REP_FORMAT;
+    SmDepthFormatKind   depth_fmt  = SmDepthFormatKind::UNORM24;
+    bool use_prebin_hiz        = false;
+    bool vs_writes_point_size  = false;
+    bool direct_2d             = false;
+    bool depth_bounds_en       = false;
+    uint32_t pass_msaa         = 1u;
+    bool pass_msaa_2x          = false;
+
+    // Bin/Fine extended flags2 inputs
+    bool last_provoking_vertex = false;
+    bool indexed               = false;
+    bool prim_restart          = false;
+    bool vs_writes_clip_dist   = false;
+    uint32_t vs_clip_count     = 0u;
+    bool vs_writes_cull_dist   = false;
+    uint32_t vs_cull_count     = 0u;
+    bool use_late_z            = false;
+    bool blend_peel            = false;
+    bool want_fused_depth_m4   = false;
+    bool poly_non_fill         = false;
+    bool poly_is_line          = false; // true=LINE, false=POINT when poly_non_fill
+    bool gs_or_mesh_prim_id    = false;
+    bool is_line_draw          = false;
+    uint32_t line_mode         = 0u;
+    bool line_stipple_en       = false;
+    uint32_t cons_pad          = 0u;
+};
+
+struct SmDrawFlagOutput {
+    uint32_t rflags       = 0u;
+    uint32_t rflags2      = 0u;
+    uint32_t fine_rflags2 = 0u;
+};
+
+SmDrawFlagOutput sm_build_draw_flags(const SmDrawFlagInput& in);

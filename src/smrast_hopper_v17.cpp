@@ -5063,27 +5063,22 @@ bool sm_hopper_try_fused_indprep_idxscan(SmCommandBuffer* scb,
     auto& H = dev->hopper;
     auto& R = dev->rast;
     auto& S = R.slot(slot_idx);
-    static const bool kNoFusedIp = (getenv("SMRAST_HOPPER_NO_FUSED_IP") != nullptr);
+    const SmConfig& cfg = sm_config();
+    const bool kNoFusedIp = cfg.hopper_no_fused_ip;
     uint64_t eff_sync_bda = S.sync_bda ? S.sync_bda : H.sync_bda;
     if (kNoFusedIp || !H.ready || !H.fn_fused_ip || eff_sync_bda == 0 || K == 0u || K > 2048u) return false;
     if (R.mega_meta_bda == 0 || R.mega_ind_bda_bda == 0 || R.vs_ubo_bda == 0 ||
         S.ind_disp_bda == 0 || S.tile_count_bda == 0) return false;
     if ((mode_flags & 1u) != 0u && R.mega_idx_bda == 0) return false;
 
-    static const bool kNoIdxCache = (getenv("SMRAST_HOPPER_NO_IDX_CACHE") != nullptr);
-    static const bool kLegacyFip  = (getenv("SMRAST_HOPPER_FIP_LEGACY") != nullptr);
-    static const int kFip1CtaMaxKEnv = []() -> int {
-        const char* s = getenv("SMRAST_HOPPER_FIP_1CTA_MAX");
-        return (s && s[0]) ? std::clamp(atoi(s), 0, 2048) : -1;
-    }();
+    const bool kNoIdxCache = cfg.hopper_no_idx_cache;
+    const bool kLegacyFip  = cfg.hopper_fip_legacy;
+    const int kFip1CtaMaxKEnv = (cfg.hopper_fip_1cta_max >= 0) ? std::clamp(cfg.hopper_fip_1cta_max, 0, 2048) : -1;
     const uint32_t kFip1CtaMaxK = (kFip1CtaMaxKEnv >= 0) ? (uint32_t)kFip1CtaMaxKEnv : ((H.cc_major >= 10u) ? 64u : 0u);
-    static const uint32_t kFipDrawsPerCta = []() -> uint32_t {
-        const char* s = getenv("SMRAST_HOPPER_FIP_DPC");
-        return (s && s[0]) ? (uint32_t)std::clamp(atoi(s), 1, 128) : 8u;
-    }();
+    const uint32_t kFipDrawsPerCta = (cfg.hopper_fip_dpc >= 0) ? (uint32_t)std::clamp(cfg.hopper_fip_dpc, 1, 128) : 8u;
     const bool use_1cta = (!kLegacyFip && H.fn_fused_ip_1cta != VK_NULL_HANDLE && K <= kFip1CtaMaxK);
     // Multi-CTA fused_ip uses a spin-wait PHASE2_BARRIER tuned for sm_90a; on cc >= 10 fall back to parallel GLSL for K > 64.
-    if (!use_1cta && H.cc_major >= 10u && !getenv("SMRAST_HOPPER_FIP_MULTI")) return false;
+    if (!use_1cta && H.cc_major >= 10u && !cfg.hopper_fip_multi) return false;
     uint32_t max_ctas = std::max(1u, H.sm_count); // 1 CTA/SM single-wave -> 3-4x less PHASE2_BARRIER contention!
     uint32_t num_ctas = use_1cta ? 1u : std::clamp<uint32_t>((K + kFipDrawsPerCta - 1u) / kFipDrawsPerCta, 1u, max_ctas);
     uint64_t mega_idx_bda = ((mode_flags & 1u) != 0u) ? R.mega_idx_bda : 0ULL;
@@ -5119,7 +5114,7 @@ bool sm_hopper_try_painter_subtile_fine(SmCommandBuffer* scb,
                                         uint64_t sync_bda) {
     auto* dev = scb->dev;
     auto& H = dev->hopper;
-    static const bool kNoSubPainter = (getenv("SMRAST_HOPPER_NO_SUB_PAINTER") != nullptr);
+    const bool kNoSubPainter = sm_config().hopper_no_sub_painter;
     uint64_t eff_sync_bda = sync_bda ? sync_bda : H.sync_bda;
     if (kNoSubPainter || !H.ready || !H.fn_painter_sub || eff_sync_bda == 0) return false;
     if ((flags & 0x30000000u) != 0u) return false; // MSAA 2x/4x uses portable GLSL
@@ -5187,7 +5182,7 @@ bool sm_hopper_try_depth64_fine(SmCommandBuffer* scb,
                                 uint32_t meta_idx) {
     auto* dev = scb->dev;
     auto& H = dev->hopper;
-    static const bool kNoDepth64 = (getenv("SMRAST_HOPPER_NO_DEPTH64") != nullptr);
+    const bool kNoDepth64 = sm_config().hopper_no_depth64;
     if (kNoDepth64 || !H.ready || !H.fn_depth64_fine || tri_count == 0u || tri_count > 65536u) return false;
     if ((flags & 0x30000000u) != 0u) return false; // MSAA 2x/4x uses portable GLSL
     if (W == 0u || H_px == 0u || W > 64u || H_px > 64u || tx == 0u || ty == 0u || tx > 4u || ty > 4u) return false;
@@ -5226,10 +5221,10 @@ bool sm_hopper_try_fine_sp(SmCommandBuffer* scb,
                            uint32_t in_hdr_idx) {
     auto* dev = scb->dev;
     auto& H = dev->hopper;
-    static const bool kNoFineSp = (getenv("SMRAST_HOPPER_NO_FINE_SP") != nullptr);
+    const bool kNoFineSp = sm_config().hopper_no_fine_sp;
     // Opt 20.1a: Keep Hopper sm_90a DPX fine_sp active on sp_cont_round (r=1..4) — >2x faster than GLSL on real foliage overflow tiles
     // and exits in ~2us when n_active==0! Opt-out via SMRAST_HOPPER_NO_FINE_SP_CONT=1.
-    static const bool kNoFineSpCont = (getenv("SMRAST_HOPPER_NO_FINE_SP_CONT") != nullptr);
+    const bool kNoFineSpCont = sm_config().hopper_no_fine_sp_cont;
     if (kNoFineSp || !H.ready || !H.fn_dpx_fine_sp || !H.use_dpx_fine) return false;
     if ((flags & 0x30000000u) != 0u) return false; // MSAA 2x/4x uses portable GLSL
     if ((flags & 65536u) != 0u) return false;       // not small_tri_direct
@@ -5254,14 +5249,8 @@ bool sm_hopper_try_fine_sp(SmCommandBuffer* scb,
     if (pers_ws) {
         // Higher SM occupancy (up to 4 CTAs/SM = 312 CTAs on headless H20) hides HBM3 tris[] latency;
         // on Blackwell desktop (cc >= 10) keep preemption-friendly launch_wgs unless overridden!
-        static const int kFineMultEnv = []() -> int {
-            const char* s = getenv("SMRAST_HOPPER_FINE_CTA_MULT");
-            return (s && s[0]) ? std::clamp(atoi(s), 0, 8) : -1;
-        }();
-        static const int kOvfMultEnv = []() -> int {
-            const char* s = getenv("SMRAST_HOPPER_OVF_CTA_MULT");
-            return (s && s[0]) ? std::clamp(atoi(s), 1, 8) : 1;
-        }();
+        const int kFineMultEnv = sm_config().hopper_fine_cta_mult;
+        const int kOvfMultEnv = (sm_config().hopper_ovf_cta_mult >= 1) ? sm_config().hopper_ovf_cta_mult : 1;
         const bool is_ovf_cont = (flags2 & 0x00080000u) != 0u;
         uint32_t mult = (kFineMultEnv >= 0) ? (uint32_t)kFineMultEnv : ((H.cc_major == 9u) ? 4u : 0u);
         uint32_t cap = is_ovf_cont

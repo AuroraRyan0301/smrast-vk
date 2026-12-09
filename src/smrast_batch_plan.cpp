@@ -110,3 +110,61 @@ SmBatchPlanDecision sm_plan_one_batch(const SmBatchPlanInput& in, const SmConfig
     out.fuse_bits = sm_fine_fuse_depth_bits(in.can_fuse_dep, in.can_use_hiz);
     return out;
 }
+
+SmDrawFlagOutput sm_build_draw_flags(const SmDrawFlagInput& in) {
+    SmDrawFlagOutput out{};
+
+    uint32_t rflags = 0u;
+    if (in.cull_back)  rflags |= SM_RFLAG_CULL_BACK;
+    if (in.cull_front) rflags |= SM_RFLAG_CULL_FRONT;
+    if (in.front_cw)   rflags |= SM_RFLAG_FRONT_CW;
+    if (in.depth_test && !in.needs_stencil_dfail && in.has_depth_img) rflags |= SM_RFLAG_DEPTH_TEST;
+    rflags |= sm_rflag_encode_depth_op(in.depth_op);
+    rflags |= sm_rflag_encode_topo(in.bin_topo_code);
+    if (!in.depth_clip) rflags |= SM_RFLAG_NO_DEPTH_CLIP;
+    if (in.depth_bias_active) {
+        rflags |= SM_RFLAG_DEPTH_BIAS;
+        if (in.dbias_repr == SmDepthBiasReprKind::FLOAT) {
+            rflags |= SM_RFLAG_DBIAS_REP_FLOAT;
+        } else if (in.dbias_repr == SmDepthBiasReprKind::FORCE_UNORM) {
+            if (in.depth_fmt == SmDepthFormatKind::UNORM16)
+                rflags |= SM_RFLAG_DBIAS_D16_UNORM;
+        } else {
+            if (in.depth_fmt == SmDepthFormatKind::FLOAT32)
+                rflags |= SM_RFLAG_DBIAS_D32_FLOAT;
+            else if (in.depth_fmt == SmDepthFormatKind::UNORM16)
+                rflags |= SM_RFLAG_DBIAS_D16_UNORM;
+        }
+    }
+    if (in.use_prebin_hiz)       rflags |= SM_RFLAG_USE_PREBIN_HIZ;
+    if (in.vs_writes_point_size) rflags |= SM_RFLAG_HAS_POINT_SIZE;
+    if (in.direct_2d)            rflags |= SM_RFLAG_DIRECT_2D;
+    if (in.depth_bounds_en)      rflags |= SM_RFLAG_DEPTH_BOUNDS_EN;
+    if (in.pass_msaa > 1u)       rflags |= SM_RFLAG_MSAA_PACKED | (in.pass_msaa_2x ? SM_RFLAG_MSAA_2X : 0u);
+
+    uint32_t rflags2 = 0u;
+    if (in.last_provoking_vertex) rflags2 |= SM_BIN_F2_LAST_PV;
+    if (in.indexed && in.prim_restart) rflags2 |= SM_BIN_F2_PRIM_RESTART;
+    if (in.vs_writes_clip_dist && in.vs_clip_count > 0u)
+        rflags2 |= SM_BIN_F2_HAS_CLIP_DIST | (((in.vs_clip_count - 1u) & 7u) << SM_BIN_F2_CLIP_CNT_SHIFT);
+    if (in.vs_writes_cull_dist && in.vs_cull_count > 0u)
+        rflags2 |= SM_BIN_F2_HAS_CULL_DIST | (((in.vs_cull_count - 1u) & 7u) << SM_BIN_F2_CULL_CNT_SHIFT);
+    if (in.depth_bounds_en) rflags2 |= SM_BIN_F2_DEPTH_BOUNDS_EN;
+    if (in.use_late_z)      rflags2 |= SM_BIN_F2_LATE_Z;
+    if (in.blend_peel || in.want_fused_depth_m4) rflags2 |= SM_BIN_F2_NO_CURAST_BYPASS;
+    if (in.poly_non_fill) {
+        rflags2 |= in.poly_is_line ? SM_BIN_F2_POLY_LINE : SM_BIN_F2_POLY_POINT;
+    }
+    if (in.gs_or_mesh_prim_id)          rflags2 |= SM_BIN_F2_GS_PRIM_ID;
+    if ((in.bin_topo_code & 8u) != 0u)  rflags2 |= SM_BIN_F2_TOPO_BIT3;
+    if (in.is_line_draw) {
+        rflags2 |= ((in.line_mode & 3u) << SM_BIN_F2_LINE_MODE_SHIFT) |
+                   (in.line_stipple_en ? SM_BIN_F2_LINE_STIPPLE_EN : 0u);
+    }
+    if (in.cons_pad > 0u) rflags2 |= ((in.cons_pad & 3u) << SM_BIN_F2_CONS_PAD_SHIFT);
+
+    out.rflags       = rflags;
+    out.rflags2      = rflags2;
+    out.fine_rflags2 = in.use_late_z ? SM_FINE_F2_LATE_Z : 0u;
+    return out;
+}

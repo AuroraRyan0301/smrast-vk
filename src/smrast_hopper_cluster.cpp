@@ -677,11 +677,10 @@ bool sm_hopper_cluster_init(SmDevice* dev) {
     if (!H.libcuda_dl || !H.has_cluster_launch || !H.has_ext_mem_fd || !H.has_ext_sem_fd) return false;
     if (!dev->fn.GetMemoryFdKHR || !dev->fn.GetSemaphoreFdKHR) return false;
 
-    const char* cenv = getenv("SMRAST_HOPPER_CLUSTER");
-    H.use_cluster_dsmem = (cenv && strcmp(cenv, "1") == 0);
+    H.use_cluster_dsmem = sm_config().hopper_cluster_eq1;
     // Always initialize external semaphores + Cluster PTX when SMRAST_HOPPER_CLUSTER=1
     // (or when SMRAST_HOPPER_CLUSTER_INIT=1 for testing) so zero overhead when disabled.
-    if (!H.use_cluster_dsmem && !getenv("SMRAST_HOPPER_CLUSTER_INIT")) return false;
+    if (!H.use_cluster_dsmem && !sm_config().hopper_cluster_init) return false;
 
     if (!g_cu_api.load(H.libcuda_dl)) return false;
 
@@ -751,7 +750,7 @@ bool sm_hopper_cluster_init(SmDevice* dev) {
     }
 
     H.cluster_ext_ready = true;
-    if (getenv("SMRAST_HOPPER_DEBUG") || getenv("SMRAST_PROF")) {
+    if (sm_config().hopper_debug || sm_config().prof) {
         fprintf(stderr, "[SmRast-Hopper-Cluster] READY: 4-SM Cluster + TMA + Cross-SM DSMEM "
                         "(VK_KHR_external_memory_fd + VK_KHR_external_semaphore_fd, ring=%u)\n",
                 SmHopperBackend::CLUSTER_SEM_RING);

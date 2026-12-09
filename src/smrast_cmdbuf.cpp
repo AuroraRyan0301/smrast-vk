@@ -6906,52 +6906,57 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
     }
 
     // --- Build bin/fine flags & route batchable draws (opaque + GPU depth-peeling discard!) into Uber-Batcher! ---
-    uint32_t rflags = 0;
-    if (eff_cull & VK_CULL_MODE_BACK_BIT)  rflags |= SM_RFLAG_CULL_BACK;
-    if (eff_cull & VK_CULL_MODE_FRONT_BIT) rflags |= SM_RFLAG_CULL_FRONT;
-    if (eff_ff == VK_FRONT_FACE_CLOCKWISE) rflags |= SM_RFLAG_FRONT_CW;
-    if (eff_dtest && !needs_stencil_dfail && dep_img != nullptr) rflags |= SM_RFLAG_DEPTH_TEST;
-    rflags |= sm_rflag_encode_depth_op((uint32_t)eff_dop);
-    rflags |= sm_rflag_encode_topo(bin_topo_code);
-    if (!pipe->depth_clip)                 rflags |= SM_RFLAG_NO_DEPTH_CLIP;
-    if (eff_dbias_active) {
-        rflags |= SM_RFLAG_DEPTH_BIAS;
-        if (eff_dbias_repr == VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT) {
-            rflags |= SM_RFLAG_DBIAS_REP_FLOAT;
-        } else if (eff_dbias_repr == VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT) {
-            if (dep_img->format == VK_FORMAT_D16_UNORM || dep_img->format == VK_FORMAT_D16_UNORM_S8_UINT)
-                rflags |= SM_RFLAG_DBIAS_D16_UNORM;
-        } else {
-            if (dep_img->format == VK_FORMAT_D32_SFLOAT || dep_img->format == VK_FORMAT_D32_SFLOAT_S8_UINT)
-                rflags |= SM_RFLAG_DBIAS_D32_FLOAT;
-            else if (dep_img->format == VK_FORMAT_D16_UNORM || dep_img->format == VK_FORMAT_D16_UNORM_S8_UINT)
-                rflags |= SM_RFLAG_DBIAS_D16_UNORM;
-        }
+    SmDrawFlagInput dfi{};
+    dfi.cull_back             = (eff_cull & VK_CULL_MODE_BACK_BIT) != 0u;
+    dfi.cull_front            = (eff_cull & VK_CULL_MODE_FRONT_BIT) != 0u;
+    dfi.front_cw              = (eff_ff == VK_FRONT_FACE_CLOCKWISE);
+    dfi.depth_test            = eff_dtest;
+    dfi.needs_stencil_dfail   = needs_stencil_dfail;
+    dfi.has_depth_img         = (dep_img != nullptr);
+    dfi.depth_op              = (uint32_t)eff_dop;
+    dfi.bin_topo_code         = bin_topo_code;
+    dfi.depth_clip            = pipe->depth_clip;
+    dfi.depth_bias_active     = eff_dbias_active;
+    if (eff_dbias_repr == VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT) {
+        dfi.dbias_repr = SmDepthBiasReprKind::FLOAT;
+    } else if (eff_dbias_repr == VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT) {
+        dfi.dbias_repr = SmDepthBiasReprKind::FORCE_UNORM;
+    } else {
+        dfi.dbias_repr = SmDepthBiasReprKind::LEAST_REP_FORMAT;
     }
-    if (use_prebin_hiz)                    rflags |= SM_RFLAG_USE_PREBIN_HIZ;
-    if (pipe->vs_writes_point_size)        rflags |= SM_RFLAG_HAS_POINT_SIZE;
-    if (direct_2d)                         rflags |= SM_RFLAG_DIRECT_2D;
-    if (eff_db_en)                         rflags |= SM_RFLAG_DEPTH_BOUNDS_EN;
-    if (pass_msaa > 1u)                    rflags |= SM_RFLAG_MSAA_PACKED | (pass_msaa_2x ? SM_RFLAG_MSAA_2X : 0u);
-
-    uint32_t rflags2 = 0;
-    if (pipe->last_provoking_vertex)       rflags2 |= SM_BIN_F2_LAST_PV;
-    if (indexed && eff_prim_restart)       rflags2 |= SM_BIN_F2_PRIM_RESTART;
-    if (pipe->vs_writes_clip_dist && pipe->vs_clip_count > 0)
-        rflags2 |= SM_BIN_F2_HAS_CLIP_DIST | (((pipe->vs_clip_count - 1u) & 7u) << SM_BIN_F2_CLIP_CNT_SHIFT);
-    if (pipe->vs_writes_cull_dist && pipe->vs_cull_count > 0)
-        rflags2 |= SM_BIN_F2_HAS_CULL_DIST | (((pipe->vs_cull_count - 1u) & 7u) << SM_BIN_F2_CULL_CNT_SHIFT);
-    if (eff_db_en)                         rflags2 |= SM_BIN_F2_DEPTH_BOUNDS_EN;
-    if (use_late_z)                        rflags2 |= SM_BIN_F2_LATE_Z;
-    if (blend_peel || want_fused_depth_m4) rflags2 |= SM_BIN_F2_NO_CURAST_BYPASS;
-    if (poly_non_fill) {
-        rflags2 |= (pipe->polygon_mode == VK_POLYGON_MODE_LINE) ? SM_BIN_F2_POLY_LINE : SM_BIN_F2_POLY_POINT;
+    if (dep_img) {
+        if (dep_img->format == VK_FORMAT_D32_SFLOAT || dep_img->format == VK_FORMAT_D32_SFLOAT_S8_UINT)
+            dfi.depth_fmt = SmDepthFormatKind::FLOAT32;
+        else if (dep_img->format == VK_FORMAT_D16_UNORM || dep_img->format == VK_FORMAT_D16_UNORM_S8_UINT)
+            dfi.depth_fmt = SmDepthFormatKind::UNORM16;
     }
-    if ((use_gs || use_mesh) && pipe->gs_writes_prim_id) rflags2 |= SM_BIN_F2_GS_PRIM_ID;
-    if ((bin_topo_code & 8u) != 0u)        rflags2 |= SM_BIN_F2_TOPO_BIT3;
-    if (is_line_draw)                      rflags2 |= ((eff_line_mode & 3u) << SM_BIN_F2_LINE_MODE_SHIFT) | (eff_line_stipple_en ? SM_BIN_F2_LINE_STIPPLE_EN : 0u);
-    if (cons_pad > 0u)                     rflags2 |= ((cons_pad & 3u) << SM_BIN_F2_CONS_PAD_SHIFT);
-    uint32_t fine_rflags2 = use_late_z ? SM_FINE_F2_LATE_Z : 0u;
+    dfi.use_prebin_hiz        = use_prebin_hiz;
+    dfi.vs_writes_point_size  = pipe->vs_writes_point_size;
+    dfi.direct_2d             = direct_2d;
+    dfi.depth_bounds_en       = eff_db_en;
+    dfi.pass_msaa             = pass_msaa;
+    dfi.pass_msaa_2x          = pass_msaa_2x;
+    dfi.last_provoking_vertex = pipe->last_provoking_vertex;
+    dfi.indexed               = indexed;
+    dfi.prim_restart          = eff_prim_restart;
+    dfi.vs_writes_clip_dist   = pipe->vs_writes_clip_dist;
+    dfi.vs_clip_count         = pipe->vs_clip_count;
+    dfi.vs_writes_cull_dist   = pipe->vs_writes_cull_dist;
+    dfi.vs_cull_count         = pipe->vs_cull_count;
+    dfi.use_late_z            = use_late_z;
+    dfi.blend_peel            = blend_peel;
+    dfi.want_fused_depth_m4   = want_fused_depth_m4;
+    dfi.poly_non_fill         = poly_non_fill;
+    dfi.poly_is_line          = (pipe->polygon_mode == VK_POLYGON_MODE_LINE);
+    dfi.gs_or_mesh_prim_id    = (use_gs || use_mesh) && pipe->gs_writes_prim_id;
+    dfi.is_line_draw          = is_line_draw;
+    dfi.line_mode             = eff_line_mode;
+    dfi.line_stipple_en       = eff_line_stipple_en;
+    dfi.cons_pad              = cons_pad;
+    const SmDrawFlagOutput dfo = sm_build_draw_flags(dfi);
+    uint32_t rflags       = dfo.rflags;
+    uint32_t rflags2      = dfo.rflags2;
+    uint32_t fine_rflags2 = dfo.fine_rflags2;
 
     // v1.9/v2.0 Multi-FS Coalesced Deferred Lighting Pool (Mark A_p + Shade B_p pairs -> 1 Mega-VS + 1 Bin + 1 In-Register Stencil Fine + 1..8 FS!)
     if (is_light_mark || is_light_shade_cand) {
