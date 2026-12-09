@@ -511,7 +511,7 @@ struct VkReplayEngine {
         return 0u;
     }
 
-    bool init(const std::string& icd_path, uint32_t gpu_index = 0) {
+    bool init(const std::string& icd_path, uint32_t gpu_index = 0, const std::string& calllog_dir = "") {
         lib = dlopen(icd_path.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!lib) { fprintf(stderr, "[replay] dlopen(%s) failed: %s\n", icd_path.c_str(), dlerror()); return false; }
         gipa = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vk_icdGetInstanceProcAddr");
@@ -520,7 +520,46 @@ struct VkReplayEngine {
         CreateInstance = (PFN_vkCreateInstance)gipa(VK_NULL_HANDLE, "vkCreateInstance");
         if (!CreateInstance) return false;
 
-        VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "smrast_replay", 1, "smrast", 1, VK_API_VERSION_1_3};
+        std::string app_name = "smrast_replay", eng_name = "smrast";
+        uint32_t app_ver = 1u, eng_ver = 1u, api_ver = VK_API_VERSION_1_3;
+        if (!calllog_dir.empty()) {
+            FILE* af = fopen((calllog_dir + "/app_info.json").c_str(), "rb");
+            if (af) {
+                char buf[2048]{};
+                size_t n = fread(buf, 1, sizeof(buf) - 1, af);
+                fclose(af);
+                std::string s(buf, n);
+                auto read_jstr = [&](const char* key, std::string& out) {
+                    std::string k = std::string("\"") + key + "\":\"";
+                    size_t p = s.find(k);
+                    if (p == std::string::npos) return;
+                    p += k.size();
+                    std::string v;
+                    while (p < s.size() && s[p] != '"') {
+                        if (s[p] == '\\' && p + 1 < s.size()) ++p;
+                        v.push_back(s[p++]);
+                    }
+                    if (!v.empty()) out = v;
+                };
+                auto read_ju32 = [&](const char* key, uint32_t& out) {
+                    std::string k = std::string("\"") + key + "\":";
+                    size_t p = s.find(k);
+                    if (p == std::string::npos) return;
+                    p += k.size();
+                    out = (uint32_t)strtoul(s.c_str() + p, nullptr, 10);
+                };
+                read_jstr("app_name", app_name);
+                read_ju32("app_version", app_ver);
+                read_jstr("engine_name", eng_name);
+                read_ju32("engine_version", eng_ver);
+                uint32_t rec_api = 0u;
+                read_ju32("api_version", rec_api);
+                if (rec_api > api_ver) api_ver = rec_api;
+                printf("[smrast_replay] AppInfo: app='%s' (v%u) engine='%s' (v%u) api=0x%x\n",
+                       app_name.c_str(), app_ver, eng_name.c_str(), eng_ver, api_ver);
+            }
+        }
+        VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, app_name.c_str(), app_ver, eng_name.c_str(), eng_ver, api_ver};
         VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &ai, 0, nullptr, 0, nullptr};
         if (CreateInstance(&ici, nullptr, &inst) != VK_SUCCESS) return false;
 
@@ -1347,11 +1386,13 @@ struct VkReplayEngine {
             (void)c.u64(); (void)c.u64(); (void)c.u64();
             std::string nm = c.str();
             VkShaderModule sm = rec.stage_mods.empty() ? VK_NULL_HANDLE : rec.stage_mods[0];
-            uint8_t has_inline = c.u8();
-            if (has_inline) {
+            uint8_t ext_mask = c.u8();
+            if (ext_mask & 1u) {
                 uint64_t h0 = c.u64(), h1 = c.u64();
                 if (!sm && cur_zstd) sm = get_or_create_inline_mod(h0, h1, cur_pool_dir, *cur_zstd);
             }
+            VkPipelineShaderStageCreateFlags st_flags = (ext_mask & 2u) ? (VkPipelineShaderStageCreateFlags)c.u32() : 0u;
+            uint32_t req_sg = (ext_mask & 4u) ? c.u32() : 0u;
             uint8_t has_spec = c.u8();
             std::vector<VkSpecializationMapEntry> se;
             std::vector<uint8_t> sd;
@@ -1364,8 +1405,9 @@ struct VkReplayEngine {
                 if (dp_b && dsz) sd.assign(dp_b, dp_b + dsz);
                 si = {ec, ec ? se.data() : nullptr, sd.size(), sd.empty() ? nullptr : sd.data()};
             }
+            VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rsg{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, nullptr, req_sg};
             VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-            cpci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, nm.empty() ? "main" : nm.c_str(), has_spec ? &si : nullptr};
+            cpci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, req_sg ? (const void*)&rsg : nullptr, st_flags, VK_SHADER_STAGE_COMPUTE_BIT, sm, nm.empty() ? "main" : nm.c_str(), has_spec ? &si : nullptr};
             cpci.layout = rec.pl;
             VkPipeline p = VK_NULL_HANDLE;
             VkResult pr = (cpci.layout && cpci.stage.module) ? CreateComputePipelines(dev, pcache, 1, &cpci, nullptr, &p) : VK_ERROR_UNKNOWN;
@@ -1381,6 +1423,7 @@ struct VkReplayEngine {
         uint32_t subp = c.u32(), stc = c.u32();
         std::vector<std::string> names(stc);
         std::vector<VkPipelineShaderStageCreateInfo> stages(stc);
+        std::vector<VkPipelineShaderStageRequiredSubgroupSizeCreateInfo> req_sgs(stc);
         std::vector<std::vector<VkSpecializationMapEntry>> spec_entries(stc);
         std::vector<std::vector<uint8_t>> spec_data(stc);
         std::vector<VkSpecializationInfo> spec_infos(stc);
@@ -1391,10 +1434,15 @@ struct VkReplayEngine {
             stages[i].module = (i < rec.stage_mods.size()) ? rec.stage_mods[i] : VK_NULL_HANDLE;
             names[i] = c.str();
             stages[i].pName = names[i].empty() ? "main" : names[i].c_str();
-            uint8_t has_inline = c.u8();
-            if (has_inline) {
+            uint8_t ext_mask = c.u8();
+            if (ext_mask & 1u) {
                 uint64_t h0 = c.u64(), h1 = c.u64();
                 if (!stages[i].module && cur_zstd) stages[i].module = get_or_create_inline_mod(h0, h1, cur_pool_dir, *cur_zstd);
+            }
+            if (ext_mask & 2u) stages[i].flags = (VkPipelineShaderStageCreateFlags)c.u32();
+            if (ext_mask & 4u) {
+                req_sgs[i] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, nullptr, c.u32()};
+                stages[i].pNext = &req_sgs[i];
             }
             uint8_t has_spec = c.u8();
             if (has_spec) {
@@ -3456,7 +3504,10 @@ struct VkReplayEngine {
                         (void)c.u32();
                         rec.stage_mods[i] = lookup(mods, c.u64());
                         (void)c.str();
-                        if (c.u8()) { (void)c.u64(); (void)c.u64(); } // inline spv hash (resolved on first bind)
+                        uint8_t em_s = c.u8();
+                        if (em_s & 1u) { (void)c.u64(); (void)c.u64(); } // inline spv hash (resolved on first bind)
+                        if (em_s & 2u) (void)c.u32(); // stage flags
+                        if (em_s & 4u) (void)c.u32(); // requiredSubgroupSize
                         if (c.u8()) {
                             uint32_t ec = c.u32(); c.bytes(ec * sizeof(VkSpecializationMapEntry));
                             uint32_t dsz = c.u32(); c.bytes(dsz);
@@ -3503,7 +3554,10 @@ struct VkReplayEngine {
                     size_t start_off = c.off;
                     uint64_t id = c.u64(), plid = c.u64(), mid = c.u64();
                     (void)c.str();
-                    if (c.u8()) { (void)c.u64(); (void)c.u64(); }
+                    uint8_t em_c = c.u8();
+                    if (em_c & 1u) { (void)c.u64(); (void)c.u64(); }
+                    if (em_c & 2u) (void)c.u32();
+                    if (em_c & 4u) (void)c.u32();
                     if (c.u8()) {
                         uint32_t ec = c.u32(); c.bytes(ec * sizeof(VkSpecializationMapEntry));
                         uint32_t dsz = c.u32(); c.bytes(dsz);
@@ -3827,6 +3881,7 @@ struct VkReplayEngine {
                     uint32_t max_depth = c.u32();
                     uint32_t stc = c.u32();
                     std::vector<VkPipelineShaderStageCreateInfo> stages(stc);
+                    std::vector<VkPipelineShaderStageRequiredSubgroupSizeCreateInfo> req_sgs(stc);
                     std::vector<std::string> names(stc);
                     std::vector<VkSpecializationInfo> specs(stc);
                     std::vector<std::vector<VkSpecializationMapEntry>> smaps(stc);
@@ -3836,14 +3891,17 @@ struct VkReplayEngine {
                         uint32_t st = c.u32();
                         uint64_t mid = c.u64();
                         names[i] = c.str();
-                        uint8_t has_inl = c.u8();
+                        uint8_t ext_mask = c.u8();
                         VkShaderModule sm = VK_NULL_HANDLE;
-                        if (has_inl) {
+                        if (ext_mask & 1u) {
                             uint64_t h0 = c.u64(), h1 = c.u64();
                             sm = get_or_create_inline_mod(h0, h1, pool_dir, zstd);
                         } else {
                             sm = lookup(mods, mid);
                         }
+                        VkPipelineShaderStageCreateFlags st_flags = (ext_mask & 2u) ? (VkPipelineShaderStageCreateFlags)c.u32() : 0u;
+                        uint32_t req_sg = (ext_mask & 4u) ? c.u32() : 0u;
+                        if (req_sg) req_sgs[i] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, nullptr, req_sg};
                         uint8_t has_spec = c.u8();
                         if (has_spec) {
                             uint32_t ec = c.u32();
@@ -3857,7 +3915,7 @@ struct VkReplayEngine {
                             specs[i] = {ec, smaps[i].data(), dsz, sdata[i].data()};
                         }
                         if (!sm) stages_ok = false;
-                        stages[i] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+                        stages[i] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, req_sg ? (const void*)&req_sgs[i] : nullptr, st_flags,
                                      (VkShaderStageFlagBits)st, sm, names[i].c_str(), has_spec ? &specs[i] : nullptr};
                     }
                     uint32_t grc = c.u32();
@@ -4094,7 +4152,7 @@ int main(int argc, char** argv) {
         if (vk_icd.empty()) { fprintf(stderr, "[smrast_replay] ERROR: --render requires --icd <libvulkan_smrast.so|libvulkan.so.1>\n"); return 1; }
         mkdir(render_out.c_str(), 0755);
         VkReplayEngine eng;
-        if (!eng.init(vk_icd, gpu_index)) { fprintf(stderr, "[smrast_replay] ERROR: failed to initialize Vulkan ICD %s\n", vk_icd.c_str()); return 2; }
+        if (!eng.init(vk_icd, gpu_index, dir)) { fprintf(stderr, "[smrast_replay] ERROR: failed to initialize Vulkan ICD %s\n", vk_icd.c_str()); return 2; }
         eng.init_pcache(pcache_path);
         std::string init_path = dir + "/init.smcl.zst";
         struct stat st{};
@@ -4228,11 +4286,13 @@ int main(int argc, char** argv) {
     std::unordered_map<uint64_t, std::vector<uint8_t>> vmem;
     auto verify_stream = [&](Cursor& c, bool is_init) {
         auto skip_stage_extras = [&]() {
-            uint8_t has_inline = c.u8();
-            if (has_inline) {
+            uint8_t ext_mask = c.u8();
+            if (ext_mask & 1u) {
                 uint64_t h0 = c.u64(), h1 = c.u64();
                 if (find_pool_file(pool_dir, h0, h1, "spv").empty()) st.pool_missing++;
             }
+            if (ext_mask & 2u) (void)c.u32();
+            if (ext_mask & 4u) (void)c.u32();
             uint8_t has_spec = c.u8();
             if (has_spec) {
                 uint32_t ec = c.u32();

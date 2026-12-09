@@ -163,6 +163,7 @@ void sm_calllog_on_draw(void* cb_key, uint8_t op, uint32_t a, uint32_t b, uint32
 void sm_calllog_on_dispatch(void* cb_key, uint32_t gx, uint32_t gy, uint32_t gz, uint64_t ind_buf, uint64_t ind_off);
 
 // Submit & Present hooks
+void sm_calllog_on_app_info(const VkApplicationInfo* ai);
 struct SmClCbRef {
     uint64_t h0 = 0;
     uint64_t h1 = 0;
@@ -173,6 +174,8 @@ struct SmClCbRef {
 void sm_calllog_harvest_dirty();
 bool sm_calllog_snapshot_cb_ref(void* cb_key, SmClCbRef& out_ref);
 void sm_calllog_emit_cb_refs(const SmClCbRef* refs, uint32_t count);
+bool sm_calllog_serialize_bind_sparse(uint32_t bind_info_cnt, const VkBindSparseInfo* infos, std::vector<uint8_t>& out_pkt);
+void sm_calllog_emit_raw_ops(const uint8_t* data, size_t len);
 void sm_calllog_on_submit(void* const* cb_keys, uint32_t count);
 void sm_calllog_on_present(uint64_t frame_id, VkImage present_img = VK_NULL_HANDLE, uint32_t w = 0, uint32_t h = 0, VkFormat fmt = VK_FORMAT_UNDEFINED,
                            uint64_t vclock_ns = 0, uint64_t audio_sample_start = 0, uint32_t audio_sample_count = 0);

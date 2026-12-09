@@ -50,7 +50,12 @@ struct InstData {
     PFN_vkGetPhysicalDeviceFeatures2KHR GetPhysicalDeviceFeatures2KHR = nullptr;
     PFN_vkGetPhysicalDeviceProperties GetPhysicalDeviceProperties = nullptr;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties GetPhysicalDeviceQueueFamilyProperties = nullptr;
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties2 GetPhysicalDeviceQueueFamilyProperties2 = nullptr;
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties2KHR GetPhysicalDeviceQueueFamilyProperties2KHR = nullptr;
     PFN_vkEnumerateDeviceExtensionProperties EnumerateDeviceExtensionProperties = nullptr;
+    bool has_app_info = false;
+    std::string app_name, engine_name;
+    uint32_t app_ver = 0, engine_ver = 0, api_ver = 0;
 };
 
 // Filter ONLY vendor-opaque binary cache & non-portable raw-descriptor/heap shortcut extensions.
@@ -113,7 +118,11 @@ struct DevData {
     bool has_bda_cr = false;
     bool has_as_cr = false;
     bool lockstep = false;
+    bool lockstep_submit = false;
     bool want_live_dump = false;
+    bool has_app_info = false;
+    std::string app_name, engine_name;
+    uint32_t app_ver = 0, engine_ver = 0, api_ver = 0;
     uint32_t graphics_qfam = 0;
     uint32_t rt_handle_size = 32;
     std::atomic<uint64_t> present_seq{0};
@@ -133,13 +142,16 @@ struct DevData {
     // Multi-queue Timeline Semaphore topological ordering (preserves exact cross-queue GPU execution order!)
     struct PendingSubmit {
         std::vector<SmClCbRef> cbs;
+        std::vector<uint8_t> raw_ops; // serialized QueueBindSparse when parked
         std::vector<std::pair<uint64_t, uint64_t>> waits;   // (semaphore, timeline_value > 0)
         std::vector<std::pair<uint64_t, uint64_t>> signals; // (semaphore, timeline_value > 0)
+        uint64_t parked_fid = 0;
     };
     std::mutex submit_mtx;
     std::unordered_map<uint64_t, uint64_t> sem_val;
     std::vector<PendingSubmit> pending_submits;
     uint64_t stat_parked_submits = 0;
+    uint64_t stat_sparse_parked = 0;
     uint64_t stat_forced_drains = 0;
 
     // Live frame readback staging (owned by layer, invisible to CallLog!)
@@ -782,6 +794,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateBuffer(
 
 static VKAPI_ATTR void VKAPI_CALL hk_DestroyBuffer(VkDevice d, VkBuffer b, const VkAllocationCallbacks* c) {
     DevData* dd = get_dev(d);
+    std::unique_lock<std::mutex> slk(dd->submit_mtx, std::defer_lock);
+    if (dd->lockstep_submit) slk.lock();
     if (g_sm_calllog_enabled && b) {
         sm_calllog_on_destroy_obj(SMCL_DESTROY_BUF, (uint64_t)(uintptr_t)b);
         std::lock_guard<std::mutex> lk(dd->res_mtx);
@@ -835,12 +849,13 @@ static VKAPI_ATTR VkDeviceAddress VKAPI_CALL hk_GetBufferDeviceAddressKHR(VkDevi
 static VKAPI_ATTR VkDeviceAddress VKAPI_CALL hk_GetBufferDeviceAddressEXT(VkDevice d, const VkBufferDeviceAddressInfo* i) { return do_GetBDA(get_dev(d)->GetBufferDeviceAddressEXT, d, i); }
 
 static void flush_ready_submits_locked(DevData* dd);
+static void record_submit_entry_locked(DevData* dd, DevData::PendingSubmit&& ps);
 
 static VKAPI_ATTR VkResult VKAPI_CALL hk_QueueBindSparse(VkQueue q, uint32_t cnt, const VkBindSparseInfo* infos, VkFence f) {
     DevData* dd = get_dev(q);
     if (g_sm_calllog_enabled && cnt > 0 && infos) {
-        std::lock_guard<std::mutex> lk(dd->submit_mtx);
-        sm_calllog_on_bind_sparse(cnt, infos);
+        std::unique_lock<std::mutex> lk(dd->submit_mtx);
+        bool all_ready = true;
         for (uint32_t i = 0; i < cnt; ++i) {
             const VkTimelineSemaphoreSubmitInfo* tsi = nullptr;
             for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(infos[i].pNext); n; n = n->pNext) {
@@ -849,19 +864,42 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_QueueBindSparse(VkQueue q, uint32_t cnt
                     break;
                 }
             }
-            if (tsi && tsi->pSignalSemaphoreValues && infos[i].pSignalSemaphores) {
-                uint32_t sc = std::min(infos[i].signalSemaphoreCount, tsi->signalSemaphoreValueCount);
-                for (uint32_t s = 0; s < sc; ++s) {
-                    if (tsi->pSignalSemaphoreValues[s] > 0 && infos[i].pSignalSemaphores[s]) {
-                        uint64_t sh = (uint64_t)(uintptr_t)infos[i].pSignalSemaphores[s];
-                        if (tsi->pSignalSemaphoreValues[s] > dd->sem_val[sh]) dd->sem_val[sh] = tsi->pSignalSemaphoreValues[s];
+            DevData::PendingSubmit entry;
+            if (tsi && tsi->pWaitSemaphoreValues && infos[i].pWaitSemaphores) {
+                uint32_t wc = std::min(infos[i].waitSemaphoreCount, tsi->waitSemaphoreValueCount);
+                for (uint32_t w = 0; w < wc; ++w) {
+                    if (tsi->pWaitSemaphoreValues[w] > 0 && infos[i].pWaitSemaphores[w]) {
+                        uint64_t sh = (uint64_t)(uintptr_t)infos[i].pWaitSemaphores[w];
+                        entry.waits.push_back({sh, tsi->pWaitSemaphoreValues[w]});
+                        auto it = dd->sem_val.find(sh);
+                        if (it != dd->sem_val.end() && it->second < tsi->pWaitSemaphoreValues[w]) all_ready = false;
                     }
                 }
             }
+            if (tsi && tsi->pSignalSemaphoreValues && infos[i].pSignalSemaphores) {
+                uint32_t sc = std::min(infos[i].signalSemaphoreCount, tsi->signalSemaphoreValueCount);
+                for (uint32_t s = 0; s < sc; ++s) {
+                    if (tsi->pSignalSemaphoreValues[s] > 0 && infos[i].pSignalSemaphores[s])
+                        entry.signals.push_back({(uint64_t)(uintptr_t)infos[i].pSignalSemaphores[s], tsi->pSignalSemaphoreValues[s]});
+                }
+            }
+            std::vector<uint8_t> sp_pkt;
+            if (sm_calllog_serialize_bind_sparse(1u, &infos[i], sp_pkt)) entry.raw_ops = std::move(sp_pkt);
+            if (!entry.raw_ops.empty() || !entry.signals.empty()) {
+                uint64_t p_before = dd->stat_parked_submits;
+                record_submit_entry_locked(dd, std::move(entry));
+                if (dd->stat_parked_submits > p_before) dd->stat_sparse_parked++;
+            }
         }
-        flush_ready_submits_locked(dd);
+        bool hold_lock = dd->lockstep_submit && all_ready && dd->pending_submits.empty();
+        if (!hold_lock) lk.unlock();
+        VkResult r = dd->QueueBindSparse(q, cnt, infos, f);
+        if (r == VK_SUCCESS && hold_lock && dd->QueueWaitIdle) dd->QueueWaitIdle(q);
+        return r;
     }
-    return dd->QueueBindSparse(q, cnt, infos, f);
+    VkResult r = dd->QueueBindSparse(q, cnt, infos, f);
+    if (r == VK_SUCCESS && dd->lockstep_submit && dd->QueueWaitIdle) dd->QueueWaitIdle(q);
+    return r;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateImage(VkDevice d, const VkImageCreateInfo* ci, const VkAllocationCallbacks* c, VkImage* out) {
@@ -872,6 +910,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateImage(VkDevice d, const VkImageCr
 }
 static VKAPI_ATTR void VKAPI_CALL hk_DestroyImage(VkDevice d, VkImage im, const VkAllocationCallbacks* c) {
     DevData* dd = get_dev(d);
+    std::unique_lock<std::mutex> slk(dd->submit_mtx, std::defer_lock);
+    if (dd->lockstep_submit) slk.lock();
     if (g_sm_calllog_enabled && im) sm_calllog_on_destroy_obj(SMCL_DESTROY_IMG, (uint64_t)(uintptr_t)im);
     dd->DestroyImage(d, im, c);
 }
@@ -898,8 +938,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateImageView(VkDevice d, const VkIma
     return r;
 }
 static VKAPI_ATTR void VKAPI_CALL hk_DestroyImageView(VkDevice d, VkImageView v, const VkAllocationCallbacks* c) {
+    DevData* dd = get_dev(d);
+    std::unique_lock<std::mutex> slk(dd->submit_mtx, std::defer_lock);
+    if (dd->lockstep_submit) slk.lock();
     if (g_sm_calllog_enabled && v) sm_calllog_on_destroy_obj(SMCL_DESTROY_IVIEW, (uint64_t)(uintptr_t)v);
-    get_dev(d)->DestroyImageView(d, v, c);
+    dd->DestroyImageView(d, v, c);
 }
 static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateBufferView(VkDevice d, const VkBufferViewCreateInfo* ci, const VkAllocationCallbacks* c, VkBufferView* out) {
     DevData* dd = get_dev(d);
@@ -1052,8 +1095,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_AllocateDescriptorSets(VkDevice d, cons
 }
 static VKAPI_ATTR void VKAPI_CALL hk_UpdateDescriptorSets(
     VkDevice d, uint32_t wc, const VkWriteDescriptorSet* ws, uint32_t cc, const VkCopyDescriptorSet* cs) {
+    DevData* dd = get_dev(d);
+    std::unique_lock<std::mutex> slk(dd->submit_mtx, std::defer_lock);
+    if (dd->lockstep_submit) slk.lock();
     if (g_sm_calllog_enabled) sm_calllog_on_update_ds(wc, ws, cc, cs);
-    get_dev(d)->UpdateDescriptorSets(d, wc, ws, cc, cs);
+    dd->UpdateDescriptorSets(d, wc, ws, cc, cs);
 }
 
 // Queries
@@ -1172,6 +1218,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateSwapchainKHR(
         r = dd->CreateSwapchainKHR(d, &sci, c, out);
     }
     if (r == VK_SUCCESS && out && *out) {
+        if (dd->has_app_info) {
+            VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr,
+                dd->app_name.empty() ? nullptr : dd->app_name.c_str(), dd->app_ver,
+                dd->engine_name.empty() ? nullptr : dd->engine_name.c_str(), dd->engine_ver, dd->api_ver};
+            sm_calllog_on_app_info(&ai);
+        }
         std::lock_guard<std::mutex> lk(dd->res_mtx);
         ScInfo& si = dd->swapchains[*out];
         si.format = sci.imageFormat;
@@ -1239,23 +1291,43 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_QueuePresentKHR(VkQueue q, const VkPres
         dd->QueueWaitIdle(q);
     }
 
-    // Drain any remaining timeline-parked submits before closing the frame packet
+    // Flush any timeline-parked submits whose dependencies are now satisfied; only force-drain stale orphans (>=4 frames old)
     {
         std::lock_guard<std::mutex> slk(dd->submit_mtx);
+        flush_ready_submits_locked(dd);
         if (!dd->pending_submits.empty()) {
-            dd->stat_forced_drains += dd->pending_submits.size();
-            for (const auto& ps : dd->pending_submits) {
-                if (!ps.cbs.empty()) sm_calllog_emit_cb_refs(ps.cbs.data(), (uint32_t)ps.cbs.size());
-                for (const auto& sg : ps.signals) {
-                    if (sg.second > dd->sem_val[sg.first]) dd->sem_val[sg.first] = sg.second;
+            bool any_forced = false;
+            for (size_t i = 0; i < dd->pending_submits.size(); ) {
+                const auto& ps = dd->pending_submits[i];
+                if (next_fid >= ps.parked_fid + 4u) {
+                    dd->stat_forced_drains++;
+                    any_forced = true;
+                    if (!ps.raw_ops.empty()) sm_calllog_emit_raw_ops(ps.raw_ops.data(), ps.raw_ops.size());
+                    if (!ps.cbs.empty()) {
+                        sm_calllog_harvest_dirty();
+                        sm_calllog_emit_cb_refs(ps.cbs.data(), (uint32_t)ps.cbs.size());
+                    }
+                    for (const auto& sg : ps.signals) {
+                        if (sg.second > dd->sem_val[sg.first]) dd->sem_val[sg.first] = sg.second;
+                    }
+                    dd->pending_submits.erase(dd->pending_submits.begin() + (ptrdiff_t)i);
+                } else {
+                    ++i;
                 }
             }
-            if (dd->stat_forced_drains <= 10 || (dd->stat_forced_drains % 50) == 0) {
-                fprintf(stderr, "[SmCallLog-Layer] Timeline parked=%llu forced_drains=%llu at fid=%llu\n",
-                        (unsigned long long)dd->stat_parked_submits, (unsigned long long)dd->stat_forced_drains,
-                        (unsigned long long)next_fid);
+            if (any_forced) {
+                flush_ready_submits_locked(dd);
+                if (dd->stat_forced_drains <= 10 || (dd->stat_forced_drains % 50) == 0) {
+                    fprintf(stderr, "[SmCallLog-Layer] Timeline parked=%llu sparse_parked=%llu forced_drains=%llu rem=%zu at fid=%llu\n",
+                            (unsigned long long)dd->stat_parked_submits, (unsigned long long)dd->stat_sparse_parked,
+                            (unsigned long long)dd->stat_forced_drains, dd->pending_submits.size(), (unsigned long long)next_fid);
+                }
             }
-            dd->pending_submits.clear();
+        }
+        if ((next_fid % 300u) == 0u) {
+            fprintf(stderr, "[SmCallLog-Layer] SyncStats fid=%llu parked=%llu sparse_parked=%llu forced_drains=%llu rem=%zu\n",
+                    (unsigned long long)next_fid, (unsigned long long)dd->stat_parked_submits,
+                    (unsigned long long)dd->stat_sparse_parked, (unsigned long long)dd->stat_forced_drains, dd->pending_submits.size());
         }
     }
 
@@ -1406,7 +1478,11 @@ static void flush_ready_submits_locked(DevData* dd) {
                 if (it != dd->sem_val.end() && it->second < w.second) { ready = false; break; }
             }
             if (ready) {
-                if (!ps.cbs.empty()) sm_calllog_emit_cb_refs(ps.cbs.data(), (uint32_t)ps.cbs.size());
+                if (!ps.raw_ops.empty()) sm_calllog_emit_raw_ops(ps.raw_ops.data(), ps.raw_ops.size());
+                if (!ps.cbs.empty()) {
+                    sm_calllog_harvest_dirty();
+                    sm_calllog_emit_cb_refs(ps.cbs.data(), (uint32_t)ps.cbs.size());
+                }
                 for (const auto& sg : ps.signals) {
                     if (sg.second > dd->sem_val[sg.first]) dd->sem_val[sg.first] = sg.second;
                 }
@@ -1426,6 +1502,7 @@ static void record_submit_entry_locked(DevData* dd, DevData::PendingSubmit&& ps)
         if (it != dd->sem_val.end() && it->second < w.second) { ready = false; break; }
     }
     if (ready) {
+        if (!ps.raw_ops.empty()) sm_calllog_emit_raw_ops(ps.raw_ops.data(), ps.raw_ops.size());
         if (!ps.cbs.empty()) sm_calllog_emit_cb_refs(ps.cbs.data(), (uint32_t)ps.cbs.size());
         for (const auto& sg : ps.signals) {
             if (sg.second > dd->sem_val[sg.first]) dd->sem_val[sg.first] = sg.second;
@@ -1433,6 +1510,7 @@ static void record_submit_entry_locked(DevData* dd, DevData::PendingSubmit&& ps)
         flush_ready_submits_locked(dd);
     } else {
         dd->stat_parked_submits++;
+        ps.parked_fid = sm_calllog_next_frame_id();
         dd->pending_submits.push_back(std::move(ps));
     }
 }
@@ -1488,7 +1566,8 @@ static VKAPI_ATTR void VKAPI_CALL hk_DestroySemaphore(VkDevice d, VkSemaphore se
 static VKAPI_ATTR VkResult VKAPI_CALL hk_QueueSubmit(VkQueue q, uint32_t cnt, const VkSubmitInfo* ps, VkFence f) {
     DevData* dd = get_dev(q);
     if (g_sm_calllog_enabled && cnt > 0 && ps) {
-        std::lock_guard<std::mutex> lk(dd->submit_mtx);
+        std::unique_lock<std::mutex> lk(dd->submit_mtx);
+        uint64_t parked_before = dd->stat_parked_submits;
         bool any_cb = false;
         for (uint32_t i = 0; i < cnt; ++i) if (ps[i].commandBufferCount > 0) { any_cb = true; break; }
         if (any_cb) sm_calllog_harvest_dirty();
@@ -1522,13 +1601,22 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_QueueSubmit(VkQueue q, uint32_t cnt, co
             }
             if (!entry.cbs.empty() || !entry.signals.empty()) record_submit_entry_locked(dd, std::move(entry));
         }
+        bool any_parked_now = (dd->stat_parked_submits > parked_before);
+        bool hold_lock = dd->lockstep_submit && !any_parked_now && dd->pending_submits.empty();
+        if (!hold_lock) lk.unlock();
+        VkResult r = dd->QueueSubmit(q, cnt, ps, f);
+        if (r == VK_SUCCESS && dd->lockstep_submit && !any_parked_now && dd->QueueWaitIdle) dd->QueueWaitIdle(q);
+        return r;
     }
-    return dd->QueueSubmit(q, cnt, ps, f);
+    VkResult r = dd->QueueSubmit(q, cnt, ps, f);
+    if (r == VK_SUCCESS && dd->lockstep_submit && dd->QueueWaitIdle) dd->QueueWaitIdle(q);
+    return r;
 }
 static VkResult do_QueueSubmit2(PFN_vkQueueSubmit2 fn, VkQueue q, uint32_t cnt, const VkSubmitInfo2* ps, VkFence f) {
     DevData* dd = get_dev(q);
     if (g_sm_calllog_enabled && cnt > 0 && ps && dd) {
-        std::lock_guard<std::mutex> lk(dd->submit_mtx);
+        std::unique_lock<std::mutex> lk(dd->submit_mtx);
+        uint64_t parked_before = dd->stat_parked_submits;
         bool any_cb = false;
         for (uint32_t i = 0; i < cnt; ++i) if (ps[i].commandBufferInfoCount > 0) { any_cb = true; break; }
         if (any_cb) sm_calllog_harvest_dirty();
@@ -1551,8 +1639,16 @@ static VkResult do_QueueSubmit2(PFN_vkQueueSubmit2 fn, VkQueue q, uint32_t cnt, 
             }
             if (!entry.cbs.empty() || !entry.signals.empty()) record_submit_entry_locked(dd, std::move(entry));
         }
+        bool any_parked_now = (dd->stat_parked_submits > parked_before);
+        bool hold_lock = dd->lockstep_submit && !any_parked_now && dd->pending_submits.empty();
+        if (!hold_lock) lk.unlock();
+        VkResult r = fn(q, cnt, ps, f);
+        if (r == VK_SUCCESS && dd->lockstep_submit && !any_parked_now && dd->QueueWaitIdle) dd->QueueWaitIdle(q);
+        return r;
     }
-    return fn(q, cnt, ps, f);
+    VkResult r = fn(q, cnt, ps, f);
+    if (r == VK_SUCCESS && dd && dd->lockstep_submit && dd->QueueWaitIdle) dd->QueueWaitIdle(q);
+    return r;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL hk_QueueSubmit2(VkQueue q, uint32_t c, const VkSubmitInfo2* ps, VkFence f) { return do_QueueSubmit2(get_dev(q)->QueueSubmit2, q, c, ps, f); }
 static VKAPI_ATTR VkResult VKAPI_CALL hk_QueueSubmit2KHR(VkQueue q, uint32_t c, const VkSubmitInfo2* ps, VkFence f) { return do_QueueSubmit2(get_dev(q)->QueueSubmit2KHR, q, c, ps, f); }
@@ -2605,9 +2701,22 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateDevice(
     dd->gdpa = gdpa;
     dd->has_bda = enabled_bda;
     dd->has_bda_cr = enabled_bda_cr;
+    if (id && id->has_app_info) {
+        dd->has_app_info = true;
+        dd->app_name = id->app_name; dd->app_ver = id->app_ver;
+        dd->engine_name = id->engine_name; dd->engine_ver = id->engine_ver;
+        dd->api_ver = id->api_ver;
+        VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr,
+            dd->app_name.empty() ? nullptr : dd->app_name.c_str(), dd->app_ver,
+            dd->engine_name.empty() ? nullptr : dd->engine_name.c_str(), dd->engine_ver, dd->api_ver};
+        sm_calllog_on_app_info(&ai);
+    }
     dd->has_as_cr = enabled_as_cr;
-    if (const char* ls = getenv("SMRAST_CALLLOG_LOCKSTEP"); ls && *ls) dd->lockstep = (atoi(ls) != 0);
-    else if (const char* vf = getenv("SMRAST_VIRTUAL_FPS"); vf && atoi(vf) > 0) dd->lockstep = true;
+    if (const char* ls = getenv("SMRAST_CALLLOG_LOCKSTEP"); ls && *ls) {
+        int lv = atoi(ls);
+        dd->lockstep = (lv != 0);
+        dd->lockstep_submit = (lv >= 2);
+    } else if (const char* vf = getenv("SMRAST_VIRTUAL_FPS"); vf && atoi(vf) > 0) dd->lockstep = true;
     if (const char* ld = getenv("SMRAST_CALLLOG_LIVE_DUMP"); ld && *ld) dd->want_live_dump = true;
     if (ci->queueCreateInfoCount > 0 && ci->pQueueCreateInfos) dd->graphics_qfam = ci->pQueueCreateInfos[0].queueFamilyIndex;
 
@@ -2810,7 +2919,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateInstance(
     id->GetPhysicalDeviceFeatures2KHR = (PFN_vkGetPhysicalDeviceFeatures2KHR)gipa(*inst, "vkGetPhysicalDeviceFeatures2KHR");
     id->GetPhysicalDeviceProperties = (PFN_vkGetPhysicalDeviceProperties)gipa(*inst, "vkGetPhysicalDeviceProperties");
     id->GetPhysicalDeviceQueueFamilyProperties = (PFN_vkGetPhysicalDeviceQueueFamilyProperties)gipa(*inst, "vkGetPhysicalDeviceQueueFamilyProperties");
+    id->GetPhysicalDeviceQueueFamilyProperties2 = (PFN_vkGetPhysicalDeviceQueueFamilyProperties2)gipa(*inst, "vkGetPhysicalDeviceQueueFamilyProperties2");
+    id->GetPhysicalDeviceQueueFamilyProperties2KHR = (PFN_vkGetPhysicalDeviceQueueFamilyProperties2KHR)gipa(*inst, "vkGetPhysicalDeviceQueueFamilyProperties2KHR");
     id->EnumerateDeviceExtensionProperties = (PFN_vkEnumerateDeviceExtensionProperties)gipa(*inst, "vkEnumerateDeviceExtensionProperties");
+    if (ci && ci->pApplicationInfo) {
+        id->has_app_info = true;
+        if (ci->pApplicationInfo->pApplicationName) id->app_name = ci->pApplicationInfo->pApplicationName;
+        id->app_ver = ci->pApplicationInfo->applicationVersion;
+        if (ci->pApplicationInfo->pEngineName) id->engine_name = ci->pApplicationInfo->pEngineName;
+        id->engine_ver = ci->pApplicationInfo->engineVersion;
+        id->api_ver = ci->pApplicationInfo->apiVersion;
+    }
     {
         std::unique_lock<std::shared_mutex> lk(g_tbl_mtx);
         g_inst_map[dkey(*inst)] = id;
@@ -2829,6 +2948,49 @@ static VKAPI_ATTR void VKAPI_CALL hk_DestroyInstance(VkInstance inst, const VkAl
         if (id->DestroyInstance) id->DestroyInstance(inst, a);
         delete id;
     }
+}
+
+static bool want_single_queue() {
+    const char* sq = getenv("SMRAST_CALLLOG_SINGLE_QUEUE");
+    return (sq && atoi(sq) != 0);
+}
+static VKAPI_ATTR void VKAPI_CALL hk_GetPhysicalDeviceQueueFamilyProperties(
+    VkPhysicalDevice pd, uint32_t* pCnt, VkQueueFamilyProperties* pProps) {
+    InstData* id = get_inst(pd);
+    if (!id || !id->GetPhysicalDeviceQueueFamilyProperties) return;
+    if (!want_single_queue()) { id->GetPhysicalDeviceQueueFamilyProperties(pd, pCnt, pProps); return; }
+    uint32_t real_cnt = 0;
+    id->GetPhysicalDeviceQueueFamilyProperties(pd, &real_cnt, nullptr);
+    if (!pProps) { if (pCnt) *pCnt = real_cnt ? 1u : 0u; return; }
+    if (!pCnt || *pCnt == 0 || real_cnt == 0) { if (pCnt) *pCnt = 0; return; }
+    std::vector<VkQueueFamilyProperties> all(real_cnt);
+    id->GetPhysicalDeviceQueueFamilyProperties(pd, &real_cnt, all.data());
+    pProps[0] = all[0];
+    pProps[0].queueCount = 1u;
+    *pCnt = 1u;
+}
+static void do_GetPDQFP2(PFN_vkGetPhysicalDeviceQueueFamilyProperties2 fn,
+                         VkPhysicalDevice pd, uint32_t* pCnt, VkQueueFamilyProperties2* pProps) {
+    if (!fn) return;
+    if (!want_single_queue()) { fn(pd, pCnt, pProps); return; }
+    uint32_t real_cnt = 0;
+    fn(pd, &real_cnt, nullptr);
+    if (!pProps) { if (pCnt) *pCnt = real_cnt ? 1u : 0u; return; }
+    if (!pCnt || *pCnt == 0 || real_cnt == 0) { if (pCnt) *pCnt = 0; return; }
+    uint32_t one = 1u;
+    fn(pd, &one, pProps);
+    pProps[0].queueFamilyProperties.queueCount = 1u;
+    *pCnt = 1u;
+}
+static VKAPI_ATTR void VKAPI_CALL hk_GetPhysicalDeviceQueueFamilyProperties2(
+    VkPhysicalDevice pd, uint32_t* pCnt, VkQueueFamilyProperties2* pProps) {
+    InstData* id = get_inst(pd);
+    do_GetPDQFP2(id ? id->GetPhysicalDeviceQueueFamilyProperties2 : nullptr, pd, pCnt, pProps);
+}
+static VKAPI_ATTR void VKAPI_CALL hk_GetPhysicalDeviceQueueFamilyProperties2KHR(
+    VkPhysicalDevice pd, uint32_t* pCnt, VkQueueFamilyProperties2* pProps) {
+    InstData* id = get_inst(pd);
+    do_GetPDQFP2(id ? id->GetPhysicalDeviceQueueFamilyProperties2KHR : nullptr, pd, pCnt, pProps);
 }
 
 } // namespace
@@ -2958,6 +3120,9 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL smcl_GetInstanceProcAddr(VkInstance i, 
     if (!strcmp(n, "vkDestroyInstance")) return (PFN_vkVoidFunction)hk_DestroyInstance;
     if (!strcmp(n, "vkCreateDevice")) return (PFN_vkVoidFunction)hk_CreateDevice;
     if (!strcmp(n, "vkEnumerateDeviceExtensionProperties")) return (PFN_vkVoidFunction)hk_EnumerateDeviceExtensionProperties;
+    if (!strcmp(n, "vkGetPhysicalDeviceQueueFamilyProperties")) return (PFN_vkVoidFunction)hk_GetPhysicalDeviceQueueFamilyProperties;
+    if (!strcmp(n, "vkGetPhysicalDeviceQueueFamilyProperties2")) return (PFN_vkVoidFunction)hk_GetPhysicalDeviceQueueFamilyProperties2;
+    if (!strcmp(n, "vkGetPhysicalDeviceQueueFamilyProperties2KHR")) return (PFN_vkVoidFunction)hk_GetPhysicalDeviceQueueFamilyProperties2KHR;
     if (!i) return nullptr;
     InstData* id = get_inst(i);
     return (id && id->gipa) ? id->gipa(i, n) : nullptr;
