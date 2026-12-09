@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -25,6 +26,9 @@
 #include <unordered_set>
 #include <vector>
 
+#include "smrast_flags.h"
+#include "smrast_config.h"
+#include "smrast_batch_plan.h"
 #include "smrast_caps.h"
 #include "smrast_dispatch.h"
 #include "smrast_hopper_ptx.h"
@@ -724,6 +728,14 @@ struct alignas(64) SmBindlessMatEntry {
     uint32_t vs_ubo_cnt[8];   // words 56..63: VS valid 16B (vec4) element count for robustBufferAccess2 BDA!
 };
 static_assert(sizeof(SmBindlessMatEntry) == 256, "SmBindlessMatEntry must be 256B");
+static_assert(alignof(SmBindlessMatEntry) == 64, "SmBindlessMatEntry must be 64B aligned");
+static_assert(offsetof(SmBindlessMatEntry, res_idx)    == 0,   "res_idx offset");
+static_assert(offsetof(SmBindlessMatEntry, ubo_lo)     == 64,  "ubo_lo offset");
+static_assert(offsetof(SmBindlessMatEntry, ubo_hi)     == 96,  "ubo_hi offset");
+static_assert(offsetof(SmBindlessMatEntry, ubo_cnt)    == 128, "ubo_cnt offset");
+static_assert(offsetof(SmBindlessMatEntry, vs_ubo_lo)  == 160, "vs_ubo_lo offset");
+static_assert(offsetof(SmBindlessMatEntry, vs_ubo_hi)  == 192, "vs_ubo_hi offset");
+static_assert(offsetof(SmBindlessMatEntry, vs_ubo_cnt) == 224, "vs_ubo_cnt offset");
 
 struct alignas(128) SmMegaDrawMeta {
     uint32_t ind_w_off;       // word 0
@@ -749,6 +761,19 @@ struct alignas(128) SmMegaDrawMeta {
     uint32_t mat_meta_slot;   // word 31 (global slot into batch_push/dyn_off/bindless_mat)
 };
 static_assert(sizeof(SmMegaDrawMeta) == 128, "SmMegaDrawMeta must be 128B");
+static_assert(alignof(SmMegaDrawMeta) == 128, "SmMegaDrawMeta must be 128B aligned");
+static_assert(offsetof(SmMegaDrawMeta, ind_w_off)       == 0,   "ind_w_off offset");
+static_assert(offsetof(SmMegaDrawMeta, bin_rflags)      == 24,  "bin_rflags offset");
+static_assert(offsetof(SmMegaDrawMeta, bin_rflags2)     == 28,  "bin_rflags2 offset");
+static_assert(offsetof(SmMegaDrawMeta, vp_x)            == 32,  "vp_x offset");
+static_assert(offsetof(SmMegaDrawMeta, sc_x0)           == 56,  "sc_x0 offset");
+static_assert(offsetof(SmMegaDrawMeta, total_verts)     == 92,  "total_verts offset");
+static_assert(offsetof(SmMegaDrawMeta, total_tris)      == 96,  "total_tris offset");
+static_assert(offsetof(SmMegaDrawMeta, clip_vert_base)  == 108, "clip_vert_base offset");
+static_assert(offsetof(SmMegaDrawMeta, tri_setup_base)  == 112, "tri_setup_base offset");
+static_assert(offsetof(SmMegaDrawMeta, tri_prefix_end)  == 116, "tri_prefix_end offset");
+static_assert(offsetof(SmMegaDrawMeta, vert_prefix_end) == 120, "vert_prefix_end offset");
+static_assert(offsetof(SmMegaDrawMeta, mat_meta_slot)   == 124, "mat_meta_slot offset");
 
 struct alignas(32) SmMegaIdxMeta {
     uint32_t idx_bda_lo;   // word 0: 4B-aligned index buffer base BDA low 32
@@ -761,6 +786,14 @@ struct alignas(32) SmMegaIdxMeta {
     uint32_t max_elem;     // word 7: valid index element count from idx_byte_off (bounds guard)
 };
 static_assert(sizeof(SmMegaIdxMeta) == 32, "SmMegaIdxMeta must be 32B");
+static_assert(alignof(SmMegaIdxMeta) == 32, "SmMegaIdxMeta must be 32B aligned");
+static_assert(offsetof(SmMegaIdxMeta, idx_bda_lo)   == 0,  "idx_bda_lo offset");
+static_assert(offsetof(SmMegaIdxMeta, idx_byte_off) == 8,  "idx_byte_off offset");
+static_assert(offsetof(SmMegaIdxMeta, first_index)  == 12, "first_index offset");
+static_assert(offsetof(SmMegaIdxMeta, flags)        == 16, "flags offset");
+static_assert(offsetof(SmMegaIdxMeta, min_idx)      == 20, "min_idx offset");
+static_assert(offsetof(SmMegaIdxMeta, span)         == 24, "span offset");
+static_assert(offsetof(SmMegaIdxMeta, max_elem)     == 28, "max_elem offset");
 
 struct SmDsResourceRec {
     VkDescriptorType type = VK_DESCRIPTOR_TYPE_MAX_ENUM;
@@ -893,6 +926,11 @@ struct alignas(256) SmXfbDrawMeta {
     uint32_t pad0, pad1;
     uint32_t attrs[32][4];
 };
+static_assert(sizeof(SmXfbDrawMeta) == 768, "SmXfbDrawMeta must be 768B (256B aligned)");
+static_assert(offsetof(SmXfbDrawMeta, dst_byte_offs) == 16, "SmXfbDrawMeta::dst_byte_offs offset");
+static_assert(offsetof(SmXfbDrawMeta, strides)       == 48, "SmXfbDrawMeta::strides offset");
+static_assert(offsetof(SmXfbDrawMeta, meta_idx)      == 64, "SmXfbDrawMeta::meta_idx offset");
+static_assert(offsetof(SmXfbDrawMeta, attrs)         == 80, "SmXfbDrawMeta::attrs offset");
 
 struct SmPipeline {
     bool is_compute = false;
@@ -1210,6 +1248,16 @@ struct alignas(256) SmVsParamsUBO {
     uint32_t vs_pad2[31];        // pad explicitly to 256 bytes (64 uints = SmVsParamsData stride in GLSL!)
 };
 static_assert(sizeof(SmVsParamsUBO) == 256, "SmVsParamsUBO must be 256B");
+static_assert(offsetof(SmVsParamsUBO, indexed)            == 12,  "SmVsParamsUBO::indexed offset");
+static_assert(offsetof(SmVsParamsUBO, first_index)        == 16,  "SmVsParamsUBO::first_index offset");
+static_assert(offsetof(SmVsParamsUBO, vtx_offsets)        == 32,  "SmVsParamsUBO::vtx_offsets offset");
+static_assert(offsetof(SmVsParamsUBO, vtx_strides)        == 48,  "SmVsParamsUBO::vtx_strides offset");
+static_assert(offsetof(SmVsParamsUBO, verts_per_instance) == 64,  "SmVsParamsUBO::verts_per_instance offset");
+static_assert(offsetof(SmVsParamsUBO, clip_vert_base)     == 76,  "SmVsParamsUBO::clip_vert_base offset");
+static_assert(offsetof(SmVsParamsUBO, vtx_offsets_hi)     == 80,  "SmVsParamsUBO::vtx_offsets_hi offset");
+static_assert(offsetof(SmVsParamsUBO, view_index)         == 112, "SmVsParamsUBO::view_index offset");
+static_assert(offsetof(SmVsParamsUBO, draw_id)            == 116, "SmVsParamsUBO::draw_id offset");
+static_assert(offsetof(SmVsParamsUBO, vs_dyn_ubo_off)     == 128, "SmVsParamsUBO::vs_dyn_ubo_off offset");
 
 struct alignas(256) SmGsParamsUBO {
     uint32_t prim_count;         // 0xFFFFFFFFu = read from tile_counts[meta_idx + 2]
@@ -1238,6 +1286,13 @@ struct alignas(256) SmGsParamsUBO {
     uint32_t max_tasks;
     uint32_t pad_mesh;
 };
+static_assert(sizeof(SmGsParamsUBO) == 256, "SmGsParamsUBO must be 256B");
+static_assert(offsetof(SmGsParamsUBO, topo_code)       == 12, "SmGsParamsUBO::topo_code offset");
+static_assert(offsetof(SmGsParamsUBO, meta_idx)        == 32, "SmGsParamsUBO::meta_idx offset");
+static_assert(offsetof(SmGsParamsUBO, clip_vert_base)  == 36, "SmGsParamsUBO::clip_vert_base offset");
+static_assert(offsetof(SmGsParamsUBO, flags)           == 44, "SmGsParamsUBO::flags offset");
+static_assert(offsetof(SmGsParamsUBO, task_pay_bda_lo) == 48, "SmGsParamsUBO::task_pay_bda_lo offset");
+static_assert(offsetof(SmGsParamsUBO, draw_id)         == 80, "SmGsParamsUBO::draw_id offset");
 
 struct alignas(256) SmTessParamsUBO {
     uint32_t num_patches;        // number of input patches (total_verts / in_cp)
@@ -1256,6 +1311,11 @@ struct alignas(256) SmTessParamsUBO {
     uint32_t max_patch_slots;    // max patches that fit in tess_patch_buf
     uint32_t pad0, pad1;
 };
+static_assert(sizeof(SmTessParamsUBO) == 256, "SmTessParamsUBO must be 256B");
+static_assert(offsetof(SmTessParamsUBO, clip_vert_base)  == 32, "SmTessParamsUBO::clip_vert_base offset");
+static_assert(offsetof(SmTessParamsUBO, domain)          == 36, "SmTessParamsUBO::domain offset");
+static_assert(offsetof(SmTessParamsUBO, flags)           == 44, "SmTessParamsUBO::flags offset");
+static_assert(offsetof(SmTessParamsUBO, max_patch_slots) == 52, "SmTessParamsUBO::max_patch_slots offset");
 
 struct alignas(256) SmFsParamsUBO {
     uint32_t width;
@@ -1327,6 +1387,21 @@ struct alignas(256) SmFsParamsUBO {
     uint32_t fs_ext_pad[4];       // pad to exact 768B (bytes 752..767)
 };
 static_assert(sizeof(SmFsParamsUBO) == 768, "SmFsParamsUBO must be 768B");
+static_assert(offsetof(SmFsParamsUBO, rt_active_mask) == 16,  "SmFsParamsUBO::rt_active_mask offset");
+static_assert(offsetof(SmFsParamsUBO, blend_const)    == 48,  "SmFsParamsUBO::blend_const offset");
+static_assert(offsetof(SmFsParamsUBO, rt_fmt)         == 64,  "SmFsParamsUBO::rt_fmt offset");
+static_assert(offsetof(SmFsParamsUBO, rt_stride_px)   == 352, "SmFsParamsUBO::rt_stride_px offset");
+static_assert(offsetof(SmFsParamsUBO, quad_vp)        == 384, "SmFsParamsUBO::quad_vp offset");
+static_assert(offsetof(SmFsParamsUBO, quad_meta)      == 424, "SmFsParamsUBO::quad_meta offset");
+static_assert(offsetof(SmFsParamsUBO, extra_cfg)      == 440, "SmFsParamsUBO::extra_cfg offset");
+static_assert(offsetof(SmFsParamsUBO, ws_cursor_idx)  == 460, "SmFsParamsUBO::ws_cursor_idx offset");
+static_assert(offsetof(SmFsParamsUBO, mat_filter_id)  == 464, "SmFsParamsUBO::mat_filter_id offset");
+static_assert(offsetof(SmFsParamsUBO, qv_vb0_lo)      == 472, "SmFsParamsUBO::qv_vb0_lo offset");
+static_assert(offsetof(SmFsParamsUBO, extra_cfg2)     == 512, "SmFsParamsUBO::extra_cfg2 offset");
+static_assert(offsetof(SmFsParamsUBO, discard_rects)  == 528, "SmFsParamsUBO::discard_rects offset");
+static_assert(offsetof(SmFsParamsUBO, sample_locs)    == 656, "SmFsParamsUBO::sample_locs offset");
+static_assert(offsetof(SmFsParamsUBO, vrs_img_bda_lo) == 696, "SmFsParamsUBO::vrs_img_bda_lo offset");
+static_assert(offsetof(SmFsParamsUBO, dyn_rt_loc_map) == 720, "SmFsParamsUBO::dyn_rt_loc_map offset");
 
 struct alignas(256) SmClearUBO {
     uint32_t width;
@@ -1342,6 +1417,12 @@ struct alignas(256) SmClearUBO {
     uint32_t rt_stride_px[8];    // uvec4[2] (v0.8: rowPitch/bpp for zero-copy linear-aliased RTs!)
     uint32_t clear_rect[4];      // v1.2: x0, y0, x1, y1 (if x1 > x0, partial-rect vkCmdClearAttachments!)
 };
+static_assert(sizeof(SmClearUBO) == 256, "SmClearUBO must be 256B");
+static_assert(offsetof(SmClearUBO, clear_mask)   == 8,   "SmClearUBO::clear_mask offset");
+static_assert(offsetof(SmClearUBO, rt_bpp_code)  == 32,  "SmClearUBO::rt_bpp_code offset");
+static_assert(offsetof(SmClearUBO, rt_clear)     == 64,  "SmClearUBO::rt_clear offset");
+static_assert(offsetof(SmClearUBO, rt_stride_px) == 192, "SmClearUBO::rt_stride_px offset");
+static_assert(offsetof(SmClearUBO, clear_rect)   == 224, "SmClearUBO::clear_rect offset");
 
 static constexpr uint32_t SM_MAX_RASTER_SLOTS = 28u;
 

@@ -1,5 +1,6 @@
 #pragma once
 #include <vulkan/vulkan.h>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 #include <mutex>
@@ -25,6 +26,12 @@ struct SmAsHeader {
     uint32_t pad0;
 };
 static_assert(sizeof(SmAsHeader) == 64, "SmAsHeader must be 64 bytes");
+static_assert(offsetof(SmAsHeader, nodes_offset)      == 16, "SmAsHeader::nodes_offset offset");
+static_assert(offsetof(SmAsHeader, leaves_offset)     == 20, "SmAsHeader::leaves_offset offset");
+static_assert(offsetof(SmAsHeader, root_node_idx)     == 24, "SmAsHeader::root_node_idx offset");
+static_assert(offsetof(SmAsHeader, scene_min_u)       == 32, "SmAsHeader::scene_min_u offset");
+static_assert(offsetof(SmAsHeader, active_leaf_count) == 44, "SmAsHeader::active_leaf_count offset");
+static_assert(offsetof(SmAsHeader, scene_max_u)       == 48, "SmAsHeader::scene_max_u offset");
 
 // Compact 64-byte Opacity Micromap header (resides at offset 0 of Micromap buffer)
 struct SmOmmHeader {
@@ -38,8 +45,11 @@ struct SmOmmHeader {
     uint32_t pad[6];
 };
 static_assert(sizeof(SmOmmHeader) == 64, "SmOmmHeader must be 64 bytes");
+static_assert(offsetof(SmOmmHeader, tris_offset) == 16, "SmOmmHeader::tris_offset offset");
+static_assert(offsetof(SmOmmHeader, data_offset) == 24, "SmOmmHeader::data_offset offset");
+static_assert(offsetof(SmOmmHeader, total_size)  == 32, "SmOmmHeader::total_size offset");
 
-// GPU-resident TraceRays / TraceRaysIndirect / TraceRaysIndirect2 dispatch parameters (128 bytes)
+// GPU-resident TraceRays / TraceRaysIndirect / TraceRaysIndirect2 dispatch parameters (256B UBO-aligned)
 struct alignas(256) SmRtDispatchParams {
     uint64_t rgen_addr;  uint64_t rgen_size;  uint64_t rgen_stride;
     uint64_t miss_addr;  uint64_t miss_size;  uint64_t miss_stride;
@@ -50,6 +60,12 @@ struct alignas(256) SmRtDispatchParams {
     uint32_t depth;
     uint32_t pad0;
 };
+static_assert(sizeof(SmRtDispatchParams) == 256, "SmRtDispatchParams must be 256B");
+static_assert(offsetof(SmRtDispatchParams, miss_addr) == 24,  "SmRtDispatchParams::miss_addr offset");
+static_assert(offsetof(SmRtDispatchParams, hit_addr)  == 48,  "SmRtDispatchParams::hit_addr offset");
+static_assert(offsetof(SmRtDispatchParams, call_addr) == 72,  "SmRtDispatchParams::call_addr offset");
+static_assert(offsetof(SmRtDispatchParams, width)     == 96,  "SmRtDispatchParams::width offset");
+static_assert(offsetof(SmRtDispatchParams, depth)     == 104, "SmRtDispatchParams::depth offset");
 
 struct SmAccelerationStructure {
     SmBuffer* buf = nullptr;

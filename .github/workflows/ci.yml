@@ -1,4 +1,4 @@
-name: Build & Shader Validation CI
+name: Build, Unit Tests & Sanitizer CI
 
 on:
   push:
@@ -7,8 +7,21 @@ on:
     branches: ["main"]
 
 jobs:
+  unit-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run GPU-Free Unit Tests (Release)
+        run: make test-unit
+
+      - name: Run GPU-Free Unit Tests (ASan + UBSan)
+        run: make test-unit-asan
+
   build:
     runs-on: ubuntu-24.04
+    needs: unit-tests
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -27,12 +40,18 @@ jobs:
             libx11-dev \
             libxext-dev
 
-      - name: Build SmRast-VK ICD, Compute Shaders & Benchmarks
+      - name: Build SmRast-VK ICD, CallLog Layer, Compute Shaders & Benchmarks
         run: make -j$(nproc)
+
+      - name: Build Stand-Alone CallLog Replay Tool
+        run: make -j$(nproc) build/smrast_replay
 
       - name: Verify Artifacts
         run: |
           test -f build/libvulkan_smrast.so
+          test -f build/libVkLayer_SMRAST_calllog.so
+          test -f build/libsmrast_vclock.so
+          test -f build/smrast_replay
           test -f build/test_v14_features
           test -f build/test_v14_correctness_and_portability
           test -f build/smrast_stress_bench

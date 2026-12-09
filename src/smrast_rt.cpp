@@ -371,7 +371,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdBuildAccelerationStructuresKHR(
     static std::atomic<uint64_t> s_blas_builds{0};
     static std::atomic<uint64_t> s_tlas_builds{0};
     static std::atomic<uint64_t> s_total_leaves_built{0};
-    static const bool kRtDbg = (getenv("SMRAST_RT_DBG") != nullptr);
+    static const bool kRtDbg = (sm_config().rt_dbg);
     uint64_t call_id = s_build_calls.fetch_add(1, std::memory_order_relaxed);
     for (uint32_t bi = 0; bi < infoCount; ++bi) {
         const auto& info = pInfos[bi];
@@ -2029,7 +2029,7 @@ bool sm_lower_ray_query_spirv(std::vector<uint32_t>& spv, uint32_t spv_stage_hin
     std::vector<uint32_t> out_spv;
     std::string err;
     static std::atomic<uint32_t> s_rq_ok{0}, s_rq_fail{0};
-    static const bool kRtDbgRq = (getenv("SMRAST_RT_DBG") != nullptr);
+    static const bool kRtDbgRq = (sm_config().rt_dbg);
     if (!sm_compile_glsl_stage_to_spv(lowered, spv_stage_hint, "rt_rq", out_spv, err)) {
         uint32_t fid = s_rq_fail.fetch_add(1, std::memory_order_relaxed);
         fprintf(stderr, "[SMRast-RT] Failed to recompile lowered RayQuery GLSL (#%u stage=%u): %s\n",
@@ -2758,7 +2758,7 @@ static bool sm_compile_rt_uber_pipeline(SmDevice* dev, const VkRayTracingPipelin
     std::string err;
     if (!sm_compile_glsl_stage_to_spv(ss.str(), 5u /* compute */, "rt_pipe", comp_spv, err)) {
         fprintf(stderr, "[SMRast-RT] Failed to compile uber RT compute pipeline: %s\n", err.c_str());
-        if (getenv("SMRAST_RT_DBG")) {
+        if (sm_config().rt_dbg) {
             FILE* df = fopen("/tmp/smrast_fail_rt_pipe.comp", "wb");
             if (df) { auto txt = ss.str(); fwrite(txt.data(), 1, txt.size(), df); fclose(df); }
         }
@@ -2781,7 +2781,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateRayTracingPipelinesKHR(
         const VkAllocationCallbacks*, VkPipeline* pPipelines) {
     auto* dev = reinterpret_cast<SmDevice*>(d);
     if (!pCreateInfos || !pPipelines) return VK_ERROR_INITIALIZATION_FAILED;
-    static const bool kRtDbgPipe = (getenv("SMRAST_RT_DBG") != nullptr);
+    static const bool kRtDbgPipe = (sm_config().rt_dbg);
     for (uint32_t i = 0; i < createInfoCount; ++i) {
         auto* sp = new SmPipeline();
         sp->is_compute = true;
@@ -2861,7 +2861,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdTraceRaysKHR(
         const VkStridedDeviceAddressRegionKHR* pCall,
         uint32_t width, uint32_t height, uint32_t depth) {
     static std::atomic<uint64_t> s_tr_calls{0};
-    static const bool kRtDbgTr = (getenv("SMRAST_RT_DBG") != nullptr);
+    static const bool kRtDbgTr = (sm_config().rt_dbg);
     uint64_t tid = s_tr_calls.fetch_add(1, std::memory_order_relaxed);
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
     if (kRtDbgTr && (tid < 10 || (tid % 200) == 0)) {
@@ -2895,7 +2895,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdTraceRaysIndirectKHR(
         const VkStridedDeviceAddressRegionKHR* pCall,
         VkDeviceAddress indirectDeviceAddress) {
     static std::atomic<uint64_t> s_tri_calls{0};
-    static const bool kRtDbgTri = (getenv("SMRAST_RT_DBG") != nullptr);
+    static const bool kRtDbgTri = (sm_config().rt_dbg);
     uint64_t tid = s_tri_calls.fetch_add(1, std::memory_order_relaxed);
     if (kRtDbgTri && (tid < 10 || (tid % 200) == 0)) {
         fprintf(stderr, "[SMRast-RT] CmdTraceRaysIndirectKHR #%llu\n", (unsigned long long)tid);

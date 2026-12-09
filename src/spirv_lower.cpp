@@ -789,7 +789,7 @@ bool sm_sanitize_divergent_workgroup_barrier(std::vector<uint32_t>& spv) {
     // frontier-PHI ladders that can still miscompile on Hopper 535 drivers after CFG rewrites.
     {
         SmCancelDisableGuard _cg;
-        static const bool kSanNoMsaa4 = (getenv("SMRAST_NO_MSAA4") != nullptr);
+        static const bool kSanNoMsaa4 = (sm_config().no_msaa4);
         uint64_t h = fnv1a_64(spv.data(), spv.size() * 4) ^ (kSanNoMsaa4 ? 0x53414E4353313201ULL : 0x53414E4353313202ULL);
         {
             std::lock_guard<std::mutex> lk(g_spv_cache_mtx);
@@ -876,7 +876,7 @@ bool sm_sanitize_divergent_workgroup_barrier(std::vector<uint32_t>& spv) {
 // Unless SMRAST_NO_MSAA4 is set, OpImageFetch/OpImageQuerySize/OpImageQuerySamples are remapped exactly.
 bool sm_lower_msaa_image_to_1x(std::vector<uint32_t>& spv) {
     if (spv.size() < 5 || spv[0] != 0x07230203u) return false;
-    static const bool kNoMsaa4 = (getenv("SMRAST_NO_MSAA4") != nullptr);
+    static const bool kNoMsaa4 = (sm_config().no_msaa4);
 
     auto make_img_key = [](const std::vector<uint32_t>& s, size_t p, uint32_t wc) -> std::string {
         // Key by (sampled_ty, dim, depth, arrayed, MS=0, sampled, fmt, optional_access)
@@ -1720,7 +1720,7 @@ bool sm_lower_wave_a4_spirv(std::vector<uint32_t>& spv, uint32_t lower_mask) {
 static bool compile_glsl_to_spv(const std::string& glsl, const char* tag,
                                 std::vector<uint32_t>& out_spv, std::string& err,
                                 bool quiet_on_fail = false) {
-    static const bool kSpvNoMsaa4 = (getenv("SMRAST_NO_MSAA4") != nullptr);
+    static const bool kSpvNoMsaa4 = (sm_config().no_msaa4);
     uint64_t h = fnv1a_64(glsl.data(), glsl.size()) ^ (kSpvNoMsaa4 ? 0x4D53414130000001ULL : 0x4D53414134000002ULL);
 
     // 1. Hot in-memory cache (<1 microsecond)
@@ -5962,7 +5962,7 @@ static bool sm_slice_spirv_for_alpha_test(const std::vector<uint32_t>& in_spv,
         p += wc;
     }
     if (!still_has_kill) return false;
-    static const bool kSliceDiag = (getenv("SMRAST_PERF_DIAG") != nullptr);
+    static const bool kSliceDiag = (sm_config().perf_diag);
     if (kSliceDiag) {
         fprintf(stderr, "[SmSliceM5] sliced %zu -> %zu words (noped=%u)\n", in_spv.size(), sliced.size(), n_noped);
     }
@@ -10154,7 +10154,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "                if ((SM_M4_MSAA != 2u || tid < 64u) && (sm_fb_sub[fb_sub][0] | sm_fb_sub[fb_sub][1]) != 0u) {\n";
         static const bool kNoM4QBatch = (getenv("SMRAST_M4_NO_QBATCH") != nullptr);
         const bool m4_quad_batch = (!fs_needs_quad_helpers || (!kNoM4QBatch && body.size() < 32000u));
-        static const bool kPipeStatsGen = (getenv("SMRAST_PIPE_STATS") != nullptr);
+        static const bool kPipeStatsGen = (sm_config().pipe_stats);
         if (kPipeStatsGen) {
             fprintf(stderr, "[SmPipeStats] FS_M4_GEN body=%zu qh=%d qbatch=%d bl=%d dw=%d st=%d\n",
                     body.size(), (int)fs_needs_quad_helpers, (int)m4_quad_batch,
