@@ -17,9 +17,50 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/fs.h>
+#include <linux/userfaultfd.h>
+#ifndef UFFD_USER_MODE_ONLY
+#define UFFD_USER_MODE_ONLY 1
+#endif
+#ifndef UFFD_FEATURE_WP_ASYNC
+#define UFFD_FEATURE_WP_ASYNC (1ULL << 15)
+#endif
+#ifndef UFFD_FEATURE_WP_UNPOPULATED
+#define UFFD_FEATURE_WP_UNPOPULATED (1ULL << 13)
+#endif
+#ifndef PAGEMAP_SCAN
+struct page_region {
+    uint64_t start;
+    uint64_t end;
+    uint64_t categories;
+};
+struct pm_scan_arg {
+    uint64_t size;
+    uint64_t flags;
+    uint64_t start;
+    uint64_t end;
+    uint64_t walk_end;
+    uint64_t vec;
+    uint64_t vec_len;
+    uint64_t max_pages;
+    uint64_t category_inverted;
+    uint64_t category_mask;
+    uint64_t category_anyof_mask;
+    uint64_t return_mask;
+};
+#define PAGEMAP_SCAN _IOWR('f', 16, struct pm_scan_arg)
+#define PM_SCAN_WP_MATCHING   (1ULL << 0)
+#define PM_SCAN_CHECK_WPASYNC (1ULL << 1)
+#define PAGE_IS_WRITTEN       (1ULL << 0)
+#define PAGE_IS_PFNZERO       (1ULL << 4)
+#endif
+#endif
 
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
@@ -65,12 +106,14 @@ enum class DirtyMode : uint8_t {
     WRITEWATCH = 1,
     SOFTDIRTY = 2,
     MEMCMP = 3,
+    UFFD_WP = 4,
 };
 
 enum class SlabTrackMode : uint8_t {
     MEMCMP = 0,
     WRITEWATCH = 1,
     SOFTDIRTY = 2,
+    UFFD_WP = 3,
 };
 
 // Optional runtime-loaded libzstd.so.1 (zero build-time header dependency)
@@ -329,7 +372,9 @@ static Hash128 hash128(const void* data, size_t len) {
 }
 
 struct MappedRegion {
-    uint8_t* host_ptr = nullptr;
+    uint8_t* host_ptr = nullptr; // pointer visible to app (shadow ANON_MMAP for UFFD_WP, else real_ptr)
+    uint8_t* real_ptr = nullptr; // real driver mapping (for UFFD_WP flush to driver before QueueSubmit)
+    size_t uffd_len = 0;         // page-aligned mmap length for UFFD_WP
     VkDeviceSize offset = 0;
     VkDeviceSize size = 0;
     bool is_device_local = false;
@@ -402,6 +447,11 @@ struct CallLogState {
     bool fastcdc_enabled = true;
     int clear_refs_fd = -1;
     int pagemap_fd = -1;
+    int uffd_fd = -1;
+    bool uffd_wp_ready = false;
+    uint64_t uffd_slabs_created = 0;
+    uint64_t uffd_scans = 0;
+    uint64_t uffd_dirty_pages = 0;
     std::vector<uint64_t> pagemap_scratch;
     std::vector<uint32_t> ww_pages_scratch;
     ZstdApi zstd;
@@ -565,7 +615,8 @@ struct CallLogState {
         }
     } scanner;
 
-    // Async background zstd compression + disk writer
+    // Async background zstd compression + disk writer (1 ordered frame thread + 3 parallel pool threads)
+    static constexpr int kPoolWriterThreads = 3;
     std::mutex w_mtx;
     std::condition_variable w_cv;
     std::condition_variable w_drain_cv;
@@ -574,6 +625,13 @@ struct CallLogState {
     bool w_busy = false;
     bool w_started = false;
     std::thread w_thread;
+    std::mutex p_mtx;
+    std::condition_variable p_cv;
+    std::condition_variable p_drain_cv;
+    std::deque<WriteJob> p_queue;
+    bool p_stop = false;
+    int p_busy_cnt = 0;
+    std::thread p_threads[kPoolWriterThreads];
     uint64_t present_frames = 0;
 
     ~CallLogState() {
@@ -583,7 +641,15 @@ struct CallLogState {
                 ww_unregister_slab(kv.second.ww_slot);
                 kv.second.ww_slot = -1;
             }
+#ifdef __linux__
+            if (kv.second.track_mode == SlabTrackMode::UFFD_WP && uffd_fd >= 0 && kv.second.host_ptr && kv.second.uffd_len > 0) {
+                struct uffdio_range rg{(uint64_t)(uintptr_t)kv.second.host_ptr, (uint64_t)kv.second.uffd_len};
+                ioctl(uffd_fd, UFFDIO_UNREGISTER, &rg);
+                kv.second.track_mode = SlabTrackMode::MEMCMP;
+            }
+#endif
         }
+        if (uffd_fd >= 0) { close(uffd_fd); uffd_fd = -1; }
         if (clear_refs_fd >= 0) { close(clear_refs_fd); clear_refs_fd = -1; }
         if (pagemap_fd >= 0) { close(pagemap_fd); pagemap_fd = -1; }
         scanner.shutdown();
@@ -632,6 +698,12 @@ struct CallLogState {
                 }
                 init_dirty = false;
             }
+            {
+                std::lock_guard<std::mutex> lk(p_mtx);
+                p_stop = true;
+            }
+            p_cv.notify_all();
+            for (int t = 0; t < kPoolWriterThreads; ++t) if (p_threads[t].joinable()) p_threads[t].join();
             {
                 std::lock_guard<std::mutex> lk(w_mtx);
                 w_stop = true;
@@ -728,10 +800,13 @@ static Hash128 store_pool_blob_locked(const void* data, size_t len, const char* 
         pj.pkt.resize(len);
         if (len) std::memcpy(pj.pkt.data(), data, len);
         {
-            std::lock_guard<std::mutex> wlk(g_cl.w_mtx);
-            g_cl.w_queue.push_back(std::move(pj));
+            std::unique_lock<std::mutex> plk(g_cl.p_mtx);
+            if (g_cl.p_queue.size() >= 8192u) {
+                g_cl.p_drain_cv.wait(plk, [] { return g_cl.p_queue.size() < 4096u || g_cl.p_stop; });
+            }
+            g_cl.p_queue.push_back(std::move(pj));
         }
-        g_cl.w_cv.notify_one();
+        g_cl.p_cv.notify_one();
         return h;
     }
     if (access(path, F_OK) == 0) {
@@ -1090,8 +1165,127 @@ static void harvest_softdirty_all_locked(std::vector<uint8_t>& sink) {
     }
 }
 
+static bool uffd_wp_probe_init() {
+#ifdef __linux__
+    if (g_cl.pagemap_fd < 0) return false;
+    int uffd = (int)syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY);
+    if (uffd < 0) return false;
+    struct uffdio_api api{};
+    api.api = UFFD_API;
+    api.features = UFFD_FEATURE_WP_ASYNC | UFFD_FEATURE_WP_UNPOPULATED;
+    if (ioctl(uffd, UFFDIO_API, &api) != 0 || !(api.features & UFFD_FEATURE_WP_ASYNC)) {
+        close(uffd);
+        return false;
+    }
+    // 1-page self-test to guarantee PAGEMAP_SCAN + UFFD_WP_ASYNC work end-to-end on this kernel
+    void* pg = mmap(nullptr, 4096u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (pg == MAP_FAILED) { close(uffd); return false; }
+    volatile uint8_t* vp = reinterpret_cast<volatile uint8_t*>(pg);
+    vp[0] = 1u;
+    struct uffdio_register reg{};
+    reg.range.start = (uint64_t)(uintptr_t)pg;
+    reg.range.len = 4096u;
+    reg.mode = UFFDIO_REGISTER_MODE_WP;
+    struct uffdio_writeprotect wp{};
+    wp.range.start = (uint64_t)(uintptr_t)pg;
+    wp.range.len = 4096u;
+    wp.mode = UFFDIO_WRITEPROTECT_MODE_WP;
+    bool ok = false;
+    if (ioctl(uffd, UFFDIO_REGISTER, &reg) == 0 && ioctl(uffd, UFFDIO_WRITEPROTECT, &wp) == 0) {
+        vp[0] = 2u;
+        struct page_region out_reg[4]{};
+        struct pm_scan_arg arg{};
+        arg.size = sizeof(arg);
+        arg.flags = PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC;
+        arg.start = (uint64_t)(uintptr_t)pg;
+        arg.end = arg.start + 4096u;
+        arg.vec = (uint64_t)(uintptr_t)out_reg;
+        arg.vec_len = 4;
+        arg.category_inverted = PAGE_IS_PFNZERO;
+        arg.category_mask = PAGE_IS_WRITTEN;
+        arg.return_mask = PAGE_IS_WRITTEN;
+        int n = ioctl(g_cl.pagemap_fd, PAGEMAP_SCAN, &arg);
+        ok = (n == 1 && out_reg[0].start == arg.start);
+        struct uffdio_range urg{(uint64_t)(uintptr_t)pg, 4096u};
+        ioctl(uffd, UFFDIO_UNREGISTER, &urg);
+    }
+    munmap(pg, 4096u);
+    if (!ok) { close(uffd); return false; }
+    g_cl.uffd_fd = uffd;
+    g_cl.uffd_wp_ready = true;
+    return true;
+#else
+    return false;
+#endif
+}
+
+static void uffd_wp_unregister_slab(MappedRegion& r, bool do_munmap) {
+#ifdef __linux__
+    if (r.track_mode != SlabTrackMode::UFFD_WP) return;
+    if (g_cl.uffd_fd >= 0 && r.host_ptr && r.uffd_len > 0) {
+        struct uffdio_range urg{(uint64_t)(uintptr_t)r.host_ptr, (uint64_t)r.uffd_len};
+        ioctl(g_cl.uffd_fd, UFFDIO_UNREGISTER, &urg);
+    }
+    if (do_munmap && r.host_ptr && r.uffd_len > 0) {
+        munmap(r.host_ptr, r.uffd_len);
+    }
+    r.host_ptr = r.real_ptr;
+    r.uffd_len = 0;
+    r.track_mode = SlabTrackMode::MEMCMP;
+#else
+    (void)r; (void)do_munmap;
+#endif
+}
+
+static void harvest_uffd_wp_slab_locked(VkDeviceMemory mem, MappedRegion& r, std::vector<uint8_t>& sink, bool rearm) {
+#ifdef __linux__
+    if (r.track_mode != SlabTrackMode::UFFD_WP || g_cl.pagemap_fd < 0 || !r.host_ptr || !r.real_ptr || r.uffd_len == 0) return;
+    const uintptr_t base = (uintptr_t)r.host_ptr;
+    const uintptr_t end = base + r.uffd_len;
+    uintptr_t cur = base;
+    std::vector<std::pair<size_t, size_t>> ranges;
+    struct page_region vec[256];
+    g_cl.uffd_scans++;
+    while (cur < end) {
+        struct pm_scan_arg arg{};
+        arg.size = sizeof(arg);
+        arg.flags = (rearm ? PM_SCAN_WP_MATCHING : 0ULL) | PM_SCAN_CHECK_WPASYNC;
+        arg.start = (uint64_t)cur;
+        arg.end = (uint64_t)end;
+        arg.vec = (uint64_t)(uintptr_t)vec;
+        arg.vec_len = 256u;
+        arg.category_inverted = PAGE_IS_PFNZERO;
+        arg.category_mask = PAGE_IS_WRITTEN;
+        arg.return_mask = PAGE_IS_WRITTEN;
+        int n = ioctl(g_cl.pagemap_fd, PAGEMAP_SCAN, &arg);
+        if (n < 0) break;
+        for (int i = 0; i < n; ++i) {
+            size_t lo = (size_t)(vec[i].start - base);
+            size_t hi = std::min<size_t>((size_t)r.size, (size_t)(vec[i].end - base));
+            if (lo < hi) {
+                // Flush exact dirty bytes from cached shadow RAM -> real NVIDIA mapping (fast WC burst!)
+                std::memcpy(r.real_ptr + lo, r.host_ptr + lo, hi - lo);
+                ranges.push_back({lo, hi});
+                g_cl.uffd_dirty_pages += ((vec[i].end - vec[i].start) >> 12);
+            }
+        }
+        if (arg.walk_end <= cur) break;
+        cur = (uintptr_t)arg.walk_end;
+    }
+    if (!ranges.empty()) {
+        scan_mapped_ranges_locked(mem, r, ranges, sink);
+    }
+#else
+    (void)mem; (void)r; (void)sink; (void)rearm;
+#endif
+}
+
 static void scan_single_mapped_locked(VkDeviceMemory mem, MappedRegion& r, std::vector<uint8_t>& sink, bool is_unmap = false) {
     if (!r.host_ptr || r.size == 0 || r.size > 2048ull * 1024ull * 1024ull) return;
+    if (r.track_mode == SlabTrackMode::UFFD_WP) {
+        harvest_uffd_wp_slab_locked(mem, r, sink, !is_unmap);
+        return;
+    }
     if (r.track_mode == SlabTrackMode::WRITEWATCH) {
         harvest_ww_slab_locked(mem, r, sink, !is_unmap);
         return;
@@ -1139,13 +1333,64 @@ static void harvest_all_hw_dirty_locked(std::vector<uint8_t>& sink) {
     bool any_sd = false;
     for (auto& kv : g_cl.mapped) {
         MappedRegion& r = kv.second;
-        if (r.track_mode == SlabTrackMode::WRITEWATCH) {
+        if (r.track_mode == SlabTrackMode::UFFD_WP) {
+            harvest_uffd_wp_slab_locked(kv.first, r, sink, true);
+        } else if (r.track_mode == SlabTrackMode::WRITEWATCH) {
             harvest_ww_slab_locked(kv.first, r, sink, true);
         } else if (r.track_mode == SlabTrackMode::SOFTDIRTY) {
             any_sd = true;
         }
     }
     if (any_sd) harvest_softdirty_all_locked(sink);
+}
+
+static void pool_writer_loop() {
+    void* cctx = (g_cl.zstd.create_cctx) ? g_cl.zstd.create_cctx() : nullptr;
+    std::vector<uint8_t> comp_buf;
+    for (;;) {
+        WriteJob job;
+        {
+            std::unique_lock<std::mutex> lk(g_cl.p_mtx);
+            g_cl.p_cv.wait(lk, [] { return g_cl.p_stop || !g_cl.p_queue.empty(); });
+            if (g_cl.p_queue.empty()) {
+                if (g_cl.p_stop) break;
+                continue;
+            }
+            job = std::move(g_cl.p_queue.front());
+            g_cl.p_queue.pop_front();
+            g_cl.p_busy_cnt++;
+        }
+        size_t disk_bytes = job.pkt.size();
+        bool skip_existing_pool = (access(job.path.c_str(), F_OK) == 0);
+        FILE* f = skip_existing_pool ? nullptr : fopen(job.path.c_str(), "wb");
+        if (f) {
+            if (job.use_zstd && g_cl.zstd.ready()) {
+                size_t bound = g_cl.zstd.bound(job.pkt.size());
+                if (comp_buf.size() < bound) comp_buf.resize(bound);
+                size_t csz = (cctx && g_cl.zstd.compress_cctx)
+                    ? g_cl.zstd.compress_cctx(cctx, comp_buf.data(), bound, job.pkt.data(), job.pkt.size(), g_cl.zstd.level)
+                    : g_cl.zstd.compress(comp_buf.data(), bound, job.pkt.data(), job.pkt.size(), g_cl.zstd.level);
+                if (!g_cl.zstd.is_err(csz)) {
+                    fwrite(comp_buf.data(), 1, csz, f);
+                    disk_bytes = csz;
+                } else {
+                    fwrite(job.pkt.data(), 1, job.pkt.size(), f);
+                }
+            } else {
+                fwrite(job.pkt.data(), 1, job.pkt.size(), f);
+            }
+            fclose(f);
+            g_cl.pool_disk_bytes.fetch_add(disk_bytes, std::memory_order_relaxed);
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_cl.p_mtx);
+            g_cl.p_busy_cnt--;
+            if ((g_cl.p_queue.empty() && g_cl.p_busy_cnt == 0) || g_cl.p_queue.size() == 4095u) {
+                g_cl.p_drain_cv.notify_all();
+            }
+        }
+    }
+    if (cctx && g_cl.zstd.free_cctx) g_cl.zstd.free_cctx(cctx);
 }
 
 static void writer_loop() {
@@ -1229,6 +1474,10 @@ static void enqueue_init_flush_locked() {
 }
 
 static void drain_writer() {
+    {
+        std::unique_lock<std::mutex> lk(g_cl.p_mtx);
+        g_cl.p_drain_cv.wait(lk, [] { return g_cl.p_queue.empty() && g_cl.p_busy_cnt == 0; });
+    }
     std::unique_lock<std::mutex> lk(g_cl.w_mtx);
     g_cl.w_drain_cv.wait(lk, [] { return g_cl.w_queue.empty() && !g_cl.w_busy; });
 }
@@ -1282,13 +1531,17 @@ void sm_calllog_init_env() {
     const char* dm = getenv("SMRAST_CALLLOG_DIRTY_MODE");
     if (dm && *dm) {
         if (strcmp(dm, "writewatch") == 0) g_cl.dirty_mode = DirtyMode::WRITEWATCH;
+        else if (strcmp(dm, "uffd") == 0 || strcmp(dm, "pagemap_scan") == 0) g_cl.dirty_mode = DirtyMode::UFFD_WP;
         else if (strcmp(dm, "softdirty") == 0) g_cl.dirty_mode = DirtyMode::SOFTDIRTY;
         else if (strcmp(dm, "memcmp") == 0) g_cl.dirty_mode = DirtyMode::MEMCMP;
         else g_cl.dirty_mode = DirtyMode::AUTO;
     }
-    if (g_cl.dirty_mode == DirtyMode::SOFTDIRTY || g_cl.dirty_mode == DirtyMode::AUTO) {
+    if (g_cl.dirty_mode == DirtyMode::SOFTDIRTY || g_cl.dirty_mode == DirtyMode::AUTO || g_cl.dirty_mode == DirtyMode::UFFD_WP) {
         g_cl.clear_refs_fd = open("/proc/self/clear_refs", O_WRONLY | O_CLOEXEC);
         g_cl.pagemap_fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    }
+    if (g_cl.dirty_mode == DirtyMode::AUTO || g_cl.dirty_mode == DirtyMode::UFFD_WP) {
+        uffd_wp_probe_init();
     }
 
     g_cl.zstd.lib = dlopen("libzstd.so.1", RTLD_LAZY | RTLD_LOCAL);
@@ -1306,18 +1559,26 @@ void sm_calllog_init_env() {
     if (const char* a = getenv("SMRAST_CALLLOG_AUTO"); a && atoi(a) != 0) g_cl.recording = true;
     g_cl.scanner.start();
     g_cl.w_stop = false;
+    g_cl.p_stop = false;
     g_cl.w_started = true;
     g_cl.w_thread = std::thread(writer_loop);
+    for (int t = 0; t < CallLogState::kPoolWriterThreads; ++t) {
+        g_cl.p_threads[t] = std::thread(pool_writer_loop);
+    }
     g_sm_calllog_enabled = true;
     const char* dm_str = (g_cl.dirty_mode == DirtyMode::WRITEWATCH) ? "writewatch" :
+                         (g_cl.dirty_mode == DirtyMode::UFFD_WP) ? (g_cl.uffd_wp_ready ? "uffd_wp" : "uffd_wp->writewatch") :
                          (g_cl.dirty_mode == DirtyMode::SOFTDIRTY) ? "softdirty" :
-                         (g_cl.dirty_mode == DirtyMode::MEMCMP) ? "memcmp" : "auto(writewatch)";
-    fprintf(stderr, "[SmCallLog] Enabled v4.0 dir=%s pool=%s dirty=%s fastcdc=%d zstd=%d(L%d) gop=%u recording=%d live_dump=%d\n",
+                         (g_cl.dirty_mode == DirtyMode::MEMCMP) ? "memcmp" :
+                         (g_cl.uffd_wp_ready ? "auto(uffd_wp+pagemap_scan)" : "auto(writewatch)");
+    fprintf(stderr, "[SmCallLog] Enabled v4.1 dir=%s pool=%s dirty=%s fastcdc=%d zstd=%d(L%d,w=1+%d) gop=%u recording=%d live_dump=%d\n",
             g_cl.dir.c_str(), g_cl.pool_dir.c_str(), dm_str, (int)g_cl.fastcdc_enabled,
-            (int)g_cl.zstd.ready(), g_cl.zstd.level, g_cl.gop_interval, (int)g_cl.recording, (int)g_cl.live_dump.enabled);
+            (int)g_cl.zstd.ready(), g_cl.zstd.level, CallLogState::kPoolWriterThreads, g_cl.gop_interval, (int)g_cl.recording, (int)g_cl.live_dump.enabled);
 }
 
 void sm_calllog_shutdown() {
+    uint64_t total_ww_faults = 0;
+    for (uint32_t i = 0; i < kMaxWwSlabs; ++i) total_ww_faults += g_ww_slabs[i].fault_hits.load(std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lk(g_cl.mtx);
         for (auto& kv : g_cl.mapped) {
@@ -1325,7 +1586,13 @@ void sm_calllog_shutdown() {
                 ww_unregister_slab(kv.second.ww_slot);
                 kv.second.ww_slot = -1;
             }
+            if (kv.second.track_mode == SlabTrackMode::UFFD_WP) {
+                uffd_wp_unregister_slab(kv.second, false);
+            }
         }
+        fprintf(stderr, "[SmCallLog] DirtyStats: uffd_slabs=%llu uffd_scans=%llu uffd_dirty_pages=%llu ww_faults=%llu\n",
+                (unsigned long long)g_cl.uffd_slabs_created, (unsigned long long)g_cl.uffd_scans,
+                (unsigned long long)g_cl.uffd_dirty_pages, (unsigned long long)total_ww_faults);
         if (g_cl.recording && g_cl.present_frames == 0 && !g_cl.cur_stream.empty() && !g_cl.dir.empty()) {
             WriteJob fj;
             fj.frame_id = 1;
@@ -1357,6 +1624,14 @@ void sm_calllog_shutdown() {
     }
     g_cl.scanner.shutdown();
     if (g_cl.w_started) {
+        {
+            std::lock_guard<std::mutex> lk(g_cl.p_mtx);
+            g_cl.p_stop = true;
+        }
+        g_cl.p_cv.notify_all();
+        for (int t = 0; t < CallLogState::kPoolWriterThreads; ++t) {
+            if (g_cl.p_threads[t].joinable()) g_cl.p_threads[t].join();
+        }
         {
             std::lock_guard<std::mutex> lk(g_cl.w_mtx);
             g_cl.w_stop = true;
@@ -1454,6 +1729,9 @@ void sm_calllog_on_free_memory(VkDeviceMemory mem) {
         if (mit->second.ww_slot >= 0) {
             ww_unregister_slab(mit->second.ww_slot);
             mit->second.ww_slot = -1;
+        }
+        if (mit->second.track_mode == SlabTrackMode::UFFD_WP) {
+            uffd_wp_unregister_slab(mit->second, true);
         }
         g_cl.mapped.erase(mit);
     }
@@ -2619,7 +2897,8 @@ void sm_calllog_on_create_micromap(VkMicromapEXT mm, const VkMicromapCreateInfoE
 // =============================================================================
 // Memory Map / Unmap (with Hardware Dirty-Page Arming!) & Transfer Hooks
 // =============================================================================
-void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize offset, VkDeviceSize size, bool is_device_local) {
+void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize offset, VkDeviceSize size,
+                              bool is_device_local, uint32_t mem_prop_flags, void** out_app_ptr) {
     if (!g_sm_calllog_enabled || !mem || !host_ptr) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     g_cl.hv_mems.insert(mem);
@@ -2630,13 +2909,19 @@ void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize o
     if (size == 0) return;
 
     auto old_it = g_cl.mapped.find(mem);
-    if (old_it != g_cl.mapped.end() && old_it->second.ww_slot >= 0) {
-        ww_unregister_slab(old_it->second.ww_slot);
-        old_it->second.ww_slot = -1;
+    if (old_it != g_cl.mapped.end()) {
+        if (old_it->second.ww_slot >= 0) {
+            ww_unregister_slab(old_it->second.ww_slot);
+            old_it->second.ww_slot = -1;
+        }
+        if (old_it->second.track_mode == SlabTrackMode::UFFD_WP) {
+            uffd_wp_unregister_slab(old_it->second, true);
+        }
     }
 
     MappedRegion r{};
     r.host_ptr = reinterpret_cast<uint8_t*>(host_ptr);
+    r.real_ptr = reinterpret_cast<uint8_t*>(host_ptr);
     r.offset = offset;
     r.size = size;
     r.is_device_local = is_device_local;
@@ -2648,17 +2933,55 @@ void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize o
     uintptr_t p_lo = (raw_lo + 4095u) & ~(uintptr_t)4095u;
     uintptr_t p_hi = raw_hi & ~(uintptr_t)4095u;
 
-    bool want_ww = (g_cl.dirty_mode == DirtyMode::AUTO || g_cl.dirty_mode == DirtyMode::WRITEWATCH);
+    bool is_cached = (mem_prop_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0u;
+    bool want_uffd = (g_cl.dirty_mode == DirtyMode::AUTO || g_cl.dirty_mode == DirtyMode::UFFD_WP) &&
+                     g_cl.uffd_wp_ready && out_app_ptr != nullptr && !is_cached && size >= 65536u &&
+                     size <= 1024ull * 1024ull * 1024ull;
+    bool want_ww = (g_cl.dirty_mode == DirtyMode::AUTO || g_cl.dirty_mode == DirtyMode::WRITEWATCH || g_cl.dirty_mode == DirtyMode::UFFD_WP);
     bool want_sd = (g_cl.dirty_mode == DirtyMode::SOFTDIRTY);
 
-    if (want_sd && !is_device_local && g_cl.clear_refs_fd >= 0 && g_cl.pagemap_fd >= 0) {
+#ifdef __linux__
+    if (want_uffd) {
+        size_t aligned_sz = ((size_t)size + 4095u) & ~(size_t)4095u;
+        void* sh = mmap(nullptr, aligned_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (sh != MAP_FAILED) {
+            // Preserve existing contents (if remapped) AND fault-in PTEs before arming WP
+            if (is_device_local) cl_copy_wc_streaming(reinterpret_cast<uint8_t*>(sh), reinterpret_cast<const uint8_t*>(host_ptr), (size_t)size);
+            else std::memcpy(sh, host_ptr, (size_t)size);
+            struct uffdio_register reg{};
+            reg.range.start = (uint64_t)(uintptr_t)sh;
+            reg.range.len = (uint64_t)aligned_sz;
+            reg.mode = UFFDIO_REGISTER_MODE_WP;
+            struct uffdio_writeprotect wp{};
+            wp.range.start = (uint64_t)(uintptr_t)sh;
+            wp.range.len = (uint64_t)aligned_sz;
+            wp.mode = UFFDIO_WRITEPROTECT_MODE_WP;
+            if (ioctl(g_cl.uffd_fd, UFFDIO_REGISTER, &reg) == 0 &&
+                ioctl(g_cl.uffd_fd, UFFDIO_WRITEPROTECT, &wp) == 0) {
+                r.host_ptr = reinterpret_cast<uint8_t*>(sh);
+                r.real_ptr = reinterpret_cast<uint8_t*>(host_ptr);
+                r.uffd_len = aligned_sz;
+                r.is_device_local = false; // shadow is fast cached RAM (no WC streaming load needed!)
+                r.track_mode = SlabTrackMode::UFFD_WP;
+                *out_app_ptr = sh;
+                g_cl.uffd_slabs_created++;
+            } else {
+                struct uffdio_range urg{(uint64_t)(uintptr_t)sh, (uint64_t)aligned_sz};
+                ioctl(g_cl.uffd_fd, UFFDIO_UNREGISTER, &urg);
+                munmap(sh, aligned_sz);
+            }
+        }
+    }
+#endif
+
+    if (r.track_mode == SlabTrackMode::MEMCMP && want_sd && !is_device_local && g_cl.clear_refs_fd >= 0 && g_cl.pagemap_fd >= 0) {
         // Harvest existing soft-dirty pages BEFORE clearing clear_refs for the new mapping
         auto& sink = g_cl.recording ? g_cl.cur_stream : g_cl.init_stream;
         harvest_softdirty_all_locked(sink);
         if (!g_cl.recording) g_cl.init_dirty = true;
         r.track_mode = SlabTrackMode::SOFTDIRTY;
         r.sd_dirty_ever = true;
-    } else if (want_ww || (want_sd && is_device_local)) {
+    } else if (r.track_mode == SlabTrackMode::MEMCMP && (want_ww || (want_sd && is_device_local))) {
         if (p_hi > p_lo) {
             int slot = ww_register_slab(p_lo, p_hi);
             if (slot >= 0) {
@@ -2698,6 +3021,9 @@ void sm_calllog_on_unmap_memory(VkDeviceMemory mem) {
         if (it->second.ww_slot >= 0) {
             ww_unregister_slab(it->second.ww_slot);
             it->second.ww_slot = -1;
+        }
+        if (it->second.track_mode == SlabTrackMode::UFFD_WP) {
+            uffd_wp_unregister_slab(it->second, true);
         }
         g_cl.mapped.erase(it);
     }

@@ -733,14 +733,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_MapMemory(
     DevData* dd = get_dev(d);
     VkResult r = dd->MapMemory(d, m, off, sz, fl, pp);
     if (r == VK_SUCCESS && g_sm_calllog_enabled && pp && *pp) {
-        bool is_dl = false;
+        uint32_t prop_flags = 0;
         {
             std::lock_guard<std::mutex> lk(dd->res_mtx);
             auto it = dd->mem_mti.find(m);
             if (it != dd->mem_mti.end() && it->second < dd->mem_props.memoryTypeCount)
-                is_dl = (dd->mem_props.memoryTypes[it->second].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+                prop_flags = dd->mem_props.memoryTypes[it->second].propertyFlags;
         }
-        sm_calllog_on_map_memory(m, *pp, off, sz, is_dl);
+        bool is_dl = (prop_flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+        sm_calllog_on_map_memory(m, *pp, off, sz, is_dl, prop_flags, pp);
     }
     return r;
 }
@@ -756,14 +757,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_MapMemory2KHR(VkDevice d, const VkMemor
     DevData* dd = get_dev(d);
     VkResult r = dd->MapMemory2KHR(d, info, pp);
     if (r == VK_SUCCESS && g_sm_calllog_enabled && info && pp && *pp) {
-        bool is_dl = false;
+        uint32_t prop_flags = 0;
         {
             std::lock_guard<std::mutex> lk(dd->res_mtx);
             auto it = dd->mem_mti.find(info->memory);
             if (it != dd->mem_mti.end() && it->second < dd->mem_props.memoryTypeCount)
-                is_dl = (dd->mem_props.memoryTypes[it->second].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+                prop_flags = dd->mem_props.memoryTypes[it->second].propertyFlags;
         }
-        sm_calllog_on_map_memory(info->memory, *pp, info->offset, info->size, is_dl);
+        bool is_dl = (prop_flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+        sm_calllog_on_map_memory(info->memory, *pp, info->offset, info->size, is_dl, prop_flags, pp);
     }
     return r;
 }

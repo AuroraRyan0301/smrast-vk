@@ -155,7 +155,8 @@ void sm_calllog_on_create_micromap(VkMicromapEXT mm, const VkMicromapCreateInfoE
 #endif
 
 // Memory map/unmap & transfer hooks
-void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize offset, VkDeviceSize size, bool is_device_local = false);
+void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize offset, VkDeviceSize size,
+                              bool is_device_local = false, uint32_t mem_prop_flags = 0, void** out_app_ptr = nullptr);
 void sm_calllog_on_unmap_memory(VkDeviceMemory mem);
 void sm_calllog_on_copy_buf(void* cb_key, VkBuffer src, VkBuffer dst, uint32_t region_cnt, const VkBufferCopy* regions);
 void sm_calllog_on_copy_buf_to_img(void* cb_key, VkBuffer src, VkImage dst, uint32_t region_cnt, const VkBufferImageCopy* regions);

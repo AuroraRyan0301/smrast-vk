@@ -839,7 +839,9 @@ static void smrast_vclock_ctor() {
     }
 
     // Default TSC trapping OFF (saves ~35 ms/f SIGSEGV overhead; pa_context_rttime + KUSD + CLOCK_REALTIME already lock at exact 1.000x!)
-    bool want_tsc = false;
+    // Default ON: ACShadows.exe (Anvil/Denuvo) reads inline RDTSC/RDTSCP directly for cutscene/simulation
+    // delta-time; disabling it causes real wall-clock dt (fast-forward!). Set SMRAST_VCLOCK_TSC=0 to opt out.
+    bool want_tsc = true;
     if (const char* tv = getenv("SMRAST_VCLOCK_TSC"); tv && *tv) want_tsc = (atoi(tv) != 0);
     if (want_tsc && g_real_sigaction) {
         uint64_t t0_ns = real_mono_ns();

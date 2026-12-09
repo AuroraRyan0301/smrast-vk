@@ -19,7 +19,7 @@ all: $(TARGET) $(CALLLOG_LAYER) $(CALLLOG_LAYER_JSON) $(VCLOCK_LIB) $(SHADERS) b
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/%.o: src/%.cpp include/smrast_internal.h include/smrast_caps.h include/smrast_dispatch.h include/smrast_tap.h include/smrast_hopper_ptx.h include/smrast_rt.h | $(BUILD_DIR)
+$(BUILD_DIR)/%.o: src/%.cpp include/smrast_internal.h include/smrast_caps.h include/smrast_dispatch.h include/smrast_tap.h include/smrast_hopper_ptx.h include/smrast_rt.h include/smrast_calllog.h | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(TARGET): $(OBJS) | $(BUILD_DIR)
