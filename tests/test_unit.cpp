@@ -7,6 +7,7 @@
 #include "smrast_batch_plan.h"
 #include "smrast_dispatch.h"
 #include "smrast_caps.h"
+#include "smrast_spirv_defs.h"
 #include "smrast_spirv_ir.h"
 
 #include <cstdlib>
@@ -813,17 +814,22 @@ TEST_CASE("smrast_spirv_ir: binary IR transforms, BuiltIn reflection, and fail-c
         CHECK_FALSE(sm_spirv_vs_fused_quad_safe(atomic_vs.words));
     }
 
-    SUBCASE("sm_spirv_has_op_array_length detects OpArrayLength and fails closed on invalid input") {
+    SUBCASE("sm_spirv_has_op_array_length detects OpArrayLength (68) and fails closed on invalid input") {
         std::vector<uint32_t> empty;
         CHECK(sm_spirv_has_op_array_length(empty)); // fail-closed
 
         SpvBuilder clean;
-        clean.emit(19, {1u});
+        clean.emit(sm_spv::OpTypeVoid, {1u});
         clean.emit(253, {});
         CHECK_FALSE(sm_spirv_has_op_array_length(clean.words));
 
+        // Opcode 268 is OpGroupSMin, NOT OpArrayLength (68)
+        SpvBuilder not_len = clean;
+        not_len.emit(268, {2u, 3u, 4u, 0u});
+        CHECK_FALSE(sm_spirv_has_op_array_length(not_len.words));
+
         SpvBuilder with_len = clean;
-        with_len.emit(268, {2u, 3u, 4u, 0u}); // OpArrayLength
+        with_len.emit(sm_spv::OpArrayLength, {2u, 3u, 4u, 0u});
         CHECK(sm_spirv_has_op_array_length(with_len.words));
     }
 
@@ -965,4 +971,139 @@ TEST_CASE("smrast_config: caps, SPIR-V, and Hopper PTX centralized overrides") {
     CHECK_EQ(c.hopper_fine_cta_mult, -1);
     CHECK_FALSE(c.no_dead_mrt_slice);
 #endif
+}
+
+// ============================================================================
+// 10. SPIR-V Unified1 Constant Parity & Additional Pure-IR Regression Tests
+// ============================================================================
+TEST_CASE("smrast_spirv_defs & IR passes: exact Khronos opcode parity and passes") {
+    SUBCASE("sm_spv constants match Khronos SPIR-V Unified1 specification") {
+        CHECK_EQ(sm_spv::kMagicNumber, 0x07230203u);
+        CHECK_EQ(sm_spv::OpImageTexelPointer, 60u);
+        CHECK_EQ(sm_spv::OpPtrAccessChain, 67u);
+        CHECK_EQ(sm_spv::OpArrayLength, 68u);
+        CHECK_EQ(sm_spv::OpImageQueryLod, 105u);
+        CHECK_EQ(sm_spv::BuiltInFullyCoveredEXT, 5264u);
+        CHECK_EQ(sm_spv::make_op(5u, sm_spv::OpSampledImage), ((5u << 16) | 86u));
+        CHECK(sm_spv::is_type_op(sm_spv::OpTypeInt));
+        CHECK_FALSE(sm_spv::is_type_op(sm_spv::OpFunction));
+        CHECK(sm_spv::is_atomic_op(sm_spv::OpAtomicLoad));
+        CHECK(sm_spv::is_atomic_op(sm_spv::OpAtomicFAddEXT));
+        CHECK_FALSE(sm_spv::is_atomic_op(sm_spv::OpLoad));
+        CHECK(sm_spv::is_block_or_terminator_op(sm_spv::OpBranch));
+    }
+
+    SUBCASE("sm_sink_op_sampled_image sinks OpSampledImage consumed by OpImageQueryLod (105)") {
+        SpvBuilder b;
+        b.emit(sm_spv::OpTypeVoid, {1u});
+        b.emit(sm_spv::OpTypeFunction, {2u, 1u});
+        b.emit(sm_spv::OpFunction, {1u, 10u, 0u, 2u});
+        b.emit(sm_spv::OpLabel, {11u});
+        b.emit(sm_spv::OpSampledImage, {3u, 15u, 4u, 5u});
+        b.emit(sm_spv::OpBranch, {12u});
+        b.emit(sm_spv::OpLabel, {12u});
+        b.emit(sm_spv::OpImageQueryLod, {6u, 16u, 15u, 7u});
+        b.emit(253, {}); // OpReturn
+        b.emit(sm_spv::OpFunctionEnd, {});
+
+        sm_sink_op_sampled_image(b.words);
+        CHECK(sm_spirv_validate_stream(b.words));
+        size_t pos_lbl12 = 0u, pos_si = 0u, pos_qlod = 0u;
+        for (size_t p = 5u; p < b.words.size(); ) {
+            uint32_t wc = b.words[p] >> 16, op = b.words[p] & 0xFFFFu;
+            if (op == sm_spv::OpLabel && b.words[p + 1] == 12u) pos_lbl12 = p;
+            if (op == sm_spv::OpSampledImage) pos_si = p;
+            if (op == sm_spv::OpImageQueryLod) pos_qlod = p;
+            p += wc;
+        }
+        CHECK(pos_lbl12 > 0u);
+        CHECK(pos_si > pos_lbl12);
+        CHECK(pos_si < pos_qlod);
+    }
+
+    SUBCASE("sm_spirv_reflect_builtins detects BuiltInFullyCoveredEXT (5264)") {
+        SpvBuilder b;
+        b.emit(sm_spv::OpTypeVoid, {1u});
+        b.emit(sm_spv::OpTypeFunction, {2u, 1u});
+        b.emit(sm_spv::OpTypeBool, {3u});
+        b.emit(sm_spv::OpTypePointer, {4u, sm_spv::StorageClassInput, 3u});
+        b.emit(sm_spv::OpDecorate, {5u, sm_spv::DecorationBuiltIn, sm_spv::BuiltInFullyCoveredEXT});
+        b.emit(sm_spv::OpVariable, {4u, 5u, sm_spv::StorageClassInput});
+        b.emit(sm_spv::OpFunction, {1u, 10u, 0u, 2u});
+        b.emit(sm_spv::OpLabel, {11u});
+        b.emit(sm_spv::OpLoad, {3u, 12u, 5u});
+        b.emit(253, {});
+        b.emit(sm_spv::OpFunctionEnd, {});
+
+        SmSpirvBuiltins bi = sm_spirv_reflect_builtins(b.words);
+        CHECK(bi.valid);
+        CHECK(bi.uses_fully_covered);
+    }
+
+    SUBCASE("sm_lower_msaa_image_to_1x_ex zeroes OpImageTexelPointer (60) sample on MSAA image") {
+        SpvBuilder b;
+        b.emit(sm_spv::OpTypeVoid, {1u});
+        b.emit(sm_spv::OpTypeFunction, {2u, 1u});
+        b.emit(sm_spv::OpTypeInt, {3u, 32u, 1u}); // i32
+        b.emit(sm_spv::OpTypeVector, {4u, 3u, 2u}); // ivec2
+        b.emit(sm_spv::OpTypeImage, {5u, 3u, sm_spv::Dim2D, 0u, 0u, 1u, 2u, 0u}); // MS=1 storage image
+        b.emit(sm_spv::OpTypePointer, {6u, sm_spv::StorageClassUniform, 5u});
+        b.emit(sm_spv::OpTypePointer, {7u, sm_spv::StorageClassUniform, 3u});
+        b.emit(sm_spv::OpConstant, {3u, 8u, 2u}); // sample = 2
+        b.emit(sm_spv::OpConstant, {3u, 9u, 0u}); // sample = 0
+        b.emit(sm_spv::OpVariable, {6u, 10u, sm_spv::StorageClassUniform});
+        b.emit(sm_spv::OpFunction, {1u, 11u, 0u, 2u});
+        b.emit(sm_spv::OpLabel, {12u});
+        b.emit(sm_spv::OpImageTexelPointer, {7u, 13u, 10u, 14u, 8u}); // sample=%8 (2)
+        b.emit(253, {});
+        b.emit(sm_spv::OpFunctionEnd, {});
+
+        CHECK(sm_lower_msaa_image_to_1x_ex(b.words, false));
+        CHECK(sm_spirv_validate_stream(b.words));
+        bool saw_img_ms0 = false, saw_texel_ptr_zero = false;
+        for (size_t p = 5u; p < b.words.size(); ) {
+            uint32_t wc = b.words[p] >> 16, op = b.words[p] & 0xFFFFu;
+            if (op == sm_spv::OpTypeImage && b.words[p + 6] == 0u) saw_img_ms0 = true;
+            if (op == sm_spv::OpImageTexelPointer && b.words[p + 5] == 9u) saw_texel_ptr_zero = true;
+            p += wc;
+        }
+        CHECK(saw_img_ms0);
+        CHECK(saw_texel_ptr_zero);
+    }
+
+    SUBCASE("sm_promote_ubo_array_to_ssbo promotes Uniform Block array to StorageBuffer + NonWritable") {
+        SpvBuilder b;
+        b.emit(sm_spv::OpCapability, {1u}); // Shader
+        b.emit(sm_spv::OpCapability, {sm_spv::CapUniformBufferArrayDynamicIndexing});
+        b.emit(sm_spv::OpMemoryModel, {0u, 1u});
+        b.emit(sm_spv::OpDecorate, {5u, sm_spv::DecorationBlock});
+        b.emit(sm_spv::OpTypeVoid, {1u});
+        b.emit(sm_spv::OpTypeFunction, {2u, 1u});
+        b.emit(sm_spv::OpTypeInt, {3u, 32u, 0u});
+        b.emit(sm_spv::OpConstant, {3u, 4u, 8u});
+        b.emit(sm_spv::OpTypeStruct, {5u, 3u});
+        b.emit(sm_spv::OpTypeArray, {6u, 5u, 4u});
+        b.emit(sm_spv::OpTypePointer, {7u, sm_spv::StorageClassUniform, 6u});
+        b.emit(sm_spv::OpTypePointer, {8u, sm_spv::StorageClassUniform, 3u});
+        b.emit(sm_spv::OpVariable, {7u, 9u, sm_spv::StorageClassUniform});
+        b.emit(sm_spv::OpFunction, {1u, 10u, 0u, 2u});
+        b.emit(sm_spv::OpLabel, {11u});
+        b.emit(sm_spv::OpAccessChain, {8u, 12u, 9u, 4u});
+        b.emit(253, {});
+        b.emit(sm_spv::OpFunctionEnd, {});
+
+        CHECK(sm_promote_ubo_array_to_ssbo(b.words));
+        CHECK(sm_spirv_validate_stream(b.words));
+        bool saw_sb_cap = false, saw_nonwritable = false, saw_sb_var = false;
+        for (size_t p = 5u; p < b.words.size(); ) {
+            uint32_t wc = b.words[p] >> 16, op = b.words[p] & 0xFFFFu;
+            if (op == sm_spv::OpCapability && b.words[p + 1] == sm_spv::CapStorageBufferArrayDynamicIndexing) saw_sb_cap = true;
+            if (op == sm_spv::OpDecorate && b.words[p + 1] == 9u && b.words[p + 2] == sm_spv::DecorationNonWritable) saw_nonwritable = true;
+            if (op == sm_spv::OpVariable && b.words[p + 2] == 9u && b.words[p + 3] == sm_spv::StorageClassStorageBuffer) saw_sb_var = true;
+            p += wc;
+        }
+        CHECK(saw_sb_cap);
+        CHECK(saw_nonwritable);
+        CHECK(saw_sb_var);
+    }
 }

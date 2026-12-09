@@ -1,6 +1,157 @@
 // smrast_batch.cpp — Wave scheduler, Bindless material packing & Draw/Nanite/Light batch flush
 #include "smrast_icd_internal.h"
 
+static inline bool sm_pack_bda_ubo_addr(uint64_t dummy_bda, uint64_t bda_addr, uint64_t off,
+                                        uint64_t buf_size, uint64_t range, uint32_t min_bytes,
+                                        bool is_vs, uint32_t slot_idx, SmBindlessMatEntry& out) {
+    uint64_t avail = (bda_addr != 0 && off < buf_size) ? (buf_size - off) : 0ULL;
+    if (range != VK_WHOLE_SIZE && range < avail) avail = range;
+    uint64_t min_req = (min_bytes > 0u) ? (uint64_t)min_bytes : 16ULL;
+    bool valid_buf = (bda_addr != 0 && avail >= min_req);
+    if (!valid_buf && ((min_bytes > 0u && bda_addr != 0) || min_bytes > 65536u)) return false;
+    uint64_t addr = valid_buf ? (bda_addr + off) : dummy_bda;
+    if (!is_vs) {
+        uint32_t cnt16 = valid_buf ? (uint32_t)std::min<uint64_t>(avail >> 4u, 0x3FFFFFFFu) : 0u;
+        out.ubo_lo[slot_idx]  = (uint32_t)(addr & 0xFFFFFFFFULL);
+        out.ubo_hi[slot_idx]  = (uint32_t)(addr >> 32u);
+        out.ubo_cnt[slot_idx] = cnt16;
+    } else {
+        uint32_t cnt16 = valid_buf ? (uint32_t)std::min<uint64_t>(avail >> 4u, 0xFFFFu) : 0u;
+        out.vs_ubo_lo[slot_idx]  = (uint32_t)(addr & 0xFFFFFFFFULL);
+        out.vs_ubo_hi[slot_idx]  = (uint32_t)(addr >> 32u);
+        out.vs_ubo_cnt[slot_idx] = (out.vs_ubo_cnt[slot_idx] & 0xFFFF0000u) | cnt16;
+    }
+    return true;
+}
+
+static inline bool sm_pack_bda_ssbo_addr(uint64_t bda_addr, uint64_t off, uint64_t buf_size,
+                                         uint64_t range, uint32_t min_bytes, uint32_t slot_idx,
+                                         SmBindlessMatEntry& out) {
+    uint64_t avail = (off < buf_size) ? (buf_size - off) : 0ULL;
+    if (range != VK_WHOLE_SIZE && range < avail) avail = range;
+    uint64_t min_req = std::max<uint64_t>(4ULL, (uint64_t)min_bytes);
+    if (avail < min_req) return false;
+    uint64_t addr = bda_addr + off;
+    out.ubo_lo[slot_idx]  = (uint32_t)(addr & 0xFFFFFFFFULL);
+    out.ubo_hi[slot_idx]  = (uint32_t)(addr >> 32u);
+    out.ubo_cnt[slot_idx] = (uint32_t)std::min<uint64_t>(avail >> 2u, 0x3FFFFFFFu);
+    return true;
+}
+
+static inline bool sm_pack_img_res_slot(const SmBindlessSlot& sl, const SmDsResourceRec* rec,
+                                        uint32_t& out_idx) {
+    switch (sl.kind) {
+        case SM_BL_IMG_2D:      if (rec->real_view != VK_NULL_HANDLE && rec->bl_img_idx == 0u) return false;      out_idx = rec->bl_img_idx; return true;
+        case SM_BL_IMG_3D:      if (rec->real_view != VK_NULL_HANDLE && rec->bl_img3d_idx == 0u) return false;    out_idx = rec->bl_img3d_idx; return true;
+        case SM_BL_IMG_CUBE:    if (rec->real_view != VK_NULL_HANDLE && rec->bl_cube_idx == 0u) return false;     out_idx = rec->bl_cube_idx; return true;
+        case SM_BL_IMG_CUBEARR: if (rec->real_view != VK_NULL_HANDLE && rec->bl_cubearr_idx == 0u) return false;  out_idx = rec->bl_cubearr_idx; return true;
+        case SM_BL_UIMG_3D:     if (rec->real_view != VK_NULL_HANDLE && rec->bl_uimg3d_idx == 0u) return false;   out_idx = rec->bl_uimg3d_idx; return true;
+        case SM_BL_UIMG_2D:     if (rec->real_view != VK_NULL_HANDLE && rec->bl_uimg2d_idx == 0u) return false;   out_idx = rec->bl_uimg2d_idx; return true;
+        case SM_BL_IMG_2DARR:   if (rec->real_view != VK_NULL_HANDLE && rec->bl_img2darr_idx == 0u) return false; out_idx = rec->bl_img2darr_idx; return true;
+        default: return false;
+    }
+}
+
+static inline bool sm_patch_bindless_push_dirty(SmDevice* dev, const SmCommandBuffer* scb,
+                                                const SmPipeline* pipe, uint32_t eff_pmask,
+                                                bool has_fs_bl, bool has_vs_bl,
+                                                SmBindlessMatEntry& out) {
+    const uint32_t dlo_p = (uint32_t)(dev->rast.dummy_buf_bda & 0xFFFFFFFFULL);
+    const uint32_t dhi_p = (uint32_t)(dev->rast.dummy_buf_bda >> 32u);
+    auto find_push_rec = [&](uint32_t set, uint32_t binding) -> const SmDsResourceRec* {
+        const auto& pd = scb->gfx_push_descs[set];
+        for (size_t k = 0; k < pd.writes.size() && k < pd.recs.size(); ++k) {
+            if (pd.writes[k].dstBinding == binding && pd.writes[k].dstArrayElement == 0u) return &pd.recs[k];
+        }
+        return nullptr;
+    };
+    if (has_fs_bl) {
+        for (const auto& sl : pipe->fs_bindless_slots) {
+            if (sl.set >= 8u || !(eff_pmask & (1u << sl.set))) continue;
+            const SmDsResourceRec* rec = find_push_rec(sl.set, sl.binding);
+            if (sl.kind == SM_BL_UBO_BDA && sl.slot_idx < SM_BINDLESS_MAX_UBOS) {
+                if (!rec) {
+                    if (sl.min_bytes > 65536u) return false;
+                    out.ubo_lo[sl.slot_idx] = dlo_p; out.ubo_hi[sl.slot_idx] = dhi_p; out.ubo_cnt[sl.slot_idx] = 0u;
+                } else {
+                    if (rec->real_buf != VK_NULL_HANDLE && rec->bda_addr == 0) return false;
+                    if (!sm_pack_bda_ubo_addr(dev->rast.dummy_buf_bda, rec->bda_addr, rec->base_off,
+                                              rec->buf_size, rec->range, sl.min_bytes, false, sl.slot_idx, out))
+                        return false;
+                }
+            } else if (sl.kind == SM_BL_SSBO_BDA && sl.slot_idx < SM_BINDLESS_MAX_UBOS) {
+                if (!rec || rec->real_buf == VK_NULL_HANDLE || rec->bda_addr == 0 ||
+                    sl.dyn_slot != 0xFFFFFFFFu || rec->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
+                    return false;
+                if (!sm_pack_bda_ssbo_addr(rec->bda_addr, rec->base_off, rec->buf_size, rec->range,
+                                           sl.min_bytes, sl.slot_idx, out))
+                    return false;
+            } else if (sl.slot_idx < SM_BINDLESS_MAX_RES) {
+                if (!rec) {
+                    if (sl.kind == SM_BL_SAMPLER) return false;
+                    out.res_idx[sl.slot_idx] = 0u;
+                } else if (sl.kind == SM_BL_COMBINED_2D) {
+                    if (rec->real_view != VK_NULL_HANDLE && rec->bl_tex_idx == 0u) return false;
+                    out.res_idx[sl.slot_idx] = rec->bl_tex_idx;
+                } else if (sl.kind == SM_BL_SAMPLER) {
+                    if (rec->bl_samp_idx == 0u) return false;
+                    out.res_idx[sl.slot_idx] = rec->bl_samp_idx;
+                } else if (sl.kind == SM_BL_TBUF_F || sl.kind == SM_BL_TBUF_U || sl.kind == SM_BL_TBUF_I) {
+                    uint8_t exp_k = (sl.kind == SM_BL_TBUF_U) ? 1u : ((sl.kind == SM_BL_TBUF_I) ? 2u : 0u);
+                    if (rec->real_bview != VK_NULL_HANDLE && (rec->bl_tbuf_kind != exp_k || rec->bl_tbuf_idx == 0u)) return false;
+                    out.res_idx[sl.slot_idx] = (rec->real_bview != VK_NULL_HANDLE) ? rec->bl_tbuf_idx : 0u;
+                } else if (!sm_pack_img_res_slot(sl, rec, out.res_idx[sl.slot_idx])) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+    }
+    if (has_vs_bl) {
+        for (const auto& sl : pipe->vs_bindless_slots) {
+            if (sl.set >= 8u || !(eff_pmask & (1u << sl.set)) || sl.slot_idx >= SM_BINDLESS_MAX_UBOS) continue;
+            const SmDsResourceRec* rec = find_push_rec(sl.set, sl.binding);
+            if (sl.kind == SM_BL_UBO_BDA) {
+                if (!rec) {
+                    out.vs_ubo_lo[sl.slot_idx] = dlo_p; out.vs_ubo_hi[sl.slot_idx] = dhi_p;
+                    out.vs_ubo_cnt[sl.slot_idx] &= 0xFFFF0000u;
+                } else {
+                    if (rec->real_buf != VK_NULL_HANDLE && rec->bda_addr == 0) return false;
+                    if (!sm_pack_bda_ubo_addr(dev->rast.dummy_buf_bda, rec->bda_addr, rec->base_off,
+                                              rec->buf_size, rec->range, sl.min_bytes, true, sl.slot_idx, out))
+                        return false;
+                }
+            } else if (sl.kind == SM_BL_TBUF_F || sl.kind == SM_BL_TBUF_U || sl.kind == SM_BL_TBUF_I) {
+                uint8_t exp_k = (sl.kind == SM_BL_TBUF_U) ? 1u : ((sl.kind == SM_BL_TBUF_I) ? 2u : 0u);
+                uint32_t tidx = 0u;
+                if (rec && rec->real_bview != VK_NULL_HANDLE) {
+                    if (rec->bl_tbuf_kind != exp_k || rec->bl_tbuf_idx == 0u || rec->bl_tbuf_idx > 65535u) return false;
+                    tidx = rec->bl_tbuf_idx & 0xFFFFu;
+                }
+                out.vs_ubo_cnt[sl.slot_idx] = (out.vs_ubo_cnt[sl.slot_idx] & 0x0000FFFFu) | (tidx << 16u);
+            }
+        }
+    }
+    return true;
+}
+
+static inline bool sm_patch_bindless_dyn_slots(SmDevice* dev, const SmCommandBuffer* scb,
+                                               const SmCommandBuffer::SmMatCacheEntry& ce,
+                                               SmBindlessMatEntry& out) {
+    for (uint32_t di = 0; di < ce.dyn_count; ++di) {
+        const auto& d = ce.dyn[di];
+        uint64_t off = d.base_off;
+        if (d.bda_addr != 0 && (scb->gfx_set_mask & (1u << d.set)) && d.dyn_slot < scb->gfx_dyn_counts[d.set]) {
+            off += scb->gfx_dyn_offs[d.set][d.dyn_slot];
+        }
+        if (!sm_pack_bda_ubo_addr(dev->rast.dummy_buf_bda, d.bda_addr, off, d.buf_size, d.range,
+                                  d.min_bytes, d.is_vs != 0u, d.slot_idx, out))
+            return false;
+    }
+    return true;
+}
+
 bool sm_pack_bindless_mat_entry(SmDevice* dev, SmCommandBuffer* scb, const SmPipeline* pipe, SmBindlessMatEntry& out) {
     const bool has_fs_bl = (pipe && pipe->fs_bindless_ok && !pipe->fs_bindless_slots.empty());
     const bool has_vs_bl = (pipe && pipe->vs_bindless_ok && !pipe->vs_bindless_slots.empty());
@@ -17,7 +168,6 @@ bool sm_pack_bindless_mat_entry(SmDevice* dev, SmCommandBuffer* scb, const SmPip
     }
 
     // Opt 25.2/26.3: Lock-free per-CB 512-entry 8-Set + Push-Descriptor Dynamic-Offset-Aware Bindless Material Cache
-    // (covers sets 0..7 including vkCmdPushDescriptorSetKHR, survives unrelated w16 updates & frame boundaries!)
     uint32_t bl_smask = pipe->all_bindless_set_mask;
     bool can_mru = ((bl_smask & ~0xFFu) == 0u);
     uint64_t cur_dgen = dev->ds_destroy_gen.load(std::memory_order_acquire);
@@ -35,8 +185,6 @@ bool sm_pack_bindless_mat_entry(SmDevice* dev, SmCommandBuffer* scb, const SmPip
         if (!scb->mat_cache) {
             scb->mat_cache.reset(new SmCommandBuffer::SmMatCacheEntry[SmCommandBuffer::MAT_CACHE_SIZE]);
         }
-        // Opt 28.3: Hash ONLY (pipe, eff_smask, gfx_sets[], eff_pmask) — excluding gfx_push_gen[] so
-        // push-descriptor updates hit the cached non-push base entry and patch push slots 100% LOCK-FREE!
         uint64_t mh = (uint64_t)(uintptr_t)pipe ^ ((uint64_t)(eff_smask | (eff_pmask << 8u)) * 0x9e3779b97f4a7c15ULL);
         for (uint32_t s = 0; s < 8u; ++s) {
             if (eff_smask & (1u << s)) {
@@ -64,163 +212,16 @@ bool sm_pack_bindless_mat_entry(SmDevice* dev, SmCommandBuffer* scb, const SmPip
                 memcpy(&out, &ce.base_entry, copy_full_mat ? sizeof(SmBindlessMatEntry) : offsetof(SmBindlessMatEntry, vs_ubo_lo));
                 bool push_ok = true;
                 if (push_dirty) {
-                    const uint32_t dlo_p = (uint32_t)(dev->rast.dummy_buf_bda & 0xFFFFFFFFULL);
-                    const uint32_t dhi_p = (uint32_t)(dev->rast.dummy_buf_bda >> 32u);
-                    auto find_push_rec = [&](uint32_t set, uint32_t binding) -> const SmDsResourceRec* {
-                        const auto& pd = scb->gfx_push_descs[set];
-                        for (size_t k = 0; k < pd.writes.size() && k < pd.recs.size(); ++k) {
-                            if (pd.writes[k].dstBinding == binding && pd.writes[k].dstArrayElement == 0u) return &pd.recs[k];
-                        }
-                        return nullptr;
-                    };
-                    if (has_fs_bl) {
-                        for (const auto& sl : pipe->fs_bindless_slots) {
-                            if (sl.set >= 8u || !(eff_pmask & (1u << sl.set))) continue;
-                            const SmDsResourceRec* rec = find_push_rec(sl.set, sl.binding);
-                            if (sl.kind == SM_BL_UBO_BDA && sl.slot_idx < SM_BINDLESS_MAX_UBOS) {
-                                if (!rec) {
-                                    if (sl.min_bytes > 65536u) { push_ok = false; break; }
-                                    out.ubo_lo[sl.slot_idx] = dlo_p; out.ubo_hi[sl.slot_idx] = dhi_p; out.ubo_cnt[sl.slot_idx] = 0u;
-                                } else {
-                                    if (rec->real_buf != VK_NULL_HANDLE && rec->bda_addr == 0) { push_ok = false; break; }
-                                    uint64_t off = rec->base_off;
-                                    uint64_t avail = (rec->bda_addr != 0 && off < rec->buf_size) ? (rec->buf_size - off) : 0ULL;
-                                    if (rec->range != VK_WHOLE_SIZE && rec->range < avail) avail = rec->range;
-                                    uint64_t min_req = (sl.min_bytes > 0u) ? (uint64_t)sl.min_bytes : 16ULL;
-                                    bool valid_buf = (rec->bda_addr != 0 && avail >= min_req);
-                                    if (!valid_buf && ((sl.min_bytes > 0u && rec->bda_addr != 0) || sl.min_bytes > 65536u)) { push_ok = false; break; }
-                                    uint64_t addr = valid_buf ? (rec->bda_addr + off) : dev->rast.dummy_buf_bda;
-                                    uint32_t cnt16 = valid_buf ? (uint32_t)std::min<uint64_t>(avail >> 4u, 0x3FFFFFFFu) : 0u;
-                                    out.ubo_lo[sl.slot_idx]  = (uint32_t)(addr & 0xFFFFFFFFULL);
-                                    out.ubo_hi[sl.slot_idx]  = (uint32_t)(addr >> 32u);
-                                    out.ubo_cnt[sl.slot_idx] = cnt16;
-                                }
-                            } else if (sl.kind == SM_BL_SSBO_BDA && sl.slot_idx < SM_BINDLESS_MAX_UBOS) {
-                                if (!rec || rec->real_buf == VK_NULL_HANDLE || rec->bda_addr == 0 ||
-                                    sl.dyn_slot != 0xFFFFFFFFu || rec->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
-                                    push_ok = false; break;
-                                }
-                                uint64_t off = rec->base_off;
-                                uint64_t avail = (off < rec->buf_size) ? (rec->buf_size - off) : 0ULL;
-                                if (rec->range != VK_WHOLE_SIZE && rec->range < avail) avail = rec->range;
-                                uint64_t min_req = std::max<uint64_t>(4ULL, (uint64_t)sl.min_bytes);
-                                if (avail < min_req) { push_ok = false; break; }
-                                uint64_t addr = rec->bda_addr + off;
-                                out.ubo_lo[sl.slot_idx]  = (uint32_t)(addr & 0xFFFFFFFFULL);
-                                out.ubo_hi[sl.slot_idx]  = (uint32_t)(addr >> 32u);
-                                out.ubo_cnt[sl.slot_idx] = (uint32_t)std::min<uint64_t>(avail >> 2u, 0x3FFFFFFFu);
-                            } else if (sl.slot_idx < SM_BINDLESS_MAX_RES) {
-                                if (!rec) {
-                                    if (sl.kind == SM_BL_SAMPLER) { push_ok = false; break; }
-                                    out.res_idx[sl.slot_idx] = 0u;
-                                } else if (sl.kind == SM_BL_COMBINED_2D) {
-                                    if (rec->real_view != VK_NULL_HANDLE && rec->bl_tex_idx == 0u) { push_ok = false; break; }
-                                    out.res_idx[sl.slot_idx] = rec->bl_tex_idx;
-                                } else if (sl.kind == SM_BL_IMG_2D) {
-                                    if (rec->real_view != VK_NULL_HANDLE && rec->bl_img_idx == 0u) { push_ok = false; break; }
-                                    out.res_idx[sl.slot_idx] = rec->bl_img_idx;
-                                } else if (sl.kind == SM_BL_IMG_3D) {
-                                    if (rec->real_view != VK_NULL_HANDLE && rec->bl_img3d_idx == 0u) { push_ok = false; break; }
-                                    out.res_idx[sl.slot_idx] = rec->bl_img3d_idx;
-                                } else if (sl.kind == SM_BL_IMG_CUBE) {
-                                    if (rec->real_view != VK_NULL_HANDLE && rec->bl_cube_idx == 0u) { push_ok = false; break; }
-                                    out.res_idx[sl.slot_idx] = rec->bl_cube_idx;
-                                } else if (sl.kind == SM_BL_IMG_CUBEARR) {
-                                    if (rec->real_view != VK_NULL_HANDLE && rec->bl_cubearr_idx == 0u) { push_ok = false; break; }
-                                    out.res_idx[sl.slot_idx] = rec->bl_cubearr_idx;
-                                } else if (sl.kind == SM_BL_UIMG_3D) {
-                                    if (rec->real_view != VK_NULL_HANDLE && rec->bl_uimg3d_idx == 0u) { push_ok = false; break; }
-                                    out.res_idx[sl.slot_idx] = rec->bl_uimg3d_idx;
-                                } else if (sl.kind == SM_BL_UIMG_2D) {
-                                    if (rec->real_view != VK_NULL_HANDLE && rec->bl_uimg2d_idx == 0u) { push_ok = false; break; }
-                                    out.res_idx[sl.slot_idx] = rec->bl_uimg2d_idx;
-                                } else if (sl.kind == SM_BL_IMG_2DARR) {
-                                    if (rec->real_view != VK_NULL_HANDLE && rec->bl_img2darr_idx == 0u) { push_ok = false; break; }
-                                    out.res_idx[sl.slot_idx] = rec->bl_img2darr_idx;
-                                } else if (sl.kind == SM_BL_SAMPLER) {
-                                    if (rec->bl_samp_idx == 0u) { push_ok = false; break; }
-                                    out.res_idx[sl.slot_idx] = rec->bl_samp_idx;
-                                } else if (sl.kind == SM_BL_TBUF_F || sl.kind == SM_BL_TBUF_U || sl.kind == SM_BL_TBUF_I) {
-                                    uint8_t exp_k = (sl.kind == SM_BL_TBUF_U) ? 1u : ((sl.kind == SM_BL_TBUF_I) ? 2u : 0u);
-                                    if (rec->real_bview != VK_NULL_HANDLE && (rec->bl_tbuf_kind != exp_k || rec->bl_tbuf_idx == 0u)) { push_ok = false; break; }
-                                    out.res_idx[sl.slot_idx] = (rec->real_bview != VK_NULL_HANDLE) ? rec->bl_tbuf_idx : 0u;
-                                } else {
-                                    push_ok = false; break;
-                                }
-                            } else {
-                                push_ok = false; break;
-                            }
-                        }
-                    }
-                    if (push_ok && has_vs_bl) {
-                        for (const auto& sl : pipe->vs_bindless_slots) {
-                            if (sl.set >= 8u || !(eff_pmask & (1u << sl.set)) || sl.slot_idx >= SM_BINDLESS_MAX_UBOS) continue;
-                            const SmDsResourceRec* rec = find_push_rec(sl.set, sl.binding);
-                            if (sl.kind == SM_BL_UBO_BDA) {
-                                if (!rec) {
-                                    out.vs_ubo_lo[sl.slot_idx] = dlo_p; out.vs_ubo_hi[sl.slot_idx] = dhi_p;
-                                    out.vs_ubo_cnt[sl.slot_idx] &= 0xFFFF0000u;
-                                } else {
-                                    if (rec->real_buf != VK_NULL_HANDLE && rec->bda_addr == 0) { push_ok = false; break; }
-                                    uint64_t off = rec->base_off;
-                                    uint64_t avail = (rec->bda_addr != 0 && off < rec->buf_size) ? (rec->buf_size - off) : 0ULL;
-                                    if (rec->range != VK_WHOLE_SIZE && rec->range < avail) avail = rec->range;
-                                    uint64_t min_req = (sl.min_bytes > 0u) ? (uint64_t)sl.min_bytes : 16ULL;
-                                    bool valid_buf = (rec->bda_addr != 0 && avail >= min_req);
-                                    if (!valid_buf && ((sl.min_bytes > 0u && rec->bda_addr != 0) || sl.min_bytes > 65536u)) { push_ok = false; break; }
-                                    uint64_t addr = valid_buf ? (rec->bda_addr + off) : dev->rast.dummy_buf_bda;
-                                    uint32_t cnt16 = valid_buf ? (uint32_t)std::min<uint64_t>(avail >> 4u, 0xFFFFu) : 0u;
-                                    out.vs_ubo_lo[sl.slot_idx]  = (uint32_t)(addr & 0xFFFFFFFFULL);
-                                    out.vs_ubo_hi[sl.slot_idx]  = (uint32_t)(addr >> 32u);
-                                    out.vs_ubo_cnt[sl.slot_idx] = (out.vs_ubo_cnt[sl.slot_idx] & 0xFFFF0000u) | cnt16;
-                                }
-                            } else if (sl.kind == SM_BL_TBUF_F || sl.kind == SM_BL_TBUF_U || sl.kind == SM_BL_TBUF_I) {
-                                uint8_t exp_k = (sl.kind == SM_BL_TBUF_U) ? 1u : ((sl.kind == SM_BL_TBUF_I) ? 2u : 0u);
-                                uint32_t tidx = 0u;
-                                if (rec && rec->real_bview != VK_NULL_HANDLE) {
-                                    if (rec->bl_tbuf_kind != exp_k || rec->bl_tbuf_idx == 0u || rec->bl_tbuf_idx > 65535u) { push_ok = false; break; }
-                                    tidx = rec->bl_tbuf_idx & 0xFFFFu;
-                                }
-                                out.vs_ubo_cnt[sl.slot_idx] = (out.vs_ubo_cnt[sl.slot_idx] & 0x0000FFFFu) | (tidx << 16u);
-                            }
-                        }
-                    }
+                    push_ok = sm_patch_bindless_push_dirty(dev, scb, pipe, eff_pmask, has_fs_bl, has_vs_bl, out);
                     if (push_ok) {
                         for (uint32_t s = 0; s < 8u; ++s)
                             if (eff_pmask & (1u << s)) ce.push_gens[s] = scb->gfx_push_gen[s];
                         memcpy(&ce.base_entry, &out, copy_full_mat ? sizeof(SmBindlessMatEntry) : offsetof(SmBindlessMatEntry, vs_ubo_lo));
                     }
                 }
-                if (push_ok) {
-                    bool dyn_ok = true;
-                    for (uint32_t di = 0; di < ce.dyn_count; ++di) {
-                        const auto& d = ce.dyn[di];
-                        uint64_t off = d.base_off;
-                        if (d.bda_addr != 0 && (scb->gfx_set_mask & (1u << d.set)) && d.dyn_slot < scb->gfx_dyn_counts[d.set]) {
-                            off += scb->gfx_dyn_offs[d.set][d.dyn_slot];
-                        }
-                        uint64_t avail = (d.bda_addr != 0 && off < d.buf_size) ? (d.buf_size - off) : 0ULL;
-                        if (d.range != VK_WHOLE_SIZE && d.range < avail) avail = d.range;
-                        uint64_t min_req = (d.min_bytes > 0u) ? (uint64_t)d.min_bytes : 16ULL;
-                        bool valid_buf = (d.bda_addr != 0 && avail >= min_req);
-                        if (!valid_buf && ((d.min_bytes > 0u && d.bda_addr != 0) || d.min_bytes > 65536u)) { dyn_ok = false; break; }
-                        uint64_t addr  = valid_buf ? (d.bda_addr + off) : dev->rast.dummy_buf_bda;
-                        if (!d.is_vs) {
-                            uint32_t cnt16 = valid_buf ? (uint32_t)std::min<uint64_t>(avail >> 4u, 0x3FFFFFFFu) : 0u;
-                            out.ubo_lo[d.slot_idx]  = (uint32_t)(addr & 0xFFFFFFFFULL);
-                            out.ubo_hi[d.slot_idx]  = (uint32_t)(addr >> 32u);
-                            out.ubo_cnt[d.slot_idx] = cnt16;
-                        } else {
-                            uint32_t cnt16 = valid_buf ? (uint32_t)std::min<uint64_t>(avail >> 4u, 0xFFFFu) : 0u;
-                            out.vs_ubo_lo[d.slot_idx]  = (uint32_t)(addr & 0xFFFFFFFFULL);
-                            out.vs_ubo_hi[d.slot_idx]  = (uint32_t)(addr >> 32u);
-                            out.vs_ubo_cnt[d.slot_idx] = (out.vs_ubo_cnt[d.slot_idx] & 0xFFFF0000u) | cnt16;
-                        }
-                    }
-                    if (dyn_ok) {
-                        if (g_sm_cpu_prof_env) g_sm_cpu_prof.mat_hit_n.fetch_add(1, std::memory_order_relaxed);
-                        return true;
-                    }
+                if (push_ok && sm_patch_bindless_dyn_slots(dev, scb, ce, out)) {
+                    if (g_sm_cpu_prof_env) g_sm_cpu_prof.mat_hit_n.fetch_add(1, std::memory_order_relaxed);
+                    return true;
                 }
             }
         }
@@ -323,27 +324,6 @@ bool sm_pack_bindless_mat_entry(SmDevice* dev, SmCommandBuffer* scb, const SmPip
                 }
                 if (rec->real_view != VK_NULL_HANDLE && tidx == 0u) { ok = false; break; }
                 out.res_idx[sl.slot_idx] = tidx;
-            } else if (sl.kind == SM_BL_IMG_2D && sl.slot_idx < SM_BINDLESS_MAX_RES) {
-                if (rec->real_view != VK_NULL_HANDLE && rec->bl_img_idx == 0u) { ok = false; break; }
-                out.res_idx[sl.slot_idx] = rec->bl_img_idx;
-            } else if (sl.kind == SM_BL_IMG_3D && sl.slot_idx < SM_BINDLESS_MAX_RES) {
-                if (rec->real_view != VK_NULL_HANDLE && rec->bl_img3d_idx == 0u) { ok = false; break; }
-                out.res_idx[sl.slot_idx] = rec->bl_img3d_idx;
-            } else if (sl.kind == SM_BL_IMG_CUBE && sl.slot_idx < SM_BINDLESS_MAX_RES) {
-                if (rec->real_view != VK_NULL_HANDLE && rec->bl_cube_idx == 0u) { ok = false; break; }
-                out.res_idx[sl.slot_idx] = rec->bl_cube_idx;
-            } else if (sl.kind == SM_BL_IMG_CUBEARR && sl.slot_idx < SM_BINDLESS_MAX_RES) {
-                if (rec->real_view != VK_NULL_HANDLE && rec->bl_cubearr_idx == 0u) { ok = false; break; }
-                out.res_idx[sl.slot_idx] = rec->bl_cubearr_idx;
-            } else if (sl.kind == SM_BL_UIMG_3D && sl.slot_idx < SM_BINDLESS_MAX_RES) {
-                if (rec->real_view != VK_NULL_HANDLE && rec->bl_uimg3d_idx == 0u) { ok = false; break; }
-                out.res_idx[sl.slot_idx] = rec->bl_uimg3d_idx;
-            } else if (sl.kind == SM_BL_UIMG_2D && sl.slot_idx < SM_BINDLESS_MAX_RES) {
-                if (rec->real_view != VK_NULL_HANDLE && rec->bl_uimg2d_idx == 0u) { ok = false; break; }
-                out.res_idx[sl.slot_idx] = rec->bl_uimg2d_idx;
-            } else if (sl.kind == SM_BL_IMG_2DARR && sl.slot_idx < SM_BINDLESS_MAX_RES) {
-                if (rec->real_view != VK_NULL_HANDLE && rec->bl_img2darr_idx == 0u) { ok = false; break; }
-                out.res_idx[sl.slot_idx] = rec->bl_img2darr_idx;
             } else if (sl.kind == SM_BL_SAMPLER && sl.slot_idx < SM_BINDLESS_MAX_RES) {
                 uint32_t sidx = rec->bl_samp_idx;
                 VkSampler isamp = VK_NULL_HANDLE;
@@ -363,8 +343,6 @@ bool sm_pack_bindless_mat_entry(SmDevice* dev, SmCommandBuffer* scb, const SmPip
                     if (rec->bl_tbuf_kind == exp_k && rec->bl_tbuf_idx != 0u) {
                         tidx = rec->bl_tbuf_idx;
                     } else {
-                        // Cross-type texel buffer view (e.g. D3D11/DXVK untyped R32_SFLOAT read via usamplerBuffer + uintBitsToFloat):
-                        // lazily register into binding (7 + exp_k) so bindless matches direct descriptor semantics!
                         if (!lk.owns_lock()) lk.lock();
                         tidx = sm_bindless_reg_tbuf_kind_locked(dev, rec->real_bview, exp_k);
                     }
@@ -385,16 +363,10 @@ bool sm_pack_bindless_mat_entry(SmDevice* dev, SmCommandBuffer* scb, const SmPip
                         off += scb->gfx_dyn_offs[sl.set][sl.dyn_slot];
                     }
                 }
-                uint64_t avail = (rec->bda_addr != 0 && off < rec->buf_size) ? (rec->buf_size - off) : 0ULL;
-                if (rec->range != VK_WHOLE_SIZE && rec->range < avail) avail = rec->range;
-                uint64_t min_req = (sl.min_bytes > 0u) ? (uint64_t)sl.min_bytes : 16ULL;
-                bool valid_buf = (rec->bda_addr != 0 && avail >= min_req);
-                if (!valid_buf && ((sl.min_bytes > 0u && rec->bda_addr != 0) || sl.min_bytes > 65536u)) { ok = false; break; }
-                uint64_t addr  = valid_buf ? (rec->bda_addr + off) : dev->rast.dummy_buf_bda;
-                uint32_t cnt16 = valid_buf ? (uint32_t)std::min<uint64_t>(avail >> 4u, 0x3FFFFFFFu) : 0u;
-                out.ubo_lo[sl.slot_idx]  = (uint32_t)(addr & 0xFFFFFFFFULL);
-                out.ubo_hi[sl.slot_idx]  = (uint32_t)(addr >> 32u);
-                out.ubo_cnt[sl.slot_idx] = cnt16;
+                if (!sm_pack_bda_ubo_addr(dev->rast.dummy_buf_bda, rec->bda_addr, off, rec->buf_size,
+                                          rec->range, sl.min_bytes, false, sl.slot_idx, out)) {
+                    ok = false; break;
+                }
             } else if (sl.kind == SM_BL_SSBO_BDA && sl.slot_idx < SM_BINDLESS_MAX_UBOS) {
                 if (rec->real_buf == VK_NULL_HANDLE || rec->bda_addr == 0) { ok = false; break; }
                 if (rec->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC && sl.dyn_slot == 0xFFFFFFFFu) { ok = false; break; }
@@ -405,14 +377,11 @@ bool sm_pack_bindless_mat_entry(SmDevice* dev, SmCommandBuffer* scb, const SmPip
                         off += scb->gfx_dyn_offs[sl.set][sl.dyn_slot];
                     }
                 }
-                uint64_t avail = (off < rec->buf_size) ? (rec->buf_size - off) : 0ULL;
-                if (rec->range != VK_WHOLE_SIZE && rec->range < avail) avail = rec->range;
-                uint64_t min_req = std::max<uint64_t>(4ULL, (uint64_t)sl.min_bytes);
-                if (avail < min_req) { ok = false; break; }
-                uint64_t addr = rec->bda_addr + off;
-                out.ubo_lo[sl.slot_idx]  = (uint32_t)(addr & 0xFFFFFFFFULL);
-                out.ubo_hi[sl.slot_idx]  = (uint32_t)(addr >> 32u);
-                out.ubo_cnt[sl.slot_idx] = (uint32_t)std::min<uint64_t>(avail >> 2u, 0x3FFFFFFFu);
+                if (!sm_pack_bda_ssbo_addr(rec->bda_addr, off, rec->buf_size, rec->range, sl.min_bytes, sl.slot_idx, out)) {
+                    ok = false; break;
+                }
+            } else if (sl.slot_idx < SM_BINDLESS_MAX_RES) {
+                if (!sm_pack_img_res_slot(sl, rec, out.res_idx[sl.slot_idx])) { ok = false; break; }
             }
         }
     }
@@ -435,16 +404,10 @@ bool sm_pack_bindless_mat_entry(SmDevice* dev, SmCommandBuffer* scb, const SmPip
                         off += scb->gfx_dyn_offs[sl.set][sl.dyn_slot];
                     }
                 }
-                uint64_t avail = (rec->bda_addr != 0 && off < rec->buf_size) ? (rec->buf_size - off) : 0ULL;
-                if (rec->range != VK_WHOLE_SIZE && rec->range < avail) avail = rec->range;
-                uint64_t min_req = (sl.min_bytes > 0u) ? (uint64_t)sl.min_bytes : 16ULL;
-                bool valid_buf = (rec->bda_addr != 0 && avail >= min_req);
-                if (!valid_buf && ((sl.min_bytes > 0u && rec->bda_addr != 0) || sl.min_bytes > 65536u)) { ok = false; break; }
-                uint64_t addr  = valid_buf ? (rec->bda_addr + off) : dev->rast.dummy_buf_bda;
-                uint32_t cnt16 = valid_buf ? (uint32_t)std::min<uint64_t>(avail >> 4u, 0xFFFFu) : 0u;
-                out.vs_ubo_lo[sl.slot_idx]  = (uint32_t)(addr & 0xFFFFFFFFULL);
-                out.vs_ubo_hi[sl.slot_idx]  = (uint32_t)(addr >> 32u);
-                out.vs_ubo_cnt[sl.slot_idx] = (out.vs_ubo_cnt[sl.slot_idx] & 0xFFFF0000u) | cnt16;
+                if (!sm_pack_bda_ubo_addr(dev->rast.dummy_buf_bda, rec->bda_addr, off, rec->buf_size,
+                                          rec->range, sl.min_bytes, true, sl.slot_idx, out)) {
+                    ok = false; break;
+                }
             } else if (sl.kind == SM_BL_TBUF_F || sl.kind == SM_BL_TBUF_U || sl.kind == SM_BL_TBUF_I) {
                 uint8_t exp_k = (sl.kind == SM_BL_TBUF_U) ? 1u : ((sl.kind == SM_BL_TBUF_I) ? 2u : 0u);
                 uint32_t raw_tidx = 0u;

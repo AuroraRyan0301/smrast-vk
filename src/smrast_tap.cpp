@@ -201,10 +201,11 @@ static bool ensure_id_pipeline_locked(SmDevice* dev) {
     if (!ensure_staging_locked(dev)) return false;
 
     std::string spv_path;
-    if (const char* sd = getenv("SMRAST_SHADER_DIR"); sd && *sd)
-        spv_path = std::string(sd) + "/smrast_tap_id.comp.spv";
+    const std::string& sd = sm_config().shader_dir;
+    if (!sd.empty())
+        spv_path = sd + "/smrast_tap_id.comp.spv";
     else
-        spv_path = "/workspace/smrast-vk/build/smrast_tap_id.comp.spv";
+        spv_path = "./build/smrast_tap_id.comp.spv";
     FILE* f = fopen(spv_path.c_str(), "rb");
     if (!f) {
         fprintf(stderr, "[SmTap] WARN: cannot open %s (draw_id export disabled)\n", spv_path.c_str());
@@ -479,23 +480,57 @@ uint64_t sm_tap_hash_spv(const uint32_t* words, size_t count) {
     return h;
 }
 
+namespace {
+
+struct SmTapConfig {
+    std::string dir;
+    bool continuous = false;
+    uint64_t auto_probe_frame = 0;
+    int32_t preui_rp = -1;
+    int32_t gbuf_rp = -1;
+    uint64_t preui_first_fs = 0;
+    std::string skip_fs_csv;
+    std::string skip_vs_csv;
+    std::string skip_vb0_csv;
+};
+
+static SmTapConfig sm_tap_load_config() {
+    SmTapConfig cfg{};
+    auto env_str = [](const char* k) -> const char* {
+        const char* v = getenv(k);
+        return (v && *v) ? v : nullptr;
+    };
+    if (const char* d = env_str("SMRAST_TAP_DIR")) cfg.dir = d;
+    if (const char* s = env_str("SMRAST_TAP_CONTINUOUS")) cfg.continuous = (atoi(s) != 0);
+    if (const char* s = env_str("SMRAST_TAP_AUTO_PROBE_FRAME")) cfg.auto_probe_frame = strtoull(s, nullptr, 10);
+    if (const char* s = env_str("SMRAST_TAP_PREUI_RP")) cfg.preui_rp = atoi(s);
+    if (const char* s = env_str("SMRAST_TAP_GBUF_RP")) cfg.gbuf_rp = atoi(s);
+    if (const char* s = env_str("SMRAST_TAP_PREUI_FS")) cfg.preui_first_fs = strtoull(s, nullptr, 16);
+    if (const char* s = env_str("SMRAST_TAP_SKIP_FS")) cfg.skip_fs_csv = s;
+    if (const char* s = env_str("SMRAST_TAP_SKIP_VS")) cfg.skip_vs_csv = s;
+    if (const char* s = env_str("SMRAST_TAP_SKIP_VB0")) cfg.skip_vb0_csv = s;
+    return cfg;
+}
+
+} // namespace
+
 void sm_tap_init_env() {
     std::lock_guard<std::mutex> lk(g_tap.mtx);
     if (g_tap.inited) return;
     g_tap.inited = true;
-    const char* d = getenv("SMRAST_TAP_DIR");
-    if (!d || !*d) return;
-    g_tap.dir = d;
+    const SmTapConfig cfg = sm_tap_load_config();
+    if (cfg.dir.empty()) return;
+    g_tap.dir = cfg.dir;
     mkdir(g_tap.dir.c_str(), 0755);
     g_sm_tap_enabled = true;
-    if (const char* s = getenv("SMRAST_TAP_CONTINUOUS")) g_tap.continuous = (atoi(s) != 0);
-    if (const char* s = getenv("SMRAST_TAP_AUTO_PROBE_FRAME")) g_tap.auto_probe_frame = strtoull(s, nullptr, 10);
-    if (const char* s = getenv("SMRAST_TAP_PREUI_RP")) g_tap.preui_rp = atoi(s);
-    if (const char* s = getenv("SMRAST_TAP_GBUF_RP")) g_tap.gbuf_rp = atoi(s);
-    if (const char* s = getenv("SMRAST_TAP_PREUI_FS")) g_tap.preui_first_fs = strtoull(s, nullptr, 16);
-    parse_hex_set(getenv("SMRAST_TAP_SKIP_FS"), g_tap.skip_fs);
-    parse_hex_set(getenv("SMRAST_TAP_SKIP_VS"), g_tap.skip_vs);
-    parse_hex_set(getenv("SMRAST_TAP_SKIP_VB0"), g_tap.skip_vb0);
+    g_tap.continuous = cfg.continuous;
+    g_tap.auto_probe_frame = cfg.auto_probe_frame;
+    g_tap.preui_rp = cfg.preui_rp;
+    g_tap.gbuf_rp = cfg.gbuf_rp;
+    g_tap.preui_first_fs = cfg.preui_first_fs;
+    parse_hex_set(cfg.skip_fs_csv.c_str(), g_tap.skip_fs);
+    parse_hex_set(cfg.skip_vs_csv.c_str(), g_tap.skip_vs);
+    parse_hex_set(cfg.skip_vb0_csv.c_str(), g_tap.skip_vb0);
     if (g_tap.continuous) g_sm_tap_mode.store(2, std::memory_order_release);
     fprintf(stderr, "[SmTap] Enabled dir=%s continuous=%d auto_probe_frame=%llu preui_rp=%d preui_fs=0x%llx gbuf_rp=%d skip_fs=%zu skip_vs=%zu skip_vb0=%zu\n",
             g_tap.dir.c_str(), (int)g_tap.continuous, (unsigned long long)g_tap.auto_probe_frame,

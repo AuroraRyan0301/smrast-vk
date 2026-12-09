@@ -19,6 +19,14 @@ jobs:
       - name: Run GPU-Free Unit Tests (ASan + UBSan)
         run: make test-unit-asan
 
+      - name: Run GPU-Free Unit Tests (Production No-Internal-Knobs Build)
+        run: |
+          g++ -O2 -std=c++17 -DSMRAST_ENABLE_INTERNAL_KNOBS=0 -Wall -Wextra -Werror -Wno-unused-const-variable \
+            -Iinclude -Itests tests/test_unit.cpp src/smrast_config.cpp src/smrast_batch_plan.cpp \
+            src/smrast_dispatch.cpp src/smrast_caps_profile.cpp src/smrast_spirv_ir.cpp \
+            -o build/test_unit_noknobs
+          ./build/test_unit_noknobs
+
   build:
     runs-on: ubuntu-24.04
     needs: unit-tests
@@ -40,11 +48,8 @@ jobs:
             libx11-dev \
             libxext-dev
 
-      - name: Build SmRast-VK ICD, CallLog Layer, Compute Shaders & Benchmarks
-        run: make -j$(nproc)
-
-      - name: Build Stand-Alone CallLog Replay Tool
-        run: make -j$(nproc) build/smrast_replay
+      - name: Build Core ICD, Optional Tools & Benchmarks
+        run: make -j$(nproc) all
 
       - name: Verify Artifacts
         run: |

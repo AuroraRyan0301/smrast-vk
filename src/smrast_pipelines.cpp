@@ -1,5 +1,6 @@
 // smrast_pipelines.cpp — Pipeline layouts, RenderPass, Framebuffer, PipelineCache & Shader Lowering
 #include "smrast_icd_internal.h"
+#include "smrast_spirv_defs.h"
 
 VKAPI_ATTR VkResult VKAPI_CALL sm_CreatePipelineLayout(VkDevice d, const VkPipelineLayoutCreateInfo* ci, const VkAllocationCallbacks*, VkPipelineLayout* out) {
     if (!d || !ci || !out) return VK_ERROR_INITIALIZATION_FAILED;
@@ -1217,6 +1218,468 @@ uint32_t sm_encode_blend_op(VkBlendOp op) {
     }
 }
 
+static bool sm_create_stage_compute_pipe(SmDevice* dev, const std::vector<uint32_t>& spv,
+                                         const VkSpecializationInfo* spec, VkPipelineLayout layout,
+                                         const char* stage_name, VkPipeline* out_pipe) {
+    VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, spv.size() * 4, spv.data()};
+    VkShaderModule csm = VK_NULL_HANDLE;
+    VkResult mr = dev->fn.CreateShaderModule(dev->real_dev, &smci, nullptr, &csm);
+    if (mr != VK_SUCCESS || csm == VK_NULL_HANDLE) {
+        fprintf(stderr, "[SmRast] %s CreateShaderModule failed: %d\n", stage_name, mr);
+        return false;
+    }
+    VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, csm, "main", spec},
+        layout, VK_NULL_HANDLE, -1};
+    VkResult r = dev->fn.CreateComputePipelines(dev->real_dev, dev->internal_pipe_cache, 1, &cpci, nullptr, out_pipe);
+    dev->fn.DestroyShaderModule(dev->real_dev, csm, nullptr);
+    if (r == VK_SUCCESS) {
+        sm_note_pcache_dirty(dev);
+        return true;
+    }
+    fprintf(stderr, "[SmRast] %s CreateComputePipelines failed: %d\n", stage_name, r);
+    return false;
+}
+
+static bool sm_compile_gfx_vs_stage(SmDevice* dev, SmPipeline* sp, const SmPendingGfxCompile& P,
+                                    const std::vector<uint32_t>* vs_spv_ptr, const VkSpecializationInfo* vs_spec,
+                                    SmVsLowerMeta& vs_meta) {
+    if (!vs_spv_ptr) return true;
+    std::vector<uint32_t> vs_comp_spv;
+    std::string err;
+    static const bool kNoVsBda = (sm_config().no_vs_bda);
+    static const bool kNoVsTbuf = (sm_config().no_vs_tbuf);
+    bool enable_vs_bda = !kNoVsBda && dev->has_bda && dev->rast.has_bindless &&
+                         (sm_get_raster_path_mode() != SmRasterPathMode::REFERENCE);
+    bool enable_vs_tbuf = !kNoVsTbuf && enable_vs_bda && dev->rast.has_bindless_tbuf;
+    if (!sm_lower_vertex_spirv(*vs_spv_ptr, sp->vtx_input, vs_spec, sp->layout->sm_set_index, vs_comp_spv, err, &vs_meta,
+                               P.pipe_dyn_ubos.empty() ? nullptr : &P.pipe_dyn_ubos, enable_vs_bda, enable_vs_tbuf)) {
+        fprintf(stderr, "[SmRast] VS lowering failed: %s\n", err.c_str());
+        return false;
+    }
+    sp->vs_writes_point_size   = vs_meta.writes_point_size;
+    sp->vs_writes_prim_vrs     = vs_meta.writes_prim_vrs;
+    sp->vs_writes_clip_dist    = vs_meta.writes_clip_dist;
+    sp->vs_writes_cull_dist    = vs_meta.writes_cull_dist;
+    sp->vs_clip_count          = vs_meta.clip_count;
+    sp->vs_cull_count          = vs_meta.cull_count;
+    sp->vs_stage_clip_count    = vs_meta.writes_clip_dist ? vs_meta.clip_count : 0u;
+    sp->vs_out_stride_vec4     = vs_meta.stride_vec4;
+    sp->vs_uses_push_constants = vs_meta.uses_push_constants;
+    sp->vs_batched_push_ok     = vs_meta.batched_push_ok;
+    sp->vs_batched_dyn_ubo_ok  = vs_meta.batched_dyn_ubo_ok;
+    sp->vs_dyn_ubo_set         = vs_meta.dyn_ubo_set;
+    sp->vs_dyn_ubo_binding     = vs_meta.dyn_ubo_binding;
+    sp->vs_dyn_ubo_slot        = vs_meta.dyn_ubo_slot;
+    sp->vs_used_set_mask       = vs_meta.used_set_mask;
+    sp->vs_bindless_ok         = vs_meta.vs_bindless_ok;
+    sp->vs_uses_bindless_heap  = vs_meta.vs_uses_bindless_heap;
+    sp->vs_reads_img           = vs_meta.vs_reads_img;
+    sp->vs_has_side_effects    = vs_meta.vs_has_side_effects;
+    sp->vs_bindless_set_mask   = vs_meta.vs_bindless_set_mask;
+    sp->vs_bindless_slots      = std::move(vs_meta.vs_bindless_slots);
+
+    VkPipelineLayout use_vs_layout = sp->layout->sm_vs_layout;
+    SmVsPipeKey vp_key{};
+    bool can_dedup_vs = (dev->empty_dsl != VK_NULL_HANDLE);
+    if (can_dedup_vs) {
+        SmVsLayoutKey lk_key{};
+        lk_key.sm_set_index = sp->layout->sm_set_index;
+        lk_key.uses_bindless_heap = (vs_meta.vs_uses_bindless_heap && dev->rast.has_bindless && dev->rast.bindless_dsl != VK_NULL_HANDLE && sp->layout->sm_set_index < 15u);
+        if (vs_meta.uses_push_constants && !sp->layout->push_ranges.empty()) {
+            lk_key.push_off  = sp->layout->push_ranges[0].offset;
+            lk_key.push_size = sp->layout->push_ranges[0].size;
+        }
+        lk_key.dsl_ids.resize(sp->layout->app_dsls.size(), 0ULL);
+        std::vector<VkDescriptorSetLayout> canon_dsls(sp->layout->app_dsls.size() + 1u);
+        {
+            std::lock_guard<std::mutex> lk(dev->mtx);
+            for (size_t s = 0; s < sp->layout->app_dsls.size(); ++s) {
+                bool used = (s < 32u) && ((vs_meta.used_set_mask & (1u << s)) != 0u);
+                if (used && sp->layout->app_dsls[s] != VK_NULL_HANDLE) {
+                    auto it = dev->dsl_id_map.find(sp->layout->app_dsls[s]);
+                    lk_key.dsl_ids[s] = (it != dev->dsl_id_map.end()) ? it->second : ((uint64_t)(uintptr_t)sp->layout->app_dsls[s] | (1ULL << 63u));
+                    canon_dsls[s] = sp->layout->app_dsls[s];
+                } else {
+                    lk_key.dsl_ids[s] = 0ULL;
+                    canon_dsls[s] = dev->empty_dsl;
+                }
+            }
+            canon_dsls[sp->layout->app_dsls.size()] = dev->rast.vs_int_dsl;
+            if (lk_key.uses_bindless_heap) canon_dsls.push_back(dev->rast.bindless_dsl);
+            auto lit = dev->vs_layout_cache.find(lk_key);
+            if (lit != dev->vs_layout_cache.end()) {
+                use_vs_layout = lit->second;
+            } else {
+                VkPushConstantRange pr{VK_SHADER_STAGE_COMPUTE_BIT, lk_key.push_off, lk_key.push_size};
+                VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0,
+                    (uint32_t)canon_dsls.size(), canon_dsls.data(),
+                    lk_key.push_size > 0 ? 1u : 0u, lk_key.push_size > 0 ? &pr : nullptr};
+                VkPipelineLayout new_pl = VK_NULL_HANDLE;
+                if (dev->fn.CreatePipelineLayout(dev->real_dev, &lci, nullptr, &new_pl) == VK_SUCCESS && new_pl != VK_NULL_HANDLE) {
+                    dev->vs_layout_cache.emplace(std::move(lk_key), new_pl);
+                    use_vs_layout = new_pl;
+                } else {
+                    can_dedup_vs = false;
+                }
+            }
+        }
+        if (can_dedup_vs) {
+            sp->vs_canon_layout = use_vs_layout;
+            vp_key.layout = use_vs_layout;
+            vp_key.spv = vs_comp_spv;
+            if (vs_spec && vs_spec->mapEntryCount > 0 && vs_spec->pMapEntries) {
+                size_t mb = vs_spec->mapEntryCount * sizeof(VkSpecializationMapEntry);
+                vp_key.spec_blob.resize(mb + vs_spec->dataSize);
+                memcpy(vp_key.spec_blob.data(), vs_spec->pMapEntries, mb);
+                if (vs_spec->dataSize > 0 && vs_spec->pData)
+                    memcpy(vp_key.spec_blob.data() + mb, vs_spec->pData, vs_spec->dataSize);
+            }
+            std::lock_guard<std::mutex> lk(dev->mtx);
+            auto pit = dev->vs_pipe_cache.find(vp_key);
+            if (pit != dev->vs_pipe_cache.end()) {
+                sp->vs_comp_pipe = pit->second;
+                sp->vs_pipe_cached = true;
+                dev->vs_pipe_cache_hits++;
+            }
+        }
+    }
+    if (!sp->vs_comp_pipe) {
+        if (!sm_create_stage_compute_pipe(dev, vs_comp_spv, vs_spec, use_vs_layout, "VS", &sp->vs_comp_pipe))
+            return false;
+        if (can_dedup_vs && sp->vs_comp_pipe) {
+            std::lock_guard<std::mutex> lk(dev->mtx);
+            auto [it, inserted] = dev->vs_pipe_cache.emplace(std::move(vp_key), sp->vs_comp_pipe);
+            if (!inserted) {
+                dev->fn.DestroyPipeline(dev->real_dev, sp->vs_comp_pipe, nullptr);
+                sp->vs_comp_pipe = it->second;
+                dev->vs_pipe_cache_hits++;
+            }
+            sp->vs_pipe_cached = true;
+        }
+    }
+    if (sp->vs_comp_pipe) {
+        sp->vs_comp_spv = std::move(vs_comp_spv);
+        sp->vs_spec_copy.assign(vs_spec);
+    }
+    return true;
+}
+
+static bool sm_compile_gfx_geom_stages(SmDevice* dev, SmPipeline* sp,
+                                       const std::vector<uint32_t>* tcs_spv_ptr, const VkSpecializationInfo* tcs_spec,
+                                       const std::vector<uint32_t>* tes_spv_ptr, const VkSpecializationInfo* tes_spec,
+                                       const std::vector<uint32_t>* gs_spv_ptr,  const VkSpecializationInfo* gs_spec,
+                                       const std::vector<uint32_t>* task_spv_ptr, const VkSpecializationInfo* task_spec,
+                                       const std::vector<uint32_t>* mesh_spv_ptr, const VkSpecializationInfo* mesh_spec,
+                                       SmTessCtrlLowerMeta& tcs_meta, SmTessEvalLowerMeta& tes_meta,
+                                       SmGsLowerMeta& gs_meta, SmTaskLowerMeta& task_meta, SmMeshLowerMeta& mesh_meta) {
+    if (tcs_spv_ptr) {
+        std::vector<uint32_t> comp_spv; std::string err;
+        if (!sm_lower_tess_ctrl_spirv(*tcs_spv_ptr, tcs_spec, sp->layout->sm_set_index, comp_spv, err, &tcs_meta)) {
+            fprintf(stderr, "[SmRast] TCS lowering failed: %s\n", err.c_str()); return false;
+        }
+        sp->has_tcs               = true;
+        sp->tcs_out_cp            = tcs_meta.out_cp;
+        sp->tcs_vert_stride_vec4  = tcs_meta.out_stride_vec4;
+        sp->tcs_patch_stride_vec4 = tcs_meta.patch_stride_vec4;
+        sp->tcs_clip_count        = tcs_meta.writes_clip_dist ? tcs_meta.clip_count : 0u;
+        if (!sm_create_stage_compute_pipe(dev, comp_spv, tcs_spec, sp->layout->sm_gs_layout, "TCS", &sp->tcs_comp_pipe)) return false;
+    }
+    if (tes_spv_ptr) {
+        std::vector<uint32_t> comp_spv; std::string err;
+        if (!sm_lower_tess_eval_spirv(*tes_spv_ptr, tes_spec, sp->layout->sm_set_index, comp_spv, err, &tes_meta)) {
+            fprintf(stderr, "[SmRast] TES lowering failed: %s\n", err.c_str()); return false;
+        }
+        sp->has_tess             = true;
+        sp->tes_domain           = tes_meta.domain;
+        sp->tes_spacing          = tes_meta.spacing;
+        sp->tes_ccw              = tes_meta.ccw;
+        sp->tes_point_mode       = tes_meta.point_mode;
+        sp->tes_out_topo         = tes_meta.out_topo;
+        sp->tes_out_stride_vec4  = tes_meta.out_stride_vec4;
+        sp->tes_writes_clip_dist = tes_meta.writes_clip_dist;
+        sp->tes_clip_count       = tes_meta.clip_count;
+        sp->vs_writes_point_size = tes_meta.writes_point_size;
+        sp->vs_writes_clip_dist  = tes_meta.writes_clip_dist;
+        sp->vs_writes_cull_dist  = tes_meta.writes_cull_dist;
+        sp->vs_clip_count        = tes_meta.clip_count;
+        sp->vs_cull_count        = tes_meta.cull_count;
+        if (!sm_create_stage_compute_pipe(dev, comp_spv, tes_spec, sp->layout->sm_gs_layout, "TES", &sp->tes_comp_pipe)) return false;
+    }
+    if (gs_spv_ptr) {
+        std::vector<uint32_t> comp_spv; std::string err;
+        if (!sm_lower_geometry_spirv(*gs_spv_ptr, gs_spec, sp->layout->sm_set_index, comp_spv, err, &gs_meta)) {
+            fprintf(stderr, "[SmRast] GS lowering failed: %s\n", err.c_str()); return false;
+        }
+        sp->has_gs               = true;
+        sp->gs_in_verts          = gs_meta.in_verts;
+        sp->gs_out_topo          = gs_meta.out_topo;
+        sp->gs_invocations       = gs_meta.invocations;
+        sp->gs_max_verts         = gs_meta.max_verts;
+        sp->gs_writes_prim_id    = gs_meta.writes_prim_id;
+        sp->gs_writes_layer      = gs_meta.writes_layer;
+        sp->vs_writes_point_size = gs_meta.writes_point_size;
+        sp->vs_writes_clip_dist  = gs_meta.writes_clip_dist;
+        sp->vs_writes_cull_dist  = gs_meta.writes_cull_dist;
+        sp->vs_clip_count        = gs_meta.clip_count;
+        sp->vs_cull_count        = gs_meta.cull_count;
+        if (!sm_create_stage_compute_pipe(dev, comp_spv, gs_spec, sp->layout->sm_gs_layout, "GS", &sp->gs_comp_pipe)) return false;
+    }
+    if (task_spv_ptr) {
+        std::vector<uint32_t> comp_spv; std::string err;
+        if (!sm_lower_task_spirv(*task_spv_ptr, task_spec, sp->layout->sm_set_index, comp_spv, err, &task_meta)) {
+            fprintf(stderr, "[SmRast] Task lowering failed: %s\n", err.c_str()); return false;
+        }
+        sp->has_task = true;
+        sp->task_local_size[0] = task_meta.local_x;
+        sp->task_local_size[1] = task_meta.local_y;
+        sp->task_local_size[2] = task_meta.local_z;
+        if (!sm_create_stage_compute_pipe(dev, comp_spv, task_spec, sp->layout->sm_gs_layout, "Task", &sp->task_comp_pipe)) return false;
+    }
+    if (mesh_spv_ptr) {
+        std::vector<uint32_t> comp_spv; std::string err;
+        if (!sm_lower_mesh_spirv(*mesh_spv_ptr, mesh_spec, sp->layout->sm_set_index, sp->has_task, comp_spv, err, &mesh_meta)) {
+            fprintf(stderr, "[SmRast] Mesh lowering failed: %s\n", err.c_str()); return false;
+        }
+        sp->has_mesh               = true;
+        sp->mesh_out_topo          = mesh_meta.out_topo;
+        sp->mesh_max_verts         = mesh_meta.max_verts;
+        sp->mesh_max_prims         = mesh_meta.max_prims;
+        sp->mesh_local_size[0]     = mesh_meta.local_x;
+        sp->mesh_local_size[1]     = mesh_meta.local_y;
+        sp->mesh_local_size[2]     = mesh_meta.local_z;
+        sp->mesh_writes_prim_id    = mesh_meta.writes_prim_id;
+        sp->mesh_writes_layer      = mesh_meta.writes_layer;
+        sp->mesh_writes_vrs        = mesh_meta.writes_vrs;
+        sp->gs_writes_prim_id     |= mesh_meta.writes_prim_id;
+        sp->gs_writes_layer       |= mesh_meta.writes_layer;
+        sp->vs_writes_prim_vrs    |= mesh_meta.writes_vrs;
+        sp->vs_writes_point_size   = mesh_meta.writes_point_size;
+        sp->vs_writes_clip_dist    = mesh_meta.writes_clip_dist;
+        sp->vs_writes_cull_dist    = mesh_meta.writes_cull_dist;
+        sp->vs_clip_count          = mesh_meta.clip_count;
+        sp->vs_cull_count          = mesh_meta.cull_count;
+        if (!sm_create_stage_compute_pipe(dev, comp_spv, mesh_spec, sp->layout->sm_gs_layout, "Mesh", &sp->mesh_comp_pipe)) return false;
+    }
+    return true;
+}
+
+static bool sm_compile_gfx_fs_stage(SmDevice* dev, SmPipeline* sp, SmPendingGfxCompile& P,
+                                    const std::vector<uint32_t>* fs_spv_ptr, const VkSpecializationInfo* fs_spec,
+                                    uint32_t& fs_stride) {
+    if (!fs_spv_ptr) {
+        if (sp->stencil_test || P.has_dyn_stencil) {
+            std::vector<uint32_t> stn_spv; std::string err;
+            if (sm_build_null_fs_stencil_spv(sp->layout->sm_set_index, stn_spv, err)) {
+                sm_create_stage_compute_pipe(dev, stn_spv, nullptr, sp->layout->sm_fs_layout, "NullFSStencil", &sp->fs_comp_pipe);
+                sp->is_null_fs_stencil = true;
+            }
+        }
+        return true;
+    }
+    sp->fs_sem = sm_analyze_fragment_spirv(*fs_spv_ptr);
+    SmDynUboDesc batched_du{0, 0, 0xFFFFFFFFu};
+    SmFsBindlessMeta bl_meta{};
+    bool want_bindless = (dev->rast.has_bindless && dev->has_bda && dev->pd->profile.enable_bindless &&
+                          sp->layout->sm_set_index < 15u && !sp->fs_sem.has_side_effects());
+    P.fs_hints.enable_tbuf = (want_bindless && dev->rast.has_bindless_tbuf && !sm_config().no_vs_tbuf);
+    static const bool kNoOptV4 = (sm_config().no_opt_v4);
+    if (sp->vs_writes_prim_vrs) {
+        P.fs_hints.has_vrs = true;
+        P.fs_hints.has_wave_a2_m4 = true;
+    }
+    if (sp->fs_sem.has_fragment_interlock || sp->fs_sem.has_post_depth_coverage) {
+        P.fs_hints.has_wave_a2_m4 = true;
+    }
+    P.fs_hints.enable_fused_blend = (dev->has_bda && !sp->fs_sem.has_side_effects() && !P.fs_hints.logic_op_en);
+    P.fs_hints.enable_direct_storage = (!kNoOptV4 && dev->has_storage_write_no_fmt &&
+                                        dev->rast.dummy_storage_view != VK_NULL_HANDLE && !P.fs_hints.logic_op_en);
+    P.fs_hints.subgroup_size = dev->pd->caps.subgroup_size;
+    std::vector<uint32_t> fs_comp_spv;
+    std::string err;
+    if (!sm_lower_fragment_spirv(*fs_spv_ptr, fs_spec, sp->layout->sm_set_index, P.fs_hints, fs_comp_spv, err,
+                                 &sp->fs_uses_push_constants, &sp->fs_has_discard, &sp->fs_writes_depth,
+                                 P.pipe_dyn_ubos.empty() ? nullptr : &P.pipe_dyn_ubos,
+                                 &sp->fs_batched_push_ok, &batched_du, &fs_stride,
+                                 want_bindless, &bl_meta, &sp->fs_uses_flat_or_primid)) {
+        fprintf(stderr, "[SmRast] FS lowering failed: %s\n", err.c_str());
+        return false;
+    }
+    sp->fs_has_discard          = sp->fs_has_discard || sp->fs_sem.has_discard;
+    sp->fs_writes_depth         = sp->fs_writes_depth || sp->fs_sem.writes_depth;
+    sp->fs_sem.has_discard      = sp->fs_has_discard;
+    sp->fs_sem.writes_depth     = sp->fs_writes_depth;
+    sp->fs_has_discard_or_depth = sp->fs_has_discard || sp->fs_writes_depth;
+    sp->fs_fused_blend_ok       = bl_meta.fused_blend_ok;
+    sp->fs_fused_depth_ok       = bl_meta.fused_depth_ok;
+    sp->fs_mode5_atest_ok       = bl_meta.mode5_atest_ok;
+    sp->fs_bindless_ok          = bl_meta.bindless_ok;
+    sp->fs_used_set_mask        = bl_meta.used_set_mask;
+    sp->fs_bindless_set_mask    = bl_meta.bindless_set_mask;
+    sp->fs_used_bindings        = std::move(bl_meta.used_bindings);
+    sp->fs_has_used_bindings    = bl_meta.has_used_bindings;
+    sp->fs_bindless_slots       = std::move(bl_meta.slots);
+    if (batched_du.dyn_slot != 0xFFFFFFFFu) {
+        sp->fs_batched_dyn_ubo_ok = true;
+        sp->fs_dyn_ubo_set     = batched_du.set;
+        sp->fs_dyn_ubo_binding = batched_du.binding;
+        sp->fs_dyn_ubo_slot    = batched_du.dyn_slot;
+    }
+    VkPipelineLayout use_fs_layout = sp->layout->sm_fs_layout;
+    SmVsPipeKey fp_key{};
+    static const bool kNoFsPipeCache = (sm_config().no_fs_pipe_cache);
+    bool can_dedup_fs = (!kNoFsPipeCache && dev->empty_dsl != VK_NULL_HANDLE);
+    if (can_dedup_fs) {
+        SmVsLayoutKey flk{};
+        flk.sm_set_index = sp->layout->sm_set_index;
+        flk.uses_bindless_heap = (sp->fs_bindless_ok && dev->rast.has_bindless && dev->rast.bindless_dsl != VK_NULL_HANDLE && sp->layout->sm_set_index < 15u);
+        if (sp->fs_uses_push_constants && !sp->fs_batched_push_ok && !sp->layout->push_ranges.empty()) {
+            uint32_t min_off = UINT32_MAX, max_end = 0u;
+            for (const auto& pr : sp->layout->push_ranges) {
+                min_off = std::min(min_off, pr.offset);
+                max_end = std::max(max_end, pr.offset + pr.size);
+            }
+            if (max_end > min_off) {
+                flk.push_off  = min_off;
+                flk.push_size = max_end - min_off;
+            }
+        }
+        const uint32_t non_bl_used = sp->fs_used_set_mask & ~sp->fs_bindless_set_mask;
+        flk.dsl_ids.resize(sp->layout->app_dsls.size(), 0ULL);
+        std::vector<VkDescriptorSetLayout> canon_dsls(sp->layout->app_dsls.size() + 1u);
+        {
+            std::lock_guard<std::mutex> lk(dev->mtx);
+            for (size_t s = 0; s < sp->layout->app_dsls.size(); ++s) {
+                bool used = (s < 32u) && ((non_bl_used & (1u << s)) != 0u);
+                if (used && sp->layout->app_dsls[s] != VK_NULL_HANDLE) {
+                    auto it = dev->dsl_id_map.find(sp->layout->app_dsls[s]);
+                    flk.dsl_ids[s] = (it != dev->dsl_id_map.end()) ? it->second : ((uint64_t)(uintptr_t)sp->layout->app_dsls[s] | (1ULL << 63u));
+                    canon_dsls[s] = sp->layout->app_dsls[s];
+                } else {
+                    flk.dsl_ids[s] = 0ULL;
+                    canon_dsls[s] = dev->empty_dsl;
+                }
+            }
+            canon_dsls[sp->layout->app_dsls.size()] = dev->rast.fs_int_dsl;
+            if (flk.uses_bindless_heap) canon_dsls.push_back(dev->rast.bindless_dsl);
+            auto lit = dev->fs_layout_cache.find(flk);
+            if (lit != dev->fs_layout_cache.end()) {
+                use_fs_layout = lit->second;
+            } else {
+                VkPushConstantRange pr{VK_SHADER_STAGE_COMPUTE_BIT, flk.push_off, flk.push_size};
+                VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0,
+                    (uint32_t)canon_dsls.size(), canon_dsls.data(),
+                    flk.push_size > 0 ? 1u : 0u, flk.push_size > 0 ? &pr : nullptr};
+                VkPipelineLayout new_pl = VK_NULL_HANDLE;
+                if (dev->fn.CreatePipelineLayout(dev->real_dev, &lci, nullptr, &new_pl) == VK_SUCCESS && new_pl != VK_NULL_HANDLE) {
+                    dev->fs_layout_cache.emplace(std::move(flk), new_pl);
+                    use_fs_layout = new_pl;
+                } else {
+                    can_dedup_fs = false;
+                }
+            }
+        }
+        if (can_dedup_fs) {
+            sp->fs_canon_layout = use_fs_layout;
+            fp_key.layout = use_fs_layout;
+            fp_key.spv = fs_comp_spv;
+            if (fs_spec && fs_spec->mapEntryCount > 0 && fs_spec->pMapEntries) {
+                size_t mb = fs_spec->mapEntryCount * sizeof(VkSpecializationMapEntry);
+                fp_key.spec_blob.resize(mb + fs_spec->dataSize);
+                memcpy(fp_key.spec_blob.data(), fs_spec->pMapEntries, mb);
+                if (fs_spec->dataSize > 0 && fs_spec->pData)
+                    memcpy(fp_key.spec_blob.data() + mb, fs_spec->pData, fs_spec->dataSize);
+            }
+            std::lock_guard<std::mutex> lk(dev->mtx);
+            auto pit = dev->fs_pipe_cache.find(fp_key);
+            if (pit != dev->fs_pipe_cache.end() && pit->second) {
+                sp->fs_comp_pipe   = pit->second->pipe[0];
+                sp->fs_comp_mod    = pit->second->mod;
+                sp->fs_pipe_cached = true;
+                sp->fs_spec_copy.assign(fs_spec);
+                dev->fs_pipe_cache_hits++;
+            }
+        }
+    }
+    if (!sp->fs_comp_pipe) {
+        VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, fs_comp_spv.size()*4, fs_comp_spv.data()};
+        VkShaderModule csm = VK_NULL_HANDLE;
+        VkResult mr = dev->fn.CreateShaderModule(dev->real_dev, &smci, nullptr, &csm);
+        if (mr != VK_SUCCESS || csm == VK_NULL_HANDLE) {
+            fprintf(stderr, "[SmRast] FS CreateShaderModule failed: %d\n", mr);
+            return false;
+        }
+        VkResult r = sm_create_fs_mode_pipe(dev, csm, use_fs_layout, fs_spec, 0u, &sp->fs_comp_pipe, sp->seq_id);
+        if (r != VK_SUCCESS) {
+            dev->fn.DestroyShaderModule(dev->real_dev, csm, nullptr);
+            fprintf(stderr, "[SmRast] FS CreateComputePipelines failed: %d\n", r);
+            return false;
+        }
+        sp->fs_comp_mod = csm;
+        sp->fs_spec_copy.assign(fs_spec);
+        if (can_dedup_fs && sp->fs_comp_pipe) {
+            auto* entry = new SmDevice::SmFsCachedPipe{};
+            entry->mod = csm;
+            entry->layout = use_fs_layout;
+            entry->pipe[0] = sp->fs_comp_pipe;
+            std::lock_guard<std::mutex> lk(dev->mtx);
+            auto [it, inserted] = dev->fs_pipe_cache.emplace(std::move(fp_key), entry);
+            if (!inserted) {
+                dev->fn.DestroyPipeline(dev->real_dev, sp->fs_comp_pipe, nullptr);
+                dev->fn.DestroyShaderModule(dev->real_dev, csm, nullptr);
+                delete entry;
+                sp->fs_comp_pipe = it->second->pipe[0];
+                sp->fs_comp_mod  = it->second->mod;
+                dev->fs_pipe_cache_hits++;
+            } else {
+                dev->fs_cached_by_pipe.emplace(entry->pipe[0], entry);
+            }
+            sp->fs_pipe_cached = true;
+        }
+    }
+    return true;
+}
+
+static void sm_cleanup_failed_gfx_pipe(SmDevice* dev, SmPipeline* sp) {
+    if (sp->vs_comp_pipe && !sp->vs_pipe_cached) dev->fn.DestroyPipeline(dev->real_dev, sp->vs_comp_pipe, nullptr);
+    sp->vs_comp_pipe = VK_NULL_HANDLE;
+    sp->vs_pipe_cached = false;
+    if (sp->vs_quad_fuse_pipe && !sp->vs_quad_fuse_cached) dev->fn.DestroyPipeline(dev->real_dev, sp->vs_quad_fuse_pipe, nullptr);
+    sp->vs_quad_fuse_pipe = VK_NULL_HANDLE;
+    sp->vs_quad_fuse_cached = false;
+    sp->vs_comp_spv.clear();
+    if (sp->vsfs_quad_pipe && sp->vsfs_quad_pipe != reinterpret_cast<VkPipeline>((uintptr_t)1))
+        dev->fn.DestroyPipeline(dev->real_dev, sp->vsfs_quad_pipe, nullptr);
+    sp->vsfs_quad_pipe = VK_NULL_HANDLE;
+    sp->vs_orig_spv.clear();
+    sp->fs_orig_spv.clear();
+    if (sp->tcs_comp_pipe)  { dev->fn.DestroyPipeline(dev->real_dev, sp->tcs_comp_pipe, nullptr);  sp->tcs_comp_pipe = VK_NULL_HANDLE; }
+    if (sp->tes_comp_pipe)  { dev->fn.DestroyPipeline(dev->real_dev, sp->tes_comp_pipe, nullptr);  sp->tes_comp_pipe = VK_NULL_HANDLE; }
+    if (sp->gs_comp_pipe)   { dev->fn.DestroyPipeline(dev->real_dev, sp->gs_comp_pipe, nullptr);   sp->gs_comp_pipe = VK_NULL_HANDLE; }
+    if (sp->task_comp_pipe) { dev->fn.DestroyPipeline(dev->real_dev, sp->task_comp_pipe, nullptr); sp->task_comp_pipe = VK_NULL_HANDLE; }
+    if (sp->mesh_comp_pipe) { dev->fn.DestroyPipeline(dev->real_dev, sp->mesh_comp_pipe, nullptr); sp->mesh_comp_pipe = VK_NULL_HANDLE; }
+    if (!sp->fs_pipe_cached) {
+        if (sp->fs_comp_pipe)        dev->fn.DestroyPipeline(dev->real_dev, sp->fs_comp_pipe, nullptr);
+        if (sp->fs_pers_pipe)        dev->fn.DestroyPipeline(dev->real_dev, sp->fs_pers_pipe, nullptr);
+        if (sp->fs_quad_pipe)        dev->fn.DestroyPipeline(dev->real_dev, sp->fs_quad_pipe, nullptr);
+        if (sp->fs_quad_inline_pipe) dev->fn.DestroyPipeline(dev->real_dev, sp->fs_quad_inline_pipe, nullptr);
+        if (sp->fs_fused_blend_pipe) dev->fn.DestroyPipeline(dev->real_dev, sp->fs_fused_blend_pipe, nullptr);
+        for (int v = 0; v < 32; ++v)
+            if (sp->fs_m4_vars[v])   dev->fn.DestroyPipeline(dev->real_dev, sp->fs_m4_vars[v], nullptr);
+        if (sp->fs_m4_mod)           dev->fn.DestroyShaderModule(dev->real_dev, sp->fs_m4_mod, nullptr);
+        if (sp->fs_mode5_atest_pipe) dev->fn.DestroyPipeline(dev->real_dev, sp->fs_mode5_atest_pipe, nullptr);
+        if (sp->fs_comp_mod)         dev->fn.DestroyShaderModule(dev->real_dev, sp->fs_comp_mod, nullptr);
+    }
+    sp->fs_comp_pipe = VK_NULL_HANDLE; sp->fs_pers_pipe = VK_NULL_HANDLE;
+    sp->fs_quad_pipe = VK_NULL_HANDLE; sp->fs_quad_inline_pipe = VK_NULL_HANDLE;
+    sp->fs_fused_blend_pipe = VK_NULL_HANDLE; sp->fs_mode5_atest_pipe = VK_NULL_HANDLE;
+    for (int v = 0; v < 32; ++v) sp->fs_m4_vars[v] = VK_NULL_HANDLE;
+    sp->fs_m4_mod = VK_NULL_HANDLE;
+    sp->fs_comp_mod = VK_NULL_HANDLE; sp->fs_pipe_cached = false;
+    std::lock_guard<std::mutex> lk(dev->mtx);
+    dev->failed_gfx_pipes++;
+}
+
 void sm_ensure_gfx_pipe_compiled(SmDevice* dev, SmPipeline* sp) {
     if (!sp || sp->is_compute || sp->gfx_compiled.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> clk(sp->compile_mtx);
@@ -1238,15 +1701,7 @@ void sm_ensure_gfx_pipe_compiled(SmDevice* dev, SmPipeline* sp) {
     const std::vector<uint32_t>* task_spv_ptr = P.task_spv.empty() ? nullptr : &P.task_spv;
     const std::vector<uint32_t>* mesh_spv_ptr = P.mesh_spv.empty() ? nullptr : &P.mesh_spv;
     const std::vector<uint32_t>* fs_spv_ptr   = P.fs_spv.empty()   ? nullptr : &P.fs_spv;
-    const VkSpecializationInfo* vs_spec   = P.vs_spec.ptr();
-    const VkSpecializationInfo* tcs_spec  = P.tcs_spec.ptr();
-    const VkSpecializationInfo* tes_spec  = P.tes_spec.ptr();
-    const VkSpecializationInfo* gs_spec   = P.gs_spec.ptr();
-    const VkSpecializationInfo* task_spec = P.task_spec.ptr();
-    const VkSpecializationInfo* mesh_spec = P.mesh_spec.ptr();
-    const VkSpecializationInfo* fs_spec   = P.fs_spec.ptr();
 
-    bool ok = true;
     SmVsLowerMeta vs_meta{};
     SmTessCtrlLowerMeta tcs_meta{};
     SmTessEvalLowerMeta tes_meta{};
@@ -1254,464 +1709,16 @@ void sm_ensure_gfx_pipe_compiled(SmDevice* dev, SmPipeline* sp) {
     SmTaskLowerMeta task_meta{};
     SmMeshLowerMeta mesh_meta{};
     uint32_t fs_stride = 2u;
-    if (vs_spv_ptr) {
-        std::vector<uint32_t> vs_comp_spv;
-        std::string err;
-        static const bool kNoVsBda = (sm_config().no_vs_bda);
-        static const bool kNoVsTbuf = (sm_config().no_vs_tbuf);
-        bool enable_vs_bda = !kNoVsBda && dev->has_bda && dev->rast.has_bindless &&
-                             (sm_get_raster_path_mode() != SmRasterPathMode::REFERENCE);
-        bool enable_vs_tbuf = !kNoVsTbuf && enable_vs_bda && dev->rast.has_bindless_tbuf;
-        if (!sm_lower_vertex_spirv(*vs_spv_ptr, sp->vtx_input, vs_spec, sp->layout->sm_set_index, vs_comp_spv, err, &vs_meta,
-                                   P.pipe_dyn_ubos.empty() ? nullptr : &P.pipe_dyn_ubos, enable_vs_bda, enable_vs_tbuf)) {
-            fprintf(stderr, "[SmRast] VS lowering failed: %s\n", err.c_str());
-            ok = false;
-        } else {
-            sp->vs_writes_point_size   = vs_meta.writes_point_size;
-            sp->vs_writes_prim_vrs     = vs_meta.writes_prim_vrs;
-            sp->vs_writes_clip_dist    = vs_meta.writes_clip_dist;
-            sp->vs_writes_cull_dist    = vs_meta.writes_cull_dist;
-            sp->vs_clip_count          = vs_meta.clip_count;
-            sp->vs_cull_count          = vs_meta.cull_count;
-            sp->vs_stage_clip_count    = vs_meta.writes_clip_dist ? vs_meta.clip_count : 0u;
-            sp->vs_out_stride_vec4     = vs_meta.stride_vec4;
-            sp->vs_uses_push_constants = vs_meta.uses_push_constants;
-            sp->vs_batched_push_ok     = vs_meta.batched_push_ok;
-            sp->vs_batched_dyn_ubo_ok  = vs_meta.batched_dyn_ubo_ok;
-            sp->vs_dyn_ubo_set         = vs_meta.dyn_ubo_set;
-            sp->vs_dyn_ubo_binding     = vs_meta.dyn_ubo_binding;
-            sp->vs_dyn_ubo_slot        = vs_meta.dyn_ubo_slot;
-            sp->vs_used_set_mask       = vs_meta.used_set_mask;
-            sp->vs_bindless_ok         = vs_meta.vs_bindless_ok;
-            sp->vs_uses_bindless_heap  = vs_meta.vs_uses_bindless_heap;
-            sp->vs_reads_img           = vs_meta.vs_reads_img;
-            sp->vs_has_side_effects    = vs_meta.vs_has_side_effects;
-            sp->vs_bindless_set_mask   = vs_meta.vs_bindless_set_mask;
-            sp->vs_bindless_slots      = std::move(vs_meta.vs_bindless_slots);
-            // v1.6 Cross-Pipeline Canonical VS Layout + VS Pipeline Cache (collapses 64 material VS pipes -> 1 Mega-VS run!)
-            VkPipelineLayout use_vs_layout = sp->layout->sm_vs_layout;
-            SmVsPipeKey vp_key{};
-            bool can_dedup_vs = (dev->empty_dsl != VK_NULL_HANDLE);
-            if (can_dedup_vs) {
-                SmVsLayoutKey lk_key{};
-                lk_key.sm_set_index = sp->layout->sm_set_index;
-                lk_key.uses_bindless_heap = (vs_meta.vs_uses_bindless_heap && dev->rast.has_bindless && dev->rast.bindless_dsl != VK_NULL_HANDLE && sp->layout->sm_set_index < 15u);
-                if (vs_meta.uses_push_constants && !sp->layout->push_ranges.empty()) {
-                    lk_key.push_off  = sp->layout->push_ranges[0].offset;
-                    lk_key.push_size = sp->layout->push_ranges[0].size;
-                }
-                lk_key.dsl_ids.resize(sp->layout->app_dsls.size(), 0ULL);
-                std::vector<VkDescriptorSetLayout> canon_dsls(sp->layout->app_dsls.size() + 1u);
-                {
-                    std::lock_guard<std::mutex> lk(dev->mtx);
-                    for (size_t s = 0; s < sp->layout->app_dsls.size(); ++s) {
-                        bool used = (s < 32u) && ((vs_meta.used_set_mask & (1u << s)) != 0u);
-                        if (used && sp->layout->app_dsls[s] != VK_NULL_HANDLE) {
-                            auto it = dev->dsl_id_map.find(sp->layout->app_dsls[s]);
-                            lk_key.dsl_ids[s] = (it != dev->dsl_id_map.end()) ? it->second : ((uint64_t)(uintptr_t)sp->layout->app_dsls[s] | (1ULL << 63u));
-                            canon_dsls[s] = sp->layout->app_dsls[s];
-                        } else {
-                            lk_key.dsl_ids[s] = 0ULL;
-                            canon_dsls[s] = dev->empty_dsl;
-                        }
-                    }
-                    canon_dsls[sp->layout->app_dsls.size()] = dev->rast.vs_int_dsl;
-                    if (lk_key.uses_bindless_heap) canon_dsls.push_back(dev->rast.bindless_dsl);
-                    auto lit = dev->vs_layout_cache.find(lk_key);
-                    if (lit != dev->vs_layout_cache.end()) {
-                        use_vs_layout = lit->second;
-                    } else {
-                        VkPushConstantRange pr{VK_SHADER_STAGE_COMPUTE_BIT, lk_key.push_off, lk_key.push_size};
-                        VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0,
-                            (uint32_t)canon_dsls.size(), canon_dsls.data(),
-                            lk_key.push_size > 0 ? 1u : 0u, lk_key.push_size > 0 ? &pr : nullptr};
-                        VkPipelineLayout new_pl = VK_NULL_HANDLE;
-                        if (dev->fn.CreatePipelineLayout(dev->real_dev, &lci, nullptr, &new_pl) == VK_SUCCESS && new_pl != VK_NULL_HANDLE) {
-                            dev->vs_layout_cache.emplace(std::move(lk_key), new_pl);
-                            use_vs_layout = new_pl;
-                        } else {
-                            can_dedup_vs = false;
-                        }
-                    }
-                }
-                if (can_dedup_vs) {
-                    sp->vs_canon_layout = use_vs_layout;
-                    vp_key.layout = use_vs_layout;
-                    vp_key.spv = vs_comp_spv;
-                    if (vs_spec && vs_spec->mapEntryCount > 0 && vs_spec->pMapEntries) {
-                        size_t mb = vs_spec->mapEntryCount * sizeof(VkSpecializationMapEntry);
-                        vp_key.spec_blob.resize(mb + vs_spec->dataSize);
-                        memcpy(vp_key.spec_blob.data(), vs_spec->pMapEntries, mb);
-                        if (vs_spec->dataSize > 0 && vs_spec->pData)
-                            memcpy(vp_key.spec_blob.data() + mb, vs_spec->pData, vs_spec->dataSize);
-                    }
-                    std::lock_guard<std::mutex> lk(dev->mtx);
-                    auto pit = dev->vs_pipe_cache.find(vp_key);
-                    if (pit != dev->vs_pipe_cache.end()) {
-                        sp->vs_comp_pipe = pit->second;
-                        sp->vs_pipe_cached = true;
-                        dev->vs_pipe_cache_hits++;
-                    }
-                }
-            }
-            if (!sp->vs_comp_pipe) {
-                VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, vs_comp_spv.size()*4, vs_comp_spv.data()};
-                VkShaderModule csm = VK_NULL_HANDLE;
-                dev->fn.CreateShaderModule(dev->real_dev, &smci, nullptr, &csm);
-                VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
-                    {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, csm, "main", vs_spec},
-                    use_vs_layout, VK_NULL_HANDLE, -1};
-                VkResult r = dev->fn.CreateComputePipelines(dev->real_dev, dev->internal_pipe_cache, 1, &cpci, nullptr, &sp->vs_comp_pipe);
-                dev->fn.DestroyShaderModule(dev->real_dev, csm, nullptr);
-                if (r == VK_SUCCESS) sm_note_pcache_dirty(dev);
-                if (r != VK_SUCCESS) {
-                    fprintf(stderr, "[SmRast] VS CreateComputePipelines failed: %d\n", r);
-                    ok = false;
-                } else if (can_dedup_vs && sp->vs_comp_pipe) {
-                    std::lock_guard<std::mutex> lk(dev->mtx);
-                    auto [it, inserted] = dev->vs_pipe_cache.emplace(std::move(vp_key), sp->vs_comp_pipe);
-                    if (!inserted) {
-                        dev->fn.DestroyPipeline(dev->real_dev, sp->vs_comp_pipe, nullptr);
-                        sp->vs_comp_pipe = it->second;
-                        dev->vs_pipe_cache_hits++;
-                    }
-                    sp->vs_pipe_cached = true;
-                }
-            }
-            if (ok && sp->vs_comp_pipe) {
-                sp->vs_comp_spv = std::move(vs_comp_spv);
-                sp->vs_spec_copy.assign(vs_spec);
-            }
-        }
-    }
-    if (ok && tcs_spv_ptr) {
-        std::vector<uint32_t> tcs_comp_spv;
-        std::string err;
-        if (!sm_lower_tess_ctrl_spirv(*tcs_spv_ptr, tcs_spec, sp->layout->sm_set_index, tcs_comp_spv, err, &tcs_meta)) {
-            fprintf(stderr, "[SmRast] TCS lowering failed: %s\n", err.c_str());
-            ok = false;
-        } else {
-            sp->has_tcs               = true;
-            sp->tcs_out_cp            = tcs_meta.out_cp;
-            sp->tcs_vert_stride_vec4  = tcs_meta.out_stride_vec4;
-            sp->tcs_patch_stride_vec4 = tcs_meta.patch_stride_vec4;
-            sp->tcs_clip_count        = tcs_meta.writes_clip_dist ? tcs_meta.clip_count : 0u;
-            VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, tcs_comp_spv.size()*4, tcs_comp_spv.data()};
-            VkShaderModule csm = VK_NULL_HANDLE;
-            dev->fn.CreateShaderModule(dev->real_dev, &smci, nullptr, &csm);
-            VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
-                {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, csm, "main", tcs_spec},
-                sp->layout->sm_gs_layout, VK_NULL_HANDLE, -1};
-            VkResult r = dev->fn.CreateComputePipelines(dev->real_dev, dev->internal_pipe_cache, 1, &cpci, nullptr, &sp->tcs_comp_pipe);
-            dev->fn.DestroyShaderModule(dev->real_dev, csm, nullptr);
-            if (r == VK_SUCCESS) sm_note_pcache_dirty(dev);
-            if (r != VK_SUCCESS) { fprintf(stderr, "[SmRast] TCS CreateComputePipelines failed: %d\n", r); ok = false; }
-        }
-    }
-    if (ok && tes_spv_ptr) {
-        std::vector<uint32_t> tes_comp_spv;
-        std::string err;
-        if (!sm_lower_tess_eval_spirv(*tes_spv_ptr, tes_spec, sp->layout->sm_set_index, tes_comp_spv, err, &tes_meta)) {
-            fprintf(stderr, "[SmRast] TES lowering failed: %s\n", err.c_str());
-            ok = false;
-        } else {
-            sp->has_tess             = true;
-            sp->tes_domain           = tes_meta.domain;
-            sp->tes_spacing          = tes_meta.spacing;
-            sp->tes_ccw              = tes_meta.ccw;
-            sp->tes_point_mode       = tes_meta.point_mode;
-            sp->tes_out_topo         = tes_meta.out_topo;
-            sp->tes_out_stride_vec4  = tes_meta.out_stride_vec4;
-            sp->tes_writes_clip_dist = tes_meta.writes_clip_dist;
-            sp->tes_clip_count       = tes_meta.clip_count;
-            sp->vs_writes_point_size = tes_meta.writes_point_size;
-            sp->vs_writes_clip_dist  = tes_meta.writes_clip_dist;
-            sp->vs_writes_cull_dist  = tes_meta.writes_cull_dist;
-            sp->vs_clip_count        = tes_meta.clip_count;
-            sp->vs_cull_count        = tes_meta.cull_count;
-            VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, tes_comp_spv.size()*4, tes_comp_spv.data()};
-            VkShaderModule csm = VK_NULL_HANDLE;
-            dev->fn.CreateShaderModule(dev->real_dev, &smci, nullptr, &csm);
-            VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
-                {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, csm, "main", tes_spec},
-                sp->layout->sm_gs_layout, VK_NULL_HANDLE, -1};
-            VkResult r = dev->fn.CreateComputePipelines(dev->real_dev, dev->internal_pipe_cache, 1, &cpci, nullptr, &sp->tes_comp_pipe);
-            dev->fn.DestroyShaderModule(dev->real_dev, csm, nullptr);
-            if (r == VK_SUCCESS) sm_note_pcache_dirty(dev);
-            if (r != VK_SUCCESS) { fprintf(stderr, "[SmRast] TES CreateComputePipelines failed: %d\n", r); ok = false; }
-        }
-    }
-    if (ok && gs_spv_ptr) {
-        std::vector<uint32_t> gs_comp_spv;
-        std::string err;
-        if (!sm_lower_geometry_spirv(*gs_spv_ptr, gs_spec, sp->layout->sm_set_index, gs_comp_spv, err, &gs_meta)) {
-            fprintf(stderr, "[SmRast] GS lowering failed: %s\n", err.c_str());
-            ok = false;
-        } else {
-            sp->has_gs               = true;
-            sp->gs_in_verts          = gs_meta.in_verts;
-            sp->gs_out_topo          = gs_meta.out_topo;
-            sp->gs_invocations       = gs_meta.invocations;
-            sp->gs_max_verts         = gs_meta.max_verts;
-            sp->gs_writes_prim_id    = gs_meta.writes_prim_id;
-            sp->gs_writes_layer      = gs_meta.writes_layer;
-            sp->vs_writes_point_size = gs_meta.writes_point_size;
-            sp->vs_writes_clip_dist  = gs_meta.writes_clip_dist;
-            sp->vs_writes_cull_dist  = gs_meta.writes_cull_dist;
-            sp->vs_clip_count        = gs_meta.clip_count;
-            sp->vs_cull_count        = gs_meta.cull_count;
-            VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, gs_comp_spv.size()*4, gs_comp_spv.data()};
-            VkShaderModule csm = VK_NULL_HANDLE;
-            dev->fn.CreateShaderModule(dev->real_dev, &smci, nullptr, &csm);
-            VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
-                {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, csm, "main", gs_spec},
-                sp->layout->sm_gs_layout, VK_NULL_HANDLE, -1};
-            VkResult r = dev->fn.CreateComputePipelines(dev->real_dev, dev->internal_pipe_cache, 1, &cpci, nullptr, &sp->gs_comp_pipe);
-            dev->fn.DestroyShaderModule(dev->real_dev, csm, nullptr);
-            if (r == VK_SUCCESS) sm_note_pcache_dirty(dev);
-            if (r != VK_SUCCESS) { fprintf(stderr, "[SmRast] GS CreateComputePipelines failed: %d\n", r); ok = false; }
-        }
-    }
-    if (ok && task_spv_ptr) {
-        std::vector<uint32_t> task_comp_spv;
-        std::string err;
-        if (!sm_lower_task_spirv(*task_spv_ptr, task_spec, sp->layout->sm_set_index, task_comp_spv, err, &task_meta)) {
-            fprintf(stderr, "[SmRast] Task lowering failed: %s\n", err.c_str());
-            ok = false;
-        } else {
-            sp->has_task = true;
-            sp->task_local_size[0] = task_meta.local_x;
-            sp->task_local_size[1] = task_meta.local_y;
-            sp->task_local_size[2] = task_meta.local_z;
-            VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, task_comp_spv.size()*4, task_comp_spv.data()};
-            VkShaderModule csm = VK_NULL_HANDLE;
-            dev->fn.CreateShaderModule(dev->real_dev, &smci, nullptr, &csm);
-            VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
-                {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, csm, "main", task_spec},
-                sp->layout->sm_gs_layout, VK_NULL_HANDLE, -1};
-            VkResult r = dev->fn.CreateComputePipelines(dev->real_dev, dev->internal_pipe_cache, 1, &cpci, nullptr, &sp->task_comp_pipe);
-            dev->fn.DestroyShaderModule(dev->real_dev, csm, nullptr);
-            if (r == VK_SUCCESS) sm_note_pcache_dirty(dev);
-            if (r != VK_SUCCESS) { fprintf(stderr, "[SmRast] Task CreateComputePipelines failed: %d\n", r); ok = false; }
-        }
-    }
-    if (ok && mesh_spv_ptr) {
-        std::vector<uint32_t> mesh_comp_spv;
-        std::string err;
-        if (!sm_lower_mesh_spirv(*mesh_spv_ptr, mesh_spec, sp->layout->sm_set_index, sp->has_task, mesh_comp_spv, err, &mesh_meta)) {
-            fprintf(stderr, "[SmRast] Mesh lowering failed: %s\n", err.c_str());
-            ok = false;
-        } else {
-            sp->has_mesh               = true;
-            sp->mesh_out_topo          = mesh_meta.out_topo;
-            sp->mesh_max_verts         = mesh_meta.max_verts;
-            sp->mesh_max_prims         = mesh_meta.max_prims;
-            sp->mesh_local_size[0]     = mesh_meta.local_x;
-            sp->mesh_local_size[1]     = mesh_meta.local_y;
-            sp->mesh_local_size[2]     = mesh_meta.local_z;
-            sp->mesh_writes_prim_id    = mesh_meta.writes_prim_id;
-            sp->mesh_writes_layer      = mesh_meta.writes_layer;
-            sp->mesh_writes_vrs        = mesh_meta.writes_vrs;
-            sp->gs_writes_prim_id     |= mesh_meta.writes_prim_id;
-            sp->gs_writes_layer       |= mesh_meta.writes_layer;
-            sp->vs_writes_prim_vrs    |= mesh_meta.writes_vrs;
-            sp->vs_writes_point_size   = mesh_meta.writes_point_size;
-            sp->vs_writes_clip_dist    = mesh_meta.writes_clip_dist;
-            sp->vs_writes_cull_dist    = mesh_meta.writes_cull_dist;
-            sp->vs_clip_count          = mesh_meta.clip_count;
-            sp->vs_cull_count          = mesh_meta.cull_count;
-            VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, mesh_comp_spv.size()*4, mesh_comp_spv.data()};
-            VkShaderModule csm = VK_NULL_HANDLE;
-            dev->fn.CreateShaderModule(dev->real_dev, &smci, nullptr, &csm);
-            VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
-                {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, csm, "main", mesh_spec},
-                sp->layout->sm_gs_layout, VK_NULL_HANDLE, -1};
-            VkResult r = dev->fn.CreateComputePipelines(dev->real_dev, dev->internal_pipe_cache, 1, &cpci, nullptr, &sp->mesh_comp_pipe);
-            dev->fn.DestroyShaderModule(dev->real_dev, csm, nullptr);
-            if (r == VK_SUCCESS) sm_note_pcache_dirty(dev);
-            if (r != VK_SUCCESS) { fprintf(stderr, "[SmRast] Mesh CreateComputePipelines failed: %d\n", r); ok = false; }
-        }
-    }
+
+    bool ok = sm_compile_gfx_vs_stage(dev, sp, P, vs_spv_ptr, P.vs_spec.ptr(), vs_meta);
+    if (ok) ok = sm_compile_gfx_geom_stages(dev, sp, tcs_spv_ptr, P.tcs_spec.ptr(), tes_spv_ptr, P.tes_spec.ptr(),
+                                            gs_spv_ptr, P.gs_spec.ptr(), task_spv_ptr, P.task_spec.ptr(),
+                                            mesh_spv_ptr, P.mesh_spec.ptr(),
+                                            tcs_meta, tes_meta, gs_meta, task_meta, mesh_meta);
     const std::vector<uint32_t>* xfb_spv = gs_spv_ptr ? gs_spv_ptr : (tes_spv_ptr ? tes_spv_ptr : vs_spv_ptr);
-    if (ok && xfb_spv) {
-        sp->has_xfb = sm_reflect_xfb_spirv(*xfb_spv, sp->xfb_attrs, sp->xfb_strides);
-    }
-    if (ok && fs_spv_ptr) {
-        sp->fs_sem = sm_analyze_fragment_spirv(*fs_spv_ptr);
-        SmDynUboDesc batched_du{0, 0, 0xFFFFFFFFu};
-        SmFsBindlessMeta bl_meta{};
-        bool want_bindless = (dev->rast.has_bindless && dev->has_bda && dev->pd->profile.enable_bindless &&
-                              sp->layout->sm_set_index < 15u && !sp->fs_sem.has_side_effects());
-        P.fs_hints.enable_tbuf = (want_bindless && dev->rast.has_bindless_tbuf && !sm_config().no_vs_tbuf);
-        static const bool kNoOptV4 = (sm_config().no_opt_v4);
-        if (sp->vs_writes_prim_vrs) {
-            P.fs_hints.has_vrs = true;
-            P.fs_hints.has_wave_a2_m4 = true;
-        }
-        if (sp->fs_sem.has_fragment_interlock || sp->fs_sem.has_post_depth_coverage) {
-            P.fs_hints.has_wave_a2_m4 = true;
-        }
-        P.fs_hints.enable_fused_blend = (dev->has_bda && !sp->fs_sem.has_side_effects() && !P.fs_hints.logic_op_en);
-        P.fs_hints.enable_direct_storage = (!kNoOptV4 && dev->has_storage_write_no_fmt &&
-                                            dev->rast.dummy_storage_view != VK_NULL_HANDLE && !P.fs_hints.logic_op_en);
-        P.fs_hints.subgroup_size = dev->pd->caps.subgroup_size;
-        std::vector<uint32_t> fs_comp_spv;
-        std::string err;
-        if (!sm_lower_fragment_spirv(*fs_spv_ptr, fs_spec, sp->layout->sm_set_index, P.fs_hints, fs_comp_spv, err,
-                                     &sp->fs_uses_push_constants, &sp->fs_has_discard, &sp->fs_writes_depth,
-                                     P.pipe_dyn_ubos.empty() ? nullptr : &P.pipe_dyn_ubos,
-                                     &sp->fs_batched_push_ok, &batched_du, &fs_stride,
-                                     want_bindless, &bl_meta, &sp->fs_uses_flat_or_primid)) {
-            fprintf(stderr, "[SmRast] FS lowering failed: %s\n", err.c_str());
-            ok = false;
-        } else {
-            sp->fs_has_discard          = sp->fs_has_discard || sp->fs_sem.has_discard;
-            sp->fs_writes_depth         = sp->fs_writes_depth || sp->fs_sem.writes_depth;
-            sp->fs_sem.has_discard      = sp->fs_has_discard;
-            sp->fs_sem.writes_depth     = sp->fs_writes_depth;
-            sp->fs_has_discard_or_depth = sp->fs_has_discard || sp->fs_writes_depth;
-            sp->fs_fused_blend_ok       = bl_meta.fused_blend_ok;
-            sp->fs_fused_depth_ok       = bl_meta.fused_depth_ok;
-            sp->fs_mode5_atest_ok       = bl_meta.mode5_atest_ok;
-            sp->fs_bindless_ok          = bl_meta.bindless_ok;
-            sp->fs_used_set_mask        = bl_meta.used_set_mask;
-            sp->fs_bindless_set_mask    = bl_meta.bindless_set_mask;
-            sp->fs_used_bindings        = std::move(bl_meta.used_bindings);
-            sp->fs_has_used_bindings    = bl_meta.has_used_bindings;
-            sp->fs_bindless_slots       = std::move(bl_meta.slots);
-            if (batched_du.dyn_slot != 0xFFFFFFFFu) {
-                sp->fs_batched_dyn_ubo_ok = true;
-                sp->fs_dyn_ubo_set     = batched_du.set;
-                sp->fs_dyn_ubo_binding = batched_du.binding;
-                sp->fs_dyn_ubo_slot    = batched_du.dyn_slot;
-            }
-            // v2.0 Cross-Pipeline Canonical FS Layout + FS Pipeline Cache (collapses identical-FS pipelines across distinct VS/cull/state!)
-            VkPipelineLayout use_fs_layout = sp->layout->sm_fs_layout;
-            SmVsPipeKey fp_key{};
-            static const bool kNoFsPipeCache = (sm_config().no_fs_pipe_cache);
-            bool can_dedup_fs = (!kNoFsPipeCache && dev->empty_dsl != VK_NULL_HANDLE);
-            if (can_dedup_fs) {
-                SmVsLayoutKey flk{};
-                flk.sm_set_index = sp->layout->sm_set_index;
-                flk.uses_bindless_heap = (sp->fs_bindless_ok && dev->rast.has_bindless && dev->rast.bindless_dsl != VK_NULL_HANDLE && sp->layout->sm_set_index < 15u);
-                if (sp->fs_uses_push_constants && !sp->fs_batched_push_ok && !sp->layout->push_ranges.empty()) {
-                    uint32_t min_off = UINT32_MAX, max_end = 0u;
-                    for (const auto& pr : sp->layout->push_ranges) {
-                        min_off = std::min(min_off, pr.offset);
-                        max_end = std::max(max_end, pr.offset + pr.size);
-                    }
-                    if (max_end > min_off) {
-                        flk.push_off  = min_off;
-                        flk.push_size = max_end - min_off;
-                    }
-                }
-                const uint32_t non_bl_used = sp->fs_used_set_mask & ~sp->fs_bindless_set_mask;
-                flk.dsl_ids.resize(sp->layout->app_dsls.size(), 0ULL);
-                std::vector<VkDescriptorSetLayout> canon_dsls(sp->layout->app_dsls.size() + 1u);
-                {
-                    std::lock_guard<std::mutex> lk(dev->mtx);
-                    for (size_t s = 0; s < sp->layout->app_dsls.size(); ++s) {
-                        bool used = (s < 32u) && ((non_bl_used & (1u << s)) != 0u);
-                        if (used && sp->layout->app_dsls[s] != VK_NULL_HANDLE) {
-                            auto it = dev->dsl_id_map.find(sp->layout->app_dsls[s]);
-                            flk.dsl_ids[s] = (it != dev->dsl_id_map.end()) ? it->second : ((uint64_t)(uintptr_t)sp->layout->app_dsls[s] | (1ULL << 63u));
-                            canon_dsls[s] = sp->layout->app_dsls[s];
-                        } else {
-                            flk.dsl_ids[s] = 0ULL;
-                            canon_dsls[s] = dev->empty_dsl;
-                        }
-                    }
-                    canon_dsls[sp->layout->app_dsls.size()] = dev->rast.fs_int_dsl;
-                    if (flk.uses_bindless_heap) canon_dsls.push_back(dev->rast.bindless_dsl);
-                    auto lit = dev->fs_layout_cache.find(flk);
-                    if (lit != dev->fs_layout_cache.end()) {
-                        use_fs_layout = lit->second;
-                    } else {
-                        VkPushConstantRange pr{VK_SHADER_STAGE_COMPUTE_BIT, flk.push_off, flk.push_size};
-                        VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0,
-                            (uint32_t)canon_dsls.size(), canon_dsls.data(),
-                            flk.push_size > 0 ? 1u : 0u, flk.push_size > 0 ? &pr : nullptr};
-                        VkPipelineLayout new_pl = VK_NULL_HANDLE;
-                        if (dev->fn.CreatePipelineLayout(dev->real_dev, &lci, nullptr, &new_pl) == VK_SUCCESS && new_pl != VK_NULL_HANDLE) {
-                            dev->fs_layout_cache.emplace(std::move(flk), new_pl);
-                            use_fs_layout = new_pl;
-                        } else {
-                            can_dedup_fs = false;
-                        }
-                    }
-                }
-                if (can_dedup_fs) {
-                    sp->fs_canon_layout = use_fs_layout;
-                    fp_key.layout = use_fs_layout;
-                    fp_key.spv = fs_comp_spv;
-                    if (fs_spec && fs_spec->mapEntryCount > 0 && fs_spec->pMapEntries) {
-                        size_t mb = fs_spec->mapEntryCount * sizeof(VkSpecializationMapEntry);
-                        fp_key.spec_blob.resize(mb + fs_spec->dataSize);
-                        memcpy(fp_key.spec_blob.data(), fs_spec->pMapEntries, mb);
-                        if (fs_spec->dataSize > 0 && fs_spec->pData)
-                            memcpy(fp_key.spec_blob.data() + mb, fs_spec->pData, fs_spec->dataSize);
-                    }
-                    std::lock_guard<std::mutex> lk(dev->mtx);
-                    auto pit = dev->fs_pipe_cache.find(fp_key);
-                    if (pit != dev->fs_pipe_cache.end() && pit->second) {
-                        sp->fs_comp_pipe   = pit->second->pipe[0];
-                        sp->fs_comp_mod    = pit->second->mod;
-                        sp->fs_pipe_cached = true;
-                        sp->fs_spec_copy.assign(fs_spec);
-                        dev->fs_pipe_cache_hits++;
-                    }
-                }
-            }
-            if (!sp->fs_comp_pipe) {
-                VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, fs_comp_spv.size()*4, fs_comp_spv.data()};
-                VkShaderModule csm = VK_NULL_HANDLE;
-                dev->fn.CreateShaderModule(dev->real_dev, &smci, nullptr, &csm);
-                VkResult r = sm_create_fs_mode_pipe(dev, csm, use_fs_layout, fs_spec, 0u, &sp->fs_comp_pipe, sp->seq_id);
-                if (r != VK_SUCCESS) {
-                    dev->fn.DestroyShaderModule(dev->real_dev, csm, nullptr);
-                    fprintf(stderr, "[SmRast] FS CreateComputePipelines failed: %d\n", r);
-                    ok = false;
-                } else {
-                    sp->fs_comp_mod = csm;
-                    sp->fs_spec_copy.assign(fs_spec);
-                    if (can_dedup_fs && sp->fs_comp_pipe) {
-                        auto* entry = new SmDevice::SmFsCachedPipe{};
-                        entry->mod = csm;
-                        entry->layout = use_fs_layout;
-                        entry->pipe[0] = sp->fs_comp_pipe;
-                        std::lock_guard<std::mutex> lk(dev->mtx);
-                        auto [it, inserted] = dev->fs_pipe_cache.emplace(std::move(fp_key), entry);
-                        if (!inserted) {
-                            dev->fn.DestroyPipeline(dev->real_dev, sp->fs_comp_pipe, nullptr);
-                            dev->fn.DestroyShaderModule(dev->real_dev, csm, nullptr);
-                            delete entry;
-                            sp->fs_comp_pipe = it->second->pipe[0];
-                            sp->fs_comp_mod  = it->second->mod;
-                            dev->fs_pipe_cache_hits++;
-                        } else {
-                            dev->fs_cached_by_pipe.emplace(entry->pipe[0], entry);
-                        }
-                        sp->fs_pipe_cached = true;
-                    }
-                }
-            }
-        }
-    } else if (ok && !fs_spv_ptr && (sp->stencil_test || P.has_dyn_stencil)) {
-        std::vector<uint32_t> stn_spv;
-        std::string err;
-        if (sm_build_null_fs_stencil_spv(sp->layout->sm_set_index, stn_spv, err)) {
-            VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, stn_spv.size()*4, stn_spv.data()};
-            VkShaderModule csm = VK_NULL_HANDLE;
-            dev->fn.CreateShaderModule(dev->real_dev, &smci, nullptr, &csm);
-            VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
-                {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, csm, "main", nullptr},
-                sp->layout->sm_fs_layout, VK_NULL_HANDLE, -1};
-            if (dev->fn.CreateComputePipelines(dev->real_dev, dev->internal_pipe_cache, 1, &cpci, nullptr, &sp->fs_comp_pipe) == VK_SUCCESS)
-                sm_note_pcache_dirty(dev);
-            dev->fn.DestroyShaderModule(dev->real_dev, csm, nullptr);
-            sp->is_null_fs_stencil = true;
-        }
-    }
+    if (ok && xfb_spv) sp->has_xfb = sm_reflect_xfb_spirv(*xfb_spv, sp->xfb_attrs, sp->xfb_strides);
+    if (ok) ok = sm_compile_gfx_fs_stage(dev, sp, P, fs_spv_ptr, P.fs_spec.ptr(), fs_stride);
+
     if (ok) {
         uint32_t pre_fs_stride = sp->has_mesh ? mesh_meta.out_stride_vec4 : (sp->has_gs ? gs_meta.out_stride_vec4 : (sp->has_tess ? tes_meta.out_stride_vec4 : vs_meta.stride_vec4));
         bool force_full = (sp->vs_writes_point_size || sp->vs_writes_prim_vrs || sp->vs_writes_clip_dist || sp->vs_writes_cull_dist ||
@@ -1732,46 +1739,7 @@ void sm_ensure_gfx_pipe_compiled(SmDevice* dev, SmPipeline* sp) {
         if (sp->fs_bindless_ok) for (const auto& sl : sp->fs_bindless_slots) if (sl.set < 32u) abm |= (1u << sl.set);
         if (sp->vs_bindless_ok) for (const auto& sl : sp->vs_bindless_slots) if (sl.set < 32u) abm |= (1u << sl.set);
         sp->all_bindless_set_mask = abm;
-    }
-    if (!ok) {
-        if (sp->vs_comp_pipe && !sp->vs_pipe_cached) dev->fn.DestroyPipeline(dev->real_dev, sp->vs_comp_pipe, nullptr);
-        sp->vs_comp_pipe = VK_NULL_HANDLE;
-        sp->vs_pipe_cached = false;
-        if (sp->vs_quad_fuse_pipe && !sp->vs_quad_fuse_cached) dev->fn.DestroyPipeline(dev->real_dev, sp->vs_quad_fuse_pipe, nullptr);
-        sp->vs_quad_fuse_pipe = VK_NULL_HANDLE;
-        sp->vs_quad_fuse_cached = false;
-        sp->vs_comp_spv.clear();
-        if (sp->vsfs_quad_pipe && sp->vsfs_quad_pipe != reinterpret_cast<VkPipeline>((uintptr_t)1))
-            dev->fn.DestroyPipeline(dev->real_dev, sp->vsfs_quad_pipe, nullptr);
-        sp->vsfs_quad_pipe = VK_NULL_HANDLE;
-        sp->vs_orig_spv.clear();
-        sp->fs_orig_spv.clear();
-        if (sp->tcs_comp_pipe)  { dev->fn.DestroyPipeline(dev->real_dev, sp->tcs_comp_pipe, nullptr);  sp->tcs_comp_pipe = VK_NULL_HANDLE; }
-        if (sp->tes_comp_pipe)  { dev->fn.DestroyPipeline(dev->real_dev, sp->tes_comp_pipe, nullptr);  sp->tes_comp_pipe = VK_NULL_HANDLE; }
-        if (sp->gs_comp_pipe)   { dev->fn.DestroyPipeline(dev->real_dev, sp->gs_comp_pipe, nullptr);   sp->gs_comp_pipe = VK_NULL_HANDLE; }
-        if (sp->task_comp_pipe) { dev->fn.DestroyPipeline(dev->real_dev, sp->task_comp_pipe, nullptr); sp->task_comp_pipe = VK_NULL_HANDLE; }
-        if (sp->mesh_comp_pipe) { dev->fn.DestroyPipeline(dev->real_dev, sp->mesh_comp_pipe, nullptr); sp->mesh_comp_pipe = VK_NULL_HANDLE; }
-        if (!sp->fs_pipe_cached) {
-            if (sp->fs_comp_pipe)        dev->fn.DestroyPipeline(dev->real_dev, sp->fs_comp_pipe, nullptr);
-            if (sp->fs_pers_pipe)        dev->fn.DestroyPipeline(dev->real_dev, sp->fs_pers_pipe, nullptr);
-            if (sp->fs_quad_pipe)        dev->fn.DestroyPipeline(dev->real_dev, sp->fs_quad_pipe, nullptr);
-            if (sp->fs_quad_inline_pipe) dev->fn.DestroyPipeline(dev->real_dev, sp->fs_quad_inline_pipe, nullptr);
-            if (sp->fs_fused_blend_pipe) dev->fn.DestroyPipeline(dev->real_dev, sp->fs_fused_blend_pipe, nullptr);
-            for (int v = 0; v < 32; ++v)
-                if (sp->fs_m4_vars[v])   dev->fn.DestroyPipeline(dev->real_dev, sp->fs_m4_vars[v], nullptr);
-            if (sp->fs_m4_mod)           dev->fn.DestroyShaderModule(dev->real_dev, sp->fs_m4_mod, nullptr);
-            if (sp->fs_mode5_atest_pipe) dev->fn.DestroyPipeline(dev->real_dev, sp->fs_mode5_atest_pipe, nullptr);
-            if (sp->fs_comp_mod)         dev->fn.DestroyShaderModule(dev->real_dev, sp->fs_comp_mod, nullptr);
-        }
-        sp->fs_comp_pipe = VK_NULL_HANDLE; sp->fs_pers_pipe = VK_NULL_HANDLE;
-        sp->fs_quad_pipe = VK_NULL_HANDLE; sp->fs_quad_inline_pipe = VK_NULL_HANDLE;
-        sp->fs_fused_blend_pipe = VK_NULL_HANDLE; sp->fs_mode5_atest_pipe = VK_NULL_HANDLE;
-        for (int v = 0; v < 32; ++v) sp->fs_m4_vars[v] = VK_NULL_HANDLE;
-        sp->fs_m4_mod = VK_NULL_HANDLE;
-        sp->fs_comp_mod = VK_NULL_HANDLE;  sp->fs_pipe_cached = false;
-        std::lock_guard<std::mutex> lk(dev->mtx);
-        dev->failed_gfx_pipes++;
-    } else {
+
         uint32_t seq = 0;
         {
             std::lock_guard<std::mutex> lk(dev->mtx);
@@ -1784,6 +1752,8 @@ void sm_ensure_gfx_pipe_compiled(SmDevice* dev, SmPipeline* sp) {
                     sp->has_tess ? (sp->has_tcs ? "+TCS+TES" : "+TES") : "", sp->has_gs ? "+GS" : "",
                     fs_spv_ptr ? "QuadFS" : "DepthOnly");
         }
+    } else {
+        sm_cleanup_failed_gfx_pipe(dev, sp);
     }
     sp->pending.reset();
     sp->gfx_compiled.store(true, std::memory_order_release);
@@ -1891,6 +1861,7 @@ const SmPipeline::SmDynVsEntry* sm_get_dyn_vs_pipe(
 VKAPI_ATTR VkResult VKAPI_CALL sm_CreateGraphicsPipelines(
         VkDevice d, VkPipelineCache, uint32_t count, const VkGraphicsPipelineCreateInfo* cis,
         const VkAllocationCallbacks*, VkPipeline* outs) {
+    if (!d || (count > 0 && (!cis || !outs))) return VK_ERROR_INITIALIZATION_FAILED;
     int old_cancel = PTHREAD_CANCEL_ENABLE;
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);
     struct CancelRestore { int st; ~CancelRestore() { pthread_setcancelstate(st, nullptr); } } _cr{old_cancel};
@@ -1901,7 +1872,11 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateGraphicsPipelines(
     }
     for (uint32_t i = 0; i < count; ++i) {
         const auto& gci = cis[i];
-        auto* sp = new SmPipeline();
+        auto* sp = new (std::nothrow) SmPipeline();
+        if (!sp) {
+            for (uint32_t j = i; j < count; ++j) outs[j] = VK_NULL_HANDLE;
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
         sp->is_compute = false;
         sp->layout = from_h<SmPipelineLayout>(gci.layout);
         if (sp->layout) sp->layout->ref_cnt.fetch_add(1, std::memory_order_relaxed);
@@ -2220,15 +2195,16 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateGraphicsPipelines(
                 }
             }
         }
-        if (!sp->sample_shading && fs_spv_ptr && fs_spv_ptr->size() >= 5 && (*fs_spv_ptr)[0] == 0x07230203u) {
+        if (!sp->sample_shading && fs_spv_ptr && fs_spv_ptr->size() >= 5 && (*fs_spv_ptr)[0] == sm_spv::kMagicNumber) {
             const auto& fw = *fs_spv_ptr;
             for (size_t p = 5; p < fw.size(); ) {
                 uint32_t wc = fw[p] >> 16, op = fw[p] & 0xFFFFu;
                 if (wc == 0 || p + wc > fw.size()) break;
-                if (op == 17u && wc >= 2u && fw[p + 1] == 35u) { sp->sample_shading = true; break; } // OpCapability SampleRateShading
-                if (op == 71u && wc >= 3u && fw[p + 2] == 17u) { sp->sample_shading = true; break; } // OpDecorate Sample
-                if (op == 71u && wc >= 4u && fw[p + 2] == 11u && (fw[p + 3] == 18u || fw[p + 3] == 19u)) { sp->sample_shading = true; break; } // BuiltIn SampleId / SamplePosition
-                if (op == 54u) break; // OpFunction
+                if (op == sm_spv::OpCapability && wc >= 2u && fw[p + 1] == sm_spv::CapSampleRateShading) { sp->sample_shading = true; break; }
+                if (op == sm_spv::OpDecorate && wc >= 3u && fw[p + 2] == sm_spv::DecorationSample) { sp->sample_shading = true; break; }
+                if (op == sm_spv::OpDecorate && wc >= 4u && fw[p + 2] == sm_spv::DecorationBuiltIn &&
+                    (fw[p + 3] == sm_spv::BuiltInSampleId || fw[p + 3] == sm_spv::BuiltInSamplePosition)) { sp->sample_shading = true; break; }
+                if (op == sm_spv::OpFunction) break;
                 p += wc;
             }
         }

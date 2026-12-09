@@ -1,5 +1,6 @@
 // smrast_descriptors.cpp — Bindless resource registration, ShaderModule & DescriptorSet management
 #include "smrast_icd_internal.h"
+#include "smrast_spirv_defs.h"
 
 static inline uint32_t sm_bl_alloc_slot(uint32_t& next, uint32_t max_slots, std::deque<uint32_t>& free_q) {
     if (next < max_slots) return next++;
@@ -563,16 +564,16 @@ uint8_t sm_spirv_bda_write_mode(const uint32_t* w, size_t byte_sz) {
     return !any_write ? 0u : (any_non_push ? 2u : 1u);
 }
 // Opt 26.2: Exact SPIR-V static storage-image write analysis.
-// Returns true ONLY if the module executes OpImageWrite (99) or OpImageTexelPointer (67).
+// Returns true ONLY if the module executes OpImageWrite (99) or OpImageTexelPointer (60).
 bool sm_spirv_writes_storage_image(const uint32_t* w, size_t byte_sz) {
-    if (!w || byte_sz < 20u || w[0] != 0x07230203u) return true; // conservative fallback on malformed SPIR-V
+    if (!w || byte_sz < 20u || w[0] != sm_spv::kMagicNumber) return true; // conservative fallback on malformed SPIR-V
     const size_t nw = byte_sz / 4u;
     for (size_t pos = 5u; pos < nw; ) {
         uint32_t hdr = w[pos];
         uint32_t wc = hdr >> 16u;
         uint32_t op = hdr & 0xFFFFu;
         if (wc == 0u || pos + wc > nw) return true;
-        if (op == 99u /* OpImageWrite */ || op == 67u /* OpImageTexelPointer */) return true;
+        if (op == sm_spv::OpImageWrite || op == sm_spv::OpImageTexelPointer) return true;
         pos += wc;
     }
     return false;

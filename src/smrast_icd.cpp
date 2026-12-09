@@ -2942,6 +2942,7 @@ static inline uint32_t sm_calllog_upgrade_host_cached_mti(SmDevice* dev, uint32_
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL sm_AllocateMemory(VkDevice d, const VkMemoryAllocateInfo* a, const VkAllocationCallbacks* c, VkDeviceMemory* m) {
+    if (!d || !m) return VK_ERROR_INITIALIZATION_FAILED;
     auto* dev = reinterpret_cast<SmDevice*>(d);
     if (!a) return dev->fn.AllocateMemory(dev->real_dev, a, c, m);
     if (!a->pNext) {
@@ -3180,6 +3181,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_InvalidateMappedMemoryRanges(VkDevice d
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateBuffer(VkDevice d, const VkBufferCreateInfo* ci, const VkAllocationCallbacks*, VkBuffer* out) {
+    if (!d || !ci || !out) return VK_ERROR_INITIALIZATION_FAILED;
     auto* dev = reinterpret_cast<SmDevice*>(d);
     VkBufferCreateInfo bci = *ci;
     bool has_usage2 = false;
@@ -3568,6 +3570,7 @@ bool sm_can_linear_alias(SmDevice* dev, const VkImageCreateInfo* ci) {
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImage(VkDevice d, const VkImageCreateInfo* ci, const VkAllocationCallbacks*, VkImage* out) {
+    if (!d || !ci || !out) return VK_ERROR_INITIALIZATION_FAILED;
     auto* dev = reinterpret_cast<SmDevice*>(d);
     VkImageCreateInfo ici = *ci;
     bool depth = is_depth_format(ci->format);
@@ -3746,7 +3749,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImage(VkDevice d, const VkImageCr
             }
         }
     }
-    auto* si = new SmImage();
+    auto* si = new (std::nothrow) SmImage();
+    if (!si) {
+        if (alias_buf != VK_NULL_HANDLE) dev->fn.DestroyBuffer(dev->real_dev, alias_buf, nullptr);
+        if (ri != VK_NULL_HANDLE) dev->fn.DestroyImage(dev->real_dev, ri, nullptr);
+        if (alias_priv_mem != VK_NULL_HANDLE) dev->fn.FreeMemory(dev->real_dev, alias_priv_mem, nullptr);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     si->real_img = ri;
     si->direct_storage_ok = direct_storage_ok;
     si->image_type = ci->imageType;

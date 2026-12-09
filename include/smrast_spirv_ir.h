@@ -109,7 +109,7 @@ struct SmSpirvBuiltins {
 
 SmSpirvBuiltins sm_spirv_reflect_builtins(const std::vector<uint32_t>& spv);
 
-// Check whether a SPIR-V module contains any OpArrayLength (opcode 268) instruction
+// Check whether a SPIR-V module contains any OpArrayLength (opcode 68) instruction
 // (replaces fragile GLSL text `body.find(".length()")` checks when promoting SSBOs to BDA).
 bool sm_spirv_has_op_array_length(const std::vector<uint32_t>& spv);
 

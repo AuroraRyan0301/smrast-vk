@@ -80,10 +80,16 @@ sudo apt-get install -y \
 
 ### Build & Unit Tests
 ```bash
-make -j$(nproc)
+make -j$(nproc) icd     # Core Vulkan ICD (build/libvulkan_smrast.so + build/*.comp.spv)
+make -j$(nproc) tools   # Optional capture/replay/vclock tools (calllog layer, vclock, smrast_replay)
+make -j$(nproc) all     # Full build: icd + tools + self-hosted benchmarks/tests
 make test-unit          # GPU-free unit tests (doctest)
 make test-unit-asan     # GPU-free unit tests with AddressSanitizer + UBSan
 ```
+
+### Core ICD vs Optional Tooling Boundary
+- **Core ICD (`make icd`)**: `build/libvulkan_smrast.so` + compiled compute shaders (`build/*.comp.spv`). Self-contained graphics-on-compute Vulkan 1.3 ICD with zero dependency on capture/replay or clock-virtualization libraries.
+- **Optional Tools (`make tools`)**: Standalone utilities built separately for debugging and offline replay — `build/libVkLayer_SMRAST_calllog.so` (hardware/software-agnostic Vulkan call capture layer), `build/smrast_replay` (offline calllog replayer), and `build/libsmrast_vclock.so` (virtual clock/audio helper for deterministic offline recording).
 
 ### Run Applications with SMRast-VK
 ```bash

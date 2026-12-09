@@ -341,23 +341,30 @@ static VkPipeline make_internal_pipe(SmDevice* dev, const char* spv_path, VkPipe
     return pipe;
 }
 
-bool sm_init_raster_engine(SmDevice* dev) {
-    auto& R = dev->rast;
-    std::string auto_shader_dir;
-    const char* shader_dir = sm_config().shader_dir.empty() ? nullptr : sm_config().shader_dir.c_str();
-    if (!shader_dir || !shader_dir[0]) {
-        Dl_info dli{};
-        if (dladdr((void*)&sm_init_raster_engine, &dli) && dli.dli_fname && dli.dli_fname[0]) {
-            std::string so_path(dli.dli_fname);
-            size_t slash = so_path.find_last_of('/');
-            if (slash != std::string::npos) {
-                auto_shader_dir = so_path.substr(0, slash);
-                shader_dir = auto_shader_dir.c_str();
-            }
+static uint64_t sm_query_device_vram(SmDevice* dev) {
+    uint64_t dev_vram = 0;
+    if (dev && dev->pd) {
+        for (uint32_t hi = 0; hi < dev->pd->mem_props.memoryHeapCount; ++hi) {
+            if (dev->pd->mem_props.memoryHeaps[hi].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                dev_vram = std::max<uint64_t>(dev_vram, dev->pd->mem_props.memoryHeaps[hi].size);
         }
-        if (!shader_dir || !shader_dir[0]) shader_dir = "./build";
     }
+    return dev_vram;
+}
 
+static void sm_init_raster_dsls(SmDevice* dev) {
+    auto& R = dev->rast;
+    auto make_ssbo_dsl_pl = [&](uint32_t n_ssbo, uint32_t push_bytes, VkDescriptorSetLayout& dsl, VkPipelineLayout& pl) {
+        VkDescriptorSetLayoutBinding b[16];
+        for (uint32_t i = 0; i < n_ssbo; ++i)
+            b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, n_ssbo, b};
+        dev->fn.CreateDescriptorSetLayout(dev->real_dev, &ci, nullptr, &dsl);
+        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes};
+        VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl,
+                                        push_bytes > 0u ? 1u : 0u, push_bytes > 0u ? &pcr : nullptr};
+        dev->fn.CreatePipelineLayout(dev->real_dev, &plci, nullptr, &pl);
+    };
     // 1. DescriptorSetLayouts for Clear (8-MRT+Depth+Vis+Stencil+UBO+HiZ+TileCount), Bin, Fine, IndirectPrep, DepthOnly, Blit, HiZUpdate, VS-int, FS-int
     {
         VkDescriptorSetLayoutBinding b[14];
@@ -370,70 +377,13 @@ bool sm_init_raster_engine(SmDevice* dev) {
         VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &R.clear_dsl, 0, nullptr};
         dev->fn.CreatePipelineLayout(dev->real_dev, &plci, nullptr, &R.clear_pl);
     }
-    {
-        VkDescriptorSetLayoutBinding b[10];
-        for (uint32_t i = 0; i < 10; ++i) b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 10, b};
-        dev->fn.CreateDescriptorSetLayout(dev->real_dev, &ci, nullptr, &R.bin_dsl);
-        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 128};
-        VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &R.bin_dsl, 1, &pcr};
-        dev->fn.CreatePipelineLayout(dev->real_dev, &plci, nullptr, &R.bin_pl);
-    }
-    {
-        VkDescriptorSetLayoutBinding b[10];
-        for (uint32_t i = 0; i < 10; ++i) b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 10, b};
-        dev->fn.CreateDescriptorSetLayout(dev->real_dev, &ci, nullptr, &R.fine_dsl);
-        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 64};
-        VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &R.fine_dsl, 1, &pcr};
-        dev->fn.CreatePipelineLayout(dev->real_dev, &plci, nullptr, &R.fine_pl);
-    }
-    {
-        VkDescriptorSetLayoutBinding b[7];
-        for (uint32_t i = 0; i < 7; ++i) b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 7, b};
-        dev->fn.CreateDescriptorSetLayout(dev->real_dev, &ci, nullptr, &R.ind_prep_dsl);
-        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 64};
-        VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &R.ind_prep_dsl, 1, &pcr};
-        dev->fn.CreatePipelineLayout(dev->real_dev, &plci, nullptr, &R.ind_prep_pl);
-    }
-    {
-        // v1.5 GPU-Driven Indexed VS Vertex Reuse Scanner: 0=DispCmd, 1=VsUbo, 2=MegaMeta, 3=MegaIdx, 4=TileCount
-        VkDescriptorSetLayoutBinding b[5];
-        for (uint32_t i = 0; i < 5; ++i) b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 5, b};
-        dev->fn.CreateDescriptorSetLayout(dev->real_dev, &ci, nullptr, &R.idx_scan_dsl);
-        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 48};
-        VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &R.idx_scan_dsl, 1, &pcr};
-        dev->fn.CreatePipelineLayout(dev->real_dev, &plci, nullptr, &R.idx_scan_pl);
-    }
-    {
-        VkDescriptorSetLayoutBinding b[5];
-        for (uint32_t i = 0; i < 5; ++i) b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 5, b};
-        dev->fn.CreateDescriptorSetLayout(dev->real_dev, &ci, nullptr, &R.depth_only_dsl);
-        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 24};
-        VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &R.depth_only_dsl, 1, &pcr};
-        dev->fn.CreatePipelineLayout(dev->real_dev, &plci, nullptr, &R.depth_only_pl);
-    }
-    {
-        VkDescriptorSetLayoutBinding b[2];
-        for (uint32_t i = 0; i < 2; ++i) b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, b};
-        dev->fn.CreateDescriptorSetLayout(dev->real_dev, &ci, nullptr, &R.blit_dsl);
-        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 80};
-        VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &R.blit_dsl, 1, &pcr};
-        dev->fn.CreatePipelineLayout(dev->real_dev, &plci, nullptr, &R.blit_pl);
-    }
-    {
-        VkDescriptorSetLayoutBinding b[5];
-        for (uint32_t i = 0; i < 5; ++i) b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 5, b};
-        dev->fn.CreateDescriptorSetLayout(dev->real_dev, &ci, nullptr, &R.hiz_update_dsl);
-        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 24};
-        VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &R.hiz_update_dsl, 1, &pcr};
-        dev->fn.CreatePipelineLayout(dev->real_dev, &plci, nullptr, &R.hiz_update_pl);
-    }
+    make_ssbo_dsl_pl(10u, 128u, R.bin_dsl,        R.bin_pl);
+    make_ssbo_dsl_pl(10u,  64u, R.fine_dsl,       R.fine_pl);
+    make_ssbo_dsl_pl( 7u,  64u, R.ind_prep_dsl,   R.ind_prep_pl);
+    make_ssbo_dsl_pl( 5u,  48u, R.idx_scan_dsl,   R.idx_scan_pl);
+    make_ssbo_dsl_pl( 5u,  24u, R.depth_only_dsl, R.depth_only_pl);
+    make_ssbo_dsl_pl( 2u,  80u, R.blit_dsl,       R.blit_pl);
+    make_ssbo_dsl_pl( 5u,  24u, R.hiz_update_dsl, R.hiz_update_pl);
     {
         // XFB capture set: 0=InVert, 1..4=XfbOut0..3, 5=XfbMeta(DYN), 6=XfbState, 7=TileCounts, 8=XfbQuery
         VkDescriptorSetLayoutBinding b[9];
@@ -470,8 +420,7 @@ bool sm_init_raster_engine(SmDevice* dev) {
         VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 21, b};
         dev->fn.CreateDescriptorSetLayout(dev->real_dev, &ci, nullptr, &R.fs_int_dsl);
     }
-    // v1.3 Global Bindless Descriptor Indexing Heap (UPDATE_AFTER_BIND + PARTIALLY_BOUND)
-    // Gated by dynamically probed DeviceCapabilities & BackendProfile.
+    // Global Bindless Descriptor Indexing Heap (UPDATE_AFTER_BIND + PARTIALLY_BOUND)
     if (dev->pd && dev->pd->profile.enable_bindless) {
         const bool use_tbuf = (dev->has_tbuf_bindless && dev->fn.CreateBufferView != nullptr);
         const uint32_t non_tbuf_sampled = SM_BINDLESS_MAX_TEX + SM_BINDLESS_MAX_IMG +
@@ -511,54 +460,38 @@ bool sm_init_raster_engine(SmDevice* dev) {
             R.has_bindless_tbuf = use_tbuf;
         }
     }
+}
 
-    // 2. Load compiled internal Compute Rasterizer SPIR-V shaders onto H20 qf[2]
-    char p_clear[512], p_bin[512], p_pbin[512], p_fine[512], p_ind[512], p_dep[512], p_blit[512], p_hiz[512], p_xfb[512];
-    snprintf(p_clear, sizeof(p_clear), "%s/smrast_clear.comp.spv", shader_dir);
-    snprintf(p_bin,   sizeof(p_bin),   "%s/smrast_bin.comp.spv",   shader_dir);
-    snprintf(p_pbin,  sizeof(p_pbin),  "%s/smrast_prim_bin.comp.spv", shader_dir);
-    snprintf(p_fine,  sizeof(p_fine),  "%s/smrast_fine.comp.spv",  shader_dir);
-    snprintf(p_ind,   sizeof(p_ind),   "%s/smrast_indirect_prep.comp.spv", shader_dir);
-    snprintf(p_dep,   sizeof(p_dep),   "%s/smrast_depth_only.comp.spv", shader_dir);
-    snprintf(p_blit,  sizeof(p_blit),  "%s/smrast_blit.comp.spv",  shader_dir);
-    snprintf(p_hiz,   sizeof(p_hiz),   "%s/smrast_hiz_update.comp.spv", shader_dir);
-    snprintf(p_xfb,   sizeof(p_xfb),   "%s/smrast_xfb.comp.spv",   shader_dir);
-    R.clear_pipe      = make_internal_pipe(dev, p_clear, R.clear_pl);
-    R.bin_pipe        = make_internal_pipe(dev, p_bin,   R.bin_pl);
-    R.prim_bin_pipe   = make_internal_pipe(dev, p_pbin,  R.bin_pl);
-    R.fine_pipe       = make_internal_pipe(dev, p_fine,  R.fine_pl);
-    R.ind_prep_pipe   = make_internal_pipe(dev, p_ind,   R.ind_prep_pl);
-    R.depth_only_pipe = make_internal_pipe(dev, p_dep,   R.depth_only_pl);
-    R.blit_pipe       = make_internal_pipe(dev, p_blit,  R.blit_pl);
-    R.hiz_update_pipe = make_internal_pipe(dev, p_hiz,   R.hiz_update_pl);
-    R.xfb_pipe        = make_internal_pipe(dev, p_xfb,   R.xfb_pl);
-    if (!R.clear_pipe || !R.bin_pipe || !R.prim_bin_pipe || !R.fine_pipe || !R.ind_prep_pipe || !R.depth_only_pipe || !R.blit_pipe || !R.hiz_update_pipe || !R.xfb_pipe) return false;
+static bool sm_init_raster_pipelines(SmDevice* dev, const char* shader_dir) {
+    auto& R = dev->rast;
+    auto load_pipe = [&](const char* spv_name, VkPipelineLayout pl) -> VkPipeline {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s", shader_dir, spv_name);
+        return make_internal_pipe(dev, path, pl);
+    };
+    auto load_push_only_pipe = [&](const char* spv_name, uint32_t push_bytes, VkPipelineLayout& pl, VkPipeline& pipe) {
+        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes};
+        VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 0, nullptr, 1, &pcr};
+        if (dev->fn.CreatePipelineLayout(dev->real_dev, &plci, nullptr, &pl) == VK_SUCCESS)
+            pipe = load_pipe(spv_name, pl);
+    };
+    R.clear_pipe      = load_pipe("smrast_clear.comp.spv",         R.clear_pl);
+    R.bin_pipe        = load_pipe("smrast_bin.comp.spv",           R.bin_pl);
+    R.prim_bin_pipe   = load_pipe("smrast_prim_bin.comp.spv",      R.bin_pl);
+    R.fine_pipe       = load_pipe("smrast_fine.comp.spv",          R.fine_pl);
+    R.ind_prep_pipe   = load_pipe("smrast_indirect_prep.comp.spv", R.ind_prep_pl);
+    R.depth_only_pipe = load_pipe("smrast_depth_only.comp.spv",    R.depth_only_pl);
+    R.blit_pipe       = load_pipe("smrast_blit.comp.spv",          R.blit_pl);
+    R.hiz_update_pipe = load_pipe("smrast_hiz_update.comp.spv",    R.hiz_update_pl);
+    R.xfb_pipe        = load_pipe("smrast_xfb.comp.spv",           R.xfb_pl);
+    if (!R.clear_pipe || !R.bin_pipe || !R.prim_bin_pipe || !R.fine_pipe || !R.ind_prep_pipe ||
+        !R.depth_only_pipe || !R.blit_pipe || !R.hiz_update_pipe || !R.xfb_pipe) return false;
     if (dev->has_bda) {
-        char p_bin_bda[512], p_iscan[512], p_mdi[512];
-        snprintf(p_bin_bda, sizeof(p_bin_bda), "%s/smrast_bin_bda.comp.spv", shader_dir);
-        snprintf(p_iscan,   sizeof(p_iscan),   "%s/smrast_idx_scan.comp.spv", shader_dir);
-        snprintf(p_mdi,     sizeof(p_mdi),     "%s/smrast_mdi_compact.comp.spv", shader_dir);
-        R.bin_bda_pipe  = make_internal_pipe(dev, p_bin_bda, R.bin_pl);
-        R.idx_scan_pipe = make_internal_pipe(dev, p_iscan,   R.idx_scan_pl);
-        VkPushConstantRange mdi_pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 128};
-        VkPipelineLayoutCreateInfo mplci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 0, nullptr, 1, &mdi_pcr};
-        if (dev->fn.CreatePipelineLayout(dev->real_dev, &mplci, nullptr, &R.mdi_compact_pl) == VK_SUCCESS) {
-            R.mdi_compact_pipe = make_internal_pipe(dev, p_mdi, R.mdi_compact_pl);
-        }
-        char p_qadd[512];
-        snprintf(p_qadd, sizeof(p_qadd), "%s/smrast_qadd.comp.spv", shader_dir);
-        VkPushConstantRange qadd_pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 80};
-        VkPipelineLayoutCreateInfo qplci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 0, nullptr, 1, &qadd_pcr};
-        if (dev->fn.CreatePipelineLayout(dev->real_dev, &qplci, nullptr, &R.qadd_pl) == VK_SUCCESS) {
-            R.qadd_pipe = make_internal_pipe(dev, p_qadd, R.qadd_pl);
-        }
-        char p_mp[512];
-        snprintf(p_mp, sizeof(p_mp), "%s/smrast_mesh_prep.comp.spv", shader_dir);
-        VkPushConstantRange mp_pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 80};
-        VkPipelineLayoutCreateInfo mpci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 0, nullptr, 1, &mp_pcr};
-        if (dev->fn.CreatePipelineLayout(dev->real_dev, &mpci, nullptr, &R.mesh_prep_pl) == VK_SUCCESS) {
-            R.mesh_prep_pipe = make_internal_pipe(dev, p_mp, R.mesh_prep_pl);
-        }
+        R.bin_bda_pipe  = load_pipe("smrast_bin_bda.comp.spv",  R.bin_pl);
+        R.idx_scan_pipe = load_pipe("smrast_idx_scan.comp.spv", R.idx_scan_pl);
+        load_push_only_pipe("smrast_mdi_compact.comp.spv", 128u, R.mdi_compact_pl, R.mdi_compact_pipe);
+        load_push_only_pipe("smrast_qadd.comp.spv",         80u, R.qadd_pl,        R.qadd_pipe);
+        load_push_only_pipe("smrast_mesh_prep.comp.spv",    80u, R.mesh_prep_pl,   R.mesh_prep_pipe);
     }
     {
         VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &R.fs_int_dsl, 0, nullptr};
@@ -577,35 +510,24 @@ bool sm_init_raster_engine(SmDevice* dev) {
             }
         }
     }
+    return true;
+}
 
-    // 3. Configure Indirect-First Multi-Slot Scratch Ring (4 slots on >=24 GiB VRAM GPUs like H20/H200!)
-    {
-        uint64_t dev_vram = 0;
-        if (dev->pd) {
-            for (uint32_t hi = 0; hi < dev->pd->mem_props.memoryHeapCount; ++hi) {
-                if (dev->pd->mem_props.memoryHeaps[hi].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
-                    dev_vram = std::max<uint64_t>(dev_vram, dev->pd->mem_props.memoryHeaps[hi].size);
-            }
-        }
-        R.num_slots = (dev_vram >= (80ULL << 30)) ? SM_MAX_RASTER_SLOTS
-                    : ((dev_vram >= (64ULL << 30)) ? std::min<uint32_t>(16u, SM_MAX_RASTER_SLOTS)
-                    : ((dev_vram >= (48ULL << 30)) ? std::min<uint32_t>(8u, SM_MAX_RASTER_SLOTS)
-                    : ((dev_vram >= (24ULL << 30)) ? std::min<uint32_t>(4u, SM_MAX_RASTER_SLOTS) : 1u)));
-        if (sm_config().num_slots > 0u) {
-            R.num_slots = std::clamp(sm_config().num_slots, 1u, (uint32_t)SM_MAX_RASTER_SLOTS);
-        }
+static bool sm_init_raster_buffers(SmDevice* dev) {
+    auto& R = dev->rast;
+    const uint64_t dev_vram = sm_query_device_vram(dev);
+    R.num_slots = (dev_vram >= (80ULL << 30)) ? SM_MAX_RASTER_SLOTS
+                : ((dev_vram >= (64ULL << 30)) ? std::min<uint32_t>(16u, SM_MAX_RASTER_SLOTS)
+                : ((dev_vram >= (48ULL << 30)) ? std::min<uint32_t>(8u, SM_MAX_RASTER_SLOTS)
+                : ((dev_vram >= (24ULL << 30)) ? std::min<uint32_t>(4u, SM_MAX_RASTER_SLOTS) : 1u)));
+    if (sm_config().num_slots > 0u) {
+        R.num_slots = std::clamp(sm_config().num_slots, 1u, (uint32_t)SM_MAX_RASTER_SLOTS);
     }
     // Pre-allocate Slot 0: 4.0M verts + 1.8M tris + 1.5M GS-out verts on H20 HBM3; Slots 1..N-1 allocate lazily on demand!
     if (!sm_ensure_geom_capacity(dev, 4000000, 1800000, 0u)) return false;
 
     VkBufferUsageFlags ssbo_u = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    {
-        uint64_t dev_vram = 0;
-        for (uint32_t h = 0; h < dev->pd->mem_props.memoryHeapCount; ++h)
-            if (dev->pd->mem_props.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
-                dev_vram = std::max(dev_vram, (uint64_t)dev->pd->mem_props.memoryHeaps[h].size);
-        R.cap_gs_verts = (dev_vram >= (24ULL << 30)) ? 3000000u : 1500000u;
-    }
+    R.cap_gs_verts = (dev_vram >= (24ULL << 30)) ? 3000000u : 1500000u;
     if (!create_buf(dev, (VkDeviceSize)R.cap_gs_verts * SM_VERT_STRIDE_VEC4 * 16, ssbo_u,
                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, R.gs_vert_buf, R.gs_vert_mem, nullptr, 0, &R.gs_vert_bda)) return false;
     R.cap_tess_patch_vec4 = 2097152u; // 32 MB intermediate TCS -> TES patch storage on H20 HBM3
@@ -617,6 +539,9 @@ bool sm_init_raster_engine(SmDevice* dev) {
                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, R.mesh_task_buf, R.mesh_task_mem, nullptr, 0, &R.mesh_task_bda)) return false;
     if (!create_buf(dev, 65536, ssbo_u | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | (dev->has_bda ? (VkBufferUsageFlags)VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : (VkBufferUsageFlags)0u),
                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, R.dummy_buf, R.dummy_mem)) return false;
+    VkMemoryPropertyFlags hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    VkMemoryPropertyFlags hv_rebar = (!sm_config().no_rebar)
+                                     ? (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | hv) : hv;
     if (dev->has_bda && dev->fn.GetBufferDeviceAddress) {
         // Reallocate dummy_buf (64KB zeroed) with DEVICE_ADDRESS_BIT memory flag so null BDA UBO pointers safely read zeroes!
         dev->fn.DestroyBuffer(dev->real_dev, R.dummy_buf, nullptr);
@@ -628,11 +553,8 @@ bool sm_init_raster_engine(SmDevice* dev) {
         VkMemoryRequirements dmr{};
         dev->fn.GetBufferMemoryRequirements(dev->real_dev, R.dummy_buf, &dmr);
         VkMemoryAllocateFlagsInfo dafi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
-        VkMemoryPropertyFlags hv_req  = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        VkMemoryPropertyFlags hv_pref = (!sm_config().no_rebar)
-                                        ? (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | hv_req) : hv_req;
         VkMemoryAllocateInfo dmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &dafi, dmr.size,
-            sm_find_mem_type_prefer(dev->pd, dmr.memoryTypeBits, hv_pref, hv_req)};
+            sm_find_mem_type_prefer(dev->pd, dmr.memoryTypeBits, hv_rebar, hv)};
         if (dev->fn.AllocateMemory(dev->real_dev, &dmai, nullptr, &R.dummy_mem) != VK_SUCCESS) return false;
         if (dev->fn.BindBufferMemory(dev->real_dev, R.dummy_buf, R.dummy_mem, 0) != VK_SUCCESS) return false;
         void* dp = nullptr;
@@ -643,23 +565,16 @@ bool sm_init_raster_engine(SmDevice* dev) {
         VkBufferDeviceAddressInfo bdai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, R.dummy_buf};
         R.dummy_buf_bda = dev->fn.GetBufferDeviceAddress(dev->real_dev, &bdai);
     }
-    // Wave 3D-4: 6x 64 KB per-face cubemap scratch buffers for batched 6-face layered SyncA2I (60 -> ~6 barriers!)
     for (int f = 0; f < 6; ++f) {
         create_buf(dev, 65536, ssbo_u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                    R.cubemap_face_buf[f], R.cubemap_face_mem[f], nullptr, 0, &R.cubemap_face_bda[f]);
     }
-    // Per-slot 256 KB indirect dispatch + batched indirect metadata + persistent WS cursors + isolated 4 KB sync_bda tail!
     for (uint32_t si = 0; si < R.num_slots; ++si) {
         auto& S = R.slots[si];
         if (!create_buf(dev, 262144, ssbo_u | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                         S.ind_disp_buf, S.ind_disp_mem, nullptr, 0, &S.ind_disp_bda)) return false;
         S.sync_bda = (S.ind_disp_bda != 0ULL) ? (S.ind_disp_bda + 64512ULL * 4ULL) : 0ULL;
     }
-    // v1.4 H20 Full-ReBAR HBM3 Residency: prefer DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT (128 GiB BAR1 -> 4 TB/s HBM3 + 60 MB L2!)
-    VkMemoryPropertyFlags hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    VkMemoryPropertyFlags hv_rebar = (!sm_config().no_rebar)
-                                     ? (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | hv) : hv;
-    // 2 MB (65,536 x 32B) pure DEVICE_LOCAL L2-resident lock-free Seqlock static index-scan cache + 64-chunk GPU snapshot ring!
     if (dev->has_bda) {
         create_buf(dev, 65536ULL * 32ULL, ssbo_u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, R.idx_cache_buf, R.idx_cache_mem, nullptr, 0, &R.idx_cache_bda);
         void* snap_p = nullptr;
@@ -696,8 +611,6 @@ bool sm_init_raster_engine(SmDevice* dev) {
                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hv, R.mega_ind_bda_buf, R.mega_ind_bda_mem, &ind_bda_p, hv_rebar, &R.mega_ind_bda_bda)) {
             R.mega_ind_bda_ptr = reinterpret_cast<uint64_t*>(ind_bda_p);
         }
-    }
-    if (dev->has_bda && dev->fn.GetBufferDeviceAddress) {
         VkDeviceSize misz = (VkDeviceSize)SmRasterEngine::MAX_DRAWS_IN_FLIGHT * sizeof(SmMegaIdxMeta);
         VkBufferCreateInfo mbci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, misz,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, VK_SHARING_MODE_EXCLUSIVE};
@@ -727,8 +640,32 @@ bool sm_init_raster_engine(SmDevice* dev) {
     if (!create_buf(dev, 256, ssbo_u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, R.xfb_state_buf, R.xfb_state_mem)) return false;
     if (!create_buf(dev, (VkDeviceSize)SmRasterEngine::MAX_AUX_SLOTS * sizeof(SmXfbDrawMeta),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hv, R.xfb_meta_buf, R.xfb_meta_mem, &R.xfb_meta_ptr, hv_rebar)) return false;
+    return true;
+}
 
-    // v1.3 Allocate Global Bindless Descriptor Pool & Set + Dummy 1x1 2D/3D Textures/Sampler/TexelBufs at Slot 0
+static bool sm_create_dummy_img(SmDevice* dev, VkImageCreateFlags flags, VkImageType img_type, VkFormat fmt,
+                                uint32_t layers, VkImageUsageFlags usage, VkImage& out_img, VkDeviceMemory& out_mem) {
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, flags, img_type, fmt,
+        {1, 1, 1}, 1, layers, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+        usage, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+    if (dev->fn.CreateImage(dev->real_dev, &ci, nullptr, &out_img) != VK_SUCCESS) return false;
+    VkMemoryRequirements mr{};
+    dev->fn.GetImageMemoryRequirements(dev->real_dev, out_img, &mr);
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size,
+        sm_find_mem_type(dev->pd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+    if (dev->fn.AllocateMemory(dev->real_dev, &mai, nullptr, &out_mem) != VK_SUCCESS) return false;
+    dev->fn.BindImageMemory(dev->real_dev, out_img, out_mem, 0);
+    return true;
+}
+
+static void sm_init_raster_bindless_dummies(SmDevice* dev) {
+    auto& R = dev->rast;
+    auto make_view = [&](VkImage img, VkImageViewType vt, VkFormat fmt, uint32_t layers, VkImageView& out_v) {
+        VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, img,
+            vt, fmt, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers}};
+        dev->fn.CreateImageView(dev->real_dev, &ivci, nullptr, &out_v);
+    };
+    const VkImageUsageFlags samp_u = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (R.has_bindless && R.bindless_dsl) {
         const uint32_t np = R.has_bindless_tbuf ? 5u : 4u;
         VkDescriptorPoolSize bps[5] = {
@@ -744,94 +681,25 @@ bool sm_init_raster_engine(SmDevice* dev) {
         if (dev->fn.CreateDescriptorPool(dev->real_dev, &bpci, nullptr, &R.bindless_pool) == VK_SUCCESS) {
             VkDescriptorSetAllocateInfo bai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, R.bindless_pool, 1, &R.bindless_dsl};
             if (dev->fn.AllocateDescriptorSets(dev->real_dev, &bai, &R.bindless_ds) == VK_SUCCESS) {
-                // Create 1x1 dummy 2D + 1x1x1 3D + 1x1x6 Cube textures + sampler for safe slot 0
-                VkImageCreateInfo tci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
-                    {1, 1, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
-                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
-                if (dev->fn.CreateImage(dev->real_dev, &tci, nullptr, &R.dummy_tex_img) == VK_SUCCESS) {
-                    VkMemoryRequirements tmr{};
-                    dev->fn.GetImageMemoryRequirements(dev->real_dev, R.dummy_tex_img, &tmr);
-                    VkMemoryAllocateInfo tmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, tmr.size,
-                        sm_find_mem_type(dev->pd, tmr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
-                    if (dev->fn.AllocateMemory(dev->real_dev, &tmai, nullptr, &R.dummy_tex_mem) == VK_SUCCESS) {
-                        dev->fn.BindImageMemory(dev->real_dev, R.dummy_tex_img, R.dummy_tex_mem, 0);
-                        VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, R.dummy_tex_img,
-                            VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-                        dev->fn.CreateImageView(dev->real_dev, &ivci, nullptr, &R.dummy_tex_view);
-                        VkImageViewCreateInfo ivcia{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, R.dummy_tex_img,
-                            VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_FORMAT_R8G8B8A8_UNORM, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-                        dev->fn.CreateImageView(dev->real_dev, &ivcia, nullptr, &R.dummy_img2darr_view);
-                    }
+                if (sm_create_dummy_img(dev, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, 1, samp_u, R.dummy_tex_img, R.dummy_tex_mem)) {
+                    make_view(R.dummy_tex_img, VK_IMAGE_VIEW_TYPE_2D,       VK_FORMAT_R8G8B8A8_UNORM, 1, R.dummy_tex_view);
+                    make_view(R.dummy_tex_img, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_FORMAT_R8G8B8A8_UNORM, 1, R.dummy_img2darr_view);
                 }
-                VkImageCreateInfo tciu2{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_R32_UINT,
-                    {1, 1, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
-                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
-                if (dev->fn.CreateImage(dev->real_dev, &tciu2, nullptr, &R.dummy_uimg2d) == VK_SUCCESS) {
-                    VkMemoryRequirements tmru2{};
-                    dev->fn.GetImageMemoryRequirements(dev->real_dev, R.dummy_uimg2d, &tmru2);
-                    VkMemoryAllocateInfo tmaiu2{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, tmru2.size,
-                        sm_find_mem_type(dev->pd, tmru2.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
-                    if (dev->fn.AllocateMemory(dev->real_dev, &tmaiu2, nullptr, &R.dummy_uimg2d_mem) == VK_SUCCESS) {
-                        dev->fn.BindImageMemory(dev->real_dev, R.dummy_uimg2d, R.dummy_uimg2d_mem, 0);
-                        VkImageViewCreateInfo ivciu2{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, R.dummy_uimg2d,
-                            VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R32_UINT, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-                        dev->fn.CreateImageView(dev->real_dev, &ivciu2, nullptr, &R.dummy_uimg2d_view);
-                    }
-                }
-                VkImageCreateInfo tciu3{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_3D, VK_FORMAT_R32_UINT,
-                    {1, 1, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
-                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
-                if (dev->fn.CreateImage(dev->real_dev, &tciu3, nullptr, &R.dummy_uimg3d) == VK_SUCCESS) {
-                    VkMemoryRequirements tmru3{};
-                    dev->fn.GetImageMemoryRequirements(dev->real_dev, R.dummy_uimg3d, &tmru3);
-                    VkMemoryAllocateInfo tmaiu3{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, tmru3.size,
-                        sm_find_mem_type(dev->pd, tmru3.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
-                    if (dev->fn.AllocateMemory(dev->real_dev, &tmaiu3, nullptr, &R.dummy_uimg3d_mem) == VK_SUCCESS) {
-                        dev->fn.BindImageMemory(dev->real_dev, R.dummy_uimg3d, R.dummy_uimg3d_mem, 0);
-                        VkImageViewCreateInfo ivciu3{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, R.dummy_uimg3d,
-                            VK_IMAGE_VIEW_TYPE_3D, VK_FORMAT_R32_UINT, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-                        dev->fn.CreateImageView(dev->real_dev, &ivciu3, nullptr, &R.dummy_uimg3d_view);
-                    }
-                }
-                VkImageCreateInfo tci3{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM,
-                    {1, 1, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
-                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
-                if (dev->fn.CreateImage(dev->real_dev, &tci3, nullptr, &R.dummy_img3d) == VK_SUCCESS) {
-                    VkMemoryRequirements tmr3{};
-                    dev->fn.GetImageMemoryRequirements(dev->real_dev, R.dummy_img3d, &tmr3);
-                    VkMemoryAllocateInfo tmai3{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, tmr3.size,
-                        sm_find_mem_type(dev->pd, tmr3.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
-                    if (dev->fn.AllocateMemory(dev->real_dev, &tmai3, nullptr, &R.dummy_img3d_mem) == VK_SUCCESS) {
-                        dev->fn.BindImageMemory(dev->real_dev, R.dummy_img3d, R.dummy_img3d_mem, 0);
-                        VkImageViewCreateInfo ivci3{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, R.dummy_img3d,
-                            VK_IMAGE_VIEW_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-                        dev->fn.CreateImageView(dev->real_dev, &ivci3, nullptr, &R.dummy_img3d_view);
-                    }
-                }
-                VkImageCreateInfo tcic{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
-                    {1, 1, 1}, 1, 6, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
-                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
-                if (dev->fn.CreateImage(dev->real_dev, &tcic, nullptr, &R.dummy_cube) == VK_SUCCESS) {
-                    VkMemoryRequirements tmrc{};
-                    dev->fn.GetImageMemoryRequirements(dev->real_dev, R.dummy_cube, &tmrc);
-                    VkMemoryAllocateInfo tmaic{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, tmrc.size,
-                        sm_find_mem_type(dev->pd, tmrc.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
-                    if (dev->fn.AllocateMemory(dev->real_dev, &tmaic, nullptr, &R.dummy_cube_mem) == VK_SUCCESS) {
-                        dev->fn.BindImageMemory(dev->real_dev, R.dummy_cube, R.dummy_cube_mem, 0);
-                        VkImageViewCreateInfo ivcic{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, R.dummy_cube,
-                            VK_IMAGE_VIEW_TYPE_CUBE, VK_FORMAT_R8G8B8A8_UNORM, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 6}};
-                        dev->fn.CreateImageView(dev->real_dev, &ivcic, nullptr, &R.dummy_cube_view);
-                        VkImageViewCreateInfo ivcica{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, R.dummy_cube,
-                            VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, VK_FORMAT_R8G8B8A8_UNORM, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 6}};
-                        dev->fn.CreateImageView(dev->real_dev, &ivcica, nullptr, &R.dummy_cubearr_view);
-                    }
+                if (sm_create_dummy_img(dev, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_R32_UINT, 1, samp_u, R.dummy_uimg2d, R.dummy_uimg2d_mem))
+                    make_view(R.dummy_uimg2d, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R32_UINT, 1, R.dummy_uimg2d_view);
+                if (sm_create_dummy_img(dev, 0, VK_IMAGE_TYPE_3D, VK_FORMAT_R32_UINT, 1, samp_u, R.dummy_uimg3d, R.dummy_uimg3d_mem))
+                    make_view(R.dummy_uimg3d, VK_IMAGE_VIEW_TYPE_3D, VK_FORMAT_R32_UINT, 1, R.dummy_uimg3d_view);
+                if (sm_create_dummy_img(dev, 0, VK_IMAGE_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM, 1, samp_u, R.dummy_img3d, R.dummy_img3d_mem))
+                    make_view(R.dummy_img3d, VK_IMAGE_VIEW_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM, 1, R.dummy_img3d_view);
+                if (sm_create_dummy_img(dev, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, 6, samp_u, R.dummy_cube, R.dummy_cube_mem)) {
+                    make_view(R.dummy_cube, VK_IMAGE_VIEW_TYPE_CUBE,       VK_FORMAT_R8G8B8A8_UNORM, 6, R.dummy_cube_view);
+                    make_view(R.dummy_cube, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, VK_FORMAT_R8G8B8A8_UNORM, 6, R.dummy_cubearr_view);
                 }
                 VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, nullptr, 0,
                     VK_FILTER_LINEAR, VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_LINEAR,
                     VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
                 dev->fn.CreateSampler(dev->real_dev, &sci, nullptr, &R.dummy_sampler);
 
-                // Transition dummy_tex_img, dummy_img3d & dummy_cube to SHADER_READ_ONLY_OPTIMAL once synchronously
                 if ((R.dummy_tex_img || R.dummy_img3d || R.dummy_cube) && dev->main_queue && dev->main_queue->real_q) {
                     VkCommandPool tcp = VK_NULL_HANDLE;
                     VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
@@ -890,18 +758,10 @@ bool sm_init_raster_engine(SmDevice* dev) {
                         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, R.bindless_ds, 5, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,          &di_cube,  nullptr, nullptr},
                     };
                     uint32_t nw = 6u;
-                    if (R.dummy_cubearr_view) {
-                        ws[nw++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, R.bindless_ds, 6, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &di_cubearr, nullptr, nullptr};
-                    }
-                    if (R.dummy_uimg3d_view) {
-                        ws[nw++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, R.bindless_ds, 10, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &di_uimg3d, nullptr, nullptr};
-                    }
-                    if (R.dummy_uimg2d_view) {
-                        ws[nw++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, R.bindless_ds, 11, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &di_uimg2d, nullptr, nullptr};
-                    }
-                    if (R.dummy_img2darr_view) {
-                        ws[nw++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, R.bindless_ds, 12, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &di_img2darr, nullptr, nullptr};
-                    }
+                    if (R.dummy_cubearr_view)  ws[nw++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, R.bindless_ds,  6, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &di_cubearr,  nullptr, nullptr};
+                    if (R.dummy_uimg3d_view)   ws[nw++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, R.bindless_ds, 10, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &di_uimg3d,   nullptr, nullptr};
+                    if (R.dummy_uimg2d_view)   ws[nw++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, R.bindless_ds, 11, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &di_uimg2d,   nullptr, nullptr};
+                    if (R.dummy_img2darr_view) ws[nw++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, R.bindless_ds, 12, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &di_img2darr, nullptr, nullptr};
                     if (R.has_bindless_tbuf && dev->fn.CreateBufferView && R.dummy_buf) {
                         const VkFormat dfmts[3] = {
                             VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32B32A32_UINT, VK_FORMAT_R32G32B32A32_SINT
@@ -912,10 +772,9 @@ bool sm_init_raster_engine(SmDevice* dev) {
                             if (dev->fn.CreateBufferView(dev->real_dev, &bvci, nullptr, &R.dummy_tbuf[k]) != VK_SUCCESS) tb_ok = false;
                         }
                         if (tb_ok) {
-                            for (uint32_t k = 0; k < 3u; ++k) {
+                            for (uint32_t k = 0; k < 3u; ++k)
                                 ws[nw++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, R.bindless_ds, 7u + k, 0, 1,
                                             VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, nullptr, nullptr, &R.dummy_tbuf[k]};
-                            }
                         } else {
                             R.has_bindless_tbuf = false;
                         }
@@ -934,53 +793,43 @@ bool sm_init_raster_engine(SmDevice* dev) {
     }
 
     // Unconditional 1x1 R32_SFLOAT dummy storage image (GENERAL) for FS internal set binding 20
-    {
-        VkImageCreateInfo sci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_R32_SFLOAT,
-            {1, 1, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
-            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
-        if (dev->fn.CreateImage(dev->real_dev, &sci, nullptr, &R.dummy_storage_img) == VK_SUCCESS) {
-            VkMemoryRequirements smr{};
-            dev->fn.GetImageMemoryRequirements(dev->real_dev, R.dummy_storage_img, &smr);
-            VkMemoryAllocateInfo smai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, smr.size,
-                sm_find_mem_type(dev->pd, smr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
-            if (dev->fn.AllocateMemory(dev->real_dev, &smai, nullptr, &R.dummy_storage_mem) == VK_SUCCESS) {
-                dev->fn.BindImageMemory(dev->real_dev, R.dummy_storage_img, R.dummy_storage_mem, 0);
-                VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, R.dummy_storage_img,
-                    VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R32_SFLOAT, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-                dev->fn.CreateImageView(dev->real_dev, &ivci, nullptr, &R.dummy_storage_view);
-                if (dev->main_queue && dev->main_queue->real_q) {
-                    VkCommandPool tcp = VK_NULL_HANDLE;
-                    VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
-                        VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, dev->pd->backend_compute_qf};
-                    if (dev->fn.CreateCommandPool(dev->real_dev, &cpci, nullptr, &tcp) == VK_SUCCESS) {
-                        VkCommandBuffer tcb = VK_NULL_HANDLE;
-                        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, tcp, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-                        if (dev->fn.AllocateCommandBuffers(dev->real_dev, &cbai, &tcb) == VK_SUCCESS) {
-                            VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-                            dev->fn.BeginCommandBuffer(tcb, &cbbi);
-                            VkImageMemoryBarrier bar{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_SHADER_WRITE_BIT,
-                                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-                                R.dummy_storage_img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-                            dev->fn.CmdPipelineBarrier(tcb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                                       0, 0, nullptr, 0, nullptr, 1, &bar);
-                            dev->fn.EndCommandBuffer(tcb);
-                            VkFence tf = VK_NULL_HANDLE;
-                            VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-                            if (dev->fn.CreateFence(dev->real_dev, &fci, nullptr, &tf) == VK_SUCCESS) {
-                                VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &tcb, 0, nullptr};
-                                { std::lock_guard<std::mutex> qlk(dev->main_queue->mtx); dev->fn.QueueSubmit(dev->main_queue->real_q, 1, &si, tf); }
-                                dev->fn.WaitForFences(dev->real_dev, 1, &tf, VK_TRUE, 5000000000ULL);
-                                dev->fn.DestroyFence(dev->real_dev, tf, nullptr);
-                            }
-                        }
-                        dev->fn.DestroyCommandPool(dev->real_dev, tcp, nullptr);
+    if (sm_create_dummy_img(dev, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_R32_SFLOAT, 1,
+                            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                            R.dummy_storage_img, R.dummy_storage_mem)) {
+        make_view(R.dummy_storage_img, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R32_SFLOAT, 1, R.dummy_storage_view);
+        if (dev->main_queue && dev->main_queue->real_q) {
+            VkCommandPool tcp = VK_NULL_HANDLE;
+            VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
+                VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, dev->pd->backend_compute_qf};
+            if (dev->fn.CreateCommandPool(dev->real_dev, &cpci, nullptr, &tcp) == VK_SUCCESS) {
+                VkCommandBuffer tcb = VK_NULL_HANDLE;
+                VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, tcp, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+                if (dev->fn.AllocateCommandBuffers(dev->real_dev, &cbai, &tcb) == VK_SUCCESS) {
+                    VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+                    dev->fn.BeginCommandBuffer(tcb, &cbbi);
+                    VkImageMemoryBarrier bar{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_SHADER_WRITE_BIT,
+                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                        R.dummy_storage_img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+                    dev->fn.CmdPipelineBarrier(tcb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                               0, 0, nullptr, 0, nullptr, 1, &bar);
+                    dev->fn.EndCommandBuffer(tcb);
+                    VkFence tf = VK_NULL_HANDLE;
+                    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+                    if (dev->fn.CreateFence(dev->real_dev, &fci, nullptr, &tf) == VK_SUCCESS) {
+                        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &tcb, 0, nullptr};
+                        { std::lock_guard<std::mutex> qlk(dev->main_queue->mtx); dev->fn.QueueSubmit(dev->main_queue->real_q, 1, &si, tf); }
+                        dev->fn.WaitForFences(dev->real_dev, 1, &tf, VK_TRUE, 5000000000ULL);
+                        dev->fn.DestroyFence(dev->real_dev, tf, nullptr);
                     }
                 }
+                dev->fn.DestroyCommandPool(dev->real_dev, tcp, nullptr);
             }
         }
     }
+}
 
-    // 4. Batch-allocate cached DS ring pools (32,768 cached sets/stage w/ dynamic SSBO offsets -> 0 vkUpdateDescriptorSets/draw!)
+static bool sm_init_raster_ds_rings(SmDevice* dev) {
+    auto& R = dev->rast;
     uint32_t ND = SmRasterEngine::MAX_DS_RING;
     uint32_t NI = SmRasterEngine::MAX_IND_SLOTS;
     uint32_t NA = SmRasterEngine::MAX_AUX_SLOTS;
@@ -1021,11 +870,30 @@ bool sm_init_raster_engine(SmDevice* dev) {
             if (dev->fn.AllocateDescriptorSets(dev->real_dev, &iai, &R.slots[si].idx_scan_ds) != VK_SUCCESS) return false;
         }
     }
+    return true;
+}
 
-    // Pre-size Slot 0 vis_buf to 4096x4096 so 4K color & shadow maps never reallocate mid-frame across DX12 worker threads!
+bool sm_init_raster_engine(SmDevice* dev) {
+    std::string auto_shader_dir;
+    const char* shader_dir = sm_config().shader_dir.empty() ? nullptr : sm_config().shader_dir.c_str();
+    if (!shader_dir || !shader_dir[0]) {
+        Dl_info dli{};
+        if (dladdr((void*)&sm_init_raster_engine, &dli) && dli.dli_fname && dli.dli_fname[0]) {
+            std::string so_path(dli.dli_fname);
+            size_t slash = so_path.find_last_of('/');
+            if (slash != std::string::npos) {
+                auto_shader_dir = so_path.substr(0, slash);
+                shader_dir = auto_shader_dir.c_str();
+            }
+        }
+        if (!shader_dir || !shader_dir[0]) shader_dir = "./build";
+    }
+    sm_init_raster_dsls(dev);
+    if (!sm_init_raster_pipelines(dev, shader_dir)) return false;
+    if (!sm_init_raster_buffers(dev)) return false;
+    sm_init_raster_bindless_dummies(dev);
+    if (!sm_init_raster_ds_rings(dev)) return false;
     if (!sm_ensure_vis_size(dev, 4096, 4096, 0u)) return false;
-
-    // Initialize optional native Hopper CUDA/PTX 8.2 backend (VK_NVX_binary_import + TMA + DPX + Uber-Kernel)
     sm_hopper_init(dev);
     return true;
 }
