@@ -3,6 +3,12 @@ GLIBC_2.17 {
         clock_gettime;
 };
 
+GLIBC_2.2.5 {
+    global:
+        gettimeofday;
+        sigaction;
+};
+
 PULSE_0 {
     global:
         pa_stream_new;
@@ -21,6 +27,8 @@ PULSE_0 {
         pa_stream_update_sample_rate;
         pa_stream_set_write_callback;
         pa_rtclock_now;
+        pa_context_rttime_new;
+        pa_context_rttime_restart;
 };
 
 SMVCLOCK_1 {

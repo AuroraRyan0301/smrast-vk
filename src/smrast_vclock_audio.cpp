@@ -14,9 +14,15 @@
 #include <mutex>
 #include <atomic>
 #include <algorithm>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <link.h>
+#include <signal.h>
+#include <ucontext.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -43,12 +49,156 @@
 namespace {
 
 using PfnClockGettime = int(*)(clockid_t, struct timespec*);
+using PfnGettimeofday = int(*)(struct timeval*, void*);
+using PfnSigaction = int(*)(int, const struct sigaction*, struct sigaction*);
 static PfnClockGettime g_real_clock_gettime = nullptr;
+static PfnGettimeofday g_real_gettimeofday = nullptr;
+static PfnSigaction g_real_sigaction = nullptr;
 
 static inline uint64_t real_mono_ns() {
     struct timespec ts{};
-    if (g_real_clock_gettime) g_real_clock_gettime(CLOCK_MONOTONIC, &ts);
+    syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static inline uint64_t real_rt_ns() {
+    struct timespec ts{};
+    syscall(SYS_clock_gettime, CLOCK_REALTIME, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+// --- Lock-free RDTSC/RDTSCP virtualization state (PR_SET_TSC = PR_TSC_SIGSEGV, armed on Present via tgkill) ---
+static std::atomic<bool> g_tsc_want{false};
+static std::atomic<bool> g_tsc_trap_active{false};
+static std::atomic<bool> g_atomic_locked{false};
+static std::atomic<uint64_t> g_atomic_tsc{0};
+static std::atomic<uint32_t> g_tsc_intra{0};
+static std::atomic<uint64_t> g_tsc_win_traps{0};
+static std::atomic<uint64_t> g_tsc_lin_traps{0};
+static uint64_t g_tsc_hz = 3000000000ULL;
+static uint64_t g_tsc_base_tsc = 0;
+static uint64_t g_tsc_base_vns = 0;
+static struct sigaction g_chained_segv_sa{};
+static std::mutex g_sig_mtx;
+
+static void tsc_arm_thread_handler(int) {
+    prctl(PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0);
+}
+
+static void tsc_enable_all_threads_once() {
+    if (!g_tsc_want.load(std::memory_order_acquire)) return;
+    bool expected = false;
+    if (!g_tsc_trap_active.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
+    int arm_sig = SIGRTMAX - 2;
+    struct sigaction asa{};
+    asa.sa_handler = tsc_arm_thread_handler;
+    asa.sa_flags = SA_RESTART;
+    sigemptyset(&asa.sa_mask);
+    if (g_real_sigaction) g_real_sigaction(arm_sig, &asa, nullptr);
+    pid_t pid = getpid();
+    pid_t self_tid = (pid_t)syscall(SYS_gettid);
+    int n_armed = 1;
+    prctl(PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0);
+    if (DIR* d = opendir("/proc/self/task")) {
+        while (struct dirent* e = readdir(d)) {
+            if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+            pid_t tid = (pid_t)atoi(e->d_name);
+            if (tid > 0 && tid != self_tid) {
+                if (syscall(SYS_tgkill, pid, tid, arm_sig) == 0) n_armed++;
+            }
+        }
+        closedir(d);
+    }
+    fprintf(stderr, "[SmVClock] Armed PR_SET_TSC (PR_TSC_SIGSEGV) across %d threads (%.3f GHz)\n",
+            n_armed, (double)g_tsc_hz / 1e9);
+}
+
+static inline uint64_t raw_rdtsc_now(uint32_t* out_aux = nullptr) {
+    uint32_t lo = 0, hi = 0, aux = 0;
+    if (out_aux) {
+        __asm__ volatile("rdtscp" : "=a"(lo), "=d"(hi), "=c"(aux));
+        *out_aux = aux;
+    } else {
+        __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    }
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+
+static inline uint64_t read_real_tsc_safe(uint32_t* out_aux = nullptr) {
+    if (g_tsc_trap_active.load(std::memory_order_acquire)) {
+        prctl(PR_SET_TSC, PR_TSC_ENABLE, 0, 0, 0);
+        uint64_t t = raw_rdtsc_now(out_aux);
+        prctl(PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0);
+        return t;
+    }
+    return raw_rdtsc_now(out_aux);
+}
+
+static void vclock_sigsegv_handler(int sig, siginfo_t* si, void* uctx) {
+    if (g_tsc_trap_active.load(std::memory_order_acquire) &&
+        si && (si->si_code == SI_KERNEL || si->si_addr == nullptr) && uctx) {
+        auto* uc = reinterpret_cast<ucontext_t*>(uctx);
+        const uint8_t* rip = reinterpret_cast<const uint8_t*>(uc->uc_mcontext.gregs[REG_RIP]);
+        int insn_len = 0;
+        bool is_rdtscp = false;
+        if (rip[0] == 0x0f && rip[1] == 0x31) {
+            insn_len = 2;
+        } else if (rip[0] == 0x0f && rip[1] == 0x01 && rip[2] == 0xf9) {
+            insn_len = 3;
+            is_rdtscp = true;
+        }
+        if (insn_len > 0) {
+            bool is_win_pe = ((uintptr_t)rip < 0x700000000000ULL);
+            uint64_t val = 0;
+            uint32_t aux = 0;
+            if (is_win_pe && g_atomic_locked.load(std::memory_order_acquire)) {
+                g_tsc_win_traps.fetch_add(1, std::memory_order_relaxed);
+                uint32_t bump = g_tsc_intra.fetch_add(1, std::memory_order_relaxed);
+                if (bump > 100000u) bump = 100000u;
+                val = g_atomic_tsc.load(std::memory_order_acquire) + (uint64_t)bump;
+            } else {
+                g_tsc_lin_traps.fetch_add(1, std::memory_order_relaxed);
+                prctl(PR_SET_TSC, PR_TSC_ENABLE, 0, 0, 0);
+                val = raw_rdtsc_now(is_rdtscp ? &aux : nullptr);
+                prctl(PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0);
+            }
+            uc->uc_mcontext.gregs[REG_RAX] = (greg_t)(val & 0xFFFFFFFFULL);
+            uc->uc_mcontext.gregs[REG_RDX] = (greg_t)(val >> 32);
+            if (is_rdtscp) uc->uc_mcontext.gregs[REG_RCX] = (greg_t)aux;
+            uc->uc_mcontext.gregs[REG_RIP] += insn_len;
+            return;
+        }
+    }
+    if ((g_chained_segv_sa.sa_flags & SA_SIGINFO) && g_chained_segv_sa.sa_sigaction) {
+        g_chained_segv_sa.sa_sigaction(sig, si, uctx);
+        return;
+    }
+    if (g_chained_segv_sa.sa_handler != SIG_DFL && g_chained_segv_sa.sa_handler != SIG_IGN && g_chained_segv_sa.sa_handler) {
+        g_chained_segv_sa.sa_handler(sig);
+        return;
+    }
+    struct sigaction dfl{};
+    dfl.sa_handler = SIG_DFL;
+    if (g_real_sigaction) g_real_sigaction(SIGSEGV, &dfl, nullptr);
+    raise(SIGSEGV);
+}
+
+static void tsc_sync_locked(uint64_t vns, bool entering_lock) {
+    if (!g_tsc_want.load(std::memory_order_acquire)) return;
+    if (entering_lock || g_tsc_base_tsc == 0) {
+        g_tsc_base_tsc = read_real_tsc_safe(nullptr);
+        g_tsc_base_vns = vns;
+        g_atomic_tsc.store(g_tsc_base_tsc, std::memory_order_release);
+        g_tsc_intra.store(0, std::memory_order_relaxed);
+        g_atomic_locked.store(true, std::memory_order_release);
+        tsc_enable_all_threads_once();
+        return;
+    }
+    uint64_t elapsed_ns = (vns > g_tsc_base_vns) ? (vns - g_tsc_base_vns) : 0ULL;
+    uint64_t vtsc = g_tsc_base_tsc + (uint64_t)(((__uint128_t)elapsed_ns * g_tsc_hz) / 1000000000ULL);
+    g_atomic_tsc.store(vtsc, std::memory_order_release);
+    g_tsc_intra.store(0, std::memory_order_relaxed);
+    g_atomic_locked.store(true, std::memory_order_release);
 }
 
 // --- Process filter (matches SMRAST_CALLLOG_PROC so wineserver/helpers stay untouched!) ---
@@ -111,59 +261,168 @@ static inline bool is_ntdll_caller(void* ret_addr) {
     return false;
 }
 
-// --- Two-state FREE / LOCKED Virtual Clock ---
+// --- Two-state FREE / LOCKED Virtual Clock + Private KUSER_SHARED_DATA (0x7ffe0000) ---
 struct VClockState {
     std::mutex mtx;
     bool locked = false;
     uint64_t present_count = 0;
     uint64_t locked_frame = 0;
-    uint64_t base_vns = 0;         // vns at lock entry
-    uint64_t cur_frame_vns = 0;    // exact frame virtual time
+    uint64_t base_vns = 0;         // monotonic vns at lock entry
+    uint64_t cur_frame_vns = 0;    // exact frame virtual monotonic time
     uint64_t last_vns = 0;         // strictly monotonic watermark
     uint64_t last_real_ns = 0;     // real mono ns at last query or present
     uint64_t last_present_real = 0;
     uint32_t intra_calls = 0;
     uint64_t qpc_intercepts = 0;
+    uint64_t rt_intercepts = 0;
+
+    // Synchronized CLOCK_REALTIME offset: rt_ns = vns + rt_offset_ns (signed)
+    bool rt_init = false;
+    int64_t rt_offset_ns = 0;
+
+    // Private memfd-backed KUSER_SHARED_DATA @ 0x7ffe0000 (PROT_READ at 0x7ffe0000, RW at kusd_rw)
+    int kusd_fd = -1;
+    uint8_t* kusd_rw = nullptr;
+    bool kusd_tried = false;
+    uint64_t kusd_base_vns = 0;
+    uint64_t kusd_base_sys100 = 0;
+    uint64_t kusd_base_int100 = 0;
+    uint64_t kusd_base_tick_ms = 0;
+    uint64_t kusd_last_written_vns = 0;
 };
 static VClockState g_vc;
 
-static uint64_t vclock_query_ns() {
-    std::lock_guard<std::mutex> lk(g_vc.mtx);
-    uint64_t rnow = real_mono_ns();
+static inline uint64_t read_ksystem_time(const uint8_t* base, size_t off) {
+    uint32_t hi1, lo, hi2;
+    do {
+        hi1 = *reinterpret_cast<const volatile uint32_t*>(base + off + 4);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        lo  = *reinterpret_cast<const volatile uint32_t*>(base + off + 0);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        hi2 = *reinterpret_cast<const volatile uint32_t*>(base + off + 8);
+    } while (hi1 != hi2);
+    return ((uint64_t)hi1 << 32) | (uint64_t)lo;
+}
+
+static inline void write_ksystem_time(uint8_t* base, size_t off, uint64_t val) {
+    uint32_t lo = (uint32_t)(val & 0xFFFFFFFFULL);
+    uint32_t hi = (uint32_t)(val >> 32);
+    *reinterpret_cast<volatile uint32_t*>(base + off + 8) = hi; // High2Time
+    std::atomic_thread_fence(std::memory_order_release);
+    *reinterpret_cast<volatile uint32_t*>(base + off + 0) = lo; // LowPart
+    std::atomic_thread_fence(std::memory_order_release);
+    *reinterpret_cast<volatile uint32_t*>(base + off + 4) = hi; // High1Time
+}
+
+static void kusd_update_locked(uint64_t vns) {
+    if (!g_vc.kusd_rw) return;
+    if (vns == g_vc.kusd_last_written_vns) return;
+    g_vc.kusd_last_written_vns = vns;
+    uint64_t elapsed_ns = (vns > g_vc.kusd_base_vns) ? (vns - g_vc.kusd_base_vns) : 0ULL;
+    uint64_t sys100  = g_vc.kusd_base_sys100 + (elapsed_ns / 100ULL);
+    uint64_t int100  = g_vc.kusd_base_int100 + (elapsed_ns / 100ULL);
+    uint64_t tick_ms = g_vc.kusd_base_tick_ms + (elapsed_ns / 1000000ULL);
+    // Exact Wine wineserver::set_current_time offsets:
+    //   +0x014 SystemTime, +0x008 InterruptTime, +0x320 TickCount, +0x000 TickCountLowDeprecated
+    write_ksystem_time(g_vc.kusd_rw, 0x014, sys100);
+    write_ksystem_time(g_vc.kusd_rw, 0x008, int100);
+    write_ksystem_time(g_vc.kusd_rw, 0x320, tick_ms);
+    *reinterpret_cast<volatile uint32_t*>(g_vc.kusd_rw + 0x000) = (uint32_t)(tick_ms & 0xFFFFFFFFULL);
+}
+
+static void kusd_attach_locked(uint64_t vns) {
+    if (g_vc.kusd_tried) return;
+    g_vc.kusd_tried = true;
+    const uintptr_t kKusdAddr = 0x7ffe0000ULL;
+    unsigned char vec = 0;
+    if (mincore(reinterpret_cast<void*>(kKusdAddr), 4096, &vec) != 0) return;
+    int fd = memfd_create("smrast_kusd", MFD_CLOEXEC);
+    if (fd < 0) return;
+    if (ftruncate(fd, 4096) != 0) { close(fd); return; }
+    void* rw = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (rw == MAP_FAILED) { close(fd); return; }
+    const uint8_t* src = reinterpret_cast<const uint8_t*>(kKusdAddr);
+    std::memcpy(rw, src, 4096);
+    uint64_t sys100  = read_ksystem_time(src, 0x014);
+    uint64_t int100  = read_ksystem_time(src, 0x008);
+    uint64_t tick_ms = read_ksystem_time(src, 0x320);
+    void* ro = mmap(reinterpret_cast<void*>(kKusdAddr), 4096, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0);
+    if (ro == MAP_FAILED) {
+        munmap(rw, 4096);
+        close(fd);
+        return;
+    }
+    g_vc.kusd_fd = fd;
+    g_vc.kusd_rw = reinterpret_cast<uint8_t*>(rw);
+    g_vc.kusd_base_vns = vns;
+    g_vc.kusd_base_sys100 = sys100;
+    g_vc.kusd_base_int100 = int100;
+    g_vc.kusd_base_tick_ms = tick_ms;
+    g_vc.kusd_last_written_vns = 0;
+    kusd_update_locked(vns);
+    fprintf(stderr, "[SmVClock] Virtualized KUSER_SHARED_DATA @ 0x7ffe0000 (tick_ms=%llu int100=%llu)\n",
+            (unsigned long long)tick_ms, (unsigned long long)int100);
+}
+
+static inline void ensure_clock_init_locked(uint64_t rnow) {
     if (g_vc.last_real_ns == 0) {
         g_vc.last_real_ns = rnow;
         g_vc.last_vns = rnow;
     }
-    g_vc.qpc_intercepts++;
+    if (!g_vc.rt_init) {
+        g_vc.rt_init = true;
+        uint64_t rrt = real_rt_ns();
+        g_vc.rt_offset_ns = (int64_t)rrt - (int64_t)g_vc.last_vns;
+    }
+}
+
+static uint64_t vclock_query_ns_locked(bool is_rt) {
+    uint64_t rnow = real_mono_ns();
+    ensure_clock_init_locked(rnow);
+    if (is_rt) g_vc.rt_intercepts++;
+    else g_vc.qpc_intercepts++;
+    uint64_t v = 0;
     if (g_vc.locked) {
         // Safety valve: if game is in a loading screen / shader compile (> stall_unlock_ns without Present), revert to FREE
         if (rnow > g_vc.last_present_real && (rnow - g_vc.last_present_real) > g_stall_unlock_ns) {
             g_vc.locked = false;
+            g_atomic_locked.store(false, std::memory_order_release);
             g_vc.last_real_ns = rnow;
         } else {
             // Strictly monotonic non-decreasing within [cur_frame_vns, cur_frame_vns + 100us] (0 drift even at 500k QPC/frame!)
             uint64_t bump = std::min<uint64_t>((uint64_t)g_vc.intra_calls, 100000ULL);
             g_vc.intra_calls++;
-            uint64_t v = g_vc.cur_frame_vns + bump;
+            v = g_vc.cur_frame_vns + bump;
             if (v < g_vc.last_vns) v = g_vc.last_vns;
             g_vc.last_vns = v;
-            return v;
+            return is_rt ? (uint64_t)((int64_t)v + g_vc.rt_offset_ns) : v;
         }
     }
     // FREE state: advance smoothly from last_vns by real delta
     uint64_t dt = (rnow > g_vc.last_real_ns) ? (rnow - g_vc.last_real_ns) : 0ULL;
     g_vc.last_real_ns = rnow;
     g_vc.last_vns += dt;
-    return g_vc.last_vns;
+    if (g_vc.kusd_rw && (g_vc.last_vns - g_vc.kusd_last_written_vns) >= 1000000ULL) {
+        kusd_update_locked(g_vc.last_vns);
+    }
+    v = g_vc.last_vns;
+    return is_rt ? (uint64_t)((int64_t)v + g_vc.rt_offset_ns) : v;
+}
+
+static uint64_t vclock_query_ns() {
+    std::lock_guard<std::mutex> lk(g_vc.mtx);
+    return vclock_query_ns_locked(false);
+}
+
+static uint64_t vclock_query_rt_ns() {
+    std::lock_guard<std::mutex> lk(g_vc.mtx);
+    return vclock_query_ns_locked(true);
 }
 
 static uint64_t vclock_step_present() {
     std::lock_guard<std::mutex> lk(g_vc.mtx);
     uint64_t rnow = real_mono_ns();
-    if (g_vc.last_real_ns == 0) {
-        g_vc.last_real_ns = rnow;
-        g_vc.last_vns = rnow;
-    }
+    ensure_clock_init_locked(rnow);
     g_vc.present_count++;
     g_vc.last_present_real = rnow;
     if (g_vfps == 0) return g_vc.last_vns;
@@ -177,6 +436,9 @@ static uint64_t vclock_step_present() {
             if (g_vc.cur_frame_vns <= g_vc.last_vns) g_vc.cur_frame_vns = g_vc.last_vns + 1000ULL;
             g_vc.last_vns = g_vc.cur_frame_vns;
             g_vc.intra_calls = 0;
+            kusd_attach_locked(g_vc.cur_frame_vns);
+            kusd_update_locked(g_vc.cur_frame_vns);
+            tsc_sync_locked(g_vc.cur_frame_vns, true);
         }
         return g_vc.last_vns;
     }
@@ -187,6 +449,15 @@ static uint64_t vclock_step_present() {
     g_vc.cur_frame_vns = next_vns;
     g_vc.last_vns = next_vns;
     g_vc.intra_calls = 0;
+    kusd_attach_locked(g_vc.cur_frame_vns);
+    kusd_update_locked(g_vc.cur_frame_vns);
+    tsc_sync_locked(g_vc.cur_frame_vns, false);
+    if ((g_vc.locked_frame % 60ULL) == 0ULL) {
+        fprintf(stderr, "[SmVClock] Stats locked_f=%llu qpc=%llu rt=%llu tsc_win=%llu tsc_lin=%llu\n",
+                (unsigned long long)g_vc.locked_frame, (unsigned long long)g_vc.qpc_intercepts,
+                (unsigned long long)g_vc.rt_intercepts, (unsigned long long)g_tsc_win_traps.load(),
+                (unsigned long long)g_tsc_lin_traps.load());
+    }
     return g_vc.cur_frame_vns;
 }
 
@@ -245,6 +516,9 @@ using PfnPaStreamUpdTiming  = void*(*)(void*, void(*)(void*, int, void*), void*)
 using PfnPaStreamUpdRate    = void*(*)(void*, uint32_t, void(*)(void*, int, void*), void*);
 using PfnPaStreamSetWriteCb = void(*)(void*, void(*)(void*, size_t, void*), void*);
 using PfnPaRtclockNow       = uint64_t(*)();
+using PfnPaTimeEventCb      = void(*)(void*, void*, const struct timeval*, void*);
+using PfnPaCtxRttimeNew     = void*(*)(void*, uint64_t, PfnPaTimeEventCb, void*);
+using PfnPaCtxRttimeRestart = void(*)(void*, void*, uint64_t);
 
 struct PulseRealApi {
     PfnPaStreamNew stream_new = nullptr;
@@ -263,6 +537,8 @@ struct PulseRealApi {
     PfnPaStreamUpdRate stream_upd_rate = nullptr;
     PfnPaStreamSetWriteCb stream_set_write_cb = nullptr;
     PfnPaRtclockNow rtclock_now = nullptr;
+    PfnPaCtxRttimeNew ctx_rttime_new = nullptr;
+    PfnPaCtxRttimeRestart ctx_rttime_restart = nullptr;
     void* pa_lib = nullptr;
     bool loaded = false;
     void load() {
@@ -294,9 +570,59 @@ struct PulseRealApi {
         stream_upd_rate     = (PfnPaStreamUpdRate)load_pa("pa_stream_update_sample_rate");
         stream_set_write_cb = (PfnPaStreamSetWriteCb)load_pa("pa_stream_set_write_callback");
         rtclock_now         = (PfnPaRtclockNow)load_pa("pa_rtclock_now");
+        ctx_rttime_new      = (PfnPaCtxRttimeNew)load_pa("pa_context_rttime_new");
+        ctx_rttime_restart  = (PfnPaCtxRttimeRestart)load_pa("pa_context_rttime_restart");
     }
 };
 static PulseRealApi g_pa;
+
+// Virtualized PulseAudio rttime timer slots (gates winepulse pa_streams_timer_cb to exact virtual time!)
+struct PaTimerSlot {
+    bool in_use = false;
+    void* ctx = nullptr;
+    void* ev = nullptr;
+    PfnPaTimeEventCb cb = nullptr;
+    void* ud = nullptr;
+    uint64_t target_usec = UINT64_MAX;
+};
+static constexpr int kMaxPaTimers = 64;
+static PaTimerSlot g_pa_timers[kMaxPaTimers]{};
+static std::mutex g_pa_timer_mtx;
+static std::atomic<uint64_t> g_pa_timer_fires{0};
+static std::atomic<uint64_t> g_pa_timer_deferred{0};
+
+static inline uint64_t real_pa_now_usec() {
+    return g_pa.rtclock_now ? g_pa.rtclock_now() : (real_mono_ns() / 1000ULL);
+}
+
+static void vclock_pa_timer_cb(void* api, void* e, const struct timeval* tv, void* ud) {
+    auto* slot = reinterpret_cast<PaTimerSlot*>(ud);
+    if (!slot) return;
+    PfnPaTimeEventCb real_cb = nullptr;
+    void* real_ud = nullptr;
+    void* ctx = nullptr;
+    uint64_t target = UINT64_MAX;
+    {
+        std::lock_guard<std::mutex> lk(g_pa_timer_mtx);
+        real_cb = slot->cb;
+        real_ud = slot->ud;
+        ctx = slot->ctx;
+        target = slot->target_usec;
+    }
+    if (g_proc_enabled && g_vfps > 0 && g_audio_enabled && g_atomic_locked.load(std::memory_order_acquire) &&
+        target != UINT64_MAX) {
+        uint64_t vnow_us = vclock_query_ns() / 1000ULL;
+        if (vnow_us < target) {
+            g_pa_timer_deferred.fetch_add(1, std::memory_order_relaxed);
+            if (g_pa.ctx_rttime_restart && ctx && e) {
+                g_pa.ctx_rttime_restart(ctx, e, real_pa_now_usec() + 2000ULL);
+            }
+            return;
+        }
+    }
+    g_pa_timer_fires.fetch_add(1, std::memory_order_relaxed);
+    if (real_cb) real_cb(api, e, tv, real_ud);
+}
 
 static uint32_t pa_bps(int fmt) {
     switch (fmt) {
@@ -474,6 +800,10 @@ __attribute__((constructor))
 static void smrast_vclock_ctor() {
     void* p_cg = dlvsym(RTLD_NEXT, "clock_gettime", "GLIBC_2.17");
     g_real_clock_gettime = (PfnClockGettime)(p_cg ? p_cg : dlsym(RTLD_NEXT, "clock_gettime"));
+    void* p_gt = dlvsym(RTLD_NEXT, "gettimeofday", "GLIBC_2.2.5");
+    g_real_gettimeofday = (PfnGettimeofday)(p_gt ? p_gt : dlsym(RTLD_NEXT, "gettimeofday"));
+    void* p_sa = dlvsym(RTLD_NEXT, "sigaction", "GLIBC_2.2.5");
+    g_real_sigaction = (PfnSigaction)(p_sa ? p_sa : dlsym(RTLD_NEXT, "sigaction"));
     const char* vf = getenv("SMRAST_VIRTUAL_FPS");
     const char* au = getenv("SMRAST_CALLLOG_AUDIO");
     const char* dr = getenv("SMRAST_CALLLOG_DIR");
@@ -505,12 +835,35 @@ static void smrast_vclock_ctor() {
         strncpy(g_arm_file, af, sizeof(g_arm_file) - 1); g_arm_file[sizeof(g_arm_file) - 1] = '\0';
         g_armed = (access(g_arm_file, F_OK) == 0);
     }
+
+    // Calibrate real TSC frequency and prepare SIGSEGV chaining (PR_SET_TSC armed lazily on first locked Present!)
+    bool want_tsc = (g_vfps > 0);
+    if (const char* tv = getenv("SMRAST_VCLOCK_TSC"); tv && *tv) want_tsc = (atoi(tv) != 0);
+    if (want_tsc && g_real_sigaction) {
+        uint64_t t0_ns = real_mono_ns();
+        uint64_t t0_tsc = raw_rdtsc_now(nullptr);
+        usleep(5000);
+        uint64_t t1_ns = real_mono_ns();
+        uint64_t t1_tsc = raw_rdtsc_now(nullptr);
+        if (t1_ns > t0_ns && t1_tsc > t0_tsc) {
+            g_tsc_hz = (uint64_t)(((__uint128_t)(t1_tsc - t0_tsc) * 1000000000ULL) / (t1_ns - t0_ns));
+        }
+        struct sigaction sa{};
+        sa.sa_sigaction = vclock_sigsegv_handler;
+        sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
+        sigemptyset(&sa.sa_mask);
+        if (g_real_sigaction(SIGSEGV, &sa, &g_chained_segv_sa) == 0) {
+            g_tsc_want.store(true, std::memory_order_release);
+        }
+    }
+
     refresh_ntdll_ranges();
     char cb_buf[64];
     snprintf(cb_buf, sizeof(cb_buf), "%d:%llx", (int)getpid(), (unsigned long long)(uintptr_t)&smrast_vclock_on_present);
     setenv("SMRAST_VCLOCK_CB_PTR", cb_buf, 1);
-    fprintf(stderr, "[SmVClock] Initialized pid=%d vfps=%u audio=%d armed=%d dir=%s arm=%s\n",
-            (int)getpid(), g_vfps, (int)g_audio_enabled, (int)g_armed, g_out_dir, g_arm_file);
+    fprintf(stderr, "[SmVClock] Initialized pid=%d vfps=%u audio=%d armed=%d tsc=%d(%.3fGHz) dir=%s arm=%s\n",
+            (int)getpid(), g_vfps, (int)g_audio_enabled, (int)g_armed,
+            (int)g_tsc_want.load(), (double)g_tsc_hz / 1e9, g_out_dir, g_arm_file);
 }
 
 } // namespace
@@ -532,6 +885,12 @@ void smrast_vclock_on_present(uint64_t fid, uint64_t* out_vclock_ns, uint64_t* o
         if (g_armed) {
             if (g_vfps > 0) vns = vclock_step_present();
             if (g_audio_enabled) audio_drain_frame(astart, acnt, true);
+            if ((g_vc.locked_frame % 60ULL) == 0ULL && g_vc.locked_frame > 0) {
+                fprintf(stderr, "[SmVClock] AudioTimer locked_f=%llu pa_fires=%llu pa_def=%llu\n",
+                        (unsigned long long)g_vc.locked_frame,
+                        (unsigned long long)g_pa_timer_fires.load(),
+                        (unsigned long long)g_pa_timer_deferred.load());
+            }
         } else {
             if (g_audio_enabled) audio_drain_frame(astart, acnt, false);
         }
@@ -546,15 +905,67 @@ int clock_gettime(clockid_t clk_id, struct timespec* tp) {
         void* p_cg = dlvsym(RTLD_NEXT, "clock_gettime", "GLIBC_2.17");
         g_real_clock_gettime = (PfnClockGettime)(p_cg ? p_cg : dlsym(RTLD_NEXT, "clock_gettime"));
     }
-    if (g_proc_enabled && g_vfps > 0 &&
-        (clk_id == CLOCK_MONOTONIC || clk_id == CLOCK_MONOTONIC_RAW || clk_id == CLOCK_MONOTONIC_COARSE) &&
-        is_ntdll_caller(__builtin_return_address(0))) {
-        uint64_t vns = vclock_query_ns();
-        tp->tv_sec = (time_t)(vns / 1000000000ULL);
-        tp->tv_nsec = (long)(vns % 1000000000ULL);
-        return 0;
+    if (g_proc_enabled && g_vfps > 0 && is_ntdll_caller(__builtin_return_address(0))) {
+        // NOTE: Do NOT intercept CLOCK_MONOTONIC (1)! In Wine ntdll.so, CLOCK_MONOTONIC is used exclusively
+        // by fsync_wait_objects / linux_wait_objs / NtReadFile to build absolute Linux futex/poll timeouts;
+        // returning virtual time behind real CLOCK_MONOTONIC causes every WaitForSingleObject/Sleep to
+        // return ETIMEDOUT immediately in a 500k/s spinloop! NtQueryPerformanceCounter uses CLOCK_MONOTONIC_RAW (4)
+        // (or CLOCK_MONOTONIC_COARSE (6)), and NtQuerySystemTime / RtlGetSystemTimePrecise use CLOCK_REALTIME (0).
+        if (clk_id == CLOCK_MONOTONIC_RAW || clk_id == CLOCK_MONOTONIC_COARSE) {
+            uint64_t vns = vclock_query_ns();
+            tp->tv_sec = (time_t)(vns / 1000000000ULL);
+            tp->tv_nsec = (long)(vns % 1000000000ULL);
+            return 0;
+        }
+        if (clk_id == CLOCK_REALTIME || clk_id == CLOCK_REALTIME_COARSE) {
+            uint64_t rns = vclock_query_rt_ns();
+            tp->tv_sec = (time_t)(rns / 1000000000ULL);
+            tp->tv_nsec = (long)(rns % 1000000000ULL);
+            return 0;
+        }
+    }
+    if (g_tsc_trap_active.load(std::memory_order_acquire)) {
+        return (int)syscall(SYS_clock_gettime, clk_id, tp);
     }
     return g_real_clock_gettime(clk_id, tp);
+}
+
+int gettimeofday(struct timeval* tv, void* tz) {
+    if (!g_real_gettimeofday) {
+        void* p_gt = dlvsym(RTLD_NEXT, "gettimeofday", "GLIBC_2.2.5");
+        g_real_gettimeofday = (PfnGettimeofday)(p_gt ? p_gt : dlsym(RTLD_NEXT, "gettimeofday"));
+    }
+    if (g_proc_enabled && g_vfps > 0 && is_ntdll_caller(__builtin_return_address(0))) {
+        uint64_t rns = vclock_query_rt_ns();
+        tv->tv_sec = (time_t)(rns / 1000000000ULL);
+        tv->tv_usec = (suseconds_t)((rns % 1000000000ULL) / 1000ULL);
+        return 0;
+    }
+    if (g_tsc_trap_active.load(std::memory_order_acquire)) {
+        return (int)syscall(SYS_gettimeofday, tv, tz);
+    }
+    return g_real_gettimeofday(tv, tz);
+}
+
+int sigaction(int signum, const struct sigaction* act, struct sigaction* oldact) {
+    if (!g_real_sigaction) {
+        void* p_sa = dlvsym(RTLD_NEXT, "sigaction", "GLIBC_2.2.5");
+        g_real_sigaction = (PfnSigaction)(p_sa ? p_sa : dlsym(RTLD_NEXT, "sigaction"));
+    }
+    if (signum == SIGSEGV && g_tsc_want.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(g_sig_mtx);
+        if (oldact) *oldact = g_chained_segv_sa;
+        if (act) {
+            g_chained_segv_sa = *act;
+            struct sigaction ours{};
+            ours.sa_sigaction = vclock_sigsegv_handler;
+            ours.sa_mask = act->sa_mask;
+            ours.sa_flags = (act->sa_flags & (SA_ONSTACK | SA_RESTART | SA_NODEFER)) | SA_SIGINFO;
+            g_real_sigaction(SIGSEGV, &ours, nullptr);
+        }
+        return 0;
+    }
+    return g_real_sigaction(signum, act, oldact);
 }
 
 // --- PulseAudio Playback Stream Interceptors (active ONLY when g_proc_enabled && g_audio_enabled) ---
@@ -772,6 +1183,73 @@ uint64_t pa_rtclock_now() {
         return vclock_query_ns() / 1000ULL;
     }
     return g_pa.rtclock_now ? g_pa.rtclock_now() : (real_mono_ns() / 1000ULL);
+}
+
+void* pa_context_rttime_new(void* c, uint64_t usec, PfnPaTimeEventCb cb, void* ud) {
+    g_pa.load();
+    if (!g_pa.ctx_rttime_new) return nullptr;
+    if (g_proc_enabled && g_vfps > 0 && g_audio_enabled && cb) {
+        PaTimerSlot* slot = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(g_pa_timer_mtx);
+            for (int i = 0; i < kMaxPaTimers; ++i) {
+                if (!g_pa_timers[i].in_use) {
+                    slot = &g_pa_timers[i];
+                    slot->in_use = true;
+                    slot->ctx = c;
+                    slot->ev = nullptr;
+                    slot->cb = cb;
+                    slot->ud = ud;
+                    slot->target_usec = usec;
+                    break;
+                }
+            }
+        }
+        if (slot) {
+            uint64_t real_target = usec;
+            if (g_atomic_locked.load(std::memory_order_acquire) && usec != UINT64_MAX) {
+                uint64_t vnow_us = vclock_query_ns() / 1000ULL;
+                uint64_t rnow_us = real_pa_now_usec();
+                real_target = (usec <= vnow_us) ? rnow_us : (rnow_us + 2000ULL);
+            }
+            void* e = g_pa.ctx_rttime_new(c, real_target, vclock_pa_timer_cb, slot);
+            if (e) {
+                std::lock_guard<std::mutex> lk(g_pa_timer_mtx);
+                slot->ev = e;
+            } else {
+                std::lock_guard<std::mutex> lk(g_pa_timer_mtx);
+                slot->in_use = false;
+            }
+            return e;
+        }
+    }
+    return g_pa.ctx_rttime_new(c, usec, cb, ud);
+}
+
+void pa_context_rttime_restart(void* c, void* e, uint64_t usec) {
+    g_pa.load();
+    if (!g_pa.ctx_rttime_restart) return;
+    if (g_proc_enabled && g_vfps > 0 && g_audio_enabled && e) {
+        bool tracked = false;
+        {
+            std::lock_guard<std::mutex> lk(g_pa_timer_mtx);
+            for (int i = 0; i < kMaxPaTimers; ++i) {
+                if (g_pa_timers[i].in_use && g_pa_timers[i].ev == e) {
+                    g_pa_timers[i].target_usec = usec;
+                    tracked = true;
+                    break;
+                }
+            }
+        }
+        if (tracked && g_atomic_locked.load(std::memory_order_acquire) && usec != UINT64_MAX) {
+            uint64_t vnow_us = vclock_query_ns() / 1000ULL;
+            uint64_t rnow_us = real_pa_now_usec();
+            uint64_t real_target = (usec <= vnow_us) ? rnow_us : (rnow_us + 2000ULL);
+            g_pa.ctx_rttime_restart(c, e, real_target);
+            return;
+        }
+    }
+    g_pa.ctx_rttime_restart(c, e, usec);
 }
 
 } // extern "C"
