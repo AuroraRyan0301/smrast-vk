@@ -108,3 +108,21 @@ struct SmSpirvBuiltins {
 };
 
 SmSpirvBuiltins sm_spirv_reflect_builtins(const std::vector<uint32_t>& spv);
+
+// Check whether a SPIR-V module contains any OpArrayLength (opcode 268) instruction
+// (replaces fragile GLSL text `body.find(".length()")` checks when promoting SSBOs to BDA).
+bool sm_spirv_has_op_array_length(const std::vector<uint32_t>& spv);
+
+// Transform Feedback (VK_EXT_transform_feedback) reflected output attribute descriptor.
+struct SmXfbAttr {
+    uint32_t src_vec4 = 0u; // 0=gl_Position, 1+loc=varying loc
+    uint32_t src_comp = 0u; // 0..3
+    uint32_t dst_buf  = 0u; // 0..3
+    uint32_t n_comps  = 4u; // 1..4
+    uint32_t dst_off  = 0u; // byte offset within vertex stride
+};
+
+// Pure SPIR-V binary IR reflection for VK_EXT_transform_feedback output attributes and buffer strides.
+bool sm_reflect_xfb_spirv(const std::vector<uint32_t>& spv,
+                          std::vector<SmXfbAttr>& out_attrs,
+                          uint32_t out_strides[4]);

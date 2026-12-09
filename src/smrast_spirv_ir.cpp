@@ -2008,3 +2008,116 @@ SmSpirvBuiltins sm_spirv_reflect_builtins(const std::vector<uint32_t>& spv) {
 
     return out;
 }
+
+bool sm_spirv_has_op_array_length(const std::vector<uint32_t>& spv) {
+    if (!sm_spirv_validate_stream(spv)) return true; // fail-closed
+    for (size_t p = 5u; p < spv.size(); ) {
+        uint32_t w0 = spv[p], wc = w0 >> 16, op = w0 & 0xFFFFu;
+        if (op == 268u) return true; // OpArrayLength
+        p += wc;
+    }
+    return false;
+}
+
+bool sm_reflect_xfb_spirv(const std::vector<uint32_t>& spv,
+                          std::vector<SmXfbAttr>& out_attrs,
+                          uint32_t out_strides[4]) {
+    constexpr uint32_t kMaxVaryings = 15u;
+    out_attrs.clear();
+    for (int i = 0; i < 4; ++i) out_strides[i] = 0u;
+    if (!sm_spirv_validate_stream(spv)) return false;
+
+    bool has_xfb_mode = false;
+    std::unordered_map<uint32_t, uint32_t> vec_comps;   // type_id -> component count (1..4)
+    std::unordered_map<uint32_t, uint32_t> ptr_pointee; // ptr_type_id -> pointee type_id
+    std::unordered_map<uint32_t, std::vector<uint32_t>> struct_members;
+    std::unordered_map<uint32_t, uint32_t> out_vars;    // var_id -> pointee type_id
+
+    struct Decs {
+        int32_t  builtin = -1;
+        int32_t  loc = -1;
+        uint32_t comp = 0u;
+        int32_t  xfb_buf = -1;
+        uint32_t xfb_stride = 0u;
+        int32_t  xfb_off = -1;
+    };
+    std::unordered_map<uint32_t, Decs> var_decs;
+    std::unordered_map<uint64_t, Decs> mem_decs; // (struct_tid<<32 | member)
+
+    for (size_t p = 5u; p < spv.size(); ) {
+        uint32_t w0 = spv[p], wc = w0 >> 16, op = w0 & 0xFFFFu;
+        if (op == 16u && wc >= 3u && spv[p + 2] == 11u) { // OpExecutionMode Xfb (11)
+            has_xfb_mode = true;
+        } else if ((op == 21u || op == 22u) && wc >= 2u) { // OpTypeInt / OpTypeFloat
+            vec_comps[spv[p + 1]] = 1u;
+        } else if (op == 23u && wc >= 4u) { // OpTypeVector
+            vec_comps[spv[p + 1]] = spv[p + 3];
+        } else if (op == 30u && wc >= 2u) { // OpTypeStruct
+            std::vector<uint32_t> ms;
+            for (uint32_t k = 2u; k < wc; ++k) ms.push_back(spv[p + k]);
+            struct_members[spv[p + 1]] = std::move(ms);
+        } else if (op == 32u && wc >= 4u) { // OpTypePointer
+            ptr_pointee[spv[p + 1]] = spv[p + 3];
+        } else if (op == 59u && wc >= 4u && spv[p + 3] == 3u) { // OpVariable StorageClassOutput
+            auto it = ptr_pointee.find(spv[p + 1]);
+            if (it != ptr_pointee.end()) out_vars[spv[p + 2]] = it->second;
+        } else if (op == 71u && wc >= 4u) { // OpDecorate
+            uint32_t tid = spv[p + 1], dec = spv[p + 2], val = spv[p + 3];
+            auto& d = var_decs[tid];
+            if (dec == 11u) d.builtin = (int32_t)val;
+            else if (dec == 30u) d.loc = (int32_t)val;
+            else if (dec == 31u) d.comp = val;
+            else if (dec == 35u) d.xfb_off = (int32_t)val;
+            else if (dec == 36u) d.xfb_buf = (int32_t)val;
+            else if (dec == 37u) d.xfb_stride = val;
+        } else if (op == 72u && wc >= 5u) { // OpMemberDecorate
+            uint64_t key = ((uint64_t)spv[p + 1] << 32) | spv[p + 2];
+            uint32_t dec = spv[p + 3], val = spv[p + 4];
+            auto& d = mem_decs[key];
+            if (dec == 11u) d.builtin = (int32_t)val;
+            else if (dec == 30u) d.loc = (int32_t)val;
+            else if (dec == 31u) d.comp = val;
+            else if (dec == 35u) d.xfb_off = (int32_t)val;
+            else if (dec == 36u) d.xfb_buf = (int32_t)val;
+            else if (dec == 37u) d.xfb_stride = val;
+        }
+        p += wc;
+    }
+    if (!has_xfb_mode) return false;
+
+    for (const auto& kv : out_vars) {
+        uint32_t vid = kv.first, ptid = kv.second;
+        const Decs vd = var_decs.count(vid) ? var_decs[vid] : Decs{};
+        auto sit = struct_members.find(ptid);
+        if (sit != struct_members.end()) {
+            for (uint32_t m = 0u; m < sit->second.size(); ++m) {
+                uint64_t mk = ((uint64_t)ptid << 32) | m;
+                const Decs md = mem_decs.count(mk) ? mem_decs[mk] : Decs{};
+                int32_t buf = (md.xfb_buf >= 0) ? md.xfb_buf : vd.xfb_buf;
+                uint32_t stride = md.xfb_stride ? md.xfb_stride : vd.xfb_stride;
+                int32_t off = md.xfb_off;
+                if (buf < 0 || buf >= 4 || off < 0) continue;
+                uint32_t nc = vec_comps.count(sit->second[m]) ? vec_comps[sit->second[m]] : 4u;
+                if (stride > 0u) out_strides[buf] = std::max(out_strides[buf], stride);
+                else out_strides[buf] = std::max(out_strides[buf], (uint32_t)off + nc * 4u);
+                SmXfbAttr a{};
+                if (md.builtin == 0) { a.src_vec4 = 0u; a.src_comp = 0u; }
+                else if (md.loc >= 0 && md.loc < (int32_t)kMaxVaryings) { a.src_vec4 = 1u + (uint32_t)md.loc; a.src_comp = md.comp & 3u; }
+                else continue;
+                a.dst_buf = (uint32_t)buf; a.n_comps = std::min(nc, 4u); a.dst_off = (uint32_t)off;
+                out_attrs.push_back(a);
+            }
+        } else if (vd.xfb_buf >= 0 && vd.xfb_buf < 4 && vd.xfb_off >= 0) {
+            uint32_t nc = vec_comps.count(ptid) ? vec_comps[ptid] : 4u;
+            if (vd.xfb_stride > 0u) out_strides[vd.xfb_buf] = std::max(out_strides[vd.xfb_buf], vd.xfb_stride);
+            else out_strides[vd.xfb_buf] = std::max(out_strides[vd.xfb_buf], (uint32_t)vd.xfb_off + nc * 4u);
+            SmXfbAttr a{};
+            if (vd.builtin == 0) { a.src_vec4 = 0u; a.src_comp = 0u; }
+            else if (vd.loc >= 0 && vd.loc < (int32_t)kMaxVaryings) { a.src_vec4 = 1u + (uint32_t)vd.loc; a.src_comp = vd.comp & 3u; }
+            else continue;
+            a.dst_buf = (uint32_t)vd.xfb_buf; a.n_comps = std::min(nc, 4u); a.dst_off = (uint32_t)vd.xfb_off;
+            out_attrs.push_back(a);
+        }
+    }
+    return !out_attrs.empty();
+}

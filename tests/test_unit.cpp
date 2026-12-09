@@ -812,6 +812,127 @@ TEST_CASE("smrast_spirv_ir: binary IR transforms, BuiltIn reflection, and fail-c
         atomic_vs.emit(234, {1u, 2u, 3u, 4u, 5u, 6u}); // OpAtomicIAdd
         CHECK_FALSE(sm_spirv_vs_fused_quad_safe(atomic_vs.words));
     }
+
+    SUBCASE("sm_spirv_has_op_array_length detects OpArrayLength and fails closed on invalid input") {
+        std::vector<uint32_t> empty;
+        CHECK(sm_spirv_has_op_array_length(empty)); // fail-closed
+
+        SpvBuilder clean;
+        clean.emit(19, {1u});
+        clean.emit(253, {});
+        CHECK_FALSE(sm_spirv_has_op_array_length(clean.words));
+
+        SpvBuilder with_len = clean;
+        with_len.emit(268, {2u, 3u, 4u, 0u}); // OpArrayLength
+        CHECK(sm_spirv_has_op_array_length(with_len.words));
+    }
+
+    SUBCASE("sm_reflect_xfb_spirv extracts Position + varying XFB layout and strides") {
+        SpvBuilder b;
+        b.emit(16, {1u, 11u});          // OpExecutionMode %1 Xfb (11)
+        b.emit(22, {3u, 32u});          // float
+        b.emit(23, {4u, 3u, 4u});       // vec4
+        b.emit(23, {5u, 3u, 3u});       // vec3
+        b.emit(30, {6u, 4u});           // struct gl_PerVertex { vec4 Position }
+        b.emit(72, {6u, 0u, 11u, 0u});  // MemberDecorate Position
+        b.emit(72, {6u, 0u, 35u, 0u});  // MemberDecorate Offset 0
+        b.emit(72, {6u, 0u, 36u, 0u});  // MemberDecorate XfbBuffer 0
+        b.emit(72, {6u, 0u, 37u, 32u}); // MemberDecorate XfbStride 32
+        b.emit(32, {7u, 3u, 6u});       // ptr Output gl_PerVertex
+        b.emit(32, {8u, 3u, 5u});       // ptr Output vec3
+        b.emit(71, {11u, 30u, 2u});     // Location 2
+        b.emit(71, {11u, 31u, 1u});     // Component 1
+        b.emit(71, {11u, 35u, 16u});    // Offset 16
+        b.emit(71, {11u, 36u, 0u});     // XfbBuffer 0
+        b.emit(71, {11u, 37u, 32u});    // XfbStride 32
+        b.emit(59, {7u, 10u, 3u});      // %10 gl_PerVertex
+        b.emit(59, {8u, 11u, 3u});      // %11 varying loc=2
+
+        std::vector<SmXfbAttr> attrs;
+        uint32_t strides[4] = {0, 0, 0, 0};
+        CHECK(sm_reflect_xfb_spirv(b.words, attrs, strides));
+        CHECK_EQ(attrs.size(), 2u);
+        CHECK_EQ(strides[0], 32u);
+        CHECK_EQ(strides[1], 0u);
+        bool saw_pos = false, saw_var = false;
+        for (const auto& a : attrs) {
+            if (a.src_vec4 == 0u) {
+                saw_pos = true;
+                CHECK_EQ(a.dst_buf, 0u);
+                CHECK_EQ(a.n_comps, 4u);
+                CHECK_EQ(a.dst_off, 0u);
+            } else if (a.src_vec4 == 3u) { // 1 + loc(2)
+                saw_var = true;
+                CHECK_EQ(a.src_comp, 1u);
+                CHECK_EQ(a.dst_buf, 0u);
+                CHECK_EQ(a.n_comps, 3u);
+                CHECK_EQ(a.dst_off, 16u);
+            }
+        }
+        CHECK(saw_pos);
+        CHECK(saw_var);
+
+        // Without OpExecutionMode Xfb, must return false
+        SpvBuilder no_xfb;
+        no_xfb.emit(22, {3u, 32u});
+        CHECK_FALSE(sm_reflect_xfb_spirv(no_xfb.words, attrs, strides));
+    }
+
+    SUBCASE("sm_sink_op_sampled_image sinks cross-block OpSampledImage into consumer block") {
+        SpvBuilder b;
+        b.emit(19, {1u});               // void
+        b.emit(33, {2u, 1u});           // func()
+        b.emit(54, {1u, 10u, 0u, 2u});  // OpFunction
+        b.emit(248, {11u});             // OpLabel %11 (producer block)
+        b.emit(86, {3u, 15u, 4u, 5u});  // OpSampledImage %15 in block %11
+        b.emit(249, {12u});             // OpBranch %12
+        b.emit(248, {12u});             // OpLabel %12 (consumer block)
+        b.emit(88, {6u, 16u, 15u, 7u}); // OpImageSampleExplicitLod using %15 in block %12
+        b.emit(253, {});                // OpReturn
+        b.emit(56, {});                 // OpFunctionEnd
+
+        sm_sink_op_sampled_image(b.words);
+        CHECK(sm_spirv_validate_stream(b.words));
+        // Verify OpSampledImage (86) now appears AFTER OpLabel %12 and BEFORE OpImageSampleExplicitLod (88)
+        size_t pos_lbl12 = 0u, pos_si = 0u, pos_sample = 0u;
+        for (size_t p = 5u; p < b.words.size(); ) {
+            uint32_t wc = b.words[p] >> 16, op = b.words[p] & 0xFFFFu;
+            if (op == 248u && b.words[p + 1] == 12u) pos_lbl12 = p;
+            if (op == 86u) pos_si = p;
+            if (op == 88u) pos_sample = p;
+            p += wc;
+        }
+        CHECK(pos_lbl12 > 0u);
+        CHECK(pos_si > pos_lbl12);
+        CHECK(pos_si < pos_sample);
+    }
+
+    SUBCASE("sm_lower_wave_a4_spirv strips SPV_KHR_expect_assume cleanly") {
+        SpvBuilder b;
+        b.emit(17, {5629u}); // OpCapability ExpectAssumeKHR
+        // OpExtension "SPV_KHR_expect_assume" (22 bytes + NUL = 6 uint32 words)
+        const char ext_str[] = "SPV_KHR_expect_assume";
+        uint32_t ext_words[6] = {};
+        std::memcpy(ext_words, ext_str, sizeof(ext_str));
+        b.emit(10, {ext_words[0], ext_words[1], ext_words[2], ext_words[3], ext_words[4], ext_words[5]});
+        b.emit(19, {1u});
+        b.emit(33, {2u, 1u});
+        b.emit(54, {1u, 10u, 0u, 2u});
+        b.emit(248, {11u});
+        b.emit(5630, {12u}); // OpAssumeTrueKHR %12
+        b.emit(253, {});
+        b.emit(56, {});
+
+        CHECK(sm_lower_wave_a4_spirv(b.words, SM_A4_LOWER_EXPECT_ASSUME));
+        CHECK(sm_spirv_validate_stream(b.words));
+        // Verify neither ExpectAssumeKHR capability nor OpAssumeTrueKHR remains
+        for (size_t p = 5u; p < b.words.size(); ) {
+            uint32_t wc = b.words[p] >> 16, op = b.words[p] & 0xFFFFu;
+            CHECK(op != 5630u);
+            if (op == 17u) CHECK(b.words[p + 1] != 5629u);
+            p += wc;
+        }
+    }
 }
 
 // ============================================================================

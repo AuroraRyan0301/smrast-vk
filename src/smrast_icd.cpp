@@ -1528,6 +1528,231 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_EnumerateDeviceExtensionProperties(
 // =============================================================================
 // Device Creation (Maps ALL work to H20 Pure Compute Queue qf[2] + Int64 Atomics!)
 // =============================================================================
+static void sm_init_device_queues_and_dag(SmDevice* dev, SmPhysicalDevice* spd,
+                                          VkDevice rdev, const uint32_t req_qf[3], uint32_t n_queues) {
+    dev->queues.reserve(n_queues);
+    for (uint32_t qi = 0; qi < n_queues; ++qi) {
+        auto* sq = new SmQueue();
+        set_loader_magic_value(sq);
+        sq->dev = dev;
+        sq->q_idx = qi;
+        dev->fn.GetDeviceQueue(rdev, spd->backend_compute_qf, qi, &sq->real_q);
+        dev->queues.push_back(sq);
+    }
+    uint32_t q_cursor = 0;
+    for (uint32_t f = 0; f < 3u; ++f) {
+        for (uint32_t k = 0; k < req_qf[f]; ++k) {
+            uint32_t idx = (q_cursor < n_queues) ? q_cursor++ : (k % n_queues);
+            dev->qf_queues[f].push_back(dev->queues[idx]);
+        }
+    }
+    dev->main_queue = !dev->qf_queues[0].empty() ? dev->qf_queues[0][0] : dev->queues[0];
+    // v1.9 Reserve remaining dedicated backend compute queues (qf[2] q[q_cursor..n_queues-1]) for internal Multi-Queue Async Compute DAG!
+    for (uint32_t qi = q_cursor; qi < n_queues; ++qi) {
+        dev->dag_async_queues.push_back(dev->queues[qi]);
+    }
+    for (uint32_t i = 0; i < 8u; ++i) {
+        dev->dag_lane_sem[i] = VK_NULL_HANDLE;
+        dev->dag_lane_seq[i].store(0ULL, std::memory_order_relaxed);
+    }
+    if (!dev->dag_async_queues.empty() && dev->fn.QueueSubmit2 != nullptr) {
+        uint32_t num_lanes = 1u + (uint32_t)std::min<size_t>(dev->dag_async_queues.size(), 7u);
+        VkSemaphoreTypeCreateInfo stci{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};
+        VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &stci, 0};
+        bool ok_sems = true;
+        for (uint32_t L = 0; L < num_lanes; ++L) {
+            if (dev->fn.CreateSemaphore(dev->real_dev, &sci, nullptr, &dev->dag_lane_sem[L]) != VK_SUCCESS) {
+                ok_sems = false;
+                break;
+            }
+        }
+        if (!ok_sems) {
+            for (uint32_t L = 0; L < 8u; ++L) {
+                if (dev->dag_lane_sem[L]) {
+                    dev->fn.DestroySemaphore(dev->real_dev, dev->dag_lane_sem[L], nullptr);
+                    dev->dag_lane_sem[L] = VK_NULL_HANDLE;
+                }
+            }
+            dev->dag_async_queues.clear();
+        }
+    }
+
+}
+
+// Empirical hardware/driver conformance probe (zero driver-version checks):
+// Verify whether VK_IMAGE_TILING_LINEAR + VK_IMAGE_USAGE_STORAGE_BIT writes via imageStore()
+// land at pitch-linear offsets coherent with an aliased STORAGE_BUFFER on this GPU/driver.
+static void sm_probe_linear_storage_coherence(SmDevice* dev, SmPhysicalDevice* spd) {
+    dev->linear_storage_image_coherent = false;
+    if (dev->pd->profile.enable_linear_aliasing &&
+        !sm_config().no_linear_alias &&
+        !sm_config().no_storage_linear_alias &&
+        dev->main_queue != nullptr && dev->main_queue->real_q != VK_NULL_HANDLE) {
+        static const uint32_t kLinearStorageProbeSpv[] = {
+            0x07230203u, 0x00010300u, 0x0008000bu, 0x00000026u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+            0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+            0x0006000fu, 0x00000005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000cu, 0x00060010u, 0x00000004u,
+            0x00000011u, 0x00000020u, 0x00000004u, 0x00000001u, 0x00030003u, 0x00000002u, 0x000001ccu, 0x00040005u,
+            0x00000004u, 0x6e69616du, 0x00000000u, 0x00030005u, 0x00000009u, 0x00000070u, 0x00080005u, 0x0000000cu,
+            0x475f6c67u, 0x61626f6cu, 0x766e496cu, 0x7461636fu, 0x496e6f69u, 0x00000044u, 0x00030005u, 0x00000011u,
+            0x00676d69u, 0x00040047u, 0x0000000cu, 0x0000000bu, 0x0000001cu, 0x00030047u, 0x00000011u, 0x00000019u,
+            0x00040047u, 0x00000011u, 0x00000021u, 0x00000000u, 0x00040047u, 0x00000011u, 0x00000022u, 0x00000000u,
+            0x00040047u, 0x00000025u, 0x0000000bu, 0x00000019u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u,
+            0x00000002u, 0x00040015u, 0x00000006u, 0x00000020u, 0x00000000u, 0x00040017u, 0x00000007u, 0x00000006u,
+            0x00000002u, 0x00040020u, 0x00000008u, 0x00000007u, 0x00000007u, 0x00040017u, 0x0000000au, 0x00000006u,
+            0x00000003u, 0x00040020u, 0x0000000bu, 0x00000001u, 0x0000000au, 0x0004003bu, 0x0000000bu, 0x0000000cu,
+            0x00000001u, 0x00090019u, 0x0000000fu, 0x00000006u, 0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u,
+            0x00000002u, 0x00000021u, 0x00040020u, 0x00000010u, 0x00000000u, 0x0000000fu, 0x0004003bu, 0x00000010u,
+            0x00000011u, 0x00000000u, 0x00040015u, 0x00000014u, 0x00000020u, 0x00000001u, 0x00040017u, 0x00000015u,
+            0x00000014u, 0x00000002u, 0x0004002bu, 0x00000006u, 0x00000017u, 0x00000001u, 0x00040020u, 0x00000018u,
+            0x00000007u, 0x00000006u, 0x0004002bu, 0x00000006u, 0x0000001bu, 0x00000020u, 0x0004002bu, 0x00000006u,
+            0x0000001du, 0x00000000u, 0x00040017u, 0x00000022u, 0x00000006u, 0x00000004u, 0x0004002bu, 0x00000006u,
+            0x00000024u, 0x00000004u, 0x0006002cu, 0x0000000au, 0x00000025u, 0x0000001bu, 0x00000024u, 0x00000017u,
+            0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x0004003bu,
+            0x00000008u, 0x00000009u, 0x00000007u, 0x0004003du, 0x0000000au, 0x0000000du, 0x0000000cu, 0x0007004fu,
+            0x00000007u, 0x0000000eu, 0x0000000du, 0x0000000du, 0x00000000u, 0x00000001u, 0x0003003eu, 0x00000009u,
+            0x0000000eu, 0x0004003du, 0x0000000fu, 0x00000012u, 0x00000011u, 0x0004003du, 0x00000007u, 0x00000013u,
+            0x00000009u, 0x0004007cu, 0x00000015u, 0x00000016u, 0x00000013u, 0x00050041u, 0x00000018u, 0x00000019u,
+            0x00000009u, 0x00000017u, 0x0004003du, 0x00000006u, 0x0000001au, 0x00000019u, 0x00050084u, 0x00000006u,
+            0x0000001cu, 0x0000001au, 0x0000001bu, 0x00050041u, 0x00000018u, 0x0000001eu, 0x00000009u, 0x0000001du,
+            0x0004003du, 0x00000006u, 0x0000001fu, 0x0000001eu, 0x00050080u, 0x00000006u, 0x00000020u, 0x0000001cu,
+            0x0000001fu, 0x00050080u, 0x00000006u, 0x00000021u, 0x00000020u, 0x00000017u, 0x00070050u, 0x00000022u,
+            0x00000023u, 0x00000021u, 0x0000001du, 0x0000001du, 0x0000001du, 0x00040063u, 0x00000012u, 0x00000016u,
+            0x00000023u, 0x000100fdu, 0x00010038u,
+        };
+        constexpr uint32_t kPW = 32u, kPH = 4u;
+        VkImage pimg = VK_NULL_HANDLE;
+        VkBuffer pbuf = VK_NULL_HANDLE, rbuf = VK_NULL_HANDLE;
+        VkDeviceMemory pmem = VK_NULL_HANDLE, rmem = VK_NULL_HANDLE;
+        VkImageView piv = VK_NULL_HANDLE;
+        VkDescriptorSetLayout pdsl = VK_NULL_HANDLE;
+        VkPipelineLayout ppl = VK_NULL_HANDLE;
+        VkShaderModule psm = VK_NULL_HANDLE;
+        VkPipeline ppipe = VK_NULL_HANDLE;
+        VkDescriptorPool pdp = VK_NULL_HANDLE;
+        VkCommandPool pcp = VK_NULL_HANDLE;
+        VkCommandBuffer pcb = VK_NULL_HANDLE;
+        VkImageCreateInfo pimci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, VK_IMAGE_CREATE_ALIAS_BIT,
+            VK_IMAGE_TYPE_2D, VK_FORMAT_R32_UINT, {kPW, kPH, 1u}, 1u, 1u, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_LINEAR,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+        uint32_t mismatches = kPW * kPH;
+        VkSubresourceLayout psl{};
+        if (dev->fn.CreateImage(dev->real_dev, &pimci, nullptr, &pimg) == VK_SUCCESS) {
+            VkImageSubresource sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+            dev->fn.GetImageSubresourceLayout(dev->real_dev, pimg, &sub, &psl);
+            VkMemoryRequirements imr{};
+            dev->fn.GetImageMemoryRequirements(dev->real_dev, pimg, &imr);
+            if (psl.offset == 0 && psl.rowPitch >= kPW * 4u && (psl.rowPitch & 3u) == 0 && psl.rowPitch * kPH <= imr.size) {
+                VkDeviceSize bsz = std::max<VkDeviceSize>(256, imr.size);
+                VkBufferCreateInfo pbci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, bsz,
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                    VK_SHARING_MODE_EXCLUSIVE};
+                VkBufferCreateInfo rbci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, bsz,
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE};
+                if (dev->fn.CreateBuffer(dev->real_dev, &pbci, nullptr, &pbuf) == VK_SUCCESS &&
+                    dev->fn.CreateBuffer(dev->real_dev, &rbci, nullptr, &rbuf) == VK_SUCCESS) {
+                    VkMemoryRequirements bmr{}, rmr{};
+                    dev->fn.GetBufferMemoryRequirements(dev->real_dev, pbuf, &bmr);
+                    dev->fn.GetBufferMemoryRequirements(dev->real_dev, rbuf, &rmr);
+                    uint32_t common = imr.memoryTypeBits & bmr.memoryTypeBits;
+                    VkMemoryAllocateInfo pmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, std::max(imr.size, bmr.size),
+                        sm_find_mem_type(dev->pd, common, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+                    VkMemoryAllocateInfo rmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, rmr.size,
+                        sm_find_mem_type(dev->pd, rmr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+                    VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, pimg,
+                        VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R32_UINT, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+                    VkDescriptorSetLayoutBinding dlb{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+                    VkDescriptorSetLayoutCreateInfo dlci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dlb};
+                    VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(kLinearStorageProbeSpv), kLinearStorageProbeSpv};
+                    VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1};
+                    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 1, &dps};
+                    VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, 0, spd->backend_compute_qf};
+                    if (common != 0 &&
+                        dev->fn.AllocateMemory(dev->real_dev, &pmai, nullptr, &pmem) == VK_SUCCESS &&
+                        dev->fn.AllocateMemory(dev->real_dev, &rmai, nullptr, &rmem) == VK_SUCCESS &&
+                        dev->fn.BindImageMemory(dev->real_dev, pimg, pmem, 0) == VK_SUCCESS &&
+                        dev->fn.BindBufferMemory(dev->real_dev, pbuf, pmem, 0) == VK_SUCCESS &&
+                        dev->fn.BindBufferMemory(dev->real_dev, rbuf, rmem, 0) == VK_SUCCESS &&
+                        dev->fn.CreateImageView(dev->real_dev, &ivci, nullptr, &piv) == VK_SUCCESS &&
+                        dev->fn.CreateDescriptorSetLayout(dev->real_dev, &dlci, nullptr, &pdsl) == VK_SUCCESS &&
+                        dev->fn.CreateShaderModule(dev->real_dev, &smci, nullptr, &psm) == VK_SUCCESS &&
+                        dev->fn.CreateDescriptorPool(dev->real_dev, &dpci, nullptr, &pdp) == VK_SUCCESS &&
+                        dev->fn.CreateCommandPool(dev->real_dev, &cpci, nullptr, &pcp) == VK_SUCCESS) {
+                        VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &pdsl, 0, nullptr};
+                        VkDescriptorSet pds = VK_NULL_HANDLE;
+                        VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pdp, 1, &pdsl};
+                        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pcp, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+                        if (dev->fn.CreatePipelineLayout(dev->real_dev, &plci, nullptr, &ppl) == VK_SUCCESS &&
+                            dev->fn.AllocateDescriptorSets(dev->real_dev, &dsai, &pds) == VK_SUCCESS &&
+                            dev->fn.AllocateCommandBuffers(dev->real_dev, &cbai, &pcb) == VK_SUCCESS) {
+                            VkComputePipelineCreateInfo cci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
+                                {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, psm, "main", nullptr}, ppl};
+                            if (dev->fn.CreateComputePipelines(dev->real_dev, VK_NULL_HANDLE, 1, &cci, nullptr, &ppipe) == VK_SUCCESS) {
+                                VkDescriptorImageInfo dii{VK_NULL_HANDLE, piv, VK_IMAGE_LAYOUT_GENERAL};
+                                VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, pds, 0, 0, 1,
+                                    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dii, nullptr, nullptr};
+                                dev->fn.UpdateDescriptorSets(dev->real_dev, 1, &wds, 0, nullptr);
+                                VkCommandBufferBeginInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+                                if (dev->fn.BeginCommandBuffer(pcb, &cbi) == VK_SUCCESS) {
+                                    VkImageMemoryBarrier imb{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_SHADER_WRITE_BIT,
+                                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                                        pimg, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+                                    dev->fn.CmdPipelineBarrier(pcb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                                               0, 0, nullptr, 0, nullptr, 1, &imb);
+                                    dev->fn.CmdBindPipeline(pcb, VK_PIPELINE_BIND_POINT_COMPUTE, ppipe);
+                                    dev->fn.CmdBindDescriptorSets(pcb, VK_PIPELINE_BIND_POINT_COMPUTE, ppl, 0, 1, &pds, 0, nullptr);
+                                    dev->fn.CmdDispatch(pcb, 1, 1, 1);
+                                    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+                                    dev->fn.CmdPipelineBarrier(pcb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                                               0, 1, &mb, 0, nullptr, 0, nullptr);
+                                    VkBufferCopy bc{0, 0, psl.rowPitch * kPH};
+                                    dev->fn.CmdCopyBuffer(pcb, pbuf, rbuf, 1, &bc);
+                                    dev->fn.EndCommandBuffer(pcb);
+                                    VkSubmitInfo subi{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                                    subi.commandBufferCount = 1; subi.pCommandBuffers = &pcb;
+                                    if (dev->fn.QueueSubmit(dev->main_queue->real_q, 1, &subi, VK_NULL_HANDLE) == VK_SUCCESS &&
+                                        dev->fn.QueueWaitIdle(dev->main_queue->real_q) == VK_SUCCESS) {
+                                        void* rp = nullptr;
+                                        if (dev->fn.MapMemory(dev->real_dev, rmem, 0, psl.rowPitch * kPH, 0, &rp) == VK_SUCCESS && rp) {
+                                            const uint32_t* w = reinterpret_cast<const uint32_t*>(rp);
+                                            const uint32_t stride_u32 = (uint32_t)(psl.rowPitch / 4u);
+                                            mismatches = 0;
+                                            for (uint32_t y = 0; y < kPH; ++y) {
+                                                for (uint32_t x = 0; x < kPW; ++x) {
+                                                    if (w[y * stride_u32 + x] != y * kPW + x + 1u) ++mismatches;
+                                                }
+                                            }
+                                            dev->fn.UnmapMemory(dev->real_dev, rmem);
+                                            dev->linear_storage_image_coherent = (mismatches == 0u);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (ppipe) dev->fn.DestroyPipeline(dev->real_dev, ppipe, nullptr);
+        if (ppl)   dev->fn.DestroyPipelineLayout(dev->real_dev, ppl, nullptr);
+        if (psm)   dev->fn.DestroyShaderModule(dev->real_dev, psm, nullptr);
+        if (pdp)   dev->fn.DestroyDescriptorPool(dev->real_dev, pdp, nullptr);
+        if (pdsl)  dev->fn.DestroyDescriptorSetLayout(dev->real_dev, pdsl, nullptr);
+        if (pcp)   dev->fn.DestroyCommandPool(dev->real_dev, pcp, nullptr);
+        if (piv)   dev->fn.DestroyImageView(dev->real_dev, piv, nullptr);
+        if (pimg)  dev->fn.DestroyImage(dev->real_dev, pimg, nullptr);
+        if (pbuf)  dev->fn.DestroyBuffer(dev->real_dev, pbuf, nullptr);
+        if (rbuf)  dev->fn.DestroyBuffer(dev->real_dev, rbuf, nullptr);
+        if (pmem)  dev->fn.FreeMemory(dev->real_dev, pmem, nullptr);
+        if (rmem)  dev->fn.FreeMemory(dev->real_dev, rmem, nullptr);
+        fprintf(stderr, "[SmRast] Linear+STORAGE coherence probe: %s (rowPitch=%llu, mismatches=%u/%u)\n",
+                dev->linear_storage_image_coherent ? "PASS (zero-copy LINEAR enabled)" : "FAIL (routing STORAGE RTs to OPTIMAL direct_storage)",
+                (unsigned long long)psl.rowPitch, mismatches, kPW * kPH);
+    }
+
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
         VkPhysicalDevice pd, const VkDeviceCreateInfo* pCreateInfo, const VkAllocationCallbacks*, VkDevice* pDevice) {
     auto* spd = reinterpret_cast<SmPhysicalDevice*>(pd);
@@ -2071,55 +2296,20 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
     dev->has_tbuf_bindless = tbuf_bl_ok && spd->profile.enable_bindless && (dev->fn.CreateBufferView != nullptr);
 #undef LOAD_D
 
-    dev->queues.reserve(n_queues);
-    for (uint32_t qi = 0; qi < n_queues; ++qi) {
-        auto* sq = new SmQueue();
-        set_loader_magic_value(sq);
-        sq->dev = dev;
-        sq->q_idx = qi;
-        dev->fn.GetDeviceQueue(rdev, spd->backend_compute_qf, qi, &sq->real_q);
-        dev->queues.push_back(sq);
-    }
-    uint32_t q_cursor = 0;
-    for (uint32_t f = 0; f < 3u; ++f) {
-        for (uint32_t k = 0; k < req_qf[f]; ++k) {
-            uint32_t idx = (q_cursor < n_queues) ? q_cursor++ : (k % n_queues);
-            dev->qf_queues[f].push_back(dev->queues[idx]);
-        }
-    }
-    dev->main_queue = !dev->qf_queues[0].empty() ? dev->qf_queues[0][0] : dev->queues[0];
-    // v1.9 Reserve remaining dedicated backend compute queues (qf[2] q[q_cursor..n_queues-1]) for internal Multi-Queue Async Compute DAG!
-    for (uint32_t qi = q_cursor; qi < n_queues; ++qi) {
-        dev->dag_async_queues.push_back(dev->queues[qi]);
-    }
-    for (uint32_t i = 0; i < 8u; ++i) {
-        dev->dag_lane_sem[i] = VK_NULL_HANDLE;
-        dev->dag_lane_seq[i].store(0ULL, std::memory_order_relaxed);
-    }
-    if (!dev->dag_async_queues.empty() && dev->fn.QueueSubmit2 != nullptr) {
-        uint32_t num_lanes = 1u + (uint32_t)std::min<size_t>(dev->dag_async_queues.size(), 7u);
-        VkSemaphoreTypeCreateInfo stci{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};
-        VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &stci, 0};
-        bool ok_sems = true;
-        for (uint32_t L = 0; L < num_lanes; ++L) {
-            if (dev->fn.CreateSemaphore(dev->real_dev, &sci, nullptr, &dev->dag_lane_sem[L]) != VK_SUCCESS) {
-                ok_sems = false;
-                break;
-            }
-        }
-        if (!ok_sems) {
-            for (uint32_t L = 0; L < 8u; ++L) {
-                if (dev->dag_lane_sem[L]) {
-                    dev->fn.DestroySemaphore(dev->real_dev, dev->dag_lane_sem[L], nullptr);
-                    dev->dag_lane_sem[L] = VK_NULL_HANDLE;
-                }
-            }
-            dev->dag_async_queues.clear();
-        }
-    }
+    sm_init_device_queues_and_dag(dev, spd, rdev, req_qf, n_queues);
 
     VkDescriptorSetLayoutCreateInfo edci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 0, nullptr};
-    dev->fn.CreateDescriptorSetLayout(dev->real_dev, &edci, nullptr, &dev->empty_dsl);
+    VkResult r_edsl = dev->fn.CreateDescriptorSetLayout(dev->real_dev, &edci, nullptr, &dev->empty_dsl);
+    if (r_edsl != VK_SUCCESS) {
+        fprintf(stderr, "[SmRast] ERROR: CreateDescriptorSetLayout(empty_dsl) failed (%d)\n", (int)r_edsl);
+        for (uint32_t L = 0; L < 8u; ++L) {
+            if (dev->dag_lane_sem[L]) dev->fn.DestroySemaphore(dev->real_dev, dev->dag_lane_sem[L], nullptr);
+        }
+        for (auto* sq : dev->queues) delete sq;
+        dev->fn.DestroyDevice(dev->real_dev, nullptr);
+        delete dev;
+        return r_edsl;
+    }
 
     sm_load_internal_pipe_cache(dev);
 
@@ -2136,182 +2326,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
 
     if (!sm_init_raster_engine(dev)) {
         fprintf(stderr, "[SmRast] ERROR: sm_init_raster_engine failed!\n");
+        if (dev->empty_dsl) dev->fn.DestroyDescriptorSetLayout(dev->real_dev, dev->empty_dsl, nullptr);
+        for (uint32_t L = 0; L < 8u; ++L) {
+            if (dev->dag_lane_sem[L]) dev->fn.DestroySemaphore(dev->real_dev, dev->dag_lane_sem[L], nullptr);
+        }
+        for (auto* sq : dev->queues) delete sq;
+        dev->fn.DestroyDevice(dev->real_dev, nullptr);
+        delete dev;
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 
-    // Empirical hardware/driver conformance probe (zero driver-version checks):
-    // Verify whether VK_IMAGE_TILING_LINEAR + VK_IMAGE_USAGE_STORAGE_BIT writes via imageStore()
-    // land at pitch-linear offsets coherent with an aliased STORAGE_BUFFER on this GPU/driver.
-    // Some Vulkan drivers (e.g. NVIDIA 535.x on Hopper) emit block-linear 16B-GOB surface
-    // descriptors for LINEAR storage images while keeping SAMPLED_IMAGE pitch-linear, causing
-    // vertical GOB stripe corruption if OPTIMAL storage RTs are promoted to LINEAR aliasing.
-    dev->linear_storage_image_coherent = false;
-    if (dev->pd->profile.enable_linear_aliasing &&
-        !sm_config().no_linear_alias &&
-        !sm_config().no_storage_linear_alias &&
-        dev->main_queue != nullptr && dev->main_queue->real_q != VK_NULL_HANDLE) {
-        static const uint32_t kLinearStorageProbeSpv[] = {
-            0x07230203u, 0x00010300u, 0x0008000bu, 0x00000026u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
-            0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
-            0x0006000fu, 0x00000005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000cu, 0x00060010u, 0x00000004u,
-            0x00000011u, 0x00000020u, 0x00000004u, 0x00000001u, 0x00030003u, 0x00000002u, 0x000001ccu, 0x00040005u,
-            0x00000004u, 0x6e69616du, 0x00000000u, 0x00030005u, 0x00000009u, 0x00000070u, 0x00080005u, 0x0000000cu,
-            0x475f6c67u, 0x61626f6cu, 0x766e496cu, 0x7461636fu, 0x496e6f69u, 0x00000044u, 0x00030005u, 0x00000011u,
-            0x00676d69u, 0x00040047u, 0x0000000cu, 0x0000000bu, 0x0000001cu, 0x00030047u, 0x00000011u, 0x00000019u,
-            0x00040047u, 0x00000011u, 0x00000021u, 0x00000000u, 0x00040047u, 0x00000011u, 0x00000022u, 0x00000000u,
-            0x00040047u, 0x00000025u, 0x0000000bu, 0x00000019u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u,
-            0x00000002u, 0x00040015u, 0x00000006u, 0x00000020u, 0x00000000u, 0x00040017u, 0x00000007u, 0x00000006u,
-            0x00000002u, 0x00040020u, 0x00000008u, 0x00000007u, 0x00000007u, 0x00040017u, 0x0000000au, 0x00000006u,
-            0x00000003u, 0x00040020u, 0x0000000bu, 0x00000001u, 0x0000000au, 0x0004003bu, 0x0000000bu, 0x0000000cu,
-            0x00000001u, 0x00090019u, 0x0000000fu, 0x00000006u, 0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u,
-            0x00000002u, 0x00000021u, 0x00040020u, 0x00000010u, 0x00000000u, 0x0000000fu, 0x0004003bu, 0x00000010u,
-            0x00000011u, 0x00000000u, 0x00040015u, 0x00000014u, 0x00000020u, 0x00000001u, 0x00040017u, 0x00000015u,
-            0x00000014u, 0x00000002u, 0x0004002bu, 0x00000006u, 0x00000017u, 0x00000001u, 0x00040020u, 0x00000018u,
-            0x00000007u, 0x00000006u, 0x0004002bu, 0x00000006u, 0x0000001bu, 0x00000020u, 0x0004002bu, 0x00000006u,
-            0x0000001du, 0x00000000u, 0x00040017u, 0x00000022u, 0x00000006u, 0x00000004u, 0x0004002bu, 0x00000006u,
-            0x00000024u, 0x00000004u, 0x0006002cu, 0x0000000au, 0x00000025u, 0x0000001bu, 0x00000024u, 0x00000017u,
-            0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x0004003bu,
-            0x00000008u, 0x00000009u, 0x00000007u, 0x0004003du, 0x0000000au, 0x0000000du, 0x0000000cu, 0x0007004fu,
-            0x00000007u, 0x0000000eu, 0x0000000du, 0x0000000du, 0x00000000u, 0x00000001u, 0x0003003eu, 0x00000009u,
-            0x0000000eu, 0x0004003du, 0x0000000fu, 0x00000012u, 0x00000011u, 0x0004003du, 0x00000007u, 0x00000013u,
-            0x00000009u, 0x0004007cu, 0x00000015u, 0x00000016u, 0x00000013u, 0x00050041u, 0x00000018u, 0x00000019u,
-            0x00000009u, 0x00000017u, 0x0004003du, 0x00000006u, 0x0000001au, 0x00000019u, 0x00050084u, 0x00000006u,
-            0x0000001cu, 0x0000001au, 0x0000001bu, 0x00050041u, 0x00000018u, 0x0000001eu, 0x00000009u, 0x0000001du,
-            0x0004003du, 0x00000006u, 0x0000001fu, 0x0000001eu, 0x00050080u, 0x00000006u, 0x00000020u, 0x0000001cu,
-            0x0000001fu, 0x00050080u, 0x00000006u, 0x00000021u, 0x00000020u, 0x00000017u, 0x00070050u, 0x00000022u,
-            0x00000023u, 0x00000021u, 0x0000001du, 0x0000001du, 0x0000001du, 0x00040063u, 0x00000012u, 0x00000016u,
-            0x00000023u, 0x000100fdu, 0x00010038u,
-        };
-        constexpr uint32_t kPW = 32u, kPH = 4u;
-        VkImage pimg = VK_NULL_HANDLE;
-        VkBuffer pbuf = VK_NULL_HANDLE, rbuf = VK_NULL_HANDLE;
-        VkDeviceMemory pmem = VK_NULL_HANDLE, rmem = VK_NULL_HANDLE;
-        VkImageView piv = VK_NULL_HANDLE;
-        VkDescriptorSetLayout pdsl = VK_NULL_HANDLE;
-        VkPipelineLayout ppl = VK_NULL_HANDLE;
-        VkShaderModule psm = VK_NULL_HANDLE;
-        VkPipeline ppipe = VK_NULL_HANDLE;
-        VkDescriptorPool pdp = VK_NULL_HANDLE;
-        VkCommandPool pcp = VK_NULL_HANDLE;
-        VkCommandBuffer pcb = VK_NULL_HANDLE;
-        VkImageCreateInfo pimci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, VK_IMAGE_CREATE_ALIAS_BIT,
-            VK_IMAGE_TYPE_2D, VK_FORMAT_R32_UINT, {kPW, kPH, 1u}, 1u, 1u, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_LINEAR,
-            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-            VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
-        uint32_t mismatches = kPW * kPH;
-        VkSubresourceLayout psl{};
-        if (dev->fn.CreateImage(dev->real_dev, &pimci, nullptr, &pimg) == VK_SUCCESS) {
-            VkImageSubresource sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
-            dev->fn.GetImageSubresourceLayout(dev->real_dev, pimg, &sub, &psl);
-            VkMemoryRequirements imr{};
-            dev->fn.GetImageMemoryRequirements(dev->real_dev, pimg, &imr);
-            if (psl.offset == 0 && psl.rowPitch >= kPW * 4u && (psl.rowPitch & 3u) == 0 && psl.rowPitch * kPH <= imr.size) {
-                VkDeviceSize bsz = std::max<VkDeviceSize>(256, imr.size);
-                VkBufferCreateInfo pbci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, bsz,
-                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                    VK_SHARING_MODE_EXCLUSIVE};
-                VkBufferCreateInfo rbci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, bsz,
-                    VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE};
-                if (dev->fn.CreateBuffer(dev->real_dev, &pbci, nullptr, &pbuf) == VK_SUCCESS &&
-                    dev->fn.CreateBuffer(dev->real_dev, &rbci, nullptr, &rbuf) == VK_SUCCESS) {
-                    VkMemoryRequirements bmr{}, rmr{};
-                    dev->fn.GetBufferMemoryRequirements(dev->real_dev, pbuf, &bmr);
-                    dev->fn.GetBufferMemoryRequirements(dev->real_dev, rbuf, &rmr);
-                    uint32_t common = imr.memoryTypeBits & bmr.memoryTypeBits;
-                    VkMemoryAllocateInfo pmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, std::max(imr.size, bmr.size),
-                        sm_find_mem_type(dev->pd, common, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
-                    VkMemoryAllocateInfo rmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, rmr.size,
-                        sm_find_mem_type(dev->pd, rmr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
-                    VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, pimg,
-                        VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R32_UINT, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-                    VkDescriptorSetLayoutBinding dlb{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-                    VkDescriptorSetLayoutCreateInfo dlci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dlb};
-                    VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(kLinearStorageProbeSpv), kLinearStorageProbeSpv};
-                    VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1};
-                    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 1, &dps};
-                    VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, 0, spd->backend_compute_qf};
-                    if (common != 0 &&
-                        dev->fn.AllocateMemory(dev->real_dev, &pmai, nullptr, &pmem) == VK_SUCCESS &&
-                        dev->fn.AllocateMemory(dev->real_dev, &rmai, nullptr, &rmem) == VK_SUCCESS &&
-                        dev->fn.BindImageMemory(dev->real_dev, pimg, pmem, 0) == VK_SUCCESS &&
-                        dev->fn.BindBufferMemory(dev->real_dev, pbuf, pmem, 0) == VK_SUCCESS &&
-                        dev->fn.BindBufferMemory(dev->real_dev, rbuf, rmem, 0) == VK_SUCCESS &&
-                        dev->fn.CreateImageView(dev->real_dev, &ivci, nullptr, &piv) == VK_SUCCESS &&
-                        dev->fn.CreateDescriptorSetLayout(dev->real_dev, &dlci, nullptr, &pdsl) == VK_SUCCESS &&
-                        dev->fn.CreateShaderModule(dev->real_dev, &smci, nullptr, &psm) == VK_SUCCESS &&
-                        dev->fn.CreateDescriptorPool(dev->real_dev, &dpci, nullptr, &pdp) == VK_SUCCESS &&
-                        dev->fn.CreateCommandPool(dev->real_dev, &cpci, nullptr, &pcp) == VK_SUCCESS) {
-                        VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &pdsl, 0, nullptr};
-                        VkDescriptorSet pds = VK_NULL_HANDLE;
-                        VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pdp, 1, &pdsl};
-                        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pcp, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-                        if (dev->fn.CreatePipelineLayout(dev->real_dev, &plci, nullptr, &ppl) == VK_SUCCESS &&
-                            dev->fn.AllocateDescriptorSets(dev->real_dev, &dsai, &pds) == VK_SUCCESS &&
-                            dev->fn.AllocateCommandBuffers(dev->real_dev, &cbai, &pcb) == VK_SUCCESS) {
-                            VkComputePipelineCreateInfo cci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
-                                {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, psm, "main", nullptr}, ppl};
-                            if (dev->fn.CreateComputePipelines(dev->real_dev, VK_NULL_HANDLE, 1, &cci, nullptr, &ppipe) == VK_SUCCESS) {
-                                VkDescriptorImageInfo dii{VK_NULL_HANDLE, piv, VK_IMAGE_LAYOUT_GENERAL};
-                                VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, pds, 0, 0, 1,
-                                    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dii, nullptr, nullptr};
-                                dev->fn.UpdateDescriptorSets(dev->real_dev, 1, &wds, 0, nullptr);
-                                VkCommandBufferBeginInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-                                if (dev->fn.BeginCommandBuffer(pcb, &cbi) == VK_SUCCESS) {
-                                    VkImageMemoryBarrier imb{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_SHADER_WRITE_BIT,
-                                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-                                        pimg, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-                                    dev->fn.CmdPipelineBarrier(pcb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                                               0, 0, nullptr, 0, nullptr, 1, &imb);
-                                    dev->fn.CmdBindPipeline(pcb, VK_PIPELINE_BIND_POINT_COMPUTE, ppipe);
-                                    dev->fn.CmdBindDescriptorSets(pcb, VK_PIPELINE_BIND_POINT_COMPUTE, ppl, 0, 1, &pds, 0, nullptr);
-                                    dev->fn.CmdDispatch(pcb, 1, 1, 1);
-                                    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
-                                    dev->fn.CmdPipelineBarrier(pcb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                                               0, 1, &mb, 0, nullptr, 0, nullptr);
-                                    VkBufferCopy bc{0, 0, psl.rowPitch * kPH};
-                                    dev->fn.CmdCopyBuffer(pcb, pbuf, rbuf, 1, &bc);
-                                    dev->fn.EndCommandBuffer(pcb);
-                                    VkSubmitInfo subi{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-                                    subi.commandBufferCount = 1; subi.pCommandBuffers = &pcb;
-                                    if (dev->fn.QueueSubmit(dev->main_queue->real_q, 1, &subi, VK_NULL_HANDLE) == VK_SUCCESS &&
-                                        dev->fn.QueueWaitIdle(dev->main_queue->real_q) == VK_SUCCESS) {
-                                        void* rp = nullptr;
-                                        if (dev->fn.MapMemory(dev->real_dev, rmem, 0, psl.rowPitch * kPH, 0, &rp) == VK_SUCCESS && rp) {
-                                            const uint32_t* w = reinterpret_cast<const uint32_t*>(rp);
-                                            const uint32_t stride_u32 = (uint32_t)(psl.rowPitch / 4u);
-                                            mismatches = 0;
-                                            for (uint32_t y = 0; y < kPH; ++y) {
-                                                for (uint32_t x = 0; x < kPW; ++x) {
-                                                    if (w[y * stride_u32 + x] != y * kPW + x + 1u) ++mismatches;
-                                                }
-                                            }
-                                            dev->fn.UnmapMemory(dev->real_dev, rmem);
-                                            dev->linear_storage_image_coherent = (mismatches == 0u);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if (ppipe) dev->fn.DestroyPipeline(dev->real_dev, ppipe, nullptr);
-        if (ppl)   dev->fn.DestroyPipelineLayout(dev->real_dev, ppl, nullptr);
-        if (psm)   dev->fn.DestroyShaderModule(dev->real_dev, psm, nullptr);
-        if (pdp)   dev->fn.DestroyDescriptorPool(dev->real_dev, pdp, nullptr);
-        if (pdsl)  dev->fn.DestroyDescriptorSetLayout(dev->real_dev, pdsl, nullptr);
-        if (pcp)   dev->fn.DestroyCommandPool(dev->real_dev, pcp, nullptr);
-        if (piv)   dev->fn.DestroyImageView(dev->real_dev, piv, nullptr);
-        if (pimg)  dev->fn.DestroyImage(dev->real_dev, pimg, nullptr);
-        if (pbuf)  dev->fn.DestroyBuffer(dev->real_dev, pbuf, nullptr);
-        if (rbuf)  dev->fn.DestroyBuffer(dev->real_dev, rbuf, nullptr);
-        if (pmem)  dev->fn.FreeMemory(dev->real_dev, pmem, nullptr);
-        if (rmem)  dev->fn.FreeMemory(dev->real_dev, rmem, nullptr);
-        fprintf(stderr, "[SmRast] Linear+STORAGE coherence probe: %s (rowPitch=%llu, mismatches=%u/%u)\n",
-                dev->linear_storage_image_coherent ? "PASS (zero-copy LINEAR enabled)" : "FAIL (routing STORAGE RTs to OPTIMAL direct_storage)",
-                (unsigned long long)psl.rowPitch, mismatches, kPW * kPH);
-    }
+    sm_probe_linear_storage_coherence(dev, spd);
 
     sm_start_async_compiler(dev);
 
@@ -4096,12 +4121,23 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateSwapchainKHR(VkDevice d, const Vk
     uint32_t n = std::max(kNoOptV5Sc ? 2u : 3u, ci->minImageCount);
     VkDeviceSize sz = (VkDeviceSize)sc->extent.width * sc->extent.height * 4;
     bool host_is_cached = false;
+    auto cleanup_swapchain_fail = [&]() {
+        for (int p = 0; p < 2; ++p) {
+            if (sc->present_fences[p]) dev->fn.DestroyFence(dev->real_dev, sc->present_fences[p], nullptr);
+            if (sc->present_pools[p])  dev->fn.DestroyCommandPool(dev->real_dev, sc->present_pools[p], nullptr);
+        }
+        for (auto* simg : sc->images) sm_DestroyImage(d, to_h<VkImage>(simg), nullptr);
+        delete sc;
+        *out = VK_NULL_HANDLE;
+    };
+
     for (uint32_t i = 0; i < n; ++i) {
         auto* img = new SmImage();
         img->format = sc->format;
         img->extent = {sc->extent.width, sc->extent.height, 1};
         img->usage = ci->imageUsage;
         img->is_swapchain = true;
+        sc->images.push_back(img);
         if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_swapchain_image(to_h<VkImage>(img), sc->format, sc->extent.width, sc->extent.height);
 
         // Backing VkImage (MUTABLE_FORMAT for VK_KHR_swapchain_mutable_format UNORM/SRGB views!) + linear attach_buf + host staging
@@ -4109,17 +4145,21 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateSwapchainKHR(VkDevice d, const Vk
                               img->extent, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                               VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
-        dev->fn.CreateImage(dev->real_dev, &ici, nullptr, &img->real_img);
+        VkResult r = dev->fn.CreateImage(dev->real_dev, &ici, nullptr, &img->real_img);
+        if (r != VK_SUCCESS) { cleanup_swapchain_fail(); return r; }
         VkMemoryRequirements mr{};
         dev->fn.GetImageMemoryRequirements(dev->real_dev, img->real_img, &mr);
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size,
                                  sm_find_mem_type(dev->pd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
-        dev->fn.AllocateMemory(dev->real_dev, &mai, nullptr, &img->real_img_mem);
-        dev->fn.BindImageMemory(dev->real_dev, img->real_img, img->real_img_mem, 0);
+        r = dev->fn.AllocateMemory(dev->real_dev, &mai, nullptr, &img->real_img_mem);
+        if (r != VK_SUCCESS) { cleanup_swapchain_fail(); return r; }
+        r = dev->fn.BindImageMemory(dev->real_dev, img->real_img, img->real_img_mem, 0);
+        if (r != VK_SUCCESS) { cleanup_swapchain_fail(); return r; }
 
         sm_ensure_image_attach_buf(dev, img);
         VkBufferCreateInfo hbci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, sz, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE};
-        dev->fn.CreateBuffer(dev->real_dev, &hbci, nullptr, &img->host_buf);
+        r = dev->fn.CreateBuffer(dev->real_dev, &hbci, nullptr, &img->host_buf);
+        if (r != VK_SUCCESS) { cleanup_swapchain_fail(); return r; }
         VkMemoryRequirements hmr{};
         dev->fn.GetBufferMemoryRequirements(dev->real_dev, img->host_buf, &hmr);
         // CRITICAL: Use HOST_CACHED (write-back system RAM, ~30 GB/s CPU read!) instead of uncached WC PCIe (~40 MB/s = 85ms/frame!)
@@ -4134,20 +4174,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateSwapchainKHR(VkDevice d, const Vk
             host_mt = sm_find_mem_type(dev->pd, hmr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         }
         VkMemoryAllocateInfo hmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, hmr.size, host_mt};
-        dev->fn.AllocateMemory(dev->real_dev, &hmai, nullptr, &img->host_mem);
-        dev->fn.BindBufferMemory(dev->real_dev, img->host_buf, img->host_mem, 0);
-        dev->fn.MapMemory(dev->real_dev, img->host_mem, 0, sz, 0, &img->host_ptr);
-
-        sc->images.push_back(img);
+        r = dev->fn.AllocateMemory(dev->real_dev, &hmai, nullptr, &img->host_mem);
+        if (r != VK_SUCCESS) { cleanup_swapchain_fail(); return r; }
+        r = dev->fn.BindBufferMemory(dev->real_dev, img->host_buf, img->host_mem, 0);
+        if (r != VK_SUCCESS) { cleanup_swapchain_fail(); return r; }
+        r = dev->fn.MapMemory(dev->real_dev, img->host_mem, 0, sz, 0, &img->host_ptr);
+        if (r != VK_SUCCESS) { cleanup_swapchain_fail(); return r; }
     }
 
     for (int p = 0; p < 2; ++p) {
         VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, dev->pd->backend_compute_qf};
-        dev->fn.CreateCommandPool(dev->real_dev, &cpci, nullptr, &sc->present_pools[p]);
+        VkResult r = dev->fn.CreateCommandPool(dev->real_dev, &cpci, nullptr, &sc->present_pools[p]);
+        if (r != VK_SUCCESS) { cleanup_swapchain_fail(); return r; }
         VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, sc->present_pools[p], VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-        dev->fn.AllocateCommandBuffers(dev->real_dev, &cbai, &sc->present_cmds[p]);
+        r = dev->fn.AllocateCommandBuffers(dev->real_dev, &cbai, &sc->present_cmds[p]);
+        if (r != VK_SUCCESS) { cleanup_swapchain_fail(); return r; }
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
-        dev->fn.CreateFence(dev->real_dev, &fci, nullptr, &sc->present_fences[p]);
+        r = dev->fn.CreateFence(dev->real_dev, &fci, nullptr, &sc->present_fences[p]);
+        if (r != VK_SUCCESS) { cleanup_swapchain_fail(); return r; }
     }
 
     // Zero host staging buffers on CPU (never QueueWaitIdle during CreateSwapchain so vkd3d-proton timeline submits never deadlock!)

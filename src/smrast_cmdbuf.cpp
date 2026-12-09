@@ -1100,26 +1100,37 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateQueryPool(VkDevice d, const VkQueryPoolC
         bool want_bda = dev->has_bda && (dev->fn.GetBufferDeviceAddress != nullptr);
         if (want_bda) bu |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
         VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, bsz, bu, VK_SHARING_MODE_EXCLUSIVE};
-        if (dev->fn.CreateBuffer(dev->real_dev, &bci, nullptr, &sqp->occ_buf) == VK_SUCCESS) {
-            VkMemoryRequirements mr{};
-            dev->fn.GetBufferMemoryRequirements(dev->real_dev, sqp->occ_buf, &mr);
-            VkMemoryAllocateFlagsInfo afi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr,
-                                          VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
-            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, want_bda ? (void*)&afi : nullptr, mr.size,
-                sm_find_mem_type(dev->pd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
-            if (dev->fn.AllocateMemory(dev->real_dev, &mai, nullptr, &sqp->occ_mem) == VK_SUCCESS) {
-                dev->fn.BindBufferMemory(dev->real_dev, sqp->occ_buf, sqp->occ_mem, 0);
-                if (want_bda) {
-                    VkBufferDeviceAddressInfo bdai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, sqp->occ_buf};
-                    sqp->occ_bda = dev->fn.GetBufferDeviceAddress(dev->real_dev, &bdai);
-                }
-                void* p = nullptr;
-                if (dev->fn.MapMemory(dev->real_dev, sqp->occ_mem, 0, bsz, 0, &p) == VK_SUCCESS && p) {
-                    sqp->occ_ptr = reinterpret_cast<uint32_t*>(p);
-                    memset(sqp->occ_ptr, 0, (size_t)bsz);
-                }
+        auto cleanup_qp_fail = [&](VkResult err_r) -> VkResult {
+            if (sqp->occ_buf) dev->fn.DestroyBuffer(dev->real_dev, sqp->occ_buf, nullptr);
+            if (sqp->occ_mem) dev->fn.FreeMemory(dev->real_dev, sqp->occ_mem, nullptr);
+            if (auto dfn = (PFN_vkDestroyQueryPool)dev->pd->inst->fn.GetDeviceProcAddr(dev->real_dev, "vkDestroyQueryPool")) {
+                if (sqp->real_qp) dfn(dev->real_dev, sqp->real_qp, a);
             }
+            delete sqp;
+            if (qp) *qp = VK_NULL_HANDLE;
+            return err_r;
+        };
+        VkResult rb = dev->fn.CreateBuffer(dev->real_dev, &bci, nullptr, &sqp->occ_buf);
+        if (rb != VK_SUCCESS) return cleanup_qp_fail(rb);
+        VkMemoryRequirements mr{};
+        dev->fn.GetBufferMemoryRequirements(dev->real_dev, sqp->occ_buf, &mr);
+        VkMemoryAllocateFlagsInfo afi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr,
+                                      VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, want_bda ? (void*)&afi : nullptr, mr.size,
+            sm_find_mem_type(dev->pd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+        rb = dev->fn.AllocateMemory(dev->real_dev, &mai, nullptr, &sqp->occ_mem);
+        if (rb != VK_SUCCESS) return cleanup_qp_fail(rb);
+        rb = dev->fn.BindBufferMemory(dev->real_dev, sqp->occ_buf, sqp->occ_mem, 0);
+        if (rb != VK_SUCCESS) return cleanup_qp_fail(rb);
+        if (want_bda) {
+            VkBufferDeviceAddressInfo bdai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, sqp->occ_buf};
+            sqp->occ_bda = dev->fn.GetBufferDeviceAddress(dev->real_dev, &bdai);
         }
+        void* p = nullptr;
+        rb = dev->fn.MapMemory(dev->real_dev, sqp->occ_mem, 0, bsz, 0, &p);
+        if (rb != VK_SUCCESS || !p) return cleanup_qp_fail(rb != VK_SUCCESS ? rb : VK_ERROR_MEMORY_MAP_FAILED);
+        sqp->occ_ptr = reinterpret_cast<uint32_t*>(p);
+        memset(sqp->occ_ptr, 0, (size_t)bsz);
     }
     *qp = to_h<VkQueryPool>(sqp);
     return VK_SUCCESS;

@@ -896,14 +896,7 @@ struct SmVertexInputState {
     uint32_t divisors[SM_MAX_VTX_BINDINGS] = {1, 1, 1, 1, 1, 1, 1, 1};
 };
 
-struct SmXfbAttr {
-    uint32_t src_vec4 = 0;   // 0=gl_Position, 1+loc=varying loc
-    uint32_t src_comp = 0;   // 0..3
-    uint32_t dst_buf  = 0;   // 0..3
-    uint32_t n_comps  = 4;   // 1..4
-    uint32_t dst_off  = 0;   // byte offset within vertex stride
-};
-
+// SmXfbAttr is defined in smrast_spirv_ir.h
 struct alignas(256) SmXfbDrawMeta {
     uint32_t vert_count;
     uint32_t vert_stride_v4;
@@ -2729,9 +2722,6 @@ bool sm_build_null_fs_stencil_spv(uint32_t sm_set_idx,
                                   std::vector<uint32_t>& out_comp_spv,
                                   std::string& err);
 
-bool sm_reflect_xfb_spirv(const std::vector<uint32_t>& spv,
-                          std::vector<SmXfbAttr>& out_attrs,
-                          uint32_t out_strides[4]);
 bool sm_sanitize_divergent_workgroup_barrier(std::vector<uint32_t>& spv);
 bool sm_compile_glsl_stage_to_spv(const std::string& glsl, uint32_t stage_hint, const char* tag,
                                   std::vector<uint32_t>& out_spv, std::string& err);
