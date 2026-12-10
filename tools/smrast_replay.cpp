@@ -980,6 +980,10 @@ struct VkReplayEngine {
     std::unordered_map<uint64_t, BufMemBind> buf_bind_mem;
     std::unordered_map<uint64_t, std::vector<uint8_t>> buf_cpu_shadows; // static IB/staging copies for O(1) IB slice hashing
     std::unordered_map<uint64_t, uint32_t> img_asset_id;               // img_id -> SMAS01 asset_id (strict O(1) at upload!)
+    std::unordered_map<uint64_t, uint64_t> img_content_hash;           // img_id -> stable BCn/pixel mip content hash (Track B universal provenance)
+    std::unordered_map<uint64_t, uint32_t> img_content_hash_dim;       // img_id -> min(w,h) of chosen stable mip (prefers lowest >= 32)
+    std::unordered_map<uint64_t, uint64_t> view_to_img_id;             // view_id -> img_id (O(1) CPU mirror)
+    SmDsImgViewMap ds_img_views;                                       // ds_id -> binding -> array_idx -> view_id (O(1) CPU mirror)
     struct IbSliceTag { uint64_t hash = 0; uint32_t asset_id = 0; };
     std::unordered_map<uint64_t, IbSliceTag> ib_slice_cache;           // (ib_id, first, cnt, type) -> cached O(1) tag
     struct AssetUploadLogRec {
@@ -1011,20 +1015,24 @@ struct VkReplayEngine {
     VkFormat tap_id_depth_fmt = VK_FORMAT_UNDEFINED;
     std::unordered_map<uint64_t, VkPipeline> tap_id_pipes;
 
-    // Track A: Single-Pass Inline Hardware Instance-ID MRT (R32G32B32A32_UINT + RGBA8 draw_id) via SPIR-V IR
+    // Track A + Track B: Single-Pass Inline Hardware Instance-ID + Asset-Texture MRTs via SPIR-V IR
     VkImage tap_inst_img = VK_NULL_HANDLE;
     VkDeviceMemory tap_inst_mem = VK_NULL_HANDLE;
     VkImageView tap_inst_view = VK_NULL_HANDLE;
     VkImage tap_inst_draw_img = VK_NULL_HANDLE;
     VkDeviceMemory tap_inst_draw_mem = VK_NULL_HANDLE;
     VkImageView tap_inst_draw_view = VK_NULL_HANDLE;
+    VkImage tap_asset_img = VK_NULL_HANDLE;
+    VkDeviceMemory tap_asset_mem = VK_NULL_HANDLE;
+    VkImageView tap_asset_view = VK_NULL_HANDLE;
     uint32_t tap_inst_w = 0, tap_inst_h = 0;
     uint32_t tap_inst_pipe_seq = 1u;
     std::unordered_map<uint64_t, uint32_t> tap_inst_pipe_tags;
     std::unordered_map<uint64_t, VkPipeline> tap_inst_pipes;
-    struct PatchedVsEntry { VkShaderModule mod = VK_NULL_HANDLE; SmSpirvInstPatchResult res{}; };
+    struct PatchedVsEntry { VkShaderModule mod = VK_NULL_HANDLE; SmSpirvInstPatchResult res{}; bool has_asset_tex = false; };
+    struct PatchedFsEntry { VkShaderModule mod = VK_NULL_HANDLE; bool has_asset_tex = false; };
     std::unordered_map<uint64_t, PatchedVsEntry> tap_inst_vs_cache;
-    std::unordered_map<uint64_t, VkShaderModule> tap_inst_fs_cache;
+    std::unordered_map<uint64_t, PatchedFsEntry> tap_inst_fs_cache;
     std::unordered_map<uint64_t, std::vector<uint32_t>> mod_spv_words;
     std::unordered_map<uint64_t, std::vector<uint32_t>> inline_mod_spv_words;
     std::unordered_map<uint64_t, SmSpirvFsNormalInfo> tap_fs_normal_info;
@@ -1057,6 +1065,7 @@ struct VkReplayEngine {
         bool cur_rp_suspended = false;
         bool cur_rp_inline_id = false;
         bool inline_id_cleared = false;
+        bool inline_asset_cleared = false;
         uint64_t inline_primary_dep_img = 0;
         uint64_t inline_primary_gbuf_col0_img = 0;
         uint32_t cur_rp_orig_nc = 0;
@@ -1096,6 +1105,7 @@ struct VkReplayEngine {
         uint32_t cur_ib_type = 0; // VK_INDEX_TYPE_UINT16=0, UINT32=1
         uint8_t cur_pc[256]{};
         uint32_t cur_pc_len = 0;
+        uint64_t cur_bound_ds[4]{};
         struct TapIndRead {
             uint32_t draw_idx = 0;
             uint64_t buf_id = 0;
@@ -1152,6 +1162,7 @@ struct VkReplayEngine {
             cur_vb0_id = 0; cur_vb0_off = 0;
             cur_ib_id = 0; cur_ib_off = 0;
             cur_pc_len = 0;
+            std::memset(cur_bound_ds, 0, sizeof(cur_bound_ds));
             id_color_cleared = false;
         }
         void reset_frame(uint64_t frame_id) {
@@ -1159,6 +1170,7 @@ struct VkReplayEngine {
             fid = frame_id;
             preui_captured = false;
             inline_id_cleared = false;
+            inline_asset_cleared = false;
             inline_primary_dep_img = 0;
             inline_primary_gbuf_col0_img = 0;
             inline_id_rps = 0;
@@ -1487,6 +1499,7 @@ struct VkReplayEngine {
             }
         }
         if (!tap_cfg.dump_asset_catalog_path.empty()) asset_tag_active = true;
+        if (tap_cfg.inst_mrt_enabled) asset_tag_active = true;
         if (!tap_cfg.hide_keys_file.empty()) {
             if (sm_replay_tap_load_hide_keys_file(tap_cfg.hide_keys_file, tap_cfg, &tap_peel_refs)) {
                 printf("[smrast_replay --tap] Loaded hide-keys file %s (ind=%zu vb0=%zu ib=%zu refs=%zu peel=%d)\n",
@@ -1530,12 +1543,20 @@ struct VkReplayEngine {
             if (r.bufferOffset >= avail) continue;
             const uint32_t mw = r.imageExtent.width ? r.imageExtent.width : std::max(1u, imit->second.w >> r.imageSubresource.mipLevel);
             const uint32_t mh = r.imageExtent.height ? r.imageExtent.height : std::max(1u, imit->second.h >> r.imageSubresource.mipLevel);
-            if (mw < 16u || mh < 16u) continue;
+            if (mw < 8u || mh < 8u) continue;
             const uint32_t row_pitch = r.bufferRowLength ? (((r.bufferRowLength + bw - 1u) / bw) * bbytes) : 0u;
             const uint64_t h = sm_asset_hash_tex_mip(base + r.bufferOffset, avail - (size_t)r.bufferOffset,
                                                      mw, mh, bw, bh, bbytes, row_pitch);
             if (h == 0ull) continue;
             stat_asset_tex_hashed++;
+            // Streaming-invariant stable mip selection: prefer the smallest resident mip >= 32x32
+            // (always uploaded first on creation and never replaced when higher mips stream in).
+            const uint32_t dim = std::min(mw, mh);
+            uint32_t& old_dim = img_content_hash_dim[dst_img_id];
+            if (old_dim == 0u || (old_dim < 32u && dim > old_dim) || (dim >= 32u && dim < old_dim)) {
+                img_content_hash[dst_img_id] = h;
+                old_dim = dim;
+            }
             const uint32_t aid = asset_index.lookup_tex(h);
             if (aid != 0u) {
                 if (img_asset_id[dst_img_id] == 0u) img_asset_id[dst_img_id] = aid;
@@ -3971,7 +3992,7 @@ struct VkReplayEngine {
 
     bool ensure_tap_inline_inst_targets(uint32_t w, uint32_t h) {
         if (w == 0 || h == 0) return false;
-        if (tap_inst_img && tap_inst_draw_img && tap_inst_w == w && tap_inst_h == h) return true;
+        if (tap_inst_img && tap_inst_draw_img && tap_asset_img && tap_inst_w == w && tap_inst_h == h) return true;
         auto destroy_pair = [&](VkImage& img, VkDeviceMemory& mem, VkImageView& view) {
             if (view && DestroyImageView) { DestroyImageView(dev, view, nullptr); view = VK_NULL_HANDLE; }
             if (img && DestroyImage) { DestroyImage(dev, img, nullptr); img = VK_NULL_HANDLE; }
@@ -3979,6 +4000,7 @@ struct VkReplayEngine {
         };
         destroy_pair(tap_inst_img, tap_inst_mem, tap_inst_view);
         destroy_pair(tap_inst_draw_img, tap_inst_draw_mem, tap_inst_draw_view);
+        destroy_pair(tap_asset_img, tap_asset_mem, tap_asset_view);
         auto make_target = [&](VkFormat fmt, VkImage& img, VkDeviceMemory& mem, VkImageView& view) -> bool {
             VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
             ici.imageType = VK_IMAGE_TYPE_2D;
@@ -4001,6 +4023,7 @@ struct VkReplayEngine {
         };
         if (!make_target(VK_FORMAT_R32G32B32A32_UINT, tap_inst_img, tap_inst_mem, tap_inst_view)) return false;
         if (!make_target(VK_FORMAT_R8G8B8A8_UNORM, tap_inst_draw_img, tap_inst_draw_mem, tap_inst_draw_view)) return false;
+        if (!make_target(VK_FORMAT_R32G32B32A32_UINT, tap_asset_img, tap_asset_mem, tap_asset_view)) return false;
         tap_inst_w = w; tap_inst_h = h;
         return true;
     }
@@ -4114,9 +4137,12 @@ struct VkReplayEngine {
             if (found_inst_binding) break;
         }
 
-        // Patch VS & FS SPIR-V in-memory to emit hardware (mat_idx, pivot_hash, raw_inst_id, pipe_tag) + draw_id
+        // Patch VS & FS SPIR-V in-memory to emit hardware (mat_idx, pivot_hash, raw_inst_id, pipe_tag) + draw_id + Track B asset_tex
+        const bool use_asset_mrt = (nc <= 5u && tap_asset_view != VK_NULL_HANDLE);
+        const uint32_t extra_mrts = use_asset_mrt ? 3u : 2u;
         SmSpirvInstPatchResult vs_res{};
         bool fs_patched = false;
+        bool fs_has_asset_tex = false;
         if (fs_idx >= 0 && stage_spvs[fs_idx]) {
             uint32_t max_vs_out = 0xFFFFFFFFu, max_fs_in = 0xFFFFFFFFu;
             if (ms_idx >= 0 && stage_spvs[ms_idx]) sm_spirv_max_io_location(*stage_spvs[ms_idx], true, max_vs_out);
@@ -4133,12 +4159,14 @@ struct VkReplayEngine {
             // First: for non-mesh full-res GBuffer resolve passes whose FS fetches a Visibility Buffer via FragCoord,
             // extract persistent L2 object ID directly inside FS (unifies SW-rasterized & HW-Mesh micropolygons!).
             if (!is_mesh_pipe && !has_mid_stage && nc >= 4u) {
-                uint64_t vfck = stage_skeys[fs_idx] ^ ((uint64_t)nc << 32u) ^ (0x56495342ull << 40u);
+                uint64_t vfck = stage_skeys[fs_idx] ^ ((uint64_t)nc << 32u) ^ (0x56495342ull << 40u) ^
+                                ((uint64_t)(use_asset_mrt ? 1u : 0u) << 63u);
                 auto vfit = (stage_skeys[fs_idx] != 0ull) ? tap_inst_vs_cache.find(vfck) : tap_inst_vs_cache.end();
                 if (vfit != tap_inst_vs_cache.end()) {
                     if (vfit->second.res.patched && vfit->second.mod) {
                         stages[fs_idx].module = vfit->second.mod;
                         vs_res = vfit->second.res;
+                        fs_has_asset_tex = vfit->second.has_asset_tex;
                         fs_patched = true;
                         visbuf_fs_handled = true;
                     }
@@ -4146,19 +4174,25 @@ struct VkReplayEngine {
                     std::vector<uint32_t> pfs = *stage_spvs[fs_idx];
                     SmSpirvInstPatchResult vfr = sm_spirv_patch_fs_visbuf_id_mrt(pfs, nc, nc + 1u, true, 1u);
                     VkShaderModule nm = VK_NULL_HANDLE;
+                    bool vfa = false;
                     if (vfr.patched) {
+                        if (use_asset_mrt) {
+                            SmSpirvAssetTexPatchResult atr = sm_spirv_patch_fs_append_asset_mrt(pfs, nc + 2u);
+                            vfa = atr.has_tex_sample;
+                        }
                         VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, pfs.size() * 4u, pfs.data()};
                         if (CreateShaderModule(dev, &smci, nullptr, &nm) == VK_SUCCESS && nm) {
                             stages[fs_idx].module = nm;
                             tap_inst_patched_mods.push_back(nm);
                             vs_res = vfr;
+                            fs_has_asset_tex = vfa;
                             fs_patched = true;
                             visbuf_fs_handled = true;
                         } else {
                             vfr.patched = false;
                         }
                     }
-                    if (stage_skeys[fs_idx] != 0ull) tap_inst_vs_cache[vfck] = {nm, vfr};
+                    if (stage_skeys[fs_idx] != 0ull) tap_inst_vs_cache[vfck] = {nm, vfr, vfa};
                 }
             }
             if (!visbuf_fs_handled && is_mesh_pipe && ms_idx >= 0 && stage_spvs[ms_idx]) {
@@ -4181,7 +4215,7 @@ struct VkReplayEngine {
                             vs_res.patched = false;
                         }
                     }
-                    if (stage_skeys[ms_idx] != 0ull) tap_inst_vs_cache[mck] = {nm, vs_res};
+                    if (stage_skeys[ms_idx] != 0ull) tap_inst_vs_cache[mck] = {nm, vs_res, false};
                 }
             } else if (vs_idx >= 0 && stage_spvs[vs_idx] && !is_mesh_pipe && !has_mid_stage) {
                 uint64_t vck = stage_skeys[vs_idx] ^ ((uint64_t)io_loc * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)inst_input_loc << 40u);
@@ -4203,33 +4237,44 @@ struct VkReplayEngine {
                             vs_res.patched = false;
                         }
                     }
-                    if (stage_skeys[vs_idx] != 0ull) tap_inst_vs_cache[vck] = {nm, vs_res};
+                    if (stage_skeys[vs_idx] != 0ull) tap_inst_vs_cache[vck] = {nm, vs_res, false};
                 }
             }
             if (!visbuf_fs_handled) {
                 uint64_t fck = stage_skeys[fs_idx] ^ ((uint64_t)io_loc * 0xBF58476D1CE4E5B9ull) ^
                                ((uint64_t)nc << 32u) ^ ((uint64_t)(vs_res.patched ? 1u : 0u) << 48u) ^
-                               ((uint64_t)(per_prim_in ? 1u : 0u) << 52u);
+                               ((uint64_t)(per_prim_in ? 1u : 0u) << 52u) ^
+                               ((uint64_t)(use_asset_mrt ? 1u : 0u) << 56u);
                 auto fcit = (stage_skeys[fs_idx] != 0ull) ? tap_inst_fs_cache.find(fck) : tap_inst_fs_cache.end();
                 if (fcit != tap_inst_fs_cache.end()) {
-                    if (fcit->second) { stages[fs_idx].module = fcit->second; fs_patched = true; }
+                    if (fcit->second.mod) {
+                        stages[fs_idx].module = fcit->second.mod;
+                        fs_has_asset_tex = fcit->second.has_asset_tex;
+                        fs_patched = true;
+                    }
                 } else {
                     std::vector<uint32_t> pfs = *stage_spvs[fs_idx];
                     VkShaderModule nm = VK_NULL_HANDLE;
+                    bool fa = false;
                     if (sm_spirv_patch_fs_append_id_mrt(pfs, io_loc, nc, nc + 1u, true, vs_res.patched, 1u, per_prim_in)) {
+                        if (use_asset_mrt) {
+                            SmSpirvAssetTexPatchResult atr = sm_spirv_patch_fs_append_asset_mrt(pfs, nc + 2u);
+                            fa = atr.has_tex_sample;
+                        }
                         VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, pfs.size() * 4u, pfs.data()};
                         if (CreateShaderModule(dev, &smci, nullptr, &nm) == VK_SUCCESS && nm) {
                             stages[fs_idx].module = nm;
                             tap_inst_patched_mods.push_back(nm);
+                            fs_has_asset_tex = fa;
                             fs_patched = true;
                         }
                     }
-                    if (stage_skeys[fs_idx] != 0ull) tap_inst_fs_cache[fck] = nm;
+                    if (stage_skeys[fs_idx] != 0ull) tap_inst_fs_cache[fck] = {nm, fa};
                 }
             }
         }
 
-        // Write to our 2 appended ID MRTs ONLY for opaque/alpha-tested scene geometry (not blended FX/decals or fullscreen lighting quads!)
+        // Write to our appended ID/Asset MRTs ONLY for opaque/alpha-tested scene geometry (not blended FX/decals!)
         uint32_t any_blend_mask = 0u;
         for (uint32_t i = 0; i < nc && i < cbs.size(); ++i) {
             if (cbs[i].blendEnable == VK_TRUE) any_blend_mask |= (1u << i);
@@ -4237,17 +4282,17 @@ struct VkReplayEngine {
         uint32_t cwm0 = (!cbs.empty()) ? (uint32_t)cbs[0].colorWriteMask : 0xFu;
         const bool write_id_mrts = fs_patched && (any_blend_mask == 0u) && (cwm0 != 0u) &&
                                    (vs_res.has_raw_inst_id || vs_res.has_l1_mat_idx || vs_res.has_l2_pivot ||
-                                    vs_res.has_dual_mat || is_mesh_pipe || vbc > 0u);
+                                    vs_res.has_dual_mat || is_mesh_pipe || vbc > 0u || fs_has_asset_tex);
         static const bool inst_dbg = (getenv("SMRAST_TAP_INST_DEBUG") && atoi(getenv("SMRAST_TAP_INST_DEBUG")) > 0);
         if (inst_dbg) {
-            fprintf(stderr, "[inst-dbg] rp=%u tag=%u nc=%u blend=0x%x cwm0=0x%x dw=%u dcmp=%u vbc=%u mesh=%d fs_ok=%d raw=%d mat=%d piv=%d dual=%d wpos=%d -> wr=%d\n",
+            fprintf(stderr, "[inst-dbg] rp=%u tag=%u nc=%u blend=0x%x cwm0=0x%x dw=%u dcmp=%u vbc=%u mesh=%d fs_ok=%d raw=%d mat=%d piv=%d dual=%d wpos=%d atex=%d -> wr=%d\n",
                     tap_frame.cur_rp_idx, pipe_tag, nc, any_blend_mask, cwm0,
                     hds ? (uint32_t)ds.depthWriteEnable : 9u, hds ? (uint32_t)ds.depthCompareOp : 9u,
                     vbc, (int)is_mesh_pipe, (int)fs_patched,
                     (int)vs_res.has_raw_inst_id, (int)vs_res.has_l1_mat_idx, (int)vs_res.has_l2_pivot,
-                    (int)vs_res.has_dual_mat, (int)vs_res.has_world_pos, (int)write_id_mrts);
+                    (int)vs_res.has_dual_mat, (int)vs_res.has_world_pos, (int)fs_has_asset_tex, (int)write_id_mrts);
         }
-        std::vector<VkPipelineColorBlendAttachmentState> ext_cbs(nc + 2u);
+        std::vector<VkPipelineColorBlendAttachmentState> ext_cbs(nc + extra_mrts);
         for (uint32_t i = 0; i < nc; ++i) {
             if (i < cbs.size()) ext_cbs[i] = cbs[i];
             else { ext_cbs[i] = {}; ext_cbs[i].colorWriteMask = 0xFu; }
@@ -4266,8 +4311,15 @@ struct VkReplayEngine {
         ext_cbs[nc + 1u].dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
         ext_cbs[nc + 1u].alphaBlendOp = VK_BLEND_OP_ADD;
         ext_cbs[nc + 1u].colorWriteMask = write_id_mrts ? 0xFu : 0u;
+        if (use_asset_mrt) {
+            // [nc+2] = R32G32B32A32_UINT Track B pixel-level Asset-Texture descriptor capture
+            // Mask=0 for non-textured VisBuf passes so they never clobber textured pixels!
+            ext_cbs[nc + 2u] = {};
+            ext_cbs[nc + 2u].blendEnable = VK_FALSE;
+            ext_cbs[nc + 2u].colorWriteMask = (write_id_mrts && fs_has_asset_tex) ? 0xFu : 0u;
+        }
         VkPipelineColorBlendStateCreateInfo cb_st{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0,
-            (VkBool32)logic_en, (VkLogicOp)logic_op, nc + 2u, ext_cbs.data(), {bconst[0], bconst[1], bconst[2], bconst[3]}};
+            (VkBool32)logic_en, (VkLogicOp)logic_op, nc + extra_mrts, ext_cbs.data(), {bconst[0], bconst[1], bconst[2], bconst[3]}};
 
         uint32_t has_svp = c.u32(); VkViewport svp{}; if (has_svp) c.pod(svp);
         uint32_t has_ssc = c.u32(); VkRect2D ssc{}; if (has_ssc) c.pod(ssc);
@@ -4352,12 +4404,13 @@ struct VkReplayEngine {
                 if (has_dbias_ctrl) link_rs(&dbrep_ci);
             }
         }
-        std::vector<VkFormat> ext_fmts(nc + 2u);
+        std::vector<VkFormat> ext_fmts(nc + extra_mrts);
         for (uint32_t i = 0; i < nc; ++i) ext_fmts[i] = col_fmts[i];
         ext_fmts[nc] = VK_FORMAT_R32G32B32A32_UINT;
         ext_fmts[nc + 1u] = VK_FORMAT_R8G8B8A8_UNORM;
+        if (use_asset_mrt) ext_fmts[nc + 2u] = VK_FORMAT_R32G32B32A32_UINT;
         VkPipelineRenderingCreateInfo dr_ci{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, nullptr, dr_view_mask,
-            nc + 2u, ext_fmts.data(), depth_fmt, stencil_fmt};
+            nc + extra_mrts, ext_fmts.data(), depth_fmt, stencil_fmt};
         if (has_fsr && fsr_ci.fragmentSize.width > 0u) dr_ci.pNext = &fsr_ci;
 
         VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
@@ -4722,6 +4775,7 @@ struct VkReplayEngine {
                 }
                 dm.pc_hash = pch;
             }
+            for (int s = 0; s < 4; ++s) dm.bound_ds[s] = tap_frame.cur_bound_ds[s];
             if (tap_hide || tap_hide_cont) {
                 if (sm_replay_tap_should_skip_draw(dm, tap_cfg, &tap_frame.auto_skip_draws,
                                                    &tap_frame.auto_skip_vb0, &tap_frame.auto_skip_ib,
@@ -4884,9 +4938,13 @@ struct VkReplayEngine {
                     uint32_t cnt = cmd.u[2];
                     scratch_ds.resize(cnt);
                     const uint64_t* raw_s = reinterpret_cast<const uint64_t*>(cmd.blob.data());
+                    const uint32_t first_set = cmd.u[1];
                     for (uint32_t k = 0; k < cnt; ++k) {
                         uint64_t dsid = raw_s[k];
                         scratch_ds[k] = lookup(dss, dsid);
+                        if (__builtin_expect(tap_norm, 0) && (VkPipelineBindPoint)cmd.u[0] == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+                            if (first_set + k < 4u) tap_frame.cur_bound_ds[first_set + k] = dsid;
+                        }
                         if (!sync_mode && dsid) {
                             auto uit = ds_is_uab.find(dsid);
                             if (uit == ds_is_uab.end() || !uit->second) bound_non_uab_ds.insert(dsid);
@@ -5479,18 +5537,26 @@ struct VkReplayEngine {
                                     if (!any_sw && tap_inst_view && tap_inst_draw_view &&
                                         cur_rl.width == tap_inst_w && cur_rl.height == tap_inst_h &&
                                         ri.renderArea.extent.width == tap_inst_w && ri.renderArea.extent.height == tap_inst_h) {
-                                        // Only attach inline Inst-MRT to primary scene GBuffer (nc>=4, non-HDR) & VisBuffer (R32_UINT) RPs
-                                        // sharing the primary scene depth image (excludes post-GBuffer HDR lighting/sky/decal-only RPs!).
+                                        // Attach inline Inst+Asset MRTs to ALL opaque non-HDR full-res scene RPs sharing the
+                                        // primary scene depth image (VisBuf, Terrain nc=2, GBuffer nc=4..5) AND GBuffer Material
+                                        // Resolve RPs (e.g. RP=41 VisBuf Resolve, RP=183 Terrain Resolve) writing to primary col0.
                                         const uint32_t f0 = cur_rl.color_fmts[0];
                                         const bool is_visbuf_rp = (nc <= 2u && f0 == (uint32_t)VK_FORMAT_R32_UINT);
                                         const bool is_gbuf_rp = (nc >= 4u && f0 != (uint32_t)VK_FORMAT_R16G16B16A16_SFLOAT &&
                                                                  f0 != (uint32_t)VK_FORMAT_B10G11R11_UFLOAT_PACK32);
+                                        const bool is_non_hdr_scene_rp = (nc >= 1u && nc <= 5u &&
+                                                                          f0 != (uint32_t)VK_FORMAT_R16G16B16A16_SFLOAT &&
+                                                                          f0 != (uint32_t)VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
+                                                                          f0 != (uint32_t)VK_FORMAT_R8_UNORM &&
+                                                                          f0 != (uint32_t)VK_FORMAT_R16_SFLOAT &&
+                                                                          f0 != (uint32_t)VK_FORMAT_R32_SFLOAT &&
+                                                                          cur_rl.dep_img_id != 0ull);
                                         uint64_t col0_img_id = 0ull;
                                         if (nc >= 1u && tap_frame.cur_col_views[0] != 0ull) {
                                             auto cvit = view_metas.find(tap_frame.cur_col_views[0]);
                                             if (cvit != view_metas.end()) col0_img_id = cvit->second.img_id;
                                         }
-                                        if ((is_visbuf_rp || is_gbuf_rp) && cur_rl.dep_img_id != 0ull) {
+                                        if ((is_visbuf_rp || is_gbuf_rp || (nc >= 2u && is_non_hdr_scene_rp)) && cur_rl.dep_img_id != 0ull) {
                                             if (tap_frame.inline_primary_dep_img == 0ull) tap_frame.inline_primary_dep_img = cur_rl.dep_img_id;
                                         }
                                         const bool same_primary_dep = (tap_frame.inline_primary_dep_img == 0ull ||
@@ -5498,24 +5564,25 @@ struct VkReplayEngine {
                                         if (is_gbuf_rp && same_primary_dep && col0_img_id != 0ull && tap_frame.inline_primary_gbuf_col0_img == 0ull) {
                                             tap_frame.inline_primary_gbuf_col0_img = col0_img_id;
                                         }
-                                        // Also attach to Deferred Visibility-Buffer Material Resolve RPs (e.g. Nanite / Micropolygon
-                                        // D16_UNORM material-ID depth pass writing to the exact same primary GBuffer col0 target!)
+                                        // Also attach to Deferred Visibility-Buffer / Terrain Material Resolve RPs writing to primary GBuffer col0!
                                         const bool is_visbuf_resolve_rp = (is_gbuf_rp && !same_primary_dep &&
                                                                            tap_frame.inline_primary_gbuf_col0_img != 0ull &&
                                                                            col0_img_id == tap_frame.inline_primary_gbuf_col0_img);
-                                        if (((is_visbuf_rp || is_gbuf_rp) && same_primary_dep) || is_visbuf_resolve_rp) {
+                                        if ((is_non_hdr_scene_rp && same_primary_dep) || is_visbuf_resolve_rp) {
+                                        const bool use_asset_mrt = (nc <= 5u && tap_asset_view != VK_NULL_HANDLE);
                                         bool first_entry = !tap_frame.inline_id_cleared;
                                         if (first_entry) {
-                                            VkImageMemoryBarrier bs[2]{};
-                                            VkImage ims[2] = {tap_inst_img, tap_inst_draw_img};
-                                            for (int bi_i = 0; bi_i < 2; ++bi_i) {
+                                            VkImageMemoryBarrier bs[3]{};
+                                            VkImage ims[3] = {tap_inst_img, tap_inst_draw_img, tap_asset_img};
+                                            uint32_t nb = tap_asset_img ? 3u : 2u;
+                                            for (uint32_t bi_i = 0; bi_i < nb; ++bi_i) {
                                                 bs[bi_i] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                                                     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                                                     VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, ims[bi_i],
                                                     {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
                                             }
                                             CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                                               0, 0, nullptr, 0, nullptr, 2, bs);
+                                                               0, 0, nullptr, 0, nullptr, nb, bs);
                                             tap_frame.inline_id_cleared = true;
                                         }
                                         VkRenderingAttachmentInfo inst_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -5535,7 +5602,19 @@ struct VkReplayEngine {
 
                                         cols.push_back(inst_att);
                                         cols.push_back(draw_att);
-                                        ri.colorAttachmentCount = nc + 2u;
+                                        if (use_asset_mrt) {
+                                            const bool first_asset = !tap_frame.inline_asset_cleared;
+                                            VkRenderingAttachmentInfo asset_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+                                            asset_att.imageView = tap_asset_view;
+                                            asset_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                                            asset_att.loadOp = first_asset ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+                                            asset_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                                            asset_att.clearValue.color.uint32[0] = 0u; asset_att.clearValue.color.uint32[1] = 0u;
+                                            asset_att.clearValue.color.uint32[2] = 0u; asset_att.clearValue.color.uint32[3] = 0u;
+                                            cols.push_back(asset_att);
+                                            tap_frame.inline_asset_cleared = true;
+                                        }
+                                        ri.colorAttachmentCount = nc + (use_asset_mrt ? 3u : 2u);
                                         ri.pColorAttachments = cols.data();
 
                                         tap_frame.cur_rp_inline_id = true;
@@ -6882,18 +6961,22 @@ struct VkReplayEngine {
             }
         }
 
-        // 3. Track A Inline Hardware Instance-ID MRT readback (single-pass, 0 Compute re-exec, 100% alpha-test exact!)
+        // 3. Track A + Track B Inline Hardware Instance-ID + Asset-Texture MRT readback (single-pass, 0 Compute re-exec!)
         if (tap_cfg.inst_mrt_enabled && tap_frame.inline_id_cleared && tap_inst_img && tap_inst_draw_img && tap_inst_w > 0 && tap_inst_h > 0) {
+            const bool has_asset_rb = (tap_frame.inline_asset_cleared && tap_asset_img != VK_NULL_HANDLE);
             const VkDeviceSize inst_bytes = (VkDeviceSize)tap_inst_w * (VkDeviceSize)tap_inst_h * 16ull;
             const VkDeviceSize draw_bytes = (VkDeviceSize)tap_inst_w * (VkDeviceSize)tap_inst_h * 4ull;
             const VkDeviceSize draw_off = (inst_bytes + 63ull) & ~63ull;
-            if (ensure_readback(draw_off + draw_bytes)) {
+            const VkDeviceSize asset_off = (draw_off + draw_bytes + 63ull) & ~63ull;
+            const VkDeviceSize total_rb = has_asset_rb ? (asset_off + inst_bytes) : (draw_off + draw_bytes);
+            if (ensure_readback(total_rb)) {
                 ResetCommandBuffer(aux_cb, 0);
                 VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
                 BeginCommandBuffer(aux_cb, &bi);
-                VkImageMemoryBarrier bs[2]{};
-                VkImage ims[2] = {tap_inst_img, tap_inst_draw_img};
-                for (int i = 0; i < 2; ++i) {
+                VkImageMemoryBarrier bs[3]{};
+                VkImage ims[3] = {tap_inst_img, tap_inst_draw_img, tap_asset_img};
+                const uint32_t nb = has_asset_rb ? 3u : 2u;
+                for (uint32_t i = 0; i < nb; ++i) {
                     bs[i] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
                         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -6901,7 +6984,7 @@ struct VkReplayEngine {
                         {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
                 }
                 CmdPipelineBarrier(aux_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                   0, 0, nullptr, 0, nullptr, 2, bs);
+                                   0, 0, nullptr, 0, nullptr, nb, bs);
                 VkBufferImageCopy r0{};
                 r0.bufferOffset = 0;
                 r0.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -6912,6 +6995,13 @@ struct VkReplayEngine {
                 r1.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                 r1.imageExtent = {tap_inst_w, tap_inst_h, 1};
                 CmdCopyImageToBuffer(aux_cb, tap_inst_draw_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb_buf, 1, &r1);
+                if (has_asset_rb) {
+                    VkBufferImageCopy r2{};
+                    r2.bufferOffset = asset_off;
+                    r2.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    r2.imageExtent = {tap_inst_w, tap_inst_h, 1};
+                    CmdCopyImageToBuffer(aux_cb, tap_asset_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb_buf, 1, &r2);
+                }
                 EndCommandBuffer(aux_cb);
                 VkSubmitInfo rsi{VK_STRUCTURE_TYPE_SUBMIT_INFO};
                 rsi.commandBufferCount = 1;
@@ -6935,7 +7025,30 @@ struct VkReplayEngine {
                     tap_inst_w, tap_inst_h, (uint32_t)VK_FORMAT_R32_UINT, 4u};
                 sm_replay_tap_write_bin(bpath, dhdr, draw_ids.data(), px_cnt * sizeof(uint32_t));
 
-                // Pure-Transform-Provenance Entity Tree + O(1) H_prev->H_cur Temporal Chain (zero CV!)
+                // Track B: Universal Pixel-Level Asset Provenance (DescriptorSet -> VkImage -> CopyBufferToImage content hash / SMAS01)
+                std::vector<uint64_t> pixel_asset_hashes;
+                std::vector<uint32_t> pixel_asset_ids;
+                if (has_asset_rb) {
+                    const uint32_t* asset_u32 = reinterpret_cast<const uint32_t*>(rb_ptr + asset_off);
+                    SmReplayTapAssetResolveStats astats = sm_replay_tap_resolve_pixel_assets(
+                        tap_inst_w, tap_inst_h, asset_u32, draw_ids.data(), tap_frame.draws,
+                        ds_img_views, view_to_img_id, img_content_hash, img_asset_id,
+                        asset_index.asset_count() > 0u ? &asset_index : nullptr,
+                        pixel_asset_hashes, &pixel_asset_ids);
+                    snprintf(bpath, sizeof(bpath), "%s/f%06llu_asset_id_fmt98.bin", tap_dir.c_str(), (unsigned long long)fid);
+                    SmReplayTapFileHeader ahdr{SM_REPLAY_TAP_MAGIC, fid, 0u, SM_REPLAY_TAP_ATT_ASSETID,
+                        tap_inst_w, tap_inst_h, (uint32_t)VK_FORMAT_R64_UINT, 8u};
+                    sm_replay_tap_write_bin(bpath, ahdr, pixel_asset_hashes.data(), px_cnt * sizeof(uint64_t));
+                    if (tap_cfg.export_previews) {
+                        snprintf(bpath, sizeof(bpath), "%s/f%06llu_asset_id.ppm", tap_dir.c_str(), (unsigned long long)fid);
+                        sm_replay_tap_write_entity_ppm(bpath, tap_inst_w, tap_inst_h, pixel_asset_hashes.data());
+                    }
+                    printf("[smrast_replay --tap] Asset-MRT f%06llu: covered=%zu tex_res=%zu content_hash=%zu smas=%zu uniq_assets=%zu uniq_imgs=%zu\n",
+                           (unsigned long long)fid, astats.covered_px, astats.tex_resolved_px,
+                           astats.content_hashed_px, astats.smas_hit_px, astats.unique_assets, astats.unique_imgs);
+                }
+
+                // Pure-Transform-Provenance Entity Tree + Track B Asset Provenance Fallback (zero CV!)
                 const float* inst_depth_f32 = nullptr;
                 for (const auto& kv : rp_depth_dims) {
                     if (kv.second.first == tap_inst_w && kv.second.second == tap_inst_h) {
@@ -6954,7 +7067,8 @@ struct VkReplayEngine {
                     (!has_locked_keys && tap_cfg.auto_roi_enabled) ? &auto_mask_u8 : nullptr,
                     (!has_locked_keys && tap_cfg.auto_roi_enabled) ? &tap_frame.auto_skip_draws : nullptr,
                     (!has_locked_keys && tap_cfg.auto_roi_enabled) ? &tap_frame.auto_skip_ind : nullptr,
-                    (!has_locked_keys && tap_cfg.auto_roi_enabled) ? &tap_frame.auto_skip_vb0 : nullptr);
+                    (!has_locked_keys && tap_cfg.auto_roi_enabled) ? &tap_frame.auto_skip_vb0 : nullptr,
+                    pixel_asset_hashes.empty() ? nullptr : pixel_asset_hashes.data());
 
                 if (tap_cfg.export_previews) {
                     snprintf(bpath, sizeof(bpath), "%s/f%06llu_hw_inst.ppm", tap_dir.c_str(), (unsigned long long)fid);
@@ -7934,6 +8048,7 @@ struct VkReplayEngine {
                         if (tap_cfg.enabled) {
                             view_metas[vid] = {iid, vci.format, vci.subresourceRange.aspectMask,
                                                vci.subresourceRange.baseMipLevel, vci.subresourceRange.baseArrayLayer};
+                            view_to_img_id[vid] = iid;
                         }
                     } else {
                         stat_iview_fail++;
@@ -8318,8 +8433,14 @@ struct VkReplayEngine {
                         } else if (kind == 2) {
                             ref_off = scratch_iis.size();
                             scratch_iis.resize(ref_off + dc);
+                            std::vector<uint64_t>* ds_vec = nullptr;
+                            if (asset_tag_active && dsid && w.descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER && dc > 0u) {
+                                ds_vec = &ds_img_views[dsid][b];
+                                if (ds_vec->size() < (size_t)ae + dc) ds_vec->resize((size_t)ae + dc, 0ull);
+                            }
                             for (uint32_t k = 0; k < dc; ++k) {
                                 uint64_t r_s = c.u64(), r_v = c.u64();
+                                if (ds_vec) (*ds_vec)[(size_t)ae + k] = r_v;
                                 VkSampler ls = r_s ? lookup(samps, r_s) : VK_NULL_HANDLE;
                                 VkImageView lv = r_v ? lookup(views, r_v) : VK_NULL_HANDLE;
                                 VkImageLayout lay = (VkImageLayout)c.u32();
@@ -8408,7 +8529,8 @@ struct VkReplayEngine {
                     bool need_drain_ds = false;
                     for (uint32_t i = 0; i < cc; ++i) {
                         VkCopyDescriptorSet cp{VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET};
-                        cp.srcSet = lookup(dss, c.u64());
+                        uint64_t src_id = c.u64();
+                        cp.srcSet = lookup(dss, src_id);
                         cp.srcBinding = c.u32();
                         cp.srcArrayElement = c.u32();
                         uint64_t dst_id = c.u64();
@@ -8417,6 +8539,31 @@ struct VkReplayEngine {
                         cp.dstBinding = c.u32();
                         cp.dstArrayElement = c.u32();
                         cp.descriptorCount = c.u32();
+                        if (asset_tag_active && cp.descriptorCount > 0u) {
+                            auto sit = ds_img_views.find(src_id);
+                            if (sit != ds_img_views.end()) {
+                                auto sbit = sit->second.find(cp.srcBinding);
+                                if (sbit != sit->second.end()) {
+                                    const auto& sv = sbit->second;
+                                    // Copy source slice before mutating ds_img_views (avoids rehash/self-alias UB)
+                                    uint64_t small_buf[16];
+                                    std::vector<uint64_t> big_buf;
+                                    uint64_t* tmp = small_buf;
+                                    if (cp.descriptorCount > 16u) {
+                                        big_buf.resize(cp.descriptorCount);
+                                        tmp = big_buf.data();
+                                    }
+                                    for (uint32_t k = 0; k < cp.descriptorCount; ++k) {
+                                        const size_t si = (size_t)cp.srcArrayElement + k;
+                                        tmp[k] = (si < sv.size()) ? sv[si] : 0ull;
+                                    }
+                                    auto& dv = ds_img_views[dst_id][cp.dstBinding];
+                                    const size_t need = (size_t)cp.dstArrayElement + cp.descriptorCount;
+                                    if (dv.size() < need) dv.resize(need, 0ull);
+                                    std::memcpy(dv.data() + cp.dstArrayElement, tmp, (size_t)cp.descriptorCount * sizeof(uint64_t));
+                                }
+                            }
+                        }
                         if (cp.srcSet && cp.dstSet && cp.descriptorCount > 0) scratch_cps.push_back(cp);
                     }
                     static bool mq_sync_ds2 = (getenv("SMRAST_MQ_SYNC_DS") != nullptr && atoi(getenv("SMRAST_MQ_SYNC_DS")) != 0);

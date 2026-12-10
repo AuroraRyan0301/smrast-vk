@@ -27,10 +27,11 @@ inline constexpr uint64_t SM_REPLAY_TAP_MAGIC = 0x0031305041544D53ull; // "SMTAP
 inline constexpr uint32_t SM_REPLAY_TAP_MAX_MRT = 8u;
 inline constexpr uint32_t SM_REPLAY_TAP_ATT_DEPTH  = 0xFFFFu;
 inline constexpr uint32_t SM_REPLAY_TAP_ATT_PREUI  = 0xFFFEu;
-inline constexpr uint32_t SM_REPLAY_TAP_ATT_DRAWID = 0xFFFDu;
-inline constexpr uint32_t SM_REPLAY_TAP_ATT_MASK   = 0xFFFCu;
-inline constexpr uint32_t SM_REPLAY_TAP_ATT_INSTID = 0xFFFBu;
-inline constexpr uint32_t SM_REPLAY_TAP_NO_DRAW    = 0xFFFFFFFFu;
+inline constexpr uint32_t SM_REPLAY_TAP_ATT_DRAWID  = 0xFFFDu;
+inline constexpr uint32_t SM_REPLAY_TAP_ATT_MASK    = 0xFFFCu;
+inline constexpr uint32_t SM_REPLAY_TAP_ATT_INSTID  = 0xFFFBu;
+inline constexpr uint32_t SM_REPLAY_TAP_ATT_ASSETID = 0xFFFAu;
+inline constexpr uint32_t SM_REPLAY_TAP_NO_DRAW     = 0xFFFFFFFFu;
 
 struct SmReplayTapFileHeader {
     uint64_t magic;    // SM_REPLAY_TAP_MAGIC ("SMTAP01\0")
@@ -127,6 +128,7 @@ struct SmReplayTapDrawMeta {
     uint32_t asset_id = 0;      // Track B: O(1) resolved SMAS01 asset ID (0 = unknown)
     uint64_t ib_slice_hash = 0; // Track B: normalized relative IB topology hash (cached once per slice)
     uint64_t asset_group_hash = 0; // Track B: LOD-invariant canonical asset group hash
+    uint64_t bound_ds[4]{};     // Track B: bound DescriptorSet IDs (sets 0..3) at draw time for O(1) pixel asset lookup
 };
 
 // Hash helpers (exact FNV-1a 64-bit matching smrast_tap.cpp)
@@ -271,6 +273,33 @@ size_t sm_replay_tap_peel_exposed_draws(uint32_t width, uint32_t height,
                                         std::unordered_set<uint64_t>& io_ib_keys,
                                         size_t* out_exposed_px = nullptr);
 
+// Track B Universal Pixel-Level Asset Provenance Resolver (zero matrix/SSBO guessing!):
+// Maps per-pixel uvec4(tex0_idx, sb0, tex1_idx, sb1) + draw_id through bound DescriptorSet image views
+// -> VkImage -> CopyBufferToImage content hash (and SMAS01 asset_id/group_hash when loaded).
+struct SmReplayTapAssetResolveStats {
+    size_t covered_px        = 0;
+    size_t tex_resolved_px   = 0;
+    size_t content_hashed_px = 0;
+    size_t smas_hit_px       = 0;
+    size_t unique_assets     = 0;
+    size_t unique_imgs       = 0;
+};
+
+using SmDsImgViewMap = std::unordered_map<uint64_t, std::unordered_map<uint32_t, std::vector<uint64_t>>>;
+
+SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
+    uint32_t width, uint32_t height,
+    const uint32_t* asset_rgba32,
+    const uint32_t* draw_ids,
+    const std::vector<SmReplayTapDrawMeta>& draws,
+    const SmDsImgViewMap& ds_img_views,
+    const std::unordered_map<uint64_t, uint64_t>& view_to_img,
+    const std::unordered_map<uint64_t, uint64_t>& img_content_hash,
+    const std::unordered_map<uint64_t, uint32_t>& img_asset_id,
+    const SmAssetIndex* opt_asset_index,
+    std::vector<uint64_t>& out_asset_hashes,
+    std::vector<uint32_t>* opt_out_asset_ids = nullptr);
+
 class SmReplayTapTemporalTracker {
 public:
     void reset();
@@ -286,7 +315,8 @@ public:
         std::vector<uint8_t>* opt_out_mask_u8 = nullptr,
         std::unordered_set<uint32_t>* opt_out_target_draws = nullptr,
         std::unordered_set<uint64_t>* opt_out_target_ind_keys = nullptr,
-        std::unordered_set<uint64_t>* opt_out_target_vb0_keys = nullptr);
+        std::unordered_set<uint64_t>* opt_out_target_vb0_keys = nullptr,
+        const uint64_t* opt_pixel_asset_hashes = nullptr);
 
     uint64_t locked_target_uid() const { return locked_target_uid_; }
     const std::unordered_set<uint64_t>& accumulated_target_ind_keys() const { return accum_target_ind_keys_; }

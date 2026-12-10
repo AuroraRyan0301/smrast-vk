@@ -2141,4 +2141,127 @@ TEST_CASE("Pure-Transform-Provenance Entity Tree, O(1) H_prev->H_cur Chain & SPI
         CHECK(sm_spirv_max_io_location(fs.words, true, max_out));
         CHECK_EQ(max_out, 6u);
     }
+
+    SUBCASE("Track B: sm_spirv_patch_fs_append_asset_mrt captures Bindless + classic 2D texture samples") {
+        // Bindless FS: set=1, binding=2 OpTypeRuntimeArray(OpTypeImage 2D float) sampled with dynamic idx -> col2
+        SpvBuilder fs;
+        fs.emit(sm_spv::OpCapability, {1u});
+        fs.emit(sm_spv::OpMemoryModel, {0u, 1u});
+        fs.emit(sm_spv::OpEntryPoint, {4u, 20u, 0x6e69616du, 0u, 15u, 16u}); // Fragment %20 "main" %15 (in) %16 (out)
+        fs.emit(sm_spv::OpDecorate, {15u, sm_spv::DecorationLocation, 0u});
+        fs.emit(sm_spv::OpDecorate, {16u, sm_spv::DecorationLocation, 2u});
+        fs.emit(sm_spv::OpDecorate, {17u, 34u, 1u}); // DescriptorSet 1
+        fs.emit(sm_spv::OpDecorate, {17u, 33u, 2u}); // Binding 2
+        fs.emit(sm_spv::OpDecorate, {18u, 34u, 1u}); // DescriptorSet 1
+        fs.emit(sm_spv::OpDecorate, {18u, 33u, 0u}); // Binding 0
+        fs.emit(sm_spv::OpTypeVoid, {1u});
+        fs.emit(sm_spv::OpTypeFunction, {2u, 1u});
+        fs.emit(sm_spv::OpTypeFloat, {3u, 32u});
+        fs.emit(sm_spv::OpTypeInt, {4u, 32u, 0u});
+        fs.emit(sm_spv::OpTypeVector, {5u, 3u, 4u}); // v4float
+        fs.emit(sm_spv::OpTypeVector, {6u, 3u, 2u}); // v2float
+        fs.emit(sm_spv::OpTypeImage, {7u, 3u, 1u, 0u, 0u, 0u, 1u, 0u}); // Image2D float sampled=1
+        fs.emit(26u, {8u});      // OpTypeSampler
+        fs.emit(27u, {9u, 7u});  // OpTypeSampledImage
+        fs.emit(sm_spv::OpTypeRuntimeArray, {10u, 7u});
+        fs.emit(sm_spv::OpTypePointer, {11u, sm_spv::StorageClassInput, 4u});
+        fs.emit(sm_spv::OpTypePointer, {12u, sm_spv::StorageClassOutput, 5u});
+        fs.emit(sm_spv::OpTypePointer, {13u, 0u, 10u}); // UniformConstant ptr to RuntimeArray<Image2D>
+        fs.emit(sm_spv::OpTypePointer, {14u, 0u, 7u});  // UniformConstant ptr to Image2D
+        fs.emit(sm_spv::OpTypePointer, {19u, 0u, 8u});  // UniformConstant ptr to Sampler
+        fs.emit(sm_spv::OpVariable, {11u, 15u, sm_spv::StorageClassInput});
+        fs.emit(sm_spv::OpVariable, {12u, 16u, sm_spv::StorageClassOutput});
+        fs.emit(sm_spv::OpVariable, {13u, 17u, 0u});
+        fs.emit(sm_spv::OpVariable, {19u, 18u, 0u});
+        fs.emit(sm_spv::OpConstant, {3u, 25u, 0x3f000000u}); // 0.5f
+        fs.emit(sm_spv::OpConstantComposite, {6u, 26u, 25u, 25u}); // vec2(0.5)
+        fs.emit(sm_spv::OpFunction, {1u, 20u, 0u, 2u});
+        fs.emit(sm_spv::OpLabel, {21u});
+        fs.emit(sm_spv::OpLoad, {4u, 30u, 15u}); // dynamic tex_idx
+        fs.emit(sm_spv::OpAccessChain, {14u, 31u, 17u, 30u});
+        fs.emit(sm_spv::OpLoad, {7u, 32u, 31u});
+        fs.emit(sm_spv::OpLoad, {8u, 33u, 18u});
+        fs.emit(86u, {9u, 34u, 32u, 33u}); // OpSampledImage
+        fs.emit(87u, {5u, 35u, 34u, 26u}); // OpImageSampleImplicitLod
+        fs.emit(sm_spv::OpStore, {16u, 35u});
+        fs.emit(253u, {});
+        fs.emit(sm_spv::OpFunctionEnd, {});
+
+        REQUIRE(sm_spirv_validate_stream(fs.words));
+        auto ar = sm_spirv_patch_fs_append_asset_mrt(fs.words, 7u);
+        CHECK(ar.patched);
+        CHECK(ar.has_tex_sample);
+        CHECK_EQ(ar.num_captured, 1u);
+        CHECK(sm_spirv_validate_stream(fs.words));
+        uint32_t max_out = 0u;
+        CHECK(sm_spirv_max_io_location(fs.words, true, max_out));
+        CHECK_EQ(max_out, 7u);
+    }
+
+    SUBCASE("Track B: sm_replay_tap_resolve_pixel_assets + TemporalTracker asset fallback") {
+        SmDsImgViewMap ds_views;
+        ds_views[0xD100ull][2u].assign(5u, 0ull);
+        ds_views[0xD100ull][2u][2u] = 0x1002ull;
+        ds_views[0xD100ull][2u][3u] = 0x1003ull;
+
+        std::unordered_map<uint64_t, uint64_t> view_to_img = {
+            {0x1002ull, 0xA002ull},
+            {0x1003ull, 0xA003ull},
+        };
+        std::unordered_map<uint64_t, uint64_t> img_hash = {
+            {0xA002ull, 0xCAFEBABE11112222ull},
+            {0xA003ull, 0xDEADBEEF33334444ull},
+        };
+        SmAssetIndex idx;
+        const uint32_t a1 = idx.add_asset("Env/Kyoto/Ground_Stone_D");
+        idx.add_tex_hash(0xDEADBEEF33334444ull, a1);
+        const SmAssetEntry* e1 = idx.get(a1);
+        REQUIRE(e1 != nullptr);
+        std::unordered_map<uint64_t, uint32_t> img_aid = {
+            {0xA003ull, a1},
+        };
+
+        std::vector<SmReplayTapDrawMeta> draws(2);
+        draws[0].draw_id = 0u;
+        draws[0].bound_ds[1] = 0xD100ull;
+        draws[1].draw_id = 1u;
+        draws[1].bound_ds[1] = 0xD100ull;
+
+        // 2x1 pixels: px0 samples bindless (set=1, bind=2, idx=2 -> content hash only),
+        //             px1 samples bindless (set=1, bind=2, idx=3 -> SMAS01 group_hash!)
+        const uint32_t sb = (1u << 31u) | (1u << 16u) | 2u;
+        const uint32_t asset_rgba[8] = {
+            2u, sb, 0u, 0u,
+            3u, sb, 0u, 0u,
+        };
+        const uint32_t dids[2] = {0u, 1u};
+        std::vector<uint64_t> out_h;
+        std::vector<uint32_t> out_aid;
+        auto stats = sm_replay_tap_resolve_pixel_assets(
+            2u, 1u, asset_rgba, dids, draws, ds_views, view_to_img, img_hash, img_aid, &idx, out_h, &out_aid);
+        CHECK_EQ(stats.covered_px, 2u);
+        CHECK_EQ(stats.tex_resolved_px, 2u);
+        CHECK_EQ(stats.content_hashed_px, 2u);
+        CHECK_EQ(stats.smas_hit_px, 1u);
+        CHECK_EQ(stats.unique_assets, 2u);
+        CHECK(out_h[0] != 0ull);
+        CHECK_EQ(out_h[1], e1->group_hash);
+        CHECK_EQ(out_aid[0], 0u);
+        CHECK_EQ(out_aid[1], a1);
+
+        // Verify TemporalTracker uses Track B asset hash for kind==4 fallback pixels across different draw_ids
+        SmReplayTapTemporalTracker tracker;
+        const uint32_t fallback_inst[8] = {
+            0u, 0u, 0u, 1u, // w2=0 (kind=4 fallback)
+            0u, 0u, 0u, 1u,
+        };
+        std::vector<uint64_t> uids_f0, uids_f1;
+        tracker.resolve_frame(2u, 1u, fallback_inst, dids, draws, uids_f0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, out_h.data());
+        const uint32_t dids_swapped[2] = {1u, 0u}; // draw_id changed on next frame, asset hash stayed identical!
+        tracker.resolve_frame(2u, 1u, fallback_inst, dids_swapped, draws, uids_f1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, out_h.data());
+        CHECK(uids_f0[0] != 0ull);
+        CHECK_EQ(uids_f0[0], uids_f1[0]);
+        CHECK_EQ(uids_f0[1], uids_f1[1]);
+        CHECK(uids_f0[0] != uids_f0[1]);
+    }
 }

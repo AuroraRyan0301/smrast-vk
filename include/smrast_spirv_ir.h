@@ -191,6 +191,20 @@ SmSpirvInstPatchResult sm_spirv_patch_fs_visbuf_id_mrt(std::vector<uint32_t>& sp
                                                        bool emit_draw_mrt,
                                                        uint32_t pipe_tag);
 
+// Universal SPIR-V IR pass for Track B Pixel-Level Asset Provenance (engine-agnostic, DX11/DX12/Vulkan):
+// Traces standard 2D float OpImageSample* instructions feeding non-normal/non-velocity GBuffer color outputs
+// (handling both classic single-texture bindings and Bindless runtime arrays, across any control flow via
+// Function-scope locals) and appends `out uvec4` at `out_asset_loc`:
+//   uvec4(tex0_idx, (1<<31)|(set0<<16)|bind0, tex1_idx, (1<<31)|(set1<<16)|bind1).
+struct SmSpirvAssetTexPatchResult {
+    bool     patched        = false;
+    bool     has_tex_sample = false;
+    uint32_t num_captured   = 0u; // 0, 1, or 2 distinct 2D sampled textures captured
+};
+
+SmSpirvAssetTexPatchResult sm_spirv_patch_fs_append_asset_mrt(std::vector<uint32_t>& spv,
+                                                              uint32_t out_asset_loc);
+
 // Transform Feedback (VK_EXT_transform_feedback) reflected output attribute descriptor.
 struct SmXfbAttr {
     uint32_t src_vec4 = 0u; // 0=gl_Position, 1+loc=varying loc

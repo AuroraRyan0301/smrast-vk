@@ -3892,3 +3892,412 @@ SmSpirvInstPatchResult sm_spirv_patch_fs_visbuf_id_mrt(std::vector<uint32_t>& sp
     res.has_l2_pivot = true;
     return res;
 }
+
+SmSpirvAssetTexPatchResult sm_spirv_patch_fs_append_asset_mrt(std::vector<uint32_t>& spv,
+                                                              uint32_t out_asset_loc) {
+    SmSpirvAssetTexPatchResult res{};
+    if (!sm_spirv_validate_stream(spv)) return res;
+
+    constexpr uint32_t kExecModelFragment  = 4u;
+    constexpr uint32_t kStorageClassUConst = 0u;
+    constexpr uint32_t kStorageClassFunc   = 7u;
+    constexpr uint32_t kDecDescriptorSet   = 34u;
+    constexpr uint32_t kDecBinding         = 33u;
+    constexpr uint32_t kOpSampledImage     = 86u;
+    constexpr uint32_t kOpImageSampleMin   = 87u;
+    constexpr uint32_t kOpImageSampleMax   = 94u;
+    constexpr uint32_t kOpBitcast          = 124u;
+    constexpr uint32_t kOpReturn           = 253u;
+
+    uint32_t main_func_id = 0u, ep_count = 0u;
+    std::unordered_set<uint32_t> f32_types, u32_types;
+    uint32_t ty_u32 = 0u, ty_v4u32 = 0u, ty_ptr_out_v4u32 = 0u, ty_ptr_fn_u32 = 0u;
+
+    struct ImgTypeInfo { bool valid_2d_float = false; bool arrayed = false; };
+    std::unordered_map<uint32_t, ImgTypeInfo> img_types;
+    std::unordered_map<uint32_t, ImgTypeInfo> arr_img_types;
+    std::unordered_map<uint32_t, uint32_t> ptr_pointee, ptr_sc;
+    std::unordered_map<uint32_t, uint32_t> var_sc, var_ty, loc_dec, set_dec, bind_dec;
+
+    for (size_t p = 5u; p < spv.size(); ) {
+        uint32_t wc = spv[p] >> 16, op = spv[p] & 0xFFFFu;
+        if (op == sm_spv::OpEntryPoint && wc >= 4u) {
+            ep_count++;
+            if (spv[p + 1] == kExecModelFragment && main_func_id == 0u) main_func_id = spv[p + 2];
+        } else if (op == sm_spv::OpTypeFloat && wc >= 3u && spv[p + 2] == 32u) {
+            f32_types.insert(spv[p + 1]);
+        } else if (op == sm_spv::OpTypeInt && wc >= 4u && spv[p + 2] == 32u) {
+            u32_types.insert(spv[p + 1]);
+            if (spv[p + 3] == 0u && !ty_u32) ty_u32 = spv[p + 1];
+        } else if (op == sm_spv::OpTypeVector && wc >= 4u && spv[p + 3] == 4u) {
+            if (u32_types.count(spv[p + 2]) && !ty_v4u32) ty_v4u32 = spv[p + 1];
+        } else if (op == sm_spv::OpTypeImage && wc >= 9u) {
+            // OpTypeImage Result SampledType Dim Depth Arrayed MS Sampled Format
+            const uint32_t rid = spv[p + 1], sty = spv[p + 2], dim = spv[p + 3];
+            const uint32_t depth = spv[p + 4], arrayed = spv[p + 5], sampled = spv[p + 7];
+            if (f32_types.count(sty) && dim == 1u && depth == 0u && (sampled == 0u || sampled == 1u)) {
+                img_types[rid] = {true, arrayed != 0u};
+            }
+        } else if ((op == sm_spv::OpTypeSampledImage) && wc >= 3u) {
+            auto it = img_types.find(spv[p + 2]);
+            if (it != img_types.end()) img_types[spv[p + 1]] = it->second;
+        } else if ((op == sm_spv::OpTypeArray || op == sm_spv::OpTypeRuntimeArray) && wc >= 3u) {
+            auto it = img_types.find(spv[p + 2]);
+            if (it != img_types.end()) arr_img_types[spv[p + 1]] = it->second;
+        } else if (op == sm_spv::OpTypePointer && wc >= 4u) {
+            ptr_sc[spv[p + 1]] = spv[p + 2];
+            ptr_pointee[spv[p + 1]] = spv[p + 3];
+            if (spv[p + 2] == sm_spv::StorageClassOutput && ty_v4u32 && spv[p + 3] == ty_v4u32 && !ty_ptr_out_v4u32)
+                ty_ptr_out_v4u32 = spv[p + 1];
+            if (spv[p + 2] == kStorageClassFunc && ty_u32 && spv[p + 3] == ty_u32 && !ty_ptr_fn_u32)
+                ty_ptr_fn_u32 = spv[p + 1];
+        } else if (op == sm_spv::OpVariable && wc >= 4u) {
+            var_ty[spv[p + 2]] = spv[p + 1];
+            var_sc[spv[p + 2]] = spv[p + 3];
+        } else if (op == sm_spv::OpDecorate && wc >= 4u) {
+            if (spv[p + 2] == sm_spv::DecorationLocation) loc_dec[spv[p + 1]] = spv[p + 3];
+            else if (spv[p + 2] == kDecDescriptorSet) set_dec[spv[p + 1]] = spv[p + 3];
+            else if (spv[p + 2] == kDecBinding) bind_dec[spv[p + 1]] = spv[p + 3];
+        }
+        p += wc;
+    }
+    if (main_func_id == 0u || ep_count != 1u) return res;
+    for (const auto& kv : var_sc) {
+        auto lit = loc_dec.find(kv.first);
+        if (lit != loc_dec.end() && kv.second == sm_spv::StorageClassOutput && lit->second == out_asset_loc)
+            return res;
+    }
+
+    // Identify valid 2D float texture UniformConstant variables (both single and Bindless array)
+    struct TexVarInfo {
+        uint32_t set = 0u;
+        uint32_t binding = 0u;
+        bool     is_array = false;
+        bool     arrayed_img = false;
+    };
+    std::unordered_map<uint32_t, TexVarInfo> tex_vars;
+    std::unordered_map<uint32_t, uint32_t> out_var_loc;
+    uint32_t num_color_outs = 0u;
+    for (const auto& kv : var_sc) {
+        uint32_t vid = kv.first, sc = kv.second;
+        if (sc == kStorageClassUConst) {
+            uint32_t pt = ptr_pointee.count(var_ty[vid]) ? ptr_pointee[var_ty[vid]] : 0u;
+            auto it1 = img_types.find(pt);
+            auto it2 = arr_img_types.find(pt);
+            if (it1 != img_types.end() || it2 != arr_img_types.end()) {
+                TexVarInfo tv{};
+                tv.set = set_dec.count(vid) ? set_dec[vid] : 0u;
+                tv.binding = bind_dec.count(vid) ? bind_dec[vid] : 0u;
+                tv.is_array = (it2 != arr_img_types.end());
+                tv.arrayed_img = tv.is_array ? it2->second.arrayed : it1->second.arrayed;
+                tex_vars[vid] = tv;
+            }
+        } else if (sc == sm_spv::StorageClassOutput) {
+            auto lit = loc_dec.find(vid);
+            if (lit != loc_dec.end() && lit->second < 8u) {
+                out_var_loc[vid] = lit->second;
+                num_color_outs++;
+            }
+        }
+    }
+
+    // Detect Normal & Velocity MRTs so we prioritize Albedo/Color texture samples!
+    SmSpirvFsNormalInfo ninfo = sm_spirv_detect_fs_normal_mrt(spv);
+
+    // Pass 2: Trace OpImageSample* sites & backward dependencies from color outputs inside main
+    struct SampleSite {
+        size_t   word_pos = 0u;
+        uint32_t res_id = 0u;
+        uint32_t tex_var_id = 0u;
+        uint32_t idx_ssa = 0u; // 0 => non-bindless constant 0
+        uint32_t idx_ty = 0u;
+        uint32_t set = 0u;
+        uint32_t binding = 0u;
+        bool     arrayed_img = false;
+    };
+    struct TexOrigin { uint32_t tex_var_id = 0u; uint32_t idx_ssa = 0u; };
+    std::unordered_map<uint32_t, TexOrigin> tex_origin;
+    for (const auto& kv : tex_vars) tex_origin[kv.first] = {kv.first, 0u};
+
+    std::unordered_map<uint32_t, uint32_t> ssa_ty;
+    std::unordered_map<uint32_t, uint32_t> out_ptr_loc;
+    for (const auto& kv : out_var_loc) out_ptr_loc[kv.first] = kv.second;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> def_args;
+    std::vector<uint32_t> out_stored_vals[8];
+    std::vector<SampleSite> all_samples;
+    std::unordered_map<uint32_t, size_t> res_to_sample_idx;
+
+    bool in_main = false;
+    for (size_t p = 5u; p < spv.size(); ) {
+        uint32_t wc = spv[p] >> 16, op = spv[p] & 0xFFFFu;
+        if (op == sm_spv::OpFunction && wc >= 3u) {
+            in_main = (spv[p + 2] == main_func_id);
+        } else if (op == sm_spv::OpFunctionEnd) {
+            in_main = false;
+        } else if (in_main) {
+            if (wc >= 3u && op != sm_spv::OpStore && op != sm_spv::OpLine && !sm_spv::is_block_or_terminator_op(op)) {
+                ssa_ty[spv[p + 2]] = spv[p + 1];
+                std::vector<uint32_t> args;
+                uint32_t start_k = (op == sm_spv::OpExtInst) ? 5u : 3u;
+                uint32_t end_k = (op == sm_spv::OpCompositeExtract) ? 4u : wc;
+                for (uint32_t k = start_k; k < end_k && k < wc; ++k) args.push_back(spv[p + k]);
+                def_args[spv[p + 2]] = std::move(args);
+            }
+            if ((op == sm_spv::OpAccessChain || op == sm_spv::OpInBoundsAccessChain) && wc >= 4u) {
+                uint32_t rid = spv[p + 2], base = spv[p + 3];
+                auto oit = out_ptr_loc.find(base);
+                if (oit != out_ptr_loc.end()) out_ptr_loc[rid] = oit->second;
+                auto tit = tex_vars.find(base);
+                if (tit != tex_vars.end()) {
+                    uint32_t idx_id = (wc >= 5u && tit->second.is_array) ? spv[p + 4] : 0u;
+                    tex_origin[rid] = {base, idx_id};
+                }
+            } else if (op == sm_spv::OpLoad && wc >= 4u) {
+                auto tit = tex_origin.find(spv[p + 3]);
+                if (tit != tex_origin.end()) tex_origin[spv[p + 2]] = tit->second;
+            } else if (op == kOpSampledImage && wc >= 5u) {
+                auto tit = tex_origin.find(spv[p + 3]);
+                if (tit != tex_origin.end()) tex_origin[spv[p + 2]] = tit->second;
+            } else if (op >= kOpImageSampleMin && op <= kOpImageSampleMax && wc >= 5u) {
+                uint32_t rid = spv[p + 2], si = spv[p + 3];
+                auto tit = tex_origin.find(si);
+                if (tit != tex_origin.end() && tex_vars.count(tit->second.tex_var_id)) {
+                    const auto& tv = tex_vars[tit->second.tex_var_id];
+                    SampleSite ss{};
+                    ss.word_pos = p;
+                    ss.res_id = rid;
+                    ss.tex_var_id = tit->second.tex_var_id;
+                    ss.idx_ssa = tit->second.idx_ssa;
+                    ss.idx_ty = ss.idx_ssa ? (ssa_ty.count(ss.idx_ssa) ? ssa_ty[ss.idx_ssa] : 0u) : 0u;
+                    ss.set = tv.set;
+                    ss.binding = tv.binding;
+                    ss.arrayed_img = tv.arrayed_img;
+                    res_to_sample_idx[rid] = all_samples.size();
+                    all_samples.push_back(ss);
+                }
+            } else if (op == sm_spv::OpStore && wc >= 3u) {
+                auto oit = out_ptr_loc.find(spv[p + 1]);
+                if (oit != out_ptr_loc.end() && oit->second < 8u && out_stored_vals[oit->second].size() < 16u) {
+                    out_stored_vals[oit->second].push_back(spv[p + 2]);
+                }
+            }
+        }
+        p += wc;
+    }
+
+    // Backward-BFS from Albedo / non-normal / non-velocity color outputs to select feeding OpImageSample* sites
+    auto collect_feeding_samples = [&](const std::vector<uint32_t>& locs) {
+        std::unordered_set<uint32_t> vis;
+        std::vector<uint32_t> q;
+        for (uint32_t loc : locs) {
+            for (uint32_t v : out_stored_vals[loc]) {
+                if (vis.insert(v).second) q.push_back(v);
+            }
+        }
+        std::unordered_set<size_t> hit_idxs;
+        for (size_t qi = 0; qi < q.size() && vis.size() < 1024u; ++qi) {
+            uint32_t cur = q[qi];
+            auto sit = res_to_sample_idx.find(cur);
+            if (sit != res_to_sample_idx.end()) {
+                hit_idxs.insert(sit->second);
+                continue;
+            }
+            auto ait = def_args.find(cur);
+            if (ait == def_args.end()) continue;
+            for (uint32_t a : ait->second) {
+                if (vis.insert(a).second) q.push_back(a);
+            }
+        }
+        return hit_idxs;
+    };
+
+    std::unordered_set<size_t> preferred_idxs;
+    // Prefer non-normal, non-velocity MRTs (and specifically loc 2 if 4+ MRTs have Albedo there, else all non-normal/non-vel MRTs)
+    std::vector<uint32_t> color_locs;
+    for (uint32_t l = 0u; l < 8u; ++l) {
+        if (out_stored_vals[l].empty()) continue;
+        if ((int32_t)l == ninfo.normal_loc || ninfo.is_packed_velocity[l]) continue;
+        color_locs.push_back(l);
+    }
+    if (num_color_outs >= 4u && !out_stored_vals[2].empty() && ninfo.normal_loc != 2 && !ninfo.is_packed_velocity[2]) {
+        preferred_idxs = collect_feeding_samples({2u});
+    }
+    if (preferred_idxs.empty() && !color_locs.empty()) {
+        preferred_idxs = collect_feeding_samples(color_locs);
+    }
+    if (preferred_idxs.empty()) {
+        for (size_t i = 0; i < all_samples.size(); ++i) preferred_idxs.insert(i);
+    }
+
+    // Prefer non-arrayed Texture2D samples over Texture2DArray when available
+    bool has_non_arrayed = false;
+    for (size_t idx : preferred_idxs) {
+        if (!all_samples[idx].arrayed_img) { has_non_arrayed = true; break; }
+    }
+
+    // Pick up to 2 distinct (tex_var_id, idx_ssa) sites in program order -> slot 0 & slot 1!
+    std::vector<std::pair<size_t, uint32_t>> hook_sites; // (sample_idx, slot 0 or 1)
+    std::unordered_set<uint64_t> seen_keys;
+    for (size_t i = 0; i < all_samples.size() && hook_sites.size() < 2u; ++i) {
+        if (!preferred_idxs.count(i)) continue;
+        if (has_non_arrayed && all_samples[i].arrayed_img) continue;
+        const uint64_t dk = (static_cast<uint64_t>(all_samples[i].tex_var_id) << 32u) | all_samples[i].idx_ssa;
+        if (seen_keys.insert(dk).second) {
+            hook_sites.push_back({i, static_cast<uint32_t>(hook_sites.size())});
+        }
+    }
+
+    // Map word_pos -> (sample_idx, slot) for fast emission
+    std::unordered_map<size_t, std::pair<size_t, uint32_t>> pos_to_hook;
+    for (const auto& hs : hook_sites) pos_to_hook[all_samples[hs.first].word_pos] = hs;
+
+    const bool has_any_hook = !hook_sites.empty();
+    uint32_t next_id = spv[3];
+    bool need_u32 = (ty_u32 == 0u); if (need_u32) ty_u32 = next_id++;
+    bool need_v4u32 = (ty_v4u32 == 0u); if (need_v4u32) ty_v4u32 = next_id++;
+    bool need_ptr_out = (ty_ptr_out_v4u32 == 0u); if (need_ptr_out) ty_ptr_out_v4u32 = next_id++;
+    bool need_ptr_fn = (has_any_hook && ty_ptr_fn_u32 == 0u); if (need_ptr_fn) ty_ptr_fn_u32 = next_id++;
+
+    const uint32_t var_asset_out_id = next_id++;
+    const uint32_t c_zero_u32 = next_id++;
+    uint32_t c_sb[2]{0u, 0u};
+    uint32_t fn_var_idx[2]{0u, 0u}, fn_var_sb[2]{0u, 0u};
+    if (has_any_hook) {
+        for (size_t k = 0; k < hook_sites.size(); ++k) {
+            c_sb[k] = next_id++;
+            fn_var_idx[k] = next_id++;
+            fn_var_sb[k] = next_id++;
+        }
+    }
+
+    auto push_op = [](std::vector<uint32_t>& dst, uint32_t op, std::initializer_list<uint32_t> args) {
+        dst.push_back(sm_spv::make_op(1u + (uint32_t)args.size(), op));
+        for (uint32_t a : args) dst.push_back(a);
+    };
+    auto is_type_const_or_var = [](uint32_t op) {
+        return (op >= 19u && op <= 39u) || (op >= 41u && op <= 52u) || op == sm_spv::OpVariable || op == sm_spv::OpFunction;
+    };
+
+    std::vector<uint32_t> out;
+    out.reserve(spv.size() + 128u);
+    out.insert(out.end(), spv.begin(), spv.begin() + 5u);
+
+    bool decs_flushed = false, decls_flushed = false;
+    bool fn_vars_injected = false, fn_inits_injected = false;
+    bool in_entry_block = false;
+    in_main = false;
+
+    auto flush_decs = [&]() {
+        if (decs_flushed) return;
+        decs_flushed = true;
+        push_op(out, sm_spv::OpDecorate, {var_asset_out_id, sm_spv::DecorationLocation, out_asset_loc});
+    };
+    auto flush_decls = [&]() {
+        if (decls_flushed) return;
+        decls_flushed = true;
+        if (need_u32)     push_op(out, sm_spv::OpTypeInt, {ty_u32, 32u, 0u});
+        if (need_v4u32)   push_op(out, sm_spv::OpTypeVector, {ty_v4u32, ty_u32, 4u});
+        if (need_ptr_out) push_op(out, sm_spv::OpTypePointer, {ty_ptr_out_v4u32, sm_spv::StorageClassOutput, ty_v4u32});
+        if (need_ptr_fn)  push_op(out, sm_spv::OpTypePointer, {ty_ptr_fn_u32, kStorageClassFunc, ty_u32});
+        push_op(out, sm_spv::OpConstant, {ty_u32, c_zero_u32, 0u});
+        for (size_t k = 0; k < hook_sites.size(); ++k) {
+            const auto& ss = all_samples[hook_sites[k].first];
+            const uint32_t sb_val = (1u << 31u) | ((ss.set & 0xFFu) << 16u) | (ss.binding & 0xFFFFu);
+            push_op(out, sm_spv::OpConstant, {ty_u32, c_sb[k], sb_val});
+        }
+        push_op(out, sm_spv::OpVariable, {ty_ptr_out_v4u32, var_asset_out_id, sm_spv::StorageClassOutput});
+    };
+
+    for (size_t p = 5u; p < spv.size(); ) {
+        uint32_t wc = spv[p] >> 16, op = spv[p] & 0xFFFFu;
+        if (!decs_flushed && is_type_const_or_var(op)) flush_decs();
+        if (!decls_flushed && op == sm_spv::OpFunction) flush_decls();
+
+        if (op == sm_spv::OpEntryPoint && wc >= 4u && spv[p + 2] == main_func_id) {
+            std::vector<uint32_t> ep(spv.begin() + p, spv.begin() + p + wc);
+            ep.push_back(var_asset_out_id);
+            ep[0] = sm_spv::make_op((uint32_t)ep.size(), sm_spv::OpEntryPoint);
+            out.insert(out.end(), ep.begin(), ep.end());
+            p += wc; continue;
+        }
+        if (op == sm_spv::OpFunction && wc >= 3u) {
+            in_main = (spv[p + 2] == main_func_id);
+            in_entry_block = false;
+        } else if (op == sm_spv::OpFunctionEnd) {
+            in_main = false;
+            in_entry_block = false;
+        } else if (in_main && op == sm_spv::OpLabel) {
+            if (!fn_vars_injected) {
+                out.insert(out.end(), spv.begin() + p, spv.begin() + p + wc);
+                fn_vars_injected = true;
+                in_entry_block = true;
+                if (has_any_hook) {
+                    for (size_t k = 0; k < hook_sites.size(); ++k) {
+                        push_op(out, sm_spv::OpVariable, {ty_ptr_fn_u32, fn_var_idx[k], kStorageClassFunc});
+                        push_op(out, sm_spv::OpVariable, {ty_ptr_fn_u32, fn_var_sb[k], kStorageClassFunc});
+                    }
+                }
+                p += wc; continue;
+            } else {
+                in_entry_block = false;
+            }
+        }
+
+        // Emit zero-initialization of Function locals immediately after all OpVariable(Function) in main's entry block
+        if (in_main && in_entry_block && has_any_hook && !fn_inits_injected && op != sm_spv::OpVariable) {
+            fn_inits_injected = true;
+            for (size_t k = 0; k < hook_sites.size(); ++k) {
+                push_op(out, sm_spv::OpStore, {fn_var_idx[k], c_zero_u32});
+                push_op(out, sm_spv::OpStore, {fn_var_sb[k], c_zero_u32});
+            }
+        }
+
+        // Record sampled texture (idx, set|binding) immediately BEFORE the instrumented OpImageSample*
+        if (in_main && has_any_hook) {
+            auto hit = pos_to_hook.find(p);
+            if (hit != pos_to_hook.end()) {
+                const auto& ss = all_samples[hit->second.first];
+                const uint32_t slot = hit->second.second;
+                uint32_t idx_u32 = c_zero_u32;
+                if (ss.idx_ssa != 0u) {
+                    if (ss.idx_ty == ty_u32) {
+                        idx_u32 = ss.idx_ssa;
+                    } else {
+                        idx_u32 = next_id++;
+                        push_op(out, kOpBitcast, {ty_u32, idx_u32, ss.idx_ssa});
+                    }
+                }
+                push_op(out, sm_spv::OpStore, {fn_var_idx[slot], idx_u32});
+                push_op(out, sm_spv::OpStore, {fn_var_sb[slot], c_sb[slot]});
+            }
+        }
+
+        // Store captured asset texture indices into out_asset_loc before every OpReturn
+        if (in_main && op == kOpReturn) {
+            uint32_t w0 = c_zero_u32, w1 = c_zero_u32, w2 = c_zero_u32, w3 = c_zero_u32;
+            if (hook_sites.size() >= 1u) {
+                w0 = next_id++; push_op(out, sm_spv::OpLoad, {ty_u32, w0, fn_var_idx[0]});
+                w1 = next_id++; push_op(out, sm_spv::OpLoad, {ty_u32, w1, fn_var_sb[0]});
+            }
+            if (hook_sites.size() >= 2u) {
+                w2 = next_id++; push_op(out, sm_spv::OpLoad, {ty_u32, w2, fn_var_idx[1]});
+                w3 = next_id++; push_op(out, sm_spv::OpLoad, {ty_u32, w3, fn_var_sb[1]});
+            }
+            uint32_t v4 = next_id++;
+            push_op(out, sm_spv::OpCompositeConstruct, {ty_v4u32, v4, w0, w1, w2, w3});
+            push_op(out, sm_spv::OpStore, {var_asset_out_id, v4});
+        }
+
+        out.insert(out.end(), spv.begin() + p, spv.begin() + p + wc);
+        p += wc;
+    }
+    if (!decs_flushed) flush_decs();
+    if (!decls_flushed) flush_decls();
+    out[3] = next_id;
+    spv.swap(out);
+
+    res.patched = true;
+    res.has_tex_sample = has_any_hook;
+    res.num_captured = static_cast<uint32_t>(hook_sites.size());
+    return res;
+}
