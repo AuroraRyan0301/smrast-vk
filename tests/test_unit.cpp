@@ -13,6 +13,7 @@
 #include "smrast_replay_tap.h"
 #include "smrast_asset_index.h"
 
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -1830,5 +1831,236 @@ TEST_CASE("Track A + Track B: SPIR-V Instance-ID patching & O(1) SMAS01 Asset In
         CHECK_FALSE(sm_replay_tap_should_skip_draw(dm, tcfg, nullptr, nullptr, nullptr, nullptr));
 
         std::remove(smas_path.c_str());
+    }
+}
+
+// ============================================================================
+// 17. Universal Pure-Transform-Provenance Entity Tree, O(1) Temporal Chain & Normal MRT
+// ============================================================================
+TEST_CASE("Pure-Transform-Provenance Entity Tree, O(1) H_prev->H_cur Chain & SPIR-V Normal MRT") {
+    SUBCASE("sm_spirv_detect_fs_normal_mrt identifies N*0.5+0.5 world normal and rejects 12+12-bit packed velocity") {
+        // Minimal GBuffer FS with 2 outputs:
+        //   loc 0: clamp(N * 0.5 + 0.5, 0, 1)  -> world normal!
+        //   loc 1: pow(|mv|*5, 0.25) * 4095 nibble-split (OpBitwiseAnd 0xFF, OpShiftRightLogical 8) -> packed velocity!
+        SpvBuilder fs;
+        fs.emit(sm_spv::OpCapability, {1u});
+        fs.emit(sm_spv::OpExtInstImport, {1u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0u}); // "GLSL.std.450"
+        fs.emit(sm_spv::OpMemoryModel, {0u, 1u});
+        fs.emit(sm_spv::OpEntryPoint, {4u, 20u, 0x6e69616du, 0u, 15u, 16u, 17u});
+        fs.emit(sm_spv::OpDecorate, {15u, sm_spv::DecorationLocation, 0u}); // out normal
+        fs.emit(sm_spv::OpDecorate, {16u, sm_spv::DecorationLocation, 1u}); // out packed velocity
+        fs.emit(sm_spv::OpDecorate, {17u, sm_spv::DecorationLocation, 0u}); // in N/mv
+        fs.emit(sm_spv::OpTypeVoid, {2u});
+        fs.emit(sm_spv::OpTypeFunction, {3u, 2u});
+        fs.emit(sm_spv::OpTypeFloat, {4u, 32u});
+        fs.emit(sm_spv::OpTypeInt, {5u, 32u, 0u});
+        fs.emit(sm_spv::OpTypeVector, {6u, 4u, 4u}); // vec4
+        fs.emit(sm_spv::OpTypeVector, {7u, 4u, 3u}); // vec3
+        fs.emit(sm_spv::OpTypePointer, {8u, sm_spv::StorageClassOutput, 6u});
+        fs.emit(sm_spv::OpTypePointer, {9u, sm_spv::StorageClassInput, 6u});
+        fs.emit(sm_spv::OpVariable, {8u, 15u, sm_spv::StorageClassOutput});
+        fs.emit(sm_spv::OpVariable, {8u, 16u, sm_spv::StorageClassOutput});
+        fs.emit(sm_spv::OpVariable, {9u, 17u, sm_spv::StorageClassInput});
+        fs.emit(sm_spv::OpConstant, {4u, 30u, 0x3f000000u}); // 0.5f
+        fs.emit(sm_spv::OpConstant, {4u, 31u, 0x3e800000u}); // 0.25f
+        fs.emit(sm_spv::OpConstant, {4u, 32u, 0x457ff000u}); // 4095.0f
+        fs.emit(sm_spv::OpConstant, {5u, 33u, 255u});        // 0xFF
+        fs.emit(sm_spv::OpConstant, {5u, 34u, 8u});          // 8
+        fs.emit(sm_spv::OpConstant, {4u, 35u, 0x3f800000u}); // 1.0f
+        fs.emit(sm_spv::OpFunction, {2u, 20u, 0u, 3u});
+        fs.emit(sm_spv::OpLabel, {21u});
+        fs.emit(sm_spv::OpLoad, {6u, 40u, 17u});             // load in vec4
+        fs.emit(sm_spv::OpCompositeExtract, {4u, 41u, 40u, 0u});
+        // Normal chain -> loc 0: Normalize(vec3) -> * 0.5 + 0.5 -> Store %15
+        fs.emit(sm_spv::OpCompositeConstruct, {7u, 42u, 41u, 41u, 41u});
+        fs.emit(sm_spv::OpExtInst, {7u, 43u, 1u, 69u, 42u}); // Normalize (GLSL.std.450 #69)
+        fs.emit(sm_spv::OpCompositeExtract, {4u, 44u, 43u, 0u});
+        fs.emit(133u, {4u, 45u, 44u, 30u});                  // OpFMul * 0.5
+        fs.emit(129u, {4u, 46u, 45u, 30u});                  // OpFAdd + 0.5
+        fs.emit(sm_spv::OpCompositeConstruct, {6u, 47u, 46u, 46u, 46u, 35u});
+        fs.emit(sm_spv::OpStore, {15u, 47u});
+        // Velocity chain -> loc 1: Pow(x, 0.25) -> * 4095 -> ConvertFToU -> & 0xFF / >> 8 -> ConvertUToF -> Store %16
+        fs.emit(sm_spv::OpExtInst, {4u, 50u, 1u, 26u, 41u, 31u}); // Pow(#26) with 0.25f
+        fs.emit(133u, {4u, 51u, 50u, 32u});                  // * 4095.0f
+        fs.emit(109u, {5u, 52u, 51u});                       // OpConvertFToU
+        fs.emit(199u, {5u, 53u, 52u, 33u});                  // OpBitwiseAnd & 0xFF
+        fs.emit(194u, {5u, 54u, 52u, 34u});                  // OpShiftRightLogical >> 8
+        fs.emit(112u, {4u, 55u, 53u});                       // OpConvertUToF
+        fs.emit(112u, {4u, 56u, 54u});                       // OpConvertUToF
+        fs.emit(sm_spv::OpCompositeConstruct, {6u, 57u, 55u, 56u, 35u, 35u});
+        fs.emit(sm_spv::OpStore, {16u, 57u});
+        fs.emit(253u, {}); // OpReturn
+        fs.emit(sm_spv::OpFunctionEnd, {});
+
+        REQUIRE(sm_spirv_validate_stream(fs.words));
+        SmSpirvFsNormalInfo ni = sm_spirv_detect_fs_normal_mrt(fs.words);
+        CHECK_EQ(ni.normal_loc, 0);
+        CHECK_FALSE(ni.is_packed_velocity[0]);
+        CHECK(ni.is_packed_velocity[1]);
+    }
+
+    SUBCASE("SmReplayTapTemporalTracker: O(1) H_prev->H_cur swapped multi-instance chain + 2-level 3D Entity Tree") {
+        // 32x16 synthetic scene over 2 frames:
+        //   - Yasuke (moving player): kimono (did=10) + head (did=11) + eyeballs (did=12, shared with Guard R!)
+        //     share bit-identical M_cur! Hairpin (did=13) is a rigid bone socket 6 cm away!
+        //   - Guard L (did=20 + did=21[slot 0 in f0, SWAPPED to slot 1 in f1!]): 131 cm away from Yasuke!
+        //   - Guard R (did=21[slot 1 in f0, SWAPPED to slot 0 in f1!] + did=12 eyeballs + did=22 hat): 137 cm away!
+        //   - Static Tree (did=30, STATIC_L2 persistent ID): zero flicker across frames!
+        const uint32_t W = 32u, H = 16u;
+        const size_t N = W * H;
+
+        auto pack_inst = [](uint32_t h_cur, uint32_t h_prev, int16_t px, int16_t py, int16_t pz, uint32_t flags, uint32_t tag) {
+            std::array<uint32_t, 4> u{};
+            u[0] = h_cur;
+            u[1] = h_prev;
+            u[2] = static_cast<uint32_t>(static_cast<uint16_t>(px)) |
+                   (static_cast<uint32_t>(static_cast<uint16_t>(py)) << 16u);
+            u[3] = (static_cast<uint32_t>(static_cast<uint16_t>(pz)) << 16u) |
+                   ((flags & 0xFu) << 12u) | (tag & 0xFFFu);
+            return u;
+        };
+
+        std::vector<SmReplayTapDrawMeta> draws;
+        auto add_draw = [&](uint32_t id, uint64_t ind_k, uint64_t vs_h) {
+            SmReplayTapDrawMeta d{};
+            d.draw_id = id; d.ind_key = ind_k; d.vs_hash = vs_h; d.fs_hash = 0x1000ull + id;
+            draws.push_back(d);
+        };
+        add_draw(10u, 0xAAAA0010ull, 0x179a9e60ull); // Yasuke kimono (exclusive)
+        add_draw(11u, 0xAAAA0011ull, 0xbc11c8aaull); // Yasuke head (exclusive)
+        add_draw(12u, 0xAAAA0012ull, 0xbc11c8aaull); // Shared eyeballs (Yasuke + Guard R!)
+        add_draw(13u, 0xAAAA0013ull, 0xb07c6d2full); // Yasuke hairpin (rigid socket 6 cm from root!)
+        add_draw(20u, 0xBBBB0020ull, 0x179a9e60ull); // Guard L body
+        add_draw(21u, 0xBBBB0021ull, 0x179a9e60ull); // Shared multi-instance coat (Guard L + Guard R, SWAPS slots!)
+        add_draw(22u, 0xBBBB0022ull, 0xb07c6d2full); // Guard R hat (137 cm from Yasuke, 5 cm from Guard R!)
+        add_draw(30u, 0xCCCC0030ull, 0xc2a1aec0ull); // Tree (STATIC_L2)
+
+        const uint32_t F_DUAL = SM_INST_FLAG_DUAL_MAT | SM_INST_FLAG_WORLD_POS;
+        const uint32_t F_STAT = SM_INST_FLAG_STATIC;
+
+        auto fill_rect = [&](std::vector<uint32_t>& inst, std::vector<uint32_t>& dids, std::vector<float>& dep,
+                             uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+                             uint32_t did, std::array<uint32_t, 4> u, float z) {
+            for (uint32_t y = y0; y < y1; ++y) {
+                for (uint32_t x = x0; x < x1; ++x) {
+                    size_t idx = static_cast<size_t>(y) * W + x;
+                    dids[idx] = did;
+                    dep[idx] = z;
+                    for (int k = 0; k < 4; ++k) inst[idx * 4 + k] = u[k];
+                }
+            }
+        };
+
+        // Frame 0 transforms
+        const uint32_t H_YAS_0 = 0x11110001u, H_YAS_1 = 0x11110002u;
+        const uint32_t H_PIN_0 = 0x22220001u, H_PIN_1 = 0x22220002u;
+        const uint32_t H_GL_0  = 0x33330001u, H_GL_1  = 0x33330002u;
+        const uint32_t H_GR_0  = 0x44440001u, H_GR_1  = 0x44440002u;
+        const uint32_t H_HAT_0 = 0x55550001u, H_HAT_1 = 0x55550002u;
+
+        std::vector<uint32_t> inst0(N * 4u, 0u), did0(N, SM_REPLAY_TAP_NO_DRAW);
+        std::vector<float> dep0(N, 0.0f);
+        // Yasuke at (1000, 500, 16) cm -> kimono (8x8=64px), head (4x4=16px), eyeballs (2x2=4px), hairpin at (1006, 500, 16) cm (2x2=4px)
+        fill_rect(inst0, did0, dep0,  8, 4, 16, 12, 10u, pack_inst(H_YAS_0, 0x11110000u, 1000, 500, 16, F_DUAL, 1u), 0.20f);
+        fill_rect(inst0, did0, dep0, 10, 2, 14,  4, 11u, pack_inst(H_YAS_0, 0x11110000u, 1000, 500, 16, F_DUAL, 1u), 0.20f);
+        fill_rect(inst0, did0, dep0, 11, 2, 13,  3, 12u, pack_inst(H_YAS_0, 0x11110000u, 1000, 500, 16, F_DUAL, 1u), 0.21f);
+        fill_rect(inst0, did0, dep0, 14, 2, 16,  4, 13u, pack_inst(H_PIN_0, 0x22220000u, 1006, 500, 16, F_DUAL, 1u), 0.21f);
+        // Guard L at (869, 500, 16) cm (131 cm away from Yasuke!)
+        fill_rect(inst0, did0, dep0,  0, 4,  4, 12, 20u, pack_inst(H_GL_0, 0x33330000u, 869, 500, 16, F_DUAL, 1u), 0.12f);
+        fill_rect(inst0, did0, dep0,  4, 4,  6, 12, 21u, pack_inst(H_GL_0, 0x33330000u, 869, 500, 16, F_DUAL, 1u), 0.12f);
+        // Guard R at (1137, 500, 16) cm (137 cm away from Yasuke!) + shared eyeballs + rigid hat 5 cm from Guard R!
+        fill_rect(inst0, did0, dep0, 20, 4, 26, 12, 21u, pack_inst(H_GR_0, 0x44440000u, 1137, 500, 16, F_DUAL, 1u), 0.10f);
+        fill_rect(inst0, did0, dep0, 22, 4, 24,  5, 12u, pack_inst(H_GR_0, 0x44440000u, 1137, 500, 16, F_DUAL, 1u), 0.10f);
+        fill_rect(inst0, did0, dep0, 21, 2, 25,  4, 22u, pack_inst(H_HAT_0, 0x55550000u, 1142, 500, 16, F_DUAL, 1u), 0.10f);
+        // Static Tree
+        fill_rect(inst0, did0, dep0, 28, 0, 32, 16, 30u, pack_inst(0x99990001u, 0x99990001u, 0, 0, 0, F_STAT, 1u), 0.02f);
+
+        SmReplayTapConfig rcfg{};
+        rcfg.auto_roi_enabled = true;
+        rcfg.roi_x0 = 8; rcfg.roi_y0 = 2; rcfg.roi_x1 = 16; rcfg.roi_y1 = 12;
+        rcfg.roi_min_z = 0.04f; rcfg.roi_min_px = 16u; rcfg.roi_min_pct = 60u;
+
+        SmReplayTapTemporalTracker tracker;
+        std::vector<uint64_t> uid0, uid1;
+        std::vector<uint8_t> mask0, mask1;
+        std::unordered_set<uint32_t> td0, td1;
+        std::unordered_set<uint64_t> tind0, tind1;
+
+        auto r0 = tracker.resolve_frame(W, H, inst0.data(), did0.data(), draws, uid0, dep0.data(), &rcfg, &mask0, &td0, &tind0);
+        // All 4 parts of Yasuke (kimono, head, eyeballs, AND 6 cm hairpin!) must share ONE entity UID!
+        const uint64_t u_yas0 = uid0[6 * W + 10];
+        CHECK(u_yas0 != 0ull);
+        CHECK_EQ(uid0[3 * W + 11], u_yas0); // head
+        CHECK_EQ(uid0[2 * W + 12], u_yas0); // eyeballs (shared draw 12!)
+        CHECK_EQ(uid0[3 * W + 15], u_yas0); // hairpin (Level-2 bone-socket attached!)
+        // Guards must be DISTINCT entities from Yasuke and from each other!
+        const uint64_t u_gl0 = uid0[6 * W + 2];
+        const uint64_t u_gr0 = uid0[6 * W + 22];
+        CHECK(u_gl0 != 0ull);
+        CHECK(u_gr0 != 0ull);
+        CHECK(u_gl0 != u_yas0);
+        CHECK(u_gr0 != u_yas0);
+        CHECK(u_gl0 != u_gr0);
+        CHECK_EQ(uid0[6 * W + 5], u_gl0);   // Guard L coat (did=21) merges with Guard L body (did=20)!
+        CHECK_EQ(uid0[4 * W + 23], u_gr0);  // Guard R eyeballs (shared draw 12) stays Guard R!
+        CHECK_EQ(uid0[3 * W + 22], u_gr0);  // Guard R hat (5 cm from Guard R) attaches to Guard R, NOT Yasuke!
+        // Auto-ROI locked onto Yasuke, mask includes hairpin (15,3) and excludes Guard R hat (22,3) & Guard R eyeballs (23,4)!
+        CHECK_EQ(r0.target_entity_uid, u_yas0);
+        CHECK_EQ(mask0[6 * W + 10], 255u);
+        CHECK_EQ(mask0[3 * W + 15], 255u);  // hairpin included!
+        CHECK_EQ(mask0[2 * W + 12], 255u);  // Yasuke eyeballs included!
+        CHECK_EQ(mask0[4 * W + 23], 0u);    // Guard R eyeballs excluded!
+        CHECK_EQ(mask0[3 * W + 22], 0u);    // Guard R hat excluded!
+        // Exclusive hide keys include kimono(10), head(11), hairpin(13), and EXCLUDE shared eyeballs(12)!
+        CHECK(tind0.count(0xAAAA0010ull) == 1u);
+        CHECK(tind0.count(0xAAAA0011ull) == 1u);
+        CHECK(tind0.count(0xAAAA0013ull) == 1u);
+        CHECK(tind0.count(0xAAAA0012ull) == 0u);
+        CHECK_EQ(r0.target_shared_draws, 1u);
+
+        // Frame 1: everyone walks +50 cm (completely new H_cur, H_prev(f1) === H_cur(f0)!),
+        // and Guard L / Guard R swap positions inside multi-instance draw 21!
+        std::vector<uint32_t> inst1(N * 4u, 0u), did1(N, SM_REPLAY_TAP_NO_DRAW);
+        std::vector<float> dep1(N, 0.0f);
+        fill_rect(inst1, did1, dep1,  9, 4, 17, 12, 10u, pack_inst(H_YAS_1, H_YAS_0, 1050, 500, 16, F_DUAL, 1u), 0.20f);
+        fill_rect(inst1, did1, dep1, 11, 2, 15,  4, 11u, pack_inst(H_YAS_1, H_YAS_0, 1050, 500, 16, F_DUAL, 1u), 0.20f);
+        fill_rect(inst1, did1, dep1, 12, 2, 14,  3, 12u, pack_inst(H_YAS_1, H_YAS_0, 1050, 500, 16, F_DUAL, 1u), 0.21f);
+        fill_rect(inst1, did1, dep1, 15, 2, 17,  4, 13u, pack_inst(H_PIN_1, H_PIN_0, 1059, 500, 16, F_DUAL, 1u), 0.21f);
+        fill_rect(inst1, did1, dep1,  1, 4,  5, 12, 20u, pack_inst(H_GL_1,  H_GL_0,   919, 500, 16, F_DUAL, 1u), 0.12f);
+        fill_rect(inst1, did1, dep1,  5, 4,  7, 12, 21u, pack_inst(H_GL_1,  H_GL_0,   919, 500, 16, F_DUAL, 1u), 0.12f);
+        fill_rect(inst1, did1, dep1, 21, 4, 27, 12, 21u, pack_inst(H_GR_1,  H_GR_0,  1187, 500, 16, F_DUAL, 1u), 0.10f);
+        fill_rect(inst1, did1, dep1, 23, 4, 25,  5, 12u, pack_inst(H_GR_1,  H_GR_0,  1187, 500, 16, F_DUAL, 1u), 0.10f);
+        fill_rect(inst1, did1, dep1, 22, 2, 26,  4, 22u, pack_inst(H_HAT_1, H_HAT_0, 1192, 500, 16, F_DUAL, 1u), 0.10f);
+        fill_rect(inst1, did1, dep1, 28, 0, 32, 16, 30u, pack_inst(0x99990001u, 0x99990001u, 0, 0, 0, F_STAT, 1u), 0.02f);
+
+        auto r1 = tracker.resolve_frame(W, H, inst1.data(), did1.data(), draws, uid1, dep1.data(), &rcfg, &mask1, &td1, &tind1);
+        CHECK(r1.chained_dual_mat >= 5u);
+        // 100% BIT-EXACT temporal stability across moving frame 0 -> frame 1!
+        CHECK_EQ(uid1[6 * W + 11], u_yas0); // Yasuke kimono
+        CHECK_EQ(uid1[3 * W + 16], u_yas0); // Yasuke hairpin
+        CHECK_EQ(uid1[6 * W + 6],  u_gl0);  // Guard L coat (did=21) -> ZERO FLICKER!
+        CHECK_EQ(uid1[6 * W + 23], u_gr0);  // Guard R coat (did=21) -> ZERO FLICKER!
+        CHECK_EQ(uid1[3 * W + 23], u_gr0);  // Guard R hat -> ZERO FLICKER!
+        CHECK_EQ(uid1[8 * W + 30], uid0[8 * W + 30]); // Static tree -> ZERO FLICKER!
+        CHECK_EQ(mask1[3 * W + 16], 255u);  // Hairpin stays masked in f1!
+        CHECK_EQ(mask1[3 * W + 23], 0u);    // Guard R hat stays unmasked in f1!
+
+        // Occluded inner-mesh depth-peel closure: newly exposed inner teeth draw (did=14) shares H_YAS_1!
+        SmReplayTapDrawMeta d_teeth{};
+        d_teeth.draw_id = 14u; d_teeth.ind_key = 0xAAAA0014ull; d_teeth.vs_hash = 0xde7980d3ull;
+        draws.push_back(d_teeth);
+        std::vector<uint32_t> inst_peel(N * 4u, 0u), did_peel(N, SM_REPLAY_TAP_NO_DRAW);
+        std::vector<float> dep_peel(N, 0.0f);
+        fill_rect(inst_peel, did_peel, dep_peel, 11, 3, 13, 5, 14u, pack_inst(H_YAS_1, H_YAS_0, 1050, 500, 16, F_DUAL, 1u), 0.19f);
+        fill_rect(inst_peel, did_peel, dep_peel, 21, 4, 27, 12, 21u, pack_inst(H_GR_1, H_GR_0, 1187, 500, 16, F_DUAL, 1u), 0.10f);
+        SmReplayTapEntityRef ref1{1836ull, r1.target_root_hcur, r1.target_root_px_cm, r1.target_root_py_cm, r1.target_root_pz_cm, r1.target_root_has_pos};
+        CHECK_EQ(ref1.h_cur, H_YAS_1);
+        std::unordered_set<uint64_t> peel_ind = tind1, peel_vb0, peel_ib;
+        size_t exposed_px = 0u;
+        size_t added_peel = sm_replay_tap_peel_exposed_draws(W, H, inst_peel.data(), did_peel.data(), draws, ref1, peel_ind, peel_vb0, peel_ib, &exposed_px);
+        CHECK_EQ(added_peel, 1u);
+        CHECK_EQ(exposed_px, 4u);
+        CHECK(peel_ind.count(0xAAAA0014ull) == 1u);
+        CHECK(peel_ind.count(0xBBBB0021ull) == 0u);
     }
 }

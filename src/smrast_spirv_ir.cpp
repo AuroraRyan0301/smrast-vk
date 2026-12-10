@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -2189,6 +2190,223 @@ bool sm_spirv_max_io_location(const std::vector<uint32_t>& spv, bool is_output, 
     return true;
 }
 
+SmSpirvFsNormalInfo sm_spirv_detect_fs_normal_mrt(const std::vector<uint32_t>& spv) {
+    SmSpirvFsNormalInfo info{};
+    if (!sm_spirv_validate_stream(spv)) return info;
+
+    constexpr uint32_t kExecModelFragment   = 4u;
+    constexpr uint32_t kOpExtInstImport     = 11u;
+    constexpr uint32_t kOpExtInst           = 12u;
+    constexpr uint32_t kOpFMul              = 133u;
+    constexpr uint32_t kOpFAdd              = 129u;
+    constexpr uint32_t kOpFSub              = 131u;
+    constexpr uint32_t kOpFDiv              = 136u;
+    constexpr uint32_t kOpVectorTimesScalar = 142u;
+    constexpr uint32_t kOpDot               = 148u;
+    constexpr uint32_t kOpConvertFToU       = 109u;
+    constexpr uint32_t kOpConvertUToF       = 112u;
+    constexpr uint32_t kOpShiftRightLogical = 194u;
+    constexpr uint32_t kOpShiftLeftLogical  = 196u;
+    constexpr uint32_t kOpBitwiseAnd        = 199u;
+    constexpr uint32_t kGlslFAbs            = 4u;
+    constexpr uint32_t kGlslFloor           = 8u;
+    constexpr uint32_t kGlslFract           = 10u;
+    constexpr uint32_t kGlslPow             = 26u;
+    constexpr uint32_t kGlslExp2            = 29u;
+    constexpr uint32_t kGlslLog2            = 30u;
+    constexpr uint32_t kGlslInverseSqrt     = 32u;
+    constexpr uint32_t kGlslFma             = 50u;
+    constexpr uint32_t kGlslCross           = 68u;
+    constexpr uint32_t kGlslNormalize       = 69u;
+
+    uint32_t main_func_id = 0u, glsl_ext_id = 0u;
+    std::unordered_set<uint32_t> f32_types;
+    std::unordered_map<uint32_t, float> const_f32;
+    std::unordered_map<uint32_t, uint32_t> var_sc, loc_dec;
+    std::unordered_map<uint32_t, uint32_t> out_var_loc;
+    struct DefNode {
+        uint32_t op = 0u;
+        uint32_t ext_op = 0u;
+        uint32_t args[4]{};
+        uint32_t nargs = 0u;
+    };
+    std::unordered_map<uint32_t, DefNode> defs;
+    std::unordered_map<uint32_t, uint32_t> ptr_to_loc;
+    std::vector<uint32_t> stored_vals[8];
+
+    bool in_main = false;
+    for (size_t p = 5u; p < spv.size(); ) {
+        uint32_t wc = spv[p] >> 16, op = spv[p] & 0xFFFFu;
+        if (op == sm_spv::OpEntryPoint && wc >= 4u && spv[p + 1] == kExecModelFragment && main_func_id == 0u) {
+            main_func_id = spv[p + 2];
+        } else if (op == kOpExtInstImport && wc >= 3u) {
+            const char* nm = reinterpret_cast<const char*>(&spv[p + 2]);
+            if (std::strcmp(nm, "GLSL.std.450") == 0) glsl_ext_id = spv[p + 1];
+        } else if (op == sm_spv::OpTypeFloat && wc >= 3u && spv[p + 2] == 32u) {
+            f32_types.insert(spv[p + 1]);
+        } else if (op == sm_spv::OpConstant && wc >= 4u && f32_types.count(spv[p + 1])) {
+            float fv = 0.0f;
+            std::memcpy(&fv, &spv[p + 3], 4);
+            const_f32[spv[p + 2]] = fv;
+        } else if (op == sm_spv::OpConstantComposite && wc >= 5u) {
+            auto c0 = const_f32.find(spv[p + 3]);
+            if (c0 != const_f32.end()) {
+                bool all_same = true;
+                for (uint32_t k = 4u; k < wc; ++k) {
+                    auto ck = const_f32.find(spv[p + k]);
+                    if (ck == const_f32.end() || std::fabs(ck->second - c0->second) > 1e-4f) { all_same = false; break; }
+                }
+                if (all_same) const_f32[spv[p + 2]] = c0->second;
+            }
+        } else if (op == sm_spv::OpVariable && wc >= 4u) {
+            var_sc[spv[p + 2]] = spv[p + 3];
+        } else if (op == sm_spv::OpDecorate && wc >= 4u && spv[p + 2] == sm_spv::DecorationLocation) {
+            loc_dec[spv[p + 1]] = spv[p + 3];
+        } else if (op == sm_spv::OpFunction && wc >= 3u) {
+            if (out_var_loc.empty()) {
+                for (const auto& kv : var_sc) {
+                    if (kv.second == sm_spv::StorageClassOutput) {
+                        auto lit = loc_dec.find(kv.first);
+                        if (lit != loc_dec.end() && lit->second < 8u) {
+                            out_var_loc[kv.first] = lit->second;
+                            ptr_to_loc[kv.first] = lit->second;
+                        }
+                    }
+                }
+            }
+            in_main = (spv[p + 2] == main_func_id);
+        } else if (op == sm_spv::OpFunctionEnd) {
+            in_main = false;
+        } else if (in_main) {
+            if ((op == sm_spv::OpAccessChain || op == sm_spv::OpInBoundsAccessChain) && wc >= 4u) {
+                auto pit = ptr_to_loc.find(spv[p + 3]);
+                if (pit != ptr_to_loc.end()) ptr_to_loc[spv[p + 2]] = pit->second;
+            } else if (op == sm_spv::OpStore && wc >= 3u) {
+                auto pit = ptr_to_loc.find(spv[p + 1]);
+                if (pit != ptr_to_loc.end() && pit->second < 8u && stored_vals[pit->second].size() < 16u) {
+                    stored_vals[pit->second].push_back(spv[p + 2]);
+                }
+            } else if (op == kOpExtInst && wc >= 5u && spv[p + 3] == glsl_ext_id) {
+                DefNode dn{};
+                dn.op = op;
+                dn.ext_op = spv[p + 4];
+                for (uint32_t k = 5u; k < wc && dn.nargs < 4u; ++k) dn.args[dn.nargs++] = spv[p + k];
+                defs[spv[p + 2]] = dn;
+            } else if (wc >= 4u && (op == kOpFMul || op == kOpFAdd || op == kOpFSub || op == kOpFDiv ||
+                                    op == kOpVectorTimesScalar || op == kOpDot ||
+                                    op == kOpConvertFToU || op == kOpConvertUToF ||
+                                    op == kOpShiftRightLogical || op == kOpShiftLeftLogical || op == kOpBitwiseAnd ||
+                                    op == sm_spv::OpCompositeConstruct || op == sm_spv::OpCompositeExtract)) {
+                DefNode dn{};
+                dn.op = op;
+                uint32_t end_k = (op == sm_spv::OpCompositeExtract) ? 4u : wc;
+                for (uint32_t k = 3u; k < end_k && dn.nargs < 4u; ++k) dn.args[dn.nargs++] = spv[p + k];
+                defs[spv[p + 2]] = dn;
+            }
+        }
+        p += wc;
+    }
+    if (main_func_id == 0u) return info;
+
+    auto is_near = [&](uint32_t id, float target, float tol = 1e-3f) -> bool {
+        auto it = const_f32.find(id);
+        return it != const_f32.end() && std::fabs(it->second - target) <= tol;
+    };
+
+    int32_t best_loc = -1;
+    int32_t best_score = 0;
+    bool best_oct = false;
+
+    for (uint32_t loc = 0u; loc < 8u; ++loc) {
+        if (stored_vals[loc].empty()) continue;
+        std::unordered_set<uint32_t> vis;
+        std::vector<std::pair<uint32_t, uint32_t>> q;
+        for (uint32_t v : stored_vals[loc]) {
+            if (vis.insert(v).second) q.push_back({v, 0u});
+        }
+        uint32_t half_mul_add_cnt = 0u;
+        uint32_t norm_ops_cnt = 0u;
+        uint32_t oct_div_abs_cnt = 0u;
+        bool has_log2 = false, has_exp2 = false, has_pow025 = false, has_pow_fn = false;
+        bool has_nibble_pack = false, has_scale_2047 = false, has_int_bitpack = false;
+
+        for (size_t qi = 0; qi < q.size() && vis.size() < 256u; ++qi) {
+            uint32_t cur = q[qi].first;
+            uint32_t depth = q[qi].second;
+            auto dit = defs.find(cur);
+            if (dit == defs.end()) continue;
+            const DefNode& dn = dit->second;
+            if (dn.op == kOpFAdd && dn.nargs == 2u) {
+                if (depth <= 5u && (is_near(dn.args[0], 0.5f) || is_near(dn.args[1], 0.5f))) {
+                    uint32_t other = is_near(dn.args[0], 0.5f) ? dn.args[1] : dn.args[0];
+                    auto oit = defs.find(other);
+                    if (oit != defs.end() && (oit->second.op == kOpFMul || oit->second.op == kOpVectorTimesScalar) &&
+                        oit->second.nargs == 2u &&
+                        (is_near(oit->second.args[0], 0.5f) || is_near(oit->second.args[1], 0.5f))) {
+                        half_mul_add_cnt++;
+                    }
+                }
+            } else if (dn.op == kOpExtInst && dn.ext_op == kGlslFma && dn.nargs == 3u) {
+                if (depth <= 5u && is_near(dn.args[1], 0.5f) && is_near(dn.args[2], 0.5f)) {
+                    half_mul_add_cnt++;
+                }
+            } else if (dn.op == kOpExtInst && (dn.ext_op == kGlslNormalize || dn.ext_op == kGlslInverseSqrt || dn.ext_op == kGlslCross)) {
+                norm_ops_cnt++;
+            } else if (dn.op == kOpDot) {
+                norm_ops_cnt++;
+            } else if (dn.op == kOpExtInst && dn.ext_op == kGlslLog2) {
+                has_log2 = true;
+            } else if (dn.op == kOpExtInst && dn.ext_op == kGlslExp2) {
+                has_exp2 = true;
+            } else if (dn.op == kOpExtInst && dn.ext_op == kGlslPow && dn.nargs == 2u) {
+                has_pow_fn = true;
+                if (is_near(dn.args[1], 0.25f)) has_pow025 = true;
+            } else if (dn.op == kOpFMul && dn.nargs == 2u) {
+                if (is_near(dn.args[0], 0.25f) || is_near(dn.args[1], 0.25f)) has_pow025 = true;
+                if (is_near(dn.args[0], 2047.0f, 1.5f) || is_near(dn.args[1], 2047.0f, 1.5f) ||
+                    is_near(dn.args[0], 4095.0f, 1.5f) || is_near(dn.args[1], 4095.0f, 1.5f)) has_scale_2047 = true;
+                if (depth <= 6u && (is_near(dn.args[0], 0.0625f) || is_near(dn.args[1], 0.0625f))) has_nibble_pack = true;
+            } else if (dn.op == kOpShiftRightLogical || dn.op == kOpBitwiseAnd) {
+                if (depth <= 6u) has_int_bitpack = true;
+            } else if (dn.op == kOpExtInst && (dn.ext_op == kGlslFract || dn.ext_op == kGlslFloor) && depth <= 5u) {
+                if (has_scale_2047) has_nibble_pack = true;
+            } else if (dn.op == kOpFDiv && depth <= 8u) {
+                oct_div_abs_cnt++;
+            } else if (dn.op == kOpExtInst && dn.ext_op == kGlslFAbs && depth <= 8u) {
+                oct_div_abs_cnt++;
+            }
+            if (depth < 14u) {
+                for (uint32_t k = 0u; k < dn.nargs; ++k) {
+                    if (vis.insert(dn.args[k]).second) q.push_back({dn.args[k], depth + 1u});
+                }
+            }
+        }
+
+        const bool is_vel_pack = (has_log2 && has_exp2 && has_pow025) ||
+                                 (has_pow_fn && has_pow025 && (has_scale_2047 || has_int_bitpack)) ||
+                                 (has_nibble_pack && has_scale_2047 && has_log2);
+        info.is_packed_velocity[loc] = is_vel_pack;
+        if (is_vel_pack) continue;
+
+        int32_t score = 0;
+        bool is_oct = false;
+        if (half_mul_add_cnt >= 2u || (half_mul_add_cnt >= 1u && norm_ops_cnt >= 1u)) {
+            score = 100 + (int32_t)std::min<uint32_t>(half_mul_add_cnt, 4u) * 10 + (int32_t)std::min<uint32_t>(norm_ops_cnt, 5u) * 5;
+        } else if (norm_ops_cnt >= 2u && oct_div_abs_cnt >= 3u && !has_log2) {
+            score = 65 + (int32_t)std::min<uint32_t>(norm_ops_cnt, 5u) * 4;
+            is_oct = true;
+        }
+        if (score > best_score) {
+            best_score = score;
+            best_loc = (int32_t)loc;
+            best_oct = is_oct;
+        }
+    }
+    info.normal_loc = best_loc;
+    info.is_octahedral = best_oct;
+    return info;
+}
+
 SmSpirvInstPatchResult sm_spirv_patch_vs_emit_instance_id(std::vector<uint32_t>& spv,
                                                           uint32_t out_loc,
                                                           uint32_t inst_input_loc,
@@ -2204,6 +2422,7 @@ SmSpirvInstPatchResult sm_spirv_patch_vs_emit_instance_id(std::vector<uint32_t>&
     constexpr uint32_t kOpBitcast           = 124u;
     constexpr uint32_t kOpConvertFToS       = 110u;
     constexpr uint32_t kOpIAdd              = 128u;
+    constexpr uint32_t kOpFAdd              = 129u;
     constexpr uint32_t kOpISub              = 130u;
     constexpr uint32_t kOpIMul              = 132u;
     constexpr uint32_t kOpFMul              = 133u;
@@ -2252,14 +2471,14 @@ SmSpirvInstPatchResult sm_spirv_patch_vs_emit_instance_id(std::vector<uint32_t>&
         }
         p += wc;
     }
-    if (main_func_id == 0u || ep_count != 1u) return res; // fail-closed on non-Vertex or multi-entry modules
+    if (main_func_id == 0u || ep_count != 1u) return res;
     for (const auto& kv : var_sc) {
         if (kv.second == sm_spv::StorageClassOutput) {
             auto lit = loc_dec.find(kv.first);
             if (lit != loc_dec.end()) out_locs_used.insert(lit->second);
         }
     }
-    if (out_locs_used.count(out_loc)) return res; // fail-closed if out_loc collides
+    if (out_locs_used.count(out_loc)) return res;
 
     // Identify per-instance seed Input variable (Location == inst_input_loc, else BuiltIn InstanceIndex/DrawIndex)
     uint32_t seed_var_loc = 0u, seed_var_bi = 0u;
@@ -2267,8 +2486,7 @@ SmSpirvInstPatchResult sm_spirv_patch_vs_emit_instance_id(std::vector<uint32_t>&
         if (kv.second != sm_spv::StorageClassInput) continue;
         uint32_t vid = kv.first;
         uint32_t pt = ptr_pointee.count(var_ty[vid]) ? ptr_pointee[var_ty[vid]] : 0u;
-        bool is_scalar_i32 = (u32_types.count(pt) || s32_types.count(pt));
-        if (!is_scalar_i32) continue;
+        if (!u32_types.count(pt) && !s32_types.count(pt)) continue;
         auto bit = bi_dec.find(vid);
         if (bit != bi_dec.end() && (bit->second == kBuiltInInstIdx || bit->second == kBuiltInDrawIdx)) {
             if (!seed_var_bi || bit->second == kBuiltInInstIdx) seed_var_bi = vid;
@@ -2279,35 +2497,49 @@ SmSpirvInstPatchResult sm_spirv_patch_vs_emit_instance_id(std::vector<uint32_t>&
     }
     uint32_t seed_var = seed_var_loc ? seed_var_loc : seed_var_bi;
 
-    // Pass 2: SSA dataflow inside ENTRY BLOCK (and unconditional fallthroughs) of main_func_id
-    // (guarantees 100% dominance at every OpReturn!)
+    // Pass 2: Universal arbitrary-depth SSA dataflow inside dominating entry chain of main_func_id.
+    // Groups SSBO transform matrix loads by their originating scalar index SSA (`root_idx`),
+    // automatically separating M_cur vs M_prev at ANY indirection depth (1, 2, 3...) across engines!
+    struct MatGroup {
+        uint32_t root_idx = 0u;
+        uint32_t v4_ssa[8]{};
+        uint32_t v4_elem[8]{};
+        bool     v4_is_float[8]{};
+        uint32_t v4_cnt = 0u;
+        uint32_t base_ssa[3]{};
+        bool     base_is_float[3]{};
+        uint32_t base_cnt = 0u;
+    };
+    std::unordered_map<uint32_t, MatGroup> mat_groups;
+    std::vector<uint32_t> mat_group_order;
+    auto get_group = [&](uint32_t ridx) -> MatGroup& {
+        auto it = mat_groups.find(ridx);
+        if (it == mat_groups.end()) {
+            mat_group_order.push_back(ridx);
+            MatGroup& g = mat_groups[ridx];
+            g.root_idx = ridx;
+            return g;
+        }
+        return it->second;
+    };
+
     uint32_t raw_inst_ssa = 0u;
     bool raw_inst_is_signed = false;
-    uint32_t mat_idx_ssa = 0u;
-    // Preferred 3D world-space translation from Level-2 3x4 / 4x4 transform matrix (vec4 rows: row0.w, row1.w, row2.w [+ col3.xyz])
-    uint32_t v4_row_ssa[4] = {0u, 0u, 0u, 0u};
-    uint32_t v4_row_elem[4] = {0u, 0u, 0u, 0u};
-    bool v4_row_is_float[4] = {false, false, false, false};
-    uint32_t v4_rows_found = 0u;
-    // Level-1 direct instance transform buffer (e.g. Anvil Foliage/Trees 80B struct, UE/Unity mat4[InstanceID])
-    uint32_t l1_v4_ssa[8] = {};
-    uint32_t l1_v4_elem[8] = {};
-    bool l1_v4_is_float[8] = {};
-    uint32_t l1_v4_found = 0u;
-    // Fallback: 3 scalar loads from Level-2 SSBO
-    uint32_t pivot_ssa[3] = {0u, 0u, 0u};
-    bool pivot_is_float[3] = {false, false, false};
-    uint32_t pivot_found = 0u;
+    uint32_t dom_l2_idx_ssa = 0u;
 
     if (seed_var != 0u) {
         std::unordered_set<uint32_t> ssbo_ptrs;
         for (const auto& kv : var_sc) {
             if (kv.second == sm_spv::StorageClassStorageBuffer) ssbo_ptrs.insert(kv.first);
         }
-        std::unordered_set<uint32_t> t0, t1, t2_mat;
+        std::unordered_set<uint32_t> tainted;
+        std::unordered_set<uint32_t> dom_u32_tainted;
+        std::unordered_set<uint32_t> ssbo_loaded;
+        std::unordered_map<uint32_t, uint32_t> root_idx_of;
+        std::unordered_map<uint32_t, std::vector<uint32_t>> vec_comp_roots;
         std::unordered_map<uint32_t, uint32_t> ssa_ty;
-        bool in_main = false;
-        bool in_dom_chain = false;
+
+        bool in_main = false, in_dom_chain = false;
         uint32_t next_dom_label = 0u;
 
         for (size_t p = 5u; p < spv.size(); ) {
@@ -2321,52 +2553,54 @@ SmSpirvInstPatchResult sm_spirv_patch_vs_emit_instance_id(std::vector<uint32_t>&
                 in_main = false;
             } else if (in_main) {
                 if (op == sm_spv::OpLabel && wc >= 2u) {
-                    if (next_dom_label == 0u) {
-                        in_dom_chain = true; // entry block
-                    } else if (spv[p + 1] == next_dom_label) {
-                        in_dom_chain = true; // unconditional fallthrough from entry block (still dominates all OpReturns!)
+                    if (next_dom_label == 0u && !raw_inst_ssa) {
+                        in_dom_chain = true;
+                    } else if (next_dom_label != 0u && spv[p + 1] == next_dom_label) {
+                        in_dom_chain = true;
                         next_dom_label = 0u;
                     } else {
-                        break; // first non-dominating block -> stop!
+                        in_dom_chain = false;
                     }
                 } else if (in_dom_chain) {
-                    if (op == 249u && wc >= 2u) { // OpBranch -> follow unconditional single-predecessor chain
+                    if (op == 249u && wc >= 2u) {
                         next_dom_label = spv[p + 1];
                         in_dom_chain = false;
-                    } else if (op == 250u || op == 251u || op == 253u || op == 254u) { // OpBranchConditional/OpSwitch/OpReturn/OpReturnValue
-                        break; // reached first branch/return -> stop tracing dominating chain!
+                    } else if (op == 250u || op == 251u || op == 253u || op == 254u) {
+                        in_dom_chain = false;
+                        next_dom_label = 0u;
                     } else if (op == sm_spv::OpLoad && wc >= 4u) {
                         uint32_t rty = spv[p + 1], rid = spv[p + 2], ptr = spv[p + 3];
                         ssa_ty[rid] = rty;
                         if (ptr == seed_var && raw_inst_ssa == 0u) {
                             raw_inst_ssa = rid;
                             raw_inst_is_signed = (s32_types.count(rty) != 0u);
-                            t0.insert(rid);
-                        } else if (ssbo_ptrs.count(ptr)) {
-                            if (t2_mat.count(ptr)) {
-                                // Level-2 3x4 or 4x4 transform vec4 rows -> (row0.w, row1.w, row2.w) = exact 3D world translation (Tx, Ty, Tz)!
-                                auto vit = v4_elem_ty.find(rty);
-                                if (vit != v4_elem_ty.end() && v4_rows_found < 4u &&
-                                    (u32_types.count(vit->second) || f32_types.count(vit->second))) {
-                                    v4_row_ssa[v4_rows_found] = rid;
-                                    v4_row_elem[v4_rows_found] = vit->second;
-                                    v4_row_is_float[v4_rows_found] = (f32_types.count(vit->second) != 0u);
-                                    v4_rows_found++;
-                                } else if (pivot_found < 3u && (u32_types.count(rty) || f32_types.count(rty))) {
-                                    pivot_ssa[pivot_found] = rid;
-                                    pivot_is_float[pivot_found] = (f32_types.count(rty) != 0u);
-                                    pivot_found++;
+                            tainted.insert(rid);
+                            root_idx_of[rid] = rid;
+                        } else if (ssbo_ptrs.count(ptr) && tainted.count(ptr)) {
+                            uint32_t pr = root_idx_of.count(ptr) ? root_idx_of[ptr] : raw_inst_ssa;
+                            tainted.insert(rid);
+                            ssbo_loaded.insert(rid);
+                            auto vit = v4_elem_ty.find(rty);
+                            if (vit != v4_elem_ty.end() && (u32_types.count(vit->second) || f32_types.count(vit->second))) {
+                                MatGroup& mg = get_group(pr);
+                                if (mg.v4_cnt < 8u) {
+                                    mg.v4_ssa[mg.v4_cnt] = rid;
+                                    mg.v4_elem[mg.v4_cnt] = vit->second;
+                                    mg.v4_is_float[mg.v4_cnt] = (f32_types.count(vit->second) != 0u);
+                                    mg.v4_cnt++;
                                 }
-                            } else if (t0.count(ptr)) {
-                                t1.insert(rid);
-                                auto vit = v4_elem_ty.find(rty);
-                                if (vit != v4_elem_ty.end() && l1_v4_found < 8u &&
-                                    (u32_types.count(vit->second) || f32_types.count(vit->second))) {
-                                    l1_v4_ssa[l1_v4_found] = rid;
-                                    l1_v4_elem[l1_v4_found] = vit->second;
-                                    l1_v4_is_float[l1_v4_found] = (f32_types.count(vit->second) != 0u);
-                                    l1_v4_found++;
+                                root_idx_of[rid] = rid;
+                            } else if (u32_types.count(rty) || f32_types.count(rty)) {
+                                auto git = mat_groups.find(pr);
+                                if (git != mat_groups.end() && git->second.v4_cnt >= 3u && git->second.base_cnt < 3u) {
+                                    git->second.base_ssa[git->second.base_cnt] = rid;
+                                    git->second.base_is_float[git->second.base_cnt] = (f32_types.count(rty) != 0u);
+                                    git->second.base_cnt++;
                                 }
+                                root_idx_of[rid] = rid;
+                                if (u32_types.count(rty)) dom_u32_tainted.insert(rid);
+                            } else {
+                                root_idx_of[rid] = rid;
                             }
                         }
                     } else if ((op == sm_spv::OpAccessChain || op == sm_spv::OpInBoundsAccessChain) && wc >= 5u) {
@@ -2374,32 +2608,108 @@ SmSpirvInstPatchResult sm_spirv_patch_vs_emit_instance_id(std::vector<uint32_t>&
                         ssa_ty[rid] = rty;
                         if (ssbo_ptrs.count(base)) {
                             ssbo_ptrs.insert(rid);
+                            uint32_t idx_root = 0u;
+                            bool any_t = tainted.count(base) != 0u;
+                            bool any_sl = ssbo_loaded.count(base) != 0u;
+                            if (root_idx_of.count(base)) idx_root = root_idx_of[base];
                             for (uint32_t k = 4u; k < wc; ++k) {
                                 uint32_t idx_id = spv[p + k];
-                                if (t0.count(idx_id)) t0.insert(rid);
-                                if (t1.count(idx_id)) {
-                                    if (mat_idx_ssa == 0u && u32_types.count(ssa_ty[idx_id])) {
-                                        mat_idx_ssa = idx_id;
-                                        t2_mat.insert(idx_id);
-                                    }
-                                    t1.insert(rid);
+                                if (tainted.count(idx_id)) {
+                                    any_t = true;
+                                    if (root_idx_of.count(idx_id)) idx_root = root_idx_of[idx_id];
                                 }
-                                if (t2_mat.count(idx_id)) t2_mat.insert(rid);
+                                if (ssbo_loaded.count(idx_id)) any_sl = true;
+                                if (dom_l2_idx_ssa == 0u && dom_u32_tainted.count(idx_id)) dom_l2_idx_ssa = idx_id;
+                            }
+                            if (any_t) {
+                                tainted.insert(rid);
+                                if (idx_root) root_idx_of[rid] = idx_root;
+                            }
+                            if (any_sl) ssbo_loaded.insert(rid);
+                        }
+                    } else if (op == sm_spv::OpCompositeConstruct && wc >= 4u) {
+                        uint32_t rty = spv[p + 1], rid = spv[p + 2];
+                        ssa_ty[rid] = rty;
+                        std::vector<uint32_t> croots;
+                        bool any_t = false, any_sl = false;
+                        uint32_t first_r = 0u;
+                        for (uint32_t k = 3u; k < wc; ++k) {
+                            uint32_t cid = spv[p + k];
+                            uint32_t cr = root_idx_of.count(cid) ? root_idx_of[cid] : 0u;
+                            croots.push_back(cr);
+                            if (tainted.count(cid)) { any_t = true; if (!first_r && cr) first_r = cr; }
+                            if (ssbo_loaded.count(cid)) any_sl = true;
+                        }
+                        if (any_t) {
+                            tainted.insert(rid);
+                            if (first_r) root_idx_of[rid] = first_r;
+                            vec_comp_roots[rid] = std::move(croots);
+                        }
+                        if (any_sl) ssbo_loaded.insert(rid);
+                    } else if (op == sm_spv::OpCompositeExtract && wc >= 5u) {
+                        uint32_t rty = spv[p + 1], rid = spv[p + 2], src = spv[p + 3], comp = spv[p + 4];
+                        ssa_ty[rid] = rty;
+                        if (tainted.count(src)) {
+                            tainted.insert(rid);
+                            auto vit = vec_comp_roots.find(src);
+                            if (vit != vec_comp_roots.end() && comp < vit->second.size() && vit->second[comp] != 0u) {
+                                root_idx_of[rid] = vit->second[comp];
+                            } else if (root_idx_of.count(src)) {
+                                root_idx_of[rid] = root_idx_of[src];
+                            }
+                            if (ssbo_loaded.count(src)) {
+                                ssbo_loaded.insert(rid);
+                                if (u32_types.count(rty)) dom_u32_tainted.insert(rid);
+                            }
+                        }
+                    } else if (op == kOpBitcast && wc >= 4u) {
+                        uint32_t rty = spv[p + 1], rid = spv[p + 2], src = spv[p + 3];
+                        ssa_ty[rid] = rty;
+                        if (tainted.count(src)) {
+                            tainted.insert(rid);
+                            if (root_idx_of.count(src)) root_idx_of[rid] = root_idx_of[src];
+                            auto vit = vec_comp_roots.find(src);
+                            if (vit != vec_comp_roots.end()) vec_comp_roots[rid] = vit->second;
+                            if (ssbo_loaded.count(src)) {
+                                ssbo_loaded.insert(rid);
+                                if (u32_types.count(rty)) dom_u32_tainted.insert(rid);
                             }
                         }
                     } else if ((op == kOpIAdd || op == kOpISub || op == kOpIMul ||
                                 op == kOpShiftRightLogical || op == kOpShiftRightArith ||
                                 op == kOpShiftLeftLogical || op == kOpBitwiseOr ||
-                                op == kOpBitwiseXor || op == kOpBitwiseAnd ||
-                                op == kOpBitcast || op == sm_spv::OpCompositeConstruct ||
-                                op == sm_spv::OpCompositeExtract) && wc >= 4u) {
+                                op == kOpBitwiseXor || op == kOpBitwiseAnd) && wc >= 4u) {
                         uint32_t rty = spv[p + 1], rid = spv[p + 2];
                         ssa_ty[rid] = rty;
-                        uint32_t end_k = (op == sm_spv::OpCompositeExtract) ? 4u : wc;
-                        for (uint32_t k = 3u; k < end_k; ++k) {
-                            if (t0.count(spv[p + k])) t0.insert(rid);
-                            if (t1.count(spv[p + k])) t1.insert(rid);
-                            if (t2_mat.count(spv[p + k])) t2_mat.insert(rid);
+                        bool any_t = false, any_sl = false;
+                        uint32_t r = 0u;
+                        for (uint32_t k = 3u; k < wc; ++k) {
+                            uint32_t arg = spv[p + k];
+                            if (tainted.count(arg)) { any_t = true; if (!r && root_idx_of.count(arg)) r = root_idx_of[arg]; }
+                            if (ssbo_loaded.count(arg)) any_sl = true;
+                        }
+                        if (any_t) {
+                            tainted.insert(rid);
+                            if (r) root_idx_of[rid] = r;
+                            if (any_sl) {
+                                ssbo_loaded.insert(rid);
+                                if (u32_types.count(rty)) dom_u32_tainted.insert(rid);
+                            }
+                        }
+                    }
+                } else {
+                    if ((op == sm_spv::OpAccessChain || op == sm_spv::OpInBoundsAccessChain) && wc >= 5u) {
+                        uint32_t base = spv[p + 3];
+                        if (ssbo_ptrs.count(base)) {
+                            ssbo_ptrs.insert(spv[p + 2]);
+                            if (dom_l2_idx_ssa == 0u) {
+                                for (uint32_t k = 4u; k < wc; ++k) {
+                                    if (dom_u32_tainted.count(spv[p + k])) {
+                                        dom_l2_idx_ssa = spv[p + k];
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2408,49 +2718,63 @@ SmSpirvInstPatchResult sm_spirv_patch_vs_emit_instance_id(std::vector<uint32_t>&
         }
     }
 
-    // If no Level-2 transform matrix was found:
-    //  - When l1_v4_found >= 5u (e.g. 80-byte [header_uvec4, MVP_mat4] foliage/tree struct where rows 1..4 are
-    //    per-frame clip-space MVP!), extract persistent world-object ID from header_uvec4.y & 0x1FFFFFFF (zero camera/wind drift!).
-    //  - When l1_v4_found == 3u or 4u (standard direct WorldMatrix[InstanceID] in UE/Unity/DX11), extract world translation.
-    uint32_t l1_hdr_v4_ssa = 0u, l1_hdr_elem_ty = 0u;
-    bool l1_hdr_is_float = false;
-    if (v4_rows_found < 3u && l1_v4_found >= 5u) {
-        l1_hdr_v4_ssa = l1_v4_ssa[0];
-        l1_hdr_elem_ty = l1_v4_elem[0];
-        l1_hdr_is_float = l1_v4_is_float[0];
-    } else if (v4_rows_found < 3u && l1_v4_found >= 3u) {
-        const uint32_t take = (l1_v4_found >= 4u) ? 4u : 3u;
-        const uint32_t start = l1_v4_found - take;
-        for (uint32_t k = 0; k < take; ++k) {
-            v4_row_ssa[k] = l1_v4_ssa[start + k];
-            v4_row_elem[k] = l1_v4_elem[start + k];
-            v4_row_is_float[k] = l1_v4_is_float[start + k];
-        }
-        v4_rows_found = take;
+    std::vector<const MatGroup*> clean_mats;
+    for (uint32_t ridx : mat_group_order) {
+        const MatGroup& g = mat_groups[ridx];
+        if (g.v4_cnt >= 3u && g.v4_cnt <= 4u) clean_mats.push_back(&g);
+    }
+    const MatGroup* mat_cur = nullptr;
+    const MatGroup* mat_prev = nullptr;
+    bool use_dual_mat = false;
+    bool use_single_mat = false;
+    bool use_l2_idx = false;
+
+    if (clean_mats.size() >= 2u) {
+        mat_cur = clean_mats[0];
+        mat_prev = clean_mats[1];
+        use_dual_mat = true;
+    } else if (clean_mats.size() == 1u && dom_l2_idx_ssa == 0u) {
+        mat_cur = clean_mats[0];
+        use_single_mat = true;
+    } else if (dom_l2_idx_ssa != 0u) {
+        use_l2_idx = true;
+    } else if (clean_mats.size() == 1u) {
+        mat_cur = clean_mats[0];
+        use_single_mat = true;
     }
 
-    // Pass 3: Rebuild SPIR-V inserting new types/constants/output variable and store before every OpReturn in main
-    const bool use_l1_hdr_id = (l1_hdr_v4_ssa != 0u);
-    const bool use_v4_pivot = (!use_l1_hdr_id && v4_rows_found >= 3u);
-    const bool has_any_pivot = use_l1_hdr_id || use_v4_pivot || (pivot_found == 3u);
-    const bool need_quant_math = use_v4_pivot || (!use_l1_hdr_id && pivot_found == 3u);
+    const bool has_mat = (use_dual_mat || use_single_mat);
+    const uint32_t hash_v4_cnt = use_dual_mat ? std::min(mat_cur->v4_cnt, mat_prev->v4_cnt)
+                                              : (has_mat ? mat_cur->v4_cnt : 0u);
+    const bool hash_has_base = use_dual_mat ? (mat_cur->base_cnt == 3u && mat_prev->base_cnt == 3u)
+                                            : (has_mat && mat_cur->base_cnt == 3u);
+    const uint32_t flags_4 = use_dual_mat   ? (SM_INST_FLAG_DUAL_MAT | SM_INST_FLAG_WORLD_POS)
+                           : use_single_mat ? (SM_INST_FLAG_STATIC   | SM_INST_FLAG_WORLD_POS)
+                           : use_l2_idx     ? (SM_INST_FLAG_STATIC)
+                                            : 0u;
+    const uint32_t tag_and_flags = ((flags_4 & 0xFu) << 12u) | (pipe_tag & 0xFFFu);
+
     uint32_t next_id = spv[3];
     bool need_u32 = (ty_u32 == 0u); if (need_u32) ty_u32 = next_id++;
-    bool need_s32 = (need_quant_math && ty_s32 == 0u); if (need_s32) ty_s32 = next_id++;
-    bool need_f32 = (need_quant_math && ty_f32 == 0u); if (need_f32) ty_f32 = next_id++;
+    bool need_s32 = (has_mat && ty_s32 == 0u); if (need_s32) ty_s32 = next_id++;
+    bool need_f32 = (has_mat && ty_f32 == 0u); if (need_f32) ty_f32 = next_id++;
     bool need_v4u32 = (ty_v4u32 == 0u); if (need_v4u32) ty_v4u32 = next_id++;
     bool need_ptr_out = (ty_ptr_out_v4u32 == 0u); if (need_ptr_out) ty_ptr_out_v4u32 = next_id++;
 
     const uint32_t var_out_id = next_id++;
     const uint32_t c_zero_u32 = next_id++;
-    const uint32_t c_pipe_tag = next_id++;
-    uint32_t c_hdr_mask_u32 = use_l1_hdr_id ? next_id++ : 0u;
-    uint32_t c_scale32_f32 = 0u, c_p1_u32 = 0u, c_p2_u32 = 0u, c_p3_u32 = 0u;
-    if (need_quant_math) {
-        c_scale32_f32 = next_id++;
-        c_p1_u32 = next_id++;
-        c_p2_u32 = next_id++;
-        c_p3_u32 = next_id++;
+    const uint32_t c_tag_flags = next_id++;
+    uint32_t c_fnv_init = 0u, c_fnv_prime = 0u, c_pipe_full = 0u;
+    uint32_t c_100_f32 = 0u, c_ffff_u32 = 0u, c_16_u32 = 0u;
+    if (has_mat || use_l2_idx) {
+        c_fnv_init  = next_id++;
+        c_fnv_prime = next_id++;
+    }
+    if (use_l2_idx) c_pipe_full = next_id++;
+    if (has_mat) {
+        c_100_f32  = next_id++;
+        c_ffff_u32 = next_id++;
+        c_16_u32   = next_id++;
     }
 
     auto push_op = [](std::vector<uint32_t>& dst, uint32_t op, std::initializer_list<uint32_t> args) {
@@ -2462,11 +2786,10 @@ SmSpirvInstPatchResult sm_spirv_patch_vs_emit_instance_id(std::vector<uint32_t>&
     };
 
     std::vector<uint32_t> out;
-    out.reserve(spv.size() + 160u);
+    out.reserve(spv.size() + 256u);
     out.insert(out.end(), spv.begin(), spv.begin() + 5u);
 
-    bool decs_flushed = false, decls_flushed = false;
-    bool in_main = false;
+    bool decs_flushed = false, decls_flushed = false, in_main = false;
     auto flush_decs = [&]() {
         if (decs_flushed) return;
         decs_flushed = true;
@@ -2482,18 +2805,59 @@ SmSpirvInstPatchResult sm_spirv_patch_vs_emit_instance_id(std::vector<uint32_t>&
         if (need_v4u32) push_op(out, sm_spv::OpTypeVector, {ty_v4u32, ty_u32, 4u});
         if (need_ptr_out) push_op(out, sm_spv::OpTypePointer, {ty_ptr_out_v4u32, sm_spv::StorageClassOutput, ty_v4u32});
         push_op(out, sm_spv::OpConstant, {ty_u32, c_zero_u32, 0u});
-        push_op(out, sm_spv::OpConstant, {ty_u32, c_pipe_tag, pipe_tag});
-        if (use_l1_hdr_id) {
-            push_op(out, sm_spv::OpConstant, {ty_u32, c_hdr_mask_u32, 0x1FFFFFFFu});
+        push_op(out, sm_spv::OpConstant, {ty_u32, c_tag_flags, tag_and_flags});
+        if (has_mat || use_l2_idx) {
+            push_op(out, sm_spv::OpConstant, {ty_u32, c_fnv_init, 2166136261u});
+            push_op(out, sm_spv::OpConstant, {ty_u32, c_fnv_prime, 16777619u});
         }
-        if (need_quant_math) {
-            uint32_t f32_bits = 0u; float s = 32.0f; std::memcpy(&f32_bits, &s, 4);
-            push_op(out, sm_spv::OpConstant, {ty_f32, c_scale32_f32, f32_bits});
-            push_op(out, sm_spv::OpConstant, {ty_u32, c_p1_u32, 73856093u});
-            push_op(out, sm_spv::OpConstant, {ty_u32, c_p2_u32, 19349663u});
-            push_op(out, sm_spv::OpConstant, {ty_u32, c_p3_u32, 83492791u});
+        if (use_l2_idx) push_op(out, sm_spv::OpConstant, {ty_u32, c_pipe_full, pipe_tag});
+        if (has_mat) {
+            uint32_t f100 = 0u; float s100 = 100.0f; std::memcpy(&f100, &s100, 4);
+            push_op(out, sm_spv::OpConstant, {ty_f32, c_100_f32, f100});
+            push_op(out, sm_spv::OpConstant, {ty_u32, c_ffff_u32, 0xFFFFu});
+            push_op(out, sm_spv::OpConstant, {ty_u32, c_16_u32, 16u});
         }
         push_op(out, sm_spv::OpVariable, {ty_ptr_out_v4u32, var_out_id, sm_spv::StorageClassOutput});
+    };
+
+    auto emit_hash_mat = [&](const MatGroup& mg) -> uint32_t {
+        uint32_t h = c_fnv_init;
+        for (uint32_t r = 0u; r < hash_v4_cnt; ++r) {
+            for (uint32_t c = 0u; c < 4u; ++c) {
+                uint32_t comp = next_id++;
+                push_op(out, sm_spv::OpCompositeExtract, {mg.v4_elem[r], comp, mg.v4_ssa[r], c});
+                uint32_t w = comp;
+                if (mg.v4_is_float[r]) {
+                    w = next_id++;
+                    push_op(out, kOpBitcast, {ty_u32, w, comp});
+                }
+                uint32_t x = next_id++, m = next_id++;
+                push_op(out, kOpBitwiseXor, {ty_u32, x, h, w});
+                push_op(out, kOpIMul, {ty_u32, m, x, c_fnv_prime});
+                h = m;
+            }
+        }
+        if (hash_has_base) {
+            for (uint32_t k = 0u; k < 3u; ++k) {
+                uint32_t w = mg.base_ssa[k];
+                if (mg.base_is_float[k]) {
+                    w = next_id++;
+                    push_op(out, kOpBitcast, {ty_u32, w, mg.base_ssa[k]});
+                }
+                uint32_t x = next_id++, m = next_id++;
+                push_op(out, kOpBitwiseXor, {ty_u32, x, h, w});
+                push_op(out, kOpIMul, {ty_u32, m, x, c_fnv_prime});
+                h = m;
+            }
+        }
+        return h;
+    };
+
+    auto emit_f32_from_ssa = [&](uint32_t val_id, bool is_f32) -> uint32_t {
+        if (is_f32) return val_id;
+        uint32_t fv = next_id++;
+        push_op(out, kOpBitcast, {ty_f32, fv, val_id});
+        return fv;
     };
 
     for (size_t p = 5u; p < spv.size(); ) {
@@ -2521,76 +2885,54 @@ SmSpirvInstPatchResult sm_spirv_patch_vs_emit_instance_id(std::vector<uint32_t>&
                     out_raw = raw_inst_ssa;
                 }
             }
-            uint32_t out_mat = mat_idx_ssa ? mat_idx_ssa : c_zero_u32;
-            uint32_t out_piv = c_zero_u32;
-            auto quantize_f32_to_u32 = [&](uint32_t val_id, bool is_f32) -> uint32_t {
-                uint32_t fval = val_id;
-                if (!is_f32) {
-                    fval = next_id++;
-                    push_op(out, kOpBitcast, {ty_f32, fval, val_id});
-                }
-                uint32_t sc = next_id++, si = next_id++, ui = next_id++;
-                push_op(out, kOpFMul, {ty_f32, sc, fval, c_scale32_f32});
-                push_op(out, kOpConvertFToS, {ty_s32, si, sc});
-                push_op(out, kOpBitcast, {ty_u32, ui, si});
-                return ui;
-            };
-            if (use_l1_hdr_id) {
-                uint32_t comp = next_id++;
-                push_op(out, sm_spv::OpCompositeExtract, {l1_hdr_elem_ty, comp, l1_hdr_v4_ssa, 1u});
-                uint32_t uval = comp;
-                if (l1_hdr_is_float) {
-                    uval = next_id++;
-                    push_op(out, kOpBitcast, {ty_u32, uval, comp});
-                }
-                uint32_t masked = next_id++;
-                push_op(out, kOpBitwiseAnd, {ty_u32, masked, uval, c_hdr_mask_u32});
-                out_piv = masked;
-            } else if (use_v4_pivot) {
-                // Extract (row0.w, row1.w, row2.w) = exact 3D World Translation (Tx, Ty, Tz) for 3x4 row-major matrices
-                uint32_t q[3];
-                for (int k = 0; k < 3; ++k) {
-                    uint32_t comp = next_id++;
-                    push_op(out, sm_spv::OpCompositeExtract, {v4_row_elem[k], comp, v4_row_ssa[k], 3u});
-                    q[k] = quantize_f32_to_u32(comp, v4_row_is_float[k]);
-                }
-                uint32_t m0 = next_id++, m1 = next_id++, m2 = next_id++, x0 = next_id++, x1 = next_id++;
-                push_op(out, kOpIMul, {ty_u32, m0, q[0], c_p1_u32});
-                push_op(out, kOpIMul, {ty_u32, m1, q[1], c_p2_u32});
-                push_op(out, kOpIMul, {ty_u32, m2, q[2], c_p3_u32});
-                push_op(out, kOpBitwiseXor, {ty_u32, x0, m0, m1});
-                push_op(out, kOpBitwiseXor, {ty_u32, x1, x0, m2});
-                out_piv = x1;
-                // Also fold col3.xyz for column-major 4x4 matrices (where col0..2.w == 0, so x1 == 0 and this produces col3.xyz hash!)
-                if (v4_rows_found >= 4u) {
-                    uint32_t c3q[3];
-                    for (uint32_t k = 0; k < 3u; ++k) {
-                        uint32_t comp = next_id++;
-                        push_op(out, sm_spv::OpCompositeExtract, {v4_row_elem[3], comp, v4_row_ssa[3], k});
-                        c3q[k] = quantize_f32_to_u32(comp, v4_row_is_float[3]);
+            uint32_t out_r = c_zero_u32, out_g = c_zero_u32, out_b = out_raw, out_a = c_tag_flags;
+            if (has_mat) {
+                out_r = emit_hash_mat(*mat_cur);
+                out_g = use_dual_mat ? emit_hash_mat(*mat_prev) : out_r;
+                uint32_t pcm16[3];
+                for (uint32_t k = 0u; k < 3u; ++k) {
+                    uint32_t rw_c = next_id++;
+                    push_op(out, sm_spv::OpCompositeExtract, {mat_cur->v4_elem[k], rw_c, mat_cur->v4_ssa[k], 3u});
+                    uint32_t coord = emit_f32_from_ssa(rw_c, mat_cur->v4_is_float[k]);
+                    if (mat_cur->base_cnt == 3u) {
+                        uint32_t bf = emit_f32_from_ssa(mat_cur->base_ssa[k], mat_cur->base_is_float[k]);
+                        uint32_t sum = next_id++;
+                        push_op(out, kOpFAdd, {ty_f32, sum, coord, bf});
+                        coord = sum;
+                    } else if (mat_cur->v4_cnt >= 4u) {
+                        uint32_t c3 = next_id++;
+                        push_op(out, sm_spv::OpCompositeExtract, {mat_cur->v4_elem[3], c3, mat_cur->v4_ssa[3], k});
+                        uint32_t bf = emit_f32_from_ssa(c3, mat_cur->v4_is_float[3]);
+                        uint32_t sum = next_id++;
+                        push_op(out, kOpFAdd, {ty_f32, sum, coord, bf});
+                        coord = sum;
                     }
-                    uint32_t n0 = next_id++, n1 = next_id++, n2 = next_id++, y0 = next_id++, y1 = next_id++, z0 = next_id++;
-                    push_op(out, kOpIMul, {ty_u32, n0, c3q[0], c_p1_u32});
-                    push_op(out, kOpIMul, {ty_u32, n1, c3q[1], c_p2_u32});
-                    push_op(out, kOpIMul, {ty_u32, n2, c3q[2], c_p3_u32});
-                    push_op(out, kOpBitwiseXor, {ty_u32, y0, n0, n1});
-                    push_op(out, kOpBitwiseXor, {ty_u32, y1, y0, n2});
-                    push_op(out, kOpBitwiseXor, {ty_u32, z0, out_piv, y1});
-                    out_piv = z0;
+                    uint32_t sc = next_id++, si = next_id++, ui = next_id++, m16 = next_id++;
+                    push_op(out, kOpFMul, {ty_f32, sc, coord, c_100_f32});
+                    push_op(out, kOpConvertFToS, {ty_s32, si, sc});
+                    push_op(out, kOpBitcast, {ty_u32, ui, si});
+                    push_op(out, kOpBitwiseAnd, {ty_u32, m16, ui, c_ffff_u32});
+                    pcm16[k] = m16;
                 }
-            } else if (pivot_found == 3u) {
-                uint32_t q[3];
-                for (int k = 0; k < 3; ++k) q[k] = quantize_f32_to_u32(pivot_ssa[k], pivot_is_float[k]);
-                uint32_t m0 = next_id++, m1 = next_id++, m2 = next_id++, x0 = next_id++, x1 = next_id++;
-                push_op(out, kOpIMul, {ty_u32, m0, q[0], c_p1_u32});
-                push_op(out, kOpIMul, {ty_u32, m1, q[1], c_p2_u32});
-                push_op(out, kOpIMul, {ty_u32, m2, q[2], c_p3_u32});
-                push_op(out, kOpBitwiseXor, {ty_u32, x0, m0, m1});
-                push_op(out, kOpBitwiseXor, {ty_u32, x1, x0, m2});
-                out_piv = x1;
+                uint32_t py_hi = next_id++, pxy = next_id++;
+                push_op(out, kOpShiftLeftLogical, {ty_u32, py_hi, pcm16[1], c_16_u32});
+                push_op(out, kOpBitwiseOr, {ty_u32, pxy, pcm16[0], py_hi});
+                out_b = pxy;
+                uint32_t pz_hi = next_id++, pza = next_id++;
+                push_op(out, kOpShiftLeftLogical, {ty_u32, pz_hi, pcm16[2], c_16_u32});
+                push_op(out, kOpBitwiseOr, {ty_u32, pza, pz_hi, c_tag_flags});
+                out_a = pza;
+            } else if (use_l2_idx) {
+                uint32_t x0 = next_id++, m0 = next_id++, x1 = next_id++, m1 = next_id++;
+                push_op(out, kOpBitwiseXor, {ty_u32, x0, c_fnv_init, dom_l2_idx_ssa});
+                push_op(out, kOpIMul, {ty_u32, m0, x0, c_fnv_prime});
+                push_op(out, kOpBitwiseXor, {ty_u32, x1, m0, c_pipe_full});
+                push_op(out, kOpIMul, {ty_u32, m1, x1, c_fnv_prime});
+                out_r = m1;
+                out_g = m1;
             }
             uint32_t packed = next_id++;
-            push_op(out, sm_spv::OpCompositeConstruct, {ty_v4u32, packed, out_mat, out_piv, out_raw, c_pipe_tag});
+            push_op(out, sm_spv::OpCompositeConstruct, {ty_v4u32, packed, out_r, out_g, out_b, out_a});
             push_op(out, sm_spv::OpStore, {var_out_id, packed});
         }
 
@@ -2604,8 +2946,10 @@ SmSpirvInstPatchResult sm_spirv_patch_vs_emit_instance_id(std::vector<uint32_t>&
 
     res.patched = true;
     res.has_raw_inst_id = (raw_inst_ssa != 0u);
-    res.has_l1_mat_idx = (mat_idx_ssa != 0u);
-    res.has_l2_pivot = has_any_pivot;
+    res.has_l1_mat_idx = (has_mat || use_l2_idx);
+    res.has_l2_pivot = (has_mat || use_l2_idx);
+    res.has_dual_mat = use_dual_mat;
+    res.has_world_pos = has_mat;
     return res;
 }
 
@@ -2620,6 +2964,7 @@ SmSpirvInstPatchResult sm_spirv_patch_ms_emit_instance_id(std::vector<uint32_t>&
     constexpr uint32_t kDecPerPrimitiveEXT     = 5271u;
     constexpr uint32_t kBuiltInWorkgroupId     = 26u;
     constexpr uint32_t kOpTypeArray            = 28u;
+    constexpr uint32_t kOpBitcast              = 124u;
     constexpr uint32_t kOpIAdd                 = 128u;
     constexpr uint32_t kOpISub                 = 130u;
     constexpr uint32_t kOpIMul                 = 132u;
@@ -2631,7 +2976,7 @@ SmSpirvInstPatchResult sm_spirv_patch_ms_emit_instance_id(std::vector<uint32_t>&
 
     uint32_t main_func_id = 0u, ep_count = 0u, max_prims = 0u;
     uint32_t ty_u32 = 0u, ty_v4u32 = 0u, ty_ptr_out_v4u32 = 0u;
-    std::unordered_set<uint32_t> u32_types;
+    std::unordered_set<uint32_t> u32_types, f32_types;
     std::unordered_map<uint32_t, uint32_t> var_sc, loc_dec, bi_dec, const_u32;
     std::unordered_set<uint32_t> per_prim_vars, out_locs_used;
 
@@ -2644,6 +2989,8 @@ SmSpirvInstPatchResult sm_spirv_patch_ms_emit_instance_id(std::vector<uint32_t>&
             max_prims = spv[p + 3];
         } else if (op == sm_spv::OpTypeInt && wc >= 4u && spv[p + 2] == 32u && spv[p + 3] == 0u) {
             u32_types.insert(spv[p + 1]); if (!ty_u32) ty_u32 = spv[p + 1];
+        } else if (op == sm_spv::OpTypeFloat && wc >= 3u && spv[p + 2] == 32u) {
+            f32_types.insert(spv[p + 1]);
         } else if (op == sm_spv::OpTypeVector && wc >= 4u && spv[p + 3] == 4u && u32_types.count(spv[p + 2])) {
             if (!ty_v4u32) ty_v4u32 = spv[p + 1];
         } else if (op == sm_spv::OpTypePointer && wc >= 4u && spv[p + 2] == sm_spv::StorageClassOutput && ty_v4u32 && spv[p + 3] == ty_v4u32) {
@@ -2676,23 +3023,35 @@ SmSpirvInstPatchResult sm_spirv_patch_ms_emit_instance_id(std::vector<uint32_t>&
     }
     if (out_locs_used.count(out_loc) || target_per_prim_out_vars.empty()) return res;
 
-    // Pass 2: Trace entry-block WorkgroupId -> L1 cluster/instance loads (e.g. %116 meshlet_off, %122 inst_idx),
-    // and find all OpAccessChain into target_per_prim_out_vars + L2 persistent world-chunk SSBO load indexed by inst_idx.
     std::unordered_set<uint32_t> ssbo_vars;
     for (const auto& kv : var_sc) {
         if (kv.second == sm_spv::StorageClassStorageBuffer) ssbo_vars.insert(kv.first);
     }
     std::unordered_set<uint32_t> ssbo_ptrs = ssbo_vars;
-    std::unordered_set<uint32_t> wg_taint, l1_taint;
-    std::vector<uint32_t> l1_u32_loads;
-    // Map ptr_id -> prim_idx_ssa for OpAccessChain into PerPrimitiveEXT output vars (e.g. %280 = OpAccessChain %VISID %94)
-    std::unordered_map<uint32_t, uint32_t> per_prim_ptr_idx;
-    // Track simple SSBO base pointers defined in the dominating entry chain, plus L2 persistent ID pattern (ssbo_base, mul, add)
     std::unordered_set<uint32_t> dom_ssbo_ptrs = ssbo_vars;
+    std::unordered_map<uint32_t, uint32_t> ptr_ssbo_root;
+    for (uint32_t sv : ssbo_vars) ptr_ssbo_root[sv] = sv;
+
+    std::unordered_set<uint32_t> wg_taint;
+    std::vector<uint32_t> l1_u32_loads;
+    std::unordered_map<uint32_t, uint32_t> per_prim_ptr_idx;
     uint32_t inst_idx_ssa = 0u, meshlet_off_ssa = 0u;
-    uint32_t l2_ssbo_base = 0u, l2_mul_c = 0u, l2_add_c = 0u, l2_ptr_u32_ty = 0u;
-    std::unordered_map<uint32_t, uint32_t> mul_of_inst; // rid -> multiplier const when rid = inst_idx * c
-    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> add_of_mul; // rid -> (mul_c, add_c)
+
+    struct L2Cand {
+        uint32_t ssbo_base = 0u;
+        uint32_t mul_c = 1u;
+        uint32_t add_c = 0u;
+        uint32_t ptr_u32_ty = 0u;
+        uint32_t load_val_id = 0u;
+        uint32_t float_loads_driven = 0u;
+    };
+    std::vector<L2Cand> l2_cands;
+    std::unordered_map<uint32_t, size_t> ptr_to_cand_idx;
+    std::unordered_map<uint32_t, size_t> val_to_cand_idx;
+    std::unordered_map<uint32_t, size_t> l3_load_cand_idx;
+
+    std::unordered_map<uint32_t, uint32_t> mul_of_inst;
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> add_of_mul;
 
     bool in_main = false, in_dom_chain = false;
     uint32_t next_dom_label = 0u;
@@ -2706,13 +3065,13 @@ SmSpirvInstPatchResult sm_spirv_patch_ms_emit_instance_id(std::vector<uint32_t>&
             in_main = false;
         } else if (in_main) {
             if (op == sm_spv::OpLabel && wc >= 2u) {
-                if (next_dom_label == 0u) in_dom_chain = true;
-                else if (spv[p + 1] == next_dom_label) { in_dom_chain = true; next_dom_label = 0u; }
+                if (next_dom_label == 0u && l1_u32_loads.empty()) in_dom_chain = true;
+                else if (next_dom_label != 0u && spv[p + 1] == next_dom_label) { in_dom_chain = true; next_dom_label = 0u; }
                 else in_dom_chain = false;
             } else if (op == 249u && wc >= 2u && in_dom_chain) {
                 next_dom_label = spv[p + 1]; in_dom_chain = false;
             } else if ((op == 250u || op == 251u || op == 253u || op == 254u) && in_dom_chain) {
-                in_dom_chain = false;
+                in_dom_chain = false; next_dom_label = 0u;
             }
 
             if ((op == sm_spv::OpAccessChain || op == sm_spv::OpInBoundsAccessChain) && wc >= 5u) {
@@ -2723,21 +3082,39 @@ SmSpirvInstPatchResult sm_spirv_patch_ms_emit_instance_id(std::vector<uint32_t>&
                     if (in_dom_chain) wg_taint.insert(rid);
                 } else if (ssbo_ptrs.count(base)) {
                     ssbo_ptrs.insert(rid);
-                    if (in_dom_chain && wc == 5u) dom_ssbo_ptrs.insert(rid);
+                    if (in_dom_chain && wc == 5u) {
+                        dom_ssbo_ptrs.insert(rid);
+                        ptr_ssbo_root[rid] = rid;
+                    } else if (ptr_ssbo_root.count(base)) {
+                        ptr_ssbo_root[rid] = ptr_ssbo_root[base];
+                    }
                     if (in_dom_chain) {
                         for (uint32_t k = 4u; k < wc; ++k) {
                             if (wg_taint.count(spv[p + k])) wg_taint.insert(rid);
                         }
                     }
-                    // Detect L2 persistent object-slot SSBO access: ssbo_dom[0][inst_idx * mul_c + add_c] (where add_c >= 4)
-                    if (inst_idx_ssa != 0u && l2_ssbo_base == 0u && dom_ssbo_ptrs.count(base) && wc == 6u) {
+                    if (inst_idx_ssa != 0u && dom_ssbo_ptrs.count(base) && wc == 6u) {
                         auto c0 = const_u32.find(spv[p + 4]);
-                        auto ait = add_of_mul.find(spv[p + 5]);
-                        if (c0 != const_u32.end() && c0->second == 0u && ait != add_of_mul.end() && ait->second.second >= 4u) {
-                            l2_ssbo_base = base;
-                            l2_mul_c = ait->second.first;
-                            l2_add_c = ait->second.second;
-                            l2_ptr_u32_ty = rty;
+                        if (c0 != const_u32.end() && c0->second == 0u) {
+                            auto ait = add_of_mul.find(spv[p + 5]);
+                            auto mit = mul_of_inst.find(spv[p + 5]);
+                            if (ait != add_of_mul.end()) {
+                                size_t ci = l2_cands.size();
+                                l2_cands.push_back({base, ait->second.first, ait->second.second, rty, 0u, 0u});
+                                ptr_to_cand_idx[rid] = ci;
+                            } else if (mit != mul_of_inst.end()) {
+                                size_t ci = l2_cands.size();
+                                l2_cands.push_back({base, mit->second, 0u, rty, 0u, 0u});
+                                ptr_to_cand_idx[rid] = ci;
+                            }
+                        }
+                    }
+                    uint32_t cur_root = ptr_ssbo_root.count(base) ? ptr_ssbo_root[base] : base;
+                    for (uint32_t k = 4u; k < wc; ++k) {
+                        auto vit = val_to_cand_idx.find(spv[p + k]);
+                        if (vit != val_to_cand_idx.end() && l2_cands[vit->second].ssbo_base != cur_root) {
+                            val_to_cand_idx[rid] = vit->second;
+                            break;
                         }
                     }
                 }
@@ -2746,12 +3123,35 @@ SmSpirvInstPatchResult sm_spirv_patch_ms_emit_instance_id(std::vector<uint32_t>&
                 if (in_dom_chain && wg_taint.count(ptr)) {
                     if (ssbo_ptrs.count(ptr) && u32_types.count(rty)) {
                         l1_u32_loads.push_back(rid);
-                        l1_taint.insert(rid);
                         if (l1_u32_loads.size() == 1u) meshlet_off_ssa = rid;
                         else if (l1_u32_loads.size() == 2u) inst_idx_ssa = rid;
                     } else {
                         wg_taint.insert(rid);
                     }
+                }
+                auto pcit = ptr_to_cand_idx.find(ptr);
+                if (pcit != ptr_to_cand_idx.end() && u32_types.count(rty)) {
+                    l2_cands[pcit->second].load_val_id = rid;
+                    val_to_cand_idx[rid] = pcit->second;
+                } else {
+                    auto vit = val_to_cand_idx.find(ptr);
+                    if (vit != val_to_cand_idx.end() && ssbo_ptrs.count(ptr)) {
+                        if (f32_types.count(rty)) l2_cands[vit->second].float_loads_driven++;
+                        else l3_load_cand_idx[rid] = vit->second;
+                    }
+                }
+            } else if (op == sm_spv::OpCompositeConstruct && wc >= 4u) {
+                for (uint32_t k = 3u; k < wc; ++k) {
+                    auto lit = l3_load_cand_idx.find(spv[p + k]);
+                    if (lit != l3_load_cand_idx.end()) { l3_load_cand_idx[spv[p + 2]] = lit->second; break; }
+                }
+            } else if (op == sm_spv::OpCompositeExtract && wc >= 4u) {
+                auto lit = l3_load_cand_idx.find(spv[p + 3]);
+                if (lit != l3_load_cand_idx.end()) l3_load_cand_idx[spv[p + 2]] = lit->second;
+            } else if (op == kOpBitcast && wc >= 4u) {
+                auto lit = l3_load_cand_idx.find(spv[p + 3]);
+                if (lit != l3_load_cand_idx.end() && f32_types.count(spv[p + 1])) {
+                    l2_cands[lit->second].float_loads_driven++;
                 }
             } else if (op == kOpIMul && wc >= 5u) {
                 uint32_t rid = spv[p + 2], a = spv[p + 3], b = spv[p + 4];
@@ -2760,6 +3160,8 @@ SmSpirvInstPatchResult sm_spirv_patch_ms_emit_instance_id(std::vector<uint32_t>&
                     if (a == inst_idx_ssa && const_u32.count(b)) mul_of_inst[rid] = const_u32[b];
                     else if (b == inst_idx_ssa && const_u32.count(a)) mul_of_inst[rid] = const_u32[a];
                 }
+                if (val_to_cand_idx.count(a)) val_to_cand_idx[rid] = val_to_cand_idx[a];
+                else if (val_to_cand_idx.count(b)) val_to_cand_idx[rid] = val_to_cand_idx[b];
             } else if (op == kOpIAdd && wc >= 5u) {
                 uint32_t rid = spv[p + 2], a = spv[p + 3], b = spv[p + 4];
                 if (in_dom_chain && (wg_taint.count(a) || wg_taint.count(b))) wg_taint.insert(rid);
@@ -2767,16 +3169,35 @@ SmSpirvInstPatchResult sm_spirv_patch_ms_emit_instance_id(std::vector<uint32_t>&
                     if (mul_of_inst.count(a) && const_u32.count(b)) add_of_mul[rid] = {mul_of_inst[a], const_u32[b]};
                     else if (mul_of_inst.count(b) && const_u32.count(a)) add_of_mul[rid] = {mul_of_inst[b], const_u32[a]};
                 }
+                if (val_to_cand_idx.count(a)) val_to_cand_idx[rid] = val_to_cand_idx[a];
+                else if (val_to_cand_idx.count(b)) val_to_cand_idx[rid] = val_to_cand_idx[b];
             } else if ((op == kOpISub || op == kOpShiftLeftLogical || op == kOpShiftRightLogical ||
                         op == kOpBitwiseOr || op == kOpBitwiseXor || op == kOpBitwiseAnd) && wc >= 5u) {
-                if (in_dom_chain && (wg_taint.count(spv[p + 3]) || wg_taint.count(spv[p + 4]))) wg_taint.insert(spv[p + 2]);
+                uint32_t rid = spv[p + 2], a = spv[p + 3], b = spv[p + 4];
+                if (in_dom_chain && (wg_taint.count(a) || wg_taint.count(b))) wg_taint.insert(rid);
+                if (val_to_cand_idx.count(a)) val_to_cand_idx[rid] = val_to_cand_idx[a];
+                else if (val_to_cand_idx.count(b)) val_to_cand_idx[rid] = val_to_cand_idx[b];
             }
         }
         p += wc;
     }
     if (per_prim_ptr_idx.empty() || inst_idx_ssa == 0u) return res;
 
-    // Pass 3: Rebuild MeshEXT SPIR-V adding PerPrimitiveEXT uvec4[max_prims] output and storing next to each PerPrimitive OpStore
+    uint32_t l2_ssbo_base = 0u, l2_mul_c = 0u, l2_add_c = 0u, l2_ptr_u32_ty = 0u;
+    uint32_t best_floats = 5u;
+    for (const auto& cand : l2_cands) {
+        if (cand.load_val_id != 0u && cand.float_loads_driven > best_floats) {
+            best_floats = cand.float_loads_driven;
+            l2_ssbo_base = cand.ssbo_base;
+            l2_mul_c = cand.mul_c;
+            l2_add_c = cand.add_c;
+            l2_ptr_u32_ty = cand.ptr_u32_ty;
+        }
+    }
+    const bool has_l2 = (l2_ssbo_base != 0u && l2_ptr_u32_ty != 0u);
+    const uint32_t flags_4 = SM_INST_FLAG_MESH_EXT | (has_l2 ? SM_INST_FLAG_STATIC : 0u);
+    const uint32_t tag_and_flags = ((flags_4 & 0xFu) << 12u) | (pipe_tag & 0xFFFu);
+
     uint32_t next_id = spv[3];
     bool need_u32 = (ty_u32 == 0u); if (need_u32) ty_u32 = next_id++;
     bool need_v4u32 = (ty_v4u32 == 0u); if (need_v4u32) ty_v4u32 = next_id++;
@@ -2786,9 +3207,11 @@ SmSpirvInstPatchResult sm_spirv_patch_ms_emit_instance_id(std::vector<uint32_t>&
     const uint32_t ty_ptr_out_arr = next_id++;
     const uint32_t var_out_arr = next_id++;
     const uint32_t c_zero_u32 = next_id++;
-    const uint32_t c_pipe_tag = next_id++;
+    const uint32_t c_tag_flags = next_id++;
+    const uint32_t c_fnv_init = next_id++;
+    const uint32_t c_fnv_prime = next_id++;
+    const uint32_t c_pipe_full = next_id++;
     uint32_t c_l2_mul = 0u, c_l2_add = 0u;
-    const bool has_l2 = (l2_ssbo_base != 0u && l2_ptr_u32_ty != 0u);
     if (has_l2) { c_l2_mul = next_id++; c_l2_add = next_id++; }
 
     auto push_op = [](std::vector<uint32_t>& dst, uint32_t op, std::initializer_list<uint32_t> args) {
@@ -2800,7 +3223,7 @@ SmSpirvInstPatchResult sm_spirv_patch_ms_emit_instance_id(std::vector<uint32_t>&
     };
 
     std::vector<uint32_t> out;
-    out.reserve(spv.size() + 128u);
+    out.reserve(spv.size() + 144u);
     out.insert(out.end(), spv.begin(), spv.begin() + 5u);
 
     bool decs_flushed = false, decls_flushed = false;
@@ -2820,7 +3243,10 @@ SmSpirvInstPatchResult sm_spirv_patch_ms_emit_instance_id(std::vector<uint32_t>&
         push_op(out, kOpTypeArray, {ty_arr_v4u32, ty_v4u32, c_max_prims});
         push_op(out, sm_spv::OpTypePointer, {ty_ptr_out_arr, sm_spv::StorageClassOutput, ty_arr_v4u32});
         push_op(out, sm_spv::OpConstant, {ty_u32, c_zero_u32, 0u});
-        push_op(out, sm_spv::OpConstant, {ty_u32, c_pipe_tag, pipe_tag});
+        push_op(out, sm_spv::OpConstant, {ty_u32, c_tag_flags, tag_and_flags});
+        push_op(out, sm_spv::OpConstant, {ty_u32, c_fnv_init, 2166136261u});
+        push_op(out, sm_spv::OpConstant, {ty_u32, c_fnv_prime, 16777619u});
+        push_op(out, sm_spv::OpConstant, {ty_u32, c_pipe_full, pipe_tag});
         if (has_l2) {
             push_op(out, sm_spv::OpConstant, {ty_u32, c_l2_mul, l2_mul_c});
             push_op(out, sm_spv::OpConstant, {ty_u32, c_l2_add, l2_add_c});
@@ -2849,17 +3275,22 @@ SmSpirvInstPatchResult sm_spirv_patch_ms_emit_instance_id(std::vector<uint32_t>&
             auto pit = per_prim_ptr_idx.find(spv[p + 1]);
             if (pit != per_prim_ptr_idx.end()) {
                 uint32_t prim_idx = pit->second;
-                uint32_t piv_id = inst_idx_ssa;
+                uint32_t raw_id = inst_idx_ssa;
                 if (has_l2) {
                     uint32_t m = next_id++, a = next_id++, ptr = next_id++, val = next_id++;
                     push_op(out, kOpIMul, {ty_u32, m, inst_idx_ssa, c_l2_mul});
                     push_op(out, kOpIAdd, {ty_u32, a, m, c_l2_add});
                     push_op(out, sm_spv::OpAccessChain, {l2_ptr_u32_ty, ptr, l2_ssbo_base, c_zero_u32, a});
                     push_op(out, sm_spv::OpLoad, {ty_u32, val, ptr});
-                    piv_id = val;
+                    raw_id = val;
                 }
+                uint32_t x0 = next_id++, m0 = next_id++, x1 = next_id++, m1 = next_id++;
+                push_op(out, kOpBitwiseXor, {ty_u32, x0, c_fnv_init, raw_id});
+                push_op(out, kOpIMul, {ty_u32, m0, x0, c_fnv_prime});
+                push_op(out, kOpBitwiseXor, {ty_u32, x1, m0, c_pipe_full});
+                push_op(out, kOpIMul, {ty_u32, m1, x1, c_fnv_prime});
                 uint32_t packed = next_id++, out_ptr = next_id++;
-                push_op(out, sm_spv::OpCompositeConstruct, {ty_v4u32, packed, inst_idx_ssa, piv_id, meshlet_off_ssa ? meshlet_off_ssa : c_zero_u32, c_pipe_tag});
+                push_op(out, sm_spv::OpCompositeConstruct, {ty_v4u32, packed, m1, m1, meshlet_off_ssa ? meshlet_off_ssa : c_zero_u32, c_tag_flags});
                 push_op(out, sm_spv::OpAccessChain, {ty_ptr_out_v4u32, out_ptr, var_out_arr, prim_idx});
                 push_op(out, sm_spv::OpStore, {out_ptr, packed});
             }

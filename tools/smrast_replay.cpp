@@ -1027,6 +1027,10 @@ struct VkReplayEngine {
     std::unordered_map<uint64_t, VkShaderModule> tap_inst_fs_cache;
     std::unordered_map<uint64_t, std::vector<uint32_t>> mod_spv_words;
     std::unordered_map<uint64_t, std::vector<uint32_t>> inline_mod_spv_words;
+    std::unordered_map<uint64_t, SmSpirvFsNormalInfo> tap_fs_normal_info;
+    SmReplayTapTemporalTracker tap_temporal_tracker;
+    std::vector<SmReplayTapEntityRef> tap_target_refs;
+    std::unordered_map<uint64_t, SmReplayTapEntityRef> tap_peel_refs;
     std::vector<VkShaderModule> tap_inst_patched_mods;
 
     struct TapCopyRec {
@@ -1481,6 +1485,15 @@ struct VkReplayEngine {
             }
         }
         if (!tap_cfg.dump_asset_catalog_path.empty()) asset_tag_active = true;
+        if (!tap_cfg.hide_keys_file.empty()) {
+            if (sm_replay_tap_load_hide_keys_file(tap_cfg.hide_keys_file, tap_cfg, &tap_peel_refs)) {
+                printf("[smrast_replay --tap] Loaded hide-keys file %s (ind=%zu vb0=%zu ib=%zu refs=%zu peel=%d)\n",
+                       tap_cfg.hide_keys_file.c_str(), tap_cfg.skip_ind.size(), tap_cfg.skip_vb0.size(),
+                       tap_cfg.skip_ib.size(), tap_peel_refs.size(), (int)tap_cfg.hide_peel_enabled);
+            } else {
+                fprintf(stderr, "[smrast_replay --tap] WARN: failed to load hide-keys file %s\n", tap_cfg.hide_keys_file.c_str());
+            }
+        }
     }
 
     const uint8_t* get_buf_cpu_bytes(uint64_t bid, size_t& out_avail) const {
@@ -3316,14 +3329,21 @@ struct VkReplayEngine {
         std::vector<uint8_t> spv;
         VkShaderModule sm = VK_NULL_HANDLE;
         if (!pf.empty() && zstd.read_file(pf, spv) && spv.size() >= 20) {
+            uint64_t sh = 0ull;
             if (tap_cfg.enabled) {
-                inline_mod_spv_hash[k] = sm_replay_tap_hash_spv(reinterpret_cast<const uint32_t*>(spv.data()), spv.size() / 4u);
+                sh = sm_replay_tap_hash_spv(reinterpret_cast<const uint32_t*>(spv.data()), spv.size() / 4u);
+                inline_mod_spv_hash[k] = sh;
             }
-            if (tap_cfg.inst_mrt_enabled) {
+            if (tap_cfg.inst_mrt_enabled || (tap_cfg.gbuf_enabled && sh != 0ull && tap_fs_normal_info.find(sh) == tap_fs_normal_info.end())) {
                 size_t nw = spv.size() / 4u;
                 std::vector<uint32_t> words(nw);
                 std::memcpy(words.data(), spv.data(), nw * 4u);
-                inline_mod_spv_words[k] = std::move(words);
+                if (tap_cfg.gbuf_enabled && sh != 0ull && tap_fs_normal_info.find(sh) == tap_fs_normal_info.end()) {
+                    tap_fs_normal_info[sh] = sm_spirv_detect_fs_normal_mrt(words);
+                }
+                if (tap_cfg.inst_mrt_enabled) {
+                    inline_mod_spv_words[k] = std::move(words);
+                }
             }
             VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, spv.size(), (const uint32_t*)spv.data()};
             CreateShaderModule(dev, &smci, nullptr, &sm);
@@ -4182,15 +4202,16 @@ struct VkReplayEngine {
         }
         uint32_t cwm0 = (!cbs.empty()) ? (uint32_t)cbs[0].colorWriteMask : 0xFu;
         const bool write_id_mrts = fs_patched && (any_blend_mask == 0u) && (cwm0 != 0u) &&
-                                   (vs_res.has_raw_inst_id || vs_res.has_l1_mat_idx || is_mesh_pipe || vbc > 0u);
+                                   (vs_res.has_raw_inst_id || vs_res.has_l1_mat_idx || vs_res.has_l2_pivot ||
+                                    vs_res.has_dual_mat || is_mesh_pipe || vbc > 0u);
         static const bool inst_dbg = (getenv("SMRAST_TAP_INST_DEBUG") && atoi(getenv("SMRAST_TAP_INST_DEBUG")) > 0);
         if (inst_dbg) {
-            fprintf(stderr, "[inst-dbg] rp=%u tag=%u nc=%u blend=0x%x cwm0=0x%x dw=%u dcmp=%u vbc=%u mesh=%d fs_ok=%d raw=%d mat=%d piv=%d -> wr=%d\n",
+            fprintf(stderr, "[inst-dbg] rp=%u tag=%u nc=%u blend=0x%x cwm0=0x%x dw=%u dcmp=%u vbc=%u mesh=%d fs_ok=%d raw=%d mat=%d piv=%d dual=%d wpos=%d -> wr=%d\n",
                     tap_frame.cur_rp_idx, pipe_tag, nc, any_blend_mask, cwm0,
                     hds ? (uint32_t)ds.depthWriteEnable : 9u, hds ? (uint32_t)ds.depthCompareOp : 9u,
                     vbc, (int)is_mesh_pipe, (int)fs_patched,
                     (int)vs_res.has_raw_inst_id, (int)vs_res.has_l1_mat_idx, (int)vs_res.has_l2_pivot,
-                    (int)write_id_mrts);
+                    (int)vs_res.has_dual_mat, (int)vs_res.has_world_pos, (int)write_id_mrts);
         }
         std::vector<VkPipelineColorBlendAttachmentState> ext_cbs(nc + 2u);
         for (uint32_t i = 0; i < nc; ++i) {
@@ -4504,11 +4525,13 @@ struct VkReplayEngine {
         // overwriting staging slots in-place across consecutive buckets so we dump the final complete GBuffer.
         const bool is_same_gbuf_bucket = (is_gbuf && same_primary_depth &&
                                           (rp.any_depth_write || rp.color_count >= tap_frame.id_target_max_cc));
-        if ((tap_cfg.id_pass_enabled || tap_cfg.auto_roi_enabled) && tap_frame.cur_dep_view != 0 &&
+        const bool need_id_pass_depth = (!tap_cfg.inst_mrt_enabled && (tap_cfg.id_pass_enabled || tap_cfg.auto_roi_enabled));
+        if (need_id_pass_depth && tap_frame.cur_dep_view != 0 &&
             (is_better_gbuf || is_same_gbuf_bucket)) {
             tap_copy_depth_for_id(cb, rp.rp_idx, rp.draw_count, rp.color_count, rp.is_dynamic,
                                   tap_frame.cur_dep_view, tap_frame.cur_dep_layout);
         } else if (is_better_gbuf && rp.dep_img_id != 0) {
+            tap_frame.id_target_rp = rp.rp_idx;
             tap_frame.id_target_dep_img_id = rp.dep_img_id;
             tap_frame.id_target_w = rp.width;
             tap_frame.id_target_h = rp.height;
@@ -6706,10 +6729,11 @@ struct VkReplayEngine {
         }
 
         // 2. Write Pass-1 staged GBuffer & Pre-UI planes (.bin + optional .ppm preview)
-        // Pre-decode matching RP depth buffer so sky pixels (depth == 0.0, LOAD_OP_DONT_CARE VRAM) are cleanly masked in GBuffer color previews.
+        // Pre-decode matching RP depth buffer so sky pixels (depth == 0.0, LOAD_OP_DONT_CARE VRAM) are cleanly masked in GBuffer color previews
+        // and reused by Step 3 (Entity-Tree Auto-ROI).
+        std::unordered_map<uint32_t, std::vector<float>> rp_depths;
+        std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> rp_depth_dims;
         if (tap_staging_ptr && !tap_frame.copies.empty()) {
-            std::unordered_map<uint32_t, std::vector<float>> rp_depths;
-            std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> rp_depth_dims;
             for (const auto& cr : tap_frame.copies) {
                 if (cr.att_idx == SM_REPLAY_TAP_ATT_DEPTH) {
                     std::vector<float> df;
@@ -6719,6 +6743,23 @@ struct VkReplayEngine {
                     }
                 }
             }
+            auto find_depth_mask = [&](uint32_t rp_idx, uint32_t cw, uint32_t ch) -> const float* {
+                auto dit = rp_depths.find(rp_idx);
+                auto dimit = rp_depth_dims.find(rp_idx);
+                if (dit != rp_depths.end() && dimit != rp_depth_dims.end() &&
+                    dimit->second.first == cw && dimit->second.second == ch) {
+                    return dit->second.data();
+                }
+                for (const auto& kv : rp_depth_dims) {
+                    if (kv.second.first == cw && kv.second.second == ch) {
+                        return rp_depths[kv.first].data();
+                    }
+                }
+                return nullptr;
+            };
+            std::unordered_set<uint32_t> gbuf_copy_rps;
+            uint32_t gbuf_color_cnt = 0u;
+            uint32_t gbuf_color_fmts[SM_REPLAY_TAP_MAX_MRT]{};
             for (const auto& cr : tap_frame.copies) {
                 const uint8_t* ptr = tap_staging_ptr + cr.staging_off;
                 char bpath[512];
@@ -6726,28 +6767,69 @@ struct VkReplayEngine {
                          tap_dir.c_str(), (unsigned long long)fid, cr.rp_idx, cr.tag.c_str(), (unsigned)cr.fmt);
                 SmReplayTapFileHeader hdr{SM_REPLAY_TAP_MAGIC, fid, cr.rp_idx, cr.att_idx, cr.w, cr.h, (uint32_t)cr.fmt, cr.bpp};
                 sm_replay_tap_write_bin(bpath, hdr, ptr, (size_t)cr.bytes);
+                if (cr.att_idx < SM_REPLAY_TAP_MAX_MRT) {
+                    gbuf_copy_rps.insert(cr.rp_idx);
+                    if (cr.att_idx + 1u > gbuf_color_cnt) gbuf_color_cnt = cr.att_idx + 1u;
+                    gbuf_color_fmts[cr.att_idx] = (uint32_t)cr.fmt;
+                }
                 if (tap_cfg.export_previews) {
                     char ppath[512];
                     snprintf(ppath, sizeof(ppath), "%s/f%06llu_rp%03u_%s.ppm",
                              tap_dir.c_str(), (unsigned long long)fid, cr.rp_idx, cr.tag.c_str());
-                    const float* depth_mask = nullptr;
-                    if (cr.att_idx < SM_REPLAY_TAP_MAX_MRT) {
-                        auto dit = rp_depths.find(cr.rp_idx);
-                        auto dimit = rp_depth_dims.find(cr.rp_idx);
-                        if (dit != rp_depths.end() && dimit != rp_depth_dims.end() &&
-                            dimit->second.first == cr.w && dimit->second.second == cr.h) {
-                            depth_mask = dit->second.data();
-                        } else {
-                            // Fallback: match any primary depth copy of identical resolution
-                            for (const auto& kv : rp_depth_dims) {
-                                if (kv.second.first == cr.w && kv.second.second == cr.h) {
-                                    depth_mask = rp_depths[kv.first].data();
-                                    break;
-                                }
+                    const float* depth_mask = (cr.att_idx < SM_REPLAY_TAP_MAX_MRT) ? find_depth_mask(cr.rp_idx, cr.w, cr.h) : nullptr;
+                    sm_replay_tap_write_preview_ppm(ppath, cr.w, cr.h, (uint32_t)cr.fmt, cr.att_idx, ptr, (size_t)cr.bytes, depth_mask);
+                }
+            }
+
+            // Universal SPIR-V IR GBuffer Normal MRT Auto-Detection:
+            // Vote across all GBuffer FS draws, rejecting packed nonlinear velocity attachments!
+            if (tap_cfg.gbuf_enabled && gbuf_color_cnt > 0u && !tap_fs_normal_info.empty()) {
+                uint32_t normal_votes[SM_REPLAY_TAP_MAX_MRT]{};
+                uint32_t vel_votes[SM_REPLAY_TAP_MAX_MRT]{};
+                std::unordered_set<uint32_t> primary_gbuf_rps = gbuf_copy_rps;
+                for (const auto& rpl : tap_frame.rps) {
+                    if (sm_replay_tap_is_gbuf_candidate(rpl, tap_cfg)) primary_gbuf_rps.insert(rpl.rp_idx);
+                }
+                for (const auto& d : tap_frame.draws) {
+                    if (!primary_gbuf_rps.count(d.rp_idx) || d.fs_hash == 0ull) continue;
+                    auto fit = tap_fs_normal_info.find(d.fs_hash);
+                    if (fit == tap_fs_normal_info.end()) continue;
+                    const auto& ni = fit->second;
+                    if (ni.normal_loc >= 0 && ni.normal_loc < (int32_t)SM_REPLAY_TAP_MAX_MRT) {
+                        normal_votes[ni.normal_loc]++;
+                    }
+                    for (uint32_t k = 0; k < SM_REPLAY_TAP_MAX_MRT; ++k) {
+                        if (ni.is_packed_velocity[k]) vel_votes[k]++;
+                    }
+                }
+                int32_t best_norm_att = -1;
+                uint32_t best_norm_v = 0u;
+                for (uint32_t k = 0; k < gbuf_color_cnt && k < SM_REPLAY_TAP_MAX_MRT; ++k) {
+                    if (normal_votes[k] > best_norm_v && normal_votes[k] > vel_votes[k]) {
+                        best_norm_v = normal_votes[k];
+                        best_norm_att = (int32_t)k;
+                    }
+                }
+                char mpath[512];
+                snprintf(mpath, sizeof(mpath), "%s/f%06llu_gbuf_meta.json", tap_dir.c_str(), (unsigned long long)fid);
+                sm_replay_tap_write_gbuf_meta_json(mpath, fid, best_norm_att, normal_votes, vel_votes, gbuf_color_cnt, gbuf_color_fmts);
+                if (best_norm_att >= 0) {
+                    for (const auto& cr : tap_frame.copies) {
+                        if ((int32_t)cr.att_idx == best_norm_att) {
+                            const uint8_t* ptr = tap_staging_ptr + cr.staging_off;
+                            char npath[512];
+                            snprintf(npath, sizeof(npath), "%s/f%06llu_gbuf_normal_fmt%u.bin",
+                                     tap_dir.c_str(), (unsigned long long)fid, (unsigned)cr.fmt);
+                            SmReplayTapFileHeader nhdr{SM_REPLAY_TAP_MAGIC, fid, cr.rp_idx, cr.att_idx, cr.w, cr.h, (uint32_t)cr.fmt, cr.bpp};
+                            sm_replay_tap_write_bin(npath, nhdr, ptr, (size_t)cr.bytes);
+                            if (tap_cfg.export_previews) {
+                                snprintf(npath, sizeof(npath), "%s/f%06llu_gbuf_normal.ppm", tap_dir.c_str(), (unsigned long long)fid);
+                                const float* dm = find_depth_mask(cr.rp_idx, cr.w, cr.h);
+                                sm_replay_tap_write_preview_ppm(npath, cr.w, cr.h, (uint32_t)cr.fmt, cr.att_idx, ptr, (size_t)cr.bytes, dm);
                             }
+                            break;
                         }
                     }
-                    sm_replay_tap_write_preview_ppm(ppath, cr.w, cr.h, (uint32_t)cr.fmt, cr.att_idx, ptr, (size_t)cr.bytes, depth_mask);
                 }
             }
         }
@@ -6805,33 +6887,125 @@ struct VkReplayEngine {
                     tap_inst_w, tap_inst_h, (uint32_t)VK_FORMAT_R32_UINT, 4u};
                 sm_replay_tap_write_bin(bpath, dhdr, draw_ids.data(), px_cnt * sizeof(uint32_t));
 
-                if (tap_cfg.export_previews) {
-                    snprintf(bpath, sizeof(bpath), "%s/f%06llu_hw_inst.ppm", tap_dir.c_str(), (unsigned long long)fid);
-                    sm_replay_tap_write_hw_inst_ppm(bpath, tap_inst_w, tap_inst_h, inst_u32, draw_ids.data(), tap_frame.draws);
-                }
-
-                // Locked-Key exact player mask directly from single-pass draw_ids!
-                const bool has_locked_keys = !tap_cfg.skip_draws.empty() || !tap_cfg.skip_fs.empty() || !tap_cfg.skip_vs.empty() ||
-                                             !tap_cfg.skip_vb0.empty() || !tap_cfg.skip_ib.empty() || !tap_cfg.skip_ind.empty();
-                if (has_locked_keys) {
-                    std::vector<uint8_t> mask_u8;
-                    size_t sel_d = 0u, sel_p = 0u;
-                    sm_replay_tap_build_locked_mask(draw_ids.data(), px_cnt, tap_frame.draws, tap_cfg, mask_u8, sel_d, sel_p);
-                    if (mask_u8.size() == px_cnt) {
-                        snprintf(bpath, sizeof(bpath), "%s/f%06llu_player_mask.bin", tap_dir.c_str(), (unsigned long long)fid);
-                        SmReplayTapFileHeader mhdr{SM_REPLAY_TAP_MAGIC, fid, 0u, SM_REPLAY_TAP_ATT_MASK,
-                            tap_inst_w, tap_inst_h, (uint32_t)VK_FORMAT_R8_UNORM, 1u};
-                        sm_replay_tap_write_bin(bpath, mhdr, mask_u8.data(), mask_u8.size());
-                        if (tap_cfg.export_previews) {
-                            snprintf(bpath, sizeof(bpath), "%s/f%06llu_player_mask.ppm", tap_dir.c_str(), (unsigned long long)fid);
-                            sm_replay_tap_write_preview_ppm(bpath, tap_inst_w, tap_inst_h, (uint32_t)VK_FORMAT_R8_UNORM,
-                                                            SM_REPLAY_TAP_ATT_MASK, mask_u8.data(), mask_u8.size());
-                        }
+                // Pure-Transform-Provenance Entity Tree + O(1) H_prev->H_cur Temporal Chain (zero CV!)
+                const float* inst_depth_f32 = nullptr;
+                for (const auto& kv : rp_depth_dims) {
+                    if (kv.second.first == tap_inst_w && kv.second.second == tap_inst_h) {
+                        inst_depth_f32 = rp_depths[kv.first].data();
+                        break;
                     }
                 }
-                printf("[smrast_replay --tap] Inline-Inst-MRT f%06llu: rps=%u draws=%llu pipes=%llu ok/%llu fail (%ux%u)\n",
+                const bool has_locked_keys = !tap_cfg.skip_draws.empty() || !tap_cfg.skip_fs.empty() || !tap_cfg.skip_vs.empty() ||
+                                             !tap_cfg.skip_vb0.empty() || !tap_cfg.skip_ib.empty() || !tap_cfg.skip_ind.empty();
+                std::vector<uint64_t> entity_uids;
+                std::vector<uint8_t> auto_mask_u8;
+                SmReplayTapEntityResolveResult eres = tap_temporal_tracker.resolve_frame(
+                    tap_inst_w, tap_inst_h, inst_u32, draw_ids.data(), tap_frame.draws, entity_uids,
+                    inst_depth_f32,
+                    (!has_locked_keys && tap_cfg.auto_roi_enabled) ? &tap_cfg : nullptr,
+                    (!has_locked_keys && tap_cfg.auto_roi_enabled) ? &auto_mask_u8 : nullptr,
+                    (!has_locked_keys && tap_cfg.auto_roi_enabled) ? &tap_frame.auto_skip_draws : nullptr,
+                    (!has_locked_keys && tap_cfg.auto_roi_enabled) ? &tap_frame.auto_skip_ind : nullptr,
+                    (!has_locked_keys && tap_cfg.auto_roi_enabled) ? &tap_frame.auto_skip_vb0 : nullptr);
+
+                if (tap_cfg.export_previews) {
+                    snprintf(bpath, sizeof(bpath), "%s/f%06llu_hw_inst.ppm", tap_dir.c_str(), (unsigned long long)fid);
+                    sm_replay_tap_write_entity_ppm(bpath, tap_inst_w, tap_inst_h, entity_uids.data());
+                }
+
+                // Export exact player mask (explicit locked keys OR universal Entity-Tree Auto-ROI)
+                std::vector<uint8_t> mask_u8;
+                if (tap_cfg.hide_peel_enabled && !tap_cfg.hide_keys_file.empty()) {
+                    auto rit = tap_peel_refs.find(fid);
+                    if (rit != tap_peel_refs.end()) {
+                        size_t exposed_px = 0u;
+                        size_t added = sm_replay_tap_peel_exposed_draws(
+                            tap_inst_w, tap_inst_h, inst_u32, draw_ids.data(), tap_frame.draws,
+                            rit->second, tap_cfg.skip_ind, tap_cfg.skip_vb0, tap_cfg.skip_ib, &exposed_px);
+                        printf("[smrast_replay --tap] Peel f%06llu: exposed_px=%zu added_keys=%zu total_ind=%zu total_vb0=%zu\n",
+                               (unsigned long long)fid, exposed_px, added, tap_cfg.skip_ind.size(), tap_cfg.skip_vb0.size());
+                        if (added > 0u) {
+                            if (FILE* kf = fopen(tap_cfg.hide_keys_file.c_str(), "w")) {
+                                auto dump_hex_set = [&](const char* label, const std::unordered_set<uint64_t>& s) {
+                                    fprintf(kf, "%s=", label);
+                                    bool first = true;
+                                    for (uint64_t v : s) {
+                                        fprintf(kf, "%s%016llx", first ? "" : ",", (unsigned long long)v);
+                                        first = false;
+                                    }
+                                    fputc('\n', kf);
+                                };
+                                dump_hex_set("ind", tap_cfg.skip_ind);
+                                dump_hex_set("vb0", tap_cfg.skip_vb0);
+                                dump_hex_set("ib", tap_cfg.skip_ib);
+                                for (const auto& kv : tap_peel_refs) {
+                                    const auto& r = kv.second;
+                                    fprintf(kf, "ref=%llu:%08x:%d,%d,%d:%d\n",
+                                            (unsigned long long)r.frame_id, r.h_cur,
+                                            (int)r.px_cm, (int)r.py_cm, (int)r.pz_cm, (int)r.has_pos);
+                                }
+                                fclose(kf);
+                            }
+                        }
+                    }
+                } else if (has_locked_keys) {
+                    size_t sel_d = 0u, sel_p = 0u;
+                    sm_replay_tap_build_locked_mask(draw_ids.data(), px_cnt, tap_frame.draws, tap_cfg, mask_u8, sel_d, sel_p);
+                } else if (tap_cfg.auto_roi_enabled && auto_mask_u8.size() == px_cnt) {
+                    mask_u8 = std::move(auto_mask_u8);
+                    if (eres.target_root_hcur != 0u) {
+                        SmReplayTapEntityRef r{};
+                        r.frame_id = fid;
+                        r.h_cur = eres.target_root_hcur;
+                        r.px_cm = eres.target_root_px_cm;
+                        r.py_cm = eres.target_root_py_cm;
+                        r.pz_cm = eres.target_root_pz_cm;
+                        r.has_pos = eres.target_root_has_pos;
+                        tap_target_refs.push_back(r);
+                    }
+                    // Persist auto-discovered exclusive hide keys + per-frame root M_cur refs for zero-manual-config Pass-2 peel & hide!
+                    char kpath[512];
+                    snprintf(kpath, sizeof(kpath), "%s/target_entity_hide_keys.txt", tap_dir.c_str());
+                    if (FILE* kf = fopen(kpath, "w")) {
+                        auto dump_hex_set = [&](const char* label, const std::unordered_set<uint64_t>& s) {
+                            fprintf(kf, "%s=", label);
+                            bool first = true;
+                            for (uint64_t v : s) {
+                                fprintf(kf, "%s%016llx", first ? "" : ",", (unsigned long long)v);
+                                first = false;
+                            }
+                            fputc('\n', kf);
+                        };
+                        fprintf(kf, "target_entity_uid=%016llx\n", (unsigned long long)eres.target_entity_uid);
+                        dump_hex_set("ind", tap_temporal_tracker.accumulated_target_ind_keys());
+                        dump_hex_set("vb0", tap_temporal_tracker.accumulated_target_vb0_keys());
+                        dump_hex_set("ib", tap_temporal_tracker.accumulated_target_ib_keys());
+                        dump_hex_set("shared_ind", tap_temporal_tracker.accumulated_shared_ind_keys());
+                        for (const auto& r : tap_target_refs) {
+                            fprintf(kf, "ref=%llu:%08x:%d,%d,%d:%d\n",
+                                    (unsigned long long)r.frame_id, r.h_cur,
+                                    (int)r.px_cm, (int)r.py_cm, (int)r.pz_cm, (int)r.has_pos);
+                        }
+                        fclose(kf);
+                    }
+                }
+                if (mask_u8.size() == px_cnt) {
+                    snprintf(bpath, sizeof(bpath), "%s/f%06llu_player_mask.bin", tap_dir.c_str(), (unsigned long long)fid);
+                    SmReplayTapFileHeader mhdr{SM_REPLAY_TAP_MAGIC, fid, 0u, SM_REPLAY_TAP_ATT_MASK,
+                        tap_inst_w, tap_inst_h, (uint32_t)VK_FORMAT_R8_UNORM, 1u};
+                    sm_replay_tap_write_bin(bpath, mhdr, mask_u8.data(), mask_u8.size());
+                    if (tap_cfg.export_previews) {
+                        snprintf(bpath, sizeof(bpath), "%s/f%06llu_player_mask.ppm", tap_dir.c_str(), (unsigned long long)fid);
+                        sm_replay_tap_write_preview_ppm(bpath, tap_inst_w, tap_inst_h, (uint32_t)VK_FORMAT_R8_UNORM,
+                                                        SM_REPLAY_TAP_ATT_MASK, mask_u8.data(), mask_u8.size());
+                    }
+                }
+                printf("[smrast_replay --tap] Inline-Inst-MRT f%06llu: rps=%u draws=%llu pipes=%llu/%llu raw=%zu ent=%zu chain=%zu sock=%zu tgt=%016llx(%zu px, excl=%zu, shared=%zu) (%ux%u)\n",
                        (unsigned long long)fid, tap_frame.inline_id_rps, (unsigned long long)tap_frame.inline_id_draws,
                        (unsigned long long)tap_frame.id_pipes_ok, (unsigned long long)tap_frame.id_pipes_fail,
+                       eres.unique_raw_nodes, eres.unique_entities, eres.chained_dual_mat, eres.socket_attached,
+                       (unsigned long long)eres.target_entity_uid, eres.target_pixels,
+                       eres.target_exclusive_draws, eres.target_shared_draws,
                        tap_inst_w, tap_inst_h);
                 fflush(stdout);
             }
@@ -7773,16 +7947,20 @@ struct VkReplayEngine {
                     if (!pf.empty() && zstd.read_file(pf, spv) && spv.size() >= 20) {
                         uint64_t skey = h0 ^ (h1 * 0x9E3779B97F4A7C15ull);
                         mod_spv_key[mid] = skey;
+                        uint64_t sh = 0ull;
                         if (tap_cfg.enabled) {
-                            uint64_t sh = sm_replay_tap_hash_spv(reinterpret_cast<const uint32_t*>(spv.data()), spv.size() / 4u);
+                            sh = sm_replay_tap_hash_spv(reinterpret_cast<const uint32_t*>(spv.data()), spv.size() / 4u);
                             mod_spv_hash[mid] = sh;
                             inline_mod_spv_hash[skey] = sh;
                         }
-                        if (tap_cfg.inst_mrt_enabled) {
-                            if (inline_mod_spv_words.find(skey) == inline_mod_spv_words.end()) {
-                                size_t nw = spv.size() / 4u;
-                                std::vector<uint32_t> words(nw);
-                                std::memcpy(words.data(), spv.data(), nw * 4u);
+                        if (tap_cfg.inst_mrt_enabled || (tap_cfg.gbuf_enabled && sh != 0ull && tap_fs_normal_info.find(sh) == tap_fs_normal_info.end())) {
+                            size_t nw = spv.size() / 4u;
+                            std::vector<uint32_t> words(nw);
+                            std::memcpy(words.data(), spv.data(), nw * 4u);
+                            if (tap_cfg.gbuf_enabled && sh != 0ull && tap_fs_normal_info.find(sh) == tap_fs_normal_info.end()) {
+                                tap_fs_normal_info[sh] = sm_spirv_detect_fs_normal_mrt(words);
+                            }
+                            if (tap_cfg.inst_mrt_enabled && inline_mod_spv_words.find(skey) == inline_mod_spv_words.end()) {
                                 inline_mod_spv_words[skey] = std::move(words);
                             }
                         }
@@ -9173,6 +9351,19 @@ int main(int argc, char** argv) {
         else if (strcmp(argv[i], "--tap-hide-ind") == 0 && i + 1 < argc) {
             sm_replay_tap_parse_hex_csv(argv[++i], tap_cfg.skip_ind);
             tap_cfg.dual_hide_enabled = true; tap_cfg.enabled = true;
+        }
+        else if (strcmp(argv[i], "--tap-hide-keys-file") == 0 && i + 1 < argc) {
+            tap_cfg.hide_keys_file = argv[++i];
+            tap_cfg.enabled = true;
+        }
+        else if (strcmp(argv[i], "--tap-hide-peel") == 0 && i + 1 < argc) {
+            tap_cfg.hide_keys_file = argv[++i];
+            tap_cfg.hide_peel_enabled = true;
+            tap_cfg.hide_continuous = true;
+            tap_cfg.inst_mrt_enabled = true;
+            tap_cfg.mask_only = true;
+            tap_cfg.dual_hide_enabled = false;
+            tap_cfg.enabled = true;
         }
         else if (strcmp(argv[i], "--tap-hide-continuous") == 0) {
             tap_cfg.hide_continuous = true; tap_cfg.dual_hide_enabled = false; tap_cfg.enabled = true;

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -83,6 +84,10 @@ struct SmReplayTapConfig {
     std::unordered_set<uint64_t> skip_vb0;
     std::unordered_set<uint64_t> skip_ib;
     std::unordered_set<uint64_t> skip_ind;
+
+    // Universal occluded inner-mesh closure (reads/updates target_entity_hide_keys.txt)
+    std::string hide_keys_file;
+    bool hide_peel_enabled = false;
 };
 
 struct SmReplayTapRpLog {
@@ -198,8 +203,116 @@ bool sm_replay_tap_write_hw_inst_ppm(const std::string& path,
                                      const uint32_t* inst_rgba32,
                                      const uint32_t* draw_ids,
                                      const std::vector<SmReplayTapDrawMeta>& draws);
+bool sm_replay_tap_write_entity_ppm(const std::string& path,
+                                    uint32_t width, uint32_t height,
+                                    const uint64_t* entity_uids);
+bool sm_replay_tap_write_gbuf_meta_json(const std::string& path,
+                                        uint64_t frame_id,
+                                        int32_t normal_att,
+                                        const uint32_t normal_votes[SM_REPLAY_TAP_MAX_MRT],
+                                        const uint32_t vel_votes[SM_REPLAY_TAP_MAX_MRT],
+                                        uint32_t color_count,
+                                        const uint32_t color_fmts[SM_REPLAY_TAP_MAX_MRT]);
 bool sm_replay_tap_write_preview_ppm(const std::string& path,
                                      uint32_t width, uint32_t height,
                                      uint32_t vk_format, uint32_t att_idx,
                                      const void* data, size_t bytes,
                                      const float* opt_depth_f32 = nullptr);
+
+// ============================================================================
+// Universal Pure-Transform-Provenance Entity Tree & O(1) Temporal Tracker
+//
+// Zero CV, zero optical flow, zero pixel-overlap matching, zero per-game hacks.
+// Operates strictly on the 128-bit hardware Inst-MRT uvec4(h_cur, h_prev, pos_xy, pos_z|flags|tag):
+//   1. Level-1 Entity Merge: draws sharing bit-identical world transform M_cur merge into one entity.
+//   2. O(1) Temporal Chain:  dual-matrix instances inherit UID via exact H_prev(t) === H_cur(t-1),
+//      handling arbitrary multi-instance array swaps (e.g. did=216) with zero flicker.
+//   3. Level-2 Rigid Bone-Socket Tree: small single-draw attachments within 35 cm of a multi-part
+//      articulated root (e.g. head hairpin, held weapon) attach deterministically to their parent UID.
+//   4. Entity-Tree Auto-ROI: locks onto the dominant foreground entity UID once and tracks it across
+//      all subsequent frames purely by transform provenance, producing pixel-exact masks & hide keys.
+// ============================================================================
+struct SmReplayTapEntityResolveResult {
+    size_t   unique_raw_nodes       = 0;
+    size_t   unique_entities        = 0;
+    size_t   chained_dual_mat       = 0;
+    size_t   socket_attached        = 0;
+    uint64_t target_entity_uid      = 0;
+    uint32_t target_root_hcur       = 0;
+    int16_t  target_root_px_cm      = 0;
+    int16_t  target_root_py_cm      = 0;
+    int16_t  target_root_pz_cm      = 0;
+    bool     target_root_has_pos    = false;
+    size_t   target_pixels          = 0;
+    size_t   target_exclusive_draws = 0;
+    size_t   target_shared_draws    = 0;
+};
+
+struct SmReplayTapEntityRef {
+    uint64_t frame_id = 0ull;
+    uint32_t h_cur    = 0u;
+    int16_t  px_cm    = 0;
+    int16_t  py_cm    = 0;
+    int16_t  pz_cm    = 0;
+    bool     has_pos  = false;
+};
+
+bool sm_replay_tap_load_hide_keys_file(const std::string& path,
+                                       SmReplayTapConfig& cfg,
+                                       std::unordered_map<uint64_t, SmReplayTapEntityRef>* out_refs = nullptr);
+
+size_t sm_replay_tap_peel_exposed_draws(uint32_t width, uint32_t height,
+                                        const uint32_t* inst_rgba32,
+                                        const uint32_t* draw_ids,
+                                        const std::vector<SmReplayTapDrawMeta>& draws,
+                                        const SmReplayTapEntityRef& ref,
+                                        std::unordered_set<uint64_t>& io_ind_keys,
+                                        std::unordered_set<uint64_t>& io_vb0_keys,
+                                        std::unordered_set<uint64_t>& io_ib_keys,
+                                        size_t* out_exposed_px = nullptr);
+
+class SmReplayTapTemporalTracker {
+public:
+    void reset();
+
+    SmReplayTapEntityResolveResult resolve_frame(
+        uint32_t width, uint32_t height,
+        const uint32_t* inst_rgba32,
+        const uint32_t* draw_ids,
+        const std::vector<SmReplayTapDrawMeta>& draws,
+        std::vector<uint64_t>& out_entity_uids,
+        const float* opt_depth_f32 = nullptr,
+        const SmReplayTapConfig* opt_roi_cfg = nullptr,
+        std::vector<uint8_t>* opt_out_mask_u8 = nullptr,
+        std::unordered_set<uint32_t>* opt_out_target_draws = nullptr,
+        std::unordered_set<uint64_t>* opt_out_target_ind_keys = nullptr,
+        std::unordered_set<uint64_t>* opt_out_target_vb0_keys = nullptr);
+
+    uint64_t locked_target_uid() const { return locked_target_uid_; }
+    const std::unordered_set<uint64_t>& accumulated_target_ind_keys() const { return accum_target_ind_keys_; }
+    const std::unordered_set<uint64_t>& accumulated_target_vb0_keys() const { return accum_target_vb0_keys_; }
+    const std::unordered_set<uint64_t>& accumulated_target_ib_keys()  const { return accum_target_ib_keys_;  }
+    const std::unordered_set<uint64_t>& accumulated_shared_ind_keys() const { return accum_shared_ind_keys_; }
+
+private:
+    uint64_t next_uid_seq_ = 1000001ull;
+    uint64_t locked_target_uid_ = 0ull;
+    uint32_t frame_idx_ = 0u;
+
+    // Frame t-1 -> frame t exact O(1) transform provenance table: H_cur(t-1) -> raw_uid
+    std::unordered_map<uint32_t, uint64_t> prev_hcur_to_uid_;
+    // Stationary dual-mat occlusion recovery: (h_cur, pos_xyz) -> raw_uid
+    std::unordered_map<uint64_t, uint64_t> static_dual_to_uid_;
+    // Exclusive single-draw occlusion recovery: stable_draw_key -> raw_uid
+    std::unordered_map<uint64_t, uint64_t> single_draw_to_uid_;
+    // Permanent Level-2 rigid bone-socket parent: child_raw_uid -> parent_raw_uid
+    std::unordered_map<uint64_t, uint64_t> socket_parent_;
+    // UIDs observed on birth without any multi-part parent within 35 cm (prevents passing-NPC false attachment)
+    std::unordered_set<uint64_t> independent_uids_;
+
+    // Accumulated across all resolved frames for clean Pass-2 hiding
+    std::unordered_set<uint64_t> accum_target_ind_keys_;
+    std::unordered_set<uint64_t> accum_target_vb0_keys_;
+    std::unordered_set<uint64_t> accum_target_ib_keys_;
+    std::unordered_set<uint64_t> accum_shared_ind_keys_;
+};
