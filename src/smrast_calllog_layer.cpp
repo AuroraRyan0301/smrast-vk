@@ -2907,7 +2907,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateDevice(
         int lv = atoi(ls);
         dd->lockstep = (lv != 0);
         dd->lockstep_submit = (lv >= 2);
-    } else if (const char* vf = getenv("SMRAST_VIRTUAL_FPS"); vf && atoi(vf) > 0) dd->lockstep = true;
+    } else if (!dd->mq_mode) {
+        if (const char* vf = getenv("SMRAST_VIRTUAL_FPS"); vf && atoi(vf) > 0) dd->lockstep = true;
+    }
     if (const char* ld = getenv("SMRAST_CALLLOG_LIVE_DUMP"); ld && *ld) dd->want_live_dump = true;
     if (ci->queueCreateInfoCount > 0 && ci->pQueueCreateInfos) dd->graphics_qfam = ci->pQueueCreateInfos[0].queueFamilyIndex;
 

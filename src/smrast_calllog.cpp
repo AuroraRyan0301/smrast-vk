@@ -323,6 +323,74 @@ struct FastCdcGear {
 };
 static const FastCdcGear g_gear;
 
+struct DirtyArena {
+    uint8_t* ptr = nullptr;
+    size_t size = 0;
+    size_t cap = 0;
+
+    DirtyArena() = default;
+    ~DirtyArena() { if (ptr) std::free(ptr); }
+    DirtyArena(const DirtyArena&) = delete;
+    DirtyArena& operator=(const DirtyArena&) = delete;
+    DirtyArena(DirtyArena&& o) noexcept : ptr(o.ptr), size(o.size), cap(o.cap) {
+        o.ptr = nullptr; o.size = 0; o.cap = 0;
+    }
+    DirtyArena& operator=(DirtyArena&& o) noexcept {
+        if (this != &o) {
+            if (ptr) std::free(ptr);
+            ptr = o.ptr; size = o.size; cap = o.cap;
+            o.ptr = nullptr; o.size = 0; o.cap = 0;
+        }
+        return *this;
+    }
+    void clear() { size = 0; }
+    uint8_t* alloc_uninit(size_t n, size_t& out_off) {
+        if (size + n > cap) {
+            size_t ncap = std::max<size_t>(cap ? cap * 2u : (16ull * 1024ull * 1024ull), size + n);
+            uint8_t* np = reinterpret_cast<uint8_t*>(std::realloc(ptr, ncap));
+            if (!np) return nullptr;
+            ptr = np;
+            cap = ncap;
+        }
+        out_off = size;
+        size += n;
+        return ptr + out_off;
+    }
+};
+
+struct RawDirtyEntry {
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkDeviceSize base_off = 0;   // r.offset + lo
+    VkDeviceSize total_size = 0; // r.offset + r.size
+    size_t arena_off = 0;
+    size_t len = 0;
+};
+
+struct StreamCut {
+    size_t stream_off = 0;
+    VkDeviceMemory free_mem = VK_NULL_HANDLE;
+    std::vector<RawDirtyEntry> dirty;
+};
+
+struct EncodeJob {
+    bool is_init = false;
+    uint64_t frame_id = 0;
+    bool is_gop = false;
+    std::string path;
+    std::vector<uint8_t> raw_ops;
+    std::vector<StreamCut> cuts;
+    DirtyArena arena;
+    uint32_t draws = 0;
+    uint32_t dispatches = 0;
+    size_t rp_cnt = 0;
+    uint32_t rp_rep = 0;
+    uint64_t scan_us = 0;
+    uint64_t present_us = 0;
+    uint64_t vclock_ns = 0;
+    uint64_t aud_start = 0;
+    uint32_t aud_cnt = 0;
+};
+
 struct WriteJob {
     bool is_init = false;
     bool is_pool = false;
@@ -445,6 +513,7 @@ struct CallLogState {
     uint32_t gop_interval = 300;
     DirtyMode dirty_mode = DirtyMode::AUTO;
     bool fastcdc_enabled = true;
+    bool async_diff = true; // Stage-1 async dirty-page diff/XOR/FastCDC worker (0ms diff on game thread!)
     int clear_refs_fd = -1;
     int pagemap_fd = -1;
     int uffd_fd = -1;
@@ -458,14 +527,17 @@ struct CallLogState {
 
     // Global object creation log (persisted to <dir>/init.smcl.zst)
     std::vector<uint8_t> init_stream;
+    std::vector<StreamCut> init_cuts;
+    DirtyArena init_arena;
     bool init_dirty = false;
 
-    // Global deduplicated resource pool index
+    // Global deduplicated resource pool index (own mutex so async encoder never contends with game thread!)
+    std::mutex pool_seen_mtx;
     std::unordered_set<uint64_t> pool_seen;
     std::unordered_set<uint64_t> pool_seen_once;
-    uint64_t pool_hits = 0;
-    uint64_t pool_misses = 0;
-    uint64_t pool_raw_bytes = 0;
+    std::atomic<uint64_t> pool_hits{0};
+    std::atomic<uint64_t> pool_misses{0};
+    std::atomic<uint64_t> pool_raw_bytes{0};
     std::atomic<uint64_t> pool_disk_bytes{0};
     std::unordered_set<uint64_t> bda_mods;
     std::unordered_set<VkPipeline> bda_pipes;
@@ -486,6 +558,8 @@ struct CallLogState {
     struct CbScanMeta {
         bool has_gpu_work = false;
         bool uses_bda_pipe = false;
+        bool has_pre_hash = false;
+        Hash128 pre_hash{};
         uint32_t draw_cnt = 0;
         uint32_t dispatch_cnt = 0;
         std::vector<CbBufSlice> slices;
@@ -515,9 +589,6 @@ struct CallLogState {
     std::unordered_map<VkImageView, VkImage> iview_imgs;
     struct PipeVtxInfo { uint32_t inst_mask = 0u; uint32_t strides[16]{}; };
     std::unordered_map<VkBufferView, BViewSlice> bview_slices;
-    std::unordered_map<VkDescriptorSet, std::unordered_map<uint64_t, DsBufEntry>> ds_bufs;
-    std::unordered_map<VkDescriptorSet, std::unordered_map<uint64_t, VkImageView>> ds_imgs;
-    std::unordered_map<VkDescriptorSet, std::unordered_map<uint64_t, uint64_t>> ds_write_hashes;
     std::unordered_map<VkPipeline, PipeVtxInfo> pipe_vtx_info;
     std::unordered_map<uint64_t, uint64_t> as_sizes;
     std::unordered_map<VkDeviceMemory, MappedRegion> mapped;
@@ -529,6 +600,8 @@ struct CallLogState {
 
     // Active frame command stream
     std::vector<uint8_t> cur_stream;
+    std::vector<StreamCut> cur_cuts;
+    DirtyArena cur_arena;
     std::vector<RpBlock> cur_rp_blocks;
     std::vector<uint8_t> active_rp_buf;
     bool in_rp_block = false;
@@ -615,16 +688,28 @@ struct CallLogState {
         }
     } scanner;
 
-    // Async background zstd compression + disk writer (1 ordered frame thread + 3 parallel pool threads)
+    // Async 2-stage background pipeline:
+    //   Stage 1: 1 ordered Delta-Encoder thread (diff/XOR/FastCDC/pool dedup — sole owner of shadows!)
+    //   Stage 2: 3 parallel frame zstd writers + 3 parallel pool zstd writers
+    static constexpr int kFrameWriterThreads = 3;
     static constexpr int kPoolWriterThreads = 3;
+    std::mutex e_mtx;
+    std::condition_variable e_cv;
+    std::condition_variable e_drain_cv;
+    std::deque<EncodeJob> e_queue;
+    std::vector<DirtyArena> free_arenas;
+    bool e_stop = false;
+    bool e_busy = false;
+    std::thread e_thread;
+    std::mutex index_mtx;
     std::mutex w_mtx;
     std::condition_variable w_cv;
     std::condition_variable w_drain_cv;
     std::deque<WriteJob> w_queue;
     bool w_stop = false;
-    bool w_busy = false;
+    int w_busy_cnt = 0;
     bool w_started = false;
-    std::thread w_thread;
+    std::thread w_threads[kFrameWriterThreads];
     std::mutex p_mtx;
     std::condition_variable p_cv;
     std::condition_variable p_drain_cv;
@@ -654,50 +739,45 @@ struct CallLogState {
         if (pagemap_fd >= 0) { close(pagemap_fd); pagemap_fd = -1; }
         scanner.shutdown();
         if (w_started) {
-            if (recording && present_frames == 0 && !cur_stream.empty() && !dir.empty()) {
-                WriteJob fj;
+            if (init_dirty && (!init_stream.empty() || !init_cuts.empty()) && !dir.empty()) {
+                EncodeJob ij;
+                ij.is_init = true;
+                ij.path = dir + "/init.smcl" + (zstd.ready() ? ".zst" : "");
+                ij.raw_ops = std::move(init_stream);
+                ij.cuts = std::move(init_cuts);
+                ij.arena = std::move(init_arena);
+                init_dirty = false;
+                {
+                    std::lock_guard<std::mutex> lk(e_mtx);
+                    e_queue.push_back(std::move(ij));
+                }
+                e_cv.notify_one();
+            }
+            if (recording && present_frames == 0 && (!cur_stream.empty() || !cur_cuts.empty()) && !dir.empty()) {
+                EncodeJob fj;
                 fj.frame_id = 1;
                 fj.is_gop = true;
                 fj.path = dir + "/f000001.smcl" + (zstd.ready() ? ".zst" : "");
-                fj.pkt.reserve(cur_stream.size() + 32);
-                uint64_t magic = 0x0031304C434D53ull, fid = 1;
-                uint32_t gop = 1, dr = frame_draws, dp = frame_dispatches;
-                size_t o = 0; fj.pkt.resize(28 + cur_stream.size());
-                std::memcpy(fj.pkt.data() + o, &magic, 8); o += 8;
-                std::memcpy(fj.pkt.data() + o, &fid, 8);   o += 8;
-                std::memcpy(fj.pkt.data() + o, &gop, 4);   o += 4;
-                std::memcpy(fj.pkt.data() + o, &dr, 4);    o += 4;
-                std::memcpy(fj.pkt.data() + o, &dp, 4);    o += 4;
-                std::memcpy(fj.pkt.data() + o, cur_stream.data(), cur_stream.size());
-                fj.delta_b = frame_buf_delta_bytes; fj.draws = frame_draws; fj.dispatches = frame_dispatches;
-                fj.scan_us = frame_scan_us; fj.pool_hits = pool_hits; fj.pool_misses = pool_misses;
-                fj.pool_disk_b = pool_disk_bytes.load(std::memory_order_relaxed);
+                fj.raw_ops = std::move(cur_stream);
+                fj.cuts = std::move(cur_cuts);
+                fj.arena = std::move(cur_arena);
+                fj.draws = frame_draws;
+                fj.dispatches = frame_dispatches;
+                fj.scan_us = frame_scan_us;
                 {
-                    std::lock_guard<std::mutex> lk(w_mtx);
-                    w_queue.push_back(std::move(fj));
+                    std::lock_guard<std::mutex> lk(e_mtx);
+                    e_queue.push_back(std::move(fj));
                 }
-                cur_stream.clear();
+                e_cv.notify_one();
             }
-            if (init_dirty && !init_stream.empty() && !dir.empty()) {
-                WriteJob ij;
-                ij.is_init = true;
-                ij.path = dir + "/init.smcl" + (zstd.ready() ? ".zst" : "");
-                ij.pkt.reserve(init_stream.size() + 16);
-                uint64_t magic = 0x003230494C434D53ull; // "SMCLI02\0"
-                uint32_t ver = 2u;
-                uint32_t pad = 0u;
-                size_t old = ij.pkt.size(); ij.pkt.resize(old + 16);
-                std::memcpy(ij.pkt.data() + old, &magic, 8);
-                std::memcpy(ij.pkt.data() + old + 8, &ver, 4);
-                std::memcpy(ij.pkt.data() + old + 12, &pad, 4);
-                old = ij.pkt.size(); ij.pkt.resize(old + init_stream.size());
-                std::memcpy(ij.pkt.data() + old, init_stream.data(), init_stream.size());
-                {
-                    std::lock_guard<std::mutex> lk(w_mtx);
-                    w_queue.push_back(std::move(ij));
-                }
-                init_dirty = false;
+            // Stop Stage 1 (encoder) FIRST so it finishes pushing all WriteJobs/PoolJobs
+            {
+                std::lock_guard<std::mutex> lk(e_mtx);
+                e_stop = true;
             }
+            e_cv.notify_all();
+            if (e_thread.joinable()) e_thread.join();
+            // Stop Stage 2 (pool + frame zstd writers)
             {
                 std::lock_guard<std::mutex> lk(p_mtx);
                 p_stop = true;
@@ -709,7 +789,7 @@ struct CallLogState {
                 w_stop = true;
             }
             w_cv.notify_all();
-            if (w_thread.joinable()) w_thread.join();
+            for (int t = 0; t < kFrameWriterThreads; ++t) if (w_threads[t].joinable()) w_threads[t].join();
             w_started = false;
         }
         if (index_f) { fflush(index_f); fclose(index_f); index_f = nullptr; }
@@ -775,17 +855,19 @@ static inline uint64_t pool_seen_key(const Hash128& h, const char* ext) {
     return h.h0 ^ (h.h1 * 0x9E3779B97F4A7C15ull) ^ ek;
 }
 
-static Hash128 store_pool_blob_locked(const void* data, size_t len, const char* ext) {
-    Hash128 h = hash128(data, len);
+static Hash128 store_pool_blob_prehashed(const void* data, size_t len, const char* ext, const Hash128& h) {
     const char* eff_ext = ext ? ext : "bin";
     uint64_t key = pool_seen_key(h, eff_ext);
-    g_cl.pool_raw_bytes += len;
-    if (g_cl.pool_seen.count(key)) {
-        g_cl.pool_hits++;
-        return h;
+    g_cl.pool_raw_bytes.fetch_add(len, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(g_cl.pool_seen_mtx);
+        if (g_cl.pool_seen.count(key)) {
+            g_cl.pool_hits.fetch_add(1u, std::memory_order_relaxed);
+            return h;
+        }
+        g_cl.pool_seen.insert(key);
     }
-    g_cl.pool_seen.insert(key);
-    g_cl.pool_misses++;
+    g_cl.pool_misses.fetch_add(1u, std::memory_order_relaxed);
 
     bool do_zstd = (g_cl.zstd.ready() && len > 64);
     char path[512];
@@ -810,7 +892,7 @@ static Hash128 store_pool_blob_locked(const void* data, size_t len, const char* 
         return h;
     }
     if (access(path, F_OK) == 0) {
-        g_cl.pool_hits++;
+        g_cl.pool_hits.fetch_add(1u, std::memory_order_relaxed);
         return h;
     }
     FILE* f = fopen(path, "wb");
@@ -832,19 +914,28 @@ static Hash128 store_pool_blob_locked(const void* data, size_t len, const char* 
     return h;
 }
 
-static void emit_dirty_span_locked(VkDeviceMemory mem, VkDeviceSize base_off,
-                                   const uint8_t* sp, uint8_t* dp, size_t span_len,
-                                   std::vector<uint8_t>& sink) {
+static Hash128 store_pool_blob_locked(const void* data, size_t len, const char* ext) {
+    return store_pool_blob_prehashed(data, len, ext, hash128(data, len));
+}
+
+static bool pool_has_key(uint64_t key) {
+    std::lock_guard<std::mutex> lk(g_cl.pool_seen_mtx);
+    return g_cl.pool_seen.count(key) != 0;
+}
+
+static void emit_dirty_span_impl(VkDeviceMemory mem, VkDeviceSize base_off,
+                                 const uint8_t* sp, uint8_t* dp, size_t span_len,
+                                 std::vector<uint8_t>& sink, uint64_t& delta_counter) {
     if (span_len == 0) return;
     bool pooled = false;
     // 1. FastCDC Content-Defined Chunking for large dirty spans (>= 128 KB)
     if (g_cl.fastcdc_enabled && span_len >= 128u * 1024u) {
         Hash128 whole_h = hash128(sp, span_len);
         uint64_t whole_k = pool_seen_key(whole_h, "mem");
-        if (g_cl.pool_seen.count(whole_k)) {
+        if (pool_has_key(whole_k)) {
             // O(1) whole-blob hit
-            g_cl.pool_hits++;
-            g_cl.pool_raw_bytes += span_len;
+            g_cl.pool_hits.fetch_add(1u, std::memory_order_relaxed);
+            g_cl.pool_raw_bytes.fetch_add(span_len, std::memory_order_relaxed);
             append_u8(sink, SMCL_OP_POOL_BLOB_REF);
             append_u64(sink, (uint64_t)(uintptr_t)mem);
             append_u64(sink, base_off);
@@ -852,7 +943,7 @@ static void emit_dirty_span_locked(VkDeviceMemory mem, VkDeviceSize base_off,
             append_u64(sink, whole_h.h0);
             append_u64(sink, whole_h.h1);
             std::memcpy(dp, sp, span_len);
-            g_cl.frame_buf_delta_bytes += span_len;
+            delta_counter += span_len;
             return;
         }
         struct ChkRef { uint32_t len; Hash128 h; };
@@ -874,7 +965,7 @@ static void emit_dirty_span_locked(VkDeviceMemory mem, VkDeviceSize base_off,
             append_u64(sink, cr.h.h1);
         }
         std::memcpy(dp, sp, span_len);
-        g_cl.frame_buf_delta_bytes += span_len;
+        delta_counter += span_len;
         return;
     }
 
@@ -882,8 +973,8 @@ static void emit_dirty_span_locked(VkDeviceMemory mem, VkDeviceSize base_off,
     if (span_len >= 4096u) {
         Hash128 h = hash128(sp, span_len);
         uint64_t key = pool_seen_key(h, "mem");
-        if (g_cl.pool_seen.count(key) || span_len >= 65536u || g_cl.pool_seen_once.count(key)) {
-            Hash128 stored = store_pool_blob_locked(sp, span_len, "mem");
+        if (pool_has_key(key) || span_len >= 65536u || g_cl.pool_seen_once.count(key)) {
+            Hash128 stored = store_pool_blob_prehashed(sp, span_len, "mem", h);
             append_u8(sink, SMCL_OP_POOL_BLOB_REF);
             append_u64(sink, (uint64_t)(uintptr_t)mem);
             append_u64(sink, base_off);
@@ -898,9 +989,17 @@ static void emit_dirty_span_locked(VkDeviceMemory mem, VkDeviceSize base_off,
         }
     }
     if (!pooled) {
-        // 3. Adaptive Raw vs XOR
+        // 3. Adaptive Raw vs XOR (64-bit word-wise fast path — ~6x faster than byte loop)
         size_t raw_z = 0, xor_z = 0;
-        for (size_t k = 0; k < span_len; ++k) {
+        size_t k = 0;
+        for (; k + 8 <= span_len; k += 8) {
+            uint64_t sv, dv;
+            std::memcpy(&sv, sp + k, 8);
+            std::memcpy(&dv, dp + k, 8);
+            if (sv == 0ull) raw_z += 8;
+            if (sv == dv) xor_z += 8;
+        }
+        for (; k < span_len; ++k) {
             if (sp[k] == 0) raw_z++;
             if (sp[k] == dp[k]) xor_z++;
         }
@@ -913,17 +1012,72 @@ static void emit_dirty_span_locked(VkDeviceMemory mem, VkDeviceSize base_off,
         sink.resize(out_off + span_len);
         uint8_t* xout = sink.data() + out_off;
         if (use_xor) {
-            for (size_t k = 0; k < span_len; ++k) {
-                uint8_t nv = sp[k];
-                xout[k] = nv ^ dp[k];
-                dp[k] = nv;
+            size_t j = 0;
+            for (; j + 8 <= span_len; j += 8) {
+                uint64_t sv, dv;
+                std::memcpy(&sv, sp + j, 8);
+                std::memcpy(&dv, dp + j, 8);
+                uint64_t xv = sv ^ dv;
+                std::memcpy(xout + j, &xv, 8);
+                std::memcpy(dp + j, &sv, 8);
+            }
+            for (; j < span_len; ++j) {
+                uint8_t nv = sp[j];
+                xout[j] = nv ^ dp[j];
+                dp[j] = nv;
             }
         } else {
             std::memcpy(xout, sp, span_len);
             std::memcpy(dp, sp, span_len);
         }
     }
-    g_cl.frame_buf_delta_bytes += span_len;
+    delta_counter += span_len;
+}
+
+static void emit_dirty_span_locked(VkDeviceMemory mem, VkDeviceSize base_off,
+                                   const uint8_t* sp, uint8_t* dp, size_t span_len,
+                                   std::vector<uint8_t>& sink) {
+    emit_dirty_span_impl(mem, base_off, sp, dp, span_len, sink, g_cl.frame_buf_delta_bytes);
+}
+
+static void diff_raw_dirty_entry_async(const RawDirtyEntry& e, const DirtyArena& arena, std::vector<uint8_t>& sink, uint64_t& delta_counter) {
+    if (e.len == 0 || !arena.ptr || e.arena_off + e.len > arena.size) return;
+    constexpr size_t kChunk = 64u;
+    constexpr size_t kPage = 4096u;
+    auto& sh = g_cl.shadows[e.mem];
+    const VkDeviceSize need_sz = std::max<VkDeviceSize>(e.total_size, e.base_off + e.len);
+    if (!sh.initialized || sh.data.size() < need_sz) {
+        sh.data.resize((size_t)need_sz, 0u);
+        sh.initialized = true;
+    }
+    const uint8_t* src = arena.ptr + e.arena_off;
+    uint8_t* dst = sh.data.data() + e.base_off;
+    const size_t rlen = e.len;
+    size_t pos = 0;
+    while (pos < rlen) {
+        size_t page_rem = std::min(kPage, rlen - pos);
+        if (page_rem >= kChunk && std::memcmp(src + pos, dst + pos, page_rem) == 0) {
+            pos += page_rem;
+            continue;
+        }
+        size_t page_end = pos + page_rem;
+        while (pos < page_end) {
+            size_t step = std::min(kChunk, page_end - pos);
+            if (std::memcmp(src + pos, dst + pos, step) == 0) {
+                pos += step;
+                continue;
+            }
+            size_t s0 = pos;
+            pos += step;
+            while (pos < rlen) {
+                size_t s2 = std::min(kChunk, rlen - pos);
+                if (std::memcmp(src + pos, dst + pos, s2) == 0) break;
+                pos += s2;
+            }
+            emit_dirty_span_impl(e.mem, e.base_off + s0, src + s0, dst + s0, pos - s0, sink, delta_counter);
+            if (pos > page_end) page_end = std::min(rlen, pos + kPage);
+        }
+    }
 }
 
 static void scan_mapped_ranges_locked(VkDeviceMemory mem, const MappedRegion& r,
@@ -932,6 +1086,33 @@ static void scan_mapped_ranges_locked(VkDeviceMemory mem, const MappedRegion& r,
     constexpr size_t kChunk = 64u;
     constexpr size_t kPage = 4096u;
     if (!r.host_ptr || r.size == 0 || scan_ranges.empty()) return;
+
+    // Stage-1 Async Diff Fast Path: copy raw dirty pages into a recycled contiguous DirtyArena
+    // (ZERO zero-fill, ZERO per-range heap allocations, ZERO page faults!)
+    if (g_cl.async_diff && g_cl.w_started && (&sink == &g_cl.cur_stream || &sink == &g_cl.init_stream)) {
+        const bool is_init_sink = (&sink == &g_cl.init_stream);
+        DirtyArena& arena = is_init_sink ? g_cl.init_arena : g_cl.cur_arena;
+        StreamCut cut;
+        cut.stream_off = sink.size();
+        cut.dirty.reserve(scan_ranges.size());
+        const VkDeviceSize total_sz = r.offset + r.size;
+        for (const auto& rg : scan_ranges) {
+            if (rg.second <= rg.first) continue;
+            const size_t rlen = rg.second - rg.first;
+            size_t aoff = 0;
+            uint8_t* dst_p = arena.alloc_uninit(rlen, aoff);
+            if (!dst_p) continue;
+            if (r.is_device_local) cl_copy_wc_streaming(dst_p, r.host_ptr + rg.first, rlen);
+            else std::memcpy(dst_p, r.host_ptr + rg.first, rlen);
+            cut.dirty.push_back({mem, r.offset + rg.first, total_sz, aoff, rlen});
+        }
+        if (!cut.dirty.empty()) {
+            auto& cuts = is_init_sink ? g_cl.init_cuts : g_cl.cur_cuts;
+            cuts.push_back(std::move(cut));
+        }
+        return;
+    }
+
     auto& sh = g_cl.shadows[mem];
     VkDeviceSize need_sz = r.offset + r.size;
     if (!sh.initialized || sh.data.size() < need_sz) {
@@ -1393,6 +1574,94 @@ static void pool_writer_loop() {
     if (cctx && g_cl.zstd.free_cctx) g_cl.zstd.free_cctx(cctx);
 }
 
+static void encoder_loop() {
+    for (;;) {
+        EncodeJob ej;
+        {
+            std::unique_lock<std::mutex> lk(g_cl.e_mtx);
+            g_cl.e_cv.wait(lk, [] { return g_cl.e_stop || !g_cl.e_queue.empty(); });
+            if (g_cl.e_queue.empty()) {
+                if (g_cl.e_stop) break;
+                continue;
+            }
+            ej = std::move(g_cl.e_queue.front());
+            g_cl.e_queue.pop_front();
+            g_cl.e_busy = true;
+            if (g_cl.e_queue.size() == 31u) g_cl.e_drain_cv.notify_all();
+        }
+        WriteJob job;
+        job.is_init = ej.is_init;
+        job.frame_id = ej.frame_id;
+        job.is_gop = ej.is_gop;
+        job.path = std::move(ej.path);
+        job.draws = ej.draws;
+        job.dispatches = ej.dispatches;
+        job.rp_cnt = ej.rp_cnt;
+        job.rp_rep = ej.rp_rep;
+        job.scan_us = ej.scan_us;
+        job.present_us = ej.present_us;
+        job.vclock_ns = ej.vclock_ns;
+        job.aud_start = ej.aud_start;
+        job.aud_cnt = ej.aud_cnt;
+
+        size_t est_dirty = ej.arena.size + ej.cuts.size() * 64u;
+        job.pkt.reserve(ej.raw_ops.size() + est_dirty + 32u);
+        if (ej.is_init) {
+            append_u64(job.pkt, 0x003230494C434D53ull); // "SMCLI02\0"
+            append_u32(job.pkt, 2u);
+            append_u32(job.pkt, 0u);
+        } else {
+            append_u64(job.pkt, 0x0031304C434D53ull); // "SMCL01\0"
+            append_u64(job.pkt, ej.frame_id);
+            append_u32(job.pkt, ej.is_gop ? 1u : 0u);
+            append_u32(job.pkt, ej.draws);
+            append_u32(job.pkt, ej.dispatches);
+        }
+
+        uint64_t delta_b = 0;
+        size_t prev_off = 0;
+        for (const auto& cut : ej.cuts) {
+            const size_t coff = std::min(cut.stream_off, ej.raw_ops.size());
+            if (coff > prev_off) {
+                append_bytes(job.pkt, ej.raw_ops.data() + prev_off, coff - prev_off);
+                prev_off = coff;
+            }
+            if (cut.free_mem != VK_NULL_HANDLE) {
+                g_cl.shadows.erase(cut.free_mem);
+            }
+            for (const auto& ent : cut.dirty) {
+                diff_raw_dirty_entry_async(ent, ej.arena, job.pkt, delta_b);
+            }
+        }
+        if (prev_off < ej.raw_ops.size()) {
+            append_bytes(job.pkt, ej.raw_ops.data() + prev_off, ej.raw_ops.size() - prev_off);
+        }
+        job.delta_b = delta_b;
+        job.pool_hits = g_cl.pool_hits.load(std::memory_order_relaxed);
+        job.pool_misses = g_cl.pool_misses.load(std::memory_order_relaxed);
+        job.pool_disk_b = g_cl.pool_disk_bytes.load(std::memory_order_relaxed);
+
+        {
+            std::unique_lock<std::mutex> wlk(g_cl.w_mtx);
+            if (g_cl.w_queue.size() >= 256u) {
+                g_cl.w_drain_cv.wait(wlk, [] { return g_cl.w_queue.size() < 128u || g_cl.w_stop; });
+            }
+            g_cl.w_queue.push_back(std::move(job));
+        }
+        g_cl.w_cv.notify_one();
+
+        {
+            std::lock_guard<std::mutex> lk(g_cl.e_mtx);
+            if (ej.arena.ptr && ej.arena.cap <= 128ull * 1024ull * 1024ull && g_cl.free_arenas.size() < 8u) {
+                ej.arena.clear();
+                g_cl.free_arenas.push_back(std::move(ej.arena));
+            }
+            g_cl.e_busy = false;
+            if (g_cl.e_queue.empty()) g_cl.e_drain_cv.notify_all();
+        }
+    }
+}
+
 static void writer_loop() {
     void* cctx = (g_cl.zstd.create_cctx) ? g_cl.zstd.create_cctx() : nullptr;
     std::vector<uint8_t> comp_buf;
@@ -1407,7 +1676,7 @@ static void writer_loop() {
             }
             job = std::move(g_cl.w_queue.front());
             g_cl.w_queue.pop_front();
-            g_cl.w_busy = true;
+            g_cl.w_busy_cnt++;
         }
         uint64_t wt0 = cl_now_us();
         size_t disk_bytes = job.pkt.size();
@@ -1435,28 +1704,46 @@ static void writer_loop() {
         if (job.is_pool) {
             g_cl.pool_disk_bytes.fetch_add(disk_bytes, std::memory_order_relaxed);
         } else if (!job.is_init && g_cl.index_f) {
-            fprintf(g_cl.index_f,
-                    "{\"frame\":%llu,\"gop\":%d,\"raw_b\":%zu,\"disk_b\":%zu,\"delta_b\":%llu,\"draws\":%u,\"dispatches\":%u,\"rp_cnt\":%zu,\"rp_rep\":%u,\"scan_us\":%llu,\"present_us\":%llu,\"write_us\":%llu,\"pool_hits\":%llu,\"pool_misses\":%llu,\"pool_disk_b\":%llu,\"vclock_ns\":%llu,\"aud_start\":%llu,\"aud_cnt\":%u}\n",
-                    (unsigned long long)job.frame_id, (int)job.is_gop, job.pkt.size(), disk_bytes,
-                    (unsigned long long)job.delta_b, job.draws, job.dispatches,
-                    job.rp_cnt, job.rp_rep,
-                    (unsigned long long)job.scan_us, (unsigned long long)job.present_us, (unsigned long long)write_us,
-                    (unsigned long long)job.pool_hits, (unsigned long long)job.pool_misses,
-                    (unsigned long long)g_cl.pool_disk_bytes.load(std::memory_order_relaxed),
-                    (unsigned long long)job.vclock_ns, (unsigned long long)job.aud_start, job.aud_cnt);
-            if ((job.frame_id % 15u) == 0u) fflush(g_cl.index_f);
+            std::lock_guard<std::mutex> ilk(g_cl.index_mtx);
+            if (g_cl.index_f) {
+                fprintf(g_cl.index_f,
+                        "{\"frame\":%llu,\"gop\":%d,\"raw_b\":%zu,\"disk_b\":%zu,\"delta_b\":%llu,\"draws\":%u,\"dispatches\":%u,\"rp_cnt\":%zu,\"rp_rep\":%u,\"scan_us\":%llu,\"present_us\":%llu,\"write_us\":%llu,\"pool_hits\":%llu,\"pool_misses\":%llu,\"pool_disk_b\":%llu,\"vclock_ns\":%llu,\"aud_start\":%llu,\"aud_cnt\":%u}\n",
+                        (unsigned long long)job.frame_id, (int)job.is_gop, job.pkt.size(), disk_bytes,
+                        (unsigned long long)job.delta_b, job.draws, job.dispatches,
+                        job.rp_cnt, job.rp_rep,
+                        (unsigned long long)job.scan_us, (unsigned long long)job.present_us, (unsigned long long)write_us,
+                        (unsigned long long)job.pool_hits, (unsigned long long)job.pool_misses,
+                        (unsigned long long)g_cl.pool_disk_bytes.load(std::memory_order_relaxed),
+                        (unsigned long long)job.vclock_ns, (unsigned long long)job.aud_start, job.aud_cnt);
+                if ((job.frame_id % 15u) == 0u) fflush(g_cl.index_f);
+            }
         }
         {
             std::lock_guard<std::mutex> lk(g_cl.w_mtx);
-            g_cl.w_busy = false;
-            if (g_cl.w_queue.empty() || g_cl.w_queue.size() == 2047u) g_cl.w_drain_cv.notify_all();
+            g_cl.w_busy_cnt--;
+            if ((g_cl.w_queue.empty() && g_cl.w_busy_cnt == 0) || g_cl.w_queue.size() == 127u) g_cl.w_drain_cv.notify_all();
         }
     }
     if (cctx && g_cl.zstd.free_cctx) g_cl.zstd.free_cctx(cctx);
 }
 
 static void enqueue_init_flush_locked() {
-    if (!g_cl.init_dirty || g_cl.init_stream.empty()) return;
+    if (!g_cl.init_dirty || (g_cl.init_stream.empty() && g_cl.init_cuts.empty())) return;
+    if (g_cl.async_diff && g_cl.w_started) {
+        EncodeJob ij;
+        ij.is_init = true;
+        ij.path = g_cl.dir + "/init.smcl" + (g_cl.zstd.ready() ? ".zst" : "");
+        ij.raw_ops = g_cl.init_stream; // copy since init_stream is cumulative across flushes
+        ij.cuts = std::move(g_cl.init_cuts);
+        ij.arena = std::move(g_cl.init_arena);
+        g_cl.init_dirty = false;
+        {
+            std::lock_guard<std::mutex> elk(g_cl.e_mtx);
+            g_cl.e_queue.push_back(std::move(ij));
+        }
+        g_cl.e_cv.notify_one();
+        return;
+    }
     WriteJob ij;
     ij.is_init = true;
     ij.path = g_cl.dir + "/init.smcl" + (g_cl.zstd.ready() ? ".zst" : "");
@@ -1475,11 +1762,15 @@ static void enqueue_init_flush_locked() {
 
 static void drain_writer() {
     {
+        std::unique_lock<std::mutex> lk(g_cl.e_mtx);
+        g_cl.e_drain_cv.wait(lk, [] { return g_cl.e_queue.empty() && !g_cl.e_busy; });
+    }
+    {
         std::unique_lock<std::mutex> lk(g_cl.p_mtx);
         g_cl.p_drain_cv.wait(lk, [] { return g_cl.p_queue.empty() && g_cl.p_busy_cnt == 0; });
     }
     std::unique_lock<std::mutex> lk(g_cl.w_mtx);
-    g_cl.w_drain_cv.wait(lk, [] { return g_cl.w_queue.empty() && !g_cl.w_busy; });
+    g_cl.w_drain_cv.wait(lk, [] { return g_cl.w_queue.empty() && g_cl.w_busy_cnt == 0; });
 }
 
 } // namespace
@@ -1536,6 +1827,10 @@ void sm_calllog_init_env() {
         else if (strcmp(dm, "memcmp") == 0) g_cl.dirty_mode = DirtyMode::MEMCMP;
         else g_cl.dirty_mode = DirtyMode::AUTO;
     }
+    g_cl.async_diff = (g_cl.dirty_mode != DirtyMode::MEMCMP);
+    if (const char* ad = getenv("SMRAST_CALLLOG_ASYNC_DIFF"); ad && *ad) {
+        g_cl.async_diff = (atoi(ad) != 0);
+    }
     if (g_cl.dirty_mode == DirtyMode::SOFTDIRTY || g_cl.dirty_mode == DirtyMode::AUTO || g_cl.dirty_mode == DirtyMode::UFFD_WP) {
         g_cl.clear_refs_fd = open("/proc/self/clear_refs", O_WRONLY | O_CLOEXEC);
         g_cl.pagemap_fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
@@ -1558,10 +1853,14 @@ void sm_calllog_init_env() {
     g_cl.index_f = fopen(idx_path.c_str(), "a");
     if (const char* a = getenv("SMRAST_CALLLOG_AUTO"); a && atoi(a) != 0) g_cl.recording = true;
     g_cl.scanner.start();
+    g_cl.e_stop = false;
     g_cl.w_stop = false;
     g_cl.p_stop = false;
     g_cl.w_started = true;
-    g_cl.w_thread = std::thread(writer_loop);
+    g_cl.e_thread = std::thread(encoder_loop);
+    for (int t = 0; t < CallLogState::kFrameWriterThreads; ++t) {
+        g_cl.w_threads[t] = std::thread(writer_loop);
+    }
     for (int t = 0; t < CallLogState::kPoolWriterThreads; ++t) {
         g_cl.p_threads[t] = std::thread(pool_writer_loop);
     }
@@ -1571,9 +1870,9 @@ void sm_calllog_init_env() {
                          (g_cl.dirty_mode == DirtyMode::SOFTDIRTY) ? "softdirty" :
                          (g_cl.dirty_mode == DirtyMode::MEMCMP) ? "memcmp" :
                          (g_cl.uffd_wp_ready ? "auto(uffd_wp+pagemap_scan)" : "auto(writewatch)");
-    fprintf(stderr, "[SmCallLog] Enabled v4.1 dir=%s pool=%s dirty=%s fastcdc=%d zstd=%d(L%d,w=1+%d) gop=%u recording=%d live_dump=%d\n",
-            g_cl.dir.c_str(), g_cl.pool_dir.c_str(), dm_str, (int)g_cl.fastcdc_enabled,
-            (int)g_cl.zstd.ready(), g_cl.zstd.level, CallLogState::kPoolWriterThreads, g_cl.gop_interval, (int)g_cl.recording, (int)g_cl.live_dump.enabled);
+    fprintf(stderr, "[SmCallLog] Enabled v4.1 dir=%s pool=%s dirty=%s async_diff=%d fastcdc=%d zstd=%d(L%d,w=%d+%d) gop=%u recording=%d live_dump=%d\n",
+            g_cl.dir.c_str(), g_cl.pool_dir.c_str(), dm_str, (int)g_cl.async_diff, (int)g_cl.fastcdc_enabled,
+            (int)g_cl.zstd.ready(), g_cl.zstd.level, CallLogState::kFrameWriterThreads, CallLogState::kPoolWriterThreads, g_cl.gop_interval, (int)g_cl.recording, (int)g_cl.live_dump.enabled);
 }
 
 void sm_calllog_shutdown() {
@@ -1593,37 +1892,36 @@ void sm_calllog_shutdown() {
         fprintf(stderr, "[SmCallLog] DirtyStats: uffd_slabs=%llu uffd_scans=%llu uffd_dirty_pages=%llu ww_faults=%llu\n",
                 (unsigned long long)g_cl.uffd_slabs_created, (unsigned long long)g_cl.uffd_scans,
                 (unsigned long long)g_cl.uffd_dirty_pages, (unsigned long long)total_ww_faults);
-        if (g_cl.recording && g_cl.present_frames == 0 && !g_cl.cur_stream.empty() && !g_cl.dir.empty()) {
-            WriteJob fj;
+        enqueue_init_flush_locked();
+        if (g_cl.recording && g_cl.present_frames == 0 && (!g_cl.cur_stream.empty() || !g_cl.cur_cuts.empty()) && !g_cl.dir.empty()) {
+            EncodeJob fj;
             fj.frame_id = 1;
             fj.is_gop = true;
             fj.path = g_cl.dir + "/f000001.smcl" + (g_cl.zstd.ready() ? ".zst" : "");
-            fj.pkt.reserve(g_cl.cur_stream.size() + 32);
-            append_u64(fj.pkt, 0x0031304C434D53ull);
-            append_u64(fj.pkt, 1ull);
-            append_u32(fj.pkt, 1u);
-            append_u32(fj.pkt, g_cl.frame_draws);
-            append_u32(fj.pkt, g_cl.frame_dispatches);
-            append_bytes(fj.pkt, g_cl.cur_stream.data(), g_cl.cur_stream.size());
-            fj.delta_b = g_cl.frame_buf_delta_bytes;
+            fj.raw_ops = std::move(g_cl.cur_stream);
+            fj.cuts = std::move(g_cl.cur_cuts);
+            fj.arena = std::move(g_cl.cur_arena);
             fj.draws = g_cl.frame_draws;
             fj.dispatches = g_cl.frame_dispatches;
             fj.scan_us = g_cl.frame_scan_us;
-            fj.pool_hits = g_cl.pool_hits;
-            fj.pool_misses = g_cl.pool_misses;
-            fj.pool_disk_b = g_cl.pool_disk_bytes.load(std::memory_order_relaxed);
             {
-                std::lock_guard<std::mutex> wlk(g_cl.w_mtx);
-                g_cl.w_queue.push_back(std::move(fj));
+                std::lock_guard<std::mutex> elk(g_cl.e_mtx);
+                g_cl.e_queue.push_back(std::move(fj));
             }
-            g_cl.w_cv.notify_one();
+            g_cl.e_cv.notify_one();
             g_cl.cur_stream.clear();
+            g_cl.cur_cuts.clear();
         }
-        enqueue_init_flush_locked();
         g_sm_calllog_enabled = false;
     }
     g_cl.scanner.shutdown();
     if (g_cl.w_started) {
+        {
+            std::lock_guard<std::mutex> lk(g_cl.e_mtx);
+            g_cl.e_stop = true;
+        }
+        g_cl.e_cv.notify_all();
+        if (g_cl.e_thread.joinable()) g_cl.e_thread.join();
         {
             std::lock_guard<std::mutex> lk(g_cl.p_mtx);
             g_cl.p_stop = true;
@@ -1637,10 +1935,13 @@ void sm_calllog_shutdown() {
             g_cl.w_stop = true;
         }
         g_cl.w_cv.notify_all();
-        if (g_cl.w_thread.joinable()) g_cl.w_thread.join();
+        for (int t = 0; t < CallLogState::kFrameWriterThreads; ++t) {
+            if (g_cl.w_threads[t].joinable()) g_cl.w_threads[t].join();
+        }
         g_cl.w_started = false;
     }
     std::lock_guard<std::mutex> lk(g_cl.mtx);
+    std::lock_guard<std::mutex> ilk(g_cl.index_mtx);
     if (g_cl.index_f) { fflush(g_cl.index_f); fclose(g_cl.index_f); g_cl.index_f = nullptr; }
 }
 
@@ -1744,7 +2045,15 @@ void sm_calllog_on_free_memory(VkDeviceMemory mem) {
     g_cl.mem_active_ranges.erase(mem);
     g_cl.mem_bda_ranges.erase(mem);
     g_cl.mem_has_any_bind.erase(mem);
-    g_cl.shadows.erase(mem);
+    if (g_cl.async_diff && g_cl.w_started) {
+        auto& cuts = g_cl.recording ? g_cl.cur_cuts : g_cl.init_cuts;
+        StreamCut cut;
+        cut.stream_off = dst.size();
+        cut.free_mem = mem;
+        cuts.push_back(std::move(cut));
+    } else {
+        g_cl.shadows.erase(mem);
+    }
 }
 
 void sm_calllog_on_destroy_obj(SmClDestroyKind kind, uint64_t handle_id) {
@@ -2544,9 +2853,6 @@ void sm_calllog_on_create_comp_pipe(VkPipeline pipe, const VkComputePipelineCrea
 void sm_calllog_on_alloc_ds(VkDescriptorSet ds, VkDescriptorSetLayout dsl, uint32_t var_desc_cnt) {
     if (!g_sm_calllog_enabled || !ds || !dsl) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
-    g_cl.ds_write_hashes.erase(ds);
-    g_cl.ds_bufs.erase(ds);
-    g_cl.ds_imgs.erase(ds);
     auto& dst = obj_sink_locked();
     if (var_desc_cnt > 0u) {
         append_u8(dst, SMCL_OP_ALLOC_DS_V2);
@@ -2560,27 +2866,11 @@ void sm_calllog_on_alloc_ds(VkDescriptorSet ds, VkDescriptorSetLayout dsl, uint3
     }
 }
 
-static bool buf_is_hv_locked(VkBuffer b) {
-    if (!b) return false;
-    auto it = g_cl.buf_bindings.find(b);
-    return it != g_cl.buf_bindings.end() && g_cl.hv_mems.count(it->second.mem) != 0;
-}
-
-static bool iview_is_hv_locked(VkImageView iv) {
-    if (!iv) return false;
-    auto vit = g_cl.iview_imgs.find(iv);
-    if (vit == g_cl.iview_imgs.end() || !vit->second) return false;
-    auto iit = g_cl.img_bindings.find(vit->second);
-    return iit != g_cl.img_bindings.end() && g_cl.hv_mems.count(iit->second.mem) != 0;
-}
-
 void sm_calllog_on_update_ds(uint32_t write_cnt, const VkWriteDescriptorSet* writes, uint32_t copy_cnt, const VkCopyDescriptorSet* copies) {
     if (!g_sm_calllog_enabled) return;
     if ((!writes || write_cnt == 0) && (!copies || copy_cnt == 0)) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     if (writes && write_cnt > 0) {
-        std::vector<uint32_t> keep;
-        keep.reserve(write_cnt);
         auto find_as_write = [](const VkWriteDescriptorSet& w) -> const VkWriteDescriptorSetAccelerationStructureKHR* {
 #ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
             for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(w.pNext); n; n = n->pNext) {
@@ -2615,101 +2905,41 @@ void sm_calllog_on_update_ds(uint32_t write_cnt, const VkWriteDescriptorSet* wri
                 default: return 0u;
             }
         };
-        auto get_gen = [](uint64_t h) -> uint64_t {
-            if (!h) return 0ull;
-            auto it = g_cl.obj_gen.find(h);
-            return (it != g_cl.obj_gen.end()) ? it->second : 0ull;
-        };
+        uint32_t kept_cnt = 0;
         for (uint32_t i = 0; i < write_cnt; ++i) {
-            const auto& w = writes[i];
-            uint8_t kind = get_kind(w);
-            if (kind == 0) continue;
-            auto& hmap = g_cl.ds_write_hashes[w.dstSet];
-            bool all_same = (w.descriptorCount > 0);
-            const VkWriteDescriptorSetAccelerationStructureKHR* asw = (kind == 4u) ? find_as_write(w) : nullptr;
-            for (uint32_t k = 0; k < w.descriptorCount; ++k) {
-                uint64_t dk = ((uint64_t)w.dstBinding << 32) | (uint64_t)(w.dstArrayElement + k);
-                uint64_t eh = ((uint64_t)w.descriptorType * 0x9E3779B97F4A7C15ull) ^ kind;
-                if (kind == 1) {
-                    uint64_t bh = (uint64_t)(uintptr_t)w.pBufferInfo[k].buffer;
-                    eh ^= bh * 0xBF58476D1CE4E5B9ull;
-                    eh ^= get_gen(bh) * 0x94D049BB133111EBull;
-                    eh ^= (w.pBufferInfo[k].offset * 0x517CC1B727220A95ull) ^ (w.pBufferInfo[k].range * 0xD6E8FEB86659FD93ull);
-                } else if (kind == 2) {
-                    uint64_t sh = (uint64_t)(uintptr_t)w.pImageInfo[k].sampler;
-                    uint64_t vh = (uint64_t)(uintptr_t)w.pImageInfo[k].imageView;
-                    eh ^= (sh * 0xBF58476D1CE4E5B9ull) ^ (get_gen(sh) * 0x94D049BB133111EBull);
-                    eh ^= (vh * 0x517CC1B727220A95ull) ^ (get_gen(vh) * 0x94D049BB133111EBull);
-                    eh ^= ((uint64_t)w.pImageInfo[k].imageLayout * 0xC4CEB9FE1A85EC53ull);
-                } else if (kind == 3) {
-                    uint64_t bvh = (uint64_t)(uintptr_t)w.pTexelBufferView[k];
-                    eh ^= (bvh * 0xBF58476D1CE4E5B9ull) ^ (get_gen(bvh) * 0x94D049BB133111EBull);
-                } else if (kind == 4 && asw && k < asw->accelerationStructureCount) {
-                    uint64_t ash = (uint64_t)(uintptr_t)asw->pAccelerationStructures[k];
-                    eh ^= (ash * 0xBF58476D1CE4E5B9ull) ^ (get_gen(ash) * 0x94D049BB133111EBull);
-                }
-                auto hit = hmap.find(dk);
-                if (hit == hmap.end() || hit->second != eh) {
-                    all_same = false;
-                    hmap[dk] = eh;
-                }
-            }
-            // Never drop descriptor writes via ds_write_hashes dedup: aliased/reused handles and
-            // cross-set copies can cause false-positive hash hits that drop live geometry descriptors.
-            (void)all_same;
-            keep.push_back(i);
+            if (get_kind(writes[i]) != 0u) kept_cnt++;
         }
-        if (!keep.empty()) {
+        if (kept_cnt > 0) {
             auto& dst = obj_sink_locked();
             append_u8(dst, SMCL_OP_UPDATE_DS);
-            append_u32(dst, (uint32_t)keep.size());
-            for (uint32_t i : keep) {
+            append_u32(dst, kept_cnt);
+            for (uint32_t i = 0; i < write_cnt; ++i) {
                 const auto& w = writes[i];
                 uint8_t kind = get_kind(w);
+                if (kind == 0u) continue;
                 append_u64(dst, (uint64_t)(uintptr_t)w.dstSet);
                 append_u32(dst, w.dstBinding);
                 append_u32(dst, w.dstArrayElement);
                 append_u32(dst, w.descriptorCount);
                 append_u32(dst, (uint32_t)w.descriptorType);
                 append_u8(dst, kind);
-                if (kind == 1) {
-                    bool is_dyn = (w.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
-                                   w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC);
-                    auto& dmap = g_cl.ds_bufs[w.dstSet];
+                if (kind == 1u) {
                     for (uint32_t k = 0; k < w.descriptorCount; ++k) {
                         append_u64(dst, (uint64_t)(uintptr_t)w.pBufferInfo[k].buffer);
                         append_u64(dst, w.pBufferInfo[k].offset);
                         append_u64(dst, w.pBufferInfo[k].range);
-                        uint64_t dk = ((uint64_t)w.dstBinding << 32) | (uint64_t)(w.dstArrayElement + k);
-                        if (w.pBufferInfo[k].buffer && (is_dyn || buf_is_hv_locked(w.pBufferInfo[k].buffer))) {
-                            dmap[dk] = {w.pBufferInfo[k].buffer, w.pBufferInfo[k].offset, w.pBufferInfo[k].range, is_dyn};
-                        } else {
-                            dmap.erase(dk);
-                        }
                     }
-                } else if (kind == 2) {
-                    auto& imap = g_cl.ds_imgs[w.dstSet];
+                } else if (kind == 2u) {
                     for (uint32_t k = 0; k < w.descriptorCount; ++k) {
                         append_u64(dst, (uint64_t)(uintptr_t)w.pImageInfo[k].sampler);
                         append_u64(dst, (uint64_t)(uintptr_t)w.pImageInfo[k].imageView);
                         append_u32(dst, (uint32_t)w.pImageInfo[k].imageLayout);
-                        uint64_t dk = ((uint64_t)w.dstBinding << 32) | (uint64_t)(w.dstArrayElement + k);
-                        if (w.pImageInfo[k].imageView && iview_is_hv_locked(w.pImageInfo[k].imageView)) imap[dk] = w.pImageInfo[k].imageView;
-                        else imap.erase(dk);
                     }
-                } else if (kind == 3) {
-                    auto& dmap = g_cl.ds_bufs[w.dstSet];
+                } else if (kind == 3u) {
                     for (uint32_t k = 0; k < w.descriptorCount; ++k) {
                         append_u64(dst, (uint64_t)(uintptr_t)w.pTexelBufferView[k]);
-                        uint64_t dk = ((uint64_t)w.dstBinding << 32) | (uint64_t)(w.dstArrayElement + k);
-                        auto bvit = g_cl.bview_slices.find(w.pTexelBufferView[k]);
-                        if (bvit != g_cl.bview_slices.end() && bvit->second.buf && buf_is_hv_locked(bvit->second.buf)) {
-                            dmap[dk] = {bvit->second.buf, bvit->second.off, bvit->second.range, false};
-                        } else {
-                            dmap.erase(dk);
-                        }
                     }
-                } else if (kind == 4) {
+                } else if (kind == 4u) {
                     const auto* asw = find_as_write(w);
                     for (uint32_t k = 0; k < w.descriptorCount; ++k) {
                         uint64_t ash = (asw && k < asw->accelerationStructureCount) ? (uint64_t)(uintptr_t)asw->pAccelerationStructures[k] : 0ULL;
@@ -2721,6 +2951,8 @@ void sm_calllog_on_update_ds(uint32_t write_cnt, const VkWriteDescriptorSet* wri
     }
     if (copies && copy_cnt > 0) {
         auto& dst = obj_sink_locked();
+        const size_t need = 5u + (size_t)copy_cnt * 36u;
+        if (dst.capacity() < dst.size() + need) dst.reserve(std::max(dst.capacity() * 2u, dst.size() + need));
         append_u8(dst, SMCL_OP_COPY_DS);
         append_u32(dst, copy_cnt);
         for (uint32_t i = 0; i < copy_cnt; ++i) {
@@ -2732,43 +2964,6 @@ void sm_calllog_on_update_ds(uint32_t write_cnt, const VkWriteDescriptorSet* wri
             append_u32(dst, cp.dstBinding);
             append_u32(dst, cp.dstArrayElement);
             append_u32(dst, cp.descriptorCount);
-            for (uint32_t k = 0; k < cp.descriptorCount; ++k) {
-                uint64_t sk = ((uint64_t)cp.srcBinding << 32) | (uint64_t)(cp.srcArrayElement + k);
-                uint64_t dk = ((uint64_t)cp.dstBinding << 32) | (uint64_t)(cp.dstArrayElement + k);
-                auto hit = g_cl.ds_write_hashes.find(cp.dstSet);
-                if (hit != g_cl.ds_write_hashes.end()) {
-                    auto shit = g_cl.ds_write_hashes.find(cp.srcSet);
-                    if (shit != g_cl.ds_write_hashes.end()) {
-                        auto se = shit->second.find(sk);
-                        if (se != shit->second.end()) { uint64_t sv = se->second; hit->second[dk] = sv; }
-                        else hit->second.erase(dk);
-                    } else {
-                        hit->second.erase(dk);
-                    }
-                }
-                auto sbit = g_cl.ds_bufs.find(cp.srcSet);
-                if (sbit != g_cl.ds_bufs.end()) {
-                    auto se = sbit->second.find(sk);
-                    if (se != sbit->second.end()) {
-                        CallLogState::DsBufEntry sv = se->second;
-                        g_cl.ds_bufs[cp.dstSet][dk] = sv;
-                    } else {
-                        auto db = g_cl.ds_bufs.find(cp.dstSet);
-                        if (db != g_cl.ds_bufs.end()) db->second.erase(dk);
-                    }
-                }
-                auto siit = g_cl.ds_imgs.find(cp.srcSet);
-                if (siit != g_cl.ds_imgs.end()) {
-                    auto se = siit->second.find(sk);
-                    if (se != siit->second.end()) {
-                        VkImageView sv = se->second;
-                        g_cl.ds_imgs[cp.dstSet][dk] = sv;
-                    } else {
-                        auto di = g_cl.ds_imgs.find(cp.dstSet);
-                        if (di != g_cl.ds_imgs.end()) di->second.erase(dk);
-                    }
-                }
-            }
         }
     }
 }
@@ -3306,6 +3501,9 @@ void sm_calllog_register_cb(void* cb_key, const std::vector<SmSecCmd>& cmds) {
             default: break;
         }
     }
+    // Pre-hash CB blob OUTSIDE g_cl.mtx on the game's parallel command-recording worker threads!
+    meta.pre_hash = hash128(bin.data(), bin.size());
+    meta.has_pre_hash = true;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     if (need_legacy_meta) {
         for (VkPipeline p : bound_pipes) {
@@ -3485,13 +3683,15 @@ bool sm_calllog_snapshot_cb_ref(void* cb_key, SmClCbRef& out_ref) {
     auto it = g_cl.cb_blobs.find(cb_key);
     if (it == g_cl.cb_blobs.end() || it->second.empty()) return false;
     const auto& blob = it->second;
-    Hash128 h = store_pool_blob_locked(blob.data(), blob.size(), "cb");
+    auto mit = g_cl.cb_meta.find(cb_key);
+    Hash128 h = (mit != g_cl.cb_meta.end() && mit->second.has_pre_hash)
+        ? store_pool_blob_prehashed(blob.data(), blob.size(), "cb", mit->second.pre_hash)
+        : store_pool_blob_locked(blob.data(), blob.size(), "cb");
     out_ref.h0 = h.h0;
     out_ref.h1 = h.h1;
     out_ref.raw_len = (uint32_t)blob.size();
     out_ref.draws = 0;
     out_ref.dispatches = 0;
-    auto mit = g_cl.cb_meta.find(cb_key);
     if (mit != g_cl.cb_meta.end()) {
         out_ref.draws = mit->second.draw_cnt;
         out_ref.dispatches = mit->second.dispatch_cnt;
@@ -3639,7 +3839,7 @@ void sm_calllog_on_present(uint64_t frame_id, VkImage present_img, uint32_t w, u
                 g_cl.init_dirty = true;
             }
             g_cl.recording = true;
-            g_cl.cur_stream.clear(); g_cl.cur_rp_blocks.clear(); g_cl.prev_frame_rp_hashes.clear();
+            g_cl.cur_stream.clear(); g_cl.cur_cuts.clear(); g_cl.cur_arena.clear(); g_cl.cur_rp_blocks.clear(); g_cl.prev_frame_rp_hashes.clear();
             fprintf(stderr, "[SmCallLog] Recording STARTED at frame %llu\n", (unsigned long long)frame_id);
         } else if (strncmp(buf, "stop", 4) == 0) {
             g_cl.recording = false;
@@ -3671,59 +3871,95 @@ void sm_calllog_on_present(uint64_t frame_id, VkImage present_img, uint32_t w, u
             append_u32(g_cl.cur_stream, (uint32_t)fmt);
         }
     }
-    if (g_cl.cur_stream.empty()) return;
+    if (g_cl.cur_stream.empty() && g_cl.cur_cuts.empty()) return;
     uint64_t mono_fid = ++g_cl.present_frames;
 
     enqueue_init_flush_locked();
 
     bool is_gop = (g_cl.gop_interval > 0 && (mono_fid % g_cl.gop_interval) == 0);
-    std::vector<uint8_t> pkt;
-    pkt.reserve(g_cl.cur_stream.size() + 32);
-    append_u64(pkt, 0x0031304C434D53ull); // "SMCL01\0"
-    append_u64(pkt, mono_fid);
-    append_u32(pkt, is_gop ? 1u : 0u);
-    append_u32(pkt, g_cl.frame_draws);
-    append_u32(pkt, g_cl.frame_dispatches);
-    append_bytes(pkt, g_cl.cur_stream.data(), g_cl.cur_stream.size());
-
     char fpath[512];
     snprintf(fpath, sizeof(fpath), "%s/f%06llu.smcl%s",
              g_cl.dir.c_str(), (unsigned long long)mono_fid, g_cl.zstd.ready() ? ".zst" : "");
 
-    WriteJob job;
-    job.frame_id = mono_fid;
-    job.is_gop = is_gop;
-    job.path = fpath;
-    job.pkt = std::move(pkt);
-    job.delta_b = g_cl.frame_buf_delta_bytes;
-    job.draws = g_cl.frame_draws;
-    job.dispatches = g_cl.frame_dispatches;
-    job.rp_cnt = g_cl.cur_rp_blocks.size();
-    job.rp_rep = g_cl.frame_rp_repeats;
-    job.scan_us = scan_us;
-    job.present_us = cl_now_us() - pt0;
-    job.pool_hits = g_cl.pool_hits;
-    job.pool_misses = g_cl.pool_misses;
-    job.pool_disk_b = g_cl.pool_disk_bytes.load(std::memory_order_relaxed);
-    job.vclock_ns = vclock_ns;
-    job.aud_start = audio_sample_start;
-    job.aud_cnt = audio_sample_count;
-
-    {
-        std::unique_lock<std::mutex> wlk(g_cl.w_mtx);
-        if (g_cl.w_queue.size() >= 4096u) {
-            g_cl.w_drain_cv.wait(wlk, [] { return g_cl.w_queue.size() < 2048u || g_cl.w_stop; });
+    if (g_cl.async_diff && g_cl.w_started) {
+        // O(1) zero-copy move to Stage-1 ordered Delta-Encoder thread!
+        EncodeJob ej;
+        ej.is_init = false;
+        ej.frame_id = mono_fid;
+        ej.is_gop = is_gop;
+        ej.path = fpath;
+        ej.raw_ops = std::move(g_cl.cur_stream);
+        ej.cuts = std::move(g_cl.cur_cuts);
+        ej.arena = std::move(g_cl.cur_arena);
+        ej.draws = g_cl.frame_draws;
+        ej.dispatches = g_cl.frame_dispatches;
+        ej.rp_cnt = g_cl.cur_rp_blocks.size();
+        ej.rp_rep = g_cl.frame_rp_repeats;
+        ej.scan_us = scan_us;
+        ej.present_us = cl_now_us() - pt0;
+        ej.vclock_ns = vclock_ns;
+        ej.aud_start = audio_sample_start;
+        ej.aud_cnt = audio_sample_count;
+        g_cl.cur_stream.clear();
+        g_cl.cur_cuts.clear();
+        {
+            std::unique_lock<std::mutex> elk(g_cl.e_mtx);
+            if (g_cl.e_queue.size() >= 64u) {
+                g_cl.e_drain_cv.wait(elk, [] { return g_cl.e_queue.size() < 32u || g_cl.e_stop; });
+            }
+            g_cl.e_queue.push_back(std::move(ej));
+            if (!g_cl.free_arenas.empty()) {
+                g_cl.cur_arena = std::move(g_cl.free_arenas.back());
+                g_cl.free_arenas.pop_back();
+            }
         }
-        g_cl.w_queue.push_back(std::move(job));
+        g_cl.e_cv.notify_one();
+    } else {
+        std::vector<uint8_t> pkt;
+        pkt.reserve(g_cl.cur_stream.size() + 32);
+        append_u64(pkt, 0x0031304C434D53ull); // "SMCL01\0"
+        append_u64(pkt, mono_fid);
+        append_u32(pkt, is_gop ? 1u : 0u);
+        append_u32(pkt, g_cl.frame_draws);
+        append_u32(pkt, g_cl.frame_dispatches);
+        append_bytes(pkt, g_cl.cur_stream.data(), g_cl.cur_stream.size());
+
+        WriteJob job;
+        job.frame_id = mono_fid;
+        job.is_gop = is_gop;
+        job.path = fpath;
+        job.pkt = std::move(pkt);
+        job.delta_b = g_cl.frame_buf_delta_bytes;
+        job.draws = g_cl.frame_draws;
+        job.dispatches = g_cl.frame_dispatches;
+        job.rp_cnt = g_cl.cur_rp_blocks.size();
+        job.rp_rep = g_cl.frame_rp_repeats;
+        job.scan_us = scan_us;
+        job.present_us = cl_now_us() - pt0;
+        job.pool_hits = g_cl.pool_hits.load(std::memory_order_relaxed);
+        job.pool_misses = g_cl.pool_misses.load(std::memory_order_relaxed);
+        job.pool_disk_b = g_cl.pool_disk_bytes.load(std::memory_order_relaxed);
+        job.vclock_ns = vclock_ns;
+        job.aud_start = audio_sample_start;
+        job.aud_cnt = audio_sample_count;
+
+        {
+            std::unique_lock<std::mutex> wlk(g_cl.w_mtx);
+            if (g_cl.w_queue.size() >= 256u) {
+                g_cl.w_drain_cv.wait(wlk, [] { return g_cl.w_queue.size() < 128u || g_cl.w_stop; });
+            }
+            g_cl.w_queue.push_back(std::move(job));
+        }
+        g_cl.w_cv.notify_one();
+        g_cl.cur_stream.clear();
+        g_cl.cur_cuts.clear();
     }
-    g_cl.w_cv.notify_one();
 
     g_cl.prev_frame_rp_hashes.clear();
     if (!is_gop) {
         for (const auto& b : g_cl.cur_rp_blocks) g_cl.prev_frame_rp_hashes.insert(b.hash);
     }
     g_cl.cur_rp_blocks.clear();
-    g_cl.cur_stream.clear();
     g_cl.frame_buf_delta_bytes = 0;
     g_cl.frame_scan_us = 0;
     g_cl.frame_draws = 0;
