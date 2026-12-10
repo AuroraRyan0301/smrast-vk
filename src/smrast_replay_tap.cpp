@@ -556,79 +556,6 @@ bool sm_replay_tap_write_stable_id_ppm(const std::string& path,
     return true;
 }
 
-bool sm_replay_tap_write_hw_inst_ppm(const std::string& path,
-                                     uint32_t width, uint32_t height,
-                                     const uint32_t* inst_rgba32,
-                                     const uint32_t* draw_ids,
-                                     const std::vector<SmReplayTapDrawMeta>& draws) {
-    if (!inst_rgba32 || width == 0u || height == 0u) return false;
-    const size_t npix = static_cast<size_t>(width) * height;
-    std::vector<uint8_t> rgb(npix * 3u, 0u);
-
-    uint32_t max_did = 0u;
-    for (const auto& d : draws) {
-        if (d.draw_id > max_did && d.draw_id < 2000000u) max_did = d.draw_id;
-    }
-    std::vector<uint64_t> draw_fallback(static_cast<size_t>(max_did) + 1u, 0ull);
-    for (const auto& d : draws) {
-        if (d.draw_id <= max_did) draw_fallback[d.draw_id] = sm_replay_tap_stable_instance_key(d);
-    }
-
-    // Pass 1 (O(N) linear scan, <1ms): Detect whether each draw is a single-object draw (1 unique piv_hash
-    // across all its pixels — e.g. Yasuke, guards, moving NPCs) vs a multi-instance batch (banners, 151 trees,
-    // building tiles, Mesh Shader walls/roads). Single-object draws keep their motion-invariant stable_id
-    // (0 color drift even when walking/running across the map!), while multi-instance batches split per piv_hash!
-    std::vector<uint32_t> first_piv(static_cast<size_t>(max_did) + 1u, 0u);
-    std::vector<uint8_t>  draw_multi_piv(static_cast<size_t>(max_did) + 1u, 0u);
-    if (draw_ids) {
-        for (size_t i = 0; i < npix; ++i) {
-            const uint32_t did = draw_ids[i];
-            const uint32_t piv = inst_rgba32[i * 4 + 1];
-            if (did == SM_REPLAY_TAP_NO_DRAW || did > max_did || piv == 0u) continue;
-            if (first_piv[did] == 0u) first_piv[did] = piv;
-            else if (first_piv[did] != piv) draw_multi_piv[did] = 1u;
-        }
-    }
-
-    for (size_t i = 0; i < npix; ++i) {
-        const uint32_t mat_idx   = inst_rgba32[i * 4 + 0];
-        const uint32_t piv_hash  = inst_rgba32[i * 4 + 1];
-        const uint32_t raw_inst  = inst_rgba32[i * 4 + 2];
-        const uint32_t pipe_tag  = inst_rgba32[i * 4 + 3];
-        const uint32_t did       = draw_ids ? draw_ids[i] : SM_REPLAY_TAP_NO_DRAW;
-        if (mat_idx == 0u && piv_hash == 0u && raw_inst == 0u && pipe_tag == 0u && did == SM_REPLAY_TAP_NO_DRAW) {
-            continue;
-        }
-        const bool is_valid_did = (did != SM_REPLAY_TAP_NO_DRAW && did <= max_did && draw_fallback[did] != 0ull);
-        const bool is_multi_inst = (!is_valid_did) || (draw_multi_piv[did] != 0u);
-        uint64_t key = 0ull;
-        if (piv_hash != 0u && is_multi_inst) {
-            // Multi-instance batch (banners, 151 trees, building tiles, Mesh Shader walls): split by hardware 3D world pivot / persistent ID!
-            key = mix64_tap(static_cast<uint64_t>(piv_hash) ^ 0xA5A5A5A55A5A5A5Aull);
-        } else if (is_valid_did) {
-            // Single-instance draw (moving characters, Yasuke, guards, NPCs): rock-solid motion-invariant stable draw/asset key!
-            key = draw_fallback[did];
-        } else if (piv_hash != 0u) {
-            key = mix64_tap(static_cast<uint64_t>(piv_hash) ^ 0xA5A5A5A55A5A5A5Aull);
-        } else if (mat_idx != 0u) {
-            key = mix64_tap(static_cast<uint64_t>(mat_idx) ^ (static_cast<uint64_t>(pipe_tag) << 32u));
-        } else if (raw_inst != 0u) {
-            key = mix64_tap(static_cast<uint64_t>(raw_inst) ^ (static_cast<uint64_t>(pipe_tag) << 32u));
-        } else {
-            key = mix64_tap(static_cast<uint64_t>(pipe_tag) ^ (static_cast<uint64_t>(did) << 32u));
-        }
-        rgb[i * 3 + 0] = static_cast<uint8_t>(48u + ((key      ) & 0xBFu));
-        rgb[i * 3 + 1] = static_cast<uint8_t>(48u + ((key >>  8) & 0xBFu));
-        rgb[i * 3 + 2] = static_cast<uint8_t>(48u + ((key >> 16) & 0xBFu));
-    }
-    FILE* f = fopen(path.c_str(), "wb");
-    if (!f) return false;
-    fprintf(f, "P6\n%u %u\n255\n", width, height);
-    fwrite(rgb.data(), 1, rgb.size(), f);
-    fclose(f);
-    return true;
-}
-
 bool sm_replay_tap_write_entity_ppm(const std::string& path,
                                     uint32_t width, uint32_t height,
                                     const uint64_t* entity_uids) {
@@ -675,540 +602,6 @@ bool sm_replay_tap_write_gbuf_meta_json(const std::string& path,
     return true;
 }
 
-void SmReplayTapTemporalTracker::reset() {
-    next_uid_seq_ = 1000001ull;
-    locked_target_uid_ = 0ull;
-    frame_idx_ = 0u;
-    prev_hcur_to_uid_.clear();
-    static_dual_to_uid_.clear();
-    single_draw_to_uid_.clear();
-    socket_parent_.clear();
-    independent_uids_.clear();
-    accum_target_ind_keys_.clear();
-    accum_target_vb0_keys_.clear();
-    accum_target_ib_keys_.clear();
-    accum_shared_ind_keys_.clear();
-}
-
-SmReplayTapEntityResolveResult SmReplayTapTemporalTracker::resolve_frame(
-    uint32_t width, uint32_t height,
-    const uint32_t* inst_rgba32,
-    const uint32_t* draw_ids,
-    const std::vector<SmReplayTapDrawMeta>& draws,
-    std::vector<uint64_t>& out_entity_uids,
-    const float* opt_depth_f32,
-    const SmReplayTapConfig* opt_roi_cfg,
-    std::vector<uint8_t>* opt_out_mask_u8,
-    std::unordered_set<uint32_t>* opt_out_target_draws,
-    std::unordered_set<uint64_t>* opt_out_target_ind_keys,
-    std::unordered_set<uint64_t>* opt_out_target_vb0_keys,
-    const uint64_t* opt_pixel_asset_hashes) {
-    SmReplayTapEntityResolveResult res{};
-    const size_t npix = static_cast<size_t>(width) * height;
-    out_entity_uids.assign(npix, 0ull);
-    if (!inst_rgba32 || npix == 0u) return res;
-
-    uint32_t max_did = 0u;
-    for (const auto& d : draws) {
-        if (d.draw_id > max_did && d.draw_id < 2000000u) max_did = d.draw_id;
-    }
-    std::vector<uint64_t> draw_fallback(static_cast<size_t>(max_did) + 1u, 0ull);
-    std::vector<uint64_t> draw_vs_hash(static_cast<size_t>(max_did) + 1u, 0ull);
-    std::vector<const SmReplayTapDrawMeta*> draw_meta_lut(static_cast<size_t>(max_did) + 1u, nullptr);
-    for (const auto& d : draws) {
-        if (d.draw_id <= max_did) {
-            draw_fallback[d.draw_id] = sm_replay_tap_stable_instance_key(d);
-            draw_vs_hash[d.draw_id]  = d.vs_hash;
-            draw_meta_lut[d.draw_id] = &d;
-        }
-    }
-
-    // Per-pixel raw transform node classification:
-    //   kind 1: DUAL_MAT   -> exact (h_cur, h_prev) + 1cm world pos; merges all draws sharing M_cur!
-    //   kind 2: STATIC_MAT -> static single-matrix world transform (h_cur + 1cm world pos)
-    //   kind 3: STATIC_L2  -> persistent L2 table ID (151 trees, Mesh Shader buildings; scoped by shader hash)
-    //   kind 4: FALLBACK   -> unpatched / non-instanced draw (motion-invariant stable draw key)
-    struct RawNode {
-        uint8_t  kind = 0u;
-        bool     has_pos = false;
-        uint32_t h_cur = 0u;
-        uint32_t h_prev = 0u;
-        int16_t  px_cm = 0, py_cm = 0, pz_cm = 0;
-        uint64_t static_key = 0ull;
-        uint32_t px_count = 0u;
-        uint32_t first_did = SM_REPLAY_TAP_NO_DRAW;
-        uint32_t single_did = SM_REPLAY_TAP_NO_DRAW;
-        uint32_t distinct_dids = 0u;
-        std::unordered_set<uint32_t> seen_dids;
-        uint64_t raw_uid = 0ull;
-        uint64_t final_uid = 0ull;
-        bool     newly_born = false;
-    };
-
-    std::vector<RawNode> nodes;
-    nodes.reserve(1024u);
-    std::unordered_map<uint64_t, uint32_t> key_to_node;
-    key_to_node.reserve(2048u);
-    std::vector<uint32_t> px_node(npix, 0xFFFFFFFFu);
-
-    // Track whether each draw_id contributes to multiple distinct raw nodes (multi-instance batch vs single-object draw)
-    std::vector<uint32_t> draw_first_node(static_cast<size_t>(max_did) + 1u, 0xFFFFFFFFu);
-    std::vector<uint8_t>  draw_multi_node(static_cast<size_t>(max_did) + 1u, 0u);
-
-    // 1-entry scanline cache gives ~96% hit rate -> <3 ms at 1080p!
-    uint64_t last_rkey = 0ull;
-    uint32_t last_did  = SM_REPLAY_TAP_NO_DRAW;
-    uint32_t last_nidx = 0xFFFFFFFFu;
-
-    for (size_t i = 0; i < npix; ++i) {
-        const uint32_t w0 = inst_rgba32[i * 4 + 0];
-        const uint32_t w1 = inst_rgba32[i * 4 + 1];
-        const uint32_t w2 = inst_rgba32[i * 4 + 2];
-        const uint32_t w3 = inst_rgba32[i * 4 + 3];
-        const uint32_t did = draw_ids ? draw_ids[i] : SM_REPLAY_TAP_NO_DRAW;
-        const uint64_t px_asset_h = opt_pixel_asset_hashes ? opt_pixel_asset_hashes[i] : 0ull;
-        if (w0 == 0u && w1 == 0u && w2 == 0u && w3 == 0u && did == SM_REPLAY_TAP_NO_DRAW && px_asset_h == 0ull) {
-            continue;
-        }
-        const uint32_t flags = (w3 >> 12u) & 0xFu;
-        const bool is_valid_did = (did != SM_REPLAY_TAP_NO_DRAW && did <= max_did && draw_fallback[did] != 0ull);
-        const bool has_wpos = (flags & SM_INST_FLAG_WORLD_POS) != 0u;
-        const bool is_dual  = (flags & SM_INST_FLAG_DUAL_MAT) != 0u && w0 != 0u;
-        const bool is_stat  = (flags & SM_INST_FLAG_STATIC) != 0u && w0 != 0u;
-
-        uint8_t  kind = 4u;
-        uint64_t rkey = 0ull;
-        if (is_dual) {
-            kind = 1u;
-            const uint64_t pos_pack = has_wpos ? (static_cast<uint64_t>(w2) ^ (static_cast<uint64_t>(w3 >> 16u) << 32u)) : 0ull;
-            rkey = (1ull << 62u) | (mix64_tap(static_cast<uint64_t>(w0) ^ mix64_tap(pos_pack)) & 0x3FFFFFFFFFFFFFFFull);
-        } else if (is_stat && has_wpos) {
-            kind = 2u;
-            const uint64_t pos_pack = static_cast<uint64_t>(w2) ^ (static_cast<uint64_t>(w3 >> 16u) << 32u);
-            rkey = (2ull << 62u) | (mix64_tap(static_cast<uint64_t>(w0) ^ mix64_tap(pos_pack)) & 0x3FFFFFFFFFFFFFFFull);
-        } else if (is_stat) {
-            kind = 3u;
-            // Mesh Shader & Visibility-Buffer Material Resolve share one unified persistent L2 object-ID namespace!
-            const uint64_t sh_scope = ((flags & SM_INST_FLAG_MESH_EXT) != 0u)
-                ? 0xD1B54A32D192ED03ull
-                : ((is_valid_did ? draw_vs_hash[did] : 0ull) ^ 0x94D049BB133111EBull);
-            rkey = (3ull << 62u) | (mix64_tap(static_cast<uint64_t>(w0) ^ sh_scope) & 0x3FFFFFFFFFFFFFFFull);
-        } else if (px_asset_h != 0ull) {
-            // Track B Pixel-Level Asset Provenance fallback (terrain, ground, unpatched static walls -> 0 flicker, 0 black ground!)
-            kind = 4u;
-            rkey = (mix64_tap(px_asset_h ^ 0x517CC1B727220A95ull) & 0x3FFFFFFFFFFFFFFFull);
-        } else {
-            kind = 4u;
-            const uint64_t fb = is_valid_did ? draw_fallback[did]
-                                             : mix64_tap((static_cast<uint64_t>(w3 & 0xFFFu) << 32u) | static_cast<uint64_t>(w2));
-            rkey = (fb & 0x3FFFFFFFFFFFFFFFull);
-        }
-
-        uint32_t nidx = 0xFFFFFFFFu;
-        if (rkey == last_rkey && last_nidx != 0xFFFFFFFFu) {
-            nidx = last_nidx;
-            nodes[nidx].px_count++;
-            if (did != last_did && did != SM_REPLAY_TAP_NO_DRAW) {
-                if (nodes[nidx].seen_dids.insert(did).second) {
-                    nodes[nidx].distinct_dids = static_cast<uint32_t>(nodes[nidx].seen_dids.size());
-                    if (nodes[nidx].distinct_dids > 1u) nodes[nidx].single_did = SM_REPLAY_TAP_NO_DRAW;
-                }
-                last_did = did;
-            }
-        } else {
-            auto it = key_to_node.find(rkey);
-            if (it == key_to_node.end()) {
-                nidx = static_cast<uint32_t>(nodes.size());
-                key_to_node.emplace(rkey, nidx);
-                RawNode rn{};
-                rn.kind = kind;
-                rn.has_pos = has_wpos;
-                rn.h_cur = w0;
-                rn.h_prev = w1;
-                if (has_wpos) {
-                    rn.px_cm = static_cast<int16_t>(w2 & 0xFFFFu);
-                    rn.py_cm = static_cast<int16_t>(w2 >> 16u);
-                    rn.pz_cm = static_cast<int16_t>(w3 >> 16u);
-                }
-                rn.static_key = rkey;
-                rn.px_count = 1u;
-                rn.first_did = did;
-                rn.single_did = did;
-                if (did != SM_REPLAY_TAP_NO_DRAW) {
-                    rn.seen_dids.insert(did);
-                    rn.distinct_dids = 1u;
-                }
-                nodes.push_back(std::move(rn));
-            } else {
-                nidx = it->second;
-                nodes[nidx].px_count++;
-                if (did != SM_REPLAY_TAP_NO_DRAW && nodes[nidx].seen_dids.insert(did).second) {
-                    nodes[nidx].distinct_dids = static_cast<uint32_t>(nodes[nidx].seen_dids.size());
-                    if (nodes[nidx].distinct_dids > 1u) nodes[nidx].single_did = SM_REPLAY_TAP_NO_DRAW;
-                }
-            }
-            last_rkey = rkey;
-            last_did = did;
-            last_nidx = nidx;
-        }
-        px_node[i] = nidx;
-        if (did != SM_REPLAY_TAP_NO_DRAW && did <= max_did) {
-            if (draw_first_node[did] == 0xFFFFFFFFu) draw_first_node[did] = nidx;
-            else if (draw_first_node[did] != nidx) draw_multi_node[did] = 1u;
-        }
-    }
-
-    res.unique_raw_nodes = nodes.size();
-
-    // Stage 2: Exact O(1) Temporal Identity Resolution (H_prev(t) === H_cur(t-1), zero CV!)
-    std::unordered_map<uint32_t, uint64_t> next_prev_hcur_to_uid;
-    next_prev_hcur_to_uid.reserve(nodes.size() * 2u + 16u);
-
-    for (auto& rn : nodes) {
-        if (rn.kind == 1u) {
-            auto pit = prev_hcur_to_uid_.find(rn.h_prev);
-            if (pit != prev_hcur_to_uid_.end()) {
-                rn.raw_uid = pit->second;
-                res.chained_dual_mat++;
-            } else if (rn.h_cur == rn.h_prev) {
-                auto sit = static_dual_to_uid_.find(rn.static_key);
-                if (sit != static_dual_to_uid_.end()) {
-                    rn.raw_uid = sit->second;
-                    res.chained_dual_mat++;
-                }
-            }
-            if (rn.raw_uid == 0ull) {
-                for (uint32_t d : rn.seen_dids) {
-                    if (d <= max_did && draw_multi_node[d] == 0u && draw_fallback[d] != 0ull) {
-                        auto dit = single_draw_to_uid_.find(draw_fallback[d]);
-                        if (dit != single_draw_to_uid_.end()) {
-                            rn.raw_uid = dit->second;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (rn.raw_uid == 0ull) {
-                rn.raw_uid = mix64_tap(next_uid_seq_++);
-                if (rn.raw_uid == 0ull) rn.raw_uid = 1ull;
-                rn.newly_born = true;
-            }
-            next_prev_hcur_to_uid[rn.h_cur] = rn.raw_uid;
-            if (rn.h_cur == rn.h_prev) {
-                static_dual_to_uid_[rn.static_key] = rn.raw_uid;
-            }
-            for (uint32_t d : rn.seen_dids) {
-                if (d <= max_did && draw_multi_node[d] == 0u && draw_fallback[d] != 0ull) {
-                    single_draw_to_uid_[draw_fallback[d]] = rn.raw_uid;
-                }
-            }
-        } else {
-            rn.raw_uid = mix64_tap(rn.static_key ^ 0xA5A5A5A55A5A5A5Aull);
-            if (rn.raw_uid == 0ull) rn.raw_uid = 1ull;
-        }
-    }
-
-    // Stage 3: Level-2 Universal 3D Rigid Bone-Socket Clustering
-    auto resolve_socket_root = [&](uint64_t u) -> uint64_t {
-        for (int hop = 0; hop < 4; ++hop) {
-            auto it = socket_parent_.find(u);
-            if (it == socket_parent_.end() || it->second == u) break;
-            u = it->second;
-        }
-        return u;
-    };
-    auto dist2_cm = [](const RawNode& a, const RawNode& b) -> int64_t {
-        const int32_t dx = static_cast<int32_t>(static_cast<int16_t>(
-            static_cast<uint16_t>(static_cast<uint16_t>(a.px_cm) - static_cast<uint16_t>(b.px_cm))));
-        const int32_t dy = static_cast<int32_t>(static_cast<int16_t>(
-            static_cast<uint16_t>(static_cast<uint16_t>(a.py_cm) - static_cast<uint16_t>(b.py_cm))));
-        const int32_t dz = static_cast<int32_t>(static_cast<int16_t>(
-            static_cast<uint16_t>(static_cast<uint16_t>(a.pz_cm) - static_cast<uint16_t>(b.pz_cm))));
-        return static_cast<int64_t>(dx) * dx + static_cast<int64_t>(dy) * dy + static_cast<int64_t>(dz) * dz;
-    };
-
-    std::unordered_map<uint64_t, uint32_t> uid_to_node_idx;
-    std::vector<uint32_t> dual_node_indices;
-    for (uint32_t idx = 0; idx < static_cast<uint32_t>(nodes.size()); ++idx) {
-        if (nodes[idx].kind == 1u && nodes[idx].has_pos) {
-            uid_to_node_idx[nodes[idx].raw_uid] = idx;
-            dual_node_indices.push_back(idx);
-        }
-    }
-
-    for (uint32_t cidx : dual_node_indices) {
-        const RawNode& cn = nodes[cidx];
-        auto sit = socket_parent_.find(cn.raw_uid);
-        if (sit != socket_parent_.end()) {
-            auto pit = uid_to_node_idx.find(sit->second);
-            if (pit != uid_to_node_idx.end()) {
-                if (dist2_cm(cn, nodes[pit->second]) > 150ll * 150ll) {
-                    socket_parent_.erase(sit);
-                    independent_uids_.insert(cn.raw_uid);
-                }
-            }
-        }
-    }
-
-    static constexpr int64_t kSocketAttachMaxDist2Cm = 35ll * 35ll; // 35 cm (0.35 m)
-    for (uint32_t cidx : dual_node_indices) {
-        const RawNode& cn = nodes[cidx];
-        if (!cn.newly_born) continue;
-        if (socket_parent_.count(cn.raw_uid) || independent_uids_.count(cn.raw_uid)) continue;
-        if (cn.distinct_dids != 1u) {
-            independent_uids_.insert(cn.raw_uid);
-            continue;
-        }
-        uint64_t best_parent_uid = 0ull;
-        int64_t  best_d2 = kSocketAttachMaxDist2Cm + 1ll;
-        for (uint32_t pidx : dual_node_indices) {
-            if (pidx == cidx) continue;
-            const RawNode& pn = nodes[pidx];
-            if (pn.distinct_dids < 2u) continue;
-            if (static_cast<uint64_t>(pn.px_count) < static_cast<uint64_t>(cn.px_count) * 4ull) continue;
-            const uint64_t proot = resolve_socket_root(pn.raw_uid);
-            if (proot == cn.raw_uid) continue;
-            const int64_t d2 = dist2_cm(cn, pn);
-            if (d2 <= kSocketAttachMaxDist2Cm && d2 < best_d2) {
-                best_d2 = d2;
-                best_parent_uid = proot;
-            }
-        }
-        if (best_parent_uid != 0ull) {
-            socket_parent_[cn.raw_uid] = best_parent_uid;
-        } else {
-            independent_uids_.insert(cn.raw_uid);
-        }
-    }
-
-    std::unordered_set<uint64_t> uniq_entities;
-    uniq_entities.reserve(nodes.size());
-    for (auto& rn : nodes) {
-        rn.final_uid = resolve_socket_root(rn.raw_uid);
-        if (rn.final_uid != rn.raw_uid) res.socket_attached++;
-        uniq_entities.insert(rn.final_uid);
-    }
-    res.unique_entities = uniq_entities.size();
-
-    // Stage 4: Write per-pixel resolved entity UIDs
-    for (size_t i = 0; i < npix; ++i) {
-        const uint32_t nidx = px_node[i];
-        if (nidx != 0xFFFFFFFFu) out_entity_uids[i] = nodes[nidx].final_uid;
-    }
-
-    prev_hcur_to_uid_.swap(next_prev_hcur_to_uid);
-    frame_idx_++;
-
-    // Stage 5: Entity-Tree Auto-ROI Selection + Exact Pixel Mask + Exclusive Hide-Key Extraction
-    if (opt_roi_cfg && opt_roi_cfg->auto_roi_enabled) {
-        if (locked_target_uid_ == 0ull) {
-            const bool reverse_z = (opt_roi_cfg->roi_min_z >= 0.0f);
-            const float z_thresh = reverse_z ? opt_roi_cfg->roi_min_z : -opt_roi_cfg->roi_min_z;
-            std::unordered_map<uint64_t, uint32_t> tot_px;
-            std::unordered_map<uint64_t, uint32_t> roi_px;
-            for (uint32_t y = 0; y < height; ++y) {
-                const bool in_y = (y >= opt_roi_cfg->roi_y0 && y <= opt_roi_cfg->roi_y1);
-                const size_t row = static_cast<size_t>(y) * width;
-                for (uint32_t x = 0; x < width; ++x) {
-                    const uint64_t u = out_entity_uids[row + x];
-                    if (u == 0ull) continue;
-                    tot_px[u]++;
-                    if (in_y && x >= opt_roi_cfg->roi_x0 && x <= opt_roi_cfg->roi_x1) {
-                        bool z_ok = true;
-                        if (opt_depth_f32) {
-                            const float z = opt_depth_f32[row + x];
-                            z_ok = reverse_z ? (z >= z_thresh) : (z <= z_thresh);
-                        }
-                        if (z_ok) roi_px[u]++;
-                    }
-                }
-            }
-            uint64_t best_uid = 0ull, fallback_uid = 0ull;
-            uint32_t best_px = 0u, fallback_px = 0u;
-            for (const auto& kv : roi_px) {
-                const uint64_t u = kv.first;
-                const uint32_t rpx = kv.second;
-                const uint32_t tpx = tot_px[u];
-                if (rpx < opt_roi_cfg->roi_min_px) continue;
-                if (rpx > fallback_px) { fallback_px = rpx; fallback_uid = u; }
-                if (static_cast<uint64_t>(rpx) * 100ull >= static_cast<uint64_t>(tpx) * static_cast<uint64_t>(opt_roi_cfg->roi_min_pct)) {
-                    if (rpx > best_px) { best_px = rpx; best_uid = u; }
-                }
-            }
-            locked_target_uid_ = (best_uid != 0ull) ? best_uid : fallback_uid;
-        }
-
-        res.target_entity_uid = locked_target_uid_;
-        if (locked_target_uid_ != 0ull) {
-            // Record the target entity's root M_cur hash & 1cm world position for universal occluded inner-mesh peel closure
-            uint32_t best_root_px = 0u;
-            for (const auto& rn : nodes) {
-                if (rn.final_uid == locked_target_uid_ && rn.raw_uid == locked_target_uid_ && rn.px_count > best_root_px) {
-                    best_root_px = rn.px_count;
-                    res.target_root_hcur = rn.h_cur;
-                    res.target_root_px_cm = rn.px_cm;
-                    res.target_root_py_cm = rn.py_cm;
-                    res.target_root_pz_cm = rn.pz_cm;
-                    res.target_root_has_pos = rn.has_pos;
-                }
-            }
-            if (opt_out_mask_u8) opt_out_mask_u8->assign(npix, 0u);
-            std::unordered_map<uint32_t, uint32_t> draw_tot_px;
-            std::unordered_map<uint32_t, uint32_t> draw_tgt_px;
-            for (size_t i = 0; i < npix; ++i) {
-                const uint32_t did = draw_ids ? draw_ids[i] : SM_REPLAY_TAP_NO_DRAW;
-                const bool is_tgt = (out_entity_uids[i] == locked_target_uid_);
-                if (did != SM_REPLAY_TAP_NO_DRAW) {
-                    draw_tot_px[did]++;
-                    if (is_tgt) draw_tgt_px[did]++;
-                }
-                if (is_tgt) {
-                    res.target_pixels++;
-                    if (opt_out_mask_u8) (*opt_out_mask_u8)[i] = 255u;
-                }
-            }
-            for (const auto& kv : draw_tgt_px) {
-                const uint32_t did = kv.first;
-                const uint32_t tpx = kv.second;
-                const uint32_t tot = draw_tot_px[did];
-                if (tpx == 0u || tot == 0u) continue;
-                const bool is_exclusive = (static_cast<uint64_t>(tpx) * 100ull >= static_cast<uint64_t>(tot) * 95ull);
-                if (is_exclusive) {
-                    res.target_exclusive_draws++;
-                    if (opt_out_target_draws) opt_out_target_draws->insert(did);
-                    if (did <= max_did && draw_meta_lut[did]) {
-                        const auto& dm = *draw_meta_lut[did];
-                        if (dm.ind_key) {
-                            accum_target_ind_keys_.insert(dm.ind_key);
-                            if (opt_out_target_ind_keys) opt_out_target_ind_keys->insert(dm.ind_key);
-                        } else if (dm.vb0_key) {
-                            accum_target_vb0_keys_.insert(dm.vb0_key);
-                            if (opt_out_target_vb0_keys) opt_out_target_vb0_keys->insert(dm.vb0_key);
-                        }
-                        if (dm.ib_key) accum_target_ib_keys_.insert(dm.ib_key);
-                    }
-                } else {
-                    res.target_shared_draws++;
-                    if (did <= max_did && draw_meta_lut[did] && draw_meta_lut[did]->ind_key) {
-                        accum_shared_ind_keys_.insert(draw_meta_lut[did]->ind_key);
-                    }
-                }
-            }
-        }
-    }
-
-    return res;
-}
-
-bool sm_replay_tap_load_hide_keys_file(const std::string& path,
-                                       SmReplayTapConfig& cfg,
-                                       std::unordered_map<uint64_t, SmReplayTapEntityRef>* out_refs) {
-    FILE* f = fopen(path.c_str(), "r");
-    if (!f) return false;
-    char line[4096];
-    while (fgets(line, sizeof(line), f)) {
-        size_t len = strlen(line);
-        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
-        if (strncmp(line, "ind=", 4) == 0) {
-            sm_replay_tap_parse_hex_csv(line + 4, cfg.skip_ind);
-        } else if (strncmp(line, "vb0=", 4) == 0) {
-            sm_replay_tap_parse_hex_csv(line + 4, cfg.skip_vb0);
-        } else if (strncmp(line, "ib=", 3) == 0) {
-            sm_replay_tap_parse_hex_csv(line + 3, cfg.skip_ib);
-        } else if (out_refs && strncmp(line, "ref=", 4) == 0) {
-            unsigned long long fid = 0;
-            unsigned int hc = 0;
-            int px = 0, py = 0, pz = 0, hp = 0;
-            if (sscanf(line + 4, "%llu:%x:%d,%d,%d:%d", &fid, &hc, &px, &py, &pz, &hp) >= 2) {
-                SmReplayTapEntityRef r{};
-                r.frame_id = static_cast<uint64_t>(fid);
-                r.h_cur = static_cast<uint32_t>(hc);
-                r.px_cm = static_cast<int16_t>(px);
-                r.py_cm = static_cast<int16_t>(py);
-                r.pz_cm = static_cast<int16_t>(pz);
-                r.has_pos = (hp != 0);
-                (*out_refs)[r.frame_id] = r;
-            }
-        }
-    }
-    fclose(f);
-    return true;
-}
-
-size_t sm_replay_tap_peel_exposed_draws(uint32_t width, uint32_t height,
-                                        const uint32_t* inst_rgba32,
-                                        const uint32_t* draw_ids,
-                                        const std::vector<SmReplayTapDrawMeta>& draws,
-                                        const SmReplayTapEntityRef& ref,
-                                        std::unordered_set<uint64_t>& io_ind_keys,
-                                        std::unordered_set<uint64_t>& io_vb0_keys,
-                                        std::unordered_set<uint64_t>& io_ib_keys,
-                                        size_t* out_exposed_px) {
-    if (out_exposed_px) *out_exposed_px = 0u;
-    if (!inst_rgba32 || !draw_ids || width == 0u || height == 0u || ref.h_cur == 0u) return 0u;
-    const size_t npix = static_cast<size_t>(width) * height;
-
-    uint32_t max_did = 0u;
-    for (const auto& d : draws) {
-        if (d.draw_id > max_did && d.draw_id < 2000000u) max_did = d.draw_id;
-    }
-    std::vector<const SmReplayTapDrawMeta*> lut(static_cast<size_t>(max_did) + 1u, nullptr);
-    for (const auto& d : draws) {
-        if (d.draw_id <= max_did) lut[d.draw_id] = &d;
-    }
-
-    std::unordered_map<uint32_t, uint32_t> tot_px;
-    std::unordered_map<uint32_t, uint32_t> match_px;
-    size_t exposed = 0u;
-    static constexpr int64_t kPeelDist2Cm = 35ll * 35ll;
-
-    for (size_t i = 0; i < npix; ++i) {
-        const uint32_t did = draw_ids[i];
-        if (did == SM_REPLAY_TAP_NO_DRAW) continue;
-        tot_px[did]++;
-        const uint32_t w0 = inst_rgba32[i * 4 + 0];
-        const uint32_t w2 = inst_rgba32[i * 4 + 2];
-        const uint32_t w3 = inst_rgba32[i * 4 + 3];
-        const uint32_t flags = (w3 >> 12u) & 0xFu;
-        if ((flags & SM_INST_FLAG_DUAL_MAT) == 0u || w0 == 0u) continue;
-        bool matched = (w0 == ref.h_cur);
-        if (!matched && ref.has_pos && (flags & SM_INST_FLAG_WORLD_POS) != 0u) {
-            const int32_t dx = static_cast<int32_t>(static_cast<int16_t>(
-                static_cast<uint16_t>(static_cast<uint16_t>(w2 & 0xFFFFu) - static_cast<uint16_t>(ref.px_cm))));
-            const int32_t dy = static_cast<int32_t>(static_cast<int16_t>(
-                static_cast<uint16_t>(static_cast<uint16_t>(w2 >> 16u) - static_cast<uint16_t>(ref.py_cm))));
-            const int32_t dz = static_cast<int32_t>(static_cast<int16_t>(
-                static_cast<uint16_t>(static_cast<uint16_t>(w3 >> 16u) - static_cast<uint16_t>(ref.pz_cm))));
-            if (static_cast<int64_t>(dx) * dx + static_cast<int64_t>(dy) * dy + static_cast<int64_t>(dz) * dz <= kPeelDist2Cm) {
-                matched = true;
-            }
-        }
-        if (matched) {
-            match_px[did]++;
-            exposed++;
-        }
-    }
-    if (out_exposed_px) *out_exposed_px = exposed;
-
-    size_t added = 0u;
-    for (const auto& kv : match_px) {
-        const uint32_t did = kv.first;
-        const uint32_t mpx = kv.second;
-        const uint32_t tpx = tot_px[did];
-        if (mpx == 0u || tpx == 0u) continue;
-        // Exclusive inner mesh of the target entity (>= 95% of its pixels share target M_cur / <= 35 cm)
-        if (static_cast<uint64_t>(mpx) * 100ull >= static_cast<uint64_t>(tpx) * 95ull && did <= max_did && lut[did]) {
-            const auto& dm = *lut[did];
-            bool any_new = false;
-            if (dm.ind_key && io_ind_keys.insert(dm.ind_key).second) any_new = true;
-            else if (!dm.ind_key && dm.vb0_key && io_vb0_keys.insert(dm.vb0_key).second) any_new = true;
-            if (dm.ib_key) io_ib_keys.insert(dm.ib_key);
-            if (any_new) added++;
-        }
-    }
-    return added;
-}
-
 SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
     uint32_t width, uint32_t height,
     const uint32_t* asset_rgba32,
@@ -1218,52 +611,65 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
     const std::unordered_map<uint64_t, uint64_t>& view_to_img,
     const std::unordered_map<uint64_t, uint64_t>& img_content_hash,
     const std::unordered_map<uint64_t, uint32_t>& img_asset_id,
+    const std::unordered_set<uint64_t>& img_is_gpu_gen,
     const SmAssetIndex* opt_asset_index,
     std::vector<uint64_t>& out_asset_hashes,
-    std::vector<uint32_t>* opt_out_asset_ids) {
+    std::vector<uint8_t>* opt_out_prov_u8,
+    std::vector<uint32_t>* opt_out_asset_ids,
+    std::vector<uint64_t>* opt_out_img_ids) {
     SmReplayTapAssetResolveStats st{};
     const size_t npix = static_cast<size_t>(width) * height;
     out_asset_hashes.assign(npix, 0ull);
+    if (opt_out_prov_u8) opt_out_prov_u8->assign(npix, static_cast<uint8_t>(SM_ASSET_PROV_NONE));
     if (opt_out_asset_ids) opt_out_asset_ids->assign(npix, 0u);
+    if (opt_out_img_ids) opt_out_img_ids->assign(npix, 0ull);
     if (!asset_rgba32 || npix == 0u) return st;
 
     uint32_t max_did = 0u;
-    for (const auto& d : draws) {
-        if (d.draw_id > max_did && d.draw_id < 2000000u) max_did = d.draw_id;
-    }
-    std::vector<const SmReplayTapDrawMeta*> draw_lut(static_cast<size_t>(max_did) + 1u, nullptr);
-    for (const auto& d : draws) {
-        if (d.draw_id <= max_did) draw_lut[d.draw_id] = &d;
-    }
+    for (const auto& d : draws) if (d.draw_id > max_did) max_did = d.draw_id;
+    std::vector<const SmReplayTapDrawMeta*> draw_lut(max_did + 1u, nullptr);
+    for (const auto& d : draws) draw_lut[d.draw_id] = &d;
 
-    auto resolve_slot = [&](const SmReplayTapDrawMeta* dm, uint32_t idx, uint32_t sb,
-                            uint64_t& out_img_id, uint64_t& out_hash, uint32_t& out_aid, bool& out_was_content) {
-        out_img_id = 0ull; out_hash = 0ull; out_aid = 0u; out_was_content = false;
-        if (!dm || (sb & (1u << 31u)) == 0u) return;
-        const uint32_t set_i = (sb >> 16u) & 0xFFu;
+    struct SlotInfo {
+        uint64_t img_id = 0ull;
+        uint64_t content_hash = 0ull;
+        uint32_t smas_aid = 0u;
+        uint64_t smas_group_hash = 0ull;
+        bool     is_gpu_gen = false;
+    };
+
+    auto resolve_slot = [&](const SmReplayTapDrawMeta* dm, uint32_t idx, uint32_t sb) -> SlotInfo {
+        SlotInfo s{};
+        if (!dm || (sb & 0x80000000u) == 0u) return s;
+        const uint32_t set_i  = (sb >> 16u) & 0xFFu;
         const uint32_t bind_i = sb & 0xFFFFu;
-        if (set_i >= 4u) return;
+        if (set_i >= 4u) return s;
         const uint64_t dsid = dm->bound_ds[set_i];
-        if (dsid == 0ull) return;
+        if (dsid == 0ull) return s;
         auto dsit = ds_img_views.find(dsid);
-        if (dsit == ds_img_views.end()) return;
+        if (dsit == ds_img_views.end()) return s;
         auto bit = dsit->second.find(bind_i);
-        if (bit == dsit->second.end() || idx >= bit->second.size()) return;
+        if (bit == dsit->second.end() || idx >= bit->second.size()) return s;
         const uint64_t vid = bit->second[idx];
-        if (vid == 0ull) return;
+        if (vid == 0ull) return s;
         auto vit = view_to_img.find(vid);
-        if (vit == view_to_img.end() || vit->second == 0ull) return;
-        out_img_id = vit->second;
-        auto ait = img_asset_id.find(out_img_id);
-        if (ait != img_asset_id.end()) out_aid = ait->second;
-        auto hit = img_content_hash.find(out_img_id);
-        if (hit != img_content_hash.end() && hit->second != 0ull) {
-            out_hash = hit->second;
-            out_was_content = true;
-        } else {
-            // Runtime-generated / RT-baked texture: deterministic non-zero image handle fingerprint
-            out_hash = mix64_tap(out_img_id ^ 0xA24BAED4963EE407ull);
+        if (vit == view_to_img.end() || vit->second == 0ull) return s;
+        s.img_id = vit->second;
+        auto ait = img_asset_id.find(s.img_id);
+        if (ait != img_asset_id.end() && ait->second != 0u) {
+            s.smas_aid = ait->second;
+            if (opt_asset_index) {
+                if (const SmAssetEntry* ae = opt_asset_index->get(s.smas_aid)) {
+                    s.smas_group_hash = ae->group_hash ? ae->group_hash : mix64_tap(static_cast<uint64_t>(s.smas_aid));
+                }
+            }
         }
+        auto hit = img_content_hash.find(s.img_id);
+        if (hit != img_content_hash.end() && hit->second != 0ull) {
+            s.content_hash = hit->second;
+        }
+        s.is_gpu_gen = (img_is_gpu_gen.count(s.img_id) != 0u);
+        return s;
     };
 
     std::unordered_set<uint64_t> uniq_assets;
@@ -1271,12 +677,13 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
     uniq_assets.reserve(1024u);
     uniq_imgs.reserve(1024u);
 
-    // 1-entry scanline cache gives ~97% hit rate -> <2 ms at 1080p!
+    // Exact 1-entry scanline cache (pure memoization of deterministic lookup)
     uint32_t last_did = SM_REPLAY_TAP_NO_DRAW;
     uint32_t last_w0 = 0u, last_w1 = 0u, last_w2 = 0u, last_w3 = 0u;
-    uint64_t last_out_h = 0ull;
+    uint64_t last_out_h = 0ull, last_out_img = 0ull;
     uint32_t last_out_aid = 0u;
-    bool     last_tex_ok = false, last_content_ok = false, last_smas_ok = false;
+    uint8_t  last_prov = SM_ASSET_PROV_NONE;
+    bool     last_tex_ok = false;
 
     for (size_t i = 0; i < npix; ++i) {
         const uint32_t w0 = asset_rgba32[i * 4 + 0];
@@ -1289,57 +696,95 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
         const uint32_t did = draw_ids ? draw_ids[i] : SM_REPLAY_TAP_NO_DRAW;
         if (did == last_did && w0 == last_w0 && w1 == last_w1 && w2 == last_w2 && w3 == last_w3) {
             out_asset_hashes[i] = last_out_h;
+            if (opt_out_prov_u8) (*opt_out_prov_u8)[i] = last_prov;
             if (opt_out_asset_ids) (*opt_out_asset_ids)[i] = last_out_aid;
+            if (opt_out_img_ids) (*opt_out_img_ids)[i] = last_out_img;
             if (last_tex_ok) st.tex_resolved_px++;
-            if (last_content_ok) st.content_hashed_px++;
-            if (last_smas_ok) st.smas_hit_px++;
+            if (last_prov == SM_ASSET_PROV_SMAS01) st.smas_hit_px++;
+            else if (last_prov == SM_ASSET_PROV_STATIC_HASH) st.static_hash_px++;
+            else if (last_prov == SM_ASSET_PROV_GPU_RT) st.gpu_rt_px++;
+            else st.unaccounted_px++;
             continue;
         }
 
         const SmReplayTapDrawMeta* dm = (did != SM_REPLAY_TAP_NO_DRAW && did <= max_did) ? draw_lut[did] : nullptr;
-        uint64_t img0 = 0ull, h0 = 0ull, img1 = 0ull, h1 = 0ull;
-        uint32_t aid0 = 0u, aid1 = 0u;
-        bool ch0 = false, ch1 = false;
-        resolve_slot(dm, w0, w1, img0, h0, aid0, ch0);
-        resolve_slot(dm, w2, w3, img1, h1, aid1, ch1);
+        SlotInfo s0 = resolve_slot(dm, w0, w1);
+        SlotInfo s1 = resolve_slot(dm, w2, w3);
 
+        // Strict deterministic 1:1 provenance priority (ZERO handle-hash faking, ZERO synthetic pair mixing!):
+        //   1. Exact SMAS01 archive asset match (slot 0, else slot 1)
+        //   2. Exact CPU CopyBufferToImage / CopyImage static byte content hash (slot 0, else slot 1)
+        //   3. Explicitly proven GPU-generated RenderTarget / StorageImage (slot 0, else slot 1)
+        //   4. Unaccounted (fail-closed)
         uint64_t final_h = 0ull;
-        uint32_t final_aid = (aid0 != 0u) ? aid0 : aid1;
-        if (final_aid != 0u && opt_asset_index) {
-            if (const SmAssetEntry* ae = opt_asset_index->get(final_aid)) {
-                final_h = ae->group_hash ? ae->group_hash : mix64_tap(static_cast<uint64_t>(final_aid));
-            }
-        }
-        if (final_h == 0ull) {
-            if (h0 != 0ull && h1 != 0ull) final_h = mix64_tap(h0 ^ mix64_tap(h1));
-            else if (h0 != 0ull) final_h = mix64_tap(h0);
-            else if (h1 != 0ull) final_h = mix64_tap(h1);
-        }
-        if (final_h == 0ull && (w1 != 0u || w3 != 0u)) {
-            final_h = mix64_tap((static_cast<uint64_t>(w0) | (static_cast<uint64_t>(w1) << 32u)) ^
-                                mix64_tap(static_cast<uint64_t>(w2) | (static_cast<uint64_t>(w3) << 32u)));
+        uint32_t final_aid = 0u;
+        uint64_t final_img = s0.img_id ? s0.img_id : s1.img_id;
+        uint8_t  prov = SM_ASSET_PROV_UNACCOUNTED;
+
+        if (s0.smas_aid != 0u && s0.smas_group_hash != 0ull) {
+            final_h = s0.smas_group_hash; final_aid = s0.smas_aid; final_img = s0.img_id;
+            prov = SM_ASSET_PROV_SMAS01;
+        } else if (s1.smas_aid != 0u && s1.smas_group_hash != 0ull) {
+            final_h = s1.smas_group_hash; final_aid = s1.smas_aid; final_img = s1.img_id;
+            prov = SM_ASSET_PROV_SMAS01;
+        } else if (s0.content_hash != 0ull) {
+            final_h = s0.content_hash; final_img = s0.img_id;
+            prov = SM_ASSET_PROV_STATIC_HASH;
+        } else if (s1.content_hash != 0ull) {
+            final_h = s1.content_hash; final_img = s1.img_id;
+            prov = SM_ASSET_PROV_STATIC_HASH;
+        } else if (s0.is_gpu_gen || s1.is_gpu_gen) {
+            final_h = 0ull; // GPU-rendered target is NOT a static asset!
+            final_img = s0.is_gpu_gen ? s0.img_id : s1.img_id;
+            prov = SM_ASSET_PROV_GPU_RT;
         }
 
         last_did = did; last_w0 = w0; last_w1 = w1; last_w2 = w2; last_w3 = w3;
-        last_out_h = final_h;
-        last_out_aid = final_aid;
-        last_tex_ok = (img0 != 0ull || img1 != 0ull);
-        last_content_ok = (ch0 || ch1);
-        last_smas_ok = (final_aid != 0u);
+        last_out_h = final_h; last_out_aid = final_aid; last_out_img = final_img;
+        last_prov = prov;
+        last_tex_ok = (s0.img_id != 0ull || s1.img_id != 0ull);
 
-        if (img0) uniq_imgs.insert(img0);
-        if (img1) uniq_imgs.insert(img1);
+        if (s0.img_id) uniq_imgs.insert(s0.img_id);
+        if (s1.img_id) uniq_imgs.insert(s1.img_id);
         if (final_h) uniq_assets.insert(final_h);
         if (last_tex_ok) st.tex_resolved_px++;
-        if (last_content_ok) st.content_hashed_px++;
-        if (last_smas_ok) st.smas_hit_px++;
+        if (prov == SM_ASSET_PROV_SMAS01) st.smas_hit_px++;
+        else if (prov == SM_ASSET_PROV_STATIC_HASH) st.static_hash_px++;
+        else if (prov == SM_ASSET_PROV_GPU_RT) st.gpu_rt_px++;
+        else st.unaccounted_px++;
+
         out_asset_hashes[i] = final_h;
+        if (opt_out_prov_u8) (*opt_out_prov_u8)[i] = prov;
         if (opt_out_asset_ids) (*opt_out_asset_ids)[i] = final_aid;
+        if (opt_out_img_ids) (*opt_out_img_ids)[i] = final_img;
     }
 
     st.unique_assets = uniq_assets.size();
     st.unique_imgs = uniq_imgs.size();
     return st;
+}
+
+bool sm_replay_tap_write_asset_prov_ppm(const std::string& path,
+                                        uint32_t width, uint32_t height,
+                                        const uint8_t* prov_u8) {
+    if (!prov_u8 || width == 0u || height == 0u) return false;
+    const size_t npix = static_cast<size_t>(width) * height;
+    std::vector<uint8_t> rgb(npix * 3u, 0u);
+    for (size_t i = 0; i < npix; ++i) {
+        switch (prov_u8[i]) {
+            case SM_ASSET_PROV_SMAS01:      rgb[i*3+0] =  40u; rgb[i*3+1] = 210u; rgb[i*3+2] =  80u; break; // Green: exact .forge/SMAS01 match
+            case SM_ASSET_PROV_STATIC_HASH: rgb[i*3+0] =  50u; rgb[i*3+1] = 130u; rgb[i*3+2] = 240u; break; // Blue: exact CopyBufToImg static hash
+            case SM_ASSET_PROV_GPU_RT:      rgb[i*3+0] = 245u; rgb[i*3+1] = 200u; rgb[i*3+2] =  30u; break; // Yellow: GPU-generated RT/StorageImage
+            case SM_ASSET_PROV_UNACCOUNTED: rgb[i*3+0] = 255u; rgb[i*3+1] =  20u; rgb[i*3+2] =  20u; break; // Red: fail-closed unaccounted!
+            default: break; // Black: sky/no geometry
+        }
+    }
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) return false;
+    fprintf(f, "P6\n%u %u\n255\n", width, height);
+    fwrite(rgb.data(), 1, rgb.size(), f);
+    fclose(f);
+    return true;
 }
 
 bool sm_replay_tap_write_preview_ppm(const std::string& path,

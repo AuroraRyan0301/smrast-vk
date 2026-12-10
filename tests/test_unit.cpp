@@ -1714,57 +1714,7 @@ TEST_CASE("Trace Shrinkage: adaptive XOR UPLOAD_BATCH and GOP pack roundtrip") {
 // ============================================================================
 // 16. Track A (Universal SPIR-V Instance-ID) & Track B (O(1) Asset Index SMAS01)
 // ============================================================================
-TEST_CASE("Track A + Track B: SPIR-V Instance-ID patching & O(1) SMAS01 Asset Index") {
-    SUBCASE("sm_spirv_patch_vs_emit_instance_id & sm_spirv_patch_fs_append_id_mrt produce valid SPIR-V") {
-        // Minimal Vertex Shader with InstanceIndex input + OpReturn
-        SpvBuilder vs;
-        vs.emit(sm_spv::OpCapability, {1u});
-        vs.emit(sm_spv::OpMemoryModel, {0u, 1u});
-        vs.emit(sm_spv::OpEntryPoint, {0u, 10u, 0x6e69616du, 0u, 7u}); // Vertex %10 "main" %7
-        vs.emit(sm_spv::OpDecorate, {7u, sm_spv::DecorationBuiltIn, 43u}); // BuiltIn InstanceIndex
-        vs.emit(sm_spv::OpTypeVoid, {1u});
-        vs.emit(sm_spv::OpTypeFunction, {2u, 1u});
-        vs.emit(sm_spv::OpTypeInt, {3u, 32u, 0u});
-        vs.emit(sm_spv::OpTypePointer, {6u, sm_spv::StorageClassInput, 3u});
-        vs.emit(sm_spv::OpVariable, {6u, 7u, sm_spv::StorageClassInput});
-        vs.emit(sm_spv::OpFunction, {1u, 10u, 0u, 2u});
-        vs.emit(sm_spv::OpLabel, {11u});
-        vs.emit(sm_spv::OpLoad, {3u, 12u, 7u});
-        vs.emit(253u, {}); // OpReturn
-        vs.emit(sm_spv::OpFunctionEnd, {});
-
-        auto vres = sm_spirv_patch_vs_emit_instance_id(vs.words, 15u, 0u, 7u);
-        CHECK(vres.patched);
-        CHECK(vres.has_raw_inst_id);
-        CHECK(sm_spirv_validate_stream(vs.words));
-        uint32_t max_out = 0u;
-        CHECK(sm_spirv_max_io_location(vs.words, true, max_out));
-        CHECK_EQ(max_out, 15u);
-
-        // Minimal Fragment Shader (existing MRT 0) -> append MRT 5 (inst) + MRT 6 (draw)
-        SpvBuilder fs;
-        fs.emit(sm_spv::OpCapability, {1u});
-        fs.emit(sm_spv::OpMemoryModel, {0u, 1u});
-        fs.emit(sm_spv::OpEntryPoint, {4u, 20u, 0x6e69616du, 0u, 15u}); // Fragment %20 "main" %15
-        fs.emit(sm_spv::OpDecorate, {15u, sm_spv::DecorationLocation, 0u});
-        fs.emit(sm_spv::OpTypeVoid, {1u});
-        fs.emit(sm_spv::OpTypeFunction, {2u, 1u});
-        fs.emit(sm_spv::OpTypeFloat, {3u, 32u});
-        fs.emit(sm_spv::OpTypeVector, {4u, 3u, 4u});
-        fs.emit(sm_spv::OpTypePointer, {5u, sm_spv::StorageClassOutput, 4u});
-        fs.emit(sm_spv::OpVariable, {5u, 15u, sm_spv::StorageClassOutput});
-        fs.emit(sm_spv::OpFunction, {1u, 20u, 0u, 2u});
-        fs.emit(sm_spv::OpLabel, {21u});
-        fs.emit(253u, {});
-        fs.emit(sm_spv::OpFunctionEnd, {});
-
-        CHECK(sm_spirv_patch_fs_append_id_mrt(fs.words, 15u, 5u, 6u, true, true, 7u, true));
-        CHECK(sm_spirv_validate_stream(fs.words));
-        uint32_t max_fs_out = 0u;
-        CHECK(sm_spirv_max_io_location(fs.words, true, max_fs_out));
-        CHECK_EQ(max_fs_out, 6u);
-    }
-
+TEST_CASE("Track B: O(1) SMAS01 Asset Index & Universal Pixel-Level Asset Provenance") {
     SUBCASE("SmAssetIndex DX12 256B row-pitch invariance, u16==u32 IB hash, LOD grouping, SMAS01 roundtrip") {
         // 1. DX12 256-byte row-pitch padding must produce IDENTICAL mip hash to tightly-packed DDS!
         //    64x64 BC7: 16x16 blocks * 16B/block = 256B tight row; 32x32 BC7: 8x8 blocks * 16B = 128B tight row -> padded to 256B!
@@ -1832,12 +1782,6 @@ TEST_CASE("Track A + Track B: SPIR-V Instance-ID patching & O(1) SMAS01 Asset In
 
         std::remove(smas_path.c_str());
     }
-}
-
-// ============================================================================
-// 17. Universal Pure-Transform-Provenance Entity Tree, O(1) Temporal Chain & Normal MRT
-// ============================================================================
-TEST_CASE("Pure-Transform-Provenance Entity Tree, O(1) H_prev->H_cur Chain & SPIR-V Normal MRT") {
     SUBCASE("sm_spirv_detect_fs_normal_mrt identifies N*0.5+0.5 world normal and rejects 12+12-bit packed velocity") {
         // Minimal GBuffer FS with 2 outputs:
         //   loc 0: clamp(N * 0.5 + 0.5, 0, 1)  -> world normal!
@@ -1899,255 +1843,11 @@ TEST_CASE("Pure-Transform-Provenance Entity Tree, O(1) H_prev->H_cur Chain & SPI
         CHECK(ni.is_packed_velocity[1]);
     }
 
-    SUBCASE("SmReplayTapTemporalTracker: O(1) H_prev->H_cur swapped multi-instance chain + 2-level 3D Entity Tree") {
-        // 32x16 synthetic scene over 2 frames:
-        //   - Yasuke (moving player): kimono (did=10) + head (did=11) + eyeballs (did=12, shared with Guard R!)
-        //     share bit-identical M_cur! Hairpin (did=13) is a rigid bone socket 6 cm away!
-        //   - Guard L (did=20 + did=21[slot 0 in f0, SWAPPED to slot 1 in f1!]): 131 cm away from Yasuke!
-        //   - Guard R (did=21[slot 1 in f0, SWAPPED to slot 0 in f1!] + did=12 eyeballs + did=22 hat): 137 cm away!
-        //   - Static Tree (did=30, STATIC_L2 persistent ID): zero flicker across frames!
-        const uint32_t W = 32u, H = 16u;
-        const size_t N = W * H;
-
-        auto pack_inst = [](uint32_t h_cur, uint32_t h_prev, int16_t px, int16_t py, int16_t pz, uint32_t flags, uint32_t tag) {
-            std::array<uint32_t, 4> u{};
-            u[0] = h_cur;
-            u[1] = h_prev;
-            u[2] = static_cast<uint32_t>(static_cast<uint16_t>(px)) |
-                   (static_cast<uint32_t>(static_cast<uint16_t>(py)) << 16u);
-            u[3] = (static_cast<uint32_t>(static_cast<uint16_t>(pz)) << 16u) |
-                   ((flags & 0xFu) << 12u) | (tag & 0xFFFu);
-            return u;
-        };
-
-        std::vector<SmReplayTapDrawMeta> draws;
-        auto add_draw = [&](uint32_t id, uint64_t ind_k, uint64_t vs_h) {
-            SmReplayTapDrawMeta d{};
-            d.draw_id = id; d.ind_key = ind_k; d.vs_hash = vs_h; d.fs_hash = 0x1000ull + id;
-            draws.push_back(d);
-        };
-        add_draw(10u, 0xAAAA0010ull, 0x179a9e60ull); // Yasuke kimono (exclusive)
-        add_draw(11u, 0xAAAA0011ull, 0xbc11c8aaull); // Yasuke head (exclusive)
-        add_draw(12u, 0xAAAA0012ull, 0xbc11c8aaull); // Shared eyeballs (Yasuke + Guard R!)
-        add_draw(13u, 0xAAAA0013ull, 0xb07c6d2full); // Yasuke hairpin (rigid socket 6 cm from root!)
-        add_draw(20u, 0xBBBB0020ull, 0x179a9e60ull); // Guard L body
-        add_draw(21u, 0xBBBB0021ull, 0x179a9e60ull); // Shared multi-instance coat (Guard L + Guard R, SWAPS slots!)
-        add_draw(22u, 0xBBBB0022ull, 0xb07c6d2full); // Guard R hat (137 cm from Yasuke, 5 cm from Guard R!)
-        add_draw(30u, 0xCCCC0030ull, 0xc2a1aec0ull); // Tree (STATIC_L2)
-
-        const uint32_t F_DUAL = SM_INST_FLAG_DUAL_MAT | SM_INST_FLAG_WORLD_POS;
-        const uint32_t F_STAT = SM_INST_FLAG_STATIC;
-
-        auto fill_rect = [&](std::vector<uint32_t>& inst, std::vector<uint32_t>& dids, std::vector<float>& dep,
-                             uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
-                             uint32_t did, std::array<uint32_t, 4> u, float z) {
-            for (uint32_t y = y0; y < y1; ++y) {
-                for (uint32_t x = x0; x < x1; ++x) {
-                    size_t idx = static_cast<size_t>(y) * W + x;
-                    dids[idx] = did;
-                    dep[idx] = z;
-                    for (int k = 0; k < 4; ++k) inst[idx * 4 + k] = u[k];
-                }
-            }
-        };
-
-        // Frame 0 transforms
-        const uint32_t H_YAS_0 = 0x11110001u, H_YAS_1 = 0x11110002u;
-        const uint32_t H_PIN_0 = 0x22220001u, H_PIN_1 = 0x22220002u;
-        const uint32_t H_GL_0  = 0x33330001u, H_GL_1  = 0x33330002u;
-        const uint32_t H_GR_0  = 0x44440001u, H_GR_1  = 0x44440002u;
-        const uint32_t H_HAT_0 = 0x55550001u, H_HAT_1 = 0x55550002u;
-
-        std::vector<uint32_t> inst0(N * 4u, 0u), did0(N, SM_REPLAY_TAP_NO_DRAW);
-        std::vector<float> dep0(N, 0.0f);
-        // Yasuke at (1000, 500, 16) cm -> kimono (8x8=64px), head (4x4=16px), eyeballs (2x2=4px), hairpin at (1006, 500, 16) cm (2x2=4px)
-        fill_rect(inst0, did0, dep0,  8, 4, 16, 12, 10u, pack_inst(H_YAS_0, 0x11110000u, 1000, 500, 16, F_DUAL, 1u), 0.20f);
-        fill_rect(inst0, did0, dep0, 10, 2, 14,  4, 11u, pack_inst(H_YAS_0, 0x11110000u, 1000, 500, 16, F_DUAL, 1u), 0.20f);
-        fill_rect(inst0, did0, dep0, 11, 2, 13,  3, 12u, pack_inst(H_YAS_0, 0x11110000u, 1000, 500, 16, F_DUAL, 1u), 0.21f);
-        fill_rect(inst0, did0, dep0, 14, 2, 16,  4, 13u, pack_inst(H_PIN_0, 0x22220000u, 1006, 500, 16, F_DUAL, 1u), 0.21f);
-        // Guard L at (869, 500, 16) cm (131 cm away from Yasuke!)
-        fill_rect(inst0, did0, dep0,  0, 4,  4, 12, 20u, pack_inst(H_GL_0, 0x33330000u, 869, 500, 16, F_DUAL, 1u), 0.12f);
-        fill_rect(inst0, did0, dep0,  4, 4,  6, 12, 21u, pack_inst(H_GL_0, 0x33330000u, 869, 500, 16, F_DUAL, 1u), 0.12f);
-        // Guard R at (1137, 500, 16) cm (137 cm away from Yasuke!) + shared eyeballs + rigid hat 5 cm from Guard R!
-        fill_rect(inst0, did0, dep0, 20, 4, 26, 12, 21u, pack_inst(H_GR_0, 0x44440000u, 1137, 500, 16, F_DUAL, 1u), 0.10f);
-        fill_rect(inst0, did0, dep0, 22, 4, 24,  5, 12u, pack_inst(H_GR_0, 0x44440000u, 1137, 500, 16, F_DUAL, 1u), 0.10f);
-        fill_rect(inst0, did0, dep0, 21, 2, 25,  4, 22u, pack_inst(H_HAT_0, 0x55550000u, 1142, 500, 16, F_DUAL, 1u), 0.10f);
-        // Static Tree
-        fill_rect(inst0, did0, dep0, 28, 0, 32, 16, 30u, pack_inst(0x99990001u, 0x99990001u, 0, 0, 0, F_STAT, 1u), 0.02f);
-
-        SmReplayTapConfig rcfg{};
-        rcfg.auto_roi_enabled = true;
-        rcfg.roi_x0 = 8; rcfg.roi_y0 = 2; rcfg.roi_x1 = 16; rcfg.roi_y1 = 12;
-        rcfg.roi_min_z = 0.04f; rcfg.roi_min_px = 16u; rcfg.roi_min_pct = 60u;
-
-        SmReplayTapTemporalTracker tracker;
-        std::vector<uint64_t> uid0, uid1;
-        std::vector<uint8_t> mask0, mask1;
-        std::unordered_set<uint32_t> td0, td1;
-        std::unordered_set<uint64_t> tind0, tind1;
-
-        auto r0 = tracker.resolve_frame(W, H, inst0.data(), did0.data(), draws, uid0, dep0.data(), &rcfg, &mask0, &td0, &tind0);
-        // All 4 parts of Yasuke (kimono, head, eyeballs, AND 6 cm hairpin!) must share ONE entity UID!
-        const uint64_t u_yas0 = uid0[6 * W + 10];
-        CHECK(u_yas0 != 0ull);
-        CHECK_EQ(uid0[3 * W + 11], u_yas0); // head
-        CHECK_EQ(uid0[2 * W + 12], u_yas0); // eyeballs (shared draw 12!)
-        CHECK_EQ(uid0[3 * W + 15], u_yas0); // hairpin (Level-2 bone-socket attached!)
-        // Guards must be DISTINCT entities from Yasuke and from each other!
-        const uint64_t u_gl0 = uid0[6 * W + 2];
-        const uint64_t u_gr0 = uid0[6 * W + 22];
-        CHECK(u_gl0 != 0ull);
-        CHECK(u_gr0 != 0ull);
-        CHECK(u_gl0 != u_yas0);
-        CHECK(u_gr0 != u_yas0);
-        CHECK(u_gl0 != u_gr0);
-        CHECK_EQ(uid0[6 * W + 5], u_gl0);   // Guard L coat (did=21) merges with Guard L body (did=20)!
-        CHECK_EQ(uid0[4 * W + 23], u_gr0);  // Guard R eyeballs (shared draw 12) stays Guard R!
-        CHECK_EQ(uid0[3 * W + 22], u_gr0);  // Guard R hat (5 cm from Guard R) attaches to Guard R, NOT Yasuke!
-        // Auto-ROI locked onto Yasuke, mask includes hairpin (15,3) and excludes Guard R hat (22,3) & Guard R eyeballs (23,4)!
-        CHECK_EQ(r0.target_entity_uid, u_yas0);
-        CHECK_EQ(mask0[6 * W + 10], 255u);
-        CHECK_EQ(mask0[3 * W + 15], 255u);  // hairpin included!
-        CHECK_EQ(mask0[2 * W + 12], 255u);  // Yasuke eyeballs included!
-        CHECK_EQ(mask0[4 * W + 23], 0u);    // Guard R eyeballs excluded!
-        CHECK_EQ(mask0[3 * W + 22], 0u);    // Guard R hat excluded!
-        // Exclusive hide keys include kimono(10), head(11), hairpin(13), and EXCLUDE shared eyeballs(12)!
-        CHECK(tind0.count(0xAAAA0010ull) == 1u);
-        CHECK(tind0.count(0xAAAA0011ull) == 1u);
-        CHECK(tind0.count(0xAAAA0013ull) == 1u);
-        CHECK(tind0.count(0xAAAA0012ull) == 0u);
-        CHECK_EQ(r0.target_shared_draws, 1u);
-
-        // Frame 1: everyone walks +50 cm (completely new H_cur, H_prev(f1) === H_cur(f0)!),
-        // and Guard L / Guard R swap positions inside multi-instance draw 21!
-        std::vector<uint32_t> inst1(N * 4u, 0u), did1(N, SM_REPLAY_TAP_NO_DRAW);
-        std::vector<float> dep1(N, 0.0f);
-        fill_rect(inst1, did1, dep1,  9, 4, 17, 12, 10u, pack_inst(H_YAS_1, H_YAS_0, 1050, 500, 16, F_DUAL, 1u), 0.20f);
-        fill_rect(inst1, did1, dep1, 11, 2, 15,  4, 11u, pack_inst(H_YAS_1, H_YAS_0, 1050, 500, 16, F_DUAL, 1u), 0.20f);
-        fill_rect(inst1, did1, dep1, 12, 2, 14,  3, 12u, pack_inst(H_YAS_1, H_YAS_0, 1050, 500, 16, F_DUAL, 1u), 0.21f);
-        fill_rect(inst1, did1, dep1, 15, 2, 17,  4, 13u, pack_inst(H_PIN_1, H_PIN_0, 1059, 500, 16, F_DUAL, 1u), 0.21f);
-        fill_rect(inst1, did1, dep1,  1, 4,  5, 12, 20u, pack_inst(H_GL_1,  H_GL_0,   919, 500, 16, F_DUAL, 1u), 0.12f);
-        fill_rect(inst1, did1, dep1,  5, 4,  7, 12, 21u, pack_inst(H_GL_1,  H_GL_0,   919, 500, 16, F_DUAL, 1u), 0.12f);
-        fill_rect(inst1, did1, dep1, 21, 4, 27, 12, 21u, pack_inst(H_GR_1,  H_GR_0,  1187, 500, 16, F_DUAL, 1u), 0.10f);
-        fill_rect(inst1, did1, dep1, 23, 4, 25,  5, 12u, pack_inst(H_GR_1,  H_GR_0,  1187, 500, 16, F_DUAL, 1u), 0.10f);
-        fill_rect(inst1, did1, dep1, 22, 2, 26,  4, 22u, pack_inst(H_HAT_1, H_HAT_0, 1192, 500, 16, F_DUAL, 1u), 0.10f);
-        fill_rect(inst1, did1, dep1, 28, 0, 32, 16, 30u, pack_inst(0x99990001u, 0x99990001u, 0, 0, 0, F_STAT, 1u), 0.02f);
-
-        auto r1 = tracker.resolve_frame(W, H, inst1.data(), did1.data(), draws, uid1, dep1.data(), &rcfg, &mask1, &td1, &tind1);
-        CHECK(r1.chained_dual_mat >= 5u);
-        // 100% BIT-EXACT temporal stability across moving frame 0 -> frame 1!
-        CHECK_EQ(uid1[6 * W + 11], u_yas0); // Yasuke kimono
-        CHECK_EQ(uid1[3 * W + 16], u_yas0); // Yasuke hairpin
-        CHECK_EQ(uid1[6 * W + 6],  u_gl0);  // Guard L coat (did=21) -> ZERO FLICKER!
-        CHECK_EQ(uid1[6 * W + 23], u_gr0);  // Guard R coat (did=21) -> ZERO FLICKER!
-        CHECK_EQ(uid1[3 * W + 23], u_gr0);  // Guard R hat -> ZERO FLICKER!
-        CHECK_EQ(uid1[8 * W + 30], uid0[8 * W + 30]); // Static tree -> ZERO FLICKER!
-        CHECK_EQ(mask1[3 * W + 16], 255u);  // Hairpin stays masked in f1!
-        CHECK_EQ(mask1[3 * W + 23], 0u);    // Guard R hat stays unmasked in f1!
-
-        // Occluded inner-mesh depth-peel closure: newly exposed inner teeth draw (did=14) shares H_YAS_1!
-        SmReplayTapDrawMeta d_teeth{};
-        d_teeth.draw_id = 14u; d_teeth.ind_key = 0xAAAA0014ull; d_teeth.vs_hash = 0xde7980d3ull;
-        draws.push_back(d_teeth);
-        std::vector<uint32_t> inst_peel(N * 4u, 0u), did_peel(N, SM_REPLAY_TAP_NO_DRAW);
-        std::vector<float> dep_peel(N, 0.0f);
-        fill_rect(inst_peel, did_peel, dep_peel, 11, 3, 13, 5, 14u, pack_inst(H_YAS_1, H_YAS_0, 1050, 500, 16, F_DUAL, 1u), 0.19f);
-        fill_rect(inst_peel, did_peel, dep_peel, 21, 4, 27, 12, 21u, pack_inst(H_GR_1, H_GR_0, 1187, 500, 16, F_DUAL, 1u), 0.10f);
-        SmReplayTapEntityRef ref1{1836ull, r1.target_root_hcur, r1.target_root_px_cm, r1.target_root_py_cm, r1.target_root_pz_cm, r1.target_root_has_pos};
-        CHECK_EQ(ref1.h_cur, H_YAS_1);
-        std::unordered_set<uint64_t> peel_ind = tind1, peel_vb0, peel_ib;
-        size_t exposed_px = 0u;
-        size_t added_peel = sm_replay_tap_peel_exposed_draws(W, H, inst_peel.data(), did_peel.data(), draws, ref1, peel_ind, peel_vb0, peel_ib, &exposed_px);
-        CHECK_EQ(added_peel, 1u);
-        CHECK_EQ(exposed_px, 4u);
-        CHECK(peel_ind.count(0xAAAA0014ull) == 1u);
-        CHECK(peel_ind.count(0xBBBB0021ull) == 0u);
-    }
-
-    SUBCASE("sm_spirv_patch_fs_visbuf_id_mrt traces FragCoord -> OpImageFetch -> L1 -> L2 object ID -> L3 float transform loads") {
-        // Minimal VisBuf Material Resolve FS (matches Nanite / Micropolygon deferred resolve):
-        //   FragCoord -> OpImageFetch(u32 VisBuf) -> L1 SSBO[0] -> L2 SSBO[1] (obj_id=%52) -> L3 SSBO[2] (6 float transform loads)
-        SpvBuilder fs;
-        fs.emit(sm_spv::OpCapability, {1u}); // Shader
-        fs.emit(sm_spv::OpMemoryModel, {0u, 1u});
-        fs.emit(sm_spv::OpEntryPoint, {4u, 20u, 0x6e69616du, 0u, 15u, 16u, 17u, 18u, 19u, 25u});
-        fs.emit(sm_spv::OpDecorate, {15u, sm_spv::DecorationBuiltIn, 15u}); // BuiltIn FragCoord
-        fs.emit(sm_spv::OpDecorate, {25u, sm_spv::DecorationLocation, 0u}); // out GBuffer col0
-        fs.emit(sm_spv::OpTypeVoid, {1u});
-        fs.emit(sm_spv::OpTypeFunction, {2u, 1u});
-        fs.emit(sm_spv::OpTypeFloat, {3u, 32u});
-        fs.emit(sm_spv::OpTypeInt, {4u, 32u, 0u});
-        fs.emit(sm_spv::OpTypeVector, {5u, 3u, 4u}); // v4float
-        fs.emit(sm_spv::OpTypeVector, {6u, 4u, 4u}); // v4uint
-        fs.emit(sm_spv::OpTypeVector, {7u, 4u, 2u}); // v2uint
-        fs.emit(sm_spv::OpTypeImage, {8u, 4u, 1u, 0u, 0u, 0u, 1u, 0u}); // Image2D uint
-        fs.emit(sm_spv::OpTypeRuntimeArray, {9u, 4u});  // uint[]
-        fs.emit(sm_spv::OpTypeStruct, {10u, 9u});       // SSBO { uint[] }
-        fs.emit(sm_spv::OpTypePointer, {11u, sm_spv::StorageClassInput, 5u});
-        fs.emit(sm_spv::OpTypePointer, {12u, 0u, 8u}); // StorageClassUniformConstant (0)
-        fs.emit(sm_spv::OpTypePointer, {13u, sm_spv::StorageClassStorageBuffer, 10u});
-        fs.emit(sm_spv::OpTypePointer, {14u, sm_spv::StorageClassStorageBuffer, 4u});
-        fs.emit(sm_spv::OpTypePointer, {24u, sm_spv::StorageClassOutput, 5u});
-        fs.emit(sm_spv::OpVariable, {11u, 15u, sm_spv::StorageClassInput});           // FragCoord
-        fs.emit(sm_spv::OpVariable, {12u, 16u, 0u});                                  // VisBuf image (UniformConstant)
-        fs.emit(sm_spv::OpVariable, {13u, 17u, sm_spv::StorageClassStorageBuffer});   // L1 VisibleCluster SSBO
-        fs.emit(sm_spv::OpVariable, {13u, 18u, sm_spv::StorageClassStorageBuffer});   // L2 Instance SSBO
-        fs.emit(sm_spv::OpVariable, {13u, 19u, sm_spv::StorageClassStorageBuffer});   // L3 Transform SSBO
-        fs.emit(sm_spv::OpVariable, {24u, 25u, sm_spv::StorageClassOutput});          // GBuffer col0
-        fs.emit(sm_spv::OpConstant, {4u, 30u, 0u});
-        fs.emit(sm_spv::OpConstant, {4u, 31u, 7u});
-        fs.emit(sm_spv::OpConstant, {4u, 32u, 1u});
-        fs.emit(sm_spv::OpFunction, {1u, 20u, 0u, 2u});
-        fs.emit(sm_spv::OpLabel, {21u});
-        // FragCoord -> OpImageFetch(VisBuf) -> vis_id
-        fs.emit(sm_spv::OpLoad, {5u, 40u, 15u});
-        fs.emit(sm_spv::OpCompositeExtract, {3u, 41u, 40u, 0u});
-        fs.emit(sm_spv::OpCompositeExtract, {3u, 42u, 40u, 1u});
-        fs.emit(109u, {4u, 43u, 41u}); // OpConvertFToU
-        fs.emit(109u, {4u, 44u, 42u});
-        fs.emit(sm_spv::OpCompositeConstruct, {7u, 45u, 43u, 44u});
-        fs.emit(sm_spv::OpLoad, {8u, 46u, 16u});
-        fs.emit(95u, {6u, 47u, 46u, 45u, 2u, 30u}); // OpImageFetch Lod 0
-        fs.emit(sm_spv::OpCompositeExtract, {4u, 48u, 47u, 0u}); // vis_id
-        fs.emit(194u, {4u, 49u, 48u, 31u}); // cluster_idx = vis_id >> 7
-        // L1: %17[cluster_idx] -> inst_slot (%50)
-        fs.emit(sm_spv::OpAccessChain, {14u, 50u, 17u, 30u, 49u});
-        fs.emit(sm_spv::OpLoad, {4u, 51u, 50u});
-        // L2: %18[inst_slot] -> persistent obj_id (%53)
-        fs.emit(sm_spv::OpAccessChain, {14u, 52u, 18u, 30u, 51u});
-        fs.emit(sm_spv::OpLoad, {4u, 53u, 52u});
-        // L3: %19[obj_id + 0..5] -> 6 float transform loads (via OpBitcast %float)
-        uint32_t next_ssa = 60u;
-        for (uint32_t k = 0; k < 6u; ++k) {
-            uint32_t idx = (k == 0u) ? 53u : next_ssa++;
-            if (k > 0u) fs.emit(128u, {4u, idx, 53u, 32u}); // OpIAdd
-            uint32_t ptr = next_ssa++;
-            uint32_t ld  = next_ssa++;
-            uint32_t flt = next_ssa++;
-            fs.emit(sm_spv::OpAccessChain, {14u, ptr, 19u, 30u, idx});
-            fs.emit(sm_spv::OpLoad, {4u, ld, ptr});
-            fs.emit(124u, {3u, flt, ld}); // OpBitcast %float
-        }
-        fs.emit(253u, {}); // OpReturn
-        fs.emit(sm_spv::OpFunctionEnd, {});
-
-        REQUIRE(sm_spirv_validate_stream(fs.words));
-        auto vr = sm_spirv_patch_fs_visbuf_id_mrt(fs.words, 5u, 6u, true, 1u);
-        CHECK(vr.patched);
-        CHECK(vr.has_raw_inst_id);
-        CHECK(vr.has_l2_pivot);
-        CHECK(sm_spirv_validate_stream(fs.words));
-        uint32_t max_out = 0u;
-        CHECK(sm_spirv_max_io_location(fs.words, true, max_out));
-        CHECK_EQ(max_out, 6u);
-    }
-
-    SUBCASE("Track B: sm_spirv_patch_fs_append_asset_mrt captures Bindless + classic 2D texture samples") {
-        // Bindless FS: set=1, binding=2 OpTypeRuntimeArray(OpTypeImage 2D float) sampled with dynamic idx -> col2
+    SUBCASE("Track B: sm_spirv_patch_fs_append_asset_mrt captures Bindless 2D texture + DrawID MRT") {
         SpvBuilder fs;
         fs.emit(sm_spv::OpCapability, {1u});
         fs.emit(sm_spv::OpMemoryModel, {0u, 1u});
-        fs.emit(sm_spv::OpEntryPoint, {4u, 20u, 0x6e69616du, 0u, 15u, 16u}); // Fragment %20 "main" %15 (in) %16 (out)
+        fs.emit(sm_spv::OpEntryPoint, {4u, 20u, 0x6e69616du, 0u, 15u, 16u});
         fs.emit(sm_spv::OpDecorate, {15u, sm_spv::DecorationLocation, 0u});
         fs.emit(sm_spv::OpDecorate, {16u, sm_spv::DecorationLocation, 2u});
         fs.emit(sm_spv::OpDecorate, {17u, 34u, 1u}); // DescriptorSet 1
@@ -2166,102 +1866,97 @@ TEST_CASE("Pure-Transform-Provenance Entity Tree, O(1) H_prev->H_cur Chain & SPI
         fs.emit(sm_spv::OpTypeRuntimeArray, {10u, 7u});
         fs.emit(sm_spv::OpTypePointer, {11u, sm_spv::StorageClassInput, 4u});
         fs.emit(sm_spv::OpTypePointer, {12u, sm_spv::StorageClassOutput, 5u});
-        fs.emit(sm_spv::OpTypePointer, {13u, 0u, 10u}); // UniformConstant ptr to RuntimeArray<Image2D>
-        fs.emit(sm_spv::OpTypePointer, {14u, 0u, 7u});  // UniformConstant ptr to Image2D
-        fs.emit(sm_spv::OpTypePointer, {19u, 0u, 8u});  // UniformConstant ptr to Sampler
+        fs.emit(sm_spv::OpTypePointer, {13u, 0u, 10u});
+        fs.emit(sm_spv::OpTypePointer, {14u, 0u, 7u});
+        fs.emit(sm_spv::OpTypePointer, {19u, 0u, 8u});
         fs.emit(sm_spv::OpVariable, {11u, 15u, sm_spv::StorageClassInput});
         fs.emit(sm_spv::OpVariable, {12u, 16u, sm_spv::StorageClassOutput});
         fs.emit(sm_spv::OpVariable, {13u, 17u, 0u});
         fs.emit(sm_spv::OpVariable, {19u, 18u, 0u});
-        fs.emit(sm_spv::OpConstant, {3u, 25u, 0x3f000000u}); // 0.5f
-        fs.emit(sm_spv::OpConstantComposite, {6u, 26u, 25u, 25u}); // vec2(0.5)
+        fs.emit(sm_spv::OpConstant, {3u, 25u, 0x3f000000u});
+        fs.emit(sm_spv::OpConstantComposite, {6u, 26u, 25u, 25u});
         fs.emit(sm_spv::OpFunction, {1u, 20u, 0u, 2u});
         fs.emit(sm_spv::OpLabel, {21u});
-        fs.emit(sm_spv::OpLoad, {4u, 30u, 15u}); // dynamic tex_idx
+        fs.emit(sm_spv::OpLoad, {4u, 30u, 15u});
         fs.emit(sm_spv::OpAccessChain, {14u, 31u, 17u, 30u});
         fs.emit(sm_spv::OpLoad, {7u, 32u, 31u});
         fs.emit(sm_spv::OpLoad, {8u, 33u, 18u});
-        fs.emit(86u, {9u, 34u, 32u, 33u}); // OpSampledImage
-        fs.emit(87u, {5u, 35u, 34u, 26u}); // OpImageSampleImplicitLod
+        fs.emit(86u, {9u, 34u, 32u, 33u});
+        fs.emit(87u, {5u, 35u, 34u, 26u});
         fs.emit(sm_spv::OpStore, {16u, 35u});
         fs.emit(253u, {});
         fs.emit(sm_spv::OpFunctionEnd, {});
 
         REQUIRE(sm_spirv_validate_stream(fs.words));
-        auto ar = sm_spirv_patch_fs_append_asset_mrt(fs.words, 7u);
+        auto ar = sm_spirv_patch_fs_append_asset_mrt(fs.words, 5u, 6u);
         CHECK(ar.patched);
         CHECK(ar.has_tex_sample);
         CHECK_EQ(ar.num_captured, 1u);
         CHECK(sm_spirv_validate_stream(fs.words));
         uint32_t max_out = 0u;
         CHECK(sm_spirv_max_io_location(fs.words, true, max_out));
-        CHECK_EQ(max_out, 7u);
+        CHECK_EQ(max_out, 6u);
     }
 
-    SUBCASE("Track B: sm_replay_tap_resolve_pixel_assets + TemporalTracker asset fallback") {
+    SUBCASE("Track B: strict 4-bucket pixel asset provenance (SMAS01 / StaticHash / GPU_RT / Unaccounted)") {
         SmDsImgViewMap ds_views;
-        ds_views[0xD100ull][2u].assign(5u, 0ull);
-        ds_views[0xD100ull][2u][2u] = 0x1002ull;
-        ds_views[0xD100ull][2u][3u] = 0x1003ull;
+        ds_views[0xD100ull][2u].assign(6u, 0ull);
+        ds_views[0xD100ull][2u][1u] = 0x1001ull; // SMAS01 matched
+        ds_views[0xD100ull][2u][2u] = 0x1002ull; // Static CPU upload hash only
+        ds_views[0xD100ull][2u][3u] = 0x1003ull; // GPU RenderTarget (no static upload)
+        ds_views[0xD100ull][2u][4u] = 0x1004ull; // Unaccounted (fail-closed)
 
         std::unordered_map<uint64_t, uint64_t> view_to_img = {
+            {0x1001ull, 0xA001ull},
             {0x1002ull, 0xA002ull},
             {0x1003ull, 0xA003ull},
+            {0x1004ull, 0xA004ull},
         };
         std::unordered_map<uint64_t, uint64_t> img_hash = {
+            {0xA001ull, 0xDEADBEEF33334444ull},
             {0xA002ull, 0xCAFEBABE11112222ull},
-            {0xA003ull, 0xDEADBEEF33334444ull},
         };
         SmAssetIndex idx;
-        const uint32_t a1 = idx.add_asset("Env/Kyoto/Ground_Stone_D");
+        const uint32_t a1 = idx.add_asset("DataPC_boot.forge/0x85c817c3/0x0001/tex_roof", "anvil/0x0001");
         idx.add_tex_hash(0xDEADBEEF33334444ull, a1);
         const SmAssetEntry* e1 = idx.get(a1);
         REQUIRE(e1 != nullptr);
-        std::unordered_map<uint64_t, uint32_t> img_aid = {
-            {0xA003ull, a1},
-        };
+        std::unordered_map<uint64_t, uint32_t> img_aid = {{0xA001ull, a1}};
+        std::unordered_set<uint64_t> gpu_gen = {0xA003ull};
 
-        std::vector<SmReplayTapDrawMeta> draws(2);
+        std::vector<SmReplayTapDrawMeta> draws(1);
         draws[0].draw_id = 0u;
         draws[0].bound_ds[1] = 0xD100ull;
-        draws[1].draw_id = 1u;
-        draws[1].bound_ds[1] = 0xD100ull;
 
-        // 2x1 pixels: px0 samples bindless (set=1, bind=2, idx=2 -> content hash only),
-        //             px1 samples bindless (set=1, bind=2, idx=3 -> SMAS01 group_hash!)
         const uint32_t sb = (1u << 31u) | (1u << 16u) | 2u;
-        const uint32_t asset_rgba[8] = {
+        const uint32_t asset_rgba[16] = {
+            1u, sb, 0u, 0u,
             2u, sb, 0u, 0u,
             3u, sb, 0u, 0u,
+            4u, sb, 0u, 0u,
         };
-        const uint32_t dids[2] = {0u, 1u};
-        std::vector<uint64_t> out_h;
+        const uint32_t dids[4] = {0u, 0u, 0u, 0u};
+        std::vector<uint64_t> out_h, out_imgs;
+        std::vector<uint8_t> out_prov;
         std::vector<uint32_t> out_aid;
-        auto stats = sm_replay_tap_resolve_pixel_assets(
-            2u, 1u, asset_rgba, dids, draws, ds_views, view_to_img, img_hash, img_aid, &idx, out_h, &out_aid);
-        CHECK_EQ(stats.covered_px, 2u);
-        CHECK_EQ(stats.tex_resolved_px, 2u);
-        CHECK_EQ(stats.content_hashed_px, 2u);
-        CHECK_EQ(stats.smas_hit_px, 1u);
-        CHECK_EQ(stats.unique_assets, 2u);
-        CHECK(out_h[0] != 0ull);
-        CHECK_EQ(out_h[1], e1->group_hash);
-        CHECK_EQ(out_aid[0], 0u);
-        CHECK_EQ(out_aid[1], a1);
-
-        // Verify TemporalTracker uses Track B asset hash for kind==4 fallback pixels across different draw_ids
-        SmReplayTapTemporalTracker tracker;
-        const uint32_t fallback_inst[8] = {
-            0u, 0u, 0u, 1u, // w2=0 (kind=4 fallback)
-            0u, 0u, 0u, 1u,
-        };
-        std::vector<uint64_t> uids_f0, uids_f1;
-        tracker.resolve_frame(2u, 1u, fallback_inst, dids, draws, uids_f0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, out_h.data());
-        const uint32_t dids_swapped[2] = {1u, 0u}; // draw_id changed on next frame, asset hash stayed identical!
-        tracker.resolve_frame(2u, 1u, fallback_inst, dids_swapped, draws, uids_f1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, out_h.data());
-        CHECK(uids_f0[0] != 0ull);
-        CHECK_EQ(uids_f0[0], uids_f1[0]);
-        CHECK_EQ(uids_f0[1], uids_f1[1]);
-        CHECK(uids_f0[0] != uids_f0[1]);
+        auto st = sm_replay_tap_resolve_pixel_assets(
+            4u, 1u, asset_rgba, dids, draws, ds_views, view_to_img, img_hash, img_aid, gpu_gen, &idx,
+            out_h, &out_prov, &out_aid, &out_imgs);
+        CHECK_EQ(st.covered_px, 4u);
+        CHECK_EQ(st.tex_resolved_px, 4u);
+        CHECK_EQ(st.smas_hit_px, 1u);
+        CHECK_EQ(st.static_hash_px, 1u);
+        CHECK_EQ(st.gpu_rt_px, 1u);
+        CHECK_EQ(st.unaccounted_px, 1u);
+        CHECK_EQ(out_prov[0], static_cast<uint8_t>(SM_ASSET_PROV_SMAS01));
+        CHECK_EQ(out_prov[1], static_cast<uint8_t>(SM_ASSET_PROV_STATIC_HASH));
+        CHECK_EQ(out_prov[2], static_cast<uint8_t>(SM_ASSET_PROV_GPU_RT));
+        CHECK_EQ(out_prov[3], static_cast<uint8_t>(SM_ASSET_PROV_UNACCOUNTED));
+        CHECK_EQ(out_h[0], e1->group_hash);
+        CHECK_EQ(out_h[1], 0xCAFEBABE11112222ull);
+        CHECK_EQ(out_h[2], 0ull); // GPU RT must NEVER masquerade as a static asset hash
+        CHECK_EQ(out_h[3], 0ull); // Unaccounted must fail closed to 0
+        CHECK_EQ(out_aid[0], a1);
+        CHECK_EQ(out_imgs[2], 0xA003ull);
     }
 }

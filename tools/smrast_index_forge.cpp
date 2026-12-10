@@ -1,61 +1,112 @@
 // ============================================================================
-// smrast_index_forge.cpp — Offline Universal SMAS01 Asset Indexer
+// smrast_index_forge.cpp — Offline Universal SMAS01 Asset Indexer (Zero Heuristics)
 //
-// Builds a compact binary SMAS01 (.smas) O(1) lookup index from:
-//   1. Unpacked engine asset trees (--dir <root>): parses .dds (BC1..BC7/RGBA8)
-//      and raw index buffers (.ib16/.ib32) preserving exact canonical asset paths
-//      (UE4/UE5 FModel/CUE4Parse exports, Unity exports, AnvilToolkit exports).
-//   2. Direct Anvil .forge v42 archives (--forge <file.forge> [--ooz <libooz.so>]):
-//      reads scimitar v42 FAT, decompresses multi-block 0x1004FA9957FBAA33 Oodle
-//      Kraken payloads, extracts embedded asset strings + BCn mip hashes directly
-//      without unpacking 144 GB to disk.
+// Builds a compact, deterministic binary SMAS01 (.smas) O(1) lookup index from:
+//   1. Unpacked engine asset trees (--dir <root>):
+//      Parses .dds (DX10 / FourCC / uncompressed) and hashes ALL mips using
+//      sm_asset_hash_tex_mip(), preserving exact canonical asset paths.
+//   2. Direct Anvil .forge v42 archives (--forge <file.forge> / --forge-dir <dir>):
+//      Parses exact scimitar v42 FAT tables (following next_tab chains), checks
+//      exact 8-byte RawDataBlock magic (0x1004FA9957FBAA33) across ALL resource
+//      types (no hardcoded rtype whitelist), decompresses via statically linked
+//      Oodle Kraken (third_party/ooz), extracts exact CompiledTextureData
+//      (class tag 0x13237fe9, ver==3, magic==0x25e) records, and hashes ALL
+//      inline mips using exact inline_offset_base + DX12 256-byte row-pitch
+//      stripping. Any unrecognized Anvil texture format is logged fail-closed.
 // ============================================================================
 
 #include "smrast_asset_index.h"
+#include "ooz.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
-#include <dlfcn.h>
+#include <fcntl.h>
+#include <map>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace {
 
-using PfnKrakenDecompress = int (*)(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst_len);
-
-static uint32_t rd32(const uint8_t* p) {
-    uint32_t v = 0; std::memcpy(&v, p, 4); return v;
+static inline uint32_t rd32(const uint8_t* p) {
+    uint32_t v = 0u;
+    std::memcpy(&v, p, 4u);
+    return v;
 }
-static uint64_t rd64(const uint8_t* p) {
-    uint64_t v = 0; std::memcpy(&v, p, 8); return v;
+
+static inline uint64_t rd64(const uint8_t* p) {
+    uint64_t v = 0ull;
+    std::memcpy(&v, p, 8u);
+    return v;
+}
+
+static inline int64_t rdi64(const uint8_t* p) {
+    int64_t v = 0;
+    std::memcpy(&v, p, 8u);
+    return v;
+}
+
+static bool pread_exact(int fd, void* buf, size_t n, uint64_t off) {
+    uint8_t* dst = static_cast<uint8_t*>(buf);
+    size_t got = 0u;
+    while (got < n) {
+        ssize_t r = pread(fd, dst + got, n - got, static_cast<off_t>(off + got));
+        if (r <= 0) return false;
+        got += static_cast<size_t>(r);
+    }
+    return true;
+}
+
+static std::string to_lower_str(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
 }
 
 static std::string to_lower_ext(const std::string& p) {
     size_t dot = p.rfind('.');
     if (dot == std::string::npos) return "";
-    std::string e = p.substr(dot);
-    for (char& c : e) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return e;
+    return to_lower_str(p.substr(dot));
 }
+
+// ============================================================================
+// Part 1: Unpacked DDS Directory Indexer (UE4/UE5 / Unity / AnvilToolkit)
+// ============================================================================
 
 static bool dxgi_to_block_info(uint32_t dxgi_fmt, uint32_t& bw, uint32_t& bh, uint32_t& bb) {
     switch (dxgi_fmt) {
         case 70: case 71: case 72: // BC1
         case 79: case 80: case 81: // BC4
-            bw = 4; bh = 4; bb = 8; return true;
+            bw = 4u; bh = 4u; bb = 8u; return true;
         case 73: case 74: case 75: // BC2
         case 76: case 77: case 78: // BC3
         case 82: case 83: case 84: // BC5
         case 94: case 95: case 96: // BC6H
         case 97: case 98: case 99: // BC7
-            bw = 4; bh = 4; bb = 16; return true;
-        case 28: case 29: case 87: case 91: // RGBA8 / BGRA8
-            bw = 1; bh = 1; bb = 4; return true;
+            bw = 4u; bh = 4u; bb = 16u; return true;
+        case 60: case 61: case 62: case 63: case 64: // R8
+            bw = 1u; bh = 1u; bb = 1u; return true;
+        case 48: case 49: case 50: case 51: case 52: // R8G8
+        case 53: case 54: case 55: case 56: case 57: case 58: case 59: // R16
+            bw = 1u; bh = 1u; bb = 2u; return true;
+        case 27: case 28: case 29: case 30: case 31: case 32: // RGBA8
+        case 87: case 88: case 90: case 91: // BGRA8 / BGRX8
+        case 23: case 24: case 25: case 26: // R10G10B10A2 / R11G11B10F
+        case 33: case 34: case 35: case 36: case 37: case 38: // R16G16
+        case 39: case 40: case 41: case 42: case 43: // R32
+            bw = 1u; bh = 1u; bb = 4u; return true;
+        case 9: case 10: case 11: case 12: case 13: case 14: // RGBA16
+        case 15: case 16: case 17: case 18: // R32G32
+            bw = 1u; bh = 1u; bb = 8u; return true;
+        case 1: case 2: case 3: case 4: // RGBA32
+            bw = 1u; bh = 1u; bb = 16u; return true;
         default:
             return false;
     }
@@ -63,55 +114,57 @@ static bool dxgi_to_block_info(uint32_t dxgi_fmt, uint32_t& bw, uint32_t& bh, ui
 
 static size_t index_dds_file(const std::string& full_path, const std::string& rel_path, SmAssetIndex& idx) {
     FILE* f = fopen(full_path.c_str(), "rb");
-    if (!f) return 0;
+    if (!f) return 0u;
     fseek(f, 0, SEEK_END);
     long fsz = ftell(f);
     fseek(f, 0, SEEK_SET);
-    if (fsz < 128) { fclose(f); return 0; }
+    if (fsz < 128) { fclose(f); return 0u; }
     std::vector<uint8_t> buf(static_cast<size_t>(fsz));
-    if (fread(buf.data(), 1, buf.size(), f) != buf.size()) { fclose(f); return 0; }
+    if (fread(buf.data(), 1, buf.size(), f) != buf.size()) { fclose(f); return 0u; }
     fclose(f);
 
-    if (rd32(buf.data()) != 0x20534444u || rd32(buf.data() + 4) != 124u) return 0; // "DDS "
-    const uint32_t h = rd32(buf.data() + 12);
-    const uint32_t w = rd32(buf.data() + 16);
-    uint32_t mip_cnt = rd32(buf.data() + 28);
-    if (mip_cnt == 0) mip_cnt = 1;
-    const uint32_t pf_flags = rd32(buf.data() + 80);
-    const uint32_t fourcc = rd32(buf.data() + 84);
-    const uint32_t rgb_bits = rd32(buf.data() + 88);
+    if (rd32(buf.data()) != 0x20534444u || rd32(buf.data() + 4u) != 124u) return 0u; // "DDS "
+    const uint32_t h = rd32(buf.data() + 12u);
+    const uint32_t w = rd32(buf.data() + 16u);
+    uint32_t mip_cnt = rd32(buf.data() + 28u);
+    if (mip_cnt == 0u) mip_cnt = 1u;
+    const uint32_t pf_flags = rd32(buf.data() + 80u);
+    const uint32_t fourcc = rd32(buf.data() + 84u);
+    const uint32_t rgb_bits = rd32(buf.data() + 88u);
 
-    size_t data_off = 128;
-    uint32_t bw = 0, bh = 0, bb = 0;
-    if ((pf_flags & 0x4u) && fourcc == 0x30315844u && buf.size() >= 148) { // "DX10"
-        const uint32_t dxgi = rd32(buf.data() + 128);
-        data_off = 148;
-        if (!dxgi_to_block_info(dxgi, bw, bh, bb)) return 0;
+    size_t data_off = 128u;
+    uint32_t bw = 0u, bh = 0u, bb = 0u;
+    if ((pf_flags & 0x4u) && fourcc == 0x30315844u && buf.size() >= 148u) { // "DX10"
+        const uint32_t dxgi = rd32(buf.data() + 128u);
+        data_off = 148u;
+        if (!dxgi_to_block_info(dxgi, bw, bh, bb)) return 0u;
     } else if (pf_flags & 0x4u) {
-        if (fourcc == 0x31545844u || fourcc == 0x31495441u) { bw = 4; bh = 4; bb = 8; }      // DXT1 / ATI1
-        else if (fourcc == 0x33545844u || fourcc == 0x35545844u || fourcc == 0x32495441u) { bw = 4; bh = 4; bb = 16; } // DXT3/DXT5/ATI2
-        else return 0;
+        if (fourcc == 0x31545844u || fourcc == 0x31495441u) { bw = 4u; bh = 4u; bb = 8u; } // DXT1 / ATI1
+        else if (fourcc == 0x33545844u || fourcc == 0x35545844u || fourcc == 0x32495441u) { bw = 4u; bh = 4u; bb = 16u; } // DXT3/DXT5/ATI2
+        else return 0u;
     } else if (rgb_bits == 32u) {
-        bw = 1; bh = 1; bb = 4;
+        bw = 1u; bh = 1u; bb = 4u;
+    } else if (rgb_bits == 16u) {
+        bw = 1u; bh = 1u; bb = 2u;
+    } else if (rgb_bits == 8u) {
+        bw = 1u; bh = 1u; bb = 1u;
     } else {
-        return 0;
+        return 0u;
     }
 
     uint32_t aid = 0u;
-    size_t added = 0;
+    size_t added = 0u;
     uint32_t mw = w, mh = h;
-    for (uint32_t m = 0; m < mip_cnt && data_off < buf.size(); ++m) {
+    for (uint32_t m = 0u; m < mip_cnt && data_off < buf.size(); ++m) {
         const uint32_t bx = (mw + bw - 1u) / bw;
         const uint32_t by = (mh + bh - 1u) / bh;
         const size_t mbytes = static_cast<size_t>(bx) * by * bb;
         if (data_off + mbytes > buf.size()) break;
-        if (mw >= 16u && mh >= 16u && mw <= 512u && mh <= 512u) {
-            uint64_t mh64 = sm_asset_hash_tex_mip(buf.data() + data_off, mbytes, mw, mh, bw, bh, bb, 0u);
-            if (mh64 != 0ull) {
-                if (aid == 0u) aid = idx.add_asset(rel_path);
-                idx.add_tex_hash(mh64, aid, (mw << 16u) | (mh & 0xFFFFu));
-                added++;
-            }
+        const uint64_t mh64 = sm_asset_hash_tex_mip(buf.data() + data_off, mbytes, mw, mh, bw, bh, bb, 0u);
+        if (mh64 != 0ull) {
+            if (aid == 0u) aid = idx.add_asset(rel_path);
+            idx.add_tex_hash(mh64, aid, (mw << 16u) | (mh & 0xFFFFu));
+            added++;
         }
         data_off += mbytes;
         mw = std::max(1u, mw >> 1u);
@@ -120,14 +173,22 @@ static size_t index_dds_file(const std::string& full_path, const std::string& re
     return added;
 }
 
-static void walk_dir_index(const std::string& root, const std::string& sub, SmAssetIndex& idx, size_t& files_ok, size_t& hashes_ok) {
+static void walk_dir_index(const std::string& root, const std::string& sub, SmAssetIndex& idx,
+                           size_t& files_ok, size_t& hashes_ok) {
     std::string cur = sub.empty() ? root : (root + "/" + sub);
     DIR* d = opendir(cur.c_str());
     if (!d) return;
+    std::vector<std::string> names;
     struct dirent* e;
     while ((e = readdir(d))) {
         std::string nm = e->d_name;
         if (nm == "." || nm == "..") continue;
+        names.push_back(std::move(nm));
+    }
+    closedir(d);
+    std::sort(names.begin(), names.end());
+
+    for (const std::string& nm : names) {
         std::string rel = sub.empty() ? nm : (sub + "/" + nm);
         std::string full = root + "/" + rel;
         struct stat st{};
@@ -135,231 +196,555 @@ static void walk_dir_index(const std::string& root, const std::string& sub, SmAs
         if (S_ISDIR(st.st_mode)) {
             walk_dir_index(root, rel, idx, files_ok, hashes_ok);
         } else if (S_ISREG(st.st_mode)) {
-            std::string ext = to_lower_ext(nm);
-            if (ext == ".dds") {
+            if (to_lower_ext(nm) == ".dds") {
                 size_t n = index_dds_file(full, rel, idx);
-                if (n > 0) { files_ok++; hashes_ok += n; }
+                if (n > 0u) { files_ok++; hashes_ok += n; }
             }
         }
     }
-    closedir(d);
 }
 
-// Extract printable asset-like ASCII identifier from an Anvil v42 decompressed payload (if present)
-static std::string extract_embedded_name(const uint8_t* data, size_t len) {
-    const size_t scan_lim = std::min<size_t>(len, 4096u);
-    std::string best;
-    for (size_t i = 0; i < scan_lim; ) {
-        if (std::isalnum(data[i]) || data[i] == '_' || data[i] == '/') {
-            size_t j = i;
-            bool has_alpha = false, has_sep = false;
-            while (j < scan_lim && (std::isalnum(data[j]) || data[j] == '_' || data[j] == '-' || data[j] == '/' || data[j] == '.')) {
-                if (std::isalpha(data[j])) has_alpha = true;
-                if (data[j] == '_' || data[j] == '/') has_sep = true;
-                j++;
-            }
-            if (has_alpha && has_sep && (j - i) >= 8u && (j - i) <= 120u && (j - i) > best.size()) {
-                best.assign(reinterpret_cast<const char*>(data + i), j - i);
-            }
-            i = j + 1u;
-        } else {
-            ++i;
-        }
+// ============================================================================
+// Part 2: Exact Anvil .forge v42 CompiledTextureData (0x13237fe9) Indexer
+// ============================================================================
+
+static constexpr uint64_t kAnvilRawDataMagic = 0x1004FA9957FBAA33ull;
+static constexpr uint32_t kAnvilStreamChunkRtype = 0x4c8bd3bfu; // Raw streaming mip/mesh blobs (no RawDataBlock header)
+
+// Exact Anvil v42 CompiledTextureData format -> (block_w, block_h, block_bytes).
+// Only empirically verified formats are mapped; unknown formats are logged fail-closed.
+static bool anvil_fmt_block(uint32_t afmt, uint32_t& bw, uint32_t& bh, uint32_t& bb) {
+    switch (afmt) {
+        case 0u: case 1u: case 15u: // RGBA8 / BGRA8 / R32F
+            bw = 1u; bh = 1u; bb = 4u; return true;
+        case 2u: case 3u: case 6u: // BC1 / BC4
+            bw = 4u; bh = 4u; bb = 8u; return true;
+        case 4u: case 5u: case 7u: case 8u: case 9u: case 10u: // BC2 / BC3 / BC5 / BC6H / BC7
+            bw = 4u; bh = 4u; bb = 16u; return true;
+        case 28u: // R16F
+            bw = 1u; bh = 1u; bb = 2u; return true;
+        default:
+            return false;
     }
-    return best;
 }
 
-// Decompress Anvil .forge v42 Oodle Kraken entry (sequence of 0x1004FA9957FBAA33 chunks)
-// Returns the largest decompressed payload chunk (actual asset body, skipping the small 20-byte metadata chunk).
-static bool decompress_anvil_entry(const uint8_t* raw, size_t raw_sz, PfnKrakenDecompress kraken, std::vector<uint8_t>& out) {
-    out.clear();
-    if (raw_sz < 24u) return false;
-    bool found_magic = false;
-    std::vector<uint8_t> best_chunk;
-    size_t scan = 0u;
-    while (scan + 23u <= raw_sz) {
-        if (rd64(raw + scan) != 0x1004FA9957FBAA33ull) { scan++; continue; }
-        found_magic = true;
-        // Exact v42 chunk header verified on AC Shadows DataPC_AnimusRoom.forge:
-        //   +0: u64 magic (0x1004FA9957FBAA33)
-        //   +8: u16 ver (3), +10: u8 comp_type (8=Oodle Kraken), +11: u8 flags
-        //  +12: u16 max_block_shift, +14: u8 sub_flags, +15: u32 num_blocks
-        //  +19: num_blocks * (u32 uncomp_sz, u32 comp_sz)
-        //  +19 + num_blocks*8: concatenated blocks (each prefixed with 4-byte checksum)
-        const uint32_t nblocks = rd32(raw + scan + 15u);
-        const size_t tbl_off = scan + 19u;
-        if (nblocks == 0u || nblocks > 4096u || tbl_off + (size_t)nblocks * 8u > raw_sz) { scan += 8u; continue; }
-        std::vector<std::pair<uint32_t, uint32_t>> blocks(nblocks);
-        size_t total_uncomp = 0u;
-        size_t cur = tbl_off + (size_t)nblocks * 8u;
-        bool ok_tbl = true;
-        for (uint32_t b = 0; b < nblocks; ++b) {
-            uint32_t usz = rd32(raw + tbl_off + b * 8u);
-            uint32_t csz = rd32(raw + tbl_off + b * 8u + 4u);
-            if (usz == 0u || usz > 64u * 1024u * 1024u || csz == 0u || cur + 4u + csz > raw_sz) { ok_tbl = false; break; }
-            blocks[b] = {usz, csz};
-            total_uncomp += usz;
-            cur += 4u + csz;
+struct UnknownFmtStat {
+    uint64_t count = 0ull;
+    uint32_t sample_w = 0u;
+    uint32_t sample_h = 0u;
+    uint32_t sample_mlvl = 0u;
+    uint32_t sample_msz = 0u;
+    uint32_t sample_inline_sz = 0u;
+};
+
+struct ForgeTocEntry {
+    uint64_t off = 0ull;
+    uint64_t fid = 0ull;
+    uint32_t sz = 0u;
+    uint32_t rtype = 0u;
+};
+
+struct ExtractedTexRec {
+    size_t toc_index = 0u;
+    uint64_t parent_fid = 0ull;
+    uint64_t tex_fid = 0ull;
+    uint32_t rtype = 0u;
+    uint32_t w = 0u;
+    uint32_t h = 0u;
+    uint32_t afmt = 0u;
+    std::vector<std::pair<uint64_t, uint32_t>> hashes; // (mip_hash, (mw<<16)|mh)
+};
+
+// Scan a decompressed Anvil v42 RawDataBlock for exact CompiledTextureData (0x13237fe9) objects.
+static void scan_anvil_compiled_textures(const uint8_t* blk, size_t blk_sz,
+                                         size_t toc_index, uint64_t parent_fid, uint32_t rtype,
+                                         std::vector<ExtractedTexRec>& out_recs,
+                                         std::map<uint32_t, UnknownFmtStat>& out_unknown_fmts,
+                                         uint64_t& out_tex_headers,
+                                         uint64_t& out_zero_inline_tex) {
+    static const uint8_t kTag[5] = {0xe9u, 0x7fu, 0x23u, 0x13u, 0x01u};
+    if (blk_sz < 0x7eu) return;
+
+    size_t pos = 0u;
+    while (pos + 0x7eu <= blk_sz) {
+        const uint8_t* hit = static_cast<const uint8_t*>(std::memchr(blk + pos, 0xe9, blk_sz - 0x7eu - pos + 1u));
+        if (!hit) break;
+        const size_t p = static_cast<size_t>(hit - blk);
+        if (std::memcmp(hit, kTag, 5u) != 0) {
+            pos = p + 1u;
+            continue;
         }
-        if (!ok_tbl || total_uncomp > 256u * 1024u * 1024u) { scan += 8u; continue; }
-        std::vector<uint8_t> chunk_out(total_uncomp);
-        size_t src_cur = tbl_off + (size_t)nblocks * 8u;
-        size_t dst_cur = 0u;
-        bool ok_dec = true;
-        for (uint32_t b = 0; b < nblocks; ++b) {
-            uint32_t usz = blocks[b].first, csz = blocks[b].second;
-            src_cur += 4u; // 4-byte block checksum
-            if (csz == usz) {
-                std::memcpy(chunk_out.data() + dst_cur, raw + src_cur, usz);
-            } else if (kraken) {
-                std::vector<uint8_t> pad_src(csz + 64u, 0u);
-                std::memcpy(pad_src.data(), raw + src_cur, csz);
-                int dec = kraken(pad_src.data(), csz, chunk_out.data() + dst_cur, usz);
-                if (dec != static_cast<int>(usz)) { ok_dec = false; break; }
-            } else {
-                ok_dec = false; break;
+        const uint32_t ver   = rd32(hit + 13u);
+        const uint32_t magic = rd32(hit + 17u);
+        if (ver != 3u || magic != 0x25eu) {
+            pos = p + 1u;
+            continue;
+        }
+
+        const uint64_t tex_fid = rd64(hit + 5u);
+        const uint32_t w       = rd32(hit + 21u);
+        const uint32_t h       = rd32(hit + 25u);
+        const uint32_t mips    = rd32(hit + 37u);
+        const uint32_t afmt    = rd32(hit + 41u);
+        const uint32_t inline_off_base = rd32(hit + 77u);
+        const uint32_t inline_data_sz  = rd32(hit + 81u);
+        const uint32_t tbl_bytes       = rd32(hit + 0x66u);
+        const uint32_t tc              = rd32(hit + 0x6au);
+
+        if (w == 0u || h == 0u || w > 32768u || h > 32768u || mips == 0u || mips > 20u ||
+            tc == 0u || tc > 1024u || tbl_bytes != 4u + tc * 16u) {
+            pos = p + 5u;
+            continue;
+        }
+
+        const size_t dstart_off = p + 0x6au + static_cast<size_t>(tbl_bytes) + 4u;
+        if (dstart_off > blk_sz) {
+            pos = p + 5u;
+            continue;
+        }
+
+        out_tex_headers++;
+        if (inline_data_sz == 0u) {
+            out_zero_inline_tex++;
+            pos = dstart_off;
+            continue;
+        }
+        if (dstart_off + inline_data_sz > blk_sz) {
+            pos = p + 5u;
+            continue;
+        }
+
+        uint32_t bw = 0u, bh = 0u, bb = 0u;
+        if (!anvil_fmt_block(afmt, bw, bh, bb)) {
+            UnknownFmtStat& u = out_unknown_fmts[afmt];
+            if (u.count == 0ull) {
+                u.sample_w = w;
+                u.sample_h = h;
+                u.sample_inline_sz = inline_data_sz;
+                // Capture first inline mip entry size for exact mathematical diagnosis
+                for (uint32_t mi = 0u; mi < tc; ++mi) {
+                    const uint8_t* me = hit + 0x6eu + static_cast<size_t>(mi) * 16u;
+                    const uint32_t mlvl = rd32(me + 0u);
+                    const uint32_t moff = rd32(me + 8u);
+                    const uint32_t msz  = rd32(me + 12u);
+                    if (moff >= inline_off_base && msz > 0u) {
+                        u.sample_mlvl = mlvl;
+                        u.sample_msz = msz;
+                        break;
+                    }
+                }
             }
-            src_cur += csz;
-            dst_cur += usz;
+            u.count++;
+            pos = dstart_off + inline_data_sz;
+            continue;
         }
-        if (ok_dec && chunk_out.size() > best_chunk.size()) {
-            best_chunk.swap(chunk_out);
+
+        const uint8_t* dstart = blk + dstart_off;
+        ExtractedTexRec rec;
+        rec.toc_index = toc_index;
+        rec.parent_fid = parent_fid;
+        rec.tex_fid = tex_fid;
+        rec.rtype = rtype;
+        rec.w = w;
+        rec.h = h;
+        rec.afmt = afmt;
+
+        for (uint32_t mi = 0u; mi < tc; ++mi) {
+            const uint8_t* me = hit + 0x6eu + static_cast<size_t>(mi) * 16u;
+            const uint32_t mlvl = rd32(me + 0u);
+            const uint32_t moff = rd32(me + 8u);
+            const uint32_t msz  = rd32(me + 12u);
+            if (mlvl >= 20u || msz == 0u || moff < inline_off_base) continue;
+            const uint32_t rel = moff - inline_off_base;
+            if (static_cast<uint64_t>(rel) + msz > inline_data_sz) continue;
+
+            const uint32_t mw = std::max(1u, w >> mlvl);
+            const uint32_t mh = std::max(1u, h >> mlvl);
+            const uint32_t bx = (mw + bw - 1u) / bw;
+            const uint32_t by = (mh + bh - 1u) / bh;
+            const uint32_t row_bytes = bx * bb;
+            const uint32_t pitch256 = (row_bytes + 255u) & ~255u;
+
+            uint64_t h64 = 0ull;
+            if (msz >= static_cast<uint64_t>(pitch256) * by) {
+                h64 = sm_asset_hash_tex_mip(dstart + rel, msz, mw, mh, bw, bh, bb, pitch256);
+            } else if (msz >= static_cast<uint64_t>(row_bytes) * by) {
+                h64 = sm_asset_hash_tex_mip(dstart + rel, msz, mw, mh, bw, bh, bb, 0u);
+            }
+            if (h64 != 0ull) {
+                rec.hashes.emplace_back(h64, (mw << 16u) | (mh & 0xFFFFu));
+            }
         }
-        scan = cur;
+
+        if (!rec.hashes.empty()) {
+            out_recs.push_back(std::move(rec));
+        }
+        pos = dstart_off + inline_data_sz;
     }
-    if (!found_magic) {
-        out.assign(raw, raw + raw_sz);
-        return true;
-    }
-    if (!best_chunk.empty()) {
-        out.swap(best_chunk);
-        return true;
-    }
-    return false;
 }
 
-static void index_forge_v42(const std::string& forge_path, PfnKrakenDecompress kraken, SmAssetIndex& idx,
-                            size_t max_entries, size_t& out_entries, size_t& out_dec_ok, size_t& out_hashes) {
-    FILE* f = fopen(forge_path.c_str(), "rb");
-    if (!f) { fprintf(stderr, "[smrast_index_forge] Cannot open %s\n", forge_path.c_str()); return; }
+struct ForgeStats {
+    uint64_t toc_entries = 0ull;
+    uint64_t blocks_decompressed = 0ull;
+    uint64_t blocks_failed = 0ull;
+    uint64_t tex_headers = 0ull;
+    uint64_t zero_inline_tex = 0ull;
+    uint64_t tex_indexed = 0ull;
+    uint64_t mip_hashes = 0ull;
+    std::map<uint32_t, UnknownFmtStat> unknown_fmts;
+};
+
+static bool index_forge_v42(const std::string& forge_path, unsigned num_threads, size_t max_entries,
+                            SmAssetIndex& idx, ForgeStats& totals) {
+    int fd = open(forge_path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        fprintf(stderr, "[smrast_index_forge] ERROR: cannot open %s\n", forge_path.c_str());
+        return false;
+    }
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || st.st_size < 64) {
+        close(fd);
+        return false;
+    }
+    const uint64_t file_size = static_cast<uint64_t>(st.st_size);
+
     uint8_t hdr[64]{};
-    if (fread(hdr, 1, sizeof(hdr), f) != sizeof(hdr) || std::memcmp(hdr, "scimitar", 8) != 0) {
-        fprintf(stderr, "[smrast_index_forge] Not a scimitar .forge archive: %s\n", forge_path.c_str());
-        fclose(f);
-        return;
+    if (!pread_exact(fd, hdr, sizeof(hdr), 0u) || std::memcmp(hdr, "scimitar", 8u) != 0) {
+        fprintf(stderr, "[smrast_index_forge] WARN: not a scimitar .forge archive: %s\n", forge_path.c_str());
+        close(fd);
+        return false;
     }
-    const uint32_t ver = rd32(hdr + 9);
-    const uint64_t data_hdr_off = rd64(hdr + 13);
-    std::string forge_bn = forge_path;
-    size_t sl = forge_bn.rfind('/');
-    if (sl != std::string::npos) forge_bn = forge_bn.substr(sl + 1);
-    if (forge_bn.size() > 6 && forge_bn.substr(forge_bn.size() - 6) == ".forge")
-        forge_bn.resize(forge_bn.size() - 6);
+    const uint32_t ver = rd32(hdr + 9u);
+    const uint64_t tab_off = rd64(hdr + 13u);
+    if (ver != 42u) {
+        fprintf(stderr, "[smrast_index_forge] WARN: unsupported .forge version %u (expected 42): %s\n",
+                ver, forge_path.c_str());
+        close(fd);
+        return false;
+    }
 
-    fseek(f, static_cast<long>(data_hdr_off), SEEK_SET);
-    uint8_t dh[64]{};
-    if (fread(dh, 1, sizeof(dh), f) != sizeof(dh)) { fclose(f); return; }
-    const uint32_t num_entries = rd32(dh + 0);
-    // Exact Anvil v42 (0x2A) layout: dh+40 = FAT entry table offset (24-byte records: u64 off, u64 file_id, u32 raw_size, u32 flags)
-    const uint64_t idx_off = rd64(dh + 40);
-    printf("[smrast_index_forge] %s: ver=0x%x entries=%u idx_off=0x%llx\n",
-           forge_bn.c_str(), ver, num_entries, (unsigned long long)idx_off);
+    uint8_t gidx[36]{};
+    if (tab_off + sizeof(gidx) > file_size || !pread_exact(fd, gidx, sizeof(gidx), tab_off)) {
+        close(fd);
+        return false;
+    }
+    uint64_t chunk_off = rd64(gidx + 28u);
 
-    const size_t lim = (max_entries > 0) ? std::min<size_t>(num_entries, max_entries) : num_entries;
-    std::vector<uint8_t> tab(lim * 24u);
-    fseek(f, static_cast<long>(idx_off), SEEK_SET);
-    if (fread(tab.data(), 1, tab.size(), f) != tab.size()) { fclose(f); return; }
+    std::vector<ForgeTocEntry> entries;
+    int table_hops = 0;
+    while (chunk_off != 0ull && chunk_off != ~0ull && chunk_off + 36u <= file_size && table_hops < 256) {
+        table_hops++;
+        uint8_t th[36]{};
+        if (!pread_exact(fd, th, sizeof(th), chunk_off)) break;
+        const uint32_t c_ent   = rd32(th + 0u);
+        const uint64_t idx_off = rd64(th + 4u);
+        const int64_t next_tab = rdi64(th + 12u);
 
-    std::vector<uint8_t> raw, dec;
-    for (size_t i = 0; i < lim; ++i) {
-        const uint64_t e_off = rd64(tab.data() + i * 24u);
-        const uint64_t file_id = rd64(tab.data() + i * 24u + 8u);
-        const uint32_t e_sz = rd32(tab.data() + i * 24u + 16u);
-        out_entries++;
-        if (e_sz < 64u || e_sz > 64u * 1024u * 1024u) continue;
-        raw.resize(e_sz);
-        fseek(f, static_cast<long>(e_off), SEEK_SET);
-        if (fread(raw.data(), 1, e_sz, f) != e_sz) continue;
-        if (!decompress_anvil_entry(raw.data(), raw.size(), kraken, dec)) continue;
-        out_dec_ok++;
-
-        uint32_t res_type = (dec.size() >= 12u) ? rd32(dec.data() + 8u) : 0u;
-        std::string emb = extract_embedded_name(dec.data(), dec.size());
-        char path_buf[256];
-        if (!emb.empty()) {
-            snprintf(path_buf, sizeof(path_buf), "%s/%s__%016llx", forge_bn.c_str(), emb.c_str(), (unsigned long long)file_id);
-        } else {
-            snprintf(path_buf, sizeof(path_buf), "%s/res_%08x/%016llx", forge_bn.c_str(), res_type, (unsigned long long)file_id);
-        }
-        uint32_t aid = idx.add_asset(path_buf, "", res_type, 0u);
-        // If entry payload matches a standard BC1/BC3/BC7 mip tail (64x64..256x256), hash trailing mip blocks
-        static const uint32_t kDims[] = {64u, 128u, 256u};
-        static const uint32_t kBbs[]  = {8u, 16u};
-        for (uint32_t dim : kDims) {
-            for (uint32_t bb : kBbs) {
-                const size_t mb = (size_t)(dim / 4u) * (dim / 4u) * bb;
-                if (dec.size() >= mb + 64u && dec.size() <= mb * 4u + 4096u) {
-                    uint64_t h = sm_asset_hash_tex_mip(dec.data() + dec.size() - mb, mb, dim, dim, 4u, 4u, bb, 0u);
-                    if (h != 0ull) { idx.add_tex_hash(h, aid, (dim << 16u) | dim); out_hashes++; }
+        if (c_ent > 0u && idx_off + static_cast<uint64_t>(c_ent) * 24u <= file_size) {
+            std::vector<uint8_t> tab(static_cast<size_t>(c_ent) * 24u);
+            if (pread_exact(fd, tab.data(), tab.size(), idx_off)) {
+                entries.reserve(entries.size() + c_ent);
+                for (uint32_t i = 0u; i < c_ent; ++i) {
+                    const uint8_t* p = tab.data() + static_cast<size_t>(i) * 24u;
+                    ForgeTocEntry e{};
+                    e.off   = rd64(p + 0u);
+                    e.fid   = rd64(p + 8u);
+                    e.sz    = rd32(p + 16u);
+                    e.rtype = rd32(p + 20u);
+                    entries.push_back(e);
                 }
             }
         }
+        if (next_tab <= 0) break;
+        chunk_off = static_cast<uint64_t>(next_tab);
     }
-    fclose(f);
+
+    if (max_entries > 0u && entries.size() > max_entries) {
+        entries.resize(max_entries);
+    }
+
+    std::string forge_bn = forge_path;
+    size_t sl = forge_bn.rfind('/');
+    if (sl != std::string::npos) forge_bn = forge_bn.substr(sl + 1u);
+    if (forge_bn.size() > 6u && forge_bn.substr(forge_bn.size() - 6u) == ".forge") {
+        forge_bn.resize(forge_bn.size() - 6u);
+    }
+
+    const unsigned nthr = std::max(1u, std::min<unsigned>(num_threads, static_cast<unsigned>(std::max<size_t>(1u, entries.size()))));
+    std::atomic<size_t> cursor{0u};
+
+    struct WorkerOut {
+        std::vector<ExtractedTexRec> recs;
+        std::map<uint32_t, UnknownFmtStat> unknown_fmts;
+        uint64_t blocks_dec = 0ull;
+        uint64_t blocks_fail = 0ull;
+        uint64_t tex_headers = 0ull;
+        uint64_t zero_inline = 0ull;
+    };
+    std::vector<WorkerOut> wouts(nthr);
+
+    auto worker = [&](unsigned tid) {
+        WorkerOut& wo = wouts[tid];
+        std::vector<uint8_t> raw;
+        std::vector<uint8_t> pad_src;
+        std::vector<uint8_t> blk_out;
+
+        while (true) {
+            const size_t i = cursor.fetch_add(1u, std::memory_order_relaxed);
+            if (i >= entries.size()) break;
+            const ForgeTocEntry& e = entries[i];
+            // Skip raw streaming blob chunks (no 0x1004FA9957FBAA33 RawDataBlock) & impossible sizes
+            if (e.rtype == kAnvilStreamChunkRtype) continue;
+            if (e.sz < 128u || e.sz > 512u * 1024u * 1024u) continue;
+            if (e.off + e.sz > file_size) continue;
+
+            // Fast 8-byte header precheck before reading multi-MB non-RawDataBlock entries
+            uint8_t peek[16]{};
+            if (!pread_exact(fd, peek, sizeof(peek), e.off)) continue;
+            // RawDataBlock magic is either at +0 or after a short prefix; check +0 first, else scan small entries
+            const bool magic_at_0 = (rd64(peek) == kAnvilRawDataMagic);
+            if (!magic_at_0) {
+                // Only entries with RawDataBlock at offset 0 (standard Anvil v42) or tiny prefix can carry serialized blocks;
+                // if offset 0 is not RawDataBlock magic, read first 256 bytes to verify before discarding.
+                uint8_t probe[256]{};
+                const size_t psz = std::min<size_t>(e.sz, sizeof(probe));
+                if (!pread_exact(fd, probe, psz, e.off)) continue;
+                bool has_m = false;
+                for (size_t k = 0u; k + 8u <= psz; ++k) {
+                    if (rd64(probe + k) == kAnvilRawDataMagic) { has_m = true; break; }
+                }
+                if (!has_m) continue;
+            }
+
+            raw.resize(e.sz);
+            if (!pread_exact(fd, raw.data(), e.sz, e.off)) continue;
+
+            // Decompress EVERY RawDataBlock inside this entry and scan for CompiledTextureData (0x13237fe9)
+            size_t scan = 0u;
+            while (scan + 23u <= raw.size()) {
+                if (rd64(raw.data() + scan) != kAnvilRawDataMagic) {
+                    scan++;
+                    continue;
+                }
+                const uint32_t nchunks = rd32(raw.data() + scan + 15u);
+                const size_t tbl_off = scan + 19u;
+                if (nchunks == 0u || nchunks > 8192u || tbl_off + static_cast<size_t>(nchunks) * 8u > raw.size()) {
+                    scan += 8u;
+                    continue;
+                }
+
+                size_t total_uncomp = 0u;
+                size_t cur = tbl_off + static_cast<size_t>(nchunks) * 8u;
+                bool ok_tbl = true;
+                for (uint32_t c = 0u; c < nchunks; ++c) {
+                    const uint32_t usz = rd32(raw.data() + tbl_off + static_cast<size_t>(c) * 8u);
+                    const uint32_t csz = rd32(raw.data() + tbl_off + static_cast<size_t>(c) * 8u + 4u);
+                    if (usz == 0u || usz > 64u * 1024u * 1024u || csz == 0u || cur + 4u + csz > raw.size()) {
+                        ok_tbl = false;
+                        break;
+                    }
+                    total_uncomp += usz;
+                    cur += 4u + csz;
+                }
+                if (!ok_tbl || total_uncomp > 512u * 1024u * 1024u) {
+                    scan += 8u;
+                    continue;
+                }
+
+                // Skip tiny metadata blocks (< 0x7e bytes cannot hold CompiledTextureData)
+                if (total_uncomp < 0x7eu) {
+                    scan = cur;
+                    continue;
+                }
+
+                blk_out.resize(total_uncomp + 64u); // +64B SAFE_SPACE for ooz_decompress
+                size_t src_cur = tbl_off + static_cast<size_t>(nchunks) * 8u;
+                size_t dst_cur = 0u;
+                bool ok_dec = true;
+                for (uint32_t c = 0u; c < nchunks; ++c) {
+                    const uint32_t usz = rd32(raw.data() + tbl_off + static_cast<size_t>(c) * 8u);
+                    const uint32_t csz = rd32(raw.data() + tbl_off + static_cast<size_t>(c) * 8u + 4u);
+                    src_cur += 4u; // 4-byte chunk checksum
+                    if (csz == usz) {
+                        std::memcpy(blk_out.data() + dst_cur, raw.data() + src_cur, usz);
+                    } else {
+                        pad_src.assign(csz + 64u, 0u);
+                        std::memcpy(pad_src.data(), raw.data() + src_cur, csz);
+                        const int dec = ooz_decompress(pad_src.data(), csz, blk_out.data() + dst_cur, usz);
+                        if (dec != static_cast<int>(usz)) {
+                            ok_dec = false;
+                            break;
+                        }
+                    }
+                    src_cur += csz;
+                    dst_cur += usz;
+                }
+
+                if (ok_dec) {
+                    wo.blocks_dec++;
+                    scan_anvil_compiled_textures(blk_out.data(), total_uncomp, i, e.fid, e.rtype,
+                                                 wo.recs, wo.unknown_fmts, wo.tex_headers, wo.zero_inline);
+                } else {
+                    wo.blocks_fail++;
+                }
+                scan = cur;
+            }
+        }
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(nthr);
+    for (unsigned t = 0u; t < nthr; ++t) threads.emplace_back(worker, t);
+    for (auto& th : threads) th.join();
+    close(fd);
+
+    // Deterministically merge worker results sorted by (toc_index, tex_fid)
+    std::vector<ExtractedTexRec> all_recs;
+    ForgeStats fs{};
+    fs.toc_entries = entries.size();
+    for (auto& wo : wouts) {
+        fs.blocks_decompressed += wo.blocks_dec;
+        fs.blocks_failed += wo.blocks_fail;
+        fs.tex_headers += wo.tex_headers;
+        fs.zero_inline_tex += wo.zero_inline;
+        for (const auto& kv : wo.unknown_fmts) {
+            UnknownFmtStat& dst = fs.unknown_fmts[kv.first];
+            if (dst.count == 0ull) dst = kv.second;
+            else dst.count += kv.second.count;
+        }
+        all_recs.insert(all_recs.end(), std::make_move_iterator(wo.recs.begin()), std::make_move_iterator(wo.recs.end()));
+    }
+    std::sort(all_recs.begin(), all_recs.end(), [](const ExtractedTexRec& a, const ExtractedTexRec& b) {
+        if (a.toc_index != b.toc_index) return a.toc_index < b.toc_index;
+        return a.tex_fid < b.tex_fid;
+    });
+
+    for (const auto& rec : all_recs) {
+        char path_buf[256];
+        char grp_buf[64];
+        snprintf(path_buf, sizeof(path_buf), "%s/rtype_%08x/parent_%016llx/tex_%016llx_%ux%u_afmt%u",
+                 forge_bn.c_str(), rec.rtype,
+                 static_cast<unsigned long long>(rec.parent_fid),
+                 static_cast<unsigned long long>(rec.tex_fid),
+                 rec.w, rec.h, rec.afmt);
+        // Canonical group = exact 64-bit Anvil Texture FileID (1:1 per texture asset, identical across base+patch)
+        snprintf(grp_buf, sizeof(grp_buf), "anvil_tex_%016llx", static_cast<unsigned long long>(rec.tex_fid));
+        const uint32_t aid = idx.add_asset(path_buf, grp_buf, rec.rtype, rec.afmt);
+        for (const auto& hm : rec.hashes) {
+            idx.add_tex_hash(hm.first, aid, hm.second);
+            fs.mip_hashes++;
+        }
+        fs.tex_indexed++;
+    }
+
+    printf("[smrast_index_forge] %-34s toc=%6llu dec=%6llu fail=%4llu hdrs=%6llu zero_inl=%5llu tex=%6llu mips=%7llu\n",
+           forge_bn.c_str(),
+           static_cast<unsigned long long>(fs.toc_entries),
+           static_cast<unsigned long long>(fs.blocks_decompressed),
+           static_cast<unsigned long long>(fs.blocks_failed),
+           static_cast<unsigned long long>(fs.tex_headers),
+           static_cast<unsigned long long>(fs.zero_inline_tex),
+           static_cast<unsigned long long>(fs.tex_indexed),
+           static_cast<unsigned long long>(fs.mip_hashes));
+    fflush(stdout);
+
+    totals.toc_entries += fs.toc_entries;
+    totals.blocks_decompressed += fs.blocks_decompressed;
+    totals.blocks_failed += fs.blocks_failed;
+    totals.tex_headers += fs.tex_headers;
+    totals.zero_inline_tex += fs.zero_inline_tex;
+    totals.tex_indexed += fs.tex_indexed;
+    totals.mip_hashes += fs.mip_hashes;
+    for (const auto& kv : fs.unknown_fmts) {
+        UnknownFmtStat& dst = totals.unknown_fmts[kv.first];
+        if (dst.count == 0ull) dst = kv.second;
+        else dst.count += kv.second.count;
+    }
+    return true;
+}
+
+static void collect_forges_in_dir(const std::string& dir_path, bool include_sound, std::vector<std::string>& out) {
+    DIR* d = opendir(dir_path.c_str());
+    if (!d) {
+        fprintf(stderr, "[smrast_index_forge] ERROR: cannot open --forge-dir %s\n", dir_path.c_str());
+        return;
+    }
+    std::vector<std::string> found;
+    struct dirent* e;
+    while ((e = readdir(d))) {
+        std::string nm = e->d_name;
+        if (nm.size() < 7u) continue;
+        std::string low = to_lower_str(nm);
+        if (low.substr(low.size() - 6u) != ".forge") continue;
+        if (!include_sound && low.find("sound") != std::string::npos) continue;
+        found.push_back(dir_path + "/" + nm);
+    }
+    closedir(d);
+    std::sort(found.begin(), found.end());
+    out.insert(out.end(), found.begin(), found.end());
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
-    std::string out_path, ooz_path = "libooz.so";
-    std::vector<std::string> dirs, forges;
-    size_t max_entries = 0;
+    std::string out_path;
+    std::vector<std::string> dirs, forges, forge_dirs;
+    size_t max_entries = 0u;
+    unsigned num_threads = std::min(16u, std::max(1u, std::thread::hardware_concurrency()));
+    bool include_sound = false;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "-o") == 0 && i + 1 < argc) out_path = argv[++i];
         else if (std::strcmp(argv[i], "--dir") == 0 && i + 1 < argc) dirs.push_back(argv[++i]);
         else if (std::strcmp(argv[i], "--forge") == 0 && i + 1 < argc) forges.push_back(argv[++i]);
-        else if (std::strcmp(argv[i], "--ooz") == 0 && i + 1 < argc) ooz_path = argv[++i];
+        else if (std::strcmp(argv[i], "--forge-dir") == 0 && i + 1 < argc) forge_dirs.push_back(argv[++i]);
+        else if (std::strcmp(argv[i], "--threads") == 0 && i + 1 < argc) num_threads = std::max(1u, static_cast<unsigned>(std::strtoul(argv[++i], nullptr, 10)));
         else if (std::strcmp(argv[i], "--max-entries") == 0 && i + 1 < argc) max_entries = std::strtoull(argv[++i], nullptr, 10);
+        else if (std::strcmp(argv[i], "--include-sound") == 0) include_sound = true;
+    }
+    for (const auto& fd : forge_dirs) {
+        collect_forges_in_dir(fd, include_sound, forges);
     }
     if (out_path.empty() || (dirs.empty() && forges.empty())) {
-        fprintf(stderr, "Usage: %s -o <out.smas> [--dir <unpacked_assets_dir>] [--forge <file.forge> ...] [--ooz <libooz.so>] [--max-entries N]\n", argv[0]);
+        fprintf(stderr, "Usage: %s -o <out.smas> [--dir <unpacked_dds_dir>] [--forge <file.forge> ...] [--forge-dir <game_dir>] [--threads N] [--max-entries N]\n", argv[0]);
         return 1;
     }
 
     SmAssetIndex idx;
-    size_t dir_files = 0, dir_hashes = 0;
+    size_t dir_files = 0u, dir_hashes = 0u;
     for (const auto& d : dirs) {
         walk_dir_index(d, "", idx, dir_files, dir_hashes);
     }
 
-    PfnKrakenDecompress kraken = nullptr;
-    void* ooz_lib = nullptr;
-    if (!forges.empty()) {
-        ooz_lib = dlopen(ooz_path.c_str(), RTLD_NOW);
-        if (ooz_lib) {
-            kraken = reinterpret_cast<PfnKrakenDecompress>(dlsym(ooz_lib, "ooz_decompress"));
-            if (!kraken) kraken = reinterpret_cast<PfnKrakenDecompress>(dlsym(ooz_lib, "Kraken_Decompress"));
-            if (!kraken) kraken = reinterpret_cast<PfnKrakenDecompress>(dlsym(ooz_lib, "Ooz_Decompress"));
-        }
-        if (!kraken) {
-            fprintf(stderr, "[smrast_index_forge] WARN: could not load Kraken_Decompress from %s (%s); only uncompressed entries will be indexed\n",
-                    ooz_path.c_str(), dlerror() ? dlerror() : "none");
-        }
+    ForgeStats totals{};
+    for (const auto& fg : forges) {
+        index_forge_v42(fg, num_threads, max_entries, idx, totals);
     }
 
-    size_t forge_entries = 0, forge_dec = 0, forge_hashes = 0;
-    for (const auto& fg : forges) {
-        index_forge_v42(fg, kraken, idx, max_entries, forge_entries, forge_dec, forge_hashes);
+    if (!totals.unknown_fmts.empty()) {
+        fprintf(stderr, "[smrast_index_forge] UNMAPPED Anvil afmt summary (fail-closed — add exact block sizes to anvil_fmt_block):\n");
+        for (const auto& kv : totals.unknown_fmts) {
+            const auto& u = kv.second;
+            fprintf(stderr, "  afmt=%u count=%llu sample=%ux%u mlvl=%u msz=%u inline_sz=%u\n",
+                    kv.first, static_cast<unsigned long long>(u.count),
+                    u.sample_w, u.sample_h, u.sample_mlvl, u.sample_msz, u.sample_inline_sz);
+        }
     }
-    if (ooz_lib) dlclose(ooz_lib);
 
     if (!idx.save(out_path)) {
         fprintf(stderr, "[smrast_index_forge] ERROR: failed to write %s\n", out_path.c_str());
         return 2;
     }
-    printf("[smrast_index_forge] Wrote %s: assets=%zu tex_hashes=%zu ib_hashes=%zu (dir_dds=%zu/%zu, forge=%zu dec=%zu hashes=%zu)\n",
+    printf("[smrast_index_forge] Wrote %s: assets=%zu tex_hashes=%zu ib_hashes=%zu "
+           "(dir_dds=%zu/%zu, forges=%zu toc=%llu dec=%llu fail=%llu hdrs=%llu zero_inl=%llu tex=%llu mips=%llu)\n",
            out_path.c_str(), idx.asset_count(), idx.tex_hash_count(), idx.ib_hash_count(),
-           dir_files, dir_hashes, forge_entries, forge_dec, forge_hashes);
+           dir_files, dir_hashes, forges.size(),
+           static_cast<unsigned long long>(totals.toc_entries),
+           static_cast<unsigned long long>(totals.blocks_decompressed),
+           static_cast<unsigned long long>(totals.blocks_failed),
+           static_cast<unsigned long long>(totals.tex_headers),
+           static_cast<unsigned long long>(totals.zero_inline_tex),
+           static_cast<unsigned long long>(totals.tex_indexed),
+           static_cast<unsigned long long>(totals.mip_hashes));
     return 0;
 }

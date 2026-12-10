@@ -18,7 +18,7 @@ all: icd tools bench
 
 icd: $(TARGET) $(SHADERS)
 
-tools: $(CALLLOG_LAYER) $(CALLLOG_LAYER_JSON) $(VCLOCK_LIB) $(BUILD_DIR)/smrast_replay $(BUILD_DIR)/smrast_trace_compile
+tools: $(CALLLOG_LAYER) $(CALLLOG_LAYER_JSON) $(VCLOCK_LIB) $(BUILD_DIR)/smrast_replay $(BUILD_DIR)/smrast_trace_compile $(BUILD_DIR)/smrast_index_forge
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -41,8 +41,19 @@ $(VCLOCK_LIB): src/smrast_vclock_audio.cpp src/smrast_vclock.map | $(BUILD_DIR)
 $(BUILD_DIR)/smrast_replay: tools/smrast_replay.cpp src/smrast_replay_tap.cpp src/smrast_asset_index.cpp src/smrast_trace_opt.cpp src/smrast_spirv_ir.cpp src/smrast_config.cpp src/smrast_dispatch.cpp include/smrast_calllog.h include/smrast_seccmd.h include/smrast_replay_tap.h include/smrast_asset_index.h include/smrast_trace_compiler.h include/smrast_spirv_ir.h | $(BUILD_DIR)
 	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude $(VK_EXTRA_INC) tools/smrast_replay.cpp src/smrast_replay_tap.cpp src/smrast_asset_index.cpp src/smrast_trace_opt.cpp src/smrast_spirv_ir.cpp src/smrast_config.cpp src/smrast_dispatch.cpp -o $@ -ldl -lpthread
 
-$(BUILD_DIR)/smrast_index_forge: tools/smrast_index_forge.cpp src/smrast_asset_index.cpp include/smrast_asset_index.h | $(BUILD_DIR)
-	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude tools/smrast_index_forge.cpp src/smrast_asset_index.cpp -o $@ -ldl -lpthread
+OOZ_OBJS := $(BUILD_DIR)/ooz_kraken.o $(BUILD_DIR)/ooz_bitknit.o $(BUILD_DIR)/ooz_lzna.o
+
+$(BUILD_DIR)/ooz_kraken.o: third_party/ooz/kraken_lib.cpp third_party/ooz/stdafx.h | $(BUILD_DIR)
+	$(CXX) -O3 -std=c++17 -msse4.2 -fpermissive -w -Ithird_party/ooz -c $< -o $@
+
+$(BUILD_DIR)/ooz_bitknit.o: third_party/ooz/bitknit.cpp third_party/ooz/stdafx.h | $(BUILD_DIR)
+	$(CXX) -O3 -std=c++17 -msse4.2 -fpermissive -w -Ithird_party/ooz -c $< -o $@
+
+$(BUILD_DIR)/ooz_lzna.o: third_party/ooz/lzna.cpp third_party/ooz/stdafx.h | $(BUILD_DIR)
+	$(CXX) -O3 -std=c++17 -msse4.2 -fpermissive -w -Ithird_party/ooz -c $< -o $@
+
+$(BUILD_DIR)/smrast_index_forge: tools/smrast_index_forge.cpp src/smrast_asset_index.cpp include/smrast_asset_index.h third_party/ooz/ooz.h $(OOZ_OBJS) | $(BUILD_DIR)
+	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude -Ithird_party/ooz tools/smrast_index_forge.cpp src/smrast_asset_index.cpp $(OOZ_OBJS) -o $@ -lpthread
 
 $(BUILD_DIR)/smrast_trace_compile: tools/smrast_trace_compile.cpp src/smrast_trace_compiler.cpp src/smrast_trace_opt.cpp include/smrast_trace_compiler.h include/smrast_calllog.h | $(BUILD_DIR)
 	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude $(VK_EXTRA_INC) tools/smrast_trace_compile.cpp src/smrast_trace_compiler.cpp src/smrast_trace_opt.cpp -o $@ -ldl -lpthread

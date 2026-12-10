@@ -122,21 +122,6 @@ bool sm_spirv_max_io_location(const std::vector<uint32_t>& spv, bool is_output, 
 //   uvec4.g = h_prev32  (bit-exact 32-bit FNV-1a hash of previous-frame world transform M_prev; == h_cur32 when static)
 //   uvec4.b = (uint16_t)pos_x_cm | ((uint16_t)pos_y_cm << 16) when SM_INST_FLAG_WORLD_POS, else raw_inst_id
 //   uvec4.a = ((uint16_t)pos_z_cm << 16) | (flags_4 << 12) | (pipe_tag & 0xFFFu)
-inline constexpr uint32_t SM_INST_FLAG_DUAL_MAT  = 1u << 0u; // M_cur & M_prev both extracted -> bit-exact H_prev(t)==H_cur(t-1)
-inline constexpr uint32_t SM_INST_FLAG_STATIC    = 1u << 1u; // Static transform or persistent L2 table ID (H_prev==H_cur)
-inline constexpr uint32_t SM_INST_FLAG_WORLD_POS = 1u << 2u; // uvec4.b (xy) & uvec4.a[31:16] (z) hold 1cm-quantized world pos
-inline constexpr uint32_t SM_INST_FLAG_MESH_EXT  = 1u << 3u; // Emitted by Mesh Shader (PerPrimitiveEXT)
-
-// Universal SPIR-V VS/MS Instance-ID extraction result.
-struct SmSpirvInstPatchResult {
-    bool     patched          = false;
-    bool     has_raw_inst_id  = false;
-    bool     has_l1_mat_idx   = false;
-    bool     has_l2_pivot     = false;
-    bool     has_dual_mat     = false;
-    bool     has_world_pos    = false;
-};
-
 // Universal SPIR-V GBuffer Fragment Shader Normal MRT reflection result.
 struct SmSpirvFsNormalInfo {
     int32_t normal_loc           = -1;    // Output Location (0..7) writing world/view normal, or -1 if none
@@ -149,53 +134,12 @@ struct SmSpirvFsNormalInfo {
 // while rejecting packed velocity / nibble-split auxiliary attachments.
 SmSpirvFsNormalInfo sm_spirv_detect_fs_normal_mrt(const std::vector<uint32_t>& spv);
 
-// Pure SPIR-V IR pass for Vertex Shaders (ExecutionModel Vertex):
-// Traces universal per-instance input (Location==inst_input_loc or BuiltIn InstanceIndex/DrawIndex)
-// through arbitrary-depth SSBO indirection to extract exact (M_cur, M_prev) world transform hashes
-// and 1cm world position (or dominating L2 persistent table index), emitting `flat out uvec4` at `out_loc`.
-SmSpirvInstPatchResult sm_spirv_patch_vs_emit_instance_id(std::vector<uint32_t>& spv,
-                                                          uint32_t out_loc,
-                                                          uint32_t inst_input_loc,
-                                                          uint32_t pipe_tag);
-
-// Pure SPIR-V IR pass for Mesh Shaders (ExecutionModel MeshEXT):
-// Automatically traces WorkgroupId -> L1 cluster/instance table -> L2 transform-table index feeding
-// floating-point transform loads from another SSBO, and writes `PerPrimitiveEXT out uvec4[MaxPrimitives]` at `out_loc`.
-SmSpirvInstPatchResult sm_spirv_patch_ms_emit_instance_id(std::vector<uint32_t>& spv,
-                                                          uint32_t out_loc,
-                                                          uint32_t pipe_tag);
-
-// Pure SPIR-V IR pass for Fragment Shaders (ExecutionModel Fragment):
-// Preserves 100% of original FS logic (including OpDemoteToHelperInvocationEXT / OpKill /
-// EarlyFragmentTests / existing MRT outputs 0..N-1) and appends:
-//   - when has_vs_in_loc==true: `flat in uvec4` (or `PerPrimitiveEXT`) at `in_loc` -> `out uvec4` at `out_inst_loc`
-//   - when has_vs_in_loc==false: writes `uvec4(0, 0, 0, fallback_pipe_tag)` to `out_inst_loc`
-//   - optionally (when emit_draw_mrt==true) `out vec4` at `out_draw_loc` = vec4(1.0) for BlendConstants draw_id.
-bool sm_spirv_patch_fs_append_id_mrt(std::vector<uint32_t>& spv,
-                                     uint32_t in_loc,
-                                     uint32_t out_inst_loc,
-                                     uint32_t out_draw_loc,
-                                     bool emit_draw_mrt,
-                                     bool has_vs_in_loc = true,
-                                     uint32_t fallback_pipe_tag = 0u,
-                                     bool per_primitive_in = false);
-
-// Universal SPIR-V IR pass for Deferred Visibility-Buffer Material Resolve Fragment Shaders
-// (e.g. Nanite / Micropolygon GBuffer Resolve where VS is a screen-space tile quad and FS fetches
-// vis_id via OpImageFetch(FragCoord) -> L1 VisibleCluster SSBO -> L2 persistent object ID -> L3 transform floats):
-// Extracts the persistent L2 object ID directly inside FS and writes `out uvec4` (SM_INST_FLAG_STATIC|MESH_EXT)
-// at `out_inst_loc` + optional `out vec4(1.0)` at `out_draw_loc`. Returns patched=false if not a VisBuf Resolve FS.
-SmSpirvInstPatchResult sm_spirv_patch_fs_visbuf_id_mrt(std::vector<uint32_t>& spv,
-                                                       uint32_t out_inst_loc,
-                                                       uint32_t out_draw_loc,
-                                                       bool emit_draw_mrt,
-                                                       uint32_t pipe_tag);
-
 // Universal SPIR-V IR pass for Track B Pixel-Level Asset Provenance (engine-agnostic, DX11/DX12/Vulkan):
 // Traces standard 2D float OpImageSample* instructions feeding non-normal/non-velocity GBuffer color outputs
 // (handling both classic single-texture bindings and Bindless runtime arrays, across any control flow via
-// Function-scope locals) and appends `out uvec4` at `out_asset_loc`:
-//   uvec4(tex0_idx, (1<<31)|(set0<<16)|bind0, tex1_idx, (1<<31)|(set1<<16)|bind1).
+// Function-scope locals) and appends:
+//   - `out uvec4` at `out_asset_loc`: uvec4(tex0_idx, (1<<31)|(set0<<16)|bind0, tex1_idx, (1<<31)|(set1<<16)|bind1)
+//   - optionally (when out_draw_loc != 0xFFFFFFFFu): `out vec4` at `out_draw_loc` = vec4(1.0) for BlendConstants draw_id.
 struct SmSpirvAssetTexPatchResult {
     bool     patched        = false;
     bool     has_tex_sample = false;
@@ -203,7 +147,8 @@ struct SmSpirvAssetTexPatchResult {
 };
 
 SmSpirvAssetTexPatchResult sm_spirv_patch_fs_append_asset_mrt(std::vector<uint32_t>& spv,
-                                                              uint32_t out_asset_loc);
+                                                              uint32_t out_asset_loc,
+                                                              uint32_t out_draw_loc = 0xFFFFFFFFu);
 
 // Transform Feedback (VK_EXT_transform_feedback) reflected output attribute descriptor.
 struct SmXfbAttr {

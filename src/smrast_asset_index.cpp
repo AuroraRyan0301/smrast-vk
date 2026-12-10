@@ -78,7 +78,7 @@ std::string to_lower_ascii(const std::string& s) {
 } // namespace
 
 bool sm_asset_vk_format_block_info(uint32_t vk_format, uint32_t& block_w, uint32_t& block_h, uint32_t& block_bytes) {
-    // Standard Vulkan 1.3 VkFormat enum values
+    // Standard Vulkan 1.3 VkFormat enum values (exhaustive coverage for compressed & uncompressed color textures)
     switch (vk_format) {
         // BC1 (RGB/RGBA) & BC4 (8 bytes per 4x4 block)
         case 131u: case 132u: case 133u: case 134u: // BC1
@@ -91,15 +91,32 @@ bool sm_asset_vk_format_block_info(uint32_t vk_format, uint32_t& block_w, uint32
         case 143u: case 144u: // BC6H
         case 145u: case 146u: // BC7
             block_w = 4u; block_h = 4u; block_bytes = 16u; return true;
-        // Uncompressed 1/2/4/8-byte formats
-        case 9u: case 13u: // R8
+        // 1-byte uncompressed (R8_*)
+        case 9u: case 10u: case 11u: case 12u: case 13u: case 14u: case 15u:
             block_w = 1u; block_h = 1u; block_bytes = 1u; return true;
-        case 16u: case 70u: case 76u: // RG8 / R16
+        // 2-byte uncompressed (R4G4B4A4..A1R5G5B5, R8G8_*, R16_*)
+        case 2u: case 3u: case 4u: case 5u: case 6u: case 7u: case 8u:
+        case 16u: case 17u: case 18u: case 19u: case 20u: case 21u: case 22u:
+        case 70u: case 71u: case 72u: case 73u: case 74u: case 75u: case 76u:
             block_w = 1u; block_h = 1u; block_bytes = 2u; return true;
-        case 37u: case 38u: case 43u: case 44u: case 50u: case 64u: case 83u: case 100u: case 122u:
+        // 4-byte uncompressed (R8G8B8A8_*, B8G8R8A8_*, A8B8G8R8_*, A2R10G10B10_*, A2B10G10R10_*, R16G16_*, R32_*, B10G11R11, E5B9G9R9)
+        case 37u: case 38u: case 39u: case 40u: case 41u: case 42u: case 43u:
+        case 44u: case 45u: case 46u: case 47u: case 48u: case 49u: case 50u:
+        case 51u: case 52u: case 53u: case 54u: case 55u: case 56u: case 57u:
+        case 58u: case 59u: case 60u: case 61u: case 62u: case 63u: case 64u:
+        case 65u: case 66u: case 67u: case 68u: case 69u:
+        case 77u: case 78u: case 79u: case 80u: case 81u: case 82u: case 83u:
+        case 98u: case 99u: case 100u:
+        case 122u: case 123u:
             block_w = 1u; block_h = 1u; block_bytes = 4u; return true;
-        case 91u: case 97u:
+        // 8-byte uncompressed (R16G16B16A16_*, R32G32_*, R64_*)
+        case 91u: case 92u: case 93u: case 94u: case 95u: case 96u: case 97u:
+        case 101u: case 102u: case 103u:
+        case 110u: case 111u: case 112u:
             block_w = 1u; block_h = 1u; block_bytes = 8u; return true;
+        // 16-byte uncompressed (R32G32B32A32_*)
+        case 107u: case 108u: case 109u:
+            block_w = 1u; block_h = 1u; block_bytes = 16u; return true;
         default:
             return false;
     }
