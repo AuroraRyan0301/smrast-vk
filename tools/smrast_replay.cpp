@@ -135,6 +135,11 @@ static std::string find_pool_file_exact(const std::string& pool_dir, uint64_t h0
 }
 
 static std::string find_pool_file(const std::string& pool_dir, uint64_t h0, uint64_t h1, const char* ext) {
+    // Compiled traces store Bank-1 rewritten CB blobs in <dir>/pool_compiled/ alongside symlinked <dir>/pool/
+    if (ext && strcmp(ext, "cb") == 0) {
+        std::string cp = find_pool_file_exact(pool_dir + "_compiled", h0, h1, ext);
+        if (!cp.empty()) return cp;
+    }
     std::string p = find_pool_file_exact(pool_dir, h0, h1, ext);
     if (!p.empty()) return p;
     // Compatibility fallback for older traces where identical content hashes shared pool_seen across extensions
@@ -351,7 +356,7 @@ static void scan_frame_pool_refs(const uint8_t* data, size_t len, std::vector<Pr
             case SMCL_OP_CREATE_AS: c.bytes(48); break;
             case SMCL_OP_GET_AS_BDA: c.bytes(24); break;
             case SMCL_OP_CREATE_RT_PIPE: {
-                c.bytes(20); uint32_t stc = c.u32();
+                c.bytes(24); uint32_t stc = c.u32();
                 for (uint32_t i = 0; i < stc && c.ok; ++i) { c.bytes(12); (void)c.str(); skip_stage_extras(); }
                 uint32_t grc = c.u32(); c.bytes((size_t)grc * 20u);
                 uint32_t dsc = c.u32(); c.bytes((size_t)dsc * sizeof(VkDynamicState));
@@ -1838,7 +1843,13 @@ struct VkReplayEngine {
                 auto wt0 = std::chrono::steady_clock::now();
                 if (WaitSemaphores && upload_sem) {
                     VkSemaphoreWaitInfo swi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &upload_sem, &wv};
-                    WaitSemaphores(dev, &swi, UINT64_MAX);
+                    VkResult wr = WaitSemaphores(dev, &swi, 10000000000ull); // 10s safety timeout
+                    if (wr != VK_SUCCESS) {
+                        fprintf(stderr, "[replay] ERROR: alloc_staging_slice WaitSemaphores r=%d (wv=%llu)\n",
+                                (int)wr, (unsigned long long)wv);
+                        if (wr == VK_ERROR_DEVICE_LOST) device_lost = true;
+                        return false;
+                    }
                 } else {
                     QueueWaitIdle(q_slots[3]);
                 }
@@ -1856,10 +1867,11 @@ struct VkReplayEngine {
     void ensure_lazy_retire_for_hazard() {
         if (!pending_lazy_retire || sync_mode || !seen_mq) return;
         pending_lazy_retire = false;
-        // Always retire F-1 before mutating shared global descriptor heaps or object lifecycles
-        // (prevents WAR hazards against F-1's reads of older descriptor slots), while STILL overlapping
-        // F's frame prefetch and UPLOAD_BATCH staging memcpy with F-1's GPU execution!
-        size_t target_slot = (cur_slot + NUM_SLOTS - 1u) % NUM_SLOTS;
+        // Compiled traces with Pass 5 (2-Bank Ping-Pong DS Renaming) emit safe_depth=2 ONLY when
+        // Frame F uses Bank B and Frame F-1 uses Bank (1-B) with zero lifecycle/non-pingpong DS hazards.
+        // In that case we retire F-2 (freeing Bank B) while letting F-1 execute concurrently on Bank (1-B)!
+        size_t dist = std::min<size_t>(std::max<uint16_t>(1u, cur_frame_safe_depth), NUM_SLOTS);
+        size_t target_slot = (cur_slot + NUM_SLOTS - dist) % NUM_SLOTS;
         if (mq_present_inflight[target_slot]) {
             stat_drain_frame++;
             retire_slot(target_slot);
@@ -6233,6 +6245,20 @@ struct VkReplayEngine {
                     uint16_t sdepth = 1u;
                     c.pod(sdepth);
                     (void)c.u32(); // reserved
+                    if (fid == 0 && !sync_mode) {
+                        // Prefix-trimmed init_p*.smcl.zst packs multiple frames per chunk:
+                        // close previous sub-frame with its fence and rotate slot so Ping-Pong & deferred destroys work identically!
+                        if (seen_mq) {
+                            flush_mq_uploads();
+                            if (!device_lost && mq_present_fences[cur_slot]) {
+                                VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                                VkResult sr = QueueSubmit(q_slots[0], 1, &si, mq_present_fences[cur_slot]);
+                                if (sr == VK_SUCCESS) mq_present_inflight[cur_slot] = true;
+                                else if (sr == VK_ERROR_DEVICE_LOST) device_lost = true;
+                            }
+                        }
+                        begin_frame();
+                    }
                     seen_compiled_hint = true;
                     cur_frame_safe_depth = std::max<uint16_t>(1u, sdepth);
                     pending_lazy_retire = true;
@@ -6350,14 +6376,17 @@ int main(int argc, char** argv) {
     if (!zstd.init()) fprintf(stderr, "[smrast_replay] WARNING: libzstd.so.1 not available\n");
 
     std::vector<std::string> frame_files;
+    std::vector<std::string> init_chunk_files;
     if (DIR* d = opendir(dir.c_str())) {
         while (auto* e = readdir(d)) {
             std::string name = e->d_name;
             if (name.size() > 6 && name[0] == 'f' && name.find(".smcl") != std::string::npos) frame_files.push_back(name);
+            else if (name.size() > 10 && name.rfind("init_p", 0) == 0 && name.find(".smcl") != std::string::npos) init_chunk_files.push_back(name);
         }
         closedir(d);
     }
     std::sort(frame_files.begin(), frame_files.end());
+    std::sort(init_chunk_files.begin(), init_chunk_files.end());
     if (max_frames > 0 && frame_files.size() > max_frames) frame_files.resize((size_t)max_frames);
 
     // Offline 100% Vulkan Render Mode (--render <out_dir> --icd <icd_or_loader.so>)
@@ -6394,8 +6423,26 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
-        printf("[smrast_replay --render] Reconstructed init objects: mems=%zu bufs=%zu imgs=%zu views=%zu mods=%zu pipes=%zu dss=%zu\n",
-               eng.mems.size(), eng.bufs.size(), eng.imgs.size(), eng.views.size(), eng.mods.size(), eng.pipes.size(), eng.dss.size());
+        for (const auto& icfn : init_chunk_files) {
+            std::vector<uint8_t> ipkt;
+            std::string ipath = dir + "/" + icfn;
+            if (!zstd.read_file(ipath, ipkt) || ipkt.size() < 16) {
+                fprintf(stderr, "[smrast_replay] ERROR: unreadable %s\n", ipath.c_str());
+                return 2;
+            }
+            Cursor ic{ipkt.data(), ipkt.size(), 0, true};
+            uint64_t im = ic.u64(); uint32_t iv = ic.u32(); (void)ic.u32();
+            if (im != 0x003230494C434D53ull || iv != 2u) {
+                fprintf(stderr, "[smrast_replay] ERROR: bad header in %s\n", ipath.c_str());
+                return 2;
+            }
+            if (!eng.exec_stream(ic, pool_dir, zstd, "", 0, rendered)) {
+                fprintf(stderr, "[smrast_replay] ERROR: failed replaying %s\n", ipath.c_str());
+                return 2;
+            }
+        }
+        printf("[smrast_replay --render] Reconstructed init objects (init_chunks=%zu): mems=%zu bufs=%zu imgs=%zu views=%zu mods=%zu pipes=%zu dss=%zu\n",
+               init_chunk_files.size(), eng.mems.size(), eng.bufs.size(), eng.imgs.size(), eng.views.size(), eng.mods.size(), eng.pipes.size(), eng.dss.size());
         fflush(stdout);
 
         std::unique_ptr<FramePrefetcher> prefetcher;
@@ -6886,6 +6933,18 @@ int main(int argc, char** argv) {
             uint64_t im = ic.u64(); uint32_t iv = ic.u32(); (void)ic.u32();
             if (im == 0x003230494C434D53ull && iv == 2u) verify_stream(ic, true);
             else st.decode_errors++;
+        }
+        for (const auto& icfn : init_chunk_files) {
+            std::vector<uint8_t> cpkt;
+            if (zstd.read_file(dir + "/" + icfn, cpkt) && cpkt.size() >= 16) {
+                st.raw_bytes += cpkt.size();
+                Cursor ic{cpkt.data(), cpkt.size(), 0, true};
+                uint64_t im = ic.u64(); uint32_t iv = ic.u32(); (void)ic.u32();
+                if (im == 0x003230494C434D53ull && iv == 2u) verify_stream(ic, true);
+                else st.decode_errors++;
+            } else {
+                st.decode_errors++;
+            }
         }
     }
     for (const auto& fn : frame_files) {

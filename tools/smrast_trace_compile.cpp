@@ -14,6 +14,9 @@ static void print_usage(const char* argv0) {
             "  --no-mem-opt               Disable Pass 1 (memory write coalescing & XOR folding)\n"
             "  --no-copy-ds-opt           Disable Pass 2 (descriptor state machine & CopyDS batching)\n"
             "  --flatten-single-queue     Enable Pass 3 single-queue deterministic DAG flattening\n"
+            "  --no-prune-dead            Disable Pass 4 (dead pipeline & shader module pruning)\n"
+            "  --no-rename-ds             Disable Pass 5 (2-bank ping-pong descriptor renaming for depth=2)\n"
+            "  --trim-start <frame_id>    Enable Pass 6 prefix trim (fold frames < N into init_p*.smcl.zst)\n"
             "  --zstd-level <1..19>       Zstd compression level for compiled frames (default: 3)\n"
             "  --max-frames <N>           Compile only first N frames (default: 0 = all)\n",
             argv0);
@@ -39,6 +42,12 @@ int main(int argc, char** argv) {
             opts.optimize_copy_ds = false;
         } else if (strcmp(argv[i], "--flatten-single-queue") == 0) {
             opts.flatten_single_queue = true;
+        } else if (strcmp(argv[i], "--no-prune-dead") == 0) {
+            opts.prune_dead_objects = false;
+        } else if (strcmp(argv[i], "--no-rename-ds") == 0) {
+            opts.rename_ds_pingpong = false;
+        } else if (strcmp(argv[i], "--trim-start") == 0 && i + 1 < argc) {
+            opts.trim_start_frame = strtoull(argv[++i], nullptr, 10);
         } else if (strcmp(argv[i], "--zstd-level") == 0 && i + 1 < argc) {
             opts.zstd_level = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--max-frames") == 0 && i + 1 < argc) {
@@ -53,11 +62,13 @@ int main(int argc, char** argv) {
         }
     }
 
-    printf("[smrast_trace_compile] %s -> %s (gap=%uB, keep_pool=%uKB, mem_opt=%d, ds_opt=%d, flatten_sq=%d, zstd=%d)\n",
+    printf("[smrast_trace_compile] %s -> %s (gap=%uB, keep_pool=%uKB, mem=%d, ds=%d, sq=%d, prune=%d, pingpong=%d, trim=%llu, zstd=%d)\n",
            opts.src_dir.c_str(), opts.dst_dir.c_str(),
            opts.coalesce_gap, opts.keep_large_pool_kb,
            (int)opts.optimize_mem, (int)opts.optimize_copy_ds,
-           (int)opts.flatten_single_queue, opts.zstd_level);
+           (int)opts.flatten_single_queue, (int)opts.prune_dead_objects,
+           (int)opts.rename_ds_pingpong, static_cast<unsigned long long>(opts.trim_start_frame),
+           opts.zstd_level);
     fflush(stdout);
 
     SmTraceCompileStats st{};
@@ -71,12 +82,24 @@ int main(int argc, char** argv) {
     printf("  Frames compiled   : %llu (%.2f s, %.1f frames/s)\n",
            static_cast<unsigned long long>(st.frames_compiled), st.elapsed_sec,
            (st.elapsed_sec > 0.0) ? (static_cast<double>(st.frames_compiled) / st.elapsed_sec) : 0.0);
+    if (st.frames_folded_init > 0) {
+        printf("  Prefix trimmed    : %llu frames folded into %llu init_p*.smcl.zst chunks\n",
+               static_cast<unsigned long long>(st.frames_folded_init),
+               static_cast<unsigned long long>(st.init_chunks_written));
+    }
     printf("  Raw frame bytes   : %.2f MB -> %.2f MB (%.1f%% reduction)\n",
            static_cast<double>(st.src_raw_bytes) / mb, static_cast<double>(st.dst_raw_bytes) / mb,
            st.src_raw_bytes ? (100.0 * (1.0 - static_cast<double>(st.dst_raw_bytes) / static_cast<double>(st.src_raw_bytes))) : 0.0);
     printf("  Disk (.smcl.zst)  : %.2f MB -> %.2f MB (%.1f%% reduction, pool/ symlinked)\n",
            static_cast<double>(st.src_disk_bytes) / mb, static_cast<double>(st.dst_disk_bytes) / mb,
            st.src_disk_bytes ? (100.0 * (1.0 - static_cast<double>(st.dst_disk_bytes) / static_cast<double>(st.src_disk_bytes))) : 0.0);
+    printf("  Dead pruning      : pipelines %llu/%llu pruned (%.1f%%), shaders %llu/%llu pruned (%.1f%%)\n",
+           static_cast<unsigned long long>(st.pipes_pruned),
+           static_cast<unsigned long long>(st.pipes_total),
+           st.pipes_total ? (100.0 * static_cast<double>(st.pipes_pruned) / static_cast<double>(st.pipes_total)) : 0.0,
+           static_cast<unsigned long long>(st.mods_pruned),
+           static_cast<unsigned long long>(st.mods_total),
+           st.mods_total ? (100.0 * static_cast<double>(st.mods_pruned) / static_cast<double>(st.mods_total)) : 0.0);
     printf("  Memory writes     : %llu ops (%llu XOR) -> %llu UPLOAD_BATCHes (%llu spans)\n",
            static_cast<unsigned long long>(st.mem_writes_in),
            static_cast<unsigned long long>(st.mem_xor_in),
@@ -91,6 +114,10 @@ int main(int argc, char** argv) {
            static_cast<unsigned long long>(st.copy_ds_entries_in),
            static_cast<unsigned long long>(st.copy_ds_entries_out),
            static_cast<unsigned long long>(st.copy_ds_slots_noop));
+    printf("  DS Ping-Pong      : %llu bindless heaps cloned, %llu CBs rewritten, %llu catchup slots\n",
+           static_cast<unsigned long long>(st.pingpong_ds_cloned),
+           static_cast<unsigned long long>(st.cbs_rewritten),
+           static_cast<unsigned long long>(st.pingpong_catchup_slots));
     printf("  Submits           : %llu total (%llu flattened to single-queue)\n",
            static_cast<unsigned long long>(st.submits_in),
            static_cast<unsigned long long>(st.submits_flattened));

@@ -522,3 +522,165 @@ void sm_encode_pipeline_hint(const SmFramePipelineHint& hint, std::vector<uint8_
     push_u16(out, hint.safe_depth);
     push_u32(out, 0u);
 }
+
+// ============================================================================
+// Pass 5: SmDescPingPongBank (Exact 2-Bank Bindless Descriptor Renamer)
+// ============================================================================
+
+void SmDescPingPongBank::register_pingpong_set(uint64_t orig_ds_id, uint64_t clone_ds_id) {
+    if (orig_ds_id == 0 || clone_ds_id == 0 || orig_ds_id == clone_ds_id) return;
+    orig_to_clone_[orig_ds_id] = clone_ds_id;
+}
+
+bool SmDescPingPongBank::is_pingpong_set(uint64_t orig_ds_id) const {
+    return orig_to_clone_.count(orig_ds_id) != 0;
+}
+
+uint64_t SmDescPingPongBank::bank_ds_id(uint64_t orig_ds_id, uint8_t bank) const {
+    if ((bank & 1u) == 0u) return orig_ds_id;
+    auto it = orig_to_clone_.find(orig_ds_id);
+    return (it != orig_to_clone_.end()) ? it->second : orig_ds_id;
+}
+
+void SmDescPingPongBank::begin_frame(uint8_t cur_bank) {
+    cur_bank_ = cur_bank & 1u;
+}
+
+void SmDescPingPongBank::mark_mutated(uint64_t orig_ds_id, uint32_t binding, uint32_t elem) {
+    if (!is_pingpong_set(orig_ds_id)) return;
+    const uint64_t be = pack_be(binding, elem);
+    const uint8_t other = cur_bank_ ^ 1u;
+    stale_[other][orig_ds_id].insert(be);
+    // If cur_bank_ itself was marked stale for this slot, writing it directly clears its staleness
+    auto it = stale_[cur_bank_].find(orig_ds_id);
+    if (it != stale_[cur_bank_].end()) it->second.erase(be);
+}
+
+void SmDescPingPongBank::on_alloc_ds(uint64_t orig_ds_id) {
+    stale_[0].erase(orig_ds_id);
+    stale_[1].erase(orig_ds_id);
+}
+
+void SmDescPingPongBank::emit_catchup_copies(
+    const std::unordered_map<uint64_t, std::unordered_set<uint64_t>>& skip_slots_by_orig_ds,
+    std::vector<SmCopyDsEntry>& out_copies) {
+    auto& my_stale = stale_[cur_bank_];
+    if (my_stale.empty()) return;
+
+    const uint8_t other = cur_bank_ ^ 1u;
+    std::vector<uint64_t> orig_ids;
+    orig_ids.reserve(my_stale.size());
+    for (const auto& kv : my_stale) {
+        if (!kv.second.empty()) orig_ids.push_back(kv.first);
+    }
+    std::sort(orig_ids.begin(), orig_ids.end());
+
+    for (uint64_t orig_id : orig_ids) {
+        const uint64_t src_id = bank_ds_id(orig_id, other);
+        const uint64_t dst_id = bank_ds_id(orig_id, cur_bank_);
+        if (src_id == dst_id) continue;
+
+        auto skip_it = skip_slots_by_orig_ds.find(orig_id);
+        const auto* skip_set = (skip_it != skip_slots_by_orig_ds.end()) ? &skip_it->second : nullptr;
+
+        std::vector<uint64_t> slots;
+        const auto& st = my_stale[orig_id];
+        slots.reserve(st.size());
+        for (uint64_t be : st) {
+            if (skip_set && skip_set->count(be) != 0) continue;
+            slots.push_back(be);
+        }
+        if (slots.empty()) continue;
+
+        std::sort(slots.begin(), slots.end());
+        stat_catchup_slots += slots.size();
+
+        // Coalesce contiguous (binding, elem) ranges into minimal VkCopyDescriptorSet structs
+        for (size_t i = 0; i < slots.size(); ) {
+            const uint32_t bind = static_cast<uint32_t>(slots[i] >> 32);
+            const uint32_t elem0 = static_cast<uint32_t>(slots[i] & 0xFFFFFFFFu);
+            uint32_t cnt = 1u;
+            while (i + cnt < slots.size()) {
+                const uint32_t nb = static_cast<uint32_t>(slots[i + cnt] >> 32);
+                const uint32_t ne = static_cast<uint32_t>(slots[i + cnt] & 0xFFFFFFFFu);
+                if (nb == bind && ne == elem0 + cnt) cnt++;
+                else break;
+            }
+            out_copies.push_back({src_id, bind, elem0, dst_id, bind, elem0, cnt});
+            stat_catchup_entries++;
+            i += cnt;
+        }
+    }
+    my_stale.clear();
+}
+
+// ============================================================================
+// Pure-Logic SmSecCmd Binary CB Scanner & BIND_DS Rewriter
+// ============================================================================
+
+bool sm_scan_and_rewrite_cb_blob(
+    const uint8_t* cb_data, size_t cb_len,
+    std::unordered_set<uint64_t>* out_bound_pipes,
+    std::unordered_set<uint64_t>* out_bound_ds,
+    const std::unordered_map<uint64_t, uint64_t>* ds_remap,
+    std::vector<uint8_t>* out_rewritten) {
+    if (!cb_data || cb_len < 4) return false;
+    uint32_t n = 0;
+    std::memcpy(&n, cb_data, 4);
+    size_t pos = 4;
+    bool modified = false;
+
+    // First pass: scan and record offsets of BIND_DS handles needing rewrite
+    std::vector<std::pair<size_t, uint64_t>> patches;
+    constexpr size_t kFixedCmdBytes = 1u + 8u * 4u + 4u * 4u + 4u * 4u + 4u * 8u + 2u * 8u; // 113 bytes
+    constexpr size_t kOffU = 1u;
+    constexpr size_t kOffH = 1u + 8u * 4u + 4u * 4u + 4u * 4u; // 65 bytes
+
+    for (uint32_t idx = 0; idx < n; ++idx) {
+        if (pos + kFixedCmdBytes + 8u > cb_len) break;
+        const uint8_t type = cb_data[pos];
+        uint32_t blen = 0;
+        std::memcpy(&blen, cb_data + pos + kFixedCmdBytes, 4);
+        const size_t blob_off = pos + kFixedCmdBytes + 4u;
+        if (blob_off + blen + 4u > cb_len) break;
+        uint32_t dcnt = 0;
+        std::memcpy(&dcnt, cb_data + blob_off + blen, 4);
+        const size_t next_pos = blob_off + blen + 4u + static_cast<size_t>(dcnt) * 4u;
+        if (next_pos > cb_len) break;
+
+        if (type == 0u) { // SmSecCmd::BIND_PIPE
+            if (out_bound_pipes) {
+                uint64_t pid = 0;
+                std::memcpy(&pid, cb_data + pos + kOffH, 8);
+                if (pid) out_bound_pipes->insert(pid);
+            }
+        } else if (type == 1u) { // SmSecCmd::BIND_DS
+            uint32_t cnt = 0;
+            std::memcpy(&cnt, cb_data + pos + kOffU + 8u, 4); // u[2]
+            if (static_cast<size_t>(cnt) * 8u <= blen) {
+                for (uint32_t k = 0; k < cnt; ++k) {
+                    const size_t doff = blob_off + static_cast<size_t>(k) * 8u;
+                    uint64_t dsid = 0;
+                    std::memcpy(&dsid, cb_data + doff, 8);
+                    if (out_bound_ds && dsid) out_bound_ds->insert(dsid);
+                    if (ds_remap && dsid) {
+                        auto rit = ds_remap->find(dsid);
+                        if (rit != ds_remap->end() && rit->second != dsid) {
+                            patches.push_back({doff, rit->second});
+                        }
+                    }
+                }
+            }
+        }
+        pos = next_pos;
+    }
+
+    if (!patches.empty() && out_rewritten) {
+        out_rewritten->assign(cb_data, cb_data + cb_len);
+        for (const auto& pt : patches) {
+            std::memcpy(out_rewritten->data() + pt.first, &pt.second, 8);
+        }
+        modified = true;
+    }
+    return modified;
+}

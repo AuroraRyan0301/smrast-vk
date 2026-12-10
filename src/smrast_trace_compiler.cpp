@@ -15,6 +15,7 @@ static_assert(SMCL_OP_FRAME_PIPELINE_HINT_CODE == SMCL_OP_FRAME_PIPELINE_HINT, "
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -113,6 +114,33 @@ inline void append_u64(std::vector<uint8_t>& out, uint64_t v) {
     const size_t off = out.size(); out.resize(off + 8); std::memcpy(out.data() + off, &v, 8);
 }
 
+// Deterministic 128-bit content hash for rewritten compiled CB blobs (matches calllog hash style)
+struct Hash128 { uint64_t h0, h1; };
+inline Hash128 hash128_bytes(const uint8_t* data, size_t len) {
+    uint64_t h0 = 0xCBF29CE484222325ull ^ (static_cast<uint64_t>(len) * 0x9E3779B97F4A7C15ull);
+    uint64_t h1 = 0x84222325CBF29CE4ull ^ (static_cast<uint64_t>(len) * 0xBF58476D1CE4E5B9ull);
+    size_t i = 0;
+    for (; i + 8 <= len; i += 8) {
+        uint64_t w = 0;
+        std::memcpy(&w, data + i, 8);
+        h0 ^= w; h0 *= 0x100000001B3ull; h0 ^= (h0 >> 31);
+        h1 ^= (w ^ 0x94D049BB133111EBull); h1 *= 0x9E3779B185EBCA87ull; h1 ^= (h1 >> 29);
+    }
+    for (; i < len; ++i) {
+        h0 ^= data[i]; h0 *= 0x100000001B3ull;
+        h1 ^= static_cast<uint64_t>(data[i]) << 7; h1 *= 0x9E3779B185EBCA87ull;
+    }
+    h0 ^= h0 >> 33; h0 *= 0xFF51AFD7ED558CCDull; h0 ^= h0 >> 33;
+    h1 ^= h1 >> 33; h1 *= 0xC4CEB9FE1A85EC53ull; h1 ^= h1 >> 33;
+    // Tag high bit of h0 so compiled rewritten CB hashes never collide with raw capture hashes
+    h0 |= 0x8000000000000000ull;
+    return {h0, h1};
+}
+
+inline uint64_t cb_key(uint64_t h0, uint64_t h1) {
+    return h0 ^ (h1 * 0x9E3779B97F4A7C15ull);
+}
+
 std::string find_pool_file_exact(const std::string& pool_dir, uint64_t h0, uint64_t h1, const char* ext) {
     char p[512];
     snprintf(p, sizeof(p), "%s/%016llx%016llx.%s.zst", pool_dir.c_str(),
@@ -139,20 +167,18 @@ std::string find_pool_file(const std::string& pool_dir, uint64_t h0, uint64_t h1
     return {};
 }
 
-void emit_copy_ds_batches(const std::vector<std::vector<SmCopyDsEntry>>& batches, std::vector<uint8_t>& out) {
-    for (const auto& batch : batches) {
-        if (batch.empty()) continue;
-        append_u8(out, SMCL_OP_COPY_DS);
-        append_u32(out, static_cast<uint32_t>(batch.size()));
-        for (const auto& e : batch) {
-            append_u64(out, e.src_set);
-            append_u32(out, e.src_binding);
-            append_u32(out, e.src_elem);
-            append_u64(out, e.dst_set);
-            append_u32(out, e.dst_binding);
-            append_u32(out, e.dst_elem);
-            append_u32(out, e.count);
-        }
+void emit_copy_ds_single_batch(const std::vector<SmCopyDsEntry>& batch, std::vector<uint8_t>& out) {
+    if (batch.empty()) return;
+    append_u8(out, SMCL_OP_COPY_DS);
+    append_u32(out, static_cast<uint32_t>(batch.size()));
+    for (const auto& e : batch) {
+        append_u64(out, e.src_set);
+        append_u32(out, e.src_binding);
+        append_u32(out, e.src_elem);
+        append_u64(out, e.dst_set);
+        append_u32(out, e.dst_binding);
+        append_u32(out, e.dst_elem);
+        append_u32(out, e.count);
     }
 }
 
@@ -190,21 +216,368 @@ void make_symlink_if_exists(const std::string& src_abs, const std::string& dst_l
     }
 }
 
+// ============================================================================
+// Pass 0: Global Pre-Scan Result (Reachability + Dynamic DS Classification)
+// ============================================================================
+struct GlobalPrescan {
+    std::unordered_set<uint64_t> live_pipes;
+    std::unordered_set<uint64_t> live_mods;
+    std::unordered_set<uint64_t> bound_ds_ids;
+    std::unordered_set<uint64_t> all_ds_ids;
+    std::unordered_set<uint64_t> pingpong_ds_ids;
+    std::unordered_map<uint64_t, uint64_t> pingpong_remap; // orig -> clone
+    std::vector<bool> frame_can_pingpong; // true iff frame has 0 lifecycle ops & 0 non-pingpong bound DS writes
+
+    bool run(const std::string& src_abs, const std::string& pool_dir, const ZstdCodec& zstd,
+             const std::vector<std::string>& frame_files, bool want_prune, bool want_rename) {
+        frame_can_pingpong.assign(frame_files.size(), false);
+        if (!want_prune && !want_rename) return true;
+
+        std::unordered_map<uint64_t, std::vector<uint64_t>> pipe_to_mods;
+        std::unordered_map<uint64_t, uint32_t> ds_copy_dst_frames;
+        std::unordered_map<uint64_t, uint32_t> ds_copy_src_frames;
+        std::unordered_map<uint64_t, uint32_t> ds_upd_dst_frames;
+        std::vector<std::pair<uint64_t, uint64_t>> unique_cbs;
+        std::unordered_set<uint64_t> seen_cb_keys;
+        std::vector<std::unordered_set<uint64_t>> frame_written_ds(frame_files.size());
+        std::vector<bool> frame_has_lc(frame_files.size(), false);
+
+        auto scan_stream = [&](Cursor& c, int frame_idx) -> bool {
+            std::unordered_set<uint64_t> f_cdst, f_csrc, f_udst;
+            while (c.ok && c.off < c.len) {
+                uint8_t op = c.u8();
+                switch (op) {
+                    case SMCL_OP_ALLOC_MEM: c.bytes(24); if (frame_idx >= 0) frame_has_lc[frame_idx] = true; break;
+                    case SMCL_OP_ALLOC_MEM_V2: c.bytes(52); if (frame_idx >= 0) frame_has_lc[frame_idx] = true; break;
+                    case SMCL_OP_FREE_MEM: c.bytes(8); if (frame_idx >= 0) frame_has_lc[frame_idx] = true; break;
+                    case SMCL_OP_DESTROY_OBJ: c.bytes(9); if (frame_idx >= 0) frame_has_lc[frame_idx] = true; break;
+                    case SMCL_OP_CREATE_BUFFER: c.bytes(24); if (frame_idx >= 0) frame_has_lc[frame_idx] = true; break;
+                    case SMCL_OP_CREATE_BUFFER_V2: c.bytes(36); if (frame_idx >= 0) frame_has_lc[frame_idx] = true; break;
+                    case SMCL_OP_BIND_BUF_MEM:
+                    case SMCL_OP_GET_BDA:
+                    case SMCL_OP_BIND_IMG_MEM:
+                    case SMCL_OP_GET_AS_BDA: c.bytes(24); if (frame_idx >= 0) frame_has_lc[frame_idx] = true; break;
+                    case SMCL_OP_CREATE_IMAGE: c.bytes(52); if (frame_idx >= 0) frame_has_lc[frame_idx] = true; break;
+                    case SMCL_OP_CREATE_IMAGE_V2: { c.bytes(52); uint32_t vfc = c.u32(); c.bytes(static_cast<size_t>(vfc) * sizeof(VkFormat)); if (frame_idx >= 0) frame_has_lc[frame_idx] = true; break; }
+                    case SMCL_OP_CREATE_SWAPCHAIN_IMG: c.bytes(20); if (frame_idx >= 0) frame_has_lc[frame_idx] = true; break;
+                    case SMCL_OP_CREATE_IMG_VIEW: c.bytes(48); if (frame_idx >= 0) frame_has_lc[frame_idx] = true; break;
+                    case SMCL_OP_CREATE_IMG_VIEW_V2: {
+                        c.bytes(48); uint8_t em = c.u8();
+                        if (em & 1u) c.bytes(4);
+                        if (em & 2u) c.bytes(4);
+                        if (em & 4u) c.bytes(8);
+                        if (frame_idx >= 0) frame_has_lc[frame_idx] = true;
+                        break;
+                    }
+                    case SMCL_OP_CREATE_BUF_VIEW: c.bytes(36); if (frame_idx >= 0) frame_has_lc[frame_idx] = true; break;
+                    case SMCL_OP_CREATE_BUF_VIEW_V2: c.bytes(44); if (frame_idx >= 0) frame_has_lc[frame_idx] = true; break;
+                    case SMCL_OP_CREATE_SAMPLER: c.bytes(8 + sizeof(VkSamplerCreateInfo)); if (frame_idx >= 0) frame_has_lc[frame_idx] = true; break;
+                    case SMCL_OP_CREATE_SAMPLER_V2: {
+                        c.bytes(8 + sizeof(VkSamplerCreateInfo)); uint8_t em = c.u8();
+                        if (em & 1u) c.bytes(sizeof(VkClearColorValue) + 4);
+                        if (em & 2u) c.bytes(4);
+                        if (frame_idx >= 0) frame_has_lc[frame_idx] = true;
+                        break;
+                    }
+                    case SMCL_OP_SHADER_MODULE: c.bytes(28); break;
+                    case SMCL_OP_CREATE_DSL: { c.bytes(12); uint32_t cnt = c.u32(); c.bytes(static_cast<size_t>(cnt) * 16u); if (frame_idx >= 0) frame_has_lc[frame_idx] = true; break; }
+                    case SMCL_OP_CREATE_DSL_V2: {
+                        c.bytes(12); uint32_t cnt = c.u32();
+                        for (uint32_t i = 0; i < cnt && c.ok; ++i) { c.bytes(8); uint32_t dc = c.u32(); c.bytes(4); if (c.u8()) c.bytes(static_cast<size_t>(dc) * 8u); }
+                        uint32_t bfc = c.u32(); c.bytes(static_cast<size_t>(bfc) * 4u);
+                        uint32_t mlc = c.u32();
+                        for (uint32_t i = 0; i < mlc && c.ok; ++i) { uint32_t tc = c.u32(); c.bytes(static_cast<size_t>(tc) * 4u); }
+                        if (frame_idx >= 0) frame_has_lc[frame_idx] = true;
+                        break;
+                    }
+                    case SMCL_OP_CREATE_PIPE_LAYOUT: {
+                        c.bytes(8); uint32_t sc = c.u32(); c.bytes(static_cast<size_t>(sc) * 8u);
+                        uint32_t pc = c.u32(); c.bytes(static_cast<size_t>(pc) * sizeof(VkPushConstantRange));
+                        break;
+                    }
+                    case SMCL_OP_CREATE_RENDER_PASS: {
+                        c.bytes(8); uint32_t ac = c.u32(); c.bytes(static_cast<size_t>(ac) * sizeof(VkAttachmentDescription));
+                        uint32_t sc = c.u32();
+                        for (uint32_t s = 0; s < sc && c.ok; ++s) {
+                            uint32_t cc = c.u32(); c.bytes(static_cast<size_t>(cc) * sizeof(VkAttachmentReference));
+                            if (c.u32()) c.bytes(sizeof(VkAttachmentReference));
+                            uint32_t ic = c.u32(); c.bytes(static_cast<size_t>(ic) * sizeof(VkAttachmentReference));
+                        }
+                        break;
+                    }
+                    case SMCL_OP_CREATE_FRAMEBUFFER: { c.bytes(28); uint32_t ac = c.u32(); c.bytes(static_cast<size_t>(ac) * 8u); if (frame_idx >= 0) frame_has_lc[frame_idx] = true; break; }
+                    case SMCL_OP_CREATE_GFX_PIPE:
+                    case SMCL_OP_CREATE_GFX_PIPE_V2: {
+                        uint64_t pid = c.u64(); c.bytes(20);
+                        uint32_t stc = c.u32();
+                        auto& mv = pipe_to_mods[pid];
+                        for (uint32_t i = 0; i < stc && c.ok; ++i) {
+                            (void)c.u32(); uint64_t mid = c.u64(); if (mid) mv.push_back(mid);
+                            c.skip_str(); skip_stage_extras(c);
+                        }
+                        uint32_t vbc = c.u32(); c.bytes(static_cast<size_t>(vbc) * sizeof(VkVertexInputBindingDescription));
+                        uint32_t vac = c.u32(); c.bytes(static_cast<size_t>(vac) * sizeof(VkVertexInputAttributeDescription));
+                        c.bytes(sizeof(VkPipelineInputAssemblyStateCreateInfo) + sizeof(VkPipelineRasterizationStateCreateInfo));
+                        if (c.u32()) c.bytes(sizeof(VkPipelineDepthStencilStateCreateInfo));
+                        uint32_t cbc = c.u32(); c.bytes(static_cast<size_t>(cbc) * sizeof(VkPipelineColorBlendAttachmentState) + 24u);
+                        if (c.u32()) c.bytes(sizeof(VkViewport));
+                        if (c.u32()) c.bytes(sizeof(VkRect2D));
+                        uint32_t dsc = c.u32(); c.bytes(static_cast<size_t>(dsc) * sizeof(VkDynamicState));
+                        if (c.u32()) { uint32_t dc = c.u32(); c.bytes(static_cast<size_t>(dc) * sizeof(VkFormat) + 8u); }
+                        if (op == SMCL_OP_CREATE_GFX_PIPE_V2) {
+                            uint32_t em = c.u32();
+                            if (em & (1u << 0)) c.bytes(sizeof(VkPipelineMultisampleStateCreateInfo) + 5);
+                            if (em & (1u << 1)) c.bytes(4);
+                            if (em & (1u << 2)) { uint32_t vc = c.u32(); c.bytes(static_cast<size_t>(vc) * sizeof(VkVertexInputBindingDivisorDescriptionEXT)); }
+                            if (em & (1u << 3)) c.bytes(4);
+                            if (em & (1u << 4)) c.bytes(4);
+                            if (em & (1u << 5)) c.bytes(4);
+                            if (em & (1u << 6)) c.bytes(12);
+                            if (em & (1u << 7)) c.bytes(16);
+                            if (em & (1u << 8)) c.bytes(8);
+                            if (em & (1u << 9)) c.bytes(16);
+                            if (em & (1u << 10)) c.bytes(8);
+                        }
+                        break;
+                    }
+                    case SMCL_OP_CREATE_COMP_PIPE: {
+                        uint64_t pid = c.u64(); (void)c.u64(); uint64_t mid = c.u64();
+                        if (mid) pipe_to_mods[pid].push_back(mid);
+                        c.skip_str(); skip_stage_extras(c);
+                        break;
+                    }
+                    case SMCL_OP_ALLOC_DS: {
+                        uint64_t dsid = c.u64(); c.bytes(8);
+                        all_ds_ids.insert(dsid);
+                        if (frame_idx >= 0) frame_has_lc[frame_idx] = true;
+                        break;
+                    }
+                    case SMCL_OP_ALLOC_DS_V2: {
+                        uint64_t dsid = c.u64(); c.bytes(12);
+                        all_ds_ids.insert(dsid);
+                        if (frame_idx >= 0) frame_has_lc[frame_idx] = true;
+                        break;
+                    }
+                    case SMCL_OP_UPDATE_DS: {
+                        uint32_t wc = c.u32();
+                        for (uint32_t i = 0; i < wc && c.ok; ++i) {
+                            uint64_t dsid = c.u64(); c.bytes(8); uint32_t dc = c.u32(); c.bytes(4); uint8_t kind = c.u8();
+                            f_udst.insert(dsid);
+                            if (frame_idx >= 0) frame_written_ds[frame_idx].insert(dsid);
+                            if (kind == 1) c.bytes(static_cast<size_t>(dc) * 24u);
+                            else if (kind == 2) c.bytes(static_cast<size_t>(dc) * 20u);
+                            else if (kind == 3 || kind == 4) c.bytes(static_cast<size_t>(dc) * 8u);
+                        }
+                        break;
+                    }
+                    case SMCL_OP_COPY_DS: {
+                        uint32_t cc = c.u32();
+                        for (uint32_t i = 0; i < cc && c.ok; ++i) {
+                            uint64_t ss = c.u64(); c.bytes(8);
+                            uint64_t ds = c.u64(); c.bytes(12);
+                            f_csrc.insert(ss);
+                            f_cdst.insert(ds);
+                            if (frame_idx >= 0) frame_written_ds[frame_idx].insert(ds);
+                        }
+                        break;
+                    }
+                    case SMCL_OP_BUF_DELTA:
+                    case SMCL_OP_BUF_DELTA_XOR: { c.bytes(16); uint32_t sl = c.u32(); c.bytes(sl); break; }
+                    case SMCL_OP_POOL_BLOB_REF: c.bytes(40); break;
+                    case SMCL_OP_POOL_CHUNKS_REF: { c.bytes(16); uint32_t cc = c.u32(); c.bytes(static_cast<size_t>(cc) * 20u); break; }
+                    case SMCL_OP_CREATE_QUERY_POOL: c.bytes(24); if (frame_idx >= 0) frame_has_lc[frame_idx] = true; break;
+                    case SMCL_OP_HOST_RESET_QPOOL: c.bytes(16); break;
+                    case SMCL_OP_CREATE_AS: c.bytes(48); if (frame_idx >= 0) frame_has_lc[frame_idx] = true; break;
+                    case SMCL_OP_CREATE_RT_PIPE: {
+                        uint64_t pid = c.u64(); c.bytes(16);
+                        uint32_t stc = c.u32();
+                        auto& mv = pipe_to_mods[pid];
+                        for (uint32_t i = 0; i < stc && c.ok; ++i) {
+                            (void)c.u32(); uint64_t mid = c.u64(); if (mid) mv.push_back(mid);
+                            c.skip_str(); skip_stage_extras(c);
+                        }
+                        uint32_t grc = c.u32(); c.bytes(static_cast<size_t>(grc) * 20u);
+                        uint32_t dsc = c.u32(); c.bytes(static_cast<size_t>(dsc) * sizeof(VkDynamicState));
+                        break;
+                    }
+                    case SMCL_OP_RT_GROUP_HANDLES: {
+                        uint64_t pid = c.u64(); live_pipes.insert(pid);
+                        c.bytes(4); uint32_t gc = c.u32(), hsz = c.u32(); c.bytes(static_cast<size_t>(gc) * hsz);
+                        break;
+                    }
+                    case SMCL_OP_CREATE_MICROMAP: c.bytes(48); if (frame_idx >= 0) frame_has_lc[frame_idx] = true; break;
+                    case SMCL_OP_CREATE_SEMAPHORE: c.bytes(17); if (frame_idx >= 0) frame_has_lc[frame_idx] = true; break;
+                    case SMCL_OP_HOST_SIGNAL_SEM: c.bytes(16); break;
+                    case SMCL_OP_SUBMIT_CB_POOL: {
+                        uint64_t h0 = c.u64(), h1 = c.u64(); (void)c.u32();
+                        if (seen_cb_keys.insert(cb_key(h0, h1)).second) unique_cbs.push_back({h0, h1});
+                        break;
+                    }
+                    case SMCL_OP_SUBMIT_MQ: {
+                        (void)c.u8();
+                        uint32_t wc = c.u32(); c.bytes(static_cast<size_t>(wc) * 24u);
+                        uint32_t cc = c.u32();
+                        for (uint32_t i = 0; i < cc && c.ok; ++i) {
+                            uint64_t h0 = c.u64(), h1 = c.u64(); (void)c.u32();
+                            if (seen_cb_keys.insert(cb_key(h0, h1)).second) unique_cbs.push_back({h0, h1});
+                        }
+                        uint32_t sc = c.u32(); c.bytes(static_cast<size_t>(sc) * 24u);
+                        break;
+                    }
+                    case SMCL_OP_QUEUE_BIND_SPARSE: {
+                        uint32_t ic = c.u32();
+                        for (uint32_t i = 0; i < ic && c.ok; ++i) {
+                            uint32_t bbc = c.u32(); for (uint32_t j = 0; j < bbc && c.ok; ++j) { c.bytes(8); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * 36u); }
+                            uint32_t ioc = c.u32(); for (uint32_t j = 0; j < ioc && c.ok; ++j) { c.bytes(8); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * 36u); }
+                            uint32_t ibc = c.u32(); for (uint32_t j = 0; j < ibc && c.ok; ++j) { c.bytes(8); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * (sizeof(VkImageSubresource) + sizeof(VkOffset3D) + sizeof(VkExtent3D) + 20u)); }
+                        }
+                        if (frame_idx >= 0) frame_has_lc[frame_idx] = true;
+                        break;
+                    }
+                    case SMCL_OP_BIND_SPARSE_MQ: {
+                        (void)c.u8();
+                        uint32_t wc = c.u32(); c.bytes(static_cast<size_t>(wc) * 16u);
+                        uint32_t sc = c.u32(); c.bytes(static_cast<size_t>(sc) * 16u);
+                        uint32_t ic = c.u32();
+                        for (uint32_t i = 0; i < ic && c.ok; ++i) {
+                            uint32_t bbc = c.u32(); for (uint32_t j = 0; j < bbc && c.ok; ++j) { c.bytes(8); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * 36u); }
+                            uint32_t ioc = c.u32(); for (uint32_t j = 0; j < ioc && c.ok; ++j) { c.bytes(8); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * 36u); }
+                            uint32_t ibc = c.u32(); for (uint32_t j = 0; j < ibc && c.ok; ++j) { c.bytes(8); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * (sizeof(VkImageSubresource) + sizeof(VkOffset3D) + sizeof(VkExtent3D) + 20u)); }
+                        }
+                        if (frame_idx >= 0) frame_has_lc[frame_idx] = true;
+                        break;
+                    }
+                    case SMCL_OP_PRESENT: c.bytes(20); break;
+                    case SMCL_OP_PRESENT_V2: c.bytes(40); break;
+                    case SMCL_OP_UPLOAD_BATCH: {
+                        c.bytes(3); uint32_t mcnt = c.u32(); uint32_t tpay = c.u32();
+                        for (uint32_t m = 0; m < mcnt && c.ok; ++m) { c.bytes(8); uint32_t scnt = c.u32(); c.bytes(static_cast<size_t>(scnt) * 12u); }
+                        c.bytes(tpay);
+                        break;
+                    }
+                    case SMCL_OP_FRAME_PIPELINE_HINT: c.bytes(8); break;
+                    case SMCL_OP_COPY_BUF: { c.bytes(16); uint32_t rc = c.u32(); c.bytes(static_cast<size_t>(rc) * 24u); break; }
+                    case SMCL_OP_COPY_BUF_TO_IMG: { c.bytes(16); uint32_t rc = c.u32(); c.bytes(static_cast<size_t>(rc) * 20u); break; }
+                    case SMCL_OP_BEGIN_RENDERING: c.bytes(12); break;
+                    case SMCL_OP_END_RENDERING: break;
+                    case SMCL_OP_BIND_PIPE: c.bytes(9); break;
+                    case SMCL_OP_DRAW: case SMCL_OP_DRAW_IDX: c.bytes(20); break;
+                    case SMCL_OP_DRAW_IND: case SMCL_OP_DRAW_IDX_IND: c.bytes(36); break;
+                    case SMCL_OP_DISPATCH: c.bytes(12); break;
+                    case SMCL_OP_DISPATCH_IND: c.bytes(16); break;
+                    case SMCL_OP_REPEAT_RP_BLOCK: c.bytes(12); break;
+                    default: return false;
+                }
+            }
+            for (uint64_t id : f_cdst) ds_copy_dst_frames[id]++;
+            for (uint64_t id : f_csrc) ds_copy_src_frames[id]++;
+            for (uint64_t id : f_udst) ds_upd_dst_frames[id]++;
+            return c.ok;
+        };
+
+        auto t0 = std::chrono::steady_clock::now();
+        // Scan init.smcl if present
+        {
+            std::string ip = src_abs + "/init.smcl.zst";
+            struct stat ist{};
+            if (stat(ip.c_str(), &ist) != 0) ip = src_abs + "/init.smcl";
+            std::vector<uint8_t> pkt;
+            if (stat(ip.c_str(), &ist) == 0 && zstd.read_file(ip, pkt) && pkt.size() >= 16) {
+                Cursor ic{pkt.data(), pkt.size(), 16, true};
+                if (!scan_stream(ic, -1)) return false;
+            }
+        }
+        // Scan all frame files
+        std::vector<uint8_t> pkt;
+        for (size_t idx = 0; idx < frame_files.size(); ++idx) {
+            pkt.clear();
+            if (!zstd.read_file(src_abs + "/" + frame_files[idx], pkt) || pkt.size() < 28) return false;
+            Cursor fc{pkt.data(), pkt.size(), 28, true};
+            if (!scan_stream(fc, static_cast<int>(idx))) return false;
+        }
+        // Scan every unique CB blob ONCE
+        std::vector<uint8_t> cb_bin;
+        for (const auto& h : unique_cbs) {
+            std::string pf = find_pool_file(pool_dir, h.first, h.second, "cb");
+            if (pf.empty()) continue;
+            cb_bin.clear();
+            if (zstd.read_file(pf, cb_bin)) {
+                sm_scan_and_rewrite_cb_blob(cb_bin.data(), cb_bin.size(), &live_pipes, &bound_ds_ids, nullptr, nullptr);
+            }
+        }
+        // Derive live_mods from live_pipes
+        for (uint64_t pid : live_pipes) {
+            auto it = pipe_to_mods.find(pid);
+            if (it != pipe_to_mods.end()) {
+                for (uint64_t mid : it->second) live_mods.insert(mid);
+            }
+        }
+        // Identify dynamic bound descriptor sets eligible for 2-bank ping-pong renaming
+        // (supports both COPY_DS and UPDATE_DS targets as long as the set is never a COPY_DS source)
+        if (want_rename) {
+            for (uint64_t dsid : bound_ds_ids) {
+                const uint32_t cd = ds_copy_dst_frames[dsid];
+                const uint32_t cs = ds_copy_src_frames[dsid];
+                const uint32_t ud = ds_upd_dst_frames[dsid];
+                if ((cd >= 2u || ud >= 2u) && cs == 0u) {
+                    uint64_t cid = dsid ^ 0x4000000000000000ull;
+                    while (cid == 0 || all_ds_ids.count(cid) != 0 || pingpong_ds_ids.count(cid) != 0) {
+                        cid ^= 0x1000000000000000ull;
+                        cid += 0x100ull;
+                    }
+                    pingpong_ds_ids.insert(dsid);
+                    pingpong_remap[dsid] = cid;
+                    all_ds_ids.insert(cid);
+                    printf("[smrast_trace_compile]   pingpong DS 0x%llx -> clone 0x%llx (copy_dst=%u, upd_dst=%u, copy_src=%u)\n",
+                           static_cast<unsigned long long>(dsid), static_cast<unsigned long long>(cid), cd, ud, cs);
+                } else if (cd > 0u || ud > 0u) {
+                    printf("[smrast_trace_compile]   static/excluded bound DS 0x%llx (copy_dst=%u, upd_dst=%u, copy_src=%u)\n",
+                           static_cast<unsigned long long>(dsid), cd, ud, cs);
+                }
+            }
+            size_t can_pp_cnt = 0;
+            for (size_t idx = 0; idx < frame_files.size(); ++idx) {
+                if (frame_has_lc[idx]) { frame_can_pingpong[idx] = false; continue; }
+                bool ok = true;
+                for (uint64_t wds : frame_written_ds[idx]) {
+                    // Writing to an unbound CPU-only src_set is safe; writing to a bound non-pingpong DS forces depth=1
+                    if (bound_ds_ids.count(wds) != 0 && pingpong_ds_ids.count(wds) == 0) {
+                        ok = false; break;
+                    }
+                }
+                frame_can_pingpong[idx] = ok && !pingpong_ds_ids.empty();
+                if (frame_can_pingpong[idx]) can_pp_cnt++;
+            }
+            printf("[smrast_trace_compile]   eligible ping-pong frames: %zu/%zu\n", can_pp_cnt, frame_files.size());
+        }
+        double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        printf("[smrast_trace_compile] Prescan done in %.1fs: unique_cbs=%zu, live_pipes=%zu/%zu, live_mods=%zu, pingpong_ds=%zu\n",
+               dt, unique_cbs.size(), live_pipes.size(), pipe_to_mods.size(), live_mods.size(), pingpong_ds_ids.size());
+        fflush(stdout);
+        return true;
+    }
+};
+
 struct TraceCompileState {
     SmTraceCompileOptions opts;
     ZstdCodec zstd;
     std::string pool_dir;
+    std::string pool_compiled_dir;
     SmWriteCoalescer mem_opt;
     SmDescStateTracker ds_opt;
     SmCrossFrameHazardTracker hazard_opt;
+    SmDescPingPongBank pingpong;
+    GlobalPrescan prescan;
 
-    // Active GPU queue lanes (bits 0..2) since last uploaded memory batch
     uint8_t active_lanes_since_upload = 0x7u;
-    // Track timeline semaphore resolved values for --flatten-single-queue
     std::unordered_map<uint64_t, uint64_t> sem_values;
-    std::unordered_map<uint64_t, uint8_t> sem_types; // 0=binary, 1=timeline
+    std::unordered_map<uint64_t, uint8_t> sem_types;
 
-    // Small bounded cache of decoded pool chunks/blobs during compilation
+    // Cache of Bank-1 rewritten CB hashes: orig cb_key -> {new_h0, new_h1, raw_len}
+    struct RewrittenCb { uint64_t h0; uint64_t h1; uint32_t raw_len; };
+    std::unordered_map<uint64_t, RewrittenCb> rewritten_cb_cache;
+    std::unordered_set<uint64_t> written_compiled_cbs;
+
     struct PoolCache {
         std::unordered_map<uint64_t, std::vector<uint8_t>> map;
         size_t bytes = 0;
@@ -212,17 +585,14 @@ struct TraceCompileState {
 
         const std::vector<uint8_t>* get(const std::string& pdir, const ZstdCodec& z,
                                         uint64_t h0, uint64_t h1, const char* ext) {
-            uint64_t k = h0 ^ (h1 * 0x9E3779B97F4A7C15ull);
+            uint64_t k = cb_key(h0, h1);
             auto it = map.find(k);
             if (it != map.end()) return &it->second;
             std::string pf = find_pool_file(pdir, h0, h1, ext);
             if (pf.empty()) return nullptr;
             std::vector<uint8_t> blob;
             if (!z.read_file(pf, blob)) return nullptr;
-            if (bytes + blob.size() > MAX_BYTES) {
-                map.clear();
-                bytes = 0;
-            }
+            if (bytes + blob.size() > MAX_BYTES) { map.clear(); bytes = 0; }
             bytes += blob.size();
             auto ins = map.emplace(k, std::move(blob));
             return &ins.first->second;
@@ -231,6 +601,15 @@ struct TraceCompileState {
 
     uint64_t submits_in = 0;
     uint64_t submits_flattened = 0;
+    uint64_t pipes_total = 0;
+    uint64_t pipes_pruned = 0;
+    uint64_t mods_total = 0;
+    uint64_t mods_pruned = 0;
+    uint64_t cbs_rewritten = 0;
+    uint64_t compiled_cb_disk_bytes = 0;
+    bool pingpong_active = false;
+    uint8_t cur_bank = 0u;
+    uint8_t prev_frame_bank = 0u;
 
     explicit TraceCompileState(const SmTraceCompileOptions& o)
         : opts(o), mem_opt(o.coalesce_gap), hazard_opt(2u) {}
@@ -246,19 +625,101 @@ struct TraceCompileState {
         }
     }
 
-    void flush_copy_ds_epoch(std::vector<uint8_t>& out) {
-        if (!opts.optimize_copy_ds || !ds_opt.has_pending_copies()) return;
+    // Flush pending CopyDS (and emit Bank[1-cur_bank] -> Bank[cur_bank] catchup copies if pingpong active!)
+    void flush_copy_ds_epoch(std::vector<uint8_t>& out, bool for_submit) {
+        const bool has_pending = (opts.optimize_copy_ds && ds_opt.has_pending_copies());
+        if (!has_pending && (!pingpong_active || !for_submit)) return;
+
         std::vector<std::vector<SmCopyDsEntry>> flushed;
-        ds_opt.flush_copies(flushed);
-        emit_copy_ds_batches(flushed, out);
+        if (has_pending) ds_opt.flush_copies(flushed);
+
+        if (!pingpong_active) {
+            for (const auto& b : flushed) emit_copy_ds_single_batch(b, out);
+            return;
+        }
+
+        // Build set of slots about to be overwritten in the first flushed batch so catchup skips them!
+        std::unordered_map<uint64_t, std::unordered_set<uint64_t>> skip_slots;
+        if (!flushed.empty()) {
+            for (const auto& e : flushed[0]) {
+                if (!pingpong.is_pingpong_set(e.dst_set)) continue;
+                auto& sset = skip_slots[e.dst_set];
+                for (uint32_t k = 0; k < e.count; ++k) {
+                    sset.insert((static_cast<uint64_t>(e.dst_binding) << 32) | static_cast<uint64_t>(e.dst_elem + k));
+                }
+            }
+        }
+
+        std::vector<SmCopyDsEntry> catchup;
+        pingpong.emit_catchup_copies(skip_slots, catchup);
+
+        if (flushed.empty()) {
+            if (!catchup.empty()) emit_copy_ds_single_batch(catchup, out);
+            return;
+        }
+
+        for (size_t bi = 0; bi < flushed.size(); ++bi) {
+            std::vector<SmCopyDsEntry> out_batch;
+            if (bi == 0 && !catchup.empty()) {
+                out_batch.reserve(catchup.size() + flushed[bi].size());
+                out_batch.insert(out_batch.end(), catchup.begin(), catchup.end());
+            } else {
+                out_batch.reserve(flushed[bi].size());
+            }
+            for (auto e : flushed[bi]) {
+                const uint64_t orig_dst = e.dst_set;
+                if (pingpong.is_pingpong_set(orig_dst)) {
+                    for (uint32_t k = 0; k < e.count; ++k) {
+                        pingpong.mark_mutated(orig_dst, e.dst_binding, e.dst_elem + k);
+                    }
+                    e.dst_set = pingpong.bank_ds_id(orig_dst, cur_bank);
+                }
+                if (pingpong.is_pingpong_set(e.src_set)) {
+                    e.src_set = pingpong.bank_ds_id(e.src_set, cur_bank);
+                }
+                out_batch.push_back(e);
+            }
+            emit_copy_ds_single_batch(out_batch, out);
+        }
     }
 
-    void flush_all_pending(std::vector<uint8_t>& out) {
+    void flush_all_pending(std::vector<uint8_t>& out, bool for_submit = false) {
         flush_mem_epoch(out);
-        flush_copy_ds_epoch(out);
+        flush_copy_ds_epoch(out, for_submit);
     }
 
-    bool compile_stream(Cursor& c, std::vector<uint8_t>& out, bool is_init, bool& out_has_lifecycle) {
+    // Rewrite a CB hash reference for Bank 1 (returns original hash if unchanged or Bank 0)
+    RewrittenCb maybe_rewrite_cb(uint64_t h0, uint64_t h1, uint32_t rlen) {
+        if (!pingpong_active || cur_bank == 0u) return {h0, h1, rlen};
+        const uint64_t ck = cb_key(h0, h1);
+        auto it = rewritten_cb_cache.find(ck);
+        if (it != rewritten_cb_cache.end()) return it->second;
+
+        std::string pf = find_pool_file(pool_dir, h0, h1, "cb");
+        if (pf.empty()) return {h0, h1, rlen};
+        std::vector<uint8_t> raw_cb, new_cb;
+        if (!zstd.read_file(pf, raw_cb)) return {h0, h1, rlen};
+        if (!sm_scan_and_rewrite_cb_blob(raw_cb.data(), raw_cb.size(), nullptr, nullptr, &prescan.pingpong_remap, &new_cb)) {
+            RewrittenCb same{h0, h1, rlen};
+            rewritten_cb_cache.emplace(ck, same);
+            return same;
+        }
+        Hash128 nh = hash128_bytes(new_cb.data(), new_cb.size());
+        const uint64_t nck = cb_key(nh.h0, nh.h1);
+        if (written_compiled_cbs.insert(nck).second) {
+            char opath[512];
+            snprintf(opath, sizeof(opath), "%s/%016llx%016llx.cb.zst", pool_compiled_dir.c_str(),
+                     static_cast<unsigned long long>(nh.h0), static_cast<unsigned long long>(nh.h1));
+            zstd.write_zst_file(opath, new_cb, opts.zstd_level, &compiled_cb_disk_bytes);
+            cbs_rewritten++;
+        }
+        RewrittenCb res{nh.h0, nh.h1, static_cast<uint32_t>(new_cb.size())};
+        rewritten_cb_cache.emplace(ck, res);
+        return res;
+    }
+
+    bool compile_stream(Cursor& c, std::vector<uint8_t>& out, bool is_init, bool strip_present,
+                        bool carry_post_submit_copyds, bool& out_has_lifecycle) {
         out_has_lifecycle = false;
         const uint64_t keep_pool_bytes = static_cast<uint64_t>(opts.keep_large_pool_kb) * 1024ull;
 
@@ -292,8 +753,12 @@ struct TraceCompileState {
                     break;
                 }
                 case SMCL_OP_DESTROY_OBJ: {
-                    flush_copy_ds_epoch(out);
                     uint8_t kind = c.u8(); uint64_t oid = c.u64();
+                    if (opts.prune_dead_objects) {
+                        if (kind == SMCL_DESTROY_PIPE && prescan.live_pipes.count(oid) == 0) break;
+                        if (kind == SMCL_DESTROY_MOD && prescan.live_mods.count(oid) == 0) break;
+                    }
+                    flush_copy_ds_epoch(out, false);
                     ds_opt.on_handle_event(kind, oid);
                     out_has_lifecycle = true;
                     append_raw(out, c.p + op_start, c.off - op_start);
@@ -394,7 +859,12 @@ struct TraceCompileState {
                     break;
                 }
                 case SMCL_OP_SHADER_MODULE: {
-                    c.bytes(28);
+                    uint64_t mid = c.u64(); c.bytes(20);
+                    mods_total++;
+                    if (opts.prune_dead_objects && prescan.live_mods.count(mid) == 0) {
+                        mods_pruned++;
+                        break;
+                    }
                     append_raw(out, c.p + op_start, c.off - op_start);
                     break;
                 }
@@ -444,7 +914,7 @@ struct TraceCompileState {
                 }
                 case SMCL_OP_CREATE_GFX_PIPE:
                 case SMCL_OP_CREATE_GFX_PIPE_V2: {
-                    c.bytes(28);
+                    uint64_t pid = c.u64(); c.bytes(20);
                     uint32_t stc = c.u32();
                     for (uint32_t i = 0; i < stc && c.ok; ++i) { c.bytes(12); c.skip_str(); skip_stage_extras(c); }
                     uint32_t vbc = c.u32(); c.bytes(static_cast<size_t>(vbc) * sizeof(VkVertexInputBindingDescription));
@@ -470,32 +940,55 @@ struct TraceCompileState {
                         if (em & (1u << 9)) c.bytes(16);
                         if (em & (1u << 10)) c.bytes(8);
                     }
+                    pipes_total++;
+                    if (opts.prune_dead_objects && prescan.live_pipes.count(pid) == 0) {
+                        pipes_pruned++;
+                        break;
+                    }
                     append_raw(out, c.p + op_start, c.off - op_start);
                     break;
                 }
                 case SMCL_OP_CREATE_COMP_PIPE: {
-                    c.bytes(24); c.skip_str(); skip_stage_extras(c);
+                    uint64_t pid = c.u64(); c.bytes(16); c.skip_str(); skip_stage_extras(c);
+                    pipes_total++;
+                    if (opts.prune_dead_objects && prescan.live_pipes.count(pid) == 0) {
+                        pipes_pruned++;
+                        break;
+                    }
                     append_raw(out, c.p + op_start, c.off - op_start);
                     break;
                 }
                 case SMCL_OP_ALLOC_DS: {
-                    flush_copy_ds_epoch(out);
-                    uint64_t dsid = c.u64(); (void)c.u64();
+                    flush_copy_ds_epoch(out, false);
+                    uint64_t dsid = c.u64(); uint64_t dslid = c.u64();
                     ds_opt.on_alloc_ds(dsid);
                     out_has_lifecycle = true;
                     append_raw(out, c.p + op_start, c.off - op_start);
+                    if (pingpong_active && pingpong.is_pingpong_set(dsid)) {
+                        pingpong.on_alloc_ds(dsid);
+                        append_u8(out, SMCL_OP_ALLOC_DS);
+                        append_u64(out, pingpong.bank_ds_id(dsid, 1u));
+                        append_u64(out, dslid);
+                    }
                     break;
                 }
                 case SMCL_OP_ALLOC_DS_V2: {
-                    flush_copy_ds_epoch(out);
-                    uint64_t dsid = c.u64(); (void)c.u64(); (void)c.u32();
+                    flush_copy_ds_epoch(out, false);
+                    uint64_t dsid = c.u64(); uint64_t dslid = c.u64(); uint32_t vcnt = c.u32();
                     ds_opt.on_alloc_ds(dsid);
                     out_has_lifecycle = true;
                     append_raw(out, c.p + op_start, c.off - op_start);
+                    if (pingpong_active && pingpong.is_pingpong_set(dsid)) {
+                        pingpong.on_alloc_ds(dsid);
+                        append_u8(out, SMCL_OP_ALLOC_DS_V2);
+                        append_u64(out, pingpong.bank_ds_id(dsid, 1u));
+                        append_u64(out, dslid);
+                        append_u32(out, vcnt);
+                    }
                     break;
                 }
                 case SMCL_OP_UPDATE_DS: {
-                    flush_copy_ds_epoch(out);
+                    flush_copy_ds_epoch(out, false);
                     uint32_t wc = c.u32();
                     std::vector<uint8_t> kept_writes_buf;
                     uint32_t kept_wc = 0;
@@ -538,7 +1031,15 @@ struct TraceCompileState {
                             }
                         }
                         if (any_changed) {
+                            const size_t dst_start = kept_writes_buf.size();
                             append_raw(kept_writes_buf, c.p + w_start, c.off - w_start);
+                            if (pingpong_active && pingpong.is_pingpong_set(dsid)) {
+                                for (uint32_t k = 0; k < dc; ++k) {
+                                    pingpong.mark_mutated(dsid, bind, elem + k);
+                                }
+                                uint64_t mapped_ds = pingpong.bank_ds_id(dsid, cur_bank);
+                                std::memcpy(kept_writes_buf.data() + dst_start, &mapped_ds, 8);
+                            }
                             kept_wc++;
                         }
                     }
@@ -567,7 +1068,29 @@ struct TraceCompileState {
                         e.count = c.u32();
                         ds_opt.record_copy(e, flushed);
                     }
-                    if (!flushed.empty()) emit_copy_ds_batches(flushed, out);
+                    if (!flushed.empty()) {
+                        for (const auto& b : flushed) {
+                            if (!pingpong_active) {
+                                emit_copy_ds_single_batch(b, out);
+                            } else {
+                                std::vector<SmCopyDsEntry> remapped;
+                                remapped.reserve(b.size());
+                                for (auto e : b) {
+                                    const uint64_t orig_dst = e.dst_set;
+                                    if (pingpong.is_pingpong_set(orig_dst)) {
+                                        for (uint32_t k = 0; k < e.count; ++k)
+                                            pingpong.mark_mutated(orig_dst, e.dst_binding, e.dst_elem + k);
+                                        e.dst_set = pingpong.bank_ds_id(orig_dst, cur_bank);
+                                    }
+                                    if (pingpong.is_pingpong_set(e.src_set)) {
+                                        e.src_set = pingpong.bank_ds_id(e.src_set, cur_bank);
+                                    }
+                                    remapped.push_back(e);
+                                }
+                                emit_copy_ds_single_batch(remapped, out);
+                            }
+                        }
+                    }
                     break;
                 }
                 case SMCL_OP_BUF_DELTA:
@@ -590,14 +1113,12 @@ struct TraceCompileState {
                     }
                     const auto* bp = pool_cache.get(pool_dir, zstd, h0, h1, "mem");
                     if (!bp) {
-                        // Fail-closed: preserve verbatim if pool file unreadable
                         flush_mem_epoch(out);
                         append_raw(out, c.p + op_start, c.off - op_start);
                         break;
                     }
                     const size_t cp_sz = std::min<size_t>(bp->size(), static_cast<size_t>(sz));
                     if (keep_pool_bytes > 0 && cp_sz >= keep_pool_bytes) {
-                        // Large static/pooled blob: flush pending deltas first, update exact shadow, keep pool ref!
                         flush_mem_epoch(out);
                         mem_opt.apply_external_committed_write(mid, off, bp->data(), cp_sz);
                         append_raw(out, c.p + op_start, c.off - op_start);
@@ -613,9 +1134,7 @@ struct TraceCompileState {
                     std::vector<ChkRef> refs(ccnt);
                     uint64_t total_sz = 0;
                     for (uint32_t ci = 0; ci < ccnt && c.ok; ++ci) {
-                        refs[ci].len = c.u32();
-                        refs[ci].h0 = c.u64();
-                        refs[ci].h1 = c.u64();
+                        refs[ci].len = c.u32(); refs[ci].h0 = c.u64(); refs[ci].h1 = c.u64();
                         total_sz += refs[ci].len;
                     }
                     if (!opts.optimize_mem) {
@@ -623,7 +1142,6 @@ struct TraceCompileState {
                         break;
                     }
                     if (keep_pool_bytes > 0 && total_sz >= keep_pool_bytes) {
-                        // Keep large FastCDC chunk streams referenced in pool/ (zero 4 GB duplication!)
                         flush_mem_epoch(out);
                         uint64_t cur_off = base_off;
                         for (const auto& cr : refs) {
@@ -649,8 +1167,7 @@ struct TraceCompileState {
                     break;
                 }
                 case SMCL_OP_CREATE_QUERY_POOL: {
-                    c.bytes(24);
-                    out_has_lifecycle = true;
+                    c.bytes(24); out_has_lifecycle = true;
                     append_raw(out, c.p + op_start, c.off - op_start);
                     break;
                 }
@@ -667,10 +1184,15 @@ struct TraceCompileState {
                     break;
                 }
                 case SMCL_OP_CREATE_RT_PIPE: {
-                    c.bytes(20); uint32_t stc = c.u32();
+                    uint64_t pid = c.u64(); c.bytes(16); uint32_t stc = c.u32();
                     for (uint32_t i = 0; i < stc && c.ok; ++i) { c.bytes(12); c.skip_str(); skip_stage_extras(c); }
                     uint32_t grc = c.u32(); c.bytes(static_cast<size_t>(grc) * 20u);
                     uint32_t dsc = c.u32(); c.bytes(static_cast<size_t>(dsc) * sizeof(VkDynamicState));
+                    pipes_total++;
+                    if (opts.prune_dead_objects && prescan.live_pipes.count(pid) == 0) {
+                        pipes_pruned++;
+                        break;
+                    }
                     append_raw(out, c.p + op_start, c.off - op_start);
                     break;
                 }
@@ -681,21 +1203,19 @@ struct TraceCompileState {
                     break;
                 }
                 case SMCL_OP_CREATE_MICROMAP: {
-                    c.bytes(48);
-                    out_has_lifecycle = true;
+                    c.bytes(48); out_has_lifecycle = true;
                     append_raw(out, c.p + op_start, c.off - op_start);
                     break;
                 }
                 case SMCL_OP_CREATE_SEMAPHORE: {
                     uint64_t sid = c.u64(); uint8_t sty = c.u8(); uint64_t ival = c.u64();
-                    sem_types[sid] = sty;
-                    sem_values[sid] = ival;
+                    sem_types[sid] = sty; sem_values[sid] = ival;
                     out_has_lifecycle = true;
                     append_raw(out, c.p + op_start, c.off - op_start);
                     break;
                 }
                 case SMCL_OP_HOST_SIGNAL_SEM: {
-                    flush_all_pending(out);
+                    flush_all_pending(out, false);
                     uint64_t sid = c.u64(); uint64_t val = c.u64();
                     auto& cur_v = sem_values[sid];
                     if (val > cur_v) cur_v = val;
@@ -703,15 +1223,17 @@ struct TraceCompileState {
                     break;
                 }
                 case SMCL_OP_SUBMIT_CB_POOL: {
-                    flush_all_pending(out);
-                    c.bytes(20);
+                    flush_all_pending(out, true);
+                    uint64_t h0 = c.u64(), h1 = c.u64(); uint32_t rlen = c.u32();
+                    RewrittenCb rcb = maybe_rewrite_cb(h0, h1, rlen);
                     active_lanes_since_upload |= 0x1u;
                     submits_in++;
-                    append_raw(out, c.p + op_start, c.off - op_start);
+                    append_u8(out, SMCL_OP_SUBMIT_CB_POOL);
+                    append_u64(out, rcb.h0); append_u64(out, rcb.h1); append_u32(out, rcb.raw_len);
                     break;
                 }
                 case SMCL_OP_SUBMIT_MQ: {
-                    flush_all_pending(out);
+                    flush_all_pending(out, true);
                     uint8_t qslot = c.u8();
                     uint32_t wc = c.u32();
                     std::vector<SmClSemOp> waits(wc);
@@ -719,10 +1241,10 @@ struct TraceCompileState {
                         waits[i].sem_id = c.u64(); waits[i].value = c.u64(); waits[i].stage_mask = c.u64();
                     }
                     uint32_t cc = c.u32();
-                    struct CbRef { uint64_t h0, h1; uint32_t rlen; };
-                    std::vector<CbRef> cbs(cc);
+                    std::vector<RewrittenCb> cbs(cc);
                     for (uint32_t i = 0; i < cc && c.ok; ++i) {
-                        cbs[i].h0 = c.u64(); cbs[i].h1 = c.u64(); cbs[i].rlen = c.u32();
+                        uint64_t h0 = c.u64(), h1 = c.u64(); uint32_t rlen = c.u32();
+                        cbs[i] = maybe_rewrite_cb(h0, h1, rlen);
                     }
                     uint32_t sc = c.u32();
                     std::vector<SmClSemOp> sigs(sc);
@@ -731,7 +1253,6 @@ struct TraceCompileState {
                     }
                     submits_in++;
 
-                    // Check if all timeline waits are already resolved for safe single-queue flattening
                     bool all_waits_satisfied = true;
                     for (const auto& w : waits) {
                         auto tit = sem_types.find(w.sem_id);
@@ -746,38 +1267,32 @@ struct TraceCompileState {
                         }
                     }
 
-                    if (opts.flatten_single_queue && all_waits_satisfied) {
-                        // Safe deterministic DX11-style single-queue flattening: route to qslot=0 & strip satisfied waits
-                        append_u8(out, SMCL_OP_SUBMIT_MQ);
-                        append_u8(out, 0u);
-                        append_u32(out, 0u); // 0 waits (FIFO order on qslot 0 guarantees causality)
-                        append_u32(out, cc);
-                        for (const auto& cb : cbs) {
-                            append_u64(out, cb.h0); append_u64(out, cb.h1); append_u32(out, cb.rlen);
-                        }
-                        append_u32(out, sc);
-                        for (const auto& sg : sigs) {
-                            append_u64(out, sg.sem_id); append_u64(out, sg.value); append_u64(out, sg.stage_mask);
-                        }
+                    const bool do_flatten = (opts.flatten_single_queue && all_waits_satisfied);
+                    append_u8(out, SMCL_OP_SUBMIT_MQ);
+                    append_u8(out, do_flatten ? 0u : qslot);
+                    if (do_flatten) {
+                        append_u32(out, 0u);
                         active_lanes_since_upload |= 0x1u;
                         submits_flattened++;
                     } else {
+                        append_u32(out, wc);
+                        for (const auto& w : waits) { append_u64(out, w.sem_id); append_u64(out, w.value); append_u64(out, w.stage_mask); }
                         uint8_t lane = (qslot < 3u) ? qslot : 0u;
                         active_lanes_since_upload |= static_cast<uint8_t>(1u << lane);
-                        append_raw(out, c.p + op_start, c.off - op_start);
                     }
+                    append_u32(out, cc);
+                    for (const auto& cb : cbs) { append_u64(out, cb.h0); append_u64(out, cb.h1); append_u32(out, cb.raw_len); }
+                    append_u32(out, sc);
+                    for (const auto& sg : sigs) { append_u64(out, sg.sem_id); append_u64(out, sg.value); append_u64(out, sg.stage_mask); }
                     break;
                 }
                 case SMCL_OP_QUEUE_BIND_SPARSE: {
-                    flush_all_pending(out);
+                    flush_all_pending(out, true);
                     uint32_t ic = c.u32();
                     for (uint32_t i = 0; i < ic && c.ok; ++i) {
-                        uint32_t bbc = c.u32();
-                        for (uint32_t j = 0; j < bbc && c.ok; ++j) { (void)c.u64(); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * 36u); }
-                        uint32_t ioc = c.u32();
-                        for (uint32_t j = 0; j < ioc && c.ok; ++j) { (void)c.u64(); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * 36u); }
-                        uint32_t ibc = c.u32();
-                        for (uint32_t j = 0; j < ibc && c.ok; ++j) { (void)c.u64(); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * (sizeof(VkImageSubresource) + sizeof(VkOffset3D) + sizeof(VkExtent3D) + 20u)); }
+                        uint32_t bbc = c.u32(); for (uint32_t j = 0; j < bbc && c.ok; ++j) { (void)c.u64(); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * 36u); }
+                        uint32_t ioc = c.u32(); for (uint32_t j = 0; j < ioc && c.ok; ++j) { (void)c.u64(); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * 36u); }
+                        uint32_t ibc = c.u32(); for (uint32_t j = 0; j < ibc && c.ok; ++j) { (void)c.u64(); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * (sizeof(VkImageSubresource) + sizeof(VkOffset3D) + sizeof(VkExtent3D) + 20u)); }
                     }
                     active_lanes_since_upload |= 0x7u;
                     out_has_lifecycle = true;
@@ -785,7 +1300,7 @@ struct TraceCompileState {
                     break;
                 }
                 case SMCL_OP_BIND_SPARSE_MQ: {
-                    flush_all_pending(out);
+                    flush_all_pending(out, true);
                     uint8_t qslot = c.u8();
                     uint32_t wc = c.u32();
                     bool all_waits_satisfied = true;
@@ -809,18 +1324,15 @@ struct TraceCompileState {
                     const size_t payload_start = c.off;
                     uint32_t ic = c.u32();
                     for (uint32_t i = 0; i < ic && c.ok; ++i) {
-                        uint32_t bbc = c.u32();
-                        for (uint32_t j = 0; j < bbc && c.ok; ++j) { (void)c.u64(); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * 36u); }
-                        uint32_t ioc = c.u32();
-                        for (uint32_t j = 0; j < ioc && c.ok; ++j) { (void)c.u64(); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * 36u); }
-                        uint32_t ibc = c.u32();
-                        for (uint32_t j = 0; j < ibc && c.ok; ++j) { (void)c.u64(); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * (sizeof(VkImageSubresource) + sizeof(VkOffset3D) + sizeof(VkExtent3D) + 20u)); }
+                        uint32_t bbc = c.u32(); for (uint32_t j = 0; j < bbc && c.ok; ++j) { (void)c.u64(); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * 36u); }
+                        uint32_t ioc = c.u32(); for (uint32_t j = 0; j < ioc && c.ok; ++j) { (void)c.u64(); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * 36u); }
+                        uint32_t ibc = c.u32(); for (uint32_t j = 0; j < ibc && c.ok; ++j) { (void)c.u64(); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * (sizeof(VkImageSubresource) + sizeof(VkOffset3D) + sizeof(VkExtent3D) + 20u)); }
                     }
                     out_has_lifecycle = true;
                     if (opts.flatten_single_queue && all_waits_satisfied) {
                         append_u8(out, SMCL_OP_BIND_SPARSE_MQ);
-                        append_u8(out, 0u); // route to qslot 0
-                        append_u32(out, 0u); // 0 waits (FIFO on qslot 0)
+                        append_u8(out, 0u);
+                        append_u32(out, 0u);
                         append_u32(out, sc);
                         for (const auto& sg : sigs) { append_u64(out, sg.first); append_u64(out, sg.second); }
                         append_raw(out, c.p + payload_start, c.off - payload_start);
@@ -834,14 +1346,15 @@ struct TraceCompileState {
                 }
                 case SMCL_OP_PRESENT:
                 case SMCL_OP_PRESENT_V2: {
-                    flush_all_pending(out);
+                    flush_mem_epoch(out);
+                    if (!carry_post_submit_copyds) flush_copy_ds_epoch(out, false);
                     c.bytes(op == SMCL_OP_PRESENT_V2 ? 40u : 20u);
-                    append_raw(out, c.p + op_start, c.off - op_start);
+                    if (!strip_present) append_raw(out, c.p + op_start, c.off - op_start);
                     break;
                 }
                 case SMCL_OP_UPLOAD_BATCH: {
-                    flush_all_pending(out);
-                    (void)c.u8(); (void)c.u8(); (void)c.u8(); // flags, war_mask, pad
+                    flush_all_pending(out, false);
+                    (void)c.u8(); (void)c.u8(); (void)c.u8();
                     uint32_t mcnt = c.u32(); uint32_t tpay = c.u32();
                     for (uint32_t m = 0; m < mcnt && c.ok; ++m) {
                         (void)c.u64(); uint32_t scnt = c.u32(); c.bytes(static_cast<size_t>(scnt) * 12u);
@@ -852,9 +1365,8 @@ struct TraceCompileState {
                 }
                 case SMCL_OP_FRAME_PIPELINE_HINT: {
                     c.bytes(8);
-                    break; // Regenerated cleanly per frame
+                    break;
                 }
-                // Legacy telemetry opcodes
                 case SMCL_OP_COPY_BUF: { (void)c.u64(); (void)c.u64(); uint32_t rc = c.u32(); c.bytes(static_cast<size_t>(rc) * 24u); append_raw(out, c.p + op_start, c.off - op_start); break; }
                 case SMCL_OP_COPY_BUF_TO_IMG: { (void)c.u64(); (void)c.u64(); uint32_t rc = c.u32(); c.bytes(static_cast<size_t>(rc) * 20u); append_raw(out, c.p + op_start, c.off - op_start); break; }
                 case SMCL_OP_BEGIN_RENDERING: c.bytes(12); append_raw(out, c.p + op_start, c.off - op_start); break;
@@ -872,7 +1384,8 @@ struct TraceCompileState {
             }
         }
         if (!c.ok) return false;
-        flush_all_pending(out);
+        flush_mem_epoch(out);
+        if (!carry_post_submit_copyds) flush_copy_ds_epoch(out, false);
         return true;
     }
 };
@@ -892,6 +1405,7 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
     char src_real[PATH_MAX]{};
     std::string src_abs = (realpath(opts.src_dir.c_str(), src_real) != nullptr) ? std::string(src_real) : opts.src_dir;
     st.pool_dir = src_abs + "/pool";
+    st.pool_compiled_dir = opts.dst_dir + "/pool_compiled";
 
     mkdir(opts.dst_dir.c_str(), 0755);
     make_symlink_if_exists(src_abs + "/pool", opts.dst_dir + "/pool");
@@ -901,7 +1415,38 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
     make_symlink_if_exists(src_abs + "/audio.wav", opts.dst_dir + "/audio.wav");
     make_symlink_if_exists(src_abs + "/audio.pcm", opts.dst_dir + "/audio.pcm");
 
-    // 1. Compile init.smcl(.zst) if present
+    // 1. Discover & sort frame files
+    std::vector<std::string> frame_files;
+    if (DIR* d = opendir(src_abs.c_str())) {
+        while (auto* e = readdir(d)) {
+            std::string name = e->d_name;
+            if (name.size() > 6 && name[0] == 'f' && name.find(".smcl") != std::string::npos) {
+                frame_files.push_back(name);
+            }
+        }
+        closedir(d);
+    }
+    std::sort(frame_files.begin(), frame_files.end());
+    if (opts.max_frames > 0 && frame_files.size() > opts.max_frames) {
+        frame_files.resize(static_cast<size_t>(opts.max_frames));
+    }
+
+    // 2. Pass 0: Global Pre-Scan (reachability for dead pruning + dynamic DS discovery for ping-pong)
+    if (!st.prescan.run(src_abs, st.pool_dir, st.zstd, frame_files,
+                        opts.prune_dead_objects, opts.rename_ds_pingpong && opts.optimize_copy_ds)) {
+        fprintf(stderr, "[smrast_trace_compile] ERROR: global prescan failed\n");
+        return false;
+    }
+    if (opts.rename_ds_pingpong && opts.optimize_copy_ds && !st.prescan.pingpong_remap.empty()) {
+        mkdir(st.pool_compiled_dir.c_str(), 0755);
+        st.pingpong_active = true;
+        for (const auto& kv : st.prescan.pingpong_remap) {
+            st.pingpong.register_pingpong_set(kv.first, kv.second);
+        }
+        out_stats.pingpong_ds_cloned = st.prescan.pingpong_remap.size();
+    }
+
+    // 3. Compile init.smcl(.zst) if present
     {
         std::string init_path = src_abs + "/init.smcl.zst";
         struct stat ist{};
@@ -921,11 +1466,11 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
             }
             std::vector<uint8_t> out_init;
             out_init.reserve(ipkt.size());
-            append_u64(out_init, im);
-            append_u32(out_init, iv);
-            append_u32(out_init, ir);
+            append_u64(out_init, im); append_u32(out_init, iv); append_u32(out_init, ir);
+            st.cur_bank = 0u;
+            st.pingpong.begin_frame(0u);
             bool dummy_lc = false;
-            if (!st.compile_stream(ic, out_init, true, dummy_lc)) return false;
+            if (!st.compile_stream(ic, out_init, true, false, false, dummy_lc)) return false;
             out_stats.dst_raw_bytes += out_init.size();
             if (!st.zstd.write_zst_file(opts.dst_dir + "/init.smcl.zst", out_init, opts.zstd_level, &out_stats.dst_disk_bytes)) {
                 fprintf(stderr, "[smrast_trace_compile] ERROR: failed writing init.smcl.zst\n");
@@ -934,26 +1479,37 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
         }
     }
 
-    // 2. Discover & sort frame files
-    std::vector<std::string> frame_files;
-    if (DIR* d = opendir(src_abs.c_str())) {
-        while (auto* e = readdir(d)) {
-            std::string name = e->d_name;
-            if (name.size() > 6 && name[0] == 'f' && name.find(".smcl") != std::string::npos) {
-                frame_files.push_back(name);
-            }
+    // 4. Compile frames (with optional Pass 6 Prefix Trim folding fid < trim_start_frame into init_pNNN.smcl.zst)
+    constexpr size_t kMaxInitChunkBytes = 128ull * 1024ull * 1024ull;
+    std::vector<uint8_t> init_chunk_buf;
+    uint32_t init_chunk_idx = 0;
+    auto flush_init_chunk = [&]() -> bool {
+        if (init_chunk_buf.size() <= 16) { init_chunk_buf.clear(); return true; }
+        char fn[64];
+        snprintf(fn, sizeof(fn), "init_p%04u.smcl.zst", init_chunk_idx++);
+        out_stats.dst_raw_bytes += init_chunk_buf.size();
+        if (!st.zstd.write_zst_file(opts.dst_dir + "/" + fn, init_chunk_buf, opts.zstd_level, &out_stats.dst_disk_bytes)) {
+            fprintf(stderr, "[smrast_trace_compile] ERROR: failed writing %s\n", fn);
+            return false;
         }
-        closedir(d);
-    }
-    std::sort(frame_files.begin(), frame_files.end());
-    if (opts.max_frames > 0 && frame_files.size() > opts.max_frames) {
-        frame_files.resize(static_cast<size_t>(opts.max_frames));
-    }
+        out_stats.init_chunks_written++;
+        init_chunk_buf.clear();
+        return true;
+    };
+    auto ensure_init_chunk_hdr = [&]() {
+        if (init_chunk_buf.empty()) {
+            init_chunk_buf.reserve(kMaxInitChunkBytes + 1024 * 1024);
+            append_u64(init_chunk_buf, 0x003230494C434D53ull); // "SMCLI02\0"
+            append_u32(init_chunk_buf, 2u);
+            append_u32(init_chunk_buf, 0u);
+        }
+    };
 
-    // 3. Compile each frame sequentially (preserving exact cross-frame shadow & descriptor state)
     std::vector<uint8_t> raw_pkt;
     std::vector<uint8_t> body_out;
     std::vector<uint8_t> full_out;
+    bool prefix_flushed = (opts.trim_start_frame <= 1u);
+
     for (size_t idx = 0; idx < frame_files.size(); ++idx) {
         const std::string& fn = frame_files[idx];
         raw_pkt.clear();
@@ -970,55 +1526,94 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
             return false;
         }
 
+        const bool in_prefix = (opts.trim_start_frame > 1u && fid < opts.trim_start_frame);
+        if (!in_prefix && !prefix_flushed) {
+            // Flush any pending CopyDS into final init chunk before entering real frames
+            ensure_init_chunk_hdr();
+            st.flush_all_pending(init_chunk_buf, false);
+            if (!flush_init_chunk()) return false;
+            prefix_flushed = true;
+        }
+
+        const bool is_last_frame = (idx + 1 == frame_files.size());
+        const bool can_pp_this = (st.pingpong_active && st.prescan.frame_can_pingpong[idx]);
+        // Alternate Bank 0 <-> Bank 1 on steady-state ping-pong frames (including prefix init sub-frames!)
+        const uint8_t next_bank = can_pp_this ? static_cast<uint8_t>(st.prev_frame_bank ^ 1u) : 0u;
+        st.cur_bank = next_bank;
+        st.pingpong.begin_frame(next_bank);
         st.ds_opt.begin_frame();
+
         body_out.clear();
         body_out.reserve(raw_pkt.size() / 2 + 1024);
-        bool has_lifecycle = false;
-        if (!st.compile_stream(fc, body_out, false, has_lifecycle)) {
+        bool has_lc = false;
+        const bool carry_ds = (st.pingpong_active && !is_last_frame);
+        if (!st.compile_stream(fc, body_out, /*is_init=*/in_prefix, /*strip_present=*/in_prefix, carry_ds, has_lc)) {
             fprintf(stderr, "[smrast_trace_compile] ERROR: failed compiling frame %s (fid=%llu)\n",
                     fn.c_str(), static_cast<unsigned long long>(fid));
             return false;
         }
 
-        SmFramePipelineHint hint = st.hazard_opt.finish_frame(
-            st.ds_opt.frame_mutated_slots(), st.ds_opt.frame_touched_slots(), has_lifecycle);
-        if (hint.safe_depth <= 1u) out_stats.frames_depth1++;
-        else out_stats.frames_depth2++;
+        SmFramePipelineHint hint{};
+        if (can_pp_this && !has_lc && next_bank != st.prev_frame_bank) {
+            // Provably 2-deep concurrent: F uses Bank `next_bank`, F-1 uses Bank `prev_frame_bank` (disjoint!)
+            hint.safe_depth = 2u;
+            out_stats.frames_depth2++;
+        } else {
+            hint.safe_depth = 1u;
+            if (has_lc) hint.flags |= SMCL_PIPE_HINT_LIFECYCLE_OP;
+            else hint.flags |= SMCL_PIPE_HINT_DS_HAZARD_PREV1;
+            out_stats.frames_depth1++;
+        }
+        st.prev_frame_bank = next_bank;
 
-        full_out.clear();
-        full_out.reserve(28 + 9 + body_out.size());
-        append_u64(full_out, magic);
-        append_u64(full_out, fid);
-        append_u32(full_out, is_gop);
-        append_u32(full_out, r1);
-        append_u32(full_out, r2);
-        sm_encode_pipeline_hint(hint, full_out);
-        append_raw(full_out, body_out.data(), body_out.size());
+        if (in_prefix) {
+            ensure_init_chunk_hdr();
+            sm_encode_pipeline_hint(hint, init_chunk_buf);
+            append_raw(init_chunk_buf, body_out.data(), body_out.size());
+            out_stats.frames_folded_init++;
+            if (init_chunk_buf.size() >= kMaxInitChunkBytes) {
+                if (!flush_init_chunk()) return false;
+            }
+        } else {
+            full_out.clear();
+            full_out.reserve(28 + 9 + body_out.size());
+            append_u64(full_out, magic); append_u64(full_out, fid);
+            append_u32(full_out, is_gop); append_u32(full_out, r1); append_u32(full_out, r2);
+            sm_encode_pipeline_hint(hint, full_out);
+            append_raw(full_out, body_out.data(), body_out.size());
 
-        out_stats.dst_raw_bytes += full_out.size();
-        std::string out_fn = fn;
-        if (out_fn.size() < 4 || out_fn.substr(out_fn.size() - 4) != ".zst") out_fn += ".zst";
-        if (!st.zstd.write_zst_file(opts.dst_dir + "/" + out_fn, full_out, opts.zstd_level, &out_stats.dst_disk_bytes)) {
-            fprintf(stderr, "[smrast_trace_compile] ERROR: failed writing %s\n", out_fn.c_str());
-            return false;
+            out_stats.dst_raw_bytes += full_out.size();
+            std::string out_fn = fn;
+            if (out_fn.size() < 4 || out_fn.substr(out_fn.size() - 4) != ".zst") out_fn += ".zst";
+            if (!st.zstd.write_zst_file(opts.dst_dir + "/" + out_fn, full_out, opts.zstd_level, &out_stats.dst_disk_bytes)) {
+                fprintf(stderr, "[smrast_trace_compile] ERROR: failed writing %s\n", out_fn.c_str());
+                return false;
+            }
         }
 
         out_stats.frames_compiled++;
         if (out_stats.frames_compiled == 1 || (out_stats.frames_compiled % 200) == 0 ||
             out_stats.frames_compiled == frame_files.size()) {
             double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            printf("[smrast_trace_compile] %llu/%zu frames (%.1fs) | raw %.1f -> %.1f MB | spans %llu -> %llu | CopyDS %llu -> %llu\n",
+            printf("[smrast_trace_compile] %llu/%zu frames (%.1fs) | raw %.1f -> %.1f MB | pipes pruned %llu/%llu | CopyDS %llu -> %llu | depth2=%llu\n",
                    static_cast<unsigned long long>(out_stats.frames_compiled), frame_files.size(), dt,
                    static_cast<double>(out_stats.src_raw_bytes) / (1024.0 * 1024.0),
                    static_cast<double>(out_stats.dst_raw_bytes) / (1024.0 * 1024.0),
-                   static_cast<unsigned long long>(st.mem_opt.stat_input_writes),
-                   static_cast<unsigned long long>(st.mem_opt.stat_output_spans),
+                   static_cast<unsigned long long>(st.pipes_pruned),
+                   static_cast<unsigned long long>(st.pipes_total),
                    static_cast<unsigned long long>(st.ds_opt.stat_copy_entries_in),
-                   static_cast<unsigned long long>(st.ds_opt.stat_copy_entries_out));
+                   static_cast<unsigned long long>(st.ds_opt.stat_copy_entries_out),
+                   static_cast<unsigned long long>(out_stats.frames_depth2));
             fflush(stdout);
         }
     }
+    if (!prefix_flushed) {
+        ensure_init_chunk_hdr();
+        st.flush_all_pending(init_chunk_buf, false);
+        if (!flush_init_chunk()) return false;
+    }
 
+    out_stats.dst_disk_bytes += st.compiled_cb_disk_bytes;
     out_stats.mem_writes_in = st.mem_opt.stat_input_writes;
     out_stats.mem_xor_in = st.mem_opt.stat_input_xor_writes;
     out_stats.mem_bytes_in = st.mem_opt.stat_input_bytes;
@@ -1030,6 +1625,12 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
     out_stats.copy_ds_batches_out = st.ds_opt.stat_copy_batches_out;
     out_stats.copy_ds_entries_out = st.ds_opt.stat_copy_entries_out;
     out_stats.copy_ds_slots_noop = st.ds_opt.stat_copy_slots_noop;
+    out_stats.pipes_total = st.pipes_total;
+    out_stats.pipes_pruned = st.pipes_pruned;
+    out_stats.mods_total = st.mods_total;
+    out_stats.mods_pruned = st.mods_pruned;
+    out_stats.pingpong_catchup_slots = st.pingpong.stat_catchup_slots;
+    out_stats.cbs_rewritten = st.cbs_rewritten;
     out_stats.submits_in = st.submits_in;
     out_stats.submits_flattened = st.submits_flattened;
     out_stats.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

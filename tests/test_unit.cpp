@@ -1283,3 +1283,119 @@ TEST_CASE("smrast_trace_opt: SmDescStateTracker no-op, run-merge, RAW/WAR, ABA s
         CHECK_EQ(hbin[0], SMCL_OP_FRAME_PIPELINE_HINT_CODE);
     }
 }
+
+// ============================================================================
+// 13. Offline Trace Compiler: Pass 4/5 (CB Scanner/Rewriter & DS Ping-Pong)
+// ============================================================================
+TEST_CASE("smrast_trace_opt: SmDescPingPongBank and SmSecCmd CB scanner/rewriter") {
+    SUBCASE("2-bank ping-pong catchup copy generation, skip-set, and coalescing") {
+        SmDescPingPongBank pp;
+        const uint64_t ds0 = 0x1000ull;
+        const uint64_t ds1 = 0x5000ull;
+        pp.register_pingpong_set(ds0, ds1);
+        CHECK(pp.is_pingpong_set(ds0));
+        CHECK_EQ(pp.bank_ds_id(ds0, 0), ds0);
+        CHECK_EQ(pp.bank_ds_id(ds0, 1), ds1);
+
+        // Frame 1 (Bank 0): mutate slots 10, 11, 12, and 20 -> marks them stale in Bank 1
+        pp.begin_frame(0u);
+        pp.mark_mutated(ds0, 0u, 10u);
+        pp.mark_mutated(ds0, 0u, 11u);
+        pp.mark_mutated(ds0, 0u, 12u);
+        pp.mark_mutated(ds0, 0u, 20u);
+
+        // Frame 2 (Bank 1): about to overwrite slot 11 in Bank 1 -> skip_slots skips 11!
+        pp.begin_frame(1u);
+        std::unordered_map<uint64_t, std::unordered_set<uint64_t>> skip;
+        skip[ds0].insert((0ull << 32) | 11ull);
+        std::vector<SmCopyDsEntry> cu;
+        pp.emit_catchup_copies(skip, cu);
+        // Should emit 3 catchup entries from Bank 0 (ds0) -> Bank 1 (ds1): slot 10, slot 12, slot 20
+        REQUIRE_EQ(cu.size(), 3u);
+        CHECK_EQ(cu[0].src_set, ds0);
+        CHECK_EQ(cu[0].dst_set, ds1);
+        CHECK_EQ(cu[0].dst_elem, 10u);
+        CHECK_EQ(cu[0].count, 1u);
+        CHECK_EQ(cu[1].dst_elem, 12u);
+        CHECK_EQ(cu[2].dst_elem, 20u);
+        CHECK_EQ(pp.stat_catchup_slots, 3ull);
+
+        // Mutate slots 50, 51, 52 in Bank 1 -> Frame 3 (Bank 0) coalesces into 1 contiguous run of count=3!
+        pp.mark_mutated(ds0, 0u, 52u);
+        pp.mark_mutated(ds0, 0u, 50u);
+        pp.mark_mutated(ds0, 0u, 51u);
+
+        pp.begin_frame(0u);
+        cu.clear();
+        std::unordered_map<uint64_t, std::unordered_set<uint64_t>> no_skip;
+        pp.emit_catchup_copies(no_skip, cu);
+        REQUIRE_EQ(cu.size(), 1u);
+        CHECK_EQ(cu[0].src_set, ds1);
+        CHECK_EQ(cu[0].dst_set, ds0);
+        CHECK_EQ(cu[0].src_elem, 50u);
+        CHECK_EQ(cu[0].dst_elem, 50u);
+        CHECK_EQ(cu[0].count, 3u);
+
+        // Re-allocating ds0 clears stale state cleanly
+        pp.on_alloc_ds(ds0);
+        pp.begin_frame(1u);
+        cu.clear();
+        pp.emit_catchup_copies(no_skip, cu);
+        CHECK(cu.empty());
+    }
+
+    SUBCASE("sm_scan_and_rewrite_cb_blob extracts BIND_PIPE/BIND_DS and rewrites DS IDs") {
+        // Real SmSecCmd binary blob format: u32 count + N * [type(1) + u[8](32) + i[4](16) + f[4](16) + h[4](32) + off[2](16) + blen(4) + blob + dcnt(4) + dyn]
+        std::vector<uint8_t> cb;
+        auto push_u8 = [&](uint8_t v) { cb.push_back(v); };
+        auto push_u32 = [&](uint32_t v) { const auto* p = reinterpret_cast<const uint8_t*>(&v); cb.insert(cb.end(), p, p + 4); };
+        auto push_u64 = [&](uint64_t v) { const auto* p = reinterpret_cast<const uint8_t*>(&v); cb.insert(cb.end(), p, p + 8); };
+        auto emit_cmd = [&](uint8_t type, const uint32_t u[8], const uint64_t h[4],
+                            const std::vector<uint8_t>& blob, const std::vector<uint32_t>& dyn) {
+            push_u8(type);
+            for (int k = 0; k < 8; ++k) push_u32(u[k]);
+            for (int k = 0; k < 4; ++k) push_u32(0u); // i[4]
+            for (int k = 0; k < 4; ++k) push_u32(0u); // f[4]
+            for (int k = 0; k < 4; ++k) push_u64(h[k]);
+            push_u64(0ull); push_u64(0ull); // off[2]
+            push_u32(static_cast<uint32_t>(blob.size()));
+            cb.insert(cb.end(), blob.begin(), blob.end());
+            push_u32(static_cast<uint32_t>(dyn.size()));
+            for (uint32_t d : dyn) push_u32(d);
+        };
+
+        push_u32(3u); // 3 SmSecCmd records
+        // 1) BIND_PIPE (type=0): h[0] = pipeline_id
+        uint32_t u0[8]{}; uint64_t h0[4]{0xCAFEBABE1234ull, 0, 0, 0};
+        emit_cmd(0u, u0, h0, {}, {});
+        // 2) BIND_DS (type=1): u[2] = set count (2), blob = [ds0, ds1], dyn = [64]
+        uint32_t u1[8]{0u, 0u, 2u, 0u, 0u, 0u, 0u, 0u}; uint64_t h1[4]{0x9999ull, 0, 0, 0};
+        std::vector<uint8_t> ds_blob(16);
+        uint64_t d0 = 0x1000ull, d1 = 0x2000ull;
+        std::memcpy(ds_blob.data(), &d0, 8);
+        std::memcpy(ds_blob.data() + 8, &d1, 8);
+        emit_cmd(1u, u1, h1, ds_blob, {64u});
+        // 3) DRAW (type=6)
+        uint32_t u2[8]{3u, 1u, 0u, 0u, 0u, 0u, 0u, 0u}; uint64_t h2[4]{};
+        emit_cmd(6u, u2, h2, {}, {});
+
+        std::unordered_set<uint64_t> pipes, dss;
+        std::unordered_map<uint64_t, uint64_t> remap = {{0x1000ull, 0x5000ull}};
+        std::vector<uint8_t> rewritten;
+        CHECK(sm_scan_and_rewrite_cb_blob(cb.data(), cb.size(), &pipes, &dss, &remap, &rewritten));
+        CHECK_EQ(pipes.size(), 1u);
+        CHECK(pipes.count(0xCAFEBABE1234ull) == 1u);
+        CHECK_EQ(dss.size(), 2u);
+        CHECK(dss.count(0x1000ull) == 1u);
+        CHECK(dss.count(0x2000ull) == 1u);
+        REQUIRE_EQ(rewritten.size(), cb.size());
+
+        // Re-scan rewritten blob -> ds 0x1000 must now be 0x5000, ds 0x2000 unchanged!
+        std::unordered_set<uint64_t> pipes2, dss2;
+        CHECK_FALSE(sm_scan_and_rewrite_cb_blob(rewritten.data(), rewritten.size(), &pipes2, &dss2, &remap, nullptr));
+        CHECK(pipes2.count(0xCAFEBABE1234ull) == 1u);
+        CHECK(dss2.count(0x5000ull) == 1u);
+        CHECK(dss2.count(0x2000ull) == 1u);
+        CHECK(dss2.count(0x1000ull) == 0u);
+    }
+}

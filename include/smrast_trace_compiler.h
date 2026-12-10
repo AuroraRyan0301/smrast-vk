@@ -217,6 +217,55 @@ private:
 void sm_encode_upload_batch(const SmUploadBatch& batch, std::vector<uint8_t>& out);
 void sm_encode_pipeline_hint(const SmFramePipelineHint& hint, std::vector<uint8_t>& out);
 
+// Pass 5 helper: Exact 2-Bank Ping-Pong Descriptor Set Renamer (DX11 MAP_WRITE_DISCARD for Bindless Heaps).
+// Guarantees Bank[cur_bank] holds 100% bit-exact logical state before every submit while
+// NEVER mutating Bank[1 - cur_bank] (which remains read-only for in-flight frame F-1 on GPU).
+class SmDescPingPongBank {
+public:
+    void register_pingpong_set(uint64_t orig_ds_id, uint64_t clone_ds_id);
+    bool is_pingpong_set(uint64_t orig_ds_id) const;
+    uint64_t bank_ds_id(uint64_t orig_ds_id, uint8_t bank) const;
+
+    // Begin a frame targeting cur_bank (0 or 1).
+    void begin_frame(uint8_t cur_bank);
+    uint8_t current_bank() const { return cur_bank_; }
+
+    // Record that slot (binding, elem) of orig_ds_id was mutated on cur_bank_ (marks other bank stale).
+    void mark_mutated(uint64_t orig_ds_id, uint32_t binding, uint32_t elem);
+
+    // Clear all stale state for orig_ds_id (on ALLOC_DS / re-allocation).
+    void on_alloc_ds(uint64_t orig_ds_id);
+
+    // Emit catch-up CopyDS entries from Bank[1 - cur_bank_] -> Bank[cur_bank_] for any stale slot
+    // NOT in skip_slots_by_orig_ds (slots already being overwritten in this epoch), then clear cur_bank_'s stale set.
+    void emit_catchup_copies(
+        const std::unordered_map<uint64_t, std::unordered_set<uint64_t>>& skip_slots_by_orig_ds,
+        std::vector<SmCopyDsEntry>& out_copies);
+
+    uint64_t stat_catchup_slots = 0;
+    uint64_t stat_catchup_entries = 0;
+
+private:
+    static inline uint64_t pack_be(uint32_t b, uint32_t e) {
+        return (static_cast<uint64_t>(b) << 32) | static_cast<uint64_t>(e);
+    }
+
+    uint8_t cur_bank_ = 0u;
+    std::unordered_map<uint64_t, uint64_t> orig_to_clone_;
+    // stale_[bank][orig_ds_id] = set of packed (binding<<32 | elem) outdated in `bank`
+    std::unordered_map<uint64_t, std::unordered_set<uint64_t>> stale_[2];
+};
+
+// Pure-logic SmSecCmd binary CB scanner/rewriter for Pass 4 (Dead Pruning) and Pass 5 (BIND_DS Ping-Pong Renaming).
+// Scans all commands in a raw .cb blob, records bound pipe_ids & ds_ids, and optionally rewrites
+// BIND_DS handles via ds_remap into out_rewritten (returns true if any byte was modified).
+bool sm_scan_and_rewrite_cb_blob(
+    const uint8_t* cb_data, size_t cb_len,
+    std::unordered_set<uint64_t>* out_bound_pipes,
+    std::unordered_set<uint64_t>* out_bound_ds,
+    const std::unordered_map<uint64_t, uint64_t>* ds_remap,
+    std::vector<uint8_t>* out_rewritten);
+
 // Full offline directory compiler options & stats
 struct SmTraceCompileOptions {
     std::string src_dir;
@@ -225,13 +274,18 @@ struct SmTraceCompileOptions {
     uint32_t keep_large_pool_kb = 256u; // Keep POOL_BLOB_REF/CHUNKS_REF >= N KB to avoid duplicating static pool assets (0 = pack all)
     bool optimize_mem = true;
     bool optimize_copy_ds = true;
-    bool flatten_single_queue = false;
+    bool prune_dead_objects = true;     // Pass 4: prune never-bound pipelines & dead shader modules
+    bool rename_ds_pingpong = true;     // Pass 5: 2-bank ping-pong renaming for dynamic bindless descriptor sets
+    bool flatten_single_queue = false;  // Pass 3: deterministic single-queue DAG flattening
+    uint64_t trim_start_frame = 0;      // Pass 6: fold frames < N into chunked init_pNNN.smcl.zst (0 = disabled)
     int zstd_level = 3;
     uint64_t max_frames = 0; // 0 = all frames
 };
 
 struct SmTraceCompileStats {
     uint64_t frames_compiled = 0;
+    uint64_t frames_folded_init = 0;
+    uint64_t init_chunks_written = 0;
     uint64_t src_raw_bytes = 0;
     uint64_t dst_raw_bytes = 0;
     uint64_t src_disk_bytes = 0;
@@ -247,6 +301,13 @@ struct SmTraceCompileStats {
     uint64_t copy_ds_batches_out = 0;
     uint64_t copy_ds_entries_out = 0;
     uint64_t copy_ds_slots_noop = 0;
+    uint64_t pipes_total = 0;
+    uint64_t pipes_pruned = 0;
+    uint64_t mods_total = 0;
+    uint64_t mods_pruned = 0;
+    uint64_t pingpong_ds_cloned = 0;
+    uint64_t pingpong_catchup_slots = 0;
+    uint64_t cbs_rewritten = 0;
     uint64_t submits_in = 0;
     uint64_t submits_flattened = 0;
     uint64_t frames_depth1 = 0;
