@@ -107,6 +107,8 @@ struct SmReplayTapDrawMeta {
     uint64_t vb0_key = 0;
     uint64_t ib_key = 0;
     uint64_t ind_key = 0;
+    uint64_t pc_hash = 0;       // hash of bound push constants at draw time
+    uint64_t ind_geo_key = 0;   // GPU-readback indirect draw geometry key (indexCount/firstIndex/vertexOffset)
 };
 
 // Hash helpers (exact FNV-1a 64-bit matching smrast_tap.cpp)

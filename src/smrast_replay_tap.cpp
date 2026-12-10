@@ -141,6 +141,9 @@ static inline uint64_t mix64_tap(uint64_t x) {
 
 uint64_t sm_replay_tap_stable_instance_key(const SmReplayTapDrawMeta& dm) {
     const uint64_t shader_sig = mix64_tap(dm.vs_hash ^ mix64_tap(dm.fs_hash));
+    if (dm.ind_geo_key != 0ull) {
+        return mix64_tap(dm.ind_geo_key ^ shader_sig);
+    }
     if (dm.ind_key != 0ull) {
         return mix64_tap(dm.ind_key ^ shader_sig);
     }
@@ -463,13 +466,16 @@ bool sm_replay_tap_write_draws_jsonl(const std::string& path,
     for (const auto& d : draws) {
         const uint64_t sk = sm_replay_tap_stable_instance_key(d);
         fprintf(df, "{\"id\":%u,\"rp\":%u,\"pipe\":\"%016llx\",\"vs\":\"%016llx\",\"fs\":\"%016llx\","
-                    "\"idx\":%u,\"cnt\":%u,\"inst\":%u,\"vb0\":\"%016llx\",\"ib\":\"%016llx\",\"ind\":\"%016llx\",\"stable_id\":\"%016llx\"}\n",
+                    "\"idx\":%u,\"cnt\":%u,\"inst\":%u,\"vb0\":\"%016llx\",\"ib\":\"%016llx\",\"ind\":\"%016llx\","
+                    "\"pc\":\"%016llx\",\"ind_geo\":\"%016llx\",\"stable_id\":\"%016llx\"}\n",
                 d.draw_id, d.rp_idx, static_cast<unsigned long long>(d.pipe_id),
                 static_cast<unsigned long long>(d.vs_hash), static_cast<unsigned long long>(d.fs_hash),
                 static_cast<unsigned>(d.indexed), d.cnt, d.inst,
                 static_cast<unsigned long long>(d.vb0_key),
                 static_cast<unsigned long long>(d.ib_key),
                 static_cast<unsigned long long>(d.ind_key),
+                static_cast<unsigned long long>(d.pc_hash),
+                static_cast<unsigned long long>(d.ind_geo_key),
                 static_cast<unsigned long long>(sk));
     }
     fclose(df);

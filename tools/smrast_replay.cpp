@@ -1038,6 +1038,31 @@ struct VkReplayEngine {
         uint64_t cur_vb0_off = 0;
         uint64_t cur_ib_id = 0;
         uint64_t cur_ib_off = 0;
+        uint8_t cur_pc[256]{};
+        uint32_t cur_pc_len = 0;
+        struct TapIndRead {
+            uint32_t draw_idx = 0;
+            uint64_t buf_id = 0;
+            VkDeviceSize off = 0;
+            uint32_t stride = 20u;
+            uint32_t cnt = 1u;
+            uint8_t is_indexed = 1u;
+        };
+        std::vector<TapIndRead> ind_reads;
+        struct ActiveIndCopy {
+            uint32_t draw_idx = 0;
+            uint32_t rp_idx = 0;
+            VkBuffer buf = VK_NULL_HANDLE;
+            VkDeviceSize src_off = 0;
+            VkDeviceSize dst_off = 0;
+            uint32_t copy_bytes = 0;
+            uint32_t cmd_stride = 20u;
+            uint32_t n_cmds = 1u;
+            uint8_t is_indexed = 1u;
+            bool copied = false;
+        };
+        std::vector<ActiveIndCopy> id_ind_copies;
+        std::unordered_set<uint32_t> id_ind_copied_rps;
         uint64_t staging_cursor = 0;
         std::vector<SmReplayTapRpLog> rps;
         std::vector<SmReplayTapDrawMeta> draws;
@@ -1066,6 +1091,7 @@ struct VkReplayEngine {
             cur_gfx_pipe_id = 0;
             cur_vb0_id = 0; cur_vb0_off = 0;
             cur_ib_id = 0; cur_ib_off = 0;
+            cur_pc_len = 0;
             id_color_cleared = false;
         }
         void reset_frame(uint64_t frame_id) {
@@ -1085,6 +1111,9 @@ struct VkReplayEngine {
             staging_cursor = 0;
             rps.clear();
             draws.clear();
+            ind_reads.clear();
+            id_ind_copies.clear();
+            id_ind_copied_rps.clear();
             copies.clear();
             frame_submits.clear();
             auto_skip_draws.clear();
@@ -3968,7 +3997,8 @@ struct VkReplayEngine {
         bool saved_has_dep = false, saved_has_stn = false;
         auto tap_before_draw = [&](uint8_t idx_kind, uint32_t cnt, uint32_t inst,
                                    uint32_t first_elem, int32_t vtx_off,
-                                   uint64_t ind_buf_id, uint64_t ind_off) -> bool {
+                                   uint64_t ind_buf_id, uint64_t ind_off,
+                                   uint32_t ind_stride = 20u, uint8_t ind_is_indexed = 1u) -> bool {
             if (__builtin_expect(!tap_on && !tap_hide_cont, 1)) return true;
             if (!tap_on && tap_hide_cont) {
                 SmReplayTapDrawMeta dm{};
@@ -4031,6 +4061,14 @@ struct VkReplayEngine {
             if (ind_buf_id) {
                 dm.ind_key = sm_replay_tap_buf_key(ind_buf_id, ind_off);
             }
+            if (tap_frame.cur_pc_len > 0u) {
+                uint64_t pch = 14695981039346656037ull;
+                for (uint32_t k = 0; k < tap_frame.cur_pc_len; ++k) {
+                    pch ^= static_cast<uint64_t>(tap_frame.cur_pc[k]);
+                    pch *= 1099511628211ull;
+                }
+                dm.pc_hash = pch;
+            }
             if (tap_hide || tap_hide_cont) {
                 if (sm_replay_tap_should_skip_draw(dm, tap_cfg, &tap_frame.auto_skip_draws,
                                                    &tap_frame.auto_skip_vb0, &tap_frame.auto_skip_ib,
@@ -4058,7 +4096,11 @@ struct VkReplayEngine {
                 CmdBeginRendering(cb, &r_res);
             }
             if (tap_norm) {
+                const uint32_t draw_vec_idx = static_cast<uint32_t>(tap_frame.draws.size());
                 tap_frame.draws.push_back(dm);
+                if (idx_kind == 2u && ind_buf_id != 0ull && tap_cfg.id_pass_enabled) {
+                    tap_frame.ind_reads.push_back({draw_vec_idx, ind_buf_id, ind_off, ind_stride ? ind_stride : 20u, cnt, ind_is_indexed});
+                }
                 if (tap_frame.in_rp && tap_frame.cur_rp_idx < tap_frame.rps.size()) {
                     auto& rl = tap_frame.rps[tap_frame.cur_rp_idx];
                     rl.draw_count++;
@@ -4179,6 +4221,14 @@ struct VkReplayEngine {
                     break;
                 }
                 case SmSecCmd::PUSH_CONST: {
+                    if (__builtin_expect(tap_norm, 0) && !cmd.blob.empty()) {
+                        uint32_t poff = cmd.u[1], psz = std::min<uint32_t>(cmd.u[2], (uint32_t)cmd.blob.size());
+                        if (poff < sizeof(tap_frame.cur_pc)) {
+                            uint32_t ncpy = std::min<uint32_t>(psz, (uint32_t)sizeof(tap_frame.cur_pc) - poff);
+                            std::memcpy(tap_frame.cur_pc + poff, cmd.blob.data(), ncpy);
+                            if (poff + ncpy > tap_frame.cur_pc_len) tap_frame.cur_pc_len = poff + ncpy;
+                        }
+                    }
                     VkPipelineLayout pl = lookup(pls, cmd.h[0]);
                     if (pl && !cmd.blob.empty()) {
                         if (!bda_ranges.empty()) {
@@ -4290,25 +4340,25 @@ struct VkReplayEngine {
                     break;
                 case SmSecCmd::DRAW_IND: {
                     VkBuffer b = lookup(bufs, cmd.h[0]);
-                    if (tap_before_draw(2u, cmd.u[0], 1u, 0, 0, cmd.h[0], cmd.off[0]) && b && has_gfx_pipe)
+                    if (tap_before_draw(2u, cmd.u[0], 1u, 0, 0, cmd.h[0], cmd.off[0], cmd.u[1], 0u) && b && has_gfx_pipe)
                         CmdDrawIndirect(cb, b, cmd.off[0], cmd.u[0], cmd.u[1]);
                     break;
                 }
                 case SmSecCmd::DRAW_IDX_IND: {
                     VkBuffer b = lookup(bufs, cmd.h[0]);
-                    if (tap_before_draw(2u, cmd.u[0], 1u, 0, 0, cmd.h[0], cmd.off[0]) && b && has_gfx_pipe)
+                    if (tap_before_draw(2u, cmd.u[0], 1u, 0, 0, cmd.h[0], cmd.off[0], cmd.u[1], 1u) && b && has_gfx_pipe)
                         CmdDrawIndexedIndirect(cb, b, cmd.off[0], cmd.u[0], cmd.u[1]);
                     break;
                 }
                 case SmSecCmd::DRAW_IND_CNT: {
                     VkBuffer b = lookup(bufs, cmd.h[0]), cb_b = lookup(bufs, cmd.h[1]);
-                    if (tap_before_draw(2u, cmd.u[0], 1u, 0, 0, cmd.h[0], cmd.off[0]) && b && cb_b && CmdDrawIndirectCount && has_gfx_pipe)
+                    if (tap_before_draw(2u, cmd.u[0], 1u, 0, 0, cmd.h[0], cmd.off[0], cmd.u[1], 0u) && b && cb_b && CmdDrawIndirectCount && has_gfx_pipe)
                         CmdDrawIndirectCount(cb, b, cmd.off[0], cb_b, cmd.off[1], cmd.u[0], cmd.u[1]);
                     break;
                 }
                 case SmSecCmd::DRAW_IDX_IND_CNT: {
                     VkBuffer b = lookup(bufs, cmd.h[0]), cb_b = lookup(bufs, cmd.h[1]);
-                    if (tap_before_draw(2u, cmd.u[0], 1u, 0, 0, cmd.h[0], cmd.off[0]) && b && cb_b && CmdDrawIndexedIndirectCount && has_gfx_pipe)
+                    if (tap_before_draw(2u, cmd.u[0], 1u, 0, 0, cmd.h[0], cmd.off[0], cmd.u[1], 1u) && b && cb_b && CmdDrawIndexedIndirectCount && has_gfx_pipe)
                         CmdDrawIndexedIndirectCount(cb, b, cmd.off[0], cb_b, cmd.off[1], cmd.u[0], cmd.u[1]);
                     break;
                 }
@@ -4615,6 +4665,30 @@ struct VkReplayEngine {
                             if (tap_id) {
                                 ended_suspended = false;
                                 if (tap_frame.id_target_rps.count(tap_frame.cur_rp_idx) != 0 && tap_id_view && tap_id_depth_view) {
+                                    // Snapshot live GPU indirect draw buffers right BEFORE this RP begins (after its culling compute pass, before any later pass overwrites it!)
+                                    if (CmdCopyBuffer && rb_buf && !tap_frame.id_ind_copies.empty() && tap_frame.id_ind_copied_rps.insert(tap_frame.cur_rp_idx).second) {
+                                        bool any_for_rp = false;
+                                        for (const auto& ic : tap_frame.id_ind_copies) {
+                                            if (ic.rp_idx == tap_frame.cur_rp_idx) { any_for_rp = true; break; }
+                                        }
+                                        if (any_for_rp) {
+                                            VkMemoryBarrier imb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                                VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+                                            CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                                               0, 1, &imb, 0, nullptr, 0, nullptr);
+                                            for (auto& ic : tap_frame.id_ind_copies) {
+                                                if (ic.rp_idx == tap_frame.cur_rp_idx) {
+                                                    VkBufferCopy bc{ic.src_off, ic.dst_off, ic.copy_bytes};
+                                                    CmdCopyBuffer(cb, ic.buf, rb_buf, 1, &bc);
+                                                    ic.copied = true;
+                                                }
+                                            }
+                                            VkMemoryBarrier post_mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                                VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT};
+                                            CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                                                               0, 1, &post_mb, 0, nullptr, 0, nullptr);
+                                        }
+                                    }
                                     bool first_entry = !tap_frame.id_color_cleared;
                                     if (first_entry) {
                                         VkImageMemoryBarrier b0{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
@@ -5624,6 +5698,33 @@ struct VkReplayEngine {
             return false;
         }
 
+        // Plan live GPU indirect draw buffer snapshots (copied into rb_buf right before each RP executes!)
+        const VkDeviceSize rgba_bytes = (VkDeviceSize)tap_id_w * (VkDeviceSize)tap_id_h * 4ull;
+        tap_frame.id_ind_copies.clear();
+        tap_frame.id_ind_copied_rps.clear();
+        VkDeviceSize ind_cursor = (rgba_bytes + 63ull) & ~63ull;
+        if (CmdCopyBuffer && !tap_frame.ind_reads.empty()) {
+            tap_frame.id_ind_copies.reserve(tap_frame.ind_reads.size());
+            for (const auto& ir : tap_frame.ind_reads) {
+                if (ir.draw_idx >= tap_frame.draws.size()) continue;
+                const auto& dm = tap_frame.draws[ir.draw_idx];
+                if (tap_frame.id_target_rps.count(dm.rp_idx) == 0) continue;
+                // Large GPU-culled multi-object static buckets (e.g. cnt=60..483 foliage/world) already have
+                // 100% invariant ind_key; dynamic per-object indirect draws (cnt <= 24) suffer indirect-slot shifts!
+                if (ir.cnt > 24u) continue;
+                VkBuffer b = lookup(bufs, ir.buf_id);
+                auto bsit = buf_sizes.find(ir.buf_id);
+                if (!b || bsit == buf_sizes.end()) continue;
+                const uint32_t stride = (ir.stride >= 16u && ir.stride <= 256u) ? ir.stride : 20u;
+                const uint32_t n_cmds = std::max<uint32_t>(ir.cnt, 1u);
+                const uint32_t need_bytes = (n_cmds - 1u) * stride + 20u;
+                if (ir.off + need_bytes > bsit->second) continue;
+                tap_frame.id_ind_copies.push_back({ir.draw_idx, dm.rp_idx, b, ir.off, ind_cursor, need_bytes, stride, n_cmds, ir.is_indexed, false});
+                ind_cursor = (ind_cursor + need_bytes + 15ull) & ~15ull;
+            }
+        }
+        if (!ensure_readback(ind_cursor)) return false;
+
         tap_frame.reset_pass(TapPassMode::ID_PASS);
         size_t ci = 0;
         for (const auto& sr : tap_frame.frame_submits) {
@@ -5650,9 +5751,7 @@ struct VkReplayEngine {
         }
         if (DestroyCommandPool) DestroyCommandPool(dev, id_pool, nullptr);
 
-        // Read back tap_id_img (R8G8B8A8_UNORM) via rb_buf
-        const VkDeviceSize rgba_bytes = (VkDeviceSize)tap_id_w * (VkDeviceSize)tap_id_h * 4ull;
-        if (!ensure_readback(rgba_bytes)) return false;
+        // Read back tap_id_img (R8G8B8A8_UNORM) via rb_buf (live GPU indirect commands were already copied right before each RP!)
         ResetCommandBuffer(aux_cb, 0);
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
         BeginCommandBuffer(aux_cb, &bi);
@@ -5662,7 +5761,8 @@ struct VkReplayEngine {
             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, tap_id_img,
             {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-        CmdPipelineBarrier(aux_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_src);
+        CmdPipelineBarrier(aux_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                           0, nullptr, 0, nullptr, 1, &to_src);
         VkBufferImageCopy reg{};
         reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         reg.imageExtent = {tap_id_w, tap_id_h, 1};
@@ -5673,6 +5773,37 @@ struct VkReplayEngine {
         rsi.pCommandBuffers = &aux_cb;
         QueueSubmit(q_slots[0], 1, &rsi, VK_NULL_HANDLE);
         QueueWaitIdle(q_slots[0]);
+
+        // Decode live GPU indirect draw commands into hardware-invariant geometry signature (ind_geo_key).
+        // For multi-part character/prop draws (cnt = 2..12), pick the dominant active sub-mesh (argmax indexCount)
+        // so culling a tiny accessory/strap never shifts the object's stable identity!
+        for (const auto& ic : tap_frame.id_ind_copies) {
+            if (!ic.copied) continue;
+            const uint8_t* base = rb_ptr + ic.dst_off;
+            uint32_t best_c0 = 0u, best_c2 = 0u, best_c3 = 0u;
+            bool any_valid = false;
+            for (uint32_t k = 0; k < ic.n_cmds; ++k) {
+                const uint32_t* w = reinterpret_cast<const uint32_t*>(base + (size_t)k * ic.cmd_stride);
+                // VkDrawIndexedIndirectCommand: {indexCount, instanceCount, firstIndex, vertexOffset, firstInstance}
+                const uint32_t c0 = w[0], c1 = w[1], c2 = w[2], c3 = w[3];
+                if (c0 == 0u || c1 == 0u) continue;
+                if (!any_valid || c0 > best_c0 || (c0 == best_c0 && c2 < best_c2)) {
+                    any_valid = true;
+                    best_c0 = c0;
+                    best_c2 = c2;
+                    best_c3 = ic.is_indexed ? c3 : 0u;
+                }
+            }
+            if (any_valid) {
+                uint64_t gh = 14695981039346656037ull;
+                uint64_t words[3] = { best_c0, best_c2, best_c3 };
+                for (int wi = 0; wi < 3; ++wi) {
+                    gh ^= words[wi];
+                    gh *= 1099511628211ull;
+                }
+                tap_frame.draws[ic.draw_idx].ind_geo_key = gh;
+            }
+        }
 
         const size_t px_cnt = (size_t)tap_id_w * (size_t)tap_id_h;
         std::vector<uint32_t> draw_ids(px_cnt, SM_REPLAY_TAP_NO_DRAW);
@@ -5835,13 +5966,11 @@ struct VkReplayEngine {
         const std::string tap_dir = tap_cfg.out_dir.empty() ? render_out : tap_cfg.out_dir;
         mkdir(tap_dir.c_str(), 0755);
 
-        // 1. Write Pass-Map JSON & Draws JSONL
+        // 1. Write Pass-Map JSON
         if (tap_cfg.probe || tap_cfg.gbuf_enabled || tap_cfg.id_pass_enabled || tap_cfg.dual_hide_enabled || tap_cfg.preui_enabled) {
             char jpath[512];
             snprintf(jpath, sizeof(jpath), "%s/pass_map_f%06llu.json", tap_dir.c_str(), (unsigned long long)fid);
             sm_replay_tap_write_pass_map_json(jpath, fid, tap_frame.rps, tap_frame.copies.size(), (size_t)tap_frame.staging_cursor);
-            snprintf(jpath, sizeof(jpath), "%s/f%06llu_draws.jsonl", tap_dir.c_str(), (unsigned long long)fid);
-            sm_replay_tap_write_draws_jsonl(jpath, tap_frame.draws);
         }
 
         // 2. Write Pass-1 staged GBuffer & Pre-UI planes (.bin + optional .ppm preview)
@@ -5894,6 +6023,13 @@ struct VkReplayEngine {
         // 3. Execute Exact Vulkan ID-Pass + Auto-ROI / Locked-Key Mask Selection
         if (tap_cfg.id_pass_enabled || tap_cfg.auto_roi_enabled) {
             tap_run_id_pass_and_roi(tap_dir);
+        }
+
+        // Write Draws JSONL after ID-Pass so GPU-readback ind_geo_key & stable_id match the exported ID map!
+        if (tap_cfg.probe || tap_cfg.gbuf_enabled || tap_cfg.id_pass_enabled || tap_cfg.dual_hide_enabled || tap_cfg.preui_enabled) {
+            char jpath[512];
+            snprintf(jpath, sizeof(jpath), "%s/f%06llu_draws.jsonl", tap_dir.c_str(), (unsigned long long)fid);
+            sm_replay_tap_write_draws_jsonl(jpath, tap_frame.draws);
         }
 
         // 4. Execute Dual-Pass Hide Replay (skipped if hide_continuous already hid inline, or mask_only is set)
@@ -6354,7 +6490,8 @@ struct VkReplayEngine {
                     if (!has_bda_cr) { flags &= ~VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT; opaque_addr = 0ULL; }
                     else if (opaque_addr != 0ULL) flags |= VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
                     VkBufferOpaqueCaptureAddressCreateInfo boca{VK_STRUCTURE_TYPE_BUFFER_OPAQUE_CAPTURE_ADDRESS_CREATE_INFO, nullptr, opaque_addr};
-                    VkBufferUsageFlags eff_usage = (VkBufferUsageFlags)usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                    VkBufferUsageFlags eff_usage = (VkBufferUsageFlags)usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                        (tap_cfg.id_pass_enabled ? (VkBufferUsageFlags)VK_BUFFER_USAGE_TRANSFER_SRC_BIT : (VkBufferUsageFlags)0u);
                     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                         (has_bda_cr && opaque_addr != 0ULL) ? (void*)&boca : nullptr,
                         (VkBufferCreateFlags)flags, sz, eff_usage, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};

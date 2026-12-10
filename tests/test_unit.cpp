@@ -1537,6 +1537,14 @@ TEST_CASE("smrast_replay_tap: ID-Pass SPIR-V, BlendConstants roundtrip, Auto-ROI
         d_f2.draw_id = 203u; // shifted due to frustum culling of an earlier draw!
         CHECK_EQ(sm_replay_tap_stable_instance_key(d_f1), sm_replay_tap_stable_instance_key(d_f2));
 
+        // Even when indirect buffer slot offset (ind_key) shifts across frames, GPU-readback ind_geo_key stays invariant!
+        SmReplayTapDrawMeta d_shift1 = d_f1;
+        d_shift1.ind_key = 0x2114897f28c0cce8ull;
+        d_shift1.ind_geo_key = 0xdeadbeef12345678ull;
+        SmReplayTapDrawMeta d_shift2 = d_shift1;
+        d_shift2.ind_key = 0x7d6a0bfd17361a0cull; // shifted indirect buffer slot!
+        CHECK_EQ(sm_replay_tap_stable_instance_key(d_shift1), sm_replay_tap_stable_instance_key(d_shift2));
+
         // Different indirect mesh MUST produce different stable key
         SmReplayTapDrawMeta d_other = d_f1;
         d_other.draw_id = 215u; d_other.ind_key = 0xce6be92f78dc571cull;
