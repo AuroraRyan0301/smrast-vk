@@ -180,6 +180,17 @@ bool sm_spirv_patch_fs_append_id_mrt(std::vector<uint32_t>& spv,
                                      uint32_t fallback_pipe_tag = 0u,
                                      bool per_primitive_in = false);
 
+// Universal SPIR-V IR pass for Deferred Visibility-Buffer Material Resolve Fragment Shaders
+// (e.g. Nanite / Micropolygon GBuffer Resolve where VS is a screen-space tile quad and FS fetches
+// vis_id via OpImageFetch(FragCoord) -> L1 VisibleCluster SSBO -> L2 persistent object ID -> L3 transform floats):
+// Extracts the persistent L2 object ID directly inside FS and writes `out uvec4` (SM_INST_FLAG_STATIC|MESH_EXT)
+// at `out_inst_loc` + optional `out vec4(1.0)` at `out_draw_loc`. Returns patched=false if not a VisBuf Resolve FS.
+SmSpirvInstPatchResult sm_spirv_patch_fs_visbuf_id_mrt(std::vector<uint32_t>& spv,
+                                                       uint32_t out_inst_loc,
+                                                       uint32_t out_draw_loc,
+                                                       bool emit_draw_mrt,
+                                                       uint32_t pipe_tag);
+
 // Transform Feedback (VK_EXT_transform_feedback) reflected output attribute descriptor.
 struct SmXfbAttr {
     uint32_t src_vec4 = 0u; // 0=gl_Position, 1+loc=varying loc

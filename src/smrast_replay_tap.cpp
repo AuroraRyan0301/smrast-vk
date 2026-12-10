@@ -786,8 +786,10 @@ SmReplayTapEntityResolveResult SmReplayTapTemporalTracker::resolve_frame(
             rkey = (2ull << 62u) | (mix64_tap(static_cast<uint64_t>(w0) ^ mix64_tap(pos_pack)) & 0x3FFFFFFFFFFFFFFFull);
         } else if (is_stat) {
             kind = 3u;
-            const uint64_t sh_scope = (is_valid_did ? draw_vs_hash[did] : 0ull) ^
-                                      ((flags & SM_INST_FLAG_MESH_EXT) ? 0xD1B54A32D192ED03ull : 0x94D049BB133111EBull);
+            // Mesh Shader & Visibility-Buffer Material Resolve share one unified persistent L2 object-ID namespace!
+            const uint64_t sh_scope = ((flags & SM_INST_FLAG_MESH_EXT) != 0u)
+                ? 0xD1B54A32D192ED03ull
+                : ((is_valid_did ? draw_vs_hash[did] : 0ull) ^ 0x94D049BB133111EBull);
             rkey = (3ull << 62u) | (mix64_tap(static_cast<uint64_t>(w0) ^ sh_scope) & 0x3FFFFFFFFFFFFFFFull);
         } else {
             kind = 4u;

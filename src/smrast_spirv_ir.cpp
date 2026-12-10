@@ -3509,3 +3509,386 @@ bool sm_spirv_patch_fs_append_id_mrt(std::vector<uint32_t>& spv,
     spv.swap(out);
     return true;
 }
+
+SmSpirvInstPatchResult sm_spirv_patch_fs_visbuf_id_mrt(std::vector<uint32_t>& spv,
+                                                       uint32_t out_inst_loc,
+                                                       uint32_t out_draw_loc,
+                                                       bool emit_draw_mrt,
+                                                       uint32_t pipe_tag) {
+    SmSpirvInstPatchResult res{};
+    if (!sm_spirv_validate_stream(spv)) return res;
+
+    constexpr uint32_t kExecModelFragment   = 4u;
+    constexpr uint32_t kBuiltInFragCoord    = 15u;
+    constexpr uint32_t kOpConstantComp      = 44u;
+    constexpr uint32_t kOpImageFetch        = 95u;
+    constexpr uint32_t kOpConvertFToU       = 109u;
+    constexpr uint32_t kOpConvertFToS       = 110u;
+    constexpr uint32_t kOpBitcast           = 124u;
+    constexpr uint32_t kOpIAdd              = 128u;
+    constexpr uint32_t kOpISub              = 130u;
+    constexpr uint32_t kOpIMul              = 132u;
+    constexpr uint32_t kOpUDiv              = 134u;
+    constexpr uint32_t kOpSelect            = 169u;
+    constexpr uint32_t kOpShiftRightLogical = 194u;
+    constexpr uint32_t kOpShiftRightArith   = 195u;
+    constexpr uint32_t kOpShiftLeftLogical  = 196u;
+    constexpr uint32_t kOpBitwiseOr         = 197u;
+    constexpr uint32_t kOpBitwiseXor        = 198u;
+    constexpr uint32_t kOpBitwiseAnd        = 199u;
+    constexpr uint32_t kOpBranch            = 249u;
+    constexpr uint32_t kOpBranchCond        = 250u;
+    constexpr uint32_t kOpSwitch            = 251u;
+    constexpr uint32_t kOpReturn            = 253u;
+
+    uint32_t main_func_id = 0u, ep_count = 0u;
+    std::unordered_set<uint32_t> u32_types, f32_types, ssbo_ptr_types;
+    std::unordered_map<uint32_t, uint32_t> vec_elem_ty;
+    uint32_t ty_u32 = 0u, ty_v4u32 = 0u, ty_ptr_out_v4u32 = 0u;
+    uint32_t ty_f32 = 0u, ty_v4f32 = 0u, ty_ptr_out_v4f32 = 0u;
+    std::unordered_map<uint32_t, uint32_t> var_sc, loc_dec, builtin_dec;
+    std::unordered_set<uint32_t> ssbo_vars;
+
+    // Pass 1: Collect types, variables, decorations, SSBO handles
+    for (size_t p = 5u; p < spv.size(); ) {
+        uint32_t wc = spv[p] >> 16, op = spv[p] & 0xFFFFu;
+        if (op == sm_spv::OpEntryPoint && wc >= 4u) {
+            ep_count++;
+            if (spv[p + 1] == kExecModelFragment && main_func_id == 0u) main_func_id = spv[p + 2];
+        } else if (op == sm_spv::OpTypeInt && wc >= 4u && spv[p + 2] == 32u) {
+            u32_types.insert(spv[p + 1]);
+            if (spv[p + 3] == 0u && !ty_u32) ty_u32 = spv[p + 1];
+        } else if (op == sm_spv::OpTypeFloat && wc >= 3u && spv[p + 2] == 32u) {
+            f32_types.insert(spv[p + 1]);
+            if (!ty_f32) ty_f32 = spv[p + 1];
+        } else if (op == sm_spv::OpTypeVector && wc >= 4u) {
+            vec_elem_ty[spv[p + 1]] = spv[p + 2];
+            if (spv[p + 3] == 4u) {
+                if (u32_types.count(spv[p + 2]) && !ty_v4u32) ty_v4u32 = spv[p + 1];
+                if (f32_types.count(spv[p + 2]) && !ty_v4f32) ty_v4f32 = spv[p + 1];
+            }
+        } else if (op == sm_spv::OpTypePointer && wc >= 4u) {
+            if (spv[p + 2] == sm_spv::StorageClassStorageBuffer) ssbo_ptr_types.insert(spv[p + 1]);
+            if (spv[p + 2] == sm_spv::StorageClassOutput && ty_v4u32 && spv[p + 3] == ty_v4u32 && !ty_ptr_out_v4u32)
+                ty_ptr_out_v4u32 = spv[p + 1];
+            if (spv[p + 2] == sm_spv::StorageClassOutput && ty_v4f32 && spv[p + 3] == ty_v4f32 && !ty_ptr_out_v4f32)
+                ty_ptr_out_v4f32 = spv[p + 1];
+        } else if (op == sm_spv::OpVariable && wc >= 4u) {
+            var_sc[spv[p + 2]] = spv[p + 3];
+            if (spv[p + 3] == sm_spv::StorageClassStorageBuffer) ssbo_vars.insert(spv[p + 2]);
+        } else if (op == sm_spv::OpDecorate && wc >= 4u) {
+            if (spv[p + 2] == sm_spv::DecorationLocation) loc_dec[spv[p + 1]] = spv[p + 3];
+            else if (spv[p + 2] == sm_spv::DecorationBuiltIn) builtin_dec[spv[p + 1]] = spv[p + 3];
+        }
+        p += wc;
+    }
+    if (main_func_id == 0u || ep_count != 1u || ssbo_vars.empty()) return res;
+    for (const auto& kv : var_sc) {
+        auto lit = loc_dec.find(kv.first);
+        if (lit == loc_dec.end()) continue;
+        if (kv.second == sm_spv::StorageClassOutput && (lit->second == out_inst_loc || (emit_draw_mrt && lit->second == out_draw_loc)))
+            return res;
+    }
+
+    // Pass 2: Universal VisBuf Resolve SSA dataflow trace:
+    //   FragCoord -> OpImageFetch(uint) [vis_id] -> L1 SSBO -> L2 persistent object ID -> L3 float transform loads!
+    std::unordered_set<uint32_t> frag_coord_tainted;
+    for (const auto& kv : builtin_dec) {
+        if (kv.second == kBuiltInFragCoord) frag_coord_tainted.insert(kv.first);
+    }
+    if (frag_coord_tainted.empty()) return res;
+
+    // Identify SSBO descriptor handles (including bindless OpAccessChain %ssbo_arr %desc_idx)
+    std::unordered_map<uint32_t, uint32_t> ssbo_handle_of; // ptr -> distinct SSBO handle SSA
+    for (uint32_t v : ssbo_vars) ssbo_handle_of[v] = v;
+
+    std::unordered_set<uint32_t> vis_tainted;
+    uint32_t first_vis_id_ssa = 0u;
+    std::unordered_map<uint32_t, uint32_t> ssa_depth;       // 0=vis_id, 1=L1 SSBO load, 2=L2 SSBO load, ...
+    std::unordered_map<uint32_t, uint32_t> ssa_cand_origin; // SSA -> originating SSBO-loaded u32 candidate
+    std::unordered_map<uint32_t, uint32_t> cand_src_handle; // candidate -> SSBO handle it was loaded from
+    std::unordered_map<uint32_t, uint32_t> cand_depth;      // candidate -> indirection depth (1, 2, ...)
+    std::unordered_map<uint32_t, uint32_t> cand_float_loads;// candidate -> count of float transform loads driven in another SSBO
+    std::unordered_map<uint32_t, uint32_t> load_src_cand;   // u32 OpLoad result -> candidate that indexed its SSBO (for OpBitcast -> float)
+    std::unordered_set<uint32_t> dom_cands;                 // candidates strictly in linear entry chain (dominate all OpReturns)
+    std::vector<uint32_t> cand_order;
+
+    bool in_main = false;
+    bool in_linear_dom = true;
+    for (size_t p = 5u; p < spv.size(); ) {
+        uint32_t wc = spv[p] >> 16, op = spv[p] & 0xFFFFu;
+        if (op == sm_spv::OpFunction && wc >= 3u) {
+            in_main = (spv[p + 2] == main_func_id);
+            in_linear_dom = true;
+        } else if (op == sm_spv::OpFunctionEnd) {
+            in_main = false;
+        } else if (in_main) {
+            if (op == kOpBranchCond || op == kOpSwitch) {
+                in_linear_dom = false;
+            } else if (op == kOpBranch) {
+                // Unconditional branch keeps linear dominance while in_linear_dom is still true
+            } else if ((op == sm_spv::OpAccessChain || op == sm_spv::OpInBoundsAccessChain) && wc >= 4u) {
+                uint32_t rty = spv[p + 1], rid = spv[p + 2], base = spv[p + 3];
+                if (frag_coord_tainted.count(base)) frag_coord_tainted.insert(rid);
+                auto hit = ssbo_handle_of.find(base);
+                if (hit != ssbo_handle_of.end() || ssbo_ptr_types.count(rty)) {
+                    // For bindless runtime-array SSBO (%43[idx]), the 1-index AccessChain result IS the distinct buffer handle!
+                    uint32_t h = (hit != ssbo_handle_of.end() && ssbo_vars.count(base) && wc == 5u) ? rid
+                               : (hit != ssbo_handle_of.end() ? hit->second : rid);
+                    ssbo_handle_of[rid] = h;
+                    uint32_t best_d = 0u, best_c = 0u;
+                    bool any_v = vis_tainted.count(base) != 0u;
+                    if (ssa_depth.count(base)) best_d = ssa_depth[base];
+                    if (ssa_cand_origin.count(base)) best_c = ssa_cand_origin[base];
+                    for (uint32_t k = 4u; k < wc; ++k) {
+                        uint32_t idx_id = spv[p + k];
+                        if (vis_tainted.count(idx_id)) {
+                            any_v = true;
+                            uint32_t d = ssa_depth.count(idx_id) ? ssa_depth[idx_id] : 0u;
+                            if (d >= best_d) {
+                                best_d = d;
+                                if (ssa_cand_origin.count(idx_id)) best_c = ssa_cand_origin[idx_id];
+                            }
+                        }
+                    }
+                    if (any_v) {
+                        vis_tainted.insert(rid);
+                        ssa_depth[rid] = best_d;
+                        if (best_c) ssa_cand_origin[rid] = best_c;
+                    }
+                }
+            } else if (op == kOpImageFetch && wc >= 5u) {
+                uint32_t rty = spv[p + 1], rid = spv[p + 2], coord = spv[p + 4];
+                if (frag_coord_tainted.count(coord)) {
+                    auto vit = vec_elem_ty.find(rty);
+                    bool is_int_fetch = u32_types.count(rty) != 0u ||
+                                        (vit != vec_elem_ty.end() && u32_types.count(vit->second) != 0u);
+                    if (is_int_fetch) {
+                        vis_tainted.insert(rid);
+                        ssa_depth[rid] = 0u;
+                        if (in_linear_dom && first_vis_id_ssa == 0u && u32_types.count(rty)) first_vis_id_ssa = rid;
+                    }
+                }
+            } else if (op == sm_spv::OpLoad && wc >= 4u) {
+                uint32_t rty = spv[p + 1], rid = spv[p + 2], ptr = spv[p + 3];
+                if (frag_coord_tainted.count(ptr)) frag_coord_tainted.insert(rid);
+                auto hit = ssbo_handle_of.find(ptr);
+                if (hit != ssbo_handle_of.end() && vis_tainted.count(ptr)) {
+                    uint32_t cur_h = hit->second;
+                    uint32_t ptr_d = ssa_depth.count(ptr) ? ssa_depth[ptr] : 0u;
+                    uint32_t src_c = ssa_cand_origin.count(ptr) ? ssa_cand_origin[ptr] : 0u;
+                    // Check if this load reads floating-point transform data driven by a candidate from a DIFFERENT SSBO!
+                    auto vit = vec_elem_ty.find(rty);
+                    bool is_f = f32_types.count(rty) != 0u || (vit != vec_elem_ty.end() && f32_types.count(vit->second) != 0u);
+                    if (src_c != 0u && cand_src_handle[src_c] != cur_h) {
+                        if (is_f) {
+                            cand_float_loads[src_c] += (vit != vec_elem_ty.end() ? 4u : 1u);
+                        } else if (u32_types.count(rty) || (vit != vec_elem_ty.end() && u32_types.count(vit->second))) {
+                            load_src_cand[rid] = src_c;
+                        }
+                    }
+                    // Register scalar u32 load as a new indirection candidate
+                    if (u32_types.count(rty)) {
+                        uint32_t new_d = ptr_d + 1u;
+                        vis_tainted.insert(rid);
+                        ssa_depth[rid] = new_d;
+                        ssa_cand_origin[rid] = rid;
+                        cand_src_handle[rid] = cur_h;
+                        cand_depth[rid] = new_d;
+                        if (in_linear_dom) dom_cands.insert(rid);
+                        cand_order.push_back(rid);
+                    }
+                }
+            } else if (op == sm_spv::OpCompositeExtract && wc >= 5u) {
+                uint32_t rty = spv[p + 1], rid = spv[p + 2], src = spv[p + 3];
+                if (frag_coord_tainted.count(src)) frag_coord_tainted.insert(rid);
+                if (vis_tainted.count(src)) {
+                    vis_tainted.insert(rid);
+                    if (ssa_depth.count(src)) ssa_depth[rid] = ssa_depth[src];
+                    if (ssa_cand_origin.count(src)) ssa_cand_origin[rid] = ssa_cand_origin[src];
+                    if (in_linear_dom && first_vis_id_ssa == 0u && u32_types.count(rty) && ssa_depth[rid] == 0u) {
+                        first_vis_id_ssa = rid;
+                    }
+                }
+                if (load_src_cand.count(src)) load_src_cand[rid] = load_src_cand[src];
+            } else if (op == sm_spv::OpCompositeConstruct && wc >= 4u) {
+                uint32_t rid = spv[p + 2];
+                for (uint32_t k = 3u; k < wc; ++k) {
+                    if (frag_coord_tainted.count(spv[p + k])) frag_coord_tainted.insert(rid);
+                    if (load_src_cand.count(spv[p + k])) load_src_cand[rid] = load_src_cand[spv[p + k]];
+                }
+            } else if ((op == kOpConvertFToU || op == kOpConvertFToS) && wc >= 4u) {
+                if (frag_coord_tainted.count(spv[p + 3])) frag_coord_tainted.insert(spv[p + 2]);
+            } else if (op == kOpBitcast && wc >= 4u) {
+                uint32_t rty = spv[p + 1], rid = spv[p + 2], src = spv[p + 3];
+                if (vis_tainted.count(src)) {
+                    vis_tainted.insert(rid);
+                    if (ssa_depth.count(src)) ssa_depth[rid] = ssa_depth[src];
+                    if (ssa_cand_origin.count(src)) ssa_cand_origin[rid] = ssa_cand_origin[src];
+                }
+                auto lcit = load_src_cand.find(src);
+                if (lcit != load_src_cand.end()) {
+                    auto vit = vec_elem_ty.find(rty);
+                    if (f32_types.count(rty) || (vit != vec_elem_ty.end() && f32_types.count(vit->second))) {
+                        cand_float_loads[lcit->second] += (vit != vec_elem_ty.end() ? 4u : 1u);
+                    }
+                }
+            } else if ((op == kOpIAdd || op == kOpISub || op == kOpIMul || op == kOpUDiv ||
+                        op == kOpShiftRightLogical || op == kOpShiftRightArith || op == kOpShiftLeftLogical ||
+                        op == kOpBitwiseOr || op == kOpBitwiseXor || op == kOpBitwiseAnd || op == kOpSelect) && wc >= 4u) {
+                uint32_t rid = spv[p + 2];
+                uint32_t start_k = (op == kOpSelect) ? 4u : 3u;
+                bool any_v = false;
+                uint32_t best_d = 0u, best_c = 0u;
+                for (uint32_t k = start_k; k < wc; ++k) {
+                    uint32_t arg = spv[p + k];
+                    if (vis_tainted.count(arg)) {
+                        any_v = true;
+                        uint32_t d = ssa_depth.count(arg) ? ssa_depth[arg] : 0u;
+                        if (d >= best_d) {
+                            best_d = d;
+                            if (ssa_cand_origin.count(arg)) best_c = ssa_cand_origin[arg];
+                        }
+                    }
+                }
+                if (any_v) {
+                    vis_tainted.insert(rid);
+                    ssa_depth[rid] = best_d;
+                    if (best_c) ssa_cand_origin[rid] = best_c;
+                }
+            }
+        }
+        p += wc;
+    }
+
+    // Select the persistent L2 object/transform ID candidate:
+    // Prefer shallowest depth >= 2 (e.g. L1 visible_cluster -> L2 persistent object ID -> L3 transform floats,
+    // avoiding depth-3 child fields like prev-frame velocity index); fallback to depth == 1 (1-hop Nanite).
+    uint32_t chosen_obj_id = 0u;
+    uint32_t best_depth = 0xFFFFFFFFu, best_floads = 0u;
+    for (uint32_t pass = 0u; pass < 2u && chosen_obj_id == 0u; ++pass) {
+        const uint32_t min_d = (pass == 0u) ? 2u : 1u;
+        for (uint32_t cid : cand_order) {
+            if (!dom_cands.count(cid)) continue;
+            uint32_t fl = cand_float_loads.count(cid) ? cand_float_loads[cid] : 0u;
+            uint32_t d  = cand_depth.count(cid) ? cand_depth[cid] : 0u;
+            if (d < min_d || fl < 5u) continue;
+            if (d < best_depth || (d == best_depth && fl > best_floads)) {
+                best_depth = d;
+                best_floads = fl;
+                chosen_obj_id = cid;
+            }
+        }
+    }
+    if (chosen_obj_id == 0u) return res;
+
+    // Emit FNV-1a 32-bit hash of chosen_obj_id with SM_INST_FLAG_STATIC | SM_INST_FLAG_MESH_EXT (unified with Mesh Shader!)
+    const uint32_t flags_4 = SM_INST_FLAG_STATIC | SM_INST_FLAG_MESH_EXT;
+    const uint32_t tag_and_flags = ((flags_4 & 0xFu) << 12u) | (pipe_tag & 0xFFFu);
+
+    uint32_t next_id = spv[3];
+    bool need_u32 = (ty_u32 == 0u); if (need_u32) ty_u32 = next_id++;
+    bool need_v4u32 = (ty_v4u32 == 0u); if (need_v4u32) ty_v4u32 = next_id++;
+    bool need_ptr_out = (ty_ptr_out_v4u32 == 0u); if (need_ptr_out) ty_ptr_out_v4u32 = next_id++;
+    bool need_f32 = (emit_draw_mrt && ty_f32 == 0u); if (need_f32) ty_f32 = next_id++;
+    bool need_v4f32 = (emit_draw_mrt && ty_v4f32 == 0u); if (need_v4f32) ty_v4f32 = next_id++;
+    bool need_ptr_draw = (emit_draw_mrt && ty_ptr_out_v4f32 == 0u); if (need_ptr_draw) ty_ptr_out_v4f32 = next_id++;
+
+    const uint32_t var_inst_out_id = next_id++;
+    const uint32_t c_zero_u32      = next_id++;
+    const uint32_t c_fnv_init      = next_id++;
+    const uint32_t c_fnv_prime     = next_id++;
+    const uint32_t c_pipe_full     = next_id++;
+    const uint32_t c_tag_flags     = next_id++;
+    uint32_t var_draw_out_id = 0u, c_one_f32 = 0u, c_vec4_one = 0u;
+    if (emit_draw_mrt) {
+        var_draw_out_id = next_id++;
+        c_one_f32 = next_id++;
+        c_vec4_one = next_id++;
+    }
+
+    auto push_op = [](std::vector<uint32_t>& dst, uint32_t op, std::initializer_list<uint32_t> args) {
+        dst.push_back(sm_spv::make_op(1u + (uint32_t)args.size(), op));
+        for (uint32_t a : args) dst.push_back(a);
+    };
+    auto is_type_const_or_var = [](uint32_t op) {
+        return (op >= 19u && op <= 39u) || (op >= 41u && op <= 52u) || op == sm_spv::OpVariable || op == sm_spv::OpFunction;
+    };
+
+    std::vector<uint32_t> out;
+    out.reserve(spv.size() + 96u);
+    out.insert(out.end(), spv.begin(), spv.begin() + 5u);
+
+    bool decs_flushed = false, decls_flushed = false;
+    in_main = false;
+    auto flush_decs = [&]() {
+        if (decs_flushed) return;
+        decs_flushed = true;
+        push_op(out, sm_spv::OpDecorate, {var_inst_out_id, sm_spv::DecorationLocation, out_inst_loc});
+        if (emit_draw_mrt) push_op(out, sm_spv::OpDecorate, {var_draw_out_id, sm_spv::DecorationLocation, out_draw_loc});
+    };
+    auto flush_decls = [&]() {
+        if (decls_flushed) return;
+        decls_flushed = true;
+        if (need_u32)     push_op(out, sm_spv::OpTypeInt, {ty_u32, 32u, 0u});
+        if (need_v4u32)   push_op(out, sm_spv::OpTypeVector, {ty_v4u32, ty_u32, 4u});
+        if (need_ptr_out) push_op(out, sm_spv::OpTypePointer, {ty_ptr_out_v4u32, sm_spv::StorageClassOutput, ty_v4u32});
+        push_op(out, sm_spv::OpConstant, {ty_u32, c_zero_u32, 0u});
+        push_op(out, sm_spv::OpConstant, {ty_u32, c_fnv_init, 2166136261u});
+        push_op(out, sm_spv::OpConstant, {ty_u32, c_fnv_prime, 16777619u});
+        push_op(out, sm_spv::OpConstant, {ty_u32, c_pipe_full, pipe_tag});
+        push_op(out, sm_spv::OpConstant, {ty_u32, c_tag_flags, tag_and_flags});
+        push_op(out, sm_spv::OpVariable, {ty_ptr_out_v4u32, var_inst_out_id, sm_spv::StorageClassOutput});
+        if (emit_draw_mrt) {
+            if (need_f32)      push_op(out, sm_spv::OpTypeFloat, {ty_f32, 32u});
+            if (need_v4f32)    push_op(out, sm_spv::OpTypeVector, {ty_v4f32, ty_f32, 4u});
+            if (need_ptr_draw) push_op(out, sm_spv::OpTypePointer, {ty_ptr_out_v4f32, sm_spv::StorageClassOutput, ty_v4f32});
+            push_op(out, sm_spv::OpConstant, {ty_f32, c_one_f32, 0x3f800000u});
+            push_op(out, kOpConstantComp, {ty_v4f32, c_vec4_one, c_one_f32, c_one_f32, c_one_f32, c_one_f32});
+            push_op(out, sm_spv::OpVariable, {ty_ptr_out_v4f32, var_draw_out_id, sm_spv::StorageClassOutput});
+        }
+    };
+
+    for (size_t p = 5u; p < spv.size(); ) {
+        uint32_t wc = spv[p] >> 16, op = spv[p] & 0xFFFFu;
+        if (!decs_flushed && is_type_const_or_var(op)) flush_decs();
+        if (!decls_flushed && op == sm_spv::OpFunction) flush_decls();
+
+        if (op == sm_spv::OpEntryPoint && wc >= 4u && spv[p + 2] == main_func_id) {
+            std::vector<uint32_t> ep(spv.begin() + p, spv.begin() + p + wc);
+            ep.push_back(var_inst_out_id);
+            if (emit_draw_mrt) ep.push_back(var_draw_out_id);
+            ep[0] = sm_spv::make_op((uint32_t)ep.size(), sm_spv::OpEntryPoint);
+            out.insert(out.end(), ep.begin(), ep.end());
+            p += wc; continue;
+        }
+        if (op == sm_spv::OpFunction && wc >= 3u) in_main = (spv[p + 2] == main_func_id);
+        else if (op == sm_spv::OpFunctionEnd) in_main = false;
+
+        if (in_main && op == kOpReturn) {
+            uint32_t h1 = next_id++, h2 = next_id++, h3 = next_id++, h4 = next_id++, v4 = next_id++;
+            push_op(out, kOpBitwiseXor, {ty_u32, h1, c_fnv_init, chosen_obj_id});
+            push_op(out, kOpIMul,       {ty_u32, h2, h1, c_fnv_prime});
+            push_op(out, kOpBitwiseXor, {ty_u32, h3, h2, c_pipe_full});
+            push_op(out, kOpIMul,       {ty_u32, h4, h3, c_fnv_prime});
+            uint32_t w2_val = (first_vis_id_ssa != 0u) ? first_vis_id_ssa : c_zero_u32;
+            push_op(out, sm_spv::OpCompositeConstruct, {ty_v4u32, v4, h4, h4, w2_val, c_tag_flags});
+            push_op(out, sm_spv::OpStore, {var_inst_out_id, v4});
+            if (emit_draw_mrt) {
+                push_op(out, sm_spv::OpStore, {var_draw_out_id, c_vec4_one});
+            }
+        }
+        out.insert(out.end(), spv.begin() + p, spv.begin() + p + wc);
+        p += wc;
+    }
+    if (!decs_flushed) flush_decs();
+    if (!decls_flushed) flush_decls();
+    out[3] = next_id;
+    spv.swap(out);
+
+    res.patched = true;
+    res.has_raw_inst_id = (first_vis_id_ssa != 0u);
+    res.has_l1_mat_idx = true;
+    res.has_l2_pivot = true;
+    return res;
+}

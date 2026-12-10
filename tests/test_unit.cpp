@@ -2063,4 +2063,82 @@ TEST_CASE("Pure-Transform-Provenance Entity Tree, O(1) H_prev->H_cur Chain & SPI
         CHECK(peel_ind.count(0xAAAA0014ull) == 1u);
         CHECK(peel_ind.count(0xBBBB0021ull) == 0u);
     }
+
+    SUBCASE("sm_spirv_patch_fs_visbuf_id_mrt traces FragCoord -> OpImageFetch -> L1 -> L2 object ID -> L3 float transform loads") {
+        // Minimal VisBuf Material Resolve FS (matches Nanite / Micropolygon deferred resolve):
+        //   FragCoord -> OpImageFetch(u32 VisBuf) -> L1 SSBO[0] -> L2 SSBO[1] (obj_id=%52) -> L3 SSBO[2] (6 float transform loads)
+        SpvBuilder fs;
+        fs.emit(sm_spv::OpCapability, {1u}); // Shader
+        fs.emit(sm_spv::OpMemoryModel, {0u, 1u});
+        fs.emit(sm_spv::OpEntryPoint, {4u, 20u, 0x6e69616du, 0u, 15u, 16u, 17u, 18u, 19u, 25u});
+        fs.emit(sm_spv::OpDecorate, {15u, sm_spv::DecorationBuiltIn, 15u}); // BuiltIn FragCoord
+        fs.emit(sm_spv::OpDecorate, {25u, sm_spv::DecorationLocation, 0u}); // out GBuffer col0
+        fs.emit(sm_spv::OpTypeVoid, {1u});
+        fs.emit(sm_spv::OpTypeFunction, {2u, 1u});
+        fs.emit(sm_spv::OpTypeFloat, {3u, 32u});
+        fs.emit(sm_spv::OpTypeInt, {4u, 32u, 0u});
+        fs.emit(sm_spv::OpTypeVector, {5u, 3u, 4u}); // v4float
+        fs.emit(sm_spv::OpTypeVector, {6u, 4u, 4u}); // v4uint
+        fs.emit(sm_spv::OpTypeVector, {7u, 4u, 2u}); // v2uint
+        fs.emit(sm_spv::OpTypeImage, {8u, 4u, 1u, 0u, 0u, 0u, 1u, 0u}); // Image2D uint
+        fs.emit(sm_spv::OpTypeRuntimeArray, {9u, 4u});  // uint[]
+        fs.emit(sm_spv::OpTypeStruct, {10u, 9u});       // SSBO { uint[] }
+        fs.emit(sm_spv::OpTypePointer, {11u, sm_spv::StorageClassInput, 5u});
+        fs.emit(sm_spv::OpTypePointer, {12u, 0u, 8u}); // StorageClassUniformConstant (0)
+        fs.emit(sm_spv::OpTypePointer, {13u, sm_spv::StorageClassStorageBuffer, 10u});
+        fs.emit(sm_spv::OpTypePointer, {14u, sm_spv::StorageClassStorageBuffer, 4u});
+        fs.emit(sm_spv::OpTypePointer, {24u, sm_spv::StorageClassOutput, 5u});
+        fs.emit(sm_spv::OpVariable, {11u, 15u, sm_spv::StorageClassInput});           // FragCoord
+        fs.emit(sm_spv::OpVariable, {12u, 16u, 0u});                                  // VisBuf image (UniformConstant)
+        fs.emit(sm_spv::OpVariable, {13u, 17u, sm_spv::StorageClassStorageBuffer});   // L1 VisibleCluster SSBO
+        fs.emit(sm_spv::OpVariable, {13u, 18u, sm_spv::StorageClassStorageBuffer});   // L2 Instance SSBO
+        fs.emit(sm_spv::OpVariable, {13u, 19u, sm_spv::StorageClassStorageBuffer});   // L3 Transform SSBO
+        fs.emit(sm_spv::OpVariable, {24u, 25u, sm_spv::StorageClassOutput});          // GBuffer col0
+        fs.emit(sm_spv::OpConstant, {4u, 30u, 0u});
+        fs.emit(sm_spv::OpConstant, {4u, 31u, 7u});
+        fs.emit(sm_spv::OpConstant, {4u, 32u, 1u});
+        fs.emit(sm_spv::OpFunction, {1u, 20u, 0u, 2u});
+        fs.emit(sm_spv::OpLabel, {21u});
+        // FragCoord -> OpImageFetch(VisBuf) -> vis_id
+        fs.emit(sm_spv::OpLoad, {5u, 40u, 15u});
+        fs.emit(sm_spv::OpCompositeExtract, {3u, 41u, 40u, 0u});
+        fs.emit(sm_spv::OpCompositeExtract, {3u, 42u, 40u, 1u});
+        fs.emit(109u, {4u, 43u, 41u}); // OpConvertFToU
+        fs.emit(109u, {4u, 44u, 42u});
+        fs.emit(sm_spv::OpCompositeConstruct, {7u, 45u, 43u, 44u});
+        fs.emit(sm_spv::OpLoad, {8u, 46u, 16u});
+        fs.emit(95u, {6u, 47u, 46u, 45u, 2u, 30u}); // OpImageFetch Lod 0
+        fs.emit(sm_spv::OpCompositeExtract, {4u, 48u, 47u, 0u}); // vis_id
+        fs.emit(194u, {4u, 49u, 48u, 31u}); // cluster_idx = vis_id >> 7
+        // L1: %17[cluster_idx] -> inst_slot (%50)
+        fs.emit(sm_spv::OpAccessChain, {14u, 50u, 17u, 30u, 49u});
+        fs.emit(sm_spv::OpLoad, {4u, 51u, 50u});
+        // L2: %18[inst_slot] -> persistent obj_id (%53)
+        fs.emit(sm_spv::OpAccessChain, {14u, 52u, 18u, 30u, 51u});
+        fs.emit(sm_spv::OpLoad, {4u, 53u, 52u});
+        // L3: %19[obj_id + 0..5] -> 6 float transform loads (via OpBitcast %float)
+        uint32_t next_ssa = 60u;
+        for (uint32_t k = 0; k < 6u; ++k) {
+            uint32_t idx = (k == 0u) ? 53u : next_ssa++;
+            if (k > 0u) fs.emit(128u, {4u, idx, 53u, 32u}); // OpIAdd
+            uint32_t ptr = next_ssa++;
+            uint32_t ld  = next_ssa++;
+            uint32_t flt = next_ssa++;
+            fs.emit(sm_spv::OpAccessChain, {14u, ptr, 19u, 30u, idx});
+            fs.emit(sm_spv::OpLoad, {4u, ld, ptr});
+            fs.emit(124u, {3u, flt, ld}); // OpBitcast %float
+        }
+        fs.emit(253u, {}); // OpReturn
+        fs.emit(sm_spv::OpFunctionEnd, {});
+
+        REQUIRE(sm_spirv_validate_stream(fs.words));
+        auto vr = sm_spirv_patch_fs_visbuf_id_mrt(fs.words, 5u, 6u, true, 1u);
+        CHECK(vr.patched);
+        CHECK(vr.has_raw_inst_id);
+        CHECK(vr.has_l2_pivot);
+        CHECK(sm_spirv_validate_stream(fs.words));
+        uint32_t max_out = 0u;
+        CHECK(sm_spirv_max_io_location(fs.words, true, max_out));
+        CHECK_EQ(max_out, 6u);
+    }
 }

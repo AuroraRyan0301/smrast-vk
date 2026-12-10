@@ -1058,6 +1058,7 @@ struct VkReplayEngine {
         bool cur_rp_inline_id = false;
         bool inline_id_cleared = false;
         uint64_t inline_primary_dep_img = 0;
+        uint64_t inline_primary_gbuf_col0_img = 0;
         uint32_t cur_rp_orig_nc = 0;
         VkFormat cur_rp_orig_fmts[SM_REPLAY_TAP_MAX_MRT]{};
         VkFormat cur_rp_dep_fmt = VK_FORMAT_UNDEFINED;
@@ -1159,6 +1160,7 @@ struct VkReplayEngine {
             preui_captured = false;
             inline_id_cleared = false;
             inline_primary_dep_img = 0;
+            inline_primary_gbuf_col0_img = 0;
             inline_id_rps = 0;
             inline_id_draws = 0;
             id_target_rp = UINT32_MAX;
@@ -4127,7 +4129,39 @@ struct VkReplayEngine {
             if (m_used > io_loc && m_used < 31u) io_loc = m_used;
 
             bool per_prim_in = false;
-            if (is_mesh_pipe && ms_idx >= 0 && stage_spvs[ms_idx]) {
+            bool visbuf_fs_handled = false;
+            // First: for non-mesh full-res GBuffer resolve passes whose FS fetches a Visibility Buffer via FragCoord,
+            // extract persistent L2 object ID directly inside FS (unifies SW-rasterized & HW-Mesh micropolygons!).
+            if (!is_mesh_pipe && !has_mid_stage && nc >= 4u) {
+                uint64_t vfck = stage_skeys[fs_idx] ^ ((uint64_t)nc << 32u) ^ (0x56495342ull << 40u);
+                auto vfit = (stage_skeys[fs_idx] != 0ull) ? tap_inst_vs_cache.find(vfck) : tap_inst_vs_cache.end();
+                if (vfit != tap_inst_vs_cache.end()) {
+                    if (vfit->second.res.patched && vfit->second.mod) {
+                        stages[fs_idx].module = vfit->second.mod;
+                        vs_res = vfit->second.res;
+                        fs_patched = true;
+                        visbuf_fs_handled = true;
+                    }
+                } else {
+                    std::vector<uint32_t> pfs = *stage_spvs[fs_idx];
+                    SmSpirvInstPatchResult vfr = sm_spirv_patch_fs_visbuf_id_mrt(pfs, nc, nc + 1u, true, 1u);
+                    VkShaderModule nm = VK_NULL_HANDLE;
+                    if (vfr.patched) {
+                        VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, pfs.size() * 4u, pfs.data()};
+                        if (CreateShaderModule(dev, &smci, nullptr, &nm) == VK_SUCCESS && nm) {
+                            stages[fs_idx].module = nm;
+                            tap_inst_patched_mods.push_back(nm);
+                            vs_res = vfr;
+                            fs_patched = true;
+                            visbuf_fs_handled = true;
+                        } else {
+                            vfr.patched = false;
+                        }
+                    }
+                    if (stage_skeys[fs_idx] != 0ull) tap_inst_vs_cache[vfck] = {nm, vfr};
+                }
+            }
+            if (!visbuf_fs_handled && is_mesh_pipe && ms_idx >= 0 && stage_spvs[ms_idx]) {
                 uint64_t mck = stage_skeys[ms_idx] ^ ((uint64_t)io_loc * 0x9E3779B97F4A7C15ull) ^ (1ull << 55u);
                 auto mcit = (stage_skeys[ms_idx] != 0ull) ? tap_inst_vs_cache.find(mck) : tap_inst_vs_cache.end();
                 if (mcit != tap_inst_vs_cache.end()) {
@@ -4172,7 +4206,7 @@ struct VkReplayEngine {
                     if (stage_skeys[vs_idx] != 0ull) tap_inst_vs_cache[vck] = {nm, vs_res};
                 }
             }
-            {
+            if (!visbuf_fs_handled) {
                 uint64_t fck = stage_skeys[fs_idx] ^ ((uint64_t)io_loc * 0xBF58476D1CE4E5B9ull) ^
                                ((uint64_t)nc << 32u) ^ ((uint64_t)(vs_res.patched ? 1u : 0u) << 48u) ^
                                ((uint64_t)(per_prim_in ? 1u : 0u) << 52u);
@@ -5451,11 +5485,25 @@ struct VkReplayEngine {
                                         const bool is_visbuf_rp = (nc <= 2u && f0 == (uint32_t)VK_FORMAT_R32_UINT);
                                         const bool is_gbuf_rp = (nc >= 4u && f0 != (uint32_t)VK_FORMAT_R16G16B16A16_SFLOAT &&
                                                                  f0 != (uint32_t)VK_FORMAT_B10G11R11_UFLOAT_PACK32);
+                                        uint64_t col0_img_id = 0ull;
+                                        if (nc >= 1u && tap_frame.cur_col_views[0] != 0ull) {
+                                            auto cvit = view_metas.find(tap_frame.cur_col_views[0]);
+                                            if (cvit != view_metas.end()) col0_img_id = cvit->second.img_id;
+                                        }
                                         if ((is_visbuf_rp || is_gbuf_rp) && cur_rl.dep_img_id != 0ull) {
                                             if (tap_frame.inline_primary_dep_img == 0ull) tap_frame.inline_primary_dep_img = cur_rl.dep_img_id;
                                         }
-                                        if ((is_visbuf_rp || is_gbuf_rp) &&
-                                            (tap_frame.inline_primary_dep_img == 0ull || cur_rl.dep_img_id == tap_frame.inline_primary_dep_img)) {
+                                        const bool same_primary_dep = (tap_frame.inline_primary_dep_img == 0ull ||
+                                                                       cur_rl.dep_img_id == tap_frame.inline_primary_dep_img);
+                                        if (is_gbuf_rp && same_primary_dep && col0_img_id != 0ull && tap_frame.inline_primary_gbuf_col0_img == 0ull) {
+                                            tap_frame.inline_primary_gbuf_col0_img = col0_img_id;
+                                        }
+                                        // Also attach to Deferred Visibility-Buffer Material Resolve RPs (e.g. Nanite / Micropolygon
+                                        // D16_UNORM material-ID depth pass writing to the exact same primary GBuffer col0 target!)
+                                        const bool is_visbuf_resolve_rp = (is_gbuf_rp && !same_primary_dep &&
+                                                                           tap_frame.inline_primary_gbuf_col0_img != 0ull &&
+                                                                           col0_img_id == tap_frame.inline_primary_gbuf_col0_img);
+                                        if (((is_visbuf_rp || is_gbuf_rp) && same_primary_dep) || is_visbuf_resolve_rp) {
                                         bool first_entry = !tap_frame.inline_id_cleared;
                                         if (first_entry) {
                                             VkImageMemoryBarrier bs[2]{};
