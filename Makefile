@@ -18,7 +18,7 @@ all: icd tools bench
 
 icd: $(TARGET) $(SHADERS)
 
-tools: $(CALLLOG_LAYER) $(CALLLOG_LAYER_JSON) $(VCLOCK_LIB) $(BUILD_DIR)/smrast_replay
+tools: $(CALLLOG_LAYER) $(CALLLOG_LAYER_JSON) $(VCLOCK_LIB) $(BUILD_DIR)/smrast_replay $(BUILD_DIR)/smrast_trace_compile
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -40,6 +40,9 @@ $(VCLOCK_LIB): src/smrast_vclock_audio.cpp src/smrast_vclock.map | $(BUILD_DIR)
 
 $(BUILD_DIR)/smrast_replay: tools/smrast_replay.cpp include/smrast_calllog.h include/smrast_seccmd.h | $(BUILD_DIR)
 	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude $(VK_EXTRA_INC) tools/smrast_replay.cpp -o $@ -ldl -lpthread
+
+$(BUILD_DIR)/smrast_trace_compile: tools/smrast_trace_compile.cpp src/smrast_trace_compiler.cpp src/smrast_trace_opt.cpp include/smrast_trace_compiler.h include/smrast_calllog.h | $(BUILD_DIR)
+	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude $(VK_EXTRA_INC) tools/smrast_trace_compile.cpp src/smrast_trace_compiler.cpp src/smrast_trace_opt.cpp -o $@ -ldl -lpthread
 
 $(BUILD_DIR)/smrast_bin_bda.comp.spv: shaders/smrast_bin.comp | $(BUILD_DIR)
 	$(GLSLANG) --target-env vulkan1.3 -DSMRAST_USE_BDA=1 -V $< -o $@
@@ -126,8 +129,8 @@ $(BUILD_DIR)/test_vk13_game_features: bench/test_vk13_game_features.cpp bench/in
 	$(GLSLANG) -V bench/post.frag -o bench/post.frag.spv
 	$(CXX) -O3 -std=c++17 bench/test_vk13_game_features.cpp -o $@ -lvulkan -lm
 
-UNIT_SRCS := tests/test_unit.cpp src/smrast_config.cpp src/smrast_batch_plan.cpp src/smrast_dispatch.cpp src/smrast_caps_profile.cpp src/smrast_spirv_ir.cpp
-UNIT_HDRS := include/smrast_flags.h include/smrast_config.h include/smrast_batch_plan.h include/smrast_dispatch.h include/smrast_caps.h include/smrast_spirv_defs.h include/smrast_spirv_ir.h tests/doctest.h
+UNIT_SRCS := tests/test_unit.cpp src/smrast_config.cpp src/smrast_batch_plan.cpp src/smrast_dispatch.cpp src/smrast_caps_profile.cpp src/smrast_spirv_ir.cpp src/smrast_trace_opt.cpp
+UNIT_HDRS := include/smrast_flags.h include/smrast_config.h include/smrast_batch_plan.h include/smrast_dispatch.h include/smrast_caps.h include/smrast_spirv_defs.h include/smrast_spirv_ir.h include/smrast_trace_compiler.h tests/doctest.h
 
 $(BUILD_DIR)/test_unit: $(UNIT_SRCS) $(UNIT_HDRS) | $(BUILD_DIR)
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror -Wno-unused-const-variable -Iinclude -Itests $(UNIT_SRCS) -o $@

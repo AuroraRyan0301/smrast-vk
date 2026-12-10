@@ -394,6 +394,17 @@ static void scan_frame_pool_refs(const uint8_t* data, size_t len, std::vector<Pr
             }
             case SMCL_OP_PRESENT: c.bytes(20); break;
             case SMCL_OP_PRESENT_V2: c.bytes(40); break;
+            case SMCL_OP_UPLOAD_BATCH: {
+                c.bytes(3); // flags(u8), war_mask(u8), pad(u8)
+                uint32_t mcnt = c.u32(); uint32_t tpay = c.u32();
+                if (mcnt > (c.len - c.off) / 12u) { c.ok = false; return; }
+                for (uint32_t m = 0; m < mcnt && c.ok; ++m) {
+                    (void)c.u64(); uint32_t scnt = c.u32(); c.bytes((size_t)scnt * 12u);
+                }
+                c.bytes(tpay);
+                break;
+            }
+            case SMCL_OP_FRAME_PIPELINE_HINT: c.bytes(8); break;
             case SMCL_OP_COPY_BUF: { c.bytes(16); uint32_t rc = c.u32(); c.bytes((size_t)rc * 24u); break; }
             case SMCL_OP_COPY_BUF_TO_IMG: { c.bytes(16); uint32_t rc = c.u32(); c.bytes((size_t)rc * 20u); break; }
             case SMCL_OP_BEGIN_RENDERING: c.bytes(12); break;
@@ -641,6 +652,32 @@ struct VkReplayEngine {
     std::vector<PendingUpd> pending_upds;
     std::vector<uint8_t> pending_upd_bytes;
     std::vector<PendingQReset> pending_qresets;
+    // Persistent 64 MB mapped HOST_VISIBLE staging ring + batched vkCmdCopyBuffer (v4.2 fast-path)
+    struct PendingCopyGroup {
+        VkBuffer dst = VK_NULL_HANDLE;
+        std::vector<VkBufferCopy> regions;
+        bool disjoint = false;
+    };
+    struct StagingRelease {
+        uint64_t sem_val = 0;
+        uint64_t new_tail = 0;
+    };
+    VkBuffer staging_ring_buf = VK_NULL_HANDLE;
+    VkDeviceMemory staging_ring_mem = VK_NULL_HANDLE;
+    uint8_t* staging_ring_ptr = nullptr;
+    uint64_t staging_ring_cap = 0;
+    uint64_t staging_head = 0;
+    uint64_t staging_tail = 0;
+    bool staging_ring_failed = false;
+    bool has_staging_in_batch = false;
+    uint8_t pending_war_lane_mask = 0u;
+    std::deque<StagingRelease> staging_inflight;
+    std::vector<PendingCopyGroup> pending_copy_groups;
+    std::vector<VkCopyDescriptorSet> scratch_cps;
+    // Compiled trace pipeline-hint & lazy frame-fence retirement state
+    bool seen_compiled_hint = false;
+    uint16_t cur_frame_safe_depth = 1u;
+    bool pending_lazy_retire = false;
     std::unordered_map<uint64_t, VkBuffer> mem_alias_bufs;
     std::unordered_map<uint64_t, VkDeviceSize> mem_alias_sizes;
     std::unordered_map<uint64_t, uint64_t> mem_ded_buf_id;
@@ -810,7 +847,7 @@ struct VkReplayEngine {
     DECL_VK(EnumerateDeviceExtensionProperties); DECL_VK(CreateDevice); DECL_VK(DestroyDevice);
     DECL_VK(GetDeviceQueue); DECL_VK(QueueSubmit); DECL_VK(QueueSubmit2); DECL_VK(QueueBindSparse); DECL_VK(QueueWaitIdle); DECL_VK(DeviceWaitIdle);
     DECL_VK(CreateFence); DECL_VK(DestroyFence); DECL_VK(WaitForFences); DECL_VK(ResetFences); DECL_VK(GetFenceStatus);
-    DECL_VK(CreateSemaphore); DECL_VK(DestroySemaphore); DECL_VK(SignalSemaphore); DECL_VK(WaitSemaphores);
+    DECL_VK(CreateSemaphore); DECL_VK(DestroySemaphore); DECL_VK(SignalSemaphore); DECL_VK(WaitSemaphores); DECL_VK(GetSemaphoreCounterValue);
     DECL_VK(CreateCommandPool); DECL_VK(DestroyCommandPool); DECL_VK(ResetCommandPool); DECL_VK(AllocateCommandBuffers);
     DECL_VK(ResetCommandBuffer); DECL_VK(BeginCommandBuffer); DECL_VK(EndCommandBuffer);
     DECL_VK(AllocateMemory); DECL_VK(FreeMemory); DECL_VK(MapMemory); DECL_VK(UnmapMemory);
@@ -1503,9 +1540,10 @@ struct VkReplayEngine {
         LOAD_D(DestroyDevice); LOAD_D(GetDeviceQueue); LOAD_D(QueueSubmit); LOAD_D(QueueSubmit2); LOAD_D(QueueBindSparse); LOAD_D(QueueWaitIdle); LOAD_D(DeviceWaitIdle);
         if (!QueueSubmit2) QueueSubmit2 = (PFN_vkQueueSubmit2)gdpa(dev, "vkQueueSubmit2KHR");
         LOAD_D(CreateFence); LOAD_D(DestroyFence); LOAD_D(WaitForFences); LOAD_D(ResetFences); LOAD_D(GetFenceStatus);
-        LOAD_D(CreateSemaphore); LOAD_D(DestroySemaphore); LOAD_D(SignalSemaphore); LOAD_D(WaitSemaphores);
+        LOAD_D(CreateSemaphore); LOAD_D(DestroySemaphore); LOAD_D(SignalSemaphore); LOAD_D(WaitSemaphores); LOAD_D(GetSemaphoreCounterValue);
         if (!SignalSemaphore) SignalSemaphore = (PFN_vkSignalSemaphore)gdpa(dev, "vkSignalSemaphoreKHR");
         if (!WaitSemaphores) WaitSemaphores = (PFN_vkWaitSemaphores)gdpa(dev, "vkWaitSemaphoresKHR");
+        if (!GetSemaphoreCounterValue) GetSemaphoreCounterValue = (PFN_vkGetSemaphoreCounterValue)gdpa(dev, "vkGetSemaphoreCounterValueKHR");
         LOAD_D(CreateCommandPool); LOAD_D(DestroyCommandPool); LOAD_D(ResetCommandPool); LOAD_D(AllocateCommandBuffers);
         LOAD_D(ResetCommandBuffer); LOAD_D(BeginCommandBuffer); LOAD_D(EndCommandBuffer);
         LOAD_D(AllocateMemory); LOAD_D(FreeMemory); LOAD_D(MapMemory); LOAD_D(UnmapMemory);
@@ -1694,7 +1732,7 @@ struct VkReplayEngine {
 
     bool has_gpu_work_inflight() const {
         if (sync_mode) return cb_used > 0;
-        if (slots[cur_slot].cb_used > 0 || !pending_upds.empty() || !pending_qresets.empty()) return true;
+        if (slots[cur_slot].cb_used > 0 || !pending_upds.empty() || !pending_copy_groups.empty() || !pending_qresets.empty()) return true;
         for (size_t s = 0; s < NUM_SLOTS; ++s) {
             if (slots[s].in_flight || mq_present_inflight[s]) return true;
         }
@@ -1702,6 +1740,130 @@ struct VkReplayEngine {
             for (int l = 0; l < 4; ++l) if (!mq_inflight[l].empty()) return true;
         }
         return false;
+    }
+
+    bool ensure_staging_ring() {
+        if (staging_ring_ptr) return true;
+        if (staging_ring_failed || !CreateBuffer || !AllocateMemory || !BindBufferMemory || !MapMemory || !CmdCopyBuffer) {
+            staging_ring_failed = true;
+            return false;
+        }
+        constexpr uint64_t kCap = 64ull * 1024ull * 1024ull;
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, kCap,
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+        if (CreateBuffer(dev, &bci, nullptr, &staging_ring_buf) != VK_SUCCESS || !staging_ring_buf) {
+            staging_ring_failed = true;
+            return false;
+        }
+        VkMemoryRequirements mr{};
+        GetBufferMemoryRequirements(dev, staging_ring_buf, &mr);
+        uint32_t mti = find_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mti};
+        if (AllocateMemory(dev, &mai, nullptr, &staging_ring_mem) != VK_SUCCESS || !staging_ring_mem ||
+            BindBufferMemory(dev, staging_ring_buf, staging_ring_mem, 0) != VK_SUCCESS) {
+            if (staging_ring_buf) { DestroyBuffer(dev, staging_ring_buf, nullptr); staging_ring_buf = VK_NULL_HANDLE; }
+            if (staging_ring_mem) { FreeMemory(dev, staging_ring_mem, nullptr); staging_ring_mem = VK_NULL_HANDLE; }
+            staging_ring_failed = true;
+            return false;
+        }
+        void* ptr = nullptr;
+        if (MapMemory(dev, staging_ring_mem, 0, kCap, 0, &ptr) != VK_SUCCESS || !ptr) {
+            DestroyBuffer(dev, staging_ring_buf, nullptr); staging_ring_buf = VK_NULL_HANDLE;
+            FreeMemory(dev, staging_ring_mem, nullptr); staging_ring_mem = VK_NULL_HANDLE;
+            staging_ring_failed = true;
+            return false;
+        }
+        staging_ring_ptr = reinterpret_cast<uint8_t*>(ptr);
+        staging_ring_cap = kCap;
+        staging_head = 0;
+        staging_tail = 0;
+        return true;
+    }
+
+    void reclaim_staging_ring() {
+        if (staging_inflight.empty()) {
+            if (!has_staging_in_batch) { staging_head = 0; staging_tail = 0; }
+            return;
+        }
+        if (upload_sem && GetSemaphoreCounterValue) {
+            uint64_t done_val = 0;
+            if (GetSemaphoreCounterValue(dev, upload_sem, &done_val) == VK_SUCCESS) {
+                while (!staging_inflight.empty() && staging_inflight.front().sem_val <= done_val) {
+                    staging_tail = staging_inflight.front().new_tail;
+                    staging_inflight.pop_front();
+                }
+                if (staging_inflight.empty() && !has_staging_in_batch) {
+                    staging_head = 0;
+                    staging_tail = 0;
+                }
+            }
+        }
+    }
+
+    bool alloc_staging_slice(size_t bytes, uint64_t& out_off) {
+        if (bytes == 0 || !seen_mq || !upload_sem || !ensure_staging_ring()) return false;
+        const uint64_t need = (static_cast<uint64_t>(bytes) + 15ull) & ~15ull;
+        if (need > staging_ring_cap / 2ull) return false;
+        reclaim_staging_ring();
+        for (int iter = 0; iter < 64 && !device_lost; ++iter) {
+            if (staging_inflight.empty() && !has_staging_in_batch) {
+                staging_head = 0;
+                staging_tail = 0;
+            }
+            if (staging_head >= staging_tail) {
+                if (staging_ring_cap - staging_head >= need && (staging_head + need < staging_ring_cap || staging_tail > 0)) {
+                    out_off = staging_head;
+                    staging_head += need;
+                    return true;
+                }
+                if (staging_tail > need) {
+                    out_off = 0;
+                    staging_head = need;
+                    return true;
+                }
+            } else {
+                if (staging_tail - staging_head > need) {
+                    out_off = staging_head;
+                    staging_head += need;
+                    return true;
+                }
+            }
+            if (has_staging_in_batch) {
+                flush_mq_uploads();
+                reclaim_staging_ring();
+                continue;
+            }
+            if (!staging_inflight.empty()) {
+                uint64_t wv = staging_inflight.front().sem_val;
+                auto wt0 = std::chrono::steady_clock::now();
+                if (WaitSemaphores && upload_sem) {
+                    VkSemaphoreWaitInfo swi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &upload_sem, &wv};
+                    WaitSemaphores(dev, &swi, UINT64_MAX);
+                } else {
+                    QueueWaitIdle(q_slots[3]);
+                }
+                prof_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wt0).count();
+                staging_tail = staging_inflight.front().new_tail;
+                staging_inflight.pop_front();
+                reclaim_staging_ring();
+                continue;
+            }
+            break;
+        }
+        return false;
+    }
+
+    void ensure_lazy_retire_for_hazard() {
+        if (!pending_lazy_retire || sync_mode || !seen_mq) return;
+        pending_lazy_retire = false;
+        // Always retire F-1 before mutating shared global descriptor heaps or object lifecycles
+        // (prevents WAR hazards against F-1's reads of older descriptor slots), while STILL overlapping
+        // F's frame prefetch and UPLOAD_BATCH staging memcpy with F-1's GPU execution!
+        size_t target_slot = (cur_slot + NUM_SLOTS - 1u) % NUM_SLOTS;
+        if (mq_present_inflight[target_slot]) {
+            stat_drain_frame++;
+            retire_slot(target_slot);
+        }
     }
 
     void exec_destroys(DeferredDestroys& d) {
@@ -1835,9 +1997,19 @@ struct VkReplayEngine {
     }
 
     void flush_mq_uploads() {
-        if (pending_upds.empty() && pending_qresets.empty()) return;
-        if (device_lost) { pending_upds.clear(); pending_upd_bytes.clear(); pending_qresets.clear(); return; }
+        if (pending_upds.empty() && pending_copy_groups.empty() && pending_qresets.empty()) return;
+        if (device_lost) {
+            pending_upds.clear(); pending_upd_bytes.clear();
+            pending_copy_groups.clear(); pending_qresets.clear();
+            has_staging_in_batch = false; pending_war_lane_mask = 0u;
+            return;
+        }
         static bool war_sync = (getenv("SMRAST_MQ_WAR_SYNC") == nullptr || atoi(getenv("SMRAST_MQ_WAR_SYNC")) != 0);
+        const bool had_staging = has_staging_in_batch;
+        const uint64_t batch_staging_end = staging_head;
+        has_staging_in_batch = false;
+        pending_war_lane_mask = 0u;
+
         MqExecSlot ms = acquire_mq_slot(3u, 1u);
         if (ms.cbs.empty()) return;
         VkCommandBuffer cb = ms.cbs[0];
@@ -1888,6 +2060,9 @@ struct VkReplayEngine {
         }
         prof_submit_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - st0).count();
         stat_batches_submitted++;
+        if (had_staging) {
+            staging_inflight.push_back({next_val, batch_staging_end});
+        }
         if (sr != VK_SUCCESS) {
             stat_submit_fail++;
             if (sr == VK_ERROR_DEVICE_LOST) device_lost = true;
@@ -1899,6 +2074,10 @@ struct VkReplayEngine {
     void submit_mq_upload_cmd(Fn&& fn) {
         if (device_lost) return;
         static bool war_sync = (getenv("SMRAST_MQ_WAR_SYNC") == nullptr || atoi(getenv("SMRAST_MQ_WAR_SYNC")) != 0);
+        const bool had_staging = has_staging_in_batch;
+        const uint64_t batch_staging_end = staging_head;
+        has_staging_in_batch = false;
+        pending_war_lane_mask = 0u;
         MqExecSlot ms = acquire_mq_slot(3u, 1u);
         if (ms.cbs.empty()) return;
         VkCommandBuffer cb = ms.cbs[0];
@@ -1946,6 +2125,9 @@ struct VkReplayEngine {
                 wcnt, wcnt ? w_sems : nullptr, wcnt ? w_stages : nullptr,
                 1, &cb, upload_sem ? 1u : 0u, upload_sem ? &upload_sem : nullptr};
             sr = QueueSubmit(q_slots[3], 1, &si, ms.fence);
+        }
+        if (had_staging) {
+            staging_inflight.push_back({next_val, batch_staging_end});
         }
         if (sr != VK_SUCCESS) {
             stat_submit_fail++;
@@ -2031,7 +2213,7 @@ struct VkReplayEngine {
             }
             pending_qresets.clear();
         }
-        if (pending_upds.empty()) return;
+        if (pending_upds.empty() && pending_copy_groups.empty()) return;
         // 1. Pre-update barrier: finish all prior reads/writes on destination buffers
         VkMemoryBarrier pre_mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
             VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
@@ -2041,7 +2223,33 @@ struct VkReplayEngine {
             VK_PIPELINE_STAGE_TRANSFER_BIT,
             0, 1, &pre_mb, 0, nullptr, 0, nullptr);
 
-        // 2. Emit vkCmdUpdateBuffer in 64 KB chunks (zero extra VkDeviceMemory allocation!)
+        // 2a. Fast batched vkCmdCopyBuffer from persistent 64 MB staging ring (v4.2 compiled & large uploads)
+        if (!pending_copy_groups.empty() && staging_ring_buf && CmdCopyBuffer) {
+            std::unordered_set<VkBuffer> written_dsts;
+            written_dsts.reserve(pending_copy_groups.size());
+            for (size_t gi = 0; gi < pending_copy_groups.size(); ++gi) {
+                const auto& grp = pending_copy_groups[gi];
+                if (!grp.dst || grp.regions.empty()) continue;
+                if (gi > 0 && (!grp.disjoint || written_dsts.count(grp.dst) != 0)) {
+                    VkMemoryBarrier waw{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
+                    CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                       0, 1, &waw, 0, nullptr, 0, nullptr);
+                    written_dsts.clear();
+                }
+                CmdCopyBuffer(cb, staging_ring_buf, grp.dst, static_cast<uint32_t>(grp.regions.size()), grp.regions.data());
+                written_dsts.insert(grp.dst);
+            }
+            if (!pending_upds.empty()) {
+                VkMemoryBarrier waw{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
+                CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   0, 1, &waw, 0, nullptr, 0, nullptr);
+            }
+            pending_copy_groups.clear();
+        }
+
+        // 2b. Legacy inline vkCmdUpdateBuffer path (raw uncompiled traces / fallback)
         // Track written ranges per buffer within this batch so overlapping writes get a WAW barrier.
         std::vector<std::pair<VkDeviceSize, VkDeviceSize>> cur_ranges;
         VkBuffer cur_dst = VK_NULL_HANDLE;
@@ -2156,6 +2364,12 @@ struct VkReplayEngine {
                 }
             }
             for (uint8_t l = 0; l < 4u; ++l) reap_mq_slot(l);
+            staging_inflight.clear();
+            staging_head = 0;
+            staging_tail = 0;
+            has_staging_in_batch = false;
+            pending_war_lane_mask = 0u;
+            pending_lazy_retire = false;
             for (size_t s = 0; s < NUM_SLOTS; ++s) {
                 if (mq_present_inflight[s] && !device_lost && mq_present_fences[s]) {
                     ResetFences(dev, 1, &mq_present_fences[s]);
@@ -2313,10 +2527,41 @@ struct VkReplayEngine {
             }
             return;
         }
-        // Pipelined GPU inline vkCmdUpdateBuffer for <= 256 KB updates (zero extra VkDeviceMemory!)
-        // If pending_upd_bytes nears 4 MB, flush an async transfer CB with ZERO CPU wait!
-        VkBuffer alias = (len <= 256ull * 1024ull) ? ensure_mem_alias_buf(mid) : VK_NULL_HANDLE;
+        // Fast-path: persistent 64 MB staging ring + batched vkCmdCopyBuffer (handles ANY size up to 32 MB with zero drain!)
+        VkBuffer alias = ensure_mem_alias_buf(mid);
         auto asit = mem_alias_sizes.find(mid);
+        if (seen_mq && alias && asit != mem_alias_sizes.end() && off + len <= asit->second && off + len <= mem_sizes[mid] && CmdCopyBuffer) {
+            uint64_t ring_off = 0;
+            if (alloc_staging_slice(len, ring_off)) {
+                uint8_t* dst_p = staging_ring_ptr + ring_off;
+                std::memcpy(dst_p, src, len);
+                if (!bda_ranges.empty()) relocate_bda_bytes(dst_p, len);
+                if (!sbt_remap.empty()) patch_sbt_handles(dst_p, len);
+                if (!pending_copy_groups.empty() && pending_copy_groups.back().dst == alias &&
+                    !pending_copy_groups.back().disjoint && pending_copy_groups.back().regions.size() < 256u) {
+                    // Check overlap with last group's regions only if small; if overlapping, start a new group for WAW barrier
+                    bool ovl = false;
+                    for (const auto& r : pending_copy_groups.back().regions) {
+                        if (off < r.dstOffset + r.size && (off + len) > r.dstOffset) { ovl = true; break; }
+                    }
+                    if (!ovl) {
+                        pending_copy_groups.back().regions.push_back({ring_off, (VkDeviceSize)off, (VkDeviceSize)len});
+                    } else {
+                        pending_copy_groups.push_back({alias, {{ring_off, (VkDeviceSize)off, (VkDeviceSize)len}}, false});
+                    }
+                } else {
+                    pending_copy_groups.push_back({alias, {{ring_off, (VkDeviceSize)off, (VkDeviceSize)len}}, false});
+                }
+                has_staging_in_batch = true;
+                pending_war_lane_mask = 0x7u;
+                stat_staging_copies++;
+                stat_staging_bytes += len;
+                return;
+            }
+        }
+        // Fallback: Pipelined GPU inline vkCmdUpdateBuffer for <= 256 KB updates (zero extra VkDeviceMemory!)
+        // If pending_upd_bytes nears 4 MB, flush an async transfer CB with ZERO CPU wait!
+        if (len > 256ull * 1024ull) alias = VK_NULL_HANDLE;
         uint64_t a_off = off & ~3ull;
         uint64_t a_end = (off + len + 3ull) & ~3ull;
         auto& sh = mem_shadows[mid];
@@ -3810,20 +4055,48 @@ struct VkReplayEngine {
                          const std::vector<SmClSemOp>& sigs) {
         if (device_lost) return;
         uint8_t lane = (qslot < 3u) ? qslot : 0u;
-        // Flush any pending host memory updates / query resets onto q_upload (q_slots[3])
-        flush_mq_uploads();
-        MqExecSlot ms = acquire_mq_slot(lane, cb_blobs.size());
+        // Pure single-queue DX11-style inline upload fast-path:
+        // When only lane 0 has ever been used (e.g., --flatten-single-queue compiled traces),
+        // record pending staging copies directly into the leading CB on q_slots[0] — ZERO q_slots[3]
+        // queue switch and ZERO cross-queue timeline semaphore wait/signal!
+        const bool has_pending_pre = (!pending_upds.empty() || !pending_copy_groups.empty() || !pending_qresets.empty());
+        const bool inline_pre_q0 = (lane == 0u && has_pending_pre &&
+                                    lane_done_val[1] == 0 && lane_done_val[2] == 0 &&
+                                    mq_inflight[1].empty() && mq_inflight[2].empty() && mq_inflight[3].empty());
+        bool inline_had_staging = false;
+        uint64_t inline_staging_end = 0;
+        if (!inline_pre_q0) {
+            // Multi-queue path: flush pending uploads onto q_upload (q_slots[3])
+            flush_mq_uploads();
+        } else {
+            inline_had_staging = has_staging_in_batch;
+            inline_staging_end = staging_head;
+            has_staging_in_batch = false;
+            pending_war_lane_mask = 0u;
+        }
+        const size_t pre_cnt = inline_pre_q0 ? 1u : 0u;
+        MqExecSlot ms = acquire_mq_slot(lane, cb_blobs.size() + pre_cnt);
         std::vector<VkCommandBuffer> rec_cbs;
-        rec_cbs.reserve(cb_blobs.size());
-        for (size_t i = 0; i < cb_blobs.size() && i < ms.cbs.size(); ++i) {
+        rec_cbs.reserve(cb_blobs.size() + pre_cnt);
+        if (inline_pre_q0 && !ms.cbs.empty()) {
+            VkCommandBuffer pcb = ms.cbs[0];
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+            BeginCommandBuffer(pcb, &bi);
+            emit_pending_preamble(pcb);
+            EndCommandBuffer(pcb);
+            rec_cbs.push_back(pcb);
+        }
+        for (size_t i = 0; i < cb_blobs.size() && (i + pre_cnt) < ms.cbs.size(); ++i) {
             if (cb_blobs[i]) {
-                record_cb_blob_into(ms.cbs[i], *cb_blobs[i], false);
-                rec_cbs.push_back(ms.cbs[i]);
+                record_cb_blob_into(ms.cbs[i + pre_cnt], *cb_blobs[i], false);
+                rec_cbs.push_back(ms.cbs[i + pre_cnt]);
             }
         }
         auto st0 = std::chrono::steady_clock::now();
         VkResult sr = VK_SUCCESS;
         uint64_t my_lane_val = lane_done_sem[lane] ? ++lane_done_val[lane] : 0ull;
+        uint64_t inline_upload_val = (inline_had_staging && upload_sem) ? ++upload_sem_val : 0ull;
+        if (inline_upload_val > 0) last_upload_waited[0] = inline_upload_val;
         if (QueueSubmit2) {
             std::vector<VkSemaphoreSubmitInfo> w_infos;
             w_infos.reserve(waits.size() + 1);
@@ -3840,9 +4113,12 @@ struct VkReplayEngine {
                 cb_infos[i] = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, rec_cbs[i], 0};
             }
             std::vector<VkSemaphoreSubmitInfo> s_infos;
-            s_infos.reserve(sigs.size() + 1);
+            s_infos.reserve(sigs.size() + 2);
             if (lane_done_sem[lane] && my_lane_val > 0) {
                 s_infos.push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, lane_done_sem[lane], my_lane_val, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0});
+            }
+            if (inline_upload_val > 0) {
+                s_infos.push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, upload_sem, inline_upload_val, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0});
             }
             for (const auto& sg : sigs) {
                 VkSemaphore s = lookup(sems, sg.sem_id);
@@ -3873,6 +4149,9 @@ struct VkReplayEngine {
             if (lane_done_sem[lane] && my_lane_val > 0) {
                 s_sems.push_back(lane_done_sem[lane]); s_vals.push_back(my_lane_val);
             }
+            if (inline_upload_val > 0) {
+                s_sems.push_back(upload_sem); s_vals.push_back(inline_upload_val);
+            }
             for (const auto& sg : sigs) {
                 VkSemaphore s = lookup(sems, sg.sem_id);
                 if (s) { s_sems.push_back(s); s_vals.push_back(sg.value); }
@@ -3889,6 +4168,9 @@ struct VkReplayEngine {
         prof_submit_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - st0).count();
         stat_mq_submits++;
         stat_batches_submitted++;
+        if (inline_upload_val > 0) {
+            staging_inflight.push_back({inline_upload_val, inline_staging_end});
+        }
         if (sr == VK_SUCCESS && my_lane_val > 0) {
             PendingDagNode node;
             node.lane = lane;
@@ -3972,6 +4254,7 @@ struct VkReplayEngine {
             switch (op) {
                 case SMCL_OP_ALLOC_MEM:
                 case SMCL_OP_ALLOC_MEM_V2: {
+                    ensure_lazy_retire_for_hazard();
                     uint64_t id = c.u64(), sz = c.u64();
                     uint32_t mti = c.u32(), hv = c.u32();
                     uint32_t alloc_flags = 0u;
@@ -4159,6 +4442,7 @@ struct VkReplayEngine {
                     break;
                 }
                 case SMCL_OP_FREE_MEM: {
+                    ensure_lazy_retire_for_hazard();
                     uint64_t id = c.u64();
                     auto old = mems.find(id);
                     if (old != mems.end()) {
@@ -4184,6 +4468,7 @@ struct VkReplayEngine {
                     break;
                 }
                 case SMCL_OP_DESTROY_OBJ: {
+                    ensure_lazy_retire_for_hazard();
                     uint8_t kind = c.u8();
                     uint64_t oid = c.u64();
                     stat_destroys++;
@@ -4381,6 +4666,7 @@ struct VkReplayEngine {
                 }
                 case SMCL_OP_CREATE_BUFFER:
                 case SMCL_OP_CREATE_BUFFER_V2: {
+                    ensure_lazy_retire_for_hazard();
                     uint64_t id = c.u64(), sz = c.u64();
                     uint32_t usage = c.u32(), sharing = c.u32();
                     (void)sharing;
@@ -5078,6 +5364,7 @@ struct VkReplayEngine {
                     break;
                 }
                 case SMCL_OP_UPDATE_DS: {
+                    ensure_lazy_retire_for_hazard();
                     auto dt0 = std::chrono::steady_clock::now();
                     uint32_t wc = c.u32();
                     scratch_ws.clear();
@@ -5198,10 +5485,11 @@ struct VkReplayEngine {
                     break;
                 }
                 case SMCL_OP_COPY_DS: {
+                    ensure_lazy_retire_for_hazard();
                     auto dt0 = std::chrono::steady_clock::now();
                     uint32_t cc = c.u32();
-                    std::vector<VkCopyDescriptorSet> cps;
-                    cps.reserve(cc);
+                    scratch_cps.clear();
+                    scratch_cps.reserve(cc);
                     bool need_drain_ds = false;
                     for (uint32_t i = 0; i < cc; ++i) {
                         VkCopyDescriptorSet cp{VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET};
@@ -5214,16 +5502,16 @@ struct VkReplayEngine {
                         cp.dstBinding = c.u32();
                         cp.dstArrayElement = c.u32();
                         cp.descriptorCount = c.u32();
-                        if (cp.srcSet && cp.dstSet && cp.descriptorCount > 0) cps.push_back(cp);
+                        if (cp.srcSet && cp.dstSet && cp.descriptorCount > 0) scratch_cps.push_back(cp);
                     }
                     static bool mq_sync_ds2 = (getenv("SMRAST_MQ_SYNC_DS") != nullptr && atoi(getenv("SMRAST_MQ_SYNC_DS")) != 0);
-                    if (seen_mq && mq_sync_ds2 && !cps.empty()) {
+                    if (seen_mq && mq_sync_ds2 && !scratch_cps.empty()) {
                         flush_mq_uploads();
                         wait_resolved_mq_lanes();
                     } else if (need_drain_ds && has_gpu_work_inflight()) {
                         stat_drain_ds++; drain_all_gpu();
                     }
-                    if (!cps.empty()) UpdateDescriptorSets(dev, 0, nullptr, (uint32_t)cps.size(), cps.data());
+                    if (!scratch_cps.empty()) UpdateDescriptorSets(dev, 0, nullptr, (uint32_t)scratch_cps.size(), scratch_cps.data());
                     prof_ds_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dt0).count();
                     break;
                 }
@@ -5684,6 +5972,7 @@ struct VkReplayEngine {
                     break;
                 }
                 case SMCL_OP_BIND_SPARSE_MQ: {
+                    ensure_lazy_retire_for_hazard();
                     seen_mq = true;
                     uint8_t qslot = c.u8();
                     uint8_t lane = (qslot < 3u) ? qslot : 0u;
@@ -5833,6 +6122,122 @@ struct VkReplayEngine {
                     }
                     break;
                 }
+                case SMCL_OP_UPLOAD_BATCH: {
+                    auto mt0 = std::chrono::steady_clock::now();
+                    uint8_t flags = c.u8();
+                    uint8_t war_mask = c.u8();
+                    (void)c.u8(); // pad
+                    uint32_t mcnt = c.u32();
+                    uint32_t total_payload = c.u32();
+                    if (!c.ok || mcnt > (c.len - c.off) / 12u) { c.ok = false; break; }
+                    struct SpanRec { uint64_t off; uint32_t len; };
+                    struct GrpRec { uint64_t mid; std::vector<SpanRec> spans; };
+                    std::vector<GrpRec> grps(mcnt);
+                    uint64_t total_spans = 0;
+                    for (uint32_t m = 0; m < mcnt && c.ok; ++m) {
+                        grps[m].mid = c.u64();
+                        uint32_t scnt = c.u32();
+                        grps[m].spans.resize(scnt);
+                        total_spans += scnt;
+                        for (uint32_t s = 0; s < scnt && c.ok; ++s) {
+                            grps[m].spans[s].off = c.u64();
+                            grps[m].spans[s].len = c.u32();
+                        }
+                    }
+                    const uint8_t* payload = c.bytes(total_payload);
+                    if (payload && total_payload > 0 && mcnt > 0) {
+                        static bool no_staging_ub = (getenv("SMRAST_PIPE_NO_STAGING") != nullptr && atoi(getenv("SMRAST_PIPE_NO_STAGING")) != 0);
+                        bool can_direct = (sync_mode || no_staging_ub || !has_gpu_work_inflight());
+                        bool used_ring = false;
+                        if (!can_direct && seen_mq && CmdCopyBuffer) {
+                            // Verify every group has a valid alias buffer & bounds before allocating ring slice
+                            bool all_alias_ok = true;
+                            std::vector<VkBuffer> aliases(mcnt, VK_NULL_HANDLE);
+                            for (uint32_t m = 0; m < mcnt; ++m) {
+                                uint64_t mid = grps[m].mid;
+                                VkBuffer ab = ensure_mem_alias_buf(mid);
+                                auto asit = mem_alias_sizes.find(mid);
+                                if (!ab || asit == mem_alias_sizes.end()) { all_alias_ok = false; break; }
+                                VkDeviceSize msz = std::min(asit->second, mem_sizes[mid]);
+                                for (const auto& sp : grps[m].spans) {
+                                    if (sp.off + sp.len > msz) { all_alias_ok = false; break; }
+                                }
+                                if (!all_alias_ok) break;
+                                aliases[m] = ab;
+                            }
+                            uint64_t ring_off = 0;
+                            if (all_alias_ok && alloc_staging_slice(total_payload, ring_off)) {
+                                uint8_t* dst_p = staging_ring_ptr + ring_off;
+                                std::memcpy(dst_p, payload, total_payload);
+                                if (!bda_ranges.empty()) relocate_bda_bytes(dst_p, total_payload);
+                                if (!sbt_remap.empty()) patch_sbt_handles(dst_p, total_payload);
+                                uint64_t p_off = 0;
+                                bool disjoint_flag = ((flags & 1u) != 0u);
+                                for (uint32_t m = 0; m < mcnt; ++m) {
+                                    PendingCopyGroup pcg;
+                                    pcg.dst = aliases[m];
+                                    pcg.disjoint = disjoint_flag;
+                                    pcg.regions.resize(grps[m].spans.size());
+                                    for (size_t s = 0; s < grps[m].spans.size(); ++s) {
+                                        pcg.regions[s] = {ring_off + p_off, (VkDeviceSize)grps[m].spans[s].off, (VkDeviceSize)grps[m].spans[s].len};
+                                        p_off += grps[m].spans[s].len;
+                                    }
+                                    pending_copy_groups.push_back(std::move(pcg));
+                                }
+                                has_staging_in_batch = true;
+                                pending_war_lane_mask |= (war_mask ? war_mask : 0x7u);
+                                stat_staging_copies += total_spans;
+                                stat_staging_bytes += total_payload;
+                                used_ring = true;
+                            }
+                        }
+                        if (!used_ring) {
+                            if (can_direct && seen_mq && (sync_mode || no_staging_ub)) {
+                                flush_mq_uploads();
+                                wait_resolved_mq_lanes();
+                            }
+                            uint64_t p_off = 0;
+                            for (uint32_t m = 0; m < mcnt; ++m) {
+                                uint64_t mid = grps[m].mid;
+                                auto pit = mapped_ptrs.find(mid);
+                                VkDeviceSize msz = mem_sizes.count(mid) ? mem_sizes[mid] : 0ull;
+                                for (const auto& sp : grps[m].spans) {
+                                    if (pit != mapped_ptrs.end() && sp.off + sp.len <= msz && p_off + sp.len <= total_payload) {
+                                        if (can_direct) {
+                                            if (!bda_ranges.empty() || !sbt_remap.empty()) {
+                                                std::vector<uint8_t> tmp(payload + p_off, payload + p_off + sp.len);
+                                                relocate_bda_bytes(tmp.data(), sp.len);
+                                                patch_sbt_handles(tmp.data(), sp.len);
+                                                std::memcpy(pit->second + sp.off, tmp.data(), sp.len);
+                                            } else {
+                                                std::memcpy(pit->second + sp.off, payload + p_off, sp.len);
+                                            }
+                                        } else {
+                                            auto& sh = mem_shadows[mid];
+                                            if (sh.size() < sp.off + sp.len) sh.resize((size_t)(sp.off + sp.len), 0u);
+                                            std::memcpy(sh.data() + sp.off, payload + p_off, sp.len);
+                                            apply_host_mem_write(mid, sp.off, payload + p_off, sp.len);
+                                        }
+                                    }
+                                    p_off += sp.len;
+                                }
+                            }
+                        }
+                    }
+                    prof_mem_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mt0).count();
+                    break;
+                }
+                case SMCL_OP_FRAME_PIPELINE_HINT: {
+                    (void)c.u8(); // flags
+                    (void)c.u8(); // pad
+                    uint16_t sdepth = 1u;
+                    c.pod(sdepth);
+                    (void)c.u32(); // reserved
+                    seen_compiled_hint = true;
+                    cur_frame_safe_depth = std::max<uint16_t>(1u, sdepth);
+                    pending_lazy_retire = true;
+                    break;
+                }
                 // Skip legacy summary-only telemetry opcodes cleanly
                 case SMCL_OP_COPY_BUF: { (void)c.u64(); (void)c.u64(); uint32_t rc = c.u32(); c.bytes(rc * 24); break; }
                 case SMCL_OP_COPY_BUF_TO_IMG: { (void)c.u64(); (void)c.u64(); uint32_t rc = c.u32(); c.bytes(rc * 20); break; }
@@ -5864,7 +6269,8 @@ struct VkReplayEngine {
                 if (sr == VK_SUCCESS) mq_present_inflight[cur_slot] = true;
                 else if (sr == VK_ERROR_DEVICE_LOST) device_lost = true;
             }
-            static bool mq_sync_frame = (getenv("SMRAST_MQ_SYNC_FRAME") == nullptr || atoi(getenv("SMRAST_MQ_SYNC_FRAME")) != 0);
+            const char* env_sync_frame = getenv("SMRAST_MQ_SYNC_FRAME");
+            bool mq_sync_frame = (env_sync_frame != nullptr) ? (atoi(env_sync_frame) != 0) : !seen_compiled_hint;
             if (mq_sync_frame) {
                 stat_drain_frame++;
                 retire_slot(cur_slot);
@@ -6422,6 +6828,39 @@ int main(int argc, char** argv) {
                 }
                 case SMCL_OP_PRESENT: c.bytes(20); st.presents++; break;
                 case SMCL_OP_PRESENT_V2: c.bytes(40); st.presents++; break;
+                case SMCL_OP_UPLOAD_BATCH: {
+                    (void)c.u8(); (void)c.u8(); (void)c.u8(); // flags, war_mask, pad
+                    uint32_t mcnt = c.u32(); uint32_t tpay = c.u32();
+                    if (!c.ok || mcnt > (c.len - c.off) / 12u) { c.ok = false; break; }
+                    struct VSpan { uint64_t off; uint32_t len; };
+                    struct VGrp { uint64_t mid; std::vector<VSpan> spans; };
+                    std::vector<VGrp> grps(mcnt);
+                    for (uint32_t m = 0; m < mcnt && c.ok; ++m) {
+                        grps[m].mid = c.u64();
+                        uint32_t scnt = c.u32();
+                        grps[m].spans.resize(scnt);
+                        st.buf_deltas += scnt;
+                        for (uint32_t s = 0; s < scnt && c.ok; ++s) {
+                            grps[m].spans[s].off = c.u64();
+                            grps[m].spans[s].len = c.u32();
+                        }
+                    }
+                    const uint8_t* ptr = c.bytes(tpay);
+                    st.buf_delta_bytes += tpay;
+                    if (verify_mem && ptr) {
+                        uint64_t poff = 0;
+                        for (const auto& g : grps) {
+                            auto& dst = vmem[g.mid];
+                            for (const auto& sp : g.spans) {
+                                if (dst.size() < sp.off + sp.len) dst.resize((size_t)(sp.off + sp.len));
+                                if (poff + sp.len <= tpay) std::memcpy(dst.data() + sp.off, ptr + poff, sp.len);
+                                poff += sp.len;
+                            }
+                        }
+                    }
+                    break;
+                }
+                case SMCL_OP_FRAME_PIPELINE_HINT: c.bytes(8); break;
                 case SMCL_OP_COPY_BUF: { (void)c.u64(); (void)c.u64(); uint32_t rc = c.u32(); c.bytes(rc * 24); st.copies++; break; }
                 case SMCL_OP_COPY_BUF_TO_IMG: { (void)c.u64(); (void)c.u64(); uint32_t rc = c.u32(); c.bytes(rc * 20); st.copies++; break; }
                 case SMCL_OP_BEGIN_RENDERING: c.bytes(12); st.rp_begins++; break;

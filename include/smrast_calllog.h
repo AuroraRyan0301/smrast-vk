@@ -86,6 +86,13 @@ enum SmClOp : uint8_t {
     SMCL_OP_HOST_SIGNAL_SEM     = 0x6C, // sem_id(u64), value(u64)
     SMCL_OP_SUBMIT_MQ           = 0x6D, // queue_slot(u8), wait_cnt(u32), [(sem,val,stage)*], cb_cnt(u32), [(h0,h1,len)*], sig_cnt(u32), [(sem,val,stage)*]
     SMCL_OP_BIND_SPARSE_MQ      = 0x6E, // queue_slot(u8), wait_cnt(u32), [(sem,val)*], sig_cnt(u32), [(sem,val)*], bind_sparse_info_cnt + payload
+
+    // .smcl v4.2 Offline Trace Compiler (DX12 -> DX11-style deterministic compiled fast-path opcodes)
+    // SMCL_OP_UPLOAD_BATCH: flags(u8), war_lane_mask(u8), pad(u8), mem_cnt(u32), total_payload(u32),
+    //   mem_cnt * { mem_id(u64), span_cnt(u32), span_cnt * { dst_off(u64), len(u32) } }, raw_payload[total_payload]
+    SMCL_OP_UPLOAD_BATCH        = 0x6F,
+    // SMCL_OP_FRAME_PIPELINE_HINT: flags(u8), pad(u8), safe_depth(u16), reserved(u32)
+    SMCL_OP_FRAME_PIPELINE_HINT = 0x70,
 };
 
 enum SmClDestroyKind : uint8_t {

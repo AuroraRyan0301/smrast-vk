@@ -1,0 +1,101 @@
+#include "smrast_trace_compiler.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+static void print_usage(const char* argv0) {
+    fprintf(stderr,
+            "Usage: %s <src_calllog_dir> <dst_calllog_dir> [options]\n"
+            "Offline DX12 -> DX11-style Trace Compiler (.smcl v4.1 -> v4.2 compiled fast-path)\n"
+            "Options:\n"
+            "  --coalesce-gap <bytes>     Merge nearby changed spans within N bytes (default: 0 = strict exact)\n"
+            "  --keep-large-pool-kb <KB>  Keep POOL_BLOB/CHUNKS_REF >= KB in pool/ to avoid duplication (default: 256)\n"
+            "  --no-mem-opt               Disable Pass 1 (memory write coalescing & XOR folding)\n"
+            "  --no-copy-ds-opt           Disable Pass 2 (descriptor state machine & CopyDS batching)\n"
+            "  --flatten-single-queue     Enable Pass 3 single-queue deterministic DAG flattening\n"
+            "  --zstd-level <1..19>       Zstd compression level for compiled frames (default: 3)\n"
+            "  --max-frames <N>           Compile only first N frames (default: 0 = all)\n",
+            argv0);
+}
+
+int main(int argc, char** argv) {
+    if (argc < 3) {
+        print_usage(argv[0]);
+        return 1;
+    }
+    SmTraceCompileOptions opts;
+    opts.src_dir = argv[1];
+    opts.dst_dir = argv[2];
+
+    for (int i = 3; i < argc; ++i) {
+        if (strcmp(argv[i], "--coalesce-gap") == 0 && i + 1 < argc) {
+            opts.coalesce_gap = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
+        } else if (strcmp(argv[i], "--keep-large-pool-kb") == 0 && i + 1 < argc) {
+            opts.keep_large_pool_kb = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
+        } else if (strcmp(argv[i], "--no-mem-opt") == 0) {
+            opts.optimize_mem = false;
+        } else if (strcmp(argv[i], "--no-copy-ds-opt") == 0) {
+            opts.optimize_copy_ds = false;
+        } else if (strcmp(argv[i], "--flatten-single-queue") == 0) {
+            opts.flatten_single_queue = true;
+        } else if (strcmp(argv[i], "--zstd-level") == 0 && i + 1 < argc) {
+            opts.zstd_level = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--max-frames") == 0 && i + 1 < argc) {
+            opts.max_frames = strtoull(argv[++i], nullptr, 10);
+        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            print_usage(argv[0]);
+            return 0;
+        } else {
+            fprintf(stderr, "Unknown option: %s\n", argv[i]);
+            print_usage(argv[0]);
+            return 1;
+        }
+    }
+
+    printf("[smrast_trace_compile] %s -> %s (gap=%uB, keep_pool=%uKB, mem_opt=%d, ds_opt=%d, flatten_sq=%d, zstd=%d)\n",
+           opts.src_dir.c_str(), opts.dst_dir.c_str(),
+           opts.coalesce_gap, opts.keep_large_pool_kb,
+           (int)opts.optimize_mem, (int)opts.optimize_copy_ds,
+           (int)opts.flatten_single_queue, opts.zstd_level);
+    fflush(stdout);
+
+    SmTraceCompileStats st{};
+    if (!sm_compile_trace_dir(opts, st)) {
+        fprintf(stderr, "[smrast_trace_compile] FAILED\n");
+        return 2;
+    }
+
+    const double mb = 1024.0 * 1024.0;
+    printf("\n=== SmRast Offline Trace Compiler Summary ===\n");
+    printf("  Frames compiled   : %llu (%.2f s, %.1f frames/s)\n",
+           static_cast<unsigned long long>(st.frames_compiled), st.elapsed_sec,
+           (st.elapsed_sec > 0.0) ? (static_cast<double>(st.frames_compiled) / st.elapsed_sec) : 0.0);
+    printf("  Raw frame bytes   : %.2f MB -> %.2f MB (%.1f%% reduction)\n",
+           static_cast<double>(st.src_raw_bytes) / mb, static_cast<double>(st.dst_raw_bytes) / mb,
+           st.src_raw_bytes ? (100.0 * (1.0 - static_cast<double>(st.dst_raw_bytes) / static_cast<double>(st.src_raw_bytes))) : 0.0);
+    printf("  Disk (.smcl.zst)  : %.2f MB -> %.2f MB (%.1f%% reduction, pool/ symlinked)\n",
+           static_cast<double>(st.src_disk_bytes) / mb, static_cast<double>(st.dst_disk_bytes) / mb,
+           st.src_disk_bytes ? (100.0 * (1.0 - static_cast<double>(st.dst_disk_bytes) / static_cast<double>(st.src_disk_bytes))) : 0.0);
+    printf("  Memory writes     : %llu ops (%llu XOR) -> %llu UPLOAD_BATCHes (%llu spans)\n",
+           static_cast<unsigned long long>(st.mem_writes_in),
+           static_cast<unsigned long long>(st.mem_xor_in),
+           static_cast<unsigned long long>(st.upload_batches_out),
+           static_cast<unsigned long long>(st.upload_spans_out));
+    printf("  Memory payload    : %.2f MB -> %.2f MB\n",
+           static_cast<double>(st.mem_bytes_in) / mb, static_cast<double>(st.upload_bytes_out) / mb);
+    printf("  CopyDS calls      : %llu ops -> %llu batched ops\n",
+           static_cast<unsigned long long>(st.copy_ds_ops_in),
+           static_cast<unsigned long long>(st.copy_ds_batches_out));
+    printf("  CopyDS entries    : %llu -> %llu (%llu no-op slots eliminated)\n",
+           static_cast<unsigned long long>(st.copy_ds_entries_in),
+           static_cast<unsigned long long>(st.copy_ds_entries_out),
+           static_cast<unsigned long long>(st.copy_ds_slots_noop));
+    printf("  Submits           : %llu total (%llu flattened to single-queue)\n",
+           static_cast<unsigned long long>(st.submits_in),
+           static_cast<unsigned long long>(st.submits_flattened));
+    printf("  Pipeline hints    : depth1=%llu, depth2+=%llu\n",
+           static_cast<unsigned long long>(st.frames_depth1),
+           static_cast<unsigned long long>(st.frames_depth2));
+    return 0;
+}

@@ -9,6 +9,7 @@
 #include "smrast_caps.h"
 #include "smrast_spirv_defs.h"
 #include "smrast_spirv_ir.h"
+#include "smrast_trace_compiler.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -1105,5 +1106,180 @@ TEST_CASE("smrast_spirv_defs & IR passes: exact Khronos opcode parity and passes
         CHECK(saw_sb_cap);
         CHECK(saw_nonwritable);
         CHECK(saw_sb_var);
+    }
+}
+
+// ============================================================================
+// 11. Offline Trace Compiler: Pass 1 (SmWriteCoalescer)
+// ============================================================================
+TEST_CASE("smrast_trace_opt: SmWriteCoalescer dead-write, XOR folding, and alignment") {
+    SUBCASE("intra-epoch overwrites, XOR folding, and no-op elimination") {
+        SmWriteCoalescer wc(0u); // strict exact zero-gap
+        wc.on_alloc_mem(0x1000ull, 4096ull);
+
+        const uint8_t d1[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+        const uint8_t d2[8] = {10, 20, 30, 40, 50, 60, 70, 80};
+        const uint8_t xr[4] = {0xFF, 0x00, 0x0F, 0xF0};
+
+        // Write d1, overwrite with d2, then XOR first 4 bytes in same epoch
+        wc.record_write(0x1000ull, 16, d1, 8, false);
+        wc.record_write(0x1000ull, 16, d2, 8, false);
+        wc.record_write(0x1000ull, 16, xr, 4, true);
+
+        SmUploadBatch batch;
+        CHECK(wc.flush_epoch(0x5u, batch));
+        CHECK_EQ(batch.war_lane_mask, 0x5u);
+        CHECK((batch.flags & SMCL_UPLOAD_FLAG_DISJOINT_ALIGNED) != 0u);
+        REQUIRE_EQ(batch.groups.size(), 1u);
+        CHECK_EQ(batch.groups[0].mem_id, 0x1000ull);
+        REQUIRE_EQ(batch.groups[0].spans.size(), 1u);
+        CHECK_EQ(batch.groups[0].spans[0].dst_off, 16ull);
+        CHECK_EQ(batch.groups[0].spans[0].len, 8u);
+        REQUIRE_EQ(batch.payload.size(), 8u);
+        CHECK_EQ(batch.payload[0], static_cast<uint8_t>(10 ^ 0xFF));
+        CHECK_EQ(batch.payload[1], static_cast<uint8_t>(20 ^ 0x00));
+        CHECK_EQ(batch.payload[2], static_cast<uint8_t>(30 ^ 0x0F));
+        CHECK_EQ(batch.payload[3], static_cast<uint8_t>(40 ^ 0xF0));
+        CHECK_EQ(batch.payload[4], 50u);
+        CHECK_EQ(batch.payload[7], 80u);
+
+        // Next epoch: writing identical bytes or XOR with 0 produces 0 output (100% no-op!)
+        wc.record_write(0x1000ull, 16, batch.payload.data(), 8, false);
+        const uint8_t z4[4] = {0, 0, 0, 0};
+        wc.record_write(0x1000ull, 16, z4, 4, true);
+        SmUploadBatch noop_batch;
+        CHECK_FALSE(wc.flush_epoch(0x7u, noop_batch));
+        CHECK_EQ(wc.stat_noop_epochs, 1ull);
+    }
+
+    SUBCASE("gap coalescing and binary SMCL_OP_UPLOAD_BATCH encoding") {
+        SmWriteCoalescer wc(64u);
+        wc.on_alloc_mem(0x2000ull, 4096ull);
+        const uint8_t a[4] = {0xAA, 0xBB, 0xCC, 0xDD};
+        const uint8_t b[4] = {0x11, 0x22, 0x33, 0x44};
+        const uint8_t c[4] = {0x55, 0x66, 0x77, 0x88};
+        wc.record_write(0x2000ull, 100, a, 4, false);
+        wc.record_write(0x2000ull, 140, b, 4, false); // gap 36 <= 64 -> coalesced!
+        wc.record_write(0x2000ull, 500, c, 4, false); // gap 356 > 64 -> separate span!
+
+        SmUploadBatch batch;
+        CHECK(wc.flush_epoch(0x1u, batch));
+        REQUIRE_EQ(batch.groups.size(), 1u);
+        REQUIRE_EQ(batch.groups[0].spans.size(), 2u);
+        CHECK_EQ(batch.groups[0].spans[0].dst_off, 100ull);
+        CHECK_EQ(batch.groups[0].spans[0].len, 44u);
+        CHECK_EQ(batch.groups[0].spans[1].dst_off, 500ull);
+        CHECK_EQ(batch.groups[0].spans[1].len, 4u);
+        CHECK_EQ(batch.payload.size(), 48u);
+
+        std::vector<uint8_t> bin;
+        sm_encode_upload_batch(batch, bin);
+        // Header(12) + 1 mem_group(8+4 + 2*12 = 36) + payload(48) = 96 bytes
+        CHECK_EQ(bin.size(), 96u);
+        CHECK_EQ(bin[0], SMCL_OP_UPLOAD_BATCH_CODE);
+    }
+}
+
+// ============================================================================
+// 12. Offline Trace Compiler: Pass 2 (SmDescStateTracker) & Pass 3 (Hazard)
+// ============================================================================
+TEST_CASE("smrast_trace_opt: SmDescStateTracker no-op, run-merge, RAW/WAR, ABA safety") {
+    SUBCASE("cross-frame no-op elimination and contiguous run coalescing") {
+        SmDescStateTracker ds;
+        std::vector<std::vector<SmCopyDsEntry>> out;
+
+        // Frame 1: 3 individual CopyDS calls forming a contiguous run (src 10..12 -> dst 100..102)
+        ds.begin_frame();
+        ds.record_copy({1, 0, 12, 2, 0, 102, 1}, out);
+        ds.record_copy({1, 0, 10, 2, 0, 100, 1}, out);
+        ds.record_copy({1, 0, 11, 2, 0, 101, 1}, out);
+        ds.flush_copies(out);
+        REQUIRE_EQ(out.size(), 1u);
+        REQUIRE_EQ(out[0].size(), 1u);
+        CHECK_EQ(out[0][0].src_elem, 10u);
+        CHECK_EQ(out[0][0].dst_elem, 100u);
+        CHECK_EQ(out[0][0].count, 3u);
+
+        // Frame 2: identical copies -> 100% eliminated as no-op!
+        out.clear();
+        ds.begin_frame();
+        ds.record_copy({1, 0, 10, 2, 0, 100, 3}, out);
+        ds.flush_copies(out);
+        CHECK(out.empty());
+        CHECK_EQ(ds.stat_copy_slots_noop, 3ull);
+
+        // Frame 3: mutate src slot 11 via UPDATE_DS -> ONLY slot 11->101 re-emits!
+        out.clear();
+        ds.begin_frame();
+        const uint8_t p1[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+        CHECK(ds.record_write_slot(1, 0, 11, p1, sizeof(p1)));
+        CHECK_FALSE(ds.record_write_slot(1, 0, 11, p1, sizeof(p1))); // duplicate write is no-op
+        ds.record_copy({1, 0, 10, 2, 0, 100, 3}, out);
+        ds.flush_copies(out);
+        REQUIRE_EQ(out.size(), 1u);
+        REQUIRE_EQ(out[0].size(), 1u);
+        CHECK_EQ(out[0][0].src_elem, 11u);
+        CHECK_EQ(out[0][0].dst_elem, 101u);
+        CHECK_EQ(out[0][0].count, 1u);
+    }
+
+    SUBCASE("intra-epoch RAW and WAR hazards force ordered sub-batch flushes") {
+        SmDescStateTracker ds;
+        std::vector<std::vector<SmCopyDsEntry>> out;
+
+        // RAW: (1,0,0) -> (2,0,0), then (2,0,0) -> (3,0,0)
+        ds.record_copy({1, 0, 0, 2, 0, 0, 1}, out);
+        ds.record_copy({2, 0, 0, 3, 0, 0, 1}, out);
+        ds.flush_copies(out);
+        REQUIRE_EQ(out.size(), 2u);
+        CHECK_EQ(out[0][0].dst_set, 2ull);
+        CHECK_EQ(out[1][0].dst_set, 3ull);
+
+        // WAR: (4,0,0) -> (5,0,0), then (6,0,0) -> (4,0,0)
+        out.clear();
+        ds.record_copy({4, 0, 0, 5, 0, 0, 1}, out);
+        ds.record_copy({6, 0, 0, 4, 0, 0, 1}, out);
+        ds.flush_copies(out);
+        REQUIRE_EQ(out.size(), 2u);
+        CHECK_EQ(out[0][0].dst_set, 5ull);
+        CHECK_EQ(out[1][0].dst_set, 4ull);
+    }
+
+    SUBCASE("handle generation prevents ABA false no-op after destroy+recreate") {
+        SmDescStateTracker ds;
+        CHECK_EQ(ds.handle_gen(1, 0xABCDull), 0ull);
+        ds.on_handle_event(1, 0xABCDull);
+        CHECK_EQ(ds.handle_gen(1, 0xABCDull), 1ull);
+        ds.on_handle_event(1, 0xABCDull);
+        CHECK_EQ(ds.handle_gen(1, 0xABCDull), 2ull);
+    }
+
+    SUBCASE("SmCrossFrameHazardTracker computes double-buffered depth=2 vs conflict depth=1") {
+        SmCrossFrameHazardTracker ht(2u);
+        std::unordered_set<uint64_t> halfA = {101, 102};
+        std::unordered_set<uint64_t> halfB = {201, 202};
+
+        auto h1 = ht.finish_frame(halfA, halfA, false);
+        CHECK_EQ(h1.safe_depth, 2u);
+        // Frame 2 touches disjoint halfB -> safe_depth=2 (can overlap with Frame 1!)
+        auto h2 = ht.finish_frame(halfB, halfB, false);
+        CHECK_EQ(h2.safe_depth, 2u);
+        CHECK_EQ(static_cast<unsigned>(h2.flags & SMCL_PIPE_HINT_DS_HAZARD_PREV1), 0u);
+        // Frame 3 wraps to halfA (disjoint from F2's halfB, overlaps F1's halfA -> safe_depth=2!)
+        auto h3 = ht.finish_frame(halfA, halfA, false);
+        CHECK_EQ(h3.safe_depth, 2u);
+        // Frame 4 mutates halfA again (overlaps F3's halfA -> MUST wait for F3 -> safe_depth=1!)
+        auto h4 = ht.finish_frame(halfA, halfA, false);
+        CHECK_EQ(h4.safe_depth, 1u);
+        CHECK((h4.flags & SMCL_PIPE_HINT_DS_HAZARD_PREV1) != 0u);
+        // Frame 5 has lifecycle op -> MUST wait for F4 -> safe_depth=1!
+        auto h5 = ht.finish_frame(halfB, halfB, true);
+        CHECK_EQ(h5.safe_depth, 1u);
+        CHECK((h5.flags & SMCL_PIPE_HINT_LIFECYCLE_OP) != 0u);
+
+        std::vector<uint8_t> hbin;
+        sm_encode_pipeline_hint(h4, hbin);
+        CHECK_EQ(hbin.size(), 9u);
+        CHECK_EQ(hbin[0], SMCL_OP_FRAME_PIPELINE_HINT_CODE);
     }
 }

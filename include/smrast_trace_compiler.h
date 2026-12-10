@@ -1,0 +1,257 @@
+#pragma once
+#include <cstdint>
+#include <cstddef>
+#include <string>
+#include <vector>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+
+// Offline DX12 -> DX11-style Trace Compiler (.smcl v4.1 -> v4.2 compiled fast-path)
+// Pure-logic optimization passes (SmWriteCoalescer, SmDescStateTracker, SmCrossFrameHazardTracker)
+// have zero Vulkan/zstd runtime dependency and are directly unit-tested under ASan/UBSan.
+
+static constexpr uint8_t SMCL_OP_UPLOAD_BATCH_CODE        = 0x6Fu;
+static constexpr uint8_t SMCL_OP_FRAME_PIPELINE_HINT_CODE = 0x70u;
+
+static constexpr uint8_t SMCL_UPLOAD_FLAG_DISJOINT_ALIGNED = 1u << 0;
+static constexpr uint8_t SMCL_UPLOAD_FLAG_WAR_FREE         = 1u << 1;
+
+static constexpr uint8_t SMCL_PIPE_HINT_DS_HAZARD_PREV1    = 1u << 0;
+static constexpr uint8_t SMCL_PIPE_HINT_LIFECYCLE_OP       = 1u << 1;
+static constexpr uint8_t SMCL_PIPE_HINT_WAR_FREE_MEM       = 1u << 2;
+
+struct SmUploadSpan {
+    uint64_t dst_off = 0;
+    uint32_t len = 0;
+};
+
+struct SmUploadMemGroup {
+    uint64_t mem_id = 0;
+    std::vector<SmUploadSpan> spans;
+};
+
+struct SmUploadBatch {
+    uint8_t flags = SMCL_UPLOAD_FLAG_DISJOINT_ALIGNED;
+    uint8_t war_lane_mask = 0x7u;
+    std::vector<SmUploadMemGroup> groups;
+    std::vector<uint8_t> payload; // contiguous bytes in exact (group, span) order
+};
+
+// Pass 1: Exact Shadow-Memory Write Coalescer, XOR Folder, and Dead/No-Op Byte Eliminator.
+// Tracks exact committed GPU-visible host memory per mem_id and emits minimal sorted,
+// strictly disjoint, 4-byte-aligned spans at each GPU consumption boundary (epoch).
+class SmWriteCoalescer {
+public:
+    explicit SmWriteCoalescer(uint32_t coalesce_gap_bytes = 256u)
+        : coalesce_gap_(coalesce_gap_bytes) {}
+
+    void set_coalesce_gap(uint32_t gap_bytes) { coalesce_gap_ = gap_bytes; }
+    uint32_t coalesce_gap() const { return coalesce_gap_; }
+
+    // Register allocation / free of a host-visible memory object.
+    void on_alloc_mem(uint64_t mem_id, uint64_t size_bytes);
+    void on_free_mem(uint64_t mem_id);
+
+    // Record a raw or XOR write within the current epoch.
+    void record_write(uint64_t mem_id, uint64_t off, const uint8_t* data, size_t len, bool is_xor);
+
+    // Update committed+staging shadow directly for a large pass-through pool write (caller must flush_epoch first).
+    void apply_external_committed_write(uint64_t mem_id, uint64_t off, const uint8_t* data, size_t len);
+
+    bool has_pending() const { return !dirty_mems_.empty(); }
+
+    // Flush all pending writes for the current epoch into a compact, sorted, disjoint batch.
+    // Returns false if all writes cancelled out (100% dead / no-op bytes).
+    bool flush_epoch(uint8_t war_lane_mask, SmUploadBatch& out_batch);
+
+    // Statistics
+    uint64_t stat_input_writes = 0;
+    uint64_t stat_input_xor_writes = 0;
+    uint64_t stat_input_bytes = 0;
+    uint64_t stat_output_batches = 0;
+    uint64_t stat_output_spans = 0;
+    uint64_t stat_output_bytes = 0;
+    uint64_t stat_noop_epochs = 0;
+
+private:
+    struct MemShadow {
+        uint64_t alloc_size = 0;
+        std::vector<uint8_t> committed;
+        std::vector<uint8_t> staging;
+        std::vector<std::pair<uint64_t, uint64_t>> dirty_ivs;
+        bool is_dirty = false;
+    };
+
+    uint32_t coalesce_gap_ = 256u;
+    std::unordered_map<uint64_t, MemShadow> mems_;
+    std::vector<uint64_t> dirty_mems_;
+};
+
+struct SmCopyDsEntry {
+    uint64_t src_set = 0;
+    uint32_t src_binding = 0;
+    uint32_t src_elem = 0;
+    uint64_t dst_set = 0;
+    uint32_t dst_binding = 0;
+    uint32_t dst_elem = 0;
+    uint32_t count = 0;
+};
+
+// Pass 2: Exact Handle-Generation-Aware Descriptor State Machine.
+// Eliminates provably redundant/no-op VkCopyDescriptorSet & VkWriteDescriptorSet writes,
+// preserves exact intra-epoch RAW/WAR ordering via sub-batch flushing, and coalesces
+// contiguous descriptor copies into maximal runs per epoch.
+class SmDescStateTracker {
+public:
+    // Handle lifecycle tracking (prevents ABA handle-reuse false no-op matches).
+    void on_handle_event(uint8_t kind, uint64_t handle_id);
+    uint64_t handle_gen(uint8_t kind, uint64_t handle_id) const;
+
+    void on_alloc_ds(uint64_t ds_id);
+    void on_destroy_ds(uint64_t ds_id);
+
+    // Record a single descriptor slot write (canonical payload bytes ALREADY include handle_gens).
+    // Returns true if the slot actually changed (write must be kept); false if 100% no-op.
+    // Caller MUST flush pending copies before calling record_write_slot if ordering matters.
+    bool record_write_slot(uint64_t ds_id, uint32_t binding, uint32_t elem,
+                           const uint8_t* canon_payload, size_t canon_len);
+
+    // Queue a CopyDescriptorSet operation into the current epoch's pending sub-batch.
+    // Automatically flushes into out_flushed_batches if an intra-epoch RAW/WAR hazard occurs.
+    void record_copy(const SmCopyDsEntry& entry,
+                     std::vector<std::vector<SmCopyDsEntry>>& out_flushed_batches);
+
+    // Flush any pending copies at an epoch / submit / UPDATE_DS / lifecycle boundary.
+    void flush_copies(std::vector<std::vector<SmCopyDsEntry>>& out_flushed_batches);
+
+    bool has_pending_copies() const { return !pending_dsts_.empty(); }
+
+    // Per-frame mutated descriptor tracking for Pass 3 (Cross-Frame Hazard Tracker).
+    void begin_frame();
+    const std::unordered_set<uint64_t>& frame_mutated_slots() const { return frame_mutated_; }
+    const std::unordered_set<uint64_t>& frame_touched_slots() const { return frame_touched_; }
+
+    // Statistics
+    uint64_t stat_copy_ops_in = 0;
+    uint64_t stat_copy_entries_in = 0;
+    uint64_t stat_copy_slots_in = 0;
+    uint64_t stat_copy_slots_overwritten = 0;
+    uint64_t stat_copy_slots_noop = 0;
+    uint64_t stat_copy_batches_out = 0;
+    uint64_t stat_copy_entries_out = 0;
+    uint64_t stat_copy_slots_out = 0;
+    uint64_t stat_write_slots_in = 0;
+    uint64_t stat_write_slots_noop = 0;
+
+private:
+    static inline uint64_t pack_be(uint32_t binding, uint32_t elem) {
+        return (static_cast<uint64_t>(binding) << 32) | static_cast<uint64_t>(elem);
+    }
+    static inline uint64_t slot_fingerprint(uint64_t ds_id, uint32_t binding, uint32_t elem) {
+        uint64_t h = ds_id * 0x9E3779B97F4A7C15ull;
+        h ^= (static_cast<uint64_t>(binding) << 32) | static_cast<uint64_t>(elem);
+        h ^= h >> 30;
+        h *= 0xBF58476D1CE4E5B9ull;
+        h ^= h >> 27;
+        h *= 0x94D049BB133111EBull;
+        return h ^ (h >> 31);
+    }
+
+    struct PendingCopy {
+        uint64_t src_set = 0;
+        uint32_t src_binding = 0;
+        uint32_t src_elem = 0;
+        uint64_t dst_set = 0;
+        uint32_t dst_binding = 0;
+        uint32_t dst_elem = 0;
+        uint64_t src_val_id = 0;
+    };
+
+    uint64_t get_or_init_committed(uint64_t ds_id, uint64_t be);
+    uint64_t intern_write_payload(const uint8_t* data, size_t len);
+
+    uint64_t next_val_id_ = 1;
+    // (kind << 56) ^ handle_id -> monotonic generation
+    std::unordered_map<uint64_t, uint64_t> handle_gens_;
+    // ds_id -> (pack_be(binding, elem) -> val_id)
+    std::unordered_map<uint64_t, std::unordered_map<uint64_t, uint64_t>> committed_;
+    // Canonical write payload bytes -> val_id
+    std::unordered_map<std::string, uint64_t> payload_intern_;
+
+    // Pending intra-epoch COPY_DS sub-batch:
+    // dst_ds -> (dst_be -> index into pending_list_)
+    std::unordered_map<uint64_t, std::unordered_map<uint64_t, size_t>> pending_dsts_;
+    // src_ds -> set of src_be read in current pending sub-batch
+    std::unordered_map<uint64_t, std::unordered_set<uint64_t>> pending_srcs_;
+    std::vector<PendingCopy> pending_list_;
+
+    // Per-frame slot fingerprints (mutated = actually changed, touched = written/copied)
+    std::unordered_set<uint64_t> frame_mutated_;
+    std::unordered_set<uint64_t> frame_touched_;
+};
+
+// Pass 3: Cross-Frame Pipeline Depth & Hazard Analyzer.
+// Computes exact safe_depth (1 or 2+) for each frame based on whether the current frame
+// mutates any descriptor slot touched by frame F-1 / F-2 or performs lifecycle ops.
+struct SmFramePipelineHint {
+    uint8_t flags = 0;
+    uint16_t safe_depth = 1;
+};
+
+class SmCrossFrameHazardTracker {
+public:
+    explicit SmCrossFrameHazardTracker(uint16_t max_depth = 2u) : max_depth_(max_depth) {}
+
+    SmFramePipelineHint finish_frame(const std::unordered_set<uint64_t>& mutated_slots,
+                                     const std::unordered_set<uint64_t>& touched_slots,
+                                     bool has_lifecycle_op);
+
+private:
+    uint16_t max_depth_ = 2u;
+    // Ring of recent frames' touched slot sets: history_[0] = F-1, history_[1] = F-2, ...
+    std::vector<std::unordered_set<uint64_t>> history_;
+};
+
+// Serialization helpers for SMCL_OP_UPLOAD_BATCH (0x6F) & SMCL_OP_FRAME_PIPELINE_HINT (0x70)
+void sm_encode_upload_batch(const SmUploadBatch& batch, std::vector<uint8_t>& out);
+void sm_encode_pipeline_hint(const SmFramePipelineHint& hint, std::vector<uint8_t>& out);
+
+// Full offline directory compiler options & stats
+struct SmTraceCompileOptions {
+    std::string src_dir;
+    std::string dst_dir;
+    uint32_t coalesce_gap = 0u;
+    uint32_t keep_large_pool_kb = 256u; // Keep POOL_BLOB_REF/CHUNKS_REF >= N KB to avoid duplicating static pool assets (0 = pack all)
+    bool optimize_mem = true;
+    bool optimize_copy_ds = true;
+    bool flatten_single_queue = false;
+    int zstd_level = 3;
+    uint64_t max_frames = 0; // 0 = all frames
+};
+
+struct SmTraceCompileStats {
+    uint64_t frames_compiled = 0;
+    uint64_t src_raw_bytes = 0;
+    uint64_t dst_raw_bytes = 0;
+    uint64_t src_disk_bytes = 0;
+    uint64_t dst_disk_bytes = 0;
+    uint64_t mem_writes_in = 0;
+    uint64_t mem_xor_in = 0;
+    uint64_t mem_bytes_in = 0;
+    uint64_t upload_batches_out = 0;
+    uint64_t upload_spans_out = 0;
+    uint64_t upload_bytes_out = 0;
+    uint64_t copy_ds_ops_in = 0;
+    uint64_t copy_ds_entries_in = 0;
+    uint64_t copy_ds_batches_out = 0;
+    uint64_t copy_ds_entries_out = 0;
+    uint64_t copy_ds_slots_noop = 0;
+    uint64_t submits_in = 0;
+    uint64_t submits_flattened = 0;
+    uint64_t frames_depth1 = 0;
+    uint64_t frames_depth2 = 0;
+    double elapsed_sec = 0.0;
+};
+
+bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats& out_stats);
