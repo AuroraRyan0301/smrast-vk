@@ -71,6 +71,9 @@ bool sm_asset_vk_format_block_info(uint32_t vk_format, uint32_t& block_w, uint32
 uint64_t sm_asset_hash_ib_slice_u16(const uint16_t* indices, uint32_t index_count);
 uint64_t sm_asset_hash_ib_slice_u32(const uint32_t* indices, uint32_t index_count);
 
+// Deterministic O(1)-bounded raw static geometry/groom buffer slice hash (size + head 4KB + tail 1KB).
+uint64_t sm_asset_hash_raw_buf(const uint8_t* src, size_t bytes);
+
 // Normalize raw asset path into canonical LOD-independent group key.
 std::string sm_asset_canonical_group(const std::string& raw_path);
 

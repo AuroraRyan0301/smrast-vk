@@ -150,6 +150,73 @@ SmSpirvAssetTexPatchResult sm_spirv_patch_fs_append_asset_mrt(std::vector<uint32
                                                               uint32_t out_asset_loc,
                                                               uint32_t out_draw_loc = 0xFFFFFFFFu);
 
+// ============================================================================
+// Universal GPU Render-Graph Shadow Taint Propagation (Zero Heuristics, BDA)
+//
+// Propagates SMAS01 static geometry/groom asset IDs across arbitrary multi-hop
+// Compute Simulation -> Vertex/Geometry Raster -> StorageImage/K-Buffer ->
+// Intermediate RenderTarget -> GBuffer Composite pipelines via fixed-address
+// PhysicalStorageBuffer (VK_KHR_buffer_device_address) shadow tables without
+// modifying any VkDescriptorSetLayout or VkPipelineLayout.
+// ============================================================================
+struct SmSpirvTaintPatchResult {
+    bool     patched          = false;
+    uint32_t loads_hooked     = 0u;
+    uint32_t stores_hooked    = 0u;
+};
+
+// Descriptor table entry encoding in `bda_ds_table[slot]`:
+//   0                 -> untracked / non-asset buffer
+//   0x80000000 | aid  -> static SMAS01 asset_id (directly from .forge/.pak)
+//   base_page (>= 1)  -> dynamic GPU buffer whose 4KB-page shadow starts at `bda_buf_pages[base_page + (byte_off >> 12)]`
+// Index 0 of `bda_buf_pages` is a reserved dummy sink word.
+SmSpirvTaintPatchResult sm_spirv_patch_cs_ssbo_taint(std::vector<uint32_t>& spv,
+                                                     uint64_t bda_ds_table,
+                                                     uint64_t bda_buf_pages,
+                                                     uint32_t ds_table_cap,
+                                                     uint32_t buf_pages_cap);
+
+SmSpirvTaintPatchResult sm_spirv_patch_vs_ssbo_taint(std::vector<uint32_t>& spv,
+                                                     uint64_t bda_ds_table,
+                                                     uint64_t bda_buf_pages,
+                                                     uint32_t ds_table_cap,
+                                                     uint32_t buf_pages_cap,
+                                                     uint32_t out_taint_loc);
+
+// Per-descriptor-slot 16-byte image shadow descriptor in `bda_img_lut[slot]`:
+//   { uint32_t base_word, uint32_t width, uint32_t height, uint32_t pad }
+// `base_word == 0` -> untracked image; `bda_img_prov[0]` is a reserved dummy sink word.
+// `bda_cur_out_rt` points to a single 16-byte descriptor for the active RP's target RT (updated inline via CmdUpdateBuffer).
+SmSpirvTaintPatchResult sm_spirv_patch_fs_rt_taint(std::vector<uint32_t>& spv,
+                                                   uint64_t bda_img_lut,
+                                                   uint64_t bda_img_prov,
+                                                   uint32_t img_lut_cap,
+                                                   uint32_t img_prov_words,
+                                                   uint32_t in_vs_taint_loc,
+                                                   uint64_t bda_cur_out_rt);
+
+// Exact pure-SPIR-V SSA descriptor-slot reflection for bindless SSBO & Dim2D Image accesses.
+// Traces every bindless OpAccessChain index back to PushConstant byte offset + constant delta
+// (or constant slot, or dynamic table base) so the replay taint manager resolves exact
+// read/write descriptor dependencies with zero false-positive cascades.
+struct SmSpirvDescRef {
+    uint32_t pc_byte_off = 0xFFFFFFFFu; // PushConstant byte offset, or 0xFFFFFFFFu for constant slot
+    uint32_t delta       = 0u;          // Constant slot or constant offset added to push constant
+    bool     is_dynamic  = false;       // True if runtime expression is added on top of pc[pc_byte_off] + delta
+    bool     is_write    = false;       // True for OpStore / OpImageWrite / OpImageTexelPointer
+    bool     is_image    = false;       // True for UniformConstant Dim2D image arrays; false for StorageBuffer arrays
+};
+
+struct SmSpirvTaintReflect {
+    std::vector<SmSpirvDescRef> refs;
+    bool has_ssbo_loads  = false;
+    bool has_ssbo_stores = false;
+    bool has_img_reads   = false;
+    bool has_img_writes  = false;
+};
+
+SmSpirvTaintReflect sm_spirv_reflect_taint_refs(const std::vector<uint32_t>& spv);
+
 // Transform Feedback (VK_EXT_transform_feedback) reflected output attribute descriptor.
 struct SmXfbAttr {
     uint32_t src_vec4 = 0u; // 0=gl_Position, 1+loc=varying loc

@@ -104,12 +104,20 @@ inline constexpr uint32_t OpImageQuerySize                       = 104u;
 inline constexpr uint32_t OpImageQueryLod                        = 105u;
 inline constexpr uint32_t OpImageQuerySamples                    = 107u;
 inline constexpr uint32_t OpConvertFToU                          = 109u;
+inline constexpr uint32_t OpConvertUToF                          = 112u;
+inline constexpr uint32_t OpUConvert                             = 113u;
+inline constexpr uint32_t OpConvertUToPtr                        = 120u;
 inline constexpr uint32_t OpBitcast                              = 124u;
 inline constexpr uint32_t OpIAdd                                 = 128u;
 inline constexpr uint32_t OpISub                                 = 130u;
+inline constexpr uint32_t OpIMul                                 = 132u;
+inline constexpr uint32_t OpFMul                                 = 133u;
+inline constexpr uint32_t OpLogicalAnd                           = 167u;
+inline constexpr uint32_t OpLogicalNot                           = 168u;
 inline constexpr uint32_t OpSelect                               = 169u;
 inline constexpr uint32_t OpIEqual                               = 170u;
 inline constexpr uint32_t OpINotEqual                            = 171u;
+inline constexpr uint32_t OpULessThan                            = 176u;
 inline constexpr uint32_t OpShiftRightLogical                    = 194u;
 inline constexpr uint32_t OpShiftLeftLogical                     = 196u;
 inline constexpr uint32_t OpBitwiseOr                            = 197u;
@@ -179,8 +187,13 @@ inline constexpr uint32_t StorageClassInput                      = 1u;
 inline constexpr uint32_t StorageClassUniform                    = 2u;
 inline constexpr uint32_t StorageClassOutput                     = 3u;
 inline constexpr uint32_t StorageClassWorkgroup                  = 4u;
+inline constexpr uint32_t StorageClassFunction                   = 7u;
 inline constexpr uint32_t StorageClassPushConstant               = 9u;
 inline constexpr uint32_t StorageClassStorageBuffer              = 12u;
+inline constexpr uint32_t StorageClassPhysicalStorageBuffer      = 5349u;
+
+inline constexpr uint32_t AddressingModelPhysicalStorageBuffer64 = 5348u;
+inline constexpr uint32_t MemoryAccessAlignedMask                = 0x2u;
 
 // =============================================================================
 // Decorations (SpvDecoration*)
@@ -188,11 +201,15 @@ inline constexpr uint32_t StorageClassStorageBuffer              = 12u;
 inline constexpr uint32_t DecorationSpecId                       = 1u;
 inline constexpr uint32_t DecorationBlock                        = 2u;
 inline constexpr uint32_t DecorationBufferBlock                  = 3u;
+inline constexpr uint32_t DecorationArrayStride                  = 6u;
 inline constexpr uint32_t DecorationBuiltIn                      = 11u;
+inline constexpr uint32_t DecorationFlat                         = 14u;
 inline constexpr uint32_t DecorationSample                       = 17u;
 inline constexpr uint32_t DecorationNonWritable                  = 24u;
 inline constexpr uint32_t DecorationLocation                     = 30u;
 inline constexpr uint32_t DecorationComponent                    = 31u;
+inline constexpr uint32_t DecorationBinding                      = 33u;
+inline constexpr uint32_t DecorationDescriptorSet                = 34u;
 inline constexpr uint32_t DecorationOffset                       = 35u;
 inline constexpr uint32_t DecorationXfbBuffer                    = 36u;
 inline constexpr uint32_t DecorationXfbStride                    = 37u;
@@ -213,6 +230,7 @@ inline constexpr uint32_t ExecutionModeFPFastMathDefault         = 6028u;
 // =============================================================================
 // Capabilities (SpvCapability*)
 // =============================================================================
+inline constexpr uint32_t CapInt64                               = 11u;
 inline constexpr uint32_t CapUniformBufferArrayDynamicIndexing    = 28u;
 inline constexpr uint32_t CapStorageBufferArrayDynamicIndexing    = 30u;
 inline constexpr uint32_t CapSampleRateShading                    = 35u;
@@ -222,6 +240,7 @@ inline constexpr uint32_t CapGroupNonUniformShuffle               = 65u;
 inline constexpr uint32_t CapQuadControlKHR                       = 5087u;
 inline constexpr uint32_t CapUniformBufferArrayNonUniformIndexing = 5306u;
 inline constexpr uint32_t CapStorageBufferArrayNonUniformIndexing = 5308u;
+inline constexpr uint32_t CapPhysicalStorageBufferAddresses       = 5347u;
 inline constexpr uint32_t CapCooperativeMatrixNV                  = 5357u;
 inline constexpr uint32_t CapExpectAssumeKHR                      = 5629u;
 inline constexpr uint32_t CapCooperativeMatrixKHR                 = 6022u;
@@ -238,6 +257,7 @@ inline constexpr uint32_t BuiltInCullDistance                    = 4u;
 inline constexpr uint32_t BuiltInPrimitiveId                     = 7u;
 inline constexpr uint32_t BuiltInLayer                           = 9u;
 inline constexpr uint32_t BuiltInViewportIndex                   = 10u;
+inline constexpr uint32_t BuiltInFragCoord                       = 15u;
 inline constexpr uint32_t BuiltInSampleId                        = 18u;
 inline constexpr uint32_t BuiltInSamplePosition                  = 19u;
 inline constexpr uint32_t BuiltInFragDepth                       = 22u;

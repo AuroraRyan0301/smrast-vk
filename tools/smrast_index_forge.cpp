@@ -255,6 +255,105 @@ struct ExtractedTexRec {
     std::vector<std::pair<uint64_t, uint32_t>> hashes; // (mip_hash, (mw<<16)|mh)
 };
 
+struct ExtractedGroomRec {
+    size_t toc_index = 0u;
+    uint64_t parent_fid = 0ull;
+    uint64_t groom_fid = 0ull;
+    uint32_t rtype = 0u;
+    uint32_t buf_bytes = 0u;
+    std::string bone_name;
+    uint64_t buf_hash = 0ull;
+};
+
+// Scan a decompressed Anvil v42 RawDataBlock for exact HairGroomData (0x2f4e7021) objects.
+// Verified byte-for-byte across all 14 AC Shadows Kyoto hair grooms in DataPC_boot*.forge:
+//   +0: u32 class_tag (0x2f4e7021)
+//   +4: u32 obj_bytes
+//   +8: u32 name_len + name_len obfuscated bytes + u16 (0x0100) + u64 groom_fid + u32 class_tag (0x2f4e7021)
+//   ... exact bone descriptor tag {02 00 f8 fb 00 00 00 00 10 4e 94 09}
+//   +12: u32 bone_len + bone_name[bone_len] + fixed 0x79 (121) bytes
+//   +0: u32 strand_buf_bytes + strand_buf[strand_buf_bytes]
+static void scan_anvil_hair_grooms(const uint8_t* blk, size_t blk_sz,
+                                   size_t toc_index, uint64_t parent_fid, uint32_t rtype,
+                                   std::vector<ExtractedGroomRec>& out_grooms) {
+    static const uint8_t kGroomTag[4] = {0x21u, 0x70u, 0x4eu, 0x2fu};
+    static const uint8_t kBoneTag[12] = {0x02u, 0x00u, 0xf8u, 0xfbu, 0x00u, 0x00u, 0x00u, 0x00u, 0x10u, 0x4eu, 0x94u, 0x09u};
+    if (blk_sz < 0x180u) return;
+
+    size_t pos = 0u;
+    while (pos + 0x180u <= blk_sz) {
+        const uint8_t* hit = static_cast<const uint8_t*>(std::memchr(blk + pos, 0x21, blk_sz - 0x180u - pos + 1u));
+        if (!hit) break;
+        const size_t p = static_cast<size_t>(hit - blk);
+        if (std::memcmp(hit, kGroomTag, 4u) != 0) {
+            pos = p + 1u;
+            continue;
+        }
+        const uint32_t obj_bytes = rd32(hit + 4u);
+        const uint32_t name_len  = rd32(hit + 8u);
+        if (obj_bytes < 0x140u || obj_bytes > blk_sz - p || name_len == 0u || name_len > 256u) {
+            pos = p + 4u;
+            continue;
+        }
+        const size_t fid_off = p + 12u + name_len + 2u;
+        if (fid_off + 12u > blk_sz || rd32(blk + fid_off + 8u) != 0x2f4e7021u) {
+            pos = p + 4u;
+            continue;
+        }
+        const uint64_t groom_fid = rd64(blk + fid_off);
+        // Locate exact bone descriptor tag within the fixed header window (+0x60..+0x140 after fid_off)
+        const size_t search_beg = fid_off + 12u;
+        const size_t search_end = std::min<size_t>(blk_sz, search_beg + 0x140u);
+        size_t bone_pos = 0u;
+        for (size_t s = search_beg; s + sizeof(kBoneTag) + 8u <= search_end; ++s) {
+            if (std::memcmp(blk + s, kBoneTag, sizeof(kBoneTag)) == 0) {
+                bone_pos = s;
+                break;
+            }
+        }
+        if (bone_pos == 0u) {
+            pos = p + 4u;
+            continue;
+        }
+        const uint32_t bone_len = rd32(blk + bone_pos + sizeof(kBoneTag));
+        if (bone_len == 0u || bone_len > 64u) {
+            pos = p + 4u;
+            continue;
+        }
+        const size_t bone_str_off = bone_pos + sizeof(kBoneTag) + 4u;
+        const size_t sz_off = bone_str_off + bone_len + 0x79u;
+        if (sz_off + 4u > blk_sz) {
+            pos = p + 4u;
+            continue;
+        }
+        const uint32_t strand_bytes = rd32(blk + sz_off);
+        const size_t data_off = sz_off + 4u;
+        if (strand_bytes < 64u || (strand_bytes % 12u) != 0u || data_off + strand_bytes > blk_sz) {
+            pos = p + 4u;
+            continue;
+        }
+        std::string bone;
+        bone.reserve(bone_len);
+        for (uint32_t bi = 0u; bi < bone_len; ++bi) {
+            unsigned char ch = blk[bone_str_off + bi];
+            bone.push_back((std::isalnum(ch) || ch == '_' || ch == '-') ? static_cast<char>(ch) : '_');
+        }
+        const uint64_t bh = sm_asset_hash_raw_buf(blk + data_off, strand_bytes);
+        if (bh != 0ull) {
+            ExtractedGroomRec gr{};
+            gr.toc_index = toc_index;
+            gr.parent_fid = parent_fid;
+            gr.groom_fid = groom_fid;
+            gr.rtype = rtype;
+            gr.buf_bytes = strand_bytes;
+            gr.bone_name = std::move(bone);
+            gr.buf_hash = bh;
+            out_grooms.push_back(std::move(gr));
+        }
+        pos = data_off + strand_bytes;
+    }
+}
+
 // Scan a decompressed Anvil v42 RawDataBlock for exact CompiledTextureData (0x13237fe9) objects.
 static void scan_anvil_compiled_textures(const uint8_t* blk, size_t blk_sz,
                                          size_t toc_index, uint64_t parent_fid, uint32_t rtype,
@@ -391,6 +490,7 @@ struct ForgeStats {
     uint64_t zero_inline_tex = 0ull;
     uint64_t tex_indexed = 0ull;
     uint64_t mip_hashes = 0ull;
+    uint64_t grooms_indexed = 0ull;
     std::map<uint32_t, UnknownFmtStat> unknown_fmts;
 };
 
@@ -475,6 +575,7 @@ static bool index_forge_v42(const std::string& forge_path, unsigned num_threads,
 
     struct WorkerOut {
         std::vector<ExtractedTexRec> recs;
+        std::vector<ExtractedGroomRec> grooms;
         std::map<uint32_t, UnknownFmtStat> unknown_fmts;
         uint64_t blocks_dec = 0ull;
         uint64_t blocks_fail = 0ull;
@@ -584,6 +685,7 @@ static bool index_forge_v42(const std::string& forge_path, unsigned num_threads,
                     wo.blocks_dec++;
                     scan_anvil_compiled_textures(blk_out.data(), total_uncomp, i, e.fid, e.rtype,
                                                  wo.recs, wo.unknown_fmts, wo.tex_headers, wo.zero_inline);
+                    scan_anvil_hair_grooms(blk_out.data(), total_uncomp, i, e.fid, e.rtype, wo.grooms);
                 } else {
                     wo.blocks_fail++;
                 }
@@ -598,8 +700,9 @@ static bool index_forge_v42(const std::string& forge_path, unsigned num_threads,
     for (auto& th : threads) th.join();
     close(fd);
 
-    // Deterministically merge worker results sorted by (toc_index, tex_fid)
+    // Deterministically merge worker results sorted by (toc_index, fid)
     std::vector<ExtractedTexRec> all_recs;
+    std::vector<ExtractedGroomRec> all_grooms;
     ForgeStats fs{};
     fs.toc_entries = entries.size();
     for (auto& wo : wouts) {
@@ -613,10 +716,15 @@ static bool index_forge_v42(const std::string& forge_path, unsigned num_threads,
             else dst.count += kv.second.count;
         }
         all_recs.insert(all_recs.end(), std::make_move_iterator(wo.recs.begin()), std::make_move_iterator(wo.recs.end()));
+        all_grooms.insert(all_grooms.end(), std::make_move_iterator(wo.grooms.begin()), std::make_move_iterator(wo.grooms.end()));
     }
     std::sort(all_recs.begin(), all_recs.end(), [](const ExtractedTexRec& a, const ExtractedTexRec& b) {
         if (a.toc_index != b.toc_index) return a.toc_index < b.toc_index;
         return a.tex_fid < b.tex_fid;
+    });
+    std::sort(all_grooms.begin(), all_grooms.end(), [](const ExtractedGroomRec& a, const ExtractedGroomRec& b) {
+        if (a.toc_index != b.toc_index) return a.toc_index < b.toc_index;
+        return a.groom_fid < b.groom_fid;
     });
 
     for (const auto& rec : all_recs) {
@@ -636,16 +744,29 @@ static bool index_forge_v42(const std::string& forge_path, unsigned num_threads,
         }
         fs.tex_indexed++;
     }
+    for (const auto& gr : all_grooms) {
+        char path_buf[256];
+        char grp_buf[64];
+        snprintf(path_buf, sizeof(path_buf), "%s/rtype_%08x/parent_%016llx/groom_%016llx_%s_%uB",
+                 forge_bn.c_str(), gr.rtype,
+                 static_cast<unsigned long long>(gr.parent_fid),
+                 static_cast<unsigned long long>(gr.groom_fid),
+                 gr.bone_name.c_str(), gr.buf_bytes);
+        snprintf(grp_buf, sizeof(grp_buf), "anvil_groom_%016llx", static_cast<unsigned long long>(gr.groom_fid));
+        const uint32_t aid = idx.add_asset(path_buf, grp_buf, gr.rtype, 0x2f4e7021u);
+        idx.add_ib_hash(gr.buf_hash, aid, gr.buf_bytes);
+        fs.grooms_indexed++;
+    }
 
-    printf("[smrast_index_forge] %-34s toc=%6llu dec=%6llu fail=%4llu hdrs=%6llu zero_inl=%5llu tex=%6llu mips=%7llu\n",
+    printf("[smrast_index_forge] %-34s toc=%6llu dec=%6llu fail=%4llu hdrs=%6llu tex=%6llu mips=%7llu grooms=%4llu\n",
            forge_bn.c_str(),
            static_cast<unsigned long long>(fs.toc_entries),
            static_cast<unsigned long long>(fs.blocks_decompressed),
            static_cast<unsigned long long>(fs.blocks_failed),
            static_cast<unsigned long long>(fs.tex_headers),
-           static_cast<unsigned long long>(fs.zero_inline_tex),
            static_cast<unsigned long long>(fs.tex_indexed),
-           static_cast<unsigned long long>(fs.mip_hashes));
+           static_cast<unsigned long long>(fs.mip_hashes),
+           static_cast<unsigned long long>(fs.grooms_indexed));
     fflush(stdout);
 
     totals.toc_entries += fs.toc_entries;
@@ -655,6 +776,7 @@ static bool index_forge_v42(const std::string& forge_path, unsigned num_threads,
     totals.zero_inline_tex += fs.zero_inline_tex;
     totals.tex_indexed += fs.tex_indexed;
     totals.mip_hashes += fs.mip_hashes;
+    totals.grooms_indexed += fs.grooms_indexed;
     for (const auto& kv : fs.unknown_fmts) {
         UnknownFmtStat& dst = totals.unknown_fmts[kv.first];
         if (dst.count == 0ull) dst = kv.second;

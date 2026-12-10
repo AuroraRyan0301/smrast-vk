@@ -1959,4 +1959,185 @@ TEST_CASE("Track B: O(1) SMAS01 Asset Index & Universal Pixel-Level Asset Proven
         CHECK_EQ(out_aid[0], a1);
         CHECK_EQ(out_imgs[2], 0xA003ull);
     }
+
+    SUBCASE("Track B v9: raw buffer hash, BDA render-graph SPIR-V taint passes & RT provenance inheritance") {
+        // 1. O(1) bounded raw buffer hash (used for .forge HairGroomData & static SSBOs)
+        CHECK_EQ(sm_asset_hash_raw_buf(nullptr, 128u), 0ull);
+        CHECK_EQ(sm_asset_hash_raw_buf(reinterpret_cast<const uint8_t*>("abc"), 0u), 0ull);
+        std::vector<uint8_t> gbuf(8192u, 0x3Cu);
+        for (size_t i = 0u; i < gbuf.size(); ++i) gbuf[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+        const uint64_t h0 = sm_asset_hash_raw_buf(gbuf.data(), gbuf.size());
+        CHECK(h0 != 0ull);
+        CHECK_EQ(h0, sm_asset_hash_raw_buf(gbuf.data(), gbuf.size()));
+        CHECK(h0 != sm_asset_hash_raw_buf(gbuf.data(), gbuf.size() - 12u)); // length-sensitive
+        std::vector<uint8_t> gbuf_head = gbuf;
+        gbuf_head[42u] ^= 0x01u;
+        CHECK(h0 != sm_asset_hash_raw_buf(gbuf_head.data(), gbuf_head.size())); // head-sensitive
+        std::vector<uint8_t> gbuf_tail = gbuf;
+        gbuf_tail[gbuf_tail.size() - 5u] ^= 0x80u;
+        CHECK(h0 != sm_asset_hash_raw_buf(gbuf_tail.data(), gbuf_tail.size())); // tail-sensitive
+
+        // 2. Synthetic bindless SSBO Compute Shader -> sm_spirv_patch_cs_ssbo_taint
+        SpvBuilder cs;
+        cs.emit(sm_spv::OpCapability, {1u}); // Shader
+        cs.emit(sm_spv::OpMemoryModel, {0u, 1u});
+        cs.emit(sm_spv::OpEntryPoint, {5u /* GLCompute */, 20u, 0x6E69616Du, 0u});
+        cs.emit(sm_spv::OpDecorate, {5u, sm_spv::DecorationArrayStride, 4u});
+        cs.emit(sm_spv::OpDecorate, {6u, sm_spv::DecorationBlock});
+        cs.emit(sm_spv::OpMemberDecorate, {6u, 0u, sm_spv::DecorationOffset, 0u});
+        cs.emit(sm_spv::OpDecorate, {11u, sm_spv::DecorationDescriptorSet, 2u});
+        cs.emit(sm_spv::OpDecorate, {11u, sm_spv::DecorationBinding, 0u});
+        cs.emit(sm_spv::OpTypeVoid, {1u});
+        cs.emit(sm_spv::OpTypeFunction, {2u, 1u});
+        cs.emit(sm_spv::OpTypeInt, {3u, 32u, 0u});
+        cs.emit(sm_spv::OpTypeRuntimeArray, {5u, 3u});
+        cs.emit(sm_spv::OpTypeStruct, {6u, 5u});
+        cs.emit(sm_spv::OpTypeRuntimeArray, {7u, 6u});
+        cs.emit(sm_spv::OpTypePointer, {8u, sm_spv::StorageClassStorageBuffer, 7u});
+        cs.emit(sm_spv::OpTypePointer, {9u, sm_spv::StorageClassStorageBuffer, 3u});
+        cs.emit(sm_spv::OpVariable, {8u, 11u, sm_spv::StorageClassStorageBuffer});
+        cs.emit(sm_spv::OpConstant, {3u, 12u, 0u});
+        cs.emit(sm_spv::OpConstant, {3u, 13u, 1u});
+        cs.emit(sm_spv::OpConstant, {3u, 14u, 7u});
+        cs.emit(sm_spv::OpFunction, {1u, 20u, 0u, 2u});
+        cs.emit(sm_spv::OpLabel, {21u});
+        cs.emit(sm_spv::OpAccessChain, {9u, 22u, 11u, 12u, 12u, 14u});
+        cs.emit(sm_spv::OpLoad, {3u, 23u, 22u});
+        cs.emit(sm_spv::OpAccessChain, {9u, 24u, 11u, 13u, 12u, 14u});
+        cs.emit(sm_spv::OpStore, {24u, 23u});
+        cs.emit(253u, {});
+        cs.emit(sm_spv::OpFunctionEnd, {});
+        REQUIRE(sm_spirv_validate_stream(cs.words));
+        auto cs_ref = sm_spirv_reflect_taint_refs(cs.words);
+        CHECK(cs_ref.has_ssbo_loads);
+        CHECK(cs_ref.has_ssbo_stores);
+        CHECK_EQ(cs_ref.refs.size(), 2u);
+        auto csr = sm_spirv_patch_cs_ssbo_taint(cs.words, 0x100000000ull, 0x200000000ull, 1024u, 4096u);
+        CHECK(csr.patched);
+        CHECK_EQ(csr.loads_hooked, 1u);
+        CHECK_EQ(csr.stores_hooked, 1u);
+        CHECK(sm_spirv_validate_stream(cs.words));
+
+        // 3. Synthetic bindless SSBO Vertex Shader -> sm_spirv_patch_vs_ssbo_taint
+        SpvBuilder vs;
+        vs.emit(sm_spv::OpCapability, {1u});
+        vs.emit(sm_spv::OpMemoryModel, {0u, 1u});
+        vs.emit(sm_spv::OpEntryPoint, {0u /* Vertex */, 20u, 0x6E69616Du, 0u});
+        vs.emit(sm_spv::OpDecorate, {5u, sm_spv::DecorationArrayStride, 4u});
+        vs.emit(sm_spv::OpDecorate, {6u, sm_spv::DecorationBlock});
+        vs.emit(sm_spv::OpMemberDecorate, {6u, 0u, sm_spv::DecorationOffset, 0u});
+        vs.emit(sm_spv::OpTypeVoid, {1u});
+        vs.emit(sm_spv::OpTypeFunction, {2u, 1u});
+        vs.emit(sm_spv::OpTypeInt, {3u, 32u, 0u});
+        vs.emit(sm_spv::OpTypeRuntimeArray, {5u, 3u});
+        vs.emit(sm_spv::OpTypeStruct, {6u, 5u});
+        vs.emit(sm_spv::OpTypeRuntimeArray, {7u, 6u});
+        vs.emit(sm_spv::OpTypePointer, {8u, sm_spv::StorageClassStorageBuffer, 7u});
+        vs.emit(sm_spv::OpTypePointer, {9u, sm_spv::StorageClassStorageBuffer, 3u});
+        vs.emit(sm_spv::OpVariable, {8u, 11u, sm_spv::StorageClassStorageBuffer});
+        vs.emit(sm_spv::OpConstant, {3u, 12u, 0u});
+        vs.emit(sm_spv::OpConstant, {3u, 14u, 3u});
+        vs.emit(sm_spv::OpFunction, {1u, 20u, 0u, 2u});
+        vs.emit(sm_spv::OpLabel, {21u});
+        vs.emit(sm_spv::OpAccessChain, {9u, 22u, 11u, 12u, 12u, 14u});
+        vs.emit(sm_spv::OpLoad, {3u, 23u, 22u});
+        vs.emit(253u, {});
+        vs.emit(sm_spv::OpFunctionEnd, {});
+        REQUIRE(sm_spirv_validate_stream(vs.words));
+        auto vsr = sm_spirv_patch_vs_ssbo_taint(vs.words, 0x100000000ull, 0x200000000ull, 1024u, 4096u, 4u);
+        CHECK(vsr.patched);
+        CHECK_EQ(vsr.loads_hooked, 1u);
+        CHECK_EQ(vsr.stores_hooked, 0u);
+        CHECK(sm_spirv_validate_stream(vs.words));
+        uint32_t vs_max_out = 0u;
+        CHECK(sm_spirv_max_io_location(vs.words, true, vs_max_out));
+        CHECK_EQ(vs_max_out, 4u);
+
+        // 4. Synthetic bindless Image2D Fragment Shader -> sm_spirv_patch_fs_rt_taint
+        SpvBuilder fs;
+        fs.emit(sm_spv::OpCapability, {1u});
+        fs.emit(sm_spv::OpMemoryModel, {0u, 1u});
+        fs.emit(sm_spv::OpEntryPoint, {4u /* Fragment */, 20u, 0x6E69616Du, 0u});
+        fs.emit(sm_spv::OpTypeVoid, {1u});
+        fs.emit(sm_spv::OpTypeFunction, {2u, 1u});
+        fs.emit(sm_spv::OpTypeInt, {3u, 32u, 0u});
+        fs.emit(sm_spv::OpTypeVector, {4u, 3u, 2u}); // uvec2
+        fs.emit(sm_spv::OpTypeVector, {5u, 3u, 4u}); // uvec4
+        fs.emit(sm_spv::OpTypeImage, {6u, 3u, 1u /* Dim2D */, 0u, 0u, 0u, 2u /* Storage */, 0u});
+        fs.emit(sm_spv::OpTypeRuntimeArray, {7u, 6u});
+        fs.emit(sm_spv::OpTypePointer, {8u, 0u /* UniformConstant */, 7u});
+        fs.emit(sm_spv::OpTypePointer, {9u, 0u, 6u});
+        fs.emit(sm_spv::OpVariable, {8u, 10u, 0u});
+        fs.emit(sm_spv::OpConstant, {3u, 11u, 0u});
+        fs.emit(sm_spv::OpConstant, {3u, 12u, 5u});
+        fs.emit(sm_spv::OpConstantComposite, {4u, 13u, 12u, 12u});
+        fs.emit(sm_spv::OpConstantComposite, {5u, 14u, 11u, 11u, 11u, 11u});
+        fs.emit(sm_spv::OpFunction, {1u, 20u, 0u, 2u});
+        fs.emit(sm_spv::OpLabel, {21u});
+        fs.emit(sm_spv::OpAccessChain, {9u, 22u, 10u, 11u});
+        fs.emit(sm_spv::OpLoad, {6u, 23u, 22u});
+        fs.emit(sm_spv::OpImageWrite, {23u, 13u, 14u});
+        fs.emit(253u, {});
+        fs.emit(sm_spv::OpFunctionEnd, {});
+        REQUIRE(sm_spirv_validate_stream(fs.words));
+        auto fsr = sm_spirv_patch_fs_rt_taint(fs.words, 0x300000000ull, 0x400000000ull, 1024u, 65536u, 4u, 0x500000000ull);
+        CHECK(fsr.patched);
+        CHECK_EQ(fsr.stores_hooked, 2u); // 1 OpImageWrite + 1 cur_out_rt
+        CHECK(sm_spirv_validate_stream(fs.words));
+
+        // 5. Pixel-level GPU RT provenance inheritance with zero scanline-cache bleed
+        SmDsImgViewMap ds_views;
+        ds_views[0xD200ull][1u].assign(4u, 0ull);
+        ds_views[0xD200ull][1u][2u] = 0x2001ull;
+        std::unordered_map<uint64_t, uint64_t> view_to_img = {{0x2001ull, 0xB001ull}};
+        std::unordered_map<uint64_t, uint64_t> img_hash;
+        std::unordered_map<uint64_t, uint32_t> img_aid;
+        std::unordered_set<uint64_t> gpu_gen = {0xB001ull};
+        SmAssetIndex idx;
+        const uint32_t g1 = idx.add_asset("DataPC_boot_patch_02/rtype_51dc6b80/groom_0x1_Head_4096B", "anvil_groom_1");
+        const uint32_t g2 = idx.add_asset("DataPC_boot_patch_02/rtype_51dc6b80/groom_0x2_Head_8192B", "anvil_groom_2");
+        const SmAssetEntry* eg1 = idx.get(g1);
+        const SmAssetEntry* eg2 = idx.get(g2);
+        REQUIRE(eg1 != nullptr);
+        REQUIRE(eg2 != nullptr);
+
+        std::vector<SmReplayTapDrawMeta> draws(1);
+        draws[0].draw_id = 0u;
+        draws[0].bound_ds[0] = 0xD200ull;
+
+        const uint32_t sb = (1u << 31u) | (0u << 16u) | 1u;
+        const uint32_t asset_rgba[16] = {
+            2u, sb, 0u, 0u,
+            2u, sb, 0u, 0u,
+            2u, sb, 0u, 0u,
+            2u, sb, 0u, 0u,
+        };
+        const uint32_t dids[4] = {0u, 0u, 0u, 0u};
+        const uint32_t rt_prov_buf[4] = {g1, g2, 0u, g1};
+        std::unordered_map<uint64_t, const uint32_t*> rt_prov_map = {{0xB001ull, rt_prov_buf}};
+
+        std::vector<uint64_t> out_h;
+        std::vector<uint8_t> out_prov;
+        std::vector<uint32_t> out_aid;
+        auto st = sm_replay_tap_resolve_pixel_assets(
+            4u, 1u, asset_rgba, dids, draws, ds_views, view_to_img, img_hash, img_aid, gpu_gen, &idx,
+            out_h, &out_prov, &out_aid, nullptr, &rt_prov_map);
+        CHECK_EQ(st.covered_px, 4u);
+        CHECK_EQ(st.smas_hit_px, 3u);
+        CHECK_EQ(st.rt_inherited_px, 3u);
+        CHECK_EQ(st.gpu_rt_px, 1u);
+        CHECK_EQ(st.unaccounted_px, 0u);
+        CHECK_EQ(out_prov[0], static_cast<uint8_t>(SM_ASSET_PROV_SMAS01));
+        CHECK_EQ(out_prov[1], static_cast<uint8_t>(SM_ASSET_PROV_SMAS01));
+        CHECK_EQ(out_prov[2], static_cast<uint8_t>(SM_ASSET_PROV_GPU_RT));
+        CHECK_EQ(out_prov[3], static_cast<uint8_t>(SM_ASSET_PROV_SMAS01));
+        CHECK_EQ(out_aid[0], g1);
+        CHECK_EQ(out_aid[1], g2);
+        CHECK_EQ(out_aid[2], 0u);
+        CHECK_EQ(out_aid[3], g1);
+        CHECK_EQ(out_h[0], eg1->group_hash);
+        CHECK_EQ(out_h[1], eg2->group_hash);
+        CHECK_EQ(out_h[2], 0ull);
+        CHECK_EQ(out_h[3], eg1->group_hash);
+    }
 }

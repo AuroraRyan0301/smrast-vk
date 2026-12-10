@@ -159,6 +159,19 @@ uint64_t sm_asset_hash_ib_slice_u32(const uint32_t* indices, uint32_t index_coun
     return hash_ib_slice_impl<uint32_t>(indices, index_count);
 }
 
+uint64_t sm_asset_hash_raw_buf(const uint8_t* src, size_t bytes) {
+    if (!src || bytes < 16u) return 0ull;
+    uint64_t h = mix64_asset(0x5241574255463031ull ^ static_cast<uint64_t>(bytes));
+    const size_t head = std::min<size_t>(bytes, 4096u);
+    h = hash_bytes_step(h, src, head);
+    if (bytes > head) {
+        const size_t tail = std::min<size_t>(bytes - head, 1024u);
+        h = hash_bytes_step(h, src + (bytes - tail), tail);
+    }
+    h = mix64_asset(h);
+    return h ? h : 1ull;
+}
+
 std::string sm_asset_canonical_group(const std::string& raw_path) {
     std::string s = raw_path;
     for (char& c : s) if (c == '\\') c = '/';

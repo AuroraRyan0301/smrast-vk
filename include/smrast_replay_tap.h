@@ -234,8 +234,9 @@ struct SmReplayTapAssetResolveStats {
     size_t covered_px        = 0;
     size_t tex_resolved_px   = 0;
     size_t smas_hit_px       = 0;
+    size_t rt_inherited_px   = 0; // subset of smas_hit_px inherited across Render-Graph GPU RT / Compute taint
     size_t static_hash_px    = 0; // static CPU-uploaded texture hash (not yet in SMAS01)
-    size_t gpu_rt_px         = 0; // physically GPU-rendered RenderTarget / StorageImage
+    size_t gpu_rt_px         = 0; // physically GPU-rendered RenderTarget / StorageImage with no static lineage
     size_t unaccounted_px    = 0; // fail-closed gap (must be 0)
     size_t unique_assets     = 0;
     size_t unique_imgs       = 0;
@@ -257,7 +258,8 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
     std::vector<uint64_t>& out_asset_hashes,
     std::vector<uint8_t>* opt_out_prov_u8 = nullptr,
     std::vector<uint32_t>* opt_out_asset_ids = nullptr,
-    std::vector<uint64_t>* opt_out_img_ids = nullptr);
+    std::vector<uint64_t>* opt_out_img_ids = nullptr,
+    const std::unordered_map<uint64_t, const uint32_t*>* opt_rt_prov_pixels = nullptr);
 
 bool sm_replay_tap_write_asset_prov_ppm(const std::string& path,
                                         uint32_t width, uint32_t height,

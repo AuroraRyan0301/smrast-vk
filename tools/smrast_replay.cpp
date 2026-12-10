@@ -23,6 +23,7 @@
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
+#include <map>
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -965,6 +966,7 @@ struct VkReplayEngine {
     std::unordered_map<uint64_t, uint64_t> mod_spv_key;
     std::unordered_map<uint64_t, LazyPipeRec> lazy_pipes;
     std::unordered_map<uint64_t, LazyPipeRec> tap_saved_gfx_pipes;
+    std::unordered_map<uint64_t, LazyPipeRec> tap_saved_comp_pipes;
     std::vector<VkShaderModule> deferred_mods;
     std::vector<VkPipelineLayout> deferred_pls;
     std::vector<VkRenderPass> deferred_rps;
@@ -984,6 +986,59 @@ struct VkReplayEngine {
     std::unordered_map<uint64_t, uint32_t> img_content_hash_dim;       // img_id -> min(w,h) of chosen stable mip (prefers lowest >= 32)
     std::unordered_map<uint64_t, uint64_t> view_to_img_id;             // view_id -> img_id (O(1) CPU mirror)
     SmDsImgViewMap ds_img_views;                                       // ds_id -> binding -> array_idx -> view_id (O(1) CPU mirror)
+    struct SmDsBufBinding { uint64_t buf_id = 0; uint64_t off = 0; uint64_t rng = 0; };
+    std::unordered_map<uint64_t, std::unordered_map<uint32_t, std::vector<SmDsBufBinding>>> ds_bufs;
+
+    // Universal GPU Render-Graph Shadow Taint Propagation (Zero Heuristics, BDA)
+    static constexpr uint32_t TAINT_DS_CAP          = 1048576u;  // 1M descriptor slots (4 MB HOST_VISIBLE)
+    static constexpr uint32_t TAINT_PAGES_CAP       = 4194304u;  // 4M x 4KB pages = 16 GB GPU SSBO space (16 MB DEVICE_LOCAL)
+    static constexpr uint32_t TAINT_IMG_LUT_CAP     = 1048576u;  // 1M image slots x 16B (16 MB HOST_VISIBLE)
+    static constexpr uint32_t TAINT_IMG_PROV_WORDS  = 67108864u; // 64M u32 words (256 MB DEVICE_LOCAL, ~32 full-1080p RTs)
+    struct TaintImgSlice { uint32_t base_word = 0u, w = 0u, h = 0u; };
+    bool taint_ready = false;
+    bool taint_failed = false;
+    VkBuffer taint_ds_buf = VK_NULL_HANDLE;
+    VkDeviceMemory taint_ds_mem = VK_NULL_HANDLE;
+    uint32_t* taint_ds_ptr = nullptr;
+    uint64_t taint_ds_bda = 0ull;
+    VkBuffer taint_pages_buf = VK_NULL_HANDLE;
+    VkDeviceMemory taint_pages_mem = VK_NULL_HANDLE;
+    uint64_t taint_pages_bda = 0ull;
+    VkBuffer taint_img_lut_buf = VK_NULL_HANDLE;
+    VkDeviceMemory taint_img_lut_mem = VK_NULL_HANDLE;
+    uint32_t* taint_img_lut_ptr = nullptr;
+    uint64_t taint_img_lut_bda = 0ull;
+    VkBuffer taint_img_prov_buf = VK_NULL_HANDLE;
+    VkDeviceMemory taint_img_prov_mem = VK_NULL_HANDLE;
+    uint64_t taint_img_prov_bda = 0ull;
+    VkBuffer taint_cur_out_rt_buf = VK_NULL_HANDLE;
+    VkDeviceMemory taint_cur_out_rt_mem = VK_NULL_HANDLE;
+    uint64_t taint_cur_out_rt_bda = 0ull;
+    uint32_t taint_next_page = 1u;
+    uint32_t taint_next_img_word = 1u;
+    uint32_t taint_prev_max_img_word = 0u;
+    uint32_t taint_static_buf_hits = 0u;
+    std::unordered_set<uint64_t> taint_bound_ds_ids;
+    std::unordered_map<uint64_t, uint32_t> taint_buf_base_page;
+    std::unordered_map<uint64_t, uint32_t> taint_raw_buf_cache;
+    std::unordered_map<uint64_t, TaintImgSlice> taint_img_slices;
+    std::unordered_map<uint32_t, uint32_t> taint_slice_ref_cnt;
+    std::vector<uint32_t> taint_img_lut_dirty_slots;
+    std::unordered_set<uint64_t> taint_dirty_gpu_bufs;
+    std::unordered_set<uint64_t> taint_dirty_imgs;
+    std::unordered_set<uint32_t> taint_static_slot_set;
+    std::vector<uint32_t> taint_static_slots_sorted;
+    bool taint_static_slots_dirty = false;
+    struct TaintPipeReflect {
+        bool ready = false;
+        SmSpirvTaintReflect cs_ref;
+        SmSpirvTaintReflect vs_ref;
+        SmSpirvTaintReflect fs_ref;
+    };
+    std::unordered_map<uint64_t, TaintPipeReflect> taint_pipe_reflects;
+    std::unordered_map<uint64_t, VkPipeline> taint_comp_pipes;
+    std::unordered_map<uint64_t, VkPipeline> taint_gfx_pipes;
+    std::vector<VkShaderModule> taint_patched_mods;
     struct IbSliceTag { uint64_t hash = 0; uint32_t asset_id = 0; };
     std::unordered_map<uint64_t, IbSliceTag> ib_slice_cache;           // (ib_id, first, cnt, type) -> cached O(1) tag
     struct AssetUploadLogRec {
@@ -1088,6 +1143,7 @@ struct VkReplayEngine {
         std::unordered_set<uint32_t> id_target_rps;
         std::unordered_map<uint32_t, size_t> gbuf_copy_slot; // att_idx -> copies[] index (overwrite in-place across multi-bucket GBuffer RPs)
         uint64_t cur_gfx_pipe_id = 0;
+        uint64_t cur_comp_pipe_id = 0;
         uint64_t cur_vb0_id = 0;
         uint64_t cur_vb0_off = 0;
         uint64_t cur_ib_id = 0;
@@ -1096,6 +1152,15 @@ struct VkReplayEngine {
         uint8_t cur_pc[256]{};
         uint32_t cur_pc_len = 0;
         uint64_t cur_bound_ds[4]{};
+        uint64_t cur_comp_bound_ds[4]{};
+        bool cur_comp_pipe_tainted = false;
+        bool cur_gfx_pipe_tainted = false;
+        bool cur_rp_tainted = false;
+        bool cur_rp_any_sw = false;
+        TaintImgSlice cur_rp_out_slice{};
+        bool cur_rp_out_slice_fresh = false;
+        uint32_t cur_rp_out_img_cnt = 0;
+        uint64_t cur_rp_out_imgs[SM_REPLAY_TAP_MAX_MRT]{};
         struct TapIndRead {
             uint32_t draw_idx = 0;
             uint64_t buf_id = 0;
@@ -1149,10 +1214,20 @@ struct VkReplayEngine {
             cur_dep_view = 0;
             cur_dep_layout = VK_IMAGE_LAYOUT_UNDEFINED;
             cur_gfx_pipe_id = 0;
+            cur_comp_pipe_id = 0;
             cur_vb0_id = 0; cur_vb0_off = 0;
             cur_ib_id = 0; cur_ib_off = 0;
             cur_pc_len = 0;
             std::memset(cur_bound_ds, 0, sizeof(cur_bound_ds));
+            std::memset(cur_comp_bound_ds, 0, sizeof(cur_comp_bound_ds));
+            cur_comp_pipe_tainted = false;
+            cur_gfx_pipe_tainted = false;
+            cur_rp_tainted = false;
+            cur_rp_any_sw = false;
+            cur_rp_out_slice = {};
+            cur_rp_out_slice_fresh = false;
+            cur_rp_out_img_cnt = 0;
+            std::memset(cur_rp_out_imgs, 0, sizeof(cur_rp_out_imgs));
             id_color_cleared = false;
         }
         void reset_frame(uint64_t frame_id) {
@@ -3399,6 +3474,9 @@ struct VkReplayEngine {
         lazy_pipes.erase(lit);
         Cursor c{rec.payload.data(), rec.payload.size(), 0, true};
         if (rec.op == SMCL_OP_CREATE_COMP_PIPE) {
+            if (tap_cfg.asset_mrt_enabled) {
+                tap_saved_comp_pipes[id] = rec;
+            }
             (void)c.u64(); (void)c.u64(); (void)c.u64();
             std::string nm = c.str();
             VkShaderModule sm = rec.stage_mods.empty() ? VK_NULL_HANDLE : rec.stage_mods[0];
@@ -4284,6 +4362,879 @@ struct VkReplayEngine {
         return VK_NULL_HANDLE;
     }
 
+    // =========================================================================
+    // Universal GPU Render-Graph Shadow Taint Manager (Zero Heuristics, BDA)
+    // =========================================================================
+    bool taint_buf_is_device_local(uint64_t bid) const {
+        auto bit = buf_bind_mem.find(bid);
+        if (bit == buf_bind_mem.end()) return false;
+        return mapped_ptrs.count(bit->second.mem_id) == 0u;
+    }
+
+    uint32_t taint_resolve_raw_buf_asset(uint64_t bid, uint64_t off, uint64_t rng) {
+        if (!bid || asset_index.empty()) return 0u;
+        const uint64_t ck = (bid * 0x9E3779B97F4A7C15ull) ^ (off * 0xBF58476D1CE4E5B9ull) ^ (rng * 0x94D049BB133111EBull);
+        auto cit = taint_raw_buf_cache.find(ck);
+        if (cit != taint_raw_buf_cache.end()) return cit->second;
+        size_t avail = 0u;
+        const uint8_t* sp = get_buf_cpu_bytes(bid, avail);
+        if (!sp || off >= avail) return 0u; // Do not cache misses before COPY_BUF uploads data
+        uint64_t eff_rng = (rng == VK_WHOLE_SIZE || rng == 0ull) ? (avail - off) : rng;
+        if (eff_rng < 64ull || off + eff_rng > avail) return 0u;
+        const uint64_t h = sm_asset_hash_raw_buf(sp + off, (size_t)eff_rng);
+        const uint32_t aid = asset_index.lookup_ib(h);
+        taint_raw_buf_cache[ck] = aid;
+        return aid;
+    }
+
+    uint32_t taint_alloc_buf_pages(uint64_t bid) {
+        if (!bid) return 0u;
+        auto it = taint_buf_base_page.find(bid);
+        if (it != taint_buf_base_page.end()) return it->second;
+        auto sit = buf_sizes.find(bid);
+        if (sit == buf_sizes.end() || sit->second < 256ull) return 0u;
+        const uint64_t np = (sit->second + 4095ull) >> 12u;
+        if (np == 0ull || np >= (uint64_t)TAINT_PAGES_CAP || taint_next_page + np > (uint64_t)TAINT_PAGES_CAP) return 0u;
+        const uint32_t base = taint_next_page;
+        taint_next_page += (uint32_t)np;
+        taint_buf_base_page[bid] = base;
+        return base;
+    }
+
+    void taint_sync_buf_slot(uint32_t slot, const SmDsBufBinding& b) {
+        if (!taint_ready || !taint_ds_ptr || slot >= TAINT_DS_CAP) return;
+        const uint32_t prev = taint_ds_ptr[slot];
+        uint32_t val = 0u;
+        if (b.buf_id) {
+            const uint32_t aid = taint_resolve_raw_buf_asset(b.buf_id, b.off, b.rng);
+            if (aid != 0u) {
+                val = 0x80000000u | (aid & 0x7FFFFFFFu);
+            } else if (taint_buf_is_device_local(b.buf_id)) {
+                const uint32_t base = taint_alloc_buf_pages(b.buf_id);
+                if (base != 0u) {
+                    const uint64_t pg = (uint64_t)base + (b.off >> 12u);
+                    if (pg > 0ull && pg < (uint64_t)TAINT_PAGES_CAP) val = (uint32_t)pg;
+                }
+            }
+        }
+        taint_ds_ptr[slot] = val;
+        const bool was_st = (prev & 0x80000000u) != 0u;
+        const bool now_st = (val & 0x80000000u) != 0u;
+        if (!was_st && now_st) {
+            taint_static_buf_hits++;
+            taint_static_slot_set.insert(slot);
+            taint_static_slots_dirty = true;
+        } else if (was_st && !now_st) {
+            if (taint_static_buf_hits > 0u) taint_static_buf_hits--;
+            taint_static_slot_set.erase(slot);
+            taint_static_slots_dirty = true;
+        }
+    }
+
+    void taint_sync_img_slot(uint32_t slot, uint64_t view_id) {
+        if (!taint_ready || !taint_img_lut_ptr || slot >= TAINT_IMG_LUT_CAP) return;
+        uint32_t* dst = taint_img_lut_ptr + (size_t)slot * 4u;
+        if (view_id) {
+            auto v2i = view_to_img_id.find(view_id);
+            if (v2i != view_to_img_id.end()) {
+                auto sit = taint_img_slices.find(v2i->second);
+                if (sit != taint_img_slices.end() && sit->second.base_word != 0u) {
+                    if (dst[0] == 0u) taint_img_lut_dirty_slots.push_back(slot);
+                    dst[0] = sit->second.base_word;
+                    dst[1] = sit->second.w;
+                    dst[2] = sit->second.h;
+                    dst[3] = 0u;
+                    return;
+                }
+            }
+        }
+        if (dst[0] != 0u) { dst[0] = 0u; dst[1] = 0u; dst[2] = 0u; dst[3] = 0u; }
+    }
+
+    void taint_broadcast_img_slice(uint64_t img_id, const TaintImgSlice& sl) {
+        if (!taint_ready || !taint_img_lut_ptr || !img_id) return;
+        for (uint64_t dsid : taint_bound_ds_ids) {
+            auto dit = ds_img_views.find(dsid);
+            if (dit == ds_img_views.end()) continue;
+            for (const auto& bkv : dit->second) {
+                const auto& vec = bkv.second;
+                const size_t n = std::min<size_t>(vec.size(), TAINT_IMG_LUT_CAP);
+                for (size_t s = 0u; s < n; ++s) {
+                    const uint64_t vid = vec[s];
+                    if (!vid) continue;
+                    auto v2i = view_to_img_id.find(vid);
+                    if (v2i != view_to_img_id.end() && v2i->second == img_id) {
+                        uint32_t* dst = taint_img_lut_ptr + s * 4u;
+                        if (sl.base_word != 0u && dst[0] == 0u) taint_img_lut_dirty_slots.push_back((uint32_t)s);
+                        dst[0] = sl.base_word;
+                        dst[1] = sl.w;
+                        dst[2] = sl.h;
+                        dst[3] = 0u;
+                    }
+                }
+            }
+        }
+    }
+
+    void taint_assign_img_slice(uint64_t img_id, const TaintImgSlice& sl) {
+        if (!img_id || sl.base_word == 0u) return;
+        auto prev = taint_img_slices.find(img_id);
+        if (prev != taint_img_slices.end()) {
+            if (prev->second.base_word == sl.base_word && prev->second.w == sl.w && prev->second.h == sl.h) return;
+            auto rit = taint_slice_ref_cnt.find(prev->second.base_word);
+            if (rit != taint_slice_ref_cnt.end() && rit->second > 0u) rit->second--;
+        }
+        taint_img_slices[img_id] = sl;
+        taint_slice_ref_cnt[sl.base_word]++;
+        taint_broadcast_img_slice(img_id, sl);
+    }
+
+    TaintImgSlice taint_ensure_img_slice(uint64_t img_id) {
+        if (!img_id || !taint_ready) return {};
+        auto it = taint_img_slices.find(img_id);
+        if (it != taint_img_slices.end()) return it->second;
+        auto imit = img_metas.find(img_id);
+        if (imit == img_metas.end()) return {};
+        const uint32_t w = imit->second.w, h = imit->second.h;
+        if (w == 0u || h == 0u || w > 8192u || h > 8192u) return {};
+        const uint64_t n = (uint64_t)w * (uint64_t)h;
+        if (taint_next_img_word + n > (uint64_t)TAINT_IMG_PROV_WORDS) return {};
+        TaintImgSlice sl{taint_next_img_word, w, h};
+        taint_next_img_word += (uint32_t)n;
+        if (taint_next_img_word > taint_prev_max_img_word) taint_prev_max_img_word = taint_next_img_word;
+        taint_assign_img_slice(img_id, sl);
+        return sl;
+    }
+
+    void taint_on_img_clear(VkCommandBuffer cb, uint64_t img_id, bool active_cr,
+                            const VkConditionalRenderingBeginInfoEXT* cur_cr) {
+        if (!taint_ready || !img_id) return;
+        auto it = taint_img_slices.find(img_id);
+        if (it == taint_img_slices.end() || it->second.base_word == 0u) return;
+        const TaintImgSlice sl = it->second;
+        auto rit = taint_slice_ref_cnt.find(sl.base_word);
+        const uint32_t rc = (rit != taint_slice_ref_cnt.end()) ? rit->second : 1u;
+        if (rc <= 1u) {
+            if (active_cr && CmdEndConditionalRenderingEXT) CmdEndConditionalRenderingEXT(cb);
+            const VkDeviceSize off = (VkDeviceSize)sl.base_word * 4ull;
+            const VkDeviceSize sz  = (VkDeviceSize)sl.w * (VkDeviceSize)sl.h * 4ull;
+            CmdFillBuffer(cb, taint_img_prov_buf, off, sz, 0u);
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+            CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                               0, 1, &mb, 0, nullptr, 0, nullptr);
+            if (active_cr && CmdBeginConditionalRenderingEXT) CmdBeginConditionalRenderingEXT(cb, cur_cr);
+        } else {
+            // Copy-on-write detach: sibling attachments keep their intact provenance slice!
+            rit->second--;
+            taint_img_slices.erase(it);
+            taint_dirty_imgs.erase(img_id);
+            taint_broadcast_img_slice(img_id, {0u, 0u, 0u});
+        }
+    }
+
+    void taint_sync_bound_ds(uint64_t dsid) {
+        if (!taint_ready || !dsid) return;
+        auto bit = ds_bufs.find(dsid);
+        if (bit != ds_bufs.end()) {
+            for (const auto& bkv : bit->second) {
+                const auto& vec = bkv.second;
+                const size_t n = std::min<size_t>(vec.size(), TAINT_DS_CAP);
+                for (size_t s = 0u; s < n; ++s) {
+                    if (vec[s].buf_id) taint_sync_buf_slot((uint32_t)s, vec[s]);
+                }
+            }
+        }
+        auto iit = ds_img_views.find(dsid);
+        if (iit != ds_img_views.end()) {
+            for (const auto& bkv : iit->second) {
+                const auto& vec = bkv.second;
+                const size_t n = std::min<size_t>(vec.size(), TAINT_IMG_LUT_CAP);
+                for (size_t s = 0u; s < n; ++s) {
+                    if (vec[s]) taint_sync_img_slot((uint32_t)s, vec[s]);
+                }
+            }
+        }
+    }
+
+    bool ensure_taint_buffers() {
+        if (taint_ready) return true;
+        if (taint_failed || !tap_cfg.asset_mrt_enabled || asset_index.empty() ||
+            !has_bda || !GetBufferDeviceAddress || !CmdFillBuffer || !CmdUpdateBuffer) {
+            return false;
+        }
+        auto make_bda_buf = [&](VkDeviceSize bytes, VkBufferUsageFlags usage, bool host_vis,
+                                VkBuffer& out_b, VkDeviceMemory& out_m, uint32_t** out_ptr, uint64_t& out_bda) -> bool {
+            VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, bytes,
+                usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+            if (CreateBuffer(dev, &bci, nullptr, &out_b) != VK_SUCCESS) return false;
+            VkMemoryRequirements mr{};
+            GetBufferMemoryRequirements(dev, out_b, &mr);
+            VkMemoryAllocateFlagsInfo afi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
+            VkMemoryPropertyFlags mpf = host_vis
+                ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+                : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &afi, mr.size, find_mem_type(mr.memoryTypeBits, mpf)};
+            if (AllocateMemory(dev, &mai, nullptr, &out_m) != VK_SUCCESS) return false;
+            if (BindBufferMemory(dev, out_b, out_m, 0) != VK_SUCCESS) return false;
+            if (out_ptr) {
+                void* p = nullptr;
+                if (MapMemory(dev, out_m, 0, bytes, 0, &p) != VK_SUCCESS || !p) return false;
+                std::memset(p, 0, (size_t)bytes);
+                *out_ptr = reinterpret_cast<uint32_t*>(p);
+            }
+            VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, out_b};
+            out_bda = GetBufferDeviceAddress(dev, &ai);
+            return out_bda != 0ull;
+        };
+        if (!make_bda_buf((VkDeviceSize)TAINT_DS_CAP * 4ull,
+                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true,
+                          taint_ds_buf, taint_ds_mem, &taint_ds_ptr, taint_ds_bda) ||
+            !make_bda_buf((VkDeviceSize)TAINT_PAGES_CAP * 4ull,
+                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false,
+                          taint_pages_buf, taint_pages_mem, nullptr, taint_pages_bda) ||
+            !make_bda_buf((VkDeviceSize)TAINT_IMG_LUT_CAP * 16ull,
+                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true,
+                          taint_img_lut_buf, taint_img_lut_mem, &taint_img_lut_ptr, taint_img_lut_bda) ||
+            !make_bda_buf((VkDeviceSize)TAINT_IMG_PROV_WORDS * 4ull,
+                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false,
+                          taint_img_prov_buf, taint_img_prov_mem, nullptr, taint_img_prov_bda) ||
+            !make_bda_buf(16ull,
+                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false,
+                          taint_cur_out_rt_buf, taint_cur_out_rt_mem, nullptr, taint_cur_out_rt_bda)) {
+            taint_failed = true;
+            return false;
+        }
+        taint_ready = true;
+        taint_prev_max_img_word = TAINT_IMG_PROV_WORDS;
+        for (uint64_t dsid : taint_bound_ds_ids) taint_sync_bound_ds(dsid);
+        printf("[smrast_replay --tap] BDA Render-Graph Taint ready: ds=0x%llx pages=0x%llx img_lut=0x%llx img_prov=0x%llx static_buf_hits=%u dyn_bufs=%zu\n",
+               (unsigned long long)taint_ds_bda, (unsigned long long)taint_pages_bda,
+               (unsigned long long)taint_img_lut_bda, (unsigned long long)taint_img_prov_bda,
+               taint_static_buf_hits, taint_buf_base_page.size());
+        return true;
+    }
+
+    void taint_begin_frame() {
+        if (!ensure_taint_buffers()) return;
+        for (uint32_t s : taint_img_lut_dirty_slots) {
+            if (s < TAINT_IMG_LUT_CAP) {
+                uint32_t* p = taint_img_lut_ptr + (size_t)s * 4u;
+                p[0] = 0u; p[1] = 0u; p[2] = 0u; p[3] = 0u;
+            }
+        }
+        taint_img_lut_dirty_slots.clear();
+        taint_img_slices.clear();
+        taint_slice_ref_cnt.clear();
+        taint_dirty_gpu_bufs.clear();
+        taint_dirty_imgs.clear();
+        taint_next_img_word = 1u;
+
+        // Clear GPU shadow tables on idle device before recording the frame
+        const VkDeviceSize clear_pg_bytes = std::min<VkDeviceSize>(
+            (VkDeviceSize)TAINT_PAGES_CAP * 4ull,
+            std::max<VkDeviceSize>(4096ull, ((VkDeviceSize)taint_next_page + 64ull) * 4ull));
+        const VkDeviceSize clear_img_bytes = std::min<VkDeviceSize>(
+            (VkDeviceSize)TAINT_IMG_PROV_WORDS * 4ull,
+            std::max<VkDeviceSize>(4096ull, (VkDeviceSize)taint_prev_max_img_word * 4ull));
+        taint_prev_max_img_word = 1u;
+        ResetCommandBuffer(aux_cb, 0);
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+        BeginCommandBuffer(aux_cb, &bi);
+        CmdFillBuffer(aux_cb, taint_pages_buf, 0, clear_pg_bytes, 0u);
+        CmdFillBuffer(aux_cb, taint_img_prov_buf, 0, clear_img_bytes, 0u);
+        CmdFillBuffer(aux_cb, taint_cur_out_rt_buf, 0, 16ull, 0u);
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+        CmdPipelineBarrier(aux_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        EndCommandBuffer(aux_cb);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1u;
+        si.pCommandBuffers = &aux_cb;
+        QueueSubmit(q_slots[0], 1, &si, VK_NULL_HANDLE);
+        QueueWaitIdle(q_slots[0]);
+    }
+
+    const TaintPipeReflect& taint_get_comp_reflect(uint64_t pipe_id) {
+        auto& tr = taint_pipe_reflects[pipe_id];
+        if (tr.ready) return tr;
+        tr.ready = true;
+        auto sit = tap_saved_comp_pipes.find(pipe_id);
+        if (sit == tap_saved_comp_pipes.end()) {
+            (void)resolve_pipe(pipe_id);
+            sit = tap_saved_comp_pipes.find(pipe_id);
+        }
+        if (sit == tap_saved_comp_pipes.end()) return tr;
+        const LazyPipeRec& rec = sit->second;
+        Cursor c{rec.payload.data(), rec.payload.size(), 0, true};
+        (void)c.u64(); (void)c.u64();
+        uint64_t rec_mid = c.u64();
+        (void)c.str();
+        uint64_t skey = (!rec.stage_spv_keys.empty()) ? rec.stage_spv_keys[0] : 0ull;
+        uint8_t ext_mask = c.u8();
+        if (ext_mask & 1u) {
+            uint64_t h0 = c.u64(), h1 = c.u64();
+            if (cur_zstd) (void)get_or_create_inline_mod(h0, h1, cur_pool_dir, *cur_zstd);
+            skey = h0 ^ (h1 * 0x9E3779B97F4A7C15ull);
+        }
+        const std::vector<uint32_t>* spv = nullptr;
+        if (skey != 0ull) {
+            auto wit = inline_mod_spv_words.find(skey);
+            if (wit != inline_mod_spv_words.end()) spv = &wit->second;
+        }
+        if (!spv && rec_mid) {
+            auto wit = mod_spv_words.find(rec_mid);
+            if (wit != mod_spv_words.end()) spv = &wit->second;
+        }
+        if (spv) tr.cs_ref = sm_spirv_reflect_taint_refs(*spv);
+        return tr;
+    }
+
+    const TaintPipeReflect& taint_get_gfx_reflect(uint64_t pipe_id) {
+        auto& tr = taint_pipe_reflects[pipe_id];
+        if (tr.ready) return tr;
+        tr.ready = true;
+        auto sit = tap_saved_gfx_pipes.find(pipe_id);
+        if (sit == tap_saved_gfx_pipes.end()) {
+            (void)resolve_pipe(pipe_id);
+            sit = tap_saved_gfx_pipes.find(pipe_id);
+        }
+        if (sit == tap_saved_gfx_pipes.end()) return tr;
+        const LazyPipeRec& rec = sit->second;
+        Cursor c{rec.payload.data(), rec.payload.size(), 0, true};
+        (void)c.u64(); (void)c.u64(); (void)c.u64();
+        (void)c.u32();
+        uint32_t stc = c.u32();
+        for (uint32_t i = 0; i < stc; ++i) {
+            VkShaderStageFlagBits stg = (VkShaderStageFlagBits)c.u32();
+            uint64_t rec_mid = c.u64();
+            (void)c.str();
+            uint64_t skey = (i < rec.stage_spv_keys.size()) ? rec.stage_spv_keys[i] : 0ull;
+            uint8_t ext_mask = c.u8();
+            if (ext_mask & 1u) {
+                uint64_t h0 = c.u64(), h1 = c.u64();
+                if (cur_zstd) (void)get_or_create_inline_mod(h0, h1, cur_pool_dir, *cur_zstd);
+                skey = h0 ^ (h1 * 0x9E3779B97F4A7C15ull);
+            }
+            if (ext_mask & 2u) (void)c.u32();
+            if (ext_mask & 4u) (void)c.u32();
+            if (c.u8()) {
+                uint32_t ec = c.u32(); c.bytes(ec * sizeof(VkSpecializationMapEntry));
+                uint32_t dsz = c.u32(); c.bytes(dsz);
+            }
+            if (stg != VK_SHADER_STAGE_VERTEX_BIT && stg != VK_SHADER_STAGE_FRAGMENT_BIT) continue;
+            const std::vector<uint32_t>* spv = nullptr;
+            if (skey != 0ull) {
+                auto wit = inline_mod_spv_words.find(skey);
+                if (wit != inline_mod_spv_words.end()) spv = &wit->second;
+            }
+            if (!spv && rec_mid) {
+                auto wit = mod_spv_words.find(rec_mid);
+                if (wit != mod_spv_words.end()) spv = &wit->second;
+            }
+            if (spv) {
+                if (stg == VK_SHADER_STAGE_VERTEX_BIT) tr.vs_ref = sm_spirv_reflect_taint_refs(*spv);
+                else if (stg == VK_SHADER_STAGE_FRAGMENT_BIT) tr.fs_ref = sm_spirv_reflect_taint_refs(*spv);
+            }
+        }
+        return tr;
+    }
+
+    bool taint_eval_desc_slot(const SmSpirvDescRef& ref, uint32_t& out_slot) const {
+        if (ref.pc_byte_off == 0xFFFFFFFFu) {
+            out_slot = ref.delta;
+            return true;
+        }
+        if (ref.pc_byte_off + 4u > tap_frame.cur_pc_len) return false;
+        uint32_t base = 0u;
+        std::memcpy(&base, tap_frame.cur_pc + ref.pc_byte_off, 4u);
+        out_slot = base + ref.delta;
+        return true;
+    }
+
+    bool taint_has_static_slot_in_range(uint32_t lo, uint32_t hi_excl) {
+        if (taint_static_slot_set.empty()) return false;
+        if (taint_static_slots_dirty) {
+            taint_static_slots_sorted.assign(taint_static_slot_set.begin(), taint_static_slot_set.end());
+            std::sort(taint_static_slots_sorted.begin(), taint_static_slots_sorted.end());
+            taint_static_slots_dirty = false;
+        }
+        auto it = std::lower_bound(taint_static_slots_sorted.begin(), taint_static_slots_sorted.end(), lo);
+        return (it != taint_static_slots_sorted.end() && *it < hi_excl);
+    }
+
+    bool taint_refs_touch_buf(const std::vector<SmSpirvDescRef>& refs, const uint64_t bound_ds[4],
+                              bool check_static, bool check_dirty_dyn) {
+        if (!taint_ready || !taint_ds_ptr || refs.empty()) return false;
+        for (const auto& r : refs) {
+            if (r.is_image || r.is_write) continue;
+            uint32_t slot = 0u;
+            if (!taint_eval_desc_slot(r, slot) || slot >= TAINT_DS_CAP) continue;
+            if (!r.is_dynamic) {
+                if (check_static && (taint_ds_ptr[slot] & 0x80000000u) != 0u) return true;
+                if (check_dirty_dyn && !taint_dirty_gpu_bufs.empty()) {
+                    for (int s = 0; s < 4; ++s) {
+                        const uint64_t dsid = bound_ds[s];
+                        if (!dsid) continue;
+                        auto dit = ds_bufs.find(dsid);
+                        if (dit == ds_bufs.end()) continue;
+                        for (const auto& bkv : dit->second) {
+                            if (slot < bkv.second.size() && bkv.second[slot].buf_id &&
+                                taint_dirty_gpu_bufs.count(bkv.second[slot].buf_id) != 0u) return true;
+                        }
+                    }
+                }
+            } else {
+                const uint32_t hi = (uint32_t)std::min<uint64_t>((uint64_t)slot + 4096ull, (uint64_t)TAINT_DS_CAP);
+                if (check_static && taint_has_static_slot_in_range(slot, hi)) return true;
+                if (check_dirty_dyn && !taint_dirty_gpu_bufs.empty()) {
+                    for (int s = 0; s < 4; ++s) {
+                        const uint64_t dsid = bound_ds[s];
+                        if (!dsid) continue;
+                        auto dit = ds_bufs.find(dsid);
+                        if (dit == ds_bufs.end()) continue;
+                        for (const auto& bkv : dit->second) {
+                            const auto& vec = bkv.second;
+                            const size_t end = std::min<size_t>(vec.size(), hi);
+                            for (size_t idx = slot; idx < end; ++idx) {
+                                if (vec[idx].buf_id && taint_dirty_gpu_bufs.count(vec[idx].buf_id) != 0u) return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    void taint_mark_ref_write_bufs_dirty(const std::vector<SmSpirvDescRef>& refs, const uint64_t bound_ds[4]) {
+        if (!taint_ready || !taint_ds_ptr) return;
+        for (const auto& r : refs) {
+            if (r.is_image || !r.is_write) continue;
+            uint32_t slot = 0u;
+            if (!taint_eval_desc_slot(r, slot) || slot >= TAINT_DS_CAP) continue;
+            const uint32_t span = r.is_dynamic ? 64u : 1u;
+            const uint32_t hi = (uint32_t)std::min<uint64_t>((uint64_t)slot + span, (uint64_t)TAINT_DS_CAP);
+            for (int s = 0; s < 4; ++s) {
+                const uint64_t dsid = bound_ds[s];
+                if (!dsid) continue;
+                auto dit = ds_bufs.find(dsid);
+                if (dit == ds_bufs.end()) continue;
+                for (const auto& bkv : dit->second) {
+                    const auto& vec = bkv.second;
+                    const size_t end = std::min<size_t>(vec.size(), hi);
+                    for (size_t idx = slot; idx < end; ++idx) {
+                        const uint32_t ent = taint_ds_ptr[idx];
+                        if (ent != 0u && (ent & 0x80000000u) == 0u && vec[idx].buf_id != 0ull) {
+                            taint_dirty_gpu_bufs.insert(vec[idx].buf_id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    bool taint_refs_touch_dirty_img(const std::vector<SmSpirvDescRef>& refs, const uint64_t bound_ds[4]) const {
+        if (!taint_ready || taint_dirty_imgs.empty() || refs.empty()) return false;
+        for (const auto& r : refs) {
+            if (!r.is_image || r.is_write) continue;
+            uint32_t slot = 0u;
+            if (!taint_eval_desc_slot(r, slot) || slot >= TAINT_IMG_LUT_CAP) continue;
+            const uint32_t span = r.is_dynamic ? 64u : 1u;
+            const uint32_t hi = (uint32_t)std::min<uint64_t>((uint64_t)slot + span, (uint64_t)TAINT_IMG_LUT_CAP);
+            for (int s = 0; s < 4; ++s) {
+                const uint64_t dsid = bound_ds[s];
+                if (!dsid) continue;
+                auto dit = ds_img_views.find(dsid);
+                if (dit == ds_img_views.end()) continue;
+                for (const auto& bkv : dit->second) {
+                    const auto& vec = bkv.second;
+                    const size_t end = std::min<size_t>(vec.size(), hi);
+                    for (size_t idx = slot; idx < end; ++idx) {
+                        const uint64_t vid = vec[idx];
+                        if (!vid) continue;
+                        auto v2i = view_to_img_id.find(vid);
+                        if (v2i != view_to_img_id.end() && taint_dirty_imgs.count(v2i->second) != 0u) return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    void taint_ensure_ref_write_imgs_dirty(const std::vector<SmSpirvDescRef>& refs, const uint64_t bound_ds[4]) {
+        if (!taint_ready) return;
+        for (const auto& r : refs) {
+            if (!r.is_image || !r.is_write) continue;
+            uint32_t slot = 0u;
+            if (!taint_eval_desc_slot(r, slot) || slot >= TAINT_IMG_LUT_CAP) continue;
+            const uint32_t span = r.is_dynamic ? 64u : 1u;
+            const uint32_t hi = (uint32_t)std::min<uint64_t>((uint64_t)slot + span, (uint64_t)TAINT_IMG_LUT_CAP);
+            for (int s = 0; s < 4; ++s) {
+                const uint64_t dsid = bound_ds[s];
+                if (!dsid) continue;
+                auto dit = ds_img_views.find(dsid);
+                if (dit == ds_img_views.end()) continue;
+                for (const auto& bkv : dit->second) {
+                    const auto& vec = bkv.second;
+                    const size_t end = std::min<size_t>(vec.size(), hi);
+                    for (size_t idx = slot; idx < end; ++idx) {
+                        const uint64_t vid = vec[idx];
+                        if (!vid) continue;
+                        auto v2i = view_to_img_id.find(vid);
+                        if (v2i == view_to_img_id.end()) continue;
+                        const uint64_t iid = v2i->second;
+                        auto imit = img_metas.find(iid);
+                        if (imit != img_metas.end() && !imit->second.is_swapchain) {
+                            TaintImgSlice sl = taint_ensure_img_slice(iid);
+                            if (sl.base_word != 0u) taint_dirty_imgs.insert(iid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    static int32_t spv_max_io_location(const std::vector<uint32_t>& spv, uint32_t storage_class) {
+        if (spv.size() < 5u) return -1;
+        std::unordered_map<uint32_t, uint32_t> var_loc;
+        std::unordered_set<uint32_t> sc_vars;
+        for (size_t p = 5u; p < spv.size(); ) {
+            const uint32_t wc = spv[p] >> 16u, op = spv[p] & 0xFFFFu;
+            if (wc == 0u || p + wc > spv.size()) break;
+            if (op == 71u /* OpDecorate */ && wc >= 4u && spv[p + 2u] == 30u /* Location */) {
+                var_loc[spv[p + 1u]] = spv[p + 3u];
+            } else if (op == 59u /* OpVariable */ && wc >= 4u && spv[p + 3u] == storage_class) {
+                sc_vars.insert(spv[p + 2u]);
+            }
+            p += wc;
+        }
+        int32_t mx = -1;
+        for (uint32_t v : sc_vars) {
+            auto it = var_loc.find(v);
+            if (it != var_loc.end() && (int32_t)it->second > mx) mx = (int32_t)it->second;
+        }
+        return mx;
+    }
+
+    VkPipeline get_or_create_taint_comp_pipe(uint64_t pipe_id) {
+        if (!taint_ready) return VK_NULL_HANDLE;
+        auto it = taint_comp_pipes.find(pipe_id);
+        if (it != taint_comp_pipes.end()) return it->second;
+        auto sit = tap_saved_comp_pipes.find(pipe_id);
+        if (sit == tap_saved_comp_pipes.end()) {
+            (void)resolve_pipe(pipe_id);
+            sit = tap_saved_comp_pipes.find(pipe_id);
+            if (sit == tap_saved_comp_pipes.end()) { taint_comp_pipes[pipe_id] = VK_NULL_HANDLE; return VK_NULL_HANDLE; }
+        }
+        const LazyPipeRec& rec = sit->second;
+        Cursor c{rec.payload.data(), rec.payload.size(), 0, true};
+        (void)c.u64(); (void)c.u64();
+        uint64_t rec_mid = c.u64();
+        std::string nm = c.str();
+        uint64_t skey = (!rec.stage_spv_keys.empty()) ? rec.stage_spv_keys[0] : 0ull;
+        uint8_t ext_mask = c.u8();
+        if (ext_mask & 1u) {
+            uint64_t h0 = c.u64(), h1 = c.u64();
+            if (cur_zstd) (void)get_or_create_inline_mod(h0, h1, cur_pool_dir, *cur_zstd);
+            skey = h0 ^ (h1 * 0x9E3779B97F4A7C15ull);
+        }
+        VkPipelineShaderStageCreateFlags st_flags = (ext_mask & 2u) ? (VkPipelineShaderStageCreateFlags)c.u32() : 0u;
+        uint32_t req_sg = (ext_mask & 4u) ? c.u32() : 0u;
+        uint8_t has_spec = c.u8();
+        std::vector<VkSpecializationMapEntry> se;
+        std::vector<uint8_t> sd;
+        VkSpecializationInfo si{};
+        if (has_spec) {
+            uint32_t ec = c.u32(); se.resize(ec);
+            for (uint32_t k = 0; k < ec; ++k) c.pod(se[k]);
+            uint32_t dsz = c.u32();
+            const uint8_t* dp_b = c.bytes(dsz);
+            if (dp_b && dsz) sd.assign(dp_b, dp_b + dsz);
+            si = {ec, ec ? se.data() : nullptr, sd.size(), sd.empty() ? nullptr : sd.data()};
+        }
+        const std::vector<uint32_t>* orig_spv = nullptr;
+        if (skey != 0ull) {
+            auto wit = inline_mod_spv_words.find(skey);
+            if (wit != inline_mod_spv_words.end()) orig_spv = &wit->second;
+        }
+        if (!orig_spv && rec_mid) {
+            auto wit = mod_spv_words.find(rec_mid);
+            if (wit != mod_spv_words.end()) orig_spv = &wit->second;
+        }
+        if (!orig_spv || !rec.pl) { taint_comp_pipes[pipe_id] = VK_NULL_HANDLE; return VK_NULL_HANDLE; }
+        std::vector<uint32_t> patched = *orig_spv;
+        SmSpirvTaintPatchResult pr = sm_spirv_patch_cs_ssbo_taint(patched, taint_ds_bda, taint_pages_bda, TAINT_DS_CAP, TAINT_PAGES_CAP);
+        if (!pr.patched) { taint_comp_pipes[pipe_id] = VK_NULL_HANDLE; return VK_NULL_HANDLE; }
+        VkShaderModule nm_mod = VK_NULL_HANDLE;
+        VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, patched.size() * 4u, patched.data()};
+        if (CreateShaderModule(dev, &smci, nullptr, &nm_mod) != VK_SUCCESS || !nm_mod) {
+            taint_comp_pipes[pipe_id] = VK_NULL_HANDLE; return VK_NULL_HANDLE;
+        }
+        taint_patched_mods.push_back(nm_mod);
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rsg{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, nullptr, req_sg};
+        VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        cpci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, req_sg ? (const void*)&rsg : nullptr,
+            st_flags, VK_SHADER_STAGE_COMPUTE_BIT, nm_mod, nm.empty() ? "main" : nm.c_str(), has_spec ? &si : nullptr};
+        cpci.layout = rec.pl;
+        VkPipeline tp = VK_NULL_HANDLE;
+        VkResult r = CreateComputePipelines(dev, pcache, 1, &cpci, nullptr, &tp);
+        if (r == VK_SUCCESS && tp) {
+            taint_comp_pipes[pipe_id] = tp;
+            printf("[smrast_replay --tap] BDA Taint CS pipe=0x%llx compiled (loads=%u stores=%u)\n",
+                   (unsigned long long)pipe_id, pr.loads_hooked, pr.stores_hooked);
+            return tp;
+        }
+        fprintf(stderr, "[smrast_replay --tap] WARN: BDA Taint CS pipe=0x%llx compile failed r=%d\n",
+                (unsigned long long)pipe_id, (int)r);
+        taint_comp_pipes[pipe_id] = VK_NULL_HANDLE;
+        return VK_NULL_HANDLE;
+    }
+
+    VkPipeline get_or_create_taint_gfx_pipe(uint64_t pipe_id, bool want_vs, bool want_out_rt) {
+        if (!taint_ready) return VK_NULL_HANDLE;
+        const uint64_t key = (pipe_id * 0x9E3779B97F4A7C15ull) ^ (want_vs ? 1ull : 0ull) ^ (want_out_rt ? 2ull : 0ull);
+        auto it = taint_gfx_pipes.find(key);
+        if (it != taint_gfx_pipes.end()) return it->second;
+        auto sit = tap_saved_gfx_pipes.find(pipe_id);
+        if (sit == tap_saved_gfx_pipes.end()) {
+            (void)resolve_pipe(pipe_id);
+            sit = tap_saved_gfx_pipes.find(pipe_id);
+            if (sit == tap_saved_gfx_pipes.end()) { taint_gfx_pipes[key] = VK_NULL_HANDLE; return VK_NULL_HANDLE; }
+        }
+        const LazyPipeRec& rec = sit->second;
+        Cursor c{rec.payload.data(), rec.payload.size(), 0, true};
+        (void)c.u64(); (void)c.u64(); (void)c.u64();
+        uint32_t subp = c.u32(), stc = c.u32();
+        std::vector<std::string> names(stc);
+        std::vector<VkPipelineShaderStageCreateInfo> stages(stc);
+        std::vector<VkPipelineShaderStageRequiredSubgroupSizeCreateInfo> req_sgs(stc);
+        std::vector<std::vector<VkSpecializationMapEntry>> spec_entries(stc);
+        std::vector<std::vector<uint8_t>> spec_data(stc);
+        std::vector<VkSpecializationInfo> spec_infos(stc);
+        std::vector<const std::vector<uint32_t>*> stage_spvs(stc, nullptr);
+        int vs_idx = -1, fs_idx = -1;
+        bool is_mesh_pipe = false;
+        for (uint32_t i = 0; i < stc; ++i) {
+            stages[i] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+            stages[i].stage = (VkShaderStageFlagBits)c.u32();
+            uint64_t rec_mid = c.u64();
+            stages[i].module = (i < rec.stage_mods.size()) ? rec.stage_mods[i] : VK_NULL_HANDLE;
+            names[i] = c.str();
+            stages[i].pName = names[i].empty() ? "main" : names[i].c_str();
+            uint64_t skey = (i < rec.stage_spv_keys.size()) ? rec.stage_spv_keys[i] : 0ull;
+            uint8_t ext_mask = c.u8();
+            if (ext_mask & 1u) {
+                uint64_t h0 = c.u64(), h1 = c.u64();
+                if (!stages[i].module && cur_zstd) stages[i].module = get_or_create_inline_mod(h0, h1, cur_pool_dir, *cur_zstd);
+                skey = h0 ^ (h1 * 0x9E3779B97F4A7C15ull);
+            }
+            if (skey != 0ull) {
+                auto wit = inline_mod_spv_words.find(skey);
+                if (wit != inline_mod_spv_words.end()) stage_spvs[i] = &wit->second;
+            }
+            if (!stage_spvs[i] && rec_mid) {
+                auto wit = mod_spv_words.find(rec_mid);
+                if (wit != mod_spv_words.end()) stage_spvs[i] = &wit->second;
+            }
+            if (ext_mask & 2u) stages[i].flags = (VkPipelineShaderStageCreateFlags)c.u32();
+            if (ext_mask & 4u) {
+                req_sgs[i] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, nullptr, c.u32()};
+                stages[i].pNext = &req_sgs[i];
+            }
+            uint8_t has_spec = c.u8();
+            if (has_spec) {
+                uint32_t ec = c.u32(); spec_entries[i].resize(ec);
+                for (uint32_t k = 0; k < ec; ++k) c.pod(spec_entries[i][k]);
+                uint32_t dsz = c.u32();
+                const uint8_t* dp_b = c.bytes(dsz);
+                if (dp_b && dsz) spec_data[i].assign(dp_b, dp_b + dsz);
+                spec_infos[i] = {ec, ec ? spec_entries[i].data() : nullptr, spec_data[i].size(), spec_data[i].empty() ? nullptr : spec_data[i].data()};
+                stages[i].pSpecializationInfo = &spec_infos[i];
+            }
+            if (stages[i].stage == VK_SHADER_STAGE_VERTEX_BIT) vs_idx = (int)i;
+            if (stages[i].stage == VK_SHADER_STAGE_FRAGMENT_BIT) fs_idx = (int)i;
+            if (stages[i].stage == VK_SHADER_STAGE_MESH_BIT_EXT) is_mesh_pipe = true;
+        }
+        if (fs_idx < 0 || !stage_spvs[fs_idx]) { taint_gfx_pipes[key] = VK_NULL_HANDLE; return VK_NULL_HANDLE; }
+
+        uint32_t taint_loc = 0xFFFFFFFFu;
+        SmSpirvTaintPatchResult vs_res{};
+        if (want_vs && vs_idx >= 0 && stage_spvs[vs_idx]) {
+            const int32_t max_vo = spv_max_io_location(*stage_spvs[vs_idx], 3u /* Output */);
+            const int32_t max_fi = spv_max_io_location(*stage_spvs[fs_idx], 1u /* Input */);
+            const uint32_t cand_loc = (uint32_t)(std::max(max_vo, max_fi) + 1);
+            std::vector<uint32_t> pvs = *stage_spvs[vs_idx];
+            vs_res = sm_spirv_patch_vs_ssbo_taint(pvs, taint_ds_bda, taint_pages_bda, TAINT_DS_CAP, TAINT_PAGES_CAP, cand_loc);
+            if (vs_res.patched) {
+                VkShaderModule nm = VK_NULL_HANDLE;
+                VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, pvs.size() * 4u, pvs.data()};
+                if (CreateShaderModule(dev, &smci, nullptr, &nm) == VK_SUCCESS && nm) {
+                    stages[vs_idx].module = nm;
+                    taint_patched_mods.push_back(nm);
+                    taint_loc = cand_loc;
+                }
+            }
+        }
+        std::vector<uint32_t> pfs = *stage_spvs[fs_idx];
+        SmSpirvTaintPatchResult fs_res = sm_spirv_patch_fs_rt_taint(
+            pfs, taint_img_lut_bda, taint_img_prov_bda, TAINT_IMG_LUT_CAP, TAINT_IMG_PROV_WORDS,
+            taint_loc, want_out_rt ? taint_cur_out_rt_bda : 0ull);
+        if (!fs_res.patched) { taint_gfx_pipes[key] = VK_NULL_HANDLE; return VK_NULL_HANDLE; }
+        VkShaderModule nm_fs = VK_NULL_HANDLE;
+        VkShaderModuleCreateInfo fs_smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, pfs.size() * 4u, pfs.data()};
+        if (CreateShaderModule(dev, &fs_smci, nullptr, &nm_fs) != VK_SUCCESS || !nm_fs) {
+            taint_gfx_pipes[key] = VK_NULL_HANDLE; return VK_NULL_HANDLE;
+        }
+        stages[fs_idx].module = nm_fs;
+        taint_patched_mods.push_back(nm_fs);
+
+        // Reconstruct exact original fixed-function pipeline state (100% identical to resolve_pipe)
+        uint32_t vbc = c.u32(); std::vector<VkVertexInputBindingDescription> vbs(vbc);
+        for (uint32_t i = 0; i < vbc; ++i) c.pod(vbs[i]);
+        uint32_t vac = c.u32(); std::vector<VkVertexInputAttributeDescription> vas(vac);
+        for (uint32_t i = 0; i < vac; ++i) c.pod(vas[i]);
+        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, nullptr, 0, vbc, vbc ? vbs.data() : nullptr, vac, vac ? vas.data() : nullptr};
+        VkPipelineInputAssemblyStateCreateInfo ia{}; c.pod(ia); ia.pNext = nullptr;
+        VkPipelineRasterizationStateCreateInfo rs{}; c.pod(rs); rs.pNext = nullptr;
+        uint32_t hds = c.u32(); VkPipelineDepthStencilStateCreateInfo ds{};
+        if (hds) { c.pod(ds); ds.pNext = nullptr; }
+        uint32_t cbc = c.u32(); std::vector<VkPipelineColorBlendAttachmentState> cbs(cbc);
+        for (uint32_t i = 0; i < cbc; ++i) c.pod(cbs[i]);
+        float bconst[4] = {0,0,0,0}; c.pod(bconst);
+        uint32_t lop_en = c.u32(), lop = c.u32();
+        VkPipelineColorBlendStateCreateInfo cb_st{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0, (VkBool32)lop_en, (VkLogicOp)lop, cbc, cbc ? cbs.data() : nullptr, {bconst[0], bconst[1], bconst[2], bconst[3]}};
+        uint32_t has_svp = c.u32(); VkViewport svp{}; if (has_svp) c.pod(svp);
+        uint32_t has_ssc = c.u32(); VkRect2D ssc{}; if (has_ssc) c.pod(ssc);
+        uint32_t dsc = c.u32(); std::vector<VkDynamicState> dyns; dyns.reserve(dsc);
+        for (uint32_t i = 0; i < dsc; ++i) {
+            VkDynamicState ds_e{}; c.pod(ds_e);
+#ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME
+            if (ds_e == VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT) {
+                if (has_eds3_samples) dyns.push_back(ds_e);
+                continue;
+            }
+#endif
+            dyns.push_back(ds_e);
+        }
+        VkPipelineDynamicStateCreateInfo dyn_st{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0,
+            (uint32_t)dyns.size(), dyns.empty() ? nullptr : dyns.data()};
+        VkPipelineViewportStateCreateInfo vp_st{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, has_svp ? &svp : nullptr, 1, has_ssc ? &ssc : nullptr};
+        VkPipelineMultisampleStateCreateInfo ms_st{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, nullptr, 0, VK_SAMPLE_COUNT_1_BIT};
+        VkSampleMask ms_mask = 0xFFFFFFFFu;
+        VkPipelineTessellationStateCreateInfo tess_st{VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO};
+        bool has_tess = false;
+        std::vector<VkVertexInputBindingDivisorDescriptionEXT> vdivs;
+        VkPipelineVertexInputDivisorStateCreateInfoEXT vdiv_ci{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT};
+        VkPipelineRasterizationDepthClipStateCreateInfoEXT dclip_ci{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT};
+        VkPipelineRasterizationProvokingVertexStateCreateInfoEXT pvert_ci{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT};
+        VkPipelineViewportDepthClipControlCreateInfoEXT dcc_ci{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT};
+        VkPipelineRasterizationLineStateCreateInfoEXT lstate_ci{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT};
+        VkPipelineRasterizationConservativeStateCreateInfoEXT crast_ci{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT};
+        VkDepthBiasRepresentationInfoEXT dbrep_ci{VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT};
+        VkPipelineFragmentShadingRateStateCreateInfoKHR fsr_ci{VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR};
+        bool has_fsr_ci = false;
+        uint32_t has_dr = c.u32();
+        VkPipelineRenderingCreateInfo dr{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+        std::vector<VkFormat> dr_fmts;
+        if (has_dr) {
+            uint32_t dc = c.u32(); dr_fmts.resize(dc);
+            for (uint32_t i = 0; i < dc; ++i) c.pod(dr_fmts[i]);
+            dr.colorAttachmentCount = dc; dr.pColorAttachmentFormats = dc ? dr_fmts.data() : nullptr;
+            dr.depthAttachmentFormat = (VkFormat)c.u32();
+            dr.stencilAttachmentFormat = (VkFormat)c.u32();
+        }
+        if (rec.op == SMCL_OP_CREATE_GFX_PIPE_V2) {
+            uint32_t em = c.u32();
+            if (em & (1u << 0)) {
+                c.pod(ms_st); ms_st.pNext = nullptr; ms_st.pSampleMask = nullptr;
+                uint8_t hsm = c.u8(); ms_mask = c.u32();
+                if (hsm) ms_st.pSampleMask = &ms_mask;
+            }
+            if (em & (1u << 1)) { tess_st.patchControlPoints = c.u32(); has_tess = (tess_st.patchControlPoints > 0); }
+            if (em & (1u << 2)) {
+                uint32_t vc = c.u32(); vdivs.resize(vc);
+                for (uint32_t k = 0; k < vc; ++k) c.pod(vdivs[k]);
+                if (vc && has_vdiv) {
+                    vdiv_ci.vertexBindingDivisorCount = vc; vdiv_ci.pVertexBindingDivisors = vdivs.data();
+                    vi.pNext = &vdiv_ci;
+                }
+            }
+            auto link_rs = [&](void* s) {
+                reinterpret_cast<VkBaseOutStructure*>(s)->pNext = const_cast<VkBaseOutStructure*>(reinterpret_cast<const VkBaseOutStructure*>(rs.pNext));
+                rs.pNext = s;
+            };
+            if (em & (1u << 3)) { dclip_ci.depthClipEnable = (VkBool32)c.u32(); if (has_dclip) link_rs(&dclip_ci); }
+            if (em & (1u << 4)) { pvert_ci.provokingVertexMode = (VkProvokingVertexModeEXT)c.u32(); if (has_pvert) link_rs(&pvert_ci); }
+            if (em & (1u << 5)) { dcc_ci.negativeOneToOne = (VkBool32)c.u32(); if (has_dcc) vp_st.pNext = &dcc_ci; }
+            if (em & (1u << 6)) {
+                dr.viewMask = c.u32();
+                uint32_t vpc = c.u32(), scc = c.u32();
+                if (!has_svp) vp_st.viewportCount = vpc;
+                if (!has_ssc) vp_st.scissorCount = scc;
+            }
+            if (em & (1u << 7)) {
+                lstate_ci.lineRasterizationMode = (VkLineRasterizationModeEXT)c.u32();
+                lstate_ci.stippledLineEnable = (VkBool32)c.u32();
+                lstate_ci.lineStippleFactor = c.u32();
+                lstate_ci.lineStipplePattern = (uint16_t)c.u32();
+                if (has_line_rast) link_rs(&lstate_ci);
+            }
+            if (em & (1u << 8)) {
+                crast_ci.conservativeRasterizationMode = (VkConservativeRasterizationModeEXT)c.u32();
+                c.pod(crast_ci.extraPrimitiveOverestimationSize);
+                if (has_cons_rast) link_rs(&crast_ci);
+            }
+            if (em & (1u << 9)) {
+                fsr_ci.fragmentSize.width = c.u32();
+                fsr_ci.fragmentSize.height = c.u32();
+                fsr_ci.combinerOps[0] = (VkFragmentShadingRateCombinerOpKHR)c.u32();
+                fsr_ci.combinerOps[1] = (VkFragmentShadingRateCombinerOpKHR)c.u32();
+                if (has_fsr) has_fsr_ci = true;
+            }
+            if (em & (1u << 10)) {
+                dbrep_ci.depthBiasRepresentation = (VkDepthBiasRepresentationEXT)c.u32();
+                dbrep_ci.depthBiasExact = (VkBool32)c.u32();
+                if (has_dbias_ctrl) link_rs(&dbrep_ci);
+            }
+        }
+        VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        if (has_fsr && has_dr) gpci.flags |= VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+        const void* gp_pnext = nullptr;
+        auto link_gp = [&](void* s) {
+            reinterpret_cast<VkBaseOutStructure*>(s)->pNext = reinterpret_cast<VkBaseOutStructure*>(const_cast<void*>(gp_pnext));
+            gp_pnext = s;
+        };
+        if (has_dr) link_gp(&dr);
+        if (has_fsr_ci) link_gp(&fsr_ci);
+        gpci.pNext = gp_pnext;
+        gpci.stageCount = stc; gpci.pStages = stc ? stages.data() : nullptr;
+        gpci.pVertexInputState = is_mesh_pipe ? nullptr : &vi;
+        gpci.pInputAssemblyState = is_mesh_pipe ? nullptr : &ia;
+        gpci.pTessellationState = has_tess ? &tess_st : nullptr;
+        gpci.pViewportState = &vp_st; gpci.pRasterizationState = &rs;
+        gpci.pMultisampleState = &ms_st;
+        gpci.pDepthStencilState = hds ? &ds : nullptr;
+        gpci.pColorBlendState = &cb_st;
+        gpci.pDynamicState = &dyn_st;
+        gpci.layout = rec.pl;
+        gpci.renderPass = has_dr ? VK_NULL_HANDLE : rec.rp;
+        gpci.subpass = subp;
+        VkPipeline tp = VK_NULL_HANDLE;
+        VkResult r = gpci.layout ? CreateGraphicsPipelines(dev, pcache, 1, &gpci, nullptr, &tp) : VK_ERROR_UNKNOWN;
+        if (r == VK_SUCCESS && tp) {
+            taint_gfx_pipes[key] = tp;
+            printf("[smrast_replay --tap] BDA Taint GFX pipe=0x%llx compiled (vs=%d[loc=%d,loads=%u] fs[reads=%u,writes=%u,out_rt=%d])\n",
+                   (unsigned long long)pipe_id, (int)vs_res.patched, (int)taint_loc, vs_res.loads_hooked,
+                   fs_res.loads_hooked, fs_res.stores_hooked, (int)want_out_rt);
+            return tp;
+        }
+        fprintf(stderr, "[smrast_replay --tap] WARN: BDA Taint GFX pipe=0x%llx compile failed r=%d\n",
+                (unsigned long long)pipe_id, (int)r);
+        taint_gfx_pipes[key] = VK_NULL_HANDLE;
+        return VK_NULL_HANDLE;
+    }
+
     void tap_record_img_copy(VkCommandBuffer cb, uint32_t rp_idx, uint32_t att_idx, const char* tag,
                              uint64_t view_id, VkImageLayout cur_lay, bool is_depth, bool overwrite_gbuf_slot = false) {
         if (!view_id) return;
@@ -4649,6 +5600,48 @@ struct VkReplayEngine {
                         CmdSetBlendConstants(cb, bc);
                     }
                     tap_frame.inline_id_draws++;
+                } else if (__builtin_expect(taint_ready && tap_frame.in_rp && !tap_frame.cur_rp_any_sw &&
+                                            has_gfx_pipe && tap_frame.cur_gfx_pipe_id != 0ull &&
+                                            (!taint_dirty_gpu_bufs.empty() || !taint_dirty_imgs.empty()), 0)) {
+                    const TaintPipeReflect& gtr = taint_get_gfx_reflect(tap_frame.cur_gfx_pipe_id);
+                    const bool rb = gtr.vs_ref.has_ssbo_loads &&
+                                    taint_refs_touch_buf(gtr.vs_ref.refs, tap_frame.cur_bound_ds, false, true);
+                    const bool rimg = gtr.fs_ref.has_img_reads &&
+                                      taint_refs_touch_dirty_img(gtr.fs_ref.refs, tap_frame.cur_bound_ds);
+                    if (rb || rimg) {
+                        if (gtr.fs_ref.has_img_writes) {
+                            taint_ensure_ref_write_imgs_dirty(gtr.fs_ref.refs, tap_frame.cur_bound_ds);
+                        }
+                        const bool want_out_rt = (tap_frame.cur_rp_out_slice.base_word != 0u);
+                        VkPipeline tp = get_or_create_taint_gfx_pipe(tap_frame.cur_gfx_pipe_id, rb, want_out_rt);
+                        if (tp) {
+                            CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, tp);
+#ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME
+                            if (CmdSetRasterizationSamplesEXT && has_eds3_samples) {
+                                auto sit = pipe_dyn_samples.find(tap_frame.cur_gfx_pipe_id);
+                                if (sit != pipe_dyn_samples.end()) CmdSetRasterizationSamplesEXT(cb, sit->second);
+                            }
+#endif
+                            tap_frame.cur_rp_tainted = true;
+                            tap_frame.cur_gfx_pipe_tainted = true;
+                            if (want_out_rt) {
+                                const uint32_t end_w = tap_frame.cur_rp_out_slice.base_word +
+                                                       tap_frame.cur_rp_out_slice.w * tap_frame.cur_rp_out_slice.h;
+                                if (end_w > taint_prev_max_img_word) taint_prev_max_img_word = end_w;
+                                for (uint32_t k = 0u; k < tap_frame.cur_rp_out_img_cnt; ++k) {
+                                    const uint64_t ci = tap_frame.cur_rp_out_imgs[k];
+                                    if (ci) {
+                                        taint_assign_img_slice(ci, tap_frame.cur_rp_out_slice);
+                                        taint_dirty_imgs.insert(ci);
+                                    }
+                                }
+                            }
+                        }
+                    } else if (tap_frame.cur_gfx_pipe_tainted) {
+                        VkPipeline orig_p = resolve_pipe(tap_frame.cur_gfx_pipe_id);
+                        if (orig_p) CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, orig_p);
+                        tap_frame.cur_gfx_pipe_tainted = false;
+                    }
                 }
                 const uint32_t draw_vec_idx = static_cast<uint32_t>(tap_frame.draws.size());
                 tap_frame.draws.push_back(dm);
@@ -4742,6 +5735,7 @@ struct VkReplayEngine {
                     }
                     if (__builtin_expect(tap_on || tap_hide_cont, 0) && (VkPipelineBindPoint)cmd.u[0] == VK_PIPELINE_BIND_POINT_GRAPHICS) {
                         tap_frame.cur_gfx_pipe_id = cmd.h[0];
+                        tap_frame.cur_gfx_pipe_tainted = false;
                         if (__builtin_expect(tap_norm && tap_frame.cur_rp_inline_id, 0)) {
                             VkPipeline ip = get_or_create_inline_asset_pipe(cmd.h[0], tap_frame.cur_rp_orig_fmts,
                                 tap_frame.cur_rp_orig_nc, tap_frame.cur_rp_dep_fmt, tap_frame.cur_rp_stn_fmt);
@@ -4759,8 +5753,15 @@ struct VkReplayEngine {
                         }
                     }
                     VkPipeline p = resolve_pipe(cmd.h[0]);
-                    if ((VkPipelineBindPoint)cmd.u[0] == VK_PIPELINE_BIND_POINT_COMPUTE) has_comp_pipe = (p != VK_NULL_HANDLE);
-                    else if ((VkPipelineBindPoint)cmd.u[0] == VK_PIPELINE_BIND_POINT_GRAPHICS) has_gfx_pipe = (p != VK_NULL_HANDLE);
+                    if ((VkPipelineBindPoint)cmd.u[0] == VK_PIPELINE_BIND_POINT_COMPUTE) {
+                        has_comp_pipe = (p != VK_NULL_HANDLE);
+                        if (__builtin_expect(tap_norm, 0)) {
+                            tap_frame.cur_comp_pipe_id = cmd.h[0];
+                            tap_frame.cur_comp_pipe_tainted = false;
+                        }
+                    } else if ((VkPipelineBindPoint)cmd.u[0] == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+                        has_gfx_pipe = (p != VK_NULL_HANDLE);
+                    }
                     if (p) {
                         CmdBindPipeline(cb, (VkPipelineBindPoint)cmd.u[0], p);
 #ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME
@@ -4781,8 +5782,17 @@ struct VkReplayEngine {
                     for (uint32_t k = 0; k < cnt; ++k) {
                         uint64_t dsid = raw_s[k];
                         scratch_ds[k] = lookup(dss, dsid);
-                        if (__builtin_expect(tap_norm, 0) && (VkPipelineBindPoint)cmd.u[0] == VK_PIPELINE_BIND_POINT_GRAPHICS) {
-                            if (first_set + k < 4u) tap_frame.cur_bound_ds[first_set + k] = dsid;
+                        if (__builtin_expect(asset_tag_active, 0) && dsid) {
+                            if (taint_bound_ds_ids.insert(dsid).second && taint_ready) {
+                                taint_sync_bound_ds(dsid);
+                            }
+                        }
+                        if (__builtin_expect(tap_norm, 0)) {
+                            if ((VkPipelineBindPoint)cmd.u[0] == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+                                if (first_set + k < 4u) tap_frame.cur_bound_ds[first_set + k] = dsid;
+                            } else if ((VkPipelineBindPoint)cmd.u[0] == VK_PIPELINE_BIND_POINT_COMPUTE) {
+                                if (first_set + k < 4u) tap_frame.cur_comp_bound_ds[first_set + k] = dsid;
+                            }
                         }
                         if (!sync_mode && dsid) {
                             auto uit = ds_is_uab.find(dsid);
@@ -5070,10 +6080,37 @@ struct VkReplayEngine {
                     break;
                 }
 #endif
-                case SmSecCmd::DISPATCH: if (has_comp_pipe) CmdDispatch(cb, cmd.u[0], cmd.u[1], cmd.u[2]); break;
+                case SmSecCmd::DISPATCH:
                 case SmSecCmd::DISPATCH_IND: {
-                    VkBuffer b = lookup(bufs, cmd.h[0]);
-                    if (b && has_comp_pipe) CmdDispatchIndirect(cb, b, cmd.off[0]);
+                    VkBuffer ind_b = (cmd.type == SmSecCmd::DISPATCH_IND) ? lookup(bufs, cmd.h[0]) : VK_NULL_HANDLE;
+                    if (!has_comp_pipe || (cmd.type == SmSecCmd::DISPATCH_IND && !ind_b)) break;
+                    bool did_taint_cs = false;
+                    const TaintPipeReflect* ctr_ptr = nullptr;
+                    if (__builtin_expect(tap_norm && taint_ready && taint_static_buf_hits > 0u && tap_frame.cur_comp_pipe_id != 0ull, 0)) {
+                        const TaintPipeReflect& ctr = taint_get_comp_reflect(tap_frame.cur_comp_pipe_id);
+                        if (ctr.cs_ref.has_ssbo_loads && ctr.cs_ref.has_ssbo_stores &&
+                            taint_refs_touch_buf(ctr.cs_ref.refs, tap_frame.cur_comp_bound_ds, true, true)) {
+                            VkPipeline tp = get_or_create_taint_comp_pipe(tap_frame.cur_comp_pipe_id);
+                            if (tp) {
+                                CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, tp);
+                                did_taint_cs = true;
+                                ctr_ptr = &ctr;
+                            }
+                        }
+                    }
+                    if (cmd.type == SmSecCmd::DISPATCH) CmdDispatch(cb, cmd.u[0], cmd.u[1], cmd.u[2]);
+                    else CmdDispatchIndirect(cb, ind_b, cmd.off[0]);
+                    if (__builtin_expect(did_taint_cs, 0)) {
+                        if (active_cr && CmdEndConditionalRenderingEXT) CmdEndConditionalRenderingEXT(cb);
+                        VkMemoryBarrier tmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                            VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+                        CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                           0, 1, &tmb, 0, nullptr, 0, nullptr);
+                        if (active_cr && CmdBeginConditionalRenderingEXT) CmdBeginConditionalRenderingEXT(cb, &cur_cr);
+                        if (ctr_ptr) taint_mark_ref_write_bufs_dirty(ctr_ptr->cs_ref.refs, tap_frame.cur_comp_bound_ds);
+                        VkPipeline orig_p = resolve_pipe(tap_frame.cur_comp_pipe_id);
+                        if (orig_p) CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, orig_p);
+                    }
                     break;
                 }
                 case SmSecCmd::BEGIN_RP: {
@@ -5466,6 +6503,82 @@ struct VkReplayEngine {
                                         }
                                     }
                                 }
+                                // Universal Render-Graph BDA Taint: prepare intermediate RT output descriptor BEFORE CmdBeginRendering
+                                tap_frame.cur_rp_tainted = false;
+                                tap_frame.cur_gfx_pipe_tainted = false;
+                                tap_frame.cur_rp_any_sw = false;
+                                tap_frame.cur_rp_out_slice = {};
+                                tap_frame.cur_rp_out_slice_fresh = false;
+                                tap_frame.cur_rp_out_img_cnt = 0u;
+                                if (__builtin_expect(taint_ready && !tap_frame.cur_rp_inline_id && !tap_frame.rps.empty(), 0)) {
+                                    const auto& trl = tap_frame.rps.back();
+                                    for (uint32_t k = 0; k < nc && k < SM_REPLAY_TAP_MAX_MRT; ++k) {
+                                        if (trl.color_swapchain[k]) { tap_frame.cur_rp_any_sw = true; break; }
+                                    }
+                                    if (!tap_frame.cur_rp_any_sw && nc > 0u &&
+                                        (!taint_dirty_gpu_bufs.empty() || !taint_dirty_imgs.empty())) {
+                                        uint32_t out_cnt = 0u;
+                                        for (uint32_t k = 0; k < nc && k < SM_REPLAY_TAP_MAX_MRT; ++k) {
+                                            uint64_t ci = 0ull;
+                                            if (col_vids[k]) {
+                                                auto v2i = view_to_img_id.find(col_vids[k]);
+                                                if (v2i != view_to_img_id.end()) ci = v2i->second;
+                                            }
+                                            if (ci) {
+                                                if (cols[k].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+                                                    taint_on_img_clear(cb, ci, active_cr, &cur_cr);
+                                                }
+                                                tap_frame.cur_rp_out_imgs[out_cnt++] = ci;
+                                            }
+                                        }
+                                        tap_frame.cur_rp_out_img_cnt = out_cnt;
+                                        const uint32_t rw = trl.width, rh = trl.height;
+                                        if (out_cnt > 0u && rw > 0u && rh > 0u && rw <= 8192u && rh <= 8192u) {
+                                            // Reuse existing slice ONLY if all color attachments share the exact same slice & dimensions
+                                            TaintImgSlice reuse_sl{};
+                                            bool can_reuse = true;
+                                            for (uint32_t k = 0; k < out_cnt; ++k) {
+                                                auto sit = taint_img_slices.find(tap_frame.cur_rp_out_imgs[k]);
+                                                if (sit == taint_img_slices.end() || sit->second.w != rw || sit->second.h != rh) {
+                                                    can_reuse = false; break;
+                                                }
+                                                if (k == 0u) reuse_sl = sit->second;
+                                                else if (sit->second.base_word != reuse_sl.base_word) { can_reuse = false; break; }
+                                            }
+                                            if (can_reuse && reuse_sl.base_word != 0u) {
+                                                // Also verify no external image shares this slice unless all members are attached here
+                                                auto rit = taint_slice_ref_cnt.find(reuse_sl.base_word);
+                                                if (rit != taint_slice_ref_cnt.end() && rit->second > out_cnt) can_reuse = false;
+                                            }
+                                            if (can_reuse && reuse_sl.base_word != 0u) {
+                                                tap_frame.cur_rp_out_slice = reuse_sl;
+                                                tap_frame.cur_rp_out_slice_fresh = false;
+                                            } else {
+                                                const uint64_t n = (uint64_t)rw * (uint64_t)rh;
+                                                if (taint_next_img_word + n <= (uint64_t)TAINT_IMG_PROV_WORDS) {
+                                                    tap_frame.cur_rp_out_slice = {taint_next_img_word, rw, rh};
+                                                    tap_frame.cur_rp_out_slice_fresh = true;
+                                                    taint_next_img_word += (uint32_t)n;
+                                                }
+                                            }
+                                            if (tap_frame.cur_rp_out_slice.base_word != 0u) {
+                                                uint32_t desc[4] = {
+                                                    tap_frame.cur_rp_out_slice.base_word,
+                                                    tap_frame.cur_rp_out_slice.w,
+                                                    tap_frame.cur_rp_out_slice.h,
+                                                    0u
+                                                };
+                                                if (active_cr && CmdEndConditionalRenderingEXT) CmdEndConditionalRenderingEXT(cb);
+                                                CmdUpdateBuffer(cb, taint_cur_out_rt_buf, 0, 16u, desc);
+                                                VkMemoryBarrier umb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
+                                                CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                                                   0, 1, &umb, 0, nullptr, 0, nullptr);
+                                                if (active_cr && CmdBeginConditionalRenderingEXT) CmdBeginConditionalRenderingEXT(cb, &cur_cr);
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                         CmdBeginRendering(cb, &ri);
@@ -5487,6 +6600,27 @@ struct VkReplayEngine {
                         break;
                     }
                     if (CmdEndRendering) CmdEndRendering(cb);
+                    if (__builtin_expect(tap_norm && taint_ready && !tap_frame.cur_rp_suspended, 0)) {
+                        if (tap_frame.cur_rp_tainted) {
+                            if (active_cr && CmdEndConditionalRenderingEXT) CmdEndConditionalRenderingEXT(cb);
+                            VkMemoryBarrier tmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+                            CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                               0, 1, &tmb, 0, nullptr, 0, nullptr);
+                            if (active_cr && CmdBeginConditionalRenderingEXT) CmdBeginConditionalRenderingEXT(cb, &cur_cr);
+                        } else if (tap_frame.cur_rp_out_slice_fresh && tap_frame.cur_rp_out_slice.base_word != 0u) {
+                            const uint32_t expected_end = tap_frame.cur_rp_out_slice.base_word +
+                                                          tap_frame.cur_rp_out_slice.w * tap_frame.cur_rp_out_slice.h;
+                            if (taint_next_img_word == expected_end) {
+                                taint_next_img_word = tap_frame.cur_rp_out_slice.base_word;
+                            }
+                        }
+                        tap_frame.cur_rp_tainted = false;
+                        tap_frame.cur_gfx_pipe_tainted = false;
+                        tap_frame.cur_rp_out_slice = {};
+                        tap_frame.cur_rp_out_slice_fresh = false;
+                        tap_frame.cur_rp_out_img_cnt = 0u;
+                    }
                     if (__builtin_expect(tap_norm, 0) && !tap_frame.cur_rp_suspended) {
                         tap_on_rp_end(cb);
                     }
@@ -5559,6 +6693,9 @@ struct VkReplayEngine {
                     if (asset_tag_active) {
                         auto mit = img_metas.find(cmd.h[0]);
                         if (mit != img_metas.end()) mit->second.write_ops |= (1u << 6u);
+                    }
+                    if (__builtin_expect(tap_norm && taint_ready, 0)) {
+                        taint_on_img_clear(cb, cmd.h[0], active_cr, &cur_cr);
                     }
                     if (im && cmd.u[1]) {
                         CmdClearColorImage(cb, im, (VkImageLayout)cmd.u[0],
@@ -6372,6 +7509,7 @@ struct VkReplayEngine {
         }
         drain_all_gpu();
         tap_frame.reset_frame(fid);
+        if (tap_cfg.asset_mrt_enabled) taint_begin_frame();
     }
 
     static bool tap_convert_depth_to_f32(const uint8_t* src, size_t bytes, VkFormat fmt, uint32_t w, uint32_t h,
@@ -6830,10 +7968,29 @@ struct VkReplayEngine {
 
         // 3. Track B Single-Pass Inline Pixel-Level Asset Provenance + DrawID MRT readback (zero heuristics!)
         if (tap_cfg.asset_mrt_enabled && tap_frame.inline_asset_cleared && tap_asset_img && tap_asset_draw_img && tap_asset_w > 0 && tap_asset_h > 0) {
-            const VkDeviceSize asset_bytes = (VkDeviceSize)tap_asset_w * (VkDeviceSize)tap_asset_h * 16ull;
-            const VkDeviceSize draw_bytes = (VkDeviceSize)tap_asset_w * (VkDeviceSize)tap_asset_h * 4ull;
+            const size_t px_cnt = (size_t)tap_asset_w * (size_t)tap_asset_h;
+            const VkDeviceSize asset_bytes = (VkDeviceSize)px_cnt * 16ull;
+            const VkDeviceSize draw_bytes = (VkDeviceSize)px_cnt * 4ull;
             const VkDeviceSize draw_off = (asset_bytes + 63ull) & ~63ull;
-            if (ensure_readback(draw_off + draw_bytes)) {
+            // Collect unique full-res GPU RT provenance slices populated by BDA Render-Graph Taint
+            struct RtCopyItem { uint32_t base_word = 0u; VkDeviceSize rb_off = 0ull; };
+            std::vector<RtCopyItem> rt_copies;
+            std::unordered_map<uint32_t, VkDeviceSize> slice_to_rb_off;
+            VkDeviceSize total_rb_bytes = (draw_off + draw_bytes + 63ull) & ~63ull;
+            if (taint_ready && taint_img_prov_buf && !taint_dirty_imgs.empty()) {
+                for (uint64_t diid : taint_dirty_imgs) {
+                    auto sit = taint_img_slices.find(diid);
+                    if (sit == taint_img_slices.end()) continue;
+                    const TaintImgSlice& sl = sit->second;
+                    if (sl.base_word == 0u || sl.w != tap_asset_w || sl.h != tap_asset_h) continue;
+                    if (slice_to_rb_off.find(sl.base_word) == slice_to_rb_off.end()) {
+                        slice_to_rb_off[sl.base_word] = total_rb_bytes;
+                        rt_copies.push_back({sl.base_word, total_rb_bytes});
+                        total_rb_bytes += ((VkDeviceSize)px_cnt * 4ull + 63ull) & ~63ull;
+                    }
+                }
+            }
+            if (ensure_readback(total_rb_bytes)) {
                 ResetCommandBuffer(aux_cb, 0);
                 VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
                 BeginCommandBuffer(aux_cb, &bi);
@@ -6846,8 +8003,10 @@ struct VkReplayEngine {
                         VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, ims[i],
                         {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
                 }
+                VkMemoryBarrier tmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                    VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
                 CmdPipelineBarrier(aux_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                   0, 0, nullptr, 0, nullptr, 2, bs);
+                                   0, rt_copies.empty() ? 0u : 1u, rt_copies.empty() ? nullptr : &tmb, 0, nullptr, 2, bs);
                 VkBufferImageCopy r0{};
                 r0.bufferOffset = 0;
                 r0.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -6858,6 +8017,10 @@ struct VkReplayEngine {
                 r1.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                 r1.imageExtent = {tap_asset_w, tap_asset_h, 1};
                 CmdCopyImageToBuffer(aux_cb, tap_asset_draw_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb_buf, 1, &r1);
+                for (const auto& rc : rt_copies) {
+                    VkBufferCopy bc{(VkDeviceSize)rc.base_word * 4ull, rc.rb_off, (VkDeviceSize)px_cnt * 4ull};
+                    CmdCopyBuffer(aux_cb, taint_img_prov_buf, rb_buf, 1, &bc);
+                }
                 EndCommandBuffer(aux_cb);
                 VkSubmitInfo rsi{VK_STRUCTURE_TYPE_SUBMIT_INFO};
                 rsi.commandBufferCount = 1;
@@ -6865,10 +8028,21 @@ struct VkReplayEngine {
                 QueueSubmit(q_slots[0], 1, &rsi, VK_NULL_HANDLE);
                 QueueWaitIdle(q_slots[0]);
 
-                const size_t px_cnt = (size_t)tap_asset_w * (size_t)tap_asset_h;
                 const uint32_t* asset_u32 = reinterpret_cast<const uint32_t*>(rb_ptr);
                 std::vector<uint32_t> draw_ids(px_cnt, SM_REPLAY_TAP_NO_DRAW);
                 sm_replay_tap_unpack_id_rgba8(rb_ptr + draw_off, px_cnt, draw_ids.data());
+
+                std::unordered_map<uint64_t, const uint32_t*> rt_prov_pixels;
+                if (!rt_copies.empty()) {
+                    for (uint64_t diid : taint_dirty_imgs) {
+                        auto sit = taint_img_slices.find(diid);
+                        if (sit == taint_img_slices.end()) continue;
+                        auto oit = slice_to_rb_off.find(sit->second.base_word);
+                        if (oit != slice_to_rb_off.end()) {
+                            rt_prov_pixels[diid] = reinterpret_cast<const uint32_t*>(rb_ptr + oit->second);
+                        }
+                    }
+                }
 
                 char bpath[512];
                 snprintf(bpath, sizeof(bpath), "%s/f%06llu_gbuf_drawid_fmt98.bin", tap_dir.c_str(), (unsigned long long)fid);
@@ -6891,7 +8065,8 @@ struct VkReplayEngine {
                     tap_asset_w, tap_asset_h, asset_u32, draw_ids.data(), tap_frame.draws,
                     ds_img_views, view_to_img_id, img_content_hash, img_asset_id, img_is_gpu_gen,
                     asset_index.asset_count() > 0u ? &asset_index : nullptr,
-                    pixel_asset_hashes, &pixel_prov_u8, &pixel_asset_ids, &pixel_img_ids);
+                    pixel_asset_hashes, &pixel_prov_u8, &pixel_asset_ids, &pixel_img_ids,
+                    rt_prov_pixels.empty() ? nullptr : &rt_prov_pixels);
 
                 snprintf(bpath, sizeof(bpath), "%s/f%06llu_asset_id_fmt98.bin", tap_dir.c_str(), (unsigned long long)fid);
                 SmReplayTapFileHeader ahdr{SM_REPLAY_TAP_MAGIC, fid, 0u, SM_REPLAY_TAP_ATT_ASSETID,
@@ -6905,12 +8080,12 @@ struct VkReplayEngine {
                     sm_replay_tap_write_asset_prov_ppm(bpath, tap_asset_w, tap_asset_h, pixel_prov_u8.data());
                 }
 
-                // Export exact per-image provenance legend (fXXXXXX_asset_legend.jsonl) + fail-closed log of GPU_RT / UNACCOUNTED
+                // Export exact per-(image, asset_id) provenance legend (fXXXXXX_asset_legend.jsonl)
                 struct LegendRec { uint32_t px = 0; uint32_t aid = 0; uint64_t hash = 0; uint8_t prov = 0; };
-                std::unordered_map<uint64_t, LegendRec> legend;
+                std::map<std::pair<uint64_t, uint32_t>, LegendRec> legend;
                 for (size_t i = 0; i < px_cnt; ++i) {
                     if (pixel_prov_u8[i] == SM_ASSET_PROV_NONE) continue;
-                    auto& lr = legend[pixel_img_ids[i]];
+                    auto& lr = legend[{pixel_img_ids[i], pixel_asset_ids[i]}];
                     lr.px++;
                     lr.aid = pixel_asset_ids[i];
                     lr.hash = pixel_asset_hashes[i];
@@ -6919,7 +8094,7 @@ struct VkReplayEngine {
                 snprintf(bpath, sizeof(bpath), "%s/f%06llu_asset_legend.jsonl", tap_dir.c_str(), (unsigned long long)fid);
                 if (FILE* lf = fopen(bpath, "w")) {
                     for (const auto& kv : legend) {
-                        const uint64_t iid = kv.first;
+                        const uint64_t iid = kv.first.first;
                         const auto& lr = kv.second;
                         const SmAssetEntry* ae = (lr.aid && !asset_index.empty()) ? asset_index.get(lr.aid) : nullptr;
                         auto imit = img_metas.find(iid);
@@ -6935,24 +8110,25 @@ struct VkReplayEngine {
                 }
 
                 const size_t total_static = astats.smas_hit_px + astats.static_hash_px;
-                printf("[smrast_replay --tap] Asset-MRT f%06llu: covered=%zu tex_res=%zu smas=%zu static_hash=%zu gpu_rt=%zu unaccounted=%zu (static_tot=%zu, uniq_assets=%zu, uniq_imgs=%zu, rps=%u, draws=%llu, pipes=%llu/%llu)\n",
+                printf("[smrast_replay --tap] Asset-MRT f%06llu: covered=%zu tex_res=%zu smas=%zu (rt_inh=%zu) static_hash=%zu gpu_rt=%zu unaccounted=%zu (static_tot=%zu, uniq_assets=%zu, uniq_imgs=%zu, rps=%u, draws=%llu, pipes=%llu/%llu)\n",
                        (unsigned long long)fid, astats.covered_px, astats.tex_resolved_px,
-                       astats.smas_hit_px, astats.static_hash_px, astats.gpu_rt_px, astats.unaccounted_px,
+                       astats.smas_hit_px, astats.rt_inherited_px, astats.static_hash_px, astats.gpu_rt_px, astats.unaccounted_px,
                        total_static, astats.unique_assets, astats.unique_imgs,
                        tap_frame.inline_id_rps, (unsigned long long)tap_frame.inline_id_draws,
                        (unsigned long long)tap_frame.id_pipes_ok, (unsigned long long)tap_frame.id_pipes_fail);
                 if (astats.gpu_rt_px > 0u || astats.unaccounted_px > 0u) {
                     for (const auto& kv : legend) {
                         if (kv.second.prov == SM_ASSET_PROV_GPU_RT || kv.second.prov == SM_ASSET_PROV_UNACCOUNTED) {
-                            auto imit = img_metas.find(kv.first);
+                            const uint64_t liid = kv.first.first;
+                            auto imit = img_metas.find(liid);
                             const char* tag = (kv.second.prov == SM_ASSET_PROV_GPU_RT) ? "GPU_RT" : "UNACCOUNTED";
                             if (imit != img_metas.end()) {
                                 const auto& m = imit->second;
                                 printf("  [%s] img=0x%llx px=%u fmt=%d %ux%u mips=%u layers=%u usage=0x%x flags=0x%x write_ops=0x%x fail=%u\n",
-                                       tag, (unsigned long long)kv.first, kv.second.px, (int)m.fmt, m.w, m.h,
+                                       tag, (unsigned long long)liid, kv.second.px, (int)m.fmt, m.w, m.h,
                                        m.mips, m.layers, m.orig_usage, m.orig_flags, m.write_ops, m.last_fail_reason);
                             } else {
-                                printf("  [%s] img=0x%llx px=%u (no ImgMeta)\n", tag, (unsigned long long)kv.first, kv.second.px);
+                                printf("  [%s] img=0x%llx px=%u (no ImgMeta)\n", tag, (unsigned long long)liid, kv.second.px);
                             }
                         }
                     }
@@ -7297,6 +8473,8 @@ struct VkReplayEngine {
                         case SMCL_DESTROY_PIPE: {
                             lazy_pipes.erase(oid);
                             tap_saved_gfx_pipes.erase(oid);
+                            tap_saved_comp_pipes.erase(oid);
+                            taint_pipe_reflects.erase(oid);
                             pipe_metas.erase(oid);
                             auto it = pipes.find(oid);
                             if (it != pipes.end()) {
@@ -8150,8 +9328,14 @@ struct VkReplayEngine {
                     size_t start_off = c.off;
                     uint64_t id = c.u64(), plid = c.u64(), mid = c.u64();
                     (void)c.str();
+                    uint64_t comp_skey = 0ull;
+                    auto kit = mod_spv_key.find(mid);
+                    if (kit != mod_spv_key.end()) comp_skey = kit->second;
                     uint8_t em_c = c.u8();
-                    if (em_c & 1u) { (void)c.u64(); (void)c.u64(); }
+                    if (em_c & 1u) {
+                        uint64_t ih0 = c.u64(), ih1 = c.u64();
+                        comp_skey = ih0 ^ (ih1 * 0x9E3779B97F4A7C15ull);
+                    }
                     if (em_c & 2u) (void)c.u32();
                     if (em_c & 4u) (void)c.u32();
                     if (c.u8()) {
@@ -8163,6 +9347,7 @@ struct VkReplayEngine {
                         rec.op = op;
                         rec.pl = lookup(pls, plid);
                         rec.stage_mods.push_back(lookup(mods, mid));
+                        rec.stage_spv_keys.push_back(comp_skey);
                         rec.payload.assign(c.p + start_off, c.p + c.off);
                         auto pit = pipes.find(id);
                         if (pit != pipes.end()) {
@@ -8213,10 +9398,20 @@ struct VkReplayEngine {
                         if (kind == 1) {
                             ref_off = scratch_bis.size();
                             scratch_bis.resize(ref_off + dc);
+                            std::vector<SmDsBufBinding>* db_vec = nullptr;
+                            const bool sync_taint_b = (taint_ready && dsid && taint_bound_ds_ids.count(dsid) != 0u);
+                            if (asset_tag_active && dsid && dc > 0u) {
+                                db_vec = &ds_bufs[dsid][b];
+                                if (db_vec->size() < (size_t)ae + dc) db_vec->resize((size_t)ae + dc);
+                            }
                             for (uint32_t k = 0; k < dc; ++k) {
                                 uint64_t r_b = c.u64();
                                 VkBuffer lb = r_b ? lookup(bufs, r_b) : VK_NULL_HANDLE;
                                 uint64_t bo = c.u64(), br = c.u64();
+                                if (db_vec) {
+                                    (*db_vec)[(size_t)ae + k] = {r_b, bo, br};
+                                    if (sync_taint_b) taint_sync_buf_slot(ae + k, (*db_vec)[(size_t)ae + k]);
+                                }
                                 auto& bi = scratch_bis[ref_off + k];
                                 if (lb) { bi.buffer = lb; bi.offset = bo; bi.range = br; }
                                 else if (r_b == 0 && has_null_desc) { bi.buffer = VK_NULL_HANDLE; bi.offset = 0; bi.range = VK_WHOLE_SIZE; }
@@ -8227,13 +9422,17 @@ struct VkReplayEngine {
                             ref_off = scratch_iis.size();
                             scratch_iis.resize(ref_off + dc);
                             std::vector<uint64_t>* ds_vec = nullptr;
+                            const bool sync_taint_i = (taint_ready && dsid && w.descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER && taint_bound_ds_ids.count(dsid) != 0u);
                             if (asset_tag_active && dsid && w.descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER && dc > 0u) {
                                 ds_vec = &ds_img_views[dsid][b];
                                 if (ds_vec->size() < (size_t)ae + dc) ds_vec->resize((size_t)ae + dc, 0ull);
                             }
                             for (uint32_t k = 0; k < dc; ++k) {
                                 uint64_t r_s = c.u64(), r_v = c.u64();
-                                if (ds_vec) (*ds_vec)[(size_t)ae + k] = r_v;
+                                if (ds_vec) {
+                                    (*ds_vec)[(size_t)ae + k] = r_v;
+                                    if (sync_taint_i) taint_sync_img_slot(ae + k, r_v);
+                                }
                                 if (asset_tag_active && w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && r_v) {
                                     auto v2i = view_to_img_id.find(r_v);
                                     if (v2i != view_to_img_id.end()) {
@@ -8361,6 +9560,40 @@ struct VkReplayEngine {
                                     const size_t need = (size_t)cp.dstArrayElement + cp.descriptorCount;
                                     if (dv.size() < need) dv.resize(need, 0ull);
                                     std::memcpy(dv.data() + cp.dstArrayElement, tmp, (size_t)cp.descriptorCount * sizeof(uint64_t));
+                                    if (taint_ready && taint_bound_ds_ids.count(dst_id) != 0u) {
+                                        for (uint32_t k = 0; k < cp.descriptorCount; ++k) {
+                                            taint_sync_img_slot(cp.dstArrayElement + k, tmp[k]);
+                                        }
+                                    }
+                                }
+                            }
+                            auto bsit = ds_bufs.find(src_id);
+                            if (bsit != ds_bufs.end()) {
+                                auto bsbit = bsit->second.find(cp.srcBinding);
+                                if (bsbit != bsit->second.end()) {
+                                    const auto& bsv = bsbit->second;
+                                    SmDsBufBinding b_small[16];
+                                    std::vector<SmDsBufBinding> b_big;
+                                    SmDsBufBinding* btmp = b_small;
+                                    if (cp.descriptorCount > 16u) {
+                                        b_big.resize(cp.descriptorCount);
+                                        btmp = b_big.data();
+                                    }
+                                    for (uint32_t k = 0; k < cp.descriptorCount; ++k) {
+                                        const size_t si = (size_t)cp.srcArrayElement + k;
+                                        btmp[k] = (si < bsv.size()) ? bsv[si] : SmDsBufBinding{};
+                                    }
+                                    auto& bdv = ds_bufs[dst_id][cp.dstBinding];
+                                    const size_t bneed = (size_t)cp.dstArrayElement + cp.descriptorCount;
+                                    if (bdv.size() < bneed) bdv.resize(bneed);
+                                    for (uint32_t k = 0; k < cp.descriptorCount; ++k) {
+                                        bdv[(size_t)cp.dstArrayElement + k] = btmp[k];
+                                    }
+                                    if (taint_ready && taint_bound_ds_ids.count(dst_id) != 0u) {
+                                        for (uint32_t k = 0; k < cp.descriptorCount; ++k) {
+                                            taint_sync_buf_slot(cp.dstArrayElement + k, btmp[k]);
+                                        }
+                                    }
                                 }
                             }
                         }
