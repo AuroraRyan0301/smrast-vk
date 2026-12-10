@@ -6,6 +6,8 @@
 #include <unordered_set>
 #include <vector>
 
+class SmAssetIndex;
+
 // ============================================================================
 // SmRast Unified Replay Data Export Module (Hardware + Software ICD Agnostic)
 //
@@ -26,6 +28,7 @@ inline constexpr uint32_t SM_REPLAY_TAP_ATT_DEPTH  = 0xFFFFu;
 inline constexpr uint32_t SM_REPLAY_TAP_ATT_PREUI  = 0xFFFEu;
 inline constexpr uint32_t SM_REPLAY_TAP_ATT_DRAWID = 0xFFFDu;
 inline constexpr uint32_t SM_REPLAY_TAP_ATT_MASK   = 0xFFFCu;
+inline constexpr uint32_t SM_REPLAY_TAP_ATT_INSTID = 0xFFFBu;
 inline constexpr uint32_t SM_REPLAY_TAP_NO_DRAW    = 0xFFFFFFFFu;
 
 struct SmReplayTapFileHeader {
@@ -53,6 +56,7 @@ struct SmReplayTapConfig {
     uint64_t preui_first_fs = 0;
 
     bool id_pass_enabled = false;
+    bool inst_mrt_enabled = false;   // single-pass inline R32G32B32A32_UINT hardware InstanceID + draw_id MRT via SPIR-V IR
     bool dual_hide_enabled = false;
     bool hide_continuous = false;    // skip matching draws inline on EVERY frame (for TAA-clean 2-pass clean plates!)
     bool mask_only = false;          // export locked player mask during ID-Pass without running in-place Hide-Pass
@@ -66,6 +70,12 @@ struct SmReplayTapConfig {
     uint32_t roi_min_pct = 60u; // percentage of draw's pixels inside ROI+foreground depth
 
     bool export_previews = true;
+
+    // Track B: Universal O(1) Asset-Side Path & Semantic Index (SMAS01)
+    std::string asset_index_path;
+    std::string dump_asset_catalog_path;
+    std::vector<std::string> hide_asset_substrs;
+    std::unordered_set<uint32_t> skip_asset_ids;
 
     std::unordered_set<uint32_t> skip_draws;
     std::unordered_set<uint64_t> skip_fs;
@@ -109,6 +119,9 @@ struct SmReplayTapDrawMeta {
     uint64_t ind_key = 0;
     uint64_t pc_hash = 0;       // hash of bound push constants at draw time
     uint64_t ind_geo_key = 0;   // GPU-readback indirect draw geometry key (indexCount/firstIndex/vertexOffset)
+    uint32_t asset_id = 0;      // Track B: O(1) resolved SMAS01 asset ID (0 = unknown)
+    uint64_t ib_slice_hash = 0; // Track B: normalized relative IB topology hash (cached once per slice)
+    uint64_t asset_group_hash = 0; // Track B: LOD-invariant canonical asset group hash
 };
 
 // Hash helpers (exact FNV-1a 64-bit matching smrast_tap.cpp)
@@ -174,11 +187,17 @@ bool sm_replay_tap_write_pass_map_json(const std::string& path,
                                        size_t copy_count,
                                        size_t staging_bytes);
 bool sm_replay_tap_write_draws_jsonl(const std::string& path,
-                                     const std::vector<SmReplayTapDrawMeta>& draws);
+                                     const std::vector<SmReplayTapDrawMeta>& draws,
+                                     const SmAssetIndex* opt_assets = nullptr);
 bool sm_replay_tap_write_stable_id_ppm(const std::string& path,
                                        uint32_t width, uint32_t height,
                                        const uint32_t* draw_ids,
                                        const std::vector<SmReplayTapDrawMeta>& draws);
+bool sm_replay_tap_write_hw_inst_ppm(const std::string& path,
+                                     uint32_t width, uint32_t height,
+                                     const uint32_t* inst_rgba32,
+                                     const uint32_t* draw_ids,
+                                     const std::vector<SmReplayTapDrawMeta>& draws);
 bool sm_replay_tap_write_preview_ppm(const std::string& path,
                                      uint32_t width, uint32_t height,
                                      uint32_t vk_format, uint32_t att_idx,

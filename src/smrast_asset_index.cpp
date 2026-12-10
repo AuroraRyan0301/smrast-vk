@@ -1,0 +1,305 @@
+#include "smrast_asset_index.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstring>
+
+namespace {
+
+inline uint64_t mix64_asset(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30u)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27u)) * 0x94d049bb133111ebull;
+    return x ^ (x >> 31u);
+}
+
+// Fast 64-bit word-at-a-time streaming hash (FNV-1a/Wy-style mixing, ~8 GB/s on CPU, zero external deps)
+inline uint64_t hash_bytes_step(uint64_t h, const uint8_t* p, size_t n) {
+    size_t i = 0u;
+    while (i + 8u <= n) {
+        uint64_t w = 0ull;
+        std::memcpy(&w, p + i, 8u);
+        h ^= w;
+        h *= 0x9E3779B97F4A7C15ull;
+        h ^= (h >> 33u);
+        i += 8u;
+    }
+    if (i < n) {
+        uint64_t tail = 0ull;
+        std::memcpy(&tail, p + i, n - i);
+        h ^= tail ^ (static_cast<uint64_t>(n - i) << 56u);
+        h *= 0x9E3779B97F4A7C15ull;
+        h ^= (h >> 33u);
+    }
+    return h;
+}
+
+inline uint64_t hash_str64(const std::string& s) {
+    uint64_t h = 0xCBF29CE484222325ull;
+    h = hash_bytes_step(h, reinterpret_cast<const uint8_t*>(s.data()), s.size());
+    return mix64_asset(h ^ s.size());
+}
+
+template <typename T>
+uint64_t hash_ib_slice_impl(const T* indices, uint32_t index_count) {
+    if (!indices || index_count < 3u) return 0ull;
+    const uint32_t head_n = std::min<uint32_t>(index_count, 256u);
+    const uint32_t tail_start = (index_count > 256u) ? std::max<uint32_t>(256u, index_count - 64u) : index_count;
+    const uint32_t tail_n = index_count - tail_start;
+
+    uint32_t min_idx = static_cast<uint32_t>(indices[0]);
+    for (uint32_t i = 1u; i < head_n; ++i) {
+        uint32_t v = static_cast<uint32_t>(indices[i]);
+        if (v < min_idx) min_idx = v;
+    }
+    for (uint32_t i = 0u; i < tail_n; ++i) {
+        uint32_t v = static_cast<uint32_t>(indices[tail_start + i]);
+        if (v < min_idx) min_idx = v;
+    }
+
+    uint32_t norm[320];
+    uint32_t n_out = 0u;
+    for (uint32_t i = 0u; i < head_n; ++i) norm[n_out++] = static_cast<uint32_t>(indices[i]) - min_idx;
+    for (uint32_t i = 0u; i < tail_n; ++i) norm[n_out++] = static_cast<uint32_t>(indices[tail_start + i]) - min_idx;
+
+    uint64_t h = mix64_asset(static_cast<uint64_t>(index_count) ^ 0x4942544F504F3031ull);
+    h = hash_bytes_step(h, reinterpret_cast<const uint8_t*>(norm), static_cast<size_t>(n_out) * 4u);
+    h = mix64_asset(h);
+    return h ? h : 1ull;
+}
+
+std::string to_lower_ascii(const std::string& s) {
+    std::string out = s;
+    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+} // namespace
+
+bool sm_asset_vk_format_block_info(uint32_t vk_format, uint32_t& block_w, uint32_t& block_h, uint32_t& block_bytes) {
+    // Standard Vulkan 1.3 VkFormat enum values
+    switch (vk_format) {
+        // BC1 (RGB/RGBA) & BC4 (8 bytes per 4x4 block)
+        case 131u: case 132u: case 133u: case 134u: // BC1
+        case 139u: case 140u:                       // BC4
+            block_w = 4u; block_h = 4u; block_bytes = 8u; return true;
+        // BC2, BC3, BC5, BC6H, BC7 (16 bytes per 4x4 block)
+        case 135u: case 136u: // BC2
+        case 137u: case 138u: // BC3
+        case 141u: case 142u: // BC5
+        case 143u: case 144u: // BC6H
+        case 145u: case 146u: // BC7
+            block_w = 4u; block_h = 4u; block_bytes = 16u; return true;
+        // Uncompressed 1/2/4/8-byte formats
+        case 9u: case 13u: // R8
+            block_w = 1u; block_h = 1u; block_bytes = 1u; return true;
+        case 16u: case 70u: case 76u: // RG8 / R16
+            block_w = 1u; block_h = 1u; block_bytes = 2u; return true;
+        case 37u: case 38u: case 43u: case 44u: case 50u: case 64u: case 83u: case 100u: case 122u:
+            block_w = 1u; block_h = 1u; block_bytes = 4u; return true;
+        case 91u: case 97u:
+            block_w = 1u; block_h = 1u; block_bytes = 8u; return true;
+        default:
+            return false;
+    }
+}
+
+uint64_t sm_asset_hash_tex_mip(const uint8_t* src,
+                               size_t src_bytes,
+                               uint32_t mip_w,
+                               uint32_t mip_h,
+                               uint32_t block_w,
+                               uint32_t block_h,
+                               uint32_t block_bytes,
+                               uint32_t row_pitch_bytes) {
+    if (!src || mip_w == 0u || mip_h == 0u || block_w == 0u || block_h == 0u || block_bytes == 0u) return 0ull;
+    const uint32_t bx = (mip_w + block_w - 1u) / block_w;
+    const uint32_t by = (mip_h + block_h - 1u) / block_h;
+    const size_t tight_row = static_cast<size_t>(bx) * block_bytes;
+    const size_t pitch = (row_pitch_bytes >= tight_row) ? static_cast<size_t>(row_pitch_bytes) : tight_row;
+    if (by == 0u) return 0ull;
+    const size_t last_row_end = static_cast<size_t>(by - 1u) * pitch + tight_row;
+    if (last_row_end > src_bytes) return 0ull;
+
+    uint64_t h = mix64_asset((static_cast<uint64_t>(mip_w) << 32u) | (static_cast<uint64_t>(mip_h) << 8u) | block_bytes);
+    if (pitch == tight_row) {
+        h = hash_bytes_step(h, src, tight_row * by);
+    } else {
+        for (uint32_t r = 0u; r < by; ++r) {
+            h = hash_bytes_step(h, src + static_cast<size_t>(r) * pitch, tight_row);
+        }
+    }
+    h = mix64_asset(h);
+    return h ? h : 1ull;
+}
+
+uint64_t sm_asset_hash_ib_slice_u16(const uint16_t* indices, uint32_t index_count) {
+    return hash_ib_slice_impl<uint16_t>(indices, index_count);
+}
+
+uint64_t sm_asset_hash_ib_slice_u32(const uint32_t* indices, uint32_t index_count) {
+    return hash_ib_slice_impl<uint32_t>(indices, index_count);
+}
+
+std::string sm_asset_canonical_group(const std::string& raw_path) {
+    std::string s = raw_path;
+    for (char& c : s) if (c == '\\') c = '/';
+    // Strip trailing file extension (.dds, .uasset, .mesh, .TextureMap, etc.)
+    size_t slash = s.find_last_of('/');
+    size_t dot = s.find_last_of('.');
+    if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) {
+        s.resize(dot);
+    }
+    // Strip trailing _LOD\d+ / _lod\d+ suffix so LOD0/LOD1/LOD2 merge cleanly
+    if (s.size() >= 5u) {
+        size_t pos = s.size();
+        while (pos > 0u && std::isdigit(static_cast<unsigned char>(s[pos - 1u]))) --pos;
+        if (pos < s.size() && pos >= 4u) {
+            std::string pfx = to_lower_ascii(s.substr(pos - 4u, 4u));
+            if (pfx == "_lod") s.resize(pos - 4u);
+        }
+    }
+    return s;
+}
+
+void SmAssetIndex::clear() {
+    assets_.clear();
+    tex_map_.clear();
+    ib_map_.clear();
+    tex_entries_.clear();
+    ib_entries_.clear();
+}
+
+uint32_t SmAssetIndex::add_asset(const std::string& path, const std::string& group, uint32_t resource_type, uint32_t flags) {
+    SmAssetEntry e{};
+    e.id = static_cast<uint32_t>(assets_.size()) + 1u;
+    e.path = path;
+    e.group = group.empty() ? sm_asset_canonical_group(path) : group;
+    e.resource_type = resource_type;
+    e.flags = flags;
+    e.group_hash = hash_str64(e.group);
+    assets_.push_back(std::move(e));
+    return assets_.back().id;
+}
+
+void SmAssetIndex::add_tex_hash(uint64_t h, uint32_t asset_id, uint32_t meta) {
+    if (h == 0ull || asset_id == 0u || asset_id > assets_.size()) return;
+    if (tex_map_.emplace(h, asset_id).second) {
+        tex_entries_.push_back({h, asset_id, meta});
+    }
+}
+
+void SmAssetIndex::add_ib_hash(uint64_t h, uint32_t asset_id, uint32_t meta) {
+    if (h == 0ull || asset_id == 0u || asset_id > assets_.size()) return;
+    if (ib_map_.emplace(h, asset_id).second) {
+        ib_entries_.push_back({h, asset_id, meta});
+    }
+}
+
+bool SmAssetIndex::save(const std::string& path) const {
+    std::string strtab;
+    std::vector<SmAssetDiskRec> recs;
+    recs.reserve(assets_.size());
+    for (const auto& a : assets_) {
+        SmAssetDiskRec r{};
+        r.path_off = static_cast<uint32_t>(strtab.size());
+        strtab.append(a.path);
+        strtab.push_back('\0');
+        r.group_off = static_cast<uint32_t>(strtab.size());
+        strtab.append(a.group);
+        strtab.push_back('\0');
+        r.resource_type = a.resource_type;
+        r.flags = a.flags;
+        recs.push_back(r);
+    }
+
+    SmAssetIndexHeader hdr{};
+    hdr.magic = SM_ASSET_INDEX_MAGIC;
+    hdr.version = SM_ASSET_INDEX_VERSION;
+    hdr.asset_count = static_cast<uint32_t>(recs.size());
+    hdr.tex_hash_count = static_cast<uint32_t>(tex_entries_.size());
+    hdr.ib_hash_count = static_cast<uint32_t>(ib_entries_.size());
+    hdr.string_bytes = static_cast<uint64_t>(strtab.size());
+
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) return false;
+    bool ok = (fwrite(&hdr, sizeof(hdr), 1u, f) == 1u);
+    if (ok && !recs.empty()) ok = (fwrite(recs.data(), sizeof(SmAssetDiskRec), recs.size(), f) == recs.size());
+    if (ok && !tex_entries_.empty()) ok = (fwrite(tex_entries_.data(), sizeof(SmAssetHashEntry), tex_entries_.size(), f) == tex_entries_.size());
+    if (ok && !ib_entries_.empty()) ok = (fwrite(ib_entries_.data(), sizeof(SmAssetHashEntry), ib_entries_.size(), f) == ib_entries_.size());
+    if (ok && !strtab.empty()) ok = (fwrite(strtab.data(), 1u, strtab.size(), f) == strtab.size());
+    fclose(f);
+    return ok;
+}
+
+bool SmAssetIndex::load(const std::string& path) {
+    clear();
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    SmAssetIndexHeader hdr{};
+    if (fread(&hdr, sizeof(hdr), 1u, f) != 1u ||
+        hdr.magic != SM_ASSET_INDEX_MAGIC || hdr.version != SM_ASSET_INDEX_VERSION ||
+        hdr.asset_count > 10000000u || hdr.tex_hash_count > 50000000u || hdr.ib_hash_count > 50000000u ||
+        hdr.string_bytes > (1ull << 31)) {
+        fclose(f);
+        return false;
+    }
+
+    std::vector<SmAssetDiskRec> recs(hdr.asset_count);
+    tex_entries_.resize(hdr.tex_hash_count);
+    ib_entries_.resize(hdr.ib_hash_count);
+    std::string strtab(static_cast<size_t>(hdr.string_bytes), '\0');
+
+    bool ok = true;
+    if (ok && hdr.asset_count) ok = (fread(recs.data(), sizeof(SmAssetDiskRec), hdr.asset_count, f) == hdr.asset_count);
+    if (ok && hdr.tex_hash_count) ok = (fread(tex_entries_.data(), sizeof(SmAssetHashEntry), hdr.tex_hash_count, f) == hdr.tex_hash_count);
+    if (ok && hdr.ib_hash_count) ok = (fread(ib_entries_.data(), sizeof(SmAssetHashEntry), hdr.ib_hash_count, f) == hdr.ib_hash_count);
+    if (ok && hdr.string_bytes) ok = (fread(&strtab[0], 1u, static_cast<size_t>(hdr.string_bytes), f) == static_cast<size_t>(hdr.string_bytes));
+    fclose(f);
+    if (!ok) { clear(); return false; }
+
+    // Ensure NUL termination on string table for fail-closed reads
+    if (!strtab.empty() && strtab.back() != '\0') { clear(); return false; }
+
+    assets_.reserve(hdr.asset_count);
+    for (uint32_t i = 0u; i < hdr.asset_count; ++i) {
+        if (recs[i].path_off >= strtab.size() || recs[i].group_off >= strtab.size()) {
+            clear();
+            return false;
+        }
+        SmAssetEntry e{};
+        e.id = i + 1u;
+        e.path = strtab.c_str() + recs[i].path_off;
+        e.group = strtab.c_str() + recs[i].group_off;
+        e.resource_type = recs[i].resource_type;
+        e.flags = recs[i].flags;
+        e.group_hash = hash_str64(e.group);
+        assets_.push_back(std::move(e));
+    }
+
+    tex_map_.reserve(hdr.tex_hash_count);
+    for (const auto& te : tex_entries_) {
+        if (te.asset_id == 0u || te.asset_id > hdr.asset_count) { clear(); return false; }
+        tex_map_[te.hash] = te.asset_id;
+    }
+    ib_map_.reserve(hdr.ib_hash_count);
+    for (const auto& ie : ib_entries_) {
+        if (ie.asset_id == 0u || ie.asset_id > hdr.asset_count) { clear(); return false; }
+        ib_map_[ie.hash] = ie.asset_id;
+    }
+    return true;
+}
+
+std::unordered_set<uint32_t> SmAssetIndex::match_substr(const std::string& substr) const {
+    std::unordered_set<uint32_t> out;
+    if (substr.empty()) return out;
+    const std::string needle = to_lower_ascii(substr);
+    for (const auto& a : assets_) {
+        if (to_lower_ascii(a.path).find(needle) != std::string::npos ||
+            to_lower_ascii(a.group).find(needle) != std::string::npos) {
+            out.insert(a.id);
+        }
+    }
+    return out;
+}

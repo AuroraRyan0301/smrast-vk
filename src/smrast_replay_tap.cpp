@@ -1,4 +1,5 @@
 #include "smrast_replay_tap.h"
+#include "smrast_asset_index.h"
 
 #include <algorithm>
 #include <cmath>
@@ -321,6 +322,7 @@ bool sm_replay_tap_should_skip_draw(const SmReplayTapDrawMeta& dm,
     if (dm.vb0_key && extra_skip_vb0 && !extra_skip_vb0->empty() && extra_skip_vb0->count(dm.vb0_key) != 0) return true;
     if (dm.ib_key && extra_skip_ib && !extra_skip_ib->empty() && extra_skip_ib->count(dm.ib_key) != 0) return true;
     if (dm.ind_key && extra_skip_ind && !extra_skip_ind->empty() && extra_skip_ind->count(dm.ind_key) != 0) return true;
+    if (dm.asset_id != 0u && !cfg.skip_asset_ids.empty() && cfg.skip_asset_ids.count(dm.asset_id) != 0) return true;
     return false;
 }
 
@@ -459,15 +461,26 @@ void sm_replay_tap_build_locked_mask(
     }
 }
 
+static void write_json_escaped(FILE* f, const std::string& s) {
+    fputc('"', f);
+    for (unsigned char c : s) {
+        if (c == '"' || c == '\\') { fputc('\\', f); fputc(c, f); }
+        else if (c < 0x20u) fprintf(f, "\\u%04x", c);
+        else fputc(c, f);
+    }
+    fputc('"', f);
+}
+
 bool sm_replay_tap_write_draws_jsonl(const std::string& path,
-                                     const std::vector<SmReplayTapDrawMeta>& draws) {
+                                     const std::vector<SmReplayTapDrawMeta>& draws,
+                                     const SmAssetIndex* opt_assets) {
     FILE* df = fopen(path.c_str(), "w");
     if (!df) return false;
     for (const auto& d : draws) {
         const uint64_t sk = sm_replay_tap_stable_instance_key(d);
         fprintf(df, "{\"id\":%u,\"rp\":%u,\"pipe\":\"%016llx\",\"vs\":\"%016llx\",\"fs\":\"%016llx\","
                     "\"idx\":%u,\"cnt\":%u,\"inst\":%u,\"vb0\":\"%016llx\",\"ib\":\"%016llx\",\"ind\":\"%016llx\","
-                    "\"pc\":\"%016llx\",\"ind_geo\":\"%016llx\",\"stable_id\":\"%016llx\"}\n",
+                    "\"pc\":\"%016llx\",\"ind_geo\":\"%016llx\",\"stable_id\":\"%016llx\"",
                 d.draw_id, d.rp_idx, static_cast<unsigned long long>(d.pipe_id),
                 static_cast<unsigned long long>(d.vs_hash), static_cast<unsigned long long>(d.fs_hash),
                 static_cast<unsigned>(d.indexed), d.cnt, d.inst,
@@ -477,6 +490,19 @@ bool sm_replay_tap_write_draws_jsonl(const std::string& path,
                 static_cast<unsigned long long>(d.pc_hash),
                 static_cast<unsigned long long>(d.ind_geo_key),
                 static_cast<unsigned long long>(sk));
+        if (d.ib_slice_hash != 0ull) {
+            fprintf(df, ",\"ib_hash\":\"%016llx\"", static_cast<unsigned long long>(d.ib_slice_hash));
+        }
+        if (d.asset_id != 0u) {
+            fprintf(df, ",\"asset_id\":%u", d.asset_id);
+            if (opt_assets) {
+                if (const SmAssetEntry* ae = opt_assets->get(d.asset_id)) {
+                    fputs(",\"asset_path\":", df); write_json_escaped(df, ae->path);
+                    fputs(",\"asset_group\":", df); write_json_escaped(df, ae->group);
+                }
+            }
+        }
+        fputs("}\n", df);
     }
     fclose(df);
     return true;
@@ -520,6 +546,79 @@ bool sm_replay_tap_write_stable_id_ppm(const std::string& path,
             rgb[i * 3 + 1] = static_cast<uint8_t>((c >> 8u) & 0xFFu);
             rgb[i * 3 + 2] = static_cast<uint8_t>((c >> 16u) & 0xFFu);
         }
+    }
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) return false;
+    fprintf(f, "P6\n%u %u\n255\n", width, height);
+    fwrite(rgb.data(), 1, rgb.size(), f);
+    fclose(f);
+    return true;
+}
+
+bool sm_replay_tap_write_hw_inst_ppm(const std::string& path,
+                                     uint32_t width, uint32_t height,
+                                     const uint32_t* inst_rgba32,
+                                     const uint32_t* draw_ids,
+                                     const std::vector<SmReplayTapDrawMeta>& draws) {
+    if (!inst_rgba32 || width == 0u || height == 0u) return false;
+    const size_t npix = static_cast<size_t>(width) * height;
+    std::vector<uint8_t> rgb(npix * 3u, 0u);
+
+    uint32_t max_did = 0u;
+    for (const auto& d : draws) {
+        if (d.draw_id > max_did && d.draw_id < 2000000u) max_did = d.draw_id;
+    }
+    std::vector<uint64_t> draw_fallback(static_cast<size_t>(max_did) + 1u, 0ull);
+    for (const auto& d : draws) {
+        if (d.draw_id <= max_did) draw_fallback[d.draw_id] = sm_replay_tap_stable_instance_key(d);
+    }
+
+    // Pass 1 (O(N) linear scan, <1ms): Detect whether each draw is a single-object draw (1 unique piv_hash
+    // across all its pixels — e.g. Yasuke, guards, moving NPCs) vs a multi-instance batch (banners, 151 trees,
+    // building tiles, Mesh Shader walls/roads). Single-object draws keep their motion-invariant stable_id
+    // (0 color drift even when walking/running across the map!), while multi-instance batches split per piv_hash!
+    std::vector<uint32_t> first_piv(static_cast<size_t>(max_did) + 1u, 0u);
+    std::vector<uint8_t>  draw_multi_piv(static_cast<size_t>(max_did) + 1u, 0u);
+    if (draw_ids) {
+        for (size_t i = 0; i < npix; ++i) {
+            const uint32_t did = draw_ids[i];
+            const uint32_t piv = inst_rgba32[i * 4 + 1];
+            if (did == SM_REPLAY_TAP_NO_DRAW || did > max_did || piv == 0u) continue;
+            if (first_piv[did] == 0u) first_piv[did] = piv;
+            else if (first_piv[did] != piv) draw_multi_piv[did] = 1u;
+        }
+    }
+
+    for (size_t i = 0; i < npix; ++i) {
+        const uint32_t mat_idx   = inst_rgba32[i * 4 + 0];
+        const uint32_t piv_hash  = inst_rgba32[i * 4 + 1];
+        const uint32_t raw_inst  = inst_rgba32[i * 4 + 2];
+        const uint32_t pipe_tag  = inst_rgba32[i * 4 + 3];
+        const uint32_t did       = draw_ids ? draw_ids[i] : SM_REPLAY_TAP_NO_DRAW;
+        if (mat_idx == 0u && piv_hash == 0u && raw_inst == 0u && pipe_tag == 0u && did == SM_REPLAY_TAP_NO_DRAW) {
+            continue;
+        }
+        const bool is_valid_did = (did != SM_REPLAY_TAP_NO_DRAW && did <= max_did && draw_fallback[did] != 0ull);
+        const bool is_multi_inst = (!is_valid_did) || (draw_multi_piv[did] != 0u);
+        uint64_t key = 0ull;
+        if (piv_hash != 0u && is_multi_inst) {
+            // Multi-instance batch (banners, 151 trees, building tiles, Mesh Shader walls): split by hardware 3D world pivot / persistent ID!
+            key = mix64_tap(static_cast<uint64_t>(piv_hash) ^ 0xA5A5A5A55A5A5A5Aull);
+        } else if (is_valid_did) {
+            // Single-instance draw (moving characters, Yasuke, guards, NPCs): rock-solid motion-invariant stable draw/asset key!
+            key = draw_fallback[did];
+        } else if (piv_hash != 0u) {
+            key = mix64_tap(static_cast<uint64_t>(piv_hash) ^ 0xA5A5A5A55A5A5A5Aull);
+        } else if (mat_idx != 0u) {
+            key = mix64_tap(static_cast<uint64_t>(mat_idx) ^ (static_cast<uint64_t>(pipe_tag) << 32u));
+        } else if (raw_inst != 0u) {
+            key = mix64_tap(static_cast<uint64_t>(raw_inst) ^ (static_cast<uint64_t>(pipe_tag) << 32u));
+        } else {
+            key = mix64_tap(static_cast<uint64_t>(pipe_tag) ^ (static_cast<uint64_t>(did) << 32u));
+        }
+        rgb[i * 3 + 0] = static_cast<uint8_t>(48u + ((key      ) & 0xBFu));
+        rgb[i * 3 + 1] = static_cast<uint8_t>(48u + ((key >>  8) & 0xBFu));
+        rgb[i * 3 + 2] = static_cast<uint8_t>(48u + ((key >> 16) & 0xBFu));
     }
     FILE* f = fopen(path.c_str(), "wb");
     if (!f) return false;

@@ -113,6 +113,49 @@ SmSpirvBuiltins sm_spirv_reflect_builtins(const std::vector<uint32_t>& spv);
 // (replaces fragile GLSL text `body.find(".length()")` checks when promoting SSBOs to BDA).
 bool sm_spirv_has_op_array_length(const std::vector<uint32_t>& spv);
 
+// Inspect highest declared Location decoration among Input or Output variables in a SPIR-V module.
+// Returns true and sets out_max_loc (0xFFFFFFFFu if no Location-decorated vars exist).
+bool sm_spirv_max_io_location(const std::vector<uint32_t>& spv, bool is_output, uint32_t& out_max_loc);
+
+// Universal SPIR-V VS Instance-ID extraction result.
+struct SmSpirvInstPatchResult {
+    bool     patched          = false;
+    bool     has_raw_inst_id  = false;
+    bool     has_l1_mat_idx   = false;
+    bool     has_l2_pivot     = false;
+};
+
+// Pure SPIR-V IR pass for Vertex Shaders (ExecutionModel Vertex):
+// Traces universal per-instance input (Location==inst_input_loc or BuiltIn InstanceIndex/DrawIndex)
+// through L1 SSBO indirection (mat_idx) and L2 SSBO transform/world-pivot load, and emits
+// `flat out uvec4(mat_idx, quantized_world_pivot_hash, raw_inst_id, pipe_tag)` at `out_loc`.
+SmSpirvInstPatchResult sm_spirv_patch_vs_emit_instance_id(std::vector<uint32_t>& spv,
+                                                          uint32_t out_loc,
+                                                          uint32_t inst_input_loc,
+                                                          uint32_t pipe_tag);
+
+// Pure SPIR-V IR pass for Mesh Shaders (ExecutionModel MeshEXT):
+// Automatically traces WorkgroupId -> L1 cluster/instance table -> L2 persistent world-chunk/object ID,
+// and writes `PerPrimitiveEXT out uvec4[MaxPrimitives]` at `out_loc` alongside existing PerPrimitiveEXT stores.
+SmSpirvInstPatchResult sm_spirv_patch_ms_emit_instance_id(std::vector<uint32_t>& spv,
+                                                          uint32_t out_loc,
+                                                          uint32_t pipe_tag);
+
+// Pure SPIR-V IR pass for Fragment Shaders (ExecutionModel Fragment):
+// Preserves 100% of original FS logic (including OpDemoteToHelperInvocationEXT / OpKill /
+// EarlyFragmentTests / existing MRT outputs 0..N-1) and appends:
+//   - when has_vs_in_loc==true: `flat in uvec4` (or `PerPrimitiveEXT`) at `in_loc` -> `out uvec4` at `out_inst_loc`
+//   - when has_vs_in_loc==false: writes `uvec4(0, 0, 0, fallback_pipe_tag)` to `out_inst_loc`
+//   - optionally (when emit_draw_mrt==true) `out vec4` at `out_draw_loc` = vec4(1.0) for BlendConstants draw_id.
+bool sm_spirv_patch_fs_append_id_mrt(std::vector<uint32_t>& spv,
+                                     uint32_t in_loc,
+                                     uint32_t out_inst_loc,
+                                     uint32_t out_draw_loc,
+                                     bool emit_draw_mrt,
+                                     bool has_vs_in_loc = true,
+                                     uint32_t fallback_pipe_tag = 0u,
+                                     bool per_primitive_in = false);
+
 // Transform Feedback (VK_EXT_transform_feedback) reflected output attribute descriptor.
 struct SmXfbAttr {
     uint32_t src_vec4 = 0u; // 0=gl_Position, 1+loc=varying loc

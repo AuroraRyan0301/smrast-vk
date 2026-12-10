@@ -11,6 +11,7 @@
 #include "smrast_spirv_ir.h"
 #include "smrast_trace_compiler.h"
 #include "smrast_replay_tap.h"
+#include "smrast_asset_index.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -1706,5 +1707,128 @@ TEST_CASE("Trace Shrinkage: adaptive XOR UPLOAD_BATCH and GOP pack roundtrip") {
             std::memcpy(bad_cnt.data() + 12, &huge, 4);
             CHECK_FALSE(sm_decode_gop_pack_index(bad_cnt.data(), bad_cnt.size(), bad_out));
         }
+    }
+}
+
+// ============================================================================
+// 16. Track A (Universal SPIR-V Instance-ID) & Track B (O(1) Asset Index SMAS01)
+// ============================================================================
+TEST_CASE("Track A + Track B: SPIR-V Instance-ID patching & O(1) SMAS01 Asset Index") {
+    SUBCASE("sm_spirv_patch_vs_emit_instance_id & sm_spirv_patch_fs_append_id_mrt produce valid SPIR-V") {
+        // Minimal Vertex Shader with InstanceIndex input + OpReturn
+        SpvBuilder vs;
+        vs.emit(sm_spv::OpCapability, {1u});
+        vs.emit(sm_spv::OpMemoryModel, {0u, 1u});
+        vs.emit(sm_spv::OpEntryPoint, {0u, 10u, 0x6e69616du, 0u, 7u}); // Vertex %10 "main" %7
+        vs.emit(sm_spv::OpDecorate, {7u, sm_spv::DecorationBuiltIn, 43u}); // BuiltIn InstanceIndex
+        vs.emit(sm_spv::OpTypeVoid, {1u});
+        vs.emit(sm_spv::OpTypeFunction, {2u, 1u});
+        vs.emit(sm_spv::OpTypeInt, {3u, 32u, 0u});
+        vs.emit(sm_spv::OpTypePointer, {6u, sm_spv::StorageClassInput, 3u});
+        vs.emit(sm_spv::OpVariable, {6u, 7u, sm_spv::StorageClassInput});
+        vs.emit(sm_spv::OpFunction, {1u, 10u, 0u, 2u});
+        vs.emit(sm_spv::OpLabel, {11u});
+        vs.emit(sm_spv::OpLoad, {3u, 12u, 7u});
+        vs.emit(253u, {}); // OpReturn
+        vs.emit(sm_spv::OpFunctionEnd, {});
+
+        auto vres = sm_spirv_patch_vs_emit_instance_id(vs.words, 15u, 0u, 7u);
+        CHECK(vres.patched);
+        CHECK(vres.has_raw_inst_id);
+        CHECK(sm_spirv_validate_stream(vs.words));
+        uint32_t max_out = 0u;
+        CHECK(sm_spirv_max_io_location(vs.words, true, max_out));
+        CHECK_EQ(max_out, 15u);
+
+        // Minimal Fragment Shader (existing MRT 0) -> append MRT 5 (inst) + MRT 6 (draw)
+        SpvBuilder fs;
+        fs.emit(sm_spv::OpCapability, {1u});
+        fs.emit(sm_spv::OpMemoryModel, {0u, 1u});
+        fs.emit(sm_spv::OpEntryPoint, {4u, 20u, 0x6e69616du, 0u, 15u}); // Fragment %20 "main" %15
+        fs.emit(sm_spv::OpDecorate, {15u, sm_spv::DecorationLocation, 0u});
+        fs.emit(sm_spv::OpTypeVoid, {1u});
+        fs.emit(sm_spv::OpTypeFunction, {2u, 1u});
+        fs.emit(sm_spv::OpTypeFloat, {3u, 32u});
+        fs.emit(sm_spv::OpTypeVector, {4u, 3u, 4u});
+        fs.emit(sm_spv::OpTypePointer, {5u, sm_spv::StorageClassOutput, 4u});
+        fs.emit(sm_spv::OpVariable, {5u, 15u, sm_spv::StorageClassOutput});
+        fs.emit(sm_spv::OpFunction, {1u, 20u, 0u, 2u});
+        fs.emit(sm_spv::OpLabel, {21u});
+        fs.emit(253u, {});
+        fs.emit(sm_spv::OpFunctionEnd, {});
+
+        CHECK(sm_spirv_patch_fs_append_id_mrt(fs.words, 15u, 5u, 6u, true, true, 7u, true));
+        CHECK(sm_spirv_validate_stream(fs.words));
+        uint32_t max_fs_out = 0u;
+        CHECK(sm_spirv_max_io_location(fs.words, true, max_fs_out));
+        CHECK_EQ(max_fs_out, 6u);
+    }
+
+    SUBCASE("SmAssetIndex DX12 256B row-pitch invariance, u16==u32 IB hash, LOD grouping, SMAS01 roundtrip") {
+        // 1. DX12 256-byte row-pitch padding must produce IDENTICAL mip hash to tightly-packed DDS!
+        //    64x64 BC7: 16x16 blocks * 16B/block = 256B tight row; 32x32 BC7: 8x8 blocks * 16B = 128B tight row -> padded to 256B!
+        const uint32_t w = 32u, h = 32u, bw = 4u, bh = 4u, bb = 16u;
+        const uint32_t tight_row = (w / bw) * bb; // 128 bytes
+        const uint32_t padded_row = 256u;         // DX12 D3D12_TEXTURE_DATA_PITCH_ALIGNMENT
+        std::vector<uint8_t> tight(8u * tight_row);
+        std::vector<uint8_t> padded(8u * padded_row, 0xEEu); // garbage padding bytes!
+        for (uint32_t r = 0; r < 8u; ++r) {
+            for (uint32_t c = 0; c < tight_row; ++c) {
+                uint8_t v = static_cast<uint8_t>((r * 37u + c * 13u + 5u) & 0xFFu);
+                tight[r * tight_row + c] = v;
+                padded[r * padded_row + c] = v;
+            }
+        }
+        uint64_t h_tight = sm_asset_hash_tex_mip(tight.data(), tight.size(), w, h, bw, bh, bb, 0u);
+        uint64_t h_pad   = sm_asset_hash_tex_mip(padded.data(), padded.size(), w, h, bw, bh, bb, padded_row);
+        CHECK(h_tight != 0ull);
+        CHECK_EQ(h_tight, h_pad);
+
+        // 2. Normalized IB topology hash: u16 == u32 AND invariant to vertexOffset shift!
+        const uint16_t ib16[6] = {10, 11, 12, 12, 11, 13};
+        const uint32_t ib32[6] = {10010, 10011, 10012, 10012, 10011, 10013}; // shifted +10000 and widened to u32!
+        uint64_t h_ib16 = sm_asset_hash_ib_slice_u16(ib16, 6u);
+        uint64_t h_ib32 = sm_asset_hash_ib_slice_u32(ib32, 6u);
+        CHECK(h_ib16 != 0ull);
+        CHECK_EQ(h_ib16, h_ib32);
+
+        // 3. Canonical LOD grouping strips _LOD0/_LOD2 and extensions
+        CHECK_EQ(sm_asset_canonical_group("Characters/Yasuke/Armor_LOD0.mesh"),
+                 sm_asset_canonical_group("Characters/Yasuke/Armor_LOD2.dds"));
+        CHECK_EQ(sm_asset_canonical_group("Env/Trees/SM_Pine_01_lod1.uasset"),
+                 sm_asset_canonical_group("Env/Trees/SM_Pine_01.uexp"));
+
+        // 4. SMAS01 binary save/load roundtrip + O(1) lookup + case-insensitive match_substr + tap skip
+        SmAssetIndex idx;
+        uint32_t a_yasuke = idx.add_asset("Characters/Yasuke/Armor_LOD0.dds");
+        uint32_t a_pine   = idx.add_asset("Env/Trees/SM_Pine_01_LOD0.dds");
+        idx.add_tex_hash(h_tight, a_yasuke, (32u << 16u) | 32u);
+        idx.add_ib_hash(h_ib16, a_pine, 6u);
+
+        const std::string smas_path = "/tmp/smrast_unit_test.smas";
+        REQUIRE(idx.save(smas_path));
+
+        SmAssetIndex loaded;
+        REQUIRE(loaded.load(smas_path));
+        CHECK_EQ(loaded.asset_count(), 2u);
+        CHECK_EQ(loaded.lookup_tex(h_pad), a_yasuke);
+        CHECK_EQ(loaded.lookup_ib(h_ib32), a_pine);
+        CHECK_EQ(loaded.lookup_tex(0x123456789ull), 0u);
+        REQUIRE(loaded.get(a_yasuke) != nullptr);
+        CHECK_EQ(loaded.get(a_yasuke)->path, "Characters/Yasuke/Armor_LOD0.dds");
+
+        auto matched = loaded.match_substr("yasuke");
+        CHECK_EQ(matched.size(), 1u);
+        CHECK(matched.count(a_yasuke) == 1u);
+
+        SmReplayTapConfig tcfg{};
+        tcfg.skip_asset_ids = matched;
+        SmReplayTapDrawMeta dm{};
+        dm.asset_id = a_yasuke;
+        CHECK(sm_replay_tap_should_skip_draw(dm, tcfg, nullptr, nullptr, nullptr, nullptr));
+        dm.asset_id = a_pine;
+        CHECK_FALSE(sm_replay_tap_should_skip_draw(dm, tcfg, nullptr, nullptr, nullptr, nullptr));
+
+        std::remove(smas_path.c_str());
     }
 }
