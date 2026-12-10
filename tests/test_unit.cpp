@@ -1528,3 +1528,124 @@ TEST_CASE("smrast_replay_tap: ID-Pass SPIR-V, BlendConstants roundtrip, Auto-ROI
         std::remove((pfx + ".jsonl").c_str());
     }
 }
+
+// ============================================================================
+// 15. Storage Shrinkage: Adaptive XOR UPLOAD_BATCH & GOP Pack (SMGP01) Codec
+// ============================================================================
+TEST_CASE("Trace Shrinkage: adaptive XOR UPLOAD_BATCH and GOP pack roundtrip") {
+    SUBCASE("Adaptive XOR selects XOR for sparse UBO deltas and RAW for dense ring-buffer wraps") {
+        SmWriteCoalescer wc;
+        wc.set_adaptive_xor(true);
+
+        // Epoch 1: initialize 4096-byte UBO with non-zero pattern
+        std::vector<uint8_t> init_buf(4096u);
+        for (size_t i = 0; i < init_buf.size(); ++i) {
+            init_buf[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+        }
+        wc.record_write(0x100ull, 0u, init_buf.data(), init_buf.size(), false);
+        SmUploadBatch b1;
+        CHECK(wc.flush_epoch(0x1u, b1));
+        // First write from zero shadow has identical sparsity in raw vs xor -> must stay RAW
+        CHECK_EQ(static_cast<uint32_t>(b1.flags & SMCL_UPLOAD_FLAG_XOR), 0u);
+        CHECK(b1.payload == init_buf);
+
+        // Epoch 2: mutate 4 bytes in every 64-byte struct across the 4096-byte UBO
+        // (gap < 256B so SmWriteCoalescer emits one contiguous 4096B span, with 93.75% unchanged bytes!)
+        std::vector<uint8_t> ubo_f2 = init_buf;
+        for (size_t off = 0; off < 4096u; off += 64u) {
+            ubo_f2[off + 0] ^= 0xA5u;
+            ubo_f2[off + 1] ^= 0x5Au;
+            ubo_f2[off + 2] ^= 0x3Cu;
+            ubo_f2[off + 3] ^= 0xC3u;
+        }
+        wc.record_write(0x100ull, 0u, ubo_f2.data(), ubo_f2.size(), false);
+        SmUploadBatch b2;
+        CHECK(wc.flush_epoch(0x1u, b2));
+        // Adaptive XOR must fire because XOR payload is 93.75% zero while RAW is dense!
+        CHECK((b2.flags & SMCL_UPLOAD_FLAG_XOR) != 0u);
+        CHECK_EQ(wc.stat_output_xor_batches, 1u);
+        // Reconstruct bit-exact via shadow ^= payload
+        std::vector<uint8_t> recon = init_buf;
+        for (size_t m = 0, poff = 0; m < b2.groups.size(); ++m) {
+            for (const auto& sp : b2.groups[m].spans) {
+                for (uint32_t k = 0; k < sp.len; ++k) {
+                    recon[static_cast<size_t>(sp.dst_off) + k] ^= b2.payload[poff + k];
+                }
+                poff += sp.len;
+            }
+        }
+        CHECK(recon == ubo_f2);
+
+        // Epoch 3: ring-buffer wrap collision — overwrite same address with unrelated sparse-zero data
+        // (new data has many zeros, old data is dense -> XOR would DESTROY zeros and inflate zstd!)
+        std::vector<uint8_t> ring_wrap(4096u, 0u);
+        for (size_t i = 0; i < 4096u; i += 16u) ring_wrap[i] = static_cast<uint8_t>((i >> 4) ^ 0x5Au);
+        wc.record_write(0x100ull, 0u, ring_wrap.data(), ring_wrap.size(), false);
+        SmUploadBatch b3;
+        CHECK(wc.flush_epoch(0x1u, b3));
+        // Adaptive XOR must REJECT XOR here (no ring-buffer inflation!) and emit bit-exact RAW
+        CHECK_EQ(static_cast<uint32_t>(b3.flags & SMCL_UPLOAD_FLAG_XOR), 0u);
+        CHECK(b3.payload == ring_wrap);
+
+        // Epoch 4: disabling adaptive_xor forces RAW even for tiny sparse mutation
+        wc.set_adaptive_xor(false);
+        std::vector<uint8_t> ubo_f4 = ring_wrap;
+        ubo_f4[100] ^= 0xFFu;
+        wc.record_write(0x100ull, 0u, ubo_f4.data(), ubo_f4.size(), false);
+        SmUploadBatch b4;
+        CHECK(wc.flush_epoch(0x1u, b4));
+        CHECK_EQ(static_cast<uint32_t>(b4.flags & SMCL_UPLOAD_FLAG_XOR), 0u);
+    }
+
+    SUBCASE("SMGP01 GOP pack encode/decode roundtrip and malformed input rejection") {
+        std::vector<uint64_t> fids = {1515u, 1516u, 1517u, 1520u, 1525u};
+        std::vector<std::pair<uint64_t, std::vector<uint8_t>>> frames(fids.size());
+        for (size_t i = 0; i < fids.size(); ++i) {
+            frames[i].first = fids[i];
+            frames[i].second.resize(32u + i * 73u);
+            for (size_t k = 0; k < frames[i].second.size(); ++k) {
+                frames[i].second[k] = static_cast<uint8_t>((i * 19u + k * 7u) & 0xFFu);
+            }
+        }
+        std::vector<uint8_t> packed;
+        sm_encode_gop_pack(frames, packed);
+        CHECK(packed.size() > 16u + fids.size() * sizeof(SmGopFrameEntry));
+
+        std::vector<SmGopFrameEntry> decoded;
+        CHECK(sm_decode_gop_pack_index(packed.data(), packed.size(), decoded));
+        CHECK_EQ(decoded.size(), fids.size());
+        for (size_t i = 0; i < fids.size(); ++i) {
+            CHECK_EQ(decoded[i].frame_id, fids[i]);
+            CHECK_EQ(decoded[i].raw_len, static_cast<uint32_t>(frames[i].second.size()));
+            CHECK(static_cast<size_t>(decoded[i].raw_off) + decoded[i].raw_len <= packed.size());
+            CHECK_EQ(std::memcmp(packed.data() + decoded[i].raw_off, frames[i].second.data(), frames[i].second.size()), 0);
+        }
+
+        // Malformed inputs must fail closed
+        std::vector<SmGopFrameEntry> bad_out;
+        CHECK_FALSE(sm_decode_gop_pack_index(nullptr, 0u, bad_out));
+        CHECK_FALSE(sm_decode_gop_pack_index(packed.data(), 12u, bad_out)); // truncated header
+        {
+            std::vector<uint8_t> bad_magic = packed;
+            bad_magic[0] ^= 0xFFu;
+            CHECK_FALSE(sm_decode_gop_pack_index(bad_magic.data(), bad_magic.size(), bad_out));
+        }
+        {
+            std::vector<uint8_t> bad_ver = packed;
+            uint32_t v = 99u;
+            std::memcpy(bad_ver.data() + 8, &v, 4);
+            CHECK_FALSE(sm_decode_gop_pack_index(bad_ver.data(), bad_ver.size(), bad_out));
+        }
+        {
+            std::vector<uint8_t> trunc = packed;
+            trunc.pop_back(); // last frame payload now OOB
+            CHECK_FALSE(sm_decode_gop_pack_index(trunc.data(), trunc.size(), bad_out));
+        }
+        {
+            std::vector<uint8_t> bad_cnt = packed;
+            uint32_t huge = 0x10000000u;
+            std::memcpy(bad_cnt.data() + 12, &huge, 4);
+            CHECK_FALSE(sm_decode_gop_pack_index(bad_cnt.data(), bad_cnt.size(), bad_out));
+        }
+    }
+}

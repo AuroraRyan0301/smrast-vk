@@ -124,6 +124,15 @@ bool SmWriteCoalescer::flush_epoch(uint8_t war_lane_mask, SmUploadBatch& out_bat
     std::sort(dirty_mems_.begin(), dirty_mems_.end());
     bool all_4b_aligned = true;
 
+    struct PendingMemEmit {
+        uint64_t mid = 0;
+        std::vector<std::pair<uint64_t, uint64_t>> merged_ivs;
+        std::vector<SmUploadSpan> spans;
+    };
+    std::vector<PendingMemEmit> emits;
+    emits.reserve(dirty_mems_.size());
+    size_t total_payload_bytes = 0;
+
     for (uint64_t mid : dirty_mems_) {
         auto it = mems_.find(mid);
         if (it == mems_.end()) continue;
@@ -146,14 +155,14 @@ bool SmWriteCoalescer::flush_epoch(uint8_t war_lane_mask, SmUploadBatch& out_bat
         sh.dirty_ivs.clear();
 
         // 2. Exact byte-level diff against committed shadow (eliminates dead overwrites & no-op bytes)
+        // NOTE: defer committing staging -> committed until after adaptive XOR evaluation!
         std::vector<std::pair<uint64_t, uint64_t>> changed;
         const uint8_t* stg = sh.staging.data();
-        uint8_t* com = sh.committed.data();
+        const uint8_t* com = sh.committed.data();
         for (const auto& iv : merged) {
             uint64_t pos = iv.first;
             const uint64_t end = iv.second;
             while (pos < end) {
-                // Skip identical bytes quickly in 8-byte chunks
                 while (pos + 8 <= end) {
                     uint64_t a, b;
                     std::memcpy(&a, stg + pos, 8);
@@ -166,7 +175,6 @@ bool SmWriteCoalescer::flush_epoch(uint8_t war_lane_mask, SmUploadBatch& out_bat
 
                 const uint64_t diff_start = pos;
                 while (pos < end) {
-                    // Advance until we find a run of >= 16 identical bytes or reach end
                     while (pos < end && stg[pos] != com[pos]) pos++;
                     uint64_t eq_start = pos;
                     while (pos + 8 <= end) {
@@ -177,20 +185,22 @@ bool SmWriteCoalescer::flush_epoch(uint8_t war_lane_mask, SmUploadBatch& out_bat
                         pos += 8;
                     }
                     while (pos < end && stg[pos] == com[pos]) pos++;
-                    // Only split an already-CPU-written interval on large unchanged runs (>= 256 B);
-                    // tiny 16-64 B zero paddings inside a struct/UBO stay contiguous to avoid span explosion
-                    // while NEVER touching a single byte outside the original CPU-written dirty interval!
                     if (pos - eq_start >= 256 || pos >= end) {
                         changed.push_back({diff_start, eq_start});
                         break;
                     }
                 }
             }
-            // Commit staging -> committed across the dirty interval to maintain invariant committed == staging
-            std::memcpy(com + iv.first, stg + iv.first, static_cast<size_t>(end - iv.first));
         }
 
-        if (changed.empty()) continue;
+        if (changed.empty()) {
+            // Still ensure committed == staging for any no-op intervals
+            for (const auto& iv : merged) {
+                std::memcpy(sh.committed.data() + iv.first, sh.staging.data() + iv.first,
+                            static_cast<size_t>(iv.second - iv.first));
+            }
+            continue;
+        }
 
         // 3. Coalesce nearby changed spans within coalesce_gap_ and align to 4-byte boundaries
         const uint64_t max_bound = (sh.alloc_size > 0) ? sh.alloc_size : static_cast<uint64_t>(sh.committed.size());
@@ -199,7 +209,6 @@ bool SmWriteCoalescer::flush_epoch(uint8_t war_lane_mask, SmUploadBatch& out_bat
         for (const auto& ch : changed) {
             uint64_t s = ch.first;
             uint64_t e = ch.second;
-            // Align to 4-byte boundary whenever max_bound permits
             uint64_t a_s = s & ~3ull;
             uint64_t a_e = (e + 3ull) & ~3ull;
             if (a_e <= max_bound) {
@@ -213,43 +222,107 @@ bool SmWriteCoalescer::flush_epoch(uint8_t war_lane_mask, SmUploadBatch& out_bat
             }
         }
 
-        // Ensure committed buffer covers any 4-byte rounded tails (zero-padded)
         uint64_t max_end = spans.back().second;
         if (sh.committed.size() < max_end) {
             sh.committed.resize(static_cast<size_t>(max_end), 0u);
             sh.staging.resize(static_cast<size_t>(max_end), 0u);
         }
 
-        SmUploadMemGroup grp;
-        grp.mem_id = mid;
-        grp.spans.reserve(spans.size());
+        PendingMemEmit pme;
+        pme.mid = mid;
+        pme.merged_ivs = std::move(merged);
+        pme.spans.reserve(spans.size());
         for (const auto& sp : spans) {
             const uint64_t slen = sp.second - sp.first;
             if (slen == 0) continue;
-            // Split if a single span somehow exceeds UINT32_MAX (defensive)
             uint64_t cur = sp.first;
             uint64_t rem = slen;
             while (rem > 0) {
                 const uint32_t chunk = static_cast<uint32_t>(std::min<uint64_t>(rem, 0x7FFFFFFCu));
                 if ((cur & 3ull) != 0 || (chunk & 3u) != 0) all_4b_aligned = false;
-                grp.spans.push_back({cur, chunk});
-                const size_t p_off = out_batch.payload.size();
-                out_batch.payload.resize(p_off + chunk);
-                std::memcpy(out_batch.payload.data() + p_off, sh.committed.data() + cur, chunk);
+                pme.spans.push_back({cur, chunk});
+                total_payload_bytes += chunk;
                 cur += chunk;
                 rem -= chunk;
             }
         }
-        if (!grp.spans.empty()) {
-            stat_output_spans += grp.spans.size();
-            out_batch.groups.push_back(std::move(grp));
-        }
+        if (!pme.spans.empty()) emits.push_back(std::move(pme));
     }
     dirty_mems_.clear();
 
-    if (out_batch.groups.empty()) {
+    if (emits.empty()) {
         stat_noop_epochs++;
         return false;
+    }
+
+    // 4. Adaptive RAW vs XOR selection: only emit XOR when (stg ^ com) has strictly >6.25% more
+    // zero bytes than raw `stg` (crushes fixed-offset UBOs, never inflates bump-allocated ring buffers!).
+    bool use_xor = false;
+    if (adaptive_xor_ && total_payload_bytes >= 64u) {
+        size_t raw_z = 0, xor_z = 0;
+        for (const auto& em : emits) {
+            const MemShadow& sh = mems_.at(em.mid);
+            const uint8_t* stg = sh.staging.data();
+            const uint8_t* com = sh.committed.data();
+            for (const auto& sp : em.spans) {
+                const uint8_t* sp_p = stg + sp.dst_off;
+                const uint8_t* cp_p = com + sp.dst_off;
+                size_t k = 0;
+                for (; k + 8 <= sp.len; k += 8) {
+                    uint64_t sv, cv;
+                    std::memcpy(&sv, sp_p + k, 8);
+                    std::memcpy(&cv, cp_p + k, 8);
+                    if (sv == 0ull) raw_z += 8u;
+                    if (sv == cv) xor_z += 8u;
+                }
+                for (; k < sp.len; ++k) {
+                    if (sp_p[k] == 0u) raw_z++;
+                    if (sp_p[k] == cp_p[k]) xor_z++;
+                }
+            }
+        }
+        if (xor_z > raw_z + (total_payload_bytes / 16u)) {
+            use_xor = true;
+            out_batch.flags |= SMCL_UPLOAD_FLAG_XOR;
+            stat_output_xor_batches++;
+        }
+    }
+
+    // 5. Materialize payload (raw or 64-bit word-wise XOR) and commit staging -> committed
+    out_batch.payload.resize(total_payload_bytes);
+    out_batch.groups.reserve(emits.size());
+    size_t p_off = 0;
+    for (auto& em : emits) {
+        MemShadow& sh = mems_.at(em.mid);
+        const uint8_t* stg = sh.staging.data();
+        uint8_t* com = sh.committed.data();
+        for (const auto& sp : em.spans) {
+            uint8_t* dst = out_batch.payload.data() + p_off;
+            const uint8_t* sp_p = stg + sp.dst_off;
+            if (use_xor) {
+                const uint8_t* cp_p = com + sp.dst_off;
+                size_t k = 0;
+                for (; k + 8 <= sp.len; k += 8) {
+                    uint64_t sv, cv;
+                    std::memcpy(&sv, sp_p + k, 8);
+                    std::memcpy(&cv, cp_p + k, 8);
+                    uint64_t xv = sv ^ cv;
+                    std::memcpy(dst + k, &xv, 8);
+                }
+                for (; k < sp.len; ++k) dst[k] = sp_p[k] ^ cp_p[k];
+            } else {
+                std::memcpy(dst, sp_p, sp.len);
+            }
+            p_off += sp.len;
+        }
+        for (const auto& iv : em.merged_ivs) {
+            std::memcpy(com + iv.first, stg + iv.first, static_cast<size_t>(iv.second - iv.first));
+        }
+        stat_output_spans += em.spans.size();
+        SmUploadMemGroup grp;
+        grp.mem_id = em.mid;
+        grp.spans = std::move(em.spans);
+        out_batch.groups.push_back(std::move(grp));
     }
 
     if (!all_4b_aligned) {
@@ -683,4 +756,64 @@ bool sm_scan_and_rewrite_cb_blob(
         modified = true;
     }
     return modified;
+}
+
+// ============================================================================
+// Multi-Frame GOP Pack Codec (.smgp / .smgp.zst)
+// ============================================================================
+
+void sm_encode_gop_pack(const std::vector<std::pair<uint64_t, std::vector<uint8_t>>>& frames,
+                        std::vector<uint8_t>& out_pack) {
+    out_pack.clear();
+    const uint32_t n = static_cast<uint32_t>(frames.size());
+    size_t total_payload = 0;
+    for (const auto& f : frames) total_payload += f.second.size();
+    const size_t hdr_bytes = 16u + static_cast<size_t>(n) * sizeof(SmGopFrameEntry);
+    out_pack.reserve(hdr_bytes + total_payload);
+    push_u64(out_pack, SM_GOP_PACK_MAGIC);
+    push_u32(out_pack, SM_GOP_PACK_VERSION);
+    push_u32(out_pack, n);
+    uint64_t cur_off = hdr_bytes;
+    for (const auto& f : frames) {
+        SmGopFrameEntry e{};
+        e.frame_id = f.first;
+        e.raw_off = static_cast<uint32_t>(cur_off);
+        e.raw_len = static_cast<uint32_t>(f.second.size());
+        const size_t pos = out_pack.size();
+        out_pack.resize(pos + sizeof(SmGopFrameEntry));
+        std::memcpy(out_pack.data() + pos, &e, sizeof(SmGopFrameEntry));
+        cur_off += f.second.size();
+    }
+    for (const auto& f : frames) {
+        if (!f.second.empty()) {
+            const size_t pos = out_pack.size();
+            out_pack.resize(pos + f.second.size());
+            std::memcpy(out_pack.data() + pos, f.second.data(), f.second.size());
+        }
+    }
+}
+
+bool sm_decode_gop_pack_index(const uint8_t* pack_data, size_t pack_len,
+                              std::vector<SmGopFrameEntry>& out_entries) {
+    out_entries.clear();
+    if (!pack_data || pack_len < 16u) return false;
+    uint64_t magic = 0;
+    uint32_t ver = 0, n = 0;
+    std::memcpy(&magic, pack_data + 0, 8);
+    std::memcpy(&ver, pack_data + 8, 4);
+    std::memcpy(&n, pack_data + 12, 4);
+    if (magic != SM_GOP_PACK_MAGIC || ver != SM_GOP_PACK_VERSION) return false;
+    const size_t table_bytes = static_cast<size_t>(n) * sizeof(SmGopFrameEntry);
+    if (n > (pack_len - 16u) / sizeof(SmGopFrameEntry) || 16u + table_bytes > pack_len) return false;
+    out_entries.resize(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        SmGopFrameEntry e{};
+        std::memcpy(&e, pack_data + 16u + static_cast<size_t>(i) * sizeof(SmGopFrameEntry), sizeof(SmGopFrameEntry));
+        if (static_cast<size_t>(e.raw_off) + static_cast<size_t>(e.raw_len) > pack_len || e.raw_len < 28u) {
+            out_entries.clear();
+            return false;
+        }
+        out_entries[i] = e;
+    }
+    return true;
 }

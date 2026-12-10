@@ -24,9 +24,24 @@ struct ZstdCodec {
     void* lib = nullptr;
     unsigned long long (*getFrameContentSize)(const void*, size_t) = nullptr;
     size_t (*decompress)(void*, size_t, const void*, size_t) = nullptr;
+    void* (*createDCtx)() = nullptr;
+    size_t (*freeDCtx)(void*) = nullptr;
+    size_t (*dctxSetParam)(void*, int, int) = nullptr;
+    size_t (*decompressDCtx)(void*, void*, size_t, const void*, size_t) = nullptr;
     size_t (*compress)(void*, size_t, const void*, size_t, int) = nullptr;
+    void* (*createCCtx)() = nullptr;
+    size_t (*freeCCtx)(void*) = nullptr;
+    size_t (*cctxSetParam)(void*, int, int) = nullptr;
+    size_t (*compress2)(void*, void*, size_t, const void*, size_t) = nullptr;
     size_t (*compressBound)(size_t) = nullptr;
     unsigned (*isError)(size_t) = nullptr;
+
+    // Empirically verified libzstd >= 1.4 stable C ABI parameter IDs
+    static constexpr int kCCompressionLevel = 100;
+    static constexpr int kCWindowLog        = 101;
+    static constexpr int kCEnableLdm        = 160;
+    static constexpr int kCNbWorkers        = 400;
+    static constexpr int kDWindowLogMax     = 100;
 
     bool init() {
         const char* libs[] = {"libzstd.so.1", "libzstd.so", "/usr/lib/x86_64-linux-gnu/libzstd.so.1",
@@ -38,7 +53,15 @@ struct ZstdCodec {
         if (!lib) return false;
         getFrameContentSize = reinterpret_cast<decltype(getFrameContentSize)>(dlsym(lib, "ZSTD_getFrameContentSize"));
         decompress = reinterpret_cast<decltype(decompress)>(dlsym(lib, "ZSTD_decompress"));
+        createDCtx = reinterpret_cast<decltype(createDCtx)>(dlsym(lib, "ZSTD_createDCtx"));
+        freeDCtx = reinterpret_cast<decltype(freeDCtx)>(dlsym(lib, "ZSTD_freeDCtx"));
+        dctxSetParam = reinterpret_cast<decltype(dctxSetParam)>(dlsym(lib, "ZSTD_DCtx_setParameter"));
+        decompressDCtx = reinterpret_cast<decltype(decompressDCtx)>(dlsym(lib, "ZSTD_decompressDCtx"));
         compress = reinterpret_cast<decltype(compress)>(dlsym(lib, "ZSTD_compress"));
+        createCCtx = reinterpret_cast<decltype(createCCtx)>(dlsym(lib, "ZSTD_createCCtx"));
+        freeCCtx = reinterpret_cast<decltype(freeCCtx)>(dlsym(lib, "ZSTD_freeCCtx"));
+        cctxSetParam = reinterpret_cast<decltype(cctxSetParam)>(dlsym(lib, "ZSTD_CCtx_setParameter"));
+        compress2 = reinterpret_cast<decltype(compress2)>(dlsym(lib, "ZSTD_compress2"));
         compressBound = reinterpret_cast<decltype(compressBound)>(dlsym(lib, "ZSTD_compressBound"));
         isError = reinterpret_cast<decltype(isError)>(dlsym(lib, "ZSTD_isError"));
         return getFrameContentSize && decompress && compress && compressBound && isError;
@@ -60,7 +83,19 @@ struct ZstdCodec {
             unsigned long long dsz = getFrameContentSize(raw.data(), raw.size());
             if (dsz == ~0ULL || dsz == (~0ULL - 1ULL)) return false;
             out.resize(static_cast<size_t>(dsz));
-            size_t r = decompress(out.data(), out.size(), raw.data(), raw.size());
+            size_t r = 0;
+            if (createDCtx && freeDCtx && dctxSetParam && decompressDCtx) {
+                void* dctx = createDCtx();
+                if (dctx) {
+                    dctxSetParam(dctx, kDWindowLogMax, 29);
+                    r = decompressDCtx(dctx, out.data(), out.size(), raw.data(), raw.size());
+                    freeDCtx(dctx);
+                } else {
+                    r = decompress(out.data(), out.size(), raw.data(), raw.size());
+                }
+            } else {
+                r = decompress(out.data(), out.size(), raw.data(), raw.size());
+            }
             if (isError(r)) return false;
             out.resize(r);
             return true;
@@ -70,11 +105,26 @@ struct ZstdCodec {
     }
 
     bool write_zst_file(const std::string& path, const std::vector<uint8_t>& raw, int level,
-                        uint64_t* out_disk_bytes = nullptr) const {
+                        uint64_t* out_disk_bytes = nullptr, int long_log = 0, int nb_workers = 0) const {
         if (!compress || !compressBound) return false;
         const size_t bound = compressBound(raw.size());
         std::vector<uint8_t> comp(bound);
-        const size_t csz = compress(comp.data(), comp.size(), raw.data(), raw.size(), level);
+        size_t csz = 0;
+        if (long_log > 0 && createCCtx && freeCCtx && cctxSetParam && compress2) {
+            void* cctx = createCCtx();
+            if (cctx) {
+                cctxSetParam(cctx, kCCompressionLevel, level);
+                cctxSetParam(cctx, kCEnableLdm, 1);
+                cctxSetParam(cctx, kCWindowLog, long_log);
+                if (nb_workers > 1) cctxSetParam(cctx, kCNbWorkers, nb_workers);
+                csz = compress2(cctx, comp.data(), comp.size(), raw.data(), raw.size());
+                freeCCtx(cctx);
+            } else {
+                csz = compress(comp.data(), comp.size(), raw.data(), raw.size(), level);
+            }
+        } else {
+            csz = compress(comp.data(), comp.size(), raw.data(), raw.size(), level);
+        }
         if (isError(csz)) return false;
         FILE* f = fopen(path.c_str(), "wb");
         if (!f) return false;
@@ -1397,6 +1447,7 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
     auto t0 = std::chrono::steady_clock::now();
 
     TraceCompileState st(opts);
+    st.mem_opt.set_adaptive_xor(opts.adaptive_xor);
     if (!st.zstd.init()) {
         fprintf(stderr, "[smrast_trace_compile] ERROR: libzstd not available\n");
         return false;
@@ -1479,7 +1530,7 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
         }
     }
 
-    // 4. Compile frames (with optional Pass 6 Prefix Trim folding fid < trim_start_frame into init_pNNN.smcl.zst)
+    // 4. Compile frames (with optional Pass 6 Prefix Trim + Multi-Frame GOP Pack with Zstd LDM --long)
     constexpr size_t kMaxInitChunkBytes = 128ull * 1024ull * 1024ull;
     std::vector<uint8_t> init_chunk_buf;
     uint32_t init_chunk_idx = 0;
@@ -1488,7 +1539,8 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
         char fn[64];
         snprintf(fn, sizeof(fn), "init_p%04u.smcl.zst", init_chunk_idx++);
         out_stats.dst_raw_bytes += init_chunk_buf.size();
-        if (!st.zstd.write_zst_file(opts.dst_dir + "/" + fn, init_chunk_buf, opts.zstd_level, &out_stats.dst_disk_bytes)) {
+        if (!st.zstd.write_zst_file(opts.dst_dir + "/" + fn, init_chunk_buf, opts.zstd_level,
+                                    &out_stats.dst_disk_bytes, opts.zstd_long_log, 4)) {
             fprintf(stderr, "[smrast_trace_compile] ERROR: failed writing %s\n", fn);
             return false;
         }
@@ -1503,6 +1555,24 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
             append_u32(init_chunk_buf, 2u);
             append_u32(init_chunk_buf, 0u);
         }
+    };
+
+    std::vector<std::pair<uint64_t, std::vector<uint8_t>>> gop_frames;
+    std::vector<uint8_t> gop_pack_buf;
+    uint32_t gop_idx = 0;
+    auto flush_gop_pack = [&]() -> bool {
+        if (gop_frames.empty()) return true;
+        sm_encode_gop_pack(gop_frames, gop_pack_buf);
+        char fn[64];
+        snprintf(fn, sizeof(fn), "g%06u.smgp.zst", gop_idx++);
+        if (!st.zstd.write_zst_file(opts.dst_dir + "/" + fn, gop_pack_buf, opts.zstd_level,
+                                    &out_stats.dst_disk_bytes, opts.zstd_long_log, 4)) {
+            fprintf(stderr, "[smrast_trace_compile] ERROR: failed writing %s\n", fn);
+            return false;
+        }
+        out_stats.gop_packs_written++;
+        gop_frames.clear();
+        return true;
     };
 
     std::vector<uint8_t> raw_pkt;
@@ -1583,11 +1653,19 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
             append_raw(full_out, body_out.data(), body_out.size());
 
             out_stats.dst_raw_bytes += full_out.size();
-            std::string out_fn = fn;
-            if (out_fn.size() < 4 || out_fn.substr(out_fn.size() - 4) != ".zst") out_fn += ".zst";
-            if (!st.zstd.write_zst_file(opts.dst_dir + "/" + out_fn, full_out, opts.zstd_level, &out_stats.dst_disk_bytes)) {
-                fprintf(stderr, "[smrast_trace_compile] ERROR: failed writing %s\n", out_fn.c_str());
-                return false;
+            if (opts.gop_size > 0u) {
+                gop_frames.push_back({fid, std::move(full_out)});
+                full_out.clear();
+                if (gop_frames.size() >= opts.gop_size) {
+                    if (!flush_gop_pack()) return false;
+                }
+            } else {
+                std::string out_fn = fn;
+                if (out_fn.size() < 4 || out_fn.substr(out_fn.size() - 4) != ".zst") out_fn += ".zst";
+                if (!st.zstd.write_zst_file(opts.dst_dir + "/" + out_fn, full_out, opts.zstd_level, &out_stats.dst_disk_bytes)) {
+                    fprintf(stderr, "[smrast_trace_compile] ERROR: failed writing %s\n", out_fn.c_str());
+                    return false;
+                }
             }
         }
 
@@ -1612,12 +1690,14 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
         st.flush_all_pending(init_chunk_buf, false);
         if (!flush_init_chunk()) return false;
     }
+    if (!flush_gop_pack()) return false;
 
     out_stats.dst_disk_bytes += st.compiled_cb_disk_bytes;
     out_stats.mem_writes_in = st.mem_opt.stat_input_writes;
     out_stats.mem_xor_in = st.mem_opt.stat_input_xor_writes;
     out_stats.mem_bytes_in = st.mem_opt.stat_input_bytes;
     out_stats.upload_batches_out = st.mem_opt.stat_output_batches;
+    out_stats.upload_xor_batches_out = st.mem_opt.stat_output_xor_batches;
     out_stats.upload_spans_out = st.mem_opt.stat_output_spans;
     out_stats.upload_bytes_out = st.mem_opt.stat_output_bytes;
     out_stats.copy_ds_ops_in = st.ds_opt.stat_copy_ops_in;

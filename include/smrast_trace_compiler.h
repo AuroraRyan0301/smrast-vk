@@ -16,6 +16,18 @@ static constexpr uint8_t SMCL_OP_FRAME_PIPELINE_HINT_CODE = 0x70u;
 
 static constexpr uint8_t SMCL_UPLOAD_FLAG_DISJOINT_ALIGNED = 1u << 0;
 static constexpr uint8_t SMCL_UPLOAD_FLAG_WAR_FREE         = 1u << 1;
+static constexpr uint8_t SMCL_UPLOAD_FLAG_XOR              = 1u << 2; // payload is XOR'd against previous committed GPU shadow
+
+// Multi-frame GOP Pack container (.smgp.zst) for cross-frame Zstd Long-Distance Matching (--long)
+static constexpr uint64_t SM_GOP_PACK_MAGIC   = 0x00313050474D53ull; // "SMGP01\0\0"
+static constexpr uint32_t SM_GOP_PACK_VERSION = 1u;
+
+struct SmGopFrameEntry {
+    uint64_t frame_id = 0;
+    uint32_t raw_off = 0;
+    uint32_t raw_len = 0;
+};
+static_assert(sizeof(SmGopFrameEntry) == 16u, "SmGopFrameEntry must be 16 bytes");
 
 static constexpr uint8_t SMCL_PIPE_HINT_DS_HAZARD_PREV1    = 1u << 0;
 static constexpr uint8_t SMCL_PIPE_HINT_LIFECYCLE_OP       = 1u << 1;
@@ -48,6 +60,8 @@ public:
 
     void set_coalesce_gap(uint32_t gap_bytes) { coalesce_gap_ = gap_bytes; }
     uint32_t coalesce_gap() const { return coalesce_gap_; }
+    void set_adaptive_xor(bool enable) { adaptive_xor_ = enable; }
+    bool adaptive_xor() const { return adaptive_xor_; }
 
     // Register allocation / free of a host-visible memory object.
     void on_alloc_mem(uint64_t mem_id, uint64_t size_bytes);
@@ -70,6 +84,7 @@ public:
     uint64_t stat_input_xor_writes = 0;
     uint64_t stat_input_bytes = 0;
     uint64_t stat_output_batches = 0;
+    uint64_t stat_output_xor_batches = 0;
     uint64_t stat_output_spans = 0;
     uint64_t stat_output_bytes = 0;
     uint64_t stat_noop_epochs = 0;
@@ -84,6 +99,7 @@ private:
     };
 
     uint32_t coalesce_gap_ = 256u;
+    bool adaptive_xor_ = true;
     std::unordered_map<uint64_t, MemShadow> mems_;
     std::vector<uint64_t> dirty_mems_;
 };
@@ -217,6 +233,12 @@ private:
 void sm_encode_upload_batch(const SmUploadBatch& batch, std::vector<uint8_t>& out);
 void sm_encode_pipeline_hint(const SmFramePipelineHint& hint, std::vector<uint8_t>& out);
 
+// Multi-frame GOP pack encode/decode helpers (.smgp / .smgp.zst)
+void sm_encode_gop_pack(const std::vector<std::pair<uint64_t, std::vector<uint8_t>>>& frames,
+                        std::vector<uint8_t>& out_pack);
+bool sm_decode_gop_pack_index(const uint8_t* pack_data, size_t pack_len,
+                              std::vector<SmGopFrameEntry>& out_entries);
+
 // Pass 5 helper: Exact 2-Bank Ping-Pong Descriptor Set Renamer (DX11 MAP_WRITE_DISCARD for Bindless Heaps).
 // Guarantees Bank[cur_bank] holds 100% bit-exact logical state before every submit while
 // NEVER mutating Bank[1 - cur_bank] (which remains read-only for in-flight frame F-1 on GPU).
@@ -271,13 +293,16 @@ struct SmTraceCompileOptions {
     std::string src_dir;
     std::string dst_dir;
     uint32_t coalesce_gap = 0u;
-    uint32_t keep_large_pool_kb = 256u; // Keep POOL_BLOB_REF/CHUNKS_REF >= N KB to avoid duplicating static pool assets (0 = pack all)
+    uint32_t keep_large_pool_kb = 1u;   // Keep POOL_BLOB_REF/CHUNKS_REF >= N KB in pool/ to avoid duplicating pooled assets (0 = inline all)
     bool optimize_mem = true;
+    bool adaptive_xor = true;           // Adaptive frame-to-frame XOR on UPLOAD_BATCH (only when strictly more sparse)
     bool optimize_copy_ds = true;
     bool prune_dead_objects = true;     // Pass 4: prune never-bound pipelines & dead shader modules
     bool rename_ds_pingpong = true;     // Pass 5: 2-bank ping-pong renaming for dynamic bindless descriptor sets
     bool flatten_single_queue = false;  // Pass 3: deterministic single-queue DAG flattening
     uint64_t trim_start_frame = 0;      // Pass 6: fold frames < N into chunked init_pNNN.smcl.zst (0 = disabled)
+    uint32_t gop_size = 32u;            // Pack N compiled frames per .smgp.zst for cross-frame zstd --long (0 = legacy per-frame)
+    int zstd_long_log = 27;             // Zstd LDM windowLog (27 = 128 MB, 28 = 256 MB, 0 = disable LDM)
     int zstd_level = 3;
     uint64_t max_frames = 0; // 0 = all frames
 };
@@ -286,6 +311,7 @@ struct SmTraceCompileStats {
     uint64_t frames_compiled = 0;
     uint64_t frames_folded_init = 0;
     uint64_t init_chunks_written = 0;
+    uint64_t gop_packs_written = 0;
     uint64_t src_raw_bytes = 0;
     uint64_t dst_raw_bytes = 0;
     uint64_t src_disk_bytes = 0;
@@ -294,6 +320,7 @@ struct SmTraceCompileStats {
     uint64_t mem_xor_in = 0;
     uint64_t mem_bytes_in = 0;
     uint64_t upload_batches_out = 0;
+    uint64_t upload_xor_batches_out = 0;
     uint64_t upload_spans_out = 0;
     uint64_t upload_bytes_out = 0;
     uint64_t copy_ds_ops_in = 0;

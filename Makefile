@@ -11,7 +11,7 @@ CALLLOG_LAYER := $(BUILD_DIR)/libVkLayer_SMRAST_calllog.so
 CALLLOG_LAYER_JSON := $(BUILD_DIR)/VkLayer_SMRAST_calllog.json
 VCLOCK_LIB := $(BUILD_DIR)/libsmrast_vclock.so
 SHADERS := $(BUILD_DIR)/smrast_clear.comp.spv $(BUILD_DIR)/smrast_bin.comp.spv $(BUILD_DIR)/smrast_bin_bda.comp.spv $(BUILD_DIR)/smrast_prim_bin.comp.spv $(BUILD_DIR)/smrast_fine.comp.spv $(BUILD_DIR)/smrast_indirect_prep.comp.spv $(BUILD_DIR)/smrast_mdi_compact.comp.spv $(BUILD_DIR)/smrast_idx_scan.comp.spv $(BUILD_DIR)/smrast_depth_only.comp.spv $(BUILD_DIR)/smrast_blit.comp.spv $(BUILD_DIR)/smrast_hiz_update.comp.spv $(BUILD_DIR)/smrast_xfb.comp.spv $(BUILD_DIR)/smrast_tap_id.comp.spv $(BUILD_DIR)/smrast_qadd.comp.spv $(BUILD_DIR)/smrast_mesh_prep.comp.spv $(BUILD_DIR)/smrast_rt_leaf.comp.spv $(BUILD_DIR)/smrast_rt_morton.comp.spv $(BUILD_DIR)/smrast_rt_sort.comp.spv $(BUILD_DIR)/smrast_rt_lbvh.comp.spv $(BUILD_DIR)/smrast_rt_omm.comp.spv $(BUILD_DIR)/smrast_rt_ind.comp.spv
-SRCS := src/smrast_icd.cpp src/smrast_descriptors.cpp src/smrast_pipelines.cpp src/smrast_batch.cpp src/smrast_cmdbuf.cpp src/smrast_cmdbuf_draw.cpp src/smrast_cmdbuf_sync.cpp src/smrast_config.cpp src/smrast_batch_plan.cpp src/smrast_caps_profile.cpp src/smrast_spirv_ir.cpp src/smrast_raster_engine.cpp src/spirv_lower.cpp src/spirv_lower_geom.cpp src/spirv_lower_frag.cpp src/smrast_wsi.cpp src/smrast_caps.cpp src/smrast_dispatch.cpp src/smrast_tap.cpp src/smrast_calllog.cpp src/smrast_rt.cpp src/smrast_hopper_ptx.cpp src/smrast_hopper_uber.cpp src/smrast_hopper_cluster.cpp src/smrast_hopper_v17.cpp src/smrast_hopper_stencil.cpp src/smrast_hopper_bin.cpp src/smrast_hopper_fine_v17.cpp
+SRCS := src/smrast_icd.cpp src/smrast_descriptors.cpp src/smrast_pipelines.cpp src/smrast_batch.cpp src/smrast_cmdbuf.cpp src/smrast_cmdbuf_draw.cpp src/smrast_cmdbuf_sync.cpp src/smrast_config.cpp src/smrast_batch_plan.cpp src/smrast_caps_profile.cpp src/smrast_spirv_ir.cpp src/smrast_raster_engine.cpp src/spirv_lower.cpp src/spirv_lower_geom.cpp src/spirv_lower_frag.cpp src/smrast_wsi.cpp src/smrast_caps.cpp src/smrast_dispatch.cpp src/smrast_tap.cpp src/smrast_calllog.cpp src/smrast_trace_opt.cpp src/smrast_rt.cpp src/smrast_hopper_ptx.cpp src/smrast_hopper_uber.cpp src/smrast_hopper_cluster.cpp src/smrast_hopper_v17.cpp src/smrast_hopper_stencil.cpp src/smrast_hopper_bin.cpp src/smrast_hopper_fine_v17.cpp
 OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(SRCS))
 
 all: icd tools bench
@@ -23,14 +23,14 @@ tools: $(CALLLOG_LAYER) $(CALLLOG_LAYER_JSON) $(VCLOCK_LIB) $(BUILD_DIR)/smrast_
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/%.o: src/%.cpp include/smrast_internal.h include/smrast_icd_internal.h include/smrast_cmdbuf_internal.h include/smrast_flags.h include/smrast_config.h include/smrast_batch_plan.h include/smrast_caps.h include/smrast_dispatch.h include/smrast_spirv_defs.h include/smrast_spirv_ir.h include/smrast_spirv_lower_internal.h include/smrast_tap.h include/smrast_hopper_ptx.h include/smrast_rt.h include/smrast_calllog.h | $(BUILD_DIR)
+$(BUILD_DIR)/%.o: src/%.cpp include/smrast_internal.h include/smrast_icd_internal.h include/smrast_cmdbuf_internal.h include/smrast_flags.h include/smrast_config.h include/smrast_batch_plan.h include/smrast_caps.h include/smrast_dispatch.h include/smrast_spirv_defs.h include/smrast_spirv_ir.h include/smrast_spirv_lower_internal.h include/smrast_tap.h include/smrast_hopper_ptx.h include/smrast_rt.h include/smrast_calllog.h include/smrast_trace_compiler.h | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(TARGET): $(OBJS) | $(BUILD_DIR)
 	$(CXX) $(OBJS) -o $@ $(LDFLAGS)
 
-$(CALLLOG_LAYER): src/smrast_calllog_layer.cpp src/smrast_calllog.cpp include/smrast_calllog.h include/smrast_seccmd.h | $(BUILD_DIR)
-	$(CXX) -O3 -std=c++17 -fPIC -DSMRAST_CALLLOG_STANDALONE_LAYER -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-parameter -Wno-unused-function -Iinclude $(VK_EXTRA_INC) -shared src/smrast_calllog_layer.cpp src/smrast_calllog.cpp -o $@ -ldl -lpthread
+$(CALLLOG_LAYER): src/smrast_calllog_layer.cpp src/smrast_calllog.cpp src/smrast_trace_opt.cpp include/smrast_calllog.h include/smrast_seccmd.h include/smrast_trace_compiler.h | $(BUILD_DIR)
+	$(CXX) -O3 -std=c++17 -fPIC -DSMRAST_CALLLOG_STANDALONE_LAYER -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-parameter -Wno-unused-function -Iinclude $(VK_EXTRA_INC) -shared src/smrast_calllog_layer.cpp src/smrast_calllog.cpp src/smrast_trace_opt.cpp -o $@ -ldl -lpthread
 
 $(CALLLOG_LAYER_JSON): | $(BUILD_DIR)
 	printf '{\n  "file_format_version": "1.0.0",\n  "layer": {\n    "name": "VK_LAYER_SMRAST_calllog",\n    "type": "GLOBAL",\n    "library_path": "./libVkLayer_SMRAST_calllog.so",\n    "api_version": "1.3.290",\n    "implementation_version": "4",\n    "description": "SmCallLog v4.0 Hardware+Software Agnostic Lossless Capture Layer"\n  }\n}\n' > $@
@@ -38,8 +38,8 @@ $(CALLLOG_LAYER_JSON): | $(BUILD_DIR)
 $(VCLOCK_LIB): src/smrast_vclock_audio.cpp src/smrast_vclock.map | $(BUILD_DIR)
 	$(CXX) -O3 -std=c++17 -fPIC -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-parameter -shared -Wl,--version-script=src/smrast_vclock.map src/smrast_vclock_audio.cpp -o $@ -ldl -lpthread
 
-$(BUILD_DIR)/smrast_replay: tools/smrast_replay.cpp src/smrast_replay_tap.cpp include/smrast_calllog.h include/smrast_seccmd.h include/smrast_replay_tap.h | $(BUILD_DIR)
-	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude $(VK_EXTRA_INC) tools/smrast_replay.cpp src/smrast_replay_tap.cpp -o $@ -ldl -lpthread
+$(BUILD_DIR)/smrast_replay: tools/smrast_replay.cpp src/smrast_replay_tap.cpp src/smrast_trace_opt.cpp include/smrast_calllog.h include/smrast_seccmd.h include/smrast_replay_tap.h include/smrast_trace_compiler.h | $(BUILD_DIR)
+	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude $(VK_EXTRA_INC) tools/smrast_replay.cpp src/smrast_replay_tap.cpp src/smrast_trace_opt.cpp -o $@ -ldl -lpthread
 
 $(BUILD_DIR)/smrast_trace_compile: tools/smrast_trace_compile.cpp src/smrast_trace_compiler.cpp src/smrast_trace_opt.cpp include/smrast_trace_compiler.h include/smrast_calllog.h | $(BUILD_DIR)
 	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude $(VK_EXTRA_INC) tools/smrast_trace_compile.cpp src/smrast_trace_compiler.cpp src/smrast_trace_opt.cpp -o $@ -ldl -lpthread

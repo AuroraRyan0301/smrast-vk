@@ -10,13 +10,16 @@ static void print_usage(const char* argv0) {
             "Offline DX12 -> DX11-style Trace Compiler (.smcl v4.1 -> v4.2 compiled fast-path)\n"
             "Options:\n"
             "  --coalesce-gap <bytes>     Merge nearby changed spans within N bytes (default: 0 = strict exact)\n"
-            "  --keep-large-pool-kb <KB>  Keep POOL_BLOB/CHUNKS_REF >= KB in pool/ to avoid duplication (default: 256)\n"
+            "  --keep-large-pool-kb <KB>  Keep POOL_BLOB/CHUNKS_REF >= KB in pool/ to avoid duplication (default: 1)\n"
             "  --no-mem-opt               Disable Pass 1 (memory write coalescing & XOR folding)\n"
+            "  --no-adaptive-xor          Disable adaptive frame-to-frame XOR on UPLOAD_BATCH\n"
             "  --no-copy-ds-opt           Disable Pass 2 (descriptor state machine & CopyDS batching)\n"
             "  --flatten-single-queue     Enable Pass 3 single-queue deterministic DAG flattening\n"
             "  --no-prune-dead            Disable Pass 4 (dead pipeline & shader module pruning)\n"
             "  --no-rename-ds             Disable Pass 5 (2-bank ping-pong descriptor renaming for depth=2)\n"
             "  --trim-start <frame_id>    Enable Pass 6 prefix trim (fold frames < N into init_p*.smcl.zst)\n"
+            "  --gop-size <N>             Pack N frames per .smgp.zst for cross-frame zstd --long (default: 32, 0=per-frame)\n"
+            "  --zstd-long <0|20..28>     Zstd LDM windowLog (default: 27 = 128 MB, 0=off)\n"
             "  --zstd-level <1..19>       Zstd compression level for compiled frames (default: 3)\n"
             "  --max-frames <N>           Compile only first N frames (default: 0 = all)\n",
             argv0);
@@ -38,6 +41,8 @@ int main(int argc, char** argv) {
             opts.keep_large_pool_kb = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
         } else if (strcmp(argv[i], "--no-mem-opt") == 0) {
             opts.optimize_mem = false;
+        } else if (strcmp(argv[i], "--no-adaptive-xor") == 0) {
+            opts.adaptive_xor = false;
         } else if (strcmp(argv[i], "--no-copy-ds-opt") == 0) {
             opts.optimize_copy_ds = false;
         } else if (strcmp(argv[i], "--flatten-single-queue") == 0) {
@@ -48,6 +53,10 @@ int main(int argc, char** argv) {
             opts.rename_ds_pingpong = false;
         } else if (strcmp(argv[i], "--trim-start") == 0 && i + 1 < argc) {
             opts.trim_start_frame = strtoull(argv[++i], nullptr, 10);
+        } else if (strcmp(argv[i], "--gop-size") == 0 && i + 1 < argc) {
+            opts.gop_size = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
+        } else if (strcmp(argv[i], "--zstd-long") == 0 && i + 1 < argc) {
+            opts.zstd_long_log = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--zstd-level") == 0 && i + 1 < argc) {
             opts.zstd_level = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--max-frames") == 0 && i + 1 < argc) {
@@ -100,11 +109,17 @@ int main(int argc, char** argv) {
            static_cast<unsigned long long>(st.mods_pruned),
            static_cast<unsigned long long>(st.mods_total),
            st.mods_total ? (100.0 * static_cast<double>(st.mods_pruned) / static_cast<double>(st.mods_total)) : 0.0);
-    printf("  Memory writes     : %llu ops (%llu XOR) -> %llu UPLOAD_BATCHes (%llu spans)\n",
+    printf("  Memory writes     : %llu ops (%llu XOR) -> %llu UPLOAD_BATCHes (%llu adaptive-XOR, %llu spans)\n",
            static_cast<unsigned long long>(st.mem_writes_in),
            static_cast<unsigned long long>(st.mem_xor_in),
            static_cast<unsigned long long>(st.upload_batches_out),
+           static_cast<unsigned long long>(st.upload_xor_batches_out),
            static_cast<unsigned long long>(st.upload_spans_out));
+    if (st.gop_packs_written > 0) {
+        printf("  GOP packs         : %llu .smgp.zst packs (gop_size=%u, zstd_long=%d, level=%d)\n",
+               static_cast<unsigned long long>(st.gop_packs_written),
+               opts.gop_size, opts.zstd_long_log, opts.zstd_level);
+    }
     printf("  Memory payload    : %.2f MB -> %.2f MB\n",
            static_cast<double>(st.mem_bytes_in) / mb, static_cast<double>(st.upload_bytes_out) / mb);
     printf("  CopyDS calls      : %llu ops -> %llu batched ops\n",

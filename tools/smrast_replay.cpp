@@ -10,6 +10,7 @@
 #include "smrast_calllog.h"
 #include "smrast_seccmd.h"
 #include "smrast_replay_tap.h"
+#include "smrast_trace_compiler.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -40,15 +41,18 @@ namespace {
 using PfnZstdDecompress    = size_t(*)(void*, size_t, const void*, size_t);
 using PfnZstdCreateDCtx    = void*(*)();
 using PfnZstdFreeDCtx      = size_t(*)(void*);
+using PfnZstdDCtxSetParam  = size_t(*)(void*, int, int);
 using PfnZstdDecompressCtx = size_t(*)(void*, void*, size_t, const void*, size_t);
 using PfnZstdContentSize   = unsigned long long(*)(const void*, size_t);
 using PfnZstdIsErr         = unsigned(*)(size_t);
 
 struct ZstdDec {
+    static constexpr int kDWindowLogMax = 100; // ZSTD_d_windowLogMax
     void* lib = nullptr;
     PfnZstdDecompress decompress = nullptr;
     PfnZstdCreateDCtx create_dctx = nullptr;
     PfnZstdFreeDCtx free_dctx = nullptr;
+    PfnZstdDCtxSetParam dctx_set_param = nullptr;
     PfnZstdDecompressCtx decompress_dctx = nullptr;
     PfnZstdContentSize content_size = nullptr;
     PfnZstdIsErr is_err = nullptr;
@@ -58,6 +62,7 @@ struct ZstdDec {
         decompress      = (PfnZstdDecompress)dlsym(lib, "ZSTD_decompress");
         create_dctx     = (PfnZstdCreateDCtx)dlsym(lib, "ZSTD_createDCtx");
         free_dctx       = (PfnZstdFreeDCtx)dlsym(lib, "ZSTD_freeDCtx");
+        dctx_set_param  = (PfnZstdDCtxSetParam)dlsym(lib, "ZSTD_DCtx_setParameter");
         decompress_dctx = (PfnZstdDecompressCtx)dlsym(lib, "ZSTD_decompressDCtx");
         content_size    = (PfnZstdContentSize)dlsym(lib, "ZSTD_getFrameContentSize");
         is_err          = (PfnZstdIsErr)dlsym(lib, "ZSTD_isError");
@@ -90,7 +95,11 @@ struct ZstdDec {
                 ~TlsDCtx() { if (ctx && fn) fn(ctx); }
             };
             thread_local TlsDCtx tls;
-            if (!tls.ctx) { tls.ctx = create_dctx(); tls.fn = free_dctx; }
+            if (!tls.ctx) {
+                tls.ctx = create_dctx();
+                tls.fn = free_dctx;
+                if (tls.ctx && dctx_set_param) (void)dctx_set_param(tls.ctx, kDWindowLogMax, 29);
+            }
             res = tls.ctx ? decompress_dctx(tls.ctx, out.data(), out.size(), raw.data(), raw.size())
                           : decompress(out.data(), out.size(), raw.data(), raw.size());
         } else {
@@ -428,8 +437,13 @@ static void scan_frame_pool_refs(const uint8_t* data, size_t len, std::vector<Pr
 
 struct PrefetchedFrame {
     std::vector<uint8_t> pkt;
+    std::shared_ptr<const std::vector<uint8_t>> shared_buf;
+    size_t pkt_off = 0;
+    size_t pkt_len = 0;
     std::unordered_map<uint64_t, std::shared_ptr<const std::vector<uint8_t>>> blobs;
     bool valid = false;
+    const uint8_t* data() const { return shared_buf ? (shared_buf->data() + pkt_off) : pkt.data(); }
+    size_t size() const { return shared_buf ? pkt_len : pkt.size(); }
 };
 
 struct FramePrefetcher {
@@ -505,6 +519,116 @@ struct FramePrefetcher {
         lk.unlock();
         cv_work.notify_all();
         return pf;
+    }
+};
+
+// Multi-frame GOP Pack prefetcher (gNNNNNN.smgp.zst):
+// Decompresses up to WINDOW_GOPS packs ahead in background threads and slices zero-copy
+// PrefetchedFrame handles sharing one gop_buf per GOP (freed as soon as the GOP finishes).
+struct GopPrefetcher {
+    static constexpr size_t WINDOW_GOPS = 2;
+    const std::string& dir;
+    const std::string& pool_dir;
+    const ZstdDec& zstd;
+    const std::vector<std::string>& gop_files;
+    SharedBlobCache& cb_cache;
+    SharedBlobCache& chunk_cache;
+
+    std::mutex mtx;
+    std::condition_variable cv_work, cv_ready;
+    std::unordered_map<size_t, std::vector<std::shared_ptr<PrefetchedFrame>>> ready;
+    size_t next_assign = 0;
+    size_t consumed_gops = 0;
+    bool stop = false;
+    std::vector<std::thread> workers;
+
+    // Consumer-thread state (no lock needed)
+    std::vector<std::shared_ptr<PrefetchedFrame>> cur_gop;
+    size_t cur_gop_pos = 0;
+
+    GopPrefetcher(const std::string& d, const std::string& pd, const ZstdDec& z,
+                  const std::vector<std::string>& gf, SharedBlobCache& cbc, SharedBlobCache& chc, size_t n_threads = 2)
+        : dir(d), pool_dir(pd), zstd(z), gop_files(gf), cb_cache(cbc), chunk_cache(chc) {
+        for (size_t i = 0; i < n_threads; ++i) {
+            workers.emplace_back([this]() { worker_loop(); });
+        }
+    }
+    ~GopPrefetcher() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            stop = true;
+        }
+        cv_work.notify_all();
+        for (auto& t : workers) if (t.joinable()) t.join();
+    }
+
+    void worker_loop() {
+        while (true) {
+            size_t gidx = 0;
+            {
+                std::unique_lock<std::mutex> lk(mtx);
+                cv_work.wait(lk, [&]() {
+                    return stop || (next_assign < gop_files.size() && next_assign < consumed_gops + WINDOW_GOPS);
+                });
+                if (stop) return;
+                gidx = next_assign++;
+            }
+            auto gop_buf = std::make_shared<std::vector<uint8_t>>();
+            std::vector<std::shared_ptr<PrefetchedFrame>> frames;
+            if (zstd.read_file(dir + "/" + gop_files[gidx], *gop_buf)) {
+                std::vector<SmGopFrameEntry> entries;
+                if (sm_decode_gop_pack_index(gop_buf->data(), gop_buf->size(), entries)) {
+                    frames.reserve(entries.size());
+                    std::vector<PrefetchRef> refs;
+                    for (const auto& e : entries) {
+                        auto pf = std::make_shared<PrefetchedFrame>();
+                        if (e.raw_len >= 28u && static_cast<size_t>(e.raw_off) + e.raw_len <= gop_buf->size()) {
+                            pf->shared_buf = gop_buf;
+                            pf->pkt_off = e.raw_off;
+                            pf->pkt_len = e.raw_len;
+                            pf->valid = true;
+                            refs.clear();
+                            scan_frame_pool_refs(pf->data(), pf->size(), refs);
+                            pf->blobs.reserve(refs.size());
+                            for (const auto& r : refs) {
+                                uint64_t ck = pool_cache_key(r.h0, r.h1);
+                                if (pf->blobs.count(ck)) continue;
+                                auto& cache = (r.ext[0] == 'c' && r.ext[1] == 'b') ? cb_cache : chunk_cache;
+                                auto b = cache.get_or_load(pool_dir, zstd, r.h0, r.h1, r.ext);
+                                if (b) pf->blobs.emplace(ck, std::move(b));
+                            }
+                        }
+                        frames.push_back(std::move(pf));
+                    }
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                ready[gidx] = std::move(frames);
+            }
+            cv_ready.notify_one();
+        }
+    }
+
+    std::shared_ptr<PrefetchedFrame> take_next() {
+        while (true) {
+            if (cur_gop_pos < cur_gop.size()) {
+                return std::move(cur_gop[cur_gop_pos++]);
+            }
+            cur_gop.clear();
+            cur_gop_pos = 0;
+            size_t want_g = 0;
+            {
+                std::unique_lock<std::mutex> lk(mtx);
+                if (consumed_gops >= gop_files.size()) return nullptr;
+                want_g = consumed_gops;
+                cv_ready.wait(lk, [&]() { return ready.count(want_g) != 0; });
+                cur_gop = std::move(ready[want_g]);
+                ready.erase(want_g);
+                consumed_gops = want_g + 1;
+            }
+            cv_work.notify_all();
+        }
     }
 };
 
@@ -7673,6 +7797,51 @@ struct VkReplayEngine {
                     }
                     const uint8_t* payload = c.bytes(total_payload);
                     if (payload && total_payload > 0 && mcnt > 0) {
+                        const bool is_xor = ((flags & SMCL_UPLOAD_FLAG_XOR) != 0u);
+                        if (is_xor) stat_xor_ops += total_spans;
+                        auto apply_span_to_shadow = [&](uint64_t mid, uint64_t off, const uint8_t* src, uint32_t len, uint8_t* opt_dst) -> const uint8_t* {
+                            auto& sh = mem_shadows[mid];
+                            const size_t need = (size_t)(off + len);
+                            if (sh.size() < need) {
+                                auto mit = mem_sizes.find(mid);
+                                if (mit != mem_sizes.end() && mit->second >= need && sh.capacity() < (size_t)mit->second) {
+                                    sh.reserve((size_t)mit->second);
+                                }
+                                sh.resize(need, 0u);
+                            }
+                            uint8_t* sp = sh.data() + off;
+                            if (is_xor) {
+                                uint32_t k = 0;
+                                if (opt_dst) {
+                                    for (; k + 8 <= len; k += 8) {
+                                        uint64_t a, b;
+                                        std::memcpy(&a, sp + k, 8);
+                                        std::memcpy(&b, src + k, 8);
+                                        a ^= b;
+                                        std::memcpy(sp + k, &a, 8);
+                                        std::memcpy(opt_dst + k, &a, 8);
+                                    }
+                                    for (; k < len; ++k) {
+                                        uint8_t v = (uint8_t)(sp[k] ^ src[k]);
+                                        sp[k] = v;
+                                        opt_dst[k] = v;
+                                    }
+                                } else {
+                                    for (; k + 8 <= len; k += 8) {
+                                        uint64_t a, b;
+                                        std::memcpy(&a, sp + k, 8);
+                                        std::memcpy(&b, src + k, 8);
+                                        a ^= b;
+                                        std::memcpy(sp + k, &a, 8);
+                                    }
+                                    for (; k < len; ++k) sp[k] ^= src[k];
+                                }
+                            } else {
+                                std::memcpy(sp, src, len);
+                                if (opt_dst) std::memcpy(opt_dst, src, len);
+                            }
+                            return sp;
+                        };
                         static bool no_staging_ub = (getenv("SMRAST_PIPE_NO_STAGING") != nullptr && atoi(getenv("SMRAST_PIPE_NO_STAGING")) != 0);
                         bool can_direct = (sync_mode || no_staging_ub || !has_gpu_work_inflight());
                         bool used_ring = false;
@@ -7695,9 +7864,6 @@ struct VkReplayEngine {
                             uint64_t ring_off = 0;
                             if (all_alias_ok && alloc_staging_slice(total_payload, ring_off)) {
                                 uint8_t* dst_p = staging_ring_ptr + ring_off;
-                                std::memcpy(dst_p, payload, total_payload);
-                                if (!bda_ranges.empty()) relocate_bda_bytes(dst_p, total_payload);
-                                if (!sbt_remap.empty()) patch_sbt_handles(dst_p, total_payload);
                                 uint64_t p_off = 0;
                                 bool disjoint_flag = ((flags & 1u) != 0u);
                                 for (uint32_t m = 0; m < mcnt; ++m) {
@@ -7706,11 +7872,17 @@ struct VkReplayEngine {
                                     pcg.disjoint = disjoint_flag;
                                     pcg.regions.resize(grps[m].spans.size());
                                     for (size_t s = 0; s < grps[m].spans.size(); ++s) {
-                                        pcg.regions[s] = {ring_off + p_off, (VkDeviceSize)grps[m].spans[s].off, (VkDeviceSize)grps[m].spans[s].len};
-                                        p_off += grps[m].spans[s].len;
+                                        const auto& sp = grps[m].spans[s];
+                                        if (p_off + sp.len <= total_payload) {
+                                            apply_span_to_shadow(grps[m].mid, sp.off, payload + p_off, sp.len, dst_p + p_off);
+                                        }
+                                        pcg.regions[s] = {ring_off + p_off, (VkDeviceSize)sp.off, (VkDeviceSize)sp.len};
+                                        p_off += sp.len;
                                     }
                                     pending_copy_groups.push_back(std::move(pcg));
                                 }
+                                if (!bda_ranges.empty()) relocate_bda_bytes(dst_p, total_payload);
+                                if (!sbt_remap.empty()) patch_sbt_handles(dst_p, total_payload);
                                 has_staging_in_batch = true;
                                 pending_war_lane_mask |= (war_mask ? war_mask : 0x7u);
                                 stat_staging_copies += total_spans;
@@ -7730,20 +7902,18 @@ struct VkReplayEngine {
                                 VkDeviceSize msz = mem_sizes.count(mid) ? mem_sizes[mid] : 0ull;
                                 for (const auto& sp : grps[m].spans) {
                                     if (pit != mapped_ptrs.end() && sp.off + sp.len <= msz && p_off + sp.len <= total_payload) {
+                                        const uint8_t* final_src = apply_span_to_shadow(mid, sp.off, payload + p_off, sp.len, nullptr);
                                         if (can_direct) {
                                             if (!bda_ranges.empty() || !sbt_remap.empty()) {
-                                                std::vector<uint8_t> tmp(payload + p_off, payload + p_off + sp.len);
+                                                std::vector<uint8_t> tmp(final_src, final_src + sp.len);
                                                 relocate_bda_bytes(tmp.data(), sp.len);
                                                 patch_sbt_handles(tmp.data(), sp.len);
                                                 std::memcpy(pit->second + sp.off, tmp.data(), sp.len);
                                             } else {
-                                                std::memcpy(pit->second + sp.off, payload + p_off, sp.len);
+                                                std::memcpy(pit->second + sp.off, final_src, sp.len);
                                             }
                                         } else {
-                                            auto& sh = mem_shadows[mid];
-                                            if (sh.size() < sp.off + sp.len) sh.resize((size_t)(sp.off + sp.len), 0u);
-                                            std::memcpy(sh.data() + sp.off, payload + p_off, sp.len);
-                                            apply_host_mem_write(mid, sp.off, payload + p_off, sp.len);
+                                            apply_host_mem_write(mid, sp.off, final_src, sp.len);
                                         }
                                     }
                                     p_off += sp.len;
@@ -7947,18 +8117,22 @@ int main(int argc, char** argv) {
     if (!zstd.init()) fprintf(stderr, "[smrast_replay] WARNING: libzstd.so.1 not available\n");
 
     std::vector<std::string> frame_files;
+    std::vector<std::string> gop_files;
     std::vector<std::string> init_chunk_files;
     if (DIR* d = opendir(dir.c_str())) {
         while (auto* e = readdir(d)) {
             std::string name = e->d_name;
             if (name.size() > 6 && name[0] == 'f' && name.find(".smcl") != std::string::npos) frame_files.push_back(name);
+            else if (name.size() > 6 && name[0] == 'g' && name.find(".smgp") != std::string::npos) gop_files.push_back(name);
             else if (name.size() > 10 && name.rfind("init_p", 0) == 0 && name.find(".smcl") != std::string::npos) init_chunk_files.push_back(name);
         }
         closedir(d);
     }
     std::sort(frame_files.begin(), frame_files.end());
+    std::sort(gop_files.begin(), gop_files.end());
     std::sort(init_chunk_files.begin(), init_chunk_files.end());
-    if (max_frames > 0 && frame_files.size() > max_frames) frame_files.resize((size_t)max_frames);
+    const bool use_gop_packs = !gop_files.empty();
+    if (!use_gop_packs && max_frames > 0 && frame_files.size() > max_frames) frame_files.resize((size_t)max_frames);
 
     // Offline 100% Vulkan Render Mode (--render <out_dir> --icd <icd_or_loader.so>)
     if (!render_out.empty()) {
@@ -8027,9 +8201,19 @@ int main(int argc, char** argv) {
         fflush(stdout);
 
         std::unique_ptr<FramePrefetcher> prefetcher;
-        if (!sync_mode && frame_files.size() > 1) {
-            prefetcher = std::make_unique<FramePrefetcher>(dir, pool_dir, zstd, frame_files, shared_cb_cache, shared_chunk_cache, 4);
+        std::unique_ptr<GopPrefetcher> gop_prefetcher;
+        if (!sync_mode) {
+            if (use_gop_packs) {
+                gop_prefetcher = std::make_unique<GopPrefetcher>(dir, pool_dir, zstd, gop_files, shared_cb_cache, shared_chunk_cache, 2);
+            } else if (frame_files.size() > 1) {
+                prefetcher = std::make_unique<FramePrefetcher>(dir, pool_dir, zstd, frame_files, shared_cb_cache, shared_chunk_cache, 4);
+            }
         }
+        // Sync-mode GOP unpacking cursor
+        size_t sync_gop_idx = 0;
+        std::vector<uint8_t> sync_gop_buf;
+        std::vector<SmGopFrameEntry> sync_gop_entries;
+        size_t sync_gop_entry_pos = 0;
 
         size_t fi = 0;
         std::vector<std::pair<uint64_t, double>> bench_ms;
@@ -8043,17 +8227,40 @@ int main(int argc, char** argv) {
         double b_mem1 = 0.0, b_ds1 = 0.0, b_cb1 = 0.0, b_sub1 = 0.0, b_wait1 = 0.0, b_io1 = 0.0;
         uint64_t b_drains1 = 0, b_batches1 = 0, b_scopies1 = 0, b_sbytes1 = 0;
 
-        for (size_t idx = 0; idx < frame_files.size(); ++idx) {
+        for (size_t idx = 0; ; ++idx) {
+            if (max_frames > 0 && fi >= max_frames) break;
+            if (!use_gop_packs && idx >= frame_files.size()) break;
             std::shared_ptr<PrefetchedFrame> pf;
             std::vector<uint8_t> sync_pkt;
             const uint8_t* pkt_ptr = nullptr;
             size_t pkt_len = 0;
             auto it0 = std::chrono::steady_clock::now();
-            if (prefetcher) {
+            if (gop_prefetcher) {
+                pf = gop_prefetcher->take_next();
+                if (!pf) break;
+                if (!pf->valid) continue;
+                pkt_ptr = pf->data();
+                pkt_len = pf->size();
+            } else if (use_gop_packs) {
+                while (sync_gop_entry_pos >= sync_gop_entries.size()) {
+                    if (sync_gop_idx >= gop_files.size()) break;
+                    sync_gop_buf.clear();
+                    sync_gop_entries.clear();
+                    sync_gop_entry_pos = 0;
+                    if (zstd.read_file(dir + "/" + gop_files[sync_gop_idx++], sync_gop_buf)) {
+                        sm_decode_gop_pack_index(sync_gop_buf.data(), sync_gop_buf.size(), sync_gop_entries);
+                    }
+                }
+                if (sync_gop_entry_pos >= sync_gop_entries.size()) break;
+                const auto& ge = sync_gop_entries[sync_gop_entry_pos++];
+                if (ge.raw_len < 28u || static_cast<size_t>(ge.raw_off) + ge.raw_len > sync_gop_buf.size()) continue;
+                pkt_ptr = sync_gop_buf.data() + ge.raw_off;
+                pkt_len = ge.raw_len;
+            } else if (prefetcher) {
                 pf = prefetcher->take(idx);
                 if (!pf || !pf->valid) continue;
-                pkt_ptr = pf->pkt.data();
-                pkt_len = pf->pkt.size();
+                pkt_ptr = pf->data();
+                pkt_len = pf->size();
             } else {
                 if (!zstd.read_file(dir + "/" + frame_files[idx], sync_pkt) || sync_pkt.size() < 28) continue;
                 pkt_ptr = sync_pkt.data();
@@ -8110,7 +8317,7 @@ int main(int argc, char** argv) {
             }
             if (fi == 1 || (fi % 50) == 0) {
                 printf("[smrast_replay --render] Progress: %zu/%zu frames (fid=%llu, pipes=%llu/%llu, mems=%zu, bda_exact=%llu, bda_reloc=%llu, rendered=%zu)\n",
-                       fi, frame_files.size(), (unsigned long long)fid,
+                       fi, use_gop_packs ? (gop_files.size() * 32u) : frame_files.size(), (unsigned long long)fid,
                        (unsigned long long)eng.stat_pipes_compiled, (unsigned long long)eng.stat_pipes_deferred,
                        eng.mems.size(), (unsigned long long)eng.stat_bda_exact, (unsigned long long)eng.stat_bda_reloc, rendered);
                 fflush(stdout);
@@ -8124,6 +8331,7 @@ int main(int argc, char** argv) {
         }
         eng.drain_all_gpu();
         prefetcher.reset();
+        gop_prefetcher.reset();
         double avg_ms = 0.0, fps = 0.0, med_ms = 0.0, p95_ms = 0.0, p99_ms = 0.0;
         if (!bench_ms.empty()) {
             std::vector<double> vals;
@@ -8466,7 +8674,8 @@ int main(int argc, char** argv) {
                 case SMCL_OP_PRESENT: c.bytes(20); st.presents++; break;
                 case SMCL_OP_PRESENT_V2: c.bytes(40); st.presents++; break;
                 case SMCL_OP_UPLOAD_BATCH: {
-                    (void)c.u8(); (void)c.u8(); (void)c.u8(); // flags, war_mask, pad
+                    uint8_t flags = c.u8(); (void)c.u8(); (void)c.u8(); // flags, war_mask, pad
+                    const bool is_xor = ((flags & SMCL_UPLOAD_FLAG_XOR) != 0u);
                     uint32_t mcnt = c.u32(); uint32_t tpay = c.u32();
                     if (!c.ok || mcnt > (c.len - c.off) / 12u) { c.ok = false; break; }
                     struct VSpan { uint64_t off; uint32_t len; };
@@ -8490,7 +8699,13 @@ int main(int argc, char** argv) {
                             auto& dst = vmem[g.mid];
                             for (const auto& sp : g.spans) {
                                 if (dst.size() < sp.off + sp.len) dst.resize((size_t)(sp.off + sp.len));
-                                if (poff + sp.len <= tpay) std::memcpy(dst.data() + sp.off, ptr + poff, sp.len);
+                                if (poff + sp.len <= tpay) {
+                                    if (is_xor) {
+                                        for (uint32_t k = 0; k < sp.len; ++k) dst[sp.off + k] ^= ptr[poff + k];
+                                    } else {
+                                        std::memcpy(dst.data() + sp.off, ptr + poff, sp.len);
+                                    }
+                                }
                                 poff += sp.len;
                             }
                         }
@@ -8545,6 +8760,22 @@ int main(int argc, char** argv) {
         if (magic != 0x0031304C434D53ull) { st.decode_errors++; continue; }
         st.frames++; if (is_gop) st.gops++; st.raw_bytes += pkt.size();
         verify_stream(c, false);
+    }
+    for (const auto& gfn : gop_files) {
+        std::vector<uint8_t> gbuf;
+        if (!zstd.read_file(dir + "/" + gfn, gbuf)) { st.decode_errors++; continue; }
+        std::vector<SmGopFrameEntry> entries;
+        if (!sm_decode_gop_pack_index(gbuf.data(), gbuf.size(), entries)) { st.decode_errors++; continue; }
+        st.gops++;
+        for (const auto& ge : entries) {
+            if (max_frames > 0 && st.frames >= max_frames) break;
+            if (ge.raw_len < 28u || static_cast<size_t>(ge.raw_off) + ge.raw_len > gbuf.size()) { st.decode_errors++; continue; }
+            Cursor c{gbuf.data() + ge.raw_off, ge.raw_len, 0, true};
+            uint64_t magic = c.u64(); (void)c.u64(); (void)c.u32(); (void)c.u32(); (void)c.u32();
+            if (magic != 0x0031304C434D53ull) { st.decode_errors++; continue; }
+            st.frames++; st.raw_bytes += ge.raw_len;
+            verify_stream(c, false);
+        }
     }
     printf("[smrast_replay] Dir: %s\n", dir.c_str());
     printf("  Frames: %llu (GOPs=%llu, Presents=%llu), Raw=%.2f MB, DecodeErrors=%llu\n",
