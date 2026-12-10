@@ -1363,6 +1363,17 @@ struct VkReplayEngine {
         return 0u;
     }
 
+    // Prefer HOST_CACHED for GPU->CPU readback buffers (avoids 2000x slower uncached WC reads on NVIDIA!)
+    uint32_t find_mem_type_readback(uint32_t bits) const {
+        const VkMemoryPropertyFlags cached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                             VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
+            if ((bits & (1u << i)) && ((mem_props.memoryTypes[i].propertyFlags & cached) == cached)) return i;
+        }
+        return find_mem_type(bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    }
+
     bool init(const std::string& icd_path, uint32_t gpu_index = 0, const std::string& calllog_dir = "") {
         lib = dlopen(icd_path.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!lib) { fprintf(stderr, "[replay] dlopen(%s) failed: %s\n", icd_path.c_str(), dlerror()); return false; }
@@ -3112,7 +3123,7 @@ struct VkReplayEngine {
         VkMemoryRequirements mr{};
         GetBufferMemoryRequirements(dev, rb_buf, &mr);
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size,
-            find_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+            find_mem_type_readback(mr.memoryTypeBits)};
         if (AllocateMemory(dev, &mai, nullptr, &rb_mem) != VK_SUCCESS) return false;
         if (BindBufferMemory(dev, rb_buf, rb_mem, 0) != VK_SUCCESS) return false;
         void* p = nullptr;
@@ -3405,7 +3416,7 @@ struct VkReplayEngine {
         VkMemoryRequirements mr{};
         GetBufferMemoryRequirements(dev, tap_staging_buf, &mr);
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size,
-            find_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+            find_mem_type_readback(mr.memoryTypeBits)};
         if (AllocateMemory(dev, &mai, nullptr, &tap_staging_mem) != VK_SUCCESS) return false;
         if (BindBufferMemory(dev, tap_staging_buf, tap_staging_mem, 0) != VK_SUCCESS) return false;
         void* p = nullptr;
@@ -3887,6 +3898,11 @@ struct VkReplayEngine {
             (is_better_gbuf || is_same_gbuf_bucket)) {
             tap_copy_depth_for_id(cb, rp.rp_idx, rp.draw_count, rp.color_count, rp.is_dynamic,
                                   tap_frame.cur_dep_view, tap_frame.cur_dep_layout);
+        } else if (is_better_gbuf && rp.dep_img_id != 0) {
+            tap_frame.id_target_dep_img_id = rp.dep_img_id;
+            tap_frame.id_target_w = rp.width;
+            tap_frame.id_target_h = rp.height;
+            if (rp.color_count > tap_frame.id_target_max_cc) tap_frame.id_target_max_cc = rp.color_count;
         }
         const bool primary_gbuf_mrt = (tap_cfg.gbuf_rp >= 0) ? is_gbuf
             : (is_gbuf && (tap_frame.id_target_dep_img_id == 0 ||
@@ -3898,6 +3914,8 @@ struct VkReplayEngine {
                 tap_frame.id_target_dep_img_id = rp.dep_img_id;
                 tap_frame.id_target_w = rp.width;
                 tap_frame.id_target_h = rp.height;
+                tap_frame.id_target_max_cc = rp.color_count;
+            } else if (rp.dep_img_id == tap_frame.id_target_dep_img_id && rp.color_count > tap_frame.id_target_max_cc) {
                 tap_frame.id_target_max_cc = rp.color_count;
             }
             const bool reuse = (tap_cfg.gbuf_rp < 0);
@@ -3942,6 +3960,7 @@ struct VkReplayEngine {
         const bool tap_norm = (tap_on && tap_frame.pass_mode == TapPassMode::NORMAL);
         const bool tap_id = (tap_on && tap_frame.pass_mode == TapPassMode::ID_PASS);
         const bool tap_hide = (tap_on && tap_frame.pass_mode == TapPassMode::HIDE);
+        const bool tap_hide_cont = tap_cfg.hide_continuous && !tap_id;
         // Saved dynamic rendering info for mid-pass Pre-UI capture (--tap-preui fs:<HEX>)
         VkRenderingInfo saved_ri{};
         std::vector<VkRenderingAttachmentInfo> saved_cols;
@@ -3950,7 +3969,31 @@ struct VkReplayEngine {
         auto tap_before_draw = [&](uint8_t idx_kind, uint32_t cnt, uint32_t inst,
                                    uint32_t first_elem, int32_t vtx_off,
                                    uint64_t ind_buf_id, uint64_t ind_off) -> bool {
-            if (__builtin_expect(!tap_on, 1)) return true;
+            if (__builtin_expect(!tap_on && !tap_hide_cont, 1)) return true;
+            if (!tap_on && tap_hide_cont) {
+                SmReplayTapDrawMeta dm{};
+                dm.pipe_id = tap_frame.cur_gfx_pipe_id;
+                if (!tap_cfg.skip_fs.empty() || !tap_cfg.skip_vs.empty()) {
+                    auto pmit = pipe_metas.find(dm.pipe_id);
+                    if (pmit != pipe_metas.end()) { dm.vs_hash = pmit->second.vs_hash; dm.fs_hash = pmit->second.fs_hash; }
+                }
+                dm.indexed = idx_kind;
+                if (tap_frame.cur_vb0_id && !tap_cfg.skip_vb0.empty()) {
+                    uint64_t vb_sig = tap_frame.cur_vb0_off;
+                    if (idx_kind == 1u) vb_sig ^= ((uint64_t)(uint32_t)vtx_off << 20);
+                    else if (idx_kind == 0u) vb_sig ^= ((uint64_t)first_elem << 20);
+                    dm.vb0_key = sm_replay_tap_buf_key(tap_frame.cur_vb0_id, vb_sig);
+                }
+                if (tap_frame.cur_ib_id && idx_kind == 1u && !tap_cfg.skip_ib.empty()) {
+                    dm.ib_key = sm_replay_tap_buf_key(tap_frame.cur_ib_id, tap_frame.cur_ib_off ^ ((uint64_t)first_elem << 16) ^ ((uint64_t)cnt << 40));
+                }
+                if (ind_buf_id) dm.ind_key = sm_replay_tap_buf_key(ind_buf_id, ind_off);
+                if (sm_replay_tap_should_skip_draw(dm, tap_cfg, nullptr, nullptr, nullptr, nullptr)) {
+                    tap_frame.hide_skipped_draws++;
+                    return false;
+                }
+                return true;
+            }
             const uint32_t did = tap_frame.next_draw_id++;
             if (tap_id) {
                 if (!tap_frame.in_rp || tap_frame.id_target_rps.count(tap_frame.cur_rp_idx) == 0 || !has_gfx_pipe) return false;
@@ -3988,14 +4031,14 @@ struct VkReplayEngine {
             if (ind_buf_id) {
                 dm.ind_key = sm_replay_tap_buf_key(ind_buf_id, ind_off);
             }
-            if (tap_hide) {
+            if (tap_hide || tap_hide_cont) {
                 if (sm_replay_tap_should_skip_draw(dm, tap_cfg, &tap_frame.auto_skip_draws,
                                                    &tap_frame.auto_skip_vb0, &tap_frame.auto_skip_ib,
                                                    &tap_frame.auto_skip_ind)) {
                     tap_frame.hide_skipped_draws++;
                     return false;
                 }
-                return true;
+                if (tap_hide) return true;
             }
             // NORMAL pass: mid-pass Pre-UI hook (before first UI FS draw inside dynamic RP)
             if (tap_norm && tap_cfg.preui_enabled && tap_cfg.preui_first_fs != 0 &&
@@ -4101,7 +4144,7 @@ struct VkReplayEngine {
                         }
                         // Compute pipelines run normally in ID_PASS (for GPU-driven culling/skinning)!
                     }
-                    if (__builtin_expect(tap_on, 0) && (VkPipelineBindPoint)cmd.u[0] == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+                    if (__builtin_expect(tap_on || tap_hide_cont, 0) && (VkPipelineBindPoint)cmd.u[0] == VK_PIPELINE_BIND_POINT_GRAPHICS) {
                         tap_frame.cur_gfx_pipe_id = cmd.h[0];
                     }
                     VkPipeline p = resolve_pipe(cmd.h[0]);
@@ -4188,7 +4231,7 @@ struct VkReplayEngine {
                     uint32_t first = cmd.u[0], cnt = cmd.u[1];
                     const uint64_t* bs = reinterpret_cast<const uint64_t*>(cmd.blob.data());
                     const VkDeviceSize* offs = reinterpret_cast<const VkDeviceSize*>(cmd.blob.data() + cnt * 8);
-                    if (__builtin_expect(tap_on, 0) && first == 0u && cnt >= 1u) {
+                    if (__builtin_expect(tap_on || tap_hide_cont, 0) && first == 0u && cnt >= 1u) {
                         tap_frame.cur_vb0_id = bs[0];
                         tap_frame.cur_vb0_off = offs[0];
                     }
@@ -4229,7 +4272,7 @@ struct VkReplayEngine {
                     break;
                 }
                 case SmSecCmd::BIND_IB: {
-                    if (__builtin_expect(tap_on, 0)) {
+                    if (__builtin_expect(tap_on || tap_hide_cont, 0)) {
                         tap_frame.cur_ib_id = cmd.h[0];
                         tap_frame.cur_ib_off = cmd.off[0];
                     }
@@ -5646,11 +5689,13 @@ struct VkReplayEngine {
             char ppath[512];
             snprintf(ppath, sizeof(ppath), "%s/f%06llu_rp%03u_gbuf_drawid.ppm",
                      tap_dir.c_str(), (unsigned long long)tap_frame.fid, tap_frame.id_target_rp);
-            sm_replay_tap_write_preview_ppm(ppath, tap_id_w, tap_id_h, (uint32_t)VK_FORMAT_R32_UINT,
-                                            SM_REPLAY_TAP_ATT_DRAWID, draw_ids.data(), px_cnt * sizeof(uint32_t));
+            // Temporally stable instance coloring using per-draw persistent (ind_key / vb0+ib / vs+fs) keys
+            sm_replay_tap_write_stable_id_ppm(ppath, tap_id_w, tap_id_h, draw_ids.data(), tap_frame.draws);
         }
 
-        // Run Auto-ROI foreground selection if enabled
+        // Run Auto-ROI foreground selection OR Locked-Key exact player mask generation
+        const bool has_locked_keys = !tap_cfg.skip_draws.empty() || !tap_cfg.skip_fs.empty() || !tap_cfg.skip_vs.empty() ||
+                                     !tap_cfg.skip_vb0.empty() || !tap_cfg.skip_ib.empty() || !tap_cfg.skip_ind.empty();
         if (tap_cfg.auto_roi_enabled) {
             std::vector<float> depth_f32;
             const float* depth_ptr = nullptr;
@@ -5702,6 +5747,26 @@ struct VkReplayEngine {
                    tap_cfg.roi_x0, tap_cfg.roi_y0, tap_cfg.roi_x1, tap_cfg.roi_y1, tap_cfg.roi_min_z,
                    rr.selected_draws, rr.selected_pixels,
                    tap_frame.auto_skip_vb0.size(), tap_frame.auto_skip_ib.size(), tap_frame.auto_skip_ind.size());
+            fflush(stdout);
+        } else if (has_locked_keys) {
+            std::vector<uint8_t> mask_u8;
+            size_t sel_draws = 0u, sel_px = 0u;
+            sm_replay_tap_build_locked_mask(draw_ids.data(), px_cnt, tap_frame.draws, tap_cfg,
+                                            mask_u8, sel_draws, sel_px);
+            if (mask_u8.size() == px_cnt) {
+                char mpath[512];
+                snprintf(mpath, sizeof(mpath), "%s/f%06llu_player_mask.bin", tap_dir.c_str(), (unsigned long long)tap_frame.fid);
+                SmReplayTapFileHeader mhdr{SM_REPLAY_TAP_MAGIC, tap_frame.fid, tap_frame.id_target_rp,
+                    SM_REPLAY_TAP_ATT_MASK, tap_id_w, tap_id_h, (uint32_t)VK_FORMAT_R8_UNORM, 1u};
+                sm_replay_tap_write_bin(mpath, mhdr, mask_u8.data(), mask_u8.size());
+                if (tap_cfg.export_previews) {
+                    snprintf(mpath, sizeof(mpath), "%s/f%06llu_player_mask.ppm", tap_dir.c_str(), (unsigned long long)tap_frame.fid);
+                    sm_replay_tap_write_preview_ppm(mpath, tap_id_w, tap_id_h, (uint32_t)VK_FORMAT_R8_UNORM,
+                                                    SM_REPLAY_TAP_ATT_MASK, mask_u8.data(), mask_u8.size());
+                }
+            }
+            printf("[smrast_replay --tap] Locked-Mask f%06llu (rp=%u): matched=%zu draws (%zu px)\n",
+                   (unsigned long long)tap_frame.fid, tap_frame.id_target_rp, sel_draws, sel_px);
             fflush(stdout);
         }
         return true;
@@ -5780,7 +5845,19 @@ struct VkReplayEngine {
         }
 
         // 2. Write Pass-1 staged GBuffer & Pre-UI planes (.bin + optional .ppm preview)
+        // Pre-decode matching RP depth buffer so sky pixels (depth == 0.0, LOAD_OP_DONT_CARE VRAM) are cleanly masked in GBuffer color previews.
         if (tap_staging_ptr && !tap_frame.copies.empty()) {
+            std::unordered_map<uint32_t, std::vector<float>> rp_depths;
+            std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> rp_depth_dims;
+            for (const auto& cr : tap_frame.copies) {
+                if (cr.att_idx == SM_REPLAY_TAP_ATT_DEPTH) {
+                    std::vector<float> df;
+                    if (tap_convert_depth_to_f32(tap_staging_ptr + cr.staging_off, cr.bytes, cr.fmt, cr.w, cr.h, df)) {
+                        rp_depths[cr.rp_idx] = std::move(df);
+                        rp_depth_dims[cr.rp_idx] = {cr.w, cr.h};
+                    }
+                }
+            }
             for (const auto& cr : tap_frame.copies) {
                 const uint8_t* ptr = tap_staging_ptr + cr.staging_off;
                 char bpath[512];
@@ -5792,21 +5869,38 @@ struct VkReplayEngine {
                     char ppath[512];
                     snprintf(ppath, sizeof(ppath), "%s/f%06llu_rp%03u_%s.ppm",
                              tap_dir.c_str(), (unsigned long long)fid, cr.rp_idx, cr.tag.c_str());
-                    sm_replay_tap_write_preview_ppm(ppath, cr.w, cr.h, (uint32_t)cr.fmt, cr.att_idx, ptr, (size_t)cr.bytes);
+                    const float* depth_mask = nullptr;
+                    if (cr.att_idx < SM_REPLAY_TAP_MAX_MRT) {
+                        auto dit = rp_depths.find(cr.rp_idx);
+                        auto dimit = rp_depth_dims.find(cr.rp_idx);
+                        if (dit != rp_depths.end() && dimit != rp_depth_dims.end() &&
+                            dimit->second.first == cr.w && dimit->second.second == cr.h) {
+                            depth_mask = dit->second.data();
+                        } else {
+                            // Fallback: match any primary depth copy of identical resolution
+                            for (const auto& kv : rp_depth_dims) {
+                                if (kv.second.first == cr.w && kv.second.second == cr.h) {
+                                    depth_mask = rp_depths[kv.first].data();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    sm_replay_tap_write_preview_ppm(ppath, cr.w, cr.h, (uint32_t)cr.fmt, cr.att_idx, ptr, (size_t)cr.bytes, depth_mask);
                 }
             }
         }
 
-        // 3. Execute Exact Vulkan ID-Pass + Auto-ROI Selection
+        // 3. Execute Exact Vulkan ID-Pass + Auto-ROI / Locked-Key Mask Selection
         if (tap_cfg.id_pass_enabled || tap_cfg.auto_roi_enabled) {
             tap_run_id_pass_and_roi(tap_dir);
         }
 
-        // 4. Execute Dual-Pass Hide Replay (clean plate without player / filtered draws)
+        // 4. Execute Dual-Pass Hide Replay (skipped if hide_continuous already hid inline, or mask_only is set)
         bool has_any_hide = !tap_cfg.skip_draws.empty() || !tap_cfg.skip_fs.empty() || !tap_cfg.skip_vs.empty() ||
                             !tap_cfg.skip_vb0.empty() || !tap_cfg.skip_ib.empty() || !tap_cfg.skip_ind.empty() ||
                             !tap_frame.auto_skip_draws.empty();
-        if (tap_cfg.dual_hide_enabled && has_any_hide) {
+        if (tap_cfg.dual_hide_enabled && !tap_cfg.hide_continuous && !tap_cfg.mask_only && has_any_hide) {
             tap_run_hide_pass(iid, w, h, fmt, tap_dir);
         }
 
@@ -8108,6 +8202,12 @@ int main(int argc, char** argv) {
         else if (strcmp(argv[i], "--tap-hide-ind") == 0 && i + 1 < argc) {
             sm_replay_tap_parse_hex_csv(argv[++i], tap_cfg.skip_ind);
             tap_cfg.dual_hide_enabled = true; tap_cfg.enabled = true;
+        }
+        else if (strcmp(argv[i], "--tap-hide-continuous") == 0) {
+            tap_cfg.hide_continuous = true; tap_cfg.dual_hide_enabled = false; tap_cfg.enabled = true;
+        }
+        else if (strcmp(argv[i], "--tap-mask-only") == 0) {
+            tap_cfg.mask_only = true; tap_cfg.dual_hide_enabled = false; tap_cfg.id_pass_enabled = true; tap_cfg.enabled = true;
         }
         else if (strcmp(argv[i], "--tap-no-propagate-mesh") == 0) { tap_cfg.hide_propagate_mesh = false; }
         else if (strcmp(argv[i], "--tap-no-preview") == 0) { tap_cfg.export_previews = false; }

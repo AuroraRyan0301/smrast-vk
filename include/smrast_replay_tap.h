@@ -54,6 +54,8 @@ struct SmReplayTapConfig {
 
     bool id_pass_enabled = false;
     bool dual_hide_enabled = false;
+    bool hide_continuous = false;    // skip matching draws inline on EVERY frame (for TAA-clean 2-pass clean plates!)
+    bool mask_only = false;          // export locked player mask during ID-Pass without running in-place Hide-Pass
     bool hide_propagate_mesh = true; // also skip same vb0/ib/ind in shadows & secondary passes during Hide pass
     bool hide_restore_after = false; // optional Pass-1 re-run after Hide pass on consecutive frames
 
@@ -110,6 +112,8 @@ struct SmReplayTapDrawMeta {
 // Hash helpers (exact FNV-1a 64-bit matching smrast_tap.cpp)
 uint64_t sm_replay_tap_hash_spv(const uint32_t* words, size_t word_count);
 uint64_t sm_replay_tap_buf_key(uint64_t rec_buf_id, uint64_t offset);
+// Temporally stable 64-bit object/instance key invariant to per-frame frustum-cull draw-order shifts
+uint64_t sm_replay_tap_stable_instance_key(const SmReplayTapDrawMeta& dm);
 
 // CLI / CSV parsing helpers
 void sm_replay_tap_parse_hex_csv(const char* csv, std::unordered_set<uint64_t>& out);
@@ -149,6 +153,15 @@ SmReplayTapAutoRoiResult sm_replay_tap_auto_roi_select(
     std::unordered_set<uint32_t>& out_draw_ids,
     std::vector<uint8_t>* out_mask_u8);
 
+// Build exact binary player/object mask from locked filter keys (skip_ind/vb0/ib/fs/vs/draws)
+void sm_replay_tap_build_locked_mask(
+    const uint32_t* draw_ids, size_t pixel_count,
+    const std::vector<SmReplayTapDrawMeta>& draws,
+    const SmReplayTapConfig& cfg,
+    std::vector<uint8_t>& out_mask_u8,
+    size_t& out_selected_draws,
+    size_t& out_selected_pixels);
+
 // Output writers (SMTAP01 binary, pass_map JSON, draws JSONL, and visual PPM previews)
 bool sm_replay_tap_write_bin(const std::string& path,
                              const SmReplayTapFileHeader& hdr,
@@ -160,7 +173,12 @@ bool sm_replay_tap_write_pass_map_json(const std::string& path,
                                        size_t staging_bytes);
 bool sm_replay_tap_write_draws_jsonl(const std::string& path,
                                      const std::vector<SmReplayTapDrawMeta>& draws);
+bool sm_replay_tap_write_stable_id_ppm(const std::string& path,
+                                       uint32_t width, uint32_t height,
+                                       const uint32_t* draw_ids,
+                                       const std::vector<SmReplayTapDrawMeta>& draws);
 bool sm_replay_tap_write_preview_ppm(const std::string& path,
                                      uint32_t width, uint32_t height,
                                      uint32_t vk_format, uint32_t att_idx,
-                                     const void* data, size_t bytes);
+                                     const void* data, size_t bytes,
+                                     const float* opt_depth_f32 = nullptr);

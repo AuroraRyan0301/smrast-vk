@@ -1527,6 +1527,57 @@ TEST_CASE("smrast_replay_tap: ID-Pass SPIR-V, BlendConstants roundtrip, Auto-ROI
         std::remove((pfx + ".json").c_str());
         std::remove((pfx + ".jsonl").c_str());
     }
+
+    SUBCASE("Temporally stable instance keys, locked player mask, and sky depth=0 GBuffer masking") {
+        // Same indirect mesh appearing at different draw_id indices across frames MUST produce identical stable key
+        SmReplayTapDrawMeta d_f1{};
+        d_f1.draw_id = 197u; d_f1.ind_key = 0xb4b10be46afb2918ull;
+        d_f1.vs_hash = 0x70583ed4a169301aull; d_f1.fs_hash = 0x69fba95d72f98b49ull;
+        SmReplayTapDrawMeta d_f2 = d_f1;
+        d_f2.draw_id = 203u; // shifted due to frustum culling of an earlier draw!
+        CHECK_EQ(sm_replay_tap_stable_instance_key(d_f1), sm_replay_tap_stable_instance_key(d_f2));
+
+        // Different indirect mesh MUST produce different stable key
+        SmReplayTapDrawMeta d_other = d_f1;
+        d_other.draw_id = 215u; d_other.ind_key = 0xce6be92f78dc571cull;
+        CHECK(sm_replay_tap_stable_instance_key(d_f1) != sm_replay_tap_stable_instance_key(d_other));
+
+        // Locked mask selects ONLY matching ind_key draws
+        SmReplayTapConfig cfg{};
+        cfg.skip_ind.insert(d_f1.ind_key);
+        std::vector<SmReplayTapDrawMeta> draws = {d_f1, d_other};
+        uint32_t dids[4] = {197u, 215u, SM_REPLAY_TAP_NO_DRAW, 197u};
+        std::vector<uint8_t> mask;
+        size_t sel_d = 0u, sel_p = 0u;
+        sm_replay_tap_build_locked_mask(dids, 4u, draws, cfg, mask, sel_d, sel_p);
+        CHECK_EQ(sel_d, 1u);
+        CHECK_EQ(sel_p, 2u);
+        CHECK_EQ(mask[0], 255u);
+        CHECK_EQ(mask[1], 0u);
+        CHECK_EQ(mask[2], 0u);
+        CHECK_EQ(mask[3], 255u);
+
+        // Sky depth == 0.0f zeroes out LOAD_OP_DONT_CARE garbage in GBuffer color preview PPM
+        const std::string spfx = "/tmp/smrast_unit_tap_sky";
+        uint32_t rgba[4] = {0xFF102030u, 0xFF405060u, 0xFF708090u, 0xFFA0B0C0u};
+        float dep[4] = {0.0f, 0.05f, 0.0f, 0.08f};
+        CHECK(sm_replay_tap_write_preview_ppm(spfx + ".ppm", 2u, 2u, 37u, 2u, rgba, sizeof(rgba), dep));
+        CHECK(sm_replay_tap_write_stable_id_ppm(spfx + "_id.ppm", 2u, 2u, dids, draws));
+        FILE* f = fopen((spfx + ".ppm").c_str(), "rb");
+        REQUIRE(f != nullptr);
+        char hdr[32] = {};
+        size_t nread = fread(hdr, 1, 11, f); // "P6\n2 2\n255\n"
+        CHECK_EQ(nread, 11u);
+        uint8_t px[12] = {};
+        CHECK_EQ(fread(px, 1, 12, f), 12u);
+        fclose(f);
+        // Pixel 0 (depth=0.0) must be zeroed; Pixel 1 (depth=0.05) must retain (0x60, 0x50, 0x40)
+        CHECK_EQ(px[0], 0u); CHECK_EQ(px[1], 0u); CHECK_EQ(px[2], 0u);
+        CHECK_EQ(px[3], 0x60u); CHECK_EQ(px[4], 0x50u); CHECK_EQ(px[5], 0x40u);
+        CHECK_EQ(px[6], 0u); CHECK_EQ(px[7], 0u); CHECK_EQ(px[8], 0u);
+        std::remove((spfx + ".ppm").c_str());
+        std::remove((spfx + "_id.ppm").c_str());
+    }
 }
 
 // ============================================================================

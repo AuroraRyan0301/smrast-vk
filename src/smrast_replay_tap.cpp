@@ -132,6 +132,23 @@ uint64_t sm_replay_tap_buf_key(uint64_t rec_buf_id, uint64_t offset) {
     return rec_buf_id ^ (offset * 0x9E3779B97F4A7C15ull);
 }
 
+static inline uint64_t mix64_tap(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30u)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27u)) * 0x94d049bb133111ebull;
+    return x ^ (x >> 31u);
+}
+
+uint64_t sm_replay_tap_stable_instance_key(const SmReplayTapDrawMeta& dm) {
+    const uint64_t shader_sig = mix64_tap(dm.vs_hash ^ mix64_tap(dm.fs_hash));
+    if (dm.ind_key != 0ull) {
+        return mix64_tap(dm.ind_key ^ shader_sig);
+    }
+    uint64_t geo = mix64_tap(dm.vb0_key ^ mix64_tap(dm.ib_key));
+    geo ^= mix64_tap((static_cast<uint64_t>(dm.cnt) << 32u) | static_cast<uint64_t>(dm.inst));
+    return mix64_tap(geo ^ shader_sig);
+}
+
 void sm_replay_tap_parse_hex_csv(const char* csv, std::unordered_set<uint64_t>& out) {
     if (!csv || !*csv) return;
     const char* p = csv;
@@ -410,28 +427,107 @@ bool sm_replay_tap_write_pass_map_json(const std::string& path,
     return true;
 }
 
+void sm_replay_tap_build_locked_mask(
+    const uint32_t* draw_ids, size_t pixel_count,
+    const std::vector<SmReplayTapDrawMeta>& draws,
+    const SmReplayTapConfig& cfg,
+    std::vector<uint8_t>& out_mask_u8,
+    size_t& out_selected_draws,
+    size_t& out_selected_pixels) {
+    out_mask_u8.assign(pixel_count, 0u);
+    out_selected_draws = 0u;
+    out_selected_pixels = 0u;
+    if (!draw_ids || pixel_count == 0u || draws.empty()) return;
+
+    std::unordered_set<uint32_t> matched_dids;
+    for (const auto& dm : draws) {
+        if (sm_replay_tap_should_skip_draw(dm, cfg, nullptr, nullptr, nullptr, nullptr)) {
+            matched_dids.insert(dm.draw_id);
+        }
+    }
+    if (matched_dids.empty()) return;
+    out_selected_draws = matched_dids.size();
+    for (size_t i = 0; i < pixel_count; ++i) {
+        const uint32_t id = draw_ids[i];
+        if (id != SM_REPLAY_TAP_NO_DRAW && matched_dids.count(id) != 0u) {
+            out_mask_u8[i] = 255u;
+            out_selected_pixels++;
+        }
+    }
+}
+
 bool sm_replay_tap_write_draws_jsonl(const std::string& path,
                                      const std::vector<SmReplayTapDrawMeta>& draws) {
     FILE* df = fopen(path.c_str(), "w");
     if (!df) return false;
     for (const auto& d : draws) {
+        const uint64_t sk = sm_replay_tap_stable_instance_key(d);
         fprintf(df, "{\"id\":%u,\"rp\":%u,\"pipe\":\"%016llx\",\"vs\":\"%016llx\",\"fs\":\"%016llx\","
-                    "\"idx\":%u,\"cnt\":%u,\"inst\":%u,\"vb0\":\"%016llx\",\"ib\":\"%016llx\",\"ind\":\"%016llx\"}\n",
+                    "\"idx\":%u,\"cnt\":%u,\"inst\":%u,\"vb0\":\"%016llx\",\"ib\":\"%016llx\",\"ind\":\"%016llx\",\"stable_id\":\"%016llx\"}\n",
                 d.draw_id, d.rp_idx, static_cast<unsigned long long>(d.pipe_id),
                 static_cast<unsigned long long>(d.vs_hash), static_cast<unsigned long long>(d.fs_hash),
                 static_cast<unsigned>(d.indexed), d.cnt, d.inst,
                 static_cast<unsigned long long>(d.vb0_key),
                 static_cast<unsigned long long>(d.ib_key),
-                static_cast<unsigned long long>(d.ind_key));
+                static_cast<unsigned long long>(d.ind_key),
+                static_cast<unsigned long long>(sk));
     }
     fclose(df);
+    return true;
+}
+
+bool sm_replay_tap_write_stable_id_ppm(const std::string& path,
+                                       uint32_t width, uint32_t height,
+                                       const uint32_t* draw_ids,
+                                       const std::vector<SmReplayTapDrawMeta>& draws) {
+    if (!draw_ids || width == 0u || height == 0u) return false;
+    const size_t npix = static_cast<size_t>(width) * height;
+    std::vector<uint8_t> rgb(npix * 3u, 0u);
+
+    // Precompute RGB color per draw_id from its temporally-stable 64-bit instance key
+    uint32_t max_did = 0u;
+    for (const auto& d : draws) {
+        if (d.draw_id > max_did && d.draw_id < 2000000u) max_did = d.draw_id;
+    }
+    std::vector<uint32_t> lut(static_cast<size_t>(max_did) + 1u, 0u);
+    for (const auto& d : draws) {
+        if (d.draw_id <= max_did) {
+            const uint64_t h = sm_replay_tap_stable_instance_key(d);
+            const uint8_t r = static_cast<uint8_t>(48u + ((h      ) & 0xBFu));
+            const uint8_t g = static_cast<uint8_t>(48u + ((h >>  8) & 0xBFu));
+            const uint8_t b = static_cast<uint8_t>(48u + ((h >> 16) & 0xBFu));
+            lut[d.draw_id] = (1u << 24u) | (static_cast<uint32_t>(r)) |
+                             (static_cast<uint32_t>(g) << 8u) | (static_cast<uint32_t>(b) << 16u);
+        }
+    }
+    for (size_t i = 0; i < npix; ++i) {
+        const uint32_t id = draw_ids[i];
+        if (id == SM_REPLAY_TAP_NO_DRAW) continue;
+        uint32_t c = (id <= max_did) ? lut[id] : 0u;
+        if (c == 0u) {
+            uint32_t h = (id + 1u) * 2654435761u;
+            rgb[i * 3 + 0] = static_cast<uint8_t>(48u + ((h      ) & 0xBFu));
+            rgb[i * 3 + 1] = static_cast<uint8_t>(48u + ((h >>  8) & 0xBFu));
+            rgb[i * 3 + 2] = static_cast<uint8_t>(48u + ((h >> 16) & 0xBFu));
+        } else {
+            rgb[i * 3 + 0] = static_cast<uint8_t>(c & 0xFFu);
+            rgb[i * 3 + 1] = static_cast<uint8_t>((c >> 8u) & 0xFFu);
+            rgb[i * 3 + 2] = static_cast<uint8_t>((c >> 16u) & 0xFFu);
+        }
+    }
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) return false;
+    fprintf(f, "P6\n%u %u\n255\n", width, height);
+    fwrite(rgb.data(), 1, rgb.size(), f);
+    fclose(f);
     return true;
 }
 
 bool sm_replay_tap_write_preview_ppm(const std::string& path,
                                      uint32_t width, uint32_t height,
                                      uint32_t vk_format, uint32_t att_idx,
-                                     const void* data, size_t bytes) {
+                                     const void* data, size_t bytes,
+                                     const float* opt_depth_f32) {
     if (!data || width == 0u || height == 0u) return false;
     const size_t npix = static_cast<size_t>(width) * height;
     std::vector<uint8_t> rgb(npix * 3u, 0u);
@@ -512,6 +608,17 @@ bool sm_replay_tap_write_preview_ppm(const std::string& path,
         }
     } else {
         return false; // unsupported preview format (raw .bin still written!)
+    }
+
+    // Mask out uninitialized LOAD_OP_DONT_CARE sky pixels (reverse-Z depth == 0.0) in GBuffer MRT color previews
+    if (opt_depth_f32 && att_idx < SM_REPLAY_TAP_MAX_MRT) {
+        for (size_t i = 0; i < npix; ++i) {
+            if (!(opt_depth_f32[i] > 0.0f)) {
+                rgb[i * 3 + 0] = 0u;
+                rgb[i * 3 + 1] = 0u;
+                rgb[i * 3 + 2] = 0u;
+            }
+        }
     }
 
     FILE* f = fopen(path.c_str(), "wb");
