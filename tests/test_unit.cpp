@@ -10,7 +10,9 @@
 #include "smrast_spirv_defs.h"
 #include "smrast_spirv_ir.h"
 #include "smrast_trace_compiler.h"
+#include "smrast_replay_tap.h"
 
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -1397,5 +1399,132 @@ TEST_CASE("smrast_trace_opt: SmDescPingPongBank and SmSecCmd CB scanner/rewriter
         CHECK(dss2.count(0x5000ull) == 1u);
         CHECK(dss2.count(0x2000ull) == 1u);
         CHECK(dss2.count(0x1000ull) == 0u);
+    }
+}
+
+// ============================================================================
+// 14. Unified Replay Data Export (smrast_replay_tap) — GPU-Free Unit Tests
+// ============================================================================
+TEST_CASE("smrast_replay_tap: ID-Pass SPIR-V, BlendConstants roundtrip, Auto-ROI & writers") {
+    SUBCASE("embedded ID-Pass fragment shader is valid Vulkan 1.0 SPIR-V") {
+        size_t wc = 0;
+        const uint32_t* words = sm_replay_tap_id_fs_spirv(wc);
+        REQUIRE(words != nullptr);
+        REQUIRE(wc >= 20u);
+        std::vector<uint32_t> spv(words, words + wc);
+        CHECK(sm_spirv_validate_stream(spv));
+        CHECK(sm_replay_tap_hash_spv(words, wc) != 0ull);
+    }
+
+    SUBCASE("24-bit BlendConstants encode/unpack roundtrip is exact across full range") {
+        const uint32_t ids[] = {0u, 1u, 42u, 255u, 256u, 65535u, 1234567u, 0x00FFFFFEu};
+        std::vector<uint8_t> rgba(9u * 4u, 0u);
+        for (size_t i = 0; i < 8u; ++i) {
+            float bc[4]{};
+            sm_replay_tap_encode_draw_id_rgba(ids[i], bc);
+            CHECK(std::fabs(bc[3] - 1.0f) < 1e-6f);
+            rgba[i * 4 + 0] = static_cast<uint8_t>(std::lround(bc[0] * 255.0f));
+            rgba[i * 4 + 1] = static_cast<uint8_t>(std::lround(bc[1] * 255.0f));
+            rgba[i * 4 + 2] = static_cast<uint8_t>(std::lround(bc[2] * 255.0f));
+            rgba[i * 4 + 3] = static_cast<uint8_t>(std::lround(bc[3] * 255.0f));
+        }
+        // Pixel 8 has alpha=0 -> background (SM_REPLAY_TAP_NO_DRAW)
+        rgba[8 * 4 + 0] = 0xAA; rgba[8 * 4 + 3] = 0;
+        std::vector<uint32_t> out(9u, 0u);
+        sm_replay_tap_unpack_id_rgba8(rgba.data(), 9u, out.data());
+        for (size_t i = 0; i < 8u; ++i) CHECK_EQ(out[i], ids[i]);
+        CHECK_EQ(out[8], SM_REPLAY_TAP_NO_DRAW);
+    }
+
+    SUBCASE("Auto-ROI isolates foreground draws in Reverse-Z and Standard-Z and generates binary mask") {
+        // 16x16 image:
+        // - Draw 10: 6x6 player block inside ROI (4..10, 4..10) at Reverse-Z depth 0.25 (36 px, 100% inside)
+        // - Draw 20: background wall covering whole frame at Reverse-Z depth 0.01 (below min_z=0.04)
+        // - Draw 30: foreground floor spanning outside ROI (0..16, 10..16) + 2 rows inside ROI (8..10, 4..10) -> <60% in ROI
+        const uint32_t W = 16, H = 16;
+        std::vector<uint32_t> did(W * H, 20u);
+        std::vector<float> z(W * H, 0.01f);
+        for (uint32_t y = 10; y < 16; ++y) {
+            for (uint32_t x = 0; x < 16; ++x) { did[y * W + x] = 30u; z[y * W + x] = 0.20f; }
+        }
+        for (uint32_t y = 8; y < 10; ++y) {
+            for (uint32_t x = 4; x < 10; ++x) { did[y * W + x] = 30u; z[y * W + x] = 0.20f; }
+        }
+        for (uint32_t y = 4; y < 8; ++y) {
+            for (uint32_t x = 4; x < 10; ++x) { did[y * W + x] = 10u; z[y * W + x] = 0.25f; }
+        }
+
+        std::unordered_set<uint32_t> sel;
+        std::vector<uint8_t> mask;
+        SmReplayTapAutoRoiResult r = sm_replay_tap_auto_roi_select(
+            did.data(), z.data(), W, H, 4, 4, 10, 10, 0.04f, 16u, 60u, sel, &mask);
+        CHECK_EQ(r.selected_draws, 1u);
+        CHECK(sel.count(10u) == 1u);
+        CHECK(sel.count(20u) == 0u);
+        CHECK(sel.count(30u) == 0u);
+        CHECK_EQ(r.selected_pixels, 24u);
+        REQUIRE_EQ(mask.size(), W * H);
+        CHECK_EQ(mask[5 * W + 5], 255u);
+        CHECK_EQ(mask[0 * W + 0], 0u);
+
+        // Standard-Z check (min_z < 0 means z <= -min_z is foreground)
+        std::vector<float> z_std(W * H, 0.99f);
+        for (uint32_t y = 4; y < 8; ++y)
+            for (uint32_t x = 4; x < 10; ++x) z_std[y * W + x] = 0.50f;
+        std::unordered_set<uint32_t> sel_std;
+        SmReplayTapAutoRoiResult r2 = sm_replay_tap_auto_roi_select(
+            did.data(), z_std.data(), W, H, 4, 4, 10, 10, -0.80f, 16u, 60u, sel_std, nullptr);
+        CHECK_EQ(r2.selected_draws, 1u);
+        CHECK(sel_std.count(10u) == 1u);
+    }
+
+    SUBCASE("RP classification, draw filtering, ROI parser, and format BPP") {
+        uint32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        float mz = 0.0f;
+        CHECK(sm_replay_tap_parse_roi("640,360,1280,1000,0.05", x0, y0, x1, y1, mz));
+        CHECK_EQ(x0, 640u); CHECK_EQ(y0, 360u); CHECK_EQ(x1, 1280u); CHECK_EQ(y1, 1000u);
+        CHECK(std::fabs(mz - 0.05f) < 1e-5f);
+
+        CHECK_EQ(sm_replay_tap_format_bpp(37u, false), 4u);  // R8G8B8A8_UNORM
+        CHECK_EQ(sm_replay_tap_format_bpp(97u, false), 8u);  // R16G16B16A16_SFLOAT
+        CHECK_EQ(sm_replay_tap_format_bpp(109u, false), 16u); // R32G32B32A32_SFLOAT
+        CHECK_EQ(sm_replay_tap_format_bpp(130u, true), 4u);  // D32_SFLOAT_S8_UINT (depth aspect)
+        CHECK(sm_replay_tap_is_depth_format(130u));
+        CHECK_FALSE(sm_replay_tap_is_depth_format(37u));
+
+        SmReplayTapConfig cfg{};
+        cfg.gbuf_enabled = true; cfg.gbuf_rp = -1;
+        cfg.skip_fs.insert(0xDEADBEEFull);
+        SmReplayTapRpLog rp{};
+        rp.rp_idx = 12; rp.width = 1920; rp.height = 1080; rp.color_count = 4; rp.depth_fmt = 130;
+        CHECK_FALSE(sm_replay_tap_is_gbuf_candidate(rp, cfg)); // 0 draws -> not a GBuffer pass
+        rp.draw_count = 100;
+        CHECK(sm_replay_tap_is_gbuf_candidate(rp, cfg));
+
+        SmReplayTapDrawMeta dm{};
+        dm.draw_id = 77; dm.fs_hash = 0xDEADBEEFull; dm.vb0_key = 0x1234ull;
+        CHECK(sm_replay_tap_should_skip_draw(dm, cfg, nullptr, nullptr, nullptr, nullptr));
+        dm.fs_hash = 0x1111ull;
+        CHECK_FALSE(sm_replay_tap_should_skip_draw(dm, cfg, nullptr, nullptr, nullptr, nullptr));
+        std::unordered_set<uint64_t> extra_vb = {0x1234ull};
+        CHECK(sm_replay_tap_should_skip_draw(dm, cfg, nullptr, &extra_vb, nullptr, nullptr));
+    }
+
+    SUBCASE("SMTAP01 binary, pass_map JSON, draws JSONL, and preview PPM writers succeed") {
+        const std::string pfx = "/tmp/smrast_unit_tap_test";
+        std::vector<uint32_t> px(16u, 0xFF804020u);
+        SmReplayTapFileHeader hdr{SM_REPLAY_TAP_MAGIC, 42u, 3u, 0u, 4u, 4u, 37u, 4u};
+        CHECK(sm_replay_tap_write_bin(pfx + ".bin", hdr, px.data(), px.size() * 4u));
+        CHECK(sm_replay_tap_write_preview_ppm(pfx + ".ppm", 4u, 4u, 37u, 0u, px.data(), px.size() * 4u));
+        std::vector<SmReplayTapRpLog> rps(1);
+        rps[0].rp_idx = 3u; rps[0].width = 4u; rps[0].height = 4u; rps[0].color_count = 1u; rps[0].color_fmts[0] = 37u;
+        CHECK(sm_replay_tap_write_pass_map_json(pfx + ".json", 42u, rps, 1u, 64u));
+        std::vector<SmReplayTapDrawMeta> draws(1);
+        draws[0].draw_id = 7u; draws[0].rp_idx = 3u; draws[0].cnt = 36u;
+        CHECK(sm_replay_tap_write_draws_jsonl(pfx + ".jsonl", draws));
+        std::remove((pfx + ".bin").c_str());
+        std::remove((pfx + ".ppm").c_str());
+        std::remove((pfx + ".json").c_str());
+        std::remove((pfx + ".jsonl").c_str());
     }
 }
