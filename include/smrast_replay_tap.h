@@ -234,6 +234,7 @@ struct SmReplayTapAssetResolveStats {
     size_t covered_px        = 0;
     size_t tex_resolved_px   = 0;
     size_t smas_hit_px       = 0;
+    size_t geom_hit_px       = 0; // subset of smas_hit_px resolved via exact Mesh IB geometry -> Part/LOD SMAS01
     size_t rt_inherited_px   = 0; // subset of smas_hit_px inherited across Render-Graph GPU RT / Compute taint
     size_t static_hash_px    = 0; // static CPU-uploaded texture hash (not yet in SMAS01)
     size_t gpu_rt_px         = 0; // physically GPU-rendered RenderTarget / StorageImage with no static lineage

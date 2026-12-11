@@ -1039,8 +1039,26 @@ struct VkReplayEngine {
     std::unordered_map<uint64_t, VkPipeline> taint_comp_pipes;
     std::unordered_map<uint64_t, VkPipeline> taint_gfx_pipes;
     std::vector<VkShaderModule> taint_patched_mods;
+    struct IbSliceKey {
+        uint64_t ib_id = 0ull;
+        uint64_t byte_off = 0ull;
+        uint32_t idx_cnt = 0u;
+        uint32_t idx_type = 0u; // 0=UINT16, 1=UINT32
+        bool operator==(const IbSliceKey& o) const {
+            return ib_id == o.ib_id && byte_off == o.byte_off && idx_cnt == o.idx_cnt && idx_type == o.idx_type;
+        }
+    };
+    struct IbSliceKeyHash {
+        size_t operator()(const IbSliceKey& k) const {
+            uint64_t h = k.ib_id ^ (k.byte_off * 0x9E3779B97F4A7C15ull) ^
+                         ((uint64_t)k.idx_cnt << 32u) ^ ((uint64_t)(k.idx_type & 1u) << 63u);
+            h ^= h >> 33u; h *= 0xff51afd7ed558ccdull; h ^= h >> 33u;
+            return static_cast<size_t>(h);
+        }
+    };
     struct IbSliceTag { uint64_t hash = 0; uint32_t asset_id = 0; };
-    std::unordered_map<uint64_t, IbSliceTag> ib_slice_cache;           // (ib_id, first, cnt, type) -> cached O(1) tag
+    std::unordered_map<IbSliceKey, IbSliceTag, IbSliceKeyHash> ib_slice_cache; // (ib_id, byte_off, cnt, type) -> cached O(1) tag
+    std::unordered_set<uint64_t> ib_slice_cached_bufs;                         // buf_ids with active ib_slice_cache entries
     struct AssetUploadLogRec {
         uint64_t hash = 0;
         uint64_t obj_id = 0;
@@ -1184,6 +1202,26 @@ struct VkReplayEngine {
         };
         std::vector<ActiveIndCopy> id_ind_copies;
         std::unordered_set<uint32_t> id_ind_copied_rps;
+        // Track B: Amortized O(1) live indirect + DEVICE_LOCAL direct Mesh IB provenance capture
+        struct TapIndIbDraw {
+            uint32_t draw_vec_idx = 0u;
+            uint64_t ib_buf_id = 0ull;
+            uint64_t ib_off = 0ull;
+            uint32_t ib_type = 0u;
+            uint64_t ind_buf_id = 0ull;
+            uint64_t ind_off = 0ull;
+            VkDeviceSize staging_off = 0ull;
+        };
+        struct TapDirectIbDraw {
+            uint32_t draw_vec_idx = 0u;
+            uint64_t ib_buf_id = 0ull;
+            uint64_t byte_off = 0ull;
+            uint32_t idx_cnt = 0u;
+            uint32_t ib_type = 0u;
+        };
+        std::vector<TapIndIbDraw> cur_rp_ind_ib_draws;
+        std::vector<TapIndIbDraw> ind_ib_copies;
+        std::vector<TapDirectIbDraw> direct_gpu_ib_draws;
         uint64_t staging_cursor = 0;
         std::vector<SmReplayTapRpLog> rps;
         std::vector<SmReplayTapDrawMeta> draws;
@@ -1228,6 +1266,7 @@ struct VkReplayEngine {
             cur_rp_out_slice_fresh = false;
             cur_rp_out_img_cnt = 0;
             std::memset(cur_rp_out_imgs, 0, sizeof(cur_rp_out_imgs));
+            cur_rp_ind_ib_draws.clear();
             id_color_cleared = false;
         }
         void reset_frame(uint64_t frame_id) {
@@ -1256,6 +1295,9 @@ struct VkReplayEngine {
             ind_reads.clear();
             id_ind_copies.clear();
             id_ind_copied_rps.clear();
+            cur_rp_ind_ib_draws.clear();
+            ind_ib_copies.clear();
+            direct_gpu_ib_draws.clear();
             copies.clear();
             frame_submits.clear();
             auto_skip_draws.clear();
@@ -1636,31 +1678,52 @@ struct VkReplayEngine {
 
     IbSliceTag resolve_ib_slice_asset(uint64_t ib_id, uint64_t ib_off, uint32_t first_idx, uint32_t cnt, uint32_t idx_type) {
         if (!asset_tag_active || ib_id == 0ull || cnt < 3u) return {};
-        const uint64_t k = ib_id ^ ((ib_off + (uint64_t)first_idx * (idx_type ? 4ull : 2ull)) * 0x9E3779B97F4A7C15ull) ^
-                           ((uint64_t)cnt << 36u) ^ ((uint64_t)(idx_type & 1u) << 63u);
+        const uint32_t tbit = (idx_type == 1u) ? 1u : 0u;
+        const size_t elem_sz = tbit ? 4u : 2u;
+        const uint64_t byte_off = ib_off + (uint64_t)first_idx * (uint64_t)elem_sz;
+        const IbSliceKey k{ib_id, byte_off, cnt, tbit};
         auto it = ib_slice_cache.find(k);
         if (it != ib_slice_cache.end()) return it->second;
         IbSliceTag tag{};
         size_t avail = 0;
         const uint8_t* base = get_buf_cpu_bytes(ib_id, avail);
-        const size_t elem_sz = (idx_type == 1u) ? 4u : 2u;
-        const size_t byte_off = (size_t)ib_off + (size_t)first_idx * elem_sz;
         const size_t need = (size_t)cnt * elem_sz;
-        if (base && byte_off < avail && need <= avail - byte_off) {
-            tag.hash = (idx_type == 1u)
-                ? sm_asset_hash_ib_slice_u32(reinterpret_cast<const uint32_t*>(base + byte_off), cnt)
-                : sm_asset_hash_ib_slice_u16(reinterpret_cast<const uint16_t*>(base + byte_off), cnt);
-            if (tag.hash != 0ull) {
-                stat_asset_ib_hashed++;
-                tag.asset_id = asset_index.lookup_ib(tag.hash);
-                if (tag.asset_id != 0u) stat_asset_ib_hits++;
-                if (!tap_cfg.dump_asset_catalog_path.empty() && asset_upload_log.size() < 200000u) {
-                    asset_upload_log.push_back({tag.hash, ib_id, idx_type, cnt, first_idx, tag.asset_id, true});
-                }
+        if (!base || byte_off >= avail || need > avail - (size_t)byte_off) {
+            return tag; // DEVICE_LOCAL Mega-IB: resolved once via batched GPU head+tail readback in tap_finish_frame
+        }
+        tag.hash = tbit
+            ? sm_asset_hash_ib_slice_u32(reinterpret_cast<const uint32_t*>(base + byte_off), cnt)
+            : sm_asset_hash_ib_slice_u16(reinterpret_cast<const uint16_t*>(base + byte_off), cnt);
+        if (tag.hash != 0ull) {
+            stat_asset_ib_hashed++;
+            tag.asset_id = asset_index.lookup_ib(tag.hash);
+            if (tag.asset_id != 0u) stat_asset_ib_hits++;
+            if (!tap_cfg.dump_asset_catalog_path.empty() && asset_upload_log.size() < 200000u) {
+                asset_upload_log.push_back({tag.hash, ib_id, tbit, cnt, first_idx, tag.asset_id, true});
             }
         }
         ib_slice_cache[k] = tag;
+        ib_slice_cached_bufs.insert(ib_id);
         return tag;
+    }
+
+    void invalidate_ib_slice_cache_range(uint64_t dst_buf_id, uint64_t dst_off, uint64_t sz) {
+        if (ib_slice_cached_bufs.count(dst_buf_id) == 0u || sz == 0ull) return;
+        const uint64_t dst_end = dst_off + sz;
+        bool any_left = false;
+        for (auto it = ib_slice_cache.begin(); it != ib_slice_cache.end(); ) {
+            if (it->first.ib_id == dst_buf_id) {
+                const uint64_t s_beg = it->first.byte_off;
+                const uint64_t s_end = s_beg + (uint64_t)it->first.idx_cnt * (it->first.idx_type ? 4ull : 2ull);
+                if (s_beg < dst_end && dst_off < s_end) {
+                    it = ib_slice_cache.erase(it);
+                    continue;
+                }
+                any_left = true;
+            }
+            ++it;
+        }
+        if (!any_left) ib_slice_cached_bufs.erase(dst_buf_id);
     }
 
     void dump_asset_catalog_if_needed() const {
@@ -5645,6 +5708,18 @@ struct VkReplayEngine {
                 }
                 const uint32_t draw_vec_idx = static_cast<uint32_t>(tap_frame.draws.size());
                 tap_frame.draws.push_back(dm);
+                if (tap_frame.cur_rp_inline_id && asset_tag_active && tap_frame.cur_ib_id != 0ull) {
+                    if (idx_kind == 2u && ind_is_indexed != 0u && ind_buf_id != 0ull && cnt == 1u) {
+                        tap_frame.cur_rp_ind_ib_draws.push_back({
+                            draw_vec_idx, tap_frame.cur_ib_id, tap_frame.cur_ib_off, tap_frame.cur_ib_type,
+                            ind_buf_id, ind_off, 0ull
+                        });
+                    } else if (idx_kind == 1u && dm.ib_slice_hash == 0ull && cnt >= 3u) {
+                        const uint32_t tbit = (tap_frame.cur_ib_type == 1u) ? 1u : 0u;
+                        const uint64_t boff = tap_frame.cur_ib_off + (uint64_t)first_elem * (tbit ? 4ull : 2ull);
+                        tap_frame.direct_gpu_ib_draws.push_back({draw_vec_idx, tap_frame.cur_ib_id, boff, cnt, tbit});
+                    }
+                }
                 if (idx_kind == 2u && ind_buf_id != 0ull && tap_cfg.id_pass_enabled) {
                     tap_frame.ind_reads.push_back({draw_vec_idx, ind_buf_id, ind_off, ind_stride ? ind_stride : 20u, cnt, ind_is_indexed});
                 }
@@ -6622,6 +6697,32 @@ struct VkReplayEngine {
                         tap_frame.cur_rp_out_img_cnt = 0u;
                     }
                     if (__builtin_expect(tap_norm, 0) && !tap_frame.cur_rp_suspended) {
+                        // Snapshot live VkDrawIndexedIndirectCommand structs before later passes reuse the indirect buffer
+                        if (tap_frame.cur_rp_inline_id && !tap_frame.cur_rp_ind_ib_draws.empty() && CmdCopyBuffer) {
+                            const VkDeviceSize align_off = (tap_frame.staging_cursor + 15ull) & ~15ull;
+                            const VkDeviceSize need_bytes = (VkDeviceSize)tap_frame.cur_rp_ind_ib_draws.size() * 20ull;
+                            if (ensure_tap_staging(align_off + need_bytes) && align_off + need_bytes <= tap_staging_cap) {
+                                if (active_cr && CmdEndConditionalRenderingEXT) CmdEndConditionalRenderingEXT(cb);
+                                VkMemoryBarrier imb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                    VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+                                CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                                   0, 1, &imb, 0, nullptr, 0, nullptr);
+                                VkDeviceSize cur_off = align_off;
+                                for (auto& idr : tap_frame.cur_rp_ind_ib_draws) {
+                                    VkBuffer ind_vk = lookup(bufs, idr.ind_buf_id);
+                                    auto bsit = buf_sizes.find(idr.ind_buf_id);
+                                    if (!ind_vk || bsit == buf_sizes.end() || idr.ind_off + 20ull > bsit->second) continue;
+                                    idr.staging_off = cur_off;
+                                    VkBufferCopy bc{idr.ind_off, cur_off, 20ull};
+                                    CmdCopyBuffer(cb, ind_vk, tap_staging_buf, 1, &bc);
+                                    tap_frame.ind_ib_copies.push_back(idr);
+                                    cur_off += 20ull;
+                                }
+                                tap_frame.staging_cursor = (cur_off + 15ull) & ~15ull;
+                                if (active_cr && CmdBeginConditionalRenderingEXT) CmdBeginConditionalRenderingEXT(cb, &cur_cr);
+                            }
+                            tap_frame.cur_rp_ind_ib_draws.clear();
+                        }
                         tap_on_rp_end(cb);
                     }
                     if (__builtin_expect(tap_on, 0) && !tap_frame.cur_rp_suspended) {
@@ -6635,6 +6736,11 @@ struct VkReplayEngine {
                     if (s && d && cmd.u[0]) {
                         const auto* regs = reinterpret_cast<const VkBufferCopy*>(cmd.blob.data());
                         if (__builtin_expect(asset_tag_active, 0)) {
+                            if (ib_slice_cached_bufs.count(cmd.h[1]) != 0u) {
+                                for (uint32_t ri = 0; ri < cmd.u[0]; ++ri) {
+                                    invalidate_ib_slice_cache_range(cmd.h[1], regs[ri].dstOffset, regs[ri].size);
+                                }
+                            }
                             size_t savail = 0;
                             const uint8_t* sp = get_buf_cpu_bytes(cmd.h[0], savail);
                             auto dsit = buf_sizes.find(cmd.h[1]);
@@ -7990,6 +8096,68 @@ struct VkReplayEngine {
                     }
                 }
             }
+            // Collect amortized O(1) unseen IB slices (head<=256 + tail<=64 indices, <=1280 B each) for this frame
+            struct PendingDrawIb { uint32_t draw_vec_idx = 0u; IbSliceKey key{}; };
+            struct IbMissCopy {
+                IbSliceKey key{};
+                VkBuffer vk_buf = VK_NULL_HANDLE;
+                uint32_t head_n = 0u;
+                uint32_t tail_start = 0u;
+                uint32_t tail_n = 0u;
+                VkDeviceSize rb_off = 0ull;
+            };
+            std::vector<PendingDrawIb> pending_ib_draws;
+            std::vector<IbMissCopy> ib_miss_copies;
+            std::unordered_set<IbSliceKey, IbSliceKeyHash> ib_miss_seen;
+            if (asset_tag_active && (!tap_frame.ind_ib_copies.empty() || !tap_frame.direct_gpu_ib_draws.empty())) {
+                pending_ib_draws.reserve(tap_frame.ind_ib_copies.size() + tap_frame.direct_gpu_ib_draws.size());
+                for (const auto& dr : tap_frame.direct_gpu_ib_draws) {
+                    if (dr.draw_vec_idx < tap_frame.draws.size() && dr.idx_cnt >= 3u) {
+                        pending_ib_draws.push_back({dr.draw_vec_idx, {dr.ib_buf_id, dr.byte_off, dr.idx_cnt, dr.ib_type & 1u}});
+                    }
+                }
+                if (tap_staging_ptr) {
+                    for (const auto& ic : tap_frame.ind_ib_copies) {
+                        if (ic.draw_vec_idx >= tap_frame.draws.size()) continue;
+                        if (ic.staging_off + 20ull > tap_staging_cap) continue;
+                        uint32_t w[5]{};
+                        std::memcpy(w, tap_staging_ptr + ic.staging_off, 20u);
+                        const uint32_t idx_cnt = w[0], inst_cnt = w[1], first_idx = w[2];
+                        if (idx_cnt < 3u || inst_cnt == 0u) continue;
+                        const uint32_t tbit = (ic.ib_type == 1u) ? 1u : 0u;
+                        const uint64_t boff = ic.ib_off + (uint64_t)first_idx * (tbit ? 4ull : 2ull);
+                        pending_ib_draws.push_back({ic.draw_vec_idx, {ic.ib_buf_id, boff, idx_cnt, tbit}});
+                    }
+                }
+                for (const auto& pd : pending_ib_draws) {
+                    auto cit = ib_slice_cache.find(pd.key);
+                    if (cit != ib_slice_cache.end()) {
+                        auto& dm = tap_frame.draws[pd.draw_vec_idx];
+                        dm.ib_slice_hash = cit->second.hash;
+                        dm.asset_id = cit->second.asset_id;
+                        if (cit->second.asset_id != 0u) {
+                            if (const SmAssetEntry* ae = asset_index.get(cit->second.asset_id)) {
+                                dm.asset_group_hash = ae->group_hash;
+                            }
+                        }
+                        continue;
+                    }
+                    if (!ib_miss_seen.insert(pd.key).second) continue;
+                    VkBuffer vk_ib = lookup(bufs, pd.key.ib_id);
+                    auto bsit = buf_sizes.find(pd.key.ib_id);
+                    const uint64_t elem_sz = pd.key.idx_type ? 4ull : 2ull;
+                    const uint64_t need_ib = (uint64_t)pd.key.idx_cnt * elem_sz;
+                    if (!vk_ib || bsit == buf_sizes.end() || pd.key.byte_off > bsit->second || need_ib > bsit->second - pd.key.byte_off) {
+                        continue;
+                    }
+                    const uint32_t head_n = std::min<uint32_t>(pd.key.idx_cnt, 256u);
+                    const uint32_t tail_start = (pd.key.idx_cnt > 256u) ? std::max<uint32_t>(256u, pd.key.idx_cnt - 64u) : pd.key.idx_cnt;
+                    const uint32_t tail_n = pd.key.idx_cnt - tail_start;
+                    const VkDeviceSize copy_bytes = (VkDeviceSize)(head_n + tail_n) * elem_sz;
+                    ib_miss_copies.push_back({pd.key, vk_ib, head_n, tail_start, tail_n, total_rb_bytes});
+                    total_rb_bytes += (copy_bytes + 15ull) & ~15ull;
+                }
+            }
             if (ensure_readback(total_rb_bytes)) {
                 ResetCommandBuffer(aux_cb, 0);
                 VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
@@ -8004,9 +8172,10 @@ struct VkReplayEngine {
                         {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
                 }
                 VkMemoryBarrier tmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                    VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+                    VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+                const bool need_buf_bar = (!rt_copies.empty() || !ib_miss_copies.empty());
                 CmdPipelineBarrier(aux_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                   0, rt_copies.empty() ? 0u : 1u, rt_copies.empty() ? nullptr : &tmb, 0, nullptr, 2, bs);
+                                   0, need_buf_bar ? 1u : 0u, need_buf_bar ? &tmb : nullptr, 0, nullptr, 2, bs);
                 VkBufferImageCopy r0{};
                 r0.bufferOffset = 0;
                 r0.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -8021,12 +8190,65 @@ struct VkReplayEngine {
                     VkBufferCopy bc{(VkDeviceSize)rc.base_word * 4ull, rc.rb_off, (VkDeviceSize)px_cnt * 4ull};
                     CmdCopyBuffer(aux_cb, taint_img_prov_buf, rb_buf, 1, &bc);
                 }
+                if (CmdCopyBuffer) {
+                    for (const auto& mc : ib_miss_copies) {
+                        const VkDeviceSize esz = mc.key.idx_type ? 4ull : 2ull;
+                        VkBufferCopy bcs[2]{};
+                        uint32_t nbc = 1u;
+                        bcs[0] = {mc.key.byte_off, mc.rb_off, (VkDeviceSize)mc.head_n * esz};
+                        if (mc.tail_n > 0u) {
+                            bcs[1] = {mc.key.byte_off + (VkDeviceSize)mc.tail_start * esz,
+                                      mc.rb_off + (VkDeviceSize)mc.head_n * esz,
+                                      (VkDeviceSize)mc.tail_n * esz};
+                            nbc = 2u;
+                        }
+                        CmdCopyBuffer(aux_cb, mc.vk_buf, rb_buf, nbc, bcs);
+                    }
+                }
                 EndCommandBuffer(aux_cb);
                 VkSubmitInfo rsi{VK_STRUCTURE_TYPE_SUBMIT_INFO};
                 rsi.commandBufferCount = 1;
                 rsi.pCommandBuffers = &aux_cb;
                 QueueSubmit(q_slots[0], 1, &rsi, VK_NULL_HANDLE);
                 QueueWaitIdle(q_slots[0]);
+
+                // Hash newly readback IB slices once and permanently populate O(1) ib_slice_cache
+                if (!ib_miss_copies.empty()) {
+                    for (const auto& mc : ib_miss_copies) {
+                        const uint8_t* ptr = rb_ptr + mc.rb_off;
+                        IbSliceTag tag{};
+                        if (mc.key.idx_type) {
+                            const uint32_t* hd = reinterpret_cast<const uint32_t*>(ptr);
+                            const uint32_t* tl = mc.tail_n ? (hd + mc.head_n) : nullptr;
+                            tag.hash = sm_asset_hash_ib_head_tail_u32(hd, mc.head_n, tl, mc.tail_n, mc.key.idx_cnt);
+                        } else {
+                            const uint16_t* hd = reinterpret_cast<const uint16_t*>(ptr);
+                            const uint16_t* tl = mc.tail_n ? (hd + mc.head_n) : nullptr;
+                            tag.hash = sm_asset_hash_ib_head_tail_u16(hd, mc.head_n, tl, mc.tail_n, mc.key.idx_cnt);
+                        }
+                        if (tag.hash != 0ull) {
+                            stat_asset_ib_hashed++;
+                            tag.asset_id = asset_index.lookup_ib(tag.hash);
+                            if (tag.asset_id != 0u) stat_asset_ib_hits++;
+                        }
+                        ib_slice_cache[mc.key] = tag;
+                        ib_slice_cached_bufs.insert(mc.key.ib_id);
+                    }
+                    for (const auto& pd : pending_ib_draws) {
+                        auto& dm = tap_frame.draws[pd.draw_vec_idx];
+                        if (dm.ib_slice_hash != 0ull) continue;
+                        auto cit = ib_slice_cache.find(pd.key);
+                        if (cit != ib_slice_cache.end()) {
+                            dm.ib_slice_hash = cit->second.hash;
+                            dm.asset_id = cit->second.asset_id;
+                            if (cit->second.asset_id != 0u) {
+                                if (const SmAssetEntry* ae = asset_index.get(cit->second.asset_id)) {
+                                    dm.asset_group_hash = ae->group_hash;
+                                }
+                            }
+                        }
+                    }
+                }
 
                 const uint32_t* asset_u32 = reinterpret_cast<const uint32_t*>(rb_ptr);
                 std::vector<uint32_t> draw_ids(px_cnt, SM_REPLAY_TAP_NO_DRAW);
@@ -8110,10 +8332,10 @@ struct VkReplayEngine {
                 }
 
                 const size_t total_static = astats.smas_hit_px + astats.static_hash_px;
-                printf("[smrast_replay --tap] Asset-MRT f%06llu: covered=%zu tex_res=%zu smas=%zu (rt_inh=%zu) static_hash=%zu gpu_rt=%zu unaccounted=%zu (static_tot=%zu, uniq_assets=%zu, uniq_imgs=%zu, rps=%u, draws=%llu, pipes=%llu/%llu)\n",
+                printf("[smrast_replay --tap] Asset-MRT f%06llu: covered=%zu tex_res=%zu smas=%zu (geom=%zu rt_inh=%zu) static_hash=%zu gpu_rt=%zu unaccounted=%zu (static_tot=%zu, uniq_assets=%zu, uniq_imgs=%zu, ib_miss=%zu, rps=%u, draws=%llu, pipes=%llu/%llu)\n",
                        (unsigned long long)fid, astats.covered_px, astats.tex_resolved_px,
-                       astats.smas_hit_px, astats.rt_inherited_px, astats.static_hash_px, astats.gpu_rt_px, astats.unaccounted_px,
-                       total_static, astats.unique_assets, astats.unique_imgs,
+                       astats.smas_hit_px, astats.geom_hit_px, astats.rt_inherited_px, astats.static_hash_px, astats.gpu_rt_px, astats.unaccounted_px,
+                       total_static, astats.unique_assets, astats.unique_imgs, ib_miss_copies.size(),
                        tap_frame.inline_id_rps, (unsigned long long)tap_frame.inline_id_draws,
                        (unsigned long long)tap_frame.id_pipes_ok, (unsigned long long)tap_frame.id_pipes_fail);
                 if (astats.gpu_rt_px > 0u || astats.unaccounted_px > 0u) {

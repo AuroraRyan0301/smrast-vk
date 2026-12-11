@@ -2140,4 +2140,91 @@ TEST_CASE("Track B: O(1) SMAS01 Asset Index & Universal Pixel-Level Asset Proven
         CHECK_EQ(out_h[2], 0ull);
         CHECK_EQ(out_h[3], eg1->group_hash);
     }
+
+    SUBCASE("Head+Tail IB hash matches full IB slice bit-for-bit and Part-Entity rollup unifies Groom LOD0 + Mesh LOD1 over shared texture") {
+        // 1. Verify head+tail IB hash equals full-slice IB hash across short, boundary, and 98k-index meshes
+        const uint32_t sizes[] = {18u, 256u, 290u, 320u, 98466u};
+        for (uint32_t cnt : sizes) {
+            std::vector<uint16_t> ib16(cnt);
+            std::vector<uint32_t> ib32(cnt);
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                const uint32_t v = 1000u + ((i * 73u + 17u) & 0x3FFFu);
+                ib16[i] = static_cast<uint16_t>(v);
+                ib32[i] = v + 50000u; // shifted base vertex must normalize identically!
+            }
+            const uint32_t head_n = std::min<uint32_t>(cnt, 256u);
+            const uint32_t tail_start = (cnt > 256u) ? std::max<uint32_t>(256u, cnt - 64u) : cnt;
+            const uint32_t tail_n = cnt - tail_start;
+
+            const uint64_t full16 = sm_asset_hash_ib_slice_u16(ib16.data(), cnt);
+            const uint64_t ht16   = sm_asset_hash_ib_head_tail_u16(ib16.data(), head_n, tail_n ? (ib16.data() + tail_start) : nullptr, tail_n, cnt);
+            const uint64_t full32 = sm_asset_hash_ib_slice_u32(ib32.data(), cnt);
+            const uint64_t ht32   = sm_asset_hash_ib_head_tail_u32(ib32.data(), head_n, tail_n ? (ib32.data() + tail_start) : nullptr, tail_n, cnt);
+            CHECK(full16 != 0ull);
+            CHECK_EQ(full16, ht16);
+            CHECK_EQ(full32, ht32);
+            CHECK_EQ(full16, full32);
+        }
+
+        // 2. Verify Part Entity group rollup unifies Right Guard Groom (LOD0) and Hair-Card Mesh (LOD1),
+        //    while Left Guard Hair-Card Mesh wearing the EXACT SAME shared texture resolves to a distinct group!
+        SmAssetIndex idx;
+        const uint32_t aid_shared_tex = idx.add_asset("DataPC_boot/tex_000001f5b6ab8356", "anvil_tex_000001f5b6ab8356");
+        const uint32_t aid_rg_groom   = idx.add_asset("DataPC_boot/groom_0000021455a1033d", "anvil_groom_0000021455a1033d");
+        const uint32_t aid_rg_mesh    = idx.add_asset("DataPC_boot/mesh_0000020e4029f1d1", "anvil_mesh_0000020e4029f1d1");
+        const uint32_t aid_lg_mesh    = idx.add_asset("DataPC_boot/mesh_0000021066bf1d02", "anvil_mesh_0000021066bf1d02");
+        idx.set_asset_group(aid_rg_groom, "anvil_part_0000020e4029f218");
+        idx.set_asset_group(aid_rg_mesh,  "anvil_part_0000020e4029f218");
+        idx.set_asset_group(aid_lg_mesh,  "anvil_part_0000021066bf1d00");
+
+        SmDsImgViewMap ds_views;
+        ds_views[0xD300ull][1u].assign(4u, 0ull);
+        ds_views[0xD300ull][1u][0u] = 0x3001ull; // shared hair-card texture
+        ds_views[0xD300ull][1u][1u] = 0x3002ull; // GPU HairGroom RT
+        std::unordered_map<uint64_t, uint64_t> view_to_img = {{0x3001ull, 0xC001ull}, {0x3002ull, 0xC002ull}};
+        std::unordered_map<uint64_t, uint64_t> img_hash;
+        std::unordered_map<uint64_t, uint32_t> img_aid = {{0xC001ull, aid_shared_tex}};
+        std::unordered_set<uint64_t> gpu_gen = {0xC002ull};
+
+        std::vector<SmReplayTapDrawMeta> draws(3);
+        draws[0].draw_id = 0u; draws[0].bound_ds[0] = 0xD300ull; draws[0].asset_id = 0u;          // LOD0 Groom composite
+        draws[1].draw_id = 1u; draws[1].bound_ds[0] = 0xD300ull; draws[1].asset_id = aid_rg_mesh; // Right Guard LOD1 Hair-Card
+        draws[2].draw_id = 2u; draws[2].bound_ds[0] = 0xD300ull; draws[2].asset_id = aid_lg_mesh; // Left Guard Hair-Card (same shared tex!)
+
+        const uint32_t sb = (1u << 31u) | (0u << 16u) | 1u;
+        // 6 pixels: [0]=RG LOD0 Groom, [1..2]=RG LOD1 Hair-Card (tests scanline cache!), [3..4]=LG Hair-Card, [5]=fallback tex
+        const uint32_t asset_rgba[24] = {
+            1u, sb, 0u, 0u,
+            0u, sb, 0u, 0u,
+            0u, sb, 0u, 0u,
+            0u, sb, 0u, 0u,
+            0u, sb, 0u, 0u,
+            0u, sb, 0u, 0u,
+        };
+        const uint32_t dids[6] = {0u, 1u, 1u, 2u, 2u, 0u};
+        const uint32_t rt_prov[6] = {aid_rg_groom, 0u, 0u, 0u, 0u, 0u};
+        std::unordered_map<uint64_t, const uint32_t*> rt_prov_map = {{0xC002ull, rt_prov}};
+
+        std::vector<uint64_t> out_h;
+        std::vector<uint8_t> out_prov;
+        std::vector<uint32_t> out_aid;
+        auto st = sm_replay_tap_resolve_pixel_assets(
+            6u, 1u, asset_rgba, dids, draws, ds_views, view_to_img, img_hash, img_aid, gpu_gen, &idx,
+            out_h, &out_prov, &out_aid, nullptr, &rt_prov_map);
+
+        CHECK_EQ(st.covered_px, 6u);
+        CHECK_EQ(st.smas_hit_px, 6u);
+        CHECK_EQ(st.geom_hit_px, 4u);
+        CHECK_EQ(st.rt_inherited_px, 1u);
+        CHECK_EQ(st.unaccounted_px, 0u);
+        // Right Guard LOD0 Groom == Right Guard LOD1 Hair-Card (exact same Part Entity hash!)
+        CHECK_EQ(out_h[0], out_h[1]);
+        CHECK_EQ(out_h[1], out_h[2]);
+        // Left Guard Hair-Card != Right Guard Hair-Card (despite identical shared texture!)
+        CHECK(out_h[3] != out_h[1]);
+        CHECK_EQ(out_h[3], out_h[4]);
+        // Fallback non-geometry pixel still resolves to shared texture
+        CHECK(out_h[5] != out_h[1]);
+        CHECK(out_h[5] != out_h[3]);
+    }
 }

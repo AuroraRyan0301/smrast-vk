@@ -31,6 +31,8 @@
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -208,8 +210,14 @@ static void walk_dir_index(const std::string& root, const std::string& sub, SmAs
 // Part 2: Exact Anvil .forge v42 CompiledTextureData (0x13237fe9) Indexer
 // ============================================================================
 
-static constexpr uint64_t kAnvilRawDataMagic = 0x1004FA9957FBAA33ull;
+static constexpr uint64_t kAnvilRawDataMagic     = 0x1004FA9957FBAA33ull;
 static constexpr uint32_t kAnvilStreamChunkRtype = 0x4c8bd3bfu; // Raw streaming mip/mesh blobs (no RawDataBlock header)
+static constexpr uint32_t kAnvilPartEntityRtype  = 0x22ecbe63u; // Character/Prop Part Entity (unifies LOD0 Groom + LOD1..4 Mesh LODSelectors)
+static constexpr uint32_t kAnvilLodSelectorRtype = 0x51dc6b80u; // LODSelector container (LOD0..LOD4)
+static constexpr uint32_t kAnvilMeshRtype        = 0x415d9568u; // Static/Skinned Mesh (contains 0x07b19a87 CompiledMeshData Stream 4 IB)
+static constexpr uint32_t kAnvilMaterialRtype    = 0x85c817c3u; // Material / TextureSet
+static constexpr uint32_t kAnvilGroomRtype       = 0x2f4e7021u; // HairGroomData
+static constexpr uint32_t kAnvilTexDataRtype     = 0x13237fe9u; // CompiledTextureData
 
 // Exact Anvil v42 CompiledTextureData format -> (block_w, block_h, block_bytes).
 // Only empirically verified formats are mapped; unknown formats are logged fail-closed.
@@ -264,6 +272,73 @@ struct ExtractedGroomRec {
     std::string bone_name;
     uint64_t buf_hash = 0ull;
 };
+
+struct ExtractedMeshRec {
+    size_t toc_index = 0u;
+    uint64_t mesh_fid = 0ull;
+    uint32_t rtype = 0u;
+    uint32_t idx_cnt = 0u;
+    uint64_t ib_hash = 0ull;
+};
+
+// Scan a decompressed Anvil v42 Mesh (0x415d9568) RawDataBlock for exact CompiledMeshData (0x07b19a87) Stream 4 (uint16 IB).
+// Multi-chunk meshes store an array of 44-byte 0x07b19a87 sub-chunk descriptors before the final 0x07b19a87 header that
+// precedes the 7 length-prefixed geometry streams (Stream 0=UV/Color, 1=Pos/Norm, 2=Skin, 3=Aux, 4=uint16 IndexBuffer, 5..6=Extra).
+// Reverse-searching for the LAST valid 0x07b19a87 marker parses 12,506 / 12,508 (99.984%) of AC Shadows meshes bit-for-bit.
+static void scan_anvil_mesh_ibs(const uint8_t* blk, size_t blk_sz,
+                                size_t toc_index, uint64_t mesh_fid, uint32_t rtype,
+                                std::vector<ExtractedMeshRec>& out_meshes) {
+    if (rtype != kAnvilMeshRtype || blk_sz < 0x80u) return;
+    static const uint8_t kMeshTag[11] = {
+        0x00u, 0xf8u, 0xfbu, 0x00u, 0x00u, 0x00u, 0x00u, 0x87u, 0x9au, 0xb1u, 0x07u
+    };
+    const size_t min_tail = sizeof(kMeshTag) + 0x3cu + 7u * 4u;
+    if (blk_sz < min_tail) return;
+
+    for (size_t m = blk_sz - min_tail; ; --m) {
+        if (blk[m] == 0x00u && blk[m + 1u] == 0xf8u && std::memcmp(blk + m, kMeshTag, sizeof(kMeshTag)) == 0) {
+            size_t pos = m + sizeof(kMeshTag) + 0x3cu;
+            size_t s4_off = 0u;
+            uint32_t s4_sz = 0u;
+            bool ok = true;
+            for (int s = 0; s < 7; ++s) {
+                if (pos + 4u > blk_sz) { ok = false; break; }
+                const uint32_t ssz = rd32(blk + pos);
+                pos += 4u;
+                if (ssz > blk_sz - pos) { ok = false; break; }
+                if (s == 4) { s4_off = pos; s4_sz = ssz; }
+                pos += ssz;
+            }
+            if (ok) {
+                // Require >= 12 indices (>= 4 triangles) to exclude trivial 2-triangle quad collisions
+                if (s4_sz >= 24u && (s4_sz & 1u) == 0u) {
+                    const uint32_t idx_cnt = s4_sz / 2u;
+                    const uint32_t head_n = std::min<uint32_t>(idx_cnt, 256u);
+                    const uint32_t tail_start = (idx_cnt > 256u) ? std::max<uint32_t>(256u, idx_cnt - 64u) : idx_cnt;
+                    const uint32_t tail_n = idx_cnt - tail_start;
+                    uint16_t head_u16[256];
+                    uint16_t tail_u16[64];
+                    std::memcpy(head_u16, blk + s4_off, static_cast<size_t>(head_n) * 2u);
+                    if (tail_n > 0u) {
+                        std::memcpy(tail_u16, blk + s4_off + static_cast<size_t>(tail_start) * 2u, static_cast<size_t>(tail_n) * 2u);
+                    }
+                    const uint64_t h = sm_asset_hash_ib_head_tail_u16(head_u16, head_n, tail_n ? tail_u16 : nullptr, tail_n, idx_cnt);
+                    if (h != 0ull) {
+                        ExtractedMeshRec mr{};
+                        mr.toc_index = toc_index;
+                        mr.mesh_fid = mesh_fid;
+                        mr.rtype = rtype;
+                        mr.idx_cnt = idx_cnt;
+                        mr.ib_hash = h;
+                        out_meshes.push_back(mr);
+                    }
+                }
+                return;
+            }
+        }
+        if (m == 0u) break;
+    }
+}
 
 // Scan a decompressed Anvil v42 RawDataBlock for exact HairGroomData (0x2f4e7021) objects.
 // Verified byte-for-byte across all 14 AC Shadows Kyoto hair grooms in DataPC_boot*.forge:
@@ -491,46 +566,28 @@ struct ForgeStats {
     uint64_t tex_indexed = 0ull;
     uint64_t mip_hashes = 0ull;
     uint64_t grooms_indexed = 0ull;
+    uint64_t meshes_indexed = 0ull;
     std::map<uint32_t, UnknownFmtStat> unknown_fmts;
 };
 
-static bool index_forge_v42(const std::string& forge_path, unsigned num_threads, size_t max_entries,
-                            SmAssetIndex& idx, ForgeStats& totals) {
-    int fd = open(forge_path.c_str(), O_RDONLY);
-    if (fd < 0) {
-        fprintf(stderr, "[smrast_index_forge] ERROR: cannot open %s\n", forge_path.c_str());
-        return false;
-    }
-    struct stat st{};
-    if (fstat(fd, &st) != 0 || st.st_size < 64) {
-        close(fd);
-        return false;
-    }
-    const uint64_t file_size = static_cast<uint64_t>(st.st_size);
+struct ForgeLodGraph {
+    std::unordered_map<uint64_t, uint32_t> fid_rtype;
+    std::unordered_map<uint64_t, std::vector<uint64_t>> part_lods;    // 0x22ecbe63 -> {0x51dc6b80 LODSelector}
+    std::unordered_map<uint64_t, std::vector<uint64_t>> lod_children; // 0x51dc6b80 -> {Mesh, Groom, Material}
+    std::unordered_map<uint64_t, std::vector<uint64_t>> mesh_mats;    // 0x415d9568 -> {Material}
+    std::unordered_map<uint64_t, std::vector<uint64_t>> mat_texs;     // 0x85c817c3 -> {Texture / TextureSet}
+    std::unordered_map<uint64_t, std::vector<uint32_t>> fid_to_aids;  // tex_fid / mesh_fid / groom_fid -> SMAS01 asset_ids
+};
 
+static bool read_forge_v42_toc(int fd, uint64_t file_size, std::vector<ForgeTocEntry>& entries) {
     uint8_t hdr[64]{};
-    if (!pread_exact(fd, hdr, sizeof(hdr), 0u) || std::memcmp(hdr, "scimitar", 8u) != 0) {
-        fprintf(stderr, "[smrast_index_forge] WARN: not a scimitar .forge archive: %s\n", forge_path.c_str());
-        close(fd);
-        return false;
-    }
+    if (!pread_exact(fd, hdr, sizeof(hdr), 0u) || std::memcmp(hdr, "scimitar", 8u) != 0) return false;
     const uint32_t ver = rd32(hdr + 9u);
     const uint64_t tab_off = rd64(hdr + 13u);
-    if (ver != 42u) {
-        fprintf(stderr, "[smrast_index_forge] WARN: unsupported .forge version %u (expected 42): %s\n",
-                ver, forge_path.c_str());
-        close(fd);
-        return false;
-    }
-
+    if (ver != 42u) return false;
     uint8_t gidx[36]{};
-    if (tab_off + sizeof(gidx) > file_size || !pread_exact(fd, gidx, sizeof(gidx), tab_off)) {
-        close(fd);
-        return false;
-    }
+    if (tab_off + sizeof(gidx) > file_size || !pread_exact(fd, gidx, sizeof(gidx), tab_off)) return false;
     uint64_t chunk_off = rd64(gidx + 28u);
-
-    std::vector<ForgeTocEntry> entries;
     int table_hops = 0;
     while (chunk_off != 0ull && chunk_off != ~0ull && chunk_off + 36u <= file_size && table_hops < 256) {
         table_hops++;
@@ -539,7 +596,6 @@ static bool index_forge_v42(const std::string& forge_path, unsigned num_threads,
         const uint32_t c_ent   = rd32(th + 0u);
         const uint64_t idx_off = rd64(th + 4u);
         const int64_t next_tab = rdi64(th + 12u);
-
         if (c_ent > 0u && idx_off + static_cast<uint64_t>(c_ent) * 24u <= file_size) {
             std::vector<uint8_t> tab(static_cast<size_t>(c_ent) * 24u);
             if (pread_exact(fd, tab.data(), tab.size(), idx_off)) {
@@ -557,6 +613,85 @@ static bool index_forge_v42(const std::string& forge_path, unsigned num_threads,
         }
         if (next_tab <= 0) break;
         chunk_off = static_cast<uint64_t>(next_tab);
+    }
+    return true;
+}
+
+static void prescan_forge_toc_rtypes(const std::string& forge_path, std::unordered_map<uint64_t, uint32_t>& fid_rtype) {
+    int fd = open(forge_path.c_str(), O_RDONLY);
+    if (fd < 0) return;
+    struct stat st{};
+    if (fstat(fd, &st) == 0 && st.st_size >= 64) {
+        std::vector<ForgeTocEntry> entries;
+        if (read_forge_v42_toc(fd, static_cast<uint64_t>(st.st_size), entries)) {
+            for (const auto& e : entries) {
+                if (e.fid >= 0x100000ull) fid_rtype[e.fid] = e.rtype;
+            }
+        }
+    }
+    close(fd);
+}
+
+static void scan_anvil_lod_refs(const uint8_t* blk, size_t blk_sz, uint64_t parent_fid, uint32_t rtype,
+                                const std::unordered_map<uint64_t, uint32_t>& fid_rtype,
+                                std::vector<std::pair<uint64_t, uint64_t>>& out_part_edges,
+                                std::vector<std::pair<uint64_t, uint64_t>>& out_lod_edges,
+                                std::vector<std::pair<uint64_t, uint64_t>>& out_mesh_edges,
+                                std::vector<std::pair<uint64_t, uint64_t>>& out_mat_edges) {
+    if (blk_sz < 8u) return;
+    if (rtype != kAnvilPartEntityRtype && rtype != kAnvilLodSelectorRtype &&
+        rtype != kAnvilMeshRtype && rtype != kAnvilMaterialRtype) return;
+    const size_t max_scan = (rtype == kAnvilLodSelectorRtype) ? (16u * 1024u * 1024u)
+                          : (rtype == kAnvilPartEntityRtype)  ? 65536u
+                                                              : (2u * 1024u * 1024u);
+    if (blk_sz > max_scan) return;
+    std::unordered_set<uint64_t> seen;
+    for (size_t k = 0u; k + 8u <= blk_sz; ++k) {
+        const uint64_t v = rd64(blk + k);
+        // Fast O(1) prefix filter: all Anvil v42 64-bit FileIDs occupy [0x100000 .. 0x0000FFFFFFFFFFFF]
+        if ((v >> 48u) != 0ull || v < 0x100000ull || v == parent_fid) continue;
+        auto it = fid_rtype.find(v);
+        if (it == fid_rtype.end()) continue;
+        const uint32_t ct = it->second;
+        if (rtype == kAnvilPartEntityRtype) {
+            if (ct == kAnvilLodSelectorRtype && seen.insert(v).second) {
+                out_part_edges.emplace_back(parent_fid, v);
+            }
+        } else if (rtype == kAnvilLodSelectorRtype) {
+            if ((ct == kAnvilMeshRtype || ct == kAnvilGroomRtype || ct == kAnvilMaterialRtype) && seen.insert(v).second) {
+                out_lod_edges.emplace_back(parent_fid, v);
+            }
+        } else if (rtype == kAnvilMeshRtype) {
+            if (ct == kAnvilMaterialRtype && seen.insert(v).second) {
+                out_mesh_edges.emplace_back(parent_fid, v);
+            }
+        } else if (rtype == kAnvilMaterialRtype) {
+            if ((ct == kAnvilTexDataRtype || ct == kAnvilMaterialRtype) && seen.insert(v).second) {
+                out_mat_edges.emplace_back(parent_fid, v);
+            }
+        }
+    }
+}
+
+static bool index_forge_v42(const std::string& forge_path, unsigned num_threads, size_t max_entries,
+                            SmAssetIndex& idx, ForgeStats& totals, ForgeLodGraph& lod_graph) {
+    int fd = open(forge_path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        fprintf(stderr, "[smrast_index_forge] ERROR: cannot open %s\n", forge_path.c_str());
+        return false;
+    }
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || st.st_size < 64) {
+        close(fd);
+        return false;
+    }
+    const uint64_t file_size = static_cast<uint64_t>(st.st_size);
+
+    std::vector<ForgeTocEntry> entries;
+    if (!read_forge_v42_toc(fd, file_size, entries)) {
+        fprintf(stderr, "[smrast_index_forge] WARN: unsupported or invalid scimitar v42 .forge archive: %s\n", forge_path.c_str());
+        close(fd);
+        return false;
     }
 
     if (max_entries > 0u && entries.size() > max_entries) {
@@ -576,6 +711,11 @@ static bool index_forge_v42(const std::string& forge_path, unsigned num_threads,
     struct WorkerOut {
         std::vector<ExtractedTexRec> recs;
         std::vector<ExtractedGroomRec> grooms;
+        std::vector<ExtractedMeshRec> meshes;
+        std::vector<std::pair<uint64_t, uint64_t>> part_edges;
+        std::vector<std::pair<uint64_t, uint64_t>> lod_edges;
+        std::vector<std::pair<uint64_t, uint64_t>> mesh_edges;
+        std::vector<std::pair<uint64_t, uint64_t>> mat_edges;
         std::map<uint32_t, UnknownFmtStat> unknown_fmts;
         uint64_t blocks_dec = 0ull;
         uint64_t blocks_fail = 0ull;
@@ -652,8 +792,9 @@ static bool index_forge_v42(const std::string& forge_path, unsigned num_threads,
                     continue;
                 }
 
-                // Skip tiny metadata blocks (< 0x7e bytes cannot hold CompiledTextureData)
-                if (total_uncomp < 0x7eu) {
+                // Skip tiny metadata blocks (< 0x7e bytes cannot hold CompiledTextureData; keep >= 32B for Part/LODSelector refs)
+                const size_t min_blk_sz = (e.rtype == kAnvilPartEntityRtype || e.rtype == kAnvilLodSelectorRtype) ? 32u : 0x7eu;
+                if (total_uncomp < min_blk_sz) {
                     scan = cur;
                     continue;
                 }
@@ -686,6 +827,11 @@ static bool index_forge_v42(const std::string& forge_path, unsigned num_threads,
                     scan_anvil_compiled_textures(blk_out.data(), total_uncomp, i, e.fid, e.rtype,
                                                  wo.recs, wo.unknown_fmts, wo.tex_headers, wo.zero_inline);
                     scan_anvil_hair_grooms(blk_out.data(), total_uncomp, i, e.fid, e.rtype, wo.grooms);
+                    scan_anvil_mesh_ibs(blk_out.data(), total_uncomp, i, e.fid, e.rtype, wo.meshes);
+                    if (!lod_graph.fid_rtype.empty()) {
+                        scan_anvil_lod_refs(blk_out.data(), total_uncomp, e.fid, e.rtype, lod_graph.fid_rtype,
+                                            wo.part_edges, wo.lod_edges, wo.mesh_edges, wo.mat_edges);
+                    }
                 } else {
                     wo.blocks_fail++;
                 }
@@ -703,6 +849,7 @@ static bool index_forge_v42(const std::string& forge_path, unsigned num_threads,
     // Deterministically merge worker results sorted by (toc_index, fid)
     std::vector<ExtractedTexRec> all_recs;
     std::vector<ExtractedGroomRec> all_grooms;
+    std::vector<ExtractedMeshRec> all_meshes;
     ForgeStats fs{};
     fs.toc_entries = entries.size();
     for (auto& wo : wouts) {
@@ -717,6 +864,11 @@ static bool index_forge_v42(const std::string& forge_path, unsigned num_threads,
         }
         all_recs.insert(all_recs.end(), std::make_move_iterator(wo.recs.begin()), std::make_move_iterator(wo.recs.end()));
         all_grooms.insert(all_grooms.end(), std::make_move_iterator(wo.grooms.begin()), std::make_move_iterator(wo.grooms.end()));
+        all_meshes.insert(all_meshes.end(), std::make_move_iterator(wo.meshes.begin()), std::make_move_iterator(wo.meshes.end()));
+        for (const auto& ed : wo.part_edges) lod_graph.part_lods[ed.first].push_back(ed.second);
+        for (const auto& ed : wo.lod_edges)  lod_graph.lod_children[ed.first].push_back(ed.second);
+        for (const auto& ed : wo.mesh_edges) lod_graph.mesh_mats[ed.first].push_back(ed.second);
+        for (const auto& ed : wo.mat_edges)  lod_graph.mat_texs[ed.first].push_back(ed.second);
     }
     std::sort(all_recs.begin(), all_recs.end(), [](const ExtractedTexRec& a, const ExtractedTexRec& b) {
         if (a.toc_index != b.toc_index) return a.toc_index < b.toc_index;
@@ -725,6 +877,10 @@ static bool index_forge_v42(const std::string& forge_path, unsigned num_threads,
     std::sort(all_grooms.begin(), all_grooms.end(), [](const ExtractedGroomRec& a, const ExtractedGroomRec& b) {
         if (a.toc_index != b.toc_index) return a.toc_index < b.toc_index;
         return a.groom_fid < b.groom_fid;
+    });
+    std::sort(all_meshes.begin(), all_meshes.end(), [](const ExtractedMeshRec& a, const ExtractedMeshRec& b) {
+        if (a.toc_index != b.toc_index) return a.toc_index < b.toc_index;
+        return a.mesh_fid < b.mesh_fid;
     });
 
     for (const auto& rec : all_recs) {
@@ -738,6 +894,8 @@ static bool index_forge_v42(const std::string& forge_path, unsigned num_threads,
         // Canonical group = exact 64-bit Anvil Texture FileID (1:1 per texture asset, identical across base+patch)
         snprintf(grp_buf, sizeof(grp_buf), "anvil_tex_%016llx", static_cast<unsigned long long>(rec.tex_fid));
         const uint32_t aid = idx.add_asset(path_buf, grp_buf, rec.rtype, rec.afmt);
+        lod_graph.fid_to_aids[rec.tex_fid].push_back(aid);
+        if (rec.parent_fid && rec.parent_fid != rec.tex_fid) lod_graph.fid_to_aids[rec.parent_fid].push_back(aid);
         for (const auto& hm : rec.hashes) {
             idx.add_tex_hash(hm.first, aid, hm.second);
             fs.mip_hashes++;
@@ -754,11 +912,25 @@ static bool index_forge_v42(const std::string& forge_path, unsigned num_threads,
                  gr.bone_name.c_str(), gr.buf_bytes);
         snprintf(grp_buf, sizeof(grp_buf), "anvil_groom_%016llx", static_cast<unsigned long long>(gr.groom_fid));
         const uint32_t aid = idx.add_asset(path_buf, grp_buf, gr.rtype, 0x2f4e7021u);
+        lod_graph.fid_to_aids[gr.groom_fid].push_back(aid);
+        if (gr.parent_fid && gr.parent_fid != gr.groom_fid) lod_graph.fid_to_aids[gr.parent_fid].push_back(aid);
         idx.add_ib_hash(gr.buf_hash, aid, gr.buf_bytes);
         fs.grooms_indexed++;
     }
+    for (const auto& mr : all_meshes) {
+        char path_buf[256];
+        char grp_buf[64];
+        snprintf(path_buf, sizeof(path_buf), "%s/rtype_%08x/mesh_%016llx_%uidx",
+                 forge_bn.c_str(), mr.rtype,
+                 static_cast<unsigned long long>(mr.mesh_fid), mr.idx_cnt);
+        snprintf(grp_buf, sizeof(grp_buf), "anvil_mesh_%016llx", static_cast<unsigned long long>(mr.mesh_fid));
+        const uint32_t aid = idx.add_asset(path_buf, grp_buf, mr.rtype, kAnvilMeshRtype);
+        lod_graph.fid_to_aids[mr.mesh_fid].push_back(aid);
+        idx.add_ib_hash(mr.ib_hash, aid, mr.idx_cnt);
+        fs.meshes_indexed++;
+    }
 
-    printf("[smrast_index_forge] %-34s toc=%6llu dec=%6llu fail=%4llu hdrs=%6llu tex=%6llu mips=%7llu grooms=%4llu\n",
+    printf("[smrast_index_forge] %-34s toc=%6llu dec=%6llu fail=%4llu hdrs=%6llu tex=%6llu mips=%7llu grooms=%4llu meshes=%6llu\n",
            forge_bn.c_str(),
            static_cast<unsigned long long>(fs.toc_entries),
            static_cast<unsigned long long>(fs.blocks_decompressed),
@@ -766,7 +938,8 @@ static bool index_forge_v42(const std::string& forge_path, unsigned num_threads,
            static_cast<unsigned long long>(fs.tex_headers),
            static_cast<unsigned long long>(fs.tex_indexed),
            static_cast<unsigned long long>(fs.mip_hashes),
-           static_cast<unsigned long long>(fs.grooms_indexed));
+           static_cast<unsigned long long>(fs.grooms_indexed),
+           static_cast<unsigned long long>(fs.meshes_indexed));
     fflush(stdout);
 
     totals.toc_entries += fs.toc_entries;
@@ -777,12 +950,198 @@ static bool index_forge_v42(const std::string& forge_path, unsigned num_threads,
     totals.tex_indexed += fs.tex_indexed;
     totals.mip_hashes += fs.mip_hashes;
     totals.grooms_indexed += fs.grooms_indexed;
+    totals.meshes_indexed += fs.meshes_indexed;
     for (const auto& kv : fs.unknown_fmts) {
         UnknownFmtStat& dst = totals.unknown_fmts[kv.first];
         if (dst.count == 0ull) dst = kv.second;
         else dst.count += kv.second.count;
     }
     return true;
+}
+
+static void apply_exclusive_lod_rollup(SmAssetIndex& idx, const ForgeLodGraph& g) {
+    if (g.lod_children.empty()) return;
+
+    // Tier A: Build exact Geometry-LOD + Part-Entity Equivalence Families over LODSelectors (0x51dc6b80).
+    // Union-Find ONLY through:
+    //   (1) Exact Part Entity (0x22ecbe63) co-ownership equivalence classes (zero transitive bridging), AND
+    //   (2) Shared 3D Geometry leaves (Mesh 0x415d9568 / HairGroom 0x2f4e7021) referenced by 2..8 LODSelectors
+    //       (e.g. high-spec Groom+LOD1..5 selector + card-only selector + patch recolor sharing the exact same Groom/LOD2..5).
+    // Textures/Materials NEVER union two LODSelectors (preventing shared texture atlases from merging unrelated parts!).
+    std::unordered_map<uint64_t, uint64_t> uf_parent;
+    uf_parent.reserve(g.lod_children.size() * 2u);
+    auto uf_find = [&](uint64_t x) -> uint64_t {
+        auto it = uf_parent.find(x);
+        if (it == uf_parent.end()) { uf_parent[x] = x; return x; }
+        uint64_t r = x;
+        while (uf_parent[r] != r) r = uf_parent[r];
+        while (uf_parent[x] != r) { uint64_t nx = uf_parent[x]; uf_parent[x] = r; x = nx; }
+        return r;
+    };
+    auto uf_union = [&](uint64_t a, uint64_t b) {
+        uint64_t ra = uf_find(a), rb = uf_find(b);
+        if (ra == rb) return;
+        // Deterministic canonical root = minimum FID
+        if (ra < rb) uf_parent[rb] = ra;
+        else uf_parent[ra] = rb;
+    };
+
+    // (1) Exact Part Entity co-ownership classes
+    std::map<std::vector<uint64_t>, uint64_t> unique_part_sigs;
+    size_t part_entities_multi = 0u, part_entities_oversize = 0u;
+    for (const auto& pkv : g.part_lods) {
+        std::vector<uint64_t> lods = pkv.second;
+        std::sort(lods.begin(), lods.end());
+        lods.erase(std::unique(lods.begin(), lods.end()), lods.end());
+        if (lods.size() < 2u) continue;
+        if (lods.size() > 8u) { part_entities_oversize++; continue; }
+        part_entities_multi++;
+        auto it = unique_part_sigs.find(lods);
+        if (it == unique_part_sigs.end() || pkv.first < it->second) {
+            unique_part_sigs[lods] = pkv.first;
+        }
+    }
+    std::unordered_map<uint64_t, std::vector<uint64_t>> lod_owner_parts;
+    for (const auto& skv : unique_part_sigs) {
+        for (uint64_t lf : skv.first) lod_owner_parts[lf].push_back(skv.second);
+    }
+    std::map<std::vector<uint64_t>, std::vector<uint64_t>> coowner_classes;
+    for (auto& kv : lod_owner_parts) {
+        std::sort(kv.second.begin(), kv.second.end());
+        coowner_classes[kv.second].push_back(kv.first);
+    }
+    std::unordered_map<uint64_t, uint64_t> lod_part_label;
+    size_t part_sigs_accepted = 0u, part_sigs_singleton = 0u;
+    for (const auto& ckv : coowner_classes) {
+        if (ckv.second.size() < 2u) { part_sigs_singleton++; continue; }
+        const uint64_t part_fid = ckv.first.front();
+        for (size_t i = 0u; i < ckv.second.size(); ++i) {
+            lod_part_label[ckv.second[i]] = part_fid;
+            if (i > 0u) uf_union(ckv.second[0], ckv.second[i]);
+        }
+        part_sigs_accepted++;
+    }
+
+    // (2) Exact Geometry (Mesh 0x415d9568 / HairGroom 0x2f4e7021) shared across 2..8 LODSelectors
+    std::unordered_map<uint64_t, std::vector<uint64_t>> geom_to_lods;
+    for (const auto& lkv : g.lod_children) {
+        const uint64_t lod_fid = lkv.first;
+        uf_find(lod_fid);
+        for (uint64_t child_fid : lkv.second) {
+            auto rtit = g.fid_rtype.find(child_fid);
+            if (rtit == g.fid_rtype.end()) continue;
+            if (rtit->second == kAnvilMeshRtype || rtit->second == kAnvilGroomRtype) {
+                geom_to_lods[child_fid].push_back(lod_fid);
+            }
+        }
+    }
+    size_t geom_shared_unions = 0u, geom_high_deg_skipped = 0u;
+    for (auto& gkv : geom_to_lods) {
+        auto& ls = gkv.second;
+        std::sort(ls.begin(), ls.end());
+        ls.erase(std::unique(ls.begin(), ls.end()), ls.end());
+        if (ls.size() < 2u) continue;
+        if (ls.size() > 8u) { geom_high_deg_skipped++; continue; }
+        for (size_t i = 1u; i < ls.size(); ++i) uf_union(ls[0], ls[i]);
+        geom_shared_unions++;
+    }
+
+    // Track canonical Part label (min part_fid if any member had a Part Entity label) & max family size
+    std::unordered_map<uint64_t, uint64_t> fam_part_fid;
+    std::unordered_map<uint64_t, uint32_t> fam_sel_cnt;
+    for (const auto& lkv : g.lod_children) {
+        const uint64_t root = uf_find(lkv.first);
+        fam_sel_cnt[root]++;
+        auto pit = lod_part_label.find(lkv.first);
+        if (pit != lod_part_label.end()) {
+            auto fit = fam_part_fid.find(root);
+            if (fit == fam_part_fid.end() || pit->second < fit->second) fam_part_fid[root] = pit->second;
+        }
+    }
+    uint32_t max_fam_sels = 0u;
+    for (const auto& kv : fam_sel_cnt) if (kv.second > max_fam_sels) max_fam_sels = kv.second;
+
+    auto comp_of_lod = [&](uint64_t lod_fid) -> uint64_t {
+        return uf_find(lod_fid);
+    };
+
+    // Tier B: Map each leaf SMAS01 asset_id -> sole owning family root.
+    // 0 = unowned, ~0ULL = shared across >=2 distinct families (never merged, e.g. shared hair-card texture!).
+    std::unordered_map<uint32_t, uint64_t> aid_owner;
+    aid_owner.reserve(g.fid_to_aids.size());
+
+    auto mark_fid = [&](uint64_t fid, uint64_t comp_id, std::unordered_set<uint32_t>& seen_aids) {
+        auto ait = g.fid_to_aids.find(fid);
+        if (ait == g.fid_to_aids.end()) return;
+        for (uint32_t aid : ait->second) {
+            if (!seen_aids.insert(aid).second) continue;
+            auto it = aid_owner.find(aid);
+            if (it == aid_owner.end()) aid_owner[aid] = comp_id;
+            else if (it->second != comp_id) it->second = ~0ull;
+        }
+    };
+
+    for (const auto& lkv : g.lod_children) {
+        const uint64_t comp_id = comp_of_lod(lkv.first);
+        std::unordered_set<uint32_t> seen_aids;
+        std::unordered_set<uint64_t> seen_mats;
+        auto visit_mat = [&](uint64_t mat_fid) {
+            if (!seen_mats.insert(mat_fid).second) return;
+            mark_fid(mat_fid, comp_id, seen_aids);
+            auto mtit = g.mat_texs.find(mat_fid);
+            if (mtit == g.mat_texs.end()) return;
+            for (uint64_t tfid : mtit->second) {
+                mark_fid(tfid, comp_id, seen_aids);
+                auto mt2 = g.mat_texs.find(tfid);
+                if (mt2 != g.mat_texs.end()) {
+                    for (uint64_t tfid2 : mt2->second) mark_fid(tfid2, comp_id, seen_aids);
+                }
+            }
+        };
+        // Also mark assets embedded directly inside the LODSelector itself (e.g. inline Groom in DataPC_boot)
+        mark_fid(lkv.first, comp_id, seen_aids);
+        for (uint64_t child_fid : lkv.second) {
+            mark_fid(child_fid, comp_id, seen_aids);
+            auto rtit = g.fid_rtype.find(child_fid);
+            if (rtit == g.fid_rtype.end()) continue;
+            if (rtit->second == kAnvilMeshRtype) {
+                auto mmit = g.mesh_mats.find(child_fid);
+                if (mmit != g.mesh_mats.end()) {
+                    for (uint64_t mfid : mmit->second) visit_mat(mfid);
+                }
+            } else if (rtit->second == kAnvilMaterialRtype) {
+                visit_mat(child_fid);
+            }
+        }
+    }
+
+    // Count distinct exclusive assets owned by each family (roll up when >= 2 assets share that family)
+    std::unordered_map<uint64_t, uint32_t> comp_excl_cnt;
+    for (const auto& kv : aid_owner) {
+        if (kv.second != 0ull && kv.second != ~0ull) comp_excl_cnt[kv.second]++;
+    }
+    size_t rolled_aids = 0u, rolled_parts = 0u, rolled_lods = 0u;
+    std::unordered_set<uint64_t> counted_comps;
+    for (const auto& kv : aid_owner) {
+        const uint64_t comp_id = kv.second;
+        if (comp_id == 0ull || comp_id == ~0ull) continue;
+        if (comp_excl_cnt[comp_id] < 2u) continue;
+        auto pit = fam_part_fid.find(comp_id);
+        const bool is_part = (pit != fam_part_fid.end());
+        char grp_buf[64];
+        snprintf(grp_buf, sizeof(grp_buf), is_part ? "anvil_part_%016llx" : "anvil_lod_%016llx",
+                 static_cast<unsigned long long>(is_part ? pit->second : comp_id));
+        idx.set_asset_group(kv.first, grp_buf);
+        rolled_aids++;
+        if (counted_comps.insert(comp_id).second) {
+            if (is_part) rolled_parts++;
+            else rolled_lods++;
+        }
+    }
+    printf("[smrast_index_forge] Exact .forge Part+GeomLOD rollup: part_entities=%zu (multi=%zu oversize=%zu coowner=%zu single=%zu), "
+           "geom_unions=%zu (high_deg_skip=%zu), selectors=%zu (max_fam_sels=%u), unified_part_groups=%zu, unified_lod_groups=%zu, exclusive_assets_unified=%zu\n",
+           g.part_lods.size(), part_entities_multi, part_entities_oversize, part_sigs_accepted, part_sigs_singleton,
+           geom_shared_unions, geom_high_deg_skipped, g.lod_children.size(), max_fam_sels, rolled_parts, rolled_lods, rolled_aids);
 }
 
 static void collect_forges_in_dir(const std::string& dir_path, bool include_sound, std::vector<std::string>& out) {
@@ -839,9 +1198,14 @@ int main(int argc, char** argv) {
     }
 
     ForgeStats totals{};
+    ForgeLodGraph lod_graph{};
     for (const auto& fg : forges) {
-        index_forge_v42(fg, num_threads, max_entries, idx, totals);
+        prescan_forge_toc_rtypes(fg, lod_graph.fid_rtype);
     }
+    for (const auto& fg : forges) {
+        index_forge_v42(fg, num_threads, max_entries, idx, totals, lod_graph);
+    }
+    apply_exclusive_lod_rollup(idx, lod_graph);
 
     if (!totals.unknown_fmts.empty()) {
         fprintf(stderr, "[smrast_index_forge] UNMAPPED Anvil afmt summary (fail-closed — add exact block sizes to anvil_fmt_block):\n");
@@ -858,7 +1222,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     printf("[smrast_index_forge] Wrote %s: assets=%zu tex_hashes=%zu ib_hashes=%zu "
-           "(dir_dds=%zu/%zu, forges=%zu toc=%llu dec=%llu fail=%llu hdrs=%llu zero_inl=%llu tex=%llu mips=%llu)\n",
+           "(dir_dds=%zu/%zu, forges=%zu toc=%llu dec=%llu fail=%llu hdrs=%llu zero_inl=%llu tex=%llu mips=%llu grooms=%llu meshes=%llu)\n",
            out_path.c_str(), idx.asset_count(), idx.tex_hash_count(), idx.ib_hash_count(),
            dir_files, dir_hashes, forges.size(),
            static_cast<unsigned long long>(totals.toc_entries),
@@ -867,6 +1231,8 @@ int main(int argc, char** argv) {
            static_cast<unsigned long long>(totals.tex_headers),
            static_cast<unsigned long long>(totals.zero_inline_tex),
            static_cast<unsigned long long>(totals.tex_indexed),
-           static_cast<unsigned long long>(totals.mip_hashes));
+           static_cast<unsigned long long>(totals.mip_hashes),
+           static_cast<unsigned long long>(totals.grooms_indexed),
+           static_cast<unsigned long long>(totals.meshes_indexed));
     return 0;
 }

@@ -42,31 +42,42 @@ inline uint64_t hash_str64(const std::string& s) {
 }
 
 template <typename T>
-uint64_t hash_ib_slice_impl(const T* indices, uint32_t index_count) {
-    if (!indices || index_count < 3u) return 0ull;
-    const uint32_t head_n = std::min<uint32_t>(index_count, 256u);
-    const uint32_t tail_start = (index_count > 256u) ? std::max<uint32_t>(256u, index_count - 64u) : index_count;
-    const uint32_t tail_n = index_count - tail_start;
+uint64_t hash_ib_head_tail_impl(const T* head, uint32_t head_n,
+                                const T* tail, uint32_t tail_n,
+                                uint32_t total_index_count) {
+    if (!head || head_n == 0u || total_index_count < 3u) return 0ull;
+    if (head_n > 256u) head_n = 256u;
+    if (tail_n > 64u) tail_n = 64u;
+    if (!tail) tail_n = 0u;
 
-    uint32_t min_idx = static_cast<uint32_t>(indices[0]);
+    uint32_t min_idx = static_cast<uint32_t>(head[0]);
     for (uint32_t i = 1u; i < head_n; ++i) {
-        uint32_t v = static_cast<uint32_t>(indices[i]);
+        uint32_t v = static_cast<uint32_t>(head[i]);
         if (v < min_idx) min_idx = v;
     }
     for (uint32_t i = 0u; i < tail_n; ++i) {
-        uint32_t v = static_cast<uint32_t>(indices[tail_start + i]);
+        uint32_t v = static_cast<uint32_t>(tail[i]);
         if (v < min_idx) min_idx = v;
     }
 
     uint32_t norm[320];
     uint32_t n_out = 0u;
-    for (uint32_t i = 0u; i < head_n; ++i) norm[n_out++] = static_cast<uint32_t>(indices[i]) - min_idx;
-    for (uint32_t i = 0u; i < tail_n; ++i) norm[n_out++] = static_cast<uint32_t>(indices[tail_start + i]) - min_idx;
+    for (uint32_t i = 0u; i < head_n; ++i) norm[n_out++] = static_cast<uint32_t>(head[i]) - min_idx;
+    for (uint32_t i = 0u; i < tail_n; ++i) norm[n_out++] = static_cast<uint32_t>(tail[i]) - min_idx;
 
-    uint64_t h = mix64_asset(static_cast<uint64_t>(index_count) ^ 0x4942544F504F3031ull);
+    uint64_t h = mix64_asset(static_cast<uint64_t>(total_index_count) ^ 0x4942544F504F3031ull);
     h = hash_bytes_step(h, reinterpret_cast<const uint8_t*>(norm), static_cast<size_t>(n_out) * 4u);
     h = mix64_asset(h);
     return h ? h : 1ull;
+}
+
+template <typename T>
+uint64_t hash_ib_slice_impl(const T* indices, uint32_t index_count) {
+    if (!indices || index_count < 3u) return 0ull;
+    const uint32_t head_n = std::min<uint32_t>(index_count, 256u);
+    const uint32_t tail_start = (index_count > 256u) ? std::max<uint32_t>(256u, index_count - 64u) : index_count;
+    const uint32_t tail_n = index_count - tail_start;
+    return hash_ib_head_tail_impl<T>(indices, head_n, tail_n ? (indices + tail_start) : nullptr, tail_n, index_count);
 }
 
 std::string to_lower_ascii(const std::string& s) {
@@ -159,6 +170,18 @@ uint64_t sm_asset_hash_ib_slice_u32(const uint32_t* indices, uint32_t index_coun
     return hash_ib_slice_impl<uint32_t>(indices, index_count);
 }
 
+uint64_t sm_asset_hash_ib_head_tail_u16(const uint16_t* head, uint32_t head_n,
+                                        const uint16_t* tail, uint32_t tail_n,
+                                        uint32_t total_index_count) {
+    return hash_ib_head_tail_impl<uint16_t>(head, head_n, tail, tail_n, total_index_count);
+}
+
+uint64_t sm_asset_hash_ib_head_tail_u32(const uint32_t* head, uint32_t head_n,
+                                        const uint32_t* tail, uint32_t tail_n,
+                                        uint32_t total_index_count) {
+    return hash_ib_head_tail_impl<uint32_t>(head, head_n, tail, tail_n, total_index_count);
+}
+
 uint64_t sm_asset_hash_raw_buf(const uint8_t* src, size_t bytes) {
     if (!src || bytes < 16u) return 0ull;
     uint64_t h = mix64_asset(0x5241574255463031ull ^ static_cast<uint64_t>(bytes));
@@ -211,6 +234,13 @@ uint32_t SmAssetIndex::add_asset(const std::string& path, const std::string& gro
     e.group_hash = hash_str64(e.group);
     assets_.push_back(std::move(e));
     return assets_.back().id;
+}
+
+void SmAssetIndex::set_asset_group(uint32_t asset_id, const std::string& new_group) {
+    if (asset_id == 0u || asset_id > assets_.size() || new_group.empty()) return;
+    SmAssetEntry& e = assets_[asset_id - 1u];
+    e.group = new_group;
+    e.group_hash = hash_str64(e.group);
 }
 
 void SmAssetIndex::add_tex_hash(uint64_t h, uint32_t asset_id, uint32_t meta) {

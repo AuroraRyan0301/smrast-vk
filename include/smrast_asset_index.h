@@ -70,6 +70,12 @@ bool sm_asset_vk_format_block_info(uint32_t vk_format, uint32_t& block_w, uint32
 // Deterministic normalized relative IB topology hashes (immune to u16/u32, vertexOffset, skinning).
 uint64_t sm_asset_hash_ib_slice_u16(const uint16_t* indices, uint32_t index_count);
 uint64_t sm_asset_hash_ib_slice_u32(const uint32_t* indices, uint32_t index_count);
+uint64_t sm_asset_hash_ib_head_tail_u16(const uint16_t* head, uint32_t head_n,
+                                        const uint16_t* tail, uint32_t tail_n,
+                                        uint32_t total_index_count);
+uint64_t sm_asset_hash_ib_head_tail_u32(const uint32_t* head, uint32_t head_n,
+                                        const uint32_t* tail, uint32_t tail_n,
+                                        uint32_t total_index_count);
 
 // Deterministic O(1)-bounded raw static geometry/groom buffer slice hash (size + head 4KB + tail 1KB).
 uint64_t sm_asset_hash_raw_buf(const uint8_t* src, size_t bytes);
@@ -96,6 +102,7 @@ public:
 
     // Builder API (offline indexers)
     uint32_t add_asset(const std::string& path, const std::string& group = "", uint32_t resource_type = 0u, uint32_t flags = 0u);
+    void set_asset_group(uint32_t asset_id, const std::string& new_group);
     void add_tex_hash(uint64_t h, uint32_t asset_id, uint32_t meta = 0u);
     void add_ib_hash(uint64_t h, uint32_t asset_id, uint32_t meta = 0u);
 

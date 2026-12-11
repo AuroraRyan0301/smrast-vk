@@ -685,6 +685,7 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
     uint32_t last_out_aid = 0u;
     uint8_t  last_prov = SM_ASSET_PROV_NONE;
     bool     last_tex_ok = false;
+    bool     last_geom_hit = false;
     bool     last_cacheable = false;
 
     for (size_t i = 0; i < npix; ++i) {
@@ -702,7 +703,10 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
             if (opt_out_asset_ids) (*opt_out_asset_ids)[i] = last_out_aid;
             if (opt_out_img_ids) (*opt_out_img_ids)[i] = last_out_img;
             if (last_tex_ok) st.tex_resolved_px++;
-            if (last_prov == SM_ASSET_PROV_SMAS01) st.smas_hit_px++;
+            if (last_prov == SM_ASSET_PROV_SMAS01) {
+                st.smas_hit_px++;
+                if (last_geom_hit) st.geom_hit_px++;
+            }
             else if (last_prov == SM_ASSET_PROV_STATIC_HASH) st.static_hash_px++;
             else if (last_prov == SM_ASSET_PROV_GPU_RT) st.gpu_rt_px++;
             else st.unaccounted_px++;
@@ -714,48 +718,61 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
         SlotInfo s1 = resolve_slot(dm, w2, w3);
 
         // Strict deterministic 1:1 provenance priority (ZERO handle-hash faking, ZERO synthetic pair mixing!):
-        //   1. Exact SMAS01 archive asset match (slot 0, else slot 1)
-        //   2. Exact CPU CopyBufferToImage / CopyImage static byte content hash (slot 0, else slot 1)
-        //   3. Exact Render-Graph GPU RT / Compute shadow taint inheritance -> SMAS01 (slot 0, else slot 1)
-        //   4. Explicitly proven GPU-generated RenderTarget / StorageImage with no static lineage
-        //   5. Unaccounted (fail-closed)
+        //   1. Exact Draw-Level Geometry SMAS01 match (Mesh IB topology -> LODSelector -> Part Entity)
+        //   2. Exact Pixel-Level Texture SMAS01 archive match (slot 0, else slot 1)
+        //   3. Exact CPU CopyBufferToImage / CopyImage static byte content hash (slot 0, else slot 1)
+        //   4. Exact Render-Graph GPU RT / Compute shadow taint inheritance -> SMAS01 (slot 0, else slot 1)
+        //   5. Explicitly proven GPU-generated RenderTarget / StorageImage with no static lineage
+        //   6. Unaccounted (fail-closed)
         uint64_t final_h = 0ull;
         uint32_t final_aid = 0u;
         uint64_t final_img = s0.img_id ? s0.img_id : s1.img_id;
         uint8_t  prov = SM_ASSET_PROV_UNACCOUNTED;
         bool     used_rt_prov = false;
+        bool     geom_hit = false;
 
-        if (s0.smas_aid != 0u && s0.smas_group_hash != 0ull) {
-            final_h = s0.smas_group_hash; final_aid = s0.smas_aid; final_img = s0.img_id;
-            prov = SM_ASSET_PROV_SMAS01;
-        } else if (s1.smas_aid != 0u && s1.smas_group_hash != 0ull) {
-            final_h = s1.smas_group_hash; final_aid = s1.smas_aid; final_img = s1.img_id;
-            prov = SM_ASSET_PROV_SMAS01;
-        } else if (s0.content_hash != 0ull) {
-            final_h = s0.content_hash; final_img = s0.img_id;
-            prov = SM_ASSET_PROV_STATIC_HASH;
-        } else if (s1.content_hash != 0ull) {
-            final_h = s1.content_hash; final_img = s1.img_id;
-            prov = SM_ASSET_PROV_STATIC_HASH;
-        } else if (s0.is_gpu_gen || s1.is_gpu_gen) {
-            final_img = s0.is_gpu_gen ? s0.img_id : s1.img_id;
-            prov = SM_ASSET_PROV_GPU_RT;
-            if (opt_rt_prov_pixels && opt_asset_index) {
-                const uint64_t cands[2] = {s0.is_gpu_gen ? s0.img_id : 0ull, s1.is_gpu_gen ? s1.img_id : 0ull};
-                for (uint64_t rt_img : cands) {
-                    if (!rt_img) continue;
-                    auto rtit = opt_rt_prov_pixels->find(rt_img);
-                    if (rtit != opt_rt_prov_pixels->end() && rtit->second != nullptr) {
-                        used_rt_prov = true;
-                        const uint32_t inh_aid = rtit->second[i];
-                        if (inh_aid != 0u) {
-                            if (const SmAssetEntry* ae = opt_asset_index->get(inh_aid)) {
-                                final_h = ae->group_hash ? ae->group_hash : mix64_tap(static_cast<uint64_t>(inh_aid));
-                                final_aid = inh_aid;
-                                final_img = rt_img;
-                                prov = SM_ASSET_PROV_SMAS01;
-                                st.rt_inherited_px++;
-                                break;
+        if (dm && dm->asset_id != 0u && opt_asset_index) {
+            if (const SmAssetEntry* ae = opt_asset_index->get(dm->asset_id)) {
+                final_h = ae->group_hash ? ae->group_hash : mix64_tap(static_cast<uint64_t>(dm->asset_id));
+                final_aid = dm->asset_id;
+                final_img = s0.img_id ? s0.img_id : s1.img_id;
+                prov = SM_ASSET_PROV_SMAS01;
+                geom_hit = true;
+            }
+        }
+        if (prov != SM_ASSET_PROV_SMAS01) {
+            if (s0.smas_aid != 0u && s0.smas_group_hash != 0ull) {
+                final_h = s0.smas_group_hash; final_aid = s0.smas_aid; final_img = s0.img_id;
+                prov = SM_ASSET_PROV_SMAS01;
+            } else if (s1.smas_aid != 0u && s1.smas_group_hash != 0ull) {
+                final_h = s1.smas_group_hash; final_aid = s1.smas_aid; final_img = s1.img_id;
+                prov = SM_ASSET_PROV_SMAS01;
+            } else if (s0.content_hash != 0ull) {
+                final_h = s0.content_hash; final_img = s0.img_id;
+                prov = SM_ASSET_PROV_STATIC_HASH;
+            } else if (s1.content_hash != 0ull) {
+                final_h = s1.content_hash; final_img = s1.img_id;
+                prov = SM_ASSET_PROV_STATIC_HASH;
+            } else if (s0.is_gpu_gen || s1.is_gpu_gen) {
+                final_img = s0.is_gpu_gen ? s0.img_id : s1.img_id;
+                prov = SM_ASSET_PROV_GPU_RT;
+                if (opt_rt_prov_pixels && opt_asset_index) {
+                    const uint64_t cands[2] = {s0.is_gpu_gen ? s0.img_id : 0ull, s1.is_gpu_gen ? s1.img_id : 0ull};
+                    for (uint64_t rt_img : cands) {
+                        if (!rt_img) continue;
+                        auto rtit = opt_rt_prov_pixels->find(rt_img);
+                        if (rtit != opt_rt_prov_pixels->end() && rtit->second != nullptr) {
+                            used_rt_prov = true;
+                            const uint32_t inh_aid = rtit->second[i];
+                            if (inh_aid != 0u) {
+                                if (const SmAssetEntry* ae = opt_asset_index->get(inh_aid)) {
+                                    final_h = ae->group_hash ? ae->group_hash : mix64_tap(static_cast<uint64_t>(inh_aid));
+                                    final_aid = inh_aid;
+                                    final_img = rt_img;
+                                    prov = SM_ASSET_PROV_SMAS01;
+                                    st.rt_inherited_px++;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -767,13 +784,17 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
         last_out_h = final_h; last_out_aid = final_aid; last_out_img = final_img;
         last_prov = prov;
         last_tex_ok = (s0.img_id != 0ull || s1.img_id != 0ull);
+        last_geom_hit = geom_hit;
         last_cacheable = !used_rt_prov;
 
         if (s0.img_id) uniq_imgs.insert(s0.img_id);
         if (s1.img_id) uniq_imgs.insert(s1.img_id);
         if (final_h) uniq_assets.insert(final_h);
         if (last_tex_ok) st.tex_resolved_px++;
-        if (prov == SM_ASSET_PROV_SMAS01) st.smas_hit_px++;
+        if (prov == SM_ASSET_PROV_SMAS01) {
+            st.smas_hit_px++;
+            if (geom_hit) st.geom_hit_px++;
+        }
         else if (prov == SM_ASSET_PROV_STATIC_HASH) st.static_hash_px++;
         else if (prov == SM_ASSET_PROV_GPU_RT) st.gpu_rt_px++;
         else st.unaccounted_px++;
