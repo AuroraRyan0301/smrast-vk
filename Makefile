@@ -174,7 +174,14 @@ test-unit-tsan: $(BUILD_DIR)/test_unit_tsan
 test-unit-noknobs: $(BUILD_DIR)/test_unit_noknobs
 	./$(BUILD_DIR)/test_unit_noknobs
 
-.PHONY: all icd tools bench test-unit test-unit-asan test-unit-tsan test-unit-noknobs clean
+FUZZ_SRCS := tests/fuzz_smcl_smas02.cpp src/sync/sync_graph.cpp src/trace/trace_scanner.cpp src/asset/smas02_reader.cpp src/smrast_spirv_ir.cpp src/smrast_trace_opt.cpp src/smrast_config.cpp src/smrast_dispatch.cpp
+$(BUILD_DIR)/fuzz_smcl_smas02_smoke: $(FUZZ_SRCS) | $(BUILD_DIR)
+	$(CXX) -O1 -g -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Iinclude $(FUZZ_SRCS) -o $@ -ldl -lpthread
+
+fuzz-smoke: $(BUILD_DIR)/fuzz_smcl_smas02_smoke
+	ASAN_OPTIONS=detect_leaks=0 ./$(BUILD_DIR)/fuzz_smcl_smas02_smoke
+
+.PHONY: all icd tools bench test-unit test-unit-asan test-unit-tsan test-unit-noknobs fuzz-smoke clean
 
 clean:
 	rm -rf $(BUILD_DIR) bench/*.spv

@@ -2972,49 +2972,52 @@ TEST_CASE("SPIR-V Instrumentation Passes Khronos spirv-val --target-env vulkan1.
         return rc == 0;
     };
 
-    // 1. Bindless SSBO Compute Shader -> sm_spirv_patch_cs_ssbo_taint -> spirv-val
+    // 1. Explicit LOD (textureLod) -> sm_spirv_patch_fs_append_asset_mrt + sm_strip_explicit_lod_bias -> spirv-val
     {
-        const std::string cs_glsl = R"(
+        const std::string glsl = R"(
 #version 460
-#extension GL_EXT_nonuniform_qualifier : require
-layout(local_size_x = 1) in;
-layout(set = 0, binding = 0) buffer Buf { uint data[]; } bufs[];
+layout(set = 0, binding = 0) uniform sampler2D uTex;
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 outColor;
+void main() { outColor = textureLod(uTex, uv, 1.0); }
+)";
+        std::vector<uint32_t> spv;
+        REQUIRE(compile_glsl("frag", glsl, spv));
+        REQUIRE(run_spirv_val("e01_orig", spv));
+        sm_strip_explicit_lod_bias(spv);
+        auto r = sm_spirv_patch_fs_append_asset_mrt(spv, 2u, 3u);
+        CHECK(r.patched);
+        CHECK(sm_spirv_validate_stream(spv));
+        CHECK(run_spirv_val("e01_explicit_lod", spv));
+    }
+
+    // 2. Implicit LOD (texture + textureGrad) + OpSampledImage sinking -> spirv-val
+    {
+        const std::string glsl = R"(
+#version 460
+layout(set = 0, binding = 0) uniform sampler uSamp;
+layout(set = 0, binding = 1) uniform texture2D uTex;
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 outColor;
 void main() {
-    uint v = bufs[0].data[gl_GlobalInvocationID.x];
-    bufs[1].data[gl_GlobalInvocationID.x] = v + 1u;
+    vec4 a = texture(sampler2D(uTex, uSamp), uv);
+    vec4 b = textureGrad(sampler2D(uTex, uSamp), uv, dFdx(uv), dFdy(uv));
+    outColor = mix(a, b, 0.5);
 }
 )";
         std::vector<uint32_t> spv;
-        REQUIRE(compile_glsl("comp", cs_glsl, spv));
-        REQUIRE(run_spirv_val("cs_orig", spv));
-        auto r = sm_spirv_patch_cs_ssbo_taint(spv, 0x100000000ull, 0x200000000ull, 1024u, 4096u);
+        REQUIRE(compile_glsl("frag", glsl, spv));
+        REQUIRE(run_spirv_val("e02_orig", spv));
+        sm_sink_op_sampled_image(spv);
+        auto r = sm_spirv_patch_fs_append_asset_mrt(spv, 2u, 3u);
         CHECK(r.patched);
         CHECK(sm_spirv_validate_stream(spv));
-        CHECK(run_spirv_val("cs_taint", spv));
+        CHECK(run_spirv_val("e02_implicit_lod", spv));
     }
 
-    // 2. Bindless SSBO Vertex Shader -> sm_spirv_patch_vs_ssbo_taint -> spirv-val
+    // 3. NonUniformEXT Bindless Sampled Image2D -> spirv-val
     {
-        const std::string vs_glsl = R"(
-#version 460
-#extension GL_EXT_nonuniform_qualifier : require
-layout(set = 0, binding = 0) buffer Buf { vec4 pos[]; } bufs[];
-void main() {
-    gl_Position = bufs[0].pos[gl_VertexIndex];
-}
-)";
-        std::vector<uint32_t> spv;
-        REQUIRE(compile_glsl("vert", vs_glsl, spv));
-        REQUIRE(run_spirv_val("vs_orig", spv));
-        auto r = sm_spirv_patch_vs_ssbo_taint(spv, 0x100000000ull, 0x200000000ull, 1024u, 4096u, 4u);
-        CHECK(r.patched);
-        CHECK(sm_spirv_validate_stream(spv));
-        CHECK(run_spirv_val("vs_taint", spv));
-    }
-
-    // 3. Bindless Sampled Image2D Fragment Shader -> sm_spirv_patch_fs_append_asset_mrt -> spirv-val
-    {
-        const std::string fs_glsl = R"(
+        const std::string glsl = R"(
 #version 460
 #extension GL_EXT_nonuniform_qualifier : require
 layout(set = 1, binding = 0) uniform sampler samp0;
@@ -3027,12 +3030,291 @@ void main() {
 }
 )";
         std::vector<uint32_t> spv;
-        REQUIRE(compile_glsl("frag", fs_glsl, spv));
-        REQUIRE(run_spirv_val("fs_orig", spv));
+        REQUIRE(compile_glsl("frag", glsl, spv));
+        REQUIRE(run_spirv_val("e03_orig", spv));
         auto r = sm_spirv_patch_fs_append_asset_mrt(spv, 5u, 6u);
         CHECK(r.patched);
         CHECK(sm_spirv_validate_stream(spv));
-        CHECK(run_spirv_val("fs_asset_mrt", spv));
+        CHECK(run_spirv_val("e03_nonuniform", spv));
+    }
+
+    // 4. Static + Dynamic Descriptor Array Indexing -> spirv-val
+    {
+        const std::string glsl = R"(
+#version 460
+layout(set = 0, binding = 0) uniform sampler2D uArr[8];
+layout(location = 0) in vec2 uv;
+layout(location = 1) flat in uint idx;
+layout(location = 0) out vec4 outColor;
+void main() {
+    vec4 s0 = texture(uArr[2], uv);
+    vec4 s1 = texture(uArr[idx & 7u], uv);
+    outColor = s0 * 0.5 + s1 * 0.5;
+}
+)";
+        std::vector<uint32_t> spv;
+        REQUIRE(compile_glsl("frag", glsl, spv));
+        REQUIRE(run_spirv_val("e04_orig", spv));
+        auto r = sm_spirv_patch_fs_append_asset_mrt(spv, 2u, 3u);
+        CHECK(r.patched);
+        CHECK(sm_spirv_validate_stream(spv));
+        CHECK(run_spirv_val("e04_desc_array", spv));
+    }
+
+    // 5. OpPhi / OpSelect Control-Flow Branching -> spirv-val
+    {
+        const std::string glsl = R"(
+#version 460
+layout(set = 0, binding = 0) uniform sampler2D uTexA;
+layout(set = 0, binding = 1) uniform sampler2D uTexB;
+layout(location = 0) in vec2 uv;
+layout(location = 1) flat in uint flag;
+layout(location = 0) out vec4 outColor;
+void main() {
+    vec4 c;
+    if (flag != 0u) {
+        c = texture(uTexA, uv);
+    } else {
+        c = texture(uTexB, uv);
+    }
+    outColor = (uv.x > 0.5) ? c : vec4(c.bgr, 1.0);
+}
+)";
+        std::vector<uint32_t> spv;
+        REQUIRE(compile_glsl("frag", glsl, spv));
+        REQUIRE(run_spirv_val("e05_orig", spv));
+        auto r = sm_spirv_patch_fs_append_asset_mrt(spv, 2u, 3u);
+        CHECK(r.patched);
+        CHECK(sm_spirv_validate_stream(spv));
+        CHECK(run_spirv_val("e05_phi_select", spv));
+    }
+
+    // 6. Function Parameter & Cross-Function Helper Call SSA -> spirv-val
+    {
+        const std::string glsl = R"(
+#version 460
+layout(set = 0, binding = 0) uniform sampler2D uTex;
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 outColor;
+vec4 helper_sample(vec2 p, float scale) {
+    return texture(uTex, p * scale);
+}
+void main() {
+    outColor = helper_sample(uv, 1.0) + helper_sample(uv, 0.5);
+}
+)";
+        std::vector<uint32_t> spv;
+        REQUIRE(compile_glsl("frag", glsl, spv));
+        REQUIRE(run_spirv_val("e06_orig", spv));
+        auto r = sm_spirv_patch_fs_append_asset_mrt(spv, 2u, 3u);
+        CHECK(r.patched);
+        CHECK(sm_spirv_validate_stream(spv));
+        CHECK(run_spirv_val("e06_func_call", spv));
+    }
+
+    // 7. Discard (OpKill / OpDemoteToHelperInvocation) -> spirv-val
+    {
+        const std::string glsl = R"(
+#version 460
+layout(set = 0, binding = 0) uniform sampler2D uTex;
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 outColor;
+void main() {
+    vec4 c = texture(uTex, uv);
+    if (c.a < 0.5) discard;
+    outColor = c;
+}
+)";
+        std::vector<uint32_t> spv;
+        REQUIRE(compile_glsl("frag", glsl, spv));
+        REQUIRE(run_spirv_val("e07_orig", spv));
+        auto r = sm_spirv_patch_fs_append_asset_mrt(spv, 2u, 3u);
+        CHECK(r.patched);
+        CHECK(sm_spirv_validate_stream(spv));
+        CHECK(run_spirv_val("e07_discard", spv));
+    }
+
+    // 8. gl_FragDepth (DepthReplacing) -> spirv-val
+    {
+        const std::string glsl = R"(
+#version 460
+layout(set = 0, binding = 0) uniform sampler2D uTex;
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 outColor;
+void main() {
+    vec4 c = texture(uTex, uv);
+    gl_FragDepth = clamp(c.r, 0.0, 1.0);
+    outColor = c;
+}
+)";
+        std::vector<uint32_t> spv;
+        REQUIRE(compile_glsl("frag", glsl, spv));
+        REQUIRE(run_spirv_val("e08_orig", spv));
+        auto r = sm_spirv_patch_fs_append_asset_mrt(spv, 2u, 3u);
+        CHECK(r.patched);
+        CHECK(sm_spirv_validate_stream(spv));
+        CHECK(run_spirv_val("e08_frag_depth", spv));
+    }
+
+    // 9. MSAA (sampler2DMS + texelFetch) -> sm_lower_msaa_image_to_1x -> spirv-val
+    {
+        const std::string glsl = R"(
+#version 460
+layout(set = 0, binding = 0) uniform sampler2DMS uMsTex;
+layout(location = 0) out vec4 outColor;
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    outColor = 0.5 * (texelFetch(uMsTex, p, 0) + texelFetch(uMsTex, p, 1));
+}
+)";
+        std::vector<uint32_t> spv;
+        REQUIRE(compile_glsl("frag", glsl, spv));
+        REQUIRE(run_spirv_val("e09_orig", spv));
+        bool lowered = sm_lower_msaa_image_to_1x(spv);
+        CHECK(lowered);
+        CHECK(sm_spirv_validate_stream(spv));
+        CHECK(run_spirv_val("e09_msaa_lower", spv));
+    }
+
+    // 10. 4-MRT GBuffer + Normal Detection + Asset-MRT Append -> spirv-val
+    {
+        const std::string glsl = R"(
+#version 460
+layout(set = 0, binding = 0) uniform sampler2D uAlbedo;
+layout(set = 0, binding = 1) uniform sampler2D uNormal;
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 outAlbedo;
+layout(location = 1) out vec4 outNormal;
+layout(location = 2) out vec4 outOrm;
+layout(location = 3) out vec4 outEmissive;
+void main() {
+    outAlbedo = texture(uAlbedo, uv);
+    vec3 n = normalize(texture(uNormal, uv).xyz * 2.0 - 1.0);
+    outNormal = vec4(n * 0.5 + 0.5, 1.0);
+    outOrm = vec4(1.0, 0.5, 0.0, 1.0);
+    outEmissive = vec4(0.0);
+}
+)";
+        std::vector<uint32_t> spv;
+        REQUIRE(compile_glsl("frag", glsl, spv));
+        REQUIRE(run_spirv_val("e10_orig", spv));
+        auto ninfo = sm_spirv_detect_fs_normal_mrt(spv);
+        CHECK_EQ(ninfo.normal_loc, 1);
+        auto r = sm_spirv_patch_fs_append_asset_mrt(spv, 4u, 5u);
+        CHECK(r.patched);
+        CHECK(sm_spirv_validate_stream(spv));
+        CHECK(run_spirv_val("e10_mrt4", spv));
+    }
+
+    // 11. Storage Image (imageLoad / imageStore) -> sm_spirv_patch_fs_rt_taint -> spirv-val
+    {
+        const std::string glsl = R"(
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+layout(set = 0, binding = 0, rgba8) uniform image2D uImgs[];
+layout(location = 0) flat in uint idx;
+layout(location = 0) out vec4 outColor;
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    vec4 v = imageLoad(uImgs[nonuniformEXT(idx)], p);
+    imageStore(uImgs[nonuniformEXT(idx + 1u)], p, v);
+    outColor = v;
+}
+)";
+        std::vector<uint32_t> spv;
+        REQUIRE(compile_glsl("frag", glsl, spv));
+        REQUIRE(run_spirv_val("e11_orig", spv));
+        auto r = sm_spirv_patch_fs_rt_taint(spv, 0x100000000ull, 0x200000000ull, 1024u, 65536u, 3u, 0x300000000ull);
+        CHECK(sm_spirv_validate_stream(spv));
+        CHECK(run_spirv_val("e11_storage_img", spv));
+        (void)r;
+    }
+
+    // 12. Buffer Device Address (GL_EXT_buffer_reference) -> sm_spirv_patch_fs_append_asset_mrt -> spirv-val
+    {
+        const std::string glsl = R"(
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+layout(buffer_reference, std430) readonly buffer ColorPtr { vec4 tint; };
+layout(push_constant) uniform PC { uint64_t ptr; } pc;
+layout(set = 0, binding = 0) uniform sampler2D uTex;
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 outColor;
+void main() {
+    ColorPtr cp = ColorPtr(pc.ptr);
+    outColor = texture(uTex, uv) * cp.tint;
+}
+)";
+        std::vector<uint32_t> spv;
+        REQUIRE(compile_glsl("frag", glsl, spv));
+        REQUIRE(run_spirv_val("e12_orig", spv));
+        auto r = sm_spirv_patch_fs_append_asset_mrt(spv, 2u, 3u);
+        CHECK(r.patched);
+        CHECK(sm_spirv_validate_stream(spv));
+        CHECK(run_spirv_val("e12_bda", spv));
+    }
+
+    // 13. Subgroup Ballot + Arithmetic -> sm_spirv_patch_fs_append_asset_mrt -> spirv-val
+    {
+        const std::string glsl = R"(
+#version 460
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(set = 0, binding = 0) uniform sampler2D uTex;
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 outColor;
+void main() {
+    vec4 c = texture(uTex, uv);
+    uvec4 m = subgroupBallot(c.a > 0.5);
+    float s = subgroupAdd(c.r) + float(m.x & 1u);
+    outColor = vec4(s, c.gba);
+}
+)";
+        std::vector<uint32_t> spv;
+        REQUIRE(compile_glsl("frag", glsl, spv));
+        REQUIRE(run_spirv_val("e13_orig", spv));
+        auto r = sm_spirv_patch_fs_append_asset_mrt(spv, 2u, 3u);
+        CHECK(r.patched);
+        CHECK(sm_spirv_validate_stream(spv));
+        CHECK(run_spirv_val("e13_subgroup", spv));
+    }
+
+    // 14. Compute SSBO + Vertex SSBO Taint Instrumentation -> spirv-val
+    {
+        const std::string cs_glsl = R"(
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) buffer Buf { uint data[]; } bufs[];
+void main() {
+    uint v = bufs[0].data[gl_GlobalInvocationID.x];
+    bufs[1].data[gl_GlobalInvocationID.x] = v + 1u;
+}
+)";
+        std::vector<uint32_t> spv_cs;
+        REQUIRE(compile_glsl("comp", cs_glsl, spv_cs));
+        REQUIRE(run_spirv_val("e14_cs_orig", spv_cs));
+        auto rcs = sm_spirv_patch_cs_ssbo_taint(spv_cs, 0x100000000ull, 0x200000000ull, 1024u, 4096u);
+        CHECK(rcs.patched);
+        CHECK(sm_spirv_validate_stream(spv_cs));
+        CHECK(run_spirv_val("e14_cs_taint", spv_cs));
+
+        const std::string vs_glsl = R"(
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+layout(set = 0, binding = 0) buffer Buf { vec4 pos[]; } bufs[];
+void main() {
+    gl_Position = bufs[0].pos[gl_VertexIndex];
+}
+)";
+        std::vector<uint32_t> spv_vs;
+        REQUIRE(compile_glsl("vert", vs_glsl, spv_vs));
+        REQUIRE(run_spirv_val("e14_vs_orig", spv_vs));
+        auto rvs = sm_spirv_patch_vs_ssbo_taint(spv_vs, 0x100000000ull, 0x200000000ull, 1024u, 4096u, 4u);
+        CHECK(rvs.patched);
+        CHECK(sm_spirv_validate_stream(spv_vs));
+        CHECK(run_spirv_val("e14_vs_taint", spv_vs));
     }
 }
 

@@ -2232,6 +2232,7 @@ SmSpirvFsNormalInfo sm_spirv_detect_fs_normal_mrt(const std::vector<uint32_t>& s
     };
     std::unordered_map<uint32_t, DefNode> defs;
     std::unordered_map<uint32_t, uint32_t> ptr_to_loc;
+    std::unordered_map<uint32_t, uint32_t> local_var_last_val;
     std::vector<uint32_t> stored_vals[8];
 
     bool in_main = false;
@@ -2285,6 +2286,17 @@ SmSpirvFsNormalInfo sm_spirv_detect_fs_normal_mrt(const std::vector<uint32_t>& s
                 auto pit = ptr_to_loc.find(spv[p + 1]);
                 if (pit != ptr_to_loc.end() && pit->second < 8u && stored_vals[pit->second].size() < 16u) {
                     stored_vals[pit->second].push_back(spv[p + 2]);
+                } else {
+                    local_var_last_val[spv[p + 1]] = spv[p + 2];
+                }
+            } else if (op == sm_spv::OpLoad && wc >= 4u) {
+                auto lit = local_var_last_val.find(spv[p + 3]);
+                if (lit != local_var_last_val.end()) {
+                    DefNode dn{};
+                    dn.op = sm_spv::OpLoad;
+                    dn.args[0] = lit->second;
+                    dn.nargs = 1u;
+                    defs[spv[p + 2]] = dn;
                 }
             } else if (op == kOpExtInst && wc >= 5u && spv[p + 3] == glsl_ext_id) {
                 DefNode dn{};
@@ -2297,6 +2309,17 @@ SmSpirvFsNormalInfo sm_spirv_detect_fs_normal_mrt(const std::vector<uint32_t>& s
                                     op == kOpConvertFToU || op == kOpConvertUToF ||
                                     op == kOpShiftRightLogical || op == kOpShiftLeftLogical || op == kOpBitwiseAnd ||
                                     op == sm_spv::OpCompositeConstruct || op == sm_spv::OpCompositeExtract)) {
+                if (op == sm_spv::OpCompositeConstruct && wc >= 5u) {
+                    auto c0 = const_f32.find(spv[p + 3]);
+                    if (c0 != const_f32.end()) {
+                        bool all_same = true;
+                        for (uint32_t k = 4u; k < wc; ++k) {
+                            auto ck = const_f32.find(spv[p + k]);
+                            if (ck == const_f32.end() || std::fabs(ck->second - c0->second) > 1e-4f) { all_same = false; break; }
+                        }
+                        if (all_same) const_f32[spv[p + 2]] = c0->second;
+                    }
+                }
                 DefNode dn{};
                 dn.op = op;
                 uint32_t end_k = (op == sm_spv::OpCompositeExtract) ? 4u : wc;
