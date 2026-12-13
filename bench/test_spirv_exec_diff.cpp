@@ -119,11 +119,15 @@ struct VkCtx {
         if (n == 0) { std::fprintf(stderr, "FATAL: no Vulkan GPUs\n"); std::exit(1); }
         std::vector<VkPhysicalDevice> gpus(n);
         VK_CHECK(vkEnumeratePhysicalDevices(inst, &n, gpus.data()));
-        phys = gpus[gpu_index < n ? gpu_index : 0u];
+        if (gpu_index >= n) {
+            std::fprintf(stderr, "FATAL: --gpu %u out of range (available GPUs: %u)\n", gpu_index, n);
+            std::exit(2);
+        }
+        phys = gpus[gpu_index];
         VkPhysicalDeviceProperties props{};
         vkGetPhysicalDeviceProperties(phys, &props);
         std::printf("[exec-diff] GPU[%u]: %s (API %u.%u)\n",
-                    gpu_index < n ? gpu_index : 0u, props.deviceName,
+                    gpu_index, props.deviceName,
                     VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion));
         vkGetPhysicalDeviceMemoryProperties(phys, &mem_props);
 
@@ -364,7 +368,7 @@ layout(set = 0, binding = 4) uniform sampler sepSamp;
 layout(set = 0, binding = 5) readonly buffer Params { vec4 scale; } u_params;
 )";
 
-static const ShaderCase kCases[14] = {
+static const ShaderCase kCases[] = {
     {"01_implicit_lod", 1, true, false, false,
      "layout(location = 0) out vec4 o0;\nvoid main() { o0 = texture(tex0, v_uv); }\n"},
     {"02_explicit_lod", 1, true, false, false,
@@ -411,6 +415,30 @@ static const ShaderCase kCases[14] = {
     {"14_ssbo_and_tex", 1, true, false, false,
      "layout(location = 0) out vec4 o0;\nvoid main() {\n"
      "  o0 = texture(tex0, v_uv) * u_params.scale;\n}\n"},
+    {"15_signed_ivec4", 1, true, false, false,
+     "layout(location = 0) out vec4 o0;\nvoid main() {\n"
+     "  ivec4 v = ivec4(gl_FragCoord);\n"
+     "  o0 = texture(tex0, v_uv) + vec4(v) * 0.001;\n}\n"},
+    {"16_helper_samp_param", 1, true, false, false,
+     "layout(location = 0) out vec4 o0;\n"
+     "vec4 samp_fn(sampler2D s, vec2 uv) { return texture(s, uv); }\n"
+     "void main() { o0 = samp_fn(tex0, v_uv); }\n"},
+    {"17_helper_multi_call", 1, true, false, false,
+     "layout(location = 0) out vec4 o0;\n"
+     "vec4 samp_fn(sampler2D s, vec2 uv) { return texture(s, uv); }\n"
+     "void main() {\n"
+     "  if (v_uv.x < 0.5) o0 = samp_fn(tex0, v_uv); else o0 = samp_fn(tex1, v_uv);\n}\n"},
+    {"18_branch_same_tex", 1, true, false, false,
+     "layout(location = 0) out vec4 o0;\nvoid main() {\n"
+     "  if (v_uv.x < 0.5) { o0 = textureLod(tex0, v_uv, 0.0); return; }\n"
+     "  o0 = textureLod(tex0, v_uv.yx, 0.0);\n}\n"},
+    {"19_multi_return", 1, true, false, false,
+     "layout(location = 0) out vec4 o0;\nvoid main() {\n"
+     "  if (v_uv.x < 0.5) { o0 = textureLod(tex0, v_uv, 0.0); return; }\n"
+     "  o0 = textureLod(tex1, v_uv, 0.0);\n}\n"},
+    {"20_early_frag_tests", 1, true, false, false,
+     "layout(early_fragment_tests) in;\n"
+     "layout(location = 0) out vec4 o0;\nvoid main() { o0 = texture(tex0, v_uv); }\n"},
 };
 
 struct RunOut {

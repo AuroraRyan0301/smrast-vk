@@ -517,6 +517,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     uint32_t tap_id_w = 0, tap_id_h = 0;
     VkFormat tap_id_depth_fmt = VK_FORMAT_UNDEFINED;
     std::unordered_map<uint64_t, VkPipeline> tap_id_pipes;
+    std::unordered_map<uint64_t, std::vector<uint64_t>> tap_id_pipe_keys_by_oid;
 
     // Track B: Single-Pass Inline Pixel-Level Asset Provenance + DrawID MRTs via SPIR-V IR (zero heuristics!)
     VkImage tap_asset_img = VK_NULL_HANDLE;
@@ -3056,6 +3057,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         uint64_t key = pipe_id ^ ((uint64_t)depth_fmt * 0x9E3779B97F4A7C15ull) ^ (is_dynamic ? 1ull : 0x5555ull);
         auto it = tap_id_pipes.find(key);
         if (it != tap_id_pipes.end()) return it->second;
+        tap_id_pipe_keys_by_oid[pipe_id].push_back(key);
         auto sit = tap_saved_gfx_pipes.find(pipe_id);
         if (sit == tap_saved_gfx_pipes.end()) {
             (void)resolve_pipe(pipe_id);
@@ -8719,6 +8721,48 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
                             tap_saved_comp_pipes.erase(oid);
                             taint_pipe_reflects.erase(oid);
                             pipe_metas.erase(oid);
+                            // N07: purge ALL derived Asset-MRT, ID-Pass, and Taint pipeline caches on destroy/ID reuse!
+                            auto retire_derived_pipe = [&](VkPipeline dp) {
+                                if (!dp) return;
+                                if (defer) dd.pipes.push_back(dp);
+                                else if (DestroyPipeline) DestroyPipeline(dev, dp, nullptr);
+                            };
+                            for (auto ait = tap_asset_pipes.begin(); ait != tap_asset_pipes.end(); ) {
+                                if (ait->first.pipe_id == oid) {
+                                    retire_derived_pipe(ait->second);
+                                    ait = tap_asset_pipes.erase(ait);
+                                } else {
+                                    ++ait;
+                                }
+                            }
+                            {
+                                auto ikit = tap_id_pipe_keys_by_oid.find(oid);
+                                if (ikit != tap_id_pipe_keys_by_oid.end()) {
+                                    for (uint64_t k : ikit->second) {
+                                        auto pit = tap_id_pipes.find(k);
+                                        if (pit != tap_id_pipes.end()) {
+                                            retire_derived_pipe(pit->second);
+                                            tap_id_pipes.erase(pit);
+                                        }
+                                    }
+                                    tap_id_pipe_keys_by_oid.erase(ikit);
+                                }
+                            }
+                            {
+                                auto cit = taint_comp_pipes.find(oid);
+                                if (cit != taint_comp_pipes.end()) {
+                                    retire_derived_pipe(cit->second);
+                                    taint_comp_pipes.erase(cit);
+                                }
+                            }
+                            for (uint64_t mask = 0u; mask < 4u; ++mask) {
+                                const uint64_t tk = (oid * 0x9E3779B97F4A7C15ull) ^ mask;
+                                auto git = taint_gfx_pipes.find(tk);
+                                if (git != taint_gfx_pipes.end()) {
+                                    retire_derived_pipe(git->second);
+                                    taint_gfx_pipes.erase(git);
+                                }
+                            }
                             auto it = pipes.find(oid);
                             if (it != pipes.end()) {
                                 if (it->second) {
