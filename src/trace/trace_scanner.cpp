@@ -434,6 +434,7 @@ bool scan_smcl_stream_into_sync_graph(const uint8_t* data, size_t len, uint64_t 
             case SMCL_OP_SUBMIT_MQ: {
                 uint8_t qslot = c.u8();
                 uint32_t wc = c.u32();
+                if (!c.ok || wc > c.remaining() / 24u) { c.ok = false; break; }
                 smrast::sync::SubmitNode n{};
                 n.frame_id = eff_fid;
                 n.compat_slot = qslot;
@@ -448,6 +449,7 @@ bool scan_smcl_stream_into_sync_graph(const uint8_t* data, size_t len, uint64_t 
                 uint32_t cc = c.u32();
                 c.skip_array(cc, 20u);
                 uint32_t sc = c.u32();
+                if (!c.ok || sc > c.remaining() / 24u) { c.ok = false; break; }
                 n.signals.reserve(sc);
                 for (uint32_t i = 0; i < sc && c.ok; ++i) {
                     uint64_t sh = c.u64(), val = c.u64(), stg = c.u64();
@@ -466,6 +468,7 @@ bool scan_smcl_stream_into_sync_graph(const uint8_t* data, size_t len, uint64_t 
                 uint8_t qslot = c.u8();
                 (void)c.u8(); // flags
                 uint32_t wc = c.u32();
+                if (!c.ok || wc > c.remaining() / 25u) { c.ok = false; break; }
                 smrast::sync::SubmitNode n{};
                 n.node_id = sid;
                 n.frame_id = eff_fid;
@@ -483,6 +486,7 @@ bool scan_smcl_stream_into_sync_graph(const uint8_t* data, size_t len, uint64_t 
                 uint32_t cc = c.u32();
                 c.skip_array(cc, 20u);
                 uint32_t sc = c.u32();
+                if (!c.ok || sc > c.remaining() / 25u) { c.ok = false; break; }
                 n.signals.reserve(sc);
                 for (uint32_t i = 0; i < sc && c.ok; ++i) {
                     uint64_t sh = c.u64(), val = c.u64(), stg = c.u64();
@@ -500,6 +504,7 @@ bool scan_smcl_stream_into_sync_graph(const uint8_t* data, size_t len, uint64_t 
             case SMCL_OP_BIND_SPARSE_MQ: {
                 uint8_t qslot = c.u8();
                 uint32_t wc = c.u32();
+                if (!c.ok || wc > c.remaining() / 16u) { c.ok = false; break; }
                 smrast::sync::SubmitNode n{};
                 n.frame_id = eff_fid;
                 n.compat_slot = qslot;
@@ -511,6 +516,7 @@ bool scan_smcl_stream_into_sync_graph(const uint8_t* data, size_t len, uint64_t 
                     }
                 }
                 uint32_t sc = c.u32();
+                if (!c.ok || sc > c.remaining() / 16u) { c.ok = false; break; }
                 for (uint32_t i = 0; i < sc && c.ok; ++i) {
                     uint64_t sh = c.u64(), val = c.u64();
                     if (c.ok && sh && val > 0) {
