@@ -148,7 +148,9 @@ struct SmSpirvAssetTexPatchResult {
 
 SmSpirvAssetTexPatchResult sm_spirv_patch_fs_append_asset_mrt(std::vector<uint32_t>& spv,
                                                               uint32_t out_asset_loc,
-                                                              uint32_t out_draw_loc = 0xFFFFFFFFu);
+                                                              uint32_t out_draw_loc = 0xFFFFFFFFu,
+                                                              const uint32_t* opt_col_fmts = nullptr,
+                                                              uint32_t opt_col_cnt = 0u);
 
 // ============================================================================
 // Universal GPU Render-Graph Shadow Taint Propagation (Zero Heuristics, BDA)

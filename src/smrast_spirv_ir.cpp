@@ -2409,7 +2409,9 @@ SmSpirvFsNormalInfo sm_spirv_detect_fs_normal_mrt(const std::vector<uint32_t>& s
 
 SmSpirvAssetTexPatchResult sm_spirv_patch_fs_append_asset_mrt(std::vector<uint32_t>& spv,
                                                               uint32_t out_asset_loc,
-                                                              uint32_t out_draw_loc) {
+                                                              uint32_t out_draw_loc,
+                                                              const uint32_t* opt_col_fmts,
+                                                              uint32_t opt_col_cnt) {
     SmSpirvAssetTexPatchResult res{};
     if (!sm_spirv_validate_stream(spv)) return res;
 
@@ -2634,17 +2636,28 @@ SmSpirvAssetTexPatchResult sm_spirv_patch_fs_append_asset_mrt(std::vector<uint32
     };
 
     std::unordered_set<size_t> preferred_idxs;
-    // Uniformly collect 2D float texture samples feeding all non-normal, non-velocity color outputs
-    // (zero hardcoded MRT index assumptions across engines).
-    std::vector<uint32_t> color_locs;
+    // Exact Vulkan-format-guided SPIR-V SSA backward dataflow selection (zero engine-hardcoded MRT indices):
+    //   Tier 0: sRGB non-normal color outputs (R8G8B8A8_SRGB=43, B8G8R8A8_SRGB=50, A8B8G8R8_SRGB=57) -> BaseColor/Albedo
+    //   Tier 1: Non-normal, non-velocity outputs excluding HDR col0 SceneColor (B10G11R11=122, RGBA16F=97, RGBA32F=109)
+    //           when nc >= 4 (isolates UE4/UE5 GBufferC BaseColor from SceneColor AO/Fog/RVT lighting!)
+    //   Tier 2: All non-normal, non-velocity color outputs
+    //   Tier 3: All valid 2D float texture samples in the shader
+    auto is_srgb_vk_fmt = [](uint32_t f) -> bool { return f == 43u || f == 50u || f == 57u; };
+    auto is_hdr_vk_fmt  = [](uint32_t f) -> bool { return f == 97u || f == 109u || f == 122u || f == 123u; };
+    std::vector<uint32_t> srgb_locs, non_hdr0_locs, color_locs;
+    const bool skip_hdr_col0 = (opt_col_fmts && opt_col_cnt >= 4u && is_hdr_vk_fmt(opt_col_fmts[0]));
     for (uint32_t l = 0u; l < 8u; ++l) {
         if (out_stored_vals[l].empty()) continue;
         if ((int32_t)l == ninfo.normal_loc || ninfo.is_packed_velocity[l]) continue;
         color_locs.push_back(l);
+        if (opt_col_fmts && l < opt_col_cnt) {
+            if (is_srgb_vk_fmt(opt_col_fmts[l])) srgb_locs.push_back(l);
+            if (!(skip_hdr_col0 && l == 0u)) non_hdr0_locs.push_back(l);
+        }
     }
-    if (!color_locs.empty()) {
-        preferred_idxs = collect_feeding_samples(color_locs);
-    }
+    if (!srgb_locs.empty()) preferred_idxs = collect_feeding_samples(srgb_locs);
+    if (preferred_idxs.empty() && !non_hdr0_locs.empty()) preferred_idxs = collect_feeding_samples(non_hdr0_locs);
+    if (preferred_idxs.empty() && !color_locs.empty()) preferred_idxs = collect_feeding_samples(color_locs);
     if (preferred_idxs.empty()) {
         for (size_t i = 0; i < all_samples.size(); ++i) preferred_idxs.insert(i);
     }

@@ -874,10 +874,17 @@ bool sm_replay_tap_write_preview_ppm(const std::string& path,
             rgb[i * 3 + 1] = static_cast<uint8_t>(48u + ((h >>  8) & 0xBFu));
             rgb[i * 3 + 2] = static_cast<uint8_t>(48u + ((h >> 16) & 0xBFu));
         }
-    } else if (att_idx == SM_REPLAY_TAP_ATT_DEPTH && bytes >= npix * 4u) {
-        const float* z = reinterpret_cast<const float*>(data);
+    } else if (att_idx == SM_REPLAY_TAP_ATT_DEPTH &&
+               ((vk_format == kFmtD16Unorm && bytes >= npix * 2u) || bytes >= npix * 4u)) {
+        const bool is_d24 = (vk_format == kFmtD24UnormS8Uint || vk_format == kFmtX8D24Unorm);
+        const bool is_d16 = (vk_format == kFmtD16Unorm);
+        const float* zf = reinterpret_cast<const float*>(data);
+        const uint32_t* zu = reinterpret_cast<const uint32_t*>(data);
+        const uint16_t* z16 = reinterpret_cast<const uint16_t*>(data);
         for (size_t i = 0; i < npix; ++i) {
-            float v = z[i];
+            float v = is_d24 ? (static_cast<float>(zu[i] & 0x00FFFFFFu) / 16777215.0f)
+                    : is_d16 ? (static_cast<float>(z16[i]) / 65535.0f)
+                             : zf[i];
             // Log-boost near/mid values (works cleanly for Reverse-Z 0..1)
             float g = (std::isfinite(v) && v > 0.0f) ? std::pow(std::min(1.0f, v), 0.25f) : 0.0f;
             uint8_t c = clamp_u8(g);

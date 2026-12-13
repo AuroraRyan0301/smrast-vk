@@ -983,7 +983,8 @@ struct VkReplayEngine {
     std::unordered_map<uint64_t, std::vector<uint8_t>> buf_cpu_shadows; // static IB/staging copies for O(1) IB slice hashing
     std::unordered_map<uint64_t, uint32_t> img_asset_id;               // img_id -> SMAS01 asset_id (strict O(1) at upload!)
     std::unordered_map<uint64_t, uint64_t> img_content_hash;           // img_id -> stable BCn/pixel mip content hash (Track B universal provenance)
-    std::unordered_map<uint64_t, uint32_t> img_content_hash_dim;       // img_id -> min(w,h) of chosen stable mip (prefers lowest >= 32)
+    std::unordered_map<uint64_t, uint32_t> img_content_hash_dim;       // img_id -> min(w,h) of chosen stable mip (prefers lowest >= 64)
+    std::unordered_map<uint64_t, uint8_t>  img_content_hash_degen;     // img_id -> 1 if stored mip is constant/zero placeholder
     std::unordered_map<uint64_t, uint64_t> view_to_img_id;             // view_id -> img_id (O(1) CPU mirror)
     SmDsImgViewMap ds_img_views;                                       // ds_id -> binding -> array_idx -> view_id (O(1) CPU mirror)
     struct SmDsBufBinding { uint64_t buf_id = 0; uint64_t off = 0; uint64_t rng = 0; };
@@ -1642,6 +1643,38 @@ struct VkReplayEngine {
         return nullptr;
     }
 
+    static bool is_degenerate_mip_bytes(const uint8_t* src, size_t src_bytes,
+                                        uint32_t mw, uint32_t mh, uint32_t bw, uint32_t bh,
+                                        uint32_t bbytes, uint32_t row_pitch_bytes) {
+        if (!src || mw == 0u || mh == 0u || bw == 0u || bh == 0u || bbytes == 0u) return true;
+        const uint32_t bx = (mw + bw - 1u) / bw;
+        const uint32_t by = (mh + bh - 1u) / bh;
+        const size_t tight_row = static_cast<size_t>(bx) * bbytes;
+        const size_t pitch = (row_pitch_bytes >= tight_row) ? static_cast<size_t>(row_pitch_bytes) : tight_row;
+        if (by == 0u || static_cast<size_t>(by - 1u) * pitch + tight_row > src_bytes) return true;
+        // Exact constant-block check: early-exits on the very first differing block on any real texture (<5ns).
+        // Prevents UE4/UE5 all-zero/solid-placeholder tail mips (e.g. 32x32) from overwriting real resident mips.
+        const uint8_t* blk0 = src;
+        for (uint32_t r = 0u; r < by; ++r) {
+            const uint8_t* row = src + static_cast<size_t>(r) * pitch;
+            for (uint32_t c = 0u; c < bx; ++c) {
+                if (std::memcmp(row + static_cast<size_t>(c) * bbytes, blk0, bbytes) != 0) return false;
+            }
+        }
+        return true;
+    }
+
+    static bool should_replace_content_hash(uint32_t old_dim, uint8_t old_degen,
+                                            uint32_t new_dim, uint8_t new_degen) {
+        if (old_dim == 0u) return true;
+        if (old_degen && !new_degen) return true;
+        if (!old_degen && new_degen) return false;
+        // Streaming-invariant stable mip selection: prefer smallest non-degenerate resident mip >= 64x64
+        // (avoids UE4/UE5 shared/placeholder 32x32 tail mips while staying invariant across high-mip streaming).
+        if (old_dim < 64u) return new_dim >= old_dim;
+        return (new_dim >= 64u && new_dim <= old_dim);
+    }
+
     void tag_copy_buf_to_img_assets(uint64_t src_buf_id, uint64_t dst_img_id, uint32_t reg_cnt, const VkBufferImageCopy* regs) {
         if (!asset_tag_active || !regs || reg_cnt == 0u) return;
         auto imit = img_metas.find(dst_img_id);
@@ -1668,13 +1701,15 @@ struct VkReplayEngine {
                                                      mw, mh, bw, bh, bbytes, row_pitch);
             if (h == 0ull) { imit->second.last_fail_reason = 4u; continue; }
             stat_asset_tex_hashed++;
-            // Streaming-invariant stable mip selection: prefer the smallest resident mip >= 32x32
-            // (always uploaded first on creation and never replaced when higher mips stream in).
+            const uint8_t degen = is_degenerate_mip_bytes(base + r.bufferOffset, avail - (size_t)r.bufferOffset,
+                                                          mw, mh, bw, bh, bbytes, row_pitch) ? 1u : 0u;
             const uint32_t dim = std::min(mw, mh);
             uint32_t& old_dim = img_content_hash_dim[dst_img_id];
-            if (old_dim == 0u || (old_dim < 32u && dim > old_dim) || (dim >= 32u && dim < old_dim)) {
+            uint8_t& old_degen = img_content_hash_degen[dst_img_id];
+            if (should_replace_content_hash(old_dim, old_degen, dim, degen)) {
                 img_content_hash[dst_img_id] = h;
                 old_dim = dim;
+                old_degen = degen;
             }
             const uint32_t aid = asset_index.lookup_tex(h);
             if (aid != 0u) {
@@ -1707,8 +1742,11 @@ struct VkReplayEngine {
             : sm_asset_hash_ib_slice_u16(reinterpret_cast<const uint16_t*>(base + byte_off), cnt);
         if (tag.hash != 0ull) {
             stat_asset_ib_hashed++;
-            tag.asset_id = asset_index.lookup_ib(tag.hash);
-            if (tag.asset_id != 0u) stat_asset_ib_hits++;
+            // Skip trivial quad/box primitives (<16 triangles, e.g. 6-idx fullscreen/Nanite quads colliding with /Engine/BasicShapes/Plane)
+            if (cnt >= 48u) {
+                tag.asset_id = asset_index.lookup_ib(tag.hash);
+                if (tag.asset_id != 0u) stat_asset_ib_hits++;
+            }
             if (!tap_cfg.dump_asset_catalog_path.empty() && asset_upload_log.size() < 200000u) {
                 asset_upload_log.push_back({tag.hash, ib_id, tbit, cnt, first_idx, tag.asset_id, true});
             }
@@ -4263,6 +4301,11 @@ struct VkReplayEngine {
         bool fs_has_asset_tex = false;
         if (fs_idx >= 0 && stage_spvs[fs_idx]) {
             uint64_t fck = stage_skeys[fs_idx] ^ ((uint64_t)nc << 32u) ^ (has_draw_mrt ? 0xA55E7001ull : 0xA55E7002ull);
+            uint32_t col_fmts_u32[8]{};
+            for (uint32_t fi = 0u; fi < nc && fi < 8u; ++fi) {
+                col_fmts_u32[fi] = static_cast<uint32_t>(col_fmts[fi]);
+                fck ^= (static_cast<uint64_t>(col_fmts_u32[fi]) << ((fi & 3u) * 11u)) * 0x9E3779B97F4A7C15ull;
+            }
             auto fcit = (stage_skeys[fs_idx] != 0ull) ? tap_asset_fs_cache.find(fck) : tap_asset_fs_cache.end();
             if (fcit != tap_asset_fs_cache.end()) {
                 if (fcit->second.mod) {
@@ -4274,7 +4317,7 @@ struct VkReplayEngine {
                 std::vector<uint32_t> pfs = *stage_spvs[fs_idx];
                 VkShaderModule nm = VK_NULL_HANDLE;
                 SmSpirvAssetTexPatchResult atr = sm_spirv_patch_fs_append_asset_mrt(
-                    pfs, nc, has_draw_mrt ? (nc + 1u) : 0xFFFFFFFFu);
+                    pfs, nc, has_draw_mrt ? (nc + 1u) : 0xFFFFFFFFu, col_fmts_u32, std::min(nc, 8u));
                 if (atr.patched) {
                     VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, pfs.size() * 4u, pfs.data()};
                     if (CreateShaderModule(dev, &smci, nullptr, &nm) == VK_SUCCESS && nm) {
@@ -5512,7 +5555,8 @@ struct VkReplayEngine {
         }
         const bool primary_gbuf_mrt = (tap_cfg.gbuf_rp >= 0) ? is_gbuf
             : (is_gbuf && (tap_frame.id_target_dep_img_id == 0 ||
-                           (rp.dep_img_id == tap_frame.id_target_dep_img_id && rp.color_count >= tap_frame.id_target_max_cc)));
+                           (rp.dep_img_id == tap_frame.id_target_dep_img_id &&
+                            (rp.color_count >= tap_frame.id_target_max_cc || rp.color_count >= 4u))));
         const bool need_gbuf_copy = (tap_cfg.gbuf_enabled && primary_gbuf_mrt);
         const bool need_roi_depth_only = (!need_gbuf_copy && tap_cfg.auto_roi_enabled && (is_better_gbuf || is_same_gbuf_bucket));
         if (need_gbuf_copy) {
@@ -6889,10 +6933,13 @@ struct VkReplayEngine {
                         auto sit = img_content_hash.find(cmd.h[0]);
                         if (sit != img_content_hash.end() && sit->second != 0ull) {
                             const uint32_t sdim = img_content_hash_dim[cmd.h[0]];
+                            const uint8_t sdeg = img_content_hash_degen[cmd.h[0]];
                             uint32_t& ddim = img_content_hash_dim[cmd.h[1]];
-                            if (ddim == 0u || (ddim < 32u && sdim > ddim) || (sdim >= 32u && sdim < ddim)) {
+                            uint8_t& ddeg = img_content_hash_degen[cmd.h[1]];
+                            if (should_replace_content_hash(ddim, ddeg, sdim, sdeg)) {
                                 img_content_hash[cmd.h[1]] = sit->second;
                                 ddim = sdim;
+                                ddeg = sdeg;
                             }
                             auto sait = img_asset_id.find(cmd.h[0]);
                             if (sait != img_asset_id.end() && sait->second != 0u && img_asset_id[cmd.h[1]] == 0u) {
@@ -8316,8 +8363,10 @@ struct VkReplayEngine {
                         }
                         if (tag.hash != 0ull) {
                             stat_asset_ib_hashed++;
-                            tag.asset_id = asset_index.lookup_ib(tag.hash);
-                            if (tag.asset_id != 0u) stat_asset_ib_hits++;
+                            if (mc.key.idx_cnt >= 48u) {
+                                tag.asset_id = asset_index.lookup_ib(tag.hash);
+                                if (tag.asset_id != 0u) stat_asset_ib_hits++;
+                            }
                         }
                         ib_slice_cache[mc.key] = tag;
                         ib_slice_cached_bufs.insert(mc.key.ib_id);
