@@ -68,10 +68,14 @@ ObjectKey SyncGraph::current_semaphore(uint64_t handle, bool fallback_is_timelin
     return ObjectKey{handle, it->second.generation};
 }
 
+static inline bool is_unscheduled_signal(NodeKind k) noexcept {
+    return k == NodeKind::HostSignal || k == NodeKind::AcquireImage;
+}
+
 uint64_t SyncGraph::add_node(SubmitNode node) {
     if (node.node_id == 0ull) node.node_id = next_capture_seq_;
     node.capture_seq = next_capture_seq_++;
-    if (node.kind != NodeKind::HostSignal) {
+    if (!is_unscheduled_signal(node.kind)) {
         const uint64_t qk = (node.logical_queue_id != 0ull) ? node.logical_queue_id
                                                             : (0xF000000000000000ull | node.compat_slot);
         node.logical_queue_id = qk;
@@ -176,7 +180,7 @@ SyncPlanResult SyncGraph::solve(const PhysicalQueueTopology& topo) const {
     std::unordered_map<uint64_t, std::vector<size_t>> lq_nodes;
     for (size_t i = 0; i < N; ++i) {
         if (!active[i]) continue;
-        if (nodes_[i].kind != NodeKind::HostSignal) {
+        if (!is_unscheduled_signal(nodes_[i].kind)) {
             lq_nodes[nodes_[i].logical_queue_id].push_back(i);
         }
     }
@@ -246,7 +250,7 @@ SyncPlanResult SyncGraph::solve(const PhysicalQueueTopology& topo) const {
         if (!kv.second.empty()) arm_node(kv.second[0]);
     }
     for (size_t i = 0; i < N; ++i) {
-        if (active[i] && nodes_[i].kind == NodeKind::HostSignal) arm_node(i);
+        if (active[i] && is_unscheduled_signal(nodes_[i].kind)) arm_node(i);
     }
 
     size_t total_active = 0;
@@ -288,7 +292,7 @@ SyncPlanResult SyncGraph::solve(const PhysicalQueueTopology& topo) const {
         res.schedule.push_back({n.node_id, phys_q[idx], need_barrier});
 
         // Advance logical queue head
-        if (n.kind != NodeKind::HostSignal) {
+        if (!is_unscheduled_signal(n.kind)) {
             auto& cur = lq_cursor[n.logical_queue_id];
             cur++;
             const auto& vec = lq_nodes[n.logical_queue_id];
@@ -389,7 +393,7 @@ std::vector<uint64_t> SyncGraph::closure_for_target_frame(uint64_t max_target_fr
     for (size_t i = 0; i < N; ++i) {
         const auto& n = nodes_[i];
         if (n.has_explicit_commit && n.commit_result != 0) continue;
-        if (n.kind != NodeKind::HostSignal) {
+        if (!is_unscheduled_signal(n.kind)) {
             auto& v = lq_order[n.logical_queue_id];
             pos_in_lq[i] = v.size();
             v.push_back(i);
@@ -417,7 +421,7 @@ std::vector<uint64_t> SyncGraph::closure_for_target_frame(uint64_t max_target_fr
         const auto& n = nodes_[idx];
 
         // 1. All preceding nodes on the same logical queue
-        if (n.kind != NodeKind::HostSignal && pos_in_lq[idx] > 0u) {
+        if (!is_unscheduled_signal(n.kind) && pos_in_lq[idx] > 0u) {
             mark(lq_order[n.logical_queue_id][pos_in_lq[idx] - 1u]);
         }
 
@@ -478,7 +482,7 @@ std::vector<SyncDiagnostic> SyncGraph::check_capture_order_deadlocks(const Physi
         }
         total_active++;
         phys_q[i] = topo.map_physical(nodes_[i].logical_queue_id, nodes_[i].compat_slot, nodes_[i].kind);
-        if (nodes_[i].kind != NodeKind::HostSignal) {
+        if (!is_unscheduled_signal(nodes_[i].kind)) {
             pq_nodes[phys_q[i]].push_back(i);
         }
     }
@@ -507,7 +511,7 @@ std::vector<SyncDiagnostic> SyncGraph::check_capture_order_deadlocks(const Physi
     while (progress) {
         progress = false;
         for (size_t i = 0; i < N; ++i) {
-            if (active[i] && !done[i] && nodes_[i].kind == NodeKind::HostSignal && can_run(i)) {
+            if (active[i] && !done[i] && is_unscheduled_signal(nodes_[i].kind) && can_run(i)) {
                 done[i] = 1u;
                 executed++;
                 progress = true;

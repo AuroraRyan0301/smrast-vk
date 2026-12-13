@@ -49,6 +49,8 @@ enum class NodeKind : uint8_t {
     TapCapture        = 4,
     TapReadback       = 5,
     ResourceRetire    = 6,
+    AcquireImage      = 7,
+    Present           = 8,
 };
 
 struct SubmitNode {

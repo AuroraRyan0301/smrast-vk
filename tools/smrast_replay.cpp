@@ -10669,6 +10669,17 @@ struct VkReplayEngine {
                     (void)c.bytes(21);
                     break;
                 }
+                case SMCL_OP_ACQUIRE_SYNC: {
+                    (void)c.bytes(32);
+                    break;
+                }
+                case SMCL_OP_PRESENT_SYNC: {
+                    (void)c.bytes(24);
+                    uint32_t wc = c.u32();
+                    if (!c.ok || wc > (c.len - c.off) / 8u) { c.ok = false; break; }
+                    (void)c.bytes(static_cast<size_t>(wc) * 8u);
+                    break;
+                }
                 case SMCL_OP_SUBMIT_MQ:
                 case SMCL_OP_SUBMIT_MQ_V2: {
                     const bool is_v2 = (op == SMCL_OP_SUBMIT_MQ_V2);
@@ -11909,6 +11920,8 @@ int main(int argc, char** argv) {
                 case SMCL_OP_REGISTER_QUEUE: c.bytes(25); break;
                 case SMCL_OP_SUBMIT_COMMIT: c.bytes(12); break;
             case SMCL_OP_HOST_WAIT_SYNC: c.bytes(21); break;
+            case SMCL_OP_ACQUIRE_SYNC: c.bytes(32); break;
+            case SMCL_OP_PRESENT_SYNC: { c.bytes(24); uint32_t wc = c.u32(); if (!c.ok || wc > (c.len - c.off) / 8u) { c.ok = false; break; } c.bytes(static_cast<size_t>(wc) * 8u); break; }
                 case SMCL_OP_SUBMIT_MQ: {
                     (void)c.u8();
                     uint32_t wc = c.u32(); c.bytes((size_t)wc * 24u);

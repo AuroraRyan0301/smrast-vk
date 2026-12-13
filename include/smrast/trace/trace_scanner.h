@@ -89,6 +89,8 @@ struct TraceScanSummary {
     uint64_t sparse_mq_submits = 0;
     uint64_t host_signals = 0;
     uint64_t host_waits = 0;
+    uint64_t acquire_syncs = 0;
+    uint64_t present_syncs = 0;
     uint64_t semaphores_created = 0;
     uint64_t queues_registered = 0;
     uint64_t decode_errors = 0;

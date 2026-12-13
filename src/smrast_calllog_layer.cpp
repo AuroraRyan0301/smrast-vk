@@ -252,6 +252,8 @@ struct DevData {
     PFN_vkCreateSwapchainKHR CreateSwapchainKHR = nullptr;
     PFN_vkDestroySwapchainKHR DestroySwapchainKHR = nullptr;
     PFN_vkGetSwapchainImagesKHR GetSwapchainImagesKHR = nullptr;
+    PFN_vkAcquireNextImageKHR AcquireNextImageKHR = nullptr;
+    PFN_vkAcquireNextImage2KHR AcquireNextImage2KHR = nullptr;
     PFN_vkQueuePresentKHR QueuePresentKHR = nullptr;
     PFN_vkCreateCommandPool CreateCommandPool = nullptr;
     PFN_vkDestroyCommandPool DestroyCommandPool = nullptr;
@@ -1597,6 +1599,30 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_GetSwapchainImagesKHR(VkDevice d, VkSwa
     return r;
 }
 
+static VKAPI_ATTR VkResult VKAPI_CALL hk_AcquireNextImageKHR(
+    VkDevice d, VkSwapchainKHR sc, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t* pImgIdx) {
+    DevData* dd = get_dev(d);
+    if (!dd || !dd->AcquireNextImageKHR) return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult r = dd->AcquireNextImageKHR(d, sc, timeout, sem, fence, pImgIdx);
+    if (g_sm_calllog_enabled) {
+        sm_calllog_on_acquire_sync((uint64_t)(uintptr_t)sc, pImgIdx ? *pImgIdx : 0u,
+                                   (uint64_t)(uintptr_t)sem, (uint64_t)(uintptr_t)fence, (int32_t)r);
+    }
+    return r;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL hk_AcquireNextImage2KHR(
+    VkDevice d, const VkAcquireNextImageInfoKHR* info, uint32_t* pImgIdx) {
+    DevData* dd = get_dev(d);
+    if (!dd || !dd->AcquireNextImage2KHR) return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult r = dd->AcquireNextImage2KHR(d, info, pImgIdx);
+    if (g_sm_calllog_enabled && info) {
+        sm_calllog_on_acquire_sync((uint64_t)(uintptr_t)info->swapchain, pImgIdx ? *pImgIdx : 0u,
+                                   (uint64_t)(uintptr_t)info->semaphore, (uint64_t)(uintptr_t)info->fence, (int32_t)r);
+    }
+    return r;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL hk_QueuePresentKHR(VkQueue q, const VkPresentInfoKHR* pi) {
     DevData* dd = get_dev(q);
     if (!g_sm_calllog_enabled || !pi || pi->swapchainCount == 0) return dd->QueuePresentKHR(q, pi);
@@ -1624,6 +1650,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_QueuePresentKHR(VkQueue q, const VkPres
     }
 
     VkResult r = dd->QueuePresentKHR(q, pi);
+
+    // Emit canonical binary-semaphore Present sync record (P0-04)
+    {
+        std::vector<uint64_t> wsems;
+        if (pi->waitSemaphoreCount > 0 && pi->pWaitSemaphores) {
+            wsems.reserve(pi->waitSemaphoreCount);
+            for (uint32_t i = 0; i < pi->waitSemaphoreCount; ++i)
+                wsems.push_back((uint64_t)(uintptr_t)pi->pWaitSemaphores[i]);
+        }
+        sm_calllog_on_present_sync((uint64_t)(uintptr_t)q, (uint64_t)(uintptr_t)pi->pSwapchains[0],
+                                   pi->pImageIndices ? pi->pImageIndices[0] : 0u,
+                                   wsems.empty() ? nullptr : wsems.data(), (uint32_t)wsems.size(), (int32_t)r);
+    }
 
     if (dd->lockstep) {
         dd->QueueWaitIdle(q);
@@ -3433,7 +3472,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateDevice(
     LD(DestroyDescriptorUpdateTemplate); LD(DestroyDescriptorUpdateTemplateKHR);
     LD(UpdateDescriptorSetWithTemplate); LD(UpdateDescriptorSetWithTemplateKHR);
     LD(CreateQueryPool); LD(DestroyQueryPool); LD(ResetQueryPool); LD(ResetQueryPoolEXT);
-    LD(CreateSwapchainKHR); LD(DestroySwapchainKHR); LD(GetSwapchainImagesKHR); LD(QueuePresentKHR);
+    LD(CreateSwapchainKHR); LD(DestroySwapchainKHR); LD(GetSwapchainImagesKHR);
+    LD(AcquireNextImageKHR); LD(AcquireNextImage2KHR); LD(QueuePresentKHR);
     LD(CreateCommandPool); LD(DestroyCommandPool); LD(ResetCommandPool);
     LD(AllocateCommandBuffers); LD(FreeCommandBuffers); LD(ResetCommandBuffer);
     LD(BeginCommandBuffer); LD(EndCommandBuffer);
@@ -3715,7 +3755,8 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL smcl_GetDeviceProcAddr(VkDevice d, cons
     HK(DestroyDescriptorUpdateTemplate); HK(DestroyDescriptorUpdateTemplateKHR);
     HK(UpdateDescriptorSetWithTemplate); HK(UpdateDescriptorSetWithTemplateKHR);
     HK(CreateQueryPool); HK(DestroyQueryPool); HK(ResetQueryPool); HK(ResetQueryPoolEXT);
-    HK(CreateSwapchainKHR); HK(DestroySwapchainKHR); HK(GetSwapchainImagesKHR); HK(QueuePresentKHR);
+    HK(CreateSwapchainKHR); HK(DestroySwapchainKHR); HK(GetSwapchainImagesKHR);
+    HK(AcquireNextImageKHR); HK(AcquireNextImage2KHR); HK(QueuePresentKHR);
     HK(DestroyCommandPool); HK(ResetCommandPool);
     HK(AllocateCommandBuffers); HK(FreeCommandBuffers); HK(ResetCommandBuffer);
     HK(BeginCommandBuffer); HK(EndCommandBuffer);

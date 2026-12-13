@@ -2852,6 +2852,75 @@ TEST_CASE("Runtime MQ Reorderer, Incremental O(log N) DAG Tracker & Interval WAR
         CHECK(!smrast::trace::scan_smcl_stream_into_sync_graph(stream.data(), stream.size(), 7ull, g2, sum2));
         CHECK(sum2.decode_errors > 0u);
     }
+
+    SUBCASE("SMCL_OP_ACQUIRE_SYNC & SMCL_OP_PRESENT_SYNC close binary-semaphore WSI chain in SyncGraph") {
+        auto push_u8 = [](std::vector<uint8_t>& v, uint8_t x) { v.push_back(x); };
+        auto push_u32 = [](std::vector<uint8_t>& v, uint32_t x) {
+            uint8_t b[4]; std::memcpy(b, &x, 4); v.insert(v.end(), b, b + 4);
+        };
+        auto push_u64 = [](std::vector<uint8_t>& v, uint64_t x) {
+            uint8_t b[8]; std::memcpy(b, &x, 8); v.insert(v.end(), b, b + 8);
+        };
+        std::vector<uint8_t> stream;
+        push_u64(stream, 0x0031304C434D53ull);
+        push_u64(stream, 1ull);
+        push_u32(stream, 0u); push_u32(stream, 0u); push_u32(stream, 0u);
+
+        // Create two binary semaphores: 0xA001 (acquire->submit) and 0xA002 (submit->present)
+        for (uint64_t sh : {0xA001ull, 0xA002ull}) {
+            push_u8(stream, 0x6Bu); // CREATE_SEMAPHORE
+            push_u64(stream, sh);
+            push_u8(stream, 0u); // binary
+            push_u64(stream, 0ull);
+        }
+        // ACQUIRE_SYNC signals 0xA001
+        push_u8(stream, 0x75u);
+        push_u64(stream, 0x5C01ull); // swapchain
+        push_u32(stream, 0u);       // img_idx
+        push_u64(stream, 0xA001ull); // sem_id
+        push_u64(stream, 0ull);      // fence
+        push_u32(stream, 0u);        // VK_SUCCESS
+
+        // SUBMIT_MQ_V2 waits 0xA001 (binary) and signals 0xA002 (binary)
+        push_u8(stream, 0x72u);
+        push_u64(stream, 100ull); // submit_id
+        push_u64(stream, 0x10ull); // queue_id
+        push_u8(stream, 0u); // compat_slot
+        push_u8(stream, 0u); // flags
+        push_u32(stream, 1u); // wait_cnt
+        push_u64(stream, 0xA001ull); push_u64(stream, 0ull); push_u64(stream, 0x400ull); push_u8(stream, 0u);
+        push_u32(stream, 0u); // cb_cnt
+        push_u32(stream, 1u); // sig_cnt
+        push_u64(stream, 0xA002ull); push_u64(stream, 0ull); push_u64(stream, 0x400ull); push_u8(stream, 0u);
+
+        // PRESENT_SYNC waits 0xA002
+        push_u8(stream, 0x76u);
+        push_u64(stream, 0x10ull);   // queue_id
+        push_u64(stream, 0x5C01ull); // swapchain
+        push_u32(stream, 0u);        // img_idx
+        push_u32(stream, 0u);        // VK_SUCCESS
+        push_u32(stream, 1u);        // wait_cnt
+        push_u64(stream, 0xA002ull);
+
+        smrast::sync::SyncGraph g;
+        smrast::trace::TraceScanSummary sum{};
+        CHECK(smrast::trace::scan_smcl_stream_into_sync_graph(stream.data(), stream.size(), 1ull, g, sum));
+        CHECK_EQ(sum.acquire_syncs, 1u);
+        CHECK_EQ(sum.present_syncs, 1u);
+        auto plan = g.plan_single_queue();
+        CHECK(plan.ok);
+        CHECK_EQ(plan.schedule.size(), 3u); // Acquire -> Submit -> Present
+
+        // Malformed PRESENT_SYNC with absurd wait_cnt must fail closed without OOM
+        std::vector<uint8_t> bad(stream.begin(), stream.begin() + 28);
+        push_u8(bad, 0x76u);
+        push_u64(bad, 1ull); push_u64(bad, 2ull); push_u32(bad, 0u); push_u32(bad, 0u);
+        push_u32(bad, 0x7FFFFFFFu); // huge wait_cnt
+        smrast::sync::SyncGraph gbad;
+        smrast::trace::TraceScanSummary sbad{};
+        CHECK(!smrast::trace::scan_smcl_stream_into_sync_graph(bad.data(), bad.size(), 1ull, gbad, sbad));
+        CHECK(sbad.decode_errors > 0u);
+    }
 }
 
 // ============================================================================

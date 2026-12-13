@@ -469,6 +469,8 @@ struct GlobalPrescan {
                     case SMCL_OP_REGISTER_QUEUE: c.bytes(25); break;
                     case SMCL_OP_SUBMIT_COMMIT: c.bytes(12); break;
                     case SMCL_OP_HOST_WAIT_SYNC: c.bytes(21); break;
+                    case SMCL_OP_ACQUIRE_SYNC: c.bytes(32); break;
+                    case SMCL_OP_PRESENT_SYNC: { c.bytes(24); uint32_t wc = c.u32(); if (!c.ok || wc > (c.len - c.off) / 8u) { c.ok = false; break; } c.bytes(static_cast<size_t>(wc) * 8u); break; }
                     case SMCL_OP_SUBMIT_MQ: {
                         (void)c.u8();
                         uint32_t wc = c.u32(); c.bytes(static_cast<size_t>(wc) * 24u);
@@ -1333,6 +1335,19 @@ struct TraceCompileState {
                 }
                 case SMCL_OP_HOST_WAIT_SYNC: {
                     c.bytes(21);
+                    append_raw(out, c.p + op_start, c.off - op_start);
+                    break;
+                }
+                case SMCL_OP_ACQUIRE_SYNC: {
+                    c.bytes(32);
+                    append_raw(out, c.p + op_start, c.off - op_start);
+                    break;
+                }
+                case SMCL_OP_PRESENT_SYNC: {
+                    c.bytes(24);
+                    uint32_t wc = c.u32();
+                    if (!c.ok || wc > (c.len - c.off) / 8u) { c.ok = false; break; }
+                    c.bytes(static_cast<size_t>(wc) * 8u);
                     append_raw(out, c.p + op_start, c.off - op_start);
                     break;
                 }

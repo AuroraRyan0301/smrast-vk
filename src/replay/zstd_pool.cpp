@@ -299,6 +299,8 @@ void scan_frame_pool_refs(const uint8_t* data, size_t len, std::vector<PrefetchR
             case SMCL_OP_REGISTER_QUEUE: c.skip(25); break;
             case SMCL_OP_SUBMIT_COMMIT: c.skip(12); break;
             case SMCL_OP_HOST_WAIT_SYNC: c.skip(21); break;
+            case SMCL_OP_ACQUIRE_SYNC: c.skip(32); break;
+            case SMCL_OP_PRESENT_SYNC: { c.skip(24); uint32_t wc = c.u32(); c.skip_array(wc, 8u); break; }
             case SMCL_OP_SUBMIT_MQ: {
                 (void)c.u8();
                 uint32_t wc = c.u32(); c.skip_array(wc, 24u);

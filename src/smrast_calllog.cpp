@@ -2193,6 +2193,18 @@ static void dedup_copy_ds_in_pkt(std::vector<uint8_t>& pkt, size_t body_off, SmD
                 append_bytes(out, c.p + op_start, c.off - op_start);
                 break;
             }
+            case SMCL_OP_ACQUIRE_SYNC: {
+                (void)c.bytes(32u);
+                append_bytes(out, c.p + op_start, c.off - op_start);
+                break;
+            }
+            case SMCL_OP_PRESENT_SYNC: {
+                (void)c.bytes(24u);
+                uint32_t wc = c.u32();
+                (void)c.bytes(static_cast<size_t>(wc) * 8u);
+                append_bytes(out, c.p + op_start, c.off - op_start);
+                break;
+            }
             case SMCL_OP_QUEUE_BIND_SPARSE: {
                 flush_copies();
                 uint32_t ic = c.u32();
@@ -4536,6 +4548,43 @@ void sm_calllog_on_host_wait_sync(uint8_t wait_kind, uint64_t obj_id, uint64_t v
     append_u64(dst, obj_id);
     append_u64(dst, value_or_count);
     append_u32(dst, static_cast<uint32_t>(vk_result));
+}
+
+void sm_calllog_on_acquire_sync(uint64_t swapchain_id, uint32_t img_idx, uint64_t sem_id, uint64_t fence_id, int32_t vk_result) {
+    if (!g_sm_calllog_enabled) return;
+    std::lock_guard<std::mutex> lk(g_cl.mtx);
+    std::vector<uint8_t>* dst_p = g_cl.recording ? &g_cl.cur_stream : &g_cl.init_stream;
+    if (!g_cl.recording) {
+        if (g_cl.dirty_mode == DirtyMode::MEMCMP) return;
+        g_cl.init_dirty = true;
+    }
+    auto& dst = *dst_p;
+    append_u8(dst, SMCL_OP_ACQUIRE_SYNC);
+    append_u64(dst, swapchain_id);
+    append_u32(dst, img_idx);
+    append_u64(dst, sem_id);
+    append_u64(dst, fence_id);
+    append_u32(dst, static_cast<uint32_t>(vk_result));
+}
+
+void sm_calllog_on_present_sync(uint64_t queue_id, uint64_t swapchain_id, uint32_t img_idx,
+                                const uint64_t* wait_sems, uint32_t wait_cnt, int32_t vk_result) {
+    if (!g_sm_calllog_enabled) return;
+    std::lock_guard<std::mutex> lk(g_cl.mtx);
+    std::vector<uint8_t>* dst_p = g_cl.recording ? &g_cl.cur_stream : &g_cl.init_stream;
+    if (!g_cl.recording) {
+        if (g_cl.dirty_mode == DirtyMode::MEMCMP) return;
+        g_cl.init_dirty = true;
+    }
+    auto& dst = *dst_p;
+    append_u8(dst, SMCL_OP_PRESENT_SYNC);
+    append_u64(dst, queue_id);
+    append_u64(dst, swapchain_id);
+    append_u32(dst, img_idx);
+    append_u32(dst, static_cast<uint32_t>(vk_result));
+    const uint32_t n = wait_sems ? wait_cnt : 0u;
+    append_u32(dst, n);
+    for (uint32_t i = 0; i < n; ++i) append_u64(dst, wait_sems[i]);
 }
 
 void sm_calllog_emit_submit_mq(uint8_t queue_slot,

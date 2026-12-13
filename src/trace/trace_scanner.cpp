@@ -419,6 +419,51 @@ bool scan_smcl_stream_into_sync_graph(const uint8_t* data, size_t len, uint64_t 
                 if (c.ok) summary.host_waits++;
                 break;
             }
+            case SMCL_OP_ACQUIRE_SYNC: {
+                uint64_t sc_id = c.u64();
+                uint32_t img_idx = c.u32();
+                uint64_t sem_id = c.u64();
+                uint64_t fence_id = c.u64();
+                int32_t vr = c.i32();
+                (void)sc_id; (void)img_idx; (void)fence_id;
+                if (c.ok) {
+                    summary.acquire_syncs++;
+                    if (sem_id != 0ull && (vr == 0 || vr == 1000001003 /* VK_SUBOPTIMAL_KHR */)) {
+                        smrast::sync::SubmitNode n{};
+                        n.frame_id = eff_fid;
+                        n.kind = smrast::sync::NodeKind::AcquireImage;
+                        n.logical_queue_id = 0ull;
+                        n.signals.push_back({graph.current_semaphore(sem_id, false), false, 0ull, 0ull});
+                        graph.add_node(std::move(n));
+                    }
+                }
+                break;
+            }
+            case SMCL_OP_PRESENT_SYNC: {
+                uint64_t qid = c.u64();
+                uint64_t sc_id = c.u64();
+                uint32_t img_idx = c.u32();
+                int32_t vr = c.i32();
+                uint32_t wc = c.u32();
+                (void)sc_id; (void)img_idx; (void)vr;
+                if (!c.ok || wc > c.remaining() / 8u) { c.ok = false; break; }
+                smrast::sync::SubmitNode n{};
+                n.frame_id = eff_fid;
+                n.kind = smrast::sync::NodeKind::Present;
+                n.logical_queue_id = qid;
+                n.waits.reserve(wc);
+                for (uint32_t i = 0; i < wc && c.ok; ++i) {
+                    uint64_t sh = c.u64();
+                    if (c.ok && sh != 0ull) {
+                        n.waits.push_back({graph.current_semaphore(sh, false), false, 0ull, 0ull});
+                    }
+                }
+                if (c.ok) {
+                    summary.present_syncs++;
+                    if (!n.waits.empty()) graph.add_node(std::move(n));
+                }
+                break;
+            }
             case SMCL_OP_SUBMIT_CB_POOL: {
                 c.skip(20u);
                 if (c.ok) {
