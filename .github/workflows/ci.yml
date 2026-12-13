@@ -13,11 +13,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Run GPU-Free Unit Tests (Release)
+      - name: Install SPIR-V Validation Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends glslang-tools spirv-tools
+
+      - name: Run GPU-Free Unit Tests (Release + spirv-val)
         run: make test-unit
 
       - name: Run GPU-Free Unit Tests (ASan + UBSan)
         run: make test-unit-asan
+
+      - name: Run GPU-Free Unit Tests (TSan)
+        run: make test-unit-tsan
 
       - name: Run GPU-Free Unit Tests (Production No-Internal-Knobs Build)
         run: make test-unit-noknobs
