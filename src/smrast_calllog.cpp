@@ -2417,9 +2417,18 @@ static void writer_loop() {
         }
         uint64_t wt0 = cl_now_us();
         size_t disk_bytes = job.pkt.size();
-        bool skip_existing_pool = (job.is_pool && access(job.path.c_str(), F_OK) == 0);
-        FILE* f = skip_existing_pool ? nullptr : fopen(job.path.c_str(), "wb");
-        if (f) {
+        static std::atomic<uint64_t> s_write_tmp_seq{0};
+        bool skip_existing_pool = false;
+        if (job.is_pool) {
+            struct stat pst{};
+            if (stat(job.path.c_str(), &pst) == 0 && S_ISREG(pst.st_mode) && pst.st_size > 0) {
+                skip_existing_pool = true;
+            }
+        }
+        bool write_ok = true;
+        if (!skip_existing_pool) {
+            const uint8_t* out_ptr = job.pkt.data();
+            size_t out_len = job.pkt.size();
             if (job.use_zstd && g_cl.zstd.ready()) {
                 size_t bound = g_cl.zstd.bound(job.pkt.size());
                 if (comp_buf.size() < bound) comp_buf.resize(bound);
@@ -2427,32 +2436,70 @@ static void writer_loop() {
                     ? g_cl.zstd.compress_cctx(cctx, comp_buf.data(), bound, job.pkt.data(), job.pkt.size(), g_cl.zstd.level)
                     : g_cl.zstd.compress(comp_buf.data(), bound, job.pkt.data(), job.pkt.size(), g_cl.zstd.level);
                 if (!g_cl.zstd.is_err(csz)) {
-                    fwrite(comp_buf.data(), 1, csz, f);
-                    disk_bytes = csz;
-                } else {
-                    fwrite(job.pkt.data(), 1, job.pkt.size(), f);
+                    out_ptr = comp_buf.data();
+                    out_len = csz;
                 }
-            } else {
-                fwrite(job.pkt.data(), 1, job.pkt.size(), f);
             }
-            fclose(f);
+            disk_bytes = out_len;
+            const uint64_t seq = s_write_tmp_seq.fetch_add(1u, std::memory_order_relaxed) + 1u;
+            const std::string tmp_path = job.path + ".tmp." + std::to_string((int)getpid()) + "." + std::to_string(seq);
+            FILE* f = fopen(tmp_path.c_str(), "wb");
+            if (!f) {
+                write_ok = false;
+                fprintf(stderr, "[SmCallLog] ERROR: fopen(%s) failed: %s\n", tmp_path.c_str(), strerror(errno));
+            } else {
+                if (out_len > 0u && fwrite(out_ptr, 1, out_len, f) != out_len) {
+                    write_ok = false;
+                    fprintf(stderr, "[SmCallLog] ERROR: short fwrite(%s): %s\n", tmp_path.c_str(), strerror(errno));
+                }
+                if (write_ok && fflush(f) != 0) {
+                    write_ok = false;
+                    fprintf(stderr, "[SmCallLog] ERROR: fflush(%s) failed: %s\n", tmp_path.c_str(), strerror(errno));
+                }
+                if (fclose(f) != 0 && write_ok) {
+                    write_ok = false;
+                    fprintf(stderr, "[SmCallLog] ERROR: fclose(%s) failed: %s\n", tmp_path.c_str(), strerror(errno));
+                }
+                if (write_ok) {
+                    if (rename(tmp_path.c_str(), job.path.c_str()) != 0) {
+                        write_ok = false;
+                        fprintf(stderr, "[SmCallLog] ERROR: rename(%s -> %s) failed: %s\n",
+                                tmp_path.c_str(), job.path.c_str(), strerror(errno));
+                        remove(tmp_path.c_str());
+                    }
+                } else {
+                    remove(tmp_path.c_str());
+                }
+            }
+        }
+        if (!write_ok) {
+            g_cl.capture_errors.fetch_add(1u, std::memory_order_release);
+            g_cl.session_state.store(static_cast<uint8_t>(SmCaptureSessionState::Failed), std::memory_order_release);
         }
         uint64_t write_us = cl_now_us() - wt0;
-        if (job.is_pool) {
+        if (write_ok && job.is_pool) {
             g_cl.pool_disk_bytes.fetch_add(disk_bytes, std::memory_order_relaxed);
-        } else if (!job.is_init && g_cl.index_f) {
+        } else if (write_ok && !job.is_init && g_cl.index_f) {
             std::lock_guard<std::mutex> ilk(g_cl.index_mtx);
             if (g_cl.index_f) {
-                fprintf(g_cl.index_f,
-                        "{\"frame\":%llu,\"gop\":%d,\"raw_b\":%zu,\"disk_b\":%zu,\"delta_b\":%llu,\"draws\":%u,\"dispatches\":%u,\"rp_cnt\":%zu,\"rp_rep\":%u,\"scan_us\":%llu,\"present_us\":%llu,\"write_us\":%llu,\"pool_hits\":%llu,\"pool_misses\":%llu,\"pool_disk_b\":%llu,\"vclock_ns\":%llu,\"aud_start\":%llu,\"aud_cnt\":%u}\n",
-                        (unsigned long long)job.frame_id, (int)job.is_gop, job.pkt.size(), disk_bytes,
-                        (unsigned long long)job.delta_b, job.draws, job.dispatches,
-                        job.rp_cnt, job.rp_rep,
-                        (unsigned long long)job.scan_us, (unsigned long long)job.present_us, (unsigned long long)write_us,
-                        (unsigned long long)job.pool_hits, (unsigned long long)job.pool_misses,
-                        (unsigned long long)g_cl.pool_disk_bytes.load(std::memory_order_relaxed),
-                        (unsigned long long)job.vclock_ns, (unsigned long long)job.aud_start, job.aud_cnt);
-                if ((job.frame_id % 15u) == 0u) fflush(g_cl.index_f);
+                int fn = fprintf(g_cl.index_f,
+                                 "{\"frame\":%llu,\"gop\":%d,\"raw_b\":%zu,\"disk_b\":%zu,\"delta_b\":%llu,\"draws\":%u,\"dispatches\":%u,\"rp_cnt\":%zu,\"rp_rep\":%u,\"scan_us\":%llu,\"present_us\":%llu,\"write_us\":%llu,\"pool_hits\":%llu,\"pool_misses\":%llu,\"pool_disk_b\":%llu,\"vclock_ns\":%llu,\"aud_start\":%llu,\"aud_cnt\":%u}\n",
+                                 (unsigned long long)job.frame_id, (int)job.is_gop, job.pkt.size(), disk_bytes,
+                                 (unsigned long long)job.delta_b, job.draws, job.dispatches,
+                                 job.rp_cnt, job.rp_rep,
+                                 (unsigned long long)job.scan_us, (unsigned long long)job.present_us, (unsigned long long)write_us,
+                                 (unsigned long long)job.pool_hits, (unsigned long long)job.pool_misses,
+                                 (unsigned long long)g_cl.pool_disk_bytes.load(std::memory_order_relaxed),
+                                 (unsigned long long)job.vclock_ns, (unsigned long long)job.aud_start, job.aud_cnt);
+                if (fn < 0 || ferror(g_cl.index_f)) {
+                    g_cl.capture_errors.fetch_add(1u, std::memory_order_release);
+                    g_cl.session_state.store(static_cast<uint8_t>(SmCaptureSessionState::Failed), std::memory_order_release);
+                } else if ((job.frame_id % 15u) == 0u) {
+                    if (fflush(g_cl.index_f) != 0) {
+                        g_cl.capture_errors.fetch_add(1u, std::memory_order_release);
+                        g_cl.session_state.store(static_cast<uint8_t>(SmCaptureSessionState::Failed), std::memory_order_release);
+                    }
+                }
             }
         }
         {

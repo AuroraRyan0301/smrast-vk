@@ -16,16 +16,22 @@ constexpr uint32_t kVkFmtR64Uint = 110u;
 struct LegendKey {
     uint64_t img_id = 0;
     uint32_t aid = 0;
-    bool operator==(const LegendKey& o) const noexcept { return img_id == o.img_id && aid == o.aid; }
+    uint32_t gid = 0;
+    bool operator==(const LegendKey& o) const noexcept {
+        return img_id == o.img_id && aid == o.aid && gid == o.gid;
+    }
 };
 struct LegendKeyHash {
     size_t operator()(const LegendKey& k) const noexcept {
-        return static_cast<size_t>(k.img_id ^ (static_cast<uint64_t>(k.aid) * 0x9E3779B97F4A7C15ull));
+        uint64_t h = k.img_id ^ (static_cast<uint64_t>(k.aid) * 0x9E3779B97F4A7C15ull)
+                              ^ (static_cast<uint64_t>(k.gid) * 0xBF58476D1CE4E5B9ull);
+        return static_cast<size_t>(h);
     }
 };
 struct LegendRec {
     uint32_t px = 0;
     uint32_t aid = 0;
+    uint32_t gid = 0;
     uint64_t hash = 0;
     uint8_t  prov = 0;
 };
@@ -40,22 +46,21 @@ static inline uint8_t prov_to_confidence(uint8_t prov) noexcept {
     }
 }
 
-static void enqueue_plane_bin(AsyncTapWriter& writer,
-                              const std::string& path,
-                              uint64_t fid,
-                              uint32_t att_idx,
-                              uint32_t w,
-                              uint32_t h,
-                              uint32_t vk_fmt,
-                              uint32_t bpp,
-                              const void* payload,
-                              size_t payload_bytes) {
+static AsyncTapWriter::Job make_plane_bin_job(const std::string& path,
+                                              uint64_t fid,
+                                              uint32_t att_idx,
+                                              uint32_t w,
+                                              uint32_t h,
+                                              uint32_t vk_fmt,
+                                              uint32_t bpp,
+                                              const void* payload,
+                                              size_t payload_bytes) {
     SmReplayTapFileHeader hdr{SM_REPLAY_TAP_MAGIC, fid, 0u, att_idx, w, h, vk_fmt, bpp};
     std::vector<uint8_t> hbytes(sizeof(hdr));
     std::memcpy(hbytes.data(), &hdr, sizeof(hdr));
     std::vector<uint8_t> pbytes(payload_bytes);
     if (payload && payload_bytes > 0u) std::memcpy(pbytes.data(), payload, payload_bytes);
-    writer.enqueue_atomic_binary(path, std::move(hbytes), std::move(pbytes));
+    return AsyncTapWriter::make_atomic_binary_job(path, std::move(hbytes), std::move(pbytes));
 }
 
 } // namespace
@@ -64,81 +69,93 @@ void emit_tap_asset_bundle(AsyncTapWriter& writer, const TapBundleEmitInput& in)
     const size_t px_cnt = static_cast<size_t>(in.width) * static_cast<size_t>(in.height);
     if (px_cnt == 0u || in.out_dir.empty()) return;
 
-    char bpath[512];
     char fn_buf[128];
+    auto make_out_path = [&](const char* suffix) -> std::string {
+        std::snprintf(fn_buf, sizeof(fn_buf), "f%06llu_%s",
+                      (unsigned long long)in.frame_id, suffix);
+        return in.out_dir + "/" + fn_buf;
+    };
+
+    std::vector<AsyncTapWriter::Job> tx_planes;
+    tx_planes.reserve(10u);
 
     // 1. Draw-ID plane (R32_UINT)
     if (in.draw_ids) {
-        snprintf(bpath, sizeof(bpath), "%s/f%06llu_gbuf_drawid_fmt98.bin",
-                 in.out_dir.c_str(), (unsigned long long)in.frame_id);
-        enqueue_plane_bin(writer, bpath, in.frame_id, SM_REPLAY_TAP_ATT_DRAWID,
-                          in.width, in.height, kVkFmtR32Uint, 4u, in.draw_ids, px_cnt * sizeof(uint32_t));
+        tx_planes.push_back(make_plane_bin_job(
+            make_out_path("gbuf_drawid_fmt98.bin"), in.frame_id, SM_REPLAY_TAP_ATT_DRAWID,
+            in.width, in.height, kVkFmtR32Uint, 4u, in.draw_ids, px_cnt * sizeof(uint32_t)));
     }
 
     // 2. Asset-ID 64-bit hash plane (R64_UINT)
     if (in.pixel_asset_hashes) {
-        snprintf(bpath, sizeof(bpath), "%s/f%06llu_asset_id_fmt110.bin",
-                 in.out_dir.c_str(), (unsigned long long)in.frame_id);
-        enqueue_plane_bin(writer, bpath, in.frame_id, SM_REPLAY_TAP_ATT_ASSETID,
-                          in.width, in.height, kVkFmtR64Uint, 8u, in.pixel_asset_hashes, px_cnt * sizeof(uint64_t));
+        tx_planes.push_back(make_plane_bin_job(
+            make_out_path("asset_id_fmt110.bin"), in.frame_id, SM_REPLAY_TAP_ATT_ASSETID,
+            in.width, in.height, kVkFmtR64Uint, 8u, in.pixel_asset_hashes, px_cnt * sizeof(uint64_t)));
     }
 
     // 3. Provenance (R8_UINT) + Confidence (R8_UINT) + Canonical Group Ref (R32_UINT)
     if (in.pixel_prov_u8) {
-        snprintf(bpath, sizeof(bpath), "%s/f%06llu_provenance_r8ui.bin",
-                 in.out_dir.c_str(), (unsigned long long)in.frame_id);
-        enqueue_plane_bin(writer, bpath, in.frame_id, SM_REPLAY_TAP_ATT_MASK,
-                          in.width, in.height, kVkFmtR8Uint, 1u, in.pixel_prov_u8, px_cnt);
+        tx_planes.push_back(make_plane_bin_job(
+            make_out_path("provenance_r8ui.bin"), in.frame_id, SM_REPLAY_TAP_ATT_MASK,
+            in.width, in.height, kVkFmtR8Uint, 1u, in.pixel_prov_u8, px_cnt));
 
         std::vector<uint8_t> conf(px_cnt);
         for (size_t i = 0; i < px_cnt; ++i) conf[i] = prov_to_confidence(in.pixel_prov_u8[i]);
-        snprintf(bpath, sizeof(bpath), "%s/f%06llu_confidence_r8ui.bin",
-                 in.out_dir.c_str(), (unsigned long long)in.frame_id);
-        enqueue_plane_bin(writer, bpath, in.frame_id, SM_REPLAY_TAP_ATT_MASK,
-                          in.width, in.height, kVkFmtR8Uint, 1u, conf.data(), px_cnt);
+        tx_planes.push_back(make_plane_bin_job(
+            make_out_path("confidence_r8ui.bin"), in.frame_id, SM_REPLAY_TAP_ATT_MASK,
+            in.width, in.height, kVkFmtR8Uint, 1u, conf.data(), px_cnt));
     }
 
-    if (in.pixel_asset_ids) {
-        snprintf(bpath, sizeof(bpath), "%s/f%06llu_canonical_group_ref.r32ui",
-                 in.out_dir.c_str(), (unsigned long long)in.frame_id);
-        enqueue_plane_bin(writer, bpath, in.frame_id, SM_REPLAY_TAP_ATT_ASSETID,
-                          in.width, in.height, kVkFmtR32Uint, 4u, in.pixel_asset_ids, px_cnt * sizeof(uint32_t));
+    const bool emit_group_plane = (in.pixel_group_ids != nullptr || in.pixel_asset_ids != nullptr);
+    if (emit_group_plane) {
+        if (in.pixel_group_ids) {
+            tx_planes.push_back(make_plane_bin_job(
+                make_out_path("canonical_group_ref.r32ui"), in.frame_id, SM_REPLAY_TAP_ATT_ASSETID,
+                in.width, in.height, kVkFmtR32Uint, 4u, in.pixel_group_ids, px_cnt * sizeof(uint32_t)));
+        } else {
+            // Never silently alias asset_id as canonical_group_id when group IDs were not supplied!
+            std::vector<uint32_t> zeros(px_cnt, 0u);
+            tx_planes.push_back(make_plane_bin_job(
+                make_out_path("canonical_group_ref.r32ui"), in.frame_id, SM_REPLAY_TAP_ATT_ASSETID,
+                in.width, in.height, kVkFmtR32Uint, 4u, zeros.data(), px_cnt * sizeof(uint32_t)));
+        }
     }
 
     // 4. Optional preview PPMs
     if (in.export_previews && in.pixel_asset_hashes && in.pixel_prov_u8) {
-        snprintf(bpath, sizeof(bpath), "%s/f%06llu_asset_id.ppm",
-                 in.out_dir.c_str(), (unsigned long long)in.frame_id);
-        writer.enqueue_entity_ppm(bpath, in.width, in.height,
-                                  std::vector<uint64_t>(in.pixel_asset_hashes, in.pixel_asset_hashes + px_cnt));
-        snprintf(bpath, sizeof(bpath), "%s/f%06llu_asset_prov.ppm",
-                 in.out_dir.c_str(), (unsigned long long)in.frame_id);
-        writer.enqueue_prov_ppm(bpath, in.width, in.height,
-                                std::vector<uint8_t>(in.pixel_prov_u8, in.pixel_prov_u8 + px_cnt));
+        tx_planes.push_back(AsyncTapWriter::make_entity_ppm_job(
+            make_out_path("asset_id.ppm"), in.width, in.height,
+            std::vector<uint64_t>(in.pixel_asset_hashes, in.pixel_asset_hashes + px_cnt)));
+        tx_planes.push_back(AsyncTapWriter::make_prov_ppm_job(
+            make_out_path("asset_prov.ppm"), in.width, in.height,
+            std::vector<uint8_t>(in.pixel_prov_u8, in.pixel_prov_u8 + px_cnt)));
     }
 
-    // 5. O(P) hash-aggregated, deterministically sorted JSON-escaped legend
+    // 5. O(P) hash-aggregated, deterministically sorted JSON-escaped legend (unbounded dynamic string; N14)
     if (in.pixel_prov_u8 && in.pixel_img_ids && in.pixel_asset_ids && in.pixel_asset_hashes) {
         std::unordered_map<LegendKey, LegendRec, LegendKeyHash> agg;
         agg.reserve(512u);
         for (size_t i = 0; i < px_cnt; ++i) {
             if (in.pixel_prov_u8[i] == SM_ASSET_PROV_NONE) continue;
-            auto& lr = agg[{in.pixel_img_ids[i], in.pixel_asset_ids[i]}];
+            const uint32_t gid = in.pixel_group_ids ? in.pixel_group_ids[i] : 0u;
+            auto& lr = agg[{in.pixel_img_ids[i], in.pixel_asset_ids[i], gid}];
             lr.px++;
             lr.aid = in.pixel_asset_ids[i];
+            lr.gid = gid;
             lr.hash = in.pixel_asset_hashes[i];
             lr.prov = in.pixel_prov_u8[i];
         }
         std::vector<std::pair<LegendKey, LegendRec>> rows(agg.begin(), agg.end());
         std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
             if (a.first.img_id != b.first.img_id) return a.first.img_id < b.first.img_id;
-            return a.first.aid < b.first.aid;
+            if (a.first.aid != b.first.aid) return a.first.aid < b.first.aid;
+            return a.first.gid < b.first.gid;
         });
 
         using smrast::common::json_escape;
         std::string lbody;
-        lbody.reserve(rows.size() * 192u);
-        char line_buf[2048];
+        lbody.reserve(rows.size() * 256u);
+        char num_buf[256];
         for (const auto& kv : rows) {
             const uint64_t iid = kv.first.img_id;
             const auto& lr = kv.second;
@@ -156,19 +173,21 @@ void emit_tap_asset_bundle(AsyncTapWriter& writer, const TapBundleEmitInput& in)
             }
             const std::string ep = ae ? json_escape(ae->path) : std::string();
             const std::string eg = ae ? json_escape(ae->group) : std::string();
-            int n = snprintf(line_buf, sizeof(line_buf),
-                             "{\"img\":\"%016llx\",\"px\":%u,\"prov\":%u,\"asset_id\":%u,\"hash\":\"%016llx\",\"fmt\":%u,\"w\":%u,\"h\":%u,\"write_ops\":\"0x%x\",\"path\":\"%s\",\"group\":\"%s\"}\n",
-                             (unsigned long long)iid, lr.px, (unsigned)lr.prov, lr.aid, (unsigned long long)lr.hash,
-                             fmt, iw, ih, wop, ep.c_str(), eg.c_str());
-            if (n > 0) lbody.append(line_buf, static_cast<size_t>(std::min<int>(n, static_cast<int>(sizeof(line_buf)) - 1)));
+            int n = std::snprintf(num_buf, sizeof(num_buf),
+                                  "{\"img\":\"%016llx\",\"px\":%u,\"prov\":%u,\"asset_id\":%u,\"group_id\":%u,\"hash\":\"%016llx\",\"fmt\":%u,\"w\":%u,\"h\":%u,\"write_ops\":\"0x%x\",\"path\":\"",
+                                  (unsigned long long)iid, lr.px, (unsigned)lr.prov, lr.aid, lr.gid,
+                                  (unsigned long long)lr.hash, fmt, iw, ih, wop);
+            if (n > 0) lbody.append(num_buf, static_cast<size_t>(n));
+            lbody.append(ep);
+            lbody.append("\",\"group\":\"");
+            lbody.append(eg);
+            lbody.append("\"}\n");
         }
-        snprintf(bpath, sizeof(bpath), "%s/f%06llu_asset_legend.jsonl",
-                 in.out_dir.c_str(), (unsigned long long)in.frame_id);
-        writer.enqueue_atomic_text(bpath, std::move(lbody));
+        tx_planes.push_back(AsyncTapWriter::make_atomic_text_job(
+            make_out_path("asset_legend.jsonl"), std::move(lbody)));
     }
 
-    // 6. Schema-v2 TapFrameManifest JSON
-    const size_t total_static = in.stats.smas_hit_px + in.stats.static_hash_px;
+    // 6. Schema-v2 TapFrameManifest JSON (honest split metrics, N11; published LAST via FrameTransaction, N14)
     TapFrameManifest man{};
     man.backend = in.backend;
     man.icd_path = in.icd_path;
@@ -181,42 +200,55 @@ void emit_tap_asset_bundle(AsyncTapWriter& writer, const TapBundleEmitInput& in)
     man.metrics.total_pixels = px_cnt;
     man.metrics.foreground_pixels = in.stats.covered_px;
     man.metrics.background_or_sky_pixels = (px_cnt >= in.stats.covered_px) ? (px_cnt - in.stats.covered_px) : 0ull;
-    man.metrics.fingerprint_available_pixels = total_static;
-    man.metrics.candidate_hit_pixels = in.stats.smas_hit_px;
-    man.metrics.unique_candidate_pixels = in.stats.smas_hit_px;
-    man.metrics.verified_asset_pixels = in.stats.smas_hit_px;
-    man.metrics.verified_group_pixels = in.stats.smas_hit_px;
+    man.metrics.fingerprint_available_pixels = in.stats.fingerprint_avail_px;
+    man.metrics.candidate_hit_pixels = in.stats.candidate_hit_px;
+    man.metrics.unique_candidate_pixels = in.stats.unique_candidate_px;
+    man.metrics.verified_asset_pixels = in.stats.verified_asset_px;
+    man.metrics.verified_group_pixels = in.stats.verified_group_px;
     man.metrics.ambiguous_pixels = in.stats.ambiguous_px;
     man.metrics.dynamic_gpu_rt_pixels = in.stats.gpu_rt_px;
+    man.metrics.unsupported_pixels = in.stats.unsupported_px;
     man.metrics.unaccounted_pixels = in.stats.unaccounted_px;
 
-    const auto asset_ev = (in.snapshot.snapshot_format == "none")
-        ? smrast::common::EvidenceClass::SampledFingerprint
-        : smrast::common::EvidenceClass::UniqueFingerprintInSnapshot;
+    smrast::common::EvidenceClass asset_ev = smrast::common::EvidenceClass::SampledFingerprint;
+    if (in.snapshot.snapshot_format != "none") {
+        if (in.stats.ambiguous_px > 0u && in.stats.verified_asset_px == 0u) {
+            asset_ev = smrast::common::EvidenceClass::Ambiguous;
+        } else if (in.stats.verified_asset_px > 0u) {
+            asset_ev = smrast::common::EvidenceClass::UniqueFingerprintInSnapshot;
+        }
+    }
+    smrast::common::EvidenceClass group_ev = smrast::common::EvidenceClass::Unsupported;
+    if (in.stats.verified_group_px > 0u) {
+        group_ev = smrast::common::EvidenceClass::UniqueFingerprintInSnapshot;
+    } else if (in.stats.ambiguous_px > 0u) {
+        group_ev = smrast::common::EvidenceClass::Ambiguous;
+    }
+
     if (in.pixel_asset_hashes) {
-        snprintf(fn_buf, sizeof(fn_buf), "f%06llu_asset_id_fmt110.bin", (unsigned long long)in.frame_id);
+        std::snprintf(fn_buf, sizeof(fn_buf), "f%06llu_asset_id_fmt110.bin", (unsigned long long)in.frame_id);
         man.planes.push_back({"asset_id", fn_buf, "VK_FORMAT_R64_UINT", in.width, in.height, asset_ev});
     }
     if (in.draw_ids) {
-        snprintf(fn_buf, sizeof(fn_buf), "f%06llu_gbuf_drawid_fmt98.bin", (unsigned long long)in.frame_id);
+        std::snprintf(fn_buf, sizeof(fn_buf), "f%06llu_gbuf_drawid_fmt98.bin", (unsigned long long)in.frame_id);
         man.planes.push_back({"draw_id", fn_buf, "VK_FORMAT_R32_UINT", in.width, in.height,
                               smrast::common::EvidenceClass::VerifiedNativeReference});
     }
     if (in.pixel_prov_u8) {
-        snprintf(fn_buf, sizeof(fn_buf), "f%06llu_provenance_r8ui.bin", (unsigned long long)in.frame_id);
+        std::snprintf(fn_buf, sizeof(fn_buf), "f%06llu_provenance_r8ui.bin", (unsigned long long)in.frame_id);
         man.planes.push_back({"provenance", fn_buf, "VK_FORMAT_R8_UINT", in.width, in.height,
                               smrast::common::EvidenceClass::VerifiedNativeReference});
-        snprintf(fn_buf, sizeof(fn_buf), "f%06llu_confidence_r8ui.bin", (unsigned long long)in.frame_id);
+        std::snprintf(fn_buf, sizeof(fn_buf), "f%06llu_confidence_r8ui.bin", (unsigned long long)in.frame_id);
         man.planes.push_back({"confidence", fn_buf, "VK_FORMAT_R8_UINT", in.width, in.height,
                               smrast::common::EvidenceClass::VerifiedNativeReference});
     }
-    if (in.pixel_asset_ids) {
-        snprintf(fn_buf, sizeof(fn_buf), "f%06llu_canonical_group_ref.r32ui", (unsigned long long)in.frame_id);
-        man.planes.push_back({"canonical_group_ref", fn_buf, "VK_FORMAT_R32_UINT", in.width, in.height, asset_ev});
+    if (emit_group_plane) {
+        std::snprintf(fn_buf, sizeof(fn_buf), "f%06llu_canonical_group_ref.r32ui", (unsigned long long)in.frame_id);
+        man.planes.push_back({"canonical_group_ref", fn_buf, "VK_FORMAT_R32_UINT", in.width, in.height, group_ev});
     }
-    snprintf(bpath, sizeof(bpath), "%s/f%06llu_manifest.json",
-             in.out_dir.c_str(), (unsigned long long)in.frame_id);
-    writer.enqueue_atomic_text(bpath, format_tap_frame_manifest_json(man));
+    auto commit_job = AsyncTapWriter::make_atomic_text_job(
+        make_out_path("manifest.json"), format_tap_frame_manifest_json(man));
+    writer.enqueue_frame_transaction(std::move(tx_planes), std::move(commit_job));
 }
 
 void emit_tap_raw_plane(AsyncTapWriter& writer,

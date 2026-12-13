@@ -120,7 +120,11 @@ struct SmReplayTapDrawMeta {
     uint64_t ind_key = 0;
     uint64_t pc_hash = 0;       // hash of bound push constants at draw time
     uint64_t ind_geo_key = 0;   // GPU-readback indirect draw geometry key (indexCount/firstIndex/vertexOffset)
-    uint32_t asset_id = 0;      // Track B: O(1) resolved SMAS01 asset ID (0 = unknown)
+    uint32_t asset_id = 0;      // Track B: O(1) resolved unique SMAS01/SMAS02 asset ID (0 = unknown or ambiguous)
+    uint32_t canonical_group_id = 0; // Track B: O(1) resolved SMAS02 canonical group ID (0 = unknown/cross-group)
+    uint32_t asset_cand_count = 0;   // Track B: candidate count (0=miss, 1=unique, >1=ambiguous asset)
+    uint8_t  asset_evidence = 0u;    // Track B: smrast::common::EvidenceClass numeric value (0=Unsupported..5=Ambiguous)
+    uint8_t  group_evidence = 0u;    // Track B: smrast::common::EvidenceClass numeric value (0=Unsupported..5=Ambiguous)
     uint64_t ib_slice_hash = 0; // Track B: normalized relative IB topology hash (cached once per slice)
     uint64_t asset_group_hash = 0; // Track B: LOD-invariant canonical asset group hash
     uint64_t bound_ds[4]{};     // Track B: bound DescriptorSet IDs (sets 0..3) at draw time for O(1) pixel asset lookup
@@ -234,18 +238,36 @@ enum SmAssetProv : uint8_t {
     SM_ASSET_PROV_AMBIGUOUS   = 5u, // ProvenanceState::Multiple (multi-writer conflict or ambiguous candidates)
 };
 
+// Full lossless SMAS02/SMAS01 lookup tag (N11): never collapses multi-candidate ambiguity into unique asset!
+struct SmAssetLookupTag {
+    uint32_t unique_asset_id = 0u;      // non-zero ONLY when cand_count == 1
+    uint32_t canonical_group_id = 0u;   // non-zero when ALL candidates share ONE verified canonical group
+    uint64_t canonical_group_hash = 0ull;
+    uint32_t cand_count = 0u;           // 0=miss, 1=unique candidate, >1=multi-candidate
+    uint8_t  asset_evidence = 0u;       // EvidenceClass (0=Unsupported, 1=Sampled, 2=UniqueFP, 3=FullDigest, 4=VerifiedNative, 5=Ambiguous)
+    uint8_t  group_evidence = 0u;       // EvidenceClass for canonical_group_id
+    bool     hit = false;               // true when fingerprint exists in snapshot
+};
+
 struct SmReplayTapAssetResolveStats {
-    size_t covered_px        = 0;
-    size_t tex_resolved_px   = 0;
-    size_t smas_hit_px       = 0;
-    size_t geom_hit_px       = 0; // subset of smas_hit_px resolved via exact Mesh IB geometry -> Part/LOD SMAS01
-    size_t rt_inherited_px   = 0; // subset of smas_hit_px inherited across Render-Graph GPU RT / Compute taint
-    size_t static_hash_px    = 0; // static CPU-uploaded texture hash (not yet in SMAS01)
-    size_t gpu_rt_px         = 0; // physically GPU-rendered RenderTarget / StorageImage with no static lineage
-    size_t ambiguous_px      = 0; // ProvenanceState::Multiple (atomic conflict across distinct assets)
-    size_t unaccounted_px    = 0; // fail-closed gap (must be 0)
-    size_t unique_assets     = 0;
-    size_t unique_imgs       = 0;
+    size_t covered_px           = 0;
+    size_t tex_resolved_px      = 0;
+    size_t smas_hit_px          = 0; // unique SMAS asset hits (cand_count == 1)
+    size_t geom_hit_px          = 0; // subset resolved via exact Mesh IB geometry -> Part/LOD SMAS
+    size_t rt_inherited_px      = 0; // subset inherited across Render-Graph GPU RT / Compute taint
+    size_t static_hash_px       = 0; // static CPU-uploaded texture hash (not in snapshot)
+    size_t gpu_rt_px            = 0; // physically GPU-rendered RenderTarget / StorageImage with no static lineage
+    size_t ambiguous_px         = 0; // multi-candidate asset ambiguity or ProvenanceState::Multiple conflict
+    size_t unaccounted_px       = 0; // fail-closed gap (must be 0)
+    // Honest 8-metric counters (N11): strictly separated, never conflated!
+    size_t fingerprint_avail_px = 0; // foreground pixels with a valid static content/IB fingerprint
+    size_t candidate_hit_px     = 0; // foreground pixels matching >=1 candidate in snapshot
+    size_t unique_candidate_px  = 0; // foreground pixels matching exactly 1 candidate in snapshot
+    size_t verified_asset_px    = 0; // foreground pixels with unique candidate AND asset_evidence <= UniqueFingerprintInSnapshot
+    size_t verified_group_px    = 0; // foreground pixels with canonical_group_id > 0 AND group_evidence <= UniqueFingerprintInSnapshot
+    size_t unsupported_px       = 0; // foreground pixels explicitly unsupported
+    size_t unique_assets        = 0;
+    size_t unique_imgs          = 0;
 };
 
 using SmDsImgViewMap = std::unordered_map<uint64_t, std::unordered_map<uint32_t, std::vector<uint64_t>>>;
@@ -266,7 +288,9 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
     std::vector<uint32_t>* opt_out_asset_ids = nullptr,
     std::vector<uint64_t>* opt_out_img_ids = nullptr,
     const std::unordered_map<uint64_t, const uint32_t*>* opt_rt_prov_pixels = nullptr,
-    const SmDsImgViewMap* opt_frame_ds_snaps = nullptr);
+    const SmDsImgViewMap* opt_frame_ds_snaps = nullptr,
+    const std::unordered_map<uint64_t, SmAssetLookupTag>* opt_img_asset_tag = nullptr,
+    std::vector<uint32_t>* opt_out_group_ids = nullptr);
 
 bool sm_replay_tap_write_asset_prov_ppm(const std::string& path,
                                         uint32_t width, uint32_t height,

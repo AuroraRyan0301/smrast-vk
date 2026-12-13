@@ -1529,7 +1529,7 @@ TEST_CASE("smrast_replay_tap: ID-Pass SPIR-V, BlendConstants roundtrip, Auto-ROI
     }
 
     SUBCASE("SMTAP01 binary, pass_map JSON, draws JSONL, and preview PPM writers succeed") {
-        const std::string pfx = "/tmp/smrast_unit_tap_test";
+        const std::string pfx = "/tmp/smrast_unit_tap_test_" + std::to_string((int)getpid());
         std::vector<uint32_t> px(16u, 0xFF804020u);
         SmReplayTapFileHeader hdr{SM_REPLAY_TAP_MAGIC, 42u, 3u, 0u, 4u, 4u, 37u, 4u};
         CHECK(sm_replay_tap_write_bin(pfx + ".bin", hdr, px.data(), px.size() * 4u));
@@ -1584,7 +1584,7 @@ TEST_CASE("smrast_replay_tap: ID-Pass SPIR-V, BlendConstants roundtrip, Auto-ROI
         CHECK_EQ(mask[3], 255u);
 
         // Sky depth == 0.0f zeroes out LOAD_OP_DONT_CARE garbage in GBuffer color preview PPM
-        const std::string spfx = "/tmp/smrast_unit_tap_sky";
+        const std::string spfx = "/tmp/smrast_unit_tap_sky_" + std::to_string((int)getpid());
         uint32_t rgba[4] = {0xFF102030u, 0xFF405060u, 0xFF708090u, 0xFFA0B0C0u};
         float dep[4] = {0.0f, 0.05f, 0.0f, 0.08f};
         CHECK(sm_replay_tap_write_preview_ppm(spfx + ".ppm", 2u, 2u, 37u, 2u, rgba, sizeof(rgba), dep));
@@ -1772,7 +1772,7 @@ TEST_CASE("Track B: O(1) SMAS01 Asset Index & Universal Pixel-Level Asset Proven
         idx.add_tex_hash(h_tight, a_yasuke, (32u << 16u) | 32u);
         idx.add_ib_hash(h_ib16, a_pine, 6u);
 
-        const std::string smas_path = "/tmp/smrast_unit_test.smas";
+        const std::string smas_path = "/tmp/smrast_unit_test_" + std::to_string((int)getpid()) + ".smas";
         REQUIRE(idx.save(smas_path));
 
         SmAssetIndex loaded;
@@ -2594,7 +2594,7 @@ TEST_CASE("Checked Math, JSON Escaping & Unified HW/SW VisibilityProvider Manife
     CHECK(std::fabs(m.metrics.verified_asset_rate() - 0.85) < 1e-9);
     CHECK(std::fabs(m.metrics.ambiguous_rate() - 0.025) < 1e-9);
 
-    const std::string p = "/tmp/smrast_test_manifest_p108.json";
+    const std::string p = "/tmp/smrast_test_manifest_p108_" + std::to_string((int)getpid()) + ".json";
     REQUIRE(write_tap_frame_manifest_json(p, m));
     FILE* f = std::fopen(p.c_str(), "rb");
     REQUIRE(f != nullptr);
@@ -2671,7 +2671,7 @@ TEST_CASE("SMAS02 Zero-Copy Mmap Reader, Bounds & Tamper Rejection (P1-07)") {
     using namespace smrast::common;
 
     // 1. Corrupt / truncated file must fail closed
-    const std::string bad_p = "/tmp/smrast_bad_smas02.bin";
+    const std::string bad_p = "/tmp/smrast_bad_smas02_" + std::to_string((int)getpid()) + ".bin";
     {
         FILE* f = std::fopen(bad_p.c_str(), "wb");
         REQUIRE(f != nullptr);
@@ -2942,37 +2942,53 @@ TEST_CASE("SPIR-V Instrumentation Passes Khronos spirv-val --target-env vulkan1.
     }
 
     auto compile_glsl = [](const std::string& stage, const std::string& src, std::vector<uint32_t>& out_spv) -> bool {
-        const std::string glsl_p = "/tmp/smrast_val_" + stage + "." + stage;
-        const std::string spv_p  = "/tmp/smrast_val_" + stage + ".spv";
+        char tmpl[] = "/tmp/smrast_val_XXXXXX";
+        char* td = mkdtemp(tmpl);
+        if (!td) return false;
+        const std::string dir(td);
+        const std::string glsl_p = dir + "/s." + stage;
+        const std::string spv_p  = dir + "/s.spv";
         FILE* f = std::fopen(glsl_p.c_str(), "wb");
-        if (!f) return false;
+        if (!f) { rmdir(dir.c_str()); return false; }
         std::fwrite(src.data(), 1, src.size(), f);
         std::fclose(f);
-        const std::string cmd = "glslangValidator --target-env vulkan1.3 -V " + glsl_p + " -o " + spv_p + " >/dev/null 2>&1";
-        if (std::system(cmd.c_str()) != 0) return false;
+        const std::string cmd = "glslangValidator --target-env vulkan1.3 -V \"" + glsl_p + "\" -o \"" + spv_p + "\" >/dev/null 2>&1";
+        if (std::system(cmd.c_str()) != 0) {
+            std::remove(glsl_p.c_str()); std::remove(spv_p.c_str()); rmdir(dir.c_str());
+            return false;
+        }
         FILE* sf = std::fopen(spv_p.c_str(), "rb");
-        if (!sf) return false;
+        if (!sf) { std::remove(glsl_p.c_str()); std::remove(spv_p.c_str()); rmdir(dir.c_str()); return false; }
         std::fseek(sf, 0, SEEK_END);
         long sz = std::ftell(sf);
         std::fseek(sf, 0, SEEK_SET);
-        if (sz <= 0 || (sz % 4) != 0) { std::fclose(sf); return false; }
+        if (sz <= 0 || (sz % 4) != 0) {
+            std::fclose(sf); std::remove(glsl_p.c_str()); std::remove(spv_p.c_str()); rmdir(dir.c_str());
+            return false;
+        }
         out_spv.resize(static_cast<size_t>(sz) / 4u);
         bool ok = (std::fread(out_spv.data(), 1, static_cast<size_t>(sz), sf) == static_cast<size_t>(sz));
         std::fclose(sf);
         std::remove(glsl_p.c_str());
         std::remove(spv_p.c_str());
+        rmdir(dir.c_str());
         return ok;
     };
 
     auto run_spirv_val = [](const std::string& tag, const std::vector<uint32_t>& spv) -> bool {
-        const std::string p = "/tmp/smrast_val_patched_" + tag + ".spv";
+        char tmpl[] = "/tmp/smrast_sval_XXXXXX";
+        char* td = mkdtemp(tmpl);
+        if (!td) return false;
+        const std::string dir(td);
+        const std::string p = dir + "/" + tag + ".spv";
         FILE* f = std::fopen(p.c_str(), "wb");
-        if (!f) return false;
+        if (!f) { rmdir(dir.c_str()); return false; }
         std::fwrite(spv.data(), 4, spv.size(), f);
         std::fclose(f);
-        const std::string cmd = "spirv-val --target-env vulkan1.3 " + p;
+        const std::string cmd = "spirv-val --target-env vulkan1.3 \"" + p + "\"";
         const int rc = std::system(cmd.c_str());
         std::remove(p.c_str());
+        rmdir(dir.c_str());
         return rc == 0;
     };
 
@@ -3357,7 +3373,7 @@ TEST_CASE("SMCL Wire & SMAS02 Fault-Injection & Fuzz Hardening (P2-07)") {
     CHECK(rejected > 400u);
 
     // 2. 200 deterministic mutated / truncated SMAS02 binaries -> 100% fail-closed rejection
-    const std::string fuzz_p = "/tmp/smrast_fuzz_smas02.bin";
+    const std::string fuzz_p = "/tmp/smrast_fuzz_smas02_" + std::to_string((int)getpid()) + ".bin";
     uint64_t smas_rejected = 0;
     for (int iter = 0; iter < 200; ++iter) {
         const size_t sz = static_cast<size_t>(next_u64(rng) % 512u);
@@ -3659,6 +3675,154 @@ TEST_CASE("replay modules: BdaRelocator, ImageLayoutTracker, and TapOutputPipeli
             "f000042_manifest.json"
         };
         for (const char* fn : files) std::remove((dir + "/" + fn).c_str());
+        rmdir(dir.c_str());
+    }
+
+    SUBCASE("N11: Same-group multi-candidate ambiguity emits true canonical_group_id and never promotes unique/verified_asset") {
+        // Reproduce Astra join.bin scenario: 2 candidates (asset 3, asset 4) sharing canonical group 2.
+        const uint32_t asset_rgba[4 * 4] = {
+            0u, 0x80000000u, 0u, 0u,
+            0u, 0x80000000u, 0u, 0u,
+            0u, 0u,          0u, 0u,
+            0u, 0x80000000u, 0u, 0u,
+        };
+        const uint32_t draw_ids[4] = {0u, 0u, SM_REPLAY_TAP_NO_DRAW, 0u};
+        SmReplayTapDrawMeta dm{};
+        dm.draw_id = 0u;
+        dm.bound_ds[0] = 0x100ull;
+        std::vector<SmReplayTapDrawMeta> draws = {dm};
+        SmDsImgViewMap ds_views;
+        ds_views[0x100ull][0u] = {0x200ull};
+        std::unordered_map<uint64_t, uint64_t> v2i = {{0x200ull, 0x300ull}};
+        std::unordered_map<uint64_t, uint64_t> img_hash = {{0x300ull, 0x82014132b5d6b34eull}};
+        std::unordered_map<uint64_t, uint32_t> img_aid; // empty (not unique asset!)
+        std::unordered_set<uint64_t> gpu_gen;
+
+        SmAssetLookupTag tag{};
+        tag.hit = true;
+        tag.cand_count = 2u;
+        tag.unique_asset_id = 0u;
+        tag.canonical_group_id = 2u;
+        tag.canonical_group_hash = 0xAABBCCDDEEFF0011ull;
+        tag.asset_evidence = static_cast<uint8_t>(smrast::common::EvidenceClass::Ambiguous);
+        tag.group_evidence = static_cast<uint8_t>(smrast::common::EvidenceClass::UniqueFingerprintInSnapshot);
+        std::unordered_map<uint64_t, SmAssetLookupTag> img_tags = {{0x300ull, tag}};
+
+        std::vector<uint64_t> out_hashes, out_imgs;
+        std::vector<uint8_t> out_prov;
+        std::vector<uint32_t> out_aids, out_gids;
+        auto st = sm_replay_tap_resolve_pixel_assets(
+            2u, 2u, asset_rgba, draw_ids, draws, ds_views, v2i, img_hash, img_aid, gpu_gen,
+            nullptr, out_hashes, &out_prov, &out_aids, &out_imgs, nullptr, nullptr, &img_tags, &out_gids);
+
+        CHECK_EQ(st.covered_px, 3u);
+        CHECK_EQ(st.fingerprint_avail_px, 3u);
+        CHECK_EQ(st.candidate_hit_px, 3u);
+        CHECK_EQ(st.unique_candidate_px, 0u);
+        CHECK_EQ(st.verified_asset_px, 0u);
+        CHECK_EQ(st.verified_group_px, 3u);
+        CHECK_EQ(st.ambiguous_px, 3u);
+        CHECK_EQ(out_gids[0], 2u);
+        CHECK_EQ(out_gids[1], 2u);
+        CHECK_EQ(out_gids[2], 0u);
+        CHECK_EQ(out_gids[3], 2u);
+        CHECK_EQ(out_aids[0], 0u);
+        CHECK_EQ(out_prov[0], SM_ASSET_PROV_AMBIGUOUS);
+    }
+
+    SUBCASE("N14: FrameTransaction withholds manifest on plane failure AND handles >2500B asset paths without JSONL truncation") {
+        char tmpl[] = "/tmp/smrast_n14_XXXXXX";
+        char* td = mkdtemp(tmpl);
+        REQUIRE(td != nullptr);
+        const std::string dir(td);
+
+        SmAssetIndex idx;
+        const std::string long_path = std::string(3000u, 'A') + "/quote\"slash\\end";
+        const uint32_t aid = idx.add_asset(long_path, "grp_long", 0u, 0u);
+        const uint32_t draw_ids[1] = {1u};
+        const uint32_t aids[1] = {aid};
+        const uint32_t gids[1] = {2u};
+        const uint64_t hashes[1] = {0x901ull};
+        const uint8_t prov[1] = {SM_ASSET_PROV_SMAS01};
+
+        smrast::tap::TapBundleEmitInput in{};
+        in.out_dir = dir;
+        in.frame_id = 1u;
+        in.width = 1u;
+        in.height = 1u;
+        in.export_previews = false;
+        in.backend = "hw_vulkan";
+        in.opt_asset_index = &idx;
+        in.draw_ids = draw_ids;
+        in.pixel_asset_hashes = hashes;
+        in.pixel_prov_u8 = prov;
+        in.pixel_asset_ids = aids;
+        in.pixel_group_ids = gids;
+        in.pixel_img_ids = hashes;
+        in.stats.covered_px = 1u;
+        in.stats.fingerprint_avail_px = 1u;
+        in.stats.candidate_hit_px = 1u;
+        in.stats.unique_candidate_px = 1u;
+        in.stats.verified_asset_px = 1u;
+        in.stats.verified_group_px = 1u;
+        in.stats.smas_hit_px = 1u;
+
+        // (a) Happy path: 3000B path written completely without truncation!
+        {
+            smrast::tap::AsyncTapWriter w;
+            w.start();
+            smrast::tap::emit_tap_asset_bundle(w, in);
+            CHECK(w.flush_and_check());
+            w.stop();
+
+            const std::string leg_p = dir + "/f000001_asset_legend.jsonl";
+            FILE* f = std::fopen(leg_p.c_str(), "rb");
+            REQUIRE(f != nullptr);
+            std::fseek(f, 0, SEEK_END);
+            long sz = std::ftell(f);
+            std::fseek(f, 0, SEEK_SET);
+            std::string body((size_t)sz, '\0');
+            CHECK_EQ(std::fread(body.data(), 1, (size_t)sz, f), (size_t)sz);
+            std::fclose(f);
+            CHECK(body.size() > 3050u);
+            CHECK(body.find("\"group\":\"grp_long\"}\n") != std::string::npos);
+            CHECK(body.find("quote\\\"slash\\\\end") != std::string::npos);
+
+            // Verify canonical_group_ref wrote group_id=2 (NOT asset_id=1!)
+            const std::string grp_p = dir + "/f000001_canonical_group_ref.r32ui";
+            FILE* gf = std::fopen(grp_p.c_str(), "rb");
+            REQUIRE(gf != nullptr);
+            SmReplayTapFileHeader ghdr{};
+            uint32_t gval = 0u;
+            CHECK_EQ(std::fread(&ghdr, 1, sizeof(ghdr), gf), sizeof(ghdr));
+            CHECK_EQ(std::fread(&gval, 4, 1, gf), 1u);
+            std::fclose(gf);
+            CHECK_EQ(gval, 2u);
+        }
+
+        // (b) Failure path: pre-create asset_id plane path as a directory -> rollback + NO manifest!
+        in.frame_id = 2u;
+        const std::string blocker = dir + "/f000002_asset_id_fmt110.bin";
+        CHECK_EQ(mkdir(blocker.c_str(), 0700), 0);
+        {
+            smrast::tap::AsyncTapWriter w;
+            w.start();
+            smrast::tap::emit_tap_asset_bundle(w, in);
+            CHECK(!w.flush_and_check());
+            CHECK_EQ(w.error_count(), 1u);
+            w.stop();
+            CHECK(access((dir + "/f000002_manifest.json").c_str(), F_OK) != 0);
+            CHECK(access((dir + "/f000002_gbuf_drawid_fmt98.bin").c_str(), F_OK) != 0);
+        }
+
+        rmdir(blocker.c_str());
+        const char* f1[] = {
+            "f000001_gbuf_drawid_fmt98.bin", "f000001_asset_id_fmt110.bin",
+            "f000001_provenance_r8ui.bin", "f000001_confidence_r8ui.bin",
+            "f000001_canonical_group_ref.r32ui", "f000001_asset_legend.jsonl",
+            "f000001_manifest.json"
+        };
+        for (const char* fn : f1) std::remove((dir + "/" + fn).c_str());
         rmdir(dir.c_str());
     }
 }

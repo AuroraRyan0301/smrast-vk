@@ -32,39 +32,56 @@ constexpr uint32_t kH = 64u;
         }                                                                                      \
     } while (0)
 
+static const std::string& ediff_tmp_dir() {
+    static std::string dir = []() {
+        char tmpl[] = "/tmp/smrast_ediff_XXXXXX";
+        char* r = mkdtemp(tmpl);
+        return r ? std::string(r) : std::string("/tmp");
+    }();
+    return dir;
+}
+
 static bool compile_glsl(const std::string& glsl, const char* stage, std::vector<uint32_t>& out) {
     out.clear();
-    const std::string src_path = std::string("/tmp/smrast_ediff.") + stage;
-    const std::string spv_path = std::string("/tmp/smrast_ediff.") + stage + ".spv";
+    static uint64_t seq = 0;
+    const uint64_t id = ++seq;
+    const std::string src_path = ediff_tmp_dir() + "/s_" + std::to_string(id) + "." + stage;
+    const std::string spv_path = ediff_tmp_dir() + "/s_" + std::to_string(id) + "." + stage + ".spv";
     {
         std::ofstream ofs(src_path, std::ios::binary);
         ofs << glsl;
     }
     const std::string cmd = "glslangValidator --target-env vulkan1.3 -V \"" + src_path + "\" -o \"" + spv_path + "\" >/dev/null 2>&1";
-    if (std::system(cmd.c_str()) != 0) return false;
+    const int rc = std::system(cmd.c_str());
+    std::remove(src_path.c_str());
+    if (rc != 0) { std::remove(spv_path.c_str()); return false; }
     std::ifstream ifs(spv_path, std::ios::binary | std::ios::ate);
-    if (!ifs) return false;
+    if (!ifs) { std::remove(spv_path.c_str()); return false; }
     const auto sz = ifs.tellg();
-    if (sz <= 0 || (sz % 4) != 0) return false;
+    if (sz <= 0 || (sz % 4) != 0) { std::remove(spv_path.c_str()); return false; }
     out.resize(static_cast<size_t>(sz) / 4u);
     ifs.seekg(0);
     ifs.read(reinterpret_cast<char*>(out.data()), sz);
-    return ifs.good();
+    const bool ok = ifs.good();
+    std::remove(spv_path.c_str());
+    return ok;
 }
 
 static bool validate_spirv(const std::vector<uint32_t>& spv, const char* name) {
-    const std::string spv_path = "/tmp/smrast_ediff_patched.spv";
+    static uint64_t seq = 0;
+    const std::string spv_path = ediff_tmp_dir() + "/patched_" + std::to_string(++seq) + ".spv";
     {
         std::ofstream ofs(spv_path, std::ios::binary);
         ofs.write(reinterpret_cast<const char*>(spv.data()), static_cast<std::streamsize>(spv.size() * 4u));
     }
     const std::string cmd = "spirv-val --target-env vulkan1.3 \"" + spv_path + "\" 2>&1";
     FILE* p = popen(cmd.c_str(), "r");
-    if (!p) return false;
+    if (!p) { std::remove(spv_path.c_str()); return false; }
     char buf[512];
     std::string out;
     while (std::fgets(buf, sizeof(buf), p)) out += buf;
     int rc = pclose(p);
+    std::remove(spv_path.c_str());
     if (rc != 0) {
         std::fprintf(stderr, "FAIL [%s]: spirv-val rejected patched SPIR-V:\n%s\n", name, out.c_str());
         return false;

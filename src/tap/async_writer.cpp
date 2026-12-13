@@ -159,9 +159,10 @@ void AsyncTapWriter::enqueue_job(Job&& job) {
         // Fallback synchronous execution if caller did not explicitly call start()
         lk.unlock();
         std::string err;
-        uint64_t bw = 0;
-        if (execute_job(job, files_written_.load(std::memory_order_relaxed) + 1u, err, bw)) {
-            files_written_.fetch_add(1u, std::memory_order_release);
+        uint64_t fw = 0, bw = 0;
+        uint64_t seq = files_written_.load(std::memory_order_relaxed) + 1u;
+        if (execute_job(job, seq, err, fw, bw)) {
+            files_written_.fetch_add(fw, std::memory_order_release);
             bytes_written_.fetch_add(bw, std::memory_order_release);
         } else {
             error_count_.fetch_add(1u, std::memory_order_release);
@@ -182,23 +183,65 @@ void AsyncTapWriter::enqueue_job(Job&& job) {
     cv_not_empty_.notify_one();
 }
 
-void AsyncTapWriter::enqueue_atomic_binary(std::string path, std::vector<uint8_t> header, std::vector<uint8_t> payload) {
+AsyncTapWriter::Job AsyncTapWriter::make_atomic_binary_job(std::string path, std::vector<uint8_t> header, std::vector<uint8_t> payload) {
     Job j{};
     j.kind = JobKind::AtomicBinary;
     j.path = std::move(path);
     j.accounted_bytes = header.size() + payload.size() + 64u;
     j.header = std::move(header);
     j.payload = std::move(payload);
-    enqueue_job(std::move(j));
+    return j;
 }
 
-void AsyncTapWriter::enqueue_atomic_text(std::string path, std::string text) {
+AsyncTapWriter::Job AsyncTapWriter::make_atomic_text_job(std::string path, std::string text) {
     Job j{};
     j.kind = JobKind::AtomicText;
     j.path = std::move(path);
     j.accounted_bytes = text.size() + 64u;
     j.text = std::move(text);
-    enqueue_job(std::move(j));
+    return j;
+}
+
+AsyncTapWriter::Job AsyncTapWriter::make_entity_ppm_job(std::string path, uint32_t w, uint32_t h, std::vector<uint64_t> hashes) {
+    Job j{};
+    j.kind = JobKind::EntityToPpm;
+    j.path = std::move(path);
+    j.w = w;
+    j.h = h;
+    j.accounted_bytes = hashes.size() * sizeof(uint64_t) + 64u;
+    j.hashes = std::move(hashes);
+    return j;
+}
+
+AsyncTapWriter::Job AsyncTapWriter::make_prov_ppm_job(std::string path, uint32_t w, uint32_t h, std::vector<uint8_t> prov) {
+    Job j{};
+    j.kind = JobKind::ProvToPpm;
+    j.path = std::move(path);
+    j.w = w;
+    j.h = h;
+    j.accounted_bytes = prov.size() + 64u;
+    j.payload = std::move(prov);
+    return j;
+}
+
+void AsyncTapWriter::enqueue_frame_transaction(std::vector<Job> data_jobs, Job commit_job) {
+    Job tx{};
+    tx.kind = JobKind::FrameTransaction;
+    tx.path = commit_job.path;
+    size_t total_b = commit_job.accounted_bytes + 64u;
+    for (const auto& dj : data_jobs) total_b += dj.accounted_bytes;
+    tx.accounted_bytes = total_b;
+    tx.tx_planes = std::move(data_jobs);
+    tx.tx_commit.push_back(std::move(commit_job));
+    enqueue_job(std::move(tx));
+}
+
+void AsyncTapWriter::enqueue_atomic_binary(std::string path, std::vector<uint8_t> header, std::vector<uint8_t> payload) {
+    enqueue_job(make_atomic_binary_job(std::move(path), std::move(header), std::move(payload)));
+}
+
+void AsyncTapWriter::enqueue_atomic_text(std::string path, std::string text) {
+    enqueue_job(make_atomic_text_job(std::move(path), std::move(text)));
 }
 
 void AsyncTapWriter::enqueue_ppm_from_rgba(std::string path, uint32_t w, uint32_t h, uint32_t vk_format,
@@ -215,46 +258,35 @@ void AsyncTapWriter::enqueue_ppm_from_rgba(std::string path, uint32_t w, uint32_
 }
 
 void AsyncTapWriter::enqueue_entity_ppm(std::string path, uint32_t w, uint32_t h, std::vector<uint64_t> hashes) {
-    Job j{};
-    j.kind = JobKind::EntityToPpm;
-    j.path = std::move(path);
-    j.w = w;
-    j.h = h;
-    j.accounted_bytes = hashes.size() * sizeof(uint64_t) + 64u;
-    j.hashes = std::move(hashes);
-    enqueue_job(std::move(j));
+    enqueue_job(make_entity_ppm_job(std::move(path), w, h, std::move(hashes)));
 }
 
 void AsyncTapWriter::enqueue_prov_ppm(std::string path, uint32_t w, uint32_t h, std::vector<uint8_t> prov) {
-    Job j{};
-    j.kind = JobKind::ProvToPpm;
-    j.path = std::move(path);
-    j.w = w;
-    j.h = h;
-    j.accounted_bytes = prov.size() + 64u;
-    j.payload = std::move(prov);
-    enqueue_job(std::move(j));
+    enqueue_job(make_prov_ppm_job(std::move(path), w, h, std::move(prov)));
 }
 
-bool AsyncTapWriter::execute_job(const Job& job, uint64_t seq, std::string& err_out, uint64_t& bytes_out) {
+bool AsyncTapWriter::execute_job(const Job& job, uint64_t& seq, std::string& err_out, uint64_t& files_out, uint64_t& bytes_out) {
+    files_out = 0u;
     bytes_out = 0u;
     switch (job.kind) {
         case JobKind::AtomicBinary: {
             if (!write_file_atomic(job.path,
                                    job.header.empty() ? nullptr : job.header.data(), job.header.size(),
                                    job.payload.empty() ? nullptr : job.payload.data(), job.payload.size(),
-                                   seq, err_out)) {
+                                   ++seq, err_out)) {
                 return false;
             }
+            files_out = 1u;
             bytes_out = job.header.size() + job.payload.size();
             return true;
         }
         case JobKind::AtomicText: {
             if (!write_file_atomic(job.path,
                                    reinterpret_cast<const uint8_t*>(job.text.data()), job.text.size(),
-                                   nullptr, 0u, seq, err_out)) {
+                                   nullptr, 0u, ++seq, err_out)) {
                 return false;
             }
+            files_out = 1u;
             bytes_out = job.text.size();
             return true;
         }
@@ -296,9 +328,10 @@ bool AsyncTapWriter::execute_job(const Job& job, uint64_t seq, std::string& err_
             }
             if (!write_file_atomic(job.path,
                                    reinterpret_cast<const uint8_t*>(hdr), (size_t)hlen,
-                                   rgb.data(), rgb.size(), seq, err_out)) {
+                                   rgb.data(), rgb.size(), ++seq, err_out)) {
                 return false;
             }
+            files_out = 1u;
             bytes_out = (size_t)hlen + rgb.size();
             return true;
         }
@@ -313,9 +346,10 @@ bool AsyncTapWriter::execute_job(const Job& job, uint64_t seq, std::string& err_
             }
             if (!write_file_atomic(job.path,
                                    reinterpret_cast<const uint8_t*>(hdr), (size_t)hlen,
-                                   rgb.data(), rgb.size(), seq, err_out)) {
+                                   rgb.data(), rgb.size(), ++seq, err_out)) {
                 return false;
             }
+            files_out = 1u;
             bytes_out = (size_t)hlen + rgb.size();
             return true;
         }
@@ -330,10 +364,44 @@ bool AsyncTapWriter::execute_job(const Job& job, uint64_t seq, std::string& err_
             }
             if (!write_file_atomic(job.path,
                                    reinterpret_cast<const uint8_t*>(hdr), (size_t)hlen,
-                                   rgb.data(), rgb.size(), seq, err_out)) {
+                                   rgb.data(), rgb.size(), ++seq, err_out)) {
                 return false;
             }
+            files_out = 1u;
             bytes_out = (size_t)hlen + rgb.size();
+            return true;
+        }
+        case JobKind::FrameTransaction: {
+            // Two-phase frame commit: write/rename all data planes first; on ANY failure,
+            // unlink every plane written by this transaction and NEVER publish manifest.json.
+            std::vector<std::string> committed_paths;
+            committed_paths.reserve(job.tx_planes.size());
+            uint64_t total_f = 0u, total_b = 0u;
+            for (const auto& pj : job.tx_planes) {
+                uint64_t pf = 0u, pb = 0u;
+                if (!execute_job(pj, seq, err_out, pf, pb)) {
+                    for (const auto& cp : committed_paths) std::remove(cp.c_str());
+                    err_out = "FrameTransaction aborted (rolled back " + std::to_string(committed_paths.size()) +
+                              " planes, manifest withheld): " + err_out;
+                    return false;
+                }
+                committed_paths.push_back(pj.path);
+                total_f += pf;
+                total_b += pb;
+            }
+            for (const auto& cj : job.tx_commit) {
+                uint64_t cf = 0u, cb = 0u;
+                if (!execute_job(cj, seq, err_out, cf, cb)) {
+                    for (const auto& cp : committed_paths) std::remove(cp.c_str());
+                    err_out = "FrameTransaction commit failed (rolled back " + std::to_string(committed_paths.size()) +
+                              " planes): " + err_out;
+                    return false;
+                }
+                total_f += cf;
+                total_b += cb;
+            }
+            files_out = total_f;
+            bytes_out = total_b;
             return true;
         }
     }
@@ -360,10 +428,10 @@ void AsyncTapWriter::worker_loop() {
         cv_space_.notify_one();
 
         std::string err;
-        uint64_t bw = 0;
-        bool ok = execute_job(job, ++seq, err, bw);
+        uint64_t fw = 0, bw = 0;
+        bool ok = execute_job(job, seq, err, fw, bw);
         if (ok) {
-            files_written_.fetch_add(1u, std::memory_order_release);
+            files_written_.fetch_add(fw, std::memory_order_release);
             bytes_written_.fetch_add(bw, std::memory_order_release);
         } else {
             error_count_.fetch_add(1u, std::memory_order_release);

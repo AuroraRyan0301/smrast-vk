@@ -1,27 +1,28 @@
 #version 450
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_EXT_shader_atomic_int64 : require
-// GPU-side Unique-(asset_raw, draw_id) Lock-Free Open-Addressed Reduction Kernel (P2-03).
+// GPU-side Unique-(asset_raw, draw_id) Lock-Free Open-Addressed Reduction Kernel (P2-03 / N12).
 // Single-instruction 64-bit atomicCompSwap on packed (asset_raw << 32 | draw_id):
 // zero SIMT warp spin deadlock, zero data race, bounded 64-probe linear probing.
+// Background detection matches CPU `sm_replay_tap_unpack_id_rgba8` (alpha == 0 -> NO_DRAW)
+// and `sm_replay_tap_resolve_pixel_assets` (w1 == 0 && w3 == 0 -> no provenance).
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, rgba32ui) uniform readonly uimage2D uAssetImg;
 layout(set = 0, binding = 1, rgba8) uniform readonly image2D  uDrawIdImg;
 
-struct TapReduceEntry {
-    uint64_t packed_key; // (uint64_t(asset_raw) << 32) | uint64_t(draw_id); 0xFFFFFFFFFFFFFFFFul == empty
-    uint     px_count;   // atomic pixel count
-    uint     reserved;
-};
-
 layout(std430, set = 0, binding = 2) buffer TapReduceTable {
-    uint total_covered_px;
-    uint unique_entry_count;
-    uint table_overflow_px;
-    uint table_mask; // power-of-two - 1 (e.g. 65535)
-    TapReduceEntry entries[];
+    uint total_covered_px;   // pixels with (has_draw || has_prov)
+    uint unique_entry_count; // unique (asset_raw, draw_id) pairs inserted
+    uint table_overflow_px;  // pixels exceeding 64-probe bound
+    uint table_mask;         // power-of-two - 1 (65535)
+    uint draw_covered_px;    // pixels with DrawID alpha != 0 (exact CPU parity)
+    uint prov_covered_px;    // pixels with non-zero Asset-MRT slot tag (w1 != 0 || w3 != 0)
+    uint reserved0;
+    uint reserved1;
+    uint64_t keys[65536];    // initialized to 0xFFFFFFFFFFFFFFFFul (empty)
+    uint     counts[65536];  // initialized to 0u (exact atomic count, zero off-by-one)
 } uOut;
 
 layout(push_constant) uniform PC {
@@ -44,34 +45,43 @@ void main() {
     uvec2 coord = gl_GlobalInvocationID.xy;
     if (coord.x >= pc.width || coord.y >= pc.height) return;
 
+    uvec4 av = imageLoad(uAssetImg, ivec2(coord));
     vec4 dr = imageLoad(uDrawIdImg, ivec2(coord));
     uvec4 db = uvec4(clamp(floor(dr * 255.0 + 0.5), 0.0, 255.0));
-    uint draw_id = db.r | (db.g << 8) | (db.b << 16) | (db.a << 24);
-    if (draw_id == 0xFFFFFFFFu) return;
 
-    uint asset_raw = imageLoad(uAssetImg, ivec2(coord)).r;
+    bool has_draw = (db.a != 0u);
+    bool has_prov = (av.y != 0u) || (av.w != 0u);
+    if (!has_draw && !has_prov) return;
+
+    uint draw_id = has_draw ? (db.r | (db.g << 8u) | (db.b << 16u)) : 0xFFFFFFFFu;
+    uint asset_raw = (av.y != 0u)
+        ? ((av.y & 0xFFFF0000u) | (av.x & 0xFFFFu))
+        : ((av.w & 0xFFFF0000u) | (av.z & 0xFFFFu));
     uint64_t packed = (uint64_t(asset_raw) << 32) | uint64_t(draw_id);
+
     atomicAdd(uOut.total_covered_px, 1u);
+    if (has_draw) atomicAdd(uOut.draw_covered_px, 1u);
+    if (has_prov) atomicAdd(uOut.prov_covered_px, 1u);
 
     uint mask = uOut.table_mask;
     uint slot = mix32(draw_id ^ (asset_raw * 0x9E3779B9u)) & mask;
 
     for (uint probe = 0u; probe < 64u; ++probe) {
         uint idx = (slot + probe) & mask;
-        uint64_t cur = uOut.entries[idx].packed_key;
+        uint64_t cur = uOut.keys[idx];
         if (cur == packed) {
-            atomicAdd(uOut.entries[idx].px_count, 1u);
+            atomicAdd(uOut.counts[idx], 1u);
             return;
         }
         if (cur == kEmptyKey) {
-            uint64_t prev = atomicCompSwap(uOut.entries[idx].packed_key, kEmptyKey, packed);
+            uint64_t prev = atomicCompSwap(uOut.keys[idx], kEmptyKey, packed);
             if (prev == kEmptyKey) {
-                atomicAdd(uOut.entries[idx].px_count, 1u);
+                atomicAdd(uOut.counts[idx], 1u);
                 atomicAdd(uOut.unique_entry_count, 1u);
                 return;
             }
             if (prev == packed) {
-                atomicAdd(uOut.entries[idx].px_count, 1u);
+                atomicAdd(uOut.counts[idx], 1u);
                 return;
             }
         }

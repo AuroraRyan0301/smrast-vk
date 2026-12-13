@@ -15,12 +15,14 @@
 
 namespace smrast::asset {
 
-inline constexpr uint64_t kSmas02Magic       = 0x0000323053414D53ull; // "SMAS02\0\0"
-inline constexpr uint32_t kSmas02Version     = 2u;
-inline constexpr uint32_t kSmas02HeaderBytes = 160u;
+inline constexpr uint64_t kSmas02Magic          = 0x0000323053414D53ull; // "SMAS02\0\0"
+inline constexpr uint32_t kSmas02Version        = 2u;
+inline constexpr uint32_t kSmas02HeaderBytes    = 160u;
+inline constexpr uint32_t kSmas02FlagFullHeaderSha = 1u;
 
 struct Smas02HeaderInfo {
     uint64_t database_revision = 0;
+    uint32_t flags = 0;
     std::string game_id;
     std::string build_id;
     std::string sha256_hex;
@@ -59,12 +61,15 @@ struct Smas02CandidateView {
 
 struct Smas02LookupResult {
     bool found = false;
-    smrast::common::EvidenceClass evidence = smrast::common::EvidenceClass::Unsupported;
+    smrast::common::EvidenceClass evidence = smrast::common::EvidenceClass::Unsupported;       // asset-level evidence (compat alias)
+    smrast::common::EvidenceClass asset_evidence = smrast::common::EvidenceClass::Unsupported; // exact asset-level evidence
+    smrast::common::EvidenceClass group_evidence = smrast::common::EvidenceClass::Unsupported; // exact canonical-group evidence
     uint32_t cand_start = 0;
     uint32_t cand_count = 0;
     uint32_t canonical_group_id = 0;
     uint64_t canonical_group_hash = 0;
-    uint32_t first_asset_id = 0;
+    uint32_t unique_asset_id = 0; // non-zero ONLY when cand_count == 1
+    uint32_t first_asset_id = 0;  // first candidate asset_id (inspection only; never promoted when cand_count > 1)
     uint32_t meta = 0;
 };
 

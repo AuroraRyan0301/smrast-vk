@@ -119,11 +119,70 @@ def evaluate_ground_truth(gt_path: Path, tap_dirs: list[Path]) -> dict[str, Any]
     }
 
 
+SMTAP01_MAGIC = 0x0031305041544D53  # "SMTAP01\0"
+
+_FMT_BPP = {
+    "VK_FORMAT_R8_UINT": 1,
+    "VK_FORMAT_R32_UINT": 4,
+    "VK_FORMAT_R32_SFLOAT": 4,
+    "VK_FORMAT_R64_UINT": 8,
+    "VK_FORMAT_R16G16B16A16_SFLOAT": 8,
+    "VK_FORMAT_R32G32B32A32_UINT": 16,
+    "VK_FORMAT_R32G32B32A32_SFLOAT": 16,
+}
+
+
+def validate_manifest_planes(mp: Path, data: dict[str, Any]) -> list[str]:
+    """Fail-closed validation that every plane declared in manifest.json exists on disk with valid SMTAP01 header & size."""
+    errs: list[str] = []
+    planes = data.get("planes", [])
+    if not isinstance(planes, list) or len(planes) == 0:
+        return [f"{mp}: manifest declares zero planes"]
+    res = data.get("resolution", [0, 0])
+    man_w = int(res[0]) if isinstance(res, list) and len(res) >= 2 else 0
+    man_h = int(res[1]) if isinstance(res, list) and len(res) >= 2 else 0
+    for pl in planes:
+        rel = str(pl.get("path", ""))
+        pname = str(pl.get("name", "?"))
+        pfmt = str(pl.get("format", ""))
+        pw = int(pl.get("width", man_w))
+        ph = int(pl.get("height", man_h))
+        if not rel:
+            errs.append(f"{mp}: plane {pname} missing path")
+            continue
+        fp = mp.parent / rel
+        if not fp.is_file():
+            errs.append(f"{mp}: missing plane file {rel} ({pname})")
+            continue
+        fsize = fp.stat().st_size
+        if rel.endswith((".bin", ".r32ui")):
+            if fsize < 40:
+                errs.append(f"{mp}: truncated SMTAP01 header in {rel} ({fsize}B)")
+                continue
+            with fp.open("rb") as f:
+                hdr = f.read(40)
+            magic, _fid, _rp, _att, hw, hh, _vkf, bpp = struct.unpack("<QQIIIIII", hdr)
+            if magic != SMTAP01_MAGIC:
+                errs.append(f"{mp}: invalid SMTAP01 magic in {rel} (0x{magic:016x})")
+                continue
+            exp_bpp = _FMT_BPP.get(pfmt, bpp)
+            if hw != pw or hh != ph or bpp == 0 or (exp_bpp and bpp != exp_bpp):
+                errs.append(f"{mp}: header mismatch in {rel}: hdr=({hw}x{hh},bpp={bpp}) vs manifest=({pw}x{ph},{pfmt})")
+                continue
+            exp_sz = 40 + hw * hh * bpp
+            if fsize != exp_sz:
+                errs.append(f"{mp}: size mismatch in {rel}: got {fsize}B expected {exp_sz}B")
+        elif fsize == 0:
+            errs.append(f"{mp}: empty plane file {rel}")
+    return errs
+
+
 def aggregate_manifests(manifest_paths: list[Path]) -> dict[str, Any]:
     by_game: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     by_backend: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     totals: dict[str, int] = defaultdict(int)
     schema_errors: list[str] = []
+    plane_errors: list[str] = []
 
     keys = (
         "total_pixels",
@@ -141,9 +200,14 @@ def aggregate_manifests(manifest_paths: list[Path]) -> dict[str, Any]:
     )
 
     for mp in manifest_paths:
-        data = json.loads(mp.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(mp.read_text(encoding="utf-8"))
+        except Exception as exc:
+            schema_errors.append(f"{mp}: invalid JSON ({exc})")
+            continue
         if data.get("schema_version") != 2:
             schema_errors.append(f"{mp}: schema_version={data.get('schema_version')}")
+        plane_errors.extend(validate_manifest_planes(mp, data))
         backend = str(data.get("backend", "unknown"))
         snap = data.get("snapshot", {})
         game_id = str(snap.get("game_id") or Path(str(data.get("trace_dir", "unknown"))).name)
@@ -176,6 +240,7 @@ def aggregate_manifests(manifest_paths: list[Path]) -> dict[str, Any]:
     return {
         "manifest_count": len(manifest_paths),
         "schema_errors": schema_errors,
+        "plane_errors": plane_errors,
         "overall": rates(totals),
         "by_game": {g: rates(v) for g, v in sorted(by_game.items())},
         "by_backend": {b: rates(v) for b, v in sorted(by_backend.items())},
@@ -192,13 +257,17 @@ def main() -> int:
     ap.add_argument("--max-incorrect-rate", type=float, default=0.0)
     ap.add_argument("--max-unaccounted-rate", type=float, default=0.05)
     ap.add_argument("--min-fingerprint-rate", type=float, default=0.0)
+    ap.add_argument("--require-nonempty-fg", action="store_true", help="Fail gate if foreground_pixels == 0")
     ap.add_argument("--out-json", default="")
     args = ap.parse_args()
 
     tap_dirs = [Path(d) for d in args.tap_dirs]
+    gate_failures: list[str] = []
     manifests: list[Path] = []
     for d in tap_dirs:
-        if d.is_dir():
+        if not d.is_dir():
+            gate_failures.append(f"tap_dir_missing:{d}")
+        else:
             manifests.extend(sorted(d.glob("f*_manifest.json")))
 
     agg = aggregate_manifests(manifests)
@@ -209,16 +278,27 @@ def main() -> int:
         "incorrect_assignment_rate": None,
         "mismatches": [],
     }
-    if args.ground_truth and Path(args.ground_truth).exists():
-        gt_res = evaluate_ground_truth(Path(args.ground_truth), tap_dirs)
+    if args.ground_truth:
+        gt_p = Path(args.ground_truth)
+        if not gt_p.is_file():
+            gate_failures.append(f"ground_truth_missing:{gt_p}")
+        else:
+            gt_res = evaluate_ground_truth(gt_p, tap_dirs)
+            if gt_res["gt_samples_missing"] > 0:
+                gate_failures.append(f"gt_samples_missing={gt_res['gt_samples_missing']}")
+            if gt_res["gt_samples_evaluated"] == 0:
+                gate_failures.append("gt_samples_evaluated=0")
 
-    gate_failures: list[str] = []
     if agg["schema_errors"]:
         gate_failures.append(f"schema_errors={len(agg['schema_errors'])}")
+    if agg["plane_errors"]:
+        gate_failures.append(f"plane_errors={len(agg['plane_errors'])}")
     if agg["manifest_count"] == 0:
         gate_failures.append("no_manifests_found")
     else:
         ov = agg["overall"]
+        if args.require_nonempty_fg and ov["foreground_pixels"] == 0:
+            gate_failures.append("incomplete:foreground_pixels=0")
         if ov["unaccounted_rate"] > args.max_unaccounted_rate:
             gate_failures.append(f"unaccounted_rate {ov['unaccounted_rate']} > {args.max_unaccounted_rate}")
         if ov["fingerprint_available_rate"] < args.min_fingerprint_rate:
@@ -227,17 +307,31 @@ def main() -> int:
         gate_failures.append(f"incorrect_assignment_rate {gt_res['incorrect_assignment_rate']} > {args.max_incorrect_rate}")
 
     ledger: dict[str, Any] = {}
-    if args.smas02_bench and Path(args.smas02_bench).exists():
-        ledger["smas02_bench"] = json.loads(Path(args.smas02_bench).read_text(encoding="utf-8"))
-    if args.hw_vs_sw_json and Path(args.hw_vs_sw_json).exists():
-        ledger["hw_vs_sw_diff"] = json.loads(Path(args.hw_vs_sw_json).read_text(encoding="utf-8"))
+    if args.smas02_bench:
+        bp = Path(args.smas02_bench)
+        if not bp.is_file():
+            gate_failures.append(f"smas02_bench_missing:{bp}")
+        else:
+            ledger["smas02_bench"] = json.loads(bp.read_text(encoding="utf-8"))
+    if args.hw_vs_sw_json:
+        hp = Path(args.hw_vs_sw_json)
+        if not hp.is_file():
+            gate_failures.append(f"hw_vs_sw_json_missing:{hp}")
+        else:
+            ledger["hw_vs_sw_diff"] = json.loads(hp.read_text(encoding="utf-8"))
     if args.regression_jsons:
-        ledger["regression_matrices"] = [
-            json.loads(Path(p).read_text(encoding="utf-8")) for p in args.regression_jsons if Path(p).exists()
-        ]
+        regs = []
+        for p in args.regression_jsons:
+            rp = Path(p)
+            if not rp.is_file():
+                gate_failures.append(f"regression_json_missing:{rp}")
+            else:
+                regs.append(json.loads(rp.read_text(encoding="utf-8")))
+        ledger["regression_matrices"] = regs
 
     report = {
         "quality_gate_passed": len(gate_failures) == 0,
+        "status": "passed" if len(gate_failures) == 0 else "failed_or_incomplete",
         "gate_failures": gate_failures,
         "attribution_quality": agg,
         "ground_truth": gt_res,

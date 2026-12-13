@@ -49,6 +49,7 @@ struct TapBundleEmitInput {
     const uint64_t* pixel_asset_hashes = nullptr;
     const uint8_t*  pixel_prov_u8 = nullptr;
     const uint32_t* pixel_asset_ids = nullptr;
+    const uint32_t* pixel_group_ids = nullptr; // true SMAS02 canonical_group_id (NEVER aliased to asset_id!)
     const uint64_t* pixel_img_ids = nullptr;
     SmReplayTapAssetResolveStats stats{};
 };

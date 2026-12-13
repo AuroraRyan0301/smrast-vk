@@ -618,25 +618,21 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
     std::vector<uint32_t>* opt_out_asset_ids,
     std::vector<uint64_t>* opt_out_img_ids,
     const std::unordered_map<uint64_t, const uint32_t*>* opt_rt_prov_pixels,
-    const SmDsImgViewMap* opt_frame_ds_snaps) {
+    const SmDsImgViewMap* opt_frame_ds_snaps,
+    const std::unordered_map<uint64_t, SmAssetLookupTag>* opt_img_asset_tag,
+    std::vector<uint32_t>* opt_out_group_ids) {
     SmReplayTapAssetResolveStats st{};
     const size_t npix = static_cast<size_t>(width) * height;
     out_asset_hashes.assign(npix, 0ull);
     if (opt_out_prov_u8) opt_out_prov_u8->assign(npix, static_cast<uint8_t>(SM_ASSET_PROV_NONE));
     if (opt_out_asset_ids) opt_out_asset_ids->assign(npix, 0u);
     if (opt_out_img_ids) opt_out_img_ids->assign(npix, 0ull);
+    if (opt_out_group_ids) opt_out_group_ids->assign(npix, 0u);
     if (!asset_rgba32 || npix == 0u) return st;
 
     uint32_t max_did = 0u;
     for (const auto& d : draws) if (d.draw_id > max_did) max_did = d.draw_id;
     std::vector<const SmReplayTapDrawMeta*> draw_lut(max_did + 1u, nullptr);
-    // Exact fail-closed single-bindless-DS invariant for nc==7 single-slot Asset-MRT passes (e.g. UE5 7-MRT BasePass):
-    // if every draw in the frame binds the exact same non-zero descriptor set handle for set `s`,
-    // then `unique_ds[s]` is mathematically exact even without a 2nd DrawID attachment.
-    // Exact fail-closed per-slot snapshot agreement for nc==7 single-slot Asset-MRT passes:
-    // Collect distinct DescriptorSet handles (e.g. mid-frame snapshots of a single global bindless heap)
-    // bound by 7-MRT draws. When a pixel has NO_DRAW, resolve (set, binding, idx) if and only if
-    // EVERY candidate DS snapshot agrees on the exact same non-zero img_id at that slot (otherwise fail closed -> 0).
     std::vector<uint64_t> cand_ds[4];
     bool cand_ds_overflow[4] = {false, false, false, false};
     bool any_7mrt_draws = false;
@@ -657,11 +653,17 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
         }
     }
 
+    auto is_verified_ev = [](uint8_t ev) noexcept -> bool {
+        // smrast::common::EvidenceClass:
+        // 0=Unsupported, 1=SampledFingerprint, 2=UniqueFingerprintInSnapshot,
+        // 3=FullContentDigest, 4=VerifiedNativeReference, 5=Ambiguous
+        return ev == 2u || ev == 3u || ev == 4u;
+    };
+
     struct SlotInfo {
         uint64_t img_id = 0ull;
         uint64_t content_hash = 0ull;
-        uint32_t smas_aid = 0u;
-        uint64_t smas_group_hash = 0ull;
+        SmAssetLookupTag tag{};
         bool     is_gpu_gen = false;
     };
 
@@ -699,12 +701,24 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
         }
         if (resolved_img == 0ull) return s;
         s.img_id = resolved_img;
-        auto ait = img_asset_id.find(s.img_id);
-        if (ait != img_asset_id.end() && ait->second != 0u) {
-            s.smas_aid = ait->second;
-            if (opt_asset_index) {
-                if (const SmAssetEntry* ae = opt_asset_index->get(s.smas_aid)) {
-                    s.smas_group_hash = ae->group_hash ? ae->group_hash : mix64_tap(static_cast<uint64_t>(s.smas_aid));
+        if (opt_img_asset_tag) {
+            auto tit = opt_img_asset_tag->find(s.img_id);
+            if (tit != opt_img_asset_tag->end() && tit->second.hit) {
+                s.tag = tit->second;
+            }
+        }
+        if (!s.tag.hit) {
+            auto ait = img_asset_id.find(s.img_id);
+            if (ait != img_asset_id.end() && ait->second != 0u) {
+                s.tag.hit = true;
+                s.tag.cand_count = 1u;
+                s.tag.unique_asset_id = ait->second;
+                s.tag.asset_evidence = 2u; // UniqueFingerprintInSnapshot (SMAS01 legacy)
+                if (opt_asset_index) {
+                    if (const SmAssetEntry* ae = opt_asset_index->get(s.tag.unique_asset_id)) {
+                        s.tag.canonical_group_hash = ae->group_hash ? ae->group_hash : mix64_tap(static_cast<uint64_t>(s.tag.unique_asset_id));
+                        if (ae->group_hash != 0ull) s.tag.group_evidence = 2u;
+                    }
                 }
             }
         }
@@ -725,10 +739,17 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
     uint32_t last_did = SM_REPLAY_TAP_NO_DRAW;
     uint32_t last_w0 = 0u, last_w1 = 0u, last_w2 = 0u, last_w3 = 0u;
     uint64_t last_out_h = 0ull, last_out_img = 0ull;
-    uint32_t last_out_aid = 0u;
+    uint32_t last_out_aid = 0u, last_out_gid = 0u;
     uint8_t  last_prov = SM_ASSET_PROV_NONE;
     bool     last_tex_ok = false;
     bool     last_geom_hit = false;
+    bool     last_fp_avail = false;
+    bool     last_cand_hit = false;
+    bool     last_uniq_cand = false;
+    bool     last_ver_asset = false;
+    bool     last_ver_group = false;
+    bool     last_ambig = false;
+    bool     last_unsup = false;
     bool     last_cacheable = false;
 
     for (size_t i = 0; i < npix; ++i) {
@@ -745,14 +766,26 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
             if (opt_out_prov_u8) (*opt_out_prov_u8)[i] = last_prov;
             if (opt_out_asset_ids) (*opt_out_asset_ids)[i] = last_out_aid;
             if (opt_out_img_ids) (*opt_out_img_ids)[i] = last_out_img;
+            if (opt_out_group_ids) (*opt_out_group_ids)[i] = last_out_gid;
             if (last_tex_ok) st.tex_resolved_px++;
+            if (last_fp_avail) st.fingerprint_avail_px++;
+            if (last_cand_hit) st.candidate_hit_px++;
+            if (last_uniq_cand) st.unique_candidate_px++;
+            if (last_ver_asset) st.verified_asset_px++;
+            if (last_ver_group) st.verified_group_px++;
+            if (last_unsup) st.unsupported_px++;
             if (last_prov == SM_ASSET_PROV_SMAS01) {
                 st.smas_hit_px++;
                 if (last_geom_hit) st.geom_hit_px++;
+            } else if (last_prov == SM_ASSET_PROV_STATIC_HASH) {
+                st.static_hash_px++;
+            } else if (last_prov == SM_ASSET_PROV_GPU_RT) {
+                st.gpu_rt_px++;
+            } else if (last_prov == SM_ASSET_PROV_AMBIGUOUS || last_ambig) {
+                st.ambiguous_px++;
+            } else {
+                st.unaccounted_px++;
             }
-            else if (last_prov == SM_ASSET_PROV_STATIC_HASH) st.static_hash_px++;
-            else if (last_prov == SM_ASSET_PROV_GPU_RT) st.gpu_rt_px++;
-            else st.unaccounted_px++;
             continue;
         }
 
@@ -760,40 +793,80 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
         SlotInfo s0 = resolve_slot(dm, w0, w1);
         SlotInfo s1 = resolve_slot(dm, w2, w3);
 
-        // Strict deterministic 1:1 provenance priority (ZERO handle-hash faking, ZERO synthetic pair mixing!):
-        //   1. Exact Draw-Level Geometry SMAS01 match (Mesh IB topology -> LODSelector -> Part Entity)
-        //   2. Exact Pixel-Level Texture SMAS01 archive match (slot 0, else slot 1)
-        //   3. Exact CPU CopyBufferToImage / CopyImage static byte content hash (slot 0, else slot 1)
-        //   4. Exact Render-Graph GPU RT / Compute shadow taint inheritance -> SMAS01 (slot 0, else slot 1)
-        //   5. Explicitly proven GPU-generated RenderTarget / StorageImage with no static lineage
-        //   6. Unaccounted (fail-closed)
         uint64_t final_h = 0ull;
         uint32_t final_aid = 0u;
+        uint32_t final_gid = 0u;
         uint64_t final_img = s0.img_id ? s0.img_id : s1.img_id;
         uint8_t  prov = SM_ASSET_PROV_UNACCOUNTED;
         bool     used_rt_prov = false;
         bool     geom_hit = false;
+        bool     fp_avail = false;
+        bool     cand_hit = false;
+        bool     uniq_cand = false;
+        bool     ver_asset = false;
+        bool     ver_group = false;
+        bool     ambig = false;
+        bool     unsup = false;
 
-        if (dm && dm->asset_id != 0u && opt_asset_index) {
-            if (const SmAssetEntry* ae = opt_asset_index->get(dm->asset_id)) {
-                final_h = ae->group_hash ? ae->group_hash : mix64_tap(static_cast<uint64_t>(dm->asset_id));
-                final_aid = dm->asset_id;
-                final_img = s0.img_id ? s0.img_id : s1.img_id;
+        auto apply_tag = [&](const SmAssetLookupTag& tag, uint64_t fallback_hash, uint64_t img_id) {
+            fp_avail = true;
+            cand_hit = true;
+            final_img = img_id;
+            final_gid = tag.canonical_group_id;
+            if (tag.cand_count == 1u && tag.unique_asset_id != 0u) {
+                uniq_cand = true;
+                final_aid = tag.unique_asset_id;
+                final_h = tag.canonical_group_hash ? tag.canonical_group_hash
+                        : (fallback_hash ? fallback_hash : mix64_tap(static_cast<uint64_t>(tag.unique_asset_id)));
+                ver_asset = is_verified_ev(tag.asset_evidence);
+                ver_group = (tag.canonical_group_id != 0u && is_verified_ev(tag.group_evidence));
                 prov = SM_ASSET_PROV_SMAS01;
-                geom_hit = true;
+            } else {
+                // Multi-candidate match (N11): NEVER promote to unique asset or verified_asset!
+                // If all candidates share ONE verified canonical_group_id, emit true group_id & verified_group!
+                ambig = true;
+                final_aid = 0u;
+                final_h = tag.canonical_group_hash ? tag.canonical_group_hash : 0ull;
+                ver_group = (tag.canonical_group_id != 0u && is_verified_ev(tag.group_evidence));
+                prov = SM_ASSET_PROV_AMBIGUOUS;
+            }
+        };
+
+        // 1. Exact Draw-Level Geometry SMAS match (Mesh IB topology -> LODSelector -> Part Entity)
+        if (dm && (dm->asset_cand_count > 0u || dm->asset_id != 0u)) {
+            SmAssetLookupTag dtag{};
+            dtag.hit = true;
+            dtag.cand_count = dm->asset_cand_count ? dm->asset_cand_count : 1u;
+            dtag.unique_asset_id = (dtag.cand_count == 1u) ? dm->asset_id : 0u;
+            dtag.canonical_group_id = dm->canonical_group_id;
+            dtag.canonical_group_hash = dm->asset_group_hash;
+            dtag.asset_evidence = (dtag.cand_count == 1u)
+                ? (dm->asset_cand_count ? dm->asset_evidence : 2u)
+                : 5u;
+            dtag.group_evidence = dm->asset_cand_count ? dm->group_evidence : (dm->canonical_group_id ? 2u : 0u);
+            if (dtag.canonical_group_hash == 0ull && dtag.unique_asset_id != 0u && opt_asset_index) {
+                if (const SmAssetEntry* ae = opt_asset_index->get(dtag.unique_asset_id)) {
+                    dtag.canonical_group_hash = ae->group_hash ? ae->group_hash : mix64_tap(static_cast<uint64_t>(dtag.unique_asset_id));
+                }
+            }
+            if (dtag.unique_asset_id != 0u || dtag.canonical_group_id != 0u || dtag.cand_count > 1u) {
+                apply_tag(dtag, dm->ib_slice_hash, s0.img_id ? s0.img_id : s1.img_id);
+                geom_hit = (prov == SM_ASSET_PROV_SMAS01);
             }
         }
-        if (prov != SM_ASSET_PROV_SMAS01) {
-            if (s0.smas_aid != 0u && s0.smas_group_hash != 0ull) {
-                final_h = s0.smas_group_hash; final_aid = s0.smas_aid; final_img = s0.img_id;
-                prov = SM_ASSET_PROV_SMAS01;
-            } else if (s1.smas_aid != 0u && s1.smas_group_hash != 0ull) {
-                final_h = s1.smas_group_hash; final_aid = s1.smas_aid; final_img = s1.img_id;
-                prov = SM_ASSET_PROV_SMAS01;
+
+        // 2..6. Pixel-Level Texture SMAS match -> Static Hash -> RT Taint Inheritance -> GPU RT -> Unaccounted
+        if (!cand_hit) {
+            if (s0.tag.hit) {
+                apply_tag(s0.tag, s0.content_hash, s0.img_id);
+            } else if (s1.tag.hit) {
+                apply_tag(s1.tag, s1.content_hash, s1.img_id);
             } else if (s0.content_hash != 0ull) {
+                fp_avail = true;
                 final_h = s0.content_hash; final_img = s0.img_id;
                 prov = SM_ASSET_PROV_STATIC_HASH;
             } else if (s1.content_hash != 0ull) {
+                fp_avail = true;
                 final_h = s1.content_hash; final_img = s1.img_id;
                 prov = SM_ASSET_PROV_STATIC_HASH;
             } else if (s0.is_gpu_gen || s1.is_gpu_gen) {
@@ -810,7 +883,9 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
                             if (inh_aid == SM_TAINT_MULTIPLE_SENTINEL) {
                                 final_h = 0ull;
                                 final_aid = 0u;
+                                final_gid = 0u;
                                 final_img = rt_img;
+                                ambig = true;
                                 prov = SM_ASSET_PROV_AMBIGUOUS;
                                 break;
                             }
@@ -820,6 +895,10 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
                                         final_h = ae->group_hash;
                                         final_aid = inh_aid;
                                         final_img = rt_img;
+                                        fp_avail = true;
+                                        cand_hit = true;
+                                        uniq_cand = true;
+                                        ver_asset = true;
                                         prov = SM_ASSET_PROV_SMAS01;
                                         st.rt_inherited_px++;
                                         break;
@@ -833,29 +912,47 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
         }
 
         last_did = did; last_w0 = w0; last_w1 = w1; last_w2 = w2; last_w3 = w3;
-        last_out_h = final_h; last_out_aid = final_aid; last_out_img = final_img;
+        last_out_h = final_h; last_out_aid = final_aid; last_out_gid = final_gid; last_out_img = final_img;
         last_prov = prov;
         last_tex_ok = (s0.img_id != 0ull || s1.img_id != 0ull);
         last_geom_hit = geom_hit;
+        last_fp_avail = fp_avail;
+        last_cand_hit = cand_hit;
+        last_uniq_cand = uniq_cand;
+        last_ver_asset = ver_asset;
+        last_ver_group = ver_group;
+        last_ambig = ambig;
+        last_unsup = unsup;
         last_cacheable = !used_rt_prov;
 
         if (s0.img_id) uniq_imgs.insert(s0.img_id);
         if (s1.img_id) uniq_imgs.insert(s1.img_id);
         if (final_h) uniq_assets.insert(final_h);
         if (last_tex_ok) st.tex_resolved_px++;
+        if (fp_avail) st.fingerprint_avail_px++;
+        if (cand_hit) st.candidate_hit_px++;
+        if (uniq_cand) st.unique_candidate_px++;
+        if (ver_asset) st.verified_asset_px++;
+        if (ver_group) st.verified_group_px++;
+        if (unsup) st.unsupported_px++;
         if (prov == SM_ASSET_PROV_SMAS01) {
             st.smas_hit_px++;
             if (geom_hit) st.geom_hit_px++;
+        } else if (prov == SM_ASSET_PROV_STATIC_HASH) {
+            st.static_hash_px++;
+        } else if (prov == SM_ASSET_PROV_GPU_RT) {
+            st.gpu_rt_px++;
+        } else if (prov == SM_ASSET_PROV_AMBIGUOUS || ambig) {
+            st.ambiguous_px++;
+        } else {
+            st.unaccounted_px++;
         }
-        else if (prov == SM_ASSET_PROV_STATIC_HASH) st.static_hash_px++;
-        else if (prov == SM_ASSET_PROV_GPU_RT) st.gpu_rt_px++;
-        else if (prov == SM_ASSET_PROV_AMBIGUOUS) st.ambiguous_px++;
-        else st.unaccounted_px++;
 
         out_asset_hashes[i] = final_h;
         if (opt_out_prov_u8) (*opt_out_prov_u8)[i] = prov;
         if (opt_out_asset_ids) (*opt_out_asset_ids)[i] = final_aid;
         if (opt_out_img_ids) (*opt_out_img_ids)[i] = final_img;
+        if (opt_out_group_ids) (*opt_out_group_ids)[i] = final_gid;
     }
 
     st.unique_assets = uniq_assets.size();

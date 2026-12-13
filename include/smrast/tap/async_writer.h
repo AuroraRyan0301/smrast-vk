@@ -48,18 +48,16 @@ public:
     // Enqueue 8-bit provenance tag buffer -> false-color PPM conversion + atomic write.
     void enqueue_prov_ppm(std::string path, uint32_t w, uint32_t h, std::vector<uint8_t> prov);
 
-    uint64_t files_written() const noexcept { return files_written_.load(std::memory_order_acquire); }
-    uint64_t bytes_written() const noexcept { return bytes_written_.load(std::memory_order_acquire); }
-    uint64_t error_count() const noexcept { return error_count_.load(std::memory_order_acquire); }
-    std::string last_error() const;
-
-private:
+    // Frame-level atomic transaction (N14): all data_jobs execute & rename BEFORE commit_job (manifest.json).
+    // If ANY data_job fails, every plane already published by this transaction is rolled back (unlinked)
+    // and commit_job is NOT executed, guaranteeing no dangling/incomplete manifest.json is ever published.
     enum class JobKind : uint8_t {
-        AtomicBinary = 0,
-        AtomicText   = 1,
-        RgbaToPpm    = 2,
-        EntityToPpm  = 3,
-        ProvToPpm    = 4,
+        AtomicBinary     = 0,
+        AtomicText       = 1,
+        RgbaToPpm        = 2,
+        EntityToPpm      = 3,
+        ProvToPpm        = 4,
+        FrameTransaction = 5,
     };
 
     struct Job {
@@ -73,11 +71,26 @@ private:
         uint32_t h = 0;
         uint32_t vk_format = 0;
         size_t accounted_bytes = 0;
+        // Populated only when kind == JobKind::FrameTransaction
+        std::vector<Job> tx_planes;
+        std::vector<Job> tx_commit; // 0 or 1 commit file (e.g. manifest.json)
     };
 
+    static Job make_atomic_binary_job(std::string path, std::vector<uint8_t> header, std::vector<uint8_t> payload);
+    static Job make_atomic_text_job(std::string path, std::string text);
+    static Job make_entity_ppm_job(std::string path, uint32_t w, uint32_t h, std::vector<uint64_t> hashes);
+    static Job make_prov_ppm_job(std::string path, uint32_t w, uint32_t h, std::vector<uint8_t> prov);
+    void enqueue_frame_transaction(std::vector<Job> data_jobs, Job commit_job);
+
+    uint64_t files_written() const noexcept { return files_written_.load(std::memory_order_acquire); }
+    uint64_t bytes_written() const noexcept { return bytes_written_.load(std::memory_order_acquire); }
+    uint64_t error_count() const noexcept { return error_count_.load(std::memory_order_acquire); }
+    std::string last_error() const;
+
+private:
     void enqueue_job(Job&& job);
     void worker_loop();
-    bool execute_job(const Job& job, uint64_t seq, std::string& err_out, uint64_t& bytes_out);
+    bool execute_job(const Job& job, uint64_t& seq, std::string& err_out, uint64_t& files_out, uint64_t& bytes_out);
 
     mutable std::mutex mtx_;
     std::condition_variable cv_not_empty_;

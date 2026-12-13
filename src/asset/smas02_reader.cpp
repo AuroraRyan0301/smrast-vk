@@ -179,6 +179,8 @@ bool Smas02MmapIndex::open(const std::string& path, bool verify_sha256, std::str
     }
 
     info_.database_revision = load_le64(base_ + 16);
+    info_.flags             = load_le32(base_ + 24);
+    const uint32_t hdr_pad0 = load_le32(base_ + 28);
     const uint64_t gid_off  = load_le64(base_ + 32);
     const uint32_t gid_len  = load_le32(base_ + 40);
     const uint32_t bid_len  = load_le32(base_ + 44);
@@ -188,6 +190,7 @@ bool Smas02MmapIndex::open(const std::string& path, bool verify_sha256, std::str
     info_.bucket_count      = load_le32(base_ + 64);
     info_.max_probe         = load_le32(base_ + 68);
     info_.candidate_count   = load_le32(base_ + 72);
+    const uint32_t hdr_pad1 = load_le32(base_ + 76);
     assets_off_             = load_le64(base_ + 80);
     groups_off_             = load_le64(base_ + 88);
     buckets_off_            = load_le64(base_ + 96);
@@ -195,6 +198,9 @@ bool Smas02MmapIndex::open(const std::string& path, bool verify_sha256, std::str
     strings_off_            = load_le64(base_ + 112);
     strings_len_            = load_le64(base_ + 120);
 
+    if ((info_.flags & ~kSmas02FlagFullHeaderSha) != 0u || hdr_pad0 != 0u || hdr_pad1 != 0u) {
+        return fail("SMAS02 unsupported header flags or non-zero reserved field");
+    }
     if (info_.bucket_count == 0u || (info_.bucket_count & (info_.bucket_count - 1u)) != 0u) {
         return fail("SMAS02 bucket_count is not a power of two");
     }
@@ -202,30 +208,109 @@ bool Smas02MmapIndex::open(const std::string& path, bool verify_sha256, std::str
         return fail("SMAS02 max_probe exceeds bucket_count");
     }
 
-    auto check_section = [&](uint64_t off, uint64_t cnt, uint64_t stride) -> bool {
-        uint64_t bytes = 0, end = 0;
-        if (!checked_mul_u64(cnt, stride, bytes)) return false;
-        if (!checked_add_u64(off, bytes, end)) return false;
-        return off >= kSmas02HeaderBytes && end <= static_cast<uint64_t>(mapped_len_);
+    // Strict contiguous, non-overlapping section layout verification covering exact file size
+    uint64_t assets_bytes = 0, groups_bytes = 0, buckets_bytes = 0, cands_bytes = 0;
+    uint64_t exp_groups = 0, exp_buckets = 0, exp_cands = 0, exp_strings = 0, exp_end = 0;
+    if (!checked_mul_u64(info_.asset_count, kAssetStride, assets_bytes) ||
+        !checked_mul_u64(info_.group_count, kGroupStride, groups_bytes) ||
+        !checked_mul_u64(info_.bucket_count, kBucketStride, buckets_bytes) ||
+        !checked_mul_u64(info_.candidate_count, kCandStride, cands_bytes) ||
+        assets_off_ != kSmas02HeaderBytes ||
+        !checked_add_u64(assets_off_, assets_bytes, exp_groups) || groups_off_ != exp_groups ||
+        !checked_add_u64(groups_off_, groups_bytes, exp_buckets) || buckets_off_ != exp_buckets ||
+        !checked_add_u64(buckets_off_, buckets_bytes, exp_cands) || cands_off_ != exp_cands ||
+        !checked_add_u64(cands_off_, cands_bytes, exp_strings) || strings_off_ != exp_strings ||
+        !checked_add_u64(strings_off_, strings_len_, exp_end) || exp_end != static_cast<uint64_t>(mapped_len_)) {
+        return fail("SMAS02 section layout non-contiguous, overlapping, or size mismatch");
+    }
+
+    auto valid_str_span = [&](uint64_t off, uint32_t len) -> bool {
+        uint64_t end = 0;
+        return checked_add_u64(off, len, end) && end <= strings_len_;
     };
-    if (!check_section(assets_off_, info_.asset_count, kAssetStride) ||
-        !check_section(groups_off_, info_.group_count, kGroupStride) ||
-        !check_section(buckets_off_, info_.bucket_count, kBucketStride) ||
-        !check_section(cands_off_, info_.candidate_count, kCandStride) ||
-        !check_section(strings_off_, strings_len_, 1ull)) {
-        return fail("SMAS02 section table out of bounds");
+    if (!valid_str_span(gid_off, gid_len) || !valid_str_span(bid_off, bid_len)) {
+        return fail("SMAS02 header game_id/build_id string span out of bounds");
     }
 
     const uint8_t* expected_sha = base_ + 128;
     if (verify_sha256) {
         Sha256Ctx sha;
+        if ((info_.flags & kSmas02FlagFullHeaderSha) != 0u) {
+            sha.update(base_, 128u);
+        }
         sha.update(base_ + kSmas02HeaderBytes, mapped_len_ - kSmas02HeaderBytes);
         uint8_t actual_sha[32]{};
         sha.finish(actual_sha);
         if (std::memcmp(actual_sha, expected_sha, 32u) != 0) {
-            return fail("SMAS02 payload SHA-256 verification failed (corrupt or tampered snapshot)");
+            return fail("SMAS02 SHA-256 verification failed (corrupt or tampered snapshot)");
         }
     }
+
+    // Structural FK, string-span, evidence-range, and probe-chain reachability verification
+    for (uint32_t i = 0; i < info_.group_count; ++i) {
+        const uint8_t* p = base_ + groups_off_ + static_cast<uint64_t>(i) * kGroupStride;
+        const uint32_t gid = load_le32(p + 0);
+        const uint8_t  gev = p[4];
+        const uint64_t noff = load_le64(p + 16);
+        const uint32_t nlen = load_le32(p + 24);
+        const uint32_t mcnt = load_le32(p + 28);
+        if (gid != i + 1u || gev > 5u || !valid_str_span(noff, nlen) || mcnt > info_.asset_count) {
+            return fail("SMAS02 corrupt group record at index " + std::to_string(i));
+        }
+    }
+    for (uint32_t i = 0; i < info_.asset_count; ++i) {
+        const uint8_t* p = base_ + assets_off_ + static_cast<uint64_t>(i) * kAssetStride;
+        const uint32_t aid = load_le32(p + 0);
+        const uint32_t gid = load_le32(p + 4);
+        const uint64_t loff = load_le64(p + 16);
+        const uint32_t llen = load_le32(p + 24);
+        const uint32_t plen = load_le32(p + 28);
+        const uint64_t poff = load_le64(p + 32);
+        const uint8_t  aev = p[40];
+        if (aid != i + 1u || gid > info_.group_count || aev > 5u ||
+            !valid_str_span(loff, llen) || !valid_str_span(poff, plen)) {
+            return fail("SMAS02 corrupt asset record at index " + std::to_string(i));
+        }
+    }
+    for (uint32_t i = 0; i < info_.candidate_count; ++i) {
+        const uint8_t* p = base_ + cands_off_ + static_cast<uint64_t>(i) * kCandStride;
+        const uint32_t aid = load_le32(p + 0);
+        const uint32_t gid = load_le32(p + 4);
+        const uint8_t  cev = p[9];
+        if (aid == 0u || aid > info_.asset_count || gid > info_.group_count || cev > 5u) {
+            return fail("SMAS02 corrupt candidate record at index " + std::to_string(i));
+        }
+    }
+    const uint64_t mask = static_cast<uint64_t>(info_.bucket_count - 1u);
+    for (uint32_t slot = 0; slot < info_.bucket_count; ++slot) {
+        const uint8_t* p = base_ + buckets_off_ + static_cast<uint64_t>(slot) * kBucketStride;
+        const uint64_t bh = load_le64(p + 0);
+        if (bh == 0ull) continue;
+        const uint32_t cstart = load_le32(p + 8);
+        const uint32_t ccnt   = load_le32(p + 12);
+        const uint8_t  kk     = p[16];
+        const uint8_t  aev    = p[17];
+        const uint8_t  gev    = p[18];
+        const uint32_t cgid   = load_le32(p + 24);
+        uint64_t cend = 0;
+        if (ccnt == 0u || !checked_add_u64(cstart, ccnt, cend) || cend > info_.candidate_count ||
+            cgid > info_.group_count || aev > 5u || gev > 5u) {
+            return fail("SMAS02 corrupt bucket metadata at slot " + std::to_string(slot));
+        }
+        const uint64_t home = bucket_slot(bh, kk, mask);
+        const uint64_t dist = (static_cast<uint64_t>(slot) - home) & mask;
+        if (dist > static_cast<uint64_t>(info_.max_probe)) {
+            return fail("SMAS02 bucket exceeds declared max_probe at slot " + std::to_string(slot));
+        }
+        for (uint64_t step = 0; step < dist; ++step) {
+            const uint64_t cur = (home + step) & mask;
+            const uint8_t* cp = base_ + buckets_off_ + cur * kBucketStride;
+            if (load_le64(cp + 0) == 0ull) {
+                return fail("SMAS02 broken probe chain before slot " + std::to_string(slot));
+            }
+        }
+    }
+
     char hex[65]{};
     for (int i = 0; i < 32; ++i) std::snprintf(hex + i * 2, 3, "%02x", expected_sha[i]);
     info_.sha256_hex = hex;
@@ -291,16 +376,40 @@ Smas02LookupResult Smas02MmapIndex::lookup(uint64_t key_hash, SmAssetFingerprint
             res.found              = true;
             res.cand_start         = load_le32(p + 8);
             res.cand_count         = load_le32(p + 12);
-            res.evidence           = static_cast<smrast::common::EvidenceClass>(p[17]);
             res.meta               = load_le32(p + 20);
             res.canonical_group_id = load_le32(p + 24);
+            const auto raw_aev     = static_cast<smrast::common::EvidenceClass>(p[17]);
+            const auto raw_gev     = static_cast<smrast::common::EvidenceClass>(p[18]);
+            if ((info_.flags & kSmas02FlagFullHeaderSha) != 0u) {
+                res.asset_evidence = (res.cand_count > 1u)
+                    ? smrast::common::EvidenceClass::Ambiguous
+                    : raw_aev;
+                res.group_evidence = raw_gev;
+            } else {
+                // Legacy SMAS02 (flags==0): byte 18 was unused padding; never promote multi-candidate to unique asset!
+                if (res.cand_count > 1u) {
+                    res.asset_evidence = smrast::common::EvidenceClass::Ambiguous;
+                    res.group_evidence = (res.canonical_group_id > 0u)
+                        ? raw_aev
+                        : smrast::common::EvidenceClass::Ambiguous;
+                } else {
+                    res.asset_evidence = raw_aev;
+                    res.group_evidence = (res.canonical_group_id > 0u)
+                        ? raw_aev
+                        : smrast::common::EvidenceClass::Unsupported;
+                }
+            }
+            res.evidence = res.asset_evidence;
             if (res.canonical_group_id > 0u) {
                 Smas02GroupView gv{};
                 if (get_group(res.canonical_group_id, gv)) res.canonical_group_hash = gv.canonical_hash;
             }
             if (res.cand_count > 0u) {
                 Smas02CandidateView cv{};
-                if (get_candidate(res.cand_start, cv)) res.first_asset_id = cv.asset_id;
+                if (get_candidate(res.cand_start, cv)) {
+                    res.first_asset_id = cv.asset_id;
+                    if (res.cand_count == 1u) res.unique_asset_id = cv.asset_id;
+                }
             }
             return res;
         }
