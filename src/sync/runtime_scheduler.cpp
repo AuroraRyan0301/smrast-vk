@@ -374,37 +374,31 @@ void IntervalHazardTracker::clear() {
 void IntervalHazardTracker::record_read(uint64_t mem_id, uint64_t off, uint64_t len, uint8_t lane, uint64_t lane_seq) {
     if (len == 0ull || lane >= 3u || lane_seq == 0ull) return;
     if (len > UINT64_MAX - off) return;
-    const uint64_t hi = off + len;
-    auto& ivs = mem_reads_[mem_id];
-    // Merge with existing identical/overlapping interval if small, else append & coalesce periodically
-    for (auto& iv : ivs) {
-        if (iv.lo == off && iv.hi == hi) {
-            if (lane_seq > iv.lane_seq[lane]) iv.lane_seq[lane] = lane_seq;
-            return;
+    const uint64_t new_lo = off;
+    const uint64_t new_hi = off + len;
+    auto& m = mem_reads_[mem_id];
+    uint64_t merged_lo = new_lo;
+    uint64_t merged_hi = new_hi;
+    uint64_t merged_seq[3] = {0ull, 0ull, 0ull};
+    merged_seq[lane] = lane_seq;
+
+    auto it = m.lower_bound(new_lo);
+    if (it != m.begin()) {
+        auto prev = std::prev(it);
+        if (prev->second.hi >= new_lo) it = prev;
+    }
+    while (it != m.end() && it->first <= merged_hi) {
+        if (it->first < merged_lo) merged_lo = it->first;
+        if (it->second.hi > merged_hi) merged_hi = it->second.hi;
+        for (int l = 0; l < 3; ++l) {
+            if (it->second.lane_seq[l] > merged_seq[l]) merged_seq[l] = it->second.lane_seq[l];
         }
+        it = m.erase(it);
     }
     ReadIv r{};
-    r.lo = off;
-    r.hi = hi;
-    r.lane_seq[lane] = lane_seq;
-    ivs.push_back(r);
-    if (ivs.size() > 256u) {
-        // Bound per-memory interval list by coalescing adjacent/overlapping ranges conservatively
-        std::sort(ivs.begin(), ivs.end(), [](const ReadIv& a, const ReadIv& b) { return a.lo < b.lo; });
-        std::vector<ReadIv> merged;
-        merged.reserve(64u);
-        for (const auto& iv : ivs) {
-            if (!merged.empty() && iv.lo <= merged.back().hi) {
-                if (iv.hi > merged.back().hi) merged.back().hi = iv.hi;
-                for (int l = 0; l < 3; ++l) {
-                    if (iv.lane_seq[l] > merged.back().lane_seq[l]) merged.back().lane_seq[l] = iv.lane_seq[l];
-                }
-            } else {
-                merged.push_back(iv);
-            }
-        }
-        ivs.swap(merged);
-    }
+    r.hi = merged_hi;
+    for (int l = 0; l < 3; ++l) r.lane_seq[l] = merged_seq[l];
+    m.emplace(merged_lo, r);
 }
 
 void IntervalHazardTracker::record_opaque_read(uint8_t lane, uint64_t lane_seq) {
@@ -417,14 +411,20 @@ void IntervalHazardTracker::query_war(const std::vector<MemSpan>& spans, uint64_
     for (int l = 0; l < 3; ++l) out_lane_seq[l] = opaque_lane_seq_[l];
     for (const auto& sp : spans) {
         if (sp.len == 0ull || sp.len > UINT64_MAX - sp.off) continue;
-        auto it = mem_reads_.find(sp.mem_id);
-        if (it == mem_reads_.end()) continue;
+        auto mit = mem_reads_.find(sp.mem_id);
+        if (mit == mem_reads_.end() || mit->second.empty()) continue;
+        const auto& m = mit->second;
         const uint64_t slo = sp.off;
         const uint64_t shi = sp.off + sp.len;
-        for (const auto& iv : it->second) {
-            if (iv.lo < shi && slo < iv.hi) {
+        auto it = m.lower_bound(slo);
+        if (it != m.begin()) {
+            auto prev = std::prev(it);
+            if (prev->second.hi > slo) it = prev;
+        }
+        for (; it != m.end() && it->first < shi; ++it) {
+            if (it->second.hi > slo) {
                 for (int l = 0; l < 3; ++l) {
-                    if (iv.lane_seq[l] > out_lane_seq[l]) out_lane_seq[l] = iv.lane_seq[l];
+                    if (it->second.lane_seq[l] > out_lane_seq[l]) out_lane_seq[l] = it->second.lane_seq[l];
                 }
             }
         }
@@ -436,16 +436,17 @@ void IntervalHazardTracker::retire_completed(const uint64_t completed_lane_seq[3
         if (opaque_lane_seq_[l] <= completed_lane_seq[l]) opaque_lane_seq_[l] = 0ull;
     }
     for (auto mit = mem_reads_.begin(); mit != mem_reads_.end(); ) {
-        auto& ivs = mit->second;
-        ivs.erase(std::remove_if(ivs.begin(), ivs.end(), [&](ReadIv& iv) {
+        auto& m = mit->second;
+        for (auto it = m.begin(); it != m.end(); ) {
             bool any_live = false;
             for (int l = 0; l < 3; ++l) {
-                if (iv.lane_seq[l] <= completed_lane_seq[l]) iv.lane_seq[l] = 0ull;
+                if (it->second.lane_seq[l] <= completed_lane_seq[l]) it->second.lane_seq[l] = 0ull;
                 else any_live = true;
             }
-            return !any_live;
-        }), ivs.end());
-        if (ivs.empty()) mit = mem_reads_.erase(mit);
+            if (!any_live) it = m.erase(it);
+            else ++it;
+        }
+        if (m.empty()) mit = mem_reads_.erase(mit);
         else ++mit;
     }
 }

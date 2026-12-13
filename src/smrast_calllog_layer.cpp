@@ -1954,35 +1954,35 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_WaitSemaphoresKHR(VkDevice d, const VkS
 
 static VKAPI_ATTR VkResult VKAPI_CALL hk_SignalSemaphore(VkDevice d, const VkSemaphoreSignalInfo* si) {
     DevData* dd = get_dev(d);
-    if (g_sm_calllog_enabled && dd->mq_mode && si && si->semaphore && si->value > 0) {
-        std::lock_guard<std::mutex> lk(dd->submit_mtx);
-        if (dd->sem_is_timeline.count((uint64_t)(uintptr_t)si->semaphore)) {
-            sm_calllog_on_host_signal_sem(si->semaphore, si->value);
-        }
-    }
     VkResult r = dd->SignalSemaphore(d, si);
-    if (r == VK_SUCCESS && g_sm_calllog_enabled && !dd->mq_mode && si && si->semaphore && si->value > 0) {
+    if (r == VK_SUCCESS && g_sm_calllog_enabled && si && si->semaphore && si->value > 0) {
         std::lock_guard<std::mutex> lk(dd->submit_mtx);
         uint64_t sh = (uint64_t)(uintptr_t)si->semaphore;
-        if (si->value > dd->sem_val[sh]) dd->sem_val[sh] = si->value;
-        flush_ready_submits_locked(dd);
+        if (dd->mq_mode) {
+            if (dd->sem_is_timeline.count(sh)) {
+                sm_calllog_on_host_signal_sem(si->semaphore, si->value);
+            }
+        } else {
+            if (si->value > dd->sem_val[sh]) dd->sem_val[sh] = si->value;
+            flush_ready_submits_locked(dd);
+        }
     }
     return r;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL hk_SignalSemaphoreKHR(VkDevice d, const VkSemaphoreSignalInfo* si) {
     DevData* dd = get_dev(d);
-    if (g_sm_calllog_enabled && dd->mq_mode && si && si->semaphore && si->value > 0) {
-        std::lock_guard<std::mutex> lk(dd->submit_mtx);
-        if (dd->sem_is_timeline.count((uint64_t)(uintptr_t)si->semaphore)) {
-            sm_calllog_on_host_signal_sem(si->semaphore, si->value);
-        }
-    }
     VkResult r = dd->SignalSemaphoreKHR(d, si);
-    if (r == VK_SUCCESS && g_sm_calllog_enabled && !dd->mq_mode && si && si->semaphore && si->value > 0) {
+    if (r == VK_SUCCESS && g_sm_calllog_enabled && si && si->semaphore && si->value > 0) {
         std::lock_guard<std::mutex> lk(dd->submit_mtx);
         uint64_t sh = (uint64_t)(uintptr_t)si->semaphore;
-        if (si->value > dd->sem_val[sh]) dd->sem_val[sh] = si->value;
-        flush_ready_submits_locked(dd);
+        if (dd->mq_mode) {
+            if (dd->sem_is_timeline.count(sh)) {
+                sm_calllog_on_host_signal_sem(si->semaphore, si->value);
+            }
+        } else {
+            if (si->value > dd->sem_val[sh]) dd->sem_val[sh] = si->value;
+            flush_ready_submits_locked(dd);
+        }
     }
     return r;
 }

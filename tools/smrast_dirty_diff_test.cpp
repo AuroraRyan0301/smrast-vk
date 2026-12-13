@@ -28,7 +28,7 @@
 
 namespace {
 
-static constexpr size_t kRingSize  = 256u * 1024u; // 64 pages
+static constexpr size_t kRingSize  = 768u * 1024u; // 3x 256 KiB writewatch blocks (192 pages; verifies N04 untouched initial blocks!)
 static constexpr size_t kTransSize =  64u * 1024u; // 16 pages
 static constexpr uint64_t kMemRing  = 0x1111000011110000ull;
 static constexpr uint64_t kMemTrans = 0x2222000022220000ull;
@@ -158,10 +158,12 @@ static int run_child_capture(const std::string& mode, const std::string& out_dir
     sm_calllog_on_unmap_memory((VkDeviceMemory)(uintptr_t)kMemRing);
     sm_calllog_on_unmap_memory((VkDeviceMemory)(uintptr_t)kMemTrans);
     sm_calllog_shutdown();
+    const uint64_t cap_errs = sm_calllog_capture_errors();
+    const SmCaptureSessionState st = sm_calllog_session_state();
 
     munmap(ring, kRingSize);
     munmap(trans, kTransSize);
-    return 0;
+    return (cap_errs == 0u && st == SmCaptureSessionState::Closed) ? 0 : 2;
 }
 
 static bool replay_stream_mem(const uint8_t* data, size_t len, bool is_init,

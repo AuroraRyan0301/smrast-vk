@@ -138,10 +138,32 @@ SyncPlanResult SyncGraph::solve(const PhysicalQueueTopology& topo) const {
         }
     }
 
-    // Check cross-frame future wait statistics
+    // Check cross-frame future wait statistics in strict O(N log N) using sorted suffix minima
+    // (eliminates O(N^2) linear producer scan; P2-02).
+    struct ProdSuffix {
+        uint64_t val = 0;
+        uint64_t min_seq = UINT64_MAX;
+        uint64_t min_frame = UINT64_MAX;
+    };
+    std::unordered_map<ObjectKey, std::vector<ProdSuffix>, ObjectKeyHash> tl_prod_suffix;
+    tl_prod_suffix.reserve(tl_producers.size());
     for (auto& kv : tl_producers) {
-        std::sort(kv.second.begin(), kv.second.end(),
-                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        auto& v = kv.second;
+        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first < b.first;
+            return a.second.capture_seq < b.second.capture_seq;
+        });
+        std::vector<ProdSuffix> suf(v.size());
+        uint64_t cur_min_seq = UINT64_MAX;
+        uint64_t cur_min_frame = UINT64_MAX;
+        for (size_t k = v.size(); k-- > 0u; ) {
+            if (v[k].second.capture_seq < cur_min_seq) {
+                cur_min_seq = v[k].second.capture_seq;
+                cur_min_frame = v[k].second.frame_id;
+            }
+            suf[k] = {v[k].first, cur_min_seq, cur_min_frame};
+        }
+        tl_prod_suffix.emplace(kv.first, std::move(suf));
     }
     for (size_t i = 0; i < N; ++i) {
         if (!active[i]) continue;
@@ -150,18 +172,14 @@ SyncPlanResult SyncGraph::solve(const PhysicalQueueTopology& topo) const {
             if (!w.is_timeline) continue;
             auto it = sem_initial_values_.find(w.sem);
             if (it != sem_initial_values_.end() && it->second >= w.value) continue;
-            auto pit = tl_producers.find(w.sem);
-            if (pit == tl_producers.end()) continue;
-            uint64_t min_prod_seq = UINT64_MAX;
-            uint64_t min_prod_frame = UINT64_MAX;
-            for (const auto& pr : pit->second) {
-                if (pr.first >= w.value) {
-                    if (pr.second.capture_seq < min_prod_seq) {
-                        min_prod_seq = pr.second.capture_seq;
-                        min_prod_frame = pr.second.frame_id;
-                    }
-                }
-            }
+            auto pit = tl_prod_suffix.find(w.sem);
+            if (pit == tl_prod_suffix.end() || pit->second.empty()) continue;
+            const auto& suf = pit->second;
+            auto lb = std::lower_bound(suf.begin(), suf.end(), w.value,
+                                       [](const ProdSuffix& ps, uint64_t target) { return ps.val < target; });
+            if (lb == suf.end()) continue;
+            const uint64_t min_prod_seq = lb->min_seq;
+            const uint64_t min_prod_frame = lb->min_frame;
             if (min_prod_seq > n.capture_seq && min_prod_seq != UINT64_MAX) {
                 res.cross_frame_future_waits++;
                 if (min_prod_frame > n.frame_id) {

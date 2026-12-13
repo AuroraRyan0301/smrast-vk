@@ -3825,4 +3825,41 @@ TEST_CASE("replay modules: BdaRelocator, ImageLayoutTracker, and TapOutputPipeli
         for (const char* fn : f1) std::remove((dir + "/" + fn).c_str());
         rmdir(dir.c_str());
     }
+
+    SUBCASE("N02: Early HOST_SIGNAL_SEM arriving when pending_count==0 satisfies subsequent WAIT") {
+        smrast::sync::PendingMqReorderQueue q;
+        q.on_create_semaphore(88ull, true, 0ull);
+        std::vector<smrast::sync::BufferedMqSubmit> ready;
+        // Host signal arrives BEFORE any pending waiter exists!
+        q.on_host_signal(88ull, 5ull, ready);
+        CHECK_EQ(ready.size(), 0u);
+        CHECK_EQ(q.pending_count(), 0u);
+
+        smrast::sync::BufferedMqSubmit sub{};
+        sub.frame_id = 1u;
+        sub.qslot = 0u;
+        sub.waits.push_back({88ull, 5ull, 1ull, 1u});
+        q.enqueue_or_dispatch(std::move(sub), ready);
+        CHECK_EQ(ready.size(), 1u);
+        CHECK_EQ(q.pending_count(), 0u);
+    }
+
+    SUBCASE("P2-02: IntervalHazardTracker O(log K) disjoint interval merge, query & retire") {
+        smrast::sync::IntervalHazardTracker tr;
+        tr.record_read(10ull, 0ull, 4096ull, 0u, 11ull);
+        tr.record_read(10ull, 2048ull, 4096ull, 1u, 22ull);
+        tr.record_read(10ull, 65536ull, 4096ull, 2u, 33ull);
+        uint64_t out[3]{};
+        tr.query_war({{10ull, 1000ull, 500ull}}, out);
+        CHECK_EQ(out[0], 11ull);
+        CHECK_EQ(out[1], 22ull);
+        CHECK_EQ(out[2], 0ull);
+        uint64_t done[3] = {11ull, 22ull, 0ull};
+        tr.retire_completed(done);
+        tr.query_war({{10ull, 1000ull, 500ull}}, out);
+        CHECK_EQ(out[0], 0ull);
+        CHECK_EQ(out[1], 0ull);
+        tr.query_war({{10ull, 66000ull, 16ull}}, out);
+        CHECK_EQ(out[2], 33ull);
+    }
 }

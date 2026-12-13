@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <memory>
 #include <queue>
 #include <string>
@@ -165,11 +166,11 @@ public:
 
 private:
     struct ReadIv {
-        uint64_t lo = 0;
         uint64_t hi = 0;
         uint64_t lane_seq[3]{};
     };
-    std::unordered_map<uint64_t, std::vector<ReadIv>> mem_reads_;
+    // Disjoint sorted intervals keyed by `lo` (O(log K) insert, merge & query; P2-02)
+    std::unordered_map<uint64_t, std::map<uint64_t, ReadIv>> mem_reads_;
     uint64_t opaque_lane_seq_[3]{};
 };
 

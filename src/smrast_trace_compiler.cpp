@@ -1360,21 +1360,25 @@ struct TraceCompileState {
                     uint64_t submit_id = c.u64(), queue_id = c.u64();
                     uint8_t qslot = c.u8(), flags = c.u8();
                     uint32_t wc = c.u32();
+                    if (!c.ok || static_cast<size_t>(wc) > (c.len - c.off) / 25u) { c.ok = false; break; }
                     std::vector<SmClSemOpV2> waits(wc);
                     for (uint32_t i = 0; i < wc && c.ok; ++i) {
                         waits[i].sem_id = c.u64(); waits[i].value = c.u64(); waits[i].stage_mask = c.u64(); waits[i].is_timeline = c.u8();
                     }
                     uint32_t cc = c.u32();
+                    if (!c.ok || static_cast<size_t>(cc) > (c.len - c.off) / 20u) { c.ok = false; break; }
                     std::vector<RewrittenCb> cbs(cc);
                     for (uint32_t i = 0; i < cc && c.ok; ++i) {
                         uint64_t h0 = c.u64(), h1 = c.u64(); uint32_t rlen = c.u32();
                         cbs[i] = maybe_rewrite_cb(h0, h1, rlen);
                     }
                     uint32_t sc = c.u32();
+                    if (!c.ok || static_cast<size_t>(sc) > (c.len - c.off) / 25u) { c.ok = false; break; }
                     std::vector<SmClSemOpV2> sigs(sc);
                     for (uint32_t i = 0; i < sc && c.ok; ++i) {
                         sigs[i].sem_id = c.u64(); sigs[i].value = c.u64(); sigs[i].stage_mask = c.u64(); sigs[i].is_timeline = c.u8();
                     }
+                    if (!c.ok) break;
                     submits_in++;
                     bool all_waits_satisfied = true;
                     for (const auto& w : waits) {

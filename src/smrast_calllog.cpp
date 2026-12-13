@@ -24,6 +24,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #ifdef __linux__
+#include <sys/uio.h>
 #include <linux/fs.h>
 #include <linux/userfaultfd.h>
 #ifndef UFFD_USER_MODE_ONLY
@@ -171,9 +172,41 @@ struct ClPageGeom {
     }
 };
 
-static inline const ClPageGeom& cl_page_geom() {
-    static const ClPageGeom g{};
-    return g;
+// Pre-initialized at load time BEFORE sigaction(SIGSEGV): 100% async-signal-safe read-only access (N06).
+static const ClPageGeom g_cl_page_geom{};
+
+static inline const ClPageGeom& cl_page_geom() noexcept {
+    return g_cl_page_geom;
+}
+
+// Single-Copy Submit Cut helper (N06): copies mapped application memory ONCE into a frozen
+// immutable snapshot buffer so writeback, diffing, XOR encoding, and shadow updates all observe
+// the exact same byte version (never double-reading live host_ptr).
+#if defined(__SANITIZE_THREAD__)
+__attribute__((no_sanitize("thread")))
+static inline void cl_snapshot_copy_fallback_unsan(uint8_t* dst, const uint8_t* src, size_t n) {
+    volatile const uint8_t* vsrc = src;
+    for (size_t i = 0u; i < n; ++i) dst[i] = vsrc[i];
+}
+#endif
+
+static inline void cl_snapshot_copy(uint8_t* dst, const uint8_t* src, size_t n, bool is_device_local) {
+    if (n == 0u) return;
+    if (is_device_local) {
+        cl_copy_wc_streaming(dst, src, n);
+        return;
+    }
+#if defined(__SANITIZE_THREAD__)
+#ifdef __linux__
+    struct iovec loc{dst, n};
+    struct iovec rem{const_cast<uint8_t*>(src), n};
+    ssize_t got = process_vm_readv(getpid(), &loc, 1, &rem, 1, 0);
+    if (got == static_cast<ssize_t>(n)) return;
+#endif
+    cl_snapshot_copy_fallback_unsan(dst, src, n);
+#else
+    std::memcpy(dst, src, n);
+#endif
 }
 
 // =============================================================================
@@ -324,7 +357,9 @@ static int ww_register_slab(uintptr_t page_lo, uintptr_t page_hi) {
         s.dirty_bytes = (uint8_t*)calloc(npages, 1u);
         s.dirty_list = (uint32_t*)calloc(npages, sizeof(uint32_t));
         s.dirty_cnt.store(0u, std::memory_order_relaxed);
-        s.overflow.store(0u, std::memory_order_relaxed);
+        // N04: Force initial full-slab baseline capture on first harvest so pre-existing
+        // non-zero pages present before ww_register_slab() are never missed!
+        s.overflow.store(1u, std::memory_order_release);
         s.snap_lock.store(0u, std::memory_order_relaxed);
         s.snap_owner.store(0u, std::memory_order_relaxed);
         s.spin_fallbacks.store(0u, std::memory_order_relaxed);
@@ -1236,31 +1271,35 @@ static void diff_raw_dirty_entry_async(const RawDirtyEntry& e, const DirtyArena&
     }
 }
 
-static void scan_mapped_ranges_locked(VkDeviceMemory mem, const MappedRegion& r,
-                                      const std::vector<std::pair<size_t, size_t>>& scan_ranges,
-                                      std::vector<uint8_t>& sink) {
+struct FrozenSnapRange {
+    size_t lo = 0;
+    size_t len = 0;
+    size_t snap_off = 0;
+};
+
+static void scan_frozen_snapshot_locked(VkDeviceMemory mem, const MappedRegion& r,
+                                        const uint8_t* snap_base,
+                                        const std::vector<FrozenSnapRange>& snap_ranges,
+                                        std::vector<uint8_t>& sink) {
     constexpr size_t kChunk = 64u;
     constexpr size_t kPage = 4096u;
-    if (!r.host_ptr || r.size == 0 || scan_ranges.empty()) return;
+    if (!snap_base || snap_ranges.empty()) return;
 
-    // Stage-1 Async Diff Fast Path: copy raw dirty pages into a recycled contiguous DirtyArena
-    // (ZERO zero-fill, ZERO per-range heap allocations, ZERO page faults!)
+    // Stage-1 Async Diff Fast Path: copy from the SAME frozen snapshot into DirtyArena
     if (g_cl.async_diff && g_cl.w_started && (&sink == &g_cl.cur_stream || &sink == &g_cl.init_stream)) {
         const bool is_init_sink = (&sink == &g_cl.init_stream);
         DirtyArena& arena = is_init_sink ? g_cl.init_arena : g_cl.cur_arena;
         StreamCut cut;
         cut.stream_off = sink.size();
-        cut.dirty.reserve(scan_ranges.size());
+        cut.dirty.reserve(snap_ranges.size());
         const VkDeviceSize total_sz = r.offset + r.size;
-        for (const auto& rg : scan_ranges) {
-            if (rg.second <= rg.first) continue;
-            const size_t rlen = rg.second - rg.first;
+        for (const auto& sr : snap_ranges) {
+            if (sr.len == 0u) continue;
             size_t aoff = 0;
-            uint8_t* dst_p = arena.alloc_uninit(rlen, aoff);
+            uint8_t* dst_p = arena.alloc_uninit(sr.len, aoff);
             if (!dst_p) continue;
-            if (r.is_device_local) cl_copy_wc_streaming(dst_p, r.host_ptr + rg.first, rlen);
-            else std::memcpy(dst_p, r.host_ptr + rg.first, rlen);
-            cut.dirty.push_back({mem, r.offset + rg.first, total_sz, aoff, rlen});
+            std::memcpy(dst_p, snap_base + sr.snap_off, sr.len);
+            cut.dirty.push_back({mem, r.offset + sr.lo, total_sz, aoff, sr.len});
         }
         if (!cut.dirty.empty()) {
             auto& cuts = is_init_sink ? g_cl.init_cuts : g_cl.cur_cuts;
@@ -1275,110 +1314,91 @@ static void scan_mapped_ranges_locked(VkDeviceMemory mem, const MappedRegion& r,
         sh.data.resize((size_t)need_sz, 0u);
         sh.initialized = true;
     }
-    const uint8_t* src = r.host_ptr;
     uint8_t* dst = sh.data.data() + r.offset;
-    auto emit_dirty_span = [&](size_t span_start, size_t span_end) {
-        emit_dirty_span_locked(mem, r.offset + span_start, src + span_start, dst + span_start, span_end - span_start, sink);
-    };
 
-    // Fast WC BAR1 streaming path (MOVNTDQA): copy dirty ranges into RAM bounce buffer at ~10 GB/s instead of ~25 MB/s!
-    if (r.is_device_local) {
-        static thread_local std::vector<uint8_t> wc_bounce;
-        for (const auto& rg : scan_ranges) {
-            if (rg.second <= rg.first) continue;
-            size_t rlen = rg.second - rg.first;
-            if (wc_bounce.size() < rlen) wc_bounce.resize(rlen);
-            cl_copy_wc_streaming(wc_bounce.data(), src + rg.first, rlen);
-            size_t pos = 0;
-            while (pos < rlen) {
-                size_t page_rem = std::min(kPage, rlen - pos);
-                if (page_rem >= kChunk && std::memcmp(wc_bounce.data() + pos, dst + rg.first + pos, page_rem) == 0) {
-                    pos += page_rem;
-                    continue;
-                }
-                size_t page_end = pos + page_rem;
-                while (pos < page_end) {
-                    size_t step = std::min(kChunk, page_end - pos);
-                    if (std::memcmp(wc_bounce.data() + pos, dst + rg.first + pos, step) == 0) {
-                        pos += step;
-                        continue;
-                    }
-                    size_t s0 = pos;
-                    pos += step;
-                    while (pos < rlen) {
-                        size_t s2 = std::min(kChunk, rlen - pos);
-                        if (std::memcmp(wc_bounce.data() + pos, dst + rg.first + pos, s2) == 0) break;
-                        pos += s2;
-                    }
-                    emit_dirty_span_locked(mem, r.offset + rg.first + s0, wc_bounce.data() + s0,
-                                           dst + rg.first + s0, pos - s0, sink);
-                    if (pos > page_end) page_end = std::min(rlen, pos + kPage);
-                }
-            }
-        }
-        return;
-    }
-
-    for (const auto& rg : scan_ranges) {
-        size_t pos = rg.first;
-        const size_t end = rg.second;
-        if (g_cl.scanner.started && end > pos && (end - pos) >= 2u * 1024u * 1024u) {
-            size_t total = end - pos;
-            size_t slice = ((total / CallLogState::kScanThreads) + (kPage - 1u)) & ~(kPage - 1u);
-            {
-                std::lock_guard<std::mutex> slk(g_cl.scanner.mtx);
-                g_cl.scanner.src = src;
-                g_cl.scanner.dst = dst;
-                for (int t = 0; t < CallLogState::kScanThreads; ++t) {
-                    size_t l = std::min(end, pos + (size_t)t * slice);
-                    size_t h = (t == CallLogState::kScanThreads - 1) ? end : std::min(end, l + slice);
-                    g_cl.scanner.lo[t] = l;
-                    g_cl.scanner.hi[t] = h;
-                }
-                g_cl.scanner.remaining = CallLogState::kScanThreads;
-                g_cl.scanner.gen++;
-            }
-            g_cl.scanner.cv.notify_all();
-            {
-                std::unique_lock<std::mutex> slk(g_cl.scanner.mtx);
-                g_cl.scanner.done_cv.wait(slk, [] { return g_cl.scanner.remaining == 0; });
-            }
-            size_t cur_s = 0, cur_e = 0;
-            for (int t = 0; t < CallLogState::kScanThreads; ++t) {
-                for (const auto& sp : g_cl.scanner.out[t]) {
-                    if (cur_e == 0) { cur_s = sp.first; cur_e = sp.second; }
-                    else if (sp.first == cur_e) { cur_e = sp.second; }
-                    else { emit_dirty_span(cur_s, cur_e); cur_s = sp.first; cur_e = sp.second; }
-                }
-            }
-            if (cur_e > cur_s) emit_dirty_span(cur_s, cur_e);
-            continue;
-        }
-        while (pos < end) {
-            size_t page_rem = std::min(kPage, end - pos);
-            if (page_rem >= kChunk && std::memcmp(src + pos, dst + pos, page_rem) == 0) {
+    for (const auto& sr : snap_ranges) {
+        if (sr.len == 0u) continue;
+        const uint8_t* sptr = snap_base + sr.snap_off;
+        uint8_t* dptr = dst + sr.lo;
+        size_t pos = 0;
+        const size_t rlen = sr.len;
+        while (pos < rlen) {
+            size_t page_rem = std::min(kPage, rlen - pos);
+            if (page_rem >= kChunk && std::memcmp(sptr + pos, dptr + pos, page_rem) == 0) {
                 pos += page_rem;
                 continue;
             }
             size_t page_end = pos + page_rem;
             while (pos < page_end) {
                 size_t step = std::min(kChunk, page_end - pos);
-                if (std::memcmp(src + pos, dst + pos, step) == 0) {
+                if (std::memcmp(sptr + pos, dptr + pos, step) == 0) {
                     pos += step;
                     continue;
                 }
-                size_t span_start = pos;
+                size_t s0 = pos;
                 pos += step;
-                while (pos < end) {
-                    size_t s2 = std::min(kChunk, end - pos);
-                    if (std::memcmp(src + pos, dst + pos, s2) == 0) break;
+                while (pos < rlen) {
+                    size_t s2 = std::min(kChunk, rlen - pos);
+                    if (std::memcmp(sptr + pos, dptr + pos, s2) == 0) break;
                     pos += s2;
                 }
-                emit_dirty_span(span_start, pos);
-                if (pos > page_end) page_end = std::min(end, pos + kPage);
+                emit_dirty_span_locked(mem, r.offset + sr.lo + s0, sptr + s0, dptr + s0, pos - s0, sink);
+                if (pos > page_end) page_end = std::min(rlen, pos + kPage);
             }
         }
     }
+}
+
+static void scan_mapped_ranges_locked(VkDeviceMemory mem, const MappedRegion& r,
+                                      const std::vector<std::pair<size_t, size_t>>& scan_ranges,
+                                      std::vector<uint8_t>& sink) {
+    if (!r.host_ptr || r.size == 0 || scan_ranges.empty()) return;
+
+    // Single-Copy Submit Cut (N06): snapshot every dirty range ONCE into a frozen scratch buffer,
+    // then run diffing, XOR encoding, pool dedup, and shadow updates purely against the frozen bytes!
+    size_t total_snap_bytes = 0u;
+    for (const auto& rg : scan_ranges) {
+        if (rg.second > rg.first) total_snap_bytes += (rg.second - rg.first);
+    }
+    if (total_snap_bytes == 0u) return;
+
+    // Fast path for async_diff when directly copying into DirtyArena (already single-copy!)
+    if (g_cl.async_diff && g_cl.w_started && (&sink == &g_cl.cur_stream || &sink == &g_cl.init_stream)) {
+        const bool is_init_sink = (&sink == &g_cl.init_stream);
+        DirtyArena& arena = is_init_sink ? g_cl.init_arena : g_cl.cur_arena;
+        StreamCut cut;
+        cut.stream_off = sink.size();
+        cut.dirty.reserve(scan_ranges.size());
+        const VkDeviceSize total_sz = r.offset + r.size;
+        for (const auto& rg : scan_ranges) {
+            if (rg.second <= rg.first) continue;
+            const size_t rlen = rg.second - rg.first;
+            size_t aoff = 0;
+            uint8_t* dst_p = arena.alloc_uninit(rlen, aoff);
+            if (!dst_p) continue;
+            cl_snapshot_copy(dst_p, r.host_ptr + rg.first, rlen, r.is_device_local);
+            cut.dirty.push_back({mem, r.offset + rg.first, total_sz, aoff, rlen});
+        }
+        if (!cut.dirty.empty()) {
+            auto& cuts = is_init_sink ? g_cl.init_cuts : g_cl.cur_cuts;
+            cuts.push_back(std::move(cut));
+        }
+        return;
+    }
+
+    static thread_local std::vector<uint8_t> cut_snap;
+    if (cut_snap.size() < total_snap_bytes) cut_snap.resize(total_snap_bytes);
+    std::vector<FrozenSnapRange> snap_ranges;
+    snap_ranges.reserve(scan_ranges.size());
+    size_t off = 0u;
+    for (const auto& rg : scan_ranges) {
+        if (rg.second <= rg.first) continue;
+        const size_t rlen = rg.second - rg.first;
+        cl_snapshot_copy(cut_snap.data() + off, r.host_ptr + rg.first, rlen, r.is_device_local);
+        snap_ranges.push_back({rg.first, rlen, off});
+        off += rlen;
+    }
+    scan_frozen_snapshot_locked(mem, r, cut_snap.data(), snap_ranges, sink);
 }
 
 static void harvest_ww_slab_locked(VkDeviceMemory mem, MappedRegion& r, std::vector<uint8_t>& sink, bool rearm) {
@@ -1513,47 +1533,75 @@ static bool vma_supports_softdirty(uintptr_t addr) {
 
 static void harvest_softdirty_all_locked(std::vector<uint8_t>& sink) {
     if (g_cl.pagemap_fd < 0 || g_cl.clear_refs_fd < 0) return;
+    // N05: Linux /proc/self/pagemap + /proc/self/clear_refs has an unavoidable non-atomic window
+    // between pread(pagemap) and pwrite(clear_refs, "4"). Sparse pagemap exclusion is ONLY sound when
+    // global writer quiescence is explicitly certified via SMRAST_SOFTDIRTY_QUIESCENT=1; otherwise
+    // we MUST reconcile full slabs after clear_refs so writes landing inside the window are NEVER lost!
+    const bool quiescent_proven = []() {
+        const char* e = getenv("SMRAST_SOFTDIRTY_QUIESCENT");
+        return e && atoi(e) != 0;
+    }();
     struct PendingSd { VkDeviceMemory mem; MappedRegion* r; std::vector<std::pair<size_t, size_t>> ranges; };
     std::vector<PendingSd> pending;
     bool any_sd = false;
+    bool any_io_err = false;
     const ClPageGeom& pg_geom = cl_page_geom();
     for (auto& kv : g_cl.mapped) {
         MappedRegion& r = kv.second;
         if (r.track_mode != SlabTrackMode::SOFTDIRTY || !r.host_ptr || r.size == 0) continue;
         any_sd = true;
-        uintptr_t p_lo = ((uintptr_t)r.host_ptr) & ~static_cast<uintptr_t>(pg_geom.mask);
-        uintptr_t p_hi = (((uintptr_t)r.host_ptr + (size_t)r.size) + pg_geom.mask) & ~static_cast<uintptr_t>(pg_geom.mask);
-        size_t npages = (size_t)((p_hi - p_lo) >> pg_geom.shift);
-        if (npages == 0) continue;
-        if (g_cl.pagemap_scratch.size() < npages) g_cl.pagemap_scratch.resize(npages);
-        off_t file_off = (off_t)((p_lo >> pg_geom.shift) * 8ULL);
-        ssize_t got = pread(g_cl.pagemap_fd, g_cl.pagemap_scratch.data(), npages * 8u, file_off);
         std::vector<std::pair<size_t, size_t>> ranges;
-        if (got == (ssize_t)(npages * 8u)) {
-            size_t p = 0;
-            while (p < npages) {
-                if ((g_cl.pagemap_scratch[p] & (1ULL << 55)) == 0 && !r.sd_dirty_ever) { ++p; continue; }
-                size_t p0 = p;
-                if (r.sd_dirty_ever) { p = npages; }
-                else {
-                    while (p < npages && (g_cl.pagemap_scratch[p] & (1ULL << 55)) != 0) ++p;
-                }
-                uintptr_t b0 = p_lo + (p0 << pg_geom.shift);
-                uintptr_t b1 = p_lo + (p << pg_geom.shift);
-                uintptr_t r0 = std::max(b0, (uintptr_t)r.host_ptr);
-                uintptr_t r1 = std::min(b1, (uintptr_t)r.host_ptr + (size_t)r.size);
-                if (r0 < r1) ranges.push_back({(size_t)(r0 - (uintptr_t)r.host_ptr), (size_t)(r1 - (uintptr_t)r.host_ptr)});
-            }
+        if (!quiescent_proven || r.sd_dirty_ever) {
+            ranges.push_back({0u, (size_t)r.size});
             r.sd_dirty_ever = false;
         } else {
-            ranges.push_back({0u, (size_t)r.size});
+            uintptr_t p_lo = ((uintptr_t)r.host_ptr) & ~static_cast<uintptr_t>(pg_geom.mask);
+            uintptr_t p_hi = (((uintptr_t)r.host_ptr + (size_t)r.size) + pg_geom.mask) & ~static_cast<uintptr_t>(pg_geom.mask);
+            size_t npages = (size_t)((p_hi - p_lo) >> pg_geom.shift);
+            if (npages == 0) continue;
+            if (g_cl.pagemap_scratch.size() < npages) g_cl.pagemap_scratch.resize(npages);
+            off_t file_off = (off_t)((p_lo >> pg_geom.shift) * 8ULL);
+            ssize_t got = pread(g_cl.pagemap_fd, g_cl.pagemap_scratch.data(), npages * 8u, file_off);
+            if (got == (ssize_t)(npages * 8u)) {
+                size_t p = 0;
+                while (p < npages) {
+                    if ((g_cl.pagemap_scratch[p] & (1ULL << 55)) == 0) { ++p; continue; }
+                    size_t p0 = p;
+                    while (p < npages && (g_cl.pagemap_scratch[p] & (1ULL << 55)) != 0) ++p;
+                    uintptr_t b0 = p_lo + (p0 << pg_geom.shift);
+                    uintptr_t b1 = p_lo + (p << pg_geom.shift);
+                    uintptr_t r0 = std::max(b0, (uintptr_t)r.host_ptr);
+                    uintptr_t r1 = std::min(b1, (uintptr_t)r.host_ptr + (size_t)r.size);
+                    if (r0 < r1) ranges.push_back({(size_t)(r0 - (uintptr_t)r.host_ptr), (size_t)(r1 - (uintptr_t)r.host_ptr)});
+                }
+            } else {
+                any_io_err = true;
+                ranges.push_back({0u, (size_t)r.size});
+            }
         }
         if (!ranges.empty()) pending.push_back({kv.first, &r, std::move(ranges)});
     }
-    // Clear soft-dirty bits BEFORE scanning so any concurrent CPU writes during scan set bit 55 again!
     if (any_sd) {
         const char c = '4';
-        if (pwrite(g_cl.clear_refs_fd, &c, 1, 0) < 0) {}
+        if (pwrite(g_cl.clear_refs_fd, &c, 1, 0) != 1) {
+            any_io_err = true;
+            g_cl.capture_errors.fetch_add(1u, std::memory_order_release);
+            // Fail closed: scan every softdirty slab in full on clear_refs short write / error
+            pending.clear();
+            for (auto& kv : g_cl.mapped) {
+                MappedRegion& r = kv.second;
+                if (r.track_mode != SlabTrackMode::SOFTDIRTY || !r.host_ptr || r.size == 0) continue;
+                r.sd_dirty_ever = true;
+                pending.push_back({kv.first, &r, {{0u, (size_t)r.size}}});
+            }
+        }
+    }
+    if (any_io_err && pending.empty()) {
+        for (auto& kv : g_cl.mapped) {
+            MappedRegion& r = kv.second;
+            if (r.track_mode != SlabTrackMode::SOFTDIRTY || !r.host_ptr || r.size == 0) continue;
+            pending.push_back({kv.first, &r, {{0u, (size_t)r.size}}});
+        }
     }
     for (const auto& item : pending) {
         scan_mapped_ranges_locked(item.mem, *item.r, item.ranges, sink);
@@ -1661,22 +1709,6 @@ static void harvest_uffd_wp_slab_locked(VkDeviceMemory mem, MappedRegion& r, std
     bool scan_failed = false;
     int last_errno = 0;
     auto& sh = g_cl.shadows[mem];
-    auto flush_changed_to_real = [&](size_t lo, size_t hi) {
-        if (sh.initialized && sh.data.size() >= (size_t)r.offset + hi) {
-            // Write back ONLY exact modified bytes so untouched bytes on the same page
-            // (e.g. concurrent GPU-written regions) are NEVER clobbered!
-            const uint8_t* prev = sh.data.data() + (size_t)r.offset;
-            size_t p = lo;
-            while (p < hi) {
-                while (p < hi && r.host_ptr[p] == prev[p]) ++p;
-                size_t s0 = p;
-                while (p < hi && r.host_ptr[p] != prev[p]) ++p;
-                if (p > s0) std::memcpy(r.real_ptr + s0, r.host_ptr + s0, p - s0);
-            }
-        } else {
-            std::memcpy(r.real_ptr + lo, r.host_ptr + lo, hi - lo);
-        }
-    };
     while (cur < end) {
         struct pm_scan_arg arg{};
         arg.size = sizeof(arg);
@@ -1698,7 +1730,6 @@ static void harvest_uffd_wp_slab_locked(VkDeviceMemory mem, MappedRegion& r, std
             size_t lo = (size_t)(vec[i].start - base);
             size_t hi = std::min<size_t>((size_t)r.size, (size_t)(vec[i].end - base));
             if (lo < hi) {
-                flush_changed_to_real(lo, hi);
                 ranges.push_back({lo, hi});
                 g_cl.uffd_dirty_pages += ((vec[i].end - vec[i].start) >> cl_page_geom().shift);
             }
@@ -1717,19 +1748,51 @@ static void harvest_uffd_wp_slab_locked(VkDeviceMemory mem, MappedRegion& r, std
         size_t rem_lo = (size_t)(cur - base);
         size_t rem_hi = (size_t)r.size;
         if (rem_lo < rem_hi) {
-            flush_changed_to_real(rem_lo, rem_hi);
             ranges.push_back({rem_lo, rem_hi});
         }
     }
     if (!sh.initialized && r.size > 0u) {
-        // First harvest on a newly mapped UFFD_WP slab: ensure any pre-existing non-zero
-        // contents present before UFFDIO_WRITEPROTECT was armed are captured into shadow once.
+        // First harvest on a newly mapped UFFD_WP slab: capture full initial contents once.
         ranges.clear();
         ranges.push_back({0u, static_cast<size_t>(r.size)});
     }
-    if (!ranges.empty()) {
-        scan_mapped_ranges_locked(mem, r, ranges, sink);
+    if (ranges.empty()) return;
+
+    // Single-Copy Submit Cut (N06): copy dirty ranges ONCE from r.host_ptr into immutable uffd_snap,
+    // then drive BOTH real_ptr writeback AND diff/XOR/shadow update from that exact same uffd_snap!
+    size_t total_snap_bytes = 0u;
+    for (const auto& rg : ranges) {
+        if (rg.second > rg.first) total_snap_bytes += (rg.second - rg.first);
     }
+    if (total_snap_bytes == 0u) return;
+
+    static thread_local std::vector<uint8_t> uffd_snap;
+    if (uffd_snap.size() < total_snap_bytes) uffd_snap.resize(total_snap_bytes);
+    std::vector<FrozenSnapRange> snap_ranges;
+    snap_ranges.reserve(ranges.size());
+    size_t soff = 0u;
+    for (const auto& rg : ranges) {
+        if (rg.second <= rg.first) continue;
+        const size_t rlen = rg.second - rg.first;
+        cl_snapshot_copy(uffd_snap.data() + soff, r.host_ptr + rg.first, rlen, false);
+        snap_ranges.push_back({rg.first, rlen, soff});
+        // Write back ONLY modified runs from the frozen snapshot into r.real_ptr
+        if (sh.initialized && sh.data.size() >= (size_t)r.offset + rg.second) {
+            const uint8_t* prev = sh.data.data() + (size_t)r.offset + rg.first;
+            const uint8_t* cur_s = uffd_snap.data() + soff;
+            size_t p = 0u;
+            while (p < rlen) {
+                while (p < rlen && cur_s[p] == prev[p]) ++p;
+                size_t s0 = p;
+                while (p < rlen && cur_s[p] != prev[p]) ++p;
+                if (p > s0) std::memcpy(r.real_ptr + rg.first + s0, cur_s + s0, p - s0);
+            }
+        } else {
+            std::memcpy(r.real_ptr + rg.first, uffd_snap.data() + soff, rlen);
+        }
+        soff += rlen;
+    }
+    scan_frozen_snapshot_locked(mem, r, uffd_snap.data(), snap_ranges, sink);
 #else
     (void)mem; (void)r; (void)sink; (void)rearm;
 #endif
@@ -2479,9 +2542,10 @@ static void writer_loop() {
         uint64_t write_us = cl_now_us() - wt0;
         if (write_ok && job.is_pool) {
             g_cl.pool_disk_bytes.fetch_add(disk_bytes, std::memory_order_relaxed);
-        } else if (write_ok && !job.is_init && g_cl.index_f) {
+        } else if (write_ok && !job.is_init && g_cl.index_f &&
+                   g_cl.capture_errors.load(std::memory_order_acquire) == 0u) {
             std::lock_guard<std::mutex> ilk(g_cl.index_mtx);
-            if (g_cl.index_f) {
+            if (g_cl.index_f && g_cl.capture_errors.load(std::memory_order_acquire) == 0u) {
                 int fn = fprintf(g_cl.index_f,
                                  "{\"frame\":%llu,\"gop\":%d,\"raw_b\":%zu,\"disk_b\":%zu,\"delta_b\":%llu,\"draws\":%u,\"dispatches\":%u,\"rp_cnt\":%zu,\"rp_rep\":%u,\"scan_us\":%llu,\"present_us\":%llu,\"write_us\":%llu,\"pool_hits\":%llu,\"pool_misses\":%llu,\"pool_disk_b\":%llu,\"vclock_ns\":%llu,\"aud_start\":%llu,\"aud_cnt\":%u}\n",
                                  (unsigned long long)job.frame_id, (int)job.is_gop, job.pkt.size(), disk_bytes,
@@ -2742,6 +2806,10 @@ void sm_calllog_shutdown() {
     std::lock_guard<std::mutex> ilk(g_cl.index_mtx);
     if (g_cl.index_f) { fflush(g_cl.index_f); fclose(g_cl.index_f); g_cl.index_f = nullptr; }
     const bool any_err = (g_cl.capture_errors.load(std::memory_order_acquire) > 0u);
+    if (any_err && !g_cl.dir.empty()) {
+        std::string idx_path = g_cl.dir + "/index.jsonl";
+        remove(idx_path.c_str());
+    }
     g_cl.session_state.store(static_cast<uint8_t>(any_err ? SmCaptureSessionState::Failed : SmCaptureSessionState::Closed),
                              std::memory_order_release);
 }
