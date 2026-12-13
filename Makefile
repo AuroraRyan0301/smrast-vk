@@ -18,7 +18,7 @@ all: icd tools bench
 
 icd: $(TARGET) $(SHADERS)
 
-tools: $(CALLLOG_LAYER) $(CALLLOG_LAYER_JSON) $(VCLOCK_LIB) $(BUILD_DIR)/smrast_replay $(BUILD_DIR)/smrast_trace_compile $(BUILD_DIR)/smrast_trace_graph $(BUILD_DIR)/smrast_index_forge
+tools: $(CALLLOG_LAYER) $(CALLLOG_LAYER_JSON) $(VCLOCK_LIB) $(BUILD_DIR)/smrast_replay $(BUILD_DIR)/smrast_trace_compile $(BUILD_DIR)/smrast_trace_graph $(BUILD_DIR)/smrast_index_forge $(BUILD_DIR)/smrast_smas02_bench
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -61,6 +61,9 @@ $(BUILD_DIR)/smrast_trace_compile: tools/smrast_trace_compile.cpp src/smrast_tra
 
 $(BUILD_DIR)/smrast_trace_graph: tools/smrast_trace_graph.cpp src/sync/sync_graph.cpp src/trace/trace_scanner.cpp src/smrast_trace_opt.cpp include/smrast/sync/sync_graph.h include/smrast/trace/trace_scanner.h include/smrast_calllog.h include/smrast_trace_compiler.h | $(BUILD_DIR)
 	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude $(VK_EXTRA_INC) tools/smrast_trace_graph.cpp src/sync/sync_graph.cpp src/trace/trace_scanner.cpp src/smrast_trace_opt.cpp -o $@ -ldl -lpthread
+
+$(BUILD_DIR)/smrast_smas02_bench: tools/smrast_smas02_bench.cpp src/asset/smas02_reader.cpp include/smrast/asset/smas02_reader.h include/smrast_asset_index.h | $(BUILD_DIR)
+	$(CXX) -O3 -std=c++17 -Wall -Wextra -Iinclude tools/smrast_smas02_bench.cpp src/asset/smas02_reader.cpp -o $@ -lpthread
 
 $(BUILD_DIR)/smrast_bin_bda.comp.spv: shaders/smrast_bin.comp | $(BUILD_DIR)
 	$(GLSLANG) --target-env vulkan1.3 -DSMRAST_USE_BDA=1 -V $< -o $@
