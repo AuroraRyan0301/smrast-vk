@@ -1,5 +1,8 @@
 #include "smrast_trace_compiler.h"
 #include "smrast_calllog.h"
+#include "smrast_seccmd.h"
+#include "smrast/sync/sync_graph.h"
+#include "smrast/trace/trace_scanner.h"
 
 static_assert(SMCL_OP_UPLOAD_BATCH_CODE == SMCL_OP_UPLOAD_BATCH, "upload batch opcode mismatch");
 static_assert(SMCL_OP_FRAME_PIPELINE_HINT_CODE == SMCL_OP_FRAME_PIPELINE_HINT, "pipeline hint opcode mismatch");
@@ -1410,6 +1413,42 @@ struct TraceCompileState {
                     }
 
                     const bool do_flatten = (opts.flatten_single_queue && all_waits_satisfied);
+                    if (do_flatten && !waits.empty()) {
+                        // Prepend an explicit full-memory barrier CB (stored once in pool_compiled) before collapsed cross-queue edge (P0-06)
+                        static std::vector<uint8_t> bar_cb = []() {
+                            std::vector<uint8_t> b;
+                            b.reserve(160u);
+                            append_u32(b, 1u);
+                            append_u8(b, static_cast<uint8_t>(SmSecCmd::BARRIER));
+                            uint32_t u[8] = {VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0u, 1u, 0u, 0u, 1u, 0u};
+                            int32_t  i4[4] = {};
+                            float    f4[4] = {};
+                            uint64_t h4[4] = {};
+                            uint64_t o2[2] = {};
+                            append_raw(b, reinterpret_cast<const uint8_t*>(u), sizeof(u));
+                            append_raw(b, reinterpret_cast<const uint8_t*>(i4), sizeof(i4));
+                            append_raw(b, reinterpret_cast<const uint8_t*>(f4), sizeof(f4));
+                            append_raw(b, reinterpret_cast<const uint8_t*>(h4), sizeof(h4));
+                            append_raw(b, reinterpret_cast<const uint8_t*>(o2), sizeof(o2));
+                            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+                            append_u32(b, static_cast<uint32_t>(sizeof(mb)));
+                            append_raw(b, reinterpret_cast<const uint8_t*>(&mb), sizeof(mb));
+                            append_u32(b, 0u);
+                            return b;
+                        }();
+                        const Hash128 bh = hash128_bytes(bar_cb.data(), bar_cb.size());
+                        char bpath[512];
+                        snprintf(bpath, sizeof(bpath), "%s/%016llx%016llx.cb.zst",
+                                 pool_compiled_dir.c_str(), (unsigned long long)bh.h0, (unsigned long long)bh.h1);
+                        struct stat bst{};
+                        if (stat(bpath, &bst) != 0) {
+                            mkdir(pool_compiled_dir.c_str(), 0755);
+                            zstd.write_zst_file(bpath, bar_cb, opts.zstd_level);
+                        }
+                        cbs.insert(cbs.begin(), {bh.h0, bh.h1, static_cast<uint32_t>(bar_cb.size())});
+                        cc = static_cast<uint32_t>(cbs.size());
+                    }
                     append_u8(out, SMCL_OP_SUBMIT_MQ);
                     append_u8(out, do_flatten ? 0u : qslot);
                     if (do_flatten) {
@@ -1572,6 +1611,26 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
     std::sort(frame_files.begin(), frame_files.end());
     if (opts.max_frames > 0 && frame_files.size() > opts.max_frames) {
         frame_files.resize(static_cast<size_t>(opts.max_frames));
+    }
+
+    // 1b. Canonical Sync IR proof before single-queue flattening (P0-06 fail-closed gate)
+    if (opts.flatten_single_queue) {
+        smrast::sync::SyncGraph sg;
+        smrast::trace::TraceScanSummary ssum{};
+        if (!smrast::trace::scan_trace_dir_to_sync_graph(src_abs, sg, ssum)) {
+            fprintf(stderr, "[smrast_trace_compile] ERROR: sync-graph pre-scan failed before --flatten-single-queue: %s\n",
+                    ssum.error_detail.c_str());
+            return false;
+        }
+        auto sqp = sg.plan_single_queue();
+        if (!sqp.ok) {
+            fprintf(stderr, "[smrast_trace_compile] ERROR: --flatten-single-queue REJECTED (graph not provably flattenable; diags=%zu)\n",
+                    sqp.diagnostics.size());
+            for (size_t di = 0; di < std::min<size_t>(sqp.diagnostics.size(), 10u); ++di) {
+                fprintf(stderr, "  [sync-diag %zu] %s\n", di, sqp.diagnostics[di].detail.c_str());
+            }
+            return false;
+        }
     }
 
     // 2. Pass 0: Global Pre-Scan (reachability for dead pruning + dynamic DS discovery for ping-pong)

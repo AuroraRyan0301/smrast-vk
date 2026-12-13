@@ -876,17 +876,21 @@ bool sm_tap_is_fence_held(VkFence f) {
     return g_tap.dual_hold_active && g_tap.dual_held_fences.count(f) != 0;
 }
 
-void sm_tap_wait_if_fences_held(uint32_t n, const VkFence* f) {
-    if (!g_sm_tap_enabled || !f || n == 0) return;
+bool sm_tap_wait_if_fences_held(uint32_t n, const VkFence* f, VkBool32 wait_all, uint64_t timeout_ns) {
+    if (!g_sm_tap_enabled || !f || n == 0) return true;
     std::unique_lock<std::mutex> lk(g_tap.mtx);
-    if (!g_tap.dual_hold_active) return;
-    bool hit = false;
+    if (!g_tap.dual_hold_active) return true;
+    uint32_t held_cnt = 0;
     for (uint32_t i = 0; i < n; ++i) {
-        if (g_tap.dual_held_fences.count(f[i])) { hit = true; break; }
+        if (g_tap.dual_held_fences.count(f[i])) held_cnt++;
     }
-    if (hit) {
-        g_tap.dual_cv.wait_for(lk, std::chrono::milliseconds(3000), [] { return !g_tap.dual_hold_active; });
-    }
+    // WAIT_ANY with at least one non-held fence must NOT block on Tap's held fences
+    const bool must_wait = wait_all ? (held_cnt > 0u) : (held_cnt == n);
+    if (!must_wait) return true;
+    if (timeout_ns == 0ull) return false; // non-blocking poll -> caller returns VK_TIMEOUT immediately
+    const uint64_t clamp_ns = std::min<uint64_t>(timeout_ns, 3000000000ull);
+    g_tap.dual_cv.wait_for(lk, std::chrono::nanoseconds(clamp_ns), [] { return !g_tap.dual_hold_active; });
+    return !g_tap.dual_hold_active;
 }
 
 uint64_t sm_tap_clamp_sem_value(VkSemaphore s, uint64_t val) {
@@ -900,18 +904,22 @@ uint64_t sm_tap_clamp_sem_value(VkSemaphore s, uint64_t val) {
     return val;
 }
 
-void sm_tap_wait_if_sems_held(const VkSemaphoreWaitInfo* wi) {
-    if (!g_sm_tap_enabled || !wi || !wi->pSemaphores || !wi->pValues || wi->semaphoreCount == 0) return;
+bool sm_tap_wait_if_sems_held(const VkSemaphoreWaitInfo* wi, uint64_t timeout_ns) {
+    if (!g_sm_tap_enabled || !wi || !wi->pSemaphores || !wi->pValues || wi->semaphoreCount == 0) return true;
     std::unique_lock<std::mutex> lk(g_tap.mtx);
-    if (!g_tap.dual_hold_active) return;
-    bool hit = false;
+    if (!g_tap.dual_hold_active) return true;
+    uint32_t held_cnt = 0;
     for (uint32_t i = 0; i < wi->semaphoreCount; ++i) {
         auto it = g_tap.dual_held_sem_min.find(wi->pSemaphores[i]);
-        if (it != g_tap.dual_held_sem_min.end() && wi->pValues[i] >= it->second) { hit = true; break; }
+        if (it != g_tap.dual_held_sem_min.end() && wi->pValues[i] >= it->second) held_cnt++;
     }
-    if (hit) {
-        g_tap.dual_cv.wait_for(lk, std::chrono::milliseconds(3000), [] { return !g_tap.dual_hold_active; });
-    }
+    const bool wait_any = (wi->flags & VK_SEMAPHORE_WAIT_ANY_BIT) != 0u;
+    const bool must_wait = wait_any ? (held_cnt == wi->semaphoreCount) : (held_cnt > 0u);
+    if (!must_wait) return true;
+    if (timeout_ns == 0ull) return false;
+    const uint64_t clamp_ns = std::min<uint64_t>(timeout_ns, 3000000000ull);
+    g_tap.dual_cv.wait_for(lk, std::chrono::nanoseconds(clamp_ns), [] { return !g_tap.dual_hold_active; });
+    return !g_tap.dual_hold_active;
 }
 
 void sm_tap_on_submit(SmCommandBuffer* const* cbs, uint32_t count) {

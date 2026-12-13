@@ -55,6 +55,7 @@ bool sm_tap_is_pass2_active();
 bool sm_tap_pass2_preui_done();
 void sm_tap_on_submit_sync(VkFence fence, const VkSemaphoreSubmitInfo* sig_sems, uint32_t sig_cnt);
 bool sm_tap_is_fence_held(VkFence f);
-void sm_tap_wait_if_fences_held(uint32_t n, const VkFence* f);
+// Returns true if the caller may proceed to driver wait; returns false (with VK_TIMEOUT) on non-blocking timeout==0 poll of held sync.
+bool sm_tap_wait_if_fences_held(uint32_t n, const VkFence* f, VkBool32 wait_all, uint64_t timeout_ns);
 uint64_t sm_tap_clamp_sem_value(VkSemaphore s, uint64_t val);
-void sm_tap_wait_if_sems_held(const VkSemaphoreWaitInfo* wi);
+bool sm_tap_wait_if_sems_held(const VkSemaphoreWaitInfo* wi, uint64_t timeout_ns);

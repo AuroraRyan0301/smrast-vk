@@ -13,6 +13,8 @@
 #include "smrast_asset_index.h"
 #include "smrast_trace_compiler.h"
 #include "smrast_spirv_ir.h"
+#include "smrast/sync/sync_graph.h"
+#include "smrast/trace/trace_scanner.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -756,6 +758,7 @@ struct VkReplayEngine {
     uint32_t num_hw_queues = 1;
     VkQueue q_slots[4]{};
     bool seen_mq = false;
+    bool schedule_single_queue = false;
     VkSemaphore upload_sem = VK_NULL_HANDLE;
     uint64_t upload_sem_val = 0;
     uint64_t last_upload_waited[4]{};
@@ -766,11 +769,12 @@ struct VkReplayEngine {
     uint64_t lane_resolved_val[3]{};
     uint64_t last_lane_waited_by_upload[3]{};
     std::unordered_map<uint64_t, uint64_t> sem_resolved_val;
+    std::unordered_map<uint64_t, uint32_t> sem_bin_tokens;
     struct PendingDagNode {
         uint8_t lane = 0;
         uint64_t lane_val = 0;
-        std::vector<std::pair<uint64_t, uint64_t>> waits;
-        std::vector<std::pair<uint64_t, uint64_t>> sigs;
+        std::vector<SmClSemOpV2> waits;
+        std::vector<SmClSemOpV2> sigs;
     };
     std::deque<PendingDagNode> unresolved_dag;
     VkFence mq_present_fences[NUM_SLOTS]{};
@@ -807,6 +811,7 @@ struct VkReplayEngine {
         bool disjoint = false;
     };
     struct StagingRelease {
+        VkSemaphore sem = VK_NULL_HANDLE;
         uint64_t sem_val = 0;
         uint64_t new_tail = 0;
     };
@@ -1060,18 +1065,34 @@ struct VkReplayEngine {
         uint64_t byte_off = 0ull;
         uint32_t idx_cnt = 0u;
         uint32_t idx_type = 0u; // 0=UINT16, 1=UINT32
+        uint64_t content_ver = 0ull;
         bool operator==(const IbSliceKey& o) const {
-            return ib_id == o.ib_id && byte_off == o.byte_off && idx_cnt == o.idx_cnt && idx_type == o.idx_type;
+            return ib_id == o.ib_id && byte_off == o.byte_off && idx_cnt == o.idx_cnt &&
+                   idx_type == o.idx_type && content_ver == o.content_ver;
         }
     };
     struct IbSliceKeyHash {
         size_t operator()(const IbSliceKey& k) const {
             uint64_t h = k.ib_id ^ (k.byte_off * 0x9E3779B97F4A7C15ull) ^
-                         ((uint64_t)k.idx_cnt << 32u) ^ ((uint64_t)(k.idx_type & 1u) << 63u);
+                         ((uint64_t)k.idx_cnt << 32u) ^ ((uint64_t)(k.idx_type & 1u) << 63u) ^
+                         (k.content_ver * 0xBF58476D1CE4E5B9ull);
             h ^= h >> 33u; h *= 0xff51afd7ed558ccdull; h ^= h >> 33u;
             return static_cast<size_t>(h);
         }
     };
+    std::unordered_map<uint64_t, uint64_t> mem_content_ver;
+    std::unordered_map<uint64_t, uint64_t> buf_content_ver;
+    uint64_t get_buf_content_ver(uint64_t bid) const {
+        uint64_t bv = 0ull;
+        auto bit = buf_content_ver.find(bid);
+        if (bit != buf_content_ver.end()) bv = bit->second;
+        auto bmit = buf_bind_mem.find(bid);
+        if (bmit != buf_bind_mem.end()) {
+            auto mit = mem_content_ver.find(bmit->second.mem_id);
+            if (mit != mem_content_ver.end()) bv ^= mit->second * 0x9E3779B97F4A7C15ull;
+        }
+        return bv;
+    }
     struct IbSliceTag { uint64_t hash = 0; uint32_t asset_id = 0; };
     std::unordered_map<IbSliceKey, IbSliceTag, IbSliceKeyHash> ib_slice_cache; // (ib_id, byte_off, cnt, type) -> cached O(1) tag
     std::unordered_set<uint64_t> ib_slice_cached_bufs;                         // buf_ids with active ib_slice_cache entries
@@ -1582,6 +1603,47 @@ struct VkReplayEngine {
 
     std::unordered_map<uint64_t, std::vector<uint8_t>> cb_cache;
     std::unordered_map<VkImage, VkImageLayout> img_layouts;
+    struct ImgSubresKey {
+        VkImage img = VK_NULL_HANDLE;
+        uint32_t mip = 0u;
+        uint32_t layer = 0u;
+        bool operator==(const ImgSubresKey& o) const noexcept {
+            return img == o.img && mip == o.mip && layer == o.layer;
+        }
+    };
+    struct ImgSubresKeyHash {
+        size_t operator()(const ImgSubresKey& k) const noexcept {
+            return static_cast<size_t>(reinterpret_cast<uintptr_t>(k.img) ^
+                                       (static_cast<uint64_t>(k.mip) * 0x9E3779B97F4A7C15ull) ^
+                                       (static_cast<uint64_t>(k.layer) * 0xBF58476D1CE4E5B9ull));
+        }
+    };
+    std::unordered_map<ImgSubresKey, VkImageLayout, ImgSubresKeyHash> img_subres_layouts;
+    void set_img_layout_range(VkImage im, const VkImageSubresourceRange& r, VkImageLayout nl) {
+        if (!im) return;
+        const uint32_t max_mips = (r.levelCount == VK_REMAINING_MIP_LEVELS) ? 16u : std::min<uint32_t>(r.levelCount, 16u);
+        const uint32_t max_lays = (r.layerCount == VK_REMAINING_ARRAY_LAYERS) ? 8u : std::min<uint32_t>(r.layerCount, 8u);
+        if (r.baseMipLevel == 0u && r.baseArrayLayer == 0u) img_layouts[im] = nl;
+        for (uint32_t m = 0; m < max_mips; ++m) {
+            for (uint32_t l = 0; l < max_lays; ++l) {
+                img_subres_layouts[{im, r.baseMipLevel + m, r.baseArrayLayer + l}] = nl;
+            }
+        }
+    }
+    VkImageLayout get_img_layout_subres(VkImage im, uint32_t mip, uint32_t layer, VkImageLayout fallback) const {
+        auto sit = img_subres_layouts.find({im, mip, layer});
+        if (sit != img_subres_layouts.end() && sit->second != VK_IMAGE_LAYOUT_UNDEFINED) return sit->second;
+        auto lit = img_layouts.find(im);
+        if (lit != img_layouts.end() && lit->second != VK_IMAGE_LAYOUT_UNDEFINED) return lit->second;
+        return fallback;
+    }
+    void erase_img_layouts(VkImage im) {
+        img_layouts.erase(im);
+        for (auto it = img_subres_layouts.begin(); it != img_subres_layouts.end(); ) {
+            if (it->first.img == im) it = img_subres_layouts.erase(it);
+            else ++it;
+        }
+    }
 
     // Cross-GPU BDA relocation table ([rec_start, rec_end) -> live_start)
     struct BdaRange { uint64_t rec_start, rec_end, live_start; };
@@ -1767,7 +1829,7 @@ struct VkReplayEngine {
         const uint32_t tbit = (idx_type == 1u) ? 1u : 0u;
         const size_t elem_sz = tbit ? 4u : 2u;
         const uint64_t byte_off = ib_off + (uint64_t)first_idx * (uint64_t)elem_sz;
-        const IbSliceKey k{ib_id, byte_off, cnt, tbit};
+        const IbSliceKey k{ib_id, byte_off, cnt, tbit, get_buf_content_ver(ib_id)};
         auto it = ib_slice_cache.find(k);
         if (it != ib_slice_cache.end()) return it->second;
         IbSliceTag tag{};
@@ -2416,6 +2478,12 @@ struct VkReplayEngine {
         LOAD_D(CreateMicromapEXT); LOAD_D(DestroyMicromapEXT); LOAD_D(CmdBuildMicromapsEXT);
 #endif
 #undef LOAD_D
+        // P0-06 / VUID-03866: Never invoke Synchronization2 functions unless the device feature was actually enabled!
+        if (!has_sync2) {
+            QueueSubmit2 = nullptr;
+            CmdPipelineBarrier2 = nullptr;
+            CmdWriteTimestamp2 = nullptr;
+        }
         for (uint32_t qi = 0; qi < 4u; ++qi) {
             GetDeviceQueue(dev, qf_idx, qi % num_hw_queues, &q_slots[qi]);
         }
@@ -2563,17 +2631,20 @@ struct VkReplayEngine {
             if (!has_staging_in_batch) { staging_head = 0; staging_tail = 0; }
             return;
         }
-        if (upload_sem && GetSemaphoreCounterValue) {
-            uint64_t done_val = 0;
-            if (GetSemaphoreCounterValue(dev, upload_sem, &done_val) == VK_SUCCESS) {
-                while (!staging_inflight.empty() && staging_inflight.front().sem_val <= done_val) {
-                    staging_tail = staging_inflight.front().new_tail;
-                    staging_inflight.pop_front();
-                }
-                if (staging_inflight.empty() && !has_staging_in_batch) {
-                    staging_head = 0;
-                    staging_tail = 0;
-                }
+        if (GetSemaphoreCounterValue) {
+            while (!staging_inflight.empty()) {
+                const auto& fr = staging_inflight.front();
+                VkSemaphore s = fr.sem ? fr.sem : upload_sem;
+                if (!s) break;
+                uint64_t done_val = 0;
+                if (GetSemaphoreCounterValue(dev, s, &done_val) != VK_SUCCESS) break;
+                if (fr.sem_val > done_val) break;
+                staging_tail = fr.new_tail;
+                staging_inflight.pop_front();
+            }
+            if (staging_inflight.empty() && !has_staging_in_batch) {
+                staging_head = 0;
+                staging_tail = 0;
             }
         }
     }
@@ -2612,10 +2683,11 @@ struct VkReplayEngine {
                 continue;
             }
             if (!staging_inflight.empty()) {
+                VkSemaphore wsem = staging_inflight.front().sem ? staging_inflight.front().sem : upload_sem;
                 uint64_t wv = staging_inflight.front().sem_val;
                 auto wt0 = std::chrono::steady_clock::now();
-                if (WaitSemaphores && upload_sem) {
-                    VkSemaphoreWaitInfo swi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &upload_sem, &wv};
+                if (WaitSemaphores && wsem) {
+                    VkSemaphoreWaitInfo swi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &wsem, &wv};
                     VkResult wr = WaitSemaphores(dev, &swi, 10000000000ull); // 10s safety timeout
                     if (wr != VK_SUCCESS) {
                         fprintf(stderr, "[replay] ERROR: alloc_staging_slice WaitSemaphores r=%d (wv=%llu)\n",
@@ -2726,15 +2798,27 @@ struct VkReplayEngine {
                 bool ok = (lane_resolved_val[it->lane] + 1 == it->lane_val);
                 if (ok) {
                     for (const auto& w : it->waits) {
-                        auto sit = sem_resolved_val.find(w.first);
-                        if (sit == sem_resolved_val.end() || sit->second < w.second) { ok = false; break; }
+                        if (w.is_timeline) {
+                            auto sit = sem_resolved_val.find(w.sem_id);
+                            if (sit == sem_resolved_val.end() || sit->second < w.value) { ok = false; break; }
+                        } else {
+                            auto bit = sem_bin_tokens.find(w.sem_id);
+                            if (bit == sem_bin_tokens.end() || bit->second == 0u) { ok = false; break; }
+                        }
                     }
                 }
                 if (ok) {
                     lane_resolved_val[it->lane] = it->lane_val;
+                    for (const auto& w : it->waits) {
+                        if (!w.is_timeline && sem_bin_tokens[w.sem_id] > 0u) sem_bin_tokens[w.sem_id]--;
+                    }
                     for (const auto& sg : it->sigs) {
-                        auto& rv = sem_resolved_val[sg.first];
-                        if (sg.second > rv) rv = sg.second;
+                        if (sg.is_timeline) {
+                            auto& rv = sem_resolved_val[sg.sem_id];
+                            if (sg.value > rv) rv = sg.value;
+                        } else {
+                            sem_bin_tokens[sg.sem_id]++;
+                        }
                     }
                     it = unresolved_dag.erase(it);
                     progress = true;
@@ -2855,7 +2939,7 @@ struct VkReplayEngine {
             for (int l = 0; l < 3; ++l) last_lane_waited_by_upload[l] = cand_waited[l];
             stat_batches_submitted++;
             if (had_staging) {
-                staging_inflight.push_back({cand_val, batch_staging_end});
+                staging_inflight.push_back({upload_sem, cand_val, batch_staging_end});
             }
             mq_inflight[3].push_back(std::move(ms));
         } else {
@@ -2929,7 +3013,7 @@ struct VkReplayEngine {
             upload_sem_val = cand_val;
             for (int l = 0; l < 3; ++l) last_lane_waited_by_upload[l] = cand_waited[l];
             if (had_staging) {
-                staging_inflight.push_back({cand_val, batch_staging_end});
+                staging_inflight.push_back({upload_sem, cand_val, batch_staging_end});
             }
             mq_inflight[3].push_back(std::move(ms));
         } else {
@@ -3343,6 +3427,7 @@ struct VkReplayEngine {
 
     void apply_host_mem_write(uint64_t mid, uint64_t off, const uint8_t* src, size_t len) {
         if (len == 0) return;
+        mem_content_ver[mid]++;
         auto pit = mapped_ptrs.find(mid);
         if (pit == mapped_ptrs.end()) return;
         // Fast direct write when GPU is completely idle or in --sync mode
@@ -4593,7 +4678,9 @@ struct VkReplayEngine {
 
     uint32_t taint_resolve_raw_buf_asset(uint64_t bid, uint64_t off, uint64_t rng) {
         if (!bid || asset_index.empty()) return 0u;
-        const uint64_t ck = (bid * 0x9E3779B97F4A7C15ull) ^ (off * 0xBF58476D1CE4E5B9ull) ^ (rng * 0x94D049BB133111EBull);
+        const uint64_t ver = get_buf_content_ver(bid);
+        const uint64_t ck = (bid * 0x9E3779B97F4A7C15ull) ^ (off * 0xBF58476D1CE4E5B9ull) ^
+                            (rng * 0x94D049BB133111EBull) ^ (ver * 0x517CC1B727220A95ull);
         auto cit = taint_raw_buf_cache.find(ck);
         if (cit != taint_raw_buf_cache.end()) return cit->second;
         size_t avail = 0u;
@@ -4856,7 +4943,8 @@ struct VkReplayEngine {
         taint_dirty_imgs.clear();
         taint_next_img_word = 1u;
 
-        // Clear GPU shadow tables on idle device before recording the frame
+        // Non-draining async clear (P0-07): on MQ traces, submit taint table clears via upload queue
+        // so all subsequent frame submits automatically order after `upload_sem` with ZERO QueueWaitIdle/drain!
         const VkDeviceSize clear_pg_bytes = std::min<VkDeviceSize>(
             (VkDeviceSize)TAINT_PAGES_CAP * 4ull,
             std::max<VkDeviceSize>(4096ull, ((VkDeviceSize)taint_next_page + 64ull) * 4ull));
@@ -4864,21 +4952,28 @@ struct VkReplayEngine {
             (VkDeviceSize)TAINT_IMG_PROV_WORDS * 4ull,
             std::max<VkDeviceSize>(4096ull, (VkDeviceSize)taint_prev_max_img_word * 4ull));
         taint_prev_max_img_word = 1u;
-        ResetCommandBuffer(aux_cb, 0);
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-        BeginCommandBuffer(aux_cb, &bi);
-        CmdFillBuffer(aux_cb, taint_pages_buf, 0, clear_pg_bytes, 0u);
-        CmdFillBuffer(aux_cb, taint_img_prov_buf, 0, clear_img_bytes, 0u);
-        CmdFillBuffer(aux_cb, taint_cur_out_rt_buf, 0, 16ull, 0u);
-        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
-        CmdPipelineBarrier(aux_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-        EndCommandBuffer(aux_cb);
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.commandBufferCount = 1u;
-        si.pCommandBuffers = &aux_cb;
-        QueueSubmit(q_slots[0], 1, &si, VK_NULL_HANDLE);
-        QueueWaitIdle(q_slots[0]);
+        auto emit_taint_clears = [&](VkCommandBuffer cbuf) {
+            CmdFillBuffer(cbuf, taint_pages_buf, 0, clear_pg_bytes, 0u);
+            CmdFillBuffer(cbuf, taint_img_prov_buf, 0, clear_img_bytes, 0u);
+            CmdFillBuffer(cbuf, taint_cur_out_rt_buf, 0, 16ull, 0u);
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+            CmdPipelineBarrier(cbuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        };
+        if (seen_mq && !schedule_single_queue) {
+            submit_mq_upload_cmd(emit_taint_clears);
+        } else {
+            ResetCommandBuffer(aux_cb, 0);
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+            BeginCommandBuffer(aux_cb, &bi);
+            emit_taint_clears(aux_cb);
+            EndCommandBuffer(aux_cb);
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            si.commandBufferCount = 1u;
+            si.pCommandBuffers = &aux_cb;
+            QueueSubmit(q_slots[0], 1, &si, VK_NULL_HANDLE);
+            QueueWaitIdle(q_slots[0]);
+        }
     }
 
     const TaintPipeReflect& taint_get_comp_reflect(uint64_t pipe_id) {
@@ -7322,6 +7417,7 @@ struct VkReplayEngine {
                 case SmSecCmd::COPY_BUF: {
                     VkBuffer s = lookup(bufs, cmd.h[0]), d = lookup(bufs, cmd.h[1]);
                     if (s && d && cmd.u[0]) {
+                        buf_content_ver[cmd.h[1]]++;
                         const auto* regs = reinterpret_cast<const VkBufferCopy*>(cmd.blob.data());
                         if (__builtin_expect(asset_tag_active, 0)) {
                             if (ib_slice_cached_bufs.count(cmd.h[1]) != 0u) {
@@ -7365,12 +7461,12 @@ struct VkReplayEngine {
                 }
                 case SmSecCmd::FILL_BUF: {
                     VkBuffer b = lookup(bufs, cmd.h[0]);
-                    if (b) CmdFillBuffer(cb, b, cmd.off[0], cmd.off[1], cmd.u[0]);
+                    if (b) { buf_content_ver[cmd.h[0]]++; CmdFillBuffer(cb, b, cmd.off[0], cmd.off[1], cmd.u[0]); }
                     break;
                 }
                 case SmSecCmd::UPD_BUF: {
                     VkBuffer b = lookup(bufs, cmd.h[0]);
-                    if (b && !cmd.blob.empty()) CmdUpdateBuffer(cb, b, cmd.off[0], cmd.off[1], cmd.blob.data());
+                    if (b && !cmd.blob.empty()) { buf_content_ver[cmd.h[0]]++; CmdUpdateBuffer(cb, b, cmd.off[0], cmd.off[1], cmd.blob.data()); }
                     break;
                 }
                 case SmSecCmd::CLEAR_ATT: {
@@ -7500,7 +7596,7 @@ struct VkReplayEngine {
                                 im.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                                 im.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                                 if (im.image) {
-                                    img_layouts[im.image] = im.newLayout;
+                                    set_img_layout_range(im.image, im.subresourceRange, im.newLayout);
                                     if (__builtin_expect(asset_tag_active, 0) &&
                                         im.newLayout == VK_IMAGE_LAYOUT_GENERAL &&
                                         (im.dstAccessMask & VK_ACCESS_SHADER_WRITE_BIT) != 0u) {
@@ -7544,7 +7640,7 @@ struct VkReplayEngine {
                                 im.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                                 im.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                                 if (im.image) {
-                                    img_layouts[im.image] = im.newLayout;
+                                    set_img_layout_range(im.image, im.subresourceRange, im.newLayout);
                                     if (__builtin_expect(asset_tag_active, 0) &&
                                         im.newLayout == VK_IMAGE_LAYOUT_GENERAL &&
                                         (im.dstAccessMask & (VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)) != 0ull) {
@@ -8044,23 +8140,25 @@ struct VkReplayEngine {
     }
 
     void submit_mq_batch(uint8_t qslot,
-                         const std::vector<SmClSemOp>& waits,
+                         const std::vector<SmClSemOpV2>& waits,
                          const std::vector<const std::vector<uint8_t>*>& cb_blobs,
-                         const std::vector<SmClSemOp>& sigs) {
+                         const std::vector<SmClSemOpV2>& sigs) {
         if (device_lost) return;
-        uint8_t lane = (qslot < 3u) ? qslot : 0u;
+        const bool sq_override = schedule_single_queue;
+        uint8_t lane = sq_override ? 0u : ((qslot < 3u) ? qslot : 0u);
+        const bool sq_need_barrier = (sq_override && !waits.empty());
         // Pure single-queue DX11-style inline upload fast-path:
-        // When only lane 0 has ever been used (e.g., --flatten-single-queue compiled traces),
+        // When only lane 0 has ever been used (e.g., --flatten-single-queue or --schedule=single-queue),
         // record pending staging copies directly into the leading CB on q_slots[0] — ZERO q_slots[3]
-        // queue switch and ZERO cross-queue timeline semaphore wait/signal!
+        // queue switch and ZERO multi-writer upload_sem mutation!
         const bool has_pending_pre = (!pending_upds.empty() || !pending_copy_groups.empty() || !pending_qresets.empty());
-        const bool inline_pre_q0 = (lane == 0u && has_pending_pre &&
+        const bool inline_pre_q0 = (lane == 0u && (has_pending_pre || sq_need_barrier) &&
                                     lane_done_val[1] == 0 && lane_done_val[2] == 0 &&
                                     mq_inflight[1].empty() && mq_inflight[2].empty() && mq_inflight[3].empty());
         bool inline_had_staging = false;
         uint64_t inline_staging_end = 0;
         if (!inline_pre_q0) {
-            // Multi-queue path: flush pending uploads onto q_upload (q_slots[3])
+            // Multi-queue path: flush pending uploads onto dedicated q_upload (q_slots[3])
             flush_mq_uploads();
         } else {
             inline_had_staging = has_staging_in_batch;
@@ -8068,15 +8166,21 @@ struct VkReplayEngine {
             has_staging_in_batch = false;
             pending_war_lane_mask = 0u;
         }
-        const size_t pre_cnt = inline_pre_q0 ? 1u : 0u;
+        const size_t pre_cnt = (inline_pre_q0 || sq_need_barrier) ? 1u : 0u;
         MqExecSlot ms = acquire_mq_slot(lane, cb_blobs.size() + pre_cnt);
         std::vector<VkCommandBuffer> rec_cbs;
         rec_cbs.reserve(cb_blobs.size() + pre_cnt);
-        if (inline_pre_q0 && !ms.cbs.empty()) {
+        if (pre_cnt > 0u && !ms.cbs.empty()) {
             VkCommandBuffer pcb = ms.cbs[0];
             VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
             BeginCommandBuffer(pcb, &bi);
-            emit_pending_preamble(pcb);
+            if (inline_pre_q0) emit_pending_preamble(pcb);
+            if (sq_need_barrier) {
+                VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                    VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+                CmdPipelineBarrier(pcb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                   0, 1, &mb, 0, nullptr, 0, nullptr);
+            }
             EndCommandBuffer(pcb);
             rec_cbs.push_back(pcb);
         }
@@ -8088,35 +8192,39 @@ struct VkReplayEngine {
         }
         auto st0 = std::chrono::steady_clock::now();
         VkResult sr = VK_SUCCESS;
-        uint64_t my_lane_val = lane_done_sem[lane] ? ++lane_done_val[lane] : 0ull;
-        uint64_t inline_upload_val = (inline_had_staging && upload_sem) ? ++upload_sem_val : 0ull;
-        if (inline_upload_val > 0) last_upload_waited[0] = inline_upload_val;
+        const uint64_t cand_lane_val = lane_done_sem[lane] ? (lane_done_val[lane] + 1ull) : 0ull;
+        const uint64_t prev_upload_waited = last_upload_waited[lane];
+        uint64_t new_upload_waited = prev_upload_waited;
         if (QueueSubmit2) {
             std::vector<VkSemaphoreSubmitInfo> w_infos;
             w_infos.reserve(waits.size() + 1);
-            if (upload_sem && upload_sem_val > last_upload_waited[lane]) {
+            if (upload_sem && upload_sem_val > new_upload_waited) {
                 w_infos.push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, upload_sem, upload_sem_val, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0});
-                last_upload_waited[lane] = upload_sem_val;
+                new_upload_waited = upload_sem_val;
             }
-            for (const auto& w : waits) {
-                VkSemaphore s = lookup(sems, w.sem_id);
-                if (s) w_infos.push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, s, w.value, w.stage_mask ? (VkPipelineStageFlags2)w.stage_mask : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0});
+            if (!sq_override) {
+                for (const auto& w : waits) {
+                    VkSemaphore s = lookup(sems, w.sem_id);
+                    if (s) w_infos.push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, s,
+                                              w.is_timeline ? w.value : 0ull,
+                                              w.stage_mask ? (VkPipelineStageFlags2)w.stage_mask : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0});
+                }
             }
             std::vector<VkCommandBufferSubmitInfo> cb_infos(rec_cbs.size());
             for (size_t i = 0; i < rec_cbs.size(); ++i) {
                 cb_infos[i] = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, rec_cbs[i], 0};
             }
             std::vector<VkSemaphoreSubmitInfo> s_infos;
-            s_infos.reserve(sigs.size() + 2);
-            if (lane_done_sem[lane] && my_lane_val > 0) {
-                s_infos.push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, lane_done_sem[lane], my_lane_val, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0});
-            }
-            if (inline_upload_val > 0) {
-                s_infos.push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, upload_sem, inline_upload_val, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0});
+            s_infos.reserve(sigs.size() + 1);
+            if (lane_done_sem[lane] && cand_lane_val > 0) {
+                s_infos.push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, lane_done_sem[lane], cand_lane_val, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0});
             }
             for (const auto& sg : sigs) {
+                if (sq_override && !sg.is_timeline) continue;
                 VkSemaphore s = lookup(sems, sg.sem_id);
-                if (s) s_infos.push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, s, sg.value, sg.stage_mask ? (VkPipelineStageFlags2)sg.stage_mask : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0});
+                if (s) s_infos.push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, s,
+                                          sg.is_timeline ? sg.value : 0ull,
+                                          sg.stage_mask ? (VkPipelineStageFlags2)sg.stage_mask : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0});
             }
             VkSubmitInfo2 si2{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0,
                 (uint32_t)w_infos.size(), w_infos.empty() ? nullptr : w_infos.data(),
@@ -8127,28 +8235,28 @@ struct VkReplayEngine {
             std::vector<VkSemaphore> w_sems, s_sems;
             std::vector<uint64_t> w_vals, s_vals;
             std::vector<VkPipelineStageFlags> w_stages;
-            if (upload_sem && upload_sem_val > last_upload_waited[lane]) {
+            if (upload_sem && upload_sem_val > new_upload_waited) {
                 w_sems.push_back(upload_sem); w_vals.push_back(upload_sem_val);
                 w_stages.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-                last_upload_waited[lane] = upload_sem_val;
+                new_upload_waited = upload_sem_val;
             }
-            for (const auto& w : waits) {
-                VkSemaphore s = lookup(sems, w.sem_id);
-                if (s) {
-                    w_sems.push_back(s); w_vals.push_back(w.value);
-                    VkPipelineStageFlags st = (VkPipelineStageFlags)(w.stage_mask & 0xFFFFu);
-                    w_stages.push_back(st ? st : (VkPipelineStageFlags)VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+            if (!sq_override) {
+                for (const auto& w : waits) {
+                    VkSemaphore s = lookup(sems, w.sem_id);
+                    if (s) {
+                        w_sems.push_back(s); w_vals.push_back(w.is_timeline ? w.value : 0ull);
+                        VkPipelineStageFlags st = (VkPipelineStageFlags)(w.stage_mask & 0xFFFFu);
+                        w_stages.push_back(st ? st : (VkPipelineStageFlags)VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                    }
                 }
             }
-            if (lane_done_sem[lane] && my_lane_val > 0) {
-                s_sems.push_back(lane_done_sem[lane]); s_vals.push_back(my_lane_val);
-            }
-            if (inline_upload_val > 0) {
-                s_sems.push_back(upload_sem); s_vals.push_back(inline_upload_val);
+            if (lane_done_sem[lane] && cand_lane_val > 0) {
+                s_sems.push_back(lane_done_sem[lane]); s_vals.push_back(cand_lane_val);
             }
             for (const auto& sg : sigs) {
+                if (sq_override && !sg.is_timeline) continue;
                 VkSemaphore s = lookup(sems, sg.sem_id);
-                if (s) { s_sems.push_back(s); s_vals.push_back(sg.value); }
+                if (s) { s_sems.push_back(s); s_vals.push_back(sg.is_timeline ? sg.value : 0ull); }
             }
             VkTimelineSemaphoreSubmitInfo tsi{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr,
                 (uint32_t)w_vals.size(), w_vals.empty() ? nullptr : w_vals.data(),
@@ -8162,27 +8270,36 @@ struct VkReplayEngine {
         prof_submit_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - st0).count();
         stat_mq_submits++;
         stat_batches_submitted++;
-        if (inline_upload_val > 0) {
-            staging_inflight.push_back({inline_upload_val, inline_staging_end});
-        }
-        if (sr == VK_SUCCESS && my_lane_val > 0) {
-            PendingDagNode node;
-            node.lane = lane;
-            node.lane_val = my_lane_val;
-            for (const auto& w : waits) if (lookup(sems, w.sem_id)) node.waits.push_back({w.sem_id, w.value});
-            for (const auto& sg : sigs) if (lookup(sems, sg.sem_id)) node.sigs.push_back({sg.sem_id, sg.value});
-            unresolved_dag.push_back(std::move(node));
-            resolve_dag();
-        }
-        if (sr != VK_SUCCESS) {
+        if (sr == VK_SUCCESS) {
+            last_upload_waited[lane] = new_upload_waited;
+            if (cand_lane_val > 0) lane_done_val[lane] = cand_lane_val;
+            // Single-writer staging retirement: inline uploads on lane 0 retire on lane_done_sem[0] (NEVER multi-writer upload_sem!)
+            if (inline_had_staging && lane_done_sem[lane] && cand_lane_val > 0) {
+                staging_inflight.push_back({lane_done_sem[lane], cand_lane_val, inline_staging_end});
+            }
+            if (cand_lane_val > 0) {
+                PendingDagNode node;
+                node.lane = lane;
+                node.lane_val = cand_lane_val;
+                if (!sq_override) {
+                    for (const auto& w : waits) if (lookup(sems, w.sem_id)) node.waits.push_back(w);
+                }
+                for (const auto& sg : sigs) if (lookup(sems, sg.sem_id)) node.sigs.push_back(sg);
+                unresolved_dag.push_back(std::move(node));
+                resolve_dag();
+            }
+            mq_inflight[lane].push_back(std::move(ms));
+        } else {
             stat_submit_fail++;
+            sync_faulted = true;
             if (stat_submit_fail <= 5) {
                 fprintf(stderr, "[replay] ERROR: submit_mq_batch(lane=%u, cbs=%zu, w=%zu, s=%zu) r=%d\n",
                         (unsigned)lane, rec_cbs.size(), waits.size(), sigs.size(), (int)sr);
             }
             if (sr == VK_ERROR_DEVICE_LOST) device_lost = true;
+            if (ms.cp && ResetCommandPool) ResetCommandPool(dev, ms.cp, 0);
+            mq_free[lane].push_back(std::move(ms));
         }
-        mq_inflight[lane].push_back(std::move(ms));
         static bool wait_every_mq = (getenv("SMRAST_MQ_WAIT_EVERY_SUBMIT") != nullptr && atoi(getenv("SMRAST_MQ_WAIT_EVERY_SUBMIT")) != 0);
         if ((sync_mode || wait_every_mq) && !device_lost) {
             wait_resolved_mq_lanes();
@@ -8196,40 +8313,54 @@ struct VkReplayEngine {
         VkDeviceSize bytes = (VkDeviceSize)w * h * 4ull;
         if (!ensure_readback(bytes)) return false;
 
-        ResetCommandBuffer(aux_cb, 0);
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-        BeginCommandBuffer(aux_cb, &bi);
-        VkImageLayout cur_lay = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-        auto lit = img_layouts.find(im);
-        if (lit != img_layouts.end() && lit->second != VK_IMAGE_LAYOUT_UNDEFINED) cur_lay = lit->second;
-        if (cur_lay != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
-            VkImageMemoryBarrier to_src{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
-                VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                cur_lay, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im,
-                {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-            CmdPipelineBarrier(aux_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                               0, 0, nullptr, 0, nullptr, 1, &to_src);
+        auto record_readback = [&](VkCommandBuffer cbuf) {
+            VkImageLayout cur_lay = get_img_layout_subres(im, 0u, 0u, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+            if (cur_lay != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+                VkImageMemoryBarrier to_src{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+                    VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                    cur_lay, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im,
+                    {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+                CmdPipelineBarrier(cbuf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   0, 0, nullptr, 0, nullptr, 1, &to_src);
+            }
+            VkBufferImageCopy reg{};
+            reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            reg.imageExtent = {w, h, 1};
+            CmdCopyImageToBuffer(cbuf, im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb_buf, 1, &reg);
+            if (cur_lay != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+                VkImageMemoryBarrier restore{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+                    VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, cur_lay,
+                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im,
+                    {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+                CmdPipelineBarrier(cbuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                   0, 0, nullptr, 0, nullptr, 1, &restore);
+            }
+        };
+        if (seen_mq && !schedule_single_queue && WaitSemaphores && upload_sem) {
+            submit_mq_upload_cmd(record_readback);
+            if (upload_sem_val > 0ull) {
+                VkSemaphoreWaitInfo swi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &upload_sem, &upload_sem_val};
+                VkResult wr = WaitSemaphores(dev, &swi, 10000000000ull);
+                if (wr != VK_SUCCESS) {
+                    fprintf(stderr, "[replay] ERROR: dump_present_ppm WaitSemaphores r=%d\n", (int)wr);
+                    if (wr == VK_ERROR_DEVICE_LOST) device_lost = true;
+                    return false;
+                }
+            }
+        } else {
+            ResetCommandBuffer(aux_cb, 0);
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+            BeginCommandBuffer(aux_cb, &bi);
+            record_readback(aux_cb);
+            EndCommandBuffer(aux_cb);
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &aux_cb;
+            QueueSubmit(q, 1, &si, VK_NULL_HANDLE);
+            QueueWaitIdle(q);
         }
-        VkBufferImageCopy reg{};
-        reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        reg.imageExtent = {w, h, 1};
-        CmdCopyImageToBuffer(aux_cb, im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb_buf, 1, &reg);
-        if (cur_lay != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
-            VkImageMemoryBarrier restore{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
-                VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, cur_lay,
-                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im,
-                {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-            CmdPipelineBarrier(aux_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                               0, 0, nullptr, 0, nullptr, 1, &restore);
-        }
-        EndCommandBuffer(aux_cb);
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &aux_cb;
-        QueueSubmit(q, 1, &si, VK_NULL_HANDLE);
-        QueueWaitIdle(q);
 
         double sum = 0.0;
         for (size_t i = 0; i < (size_t)w * h; ++i) sum += (rb_ptr[i*4] + rb_ptr[i*4+1] + rb_ptr[i*4+2]) / 3.0;
@@ -8243,7 +8374,15 @@ struct VkReplayEngine {
             tap_frame.pass_mode = TapPassMode::OFF;
             return;
         }
-        drain_all_gpu();
+        // Non-draining TapEpoch boundary (P0-07):
+        // On multi-queue traces, NEVER call drain_all_gpu() (which blocks on cross-frame async-compute queues);
+        // flush pending uploads and wait ONLY on already-resolved lanes if a previous Tap frame touched staging.
+        if (seen_mq && !schedule_single_queue) {
+            flush_mq_uploads();
+            if (tap_frame.active) (void)wait_resolved_mq_lanes();
+        } else {
+            drain_all_gpu();
+        }
         tap_frame.reset_frame(fid);
         if (tap_cfg.asset_mrt_enabled) taint_begin_frame();
     }
@@ -8758,7 +8897,7 @@ struct VkReplayEngine {
                 pending_ib_draws.reserve(tap_frame.ind_ib_copies.size() + tap_frame.direct_gpu_ib_draws.size());
                 for (const auto& dr : tap_frame.direct_gpu_ib_draws) {
                     if (dr.draw_vec_idx < tap_frame.draws.size() && dr.idx_cnt >= 3u) {
-                        pending_ib_draws.push_back({dr.draw_vec_idx, {dr.ib_buf_id, dr.byte_off, dr.idx_cnt, dr.ib_type & 1u}});
+                        pending_ib_draws.push_back({dr.draw_vec_idx, {dr.ib_buf_id, dr.byte_off, dr.idx_cnt, dr.ib_type & 1u, get_buf_content_ver(dr.ib_buf_id)}});
                     }
                 }
                 if (tap_staging_ptr) {
@@ -8771,7 +8910,7 @@ struct VkReplayEngine {
                         if (idx_cnt < 3u || inst_cnt == 0u) continue;
                         const uint32_t tbit = (ic.ib_type == 1u) ? 1u : 0u;
                         const uint64_t boff = ic.ib_off + (uint64_t)first_idx * (tbit ? 4ull : 2ull);
-                        pending_ib_draws.push_back({ic.draw_vec_idx, {ic.ib_buf_id, boff, idx_cnt, tbit}});
+                        pending_ib_draws.push_back({ic.draw_vec_idx, {ic.ib_buf_id, boff, idx_cnt, tbit, get_buf_content_ver(ic.ib_buf_id)}});
                     }
                 }
                 for (const auto& pd : pending_ib_draws) {
@@ -9324,7 +9463,7 @@ struct VkReplayEngine {
                         case SMCL_DESTROY_IMG: {
                             auto it = imgs.find(oid);
                             if (it != imgs.end()) {
-                                img_layouts.erase(it->second);
+                                erase_img_layouts(it->second);
                                 if (it->second && it->second != dummy_img) {
                                     if (defer) dd.imgs.push_back(it->second);
                                     else if (DestroyImage) DestroyImage(dev, it->second, nullptr);
@@ -10988,12 +11127,12 @@ struct VkReplayEngine {
                         qslot = c.u8();
                     }
                     uint32_t wc = c.u32();
-                    std::vector<SmClSemOp> waits;
+                    std::vector<SmClSemOpV2> waits;
                     waits.reserve(wc);
                     for (uint32_t i = 0; i < wc; ++i) {
                         uint64_t sh = c.u64(), val = c.u64(), stg = c.u64();
                         uint8_t is_tl = is_v2 ? c.u8() : 1u;
-                        if (is_tl && val > 0) waits.push_back({sh, val, stg ? stg : (uint64_t)VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT});
+                        if (sh && (!is_tl || val > 0)) waits.push_back({sh, val, stg ? stg : (uint64_t)VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, is_tl});
                     }
                     uint32_t cc = c.u32();
                     std::vector<std::shared_ptr<const std::vector<uint8_t>>> held_blobs;
@@ -11026,12 +11165,12 @@ struct VkReplayEngine {
                         }
                     }
                     uint32_t sc = c.u32();
-                    std::vector<SmClSemOp> sigs;
+                    std::vector<SmClSemOpV2> sigs;
                     sigs.reserve(sc);
                     for (uint32_t i = 0; i < sc; ++i) {
                         uint64_t sh = c.u64(), val = c.u64(), stg = c.u64();
                         uint8_t is_tl = is_v2 ? c.u8() : 1u;
-                        if (is_tl && val > 0) sigs.push_back({sh, val, stg ? stg : (uint64_t)VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT});
+                        if (sh && (!is_tl || val > 0)) sigs.push_back({sh, val, stg ? stg : (uint64_t)VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, is_tl});
                     }
                     if (__builtin_expect(tap_frame.active && tap_frame.pass_mode == TapPassMode::NORMAL &&
                                          (tap_cfg.id_pass_enabled || tap_cfg.dual_hide_enabled || tap_cfg.auto_roi_enabled || tap_cfg.asset_mrt_enabled), 0)) {
@@ -11053,21 +11192,27 @@ struct VkReplayEngine {
                     ensure_lazy_retire_for_hazard();
                     seen_mq = true;
                     uint8_t qslot = c.u8();
-                    uint8_t lane = (qslot < 3u) ? qslot : 0u;
+                    uint8_t lane = schedule_single_queue ? 0u : ((qslot < 3u) ? qslot : 0u);
                     uint32_t wc = c.u32();
                     std::vector<VkSemaphore> w_sems; std::vector<uint64_t> w_vals;
-                    std::vector<std::pair<uint64_t, uint64_t>> dag_waits, dag_sigs;
+                    std::vector<SmClSemOpV2> dag_waits, dag_sigs;
                     for (uint32_t i = 0; i < wc; ++i) {
                         uint64_t sid = c.u64(), val = c.u64();
                         VkSemaphore s = lookup(sems, sid);
-                        if (s) { w_sems.push_back(s); w_vals.push_back(val); dag_waits.push_back({sid, val}); }
+                        if (s && !schedule_single_queue) {
+                            w_sems.push_back(s); w_vals.push_back(val);
+                            dag_waits.push_back({sid, val, 0ull, 1u});
+                        }
                     }
                     uint32_t sc = c.u32();
                     std::vector<VkSemaphore> s_sems; std::vector<uint64_t> s_vals;
                     for (uint32_t i = 0; i < sc; ++i) {
                         uint64_t sid = c.u64(), val = c.u64();
                         VkSemaphore s = lookup(sems, sid);
-                        if (s) { s_sems.push_back(s); s_vals.push_back(val); dag_sigs.push_back({sid, val}); }
+                        if (s) {
+                            s_sems.push_back(s); s_vals.push_back(val);
+                            dag_sigs.push_back({sid, val, 0ull, 1u});
+                        }
                     }
                     uint32_t info_cnt = c.u32();
                     std::vector<VkBindSparseInfo> infos(info_cnt);
@@ -11230,6 +11375,7 @@ struct VkReplayEngine {
                         const bool is_xor = ((flags & SMCL_UPLOAD_FLAG_XOR) != 0u);
                         if (is_xor) stat_xor_ops += total_spans;
                         auto apply_span_to_shadow = [&](uint64_t mid, uint64_t off, const uint8_t* src, uint32_t len, uint8_t* opt_dst) -> const uint8_t* {
+                            mem_content_ver[mid]++;
                             auto& sh = mem_shadows[mid];
                             const size_t need = (size_t)(off + len);
                             if (sh.size() < need) {
@@ -11465,6 +11611,8 @@ int main(int argc, char** argv) {
     bool verify_mem = false;
     bool sync_mode = (getenv("SMRAST_REPLAY_SYNC") != nullptr && atoi(getenv("SMRAST_REPLAY_SYNC")) != 0);
     bool strict_replay_cli = false;
+    bool validate_sync_graph_cli = false;
+    std::string schedule_mode_cli = "native"; // native | single-queue | auto
     uint32_t gpu_index = 0;
     uint64_t max_frames = 0, dump_from = 0, bench_lo = 0, bench_hi = 0;
     std::unordered_set<uint64_t> dump_set;
@@ -11472,6 +11620,9 @@ int main(int argc, char** argv) {
         if (strcmp(argv[i], "--verify") == 0) verify_mem = true;
         else if (strcmp(argv[i], "--sync") == 0) sync_mode = true;
         else if (strcmp(argv[i], "--strict-replay") == 0) strict_replay_cli = true;
+        else if (strcmp(argv[i], "--validate-sync-graph") == 0) validate_sync_graph_cli = true;
+        else if (strncmp(argv[i], "--schedule=", 11) == 0) schedule_mode_cli = argv[i] + 11;
+        else if (strcmp(argv[i], "--schedule") == 0 && i + 1 < argc) schedule_mode_cli = argv[++i];
         else if ((strcmp(argv[i], "--vk-check") == 0 || strcmp(argv[i], "--icd") == 0) && i + 1 < argc) vk_icd = argv[++i];
         else if (strcmp(argv[i], "--render") == 0 && i + 1 < argc) render_out = argv[++i];
         else if (strcmp(argv[i], "--gpu") == 0 && i + 1 < argc) gpu_index = (uint32_t)strtoul(argv[++i], nullptr, 10);
@@ -11608,6 +11759,45 @@ int main(int argc, char** argv) {
             fflush(stdout);
         }
         if (!eng.init(vk_icd, gpu_index, dir)) { fprintf(stderr, "[smrast_replay] ERROR: failed to initialize Vulkan ICD %s\n", vk_icd.c_str()); return 2; }
+        if (schedule_mode_cli == "single-queue") {
+            eng.schedule_single_queue = true;
+        }
+        if (validate_sync_graph_cli || schedule_mode_cli == "auto" || schedule_mode_cli == "single-queue") {
+            smrast::sync::SyncGraph sg;
+            smrast::trace::TraceScanSummary ssum{};
+            if (!smrast::trace::scan_trace_dir_to_sync_graph(dir, sg, ssum)) {
+                fprintf(stderr, "[smrast_replay] ERROR: sync-graph pre-scan failed: %s\n", ssum.error_detail.c_str());
+                if (validate_sync_graph_cli || strict_replay_cli) return 3;
+            } else {
+                smrast::sync::PhysicalQueueTopology topo{};
+                topo.num_hw_queues = eng.num_hw_queues;
+                auto plan = sg.solve(topo);
+                auto alias_dl = sg.check_capture_order_deadlocks(topo);
+                printf("[smrast_replay --sync-graph] nodes=%zu ok=%d future_waits=%llu hw_queues=%u capture_alias_deadlocks=%zu\n",
+                       sg.nodes().size(), (int)plan.ok, (unsigned long long)plan.cross_frame_future_waits,
+                       eng.num_hw_queues, alias_dl.size());
+                if (!plan.ok && (validate_sync_graph_cli || strict_replay_cli)) {
+                    for (size_t di = 0; di < std::min<size_t>(plan.diagnostics.size(), 10u); ++di) {
+                        fprintf(stderr, "[smrast_replay --sync-graph] DIAG: %s\n", plan.diagnostics[di].detail.c_str());
+                    }
+                    return 3;
+                }
+                if (schedule_mode_cli == "auto" && (!alias_dl.empty() || eng.num_hw_queues <= 1u)) {
+                    auto sqp = sg.plan_single_queue();
+                    if (sqp.ok) {
+                        eng.schedule_single_queue = true;
+                        printf("[smrast_replay --schedule=auto] Switched to deadlock-free single-queue schedule with barriers\n");
+                    }
+                }
+                if (schedule_mode_cli == "single-queue") {
+                    auto sqp = sg.plan_single_queue();
+                    if (!sqp.ok) {
+                        fprintf(stderr, "[smrast_replay --schedule=single-queue] ERROR: trace cannot be safely flattened to single queue!\n");
+                        return 3;
+                    }
+                }
+            }
+        }
         eng.init_pcache(pcache_path);
         SharedBlobCache shared_cb_cache;
         SharedBlobCache shared_chunk_cache;
