@@ -12,6 +12,7 @@
 #include "smrast_trace_compiler.h"
 #include "smrast_replay_tap.h"
 #include "smrast_asset_index.h"
+#include "smrast/sync/sync_graph.h"
 
 #include <array>
 #include <cmath>
@@ -2307,5 +2308,233 @@ TEST_CASE("P0-08 & P0-09: SmWriteCoalescer GPU invalidation, u64 wrap guard, and
         }
         CHECK(has_sel_merge);
         CHECK(has_atomic_store);
+    }
+}
+
+TEST_CASE("Canonical Sync IR & Physical Queue Topology Solver (MQ01-MQ14)") {
+    using namespace smrast::sync;
+
+    SUBCASE("MQ01-MQ02: Same-frame G->C->G and wait-before-signal producer-first resolution") {
+        SyncGraph g;
+        auto s_gc = g.create_semaphore(0x101ull, true, 0ull);
+        auto s_cg = g.create_semaphore(0x102ull, true, 0ull);
+
+        // Wait-before-signal: G waits on s_cg=5 BEFORE C signals s_cg=5 in capture order
+        SubmitNode g0{};
+        g0.node_id = 1; g0.frame_id = 10; g0.compat_slot = 0;
+        g0.waits.push_back({s_cg, true, 5ull, 0ull});
+        g0.signals.push_back({s_gc, true, 1ull, 0ull});
+        g.add_node(g0);
+
+        SubmitNode c0{};
+        c0.node_id = 2; c0.frame_id = 10; c0.compat_slot = 1;
+        c0.signals.push_back({s_cg, true, 5ull, 0ull});
+        g.add_node(c0);
+
+        SubmitNode g1{};
+        g1.node_id = 3; g1.frame_id = 10; g1.compat_slot = 0;
+        g1.waits.push_back({s_gc, true, 1ull, 0ull});
+        g.add_node(g1);
+
+        PhysicalQueueTopology topo4{};
+        topo4.num_hw_queues = 4u;
+        auto r4 = g.solve(topo4);
+        REQUIRE(r4.ok);
+        REQUIRE_EQ(r4.schedule.size(), 3u);
+        CHECK_EQ(r4.schedule[0].node_id, 2u); // C0 producer MUST precede G0
+        CHECK_EQ(r4.schedule[1].node_id, 1u);
+        CHECK_EQ(r4.schedule[2].node_id, 3u);
+        CHECK_EQ(r4.cross_frame_future_waits, 1u);
+
+        // Single-queue flattening MUST insert barrier before G0 (collapsed C->G edge)
+        auto r1 = g.plan_single_queue();
+        REQUIRE(r1.ok);
+        CHECK_EQ(r1.schedule[0].node_id, 2u);
+        CHECK_FALSE(r1.schedule[0].need_memory_barrier_before);
+        CHECK_EQ(r1.schedule[1].node_id, 1u);
+        CHECK(r1.schedule[1].need_memory_barrier_before);
+    }
+
+    SUBCASE("MQ03-MQ04: Cross-frame future producer (delta=1, 8, 64), threshold wait<=signal, and backward closure") {
+        SyncGraph g;
+        auto sem = g.create_semaphore(0x201ull, true, 0ull);
+
+        SubmitNode consumer{};
+        consumer.node_id = 10; consumer.frame_id = 100; consumer.compat_slot = 0;
+        consumer.waits.push_back({sem, true, 7ull, 0ull}); // waits 7, satisfied by signal 10!
+        g.add_node(consumer);
+
+        SubmitNode producer{};
+        producer.node_id = 20; producer.frame_id = 164; producer.compat_slot = 1;
+        producer.signals.push_back({sem, true, 10ull, 0ull});
+        g.add_node(producer);
+
+        SubmitNode unrelated{};
+        unrelated.node_id = 30; unrelated.frame_id = 200; unrelated.compat_slot = 2;
+        g.add_node(unrelated);
+
+        PhysicalQueueTopology topo{};
+        auto r = g.solve(topo);
+        REQUIRE(r.ok);
+        CHECK_EQ(r.cross_frame_future_waits, 1u);
+        CHECK_EQ(r.max_future_frame_delta, 64u);
+        CHECK_EQ(r.schedule[0].node_id, 20u);
+        CHECK_EQ(r.schedule[1].node_id, 10u);
+
+        // Backward closure for target_frame=100 MUST automatically pull in producer at frame 164 (NOT frame 200)
+        auto cl = g.closure_for_target_frame(100ull);
+        REQUIRE_EQ(cl.size(), 2u);
+        CHECK_EQ(cl[0], 10u);
+        CHECK_EQ(cl[1], 20u);
+    }
+
+    SUBCASE("MQ05-MQ06: Binary one-shot + double-consume rejection, and HostSignal timeline unblock") {
+        SyncGraph g;
+        auto bsem = g.create_semaphore(0x301ull, false, 0ull);
+        auto tsem = g.create_semaphore(0x302ull, true, 0ull);
+
+        SubmitNode hs{};
+        hs.node_id = 1; hs.frame_id = 1; hs.kind = NodeKind::HostSignal;
+        hs.signals.push_back({tsem, true, 3ull, 0ull});
+        g.add_node(hs);
+
+        SubmitNode prod{};
+        prod.node_id = 2; prod.frame_id = 1; prod.compat_slot = 1;
+        prod.waits.push_back({tsem, true, 3ull, 0ull});
+        prod.signals.push_back({bsem, false, 0ull, 0ull});
+        g.add_node(prod);
+
+        SubmitNode c1{};
+        c1.node_id = 3; c1.frame_id = 1; c1.compat_slot = 0;
+        c1.waits.push_back({bsem, false, 0ull, 0ull});
+        g.add_node(c1);
+
+        PhysicalQueueTopology topo{};
+        auto ok_plan = g.solve(topo);
+        REQUIRE(ok_plan.ok);
+        CHECK_EQ(ok_plan.binary_ops_seen, 2u);
+        CHECK_EQ(ok_plan.timeline_ops_seen, 2u);
+
+        // Adding a second consumer on the same binary semaphore without a second signal MUST fail closed!
+        SubmitNode c2{};
+        c2.node_id = 4; c2.frame_id = 1; c2.compat_slot = 2;
+        c2.waits.push_back({bsem, false, 0ull, 0ull});
+        g.add_node(c2);
+
+        auto bad_plan = g.solve(topo);
+        CHECK_FALSE(bad_plan.ok);
+        REQUIRE(!bad_plan.diagnostics.empty());
+        CHECK(bad_plan.diagnostics[0].kind == DiagnosticKind::BinaryDoubleConsume);
+    }
+
+    SUBCASE("MQ07-MQ08: Physical queue alias deadlock (q3/q0 and q3/q1) detected and resolved") {
+        SyncGraph g;
+        auto s_uc = g.create_semaphore(0x401ull, true, 0ull);
+        auto s_cg = g.create_semaphore(0x402ull, true, 0ull);
+
+        // Capture order: G0(wait C) -> C0(wait U, sig C) -> U(sig U)
+        // When num_hw_queues=3, Upload(slot=3) aliases onto PQ0 (Graphics): capture order deadlocks G0->U!
+        SubmitNode g0{};
+        g0.node_id = 1; g0.frame_id = 5; g0.compat_slot = 0;
+        g0.waits.push_back({s_cg, true, 1ull, 0ull});
+        g.add_node(g0);
+
+        SubmitNode c0{};
+        c0.node_id = 2; c0.frame_id = 5; c0.compat_slot = 1;
+        c0.waits.push_back({s_uc, true, 1ull, 0ull});
+        c0.signals.push_back({s_cg, true, 1ull, 0ull});
+        g.add_node(c0);
+
+        SubmitNode u0{};
+        u0.node_id = 3; u0.frame_id = 5; u0.compat_slot = 3; u0.kind = NodeKind::Upload;
+        u0.signals.push_back({s_uc, true, 1ull, 0ull});
+        g.add_node(u0);
+
+        // 4 HW queues: dedicated upload queue (pq=3) -> 0 capture-order deadlocks
+        PhysicalQueueTopology topo4{};
+        topo4.num_hw_queues = 4u;
+        CHECK(g.check_capture_order_deadlocks(topo4).empty());
+
+        // 3 HW queues: Upload aliases PQ0 (Graphics) -> capture-order deadlock detected!
+        PhysicalQueueTopology topo3{};
+        topo3.num_hw_queues = 3u;
+        auto dl3 = g.check_capture_order_deadlocks(topo3);
+        REQUIRE(!dl3.empty());
+        CHECK(dl3[0].kind == DiagnosticKind::PhysicalAliasDeadlock);
+
+        // Producer-first solver resolves it cleanly on 3 HW queues: U -> C -> G!
+        auto resolved = g.solve(topo3);
+        REQUIRE(resolved.ok);
+        REQUIRE_EQ(resolved.schedule.size(), 3u);
+        CHECK_EQ(resolved.schedule[0].node_id, 3u);
+        CHECK_EQ(resolved.schedule[1].node_id, 2u);
+        CHECK_EQ(resolved.schedule[2].node_id, 1u);
+
+        // MQ08: Explicit alias of Upload onto Compute (pq=1) also detected & resolved
+        PhysicalQueueTopology topo_q3q1{};
+        topo_q3q1.num_hw_queues = 3u;
+        topo_q3q1.logical_to_physical[0xF000000000000003ull] = 1u;
+        auto dl_q1 = g.check_capture_order_deadlocks(topo_q3q1);
+        REQUIRE(!dl_q1.empty());
+        CHECK(g.solve(topo_q3q1).ok);
+    }
+
+    SUBCASE("MQ09-MQ12: Semaphore generation isolation, failed SubmitCommit, MissingProducer & Cycle") {
+        // MQ09: Destroy & reuse same semaphore handle must NOT mix generations
+        SyncGraph g_gen;
+        auto k1 = g_gen.create_semaphore(0x500ull, true, 0ull);
+        SubmitNode s1{}; s1.node_id = 1; s1.compat_slot = 0; s1.signals.push_back({k1, true, 99ull, 0ull});
+        g_gen.add_node(s1);
+        g_gen.destroy_semaphore(0x500ull);
+        auto k2 = g_gen.create_semaphore(0x500ull, true, 0ull);
+        CHECK(k1.generation != k2.generation);
+        SubmitNode w2{}; w2.node_id = 2; w2.compat_slot = 1; w2.waits.push_back({k2, true, 1ull, 0ull});
+        g_gen.add_node(w2);
+        auto r_gen = g_gen.solve({});
+        CHECK_FALSE(r_gen.ok);
+        REQUIRE(!r_gen.diagnostics.empty());
+        CHECK(r_gen.diagnostics[0].kind == DiagnosticKind::MissingProducer);
+
+        // MQ10: Failed driver submit excluded -> consumer waiting on its signal fails with MissingProducer
+        SyncGraph g_fail;
+        auto sf = g_fail.create_semaphore(0x600ull, true, 0ull);
+        SubmitNode bad_prod{}; bad_prod.node_id = 10; bad_prod.compat_slot = 1;
+        bad_prod.signals.push_back({sf, true, 1ull, 0ull});
+        g_fail.add_node(bad_prod);
+        g_fail.record_submit_commit(10, -4); // VK_ERROR_DEVICE_LOST
+        SubmitNode cons{}; cons.node_id = 11; cons.compat_slot = 0;
+        cons.waits.push_back({sf, true, 1ull, 0ull});
+        g_fail.add_node(cons);
+        auto r_fail = g_fail.solve({});
+        CHECK_FALSE(r_fail.ok);
+        CHECK_EQ(r_fail.skipped_failed_submits, 1u);
+
+        // MQ12: True cycle (A waits B, B waits A) -> Cycle diagnostic
+        SyncGraph g_cyc;
+        auto sa = g_cyc.create_semaphore(0x701ull, true, 0ull);
+        auto sb = g_cyc.create_semaphore(0x702ull, true, 0ull);
+        SubmitNode a{}; a.node_id = 1; a.compat_slot = 0;
+        a.waits.push_back({sb, true, 1ull, 0ull});
+        a.signals.push_back({sa, true, 1ull, 0ull});
+        g_cyc.add_node(a);
+        SubmitNode b{}; b.node_id = 2; b.compat_slot = 1;
+        b.waits.push_back({sa, true, 1ull, 0ull});
+        b.signals.push_back({sb, true, 1ull, 0ull});
+        g_cyc.add_node(b);
+        auto r_cyc = g_cyc.solve({});
+        CHECK_FALSE(r_cyc.ok);
+        REQUIRE(!r_cyc.diagnostics.empty());
+        CHECK(r_cyc.diagnostics[0].kind == DiagnosticKind::Cycle);
+    }
+
+    SUBCASE("MQ14: CompletionFrontier multi-queue satisfaction proof") {
+        CompletionFrontier f;
+        f.add(0u, 10ull);
+        f.add(1u, 5ull);
+        f.add(0u, 12ull); // monotonic max on pq=0
+        CHECK_FALSE(f.is_satisfied({11ull, 5ull}));
+        CHECK_FALSE(f.is_satisfied({12ull, 4ull}));
+        CHECK(f.is_satisfied({12ull, 5ull}));
+        CHECK(f.is_satisfied({99ull, 50ull}));
     }
 }

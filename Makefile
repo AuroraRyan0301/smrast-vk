@@ -18,7 +18,7 @@ all: icd tools bench
 
 icd: $(TARGET) $(SHADERS)
 
-tools: $(CALLLOG_LAYER) $(CALLLOG_LAYER_JSON) $(VCLOCK_LIB) $(BUILD_DIR)/smrast_replay $(BUILD_DIR)/smrast_trace_compile $(BUILD_DIR)/smrast_index_forge
+tools: $(CALLLOG_LAYER) $(CALLLOG_LAYER_JSON) $(VCLOCK_LIB) $(BUILD_DIR)/smrast_replay $(BUILD_DIR)/smrast_trace_compile $(BUILD_DIR)/smrast_trace_graph $(BUILD_DIR)/smrast_index_forge
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -38,8 +38,8 @@ $(CALLLOG_LAYER_JSON): | $(BUILD_DIR)
 $(VCLOCK_LIB): src/smrast_vclock_audio.cpp src/smrast_vclock.map | $(BUILD_DIR)
 	$(CXX) -O3 -std=c++17 -fPIC -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-parameter -shared -Wl,--version-script=src/smrast_vclock.map src/smrast_vclock_audio.cpp -o $@ -ldl -lpthread
 
-$(BUILD_DIR)/smrast_replay: tools/smrast_replay.cpp src/smrast_replay_tap.cpp src/smrast_asset_index.cpp src/smrast_trace_opt.cpp src/smrast_spirv_ir.cpp src/smrast_config.cpp src/smrast_dispatch.cpp include/smrast_calllog.h include/smrast_seccmd.h include/smrast_replay_tap.h include/smrast_asset_index.h include/smrast_trace_compiler.h include/smrast_spirv_ir.h | $(BUILD_DIR)
-	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude $(VK_EXTRA_INC) tools/smrast_replay.cpp src/smrast_replay_tap.cpp src/smrast_asset_index.cpp src/smrast_trace_opt.cpp src/smrast_spirv_ir.cpp src/smrast_config.cpp src/smrast_dispatch.cpp -o $@ -ldl -lpthread
+$(BUILD_DIR)/smrast_replay: tools/smrast_replay.cpp src/smrast_replay_tap.cpp src/smrast_asset_index.cpp src/smrast_trace_opt.cpp src/smrast_spirv_ir.cpp src/smrast_config.cpp src/smrast_dispatch.cpp src/sync/sync_graph.cpp src/trace/trace_scanner.cpp include/smrast_calllog.h include/smrast_seccmd.h include/smrast_replay_tap.h include/smrast_asset_index.h include/smrast_trace_compiler.h include/smrast_spirv_ir.h include/smrast/sync/sync_graph.h include/smrast/trace/trace_scanner.h | $(BUILD_DIR)
+	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude $(VK_EXTRA_INC) tools/smrast_replay.cpp src/smrast_replay_tap.cpp src/smrast_asset_index.cpp src/smrast_trace_opt.cpp src/smrast_spirv_ir.cpp src/smrast_config.cpp src/smrast_dispatch.cpp src/sync/sync_graph.cpp src/trace/trace_scanner.cpp -o $@ -ldl -lpthread
 
 OOZ_OBJS := $(BUILD_DIR)/ooz_kraken.o $(BUILD_DIR)/ooz_bitknit.o $(BUILD_DIR)/ooz_lzna.o
 
@@ -55,8 +55,11 @@ $(BUILD_DIR)/ooz_lzna.o: third_party/ooz/lzna.cpp third_party/ooz/stdafx.h | $(B
 $(BUILD_DIR)/smrast_index_forge: tools/smrast_index_forge.cpp src/smrast_asset_index.cpp include/smrast_asset_index.h third_party/ooz/ooz.h $(OOZ_OBJS) | $(BUILD_DIR)
 	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude -Ithird_party/ooz tools/smrast_index_forge.cpp src/smrast_asset_index.cpp $(OOZ_OBJS) -o $@ -lpthread
 
-$(BUILD_DIR)/smrast_trace_compile: tools/smrast_trace_compile.cpp src/smrast_trace_compiler.cpp src/smrast_trace_opt.cpp include/smrast_trace_compiler.h include/smrast_calllog.h | $(BUILD_DIR)
-	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude $(VK_EXTRA_INC) tools/smrast_trace_compile.cpp src/smrast_trace_compiler.cpp src/smrast_trace_opt.cpp -o $@ -ldl -lpthread
+$(BUILD_DIR)/smrast_trace_compile: tools/smrast_trace_compile.cpp src/smrast_trace_compiler.cpp src/smrast_trace_opt.cpp src/sync/sync_graph.cpp src/trace/trace_scanner.cpp include/smrast_trace_compiler.h include/smrast_calllog.h include/smrast/sync/sync_graph.h include/smrast/trace/trace_scanner.h | $(BUILD_DIR)
+	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude $(VK_EXTRA_INC) tools/smrast_trace_compile.cpp src/smrast_trace_compiler.cpp src/smrast_trace_opt.cpp src/sync/sync_graph.cpp src/trace/trace_scanner.cpp -o $@ -ldl -lpthread
+
+$(BUILD_DIR)/smrast_trace_graph: tools/smrast_trace_graph.cpp src/sync/sync_graph.cpp src/trace/trace_scanner.cpp src/smrast_trace_opt.cpp include/smrast/sync/sync_graph.h include/smrast/trace/trace_scanner.h include/smrast_calllog.h include/smrast_trace_compiler.h | $(BUILD_DIR)
+	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude $(VK_EXTRA_INC) tools/smrast_trace_graph.cpp src/sync/sync_graph.cpp src/trace/trace_scanner.cpp src/smrast_trace_opt.cpp -o $@ -ldl -lpthread
 
 $(BUILD_DIR)/smrast_bin_bda.comp.spv: shaders/smrast_bin.comp | $(BUILD_DIR)
 	$(GLSLANG) --target-env vulkan1.3 -DSMRAST_USE_BDA=1 -V $< -o $@
@@ -143,8 +146,8 @@ $(BUILD_DIR)/test_vk13_game_features: bench/test_vk13_game_features.cpp bench/in
 	$(GLSLANG) -V bench/post.frag -o bench/post.frag.spv
 	$(CXX) -O3 -std=c++17 bench/test_vk13_game_features.cpp -o $@ -lvulkan -lm
 
-UNIT_SRCS := tests/test_unit.cpp src/smrast_config.cpp src/smrast_batch_plan.cpp src/smrast_dispatch.cpp src/smrast_caps_profile.cpp src/smrast_spirv_ir.cpp src/smrast_trace_opt.cpp src/smrast_replay_tap.cpp src/smrast_asset_index.cpp
-UNIT_HDRS := include/smrast_flags.h include/smrast_config.h include/smrast_batch_plan.h include/smrast_dispatch.h include/smrast_caps.h include/smrast_spirv_defs.h include/smrast_spirv_ir.h include/smrast_trace_compiler.h include/smrast_replay_tap.h include/smrast_asset_index.h tests/doctest.h
+UNIT_SRCS := tests/test_unit.cpp src/smrast_config.cpp src/smrast_batch_plan.cpp src/smrast_dispatch.cpp src/smrast_caps_profile.cpp src/smrast_spirv_ir.cpp src/smrast_trace_opt.cpp src/smrast_replay_tap.cpp src/smrast_asset_index.cpp src/sync/sync_graph.cpp
+UNIT_HDRS := include/smrast_flags.h include/smrast_config.h include/smrast_batch_plan.h include/smrast_dispatch.h include/smrast_caps.h include/smrast_spirv_defs.h include/smrast_spirv_ir.h include/smrast_trace_compiler.h include/smrast_replay_tap.h include/smrast_asset_index.h include/smrast/sync/sync_graph.h tests/doctest.h
 
 $(BUILD_DIR)/test_unit: $(UNIT_SRCS) $(UNIT_HDRS) | $(BUILD_DIR)
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror -Wno-unused-const-variable -Iinclude -Itests $(UNIT_SRCS) -o $@
