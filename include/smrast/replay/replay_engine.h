@@ -1,0 +1,1283 @@
+#pragma once
+// Full Standalone Vulkan Replay Engine (Section 5.6 — libsmrast_replay).
+#include "smrast_calllog.h"
+#include "smrast_seccmd.h"
+#include "smrast_replay_tap.h"
+#include "smrast_asset_index.h"
+#include "smrast_trace_compiler.h"
+#include "smrast_spirv_ir.h"
+#include "smrast/sync/sync_graph.h"
+#include "smrast/sync/runtime_scheduler.h"
+#include "smrast/trace/trace_scanner.h"
+#include "smrast/common/checked_math.h"
+#include "smrast/tap/visibility_provider.h"
+#include "smrast/tap/async_writer.h"
+#include "smrast/tap/output_pipeline.h"
+#include "smrast/tap/tap_epoch.h"
+#include <optional>
+#include "smrast/asset/smas02_reader.h"
+#include "smrast/replay/zstd_pool.h"
+#include "smrast/replay/image_io.h"
+#include "smrast/replay/vk_device_ctx.h"
+#include "smrast/replay/trace_verify.h"
+#include "smrast/replay/resource_version.h"
+#include "smrast/replay/bda_relocator.h"
+#include "smrast/replay/image_layout_tracker.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cstdint>
+#include <cmath>
+#include <chrono>
+#include <string>
+#include <vector>
+#include <unordered_map>
+#include <unordered_set>
+#include <map>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <thread>
+#include <dirent.h>
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <signal.h>
+#include <unistd.h>
+#include <sys/stat.h>
+
+namespace smrast::replay {
+
+using Cursor = smrast::trace::CheckedCursor;
+
+struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
+    VkCommandPool cp = VK_NULL_HANDLE;
+    VkCommandBuffer aux_cb = VK_NULL_HANDLE;
+    std::vector<VkCommandBuffer> cb_pool;
+    size_t cb_used = 0;
+    bool in_suspended_rp = false;
+
+    // Zero-stall 3-slot frame pipelining + GPU-pipelined staging ring
+    bool sync_mode = false;
+    static constexpr size_t NUM_SLOTS = 3;
+    struct DeferredDestroys {
+        std::vector<VkBuffer> bufs;
+        std::vector<VkImage> imgs;
+        std::vector<VkImageView> iviews;
+        std::vector<VkBufferView> bviews;
+        std::vector<VkSampler> samps;
+        std::vector<VkPipeline> pipes;
+        std::vector<VkDescriptorSetLayout> dsls;
+        std::vector<VkFramebuffer> fbs;
+        std::vector<VkQueryPool> qpools;
+        std::vector<VkSemaphore> sems;
+        std::vector<std::pair<VkDeviceMemory, bool>> mems; // (mem, was_mapped)
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+        std::vector<VkAccelerationStructureKHR> asses;
+#endif
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+        std::vector<VkMicromapEXT> micromaps;
+#endif
+        bool empty() const {
+            return bufs.empty() && imgs.empty() && iviews.empty() && bviews.empty() && samps.empty() &&
+                   pipes.empty() && dsls.empty() && fbs.empty() && qpools.empty() && sems.empty() && mems.empty()
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+                   && asses.empty()
+#endif
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+                   && micromaps.empty()
+#endif
+                   ;
+        }
+    };
+    struct FrameSlot {
+        VkCommandPool cp = VK_NULL_HANDLE;
+        std::vector<VkCommandBuffer> cbs;
+        size_t cb_used = 0;
+        size_t cb_submitted = 0;
+        VkFence fence = VK_NULL_HANDLE;
+        bool in_flight = false;
+        uint64_t submit_seq = 0;
+        uint64_t staging_start = 0;
+        uint64_t staging_end = 0;
+        bool has_staging = false;
+        DeferredDestroys destroys;
+    };
+    FrameSlot slots[NUM_SLOTS];
+    size_t cur_slot = 0;
+    uint64_t global_submit_seq = 0;
+
+    // Native Multi-Queue 1:1 Replay (.smcl v4.1): up to 4 hardware queues on qf_idx (inherited from VkDeviceCtx)
+    bool seen_mq = false;
+    bool schedule_single_queue = false;
+    VkSemaphore upload_sem = VK_NULL_HANDLE;
+    uint64_t upload_sem_val = 0;
+    uint64_t last_upload_waited[4]{};
+    // Per-lane completion timeline semaphores + deadlock-free DAG reachability tracker
+    // Guarantees q_slots[3] (upload) NEVER overwrites memory still being read by resolved submits on q_slots[0..2]!
+    VkSemaphore lane_done_sem[3]{};
+    uint64_t lane_done_val[3]{};
+    uint64_t lane_completed_val[3]{};
+    uint64_t last_lane_waited_by_upload[3]{};
+    // Incremental O(log N) DAG tracker + cross-frame dynamic wait-before-signal reorderer + interval WAR tracker
+    smrast::sync::IncrementalDagTracker dag_tracker;
+    smrast::sync::PendingMqReorderQueue mq_reorderer;
+    smrast::sync::IntervalHazardTracker hazard_tracker;
+    std::vector<smrast::sync::IntervalHazardTracker::MemSpan> pending_upload_spans;
+    bool mq_dynamic_reorder = true;
+    uint64_t lane_resolved_val(uint8_t l) const noexcept { return dag_tracker.lane_resolved(l); }
+    VkFence mq_present_fences[NUM_SLOTS]{};
+    bool mq_present_inflight[NUM_SLOTS]{};
+    VkFence aux_fence = VK_NULL_HANDLE;
+    struct MqExecSlot {
+        VkCommandPool cp = VK_NULL_HANDLE;
+        std::vector<VkCommandBuffer> cbs;
+        VkFence fence = VK_NULL_HANDLE;
+        uint64_t lane_seq = 0;
+    };
+    std::vector<MqExecSlot> mq_free[4];
+    std::deque<MqExecSlot> mq_inflight[4];
+    std::unordered_map<uint64_t, VkSemaphore> sems;
+    uint64_t stat_mq_submits = 0;
+
+    // Inline zero-VA-shift GPU updates (vkCmdUpdateBuffer) for zero-stall HOST_VISIBLE updates
+    struct PendingUpd {
+        VkBuffer dst;
+        size_t data_off;
+        VkDeviceSize dst_off;
+        VkDeviceSize size;
+    };
+    struct PendingQReset {
+        VkQueryPool qp;
+        uint32_t first;
+        uint32_t count;
+    };
+    std::vector<PendingUpd> pending_upds;
+    std::vector<uint8_t> pending_upd_bytes;
+    std::vector<PendingQReset> pending_qresets;
+    // Persistent 64 MB mapped HOST_VISIBLE staging ring + batched vkCmdCopyBuffer (v4.2 fast-path)
+    struct PendingCopyGroup {
+        VkBuffer dst = VK_NULL_HANDLE;
+        std::vector<VkBufferCopy> regions;
+        bool disjoint = false;
+    };
+    struct StagingRelease {
+        VkSemaphore sem = VK_NULL_HANDLE;
+        uint64_t sem_val = 0;
+        uint64_t new_tail = 0;
+    };
+    VkBuffer staging_ring_buf = VK_NULL_HANDLE;
+    VkDeviceMemory staging_ring_mem = VK_NULL_HANDLE;
+    uint8_t* staging_ring_ptr = nullptr;
+    uint64_t staging_ring_cap = 0;
+    uint64_t staging_head = 0;
+    uint64_t staging_tail = 0;
+    bool staging_ring_failed = false;
+    bool has_staging_in_batch = false;
+    uint8_t pending_war_lane_mask = 0u;
+    std::deque<StagingRelease> staging_inflight;
+    std::vector<PendingCopyGroup> pending_copy_groups;
+    std::vector<VkCopyDescriptorSet> scratch_cps;
+    // Compiled trace pipeline-hint & lazy frame-fence retirement state
+    bool seen_compiled_hint = false;
+    uint16_t cur_frame_safe_depth = 1u;
+    bool pending_lazy_retire = false;
+    std::unordered_map<uint64_t, VkBuffer> mem_alias_bufs;
+    std::unordered_map<uint64_t, VkDeviceSize> mem_alias_sizes;
+    std::unordered_map<uint64_t, uint64_t> mem_ded_buf_id;
+    std::unordered_map<uint64_t, uint64_t> mem_full_buf_id; // existing app buffer covering (mid, 0..mem_size) with TRANSFER_DST
+    std::unordered_set<uint64_t> mem_alias_failed;
+    std::unordered_map<uint64_t, bool> ds_is_uab;
+    std::unordered_set<uint64_t> bound_non_uab_ds;
+
+    // Reusable hot-path scratch buffers to eliminate per-command heap allocations
+    SmSecCmd scratch_cmd;
+    std::vector<VkDescriptorSet> scratch_ds;
+    std::vector<VkBuffer> scratch_vb;
+    std::vector<VkDeviceSize> scratch_vbo;
+    std::vector<VkRenderingAttachmentInfo> scratch_cols;
+    std::vector<VkWriteDescriptorSet> scratch_ws;
+    std::vector<VkDescriptorBufferInfo> scratch_bis;
+    std::vector<VkDescriptorImageInfo> scratch_iis;
+    std::vector<VkBufferView> scratch_tvs;
+    struct ScratchWsRef { uint8_t kind; size_t off; };
+    std::vector<ScratchWsRef> scratch_wrefs;
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+    std::vector<VkAccelerationStructureKHR> scratch_as;
+    std::vector<VkWriteDescriptorSetAccelerationStructureKHR> scratch_as_w;
+#endif
+
+    // Shared blob caches + current prefetched frame (set by main loop)
+    SharedBlobCache* shared_cb_cache = nullptr;
+    SharedBlobCache* shared_chunk_cache = nullptr;
+    const PrefetchedFrame* cur_prefetched = nullptr;
+
+    // Per-stage timing accumulators (ms)
+    double prof_mem_ms = 0.0;
+    double prof_ds_ms = 0.0;
+    double prof_cb_rec_ms = 0.0;
+    double prof_submit_ms = 0.0;
+    double prof_wait_ms = 0.0;
+    uint64_t stat_drains = 0;
+    uint64_t stat_drain_mem = 0, stat_drain_ds = 0, stat_drain_frame = 0, stat_drain_other = 0;
+    uint64_t stat_staging_copies = 0;
+    uint64_t stat_staging_bytes = 0;
+    uint64_t stat_batches_submitted = 0;
+
+    std::vector<VkDescriptorPool> dp_list;
+    std::vector<VkDescriptorPool> dp_uab_list;
+    struct DslMeta {
+        bool is_uab = false;
+        bool has_mutable = false;
+        bool has_var_cnt = false;
+        std::vector<std::vector<VkDescriptorType>> mut_lists;
+        std::vector<std::pair<VkDescriptorType, uint32_t>> bindings;
+        VkDescriptorPool cached_pool = VK_NULL_HANDLE;
+    };
+    std::unordered_map<uint64_t, DslMeta> dsl_metas;
+
+    // Dummy fallback descriptors (only used if a non-zero handle is unexpectedly missing, or null sampler)
+    VkBuffer dummy_buf = VK_NULL_HANDLE;
+    VkDeviceMemory dummy_buf_mem = VK_NULL_HANDLE;
+    VkBufferView dummy_bview = VK_NULL_HANDLE;
+    VkImage dummy_img = VK_NULL_HANDLE;
+    VkDeviceMemory dummy_img_mem = VK_NULL_HANDLE;
+    VkImageView dummy_view = VK_NULL_HANDLE;
+    VkSampler dummy_samp = VK_NULL_HANDLE;
+
+    // Readback staging buffer
+    struct ReadbackSlot {
+        VkBuffer buf = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        uint8_t* ptr = nullptr;
+        VkDeviceSize cap = 0;
+    };
+    ReadbackSlot rb_ring[2]{};
+    uint32_t rb_ring_idx = 0u; // alternates 1, 0, 1, 0... on each Tap rotate_readback_slot()
+    ReadbackSlot present_rb{}; // dedicated present PPM readback slot (isolated from asset Tap ring; N01)
+    smrast::tap::AsyncTapWriter tap_writer;
+    VkBuffer rb_buf = VK_NULL_HANDLE;
+    VkDeviceMemory rb_mem = VK_NULL_HANDLE;
+    uint8_t* rb_ptr = nullptr;
+    VkDeviceSize rb_cap = 0;
+
+    // Buffered SMCL_OP_SUBMIT_MQ_V2 awaiting SMCL_OP_SUBMIT_COMMIT (N02: failed commits discarded with 0 GPU side effects)
+    struct PendingV2Commit {
+        uint64_t submit_id = 0;
+        uint64_t fid = 0;
+        uint8_t qslot = 0;
+        std::vector<SmClSemOpV2> waits;
+        std::vector<SmClSemOpV2> sigs;
+        std::vector<std::shared_ptr<const std::vector<uint8_t>>> blobs;
+    };
+    std::unordered_map<uint64_t, PendingV2Commit> pending_v2_commits;
+    std::deque<uint64_t> pending_v2_order;
+    struct RegisteredQueueRec { uint32_t family = 0; uint32_t index = 0; uint8_t qslot = 0; };
+    std::unordered_map<uint64_t, RegisteredQueueRec> registered_queues;
+
+    // Fail-closed counters
+    uint64_t stat_img_ovl_dedicated = 0;
+    uint64_t stat_img_fit_size = 0;
+    uint64_t stat_img_fit_align = 0;
+    uint64_t stat_img_fit_mti = 0;
+    uint64_t stat_img_bind_fail = 0;
+    uint64_t stat_iview_fail = 0;
+    uint64_t stat_bview_fail = 0;
+    uint64_t stat_samp_fail = 0;
+    uint64_t stat_mod_fail = 0;
+    uint64_t stat_pl_fail = 0;
+    uint64_t stat_bda_exact = 0;
+    uint64_t stat_bda_reloc = 0;
+    uint64_t stat_bda_cr_fallback = 0;
+    uint64_t stat_sparse_binds = 0;
+    uint64_t stat_sparse_fail = 0;
+    uint64_t stat_mem_fail = 0;
+    uint64_t stat_buf_fail = 0;
+    uint64_t stat_buf_bind_fail = 0;
+    uint64_t stat_img_fail = 0;
+    uint64_t stat_pipe_fail = 0;
+    uint64_t stat_ds_fail = 0;
+    uint64_t stat_dsl_fail = 0;
+    uint64_t stat_missing_handle = 0;
+    uint64_t stat_destroys = 0;
+    uint64_t stat_suspended_batches = 0;
+    uint64_t stat_pipes_deferred = 0;
+    uint64_t stat_pipes_compiled = 0;
+    uint64_t stat_mem_write_miss = 0;
+    uint64_t stat_xor_ops = 0;
+    uint64_t stat_submit_fail = 0;
+    uint64_t stat_chunks_replayed = 0;
+    uint64_t stat_as_built = 0;
+    uint64_t stat_trace_rays = 0;
+    uint64_t stat_sbt_patched = 0;
+    uint64_t stat_qpool_ops = 0;
+    bool device_lost = false;
+    VkPipelineCache pcache = VK_NULL_HANDLE;
+    std::string pcache_path;
+    struct LazyPipeRec {
+        uint8_t op = 0;
+        std::vector<uint8_t> payload;
+        VkPipelineLayout pl = VK_NULL_HANDLE;
+        VkRenderPass rp = VK_NULL_HANDLE;
+        std::vector<VkShaderModule> stage_mods;
+        std::vector<uint64_t> stage_spv_keys; // content-addressed SPIR-V key (immune to VkShaderModule handle reuse!)
+    };
+    std::unordered_map<uint64_t, uint64_t> mod_spv_key;
+    std::unordered_map<uint64_t, LazyPipeRec> lazy_pipes;
+    std::unordered_map<uint64_t, LazyPipeRec> tap_saved_gfx_pipes;
+    std::unordered_map<uint64_t, LazyPipeRec> tap_saved_comp_pipes;
+    std::vector<VkShaderModule> deferred_mods;
+    std::vector<VkPipelineLayout> deferred_pls;
+    std::vector<VkRenderPass> deferred_rps;
+    std::string cur_pool_dir;
+    const ZstdDec* cur_zstd = nullptr;
+
+    // Unified Replay Data Export (GBuffer / Pre-UI / ID-Pass / Auto-ROI / Dual-Pass Hide)
+    SmReplayTapConfig tap_cfg;
+    // Track B: Universal O(1) Asset-Side Path & Semantic Index (SMAS01) + upload-time tagging caches
+    SmAssetIndex asset_index;
+    smrast::asset::Smas02MmapIndex smas02_index;
+    uint64_t stat_asset_ambiguous = 0;
+    bool asset_tag_active = false;
+    struct BufMemBind { uint64_t mem_id = 0; uint64_t off = 0; };
+    std::unordered_map<uint64_t, BufMemBind> buf_bind_mem;
+    std::unordered_map<uint64_t, std::vector<uint8_t>> buf_cpu_shadows; // static IB/staging copies for O(1) IB slice hashing
+    std::unordered_map<uint64_t, uint32_t> img_asset_id;               // img_id -> unique asset_id (0 if ambiguous/miss)
+    std::unordered_map<uint64_t, SmAssetLookupTag> img_asset_tag;      // img_id -> full lossless SMAS02/SMAS01 lookup tag (N11)
+    std::unordered_map<uint64_t, uint64_t> img_content_hash;           // img_id -> stable BCn/pixel mip content hash (Track B universal provenance)
+    std::unordered_map<uint64_t, uint32_t> img_content_hash_dim;       // img_id -> min(w,h) of chosen stable mip (prefers lowest >= 64)
+    std::unordered_map<uint64_t, uint8_t>  img_content_hash_degen;     // img_id -> 1 if stored mip is constant/zero placeholder
+    std::unordered_map<uint64_t, uint64_t> view_to_img_id;             // view_id -> img_id (O(1) CPU mirror)
+    SmDsImgViewMap ds_img_views;                                       // ds_id -> binding -> array_idx -> view_id (O(1) CPU mirror)
+    struct SmDsBufBinding { uint64_t buf_id = 0; uint64_t off = 0; uint64_t rng = 0; };
+    std::unordered_map<uint64_t, std::unordered_map<uint32_t, std::vector<SmDsBufBinding>>> ds_bufs;
+
+    // Universal GPU Render-Graph Shadow Taint Propagation (Zero Heuristics, BDA, Budgeted P2-03)
+    // Default budget: 64 MiB (vs legacy fixed 296 MiB = 4.6x VRAM reduction); override via SMRAST_TAINT_BUDGET_MB.
+    uint32_t taint_ds_cap          = 262144u;   // 256K descriptor slots (2 MiB HOST_VISIBLE at 64 MiB budget)
+    uint32_t taint_pages_cap       = 1048576u;  // 1M x 4KB pages = 4 GB GPU SSBO space (4 MiB DEVICE_LOCAL)
+    uint32_t taint_img_lut_cap     = 262144u;   // 256K image slots x 16B (4 MiB HOST_VISIBLE)
+    uint32_t taint_img_prov_words  = 13631488u; // ~52 MiB DEVICE_LOCAL (~6.5 full-1080p RTs)
+    uint64_t stat_taint_page_overflow = 0ull;
+    uint64_t stat_taint_img_overflow  = 0ull;
+    struct TaintImgSlice { uint32_t base_word = 0u, w = 0u, h = 0u; };
+    bool taint_ready = false;
+    bool taint_failed = false;
+    VkBuffer taint_ds_buf = VK_NULL_HANDLE;
+    VkDeviceMemory taint_ds_mem = VK_NULL_HANDLE;
+    uint32_t* taint_ds_ptr = nullptr;
+    uint64_t taint_ds_bda = 0ull;
+    VkBuffer taint_pages_buf = VK_NULL_HANDLE;
+    VkDeviceMemory taint_pages_mem = VK_NULL_HANDLE;
+    uint64_t taint_pages_bda = 0ull;
+    VkBuffer taint_img_lut_buf = VK_NULL_HANDLE;
+    VkDeviceMemory taint_img_lut_mem = VK_NULL_HANDLE;
+    uint32_t* taint_img_lut_ptr = nullptr;
+    uint64_t taint_img_lut_bda = 0ull;
+    VkBuffer taint_img_prov_buf = VK_NULL_HANDLE;
+    VkDeviceMemory taint_img_prov_mem = VK_NULL_HANDLE;
+    uint64_t taint_img_prov_bda = 0ull;
+    VkBuffer taint_cur_out_rt_buf = VK_NULL_HANDLE;
+    VkDeviceMemory taint_cur_out_rt_mem = VK_NULL_HANDLE;
+    uint64_t taint_cur_out_rt_bda = 0ull;
+    uint32_t taint_next_page = 1u;
+    uint32_t taint_next_img_word = 1u;
+    uint32_t taint_prev_max_img_word = 0u;
+    uint32_t taint_static_buf_hits = 0u;
+    std::unordered_set<uint64_t> taint_bound_ds_ids;
+    std::unordered_map<uint64_t, uint32_t> taint_buf_base_page;
+    struct RawBufCacheKey {
+        uint64_t bid = 0ull;
+        uint64_t off = 0ull;
+        uint64_t rng = 0ull;
+        uint64_t ver = 0ull;
+        bool operator==(const RawBufCacheKey& o) const noexcept {
+            return bid == o.bid && off == o.off && rng == o.rng && ver == o.ver;
+        }
+    };
+    struct RawBufCacheKeyHash {
+        size_t operator()(const RawBufCacheKey& k) const noexcept {
+            uint64_t h = (k.bid * 0x9E3779B97F4A7C15ull) ^ (k.off * 0xBF58476D1CE4E5B9ull) ^
+                         (k.rng * 0x94D049BB133111EBull) ^ (k.ver * 0x517CC1B727220A95ull);
+            h ^= h >> 33u; h *= 0xff51afd7ed558ccdull; h ^= h >> 33u;
+            return static_cast<size_t>(h);
+        }
+    };
+    std::unordered_map<RawBufCacheKey, uint32_t, RawBufCacheKeyHash> taint_raw_buf_cache;
+    std::unordered_map<uint64_t, TaintImgSlice> taint_img_slices;
+    std::unordered_map<uint32_t, uint32_t> taint_slice_ref_cnt;
+    std::vector<uint32_t> taint_img_lut_dirty_slots;
+    std::unordered_set<uint64_t> taint_dirty_gpu_bufs;
+    std::unordered_set<uint64_t> taint_dirty_imgs;
+    std::unordered_set<uint32_t> taint_static_slot_set;
+    std::vector<uint32_t> taint_static_slots_sorted;
+    bool taint_static_slots_dirty = false;
+    struct TaintPipeReflect {
+        bool ready = false;
+        SmSpirvTaintReflect cs_ref;
+        SmSpirvTaintReflect vs_ref;
+        SmSpirvTaintReflect fs_ref;
+    };
+    std::unordered_map<uint64_t, TaintPipeReflect> taint_pipe_reflects;
+    std::unordered_map<uint64_t, VkPipeline> taint_comp_pipes;
+    std::unordered_map<uint64_t, VkPipeline> taint_gfx_pipes;
+    std::vector<VkShaderModule> taint_patched_mods;
+    struct IbSliceKey {
+        uint64_t ib_id = 0ull;
+        uint64_t byte_off = 0ull;
+        uint32_t idx_cnt = 0u;
+        uint32_t idx_type = 0u; // 0=UINT16, 1=UINT32
+        uint64_t content_ver = 0ull;
+        bool operator==(const IbSliceKey& o) const {
+            return ib_id == o.ib_id && byte_off == o.byte_off && idx_cnt == o.idx_cnt &&
+                   idx_type == o.idx_type && content_ver == o.content_ver;
+        }
+    };
+    struct IbSliceKeyHash {
+        size_t operator()(const IbSliceKey& k) const {
+            uint64_t h = k.ib_id ^ (k.byte_off * 0x9E3779B97F4A7C15ull) ^
+                         ((uint64_t)k.idx_cnt << 32u) ^ ((uint64_t)(k.idx_type & 1u) << 63u) ^
+                         (k.content_ver * 0xBF58476D1CE4E5B9ull);
+            h ^= h >> 33u; h *= 0xff51afd7ed558ccdull; h ^= h >> 33u;
+            return static_cast<size_t>(h);
+        }
+    };
+    smrast::replay::ResourceVersionTable res_versions;
+    uint64_t get_buf_content_ver(uint64_t bid) const {
+        const auto st = res_versions.buf_stamp(bid);
+        return st.content_version ^ (static_cast<uint64_t>(st.generation) * 0x9E3779B97F4A7C15ull);
+    }
+    struct IbSliceTag { uint64_t hash = 0; uint32_t asset_id = 0; SmAssetLookupTag lookup{}; };
+    void apply_ib_tag_to_draw(SmReplayTapDrawMeta& dm, const IbSliceTag& itag) const {
+        dm.ib_slice_hash = itag.hash;
+        dm.asset_id = itag.lookup.hit ? itag.lookup.unique_asset_id : itag.asset_id;
+        if (itag.lookup.hit) {
+            dm.canonical_group_id = itag.lookup.canonical_group_id;
+            dm.asset_cand_count = itag.lookup.cand_count;
+            dm.asset_evidence = itag.lookup.asset_evidence;
+            dm.group_evidence = itag.lookup.group_evidence;
+            dm.asset_group_hash = itag.lookup.canonical_group_hash;
+        }
+        if (dm.asset_group_hash == 0ull && dm.asset_id != 0u) {
+            if (const SmAssetEntry* ae = asset_index.get(dm.asset_id)) dm.asset_group_hash = ae->group_hash;
+        }
+    }
+    std::unordered_map<IbSliceKey, IbSliceTag, IbSliceKeyHash> ib_slice_cache; // (ib_id, byte_off, cnt, type) -> cached O(1) tag
+    std::unordered_set<uint64_t> ib_slice_cached_bufs;                         // buf_ids with active ib_slice_cache entries
+    struct AssetUploadLogRec {
+        uint64_t hash = 0;
+        uint64_t obj_id = 0;
+        uint32_t fmt = 0, w = 0, h = 0;
+        uint32_t asset_id = 0;
+        bool is_ib = false;
+    };
+    std::vector<AssetUploadLogRec> asset_upload_log;
+    uint64_t stat_asset_tex_hashed = 0, stat_asset_tex_hits = 0;
+    uint64_t stat_asset_ib_hashed = 0, stat_asset_ib_hits = 0;
+    enum class TapPassMode : uint8_t { OFF = 0, NORMAL = 1, ID_PASS = 2, HIDE = 3 };
+    VkBuffer tap_staging_buf = VK_NULL_HANDLE;
+    VkDeviceMemory tap_staging_mem = VK_NULL_HANDLE;
+    uint8_t* tap_staging_ptr = nullptr;
+    VkDeviceSize tap_staging_cap = 0;
+
+    VkShaderModule tap_id_fs_mod = VK_NULL_HANDLE;
+    VkImage tap_id_img = VK_NULL_HANDLE;
+    VkDeviceMemory tap_id_mem = VK_NULL_HANDLE;
+    VkImageView tap_id_view = VK_NULL_HANDLE;
+    VkImage tap_id_depth_img = VK_NULL_HANDLE;
+    VkDeviceMemory tap_id_depth_mem = VK_NULL_HANDLE;
+    VkImageView tap_id_depth_view = VK_NULL_HANDLE;
+    VkRenderPass tap_id_rp = VK_NULL_HANDLE;
+    VkFramebuffer tap_id_fb = VK_NULL_HANDLE;
+    uint32_t tap_id_w = 0, tap_id_h = 0;
+    VkFormat tap_id_depth_fmt = VK_FORMAT_UNDEFINED;
+    std::unordered_map<uint64_t, VkPipeline> tap_id_pipes;
+    std::unordered_map<uint64_t, std::vector<uint64_t>> tap_id_pipe_keys_by_oid;
+
+    // Track B: Single-Pass Inline Pixel-Level Asset Provenance + DrawID MRTs via SPIR-V IR (zero heuristics!)
+    VkImage tap_asset_img = VK_NULL_HANDLE;
+    VkDeviceMemory tap_asset_mem = VK_NULL_HANDLE;
+    VkImageView tap_asset_view = VK_NULL_HANDLE;
+    VkImage tap_asset_draw_img = VK_NULL_HANDLE;
+    VkDeviceMemory tap_asset_draw_mem = VK_NULL_HANDLE;
+    VkImageView tap_asset_draw_view = VK_NULL_HANDLE;
+    uint32_t tap_asset_w = 0, tap_asset_h = 0;
+    struct TapAssetPipeKey {
+        uint64_t pipe_id = 0;
+        uint32_t nc = 0;
+        VkFormat depth_fmt = VK_FORMAT_UNDEFINED;
+        VkFormat stencil_fmt = VK_FORMAT_UNDEFINED;
+        std::array<VkFormat, 8> col_fmts{};
+        bool operator==(const TapAssetPipeKey& o) const noexcept {
+            return pipe_id == o.pipe_id && nc == o.nc && depth_fmt == o.depth_fmt &&
+                   stencil_fmt == o.stencil_fmt && col_fmts == o.col_fmts;
+        }
+    };
+    struct TapAssetPipeKeyHash {
+        size_t operator()(const TapAssetPipeKey& k) const noexcept {
+            uint64_t h = k.pipe_id ^ (static_cast<uint64_t>(k.nc) << 32u) ^
+                         (static_cast<uint64_t>(k.depth_fmt) * 0x9E3779B97F4A7C15ull) ^
+                         (static_cast<uint64_t>(k.stencil_fmt) * 0xBF58476D1CE4E5B9ull);
+            for (uint32_t i = 0; i < 8u; ++i) {
+                h ^= static_cast<uint64_t>(k.col_fmts[i]) + 0x9E3779B97F4A7C15ull + (h << 6u) + (h >> 2u);
+            }
+            return static_cast<size_t>(h);
+        }
+    };
+    std::unordered_map<TapAssetPipeKey, VkPipeline, TapAssetPipeKeyHash> tap_asset_pipes;
+    // GPU-side Unique-(asset_raw, draw_id) lock-free compute reducer (P2-03 / N12)
+    struct TapReduceHeader {
+        uint32_t total_covered_px;
+        uint32_t unique_entry_count;
+        uint32_t table_overflow_px;
+        uint32_t table_mask;
+        uint32_t draw_covered_px;
+        uint32_t prov_covered_px;
+        uint32_t reserved0;
+        uint32_t reserved1;
+    };
+    static_assert(sizeof(TapReduceHeader) == 32u, "TapReduceHeader must be 32 bytes (std430 aligned for uint64_t keys[])");
+    static constexpr uint32_t kTapReduceSlots = 65536u;
+    static constexpr VkDeviceSize kTapReduceKeysOff   = sizeof(TapReduceHeader);
+    static constexpr VkDeviceSize kTapReduceKeysBytes = (VkDeviceSize)kTapReduceSlots * sizeof(uint64_t);
+    static constexpr VkDeviceSize kTapReduceCntsOff   = kTapReduceKeysOff + kTapReduceKeysBytes;
+    static constexpr VkDeviceSize kTapReduceCntsBytes = (VkDeviceSize)kTapReduceSlots * sizeof(uint32_t);
+    static constexpr VkDeviceSize kTapReduceBufBytes  = kTapReduceCntsOff + kTapReduceCntsBytes;
+    bool tap_reduce_tried = false;
+    bool tap_reduce_ready = false;
+    VkDescriptorSetLayout tap_reduce_dsl = VK_NULL_HANDLE;
+    VkPipelineLayout tap_reduce_pl = VK_NULL_HANDLE;
+    VkPipeline tap_reduce_pipe = VK_NULL_HANDLE;
+    VkDescriptorPool tap_reduce_dp = VK_NULL_HANDLE;
+    VkDescriptorSet tap_reduce_ds[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    struct PendingDrawIbRec { uint32_t draw_vec_idx = 0u; IbSliceKey key{}; };
+    struct IbMissCopyRec {
+        IbSliceKey key{};
+        VkBuffer vk_buf = VK_NULL_HANDLE;
+        uint32_t head_n = 0u;
+        uint32_t tail_start = 0u;
+        uint32_t tail_n = 0u;
+        VkDeviceSize rb_off = 0ull;
+    };
+    struct PendingTapAssetEpoch {
+        bool pending = false;
+        smrast::tap::TapEpochState state = smrast::tap::TapEpochState::Free;
+        uint64_t fid = 0;
+        uint64_t wait_sem_val = 0;
+        uint32_t w = 0, h = 0;
+        size_t draw_off = 0;
+        bool run_gpu_reduce = false;
+        std::string tap_dir;
+        uint32_t inline_id_rps = 0;
+        uint64_t inline_id_draws = 0, id_pipes_ok = 0, id_pipes_fail = 0;
+        std::vector<SmReplayTapDrawMeta> draws;
+        SmDsImgViewMap ds_snaps;
+        std::vector<uint32_t> draw_ids_7mrt;
+        std::unordered_map<uint64_t, VkDeviceSize> rt_img_rb_off;
+        std::vector<IbMissCopyRec> ib_miss_copies;
+        std::vector<PendingDrawIbRec> pending_ib_draws;
+    };
+    PendingTapAssetEpoch pending_tap_epochs[2]{};
+    VkBuffer tap_reduce_buf[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkDeviceMemory tap_reduce_mem[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    uint8_t* tap_reduce_ptr[2] = {nullptr, nullptr};
+    uint32_t tap_reduce_bound_w = 0, tap_reduce_bound_h = 0;
+    VkImageView tap_reduce_bound_asset_view[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkImageView tap_reduce_bound_draw_view[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    struct PatchedFsEntry { VkShaderModule mod = VK_NULL_HANDLE; bool has_asset_tex = false; };
+    struct TapAssetFsKey {
+        uint64_t skey = 0;
+        uint32_t nc = 0;
+        bool has_draw_mrt = false;
+        std::array<uint32_t, 8> col_fmts{};
+        bool operator==(const TapAssetFsKey& o) const {
+            return skey == o.skey && nc == o.nc && has_draw_mrt == o.has_draw_mrt && col_fmts == o.col_fmts;
+        }
+    };
+    struct TapAssetFsKeyHash {
+        size_t operator()(const TapAssetFsKey& k) const noexcept {
+            uint64_t h = k.skey ^ (static_cast<uint64_t>(k.nc) << 32u) ^ (k.has_draw_mrt ? 0xA55E7001ull : 0xA55E7002ull);
+            for (uint32_t i = 0; i < 8u; ++i) {
+                h ^= static_cast<uint64_t>(k.col_fmts[i]) + 0x9E3779B97F4A7C15ull + (h << 6u) + (h >> 2u);
+            }
+            return static_cast<size_t>(h);
+        }
+    };
+    std::unordered_map<TapAssetFsKey, PatchedFsEntry, TapAssetFsKeyHash> tap_asset_fs_cache;
+    bool sync_faulted = false;
+    bool strict_replay = false;
+    uint64_t stat_decode_errors = 0;
+    std::unordered_map<uint64_t, std::vector<uint32_t>> mod_spv_words;
+    std::unordered_map<uint64_t, std::vector<uint32_t>> inline_mod_spv_words;
+    std::unordered_map<uint64_t, SmSpirvFsNormalInfo> tap_fs_normal_info;
+    std::vector<VkShaderModule> tap_asset_patched_mods;
+
+    struct TapCopyRec {
+        uint32_t rp_idx = 0;
+        uint32_t att_idx = 0;
+        std::string tag;
+        uint32_t w = 0, h = 0;
+        VkFormat fmt = VK_FORMAT_UNDEFINED;
+        uint32_t bpp = 4;
+        uint64_t staging_off = 0;
+        uint64_t bytes = 0;
+    };
+    struct TapSubmitRec {
+        std::vector<std::shared_ptr<const std::vector<uint8_t>>> cbs;
+    };
+    struct TapFrameState {
+        bool active = false;
+        TapPassMode pass_mode = TapPassMode::OFF;
+        uint64_t fid = 0;
+        uint32_t next_rp_idx = 0;
+        uint32_t next_draw_id = 0;
+        bool in_rp = false;
+        bool cur_rp_is_dynamic = false;
+        bool cur_rp_suspended = false;
+        bool cur_rp_inline_id = false;
+        bool inline_id_cleared = false;
+        bool inline_asset_cleared = false;
+        bool inline_draw_cleared = false;
+        bool inline_7mrt_shadow_done = false;
+        bool inline_has_7mrt = false;
+        std::unordered_set<uint32_t> inline_7mrt_rps;
+        uint64_t inline_primary_dep_img = 0;
+        uint64_t inline_primary_gbuf_col0_img = 0;
+        uint32_t cur_rp_orig_nc = 0;
+        VkFormat cur_rp_orig_fmts[SM_REPLAY_TAP_MAX_MRT]{};
+        VkFormat cur_rp_dep_fmt = VK_FORMAT_UNDEFINED;
+        VkFormat cur_rp_stn_fmt = VK_FORMAT_UNDEFINED;
+        uint32_t inline_id_rps = 0;
+        uint64_t inline_id_draws = 0;
+        uint32_t cur_rp_idx = 0;
+        uint32_t cur_rp_w = 0, cur_rp_h = 0;
+        uint32_t cur_col_cnt = 0;
+        uint64_t cur_col_views[SM_REPLAY_TAP_MAX_MRT]{};
+        VkImageLayout cur_col_layouts[SM_REPLAY_TAP_MAX_MRT]{};
+        uint64_t cur_dep_view = 0;
+        VkImageLayout cur_dep_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        bool preui_captured = false;
+        uint32_t id_target_rp = UINT32_MAX;
+        uint32_t id_target_draws = 0;
+        uint32_t id_target_max_cc = 0;
+        uint64_t id_target_dep_img_id = 0;
+        bool id_target_is_dynamic = true;
+        uint32_t id_target_w = 0, id_target_h = 0;
+        VkFormat id_target_depth_fmt = VK_FORMAT_UNDEFINED;
+        uint64_t id_depth_copy_idx = UINT64_MAX;
+        bool id_color_cleared = false;
+        uint32_t id_max_rp = 0;
+        uint64_t id_draws_exec = 0;
+        uint64_t id_pipes_ok = 0;
+        uint64_t id_pipes_fail = 0;
+        std::unordered_set<uint32_t> id_target_rps;
+        std::unordered_map<uint32_t, size_t> gbuf_copy_slot; // att_idx -> copies[] index (overwrite in-place across multi-bucket GBuffer RPs)
+        uint64_t cur_gfx_pipe_id = 0;
+        uint64_t cur_comp_pipe_id = 0;
+        uint64_t cur_vb0_id = 0;
+        uint64_t cur_vb0_off = 0;
+        uint64_t cur_ib_id = 0;
+        uint64_t cur_ib_off = 0;
+        uint32_t cur_ib_type = 0; // VK_INDEX_TYPE_UINT16=0, UINT32=1
+        uint8_t cur_pc[256]{};
+        uint32_t cur_pc_len = 0;
+        uint64_t cur_bound_ds[4]{};
+        uint64_t cur_comp_bound_ds[4]{};
+        bool cur_comp_pipe_tainted = false;
+        bool cur_gfx_pipe_tainted = false;
+        bool cur_rp_tainted = false;
+        bool cur_rp_any_sw = false;
+        TaintImgSlice cur_rp_out_slice{};
+        bool cur_rp_out_slice_fresh = false;
+        uint32_t cur_rp_out_img_cnt = 0;
+        uint64_t cur_rp_out_imgs[SM_REPLAY_TAP_MAX_MRT]{};
+        struct TapIndRead {
+            uint32_t draw_idx = 0;
+            uint64_t buf_id = 0;
+            VkDeviceSize off = 0;
+            uint32_t stride = 20u;
+            uint32_t cnt = 1u;
+            uint8_t is_indexed = 1u;
+        };
+        std::vector<TapIndRead> ind_reads;
+        struct ActiveIndCopy {
+            uint32_t draw_idx = 0;
+            uint32_t rp_idx = 0;
+            VkBuffer buf = VK_NULL_HANDLE;
+            VkDeviceSize src_off = 0;
+            VkDeviceSize dst_off = 0;
+            uint32_t copy_bytes = 0;
+            uint32_t cmd_stride = 20u;
+            uint32_t n_cmds = 1u;
+            uint8_t is_indexed = 1u;
+            bool copied = false;
+        };
+        std::vector<ActiveIndCopy> id_ind_copies;
+        std::unordered_set<uint32_t> id_ind_copied_rps;
+        // Track B: Amortized O(1) live indirect + DEVICE_LOCAL direct Mesh IB provenance capture
+        struct TapIndIbDraw {
+            uint32_t draw_vec_idx = 0u;
+            uint64_t ib_buf_id = 0ull;
+            uint64_t ib_off = 0ull;
+            uint32_t ib_type = 0u;
+            uint64_t ind_buf_id = 0ull;
+            uint64_t ind_off = 0ull;
+            VkDeviceSize staging_off = 0ull;
+        };
+        struct TapDirectIbDraw {
+            uint32_t draw_vec_idx = 0u;
+            uint64_t ib_buf_id = 0ull;
+            uint64_t byte_off = 0ull;
+            uint32_t idx_cnt = 0u;
+            uint32_t ib_type = 0u;
+        };
+        std::vector<TapIndIbDraw> cur_rp_ind_ib_draws;
+        std::vector<TapIndIbDraw> ind_ib_copies;
+        std::vector<TapDirectIbDraw> direct_gpu_ib_draws;
+        uint64_t staging_cursor = 0;
+        std::vector<SmReplayTapRpLog> rps;
+        std::vector<SmReplayTapDrawMeta> draws;
+        // Per-frame Copy-on-Write DS image-view snapshots (exact for DX11/DXVK mid-frame DS reuse & PushDescriptorSet!)
+        SmDsImgViewMap ds_snaps;
+        std::unordered_map<uint64_t, std::vector<std::pair<uint32_t, uint8_t>>> ds_ref_draws;
+        uint64_t ds_snap_seq = 0ull;
+        std::vector<TapCopyRec> copies;
+        std::vector<TapSubmitRec> frame_submits;
+        std::unordered_set<uint32_t> auto_skip_draws;
+        std::unordered_set<uint64_t> auto_skip_vb0;
+        std::unordered_set<uint64_t> auto_skip_ib;
+        std::unordered_set<uint64_t> auto_skip_ind;
+        uint64_t hide_skipped_draws = 0;
+
+        void reset_pass(TapPassMode m) {
+            pass_mode = m;
+            next_rp_idx = 0;
+            next_draw_id = 0;
+            in_rp = false;
+            cur_rp_is_dynamic = false;
+            cur_rp_suspended = false;
+            cur_rp_inline_id = false;
+            cur_rp_orig_nc = 0;
+            cur_rp_dep_fmt = VK_FORMAT_UNDEFINED;
+            cur_rp_stn_fmt = VK_FORMAT_UNDEFINED;
+            cur_rp_idx = 0;
+            cur_rp_w = 0; cur_rp_h = 0;
+            cur_col_cnt = 0;
+            std::memset(cur_col_views, 0, sizeof(cur_col_views));
+            std::memset(cur_col_layouts, 0, sizeof(cur_col_layouts));
+            cur_dep_view = 0;
+            cur_dep_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+            cur_gfx_pipe_id = 0;
+            cur_comp_pipe_id = 0;
+            cur_vb0_id = 0; cur_vb0_off = 0;
+            cur_ib_id = 0; cur_ib_off = 0;
+            cur_pc_len = 0;
+            std::memset(cur_bound_ds, 0, sizeof(cur_bound_ds));
+            std::memset(cur_comp_bound_ds, 0, sizeof(cur_comp_bound_ds));
+            cur_comp_pipe_tainted = false;
+            cur_gfx_pipe_tainted = false;
+            cur_rp_tainted = false;
+            cur_rp_any_sw = false;
+            cur_rp_out_slice = {};
+            cur_rp_out_slice_fresh = false;
+            cur_rp_out_img_cnt = 0;
+            std::memset(cur_rp_out_imgs, 0, sizeof(cur_rp_out_imgs));
+            cur_rp_ind_ib_draws.clear();
+            id_color_cleared = false;
+        }
+        void reset_frame(uint64_t frame_id) {
+            active = true;
+            fid = frame_id;
+            preui_captured = false;
+            inline_id_cleared = false;
+            inline_asset_cleared = false;
+            inline_draw_cleared = false;
+            inline_7mrt_shadow_done = false;
+            inline_has_7mrt = false;
+            inline_7mrt_rps.clear();
+            inline_primary_dep_img = 0;
+            inline_primary_gbuf_col0_img = 0;
+            inline_id_rps = 0;
+            inline_id_draws = 0;
+            id_target_rp = UINT32_MAX;
+            id_target_draws = 0;
+            id_target_max_cc = 0;
+            id_target_dep_img_id = 0;
+            id_target_is_dynamic = true;
+            id_target_w = 0; id_target_h = 0;
+            id_target_depth_fmt = VK_FORMAT_UNDEFINED;
+            id_depth_copy_idx = UINT64_MAX;
+            id_target_rps.clear();
+            gbuf_copy_slot.clear();
+            staging_cursor = 0;
+            rps.clear();
+            draws.clear();
+            ds_snaps.clear();
+            ds_ref_draws.clear();
+            ds_snap_seq = 0ull;
+            ind_reads.clear();
+            id_ind_copies.clear();
+            id_ind_copied_rps.clear();
+            cur_rp_ind_ib_draws.clear();
+            ind_ib_copies.clear();
+            direct_gpu_ib_draws.clear();
+            copies.clear();
+            frame_submits.clear();
+            auto_skip_draws.clear();
+            auto_skip_vb0.clear();
+            auto_skip_ib.clear();
+            auto_skip_ind.clear();
+            hide_skipped_draws = 0;
+            reset_pass(TapPassMode::NORMAL);
+        }
+    } tap_frame;
+
+    // Vulkan function pointers inherited from smrast::replay::VkDeviceCtx
+
+    // Recorded handle -> Live handle maps
+    std::unordered_map<uint64_t, VkDeviceMemory> mems;
+    std::unordered_map<uint64_t, uint8_t*> mapped_ptrs;
+    std::unordered_map<uint64_t, std::vector<uint8_t>> mem_shadows;
+    std::unordered_map<uint64_t, VkDeviceSize> mem_sizes;
+    std::unordered_map<uint64_t, uint32_t> mem_mtis;
+    std::unordered_set<uint64_t> mem_is_ded_img;
+    std::unordered_map<uint64_t, VkBuffer> bufs;
+    std::unordered_map<uint64_t, VkDeviceSize> buf_sizes;
+    std::unordered_map<uint64_t, VkImage> imgs;
+    std::unordered_map<uint64_t, VkImageCreateFlags> img_flags;
+    struct ImgMeta {
+        VkFormat fmt = VK_FORMAT_UNDEFINED;
+        uint32_t mips = 1;
+        uint32_t layers = 1;
+        bool can_xfer_dst = false;
+        uint32_t w = 0;
+        uint32_t h = 0;
+        uint32_t samples = 1;
+        bool is_swapchain = false;
+        bool can_xfer_src = false;
+        uint32_t orig_usage = 0;
+        uint32_t orig_flags = 0;
+        uint32_t write_ops = 0; // bit0=CpyBufToImg, 1=CpyImg, 2=Blit, 3=Resolve, 4=RT, 5=StorageImg, 6=ClearCol, 7=Sparse, 8=HostMem
+        uint32_t last_fail_reason = 0; // 1=fmt_unsupported, 2=no_cpu_buf, 3=oob, 4=hash0
+    };
+    std::unordered_map<uint64_t, ImgMeta> img_metas;
+    struct ViewMeta {
+        uint64_t img_id = 0;
+        VkFormat fmt = VK_FORMAT_UNDEFINED;
+        VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+        uint32_t base_mip = 0;
+        uint32_t base_layer = 0;
+    };
+    std::unordered_map<uint64_t, ViewMeta> view_metas;
+    struct RpMeta {
+        std::vector<VkFormat> att_fmts;
+        std::vector<VkImageLayout> att_final_layouts;
+        std::vector<int32_t> col_idxs;
+        int32_t dep_idx = -1;
+    };
+    std::unordered_map<uint64_t, RpMeta> rp_metas;
+    struct FbMeta {
+        uint32_t w = 0;
+        uint32_t h = 0;
+        std::vector<uint64_t> view_ids;
+    };
+    std::unordered_map<uint64_t, FbMeta> fb_metas;
+    std::unordered_map<uint64_t, uint64_t> mod_spv_hash;
+    std::unordered_map<uint64_t, uint64_t> inline_mod_spv_hash;
+    struct PipeMeta {
+        uint64_t vs_hash = 0;
+        uint64_t fs_hash = 0;
+        bool blend0 = false;
+        bool depth_write = false;
+        bool is_mesh = false;
+    };
+    std::unordered_map<uint64_t, PipeMeta> pipe_metas;
+    struct ImgMemBind { uint64_t mid; VkDeviceSize lo; VkDeviceSize hi; VkDeviceMemory ded_mem; };
+    std::unordered_map<uint64_t, ImgMemBind> img_bound_mem;
+    std::unordered_map<uint64_t, std::vector<std::pair<VkDeviceSize, VkDeviceSize>>> mem_img_ranges;
+    std::unordered_map<uint64_t, VkImageView> views;
+    std::unordered_map<uint64_t, VkBufferView> bviews;
+    std::unordered_map<uint64_t, VkSampler> samps;
+    std::unordered_map<uint64_t, VkShaderModule> mods;
+    std::unordered_map<uint64_t, VkShaderModule> inline_mods;
+    std::unordered_map<uint64_t, VkDescriptorSetLayout> dsls;
+    std::unordered_map<uint64_t, VkPipelineLayout> pls;
+    std::unordered_map<uint64_t, VkRenderPass> rps;
+    std::unordered_map<uint64_t, VkFramebuffer> fbs;
+    std::unordered_map<uint64_t, VkPipeline> pipes;
+    std::unordered_map<uint64_t, VkSampleCountFlagBits> pipe_dyn_samples;
+    std::unordered_map<uint64_t, VkDescriptorSet> dss;
+    std::unordered_map<uint64_t, VkQueryPool> qpools;
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+    std::unordered_map<uint64_t, VkAccelerationStructureKHR> asses;
+    std::unordered_map<uint64_t, uint64_t> as_sizes;
+#endif
+#ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
+    std::unordered_map<uint64_t, VkMicromapEXT> micromaps;
+#endif
+    // Cross-GPU BDA + SBT relocation table (extracted to smrast/replay/bda_relocator.h)
+    smrast::replay::BdaRelocator bda_reloc;
+    // Growable target-sized scratch buffer for cross-ICD AS builds (never overruns!)
+    VkBuffer rt_scratch_buf = VK_NULL_HANDLE;
+    VkDeviceMemory rt_scratch_mem = VK_NULL_HANDLE;
+    VkDeviceSize rt_scratch_cap = 0;
+    VkDeviceAddress rt_scratch_bda = 0;
+
+    VkDeviceAddress ensure_rt_scratch(VkDeviceSize need) {
+        if (need == 0) return 0;
+        need = (need + 4095ull) & ~4095ull;
+        if (rt_scratch_cap >= need && rt_scratch_bda) return rt_scratch_bda;
+        flush_pending_cbs();
+        if (rt_scratch_buf) { DestroyBuffer(dev, rt_scratch_buf, nullptr); rt_scratch_buf = VK_NULL_HANDLE; }
+        if (rt_scratch_mem) { FreeMemory(dev, rt_scratch_mem, nullptr); rt_scratch_mem = VK_NULL_HANDLE; }
+        rt_scratch_cap = 0; rt_scratch_bda = 0;
+        VkDeviceSize alloc_sz = std::max<VkDeviceSize>(need, 16ull * 1024ull * 1024ull);
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, alloc_sz,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+        if (CreateBuffer(dev, &bci, nullptr, &rt_scratch_buf) != VK_SUCCESS) return 0;
+        VkMemoryRequirements mr{}; GetBufferMemoryRequirements(dev, rt_scratch_buf, &mr);
+        VkMemoryAllocateFlagsInfo afi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &afi, mr.size, find_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+        if (AllocateMemory(dev, &mai, nullptr, &rt_scratch_mem) != VK_SUCCESS) return 0;
+        if (BindBufferMemory(dev, rt_scratch_buf, rt_scratch_mem, 0) != VK_SUCCESS) return 0;
+        if (GetBufferDeviceAddress) {
+            VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, rt_scratch_buf};
+            rt_scratch_bda = GetBufferDeviceAddress(dev, &ai);
+        }
+        rt_scratch_cap = alloc_sz;
+        return rt_scratch_bda;
+    }
+
+    void patch_sbt_handles(uint8_t* data, size_t len) {
+        stat_sbt_patched += bda_reloc.patch_sbt_handles(data, len);
+    }
+
+    std::unordered_map<uint64_t, std::vector<uint8_t>> cb_cache;
+    smrast::replay::ImageLayoutTracker layout_tracker;
+    void set_img_layout_range(VkImage im, const VkImageSubresourceRange& r, VkImageLayout nl) {
+        layout_tracker.set_range(im, r, nl);
+    }
+    VkImageLayout get_img_layout_subres(VkImage im, uint32_t mip, uint32_t layer, VkImageLayout fallback) const {
+        return layout_tracker.get_subres(im, mip, layer, fallback);
+    }
+    void erase_img_layouts(VkImage im) { layout_tracker.erase(im); }
+
+    void register_bda(uint64_t rec_bda, uint64_t sz, uint64_t live_bda) {
+        bda_reloc.register_bda(rec_bda, sz, live_bda);
+    }
+    void relocate_bda_bytes(uint8_t* data, size_t len) const {
+        (void)bda_reloc.relocate_bda_bytes(data, len);
+    }
+
+    // find_mem_type / find_mem_type_readback inherited from smrast::replay::VkDeviceCtx
+
+    bool init_asset_index();
+
+    SmAssetLookupTag smas02_result_to_tag(const smrast::asset::Smas02LookupResult& r);
+
+    SmAssetLookupTag lookup_tex_tag_o1(uint64_t h);
+
+    SmAssetLookupTag lookup_ib_tag_o1(uint64_t h);
+
+    uint32_t lookup_tex_asset_o1(uint64_t h);
+
+    uint32_t lookup_ib_asset_o1(uint64_t h);
+
+    const uint8_t* get_buf_cpu_bytes(uint64_t bid, size_t& out_avail) const;
+
+    static bool is_degenerate_mip_bytes(const uint8_t* src, size_t src_bytes,
+                                        uint32_t mw, uint32_t mh, uint32_t bw, uint32_t bh,
+                                        uint32_t bbytes, uint32_t row_pitch_bytes);
+
+    static bool should_replace_content_hash(uint32_t old_dim, uint8_t old_degen,
+                                            uint32_t new_dim, uint8_t new_degen);
+
+    void tag_copy_buf_to_img_assets(uint64_t src_buf_id, uint64_t dst_img_id, uint32_t reg_cnt, const VkBufferImageCopy* regs);
+
+    IbSliceTag resolve_ib_slice_asset(uint64_t ib_id, uint64_t ib_off, uint32_t first_idx, uint32_t cnt, uint32_t idx_type);
+
+    void invalidate_ib_slice_cache_range(uint64_t dst_buf_id, uint64_t dst_off, uint64_t sz);
+
+    void dump_asset_catalog_if_needed() const;
+
+    bool init(const std::string& icd_path, uint32_t gpu_index = 0, const std::string& calllog_dir = "");
+
+    void destroy_aliases();
+
+    void init_pcache(const std::string& path);
+
+    void save_pcache();
+
+    bool has_gpu_work_inflight() const;
+
+    bool ensure_staging_ring();
+
+    void reclaim_staging_ring();
+
+    bool alloc_staging_slice(size_t bytes, uint64_t& out_off);
+
+    void ensure_lazy_retire_for_hazard();
+
+    void exec_destroys(DeferredDestroys& d);
+
+    void reap_mq_slot(uint8_t lane);
+
+    VkResult submit_aux_cb_wait(VkQueue target_q);
+
+    MqExecSlot acquire_mq_slot(uint8_t lane, size_t need_cbs);
+
+    VkResult wait_resolved_mq_lanes();
+
+    void flush_mq_uploads();
+
+    template<typename Fn>
+    std::optional<uint64_t> submit_mq_upload_cmd(Fn&& fn, bool wait_all_lanes = false) {
+        if (device_lost) return std::nullopt;
+        static bool war_sync = (getenv("SMRAST_MQ_WAR_SYNC") == nullptr || atoi(getenv("SMRAST_MQ_WAR_SYNC")) != 0);
+        const bool had_staging = has_staging_in_batch;
+        const uint64_t batch_staging_end = staging_head;
+        has_staging_in_batch = false;
+        pending_war_lane_mask = 0u;
+        std::vector<smrast::sync::IntervalHazardTracker::MemSpan> batch_spans;
+        batch_spans.swap(pending_upload_spans);
+        MqExecSlot ms = acquire_mq_slot(3u, 1u);
+        if (ms.cbs.empty()) return std::nullopt;
+        VkCommandBuffer cb = ms.cbs[0];
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+        BeginCommandBuffer(cb, &bi);
+        emit_pending_preamble(cb);
+        fn(cb);
+        EndCommandBuffer(cb);
+        const uint64_t cand_val = upload_sem_val + 1ull;
+        uint64_t cand_waited[3] = {last_lane_waited_by_upload[0], last_lane_waited_by_upload[1], last_lane_waited_by_upload[2]};
+        VkResult sr = VK_SUCCESS;
+        if (QueueSubmit2 && upload_sem) {
+            VkSemaphoreSubmitInfo w_infos[3];
+            uint32_t wcnt = 0;
+            if (war_sync || wait_all_lanes) {
+                uint64_t war_req[3] = {0, 0, 0};
+                if (!wait_all_lanes) hazard_tracker.query_war(batch_spans, war_req);
+                for (int l = 0; l < 3; ++l) {
+                    const uint64_t rv = wait_all_lanes
+                        ? lane_resolved_val(static_cast<uint8_t>(l))
+                        : std::min(lane_resolved_val(static_cast<uint8_t>(l)), war_req[l]);
+                    if (lane_done_sem[l] && rv > cand_waited[l]) {
+                        w_infos[wcnt++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr,
+                            lane_done_sem[l], rv,
+                            wait_all_lanes ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0};
+                        cand_waited[l] = rv;
+                    }
+                }
+            }
+            VkCommandBufferSubmitInfo cbsi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cb, 0};
+            VkSemaphoreSubmitInfo sigi{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, upload_sem, cand_val, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
+            VkSubmitInfo2 si2{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, wcnt, wcnt ? w_infos : nullptr, 1, &cbsi, 1, &sigi};
+            sr = QueueSubmit2(q_slots[3], 1, &si2, ms.fence);
+        } else {
+            VkSemaphore w_sems[3]; uint64_t w_vals[3]; VkPipelineStageFlags w_stages[3];
+            uint32_t wcnt = 0;
+            if (war_sync || wait_all_lanes) {
+                uint64_t war_req[3] = {0, 0, 0};
+                if (!wait_all_lanes) hazard_tracker.query_war(batch_spans, war_req);
+                for (int l = 0; l < 3; ++l) {
+                    const uint64_t rv = wait_all_lanes
+                        ? lane_resolved_val(static_cast<uint8_t>(l))
+                        : std::min(lane_resolved_val(static_cast<uint8_t>(l)), war_req[l]);
+                    if (lane_done_sem[l] && rv > cand_waited[l]) {
+                        w_sems[wcnt] = lane_done_sem[l];
+                        w_vals[wcnt] = rv;
+                        w_stages[wcnt] = wait_all_lanes ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT;
+                        wcnt++;
+                        cand_waited[l] = rv;
+                    }
+                }
+            }
+            VkTimelineSemaphoreSubmitInfo tsi{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr,
+                wcnt, wcnt ? w_vals : nullptr,
+                upload_sem ? 1u : 0u, upload_sem ? &cand_val : nullptr};
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, (upload_sem || wcnt) ? (void*)&tsi : nullptr,
+                wcnt, wcnt ? w_sems : nullptr, wcnt ? w_stages : nullptr,
+                1, &cb, upload_sem ? 1u : 0u, upload_sem ? &upload_sem : nullptr};
+            sr = QueueSubmit(q_slots[3], 1, &si, ms.fence);
+        }
+        if (sr == VK_SUCCESS) {
+            upload_sem_val = cand_val;
+            for (int l = 0; l < 3; ++l) last_lane_waited_by_upload[l] = cand_waited[l];
+            if (had_staging) {
+                staging_inflight.push_back({upload_sem, cand_val, batch_staging_end});
+            }
+            mq_inflight[3].push_back(std::move(ms));
+            return cand_val;
+        } else {
+            stat_submit_fail++;
+            sync_faulted = true;
+            fprintf(stderr, "[replay] ERROR: submit_mq_upload_cmd QueueSubmit failed r=%d\n", (int)sr);
+            if (sr == VK_ERROR_DEVICE_LOST) device_lost = true;
+            if (ms.cp && ResetCommandPool) ResetCommandPool(dev, ms.cp, 0);
+            mq_free[3].push_back(std::move(ms));
+            return std::nullopt;
+        }
+    }
+
+    void retire_slot(size_t s);
+
+    void begin_frame();
+
+    VkCommandBuffer acquire_cb();
+
+    void emit_pending_preamble(VkCommandBuffer cb);
+
+    void submit_current_batch(bool with_fence);
+
+    bool drain_all_gpu();
+
+    void flush_pending_cbs();
+
+    VkBuffer ensure_mem_alias_buf(uint64_t mid);
+
+    void apply_host_mem_write(uint64_t mid, uint64_t off, const uint8_t* src, size_t len);
+
+    bool add_desc_pool(bool uab);
+
+    VkDescriptorPool create_custom_dsl_pool(const DslMeta& meta, uint32_t var_cnt, uint32_t max_sets);
+
+    VkDescriptorSet alloc_ds(uint64_t dsl_id, uint32_t var_cnt = 0);
+
+    void init_dummies();
+
+    VkShaderModule get_or_create_inline_mod(uint64_t h0, uint64_t h1, const std::string& pool_dir, const ZstdDec& zstd);
+
+    bool ensure_slot_buf(ReadbackSlot& s, VkDeviceSize bytes);
+
+    bool ensure_present_readback(VkDeviceSize bytes);
+
+    bool rotate_readback_slot();
+
+    bool ensure_readback(VkDeviceSize bytes);
+
+    template<typename M>
+    static typename M::mapped_type lookup(const M& m, uint64_t k) {
+        auto it = m.find(k);
+        return (it != m.end()) ? it->second : VK_NULL_HANDLE;
+    }
+
+    VkPipeline resolve_pipe(uint64_t id);
+
+    static VkImageAspectFlags tap_full_aspect(VkFormat fmt, bool is_depth);
+
+    bool ensure_tap_staging(VkDeviceSize need);
+
+    bool ensure_tap_id_fs();
+
+    bool ensure_tap_id_targets(uint32_t w, uint32_t h, VkFormat depth_fmt, bool need_legacy_rp);
+
+    VkPipeline get_or_create_id_pipe(uint64_t pipe_id, VkFormat depth_fmt, bool is_dynamic);
+
+    bool ensure_tap_inline_asset_targets(uint32_t w, uint32_t h);
+
+    bool ensure_tap_gpu_reducer(uint32_t slot);
+
+    VkPipeline get_or_create_inline_asset_pipe(uint64_t pipe_id, const VkFormat* col_fmts, uint32_t nc,
+                                               VkFormat depth_fmt, VkFormat stencil_fmt);
+
+    // =========================================================================
+    // Universal GPU Render-Graph Shadow Taint Manager (Zero Heuristics, BDA)
+    // =========================================================================
+    bool taint_buf_is_device_local(uint64_t bid) const;
+
+    uint32_t taint_resolve_raw_buf_asset(uint64_t bid, uint64_t off, uint64_t rng);
+
+    uint32_t taint_alloc_buf_pages(uint64_t bid);
+
+    void taint_sync_buf_slot(uint32_t slot, const SmDsBufBinding& b);
+
+    void taint_sync_img_slot(uint32_t slot, uint64_t view_id);
+
+    void taint_broadcast_img_slice(uint64_t img_id, const TaintImgSlice& sl);
+
+    void taint_assign_img_slice(uint64_t img_id, const TaintImgSlice& sl);
+
+    TaintImgSlice taint_ensure_img_slice(uint64_t img_id);
+
+    void taint_on_img_clear(VkCommandBuffer cb, uint64_t img_id, bool active_cr,
+                            const VkConditionalRenderingBeginInfoEXT* cur_cr);
+
+    void taint_sync_bound_ds(uint64_t dsid);
+
+    bool ensure_taint_buffers();
+
+    void taint_begin_frame();
+
+    const TaintPipeReflect& taint_get_comp_reflect(uint64_t pipe_id);
+
+    const TaintPipeReflect& taint_get_gfx_reflect(uint64_t pipe_id);
+
+    bool taint_eval_desc_slot(const SmSpirvDescRef& ref, uint32_t& out_slot) const;
+
+    bool taint_has_static_slot_in_range(uint32_t lo, uint32_t hi_excl);
+
+    bool taint_refs_touch_buf(const std::vector<SmSpirvDescRef>& refs, const uint64_t bound_ds[4],
+                              bool check_static, bool check_dirty_dyn);
+
+    void taint_mark_ref_write_bufs_dirty(const std::vector<SmSpirvDescRef>& refs, const uint64_t bound_ds[4]);
+
+    bool taint_refs_touch_dirty_img(const std::vector<SmSpirvDescRef>& refs, const uint64_t bound_ds[4]) const;
+
+    void taint_ensure_ref_write_imgs_dirty(const std::vector<SmSpirvDescRef>& refs, const uint64_t bound_ds[4]);
+
+    static int32_t spv_max_io_location(const std::vector<uint32_t>& spv, uint32_t storage_class);
+
+    VkPipeline get_or_create_taint_comp_pipe(uint64_t pipe_id);
+
+    VkPipeline get_or_create_taint_gfx_pipe(uint64_t pipe_id, bool want_vs, bool want_out_rt);
+
+    void tap_record_img_copy(VkCommandBuffer cb, uint32_t rp_idx, uint32_t att_idx, const char* tag,
+                             uint64_t view_id, VkImageLayout cur_lay, bool is_depth, bool overwrite_gbuf_slot = false);
+
+    void tap_snapshot_ds_before_mutate(uint64_t dsid);
+
+    void tap_copy_depth_for_id(VkCommandBuffer cb, uint32_t rp_idx, uint32_t draw_count, uint32_t color_count,
+                               bool is_dynamic, uint64_t dep_view_id, VkImageLayout dep_lay);
+
+    void tap_on_rp_end(VkCommandBuffer cb);
+
+    bool record_cb_blob_into(VkCommandBuffer cb, const std::vector<uint8_t>& bin, bool do_preamble);
+
+    void replay_cb_blob(const std::vector<uint8_t>& bin);
+
+    void submit_mq_batch(uint8_t qslot,
+                         const std::vector<SmClSemOpV2>& waits,
+                         const std::vector<const std::vector<uint8_t>*>& cb_blobs,
+                         const std::vector<SmClSemOpV2>& sigs);
+
+    bool dump_present_ppm(uint64_t rec_img, uint32_t w, uint32_t h, VkFormat fmt, const std::string& out_path, double& out_mean);
+
+    bool harvest_pending_tap_epoch(uint32_t slot);
+
+    bool flush_all_pending_tap_epochs();
+
+    void tap_begin_frame(uint64_t fid, bool want_tap);
+
+    static bool tap_convert_depth_to_f32(const uint8_t* src, size_t bytes, VkFormat fmt, uint32_t w, uint32_t h,
+                                         std::vector<float>& out_f32);
+
+    bool tap_run_id_pass_and_roi(const std::string& tap_dir, std::vector<uint32_t>* opt_out_draw_ids = nullptr);
+
+    bool tap_run_hide_pass(uint64_t iid, uint32_t w, uint32_t h, VkFormat fmt, const std::string& tap_dir);
+
+    void tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, uint32_t h, VkFormat fmt, const std::string& render_out);
+
+    void dispatch_v2_submit(PendingV2Commit&& pc);
+
+    void flush_uncommitted_v2_submits();
+
+    bool exec_stream(Cursor& c, const std::string& pool_dir, const ZstdDec& zstd,
+                     const std::string& render_out, uint64_t fid, size_t& rendered_cnt, uint64_t dump_from = 0,
+                     const std::unordered_set<uint64_t>* dump_set = nullptr, double* out_dump_ms = nullptr);
+};
+
+} // namespace smrast::replay

@@ -150,6 +150,7 @@ enum class SmCaptureSessionState : uint8_t {
 };
 
 // Lifecycle
+void sm_calllog_set_standalone_layer(bool standalone);
 void sm_calllog_init_env();
 void sm_calllog_shutdown();
 bool sm_calllog_is_recording();

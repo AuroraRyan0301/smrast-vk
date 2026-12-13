@@ -129,6 +129,7 @@ static int run_child_capture(const std::string& mode, const std::string& out_dir
     setenv("SMRAST_CALLLOG_AUTO", "1", 1);
     setenv("SMRAST_CALLLOG_ASYNC_DIFF", "0", 1); // deterministic synchronous capture before shutdown
 
+    sm_calllog_set_standalone_layer(true);
     sm_calllog_init_env();
 
     uint8_t* ring = reinterpret_cast<uint8_t*>(

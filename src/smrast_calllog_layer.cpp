@@ -3624,6 +3624,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateInstance(
     const VkInstanceCreateInfo* ci, const VkAllocationCallbacks* a, VkInstance* inst) {
     // Signal downstream libvulkan_smrast.so NOT to double-record!
     setenv("SMRAST_CALLLOG_LAYER_ACTIVE", "1", 1);
+    sm_calllog_set_standalone_layer(true);
     sm_calllog_init_env();
 
     auto* ch = (VkLayerInstanceCreateInfo*)ci->pNext;

@@ -14,8 +14,12 @@
 #include "smrast_asset_index.h"
 #include "smrast/sync/sync_graph.h"
 #include "smrast/sync/runtime_scheduler.h"
+#include "smrast/sync/retirement_queue.h"
 #include "smrast/trace/trace_scanner.h"
+#include "smrast/trace/frame_ir.h"
 #include "smrast/common/checked_math.h"
+#include "smrast/c_api.h"
+#include "smrast_calllog.h"
 #include "smrast/tap/visibility_provider.h"
 #include "smrast/tap/async_writer.h"
 #include "smrast/tap/output_pipeline.h"
@@ -3861,5 +3865,108 @@ TEST_CASE("replay modules: BdaRelocator, ImageLayoutTracker, and TapOutputPipeli
         CHECK_EQ(out[1], 0ull);
         tr.query_war({{10ull, 66000ull, 16ull}}, out);
         CHECK_EQ(out[2], 33ull);
+    }
+}
+
+TEST_CASE("Section 5.6: Layered libraries (FrameIR, RetirementQueue, Capture) & Versioned C ABI") {
+    SUBCASE("FrameIR decode and subset re-encoding") {
+        std::vector<uint8_t> pkt;
+        auto push_u32 = [&](uint32_t v) { const auto* p = reinterpret_cast<const uint8_t*>(&v); pkt.insert(pkt.end(), p, p + 4); };
+        auto push_u64 = [&](uint64_t v) { const auto* p = reinterpret_cast<const uint8_t*>(&v); pkt.insert(pkt.end(), p, p + 8); };
+        push_u64(smrast::trace::kSmclPacketMagic);
+        push_u64(42ull);
+        push_u32(0u); push_u32(0u); push_u32(0u);
+        // Record 0: DESTROY_OBJ (BUF)
+        pkt.push_back(SMCL_OP_DESTROY_OBJ);
+        pkt.push_back(SMCL_DESTROY_BUF);
+        push_u64(0x1111ull);
+        // Record 1: HOST_SIGNAL_SEM
+        pkt.push_back(SMCL_OP_HOST_SIGNAL_SEM);
+        push_u64(0x2222ull);
+        push_u64(7ull);
+
+        smrast::trace::FrameIrSummary ir{};
+        REQUIRE(smrast::trace::decode_frame_ir(pkt.data(), pkt.size(), ir, true));
+        CHECK(ir.valid);
+        CHECK_EQ(ir.frame_id, 42ull);
+        CHECK_EQ(ir.record_count, 2ull);
+        CHECK_EQ(ir.destroy_count, 1ull);
+        REQUIRE_EQ(ir.ops.size(), 2u);
+
+        std::vector<uint8_t> sub_pkt;
+        REQUIRE(smrast::trace::reencode_frame_ir_subset(pkt.data(), pkt.size(), ir, {1u}, sub_pkt));
+        smrast::trace::FrameIrSummary sub_ir{};
+        REQUIRE(smrast::trace::decode_frame_ir(sub_pkt.data(), sub_pkt.size(), sub_ir, false));
+        CHECK_EQ(sub_ir.record_count, 1ull);
+        CHECK_EQ(sub_ir.destroy_count, 0ull);
+    }
+
+    SUBCASE("RetirementQueue respects completion frontier and permanently quarantines on fault") {
+        smrast::sync::RetirementQueue rq;
+        int destroyed = 0;
+        rq.defer(10u, [&] { destroyed += 1; });
+        rq.defer(20u, [&] { destroyed += 10; });
+        rq.defer(30u, [&] { destroyed += 100; });
+        CHECK_EQ(rq.retire_up_to(15u), 1u);
+        CHECK_EQ(destroyed, 1);
+        CHECK_EQ(rq.pending_count(), 2u);
+        rq.quarantine_on_fault();
+        CHECK(rq.faulted());
+        CHECK_EQ(rq.retire_up_to(100u), 0u);
+        CHECK_EQ(destroyed, 1); // 20 and 30 never destroyed after fault!
+        CHECK_EQ(rq.quarantined_total(), 2u);
+    }
+
+    SUBCASE("Versioned C ABI validates struct_size/abi_version and inspects SMCL packets") {
+        CHECK_EQ(smrast_c_abi_version(), SMRAST_C_ABI_VERSION);
+        char err[256]{};
+
+        // Bad struct_size rejected
+        smrast_smas02_open_desc_t bad_open{};
+        bad_open.struct_size = 4u;
+        bad_open.abi_version = SMRAST_C_ABI_VERSION;
+        bad_open.path_utf8 = "/nonexistent.smas";
+        smrast_smas02_t h = nullptr;
+        CHECK_EQ(smrast_smas02_open(&bad_open, &h, err, sizeof(err)), SMRAST_STATUS_ABI_MISMATCH);
+        CHECK(h == nullptr);
+
+        // Bad abi_version rejected
+        bad_open.struct_size = sizeof(bad_open);
+        bad_open.abi_version = 999u;
+        CHECK_EQ(smrast_smas02_open(&bad_open, &h, err, sizeof(err)), SMRAST_STATUS_ABI_MISMATCH);
+
+        // Valid trace packet inspection via C ABI
+        std::vector<uint8_t> pkt;
+        auto push_u32 = [&](uint32_t v) { const auto* p = reinterpret_cast<const uint8_t*>(&v); pkt.insert(pkt.end(), p, p + 4); };
+        auto push_u64 = [&](uint64_t v) { const auto* p = reinterpret_cast<const uint8_t*>(&v); pkt.insert(pkt.end(), p, p + 8); };
+        push_u64(smrast::trace::kSmclPacketMagic);
+        push_u64(77ull);
+        push_u32(0u); push_u32(0u); push_u32(0u);
+        pkt.push_back(SMCL_OP_HOST_SIGNAL_SEM);
+        push_u64(0x55ull);
+        push_u64(9ull);
+
+        smrast_trace_inspect_desc_t idesc{};
+        idesc.struct_size = sizeof(idesc);
+        idesc.abi_version = SMRAST_C_ABI_VERSION;
+        idesc.packet_bytes = pkt.data();
+        idesc.packet_size = pkt.size();
+        smrast_trace_summary_t sum{};
+        sum.struct_size = sizeof(sum);
+        sum.abi_version = SMRAST_C_ABI_VERSION;
+        CHECK_EQ(smrast_trace_inspect(&idesc, &sum, err, sizeof(err)), SMRAST_STATUS_OK);
+        CHECK_EQ(sum.valid, 1u);
+        CHECK_EQ(sum.frame_id, 77ull);
+        CHECK_EQ(sum.record_count, 1ull);
+
+        // Truncated packet returns CORRUPT_DATA
+        idesc.packet_size = pkt.size() - 3u;
+        CHECK_EQ(smrast_trace_inspect(&idesc, &sum, err, sizeof(err)), SMRAST_STATUS_CORRUPT_DATA);
+        CHECK_EQ(sum.valid, 0u);
+    }
+
+    SUBCASE("libsmrast_capture linked directly into unit/sanitizer suites") {
+        auto st = sm_calllog_session_state();
+        CHECK(st == SmCaptureSessionState::Uninitialized);
     }
 }
