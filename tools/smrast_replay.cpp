@@ -8628,8 +8628,9 @@ struct VkReplayEngine {
                     char fn_buf[128];
                     snprintf(fn_buf, sizeof(fn_buf), "f%06llu_asset_id_fmt110.bin", (unsigned long long)fid);
                     man.planes.push_back({"asset_id", fn_buf, "VK_FORMAT_R64_UINT", tap_asset_w, tap_asset_h,
-                                          asset_index.empty() ? smrast::common::EvidenceClass::SampledFingerprint
-                                                              : smrast::common::EvidenceClass::UniqueFingerprintInSnapshot});
+                                          (asset_index.empty() && !smas02_index.is_open())
+                                              ? smrast::common::EvidenceClass::SampledFingerprint
+                                              : smrast::common::EvidenceClass::UniqueFingerprintInSnapshot});
                     snprintf(fn_buf, sizeof(fn_buf), "f%06llu_gbuf_drawid_fmt98.bin", (unsigned long long)fid);
                     man.planes.push_back({"draw_id", fn_buf, "VK_FORMAT_R32_UINT", tap_asset_w, tap_asset_h,
                                           smrast::common::EvidenceClass::VerifiedNativeReference});

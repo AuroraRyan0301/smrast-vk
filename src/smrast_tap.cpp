@@ -1,5 +1,6 @@
 #include "smrast_internal.h"
 #include "smrast_tap.h"
+#include "smrast/tap/visibility_provider.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -991,6 +992,11 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
         // 2. Write ONLY submitted copies (GPU has finished them!); carry unsubmitted next-frame copies over!
         std::vector<TapCopySlot> remaining;
         size_t written = 0;
+        smrast::tap::TapFrameManifest sw_man{};
+        sw_man.backend = "sw_smrast";
+        sw_man.icd_path = "libvulkan_smrast.so";
+        sw_man.device_name = "SmRast Compute Software Rasterizer";
+        sw_man.frame_id = fid;
         if (g_tap.staging_ptr) {
             for (const auto& s : g_tap.copies) {
                 if (!s.submitted) {
@@ -998,8 +1004,10 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
                     continue;
                 }
                 char bpath[512];
-                snprintf(bpath, sizeof(bpath), "%s/f%06llu_%s_fmt%u.bin",
-                         g_tap.dir.c_str(), (unsigned long long)fid, s.tag, (unsigned)s.format);
+                char relname[256];
+                snprintf(relname, sizeof(relname), "f%06llu_%s_fmt%u.bin",
+                         (unsigned long long)fid, s.tag, (unsigned)s.format);
+                snprintf(bpath, sizeof(bpath), "%s/%s", g_tap.dir.c_str(), relname);
                 FILE* bf = fopen(bpath, "wb");
                 if (bf) {
                     SmTapFileHeader hdr{kTapMagic, fid, s.rp_idx, s.att_idx, s.width, s.height, (uint32_t)s.format, s.bpp};
@@ -1007,8 +1015,22 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
                     fwrite(g_tap.staging_ptr + s.offset, 1, (size_t)s.size, bf);
                     fclose(bf);
                     written++;
+                    if (sw_man.width == 0u && s.width > 0u) {
+                        sw_man.width = s.width;
+                        sw_man.height = s.height;
+                        sw_man.metrics.total_pixels = static_cast<uint64_t>(s.width) * static_cast<uint64_t>(s.height);
+                    }
+                    char fmt_s[32];
+                    snprintf(fmt_s, sizeof(fmt_s), "VK_FORMAT_%u", (unsigned)s.format);
+                    sw_man.planes.push_back({s.tag, relname, fmt_s, s.width, s.height,
+                                             smrast::common::EvidenceClass::VerifiedNativeReference});
                 }
             }
+        }
+        if (written > 0) {
+            char mpath[512];
+            snprintf(mpath, sizeof(mpath), "%s/f%06llu_manifest.json", g_tap.dir.c_str(), (unsigned long long)fid);
+            (void)smrast::tap::write_tap_frame_manifest_json(mpath, sw_man);
         }
         if (written > 0 && !g_tap.draws.empty()) {
             char dpath[512];
