@@ -124,6 +124,7 @@ struct SmReplayTapDrawMeta {
     uint64_t ib_slice_hash = 0; // Track B: normalized relative IB topology hash (cached once per slice)
     uint64_t asset_group_hash = 0; // Track B: LOD-invariant canonical asset group hash
     uint64_t bound_ds[4]{};     // Track B: bound DescriptorSet IDs (sets 0..3) at draw time for O(1) pixel asset lookup
+    bool     is_7mrt = false;   // Track B: true when draw belongs to an nc==7 single-slot Asset-MRT pass
 };
 
 // Hash helpers (exact FNV-1a 64-bit matching smrast_tap.cpp)

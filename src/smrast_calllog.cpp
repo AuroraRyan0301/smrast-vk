@@ -183,14 +183,26 @@ static void ww_sigsegv_handler(int sig, siginfo_t* si, void* uctx) {
             if (s.state.load(std::memory_order_acquire) == 1u && addr >= s.lo && addr < s.hi) {
                 uintptr_t pg_addr = addr & ~(uintptr_t)4095u;
                 uint32_t pg = (uint32_t)((pg_addr - s.lo) >> 12);
-                if (pg < s.num_pages && mprotect((void*)pg_addr, 4096u, PROT_READ | PROT_WRITE) == 0) {
-                    if (__atomic_exchange_n(&s.dirty_bytes[pg], 1u, __ATOMIC_ACQ_REL) == 0u) {
-                        uint32_t idx = s.dirty_cnt.fetch_add(1u, std::memory_order_acq_rel);
-                        if (idx < s.num_pages) s.dirty_list[idx] = pg;
-                        else s.overflow.store(1u, std::memory_order_release);
+                if (pg < s.num_pages) {
+                    // 256 KB VMA-safe unprotect granularity: prevents exhausting vm.max_map_count (65530)
+                    // in containers / Wine (create_view ENOMEM) and reduces SIGSEGV traps by 64x while
+                    // preserving 100% bit-exact 64B diffing across every touched page.
+                    constexpr uint32_t kGranPages = 64u;
+                    uint32_t pg0 = (pg / kGranPages) * kGranPages;
+                    uint32_t pg1 = (pg0 + kGranPages < s.num_pages) ? (pg0 + kGranPages) : s.num_pages;
+                    uintptr_t blk_addr = s.lo + ((uintptr_t)pg0 << 12);
+                    size_t blk_len = (size_t)(pg1 - pg0) << 12;
+                    if (mprotect((void*)blk_addr, blk_len, PROT_READ | PROT_WRITE) == 0) {
+                        for (uint32_t p_i = pg0; p_i < pg1; ++p_i) {
+                            if (__atomic_exchange_n(&s.dirty_bytes[p_i], 1u, __ATOMIC_ACQ_REL) == 0u) {
+                                uint32_t idx = s.dirty_cnt.fetch_add(1u, std::memory_order_acq_rel);
+                                if (idx < s.num_pages) s.dirty_list[idx] = p_i;
+                                else s.overflow.store(1u, std::memory_order_release);
+                            }
+                        }
+                        s.fault_hits.fetch_add(1u, std::memory_order_relaxed);
+                        handled = true;
                     }
-                    s.fault_hits.fetch_add(1u, std::memory_order_relaxed);
-                    handled = true;
                 }
             }
             s.active_handlers.fetch_sub(1u, std::memory_order_seq_cst);
@@ -1299,6 +1311,54 @@ static void harvest_ww_slab_locked(VkDeviceMemory mem, MappedRegion& r, std::vec
         scan_mapped_ranges_locked(mem, r, ranges, sink);
     }
     s.snap_lock.store(0u, std::memory_order_seq_cst);
+}
+
+
+// Linux kernel PM_SOFT_DIRTY (pagemap bit 55) is NOT tracked on VM_PFNMAP / VM_IO mappings
+// (such as NVIDIA proprietary vkMapMemory slabs). Fail closed by inspecting /proc/self/smaps
+// VmFlags so SOFTDIRTY can never silently drop GPU buffer writes.
+static bool vma_supports_softdirty(uintptr_t addr) {
+#ifdef __linux__
+    FILE* fp = fopen("/proc/self/smaps", "r");
+    if (!fp) return false;
+    char line[512];
+    bool in_vma = false;
+    bool ok = true;
+    while (fgets(line, sizeof(line), fp)) {
+        if (!in_vma) {
+            unsigned long long lo = 0, hi = 0;
+            if (sscanf(line, "%llx-%llx ", &lo, &hi) == 2) {
+                if (addr >= (uintptr_t)lo && addr < (uintptr_t)hi) in_vma = true;
+            }
+        } else {
+            if (strncmp(line, "VmFlags:", 8) == 0) {
+                // Token-exact check for "pf" (VM_PFNMAP) or "io" (VM_IO)
+                char* tok = line + 8;
+                while (*tok) {
+                    while (*tok == ' ' || *tok == '\t') ++tok;
+                    char* end = tok;
+                    while (*end && *end != ' ' && *end != '\t' && *end != '\n' && *end != '\r') ++end;
+                    size_t len = (size_t)(end - tok);
+                    if ((len == 2 && tok[0] == 'p' && tok[1] == 'f') ||
+                        (len == 2 && tok[0] == 'i' && tok[1] == 'o')) {
+                        ok = false;
+                        break;
+                    }
+                    tok = end;
+                }
+                break;
+            }
+            // Next VMA header reached without VmFlags -> fail closed
+            unsigned long long lo = 0, hi = 0;
+            if (sscanf(line, "%llx-%llx ", &lo, &hi) == 2) { ok = false; break; }
+        }
+    }
+    fclose(fp);
+    return in_vma && ok;
+#else
+    (void)addr;
+    return false;
+#endif
 }
 
 static void harvest_softdirty_all_locked(std::vector<uint8_t>& sink) {
@@ -3597,14 +3657,22 @@ void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize o
     }
 #endif
 
-    if (r.track_mode == SlabTrackMode::MEMCMP && want_sd && !is_device_local && g_cl.clear_refs_fd >= 0 && g_cl.pagemap_fd >= 0) {
+    const bool sd_vma_ok = (want_sd && !is_device_local && g_cl.clear_refs_fd >= 0 && g_cl.pagemap_fd >= 0 &&
+                            vma_supports_softdirty((uintptr_t)host_ptr));
+    if (want_sd && !is_device_local && !sd_vma_ok) {
+        static std::atomic<bool> warned_pfn{false};
+        if (!warned_pfn.exchange(true)) {
+            fprintf(stderr, "[SmCallLog] WARN: softdirty unsupported on VM_PFNMAP/VM_IO VMA (e.g. NVIDIA vkMapMemory); failing closed to VMA-safe writewatch\n");
+        }
+    }
+    if (r.track_mode == SlabTrackMode::MEMCMP && sd_vma_ok) {
         // Harvest existing soft-dirty pages BEFORE clearing clear_refs for the new mapping
         auto& sink = g_cl.recording ? g_cl.cur_stream : g_cl.init_stream;
         harvest_softdirty_all_locked(sink);
         if (!g_cl.recording) g_cl.init_dirty = true;
         r.track_mode = SlabTrackMode::SOFTDIRTY;
         r.sd_dirty_ever = true;
-    } else if (r.track_mode == SlabTrackMode::MEMCMP && (want_ww || (want_sd && is_device_local))) {
+    } else if (r.track_mode == SlabTrackMode::MEMCMP && (want_ww || (want_sd && !sd_vma_ok))) {
         if (p_hi > p_lo) {
             int slot = ww_register_slab(p_lo, p_hi);
             if (slot >= 0) {

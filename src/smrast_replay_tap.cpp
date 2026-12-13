@@ -633,15 +633,27 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
     // Exact fail-closed single-bindless-DS invariant for nc==7 single-slot Asset-MRT passes (e.g. UE5 7-MRT BasePass):
     // if every draw in the frame binds the exact same non-zero descriptor set handle for set `s`,
     // then `unique_ds[s]` is mathematically exact even without a 2nd DrawID attachment.
-    uint64_t unique_ds[4] = {0ull, 0ull, 0ull, 0ull};
-    bool     unique_ds_ambig[4] = {false, false, false, false};
+    // Exact fail-closed per-slot snapshot agreement for nc==7 single-slot Asset-MRT passes:
+    // Collect distinct DescriptorSet handles (e.g. mid-frame snapshots of a single global bindless heap)
+    // bound by 7-MRT draws. When a pixel has NO_DRAW, resolve (set, binding, idx) if and only if
+    // EVERY candidate DS snapshot agrees on the exact same non-zero img_id at that slot (otherwise fail closed -> 0).
+    std::vector<uint64_t> cand_ds[4];
+    bool cand_ds_overflow[4] = {false, false, false, false};
+    bool any_7mrt_draws = false;
     for (const auto& d : draws) {
         draw_lut[d.draw_id] = &d;
+        if (d.is_7mrt) any_7mrt_draws = true;
+    }
+    for (const auto& d : draws) {
+        if (any_7mrt_draws && !d.is_7mrt) continue;
         for (uint32_t s = 0u; s < 4u; ++s) {
             const uint64_t h = d.bound_ds[s];
-            if (h == 0ull || unique_ds_ambig[s]) continue;
-            if (unique_ds[s] == 0ull) unique_ds[s] = h;
-            else if (unique_ds[s] != h) { unique_ds[s] = 0ull; unique_ds_ambig[s] = true; }
+            if (h == 0ull || cand_ds_overflow[s]) continue;
+            auto& v = cand_ds[s];
+            if (std::find(v.begin(), v.end(), h) == v.end()) {
+                if (v.size() < 32u) v.push_back(h);
+                else { v.clear(); cand_ds_overflow[s] = true; }
+            }
         }
     }
 
@@ -659,19 +671,34 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
         const uint32_t set_i  = (sb >> 16u) & 0xFFu;
         const uint32_t bind_i = sb & 0xFFFFu;
         if (set_i >= 4u) return s;
-        const uint64_t dsid = dm ? dm->bound_ds[set_i] : (!unique_ds_ambig[set_i] ? unique_ds[set_i] : 0ull);
-        if (dsid == 0ull) return s;
-        const SmDsImgViewMap& src_map = ((dsid & 0x8000000000000000ull) != 0ull && opt_frame_ds_snaps)
-            ? *opt_frame_ds_snaps : ds_img_views;
-        auto dsit = src_map.find(dsid);
-        if (dsit == src_map.end()) return s;
-        auto bit = dsit->second.find(bind_i);
-        if (bit == dsit->second.end() || idx >= bit->second.size()) return s;
-        const uint64_t vid = bit->second[idx];
-        if (vid == 0ull) return s;
-        auto vit = view_to_img.find(vid);
-        if (vit == view_to_img.end() || vit->second == 0ull) return s;
-        s.img_id = vit->second;
+        auto lookup_img_in_ds = [&](uint64_t dsid) -> uint64_t {
+            if (dsid == 0ull) return 0ull;
+            const SmDsImgViewMap& src_map = ((dsid & 0x8000000000000000ull) != 0ull && opt_frame_ds_snaps)
+                ? *opt_frame_ds_snaps : ds_img_views;
+            auto dsit = src_map.find(dsid);
+            if (dsit == src_map.end()) return 0ull;
+            auto bit = dsit->second.find(bind_i);
+            if (bit == dsit->second.end() || idx >= bit->second.size()) return 0ull;
+            const uint64_t vid = bit->second[idx];
+            if (vid == 0ull) return 0ull;
+            auto vit = view_to_img.find(vid);
+            return (vit != view_to_img.end()) ? vit->second : 0ull;
+        };
+        uint64_t resolved_img = 0ull;
+        if (dm) {
+            resolved_img = lookup_img_in_ds(dm->bound_ds[set_i]);
+        } else if (!cand_ds[set_i].empty()) {
+            bool all_agree = true;
+            for (uint64_t cds : cand_ds[set_i]) {
+                const uint64_t img = lookup_img_in_ds(cds);
+                if (img == 0ull) { all_agree = false; break; }
+                if (resolved_img == 0ull) resolved_img = img;
+                else if (resolved_img != img) { all_agree = false; break; }
+            }
+            if (!all_agree) resolved_img = 0ull;
+        }
+        if (resolved_img == 0ull) return s;
+        s.img_id = resolved_img;
         auto ait = img_asset_id.find(s.img_id);
         if (ait != img_asset_id.end() && ait->second != 0u) {
             s.smas_aid = ait->second;
