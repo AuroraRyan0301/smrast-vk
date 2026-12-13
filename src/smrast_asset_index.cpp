@@ -189,14 +189,15 @@ bool sm_asset_vk_format_block_info(uint32_t vk_format, uint32_t& block_w, uint32
     }
 }
 
-uint64_t sm_asset_hash_tex_mip(const uint8_t* src,
-                               size_t src_bytes,
-                               uint32_t mip_w,
-                               uint32_t mip_h,
-                               uint32_t block_w,
-                               uint32_t block_h,
-                               uint32_t block_bytes,
-                               uint32_t row_pitch_bytes) {
+uint64_t sm_asset_hash_tex_slice_v2(const uint8_t* src,
+                                    size_t src_bytes,
+                                    uint32_t mip_w,
+                                    uint32_t mip_h,
+                                    uint32_t block_w,
+                                    uint32_t block_h,
+                                    uint32_t block_bytes,
+                                    uint32_t row_pitch_bytes,
+                                    uint32_t slice_index) {
     if (!src || mip_w == 0u || mip_h == 0u || block_w == 0u || block_h == 0u || block_bytes == 0u) return 0ull;
     const uint64_t bx = (static_cast<uint64_t>(mip_w) + static_cast<uint64_t>(block_w) - 1ull) / static_cast<uint64_t>(block_w);
     const uint64_t by = (static_cast<uint64_t>(mip_h) + static_cast<uint64_t>(block_h) - 1ull) / static_cast<uint64_t>(block_h);
@@ -215,7 +216,11 @@ uint64_t sm_asset_hash_tex_mip(const uint8_t* src,
     const uint64_t last_row_end = off_last + tight_row_u64;
     if (last_row_end > static_cast<uint64_t>(src_bytes)) return 0ull;
 
-    const uint64_t seed = mix64_asset((static_cast<uint64_t>(mip_w) << 32u) | (static_cast<uint64_t>(mip_h) << 8u) | block_bytes);
+    const uint64_t base_seed = (static_cast<uint64_t>(mip_w) << 32u) | (static_cast<uint64_t>(mip_h) << 8u) | block_bytes;
+    const uint64_t seed_in = (slice_index == 0u)
+        ? base_seed
+        : (base_seed ^ (static_cast<uint64_t>(slice_index) * 0x9E3779B97F4A7C15ull));
+    const uint64_t seed = mix64_asset(seed_in);
     HashStream st(seed);
     if (pitch_u64 == tight_row_u64) {
         st.update(src, static_cast<size_t>(tight_row_u64 * by));
@@ -226,6 +231,17 @@ uint64_t sm_asset_hash_tex_mip(const uint8_t* src,
     }
     const uint64_t h = mix64_asset(st.finish());
     return h ? h : 1ull;
+}
+
+uint64_t sm_asset_hash_tex_mip(const uint8_t* src,
+                               size_t src_bytes,
+                               uint32_t mip_w,
+                               uint32_t mip_h,
+                               uint32_t block_w,
+                               uint32_t block_h,
+                               uint32_t block_bytes,
+                               uint32_t row_pitch_bytes) {
+    return sm_asset_hash_tex_slice_v2(src, src_bytes, mip_w, mip_h, block_w, block_h, block_bytes, row_pitch_bytes, 0u);
 }
 
 uint64_t sm_asset_hash_ib_slice_u16(const uint16_t* indices, uint32_t index_count) {

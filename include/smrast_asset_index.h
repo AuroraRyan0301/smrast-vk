@@ -74,6 +74,18 @@ uint64_t sm_asset_hash_tex_mip(const uint8_t* src,
                                uint32_t block_bytes,
                                uint32_t row_pitch_bytes = 0u);
 
+// 3D / TextureArray / Cubemap slice-aware TEX_MIP_V2 hash (P1-04).
+// Bit-identical to `sm_asset_hash_tex_mip` when `slice_index == 0`.
+uint64_t sm_asset_hash_tex_slice_v2(const uint8_t* src,
+                                    size_t src_bytes,
+                                    uint32_t mip_w,
+                                    uint32_t mip_h,
+                                    uint32_t block_w,
+                                    uint32_t block_h,
+                                    uint32_t block_bytes,
+                                    uint32_t row_pitch_bytes,
+                                    uint32_t slice_index);
+
 // Map standard Vulkan VkFormat integer to (block_w, block_h, block_bytes). Returns false if unsupported.
 bool sm_asset_vk_format_block_info(uint32_t vk_format, uint32_t& block_w, uint32_t& block_h, uint32_t& block_bytes);
 

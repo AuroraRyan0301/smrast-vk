@@ -2639,6 +2639,21 @@ TEST_CASE("Cross-Repo TEX_MIP_V2 Streaming Hash & Golden Vectors (P1-04)") {
     std::vector<uint8_t> raw5121(5121u);
     for (size_t i = 0; i < raw5121.size(); ++i) raw5121[i] = static_cast<uint8_t>((i * 17u + 5u) & 0xFFu);
     CHECK_EQ(sm_asset_hash_raw_buf(raw5121.data(), raw5121.size()), 0xa1a3c0e85d2892bdull);
+
+    // 3D / TextureArray / Cubemap slice-aware TEX_MIP_V2 (slice 0 compat + padding invariance + domain separation)
+    std::vector<uint8_t> rgba3x2(24u);
+    for (size_t i = 0; i < rgba3x2.size(); ++i) rgba3x2[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+    std::vector<uint8_t> rgba3x2_pad(2u * 256u, 0xA5u);
+    std::memcpy(rgba3x2_pad.data(), rgba3x2.data(), 12u);
+    std::memcpy(rgba3x2_pad.data() + 256u, rgba3x2.data() + 12u, 12u);
+    const uint64_t hs0 = sm_asset_hash_tex_slice_v2(rgba3x2.data(), rgba3x2.size(), 3, 2, 1, 1, 4, 0u, 0u);
+    const uint64_t hs2_t = sm_asset_hash_tex_slice_v2(rgba3x2.data(), rgba3x2.size(), 3, 2, 1, 1, 4, 0u, 2u);
+    const uint64_t hs2_p = sm_asset_hash_tex_slice_v2(rgba3x2_pad.data(), rgba3x2_pad.size(), 3, 2, 1, 1, 4, 256u, 2u);
+    const uint64_t hs3 = sm_asset_hash_tex_slice_v2(rgba3x2.data(), rgba3x2.size(), 3, 2, 1, 1, 4, 0u, 3u);
+    CHECK_EQ(hs0, 0x0d438eacda674bc2ull);
+    CHECK_EQ(hs2_t, hs2_p);
+    CHECK(hs2_t != hs0);
+    CHECK(hs2_t != hs3);
 }
 
 TEST_CASE("SMAS02 Zero-Copy Mmap Reader, Bounds & Tamper Rejection (P1-07)") {
