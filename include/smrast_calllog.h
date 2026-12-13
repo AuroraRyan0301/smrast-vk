@@ -104,6 +104,16 @@ enum SmClOp : uint8_t {
     SMCL_OP_SUBMIT_MQ_V2        = 0x72,
     // SMCL_OP_SUBMIT_COMMIT: submit_id(u64), vk_result(i32)
     SMCL_OP_SUBMIT_COMMIT       = 0x73,
+    // .smcl v4.4 Host-GPU Synchronization Capture (P0-04):
+    // SMCL_OP_HOST_WAIT_SYNC: wait_kind(u8), obj_id(u64), value_or_count(u64), vk_result(i32)
+    SMCL_OP_HOST_WAIT_SYNC      = 0x74,
+};
+
+enum SmClHostWaitKind : uint8_t {
+    SMCL_HOST_WAIT_QUEUE_IDLE  = 1,
+    SMCL_HOST_WAIT_DEVICE_IDLE = 2,
+    SMCL_HOST_WAIT_FENCES      = 3,
+    SMCL_HOST_WAIT_SEMAPHORE   = 4,
 };
 
 enum SmClDestroyKind : uint8_t {
@@ -221,6 +231,7 @@ uint64_t sm_calllog_emit_submit_mq_v2(uint64_t queue_id, uint8_t compat_slot, ui
                                       const SmClCbRef* cbs, uint32_t cb_cnt,
                                       const SmClSemOpV2* sigs, uint32_t sig_cnt);
 void sm_calllog_emit_submit_commit(uint64_t submit_id, int32_t vk_result);
+void sm_calllog_on_host_wait_sync(uint8_t wait_kind, uint64_t obj_id, uint64_t value_or_count, int32_t vk_result);
 void sm_calllog_emit_bind_sparse_mq(uint8_t queue_slot,
                                     const SmClSemOp* waits, uint32_t wait_cnt,
                                     const SmClSemOp* sigs, uint32_t sig_cnt,

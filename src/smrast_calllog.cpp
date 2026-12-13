@@ -159,6 +159,7 @@ static constexpr uint32_t kMaxWwSlabs = 512u;
 struct WwSlab {
     std::atomic<uint32_t> state{0u};          // 0 = free, 1 = active, 2 = retiring
     std::atomic<uint32_t> snap_lock{0u};      // 1 = submit snapshot in progress (writers spin -> 0 torn reads!)
+    std::atomic<uintptr_t> snap_owner{0u};    // pthread_self() of snap_lock holder (async-signal-safe reentrancy guard)
     std::atomic<uint32_t> active_handlers{0u};// in-flight SIGSEGV handlers (quiesced before harvest/unregister)
     std::atomic<uintptr_t> lo{0};             // page-aligned start (atomic for race-free handler inspection)
     std::atomic<uintptr_t> hi{0};             // page-aligned end
@@ -168,6 +169,7 @@ struct WwSlab {
     std::atomic<uint32_t> dirty_cnt{0u};
     std::atomic<uint32_t> overflow{0u};
     std::atomic<uint64_t> fault_hits{0u};
+    std::atomic<uint64_t> spin_fallbacks{0u}; // bounded-spin / reentrant fallbacks (0 deadlocks)
 };
 
 static WwSlab g_ww_slabs[kMaxWwSlabs];
@@ -176,20 +178,38 @@ static struct sigaction g_prev_sigsegv{};
 
 static void ww_sigsegv_handler(int sig, siginfo_t* si, void* uctx) {
     if (si) {
-        uintptr_t addr = (uintptr_t)si->si_addr;
+        const uintptr_t addr = (uintptr_t)si->si_addr;
+        const uintptr_t self_tid = (uintptr_t)pthread_self();
         for (uint32_t i = 0; i < kMaxWwSlabs; ++i) {
             WwSlab& s = g_ww_slabs[i];
             if (s.state.load(std::memory_order_acquire) != 1u) continue;
-            // Pin active_handlers BEFORE inspecting slab metadata (prevents unregister/reuse race).
             const uintptr_t quick_lo = s.lo.load(std::memory_order_acquire);
             const uintptr_t quick_hi = s.hi.load(std::memory_order_acquire);
             if (addr < quick_lo || addr >= quick_hi) continue;
-            // Asymmetric RW-lock: full seq_cst Dekker handshake prevents x86-64 TSO store-buffer overlap!
-            for (;;) {
-                while (s.snap_lock.load(std::memory_order_acquire) != 0u) cl_cpu_pause();
-                s.active_handlers.fetch_add(1u, std::memory_order_seq_cst);
-                if (s.snap_lock.load(std::memory_order_seq_cst) == 0u) break;
-                s.active_handlers.fetch_sub(1u, std::memory_order_seq_cst);
+
+            // Async-signal-safe reentrancy + bounded-spin guard (P0-02):
+            // 1. If the snapshotting thread itself faults on its own slab, NEVER spin on snap_lock.
+            // 2. Otherwise use a bounded Dekker handshake (~2M pauses); if preempted/starved, fall
+            //    back cleanly to unprotect + sticky overflow so a SIGSEGV handler NEVER deadlocks.
+            bool acquired = false;
+            const bool self_reentrant = (s.snap_owner.load(std::memory_order_acquire) == self_tid && self_tid != 0u);
+            if (!self_reentrant) {
+                constexpr uint32_t kMaxSpinBudget = 2000000u;
+                uint32_t budget = kMaxSpinBudget;
+                while (budget > 0u) {
+                    while (s.snap_lock.load(std::memory_order_acquire) != 0u && budget > 0u) {
+                        cl_cpu_pause();
+                        --budget;
+                    }
+                    if (budget == 0u) break;
+                    s.active_handlers.fetch_add(1u, std::memory_order_seq_cst);
+                    if (s.snap_lock.load(std::memory_order_seq_cst) == 0u) {
+                        acquired = true;
+                        break;
+                    }
+                    s.active_handlers.fetch_sub(1u, std::memory_order_seq_cst);
+                    --budget;
+                }
             }
             bool handled = false;
             const uintptr_t slo = s.lo.load(std::memory_order_acquire);
@@ -207,19 +227,26 @@ static void ww_sigsegv_handler(int sig, siginfo_t* si, void* uctx) {
                     uintptr_t blk_addr = slo + ((uintptr_t)pg0 << 12);
                     size_t blk_len = (size_t)(pg1 - pg0) << 12;
                     if (mprotect((void*)blk_addr, blk_len, PROT_READ | PROT_WRITE) == 0) {
-                        for (uint32_t p_i = pg0; p_i < pg1; ++p_i) {
-                            if (__atomic_exchange_n(&s.dirty_bytes[p_i], 1u, __ATOMIC_ACQ_REL) == 0u) {
-                                uint32_t idx = s.dirty_cnt.fetch_add(1u, std::memory_order_acq_rel);
-                                if (idx < s.num_pages) s.dirty_list[idx] = p_i;
-                                else s.overflow.store(1u, std::memory_order_release);
+                        if (acquired) {
+                            for (uint32_t p_i = pg0; p_i < pg1; ++p_i) {
+                                if (__atomic_exchange_n(&s.dirty_bytes[p_i], 1u, __ATOMIC_ACQ_REL) == 0u) {
+                                    uint32_t idx = s.dirty_cnt.fetch_add(1u, std::memory_order_acq_rel);
+                                    if (idx < s.num_pages) s.dirty_list[idx] = p_i;
+                                    else s.overflow.store(1u, std::memory_order_release);
+                                }
                             }
+                        } else {
+                            // Bounded-spin or reentrant fallback: mark full slab overflow for next harvest
+                            // without touching dirty_list concurrently with the snapshot thread.
+                            s.overflow.store(1u, std::memory_order_release);
+                            s.spin_fallbacks.fetch_add(1u, std::memory_order_relaxed);
                         }
                         s.fault_hits.fetch_add(1u, std::memory_order_relaxed);
                         handled = true;
                     }
                 }
             }
-            s.active_handlers.fetch_sub(1u, std::memory_order_seq_cst);
+            if (acquired) s.active_handlers.fetch_sub(1u, std::memory_order_seq_cst);
             if (handled) return;
             break;
         }
@@ -267,6 +294,8 @@ static int ww_register_slab(uintptr_t page_lo, uintptr_t page_hi) {
         s.dirty_cnt.store(0u, std::memory_order_relaxed);
         s.overflow.store(0u, std::memory_order_relaxed);
         s.snap_lock.store(0u, std::memory_order_relaxed);
+        s.snap_owner.store(0u, std::memory_order_relaxed);
+        s.spin_fallbacks.store(0u, std::memory_order_relaxed);
         if (!s.dirty_bytes || !s.dirty_list) {
             free(s.dirty_bytes); free(s.dirty_list);
             s.dirty_bytes = nullptr; s.dirty_list = nullptr;
@@ -296,6 +325,7 @@ static int ww_register_slab(uintptr_t page_lo, uintptr_t page_hi) {
 static void ww_unregister_slab(int slot) {
     if (slot < 0 || (uint32_t)slot >= kMaxWwSlabs) return;
     WwSlab& s = g_ww_slabs[slot];
+    s.snap_owner.store((uintptr_t)pthread_self(), std::memory_order_release);
     s.snap_lock.exchange(1u, std::memory_order_seq_cst);
     while (s.active_handlers.load(std::memory_order_seq_cst) != 0u) cl_cpu_pause();
     const uintptr_t slo = s.lo.load(std::memory_order_acquire);
@@ -305,6 +335,7 @@ static void ww_unregister_slab(int slot) {
     }
     s.state.store(2u, std::memory_order_seq_cst);
     s.snap_lock.store(0u, std::memory_order_seq_cst);
+    s.snap_owner.store(0u, std::memory_order_release);
     while (s.active_handlers.load(std::memory_order_seq_cst) != 0u) cl_cpu_pause();
     // Brief memory fence; caller holds g_cl.mtx and app is unmapping/freeing memory
     free(s.dirty_bytes);
@@ -1327,6 +1358,7 @@ static void harvest_ww_slab_locked(VkDeviceMemory mem, MappedRegion& r, std::vec
 
     // Acquire per-slab snapshot lock via seq_cst XCHG & quiesce in-flight SIGSEGV handlers ->
     // mathematically 0 x86-64 TSO store-buffer races and 0 torn reads!
+    s.snap_owner.store((uintptr_t)pthread_self(), std::memory_order_release);
     s.snap_lock.exchange(1u, std::memory_order_seq_cst);
     while (s.active_handlers.load(std::memory_order_seq_cst) != 0u) cl_cpu_pause();
     dcnt = s.dirty_cnt.load(std::memory_order_acquire);
@@ -1334,7 +1366,11 @@ static void harvest_ww_slab_locked(VkDeviceMemory mem, MappedRegion& r, std::vec
 
     auto& pages = g_cl.ww_pages_scratch;
     pages.clear();
-    if (ovf != 0u || dcnt >= s.num_pages) {
+    if (ovf != 0u) {
+        // Full-slab conservative harvest on overflow or bounded-spin fallback: guarantees 0 missed bytes.
+        pages.reserve(s.num_pages);
+        for (uint32_t pg = 0; pg < s.num_pages; ++pg) pages.push_back(pg);
+    } else if (dcnt >= s.num_pages) {
         for (uint32_t pg = 0; pg < s.num_pages; ++pg) {
             if (s.dirty_bytes[pg]) pages.push_back(pg);
         }
@@ -1388,6 +1424,7 @@ static void harvest_ww_slab_locked(VkDeviceMemory mem, MappedRegion& r, std::vec
         scan_mapped_ranges_locked(mem, r, ranges, sink);
     }
     s.snap_lock.store(0u, std::memory_order_seq_cst);
+    s.snap_owner.store(0u, std::memory_order_release);
 }
 
 
@@ -2148,6 +2185,11 @@ static void dedup_copy_ds_in_pkt(std::vector<uint8_t>& pkt, size_t body_off, SmD
             }
             case SMCL_OP_SUBMIT_COMMIT: {
                 (void)c.bytes(12u);
+                append_bytes(out, c.p + op_start, c.off - op_start);
+                break;
+            }
+            case SMCL_OP_HOST_WAIT_SYNC: {
+                (void)c.bytes(21u);
                 append_bytes(out, c.p + op_start, c.off - op_start);
                 break;
             }
@@ -4478,6 +4520,22 @@ void sm_calllog_emit_submit_commit(uint64_t submit_id, int32_t vk_result) {
     if (vk_result != VK_SUCCESS) {
         g_cl.capture_errors.fetch_add(1u, std::memory_order_relaxed);
     }
+}
+
+void sm_calllog_on_host_wait_sync(uint8_t wait_kind, uint64_t obj_id, uint64_t value_or_count, int32_t vk_result) {
+    if (!g_sm_calllog_enabled) return;
+    std::lock_guard<std::mutex> lk(g_cl.mtx);
+    std::vector<uint8_t>* dst_p = g_cl.recording ? &g_cl.cur_stream : &g_cl.init_stream;
+    if (!g_cl.recording) {
+        if (g_cl.dirty_mode == DirtyMode::MEMCMP) return;
+        g_cl.init_dirty = true;
+    }
+    auto& dst = *dst_p;
+    append_u8(dst, SMCL_OP_HOST_WAIT_SYNC);
+    append_u8(dst, wait_kind);
+    append_u64(dst, obj_id);
+    append_u64(dst, value_or_count);
+    append_u32(dst, static_cast<uint32_t>(vk_result));
 }
 
 void sm_calllog_emit_submit_mq(uint8_t queue_slot,

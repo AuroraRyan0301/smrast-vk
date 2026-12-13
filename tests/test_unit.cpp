@@ -14,6 +14,7 @@
 #include "smrast_asset_index.h"
 #include "smrast/sync/sync_graph.h"
 #include "smrast/sync/runtime_scheduler.h"
+#include "smrast/trace/trace_scanner.h"
 #include "smrast/common/checked_math.h"
 #include "smrast/tap/visibility_provider.h"
 #include "smrast/asset/smas02_reader.h"
@@ -2794,5 +2795,41 @@ TEST_CASE("Runtime MQ Reorderer, Incremental O(log N) DAG Tracker & Interval WAR
         hz.retire_completed(done);
         hz.query_war({{0x1000ull, 10000ull, 2000ull}}, war);
         CHECK_EQ(war[1], 0ull);
+    }
+
+    SUBCASE("SMCL_OP_HOST_WAIT_SYNC scans cleanly and fails closed on truncation") {
+        auto push_u8 = [](std::vector<uint8_t>& v, uint8_t x) { v.push_back(x); };
+        auto push_u32 = [](std::vector<uint8_t>& v, uint32_t x) {
+            uint8_t b[4]; std::memcpy(b, &x, 4); v.insert(v.end(), b, b + 4);
+        };
+        auto push_u64 = [](std::vector<uint8_t>& v, uint64_t x) {
+            uint8_t b[8]; std::memcpy(b, &x, 8); v.insert(v.end(), b, b + 8);
+        };
+        std::vector<uint8_t> stream;
+        // 28-byte SMCL header
+        push_u64(stream, 0x0031304C434D53ull);
+        push_u64(stream, 7ull);
+        push_u32(stream, 0u);
+        push_u32(stream, 0u);
+        push_u32(stream, 0u);
+        // Valid 21-byte SMCL_OP_HOST_WAIT_SYNC (0x74), kind=SEMAPHORE(4)
+        push_u8(stream, 0x74u);
+        push_u8(stream, 4u);
+        push_u64(stream, 0xDEADBEEFull);
+        push_u64(stream, 42ull);
+        push_u32(stream, 0u); // VK_SUCCESS
+
+        smrast::sync::SyncGraph g;
+        smrast::trace::TraceScanSummary sum{};
+        CHECK(smrast::trace::scan_smcl_stream_into_sync_graph(stream.data(), stream.size(), 7ull, g, sum));
+        CHECK_EQ(sum.host_waits, 1u);
+        CHECK_EQ(sum.decode_errors, 0u);
+
+        // Truncated SMCL_OP_HOST_WAIT_SYNC must fail closed
+        stream.resize(stream.size() - 3u);
+        smrast::sync::SyncGraph g2;
+        smrast::trace::TraceScanSummary sum2{};
+        CHECK(!smrast::trace::scan_smcl_stream_into_sync_graph(stream.data(), stream.size(), 7ull, g2, sum2));
+        CHECK(sum2.decode_errors > 0u);
     }
 }

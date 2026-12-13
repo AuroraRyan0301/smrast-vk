@@ -393,6 +393,7 @@ static void scan_frame_pool_refs(const uint8_t* data, size_t len, std::vector<Pr
             case SMCL_OP_HOST_SIGNAL_SEM: c.bytes(16); break;
             case SMCL_OP_REGISTER_QUEUE: c.bytes(25); break;
             case SMCL_OP_SUBMIT_COMMIT: c.bytes(12); break;
+            case SMCL_OP_HOST_WAIT_SYNC: c.bytes(21); break;
             case SMCL_OP_SUBMIT_MQ: {
                 (void)c.u8();
                 uint32_t wc = c.u32(); c.bytes((size_t)wc * 24u);
@@ -11221,6 +11222,10 @@ struct VkReplayEngine {
                     }
                     break;
                 }
+                case SMCL_OP_HOST_WAIT_SYNC: {
+                    (void)c.bytes(21);
+                    break;
+                }
                 case SMCL_OP_SUBMIT_MQ:
                 case SMCL_OP_SUBMIT_MQ_V2: {
                     const bool is_v2 = (op == SMCL_OP_SUBMIT_MQ_V2);
@@ -12460,6 +12465,7 @@ int main(int argc, char** argv) {
                 case SMCL_OP_HOST_SIGNAL_SEM: c.bytes(16); break;
                 case SMCL_OP_REGISTER_QUEUE: c.bytes(25); break;
                 case SMCL_OP_SUBMIT_COMMIT: c.bytes(12); break;
+            case SMCL_OP_HOST_WAIT_SYNC: c.bytes(21); break;
                 case SMCL_OP_SUBMIT_MQ: {
                     (void)c.u8();
                     uint32_t wc = c.u32(); c.bytes((size_t)wc * 24u);

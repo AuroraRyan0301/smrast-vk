@@ -146,17 +146,17 @@ $(BUILD_DIR)/test_vk13_game_features: bench/test_vk13_game_features.cpp bench/in
 	$(GLSLANG) -V bench/post.frag -o bench/post.frag.spv
 	$(CXX) -O3 -std=c++17 bench/test_vk13_game_features.cpp -o $@ -lvulkan -lm
 
-UNIT_SRCS := tests/test_unit.cpp src/smrast_config.cpp src/smrast_batch_plan.cpp src/smrast_dispatch.cpp src/smrast_caps_profile.cpp src/smrast_spirv_ir.cpp src/smrast_trace_opt.cpp src/smrast_replay_tap.cpp src/smrast_asset_index.cpp src/sync/sync_graph.cpp src/sync/runtime_scheduler.cpp src/tap/visibility_provider.cpp src/asset/smas02_reader.cpp
-UNIT_HDRS := include/smrast_flags.h include/smrast_config.h include/smrast_batch_plan.h include/smrast_dispatch.h include/smrast_caps.h include/smrast_spirv_defs.h include/smrast_spirv_ir.h include/smrast_trace_compiler.h include/smrast_replay_tap.h include/smrast_asset_index.h include/smrast/sync/sync_graph.h include/smrast/sync/runtime_scheduler.h include/smrast/common/checked_math.h include/smrast/tap/visibility_provider.h include/smrast/asset/smas02_reader.h tests/doctest.h
+UNIT_SRCS := tests/test_unit.cpp src/smrast_config.cpp src/smrast_batch_plan.cpp src/smrast_dispatch.cpp src/smrast_caps_profile.cpp src/smrast_spirv_ir.cpp src/smrast_trace_opt.cpp src/smrast_replay_tap.cpp src/smrast_asset_index.cpp src/sync/sync_graph.cpp src/sync/runtime_scheduler.cpp src/trace/trace_scanner.cpp src/tap/visibility_provider.cpp src/asset/smas02_reader.cpp
+UNIT_HDRS := include/smrast_flags.h include/smrast_config.h include/smrast_batch_plan.h include/smrast_dispatch.h include/smrast_caps.h include/smrast_spirv_defs.h include/smrast_spirv_ir.h include/smrast_trace_compiler.h include/smrast_replay_tap.h include/smrast_asset_index.h include/smrast/sync/sync_graph.h include/smrast/sync/runtime_scheduler.h include/smrast/trace/trace_scanner.h include/smrast/common/checked_math.h include/smrast/tap/visibility_provider.h include/smrast/asset/smas02_reader.h tests/doctest.h
 
 $(BUILD_DIR)/test_unit: $(UNIT_SRCS) $(UNIT_HDRS) | $(BUILD_DIR)
-	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror -Wno-unused-const-variable -Iinclude -Itests $(UNIT_SRCS) -o $@
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror -Wno-unused-const-variable -Iinclude -Itests $(UNIT_SRCS) -o $@ -ldl -lpthread
 
 $(BUILD_DIR)/test_unit_asan: $(UNIT_SRCS) $(UNIT_HDRS) | $(BUILD_DIR)
-	$(CXX) -O1 -g -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Wno-unused-const-variable -Iinclude -Itests $(UNIT_SRCS) -o $@
+	$(CXX) -O1 -g -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Wno-unused-const-variable -Iinclude -Itests $(UNIT_SRCS) -o $@ -ldl -lpthread
 
 $(BUILD_DIR)/test_unit_noknobs: $(UNIT_SRCS) $(UNIT_HDRS) | $(BUILD_DIR)
-	$(CXX) -O2 -std=c++17 -DSMRAST_ENABLE_INTERNAL_KNOBS=0 -Wall -Wextra -Werror -Wno-unused-const-variable -Iinclude -Itests $(UNIT_SRCS) -o $@
+	$(CXX) -O2 -std=c++17 -DSMRAST_ENABLE_INTERNAL_KNOBS=0 -Wall -Wextra -Werror -Wno-unused-const-variable -Iinclude -Itests $(UNIT_SRCS) -o $@ -ldl -lpthread
 
 test-unit: $(BUILD_DIR)/test_unit
 	./$(BUILD_DIR)/test_unit

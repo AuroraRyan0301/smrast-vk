@@ -411,6 +411,14 @@ bool scan_smcl_stream_into_sync_graph(const uint8_t* data, size_t len, uint64_t 
                 if (c.ok) graph.record_submit_commit(sid, vr);
                 break;
             }
+            case SMCL_OP_HOST_WAIT_SYNC: {
+                (void)c.u8();
+                (void)c.u64();
+                (void)c.u64();
+                (void)c.i32();
+                if (c.ok) summary.host_waits++;
+                break;
+            }
             case SMCL_OP_SUBMIT_CB_POOL: {
                 c.skip(20u);
                 if (c.ok) {

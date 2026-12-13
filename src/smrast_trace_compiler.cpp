@@ -468,6 +468,7 @@ struct GlobalPrescan {
                     }
                     case SMCL_OP_REGISTER_QUEUE: c.bytes(25); break;
                     case SMCL_OP_SUBMIT_COMMIT: c.bytes(12); break;
+                    case SMCL_OP_HOST_WAIT_SYNC: c.bytes(21); break;
                     case SMCL_OP_SUBMIT_MQ: {
                         (void)c.u8();
                         uint32_t wc = c.u32(); c.bytes(static_cast<size_t>(wc) * 24u);
@@ -1327,6 +1328,11 @@ struct TraceCompileState {
                 }
                 case SMCL_OP_SUBMIT_COMMIT: {
                     c.bytes(12);
+                    append_raw(out, c.p + op_start, c.off - op_start);
+                    break;
+                }
+                case SMCL_OP_HOST_WAIT_SYNC: {
+                    c.bytes(21);
                     append_raw(out, c.p + op_start, c.off - op_start);
                     break;
                 }

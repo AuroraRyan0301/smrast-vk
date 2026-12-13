@@ -270,6 +270,8 @@ struct DevData {
     PFN_vkQueueSubmit2KHR QueueSubmit2KHR = nullptr;
     PFN_vkSignalSemaphore SignalSemaphore = nullptr;
     PFN_vkSignalSemaphoreKHR SignalSemaphoreKHR = nullptr;
+    PFN_vkWaitSemaphores WaitSemaphores = nullptr;
+    PFN_vkWaitSemaphoresKHR WaitSemaphoresKHR = nullptr;
     PFN_vkCreateSemaphore CreateSemaphore = nullptr;
     PFN_vkDestroySemaphore DestroySemaphore = nullptr;
 
@@ -1851,6 +1853,66 @@ static void record_submit_entry_locked(DevData* dd, DevData::PendingSubmit&& ps)
     }
 }
 
+static VKAPI_ATTR VkResult VKAPI_CALL hk_QueueWaitIdle(VkQueue q) {
+    DevData* dd = get_dev(q);
+    if (!dd || !dd->QueueWaitIdle) return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult r = dd->QueueWaitIdle(q);
+    if (g_sm_calllog_enabled) {
+        sm_calllog_on_host_wait_sync(SMCL_HOST_WAIT_QUEUE_IDLE, (uint64_t)(uintptr_t)q, 0ull, (int32_t)r);
+    }
+    return r;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL hk_DeviceWaitIdle(VkDevice d) {
+    DevData* dd = get_dev(d);
+    if (!dd || !dd->DeviceWaitIdle) return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult r = dd->DeviceWaitIdle(d);
+    if (g_sm_calllog_enabled) {
+        sm_calllog_on_host_wait_sync(SMCL_HOST_WAIT_DEVICE_IDLE, (uint64_t)(uintptr_t)d, 0ull, (int32_t)r);
+    }
+    return r;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL hk_WaitForFences(VkDevice d, uint32_t fenceCount, const VkFence* pFences, VkBool32 waitAll, uint64_t timeout) {
+    DevData* dd = get_dev(d);
+    if (!dd || !dd->WaitForFences) return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult r = dd->WaitForFences(d, fenceCount, pFences, waitAll, timeout);
+    if (g_sm_calllog_enabled && r == VK_SUCCESS) {
+        uint64_t f0 = (fenceCount > 0u && pFences) ? (uint64_t)(uintptr_t)pFences[0] : 0ull;
+        uint64_t packed = ((uint64_t)(waitAll ? 1u : 0u) << 32) | (uint64_t)fenceCount;
+        sm_calllog_on_host_wait_sync(SMCL_HOST_WAIT_FENCES, f0, packed, (int32_t)r);
+    }
+    return r;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL hk_WaitSemaphores(VkDevice d, const VkSemaphoreWaitInfo* pWaitInfo, uint64_t timeout) {
+    DevData* dd = get_dev(d);
+    if (!dd || !dd->WaitSemaphores) return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult r = dd->WaitSemaphores(d, pWaitInfo, timeout);
+    if (g_sm_calllog_enabled && r == VK_SUCCESS && pWaitInfo && pWaitInfo->pSemaphores) {
+        for (uint32_t i = 0; i < pWaitInfo->semaphoreCount; ++i) {
+            uint64_t sh = (uint64_t)(uintptr_t)pWaitInfo->pSemaphores[i];
+            uint64_t val = pWaitInfo->pValues ? pWaitInfo->pValues[i] : 0ull;
+            sm_calllog_on_host_wait_sync(SMCL_HOST_WAIT_SEMAPHORE, sh, val, (int32_t)r);
+        }
+    }
+    return r;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL hk_WaitSemaphoresKHR(VkDevice d, const VkSemaphoreWaitInfo* pWaitInfo, uint64_t timeout) {
+    DevData* dd = get_dev(d);
+    if (!dd || !dd->WaitSemaphoresKHR) return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult r = dd->WaitSemaphoresKHR(d, pWaitInfo, timeout);
+    if (g_sm_calllog_enabled && r == VK_SUCCESS && pWaitInfo && pWaitInfo->pSemaphores) {
+        for (uint32_t i = 0; i < pWaitInfo->semaphoreCount; ++i) {
+            uint64_t sh = (uint64_t)(uintptr_t)pWaitInfo->pSemaphores[i];
+            uint64_t val = pWaitInfo->pValues ? pWaitInfo->pValues[i] : 0ull;
+            sm_calllog_on_host_wait_sync(SMCL_HOST_WAIT_SEMAPHORE, sh, val, (int32_t)r);
+        }
+    }
+    return r;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL hk_SignalSemaphore(VkDevice d, const VkSemaphoreSignalInfo* si) {
     DevData* dd = get_dev(d);
     if (g_sm_calllog_enabled && dd->mq_mode && si && si->semaphore && si->value > 0) {
@@ -3377,7 +3439,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateDevice(
     LD(BeginCommandBuffer); LD(EndCommandBuffer);
     LD(CreateFence); LD(DestroyFence); LD(ResetFences); LD(WaitForFences);
     LD(QueueSubmit); LD(QueueSubmit2); LD(QueueSubmit2KHR);
-    LD(SignalSemaphore); LD(SignalSemaphoreKHR); LD(CreateSemaphore); LD(DestroySemaphore);
+    LD(SignalSemaphore); LD(SignalSemaphoreKHR); LD(WaitSemaphores); LD(WaitSemaphoresKHR); LD(CreateSemaphore); LD(DestroySemaphore);
 
     LD(CmdBindPipeline); LD(CmdBindDescriptorSets); LD(CmdPushConstants);
 #ifdef VK_KHR_MAINTENANCE_6_EXTENSION_NAME
@@ -3658,7 +3720,8 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL smcl_GetDeviceProcAddr(VkDevice d, cons
     HK(AllocateCommandBuffers); HK(FreeCommandBuffers); HK(ResetCommandBuffer);
     HK(BeginCommandBuffer); HK(EndCommandBuffer);
     HK(QueueSubmit); HK(QueueSubmit2); HK(QueueSubmit2KHR);
-    HK(SignalSemaphore); HK(SignalSemaphoreKHR); HK(CreateSemaphore); HK(DestroySemaphore);
+    HK(QueueWaitIdle); HK(DeviceWaitIdle); HK(WaitForFences);
+    HK(SignalSemaphore); HK(SignalSemaphoreKHR); HK(WaitSemaphores); HK(WaitSemaphoresKHR); HK(CreateSemaphore); HK(DestroySemaphore);
 
     HK(CmdBindPipeline); HK(CmdBindDescriptorSets); HK(CmdPushConstants);
 #ifdef VK_KHR_MAINTENANCE_6_EXTENSION_NAME
