@@ -25,6 +25,15 @@ struct SmclWireCallbacks {
                               uint32_t /*len*/, bool /*is_xor*/) {}
     virtual void on_destroy(uint8_t /*kind*/, uint64_t /*handle*/) {}
     virtual void on_copy_ds(uint32_t /*count*/) {}
+    virtual void on_copy_ds_entry(uint64_t /*src_ds*/, uint32_t /*src_binding*/, uint32_t /*src_elem*/,
+                                  uint64_t /*dst_ds*/, uint32_t /*dst_binding*/, uint32_t /*dst_elem*/,
+                                  uint32_t /*count*/) {}
+    virtual void on_update_ds_entry(uint64_t /*dst_ds*/, uint32_t /*binding*/, uint32_t /*elem*/,
+                                    uint32_t /*count*/, uint32_t /*desc_type*/, uint8_t /*kind*/,
+                                    const uint8_t* /*payload*/, size_t /*payload_bytes*/) {}
+    virtual void on_alloc_ds(uint64_t /*ds_id*/, uint64_t /*dsl_id*/) {}
+    virtual void on_create_pipeline(uint64_t /*pipe_id*/, uint8_t /*kind*/) {}
+    virtual void on_create_shader_module(uint64_t /*mod_id*/, uint64_t /*h0*/, uint64_t /*h1*/) {}
     virtual void on_sparse_bind(uint8_t /*qslot*/, bool /*is_mq*/) {}
     virtual void on_bind_sparse_mq(uint8_t /*qslot*/,
                                    const std::vector<SmClSemOpV2>& /*waits*/,

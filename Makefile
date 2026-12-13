@@ -110,7 +110,7 @@ $(BUILD_DIR)/ooz_lzna.o: third_party/ooz/lzna.cpp third_party/ooz/stdafx.h | $(B
 	$(CXX) -O3 -std=c++17 -msse4.2 -fpermissive -w -Ithird_party/ooz -c $< -o $@
 
 $(BUILD_DIR)/smrast_index_forge: tools/smrast_index_forge.cpp $(LIB_TAP) include/smrast_asset_index.h third_party/ooz/ooz.h $(OOZ_OBJS) | $(BUILD_DIR)
-	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude -Ithird_party/ooz tools/smrast_index_forge.cpp $(LIB_TAP) $(OOZ_OBJS) -o $@ -lpthread
+	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude -Ithird_party/ooz tools/smrast_index_forge.cpp $(LIB_TAP) $(OOZ_OBJS) -o $@ -ldl -lpthread
 
 $(BUILD_DIR)/smrast_trace_compile: tools/smrast_trace_compile.cpp src/smrast_trace_compiler.cpp $(LIB_SYNC) $(LIB_TRACE) include/smrast_trace_compiler.h include/smrast_calllog.h | $(BUILD_DIR)
 	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude $(VK_EXTRA_INC) tools/smrast_trace_compile.cpp src/smrast_trace_compiler.cpp $(LIB_SYNC) $(LIB_TRACE) -o $@ -ldl -lpthread
@@ -122,7 +122,7 @@ $(BUILD_DIR)/smrast_trace_graph: tools/smrast_trace_graph.cpp $(LIB_SYNC) $(LIB_
 	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude $(VK_EXTRA_INC) tools/smrast_trace_graph.cpp $(LIB_SYNC) $(LIB_TRACE) -o $@ -ldl -lpthread
 
 $(BUILD_DIR)/smrast_smas02_bench: tools/smrast_smas02_bench.cpp $(LIB_TAP) include/smrast/asset/smas02_reader.h include/smrast_asset_index.h | $(BUILD_DIR)
-	$(CXX) -O3 -std=c++17 -Wall -Wextra -Iinclude tools/smrast_smas02_bench.cpp $(LIB_TAP) -o $@ -lpthread
+	$(CXX) -O3 -std=c++17 -Wall -Wextra -Iinclude tools/smrast_smas02_bench.cpp $(LIB_TAP) -o $@ -ldl -lpthread
 
 $(BUILD_DIR)/smrast_bin_bda.comp.spv: shaders/smrast_bin.comp | $(BUILD_DIR)
 	$(GLSLANG) --target-env vulkan1.3 -DSMRAST_USE_BDA=1 -V $< -o $@

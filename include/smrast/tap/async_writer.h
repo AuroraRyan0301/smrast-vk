@@ -85,6 +85,10 @@ public:
     uint64_t files_written() const noexcept { return files_written_.load(std::memory_order_acquire); }
     uint64_t bytes_written() const noexcept { return bytes_written_.load(std::memory_order_acquire); }
     uint64_t error_count() const noexcept { return error_count_.load(std::memory_order_acquire); }
+    uint64_t peak_queued_bytes() const noexcept { return peak_queued_bytes_.load(std::memory_order_acquire); }
+    uint64_t throttle_waits() const noexcept { return throttle_waits_.load(std::memory_order_acquire); }
+    size_t max_queued_bytes() const noexcept { return max_queued_bytes_atomic_.load(std::memory_order_acquire); }
+    size_t queued_bytes() const noexcept;
     std::string last_error() const;
 
 private:
@@ -107,6 +111,9 @@ private:
     std::atomic<uint64_t> files_written_{0};
     std::atomic<uint64_t> bytes_written_{0};
     std::atomic<uint64_t> error_count_{0};
+    std::atomic<uint64_t> peak_queued_bytes_{0};
+    std::atomic<uint64_t> throttle_waits_{0};
+    std::atomic<size_t> max_queued_bytes_atomic_{256ull << 20};
     mutable std::mutex err_mtx_;
     std::string last_error_;
 };

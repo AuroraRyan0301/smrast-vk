@@ -72,6 +72,8 @@ public:
     }
 
     std::unordered_map<VkImage, VkImageLayout>& raw_whole_map() noexcept { return img_layouts_; }
+    const std::unordered_map<VkImage, VkImageLayout>& raw_whole_map() const noexcept { return img_layouts_; }
+    const std::unordered_map<SubresKey, VkImageLayout, SubresKeyHash>& raw_subres_map() const noexcept { return subres_layouts_; }
 
 private:
     std::unordered_map<VkImage, VkImageLayout> img_layouts_;

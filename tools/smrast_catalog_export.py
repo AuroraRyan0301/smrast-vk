@@ -77,6 +77,10 @@ def main() -> int:
     ap.add_argument("--game", default="unknown_game")
     ap.add_argument("--release", default="unknown_release")
     ap.add_argument("--gop-size", type=int, default=32)
+    ap.add_argument("--run-id", default="", help="Logical job/run identifier")
+    ap.add_argument("--trace-digest", default="", help="Content digest of input trace")
+    ap.add_argument("--checkpoint-id", default="", help="GOP checkpoint ID used for this run")
+    ap.add_argument("--view-id", default="main", help="Camera/view identifier")
     args = ap.parse_args()
 
     tap_dir = Path(args.tap_dir)
@@ -107,32 +111,15 @@ def main() -> int:
         frame_key = f"{args.game}:{args.release}:f{fid:06d}"
         frame_keys_seen.add(frame_key)
 
-        part["frames"].append({
-            "frame_key": frame_key,
-            "game": args.game,
-            "release": args.release,
-            "gop_range": gop_range,
-            "frame_id": fid,
-            "width": int(data.get("width", 0)),
-            "height": int(data.get("height", 0)),
-            "backend": str(data.get("backend", "")),
-            "device_name": str(data.get("device_name", "")),
-            "snapshot_format": str(snap.get("snapshot_format", "none")),
-            "snapshot_digest": str(snap.get("snapshot_digest", "")),
-            "foreground_pixels": int(metrics.get("foreground_pixels", 0)),
-            "verified_asset_pixels": int(metrics.get("verified_asset_pixels", 0)),
-            "verified_group_pixels": int(metrics.get("verified_group_pixels", 0)),
-            "ambiguous_pixels": int(metrics.get("ambiguous_pixels", 0)),
-            "unaccounted_pixels": int(metrics.get("unaccounted_pixels", 0)),
-            "manifest_sha256": sha256_file(mpath),
-        })
-
+        plane_digests: List[str] = []
         for pl in data.get("planes", []) or []:
             fname = str(pl.get("path") or pl.get("file") or "")
             ppath = tap_dir / fname
             if not fname or not ppath.is_file():
                 missing_files.append(str(ppath))
                 continue
+            psha = sha256_file(ppath)
+            plane_digests.append(f"{pl.get('name','')}:{psha}")
             part["planes"].append({
                 "frame_key": frame_key,
                 "frame_id": fid,
@@ -143,8 +130,55 @@ def main() -> int:
                 "height": int(pl.get("height", 0)),
                 "evidence_class": str(pl.get("evidence") or pl.get("evidence_class") or ""),
                 "bytes": ppath.stat().st_size,
-                "sha256": sha256_file(ppath),
+                "sha256": psha,
             })
+
+        bundle_digest = hashlib.sha256(
+            ("|".join(sorted(plane_digests))).encode("utf-8")
+        ).hexdigest()
+        fg_px = int(metrics.get("foreground_pixels", 0))
+        unacc_px = int(metrics.get("unaccounted_pixels", 0))
+        ambig_px = int(metrics.get("ambiguous_pixels", 0))
+        if fg_px == 0:
+            quality_state = "incomplete"
+        elif unacc_px > 0 or ambig_px > 0:
+            quality_state = "degraded"
+        else:
+            quality_state = "complete"
+        driver_fp = hashlib.sha256(
+            f"{data.get('backend','')}|{data.get('icd_path','')}|{data.get('device_name','')}".encode("utf-8")
+        ).hexdigest()[:16]
+        trace_digest = args.trace_digest or hashlib.sha256(
+            str(data.get("trace_dir", "")).encode("utf-8")
+        ).hexdigest()[:16]
+        run_id = args.run_id or f"{args.game}_{args.release}_{driver_fp}"
+
+        part["frames"].append({
+            "frame_key": frame_key,
+            "run_id": run_id,
+            "trace_digest": trace_digest,
+            "view_id": args.view_id,
+            "bundle_digest": bundle_digest,
+            "checkpoint_id": args.checkpoint_id,
+            "driver_fingerprint": driver_fp,
+            "quality_state": quality_state,
+            "game": args.game,
+            "release": args.release,
+            "gop_range": gop_range,
+            "frame_id": fid,
+            "width": int(data.get("width", 0)),
+            "height": int(data.get("height", 0)),
+            "backend": str(data.get("backend", "")),
+            "device_name": str(data.get("device_name", "")),
+            "snapshot_format": str(snap.get("snapshot_format", "none")),
+            "snapshot_digest": str(snap.get("snapshot_digest", "")),
+            "foreground_pixels": fg_px,
+            "verified_asset_pixels": int(metrics.get("verified_asset_pixels", 0)),
+            "verified_group_pixels": int(metrics.get("verified_group_pixels", 0)),
+            "ambiguous_pixels": ambig_px,
+            "unaccounted_pixels": unacc_px,
+            "manifest_sha256": sha256_file(mpath),
+        })
 
         legend_path = tap_dir / f"f{fid:06d}_asset_legend.jsonl"
         if legend_path.is_file():

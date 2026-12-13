@@ -8,6 +8,7 @@
 #include "smrast_spirv_ir.h"
 #include "smrast/sync/sync_graph.h"
 #include "smrast/sync/runtime_scheduler.h"
+#include "smrast/sync/retirement_queue.h"
 #include "smrast/trace/trace_scanner.h"
 #include "smrast/common/checked_math.h"
 #include "smrast/tap/visibility_provider.h"
@@ -16,6 +17,7 @@
 #include "smrast/tap/tap_epoch.h"
 #include <optional>
 #include "smrast/asset/smas02_reader.h"
+#include "smrast/asset/resolver_context.h"
 #include "smrast/replay/zstd_pool.h"
 #include "smrast/replay/image_io.h"
 #include "smrast/replay/vk_device_ctx.h"
@@ -581,8 +583,21 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         std::unordered_map<uint64_t, VkDeviceSize> rt_img_rb_off;
         std::vector<IbMissCopyRec> ib_miss_copies;
         std::vector<PendingDrawIbRec> pending_ib_draws;
+        // Section 5.2 (v2:309): Epoch-frozen binding & metadata snapshots captured at frame submit time
+        // so delayed readback harvest NEVER reads mutated state from frame N+1!
+        SmDsImgViewMap frozen_ds_img_views;
+        std::unordered_map<uint64_t, uint64_t> frozen_view_to_img;
+        std::unordered_map<uint64_t, uint64_t> frozen_img_content_hash;
+        std::unordered_map<uint64_t, uint32_t> frozen_img_asset_id;
+        std::unordered_map<uint64_t, SmAssetLookupTag> frozen_img_asset_tag;
+        std::unordered_set<uint64_t> frozen_img_is_gpu_gen;
+        std::unordered_map<uint64_t, smrast::tap::ImageLegendMeta> frozen_legend_meta;
+        uint64_t manuka_unique_bindings = 0u;
     };
     PendingTapAssetEpoch pending_tap_epochs[2]{};
+    smrast::asset::ResolverContext resolver_ctx;
+    smrast::asset::BatchAssetResolver batch_resolver;
+    smrast::sync::RetirementQueue retirement_queue;
     VkBuffer tap_reduce_buf[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkDeviceMemory tap_reduce_mem[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     uint8_t* tap_reduce_ptr[2] = {nullptr, nullptr};
@@ -1280,8 +1295,24 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
                      const std::string& render_out, uint64_t fid, size_t& rendered_cnt, uint64_t dump_from = 0,
                      const std::unordered_set<uint64_t>* dump_set = nullptr, double* out_dump_ms = nullptr);
 
+    // Section 5.5: GOP-boundary checkpoint export & fail-closed restore
+    size_t init_watermark_mems = 0u;
+    size_t init_watermark_bufs = 0u;
+    size_t init_watermark_imgs = 0u;
+    size_t init_watermark_pipes = 0u;
+    size_t init_watermark_dss = 0u;
+    bool init_watermark_recorded = false;
+    void mark_init_phase_complete() noexcept {
+        init_watermark_mems = mems.size();
+        init_watermark_bufs = bufs.size();
+        init_watermark_imgs = imgs.size();
+        init_watermark_pipes = pipes.size();
+        init_watermark_dss = dss.size();
+        init_watermark_recorded = true;
+    }
     bool export_gop_checkpoint(const std::string& path, uint64_t fid, std::string* err_out = nullptr);
-    bool restore_gop_checkpoint(const std::string& path, uint64_t& out_fid, std::string* err_out = nullptr);
+    bool restore_gop_checkpoint(const std::string& path, uint64_t& out_fid, std::string* err_out = nullptr,
+                                bool allow_partial_checkpoint = false);
 };
 
 } // namespace smrast::replay

@@ -4102,4 +4102,133 @@ TEST_CASE("Phase 6 (Sections 5.1, 5.2, 5.5): OpenEXR Multi-Part + Cryptomatte, U
         std::remove(cpath.c_str());
         rmdir(td);
     }
+
+    SUBCASE("v2 Deep Architecture: OpenEXR ZIPS bit-exact roundtrip, 6-channel evidence, SMCK02 v2 flags, AsyncTapWriter quota & C ABI") {
+        // 1. OpenEXR ZIPS lossless compression + bit-exact channel roundtrip
+        const uint32_t W = 32u, H = 16u;
+        const size_t N = W * H;
+        std::vector<uint32_t> draw_ids(N, 0u);
+        std::vector<uint64_t> asset_hashes(N, 0ull);
+        std::vector<uint8_t>  prov(N, 0u);
+        std::vector<uint32_t> group_ids(N, 0u);
+        std::vector<float>    beauty(N * 4u, 0.25f);
+        std::vector<float>    depth(N, 0.5f);
+        for (size_t i = 0u; i < N; ++i) {
+            draw_ids[i] = static_cast<uint32_t>((i / 16u) + 100u);
+            asset_hashes[i] = 0x1122334455660000ull + (i / 32u);
+            prov[i] = (i & 3u) ? static_cast<uint8_t>(SM_ASSET_PROV_SMAS01) : static_cast<uint8_t>(SM_ASSET_PROV_AMBIGUOUS);
+            group_ids[i] = static_cast<uint32_t>(7u + (i / 64u));
+            beauty[i * 4u + 0u] = static_cast<float>(i % W) / 32.0f;
+            depth[i] = 1.0f - static_cast<float>(i) / static_cast<float>(N);
+        }
+
+        char tmpl[] = "/tmp/smrast_v2arch_XXXXXX";
+        char* td = mkdtemp(tmpl);
+        REQUIRE(td != nullptr);
+
+        smrast::tap::AsyncTapWriter writer;
+        writer.start(64ull << 10); // tight 64 KiB quota to exercise peak tracking
+        smrast::tap::TapBundleEmitInput bin{};
+        bin.out_dir = td;
+        bin.frame_id = 77u;
+        bin.width = W;
+        bin.height = H;
+        bin.export_previews = false;
+        bin.export_format = smrast::tap::TapExportFormat::EXR;
+        bin.backend = "vk_hw";
+        bin.snapshot.snapshot_format = "smas02";
+        bin.snapshot.snapshot_digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        bin.snapshot.snapshot_path = "cas://sha256/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        bin.draw_ids = draw_ids.data();
+        bin.pixel_asset_hashes = asset_hashes.data();
+        bin.pixel_prov_u8 = prov.data();
+        bin.pixel_group_ids = group_ids.data();
+        bin.beauty_rgba_f32 = beauty.data();
+        bin.beauty_w = W;
+        bin.beauty_h = H;
+        bin.depth_f32 = depth.data();
+        bin.depth_w = W;
+        bin.depth_h = H;
+        bin.exr_use_zips = true;
+        smrast::tap::emit_tap_asset_bundle(writer, bin);
+        CHECK(writer.flush_and_check());
+        CHECK(writer.peak_queued_bytes() > 0u);
+        writer.stop();
+
+        // Read emitted EXR and verify via C++ & C ABI + bit-exact channel decode
+        const std::string exr_path = std::string(td) + "/f000077_bundle.exr";
+        FILE* ef = std::fopen(exr_path.c_str(), "rb");
+        REQUIRE(ef != nullptr);
+        std::fseek(ef, 0, SEEK_END);
+        const long esz = std::ftell(ef);
+        std::fseek(ef, 0, SEEK_SET);
+        REQUIRE(esz > 64);
+        std::vector<uint8_t> exr_buf(static_cast<size_t>(esz));
+        REQUIRE_EQ(std::fread(exr_buf.data(), 1u, exr_buf.size(), ef), exr_buf.size());
+        std::fclose(ef);
+
+        smrast::tap::ExrVerifyInfo vi{};
+        REQUIRE(smrast::tap::verify_exr_multipart(exr_buf.data(), exr_buf.size(), vi));
+        REQUIRE_EQ(vi.part_names.size(), 5u);
+        CHECK_EQ(vi.part_names[0], "beauty");
+        CHECK_EQ(vi.part_names[1], "geometry");
+        CHECK_EQ(vi.part_names[2], "identity");
+        CHECK_EQ(vi.part_names[3], "evidence");
+        CHECK_EQ(vi.part_channel_counts[3], 6u); // full 6-channel evidence
+        CHECK_EQ(vi.part_names[4], "crypto_asset");
+        if (smrast::tap::exr_zips_available()) {
+            CHECK_EQ(vi.part_compressions[2], 2u); // ZIPS
+            CHECK_EQ(vi.part_compressions[3], 2u); // ZIPS
+        }
+
+        // Bit-exact roundtrip decode of identity.draw_id & geometry.Z under ZIPS
+        std::vector<uint8_t> dec_draw, dec_z;
+        std::string derr;
+        REQUIRE(smrast::tap::decode_exr_part_channel(exr_buf.data(), exr_buf.size(), "identity", "draw_id", dec_draw, &derr));
+        REQUIRE_EQ(dec_draw.size(), N * 4u);
+        CHECK_EQ(std::memcmp(dec_draw.data(), draw_ids.data(), N * 4u), 0);
+        REQUIRE(smrast::tap::decode_exr_part_channel(exr_buf.data(), exr_buf.size(), "geometry", "Z", dec_z, &derr));
+        REQUIRE_EQ(dec_z.size(), N * 4u);
+        CHECK_EQ(std::memcmp(dec_z.data(), depth.data(), N * 4u), 0);
+
+        // C ABI v1 EXR verify + resolver URI check
+        char ebuf[256] = {};
+        smrast_exr_verify_result_t cexr{};
+        cexr.struct_size = sizeof(cexr);
+        cexr.abi_version = SMRAST_C_ABI_VERSION;
+        CHECK_EQ(smrast_exr_verify_buffer(exr_buf.data(), exr_buf.size(), &cexr, ebuf, sizeof(ebuf)), SMRAST_STATUS_OK);
+        CHECK_EQ(cexr.valid, 1u);
+        CHECK_EQ(cexr.part_count, 5u);
+        CHECK_EQ(smrast_resolver_is_pinned_uri("cas://sha256/abcdef"), 1);
+        CHECK_EQ(smrast_resolver_is_pinned_uri("smas02:latest"), 0);
+
+        // 2. SMCK02 v2 checkpoint + C ABI verification
+        const std::string ck_path = std::string(td) + "/gop_v2.smck";
+        smrast::replay::ReplayCheckpoint ck{};
+        ck.frame_id = 64u;
+        ck.generation = 2u;
+        ck.has_post_init_dynamic_objects = true;
+        ck.post_init_object_count = 19u;
+        ck.backend_fingerprint = "NVIDIA RTX PRO 5000";
+        ck.bda_relocs.push_back({0x100000ull, 4096ull, 0x900000ull});
+        ck.image_layouts.push_back({0x5555ull, 0u, 0u, 5u});
+        std::string cerr;
+        REQUIRE(smrast::replay::save_replay_checkpoint(ck_path, ck, &cerr));
+
+        smrast_checkpoint_info_t cinfo{};
+        cinfo.struct_size = sizeof(cinfo);
+        cinfo.abi_version = SMRAST_C_ABI_VERSION;
+        CHECK_EQ(smrast_checkpoint_verify_file(ck_path.c_str(), &cinfo, ebuf, sizeof(ebuf)), SMRAST_STATUS_OK);
+        CHECK_EQ(cinfo.valid, 1u);
+        CHECK_EQ(cinfo.checkpoint_version, 2u);
+        CHECK_EQ(cinfo.has_post_init_dynamic_objects, 1u);
+        CHECK_EQ(cinfo.post_init_object_count, 19u);
+        CHECK_EQ(cinfo.bda_reloc_count, 1u);
+        CHECK_EQ(cinfo.image_layout_count, 1u);
+
+        std::remove(exr_path.c_str());
+        std::remove((std::string(td) + "/f000077_manifest.json").c_str());
+        std::remove(ck_path.c_str());
+        rmdir(td);
+    }
 }

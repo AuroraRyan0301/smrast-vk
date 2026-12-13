@@ -1,5 +1,8 @@
 #include "smrast/c_api.h"
+#include "smrast/asset/resolver_context.h"
 #include "smrast/asset/smas02_reader.h"
+#include "smrast/replay/checkpoint.h"
+#include "smrast/tap/exr_writer.h"
 #include "smrast/trace/frame_ir.h"
 
 #include <cstdio>
@@ -150,6 +153,71 @@ smrast_status_t smrast_trace_inspect(const smrast_trace_inspect_desc_t* desc,
         return SMRAST_STATUS_CORRUPT_DATA;
     }
     return SMRAST_STATUS_OK;
+}
+
+smrast_status_t smrast_exr_verify_buffer(const uint8_t* data,
+                                         size_t len,
+                                         smrast_exr_verify_result_t* out_res,
+                                         char* err_buf,
+                                         size_t err_cap) {
+    write_err(err_buf, err_cap, "");
+    if (!data || !out_res) {
+        write_err(err_buf, err_cap, "null data or out_res");
+        return SMRAST_STATUS_INVALID_ARG;
+    }
+    if (out_res->struct_size != sizeof(smrast_exr_verify_result_t) ||
+        out_res->abi_version != SMRAST_C_ABI_VERSION) {
+        write_err(err_buf, err_cap, "smrast_exr_verify_result_t struct_size or abi_version mismatch");
+        return SMRAST_STATUS_ABI_MISMATCH;
+    }
+    smrast::tap::ExrVerifyInfo info{};
+    const bool ok = smrast::tap::verify_exr_multipart(data, len, info);
+    out_res->valid = ok ? 1u : 0u;
+    out_res->exr_version = info.version;
+    out_res->is_multipart = info.is_multipart ? 1u : 0u;
+    out_res->part_count = static_cast<uint32_t>(info.part_names.size());
+    if (!ok) {
+        write_err(err_buf, err_cap, info.error_message.c_str());
+        return SMRAST_STATUS_CORRUPT_DATA;
+    }
+    return SMRAST_STATUS_OK;
+}
+
+smrast_status_t smrast_checkpoint_verify_file(const char* path_utf8,
+                                              smrast_checkpoint_info_t* out_info,
+                                              char* err_buf,
+                                              size_t err_cap) {
+    write_err(err_buf, err_cap, "");
+    if (!path_utf8 || !path_utf8[0] || !out_info) {
+        write_err(err_buf, err_cap, "null path or out_info");
+        return SMRAST_STATUS_INVALID_ARG;
+    }
+    if (out_info->struct_size != sizeof(smrast_checkpoint_info_t) ||
+        out_info->abi_version != SMRAST_C_ABI_VERSION) {
+        write_err(err_buf, err_cap, "smrast_checkpoint_info_t struct_size or abi_version mismatch");
+        return SMRAST_STATUS_ABI_MISMATCH;
+    }
+    smrast::replay::ReplayCheckpoint ckpt{};
+    std::string err;
+    const bool ok = smrast::replay::load_replay_checkpoint(path_utf8, ckpt, &err);
+    out_info->valid = ok ? 1u : 0u;
+    out_info->checkpoint_version = ckpt.version;
+    out_info->has_post_init_dynamic_objects = ckpt.has_post_init_dynamic_objects ? 1u : 0u;
+    out_info->memory_count = static_cast<uint32_t>(ckpt.memories.size());
+    out_info->bda_reloc_count = static_cast<uint32_t>(ckpt.bda_relocs.size());
+    out_info->image_layout_count = static_cast<uint32_t>(ckpt.image_layouts.size());
+    out_info->frame_id = ckpt.frame_id;
+    out_info->post_init_object_count = ckpt.post_init_object_count;
+    if (!ok) {
+        write_err(err_buf, err_cap, err.c_str());
+        return SMRAST_STATUS_CORRUPT_DATA;
+    }
+    return SMRAST_STATUS_OK;
+}
+
+int smrast_resolver_is_pinned_uri(const char* uri_utf8) {
+    if (!uri_utf8) return 0;
+    return smrast::asset::ResolverContext::is_pinned_uri(uri_utf8) ? 1 : 0;
 }
 
 } // extern "C"

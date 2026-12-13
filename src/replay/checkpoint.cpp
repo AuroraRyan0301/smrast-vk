@@ -55,12 +55,16 @@ bool save_replay_checkpoint(const std::string& path,
     }
     std::vector<uint8_t> buf;
     buf.reserve(4096u);
+    const uint32_t flags = ckpt.has_post_init_dynamic_objects ? kCheckpointFlagHasPostInitDynamicObjects : 0u;
     push_u64(buf, kCheckpointMagic);
     push_u32(buf, kCheckpointVersion);
-    push_u32(buf, 0u);
+    push_u32(buf, flags);
     push_u64(buf, ckpt.frame_id);
     push_u64(buf, ckpt.generation);
     push_str(buf, ckpt.trace_digest_sha256);
+    push_u64(buf, ckpt.post_init_object_count);
+    push_str(buf, ckpt.backend_fingerprint);
+    ckpt.version = kCheckpointVersion;
 
     push_u32(buf, static_cast<uint32_t>(ckpt.memories.size()));
     for (const auto& m : ckpt.memories) {
@@ -147,14 +151,22 @@ bool load_replay_checkpoint(const std::string& path,
 
     Rd r{raw.data(), payload_len, 0u};
     uint64_t magic = 0u;
-    uint32_t ver = 0u, rsv = 0u;
-    if (!r.u64(magic) || !r.u32(ver) || !r.u32(rsv) || magic != kCheckpointMagic || ver != kCheckpointVersion) {
+    uint32_t ver = 0u, flags = 0u;
+    if (!r.u64(magic) || !r.u32(ver) || !r.u32(flags) || magic != kCheckpointMagic || (ver != 1u && ver != 2u)) {
         if (err_out) *err_out = "invalid checkpoint magic or version";
         return false;
     }
+    out_ckpt.version = ver;
+    out_ckpt.has_post_init_dynamic_objects = (flags & kCheckpointFlagHasPostInitDynamicObjects) != 0u;
     if (!r.u64(out_ckpt.frame_id) || !r.u64(out_ckpt.generation) || !r.str(out_ckpt.trace_digest_sha256)) {
         if (err_out) *err_out = "truncated checkpoint header";
         return false;
+    }
+    if (ver >= 2u) {
+        if (!r.u64(out_ckpt.post_init_object_count) || !r.str(out_ckpt.backend_fingerprint)) {
+            if (err_out) *err_out = "truncated v2 checkpoint metadata";
+            return false;
+        }
     }
 
     uint32_t n_mem = 0u;

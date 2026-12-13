@@ -118,10 +118,16 @@ AsyncTapWriter::~AsyncTapWriter() {
 void AsyncTapWriter::start(size_t max_queued_bytes) {
     std::lock_guard<std::mutex> lk(mtx_);
     if (running_) return;
-    max_queued_bytes_ = std::max<size_t>(max_queued_bytes, 4ull << 20);
+    max_queued_bytes_ = std::max<size_t>(max_queued_bytes, 64ull << 10); // allow small quotas in tests (min 64 KiB)
+    max_queued_bytes_atomic_.store(max_queued_bytes_, std::memory_order_release);
     stop_requested_ = false;
     running_ = true;
     worker_ = std::thread(&AsyncTapWriter::worker_loop, this);
+}
+
+size_t AsyncTapWriter::queued_bytes() const noexcept {
+    std::lock_guard<std::mutex> lk(mtx_);
+    return queued_bytes_;
 }
 
 void AsyncTapWriter::stop() {
@@ -173,11 +179,18 @@ void AsyncTapWriter::enqueue_job(Job&& job) {
         return;
     }
     const size_t sz = job.accounted_bytes;
+    if (!stop_requested_ && !queue_.empty() && (queued_bytes_ + sz > max_queued_bytes_)) {
+        throttle_waits_.fetch_add(1u, std::memory_order_relaxed);
+    }
     cv_space_.wait(lk, [&]() {
         return stop_requested_ || queue_.empty() || (queued_bytes_ + sz <= max_queued_bytes_);
     });
     if (stop_requested_) return;
     queued_bytes_ += sz;
+    uint64_t cur_peak = peak_queued_bytes_.load(std::memory_order_relaxed);
+    while (queued_bytes_ > cur_peak &&
+           !peak_queued_bytes_.compare_exchange_weak(cur_peak, queued_bytes_, std::memory_order_relaxed)) {
+    }
     queue_.push_back(std::move(job));
     lk.unlock();
     cv_not_empty_.notify_one();

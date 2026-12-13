@@ -94,8 +94,11 @@ bool decode_smcl_stream(CheckedCursor& c, SmclWireCallbacks& cb) {
                 break;
             }
             case SMCL_OP_SHADER_MODULE: {
-                (void)c.u64(); (void)c.u32(); uint64_t h0 = c.u64(), h1 = c.u64();
-                if (c.ok) cb.on_pool_ref("spv", h0, h1);
+                uint64_t mid = c.u64(); (void)c.u32(); uint64_t h0 = c.u64(), h1 = c.u64();
+                if (c.ok) {
+                    cb.on_pool_ref("spv", h0, h1);
+                    cb.on_create_shader_module(mid, h0, h1);
+                }
                 break;
             }
             case SMCL_OP_CREATE_DSL: { c.skip(12); uint32_t cnt = c.u32(); c.skip_array(cnt, 16u); break; }
@@ -129,7 +132,8 @@ bool decode_smcl_stream(CheckedCursor& c, SmclWireCallbacks& cb) {
             case SMCL_OP_CREATE_FRAMEBUFFER: { c.skip(28); uint32_t ac = c.u32(); c.skip_array(ac, 8u); break; }
             case SMCL_OP_CREATE_GFX_PIPE:
             case SMCL_OP_CREATE_GFX_PIPE_V2: {
-                c.skip(28);
+                uint64_t pid = c.u64();
+                c.skip(20);
                 uint32_t stc = c.u32();
                 for (uint32_t i = 0; i < stc && c.ok; ++i) { c.skip(12); (void)c.str(); skip_stage_extras(); }
                 uint32_t vbc = c.u32(); c.skip_array(vbc, sizeof(VkVertexInputBindingDescription));
@@ -158,14 +162,34 @@ bool decode_smcl_stream(CheckedCursor& c, SmclWireCallbacks& cb) {
                     if (em & (1u << 9)) c.skip(16);
                     if (em & (1u << 10)) c.skip(8);
                 }
+                if (c.ok) cb.on_create_pipeline(pid, 0u);
                 break;
             }
-            case SMCL_OP_CREATE_COMP_PIPE: { c.skip(24); (void)c.str(); skip_stage_extras(); break; }
-            case SMCL_OP_ALLOC_DS: c.skip(16); break;
-            case SMCL_OP_ALLOC_DS_V2: c.skip(20); break;
+            case SMCL_OP_CREATE_COMP_PIPE: {
+                uint64_t pid = c.u64();
+                c.skip(16); (void)c.str(); skip_stage_extras();
+                if (c.ok) cb.on_create_pipeline(pid, 1u);
+                break;
+            }
+            case SMCL_OP_ALLOC_DS: {
+                uint64_t dsid = c.u64(), dsl = c.u64();
+                if (c.ok) cb.on_alloc_ds(dsid, dsl);
+                break;
+            }
+            case SMCL_OP_ALLOC_DS_V2: {
+                uint64_t dsid = c.u64(), dsl = c.u64(); (void)c.u32();
+                if (c.ok) cb.on_alloc_ds(dsid, dsl);
+                break;
+            }
             case SMCL_OP_COPY_DS: {
                 uint32_t cc = c.u32();
-                c.skip_array(cc, 36u);
+                for (uint32_t i = 0; i < cc && c.ok; ++i) {
+                    uint64_t src_id = c.u64();
+                    uint32_t src_b = c.u32(), src_e = c.u32();
+                    uint64_t dst_id = c.u64();
+                    uint32_t dst_b = c.u32(), dst_e = c.u32(), cnt = c.u32();
+                    if (c.ok) cb.on_copy_ds_entry(src_id, src_b, src_e, dst_id, dst_b, dst_e, cnt);
+                }
                 if (c.ok) cb.on_copy_ds(cc);
                 break;
             }
@@ -184,10 +208,21 @@ bool decode_smcl_stream(CheckedCursor& c, SmclWireCallbacks& cb) {
             case SMCL_OP_UPDATE_DS: {
                 uint32_t wc = c.u32();
                 for (uint32_t i = 0; i < wc && c.ok; ++i) {
-                    c.skip(16); uint32_t dc = c.u32(); (void)c.u32(); uint8_t kind = c.u8();
-                    if (kind == 1) c.skip_array(dc, 24u);
-                    else if (kind == 2) c.skip_array(dc, 20u);
-                    else if (kind == 3 || kind == 4) c.skip_array(dc, 8u);
+                    uint64_t dsid = c.u64();
+                    uint32_t b = c.u32(), ae = c.u32(), dc = c.u32(), dt = c.u32();
+                    uint8_t kind = c.u8();
+                    size_t stride = 0u;
+                    if (kind == 1) stride = 24u;
+                    else if (kind == 2) stride = 20u;
+                    else if (kind == 3 || kind == 4) stride = 8u;
+                    size_t pbytes = 0u;
+                    const uint8_t* p = nullptr;
+                    if (stride > 0u) {
+                        if (dc > c.remaining() / stride) { c.ok = false; break; }
+                        pbytes = static_cast<size_t>(dc) * stride;
+                        p = c.bytes(pbytes);
+                    }
+                    if (c.ok) cb.on_update_ds_entry(dsid, b, ae, dc, dt, kind, p, pbytes);
                 }
                 break;
             }

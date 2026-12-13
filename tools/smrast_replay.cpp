@@ -45,6 +45,7 @@ int main(int argc, char** argv) {
     std::string save_ckpt_path;
     std::string load_ckpt_path;
     uint64_t ckpt_frame_id = UINT64_MAX;
+    bool allow_partial_ckpt = false;
     uint64_t max_frames = 0, dump_from = 0, bench_lo = 0, bench_hi = 0;
     std::unordered_set<uint64_t> dump_set;
     for (int i = 2; i < argc; ++i) {
@@ -161,6 +162,7 @@ int main(int argc, char** argv) {
         else if (strcmp(argv[i], "--save-checkpoint") == 0 && i + 1 < argc) { save_ckpt_path = argv[++i]; }
         else if (strcmp(argv[i], "--checkpoint-frame") == 0 && i + 1 < argc) { ckpt_frame_id = strtoull(argv[++i], nullptr, 10); }
         else if (strcmp(argv[i], "--load-checkpoint") == 0 && i + 1 < argc) { load_ckpt_path = argv[++i]; }
+        else if (strcmp(argv[i], "--allow-partial-checkpoint") == 0) { allow_partial_ckpt = true; }
     }
 
     ZstdDec zstd;
@@ -299,6 +301,7 @@ int main(int argc, char** argv) {
                 fflush(stdout);
             }
         }
+        eng.mark_init_phase_complete();
         printf("[smrast_replay --render] Reconstructed init objects (init_chunks=%zu): mems=%zu bufs=%zu imgs=%zu views=%zu mods=%zu pipes=%zu dss=%zu\n",
                init_chunk_files.size(), eng.mems.size(), eng.bufs.size(), eng.imgs.size(), eng.views.size(), eng.mods.size(), eng.pipes.size(), eng.dss.size());
         fflush(stdout);
@@ -307,7 +310,7 @@ int main(int argc, char** argv) {
         if (!load_ckpt_path.empty()) {
             std::string lerr;
             uint64_t cfid = 0u;
-            if (!eng.restore_gop_checkpoint(load_ckpt_path, cfid, &lerr)) {
+            if (!eng.restore_gop_checkpoint(load_ckpt_path, cfid, &lerr, allow_partial_ckpt)) {
                 fprintf(stderr, "[smrast_replay] ERROR: --load-checkpoint %s failed: %s\n",
                         load_ckpt_path.c_str(), lerr.c_str());
                 return 3;

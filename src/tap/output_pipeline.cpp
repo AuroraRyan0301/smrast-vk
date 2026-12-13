@@ -126,16 +126,64 @@ void emit_tap_asset_bundle(AsyncTapWriter& writer, const TapBundleEmitInput& in)
         }
     }
 
-    // 3b. Section 5.1: Multi-Part OpenEXR 2.0 + Cryptomatte 1.2 container
+    // 3b. Section 5.1: Multi-Part OpenEXR 2.0 + Cryptomatte 1.2 container (ZIPS lossless compression)
     bool emitted_exr = false;
     if (want_exr) {
+        const ExrCompression comp = in.exr_use_zips ? ExrCompression::ZIPS : ExrCompression::NONE;
         std::vector<ExrPart> parts;
+
+        // Optional independent-resolution "beauty" part (RGBA FLOAT32)
+        if (in.beauty_rgba_f32 && in.beauty_w > 0u && in.beauty_h > 0u) {
+            const size_t bpx = static_cast<size_t>(in.beauty_w) * static_cast<size_t>(in.beauty_h);
+            ExrPart bp{};
+            bp.name = "beauty";
+            bp.width = in.beauty_w;
+            bp.height = in.beauty_h;
+            bp.compression = comp;
+            std::vector<float> r(bpx), g(bpx), b(bpx), a(bpx);
+            for (size_t i = 0u; i < bpx; ++i) {
+                r[i] = in.beauty_rgba_f32[i * 4u + 0u];
+                g[i] = in.beauty_rgba_f32[i * 4u + 1u];
+                b[i] = in.beauty_rgba_f32[i * 4u + 2u];
+                a[i] = in.beauty_rgba_f32[i * 4u + 3u];
+            }
+            auto mkf = [&](const char* nm, const std::vector<float>& src) {
+                ExrChannel c{nm, ExrPixelType::FLOAT, {}};
+                c.data.resize(bpx * 4u);
+                std::memcpy(c.data.data(), src.data(), bpx * 4u);
+                return c;
+            };
+            bp.channels.push_back(mkf("A", a));
+            bp.channels.push_back(mkf("B", b));
+            bp.channels.push_back(mkf("G", g));
+            bp.channels.push_back(mkf("R", r));
+            bp.string_attrs["smrast_color_space"] = in.beauty_color_space.empty() ? "linear_srgb" : in.beauty_color_space;
+            parts.push_back(std::move(bp));
+        }
+
+        // Optional independent-resolution "geometry" part (Z FLOAT32)
+        if (in.depth_f32 && in.depth_w > 0u && in.depth_h > 0u) {
+            const size_t dpx = static_cast<size_t>(in.depth_w) * static_cast<size_t>(in.depth_h);
+            ExrPart gp{};
+            gp.name = "geometry";
+            gp.width = in.depth_w;
+            gp.height = in.depth_h;
+            gp.compression = comp;
+            ExrChannel cz{"Z", ExrPixelType::FLOAT, {}};
+            cz.data.resize(dpx * 4u);
+            std::memcpy(cz.data.data(), in.depth_f32, dpx * 4u);
+            gp.channels.push_back(std::move(cz));
+            gp.string_attrs["smrast_depth_convention"] = in.depth_reversed_z ? "reversed_z" : "standard_z";
+            parts.push_back(std::move(gp));
+        }
+
         // Identity part (UINT32 channels: draw_id, asset_lo, asset_hi, group_ref)
         {
             ExrPart idp{};
             idp.name = "identity";
             idp.width = in.width;
             idp.height = in.height;
+            idp.compression = comp;
             auto make_u32_ch = [&](const std::string& nm, const std::vector<uint32_t>& v) {
                 ExrChannel c{};
                 c.name = nm; c.type = ExrPixelType::UINT;
@@ -158,25 +206,55 @@ void emit_tap_asset_bundle(AsyncTapWriter& writer, const TapBundleEmitInput& in)
             idp.channels.push_back(make_u32_ch("group_ref", ch_grp));
             idp.string_attrs["smrast_backend"] = in.backend;
             idp.string_attrs["smrast_snapshot_digest"] = in.snapshot.snapshot_digest;
+            idp.string_attrs["smrast_snapshot_uri"] = in.snapshot.snapshot_path;
             parts.push_back(std::move(idp));
         }
-        // Evidence part (UINT32 channels: provenance, confidence)
+        // Evidence part (full 6 UINT32 channels per Section 5.1:
+        // asset_evidence, group_evidence, candidate_count, provenance, confidence, valid_mask)
         if (in.pixel_prov_u8) {
             ExrPart evp{};
             evp.name = "evidence";
             evp.width = in.width;
             evp.height = in.height;
-            std::vector<uint32_t> ch_prov(px_cnt, 0u), ch_conf(px_cnt, 0u);
+            evp.compression = comp;
+            std::vector<uint32_t> ch_aev(px_cnt, 0u), ch_gev(px_cnt, 0u), ch_ccnt(px_cnt, 0u);
+            std::vector<uint32_t> ch_prov(px_cnt, 0u), ch_conf(px_cnt, 0u), ch_valid(px_cnt, 0u);
             for (size_t i = 0; i < px_cnt; ++i) {
-                ch_prov[i] = static_cast<uint32_t>(in.pixel_prov_u8[i]);
-                ch_conf[i] = static_cast<uint32_t>(prov_to_confidence(in.pixel_prov_u8[i]));
+                const uint8_t pv = in.pixel_prov_u8[i];
+                ch_prov[i] = static_cast<uint32_t>(pv);
+                ch_conf[i] = static_cast<uint32_t>(prov_to_confidence(pv));
+                ch_valid[i] = (pv != SM_ASSET_PROV_NONE) ? 1u : 0u;
+                if (in.pixel_asset_ev_u8) {
+                    ch_aev[i] = static_cast<uint32_t>(in.pixel_asset_ev_u8[i]);
+                } else {
+                    ch_aev[i] = (pv == SM_ASSET_PROV_SMAS01) ? 3u
+                              : ((pv == SM_ASSET_PROV_AMBIGUOUS) ? 2u
+                              : ((pv == SM_ASSET_PROV_STATIC_HASH) ? 1u : 0u));
+                }
+                if (in.pixel_group_ev_u8) {
+                    ch_gev[i] = static_cast<uint32_t>(in.pixel_group_ev_u8[i]);
+                } else {
+                    const uint32_t gid = in.pixel_group_ids ? in.pixel_group_ids[i] : 0u;
+                    ch_gev[i] = (gid != 0u) ? 3u : ((pv == SM_ASSET_PROV_AMBIGUOUS) ? 2u : 0u);
+                }
+                if (in.pixel_cand_cnt_u32) {
+                    ch_ccnt[i] = in.pixel_cand_cnt_u32[i];
+                } else {
+                    ch_ccnt[i] = (pv == SM_ASSET_PROV_SMAS01) ? 1u : ((pv == SM_ASSET_PROV_AMBIGUOUS) ? 2u : 0u);
+                }
             }
-            ExrChannel c1{"provenance", ExrPixelType::UINT, {}};
-            c1.data.resize(px_cnt * 4u); std::memcpy(c1.data.data(), ch_prov.data(), px_cnt * 4u);
-            ExrChannel c2{"confidence", ExrPixelType::UINT, {}};
-            c2.data.resize(px_cnt * 4u); std::memcpy(c2.data.data(), ch_conf.data(), px_cnt * 4u);
-            evp.channels.push_back(std::move(c1));
-            evp.channels.push_back(std::move(c2));
+            auto make_ev_ch = [&](const char* nm, const std::vector<uint32_t>& src) {
+                ExrChannel c{nm, ExrPixelType::UINT, {}};
+                c.data.resize(px_cnt * 4u);
+                std::memcpy(c.data.data(), src.data(), px_cnt * 4u);
+                return c;
+            };
+            evp.channels.push_back(make_ev_ch("asset_evidence", ch_aev));
+            evp.channels.push_back(make_ev_ch("group_evidence", ch_gev));
+            evp.channels.push_back(make_ev_ch("candidate_count", ch_ccnt));
+            evp.channels.push_back(make_ev_ch("provenance", ch_prov));
+            evp.channels.push_back(make_ev_ch("confidence", ch_conf));
+            evp.channels.push_back(make_ev_ch("valid_mask", ch_valid));
             parts.push_back(std::move(evp));
         }
         // Cryptomatte 1.2 part ("crypto_asset")
@@ -196,7 +274,9 @@ void emit_tap_asset_bundle(AsyncTapWriter& writer, const TapBundleEmitInput& in)
                     id_names[h] = hb;
                 }
             }
-            parts.push_back(build_cryptomatte_part("crypto_asset", in.width, in.height, in.pixel_asset_hashes, id_names));
+            ExrPart cp = build_cryptomatte_part("crypto_asset", in.width, in.height, in.pixel_asset_hashes, id_names);
+            cp.compression = comp;
+            parts.push_back(std::move(cp));
         }
         std::vector<uint8_t> exr_bytes;
         if (encode_exr_multipart(parts, exr_bytes)) {

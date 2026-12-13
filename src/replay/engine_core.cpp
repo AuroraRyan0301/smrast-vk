@@ -14,6 +14,15 @@ bool VkReplayEngine::init_asset_index() {
         if (smrast::asset::Smas02MmapIndex::is_smas02_file(tap_cfg.asset_index_path)) {
             std::string err;
             if (smas02_index.open(tap_cfg.asset_index_path, true, &err)) {
+                std::string rerr;
+                if (!resolver_ctx.freeze_from_smas02(tap_cfg.asset_index_path, smas02_index, &rerr)) {
+                    fprintf(stderr, "[smrast_replay --asset-index] ERROR: USD ResolverContext rejected %s: %s\n",
+                            tap_cfg.asset_index_path.c_str(), rerr.c_str());
+                    if (strict_replay) {
+                        smas02_index.close();
+                        return false;
+                    }
+                }
                 asset_tag_active = true;
                 const auto& info = smas02_index.info();
                 for (uint32_t aid = 1u; aid <= info.asset_count; ++aid) {
@@ -30,10 +39,11 @@ bool VkReplayEngine::init_asset_index() {
                     auto matched = asset_index.match_substr(sub);
                     tap_cfg.skip_asset_ids.insert(matched.begin(), matched.end());
                 }
-                printf("[smrast_replay --asset-index] Mmap'd SMAS02 %s: game=%s build=%s rev=%llu assets=%u groups=%u buckets=%u max_probe=%u sha256=%s\n",
+                printf("[smrast_replay --asset-index] Mmap'd SMAS02 %s: game=%s build=%s rev=%llu assets=%u groups=%u buckets=%u max_probe=%u cas=%s\n",
                        tap_cfg.asset_index_path.c_str(), info.game_id.c_str(), info.build_id.c_str(),
                        (unsigned long long)info.database_revision, info.asset_count, info.group_count,
-                       info.bucket_count, info.max_probe, info.sha256_hex.c_str());
+                       info.bucket_count, info.max_probe,
+                       resolver_ctx.frozen ? resolver_ctx.cas_uri.c_str() : info.sha256_hex.c_str());
                 fflush(stdout);
             } else {
                 fprintf(stderr, "[smrast_replay --asset-index] ERROR: failed to open SMAS02 %s: %s\n",
@@ -1037,12 +1047,14 @@ bool VkReplayEngine::drain_all_gpu() {
         // NEVER reset in-flight staging, fences, command pools, or deferred destroys unless
         // GPU completion is strictly proven (`all_queues_idle == true`, VUID-01123).
         if (!all_queues_idle) {
+            retirement_queue.quarantine_on_fault();
             if (!device_lost) {
                 fprintf(stderr, "[replay] WARN: drain_all_gpu(mq) completion unproven (unresolved_dag=%zu); skipping unsafe resource retirement\n",
                         dag_tracker.unresolved_count());
             }
             return false;
         }
+        retirement_queue.retire_all_if_healthy();
         staging_inflight.clear();
         hazard_tracker.retire_completed(lane_done_val);
         staging_head = 0;
@@ -1086,7 +1098,11 @@ bool VkReplayEngine::drain_all_gpu() {
             if (wr == VK_ERROR_DEVICE_LOST) device_lost = true;
         }
     }
-    if (!idle_ok) return false;
+    if (!idle_ok) {
+        retirement_queue.quarantine_on_fault();
+        return false;
+    }
+    retirement_queue.retire_all_if_healthy();
     for (size_t s = 0; s < NUM_SLOTS; ++s) {
         FrameSlot& sl = slots[s];
         if (sl.in_flight && !device_lost && sl.fence) {
@@ -2087,8 +2103,22 @@ bool VkReplayEngine::export_gop_checkpoint(const std::string& path, uint64_t fid
     }
     ReplayCheckpoint ckpt{};
     ckpt.frame_id = fid;
-    ckpt.generation = 1u;
+    ckpt.generation = 2u;
     ckpt.trace_digest_sha256 = active_trace_dir;
+    ckpt.backend_fingerprint = active_device_name;
+
+    if (init_watermark_recorded) {
+        uint64_t delta = 0u;
+        auto diff = [](size_t a, size_t b) -> uint64_t { return (a > b) ? (a - b) : (b - a); };
+        delta += diff(mems.size(), init_watermark_mems);
+        delta += diff(bufs.size(), init_watermark_bufs);
+        delta += diff(imgs.size(), init_watermark_imgs);
+        delta += diff(pipes.size(), init_watermark_pipes);
+        delta += diff(dss.size(), init_watermark_dss);
+        ckpt.post_init_object_count = delta;
+        ckpt.has_post_init_dynamic_objects = (delta > 0u);
+    }
+
     std::vector<uint64_t> sorted_mids;
     sorted_mids.reserve(mem_shadows.size());
     for (const auto& kv : mem_shadows) sorted_mids.push_back(kv.first);
@@ -2100,6 +2130,38 @@ bool VkReplayEngine::export_gop_checkpoint(const std::string& path, uint64_t fid
         ent.bytes = bytes;
         ckpt.memories.push_back(std::move(ent));
     }
+
+    // Export BDA relocation table
+    for (const auto& br : bda_reloc.ranges()) {
+        CheckpointBdaEntry be{};
+        be.rec_bda = br.rec_start;
+        be.size = (br.rec_end > br.rec_start) ? (br.rec_end - br.rec_start) : 0u;
+        be.live_bda = br.live_start;
+        ckpt.bda_relocs.push_back(be);
+    }
+
+    // Export tracked VkImage subresource layouts (reverse-mapped to recorded img_id)
+    std::unordered_map<VkImage, uint64_t> live_img_to_rec;
+    live_img_to_rec.reserve(imgs.size());
+    for (const auto& kv : imgs) {
+        if (kv.second != VK_NULL_HANDLE) live_img_to_rec[kv.second] = kv.first;
+    }
+    for (const auto& kv : layout_tracker.raw_subres_map()) {
+        auto it = live_img_to_rec.find(kv.first.img);
+        if (it == live_img_to_rec.end()) continue;
+        CheckpointLayoutEntry le{};
+        le.img_id = it->second;
+        le.mip = kv.first.mip;
+        le.layer = kv.first.layer;
+        le.vk_layout = static_cast<uint32_t>(kv.second);
+        ckpt.image_layouts.push_back(le);
+    }
+    std::sort(ckpt.image_layouts.begin(), ckpt.image_layouts.end(), [](const auto& a, const auto& b) {
+        if (a.img_id != b.img_id) return a.img_id < b.img_id;
+        if (a.mip != b.mip) return a.mip < b.mip;
+        return a.layer < b.layer;
+    });
+
     for (uint8_t l = 0; l < 3u; ++l) {
         ckpt.timeline_sems.push_back({static_cast<uint64_t>(l), lane_done_val[l]});
     }
@@ -2107,9 +2169,19 @@ bool VkReplayEngine::export_gop_checkpoint(const std::string& path, uint64_t fid
     return save_replay_checkpoint(path, ckpt, err_out);
 }
 
-bool VkReplayEngine::restore_gop_checkpoint(const std::string& path, uint64_t& out_fid, std::string* err_out) {
+bool VkReplayEngine::restore_gop_checkpoint(const std::string& path, uint64_t& out_fid, std::string* err_out,
+                                            bool allow_partial_checkpoint) {
     ReplayCheckpoint ckpt{};
     if (!load_replay_checkpoint(path, ckpt, err_out)) return false;
+    if (ckpt.has_post_init_dynamic_objects && !allow_partial_checkpoint) {
+        if (err_out) {
+            *err_out = "checkpoint at fid=" + std::to_string(ckpt.frame_id) +
+                       " has " + std::to_string(ckpt.post_init_object_count) +
+                       " post-init dynamic Vulkan objects not present in init.smcl; "
+                       "refusing partial restore (pass --allow-partial-checkpoint to override)";
+        }
+        return false;
+    }
     if (!drain_all_gpu()) {
         if (err_out) *err_out = "drain_all_gpu failed before checkpoint restore";
         return false;
@@ -2117,6 +2189,13 @@ bool VkReplayEngine::restore_gop_checkpoint(const std::string& path, uint64_t& o
     for (const auto& ent : ckpt.memories) {
         if (!ent.bytes.empty() && mems.count(ent.mem_id)) {
             apply_host_mem_write(ent.mem_id, 0u, ent.bytes.data(), ent.bytes.size());
+        }
+    }
+    for (const auto& le : ckpt.image_layouts) {
+        auto iit = imgs.find(le.img_id);
+        if (iit != imgs.end() && iit->second != VK_NULL_HANDLE) {
+            VkImageSubresourceRange r{VK_IMAGE_ASPECT_COLOR_BIT, le.mip, 1u, le.layer, 1u};
+            layout_tracker.set_range(iit->second, r, static_cast<VkImageLayout>(le.vk_layout));
         }
     }
     out_fid = ckpt.frame_id;

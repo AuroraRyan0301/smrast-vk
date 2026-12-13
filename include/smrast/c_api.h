@@ -1,12 +1,13 @@
 #ifndef SMRAST_C_API_H
 #define SMRAST_C_API_H
 
-// Versioned Stable C ABI Boundary (Section 5.6).
-// Rules:
-//   - Fixed-width little-endian POD types only (no C++ STL across DSO boundaries).
-//   - Every descriptor/result struct carries `struct_size` + `abi_version`.
-//   - Opaque handles for stateful readers.
-//   - Structured status codes + caller-owned UTF-8 error message buffer.
+/* Versioned Stable C ABI Boundary (Section 5.6).
+ * Rules:
+ *   - Fixed-width little-endian POD types only (no C++ STL across DSO boundaries).
+ *   - Every descriptor/result struct carries struct_size + abi_version.
+ *   - Opaque handles for stateful readers.
+ *   - Structured status codes + caller-owned UTF-8 error message buffer.
+ */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -83,6 +84,28 @@ typedef struct smrast_trace_summary_t {
     uint64_t cb_submit_count;
 } smrast_trace_summary_t;
 
+typedef struct smrast_exr_verify_result_t {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint32_t valid;
+    uint32_t exr_version;
+    uint32_t is_multipart;
+    uint32_t part_count;
+} smrast_exr_verify_result_t;
+
+typedef struct smrast_checkpoint_info_t {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint32_t valid;
+    uint32_t checkpoint_version;
+    uint32_t has_post_init_dynamic_objects;
+    uint32_t memory_count;
+    uint32_t bda_reloc_count;
+    uint32_t image_layout_count;
+    uint64_t frame_id;
+    uint64_t post_init_object_count;
+} smrast_checkpoint_info_t;
+
 uint32_t smrast_c_abi_version(void);
 
 smrast_status_t smrast_smas02_open(const smrast_smas02_open_desc_t* desc,
@@ -109,8 +132,21 @@ smrast_status_t smrast_trace_inspect(const smrast_trace_inspect_desc_t* desc,
                                      char* err_buf,
                                      size_t err_cap);
 
+smrast_status_t smrast_exr_verify_buffer(const uint8_t* data,
+                                         size_t len,
+                                         smrast_exr_verify_result_t* out_res,
+                                         char* err_buf,
+                                         size_t err_cap);
+
+smrast_status_t smrast_checkpoint_verify_file(const char* path_utf8,
+                                              smrast_checkpoint_info_t* out_info,
+                                              char* err_buf,
+                                              size_t err_cap);
+
+int smrast_resolver_is_pinned_uri(const char* uri_utf8);
+
 #ifdef __cplusplus
 }
 #endif
 
-#endif // SMRAST_C_API_H
+#endif /* SMRAST_C_API_H */

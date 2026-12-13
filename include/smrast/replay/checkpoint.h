@@ -14,7 +14,8 @@
 namespace smrast::replay {
 
 inline constexpr uint64_t kCheckpointMagic   = 0x0031304B434D53ull; // "SMCK01\0\0"
-inline constexpr uint32_t kCheckpointVersion = 1u;
+inline constexpr uint32_t kCheckpointVersion = 2u;
+inline constexpr uint32_t kCheckpointFlagHasPostInitDynamicObjects = 1u << 0u;
 
 struct CheckpointMemEntry {
     uint64_t mem_id = 0u;
@@ -44,7 +45,11 @@ struct CheckpointSemEntry {
 struct ReplayCheckpoint {
     uint64_t frame_id = 0u;
     uint64_t generation = 0u;
+    uint32_t version = kCheckpointVersion;
+    bool has_post_init_dynamic_objects = false;
+    uint64_t post_init_object_count = 0u;
     std::string trace_digest_sha256;
+    std::string backend_fingerprint;
     std::vector<CheckpointMemEntry> memories;
     std::vector<CheckpointBdaEntry> bda_relocs;
     std::vector<CheckpointLayoutEntry> image_layouts;

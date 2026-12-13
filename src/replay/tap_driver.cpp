@@ -1101,15 +1101,9 @@ bool VkReplayEngine::harvest_pending_tap_epoch(uint32_t slot) {
         rt_prov_pixels[kv.first] = reinterpret_cast<const uint32_t*>(slot_ptr + kv.second);
     }
 
-    std::unordered_set<uint64_t> img_is_gpu_gen;
-    std::unordered_map<uint64_t, smrast::tap::ImageLegendMeta> legend_meta;
-    legend_meta.reserve(img_metas.size());
-    constexpr uint32_t kGpuGenMask = (1u << 2u) | (1u << 3u) | (1u << 4u) | (1u << 5u);
-    for (const auto& ikv : img_metas) {
-        if ((ikv.second.write_ops & kGpuGenMask) != 0u) img_is_gpu_gen.insert(ikv.first);
-        legend_meta[ikv.first] = {(uint32_t)ikv.second.fmt, ikv.second.w, ikv.second.h, ikv.second.write_ops};
-    }
-
+    // Section 5.2 (v2:309): Resolve pixels strictly against epoch-frozen snapshots captured at submit time!
+    // Never touch live mutable engine maps (img_metas / ds_img_views / view_to_img_id / img_asset_tag)
+    // that frame N+1 may have already updated or destroyed.
     std::vector<uint64_t> pixel_asset_hashes;
     std::vector<uint8_t> pixel_prov_u8;
     std::vector<uint32_t> pixel_asset_ids;
@@ -1117,12 +1111,13 @@ bool VkReplayEngine::harvest_pending_tap_epoch(uint32_t slot) {
     std::vector<uint64_t> pixel_img_ids;
     SmReplayTapAssetResolveStats astats = sm_replay_tap_resolve_pixel_assets(
         ep.w, ep.h, asset_u32, draw_ids.data(), ep.draws,
-        ds_img_views, view_to_img_id, img_content_hash, img_asset_id, img_is_gpu_gen,
+        ep.frozen_ds_img_views, ep.frozen_view_to_img, ep.frozen_img_content_hash,
+        ep.frozen_img_asset_id, ep.frozen_img_is_gpu_gen,
         asset_index.asset_count() > 0u ? &asset_index : nullptr,
         pixel_asset_hashes, &pixel_prov_u8, &pixel_asset_ids, &pixel_img_ids,
         rt_prov_pixels.empty() ? nullptr : &rt_prov_pixels,
         ep.ds_snaps.empty() ? nullptr : &ep.ds_snaps,
-        img_asset_tag.empty() ? nullptr : &img_asset_tag,
+        ep.frozen_img_asset_tag.empty() ? nullptr : &ep.frozen_img_asset_tag,
         &pixel_group_ids);
 
     smrast::tap::TapBundleEmitInput bin{};
@@ -1145,13 +1140,14 @@ bool VkReplayEngine::harvest_pending_tap_epoch(uint32_t slot) {
         bin.snapshot.database_revision = sinfo.database_revision;
         bin.snapshot.asset_count = sinfo.asset_count;
         bin.snapshot.group_count = sinfo.group_count;
+        bin.snapshot.snapshot_path = resolver_ctx.frozen ? resolver_ctx.cas_uri : tap_cfg.asset_index_path;
     } else {
         bin.snapshot.snapshot_format = asset_index.empty() ? "none" : "SMAS01_LEGACY";
         bin.snapshot.asset_count = asset_index.asset_count();
+        bin.snapshot.snapshot_path = tap_cfg.asset_index_path;
     }
-    bin.snapshot.snapshot_path = tap_cfg.asset_index_path;
     bin.opt_asset_index = asset_index.empty() ? nullptr : &asset_index;
-    bin.opt_img_meta = &legend_meta;
+    bin.opt_img_meta = &ep.frozen_legend_meta;
     bin.draw_ids = draw_ids.data();
     bin.pixel_asset_hashes = pixel_asset_hashes.data();
     bin.pixel_prov_u8 = pixel_prov_u8.data();
@@ -1886,6 +1882,84 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
             }
             ep.ib_miss_copies = std::move(ib_miss_copies);
             ep.pending_ib_draws = std::move(pending_ib_draws);
+
+            // Section 5.2 (v2:309-310): Freeze ONLY the referenced binding subgraph for this epoch
+            // and run Weta Manuka batch resolve-then-scatter against frozen USD ResolverContext!
+            {
+                std::unordered_set<uint64_t> ref_views;
+                std::unordered_set<uint64_t> ref_imgs;
+                for (const auto& dm : ep.draws) {
+                    for (int s = 0; s < 4; ++s) {
+                        const uint64_t dsid = dm.bound_ds[s];
+                        if (!dsid || ep.frozen_ds_img_views.count(dsid)) continue;
+                        auto dit = ds_img_views.find(dsid);
+                        if (dit != ds_img_views.end()) {
+                            ep.frozen_ds_img_views.emplace(dsid, dit->second);
+                            for (const auto& bkv : dit->second) {
+                                if (bkv.second) ref_views.insert(bkv.second);
+                            }
+                        }
+                    }
+                }
+                for (const auto& dskv : ep.ds_snaps) {
+                    for (const auto& bkv : dskv.second) {
+                        if (bkv.second) ref_views.insert(bkv.second);
+                    }
+                }
+                for (uint64_t vid : ref_views) {
+                    auto vit = view_to_img_id.find(vid);
+                    if (vit != view_to_img_id.end() && vit->second != 0u) {
+                        ep.frozen_view_to_img[vid] = vit->second;
+                        ref_imgs.insert(vit->second);
+                    }
+                }
+                for (const auto& rtkv : ep.rt_img_rb_off) ref_imgs.insert(rtkv.first);
+
+                constexpr uint32_t kGpuGenMask = (1u << 2u) | (1u << 3u) | (1u << 4u) | (1u << 5u);
+                const bool use_manuka = (resolver_ctx.frozen && smas02_index.is_open());
+                std::vector<std::pair<uint64_t, uint32_t>> img_slots;
+                if (use_manuka) {
+                    batch_resolver.begin_epoch(resolver_ctx);
+                    img_slots.reserve(ref_imgs.size());
+                }
+                for (uint64_t iid_ref : ref_imgs) {
+                    auto mit = img_metas.find(iid_ref);
+                    if (mit != img_metas.end()) {
+                        if ((mit->second.write_ops & kGpuGenMask) != 0u) ep.frozen_img_is_gpu_gen.insert(iid_ref);
+                        ep.frozen_legend_meta[iid_ref] = {(uint32_t)mit->second.fmt, mit->second.w, mit->second.h, mit->second.write_ops};
+                    }
+                    auto hit = img_content_hash.find(iid_ref);
+                    uint64_t chash = (hit != img_content_hash.end()) ? hit->second : 0ull;
+                    if (chash != 0ull) ep.frozen_img_content_hash[iid_ref] = chash;
+                    auto aidit = img_asset_id.find(iid_ref);
+                    if (aidit != img_asset_id.end()) ep.frozen_img_asset_id[iid_ref] = aidit->second;
+                    auto tagit = img_asset_tag.find(iid_ref);
+                    if (tagit != img_asset_tag.end()) ep.frozen_img_asset_tag[iid_ref] = tagit->second;
+                    if (use_manuka && chash != 0ull) {
+                        const uint64_t cver = (mit != img_metas.end()) ? static_cast<uint64_t>(mit->second.write_ops) : 0ull;
+                        uint32_t bslot = batch_resolver.intern_binding({iid_ref, cver, chash, static_cast<uint8_t>(SM_ASSET_FP_TEX_MIP_V2)});
+                        img_slots.emplace_back(iid_ref, bslot);
+                    }
+                }
+                if (use_manuka && !img_slots.empty() && batch_resolver.resolve_all(smas02_index)) {
+                    ep.manuka_unique_bindings = batch_resolver.unique_binding_count();
+                    for (const auto& is : img_slots) {
+                        const auto& rec = batch_resolver.resolved(is.second);
+                        if (rec.found) {
+                            SmAssetLookupTag t{};
+                            t.hit = true;
+                            t.unique_asset_id = rec.asset_revision_id;
+                            t.canonical_group_id = rec.canonical_group_id;
+                            t.canonical_group_hash = rec.canonical_group_hash;
+                            t.cand_count = rec.candidate_count;
+                            t.asset_evidence = static_cast<uint8_t>(rec.asset_evidence);
+                            t.group_evidence = static_cast<uint8_t>(rec.group_evidence);
+                            ep.frozen_img_asset_tag[is.first] = t;
+                            if (t.unique_asset_id != 0u) ep.frozen_img_asset_id[is.first] = t.unique_asset_id;
+                        }
+                    }
+                }
+            }
 
             if (seen_mq && !schedule_single_queue && WaitSemaphores && upload_sem) {
                 auto ticket = submit_mq_upload_cmd(record_asset_rb, /*wait_all_lanes=*/true);

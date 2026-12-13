@@ -33,6 +33,7 @@ public:
     bool sbt_empty() const noexcept { return sbt_remap_.empty(); }
     bool has_any() const noexcept { return !ranges_.empty() || !sbt_remap_.empty(); }
     size_t bda_count() const noexcept { return ranges_.size(); }
+    const std::vector<BdaRange>& ranges() const noexcept { return ranges_; }
 
     void set_sbt_handle_size(uint32_t sz) noexcept { sbt_handle_sz_ = sz; }
     uint32_t sbt_handle_size() const noexcept { return sbt_handle_sz_; }

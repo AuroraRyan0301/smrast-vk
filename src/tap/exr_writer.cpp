@@ -3,11 +3,114 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <dlfcn.h>
 #include <sstream>
 
 namespace smrast::tap {
 
 namespace {
+
+using CompressBoundFn = unsigned long (*)(unsigned long);
+using Compress2Fn = int (*)(uint8_t*, unsigned long*, const uint8_t*, unsigned long, int);
+using UncompressFn = int (*)(uint8_t*, unsigned long*, const uint8_t*, unsigned long);
+
+struct ZlibDyn {
+    void* handle = nullptr;
+    CompressBoundFn compressBound = nullptr;
+    Compress2Fn compress2 = nullptr;
+    UncompressFn uncompress = nullptr;
+    bool loaded = false;
+
+    ZlibDyn() {
+        const char* libs[] = {"libz.so.1", "libz.so", "libz.1.dylib", "libz.dylib"};
+        for (const char* name : libs) {
+            handle = dlopen(name, RTLD_LAZY | RTLD_LOCAL);
+            if (handle) break;
+        }
+        if (handle) {
+            compressBound = reinterpret_cast<CompressBoundFn>(dlsym(handle, "compressBound"));
+            compress2 = reinterpret_cast<Compress2Fn>(dlsym(handle, "compress2"));
+            uncompress = reinterpret_cast<UncompressFn>(dlsym(handle, "uncompress"));
+            loaded = (compressBound && compress2 && uncompress);
+        }
+    }
+};
+
+const ZlibDyn& get_zlib() noexcept {
+    static const ZlibDyn z;
+    return z;
+}
+
+// OpenEXR ImfZip exact forward transform: even/odd byte interleave + delta predictor.
+void exr_zip_apply_predictor(const uint8_t* raw, size_t n, std::vector<uint8_t>& tmp) {
+    tmp.resize(n);
+    if (n == 0u) return;
+    const size_t half = (n + 1u) / 2u;
+    size_t t1 = 0u;
+    size_t t2 = half;
+    for (size_t i = 0u; i < n; ++i) {
+        if ((i & 1u) == 0u) tmp[t1++] = raw[i];
+        else tmp[t2++] = raw[i];
+    }
+    for (size_t i = n - 1u; i >= 1u; --i) {
+        int d = static_cast<int>(tmp[i]) - static_cast<int>(tmp[i - 1u]) + 128;
+        tmp[i] = static_cast<uint8_t>(d & 0xFF);
+    }
+}
+
+// OpenEXR ImfZip exact inverse transform: reconstruct predictor + de-interleave even/odd bytes.
+void exr_zip_reconstruct(std::vector<uint8_t>& buf, std::vector<uint8_t>& out) {
+    const size_t n = buf.size();
+    out.resize(n);
+    if (n == 0u) return;
+    for (size_t i = 1u; i < n; ++i) {
+        int d = static_cast<int>(buf[i - 1u]) + static_cast<int>(buf[i]) - 128;
+        buf[i] = static_cast<uint8_t>(d & 0xFF);
+    }
+    const size_t half = (n + 1u) / 2u;
+    size_t t1 = 0u;
+    size_t t2 = half;
+    for (size_t i = 0u; i < n; ++i) {
+        if ((i & 1u) == 0u) out[i] = buf[t1++];
+        else out[i] = buf[t2++];
+    }
+}
+
+bool exr_zips_compress_scanline(const uint8_t* raw, size_t n,
+                                std::vector<uint8_t>& scratch_pred,
+                                std::vector<uint8_t>& out_chunk) {
+    const auto& z = get_zlib();
+    if (!z.loaded || n == 0u) return false;
+    exr_zip_apply_predictor(raw, n, scratch_pred);
+    unsigned long dst_len = z.compressBound(static_cast<unsigned long>(n));
+    out_chunk.resize(static_cast<size_t>(dst_len));
+    // Level 1 gives fast industrial write throughput while still achieving ~10x compression on ID/evidence masks.
+    int rc = z.compress2(out_chunk.data(), &dst_len, scratch_pred.data(), static_cast<unsigned long>(n), 1);
+    if (rc != 0 || dst_len >= n) {
+        // OpenEXR specification: if compressed size >= raw size, store raw bytes directly!
+        return false;
+    }
+    out_chunk.resize(static_cast<size_t>(dst_len));
+    return true;
+}
+
+bool exr_zips_decompress_scanline(const uint8_t* chunk, size_t chunk_len,
+                                  size_t expected_raw_len,
+                                  std::vector<uint8_t>& out_raw) {
+    if (chunk_len == expected_raw_len) {
+        out_raw.assign(chunk, chunk + chunk_len);
+        return true;
+    }
+    if (chunk_len > expected_raw_len) return false;
+    const auto& z = get_zlib();
+    if (!z.loaded) return false;
+    std::vector<uint8_t> inflated(expected_raw_len);
+    unsigned long dst_len = static_cast<unsigned long>(expected_raw_len);
+    int rc = z.uncompress(inflated.data(), &dst_len, chunk, static_cast<unsigned long>(chunk_len));
+    if (rc != 0 || dst_len != expected_raw_len) return false;
+    exr_zip_reconstruct(inflated, out_raw);
+    return true;
+}
 
 inline void push_u8(std::vector<uint8_t>& b, uint8_t v) { b.push_back(v); }
 inline void push_i32(std::vector<uint8_t>& b, int32_t v) {
@@ -15,9 +118,6 @@ inline void push_i32(std::vector<uint8_t>& b, int32_t v) {
 }
 inline void push_u32(std::vector<uint8_t>& b, uint32_t v) {
     uint8_t tmp[4]; std::memcpy(tmp, &v, 4); b.insert(b.end(), tmp, tmp + 4);
-}
-inline void push_u64(std::vector<uint8_t>& b, uint64_t v) {
-    uint8_t tmp[8]; std::memcpy(tmp, &v, 8); b.insert(b.end(), tmp, tmp + 8);
 }
 inline void push_f32(std::vector<uint8_t>& b, float v) {
     uint8_t tmp[4]; std::memcpy(tmp, &v, 4); b.insert(b.end(), tmp, tmp + 4);
@@ -97,6 +197,10 @@ std::string json_escape(const std::string& s) {
 }
 
 } // namespace
+
+bool exr_zips_available() noexcept {
+    return get_zlib().loaded;
+}
 
 uint32_t cryptomatte_murmurhash3_32(const void* data, size_t len, uint32_t seed) noexcept {
     const uint8_t* bytes = static_cast<const uint8_t*>(data);
@@ -282,7 +386,8 @@ bool encode_exr_multipart(const std::vector<ExrPart>& parts,
         push_u8(chlist, 0u); // end of chlist
         push_attr(out_bytes, "channels", "chlist", chlist);
         push_attr_i32(out_bytes, "chunkCount", static_cast<int32_t>(p.height));
-        push_attr_u8(out_bytes, "compression", "compression", 0u); // NO_COMPRESSION
+        const uint8_t comp_code = (p.compression == ExrCompression::ZIPS && get_zlib().loaded) ? 2u : 0u;
+        push_attr_u8(out_bytes, "compression", "compression", comp_code);
         push_attr_box2i(out_bytes, "dataWindow", 0, 0, static_cast<int32_t>(p.width) - 1, static_cast<int32_t>(p.height) - 1);
         push_attr_box2i(out_bytes, "displayWindow", 0, 0, static_cast<int32_t>(p.width) - 1, static_cast<int32_t>(p.height) - 1);
         push_attr_u8(out_bytes, "lineOrder", "lineOrder", 0u); // INCREASING_Y
@@ -306,20 +411,43 @@ bool encode_exr_multipart(const std::vector<ExrPart>& parts,
     }
 
     // 4. Write scanline chunks (multi-part chunk header: i32 part_number, i32 y, i32 pixel_data_size)
+    std::vector<uint8_t> raw_line;
+    std::vector<uint8_t> scratch_pred;
+    std::vector<uint8_t> comp_line;
     for (size_t pi = 0; pi < sparts.size(); ++pi) {
         const auto& sp = sparts[pi];
         const ExrPart& p = *sp.src;
+        const bool use_zips = (p.compression == ExrCompression::ZIPS && get_zlib().loaded);
+        if (use_zips) raw_line.resize(sp.row_bytes);
         for (uint32_t y = 0u; y < p.height; ++y) {
             const uint64_t chunk_off = static_cast<uint64_t>(out_bytes.size());
             std::memcpy(out_bytes.data() + offset_table_pos[pi] + static_cast<size_t>(y) * 8u, &chunk_off, 8u);
             push_i32(out_bytes, static_cast<int32_t>(pi));
             push_i32(out_bytes, static_cast<int32_t>(y));
-            push_i32(out_bytes, static_cast<int32_t>(sp.row_bytes));
-            for (const ExrChannel* c : sp.chans) {
-                const size_t bps = pixel_type_bytes(c->type);
-                const size_t line_bytes = static_cast<size_t>(p.width) * bps;
-                const uint8_t* src = c->data.data() + static_cast<size_t>(y) * line_bytes;
-                out_bytes.insert(out_bytes.end(), src, src + line_bytes);
+            if (use_zips) {
+                size_t off = 0u;
+                for (const ExrChannel* c : sp.chans) {
+                    const size_t bps = pixel_type_bytes(c->type);
+                    const size_t line_bytes = static_cast<size_t>(p.width) * bps;
+                    const uint8_t* src = c->data.data() + static_cast<size_t>(y) * line_bytes;
+                    std::memcpy(raw_line.data() + off, src, line_bytes);
+                    off += line_bytes;
+                }
+                if (exr_zips_compress_scanline(raw_line.data(), sp.row_bytes, scratch_pred, comp_line)) {
+                    push_i32(out_bytes, static_cast<int32_t>(comp_line.size()));
+                    out_bytes.insert(out_bytes.end(), comp_line.begin(), comp_line.end());
+                } else {
+                    push_i32(out_bytes, static_cast<int32_t>(sp.row_bytes));
+                    out_bytes.insert(out_bytes.end(), raw_line.begin(), raw_line.end());
+                }
+            } else {
+                push_i32(out_bytes, static_cast<int32_t>(sp.row_bytes));
+                for (const ExrChannel* c : sp.chans) {
+                    const size_t bps = pixel_type_bytes(c->type);
+                    const size_t line_bytes = static_cast<size_t>(p.width) * bps;
+                    const uint8_t* src = c->data.data() + static_cast<size_t>(y) * line_bytes;
+                    out_bytes.insert(out_bytes.end(), src, src + line_bytes);
+                }
             }
         }
     }
@@ -367,11 +495,21 @@ bool verify_exr_multipart(const uint8_t* data, size_t len, ExrVerifyInfo& out) {
         return false;
     }
 
-    std::vector<uint32_t> chunk_counts;
+    struct ParsedChannel {
+        std::string name;
+        ExrPixelType type = ExrPixelType::FLOAT;
+    };
+    struct ParsedPart {
+        std::string name;
+        uint32_t w = 0u, h = 0u, ccnt = 0u;
+        uint8_t comp = 0u;
+        size_t row_bytes = 0u;
+        std::vector<ParsedChannel> chans;
+    };
+    std::vector<ParsedPart> parsed_parts;
     while (pos < len) {
         if (data[pos] == 0u) { pos++; break; } // end of multi-part headers
-        std::string pname;
-        uint32_t pw = 0u, ph = 0u, nch = 0u, ccnt = 0u;
+        ParsedPart pp{};
         while (pos < len) {
             if (data[pos] == 0u) { pos++; break; }
             std::string aname, atype;
@@ -382,40 +520,59 @@ bool verify_exr_multipart(const uint8_t* data, size_t len, ExrVerifyInfo& out) {
             }
             const size_t astart = pos;
             if (aname == "name" && atype == "string") {
-                pname.assign(reinterpret_cast<const char*>(data + astart), static_cast<size_t>(asz));
+                pp.name.assign(reinterpret_cast<const char*>(data + astart), static_cast<size_t>(asz));
             } else if (atype == "string") {
                 out.all_string_attrs[aname] = std::string(reinterpret_cast<const char*>(data + astart), static_cast<size_t>(asz));
+            } else if (aname == "compression" && atype == "compression" && asz == 1) {
+                pp.comp = data[astart];
             } else if (aname == "dataWindow" && atype == "box2i" && asz == 16) {
                 int32_t b[4]; std::memcpy(b, data + astart, 16);
                 if (b[2] >= b[0] && b[3] >= b[1]) {
-                    pw = static_cast<uint32_t>(b[2] - b[0] + 1);
-                    ph = static_cast<uint32_t>(b[3] - b[1] + 1);
+                    pp.w = static_cast<uint32_t>(b[2] - b[0] + 1);
+                    pp.h = static_cast<uint32_t>(b[3] - b[1] + 1);
                 }
             } else if (aname == "chunkCount" && atype == "int" && asz == 4) {
                 int32_t c = 0; std::memcpy(&c, data + astart, 4);
-                if (c > 0) ccnt = static_cast<uint32_t>(c);
+                if (c > 0) pp.ccnt = static_cast<uint32_t>(c);
             } else if (aname == "channels" && atype == "chlist") {
                 size_t cp = astart;
-                while (cp < astart + static_cast<size_t>(asz) && data[cp] != 0u) {
-                    while (cp < astart + static_cast<size_t>(asz) && data[cp] != 0u) cp++;
-                    if (cp >= astart + static_cast<size_t>(asz)) { out.error_message = "truncated chlist"; return false; }
+                const size_t cend = astart + static_cast<size_t>(asz);
+                while (cp < cend && data[cp] != 0u) {
+                    const size_t nstart = cp;
+                    while (cp < cend && data[cp] != 0u) cp++;
+                    if (cp >= cend) { out.error_message = "truncated chlist"; return false; }
+                    std::string cname(reinterpret_cast<const char*>(data + nstart), cp - nstart);
                     cp++; // NUL
-                    if (cp + 16u > astart + static_cast<size_t>(asz)) { out.error_message = "truncated chlist entry"; return false; }
+                    if (cp + 16u > cend) { out.error_message = "truncated chlist entry"; return false; }
+                    int32_t ptype = 2;
+                    std::memcpy(&ptype, data + cp, 4u);
                     cp += 16u;
-                    nch++;
+                    ExrPixelType et = ExrPixelType::FLOAT;
+                    if (ptype == 0) et = ExrPixelType::UINT;
+                    else if (ptype == 1) et = ExrPixelType::HALF;
+                    else if (ptype == 2) et = ExrPixelType::FLOAT;
+                    else { out.error_message = "unsupported EXR pixel type"; return false; }
+                    pp.chans.push_back({std::move(cname), et});
                 }
             }
             pos = astart + static_cast<size_t>(asz);
         }
-        if (pname.empty() || pw == 0u || ph == 0u || nch == 0u) {
+        if (pp.name.empty() || pp.w == 0u || pp.h == 0u || pp.chans.empty()) {
             out.error_message = "incomplete EXR part header";
             return false;
         }
-        out.part_names.push_back(pname);
-        out.part_widths.push_back(pw);
-        out.part_heights.push_back(ph);
-        out.part_channel_counts.push_back(nch);
-        chunk_counts.push_back(ccnt ? ccnt : ph);
+        if (pp.comp != 0u && pp.comp != 2u) {
+            out.error_message = "unsupported EXR compression code: " + std::to_string(pp.comp);
+            return false;
+        }
+        for (const auto& c : pp.chans) pp.row_bytes += static_cast<size_t>(pp.w) * pixel_type_bytes(c.type);
+        if (pp.ccnt == 0u) pp.ccnt = pp.h;
+        out.part_names.push_back(pp.name);
+        out.part_widths.push_back(pp.w);
+        out.part_heights.push_back(pp.h);
+        out.part_channel_counts.push_back(static_cast<uint32_t>(pp.chans.size()));
+        out.part_compressions.push_back(pp.comp);
+        parsed_parts.push_back(std::move(pp));
     }
 
     if (out.part_names.empty()) {
@@ -423,9 +580,12 @@ bool verify_exr_multipart(const uint8_t* data, size_t len, ExrVerifyInfo& out) {
         return false;
     }
 
-    // Verify every chunk offset table entry points to a valid in-bounds chunk with matching part_number!
-    for (size_t pi = 0; pi < chunk_counts.size(); ++pi) {
-        for (uint32_t ci = 0; ci < chunk_counts[pi]; ++ci) {
+    // Verify every chunk offset table entry points to a valid in-bounds chunk with matching part_number,
+    // and verify ZIPS/NONE chunk payload size & decompression integrity.
+    std::vector<uint8_t> tmp_line;
+    for (size_t pi = 0; pi < parsed_parts.size(); ++pi) {
+        const auto& pp = parsed_parts[pi];
+        for (uint32_t ci = 0; ci < pp.ccnt; ++ci) {
             uint64_t off = 0u;
             if (!rd_u64(off)) { out.error_message = "truncated EXR chunk offset table"; return false; }
             if (off + 12u > len) { out.error_message = "EXR chunk offset out of bounds"; return false; }
@@ -433,13 +593,154 @@ bool verify_exr_multipart(const uint8_t* data, size_t len, ExrVerifyInfo& out) {
             std::memcpy(&pnum, data + off + 0u, 4u);
             std::memcpy(&y,    data + off + 4u, 4u);
             std::memcpy(&dsz,  data + off + 8u, 4u);
-            if (pnum != static_cast<int32_t>(pi) || dsz < 0 || off + 12u + static_cast<size_t>(dsz) > len) {
+            if (pnum != static_cast<int32_t>(pi) || y < 0 || static_cast<uint32_t>(y) >= pp.h ||
+                dsz < 0 || off + 12u + static_cast<size_t>(dsz) > len) {
                 out.error_message = "corrupt EXR chunk header or payload bounds";
                 return false;
+            }
+            if (pp.comp == 0u) {
+                if (static_cast<size_t>(dsz) != pp.row_bytes) {
+                    out.error_message = "uncompressed EXR scanline byte size mismatch";
+                    return false;
+                }
+            } else if (pp.comp == 2u) {
+                if (!exr_zips_decompress_scanline(data + off + 12u, static_cast<size_t>(dsz), pp.row_bytes, tmp_line)) {
+                    out.error_message = "corrupt ZIPS scanline payload";
+                    return false;
+                }
             }
         }
     }
     out.valid = true;
+    return true;
+}
+
+bool decode_exr_part_channel(const uint8_t* data,
+                             size_t len,
+                             const std::string& part_name,
+                             const std::string& channel_name,
+                             std::vector<uint8_t>& out_channel_bytes,
+                             std::string* err_out) {
+    out_channel_bytes.clear();
+    ExrVerifyInfo info{};
+    if (!verify_exr_multipart(data, len, info)) {
+        if (err_out) *err_out = info.error_message;
+        return false;
+    }
+    size_t pos = 8u;
+    auto rd_cstr = [&](std::string& s) -> bool {
+        s.clear();
+        while (pos < len) {
+            uint8_t ch = data[pos++];
+            if (ch == 0u) return true;
+            s.push_back(static_cast<char>(ch));
+        }
+        return false;
+    };
+    auto rd_i32 = [&](int32_t& v) -> bool {
+        if (pos + 4u > len) return false;
+        std::memcpy(&v, data + pos, 4u); pos += 4u; return true;
+    };
+    auto rd_u64 = [&](uint64_t& v) -> bool {
+        if (pos + 8u > len) return false;
+        std::memcpy(&v, data + pos, 8u); pos += 8u; return true;
+    };
+
+    struct DecPart {
+        std::string name;
+        uint32_t w = 0u, h = 0u, ccnt = 0u;
+        uint8_t comp = 0u;
+        size_t row_bytes = 0u;
+        std::vector<std::pair<std::string, ExrPixelType>> chans;
+    };
+    std::vector<DecPart> parts;
+    while (pos < len) {
+        if (data[pos] == 0u) { pos++; break; }
+        DecPart dp{};
+        while (pos < len) {
+            if (data[pos] == 0u) { pos++; break; }
+            std::string aname, atype;
+            int32_t asz = 0;
+            if (!rd_cstr(aname) || !rd_cstr(atype) || !rd_i32(asz)) return false;
+            const size_t astart = pos;
+            if (aname == "name" && atype == "string") {
+                dp.name.assign(reinterpret_cast<const char*>(data + astart), static_cast<size_t>(asz));
+            } else if (aname == "compression" && atype == "compression" && asz == 1) {
+                dp.comp = data[astart];
+            } else if (aname == "dataWindow" && atype == "box2i" && asz == 16) {
+                int32_t b[4]; std::memcpy(b, data + astart, 16);
+                dp.w = static_cast<uint32_t>(b[2] - b[0] + 1);
+                dp.h = static_cast<uint32_t>(b[3] - b[1] + 1);
+            } else if (aname == "chunkCount" && atype == "int" && asz == 4) {
+                int32_t c = 0; std::memcpy(&c, data + astart, 4);
+                dp.ccnt = static_cast<uint32_t>(c);
+            } else if (aname == "channels" && atype == "chlist") {
+                size_t cp = astart;
+                const size_t cend = astart + static_cast<size_t>(asz);
+                while (cp < cend && data[cp] != 0u) {
+                    const size_t ns = cp;
+                    while (cp < cend && data[cp] != 0u) cp++;
+                    std::string cn(reinterpret_cast<const char*>(data + ns), cp - ns);
+                    cp++;
+                    int32_t pt = 2; std::memcpy(&pt, data + cp, 4u);
+                    cp += 16u;
+                    ExrPixelType et = (pt == 0) ? ExrPixelType::UINT : ((pt == 1) ? ExrPixelType::HALF : ExrPixelType::FLOAT);
+                    dp.chans.push_back({std::move(cn), et});
+                }
+            }
+            pos = astart + static_cast<size_t>(asz);
+        }
+        for (const auto& c : dp.chans) dp.row_bytes += static_cast<size_t>(dp.w) * pixel_type_bytes(c.second);
+        if (dp.ccnt == 0u) dp.ccnt = dp.h;
+        parts.push_back(std::move(dp));
+    }
+
+    size_t target_pi = parts.size();
+    for (size_t pi = 0; pi < parts.size(); ++pi) {
+        if (parts[pi].name == part_name) { target_pi = pi; break; }
+    }
+    if (target_pi >= parts.size()) {
+        if (err_out) *err_out = "EXR part not found: " + part_name;
+        return false;
+    }
+    const auto& tp = parts[target_pi];
+    size_t ch_row_off = 0u, ch_row_len = 0u;
+    bool found_ch = false;
+    for (const auto& c : tp.chans) {
+        const size_t lb = static_cast<size_t>(tp.w) * pixel_type_bytes(c.second);
+        if (c.first == channel_name) {
+            ch_row_len = lb;
+            found_ch = true;
+            break;
+        }
+        ch_row_off += lb;
+    }
+    if (!found_ch) {
+        if (err_out) *err_out = "EXR channel not found: " + channel_name;
+        return false;
+    }
+
+    for (size_t pi = 0; pi < target_pi; ++pi) pos += static_cast<size_t>(parts[pi].ccnt) * 8u;
+    out_channel_bytes.resize(static_cast<size_t>(tp.h) * ch_row_len, 0u);
+    std::vector<uint8_t> raw_line;
+    for (uint32_t ci = 0; ci < tp.ccnt; ++ci) {
+        uint64_t off = 0u;
+        if (!rd_u64(off)) return false;
+        int32_t y = 0, dsz = 0;
+        std::memcpy(&y,   data + off + 4u, 4u);
+        std::memcpy(&dsz, data + off + 8u, 4u);
+        const uint8_t* line_ptr = nullptr;
+        if (tp.comp == 0u) {
+            line_ptr = data + off + 12u;
+        } else {
+            if (!exr_zips_decompress_scanline(data + off + 12u, static_cast<size_t>(dsz), tp.row_bytes, raw_line)) {
+                if (err_out) *err_out = "ZIPS decode failed";
+                return false;
+            }
+            line_ptr = raw_line.data();
+        }
+        std::memcpy(out_channel_bytes.data() + static_cast<size_t>(y) * ch_row_len, line_ptr + ch_row_off, ch_row_len);
+    }
     return true;
 }
 

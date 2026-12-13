@@ -58,6 +58,20 @@ struct TapBundleEmitInput {
     const uint32_t* pixel_asset_ids = nullptr;
     const uint32_t* pixel_group_ids = nullptr; // true SMAS02 canonical_group_id (NEVER aliased to asset_id!)
     const uint64_t* pixel_img_ids = nullptr;
+    // Optional per-pixel detailed evidence channels (Section 5.1 full 6-channel evidence part)
+    const uint8_t*  pixel_asset_ev_u8 = nullptr;
+    const uint8_t*  pixel_group_ev_u8 = nullptr;
+    const uint32_t* pixel_cand_cnt_u32 = nullptr;
+    // Optional independent-resolution beauty & geometry EXR parts (Section 5.1)
+    const float* beauty_rgba_f32 = nullptr;
+    uint32_t beauty_w = 0u;
+    uint32_t beauty_h = 0u;
+    std::string beauty_color_space = "linear_srgb";
+    const float* depth_f32 = nullptr;
+    uint32_t depth_w = 0u;
+    uint32_t depth_h = 0u;
+    bool depth_reversed_z = true;
+    bool exr_use_zips = true;
     SmReplayTapAssetResolveStats stats{};
 };
 
