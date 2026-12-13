@@ -181,7 +181,14 @@ $(BUILD_DIR)/fuzz_smcl_smas02_smoke: $(FUZZ_SRCS) | $(BUILD_DIR)
 fuzz-smoke: $(BUILD_DIR)/fuzz_smcl_smas02_smoke
 	ASAN_OPTIONS=detect_leaks=0 ./$(BUILD_DIR)/fuzz_smcl_smas02_smoke
 
-.PHONY: all icd tools bench test-unit test-unit-asan test-unit-tsan test-unit-noknobs fuzz-smoke clean
+DIRTY_DIFF_SRCS := tools/smrast_dirty_diff_test.cpp src/smrast_calllog.cpp src/smrast_trace_opt.cpp src/replay/zstd_pool.cpp src/trace/trace_scanner.cpp src/sync/sync_graph.cpp
+$(BUILD_DIR)/smrast_dirty_diff_test: $(DIRTY_DIFF_SRCS) include/smrast_calllog.h | $(BUILD_DIR)
+	$(CXX) -O2 -std=c++17 -DSMRAST_CALLLOG_STANDALONE_LAYER -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Iinclude $(DIRTY_DIFF_SRCS) -o $@ -ldl -lpthread
+
+test-dirty-backends: $(BUILD_DIR)/smrast_dirty_diff_test
+	./$(BUILD_DIR)/smrast_dirty_diff_test
+
+.PHONY: all icd tools bench test-unit test-unit-asan test-unit-tsan test-unit-noknobs fuzz-smoke test-dirty-backends clean
 
 clean:
 	rm -rf $(BUILD_DIR) bench/*.spv

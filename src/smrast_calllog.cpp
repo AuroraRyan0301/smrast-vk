@@ -1449,7 +1449,8 @@ static bool vma_supports_softdirty(uintptr_t addr) {
                 // Token-exact check for "pf" (VM_PFNMAP) or "io" (VM_IO)
                 char* tok = line + 8;
                 while (*tok) {
-                    while (*tok == ' ' || *tok == '\t') ++tok;
+                    while (*tok == ' ' || *tok == '\t' || *tok == '\n' || *tok == '\r') ++tok;
+                    if (!*tok) break;
                     char* end = tok;
                     while (*end && *end != ' ' && *end != '\t' && *end != '\n' && *end != '\r') ++end;
                     size_t len = (size_t)(end - tok);
@@ -1680,6 +1681,12 @@ static void harvest_uffd_wp_slab_locked(VkDeviceMemory mem, MappedRegion& r, std
             flush_changed_to_real(rem_lo, rem_hi);
             ranges.push_back({rem_lo, rem_hi});
         }
+    }
+    if (!sh.initialized && r.size > 0u) {
+        // First harvest on a newly mapped UFFD_WP slab: ensure any pre-existing non-zero
+        // contents present before UFFDIO_WRITEPROTECT was armed are captured into shadow once.
+        ranges.clear();
+        ranges.push_back({0u, static_cast<size_t>(r.size)});
     }
     if (!ranges.empty()) {
         scan_mapped_ranges_locked(mem, r, ranges, sink);
