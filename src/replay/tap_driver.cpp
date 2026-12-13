@@ -1131,6 +1131,7 @@ bool VkReplayEngine::harvest_pending_tap_epoch(uint32_t slot) {
     bin.width = ep.w;
     bin.height = ep.h;
     bin.export_previews = tap_cfg.export_previews;
+    bin.export_format = static_cast<smrast::tap::TapExportFormat>(tap_cfg.export_format);
     bin.backend = smrast::tap::detect_visibility_backend(active_icd_path, active_device_name);
     bin.icd_path = active_icd_path;
     bin.device_name = active_device_name;

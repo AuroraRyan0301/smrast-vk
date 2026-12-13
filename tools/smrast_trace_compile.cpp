@@ -61,6 +61,12 @@ int main(int argc, char** argv) {
             opts.zstd_level = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--max-frames") == 0 && i + 1 < argc) {
             opts.max_frames = strtoull(argv[++i], nullptr, 10);
+        } else if (strcmp(argv[i], "--hermetic-pool") == 0 && i + 1 < argc) {
+            const char* m = argv[++i];
+            if (strcmp(m, "hardlink") == 0) opts.pool_closure = SmPoolClosureMode::Hardlink;
+            else if (strcmp(m, "copy") == 0) opts.pool_closure = SmPoolClosureMode::Copy;
+            else if (strcmp(m, "symlink") == 0) opts.pool_closure = SmPoolClosureMode::Symlink;
+            else { fprintf(stderr, "Unknown --hermetic-pool mode: %s (expected hardlink|copy|symlink)\n", m); return 1; }
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             print_usage(argv[0]);
             return 0;

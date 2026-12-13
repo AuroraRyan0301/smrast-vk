@@ -17,6 +17,7 @@ struct SmclWireCallbacks {
 
     // Optional hooks — override only what the consumer cares about!
     virtual void on_record(uint8_t /*op*/) {}
+    virtual void on_alloc_mem(uint64_t /*mem*/, uint64_t /*size*/, uint32_t /*host_visible*/) {}
     virtual void on_pool_ref(const char* /*ext*/, uint64_t /*h0*/, uint64_t /*h1*/) {}
     virtual void on_pool_mem_ref(uint64_t /*mem*/, uint64_t /*off*/, uint64_t /*len*/,
                                  uint64_t /*h0*/, uint64_t /*h1*/, const char* /*ext*/) {}

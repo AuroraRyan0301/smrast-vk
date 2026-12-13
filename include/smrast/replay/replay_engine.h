@@ -23,6 +23,7 @@
 #include "smrast/replay/resource_version.h"
 #include "smrast/replay/bda_relocator.h"
 #include "smrast/replay/image_layout_tracker.h"
+#include "smrast/replay/checkpoint.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1278,6 +1279,9 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     bool exec_stream(Cursor& c, const std::string& pool_dir, const ZstdDec& zstd,
                      const std::string& render_out, uint64_t fid, size_t& rendered_cnt, uint64_t dump_from = 0,
                      const std::unordered_set<uint64_t>* dump_set = nullptr, double* out_dump_ms = nullptr);
+
+    bool export_gop_checkpoint(const std::string& path, uint64_t fid, std::string* err_out = nullptr);
+    bool restore_gop_checkpoint(const std::string& path, uint64_t& out_fid, std::string* err_out = nullptr);
 };
 
 } // namespace smrast::replay

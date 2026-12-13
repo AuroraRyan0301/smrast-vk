@@ -294,6 +294,12 @@ bool sm_scan_and_rewrite_cb_blob(
     const std::unordered_map<uint64_t, uint64_t>* ds_remap,
     std::vector<uint8_t>* out_rewritten);
 
+enum class SmPoolClosureMode : uint8_t {
+    Hardlink = 0u, // Hermetic hardlink closure (automatic copy fallback on EXDEV)
+    Copy     = 1u, // Full standalone byte copy closure
+    Symlink  = 2u, // Legacy symlink (non-hermetic, opt-in only)
+};
+
 // Full offline directory compiler options & stats
 struct SmTraceCompileOptions {
     std::string src_dir;
@@ -311,6 +317,7 @@ struct SmTraceCompileOptions {
     int zstd_long_log = 27;             // Zstd LDM windowLog (27 = 128 MB, 28 = 256 MB, 0 = disable LDM)
     int zstd_level = 3;
     uint64_t max_frames = 0; // 0 = all frames
+    SmPoolClosureMode pool_closure = SmPoolClosureMode::Hardlink;
 };
 
 struct SmTraceCompileStats {

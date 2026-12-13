@@ -23,9 +23,12 @@
 #include "smrast/tap/visibility_provider.h"
 #include "smrast/tap/async_writer.h"
 #include "smrast/tap/output_pipeline.h"
+#include "smrast/tap/exr_writer.h"
 #include "smrast/replay/bda_relocator.h"
 #include "smrast/replay/image_layout_tracker.h"
+#include "smrast/replay/checkpoint.h"
 #include "smrast/asset/smas02_reader.h"
+#include "smrast/asset/resolver_context.h"
 
 #include <array>
 #include <atomic>
@@ -3968,5 +3971,135 @@ TEST_CASE("Section 5.6: Layered libraries (FrameIR, RetirementQueue, Capture) & 
     SUBCASE("libsmrast_capture linked directly into unit/sanitizer suites") {
         auto st = sm_calllog_session_state();
         CHECK(st == SmCaptureSessionState::Uninitialized);
+    }
+}
+
+TEST_CASE("Phase 6 (Sections 5.1, 5.2, 5.5): OpenEXR Multi-Part + Cryptomatte, USD Resolver, & SMCK01 Checkpoints") {
+    SUBCASE("Section 5.1: OpenEXR 2.0 Multi-Part mixed resolution + Cryptomatte 1.2 roundtrip") {
+        // Part 0: beauty (8x6 FLOAT RGBA)
+        smrast::tap::ExrPart beauty{};
+        beauty.name = "beauty";
+        beauty.width = 8u; beauty.height = 6u;
+        for (const char* cn : {"R", "G", "B", "A"}) {
+            smrast::tap::ExrChannel ch{cn, smrast::tap::ExrPixelType::FLOAT, {}};
+            ch.data.resize(8u * 6u * 4u, 0u);
+            beauty.channels.push_back(std::move(ch));
+        }
+        // Part 1: identity (4x4 UINT32 — intentionally different resolution to verify multi-part independence!)
+        smrast::tap::ExrPart ident{};
+        ident.name = "identity";
+        ident.width = 4u; ident.height = 4u;
+        {
+            smrast::tap::ExrChannel ch{"draw_id", smrast::tap::ExrPixelType::UINT, {}};
+            ch.data.resize(4u * 4u * 4u, 0u);
+            uint32_t v = 77u;
+            std::memcpy(ch.data.data(), &v, 4u);
+            ident.channels.push_back(std::move(ch));
+        }
+        // Part 2: Cryptomatte 1.2 ("crypto_asset")
+        std::vector<uint64_t> aid(16u, 0u);
+        aid[0] = 0x1111ull; aid[5] = 0x2222ull;
+        std::map<uint64_t, std::string> names{{0x1111ull, "Char/Hero/Body"}, {0x2222ull, "Env/Kyoto/Lantern"}};
+        auto crypto = smrast::tap::build_cryptomatte_part("crypto_asset", 4u, 4u, aid.data(), names);
+
+        std::vector<uint8_t> exr;
+        std::string err;
+        REQUIRE(smrast::tap::encode_exr_multipart({beauty, ident, crypto}, exr, &err));
+        CHECK(exr.size() > 256u);
+
+        smrast::tap::ExrVerifyInfo vi{};
+        REQUIRE(smrast::tap::verify_exr_multipart(exr.data(), exr.size(), vi));
+        CHECK(vi.valid);
+        CHECK(vi.is_multipart);
+        REQUIRE_EQ(vi.part_names.size(), 3u);
+        CHECK_EQ(vi.part_names[0], "beauty");
+        CHECK_EQ(vi.part_widths[0], 8u);
+        CHECK_EQ(vi.part_names[1], "identity");
+        CHECK_EQ(vi.part_widths[1], 4u);
+        CHECK_EQ(vi.part_names[2], "crypto_asset");
+        const std::string h7 = smrast::tap::cryptomatte_hash_hex7("crypto_asset");
+        CHECK_EQ(vi.all_string_attrs["cryptomatte/" + h7 + "/hash"], "MurmurHash3_32");
+        CHECK_EQ(vi.all_string_attrs["cryptomatte/" + h7 + "/conversion"], "uint32_to_float32");
+        CHECK(vi.all_string_attrs["cryptomatte/" + h7 + "/manifest"].find("Char/Hero/Body") != std::string::npos);
+
+        // Cryptomatte float IDs must never be NaN or Inf
+        uint32_t h_nan_exp = 0x7F800001u;
+        float cf = smrast::tap::cryptomatte_hash_to_float(h_nan_exp);
+        CHECK(std::isfinite(cf));
+
+        // Truncated EXR must fail closed!
+        smrast::tap::ExrVerifyInfo bad{};
+        CHECK_FALSE(smrast::tap::verify_exr_multipart(exr.data(), exr.size() / 2u, bad));
+    }
+
+    SUBCASE("Section 5.2: USD ResolverContext rejects floating URIs & Manuka BatchAssetResolver deduplicates") {
+        CHECK_FALSE(smrast::asset::ResolverContext::is_pinned_uri("db://acu/latest"));
+        CHECK_FALSE(smrast::asset::ResolverContext::is_pinned_uri("smas02:latest"));
+        CHECK_FALSE(smrast::asset::ResolverContext::is_pinned_uri("asset@head"));
+        CHECK(smrast::asset::ResolverContext::is_pinned_uri("cas://sha256/0123456789abcdef"));
+
+        smrast::asset::ResolverContext ctx{};
+        smrast::asset::Smas02MmapIndex unopened{};
+        std::string err;
+        CHECK_FALSE(ctx.freeze_from_smas02("cas://sha256/abc", unopened, &err));
+
+        // BatchAssetResolver deduplicates repeated (binding, version) interns cleanly
+        smrast::asset::BatchAssetResolver br;
+        smrast::asset::ResolverContext dummy{};
+        br.begin_epoch(dummy);
+        uint32_t s0 = br.intern_binding({100ull, 1ull, 0xAAAAull, 1u});
+        uint32_t s1 = br.intern_binding({100ull, 1ull, 0xAAAAull, 1u});
+        uint32_t s2 = br.intern_binding({100ull, 2ull, 0xBBBBull, 1u});
+        CHECK_EQ(s0, s1);
+        CHECK(s0 != s2);
+        CHECK_EQ(br.unique_binding_count(), 2u);
+        CHECK_EQ(br.total_intern_requests(), 3u);
+        CHECK_FALSE(br.resolve_all(unopened, &err)); // unfrozen context rejected fail-closed!
+    }
+
+    SUBCASE("Section 5.5: SMCK01 GOP checkpoint atomic save, bit-exact load & SHA-256 tamper rejection") {
+        char tmpl[] = "/tmp/smrast_ckpt_test_XXXXXX";
+        char* td = mkdtemp(tmpl);
+        REQUIRE(td != nullptr);
+        const std::string cpath = std::string(td) + "/gop_f000032.smck";
+
+        smrast::replay::ReplayCheckpoint in{};
+        in.frame_id = 32u;
+        in.generation = 7u;
+        in.trace_digest_sha256 = "deadbeefcafebabe";
+        in.memories.push_back({0x1000ull, 2u, 1u, {0x11, 0x22, 0x33, 0x44, 0x55}});
+        in.bda_relocs.push_back({0xe04a200000ull, 8388608ull, 0x156250000ull});
+        in.image_layouts.push_back({0x2000ull, 0u, 0u, 5u});
+        in.timeline_sems.push_back({0ull, 99ull});
+
+        std::string err;
+        REQUIRE(smrast::replay::save_replay_checkpoint(cpath, in, &err));
+        CHECK_EQ(in.checkpoint_sha256_hex.size(), 64u);
+
+        smrast::replay::ReplayCheckpoint out{};
+        REQUIRE(smrast::replay::load_replay_checkpoint(cpath, out, &err));
+        CHECK_EQ(out.frame_id, 32u);
+        CHECK_EQ(out.generation, 7u);
+        CHECK_EQ(out.checkpoint_sha256_hex, in.checkpoint_sha256_hex);
+        REQUIRE_EQ(out.memories.size(), 1u);
+        CHECK(out.memories[0].bytes == in.memories[0].bytes);
+        REQUIRE_EQ(out.bda_relocs.size(), 1u);
+        CHECK_EQ(out.bda_relocs[0].live_bda, 0x156250000ull);
+
+        // Flip 1 byte in payload -> SHA-256 integrity seal MUST reject!
+        FILE* f = std::fopen(cpath.c_str(), "r+b");
+        REQUIRE(f != nullptr);
+        std::fseek(f, 20, SEEK_SET);
+        int ch = std::fgetc(f);
+        std::fseek(f, 20, SEEK_SET);
+        std::fputc(ch ^ 0xFF, f);
+        std::fclose(f);
+
+        smrast::replay::ReplayCheckpoint bad{};
+        CHECK_FALSE(smrast::replay::load_replay_checkpoint(cpath, bad, &err));
+        CHECK(err.find("SHA-256") != std::string::npos);
+
+        std::remove(cpath.c_str());
+        rmdir(td);
     }
 }

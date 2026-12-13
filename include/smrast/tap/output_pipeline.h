@@ -29,12 +29,19 @@ struct ImageLegendMeta {
     uint32_t write_ops = 0;
 };
 
+enum class TapExportFormat : uint8_t {
+    V2   = 0u,
+    EXR  = 1u,
+    BOTH = 2u,
+};
+
 struct TapBundleEmitInput {
     std::string out_dir;
     uint64_t frame_id = 0;
     uint32_t width = 0;
     uint32_t height = 0;
     bool export_previews = true;
+    TapExportFormat export_format = TapExportFormat::V2;
 
     std::string backend;
     std::string icd_path;

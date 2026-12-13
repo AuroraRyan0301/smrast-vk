@@ -152,7 +152,28 @@ struct VkDeviceCtx {
 #ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
     SM_DECL_VK(CreateMicromapEXT); SM_DECL_VK(DestroyMicromapEXT); SM_DECL_VK(CmdBuildMicromapsEXT);
 #endif
+#ifdef VK_EXT_DEBUG_UTILS_EXTENSION_NAME
+    SM_DECL_VK(CmdBeginDebugUtilsLabelEXT); SM_DECL_VK(CmdEndDebugUtilsLabelEXT);
+#endif
 #undef SM_DECL_VK
+
+    inline void debug_label_begin(VkCommandBuffer cb, const char* label, float r = 0.2f, float g = 0.7f, float b = 1.0f) const {
+#ifdef VK_EXT_DEBUG_UTILS_EXTENSION_NAME
+        if (CmdBeginDebugUtilsLabelEXT && cb && label) {
+            VkDebugUtilsLabelEXT info{VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT, nullptr, label, {r, g, b, 1.0f}};
+            CmdBeginDebugUtilsLabelEXT(cb, &info);
+        }
+#else
+        (void)cb; (void)label; (void)r; (void)g; (void)b;
+#endif
+    }
+    inline void debug_label_end(VkCommandBuffer cb) const {
+#ifdef VK_EXT_DEBUG_UTILS_EXTENSION_NAME
+        if (CmdEndDebugUtilsLabelEXT && cb) CmdEndDebugUtilsLabelEXT(cb);
+#else
+        (void)cb;
+#endif
+    }
 
     uint32_t find_mem_type(uint32_t bits, VkMemoryPropertyFlags req) const;
     uint32_t find_mem_type_readback(uint32_t bits) const;

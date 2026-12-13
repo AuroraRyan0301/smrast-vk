@@ -2061,7 +2061,9 @@ bool VkReplayEngine::dump_present_ppm(uint64_t rec_img, uint32_t w, uint32_t h, 
         ResetCommandBuffer(aux_cb, 0);
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
         BeginCommandBuffer(aux_cb, &bi);
+        debug_label_begin(aux_cb, "smrast/present_readback", 0.2f, 0.9f, 0.4f);
         record_readback(aux_cb);
+        debug_label_end(aux_cb);
         EndCommandBuffer(aux_cb);
         if (submit_aux_cb_wait(q) != VK_SUCCESS) return false;
     }
@@ -2075,6 +2077,49 @@ bool VkReplayEngine::dump_present_ppm(uint64_t rec_img, uint32_t w, uint32_t h, 
     const size_t copy_bytes = (size_t)bytes;
     std::vector<uint8_t> raw_copy(p, p + copy_bytes);
     tap_writer.enqueue_ppm_from_rgba(out_path, w, h, (uint32_t)fmt, std::move(raw_copy));
+    return true;
+}
+
+bool VkReplayEngine::export_gop_checkpoint(const std::string& path, uint64_t fid, std::string* err_out) {
+    if (!drain_all_gpu()) {
+        if (err_out) *err_out = "drain_all_gpu failed before checkpoint export";
+        return false;
+    }
+    ReplayCheckpoint ckpt{};
+    ckpt.frame_id = fid;
+    ckpt.generation = 1u;
+    ckpt.trace_digest_sha256 = active_trace_dir;
+    std::vector<uint64_t> sorted_mids;
+    sorted_mids.reserve(mem_shadows.size());
+    for (const auto& kv : mem_shadows) sorted_mids.push_back(kv.first);
+    std::sort(sorted_mids.begin(), sorted_mids.end());
+    for (uint64_t mid : sorted_mids) {
+        const auto& bytes = mem_shadows[mid];
+        CheckpointMemEntry ent{};
+        ent.mem_id = mid;
+        ent.bytes = bytes;
+        ckpt.memories.push_back(std::move(ent));
+    }
+    for (uint8_t l = 0; l < 3u; ++l) {
+        ckpt.timeline_sems.push_back({static_cast<uint64_t>(l), lane_done_val[l]});
+    }
+    ckpt.timeline_sems.push_back({3ull, upload_sem_val});
+    return save_replay_checkpoint(path, ckpt, err_out);
+}
+
+bool VkReplayEngine::restore_gop_checkpoint(const std::string& path, uint64_t& out_fid, std::string* err_out) {
+    ReplayCheckpoint ckpt{};
+    if (!load_replay_checkpoint(path, ckpt, err_out)) return false;
+    if (!drain_all_gpu()) {
+        if (err_out) *err_out = "drain_all_gpu failed before checkpoint restore";
+        return false;
+    }
+    for (const auto& ent : ckpt.memories) {
+        if (!ent.bytes.empty() && mems.count(ent.mem_id)) {
+            apply_host_mem_write(ent.mem_id, 0u, ent.bytes.data(), ent.bytes.size());
+        }
+    }
+    out_fid = ckpt.frame_id;
     return true;
 }
 

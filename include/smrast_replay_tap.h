@@ -71,6 +71,7 @@ struct SmReplayTapConfig {
     uint32_t roi_min_pct = 60u; // percentage of draw's pixels inside ROI+foreground depth
 
     bool export_previews = true;
+    uint8_t export_format = 0u; // 0 = v2 raw planes, 1 = OpenEXR Multi-Part+Cryptomatte, 2 = both
 
     // Track B: Universal O(1) Asset-Side Path & Semantic Index (SMAS01)
     std::string asset_index_path;

@@ -42,6 +42,9 @@ int main(int argc, char** argv) {
     bool validate_sync_graph_cli = false;
     std::string schedule_mode_cli = "native"; // native | single-queue | auto
     uint32_t gpu_index = 0;
+    std::string save_ckpt_path;
+    std::string load_ckpt_path;
+    uint64_t ckpt_frame_id = UINT64_MAX;
     uint64_t max_frames = 0, dump_from = 0, bench_lo = 0, bench_hi = 0;
     std::unordered_set<uint64_t> dump_set;
     for (int i = 2; i < argc; ++i) {
@@ -145,6 +148,19 @@ int main(int argc, char** argv) {
         }
         else if (strcmp(argv[i], "--tap-no-propagate-mesh") == 0) { tap_cfg.hide_propagate_mesh = false; }
         else if (strcmp(argv[i], "--tap-no-preview") == 0) { tap_cfg.export_previews = false; }
+        else if (strcmp(argv[i], "--tap-format") == 0 && i + 1 < argc) {
+            std::string fm = argv[++i];
+            if (fm == "v2") tap_cfg.export_format = 0u;
+            else if (fm == "exr") tap_cfg.export_format = 1u;
+            else if (fm == "both") tap_cfg.export_format = 2u;
+            else {
+                fprintf(stderr, "[smrast_replay] ERROR: unknown --tap-format '%s' (expected v2|exr|both)\n", fm.c_str());
+                return 2;
+            }
+        }
+        else if (strcmp(argv[i], "--save-checkpoint") == 0 && i + 1 < argc) { save_ckpt_path = argv[++i]; }
+        else if (strcmp(argv[i], "--checkpoint-frame") == 0 && i + 1 < argc) { ckpt_frame_id = strtoull(argv[++i], nullptr, 10); }
+        else if (strcmp(argv[i], "--load-checkpoint") == 0 && i + 1 < argc) { load_ckpt_path = argv[++i]; }
     }
 
     ZstdDec zstd;
@@ -287,6 +303,20 @@ int main(int argc, char** argv) {
                init_chunk_files.size(), eng.mems.size(), eng.bufs.size(), eng.imgs.size(), eng.views.size(), eng.mods.size(), eng.pipes.size(), eng.dss.size());
         fflush(stdout);
 
+        uint64_t ckpt_skip_until_fid = UINT64_MAX;
+        if (!load_ckpt_path.empty()) {
+            std::string lerr;
+            uint64_t cfid = 0u;
+            if (!eng.restore_gop_checkpoint(load_ckpt_path, cfid, &lerr)) {
+                fprintf(stderr, "[smrast_replay] ERROR: --load-checkpoint %s failed: %s\n",
+                        load_ckpt_path.c_str(), lerr.c_str());
+                return 3;
+            }
+            ckpt_skip_until_fid = cfid;
+            printf("[smrast_replay] Restored GOP checkpoint at fid=%llu from %s (resuming at fid > %llu)\n",
+                   (unsigned long long)cfid, load_ckpt_path.c_str(), (unsigned long long)cfid);
+        }
+
         std::unique_ptr<FramePrefetcher> prefetcher;
         std::unique_ptr<GopPrefetcher> gop_prefetcher;
         if (!sync_mode) {
@@ -378,6 +408,9 @@ int main(int argc, char** argv) {
                 if (eng.strict_replay) break;
                 continue;
             }
+            if (ckpt_skip_until_fid != UINT64_MAX && fid <= ckpt_skip_until_fid) {
+                continue;
+            }
 
             if (!bench_started && bench_hi >= bench_lo && bench_hi > 0 && fid >= bench_lo && fid <= bench_hi) {
                 // Drain prior frames cleanly before starting bench wall clock so timing is 100% honest!
@@ -425,6 +458,17 @@ int main(int argc, char** argv) {
             if (eng.device_lost) {
                 fprintf(stderr, "[smrast_replay] ABORTING: VK_ERROR_DEVICE_LOST at fid=%llu\n", (unsigned long long)fid);
                 break;
+            }
+            if (!save_ckpt_path.empty() && fid == ckpt_frame_id) {
+                std::string cerr;
+                if (!eng.export_gop_checkpoint(save_ckpt_path, fid, &cerr)) {
+                    fprintf(stderr, "[smrast_replay] ERROR: export_gop_checkpoint(%s) failed: %s\n",
+                            save_ckpt_path.c_str(), cerr.c_str());
+                    if (eng.strict_replay) return 3;
+                } else {
+                    printf("[smrast_replay] Saved GOP checkpoint at fid=%llu -> %s\n",
+                           (unsigned long long)fid, save_ckpt_path.c_str());
+                }
             }
             if (fi == 1 || (fi % 50) == 0) {
                 printf("[smrast_replay --render] Progress: %zu/%zu frames (fid=%llu, pipes=%llu/%llu, mems=%zu, bda_exact=%llu, bda_reloc=%llu, rendered=%zu)\n",

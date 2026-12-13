@@ -3,6 +3,9 @@
 #include "smrast_seccmd.h"
 #include "smrast/sync/sync_graph.h"
 #include "smrast/trace/trace_scanner.h"
+#include "smrast/common/checked_math.h"
+#include <errno.h>
+#include <sstream>
 
 static_assert(SMCL_OP_UPLOAD_BATCH_CODE == SMCL_OP_UPLOAD_BATCH, "upload batch opcode mismatch");
 static_assert(SMCL_OP_FRAME_PIPELINE_HINT_CODE == SMCL_OP_FRAME_PIPELINE_HINT, "pipeline hint opcode mismatch");
@@ -1670,6 +1673,83 @@ struct TraceCompileState {
     }
 };
 
+static bool copy_file_exact(const std::string& src, const std::string& dst) {
+    FILE* in = fopen(src.c_str(), "rb");
+    if (!in) return false;
+    std::string tmp = dst + ".tmp";
+    FILE* out = fopen(tmp.c_str(), "wb");
+    if (!out) { fclose(in); return false; }
+    uint8_t buf[65536];
+    bool ok = true;
+    while (true) {
+        size_t n = fread(buf, 1, sizeof(buf), in);
+        if (n > 0 && fwrite(buf, 1, n, out) != n) { ok = false; break; }
+        if (n < sizeof(buf)) { if (ferror(in)) ok = false; break; }
+    }
+    fclose(in);
+    if (fclose(out) != 0) ok = false;
+    if (!ok) { unlink(tmp.c_str()); return false; }
+    if (rename(tmp.c_str(), dst.c_str()) != 0) { unlink(tmp.c_str()); return false; }
+    return true;
+}
+
+static bool materialize_dir_closure(const std::string& src_dir,
+                                    const std::string& dst_dir,
+                                    SmPoolClosureMode mode,
+                                    uint64_t& out_files) {
+    struct stat st{};
+    if (stat(src_dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return true;
+    if (mode == SmPoolClosureMode::Symlink) {
+        make_symlink_if_exists(src_dir, dst_dir);
+        return true;
+    }
+    mkdir(dst_dir.c_str(), 0755);
+    DIR* d = opendir(src_dir.c_str());
+    if (!d) return false;
+    bool ok = true;
+    while (auto* e = readdir(d)) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+        std::string sp = src_dir + "/" + e->d_name;
+        std::string dp = dst_dir + "/" + e->d_name;
+        struct stat est{};
+        if (stat(sp.c_str(), &est) != 0) continue;
+        if (S_ISDIR(est.st_mode)) {
+            if (!materialize_dir_closure(sp, dp, mode, out_files)) ok = false;
+        } else if (S_ISREG(est.st_mode)) {
+            unlink(dp.c_str());
+            if (mode == SmPoolClosureMode::Hardlink) {
+                if (link(sp.c_str(), dp.c_str()) != 0) {
+                    if (!copy_file_exact(sp, dp)) ok = false;
+                }
+            } else {
+                if (!copy_file_exact(sp, dp)) ok = false;
+            }
+            out_files++;
+        }
+    }
+    closedir(d);
+    return ok;
+}
+
+static bool sha256_file_hex(const std::string& path, uint64_t& out_bytes, std::string& out_hex) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    std::vector<uint8_t> buf;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    if (sz < 0) { fclose(f); return false; }
+    fseek(f, 0, SEEK_SET);
+    buf.resize(static_cast<size_t>(sz));
+    if (sz > 0 && fread(buf.data(), 1, static_cast<size_t>(sz), f) != static_cast<size_t>(sz)) {
+        fclose(f);
+        return false;
+    }
+    fclose(f);
+    out_bytes = static_cast<uint64_t>(sz);
+    out_hex = smrast::common::sha256_hex(smrast::common::sha256_bytes(buf.data(), buf.size()));
+    return true;
+}
+
 } // namespace
 
 bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats& out_stats) {
@@ -1689,7 +1769,11 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
     st.pool_compiled_dir = opts.dst_dir + "/pool_compiled";
 
     mkdir(opts.dst_dir.c_str(), 0755);
-    make_symlink_if_exists(src_abs + "/pool", opts.dst_dir + "/pool");
+    uint64_t pool_blobs_materialized = 0u;
+    if (!materialize_dir_closure(src_abs + "/pool", opts.dst_dir + "/pool", opts.pool_closure, pool_blobs_materialized)) {
+        fprintf(stderr, "[smrast_trace_compile] ERROR: failed materializing hermetic pool closure\n");
+        return false;
+    }
     make_symlink_if_exists(src_abs + "/live_frames", opts.dst_dir + "/live_frames");
     copy_file_bytes(src_abs + "/app_info.json", opts.dst_dir + "/app_info.json");
     copy_file_bytes(src_abs + "/appinfo.txt", opts.dst_dir + "/appinfo.txt");
@@ -1968,6 +2052,74 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
         fprintf(stderr, "[smrast_trace_compile] ERROR: --flatten-single-queue fail-closed: %llu submits could not be flattened cleanly\n",
                 (unsigned long long)st.submits_unflattened);
         return false;
+    }
+
+    // Section 5.3: Emit hermetic trace_manifest.json with SHA-256 digests and pass witnesses
+    {
+        std::vector<std::string> art_files;
+        if (DIR* dd = opendir(opts.dst_dir.c_str())) {
+            while (auto* e = readdir(dd)) {
+                std::string nm = e->d_name;
+                if ((nm.rfind("init", 0) == 0 || nm.rfind("f", 0) == 0 || nm.rfind("g", 0) == 0) &&
+                    (nm.find(".smcl") != std::string::npos || nm.find(".smgp") != std::string::npos)) {
+                    art_files.push_back(nm);
+                }
+            }
+            closedir(dd);
+        }
+        std::sort(art_files.begin(), art_files.end());
+        const char* mode_s = (opts.pool_closure == SmPoolClosureMode::Hardlink) ? "hardlink"
+                           : (opts.pool_closure == SmPoolClosureMode::Copy)     ? "copy" : "symlink";
+        std::ostringstream mj;
+        mj << "{\n"
+           << "  \"schema_version\": 1,\n"
+           << "  \"pool_closure_mode\": \"" << mode_s << "\",\n"
+           << "  \"pool_blobs_materialized\": " << pool_blobs_materialized << ",\n"
+           << "  \"compiler_options\": {\n"
+           << "    \"optimize_mem\": " << (opts.optimize_mem ? "true" : "false") << ",\n"
+           << "    \"adaptive_xor\": " << (opts.adaptive_xor ? "true" : "false") << ",\n"
+           << "    \"optimize_copy_ds\": " << (opts.optimize_copy_ds ? "true" : "false") << ",\n"
+           << "    \"prune_dead_objects\": " << (opts.prune_dead_objects ? "true" : "false") << ",\n"
+           << "    \"rename_ds_pingpong\": " << (opts.rename_ds_pingpong ? "true" : "false") << ",\n"
+           << "    \"flatten_single_queue\": " << (opts.flatten_single_queue ? "true" : "false") << ",\n"
+           << "    \"gop_size\": " << opts.gop_size << ",\n"
+           << "    \"zstd_level\": " << opts.zstd_level << "\n"
+           << "  },\n"
+           << "  \"pass_witness\": {\n"
+           << "    \"frames_compiled\": " << out_stats.frames_compiled << ",\n"
+           << "    \"mem_writes_in\": " << out_stats.mem_writes_in << ",\n"
+           << "    \"upload_batches_out\": " << out_stats.upload_batches_out << ",\n"
+           << "    \"copy_ds_entries_in\": " << out_stats.copy_ds_entries_in << ",\n"
+           << "    \"copy_ds_entries_out\": " << out_stats.copy_ds_entries_out << ",\n"
+           << "    \"pipes_total\": " << out_stats.pipes_total << ",\n"
+           << "    \"pipes_pruned\": " << out_stats.pipes_pruned << ",\n"
+           << "    \"pingpong_ds_cloned\": " << out_stats.pingpong_ds_cloned << ",\n"
+           << "    \"submits_in\": " << out_stats.submits_in << ",\n"
+           << "    \"submits_flattened\": " << out_stats.submits_flattened << "\n"
+           << "  },\n"
+           << "  \"artifacts\": [\n";
+        for (size_t i = 0; i < art_files.size(); ++i) {
+            uint64_t abytes = 0u;
+            std::string asha;
+            if (!sha256_file_hex(opts.dst_dir + "/" + art_files[i], abytes, asha)) {
+                fprintf(stderr, "[smrast_trace_compile] ERROR: failed hashing artifact %s\n", art_files[i].c_str());
+                return false;
+            }
+            mj << "    {\"file\": \"" << smrast::common::json_escape(art_files[i])
+               << "\", \"bytes\": " << abytes << ", \"sha256\": \"" << asha << "\"}"
+               << (i + 1 < art_files.size() ? "," : "") << "\n";
+        }
+        mj << "  ]\n}\n";
+        const std::string mpath = opts.dst_dir + "/trace_manifest.json";
+        const std::string mtmp = mpath + ".tmp";
+        FILE* mf = fopen(mtmp.c_str(), "wb");
+        if (!mf) return false;
+        const std::string mstr = mj.str();
+        bool mok = (fwrite(mstr.data(), 1, mstr.size(), mf) == mstr.size()) && (fclose(mf) == 0);
+        if (!mok || rename(mtmp.c_str(), mpath.c_str()) != 0) {
+            unlink(mtmp.c_str());
+            return false;
+        }
     }
     return true;
 }

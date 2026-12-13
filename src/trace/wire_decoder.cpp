@@ -28,8 +28,17 @@ bool decode_smcl_stream(CheckedCursor& c, SmclWireCallbacks& cb) {
         uint8_t op = c.u8();
         cb.on_record(op);
         switch (op) {
-            case SMCL_OP_ALLOC_MEM: c.skip(24); break;
-            case SMCL_OP_ALLOC_MEM_V2: c.skip(52); break;
+            case SMCL_OP_ALLOC_MEM: {
+                uint64_t mid = c.u64(), sz = c.u64(); (void)c.u32(); uint32_t hv = c.u32();
+                if (c.ok) cb.on_alloc_mem(mid, sz, hv);
+                break;
+            }
+            case SMCL_OP_ALLOC_MEM_V2: {
+                uint64_t mid = c.u64(), sz = c.u64(); (void)c.u32(); uint32_t hv = c.u32();
+                c.skip(28);
+                if (c.ok) cb.on_alloc_mem(mid, sz, hv);
+                break;
+            }
             case SMCL_OP_FREE_MEM: {
                 uint64_t mid = c.u64();
                 if (c.ok) cb.on_destroy(0u, mid);

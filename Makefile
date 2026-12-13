@@ -26,9 +26,9 @@ SHADERS := $(BUILD_DIR)/smrast_clear.comp.spv $(BUILD_DIR)/smrast_bin.comp.spv $
 TRACE_SRCS   := src/trace/trace_scanner.cpp src/trace/wire_decoder.cpp src/trace/frame_ir.cpp src/smrast_trace_opt.cpp
 SYNC_SRCS    := src/sync/sync_graph.cpp src/sync/runtime_scheduler.cpp src/sync/retirement_queue.cpp
 SPIRV_SRCS   := src/spirv/parser.cpp src/spirv/asset_mrt_pass.cpp src/spirv/taint_bda_pass.cpp src/smrast_config.cpp src/smrast_dispatch.cpp
-TAP_SRCS     := src/tap/visibility_provider.cpp src/tap/async_writer.cpp src/tap/output_pipeline.cpp src/smrast_replay_tap.cpp src/smrast_asset_index.cpp src/asset/smas02_reader.cpp
+TAP_SRCS     := src/tap/visibility_provider.cpp src/tap/async_writer.cpp src/tap/output_pipeline.cpp src/tap/exr_writer.cpp src/smrast_replay_tap.cpp src/smrast_asset_index.cpp src/asset/smas02_reader.cpp src/asset/resolver_context.cpp
 CAPTURE_SRCS := src/capture/dirty_backends.cpp src/capture/frame_encoder.cpp src/capture/calllog_state.cpp
-REPLAY_SRCS  := src/replay/zstd_pool.cpp src/replay/image_io.cpp src/replay/vk_device_ctx.cpp src/replay/trace_verify.cpp src/replay/engine_core.cpp src/replay/tap_driver.cpp src/replay/taint_driver.cpp src/replay/seccmd_recorder.cpp src/replay/stream_executor.cpp src/c_api.cpp
+REPLAY_SRCS  := src/replay/zstd_pool.cpp src/replay/image_io.cpp src/replay/vk_device_ctx.cpp src/replay/trace_verify.cpp src/replay/checkpoint.cpp src/replay/engine_core.cpp src/replay/tap_driver.cpp src/replay/taint_driver.cpp src/replay/seccmd_recorder.cpp src/replay/stream_executor.cpp src/c_api.cpp
 
 TRACE_OBJS   := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(TRACE_SRCS))
 SYNC_OBJS    := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(SYNC_SRCS))
@@ -54,7 +54,7 @@ libs: $(LIBS)
 
 icd: $(TARGET) $(SHADERS)
 
-tools: $(CALLLOG_LAYER) $(CALLLOG_LAYER_JSON) $(VCLOCK_LIB) $(BUILD_DIR)/smrast_replay $(BUILD_DIR)/smrast_trace_compile $(BUILD_DIR)/smrast_trace_graph $(BUILD_DIR)/smrast_index_forge $(BUILD_DIR)/smrast_smas02_bench
+tools: $(CALLLOG_LAYER) $(CALLLOG_LAYER_JSON) $(VCLOCK_LIB) $(BUILD_DIR)/smrast_replay $(BUILD_DIR)/smrast_trace_compile $(BUILD_DIR)/smrast_compile_verify $(BUILD_DIR)/smrast_trace_graph $(BUILD_DIR)/smrast_index_forge $(BUILD_DIR)/smrast_smas02_bench
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -114,6 +114,9 @@ $(BUILD_DIR)/smrast_index_forge: tools/smrast_index_forge.cpp $(LIB_TAP) include
 
 $(BUILD_DIR)/smrast_trace_compile: tools/smrast_trace_compile.cpp src/smrast_trace_compiler.cpp $(LIB_SYNC) $(LIB_TRACE) include/smrast_trace_compiler.h include/smrast_calllog.h | $(BUILD_DIR)
 	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude $(VK_EXTRA_INC) tools/smrast_trace_compile.cpp src/smrast_trace_compiler.cpp $(LIB_SYNC) $(LIB_TRACE) -o $@ -ldl -lpthread
+
+$(BUILD_DIR)/smrast_compile_verify: tools/smrast_compile_verify.cpp src/smrast_trace_compiler.cpp $(LIB_REPLAY) $(LIB_TAP) $(LIB_SPIRV) $(LIB_SYNC) $(LIB_TRACE) include/smrast_trace_compiler.h include/smrast_calllog.h | $(BUILD_DIR)
+	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude $(VK_EXTRA_INC) tools/smrast_compile_verify.cpp src/smrast_trace_compiler.cpp $(LIB_REPLAY) $(LIB_TAP) $(LIB_SPIRV) $(LIB_SYNC) $(LIB_TRACE) -o $@ -ldl -lpthread
 
 $(BUILD_DIR)/smrast_trace_graph: tools/smrast_trace_graph.cpp $(LIB_SYNC) $(LIB_TRACE) include/smrast_calllog.h include/smrast_trace_compiler.h | $(BUILD_DIR)
 	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude $(VK_EXTRA_INC) tools/smrast_trace_graph.cpp $(LIB_SYNC) $(LIB_TRACE) -o $@ -ldl -lpthread
@@ -206,7 +209,7 @@ $(BUILD_DIR)/test_vk13_game_features: bench/test_vk13_game_features.cpp bench/in
 	$(GLSLANG) -V bench/post.frag -o bench/post.frag.spv
 	$(CXX) -O3 -std=c++17 bench/test_vk13_game_features.cpp -o $@ -lvulkan -lm
 
-UNIT_SRCS := tests/test_unit.cpp $(SPIRV_SRCS) src/smrast_batch_plan.cpp src/smrast_caps_profile.cpp $(TRACE_SRCS) $(SYNC_SRCS) $(TAP_SRCS) $(CAPTURE_SRCS) src/c_api.cpp
+UNIT_SRCS := tests/test_unit.cpp $(SPIRV_SRCS) src/smrast_batch_plan.cpp src/smrast_caps_profile.cpp $(TRACE_SRCS) $(SYNC_SRCS) $(TAP_SRCS) $(CAPTURE_SRCS) src/replay/checkpoint.cpp src/c_api.cpp
 UNIT_HDRS := include/smrast_flags.h include/smrast_config.h include/smrast_batch_plan.h include/smrast_dispatch.h include/smrast_caps.h include/smrast_spirv_defs.h include/smrast_spirv_ir.h include/smrast_trace_compiler.h include/smrast_replay_tap.h include/smrast_asset_index.h include/smrast/sync/sync_graph.h include/smrast/sync/runtime_scheduler.h include/smrast/sync/retirement_queue.h include/smrast/trace/trace_scanner.h include/smrast/trace/wire_decoder.h include/smrast/trace/frame_ir.h include/smrast/common/checked_math.h include/smrast/tap/visibility_provider.h include/smrast/tap/async_writer.h include/smrast/tap/output_pipeline.h include/smrast/asset/smas02_reader.h include/smrast/replay/resource_version.h include/smrast/replay/bda_relocator.h include/smrast/replay/image_layout_tracker.h include/smrast/c_api.h include/smrast/capture/calllog_internal.h tests/doctest.h
 
 $(BUILD_DIR)/test_unit: $(UNIT_SRCS) $(UNIT_HDRS) | $(BUILD_DIR)

@@ -1,0 +1,72 @@
+#pragma once
+// Zero-External-Dependency OpenEXR 2.0+ Multi-Part + Cryptomatte 1.2 Writer & Verifier (Section 5.1).
+// Supports independent-resolution parts in a single standard .exr container:
+//   - "beauty"       : RGBA (FLOAT32)
+//   - "geometry"     : Z (FLOAT32)
+//   - "identity"     : UINT32 x6 (draw_id, asset_lo, asset_hi, instance_lo, instance_hi, group_ref)
+//   - "evidence"     : UINT32 x4 (asset_evidence, group_evidence, provenance, confidence)
+//   - "crypto_asset" : Cryptomatte 1.2 rank-0/rank-1 FLOAT32 ID+coverage + MurmurHash3_32 manifest
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace smrast::tap {
+
+enum class ExrPixelType : uint32_t {
+    UINT  = 0u,
+    HALF  = 1u,
+    FLOAT = 2u,
+};
+
+struct ExrChannel {
+    std::string name;
+    ExrPixelType type = ExrPixelType::FLOAT;
+    // Raw tightly packed scanline buffer: width * height * sizeof(pixel_type), little-endian.
+    std::vector<uint8_t> data;
+};
+
+struct ExrPart {
+    std::string name;          // e.g., "beauty", "geometry", "identity", "evidence", "crypto_asset"
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    std::vector<ExrChannel> channels;
+    std::map<std::string, std::string> string_attrs; // arbitrary EXR "string" attributes (incl. cryptomatte/*)
+};
+
+// Cryptomatte 1.2 specification (Psyop / Disney): MurmurHash3-32 -> IEEE-754 float32 ID
+// avoiding NaN, Inf, and subnormal exponents (exact reference algorithm).
+uint32_t cryptomatte_murmurhash3_32(const void* data, size_t len, uint32_t seed = 0u) noexcept;
+float cryptomatte_hash_to_float(uint32_t hash) noexcept;
+std::string cryptomatte_hash_hex7(const std::string& layer_name);
+
+// Build a standard Cryptomatte 1.2 part ("crypto_asset") from per-pixel canonical asset labels.
+// `pixel_asset_id` has size width * height; `id_to_name` maps non-zero IDs to canonical asset strings.
+ExrPart build_cryptomatte_part(const std::string& layer_name,
+                               uint32_t width,
+                               uint32_t height,
+                               const uint64_t* pixel_asset_id,
+                               const std::map<uint64_t, std::string>& id_to_name);
+
+// Serialize a Multi-Part OpenEXR 2.0+ binary image (uncompressed scanline, bit-exact, zero external deps).
+bool encode_exr_multipart(const std::vector<ExrPart>& parts,
+                          std::vector<uint8_t>& out_bytes,
+                          std::string* err_out = nullptr);
+
+struct ExrVerifyInfo {
+    bool valid = false;
+    uint32_t version = 0u;
+    bool is_multipart = false;
+    std::vector<std::string> part_names;
+    std::vector<uint32_t> part_widths;
+    std::vector<uint32_t> part_heights;
+    std::vector<uint32_t> part_channel_counts;
+    std::map<std::string, std::string> all_string_attrs;
+    std::string error_message;
+};
+
+// Parse and structurally verify a Multi-Part OpenEXR 2.0+ byte buffer (headers, chunk tables, scanline bounds).
+bool verify_exr_multipart(const uint8_t* data, size_t len, ExrVerifyInfo& out);
+
+} // namespace smrast::tap

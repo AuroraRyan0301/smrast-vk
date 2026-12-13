@@ -1,9 +1,11 @@
 #include "smrast/tap/output_pipeline.h"
+#include "smrast/tap/exr_writer.h"
 #include "smrast/common/checked_math.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <map>
 
 namespace smrast::tap {
 
@@ -77,24 +79,27 @@ void emit_tap_asset_bundle(AsyncTapWriter& writer, const TapBundleEmitInput& in)
     };
 
     std::vector<AsyncTapWriter::Job> tx_planes;
-    tx_planes.reserve(10u);
+    tx_planes.reserve(12u);
+
+    const bool want_v2  = (in.export_format == TapExportFormat::V2 || in.export_format == TapExportFormat::BOTH);
+    const bool want_exr = (in.export_format == TapExportFormat::EXR || in.export_format == TapExportFormat::BOTH);
 
     // 1. Draw-ID plane (R32_UINT)
-    if (in.draw_ids) {
+    if (want_v2 && in.draw_ids) {
         tx_planes.push_back(make_plane_bin_job(
             make_out_path("gbuf_drawid_fmt98.bin"), in.frame_id, SM_REPLAY_TAP_ATT_DRAWID,
             in.width, in.height, kVkFmtR32Uint, 4u, in.draw_ids, px_cnt * sizeof(uint32_t)));
     }
 
     // 2. Asset-ID 64-bit hash plane (R64_UINT)
-    if (in.pixel_asset_hashes) {
+    if (want_v2 && in.pixel_asset_hashes) {
         tx_planes.push_back(make_plane_bin_job(
             make_out_path("asset_id_fmt110.bin"), in.frame_id, SM_REPLAY_TAP_ATT_ASSETID,
             in.width, in.height, kVkFmtR64Uint, 8u, in.pixel_asset_hashes, px_cnt * sizeof(uint64_t)));
     }
 
     // 3. Provenance (R8_UINT) + Confidence (R8_UINT) + Canonical Group Ref (R32_UINT)
-    if (in.pixel_prov_u8) {
+    if (want_v2 && in.pixel_prov_u8) {
         tx_planes.push_back(make_plane_bin_job(
             make_out_path("provenance_r8ui.bin"), in.frame_id, SM_REPLAY_TAP_ATT_MASK,
             in.width, in.height, kVkFmtR8Uint, 1u, in.pixel_prov_u8, px_cnt));
@@ -107,7 +112,7 @@ void emit_tap_asset_bundle(AsyncTapWriter& writer, const TapBundleEmitInput& in)
     }
 
     const bool emit_group_plane = (in.pixel_group_ids != nullptr || in.pixel_asset_ids != nullptr);
-    if (emit_group_plane) {
+    if (want_v2 && emit_group_plane) {
         if (in.pixel_group_ids) {
             tx_planes.push_back(make_plane_bin_job(
                 make_out_path("canonical_group_ref.r32ui"), in.frame_id, SM_REPLAY_TAP_ATT_ASSETID,
@@ -118,6 +123,86 @@ void emit_tap_asset_bundle(AsyncTapWriter& writer, const TapBundleEmitInput& in)
             tx_planes.push_back(make_plane_bin_job(
                 make_out_path("canonical_group_ref.r32ui"), in.frame_id, SM_REPLAY_TAP_ATT_ASSETID,
                 in.width, in.height, kVkFmtR32Uint, 4u, zeros.data(), px_cnt * sizeof(uint32_t)));
+        }
+    }
+
+    // 3b. Section 5.1: Multi-Part OpenEXR 2.0 + Cryptomatte 1.2 container
+    bool emitted_exr = false;
+    if (want_exr) {
+        std::vector<ExrPart> parts;
+        // Identity part (UINT32 channels: draw_id, asset_lo, asset_hi, group_ref)
+        {
+            ExrPart idp{};
+            idp.name = "identity";
+            idp.width = in.width;
+            idp.height = in.height;
+            auto make_u32_ch = [&](const std::string& nm, const std::vector<uint32_t>& v) {
+                ExrChannel c{};
+                c.name = nm; c.type = ExrPixelType::UINT;
+                c.data.resize(px_cnt * 4u);
+                std::memcpy(c.data.data(), v.data(), px_cnt * 4u);
+                return c;
+            };
+            std::vector<uint32_t> ch_draw(px_cnt, 0u), ch_alo(px_cnt, 0u), ch_ahi(px_cnt, 0u), ch_grp(px_cnt, 0u);
+            for (size_t i = 0; i < px_cnt; ++i) {
+                if (in.draw_ids) ch_draw[i] = in.draw_ids[i];
+                if (in.pixel_asset_hashes) {
+                    ch_alo[i] = static_cast<uint32_t>(in.pixel_asset_hashes[i] & 0xFFFFFFFFull);
+                    ch_ahi[i] = static_cast<uint32_t>(in.pixel_asset_hashes[i] >> 32u);
+                }
+                if (in.pixel_group_ids) ch_grp[i] = in.pixel_group_ids[i];
+            }
+            idp.channels.push_back(make_u32_ch("draw_id", ch_draw));
+            idp.channels.push_back(make_u32_ch("asset_lo", ch_alo));
+            idp.channels.push_back(make_u32_ch("asset_hi", ch_ahi));
+            idp.channels.push_back(make_u32_ch("group_ref", ch_grp));
+            idp.string_attrs["smrast_backend"] = in.backend;
+            idp.string_attrs["smrast_snapshot_digest"] = in.snapshot.snapshot_digest;
+            parts.push_back(std::move(idp));
+        }
+        // Evidence part (UINT32 channels: provenance, confidence)
+        if (in.pixel_prov_u8) {
+            ExrPart evp{};
+            evp.name = "evidence";
+            evp.width = in.width;
+            evp.height = in.height;
+            std::vector<uint32_t> ch_prov(px_cnt, 0u), ch_conf(px_cnt, 0u);
+            for (size_t i = 0; i < px_cnt; ++i) {
+                ch_prov[i] = static_cast<uint32_t>(in.pixel_prov_u8[i]);
+                ch_conf[i] = static_cast<uint32_t>(prov_to_confidence(in.pixel_prov_u8[i]));
+            }
+            ExrChannel c1{"provenance", ExrPixelType::UINT, {}};
+            c1.data.resize(px_cnt * 4u); std::memcpy(c1.data.data(), ch_prov.data(), px_cnt * 4u);
+            ExrChannel c2{"confidence", ExrPixelType::UINT, {}};
+            c2.data.resize(px_cnt * 4u); std::memcpy(c2.data.data(), ch_conf.data(), px_cnt * 4u);
+            evp.channels.push_back(std::move(c1));
+            evp.channels.push_back(std::move(c2));
+            parts.push_back(std::move(evp));
+        }
+        // Cryptomatte 1.2 part ("crypto_asset")
+        if (in.pixel_asset_hashes) {
+            std::map<uint64_t, std::string> id_names;
+            for (size_t i = 0; i < px_cnt; ++i) {
+                uint64_t h = in.pixel_asset_hashes[i];
+                if (h == 0u || id_names.count(h)) continue;
+                uint32_t aid = in.pixel_asset_ids ? in.pixel_asset_ids[i] : 0u;
+                const SmAssetEntry* ae = (aid && in.opt_asset_index && !in.opt_asset_index->empty())
+                    ? in.opt_asset_index->get(aid) : nullptr;
+                if (ae && !ae->path.empty()) {
+                    id_names[h] = ae->path;
+                } else {
+                    char hb[32];
+                    std::snprintf(hb, sizeof(hb), "hash_%016llx", (unsigned long long)h);
+                    id_names[h] = hb;
+                }
+            }
+            parts.push_back(build_cryptomatte_part("crypto_asset", in.width, in.height, in.pixel_asset_hashes, id_names));
+        }
+        std::vector<uint8_t> exr_bytes;
+        if (encode_exr_multipart(parts, exr_bytes)) {
+            tx_planes.push_back(AsyncTapWriter::make_atomic_binary_job(
+                make_out_path("bundle.exr"), {}, std::move(exr_bytes)));
+            emitted_exr = true;
         }
     }
 
@@ -225,16 +310,16 @@ void emit_tap_asset_bundle(AsyncTapWriter& writer, const TapBundleEmitInput& in)
         group_ev = smrast::common::EvidenceClass::Ambiguous;
     }
 
-    if (in.pixel_asset_hashes) {
+    if (want_v2 && in.pixel_asset_hashes) {
         std::snprintf(fn_buf, sizeof(fn_buf), "f%06llu_asset_id_fmt110.bin", (unsigned long long)in.frame_id);
         man.planes.push_back({"asset_id", fn_buf, "VK_FORMAT_R64_UINT", in.width, in.height, asset_ev});
     }
-    if (in.draw_ids) {
+    if (want_v2 && in.draw_ids) {
         std::snprintf(fn_buf, sizeof(fn_buf), "f%06llu_gbuf_drawid_fmt98.bin", (unsigned long long)in.frame_id);
         man.planes.push_back({"draw_id", fn_buf, "VK_FORMAT_R32_UINT", in.width, in.height,
                               smrast::common::EvidenceClass::VerifiedNativeReference});
     }
-    if (in.pixel_prov_u8) {
+    if (want_v2 && in.pixel_prov_u8) {
         std::snprintf(fn_buf, sizeof(fn_buf), "f%06llu_provenance_r8ui.bin", (unsigned long long)in.frame_id);
         man.planes.push_back({"provenance", fn_buf, "VK_FORMAT_R8_UINT", in.width, in.height,
                               smrast::common::EvidenceClass::VerifiedNativeReference});
@@ -242,9 +327,13 @@ void emit_tap_asset_bundle(AsyncTapWriter& writer, const TapBundleEmitInput& in)
         man.planes.push_back({"confidence", fn_buf, "VK_FORMAT_R8_UINT", in.width, in.height,
                               smrast::common::EvidenceClass::VerifiedNativeReference});
     }
-    if (emit_group_plane) {
+    if (want_v2 && emit_group_plane) {
         std::snprintf(fn_buf, sizeof(fn_buf), "f%06llu_canonical_group_ref.r32ui", (unsigned long long)in.frame_id);
         man.planes.push_back({"canonical_group_ref", fn_buf, "VK_FORMAT_R32_UINT", in.width, in.height, group_ev});
+    }
+    if (emitted_exr) {
+        std::snprintf(fn_buf, sizeof(fn_buf), "f%06llu_bundle.exr", (unsigned long long)in.frame_id);
+        man.planes.push_back({"exr_multipart_cryptomatte", fn_buf, "OPENEXR_MULTIPART_V2", in.width, in.height, asset_ev});
     }
     auto commit_job = AsyncTapWriter::make_atomic_text_job(
         make_out_path("manifest.json"), format_tap_frame_manifest_json(man));

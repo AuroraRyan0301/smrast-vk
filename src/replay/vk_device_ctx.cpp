@@ -626,6 +626,9 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
 #ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
     LOAD_D(CreateMicromapEXT); LOAD_D(DestroyMicromapEXT); LOAD_D(CmdBuildMicromapsEXT);
 #endif
+#ifdef VK_EXT_DEBUG_UTILS_EXTENSION_NAME
+    LOAD_D(CmdBeginDebugUtilsLabelEXT); LOAD_D(CmdEndDebugUtilsLabelEXT);
+#endif
 #undef LOAD_D
 
     // P0-06 / VUID-03866: Never invoke Synchronization2 functions unless the device feature was enabled!
