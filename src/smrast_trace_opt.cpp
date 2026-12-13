@@ -58,20 +58,22 @@ void SmWriteCoalescer::on_free_mem(uint64_t mem_id) {
 
 void SmWriteCoalescer::record_write(uint64_t mem_id, uint64_t off, const uint8_t* data, size_t len, bool is_xor) {
     if (!data || len == 0) return;
+    if (len > static_cast<size_t>(UINT64_MAX - off)) return; // checked arithmetic: reject u64 wrap
     stat_input_writes++;
     if (is_xor) stat_input_xor_writes++;
     stat_input_bytes += len;
 
     auto& sh = mems_[mem_id];
-    const uint64_t end = off + len;
+    const uint64_t end = off + static_cast<uint64_t>(len);
     if (sh.alloc_size > 0 && end > sh.alloc_size) {
         if (off >= sh.alloc_size) return;
         len = static_cast<size_t>(sh.alloc_size - off);
     }
-    const uint64_t clamped_end = off + len;
+    const uint64_t clamped_end = off + static_cast<uint64_t>(len);
     if (sh.staging.size() < clamped_end) {
         sh.staging.resize(static_cast<size_t>(clamped_end), 0u);
         sh.committed.resize(static_cast<size_t>(clamped_end), 0u);
+        sh.known_valid.resize(static_cast<size_t>(clamped_end), 1u);
     }
 
     uint8_t* dst = sh.staging.data() + off;
@@ -98,19 +100,42 @@ void SmWriteCoalescer::record_write(uint64_t mem_id, uint64_t off, const uint8_t
 
 void SmWriteCoalescer::apply_external_committed_write(uint64_t mem_id, uint64_t off, const uint8_t* data, size_t len) {
     if (!data || len == 0) return;
+    if (len > static_cast<size_t>(UINT64_MAX - off)) return;
     auto& sh = mems_[mem_id];
-    const uint64_t end = off + len;
+    const uint64_t end = off + static_cast<uint64_t>(len);
     if (sh.alloc_size > 0 && end > sh.alloc_size) {
         if (off >= sh.alloc_size) return;
         len = static_cast<size_t>(sh.alloc_size - off);
     }
-    const uint64_t clamped_end = off + len;
+    const uint64_t clamped_end = off + static_cast<uint64_t>(len);
     if (sh.staging.size() < clamped_end) {
         sh.staging.resize(static_cast<size_t>(clamped_end), 0u);
         sh.committed.resize(static_cast<size_t>(clamped_end), 0u);
+        sh.known_valid.resize(static_cast<size_t>(clamped_end), 1u);
     }
     std::memcpy(sh.committed.data() + off, data, len);
     std::memcpy(sh.staging.data() + off, data, len);
+    std::memset(sh.known_valid.data() + off, 1u, len);
+}
+
+void SmWriteCoalescer::invalidate_gpu_write(uint64_t mem_id, uint64_t off, uint64_t len) {
+    if (len == 0) return;
+    auto it = mems_.find(mem_id);
+    if (it == mems_.end()) return;
+    MemShadow& sh = it->second;
+    if (sh.known_valid.empty() || off >= sh.known_valid.size()) return;
+    const uint64_t avail = static_cast<uint64_t>(sh.known_valid.size()) - off;
+    const size_t n = static_cast<size_t>(std::min<uint64_t>(len, avail));
+    std::memset(sh.known_valid.data() + off, 0u, n);
+}
+
+void SmWriteCoalescer::invalidate_all_gpu_writes(uint64_t mem_id) {
+    auto it = mems_.find(mem_id);
+    if (it == mems_.end()) return;
+    MemShadow& sh = it->second;
+    if (!sh.known_valid.empty()) {
+        std::memset(sh.known_valid.data(), 0u, sh.known_valid.size());
+    }
 }
 
 bool SmWriteCoalescer::flush_epoch(uint8_t war_lane_mask, SmUploadBatch& out_batch) {
@@ -155,36 +180,46 @@ bool SmWriteCoalescer::flush_epoch(uint8_t war_lane_mask, SmUploadBatch& out_bat
         sh.dirty_ivs.clear();
 
         // 2. Exact byte-level diff against committed shadow (eliminates dead overwrites & no-op bytes)
-        // NOTE: defer committing staging -> committed until after adaptive XOR evaluation!
+        // Bytes marked known_valid==0 (UnknownAfterGPUWrite/Alias) are NEVER treated as equal no-ops!
         std::vector<std::pair<uint64_t, uint64_t>> changed;
         const uint8_t* stg = sh.staging.data();
         const uint8_t* com = sh.committed.data();
+        const uint8_t* kvp = sh.known_valid.data();
+        bool any_unknown_in_mem = false;
+        auto byte_eq_known = [&](uint64_t p) -> bool {
+            return kvp[p] != 0u && stg[p] == com[p];
+        };
         for (const auto& iv : merged) {
             uint64_t pos = iv.first;
             const uint64_t end = iv.second;
             while (pos < end) {
                 while (pos + 8 <= end) {
-                    uint64_t a, b;
+                    uint64_t a, b, kv8;
                     std::memcpy(&a, stg + pos, 8);
                     std::memcpy(&b, com + pos, 8);
-                    if (a != b) break;
+                    std::memcpy(&kv8, kvp + pos, 8);
+                    if (kv8 != 0x0101010101010101ull || a != b) break;
                     pos += 8;
                 }
-                while (pos < end && stg[pos] == com[pos]) pos++;
+                while (pos < end && byte_eq_known(pos)) pos++;
                 if (pos >= end) break;
 
                 const uint64_t diff_start = pos;
                 while (pos < end) {
-                    while (pos < end && stg[pos] != com[pos]) pos++;
+                    while (pos < end && !byte_eq_known(pos)) {
+                        if (kvp[pos] == 0u) any_unknown_in_mem = true;
+                        pos++;
+                    }
                     uint64_t eq_start = pos;
                     while (pos + 8 <= end) {
-                        uint64_t a, b;
+                        uint64_t a, b, kv8;
                         std::memcpy(&a, stg + pos, 8);
                         std::memcpy(&b, com + pos, 8);
-                        if (a != b) break;
+                        std::memcpy(&kv8, kvp + pos, 8);
+                        if (kv8 != 0x0101010101010101ull || a != b) break;
                         pos += 8;
                     }
-                    while (pos < end && stg[pos] == com[pos]) pos++;
+                    while (pos < end && byte_eq_known(pos)) pos++;
                     if (pos - eq_start >= 256 || pos >= end) {
                         changed.push_back({diff_start, eq_start});
                         break;
@@ -203,7 +238,15 @@ bool SmWriteCoalescer::flush_epoch(uint8_t war_lane_mask, SmUploadBatch& out_bat
         }
 
         // 3. Coalesce nearby changed spans within coalesce_gap_ and align to 4-byte boundaries
+        // Only widen/coalesce across gaps whose bytes are 100% KnownCPUBytes (never overwrite unknown GPU bytes!).
         const uint64_t max_bound = (sh.alloc_size > 0) ? sh.alloc_size : static_cast<uint64_t>(sh.committed.size());
+        auto range_all_known = [&](uint64_t r0, uint64_t r1) -> bool {
+            if (r1 > sh.known_valid.size()) return false;
+            for (uint64_t q = r0; q < r1; ++q) {
+                if (kvp[q] == 0u) return false;
+            }
+            return true;
+        };
         std::vector<std::pair<uint64_t, uint64_t>> spans;
         spans.reserve(changed.size());
         for (const auto& ch : changed) {
@@ -211,11 +254,12 @@ bool SmWriteCoalescer::flush_epoch(uint8_t war_lane_mask, SmUploadBatch& out_bat
             uint64_t e = ch.second;
             uint64_t a_s = s & ~3ull;
             uint64_t a_e = (e + 3ull) & ~3ull;
-            if (a_e <= max_bound) {
+            if (a_e <= max_bound && range_all_known(a_s, s) && range_all_known(e, a_e)) {
                 s = a_s;
                 e = a_e;
             }
-            if (!spans.empty() && s <= spans.back().second + static_cast<uint64_t>(coalesce_gap_)) {
+            if (!spans.empty() && s <= spans.back().second + static_cast<uint64_t>(coalesce_gap_) &&
+                range_all_known(spans.back().second, s)) {
                 if (e > spans.back().second) spans.back().second = e;
             } else {
                 spans.push_back({s, e});
@@ -226,7 +270,9 @@ bool SmWriteCoalescer::flush_epoch(uint8_t war_lane_mask, SmUploadBatch& out_bat
         if (sh.committed.size() < max_end) {
             sh.committed.resize(static_cast<size_t>(max_end), 0u);
             sh.staging.resize(static_cast<size_t>(max_end), 0u);
+            sh.known_valid.resize(static_cast<size_t>(max_end), 1u);
         }
+        (void)any_unknown_in_mem;
 
         PendingMemEmit pme;
         pme.mid = mid;
@@ -255,33 +301,42 @@ bool SmWriteCoalescer::flush_epoch(uint8_t war_lane_mask, SmUploadBatch& out_bat
         return false;
     }
 
-    // 4. Adaptive RAW vs XOR selection: only emit XOR when (stg ^ com) has strictly >6.25% more
-    // zero bytes than raw `stg` (crushes fixed-offset UBOs, never inflates bump-allocated ring buffers!).
+    // 4. Adaptive RAW vs XOR selection: only emit XOR when ALL emitted bytes have known_valid==1
+    // (never XOR against UnknownAfterGPUWrite!) and (stg ^ com) has strictly >6.25% more zero bytes.
     bool use_xor = false;
     if (adaptive_xor_ && total_payload_bytes >= 64u) {
         size_t raw_z = 0, xor_z = 0;
+        bool all_known = true;
         for (const auto& em : emits) {
             const MemShadow& sh = mems_.at(em.mid);
             const uint8_t* stg = sh.staging.data();
             const uint8_t* com = sh.committed.data();
+            const uint8_t* kvp = sh.known_valid.data();
             for (const auto& sp : em.spans) {
                 const uint8_t* sp_p = stg + sp.dst_off;
                 const uint8_t* cp_p = com + sp.dst_off;
+                const uint8_t* kp_p = kvp + sp.dst_off;
                 size_t k = 0;
                 for (; k + 8 <= sp.len; k += 8) {
-                    uint64_t sv, cv;
+                    uint64_t sv, cv, kv8;
                     std::memcpy(&sv, sp_p + k, 8);
                     std::memcpy(&cv, cp_p + k, 8);
+                    std::memcpy(&kv8, kp_p + k, 8);
+                    if (kv8 != 0x0101010101010101ull) { all_known = false; break; }
                     if (sv == 0ull) raw_z += 8u;
                     if (sv == cv) xor_z += 8u;
                 }
+                if (!all_known) break;
                 for (; k < sp.len; ++k) {
+                    if (kp_p[k] == 0u) { all_known = false; break; }
                     if (sp_p[k] == 0u) raw_z++;
                     if (sp_p[k] == cp_p[k]) xor_z++;
                 }
+                if (!all_known) break;
             }
+            if (!all_known) break;
         }
-        if (xor_z > raw_z + (total_payload_bytes / 16u)) {
+        if (all_known && xor_z > raw_z + (total_payload_bytes / 16u)) {
             use_xor = true;
             out_batch.flags |= SMCL_UPLOAD_FLAG_XOR;
             stat_output_xor_batches++;
@@ -296,6 +351,7 @@ bool SmWriteCoalescer::flush_epoch(uint8_t war_lane_mask, SmUploadBatch& out_bat
         MemShadow& sh = mems_.at(em.mid);
         const uint8_t* stg = sh.staging.data();
         uint8_t* com = sh.committed.data();
+        uint8_t* kvp = sh.known_valid.data();
         for (const auto& sp : em.spans) {
             uint8_t* dst = out_batch.payload.data() + p_off;
             const uint8_t* sp_p = stg + sp.dst_off;
@@ -317,6 +373,7 @@ bool SmWriteCoalescer::flush_epoch(uint8_t war_lane_mask, SmUploadBatch& out_bat
         }
         for (const auto& iv : em.merged_ivs) {
             std::memcpy(com + iv.first, stg + iv.first, static_cast<size_t>(iv.second - iv.first));
+            std::memset(kvp + iv.first, 1u, static_cast<size_t>(iv.second - iv.first));
         }
         stat_output_spans += em.spans.size();
         SmUploadMemGroup grp;
@@ -710,16 +767,19 @@ bool sm_scan_and_rewrite_cb_blob(
     constexpr size_t kOffH = 1u + 8u * 4u + 4u * 4u + 4u * 4u; // 65 bytes
 
     for (uint32_t idx = 0; idx < n; ++idx) {
-        if (pos + kFixedCmdBytes + 8u > cb_len) break;
+        if (cb_len - pos < kFixedCmdBytes + 8u) return false; // fail-closed on truncated CB blob
         const uint8_t type = cb_data[pos];
         uint32_t blen = 0;
         std::memcpy(&blen, cb_data + pos + kFixedCmdBytes, 4);
         const size_t blob_off = pos + kFixedCmdBytes + 4u;
-        if (blob_off + blen + 4u > cb_len) break;
+        if (static_cast<size_t>(blen) > cb_len - blob_off || cb_len - blob_off - static_cast<size_t>(blen) < 4u) {
+            return false;
+        }
         uint32_t dcnt = 0;
         std::memcpy(&dcnt, cb_data + blob_off + blen, 4);
-        const size_t next_pos = blob_off + blen + 4u + static_cast<size_t>(dcnt) * 4u;
-        if (next_pos > cb_len) break;
+        const size_t dyn_bytes = static_cast<size_t>(dcnt) * 4u;
+        if (static_cast<size_t>(dcnt) > (cb_len - (blob_off + blen + 4u)) / 4u) return false;
+        const size_t next_pos = blob_off + blen + 4u + dyn_bytes;
 
         if (type == 0u) { // SmSecCmd::BIND_PIPE
             if (out_bound_pipes) {

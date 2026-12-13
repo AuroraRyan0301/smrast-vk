@@ -152,13 +152,19 @@ $(BUILD_DIR)/test_unit: $(UNIT_SRCS) $(UNIT_HDRS) | $(BUILD_DIR)
 $(BUILD_DIR)/test_unit_asan: $(UNIT_SRCS) $(UNIT_HDRS) | $(BUILD_DIR)
 	$(CXX) -O1 -g -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Wno-unused-const-variable -Iinclude -Itests $(UNIT_SRCS) -o $@
 
+$(BUILD_DIR)/test_unit_noknobs: $(UNIT_SRCS) $(UNIT_HDRS) | $(BUILD_DIR)
+	$(CXX) -O2 -std=c++17 -DSMRAST_ENABLE_INTERNAL_KNOBS=0 -Wall -Wextra -Werror -Wno-unused-const-variable -Iinclude -Itests $(UNIT_SRCS) -o $@
+
 test-unit: $(BUILD_DIR)/test_unit
 	./$(BUILD_DIR)/test_unit
 
 test-unit-asan: $(BUILD_DIR)/test_unit_asan
 	./$(BUILD_DIR)/test_unit_asan
 
-.PHONY: all icd tools bench test-unit test-unit-asan clean
+test-unit-noknobs: $(BUILD_DIR)/test_unit_noknobs
+	./$(BUILD_DIR)/test_unit_noknobs
+
+.PHONY: all icd tools bench test-unit test-unit-asan test-unit-noknobs clean
 
 clean:
 	rm -rf $(BUILD_DIR) bench/*.spv

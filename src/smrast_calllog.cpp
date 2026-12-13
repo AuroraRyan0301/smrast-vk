@@ -58,9 +58,18 @@ struct pm_scan_arg {
 #define PAGEMAP_SCAN _IOWR('f', 16, struct pm_scan_arg)
 #define PM_SCAN_WP_MATCHING   (1ULL << 0)
 #define PM_SCAN_CHECK_WPASYNC (1ULL << 1)
-#define PAGE_IS_WRITTEN       (1ULL << 0)
-#define PAGE_IS_PFNZERO       (1ULL << 4)
+// Exact Linux UAPI include/uapi/linux/fs.h bit positions:
+#define PAGE_IS_WPALLOWED     (1ULL << 0)
+#define PAGE_IS_WRITTEN       (1ULL << 1)
+#define PAGE_IS_FILE          (1ULL << 2)
+#define PAGE_IS_PRESENT       (1ULL << 3)
+#define PAGE_IS_SWAPPED       (1ULL << 4)
+#define PAGE_IS_PFNZERO       (1ULL << 5)
+#define PAGE_IS_HUGE          (1ULL << 6)
+#define PAGE_IS_SOFT_DIRTY    (1ULL << 7)
 #endif
+static_assert(PAGE_IS_WRITTEN == (1ULL << 1), "Linux UAPI PAGE_IS_WRITTEN ABI mismatch");
+static_assert(PAGE_IS_PFNZERO == (1ULL << 5), "Linux UAPI PAGE_IS_PFNZERO ABI mismatch");
 #endif
 
 #if defined(__x86_64__) || defined(__i386__)
@@ -151,8 +160,8 @@ struct WwSlab {
     std::atomic<uint32_t> state{0u};          // 0 = free, 1 = active, 2 = retiring
     std::atomic<uint32_t> snap_lock{0u};      // 1 = submit snapshot in progress (writers spin -> 0 torn reads!)
     std::atomic<uint32_t> active_handlers{0u};// in-flight SIGSEGV handlers (quiesced before harvest/unregister)
-    uintptr_t lo = 0;                         // page-aligned start
-    uintptr_t hi = 0;                         // page-aligned end
+    std::atomic<uintptr_t> lo{0};             // page-aligned start (atomic for race-free handler inspection)
+    std::atomic<uintptr_t> hi{0};             // page-aligned end
     uint32_t num_pages = 0;
     uint8_t* dirty_bytes = nullptr;           // 1 byte per 4KB page (pre-allocated at vkMapMemory)
     uint32_t* dirty_list = nullptr;           // pre-allocated list of dirtied page indices
@@ -171,7 +180,10 @@ static void ww_sigsegv_handler(int sig, siginfo_t* si, void* uctx) {
         for (uint32_t i = 0; i < kMaxWwSlabs; ++i) {
             WwSlab& s = g_ww_slabs[i];
             if (s.state.load(std::memory_order_acquire) != 1u) continue;
-            if (addr < s.lo || addr >= s.hi) continue;
+            // Pin active_handlers BEFORE inspecting slab metadata (prevents unregister/reuse race).
+            const uintptr_t quick_lo = s.lo.load(std::memory_order_acquire);
+            const uintptr_t quick_hi = s.hi.load(std::memory_order_acquire);
+            if (addr < quick_lo || addr >= quick_hi) continue;
             // Asymmetric RW-lock: full seq_cst Dekker handshake prevents x86-64 TSO store-buffer overlap!
             for (;;) {
                 while (s.snap_lock.load(std::memory_order_acquire) != 0u) cl_cpu_pause();
@@ -180,9 +192,11 @@ static void ww_sigsegv_handler(int sig, siginfo_t* si, void* uctx) {
                 s.active_handlers.fetch_sub(1u, std::memory_order_seq_cst);
             }
             bool handled = false;
-            if (s.state.load(std::memory_order_acquire) == 1u && addr >= s.lo && addr < s.hi) {
+            const uintptr_t slo = s.lo.load(std::memory_order_acquire);
+            const uintptr_t shi = s.hi.load(std::memory_order_acquire);
+            if (s.state.load(std::memory_order_acquire) == 1u && addr >= slo && addr < shi) {
                 uintptr_t pg_addr = addr & ~(uintptr_t)4095u;
-                uint32_t pg = (uint32_t)((pg_addr - s.lo) >> 12);
+                uint32_t pg = (uint32_t)((pg_addr - slo) >> 12);
                 if (pg < s.num_pages) {
                     // 256 KB VMA-safe unprotect granularity: prevents exhausting vm.max_map_count (65530)
                     // in containers / Wine (create_view ENOMEM) and reduces SIGSEGV traps by 64x while
@@ -190,7 +204,7 @@ static void ww_sigsegv_handler(int sig, siginfo_t* si, void* uctx) {
                     constexpr uint32_t kGranPages = 64u;
                     uint32_t pg0 = (pg / kGranPages) * kGranPages;
                     uint32_t pg1 = (pg0 + kGranPages < s.num_pages) ? (pg0 + kGranPages) : s.num_pages;
-                    uintptr_t blk_addr = s.lo + ((uintptr_t)pg0 << 12);
+                    uintptr_t blk_addr = slo + ((uintptr_t)pg0 << 12);
                     size_t blk_len = (size_t)(pg1 - pg0) << 12;
                     if (mprotect((void*)blk_addr, blk_len, PROT_READ | PROT_WRITE) == 0) {
                         for (uint32_t p_i = pg0; p_i < pg1; ++p_i) {
@@ -245,8 +259,8 @@ static int ww_register_slab(uintptr_t page_lo, uintptr_t page_hi) {
         uint32_t exp = 0u;
         if (!g_ww_slabs[i].state.compare_exchange_strong(exp, 2u, std::memory_order_acq_rel)) continue;
         WwSlab& s = g_ww_slabs[i];
-        s.lo = page_lo;
-        s.hi = page_hi;
+        s.lo.store(page_lo, std::memory_order_release);
+        s.hi.store(page_hi, std::memory_order_release);
         s.num_pages = npages;
         s.dirty_bytes = (uint8_t*)calloc(npages, 1u);
         s.dirty_list = (uint32_t*)calloc(npages, sizeof(uint32_t));
@@ -256,6 +270,8 @@ static int ww_register_slab(uintptr_t page_lo, uintptr_t page_hi) {
         if (!s.dirty_bytes || !s.dirty_list) {
             free(s.dirty_bytes); free(s.dirty_list);
             s.dirty_bytes = nullptr; s.dirty_list = nullptr;
+            s.lo.store(0, std::memory_order_release);
+            s.hi.store(0, std::memory_order_release);
             s.state.store(0u, std::memory_order_release);
             return -1;
         }
@@ -263,9 +279,12 @@ static int ww_register_slab(uintptr_t page_lo, uintptr_t page_hi) {
         s.state.store(1u, std::memory_order_release);
         if (mprotect((void*)page_lo, len, PROT_READ) != 0) {
             s.state.store(2u, std::memory_order_release);
+            while (s.active_handlers.load(std::memory_order_seq_cst) != 0u) cl_cpu_pause();
             free(s.dirty_bytes); free(s.dirty_list);
             s.dirty_bytes = nullptr; s.dirty_list = nullptr;
-            s.lo = s.hi = 0; s.num_pages = 0;
+            s.lo.store(0, std::memory_order_release);
+            s.hi.store(0, std::memory_order_release);
+            s.num_pages = 0;
             s.state.store(0u, std::memory_order_release);
             return -1;
         }
@@ -279,8 +298,10 @@ static void ww_unregister_slab(int slot) {
     WwSlab& s = g_ww_slabs[slot];
     s.snap_lock.exchange(1u, std::memory_order_seq_cst);
     while (s.active_handlers.load(std::memory_order_seq_cst) != 0u) cl_cpu_pause();
-    if (s.hi > s.lo) {
-        mprotect((void*)s.lo, (size_t)(s.hi - s.lo), PROT_READ | PROT_WRITE);
+    const uintptr_t slo = s.lo.load(std::memory_order_acquire);
+    const uintptr_t shi = s.hi.load(std::memory_order_acquire);
+    if (shi > slo) {
+        mprotect((void*)slo, (size_t)(shi - slo), PROT_READ | PROT_WRITE);
     }
     s.state.store(2u, std::memory_order_seq_cst);
     s.snap_lock.store(0u, std::memory_order_seq_cst);
@@ -290,7 +311,8 @@ static void ww_unregister_slab(int slot) {
     free(s.dirty_list);
     s.dirty_bytes = nullptr;
     s.dirty_list = nullptr;
-    s.lo = s.hi = 0;
+    s.lo.store(0, std::memory_order_release);
+    s.hi.store(0, std::memory_order_release);
     s.num_pages = 0;
     s.dirty_cnt.store(0u, std::memory_order_relaxed);
     s.overflow.store(0u, std::memory_order_relaxed);
@@ -547,13 +569,29 @@ struct CallLogState {
     bool init_dirty = false;
 
     // Global deduplicated resource pool index (own mutex so async encoder never contends with game thread!)
+    struct PoolBlobKey {
+        uint64_t h0 = 0;
+        uint64_t h1 = 0;
+        uint64_t raw_len = 0;
+        uint64_t ext_tag = 0;
+        bool operator==(const PoolBlobKey& o) const {
+            return h0 == o.h0 && h1 == o.h1 && raw_len == o.raw_len && ext_tag == o.ext_tag;
+        }
+    };
+    struct PoolBlobKeyHash {
+        size_t operator()(const PoolBlobKey& k) const noexcept {
+            return static_cast<size_t>(k.h0 ^ (k.h1 * 0x9E3779B97F4A7C15ull) ^ (k.raw_len * 0xBF58476D1CE4E5B9ull) ^ k.ext_tag);
+        }
+    };
+    enum class PoolEntryState : uint8_t { Writing = 1, Committed = 2, Failed = 3 };
     std::mutex pool_seen_mtx;
-    std::unordered_set<uint64_t> pool_seen;
-    std::unordered_set<uint64_t> pool_seen_once;
+    std::unordered_map<PoolBlobKey, PoolEntryState, PoolBlobKeyHash> pool_seen;
+    std::unordered_set<PoolBlobKey, PoolBlobKeyHash> pool_seen_once;
     std::atomic<uint64_t> pool_hits{0};
     std::atomic<uint64_t> pool_misses{0};
     std::atomic<uint64_t> pool_raw_bytes{0};
     std::atomic<uint64_t> pool_disk_bytes{0};
+    std::atomic<uint64_t> capture_errors{0};
     std::unordered_set<uint64_t> bda_mods;
     std::unordered_set<VkPipeline> bda_pipes;
 
@@ -729,6 +767,7 @@ struct CallLogState {
     std::condition_variable p_cv;
     std::condition_variable p_drain_cv;
     std::deque<WriteJob> p_queue;
+    size_t p_queue_bytes = 0;
     bool p_stop = false;
     int p_busy_cnt = 0;
     std::thread p_threads[kPoolWriterThreads];
@@ -862,25 +901,47 @@ static bool spirv_uses_physical_storage_buffer(const void* code, size_t byte_len
     return false;
 }
 
-static inline uint64_t pool_seen_key(const Hash128& h, const char* ext) {
+static inline uint64_t pool_ext_tag(const char* ext) {
     uint64_t ek = 0x517CC1B727220A95ull;
     if (ext) {
-        for (const char* p = ext; *p; ++p) ek = (ek * 1315423911ull) ^ (uint8_t)(*p);
+        for (const char* p = ext; *p; ++p) ek = (ek * 1315423911ull) ^ static_cast<uint8_t>(*p);
     }
-    return h.h0 ^ (h.h1 * 0x9E3779B97F4A7C15ull) ^ ek;
+    return ek;
+}
+
+static inline CallLogState::PoolBlobKey pool_seen_key(const Hash128& h, size_t raw_len, const char* ext) {
+    return CallLogState::PoolBlobKey{h.h0, h.h1, static_cast<uint64_t>(raw_len), pool_ext_tag(ext)};
+}
+
+static bool write_file_atomic_checked(const std::string& path, const void* data, size_t len) {
+    std::string tmp = path + ".tmp";
+    FILE* f = fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    bool ok = (len == 0) || (fwrite(data, 1, len, f) == len);
+    if (fclose(f) != 0) ok = false;
+    if (!ok) {
+        unlink(tmp.c_str());
+        return false;
+    }
+    if (rename(tmp.c_str(), path.c_str()) != 0) {
+        unlink(tmp.c_str());
+        return false;
+    }
+    return true;
 }
 
 static Hash128 store_pool_blob_prehashed(const void* data, size_t len, const char* ext, const Hash128& h) {
     const char* eff_ext = ext ? ext : "bin";
-    uint64_t key = pool_seen_key(h, eff_ext);
+    const auto key = pool_seen_key(h, len, eff_ext);
     g_cl.pool_raw_bytes.fetch_add(len, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lk(g_cl.pool_seen_mtx);
-        if (g_cl.pool_seen.count(key)) {
+        auto it = g_cl.pool_seen.find(key);
+        if (it != g_cl.pool_seen.end() && it->second != CallLogState::PoolEntryState::Failed) {
             g_cl.pool_hits.fetch_add(1u, std::memory_order_relaxed);
             return h;
         }
-        g_cl.pool_seen.insert(key);
+        g_cl.pool_seen[key] = CallLogState::PoolEntryState::Writing;
     }
     g_cl.pool_misses.fetch_add(1u, std::memory_order_relaxed);
 
@@ -897,35 +958,49 @@ static Hash128 store_pool_blob_prehashed(const void* data, size_t len, const cha
         pj.pkt.resize(len);
         if (len) std::memcpy(pj.pkt.data(), data, len);
         {
+            static constexpr size_t kMaxPoolQueueBytes = 256u * 1024u * 1024u;
             std::unique_lock<std::mutex> plk(g_cl.p_mtx);
-            if (g_cl.p_queue.size() >= 8192u) {
-                g_cl.p_drain_cv.wait(plk, [] { return g_cl.p_queue.size() < 4096u || g_cl.p_stop; });
+            if (g_cl.p_queue.size() >= 8192u || g_cl.p_queue_bytes + len > kMaxPoolQueueBytes) {
+                g_cl.p_drain_cv.wait(plk, [&] {
+                    return (g_cl.p_queue.size() < 4096u && g_cl.p_queue_bytes < kMaxPoolQueueBytes / 2u) || g_cl.p_stop;
+                });
             }
+            g_cl.p_queue_bytes += pj.pkt.size();
             g_cl.p_queue.push_back(std::move(pj));
         }
         g_cl.p_cv.notify_one();
         return h;
     }
     if (access(path, F_OK) == 0) {
+        std::lock_guard<std::mutex> lk(g_cl.pool_seen_mtx);
+        g_cl.pool_seen[key] = CallLogState::PoolEntryState::Committed;
         g_cl.pool_hits.fetch_add(1u, std::memory_order_relaxed);
         return h;
     }
-    FILE* f = fopen(path, "wb");
-    if (!f) return h;
+    bool wrote_ok = false;
+    size_t disk_bytes = 0;
     if (do_zstd) {
         size_t bound = g_cl.zstd.bound(len);
         std::vector<uint8_t> comp(bound);
         size_t csz = g_cl.zstd.compress(comp.data(), bound, data, len, g_cl.zstd.level);
         if (!g_cl.zstd.is_err(csz)) {
-            fwrite(comp.data(), 1, csz, f);
-            g_cl.pool_disk_bytes.fetch_add(csz, std::memory_order_relaxed);
-            fclose(f);
-            return h;
+            wrote_ok = write_file_atomic_checked(path, comp.data(), csz);
+            disk_bytes = csz;
         }
+    } else {
+        wrote_ok = write_file_atomic_checked(path, data, len);
+        disk_bytes = len;
     }
-    fwrite(data, 1, len, f);
-    g_cl.pool_disk_bytes.fetch_add(len, std::memory_order_relaxed);
-    fclose(f);
+    {
+        std::lock_guard<std::mutex> lk(g_cl.pool_seen_mtx);
+        g_cl.pool_seen[key] = wrote_ok ? CallLogState::PoolEntryState::Committed : CallLogState::PoolEntryState::Failed;
+    }
+    if (wrote_ok) {
+        g_cl.pool_disk_bytes.fetch_add(disk_bytes, std::memory_order_relaxed);
+    } else {
+        g_cl.capture_errors.fetch_add(1u, std::memory_order_relaxed);
+        fprintf(stderr, "[SmCallLog] ERROR: failed to persist pool blob %s\n", path);
+    }
     return h;
 }
 
@@ -933,9 +1008,10 @@ static Hash128 store_pool_blob_locked(const void* data, size_t len, const char* 
     return store_pool_blob_prehashed(data, len, ext, hash128(data, len));
 }
 
-static bool pool_has_key(uint64_t key) {
+static bool pool_has_key(const CallLogState::PoolBlobKey& key) {
     std::lock_guard<std::mutex> lk(g_cl.pool_seen_mtx);
-    return g_cl.pool_seen.count(key) != 0;
+    auto it = g_cl.pool_seen.find(key);
+    return it != g_cl.pool_seen.end() && it->second != CallLogState::PoolEntryState::Failed;
 }
 
 static void emit_dirty_span_impl(VkDeviceMemory mem, VkDeviceSize base_off,
@@ -946,7 +1022,7 @@ static void emit_dirty_span_impl(VkDeviceMemory mem, VkDeviceSize base_off,
     // 1. FastCDC Content-Defined Chunking for large dirty spans (>= 128 KB)
     if (g_cl.fastcdc_enabled && span_len >= 128u * 1024u) {
         Hash128 whole_h = hash128(sp, span_len);
-        uint64_t whole_k = pool_seen_key(whole_h, "mem");
+        auto whole_k = pool_seen_key(whole_h, span_len, "mem");
         if (pool_has_key(whole_k)) {
             // O(1) whole-blob hit
             g_cl.pool_hits.fetch_add(1u, std::memory_order_relaxed);
@@ -987,7 +1063,7 @@ static void emit_dirty_span_impl(VkDeviceMemory mem, VkDeviceSize base_off,
     // 2. Content-addressed 2-strike pool dedup for 4KB..128KB spans
     if (span_len >= 4096u) {
         Hash128 h = hash128(sp, span_len);
-        uint64_t key = pool_seen_key(h, "mem");
+        auto key = pool_seen_key(h, span_len, "mem");
         if (pool_has_key(key) || span_len >= 65536u || g_cl.pool_seen_once.count(key)) {
             Hash128 stored = store_pool_blob_prehashed(sp, span_len, "mem", h);
             append_u8(sink, SMCL_OP_POOL_BLOB_REF);
@@ -1273,7 +1349,8 @@ static void harvest_ww_slab_locked(VkDeviceMemory mem, MappedRegion& r, std::vec
     std::vector<std::pair<size_t, size_t>> ranges;
     if (r.head_unaligned > 0) ranges.push_back({0u, r.head_unaligned});
     size_t i = 0;
-    const size_t base_delta = (size_t)(s.lo - (uintptr_t)r.host_ptr);
+    const uintptr_t slo = s.lo.load(std::memory_order_acquire);
+    const size_t base_delta = (size_t)(slo - (uintptr_t)r.host_ptr);
     bool any_rearm_fail = false;
     std::vector<uint32_t> failed_pages;
     while (i < pages.size()) {
@@ -1282,7 +1359,7 @@ static void harvest_ww_slab_locked(VkDeviceMemory mem, MappedRegion& r, std::vec
         while (i + 1 < pages.size() && pages[i + 1] == p1) { ++i; ++p1; }
         ++i;
         if (rearm) {
-            if (mprotect((void*)(s.lo + ((uintptr_t)p0 << 12)), (size_t)(p1 - p0) << 12, PROT_READ) != 0) {
+            if (mprotect((void*)(slo + ((uintptr_t)p0 << 12)), (size_t)(p1 - p0) << 12, PROT_READ) != 0) {
                 any_rearm_fail = true;
                 for (uint32_t pg = p0; pg < p1; ++pg) failed_pages.push_back(pg);
             }
@@ -1421,39 +1498,53 @@ static bool uffd_wp_probe_init() {
         close(uffd);
         return false;
     }
-    // 1-page self-test to guarantee PAGEMAP_SCAN + UFFD_WP_ASYNC work end-to-end on this kernel
-    void* pg = mmap(nullptr, 4096u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    // 2-page self-test (clean page + dirty page + re-arm check) to guarantee PAGEMAP_SCAN ABI
+    // and UFFD_WP_ASYNC work end-to-end without false positives (e.g. PAGE_IS_WPALLOWED vs PAGE_IS_WRITTEN).
+    void* pg = mmap(nullptr, 8192u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (pg == MAP_FAILED) { close(uffd); return false; }
     volatile uint8_t* vp = reinterpret_cast<volatile uint8_t*>(pg);
     vp[0] = 1u;
+    vp[4096] = 1u;
     struct uffdio_register reg{};
     reg.range.start = (uint64_t)(uintptr_t)pg;
-    reg.range.len = 4096u;
+    reg.range.len = 8192u;
     reg.mode = UFFDIO_REGISTER_MODE_WP;
     struct uffdio_writeprotect wp{};
     wp.range.start = (uint64_t)(uintptr_t)pg;
-    wp.range.len = 4096u;
+    wp.range.len = 8192u;
     wp.mode = UFFDIO_WRITEPROTECT_MODE_WP;
     bool ok = false;
     if (ioctl(uffd, UFFDIO_REGISTER, &reg) == 0 && ioctl(uffd, UFFDIO_WRITEPROTECT, &wp) == 0) {
-        vp[0] = 2u;
+        auto run_scan = [&](struct page_region* out_r, uint64_t cap) -> int {
+            struct pm_scan_arg arg{};
+            arg.size = sizeof(arg);
+            arg.flags = PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC;
+            arg.start = (uint64_t)(uintptr_t)pg;
+            arg.end = arg.start + 8192u;
+            arg.vec = (uint64_t)(uintptr_t)out_r;
+            arg.vec_len = cap;
+            arg.category_inverted = PAGE_IS_PFNZERO;
+            arg.category_mask = PAGE_IS_WRITTEN;
+            arg.return_mask = PAGE_IS_WRITTEN;
+            return ioctl(g_cl.pagemap_fd, PAGEMAP_SCAN, &arg);
+        };
         struct page_region out_reg[4]{};
-        struct pm_scan_arg arg{};
-        arg.size = sizeof(arg);
-        arg.flags = PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC;
-        arg.start = (uint64_t)(uintptr_t)pg;
-        arg.end = arg.start + 4096u;
-        arg.vec = (uint64_t)(uintptr_t)out_reg;
-        arg.vec_len = 4;
-        arg.category_inverted = PAGE_IS_PFNZERO;
-        arg.category_mask = PAGE_IS_WRITTEN;
-        arg.return_mask = PAGE_IS_WRITTEN;
-        int n = ioctl(g_cl.pagemap_fd, PAGEMAP_SCAN, &arg);
-        ok = (n == 1 && out_reg[0].start == arg.start);
-        struct uffdio_range urg{(uint64_t)(uintptr_t)pg, 4096u};
+        // 1. Clean scan must return 0 pages (proves PAGE_IS_WRITTEN != PAGE_IS_WPALLOWED)
+        int n0 = run_scan(out_reg, 4);
+        // 2. Write ONLY page 1; scan must return exactly page 1 with PAGE_IS_WRITTEN set
+        vp[4096] = 2u;
+        int n1 = run_scan(out_reg, 4);
+        bool dirty_ok = (n1 == 1 &&
+                         out_reg[0].start == (uint64_t)(uintptr_t)pg + 4096u &&
+                         out_reg[0].end == (uint64_t)(uintptr_t)pg + 8192u &&
+                         (out_reg[0].categories & PAGE_IS_WRITTEN) != 0ULL);
+        // 3. Re-arm check: immediate rescan with no further writes must return 0 pages
+        int n2 = run_scan(out_reg, 4);
+        ok = (n0 == 0 && dirty_ok && n2 == 0);
+        struct uffdio_range urg{(uint64_t)(uintptr_t)pg, 8192u};
         ioctl(uffd, UFFDIO_UNREGISTER, &urg);
     }
-    munmap(pg, 4096u);
+    munmap(pg, 8192u);
     if (!ok) { close(uffd); return false; }
     g_cl.uffd_fd = uffd;
     g_cl.uffd_wp_ready = true;
@@ -1490,6 +1581,25 @@ static void harvest_uffd_wp_slab_locked(VkDeviceMemory mem, MappedRegion& r, std
     std::vector<std::pair<size_t, size_t>> ranges;
     struct page_region vec[256];
     g_cl.uffd_scans++;
+    bool scan_failed = false;
+    int last_errno = 0;
+    auto& sh = g_cl.shadows[mem];
+    auto flush_changed_to_real = [&](size_t lo, size_t hi) {
+        if (sh.initialized && sh.data.size() >= (size_t)r.offset + hi) {
+            // Write back ONLY exact modified bytes so untouched bytes on the same page
+            // (e.g. concurrent GPU-written regions) are NEVER clobbered!
+            const uint8_t* prev = sh.data.data() + (size_t)r.offset;
+            size_t p = lo;
+            while (p < hi) {
+                while (p < hi && r.host_ptr[p] == prev[p]) ++p;
+                size_t s0 = p;
+                while (p < hi && r.host_ptr[p] != prev[p]) ++p;
+                if (p > s0) std::memcpy(r.real_ptr + s0, r.host_ptr + s0, p - s0);
+            }
+        } else {
+            std::memcpy(r.real_ptr + lo, r.host_ptr + lo, hi - lo);
+        }
+    };
     while (cur < end) {
         struct pm_scan_arg arg{};
         arg.size = sizeof(arg);
@@ -1502,19 +1612,37 @@ static void harvest_uffd_wp_slab_locked(VkDeviceMemory mem, MappedRegion& r, std
         arg.category_mask = PAGE_IS_WRITTEN;
         arg.return_mask = PAGE_IS_WRITTEN;
         int n = ioctl(g_cl.pagemap_fd, PAGEMAP_SCAN, &arg);
-        if (n < 0) break;
+        if (n < 0) {
+            scan_failed = true;
+            last_errno = errno;
+            break;
+        }
         for (int i = 0; i < n; ++i) {
             size_t lo = (size_t)(vec[i].start - base);
             size_t hi = std::min<size_t>((size_t)r.size, (size_t)(vec[i].end - base));
             if (lo < hi) {
-                // Flush exact dirty bytes from cached shadow RAM -> real NVIDIA mapping (fast WC burst!)
-                std::memcpy(r.real_ptr + lo, r.host_ptr + lo, hi - lo);
+                flush_changed_to_real(lo, hi);
                 ranges.push_back({lo, hi});
                 g_cl.uffd_dirty_pages += ((vec[i].end - vec[i].start) >> 12);
             }
         }
-        if (arg.walk_end <= cur) break;
+        if (arg.walk_end <= cur) {
+            scan_failed = true;
+            last_errno = EIO;
+            break;
+        }
         cur = (uintptr_t)arg.walk_end;
+    }
+    if (scan_failed) {
+        g_cl.capture_errors.fetch_add(1u, std::memory_order_relaxed);
+        fprintf(stderr, "[SmCallLog] ERROR: PAGEMAP_SCAN failed (errno=%d) at offset 0x%zx/0x%zx; flushing remaining tail fail-closed\n",
+                last_errno, (size_t)(cur - base), (size_t)r.size);
+        size_t rem_lo = (size_t)(cur - base);
+        size_t rem_hi = (size_t)r.size;
+        if (rem_lo < rem_hi) {
+            flush_changed_to_real(rem_lo, rem_hi);
+            ranges.push_back({rem_lo, rem_hi});
+        }
     }
     if (!ranges.empty()) {
         scan_mapped_ranges_locked(mem, r, ranges, sink);
@@ -1602,12 +1730,14 @@ static void pool_writer_loop() {
             }
             job = std::move(g_cl.p_queue.front());
             g_cl.p_queue.pop_front();
+            if (g_cl.p_queue_bytes >= job.pkt.size()) g_cl.p_queue_bytes -= job.pkt.size();
+            else g_cl.p_queue_bytes = 0;
             g_cl.p_busy_cnt++;
         }
         size_t disk_bytes = job.pkt.size();
         bool skip_existing_pool = (access(job.path.c_str(), F_OK) == 0);
-        FILE* f = skip_existing_pool ? nullptr : fopen(job.path.c_str(), "wb");
-        if (f) {
+        if (!skip_existing_pool) {
+            bool wrote_ok = false;
             if (job.use_zstd && g_cl.zstd.ready()) {
                 size_t bound = g_cl.zstd.bound(job.pkt.size());
                 if (comp_buf.size() < bound) comp_buf.resize(bound);
@@ -1615,21 +1745,24 @@ static void pool_writer_loop() {
                     ? g_cl.zstd.compress_cctx(cctx, comp_buf.data(), bound, job.pkt.data(), job.pkt.size(), g_cl.zstd.level)
                     : g_cl.zstd.compress(comp_buf.data(), bound, job.pkt.data(), job.pkt.size(), g_cl.zstd.level);
                 if (!g_cl.zstd.is_err(csz)) {
-                    fwrite(comp_buf.data(), 1, csz, f);
+                    wrote_ok = write_file_atomic_checked(job.path, comp_buf.data(), csz);
                     disk_bytes = csz;
-                } else {
-                    fwrite(job.pkt.data(), 1, job.pkt.size(), f);
                 }
             } else {
-                fwrite(job.pkt.data(), 1, job.pkt.size(), f);
+                wrote_ok = write_file_atomic_checked(job.path, job.pkt.data(), job.pkt.size());
+                disk_bytes = job.pkt.size();
             }
-            fclose(f);
-            g_cl.pool_disk_bytes.fetch_add(disk_bytes, std::memory_order_relaxed);
+            if (wrote_ok) {
+                g_cl.pool_disk_bytes.fetch_add(disk_bytes, std::memory_order_relaxed);
+            } else {
+                g_cl.capture_errors.fetch_add(1u, std::memory_order_relaxed);
+                fprintf(stderr, "[SmCallLog] ERROR: async pool_writer failed for %s\n", job.path.c_str());
+            }
         }
         {
             std::lock_guard<std::mutex> lk(g_cl.p_mtx);
             g_cl.p_busy_cnt--;
-            if ((g_cl.p_queue.empty() && g_cl.p_busy_cnt == 0) || g_cl.p_queue.size() == 4095u) {
+            if ((g_cl.p_queue.empty() && g_cl.p_busy_cnt == 0) || g_cl.p_queue.size() < 4096u) {
                 g_cl.p_drain_cv.notify_all();
             }
         }
@@ -3617,7 +3750,13 @@ void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize o
     uintptr_t p_hi = raw_hi & ~(uintptr_t)4095u;
 
     bool is_cached = (mem_prop_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0u;
-    bool want_uffd = (g_cl.dirty_mode == DirtyMode::AUTO || g_cl.dirty_mode == DirtyMode::UFFD_WP) &&
+    auto uit_map = g_cl.mem_usage.find(mem);
+    VkBufferUsageFlags bound_usage = (uit_map != g_cl.mem_usage.end()) ? uit_map->second : 0u;
+    const bool may_gpu_write = (bound_usage & (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)) != 0u;
+    // In AUTO mode, only use UFFD anonymous shadow mapping when the slab has no observed GPU-write usage
+    // (or when explicitly forced via SMRAST_CALLLOG_DIRTY=uffd).
+    bool want_uffd = ((g_cl.dirty_mode == DirtyMode::UFFD_WP) ||
+                      (g_cl.dirty_mode == DirtyMode::AUTO && !may_gpu_write)) &&
                      g_cl.uffd_wp_ready && out_app_ptr != nullptr && !is_cached && size >= 65536u &&
                      size <= 1024ull * 1024ull * 1024ull;
     bool want_ww = (g_cl.dirty_mode == DirtyMode::AUTO || g_cl.dirty_mode == DirtyMode::WRITEWATCH || g_cl.dirty_mode == DirtyMode::UFFD_WP);

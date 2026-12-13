@@ -2502,6 +2502,7 @@ SmSpirvAssetTexPatchResult sm_spirv_patch_fs_append_asset_mrt(std::vector<uint32
     std::unordered_map<uint32_t, TexVarInfo> tex_vars;
     std::unordered_map<uint32_t, uint32_t> out_var_loc;
     uint32_t num_color_outs = 0u;
+    (void)num_color_outs;
     for (const auto& kv : var_sc) {
         uint32_t vid = kv.first, sc = kv.second;
         if (sc == kStorageClassUConst) {
@@ -2924,8 +2925,23 @@ struct BdaEmitCtx {
         return val;
     }
 
-    // Emit: store uint32 `val_u32` at `base_u64_const_id + uint64(idx_u32) * 4`
-    void emit_bda_store_u32(std::vector<uint32_t>& out, uint32_t base_u64_id, uint32_t idx_u32, uint32_t val_u32) {
+    // Emit: guarded, Vulkan-Memory-Model race-free atomic store of `val_u32` at
+    // `base_u64_const_id + uint64(idx_u32) * 4` ONLY when `cond_bool` is true.
+    // Never writes page/word 0 on inactive lanes; records post-split block label for OpPhi fixup.
+    void emit_bda_guarded_atomic_store_u32(std::vector<uint32_t>& out,
+                                           uint32_t cond_bool,
+                                           uint32_t base_u64_id,
+                                           uint32_t idx_u32,
+                                           uint32_t val_u32,
+                                           uint32_t c_scope_device,
+                                           uint32_t c_sem_none,
+                                           std::unordered_map<uint32_t, uint32_t>& blk_end_lbl,
+                                           uint32_t cur_orig_lbl) {
+        const uint32_t then_lbl  = next_id++;
+        const uint32_t merge_lbl = next_id++;
+        push_spv_op(out, sm_spv::OpSelectionMerge, {merge_lbl, 0u});
+        push_spv_op(out, sm_spv::OpBranchConditional, {cond_bool, then_lbl, merge_lbl});
+        push_spv_op(out, sm_spv::OpLabel, {then_lbl});
         const uint32_t idx64 = next_id++;
         push_spv_op(out, sm_spv::OpUConvert, {ty_u64, idx64, idx_u32});
         const uint32_t byte_off = next_id++;
@@ -2936,7 +2952,32 @@ struct BdaEmitCtx {
         push_spv_op(out, sm_spv::OpConvertUToPtr, {ty_ptr_bda_blk, bptr, addr});
         const uint32_t uptr = next_id++;
         push_spv_op(out, sm_spv::OpAccessChain, {ty_ptr_bda_u32, uptr, bptr, c_zero_u32});
-        push_spv_op(out, sm_spv::OpStore, {uptr, val_u32, sm_spv::MemoryAccessAlignedMask, 4u});
+        push_spv_op(out, sm_spv::OpAtomicStore, {uptr, c_scope_device, c_sem_none, val_u32});
+        push_spv_op(out, sm_spv::OpBranch, {merge_lbl});
+        push_spv_op(out, sm_spv::OpLabel, {merge_lbl});
+        if (cur_orig_lbl != 0u) blk_end_lbl[cur_orig_lbl] = merge_lbl;
+    }
+
+    static void fixup_phi_predecessors(std::vector<uint32_t>& words,
+                                       uint32_t target_func_id,
+                                       const std::unordered_map<uint32_t, uint32_t>& blk_end_lbl) {
+        if (blk_end_lbl.empty()) return;
+        bool in_fn = false;
+        for (size_t p = 5u; p < words.size(); ) {
+            const uint32_t wc = words[p] >> 16u, op = words[p] & 0xFFFFu;
+            if (wc == 0u || p + wc > words.size()) break;
+            if (op == sm_spv::OpFunction && wc >= 3u) {
+                in_fn = (words[p + 2u] == target_func_id);
+            } else if (op == sm_spv::OpFunctionEnd) {
+                in_fn = false;
+            } else if (in_fn && op == sm_spv::OpPhi && wc >= 5u) {
+                for (uint32_t k = 4u; k < wc; k += 2u) {
+                    auto it = blk_end_lbl.find(words[p + k]);
+                    if (it != blk_end_lbl.end()) words[p + k] = it->second;
+                }
+            }
+            p += wc;
+        }
     }
 
     // Emit branch-free unsigned clamp: (x < cap) ? x : max_idx
@@ -3123,7 +3164,7 @@ static SmSpirvTaintPatchResult patch_ssbo_taint_impl(std::vector<uint32_t>& spv,
     bda.ty_ptr_bda_u32 = bda.next_id++;
 
     const uint32_t c_zero_u32    = bda.next_id++;
-    const uint32_t c_twelve_u32  = bda.next_id++;
+    const uint32_t c_one_u32     = bda.next_id++;
     const uint32_t c_hi_bit_u32  = bda.next_id++;
     const uint32_t c_lo_mask_u32 = bda.next_id++;
     const uint32_t c_ds_cap      = bda.next_id++;
@@ -3131,6 +3172,7 @@ static SmSpirvTaintPatchResult patch_ssbo_taint_impl(std::vector<uint32_t>& spv,
     const uint32_t c_pg_cap      = bda.next_id++;
     const uint32_t c_pg_max      = bda.next_id++;
     const uint32_t c_four_u64    = bda.next_id++;
+    const uint32_t c_twelve_u64  = bda.next_id++;
     const uint32_t c_bda_ds_u64  = bda.next_id++;
     const uint32_t c_bda_pg_u64  = bda.next_id++;
     bda.c_zero_u32 = c_zero_u32;
@@ -3185,7 +3227,7 @@ static SmSpirvTaintPatchResult patch_ssbo_taint_impl(std::vector<uint32_t>& spv,
         push_spv_op(out, sm_spv::OpTypePointer, {bda.ty_ptr_bda_u32, sm_spv::StorageClassPhysicalStorageBuffer, ty_u32});
 
         push_spv_op(out, sm_spv::OpConstant, {ty_u32, c_zero_u32, 0u});
-        push_spv_op(out, sm_spv::OpConstant, {ty_u32, c_twelve_u32, 12u});
+        push_spv_op(out, sm_spv::OpConstant, {ty_u32, c_one_u32, 1u});
         push_spv_op(out, sm_spv::OpConstant, {ty_u32, c_hi_bit_u32, 0x80000000u});
         push_spv_op(out, sm_spv::OpConstant, {ty_u32, c_lo_mask_u32, 0x7FFFFFFFu});
         push_spv_op(out, sm_spv::OpConstant, {ty_u32, c_ds_cap, ds_table_cap});
@@ -3193,9 +3235,10 @@ static SmSpirvTaintPatchResult patch_ssbo_taint_impl(std::vector<uint32_t>& spv,
         push_spv_op(out, sm_spv::OpConstant, {ty_u32, c_pg_cap, buf_pages_cap});
         push_spv_op(out, sm_spv::OpConstant, {ty_u32, c_pg_max, buf_pages_cap - 1u});
         for (const auto& kv : stride_const_id) {
-            push_spv_op(out, sm_spv::OpConstant, {ty_u32, kv.second, kv.first});
+            push_spv_op(out, sm_spv::OpConstant, {ty_u64, kv.second, kv.first, 0u});
         }
         push_spv_op(out, sm_spv::OpConstant, {ty_u64, c_four_u64, 4u, 0u});
+        push_spv_op(out, sm_spv::OpConstant, {ty_u64, c_twelve_u64, 12u, 0u});
         push_spv_op(out, sm_spv::OpConstant, {ty_u64, c_bda_ds_u64, static_cast<uint32_t>(bda_ds_table & 0xFFFFFFFFull), static_cast<uint32_t>(bda_ds_table >> 32u)});
         push_spv_op(out, sm_spv::OpConstant, {ty_u64, c_bda_pg_u64, static_cast<uint32_t>(bda_buf_pages & 0xFFFFFFFFull), static_cast<uint32_t>(bda_buf_pages >> 32u)});
         if (emit_vs_out) {
@@ -3212,6 +3255,8 @@ static SmSpirvTaintPatchResult patch_ssbo_taint_impl(std::vector<uint32_t>& spv,
     };
 
     constexpr uint32_t kOpReturn = 253u;
+    std::unordered_map<uint32_t, uint32_t> blk_end_lbl;
+    uint32_t cur_orig_lbl = 0u;
     for (size_t p = 5u; p < spv.size(); ) {
         const uint32_t wc = spv[p] >> 16u, op = spv[p] & 0xFFFFu;
         if (!caps_flushed && op != sm_spv::OpCapability) flush_caps();
@@ -3234,9 +3279,11 @@ static SmSpirvTaintPatchResult patch_ssbo_taint_impl(std::vector<uint32_t>& spv,
         if (op == sm_spv::OpFunction && wc >= 3u) {
             in_main = (spv[p + 2u] == main_func_id);
             in_entry_block = false;
+            cur_orig_lbl = 0u;
         } else if (op == sm_spv::OpFunctionEnd) {
-            in_main = false; in_entry_block = false;
+            in_main = false; in_entry_block = false; cur_orig_lbl = 0u;
         } else if (in_main && op == sm_spv::OpLabel) {
+            cur_orig_lbl = (wc >= 2u) ? spv[p + 1u] : 0u;
             if (!fn_vars_injected) {
                 out.insert(out.end(), spv.begin() + p, spv.begin() + p + wc);
                 fn_vars_injected = true;
@@ -3260,7 +3307,15 @@ static SmSpirvTaintPatchResult patch_ssbo_taint_impl(std::vector<uint32_t>& spv,
                 const uint32_t didx = ensure_u32_val(site.desc_idx_ssa);
                 const uint32_t eidx = ensure_u32_val(site.elem_idx_ssa);
                 const uint32_t slot = bda.emit_uclamp(out, didx, c_ds_cap, c_ds_max);
-                const uint32_t entry = bda.emit_bda_load_u32(out, c_bda_ds_u64, slot);
+                // Each descriptor slot occupies 2 u32 words:
+                //   word[slot*2 + 0] = entry (bit31 ? static_aid : base_page + (desc_off >> 12))
+                //   word[slot*2 + 1] = sub_page_off (desc_off & 4095) -> preserves exact carry across 4KB boundary!
+                const uint32_t slot2 = bda.next_id++;
+                push_spv_op(out, sm_spv::OpShiftLeftLogical, {ty_u32, slot2, slot, c_one_u32});
+                const uint32_t slot2_p1 = bda.next_id++;
+                push_spv_op(out, sm_spv::OpIAdd, {ty_u32, slot2_p1, slot2, c_one_u32});
+                const uint32_t entry   = bda.emit_bda_load_u32(out, c_bda_ds_u64, slot2);
+                const uint32_t sub_off = bda.emit_bda_load_u32(out, c_bda_ds_u64, slot2_p1);
                 const uint32_t hi = bda.next_id++;
                 push_spv_op(out, sm_spv::OpBitwiseAnd, {ty_u32, hi, entry, c_hi_bit_u32});
                 const uint32_t is_static = bda.next_id++;
@@ -3271,10 +3326,19 @@ static SmSpirvTaintPatchResult patch_ssbo_taint_impl(std::vector<uint32_t>& spv,
                 push_spv_op(out, sm_spv::OpINotEqual, {ty_bool, entry_nz, entry, c_zero_u32});
                 const uint32_t is_dyn = bda.next_id++;
                 push_spv_op(out, sm_spv::OpLogicalAnd, {ty_bool, is_dyn, not_static, entry_nz});
-                const uint32_t boff = bda.next_id++;
-                push_spv_op(out, sm_spv::OpIMul, {ty_u32, boff, eidx, stride_const_id[site.stride]});
+                // 64-bit byte-exact offset + sub-page carry: ((u64(eidx) * u64(stride) + u64(sub_off)) >> 12)
+                const uint32_t eidx64 = bda.next_id++;
+                push_spv_op(out, sm_spv::OpUConvert, {ty_u64, eidx64, eidx});
+                const uint32_t boff64 = bda.next_id++;
+                push_spv_op(out, sm_spv::OpIMul, {ty_u64, boff64, eidx64, stride_const_id[site.stride]});
+                const uint32_t sub64 = bda.next_id++;
+                push_spv_op(out, sm_spv::OpUConvert, {ty_u64, sub64, sub_off});
+                const uint32_t tot64 = bda.next_id++;
+                push_spv_op(out, sm_spv::OpIAdd, {ty_u64, tot64, boff64, sub64});
+                const uint32_t pg_delta64 = bda.next_id++;
+                push_spv_op(out, sm_spv::OpShiftRightLogical, {ty_u64, pg_delta64, tot64, c_twelve_u64});
                 const uint32_t pg_delta = bda.next_id++;
-                push_spv_op(out, sm_spv::OpShiftRightLogical, {ty_u32, pg_delta, boff, c_twelve_u32});
+                push_spv_op(out, sm_spv::OpUConvert, {ty_u32, pg_delta, pg_delta64});
                 const uint32_t raw_pg = bda.next_id++;
                 push_spv_op(out, sm_spv::OpIAdd, {ty_u32, raw_pg, entry, pg_delta});
                 const uint32_t cl_pg = bda.emit_uclamp(out, raw_pg, c_pg_cap, c_pg_max);
@@ -3303,9 +3367,9 @@ static SmSpirvTaintPatchResult patch_ssbo_taint_impl(std::vector<uint32_t>& spv,
                     push_spv_op(out, sm_spv::OpINotEqual, {ty_bool, aid_nz, cur_aid, c_zero_u32});
                     const uint32_t do_w = bda.next_id++;
                     push_spv_op(out, sm_spv::OpLogicalAnd, {ty_bool, do_w, aid_nz, is_dyn});
-                    const uint32_t safe_pg = bda.next_id++;
-                    push_spv_op(out, sm_spv::OpSelect, {ty_u32, safe_pg, do_w, cl_pg, c_zero_u32});
-                    bda.emit_bda_store_u32(out, c_bda_pg_u64, safe_pg, cur_aid);
+                    bda.emit_bda_guarded_atomic_store_u32(
+                        out, do_w, c_bda_pg_u64, cl_pg, cur_aid,
+                        c_one_u32, c_zero_u32, blk_end_lbl, cur_orig_lbl);
                 }
             }
             if (emit_vs_out && op == kOpReturn) {
@@ -3321,6 +3385,7 @@ static SmSpirvTaintPatchResult patch_ssbo_taint_impl(std::vector<uint32_t>& spv,
 
     if (!decs_flushed) flush_decs();
     if (!decls_flushed) flush_decls();
+    BdaEmitCtx::fixup_phi_predecessors(out, main_func_id, blk_end_lbl);
     out[3u] = bda.next_id;
     spv.swap(out);
     res.patched = true;
@@ -3657,6 +3722,8 @@ SmSpirvTaintPatchResult sm_spirv_patch_fs_rt_taint(std::vector<uint32_t>& spv,
     };
 
     constexpr uint32_t kOpReturn = 253u;
+    std::unordered_map<uint32_t, uint32_t> blk_end_lbl;
+    uint32_t cur_orig_lbl = 0u;
     for (size_t p = 5u; p < spv.size(); ) {
         const uint32_t wc = spv[p] >> 16u, op = spv[p] & 0xFFFFu;
         if (!caps_flushed && op != sm_spv::OpCapability) flush_caps();
@@ -3680,9 +3747,11 @@ SmSpirvTaintPatchResult sm_spirv_patch_fs_rt_taint(std::vector<uint32_t>& spv,
         if (op == sm_spv::OpFunction && wc >= 3u) {
             in_main = (spv[p + 2u] == main_func_id);
             in_entry_block = false;
+            cur_orig_lbl = 0u;
         } else if (op == sm_spv::OpFunctionEnd) {
-            in_main = false; in_entry_block = false;
+            in_main = false; in_entry_block = false; cur_orig_lbl = 0u;
         } else if (in_main && op == sm_spv::OpLabel) {
+            cur_orig_lbl = (wc >= 2u) ? spv[p + 1u] : 0u;
             if (!fn_vars_injected) {
                 out.insert(out.end(), spv.begin() + p, spv.begin() + p + wc);
                 fn_vars_injected = true;
@@ -3771,9 +3840,9 @@ SmSpirvTaintPatchResult sm_spirv_patch_fs_rt_taint(std::vector<uint32_t>& spv,
                     push_spv_op(out, sm_spv::OpINotEqual, {ty_bool, aid_nz, cur_aid, c_zero_u32});
                     const uint32_t do_w = bda.next_id++;
                     push_spv_op(out, sm_spv::OpLogicalAnd, {ty_bool, do_w, aid_nz, valid_b});
-                    const uint32_t safe_w = bda.next_id++;
-                    push_spv_op(out, sm_spv::OpSelect, {ty_u32, safe_w, do_w, cl_w, c_zero_u32});
-                    bda.emit_bda_store_u32(out, c_bda_prov_u64, safe_w, cur_aid);
+                    bda.emit_bda_guarded_atomic_store_u32(
+                        out, do_w, c_bda_prov_u64, cl_w, cur_aid,
+                        c_one_u32, c_zero_u32, blk_end_lbl, cur_orig_lbl);
                 }
             }
 
@@ -3797,9 +3866,9 @@ SmSpirvTaintPatchResult sm_spirv_patch_fs_rt_taint(std::vector<uint32_t>& spv,
                 push_spv_op(out, sm_spv::OpINotEqual, {ty_bool, aid_nz, cur_aid, c_zero_u32});
                 const uint32_t do_w = bda.next_id++;
                 push_spv_op(out, sm_spv::OpLogicalAnd, {ty_bool, do_w, aid_nz, valid_b});
-                const uint32_t safe_w = bda.next_id++;
-                push_spv_op(out, sm_spv::OpSelect, {ty_u32, safe_w, do_w, cl_w, c_zero_u32});
-                bda.emit_bda_store_u32(out, c_bda_prov_u64, safe_w, cur_aid);
+                bda.emit_bda_guarded_atomic_store_u32(
+                    out, do_w, c_bda_prov_u64, cl_w, cur_aid,
+                    c_one_u32, c_zero_u32, blk_end_lbl, cur_orig_lbl);
             }
         }
 
@@ -3809,6 +3878,7 @@ SmSpirvTaintPatchResult sm_spirv_patch_fs_rt_taint(std::vector<uint32_t>& spv,
 
     if (!decs_flushed) flush_decs();
     if (!decls_flushed) flush_decls();
+    BdaEmitCtx::fixup_phi_predecessors(out, main_func_id, blk_end_lbl);
     out[3u] = bda.next_id;
     spv.swap(out);
     res.patched = true;

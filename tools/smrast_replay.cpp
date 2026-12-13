@@ -25,6 +25,7 @@
 #include <unordered_set>
 #include <map>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -1100,7 +1101,28 @@ struct VkReplayEngine {
     uint32_t tap_asset_w = 0, tap_asset_h = 0;
     std::unordered_map<uint64_t, VkPipeline> tap_asset_pipes;
     struct PatchedFsEntry { VkShaderModule mod = VK_NULL_HANDLE; bool has_asset_tex = false; };
-    std::unordered_map<uint64_t, PatchedFsEntry> tap_asset_fs_cache;
+    struct TapAssetFsKey {
+        uint64_t skey = 0;
+        uint32_t nc = 0;
+        bool has_draw_mrt = false;
+        std::array<uint32_t, 8> col_fmts{};
+        bool operator==(const TapAssetFsKey& o) const {
+            return skey == o.skey && nc == o.nc && has_draw_mrt == o.has_draw_mrt && col_fmts == o.col_fmts;
+        }
+    };
+    struct TapAssetFsKeyHash {
+        size_t operator()(const TapAssetFsKey& k) const noexcept {
+            uint64_t h = k.skey ^ (static_cast<uint64_t>(k.nc) << 32u) ^ (k.has_draw_mrt ? 0xA55E7001ull : 0xA55E7002ull);
+            for (uint32_t i = 0; i < 8u; ++i) {
+                h ^= static_cast<uint64_t>(k.col_fmts[i]) + 0x9E3779B97F4A7C15ull + (h << 6u) + (h >> 2u);
+            }
+            return static_cast<size_t>(h);
+        }
+    };
+    std::unordered_map<TapAssetFsKey, PatchedFsEntry, TapAssetFsKeyHash> tap_asset_fs_cache;
+    bool sync_faulted = false;
+    bool strict_replay = false;
+    uint64_t stat_decode_errors = 0;
     std::unordered_map<uint64_t, std::vector<uint32_t>> mod_spv_words;
     std::unordered_map<uint64_t, std::vector<uint32_t>> inline_mod_spv_words;
     std::unordered_map<uint64_t, SmSpirvFsNormalInfo> tap_fs_normal_info;
@@ -2710,9 +2732,10 @@ struct VkReplayEngine {
         }
     }
 
-    void wait_resolved_mq_lanes() {
-        if (device_lost) return;
+    VkResult wait_resolved_mq_lanes() {
+        if (device_lost) return VK_ERROR_DEVICE_LOST;
         auto wt0 = std::chrono::steady_clock::now();
+        VkResult wr = VK_SUCCESS;
         if (WaitSemaphores) {
             VkSemaphore wsems[4];
             uint64_t wvals[4];
@@ -2727,23 +2750,27 @@ struct VkReplayEngine {
             }
             if (wcnt > 0) {
                 VkSemaphoreWaitInfo swi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, wcnt, wsems, wvals};
-                VkResult wr = WaitSemaphores(dev, &swi, 30000000000ull);
+                wr = WaitSemaphores(dev, &swi, 30000000000ull);
                 if (wr != VK_SUCCESS) {
                     stat_submit_fail++;
-                    fprintf(stderr, "[replay] ERROR: wait_resolved_mq_lanes WaitSemaphores r=%d\n", (int)wr);
+                    sync_faulted = true;
+                    fprintf(stderr, "[replay] ERROR: wait_resolved_mq_lanes WaitSemaphores r=%d (unresolved_dag=%zu)\n",
+                            (int)wr, unresolved_dag.size());
                     if (wr == VK_ERROR_DEVICE_LOST) device_lost = true;
                 }
             }
         } else {
-            VkResult wr = QueueWaitIdle(q_slots[3]);
+            wr = QueueWaitIdle(q_slots[3]);
             if (wr == VK_SUCCESS && q_slots[0] != q_slots[3]) wr = QueueWaitIdle(q_slots[0]);
             if (wr != VK_SUCCESS) {
                 stat_submit_fail++;
+                sync_faulted = true;
                 if (wr == VK_ERROR_DEVICE_LOST) device_lost = true;
             }
         }
         prof_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wt0).count();
         for (uint8_t l = 0; l < 4u; ++l) reap_mq_slot(l);
+        return wr;
     }
 
     void flush_mq_uploads() {
@@ -2767,7 +2794,8 @@ struct VkReplayEngine {
         BeginCommandBuffer(cb, &bi);
         emit_pending_preamble(cb);
         EndCommandBuffer(cb);
-        uint64_t next_val = ++upload_sem_val;
+        const uint64_t cand_val = upload_sem_val + 1ull;
+        uint64_t cand_waited[3] = {last_lane_waited_by_upload[0], last_lane_waited_by_upload[1], last_lane_waited_by_upload[2]};
         auto st0 = std::chrono::steady_clock::now();
         VkResult sr = VK_SUCCESS;
         if (QueueSubmit2 && upload_sem) {
@@ -2775,15 +2803,15 @@ struct VkReplayEngine {
             uint32_t wcnt = 0;
             if (war_sync) {
                 for (int l = 0; l < 3; ++l) {
-                    if (lane_done_sem[l] && lane_resolved_val[l] > last_lane_waited_by_upload[l]) {
+                    if (lane_done_sem[l] && lane_resolved_val[l] > cand_waited[l]) {
                         w_infos[wcnt++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr,
                             lane_done_sem[l], lane_resolved_val[l], VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0};
-                        last_lane_waited_by_upload[l] = lane_resolved_val[l];
+                        cand_waited[l] = lane_resolved_val[l];
                     }
                 }
             }
             VkCommandBufferSubmitInfo cbsi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cb, 0};
-            VkSemaphoreSubmitInfo sigi{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, upload_sem, next_val, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
+            VkSemaphoreSubmitInfo sigi{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, upload_sem, cand_val, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
             VkSubmitInfo2 si2{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, wcnt, wcnt ? w_infos : nullptr, 1, &cbsi, 1, &sigi};
             sr = QueueSubmit2(q_slots[3], 1, &si2, ms.fence);
         } else {
@@ -2791,33 +2819,40 @@ struct VkReplayEngine {
             uint32_t wcnt = 0;
             if (war_sync) {
                 for (int l = 0; l < 3; ++l) {
-                    if (lane_done_sem[l] && lane_resolved_val[l] > last_lane_waited_by_upload[l]) {
+                    if (lane_done_sem[l] && lane_resolved_val[l] > cand_waited[l]) {
                         w_sems[wcnt] = lane_done_sem[l];
                         w_vals[wcnt] = lane_resolved_val[l];
                         w_stages[wcnt] = VK_PIPELINE_STAGE_TRANSFER_BIT;
                         wcnt++;
-                        last_lane_waited_by_upload[l] = lane_resolved_val[l];
+                        cand_waited[l] = lane_resolved_val[l];
                     }
                 }
             }
             VkTimelineSemaphoreSubmitInfo tsi{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr,
                 wcnt, wcnt ? w_vals : nullptr,
-                upload_sem ? 1u : 0u, upload_sem ? &next_val : nullptr};
+                upload_sem ? 1u : 0u, upload_sem ? &cand_val : nullptr};
             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, (upload_sem || wcnt) ? (void*)&tsi : nullptr,
                 wcnt, wcnt ? w_sems : nullptr, wcnt ? w_stages : nullptr,
                 1, &cb, upload_sem ? 1u : 0u, upload_sem ? &upload_sem : nullptr};
             sr = QueueSubmit(q_slots[3], 1, &si, ms.fence);
         }
         prof_submit_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - st0).count();
-        stat_batches_submitted++;
-        if (had_staging) {
-            staging_inflight.push_back({next_val, batch_staging_end});
-        }
-        if (sr != VK_SUCCESS) {
+        if (sr == VK_SUCCESS) {
+            upload_sem_val = cand_val;
+            for (int l = 0; l < 3; ++l) last_lane_waited_by_upload[l] = cand_waited[l];
+            stat_batches_submitted++;
+            if (had_staging) {
+                staging_inflight.push_back({cand_val, batch_staging_end});
+            }
+            mq_inflight[3].push_back(std::move(ms));
+        } else {
             stat_submit_fail++;
+            sync_faulted = true;
+            fprintf(stderr, "[replay] ERROR: flush_mq_uploads QueueSubmit failed r=%d\n", (int)sr);
             if (sr == VK_ERROR_DEVICE_LOST) device_lost = true;
+            if (ms.cp && ResetCommandPool) ResetCommandPool(dev, ms.cp, 0);
+            mq_free[3].push_back(std::move(ms));
         }
-        mq_inflight[3].push_back(std::move(ms));
     }
 
     template<typename Fn>
@@ -2836,22 +2871,23 @@ struct VkReplayEngine {
         emit_pending_preamble(cb);
         fn(cb);
         EndCommandBuffer(cb);
-        uint64_t next_val = ++upload_sem_val;
+        const uint64_t cand_val = upload_sem_val + 1ull;
+        uint64_t cand_waited[3] = {last_lane_waited_by_upload[0], last_lane_waited_by_upload[1], last_lane_waited_by_upload[2]};
         VkResult sr = VK_SUCCESS;
         if (QueueSubmit2 && upload_sem) {
             VkSemaphoreSubmitInfo w_infos[3];
             uint32_t wcnt = 0;
             if (war_sync) {
                 for (int l = 0; l < 3; ++l) {
-                    if (lane_done_sem[l] && lane_resolved_val[l] > last_lane_waited_by_upload[l]) {
+                    if (lane_done_sem[l] && lane_resolved_val[l] > cand_waited[l]) {
                         w_infos[wcnt++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr,
                             lane_done_sem[l], lane_resolved_val[l], VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0};
-                        last_lane_waited_by_upload[l] = lane_resolved_val[l];
+                        cand_waited[l] = lane_resolved_val[l];
                     }
                 }
             }
             VkCommandBufferSubmitInfo cbsi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cb, 0};
-            VkSemaphoreSubmitInfo sigi{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, upload_sem, next_val, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
+            VkSemaphoreSubmitInfo sigi{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, upload_sem, cand_val, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
             VkSubmitInfo2 si2{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, wcnt, wcnt ? w_infos : nullptr, 1, &cbsi, 1, &sigi};
             sr = QueueSubmit2(q_slots[3], 1, &si2, ms.fence);
         } else {
@@ -2859,48 +2895,62 @@ struct VkReplayEngine {
             uint32_t wcnt = 0;
             if (war_sync) {
                 for (int l = 0; l < 3; ++l) {
-                    if (lane_done_sem[l] && lane_resolved_val[l] > last_lane_waited_by_upload[l]) {
+                    if (lane_done_sem[l] && lane_resolved_val[l] > cand_waited[l]) {
                         w_sems[wcnt] = lane_done_sem[l];
                         w_vals[wcnt] = lane_resolved_val[l];
                         w_stages[wcnt] = VK_PIPELINE_STAGE_TRANSFER_BIT;
                         wcnt++;
-                        last_lane_waited_by_upload[l] = lane_resolved_val[l];
+                        cand_waited[l] = lane_resolved_val[l];
                     }
                 }
             }
             VkTimelineSemaphoreSubmitInfo tsi{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr,
                 wcnt, wcnt ? w_vals : nullptr,
-                upload_sem ? 1u : 0u, upload_sem ? &next_val : nullptr};
+                upload_sem ? 1u : 0u, upload_sem ? &cand_val : nullptr};
             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, (upload_sem || wcnt) ? (void*)&tsi : nullptr,
                 wcnt, wcnt ? w_sems : nullptr, wcnt ? w_stages : nullptr,
                 1, &cb, upload_sem ? 1u : 0u, upload_sem ? &upload_sem : nullptr};
             sr = QueueSubmit(q_slots[3], 1, &si, ms.fence);
         }
-        if (had_staging) {
-            staging_inflight.push_back({next_val, batch_staging_end});
-        }
-        if (sr != VK_SUCCESS) {
+        if (sr == VK_SUCCESS) {
+            upload_sem_val = cand_val;
+            for (int l = 0; l < 3; ++l) last_lane_waited_by_upload[l] = cand_waited[l];
+            if (had_staging) {
+                staging_inflight.push_back({cand_val, batch_staging_end});
+            }
+            mq_inflight[3].push_back(std::move(ms));
+        } else {
             stat_submit_fail++;
+            sync_faulted = true;
+            fprintf(stderr, "[replay] ERROR: submit_mq_upload_cmd QueueSubmit failed r=%d\n", (int)sr);
             if (sr == VK_ERROR_DEVICE_LOST) device_lost = true;
+            if (ms.cp && ResetCommandPool) ResetCommandPool(dev, ms.cp, 0);
+            mq_free[3].push_back(std::move(ms));
         }
-        mq_inflight[3].push_back(std::move(ms));
     }
 
     void retire_slot(size_t s) {
         FrameSlot& sl = slots[s];
+        bool proven_complete = true;
         if (mq_present_inflight[s] && !device_lost && mq_present_fences[s]) {
             auto wt0 = std::chrono::steady_clock::now();
             VkResult wr = WaitForFences(dev, 1, &mq_present_fences[s], VK_TRUE, UINT64_MAX);
             prof_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wt0).count();
             if (wr != VK_SUCCESS) {
                 stat_submit_fail++;
+                sync_faulted = true;
+                proven_complete = false;
                 fprintf(stderr, "[replay] ERROR: retire_slot(%zu) mq_present WaitForFences r=%d\n", s, (int)wr);
                 if (wr == VK_ERROR_DEVICE_LOST) device_lost = true;
+            } else {
+                ResetFences(dev, 1, &mq_present_fences[s]);
+                mq_present_inflight[s] = false;
+                if (!sl.destroys.empty()) {
+                    if (wait_resolved_mq_lanes() != VK_SUCCESS || !unresolved_dag.empty()) proven_complete = false;
+                } else {
+                    for (uint8_t l = 0; l < 4u; ++l) reap_mq_slot(l);
+                }
             }
-            ResetFences(dev, 1, &mq_present_fences[s]);
-            mq_present_inflight[s] = false;
-            if (!sl.destroys.empty()) wait_resolved_mq_lanes();
-            else for (uint8_t l = 0; l < 4u; ++l) reap_mq_slot(l);
         }
         if (sl.in_flight && !device_lost) {
             auto wt0 = std::chrono::steady_clock::now();
@@ -2908,13 +2958,17 @@ struct VkReplayEngine {
             prof_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wt0).count();
             if (wr != VK_SUCCESS) {
                 stat_submit_fail++;
+                sync_faulted = true;
+                proven_complete = false;
                 fprintf(stderr, "[replay] ERROR: retire_slot(%zu) WaitForFences r=%d (seq=%llu)\n",
                         s, (int)wr, (unsigned long long)sl.submit_seq);
                 if (wr == VK_ERROR_DEVICE_LOST) device_lost = true;
+            } else {
+                ResetFences(dev, 1, &sl.fence);
+                sl.in_flight = false;
             }
-            ResetFences(dev, 1, &sl.fence);
-            sl.in_flight = false;
         }
+        if (!proven_complete) return; // Fail-closed: NEVER reset pools or destroy objects without CompletionProof!
         if (sl.cb_used > 0 || sl.cb_submitted > 0) {
             if (!device_lost && sl.cp && ResetCommandPool) ResetCommandPool(dev, sl.cp, 0);
             sl.cb_used = 0;
@@ -3086,34 +3140,48 @@ struct VkReplayEngine {
         }
     }
 
-    void drain_all_gpu() {
+    bool drain_all_gpu() {
         stat_drains++;
         if (sync_mode) {
             flush_pending_cbs();
             bound_non_uab_ds.clear();
-            return;
+            return !device_lost && !sync_faulted;
         }
         if (seen_mq) {
             flush_mq_uploads();
             FrameSlot& cur = slots[cur_slot];
             if (cur.cb_used > cur.cb_submitted) submit_current_batch(false);
+            bool all_queues_idle = false;
             if (!device_lost) {
-                wait_resolved_mq_lanes();
-                if (unresolved_dag.empty()) {
+                VkResult wr = wait_resolved_mq_lanes();
+                if (wr == VK_SUCCESS && unresolved_dag.empty()) {
                     auto wt0 = std::chrono::steady_clock::now();
-                    VkResult wr = QueueWaitIdle(q_slots[3]);
-                    for (int l = 0; l < 3 && wr == VK_SUCCESS; ++l) {
-                        if (q_slots[l] != q_slots[3]) wr = QueueWaitIdle(q_slots[l]);
+                    VkResult qwr = QueueWaitIdle(q_slots[3]);
+                    for (int l = 0; l < 3 && qwr == VK_SUCCESS; ++l) {
+                        if (q_slots[l] != q_slots[3]) qwr = QueueWaitIdle(q_slots[l]);
                     }
                     prof_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wt0).count();
-                    if (wr != VK_SUCCESS) {
+                    if (qwr == VK_SUCCESS) {
+                        all_queues_idle = true;
+                    } else {
                         stat_submit_fail++;
-                        fprintf(stderr, "[replay] ERROR: drain_all_gpu(mq) QueueWaitIdle r=%d\n", (int)wr);
-                        if (wr == VK_ERROR_DEVICE_LOST) device_lost = true;
+                        sync_faulted = true;
+                        fprintf(stderr, "[replay] ERROR: drain_all_gpu(mq) QueueWaitIdle r=%d\n", (int)qwr);
+                        if (qwr == VK_ERROR_DEVICE_LOST) device_lost = true;
                     }
                 }
             }
             for (uint8_t l = 0; l < 4u; ++l) reap_mq_slot(l);
+            // P0-01 FAIL-CLOSED LIFETIME INVARIANT:
+            // NEVER reset in-flight staging, fences, command pools, or deferred destroys unless
+            // GPU completion is strictly proven (`all_queues_idle == true`, VUID-01123).
+            if (!all_queues_idle) {
+                if (!device_lost) {
+                    fprintf(stderr, "[replay] WARN: drain_all_gpu(mq) completion unproven (unresolved_dag=%zu); skipping unsafe resource retirement\n",
+                            unresolved_dag.size());
+                }
+                return false;
+            }
             staging_inflight.clear();
             staging_head = 0;
             staging_tail = 0;
@@ -3136,22 +3204,27 @@ struct VkReplayEngine {
             }
             in_suspended_rp = false;
             bound_non_uab_ds.clear();
-            return;
+            return true;
         }
         FrameSlot& cur = slots[cur_slot];
         if (cur.cb_used > cur.cb_submitted || !pending_upds.empty() || !pending_qresets.empty()) {
             submit_current_batch(false);
         }
+        bool idle_ok = false;
         if (!device_lost) {
             auto wt0 = std::chrono::steady_clock::now();
             VkResult wr = QueueWaitIdle(q);
             prof_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wt0).count();
-            if (wr != VK_SUCCESS) {
+            if (wr == VK_SUCCESS) {
+                idle_ok = true;
+            } else {
                 stat_submit_fail++;
+                sync_faulted = true;
                 fprintf(stderr, "[replay] ERROR: drain_all_gpu QueueWaitIdle r=%d\n", (int)wr);
                 if (wr == VK_ERROR_DEVICE_LOST) device_lost = true;
             }
         }
+        if (!idle_ok) return false;
         for (size_t s = 0; s < NUM_SLOTS; ++s) {
             FrameSlot& sl = slots[s];
             if (sl.in_flight && !device_lost && sl.fence) {
@@ -3170,6 +3243,7 @@ struct VkReplayEngine {
         }
         in_suspended_rp = false;
         bound_non_uab_ds.clear();
+        return true;
     }
 
     void flush_pending_cbs() {
@@ -4307,11 +4381,14 @@ struct VkReplayEngine {
         bool fs_patched = false;
         bool fs_has_asset_tex = false;
         if (fs_idx >= 0 && stage_spvs[fs_idx]) {
-            uint64_t fck = stage_skeys[fs_idx] ^ ((uint64_t)nc << 32u) ^ (has_draw_mrt ? 0xA55E7001ull : 0xA55E7002ull);
+            TapAssetFsKey fck{};
+            fck.skey = stage_skeys[fs_idx];
+            fck.nc = nc;
+            fck.has_draw_mrt = has_draw_mrt;
             uint32_t col_fmts_u32[8]{};
             for (uint32_t fi = 0u; fi < nc && fi < 8u; ++fi) {
                 col_fmts_u32[fi] = static_cast<uint32_t>(col_fmts[fi]);
-                fck ^= (static_cast<uint64_t>(col_fmts_u32[fi]) << ((fi & 3u) * 11u)) * 0x9E3779B97F4A7C15ull;
+                fck.col_fmts[fi] = col_fmts_u32[fi];
             }
             auto fcit = (stage_skeys[fs_idx] != 0ull) ? tap_asset_fs_cache.find(fck) : tap_asset_fs_cache.end();
             if (fcit != tap_asset_fs_cache.end()) {
@@ -4533,8 +4610,10 @@ struct VkReplayEngine {
 
     void taint_sync_buf_slot(uint32_t slot, const SmDsBufBinding& b) {
         if (!taint_ready || !taint_ds_ptr || slot >= TAINT_DS_CAP) return;
-        const uint32_t prev = taint_ds_ptr[slot];
+        const size_t widx = (size_t)slot * 2u;
+        const uint32_t prev = taint_ds_ptr[widx];
         uint32_t val = 0u;
+        uint32_t sub_off = 0u;
         if (b.buf_id) {
             const uint32_t aid = taint_resolve_raw_buf_asset(b.buf_id, b.off, b.rng);
             if (aid != 0u) {
@@ -4543,11 +4622,15 @@ struct VkReplayEngine {
                 const uint32_t base = taint_alloc_buf_pages(b.buf_id);
                 if (base != 0u) {
                     const uint64_t pg = (uint64_t)base + (b.off >> 12u);
-                    if (pg > 0ull && pg < (uint64_t)TAINT_PAGES_CAP) val = (uint32_t)pg;
+                    if (pg > 0ull && pg < (uint64_t)TAINT_PAGES_CAP) {
+                        val = (uint32_t)pg;
+                        sub_off = (uint32_t)(b.off & 4095ull);
+                    }
                 }
             }
         }
-        taint_ds_ptr[slot] = val;
+        taint_ds_ptr[widx + 0u] = val;
+        taint_ds_ptr[widx + 1u] = sub_off;
         const bool was_st = (prev & 0x80000000u) != 0u;
         const bool now_st = (val & 0x80000000u) != 0u;
         if (!was_st && now_st) {
@@ -4717,7 +4800,7 @@ struct VkReplayEngine {
             out_bda = GetBufferDeviceAddress(dev, &ai);
             return out_bda != 0ull;
         };
-        if (!make_bda_buf((VkDeviceSize)TAINT_DS_CAP * 4ull,
+        if (!make_bda_buf((VkDeviceSize)TAINT_DS_CAP * 8ull,
                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true,
                           taint_ds_buf, taint_ds_mem, &taint_ds_ptr, taint_ds_bda) ||
             !make_bda_buf((VkDeviceSize)TAINT_PAGES_CAP * 4ull,
@@ -4901,7 +4984,7 @@ struct VkReplayEngine {
             uint32_t slot = 0u;
             if (!taint_eval_desc_slot(r, slot) || slot >= TAINT_DS_CAP) continue;
             if (!r.is_dynamic) {
-                if (check_static && (taint_ds_ptr[slot] & 0x80000000u) != 0u) return true;
+                if (check_static && (taint_ds_ptr[(size_t)slot * 2u] & 0x80000000u) != 0u) return true;
                 if (check_dirty_dyn && !taint_dirty_gpu_bufs.empty()) {
                     for (int s = 0; s < 4; ++s) {
                         const uint64_t dsid = bound_ds[s];
@@ -4954,7 +5037,7 @@ struct VkReplayEngine {
                     const auto& vec = bkv.second;
                     const size_t end = std::min<size_t>(vec.size(), hi);
                     for (size_t idx = slot; idx < end; ++idx) {
-                        const uint32_t ent = taint_ds_ptr[idx];
+                        const uint32_t ent = taint_ds_ptr[idx * 2u];
                         if (ent != 0u && (ent & 0x80000000u) == 0u && vec[idx].buf_id != 0ull) {
                             taint_dirty_gpu_bufs.insert(vec[idx].buf_id);
                         }
@@ -8849,7 +8932,7 @@ struct VkReplayEngine {
                     rt_prov_pixels.empty() ? nullptr : &rt_prov_pixels,
                     tap_frame.ds_snaps.empty() ? nullptr : &tap_frame.ds_snaps);
 
-                snprintf(bpath, sizeof(bpath), "%s/f%06llu_asset_id_fmt98.bin", tap_dir.c_str(), (unsigned long long)fid);
+                snprintf(bpath, sizeof(bpath), "%s/f%06llu_asset_id_fmt110.bin", tap_dir.c_str(), (unsigned long long)fid);
                 SmReplayTapFileHeader ahdr{SM_REPLAY_TAP_MAGIC, fid, 0u, SM_REPLAY_TAP_ATT_ASSETID,
                     tap_asset_w, tap_asset_h, (uint32_t)VK_FORMAT_R64_UINT, 8u};
                 sm_replay_tap_write_bin(bpath, ahdr, pixel_asset_hashes.data(), px_cnt * sizeof(uint64_t));
@@ -8862,6 +8945,31 @@ struct VkReplayEngine {
                 }
 
                 // Export exact per-(image, asset_id) provenance legend (fXXXXXX_asset_legend.jsonl)
+                auto json_escape = [](const std::string& in) -> std::string {
+                    std::string out;
+                    out.reserve(in.size() + 8u);
+                    for (unsigned char ch : in) {
+                        switch (ch) {
+                            case '"':  out += "\\\""; break;
+                            case '\\': out += "\\\\"; break;
+                            case '\b': out += "\\b";  break;
+                            case '\f': out += "\\f";  break;
+                            case '\n': out += "\\n";  break;
+                            case '\r': out += "\\r";  break;
+                            case '\t': out += "\\t";  break;
+                            default:
+                                if (ch < 0x20u) {
+                                    char ubuf[8];
+                                    snprintf(ubuf, sizeof(ubuf), "\\u%04x", (unsigned)ch);
+                                    out += ubuf;
+                                } else {
+                                    out.push_back((char)ch);
+                                }
+                                break;
+                        }
+                    }
+                    return out;
+                };
                 struct LegendRec { uint32_t px = 0; uint32_t aid = 0; uint64_t hash = 0; uint8_t prov = 0; };
                 std::map<std::pair<uint64_t, uint32_t>, LegendRec> legend;
                 for (size_t i = 0; i < px_cnt; ++i) {
@@ -8874,6 +8982,7 @@ struct VkReplayEngine {
                 }
                 snprintf(bpath, sizeof(bpath), "%s/f%06llu_asset_legend.jsonl", tap_dir.c_str(), (unsigned long long)fid);
                 if (FILE* lf = fopen(bpath, "w")) {
+                    bool write_ok = true;
                     for (const auto& kv : legend) {
                         const uint64_t iid = kv.first.first;
                         const auto& lr = kv.second;
@@ -8883,11 +8992,22 @@ struct VkReplayEngine {
                         const uint32_t iw  = (imit != img_metas.end()) ? imit->second.w : 0u;
                         const uint32_t ih  = (imit != img_metas.end()) ? imit->second.h : 0u;
                         const uint32_t wop = (imit != img_metas.end()) ? imit->second.write_ops : 0u;
-                        fprintf(lf, "{\"img\":\"%016llx\",\"px\":%u,\"prov\":%u,\"asset_id\":%u,\"hash\":\"%016llx\",\"fmt\":%u,\"w\":%u,\"h\":%u,\"write_ops\":\"0x%x\",\"path\":\"%s\",\"group\":\"%s\"}\n",
+                        const std::string ep = ae ? json_escape(ae->path) : std::string();
+                        const std::string eg = ae ? json_escape(ae->group) : std::string();
+                        if (fprintf(lf, "{\"img\":\"%016llx\",\"px\":%u,\"prov\":%u,\"asset_id\":%u,\"hash\":\"%016llx\",\"fmt\":%u,\"w\":%u,\"h\":%u,\"write_ops\":\"0x%x\",\"path\":\"%s\",\"group\":\"%s\"}\n",
                                 (unsigned long long)iid, lr.px, (unsigned)lr.prov, lr.aid, (unsigned long long)lr.hash,
-                                fmt, iw, ih, wop, ae ? ae->path.c_str() : "", ae ? ae->group.c_str() : "");
+                                fmt, iw, ih, wop, ep.c_str(), eg.c_str()) < 0) {
+                            write_ok = false;
+                        }
                     }
-                    fclose(lf);
+                    if (fclose(lf) != 0) write_ok = false;
+                    if (!write_ok) {
+                        stat_decode_errors++;
+                        fprintf(stderr, "[replay] ERROR: failed writing %s\n", bpath);
+                    }
+                } else {
+                    stat_decode_errors++;
+                    fprintf(stderr, "[replay] ERROR: failed opening %s for write\n", bpath);
                 }
 
                 const size_t total_static = astats.smas_hit_px + astats.static_hash_px;
@@ -11295,12 +11415,14 @@ int main(int argc, char** argv) {
     SmReplayTapConfig tap_cfg{};
     bool verify_mem = false;
     bool sync_mode = (getenv("SMRAST_REPLAY_SYNC") != nullptr && atoi(getenv("SMRAST_REPLAY_SYNC")) != 0);
+    bool strict_replay_cli = false;
     uint32_t gpu_index = 0;
     uint64_t max_frames = 0, dump_from = 0, bench_lo = 0, bench_hi = 0;
     std::unordered_set<uint64_t> dump_set;
     for (int i = 2; i < argc; ++i) {
         if (strcmp(argv[i], "--verify") == 0) verify_mem = true;
         else if (strcmp(argv[i], "--sync") == 0) sync_mode = true;
+        else if (strcmp(argv[i], "--strict-replay") == 0) strict_replay_cli = true;
         else if ((strcmp(argv[i], "--vk-check") == 0 || strcmp(argv[i], "--icd") == 0) && i + 1 < argc) vk_icd = argv[++i];
         else if (strcmp(argv[i], "--render") == 0 && i + 1 < argc) render_out = argv[++i];
         else if (strcmp(argv[i], "--gpu") == 0 && i + 1 < argc) gpu_index = (uint32_t)strtoul(argv[++i], nullptr, 10);
@@ -11424,6 +11546,7 @@ int main(int argc, char** argv) {
         mkdir(render_out.c_str(), 0755);
         VkReplayEngine eng;
         eng.sync_mode = sync_mode;
+        eng.strict_replay = strict_replay_cli;
         eng.tap_cfg = tap_cfg;
         eng.init_asset_index();
         if (tap_cfg.enabled) {
@@ -11538,16 +11661,31 @@ int main(int argc, char** argv) {
                 }
                 if (sync_gop_entry_pos >= sync_gop_entries.size()) break;
                 const auto& ge = sync_gop_entries[sync_gop_entry_pos++];
-                if (ge.raw_len < 28u || static_cast<size_t>(ge.raw_off) + ge.raw_len > sync_gop_buf.size()) continue;
+                if (ge.raw_len < 28u || static_cast<size_t>(ge.raw_off) + ge.raw_len > sync_gop_buf.size()) {
+                    eng.stat_decode_errors++;
+                    fprintf(stderr, "[smrast_replay] ERROR: corrupt GOP frame entry idx=%zu (off=%u len=%u)\n", idx, ge.raw_off, ge.raw_len);
+                    if (eng.strict_replay) break;
+                    continue;
+                }
                 pkt_ptr = sync_gop_buf.data() + ge.raw_off;
                 pkt_len = ge.raw_len;
             } else if (prefetcher) {
                 pf = prefetcher->take(idx);
-                if (!pf || !pf->valid) continue;
+                if (!pf || !pf->valid) {
+                    eng.stat_decode_errors++;
+                    fprintf(stderr, "[smrast_replay] ERROR: failed prefetching frame idx=%zu\n", idx);
+                    if (eng.strict_replay) break;
+                    continue;
+                }
                 pkt_ptr = pf->data();
                 pkt_len = pf->size();
             } else {
-                if (!zstd.read_file(dir + "/" + frame_files[idx], sync_pkt) || sync_pkt.size() < 28) continue;
+                if (!zstd.read_file(dir + "/" + frame_files[idx], sync_pkt) || sync_pkt.size() < 28) {
+                    eng.stat_decode_errors++;
+                    fprintf(stderr, "[smrast_replay] ERROR: failed reading frame %s\n", frame_files[idx].c_str());
+                    if (eng.strict_replay) break;
+                    continue;
+                }
                 pkt_ptr = sync_pkt.data();
                 pkt_len = sync_pkt.size();
             }
@@ -11555,7 +11693,12 @@ int main(int argc, char** argv) {
 
             Cursor fc{pkt_ptr, pkt_len, 0, true};
             uint64_t magic = fc.u64(), fid = fc.u64(); (void)fc.u32(); (void)fc.u32(); (void)fc.u32();
-            if (magic != 0x0031304C434D53ull) continue;
+            if (magic != 0x0031304C434D53ull) {
+                eng.stat_decode_errors++;
+                fprintf(stderr, "[smrast_replay] ERROR: bad frame magic 0x%llx at idx=%zu\n", (unsigned long long)magic, idx);
+                if (eng.strict_replay) break;
+                continue;
+            }
 
             if (!bench_started && bench_hi >= bench_lo && bench_hi > 0 && fid >= bench_lo && fid <= bench_hi) {
                 // Drain prior frames cleanly before starting bench wall clock so timing is 100% honest!
@@ -11578,8 +11721,12 @@ int main(int argc, char** argv) {
                 else if (dump_from != UINT64_MAX && fid >= dump_from) want_tap_frame = true;
             }
             eng.tap_begin_frame(fid, want_tap_frame);
-            eng.exec_stream(fc, pool_dir, zstd, render_out, fid, rendered, dump_from,
-                            dump_set.empty() ? nullptr : &dump_set, &dump_ms);
+            if (!eng.exec_stream(fc, pool_dir, zstd, render_out, fid, rendered, dump_from,
+                                 dump_set.empty() ? nullptr : &dump_set, &dump_ms)) {
+                eng.stat_decode_errors++;
+                fprintf(stderr, "[smrast_replay] ERROR: exec_stream failed at fid=%llu\n", (unsigned long long)fid);
+                if (eng.strict_replay) { eng.cur_prefetched = nullptr; break; }
+            }
             eng.cur_prefetched = nullptr;
             double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ft0).count();
             if (bench_hi >= bench_lo && bench_hi > 0 && fid >= bench_lo && fid <= bench_hi) {
@@ -11699,7 +11846,12 @@ int main(int argc, char** argv) {
                (unsigned long long)eng.stat_trace_rays, (unsigned long long)eng.stat_sbt_patched,
                (unsigned long long)eng.stat_qpool_ops, (unsigned long long)eng.stat_mq_submits);
         fflush(stdout); fflush(stderr);
-        bool ok_exit = (fi > 0) && (rendered > 0 || !bench_ms.empty());
+        bool ok_exit = (fi > 0) && (rendered > 0 || !bench_ms.empty()) && !eng.device_lost;
+        if (eng.strict_replay && (eng.sync_faulted || eng.stat_decode_errors > 0 || eng.stat_submit_fail > 0)) {
+            fprintf(stderr, "[smrast_replay] STRICT FAILURE: sync_faulted=%d decode_errors=%llu submit_fail=%llu\n",
+                    (int)eng.sync_faulted, (unsigned long long)eng.stat_decode_errors, (unsigned long long)eng.stat_submit_fail);
+            ok_exit = false;
+        }
         _exit(ok_exit ? 0 : 2);
     }
 

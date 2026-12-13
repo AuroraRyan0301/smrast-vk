@@ -20,12 +20,7 @@ jobs:
         run: make test-unit-asan
 
       - name: Run GPU-Free Unit Tests (Production No-Internal-Knobs Build)
-        run: |
-          g++ -O2 -std=c++17 -DSMRAST_ENABLE_INTERNAL_KNOBS=0 -Wall -Wextra -Werror -Wno-unused-const-variable \
-            -Iinclude -Itests tests/test_unit.cpp src/smrast_config.cpp src/smrast_batch_plan.cpp \
-            src/smrast_dispatch.cpp src/smrast_caps_profile.cpp src/smrast_spirv_ir.cpp \
-            -o build/test_unit_noknobs
-          ./build/test_unit_noknobs
+        run: make test-unit-noknobs
 
   build:
     runs-on: ubuntu-24.04

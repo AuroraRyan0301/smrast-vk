@@ -73,6 +73,11 @@ public:
     // Update committed+staging shadow directly for a large pass-through pool write (caller must flush_epoch first).
     void apply_external_committed_write(uint64_t mem_id, uint64_t off, const uint8_t* data, size_t len);
 
+    // Invalidate committed CPU shadow after a GPU write or memory alias so subsequent CPU writes
+    // restoring an earlier byte value are NEVER eliminated as false no-ops (P0-09).
+    void invalidate_gpu_write(uint64_t mem_id, uint64_t off, uint64_t len);
+    void invalidate_all_gpu_writes(uint64_t mem_id);
+
     bool has_pending() const { return !dirty_mems_.empty(); }
 
     // Flush all pending writes for the current epoch into a compact, sorted, disjoint batch.
@@ -94,6 +99,7 @@ private:
         uint64_t alloc_size = 0;
         std::vector<uint8_t> committed;
         std::vector<uint8_t> staging;
+        std::vector<uint8_t> known_valid; // 1 = KnownCPUBytes, 0 = UnknownAfterGPUWrite/Alias
         std::vector<std::pair<uint64_t, uint64_t>> dirty_ivs;
         bool is_dirty = false;
     };

@@ -622,6 +622,8 @@ struct TraceCompileState {
     uint8_t active_lanes_since_upload = 0x7u;
     std::unordered_map<uint64_t, uint64_t> sem_values;
     std::unordered_map<uint64_t, uint8_t> sem_types;
+    std::unordered_set<uint64_t> gpu_writable_bufs;
+    std::unordered_set<uint64_t> gpu_writable_mems;
 
     // Cache of Bank-1 rewritten CB hashes: orig cb_key -> {new_h0, new_h1, raw_len}
     struct RewrittenCb { uint64_t h0; uint64_t h1; uint32_t raw_len; };
@@ -815,20 +817,38 @@ struct TraceCompileState {
                     break;
                 }
                 case SMCL_OP_CREATE_BUFFER: {
-                    uint64_t id = c.u64(); (void)c.u64(); (void)c.u32(); (void)c.u32();
+                    uint64_t id = c.u64(); (void)c.u64(); uint32_t usage = c.u32(); (void)c.u32();
+                    if ((usage & (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)) != 0u) {
+                        gpu_writable_bufs.insert(id);
+                    } else {
+                        gpu_writable_bufs.erase(id);
+                    }
                     ds_opt.on_handle_event(SMCL_DESTROY_BUF, id);
                     out_has_lifecycle = true;
                     append_raw(out, c.p + op_start, c.off - op_start);
                     break;
                 }
                 case SMCL_OP_CREATE_BUFFER_V2: {
-                    uint64_t id = c.u64(); (void)c.u64(); (void)c.u32(); (void)c.u32(); (void)c.u32(); (void)c.u64();
+                    uint64_t id = c.u64(); (void)c.u64(); uint32_t usage = c.u32(); (void)c.u32(); (void)c.u32(); (void)c.u64();
+                    if ((usage & (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)) != 0u) {
+                        gpu_writable_bufs.insert(id);
+                    } else {
+                        gpu_writable_bufs.erase(id);
+                    }
                     ds_opt.on_handle_event(SMCL_DESTROY_BUF, id);
                     out_has_lifecycle = true;
                     append_raw(out, c.p + op_start, c.off - op_start);
                     break;
                 }
-                case SMCL_OP_BIND_BUF_MEM:
+                case SMCL_OP_BIND_BUF_MEM: {
+                    uint64_t bid = c.u64(), mid = c.u64(); (void)c.u64();
+                    if (gpu_writable_bufs.count(bid) != 0u) gpu_writable_mems.insert(mid);
+                    out_has_lifecycle = true;
+                    append_raw(out, c.p + op_start, c.off - op_start);
+                    break;
+                }
                 case SMCL_OP_GET_BDA:
                 case SMCL_OP_BIND_IMG_MEM:
                 case SMCL_OP_GET_AS_BDA: {
@@ -1274,6 +1294,7 @@ struct TraceCompileState {
                 }
                 case SMCL_OP_SUBMIT_CB_POOL: {
                     flush_all_pending(out, true);
+                    for (uint64_t mid : gpu_writable_mems) mem_opt.invalidate_all_gpu_writes(mid);
                     uint64_t h0 = c.u64(), h1 = c.u64(); uint32_t rlen = c.u32();
                     RewrittenCb rcb = maybe_rewrite_cb(h0, h1, rlen);
                     active_lanes_since_upload |= 0x1u;
@@ -1284,6 +1305,7 @@ struct TraceCompileState {
                 }
                 case SMCL_OP_SUBMIT_MQ: {
                     flush_all_pending(out, true);
+                    for (uint64_t mid : gpu_writable_mems) mem_opt.invalidate_all_gpu_writes(mid);
                     uint8_t qslot = c.u8();
                     uint32_t wc = c.u32();
                     std::vector<SmClSemOp> waits(wc);

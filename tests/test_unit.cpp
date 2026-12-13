@@ -2228,3 +2228,84 @@ TEST_CASE("Track B: O(1) SMAS01 Asset Index & Universal Pixel-Level Asset Proven
         CHECK(out_h[5] != out_h[3]);
     }
 }
+
+TEST_CASE("P0-08 & P0-09: SmWriteCoalescer GPU invalidation, u64 wrap guard, and SPIR-V guarded atomic taint") {
+    SUBCASE("CPU->GPU->CPU write restoring earlier bytes is NOT falsely eliminated") {
+        SmWriteCoalescer wc(256u);
+        wc.on_alloc_mem(0x100ull, 4096u);
+        const uint8_t a[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+        wc.record_write(0x100ull, 64u, a, sizeof(a), false);
+        SmUploadBatch b1;
+        REQUIRE(wc.flush_epoch(0x1u, b1));
+        CHECK_EQ(b1.payload.size(), 16u);
+
+        // Without GPU write, writing identical A again is a true no-op
+        wc.record_write(0x100ull, 64u, a, sizeof(a), false);
+        SmUploadBatch b2;
+        CHECK_FALSE(wc.flush_epoch(0x1u, b2));
+
+        // After GPU writes to [64, 80), CPU writing A again MUST be emitted (and NOT XOR'd against stale shadow!)
+        wc.invalidate_gpu_write(0x100ull, 64u, 16u);
+        wc.record_write(0x100ull, 64u, a, sizeof(a), false);
+        SmUploadBatch b3;
+        REQUIRE(wc.flush_epoch(0x1u, b3));
+        CHECK((b3.flags & SMCL_UPLOAD_FLAG_XOR) == 0u);
+        REQUIRE_EQ(b3.payload.size(), 16u);
+        CHECK_EQ(std::memcmp(b3.payload.data(), a, 16u), 0);
+
+        // Checked arithmetic: u64 overflow in off + len is cleanly ignored (no crash/UB)
+        wc.record_write(0x100ull, UINT64_MAX - 4ull, a, 16u, false);
+        SmUploadBatch b4;
+        CHECK_FALSE(wc.flush_epoch(0x1u, b4));
+    }
+
+    SUBCASE("Truncated CB blob fails closed in sm_scan_and_rewrite_cb_blob") {
+        std::vector<uint8_t> bad_cb(16u, 0u);
+        uint32_t n = 1u;
+        std::memcpy(bad_cb.data(), &n, 4u);
+        std::vector<uint8_t> out_rw;
+        CHECK_FALSE(sm_scan_and_rewrite_cb_blob(bad_cb.data(), bad_cb.size(), nullptr, nullptr, nullptr, &out_rw));
+        CHECK(out_rw.empty());
+    }
+
+    SUBCASE("SPIR-V SSBO/RT taint uses guarded OpSelectionMerge + OpAtomicStore (zero unconditional OpStore)") {
+        std::vector<uint32_t> cs = {
+            sm_spv::kMagicNumber, sm_spv::kVersion1_3, 0u, 32u, 0u,
+            sm_spv::make_op(2u, sm_spv::OpCapability), 1u,
+            sm_spv::make_op(3u, sm_spv::OpMemoryModel), 0u, 1u,
+            sm_spv::make_op(5u, sm_spv::OpEntryPoint), 5u, 20u, 0x6E69616Du, 0u,
+            sm_spv::make_op(2u, sm_spv::OpTypeVoid), 1u,
+            sm_spv::make_op(3u, sm_spv::OpTypeFunction), 2u, 1u,
+            sm_spv::make_op(4u, sm_spv::OpTypeInt), 3u, 32u, 0u,
+            sm_spv::make_op(3u, sm_spv::OpTypeRuntimeArray), 4u, 3u,
+            sm_spv::make_op(3u, sm_spv::OpTypeStruct), 5u, 4u,
+            sm_spv::make_op(3u, sm_spv::OpTypeRuntimeArray), 6u, 5u,
+            sm_spv::make_op(4u, sm_spv::OpTypePointer), 7u, sm_spv::StorageClassStorageBuffer, 6u,
+            sm_spv::make_op(4u, sm_spv::OpTypePointer), 8u, sm_spv::StorageClassStorageBuffer, 3u,
+            sm_spv::make_op(4u, sm_spv::OpVariable), 7u, 10u, sm_spv::StorageClassStorageBuffer,
+            sm_spv::make_op(4u, sm_spv::OpConstant), 3u, 11u, 0u,
+            sm_spv::make_op(4u, sm_spv::OpConstant), 3u, 12u, 7u,
+            sm_spv::make_op(5u, sm_spv::OpFunction), 1u, 20u, 0u, 2u,
+            sm_spv::make_op(2u, sm_spv::OpLabel), 21u,
+            sm_spv::make_op(7u, sm_spv::OpAccessChain), 8u, 22u, 10u, 11u, 11u, 12u,
+            sm_spv::make_op(4u, sm_spv::OpLoad), 3u, 23u, 22u,
+            sm_spv::make_op(7u, sm_spv::OpAccessChain), 8u, 24u, 10u, 12u, 11u, 12u,
+            sm_spv::make_op(3u, sm_spv::OpStore), 24u, 23u,
+            sm_spv::make_op(1u, 253u),
+            sm_spv::make_op(1u, sm_spv::OpFunctionEnd)
+        };
+        REQUIRE(sm_spirv_validate_stream(cs));
+        auto res = sm_spirv_patch_cs_ssbo_taint(cs, 0x100000000ull, 0x200000000ull, 1024u, 4096u);
+        REQUIRE(res.patched);
+        CHECK(sm_spirv_validate_stream(cs));
+        bool has_sel_merge = false, has_atomic_store = false;
+        for (size_t p = 5u; p < cs.size(); ) {
+            const uint32_t wc = cs[p] >> 16u, op = cs[p] & 0xFFFFu;
+            if (op == sm_spv::OpSelectionMerge) has_sel_merge = true;
+            if (op == sm_spv::OpAtomicStore) has_atomic_store = true;
+            p += wc;
+        }
+        CHECK(has_sel_merge);
+        CHECK(has_atomic_store);
+    }
+}

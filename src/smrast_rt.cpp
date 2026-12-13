@@ -2793,7 +2793,13 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateRayTracingPipelinesKHR(
                     i, pCreateInfos[i].stageCount, pCreateInfos[i].groupCount, pCreateInfos[i].maxPipelineRayRecursionDepth);
         }
         if (!sm_compile_rt_uber_pipeline(dev, pCreateInfos[i], sp)) {
-            fprintf(stderr, "[SMRast-RT] WARNING: RT pipeline #%u compile failed\n", i);
+            fprintf(stderr, "[SMRast-RT] ERROR: RT pipeline #%u compile failed (fail-closed)\n", i);
+            if (sp->layout) {
+                if (sp->layout->ref_cnt.fetch_sub(1, std::memory_order_acq_rel) == 1) delete sp->layout;
+            }
+            delete sp;
+            pPipelines[i] = VK_NULL_HANDLE;
+            return VK_ERROR_INITIALIZATION_FAILED;
         }
         pPipelines[i] = reinterpret_cast<VkPipeline>(sp);
     }
@@ -2868,7 +2874,13 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdTraceRaysKHR(
                 (unsigned long long)tid, width, height, depth,
                 (void*)(scb && scb->cur_rt_pipe ? scb->cur_rt_pipe->real_compute_pipe : VK_NULL_HANDLE));
     }
-    if (!scb || !scb->cur_rt_pipe || !scb->cur_rt_pipe->real_compute_pipe) return;
+    if (!scb || !scb->cur_rt_pipe || !scb->cur_rt_pipe->real_compute_pipe) {
+        static std::atomic<uint64_t> s_skip_warn{0};
+        if (s_skip_warn.fetch_add(1, std::memory_order_relaxed) < 8) {
+            fprintf(stderr, "[SMRast-RT] ERROR: CmdTraceRaysKHR skipped due to invalid/uncompiled RT pipeline\n");
+        }
+        return;
+    }
     if (width == 0u || height == 0u || depth == 0u) return;
     auto* dev = scb->dev;
     uint32_t slot = sm_rt_alloc_dispatch_slot(dev);
