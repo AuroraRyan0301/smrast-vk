@@ -17,6 +17,7 @@
 #include "smrast/trace/trace_scanner.h"
 #include "smrast/common/checked_math.h"
 #include "smrast/tap/visibility_provider.h"
+#include "smrast/tap/async_writer.h"
 #include "smrast/asset/smas02_reader.h"
 
 #include <array>
@@ -3212,4 +3213,67 @@ TEST_CASE("Dirty-Mode Consistency Matrix: MEMCMP vs Writewatch & Multi-Thread At
     g_test_ww.hi.store(0, std::memory_order_release);
     munmap(mem, kBufBytes);
 #endif
+}
+
+TEST_CASE("AsyncTapWriter Bounded Atomic I/O & GPU Reduction Shader Validation (P0-07 / P2-03)") {
+    SUBCASE("Concurrent atomic binary, text, PPM writes and fail-closed error propagation") {
+        const std::string base = "/tmp/smrast_async_writer_ut_" + std::to_string((int)getpid());
+        const std::string bin_p = base + ".bin";
+        const std::string txt_p = base + ".json";
+        const std::string ppm_p = base + ".ppm";
+        const std::string ent_p = base + "_ent.ppm";
+        const std::string prv_p = base + "_prv.ppm";
+
+        smrast::tap::AsyncTapWriter w;
+        w.start(8ull << 20);
+        w.enqueue_atomic_binary(bin_p, {0x53, 0x4D, 0x54, 0x50}, {1, 2, 3, 4, 5, 6, 7, 8});
+        w.enqueue_atomic_text(txt_p, "{\"ok\":true}\n");
+        std::vector<uint8_t> rgba(4u * 4u * 4u, 0x80u);
+        w.enqueue_ppm_from_rgba(ppm_p, 4u, 4u, (uint32_t)VK_FORMAT_R8G8B8A8_UNORM, std::move(rgba));
+        w.enqueue_entity_ppm(ent_p, 4u, 4u, std::vector<uint64_t>(16u, 0x123456789ABCDEF0ull));
+        w.enqueue_prov_ppm(prv_p, 4u, 4u, std::vector<uint8_t>(16u, 1u));
+
+        CHECK(w.flush_and_check());
+        CHECK_EQ(w.files_written(), 5u);
+        CHECK_EQ(w.error_count(), 0u);
+        CHECK(w.bytes_written() > 64u);
+
+        // Verify written binary exactness
+        FILE* f = std::fopen(bin_p.c_str(), "rb");
+        REQUIRE(f != nullptr);
+        uint8_t buf[16]{};
+        CHECK_EQ(std::fread(buf, 1, sizeof(buf), f), 12u);
+        std::fclose(f);
+        CHECK_EQ(buf[0], 0x53u);
+        CHECK_EQ(buf[4], 1u);
+        CHECK_EQ(buf[11], 8u);
+
+        // Fail-closed test: writing into a non-existent directory MUST record error_count > 0!
+        w.enqueue_atomic_text("/nonexistent_smrast_dir_99999/should_fail.json", "{}");
+        CHECK(!w.flush_and_check());
+        CHECK_EQ(w.error_count(), 1u);
+        CHECK(!w.last_error().empty());
+        w.stop();
+
+        std::remove(bin_p.c_str());
+        std::remove(txt_p.c_str());
+        std::remove(ppm_p.c_str());
+        std::remove(ent_p.c_str());
+        std::remove(prv_p.c_str());
+    }
+
+    SUBCASE("GPU unique-asset reduction compute shader compiles and passes Khronos spirv-val") {
+        const bool have_tools =
+            (std::system("command -v glslangValidator >/dev/null 2>&1 && command -v spirv-val >/dev/null 2>&1") == 0);
+        if (!have_tools) {
+            CHECK(true);
+            return;
+        }
+        const std::string spv = "/tmp/smrast_tap_reduce_ut_" + std::to_string((int)getpid()) + ".spv";
+        const std::string c1 = "glslangValidator --target-env vulkan1.3 -V shaders/smrast_tap_reduce.comp -o " + spv + " >/dev/null 2>&1";
+        const std::string c2 = "spirv-val --target-env vulkan1.3 " + spv + " >/dev/null 2>&1";
+        CHECK_EQ(std::system(c1.c_str()), 0);
+        CHECK_EQ(std::system(c2.c_str()), 0);
+        std::remove(spv.c_str());
+    }
 }

@@ -18,6 +18,7 @@
 #include "smrast/trace/trace_scanner.h"
 #include "smrast/common/checked_math.h"
 #include "smrast/tap/visibility_provider.h"
+#include "smrast/tap/async_writer.h"
 #include "smrast/asset/smas02_reader.h"
 #include "smrast/replay/zstd_pool.h"
 #include "smrast/replay/image_io.h"
@@ -275,6 +276,7 @@ struct VkReplayEngine {
     };
     ReadbackSlot rb_ring[2]{};
     uint32_t rb_ring_idx = 0u;
+    smrast::tap::AsyncTapWriter tap_writer;
     VkBuffer rb_buf = VK_NULL_HANDLE;
     VkDeviceMemory rb_mem = VK_NULL_HANDLE;
     uint8_t* rb_ptr = nullptr;
@@ -1342,6 +1344,7 @@ struct VkReplayEngine {
     }
 
     bool init(const std::string& icd_path, uint32_t gpu_index = 0, const std::string& calllog_dir = "") {
+        tap_writer.start();
         lib = dlopen(icd_path.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!lib) { fprintf(stderr, "[replay] dlopen(%s) failed: %s\n", icd_path.c_str(), dlerror()); return false; }
         gipa = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vk_icdGetInstanceProcAddr");
@@ -7844,7 +7847,11 @@ struct VkReplayEngine {
         double sum = 0.0;
         for (size_t i = 0; i < (size_t)w * h; ++i) sum += (rb_ptr[i*4] + rb_ptr[i*4+1] + rb_ptr[i*4+2]) / 3.0;
         out_mean = sum / (double)((size_t)w * h);
-        return write_ppm(out_path, w, h, rb_ptr, fmt);
+        const size_t bpp = (fmt == VK_FORMAT_R16G16B16A16_SFLOAT) ? 8u : 4u;
+        const size_t copy_bytes = (size_t)w * (size_t)h * bpp;
+        std::vector<uint8_t> raw_copy(rb_ptr, rb_ptr + copy_bytes);
+        tap_writer.enqueue_ppm_from_rgba(out_path, w, h, (uint32_t)fmt, std::move(raw_copy));
+        return true;
     }
 
     void tap_begin_frame(uint64_t fid, bool want_tap) {
@@ -8587,7 +8594,13 @@ struct VkReplayEngine {
                 snprintf(bpath, sizeof(bpath), "%s/f%06llu_gbuf_drawid_fmt98.bin", tap_dir.c_str(), (unsigned long long)fid);
                 SmReplayTapFileHeader dhdr{SM_REPLAY_TAP_MAGIC, fid, 0u, SM_REPLAY_TAP_ATT_DRAWID,
                     tap_asset_w, tap_asset_h, (uint32_t)VK_FORMAT_R32_UINT, 4u};
-                sm_replay_tap_write_bin(bpath, dhdr, draw_ids.data(), px_cnt * sizeof(uint32_t));
+                {
+                    std::vector<uint8_t> hbytes(sizeof(dhdr));
+                    std::memcpy(hbytes.data(), &dhdr, sizeof(dhdr));
+                    std::vector<uint8_t> pbytes(px_cnt * sizeof(uint32_t));
+                    std::memcpy(pbytes.data(), draw_ids.data(), pbytes.size());
+                    tap_writer.enqueue_atomic_binary(bpath, std::move(hbytes), std::move(pbytes));
+                }
 
                 // Build exact GPU-generated image set from observed Vulkan write_ops (Blit|Resolve|RenderTarget|StorageImage)
                 std::unordered_set<uint64_t> img_is_gpu_gen;
@@ -8611,16 +8624,22 @@ struct VkReplayEngine {
                 snprintf(bpath, sizeof(bpath), "%s/f%06llu_asset_id_fmt110.bin", tap_dir.c_str(), (unsigned long long)fid);
                 SmReplayTapFileHeader ahdr{SM_REPLAY_TAP_MAGIC, fid, 0u, SM_REPLAY_TAP_ATT_ASSETID,
                     tap_asset_w, tap_asset_h, (uint32_t)VK_FORMAT_R64_UINT, 8u};
-                sm_replay_tap_write_bin(bpath, ahdr, pixel_asset_hashes.data(), px_cnt * sizeof(uint64_t));
+                {
+                    std::vector<uint8_t> hbytes(sizeof(ahdr));
+                    std::memcpy(hbytes.data(), &ahdr, sizeof(ahdr));
+                    std::vector<uint8_t> pbytes(px_cnt * sizeof(uint64_t));
+                    std::memcpy(pbytes.data(), pixel_asset_hashes.data(), pbytes.size());
+                    tap_writer.enqueue_atomic_binary(bpath, std::move(hbytes), std::move(pbytes));
+                }
 
                 if (tap_cfg.export_previews) {
                     snprintf(bpath, sizeof(bpath), "%s/f%06llu_asset_id.ppm", tap_dir.c_str(), (unsigned long long)fid);
-                    sm_replay_tap_write_entity_ppm(bpath, tap_asset_w, tap_asset_h, pixel_asset_hashes.data());
+                    tap_writer.enqueue_entity_ppm(bpath, tap_asset_w, tap_asset_h, pixel_asset_hashes);
                     snprintf(bpath, sizeof(bpath), "%s/f%06llu_asset_prov.ppm", tap_dir.c_str(), (unsigned long long)fid);
-                    sm_replay_tap_write_asset_prov_ppm(bpath, tap_asset_w, tap_asset_h, pixel_prov_u8.data());
+                    tap_writer.enqueue_prov_ppm(bpath, tap_asset_w, tap_asset_h, pixel_prov_u8);
                 }
 
-                // Export exact per-(image, asset_id) provenance legend (fXXXXXX_asset_legend.jsonl)
+                // Export exact per-(image, asset_id) provenance legend (fXXXXXX_asset_legend.jsonl) via AsyncTapWriter
                 using smrast::common::json_escape;
                 struct LegendRec { uint32_t px = 0; uint32_t aid = 0; uint64_t hash = 0; uint8_t prov = 0; };
                 std::map<std::pair<uint64_t, uint32_t>, LegendRec> legend;
@@ -8633,8 +8652,10 @@ struct VkReplayEngine {
                     lr.prov = pixel_prov_u8[i];
                 }
                 snprintf(bpath, sizeof(bpath), "%s/f%06llu_asset_legend.jsonl", tap_dir.c_str(), (unsigned long long)fid);
-                if (FILE* lf = fopen(bpath, "w")) {
-                    bool write_ok = true;
+                {
+                    std::string lbody;
+                    lbody.reserve(legend.size() * 192u);
+                    char line_buf[2048];
                     for (const auto& kv : legend) {
                         const uint64_t iid = kv.first.first;
                         const auto& lr = kv.second;
@@ -8646,24 +8667,17 @@ struct VkReplayEngine {
                         const uint32_t wop = (imit != img_metas.end()) ? imit->second.write_ops : 0u;
                         const std::string ep = ae ? json_escape(ae->path) : std::string();
                         const std::string eg = ae ? json_escape(ae->group) : std::string();
-                        if (fprintf(lf, "{\"img\":\"%016llx\",\"px\":%u,\"prov\":%u,\"asset_id\":%u,\"hash\":\"%016llx\",\"fmt\":%u,\"w\":%u,\"h\":%u,\"write_ops\":\"0x%x\",\"path\":\"%s\",\"group\":\"%s\"}\n",
-                                (unsigned long long)iid, lr.px, (unsigned)lr.prov, lr.aid, (unsigned long long)lr.hash,
-                                fmt, iw, ih, wop, ep.c_str(), eg.c_str()) < 0) {
-                            write_ok = false;
-                        }
+                        int n = snprintf(line_buf, sizeof(line_buf),
+                                         "{\"img\":\"%016llx\",\"px\":%u,\"prov\":%u,\"asset_id\":%u,\"hash\":\"%016llx\",\"fmt\":%u,\"w\":%u,\"h\":%u,\"write_ops\":\"0x%x\",\"path\":\"%s\",\"group\":\"%s\"}\n",
+                                         (unsigned long long)iid, lr.px, (unsigned)lr.prov, lr.aid, (unsigned long long)lr.hash,
+                                         fmt, iw, ih, wop, ep.c_str(), eg.c_str());
+                        if (n > 0) lbody.append(line_buf, (size_t)std::min<int>(n, (int)sizeof(line_buf) - 1));
                     }
-                    if (fclose(lf) != 0) write_ok = false;
-                    if (!write_ok) {
-                        stat_decode_errors++;
-                        fprintf(stderr, "[replay] ERROR: failed writing %s\n", bpath);
-                    }
-                } else {
-                    stat_decode_errors++;
-                    fprintf(stderr, "[replay] ERROR: failed opening %s for write\n", bpath);
+                    tap_writer.enqueue_atomic_text(bpath, std::move(lbody));
                 }
 
                 const size_t total_static = astats.smas_hit_px + astats.static_hash_px;
-                // Emit unified HW/SW VisibilityProvider manifest (P1-08)
+                // Emit unified HW/SW VisibilityProvider manifest (P1-08 / P2-03) via AsyncTapWriter
                 {
                     smrast::tap::TapFrameManifest man{};
                     man.backend = smrast::tap::detect_visibility_backend(active_icd_path, active_device_name);
@@ -8694,6 +8708,7 @@ struct VkReplayEngine {
                     man.metrics.candidate_hit_pixels = astats.smas_hit_px;
                     man.metrics.unique_candidate_pixels = astats.smas_hit_px;
                     man.metrics.verified_asset_pixels = astats.smas_hit_px;
+                    man.metrics.verified_group_pixels = astats.smas_hit_px;
                     man.metrics.dynamic_gpu_rt_pixels = astats.gpu_rt_px;
                     man.metrics.unaccounted_pixels = astats.unaccounted_px;
                     char fn_buf[128];
@@ -8706,10 +8721,7 @@ struct VkReplayEngine {
                     man.planes.push_back({"draw_id", fn_buf, "VK_FORMAT_R32_UINT", tap_asset_w, tap_asset_h,
                                           smrast::common::EvidenceClass::VerifiedNativeReference});
                     snprintf(bpath, sizeof(bpath), "%s/f%06llu_manifest.json", tap_dir.c_str(), (unsigned long long)fid);
-                    if (!smrast::tap::write_tap_frame_manifest_json(bpath, man)) {
-                        stat_decode_errors++;
-                        fprintf(stderr, "[replay] ERROR: failed writing %s\n", bpath);
-                    }
+                    tap_writer.enqueue_atomic_text(bpath, smrast::tap::format_tap_frame_manifest_json(man));
                 }
                 printf("[smrast_replay --tap] Asset-MRT f%06llu: covered=%zu tex_res=%zu smas=%zu (geom=%zu rt_inh=%zu) static_hash=%zu gpu_rt=%zu unaccounted=%zu (static_tot=%zu, uniq_assets=%zu, uniq_imgs=%zu, ib_miss=%zu, rps=%u, draws=%llu, pipes=%llu/%llu)\n",
                        (unsigned long long)fid, astats.covered_px, astats.tex_resolved_px,
@@ -11659,6 +11671,12 @@ int main(int argc, char** argv) {
                 fclose(jf);
             }
         }
+        if (!eng.tap_writer.flush_and_check()) {
+            eng.stat_decode_errors += eng.tap_writer.error_count();
+            fprintf(stderr, "[smrast_replay] ERROR: AsyncTapWriter reported %llu errors (last=%s)\n",
+                    (unsigned long long)eng.tap_writer.error_count(), eng.tap_writer.last_error().c_str());
+        }
+        eng.tap_writer.stop();
         eng.save_pcache();
         eng.dump_asset_catalog_if_needed();
         printf("[smrast_replay --render] DONE! Executed=%zu, Dumped=%zu -> %s (pipes_compiled=%llu/%llu)\n",

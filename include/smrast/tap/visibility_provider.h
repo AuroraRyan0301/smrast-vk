@@ -19,6 +19,7 @@ struct VisibilityQualityMetrics {
     uint64_t candidate_hit_pixels = 0;
     uint64_t unique_candidate_pixels = 0;
     uint64_t verified_asset_pixels = 0;
+    uint64_t verified_group_pixels = 0;
     uint64_t ambiguous_pixels = 0;
     uint64_t dynamic_gpu_rt_pixels = 0;
     uint64_t unsupported_pixels = 0;
@@ -28,6 +29,7 @@ struct VisibilityQualityMetrics {
     double candidate_hit_rate() const noexcept;
     double unique_candidate_rate() const noexcept;
     double verified_asset_rate() const noexcept;
+    double verified_group_rate() const noexcept;
     double ambiguous_rate() const noexcept;
     double unsupported_rate() const noexcept;
 };
@@ -65,6 +67,9 @@ struct TapFrameManifest {
     VisibilityQualityMetrics metrics;
     std::vector<TapPlaneEntry> planes;
 };
+
+// Format a schema-versioned, strictly JSON-escaped manifest.json string.
+std::string format_tap_frame_manifest_json(const TapFrameManifest& m);
 
 // Write a schema-versioned, strictly JSON-escaped manifest.json with checked flush & close.
 bool write_tap_frame_manifest_json(const std::string& path, const TapFrameManifest& m);

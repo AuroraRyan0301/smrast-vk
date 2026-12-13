@@ -1,5 +1,6 @@
 #include "smrast/tap/visibility_provider.h"
 
+#include <cstdarg>
 #include <cstdio>
 
 namespace smrast::tap {
@@ -22,6 +23,9 @@ double VisibilityQualityMetrics::unique_candidate_rate() const noexcept {
 double VisibilityQualityMetrics::verified_asset_rate() const noexcept {
     return safe_ratio(verified_asset_pixels, foreground_pixels);
 }
+double VisibilityQualityMetrics::verified_group_rate() const noexcept {
+    return safe_ratio(verified_group_pixels, foreground_pixels);
+}
 double VisibilityQualityMetrics::ambiguous_rate() const noexcept {
     return safe_ratio(ambiguous_pixels, foreground_pixels);
 }
@@ -37,65 +41,92 @@ std::string detect_visibility_backend(const std::string& icd_path, const std::st
     return "hw_vulkan";
 }
 
-bool write_tap_frame_manifest_json(const std::string& path, const TapFrameManifest& m) {
+std::string format_tap_frame_manifest_json(const TapFrameManifest& m) {
     using smrast::common::json_escape;
-    FILE* f = std::fopen(path.c_str(), "wb");
-    if (!f) return false;
+    std::string out;
+    out.reserve(2048);
+    auto app = [&](const char* fmt, ...) {
+        char buf[1024];
+        va_list ap;
+        va_start(ap, fmt);
+        int n = std::vsnprintf(buf, sizeof(buf), fmt, ap);
+        va_end(ap);
+        if (n > 0) {
+            if ((size_t)n < sizeof(buf)) {
+                out.append(buf, (size_t)n);
+            } else {
+                std::string big((size_t)n + 1u, '\0');
+                va_list ap2;
+                va_start(ap2, fmt);
+                std::vsnprintf(big.data(), big.size(), fmt, ap2);
+                va_end(ap2);
+                out.append(big.data(), (size_t)n);
+            }
+        }
+    };
 
-    std::fprintf(f, "{\n");
-    std::fprintf(f, "  \"schema_version\": %u,\n", m.schema_version);
-    std::fprintf(f, "  \"backend\": \"%s\",\n", json_escape(m.backend).c_str());
-    std::fprintf(f, "  \"icd_path\": \"%s\",\n", json_escape(m.icd_path).c_str());
-    std::fprintf(f, "  \"device_name\": \"%s\",\n", json_escape(m.device_name).c_str());
-    std::fprintf(f, "  \"trace_dir\": \"%s\",\n", json_escape(m.trace_dir).c_str());
-    std::fprintf(f, "  \"frame_id\": %llu,\n", (unsigned long long)m.frame_id);
-    std::fprintf(f, "  \"resolution\": [%u, %u],\n", m.width, m.height);
+    app("{\n");
+    app("  \"schema_version\": %u,\n", m.schema_version);
+    app("  \"backend\": \"%s\",\n", json_escape(m.backend).c_str());
+    app("  \"icd_path\": \"%s\",\n", json_escape(m.icd_path).c_str());
+    app("  \"device_name\": \"%s\",\n", json_escape(m.device_name).c_str());
+    app("  \"trace_dir\": \"%s\",\n", json_escape(m.trace_dir).c_str());
+    app("  \"frame_id\": %llu,\n", (unsigned long long)m.frame_id);
+    app("  \"resolution\": [%u, %u],\n", m.width, m.height);
 
-    std::fprintf(f, "  \"snapshot\": {\n");
-    std::fprintf(f, "    \"format\": \"%s\",\n", json_escape(m.snapshot.snapshot_format).c_str());
-    std::fprintf(f, "    \"path\": \"%s\",\n", json_escape(m.snapshot.snapshot_path).c_str());
-    std::fprintf(f, "    \"digest\": \"%s\",\n", json_escape(m.snapshot.snapshot_digest).c_str());
-    std::fprintf(f, "    \"game_id\": \"%s\",\n", json_escape(m.snapshot.game_id).c_str());
-    std::fprintf(f, "    \"build_id\": \"%s\",\n", json_escape(m.snapshot.build_id).c_str());
-    std::fprintf(f, "    \"database_revision\": %llu,\n", (unsigned long long)m.snapshot.database_revision);
-    std::fprintf(f, "    \"asset_count\": %llu,\n", (unsigned long long)m.snapshot.asset_count);
-    std::fprintf(f, "    \"group_count\": %llu\n", (unsigned long long)m.snapshot.group_count);
-    std::fprintf(f, "  },\n");
+    app("  \"snapshot\": {\n");
+    app("    \"format\": \"%s\",\n", json_escape(m.snapshot.snapshot_format).c_str());
+    app("    \"path\": \"%s\",\n", json_escape(m.snapshot.snapshot_path).c_str());
+    app("    \"digest\": \"%s\",\n", json_escape(m.snapshot.snapshot_digest).c_str());
+    app("    \"game_id\": \"%s\",\n", json_escape(m.snapshot.game_id).c_str());
+    app("    \"build_id\": \"%s\",\n", json_escape(m.snapshot.build_id).c_str());
+    app("    \"database_revision\": %llu,\n", (unsigned long long)m.snapshot.database_revision);
+    app("    \"asset_count\": %llu,\n", (unsigned long long)m.snapshot.asset_count);
+    app("    \"group_count\": %llu\n", (unsigned long long)m.snapshot.group_count);
+    app("  },\n");
 
     const auto& q = m.metrics;
-    std::fprintf(f, "  \"metrics\": {\n");
-    std::fprintf(f, "    \"total_pixels\": %llu,\n", (unsigned long long)q.total_pixels);
-    std::fprintf(f, "    \"background_or_sky_pixels\": %llu,\n", (unsigned long long)q.background_or_sky_pixels);
-    std::fprintf(f, "    \"foreground_pixels\": %llu,\n", (unsigned long long)q.foreground_pixels);
-    std::fprintf(f, "    \"fingerprint_available_pixels\": %llu,\n", (unsigned long long)q.fingerprint_available_pixels);
-    std::fprintf(f, "    \"candidate_hit_pixels\": %llu,\n", (unsigned long long)q.candidate_hit_pixels);
-    std::fprintf(f, "    \"unique_candidate_pixels\": %llu,\n", (unsigned long long)q.unique_candidate_pixels);
-    std::fprintf(f, "    \"verified_asset_pixels\": %llu,\n", (unsigned long long)q.verified_asset_pixels);
-    std::fprintf(f, "    \"ambiguous_pixels\": %llu,\n", (unsigned long long)q.ambiguous_pixels);
-    std::fprintf(f, "    \"dynamic_gpu_rt_pixels\": %llu,\n", (unsigned long long)q.dynamic_gpu_rt_pixels);
-    std::fprintf(f, "    \"unsupported_pixels\": %llu,\n", (unsigned long long)q.unsupported_pixels);
-    std::fprintf(f, "    \"unaccounted_pixels\": %llu,\n", (unsigned long long)q.unaccounted_pixels);
-    std::fprintf(f, "    \"fingerprint_available_rate\": %.6f,\n", q.fingerprint_available_rate());
-    std::fprintf(f, "    \"candidate_hit_rate\": %.6f,\n", q.candidate_hit_rate());
-    std::fprintf(f, "    \"unique_candidate_rate\": %.6f,\n", q.unique_candidate_rate());
-    std::fprintf(f, "    \"verified_asset_rate\": %.6f,\n", q.verified_asset_rate());
-    std::fprintf(f, "    \"ambiguous_rate\": %.6f,\n", q.ambiguous_rate());
-    std::fprintf(f, "    \"unsupported_rate\": %.6f\n", q.unsupported_rate());
-    std::fprintf(f, "  },\n");
+    app("  \"metrics\": {\n");
+    app("    \"total_pixels\": %llu,\n", (unsigned long long)q.total_pixels);
+    app("    \"background_or_sky_pixels\": %llu,\n", (unsigned long long)q.background_or_sky_pixels);
+    app("    \"foreground_pixels\": %llu,\n", (unsigned long long)q.foreground_pixels);
+    app("    \"fingerprint_available_pixels\": %llu,\n", (unsigned long long)q.fingerprint_available_pixels);
+    app("    \"candidate_hit_pixels\": %llu,\n", (unsigned long long)q.candidate_hit_pixels);
+    app("    \"unique_candidate_pixels\": %llu,\n", (unsigned long long)q.unique_candidate_pixels);
+    app("    \"verified_asset_pixels\": %llu,\n", (unsigned long long)q.verified_asset_pixels);
+    app("    \"verified_group_pixels\": %llu,\n", (unsigned long long)q.verified_group_pixels);
+    app("    \"ambiguous_pixels\": %llu,\n", (unsigned long long)q.ambiguous_pixels);
+    app("    \"dynamic_gpu_rt_pixels\": %llu,\n", (unsigned long long)q.dynamic_gpu_rt_pixels);
+    app("    \"unsupported_pixels\": %llu,\n", (unsigned long long)q.unsupported_pixels);
+    app("    \"unaccounted_pixels\": %llu,\n", (unsigned long long)q.unaccounted_pixels);
+    app("    \"fingerprint_available_rate\": %.6f,\n", q.fingerprint_available_rate());
+    app("    \"candidate_hit_rate\": %.6f,\n", q.candidate_hit_rate());
+    app("    \"unique_candidate_rate\": %.6f,\n", q.unique_candidate_rate());
+    app("    \"verified_asset_rate\": %.6f,\n", q.verified_asset_rate());
+    app("    \"verified_group_rate\": %.6f,\n", q.verified_group_rate());
+    app("    \"ambiguous_rate\": %.6f,\n", q.ambiguous_rate());
+    app("    \"unsupported_rate\": %.6f\n", q.unsupported_rate());
+    app("  },\n");
 
-    std::fprintf(f, "  \"planes\": [\n");
+    app("  \"planes\": [\n");
     for (size_t i = 0; i < m.planes.size(); ++i) {
         const auto& p = m.planes[i];
-        std::fprintf(f,
-                     "    {\"name\":\"%s\",\"path\":\"%s\",\"format\":\"%s\",\"width\":%u,\"height\":%u,\"evidence\":\"%s\"}%s\n",
-                     json_escape(p.name).c_str(), json_escape(p.path).c_str(), json_escape(p.format).c_str(),
-                     p.width, p.height, smrast::common::evidence_class_name(p.evidence),
-                     (i + 1u < m.planes.size()) ? "," : "");
+        app("    {\"name\":\"%s\",\"path\":\"%s\",\"format\":\"%s\",\"width\":%u,\"height\":%u,\"evidence\":\"%s\"}%s\n",
+            json_escape(p.name).c_str(), json_escape(p.path).c_str(), json_escape(p.format).c_str(),
+            p.width, p.height, smrast::common::evidence_class_name(p.evidence),
+            (i + 1u < m.planes.size()) ? "," : "");
     }
-    std::fprintf(f, "  ]\n");
-    std::fprintf(f, "}\n");
+    app("  ]\n");
+    app("}\n");
+    return out;
+}
 
-    const bool err = (std::ferror(f) != 0);
+bool write_tap_frame_manifest_json(const std::string& path, const TapFrameManifest& m) {
+    const std::string body = format_tap_frame_manifest_json(m);
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    const bool wok = (std::fwrite(body.data(), 1, body.size(), f) == body.size());
+    const bool err = (!wok || std::ferror(f) != 0);
     const int rc = std::fclose(f);
     return (!err && rc == 0);
 }
