@@ -463,6 +463,8 @@ struct GlobalPrescan {
                         if (seen_cb_keys.insert(cb_key(h0, h1)).second) unique_cbs.push_back({h0, h1});
                         break;
                     }
+                    case SMCL_OP_REGISTER_QUEUE: c.bytes(25); break;
+                    case SMCL_OP_SUBMIT_COMMIT: c.bytes(12); break;
                     case SMCL_OP_SUBMIT_MQ: {
                         (void)c.u8();
                         uint32_t wc = c.u32(); c.bytes(static_cast<size_t>(wc) * 24u);
@@ -472,6 +474,17 @@ struct GlobalPrescan {
                             if (seen_cb_keys.insert(cb_key(h0, h1)).second) unique_cbs.push_back({h0, h1});
                         }
                         uint32_t sc = c.u32(); c.bytes(static_cast<size_t>(sc) * 24u);
+                        break;
+                    }
+                    case SMCL_OP_SUBMIT_MQ_V2: {
+                        c.bytes(18);
+                        uint32_t wc = c.u32(); c.bytes(static_cast<size_t>(wc) * 25u);
+                        uint32_t cc = c.u32();
+                        for (uint32_t i = 0; i < cc && c.ok; ++i) {
+                            uint64_t h0 = c.u64(), h1 = c.u64(); (void)c.u32();
+                            if (seen_cb_keys.insert(cb_key(h0, h1)).second) unique_cbs.push_back({h0, h1});
+                        }
+                        uint32_t sc = c.u32(); c.bytes(static_cast<size_t>(sc) * 25u);
                         break;
                     }
                     case SMCL_OP_QUEUE_BIND_SPARSE: {
@@ -1301,6 +1314,63 @@ struct TraceCompileState {
                     submits_in++;
                     append_u8(out, SMCL_OP_SUBMIT_CB_POOL);
                     append_u64(out, rcb.h0); append_u64(out, rcb.h1); append_u32(out, rcb.raw_len);
+                    break;
+                }
+                case SMCL_OP_REGISTER_QUEUE: {
+                    c.bytes(25);
+                    out_has_lifecycle = true;
+                    append_raw(out, c.p + op_start, c.off - op_start);
+                    break;
+                }
+                case SMCL_OP_SUBMIT_COMMIT: {
+                    c.bytes(12);
+                    append_raw(out, c.p + op_start, c.off - op_start);
+                    break;
+                }
+                case SMCL_OP_SUBMIT_MQ_V2: {
+                    flush_all_pending(out, true);
+                    for (uint64_t mid : gpu_writable_mems) mem_opt.invalidate_all_gpu_writes(mid);
+                    uint64_t submit_id = c.u64(), queue_id = c.u64();
+                    uint8_t qslot = c.u8(), flags = c.u8();
+                    uint32_t wc = c.u32();
+                    std::vector<SmClSemOpV2> waits(wc);
+                    for (uint32_t i = 0; i < wc && c.ok; ++i) {
+                        waits[i].sem_id = c.u64(); waits[i].value = c.u64(); waits[i].stage_mask = c.u64(); waits[i].is_timeline = c.u8();
+                    }
+                    uint32_t cc = c.u32();
+                    std::vector<RewrittenCb> cbs(cc);
+                    for (uint32_t i = 0; i < cc && c.ok; ++i) {
+                        uint64_t h0 = c.u64(), h1 = c.u64(); uint32_t rlen = c.u32();
+                        cbs[i] = maybe_rewrite_cb(h0, h1, rlen);
+                    }
+                    uint32_t sc = c.u32();
+                    std::vector<SmClSemOpV2> sigs(sc);
+                    for (uint32_t i = 0; i < sc && c.ok; ++i) {
+                        sigs[i].sem_id = c.u64(); sigs[i].value = c.u64(); sigs[i].stage_mask = c.u64(); sigs[i].is_timeline = c.u8();
+                    }
+                    submits_in++;
+                    active_lanes_since_upload |= static_cast<uint8_t>(1u << (qslot < 3u ? qslot : 0u));
+                    for (const auto& s : sigs) {
+                        if (s.is_timeline) {
+                            auto& cur_v = sem_values[s.sem_id];
+                            if (s.value > cur_v) cur_v = s.value;
+                        }
+                    }
+                    append_u8(out, SMCL_OP_SUBMIT_MQ_V2);
+                    append_u64(out, submit_id); append_u64(out, queue_id);
+                    append_u8(out, qslot); append_u8(out, flags);
+                    append_u32(out, wc);
+                    for (const auto& w : waits) {
+                        append_u64(out, w.sem_id); append_u64(out, w.value); append_u64(out, w.stage_mask); append_u8(out, w.is_timeline);
+                    }
+                    append_u32(out, cc);
+                    for (const auto& cb : cbs) {
+                        append_u64(out, cb.h0); append_u64(out, cb.h1); append_u32(out, cb.raw_len);
+                    }
+                    append_u32(out, sc);
+                    for (const auto& s : sigs) {
+                        append_u64(out, s.sem_id); append_u64(out, s.value); append_u64(out, s.stage_mask); append_u8(out, s.is_timeline);
+                    }
                     break;
                 }
                 case SMCL_OP_SUBMIT_MQ: {

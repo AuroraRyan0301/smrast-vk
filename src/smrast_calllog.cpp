@@ -2132,6 +2132,25 @@ static void dedup_copy_ds_in_pkt(std::vector<uint8_t>& pkt, size_t body_off, SmD
                 append_bytes(out, c.p + op_start, c.off - op_start);
                 break;
             }
+            case SMCL_OP_REGISTER_QUEUE: {
+                (void)c.bytes(25u);
+                append_bytes(out, c.p + op_start, c.off - op_start);
+                break;
+            }
+            case SMCL_OP_SUBMIT_MQ_V2: {
+                flush_copies();
+                (void)c.bytes(18u); // submit_id(8), queue_id(8), compat_slot(1), flags(1)
+                uint32_t wc = c.u32(); (void)c.bytes((size_t)wc * 25u);
+                uint32_t cc = c.u32(); (void)c.bytes((size_t)cc * 20u);
+                uint32_t sc = c.u32(); (void)c.bytes((size_t)sc * 25u);
+                append_bytes(out, c.p + op_start, c.off - op_start);
+                break;
+            }
+            case SMCL_OP_SUBMIT_COMMIT: {
+                (void)c.bytes(12u);
+                append_bytes(out, c.p + op_start, c.off - op_start);
+                break;
+            }
             case SMCL_OP_QUEUE_BIND_SPARSE: {
                 flush_copies();
                 uint32_t ic = c.u32();
@@ -4376,6 +4395,89 @@ void sm_calllog_on_host_signal_sem(VkSemaphore sem, uint64_t value) {
     append_u8(dst, SMCL_OP_HOST_SIGNAL_SEM);
     append_u64(dst, (uint64_t)(uintptr_t)sem);
     append_u64(dst, value);
+}
+
+static std::atomic<uint64_t> g_next_submit_id{1ull};
+
+void sm_calllog_on_register_queue(uint64_t queue_id, uint32_t family, uint32_t index,
+                                  uint32_t create_flags, uint32_t qfam_flags, uint8_t compat_slot) {
+    if (!g_sm_calllog_enabled || queue_id == 0ull) return;
+    std::lock_guard<std::mutex> lk(g_cl.mtx);
+    auto& dst = g_cl.init_stream;
+    g_cl.init_dirty = true;
+    append_u8(dst, SMCL_OP_REGISTER_QUEUE);
+    append_u64(dst, queue_id);
+    append_u32(dst, family);
+    append_u32(dst, index);
+    append_u32(dst, create_flags);
+    append_u32(dst, qfam_flags);
+    append_u8(dst, compat_slot);
+}
+
+uint64_t sm_calllog_emit_submit_mq_v2(uint64_t queue_id, uint8_t compat_slot, uint8_t flags,
+                                      const SmClSemOpV2* waits, uint32_t wait_cnt,
+                                      const SmClCbRef* cbs, uint32_t cb_cnt,
+                                      const SmClSemOpV2* sigs, uint32_t sig_cnt) {
+    if (!g_sm_calllog_enabled) return 0ull;
+    if (wait_cnt == 0 && cb_cnt == 0 && sig_cnt == 0) return 0ull;
+    const uint64_t submit_id = g_next_submit_id.fetch_add(1ull, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(g_cl.mtx);
+    std::vector<uint8_t>* dst_p = nullptr;
+    if (!g_cl.recording) {
+        if (g_cl.dirty_mode == DirtyMode::MEMCMP) return 0ull;
+        g_cl.init_dirty = true;
+        dst_p = &g_cl.init_stream;
+    } else {
+        dst_p = &g_cl.cur_stream;
+        for (uint32_t i = 0; i < cb_cnt; ++i) {
+            g_cl.frame_draws += cbs[i].draws;
+            g_cl.frame_dispatches += cbs[i].dispatches;
+        }
+    }
+    auto& dst = *dst_p;
+    append_u8(dst, SMCL_OP_SUBMIT_MQ_V2);
+    append_u64(dst, submit_id);
+    append_u64(dst, queue_id);
+    append_u8(dst, compat_slot);
+    append_u8(dst, flags);
+    append_u32(dst, wait_cnt);
+    for (uint32_t i = 0; i < wait_cnt; ++i) {
+        append_u64(dst, waits[i].sem_id);
+        append_u64(dst, waits[i].value);
+        append_u64(dst, waits[i].stage_mask);
+        append_u8(dst, waits[i].is_timeline);
+    }
+    append_u32(dst, cb_cnt);
+    for (uint32_t i = 0; i < cb_cnt; ++i) {
+        append_u64(dst, cbs[i].h0);
+        append_u64(dst, cbs[i].h1);
+        append_u32(dst, cbs[i].raw_len);
+    }
+    append_u32(dst, sig_cnt);
+    for (uint32_t i = 0; i < sig_cnt; ++i) {
+        append_u64(dst, sigs[i].sem_id);
+        append_u64(dst, sigs[i].value);
+        append_u64(dst, sigs[i].stage_mask);
+        append_u8(dst, sigs[i].is_timeline);
+    }
+    return submit_id;
+}
+
+void sm_calllog_emit_submit_commit(uint64_t submit_id, int32_t vk_result) {
+    if (!g_sm_calllog_enabled || submit_id == 0ull) return;
+    std::lock_guard<std::mutex> lk(g_cl.mtx);
+    std::vector<uint8_t>* dst_p = g_cl.recording ? &g_cl.cur_stream : &g_cl.init_stream;
+    if (!g_cl.recording) {
+        if (g_cl.dirty_mode == DirtyMode::MEMCMP) return;
+        g_cl.init_dirty = true;
+    }
+    auto& dst = *dst_p;
+    append_u8(dst, SMCL_OP_SUBMIT_COMMIT);
+    append_u64(dst, submit_id);
+    append_u32(dst, static_cast<uint32_t>(vk_result));
+    if (vk_result != VK_SUCCESS) {
+        g_cl.capture_errors.fetch_add(1u, std::memory_order_relaxed);
+    }
 }
 
 void sm_calllog_emit_submit_mq(uint8_t queue_slot,

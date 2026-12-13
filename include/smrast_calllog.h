@@ -93,6 +93,17 @@ enum SmClOp : uint8_t {
     SMCL_OP_UPLOAD_BATCH        = 0x6F,
     // SMCL_OP_FRAME_PIPELINE_HINT: flags(u8), pad(u8), safe_depth(u16), reserved(u32)
     SMCL_OP_FRAME_PIPELINE_HINT = 0x70,
+
+    // .smcl v4.3 Canonical Multi-Queue Sync IR (P0-04): exact QueueKey, Binary+Timeline sync, SubmitIntent/Commit
+    // SMCL_OP_REGISTER_QUEUE: queue_id(u64), family(u32), index(u32), create_flags(u32), qfam_flags(u32), compat_slot(u8)
+    SMCL_OP_REGISTER_QUEUE      = 0x71,
+    // SMCL_OP_SUBMIT_MQ_V2: submit_id(u64), queue_id(u64), compat_slot(u8), flags(u8),
+    //   wait_cnt(u32), [(sem(u64), val(u64), stage(u64), is_timeline(u8))*],
+    //   cb_cnt(u32), [(h0(u64), h1(u64), len(u32))*],
+    //   sig_cnt(u32), [(sem(u64), val(u64), stage(u64), is_timeline(u8))*]
+    SMCL_OP_SUBMIT_MQ_V2        = 0x72,
+    // SMCL_OP_SUBMIT_COMMIT: submit_id(u64), vk_result(i32)
+    SMCL_OP_SUBMIT_COMMIT       = 0x73,
 };
 
 enum SmClDestroyKind : uint8_t {
@@ -191,12 +202,25 @@ struct SmClSemOp {
     uint64_t value = 0;
     uint64_t stage_mask = 0;
 };
+struct SmClSemOpV2 {
+    uint64_t sem_id = 0;
+    uint64_t value = 0;
+    uint64_t stage_mask = 0;
+    uint8_t  is_timeline = 1; // 0 = binary semaphore, 1 = timeline semaphore
+};
+void sm_calllog_on_register_queue(uint64_t queue_id, uint32_t family, uint32_t index,
+                                  uint32_t create_flags, uint32_t qfam_flags, uint8_t compat_slot);
 void sm_calllog_on_create_semaphore(VkSemaphore sem, uint8_t sem_type, uint64_t initial_val);
 void sm_calllog_on_host_signal_sem(VkSemaphore sem, uint64_t value);
 void sm_calllog_emit_submit_mq(uint8_t queue_slot,
                                const SmClSemOp* waits, uint32_t wait_cnt,
                                const SmClCbRef* cbs, uint32_t cb_cnt,
                                const SmClSemOp* sigs, uint32_t sig_cnt);
+uint64_t sm_calllog_emit_submit_mq_v2(uint64_t queue_id, uint8_t compat_slot, uint8_t flags,
+                                      const SmClSemOpV2* waits, uint32_t wait_cnt,
+                                      const SmClCbRef* cbs, uint32_t cb_cnt,
+                                      const SmClSemOpV2* sigs, uint32_t sig_cnt);
+void sm_calllog_emit_submit_commit(uint64_t submit_id, int32_t vk_result);
 void sm_calllog_emit_bind_sparse_mq(uint8_t queue_slot,
                                     const SmClSemOp* waits, uint32_t wait_cnt,
                                     const SmClSemOp* sigs, uint32_t sig_cnt,

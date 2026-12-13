@@ -385,6 +385,8 @@ static void scan_frame_pool_refs(const uint8_t* data, size_t len, std::vector<Pr
             }
             case SMCL_OP_CREATE_SEMAPHORE: c.bytes(17); break;
             case SMCL_OP_HOST_SIGNAL_SEM: c.bytes(16); break;
+            case SMCL_OP_REGISTER_QUEUE: c.bytes(25); break;
+            case SMCL_OP_SUBMIT_COMMIT: c.bytes(12); break;
             case SMCL_OP_SUBMIT_MQ: {
                 (void)c.u8();
                 uint32_t wc = c.u32(); c.bytes((size_t)wc * 24u);
@@ -394,6 +396,17 @@ static void scan_frame_pool_refs(const uint8_t* data, size_t len, std::vector<Pr
                     if (c.ok) out.push_back({h0, h1, "cb"});
                 }
                 uint32_t sc = c.u32(); c.bytes((size_t)sc * 24u);
+                break;
+            }
+            case SMCL_OP_SUBMIT_MQ_V2: {
+                c.bytes(18);
+                uint32_t wc = c.u32(); c.bytes((size_t)wc * 25u);
+                uint32_t cc = c.u32();
+                for (uint32_t i = 0; i < cc && c.ok; ++i) {
+                    uint64_t h0 = c.u64(), h1 = c.u64(); (void)c.u32();
+                    if (c.ok) out.push_back({h0, h1, "cb"});
+                }
+                uint32_t sc = c.u32(); c.bytes((size_t)sc * 25u);
                 break;
             }
             case SMCL_OP_BIND_SPARSE_MQ: {
@@ -10943,15 +10956,45 @@ struct VkReplayEngine {
                     if (sync_mode && seen_mq && !device_lost) wait_resolved_mq_lanes();
                     break;
                 }
-                case SMCL_OP_SUBMIT_MQ: {
+                case SMCL_OP_REGISTER_QUEUE: {
+                    (void)c.bytes(25);
+                    break;
+                }
+                case SMCL_OP_SUBMIT_COMMIT: {
+                    uint64_t sid = c.u64();
+                    int32_t vr = static_cast<int32_t>(c.u32());
+                    if (vr != VK_SUCCESS) {
+                        fprintf(stderr, "[replay] WARN: trace recorded failed SubmitCommit(id=%llu, r=%d)\n",
+                                (unsigned long long)sid, (int)vr);
+                    }
+                    break;
+                }
+                case SMCL_OP_SUBMIT_MQ:
+                case SMCL_OP_SUBMIT_MQ_V2: {
+                    const bool is_v2 = (op == SMCL_OP_SUBMIT_MQ_V2);
                     if (!seen_mq && !sync_mode && slots[cur_slot].cb_used > slots[cur_slot].cb_submitted) {
                         drain_all_gpu();
                     }
                     seen_mq = true;
-                    uint8_t qslot = c.u8();
+                    uint64_t rec_submit_id = 0ull, rec_queue_id = 0ull;
+                    uint8_t qslot = 0u;
+                    if (is_v2) {
+                        rec_submit_id = c.u64();
+                        rec_queue_id = c.u64();
+                        qslot = c.u8();
+                        (void)c.u8(); // flags
+                        (void)rec_submit_id; (void)rec_queue_id;
+                    } else {
+                        qslot = c.u8();
+                    }
                     uint32_t wc = c.u32();
-                    std::vector<SmClSemOp> waits(wc);
-                    for (uint32_t i = 0; i < wc; ++i) { waits[i].sem_id = c.u64(); waits[i].value = c.u64(); waits[i].stage_mask = c.u64(); }
+                    std::vector<SmClSemOp> waits;
+                    waits.reserve(wc);
+                    for (uint32_t i = 0; i < wc; ++i) {
+                        uint64_t sh = c.u64(), val = c.u64(), stg = c.u64();
+                        uint8_t is_tl = is_v2 ? c.u8() : 1u;
+                        if (is_tl && val > 0) waits.push_back({sh, val, stg ? stg : (uint64_t)VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT});
+                    }
                     uint32_t cc = c.u32();
                     std::vector<std::shared_ptr<const std::vector<uint8_t>>> held_blobs;
                     std::vector<const std::vector<uint8_t>*> cb_ptrs;
@@ -10979,11 +11022,17 @@ struct VkReplayEngine {
                                 if (!pf.empty() && zstd.read_file(pf, bin)) it = cb_cache.emplace(ck, std::move(bin)).first;
                             }
                             if (it != cb_cache.end()) cb_ptrs.push_back(&it->second);
+                            else { stat_decode_errors++; fprintf(stderr, "[replay] ERROR: missing CB blob %016llx%016llx\n", (unsigned long long)h0, (unsigned long long)h1); }
                         }
                     }
                     uint32_t sc = c.u32();
-                    std::vector<SmClSemOp> sigs(sc);
-                    for (uint32_t i = 0; i < sc; ++i) { sigs[i].sem_id = c.u64(); sigs[i].value = c.u64(); sigs[i].stage_mask = c.u64(); }
+                    std::vector<SmClSemOp> sigs;
+                    sigs.reserve(sc);
+                    for (uint32_t i = 0; i < sc; ++i) {
+                        uint64_t sh = c.u64(), val = c.u64(), stg = c.u64();
+                        uint8_t is_tl = is_v2 ? c.u8() : 1u;
+                        if (is_tl && val > 0) sigs.push_back({sh, val, stg ? stg : (uint64_t)VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT});
+                    }
                     if (__builtin_expect(tap_frame.active && tap_frame.pass_mode == TapPassMode::NORMAL &&
                                          (tap_cfg.id_pass_enabled || tap_cfg.dual_hide_enabled || tap_cfg.auto_roi_enabled || tap_cfg.asset_mrt_enabled), 0)) {
                         TapSubmitRec tsr;
@@ -12081,6 +12130,8 @@ int main(int argc, char** argv) {
                 }
                 case SMCL_OP_CREATE_SEMAPHORE: c.bytes(17); break;
                 case SMCL_OP_HOST_SIGNAL_SEM: c.bytes(16); break;
+                case SMCL_OP_REGISTER_QUEUE: c.bytes(25); break;
+                case SMCL_OP_SUBMIT_COMMIT: c.bytes(12); break;
                 case SMCL_OP_SUBMIT_MQ: {
                     (void)c.u8();
                     uint32_t wc = c.u32(); c.bytes((size_t)wc * 24u);
@@ -12091,6 +12142,18 @@ int main(int argc, char** argv) {
                         if (find_pool_file(pool_dir, h0, h1, "cb").empty()) st.pool_missing++;
                     }
                     uint32_t sc = c.u32(); c.bytes((size_t)sc * 24u);
+                    break;
+                }
+                case SMCL_OP_SUBMIT_MQ_V2: {
+                    c.bytes(18);
+                    uint32_t wc = c.u32(); c.bytes((size_t)wc * 25u);
+                    uint32_t cc = c.u32();
+                    for (uint32_t i = 0; i < cc && c.ok; ++i) {
+                        uint64_t h0 = c.u64(), h1 = c.u64(); (void)c.u32();
+                        st.cb_submits++;
+                        if (find_pool_file(pool_dir, h0, h1, "cb").empty()) st.pool_missing++;
+                    }
+                    uint32_t sc = c.u32(); c.bytes((size_t)sc * 25u);
                     break;
                 }
                 case SMCL_OP_BIND_SPARSE_MQ: {
