@@ -267,6 +267,14 @@ struct VkReplayEngine {
     VkSampler dummy_samp = VK_NULL_HANDLE;
 
     // Readback staging buffer
+    struct ReadbackSlot {
+        VkBuffer buf = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        uint8_t* ptr = nullptr;
+        VkDeviceSize cap = 0;
+    };
+    ReadbackSlot rb_ring[2]{};
+    uint32_t rb_ring_idx = 0u;
     VkBuffer rb_buf = VK_NULL_HANDLE;
     VkDeviceMemory rb_mem = VK_NULL_HANDLE;
     uint8_t* rb_ptr = nullptr;
@@ -384,11 +392,14 @@ struct VkReplayEngine {
     struct SmDsBufBinding { uint64_t buf_id = 0; uint64_t off = 0; uint64_t rng = 0; };
     std::unordered_map<uint64_t, std::unordered_map<uint32_t, std::vector<SmDsBufBinding>>> ds_bufs;
 
-    // Universal GPU Render-Graph Shadow Taint Propagation (Zero Heuristics, BDA)
-    static constexpr uint32_t TAINT_DS_CAP          = 1048576u;  // 1M descriptor slots (4 MB HOST_VISIBLE)
-    static constexpr uint32_t TAINT_PAGES_CAP       = 4194304u;  // 4M x 4KB pages = 16 GB GPU SSBO space (16 MB DEVICE_LOCAL)
-    static constexpr uint32_t TAINT_IMG_LUT_CAP     = 1048576u;  // 1M image slots x 16B (16 MB HOST_VISIBLE)
-    static constexpr uint32_t TAINT_IMG_PROV_WORDS  = 67108864u; // 64M u32 words (256 MB DEVICE_LOCAL, ~32 full-1080p RTs)
+    // Universal GPU Render-Graph Shadow Taint Propagation (Zero Heuristics, BDA, Budgeted P2-03)
+    // Default budget: 64 MiB (vs legacy fixed 296 MiB = 4.6x VRAM reduction); override via SMRAST_TAINT_BUDGET_MB.
+    uint32_t taint_ds_cap          = 262144u;   // 256K descriptor slots (2 MiB HOST_VISIBLE at 64 MiB budget)
+    uint32_t taint_pages_cap       = 1048576u;  // 1M x 4KB pages = 4 GB GPU SSBO space (4 MiB DEVICE_LOCAL)
+    uint32_t taint_img_lut_cap     = 262144u;   // 256K image slots x 16B (4 MiB HOST_VISIBLE)
+    uint32_t taint_img_prov_words  = 13631488u; // ~52 MiB DEVICE_LOCAL (~6.5 full-1080p RTs)
+    uint64_t stat_taint_page_overflow = 0ull;
+    uint64_t stat_taint_img_overflow  = 0ull;
     struct TaintImgSlice { uint32_t base_word = 0u, w = 0u, h = 0u; };
     bool taint_ready = false;
     bool taint_failed = false;
@@ -3142,21 +3153,55 @@ struct VkReplayEngine {
         return sm;
     }
 
+    void rotate_readback_slot() {
+        rb_ring_idx ^= 1u;
+        const ReadbackSlot& s = rb_ring[rb_ring_idx];
+        rb_buf = s.buf;
+        rb_mem = s.mem;
+        rb_ptr = s.ptr;
+        rb_cap = s.cap;
+    }
+
     bool ensure_readback(VkDeviceSize bytes) {
-        if (rb_cap >= bytes && rb_ptr) return true;
+        ReadbackSlot& s = rb_ring[rb_ring_idx];
+        if (s.cap >= bytes && s.ptr) {
+            rb_buf = s.buf; rb_mem = s.mem; rb_ptr = s.ptr; rb_cap = s.cap;
+            return true;
+        }
         VkDeviceSize sz = std::max<VkDeviceSize>(bytes, 16ull * 1024ull * 1024ull);
+        VkBuffer new_buf = VK_NULL_HANDLE;
+        VkDeviceMemory new_mem = VK_NULL_HANDLE;
         VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, sz, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE};
-        if (CreateBuffer(dev, &bci, nullptr, &rb_buf) != VK_SUCCESS) return false;
+        if (CreateBuffer(dev, &bci, nullptr, &new_buf) != VK_SUCCESS) return false;
         VkMemoryRequirements mr{};
-        GetBufferMemoryRequirements(dev, rb_buf, &mr);
+        GetBufferMemoryRequirements(dev, new_buf, &mr);
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size,
             find_mem_type_readback(mr.memoryTypeBits)};
-        if (AllocateMemory(dev, &mai, nullptr, &rb_mem) != VK_SUCCESS) return false;
-        if (BindBufferMemory(dev, rb_buf, rb_mem, 0) != VK_SUCCESS) return false;
+        if (AllocateMemory(dev, &mai, nullptr, &new_mem) != VK_SUCCESS) {
+            if (DestroyBuffer) DestroyBuffer(dev, new_buf, nullptr);
+            return false;
+        }
+        if (BindBufferMemory(dev, new_buf, new_mem, 0) != VK_SUCCESS) {
+            if (DestroyBuffer) DestroyBuffer(dev, new_buf, nullptr);
+            if (FreeMemory) FreeMemory(dev, new_mem, nullptr);
+            return false;
+        }
         void* p = nullptr;
-        if (MapMemory(dev, rb_mem, 0, sz, 0, &p) != VK_SUCCESS || !p) return false;
-        rb_ptr = reinterpret_cast<uint8_t*>(p);
-        rb_cap = sz;
+        if (MapMemory(dev, new_mem, 0, sz, 0, &p) != VK_SUCCESS || !p) {
+            if (DestroyBuffer) DestroyBuffer(dev, new_buf, nullptr);
+            if (FreeMemory) FreeMemory(dev, new_mem, nullptr);
+            return false;
+        }
+        // Safely retire previous allocation in this slot (only after draining if active)
+        if (s.buf || s.mem) {
+            if (s.buf && DestroyBuffer) DestroyBuffer(dev, s.buf, nullptr);
+            if (s.mem && FreeMemory) FreeMemory(dev, s.mem, nullptr);
+        }
+        s.buf = new_buf;
+        s.mem = new_mem;
+        s.ptr = reinterpret_cast<uint8_t*>(p);
+        s.cap = sz;
+        rb_buf = s.buf; rb_mem = s.mem; rb_ptr = s.ptr; rb_cap = s.cap;
         return true;
     }
 
@@ -4112,7 +4157,10 @@ struct VkReplayEngine {
         auto sit = buf_sizes.find(bid);
         if (sit == buf_sizes.end() || sit->second < 256ull) return 0u;
         const uint64_t np = (sit->second + 4095ull) >> 12u;
-        if (np == 0ull || np >= (uint64_t)TAINT_PAGES_CAP || taint_next_page + np > (uint64_t)TAINT_PAGES_CAP) return 0u;
+        if (np == 0ull || np >= (uint64_t)taint_pages_cap || taint_next_page + np > (uint64_t)taint_pages_cap) {
+            stat_taint_page_overflow++;
+            return 0u;
+        }
         const uint32_t base = taint_next_page;
         taint_next_page += (uint32_t)np;
         taint_buf_base_page[bid] = base;
@@ -4120,7 +4168,7 @@ struct VkReplayEngine {
     }
 
     void taint_sync_buf_slot(uint32_t slot, const SmDsBufBinding& b) {
-        if (!taint_ready || !taint_ds_ptr || slot >= TAINT_DS_CAP) return;
+        if (!taint_ready || !taint_ds_ptr || slot >= taint_ds_cap) return;
         const size_t widx = (size_t)slot * 2u;
         const uint32_t prev = taint_ds_ptr[widx];
         uint32_t val = 0u;
@@ -4133,7 +4181,7 @@ struct VkReplayEngine {
                 const uint32_t base = taint_alloc_buf_pages(b.buf_id);
                 if (base != 0u) {
                     const uint64_t pg = (uint64_t)base + (b.off >> 12u);
-                    if (pg > 0ull && pg < (uint64_t)TAINT_PAGES_CAP) {
+                    if (pg > 0ull && pg < (uint64_t)taint_pages_cap) {
                         val = (uint32_t)pg;
                         sub_off = (uint32_t)(b.off & 4095ull);
                     }
@@ -4156,7 +4204,7 @@ struct VkReplayEngine {
     }
 
     void taint_sync_img_slot(uint32_t slot, uint64_t view_id) {
-        if (!taint_ready || !taint_img_lut_ptr || slot >= TAINT_IMG_LUT_CAP) return;
+        if (!taint_ready || !taint_img_lut_ptr || slot >= taint_img_lut_cap) return;
         uint32_t* dst = taint_img_lut_ptr + (size_t)slot * 4u;
         if (view_id) {
             auto v2i = view_to_img_id.find(view_id);
@@ -4182,7 +4230,7 @@ struct VkReplayEngine {
             if (dit == ds_img_views.end()) continue;
             for (const auto& bkv : dit->second) {
                 const auto& vec = bkv.second;
-                const size_t n = std::min<size_t>(vec.size(), TAINT_IMG_LUT_CAP);
+                const size_t n = std::min<size_t>(vec.size(), taint_img_lut_cap);
                 for (size_t s = 0u; s < n; ++s) {
                     const uint64_t vid = vec[s];
                     if (!vid) continue;
@@ -4222,7 +4270,10 @@ struct VkReplayEngine {
         const uint32_t w = imit->second.w, h = imit->second.h;
         if (w == 0u || h == 0u || w > 8192u || h > 8192u) return {};
         const uint64_t n = (uint64_t)w * (uint64_t)h;
-        if (taint_next_img_word + n > (uint64_t)TAINT_IMG_PROV_WORDS) return {};
+        if (taint_next_img_word + n > (uint64_t)taint_img_prov_words) {
+            stat_taint_img_overflow++;
+            return {};
+        }
         TaintImgSlice sl{taint_next_img_word, w, h};
         taint_next_img_word += (uint32_t)n;
         if (taint_next_img_word > taint_prev_max_img_word) taint_prev_max_img_word = taint_next_img_word;
@@ -4263,7 +4314,7 @@ struct VkReplayEngine {
         if (bit != ds_bufs.end()) {
             for (const auto& bkv : bit->second) {
                 const auto& vec = bkv.second;
-                const size_t n = std::min<size_t>(vec.size(), TAINT_DS_CAP);
+                const size_t n = std::min<size_t>(vec.size(), taint_ds_cap);
                 for (size_t s = 0u; s < n; ++s) {
                     if (vec[s].buf_id) taint_sync_buf_slot((uint32_t)s, vec[s]);
                 }
@@ -4273,7 +4324,7 @@ struct VkReplayEngine {
         if (iit != ds_img_views.end()) {
             for (const auto& bkv : iit->second) {
                 const auto& vec = bkv.second;
-                const size_t n = std::min<size_t>(vec.size(), TAINT_IMG_LUT_CAP);
+                const size_t n = std::min<size_t>(vec.size(), taint_img_lut_cap);
                 for (size_t s = 0u; s < n; ++s) {
                     if (vec[s]) taint_sync_img_slot((uint32_t)s, vec[s]);
                 }
@@ -4283,10 +4334,27 @@ struct VkReplayEngine {
 
     bool ensure_taint_buffers() {
         if (taint_ready) return true;
-        if (taint_failed || !tap_cfg.asset_mrt_enabled || asset_index.empty() ||
+        if (taint_failed || !tap_cfg.asset_mrt_enabled || (asset_index.empty() && !smas02_index.is_open()) ||
             !has_bda || !GetBufferDeviceAddress || !CmdFillBuffer || !CmdUpdateBuffer) {
             return false;
         }
+        // Budgeted sparse provenance sizing (P2-03): default 64 MiB (vs legacy 296 MiB = 4.6x savings)
+        uint64_t budget_mb = 64ull;
+        if (const char* env_b = getenv("SMRAST_TAINT_BUDGET_MB")) {
+            unsigned long long v = strtoull(env_b, nullptr, 10);
+            if (v >= 16ull && v <= 1024ull) budget_mb = v;
+        }
+        const uint64_t scale = std::max<uint64_t>(1ull, std::min<uint64_t>(4ull, budget_mb / 64ull));
+        taint_ds_cap      = static_cast<uint32_t>(262144ull * scale);   // 2..8 MiB
+        taint_pages_cap   = static_cast<uint32_t>(1048576ull * scale);  // 4..16 MiB (4..16 GB GPU SSBO space)
+        taint_img_lut_cap = static_cast<uint32_t>(262144ull * scale);   // 4..16 MiB
+        const uint64_t fixed_bytes = static_cast<uint64_t>(taint_ds_cap) * 8ull
+                                   + static_cast<uint64_t>(taint_pages_cap) * 4ull
+                                   + static_cast<uint64_t>(taint_img_lut_cap) * 16ull;
+        const uint64_t total_bytes = budget_mb * 1024ull * 1024ull;
+        const uint64_t prov_bytes = (total_bytes > fixed_bytes + 4ull * 1024ull * 1024ull)
+            ? (total_bytes - fixed_bytes) : (4ull * 1024ull * 1024ull);
+        taint_img_prov_words = static_cast<uint32_t>(std::min<uint64_t>(prov_bytes / 4ull, 268435456ull));
         auto make_bda_buf = [&](VkDeviceSize bytes, VkBufferUsageFlags usage, bool host_vis,
                                 VkBuffer& out_b, VkDeviceMemory& out_m, uint32_t** out_ptr, uint64_t& out_bda) -> bool {
             VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, bytes,
@@ -4311,16 +4379,16 @@ struct VkReplayEngine {
             out_bda = GetBufferDeviceAddress(dev, &ai);
             return out_bda != 0ull;
         };
-        if (!make_bda_buf((VkDeviceSize)TAINT_DS_CAP * 8ull,
+        if (!make_bda_buf((VkDeviceSize)taint_ds_cap * 8ull,
                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true,
                           taint_ds_buf, taint_ds_mem, &taint_ds_ptr, taint_ds_bda) ||
-            !make_bda_buf((VkDeviceSize)TAINT_PAGES_CAP * 4ull,
+            !make_bda_buf((VkDeviceSize)taint_pages_cap * 4ull,
                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false,
                           taint_pages_buf, taint_pages_mem, nullptr, taint_pages_bda) ||
-            !make_bda_buf((VkDeviceSize)TAINT_IMG_LUT_CAP * 16ull,
+            !make_bda_buf((VkDeviceSize)taint_img_lut_cap * 16ull,
                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true,
                           taint_img_lut_buf, taint_img_lut_mem, &taint_img_lut_ptr, taint_img_lut_bda) ||
-            !make_bda_buf((VkDeviceSize)TAINT_IMG_PROV_WORDS * 4ull,
+            !make_bda_buf((VkDeviceSize)taint_img_prov_words * 4ull,
                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false,
                           taint_img_prov_buf, taint_img_prov_mem, nullptr, taint_img_prov_bda) ||
             !make_bda_buf(16ull,
@@ -4330,9 +4398,10 @@ struct VkReplayEngine {
             return false;
         }
         taint_ready = true;
-        taint_prev_max_img_word = TAINT_IMG_PROV_WORDS;
+        taint_prev_max_img_word = taint_img_prov_words;
         for (uint64_t dsid : taint_bound_ds_ids) taint_sync_bound_ds(dsid);
-        printf("[smrast_replay --tap] BDA Render-Graph Taint ready: ds=0x%llx pages=0x%llx img_lut=0x%llx img_prov=0x%llx static_buf_hits=%u dyn_bufs=%zu\n",
+        printf("[smrast_replay --tap] BDA Render-Graph Taint ready (budget=%llu MiB, ds=%u, pages=%u, img_lut=%u, img_prov_words=%u): ds=0x%llx pages=0x%llx img_lut=0x%llx img_prov=0x%llx static_buf_hits=%u dyn_bufs=%zu\n",
+               (unsigned long long)budget_mb, taint_ds_cap, taint_pages_cap, taint_img_lut_cap, taint_img_prov_words,
                (unsigned long long)taint_ds_bda, (unsigned long long)taint_pages_bda,
                (unsigned long long)taint_img_lut_bda, (unsigned long long)taint_img_prov_bda,
                taint_static_buf_hits, taint_buf_base_page.size());
@@ -4342,7 +4411,7 @@ struct VkReplayEngine {
     void taint_begin_frame() {
         if (!ensure_taint_buffers()) return;
         for (uint32_t s : taint_img_lut_dirty_slots) {
-            if (s < TAINT_IMG_LUT_CAP) {
+            if (s < taint_img_lut_cap) {
                 uint32_t* p = taint_img_lut_ptr + (size_t)s * 4u;
                 p[0] = 0u; p[1] = 0u; p[2] = 0u; p[3] = 0u;
             }
@@ -4357,10 +4426,10 @@ struct VkReplayEngine {
         // Non-draining async clear (P0-07): on MQ traces, submit taint table clears via upload queue
         // so all subsequent frame submits automatically order after `upload_sem` with ZERO QueueWaitIdle/drain!
         const VkDeviceSize clear_pg_bytes = std::min<VkDeviceSize>(
-            (VkDeviceSize)TAINT_PAGES_CAP * 4ull,
+            (VkDeviceSize)taint_pages_cap * 4ull,
             std::max<VkDeviceSize>(4096ull, ((VkDeviceSize)taint_next_page + 64ull) * 4ull));
         const VkDeviceSize clear_img_bytes = std::min<VkDeviceSize>(
-            (VkDeviceSize)TAINT_IMG_PROV_WORDS * 4ull,
+            (VkDeviceSize)taint_img_prov_words * 4ull,
             std::max<VkDeviceSize>(4096ull, (VkDeviceSize)taint_prev_max_img_word * 4ull));
         taint_prev_max_img_word = 1u;
         auto emit_taint_clears = [&](VkCommandBuffer cbuf) {
@@ -4501,7 +4570,7 @@ struct VkReplayEngine {
         for (const auto& r : refs) {
             if (r.is_image || r.is_write) continue;
             uint32_t slot = 0u;
-            if (!taint_eval_desc_slot(r, slot) || slot >= TAINT_DS_CAP) continue;
+            if (!taint_eval_desc_slot(r, slot) || slot >= taint_ds_cap) continue;
             if (!r.is_dynamic) {
                 if (check_static && (taint_ds_ptr[(size_t)slot * 2u] & 0x80000000u) != 0u) return true;
                 if (check_dirty_dyn && !taint_dirty_gpu_bufs.empty()) {
@@ -4517,7 +4586,7 @@ struct VkReplayEngine {
                     }
                 }
             } else {
-                const uint32_t hi = (uint32_t)std::min<uint64_t>((uint64_t)slot + 4096ull, (uint64_t)TAINT_DS_CAP);
+                const uint32_t hi = (uint32_t)std::min<uint64_t>((uint64_t)slot + 4096ull, (uint64_t)taint_ds_cap);
                 if (check_static && taint_has_static_slot_in_range(slot, hi)) return true;
                 if (check_dirty_dyn && !taint_dirty_gpu_bufs.empty()) {
                     for (int s = 0; s < 4; ++s) {
@@ -4544,9 +4613,9 @@ struct VkReplayEngine {
         for (const auto& r : refs) {
             if (r.is_image || !r.is_write) continue;
             uint32_t slot = 0u;
-            if (!taint_eval_desc_slot(r, slot) || slot >= TAINT_DS_CAP) continue;
+            if (!taint_eval_desc_slot(r, slot) || slot >= taint_ds_cap) continue;
             const uint32_t span = r.is_dynamic ? 64u : 1u;
-            const uint32_t hi = (uint32_t)std::min<uint64_t>((uint64_t)slot + span, (uint64_t)TAINT_DS_CAP);
+            const uint32_t hi = (uint32_t)std::min<uint64_t>((uint64_t)slot + span, (uint64_t)taint_ds_cap);
             for (int s = 0; s < 4; ++s) {
                 const uint64_t dsid = bound_ds[s];
                 if (!dsid) continue;
@@ -4571,9 +4640,9 @@ struct VkReplayEngine {
         for (const auto& r : refs) {
             if (!r.is_image || r.is_write) continue;
             uint32_t slot = 0u;
-            if (!taint_eval_desc_slot(r, slot) || slot >= TAINT_IMG_LUT_CAP) continue;
+            if (!taint_eval_desc_slot(r, slot) || slot >= taint_img_lut_cap) continue;
             const uint32_t span = r.is_dynamic ? 64u : 1u;
-            const uint32_t hi = (uint32_t)std::min<uint64_t>((uint64_t)slot + span, (uint64_t)TAINT_IMG_LUT_CAP);
+            const uint32_t hi = (uint32_t)std::min<uint64_t>((uint64_t)slot + span, (uint64_t)taint_img_lut_cap);
             for (int s = 0; s < 4; ++s) {
                 const uint64_t dsid = bound_ds[s];
                 if (!dsid) continue;
@@ -4599,9 +4668,9 @@ struct VkReplayEngine {
         for (const auto& r : refs) {
             if (!r.is_image || !r.is_write) continue;
             uint32_t slot = 0u;
-            if (!taint_eval_desc_slot(r, slot) || slot >= TAINT_IMG_LUT_CAP) continue;
+            if (!taint_eval_desc_slot(r, slot) || slot >= taint_img_lut_cap) continue;
             const uint32_t span = r.is_dynamic ? 64u : 1u;
-            const uint32_t hi = (uint32_t)std::min<uint64_t>((uint64_t)slot + span, (uint64_t)TAINT_IMG_LUT_CAP);
+            const uint32_t hi = (uint32_t)std::min<uint64_t>((uint64_t)slot + span, (uint64_t)taint_img_lut_cap);
             for (int s = 0; s < 4; ++s) {
                 const uint64_t dsid = bound_ds[s];
                 if (!dsid) continue;
@@ -4696,7 +4765,7 @@ struct VkReplayEngine {
         }
         if (!orig_spv || !rec.pl) { taint_comp_pipes[pipe_id] = VK_NULL_HANDLE; return VK_NULL_HANDLE; }
         std::vector<uint32_t> patched = *orig_spv;
-        SmSpirvTaintPatchResult pr = sm_spirv_patch_cs_ssbo_taint(patched, taint_ds_bda, taint_pages_bda, TAINT_DS_CAP, TAINT_PAGES_CAP);
+        SmSpirvTaintPatchResult pr = sm_spirv_patch_cs_ssbo_taint(patched, taint_ds_bda, taint_pages_bda, taint_ds_cap, taint_pages_cap);
         if (!pr.patched) { taint_comp_pipes[pipe_id] = VK_NULL_HANDLE; return VK_NULL_HANDLE; }
         VkShaderModule nm_mod = VK_NULL_HANDLE;
         VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, patched.size() * 4u, patched.data()};
@@ -4797,7 +4866,7 @@ struct VkReplayEngine {
             const int32_t max_fi = spv_max_io_location(*stage_spvs[fs_idx], 1u /* Input */);
             const uint32_t cand_loc = (uint32_t)(std::max(max_vo, max_fi) + 1);
             std::vector<uint32_t> pvs = *stage_spvs[vs_idx];
-            vs_res = sm_spirv_patch_vs_ssbo_taint(pvs, taint_ds_bda, taint_pages_bda, TAINT_DS_CAP, TAINT_PAGES_CAP, cand_loc);
+            vs_res = sm_spirv_patch_vs_ssbo_taint(pvs, taint_ds_bda, taint_pages_bda, taint_ds_cap, taint_pages_cap, cand_loc);
             if (vs_res.patched) {
                 VkShaderModule nm = VK_NULL_HANDLE;
                 VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, pvs.size() * 4u, pvs.data()};
@@ -4810,7 +4879,7 @@ struct VkReplayEngine {
         }
         std::vector<uint32_t> pfs = *stage_spvs[fs_idx];
         SmSpirvTaintPatchResult fs_res = sm_spirv_patch_fs_rt_taint(
-            pfs, taint_img_lut_bda, taint_img_prov_bda, TAINT_IMG_LUT_CAP, TAINT_IMG_PROV_WORDS,
+            pfs, taint_img_lut_bda, taint_img_prov_bda, taint_img_lut_cap, taint_img_prov_words,
             taint_loc, want_out_rt ? taint_cur_out_rt_bda : 0ull);
         if (!fs_res.patched) { taint_gfx_pipes[key] = VK_NULL_HANDLE; return VK_NULL_HANDLE; }
         VkShaderModule nm_fs = VK_NULL_HANDLE;
@@ -6429,7 +6498,7 @@ struct VkReplayEngine {
                                                 tap_frame.cur_rp_out_slice_fresh = false;
                                             } else {
                                                 const uint64_t n = (uint64_t)rw * (uint64_t)rh;
-                                                if (taint_next_img_word + n <= (uint64_t)TAINT_IMG_PROV_WORDS) {
+                                                if (taint_next_img_word + n <= (uint64_t)taint_img_prov_words) {
                                                     tap_frame.cur_rp_out_slice = {taint_next_img_word, rw, rh};
                                                     tap_frame.cur_rp_out_slice_fresh = true;
                                                     taint_next_img_word += (uint32_t)n;
@@ -7719,6 +7788,7 @@ struct VkReplayEngine {
         flush_pending_cbs();
         VkImage im = lookup(imgs, rec_img);
         if (!im || w == 0 || h == 0) return false;
+        rotate_readback_slot();
         VkDeviceSize bytes = (VkDeviceSize)w * h * 4ull;
         if (!ensure_readback(bytes)) return false;
 
@@ -7778,6 +7848,7 @@ struct VkReplayEngine {
     }
 
     void tap_begin_frame(uint64_t fid, bool want_tap) {
+        if (want_tap) rotate_readback_slot();
         if (!want_tap || !tap_cfg.enabled) {
             tap_frame.active = false;
             tap_frame.pass_mode = TapPassMode::OFF;
