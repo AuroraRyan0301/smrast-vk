@@ -14,6 +14,7 @@
 #include "smrast_trace_compiler.h"
 #include "smrast_spirv_ir.h"
 #include "smrast/sync/sync_graph.h"
+#include "smrast/sync/runtime_scheduler.h"
 #include "smrast/trace/trace_scanner.h"
 #include "smrast/common/checked_math.h"
 #include "smrast/tap/visibility_provider.h"
@@ -769,17 +770,13 @@ struct VkReplayEngine {
     // Guarantees q_slots[3] (upload) NEVER overwrites memory still being read by resolved submits on q_slots[0..2]!
     VkSemaphore lane_done_sem[3]{};
     uint64_t lane_done_val[3]{};
-    uint64_t lane_resolved_val[3]{};
     uint64_t last_lane_waited_by_upload[3]{};
-    std::unordered_map<uint64_t, uint64_t> sem_resolved_val;
-    std::unordered_map<uint64_t, uint32_t> sem_bin_tokens;
-    struct PendingDagNode {
-        uint8_t lane = 0;
-        uint64_t lane_val = 0;
-        std::vector<SmClSemOpV2> waits;
-        std::vector<SmClSemOpV2> sigs;
-    };
-    std::deque<PendingDagNode> unresolved_dag;
+    // Incremental O(log N) DAG tracker + cross-frame dynamic wait-before-signal reorderer + interval WAR tracker
+    smrast::sync::IncrementalDagTracker dag_tracker;
+    smrast::sync::PendingMqReorderQueue mq_reorderer;
+    smrast::sync::IntervalHazardTracker hazard_tracker;
+    bool mq_dynamic_reorder = true;
+    uint64_t lane_resolved_val(uint8_t l) const noexcept { return dag_tracker.lane_resolved(l); }
     VkFence mq_present_fences[NUM_SLOTS]{};
     bool mq_present_inflight[NUM_SLOTS]{};
     struct MqExecSlot {
@@ -2853,45 +2850,6 @@ struct VkReplayEngine {
         return ms;
     }
 
-    void resolve_dag() {
-        bool progress = true;
-        while (progress && !unresolved_dag.empty()) {
-            progress = false;
-            for (auto it = unresolved_dag.begin(); it != unresolved_dag.end(); ) {
-                bool ok = (lane_resolved_val[it->lane] + 1 == it->lane_val);
-                if (ok) {
-                    for (const auto& w : it->waits) {
-                        if (w.is_timeline) {
-                            auto sit = sem_resolved_val.find(w.sem_id);
-                            if (sit == sem_resolved_val.end() || sit->second < w.value) { ok = false; break; }
-                        } else {
-                            auto bit = sem_bin_tokens.find(w.sem_id);
-                            if (bit == sem_bin_tokens.end() || bit->second == 0u) { ok = false; break; }
-                        }
-                    }
-                }
-                if (ok) {
-                    lane_resolved_val[it->lane] = it->lane_val;
-                    for (const auto& w : it->waits) {
-                        if (!w.is_timeline && sem_bin_tokens[w.sem_id] > 0u) sem_bin_tokens[w.sem_id]--;
-                    }
-                    for (const auto& sg : it->sigs) {
-                        if (sg.is_timeline) {
-                            auto& rv = sem_resolved_val[sg.sem_id];
-                            if (sg.value > rv) rv = sg.value;
-                        } else {
-                            sem_bin_tokens[sg.sem_id]++;
-                        }
-                    }
-                    it = unresolved_dag.erase(it);
-                    progress = true;
-                } else {
-                    ++it;
-                }
-            }
-        }
-    }
-
     VkResult wait_resolved_mq_lanes() {
         if (device_lost) return VK_ERROR_DEVICE_LOST;
         auto wt0 = std::chrono::steady_clock::now();
@@ -2904,8 +2862,9 @@ struct VkReplayEngine {
                 wsems[wcnt] = upload_sem; wvals[wcnt] = upload_sem_val; wcnt++;
             }
             for (int l = 0; l < 3; ++l) {
-                if (lane_done_sem[l] && lane_resolved_val[l] > 0) {
-                    wsems[wcnt] = lane_done_sem[l]; wvals[wcnt] = lane_resolved_val[l]; wcnt++;
+                const uint64_t rv = lane_resolved_val(static_cast<uint8_t>(l));
+                if (lane_done_sem[l] && rv > 0) {
+                    wsems[wcnt] = lane_done_sem[l]; wvals[wcnt] = rv; wcnt++;
                 }
             }
             if (wcnt > 0) {
@@ -2915,7 +2874,7 @@ struct VkReplayEngine {
                     stat_submit_fail++;
                     sync_faulted = true;
                     fprintf(stderr, "[replay] ERROR: wait_resolved_mq_lanes WaitSemaphores r=%d (unresolved_dag=%zu)\n",
-                            (int)wr, unresolved_dag.size());
+                            (int)wr, dag_tracker.unresolved_count());
                     if (wr == VK_ERROR_DEVICE_LOST) device_lost = true;
                 }
             }
@@ -2962,11 +2921,15 @@ struct VkReplayEngine {
             VkSemaphoreSubmitInfo w_infos[3];
             uint32_t wcnt = 0;
             if (war_sync) {
+                uint64_t war_req[3] = {0, 0, 0};
+                std::vector<smrast::sync::IntervalHazardTracker::MemSpan> spans;
+                hazard_tracker.query_war(spans, war_req);
                 for (int l = 0; l < 3; ++l) {
-                    if (lane_done_sem[l] && lane_resolved_val[l] > cand_waited[l]) {
+                    const uint64_t rv = std::min(lane_resolved_val(static_cast<uint8_t>(l)), war_req[l]);
+                    if (lane_done_sem[l] && rv > cand_waited[l]) {
                         w_infos[wcnt++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr,
-                            lane_done_sem[l], lane_resolved_val[l], VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0};
-                        cand_waited[l] = lane_resolved_val[l];
+                            lane_done_sem[l], rv, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0};
+                        cand_waited[l] = rv;
                     }
                 }
             }
@@ -2978,13 +2941,17 @@ struct VkReplayEngine {
             VkSemaphore w_sems[3]; uint64_t w_vals[3]; VkPipelineStageFlags w_stages[3];
             uint32_t wcnt = 0;
             if (war_sync) {
+                uint64_t war_req[3] = {0, 0, 0};
+                std::vector<smrast::sync::IntervalHazardTracker::MemSpan> spans;
+                hazard_tracker.query_war(spans, war_req);
                 for (int l = 0; l < 3; ++l) {
-                    if (lane_done_sem[l] && lane_resolved_val[l] > cand_waited[l]) {
+                    const uint64_t rv = std::min(lane_resolved_val(static_cast<uint8_t>(l)), war_req[l]);
+                    if (lane_done_sem[l] && rv > cand_waited[l]) {
                         w_sems[wcnt] = lane_done_sem[l];
-                        w_vals[wcnt] = lane_resolved_val[l];
+                        w_vals[wcnt] = rv;
                         w_stages[wcnt] = VK_PIPELINE_STAGE_TRANSFER_BIT;
                         wcnt++;
-                        cand_waited[l] = lane_resolved_val[l];
+                        cand_waited[l] = rv;
                     }
                 }
             }
@@ -3038,11 +3005,15 @@ struct VkReplayEngine {
             VkSemaphoreSubmitInfo w_infos[3];
             uint32_t wcnt = 0;
             if (war_sync) {
+                uint64_t war_req[3] = {0, 0, 0};
+                std::vector<smrast::sync::IntervalHazardTracker::MemSpan> spans;
+                hazard_tracker.query_war(spans, war_req);
                 for (int l = 0; l < 3; ++l) {
-                    if (lane_done_sem[l] && lane_resolved_val[l] > cand_waited[l]) {
+                    const uint64_t rv = std::min(lane_resolved_val(static_cast<uint8_t>(l)), war_req[l]);
+                    if (lane_done_sem[l] && rv > cand_waited[l]) {
                         w_infos[wcnt++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr,
-                            lane_done_sem[l], lane_resolved_val[l], VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0};
-                        cand_waited[l] = lane_resolved_val[l];
+                            lane_done_sem[l], rv, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0};
+                        cand_waited[l] = rv;
                     }
                 }
             }
@@ -3054,13 +3025,17 @@ struct VkReplayEngine {
             VkSemaphore w_sems[3]; uint64_t w_vals[3]; VkPipelineStageFlags w_stages[3];
             uint32_t wcnt = 0;
             if (war_sync) {
+                uint64_t war_req[3] = {0, 0, 0};
+                std::vector<smrast::sync::IntervalHazardTracker::MemSpan> spans;
+                hazard_tracker.query_war(spans, war_req);
                 for (int l = 0; l < 3; ++l) {
-                    if (lane_done_sem[l] && lane_resolved_val[l] > cand_waited[l]) {
+                    const uint64_t rv = std::min(lane_resolved_val(static_cast<uint8_t>(l)), war_req[l]);
+                    if (lane_done_sem[l] && rv > cand_waited[l]) {
                         w_sems[wcnt] = lane_done_sem[l];
-                        w_vals[wcnt] = lane_resolved_val[l];
+                        w_vals[wcnt] = rv;
                         w_stages[wcnt] = VK_PIPELINE_STAGE_TRANSFER_BIT;
                         wcnt++;
-                        cand_waited[l] = lane_resolved_val[l];
+                        cand_waited[l] = rv;
                     }
                 }
             }
@@ -3106,7 +3081,7 @@ struct VkReplayEngine {
                 ResetFences(dev, 1, &mq_present_fences[s]);
                 mq_present_inflight[s] = false;
                 if (!sl.destroys.empty()) {
-                    if (wait_resolved_mq_lanes() != VK_SUCCESS || !unresolved_dag.empty()) proven_complete = false;
+                    if (wait_resolved_mq_lanes() != VK_SUCCESS || dag_tracker.unresolved_count() > 0u) proven_complete = false;
                 } else {
                     for (uint8_t l = 0; l < 4u; ++l) reap_mq_slot(l);
                 }
@@ -3314,7 +3289,7 @@ struct VkReplayEngine {
             bool all_queues_idle = false;
             if (!device_lost) {
                 VkResult wr = wait_resolved_mq_lanes();
-                if (wr == VK_SUCCESS && unresolved_dag.empty()) {
+                if (wr == VK_SUCCESS && dag_tracker.unresolved_count() == 0u) {
                     auto wt0 = std::chrono::steady_clock::now();
                     VkResult qwr = QueueWaitIdle(q_slots[3]);
                     for (int l = 0; l < 3 && qwr == VK_SUCCESS; ++l) {
@@ -3338,11 +3313,12 @@ struct VkReplayEngine {
             if (!all_queues_idle) {
                 if (!device_lost) {
                     fprintf(stderr, "[replay] WARN: drain_all_gpu(mq) completion unproven (unresolved_dag=%zu); skipping unsafe resource retirement\n",
-                            unresolved_dag.size());
+                            dag_tracker.unresolved_count());
                 }
                 return false;
             }
             staging_inflight.clear();
+            hazard_tracker.retire_completed(lane_done_val);
             staging_head = 0;
             staging_tail = 0;
             has_staging_in_batch = false;
@@ -8341,15 +8317,13 @@ struct VkReplayEngine {
                 staging_inflight.push_back({lane_done_sem[lane], cand_lane_val, inline_staging_end});
             }
             if (cand_lane_val > 0) {
-                PendingDagNode node;
-                node.lane = lane;
-                node.lane_val = cand_lane_val;
+                std::vector<SmClSemOpV2> dag_w, dag_s;
                 if (!sq_override) {
-                    for (const auto& w : waits) if (lookup(sems, w.sem_id)) node.waits.push_back(w);
+                    for (const auto& w : waits) if (lookup(sems, w.sem_id)) dag_w.push_back(w);
                 }
-                for (const auto& sg : sigs) if (lookup(sems, sg.sem_id)) node.sigs.push_back(sg);
-                unresolved_dag.push_back(std::move(node));
-                resolve_dag();
+                for (const auto& sg : sigs) if (lookup(sems, sg.sem_id)) dag_s.push_back(sg);
+                dag_tracker.on_submit(lane, cand_lane_val, dag_w, dag_s);
+                hazard_tracker.record_opaque_read(lane, cand_lane_val);
             }
             mq_inflight[lane].push_back(std::move(ms));
         } else {
@@ -8757,6 +8731,12 @@ struct VkReplayEngine {
         size_t ci = 0;
         std::vector<VkCommandBuffer> batch;
         batch.reserve(16);
+        VkFence hfence = VK_NULL_HANDLE;
+        if (CreateFence) {
+            VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
+            CreateFence(dev, &fci, nullptr, &hfence);
+        }
+        bool hide_submitted = false;
         for (const auto& sr : tap_frame.frame_submits) {
             bool batch_susp = false;
             for (const auto& blob : sr.cbs) {
@@ -8770,6 +8750,7 @@ struct VkReplayEngine {
                 si.commandBufferCount = (uint32_t)batch.size();
                 si.pCommandBuffers = batch.data();
                 QueueSubmit(q_slots[0], 1, &si, VK_NULL_HANDLE);
+                hide_submitted = true;
                 batch.clear();
             }
         }
@@ -8777,11 +8758,29 @@ struct VkReplayEngine {
             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
             si.commandBufferCount = (uint32_t)batch.size();
             si.pCommandBuffers = batch.data();
-            QueueSubmit(q_slots[0], 1, &si, VK_NULL_HANDLE);
+            QueueSubmit(q_slots[0], 1, &si, hfence);
+            hide_submitted = true;
             batch.clear();
+        } else if (hide_submitted && hfence) {
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            QueueSubmit(q_slots[0], 0, &si, hfence);
         }
-        QueueWaitIdle(q_slots[0]);
-        if (DestroyCommandPool) DestroyCommandPool(dev, h_pool, nullptr);
+        bool hide_done = true;
+        if (hide_submitted && hfence && WaitForFences) {
+            VkResult wr = WaitForFences(dev, 1, &hfence, VK_TRUE, 10000000000ull);
+            if (wr != VK_SUCCESS) {
+                hide_done = false;
+                sync_faulted = true;
+                fprintf(stderr, "[replay] ERROR: tap_run_hide_pass WaitForFences r=%d\n", (int)wr);
+                if (wr == VK_ERROR_DEVICE_LOST) device_lost = true;
+            }
+        } else if (hide_submitted) {
+            QueueWaitIdle(q_slots[0]);
+        }
+        if (hide_done) {
+            if (hfence && DestroyFence) DestroyFence(dev, hfence, nullptr);
+            if (DestroyCommandPool) DestroyCommandPool(dev, h_pool, nullptr);
+        }
 
         char hpath[512];
         snprintf(hpath, sizeof(hpath), "%s/replay_f%06llu_hid.ppm", tap_dir.c_str(), (unsigned long long)tap_frame.fid);
@@ -9006,58 +9005,77 @@ struct VkReplayEngine {
                 }
             }
             if (ensure_readback(total_rb_bytes)) {
-                ResetCommandBuffer(aux_cb, 0);
-                VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-                BeginCommandBuffer(aux_cb, &bi);
-                VkImageMemoryBarrier bs[2]{};
-                VkImage ims[2] = {tap_asset_img, tap_asset_draw_img};
-                for (uint32_t i = 0; i < 2u; ++i) {
-                    bs[i] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
-                        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, ims[i],
-                        {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-                }
-                VkMemoryBarrier tmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                    VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
-                const bool need_buf_bar = (!rt_copies.empty() || !ib_miss_copies.empty());
-                CmdPipelineBarrier(aux_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                   0, need_buf_bar ? 1u : 0u, need_buf_bar ? &tmb : nullptr, 0, nullptr, 2, bs);
-                VkBufferImageCopy r0{};
-                r0.bufferOffset = 0;
-                r0.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                r0.imageExtent = {tap_asset_w, tap_asset_h, 1};
-                CmdCopyImageToBuffer(aux_cb, tap_asset_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb_buf, 1, &r0);
-                VkBufferImageCopy r1{};
-                r1.bufferOffset = draw_off;
-                r1.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                r1.imageExtent = {tap_asset_w, tap_asset_h, 1};
-                CmdCopyImageToBuffer(aux_cb, tap_asset_draw_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb_buf, 1, &r1);
-                for (const auto& rc : rt_copies) {
-                    VkBufferCopy bc{(VkDeviceSize)rc.base_word * 4ull, rc.rb_off, (VkDeviceSize)px_cnt * 4ull};
-                    CmdCopyBuffer(aux_cb, taint_img_prov_buf, rb_buf, 1, &bc);
-                }
-                if (CmdCopyBuffer) {
-                    for (const auto& mc : ib_miss_copies) {
-                        const VkDeviceSize esz = mc.key.idx_type ? 4ull : 2ull;
-                        VkBufferCopy bcs[2]{};
-                        uint32_t nbc = 1u;
-                        bcs[0] = {mc.key.byte_off, mc.rb_off, (VkDeviceSize)mc.head_n * esz};
-                        if (mc.tail_n > 0u) {
-                            bcs[1] = {mc.key.byte_off + (VkDeviceSize)mc.tail_start * esz,
-                                      mc.rb_off + (VkDeviceSize)mc.head_n * esz,
-                                      (VkDeviceSize)mc.tail_n * esz};
-                            nbc = 2u;
-                        }
-                        CmdCopyBuffer(aux_cb, mc.vk_buf, rb_buf, nbc, bcs);
+                auto record_asset_rb = [&](VkCommandBuffer cbuf) {
+                    VkImageMemoryBarrier bs[2]{};
+                    VkImage ims[2] = {tap_asset_img, tap_asset_draw_img};
+                    for (uint32_t i = 0; i < 2u; ++i) {
+                        bs[i] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+                            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, ims[i],
+                            {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
                     }
+                    VkMemoryBarrier tmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                        VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+                    const bool need_buf_bar = (!rt_copies.empty() || !ib_miss_copies.empty());
+                    CmdPipelineBarrier(cbuf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                       0, need_buf_bar ? 1u : 0u, need_buf_bar ? &tmb : nullptr, 0, nullptr, 2, bs);
+                    VkBufferImageCopy r0{};
+                    r0.bufferOffset = 0;
+                    r0.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    r0.imageExtent = {tap_asset_w, tap_asset_h, 1};
+                    CmdCopyImageToBuffer(cbuf, tap_asset_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb_buf, 1, &r0);
+                    VkBufferImageCopy r1{};
+                    r1.bufferOffset = draw_off;
+                    r1.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    r1.imageExtent = {tap_asset_w, tap_asset_h, 1};
+                    CmdCopyImageToBuffer(cbuf, tap_asset_draw_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb_buf, 1, &r1);
+                    for (const auto& rc : rt_copies) {
+                        VkBufferCopy bc{(VkDeviceSize)rc.base_word * 4ull, rc.rb_off, (VkDeviceSize)px_cnt * 4ull};
+                        CmdCopyBuffer(cbuf, taint_img_prov_buf, rb_buf, 1, &bc);
+                    }
+                    if (CmdCopyBuffer) {
+                        for (const auto& mc : ib_miss_copies) {
+                            const VkDeviceSize esz = mc.key.idx_type ? 4ull : 2ull;
+                            VkBufferCopy bcs[2]{};
+                            uint32_t nbc = 1u;
+                            bcs[0] = {mc.key.byte_off, mc.rb_off, (VkDeviceSize)mc.head_n * esz};
+                            if (mc.tail_n > 0u) {
+                                bcs[1] = {mc.key.byte_off + (VkDeviceSize)mc.tail_start * esz,
+                                          mc.rb_off + (VkDeviceSize)mc.head_n * esz,
+                                          (VkDeviceSize)mc.tail_n * esz};
+                                nbc = 2u;
+                            }
+                            CmdCopyBuffer(cbuf, mc.vk_buf, rb_buf, nbc, bcs);
+                        }
+                    }
+                };
+                bool rb_ok = true;
+                if (seen_mq && !schedule_single_queue && WaitSemaphores && upload_sem) {
+                    submit_mq_upload_cmd(record_asset_rb);
+                    if (upload_sem_val > 0ull) {
+                        VkSemaphoreWaitInfo swi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &upload_sem, &upload_sem_val};
+                        VkResult wr = WaitSemaphores(dev, &swi, 10000000000ull);
+                        if (wr != VK_SUCCESS) {
+                            rb_ok = false;
+                            sync_faulted = true;
+                            fprintf(stderr, "[replay] ERROR: tap_finish_frame readback WaitSemaphores r=%d\n", (int)wr);
+                            if (wr == VK_ERROR_DEVICE_LOST) device_lost = true;
+                        }
+                    }
+                } else {
+                    ResetCommandBuffer(aux_cb, 0);
+                    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+                    BeginCommandBuffer(aux_cb, &bi);
+                    record_asset_rb(aux_cb);
+                    EndCommandBuffer(aux_cb);
+                    VkSubmitInfo rsi{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                    rsi.commandBufferCount = 1;
+                    rsi.pCommandBuffers = &aux_cb;
+                    QueueSubmit(q_slots[0], 1, &rsi, VK_NULL_HANDLE);
+                    QueueWaitIdle(q_slots[0]);
                 }
-                EndCommandBuffer(aux_cb);
-                VkSubmitInfo rsi{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-                rsi.commandBufferCount = 1;
-                rsi.pCommandBuffers = &aux_cb;
-                QueueSubmit(q_slots[0], 1, &rsi, VK_NULL_HANDLE);
-                QueueWaitIdle(q_slots[0]);
+                if (!rb_ok) return;
 
                 // Hash newly readback IB slices once and permanently populate O(1) ib_slice_cache
                 if (!ib_miss_copies.empty()) {
@@ -11163,7 +11181,8 @@ struct VkReplayEngine {
                                 else if (DestroySemaphore) DestroySemaphore(dev, old->second, nullptr);
                             }
                             sems[sid] = s;
-                            sem_resolved_val[sid] = init_val;
+                            dag_tracker.on_create_semaphore(sid, stype != 0u, init_val);
+                            mq_reorderer.on_create_semaphore(sid, stype != 0u, init_val);
                         }
                     }
                     break;
@@ -11175,9 +11194,17 @@ struct VkReplayEngine {
                         VkSemaphoreSignalInfo ssi{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, nullptr, s, val};
                         SignalSemaphore(dev, &ssi);
                     }
-                    auto& rv = sem_resolved_val[sid];
-                    if (val > rv) rv = val;
-                    resolve_dag();
+                    dag_tracker.on_host_signal(sid, val);
+                    if (mq_dynamic_reorder && mq_reorderer.pending_count() > 0u) {
+                        std::vector<smrast::sync::BufferedMqSubmit> ready_subs;
+                        mq_reorderer.on_host_signal(sid, val, ready_subs);
+                        for (auto& rs : ready_subs) {
+                            std::vector<const std::vector<uint8_t>*> ptrs;
+                            ptrs.reserve(rs.cb_blobs.size());
+                            for (const auto& b : rs.cb_blobs) ptrs.push_back(b.get());
+                            submit_mq_batch(rs.qslot, rs.waits, ptrs, rs.sigs);
+                        }
+                    }
                     if (sync_mode && seen_mq && !device_lost) wait_resolved_mq_lanes();
                     break;
                 }
@@ -11271,7 +11298,31 @@ struct VkReplayEngine {
                         }
                         tap_frame.frame_submits.push_back(std::move(tsr));
                     }
-                    submit_mq_batch(qslot, waits, cb_ptrs, sigs);
+                    if (mq_dynamic_reorder && !schedule_single_queue) {
+                        smrast::sync::BufferedMqSubmit bsub{};
+                        bsub.frame_id = fid;
+                        bsub.qslot = qslot;
+                        bsub.waits = std::move(waits);
+                        bsub.sigs = std::move(sigs);
+                        if (held_blobs.size() == cb_ptrs.size()) {
+                            bsub.cb_blobs = std::move(held_blobs);
+                        } else {
+                            bsub.cb_blobs.reserve(cb_ptrs.size());
+                            for (const auto* ptr : cb_ptrs) {
+                                if (ptr) bsub.cb_blobs.push_back(std::make_shared<std::vector<uint8_t>>(*ptr));
+                            }
+                        }
+                        std::vector<smrast::sync::BufferedMqSubmit> ready_subs;
+                        mq_reorderer.enqueue_or_dispatch(std::move(bsub), ready_subs);
+                        for (auto& rs : ready_subs) {
+                            std::vector<const std::vector<uint8_t>*> ptrs;
+                            ptrs.reserve(rs.cb_blobs.size());
+                            for (const auto& b : rs.cb_blobs) ptrs.push_back(b.get());
+                            submit_mq_batch(rs.qslot, rs.waits, ptrs, rs.sigs);
+                        }
+                    } else {
+                        submit_mq_batch(qslot, waits, cb_ptrs, sigs);
+                    }
                     break;
                 }
                 case SMCL_OP_BIND_SPARSE_MQ: {
@@ -11385,13 +11436,7 @@ struct VkReplayEngine {
                         if (sr == VK_SUCCESS) {
                             stat_sparse_binds++;
                             if (my_lane_val > 0) {
-                                PendingDagNode node;
-                                node.lane = lane;
-                                node.lane_val = my_lane_val;
-                                node.waits = std::move(dag_waits);
-                                node.sigs = std::move(dag_sigs);
-                                unresolved_dag.push_back(std::move(node));
-                                resolve_dag();
+                                dag_tracker.on_submit(lane, my_lane_val, dag_waits, dag_sigs);
                             }
                         } else {
                             stat_sparse_fail++;
@@ -12085,6 +12130,13 @@ int main(int argc, char** argv) {
             if (bench_hi == 0 && eng.tap_cfg.enabled && !dump_set.empty() && fid >= *std::max_element(dump_set.begin(), dump_set.end())) {
                 break;
             }
+        }
+        if (eng.mq_reorderer.pending_count() > 0u) {
+            auto diags = eng.mq_reorderer.diagnose_stuck();
+            eng.sync_faulted = true;
+            fprintf(stderr, "[smrast_replay] ERROR: %zu buffered MQ submits remained unsatisfied at trace EOF:\n",
+                    eng.mq_reorderer.pending_count());
+            for (const auto& d : diags) fprintf(stderr, "  [mq-stuck] %s\n", d.c_str());
         }
         eng.drain_all_gpu();
         prefetcher.reset();

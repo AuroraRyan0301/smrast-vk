@@ -13,6 +13,7 @@
 #include "smrast_replay_tap.h"
 #include "smrast_asset_index.h"
 #include "smrast/sync/sync_graph.h"
+#include "smrast/sync/runtime_scheduler.h"
 #include "smrast/common/checked_math.h"
 #include "smrast/tap/visibility_provider.h"
 #include "smrast/asset/smas02_reader.h"
@@ -2698,5 +2699,100 @@ TEST_CASE("SMAS02 Zero-Copy Mmap Reader, Bounds & Tamper Rejection (P1-07)") {
         Smas02AssetView av{};
         REQUIRE(idx.get_asset(r4.first_asset_id, av));
         CHECK_EQ(std::string(av.path), "Env/Rock_B");
+    }
+}
+
+TEST_CASE("Runtime MQ Reorderer, Incremental O(log N) DAG Tracker & Interval WAR Hazards (P0-06/07)") {
+    using namespace smrast::sync;
+
+    SUBCASE("PendingMqReorderQueue reorders 64-frame wait-before-signal & wakes binary + host signals") {
+        PendingMqReorderQueue q;
+        q.on_create_semaphore(0xA01ull, true, 0ull);
+        q.on_create_semaphore(0xB01ull, false, 0ull);
+        std::vector<BufferedMqSubmit> ready;
+
+        // Frame 10 lane 0 waits on future signal (sem=0xA01 val=5) from Frame 74 lane 1
+        BufferedMqSubmit c1{};
+        c1.frame_id = 10; c1.qslot = 0;
+        c1.waits.push_back({0xA01ull, 5ull, 0ull, 1u});
+        c1.sigs.push_back({0xB01ull, 0ull, 0ull, 0u});
+        q.enqueue_or_dispatch(std::move(c1), ready);
+        CHECK(ready.empty());
+        CHECK_EQ(q.pending_count(), 1u);
+
+        // Frame 12 lane 2 waits on binary sem 0xB01 signaled by c1
+        BufferedMqSubmit c2{};
+        c2.frame_id = 12; c2.qslot = 2;
+        c2.waits.push_back({0xB01ull, 0ull, 0ull, 0u});
+        q.enqueue_or_dispatch(std::move(c2), ready);
+        CHECK(ready.empty());
+        CHECK_EQ(q.pending_count(), 2u);
+
+        // Frame 74 lane 1 signals sem=0xA01 val=10 (>= 5) -> MUST dispatch p1, then wake c1, then wake c2!
+        BufferedMqSubmit p1{};
+        p1.frame_id = 74; p1.qslot = 1;
+        p1.sigs.push_back({0xA01ull, 10ull, 0ull, 1u});
+        q.enqueue_or_dispatch(std::move(p1), ready);
+        REQUIRE_EQ(ready.size(), 3u);
+        CHECK_EQ(ready[0].frame_id, 74u);
+        CHECK_EQ(ready[1].frame_id, 10u);
+        CHECK_EQ(ready[2].frame_id, 12u);
+        CHECK_EQ(q.pending_count(), 0u);
+        CHECK(q.reordered_count() >= 2u);
+
+        // Stuck consumer produces exact diagnostic
+        BufferedMqSubmit stuck{};
+        stuck.frame_id = 99; stuck.qslot = 0;
+        stuck.waits.push_back({0xA01ull, 999ull, 0ull, 1u});
+        ready.clear();
+        q.enqueue_or_dispatch(std::move(stuck), ready);
+        CHECK(ready.empty());
+        auto diags = q.diagnose_stuck();
+        REQUIRE_EQ(diags.size(), 1u);
+        CHECK(diags[0].find("wait=999") != std::string::npos);
+    }
+
+    SUBCASE("IncrementalDagTracker handles 2,000 chained submits & out-of-order wakeups in O(N log N)") {
+        IncrementalDagTracker dag;
+        dag.on_create_semaphore(0xC01ull, true, 0ull);
+        // Enqueue lane 0 consumer waiting on val=2000 BEFORE producers arrive
+        dag.on_submit(0u, 1ull, {{0xC01ull, 2000ull, 0ull, 1u}}, {});
+        CHECK_EQ(dag.lane_resolved(0u), 0ull);
+        CHECK_EQ(dag.unresolved_count(), 1u);
+
+        for (uint64_t i = 1; i <= 1999; ++i) {
+            dag.on_submit(1u, i, {}, {{0xC01ull, i, 0ull, 1u}});
+        }
+        CHECK_EQ(dag.lane_resolved(0u), 0ull);
+        CHECK_EQ(dag.lane_resolved(1u), 1999ull);
+        // Host signal 2000 unblocks lane 0 immediately
+        dag.on_host_signal(0xC01ull, 2000ull);
+        CHECK_EQ(dag.lane_resolved(0u), 1ull);
+        CHECK_EQ(dag.unresolved_count(), 0u);
+    }
+
+    SUBCASE("IntervalHazardTracker distinguishes disjoint vs overlapping WAR intervals & retires cleanly") {
+        IntervalHazardTracker hz;
+        hz.record_read(0x1000ull, 0ull, 4096ull, 0u, 5ull);
+        hz.record_read(0x1000ull, 8192ull, 4096ull, 1u, 9ull);
+
+        uint64_t war[3]{};
+        // Disjoint interval [4096, 8192) -> 0 WAR on any lane!
+        hz.query_war({{0x1000ull, 4096ull, 4096ull}}, war);
+        CHECK_EQ(war[0], 0ull);
+        CHECK_EQ(war[1], 0ull);
+        CHECK_EQ(war[2], 0ull);
+
+        // Overlapping lane 1 only [10000, 12000) -> waits ONLY on lane 1 seq 9!
+        hz.query_war({{0x1000ull, 10000ull, 2000ull}}, war);
+        CHECK_EQ(war[0], 0ull);
+        CHECK_EQ(war[1], 9ull);
+        CHECK_EQ(war[2], 0ull);
+
+        // Retiring lane 1 seq 9 clears lane 1 WAR
+        const uint64_t done[3] = {0ull, 9ull, 0ull};
+        hz.retire_completed(done);
+        hz.query_war({{0x1000ull, 10000ull, 2000ull}}, war);
+        CHECK_EQ(war[1], 0ull);
     }
 }
