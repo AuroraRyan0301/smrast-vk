@@ -15,6 +15,8 @@
 #include "smrast_spirv_ir.h"
 #include "smrast/sync/sync_graph.h"
 #include "smrast/trace/trace_scanner.h"
+#include "smrast/common/checked_math.h"
+#include "smrast/tap/visibility_provider.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1157,6 +1159,9 @@ struct VkReplayEngine {
     bool sync_faulted = false;
     bool strict_replay = false;
     uint64_t stat_decode_errors = 0;
+    std::string active_icd_path;
+    std::string active_device_name;
+    std::string active_trace_dir;
     std::unordered_map<uint64_t, std::vector<uint32_t>> mod_spv_words;
     std::unordered_map<uint64_t, std::vector<uint32_t>> inline_mod_spv_words;
     std::unordered_map<uint64_t, SmSpirvFsNormalInfo> tap_fs_normal_info;
@@ -2370,6 +2375,9 @@ struct VkReplayEngine {
                 has_bda = false; has_bda_cr = false; has_sync2 = false; has_mutable_ds = false; has_null_desc = false;
             }
         }
+        active_icd_path = icd_path;
+        active_trace_dir = calllog_dir;
+        active_device_name = gpu_name;
         printf("[smrast_replay] Device ready: gpu[%u]='%s' qf=%u exts=%zu bda=%d bda_cr=%d mut_ds=%d null_desc=%d mesh=%d fsr=%d m5=%d rt(as=%d cr=%d rq=%d rtp=%d omm=%d)\n",
                sel_pd, gpu_name.c_str(), qf_idx, en_exts.size(),
                (int)has_bda, (int)has_bda_cr, (int)has_mutable_ds, (int)has_null_desc, (int)has_mesh, (int)has_fsr, (int)has_maint5,
@@ -9097,31 +9105,7 @@ struct VkReplayEngine {
                 }
 
                 // Export exact per-(image, asset_id) provenance legend (fXXXXXX_asset_legend.jsonl)
-                auto json_escape = [](const std::string& in) -> std::string {
-                    std::string out;
-                    out.reserve(in.size() + 8u);
-                    for (unsigned char ch : in) {
-                        switch (ch) {
-                            case '"':  out += "\\\""; break;
-                            case '\\': out += "\\\\"; break;
-                            case '\b': out += "\\b";  break;
-                            case '\f': out += "\\f";  break;
-                            case '\n': out += "\\n";  break;
-                            case '\r': out += "\\r";  break;
-                            case '\t': out += "\\t";  break;
-                            default:
-                                if (ch < 0x20u) {
-                                    char ubuf[8];
-                                    snprintf(ubuf, sizeof(ubuf), "\\u%04x", (unsigned)ch);
-                                    out += ubuf;
-                                } else {
-                                    out.push_back((char)ch);
-                                }
-                                break;
-                        }
-                    }
-                    return out;
-                };
+                using smrast::common::json_escape;
                 struct LegendRec { uint32_t px = 0; uint32_t aid = 0; uint64_t hash = 0; uint8_t prov = 0; };
                 std::map<std::pair<uint64_t, uint32_t>, LegendRec> legend;
                 for (size_t i = 0; i < px_cnt; ++i) {
@@ -9163,6 +9147,42 @@ struct VkReplayEngine {
                 }
 
                 const size_t total_static = astats.smas_hit_px + astats.static_hash_px;
+                // Emit unified HW/SW VisibilityProvider manifest (P1-08)
+                {
+                    smrast::tap::TapFrameManifest man{};
+                    man.backend = smrast::tap::detect_visibility_backend(active_icd_path, active_device_name);
+                    man.icd_path = active_icd_path;
+                    man.device_name = active_device_name;
+                    man.trace_dir = active_trace_dir;
+                    man.frame_id = fid;
+                    man.width = tap_asset_w;
+                    man.height = tap_asset_h;
+                    man.snapshot.snapshot_format = asset_index.empty() ? "none" : "SMAS01_LEGACY";
+                    man.snapshot.snapshot_path = tap_cfg.asset_index_path;
+                    man.snapshot.asset_count = asset_index.asset_count();
+                    man.metrics.total_pixels = px_cnt;
+                    man.metrics.foreground_pixels = astats.covered_px;
+                    man.metrics.background_or_sky_pixels = (px_cnt >= astats.covered_px) ? (px_cnt - astats.covered_px) : 0ull;
+                    man.metrics.fingerprint_available_pixels = total_static;
+                    man.metrics.candidate_hit_pixels = astats.smas_hit_px;
+                    man.metrics.unique_candidate_pixels = astats.smas_hit_px;
+                    man.metrics.verified_asset_pixels = astats.smas_hit_px;
+                    man.metrics.dynamic_gpu_rt_pixels = astats.gpu_rt_px;
+                    man.metrics.unaccounted_pixels = astats.unaccounted_px;
+                    char fn_buf[128];
+                    snprintf(fn_buf, sizeof(fn_buf), "f%06llu_asset_id_fmt110.bin", (unsigned long long)fid);
+                    man.planes.push_back({"asset_id", fn_buf, "VK_FORMAT_R64_UINT", tap_asset_w, tap_asset_h,
+                                          asset_index.empty() ? smrast::common::EvidenceClass::SampledFingerprint
+                                                              : smrast::common::EvidenceClass::UniqueFingerprintInSnapshot});
+                    snprintf(fn_buf, sizeof(fn_buf), "f%06llu_gbuf_drawid_fmt98.bin", (unsigned long long)fid);
+                    man.planes.push_back({"draw_id", fn_buf, "VK_FORMAT_R32_UINT", tap_asset_w, tap_asset_h,
+                                          smrast::common::EvidenceClass::VerifiedNativeReference});
+                    snprintf(bpath, sizeof(bpath), "%s/f%06llu_manifest.json", tap_dir.c_str(), (unsigned long long)fid);
+                    if (!smrast::tap::write_tap_frame_manifest_json(bpath, man)) {
+                        stat_decode_errors++;
+                        fprintf(stderr, "[replay] ERROR: failed writing %s\n", bpath);
+                    }
+                }
                 printf("[smrast_replay --tap] Asset-MRT f%06llu: covered=%zu tex_res=%zu smas=%zu (geom=%zu rt_inh=%zu) static_hash=%zu gpu_rt=%zu unaccounted=%zu (static_tot=%zu, uniq_assets=%zu, uniq_imgs=%zu, ib_miss=%zu, rps=%u, draws=%llu, pipes=%llu/%llu)\n",
                        (unsigned long long)fid, astats.covered_px, astats.tex_resolved_px,
                        astats.smas_hit_px, astats.geom_hit_px, astats.rt_inherited_px, astats.static_hash_px, astats.gpu_rt_px, astats.unaccounted_px,

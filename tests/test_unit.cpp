@@ -13,6 +13,8 @@
 #include "smrast_replay_tap.h"
 #include "smrast_asset_index.h"
 #include "smrast/sync/sync_graph.h"
+#include "smrast/common/checked_math.h"
+#include "smrast/tap/visibility_provider.h"
 
 #include <array>
 #include <cmath>
@@ -2537,4 +2539,59 @@ TEST_CASE("Canonical Sync IR & Physical Queue Topology Solver (MQ01-MQ14)") {
         CHECK(f.is_satisfied({12ull, 5ull}));
         CHECK(f.is_satisfied({99ull, 50ull}));
     }
+}
+
+TEST_CASE("Checked Math, JSON Escaping & Unified HW/SW VisibilityProvider Manifest (P1-08)") {
+    using namespace smrast::common;
+    using namespace smrast::tap;
+
+    uint64_t out = 0;
+    CHECK(checked_add_u64(10ull, 20ull, out));
+    CHECK_EQ(out, 30ull);
+    CHECK_FALSE(checked_add_u64(UINT64_MAX - 5ull, 10ull, out));
+    CHECK(checked_mul_u64(100ull, 200ull, out));
+    CHECK_EQ(out, 20000ull);
+    CHECK_FALSE(checked_mul_u64(UINT64_MAX / 2ull + 2ull, 2ull, out));
+
+    CHECK_EQ(json_escape("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
+    CHECK_EQ(detect_visibility_backend("build/libvulkan_smrast.so", "RTX"), "sw_smrast");
+    CHECK_EQ(detect_visibility_backend("/usr/lib/libvulkan.so.1", "NVIDIA RTX 6000D"), "hw_vulkan");
+
+    TapFrameManifest m{};
+    m.backend = "hw_vulkan";
+    m.device_name = "NVIDIA RTX 6000D";
+    m.trace_dir = "/tmp/trace\"quoted";
+    m.frame_id = 42;
+    m.width = 1920; m.height = 1080;
+    m.snapshot.snapshot_format = "SMAS02";
+    m.snapshot.game_id = "acs";
+    m.snapshot.database_revision = 7;
+    m.metrics.total_pixels = 1000;
+    m.metrics.background_or_sky_pixels = 200;
+    m.metrics.foreground_pixels = 800;
+    m.metrics.fingerprint_available_pixels = 760;
+    m.metrics.candidate_hit_pixels = 720;
+    m.metrics.unique_candidate_pixels = 700;
+    m.metrics.verified_asset_pixels = 680;
+    m.metrics.ambiguous_pixels = 20;
+    m.planes.push_back({"asset_id", "f000042_asset_id_fmt110.bin", "VK_FORMAT_R64_UINT", 1920, 1080,
+                        EvidenceClass::UniqueFingerprintInSnapshot});
+
+    CHECK(std::fabs(m.metrics.fingerprint_available_rate() - 0.95) < 1e-9);
+    CHECK(std::fabs(m.metrics.verified_asset_rate() - 0.85) < 1e-9);
+    CHECK(std::fabs(m.metrics.ambiguous_rate() - 0.025) < 1e-9);
+
+    const std::string p = "/tmp/smrast_test_manifest_p108.json";
+    REQUIRE(write_tap_frame_manifest_json(p, m));
+    FILE* f = std::fopen(p.c_str(), "rb");
+    REQUIRE(f != nullptr);
+    char buf[4096]{};
+    size_t nr = std::fread(buf, 1, sizeof(buf) - 1, f);
+    std::fclose(f);
+    std::string content(buf, nr);
+    CHECK(content.find("\"schema_version\": 2") != std::string::npos);
+    CHECK(content.find("\"format\": \"SMAS02\"") != std::string::npos);
+    CHECK(content.find("trace\\\"quoted") != std::string::npos);
+    CHECK(content.find("\"verified_asset_rate\": 0.850000") != std::string::npos);
+    std::remove(p.c_str());
 }
