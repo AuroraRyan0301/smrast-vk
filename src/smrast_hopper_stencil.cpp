@@ -863,9 +863,8 @@ MASK_LOOP:
     // Canonical depth d = clamp(z0 + (z1-z0)*l1 + (z2-z0)*l2, 0.0, 1.0)
     mov.u32 %r58, s_zinv; add.u32 %r58, %r58, %r57;
     ld.shared.v4.f32 {%f24, %f25, %f26, %f27}, [%r58];
-    mul.f32 %f34, %f31, %f27; // l0
-    mul.f32 %f35, %f32, %f27; // l1
-    sub.f32 %f36, 1.0, %f34; sub.f32 %f36, %f36, %f35; // l2
+    mul.rn.f32 %f35, %f32, %f27; // l1 = e1 * inv_area
+    mul.rn.f32 %f36, %f33, %f27; // l2 = e2 * inv_area
     sub.f32 %f25, %f25, %f24;
     sub.f32 %f26, %f26, %f24;
     fma.rn.f32 %f37, %f35, %f25, %f24;

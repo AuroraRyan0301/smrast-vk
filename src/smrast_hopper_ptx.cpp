@@ -1517,10 +1517,8 @@ TRI_LOOP:
     // Canonical barycentric depth interpolation: z0 + (z1-z0)*l1 + (z2-z0)*l2 (exact constant-plane invariance)
     mov.u32 %r56, s_zinv; add.u32 %r56, %r56, %r55;
     ld.shared.v4.f32 {%f48, %f49, %f50, %f51}, [%r56]; // z0, z1, z2, inv_area
-    mul.rn.f32 %f55, %f55, %f51;     // l0
-    mul.rn.f32 %f56, %f56, %f51;     // l1
-    sub.rn.f32 %f57, 0f3F800000, %f55;
-    sub.rn.f32 %f57, %f57, %f56;     // l2 = (1 - l0) - l1
+    mul.rn.f32 %f56, %f56, %f51;     // l1 = e1 * inv_area
+    mul.rn.f32 %f57, %f57, %f51;     // l2 = e2 * inv_area
     sub.rn.f32 %f49, %f49, %f48;       // z1 - z0
     sub.rn.f32 %f50, %f50, %f48;       // z2 - z0
     fma.rn.f32 %f58, %f56, %f49, %f48;

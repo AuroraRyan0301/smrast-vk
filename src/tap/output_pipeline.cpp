@@ -251,6 +251,22 @@ void emit_tap_asset_bundle(AsyncTapWriter& writer, const TapBundleEmitInput& in)
     writer.enqueue_frame_transaction(std::move(tx_planes), std::move(commit_job));
 }
 
+std::vector<uint8_t> build_tap_raw_plane_bytes(uint64_t frame_id,
+                                               uint32_t rp_idx,
+                                               uint32_t att_idx,
+                                               uint32_t width,
+                                               uint32_t height,
+                                               uint32_t vk_fmt,
+                                               uint32_t bpp,
+                                               const void* payload,
+                                               size_t payload_bytes) {
+    SmReplayTapFileHeader hdr{SM_REPLAY_TAP_MAGIC, frame_id, rp_idx, att_idx, width, height, vk_fmt, bpp};
+    std::vector<uint8_t> buf(sizeof(hdr) + payload_bytes);
+    std::memcpy(buf.data(), &hdr, sizeof(hdr));
+    if (payload && payload_bytes > 0u) std::memcpy(buf.data() + sizeof(hdr), payload, payload_bytes);
+    return buf;
+}
+
 void emit_tap_raw_plane(AsyncTapWriter& writer,
                         const std::string& path,
                         uint64_t frame_id,

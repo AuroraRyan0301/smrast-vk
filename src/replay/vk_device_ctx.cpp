@@ -99,12 +99,28 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
     if (EnumeratePhysicalDevices(inst, &pdc, nullptr) != VK_SUCCESS || pdc == 0) return false;
     std::vector<VkPhysicalDevice> pds(pdc);
     if (EnumeratePhysicalDevices(inst, &pdc, pds.data()) != VK_SUCCESS || pdc == 0) return false;
-    uint32_t sel_pd = (gpu_index < pdc) ? gpu_index : 0u;
+    // Fail-closed GPU selection (Section 5.4): NEVER silently fall back to GPU 0 on out-of-range --gpu!
+    if (gpu_index >= pdc) {
+        std::fprintf(stderr, "[replay] ERROR: requested --gpu %u out of range (available physical devices: %u)\n",
+                     gpu_index, pdc);
+        return false;
+    }
+    const uint32_t sel_pd = gpu_index;
     pd = pds[sel_pd];
     if (GetPhysicalDeviceProperties) {
         VkPhysicalDeviceProperties props{};
         GetPhysicalDeviceProperties(pd, &props);
         gpu_name = props.deviceName;
+        vendor_id = props.vendorID;
+        device_id = props.deviceID;
+        driver_version = props.driverVersion;
+        api_version = props.apiVersion;
+        // Record pipelineCacheUUID as a 32-char hex device/driver identity fingerprint
+        char ubuf[40]{};
+        for (size_t ui = 0; ui < VK_UUID_SIZE; ++ui) {
+            std::snprintf(ubuf + ui * 2u, 3u, "%02x", static_cast<unsigned>(props.pipelineCacheUUID[ui]));
+        }
+        device_uuid_hex = ubuf;
     }
     GetPhysicalDeviceMemoryProperties(pd, &mem_props);
 

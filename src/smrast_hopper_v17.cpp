@@ -4245,9 +4245,8 @@ TRI_LOOP:
 
     // Canonical interpolate depth z0 + dz1*l1 + dz2*l2 & NaN check
     mov.u32 %r79, s_zinv; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
-    mul.rn.f32 %f39, %f41, %f38;     // l0
-    mul.rn.f32 %f40, %f43, %f38;     // l1
-    sub.rn.f32 %f42, 0f3F800000, %f39; sub.rn.f32 %f42, %f42, %f40; // l2
+    mul.rn.f32 %f40, %f43, %f38;     // l1 = e1 * inv_area
+    mul.rn.f32 %f42, %f44, %f38;     // l2 = e2 * inv_area
     fma.rn.f32 %f45, %f40, %f36, %f35;
     fma.rn.f32 %f45, %f42, %f37, %f45;
     max.f32 %f45, %f45, 0f00000000; min.f32 %f45, %f45, 0f3F800000;

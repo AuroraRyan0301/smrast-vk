@@ -992,7 +992,7 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
             }
         }
 
-        // 2. Write ONLY submitted copies (GPU has finished them!); carry unsubmitted next-frame copies over!
+        // 2. Write ONLY submitted copies via atomic FrameTransaction (all planes before manifest, N14 / 5.4)!
         std::vector<TapCopySlot> remaining;
         size_t written = 0;
         smrast::tap::TapFrameManifest sw_man{};
@@ -1000,6 +1000,7 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
         sw_man.icd_path = "libvulkan_smrast.so";
         sw_man.device_name = "SmRast Compute Software Rasterizer";
         sw_man.frame_id = fid;
+        std::vector<smrast::tap::AsyncTapWriter::Job> sw_tx_jobs;
         if (g_tap.staging_ptr) {
             for (const auto& s : g_tap.copies) {
                 if (!s.submitted) {
@@ -1011,9 +1012,10 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
                 snprintf(relname, sizeof(relname), "f%06llu_%s_fmt%u.bin",
                          (unsigned long long)fid, s.tag, (unsigned)s.format);
                 snprintf(bpath, sizeof(bpath), "%s/%s", g_tap.dir.c_str(), relname);
-                smrast::tap::emit_tap_raw_plane(g_tap.async_writer, bpath, fid, s.rp_idx, s.att_idx,
-                                                s.width, s.height, static_cast<uint32_t>(s.format), s.bpp,
-                                                g_tap.staging_ptr + s.offset, static_cast<size_t>(s.size));
+                std::vector<uint8_t> raw_bytes = smrast::tap::build_tap_raw_plane_bytes(
+                    fid, s.rp_idx, s.att_idx, s.width, s.height, static_cast<uint32_t>(s.format), s.bpp,
+                    g_tap.staging_ptr + s.offset, static_cast<size_t>(s.size));
+                sw_tx_jobs.push_back(smrast::tap::AsyncTapWriter::make_atomic_binary_job(bpath, {}, std::move(raw_bytes)));
                 written++;
                 if (sw_man.width == 0u && s.width > 0u) {
                     sw_man.width = s.width;
@@ -1025,11 +1027,6 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
                 sw_man.planes.push_back({s.tag, relname, fmt_s, s.width, s.height,
                                          smrast::common::EvidenceClass::VerifiedNativeReference});
             }
-        }
-        if (written > 0) {
-            char mpath[512];
-            snprintf(mpath, sizeof(mpath), "%s/f%06llu_manifest.json", g_tap.dir.c_str(), (unsigned long long)fid);
-            smrast::tap::emit_tap_manifest(g_tap.async_writer, mpath, sw_man);
         }
         if (written > 0 && !g_tap.draws.empty()) {
             char dpath[512];
@@ -1044,7 +1041,14 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
                                  (unsigned)d.indexed, d.cnt, d.inst, (unsigned long long)d.vb0_key, (unsigned long long)d.ib_key, (unsigned long long)d.ind_key);
                 if (n > 0) dbody.append(lbuf, static_cast<size_t>(std::min<int>(n, static_cast<int>(sizeof(lbuf)) - 1)));
             }
-            g_tap.async_writer.enqueue_atomic_text(dpath, std::move(dbody));
+            sw_tx_jobs.push_back(smrast::tap::AsyncTapWriter::make_atomic_text_job(dpath, std::move(dbody)));
+        }
+        if (written > 0) {
+            char mpath[512];
+            snprintf(mpath, sizeof(mpath), "%s/f%06llu_manifest.json", g_tap.dir.c_str(), (unsigned long long)fid);
+            auto commit_job = smrast::tap::AsyncTapWriter::make_atomic_text_job(
+                mpath, smrast::tap::format_tap_frame_manifest_json(sw_man));
+            g_tap.async_writer.enqueue_frame_transaction(std::move(sw_tx_jobs), std::move(commit_job));
         }
         if (written > 0 || !remaining.empty()) {
             fprintf(stderr, "[SmTap] Frame %llu: wrote %zu submitted planes (%zu draws), carried %zu pending next-frame planes\n",

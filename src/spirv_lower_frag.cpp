@@ -2034,9 +2034,10 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             ss << "        } else {\n";
             ss << "            precise float _ev0 = sm_kahan_edge(pe_b.v0, fx, fy);\n";
             ss << "            precise float _ev1 = sm_kahan_edge(pe_b.v1, fx, fy);\n";
+            ss << "            precise float _ev2 = sm_kahan_edge(pe_b.v2, fx, fy);\n";
             ss << "            l0 = _ev0 * ts.area.x;\n";
             ss << "            l1 = _ev1 * ts.area.x;\n";
-            ss << "            l2 = (1.0 - l0) - l1;\n";
+            ss << "            l2 = _ev2 * ts.area.x;\n";
             ss << "            precise float _dz1 = ts.v1.z - ts.v0.z, _dz2 = ts.v2.z - ts.v0.z;\n";
             ss << "            pz = clamp(fma(l2, _dz2, fma(l1, _dz1, ts.v0.z)), 0.0, 1.0);\n";
             ss << "            if (sm_m2_ctr) {\n";
@@ -2096,9 +2097,10 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                 }
                 ss << "        precise float _ev0 = sm_kahan_edge(pe_b.v0, fx, fy);\n";
                 ss << "        precise float _ev1 = sm_kahan_edge(pe_b.v1, fx, fy);\n";
+                ss << "        precise float _ev2 = sm_kahan_edge(pe_b.v2, fx, fy);\n";
                 ss << "        l0 = _ev0 * ts.area.x;\n";
                 ss << "        l1 = _ev1 * ts.area.x;\n";
-                ss << "        l2 = (1.0 - l0) - l1;\n";
+                ss << "        l2 = _ev2 * ts.area.x;\n";
                 ss << "        precise float _dz1 = ts.v1.z - ts.v0.z, _dz2 = ts.v2.z - ts.v0.z;\n";
                 ss << "        pz = clamp(fma(l2, _dz2, fma(l1, _dz1, ts.v0.z)), 0.0, 1.0);\n";
                 if (in_m4) {
@@ -2126,7 +2128,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                 ss << "        vec2 s0 = ts.v0.xy, s1 = ts.v1.xy, s2 = ts.v2.xy;\n";
                 ss << "        l0 = sm_edge_eval(s1, s2, fx, fy) * ts.area.x;\n";
                 ss << "        l1 = sm_edge_eval(s2, s0, fx, fy) * ts.area.x;\n";
-                ss << "        l2 = (1.0 - l0) - l1;\n";
+                ss << "        l2 = sm_edge_eval(s0, s1, fx, fy) * ts.area.x;\n";
                 ss << "        precise float _dz1 = ts.v1.z - ts.v0.z, _dz2 = ts.v2.z - ts.v0.z;\n";
                 ss << "        pz = clamp(fma(l2, _dz2, fma(l1, _dz1, ts.v0.z)), 0.0, 1.0);\n";
                 if (in_m4) {

@@ -8506,24 +8506,30 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
                         }
                     }
                     if (r != VK_SUCCESS) {
-                        // Cross-ICD heap fallback (e.g., 256MB BAR1 DEVICE_LOCAL|HOST_VISIBLE mti=4 -> system HOST_VISIBLE|COHERENT mti=2)
-                        uint32_t fb_mti = find_mem_type(0xFFFFFFFFu,
-                            hv ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
-                               : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-                        if (fb_mti != use_mti) {
+                        // Cross-ICD / BAR1 heap fallback (N16): e.g., 246 MiB BAR1 DEVICE_LOCAL|HOST_VISIBLE (mti=4)
+                        // -> System RAM HOST_VISIBLE|COHERENT (mti=2) or HOST_VISIBLE|COHERENT|CACHED (mti=3).
+                        // NEVER pass the original heap's opaque capture address (oca) across heaps (NVIDIA VA pools
+                        // are heap-scoped and BDA relocation already transparently patches the live VA!).
+                        std::vector<uint32_t> fb_mtis;
+                        if (hv) {
+                            uint32_t m_coh = find_mem_type(0xFFFFFFFFu, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                            uint32_t m_cac = find_mem_type(0xFFFFFFFFu, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+                            if (m_coh != use_mti) fb_mtis.push_back(m_coh);
+                            if (m_cac != use_mti && m_cac != m_coh) fb_mtis.push_back(m_cac);
+                        } else {
+                            uint32_t m_dev = find_mem_type(0xFFFFFFFFu, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                            if (m_dev != use_mti) fb_mtis.push_back(m_dev);
+                        }
+                        afi.flags &= ~VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
+                        for (uint32_t fb_mti : fb_mtis) {
                             mai.memoryTypeIndex = fb_mti;
-                            if (want_oca) {
-                                VkMemoryAllocateFlagsInfo afi_oca{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr,
-                                    (VkMemoryAllocateFlags)(alloc_flags | (has_bda ? (uint32_t)VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT : 0u) | (uint32_t)VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT), 0};
-                                oca.pNext = &afi_oca;
-                                mai.pNext = &oca;
-                                r = AllocateMemory(dev, &mai, nullptr, &m);
-                            }
+                            build_mai_pnext(true, false, false);
+                            r = AllocateMemory(dev, &mai, nullptr, &m);
                             if (r != VK_SUCCESS) {
-                                build_mai_pnext(true, false, false);
-                                r = AllocateMemory(dev, &mai, nullptr, &m);
+                                VkMemoryAllocateInfo plain_fb{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, sz, fb_mti};
+                                r = AllocateMemory(dev, &plain_fb, nullptr, &m);
                             }
-                            if (r == VK_SUCCESS) use_mti = fb_mti;
+                            if (r == VK_SUCCESS) { use_mti = fb_mti; break; }
                         }
                     }
                     if (r != VK_SUCCESS) {
@@ -8597,9 +8603,13 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
                         }
                     } else {
                         stat_mem_fail++;
-                        if (stat_mem_fail <= 10)
-                            fprintf(stderr, "[replay] WARN: AllocateMemory failed r=%d id=0x%llx sz=%llu mti=%u oca=0x%llx\n",
-                                    (int)r, (unsigned long long)id, (unsigned long long)sz, use_mti, (unsigned long long)opaque_addr);
+                        fprintf(stderr, "[replay] ERROR: AllocateMemory failed r=%d fid=%llu id=0x%llx sz=%llu mti=%u hv=%u oca=0x%llx (mems_live=%zu, mem_types=%u)\n",
+                                (int)r, (unsigned long long)fid, (unsigned long long)id, (unsigned long long)sz,
+                                use_mti, (unsigned)hv, (unsigned long long)opaque_addr, mems.size(), mem_props.memoryTypeCount);
+                        if (strict_replay) {
+                            sync_faulted = true;
+                            return false;
+                        }
                     }
                     break;
                 }

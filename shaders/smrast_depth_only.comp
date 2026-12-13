@@ -52,15 +52,14 @@ void run_tile(uint tx, uint ty) {
         }
     }
     vec2 s0 = ts.v0.xy, s1 = ts.v1.xy, s2 = ts.v2.xy;
-    vec4 e0 = make_edge(s1, s2);
     vec4 e1 = make_edge(s2, s0);
-    precise float dx0 = fx - e0.x, dy0 = fy - e0.y, cd0 = e0.w * dx0;
-    precise float ev0 = fma(e0.z, dy0, -cd0) + fma(-e0.w, dx0, cd0);
+    vec4 e2 = make_edge(s0, s1);
     precise float dx1 = fx - e1.x, dy1 = fy - e1.y, cd1 = e1.w * dx1;
     precise float ev1 = fma(e1.z, dy1, -cd1) + fma(-e1.w, dx1, cd1);
-    precise float l0 = ev0 * ts.area.x;
+    precise float dx2 = fx - e2.x, dy2 = fy - e2.y, cd2 = e2.w * dx2;
+    precise float ev2 = fma(e2.z, dy2, -cd2) + fma(-e2.w, dx2, cd2);
     precise float l1 = ev1 * ts.area.x;
-    precise float l2 = (1.0 - l0) - l1;
+    precise float l2 = ev2 * ts.area.x;
     precise float dz1 = ts.v1.z - ts.v0.z;
     precise float dz2 = ts.v2.z - ts.v0.z;
     precise float pz = clamp(fma(l2, dz2, fma(l1, dz1, ts.v0.z)), 0.0, 1.0);

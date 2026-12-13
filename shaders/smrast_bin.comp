@@ -235,9 +235,8 @@ void rasterize_overflow_tri_in_tile(uint tid, TriSetup ts, vec4 e0, vec4 e1, vec
             precise float dx2 = fx - e2.x, dy2 = fy - e2.y, cd2 = e2.w * dx2;
             precise float ev2 = fma(e2.z, dy2, -cd2) + fma(-e2.w, dx2, cd2);
             if (tl2 ? (ev2 < 0.0) : (ev2 <= 0.0)) continue;
-            precise float l0 = ev0 * inv_area;
             precise float l1 = ev1 * inv_area;
-            precise float l2 = (1.0 - l0) - l1;
+            precise float l2 = ev2 * inv_area;
             precise float d = clamp(fma(l2, dz2, fma(l1, dz1, z0)), 0.0, 1.0);
             if (!(d >= 0.0 && d <= 1.0)) continue;
             uint pidx = uint(py) * pc.width + uint(px);
@@ -526,9 +525,8 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
                 if (tl1 ? (ev1 < 0.0) : (ev1 <= 0.0)) continue;
                 precise float ev2 = fma(-e2.w, fx - e2.x, ry2) + ey2;
                 if (tl2 ? (ev2 < 0.0) : (ev2 <= 0.0)) continue;
-                precise float l0 = ev0 * inv_area;
                 precise float l1 = ev1 * inv_area;
-                precise float l2 = (1.0 - l0) - l1;
+                precise float l2 = ev2 * inv_area;
                 precise float d = clamp(fma(l2, dz2, fma(l1, dz1, z0)), 0.0, 1.0);
                 if (d >= 0.0 && d <= 1.0) {
                     uint pidx = row_base + uint(px);
@@ -571,9 +569,8 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
                 if (tl1 ? (ev1 < 0.0) : (ev1 <= 0.0)) continue;
                 precise float ev2 = fma(-e2.w, fx - e2.x, ry2) + ey2;
                 if (tl2 ? (ev2 < 0.0) : (ev2 <= 0.0)) continue;
-                precise float l0 = ev0 * inv_area;
                 precise float l1 = ev1 * inv_area;
-                precise float l2 = (1.0 - l0) - l1;
+                precise float l2 = ev2 * inv_area;
                 precise float d = clamp(fma(l2, dz2, fma(l1, dz1, z0)), 0.0, 1.0);
                 if (!(d >= 0.0 && d <= 1.0)) continue;
                 uint pidx = uint(py) * pc.width + uint(px);

@@ -3735,7 +3735,12 @@ bool sm_hopper_try_fine_v17(SmCommandBuffer* scb,
     auto* dev = scb->dev;
     auto& H = dev->hopper;
     const bool kNoFineV17 = sm_config().hopper_no_fine_v17;
-    if (kNoFineV17 || !H.ready || !H.fn_dpx_fine_v17 || !H.use_dpx_fine) return false;
+    static const bool kForceFineV17 = (std::getenv("SMRAST_HOPPER_FORCE_FINE_V17") != nullptr &&
+                                       std::atoi(std::getenv("SMRAST_HOPPER_FORCE_FINE_V17")) != 0);
+    // N16: hopper_dpx_fine_v17 targets Hopper sm_90a persistent work-stealing; on Blackwell+ (cc >= 10)
+    // indirect draws with empty/sparse tiles can hang inside the sm_90a fine_v17 loop, so route
+    // non-Hopper GPUs to sm_hopper_try_fine / portable Vulkan compute fine unless explicitly forced.
+    if (kNoFineV17 || (!kForceFineV17 && H.cc_major != 9u) || !H.ready || !H.fn_dpx_fine_v17 || !H.use_dpx_fine) return false;
     if ((flags & 0x30000000u) != 0u) return false; // MSAA 2x/4x uses portable GLSL
     if ((flags2 & 2u) != 0u) return false; // blend_order uses bpeel or Vulkan peel
     if (((flags2 >> 8u) & 7u) != 0u) return false; // hdr_sel != 0

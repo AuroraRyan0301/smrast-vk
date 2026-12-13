@@ -204,6 +204,12 @@ $(BUILD_DIR)/test_spirv_exec_diff: bench/test_spirv_exec_diff.cpp src/smrast_spi
 test-spirv-exec-diff: $(BUILD_DIR)/test_spirv_exec_diff
 	./$(BUILD_DIR)/test_spirv_exec_diff
 
+$(BUILD_DIR)/test_hw_vs_sw_conformance: bench/test_hw_vs_sw_conformance.cpp src/replay/vk_device_ctx.cpp src/smrast_spirv_ir.cpp src/smrast_config.cpp src/smrast_dispatch.cpp include/smrast/replay/frame_driver.h include/smrast/replay/vk_device_ctx.h include/smrast_spirv_ir.h | $(BUILD_DIR)
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude $(VK_EXTRA_INC) bench/test_hw_vs_sw_conformance.cpp src/replay/vk_device_ctx.cpp src/smrast_spirv_ir.cpp src/smrast_config.cpp src/smrast_dispatch.cpp -o $@ -ldl -lpthread -lm
+
+test-hw-vs-sw-conformance: $(BUILD_DIR)/test_hw_vs_sw_conformance $(TARGET) $(SHADERS)
+	./$(BUILD_DIR)/test_hw_vs_sw_conformance
+
 .PHONY: all icd tools bench test-unit test-unit-asan test-unit-tsan test-unit-noknobs fuzz-smoke test-dirty-backends test-fault-injection test-spirv-exec-diff clean
 
 clean:

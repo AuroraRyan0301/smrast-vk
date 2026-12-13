@@ -57,6 +57,17 @@ struct TapBundleEmitInput {
 // Enqueue the entire schema-v2 Tap asset plane bundle atomically via AsyncTapWriter.
 void emit_tap_asset_bundle(AsyncTapWriter& writer, const TapBundleEmitInput& in);
 
+// Build a single raw binary tap plane buffer with canonical 40-byte SmReplayTapFileHeader.
+std::vector<uint8_t> build_tap_raw_plane_bytes(uint64_t frame_id,
+                                               uint32_t rp_idx,
+                                               uint32_t att_idx,
+                                               uint32_t width,
+                                               uint32_t height,
+                                               uint32_t vk_fmt,
+                                               uint32_t bpp,
+                                               const void* payload,
+                                               size_t payload_bytes);
+
 // Enqueue a single raw binary tap plane with canonical SmReplayTapFileHeader via AsyncTapWriter.
 void emit_tap_raw_plane(AsyncTapWriter& writer,
                         const std::string& path,

@@ -19,6 +19,11 @@ struct VkDeviceCtx {
     VkQueue q_slots[4]{};
     uint32_t qf_idx = 0;
     std::string gpu_name;
+    std::string device_uuid_hex;
+    uint32_t vendor_id = 0u;
+    uint32_t device_id = 0u;
+    uint32_t driver_version = 0u;
+    uint32_t api_version = 0u;
     bool is_vkd3d_trace = false;
     std::string active_icd_path;
     std::string active_device_name;
