@@ -14,25 +14,74 @@ inline uint64_t mix64_asset(uint64_t x) {
     return x ^ (x >> 31u);
 }
 
-// Fast 64-bit word-at-a-time streaming hash (FNV-1a/Wy-style mixing, ~8 GB/s on CPU, zero external deps)
-inline uint64_t hash_bytes_step(uint64_t h, const uint8_t* p, size_t n) {
-    size_t i = 0u;
-    while (i + 8u <= n) {
-        uint64_t w = 0ull;
-        std::memcpy(&w, p + i, 8u);
+inline uint64_t load_le64_bytes(const uint8_t* p) {
+    return static_cast<uint64_t>(p[0]) |
+           (static_cast<uint64_t>(p[1]) << 8u) |
+           (static_cast<uint64_t>(p[2]) << 16u) |
+           (static_cast<uint64_t>(p[3]) << 24u) |
+           (static_cast<uint64_t>(p[4]) << 32u) |
+           (static_cast<uint64_t>(p[5]) << 40u) |
+           (static_cast<uint64_t>(p[6]) << 48u) |
+           (static_cast<uint64_t>(p[7]) << 56u);
+}
+
+// Streaming 8-byte little-endian word accumulator (TEX_MIP_V2, P1-04):
+// Bit-identical to legacy SMAS01 for every 8B-aligned row (all BC1-BC7, RGBA16F/32F, even RGBA8)
+// AND strictly padding-invariant for non-8B-aligned rows (e.g. R8 3x2, RGBA8 3x2).
+struct HashStream {
+    uint64_t h = 0ull;
+    uint8_t  buf[8]{};
+    uint8_t  fill = 0u;
+
+    explicit HashStream(uint64_t seed) : h(seed) {}
+
+    inline void mix_word(uint64_t w) {
         h ^= w;
         h *= 0x9E3779B97F4A7C15ull;
         h ^= (h >> 33u);
-        i += 8u;
     }
-    if (i < n) {
-        uint64_t tail = 0ull;
-        std::memcpy(&tail, p + i, n - i);
-        h ^= tail ^ (static_cast<uint64_t>(n - i) << 56u);
-        h *= 0x9E3779B97F4A7C15ull;
-        h ^= (h >> 33u);
+
+    inline void update(const uint8_t* p, size_t n) {
+        if (!p || n == 0u) return;
+        size_t i = 0u;
+        if (fill > 0u) {
+            const size_t take = std::min<size_t>(static_cast<size_t>(8u - fill), n);
+            std::memcpy(buf + fill, p, take);
+            fill = static_cast<uint8_t>(fill + take);
+            i += take;
+            if (fill == 8u) {
+                mix_word(load_le64_bytes(buf));
+                fill = 0u;
+            }
+        }
+        while (i + 8u <= n) {
+            mix_word(load_le64_bytes(p + i));
+            i += 8u;
+        }
+        if (i < n) {
+            const size_t rem = n - i;
+            std::memcpy(buf, p + i, rem);
+            fill = static_cast<uint8_t>(rem);
+        }
     }
-    return h;
+
+    inline uint64_t finish() {
+        if (fill > 0u) {
+            uint8_t tail_bytes[8]{};
+            std::memcpy(tail_bytes, buf, fill);
+            const uint64_t tail = load_le64_bytes(tail_bytes);
+            mix_word(tail ^ (static_cast<uint64_t>(fill) << 56u));
+            fill = 0u;
+        }
+        return h;
+    }
+};
+
+// Fast 64-bit word-at-a-time streaming hash (explicit LE, zero UB/endian assumptions)
+inline uint64_t hash_bytes_step(uint64_t h, const uint8_t* p, size_t n) {
+    HashStream st(h);
+    st.update(p, n);
+    return st.finish();
 }
 
 inline uint64_t hash_str64(const std::string& s) {
@@ -60,13 +109,20 @@ uint64_t hash_ib_head_tail_impl(const T* head, uint32_t head_n,
         if (v < min_idx) min_idx = v;
     }
 
-    uint32_t norm[320];
+    uint8_t norm_bytes[320 * 4];
     uint32_t n_out = 0u;
-    for (uint32_t i = 0u; i < head_n; ++i) norm[n_out++] = static_cast<uint32_t>(head[i]) - min_idx;
-    for (uint32_t i = 0u; i < tail_n; ++i) norm[n_out++] = static_cast<uint32_t>(tail[i]) - min_idx;
+    auto push_u32_le = [&](uint32_t v) {
+        const size_t o = static_cast<size_t>(n_out++) * 4u;
+        norm_bytes[o + 0u] = static_cast<uint8_t>(v & 0xFFu);
+        norm_bytes[o + 1u] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+        norm_bytes[o + 2u] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+        norm_bytes[o + 3u] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+    };
+    for (uint32_t i = 0u; i < head_n; ++i) push_u32_le(static_cast<uint32_t>(head[i]) - min_idx);
+    for (uint32_t i = 0u; i < tail_n; ++i) push_u32_le(static_cast<uint32_t>(tail[i]) - min_idx);
 
     uint64_t h = mix64_asset(static_cast<uint64_t>(total_index_count) ^ 0x4942544F504F3031ull);
-    h = hash_bytes_step(h, reinterpret_cast<const uint8_t*>(norm), static_cast<size_t>(n_out) * 4u);
+    h = hash_bytes_step(h, norm_bytes, static_cast<size_t>(n_out) * 4u);
     h = mix64_asset(h);
     return h ? h : 1ull;
 }
@@ -142,23 +198,33 @@ uint64_t sm_asset_hash_tex_mip(const uint8_t* src,
                                uint32_t block_bytes,
                                uint32_t row_pitch_bytes) {
     if (!src || mip_w == 0u || mip_h == 0u || block_w == 0u || block_h == 0u || block_bytes == 0u) return 0ull;
-    const uint32_t bx = (mip_w + block_w - 1u) / block_w;
-    const uint32_t by = (mip_h + block_h - 1u) / block_h;
-    const size_t tight_row = static_cast<size_t>(bx) * block_bytes;
-    const size_t pitch = (row_pitch_bytes >= tight_row) ? static_cast<size_t>(row_pitch_bytes) : tight_row;
-    if (by == 0u) return 0ull;
-    const size_t last_row_end = static_cast<size_t>(by - 1u) * pitch + tight_row;
-    if (last_row_end > src_bytes) return 0ull;
+    const uint64_t bx = (static_cast<uint64_t>(mip_w) + static_cast<uint64_t>(block_w) - 1ull) / static_cast<uint64_t>(block_w);
+    const uint64_t by = (static_cast<uint64_t>(mip_h) + static_cast<uint64_t>(block_h) - 1ull) / static_cast<uint64_t>(block_h);
+    if (by == 0ull || bx == 0ull) return 0ull;
+    if (bx > UINT64_MAX / static_cast<uint64_t>(block_bytes)) return 0ull;
+    const uint64_t tight_row_u64 = bx * static_cast<uint64_t>(block_bytes);
+    if (tight_row_u64 > static_cast<uint64_t>(SIZE_MAX)) return 0ull;
+    const size_t tight_row = static_cast<size_t>(tight_row_u64);
+    if (row_pitch_bytes != 0u && static_cast<size_t>(row_pitch_bytes) < tight_row) {
+        return 0ull; // Fail-closed on invalid sub-tight pitch (P1-04)
+    }
+    const uint64_t pitch_u64 = (row_pitch_bytes != 0u) ? static_cast<uint64_t>(row_pitch_bytes) : tight_row_u64;
+    if ((by - 1ull) > UINT64_MAX / pitch_u64) return 0ull;
+    const uint64_t off_last = (by - 1ull) * pitch_u64;
+    if (tight_row_u64 > UINT64_MAX - off_last) return 0ull;
+    const uint64_t last_row_end = off_last + tight_row_u64;
+    if (last_row_end > static_cast<uint64_t>(src_bytes)) return 0ull;
 
-    uint64_t h = mix64_asset((static_cast<uint64_t>(mip_w) << 32u) | (static_cast<uint64_t>(mip_h) << 8u) | block_bytes);
-    if (pitch == tight_row) {
-        h = hash_bytes_step(h, src, tight_row * by);
+    const uint64_t seed = mix64_asset((static_cast<uint64_t>(mip_w) << 32u) | (static_cast<uint64_t>(mip_h) << 8u) | block_bytes);
+    HashStream st(seed);
+    if (pitch_u64 == tight_row_u64) {
+        st.update(src, static_cast<size_t>(tight_row_u64 * by));
     } else {
-        for (uint32_t r = 0u; r < by; ++r) {
-            h = hash_bytes_step(h, src + static_cast<size_t>(r) * pitch, tight_row);
+        for (uint64_t r = 0ull; r < by; ++r) {
+            st.update(src + static_cast<size_t>(r * pitch_u64), tight_row);
         }
     }
-    h = mix64_asset(h);
+    const uint64_t h = mix64_asset(st.finish());
     return h ? h : 1ull;
 }
 

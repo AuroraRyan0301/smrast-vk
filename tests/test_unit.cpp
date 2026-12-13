@@ -2595,3 +2595,45 @@ TEST_CASE("Checked Math, JSON Escaping & Unified HW/SW VisibilityProvider Manife
     CHECK(content.find("\"verified_asset_rate\": 0.850000") != std::string::npos);
     std::remove(p.c_str());
 }
+
+TEST_CASE("Cross-Repo TEX_MIP_V2 Streaming Hash & Golden Vectors (P1-04)") {
+    auto run_tex_case = [](uint32_t w, uint32_t h, uint32_t bw, uint32_t bh, uint32_t bb,
+                           uint32_t pitch, uint64_t expected) {
+        const uint32_t bx = (w + bw - 1u) / bw;
+        const uint32_t by = (h + bh - 1u) / bh;
+        const size_t trow = static_cast<size_t>(bx) * bb;
+        std::vector<uint8_t> tight(trow * by);
+        for (size_t i = 0; i < tight.size(); ++i) tight[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+        std::vector<uint8_t> padded(static_cast<size_t>(by) * pitch, 0u);
+        for (uint32_t r = 0; r < by; ++r) {
+            std::memcpy(padded.data() + static_cast<size_t>(r) * pitch, tight.data() + r * trow, trow);
+            for (size_t k = trow; k < pitch; ++k) padded[static_cast<size_t>(r) * pitch + k] = static_cast<uint8_t>(0xA5u ^ (r & 0xFFu));
+        }
+        const uint64_t ht = sm_asset_hash_tex_mip(tight.data(), tight.size(), w, h, bw, bh, bb, 0u);
+        const uint64_t hp = sm_asset_hash_tex_mip(padded.data(), padded.size(), w, h, bw, bh, bb, pitch);
+        CHECK_EQ(ht, expected);
+        CHECK_EQ(hp, expected);
+        if (trow > 1u) {
+            CHECK_EQ(sm_asset_hash_tex_mip(tight.data(), tight.size(), w, h, bw, bh, bb, static_cast<uint32_t>(trow - 1u)), 0ull);
+        }
+    };
+
+    run_tex_case(3, 2, 1, 1, 1,  256, 0x7c3bd885b9840572ull); // R8 3x2 (non-8B aligned!)
+    run_tex_case(3, 2, 1, 1, 4,  256, 0x0d438eacda674bc2ull); // RGBA8 3x2 (non-8B aligned!)
+    run_tex_case(5, 3, 1, 1, 2,  256, 0xc80c429ab39f7897ull); // R8G8 5x3 (non-8B aligned!)
+    run_tex_case(7, 5, 4, 4, 8,  256, 0x607572a0176c987full); // BC1 7x5
+    run_tex_case(7, 5, 4, 4, 16, 256, 0x5f712638d93c3449ull); // BC7 7x5
+
+    std::vector<uint32_t> ib321(321u);
+    std::vector<uint32_t> ib321_shifted(321u);
+    for (uint32_t i = 0; i < 321u; ++i) {
+        ib321[i] = i * 7u + 100u;
+        ib321_shifted[i] = ib321[i] + 500u;
+    }
+    CHECK_EQ(sm_asset_hash_ib_slice_u32(ib321.data(), 321u), 0xf00373302ae5be89ull);
+    CHECK_EQ(sm_asset_hash_ib_slice_u32(ib321_shifted.data(), 321u), 0xf00373302ae5be89ull);
+
+    std::vector<uint8_t> raw5121(5121u);
+    for (size_t i = 0; i < raw5121.size(); ++i) raw5121[i] = static_cast<uint8_t>((i * 17u + 5u) & 0xFFu);
+    CHECK_EQ(sm_asset_hash_raw_buf(raw5121.data(), raw5121.size()), 0xa1a3c0e85d2892bdull);
+}

@@ -26,6 +26,16 @@
 
 inline constexpr uint64_t SM_ASSET_INDEX_MAGIC = 0x0000313053414D53ull; // "SMAS01\0\0"
 inline constexpr uint32_t SM_ASSET_INDEX_VERSION = 1u;
+inline constexpr uint32_t SM_ASSET_MIN_VALID_INDEX_COUNT = 3u;
+
+enum class SmAssetFingerprintKind : uint8_t {
+    Unknown        = 0,
+    TexMipV2       = 1,
+    NativeGpuIb    = 2,
+    CanonicalGlbIb = 3,
+    RawBufV1       = 4,
+    TexMipLegacyV1 = 5,
+};
 
 struct SmAssetIndexHeader {
     uint64_t magic;
