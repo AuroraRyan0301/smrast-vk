@@ -223,12 +223,15 @@ bool sm_replay_tap_write_preview_ppm(const std::string& path,
 //
 // Zero matrix guessing, zero SSBO reverse engineering, zero distance thresholds, zero fake handle hashes.
 // ============================================================================
+inline constexpr uint32_t SM_TAINT_MULTIPLE_SENTINEL = 0xFFFFFFFFu;
+
 enum SmAssetProv : uint8_t {
     SM_ASSET_PROV_NONE        = 0u,
     SM_ASSET_PROV_SMAS01      = 1u,
     SM_ASSET_PROV_STATIC_HASH = 2u,
     SM_ASSET_PROV_GPU_RT      = 3u,
     SM_ASSET_PROV_UNACCOUNTED = 4u,
+    SM_ASSET_PROV_AMBIGUOUS   = 5u, // ProvenanceState::Multiple (multi-writer conflict or ambiguous candidates)
 };
 
 struct SmReplayTapAssetResolveStats {
@@ -239,6 +242,7 @@ struct SmReplayTapAssetResolveStats {
     size_t rt_inherited_px   = 0; // subset of smas_hit_px inherited across Render-Graph GPU RT / Compute taint
     size_t static_hash_px    = 0; // static CPU-uploaded texture hash (not yet in SMAS01)
     size_t gpu_rt_px         = 0; // physically GPU-rendered RenderTarget / StorageImage with no static lineage
+    size_t ambiguous_px      = 0; // ProvenanceState::Multiple (atomic conflict across distinct assets)
     size_t unaccounted_px    = 0; // fail-closed gap (must be 0)
     size_t unique_assets     = 0;
     size_t unique_imgs       = 0;

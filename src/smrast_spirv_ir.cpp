@@ -2975,7 +2975,29 @@ struct BdaEmitCtx {
         push_spv_op(out, sm_spv::OpConvertUToPtr, {ty_ptr_bda_blk, bptr, addr});
         const uint32_t uptr = next_id++;
         push_spv_op(out, sm_spv::OpAccessChain, {ty_ptr_bda_u32, uptr, bptr, c_zero_u32});
-        push_spv_op(out, sm_spv::OpAtomicStore, {uptr, c_scope_device, c_sem_none, val_u32});
+        // Lock-free conflict-detecting atomic merge (Section 11.2 / 11.4):
+        //   Empty (0) -> Unique (val_u32)
+        //   Same (val_u32) -> Unique (val_u32)
+        //   Different (prev != 0 && prev != val_u32) -> Multiple (0xFFFFFFFFu)
+        const uint32_t prev_val = next_id++;
+        push_spv_op(out, sm_spv::OpAtomicCompareExchange,
+                    {ty_u32, prev_val, uptr, c_scope_device, c_sem_none, c_sem_none, val_u32, c_zero_u32});
+        const uint32_t ne_zero = next_id++;
+        push_spv_op(out, sm_spv::OpINotEqual, {ty_bool, ne_zero, prev_val, c_zero_u32});
+        const uint32_t ne_same = next_id++;
+        push_spv_op(out, sm_spv::OpINotEqual, {ty_bool, ne_same, prev_val, val_u32});
+        const uint32_t is_conflict = next_id++;
+        push_spv_op(out, sm_spv::OpLogicalAnd, {ty_bool, is_conflict, ne_zero, ne_same});
+        const uint32_t conflict_lbl = next_id++;
+        const uint32_t inner_merge_lbl = next_id++;
+        push_spv_op(out, sm_spv::OpSelectionMerge, {inner_merge_lbl, 0u});
+        push_spv_op(out, sm_spv::OpBranchConditional, {is_conflict, conflict_lbl, inner_merge_lbl});
+        push_spv_op(out, sm_spv::OpLabel, {conflict_lbl});
+        const uint32_t mult_sentinel = next_id++;
+        push_spv_op(out, sm_spv::OpNot, {ty_u32, mult_sentinel, c_zero_u32});
+        push_spv_op(out, sm_spv::OpAtomicStore, {uptr, c_scope_device, c_sem_none, mult_sentinel});
+        push_spv_op(out, sm_spv::OpBranch, {inner_merge_lbl});
+        push_spv_op(out, sm_spv::OpLabel, {inner_merge_lbl});
         push_spv_op(out, sm_spv::OpBranch, {merge_lbl});
         push_spv_op(out, sm_spv::OpLabel, {merge_lbl});
         if (cur_orig_lbl != 0u) blk_end_lbl[cur_orig_lbl] = merge_lbl;

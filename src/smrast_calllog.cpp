@@ -570,6 +570,7 @@ struct LiveDumpRule {
 
 struct CallLogState {
     std::mutex mtx;
+    std::atomic<uint8_t> session_state{static_cast<uint8_t>(SmCaptureSessionState::Uninitialized)};
     bool inited = false;
     bool recording = false; // armed via SMRAST_CALLLOG_AUTO=1 or <dir>/calllog.req ("start"/"stop")
     std::string dir;
@@ -2571,12 +2572,22 @@ void sm_calllog_init_env() {
                          (g_cl.dirty_mode == DirtyMode::SOFTDIRTY) ? "softdirty" :
                          (g_cl.dirty_mode == DirtyMode::MEMCMP) ? "memcmp" :
                          (g_cl.uffd_wp_ready ? "auto(uffd_wp+pagemap_scan)" : "auto(writewatch)");
+    g_cl.session_state.store(static_cast<uint8_t>(SmCaptureSessionState::Recording), std::memory_order_release);
     fprintf(stderr, "[SmCallLog] Enabled v4.1 dir=%s pool=%s dirty=%s async_diff=%d dedup_ds=%d fastcdc=%d zstd=%d(L%d,w=%d+%d) gop=%u recording=%d live_dump=%d\n",
             g_cl.dir.c_str(), g_cl.pool_dir.c_str(), dm_str, (int)g_cl.async_diff, (int)g_cl.dedup_ds, (int)g_cl.fastcdc_enabled,
             (int)g_cl.zstd.ready(), g_cl.zstd.level, CallLogState::kFrameWriterThreads, CallLogState::kPoolWriterThreads, g_cl.gop_interval, (int)g_cl.recording, (int)g_cl.live_dump.enabled);
 }
 
+SmCaptureSessionState sm_calllog_session_state() {
+    return static_cast<SmCaptureSessionState>(g_cl.session_state.load(std::memory_order_acquire));
+}
+
+uint64_t sm_calllog_capture_errors() {
+    return g_cl.capture_errors.load(std::memory_order_acquire);
+}
+
 void sm_calllog_shutdown() {
+    g_cl.session_state.store(static_cast<uint8_t>(SmCaptureSessionState::Sealing), std::memory_order_release);
     uint64_t total_ww_faults = 0;
     for (uint32_t i = 0; i < kMaxWwSlabs; ++i) total_ww_faults += g_ww_slabs[i].fault_hits.load(std::memory_order_relaxed);
     {
@@ -2615,6 +2626,7 @@ void sm_calllog_shutdown() {
         }
         g_sm_calllog_enabled = false;
     }
+    g_cl.session_state.store(static_cast<uint8_t>(SmCaptureSessionState::Flushing), std::memory_order_release);
     g_cl.scanner.shutdown();
     if (g_cl.w_started) {
         {
@@ -2644,6 +2656,9 @@ void sm_calllog_shutdown() {
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     std::lock_guard<std::mutex> ilk(g_cl.index_mtx);
     if (g_cl.index_f) { fflush(g_cl.index_f); fclose(g_cl.index_f); g_cl.index_f = nullptr; }
+    const bool any_err = (g_cl.capture_errors.load(std::memory_order_acquire) > 0u);
+    g_cl.session_state.store(static_cast<uint8_t>(any_err ? SmCaptureSessionState::Failed : SmCaptureSessionState::Closed),
+                             std::memory_order_release);
 }
 
 void sm_calllog_on_app_info(const VkApplicationInfo* ai) {

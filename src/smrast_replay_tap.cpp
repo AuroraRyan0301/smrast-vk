@@ -807,14 +807,23 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
                         if (rtit != opt_rt_prov_pixels->end() && rtit->second != nullptr) {
                             used_rt_prov = true;
                             const uint32_t inh_aid = rtit->second[i];
+                            if (inh_aid == SM_TAINT_MULTIPLE_SENTINEL) {
+                                final_h = 0ull;
+                                final_aid = 0u;
+                                final_img = rt_img;
+                                prov = SM_ASSET_PROV_AMBIGUOUS;
+                                break;
+                            }
                             if (inh_aid != 0u) {
                                 if (const SmAssetEntry* ae = opt_asset_index->get(inh_aid)) {
-                                    final_h = ae->group_hash ? ae->group_hash : mix64_tap(static_cast<uint64_t>(inh_aid));
-                                    final_aid = inh_aid;
-                                    final_img = rt_img;
-                                    prov = SM_ASSET_PROV_SMAS01;
-                                    st.rt_inherited_px++;
-                                    break;
+                                    if (ae->group_hash != 0ull) {
+                                        final_h = ae->group_hash;
+                                        final_aid = inh_aid;
+                                        final_img = rt_img;
+                                        prov = SM_ASSET_PROV_SMAS01;
+                                        st.rt_inherited_px++;
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -840,6 +849,7 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
         }
         else if (prov == SM_ASSET_PROV_STATIC_HASH) st.static_hash_px++;
         else if (prov == SM_ASSET_PROV_GPU_RT) st.gpu_rt_px++;
+        else if (prov == SM_ASSET_PROV_AMBIGUOUS) st.ambiguous_px++;
         else st.unaccounted_px++;
 
         out_asset_hashes[i] = final_h;
@@ -865,6 +875,7 @@ bool sm_replay_tap_write_asset_prov_ppm(const std::string& path,
             case SM_ASSET_PROV_STATIC_HASH: rgb[i*3+0] =  50u; rgb[i*3+1] = 130u; rgb[i*3+2] = 240u; break; // Blue: exact CopyBufToImg static hash
             case SM_ASSET_PROV_GPU_RT:      rgb[i*3+0] = 245u; rgb[i*3+1] = 200u; rgb[i*3+2] =  30u; break; // Yellow: GPU-generated RT/StorageImage
             case SM_ASSET_PROV_UNACCOUNTED: rgb[i*3+0] = 255u; rgb[i*3+1] =  20u; rgb[i*3+2] =  20u; break; // Red: fail-closed unaccounted!
+            case SM_ASSET_PROV_AMBIGUOUS:   rgb[i*3+0] = 255u; rgb[i*3+1] = 128u; rgb[i*3+2] =  20u; break; // Orange: ProvenanceState::Multiple conflict
             default: break; // Black: sky/no geometry
         }
     }

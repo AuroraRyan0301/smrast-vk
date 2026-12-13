@@ -33,6 +33,12 @@ jobs:
       - name: Run 7,500-Mutation ASan+UBSan Fuzz Smoke (SMCL + SMAS02 + SPIR-V)
         run: make fuzz-smoke
 
+      - name: Run Category-5 Fault-Injection Suite (ASan + UBSan)
+        run: make test-fault-injection
+
+      - name: Run Quality Report Unit Tests
+        run: python3 -m unittest tests/test_quality_report.py
+
   build:
     runs-on: ubuntu-24.04
     needs: unit-tests

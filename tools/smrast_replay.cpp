@@ -24,6 +24,7 @@
 #include "smrast/replay/image_io.h"
 #include "smrast/replay/vk_device_ctx.h"
 #include "smrast/replay/trace_verify.h"
+#include "smrast/replay/resource_version.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -136,19 +137,23 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     // Guarantees q_slots[3] (upload) NEVER overwrites memory still being read by resolved submits on q_slots[0..2]!
     VkSemaphore lane_done_sem[3]{};
     uint64_t lane_done_val[3]{};
+    uint64_t lane_completed_val[3]{};
     uint64_t last_lane_waited_by_upload[3]{};
     // Incremental O(log N) DAG tracker + cross-frame dynamic wait-before-signal reorderer + interval WAR tracker
     smrast::sync::IncrementalDagTracker dag_tracker;
     smrast::sync::PendingMqReorderQueue mq_reorderer;
     smrast::sync::IntervalHazardTracker hazard_tracker;
+    std::vector<smrast::sync::IntervalHazardTracker::MemSpan> pending_upload_spans;
     bool mq_dynamic_reorder = true;
     uint64_t lane_resolved_val(uint8_t l) const noexcept { return dag_tracker.lane_resolved(l); }
     VkFence mq_present_fences[NUM_SLOTS]{};
     bool mq_present_inflight[NUM_SLOTS]{};
+    VkFence aux_fence = VK_NULL_HANDLE;
     struct MqExecSlot {
         VkCommandPool cp = VK_NULL_HANDLE;
         std::vector<VkCommandBuffer> cbs;
         VkFence fence = VK_NULL_HANDLE;
+        uint64_t lane_seq = 0;
     };
     std::vector<MqExecSlot> mq_free[4];
     std::deque<MqExecSlot> mq_inflight[4];
@@ -385,7 +390,24 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     uint32_t taint_static_buf_hits = 0u;
     std::unordered_set<uint64_t> taint_bound_ds_ids;
     std::unordered_map<uint64_t, uint32_t> taint_buf_base_page;
-    std::unordered_map<uint64_t, uint32_t> taint_raw_buf_cache;
+    struct RawBufCacheKey {
+        uint64_t bid = 0ull;
+        uint64_t off = 0ull;
+        uint64_t rng = 0ull;
+        uint64_t ver = 0ull;
+        bool operator==(const RawBufCacheKey& o) const noexcept {
+            return bid == o.bid && off == o.off && rng == o.rng && ver == o.ver;
+        }
+    };
+    struct RawBufCacheKeyHash {
+        size_t operator()(const RawBufCacheKey& k) const noexcept {
+            uint64_t h = (k.bid * 0x9E3779B97F4A7C15ull) ^ (k.off * 0xBF58476D1CE4E5B9ull) ^
+                         (k.rng * 0x94D049BB133111EBull) ^ (k.ver * 0x517CC1B727220A95ull);
+            h ^= h >> 33u; h *= 0xff51afd7ed558ccdull; h ^= h >> 33u;
+            return static_cast<size_t>(h);
+        }
+    };
+    std::unordered_map<RawBufCacheKey, uint32_t, RawBufCacheKeyHash> taint_raw_buf_cache;
     std::unordered_map<uint64_t, TaintImgSlice> taint_img_slices;
     std::unordered_map<uint32_t, uint32_t> taint_slice_ref_cnt;
     std::vector<uint32_t> taint_img_lut_dirty_slots;
@@ -477,7 +499,55 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     VkDeviceMemory tap_asset_draw_mem = VK_NULL_HANDLE;
     VkImageView tap_asset_draw_view = VK_NULL_HANDLE;
     uint32_t tap_asset_w = 0, tap_asset_h = 0;
-    std::unordered_map<uint64_t, VkPipeline> tap_asset_pipes;
+    struct TapAssetPipeKey {
+        uint64_t pipe_id = 0;
+        uint32_t nc = 0;
+        VkFormat depth_fmt = VK_FORMAT_UNDEFINED;
+        VkFormat stencil_fmt = VK_FORMAT_UNDEFINED;
+        std::array<VkFormat, 8> col_fmts{};
+        bool operator==(const TapAssetPipeKey& o) const noexcept {
+            return pipe_id == o.pipe_id && nc == o.nc && depth_fmt == o.depth_fmt &&
+                   stencil_fmt == o.stencil_fmt && col_fmts == o.col_fmts;
+        }
+    };
+    struct TapAssetPipeKeyHash {
+        size_t operator()(const TapAssetPipeKey& k) const noexcept {
+            uint64_t h = k.pipe_id ^ (static_cast<uint64_t>(k.nc) << 32u) ^
+                         (static_cast<uint64_t>(k.depth_fmt) * 0x9E3779B97F4A7C15ull) ^
+                         (static_cast<uint64_t>(k.stencil_fmt) * 0xBF58476D1CE4E5B9ull);
+            for (uint32_t i = 0; i < 8u; ++i) {
+                h ^= static_cast<uint64_t>(k.col_fmts[i]) + 0x9E3779B97F4A7C15ull + (h << 6u) + (h >> 2u);
+            }
+            return static_cast<size_t>(h);
+        }
+    };
+    std::unordered_map<TapAssetPipeKey, VkPipeline, TapAssetPipeKeyHash> tap_asset_pipes;
+    // GPU-side Unique-(asset_raw, draw_id) lock-free compute reducer (P2-03)
+    struct TapReduceHeader {
+        uint32_t total_covered_px;
+        uint32_t unique_entry_count;
+        uint32_t table_overflow_px;
+        uint32_t table_mask;
+    };
+    struct TapReduceEntry {
+        uint64_t packed_key;
+        uint32_t px_count;
+        uint32_t reserved;
+    };
+    static constexpr uint32_t kTapReduceSlots = 65536u;
+    bool tap_reduce_tried = false;
+    bool tap_reduce_ready = false;
+    VkDescriptorSetLayout tap_reduce_dsl = VK_NULL_HANDLE;
+    VkPipelineLayout tap_reduce_pl = VK_NULL_HANDLE;
+    VkPipeline tap_reduce_pipe = VK_NULL_HANDLE;
+    VkDescriptorPool tap_reduce_dp = VK_NULL_HANDLE;
+    VkDescriptorSet tap_reduce_ds = VK_NULL_HANDLE;
+    VkBuffer tap_reduce_buf = VK_NULL_HANDLE;
+    VkDeviceMemory tap_reduce_mem = VK_NULL_HANDLE;
+    uint8_t* tap_reduce_ptr = nullptr;
+    uint32_t tap_reduce_bound_w = 0, tap_reduce_bound_h = 0;
+    VkImageView tap_reduce_bound_asset_view = VK_NULL_HANDLE;
+    VkImageView tap_reduce_bound_draw_view = VK_NULL_HANDLE;
     struct PatchedFsEntry { VkShaderModule mod = VK_NULL_HANDLE; bool has_asset_tex = false; };
     struct TapAssetFsKey {
         uint64_t skey = 0;
@@ -1464,14 +1534,51 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
 
     void reap_mq_slot(uint8_t lane) {
         if (!GetFenceStatus || !ResetFences || !ResetCommandPool) return;
+        bool advanced = false;
         while (!mq_inflight[lane].empty()) {
             auto& front = mq_inflight[lane].front();
             if (GetFenceStatus(dev, front.fence) != VK_SUCCESS) break;
+            if (lane < 3u && front.lane_seq > lane_completed_val[lane]) {
+                lane_completed_val[lane] = front.lane_seq;
+                advanced = true;
+            }
             ResetFences(dev, 1, &front.fence);
             ResetCommandPool(dev, front.cp, 0);
             mq_free[lane].push_back(std::move(front));
             mq_inflight[lane].pop_front();
         }
+        if (advanced) hazard_tracker.retire_completed(lane_completed_val);
+    }
+
+    VkResult submit_aux_cb_wait(VkQueue target_q) {
+        if (device_lost) return VK_ERROR_DEVICE_LOST;
+        if (!aux_fence && CreateFence) {
+            VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
+            CreateFence(dev, &fci, nullptr, &aux_fence);
+        }
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1u;
+        si.pCommandBuffers = &aux_cb;
+        VkResult sr = QueueSubmit(target_q, 1u, &si, aux_fence);
+        if (sr != VK_SUCCESS) {
+            stat_submit_fail++;
+            sync_faulted = true;
+            if (sr == VK_ERROR_DEVICE_LOST) device_lost = true;
+            return sr;
+        }
+        VkResult wr = VK_SUCCESS;
+        if (aux_fence && WaitForFences && ResetFences) {
+            wr = WaitForFences(dev, 1u, &aux_fence, VK_TRUE, 30000000000ull);
+            if (wr == VK_SUCCESS) ResetFences(dev, 1u, &aux_fence);
+        } else {
+            wr = QueueWaitIdle(target_q);
+        }
+        if (wr != VK_SUCCESS) {
+            stat_submit_fail++;
+            sync_faulted = true;
+            if (wr == VK_ERROR_DEVICE_LOST) device_lost = true;
+        }
+        return wr;
     }
 
     MqExecSlot acquire_mq_slot(uint8_t lane, size_t need_cbs) {
@@ -1542,6 +1649,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         if (device_lost) {
             pending_upds.clear(); pending_upd_bytes.clear();
             pending_copy_groups.clear(); pending_qresets.clear();
+            pending_upload_spans.clear();
             has_staging_in_batch = false; pending_war_lane_mask = 0u;
             return;
         }
@@ -1550,6 +1658,8 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         const uint64_t batch_staging_end = staging_head;
         has_staging_in_batch = false;
         pending_war_lane_mask = 0u;
+        std::vector<smrast::sync::IntervalHazardTracker::MemSpan> batch_spans;
+        batch_spans.swap(pending_upload_spans);
 
         MqExecSlot ms = acquire_mq_slot(3u, 1u);
         if (ms.cbs.empty()) return;
@@ -1567,8 +1677,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
             uint32_t wcnt = 0;
             if (war_sync) {
                 uint64_t war_req[3] = {0, 0, 0};
-                std::vector<smrast::sync::IntervalHazardTracker::MemSpan> spans;
-                hazard_tracker.query_war(spans, war_req);
+                hazard_tracker.query_war(batch_spans, war_req);
                 for (int l = 0; l < 3; ++l) {
                     const uint64_t rv = std::min(lane_resolved_val(static_cast<uint8_t>(l)), war_req[l]);
                     if (lane_done_sem[l] && rv > cand_waited[l]) {
@@ -1587,8 +1696,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
             uint32_t wcnt = 0;
             if (war_sync) {
                 uint64_t war_req[3] = {0, 0, 0};
-                std::vector<smrast::sync::IntervalHazardTracker::MemSpan> spans;
-                hazard_tracker.query_war(spans, war_req);
+                hazard_tracker.query_war(batch_spans, war_req);
                 for (int l = 0; l < 3; ++l) {
                     const uint64_t rv = std::min(lane_resolved_val(static_cast<uint8_t>(l)), war_req[l]);
                     if (lane_done_sem[l] && rv > cand_waited[l]) {
@@ -1635,6 +1743,8 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         const uint64_t batch_staging_end = staging_head;
         has_staging_in_batch = false;
         pending_war_lane_mask = 0u;
+        std::vector<smrast::sync::IntervalHazardTracker::MemSpan> batch_spans;
+        batch_spans.swap(pending_upload_spans);
         MqExecSlot ms = acquire_mq_slot(3u, 1u);
         if (ms.cbs.empty()) return;
         VkCommandBuffer cb = ms.cbs[0];
@@ -1651,8 +1761,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
             uint32_t wcnt = 0;
             if (war_sync) {
                 uint64_t war_req[3] = {0, 0, 0};
-                std::vector<smrast::sync::IntervalHazardTracker::MemSpan> spans;
-                hazard_tracker.query_war(spans, war_req);
+                hazard_tracker.query_war(batch_spans, war_req);
                 for (int l = 0; l < 3; ++l) {
                     const uint64_t rv = std::min(lane_resolved_val(static_cast<uint8_t>(l)), war_req[l]);
                     if (lane_done_sem[l] && rv > cand_waited[l]) {
@@ -1671,8 +1780,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
             uint32_t wcnt = 0;
             if (war_sync) {
                 uint64_t war_req[3] = {0, 0, 0};
-                std::vector<smrast::sync::IntervalHazardTracker::MemSpan> spans;
-                hazard_tracker.query_war(spans, war_req);
+                hazard_tracker.query_war(batch_spans, war_req);
                 for (int l = 0; l < 3; ++l) {
                     const uint64_t rv = std::min(lane_resolved_val(static_cast<uint8_t>(l)), war_req[l]);
                     if (lane_done_sem[l] && rv > cand_waited[l]) {
@@ -1713,28 +1821,39 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         FrameSlot& sl = slots[s];
         bool proven_complete = true;
         if (mq_present_inflight[s] && !device_lost && mq_present_fences[s]) {
-            auto wt0 = std::chrono::steady_clock::now();
-            VkResult wr = WaitForFences(dev, 1, &mq_present_fences[s], VK_TRUE, UINT64_MAX);
-            prof_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wt0).count();
-            if (wr != VK_SUCCESS) {
-                stat_submit_fail++;
-                sync_faulted = true;
-                proven_complete = false;
-                fprintf(stderr, "[replay] ERROR: retire_slot(%zu) mq_present WaitForFences r=%d\n", s, (int)wr);
-                if (wr == VK_ERROR_DEVICE_LOST) device_lost = true;
-            } else {
-                ResetFences(dev, 1, &mq_present_fences[s]);
-                mq_present_inflight[s] = false;
-                if (!sl.destroys.empty()) {
-                    if (wait_resolved_mq_lanes() != VK_SUCCESS || dag_tracker.unresolved_count() > 0u) proven_complete = false;
+            if (mq_reorderer.pending_count() > 0u || dag_tracker.unresolved_count() > 0u) {
+                // Bounded non-blocking poll when cross-frame future producers are still pending
+                if (GetFenceStatus && GetFenceStatus(dev, mq_present_fences[s]) == VK_SUCCESS) {
+                    ResetFences(dev, 1, &mq_present_fences[s]);
+                    mq_present_inflight[s] = false;
                 } else {
-                    for (uint8_t l = 0; l < 4u; ++l) reap_mq_slot(l);
+                    proven_complete = false;
+                }
+                for (uint8_t l = 0; l < 4u; ++l) reap_mq_slot(l);
+            } else {
+                auto wt0 = std::chrono::steady_clock::now();
+                VkResult wr = WaitForFences(dev, 1, &mq_present_fences[s], VK_TRUE, 30000000000ull);
+                prof_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wt0).count();
+                if (wr != VK_SUCCESS) {
+                    stat_submit_fail++;
+                    sync_faulted = true;
+                    proven_complete = false;
+                    fprintf(stderr, "[replay] ERROR: retire_slot(%zu) mq_present WaitForFences r=%d\n", s, (int)wr);
+                    if (wr == VK_ERROR_DEVICE_LOST) device_lost = true;
+                } else {
+                    ResetFences(dev, 1, &mq_present_fences[s]);
+                    mq_present_inflight[s] = false;
+                    if (!sl.destroys.empty()) {
+                        if (wait_resolved_mq_lanes() != VK_SUCCESS || dag_tracker.unresolved_count() > 0u) proven_complete = false;
+                    } else {
+                        for (uint8_t l = 0; l < 4u; ++l) reap_mq_slot(l);
+                    }
                 }
             }
         }
         if (sl.in_flight && !device_lost) {
             auto wt0 = std::chrono::steady_clock::now();
-            VkResult wr = WaitForFences(dev, 1, &sl.fence, VK_TRUE, UINT64_MAX);
+            VkResult wr = WaitForFences(dev, 1, &sl.fence, VK_TRUE, 30000000000ull);
             prof_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wt0).count();
             if (wr != VK_SUCCESS) {
                 stat_submit_fail++;
@@ -1868,6 +1987,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         }
         pending_upds.clear();
         pending_upd_bytes.clear();
+        pending_upload_spans.clear();
 
         // 3. Post-update barrier: make written bytes visible to ALL subsequent GPU commands
         VkMemoryBarrier post_mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
@@ -2160,6 +2280,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
                 }
                 has_staging_in_batch = true;
                 pending_war_lane_mask = 0x7u;
+                pending_upload_spans.push_back({mid, off, len});
                 stat_staging_copies++;
                 stat_staging_bytes += len;
                 return;
@@ -2185,6 +2306,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
             if (!bda_ranges.empty()) relocate_bda_bytes(dst_p, a_len);
             if (!sbt_remap.empty()) patch_sbt_handles(dst_p, a_len);
             pending_upds.push_back({alias, vec_off, (VkDeviceSize)a_off, (VkDeviceSize)a_len});
+            pending_upload_spans.push_back({mid, a_off, a_len});
             stat_staging_copies++;
             stat_staging_bytes += a_len;
             return;
@@ -3085,7 +3207,8 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
             ici.mipLevels = 1; ici.arrayLayers = 1;
             ici.samples = VK_SAMPLE_COUNT_1_BIT;
             ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-            ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
             ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
             if (CreateImage(dev, &ici, nullptr, &img) != VK_SUCCESS) return false;
             VkMemoryRequirements mr{}; GetImageMemoryRequirements(dev, img, &mr);
@@ -3104,10 +3227,119 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         return true;
     }
 
+    bool ensure_tap_gpu_reducer() {
+        if (tap_reduce_ready) {
+            if (tap_reduce_bound_asset_view != tap_asset_view || tap_reduce_bound_draw_view != tap_asset_draw_view) {
+                VkDescriptorImageInfo ii0{VK_NULL_HANDLE, tap_asset_view, VK_IMAGE_LAYOUT_GENERAL};
+                VkDescriptorImageInfo ii1{VK_NULL_HANDLE, tap_asset_draw_view, VK_IMAGE_LAYOUT_GENERAL};
+                VkWriteDescriptorSet ws[2]{};
+                ws[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, tap_reduce_ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii0, nullptr, nullptr};
+                ws[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, tap_reduce_ds, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii1, nullptr, nullptr};
+                UpdateDescriptorSets(dev, 2u, ws, 0u, nullptr);
+                tap_reduce_bound_asset_view = tap_asset_view;
+                tap_reduce_bound_draw_view = tap_asset_draw_view;
+            }
+            return true;
+        }
+        if (tap_reduce_tried) return false;
+        tap_reduce_tried = true;
+        if (!CreateComputePipelines || !CmdDispatch || !CmdPushConstants || !CmdBindDescriptorSets ||
+            !CreateDescriptorSetLayout || !CreateDescriptorPool || !AllocateDescriptorSets || !UpdateDescriptorSets) {
+            return false;
+        }
+        std::vector<uint8_t> spv_bytes;
+        const char* spv_candidates[] = {
+            "build/smrast_tap_reduce.comp.spv",
+            "./smrast_tap_reduce.comp.spv",
+            "/workspace/smrast_bucketA/build/smrast_tap_reduce.comp.spv"
+        };
+        for (const char* p : spv_candidates) {
+            FILE* f = fopen(p, "rb");
+            if (!f) continue;
+            fseek(f, 0, SEEK_END);
+            long sz = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            if (sz > 0 && (sz % 4L) == 0L) {
+                spv_bytes.resize((size_t)sz);
+                if (fread(spv_bytes.data(), 1, (size_t)sz, f) != (size_t)sz) spv_bytes.clear();
+            }
+            fclose(f);
+            if (!spv_bytes.empty()) break;
+        }
+        if (spv_bytes.empty()) return false;
+
+        VkShaderModule mod = VK_NULL_HANDLE;
+        VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
+            spv_bytes.size(), reinterpret_cast<const uint32_t*>(spv_bytes.data())};
+        if (CreateShaderModule(dev, &smci, nullptr, &mod) != VK_SUCCESS || !mod) return false;
+
+        VkDescriptorSetLayoutBinding bds[3]{};
+        bds[0] = {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        bds[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        bds[2] = {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 3, bds};
+        if (CreateDescriptorSetLayout(dev, &dslci, nullptr, &tap_reduce_dsl) != VK_SUCCESS) {
+            if (DestroyShaderModule) DestroyShaderModule(dev, mod, nullptr);
+            return false;
+        }
+        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 8u};
+        VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &tap_reduce_dsl, 1, &pcr};
+        if (CreatePipelineLayout(dev, &plci, nullptr, &tap_reduce_pl) != VK_SUCCESS) {
+            if (DestroyShaderModule) DestroyShaderModule(dev, mod, nullptr);
+            return false;
+        }
+        VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        cpci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", nullptr};
+        cpci.layout = tap_reduce_pl;
+        VkResult pr = CreateComputePipelines(dev, VK_NULL_HANDLE, 1u, &cpci, nullptr, &tap_reduce_pipe);
+        if (DestroyShaderModule) DestroyShaderModule(dev, mod, nullptr);
+        if (pr != VK_SUCCESS || !tap_reduce_pipe) return false;
+
+        const VkDeviceSize buf_sz = sizeof(TapReduceHeader) + (VkDeviceSize)kTapReduceSlots * sizeof(TapReduceEntry);
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, buf_sz,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+        if (CreateBuffer(dev, &bci, nullptr, &tap_reduce_buf) != VK_SUCCESS) return false;
+        VkMemoryRequirements mr{};
+        GetBufferMemoryRequirements(dev, tap_reduce_buf, &mr);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size,
+            find_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+        if (AllocateMemory(dev, &mai, nullptr, &tap_reduce_mem) != VK_SUCCESS) return false;
+        if (BindBufferMemory(dev, tap_reduce_buf, tap_reduce_mem, 0) != VK_SUCCESS) return false;
+        void* mp = nullptr;
+        if (MapMemory(dev, tap_reduce_mem, 0, buf_sz, 0, &mp) != VK_SUCCESS || !mp) return false;
+        tap_reduce_ptr = reinterpret_cast<uint8_t*>(mp);
+
+        VkDescriptorPoolSize psz[2] = {
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2u},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u}
+        };
+        VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1u, 2u, psz};
+        if (CreateDescriptorPool(dev, &dpci, nullptr, &tap_reduce_dp) != VK_SUCCESS) return false;
+        VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, tap_reduce_dp, 1u, &tap_reduce_dsl};
+        if (AllocateDescriptorSets(dev, &dsai, &tap_reduce_ds) != VK_SUCCESS) return false;
+
+        VkDescriptorImageInfo ii0{VK_NULL_HANDLE, tap_asset_view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo ii1{VK_NULL_HANDLE, tap_asset_draw_view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorBufferInfo bi2{tap_reduce_buf, 0, buf_sz};
+        VkWriteDescriptorSet ws[3]{};
+        ws[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, tap_reduce_ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii0, nullptr, nullptr};
+        ws[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, tap_reduce_ds, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii1, nullptr, nullptr};
+        ws[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, tap_reduce_ds, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bi2, nullptr};
+        UpdateDescriptorSets(dev, 3u, ws, 0u, nullptr);
+        tap_reduce_bound_asset_view = tap_asset_view;
+        tap_reduce_bound_draw_view = tap_asset_draw_view;
+        tap_reduce_ready = true;
+        return true;
+    }
+
     VkPipeline get_or_create_inline_asset_pipe(uint64_t pipe_id, const VkFormat* col_fmts, uint32_t nc,
                                                VkFormat depth_fmt, VkFormat stencil_fmt) {
-        uint64_t key = pipe_id ^ ((uint64_t)nc * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)depth_fmt << 16u);
-        for (uint32_t i = 0; i < nc; ++i) key ^= ((uint64_t)col_fmts[i] << ((i & 3u) * 12u)) * 0xBF58476D1CE4E5B9ull;
+        TapAssetPipeKey key{};
+        key.pipe_id = pipe_id;
+        key.nc = nc;
+        key.depth_fmt = depth_fmt;
+        key.stencil_fmt = stencil_fmt;
+        for (uint32_t i = 0; i < nc && i < 8u; ++i) key.col_fmts[i] = col_fmts[i];
         auto it = tap_asset_pipes.find(key);
         if (it != tap_asset_pipes.end()) return it->second;
         auto sit = tap_saved_gfx_pipes.find(pipe_id);
@@ -3395,19 +3627,27 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     }
 
     uint32_t taint_resolve_raw_buf_asset(uint64_t bid, uint64_t off, uint64_t rng) {
-        if (!bid || asset_index.empty()) return 0u;
+        if (!bid || (asset_index.empty() && !smas02_index.is_open())) return 0u;
         const uint64_t ver = get_buf_content_ver(bid);
-        const uint64_t ck = (bid * 0x9E3779B97F4A7C15ull) ^ (off * 0xBF58476D1CE4E5B9ull) ^
-                            (rng * 0x94D049BB133111EBull) ^ (ver * 0x517CC1B727220A95ull);
+        const RawBufCacheKey ck{bid, off, rng, ver};
         auto cit = taint_raw_buf_cache.find(ck);
         if (cit != taint_raw_buf_cache.end()) return cit->second;
         size_t avail = 0u;
         const uint8_t* sp = get_buf_cpu_bytes(bid, avail);
         if (!sp || off >= avail) return 0u; // Do not cache misses before COPY_BUF uploads data
-        uint64_t eff_rng = (rng == VK_WHOLE_SIZE || rng == 0ull) ? (avail - off) : rng;
-        if (eff_rng < 64ull || off + eff_rng > avail) return 0u;
-        const uint64_t h = sm_asset_hash_raw_buf(sp + off, (size_t)eff_rng);
-        const uint32_t aid = lookup_ib_asset_o1(h);
+        // Clamp VK_WHOLE_SIZE to the VkBuffer logical size (Section 4.3.G)
+        auto bsit = buf_sizes.find(bid);
+        const uint64_t logical_lim = (bsit != buf_sizes.end()) ? std::min<uint64_t>(avail, bsit->second) : static_cast<uint64_t>(avail);
+        if (off >= logical_lim) return 0u;
+        uint64_t eff_rng = (rng == VK_WHOLE_SIZE || rng == 0ull) ? (logical_lim - off) : rng;
+        if (eff_rng < 16ull || eff_rng > logical_lim - off) return 0u;
+        const uint64_t h = sm_asset_hash_raw_buf(sp + off, static_cast<size_t>(eff_rng));
+        uint32_t aid = 0u;
+        if (smas02_index.is_open()) {
+            const auto r = smas02_index.lookup(h, SmAssetFingerprintKind::RawBufV1);
+            if (r.found && r.cand_count == 1u && r.first_asset_id != 0u) aid = r.first_asset_id;
+        }
+        if (aid == 0u && !asset_index.empty()) aid = asset_index.lookup_ib(h);
         taint_raw_buf_cache[ck] = aid;
         return aid;
     }
@@ -3710,11 +3950,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
             BeginCommandBuffer(aux_cb, &bi);
             emit_taint_clears(aux_cb);
             EndCommandBuffer(aux_cb);
-            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-            si.commandBufferCount = 1u;
-            si.pCommandBuffers = &aux_cb;
-            QueueSubmit(q_slots[0], 1, &si, VK_NULL_HANDLE);
-            QueueWaitIdle(q_slots[0]);
+            (void)submit_aux_cb_wait(q_slots[0]);
         }
     }
 
@@ -7028,6 +7264,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
                 dag_tracker.on_submit(lane, cand_lane_val, dag_w, dag_s);
                 hazard_tracker.record_opaque_read(lane, cand_lane_val);
             }
+            ms.lane_seq = cand_lane_val;
             mq_inflight[lane].push_back(std::move(ms));
         } else {
             stat_submit_fail++;
@@ -7714,20 +7951,54 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
                 }
             }
             if (ensure_readback(total_rb_bytes)) {
+                const bool run_gpu_reduce = ensure_tap_gpu_reducer() && tap_reduce_ptr != nullptr;
                 auto record_asset_rb = [&](VkCommandBuffer cbuf) {
                     VkImageMemoryBarrier bs[2]{};
                     VkImage ims[2] = {tap_asset_img, tap_asset_draw_img};
-                    for (uint32_t i = 0; i < 2u; ++i) {
-                        bs[i] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
-                            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, ims[i],
-                            {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+                    if (run_gpu_reduce) {
+                        for (uint32_t i = 0; i < 2u; ++i) {
+                            bs[i] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+                                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, ims[i],
+                                {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+                        }
+                        // Zero header (16B) and fill entries with 0xFFFFFFFF (empty sentinel)
+                        CmdFillBuffer(cbuf, tap_reduce_buf, 0, 12ull, 0u);
+                        CmdFillBuffer(cbuf, tap_reduce_buf, 12ull, 4ull, kTapReduceSlots - 1u);
+                        CmdFillBuffer(cbuf, tap_reduce_buf, sizeof(TapReduceHeader),
+                                      (VkDeviceSize)kTapReduceSlots * sizeof(TapReduceEntry), 0xFFFFFFFFu);
+                        VkMemoryBarrier rmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+                        CmdPipelineBarrier(cbuf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                           0, 1u, &rmb, 0, nullptr, 2u, bs);
+                        CmdBindPipeline(cbuf, VK_PIPELINE_BIND_POINT_COMPUTE, tap_reduce_pipe);
+                        CmdBindDescriptorSets(cbuf, VK_PIPELINE_BIND_POINT_COMPUTE, tap_reduce_pl, 0u, 1u, &tap_reduce_ds, 0u, nullptr);
+                        uint32_t pc[2] = {tap_asset_w, tap_asset_h};
+                        CmdPushConstants(cbuf, tap_reduce_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0u, 8u, pc);
+                        CmdDispatch(cbuf, (tap_asset_w + 15u) / 16u, (tap_asset_h + 15u) / 16u, 1u);
+                        for (uint32_t i = 0; i < 2u; ++i) {
+                            bs[i] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+                                VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, ims[i],
+                                {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+                        }
+                    } else {
+                        for (uint32_t i = 0; i < 2u; ++i) {
+                            bs[i] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+                                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, ims[i],
+                                {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+                        }
                     }
                     VkMemoryBarrier tmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                        VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
-                    const bool need_buf_bar = (!rt_copies.empty() || !ib_miss_copies.empty());
-                    CmdPipelineBarrier(cbuf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_READ_BIT};
+                    const bool need_buf_bar = (run_gpu_reduce || !rt_copies.empty() || !ib_miss_copies.empty());
+                    CmdPipelineBarrier(cbuf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
                                        0, need_buf_bar ? 1u : 0u, need_buf_bar ? &tmb : nullptr, 0, nullptr, 2, bs);
                     VkBufferImageCopy r0{};
                     r0.bufferOffset = 0;
@@ -7778,13 +8049,17 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
                     BeginCommandBuffer(aux_cb, &bi);
                     record_asset_rb(aux_cb);
                     EndCommandBuffer(aux_cb);
-                    VkSubmitInfo rsi{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-                    rsi.commandBufferCount = 1;
-                    rsi.pCommandBuffers = &aux_cb;
-                    QueueSubmit(q_slots[0], 1, &rsi, VK_NULL_HANDLE);
-                    QueueWaitIdle(q_slots[0]);
+                    if (submit_aux_cb_wait(q_slots[0]) != VK_SUCCESS) rb_ok = false;
                 }
                 if (!rb_ok) return;
+                uint32_t gpu_red_cov = 0u, gpu_red_uniq = 0u, gpu_red_ovf = 0u;
+                if (run_gpu_reduce && tap_reduce_ptr) {
+                    TapReduceHeader rh{};
+                    std::memcpy(&rh, tap_reduce_ptr, sizeof(rh));
+                    gpu_red_cov = rh.total_covered_px;
+                    gpu_red_uniq = rh.unique_entry_count;
+                    gpu_red_ovf = rh.table_overflow_px;
+                }
 
                 // Hash newly readback IB slices once and permanently populate O(1) ib_slice_cache
                 if (!ib_miss_copies.empty()) {
@@ -7968,8 +8243,17 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
                     man.metrics.unique_candidate_pixels = astats.smas_hit_px;
                     man.metrics.verified_asset_pixels = astats.smas_hit_px;
                     man.metrics.verified_group_pixels = astats.smas_hit_px;
+                    man.metrics.ambiguous_pixels = astats.ambiguous_px;
                     man.metrics.dynamic_gpu_rt_pixels = astats.gpu_rt_px;
                     man.metrics.unaccounted_pixels = astats.unaccounted_px;
+                    {
+                        snprintf(bpath, sizeof(bpath), "%s/f%06llu_provenance_r8ui.bin", tap_dir.c_str(), (unsigned long long)fid);
+                        SmReplayTapFileHeader phdr{SM_REPLAY_TAP_MAGIC, fid, 0u, SM_REPLAY_TAP_ATT_MASK,
+                            tap_asset_w, tap_asset_h, (uint32_t)VK_FORMAT_R8_UINT, 1u};
+                        std::vector<uint8_t> hbytes(sizeof(phdr));
+                        std::memcpy(hbytes.data(), &phdr, sizeof(phdr));
+                        tap_writer.enqueue_atomic_binary(bpath, std::move(hbytes), std::vector<uint8_t>(pixel_prov_u8));
+                    }
                     char fn_buf[128];
                     snprintf(fn_buf, sizeof(fn_buf), "f%06llu_asset_id_fmt110.bin", (unsigned long long)fid);
                     man.planes.push_back({"asset_id", fn_buf, "VK_FORMAT_R64_UINT", tap_asset_w, tap_asset_h,
@@ -7979,13 +8263,17 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
                     snprintf(fn_buf, sizeof(fn_buf), "f%06llu_gbuf_drawid_fmt98.bin", (unsigned long long)fid);
                     man.planes.push_back({"draw_id", fn_buf, "VK_FORMAT_R32_UINT", tap_asset_w, tap_asset_h,
                                           smrast::common::EvidenceClass::VerifiedNativeReference});
+                    snprintf(fn_buf, sizeof(fn_buf), "f%06llu_provenance_r8ui.bin", (unsigned long long)fid);
+                    man.planes.push_back({"provenance", fn_buf, "VK_FORMAT_R8_UINT", tap_asset_w, tap_asset_h,
+                                          smrast::common::EvidenceClass::VerifiedNativeReference});
                     snprintf(bpath, sizeof(bpath), "%s/f%06llu_manifest.json", tap_dir.c_str(), (unsigned long long)fid);
                     tap_writer.enqueue_atomic_text(bpath, smrast::tap::format_tap_frame_manifest_json(man));
                 }
-                printf("[smrast_replay --tap] Asset-MRT f%06llu: covered=%zu tex_res=%zu smas=%zu (geom=%zu rt_inh=%zu) static_hash=%zu gpu_rt=%zu unaccounted=%zu (static_tot=%zu, uniq_assets=%zu, uniq_imgs=%zu, ib_miss=%zu, rps=%u, draws=%llu, pipes=%llu/%llu)\n",
+                printf("[smrast_replay --tap] Asset-MRT f%06llu: covered=%zu tex_res=%zu smas=%zu (geom=%zu rt_inh=%zu) static_hash=%zu gpu_rt=%zu unaccounted=%zu (static_tot=%zu, uniq_assets=%zu, uniq_imgs=%zu, ib_miss=%zu, gpu_red=%u/%u/ovf%u, rps=%u, draws=%llu, pipes=%llu/%llu)\n",
                        (unsigned long long)fid, astats.covered_px, astats.tex_resolved_px,
                        astats.smas_hit_px, astats.geom_hit_px, astats.rt_inherited_px, astats.static_hash_px, astats.gpu_rt_px, astats.unaccounted_px,
                        total_static, astats.unique_assets, astats.unique_imgs, ib_miss_copies.size(),
+                       gpu_red_cov, gpu_red_uniq, gpu_red_ovf,
                        tap_frame.inline_id_rps, (unsigned long long)tap_frame.inline_id_draws,
                        (unsigned long long)tap_frame.id_pipes_ok, (unsigned long long)tap_frame.id_pipes_fail);
                 if (astats.gpu_rt_px > 0u || astats.unaccounted_px > 0u) {
@@ -10168,6 +10456,18 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
                             if (my_lane_val > 0) {
                                 dag_tracker.on_submit(lane, my_lane_val, dag_waits, dag_sigs);
                             }
+                            if (mq_dynamic_reorder && !schedule_single_queue && !dag_sigs.empty()) {
+                                std::vector<smrast::sync::BufferedMqSubmit> ready_subs;
+                                for (const auto& sg : dag_sigs) {
+                                    mq_reorderer.on_host_signal(sg.sem_id, sg.value, ready_subs);
+                                }
+                                for (auto& rs : ready_subs) {
+                                    std::vector<const std::vector<uint8_t>*> ptrs;
+                                    ptrs.reserve(rs.cb_blobs.size());
+                                    for (const auto& b : rs.cb_blobs) ptrs.push_back(b.get());
+                                    submit_mq_batch(rs.qslot, rs.waits, ptrs, rs.sigs);
+                                }
+                            }
                         } else {
                             stat_sparse_fail++;
                             if (stat_sparse_fail <= 10) fprintf(stderr, "[replay] WARN: QueueBindSparse(mq) failed r=%d\n", (int)sr);
@@ -10314,6 +10614,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
                                             apply_span_to_shadow(grps[m].mid, sp.off, payload + p_off, sp.len, dst_p + p_off);
                                         }
                                         pcg.regions[s] = {ring_off + p_off, (VkDeviceSize)sp.off, (VkDeviceSize)sp.len};
+                                        pending_upload_spans.push_back({grps[m].mid, sp.off, sp.len});
                                         p_off += sp.len;
                                     }
                                     pending_copy_groups.push_back(std::move(pcg));
@@ -10409,19 +10710,22 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
             // init.smcl: drain once so all init heaps/images/uploads are 100% ready before Frame 1
             drain_all_gpu();
         } else if (seen_mq) {
-            // Multi-queue v4.1: signal a per-frame fence on q_slots[0] (Gfx/Present queue) — NEVER DeviceWaitIdle!
+            // Multi-queue v4.1+: flush pending uploads and reap completed MQ slots without blocking cross-frame producers!
             flush_mq_uploads();
-            if (!device_lost && mq_present_fences[cur_slot]) {
+            const bool has_cross_frame_pending = (mq_reorderer.pending_count() > 0u || dag_tracker.unresolved_count() > 0u);
+            if (!device_lost && mq_present_fences[cur_slot] && !mq_present_inflight[cur_slot] && !has_cross_frame_pending) {
                 VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
                 VkResult sr = QueueSubmit(q_slots[0], 1, &si, mq_present_fences[cur_slot]);
                 if (sr == VK_SUCCESS) mq_present_inflight[cur_slot] = true;
                 else if (sr == VK_ERROR_DEVICE_LOST) device_lost = true;
             }
             const char* env_sync_frame = getenv("SMRAST_MQ_SYNC_FRAME");
-            bool mq_sync_frame = (env_sync_frame != nullptr) ? (atoi(env_sync_frame) != 0) : !seen_compiled_hint;
-            if (mq_sync_frame) {
+            bool mq_sync_frame = (env_sync_frame != nullptr) ? (atoi(env_sync_frame) != 0) : (!seen_compiled_hint && !has_cross_frame_pending);
+            if (mq_sync_frame && !has_cross_frame_pending) {
                 stat_drain_frame++;
                 retire_slot(cur_slot);
+            } else {
+                for (uint8_t l = 0; l < 4u; ++l) reap_mq_slot(l);
             }
         } else {
             // Normal legacy v4.0 single-queue frame: submit remaining CBs with this slot's fence;
@@ -10678,6 +10982,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
+        size_t init_ci = 0;
         for (const auto& icfn : init_chunk_files) {
             std::vector<uint8_t> ipkt;
             std::string ipath = dir + "/" + icfn;
@@ -10694,6 +10999,13 @@ int main(int argc, char** argv) {
             if (!eng.exec_stream(ic, pool_dir, zstd, "", 0, rendered)) {
                 fprintf(stderr, "[smrast_replay] ERROR: failed replaying %s\n", ipath.c_str());
                 return 2;
+            }
+            init_ci++;
+            if (init_ci == 1 || (init_ci % 10u) == 0u || init_ci == init_chunk_files.size()) {
+                printf("[smrast_replay --init] chunk %zu/%zu (%s): mq=%llu pending_reord=%zu unres=%zu\n",
+                       init_ci, init_chunk_files.size(), icfn.c_str(),
+                       (unsigned long long)eng.stat_mq_submits, eng.mq_reorderer.pending_count(), eng.dag_tracker.unresolved_count());
+                fflush(stdout);
             }
         }
         printf("[smrast_replay --render] Reconstructed init objects (init_chunks=%zu): mems=%zu bufs=%zu imgs=%zu views=%zu mods=%zu pipes=%zu dss=%zu\n",

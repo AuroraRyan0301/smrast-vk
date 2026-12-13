@@ -7,7 +7,7 @@
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
-layout(set = 0, binding = 0, r32ui) uniform readonly uimage2D uAssetImg;
+layout(set = 0, binding = 0, rgba32ui) uniform readonly uimage2D uAssetImg;
 layout(set = 0, binding = 1, rgba8) uniform readonly image2D  uDrawIdImg;
 
 struct TapReduceEntry {

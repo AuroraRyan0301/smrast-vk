@@ -11,6 +11,45 @@
 
 namespace smrast::tap {
 
+// Multi-source Provenance State (Section 11.2 / 11.4)
+enum class ProvenanceState : uint8_t {
+    Empty       = 0,
+    Unique      = 1,
+    Multiple    = 2,
+    Generated   = 3,
+    Unsupported = 4,
+};
+
+struct VisibilityObservationPlan {
+    uint64_t frame_id = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::string out_dir;
+};
+
+// Unified HW Vulkan + SW SmRast VisibilityProvider contract (Section 12.1 / P1-08)
+class IVisibilityProvider {
+public:
+    virtual ~IVisibilityProvider() = default;
+    virtual const char* backend_name() const noexcept = 0;
+    virtual bool supports_inline_mrt() const noexcept = 0;
+    virtual bool supports_native_visbuf() const noexcept = 0;
+};
+
+class HardwareMrtVisibilityProvider final : public IVisibilityProvider {
+public:
+    const char* backend_name() const noexcept override { return "hw_vulkan"; }
+    bool supports_inline_mrt() const noexcept override { return true; }
+    bool supports_native_visbuf() const noexcept override { return false; }
+};
+
+class SoftwareRasterVisibilityProvider final : public IVisibilityProvider {
+public:
+    const char* backend_name() const noexcept override { return "sw_smrast"; }
+    bool supports_inline_mrt() const noexcept override { return false; }
+    bool supports_native_visbuf() const noexcept override { return true; }
+};
+
 struct VisibilityQualityMetrics {
     uint64_t total_pixels = 0;
     uint64_t background_or_sky_pixels = 0;

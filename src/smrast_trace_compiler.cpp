@@ -643,6 +643,8 @@ struct TraceCompileState {
     std::unordered_map<uint64_t, uint8_t> sem_types;
     std::unordered_set<uint64_t> gpu_writable_bufs;
     std::unordered_set<uint64_t> gpu_writable_mems;
+    std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> buf_to_mem; // buf_id -> (mem_id, mem_off)
+    uint64_t submits_unflattened = 0;
 
     // Cache of Bank-1 rewritten CB hashes: orig cb_key -> {new_h0, new_h1, raw_len}
     struct RewrittenCb { uint64_t h0; uint64_t h1; uint32_t raw_len; };
@@ -862,7 +864,8 @@ struct TraceCompileState {
                     break;
                 }
                 case SMCL_OP_BIND_BUF_MEM: {
-                    uint64_t bid = c.u64(), mid = c.u64(); (void)c.u64();
+                    uint64_t bid = c.u64(), mid = c.u64(), moff = c.u64();
+                    buf_to_mem[bid] = {mid, moff};
                     if (gpu_writable_bufs.count(bid) != 0u) gpu_writable_mems.insert(mid);
                     out_has_lifecycle = true;
                     append_raw(out, c.p + op_start, c.off - op_start);
@@ -1373,19 +1376,70 @@ struct TraceCompileState {
                         sigs[i].sem_id = c.u64(); sigs[i].value = c.u64(); sigs[i].stage_mask = c.u64(); sigs[i].is_timeline = c.u8();
                     }
                     submits_in++;
-                    active_lanes_since_upload |= static_cast<uint8_t>(1u << (qslot < 3u ? qslot : 0u));
-                    for (const auto& s : sigs) {
-                        if (s.is_timeline) {
-                            auto& cur_v = sem_values[s.sem_id];
-                            if (s.value > cur_v) cur_v = s.value;
+                    bool all_waits_satisfied = true;
+                    for (const auto& w : waits) {
+                        if (!w.is_timeline) { all_waits_satisfied = false; break; }
+                        auto vit = sem_values.find(w.sem_id);
+                        if (vit == sem_values.end() || vit->second < w.value) { all_waits_satisfied = false; break; }
+                    }
+                    if (all_waits_satisfied) {
+                        for (const auto& s : sigs) {
+                            if (s.is_timeline) {
+                                auto& cur_v = sem_values[s.sem_id];
+                                if (s.value > cur_v) cur_v = s.value;
+                            }
                         }
+                    }
+                    const bool do_flatten = (opts.flatten_single_queue && all_waits_satisfied);
+                    if (opts.flatten_single_queue && !do_flatten) submits_unflattened++;
+                    if (do_flatten && !waits.empty()) {
+                        static std::vector<uint8_t> bar_cb_v2 = []() {
+                            std::vector<uint8_t> b;
+                            b.reserve(160u);
+                            append_u32(b, 1u);
+                            append_u8(b, static_cast<uint8_t>(SmSecCmd::BARRIER));
+                            uint32_t u[8] = {VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0u, 1u, 0u, 0u, 1u, 0u};
+                            int32_t  i4[4] = {};
+                            float    f4[4] = {};
+                            uint64_t h4[4] = {};
+                            uint64_t o2[2] = {};
+                            append_raw(b, reinterpret_cast<const uint8_t*>(u), sizeof(u));
+                            append_raw(b, reinterpret_cast<const uint8_t*>(i4), sizeof(i4));
+                            append_raw(b, reinterpret_cast<const uint8_t*>(f4), sizeof(f4));
+                            append_raw(b, reinterpret_cast<const uint8_t*>(h4), sizeof(h4));
+                            append_raw(b, reinterpret_cast<const uint8_t*>(o2), sizeof(o2));
+                            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+                            append_u32(b, static_cast<uint32_t>(sizeof(mb)));
+                            append_raw(b, reinterpret_cast<const uint8_t*>(&mb), sizeof(mb));
+                            append_u32(b, 0u);
+                            return b;
+                        }();
+                        const Hash128 bh = hash128_bytes(bar_cb_v2.data(), bar_cb_v2.size());
+                        char bpath[512];
+                        snprintf(bpath, sizeof(bpath), "%s/%016llx%016llx.cb.zst",
+                                 pool_compiled_dir.c_str(), (unsigned long long)bh.h0, (unsigned long long)bh.h1);
+                        struct stat bst{};
+                        if (stat(bpath, &bst) != 0) {
+                            mkdir(pool_compiled_dir.c_str(), 0755);
+                            zstd.write_zst_file(bpath, bar_cb_v2, opts.zstd_level);
+                        }
+                        cbs.insert(cbs.begin(), {bh.h0, bh.h1, static_cast<uint32_t>(bar_cb_v2.size())});
+                        cc = static_cast<uint32_t>(cbs.size());
                     }
                     append_u8(out, SMCL_OP_SUBMIT_MQ_V2);
                     append_u64(out, submit_id); append_u64(out, queue_id);
-                    append_u8(out, qslot); append_u8(out, flags);
-                    append_u32(out, wc);
-                    for (const auto& w : waits) {
-                        append_u64(out, w.sem_id); append_u64(out, w.value); append_u64(out, w.stage_mask); append_u8(out, w.is_timeline);
+                    append_u8(out, do_flatten ? 0u : qslot); append_u8(out, flags);
+                    if (do_flatten) {
+                        append_u32(out, 0u);
+                        active_lanes_since_upload |= 0x1u;
+                        submits_flattened++;
+                    } else {
+                        append_u32(out, wc);
+                        for (const auto& w : waits) {
+                            append_u64(out, w.sem_id); append_u64(out, w.value); append_u64(out, w.stage_mask); append_u8(out, w.is_timeline);
+                        }
+                        active_lanes_since_upload |= static_cast<uint8_t>(1u << (qslot < 3u ? qslot : 0u));
                     }
                     append_u32(out, cc);
                     for (const auto& cb : cbs) {
@@ -1434,6 +1488,7 @@ struct TraceCompileState {
                     }
 
                     const bool do_flatten = (opts.flatten_single_queue && all_waits_satisfied);
+                    if (opts.flatten_single_queue && !do_flatten) submits_unflattened++;
                     if (do_flatten && !waits.empty()) {
                         // Prepend an explicit full-memory barrier CB (stored once in pool_compiled) before collapsed cross-queue edge (P0-06)
                         static std::vector<uint8_t> bar_cb = []() {
@@ -1490,9 +1545,10 @@ struct TraceCompileState {
                 }
                 case SMCL_OP_QUEUE_BIND_SPARSE: {
                     flush_all_pending(out, true);
+                    for (uint64_t mid : gpu_writable_mems) mem_opt.invalidate_all_gpu_writes(mid);
                     uint32_t ic = c.u32();
                     for (uint32_t i = 0; i < ic && c.ok; ++i) {
-                        uint32_t bbc = c.u32(); for (uint32_t j = 0; j < bbc && c.ok; ++j) { (void)c.u64(); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * 36u); }
+                        uint32_t bbc = c.u32(); for (uint32_t j = 0; j < bbc && c.ok; ++j) { uint64_t bid = c.u64(); auto bmit = buf_to_mem.find(bid); if (bmit != buf_to_mem.end()) mem_opt.invalidate_all_gpu_writes(bmit->second.first); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * 36u); }
                         uint32_t ioc = c.u32(); for (uint32_t j = 0; j < ioc && c.ok; ++j) { (void)c.u64(); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * 36u); }
                         uint32_t ibc = c.u32(); for (uint32_t j = 0; j < ibc && c.ok; ++j) { (void)c.u64(); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * (sizeof(VkImageSubresource) + sizeof(VkOffset3D) + sizeof(VkExtent3D) + 20u)); }
                     }
@@ -1503,6 +1559,7 @@ struct TraceCompileState {
                 }
                 case SMCL_OP_BIND_SPARSE_MQ: {
                     flush_all_pending(out, true);
+                    for (uint64_t mid : gpu_writable_mems) mem_opt.invalidate_all_gpu_writes(mid);
                     uint8_t qslot = c.u8();
                     uint32_t wc = c.u32();
                     bool all_waits_satisfied = true;
@@ -1526,7 +1583,7 @@ struct TraceCompileState {
                     const size_t payload_start = c.off;
                     uint32_t ic = c.u32();
                     for (uint32_t i = 0; i < ic && c.ok; ++i) {
-                        uint32_t bbc = c.u32(); for (uint32_t j = 0; j < bbc && c.ok; ++j) { (void)c.u64(); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * 36u); }
+                        uint32_t bbc = c.u32(); for (uint32_t j = 0; j < bbc && c.ok; ++j) { uint64_t bid = c.u64(); auto bmit = buf_to_mem.find(bid); if (bmit != buf_to_mem.end()) mem_opt.invalidate_all_gpu_writes(bmit->second.first); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * 36u); }
                         uint32_t ioc = c.u32(); for (uint32_t j = 0; j < ioc && c.ok; ++j) { (void)c.u64(); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * 36u); }
                         uint32_t ibc = c.u32(); for (uint32_t j = 0; j < ibc && c.ok; ++j) { (void)c.u64(); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * (sizeof(VkImageSubresource) + sizeof(VkOffset3D) + sizeof(VkExtent3D) + 20u)); }
                     }
@@ -1540,6 +1597,7 @@ struct TraceCompileState {
                         append_raw(out, c.p + payload_start, c.off - payload_start);
                         active_lanes_since_upload |= 0x1u;
                     } else {
+                        if (opts.flatten_single_queue) submits_unflattened++;
                         uint8_t lane = (qslot < 3u) ? qslot : 0u;
                         active_lanes_since_upload |= static_cast<uint8_t>(1u << lane);
                         append_raw(out, c.p + op_start, c.off - op_start);
@@ -1569,7 +1627,23 @@ struct TraceCompileState {
                     c.bytes(8);
                     break;
                 }
-                case SMCL_OP_COPY_BUF: { (void)c.u64(); (void)c.u64(); uint32_t rc = c.u32(); c.bytes(static_cast<size_t>(rc) * 24u); append_raw(out, c.p + op_start, c.off - op_start); break; }
+                case SMCL_OP_COPY_BUF: {
+                    flush_all_pending(out, true);
+                    (void)c.u64();
+                    uint64_t dst_bid = c.u64();
+                    uint32_t rc = c.u32();
+                    auto bmit = buf_to_mem.find(dst_bid);
+                    for (uint32_t ri = 0; ri < rc && c.ok; ++ri) {
+                        (void)c.u64();
+                        uint64_t dst_off = c.u64();
+                        uint64_t sz = c.u64();
+                        if (bmit != buf_to_mem.end()) {
+                            mem_opt.invalidate_gpu_write(bmit->second.first, bmit->second.second + dst_off, sz);
+                        }
+                    }
+                    append_raw(out, c.p + op_start, c.off - op_start);
+                    break;
+                }
                 case SMCL_OP_COPY_BUF_TO_IMG: { (void)c.u64(); (void)c.u64(); uint32_t rc = c.u32(); c.bytes(static_cast<size_t>(rc) * 20u); append_raw(out, c.p + op_start, c.off - op_start); break; }
                 case SMCL_OP_BEGIN_RENDERING: c.bytes(12); append_raw(out, c.p + op_start, c.off - op_start); break;
                 case SMCL_OP_END_RENDERING: append_raw(out, c.p + op_start, c.off - op_start); break;
@@ -1886,5 +1960,10 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
     out_stats.submits_in = st.submits_in;
     out_stats.submits_flattened = st.submits_flattened;
     out_stats.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (opts.flatten_single_queue && st.submits_unflattened > 0u) {
+        fprintf(stderr, "[smrast_trace_compile] ERROR: --flatten-single-queue fail-closed: %llu submits could not be flattened cleanly\n",
+                (unsigned long long)st.submits_unflattened);
+        return false;
+    }
     return true;
 }

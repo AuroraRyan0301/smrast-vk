@@ -138,10 +138,23 @@ enum SmClDestroyKind : uint8_t {
     SMCL_DESTROY_SEM      = 15,
 };
 
+// Explicit CaptureSession lifecycle state (Section 7.2)
+enum class SmCaptureSessionState : uint8_t {
+    Uninitialized = 0,
+    Initializing  = 1,
+    Recording     = 2,
+    Sealing       = 3,
+    Flushing      = 4,
+    Closed        = 5,
+    Failed        = 6,
+};
+
 // Lifecycle
 void sm_calllog_init_env();
 void sm_calllog_shutdown();
 bool sm_calllog_is_recording();
+SmCaptureSessionState sm_calllog_session_state();
+uint64_t sm_calllog_capture_errors();
 uint64_t sm_calllog_next_frame_id();
 bool sm_calllog_should_dump_live_frame(uint64_t mono_fid, std::string& out_path);
 std::string sm_calllog_get_dir();
