@@ -1,18 +1,10 @@
 // ============================================================================
-// smrast_index_forge.cpp — Offline Universal SMAS01 Asset Indexer (Zero Heuristics)
+// smrast_index_forge.cpp — [LEGACY / MIGRATION TOOL] Standalone SMAS01 Indexer
 //
-// Builds a compact, deterministic binary SMAS01 (.smas) O(1) lookup index from:
-//   1. Unpacked engine asset trees (--dir <root>):
-//      Parses .dds (DX10 / FourCC / uncompressed) and hashes ALL mips using
-//      sm_asset_hash_tex_mip(), preserving exact canonical asset paths.
-//   2. Direct Anvil .forge v42 archives (--forge <file.forge> / --forge-dir <dir>):
-//      Parses exact scimitar v42 FAT tables (following next_tab chains), checks
-//      exact 8-byte RawDataBlock magic (0x1004FA9957FBAA33) across ALL resource
-//      types (no hardcoded rtype whitelist), decompresses via statically linked
-//      Oodle Kraken (third_party/ooz), extracts exact CompiledTextureData
-//      (class tag 0x13237fe9, ver==3, magic==0x25e) records, and hashes ALL
-//      inline mips using exact inline_offset_base + DX12 256-byte row-pitch
-//      stripping. Any unrecognized Anvil texture format is logged fail-closed.
+// NOTE (P1-09): For production replay pipelines backed by Kiwi `raw_data_3d_v3`,
+// prefer compiling immutable read-only `SMAS02` mmap snapshots directly from L1:
+//   python3 -m raw_data_3d_v3.smas02 --lakehouse <lh> --game-id <id> --out <file.smas02>
+// This standalone tool is retained ONLY for offline verification and legacy archives.
 // ============================================================================
 
 #include "smrast_asset_index.h"

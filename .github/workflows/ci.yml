@@ -52,6 +52,8 @@ jobs:
           test -f build/libVkLayer_SMRAST_calllog.so
           test -f build/libsmrast_vclock.so
           test -f build/smrast_replay
+          test -f build/smrast_trace_compile
+          test -f build/smrast_trace_graph
           test -f build/test_v14_features
           test -f build/test_v14_correctness_and_portability
           test -f build/smrast_stress_bench

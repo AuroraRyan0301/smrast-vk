@@ -17,6 +17,7 @@
 #include "smrast/trace/trace_scanner.h"
 #include "smrast/common/checked_math.h"
 #include "smrast/tap/visibility_provider.h"
+#include "smrast/asset/smas02_reader.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -999,6 +1000,8 @@ struct VkReplayEngine {
     SmReplayTapConfig tap_cfg;
     // Track B: Universal O(1) Asset-Side Path & Semantic Index (SMAS01) + upload-time tagging caches
     SmAssetIndex asset_index;
+    smrast::asset::Smas02MmapIndex smas02_index;
+    uint64_t stat_asset_ambiguous = 0;
     bool asset_tag_active = false;
     struct BufMemBind { uint64_t mem_id = 0; uint64_t off = 0; };
     std::unordered_map<uint64_t, BufMemBind> buf_bind_mem;
@@ -1712,15 +1715,45 @@ struct VkReplayEngine {
 
     void init_asset_index() {
         asset_index.clear();
+        smas02_index.close();
+        stat_asset_ambiguous = 0;
         asset_tag_active = false;
         if (!tap_cfg.asset_index_path.empty()) {
-            if (asset_index.load(tap_cfg.asset_index_path)) {
+            if (smrast::asset::Smas02MmapIndex::is_smas02_file(tap_cfg.asset_index_path)) {
+                std::string err;
+                if (smas02_index.open(tap_cfg.asset_index_path, true, &err)) {
+                    asset_tag_active = true;
+                    const auto& info = smas02_index.info();
+                    for (uint32_t aid = 1u; aid <= info.asset_count; ++aid) {
+                        smrast::asset::Smas02AssetView av{};
+                        if (!smas02_index.get_asset(aid, av)) continue;
+                        std::string gname;
+                        if (av.group_id > 0u) {
+                            smrast::asset::Smas02GroupView gv{};
+                            if (smas02_index.get_group(av.group_id, gv)) gname = std::string(gv.name);
+                        }
+                        asset_index.add_asset(std::string(av.path), gname, av.asset_kind, av.flags);
+                    }
+                    for (const auto& sub : tap_cfg.hide_asset_substrs) {
+                        auto matched = asset_index.match_substr(sub);
+                        tap_cfg.skip_asset_ids.insert(matched.begin(), matched.end());
+                    }
+                    printf("[smrast_replay --asset-index] Mmap'd SMAS02 %s: game=%s build=%s rev=%llu assets=%u groups=%u buckets=%u max_probe=%u sha256=%s\n",
+                           tap_cfg.asset_index_path.c_str(), info.game_id.c_str(), info.build_id.c_str(),
+                           (unsigned long long)info.database_revision, info.asset_count, info.group_count,
+                           info.bucket_count, info.max_probe, info.sha256_hex.c_str());
+                    fflush(stdout);
+                } else {
+                    fprintf(stderr, "[smrast_replay --asset-index] ERROR: failed to open SMAS02 %s: %s\n",
+                            tap_cfg.asset_index_path.c_str(), err.c_str());
+                }
+            } else if (asset_index.load(tap_cfg.asset_index_path)) {
                 asset_tag_active = true;
                 for (const auto& sub : tap_cfg.hide_asset_substrs) {
                     auto matched = asset_index.match_substr(sub);
                     tap_cfg.skip_asset_ids.insert(matched.begin(), matched.end());
                 }
-                printf("[smrast_replay --asset-index] Loaded %s: assets=%zu tex_hashes=%zu ib_hashes=%zu hide_matched=%zu\n",
+                printf("[smrast_replay --asset-index] Loaded SMAS01_LEGACY %s: assets=%zu tex_hashes=%zu ib_hashes=%zu hide_matched=%zu\n",
                        tap_cfg.asset_index_path.c_str(), asset_index.asset_count(),
                        asset_index.tex_hash_count(), asset_index.ib_hash_count(), tap_cfg.skip_asset_ids.size());
                 fflush(stdout);
@@ -1730,6 +1763,28 @@ struct VkReplayEngine {
         }
         if (!tap_cfg.dump_asset_catalog_path.empty()) asset_tag_active = true;
         if (tap_cfg.asset_mrt_enabled) asset_tag_active = true;
+    }
+
+    uint32_t lookup_tex_asset_o1(uint64_t h) {
+        if (smas02_index.is_open()) {
+            auto r = smas02_index.lookup(h, SmAssetFingerprintKind::TexMipV2);
+            if (!r.found) return 0u;
+            if (r.evidence == smrast::common::EvidenceClass::Ambiguous) { stat_asset_ambiguous++; return 0u; }
+            return r.first_asset_id;
+        }
+        return asset_index.lookup_tex(h);
+    }
+
+    uint32_t lookup_ib_asset_o1(uint64_t h) {
+        if (smas02_index.is_open()) {
+            auto r = smas02_index.lookup(h, SmAssetFingerprintKind::NativeGpuIb);
+            if (!r.found) r = smas02_index.lookup(h, SmAssetFingerprintKind::CanonicalGlbIb);
+            if (!r.found) r = smas02_index.lookup(h, SmAssetFingerprintKind::RawBufV1);
+            if (!r.found) return 0u;
+            if (r.evidence == smrast::common::EvidenceClass::Ambiguous) { stat_asset_ambiguous++; return 0u; }
+            return r.first_asset_id;
+        }
+        return asset_index.lookup_ib(h);
     }
 
     const uint8_t* get_buf_cpu_bytes(uint64_t bid, size_t& out_avail) const {
@@ -1818,7 +1873,7 @@ struct VkReplayEngine {
                 old_dim = dim;
                 old_degen = degen;
             }
-            const uint32_t aid = asset_index.lookup_tex(h);
+            const uint32_t aid = lookup_tex_asset_o1(h);
             if (aid != 0u) {
                 if (img_asset_id[dst_img_id] == 0u) img_asset_id[dst_img_id] = aid;
                 stat_asset_tex_hits++;
@@ -1851,7 +1906,7 @@ struct VkReplayEngine {
             stat_asset_ib_hashed++;
             // Skip trivial quad/box primitives (<16 triangles, e.g. 6-idx fullscreen/Nanite quads colliding with /Engine/BasicShapes/Plane)
             if (cnt >= 48u) {
-                tag.asset_id = asset_index.lookup_ib(tag.hash);
+                tag.asset_id = lookup_ib_asset_o1(tag.hash);
                 if (tag.asset_id != 0u) stat_asset_ib_hits++;
             }
             if (!tap_cfg.dump_asset_catalog_path.empty() && asset_upload_log.size() < 200000u) {
@@ -4697,7 +4752,7 @@ struct VkReplayEngine {
         uint64_t eff_rng = (rng == VK_WHOLE_SIZE || rng == 0ull) ? (avail - off) : rng;
         if (eff_rng < 64ull || off + eff_rng > avail) return 0u;
         const uint64_t h = sm_asset_hash_raw_buf(sp + off, (size_t)eff_rng);
-        const uint32_t aid = asset_index.lookup_ib(h);
+        const uint32_t aid = lookup_ib_asset_o1(h);
         taint_raw_buf_cache[ck] = aid;
         return aid;
     }
@@ -9021,7 +9076,7 @@ struct VkReplayEngine {
                         if (tag.hash != 0ull) {
                             stat_asset_ib_hashed++;
                             if (mc.key.idx_cnt >= 48u) {
-                                tag.asset_id = asset_index.lookup_ib(tag.hash);
+                                tag.asset_id = lookup_ib_asset_o1(tag.hash);
                                 if (tag.asset_id != 0u) stat_asset_ib_hits++;
                             }
                         }
@@ -9157,9 +9212,20 @@ struct VkReplayEngine {
                     man.frame_id = fid;
                     man.width = tap_asset_w;
                     man.height = tap_asset_h;
-                    man.snapshot.snapshot_format = asset_index.empty() ? "none" : "SMAS01_LEGACY";
+                    if (smas02_index.is_open()) {
+                        const auto& sinfo = smas02_index.info();
+                        man.snapshot.snapshot_format = "SMAS02";
+                        man.snapshot.snapshot_digest = sinfo.sha256_hex;
+                        man.snapshot.game_id = sinfo.game_id;
+                        man.snapshot.build_id = sinfo.build_id;
+                        man.snapshot.database_revision = sinfo.database_revision;
+                        man.snapshot.asset_count = sinfo.asset_count;
+                        man.snapshot.group_count = sinfo.group_count;
+                    } else {
+                        man.snapshot.snapshot_format = asset_index.empty() ? "none" : "SMAS01_LEGACY";
+                        man.snapshot.asset_count = asset_index.asset_count();
+                    }
                     man.snapshot.snapshot_path = tap_cfg.asset_index_path;
-                    man.snapshot.asset_count = asset_index.asset_count();
                     man.metrics.total_pixels = px_cnt;
                     man.metrics.foreground_pixels = astats.covered_px;
                     man.metrics.background_or_sky_pixels = (px_cnt >= astats.covered_px) ? (px_cnt - astats.covered_px) : 0ull;

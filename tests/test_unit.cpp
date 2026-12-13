@@ -15,6 +15,7 @@
 #include "smrast/sync/sync_graph.h"
 #include "smrast/common/checked_math.h"
 #include "smrast/tap/visibility_provider.h"
+#include "smrast/asset/smas02_reader.h"
 
 #include <array>
 #include <cmath>
@@ -2636,4 +2637,66 @@ TEST_CASE("Cross-Repo TEX_MIP_V2 Streaming Hash & Golden Vectors (P1-04)") {
     std::vector<uint8_t> raw5121(5121u);
     for (size_t i = 0; i < raw5121.size(); ++i) raw5121[i] = static_cast<uint8_t>((i * 17u + 5u) & 0xFFu);
     CHECK_EQ(sm_asset_hash_raw_buf(raw5121.data(), raw5121.size()), 0xa1a3c0e85d2892bdull);
+}
+
+TEST_CASE("SMAS02 Zero-Copy Mmap Reader, Bounds & Tamper Rejection (P1-07)") {
+    using namespace smrast::asset;
+    using namespace smrast::common;
+
+    // 1. Corrupt / truncated file must fail closed
+    const std::string bad_p = "/tmp/smrast_bad_smas02.bin";
+    {
+        FILE* f = std::fopen(bad_p.c_str(), "wb");
+        REQUIRE(f != nullptr);
+        const char junk[32] = "NOT_A_SMAS02_FILE";
+        std::fwrite(junk, 1, sizeof(junk), f);
+        std::fclose(f);
+    }
+    CHECK_FALSE(Smas02MmapIndex::is_smas02_file(bad_p));
+    Smas02MmapIndex idx;
+    std::string err;
+    CHECK_FALSE(idx.open(bad_p, true, &err));
+    CHECK(!err.empty());
+    std::remove(bad_p.c_str());
+
+    // 2. If SMRAST_TEST_SMAS02_PATH is provided (cross-repo Python->C++ integration test!), verify live snapshot!
+    if (const char* env_p = std::getenv("SMRAST_TEST_SMAS02_PATH")) {
+        REQUIRE(Smas02MmapIndex::is_smas02_file(env_p));
+        REQUIRE(idx.open(env_p, true, &err));
+        CHECK_EQ(idx.info().game_id, "acs_test");
+        CHECK_EQ(idx.info().build_id, "v1.0.4");
+        CHECK_EQ(idx.info().database_revision, 42ull);
+        CHECK_EQ(idx.info().asset_count, 4u);
+        CHECK_EQ(idx.info().group_count, 3u);
+
+        // Unique texture hash -> hero_lod0
+        auto r1 = idx.lookup(0x1111222233334444ull, SmAssetFingerprintKind::TexMipV2);
+        REQUIRE(r1.found);
+        CHECK(r1.evidence == EvidenceClass::FullContentDigest);
+        CHECK_EQ(r1.cand_count, 1u);
+        CHECK(r1.canonical_group_id > 0u);
+
+        // Shared texture across verified Part/LOD group (hero_lod0 + hero_lod1) -> VerifiedNativeReference, 2 candidates, 1 group!
+        auto r2 = idx.lookup(0x5555666677778888ull, SmAssetFingerprintKind::TexMipV2);
+        REQUIRE(r2.found);
+        CHECK(r2.evidence == EvidenceClass::VerifiedNativeReference);
+        CHECK_EQ(r2.cand_count, 2u);
+        CHECK_EQ(r2.canonical_group_id, r1.canonical_group_id);
+
+        // Shared stone texture across DIFFERENT groups (rock_a + rock_b) -> Ambiguous, canonical_group_id == 0!
+        auto r3 = idx.lookup(0x9999AAAABBBBCCCCull, SmAssetFingerprintKind::TexMipV2);
+        REQUIRE(r3.found);
+        CHECK(r3.evidence == EvidenceClass::Ambiguous);
+        CHECK_EQ(r3.cand_count, 2u);
+        CHECK_EQ(r3.canonical_group_id, 0u);
+
+        // Unique native GPU IB disambiguates rock_b!
+        auto r4 = idx.lookup(0xDDDDEEEEFFFF0001ull, SmAssetFingerprintKind::NativeGpuIb);
+        REQUIRE(r4.found);
+        CHECK(r4.evidence == EvidenceClass::UniqueFingerprintInSnapshot);
+        CHECK_EQ(r4.meta, 321u);
+        Smas02AssetView av{};
+        REQUIRE(idx.get_asset(r4.first_asset_id, av));
+        CHECK_EQ(std::string(av.path), "Env/Rock_B");
+    }
 }
