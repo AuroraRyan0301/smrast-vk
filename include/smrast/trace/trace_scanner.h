@@ -20,8 +20,13 @@ struct CheckedCursor {
 
     size_t remaining() const noexcept { return (ok && off <= len) ? (len - off) : 0u; }
 
-    bool skip(size_t n) noexcept {
+    bool need(size_t n) noexcept {
         if (!ok || n > remaining()) { ok = false; return false; }
+        return true;
+    }
+
+    bool skip(size_t n) noexcept {
+        if (!need(n)) return false;
         off += n;
         return true;
     }
@@ -35,6 +40,13 @@ struct CheckedCursor {
         return true;
     }
 
+    const uint8_t* bytes(size_t n) noexcept {
+        if (!need(n)) return nullptr;
+        const uint8_t* r = p + off;
+        off += n;
+        return r;
+    }
+
     template <typename T>
     T read_le() noexcept {
         T v{};
@@ -44,10 +56,24 @@ struct CheckedCursor {
         return v;
     }
 
+    template <typename T>
+    bool pod(T& dst) noexcept {
+        const uint8_t* b = bytes(sizeof(T));
+        if (!b) return false;
+        std::memcpy(&dst, b, sizeof(T));
+        return true;
+    }
+
     uint8_t  u8()  noexcept { return read_le<uint8_t>(); }
     uint32_t u32() noexcept { return read_le<uint32_t>(); }
     int32_t  i32() noexcept { return read_le<int32_t>(); }
     uint64_t u64() noexcept { return read_le<uint64_t>(); }
+
+    std::string str() {
+        uint32_t n = u32();
+        const uint8_t* s = bytes(n);
+        return (s && n) ? std::string(reinterpret_cast<const char*>(s), n) : std::string();
+    }
 };
 
 struct TraceScanSummary {
