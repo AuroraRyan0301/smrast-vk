@@ -617,7 +617,8 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
     std::vector<uint8_t>* opt_out_prov_u8,
     std::vector<uint32_t>* opt_out_asset_ids,
     std::vector<uint64_t>* opt_out_img_ids,
-    const std::unordered_map<uint64_t, const uint32_t*>* opt_rt_prov_pixels) {
+    const std::unordered_map<uint64_t, const uint32_t*>* opt_rt_prov_pixels,
+    const SmDsImgViewMap* opt_frame_ds_snaps) {
     SmReplayTapAssetResolveStats st{};
     const size_t npix = static_cast<size_t>(width) * height;
     out_asset_hashes.assign(npix, 0ull);
@@ -629,7 +630,20 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
     uint32_t max_did = 0u;
     for (const auto& d : draws) if (d.draw_id > max_did) max_did = d.draw_id;
     std::vector<const SmReplayTapDrawMeta*> draw_lut(max_did + 1u, nullptr);
-    for (const auto& d : draws) draw_lut[d.draw_id] = &d;
+    // Exact fail-closed single-bindless-DS invariant for nc==7 single-slot Asset-MRT passes (e.g. UE5 7-MRT BasePass):
+    // if every draw in the frame binds the exact same non-zero descriptor set handle for set `s`,
+    // then `unique_ds[s]` is mathematically exact even without a 2nd DrawID attachment.
+    uint64_t unique_ds[4] = {0ull, 0ull, 0ull, 0ull};
+    bool     unique_ds_ambig[4] = {false, false, false, false};
+    for (const auto& d : draws) {
+        draw_lut[d.draw_id] = &d;
+        for (uint32_t s = 0u; s < 4u; ++s) {
+            const uint64_t h = d.bound_ds[s];
+            if (h == 0ull || unique_ds_ambig[s]) continue;
+            if (unique_ds[s] == 0ull) unique_ds[s] = h;
+            else if (unique_ds[s] != h) { unique_ds[s] = 0ull; unique_ds_ambig[s] = true; }
+        }
+    }
 
     struct SlotInfo {
         uint64_t img_id = 0ull;
@@ -641,14 +655,16 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
 
     auto resolve_slot = [&](const SmReplayTapDrawMeta* dm, uint32_t idx, uint32_t sb) -> SlotInfo {
         SlotInfo s{};
-        if (!dm || (sb & 0x80000000u) == 0u) return s;
+        if ((sb & 0x80000000u) == 0u) return s;
         const uint32_t set_i  = (sb >> 16u) & 0xFFu;
         const uint32_t bind_i = sb & 0xFFFFu;
         if (set_i >= 4u) return s;
-        const uint64_t dsid = dm->bound_ds[set_i];
+        const uint64_t dsid = dm ? dm->bound_ds[set_i] : (!unique_ds_ambig[set_i] ? unique_ds[set_i] : 0ull);
         if (dsid == 0ull) return s;
-        auto dsit = ds_img_views.find(dsid);
-        if (dsit == ds_img_views.end()) return s;
+        const SmDsImgViewMap& src_map = ((dsid & 0x8000000000000000ull) != 0ull && opt_frame_ds_snaps)
+            ? *opt_frame_ds_snaps : ds_img_views;
+        auto dsit = src_map.find(dsid);
+        if (dsit == src_map.end()) return s;
         auto bit = dsit->second.find(bind_i);
         if (bit == dsit->second.end() || idx >= bit->second.size()) return s;
         const uint64_t vid = bit->second[idx];

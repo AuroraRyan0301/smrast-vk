@@ -260,7 +260,8 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
     std::vector<uint8_t>* opt_out_prov_u8 = nullptr,
     std::vector<uint32_t>* opt_out_asset_ids = nullptr,
     std::vector<uint64_t>* opt_out_img_ids = nullptr,
-    const std::unordered_map<uint64_t, const uint32_t*>* opt_rt_prov_pixels = nullptr);
+    const std::unordered_map<uint64_t, const uint32_t*>* opt_rt_prov_pixels = nullptr,
+    const SmDsImgViewMap* opt_frame_ds_snaps = nullptr);
 
 bool sm_replay_tap_write_asset_prov_ppm(const std::string& path,
                                         uint32_t width, uint32_t height,
