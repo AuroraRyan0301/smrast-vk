@@ -39,6 +39,9 @@ jobs:
       - name: Run Quality Report Unit Tests
         run: python3 -m unittest tests/test_quality_report.py
 
+      - name: Verify Single-Source VkFormat Block-Info Schema Parity
+        run: python3 scripts/gen_vk_format_table.py --check
+
   build:
     runs-on: ubuntu-24.04
     needs: unit-tests

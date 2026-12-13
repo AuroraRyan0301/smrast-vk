@@ -152,19 +152,45 @@ static inline uint64_t cl_now_us() {
 }
 
 // =============================================================================
+// Runtime OS Page Geometry (P0-02 / Section 8.4: supports 4KB, 16KB, 64KB pages)
+// =============================================================================
+struct ClPageGeom {
+    size_t size = 4096u;
+    size_t mask = 4095u;
+    uint32_t shift = 12u;
+    ClPageGeom() {
+        long ps = sysconf(_SC_PAGESIZE);
+        if (ps >= 4096 && (ps & (ps - 1)) == 0) {
+            size = static_cast<size_t>(ps);
+            mask = size - 1u;
+            uint32_t sh = 0u;
+            size_t tmp = size;
+            while (tmp > 1u) { tmp >>= 1u; ++sh; }
+            shift = sh;
+        }
+    }
+};
+
+static inline const ClPageGeom& cl_page_geom() {
+    static const ClPageGeom g{};
+    return g;
+}
+
+// =============================================================================
 // Async-Signal-Safe Lock-Free Hardware Write-Watch (mprotect + chained SIGSEGV)
 // =============================================================================
 static constexpr uint32_t kMaxWwSlabs = 512u;
 
 struct WwSlab {
     std::atomic<uint32_t> state{0u};          // 0 = free, 1 = active, 2 = retiring
+    std::atomic<uint64_t> epoch{0u};          // monotonic ABA guard across slot reuse
     std::atomic<uint32_t> snap_lock{0u};      // 1 = submit snapshot in progress (writers spin -> 0 torn reads!)
     std::atomic<uintptr_t> snap_owner{0u};    // pthread_self() of snap_lock holder (async-signal-safe reentrancy guard)
     std::atomic<uint32_t> active_handlers{0u};// in-flight SIGSEGV handlers (quiesced before harvest/unregister)
     std::atomic<uintptr_t> lo{0};             // page-aligned start (atomic for race-free handler inspection)
     std::atomic<uintptr_t> hi{0};             // page-aligned end
     uint32_t num_pages = 0;
-    uint8_t* dirty_bytes = nullptr;           // 1 byte per 4KB page (pre-allocated at vkMapMemory)
+    uint8_t* dirty_bytes = nullptr;           // 1 byte per OS page (pre-allocated at vkMapMemory)
     uint32_t* dirty_list = nullptr;           // pre-allocated list of dirtied page indices
     std::atomic<uint32_t> dirty_cnt{0u};
     std::atomic<uint32_t> overflow{0u};
@@ -180,9 +206,11 @@ static void ww_sigsegv_handler(int sig, siginfo_t* si, void* uctx) {
     if (si) {
         const uintptr_t addr = (uintptr_t)si->si_addr;
         const uintptr_t self_tid = (uintptr_t)pthread_self();
+        const ClPageGeom& pg_geom = cl_page_geom();
         for (uint32_t i = 0; i < kMaxWwSlabs; ++i) {
             WwSlab& s = g_ww_slabs[i];
             if (s.state.load(std::memory_order_acquire) != 1u) continue;
+            const uint64_t seen_epoch = s.epoch.load(std::memory_order_acquire);
             const uintptr_t quick_lo = s.lo.load(std::memory_order_acquire);
             const uintptr_t quick_hi = s.hi.load(std::memory_order_acquire);
             if (addr < quick_lo || addr >= quick_hi) continue;
@@ -214,18 +242,20 @@ static void ww_sigsegv_handler(int sig, siginfo_t* si, void* uctx) {
             bool handled = false;
             const uintptr_t slo = s.lo.load(std::memory_order_acquire);
             const uintptr_t shi = s.hi.load(std::memory_order_acquire);
-            if (s.state.load(std::memory_order_acquire) == 1u && addr >= slo && addr < shi) {
-                uintptr_t pg_addr = addr & ~(uintptr_t)4095u;
-                uint32_t pg = (uint32_t)((pg_addr - slo) >> 12);
+            if (s.state.load(std::memory_order_acquire) == 1u &&
+                s.epoch.load(std::memory_order_acquire) == seen_epoch &&
+                addr >= slo && addr < shi) {
+                uintptr_t pg_addr = addr & ~static_cast<uintptr_t>(pg_geom.mask);
+                uint32_t pg = (uint32_t)((pg_addr - slo) >> pg_geom.shift);
                 if (pg < s.num_pages) {
                     // 256 KB VMA-safe unprotect granularity: prevents exhausting vm.max_map_count (65530)
-                    // in containers / Wine (create_view ENOMEM) and reduces SIGSEGV traps by 64x while
+                    // in containers / Wine (create_view ENOMEM) and reduces SIGSEGV traps while
                     // preserving 100% bit-exact 64B diffing across every touched page.
-                    constexpr uint32_t kGranPages = 64u;
-                    uint32_t pg0 = (pg / kGranPages) * kGranPages;
-                    uint32_t pg1 = (pg0 + kGranPages < s.num_pages) ? (pg0 + kGranPages) : s.num_pages;
-                    uintptr_t blk_addr = slo + ((uintptr_t)pg0 << 12);
-                    size_t blk_len = (size_t)(pg1 - pg0) << 12;
+                    const uint32_t gran_pages = (pg_geom.size >= 262144u) ? 1u : static_cast<uint32_t>(262144u >> pg_geom.shift);
+                    uint32_t pg0 = (pg / gran_pages) * gran_pages;
+                    uint32_t pg1 = (pg0 + gran_pages < s.num_pages) ? (pg0 + gran_pages) : s.num_pages;
+                    uintptr_t blk_addr = slo + ((uintptr_t)pg0 << pg_geom.shift);
+                    size_t blk_len = (size_t)(pg1 - pg0) << pg_geom.shift;
                     if (mprotect((void*)blk_addr, blk_len, PROT_READ | PROT_WRITE) == 0) {
                         if (acquired) {
                             for (uint32_t p_i = pg0; p_i < pg1; ++p_i) {
@@ -279,13 +309,15 @@ static bool ww_ensure_sig_installed() {
 static int ww_register_slab(uintptr_t page_lo, uintptr_t page_hi) {
     if (page_hi <= page_lo) return -1;
     if (!ww_ensure_sig_installed()) return -1;
+    const ClPageGeom& pg_geom = cl_page_geom();
     size_t len = (size_t)(page_hi - page_lo);
-    uint32_t npages = (uint32_t)(len >> 12);
+    uint32_t npages = (uint32_t)(len >> pg_geom.shift);
     if (npages == 0) return -1;
     for (uint32_t i = 0; i < kMaxWwSlabs; ++i) {
         uint32_t exp = 0u;
         if (!g_ww_slabs[i].state.compare_exchange_strong(exp, 2u, std::memory_order_acq_rel)) continue;
         WwSlab& s = g_ww_slabs[i];
+        s.epoch.fetch_add(1u, std::memory_order_acq_rel);
         s.lo.store(page_lo, std::memory_order_release);
         s.hi.store(page_hi, std::memory_order_release);
         s.num_pages = npages;
@@ -334,6 +366,7 @@ static void ww_unregister_slab(int slot) {
         mprotect((void*)slo, (size_t)(shi - slo), PROT_READ | PROT_WRITE);
     }
     s.state.store(2u, std::memory_order_seq_cst);
+    s.epoch.fetch_add(1u, std::memory_order_seq_cst);
     s.snap_lock.store(0u, std::memory_order_seq_cst);
     s.snap_owner.store(0u, std::memory_order_release);
     while (s.active_handlers.load(std::memory_order_seq_cst) != 0u) cl_cpu_pause();
@@ -1390,19 +1423,20 @@ static void harvest_ww_slab_locked(VkDeviceMemory mem, MappedRegion& r, std::vec
     const size_t base_delta = (size_t)(slo - (uintptr_t)r.host_ptr);
     bool any_rearm_fail = false;
     std::vector<uint32_t> failed_pages;
+    const ClPageGeom& pg_geom = cl_page_geom();
     while (i < pages.size()) {
         uint32_t p0 = pages[i];
         uint32_t p1 = p0 + 1u;
         while (i + 1 < pages.size() && pages[i + 1] == p1) { ++i; ++p1; }
         ++i;
         if (rearm) {
-            if (mprotect((void*)(slo + ((uintptr_t)p0 << 12)), (size_t)(p1 - p0) << 12, PROT_READ) != 0) {
+            if (mprotect((void*)(slo + ((uintptr_t)p0 << pg_geom.shift)), (size_t)(p1 - p0) << pg_geom.shift, PROT_READ) != 0) {
                 any_rearm_fail = true;
                 for (uint32_t pg = p0; pg < p1; ++pg) failed_pages.push_back(pg);
             }
         }
-        size_t lo = base_delta + ((size_t)p0 << 12);
-        size_t hi = std::min<size_t>((size_t)r.size, base_delta + ((size_t)p1 << 12));
+        size_t lo = base_delta + ((size_t)p0 << pg_geom.shift);
+        size_t hi = std::min<size_t>((size_t)r.size, base_delta + ((size_t)p1 << pg_geom.shift));
         if (lo < hi) ranges.push_back({lo, hi});
     }
     if (r.tail_unaligned > 0) ranges.push_back({r.tail_off, r.tail_off + r.tail_unaligned});
@@ -1482,16 +1516,17 @@ static void harvest_softdirty_all_locked(std::vector<uint8_t>& sink) {
     struct PendingSd { VkDeviceMemory mem; MappedRegion* r; std::vector<std::pair<size_t, size_t>> ranges; };
     std::vector<PendingSd> pending;
     bool any_sd = false;
+    const ClPageGeom& pg_geom = cl_page_geom();
     for (auto& kv : g_cl.mapped) {
         MappedRegion& r = kv.second;
         if (r.track_mode != SlabTrackMode::SOFTDIRTY || !r.host_ptr || r.size == 0) continue;
         any_sd = true;
-        uintptr_t p_lo = ((uintptr_t)r.host_ptr) & ~(uintptr_t)4095u;
-        uintptr_t p_hi = (((uintptr_t)r.host_ptr + (size_t)r.size) + 4095u) & ~(uintptr_t)4095u;
-        size_t npages = (size_t)((p_hi - p_lo) >> 12);
+        uintptr_t p_lo = ((uintptr_t)r.host_ptr) & ~static_cast<uintptr_t>(pg_geom.mask);
+        uintptr_t p_hi = (((uintptr_t)r.host_ptr + (size_t)r.size) + pg_geom.mask) & ~static_cast<uintptr_t>(pg_geom.mask);
+        size_t npages = (size_t)((p_hi - p_lo) >> pg_geom.shift);
         if (npages == 0) continue;
         if (g_cl.pagemap_scratch.size() < npages) g_cl.pagemap_scratch.resize(npages);
-        off_t file_off = (off_t)((p_lo >> 12) * 8ULL);
+        off_t file_off = (off_t)((p_lo >> pg_geom.shift) * 8ULL);
         ssize_t got = pread(g_cl.pagemap_fd, g_cl.pagemap_scratch.data(), npages * 8u, file_off);
         std::vector<std::pair<size_t, size_t>> ranges;
         if (got == (ssize_t)(npages * 8u)) {
@@ -1503,8 +1538,8 @@ static void harvest_softdirty_all_locked(std::vector<uint8_t>& sink) {
                 else {
                     while (p < npages && (g_cl.pagemap_scratch[p] & (1ULL << 55)) != 0) ++p;
                 }
-                uintptr_t b0 = p_lo + (p0 << 12);
-                uintptr_t b1 = p_lo + (p << 12);
+                uintptr_t b0 = p_lo + (p0 << pg_geom.shift);
+                uintptr_t b1 = p_lo + (p << pg_geom.shift);
                 uintptr_t r0 = std::max(b0, (uintptr_t)r.host_ptr);
                 uintptr_t r1 = std::min(b1, (uintptr_t)r.host_ptr + (size_t)r.size);
                 if (r0 < r1) ranges.push_back({(size_t)(r0 - (uintptr_t)r.host_ptr), (size_t)(r1 - (uintptr_t)r.host_ptr)});
@@ -1539,18 +1574,21 @@ static bool uffd_wp_probe_init() {
     }
     // 2-page self-test (clean page + dirty page + re-arm check) to guarantee PAGEMAP_SCAN ABI
     // and UFFD_WP_ASYNC work end-to-end without false positives (e.g. PAGE_IS_WPALLOWED vs PAGE_IS_WRITTEN).
-    void* pg = mmap(nullptr, 8192u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    const ClPageGeom& pg_geom = cl_page_geom();
+    const size_t ps = pg_geom.size;
+    const size_t two_ps = ps * 2u;
+    void* pg = mmap(nullptr, two_ps, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (pg == MAP_FAILED) { close(uffd); return false; }
     volatile uint8_t* vp = reinterpret_cast<volatile uint8_t*>(pg);
     vp[0] = 1u;
-    vp[4096] = 1u;
+    vp[ps] = 1u;
     struct uffdio_register reg{};
     reg.range.start = (uint64_t)(uintptr_t)pg;
-    reg.range.len = 8192u;
+    reg.range.len = two_ps;
     reg.mode = UFFDIO_REGISTER_MODE_WP;
     struct uffdio_writeprotect wp{};
     wp.range.start = (uint64_t)(uintptr_t)pg;
-    wp.range.len = 8192u;
+    wp.range.len = two_ps;
     wp.mode = UFFDIO_WRITEPROTECT_MODE_WP;
     bool ok = false;
     if (ioctl(uffd, UFFDIO_REGISTER, &reg) == 0 && ioctl(uffd, UFFDIO_WRITEPROTECT, &wp) == 0) {
@@ -1559,7 +1597,7 @@ static bool uffd_wp_probe_init() {
             arg.size = sizeof(arg);
             arg.flags = PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC;
             arg.start = (uint64_t)(uintptr_t)pg;
-            arg.end = arg.start + 8192u;
+            arg.end = arg.start + two_ps;
             arg.vec = (uint64_t)(uintptr_t)out_r;
             arg.vec_len = cap;
             arg.category_inverted = PAGE_IS_PFNZERO;
@@ -1571,19 +1609,19 @@ static bool uffd_wp_probe_init() {
         // 1. Clean scan must return 0 pages (proves PAGE_IS_WRITTEN != PAGE_IS_WPALLOWED)
         int n0 = run_scan(out_reg, 4);
         // 2. Write ONLY page 1; scan must return exactly page 1 with PAGE_IS_WRITTEN set
-        vp[4096] = 2u;
+        vp[ps] = 2u;
         int n1 = run_scan(out_reg, 4);
         bool dirty_ok = (n1 == 1 &&
-                         out_reg[0].start == (uint64_t)(uintptr_t)pg + 4096u &&
-                         out_reg[0].end == (uint64_t)(uintptr_t)pg + 8192u &&
+                         out_reg[0].start == (uint64_t)(uintptr_t)pg + ps &&
+                         out_reg[0].end == (uint64_t)(uintptr_t)pg + two_ps &&
                          (out_reg[0].categories & PAGE_IS_WRITTEN) != 0ULL);
         // 3. Re-arm check: immediate rescan with no further writes must return 0 pages
         int n2 = run_scan(out_reg, 4);
         ok = (n0 == 0 && dirty_ok && n2 == 0);
-        struct uffdio_range urg{(uint64_t)(uintptr_t)pg, 8192u};
+        struct uffdio_range urg{(uint64_t)(uintptr_t)pg, two_ps};
         ioctl(uffd, UFFDIO_UNREGISTER, &urg);
     }
-    munmap(pg, 8192u);
+    munmap(pg, two_ps);
     if (!ok) { close(uffd); return false; }
     g_cl.uffd_fd = uffd;
     g_cl.uffd_wp_ready = true;
@@ -1662,7 +1700,7 @@ static void harvest_uffd_wp_slab_locked(VkDeviceMemory mem, MappedRegion& r, std
             if (lo < hi) {
                 flush_changed_to_real(lo, hi);
                 ranges.push_back({lo, hi});
-                g_cl.uffd_dirty_pages += ((vec[i].end - vec[i].start) >> 12);
+                g_cl.uffd_dirty_pages += ((vec[i].end - vec[i].start) >> cl_page_geom().shift);
             }
         }
         if (arg.walk_end <= cur) {
@@ -3839,10 +3877,11 @@ void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize o
     r.track_mode = SlabTrackMode::MEMCMP;
     r.ww_slot = -1;
 
+    const ClPageGeom& pg_geom = cl_page_geom();
     uintptr_t raw_lo = (uintptr_t)host_ptr;
     uintptr_t raw_hi = raw_lo + (size_t)size;
-    uintptr_t p_lo = (raw_lo + 4095u) & ~(uintptr_t)4095u;
-    uintptr_t p_hi = raw_hi & ~(uintptr_t)4095u;
+    uintptr_t p_lo = (raw_lo + pg_geom.mask) & ~static_cast<uintptr_t>(pg_geom.mask);
+    uintptr_t p_hi = raw_hi & ~static_cast<uintptr_t>(pg_geom.mask);
 
     bool is_cached = (mem_prop_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0u;
     auto uit_map = g_cl.mem_usage.find(mem);
@@ -3859,7 +3898,7 @@ void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize o
 
 #ifdef __linux__
     if (want_uffd) {
-        size_t aligned_sz = ((size_t)size + 4095u) & ~(size_t)4095u;
+        size_t aligned_sz = ((size_t)size + pg_geom.mask) & ~pg_geom.mask;
         void* sh = mmap(nullptr, aligned_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (sh != MAP_FAILED) {
             // Preserve existing contents (if remapped) AND fault-in PTEs before arming WP

@@ -1,6 +1,8 @@
 #include "smrast_internal.h"
 #include "smrast_tap.h"
 #include "smrast/tap/visibility_provider.h"
+#include "smrast/tap/async_writer.h"
+#include "smrast/tap/output_pipeline.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -76,6 +78,7 @@ struct TapState {
     bool inited = false;
     bool continuous = false;
     uint64_t auto_probe_frame = 0;
+    smrast::tap::AsyncTapWriter async_writer;
 
     // Configured capture filters (env or tap.req)
     int32_t preui_rp = -1;
@@ -1008,42 +1011,40 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
                 snprintf(relname, sizeof(relname), "f%06llu_%s_fmt%u.bin",
                          (unsigned long long)fid, s.tag, (unsigned)s.format);
                 snprintf(bpath, sizeof(bpath), "%s/%s", g_tap.dir.c_str(), relname);
-                FILE* bf = fopen(bpath, "wb");
-                if (bf) {
-                    SmTapFileHeader hdr{kTapMagic, fid, s.rp_idx, s.att_idx, s.width, s.height, (uint32_t)s.format, s.bpp};
-                    fwrite(&hdr, sizeof(hdr), 1, bf);
-                    fwrite(g_tap.staging_ptr + s.offset, 1, (size_t)s.size, bf);
-                    fclose(bf);
-                    written++;
-                    if (sw_man.width == 0u && s.width > 0u) {
-                        sw_man.width = s.width;
-                        sw_man.height = s.height;
-                        sw_man.metrics.total_pixels = static_cast<uint64_t>(s.width) * static_cast<uint64_t>(s.height);
-                    }
-                    char fmt_s[32];
-                    snprintf(fmt_s, sizeof(fmt_s), "VK_FORMAT_%u", (unsigned)s.format);
-                    sw_man.planes.push_back({s.tag, relname, fmt_s, s.width, s.height,
-                                             smrast::common::EvidenceClass::VerifiedNativeReference});
+                smrast::tap::emit_tap_raw_plane(g_tap.async_writer, bpath, fid, s.rp_idx, s.att_idx,
+                                                s.width, s.height, static_cast<uint32_t>(s.format), s.bpp,
+                                                g_tap.staging_ptr + s.offset, static_cast<size_t>(s.size));
+                written++;
+                if (sw_man.width == 0u && s.width > 0u) {
+                    sw_man.width = s.width;
+                    sw_man.height = s.height;
+                    sw_man.metrics.total_pixels = static_cast<uint64_t>(s.width) * static_cast<uint64_t>(s.height);
                 }
+                char fmt_s[32];
+                snprintf(fmt_s, sizeof(fmt_s), "VK_FORMAT_%u", (unsigned)s.format);
+                sw_man.planes.push_back({s.tag, relname, fmt_s, s.width, s.height,
+                                         smrast::common::EvidenceClass::VerifiedNativeReference});
             }
         }
         if (written > 0) {
             char mpath[512];
             snprintf(mpath, sizeof(mpath), "%s/f%06llu_manifest.json", g_tap.dir.c_str(), (unsigned long long)fid);
-            (void)smrast::tap::write_tap_frame_manifest_json(mpath, sw_man);
+            smrast::tap::emit_tap_manifest(g_tap.async_writer, mpath, sw_man);
         }
         if (written > 0 && !g_tap.draws.empty()) {
             char dpath[512];
             snprintf(dpath, sizeof(dpath), "%s/f%06llu_draws.jsonl", g_tap.dir.c_str(), (unsigned long long)fid);
-            FILE* df = fopen(dpath, "w");
-            if (df) {
-                for (const auto& d : g_tap.draws) {
-                    fprintf(df, "{\"id\":%u,\"rp\":%u,\"vs\":\"%016llx\",\"fs\":\"%016llx\",\"idx\":%u,\"cnt\":%u,\"inst\":%u,\"vb0\":\"%016llx\",\"ib\":\"%016llx\",\"ind\":\"%016llx\"}\n",
-                            d.draw_id, d.rp_idx, (unsigned long long)d.vs_hash, (unsigned long long)d.fs_hash,
-                            (unsigned)d.indexed, d.cnt, d.inst, (unsigned long long)d.vb0_key, (unsigned long long)d.ib_key, (unsigned long long)d.ind_key);
-                }
-                fclose(df);
+            std::string dbody;
+            dbody.reserve(g_tap.draws.size() * 160u);
+            char lbuf[320];
+            for (const auto& d : g_tap.draws) {
+                int n = snprintf(lbuf, sizeof(lbuf),
+                                 "{\"id\":%u,\"rp\":%u,\"vs\":\"%016llx\",\"fs\":\"%016llx\",\"idx\":%u,\"cnt\":%u,\"inst\":%u,\"vb0\":\"%016llx\",\"ib\":\"%016llx\",\"ind\":\"%016llx\"}\n",
+                                 d.draw_id, d.rp_idx, (unsigned long long)d.vs_hash, (unsigned long long)d.fs_hash,
+                                 (unsigned)d.indexed, d.cnt, d.inst, (unsigned long long)d.vb0_key, (unsigned long long)d.ib_key, (unsigned long long)d.ind_key);
+                if (n > 0) dbody.append(lbuf, static_cast<size_t>(std::min<int>(n, static_cast<int>(sizeof(lbuf)) - 1)));
             }
+            g_tap.async_writer.enqueue_atomic_text(dpath, std::move(dbody));
         }
         if (written > 0 || !remaining.empty()) {
             fprintf(stderr, "[SmTap] Frame %llu: wrote %zu submitted planes (%zu draws), carried %zu pending next-frame planes\n",

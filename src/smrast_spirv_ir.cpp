@@ -2441,18 +2441,20 @@ SmSpirvAssetTexPatchResult sm_spirv_patch_fs_append_asset_mrt(std::vector<uint32
     const bool emit_draw_mrt = (out_draw_loc != 0xFFFFFFFFu);
     constexpr uint32_t kExecModelFragment  = 4u;
     constexpr uint32_t kStorageClassUConst = 0u;
-    constexpr uint32_t kStorageClassFunc   = 7u;
+    constexpr uint32_t kStorageClassPriv   = 6u;
     constexpr uint32_t kDecDescriptorSet   = 34u;
     constexpr uint32_t kDecBinding         = 33u;
+    constexpr uint32_t kOpFunctionCall     = 57u;
     constexpr uint32_t kOpSampledImage     = 86u;
     constexpr uint32_t kOpImageSampleMin   = 87u;
     constexpr uint32_t kOpImageSampleMax   = 94u;
     constexpr uint32_t kOpBitcast          = 124u;
     constexpr uint32_t kOpReturn           = 253u;
+    constexpr uint32_t kOpReturnValue      = 254u;
 
     uint32_t main_func_id = 0u, ep_count = 0u;
     std::unordered_set<uint32_t> f32_types, u32_types;
-    uint32_t ty_u32 = 0u, ty_v4u32 = 0u, ty_ptr_out_v4u32 = 0u, ty_ptr_fn_u32 = 0u;
+    uint32_t ty_u32 = 0u, ty_v4u32 = 0u, ty_ptr_out_v4u32 = 0u, ty_ptr_priv_u32 = 0u;
     uint32_t ty_f32 = 0u, ty_v4f32 = 0u, ty_ptr_out_v4f32 = 0u;
 
     struct ImgTypeInfo { bool valid_2d_float = false; bool arrayed = false; };
@@ -2495,8 +2497,8 @@ SmSpirvAssetTexPatchResult sm_spirv_patch_fs_append_asset_mrt(std::vector<uint32
                 ty_ptr_out_v4u32 = spv[p + 1];
             if (spv[p + 2] == sm_spv::StorageClassOutput && ty_v4f32 && spv[p + 3] == ty_v4f32 && !ty_ptr_out_v4f32)
                 ty_ptr_out_v4f32 = spv[p + 1];
-            if (spv[p + 2] == kStorageClassFunc && ty_u32 && spv[p + 3] == ty_u32 && !ty_ptr_fn_u32)
-                ty_ptr_fn_u32 = spv[p + 1];
+            if (spv[p + 2] == kStorageClassPriv && ty_u32 && spv[p + 3] == ty_u32 && !ty_ptr_priv_u32)
+                ty_ptr_priv_u32 = spv[p + 1];
         } else if (op == sm_spv::OpVariable && wc >= 4u) {
             var_ty[spv[p + 2]] = spv[p + 1];
             var_sc[spv[p + 2]] = spv[p + 3];
@@ -2575,14 +2577,24 @@ SmSpirvAssetTexPatchResult sm_spirv_patch_fs_append_asset_mrt(std::vector<uint32
     std::vector<SampleSite> all_samples;
     std::unordered_map<uint32_t, size_t> res_to_sample_idx;
 
+    std::unordered_map<uint32_t, std::vector<uint32_t>> func_ret_vals;
+    uint32_t cur_func_id = 0u;
+    bool in_func = false;
     bool in_main = false;
     for (size_t p = 5u; p < spv.size(); ) {
         uint32_t wc = spv[p] >> 16, op = spv[p] & 0xFFFFu;
         if (op == sm_spv::OpFunction && wc >= 3u) {
-            in_main = (spv[p + 2] == main_func_id);
+            cur_func_id = spv[p + 2];
+            in_func = true;
+            in_main = (cur_func_id == main_func_id);
         } else if (op == sm_spv::OpFunctionEnd) {
+            cur_func_id = 0u;
+            in_func = false;
             in_main = false;
-        } else if (in_main) {
+        } else if (in_func) {
+            if (op == kOpReturnValue && wc >= 2u && cur_func_id != 0u) {
+                func_ret_vals[cur_func_id].push_back(spv[p + 1]);
+            }
             if (wc >= 3u && op != sm_spv::OpStore && op != sm_spv::OpLine && !sm_spv::is_block_or_terminator_op(op)) {
                 ssa_ty[spv[p + 2]] = spv[p + 1];
                 std::vector<uint32_t> args;
@@ -2632,6 +2644,16 @@ SmSpirvAssetTexPatchResult sm_spirv_patch_fs_append_asset_mrt(std::vector<uint32
         }
         p += wc;
     }
+    // Bridge OpFunctionCall results to callee OpReturnValue operands so backward BFS crosses helper calls
+    for (auto& kv : def_args) {
+        if (!kv.second.empty()) {
+            auto rit = func_ret_vals.find(kv.second[0]);
+            if (rit != func_ret_vals.end()) {
+                for (uint32_t rv : rit->second) kv.second.push_back(rv);
+            }
+        }
+    }
+    (void)kOpFunctionCall;
 
     // Backward-BFS from Albedo / non-normal / non-velocity color outputs to select feeding OpImageSample* sites
     auto collect_feeding_samples = [&](const std::vector<uint32_t>& locs) {
@@ -2713,7 +2735,7 @@ SmSpirvAssetTexPatchResult sm_spirv_patch_fs_append_asset_mrt(std::vector<uint32
     bool need_u32 = (ty_u32 == 0u); if (need_u32) ty_u32 = next_id++;
     bool need_v4u32 = (ty_v4u32 == 0u); if (need_v4u32) ty_v4u32 = next_id++;
     bool need_ptr_out = (ty_ptr_out_v4u32 == 0u); if (need_ptr_out) ty_ptr_out_v4u32 = next_id++;
-    bool need_ptr_fn = (has_any_hook && ty_ptr_fn_u32 == 0u); if (need_ptr_fn) ty_ptr_fn_u32 = next_id++;
+    bool need_ptr_priv = (has_any_hook && ty_ptr_priv_u32 == 0u); if (need_ptr_priv) ty_ptr_priv_u32 = next_id++;
     bool need_f32 = (emit_draw_mrt && ty_f32 == 0u); if (need_f32) ty_f32 = next_id++;
     bool need_v4f32 = (emit_draw_mrt && ty_v4f32 == 0u); if (need_v4f32) ty_v4f32 = next_id++;
     bool need_ptr_out_f = (emit_draw_mrt && ty_ptr_out_v4f32 == 0u); if (need_ptr_out_f) ty_ptr_out_v4f32 = next_id++;
@@ -2746,9 +2768,11 @@ SmSpirvAssetTexPatchResult sm_spirv_patch_fs_append_asset_mrt(std::vector<uint32
     out.insert(out.end(), spv.begin(), spv.begin() + 5u);
 
     bool decs_flushed = false, decls_flushed = false;
-    bool fn_vars_injected = false, fn_inits_injected = false;
+    bool fn_inits_injected = false;
     bool in_entry_block = false;
+    in_func = false;
     in_main = false;
+    const bool spv14_plus = (spv[1] >= 0x00010400u);
 
     auto flush_decs = [&]() {
         if (decs_flushed) return;
@@ -2762,7 +2786,7 @@ SmSpirvAssetTexPatchResult sm_spirv_patch_fs_append_asset_mrt(std::vector<uint32
         if (need_u32)       push_op(out, sm_spv::OpTypeInt, {ty_u32, 32u, 0u});
         if (need_v4u32)     push_op(out, sm_spv::OpTypeVector, {ty_v4u32, ty_u32, 4u});
         if (need_ptr_out)   push_op(out, sm_spv::OpTypePointer, {ty_ptr_out_v4u32, sm_spv::StorageClassOutput, ty_v4u32});
-        if (need_ptr_fn)    push_op(out, sm_spv::OpTypePointer, {ty_ptr_fn_u32, kStorageClassFunc, ty_u32});
+        if (need_ptr_priv)  push_op(out, sm_spv::OpTypePointer, {ty_ptr_priv_u32, kStorageClassPriv, ty_u32});
         if (need_f32)       push_op(out, sm_spv::OpTypeFloat, {ty_f32, 32u});
         if (need_v4f32)     push_op(out, sm_spv::OpTypeVector, {ty_v4f32, ty_f32, 4u});
         if (need_ptr_out_f) push_op(out, sm_spv::OpTypePointer, {ty_ptr_out_v4f32, sm_spv::StorageClassOutput, ty_v4f32});
@@ -2778,6 +2802,12 @@ SmSpirvAssetTexPatchResult sm_spirv_patch_fs_append_asset_mrt(std::vector<uint32
         }
         push_op(out, sm_spv::OpVariable, {ty_ptr_out_v4u32, var_asset_out_id, sm_spv::StorageClassOutput});
         if (emit_draw_mrt) push_op(out, sm_spv::OpVariable, {ty_ptr_out_v4f32, var_draw_out_id, sm_spv::StorageClassOutput});
+        if (has_any_hook) {
+            for (size_t k = 0; k < hook_sites.size(); ++k) {
+                push_op(out, sm_spv::OpVariable, {ty_ptr_priv_u32, fn_var_idx[k], kStorageClassPriv});
+                push_op(out, sm_spv::OpVariable, {ty_ptr_priv_u32, fn_var_sb[k], kStorageClassPriv});
+            }
+        }
     };
 
     for (size_t p = 5u; p < spv.size(); ) {
@@ -2789,34 +2819,35 @@ SmSpirvAssetTexPatchResult sm_spirv_patch_fs_append_asset_mrt(std::vector<uint32
             std::vector<uint32_t> ep(spv.begin() + p, spv.begin() + p + wc);
             ep.push_back(var_asset_out_id);
             if (emit_draw_mrt) ep.push_back(var_draw_out_id);
+            if (spv14_plus && has_any_hook) {
+                for (size_t k = 0; k < hook_sites.size(); ++k) {
+                    ep.push_back(fn_var_idx[k]);
+                    ep.push_back(fn_var_sb[k]);
+                }
+            }
             ep[0] = sm_spv::make_op((uint32_t)ep.size(), sm_spv::OpEntryPoint);
             out.insert(out.end(), ep.begin(), ep.end());
             p += wc; continue;
         }
         if (op == sm_spv::OpFunction && wc >= 3u) {
+            in_func = true;
             in_main = (spv[p + 2] == main_func_id);
             in_entry_block = false;
         } else if (op == sm_spv::OpFunctionEnd) {
+            in_func = false;
             in_main = false;
             in_entry_block = false;
         } else if (in_main && op == sm_spv::OpLabel) {
-            if (!fn_vars_injected) {
+            if (!fn_inits_injected && !in_entry_block) {
                 out.insert(out.end(), spv.begin() + p, spv.begin() + p + wc);
-                fn_vars_injected = true;
                 in_entry_block = true;
-                if (has_any_hook) {
-                    for (size_t k = 0; k < hook_sites.size(); ++k) {
-                        push_op(out, sm_spv::OpVariable, {ty_ptr_fn_u32, fn_var_idx[k], kStorageClassFunc});
-                        push_op(out, sm_spv::OpVariable, {ty_ptr_fn_u32, fn_var_sb[k], kStorageClassFunc});
-                    }
-                }
                 p += wc; continue;
             } else {
                 in_entry_block = false;
             }
         }
 
-        // Emit zero-initialization of Function locals immediately after all OpVariable(Function) in main's entry block
+        // Emit zero-initialization of Private slots immediately after all OpVariable(Function) in main's entry block
         if (in_main && in_entry_block && has_any_hook && !fn_inits_injected && op != sm_spv::OpVariable) {
             fn_inits_injected = true;
             for (size_t k = 0; k < hook_sites.size(); ++k) {
@@ -2825,8 +2856,8 @@ SmSpirvAssetTexPatchResult sm_spirv_patch_fs_append_asset_mrt(std::vector<uint32
             }
         }
 
-        // Record sampled texture (idx, set|binding) immediately BEFORE the instrumented OpImageSample*
-        if (in_main && has_any_hook) {
+        // Record sampled texture (idx, set|binding) immediately BEFORE the instrumented OpImageSample* (in main OR helper functions!)
+        if (in_func && has_any_hook) {
             auto hit = pos_to_hook.find(p);
             if (hit != pos_to_hook.end()) {
                 const auto& ss = all_samples[hit->second.first];

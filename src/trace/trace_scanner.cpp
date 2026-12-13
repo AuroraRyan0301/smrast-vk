@@ -1,4 +1,5 @@
 #include "smrast/trace/trace_scanner.h"
+#include "smrast/trace/wire_decoder.h"
 
 #include "smrast_calllog.h"
 #include "smrast_trace_compiler.h"
@@ -97,49 +98,157 @@ struct ZstdReader {
     }
 };
 
-static bool skip_stage_extras(CheckedCursor& c) {
-    uint8_t em = c.u8();
-    if (em & 1u) c.skip(16u);
-    if (em & 2u) c.skip(4u);
-    if (em & 4u) c.skip(4u);
-    if (c.u8()) {
-        uint32_t ec = c.u32();
-        c.skip_array(ec, sizeof(VkSpecializationMapEntry));
-        uint32_t dsz = c.u32();
-        c.skip(dsz);
-    }
-    return c.ok;
-}
-
-static bool skip_bind_sparse_infos(CheckedCursor& c) {
-    uint32_t ic = c.u32();
-    for (uint32_t i = 0; i < ic && c.ok; ++i) {
-        uint32_t bbc = c.u32();
-        for (uint32_t j = 0; j < bbc && c.ok; ++j) {
-            (void)c.u64();
-            uint32_t bc = c.u32();
-            c.skip_array(bc, 36u);
-        }
-        uint32_t ioc = c.u32();
-        for (uint32_t j = 0; j < ioc && c.ok; ++j) {
-            (void)c.u64();
-            uint32_t bc = c.u32();
-            c.skip_array(bc, 36u);
-        }
-        uint32_t ibc = c.u32();
-        for (uint32_t j = 0; j < ibc && c.ok; ++j) {
-            (void)c.u64();
-            uint32_t bc = c.u32();
-            c.skip_array(bc, sizeof(VkImageSubresource) + sizeof(VkOffset3D) + sizeof(VkExtent3D) + 20u);
-        }
-    }
-    return c.ok;
-}
-
 static bool ends_with(const std::string& s, const char* suf) {
     size_t sl = std::strlen(suf);
     return s.size() >= sl && s.compare(s.size() - sl, sl, suf) == 0;
 }
+
+struct SyncGraphScanCallbacks final : public SmclWireCallbacks {
+    smrast::sync::SyncGraph& graph;
+    TraceScanSummary& summary;
+    uint64_t eff_fid = 0ull;
+    bool had_unknown_op = false;
+
+    SyncGraphScanCallbacks(smrast::sync::SyncGraph& g, TraceScanSummary& s, uint64_t fid)
+        : graph(g), summary(s), eff_fid(fid) {}
+
+    void on_record(uint8_t /*op*/) override { summary.total_records++; }
+
+    void on_destroy(uint8_t kind, uint64_t oid) override {
+        if (kind == SMCL_DESTROY_SEM) graph.destroy_semaphore(oid);
+    }
+
+    void on_create_semaphore(uint64_t sid, uint8_t sty, uint64_t ival) override {
+        graph.create_semaphore(sid, sty != 0u, ival);
+        summary.semaphores_created++;
+    }
+
+    void on_host_signal_sem(uint64_t sid, uint64_t val) override {
+        smrast::sync::SubmitNode n{};
+        n.frame_id = eff_fid;
+        n.kind = smrast::sync::NodeKind::HostSignal;
+        n.signals.push_back({graph.current_semaphore(sid, true), true, val, 0ull});
+        graph.add_node(std::move(n));
+        summary.host_signals++;
+    }
+
+    void on_register_queue(uint64_t qid, uint32_t fam, uint32_t idx,
+                           uint32_t cflags, uint32_t qflags, uint8_t cslot) override {
+        smrast::sync::QueueKey qk{};
+        qk.queue_id = qid;
+        qk.family = fam;
+        qk.index = idx;
+        qk.create_flags = cflags;
+        qk.qfam_flags = qflags;
+        qk.compat_slot = cslot;
+        graph.register_queue(qk);
+        summary.queues_registered++;
+    }
+
+    void on_submit_commit(uint64_t sid, int32_t vr) override {
+        graph.record_submit_commit(sid, vr);
+    }
+
+    void on_host_wait_sync(uint8_t /*kind*/, uint64_t /*oid*/, uint64_t /*val*/, int32_t /*vr*/) override {
+        summary.host_waits++;
+    }
+
+    void on_acquire_sync(uint64_t /*sc_id*/, uint32_t /*img_idx*/, uint64_t sem_id,
+                         uint64_t /*fence_id*/, int32_t vr) override {
+        summary.acquire_syncs++;
+        if (sem_id != 0ull && (vr == 0 || vr == 1000001003 /* VK_SUBOPTIMAL_KHR */)) {
+            smrast::sync::SubmitNode n{};
+            n.frame_id = eff_fid;
+            n.kind = smrast::sync::NodeKind::AcquireImage;
+            n.logical_queue_id = 0ull;
+            n.signals.push_back({graph.current_semaphore(sem_id, false), false, 0ull, 0ull});
+            graph.add_node(std::move(n));
+        }
+    }
+
+    void on_present_sync(uint64_t qid, uint64_t /*sc_id*/, uint32_t /*img_idx*/,
+                         const std::vector<uint64_t>& wait_sems, int32_t /*vr*/) override {
+        smrast::sync::SubmitNode n{};
+        n.frame_id = eff_fid;
+        n.kind = smrast::sync::NodeKind::Present;
+        n.logical_queue_id = qid;
+        n.waits.reserve(wait_sems.size());
+        for (uint64_t sh : wait_sems) {
+            if (sh != 0ull) {
+                n.waits.push_back({graph.current_semaphore(sh, false), false, 0ull, 0ull});
+            }
+        }
+        summary.present_syncs++;
+        if (!n.waits.empty()) graph.add_node(std::move(n));
+    }
+
+    void on_sq_cb_submit(uint64_t /*h0*/, uint64_t /*h1*/, uint32_t /*rlen*/) override {
+        smrast::sync::SubmitNode n{};
+        n.frame_id = eff_fid;
+        n.compat_slot = 0u;
+        n.kind = smrast::sync::NodeKind::ApplicationSubmit;
+        graph.add_node(std::move(n));
+        summary.sq_submits++;
+    }
+
+    void on_submit_mq(uint64_t submit_id, uint64_t queue_id, uint8_t qslot, bool is_v2,
+                      const std::vector<SmClSemOpV2>& waits,
+                      const std::vector<SmClSemOpV2>& sigs,
+                      uint32_t /*cb_count*/) override {
+        smrast::sync::SubmitNode n{};
+        n.node_id = submit_id;
+        n.frame_id = eff_fid;
+        n.logical_queue_id = queue_id;
+        n.compat_slot = qslot;
+        n.kind = smrast::sync::NodeKind::ApplicationSubmit;
+        n.waits.reserve(waits.size());
+        for (const auto& w : waits) {
+            if (w.sem_id && (is_v2 || w.value > 0ull)) {
+                const bool is_tl = is_v2 ? (w.is_timeline != 0u) : true;
+                n.waits.push_back({graph.current_semaphore(w.sem_id, is_tl), is_tl, w.value, w.stage_mask});
+            }
+        }
+        n.signals.reserve(sigs.size());
+        for (const auto& s : sigs) {
+            if (s.sem_id && (is_v2 || s.value > 0ull)) {
+                const bool is_tl = is_v2 ? (s.is_timeline != 0u) : true;
+                n.signals.push_back({graph.current_semaphore(s.sem_id, is_tl), is_tl, s.value, s.stage_mask});
+            }
+        }
+        graph.add_node(std::move(n));
+        if (is_v2) summary.mq_v2_submits++;
+        else summary.mq_submits++;
+    }
+
+    void on_bind_sparse_mq(uint8_t qslot,
+                           const std::vector<SmClSemOpV2>& waits,
+                           const std::vector<SmClSemOpV2>& sigs) override {
+        smrast::sync::SubmitNode n{};
+        n.frame_id = eff_fid;
+        n.compat_slot = qslot;
+        n.kind = smrast::sync::NodeKind::BindSparse;
+        for (const auto& w : waits) {
+            if (w.sem_id && w.value > 0ull) {
+                n.waits.push_back({graph.current_semaphore(w.sem_id, true), true, w.value, 0ull});
+            }
+        }
+        for (const auto& s : sigs) {
+            if (s.sem_id && s.value > 0ull) {
+                n.signals.push_back({graph.current_semaphore(s.sem_id, true), true, s.value, 0ull});
+            }
+        }
+        graph.add_node(std::move(n));
+        summary.sparse_mq_submits++;
+    }
+
+    void on_unknown_op(uint8_t op, size_t offset) override {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "Unknown SMCL opcode 0x%02x at offset %zu (frame %llu)",
+                      (unsigned)op, offset, (unsigned long long)eff_fid);
+        summary.error_detail = buf;
+        had_unknown_op = true;
+    }
+};
 
 } // namespace
 
@@ -168,455 +277,12 @@ bool scan_smcl_stream_into_sync_graph(const uint8_t* data, size_t len, uint64_t 
         return false;
     }
     const uint64_t eff_fid = (frame_id != 0ull) ? frame_id : hdr_fid;
-
-    while (c.ok && c.off < c.len) {
-        uint8_t op = c.u8();
-        summary.total_records++;
-        switch (op) {
-            case SMCL_OP_ALLOC_MEM: c.skip(24u); break;
-            case SMCL_OP_ALLOC_MEM_V2: c.skip(52u); break;
-            case SMCL_OP_FREE_MEM: c.skip(8u); break;
-            case SMCL_OP_DESTROY_OBJ: {
-                uint8_t kind = c.u8();
-                uint64_t oid = c.u64();
-                if (c.ok && kind == SMCL_DESTROY_SEM) graph.destroy_semaphore(oid);
-                break;
-            }
-            case SMCL_OP_CREATE_BUFFER: c.skip(24u); break;
-            case SMCL_OP_CREATE_BUFFER_V2: c.skip(36u); break;
-            case SMCL_OP_QUEUE_BIND_SPARSE: skip_bind_sparse_infos(c); break;
-            case SMCL_OP_BIND_BUF_MEM:
-            case SMCL_OP_GET_BDA:
-            case SMCL_OP_BIND_IMG_MEM:
-            case SMCL_OP_GET_AS_BDA: c.skip(24u); break;
-            case SMCL_OP_CREATE_IMAGE: c.skip(52u); break;
-            case SMCL_OP_CREATE_IMAGE_V2: {
-                c.skip(52u);
-                uint32_t vfc = c.u32();
-                c.skip_array(vfc, sizeof(VkFormat));
-                break;
-            }
-            case SMCL_OP_CREATE_SWAPCHAIN_IMG: c.skip(20u); break;
-            case SMCL_OP_CREATE_IMG_VIEW: c.skip(48u); break;
-            case SMCL_OP_CREATE_IMG_VIEW_V2: {
-                c.skip(48u);
-                uint8_t em = c.u8();
-                if (em & 1u) c.skip(4u);
-                if (em & 2u) c.skip(4u);
-                if (em & 4u) c.skip(8u);
-                break;
-            }
-            case SMCL_OP_CREATE_BUF_VIEW: c.skip(36u); break;
-            case SMCL_OP_CREATE_BUF_VIEW_V2: c.skip(44u); break;
-            case SMCL_OP_CREATE_SAMPLER: c.skip(8u + sizeof(VkSamplerCreateInfo)); break;
-            case SMCL_OP_CREATE_SAMPLER_V2: {
-                c.skip(8u + sizeof(VkSamplerCreateInfo));
-                uint8_t em = c.u8();
-                if (em & 1u) c.skip(sizeof(VkClearColorValue) + 4u);
-                if (em & 2u) c.skip(4u);
-                break;
-            }
-            case SMCL_OP_SHADER_MODULE: {
-                c.skip(28u);
-                break;
-            }
-            case SMCL_OP_CREATE_DSL: {
-                c.skip(12u);
-                uint32_t bc = c.u32();
-                c.skip_array(bc, 16u);
-                break;
-            }
-            case SMCL_OP_CREATE_DSL_V2: {
-                c.skip(12u);
-                uint32_t bc = c.u32();
-                for (uint32_t i = 0; i < bc && c.ok; ++i) {
-                    c.skip(8u);
-                    uint32_t dc = c.u32();
-                    c.skip(4u);
-                    if (c.u8()) c.skip_array(dc, 8u);
-                }
-                uint32_t bfc = c.u32();
-                c.skip_array(bfc, 4u);
-                uint32_t mlc = c.u32();
-                for (uint32_t i = 0; i < mlc && c.ok; ++i) {
-                    uint32_t tc = c.u32();
-                    c.skip_array(tc, 4u);
-                }
-                break;
-            }
-            case SMCL_OP_CREATE_PIPE_LAYOUT: {
-                c.skip(8u);
-                uint32_t sc = c.u32(); c.skip_array(sc, 8u);
-                uint32_t pc = c.u32(); c.skip_array(pc, sizeof(VkPushConstantRange));
-                break;
-            }
-            case SMCL_OP_CREATE_RENDER_PASS: {
-                c.skip(8u);
-                uint32_t ac = c.u32(); c.skip_array(ac, sizeof(VkAttachmentDescription));
-                uint32_t sc = c.u32();
-                for (uint32_t i = 0; i < sc && c.ok; ++i) {
-                    uint32_t cc = c.u32(); c.skip_array(cc, sizeof(VkAttachmentReference));
-                    if (c.u32()) c.skip(sizeof(VkAttachmentReference));
-                    uint32_t ic = c.u32(); c.skip_array(ic, sizeof(VkAttachmentReference));
-                }
-                break;
-            }
-            case SMCL_OP_CREATE_FRAMEBUFFER: {
-                c.skip(28u);
-                uint32_t ac = c.u32(); c.skip_array(ac, 8u);
-                break;
-            }
-            case SMCL_OP_CREATE_GFX_PIPE:
-            case SMCL_OP_CREATE_GFX_PIPE_V2: {
-                c.skip(28u);
-                uint32_t stc = c.u32();
-                for (uint32_t i = 0; i < stc && c.ok; ++i) {
-                    c.skip(12u);
-                    uint32_t nl = c.u32(); c.skip(nl);
-                    skip_stage_extras(c);
-                }
-                uint32_t vbc = c.u32(); c.skip_array(vbc, sizeof(VkVertexInputBindingDescription));
-                uint32_t vac = c.u32(); c.skip_array(vac, sizeof(VkVertexInputAttributeDescription));
-                c.skip(sizeof(VkPipelineInputAssemblyStateCreateInfo) + sizeof(VkPipelineRasterizationStateCreateInfo));
-                if (c.u32()) c.skip(sizeof(VkPipelineDepthStencilStateCreateInfo));
-                uint32_t cbc = c.u32(); c.skip_array(cbc, sizeof(VkPipelineColorBlendAttachmentState));
-                c.skip(24u);
-                if (c.u32()) c.skip(sizeof(VkViewport));
-                if (c.u32()) c.skip(sizeof(VkRect2D));
-                uint32_t dsc = c.u32(); c.skip_array(dsc, sizeof(VkDynamicState));
-                if (c.u32()) {
-                    uint32_t dc = c.u32();
-                    c.skip_array(dc, sizeof(VkFormat));
-                    c.skip(8u);
-                }
-                if (op == SMCL_OP_CREATE_GFX_PIPE_V2) {
-                    uint32_t em = c.u32();
-                    if (em & (1u << 0)) c.skip(sizeof(VkPipelineMultisampleStateCreateInfo) + 5u);
-                    if (em & (1u << 1)) c.skip(4u);
-                    if (em & (1u << 2)) { uint32_t vc = c.u32(); c.skip_array(vc, sizeof(VkVertexInputBindingDivisorDescriptionEXT)); }
-                    if (em & (1u << 3)) c.skip(4u);
-                    if (em & (1u << 4)) c.skip(4u);
-                    if (em & (1u << 5)) c.skip(4u);
-                    if (em & (1u << 6)) c.skip(12u);
-                    if (em & (1u << 7)) c.skip(16u);
-                    if (em & (1u << 8)) c.skip(8u);
-                    if (em & (1u << 9)) c.skip(16u);
-                    if (em & (1u << 10)) c.skip(8u);
-                }
-                break;
-            }
-            case SMCL_OP_CREATE_COMP_PIPE: {
-                c.skip(24u);
-                uint32_t nl = c.u32(); c.skip(nl);
-                skip_stage_extras(c);
-                break;
-            }
-            case SMCL_OP_ALLOC_DS: c.skip(16u); break;
-            case SMCL_OP_ALLOC_DS_V2: c.skip(20u); break;
-            case SMCL_OP_UPDATE_DS: {
-                uint32_t wc = c.u32();
-                for (uint32_t i = 0; i < wc && c.ok; ++i) {
-                    c.skip(16u);
-                    uint32_t dc = c.u32();
-                    (void)c.u32();
-                    uint8_t kind = c.u8();
-                    if (kind == 1u) c.skip_array(dc, 24u);
-                    else if (kind == 2u) c.skip_array(dc, 20u);
-                    else if (kind == 3u) c.skip_array(dc, 8u);
-                    else if (kind == 4u) c.skip_array(dc, 8u);
-                }
-                break;
-            }
-            case SMCL_OP_COPY_DS: {
-                uint32_t cc = c.u32();
-                c.skip_array(cc, 36u);
-                break;
-            }
-            case SMCL_OP_BUF_DELTA:
-            case SMCL_OP_BUF_DELTA_XOR: {
-                c.skip(16u);
-                uint32_t sl = c.u32();
-                c.skip(sl);
-                break;
-            }
-            case SMCL_OP_POOL_BLOB_REF: c.skip(40u); break;
-            case SMCL_OP_POOL_CHUNKS_REF: {
-                c.skip(16u);
-                uint32_t cc = c.u32();
-                c.skip_array(cc, 20u);
-                break;
-            }
-            case SMCL_OP_CREATE_QUERY_POOL: c.skip(24u); break;
-            case SMCL_OP_HOST_RESET_QPOOL: c.skip(16u); break;
-            case SMCL_OP_CREATE_AS: c.skip(48u); break;
-            case SMCL_OP_CREATE_RT_PIPE: {
-                c.skip(24u);
-                uint32_t stc = c.u32();
-                for (uint32_t i = 0; i < stc && c.ok; ++i) {
-                    c.skip(12u);
-                    uint32_t nl = c.u32(); c.skip(nl);
-                    skip_stage_extras(c);
-                }
-                uint32_t gc = c.u32(); c.skip_array(gc, 20u);
-                uint32_t dc = c.u32(); c.skip_array(dc, 4u);
-                break;
-            }
-            case SMCL_OP_RT_GROUP_HANDLES: {
-                c.skip(12u);
-                uint32_t gc = c.u32(), hsz = c.u32();
-                c.skip_array(gc, hsz);
-                break;
-            }
-            case SMCL_OP_CREATE_MICROMAP: c.skip(48u); break;
-            case SMCL_OP_CREATE_SEMAPHORE: {
-                uint64_t sid = c.u64();
-                uint8_t sty = c.u8();
-                uint64_t ival = c.u64();
-                if (c.ok) {
-                    graph.create_semaphore(sid, sty != 0u, ival);
-                    summary.semaphores_created++;
-                }
-                break;
-            }
-            case SMCL_OP_HOST_SIGNAL_SEM: {
-                uint64_t sid = c.u64();
-                uint64_t val = c.u64();
-                if (c.ok) {
-                    smrast::sync::SubmitNode n{};
-                    n.frame_id = eff_fid;
-                    n.kind = smrast::sync::NodeKind::HostSignal;
-                    n.signals.push_back({graph.current_semaphore(sid, true), true, val, 0ull});
-                    graph.add_node(std::move(n));
-                    summary.host_signals++;
-                }
-                break;
-            }
-            case SMCL_OP_REGISTER_QUEUE: {
-                smrast::sync::QueueKey qk{};
-                qk.queue_id = c.u64();
-                qk.family = c.u32();
-                qk.index = c.u32();
-                qk.create_flags = c.u32();
-                qk.qfam_flags = c.u32();
-                qk.compat_slot = c.u8();
-                if (c.ok) {
-                    graph.register_queue(qk);
-                    summary.queues_registered++;
-                }
-                break;
-            }
-            case SMCL_OP_SUBMIT_COMMIT: {
-                uint64_t sid = c.u64();
-                int32_t vr = c.i32();
-                if (c.ok) graph.record_submit_commit(sid, vr);
-                break;
-            }
-            case SMCL_OP_HOST_WAIT_SYNC: {
-                (void)c.u8();
-                (void)c.u64();
-                (void)c.u64();
-                (void)c.i32();
-                if (c.ok) summary.host_waits++;
-                break;
-            }
-            case SMCL_OP_ACQUIRE_SYNC: {
-                uint64_t sc_id = c.u64();
-                uint32_t img_idx = c.u32();
-                uint64_t sem_id = c.u64();
-                uint64_t fence_id = c.u64();
-                int32_t vr = c.i32();
-                (void)sc_id; (void)img_idx; (void)fence_id;
-                if (c.ok) {
-                    summary.acquire_syncs++;
-                    if (sem_id != 0ull && (vr == 0 || vr == 1000001003 /* VK_SUBOPTIMAL_KHR */)) {
-                        smrast::sync::SubmitNode n{};
-                        n.frame_id = eff_fid;
-                        n.kind = smrast::sync::NodeKind::AcquireImage;
-                        n.logical_queue_id = 0ull;
-                        n.signals.push_back({graph.current_semaphore(sem_id, false), false, 0ull, 0ull});
-                        graph.add_node(std::move(n));
-                    }
-                }
-                break;
-            }
-            case SMCL_OP_PRESENT_SYNC: {
-                uint64_t qid = c.u64();
-                uint64_t sc_id = c.u64();
-                uint32_t img_idx = c.u32();
-                int32_t vr = c.i32();
-                uint32_t wc = c.u32();
-                (void)sc_id; (void)img_idx; (void)vr;
-                if (!c.ok || wc > c.remaining() / 8u) { c.ok = false; break; }
-                smrast::sync::SubmitNode n{};
-                n.frame_id = eff_fid;
-                n.kind = smrast::sync::NodeKind::Present;
-                n.logical_queue_id = qid;
-                n.waits.reserve(wc);
-                for (uint32_t i = 0; i < wc && c.ok; ++i) {
-                    uint64_t sh = c.u64();
-                    if (c.ok && sh != 0ull) {
-                        n.waits.push_back({graph.current_semaphore(sh, false), false, 0ull, 0ull});
-                    }
-                }
-                if (c.ok) {
-                    summary.present_syncs++;
-                    if (!n.waits.empty()) graph.add_node(std::move(n));
-                }
-                break;
-            }
-            case SMCL_OP_SUBMIT_CB_POOL: {
-                c.skip(20u);
-                if (c.ok) {
-                    smrast::sync::SubmitNode n{};
-                    n.frame_id = eff_fid;
-                    n.compat_slot = 0u;
-                    n.kind = smrast::sync::NodeKind::ApplicationSubmit;
-                    graph.add_node(std::move(n));
-                    summary.sq_submits++;
-                }
-                break;
-            }
-            case SMCL_OP_SUBMIT_MQ: {
-                uint8_t qslot = c.u8();
-                uint32_t wc = c.u32();
-                if (!c.ok || wc > c.remaining() / 24u) { c.ok = false; break; }
-                smrast::sync::SubmitNode n{};
-                n.frame_id = eff_fid;
-                n.compat_slot = qslot;
-                n.kind = smrast::sync::NodeKind::ApplicationSubmit;
-                n.waits.reserve(wc);
-                for (uint32_t i = 0; i < wc && c.ok; ++i) {
-                    uint64_t sh = c.u64(), val = c.u64(), stg = c.u64();
-                    if (c.ok && sh && val > 0) {
-                        n.waits.push_back({graph.current_semaphore(sh, true), true, val, stg});
-                    }
-                }
-                uint32_t cc = c.u32();
-                c.skip_array(cc, 20u);
-                uint32_t sc = c.u32();
-                if (!c.ok || sc > c.remaining() / 24u) { c.ok = false; break; }
-                n.signals.reserve(sc);
-                for (uint32_t i = 0; i < sc && c.ok; ++i) {
-                    uint64_t sh = c.u64(), val = c.u64(), stg = c.u64();
-                    if (c.ok && sh && val > 0) {
-                        n.signals.push_back({graph.current_semaphore(sh, true), true, val, stg});
-                    }
-                }
-                if (c.ok) {
-                    graph.add_node(std::move(n));
-                    summary.mq_submits++;
-                }
-                break;
-            }
-            case SMCL_OP_SUBMIT_MQ_V2: {
-                uint64_t sid = c.u64(), qid = c.u64();
-                uint8_t qslot = c.u8();
-                (void)c.u8(); // flags
-                uint32_t wc = c.u32();
-                if (!c.ok || wc > c.remaining() / 25u) { c.ok = false; break; }
-                smrast::sync::SubmitNode n{};
-                n.node_id = sid;
-                n.frame_id = eff_fid;
-                n.logical_queue_id = qid;
-                n.compat_slot = qslot;
-                n.kind = smrast::sync::NodeKind::ApplicationSubmit;
-                n.waits.reserve(wc);
-                for (uint32_t i = 0; i < wc && c.ok; ++i) {
-                    uint64_t sh = c.u64(), val = c.u64(), stg = c.u64();
-                    uint8_t is_tl = c.u8();
-                    if (c.ok && sh) {
-                        n.waits.push_back({graph.current_semaphore(sh, is_tl != 0u), is_tl != 0u, val, stg});
-                    }
-                }
-                uint32_t cc = c.u32();
-                c.skip_array(cc, 20u);
-                uint32_t sc = c.u32();
-                if (!c.ok || sc > c.remaining() / 25u) { c.ok = false; break; }
-                n.signals.reserve(sc);
-                for (uint32_t i = 0; i < sc && c.ok; ++i) {
-                    uint64_t sh = c.u64(), val = c.u64(), stg = c.u64();
-                    uint8_t is_tl = c.u8();
-                    if (c.ok && sh) {
-                        n.signals.push_back({graph.current_semaphore(sh, is_tl != 0u), is_tl != 0u, val, stg});
-                    }
-                }
-                if (c.ok) {
-                    graph.add_node(std::move(n));
-                    summary.mq_v2_submits++;
-                }
-                break;
-            }
-            case SMCL_OP_BIND_SPARSE_MQ: {
-                uint8_t qslot = c.u8();
-                uint32_t wc = c.u32();
-                if (!c.ok || wc > c.remaining() / 16u) { c.ok = false; break; }
-                smrast::sync::SubmitNode n{};
-                n.frame_id = eff_fid;
-                n.compat_slot = qslot;
-                n.kind = smrast::sync::NodeKind::BindSparse;
-                for (uint32_t i = 0; i < wc && c.ok; ++i) {
-                    uint64_t sh = c.u64(), val = c.u64();
-                    if (c.ok && sh && val > 0) {
-                        n.waits.push_back({graph.current_semaphore(sh, true), true, val, 0ull});
-                    }
-                }
-                uint32_t sc = c.u32();
-                if (!c.ok || sc > c.remaining() / 16u) { c.ok = false; break; }
-                for (uint32_t i = 0; i < sc && c.ok; ++i) {
-                    uint64_t sh = c.u64(), val = c.u64();
-                    if (c.ok && sh && val > 0) {
-                        n.signals.push_back({graph.current_semaphore(sh, true), true, val, 0ull});
-                    }
-                }
-                skip_bind_sparse_infos(c);
-                if (c.ok) {
-                    graph.add_node(std::move(n));
-                    summary.sparse_mq_submits++;
-                }
-                break;
-            }
-            case SMCL_OP_PRESENT: c.skip(20u); break;
-            case SMCL_OP_PRESENT_V2: c.skip(40u); break;
-            case SMCL_OP_UPLOAD_BATCH: {
-                c.skip(3u);
-                uint32_t mc = c.u32(), tot_pay = c.u32();
-                for (uint32_t m = 0; m < mc && c.ok; ++m) {
-                    (void)c.u64();
-                    uint32_t sc = c.u32();
-                    c.skip_array(sc, 12u);
-                }
-                c.skip(tot_pay);
-                break;
-            }
-            case SMCL_OP_FRAME_PIPELINE_HINT: c.skip(8u); break;
-            case SMCL_OP_SUBMIT_CB_INLINE: {
-                uint32_t rlen = c.u32();
-                c.skip(rlen);
-                break;
-            }
-            case SMCL_OP_COPY_BUF: { c.skip(16u); uint32_t rc = c.u32(); c.skip_array(rc, 24u); break; }
-            case SMCL_OP_COPY_BUF_TO_IMG: { c.skip(16u); uint32_t rc = c.u32(); c.skip_array(rc, 20u); break; }
-            case SMCL_OP_BEGIN_RENDERING: c.skip(12u); break;
-            case SMCL_OP_END_RENDERING: break;
-            case SMCL_OP_BIND_PIPE: c.skip(9u); break;
-            case SMCL_OP_DRAW: case SMCL_OP_DRAW_IDX: c.skip(20u); break;
-            case SMCL_OP_DRAW_IND: case SMCL_OP_DRAW_IDX_IND: c.skip(36u); break;
-            case SMCL_OP_DISPATCH: c.skip(12u); break;
-            case SMCL_OP_DISPATCH_IND: c.skip(16u); break;
-            case SMCL_OP_REPEAT_RP_BLOCK: c.skip(12u); break;
-            default: {
-                char buf[128];
-                std::snprintf(buf, sizeof(buf), "Unknown SMCL opcode 0x%02x at offset %zu (frame %llu)",
-                              (unsigned)op, c.off - 1u, (unsigned long long)eff_fid);
-                summary.error_detail = buf;
-                summary.decode_errors++;
-                return false;
-            }
-        }
-    }
-    if (!c.ok) {
+    SyncGraphScanCallbacks cb(graph, summary, eff_fid);
+    if (!decode_smcl_stream(c, cb) || !c.ok) {
         summary.decode_errors++;
-        summary.error_detail = "Truncated SMCL record in frame " + std::to_string(eff_fid);
+        if (!cb.had_unknown_op && summary.error_detail.empty()) {
+            summary.error_detail = "Truncated SMCL record in frame " + std::to_string(eff_fid);
+        }
         return false;
     }
     return true;

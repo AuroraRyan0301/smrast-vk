@@ -1,0 +1,77 @@
+#pragma once
+// Unified HW Vulkan + SW SmRast Tap Asset Output Pipeline (P1-08 / Section 11.6 & 12.1).
+// Single shared emitter for:
+//   - fXXXXXX_gbuf_drawid_fmt98.bin       (VK_FORMAT_R32_UINT)
+//   - fXXXXXX_asset_id_fmt110.bin         (VK_FORMAT_R64_UINT)
+//   - fXXXXXX_provenance_r8ui.bin         (VK_FORMAT_R8_UINT)
+//   - fXXXXXX_confidence_r8ui.bin         (VK_FORMAT_R8_UINT)
+//   - fXXXXXX_canonical_group_ref.r32ui   (VK_FORMAT_R32_UINT)
+//   - fXXXXXX_asset_legend.jsonl          (JSON-escaped, O(P) hash aggregation)
+//   - fXXXXXX_manifest.json               (schema v2 with 8 honest split metrics)
+//   - optional fXXXXXX_asset_id.ppm & fXXXXXX_asset_prov.ppm previews
+
+#include "smrast/tap/async_writer.h"
+#include "smrast/tap/visibility_provider.h"
+#include "smrast_asset_index.h"
+#include "smrast_replay_tap.h"
+
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace smrast::tap {
+
+struct ImageLegendMeta {
+    uint32_t vk_format = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t write_ops = 0;
+};
+
+struct TapBundleEmitInput {
+    std::string out_dir;
+    uint64_t frame_id = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool export_previews = true;
+
+    std::string backend;
+    std::string icd_path;
+    std::string device_name;
+    std::string trace_dir;
+    SnapshotProvenance snapshot;
+
+    const SmAssetIndex* opt_asset_index = nullptr;
+    const std::unordered_map<uint64_t, ImageLegendMeta>* opt_img_meta = nullptr;
+
+    const uint32_t* draw_ids = nullptr;
+    const uint64_t* pixel_asset_hashes = nullptr;
+    const uint8_t*  pixel_prov_u8 = nullptr;
+    const uint32_t* pixel_asset_ids = nullptr;
+    const uint64_t* pixel_img_ids = nullptr;
+    SmReplayTapAssetResolveStats stats{};
+};
+
+// Enqueue the entire schema-v2 Tap asset plane bundle atomically via AsyncTapWriter.
+void emit_tap_asset_bundle(AsyncTapWriter& writer, const TapBundleEmitInput& in);
+
+// Enqueue a single raw binary tap plane with canonical SmReplayTapFileHeader via AsyncTapWriter.
+void emit_tap_raw_plane(AsyncTapWriter& writer,
+                        const std::string& path,
+                        uint64_t frame_id,
+                        uint32_t rp_idx,
+                        uint32_t att_idx,
+                        uint32_t width,
+                        uint32_t height,
+                        uint32_t vk_fmt,
+                        uint32_t bpp,
+                        const void* payload,
+                        size_t payload_bytes);
+
+// Enqueue a schema-v2 TapFrameManifest JSON atomically via AsyncTapWriter.
+void emit_tap_manifest(AsyncTapWriter& writer,
+                       const std::string& path,
+                       const TapFrameManifest& manifest);
+
+} // namespace smrast::tap

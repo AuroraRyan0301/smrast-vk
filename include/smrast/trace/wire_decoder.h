@@ -16,6 +16,7 @@ struct SmclWireCallbacks {
     virtual ~SmclWireCallbacks() = default;
 
     // Optional hooks — override only what the consumer cares about!
+    virtual void on_record(uint8_t /*op*/) {}
     virtual void on_pool_ref(const char* /*ext*/, uint64_t /*h0*/, uint64_t /*h1*/) {}
     virtual void on_pool_mem_ref(uint64_t /*mem*/, uint64_t /*off*/, uint64_t /*len*/,
                                  uint64_t /*h0*/, uint64_t /*h1*/, const char* /*ext*/) {}
@@ -24,7 +25,11 @@ struct SmclWireCallbacks {
     virtual void on_destroy(uint8_t /*kind*/, uint64_t /*handle*/) {}
     virtual void on_copy_ds(uint32_t /*count*/) {}
     virtual void on_sparse_bind(uint8_t /*qslot*/, bool /*is_mq*/) {}
+    virtual void on_bind_sparse_mq(uint8_t /*qslot*/,
+                                   const std::vector<SmClSemOpV2>& /*waits*/,
+                                   const std::vector<SmClSemOpV2>& /*sigs*/) {}
     virtual void on_cb_submit(uint64_t /*h0*/, uint64_t /*h1*/, uint32_t /*raw_len*/) {}
+    virtual void on_sq_cb_submit(uint64_t /*h0*/, uint64_t /*h1*/, uint32_t /*raw_len*/) {}
     virtual void on_register_queue(uint64_t /*qid*/, uint32_t /*fam*/, uint32_t /*idx*/,
                                    uint32_t /*cflags*/, uint32_t /*qflags*/, uint8_t /*cslot*/) {}
     virtual void on_create_semaphore(uint64_t /*sid*/, uint8_t /*stype*/, uint64_t /*init_val*/) {}

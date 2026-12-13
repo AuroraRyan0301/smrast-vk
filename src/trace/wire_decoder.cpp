@@ -26,6 +26,7 @@ bool decode_smcl_stream(CheckedCursor& c, SmclWireCallbacks& cb) {
     while (c.off < c.len && c.ok) {
         const size_t op_off = c.off;
         uint8_t op = c.u8();
+        cb.on_record(op);
         switch (op) {
             case SMCL_OP_ALLOC_MEM: c.skip(24); break;
             case SMCL_OP_ALLOC_MEM_V2: c.skip(52); break;
@@ -207,7 +208,10 @@ bool decode_smcl_stream(CheckedCursor& c, SmclWireCallbacks& cb) {
             case SMCL_OP_CREATE_MICROMAP: c.skip(48); break;
             case SMCL_OP_SUBMIT_CB_POOL: {
                 uint64_t h0 = c.u64(), h1 = c.u64(); uint32_t rlen = c.u32();
-                if (c.ok) cb.on_cb_submit(h0, h1, rlen);
+                if (c.ok) {
+                    cb.on_cb_submit(h0, h1, rlen);
+                    cb.on_sq_cb_submit(h0, h1, rlen);
+                }
                 break;
             }
             case SMCL_OP_CREATE_SEMAPHORE: {
@@ -291,8 +295,24 @@ bool decode_smcl_stream(CheckedCursor& c, SmclWireCallbacks& cb) {
             case SMCL_OP_BIND_SPARSE_MQ: {
                 uint8_t qslot = c.u8();
                 cb.on_sparse_bind(qslot, true);
-                uint32_t wc = c.u32(); c.skip_array(wc, 16u);
-                uint32_t sc = c.u32(); c.skip_array(sc, 16u);
+                uint32_t wc = c.u32();
+                if (!c.ok || wc > c.remaining() / 16u) { c.ok = false; break; }
+                std::vector<SmClSemOpV2> waits(wc);
+                for (uint32_t i = 0; i < wc && c.ok; ++i) {
+                    waits[i].sem_id = c.u64();
+                    waits[i].value = c.u64();
+                    waits[i].stage_mask = 0ull;
+                    waits[i].is_timeline = 1u;
+                }
+                uint32_t sc = c.u32();
+                if (!c.ok || sc > c.remaining() / 16u) { c.ok = false; break; }
+                std::vector<SmClSemOpV2> sigs(sc);
+                for (uint32_t i = 0; i < sc && c.ok; ++i) {
+                    sigs[i].sem_id = c.u64();
+                    sigs[i].value = c.u64();
+                    sigs[i].stage_mask = 0ull;
+                    sigs[i].is_timeline = 1u;
+                }
                 uint32_t ic = c.u32();
                 for (uint32_t i = 0; i < ic && c.ok; ++i) {
                     uint32_t bbc = c.u32();
@@ -305,6 +325,7 @@ bool decode_smcl_stream(CheckedCursor& c, SmclWireCallbacks& cb) {
                         c.skip_array(bc, sizeof(VkImageSubresource) + sizeof(VkOffset3D) + sizeof(VkExtent3D) + 20u);
                     }
                 }
+                if (c.ok) cb.on_bind_sparse_mq(qslot, waits, sigs);
                 break;
             }
             case SMCL_OP_PRESENT: c.skip(20); break;
@@ -342,6 +363,7 @@ bool decode_smcl_stream(CheckedCursor& c, SmclWireCallbacks& cb) {
                 break;
             }
             case SMCL_OP_FRAME_PIPELINE_HINT: c.skip(8); break;
+            case SMCL_OP_SUBMIT_CB_INLINE: { uint32_t rlen = c.u32(); c.skip(rlen); break; }
             case SMCL_OP_COPY_BUF: { c.skip(16); uint32_t rc = c.u32(); c.skip_array(rc, 24u); break; }
             case SMCL_OP_COPY_BUF_TO_IMG: { c.skip(16); uint32_t rc = c.u32(); c.skip_array(rc, 20u); break; }
             case SMCL_OP_BEGIN_RENDERING: c.skip(12); break;

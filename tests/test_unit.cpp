@@ -18,6 +18,9 @@
 #include "smrast/common/checked_math.h"
 #include "smrast/tap/visibility_provider.h"
 #include "smrast/tap/async_writer.h"
+#include "smrast/tap/output_pipeline.h"
+#include "smrast/replay/bda_relocator.h"
+#include "smrast/replay/image_layout_tracker.h"
 #include "smrast/asset/smas02_reader.h"
 
 #include <array>
@@ -30,6 +33,7 @@
 #include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <vector>
 
 namespace {
@@ -3557,5 +3561,104 @@ TEST_CASE("AsyncTapWriter Bounded Atomic I/O & GPU Reduction Shader Validation (
         CHECK_EQ(std::system(c1.c_str()), 0);
         CHECK_EQ(std::system(c2.c_str()), 0);
         std::remove(spv.c_str());
+    }
+}
+
+TEST_CASE("replay modules: BdaRelocator, ImageLayoutTracker, and TapOutputPipeline 5-plane bundle") {
+    SUBCASE("BdaRelocator translates recorded BDA ranges and patches 32-byte SBT handles") {
+        smrast::replay::BdaRelocator rel;
+        rel.register_bda(0x100000ull, 0x4000ull, 0x900000ull);
+        CHECK_EQ(rel.translate_addr(0x100120ull), 0x900120ull);
+        CHECK_EQ(rel.translate_addr(0x200000ull), 0x200000ull);
+
+        uint8_t buf[32]{};
+        uint64_t ptr = 0x100340ull;
+        std::memcpy(buf + 8, &ptr, 8);
+        CHECK_EQ(rel.relocate_bda_bytes(buf, sizeof(buf)), 1ull);
+        uint64_t out_ptr = 0;
+        std::memcpy(&out_ptr, buf + 8, 8);
+        CHECK_EQ(out_ptr, 0x900340ull);
+
+        std::string rec_h(32, 'A');
+        std::vector<uint8_t> live_h(32, 0x5Au);
+        rel.set_sbt_handle_size(32u);
+        rel.register_sbt_remap(rec_h, live_h);
+        uint8_t sbt[64]{};
+        std::memcpy(sbt + 16, rec_h.data(), 32);
+        CHECK_EQ(rel.patch_sbt_handles(sbt, sizeof(sbt)), 1ull);
+        CHECK_EQ(sbt[16], 0x5Au);
+        CHECK_EQ(sbt[47], 0x5Au);
+    }
+
+    SUBCASE("ImageLayoutTracker tracks subresource layouts and erases cleanly on destroy") {
+        smrast::replay::ImageLayoutTracker lt;
+        VkImage fake_img = reinterpret_cast<VkImage>(0x1234ull);
+        lt.set_whole(fake_img, VK_IMAGE_LAYOUT_UNDEFINED);
+        VkImageSubresourceRange r{VK_IMAGE_ASPECT_COLOR_BIT, 1u, 2u, 0u, 1u};
+        lt.set_range(fake_img, r, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        CHECK_EQ(lt.get_subres(fake_img, 1u, 0u, VK_IMAGE_LAYOUT_GENERAL), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        CHECK_EQ(lt.get_subres(fake_img, 2u, 0u, VK_IMAGE_LAYOUT_GENERAL), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        CHECK_EQ(lt.get_subres(fake_img, 0u, 0u, VK_IMAGE_LAYOUT_GENERAL), VK_IMAGE_LAYOUT_GENERAL);
+        lt.erase(fake_img);
+        CHECK_EQ(lt.get_subres(fake_img, 1u, 0u, VK_IMAGE_LAYOUT_GENERAL), VK_IMAGE_LAYOUT_GENERAL);
+    }
+
+    SUBCASE("TapOutputPipeline emits all 5 canonical binary planes + legend + schema-v2 manifest") {
+        const std::string dir = "/tmp/smrast_tap_pipe_ut_" + std::to_string((int)getpid());
+        CHECK_EQ(mkdir(dir.c_str(), 0755), 0);
+
+        smrast::tap::AsyncTapWriter w;
+        w.start();
+        const uint32_t draw_ids[4] = {1u, 1u, 2u, 0u};
+        const uint64_t hashes[4] = {0x1111ull, 0x1111ull, 0x2222ull, 0ull};
+        const uint8_t prov[4] = {SM_ASSET_PROV_SMAS01, SM_ASSET_PROV_STATIC_HASH, SM_ASSET_PROV_AMBIGUOUS, SM_ASSET_PROV_NONE};
+        const uint32_t aids[4] = {7u, 0u, 0u, 0u};
+        const uint64_t iids[4] = {100ull, 101ull, 102ull, 0ull};
+
+        smrast::tap::TapBundleEmitInput in{};
+        in.out_dir = dir;
+        in.frame_id = 42u;
+        in.width = 2u;
+        in.height = 2u;
+        in.export_previews = false;
+        in.backend = "hw_vulkan";
+        in.draw_ids = draw_ids;
+        in.pixel_asset_hashes = hashes;
+        in.pixel_prov_u8 = prov;
+        in.pixel_asset_ids = aids;
+        in.pixel_img_ids = iids;
+        in.stats.covered_px = 3u;
+        in.stats.smas_hit_px = 1u;
+        in.stats.static_hash_px = 1u;
+        in.stats.ambiguous_px = 1u;
+
+        smrast::tap::emit_tap_asset_bundle(w, in);
+        CHECK(w.flush_and_check());
+        CHECK_EQ(w.files_written(), 7u); // 5 binary planes + legend + manifest
+        w.stop();
+
+        // Check confidence plane values match provenance mapping (255, 192, 64, 0)
+        const std::string conf_p = dir + "/f000042_confidence_r8ui.bin";
+        FILE* cf = std::fopen(conf_p.c_str(), "rb");
+        REQUIRE(cf != nullptr);
+        SmReplayTapFileHeader hdr{};
+        uint8_t cvals[4]{};
+        CHECK_EQ(std::fread(&hdr, 1, sizeof(hdr), cf), sizeof(hdr));
+        CHECK_EQ(std::fread(cvals, 1, 4, cf), 4u);
+        std::fclose(cf);
+        CHECK_EQ(hdr.magic, SM_REPLAY_TAP_MAGIC);
+        CHECK_EQ(cvals[0], 255u);
+        CHECK_EQ(cvals[1], 192u);
+        CHECK_EQ(cvals[2], 64u);
+        CHECK_EQ(cvals[3], 0u);
+
+        const char* files[] = {
+            "f000042_gbuf_drawid_fmt98.bin", "f000042_asset_id_fmt110.bin",
+            "f000042_provenance_r8ui.bin", "f000042_confidence_r8ui.bin",
+            "f000042_canonical_group_ref.r32ui", "f000042_asset_legend.jsonl",
+            "f000042_manifest.json"
+        };
+        for (const char* fn : files) std::remove((dir + "/" + fn).c_str());
+        rmdir(dir.c_str());
     }
 }
