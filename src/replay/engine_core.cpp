@@ -2283,16 +2283,16 @@ bool VkReplayEngine::export_gop_checkpoint(const std::string& path, uint64_t fid
     for (const auto& kv : imgs) {
         if (kv.second != VK_NULL_HANDLE) live_img_to_rec[kv.second] = kv.first;
     }
-    for (const auto& kv : layout_tracker.raw_subres_map()) {
-        auto it = live_img_to_rec.find(kv.first.img);
-        if (it == live_img_to_rec.end()) continue;
+    layout_tracker.for_each_tracked_layout([&](VkImage im, uint32_t mip, uint32_t lay, VkImageLayout ly) {
+        auto it = live_img_to_rec.find(im);
+        if (it == live_img_to_rec.end()) return;
         CheckpointLayoutEntry le{};
         le.img_id = it->second;
-        le.mip = kv.first.mip;
-        le.layer = kv.first.layer;
-        le.vk_layout = static_cast<uint32_t>(kv.second);
+        le.mip = mip;
+        le.layer = lay;
+        le.vk_layout = static_cast<uint32_t>(ly);
         ckpt.image_layouts.push_back(le);
-    }
+    });
     std::sort(ckpt.image_layouts.begin(), ckpt.image_layouts.end(), [](const auto& a, const auto& b) {
         if (a.img_id != b.img_id) return a.img_id < b.img_id;
         if (a.mip != b.mip) return a.mip < b.mip;

@@ -3639,6 +3639,21 @@ TEST_CASE("replay modules: BdaRelocator, ImageLayoutTracker, and TapOutputPipeli
         CHECK_EQ(lt.get_subres(fake_img, 0u, 0u, VK_IMAGE_LAYOUT_GENERAL), VK_IMAGE_LAYOUT_GENERAL);
         lt.erase(fake_img);
         CHECK_EQ(lt.get_subres(fake_img, 1u, 0u, VK_IMAGE_LAYOUT_GENERAL), VK_IMAGE_LAYOUT_GENERAL);
+        // Whole-image VK_REMAINING_* fast-path must clear stale subresource overrides and stay O(1) across 10k images
+        VkImageSubresourceRange whole{VK_IMAGE_ASPECT_COLOR_BIT, 0u, VK_REMAINING_MIP_LEVELS, 0u, VK_REMAINING_ARRAY_LAYERS};
+        lt.set_range(fake_img, r, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        lt.set_range(fake_img, whole, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        CHECK_EQ(lt.get_subres(fake_img, 1u, 0u, VK_IMAGE_LAYOUT_GENERAL), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        CHECK_EQ(lt.subres_image_count(), 0u);
+        for (uint64_t k = 1; k <= 10000; ++k) {
+            VkImage im = reinterpret_cast<VkImage>(0x100000ull + k * 64ull);
+            lt.set_range(im, r, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        }
+        CHECK_EQ(lt.subres_image_count(), 10000u);
+        for (uint64_t k = 1; k <= 10000; ++k) {
+            lt.erase(reinterpret_cast<VkImage>(0x100000ull + k * 64ull));
+        }
+        CHECK_EQ(lt.subres_image_count(), 0u);
     }
 
     SUBCASE("TapOutputPipeline emits all 5 canonical binary planes + legend + schema-v2 manifest") {

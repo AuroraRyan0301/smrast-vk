@@ -8,6 +8,7 @@ static inline uint64_t db_now_ns() {
 }
 
 WwSlab g_ww_slabs[kMaxWwSlabs];
+std::atomic<uint64_t> g_ww_total_pages{0};
 std::atomic<bool> g_ww_sig_installed{false};
 struct sigaction g_prev_sigsegv{};
 
@@ -151,18 +152,20 @@ int ww_register_slab(uintptr_t page_lo, uintptr_t page_hi) {
         s.lo.store(page_lo, std::memory_order_release);
         s.hi.store(page_hi, std::memory_order_release);
         s.num_pages = npages;
-        // Choose minimal VMA-safe starting granularity for this slab:
+        // Choose minimal VMA-safe starting granularity accounting for CUMULATIVE registered WW slabs:
         // - Override env honored verbatim;
         // - Hosts with >=512K max_map_count start at 4 KB (1 page);
-        // - Tight containers (e.g. 65530) start <=64MB slabs at 4 KB, 64-256MB at 16 KB, >256MB at 64 KB
-        //   (and ENOMEM in ww_sigsegv_handler auto-escalates up to 256 KB seamlessly!).
+        // - Tight containers (e.g. vm.max_map_count=65530) budget cumulative pages across ALL slabs
+        //   against vm_max_map_count/8 (~8191 VMAs total, leaving >55K VMAs free for Wine/UE5 .ucas mappings
+        //   so mmap never hits ENOMEM / Wine virtual.c:1921!).
         uint32_t init_gran = 1u;
         if (pg_geom.ww_gran_override_pages > 0u) {
             init_gran = pg_geom.ww_gran_override_pages;
         } else if (pg_geom.vm_max_map_count < 524288ull) {
-            const uint64_t budget_vmas = std::max<uint64_t>(4096ull, pg_geom.vm_max_map_count / 4u);
-            while ((uint64_t)npages > budget_vmas * (uint64_t)init_gran && init_gran < 64u) {
-                init_gran *= 4u;
+            const uint64_t cum_pages = g_ww_total_pages.load(std::memory_order_relaxed) + static_cast<uint64_t>(npages);
+            const uint64_t budget_vmas = std::max<uint64_t>(2048ull, pg_geom.vm_max_map_count / 8u);
+            while (cum_pages > budget_vmas * static_cast<uint64_t>(init_gran) && init_gran < 64u) {
+                init_gran *= 2u;
             }
             if (init_gran > 64u) init_gran = 64u;
         }
@@ -199,6 +202,7 @@ int ww_register_slab(uintptr_t page_lo, uintptr_t page_hi) {
             s.state.store(0u, std::memory_order_release);
             return -1;
         }
+        g_ww_total_pages.fetch_add(static_cast<uint64_t>(npages), std::memory_order_relaxed);
         return (int)i;
     }
     return -1;
@@ -250,6 +254,7 @@ void ww_unregister_slab(int slot) {
     s.dirty_list = nullptr;
     s.lo.store(0, std::memory_order_release);
     s.hi.store(0, std::memory_order_release);
+    g_ww_total_pages.fetch_sub(static_cast<uint64_t>(s.num_pages), std::memory_order_relaxed);
     s.num_pages = 0;
     s.dirty_cnt.store(0u, std::memory_order_relaxed);
     s.overflow.store(0u, std::memory_order_relaxed);
