@@ -39,6 +39,7 @@ struct ZstdDec {
 
 std::string find_pool_file_exact(const std::string& pool_dir, uint64_t h0, uint64_t h1, const char* ext);
 std::string find_pool_file(const std::string& pool_dir, uint64_t h0, uint64_t h1, const char* ext);
+void invalidate_pool_dir_index(const std::string& pool_dir);
 
 inline uint64_t pool_cache_key(uint64_t h0, uint64_t h1) noexcept {
     return h0 ^ (h1 * 0x9E3779B97F4A7C15ull);
@@ -77,7 +78,7 @@ struct PrefetchedFrame {
 };
 
 struct FramePrefetcher {
-    static constexpr size_t WINDOW = 6;
+    static constexpr size_t WINDOW = 16;
     const std::string& dir;
     const std::string& pool_dir;
     const ZstdDec& zstd;

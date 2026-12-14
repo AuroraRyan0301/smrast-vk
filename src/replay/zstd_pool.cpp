@@ -4,10 +4,14 @@
 #include "smrast_calllog.h"
 #include "smrast_trace_compiler.h"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <dirent.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace smrast::replay {
 
@@ -25,16 +29,21 @@ bool ZstdDec::init() {
 }
 
 bool ZstdDec::read_file(const std::string& path, std::vector<uint8_t>& out) const {
-    FILE* f = fopen(path.c_str(), "rb");
-    if (!f) return false;
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (sz <= 0) { fclose(f); return false; }
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size <= 0) { ::close(fd); return false; }
+    const size_t sz = static_cast<size_t>(st.st_size);
     thread_local std::vector<uint8_t> raw;
-    raw.resize((size_t)sz);
-    if (fread(raw.data(), 1, (size_t)sz, f) != (size_t)sz) { fclose(f); return false; }
-    fclose(f);
+    raw.resize(sz);
+    size_t got = 0;
+    while (got < sz) {
+        ssize_t n = ::read(fd, raw.data() + got, sz - got);
+        if (n < 0) { if (errno == EINTR) continue; ::close(fd); return false; }
+        if (n == 0) { ::close(fd); return false; }
+        got += static_cast<size_t>(n);
+    }
+    ::close(fd);
     bool is_zst = (raw.size() >= 4 && raw[0] == 0x28 && raw[1] == 0xB5 && raw[2] == 0x2F && raw[3] == 0xFD);
     if (!is_zst) { out.assign(raw.begin(), raw.end()); return true; }
     if (!decompress) return false;
@@ -65,7 +74,121 @@ bool ZstdDec::read_file(const std::string& path, std::vector<uint8_t>& out) cons
     return true;
 }
 
+namespace {
+
+struct PoolKey128 {
+    uint64_t h0 = 0;
+    uint64_t h1 = 0;
+    bool operator==(const PoolKey128& o) const noexcept { return h0 == o.h0 && h1 == o.h1; }
+};
+struct PoolKey128Hash {
+    size_t operator()(const PoolKey128& k) const noexcept {
+        return static_cast<size_t>(k.h0 ^ (k.h1 * 0x9E3779B97F4A7C15ull));
+    }
+};
+
+// Bit flags per (h0, h1) inside a single directory:
+// bit 0: .cb.zst, bit 1: .cb, bit 2: .chk.zst, bit 3: .chk, bit 4: .mem.zst, bit 5: .mem, bit 6: .spv.zst, bit 7: .spv
+struct PoolDirIndexEntry {
+    bool valid = false;
+    std::unordered_map<PoolKey128, uint8_t, PoolKey128Hash> files;
+};
+
+static inline bool parse_hex16(const char* s, uint64_t& out) noexcept {
+    uint64_t v = 0;
+    for (int i = 0; i < 16; ++i) {
+        char ch = s[i];
+        uint64_t d = 0;
+        if (ch >= '0' && ch <= '9') d = (uint64_t)(ch - '0');
+        else if (ch >= 'a' && ch <= 'f') d = (uint64_t)(ch - 'a' + 10);
+        else if (ch >= 'A' && ch <= 'F') d = (uint64_t)(ch - 'A' + 10);
+        else return false;
+        v = (v << 4) | d;
+    }
+    out = v;
+    return true;
+}
+
+static inline uint8_t ext_to_mask(const char* ext, bool zst) noexcept {
+    if (!ext) return 0u;
+    if (strcmp(ext, "cb") == 0)  return zst ? (1u << 0) : (1u << 1);
+    if (strcmp(ext, "chk") == 0) return zst ? (1u << 2) : (1u << 3);
+    if (strcmp(ext, "mem") == 0) return zst ? (1u << 4) : (1u << 5);
+    if (strcmp(ext, "spv") == 0) return zst ? (1u << 6) : (1u << 7);
+    return 0u;
+}
+
+static std::mutex g_pool_idx_mtx;
+static std::unordered_map<std::string, std::shared_ptr<PoolDirIndexEntry>> g_pool_idx_map;
+
+static std::shared_ptr<PoolDirIndexEntry> get_or_build_pool_index(const std::string& dir) {
+    {
+        std::lock_guard<std::mutex> lk(g_pool_idx_mtx);
+        auto it = g_pool_idx_map.find(dir);
+        if (it != g_pool_idx_map.end()) return it->second;
+    }
+    auto entry = std::make_shared<PoolDirIndexEntry>();
+    DIR* dp = ::opendir(dir.c_str());
+    if (dp) {
+        entry->valid = true;
+        entry->files.reserve(4096u);
+        while (struct dirent* de = ::readdir(dp)) {
+            const char* n = de->d_name;
+            size_t len = strlen(n);
+            if (len < 35u || n[32] != '.') continue;
+            uint64_t h0 = 0, h1 = 0;
+            if (!parse_hex16(n, h0) || !parse_hex16(n + 16, h1)) continue;
+            const char* rest = n + 33;
+            uint8_t bit = 0u;
+            if (strcmp(rest, "cb.zst") == 0)       bit = (1u << 0);
+            else if (strcmp(rest, "cb") == 0)      bit = (1u << 1);
+            else if (strcmp(rest, "chk.zst") == 0) bit = (1u << 2);
+            else if (strcmp(rest, "chk") == 0)     bit = (1u << 3);
+            else if (strcmp(rest, "mem.zst") == 0) bit = (1u << 4);
+            else if (strcmp(rest, "mem") == 0)     bit = (1u << 5);
+            else if (strcmp(rest, "spv.zst") == 0) bit = (1u << 6);
+            else if (strcmp(rest, "spv") == 0)     bit = (1u << 7);
+            if (bit) entry->files[{h0, h1}] |= bit;
+        }
+        ::closedir(dp);
+    }
+    std::lock_guard<std::mutex> lk(g_pool_idx_mtx);
+    auto& slot = g_pool_idx_map[dir];
+    if (!slot) slot = entry;
+    return slot;
+}
+
+} // namespace
+
+void invalidate_pool_dir_index(const std::string& pool_dir) {
+    std::lock_guard<std::mutex> lk(g_pool_idx_mtx);
+    if (pool_dir.empty()) {
+        g_pool_idx_map.clear();
+    } else {
+        g_pool_idx_map.erase(pool_dir);
+        g_pool_idx_map.erase(pool_dir + "_compiled");
+    }
+}
+
 std::string find_pool_file_exact(const std::string& pool_dir, uint64_t h0, uint64_t h1, const char* ext) {
+    const uint8_t zbit = ext_to_mask(ext, true);
+    const uint8_t rbit = ext_to_mask(ext, false);
+    if (zbit || rbit) {
+        auto idx = get_or_build_pool_index(pool_dir);
+        if (!idx->valid) return {};
+        auto it = idx->files.find({h0, h1});
+        if (it == idx->files.end()) return {};
+        char p[512];
+        if (it->second & zbit) {
+            snprintf(p, sizeof(p), "%s/%016llx%016llx.%s.zst", pool_dir.c_str(), (unsigned long long)h0, (unsigned long long)h1, ext);
+            return p;
+        }
+        if (it->second & rbit) {
+            snprintf(p, sizeof(p), "%s/%016llx%016llx.%s", pool_dir.c_str(), (unsigned long long)h0, (unsigned long long)h1, ext);
+            return p;
+        }
+        return {};
+    }
     char p[512];
     snprintf(p, sizeof(p), "%s/%016llx%016llx.%s.zst", pool_dir.c_str(), (unsigned long long)h0, (unsigned long long)h1, ext);
     struct stat st{};

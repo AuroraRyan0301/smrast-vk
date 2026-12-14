@@ -31,6 +31,7 @@
 #include "smrast/replay/image_layout_tracker.h"
 #include "smrast/replay/checkpoint.h"
 #include "smrast/replay/alloc_policy.h"
+#include "smrast/replay/zstd_pool.h"
 #include "smrast/asset/smas02_reader.h"
 #include "smrast/asset/resolver_context.h"
 
@@ -4595,4 +4596,74 @@ TEST_CASE("Round 3 P0/P1 regression gates: R3-07, R3-09, R3-13, R3-14, R3-16, re
         // Non-strict mode still degrades to isolated fallback
         CHECK(classify_placed_image_bind(false, false, true, true, true, false) == PlacedImageBindDecision::IsolatedDedicatedFallback);
     }
+
+    SUBCASE("P1-1 Per-DS epoch hazard tracking (handle reuse, retired lane, active lane)") {
+        using smrast::replay::DsBindEpoch;
+        using smrast::replay::DsHazardPlan;
+        using smrast::replay::accumulate_ds_hazard;
+        VkDescriptorSet dsA = reinterpret_cast<VkDescriptorSet>(0xA001ull);
+        VkDescriptorSet dsB = reinterpret_cast<VkDescriptorSet>(0xB002ull);
+        DsBindEpoch st{};
+        st.live_ds = dsA;
+        st.single_q_seq = 10ull;
+        st.mq_lane_val[0] = 25ull;
+        uint64_t done_lanes[3] = {20ull, 0ull, 0ull};
+
+        // 1. Handle reuse (ALLOC_DS gave new live_ds dsB for same recorded dsid): MUST require 0 wait!
+        DsHazardPlan p_reuse{};
+        accumulate_ds_hazard(st, dsB, 5ull, done_lanes, p_reuse);
+        CHECK_FALSE(p_reuse.any_wait());
+
+        // 2. Same live_ds, already retired on both single-q and MQ lane -> 0 wait!
+        uint64_t done_after[3] = {25ull, 0ull, 0ull};
+        DsHazardPlan p_retired{};
+        accumulate_ds_hazard(st, dsA, 10ull, done_after, p_retired);
+        CHECK_FALSE(p_retired.any_wait());
+
+        // 3. Same live_ds, still in flight -> exact targeted lane/seq wait (no global drain)!
+        DsHazardPlan p_inflight{};
+        accumulate_ds_hazard(st, dsA, 9ull, done_lanes, p_inflight);
+        CHECK(p_inflight.any_wait());
+        CHECK_EQ(p_inflight.req_single_q_seq, 10ull);
+        CHECK_EQ(p_inflight.req_mq_lane_val[0], 25ull);
+        CHECK_EQ(p_inflight.req_mq_lane_val[1], 0ull);
+    }
+
+    SUBCASE("P1-2 PoolDirIndex O(1) directory scan and POSIX ZstdDec::read_file") {
+    char tmpl[] = "/tmp/smrast_pool_idx_ut_XXXXXX";
+    char* d = mkdtemp(tmpl);
+    CHECK(d != nullptr);
+    if (!d) return;
+    std::string dir(d);
+    const uint64_t h0 = 0x0123456789abcdefull;
+    const uint64_t h1 = 0xfedcba9876543210ull;
+    std::string raw_path = dir + "/0123456789abcdeffedcba9876543210.cb";
+    std::string zst_path = dir + "/0123456789abcdeffedcba9876543210.chk.zst";
+    {
+        FILE* f = fopen(raw_path.c_str(), "wb");
+        CHECK(f != nullptr);
+        const char payload[] = "SMRAST_POOL_TEST_PAYLOAD";
+        fwrite(payload, 1, sizeof(payload) - 1, f);
+        fclose(f);
+    }
+    {
+        FILE* f = fopen(zst_path.c_str(), "wb");
+        CHECK(f != nullptr);
+        const char payload[] = "RAW_NON_ZST";
+        fwrite(payload, 1, sizeof(payload) - 1, f);
+        fclose(f);
+    }
+    smrast::replay::invalidate_pool_dir_index(dir);
+    CHECK_EQ(smrast::replay::find_pool_file_exact(dir, h0, h1, "cb"), raw_path);
+    CHECK_EQ(smrast::replay::find_pool_file_exact(dir, h0, h1, "chk"), zst_path);
+    CHECK_EQ(smrast::replay::find_pool_file_exact(dir, h0, h1, "mem"), std::string());
+    smrast::replay::ZstdDec dec{};
+    std::vector<uint8_t> buf;
+    CHECK(dec.read_file(raw_path, buf));
+    CHECK_EQ(std::string(buf.begin(), buf.end()), std::string("SMRAST_POOL_TEST_PAYLOAD"));
+    smrast::replay::invalidate_pool_dir_index(dir);
+    unlink(raw_path.c_str());
+    unlink(zst_path.c_str());
+    rmdir(dir.c_str());
+}
 }

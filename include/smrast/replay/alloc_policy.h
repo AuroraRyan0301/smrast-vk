@@ -103,4 +103,34 @@ inline PlacedImageBindDecision classify_placed_image_bind(bool force_ded, bool o
     return PlacedImageBindDecision::IsolatedDedicatedFallback;
 }
 
+
+struct DsBindEpoch {
+    VkDescriptorSet live_ds = VK_NULL_HANDLE;
+    uint64_t single_q_seq = 0ull;
+    uint64_t mq_lane_val[3] = {0ull, 0ull, 0ull};
+};
+
+struct DsHazardPlan {
+    uint64_t req_single_q_seq = 0ull;
+    uint64_t req_mq_lane_val[3] = {0ull, 0ull, 0ull};
+    bool any_wait() const noexcept {
+        return req_single_q_seq > 0ull || req_mq_lane_val[0] > 0ull ||
+               req_mq_lane_val[1] > 0ull || req_mq_lane_val[2] > 0ull;
+    }
+};
+
+inline void accumulate_ds_hazard(const DsBindEpoch& st, VkDescriptorSet cur_live_ds,
+                                 uint64_t retired_sq_seq, const uint64_t lane_completed[3],
+                                 DsHazardPlan& plan) {
+    if (st.live_ds == VK_NULL_HANDLE || st.live_ds != cur_live_ds) return;
+    if (st.single_q_seq > retired_sq_seq && st.single_q_seq > plan.req_single_q_seq) {
+        plan.req_single_q_seq = st.single_q_seq;
+    }
+    for (uint32_t l = 0u; l < 3u; ++l) {
+        if (st.mq_lane_val[l] > lane_completed[l] && st.mq_lane_val[l] > plan.req_mq_lane_val[l]) {
+            plan.req_mq_lane_val[l] = st.mq_lane_val[l];
+        }
+    }
+}
+
 } // namespace smrast::replay

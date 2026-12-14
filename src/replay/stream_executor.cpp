@@ -1409,6 +1409,7 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 VkDescriptorSet ds = alloc_ds(dslid, var_cnt);
                 if (ds) {
                     dss[dsid] = ds;
+                    bound_non_uab_ds.erase(dsid);
                     auto mit = dsl_metas.find(dslid);
                     ds_is_uab[dsid] = (mit != dsl_metas.end() && mit->second.is_uab);
                 }
@@ -1427,10 +1428,10 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 scratch_as.clear();
                 scratch_as_w.clear();
 #endif
-                bool need_drain_ds = false;
+                scratch_mutated_ds.clear();
                 for (uint32_t i = 0; i < wc; ++i) {
                     uint64_t dsid = c.u64();
-                    if (!sync_mode && !need_drain_ds && bound_non_uab_ds.count(dsid)) need_drain_ds = true;
+                    if (!sync_mode && !bound_non_uab_ds.empty() && bound_non_uab_ds.count(dsid)) scratch_mutated_ds.push_back(dsid);
                     uint32_t b = c.u32(), ae = c.u32(), dc = c.u32(), dt = c.u32();
                     uint8_t kind = c.u8();
                     VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -1563,15 +1564,8 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 if (seen_mq && mq_sync_ds && !scratch_ws.empty()) {
                     flush_mq_uploads();
                     wait_resolved_mq_lanes();
-                } else if (need_drain_ds && has_gpu_work_inflight()) {
-                    if (seen_mq) {
-                        for (uint8_t l = 0; l < 4u; ++l) reap_mq_slot(l);
-                    }
-                    if (has_gpu_work_inflight()) {
-                        stat_drain_ds++; drain_all_gpu(DrainReason::DsHazard);
-                    } else {
-                        bound_non_uab_ds.clear();
-                    }
+                } else if (!scratch_mutated_ds.empty()) {
+                    resolve_ds_hazards(scratch_mutated_ds);
                 }
                 if (!scratch_ws.empty()) UpdateDescriptorSets(dev, (uint32_t)scratch_ws.size(), scratch_ws.data(), 0, nullptr);
                 prof_ds_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dt0).count();
@@ -1583,7 +1577,7 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 uint32_t cc = c.u32();
                 scratch_cps.clear();
                 scratch_cps.reserve(cc);
-                bool need_drain_ds = false;
+                scratch_mutated_ds.clear();
                 for (uint32_t i = 0; i < cc; ++i) {
                     VkCopyDescriptorSet cp{VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET};
                     uint64_t src_id = c.u64();
@@ -1591,7 +1585,7 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                     cp.srcBinding = c.u32();
                     cp.srcArrayElement = c.u32();
                     uint64_t dst_id = c.u64();
-                    if (!sync_mode && !need_drain_ds && bound_non_uab_ds.count(dst_id)) need_drain_ds = true;
+                    if (!sync_mode && !bound_non_uab_ds.empty() && bound_non_uab_ds.count(dst_id)) scratch_mutated_ds.push_back(dst_id);
                     cp.dstSet = lookup(dss, dst_id);
                     cp.dstBinding = c.u32();
                     cp.dstArrayElement = c.u32();
@@ -1662,15 +1656,8 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 if (seen_mq && mq_sync_ds2 && !scratch_cps.empty()) {
                     flush_mq_uploads();
                     wait_resolved_mq_lanes();
-                } else if (need_drain_ds && has_gpu_work_inflight()) {
-                    if (seen_mq) {
-                        for (uint8_t l = 0; l < 4u; ++l) reap_mq_slot(l);
-                    }
-                    if (has_gpu_work_inflight()) {
-                        stat_drain_ds++; drain_all_gpu(DrainReason::DsHazard);
-                    } else {
-                        bound_non_uab_ds.clear();
-                    }
+                } else if (!scratch_mutated_ds.empty()) {
+                    resolve_ds_hazards(scratch_mutated_ds);
                 }
                 if (!scratch_cps.empty()) UpdateDescriptorSets(dev, 0, nullptr, (uint32_t)scratch_cps.size(), scratch_cps.data());
                 prof_ds_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dt0).count();
@@ -2092,6 +2079,7 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 break;
             }
             case SMCL_OP_HOST_SIGNAL_SEM: {
+                if (coal_active) flush_coalesced_mq();
                 // N03 / R3-01: validate full 16B payload AND SignalSemaphore VkResult BEFORE mutating DAG/reorderer!
                 uint64_t sid = c.u64(), val = c.u64();
                 if (!c.ok) { stat_decode_errors++; break; }
@@ -2189,6 +2177,7 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 break;
             }
             case SMCL_OP_PRESENT_SYNC: {
+                if (coal_active) flush_coalesced_mq();
                 // Wire layout: queue_id(8), swapchain_id(8), img_idx(4), vk_result(4), wc(4), wait_sems[wc](8*wc)
                 if (!c.bytes(24)) { stat_decode_errors++; break; }
                 uint32_t wc = c.u32();
@@ -2313,6 +2302,7 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 break;
             }
             case SMCL_OP_BIND_SPARSE_MQ: {
+                if (coal_active) flush_coalesced_mq();
                 ensure_lazy_retire_for_hazard();
                 seen_mq = true;
                 uint8_t qslot = c.u8();
@@ -2446,6 +2436,7 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
             }
             case SMCL_OP_PRESENT:
             case SMCL_OP_PRESENT_V2: {
+                if (coal_active) flush_coalesced_mq();
                 uint64_t iid = c.u64(); uint32_t w = c.u32(), h = c.u32(), fmt = c.u32();
                 if (op == SMCL_OP_PRESENT_V2) { (void)c.u64(); (void)c.u64(); (void)c.u32(); }
                 if (!c.ok) { stat_decode_errors++; break; }

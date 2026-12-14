@@ -429,7 +429,21 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                     }
                     if (!sync_mode && dsid) {
                         auto uit = ds_is_uab.find(dsid);
-                        if (uit == ds_is_uab.end() || !uit->second) bound_non_uab_ds.insert(dsid);
+                        if (uit == ds_is_uab.end() || !uit->second) {
+                            VkDescriptorSet live_ds = scratch_ds[k];
+                            auto& st = bound_non_uab_ds[dsid];
+                            if (st.live_ds != live_ds) {
+                                st = DsBindEpoch{};
+                                st.live_ds = live_ds;
+                            }
+                            if (cur_rec_is_mq && cur_rec_mq_lane < 3u) {
+                                if (cur_rec_mq_target_val > st.mq_lane_val[cur_rec_mq_lane])
+                                    st.mq_lane_val[cur_rec_mq_lane] = cur_rec_mq_target_val;
+                            } else {
+                                const uint64_t tgt_seq = global_submit_seq + 1ull;
+                                if (tgt_seq > st.single_q_seq) st.single_q_seq = tgt_seq;
+                            }
+                        }
                     }
                 }
                 if (pl && cnt) CmdBindDescriptorSets(cb, (VkPipelineBindPoint)cmd.u[0], pl, cmd.u[1], cnt, scratch_ds.data(),

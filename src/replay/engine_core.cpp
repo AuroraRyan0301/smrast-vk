@@ -410,6 +410,7 @@ bool VkReplayEngine::has_gpu_work_inflight() const {
     for (size_t s = 0; s < NUM_SLOTS; ++s) {
         if (slots[s].in_flight || mq_present_inflight[s]) return true;
     }
+    if (coal_active) return true;
     if (seen_mq) {
         for (int l = 0; l < 4; ++l) if (!mq_inflight[l].empty()) return true;
     }
@@ -509,6 +510,17 @@ bool VkReplayEngine::alloc_staging_slice(size_t bytes, uint64_t& out_off) {
             flush_mq_uploads();
             reclaim_staging_ring();
             continue;
+        }
+        if (coal_active && coal_inline_had_staging && !in_coal_recording) {
+            flush_coalesced_mq();
+            reclaim_staging_ring();
+            if ((staging_head + bytes <= staging_tail + staging_ring_cap) &&
+                (staging_head % staging_ring_cap) + bytes <= staging_ring_cap) {
+                out_off = staging_head % staging_ring_cap;
+                staging_head += bytes;
+                has_staging_in_batch = true;
+                return true;
+            }
         }
         if (!staging_inflight.empty()) {
             VkSemaphore wsem = staging_inflight.front().sem ? staging_inflight.front().sem : upload_sem;
@@ -662,6 +674,7 @@ VkReplayEngine::MqExecSlot VkReplayEngine::acquire_mq_slot(uint8_t lane, size_t 
 VkResult VkReplayEngine::wait_resolved_mq_lanes() {
     stat_wait_mq_lanes++;
     if (device_lost) return VK_ERROR_DEVICE_LOST;
+    if (coal_active) flush_coalesced_mq();
     auto wt0 = std::chrono::steady_clock::now();
     VkResult wr = VK_SUCCESS;
     if (WaitSemaphores) {
@@ -704,6 +717,7 @@ VkResult VkReplayEngine::wait_resolved_mq_lanes() {
 
 void VkReplayEngine::flush_mq_uploads() {
     if (pending_upds.empty() && pending_copy_groups.empty() && pending_qresets.empty()) return;
+    if (coal_active) flush_coalesced_mq();
     if (device_lost) {
         pending_upds.clear(); pending_upd_bytes.clear();
         pending_copy_groups.clear(); pending_qresets.clear();
@@ -841,6 +855,7 @@ void VkReplayEngine::retire_slot(size_t s) {
         } else {
             ResetFences(dev, 1, &sl.fence);
             sl.in_flight = false;
+            if (sl.submit_seq > retired_submit_seq) retired_submit_seq = sl.submit_seq;
         }
     }
     if (!proven_complete) return; // Fail-closed: NEVER reset pools or destroy objects without CompletionProof!
@@ -1017,6 +1032,91 @@ void VkReplayEngine::submit_current_batch(bool with_fence) {
     }
 }
 
+void VkReplayEngine::resolve_ds_hazards(const std::vector<uint64_t>& mutated_ds) {
+    if (sync_mode || mutated_ds.empty() || bound_non_uab_ds.empty()) return;
+    auto build_plan = [&]() -> DsHazardPlan {
+        DsHazardPlan plan{};
+        for (uint64_t dsid : mutated_ds) {
+            auto it = bound_non_uab_ds.find(dsid);
+            if (it == bound_non_uab_ds.end()) continue;
+            VkDescriptorSet live_ds = lookup(dss, dsid);
+            if (it->second.live_ds != live_ds) {
+                bound_non_uab_ds.erase(it);
+                continue;
+            }
+            accumulate_ds_hazard(it->second, live_ds, retired_submit_seq, lane_completed_val, plan);
+        }
+        return plan;
+    };
+    DsHazardPlan plan = build_plan();
+    if (!plan.any_wait()) {
+        for (uint64_t dsid : mutated_ds) bound_non_uab_ds.erase(dsid);
+        return;
+    }
+    // Step 1: Non-blocking reap of completed MQ lanes before waiting
+    if (seen_mq) {
+        for (uint8_t l = 0u; l < 3u; ++l) {
+            if (plan.req_mq_lane_val[l] > lane_completed_val[l]) reap_mq_slot(l);
+        }
+        plan = build_plan();
+        if (!plan.any_wait()) {
+            for (uint64_t dsid : mutated_ds) bound_non_uab_ds.erase(dsid);
+            return;
+        }
+    }
+    // Step 2: Targeted MQ per-lane timeline semaphore wait (ZERO vkQueueWaitIdle / global drain!)
+    if (coal_active && coal_lane < 3u && plan.req_mq_lane_val[coal_lane] >= coal_cand_lane_val) {
+        flush_coalesced_mq();
+    }
+    bool need_fallback_drain = false;
+    if (seen_mq) {
+        for (uint8_t l = 0u; l < 3u; ++l) {
+            const uint64_t req = plan.req_mq_lane_val[l];
+            if (req <= lane_completed_val[l]) continue;
+            if (lane_done_sem[l] && WaitSemaphores && req <= lane_done_val[l] && !device_lost) {
+                auto wt0 = std::chrono::steady_clock::now();
+                VkResult wr = wait_timeline_sem_bounded(WaitSemaphores, dev, lane_done_sem[l], req,
+                                                        sync_faulted, device_lost, stat_submit_fail,
+                                                        "resolve_ds_hazards lane_done_sem");
+                prof_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wt0).count();
+                if (wr == VK_SUCCESS) {
+                    if (req > lane_completed_val[l]) lane_completed_val[l] = req;
+                    reap_mq_slot(l);
+                }
+            } else {
+                need_fallback_drain = true;
+            }
+        }
+    }
+    // Step 3: Targeted single-queue FrameSlot fence retirement (ZERO vkQueueWaitIdle!)
+    if (plan.req_single_q_seq > retired_submit_seq && !need_fallback_drain) {
+        if (plan.req_single_q_seq <= global_submit_seq) {
+            size_t best_slot = NUM_SLOTS;
+            uint64_t best_seq = UINT64_MAX;
+            for (size_t s = 0; s < NUM_SLOTS; ++s) {
+                if (slots[s].in_flight && slots[s].submit_seq >= plan.req_single_q_seq && slots[s].submit_seq < best_seq) {
+                    best_seq = slots[s].submit_seq;
+                    best_slot = s;
+                }
+            }
+            if (best_slot < NUM_SLOTS) {
+                retire_slot(best_slot);
+            } else {
+                need_fallback_drain = true;
+            }
+        } else {
+            // Bound inside current unsubmitted cur_slot -> must flush & wait
+            need_fallback_drain = true;
+        }
+    }
+    if (need_fallback_drain && has_gpu_work_inflight()) {
+        stat_drain_ds++;
+        drain_all_gpu(DrainReason::DsHazard);
+    } else {
+        for (uint64_t dsid : mutated_ds) bound_non_uab_ds.erase(dsid);
+    }
+}
+
 bool VkReplayEngine::drain_all_gpu(DrainReason reason) {
     stat_drains++;
     const size_t ridx = static_cast<size_t>(reason);
@@ -1034,6 +1134,7 @@ bool VkReplayEngine::drain_all_gpu(DrainReason reason) {
         return !device_lost && !sync_faulted;
     }
     if (seen_mq) {
+        if (coal_active) flush_coalesced_mq();
         flush_mq_uploads();
         FrameSlot& cur = slots[cur_slot];
         if (cur.cb_used > cur.cb_submitted) submit_current_batch(false);
@@ -1092,6 +1193,10 @@ bool VkReplayEngine::drain_all_gpu(DrainReason reason) {
             if (!sl.destroys.empty()) exec_destroys(sl.destroys);
         }
         in_suspended_rp = false;
+        if (global_submit_seq > retired_submit_seq) retired_submit_seq = global_submit_seq;
+        for (uint8_t l = 0u; l < 3u; ++l) {
+            if (lane_done_val[l] > lane_completed_val[l]) lane_completed_val[l] = lane_done_val[l];
+        }
         bound_non_uab_ds.clear();
         return true;
     }
@@ -1135,6 +1240,7 @@ bool VkReplayEngine::drain_all_gpu(DrainReason reason) {
         if (!sl.destroys.empty()) exec_destroys(sl.destroys);
     }
     in_suspended_rp = false;
+    if (global_submit_seq > retired_submit_seq) retired_submit_seq = global_submit_seq;
     bound_non_uab_ds.clear();
     return true;
 }
@@ -1890,6 +1996,7 @@ VkImageAspectFlags VkReplayEngine::tap_full_aspect(VkFormat fmt, bool is_depth) 
 }
 
 void VkReplayEngine::signal_binary_sem_gpu(uint64_t sem_id, uint8_t lane) {
+    if (coal_active) flush_coalesced_mq();
     if (device_lost || sem_id == 0ull || bin_sem_gpu_signaled.count(sem_id) != 0u) return;
     VkSemaphore s = lookup(sems, sem_id);
     if (!s) return;
@@ -1914,6 +2021,7 @@ void VkReplayEngine::signal_binary_sem_gpu(uint64_t sem_id, uint8_t lane) {
 }
 
 void VkReplayEngine::consume_binary_sems_gpu(const std::vector<uint64_t>& sem_ids, uint8_t lane) {
+    if (coal_active) flush_coalesced_mq();
     if (device_lost || sem_ids.empty()) return;
     std::vector<uint64_t> active_ids;
     std::vector<VkSemaphore> active_sems;
@@ -1954,11 +2062,187 @@ void VkReplayEngine::consume_binary_sems_gpu(const std::vector<uint64_t>& sem_id
     }
 }
 
+void VkReplayEngine::flush_coalesced_mq() {
+    if (!coal_active) return;
+    const uint8_t lane = coal_lane;
+    const uint64_t cand_lane_val = coal_cand_lane_val;
+    const uint64_t new_upload_waited = coal_new_upload_waited;
+    const bool inline_had_staging = coal_inline_had_staging;
+    const uint64_t inline_staging_end = coal_inline_staging_end;
+    MqExecSlot ms = std::move(coal_ms);
+    coal_ms = MqExecSlot{};
+    auto subs = std::move(coal_subs);
+    coal_subs.clear();
+    coal_total_cbs = 0u;
+    coal_inline_had_staging = false;
+    coal_inline_staging_end = 0ull;
+    coal_active = false;
+    if (subs.empty() || device_lost) {
+        if (ms.cp && ResetCommandPool && !device_lost) ResetCommandPool(dev, ms.cp, 0);
+        if (ms.cp) mq_free[lane].push_back(std::move(ms));
+        return;
+    }
+    if (lane_done_sem[lane] && cand_lane_val > 0) {
+        subs.back().s_infos.push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr,
+                                       lane_done_sem[lane], cand_lane_val, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0});
+    }
+    std::vector<VkSubmitInfo2> si2s(subs.size());
+    for (size_t i = 0; i < subs.size(); ++i) {
+        si2s[i] = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0,
+                   (uint32_t)subs[i].w_infos.size(), subs[i].w_infos.empty() ? nullptr : subs[i].w_infos.data(),
+                   (uint32_t)subs[i].cb_infos.size(), subs[i].cb_infos.empty() ? nullptr : subs[i].cb_infos.data(),
+                   (uint32_t)subs[i].s_infos.size(), subs[i].s_infos.empty() ? nullptr : subs[i].s_infos.data()};
+    }
+    auto st0 = std::chrono::steady_clock::now();
+    VkResult sr = QueueSubmit2(q_slots[lane], (uint32_t)si2s.size(), si2s.data(), ms.fence);
+    prof_submit_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - st0).count();
+    stat_batches_submitted++;
+    if (sr == VK_SUCCESS) {
+        last_upload_waited[lane] = new_upload_waited;
+        if (cand_lane_val > 0) lane_done_val[lane] = cand_lane_val;
+        if (inline_had_staging && lane_done_sem[lane] && cand_lane_val > 0) {
+            staging_inflight.push_back({lane_done_sem[lane], cand_lane_val, inline_staging_end});
+        }
+        if (cand_lane_val > 0) {
+            for (const auto& sub : subs) {
+                dag_tracker.on_submit(lane, cand_lane_val, sub.dag_w, sub.dag_s);
+            }
+            hazard_tracker.record_opaque_read(lane, cand_lane_val);
+        }
+        ms.lane_seq = cand_lane_val;
+        mq_inflight[lane].push_back(std::move(ms));
+    } else {
+        stat_submit_fail++;
+        sync_faulted = true;
+        if (stat_submit_fail <= 5) {
+            fprintf(stderr, "[replay] ERROR: flush_coalesced_mq(lane=%u, subs=%zu) r=%d\n",
+                    (unsigned)lane, subs.size(), (int)sr);
+        }
+        if (sr == VK_ERROR_DEVICE_LOST) device_lost = true;
+        if (ms.cp && ResetCommandPool) ResetCommandPool(dev, ms.cp, 0);
+        mq_free[lane].push_back(std::move(ms));
+    }
+}
+
 void VkReplayEngine::submit_mq_batch(uint8_t qslot, const std::vector<SmClSemOpV2>& waits, const std::vector<const std::vector<uint8_t>*>& cb_blobs, const std::vector<SmClSemOpV2>& sigs) {
     if (device_lost) return;
     const bool sq_override = schedule_single_queue;
     uint8_t lane = sq_override ? 0u : ((qslot < 3u) ? qslot : 0u);
     const bool sq_need_barrier = (sq_override && !waits.empty());
+    static const bool kNoCoalesce = (getenv("SMRAST_NO_COALESCE_SUBMIT") != nullptr && atoi(getenv("SMRAST_NO_COALESCE_SUBMIT")) != 0);
+    static const bool kWaitEveryMq = (getenv("SMRAST_MQ_WAIT_EVERY_SUBMIT") != nullptr && atoi(getenv("SMRAST_MQ_WAIT_EVERY_SUBMIT")) != 0);
+    bool has_bin_sem = false;
+    if (!sq_override) {
+        for (const auto& w : waits) if (!w.is_timeline && w.sem_id != 0ull) { has_bin_sem = true; break; }
+        if (!has_bin_sem) for (const auto& s : sigs) if (!s.is_timeline && s.sem_id != 0ull) { has_bin_sem = true; break; }
+    }
+    const bool can_coalesce = (!kNoCoalesce && !sync_mode && !kWaitEveryMq && !tap_cfg.enabled &&
+                               QueueSubmit2 != nullptr && !has_bin_sem);
+    if (can_coalesce) {
+        if (coal_active && coal_lane != lane) {
+            flush_coalesced_mq();
+        }
+        const bool has_pending_pre = (!pending_upds.empty() || !pending_copy_groups.empty() || !pending_qresets.empty());
+        const bool inline_pre_q0 = (lane == 0u && (has_pending_pre || sq_need_barrier) &&
+                                    lane_done_val[1] == 0ull && lane_done_val[2] == 0ull &&
+                                    mq_inflight[1].empty() && mq_inflight[2].empty() && mq_inflight[3].empty());
+        const size_t pre_cnt = (inline_pre_q0 || sq_need_barrier) ? 1u : 0u;
+        const size_t need_more = cb_blobs.size() + pre_cnt;
+        if (coal_active && (coal_lane != lane || coal_subs.size() >= 16u ||
+                            coal_total_cbs + need_more > 64u ||
+                            (!inline_pre_q0 && has_pending_pre) ||
+                            (inline_pre_q0 && pending_upd_bytes.size() > (8ull << 20)))) {
+            flush_coalesced_mq();
+        }
+        if (!inline_pre_q0 && has_pending_pre) {
+            flush_mq_uploads();
+        }
+        if (!coal_active || coal_ms.cbs.size() < coal_total_cbs + need_more) {
+            if (coal_active) flush_coalesced_mq();
+            const size_t alloc_cbs = std::max<size_t>(64u, need_more);
+            coal_ms = acquire_mq_slot(lane, alloc_cbs);
+            coal_lane = lane;
+            coal_cand_lane_val = lane_done_sem[lane] ? (lane_done_val[lane] + 1ull) : 0ull;
+            coal_new_upload_waited = last_upload_waited[lane];
+            coal_inline_had_staging = false;
+            coal_inline_staging_end = 0ull;
+            coal_total_cbs = 0u;
+            coal_subs.clear();
+            coal_active = true;
+        }
+        CoalescedMqSub ent{};
+        if (upload_sem && upload_sem_val > coal_new_upload_waited) {
+            ent.w_infos.push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, upload_sem, upload_sem_val,
+                                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0});
+            coal_new_upload_waited = upload_sem_val;
+        }
+        if (!sq_override) {
+            for (const auto& w : waits) {
+                VkSemaphore s = lookup(sems, w.sem_id);
+                if (!s) continue;
+                ent.w_infos.push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, s,
+                                       w.is_timeline ? w.value : 0ull,
+                                       w.stage_mask ? (VkPipelineStageFlags2)w.stage_mask : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0});
+                ent.dag_w.push_back(w);
+            }
+        }
+        if (inline_pre_q0) {
+            if (has_staging_in_batch) {
+                coal_inline_had_staging = true;
+                coal_inline_staging_end = staging_head;
+            }
+            has_staging_in_batch = false;
+            pending_war_lane_mask = 0u;
+            pending_upload_spans.clear();
+        }
+        if (pre_cnt > 0u && coal_total_cbs < coal_ms.cbs.size()) {
+            VkCommandBuffer pcb = coal_ms.cbs[coal_total_cbs++];
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+            BeginCommandBuffer(pcb, &bi);
+            in_coal_recording = true;
+            if (inline_pre_q0) emit_pending_preamble(pcb);
+            if (sq_need_barrier) {
+                VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                    VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+                CmdPipelineBarrier(pcb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                   0, 1, &mb, 0, nullptr, 0, nullptr);
+            }
+            in_coal_recording = false;
+            EndCommandBuffer(pcb);
+            ent.cb_infos.push_back({VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, pcb, 0});
+        }
+        cur_rec_is_mq = true;
+        cur_rec_mq_lane = lane;
+        cur_rec_mq_target_val = coal_cand_lane_val ? coal_cand_lane_val : (lane_done_val[lane] + 1ull);
+        for (size_t i = 0; i < cb_blobs.size() && coal_total_cbs < coal_ms.cbs.size(); ++i) {
+            if (cb_blobs[i]) {
+                VkCommandBuffer rcb = coal_ms.cbs[coal_total_cbs++];
+                record_cb_blob_into(rcb, *cb_blobs[i], false);
+                ent.cb_infos.push_back({VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, rcb, 0});
+            }
+        }
+        cur_rec_is_mq = false;
+        for (const auto& sg : sigs) {
+            if (sq_override && !sg.is_timeline) continue;
+            VkSemaphore s = lookup(sems, sg.sem_id);
+            if (!s) continue;
+            ent.s_infos.push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, s,
+                                   sg.is_timeline ? sg.value : 0ull,
+                                   sg.stage_mask ? (VkPipelineStageFlags2)sg.stage_mask : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0});
+            ent.dag_s.push_back(sg);
+        }
+        stat_mq_submits++;
+        if (!coal_subs.empty() && ent.w_infos.empty() && coal_subs.back().s_infos.empty()) {
+            auto& prev = coal_subs.back();
+            prev.cb_infos.insert(prev.cb_infos.end(), ent.cb_infos.begin(), ent.cb_infos.end());
+            prev.s_infos.insert(prev.s_infos.end(), ent.s_infos.begin(), ent.s_infos.end());
+            prev.dag_s.insert(prev.dag_s.end(), ent.dag_s.begin(), ent.dag_s.end());
+        } else {
+            coal_subs.push_back(std::move(ent));
+        }
+        return;
+    }
+    if (coal_active) flush_coalesced_mq();
     // Pure single-queue DX11-style inline upload fast-path:
     // When only lane 0 has ever been used (e.g., --flatten-single-queue or --schedule=single-queue),
     // record pending staging copies directly into the leading CB on q_slots[0] — ZERO q_slots[3]
@@ -1996,15 +2280,19 @@ void VkReplayEngine::submit_mq_batch(uint8_t qslot, const std::vector<SmClSemOpV
         EndCommandBuffer(pcb);
         rec_cbs.push_back(pcb);
     }
+    const uint64_t cand_lane_val = lane_done_sem[lane] ? (lane_done_val[lane] + 1ull) : 0ull;
+    cur_rec_is_mq = true;
+    cur_rec_mq_lane = lane;
+    cur_rec_mq_target_val = cand_lane_val ? cand_lane_val : (lane_done_val[lane] + 1ull);
     for (size_t i = 0; i < cb_blobs.size() && (i + pre_cnt) < ms.cbs.size(); ++i) {
         if (cb_blobs[i]) {
             record_cb_blob_into(ms.cbs[i + pre_cnt], *cb_blobs[i], false);
             rec_cbs.push_back(ms.cbs[i + pre_cnt]);
         }
     }
+    cur_rec_is_mq = false;
     auto st0 = std::chrono::steady_clock::now();
     VkResult sr = VK_SUCCESS;
-    const uint64_t cand_lane_val = lane_done_sem[lane] ? (lane_done_val[lane] + 1ull) : 0ull;
     const uint64_t prev_upload_waited = last_upload_waited[lane];
     uint64_t new_upload_waited = prev_upload_waited;
     // Prevent VUID-vkQueueSubmit-pSignalSemaphores-00067 double-signal on binary semaphores:
