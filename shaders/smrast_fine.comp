@@ -175,9 +175,11 @@ float sm_interp_depth(float e0, float e1, float e2, float z0, float z1, float z2
     precise float den_hi = d01 + e2;
     precise float vd012 = den_hi - d01;
     precise float den_lo = ed01 + ((d01 - (den_hi - vd012)) + (e2 - vd012));
-    precise float q = sm_div_rn(num_hi, den_hi);
+    precise float inv_den = sm_rcp_rn(den_hi);
+    precise float q0 = num_hi * inv_den;
+    precise float q = fma(inv_den, fma(-den_hi, q0, num_hi), q0);
     precise float rem = (fma(-q, den_hi, num_hi) + num_lo) - q * den_lo;
-    return fma(rem, sm_rcp_rn(den_hi), q);
+    return fma(rem, inv_den, q);
 }
 
 // IEEE-754 bit-exact canonical edge equation:
@@ -511,13 +513,14 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
             barrier();
             if (local_tid < 4u) {
                 uint num_tiles8 = pc.tiles_x * pc.tiles_y;
+                uint vis_off8 = (pc.stn_front_cfg != 0u) ? pc.stn_front_cfg : 128u;
                 uint msk = s_mat_mask[local_tid];
                 uint moff = local_tid << 5u;
                 while (msk != 0u) {
                     int bit = findLSB(msk); msk &= (msk - 1u);
                     uint mid = moff + uint(bit);
                     uint slot = atomicAdd(disp_cmds[6144u + mid * 4u], 1u);
-                    active_tiles[(1u + 128u + mid) * num_tiles8 + slot] = tile_id;
+                    active_tiles[(1u + vis_off8 + mid) * num_tiles8 + slot] = tile_id;
                 }
             }
         } else if ((pc.flags2 & 4096u) != 0u) {

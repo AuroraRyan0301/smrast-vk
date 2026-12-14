@@ -943,7 +943,9 @@ struct SmPipeline {
     VkPipeline fs_pers_pipe = VK_NULL_HANDLE;      // SM_FS_MODE = 1 (Lazy Persistent Work-Stealing FS)
     VkPipeline fs_quad_pipe = VK_NULL_HANDLE;      // SM_FS_MODE = 2 (Lazy Dedicated Fused-Quad FS)
     VkShaderModule fs_m4_mod = VK_NULL_HANDLE;       // Wave 3E-2: Retained dedicated Mode-4 module for zero-relower SpecConst variants
-    VkPipeline fs_m4_vars[32] = {}; // [bit0=stest, bit1=dwrite, bit2=dtest, bits4:3=msaa(0=none,1=4x,2=2x,3=dyn)]
+    VkPipeline fs_m4_vars[64] = {}; // [bit0=stest, bit1=dwrite, bit2=dtest, bits4:3=msaa(0=none,1=4x,2=2x,3=dyn), bit5=pstats]
+    VkShaderModule fs_m4_nobind_mod = VK_NULL_HANDLE; // Lazy direct-descriptor Mode-4 fallback when force_nobind is active
+    VkPipeline fs_m4_nobind_vars[64] = {};
     VkPipeline fs_mode5_atest_pipe = VK_NULL_HANDLE; // SM_FS_MODE = 5 (Lazy Tile-SRAM Commutative Inline Alpha-Test for Shadows & G-Buffer)
     VkPipeline fs_nobind_pipe = VK_NULL_HANDLE;      // Fail-closed lazy direct-descriptor FS fallback (when bindless heap full / view-type mismatch)
     VkPipeline vs_nobind_pipe = VK_NULL_HANDLE;      // Fail-closed lazy direct-descriptor VS fallback
@@ -1348,7 +1350,7 @@ struct alignas(256) SmFsParamsUBO {
     uint32_t qv_finst;           // first_instance
     uint32_t qv_draw_id;         // gl_DrawID
     // Bucket A Extension Block (bytes 512..767 = 256B, 16-byte std430 aligned)
-    uint32_t extra_cfg2;         // b0=front_cw, b1=alpha_to_one, b2=drect_en, b3=drect_excl, b4..7=drect_cnt, b8=pstats_fs_en, b9=interlock, b10=post_dep_cov, b11=sample_locs, b12..13=cons_mode, b14=vrs_en
+    uint32_t extra_cfg2;         // b0=front_cw, b1=alpha_to_one, b2=drect_en, b3=drect_excl, b4..7=drect_cnt, b8=pstats_fs_en, b9=interlock, b10=post_dep_cov, b11=sample_locs, b12..13=cons_mode, b14=vrs_en, b15=m4_direct_tiles
     uint32_t pstats_query_slot;  // uint64 slot index into pstats BDA buffer (query_idx*16 + 7)
     uint32_t pstats_bda_lo;
     uint32_t pstats_bda_hi;
@@ -1736,7 +1738,7 @@ struct SmDevice {
         VkShaderModule m4_mod = VK_NULL_HANDLE;
         VkPipelineLayout layout = VK_NULL_HANDLE;
         VkPipeline pipe[6] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
-        VkPipeline m4_vars[32] = {};
+        VkPipeline m4_vars[64] = {};
     };
     std::unordered_map<SmVsLayoutKey, VkPipelineLayout, SmVsLayoutKeyHash> fs_layout_cache;
     std::unordered_map<SmVsPipeKey, SmFsCachedPipe*, SmVsPipeKeyHash> fs_pipe_cache;
@@ -2038,6 +2040,8 @@ struct SmWaveRtJob {
     bool            m5_split_tiles = false;
     bool            mode5_atest = false;
     bool            mode5_vis = false;
+    bool            mode4_single = false;
+    uint32_t        m4_var_mask = 0u;
     uint32_t        slot_id = 0u;
     uint32_t        meta_base = 0u;
     uint32_t        K = 0u;
@@ -2647,6 +2651,7 @@ static constexpr uint32_t SM_M4_DWRITE_SPEC_ID  = 1026u;
 static constexpr uint32_t SM_M4_DTEST_SPEC_ID   = 1027u;
 static constexpr uint32_t SM_M4_MSAA_SPEC_ID    = 1028u;
 static constexpr uint32_t SM_M4_WG_SIZE_SPEC_ID = 1029u;
+static constexpr uint32_t SM_M4_PSTATS_SPEC_ID  = 1030u;
 
 bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
                              const VkSpecializationInfo* spec,

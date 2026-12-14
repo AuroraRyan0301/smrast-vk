@@ -2376,7 +2376,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_DestroyDevice(VkDevice device, const VkAllo
         if (kv.second) {
             for (int m = 0; m < 6; ++m)
                 if (kv.second->pipe[m]) dev->fn.DestroyPipeline(dev->real_dev, kv.second->pipe[m], nullptr);
-            for (int v = 0; v < 32; ++v)
+            for (int v = 0; v < 64; ++v)
                 if (kv.second->m4_vars[v]) dev->fn.DestroyPipeline(dev->real_dev, kv.second->m4_vars[v], nullptr);
             if (kv.second->m4_mod) dev->fn.DestroyShaderModule(dev->real_dev, kv.second->m4_mod, nullptr);
             if (kv.second->mod) dev->fn.DestroyShaderModule(dev->real_dev, kv.second->mod, nullptr);

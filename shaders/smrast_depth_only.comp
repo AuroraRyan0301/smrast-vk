@@ -62,9 +62,11 @@ float sm_interp_depth(float e0, float e1, float e2, float z0, float z1, float z2
     precise float den_hi = d01 + e2;
     precise float vd012 = den_hi - d01;
     precise float den_lo = ed01 + ((d01 - (den_hi - vd012)) + (e2 - vd012));
-    precise float q = sm_div_rn(num_hi, den_hi);
+    precise float inv_den = sm_rcp_rn(den_hi);
+    precise float q0 = num_hi * inv_den;
+    precise float q = fma(inv_den, fma(-den_hi, q0, num_hi), q0);
     precise float rem = (fma(-q, den_hi, num_hi) + num_lo) - q * den_lo;
-    return fma(rem, sm_rcp_rn(den_hi), q);
+    return fma(rem, inv_den, q);
 }
 
 void run_tile(uint tx, uint ty) {

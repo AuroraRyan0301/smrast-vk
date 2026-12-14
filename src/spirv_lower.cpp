@@ -1368,7 +1368,7 @@ std::string emit_attr_unpack(const ReflectedIO& io, const VkVertexInputAttribute
                                   : ("sm_cur_vs.vtx_strides_hi[" + std::to_string(b - 4) + "]"));
     std::string inst_expr = use_bda ? bda_inst_expr
                           : ((divisor == 0u) ? "uint(sm_base_instance)"
-                          : ((divisor > 1u) ? ("(uint(sm_base_instance) + (inst_local + sm_cur_vs._pad_tail[0].x) / " + std::to_string(divisor) + "u)")
+                          : ((divisor > 1u) ? ("(uint(sm_base_instance) + (inst_local + sm_cur_vs.base_inst_delta) / " + std::to_string(divisor) + "u)")
                                             : "uint(sm_iidx)"));
     std::string inst_cond = use_bda ? bda_inst_cond
                           : ("(sm_cur_vs.vtx_inst_rate_mask & (1u << " + std::to_string(b) + "u)) != 0u");

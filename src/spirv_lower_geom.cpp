@@ -305,10 +305,8 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
        << "    uint draw_id;\n"
        << "    uvec2 vs_pad;\n"
        << "    uint vs_dyn_ubo_off;\n"
-       << "    uint _p0; uint q_meta; uint q_wh;\n"
-       << "    vec4 q_vp;\n"
-       << "    ivec4 q_sc;\n"
-       << "    vec4 q_z;\n"
+       << "    uint _p0; uint base_inst_delta; uint _p2;\n"
+       << "    vec4 _p3[3];\n"
        << "    uvec4 _pad_tail[4];\n"
        << "};\n";
     ss << "layout(std430, set = " << sm_set_idx << ", binding = 0) buffer SmClipVertBuf { vec4 sm_clip_verts[]; };\n";
@@ -353,7 +351,7 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
     ss << "    uint vpi = max(sm_cur_vs.verts_per_instance, 1u);\n";
     ss << "    uint inst_local = gid / vpi;\n";
     ss << "    uint vert_local = gid - inst_local * vpi;\n";
-    ss << "    sm_base_instance = int(sm_cur_vs.instance_idx - sm_cur_vs._pad_tail[0].x);\n";
+    ss << "    sm_base_instance = int(sm_cur_vs.instance_idx - sm_cur_vs.base_inst_delta);\n";
     ss << "    sm_base_vertex   = (sm_cur_vs.indexed != 0u) ? sm_cur_vs.vertex_offset : int(sm_cur_vs.first_vertex);\n";
     ss << "    sm_iidx = int(sm_cur_vs.instance_idx + inst_local);\n";
     ss << "    uint base_slot = (sm_cur_vs.clip_vert_base + gid) * sm_cur_vs.vert_stride_vec4;\n";

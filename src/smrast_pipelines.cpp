@@ -435,9 +435,21 @@ void sm_note_pcache_dirty(SmDevice* dev) {
 static void sm_release_pipeline(SmDevice* dev, SmPipeline* sp);
 
 
-uint32_t sm_m4_var_mask(bool eff_stest, bool has_stn_buf, bool eff_dwrite, bool eff_dtest, bool eff_db, bool has_dep, uint32_t extra_cfg) {
+static inline bool sm_pipe_may_use_m4(const SmPipeline* sp) {
+    if (!sp) return false;
+    if (sp->fs_writes_depth || sp->fs_has_discard || sp->line_stipple_enable || sp->logic_op_enable ||
+        sp->fs_hints_copy.has_wave_a2_m4 || sp->fs_hints_copy.has_vrs || sp->fs_hints_copy.has_adv_blend ||
+        sp->fs_sem.has_fragment_interlock || sp->fs_sem.has_post_depth_coverage) return true;
+    if ((sp->dyn_state_mask & (1u << 22u)) != 0u) return true;
+    if ((sp->dyn_state_mask2 & ((1u << 5u) | (1u << 6u) | (1u << 9u))) != 0u) return true;
+    for (uint32_t b = 0; b < SM_MAX_MRT; ++b) if (sp->blend_enable[b]) return true;
+    return false;
+}
+
+uint32_t sm_m4_var_mask(bool eff_stest, bool has_stn_buf, bool eff_dwrite, bool eff_dtest, bool eff_db, bool has_dep, uint32_t extra_cfg, bool pstats_en) {
     static const bool kNoM4Spec = (sm_config().no_m4_spec);
-    if (kNoM4Spec) return 31u;
+    const uint32_t pb = pstats_en ? 32u : 0u;
+    if (kNoM4Spec) return 31u | pb;
     uint32_t msaa_m = 0u;
     if (extra_cfg & 0x01000000u) {
         if (extra_cfg & 0x04000000u)
@@ -445,7 +457,7 @@ uint32_t sm_m4_var_mask(bool eff_stest, bool has_stn_buf, bool eff_dwrite, bool 
         else
             msaa_m = 1u;
     }
-    uint32_t m = (msaa_m << 3u);
+    uint32_t m = (msaa_m << 3u) | pb;
     if (!has_dep) return m;
     return m | ((eff_stest && has_stn_buf) ? 1u : 0u) | (eff_dwrite ? 2u : 0u) | ((eff_dtest || eff_db) ? 4u : 0u);
 }
@@ -525,11 +537,7 @@ void sm_start_async_compiler(SmDevice* dev) {
                         if (!sp->destroyed.load(std::memory_order_acquire) && !g_sm_process_exiting.load(std::memory_order_acquire) &&
                             sp->fs_comp_pipe != VK_NULL_HANDLE && sp->fs_comp_mod != VK_NULL_HANDLE) {
                             sm_get_fs_mode_pipe(dev, sp, 1u, false);
-                            bool likely_m4 = sp->fs_writes_depth || sp->fs_has_discard || sp->line_stipple_enable || sp->logic_op_enable;
-                            if (!likely_m4) {
-                                for (uint32_t b = 0; b < SM_MAX_MRT; ++b) if (sp->blend_enable[b]) { likely_m4 = true; break; }
-                            }
-                            if (likely_m4 && (sp->fs_fused_blend_ok || sp->fs_fused_depth_ok) && !sp->destroyed.load(std::memory_order_acquire)) {
+                            if (sm_pipe_may_use_m4(sp) && (sp->fs_fused_blend_ok || sp->fs_fused_depth_ok) && !sp->destroyed.load(std::memory_order_acquire)) {
                                 sm_get_fs_m4_pipe(dev, sp, 4u, false);
                             }
                             if (sp->fs_mode5_atest_ok && !sp->destroyed.load(std::memory_order_acquire)) {
@@ -693,12 +701,13 @@ static VkResult sm_create_m4_var_pipe(SmDevice* dev, VkShaderModule mod, VkPipel
     while (data.size() & 3u) data.push_back(0u);
     const uint32_t off = (uint32_t)data.size();
     const uint32_t msaa_m_v = (var_mask >> 3u) & 3u;
-    const uint32_t vals[5] = {
-        (var_mask & 1u) ? VK_TRUE : VK_FALSE,
-        (var_mask & 2u) ? VK_TRUE : VK_FALSE,
-        (var_mask & 4u) ? VK_TRUE : VK_FALSE,
+    const uint32_t vals[6] = {
+        (var_mask & 1u)  ? VK_TRUE : VK_FALSE,
+        (var_mask & 2u)  ? VK_TRUE : VK_FALSE,
+        (var_mask & 4u)  ? VK_TRUE : VK_FALSE,
         msaa_m_v,
         (msaa_m_v == 2u) ? 64u : 256u,
+        (var_mask & 32u) ? VK_TRUE : VK_FALSE,
     };
     data.resize(off + sizeof(vals));
     memcpy(data.data() + off, vals, sizeof(vals));
@@ -707,6 +716,7 @@ static VkResult sm_create_m4_var_pipe(SmDevice* dev, VkShaderModule mod, VkPipel
     entries.push_back({SM_M4_DTEST_SPEC_ID,   off + 8u, sizeof(VkBool32)});
     entries.push_back({SM_M4_MSAA_SPEC_ID,    off + 12u, sizeof(uint32_t)});
     entries.push_back({SM_M4_WG_SIZE_SPEC_ID, off + 16u, sizeof(uint32_t)});
+    entries.push_back({SM_M4_PSTATS_SPEC_ID,  off + 20u, sizeof(VkBool32)});
     VkSpecializationInfo si{(uint32_t)entries.size(), entries.data(), data.size(), data.data()};
     VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr,
         kPipeStatsEn ? (VkPipelineCreateFlags)VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR : 0u,
@@ -726,16 +736,50 @@ static VkResult sm_create_m4_var_pipe(SmDevice* dev, VkShaderModule mod, VkPipel
     return r;
 }
 
-VkPipeline sm_get_fs_m4_pipe(SmDevice* dev, SmPipeline* sp, uint32_t var_mask, bool allow_async_fallback) {
+VkPipeline sm_get_fs_m4_pipe(SmDevice* dev, SmPipeline* sp, uint32_t var_mask, bool allow_async_fallback, bool force_nobind) {
     if (!sp) return VK_NULL_HANDLE;
     if (sp->fs_comp_mod == VK_NULL_HANDLE) return sp->fs_comp_pipe;
     if (!(sp->fs_fused_blend_ok || sp->fs_fused_depth_ok)) return VK_NULL_HANDLE;
     static const bool kNoM4Spec = (sm_config().no_m4_spec);
-    uint32_t vm = kNoM4Spec ? 31u : (var_mask & 31u);
+    uint32_t vm = kNoM4Spec ? (31u | (var_mask & 32u)) : (var_mask & 63u);
     const bool sp_is_wave_a2 = (sp->fs_hints_copy.has_wave_a2_m4 || sp->fs_hints_copy.has_adv_blend ||
                                 sp->fs_hints_copy.has_vrs || sp->fs_sem.has_fragment_interlock ||
                                 sp->fs_sem.has_post_depth_coverage);
-    if (sp_is_wave_a2 && ((vm >> 3u) & 3u) == 2u) vm = (vm & 7u) | (3u << 3u);
+    if (sp_is_wave_a2 && ((vm >> 3u) & 3u) == 2u) vm = (vm & 39u) | (3u << 3u);
+    const bool use_nobind_m4 = (force_nobind && sp->fs_bindless_ok);
+    if (use_nobind_m4) {
+        VkPipeline pnb = __atomic_load_n(&sp->fs_m4_nobind_vars[vm], __ATOMIC_ACQUIRE);
+        if (pnb != VK_NULL_HANDLE) return pnb;
+        std::lock_guard<std::mutex> lk(sp->compile_mtx);
+        pnb = sp->fs_m4_nobind_vars[vm];
+        if (pnb != VK_NULL_HANDLE) return pnb;
+        if (sp->fs_m4_nobind_mod == VK_NULL_HANDLE) {
+            if (sp->fs_orig_spv.empty() || !sp->layout) return VK_NULL_HANDLE;
+            SmDynUboDesc pinned_du{sp->fs_dyn_ubo_set, sp->fs_dyn_ubo_binding, sp->fs_batched_dyn_ubo_ok ? sp->fs_dyn_ubo_slot : 0xFFFFFFFFu};
+            std::vector<uint32_t> md_spv;
+            std::string md_err;
+            if (!sm_lower_fragment_spirv_mode4(sp->fs_orig_spv, sp->fs_spec_copy.ptr(),
+                                               sp->layout->sm_set_index, sp->fs_hints_copy,
+                                               md_spv, md_err, &sp->pipe_dyn_ubos_copy,
+                                               false, nullptr,
+                                               sp->fs_batched_push_ok,
+                                               sp->fs_batched_dyn_ubo_ok ? &pinned_du : nullptr)) {
+                return VK_NULL_HANDLE;
+            }
+            VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
+                                          md_spv.size() * 4u, md_spv.data()};
+            if (dev->fn.CreateShaderModule(dev->real_dev, &smci, nullptr, &sp->fs_m4_nobind_mod) != VK_SUCCESS)
+                return VK_NULL_HANDLE;
+        }
+        VkPipeline built = VK_NULL_HANDLE;
+        if (sm_create_m4_var_pipe(dev, sp->fs_m4_nobind_mod, sp->layout->sm_fs_layout,
+                                  sp->fs_spec_copy.ptr(), vm, &built, sp->seq_id) == VK_SUCCESS &&
+            built != VK_NULL_HANDLE) {
+            __atomic_store_n(&sp->fs_m4_nobind_vars[vm], built, __ATOMIC_RELEASE);
+            return built;
+        }
+        return VK_NULL_HANDLE;
+    }
     VkPipeline p = __atomic_load_n(&sp->fs_m4_vars[vm], __ATOMIC_ACQUIRE);
     if (p != VK_NULL_HANDLE) return p;
 
@@ -987,8 +1031,10 @@ VkPipeline sm_get_vsfs_quad_pipe(SmDevice* dev, SmPipeline* sp, bool allow_async
     if (p == kUnfusible) return VK_NULL_HANDLE;
     if (p != VK_NULL_HANDLE) return p;
     auto reject = [&]() -> VkPipeline {
-        if (!sp->fs_bindless_ok && !sp->vs_bindless_ok && !sp->fs_mode5_atest_ok && !sp->fs_fused_blend_ok && !sp->fs_fused_depth_ok) {
+        if (!sp->vs_bindless_ok) {
             sp->vs_orig_spv.clear(); sp->vs_orig_spv.shrink_to_fit();
+        }
+        if (!sp->fs_bindless_ok && !sp->fs_mode5_atest_ok && !sm_pipe_may_use_m4(sp)) {
             sp->fs_orig_spv.clear(); sp->fs_orig_spv.shrink_to_fit();
         }
         __atomic_store_n(&sp->vsfs_quad_pipe, kUnfusible, __ATOMIC_RELEASE);
@@ -1071,8 +1117,10 @@ VkPipeline sm_get_vsfs_quad_pipe(SmDevice* dev, SmPipeline* sp, bool allow_async
     sp->vsfs_vb_min_elem_bytes[0] = fmeta.vb_min_elem_bytes[0];
     sp->vsfs_vb_min_elem_bytes[1] = fmeta.vb_min_elem_bytes[1];
     sp->vsfs_stride_vec4 = fmeta.stride_vec4;
-    if (!sp->fs_bindless_ok && !sp->vs_bindless_ok && !sp->fs_mode5_atest_ok && !sp->fs_fused_blend_ok && !sp->fs_fused_depth_ok) {
+    if (!sp->vs_bindless_ok) {
         sp->vs_orig_spv.clear(); sp->vs_orig_spv.shrink_to_fit();
+    }
+    if (!sp->fs_bindless_ok && !sp->fs_mode5_atest_ok && !sm_pipe_may_use_m4(sp)) {
         sp->fs_orig_spv.clear(); sp->fs_orig_spv.shrink_to_fit();
     }
     __atomic_store_n(&sp->vsfs_quad_pipe, built, __ATOMIC_RELEASE);
@@ -1574,16 +1622,21 @@ static void sm_cleanup_failed_gfx_pipe(SmDevice* dev, SmPipeline* sp) {
         if (sp->fs_comp_pipe)        dev->fn.DestroyPipeline(dev->real_dev, sp->fs_comp_pipe, nullptr);
         if (sp->fs_pers_pipe)        dev->fn.DestroyPipeline(dev->real_dev, sp->fs_pers_pipe, nullptr);
         if (sp->fs_quad_pipe)        dev->fn.DestroyPipeline(dev->real_dev, sp->fs_quad_pipe, nullptr);
-        for (int v = 0; v < 32; ++v)
+        for (int v = 0; v < 64; ++v)
             if (sp->fs_m4_vars[v])   dev->fn.DestroyPipeline(dev->real_dev, sp->fs_m4_vars[v], nullptr);
         if (sp->fs_m4_mod)           dev->fn.DestroyShaderModule(dev->real_dev, sp->fs_m4_mod, nullptr);
         if (sp->fs_mode5_atest_pipe) dev->fn.DestroyPipeline(dev->real_dev, sp->fs_mode5_atest_pipe, nullptr);
         if (sp->fs_comp_mod)         dev->fn.DestroyShaderModule(dev->real_dev, sp->fs_comp_mod, nullptr);
     }
+    for (int v = 0; v < 64; ++v) {
+        if (sp->fs_m4_nobind_vars[v]) dev->fn.DestroyPipeline(dev->real_dev, sp->fs_m4_nobind_vars[v], nullptr);
+        sp->fs_m4_nobind_vars[v] = VK_NULL_HANDLE;
+    }
+    if (sp->fs_m4_nobind_mod) { dev->fn.DestroyShaderModule(dev->real_dev, sp->fs_m4_nobind_mod, nullptr); sp->fs_m4_nobind_mod = VK_NULL_HANDLE; }
     sp->fs_comp_pipe = VK_NULL_HANDLE; sp->fs_pers_pipe = VK_NULL_HANDLE;
     sp->fs_quad_pipe = VK_NULL_HANDLE;
     sp->fs_mode5_atest_pipe = VK_NULL_HANDLE;
-    for (int v = 0; v < 32; ++v) sp->fs_m4_vars[v] = VK_NULL_HANDLE;
+    for (int v = 0; v < 64; ++v) sp->fs_m4_vars[v] = VK_NULL_HANDLE;
     sp->fs_m4_mod = VK_NULL_HANDLE;
     sp->fs_comp_mod = VK_NULL_HANDLE; sp->fs_pipe_cached = false;
     std::lock_guard<std::mutex> lk(dev->mtx);
@@ -1637,13 +1690,14 @@ void sm_ensure_gfx_pipe_compiled(SmDevice* dev, SmPipeline* sp) {
                                ? SM_VERT_STRIDE_VEC4
                                : std::min<uint32_t>(SM_VERT_STRIDE_VEC4, std::max<uint32_t>(2u, std::max(pre_fs_stride, fs_stride)));
         if (!sp->has_gs && !sp->has_tess && !sp->has_mesh) sp->vs_out_stride_vec4 = sp->vert_stride_vec4;
-        if ((vs_spv_ptr && fs_spv_ptr && !sp->has_gs && !sp->has_tess && !sp->has_mesh && !sp->fs_sem.has_side_effects() && !sp->is_null_fs_stencil) ||
-            sp->fs_bindless_ok || sp->vs_bindless_ok || sp->fs_mode5_atest_ok || sp->fs_fused_blend_ok || sp->fs_fused_depth_ok) {
-            if (vs_spv_ptr) sp->vs_orig_spv = std::move(P.vs_spv);
-            if (fs_spv_ptr) sp->fs_orig_spv = std::move(P.fs_spv);
-            sp->fs_hints_copy      = P.fs_hints;
-            sp->pipe_dyn_ubos_copy = std::move(P.pipe_dyn_ubos);
-        }
+        sp->fs_hints_copy = P.fs_hints;
+        const bool want_vsfs_q = (vs_spv_ptr && fs_spv_ptr && !sp->has_gs && !sp->has_tess && !sp->has_mesh &&
+                                  !sp->fs_sem.has_side_effects() && !sp->is_null_fs_stencil);
+        const bool keep_vs_spv = want_vsfs_q || sp->vs_bindless_ok;
+        const bool keep_fs_spv = want_vsfs_q || sp->fs_bindless_ok || sp->fs_mode5_atest_ok || sm_pipe_may_use_m4(sp);
+        if (keep_vs_spv && vs_spv_ptr) sp->vs_orig_spv = std::move(P.vs_spv);
+        if (keep_fs_spv && fs_spv_ptr) sp->fs_orig_spv = std::move(P.fs_spv);
+        if (keep_vs_spv || keep_fs_spv) sp->pipe_dyn_ubos_copy = std::move(P.pipe_dyn_ubos);
         uint32_t abm = (sp->fs_bindless_ok ? sp->fs_bindless_set_mask : 0u) |
                        (sp->vs_bindless_ok ? sp->vs_bindless_set_mask : 0u);
         if (sp->fs_bindless_ok) for (const auto& sl : sp->fs_bindless_slots) if (sl.set < 32u) abm |= (1u << sl.set);
@@ -2235,12 +2289,15 @@ static void sm_release_pipeline(SmDevice* dev, SmPipeline* sp) {
         if (sp->fs_comp_pipe)        dev->fn.DestroyPipeline(dev->real_dev, sp->fs_comp_pipe, nullptr);
         if (sp->fs_pers_pipe)        dev->fn.DestroyPipeline(dev->real_dev, sp->fs_pers_pipe, nullptr);
         if (sp->fs_quad_pipe)        dev->fn.DestroyPipeline(dev->real_dev, sp->fs_quad_pipe, nullptr);
-        for (int v = 0; v < 32; ++v)
+        for (int v = 0; v < 64; ++v)
             if (sp->fs_m4_vars[v])   dev->fn.DestroyPipeline(dev->real_dev, sp->fs_m4_vars[v], nullptr);
         if (sp->fs_m4_mod)           dev->fn.DestroyShaderModule(dev->real_dev, sp->fs_m4_mod, nullptr);
         if (sp->fs_mode5_atest_pipe) dev->fn.DestroyPipeline(dev->real_dev, sp->fs_mode5_atest_pipe, nullptr);
         if (sp->fs_comp_mod)         dev->fn.DestroyShaderModule(dev->real_dev, sp->fs_comp_mod, nullptr);
     }
+    for (int v = 0; v < 64; ++v)
+        if (sp->fs_m4_nobind_vars[v]) dev->fn.DestroyPipeline(dev->real_dev, sp->fs_m4_nobind_vars[v], nullptr);
+    if (sp->fs_m4_nobind_mod)        dev->fn.DestroyShaderModule(dev->real_dev, sp->fs_m4_nobind_mod, nullptr);
     if (sp->vsfs_quad_pipe && sp->vsfs_quad_pipe != reinterpret_cast<VkPipeline>((uintptr_t)1))
         dev->fn.DestroyPipeline(dev->real_dev, sp->vsfs_quad_pipe, nullptr);
     if (sp->vs_nobind_pipe)    dev->fn.DestroyPipeline(dev->real_dev, sp->vs_nobind_pipe, nullptr);
