@@ -311,17 +311,6 @@ static inline bool sm_wave_job_dep_only_mono(const SmWaveRtJob& j, uint32_t& out
     if (dop == 4u || dop == 6u) { out_dir = 2u; return true; } // GREATER / GEQUAL -> monotonic max
     return false;
 }
-static inline bool sm_wave_job_dep_only_atomic_mono(const SmWaveRtJob& j, uint32_t& out_dir) {
-    if (!j.depth_only_atomic || !j.dep_img || !j.eff_dwrite ||
-        (j.fine_rflags2 & SM_FINE_F2_LATE_Z) != 0u || (j.fine_rflags & SM_RFLAG_DEPTH_TEST) == 0u)
-        return false;
-    for (uint32_t r = 0; r < SM_MAX_MRT; ++r)
-        if (j.col_imgs[r] != nullptr) return false;
-    uint32_t dop = sm_rflag_depth_op(j.fine_rflags);
-    if (dop == 1u || dop == 3u) { out_dir = 1u; return true; }
-    if (dop == 4u || dop == 6u) { out_dir = 2u; return true; }
-    return false;
-}
 static inline bool sm_wave_job_m5_dep_mono(const SmWaveRtJob& j, uint32_t& out_dir) {
     if (!j.mode5_atest || j.mode5_vis || !j.dep_img || !j.eff_dwrite || j.is_blend_peel ||
         (j.fine_rflags2 & SM_FINE_F2_LATE_Z) != 0u || (j.fine_rflags & SM_RFLAG_DEPTH_TEST) == 0u)
@@ -347,10 +336,6 @@ bool sm_wave_jobs_conflict(const SmWaveRtJob& a, const SmWaveRtJob& b, bool allo
             return false; // 100% commutative via fire-and-forget red.global.min/max.u32!
     }
     {
-        uint32_t ada = 0u, adb = 0u;
-        if (sm_wave_job_dep_only_atomic_mono(a, ada) && sm_wave_job_dep_only_atomic_mono(b, adb) &&
-            a.dep_img == b.dep_img && ada == adb)
-            return false; // Opt 15.4: 100% commutative atomicMin/atomicMax depth-only discard FS + shared W.Ovf barriers!
         uint32_t da = 0u, db = 0u;
         if (sm_wave_job_m5_dep_mono(a, da) && sm_wave_job_m5_dep_mono(b, db) &&
             a.dep_img == b.dep_img && da == db)
@@ -496,26 +481,21 @@ void sm_wave_flush_for_ds(SmCommandBuffer* scb, uint32_t set_mask, const VkDescr
     VkDeviceSize dbg_wo = 0, dbg_we = 0, dbg_ro = 0, dbg_re = 0;
     uint32_t dbg_wb = 0, dbg_wdyn = 0, dbg_wubo = 0;
     // Opt 10.1: Check lock-free ds_fast_cache first so DX12 bindless sets / empty sets skip dev->mtx completely!
-    static const bool kOptV10WaveBlDs = (!sm_config().no_opt_v10);
-    const bool dx12_bar = kOptV10WaveBlDs && sm_dx12_barrier_sync_enabled();
+    const bool dx12_bar = sm_dx12_barrier_sync_enabled();
     uint32_t lock_set_mask = 0u;
-    if (kOptV10WaveBlDs) {
-        for (uint32_t s = 0; s < 16u; ++s) {
-            if ((set_mask & (1u << s)) && sets[s] != VK_NULL_HANDLE) {
-                uint32_t fl = 0u; uint64_t pm = 0ULL; bool ue = false, me = false;
-                int r = sm_ds_fast_lookup(dev, sets[s], fl, pm, ue, me);
-                if (r == 0 && me) continue;
-                if (r == 1) {
-                    const bool img_hit  = ((fl & 0x20u) != 0u) && !(dx12_bar && (fl & 0x01u) != 0u);
-                    const bool simg_hit = is_compute && ((fl & 0x04u) != 0u) && ((fl & 0x20u) == 0u);
-                    const bool buf_hit  = is_compute && ((fl & 0x40u) != 0u) && !(dx12_bar && (fl & 0x02u) != 0u);
-                    if (!img_hit && !simg_hit && !buf_hit) continue;
-                }
-                lock_set_mask |= (1u << s);
+    for (uint32_t s = 0; s < 16u; ++s) {
+        if ((set_mask & (1u << s)) && sets[s] != VK_NULL_HANDLE) {
+            uint32_t fl = 0u; uint64_t pm = 0ULL; bool ue = false, me = false;
+            int r = sm_ds_fast_lookup(dev, sets[s], fl, pm, ue, me);
+            if (r == 0 && me) continue;
+            if (r == 1) {
+                const bool img_hit  = ((fl & 0x20u) != 0u) && !(dx12_bar && (fl & 0x01u) != 0u);
+                const bool simg_hit = is_compute && ((fl & 0x04u) != 0u) && ((fl & 0x20u) == 0u);
+                const bool buf_hit  = is_compute && ((fl & 0x40u) != 0u) && !(dx12_bar && (fl & 0x02u) != 0u);
+                if (!img_hit && !simg_hit && !buf_hit) continue;
             }
+            lock_set_mask |= (1u << s);
         }
-    } else {
-        lock_set_mask = set_mask;
     }
     if (lock_set_mask != 0u) {
         std::lock_guard<std::mutex> lk(dev->mtx);
@@ -591,7 +571,6 @@ void sm_wave_flush_for_ds(SmCommandBuffer* scb, uint32_t set_mask, const VkDescr
         }
     }
     if (!hit_img && !hit_buf && push_descs) {
-        static const bool kOptV9PushHaz = (!sm_config().no_opt_v9);
         for (uint32_t s = 0; s < 16u && !hit_img && !hit_buf; ++s) {
             if (!push_descs[s].active) continue;
             for (size_t wi = 0; wi < push_descs[s].writes.size() && !hit_img && !hit_buf; ++wi) {
@@ -600,7 +579,7 @@ void sm_wave_flush_for_ds(SmCommandBuffer* scb, uint32_t set_mask, const VkDescr
                     w.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
                     w.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
                     w.descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
-                    if (!kOptV9PushHaz || wi >= push_descs[s].sm_imgs.size()) {
+                    if (wi >= push_descs[s].sm_imgs.size()) {
                         hit_img = true; break;
                     }
                     for (SmImage* im : push_descs[s].sm_imgs[wi]) {
@@ -613,7 +592,7 @@ void sm_wave_flush_for_ds(SmCommandBuffer* scb, uint32_t set_mask, const VkDescr
                 }
                 if (is_compute && (w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
                                    w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)) {
-                    if (!kOptV9PushHaz || wi >= push_descs[s].bufs.size()) {
+                    if (wi >= push_descs[s].bufs.size()) {
                         for (const auto& j : scb->wave_rt_jobs) { if (j.has_fs) { hit_buf = true; break; } }
                     } else {
                         for (const auto& bi : push_descs[s].bufs[wi]) {
@@ -1497,7 +1476,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdEndQuery(VkCommandBuffer cb, VkQueryPool qp, ui
 VKAPI_ATTR void VKAPI_CALL sm_CmdWriteTimestamp(VkCommandBuffer cb, VkPipelineStageFlagBits stage, VkQueryPool qp, uint32_t query) {
     if (!qp) return;
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
-    static const bool kStrictTsFlush = (sm_config().no_opt_v5 || sm_config().strict_ts_flush);
+    static const bool kStrictTsFlush = sm_config().strict_ts_flush;
     if (kStrictTsFlush) {
         if (scb->rp_buckets_deferred) sm_flush_draw_batch(scb);
         if (!scb->wave_rt_jobs.empty()) sm_wave_flush_all(scb, 0u);
@@ -1510,7 +1489,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdWriteTimestamp(VkCommandBuffer cb, VkPipelineSt
 VKAPI_ATTR void VKAPI_CALL sm_CmdWriteTimestamp2(VkCommandBuffer cb, VkPipelineStageFlags2 stage, VkQueryPool qp, uint32_t query) {
     if (!qp) return;
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
-    static const bool kStrictTsFlush2 = (sm_config().no_opt_v5 || sm_config().strict_ts_flush);
+    static const bool kStrictTsFlush2 = sm_config().strict_ts_flush;
     if (kStrictTsFlush2) {
         if (scb->rp_buckets_deferred) sm_flush_draw_batch(scb);
         if (!scb->wave_rt_jobs.empty()) sm_wave_flush_all(scb, 0u);
@@ -2259,8 +2238,6 @@ void emit_xfer_to_compute_barrier(SmCommandBuffer* scb, bool include_indirect) {
     // Opt 28.1 + Wave 3I: Pure [COMPUTE|]TRANSFER -> COMPUTE[|INDIRECT] barrier!
     const bool need_ind = include_indirect && scb->cb_xfer_for_ind;
     if (!scb->cb_xfer_for_comp && !scb->cb_xfer_dirty && !need_ind) return;
-    static const bool kNoOptV28Xfer = (sm_config().no_opt_v28_xfer);
-    if (kNoOptV28Xfer && !include_indirect) { emit_compute_barrier(scb); return; }
     const bool inc_c = scb->cb_comp_for_comp;
     VkPipelineStageFlags src_s = VK_PIPELINE_STAGE_TRANSFER_BIT |
         (inc_c ? (VkPipelineStageFlags)VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : (VkPipelineStageFlags)0u);
@@ -3888,7 +3865,6 @@ static inline bool sm_dyn_try_merge_cross_rp(SmCommandBuffer* scb, const VkRende
         sm_flush_draw_batch(scb);
         return false;
     }
-    static const bool kNoOptV5Xrp = (sm_config().no_opt_v5);
     constexpr VkAttachmentLoadOp kDynLoadNonePre = (VkAttachmentLoadOp)1000400000;
     bool match = (!dyn_resuming && ri->viewMask == 0u && !scb->rp_buckets.empty() && scb->rp_pool_reorderable);
     uint32_t chk_nc = std::min(ri->colorAttachmentCount, SM_MAX_MRT);
@@ -3901,7 +3877,7 @@ static inline bool sm_dyn_try_merge_cross_rp(SmCommandBuffer* scb, const VkRende
         chk_dmip = iv ? iv->base_mip : 0u;
         chk_dlay = iv ? iv->base_layer : 0u;
         VkAttachmentLoadOp dlo = ri->pDepthAttachment->loadOp;
-        if (dlo == VK_ATTACHMENT_LOAD_OP_CLEAR || (!kNoOptV5Xrp && chk_dep && !chk_dep->linear_aliased && dlo != VK_ATTACHMENT_LOAD_OP_LOAD && dlo != kDynLoadNonePre))
+        if (dlo == VK_ATTACHMENT_LOAD_OP_CLEAR || (chk_dep && !chk_dep->linear_aliased && dlo != VK_ATTACHMENT_LOAD_OP_LOAD && dlo != kDynLoadNonePre))
             match = false;
     }
     if (match && ri->pStencilAttachment && ri->pStencilAttachment->imageView != VK_NULL_HANDLE) {
@@ -3912,9 +3888,7 @@ static inline bool sm_dyn_try_merge_cross_rp(SmCommandBuffer* scb, const VkRende
     if (match && (chk_dep != scb->deferred_rp_dep || chk_dmip != scb->deferred_rp_dep_mip || chk_dlay != scb->deferred_rp_dep_lay))
         match = false;
     if (match && chk_dep) {
-        if (kNoOptV5Xrp) {
-            if (!chk_dep->linear_aliased || !chk_dep->real_layout_inited) match = false;
-        } else if (chk_dep->linear_aliased) {
+        if (chk_dep->linear_aliased) {
             if (!chk_dep->real_layout_inited) match = false;
         } else {
             if (!chk_dep->attach_buf || chk_dep->real_img_dirty_external) match = false;
@@ -3929,16 +3903,14 @@ static inline bool sm_dyn_try_merge_cross_rp(SmCommandBuffer* scb, const VkRende
             clay = (cimg && iv) ? ((cimg->image_type == VK_IMAGE_TYPE_3D) ? iv->slice_offset : iv->base_layer) : 0u;
             VkAttachmentLoadOp clo = ri->pColorAttachments[i].loadOp;
             if (clo == VK_ATTACHMENT_LOAD_OP_CLEAR ||
-                (!kNoOptV5Xrp && cimg && !cimg->linear_aliased && clo != VK_ATTACHMENT_LOAD_OP_LOAD && clo != kDynLoadNonePre) ||
+                (cimg && !cimg->linear_aliased && clo != VK_ATTACHMENT_LOAD_OP_LOAD && clo != kDynLoadNonePre) ||
                 ri->pColorAttachments[i].resolveImageView != VK_NULL_HANDLE) match = false;
         }
         if (cimg != scb->deferred_rp_cols[i] || cmip != scb->deferred_rp_col_mips[i] || clay != scb->deferred_rp_col_lays[i])
             match = false;
         if (cimg) {
             if (cimg->is_swapchain) match = false;
-            else if (kNoOptV5Xrp) {
-                if (!cimg->linear_aliased || !cimg->real_layout_inited) match = false;
-            } else if (cimg->linear_aliased) {
+            else if (cimg->linear_aliased) {
                 if (!cimg->real_layout_inited) match = false;
             } else {
                 if (!cimg->attach_buf || cimg->real_img_dirty_external) match = false;
@@ -4028,8 +4000,6 @@ static inline void sm_dyn_apply_attachment_loads(
         bool has_dep_same_cb, uint32_t dep_mip, uint32_t dep_lay, VkImageLayout dep_layout,
         const SmImageView* stn_iv, VkImageLayout stn_layout, bool has_stn_same_cb,
         uint32_t& clear_mask, uint32_t clear_words[SM_MAX_MRT][4], float& clear_depth, uint32_t& clear_stencil) {
-    static const bool kNoOptV5Xrp = (sm_config().no_opt_v5);
-    static const bool kNoOptV4Begin = (sm_config().no_opt_v4);
     constexpr VkAttachmentLoadOp kDynLoadNone = (VkAttachmentLoadOp)1000400000;
     SmI2AJob batch_i2a[SM_MAX_MRT + 1];
     uint32_t n_batch_i2a = 0u;
@@ -4051,7 +4021,7 @@ static inline void sm_dyn_apply_attachment_loads(
                    (!ci_img->is_swapchain || ci_img->real_layout_inited) &&
                    !has_col_same_cb[i] && ci_img->real_img) {
             const bool col_stor_ok = !(ci_img->usage & VK_IMAGE_USAGE_STORAGE_BIT) ||
-                                     (!kNoOptV5Xrp && sm_dx12_barrier_sync_enabled());
+                                     sm_dx12_barrier_sync_enabled();
             bool resident_ok = (!dyn_resuming && !ci_img->has_mem_alias_overlap && !ci_img->is_swapchain &&
                                 col_stor_ok &&
                                 ci_img->attach_dirty && ci_img->attach_mip == (int32_t)col_eff_mip[i] &&
@@ -4064,7 +4034,7 @@ static inline void sm_dyn_apply_attachment_loads(
                     scb->deferred_i2a_col[0] = true;
                     scb->col_attach_authoritative[0] = false;
                 } else {
-                    if (!kNoOptV4Begin && n_batch_i2a < SM_MAX_MRT + 1)
+                    if (n_batch_i2a < SM_MAX_MRT + 1)
                         batch_i2a[n_batch_i2a++] = {ci_img, col_layout[i], col_eff_mip[i], col_eff_lay[i]};
                     else
                         sm_sync_image_to_attach(scb, ci_img, col_layout[i], col_eff_mip[i], col_eff_lay[i]);
@@ -4102,7 +4072,7 @@ static inline void sm_dyn_apply_attachment_loads(
                                 di_img->attach_layer == (int32_t)dep_lay && !di_img->real_img_dirty_external &&
                                 scb->dev->recording_gfx_cbs.load(std::memory_order_relaxed) <= 1);
             if (!resident_ok) {
-                if (!kNoOptV4Begin && n_batch_i2a < SM_MAX_MRT + 1)
+                if (n_batch_i2a < SM_MAX_MRT + 1)
                     batch_i2a[n_batch_i2a++] = {di_img, dep_layout, dep_mip, dep_lay};
                 else
                     sm_sync_image_to_attach(scb, di_img, dep_layout, dep_mip, dep_lay);
@@ -4363,7 +4333,6 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdEndRendering(VkCommandBuffer cb) {
     scb->fast_ind.valid = false;
     if (scb->is_secondary) { SmSecCmd c{}; c.type = SmSecCmd::END_REND; scb->sec_cmds.push_back(std::move(c)); return; }
     // v2.0/v5 Pillar A: Cross-RP Batch Coalescing for back-to-back linear_aliased & OPTIMAL Dynamic Rendering passes!
-    static const bool kNoOptV5End = (sm_config().no_opt_v5);
     bool can_defer_rp = false;
     bool defer_has_opt = false;
     if (sm_cross_rp_enabled(scb) && !(__builtin_expect(g_sm_tap_enabled, 0) && (g_sm_tap_mode.load(std::memory_order_acquire) != 0 || sm_tap_is_pass2_active())) &&
@@ -4379,7 +4348,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdEndRendering(VkCommandBuffer cb) {
             if (col->linear_aliased) {
                 if (!col->real_layout_inited) { can_defer_rp = false; break; }
             } else {
-                if (kNoOptV5End || !col->attach_buf || scb->pass_wrote_direct_img[i] || scb->deferred_i2a_col[i]) {
+                if (!col->attach_buf || scb->pass_wrote_direct_img[i] || scb->deferred_i2a_col[i]) {
                     can_defer_rp = false; break;
                 }
                 defer_has_opt = true;
@@ -4390,7 +4359,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdEndRendering(VkCommandBuffer cb) {
             if (di->linear_aliased) {
                 if (!di->real_layout_inited) can_defer_rp = false;
             } else {
-                if (kNoOptV5End || !di->attach_buf) can_defer_rp = false;
+                if (!di->attach_buf) can_defer_rp = false;
                 else defer_has_opt = true;
             }
         }

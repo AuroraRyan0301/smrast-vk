@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 static constexpr uint32_t SM_SPIRV_MAGIC = 0x07230203u;
@@ -232,3 +233,7 @@ struct SmXfbAttr {
 bool sm_reflect_xfb_spirv(const std::vector<uint32_t>& spv,
                           std::vector<SmXfbAttr>& out_attrs,
                           uint32_t out_strides[4]);
+
+// Strip SPIRV-Cross local `precise <scalar|vec|mat>` qualifiers so glslang does not transitively
+// suppress FMA contraction across upstream expressions (SPIR-V NoContraction is per-instruction).
+bool sm_strip_glsl_local_precise_line(std::string& line);

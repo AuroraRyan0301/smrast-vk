@@ -149,13 +149,7 @@ TEST_CASE("smrast_config: defaults, overrides, and safe clamping") {
     ScopedEnv e3("SMRAST_NO_PERSISTENT", nullptr);
     ScopedEnv e4("SMRAST_PERS_MASK", nullptr);
     ScopedEnv e5("SMRAST_BIN_CTAS_PER_SM", nullptr);
-    ScopedEnv e6("SMRAST_DISCARD_PEELS", nullptr);
-    ScopedEnv e7("SMRAST_NO_OPT_V33_SPK10", nullptr);
-    ScopedEnv e8("SMRAST_NO_SP_OVF", nullptr);
-    ScopedEnv e9("SMRAST_SP_OVF_ROUNDS", nullptr);
-    ScopedEnv e10("SMRAST_MDI_COMPACT_MIN", nullptr);
-    ScopedEnv e11("SMRAST_NO_OPT_V5", nullptr);
-    ScopedEnv e12("SMRAST_NO_OPT_V9", nullptr);
+    ScopedEnv e6("SMRAST_MDI_COMPACT_MIN", nullptr);
 
     SUBCASE("defaults") {
         SmConfig c = sm_config_load_from_env();
@@ -163,9 +157,6 @@ TEST_CASE("smrast_config: defaults, overrides, and safe clamping") {
         CHECK_EQ(c.vram_cap_bytes, 0ULL);
         CHECK_EQ(c.pers_mask, 0x0Bu);
         CHECK_EQ(c.bin_ctas_per_sm, 5u);
-        CHECK_EQ(c.discard_peels, 10u);
-        CHECK_EQ(c.blend_peels, 10u);
-        CHECK_EQ(c.sp_ovf_rounds, 4u);
         CHECK_EQ(c.mdi_compact_min, 256u);
     }
 
@@ -196,34 +187,13 @@ TEST_CASE("smrast_config: defaults, overrides, and safe clamping") {
         CHECK_EQ(c.pers_mask, 0u);
     }
 
-    SUBCASE("peel and overflow interactions") {
-        ScopedEnv spk("SMRAST_NO_OPT_V33_SPK10", "1");
-        ScopedEnv v5("SMRAST_NO_OPT_V5", "1");
+    SUBCASE("MDI_COMPACT_MIN override and lower clamp") {
+        ScopedEnv m0("SMRAST_MDI_COMPACT_MIN", "0");
         SmConfig c = sm_config_load_from_env();
 #if SMRAST_ENABLE_INTERNAL_KNOBS
-        CHECK_EQ(c.discard_peels, 6u);
-        CHECK_EQ(c.blend_peels, 6u);
-        CHECK_EQ(c.mdi_compact_min, 8u);
+        CHECK_EQ(c.mdi_compact_min, 1u);
 #else
-        CHECK_EQ(c.discard_peels, 10u);
-        CHECK_EQ(c.blend_peels, 10u);
         CHECK_EQ(c.mdi_compact_min, 256u);
-#endif
-    }
-
-    SUBCASE("NO_SP_OVF zeroes both overflow round budgets") {
-        ScopedEnv novf("SMRAST_NO_SP_OVF", "1");
-        SmConfig c = sm_config_load_from_env();
-#if SMRAST_ENABLE_INTERNAL_KNOBS
-        CHECK_EQ(c.sp_ovf_rounds, 0u);
-        CHECK_EQ(c.sp_ovf_blend_rounds, 0u);
-        CHECK_EQ(sm_compute_sp_ovf_rounds(10u, false, c), 0u);
-        CHECK_EQ(sm_compute_sp_ovf_rounds(10u, true, c), 0u);
-#else
-        CHECK_EQ(c.sp_ovf_rounds, 4u);
-        CHECK_EQ(c.sp_ovf_blend_rounds, 4u);
-        CHECK_EQ(sm_compute_sp_ovf_rounds(10u, false, c), 2u);
-        CHECK_EQ(sm_compute_sp_ovf_rounds(10u, true, c), 2u);
 #endif
     }
 }
@@ -320,7 +290,7 @@ TEST_CASE("smrast_batch_plan: sm_plan_one_batch decision matrix") {
         CHECK_FALSE(sm_plan_one_batch(in, cfg).direct_depth_only);
     }
 
-    SUBCASE("Reverse-Z EQUAL read-only discard uses 1-layer fast path with 0 overflow rounds") {
+    SUBCASE("Reverse-Z EQUAL read-only discard uses 1-layer fast path without Mode 4") {
         SmBatchPlanInput in{};
         in.draw_count = 16u;
         in.accum_tris = 1024u;
@@ -332,14 +302,12 @@ TEST_CASE("smrast_batch_plan: sm_plan_one_batch decision matrix") {
         in.fine_rflags = SM_RFLAG_DEPTH_TEST | sm_rflag_encode_depth_op(SM_CMP_EQUAL);
         auto d = sm_plan_one_batch(in, cfg);
         CHECK(d.equal_disc_1lay);
-        CHECK(d.use_sp_peel);
-        CHECK_EQ(d.kdp_layers, 1u);
-        CHECK_EQ(d.ovf_rounds, 0u);
+        CHECK_FALSE(d.use_mode4_ordered);
         CHECK_FALSE(d.m5_dop_ok);
         CHECK_FALSE(d.should_sort_vs); // EQUAL is not strict inequality
     }
 
-    SUBCASE("Standard alpha-test discard uses 10-layer sp_peel + 2 overflow rounds (30 lossless layers)") {
+    SUBCASE("Standard alpha-test discard selects untruncated Mode 5/Mode 4 path") {
         SmBatchPlanInput in{};
         in.draw_count = 16u;
         in.accum_tris = 4096u;
@@ -351,11 +319,24 @@ TEST_CASE("smrast_batch_plan: sm_plan_one_batch decision matrix") {
         in.fine_rflags = SM_RFLAG_DEPTH_TEST | sm_rflag_encode_depth_op(SM_CMP_GREATER);
         auto d = sm_plan_one_batch(in, cfg);
         CHECK_FALSE(d.equal_disc_1lay);
-        CHECK(d.use_sp_peel);
-        CHECK_EQ(d.kdp_layers, 10u);
-        CHECK_EQ(d.ovf_rounds, 2u);
+        CHECK(d.use_mode4_ordered);
         CHECK(d.m5_dop_ok);
         CHECK(d.should_sort_vs);
+    }
+
+    SUBCASE("Ordered blend always routes to untruncated Mode 4 (even in reference mode)") {
+        SmBatchPlanInput in{};
+        in.draw_count = 4u;
+        in.accum_tris = 128u;
+        in.width = 1280u; in.height = 720u;
+        in.vis_cap_px = 10ULL * 1280ULL * 720ULL;
+        in.batch_has_fs = true;
+        in.is_blend_peel = true;
+        in.is_reference_path = true;
+        auto d = sm_plan_one_batch(in, cfg);
+        CHECK(d.use_mode4_ordered);
+        CHECK_FALSE(d.equal_disc_1lay);
+        CHECK_FALSE(d.direct_depth_only);
     }
 
     SUBCASE("fine state compatibility check masks non-Fine bits cleanly") {
@@ -514,7 +495,7 @@ TEST_CASE("smrast_batch_plan: sm_build_draw_flags bit-exact matrix") {
         in.vs_writes_cull_dist = true;
         in.vs_cull_count = 2u;
         in.use_late_z = true;
-        in.blend_peel = true;
+        in.use_mode4 = true;
         in.poly_non_fill = true;
         in.poly_is_line = true;
         in.gs_or_mesh_prim_id = true;
@@ -4394,5 +4375,68 @@ TEST_CASE("Round 3 P0/P1 regression gates: R3-07, R3-09, R3-13, R3-14, R3-16, re
         CHECK_EQ(s.frames_scanned, 1u);
         std::remove(g0.c_str());
         rmdir(td);
+    }
+
+    SUBCASE("Gather opcodes, identity vs coarse VRS, and GLSL local precise stripping") {
+        // 1. SPIR-V Gather opcode parity + sm_sink_op_sampled_image sinking across OpBranch
+        CHECK_EQ(sm_spv::OpImageGather, 96u);
+        CHECK_EQ(sm_spv::OpImageDrefGather, 97u);
+        CHECK_EQ(sm_spv::OpImageSparseGather, 314u);
+        CHECK_EQ(sm_spv::OpImageSparseDrefGather, 315u);
+
+        auto verify_sink_gather = [&](uint32_t gather_op) {
+            SpvBuilder b;
+            b.emit(sm_spv::OpTypeVoid, {1u});
+            b.emit(sm_spv::OpTypeFunction, {2u, 1u});
+            b.emit(sm_spv::OpFunction, {1u, 10u, 0u, 2u});
+            b.emit(sm_spv::OpLabel, {11u});
+            b.emit(sm_spv::OpSampledImage, {3u, 15u, 4u, 5u});
+            b.emit(sm_spv::OpBranch, {12u});
+            b.emit(sm_spv::OpLabel, {12u});
+            if (gather_op == sm_spv::OpImageGather) {
+                b.emit(sm_spv::OpImageGather, {6u, 16u, 15u, 7u, 8u});
+            } else {
+                b.emit(sm_spv::OpImageDrefGather, {6u, 16u, 15u, 7u, 8u});
+            }
+            b.emit(253u, {}); // OpReturn
+            b.emit(sm_spv::OpFunctionEnd, {});
+
+            sm_sink_op_sampled_image(b.words);
+            CHECK(sm_spirv_validate_stream(b.words));
+            size_t pos_lbl12 = 0u, pos_si = 0u, pos_gath = 0u;
+            for (size_t p = 5u; p < b.words.size(); ) {
+                uint32_t wc = b.words[p] >> 16, op = b.words[p] & 0xFFFFu;
+                if (op == sm_spv::OpLabel && b.words[p + 1] == 12u) pos_lbl12 = p;
+                if (op == sm_spv::OpSampledImage) pos_si = p;
+                if (op == gather_op) pos_gath = p;
+                p += wc;
+            }
+            CHECK(pos_lbl12 > 0u);
+            CHECK(pos_si > pos_lbl12);
+            CHECK(pos_si < pos_gath);
+        };
+        verify_sink_gather(sm_spv::OpImageGather);
+        verify_sink_gather(sm_spv::OpImageDrefGather);
+
+        // 2. Identity VRS ({1,1}+{KEEP,KEEP}) vs coarse/non-KEEP VRS
+        CHECK_FALSE(sm_is_nontrivial_vrs(1u, 1u, 0u, 0u));
+        CHECK_FALSE(sm_is_nontrivial_vrs(0u, 0u, 0u, 0u)); // clamped to {1,1}
+        CHECK(sm_is_nontrivial_vrs(2u, 1u, 0u, 0u));
+        CHECK(sm_is_nontrivial_vrs(1u, 2u, 0u, 0u));
+        CHECK(sm_is_nontrivial_vrs(1u, 1u, 1u, 0u)); // non-KEEP combinerOp[0]
+        CHECK(sm_is_nontrivial_vrs(1u, 1u, 0u, 2u)); // non-KEEP combinerOp[1]
+
+        // 3. Local `precise` qualifier stripping while preserving explicit fma() & identifiers
+        std::string s_scalar = "    precise float _12 = a * b;";
+        CHECK(sm_strip_glsl_local_precise_line(s_scalar));
+        CHECK_EQ(s_scalar, "    float _12 = a * b;");
+
+        std::string s_vec = "  precise vec4 v = fma(x, y, z);";
+        CHECK(sm_strip_glsl_local_precise_line(s_vec));
+        CHECK_EQ(s_vec, "  vec4 v = fma(x, y, z);");
+
+        std::string s_keep_ident = "    float precise_val = precise_helper(x);";
+        CHECK_FALSE(sm_strip_glsl_local_precise_line(s_keep_ident));
+        CHECK_EQ(s_keep_ident, "    float precise_val = precise_helper(x);");
     }
 }

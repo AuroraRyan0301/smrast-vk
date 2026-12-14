@@ -1325,7 +1325,6 @@ static bool sm_update_ds_try_bindless16_fast(SmDevice* dev, uint32_t wc, const V
 
 struct SmDsLookupCtx {
     SmDevice* dev = nullptr;
-    bool kOptV7 = true;
     bool any_ubo_arr = false;
     VkDescriptorSet lf_ds = VK_NULL_HANDLE;
     int lf_res = -1;
@@ -1334,7 +1333,6 @@ struct SmDsLookupCtx {
     bool lf_ubo_ex = false, lf_stor_ex = false;
 
     uint32_t fast_get(VkDescriptorSet ds) {
-        if (!kOptV7) return 0u;
         if (ds != lf_ds) {
             lf_ds = ds;
             lf_res = sm_ds_fast_lookup(dev, ds, lf_flags, lf_pmask, lf_ubo_ex, lf_stor_ex);
@@ -1344,18 +1342,16 @@ struct SmDsLookupCtx {
 
     bool is_promoted_ubo_binding(VkDescriptorSet ds, uint32_t b) {
         if (!any_ubo_arr) return false;
-        if (kOptV7) {
-            if (ds != lf_ds) {
-                lf_ds = ds;
-                lf_res = sm_ds_fast_lookup(dev, ds, lf_flags, lf_pmask, lf_ubo_ex, lf_stor_ex);
-            }
-            if (lf_res == 1) {
-                if ((lf_flags & 0x8u) == 0u) return false;
-                if (b < 64u && ((lf_pmask >> b) & 1ULL) != 0ULL) return true;
-                if ((lf_flags & 0x10u) == 0u) return false;
-            } else if (lf_res == 0 && lf_ubo_ex) {
-                return false;
-            }
+        if (ds != lf_ds) {
+            lf_ds = ds;
+            lf_res = sm_ds_fast_lookup(dev, ds, lf_flags, lf_pmask, lf_ubo_ex, lf_stor_ex);
+        }
+        if (lf_res == 1) {
+            if ((lf_flags & 0x8u) == 0u) return false;
+            if (b < 64u && ((lf_pmask >> b) & 1ULL) != 0ULL) return true;
+            if ((lf_flags & 0x10u) == 0u) return false;
+        } else if (lf_res == 0 && lf_ubo_ex) {
+            return false;
         }
         std::lock_guard<std::mutex> lk(dev->mtx);
         auto it = dev->ubo_arr_set_bindings.find(ds);
@@ -1371,7 +1367,6 @@ static void sm_update_ds_stack_fast(SmDevice* dev, SmDsLookupCtx& ctx,
                                     uint32_t cc, const VkCopyDescriptorSet* cs) {
     auto fast_get = [&](VkDescriptorSet ds) -> uint32_t { return ctx.fast_get(ds); };
     auto is_promoted_ubo_binding = [&](VkDescriptorSet ds, uint32_t b) -> bool { return ctx.is_promoted_ubo_binding(ds, b); };
-    const bool kOptV7 = ctx.kOptV7;
         VkWriteDescriptorSet mws[128];
         VkDescriptorBufferInfo bis[128];
         VkDescriptorImageInfo  iis[128];
@@ -1595,7 +1590,7 @@ static void sm_update_ds_stack_fast(SmDevice* dev, SmDsLookupCtx& ctx,
             }
         }
         bool need_copy_lock = (cc > 0 && cs != nullptr);
-        if (need_copy_lock && kOptV7) {
+        if (need_copy_lock) {
             bool all_noop = true;
             for (uint32_t c = 0; c < cc && all_noop; ++c) {
                 if (dev->rast.has_bindless && cs[c].srcArrayElement == 0u && cs[c].dstArrayElement == 0u && cs[c].descriptorCount == 1u) {
@@ -2156,12 +2151,11 @@ static void sm_update_ds_heap_slow(SmDevice* dev, SmDsLookupCtx& ctx,
 
 VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t wc, const VkWriteDescriptorSet* ws, uint32_t cc, const VkCopyDescriptorSet* cs) {
     auto* dev = reinterpret_cast<SmDevice*>(d);
-    const bool kOptV7 = (!sm_config().no_opt_v7);
 
-    if (__builtin_expect(wc == 0u && cc > 0u && cs != nullptr && kOptV7 && !g_sm_calllog_enabled, 1)) {
+    if (__builtin_expect(wc == 0u && cc > 0u && cs != nullptr && !g_sm_calllog_enabled, 1)) {
         if (sm_update_ds_try_copy_only_fast(dev, cc, cs)) return;
     }
-    if (__builtin_expect(wc >= 1u && wc <= 16u && cc == 0u && ws != nullptr && kOptV7 && !g_sm_calllog_enabled, 1)) {
+    if (__builtin_expect(wc >= 1u && wc <= 16u && cc == 0u && ws != nullptr && !g_sm_calllog_enabled, 1)) {
         if (sm_update_ds_try_bindless16_fast(dev, wc, ws)) return;
     }
 
@@ -2172,7 +2166,6 @@ VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t wc, cons
 
     SmDsLookupCtx ctx{};
     ctx.dev = dev;
-    ctx.kOptV7 = kOptV7;
     ctx.any_ubo_arr = dev->has_ubo_arr_sets.load(std::memory_order_acquire);
 
     bool fast_ok = (wc <= 128u);

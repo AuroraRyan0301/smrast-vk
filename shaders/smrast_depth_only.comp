@@ -30,6 +30,43 @@ vec4 make_edge(vec2 a, vec2 b) {
     else { vec2 d = a - b; return vec4(b.x, b.y, -d.x, -d.y); }
 }
 
+float sm_rcp_rn(float x) {
+    precise float r = 1.0 / x;
+    precise float e0 = fma(-x, r, 1.0); r = fma(r, e0, r);
+    precise float e1 = fma(-x, r, 1.0); r = fma(r, e1, r);
+    return r;
+}
+
+float sm_div_rn(float a, float b) {
+    precise float r = sm_rcp_rn(b);
+    precise float q = a * r;
+    precise float rem = fma(-b, q, a);
+    return fma(r, rem, q);
+}
+
+// 48-bit compensated FP32 depth interpolation: (e0*z0 + e1*z1 + e2*z2) / (e0 + e1 + e2)
+float sm_interp_depth(float e0, float e1, float e2, float z0, float z1, float z2) {
+    precise float p0 = e0 * z0, r0 = fma(e0, z0, -p0);
+    precise float p1 = e1 * z1, r1 = fma(e1, z1, -p1);
+    precise float p2 = e2 * z2, r2 = fma(e2, z2, -p2);
+    precise float s01 = p0 + p1;
+    precise float v01 = s01 - p0;
+    precise float e01 = (p0 - (s01 - v01)) + (p1 - v01);
+    precise float num_hi = s01 + p2;
+    precise float v012 = num_hi - s01;
+    precise float e012 = (s01 - (num_hi - v012)) + (p2 - v012);
+    precise float num_lo = ((e01 + e012) + r0) + (r1 + r2);
+    precise float d01 = e0 + e1;
+    precise float vd01 = d01 - e0;
+    precise float ed01 = (e0 - (d01 - vd01)) + (e1 - vd01);
+    precise float den_hi = d01 + e2;
+    precise float vd012 = den_hi - d01;
+    precise float den_lo = ed01 + ((d01 - (den_hi - vd012)) + (e2 - vd012));
+    precise float q = sm_div_rn(num_hi, den_hi);
+    precise float rem = (fma(-q, den_hi, num_hi) + num_lo) - q * den_lo;
+    return fma(rem, sm_rcp_rn(den_hi), q);
+}
+
 void run_tile(uint tx, uint ty) {
     uvec2 p = uvec2(tx * 16u + gl_LocalInvocationID.x, ty * 16u + gl_LocalInvocationID.y);
     if (p.x >= pc.width || p.y >= pc.height) return;
@@ -61,10 +98,7 @@ void run_tile(uint tx, uint ty) {
     precise float ev1 = fma(e1.z, dy1, -cd1) + fma(-e1.w, dx1, cd1);
     precise float dx2 = fx - e2.x, dy2 = fy - e2.y, cd2 = e2.w * dx2;
     precise float ev2 = fma(e2.z, dy2, -cd2) + fma(-e2.w, dx2, cd2);
-    precise float inv_s = 1.0 / ((ev0 + ev1) + ev2);
-    precise float dz1 = ts.v1.z - ts.v0.z;
-    precise float dz2 = ts.v2.z - ts.v0.z;
-    precise float pz = clamp(fma(fma(ev2, dz2, ev1 * dz1), inv_s, ts.v0.z), 0.0, 1.0);
+    precise float pz = clamp(sm_interp_depth(ev0, ev1, ev2, ts.v0.z, ts.v1.z, ts.v2.z), 0.0, 1.0);
     sm_depth_px[pidx] = pz;
 }
 

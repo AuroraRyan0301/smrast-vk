@@ -931,9 +931,6 @@ struct SmPipeline {
     VkPipelineLayout vs_canon_layout = VK_NULL_HANDLE; // v1.6 canonical VS layout (unused FS sets -> empty_dsl)
     VkPipeline vs_comp_pipe = VK_NULL_HANDLE;
     bool vs_pipe_cached = false;                       // owned by SmDevice::vs_pipe_cache if true
-    VkPipeline vs_quad_fuse_pipe = VK_NULL_HANDLE;     // v1.7 SM_VS_QUAD_FUSE=1 (Zero-Bin VS-Fused Quad for ALL resolutions!)
-    bool vs_quad_fuse_cached = false;                  // owned by SmDevice::vs_quad_pipe_cache if true
-    std::vector<uint32_t> vs_comp_spv;                 // retained for lazy vs_quad_fuse_pipe creation on fullscreen quads
     SmSpecCopy vs_spec_copy;
     VkPipeline tcs_comp_pipe = VK_NULL_HANDLE;
     VkPipeline tes_comp_pipe = VK_NULL_HANDLE;
@@ -945,7 +942,6 @@ struct SmPipeline {
     bool fs_pipe_cached = false;                   // owned by SmDevice::fs_pipe_cache if true
     VkPipeline fs_pers_pipe = VK_NULL_HANDLE;      // SM_FS_MODE = 1 (Lazy Persistent Work-Stealing FS)
     VkPipeline fs_quad_pipe = VK_NULL_HANDLE;      // SM_FS_MODE = 2 (Lazy Dedicated Fused-Quad FS)
-    VkPipeline fs_quad_inline_pipe = VK_NULL_HANDLE; // SM_FS_MODE = 3 (Lazy Zero-Bin Inline-Edge Fused-Quad FS)
     VkPipeline fs_fused_blend_pipe = VK_NULL_HANDLE; // SM_FS_MODE = 4 (Default variant mask=7)
     VkShaderModule fs_m4_mod = VK_NULL_HANDLE;       // Wave 3E-2: Retained dedicated Mode-4 module for zero-relower SpecConst variants
     VkPipeline fs_m4_vars[32] = {}; // [bit0=stest, bit1=dwrite, bit2=dtest, bits4:3=msaa(0=none,1=4x,2=2x,3=dyn)]
@@ -1734,7 +1730,6 @@ struct SmDevice {
     std::unordered_map<VkDescriptorSetLayout, uint64_t> dsl_id_map;
     std::unordered_map<SmVsLayoutKey, VkPipelineLayout, SmVsLayoutKeyHash> vs_layout_cache;
     std::unordered_map<SmVsPipeKey, VkPipeline, SmVsPipeKeyHash> vs_pipe_cache;
-    std::unordered_map<VkPipeline, VkPipeline> vs_quad_pipe_cache;
     uint32_t vs_pipe_cache_hits = 0;
     struct SmFsCachedPipe {
         std::mutex compile_mtx;
@@ -1861,7 +1856,7 @@ struct SmDevice {
     std::mutex pcache_save_mtx;
     struct SmAsyncCompileJob {
         SmPipeline* sp = nullptr;
-        uint8_t kind = 0; // 0=base+pers+m4, 1..4=fs_mode, 5=vs_quad_fuse, 6=vsfs_quad
+        uint8_t kind = 0; // 0=base+pers+m4, 1/2/4=fs_mode, 6=vsfs_quad, 7=mode5
     };
     std::mutex async_mtx;
     std::condition_variable async_cv;
@@ -2025,7 +2020,6 @@ struct SmWaveMatRec {
     uint32_t        fs_push_size = 0u;
     uint8_t         fs_push_data[128] = {};
     uint32_t        lay_slots[6] = {};
-    uint32_t        lay_slots_ovf[6] = {};
 };
 
 struct SmWaveRtJob {
@@ -2033,7 +2027,6 @@ struct SmWaveRtJob {
     bool            is_indirect = false;
     bool            is_discard = false;
     bool            is_blend_peel = false;
-    bool            sp_ovf_ok = false;
     bool            use_mega_idx_reuse = false;
     bool            can_fuse_dep = false;
     bool            do_hiz = false;
@@ -2043,10 +2036,7 @@ struct SmWaveRtJob {
     bool            fs_reads_any_buf = false;
     bool            dpx_bin_ok = false;
     bool            uber_ok = false;
-    bool            per_layer_nanite = false;
     bool            m5_split_tiles = false;
-    bool            depth_only_atomic = false;
-    bool            use_sp_peel = false;
     bool            mode5_atest = false;
     bool            mode5_vis = false;
     uint32_t        slot_id = 0u;
@@ -2115,6 +2105,7 @@ struct SmCommandBuffer {
     uint32_t wave_rp_op_col_mats = 0u;
     uint32_t wave_rp_disc_draws = 0u;
     uint32_t wave_rp_disc_mats = 0u;
+    uint32_t split_base_inst_delta = 0u; // Non-zero during instance-split draws so gl_BaseInstance stays at original firstInstance!
     bool     wave_gfx_sets_clean = false;
     bool     wave_in_flush = false;
     std::vector<VkCommandBuffer> extra_real_cbs;
@@ -2653,7 +2644,6 @@ struct SmFsBindlessMeta {
 };
 
 static constexpr uint32_t SM_FS_MODE_SPEC_ID = 1023u;
-static constexpr uint32_t SM_VS_QUAD_FUSE_SPEC_ID = 1024u;
 static constexpr uint32_t SM_M4_STENCIL_SPEC_ID = 1025u;
 static constexpr uint32_t SM_M4_DWRITE_SPEC_ID  = 1026u;
 static constexpr uint32_t SM_M4_DTEST_SPEC_ID   = 1027u;

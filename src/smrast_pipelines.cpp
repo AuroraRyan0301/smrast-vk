@@ -1,5 +1,6 @@
 // smrast_pipelines.cpp — Pipeline layouts, RenderPass, Framebuffer, PipelineCache & Shader Lowering
 #include "smrast_icd_internal.h"
+#include "smrast_batch_plan.h"
 #include "smrast_spirv_defs.h"
 
 VKAPI_ATTR VkResult VKAPI_CALL sm_CreatePipelineLayout(VkDevice d, const VkPipelineLayoutCreateInfo* ci, const VkAllocationCallbacks*, VkPipelineLayout* out) {
@@ -524,7 +525,11 @@ void sm_start_async_compiler(SmDevice* dev) {
                         if (!sp->destroyed.load(std::memory_order_acquire) && !g_sm_process_exiting.load(std::memory_order_acquire) &&
                             sp->fs_comp_pipe != VK_NULL_HANDLE && sp->fs_comp_mod != VK_NULL_HANDLE) {
                             sm_get_fs_mode_pipe(dev, sp, 1u, false);
-                            if ((sp->fs_fused_blend_ok || sp->fs_fused_depth_ok) && !sp->destroyed.load(std::memory_order_acquire)) {
+                            bool likely_m4 = sp->fs_writes_depth || sp->fs_has_discard || sp->line_stipple_enable || sp->logic_op_enable;
+                            if (!likely_m4) {
+                                for (uint32_t b = 0; b < SM_MAX_MRT; ++b) if (sp->blend_enable[b]) { likely_m4 = true; break; }
+                            }
+                            if (likely_m4 && (sp->fs_fused_blend_ok || sp->fs_fused_depth_ok) && !sp->destroyed.load(std::memory_order_acquire)) {
                                 sm_get_fs_m4_pipe(dev, sp, 4u, false);
                             }
                             if (sp->fs_mode5_atest_ok && !sp->destroyed.load(std::memory_order_acquire)) {
@@ -533,8 +538,6 @@ void sm_start_async_compiler(SmDevice* dev) {
                         }
                     } else if (job.kind >= 1u && job.kind <= 4u) {
                         sm_get_fs_mode_pipe(dev, sp, job.kind, false);
-                    } else if (job.kind == 5u) {
-                        sm_get_vs_quad_fuse_pipe(dev, sp, false);
                     } else if (job.kind == 6u) {
                         sm_get_vsfs_quad_pipe(dev, sp, false);
                     } else if (job.kind == 7u) {
@@ -845,12 +848,11 @@ VkPipeline sm_get_fs_mode_pipe(SmDevice* dev, SmPipeline* sp, uint32_t mode, boo
     if (!sp) return VK_NULL_HANDLE;
     if (mode == 4u && (sp->fs_fused_blend_ok || sp->fs_fused_depth_ok))
         return sm_get_fs_m4_pipe(dev, sp, 31u, allow_async_fallback);
-    if (mode == 0u || mode > 5u || sp->fs_comp_mod == VK_NULL_HANDLE) return sp->fs_comp_pipe;
+    if (mode == 0u || mode == 3u || mode > 5u || sp->fs_comp_mod == VK_NULL_HANDLE) return sp->fs_comp_pipe;
     if (mode == 5u && !sp->fs_mode5_atest_ok) return sp->fs_comp_pipe;
     VkPipeline* slot = (mode == 5u) ? &sp->fs_mode5_atest_pipe
                      : ((mode == 4u) ? &sp->fs_fused_blend_pipe
-                     : ((mode == 3u) ? &sp->fs_quad_inline_pipe
-                     : ((mode == 2u) ? &sp->fs_quad_pipe : &sp->fs_pers_pipe)));
+                     : ((mode == 2u) ? &sp->fs_quad_pipe : &sp->fs_pers_pipe));
     const uint8_t async_kind = (mode == 5u) ? 7u : (uint8_t)mode;
     VkPipeline p = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
     if (p != VK_NULL_HANDLE) return p;
@@ -975,82 +977,6 @@ VkPipeline sm_get_fs_mode_pipe(SmDevice* dev, SmPipeline* sp, uint32_t mode, boo
         return built;
     }
     return sp->fs_comp_pipe;
-}
-
-// v1.7 Lazy Specialization-Constant Zero-Bin VS-Fused Quad Pipeline (SM_VS_QUAD_FUSE=1)
-VkPipeline sm_get_vs_quad_fuse_pipe(SmDevice* dev, SmPipeline* sp, bool allow_async_fallback) {
-    if (!sp || !sp->vs_comp_pipe) return VK_NULL_HANDLE;
-    VkPipeline p = __atomic_load_n(&sp->vs_quad_fuse_pipe, __ATOMIC_ACQUIRE);
-    if (p != VK_NULL_HANDLE) return p;
-    if (sp->vs_pipe_cached) {
-        std::lock_guard<std::mutex> dlk(dev->mtx);
-        auto it = dev->vs_quad_pipe_cache.find(sp->vs_comp_pipe);
-        if (it != dev->vs_quad_pipe_cache.end() && it->second != VK_NULL_HANDLE) {
-            sp->vs_quad_fuse_cached = true;
-            __atomic_store_n(&sp->vs_quad_fuse_pipe, it->second, __ATOMIC_RELEASE);
-            return it->second;
-        }
-    }
-    if (allow_async_fallback && !dev->async_workers.empty()) {
-        sm_enqueue_async_compile(dev, sp, 5u);
-        return VK_NULL_HANDLE;
-    }
-    std::lock_guard<std::mutex> lk(sp->compile_mtx);
-    p = sp->vs_quad_fuse_pipe;
-    if (p != VK_NULL_HANDLE) return p;
-    if (sp->vs_pipe_cached) {
-        std::lock_guard<std::mutex> dlk(dev->mtx);
-        auto it = dev->vs_quad_pipe_cache.find(sp->vs_comp_pipe);
-        if (it != dev->vs_quad_pipe_cache.end() && it->second != VK_NULL_HANDLE) {
-            sp->vs_quad_fuse_cached = true;
-            __atomic_store_n(&sp->vs_quad_fuse_pipe, it->second, __ATOMIC_RELEASE);
-            sp->vs_comp_spv.clear(); sp->vs_comp_spv.shrink_to_fit();
-            return it->second;
-        }
-    }
-    if (sp->vs_comp_spv.empty()) return VK_NULL_HANDLE;
-    VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
-                                  sp->vs_comp_spv.size() * 4u, sp->vs_comp_spv.data()};
-    VkShaderModule csm = VK_NULL_HANDLE;
-    if (dev->fn.CreateShaderModule(dev->real_dev, &smci, nullptr, &csm) != VK_SUCCESS || csm == VK_NULL_HANDLE)
-        return VK_NULL_HANDLE;
-    const VkSpecializationInfo* user_spec = sp->vs_spec_copy.ptr();
-    std::vector<VkSpecializationMapEntry> entries;
-    std::vector<uint8_t> data;
-    if (user_spec && user_spec->mapEntryCount > 0 && user_spec->pMapEntries)
-        entries.assign(user_spec->pMapEntries, user_spec->pMapEntries + user_spec->mapEntryCount);
-    if (user_spec && user_spec->dataSize > 0 && user_spec->pData) {
-        const uint8_t* ptr = reinterpret_cast<const uint8_t*>(user_spec->pData);
-        data.assign(ptr, ptr + user_spec->dataSize);
-    }
-    while (data.size() & 3u) data.push_back(0u);
-    uint32_t off = (uint32_t)data.size();
-    uint32_t one = 1u;
-    data.resize(off + sizeof(uint32_t));
-    memcpy(data.data() + off, &one, sizeof(uint32_t));
-    entries.push_back({SM_VS_QUAD_FUSE_SPEC_ID, off, sizeof(uint32_t)});
-    VkSpecializationInfo si{(uint32_t)entries.size(), entries.data(), data.size(), data.data()};
-    VkPipelineLayout use_pl = sp->vs_canon_layout ? sp->vs_canon_layout : sp->layout->sm_vs_layout;
-    VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
-        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, csm, "main", &si},
-        use_pl, VK_NULL_HANDLE, -1};
-    VkPipeline built = VK_NULL_HANDLE;
-    VkResult r = dev->fn.CreateComputePipelines(dev->real_dev, dev->internal_pipe_cache, 1, &cpci, nullptr, &built);
-    dev->fn.DestroyShaderModule(dev->real_dev, csm, nullptr);
-    if (r != VK_SUCCESS || built == VK_NULL_HANDLE) return VK_NULL_HANDLE;
-    sm_note_pcache_dirty(dev);
-    if (sp->vs_pipe_cached) {
-        std::lock_guard<std::mutex> dlk(dev->mtx);
-        auto [it, ins] = dev->vs_quad_pipe_cache.emplace(sp->vs_comp_pipe, built);
-        if (!ins) {
-            dev->fn.DestroyPipeline(dev->real_dev, built, nullptr);
-            built = it->second;
-        }
-        sp->vs_quad_fuse_cached = true;
-    }
-    __atomic_store_n(&sp->vs_quad_fuse_pipe, built, __ATOMIC_RELEASE);
-    sp->vs_comp_spv.clear(); sp->vs_comp_spv.shrink_to_fit();
-    return built;
 }
 
 // v1.8 Lazy True 1-Dispatch Fused VS+FS Quad Pipeline (Zero VS Dispatch, Zero VS->FS Barrier, Zero HBM3 ClipVerts!)
@@ -1359,7 +1285,6 @@ static bool sm_compile_gfx_vs_stage(SmDevice* dev, SmPipeline* sp, const SmPendi
         }
     }
     if (sp->vs_comp_pipe) {
-        sp->vs_comp_spv = std::move(vs_comp_spv);
         sp->vs_spec_copy.assign(vs_spec);
     }
     return true;
@@ -1483,7 +1408,6 @@ static bool sm_compile_gfx_fs_stage(SmDevice* dev, SmPipeline* sp, SmPendingGfxC
     bool want_bindless = (dev->rast.has_bindless && dev->has_bda && dev->pd->profile.enable_bindless &&
                           sp->layout->sm_set_index < 15u && !sp->fs_sem.has_side_effects());
     P.fs_hints.enable_tbuf = (want_bindless && dev->rast.has_bindless_tbuf && !sm_config().no_vs_tbuf);
-    static const bool kNoOptV4 = (sm_config().no_opt_v4);
     if (sp->vs_writes_prim_vrs) {
         P.fs_hints.has_vrs = true;
         P.fs_hints.has_wave_a2_m4 = true;
@@ -1491,8 +1415,8 @@ static bool sm_compile_gfx_fs_stage(SmDevice* dev, SmPipeline* sp, SmPendingGfxC
     if (sp->fs_sem.has_fragment_interlock || sp->fs_sem.has_post_depth_coverage) {
         P.fs_hints.has_wave_a2_m4 = true;
     }
-    P.fs_hints.enable_fused_blend = (dev->has_bda && !sp->fs_sem.has_side_effects() && !P.fs_hints.logic_op_en);
-    P.fs_hints.enable_direct_storage = (!kNoOptV4 && dev->has_storage_write_no_fmt &&
+    P.fs_hints.enable_fused_blend = dev->has_bda;
+    P.fs_hints.enable_direct_storage = (dev->has_storage_write_no_fmt &&
                                         dev->rast.dummy_storage_view != VK_NULL_HANDLE && !P.fs_hints.logic_op_en);
     P.fs_hints.subgroup_size = dev->pd->caps.subgroup_size;
     std::vector<uint32_t> fs_comp_spv;
@@ -1644,10 +1568,6 @@ static void sm_cleanup_failed_gfx_pipe(SmDevice* dev, SmPipeline* sp) {
     if (sp->vs_comp_pipe && !sp->vs_pipe_cached) dev->fn.DestroyPipeline(dev->real_dev, sp->vs_comp_pipe, nullptr);
     sp->vs_comp_pipe = VK_NULL_HANDLE;
     sp->vs_pipe_cached = false;
-    if (sp->vs_quad_fuse_pipe && !sp->vs_quad_fuse_cached) dev->fn.DestroyPipeline(dev->real_dev, sp->vs_quad_fuse_pipe, nullptr);
-    sp->vs_quad_fuse_pipe = VK_NULL_HANDLE;
-    sp->vs_quad_fuse_cached = false;
-    sp->vs_comp_spv.clear();
     if (sp->vsfs_quad_pipe && sp->vsfs_quad_pipe != reinterpret_cast<VkPipeline>((uintptr_t)1))
         dev->fn.DestroyPipeline(dev->real_dev, sp->vsfs_quad_pipe, nullptr);
     sp->vsfs_quad_pipe = VK_NULL_HANDLE;
@@ -1662,7 +1582,6 @@ static void sm_cleanup_failed_gfx_pipe(SmDevice* dev, SmPipeline* sp) {
         if (sp->fs_comp_pipe)        dev->fn.DestroyPipeline(dev->real_dev, sp->fs_comp_pipe, nullptr);
         if (sp->fs_pers_pipe)        dev->fn.DestroyPipeline(dev->real_dev, sp->fs_pers_pipe, nullptr);
         if (sp->fs_quad_pipe)        dev->fn.DestroyPipeline(dev->real_dev, sp->fs_quad_pipe, nullptr);
-        if (sp->fs_quad_inline_pipe) dev->fn.DestroyPipeline(dev->real_dev, sp->fs_quad_inline_pipe, nullptr);
         if (sp->fs_fused_blend_pipe) dev->fn.DestroyPipeline(dev->real_dev, sp->fs_fused_blend_pipe, nullptr);
         for (int v = 0; v < 32; ++v)
             if (sp->fs_m4_vars[v])   dev->fn.DestroyPipeline(dev->real_dev, sp->fs_m4_vars[v], nullptr);
@@ -1671,7 +1590,7 @@ static void sm_cleanup_failed_gfx_pipe(SmDevice* dev, SmPipeline* sp) {
         if (sp->fs_comp_mod)         dev->fn.DestroyShaderModule(dev->real_dev, sp->fs_comp_mod, nullptr);
     }
     sp->fs_comp_pipe = VK_NULL_HANDLE; sp->fs_pers_pipe = VK_NULL_HANDLE;
-    sp->fs_quad_pipe = VK_NULL_HANDLE; sp->fs_quad_inline_pipe = VK_NULL_HANDLE;
+    sp->fs_quad_pipe = VK_NULL_HANDLE;
     sp->fs_fused_blend_pipe = VK_NULL_HANDLE; sp->fs_mode5_atest_pipe = VK_NULL_HANDLE;
     for (int v = 0; v < 32; ++v) sp->fs_m4_vars[v] = VK_NULL_HANDLE;
     sp->fs_m4_mod = VK_NULL_HANDLE;
@@ -2026,11 +1945,14 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateGraphicsPipelines(
                     }
                 } else if (n->sType == VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR) {
                     const auto* fsr = reinterpret_cast<const VkPipelineFragmentShadingRateStateCreateInfoKHR*>(n);
-                    sp->has_vrs_state = true;
                     sp->vrs_w = std::clamp(fsr->fragmentSize.width, 1u, 4u);
                     sp->vrs_h = std::clamp(fsr->fragmentSize.height, 1u, 4u);
                     sp->vrs_comb[0] = fsr->combinerOps[0];
                     sp->vrs_comb[1] = fsr->combinerOps[1];
+                    static_assert(VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR == 0, "KEEP must be 0");
+                    if (sm_is_nontrivial_vrs(sp->vrs_w, sp->vrs_h, (uint32_t)sp->vrs_comb[0], (uint32_t)sp->vrs_comb[1])) {
+                        sp->has_vrs_state = true;
+                    }
                 } else if (n->sType == VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR) {
                     const auto* rali = reinterpret_cast<const VkRenderingAttachmentLocationInfoKHR*>(n);
                     sp->has_rend_att_locs = true;
@@ -2052,7 +1974,8 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateGraphicsPipelines(
                 }
             }
         }
-        if (gci.flags & VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR) {
+        if ((gci.flags & VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR) &&
+            (sp->vrs_comb[1] != VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR || (dyn_mask2 & (1u << 6u)) != 0u)) {
             sp->has_vrs_state = true;
         }
         sp->dyn_state_mask = dyn_mask;
@@ -2311,7 +2234,6 @@ static void sm_release_pipeline(SmDevice* dev, SmPipeline* sp) {
     if (sp->ref_cnt.fetch_sub(1u, std::memory_order_acq_rel) != 1u) return;
     if (sp->real_compute_pipe) dev->fn.DestroyPipeline(dev->real_dev, sp->real_compute_pipe, nullptr);
     if (sp->vs_comp_pipe && !sp->vs_pipe_cached) dev->fn.DestroyPipeline(dev->real_dev, sp->vs_comp_pipe, nullptr);
-    if (sp->vs_quad_fuse_pipe && !sp->vs_quad_fuse_cached) dev->fn.DestroyPipeline(dev->real_dev, sp->vs_quad_fuse_pipe, nullptr);
     if (sp->tcs_comp_pipe)     dev->fn.DestroyPipeline(dev->real_dev, sp->tcs_comp_pipe, nullptr);
     if (sp->tes_comp_pipe)     dev->fn.DestroyPipeline(dev->real_dev, sp->tes_comp_pipe, nullptr);
     if (sp->gs_comp_pipe)      dev->fn.DestroyPipeline(dev->real_dev, sp->gs_comp_pipe, nullptr);
@@ -2322,7 +2244,6 @@ static void sm_release_pipeline(SmDevice* dev, SmPipeline* sp) {
         if (sp->fs_comp_pipe)        dev->fn.DestroyPipeline(dev->real_dev, sp->fs_comp_pipe, nullptr);
         if (sp->fs_pers_pipe)        dev->fn.DestroyPipeline(dev->real_dev, sp->fs_pers_pipe, nullptr);
         if (sp->fs_quad_pipe)        dev->fn.DestroyPipeline(dev->real_dev, sp->fs_quad_pipe, nullptr);
-        if (sp->fs_quad_inline_pipe) dev->fn.DestroyPipeline(dev->real_dev, sp->fs_quad_inline_pipe, nullptr);
         if (sp->fs_fused_blend_pipe) dev->fn.DestroyPipeline(dev->real_dev, sp->fs_fused_blend_pipe, nullptr);
         for (int v = 0; v < 32; ++v)
             if (sp->fs_m4_vars[v])   dev->fn.DestroyPipeline(dev->real_dev, sp->fs_m4_vars[v], nullptr);

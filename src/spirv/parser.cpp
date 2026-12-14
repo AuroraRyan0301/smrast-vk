@@ -10,6 +10,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cctype>
 #include <cstring>
 #include <string>
 #include <unordered_map>
@@ -93,8 +94,10 @@ void sm_sink_op_sampled_image(std::vector<uint32_t>& spv) {
             // OpCompositeExtract indices, OpVectorShuffle components, or OpConstant literals!).
             bool is_sampled_img_op =
                 (op >= sm_spv::OpImageSampleImplicitLod && op <= sm_spv::OpImageSampleProjDrefExplicitLod) ||
+                op == sm_spv::OpImageGather || op == sm_spv::OpImageDrefGather ||
                 op == sm_spv::OpImage || op == sm_spv::OpImageQueryLod ||
                 (op >= sm_spv::OpImageSparseSampleImplicitLod && op <= sm_spv::OpImageSparseSampleProjDrefExplicitLod) ||
+                op == sm_spv::OpImageSparseGather || op == sm_spv::OpImageSparseDrefGather ||
                 op == sm_spv::OpCopyObject;
             if (is_sampled_img_op && wc >= 4u) {
                 uint32_t w = spv[p + 3u];
@@ -2428,5 +2431,50 @@ SmSpirvFsNormalInfo sm_spirv_detect_fs_normal_mrt(const std::vector<uint32_t>& s
     info.normal_loc = best_loc;
     info.is_octahedral = best_oct;
     return info;
+}
+
+bool sm_strip_glsl_local_precise_line(std::string& line) {
+    const size_t n = line.size();
+    size_t i = 0u;
+    while (i < n && std::isspace(static_cast<unsigned char>(line[i]))) ++i;
+    constexpr size_t kPreciseLen = 7u; // "precise"
+    if (i + kPreciseLen >= n || line.compare(i, kPreciseLen, "precise") != 0) return false;
+    size_t j = i + kPreciseLen;
+    if (!std::isspace(static_cast<unsigned char>(line[j]))) return false;
+    while (j < n && std::isspace(static_cast<unsigned char>(line[j]))) ++j;
+
+    auto is_word = [](char ch) {
+        return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_';
+    };
+    auto match_kw = [&](const char* kw, size_t len) -> bool {
+        return j + len <= n && line.compare(j, len, kw) == 0 &&
+               (j + len == n || !is_word(line[j + len]));
+    };
+    bool ok = match_kw("float", 5u) || match_kw("double", 6u);
+    if (!ok && j < n) {
+        size_t k = j;
+        if (line[k] == 'd' || line[k] == 'i' || line[k] == 'u') ++k;
+        if (k + 4u <= n && line.compare(k, 3u, "vec") == 0 &&
+            (line[k + 3u] >= '2' && line[k + 3u] <= '4') &&
+            (k + 4u == n || !is_word(line[k + 4u]))) {
+            ok = true;
+        }
+    }
+    if (!ok && j < n) {
+        size_t k = j;
+        if (line[k] == 'd') ++k;
+        if (k + 4u <= n && line.compare(k, 3u, "mat") == 0 &&
+            (line[k + 3u] >= '2' && line[k + 3u] <= '4')) {
+            size_t end = k + 4u;
+            if (end + 2u <= n && line[end] == 'x' &&
+                (line[end + 1u] >= '2' && line[end + 1u] <= '4')) {
+                end += 2u;
+            }
+            if (end == n || !is_word(line[end])) ok = true;
+        }
+    }
+    if (!ok) return false;
+    line.erase(i, j - i);
+    return true;
 }
 

@@ -35,10 +35,7 @@ uint32_t sm_ring_alloc_slots(uint32_t& cursor, uint32_t count, uint32_t capacity
 // Aligned byte-offset ring allocator (returns UINT64_MAX on invalid/oversized request).
 uint64_t sm_ring_alloc_bytes(uint64_t& cursor, uint64_t size, uint64_t align, uint64_t capacity);
 
-// Compute effective single-pass overflow continuation round count for a given K-layer budget.
-uint32_t sm_compute_sp_ovf_rounds(uint32_t sp_k, bool is_blend, const SmConfig& cfg);
-
-// Clamp desired depth-peel layer count kDP to fit inside vis_cap_px for a WxH target.
+// Clamp desired VisBuf layer count to fit inside vis_cap_px for a WxH target.
 uint32_t sm_clamp_kdp_to_vis_budget(uint32_t desired_k, uint32_t width, uint32_t height, uint64_t vis_cap_px);
 
 // Check whether two draw batches have compatible Fine rasterizer state for merging.
@@ -50,6 +47,14 @@ constexpr bool sm_fine_state_compatible(uint32_t fine_rflags_a, uint32_t fine_rf
            (fine_rflags2_a == fine_rflags2_b) &&
            (min_db_a == min_db_b) &&
            (max_db_a == max_db_b);
+}
+
+// Vulkan §25.4: {1,1} + {KEEP(0), KEEP(0)} is an identity 1x1 shading rate (attached by DXVK
+// to every graphics pipeline) and must NOT trigger Wave-A2 VRS lowering.
+constexpr bool sm_is_nontrivial_vrs(uint32_t width, uint32_t height, uint32_t comb0, uint32_t comb1) {
+    const uint32_t w = (width < 1u) ? 1u : ((width > 4u) ? 4u : width);
+    const uint32_t h = (height < 1u) ? 1u : ((height > 4u) ? 4u : height);
+    return w > 1u || h > 1u || comb0 != 0u || comb1 != 0u;
 }
 
 // Input snapshot to the pure batch-flush decision planner.
@@ -98,9 +103,7 @@ struct SmBatchPlanDecision {
     bool     batch_compact_stn = false;
     bool     equal_disc_1lay = false;
     bool     m5_dop_ok = false;
-    bool     use_sp_peel = false;
-    uint32_t kdp_layers = 1u;
-    uint32_t ovf_rounds = 0u;
+    bool     use_mode4_ordered = false;
     uint32_t fuse_bits = 0u;
 };
 
@@ -149,8 +152,7 @@ struct SmDrawFlagInput {
     bool vs_writes_cull_dist   = false;
     uint32_t vs_cull_count     = 0u;
     bool use_late_z            = false;
-    bool blend_peel            = false;
-    bool want_fused_depth_m4   = false;
+    bool use_mode4             = false;
     bool poly_non_fill         = false;
     bool poly_is_line          = false; // true=LINE, false=POINT when poly_non_fill
     bool gs_or_mesh_prim_id    = false;

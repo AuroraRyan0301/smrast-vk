@@ -76,7 +76,6 @@ struct SmDispatchDecision {
     bool allow_mega_batch     = true;
     bool allow_hiz_cull       = true;
     bool allow_blend_peel     = true;
-    bool allow_sp_bpeel       = true;
     bool allow_fused_quad     = true;
     bool allow_small_tri_coop = true;
     bool allow_persistent_ws  = true;
@@ -98,7 +97,6 @@ static inline SmDispatchDecision sm_evaluate_draw_dispatch_fast(const SmDrawDisp
         d.allow_mega_batch     = false;
         d.allow_hiz_cull       = false;
         d.allow_blend_peel     = true;
-        d.allow_sp_bpeel       = false;
         d.allow_fused_quad     = false;
         d.allow_small_tri_coop = false;
         d.allow_persistent_ws  = false;
@@ -127,8 +125,7 @@ static inline SmDispatchDecision sm_evaluate_draw_dispatch_fast(const SmDrawDisp
             d.use_reference_path   = true;
             d.allow_mega_batch     = false;
             d.allow_hiz_cull       = !in.fs_sem.has_fragment_interlock && in.fs_sem.has_early_fragment_tests;
-            d.allow_blend_peel     = false;
-            d.allow_sp_bpeel       = false;
+            d.allow_blend_peel     = true; // Lossless Tile-SRAM Mode 4 handles side-effect shaders in exact draw order
             d.allow_fused_quad     = false;
             d.allow_small_tri_coop = false;
             d.allow_persistent_ws  = false;
@@ -149,7 +146,6 @@ static inline SmDispatchDecision sm_evaluate_draw_dispatch_fast(const SmDrawDisp
     d.allow_mega_batch     = batch_safe;
     d.allow_hiz_cull       = true;
     d.allow_blend_peel     = true;
-    d.allow_sp_bpeel       = true;
     d.allow_fused_quad     = true;
     d.allow_small_tri_coop = true;
     d.allow_persistent_ws  = true;

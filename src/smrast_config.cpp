@@ -143,7 +143,6 @@ SmConfig sm_config_load_from_env() {
     c.no_hopper_l2             = env_present("SMRAST_NO_HOPPER_L2");
     c.discard_ret              = env_present("SMRAST_DISCARD_RET");
     c.m4_no_qbatch             = env_present("SMRAST_M4_NO_QBATCH");
-    c.q2_planar                = env_present("SMRAST_Q2_PLANAR");
     c.no_bl_ext                = env_present("SMRAST_NO_BL_EXT");
     c.no_dead_mrt_slice        = env_present("SMRAST_NO_DEAD_MRT_SLICE");
     c.no_se_equal_batch        = env_present("SMRAST_NO_SE_EQUAL_BATCH");
@@ -168,9 +167,6 @@ SmConfig sm_config_load_from_env() {
     c.no_fine_stencil         = env_present("SMRAST_NO_FINE_STENCIL");
     c.no_fq_depth_write       = env_present("SMRAST_NO_FQ_DEPTH_WRITE");
     c.no_fs_pipe_cache        = env_present("SMRAST_NO_FS_PIPE_CACHE");
-    c.no_fused_blend          = env_present("SMRAST_NO_FUSED_BLEND");
-    c.no_fused_depth          = env_present("SMRAST_NO_FUSED_DEPTH");
-    c.no_hopper_ovf_direct    = env_present("SMRAST_NO_HOPPER_OVF_DIRECT");
     c.no_idx_reuse            = env_present("SMRAST_NO_IDX_REUSE");
     c.no_idx_snap             = env_present("SMRAST_NO_IDX_SNAP");
     c.no_lazy_bar_wave        = env_present("SMRAST_NO_LAZY_BAR_WAVE");
@@ -187,39 +183,16 @@ SmConfig sm_config_load_from_env() {
     c.no_nanite_discard       = env_present("SMRAST_NO_NANITE_DISCARD");
     c.no_nanite_fs            = env_present("SMRAST_NO_NANITE_FS");
     c.no_occ_batch            = env_present("SMRAST_NO_OCC_BATCH");
-    c.no_opt_v4               = env_present("SMRAST_NO_OPT_V4");
-    c.no_opt_v5               = env_present("SMRAST_NO_OPT_V5");
-    c.no_opt_v7               = env_present("SMRAST_NO_OPT_V7");
-    c.no_opt_v8               = env_present("SMRAST_NO_OPT_V8");
-    c.no_opt_v9               = env_present("SMRAST_NO_OPT_V9");
-    c.no_opt_v10              = env_present("SMRAST_NO_OPT_V10");
-    c.no_opt_v11              = env_present("SMRAST_NO_OPT_V11");
-    c.no_opt_v13              = env_present("SMRAST_NO_OPT_V13");
-    c.no_opt_v26_bar          = env_present("SMRAST_NO_OPT_V26_BAR");
-    c.no_opt_v26_img          = env_present("SMRAST_NO_OPT_V26_IMG");
-    c.no_opt_v28_xfer         = env_present("SMRAST_NO_OPT_V28_XFER");
-    c.no_opt_v29_bar          = env_present("SMRAST_NO_OPT_V29_BAR");
-    c.no_opt_v29_copy         = env_present("SMRAST_NO_OPT_V29_COPY");
-    c.no_opt_v31_mega_doa     = env_present("SMRAST_NO_OPT_V31_MEGA_DOA");
-    c.no_opt_v32_pers_ovf_fs  = env_present("SMRAST_NO_OPT_V32_PERS_OVF_FS");
-    c.no_opt_v33_pfp          = env_present("SMRAST_NO_OPT_V33_PFP");
-    c.no_opt_v33_spk10        = env_present("SMRAST_NO_OPT_V33_SPK10");
-    c.no_opt_v34_draw3d_pers  = env_present("SMRAST_NO_OPT_V34_DRAW3D_PERS");
-    c.no_opt_v34_m4_64        = env_present("SMRAST_NO_OPT_V34_M4_64");
     c.no_pf_msaa2             = env_present("SMRAST_NO_PF_MSAA2");
-    c.no_quad_inline          = env_present("SMRAST_NO_QUAD_INLINE");
     c.no_quad_tighten         = env_present("SMRAST_NO_QUAD_TIGHTEN");
     c.no_rg_barrier_elide     = env_present("SMRAST_NO_RG_BARRIER_ELIDE");
     c.no_ring_copy_pass       = env_present("SMRAST_NO_RING_COPY_PASS");
     c.no_ro_painter           = env_present("SMRAST_NO_RO_PAINTER");
     c.no_rp_reorder           = env_present("SMRAST_NO_RP_REORDER");
-    c.no_sp_ovf               = env_present("SMRAST_NO_SP_OVF");
-    c.no_sp_peel              = env_present("SMRAST_NO_SP_PEEL");
     c.no_storage_alias_rt     = env_present("SMRAST_NO_STORAGE_ALIAS_RT");
     c.no_storage_linear_alias = env_present("SMRAST_NO_STORAGE_LINEAR_ALIAS");
     c.no_vsfs_quad            = env_present("SMRAST_NO_VSFS_QUAD");
     c.no_vs_bda               = env_present("SMRAST_NO_VS_BDA");
-    c.no_vs_quad_fuse         = env_present("SMRAST_NO_VS_QUAD_FUSE");
     c.no_vs_sort              = env_present("SMRAST_NO_VS_SORT");
     c.no_vs_tbuf              = env_present("SMRAST_NO_VS_TBUF");
     c.no_wave_bin_hoist       = env_present("SMRAST_NO_WAVE_BIN_HOIST");
@@ -237,34 +210,6 @@ SmConfig sm_config_load_from_env() {
     }
     if (const char* s = env_nonempty("SMRAST_WAVE_SPLIT_CTAS")) {
         c.wave_split_ctas = (uint32_t)std::clamp(std::atoi(s), 0, 3);
-    }
-
-    c.discard_peels = c.no_opt_v33_spk10 ? 6u : 10u;
-    if (const char* s = env_nonempty("SMRAST_DISCARD_PEELS")) {
-        int v = std::atoi(s);
-        if (v >= 1 && v <= 10) c.discard_peels = (uint32_t)v;
-    }
-
-    c.blend_peels = c.no_opt_v33_spk10 ? 6u : 10u;
-    if (const char* s = env_nonempty("SMRAST_BLEND_PEELS")) {
-        int v = std::atoi(s);
-        if (v >= 1 && v <= 10) c.blend_peels = (uint32_t)v;
-    }
-
-    if (c.no_sp_ovf) {
-        c.sp_ovf_rounds = 0u;
-        c.sp_ovf_blend_rounds = 0u;
-    } else {
-        c.sp_ovf_rounds = c.no_opt_v11 ? 8u : 4u;
-        c.sp_ovf_rounds_explicit = env_present("SMRAST_SP_OVF_ROUNDS");
-        if (const char* s = env_nonempty("SMRAST_SP_OVF_ROUNDS")) {
-            c.sp_ovf_rounds = (uint32_t)std::clamp(std::atoi(s), 0, 8);
-        }
-        c.sp_ovf_blend_rounds = 4u;
-        c.sp_ovf_blend_rounds_explicit = env_present("SMRAST_SP_OVF_BLEND_ROUNDS");
-        if (const char* s = env_nonempty("SMRAST_SP_OVF_BLEND_ROUNDS")) {
-            c.sp_ovf_blend_rounds = (uint32_t)std::clamp(std::atoi(s), 0, 8);
-        }
     }
 
     if (const char* s = env_nonempty("SMRAST_DAG_VS_LANES")) {
@@ -314,10 +259,6 @@ SmConfig sm_config_load_from_env() {
 
     if (const char* s = std::getenv("SMRAST_MDI_COMPACT_MIN")) {
         c.mdi_compact_min = (uint32_t)std::max(1, std::atoi(s));
-    } else if (c.no_opt_v5) {
-        c.mdi_compact_min = 8u;
-    } else if (c.no_opt_v9) {
-        c.mdi_compact_min = 64u;
     } else {
         c.mdi_compact_min = 256u;
     }
@@ -378,14 +319,8 @@ std::string sm_config_format_summary(const SmConfig& c) {
     add_bool("xray", c.xray, def.xray);
     add_bool("debug_caps", c.debug_caps, def.debug_caps);
     add_bool("debug_dispatch", c.debug_dispatch, def.debug_dispatch);
-    add_u64("discard_peels", c.discard_peels, def.discard_peels);
-    add_u64("blend_peels", c.blend_peels, def.blend_peels);
-    add_u64("sp_ovf_rounds", c.sp_ovf_rounds, def.sp_ovf_rounds);
-    add_u64("sp_ovf_blend_rounds", c.sp_ovf_blend_rounds, def.sp_ovf_blend_rounds);
     add_u64("mdi_compact_min", c.mdi_compact_min, def.mdi_compact_min);
     add_bool("no_equal_kdp1", c.no_equal_kdp1, def.no_equal_kdp1);
-    add_bool("no_sp_peel", c.no_sp_peel, def.no_sp_peel);
-    add_bool("no_fused_blend", c.no_fused_blend, def.no_fused_blend);
     add_bool("no_vs_sort", c.no_vs_sort, def.no_vs_sort);
     add_bool("no_msaa4", c.no_msaa4, def.no_msaa4);
     add_bool("pipe_stats", c.pipe_stats, def.pipe_stats);

@@ -89,12 +89,6 @@ struct SmConfig {
     uint64_t    alias_priv_cap_bytes = 2048ULL * 1024ULL * 1024ULL; // SMRAST_ALIAS_PRIV_CAP_MB
     uint32_t    bin_ctas_per_sm = 5u;      // SMRAST_BIN_CTAS_PER_SM [1..16]
     uint32_t    wave_split_ctas = 1u;      // SMRAST_WAVE_SPLIT_CTAS [0..3]
-    uint32_t    discard_peels = 10u;       // SMRAST_DISCARD_PEELS [1..10] (6 if no_opt_v33_spk10)
-    uint32_t    blend_peels = 10u;         // SMRAST_BLEND_PEELS [1..10] (6 if no_opt_v33_spk10)
-    uint32_t    sp_ovf_rounds = 4u;        // SMRAST_SP_OVF_ROUNDS [0..8] (0 if no_sp_ovf, 8 if no_opt_v11)
-    bool        sp_ovf_rounds_explicit = false;
-    uint32_t    sp_ovf_blend_rounds = 4u;  // SMRAST_SP_OVF_BLEND_ROUNDS [0..8] (0 if no_sp_ovf)
-    bool        sp_ovf_blend_rounds_explicit = false;
     uint32_t    dag_vs_lanes = 3u;         // SMRAST_DAG_VS_LANES [1..6]
     uint32_t    dag_vs_min_runs = 16u;     // SMRAST_DAG_VS_MIN_RUNS [>=2]
     uint32_t    dag_fs_lanes = 3u;         // SMRAST_DAG_FS_LANES [1..6]
@@ -109,7 +103,7 @@ struct SmConfig {
     int32_t     hopper_fine_cta_mult = -1; // SMRAST_HOPPER_FINE_CTA_MULT (-1 = default, [0..8])
     int32_t     hopper_ovf_cta_mult = -1;  // SMRAST_HOPPER_OVF_CTA_MULT (-1 = default, [0..8])
     uint32_t    light_max_pairs = 0u;      // SMRAST_LIGHT_MAX_PAIRS [0..63]
-    uint32_t    mdi_compact_min = 256u;    // SMRAST_MDI_COMPACT_MIN (8 if v5, 64 if v9)
+    uint32_t    mdi_compact_min = 256u;    // SMRAST_MDI_COMPACT_MIN
 
     // ------------------------------------------------------------------------
     // 4. Feature & Internal Ablation Switches
@@ -148,7 +142,6 @@ struct SmConfig {
     bool        no_hopper_l2 = false;             // SMRAST_NO_HOPPER_L2
     bool        discard_ret = false;              // SMRAST_DISCARD_RET
     bool        m4_no_qbatch = false;             // SMRAST_M4_NO_QBATCH
-    bool        q2_planar = false;                // SMRAST_Q2_PLANAR
     bool        no_bl_ext = false;                // SMRAST_NO_BL_EXT
     bool        no_dead_mrt_slice = false;        // SMRAST_NO_DEAD_MRT_SLICE
     bool        no_se_equal_batch = false;        // SMRAST_NO_SE_EQUAL_BATCH
@@ -173,9 +166,6 @@ struct SmConfig {
     bool        no_fine_stencil = false;          // SMRAST_NO_FINE_STENCIL
     bool        no_fq_depth_write = false;        // SMRAST_NO_FQ_DEPTH_WRITE
     bool        no_fs_pipe_cache = false;         // SMRAST_NO_FS_PIPE_CACHE
-    bool        no_fused_blend = false;           // SMRAST_NO_FUSED_BLEND
-    bool        no_fused_depth = false;           // SMRAST_NO_FUSED_DEPTH
-    bool        no_hopper_ovf_direct = false;     // SMRAST_NO_HOPPER_OVF_DIRECT
     bool        no_idx_reuse = false;             // SMRAST_NO_IDX_REUSE
     bool        no_idx_snap = false;              // SMRAST_NO_IDX_SNAP
     bool        no_lazy_bar_wave = false;         // SMRAST_NO_LAZY_BAR_WAVE
@@ -192,39 +182,16 @@ struct SmConfig {
     bool        no_nanite_discard = false;        // SMRAST_NO_NANITE_DISCARD
     bool        no_nanite_fs = false;             // SMRAST_NO_NANITE_FS
     bool        no_occ_batch = false;             // SMRAST_NO_OCC_BATCH
-    bool        no_opt_v4 = false;                // SMRAST_NO_OPT_V4
-    bool        no_opt_v5 = false;                // SMRAST_NO_OPT_V5
-    bool        no_opt_v7 = false;                // SMRAST_NO_OPT_V7
-    bool        no_opt_v8 = false;                // SMRAST_NO_OPT_V8
-    bool        no_opt_v9 = false;                // SMRAST_NO_OPT_V9
-    bool        no_opt_v10 = false;               // SMRAST_NO_OPT_V10
-    bool        no_opt_v11 = false;               // SMRAST_NO_OPT_V11
-    bool        no_opt_v13 = false;               // SMRAST_NO_OPT_V13
-    bool        no_opt_v26_bar = false;           // SMRAST_NO_OPT_V26_BAR
-    bool        no_opt_v26_img = false;           // SMRAST_NO_OPT_V26_IMG
-    bool        no_opt_v28_xfer = false;          // SMRAST_NO_OPT_V28_XFER
-    bool        no_opt_v29_bar = false;           // SMRAST_NO_OPT_V29_BAR
-    bool        no_opt_v29_copy = false;          // SMRAST_NO_OPT_V29_COPY
-    bool        no_opt_v31_mega_doa = false;      // SMRAST_NO_OPT_V31_MEGA_DOA
-    bool        no_opt_v32_pers_ovf_fs = false;   // SMRAST_NO_OPT_V32_PERS_OVF_FS
-    bool        no_opt_v33_pfp = false;           // SMRAST_NO_OPT_V33_PFP
-    bool        no_opt_v33_spk10 = false;         // SMRAST_NO_OPT_V33_SPK10
-    bool        no_opt_v34_draw3d_pers = false;   // SMRAST_NO_OPT_V34_DRAW3D_PERS
-    bool        no_opt_v34_m4_64 = false;         // SMRAST_NO_OPT_V34_M4_64
     bool        no_pf_msaa2 = false;              // SMRAST_NO_PF_MSAA2
-    bool        no_quad_inline = false;           // SMRAST_NO_QUAD_INLINE
     bool        no_quad_tighten = false;          // SMRAST_NO_QUAD_TIGHTEN
     bool        no_rg_barrier_elide = false;      // SMRAST_NO_RG_BARRIER_ELIDE
     bool        no_ring_copy_pass = false;        // SMRAST_NO_RING_COPY_PASS
     bool        no_ro_painter = false;            // SMRAST_NO_RO_PAINTER
     bool        no_rp_reorder = false;            // SMRAST_NO_RP_REORDER
-    bool        no_sp_ovf = false;                // SMRAST_NO_SP_OVF
-    bool        no_sp_peel = false;               // SMRAST_NO_SP_PEEL
     bool        no_storage_alias_rt = false;      // SMRAST_NO_STORAGE_ALIAS_RT
     bool        no_storage_linear_alias = false;  // SMRAST_NO_STORAGE_LINEAR_ALIAS
     bool        no_vsfs_quad = false;             // SMRAST_NO_VSFS_QUAD
     bool        no_vs_bda = false;                // SMRAST_NO_VS_BDA
-    bool        no_vs_quad_fuse = false;          // SMRAST_NO_VS_QUAD_FUSE
     bool        no_vs_sort = false;               // SMRAST_NO_VS_SORT
     bool        no_vs_tbuf = false;               // SMRAST_NO_VS_TBUF
     bool        no_wave_bin_hoist = false;        // SMRAST_NO_WAVE_BIN_HOIST

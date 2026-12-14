@@ -39,10 +39,9 @@ void sm_invalidate_storage_image_attaches(SmDevice* dev) {
 }
 
 static void sm_invalidate_comp_storage_images(SmCommandBuffer* scb) {
-    // Opt 26.2: Static SPIR-V proof — compute pipelines with zero OpImageWrite / OpImageTexelPointer
-    // can NEVER mutate any VkImage, eliminating dev->mtx locks and false STORAGE RT I2A/A2I syncs!
-    static const bool kNoOptV26Img = (sm_config().no_opt_v26_img);
-    if (!kNoOptV26Img && scb->cur_comp_pipe && !scb->cur_comp_pipe->writes_storage_img) return;
+    // Static SPIR-V proof: compute pipelines with zero OpImageWrite / OpImageTexelPointer
+    // can NEVER mutate any VkImage, eliminating dev->mtx locks and false STORAGE RT I2A/A2I syncs.
+    if (scb->cur_comp_pipe && !scb->cur_comp_pipe->writes_storage_img) return;
     auto* dev = scb->dev;
     if (!sm_dx12_barrier_sync_enabled()) {
         sm_invalidate_storage_image_attaches(dev);
@@ -104,9 +103,7 @@ static void sm_flush_comp_bound_syncs(SmCommandBuffer* scb) {
             if ((scb->comp_set_mask & (1u << s)) && scb->comp_sets[s] != VK_NULL_HANDLE) {
                 const auto* dm = sm_find_ds_meta_locked(dev, scb->comp_sets[s]);
                 if (dm) {
-                    static const bool kNoOptV13CompSync = (sm_config().no_opt_v13);
                     if (dm->imgs_overflow) {
-                        if (kNoOptV13CompSync) { flush_all = true; break; }
                         continue; // DX12 global bindless heap: vkCmdPipelineBarrier(2) already flushed transitioned RTs!
                     }
                     if (dm->has_storage_img && dm->imgs.empty()) { flush_all = true; break; }
@@ -455,8 +452,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdCopyBuffer(VkCommandBuffer cb, VkBuffer s, VkBu
     }
     // Opt 29.1: Hopper Native Vectorized BDA Compute Buffer Copy — executes small/medium buffer copies
     // directly on Hopper SMs (100% L2-hot, ZERO GR<->CE Copy-Engine round-trips & L2 flushes, 100% bit-exact!).
-    static const bool kNoOptV29Copy = (sm_config().no_opt_v29_copy);
-    if (!kNoOptV29Copy && n >= 1u && n <= 8u && r != nullptr &&
+    if (n >= 1u && n <= 8u && r != nullptr &&
         sb && db && sb->bda_addr != 0ULL && db->bda_addr != 0ULL &&
         (sb != db || n == 1u) && scb->dev->hopper.ready && scb->dev->hopper.fn_bda_copy_buf) {
         bool can_bda_cpy = true;
@@ -1561,7 +1557,6 @@ static inline void sm_barrier2_flush_deferred_and_waves(SmCommandBuffer* scb, co
         VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
         VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_HOST_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
     constexpr VkAccessFlags2 kHostAccess = VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT;
-    static const bool kNoOptV5Bar2 = (sm_config().no_opt_v5);
     constexpr VkAccessFlags2 kAttachWrite2 =
         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
     constexpr VkPipelineStageFlags2 kAttachSrc2 =
@@ -1597,7 +1592,7 @@ static inline void sm_barrier2_flush_deferred_and_waves(SmCommandBuffer* scb, co
                         must_flush_rp = true; xrp_bar_why = "ib_att";
                     }
                 } else {
-                    if (kNoOptV5Bar2 || sm_layout_needs_image_sync(b.newLayout) ||
+                    if (sm_layout_needs_image_sync(b.newLayout) ||
                         b.oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
                         (b.dstAccessMask & ~kAttachOnlyAccess) != 0ULL ||
                         (b.dstAccessMask & kHostAccess) != 0ULL) {
@@ -1672,8 +1667,8 @@ static inline void sm_barrier2_flush_deferred_and_waves(SmCommandBuffer* scb, co
                                     ((m.srcStageMask & kSrcFsStage2) != 0ULL) &&
                                     ((m.dstStageMask & kDstCompStage2) != 0ULL) && ((da & kBufWriteAccess) != 0ULL);
                 bool alias_raw = any_aliased && ((da & ~kAttachOnlyAccess) != 0ULL) &&
-                                 (kNoOptV5Bar2 || (((sa & (kAttachWrite2 | VK_ACCESS_2_MEMORY_WRITE_BIT)) != 0ULL) &&
-                                                   ((m.srcStageMask & kAttachSrc2) != 0ULL)));
+                                 ((sa & (kAttachWrite2 | VK_ACCESS_2_MEMORY_WRITE_BIT)) != 0ULL) &&
+                                 ((m.srcStageMask & kAttachSrc2) != 0ULL);
                 if ((da & kHostAccess) != 0ULL || alias_raw || bindless_raw || bindless_war) {
                     sm_wave_flush_all(scb, bindless_war ? 2u : 0u);
                     break;
@@ -1701,9 +1696,6 @@ static inline void sm_barrier2_flush_deferred_and_waves(SmCommandBuffer* scb, co
             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
             VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
-        constexpr VkPipelineStageFlags2 kAttachDst2Legacy =
-            kAttachDst2Strict | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-            VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT;
         for (uint32_t i = 0; i < di->imageMemoryBarrierCount; ++i) {
             const auto& b = di->pImageMemoryBarriers[i];
             auto* si = from_h<SmImage>(b.image);
@@ -1721,10 +1713,8 @@ static inline void sm_barrier2_flush_deferred_and_waves(SmCommandBuffer* scb, co
         }
         for (uint32_t i = 0; i < di->memoryBarrierCount; ++i) {
             const auto& m = di->pMemoryBarriers[i];
-            const bool dst_att_ok = kNoOptV5Bar2
-                ? ((m.dstStageMask & kAttachDst2Legacy) != 0ULL)
-                : (((m.dstStageMask & kAttachDst2Strict) != 0ULL) &&
-                   ((m.dstAccessMask & (kAttachOnlyAccess | VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT)) != 0ULL));
+            const bool dst_att_ok = ((m.dstStageMask & kAttachDst2Strict) != 0ULL) &&
+                                    ((m.dstAccessMask & (kAttachOnlyAccess | VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT)) != 0ULL);
             if (scb->ran_bindless_comp && (m.srcStageMask & kCompSrc2) != 0ULL && (m.srcAccessMask & kExtImgWrite2) != 0ULL && dst_att_ok) {
                 sm_invalidate_storage_image_attaches(scb->dev);
                 scb->ran_bindless_comp = false;
@@ -1737,7 +1727,6 @@ static inline void sm_barrier2_flush_deferred_and_waves(SmCommandBuffer* scb, co
 static inline void sm_barrier2_flush_pending_syncs(SmCommandBuffer* scb, const VkDependencyInfo* di,
                                                    uint8_t* synced_in_bar, uint8_t* stn_synced_in_bar) {
     if (scb->pending_syncs.empty()) return;
-    static const bool kNoOptV5Bar2 = (sm_config().no_opt_v5);
     constexpr VkAccessFlags2 kAttachOnlyAccess =
         VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
@@ -1789,7 +1778,7 @@ static inline void sm_barrier2_flush_pending_syncs(SmCommandBuffer* scb, const V
         flush_jobs();
     }
     if (di->memoryBarrierCount > 0 && !scb->pending_syncs.empty()) {
-        bool need_mb_sync = kNoOptV5Bar2;
+        bool need_mb_sync = false;
         for (uint32_t i = 0; i < di->memoryBarrierCount && !need_mb_sync; ++i) {
             const auto& m = di->pMemoryBarriers[i];
             if (((m.srcAccessMask & (kAttachWrite2 | VK_ACCESS_2_MEMORY_WRITE_BIT)) != 0ULL) &&
@@ -2144,10 +2133,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier2(VkCommandBuffer cb, const VkDe
             if (ibs_ptr[i].srcAccessMask & (VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT))
                 ibs_ptr[i].srcAccessMask |= VK_ACCESS_SHADER_WRITE_BIT;
     }
-    static const bool kNoOptV26Bar = (sm_config().no_opt_v26_bar);
-    static const bool kNoOptV28XferBar = (sm_config().no_opt_v28_xfer);
-    static const bool kNoOptV29Bar = (sm_config().no_opt_v29_bar);
-    if (!kNoOptV26Bar && n_bbs == 0u && !(dstS & VK_PIPELINE_STAGE_HOST_BIT) && (n_ibs == 0u || !kNoOptV29Bar)) {
+    if (n_bbs == 0u && !(dstS & VK_PIPELINE_STAGE_HOST_BIT)) {
         bool ib_src_xfer = false, ib_dst_xfer = false;
         for (uint32_t i = 0; i < n_ibs; ++i) {
             if (ibs_ptr[i].oldLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ||
@@ -2155,7 +2141,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier2(VkCommandBuffer cb, const VkDe
             if (ibs_ptr[i].newLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ||
                 ibs_ptr[i].newLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) ib_dst_xfer = true;
         }
-        if (!kNoOptV29Bar && n_ibs == 0u && dstS == VK_PIPELINE_STAGE_TRANSFER_BIT &&
+        if (n_ibs == 0u && dstS == VK_PIPELINE_STAGE_TRANSFER_BIT &&
             (srcS == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT ||
              (srcS == (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT) && !scb->cb_xfer_for_xfer))) {
             scb->cb_deferred_bar_dst |= VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -2163,9 +2149,8 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier2(VkCommandBuffer cb, const VkDe
             return;
         }
         const VkPipelineStageFlags defer_bits = dstS & (VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
-        const bool can_defer_v28 = !kNoOptV28XferBar
-            ? ((srcS & ~(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)) == 0u && srcS != 0u)
-            : (!sm_cb_xfer_any(scb) && srcS == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        const bool can_defer_v28 =
+            ((srcS & ~(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)) == 0u && srcS != 0u);
         if (can_defer_v28 && !ib_dst_xfer &&
             (dstS & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) != 0u && defer_bits != 0u &&
             (dstS & ~(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT)) == 0u) {
@@ -2467,7 +2452,6 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier(
     constexpr VkAccessFlags kBufWriteA =
         VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     constexpr VkAccessFlags kHostA = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT;
-    static const bool kNoOptV5Bar1 = (sm_config().no_opt_v5);
     constexpr VkAccessFlags kAttachWrite1 =
         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
     constexpr VkPipelineStageFlags kAttachSrc1 =
@@ -2495,7 +2479,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier(
                 if (si->linear_aliased) {
                     if ((ibs[i].dstAccessMask & kHostA) != 0u || !si->real_layout_inited) must_flush_rp = true;
                 } else {
-                    if (kNoOptV5Bar1 || sm_layout_needs_image_sync(ibs[i].newLayout) ||
+                    if (sm_layout_needs_image_sync(ibs[i].newLayout) ||
                         ibs[i].oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
                         (ibs[i].dstAccessMask & ~kAttachOnlyA) != 0u || (ibs[i].dstAccessMask & kHostA) != 0u)
                         must_flush_rp = true;
@@ -2557,8 +2541,8 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier(
                                     ((srcS & kSrcFsStage) != 0u) &&
                                     ((dstS & kDstCompStage) != 0u) && ((mbs[i].dstAccessMask & kBufWriteA) != 0u);
                 bool alias_raw = any_aliased && ((mbs[i].dstAccessMask & ~kAttachOnlyA) != 0u) &&
-                                 (kNoOptV5Bar1 || (((mbs[i].srcAccessMask & (kAttachWrite1 | VK_ACCESS_MEMORY_WRITE_BIT)) != 0u) &&
-                                                   ((srcS & kAttachSrc1) != 0u)));
+                                 ((mbs[i].srcAccessMask & (kAttachWrite1 | VK_ACCESS_MEMORY_WRITE_BIT)) != 0u) &&
+                                 ((srcS & kAttachSrc1) != 0u);
                 if ((mbs[i].dstAccessMask & kHostA) != 0u || alias_raw ||
                     bindless_raw || bindless_war) {
                     sm_wave_flush_all(scb, bindless_war ? 2u : 0u);
@@ -2652,7 +2636,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier(
             flush_jobs();
         }
         if (mbc > 0 && !scb->pending_syncs.empty()) {
-            bool need_mb_sync = kNoOptV5Bar1;
+            bool need_mb_sync = false;
             for (uint32_t i = 0; i < mbc && !need_mb_sync; ++i) {
                 if (((mbs[i].srcAccessMask & (kAttachWrite1 | VK_ACCESS_MEMORY_WRITE_BIT)) != 0u) &&
                     ((srcS & kAttachSrc1) != 0u) && ((mbs[i].dstAccessMask & ~kAttachOnlyA) != 0u)) {

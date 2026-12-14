@@ -532,7 +532,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     const bool fs_has_side_effects = fs_sem.has_side_effects();
     bool early_any_blend = false;
     std::vector<int> bacc_rts;
-    if (!is_fused_vsfs && !hints.logic_op_en) {
+    if (!is_fused_vsfs && !hints.logic_op_en && !fs_has_side_effects) {
         bool seen_rt[SM_MAX_MRT] = {};
         for (const auto& io : outputs) {
             if (io.array_size != 0 || io.index != 0 || io.location >= SM_MAX_MRT) continue;
@@ -550,6 +550,12 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                 bacc_rts.push_back(rti);
             }
         }
+    } else if (!is_fused_vsfs) {
+        for (const auto& io : outputs) {
+            if (io.array_size != 0 || io.index != 0 || io.location >= SM_MAX_MRT) continue;
+            int rti = (int)io.location;
+            if ((hints.write_mask[rti] & 0xFu) != 0u && hints.blend_en[rti]) early_any_blend = true;
+        }
     }
     const bool fs_needs_quad_helpers =
         (body.find("sm_dFdx(") != std::string::npos) ||
@@ -562,13 +568,11 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     const bool is_wave_a2_shader = (hints.has_wave_a2_m4 || hints.has_adv_blend || hints.has_vrs ||
                                     fs_sem.has_fragment_interlock || fs_sem.has_post_depth_coverage);
     const bool enable_wave_a2_m4 = (!is_fused_vsfs && !is_mode5_only && !is_mode4_only && is_wave_a2_shader);
-    const bool can_fused_blend_m4 = (!is_fused_vsfs && !is_mode5_only && !is_wave_a2_shader && hints.enable_fused_blend &&
-                                     early_any_blend && !bacc_rts.empty() && !uses_frag_depth && !fs_has_side_effects &&
-                                     !hints.logic_op_en);
-    const bool can_fused_depth_m4 = (!is_fused_vsfs && !is_mode5_only && !is_wave_a2_shader && hints.enable_fused_blend &&
-                                     uses_frag_depth && !fs_has_side_effects && !hints.logic_op_en);
-    const bool enable_fused_blend_m4 = is_mode4_only && can_fused_blend_m4;
-    const bool enable_fused_depth_m4 = is_mode4_only && can_fused_depth_m4;
+    // Universal lossless Tile-SRAM Mode 4: supports blend, discard, stipple, gl_FragDepth, logic_op,
+    // complex stencil, and side-effect shaders (with reg_bacc disabled when fs_has_side_effects/logic_op).
+    const bool can_general_m4 = (!is_fused_vsfs && !is_mode5_only && !is_wave_a2_shader && hints.enable_fused_blend);
+    const bool enable_fused_blend_m4 = is_mode4_only && can_general_m4;
+    const bool enable_fused_depth_m4 = is_mode4_only && can_general_m4 && uses_frag_depth;
     const bool enable_m4 = enable_fused_blend_m4 || enable_fused_depth_m4 || enable_wave_a2_m4;
     if (is_mode4_only && !enable_m4) {
         err = "shader not eligible for dedicated Mode-4 module";
@@ -579,8 +583,8 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                                  !hints.logic_op_en && hints.depth_write_en);
     const bool enable_m5 = is_mode5_only;
     if (out_bindless) {
-        out_bindless->fused_blend_ok = can_fused_blend_m4;
-        out_bindless->fused_depth_ok = can_fused_depth_m4;
+        out_bindless->fused_blend_ok = can_general_m4;
+        out_bindless->fused_depth_ok = can_general_m4 && uses_frag_depth;
         out_bindless->mode5_atest_ok = mode5_eligible;
     }
 
@@ -598,7 +602,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     if (uses_subpass_input) ss << "#extension GL_EXT_samplerless_texture_functions : require\n";
     if (use_bindless_set) ss << "#extension GL_EXT_nonuniform_qualifier : require\n";
     const bool need_qvb_bda = is_fused_vsfs && (fmeta.vb_count > 0u);
-    const bool enable_pstats_bda = (!is_fused_vsfs && !is_mode4_only && !is_mode5_only && hints.enable_pstats_bda);
+    const bool enable_pstats_bda = (!is_fused_vsfs && !is_mode5_only && hints.enable_pstats_bda);
     if (use_bindless_bda || need_qvb_bda || enable_m4 || enable_m5 || enable_pstats_bda) ss << "#extension GL_EXT_buffer_reference : require\n";
     if (enable_pstats_bda && !enable_m5) ss << "#extension GL_EXT_shader_atomic_int64 : require\n";
     std::string combined_exts = user_exts;
@@ -1491,7 +1495,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     }
 
     const bool sp_peel_capable = (has_discard || need_any_blend);
-    if ((!sp_peel_capable && !can_fused_depth_m4) || !need_any_blend) bacc_rts.clear();
+    if ((!sp_peel_capable && !enable_fused_depth_m4) || !need_any_blend) bacc_rts.clear();
 
     auto emit_rt_pack_write = [&](int rt_i, int kfc, uint32_t kwm, const std::string& buf, const std::string& ind, bool f16_rn = false) {
         auto apply_u32_lop = [&](const std::string& sw_expr, bool bgra_order) {
@@ -1891,6 +1895,33 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
        << "    precise float e1 = fma(-x, r, 1.0); r = fma(r, e1, r);\n"
        << "    return r;\n"
        << "}\n";
+    ss << "float sm_div_rn(float a, float b) {\n"
+       << "    precise float r = sm_rcp_rn(b);\n"
+       << "    precise float q = a * r;\n"
+       << "    precise float rem = fma(-b, q, a);\n"
+       << "    return fma(r, rem, q);\n"
+       << "}\n";
+    ss << "float sm_interp_depth(float e0, float e1, float e2, float z0, float z1, float z2) {\n"
+       << "    precise float p0 = e0 * z0, r0 = fma(e0, z0, -p0);\n"
+       << "    precise float p1 = e1 * z1, r1 = fma(e1, z1, -p1);\n"
+       << "    precise float p2 = e2 * z2, r2 = fma(e2, z2, -p2);\n"
+       << "    precise float s01 = p0 + p1;\n"
+       << "    precise float v01 = s01 - p0;\n"
+       << "    precise float e01 = (p0 - (s01 - v01)) + (p1 - v01);\n"
+       << "    precise float num_hi = s01 + p2;\n"
+       << "    precise float v012 = num_hi - s01;\n"
+       << "    precise float e012 = (s01 - (num_hi - v012)) + (p2 - v012);\n"
+       << "    precise float num_lo = ((e01 + e012) + r0) + (r1 + r2);\n"
+       << "    precise float d01 = e0 + e1;\n"
+       << "    precise float vd01 = d01 - e0;\n"
+       << "    precise float ed01 = (e0 - (d01 - vd01)) + (e1 - vd01);\n"
+       << "    precise float den_hi = d01 + e2;\n"
+       << "    precise float vd012 = den_hi - d01;\n"
+       << "    precise float den_lo = ed01 + ((d01 - (den_hi - vd012)) + (e2 - vd012));\n"
+       << "    precise float q = sm_div_rn(num_hi, den_hi);\n"
+       << "    precise float rem = (fma(-q, den_hi, num_hi) + num_lo) - q * den_lo;\n"
+       << "    return fma(rem, sm_rcp_rn(den_hi), q);\n"
+       << "}\n";
     ss << "float sm_kahan_edge(vec4 e, float fx, float fy) {\n"
        << "    precise float dx = fx - e.x, dy = fy - e.y;\n"
        << "    precise float cd = e.w * dx;\n"
@@ -2035,19 +2066,18 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             ss << "            precise float _ev0 = sm_kahan_edge(pe_b.v0, fx, fy);\n";
             ss << "            precise float _ev1 = sm_kahan_edge(pe_b.v1, fx, fy);\n";
             ss << "            precise float _ev2 = sm_kahan_edge(pe_b.v2, fx, fy);\n";
-            ss << "            precise float _is = 1.0 / ((_ev0 + _ev1) + _ev2);\n";
+            ss << "            precise float _is = sm_rcp_rn((_ev0 + _ev1) + _ev2);\n";
             ss << "            l0 = _ev0 * _is;\n";
             ss << "            l1 = _ev1 * _is;\n";
             ss << "            l2 = _ev2 * _is;\n";
-            ss << "            precise float _dz1 = ts.v1.z - ts.v0.z, _dz2 = ts.v2.z - ts.v0.z;\n";
-            ss << "            pz = clamp(fma(fma(_ev2, _dz2, _ev1 * _dz1), _is, ts.v0.z), 0.0, 1.0);\n";
+            ss << "            pz = clamp(sm_interp_depth(_ev0, _ev1, _ev2, ts.v0.z, ts.v1.z, ts.v2.z), 0.0, 1.0);\n";
             ss << "            if (sm_m2_ctr) {\n";
             ss << "                precise float _ve0 = sm_kahan_edge(pe_b.v0, vfx, vfy);\n";
             ss << "                precise float _ve1 = sm_kahan_edge(pe_b.v1, vfx, vfy);\n";
             ss << "                precise float _ve2 = sm_kahan_edge(pe_b.v2, vfx, vfy);\n";
-            ss << "                precise float _vis = 1.0 / ((_ve0 + _ve1) + _ve2);\n";
+            ss << "                precise float _vis = sm_rcp_rn((_ve0 + _ve1) + _ve2);\n";
             ss << "                vl0 = _ve0 * _vis; vl1 = _ve1 * _vis; vl2 = _ve2 * _vis;\n";
-            ss << "                vpz = clamp(fma(fma(_ve2, _dz2, _ve1 * _dz1), _vis, ts.v0.z), 0.0, 1.0);\n";
+            ss << "                vpz = clamp(sm_interp_depth(_ve0, _ve1, _ve2, ts.v0.z, ts.v1.z, ts.v2.z), 0.0, 1.0);\n";
             ss << "            } else { vl0 = l0; vl1 = l1; vl2 = l2; vpz = pz; }\n";
             ss << "            if (ts.v0.w == ts.v1.w && ts.v0.w == ts.v2.w) {\n";
             ss << "                wsum = ts.v0.w; b0 = vl0; b1 = vl1; b2 = vl2;\n";
@@ -2062,26 +2092,25 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             ss << "        precise float _fe0 = sm_kahan_edge(sm_fb_e0[" << eff_tri_expr << "], fx, fy);\n";
             ss << "        precise float _fe1 = sm_kahan_edge(sm_fb_e1[" << eff_tri_expr << "], fx, fy);\n";
             ss << "        precise float _fe2 = sm_kahan_edge(sm_fb_e2[" << eff_tri_expr << "], fx, fy);\n";
-            ss << "        precise float _fis = 1.0 / ((_fe0 + _fe1) + _fe2);\n";
+            ss << "        precise float _fis = sm_rcp_rn((_fe0 + _fe1) + _fe2);\n";
             ss << "        l0 = _fe0 * _fis;\n";
             ss << "        l1 = _fe1 * _fis;\n";
             ss << "        l2 = _fe2 * _fis;\n";
-            ss << "        pz = clamp(fma(fma(_fe2, _fzi.z, _fe1 * _fzi.y), _fis, _fzi.x), 0.0, 1.0);\n";
+            ss << "        pz = clamp(sm_interp_depth(_fe0, _fe1, _fe2, _fzi.x, _fzi.y, _fzi.z), 0.0, 1.0);\n";
             if (!in_m5) {
                 ss << "        if (" << (in_m4_ded ? "(SM_M4_MSAA >= 2u) && " : "") << "sm_m2_ctr) {\n";
                 ss << "            precise float _vfe0 = sm_kahan_edge(sm_fb_e0[" << eff_tri_expr << "], vfx, vfy);\n";
                 ss << "            precise float _vfe1 = sm_kahan_edge(sm_fb_e1[" << eff_tri_expr << "], vfx, vfy);\n";
                 ss << "            precise float _vfe2 = sm_kahan_edge(sm_fb_e2[" << eff_tri_expr << "], vfx, vfy);\n";
-                ss << "            precise float _vfis = 1.0 / ((_vfe0 + _vfe1) + _vfe2);\n";
+                ss << "            precise float _vfis = sm_rcp_rn((_vfe0 + _vfe1) + _vfe2);\n";
                 ss << "            vl0 = _vfe0 * _vfis; vl1 = _vfe1 * _vfis; vl2 = _vfe2 * _vfis;\n";
-                ss << "            vpz = clamp(fma(fma(_vfe2, _fzi.z, _vfe1 * _fzi.y), _vfis, _fzi.x), 0.0, 1.0);\n";
+                ss << "            vpz = clamp(sm_interp_depth(_vfe0, _vfe1, _vfe2, _fzi.x, _fzi.y, _fzi.z), 0.0, 1.0);\n";
                 if (in_m4_ded && (hints.depth_write_en || hints.stencil_en || uses_frag_depth)) {
                     ss << "            if (SM_M4_MSAA == 2u) {\n";
                     ss << "                precise float _s1e0 = sm_kahan_edge(sm_fb_e0[" << eff_tri_expr << "], fx - 1.0, fy - 1.0);\n";
                     ss << "                precise float _s1e1 = sm_kahan_edge(sm_fb_e1[" << eff_tri_expr << "], fx - 1.0, fy - 1.0);\n";
                     ss << "                precise float _s1e2 = sm_kahan_edge(sm_fb_e2[" << eff_tri_expr << "], fx - 1.0, fy - 1.0);\n";
-                    ss << "                precise float _s1is = 1.0 / ((_s1e0 + _s1e1) + _s1e2);\n";
-                    ss << "                pz1 = clamp(fma(fma(_s1e2, _fzi.z, _s1e1 * _fzi.y), _s1is, _fzi.x), 0.0, 1.0);\n";
+                    ss << "                pz1 = clamp(sm_interp_depth(_s1e0, _s1e1, _s1e2, _fzi.x, _fzi.y, _fzi.z), 0.0, 1.0);\n";
                     ss << "            }\n";
                 }
                 ss << "        } else { vl0 = l0; vl1 = l1; vl2 = l2; vpz = pz; }\n";
@@ -2108,12 +2137,12 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                 ss << "        precise float _ev0 = sm_kahan_edge(pe_b.v0, fx, fy);\n";
                 ss << "        precise float _ev1 = sm_kahan_edge(pe_b.v1, fx, fy);\n";
                 ss << "        precise float _ev2 = sm_kahan_edge(pe_b.v2, fx, fy);\n";
-                ss << "        precise float _is = 1.0 / ((_ev0 + _ev1) + _ev2);\n";
+                ss << "        precise float _is = sm_rcp_rn((_ev0 + _ev1) + _ev2);\n";
                 ss << "        l0 = _ev0 * _is;\n";
                 ss << "        l1 = _ev1 * _is;\n";
                 ss << "        l2 = _ev2 * _is;\n";
                 ss << "        precise float _dz1 = ts.v1.z - ts.v0.z, _dz2 = ts.v2.z - ts.v0.z;\n";
-                ss << "        pz = clamp(fma(fma(_ev2, _dz2, _ev1 * _dz1), _is, ts.v0.z), 0.0, 1.0);\n";
+                ss << "        pz = clamp(sm_interp_depth(_ev0, _ev1, _ev2, ts.v0.z, ts.v1.z, ts.v2.z), 0.0, 1.0);\n";
                 if (in_m4) {
                     ss << "        if (((sm_fs.extra_cfg2 >> 12u) & 3u) == 1u) {\n"
                        << "            float _czmn = clamp(min(ts.v0.z, min(ts.v1.z, ts.v2.z)), 0.0, 1.0);\n"
@@ -2137,11 +2166,15 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                 ss << "        } else { vl0 = l0; vl1 = l1; vl2 = l2; vpz = pz; }\n";
             } else {
                 ss << "        vec2 s0 = ts.v0.xy, s1 = ts.v1.xy, s2 = ts.v2.xy;\n";
-                ss << "        l0 = sm_edge_eval(s1, s2, fx, fy) * ts.area.x;\n";
-                ss << "        l1 = sm_edge_eval(s2, s0, fx, fy) * ts.area.x;\n";
-                ss << "        l2 = sm_edge_eval(s0, s1, fx, fy) * ts.area.x;\n";
+                ss << "        precise float _ev0 = sm_edge_eval(s1, s2, fx, fy);\n";
+                ss << "        precise float _ev1 = sm_edge_eval(s2, s0, fx, fy);\n";
+                ss << "        precise float _ev2 = sm_edge_eval(s0, s1, fx, fy);\n";
+                ss << "        precise float _is = sm_rcp_rn((_ev0 + _ev1) + _ev2);\n";
+                ss << "        l0 = _ev0 * _is;\n";
+                ss << "        l1 = _ev1 * _is;\n";
+                ss << "        l2 = _ev2 * _is;\n";
                 ss << "        precise float _dz1 = ts.v1.z - ts.v0.z, _dz2 = ts.v2.z - ts.v0.z;\n";
-                ss << "        pz = clamp(fma(l2, _dz2, fma(l1, _dz1, ts.v0.z)), 0.0, 1.0);\n";
+                ss << "        pz = clamp(sm_interp_depth(_ev0, _ev1, _ev2, ts.v0.z, ts.v1.z, ts.v2.z), 0.0, 1.0);\n";
                 if (in_m4) {
                     ss << "        if (((sm_fs.extra_cfg2 >> 12u) & 3u) == 1u) {\n"
                        << "            float _czmn = clamp(min(ts.v0.z, min(ts.v1.z, ts.v2.z)), 0.0, 1.0);\n"
@@ -2868,7 +2901,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "                    sm_fb_e0[tid]   = sm_make_edge(bs1, bs2);\n";
         ss << "                    sm_fb_e1[tid]   = sm_make_edge(bs2, bs0);\n";
         ss << "                    sm_fb_e2[tid]   = sm_make_edge(bs0, bs1);\n";
-        ss << "                    sm_fb_zinv[tid] = vec4(bt.v0.z, bt.v1.z - bt.v0.z, bt.v2.z - bt.v0.z, bt.area.x);\n";
+        ss << "                    sm_fb_zinv[tid] = vec4(bt.v0.z, bt.v1.z, bt.v2.z, bt.area.x);\n";
         ss << "                    sm_fb_bb[tid]   = vec4(b_x0, b_y0, b_x1, b_y1);\n";
         ss << "                    sm_fb_zmm[tid]  = vec2(tmn, tmx);\n";
         ss << "                    sm_fb_tl[tid]   = (sm_is_top_left(bs2 - bs1) ? 1u : 0u) | (sm_is_top_left(bs0 - bs2) ? 2u : 0u) | (sm_is_top_left(bs1 - bs0) ? 4u : 0u);\n";
@@ -2918,8 +2951,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "                                    precise float e2 = sm_kahan_edge(sm_fb_e2[bk], qfx, qfy);\n";
         ss << "                                    if (((tlm & 4u) != 0u) ? (e2 >= 0.0) : (e2 > 0.0)) {\n";
         ss << "                                        vec4 zi = sm_fb_zinv[bk];\n";
-        ss << "                                        precise float _l0 = e0 * zi.w, _l1 = e1 * zi.w, _l2 = (1.0 - _l0) - _l1;\n";
-        ss << "                                        float m5_fd = clamp(fma(_l2, zi.z, fma(_l1, zi.y, zi.x)), 0.0, 1.0);\n";
+        ss << "                                        float m5_fd = clamp(sm_interp_depth(e0, e1, e2, zi.x, zi.y, zi.z), 0.0, 1.0);\n";
         ss << "                                        bool m5_ok = false;\n";
         ss << "                                        if (m5_vis_mode) {\n";
         ss << "                                            if (sm_depth_cmp(m5_fd, fb_ref_d, _dop1)) {\n";
@@ -2971,8 +3003,8 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                 ss << "                            float _qfx = float(p.x) + 0.5, _qfy = float(p.y) + 0.5;\n";
                 ss << "                            precise float e0 = sm_kahan_edge(sm_fb_e0[eff_tri], _qfx, _qfy);\n";
                 ss << "                            precise float e1 = sm_kahan_edge(sm_fb_e1[eff_tri], _qfx, _qfy);\n";
-                ss << "                            precise float _l0 = e0 * zi.w, _l1 = e1 * zi.w, _l2 = (1.0 - _l0) - _l1;\n";
-                ss << "                            float m5_fd = clamp(fma(_l2, zi.z, fma(_l1, zi.y, zi.x)), 0.0, 1.0);\n";
+                ss << "                            precise float e2 = sm_kahan_edge(sm_fb_e2[eff_tri], _qfx, _qfy);\n";
+                ss << "                            float m5_fd = clamp(sm_interp_depth(e0, e1, e2, zi.x, zi.y, zi.z), 0.0, 1.0);\n";
                 ss << "                            if (m5_vis_mode) {\n";
                 ss << "                                uint ctid = sm_fb_chunk_tids[eff_tri];\n";
                 ss << "                                uint du = floatBitsToUint(m5_fd) & 0x7FFFFFFFu;\n";
@@ -3018,8 +3050,8 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                 ss << "                        vec4 zi = sm_fb_zinv[cand];\n";
                 ss << "                        precise float e0 = sm_kahan_edge(sm_fb_e0[cand], _qfx, _qfy);\n";
                 ss << "                        precise float e1 = sm_kahan_edge(sm_fb_e1[cand], _qfx, _qfy);\n";
-                ss << "                        precise float _l0 = e0 * zi.w, _l1 = e1 * zi.w, _l2 = (1.0 - _l0) - _l1;\n";
-                ss << "                        float m5_fd = clamp(fma(_l2, zi.z, fma(_l1, zi.y, zi.x)), 0.0, 1.0);\n";
+                ss << "                        precise float e2 = sm_kahan_edge(sm_fb_e2[cand], _qfx, _qfy);\n";
+                ss << "                        float m5_fd = clamp(sm_interp_depth(e0, e1, e2, zi.x, zi.y, zi.z), 0.0, 1.0);\n";
                 ss << "                        bool ok = false;\n";
                 ss << "                        if (m5_vis_mode) {\n";
                 ss << "                            uint ctid = sm_fb_chunk_tids[cand];\n";
@@ -3174,20 +3206,14 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     } // !is_fused_vsfs
 
     // =========================================================================
-    // SM_FS_MODE == 3u / v1.8 1-Dispatch Fused VS+FS Quad:
+    // v1.8 1-Dispatch Fused VS+FS Quad (`is_fused_vsfs`):
     //   Zero VS dispatch, Zero VS->FS barrier, Zero HBM3 sm_clip_verts/sm_tris traffic!
-    //   When is_fused_vsfs: threads 0..qv_vcount-1 run VS into sm_qv_smem, barrier(),
-    //   then thread 0 runs inline triangle setup + SAT full-cover skip + shading!
     // =========================================================================
-    if (!is_mode4_only) {
     if (is_fused_vsfs) {
         ss << "    {\n";
         ss << "        uint q_vc = min(sm_fs.qv_vcount & 0xFFu, 6u);\n";
         ss << "        if (tid < q_vc) { sm_run_fused_quad_vert(tid); }\n";
         ss << "        if (gl_SubgroupSize >= 6u) { subgroupMemoryBarrierShared(); subgroupBarrier(); } else { barrier(); }\n";
-    } else {
-        ss << "    if (SM_FS_MODE == 3u) {\n";
-    }
     ss << "        uint q_tx = gl_WorkGroupID.x + (sm_fs.peel_in_base & 0xFFFFu);\n";
     ss << "        uint q_ty = gl_WorkGroupID.y + (sm_fs.peel_in_base >> 16u);\n";
     ss << "        uvec2 p = uvec2(q_tx, q_ty) * 16u + uvec2(lx, ly);\n";
@@ -3410,16 +3436,13 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     ss << "                    precise float e2 = sm_kahan_edge(pe.v2, qfx, qfy);\n";
     ss << "                    if (((tlm & 4u) != 0u) ? (e2 < 0.0) : (e2 <= 0.0)) continue;\n";
     ss << "                    if ((pe.idx.w & 2u) != 0u) {\n";
-    ss << "                        precise float ql0 = e0 * pe.area.x, ql1 = e1 * pe.area.x, ql2 = (1.0 - ql0) - ql1;\n";
-    ss << "                        float qnz = sm_qhom_c0[k].x * ql0 + sm_qhom_c0[k].y * ql1 + sm_qhom_c0[k].z * ql2;\n";
+    ss << "                        precise float qnz = sm_interp_depth(e0, e1, e2, sm_qhom_c0[k].x, sm_qhom_c0[k].y, sm_qhom_c0[k].z);\n";
     ss << "                        if (qnz < 0.0 || qnz > 1.0) continue;\n";
     ss << "                    }\n";
     if (hints.depth_test_en && !uses_frag_depth) {
         ss << "                    if (multi_dt) {\n";
         ss << "                        SmTriSetup qt = sm_qt[k];\n";
-        ss << "                        precise float ql0 = e0 * pe.area.x, ql1 = e1 * pe.area.x, ql2 = (1.0 - ql0) - ql1;\n";
-        ss << "                        precise float qdz1 = qt.v1.z - qt.v0.z, qdz2 = qt.v2.z - qt.v0.z;\n";
-        ss << "                        precise float qz = clamp(fma(ql2, qdz2, fma(ql1, qdz1, qt.v0.z)), 0.0, 1.0);\n";
+        ss << "                        precise float qz = clamp(sm_interp_depth(e0, e1, e2, qt.v0.z, qt.v1.z, qt.v2.z), 0.0, 1.0);\n";
         ss << "                        if (!sm_depth_cmp(qz, fq_rz, fq_dop)) continue;\n";
         ss << "                    }\n";
     }
@@ -3447,7 +3470,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     ss << "        }\n";
     ss << "        return;\n";
     ss << "    }\n";
-    } // !is_mode4_only
+    } // is_fused_vsfs
 
     // =========================================================================
     // SM_FS_MODE == 0u (Non-Persistent Tile/VisBuf, 0 barrier/loop/smem)
@@ -3563,7 +3586,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "                sm_fb_e0[tid]   = sm_make_edge(bs1, bs2);\n";
         ss << "                sm_fb_e1[tid]   = sm_make_edge(bs2, bs0);\n";
         ss << "                sm_fb_e2[tid]   = sm_make_edge(bs0, bs1);\n";
-        ss << "                sm_fb_zinv[tid] = vec4(bt.v0.z, bt.v1.z - bt.v0.z, bt.v2.z - bt.v0.z, bt.area.x);\n";
+        ss << "                sm_fb_zinv[tid] = vec4(bt.v0.z, bt.v1.z, bt.v2.z, bt.area.x);\n";
         ss << "                sm_fb_bb[tid]   = vec4(bt.area.y, bt.area.z, bt.area.w + 1.0, float(bt.idx.w & 0xFFFFu) + 1.0);\n";
         ss << "                sm_fb_tl[tid]   = (sm_is_top_left(bs2 - bs1) ? 1u : 0u) | (sm_is_top_left(bs0 - bs2) ? 2u : 0u) | (sm_is_top_left(bs1 - bs0) ? 4u : 0u);\n";
         ss << "            }\n";
@@ -3613,11 +3636,9 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "                        if (cov_ok) {\n";
         ss << "                            if (fb_dtest) {\n";
         ss << "                                vec4 zi = sm_fb_zinv[bk];\n";
-        ss << "                                precise float l0 = e0 * zi.w, l1 = e1 * zi.w, l2 = (1.0 - l0) - l1;\n";
-        ss << "                                precise float fd = clamp(fma(l2, zi.z, fma(l1, zi.y, zi.x)), 0.0, 1.0);\n";
+        ss << "                                precise float fd = clamp(sm_interp_depth(e0, e1, e2, zi.x, zi.y, zi.z), 0.0, 1.0);\n";
         ss << "                                if (fb_cons == 1u) {\n";
-        ss << "                                    float _z1 = zi.x + zi.y, _z2 = zi.x + zi.z;\n";
-        ss << "                                    fd = clamp(fd, clamp(min(zi.x, min(_z1, _z2)), 0.0, 1.0), clamp(max(zi.x, max(_z1, _z2)), 0.0, 1.0));\n";
+        ss << "                                    fd = clamp(fd, clamp(min(zi.x, min(zi.y, zi.z)), 0.0, 1.0), clamp(max(zi.x, max(zi.y, zi.z)), 0.0, 1.0));\n";
         ss << "                                }\n";
         ss << "                                lane_active = sm_depth_cmp(fd, fb_ref_d, fb_dop);\n";
         ss << "                            } else {\n";
@@ -4130,9 +4151,9 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                     ss << "                        sm_fb_e1[tid]   = sm_make_edge(bs2, bs0);\n";
                     ss << "                        sm_fb_e2[tid]   = sm_make_edge(bs0, bs1);\n";
                     if (trivial_fdepth_io) {
-                        ss << "                        sm_fb_zinv[tid] = vec4(_td0, _td1 - _td0, _td2 - _td0, bt.area.x);\n";
+                        ss << "                        sm_fb_zinv[tid] = vec4(_td0, _td1, _td2, bt.area.x);\n";
                     } else {
-                        ss << "                        sm_fb_zinv[tid] = vec4(bt.v0.z, bt.v1.z - bt.v0.z, bt.v2.z - bt.v0.z, bt.area.x);\n";
+                        ss << "                        sm_fb_zinv[tid] = vec4(bt.v0.z, bt.v1.z, bt.v2.z, bt.area.x);\n";
                     }
                     ss << "                        sm_fb_bb[tid]   = vec4(b_x0, b_y0, b_x1, b_y1);\n";
                     ss << "                        sm_fb_zmm[tid]  = vec2(tmn, tmx);\n";
@@ -4167,189 +4188,70 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                     (int)early_any_blend, (int)hints.depth_write_en, (int)hints.stencil_en);
         }
         if (!m4_quad_batch) {
-            // Wave 3H-5C / 3I-5: Simultaneous 2-triangle tile-quad + Coplanar Parallelogram 1-Pass fast path (`_q2_planar`)!
             ss << "                vec2 fb_wmin = vec2(subgroupMin(qfx) - (SM_M4_MSAA == 2u ? 1.0 : 0.0), subgroupMin(qfy) - (SM_M4_MSAA == 2u ? 1.0 : 0.0));\n";
             ss << "                vec2 fb_wmax = vec2(subgroupMax(qfx), subgroupMax(qfy));\n";
-            ss << "                bool _use_q2 = (SM_M4_MSAA != 2u && fb_cnt == 2u && sm_fb_sub[fb_sub][1] == 0u && sm_fb_sub[fb_sub][0] == 3u && (!SM_M4_DWRITE || sm_fs.depth_write == 0u) && !fb_eff_stn_rw);\n";
-            ss << "                uint _q2_h = 0u, _q2_m = 0u;\n";
-            ss << "                bool _q2_planar = false;\n";
-            ss << "                if (_use_q2) {\n";
-            ss << "                    for (uint _ti = 0u; _ti < 2u; ++_ti) {\n";
-            ss << "                        vec4 bb = sm_fb_bb[_ti];\n";
-            ss << "                        if (fb_px_en && qfx >= bb.x && qfx <= bb.z && qfy >= bb.y && qfy <= bb.w) {\n";
-            ss << "                            uint tlm = sm_fb_tl[_ti];\n";
-            ss << "                            precise float e0 = sm_kahan_edge(sm_fb_e0[_ti], qfx, qfy);\n";
-            ss << "                            if (((tlm & 1u) != 0u) ? (e0 >= 0.0) : (e0 > 0.0)) {\n";
-            ss << "                                precise float e1 = sm_kahan_edge(sm_fb_e1[_ti], qfx, qfy);\n";
-            ss << "                                if (((tlm & 2u) != 0u) ? (e1 >= 0.0) : (e1 > 0.0)) {\n";
-            ss << "                                    precise float e2 = sm_kahan_edge(sm_fb_e2[_ti], qfx, qfy);\n";
-            ss << "                                    if (((tlm & 4u) != 0u) ? (e2 >= 0.0) : (e2 > 0.0)) {\n";
-            ss << "                                        bool _la = true;\n";
-            ss << "                                        if (fb_dtest) {\n";
-            ss << "                                            vec4 zi = sm_fb_zinv[_ti];\n";
-            ss << "                                            precise float l0 = e0 * zi.w, l1 = e1 * zi.w, l2 = (1.0 - l0) - l1;\n";
-            ss << "                                            precise float fd = clamp(fma(l2, zi.z, fma(l1, zi.y, zi.x)), 0.0, 1.0);\n";
-            ss << "                                            _la = sm_depth_cmp(fd, fb_ref_d, fb_dop);\n";
-            ss << "                                        }\n";
-            ss << "                                        if (_la) _q2_h |= (1u << _ti);\n";
-            ss << "                                    }\n";
-            ss << "                                }\n";
-            ss << "                            }\n";
-            ss << "                        }\n";
-            ss << "                    }\n";
-            ss << "                    _q2_m = _q2_h;\n";
-            ss << "                    _q2_m |= subgroupQuadSwapHorizontal(_q2_m);\n";
-            ss << "                    _q2_m |= subgroupQuadSwapVertical(_q2_m);\n";
-            const bool kQ2Planar = sm_config().q2_planar;
-            bool can_check_q2_planar = (kQ2Planar && !reads_clip_dist && !reads_cull_dist &&
-                                        !sm_body_uses_ident("sm_gl_PrimitiveID"));
-            std::vector<std::pair<uint32_t, bool>> q2_used_locs; // (off, is_flat)
-            if (can_check_q2_planar) {
-                for (const auto& io : inputs) {
-                    if (!sm_body_uses_ident(io.name)) continue;
-                    if (io.basetype != SPVC_BASETYPE_FP32) { can_check_q2_planar = false; break; }
-                    uint32_t elems = (io.array_size > 0) ? io.array_size : std::max(1u, io.columns);
-                    for (uint32_t a = 0; a < elems; ++a) {
-                        if (io.location + a >= SM_MAX_VARYINGS) { can_check_q2_planar = false; break; }
-                        q2_used_locs.push_back({1u + io.location + a, io.is_flat});
-                    }
-                    if (!can_check_q2_planar) break;
-                }
-            }
-            if (can_check_q2_planar) {
-                ss << "                    if (SM_M4_MSAA == 0u && !subgroupAny(_q2_h == 3u) && subgroupAny(_q2_m == 3u)) {\n";
-                ss << "                        uvec4 _i0 = sm_fb_idx[0], _i1 = sm_fb_idx[1];\n";
-                ss << "                        vec4 _w0 = sm_fb_invw[0], _w1 = sm_fb_invw[1];\n";
-                ss << "                        if (((_i0.w & 0x8FFF0000u) == (_i1.w & 0x8FFF0000u)) &&\n";
-                ss << "                            _w0.x == _w0.y && _w0.x == _w0.z && _w0.x == _w1.x && _w0.x == _w1.y && _w0.x == _w1.z) {\n";
-                ss << "                            SmTriSetup _t0 = sm_tris[sm_fb_chunk_tids[0]], _t1 = sm_tris[sm_fb_chunk_tids[1]];\n";
-                ss << "                            vec3 _p0[3] = vec3[3](_t0.v0.xyz, _t0.v1.xyz, _t0.v2.xyz);\n";
-                ss << "                            vec3 _p1[3] = vec3[3](_t1.v0.xyz, _t1.v1.xyz, _t1.v2.xyz);\n";
-                ss << "                            uint _v0[3] = uint[3](_i0.x & 0x7FFFFFu, _i0.y & 0x7FFFFFu, _i0.z & 0x7FFFFFu);\n";
-                ss << "                            uint _v1[3] = uint[3](_i1.x & 0x7FFFFFu, _i1.y & 0x7FFFFFu, _i1.z & 0x7FFFFFu);\n";
-                ss << "                            uint _sh_cnt = 0u, _m0 = 0u, _m1 = 0u, _sA = 0u, _sB = 0u;\n";
-                ss << "                            for (uint _a = 0u; _a < 3u; ++_a) {\n";
-                ss << "                                for (uint _b = 0u; _b < 3u; ++_b) {\n";
-                ss << "                                    if ((_m1 & (1u << _b)) == 0u && _p0[_a] == _p1[_b]) {\n";
-                ss << "                                        if (_sh_cnt == 0u) _sA = _a; else if (_sh_cnt == 1u) _sB = _a;\n";
-                ss << "                                        _sh_cnt++; _m0 |= (1u << _a); _m1 |= (1u << _b); break;\n";
-                ss << "                                    }\n";
-                ss << "                                }\n";
-                ss << "                            }\n";
-                ss << "                            if (_sh_cnt == 2u) {\n";
-                ss << "                                uint _u0 = (_m0 == 3u) ? 2u : ((_m0 == 5u) ? 1u : 0u);\n";
-                ss << "                                uint _u1 = (_m1 == 3u) ? 2u : ((_m1 == 5u) ? 1u : 0u);\n";
-                ss << "                                vec3 _dp = (_p0[_u0] + _p1[_u1]) - (_p0[_sA] + _p0[_sB]);\n";
-                ss << "                                if (abs(_dp.x) <= 1e-4 && abs(_dp.y) <= 1e-4 && abs(_dp.z) <= 1e-6) {\n";
-                ss << "                                    bool _vok = true;\n";
-                if (!q2_used_locs.empty()) {
-                    ss << "                                    uint _st = sm_fs.vert_stride_vec4;\n";
-                    ss << "                                    uint _bA = _v0[_sA] * _st, _bB = _v0[_sB] * _st, _bC = _v0[_u0] * _st, _bD = _v1[_u1] * _st;\n";
-                    for (const auto& locp : q2_used_locs) {
-                        uint32_t off = locp.first;
-                        if (locp.second) {
-                            ss << "                                    if (_vok && sm_clip_verts[_v0[0] * _st + " << off << "u] != sm_clip_verts[_v1[0] * _st + " << off << "u]) _vok = false;\n";
-                        } else {
-                            ss << "                                    if (_vok) {\n";
-                            ss << "                                        vec4 _va = sm_clip_verts[_bA + " << off << "u], _vb = sm_clip_verts[_bB + " << off << "u];\n";
-                            ss << "                                        vec4 _vc = sm_clip_verts[_bC + " << off << "u], _vd = sm_clip_verts[_bD + " << off << "u];\n";
-                            ss << "                                        if (any(greaterThan(abs((_vc + _vd) - (_va + _vb)), vec4(1e-5) * max(vec4(1.0), abs(_va) + abs(_vb))))) _vok = false;\n";
-                            ss << "                                    }\n";
-                        }
-                    }
-                }
-                ss << "                                    _q2_planar = _vok;\n";
-                ss << "                                }\n";
-                ss << "                            }\n";
-                ss << "                        }\n";
-                ss << "                    }\n";
-            }
-            ss << "                }\n";
             ss << "                uint fb_ph = 0u;\n";
-            ss << "                uint fb_msk = _use_q2 ? 0u : sm_fb_sub[fb_sub][0];\n";
+            ss << "                uint fb_msk = sm_fb_sub[fb_sub][0];\n";
             ss << "                while (true) {\n";
-            ss << "                    uint bk = 0u;\n";
-            ss << "                    bool lane_active = false;\n";
-            ss << "                    bool do_shade = false;\n";
-            ss << "                    if (_use_q2) {\n";
-            ss << "                        if (!subgroupAny(_q2_m != 0u)) break;\n";
-            ss << "                        if (_q2_m != 0u) {\n";
-            ss << "                            if (_q2_planar) {\n";
-            ss << "                                bk = ((_q2_h & 1u) != 0u) ? 0u : (((_q2_h & 2u) != 0u) ? 1u : (((_q2_m & 1u) != 0u) ? 0u : 1u));\n";
-            ss << "                                lane_active = (_q2_h != 0u);\n";
-            ss << "                                _q2_m = 0u;\n";
-            ss << "                                do_shade = true;\n";
-            ss << "                            } else {\n";
-            ss << "                                bk = ((_q2_m & 1u) != 0u) ? 0u : 1u;\n";
-            ss << "                                _q2_m &= ~(1u << bk);\n";
-            ss << "                                lane_active = ((_q2_h & (1u << bk)) != 0u);\n";
-            ss << "                                do_shade = true;\n";
-            ss << "                            }\n";
-            ss << "                        }\n";
-            ss << "                    } else {\n";
-            ss << "                        if (fb_msk == 0u && fb_ph == 0u) { fb_ph = 1u; fb_msk = sm_fb_sub[fb_sub][1]; }\n";
-            ss << "                        if (fb_msk == 0u) break;\n";
-            ss << "                        bk = (fb_ph << 5u) + uint(findLSB(fb_msk));\n";
-            ss << "                        fb_msk &= (fb_msk - 1u);\n";
-            ss << "                        vec4 bb = sm_fb_bb[bk];\n";
-            ss << "                        if (fb_wmax.x < bb.x || fb_wmin.x > bb.z || fb_wmax.y < bb.y || fb_wmin.y > bb.w) continue;\n";
-            ss << "                        if (fb_hiz_en) {\n";
-            ss << "                            vec2 zmm = sm_fb_zmm[bk];\n";
-            ss << "                            if (fb_dop == 1u) { if (zmm.x >= fb_w_zmax) continue; }\n";
-            ss << "                            else if (fb_dop == 3u) { if (zmm.x > fb_w_zmax) continue; }\n";
-            ss << "                            else if (fb_dop == 4u) { if (zmm.y <= fb_w_zmin) continue; }\n";
-            ss << "                            else if (fb_dop == 6u) { if (zmm.y < fb_w_zmin) continue; }\n";
-            ss << "                            else if (fb_dop == 2u) { if (zmm.y < fb_w_zmin || zmm.x > fb_w_zmax) continue; }\n";
-            ss << "                        }\n";
-            ss << "                        sm_pf_mask = 0u;\n";
-            ss << "                        if (fb_px_en && qfx >= bb.x && qfx <= bb.z && qfy >= bb.y && qfy <= bb.w) {\n";
-            ss << "                            uint tlm = sm_fb_tl[bk];\n";
-            ss << "                            precise float e0 = sm_kahan_edge(sm_fb_e0[bk], qfx, qfy);\n";
-            ss << "                            if (((tlm & 1u) != 0u) ? (e0 >= 0.0) : (e0 > 0.0)) {\n";
-            ss << "                                precise float e1 = sm_kahan_edge(sm_fb_e1[bk], qfx, qfy);\n";
-            ss << "                                if (((tlm & 2u) != 0u) ? (e1 >= 0.0) : (e1 > 0.0)) {\n";
-            ss << "                                    precise float e2 = sm_kahan_edge(sm_fb_e2[bk], qfx, qfy);\n";
-            ss << "                                    if (((tlm & 4u) != 0u) ? (e2 >= 0.0) : (e2 > 0.0)) {\n";
-            ss << "                                        bool _h0 = true;\n";
-            ss << "                                        if (fb_dtest && !fb_eff_stn_rw) {\n";
-            ss << "                                            vec4 zi = sm_fb_zinv[bk];\n";
-            ss << "                                            precise float l0 = e0 * zi.w, l1 = e1 * zi.w, l2 = (1.0 - l0) - l1;\n";
-            ss << "                                            precise float fd = clamp(fma(l2, zi.z, fma(l1, zi.y, zi.x)), 0.0, 1.0);\n";
-            ss << "                                            _h0 = sm_depth_cmp(fd, fb_ref_d, fb_dop);\n";
-            ss << "                                        }\n";
-            ss << "                                        if (_h0) sm_pf_mask |= 1u;\n";
-            ss << "                                    }\n";
-            ss << "                                }\n";
-            ss << "                            }\n";
-            ss << "                        }\n";
-            ss << "                        if (SM_M4_MSAA == 2u && fb_px_en1 && (qfx - 1.0) >= bb.x && (qfx - 1.0) <= bb.z && (qfy - 1.0) >= bb.y && (qfy - 1.0) <= bb.w) {\n";
-            ss << "                            uint tlm = sm_fb_tl[bk];\n";
-            ss << "                            precise float e0 = sm_kahan_edge(sm_fb_e0[bk], qfx - 1.0, qfy - 1.0);\n";
-            ss << "                            if (((tlm & 1u) != 0u) ? (e0 >= 0.0) : (e0 > 0.0)) {\n";
-            ss << "                                precise float e1 = sm_kahan_edge(sm_fb_e1[bk], qfx - 1.0, qfy - 1.0);\n";
-            ss << "                                if (((tlm & 2u) != 0u) ? (e1 >= 0.0) : (e1 > 0.0)) {\n";
-            ss << "                                    precise float e2 = sm_kahan_edge(sm_fb_e2[bk], qfx - 1.0, qfy - 1.0);\n";
-            ss << "                                    if (((tlm & 4u) != 0u) ? (e2 >= 0.0) : (e2 > 0.0)) {\n";
-            ss << "                                        bool _h1 = true;\n";
-            ss << "                                        if (fb_dtest && !fb_eff_stn_rw) {\n";
-            ss << "                                            vec4 zi = sm_fb_zinv[bk];\n";
-            ss << "                                            precise float l0 = e0 * zi.w, l1 = e1 * zi.w, l2 = (1.0 - l0) - l1;\n";
-            ss << "                                            precise float fd = clamp(fma(l2, zi.z, fma(l1, zi.y, zi.x)), 0.0, 1.0);\n";
-            ss << "                                            _h1 = sm_depth_cmp(fd, fb_ref_d1, fb_dop);\n";
-            ss << "                                        }\n";
-            ss << "                                        if (_h1) sm_pf_mask |= 2u;\n";
-            ss << "                                    }\n";
-            ss << "                                }\n";
-            ss << "                            }\n";
-            ss << "                        }\n";
-            ss << "                        lane_active = (sm_pf_mask != 0u);\n";
-            ss << "                        if (!subgroupAny(lane_active)) continue;\n";
-            ss << "                        uint _ql4 = lane_active ? 1u : 0u;\n";
-            ss << "                        _ql4 |= subgroupQuadSwapHorizontal(_ql4);\n";
-            ss << "                        _ql4 |= subgroupQuadSwapVertical(_ql4);\n";
-            ss << "                        do_shade = (_ql4 != 0u);\n";
+            ss << "                    if (fb_msk == 0u && fb_ph == 0u) { fb_ph = 1u; fb_msk = sm_fb_sub[fb_sub][1]; }\n";
+            ss << "                    if (fb_msk == 0u) break;\n";
+            ss << "                    uint bk = (fb_ph << 5u) + uint(findLSB(fb_msk));\n";
+            ss << "                    fb_msk &= (fb_msk - 1u);\n";
+            ss << "                    vec4 bb = sm_fb_bb[bk];\n";
+            ss << "                    if (fb_wmax.x < bb.x || fb_wmin.x > bb.z || fb_wmax.y < bb.y || fb_wmin.y > bb.w) continue;\n";
+            ss << "                    if (fb_hiz_en) {\n";
+            ss << "                        vec2 zmm = sm_fb_zmm[bk];\n";
+            ss << "                        if (fb_dop == 1u) { if (zmm.x >= fb_w_zmax) continue; }\n";
+            ss << "                        else if (fb_dop == 3u) { if (zmm.x > fb_w_zmax) continue; }\n";
+            ss << "                        else if (fb_dop == 4u) { if (zmm.y <= fb_w_zmin) continue; }\n";
+            ss << "                        else if (fb_dop == 6u) { if (zmm.y < fb_w_zmin) continue; }\n";
+            ss << "                        else if (fb_dop == 2u) { if (zmm.y < fb_w_zmin || zmm.x > fb_w_zmax) continue; }\n";
             ss << "                    }\n";
-            ss << "                    if (do_shade) {\n";
+            ss << "                    sm_pf_mask = 0u;\n";
+            ss << "                    if (fb_px_en && qfx >= bb.x && qfx <= bb.z && qfy >= bb.y && qfy <= bb.w) {\n";
+            ss << "                        uint tlm = sm_fb_tl[bk];\n";
+            ss << "                        precise float e0 = sm_kahan_edge(sm_fb_e0[bk], qfx, qfy);\n";
+            ss << "                        if (((tlm & 1u) != 0u) ? (e0 >= 0.0) : (e0 > 0.0)) {\n";
+            ss << "                            precise float e1 = sm_kahan_edge(sm_fb_e1[bk], qfx, qfy);\n";
+            ss << "                            if (((tlm & 2u) != 0u) ? (e1 >= 0.0) : (e1 > 0.0)) {\n";
+            ss << "                                precise float e2 = sm_kahan_edge(sm_fb_e2[bk], qfx, qfy);\n";
+            ss << "                                if (((tlm & 4u) != 0u) ? (e2 >= 0.0) : (e2 > 0.0)) {\n";
+            ss << "                                    bool _h0 = true;\n";
+            ss << "                                    if (fb_dtest && !fb_eff_stn_rw) {\n";
+            ss << "                                        vec4 zi = sm_fb_zinv[bk];\n";
+            ss << "                                        precise float fd = clamp(sm_interp_depth(e0, e1, e2, zi.x, zi.y, zi.z), 0.0, 1.0);\n";
+            ss << "                                        _h0 = sm_depth_cmp(fd, fb_ref_d, fb_dop);\n";
+            ss << "                                    }\n";
+            ss << "                                    if (_h0) sm_pf_mask |= 1u;\n";
+            ss << "                                }\n";
+            ss << "                            }\n";
+            ss << "                        }\n";
+            ss << "                    }\n";
+            ss << "                    if (SM_M4_MSAA == 2u && fb_px_en1 && (qfx - 1.0) >= bb.x && (qfx - 1.0) <= bb.z && (qfy - 1.0) >= bb.y && (qfy - 1.0) <= bb.w) {\n";
+            ss << "                        uint tlm = sm_fb_tl[bk];\n";
+            ss << "                        precise float e0 = sm_kahan_edge(sm_fb_e0[bk], qfx - 1.0, qfy - 1.0);\n";
+            ss << "                        if (((tlm & 1u) != 0u) ? (e0 >= 0.0) : (e0 > 0.0)) {\n";
+            ss << "                            precise float e1 = sm_kahan_edge(sm_fb_e1[bk], qfx - 1.0, qfy - 1.0);\n";
+            ss << "                            if (((tlm & 2u) != 0u) ? (e1 >= 0.0) : (e1 > 0.0)) {\n";
+            ss << "                                precise float e2 = sm_kahan_edge(sm_fb_e2[bk], qfx - 1.0, qfy - 1.0);\n";
+            ss << "                                if (((tlm & 4u) != 0u) ? (e2 >= 0.0) : (e2 > 0.0)) {\n";
+            ss << "                                    bool _h1 = true;\n";
+            ss << "                                    if (fb_dtest && !fb_eff_stn_rw) {\n";
+            ss << "                                        vec4 zi = sm_fb_zinv[bk];\n";
+            ss << "                                        precise float fd = clamp(sm_interp_depth(e0, e1, e2, zi.x, zi.y, zi.z), 0.0, 1.0);\n";
+            ss << "                                        _h1 = sm_depth_cmp(fd, fb_ref_d1, fb_dop);\n";
+            ss << "                                    }\n";
+            ss << "                                    if (_h1) sm_pf_mask |= 2u;\n";
+            ss << "                                }\n";
+            ss << "                            }\n";
+            ss << "                        }\n";
+            ss << "                    }\n";
+            ss << "                    bool lane_active = (sm_pf_mask != 0u);\n";
+            ss << "                    if (!subgroupAny(lane_active)) continue;\n";
+            ss << "                    uint _ql4 = lane_active ? 1u : 0u;\n";
+            ss << "                    _ql4 |= subgroupQuadSwapHorizontal(_ql4);\n";
+            ss << "                    _ql4 |= subgroupQuadSwapVertical(_ql4);\n";
+            ss << "                    if (_ql4 != 0u) {\n";
             ss << "                        sm_gl_HelperInvocation = !lane_active;\n";
             ss << "                        sm_gl_SampleMask[0] = 1;\n";
             ss << "                        sm_px_kept = false;\n";
@@ -4393,20 +4295,20 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             ss << "                                        precise float e2 = sm_kahan_edge(sm_fb_e2[bk], qfx, qfy);\n";
             ss << "                                        if (((tlm & 4u) != 0u) ? (e2 >= 0.0) : (e2 > 0.0)) {\n";
             ss << "                                            vec4 zi = sm_fb_zinv[bk];\n";
-            ss << "                                            precise float l0 = e0 * zi.w, l1 = e1 * zi.w, l2 = (1.0 - l0) - l1;\n";
             if (tf_nopersp) {
-                ss << "                                            float fd = clamp(zi.x + zi.y * l1 + zi.z * l2, 0.0, 1.0);\n";
+                ss << "                                            float fd = clamp(sm_interp_depth(e0, e1, e2, zi.x, zi.y, zi.z), 0.0, 1.0);\n";
             } else {
+                ss << "                                            precise float l0 = e0 * zi.w, l1 = e1 * zi.w, l2 = (1.0 - l0) - l1;\n";
                 ss << "                                            vec4 iw = sm_fb_invw[bk];\n";
-                ss << "                                            float b1, b2;\n";
-                ss << "                                            if (iw.x == iw.y && iw.x == iw.z) { b1 = l1; b2 = l2; }\n";
+                ss << "                                            float b0, b1, b2;\n";
+                ss << "                                            if (iw.x == iw.y && iw.x == iw.z) { b0 = l0; b1 = l1; b2 = l2; }\n";
                 ss << "                                            else {\n";
                 ss << "                                                float w0 = l0 * iw.x, w1 = l1 * iw.y, w2 = l2 * iw.z;\n";
                 ss << "                                                float ws = w0 + w1 + w2;\n";
-                ss << "                                                if (ws > 1e-7) { float iws = 1.0 / ws; b1 = w1 * iws; b2 = w2 * iws; }\n";
-                ss << "                                                else           { b1 = l1; b2 = l2; }\n";
+                ss << "                                                if (ws > 1e-7) { float iws = 1.0 / ws; b1 = w1 * iws; b2 = w2 * iws; b0 = 1.0 - b1 - b2; }\n";
+                ss << "                                                else           { b0 = l0; b1 = l1; b2 = l2; }\n";
                 ss << "                                            }\n";
-                ss << "                                            float fd = clamp(zi.x + zi.y * b1 + zi.z * b2, 0.0, 1.0);\n";
+                ss << "                                            float fd = clamp(fma(b2, zi.z, fma(b1, zi.y, b0 * zi.x)), 0.0, 1.0);\n";
             }
             ss << "                                            bool dkeep = (!fb_dtest) || sm_depth_cmp(fd, fb_ref_d, fb_dop);\n";
             ss << "                                            if (dkeep) {\n";
@@ -4462,8 +4364,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "                                        bool m4_ok = true;\n";
         ss << "                                        if (m4_p1_dtest) {\n";
         ss << "                                            vec4 zi = sm_fb_zinv[bk];\n";
-        ss << "                                            precise float l0 = e0 * zi.w, l1 = e1 * zi.w, l2 = (1.0 - l0) - l1;\n";
-        ss << "                                            precise float fd = clamp(fma(l2, zi.z, fma(l1, zi.y, zi.x)), 0.0, 1.0);\n";
+        ss << "                                            precise float fd = clamp(sm_interp_depth(e0, e1, e2, zi.x, zi.y, zi.z), 0.0, 1.0);\n";
         ss << "                                            m4_ok = sm_depth_cmp(fd, fb_ref_d, fb_dop);\n";
         ss << "                                        }\n";
         ss << "                                        if (m4_ok) {\n";
@@ -4485,8 +4386,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "                                        bool m4_ok1 = true;\n";
         ss << "                                        if (m4_p1_dtest) {\n";
         ss << "                                            vec4 zi = sm_fb_zinv[bk];\n";
-        ss << "                                            precise float l0 = e0 * zi.w, l1 = e1 * zi.w, l2 = (1.0 - l0) - l1;\n";
-        ss << "                                            precise float fd = clamp(fma(l2, zi.z, fma(l1, zi.y, zi.x)), 0.0, 1.0);\n";
+        ss << "                                            precise float fd = clamp(sm_interp_depth(e0, e1, e2, zi.x, zi.y, zi.z), 0.0, 1.0);\n";
         ss << "                                            m4_ok1 = sm_depth_cmp(fd, fb_ref_d1, fb_dop);\n";
         ss << "                                        }\n";
         ss << "                                        if (m4_ok1) {\n";
@@ -4535,8 +4435,8 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             ss << "                                    vec4 zi = sm_fb_zinv[eff_tri];\n";
             ss << "                                    precise float e0 = sm_kahan_edge(sm_fb_e0[eff_tri], qfx, qfy);\n";
             ss << "                                    precise float e1 = sm_kahan_edge(sm_fb_e1[eff_tri], qfx, qfy);\n";
-            ss << "                                    precise float l0 = e0 * zi.w, l1 = e1 * zi.w, l2 = (1.0 - l0) - l1;\n";
-            ss << "                                    precise float fd = clamp(fma(l2, zi.z, fma(l1, zi.y, zi.x)), 0.0, 1.0);\n";
+            ss << "                                    precise float e2 = sm_kahan_edge(sm_fb_e2[eff_tri], qfx, qfy);\n";
+            ss << "                                    precise float fd = clamp(sm_interp_depth(e0, e1, e2, zi.x, zi.y, zi.z), 0.0, 1.0);\n";
             ss << "                                    if (!sm_depth_cmp(fd, fb_ref_d, fb_dop)) sm_pf_mask &= ~1u;\n";
             ss << "                                } else { sm_pf_mask &= ~1u; }\n";
             ss << "                            }\n";
@@ -4548,8 +4448,8 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             ss << "                                    vec4 zi = sm_fb_zinv[eff_tri];\n";
             ss << "                                    precise float e0 = sm_kahan_edge(sm_fb_e0[eff_tri], qfx - 1.0, qfy - 1.0);\n";
             ss << "                                    precise float e1 = sm_kahan_edge(sm_fb_e1[eff_tri], qfx - 1.0, qfy - 1.0);\n";
-            ss << "                                    precise float l0 = e0 * zi.w, l1 = e1 * zi.w, l2 = (1.0 - l0) - l1;\n";
-            ss << "                                    precise float fd = clamp(fma(l2, zi.z, fma(l1, zi.y, zi.x)), 0.0, 1.0);\n";
+            ss << "                                    precise float e2 = sm_kahan_edge(sm_fb_e2[eff_tri], qfx - 1.0, qfy - 1.0);\n";
+            ss << "                                    precise float fd = clamp(sm_interp_depth(e0, e1, e2, zi.x, zi.y, zi.z), 0.0, 1.0);\n";
             ss << "                                    if (!sm_depth_cmp(fd, fb_ref_d1, fb_dop)) sm_pf_mask &= ~2u;\n";
             ss << "                                } else { sm_pf_mask &= ~2u; }\n";
             ss << "                            }\n";
@@ -4602,8 +4502,8 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             ss << "                                else {\n";
             ss << "                                    precise float e0 = sm_kahan_edge(sm_fb_e0[cand], qfx, qfy);\n";
             ss << "                                    precise float e1 = sm_kahan_edge(sm_fb_e1[cand], qfx, qfy);\n";
-            ss << "                                    precise float l0 = e0 * zi.w, l1 = e1 * zi.w, l2 = (1.0 - l0) - l1;\n";
-            ss << "                                    precise float fd = clamp(fma(l2, zi.z, fma(l1, zi.y, zi.x)), 0.0, 1.0);\n";
+            ss << "                                    precise float e2 = sm_kahan_edge(sm_fb_e2[cand], qfx, qfy);\n";
+            ss << "                                    precise float fd = clamp(sm_interp_depth(e0, e1, e2, zi.x, zi.y, zi.z), 0.0, 1.0);\n";
             ss << "                                    if (!sm_depth_cmp(fd, fb_ref_d, fb_dop)) _sm &= ~1u;\n";
             ss << "                                }\n";
             ss << "                            }\n";
@@ -4613,8 +4513,8 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             ss << "                                else {\n";
             ss << "                                    precise float e0 = sm_kahan_edge(sm_fb_e0[cand], qfx - 1.0, qfy - 1.0);\n";
             ss << "                                    precise float e1 = sm_kahan_edge(sm_fb_e1[cand], qfx - 1.0, qfy - 1.0);\n";
-            ss << "                                    precise float l0 = e0 * zi.w, l1 = e1 * zi.w, l2 = (1.0 - l0) - l1;\n";
-            ss << "                                    precise float fd = clamp(fma(l2, zi.z, fma(l1, zi.y, zi.x)), 0.0, 1.0);\n";
+            ss << "                                    precise float e2 = sm_kahan_edge(sm_fb_e2[cand], qfx - 1.0, qfy - 1.0);\n";
+            ss << "                                    precise float fd = clamp(sm_interp_depth(e0, e1, e2, zi.x, zi.y, zi.z), 0.0, 1.0);\n";
             ss << "                                    if (!sm_depth_cmp(fd, fb_ref_d1, fb_dop)) _sm &= ~2u;\n";
             ss << "                                }\n";
             ss << "                            }\n";
@@ -5110,6 +5010,18 @@ bool sm_build_null_fs_stencil_spv(uint32_t sm_set_idx,
        << "    else { vec2 d = a - b; return vec4(b.x, b.y, -d.x, -d.y); }\n"
        << "}\n"
        << "float sm_edge_eval(vec2 a, vec2 b, float fx, float fy) { vec4 e = sm_make_edge(a, b); precise float dx = fx - e.x, dy = fy - e.y; precise float cd = e.w * dx; return fma(e.z, dy, -cd) + fma(-e.w, dx, cd); }\n"
+       << "float sm_rcp_rn(float x) { precise float r = 1.0 / x; precise float e0 = fma(-x, r, 1.0); r = fma(r, e0, r); precise float e1 = fma(-x, r, 1.0); return fma(r, e1, r); }\n"
+       << "float sm_div_rn(float a, float b) { precise float r = sm_rcp_rn(b); precise float q = a * r; precise float rem = fma(-b, q, a); return fma(r, rem, q); }\n"
+       << "float sm_interp_depth(float e0, float e1, float e2, float z0, float z1, float z2) {\n"
+       << "    precise float p0 = e0 * z0, r0 = fma(e0, z0, -p0), p1 = e1 * z1, r1 = fma(e1, z1, -p1), p2 = e2 * z2, r2 = fma(e2, z2, -p2);\n"
+       << "    precise float s01 = p0 + p1, v01 = s01 - p0, e01 = (p0 - (s01 - v01)) + (p1 - v01);\n"
+       << "    precise float num_hi = s01 + p2, v012 = num_hi - s01, e012 = (s01 - (num_hi - v012)) + (p2 - v012);\n"
+       << "    precise float num_lo = ((e01 + e012) + r0) + (r1 + r2);\n"
+       << "    precise float d01 = e0 + e1, vd01 = d01 - e0, ed01 = (e0 - (d01 - vd01)) + (e1 - vd01);\n"
+       << "    precise float den_hi = d01 + e2, vd012 = den_hi - d01, den_lo = ed01 + ((d01 - (den_hi - vd012)) + (e2 - vd012));\n"
+       << "    precise float q = sm_div_rn(num_hi, den_hi); precise float rem = (fma(-q, den_hi, num_hi) + num_lo) - q * den_lo;\n"
+       << "    return fma(rem, sm_rcp_rn(den_hi), q);\n"
+       << "}\n"
        << "bool sm_stencil_cmp(uint op, uint ref_m, uint val_m) {\n"
        << "    if (op == 0u) return false; if (op == 1u) return ref_m < val_m; if (op == 2u) return ref_m == val_m;\n"
        << "    if (op == 3u) return ref_m <= val_m; if (op == 4u) return ref_m > val_m; if (op == 5u) return ref_m != val_m;\n"
@@ -5166,11 +5078,10 @@ bool sm_build_null_fs_stencil_spv(uint32_t sm_set_idx,
        << "                }\n"
        << "            }\n"
        << "            vec2 s0 = ts.v0.xy, s1 = ts.v1.xy, s2 = ts.v2.xy;\n"
-       << "            precise float l0 = sm_edge_eval(s1, s2, fx, fy) * ts.area.x;\n"
-       << "            precise float l1 = sm_edge_eval(s2, s0, fx, fy) * ts.area.x;\n"
-       << "            precise float l2 = (1.0 - l0) - l1;\n"
-       << "            precise float _dz1 = ts.v1.z - ts.v0.z, _dz2 = ts.v2.z - ts.v0.z;\n"
-       << "            precise float pz = clamp(fma(l2, _dz2, fma(l1, _dz1, ts.v0.z)), 0.0, 1.0);\n"
+       << "            precise float _e0 = sm_edge_eval(s1, s2, fx, fy);\n"
+       << "            precise float _e1 = sm_edge_eval(s2, s0, fx, fy);\n"
+       << "            precise float _e2 = sm_edge_eval(s0, s1, fx, fy);\n"
+       << "            precise float pz = clamp(sm_interp_depth(_e0, _e1, _e2, ts.v0.z, ts.v1.z, ts.v2.z), 0.0, 1.0);\n"
        << "            bool keep = true;\n"
        << "            if ((sm_fs.extra_cfg2 & 4u) != 0u) {\n"
        << "                ivec2 _drp = ((sm_fs.extra_cfg & 0x01000000u) != 0u) ? ivec2(p >> 1u) : ivec2(p);\n"

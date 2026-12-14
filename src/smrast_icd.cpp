@@ -2369,10 +2369,6 @@ static VKAPI_ATTR void VKAPI_CALL sm_DestroyDevice(VkDevice device, const VkAllo
         if (kv.second) dev->fn.DestroyPipeline(dev->real_dev, kv.second, nullptr);
     }
     dev->vs_pipe_cache.clear();
-    for (auto& kv : dev->vs_quad_pipe_cache) {
-        if (kv.second) dev->fn.DestroyPipeline(dev->real_dev, kv.second, nullptr);
-    }
-    dev->vs_quad_pipe_cache.clear();
     for (auto& kv : dev->vs_layout_cache) {
         if (kv.second) dev->fn.DestroyPipelineLayout(dev->real_dev, kv.second, nullptr);
     }
@@ -4079,9 +4075,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_GetPhysicalDeviceSurfaceCapabilitiesKHR
         if (XGetWindowAttributes(surf->xlib_dpy, surf->xlib_win, &wa)) { w = wa.width; h = wa.height; }
     }
     memset(cap, 0, sizeof(*cap));
-    static const bool kNoOptV5Wsi = (sm_config().no_opt_v5);
-    cap->minImageCount = kNoOptV5Wsi ? 2u : 3u;
-    cap->maxImageCount = kNoOptV5Wsi ? 4u : 6u;
+    cap->minImageCount = 3u;
+    cap->maxImageCount = 6u;
     cap->currentExtent = {w, h};
     cap->minImageExtent = {1, 1};
     cap->maxImageExtent = {4096, 4096};
@@ -4126,8 +4121,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateSwapchainKHR(VkDevice d, const Vk
     sc->format = ci->imageFormat;
     sc->extent = ci->imageExtent;
 
-    static const bool kNoOptV5Sc = (sm_config().no_opt_v5);
-    uint32_t n = std::max(kNoOptV5Sc ? 2u : 3u, ci->minImageCount);
+    uint32_t n = std::max(3u, ci->minImageCount);
     VkDeviceSize sz = (VkDeviceSize)sc->extent.width * sc->extent.height * 4;
     bool host_is_cached = false;
     auto cleanup_swapchain_fail = [&]() {

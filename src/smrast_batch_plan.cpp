@@ -28,16 +28,6 @@ uint64_t sm_ring_alloc_bytes(uint64_t& cursor, uint64_t size, uint64_t align, ui
     return aligned;
 }
 
-uint32_t sm_compute_sp_ovf_rounds(uint32_t sp_k, bool is_blend, const SmConfig& cfg) {
-    const bool explicit_cfg = is_blend
-        ? (cfg.sp_ovf_blend_rounds_explicit || cfg.no_sp_ovf)
-        : (cfg.sp_ovf_rounds_explicit || cfg.no_sp_ovf || cfg.no_opt_v11);
-    const uint32_t base = is_blend ? cfg.sp_ovf_blend_rounds : cfg.sp_ovf_rounds;
-    if (base == 0u) return 0u;
-    if (explicit_cfg || sp_k < 10u) return base;
-    return std::min<uint32_t>(base, 2u);
-}
-
 uint32_t sm_clamp_kdp_to_vis_budget(uint32_t desired_k, uint32_t width, uint32_t height, uint64_t vis_cap_px) {
     const uint64_t frame_px = (uint64_t)width * (uint64_t)height;
     if (frame_px == 0u || vis_cap_px == 0u) return std::max(1u, desired_k);
@@ -54,7 +44,8 @@ SmBatchPlanDecision sm_plan_one_batch(const SmBatchPlanInput& in, const SmConfig
     out.pers_fs   = (in.pers_mask & 0x04u) != 0u;
     out.pers_dh   = (in.pers_mask & 0x08u) != 0u;
 
-    out.is_single_small = (!in.is_indirect && !in.fs_has_discard && !in.is_occ_direct &&
+    // Blended and discard batches require tile_bins populated by bin.comp for Mode 4 / Mode 5.
+    out.is_single_small = (!in.is_indirect && !in.is_blend_peel && !in.fs_has_discard && !in.is_occ_direct &&
                            in.draw_count == 1u && in.first_draw_tris <= 24u);
     out.use_mega_pipe = out.pers_mega && !out.is_single_small;
 
@@ -86,26 +77,7 @@ SmBatchPlanDecision sm_plan_one_batch(const SmBatchPlanInput& in, const SmConfig
                            sm_dop_is_equal(out.fine_dop));
 
     out.m5_dop_ok = sm_rflag_has_depth_test(in.fine_rflags) && sm_dop_is_ordered(out.fine_dop);
-
-    const uint64_t vis_cap = in.vis_cap_px ? in.vis_cap_px : ((uint64_t)in.width * (uint64_t)in.height);
-    if (in.is_blend_peel) {
-        out.kdp_layers = sm_clamp_kdp_to_vis_budget(cfg.blend_peels, in.width, in.height, vis_cap);
-        out.use_sp_peel = !cfg.no_sp_peel && out.kdp_layers <= 10u &&
-                          ((uint64_t)out.kdp_layers * (uint64_t)in.width * (uint64_t)in.height <= vis_cap);
-        out.ovf_rounds = sm_compute_sp_ovf_rounds(out.kdp_layers, true, cfg);
-    } else if (in.fs_has_discard) {
-        out.kdp_layers = out.equal_disc_1lay
-            ? 1u
-            : sm_clamp_kdp_to_vis_budget(cfg.discard_peels, in.width, in.height, vis_cap);
-        out.use_sp_peel = out.equal_disc_1lay ||
-                          (!cfg.no_sp_peel && out.kdp_layers <= 10u &&
-                           ((uint64_t)out.kdp_layers * (uint64_t)in.width * (uint64_t)in.height <= vis_cap));
-        out.ovf_rounds = out.equal_disc_1lay ? 0u : sm_compute_sp_ovf_rounds(out.kdp_layers, false, cfg);
-    } else {
-        out.kdp_layers = 1u;
-        out.use_sp_peel = false;
-        out.ovf_rounds = 0u;
-    }
+    out.use_mode4_ordered = in.is_blend_peel || (in.fs_has_discard && in.batch_has_fs && !out.equal_disc_1lay);
 
     out.fuse_bits = sm_fine_fuse_depth_bits(in.can_fuse_dep, in.can_use_hiz);
     return out;
@@ -151,7 +123,7 @@ SmDrawFlagOutput sm_build_draw_flags(const SmDrawFlagInput& in) {
         rflags2 |= SM_BIN_F2_HAS_CULL_DIST | (((in.vs_cull_count - 1u) & 7u) << SM_BIN_F2_CULL_CNT_SHIFT);
     if (in.depth_bounds_en) rflags2 |= SM_BIN_F2_DEPTH_BOUNDS_EN;
     if (in.use_late_z)      rflags2 |= SM_BIN_F2_LATE_Z;
-    if (in.blend_peel || in.want_fused_depth_m4) rflags2 |= SM_BIN_F2_NO_CURAST_BYPASS;
+    if (in.use_mode4)       rflags2 |= SM_BIN_F2_NO_CURAST_BYPASS;
     if (in.poly_non_fill) {
         rflags2 |= in.poly_is_line ? SM_BIN_F2_POLY_LINE : SM_BIN_F2_POLY_POINT;
     }
