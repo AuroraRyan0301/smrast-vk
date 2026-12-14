@@ -942,7 +942,6 @@ struct SmPipeline {
     bool fs_pipe_cached = false;                   // owned by SmDevice::fs_pipe_cache if true
     VkPipeline fs_pers_pipe = VK_NULL_HANDLE;      // SM_FS_MODE = 1 (Lazy Persistent Work-Stealing FS)
     VkPipeline fs_quad_pipe = VK_NULL_HANDLE;      // SM_FS_MODE = 2 (Lazy Dedicated Fused-Quad FS)
-    VkPipeline fs_fused_blend_pipe = VK_NULL_HANDLE; // SM_FS_MODE = 4 (Default variant mask=7)
     VkShaderModule fs_m4_mod = VK_NULL_HANDLE;       // Wave 3E-2: Retained dedicated Mode-4 module for zero-relower SpecConst variants
     VkPipeline fs_m4_vars[32] = {}; // [bit0=stest, bit1=dwrite, bit2=dtest, bits4:3=msaa(0=none,1=4x,2=2x,3=dyn)]
     VkPipeline fs_mode5_atest_pipe = VK_NULL_HANDLE; // SM_FS_MODE = 5 (Lazy Tile-SRAM Commutative Inline Alpha-Test for Shadows & G-Buffer)
@@ -2149,7 +2148,6 @@ struct SmCommandBuffer {
     uint32_t tap_rp_idx = 0;
     uint32_t tap_cur_draw_id = 0xFFFFFFFFu;
     bool tap_in_gbuf_rp = false;
-    bool dual_mirror = false;
     bool calllog_mirror = false;
     uint32_t cur_subpass = 0;
     uint32_t cur_view_mask = 0;

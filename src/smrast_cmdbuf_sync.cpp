@@ -2290,7 +2290,6 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit2(
                     scbs[j] = reinterpret_cast<SmCommandBuffer*>(submits[i].pCommandBufferInfos[j].commandBuffer);
                 sm_tap_on_submit(scbs.data(), (uint32_t)scbs.size());
             }
-            sm_tap_on_submit_sync(fence, submits[i].pSignalSemaphoreInfos, submits[i].signalSemaphoreInfoCount);
         }
     }
     if (__builtin_expect(g_sm_calllog_enabled, 0)) {

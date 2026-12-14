@@ -1800,7 +1800,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
     const bool s_ws_rst_ok = (is_indirect || S.direct_reset_ds != VK_NULL_HANDLE);
     const bool small_pers_fine = (!can_batch && !use_mode4 && !direct_2d && !fused_quad && !use_prim_bin &&
                                   ((pmask & 0x02u) != 0u) && (small_tri_coop || s_ws_rst_ok));
-    const bool m4_yslice_ok    = (!wave_a2_m4 && !can_batch && !is_light_mark && use_mode4 &&
+    const bool m4_yslice_ok    = (!wave_a2_m4 && !pipe->fs_hints_copy.has_wave_a2_m4 && !can_batch && !is_light_mark && use_mode4 &&
                                   !any_col_rt && !any_blend && eff_dwrite && !eff_stest &&
                                   !pipe->fs_sem.has_side_effects() && !is_indirect &&
                                   (eff_dop == VK_COMPARE_OP_LESS || eff_dop == VK_COMPARE_OP_LESS_OR_EQUAL ||
@@ -3725,10 +3725,11 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
         sm_advance_rast_slot(scb);
         return;
     } else if (use_mode4) {
-        const uint32_t s_m4_vm = sm_m4_var_mask(eff_stest, (dep_img != nullptr && dep_img->stencil_buf != VK_NULL_HANDLE),
-                                                eff_dwrite, eff_dtest,
-                                                eff_db_en || ((s_slot_extra_cfg & 512u) != 0u),
-                                                dep_img != nullptr, s_slot_extra_cfg);
+        uint32_t s_m4_vm = sm_m4_var_mask(eff_stest, (dep_img != nullptr && dep_img->stencil_buf != VK_NULL_HANDLE),
+                                          eff_dwrite, eff_dtest,
+                                          eff_db_en || ((s_slot_extra_cfg & 512u) != 0u),
+                                          dep_img != nullptr, s_slot_extra_cfg);
+        if (wave_a2_m4 && ((s_m4_vm >> 3u) & 3u) == 2u) s_m4_vm = (s_m4_vm & 7u) | (3u << 3u);
         VkPipeline s_m4_pipe = (dev->has_bda && !use_fs_nobind && S.tile_count_bda != 0ULL && S.tile_bins_bda != 0ULL)
                                ? sm_get_fs_m4_pipe(dev, pipe, s_m4_vm, false)
                                : VK_NULL_HANDLE;

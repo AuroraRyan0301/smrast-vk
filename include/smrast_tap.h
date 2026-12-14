@@ -14,7 +14,7 @@ struct SmSecCmd;
 
 // Fast-path global flag: false unless SMRAST_TAP_DIR is set in environment.
 extern bool g_sm_tap_enabled;
-extern std::atomic<int> g_sm_tap_mode; // 0=idle, 1=probe, 2=capture, 3=dual (same-frame pass1+pass2)
+extern std::atomic<int> g_sm_tap_mode; // 0=idle, 1=probe, 2=capture
 
 // 32-byte binary header prepended to every dumped plane (.bin)
 struct SmTapFileHeader {
@@ -47,15 +47,3 @@ void sm_tap_on_end_rp(SmCommandBuffer* scb);
 // Submit & Present hooks: track which CBs have actually been submitted to GPU before flushing staging buffers.
 void sm_tap_on_submit(SmCommandBuffer* const* cbs, uint32_t count);
 void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* present_img);
-
-// Same-frame dual-execute hooks (mode == 3): mirror primary CB commands for Pass 2 replay with player-draw filter
-void sm_tap_register_dual_cb(SmCommandBuffer* scb, std::vector<SmSecCmd>&& cmds);
-void sm_tap_set_dual_replay_fn(void (*fn)(SmQueue* q, const std::vector<const std::vector<SmSecCmd>*>& cbs));
-bool sm_tap_is_pass2_active();
-bool sm_tap_pass2_preui_done();
-void sm_tap_on_submit_sync(VkFence fence, const VkSemaphoreSubmitInfo* sig_sems, uint32_t sig_cnt);
-bool sm_tap_is_fence_held(VkFence f);
-// Returns true if the caller may proceed to driver wait; returns false (with VK_TIMEOUT) on non-blocking timeout==0 poll of held sync.
-bool sm_tap_wait_if_fences_held(uint32_t n, const VkFence* f, VkBool32 wait_all, uint64_t timeout_ns);
-uint64_t sm_tap_clamp_sem_value(VkSemaphore s, uint64_t val);
-bool sm_tap_wait_if_sems_held(const VkSemaphoreWaitInfo* wi, uint64_t timeout_ns);

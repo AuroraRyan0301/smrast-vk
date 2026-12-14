@@ -256,7 +256,6 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_BeginCommandBuffer(VkCommandBuffer cb, const V
     scb->cb_comp_rd_cnt   = 0;
     scb->cb_comp_img_unknown = true;
     scb->cur_rast_slot    = 0u;
-    scb->dual_mirror      = false;
     scb->calllog_mirror   = false;
     if (scb->is_secondary) return VK_SUCCESS;
     if (!scb->is_recording) {
@@ -264,11 +263,9 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_BeginCommandBuffer(VkCommandBuffer cb, const V
         scb->dev->recording_cbs.fetch_add(1, std::memory_order_relaxed);
     }
     VkResult r = scb->dev->fn.BeginCommandBuffer(scb->real_cb, bi);
-    if (__builtin_expect(r == VK_SUCCESS && !sm_tap_is_pass2_active() &&
-                         ((g_sm_tap_enabled && g_sm_tap_mode.load(std::memory_order_acquire) == 3) ||
-                          (g_sm_calllog_enabled && sm_calllog_is_recording())), 0)) {
-        if (g_sm_tap_enabled && g_sm_tap_mode.load(std::memory_order_acquire) == 3) scb->dual_mirror = true;
-        if (g_sm_calllog_enabled && sm_calllog_is_recording()) scb->calllog_mirror = true;
+    if (__builtin_expect(r == VK_SUCCESS &&
+                         (g_sm_calllog_enabled && sm_calllog_is_recording()), 0)) {
+        scb->calllog_mirror = true;
         scb->is_secondary = true;
         scb->sec_cmds.clear();
     }
@@ -683,28 +680,22 @@ static void sm_flatten_sec_cmds_for_calllog(const std::vector<SmSecCmd>& in, std
 VKAPI_ATTR VkResult VKAPI_CALL sm_EndCommandBuffer(VkCommandBuffer cb) {
     SmCpuScope _cs_ecb(g_sm_cpu_prof.endcb_ns, &g_sm_cpu_prof.endcb_n);
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
-    if (__builtin_expect(scb->dual_mirror || scb->calllog_mirror, 0)) {
-        bool do_dual = scb->dual_mirror;
-        bool do_cl = scb->calllog_mirror;
+    if (__builtin_expect(scb->calllog_mirror, 0)) {
         std::vector<SmSecCmd> saved = std::move(scb->sec_cmds);
         scb->sec_cmds.clear();
         scb->is_secondary = false;
-        scb->dual_mirror = false;
         scb->calllog_mirror = false;
         sm_replay_cmds_vec(scb, saved);
-        if (do_cl) {
-            bool has_exec = false;
-            for (const auto& c : saved) if (c.type == SmSecCmd::EXEC_CMDS) { has_exec = true; break; }
-            if (has_exec) {
-                std::vector<SmSecCmd> flat;
-                flat.reserve(saved.size());
-                sm_flatten_sec_cmds_for_calllog(saved, flat);
-                sm_calllog_register_cb(scb, flat);
-            } else {
-                sm_calllog_register_cb(scb, saved);
-            }
+        bool has_exec = false;
+        for (const auto& c : saved) if (c.type == SmSecCmd::EXEC_CMDS) { has_exec = true; break; }
+        if (has_exec) {
+            std::vector<SmSecCmd> flat;
+            flat.reserve(saved.size());
+            sm_flatten_sec_cmds_for_calllog(saved, flat);
+            sm_calllog_register_cb(scb, flat);
+        } else {
+            sm_calllog_register_cb(scb, saved);
         }
-        if (do_dual) sm_tap_register_dual_cb(scb, std::move(saved));
     }
     if (scb->is_secondary) return VK_SUCCESS;
     sm_flush_draw_batch(scb);
@@ -815,11 +806,9 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_ResetFences(VkDevice d, uint32_t n, const VkFe
     return reinterpret_cast<SmDevice*>(d)->fn.ResetFences(reinterpret_cast<SmDevice*>(d)->real_dev, n, f);
 }
 VKAPI_ATTR VkResult VKAPI_CALL sm_GetFenceStatus(VkDevice d, VkFence f) {
-    if (__builtin_expect(g_sm_tap_enabled, 0) && sm_tap_is_fence_held(f)) return VK_NOT_READY;
     return reinterpret_cast<SmDevice*>(d)->fn.GetFenceStatus(reinterpret_cast<SmDevice*>(d)->real_dev, f);
 }
 VKAPI_ATTR VkResult VKAPI_CALL sm_WaitForFences(VkDevice d, uint32_t n, const VkFence* f, VkBool32 all, uint64_t t) {
-    if (__builtin_expect(g_sm_tap_enabled, 0) && !sm_tap_wait_if_fences_held(n, f, all, t)) return VK_TIMEOUT;
     SM_TRACE("WaitForFences(n=%u, timeout=%llu) enter", n, (unsigned long long)t);
     SM_TRACE_SYNC("WaitForFences(n=%u, f0=%p, all=%u, t=%llu) enter", n, n ? (void*)f[0] : nullptr, (unsigned)all, (unsigned long long)t);
     uint64_t t0 = (g_sm_prof_en || g_sm_tldiag_env) ? sm_prof_now_us() : 0;
@@ -845,11 +834,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_GetSemaphoreCounterValue(VkDevice d, VkSemapho
         fprintf(stderr, "[SmRast] ERROR: vkGetSemaphoreCounterValue unsupported by backend device!\n");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    VkResult r = dev->fn.GetSemaphoreCounterValue(dev->real_dev, s, v);
-    if (__builtin_expect(g_sm_tap_enabled && r == VK_SUCCESS && v != nullptr, 0)) {
-        *v = sm_tap_clamp_sem_value(s, *v);
-    }
-    return r;
+    return dev->fn.GetSemaphoreCounterValue(dev->real_dev, s, v);
 }
 VKAPI_ATTR VkResult VKAPI_CALL sm_WaitSemaphores(VkDevice d, const VkSemaphoreWaitInfo* wi, uint64_t t) {
     auto* dev = reinterpret_cast<SmDevice*>(d);
@@ -857,7 +842,6 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_WaitSemaphores(VkDevice d, const VkSemaphoreWa
         fprintf(stderr, "[SmRast] ERROR: vkWaitSemaphores unsupported by backend device!\n");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if (__builtin_expect(g_sm_tap_enabled, 0) && !sm_tap_wait_if_sems_held(wi, t)) return VK_TIMEOUT;
     uint64_t wval0 = (wi && wi->semaphoreCount && wi->pValues) ? wi->pValues[0] : 0ull;
     SM_TRACE("WaitSemaphores(n=%u, val0=%llu, timeout=%llu) enter", wi ? wi->semaphoreCount : 0, (unsigned long long)wval0, (unsigned long long)t);
     SM_TRACE_SYNC("WaitSemaphores(n=%u, s0=%p, val0=%llu, t=%llu) enter", wi ? wi->semaphoreCount : 0, (wi && wi->semaphoreCount) ? (void*)wi->pSemaphores[0] : nullptr, (unsigned long long)wval0, (unsigned long long)t);
@@ -3676,7 +3660,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdEndRenderPass(VkCommandBuffer cb) {
     if (scb->is_secondary) { SmSecCmd c{}; c.type = SmSecCmd::END_RP; scb->sec_cmds.push_back(std::move(c)); return; }
     sm_flush_draw_batch(scb);
     sm_resolve_subpass_attachments(scb);
-    if (__builtin_expect(g_sm_tap_enabled, 0) && (g_sm_tap_mode.load(std::memory_order_acquire) != 0 || sm_tap_is_pass2_active())) {
+    if (__builtin_expect(g_sm_tap_enabled, 0) && g_sm_tap_mode.load(std::memory_order_acquire) != 0) {
         if (!scb->wave_rt_jobs.empty()) sm_wave_flush_all(scb, 4u);
         sm_tap_on_end_rp(scb);
     }
@@ -4335,7 +4319,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdEndRendering(VkCommandBuffer cb) {
     // v2.0/v5 Pillar A: Cross-RP Batch Coalescing for back-to-back linear_aliased & OPTIMAL Dynamic Rendering passes!
     bool can_defer_rp = false;
     bool defer_has_opt = false;
-    if (sm_cross_rp_enabled(scb) && !(__builtin_expect(g_sm_tap_enabled, 0) && (g_sm_tap_mode.load(std::memory_order_acquire) != 0 || sm_tap_is_pass2_active())) &&
+    if (sm_cross_rp_enabled(scb) && !(__builtin_expect(g_sm_tap_enabled, 0) && g_sm_tap_mode.load(std::memory_order_acquire) != 0) &&
         scb->in_dyn_rendering && !scb->dyn_suspending && scb->cur_view_mask == 0u && scb->cur_layer_count == 1u &&
         !scb->rp_buckets.empty() && scb->rp_pool_reorderable &&
         !scb->batch.active && !scb->occ_batch.active && scb->blend_mats.empty() && !scb->light_batch.active && !scb->pass_wrote_stn) {
@@ -4411,7 +4395,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdEndRendering(VkCommandBuffer cb) {
         return;
     }
     sm_flush_draw_batch(scb);
-    if (__builtin_expect(g_sm_tap_enabled, 0) && (g_sm_tap_mode.load(std::memory_order_acquire) != 0 || sm_tap_is_pass2_active())) {
+    if (__builtin_expect(g_sm_tap_enabled, 0) && g_sm_tap_mode.load(std::memory_order_acquire) != 0) {
         if (!scb->wave_rt_jobs.empty()) sm_wave_flush_all(scb, 4u);
         sm_tap_on_end_rp(scb);
     }

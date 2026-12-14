@@ -448,7 +448,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateInstance(
         g_sm_prof_en = true;
     }
     sm_tap_init_env();
-    sm_tap_set_dual_replay_fn(sm_dual_replay_exec);
     sm_calllog_init_env();
     const char* backend_path = sm_config().backend_icd.empty() ? nullptr : sm_config().backend_icd.c_str();
     void* dl = nullptr;
@@ -2642,7 +2641,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit(
                                  pSubmits[i].commandBufferCount);
             }
         }
-        sm_tap_on_submit_sync(fence, nullptr, 0);
     }
     if (__builtin_expect(g_sm_calllog_enabled, 0)) {
         for (uint32_t i = 0; i < submitCount; ++i) {
@@ -5214,40 +5212,6 @@ void sm_replay_cmds_vec(SmCommandBuffer* primary, const std::vector<SmSecCmd>& c
 }
 void sm_replay_secondary_cb(SmCommandBuffer* primary, SmCommandBuffer* sec, uint32_t depth) {
     sm_replay_cmds_vec(primary, sec->sec_cmds, depth);
-}
-void sm_dual_replay_exec(SmQueue* q, const std::vector<const std::vector<SmSecCmd>*>& cbs) {
-    if (!q || !q->dev || cbs.empty()) return;
-    SmDevice* dev = q->dev;
-    VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, 0u};
-    VkCommandPool pool = VK_NULL_HANDLE;
-    if (sm_CreateCommandPool(reinterpret_cast<VkDevice>(dev), &cpci, nullptr, &pool) != VK_SUCCESS) return;
-    VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-    VkCommandBuffer rcb = VK_NULL_HANDLE;
-    if (sm_AllocateCommandBuffers(reinterpret_cast<VkDevice>(dev), &cbai, &rcb) == VK_SUCCESS && rcb) {
-        auto* scb = reinterpret_cast<SmCommandBuffer*>(rcb);
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-        for (size_t ci = 0; ci < cbs.size(); ++ci) {
-            if (sm_tap_pass2_preui_done()) break;
-            const auto* vec = cbs[ci];
-            if (!vec || vec->empty()) continue;
-            fprintf(stderr, "[DualReplay] cb %zu/%zu cmds=%zu rec...", ci, cbs.size(), vec->size()); fflush(stderr);
-            dev->fn.ResetCommandBuffer(scb->real_cb, 0);
-            if (sm_BeginCommandBuffer(rcb, &bi) == VK_SUCCESS) {
-                sm_replay_cmds_vec(scb, *vec);
-                sm_EndCommandBuffer(rcb);
-                fprintf(stderr, " sub..."); fflush(stderr);
-                VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-                si.commandBufferCount = 1;
-                si.pCommandBuffers = &scb->real_cb;
-                // Caller (sm_tap_on_present) holds q->mtx across both p2vis & p3hid!
-                dev->fn.QueueSubmit(q->real_q, 1, &si, VK_NULL_HANDLE);
-                dev->fn.QueueWaitIdle(q->real_q);
-                fprintf(stderr, " done\n"); fflush(stderr);
-            }
-        }
-        sm_FreeCommandBuffers(reinterpret_cast<VkDevice>(dev), pool, 1, &rcb);
-    }
-    sm_DestroyCommandPool(reinterpret_cast<VkDevice>(dev), pool, nullptr);
 }
 
 // =============================================================================
