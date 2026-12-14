@@ -1443,6 +1443,15 @@ void scan_single_mapped_locked(VkDeviceMemory mem, MappedRegion& r, std::vector<
         }
         return;
     }
+    if (r.track_mode == SlabTrackMode::TOUCHED_RANGE) {
+        // On unmap, flush the full mapped range (including TRANSFER_SRC staging buffers
+        // written before vkUnmapMemory + subsequent vkQueueSubmit).
+        if (is_unmap) {
+            std::vector<std::pair<size_t, size_t>> full{{0u, (size_t)r.size}};
+            scan_mapped_ranges_locked(mem, r, full, sink);
+        }
+        return;
+    }
     auto uit = g_cl.mem_usage.find(mem);
     if (uit != g_cl.mem_usage.end() && uit->second != 0 &&
         (uit->second & ~(VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)) == 0) {

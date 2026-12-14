@@ -22,6 +22,7 @@
 #include "smrast/common/checked_math.h"
 #include "smrast/c_api.h"
 #include "smrast_calllog.h"
+#include "smrast/capture/calllog_internal.h"
 #include "smrast/tap/visibility_provider.h"
 #include "smrast/tap/async_writer.h"
 #include "smrast/tap/output_pipeline.h"
@@ -4470,5 +4471,52 @@ TEST_CASE("Round 3 P0/P1 regression gates: R3-07, R3-09, R3-13, R3-14, R3-16, re
         std::string s_keep_ident = "    float precise_val = precise_helper(x);";
         CHECK_FALSE(sm_strip_glsl_local_precise_line(s_keep_ident));
         CHECK_EQ(s_keep_ident, "    float precise_val = precise_helper(x);");
+    }
+
+    SUBCASE("Capture SPIR-V real PhysicalStorageBuffer detection (DXVK 2.6 boilerplate vs real BDA/RT)") {
+        // 1. DXVK 2.6 boilerplate: OpCapability PhysicalStorageBufferAddresses (5347) + MemoryModel 5348,
+        //    but only standard Uniform/StorageBuffer pointers -> MUST return false (stays in TOUCHED_RANGE).
+        const uint32_t spv_dxvk[] = {
+            0x07230203u, 0x00010500u, 0u, 16u, 0u,
+            (2u << 16) | 17u, 5347u,
+            (3u << 16) | 14u, 5348u, 3u,
+            (4u << 16) | 32u, 2u, 2u, 1u,      // OpTypePointer Uniform
+            (4u << 16) | 32u, 3u, 12u, 1u      // OpTypePointer StorageBuffer
+        };
+        CHECK_FALSE(smrast::capture::spirv_uses_physical_storage_buffer(spv_dxvk, sizeof(spv_dxvk)));
+
+        // 2. Real OpTypePointer PhysicalStorageBuffer (5349) -> MUST return true.
+        const uint32_t spv_psb_ptr[] = {
+            0x07230203u, 0x00010500u, 0u, 16u, 0u,
+            (2u << 16) | 17u, 5347u,
+            (4u << 16) | 32u, 2u, 5349u, 1u
+        };
+        CHECK(smrast::capture::spirv_uses_physical_storage_buffer(spv_psb_ptr, sizeof(spv_psb_ptr)));
+
+        // 3. Real OpTypeForwardPointer PhysicalStorageBuffer (5349) -> MUST return true.
+        const uint32_t spv_fwd_ptr[] = {
+            0x07230203u, 0x00010500u, 0u, 16u, 0u,
+            (3u << 16) | 39u, 2u, 5349u
+        };
+        CHECK(smrast::capture::spirv_uses_physical_storage_buffer(spv_fwd_ptr, sizeof(spv_fwd_ptr)));
+
+        // 4. Real OpConvertUToPtr (120) -> MUST return true.
+        const uint32_t spv_u2ptr[] = {
+            0x07230203u, 0x00010500u, 0u, 16u, 0u,
+            (4u << 16) | 120u, 2u, 3u, 4u
+        };
+        CHECK(smrast::capture::spirv_uses_physical_storage_buffer(spv_u2ptr, sizeof(spv_u2ptr)));
+
+        // 5. RayQueryKHR (4472) and RayTracingKHR (4479) -> MUST return true.
+        const uint32_t spv_rq[] = {
+            0x07230203u, 0x00010500u, 0u, 16u, 0u,
+            (2u << 16) | 17u, 4472u
+        };
+        const uint32_t spv_rt[] = {
+            0x07230203u, 0x00010500u, 0u, 16u, 0u,
+            (2u << 16) | 17u, 4479u
+        };
+        CHECK(smrast::capture::spirv_uses_physical_storage_buffer(spv_rq, sizeof(spv_rq)));
+        CHECK(smrast::capture::spirv_uses_physical_storage_buffer(spv_rt, sizeof(spv_rt)));
     }
 }

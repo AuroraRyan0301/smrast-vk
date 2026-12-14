@@ -257,7 +257,7 @@ void sm_calllog_emit_bind_sparse_mq(uint8_t queue_slot,
                                     const SmClSemOp* waits, uint32_t wait_cnt,
                                     const SmClSemOp* sigs, uint32_t sig_cnt,
                                     uint32_t bind_info_cnt, const VkBindSparseInfo* infos);
-void sm_calllog_harvest_dirty();
+void sm_calllog_harvest_dirty(void* const* cb_keys = nullptr, uint32_t cb_cnt = 0);
 bool sm_calllog_snapshot_cb_ref(void* cb_key, SmClCbRef& out_ref);
 void sm_calllog_emit_cb_refs(const SmClCbRef* refs, uint32_t count);
 bool sm_calllog_serialize_bind_sparse(uint32_t bind_info_cnt, const VkBindSparseInfo* infos, std::vector<uint8_t>& out_pkt);

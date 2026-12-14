@@ -2638,9 +2638,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_QueueSubmit(VkQueue q, uint32_t cnt, co
             {
                 std::lock_guard<std::mutex> lk(dd->submit_mtx);
                 uint64_t ts0 = __builtin_expect(dd->profile_cap, 0) ? layer_now_ns() : 0ull;
-                bool any_cb = false;
-                for (uint32_t i = 0; i < cnt; ++i) if (ps[i].commandBufferCount > 0) { any_cb = true; break; }
-                if (any_cb) sm_calllog_harvest_dirty();
+                std::vector<void*> submit_cbs;
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    if (!ps[i].pCommandBuffers) continue;
+                    for (uint32_t j = 0; j < ps[i].commandBufferCount; ++j) {
+                        submit_cbs.push_back((void*)ps[i].pCommandBuffers[j]);
+                    }
+                }
+                if (!submit_cbs.empty()) sm_calllog_harvest_dirty(submit_cbs.data(), (uint32_t)submit_cbs.size());
                 ts1 = __builtin_expect(dd->profile_cap, 0) ? layer_now_ns() : 0ull;
                 if (__builtin_expect(dd->profile_cap, 0)) {
                     dd->prof_sub_dirty_ns.fetch_add(ts1 - ts0, std::memory_order_relaxed);
@@ -2720,9 +2725,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_QueueSubmit(VkQueue q, uint32_t cnt, co
         }
         std::unique_lock<std::mutex> lk(dd->submit_mtx);
         uint64_t parked_before = dd->stat_parked_submits;
-        bool any_cb = false;
-        for (uint32_t i = 0; i < cnt; ++i) if (ps[i].commandBufferCount > 0) { any_cb = true; break; }
-        if (any_cb) sm_calllog_harvest_dirty();
+        std::vector<void*> submit_cbs;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            if (!ps[i].pCommandBuffers) continue;
+            for (uint32_t j = 0; j < ps[i].commandBufferCount; ++j) {
+                submit_cbs.push_back((void*)ps[i].pCommandBuffers[j]);
+            }
+        }
+        if (!submit_cbs.empty()) sm_calllog_harvest_dirty(submit_cbs.data(), (uint32_t)submit_cbs.size());
         for (uint32_t i = 0; i < cnt; ++i) {
             const VkTimelineSemaphoreSubmitInfo* tsi = nullptr;
             for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(ps[i].pNext); n; n = n->pNext) {
@@ -2775,9 +2785,14 @@ static VkResult do_QueueSubmit2(PFN_vkQueueSubmit2 fn, VkQueue q, uint32_t cnt, 
             {
                 std::lock_guard<std::mutex> lk(dd->submit_mtx);
                 uint64_t ts0 = __builtin_expect(dd->profile_cap, 0) ? layer_now_ns() : 0ull;
-                bool any_cb = false;
-                for (uint32_t i = 0; i < cnt; ++i) if (ps[i].commandBufferInfoCount > 0) { any_cb = true; break; }
-                if (any_cb) sm_calllog_harvest_dirty();
+                std::vector<void*> submit_cbs;
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    if (!ps[i].pCommandBufferInfos) continue;
+                    for (uint32_t j = 0; j < ps[i].commandBufferInfoCount; ++j) {
+                        submit_cbs.push_back((void*)ps[i].pCommandBufferInfos[j].commandBuffer);
+                    }
+                }
+                if (!submit_cbs.empty()) sm_calllog_harvest_dirty(submit_cbs.data(), (uint32_t)submit_cbs.size());
                 ts1 = __builtin_expect(dd->profile_cap, 0) ? layer_now_ns() : 0ull;
                 if (__builtin_expect(dd->profile_cap, 0)) {
                     dd->prof_sub_dirty_ns.fetch_add(ts1 - ts0, std::memory_order_relaxed);
@@ -2842,9 +2857,14 @@ static VkResult do_QueueSubmit2(PFN_vkQueueSubmit2 fn, VkQueue q, uint32_t cnt, 
         }
         std::unique_lock<std::mutex> lk(dd->submit_mtx);
         uint64_t parked_before = dd->stat_parked_submits;
-        bool any_cb = false;
-        for (uint32_t i = 0; i < cnt; ++i) if (ps[i].commandBufferInfoCount > 0) { any_cb = true; break; }
-        if (any_cb) sm_calllog_harvest_dirty();
+        std::vector<void*> submit_cbs;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            if (!ps[i].pCommandBufferInfos) continue;
+            for (uint32_t j = 0; j < ps[i].commandBufferInfoCount; ++j) {
+                submit_cbs.push_back((void*)ps[i].pCommandBufferInfos[j].commandBuffer);
+            }
+        }
+        if (!submit_cbs.empty()) sm_calllog_harvest_dirty(submit_cbs.data(), (uint32_t)submit_cbs.size());
         for (uint32_t i = 0; i < cnt; ++i) {
             DevData::PendingSubmit entry;
             entry.cbs.reserve(ps[i].commandBufferInfoCount);
