@@ -550,6 +550,29 @@ bool decompile_spirv(const std::vector<uint32_t>& spv,
         }
     };
 
+    // P0-1: Isolate named descriptor resource instances (e.g., DXVK HLSL t0/s0/u0/cb0)
+    // at SPIRV-Cross AST level so they can never be shadowed by SmRast wrapper locals.
+    if (!name_prefix) {
+        const spvc_resource_type kIsoRtypes[] = {
+            SPVC_RESOURCE_TYPE_UNIFORM_BUFFER, SPVC_RESOURCE_TYPE_STORAGE_BUFFER,
+            SPVC_RESOURCE_TYPE_STORAGE_IMAGE,  SPVC_RESOURCE_TYPE_SAMPLED_IMAGE,
+            SPVC_RESOURCE_TYPE_SEPARATE_IMAGE, SPVC_RESOURCE_TYPE_SEPARATE_SAMPLERS,
+            SPVC_RESOURCE_TYPE_SUBPASS_INPUT
+        };
+        for (auto rt : kIsoRtypes) {
+            const spvc_reflected_resource* rl = nullptr;
+            size_t rc = 0;
+            spvc_resources_get_resource_list_for_type(res, rt, &rl, &rc);
+            for (size_t i = 0; i < rc; ++i) {
+                const char* cur = spvc_compiler_get_name(comp, rl[i].id);
+                if (cur && cur[0] && strncmp(cur, "sm_", 3) != 0) {
+                    std::string safe = "sm_ur" + std::to_string((int)rt) + "_" + std::to_string(i);
+                    spvc_compiler_set_name(comp, rl[i].id, safe.c_str());
+                }
+            }
+        }
+    }
+
     if (out_push) {
         const spvc_reflected_resource* plist = nullptr;
         size_t pcnt = 0;

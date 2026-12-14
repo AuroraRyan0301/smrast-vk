@@ -1,0 +1,106 @@
+#pragma once
+#include <vulkan/vulkan.h>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <unordered_map>
+#include <utility>
+
+namespace smrast::replay {
+
+inline uint32_t select_replay_alloc_mti(const VkPhysicalDeviceMemoryProperties& mp,
+                                        uint32_t rec_mti, uint32_t hv, uint64_t sz,
+                                        bool& out_cross_heap) {
+    out_cross_heap = false;
+    auto find_mt = [&](VkMemoryPropertyFlags req) -> uint32_t {
+        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+            if ((mp.memoryTypes[i].propertyFlags & req) == req) return i;
+        }
+        return 0u;
+    };
+    auto find_sysram_hv = [&]() -> uint32_t {
+        const VkMemoryPropertyFlags req = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+            const auto f = mp.memoryTypes[i].propertyFlags;
+            if ((f & req) == req && !(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return i;
+        }
+        return find_mt(req);
+    };
+    const bool mti_ok = (rec_mti < mp.memoryTypeCount) &&
+        (hv ? ((mp.memoryTypes[rec_mti].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0)
+            : ((mp.memoryTypes[rec_mti].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0));
+    uint32_t use_mti = mti_ok ? rec_mti :
+        (hv ? find_sysram_hv() : find_mt(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+    if (hv && use_mti < mp.memoryTypeCount) {
+        const auto flags = mp.memoryTypes[use_mti].propertyFlags;
+        const uint32_t hi = mp.memoryTypes[use_mti].heapIndex;
+        const uint64_t hsz = (hi < mp.memoryHeapCount) ? mp.memoryHeaps[hi].size : 0ull;
+        // Guard tiny BAR1 (e.g., 246 MiB on RTX A400): avoid putting large host-visible slabs into BAR1.
+        if ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && hsz > 0ull && hsz <= (512ull << 20) && sz >= (hsz / 4ull)) {
+            uint32_t sys_mti = find_sysram_hv();
+            if (sys_mti < mp.memoryTypeCount && sys_mti != use_mti) {
+                use_mti = sys_mti;
+            }
+        }
+    }
+    if (use_mti != rec_mti) out_cross_heap = true;
+    return use_mti;
+}
+
+inline bool oca_range_overlaps(const std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>>& live,
+                               uint64_t addr, uint64_t sz) {
+    if (addr == 0ull || sz == 0ull) return false;
+    const uint64_t end = (UINT64_MAX - addr < sz) ? UINT64_MAX : (addr + sz);
+    for (const auto& kv : live) {
+        const uint64_t a0 = kv.second.first;
+        const uint64_t s0 = kv.second.second;
+        if (a0 == 0ull || s0 == 0ull) continue;
+        const uint64_t e0 = (UINT64_MAX - a0 < s0) ? UINT64_MAX : (a0 + s0);
+        if (addr < e0 && a0 < end) return true;
+    }
+    return false;
+}
+
+inline uint64_t replay_bounded_wait_timeout_ns() {
+    uint64_t timeout_ns = 10000000000ull; // 10s fail-closed default
+    if (const char* env = std::getenv("SMRAST_WAIT_TIMEOUT_NS")) {
+        unsigned long long v = std::strtoull(env, nullptr, 10);
+        if (v > 0ull) timeout_ns = (uint64_t)v;
+    }
+    return timeout_ns;
+}
+
+inline VkResult wait_timeline_sem_bounded(PFN_vkWaitSemaphores wait_fn, VkDevice dev,
+                                          VkSemaphore sem, uint64_t val,
+                                          bool& sync_faulted, bool& device_lost,
+                                          uint64_t& stat_submit_fail, const char* tag) {
+    if (device_lost) return VK_ERROR_DEVICE_LOST;
+    if (!wait_fn || !sem || val == 0ull) return VK_SUCCESS;
+    const uint64_t timeout_ns = replay_bounded_wait_timeout_ns();
+    VkSemaphoreWaitInfo swi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &sem, &val};
+    VkResult wr = wait_fn(dev, &swi, timeout_ns);
+    if (wr != VK_SUCCESS) {
+        stat_submit_fail++;
+        sync_faulted = true;
+        std::fprintf(stderr, "[replay] ERROR: %s WaitSemaphores r=%d (val=%llu timeout_ns=%llu)\n",
+                     tag ? tag : "upload", (int)wr, (unsigned long long)val, (unsigned long long)timeout_ns);
+        if (wr == VK_ERROR_DEVICE_LOST || wr == VK_TIMEOUT) device_lost = true;
+    }
+    return wr;
+}
+
+
+enum class PlacedImageBindDecision : uint8_t {
+    DirectBind = 0,
+    IsolatedDedicatedFallback = 1,
+    StrictAliasBroken = 2,
+};
+
+inline PlacedImageBindDecision classify_placed_image_bind(bool force_ded, bool ok_sz, bool ok_al, bool ok_mt,
+                                                          bool overlap, bool strict_replay) {
+    if (!force_ded && ok_sz && ok_al && ok_mt) return PlacedImageBindDecision::DirectBind;
+    if (!force_ded && overlap && strict_replay) return PlacedImageBindDecision::StrictAliasBroken;
+    return PlacedImageBindDecision::IsolatedDedicatedFallback;
+}
+
+} // namespace smrast::replay

@@ -30,6 +30,7 @@
 #include "smrast/replay/bda_relocator.h"
 #include "smrast/replay/image_layout_tracker.h"
 #include "smrast/replay/checkpoint.h"
+#include "smrast/replay/alloc_policy.h"
 #include "smrast/asset/smas02_reader.h"
 #include "smrast/asset/resolver_context.h"
 
@@ -4518,5 +4519,80 @@ TEST_CASE("Round 3 P0/P1 regression gates: R3-07, R3-09, R3-13, R3-14, R3-16, re
         };
         CHECK(smrast::capture::spirv_uses_physical_storage_buffer(spv_rq, sizeof(spv_rq)));
         CHECK(smrast::capture::spirv_uses_physical_storage_buffer(spv_rt, sizeof(spv_rt)));
+    }
+
+    SUBCASE("P0-2 Cross-GPU mti remapping, OCA overlap guard, and bounded WaitSemaphores") {
+        // Construct RTX A400 memory property table:
+        // heap0=4094MiB DEV, heap1=192GiB SYS, heap2=246MiB BAR1 DEV
+        // type0=SYS(0x0), type1=DEV(0x1), type2=DEV(0x1), type3=SYS_HV_COH(0x6), type4=SYS_HV_COH_CAC(0xe), type5=BAR1_DEV_HV(0x7)
+        VkPhysicalDeviceMemoryProperties mp{};
+        mp.memoryHeapCount = 3;
+        mp.memoryHeaps[0] = {4094ull << 20, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+        mp.memoryHeaps[1] = {192482ull << 20, 0u};
+        mp.memoryHeaps[2] = {246ull << 20, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+        mp.memoryTypeCount = 6;
+        mp.memoryTypes[0] = {0u, 1u};
+        mp.memoryTypes[1] = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0u};
+        mp.memoryTypes[2] = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0u};
+        mp.memoryTypes[3] = {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1u};
+        mp.memoryTypes[4] = {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 1u};
+        mp.memoryTypes[5] = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 2u};
+
+        bool cross = false;
+        // 6000D type[2] (HV|COH) on A400 hits DEV-only type[2] -> must remap to SysRAM HV|COH type[3]
+        uint32_t m_hv = smrast::replay::select_replay_alloc_mti(mp, 2u, 1u, 64ull << 20, cross);
+        CHECK_EQ(m_hv, 3u);
+        CHECK(cross);
+
+        // Large 64MiB HV slab on A400 tiny 246MiB BAR1 type[5] -> must redirect to SysRAM type[3]
+        uint32_t m_bar1_big = smrast::replay::select_replay_alloc_mti(mp, 5u, 1u, 64ull << 20, cross);
+        CHECK_EQ(m_bar1_big, 3u);
+        CHECK(cross);
+
+        // Small 4MiB HV slab on BAR1 type[5] -> stays on type[5]
+        uint32_t m_bar1_small = smrast::replay::select_replay_alloc_mti(mp, 5u, 1u, 4ull << 20, cross);
+        CHECK_EQ(m_bar1_small, 5u);
+        CHECK_FALSE(cross);
+
+        // DEV type[1] -> stays on type[1]
+        uint32_t m_dev = smrast::replay::select_replay_alloc_mti(mp, 1u, 0u, 16ull << 20, cross);
+        CHECK_EQ(m_dev, 1u);
+        CHECK_FALSE(cross);
+
+        // OCA range overlap detection
+        std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> live;
+        live[1] = {0xe000000000ull, 0x400000ull};
+        CHECK(smrast::replay::oca_range_overlaps(live, 0xe000200000ull, 0x400000ull));
+        CHECK_FALSE(smrast::replay::oca_range_overlaps(live, 0xe000400000ull, 0x400000ull));
+        CHECK_FALSE(smrast::replay::oca_range_overlaps(live, 0ull, 0x400000ull));
+
+        // Bounded WaitSemaphores fail-closed on VK_TIMEOUT (never passes UINT64_MAX)
+        bool sync_faulted = false, dev_lost = false;
+        uint64_t submit_fail = 0ull;
+        auto fake_wait = [](VkDevice, const VkSemaphoreWaitInfo*, uint64_t timeout) -> VkResult {
+            return (timeout < UINT64_MAX) ? VK_TIMEOUT : VK_SUCCESS;
+        };
+        VkResult wr = smrast::replay::wait_timeline_sem_bounded(
+            fake_wait, VK_NULL_HANDLE, reinterpret_cast<VkSemaphore>(0x1234ull),
+            42ull, sync_faulted, dev_lost, submit_fail, "unit_test_timeout");
+        CHECK_EQ(wr, VK_TIMEOUT);
+        CHECK(sync_faulted);
+        CHECK(dev_lost);
+        CHECK_EQ(submit_fail, 1ull);
+    }
+
+    SUBCASE("P0-3 Cross-arch placed-image fallback & strict alias-break policy") {
+        using smrast::replay::PlacedImageBindDecision;
+        using smrast::replay::classify_placed_image_bind;
+        CHECK(classify_placed_image_bind(false, true, true, true, false, true) == PlacedImageBindDecision::DirectBind);
+        CHECK(classify_placed_image_bind(false, true, true, true, true, true) == PlacedImageBindDecision::DirectBind);
+        // Non-overlapping cross-arch size/alignment delta -> lossless isolated dedicated fallback even under strict_replay
+        CHECK(classify_placed_image_bind(false, false, true, true, false, true) == PlacedImageBindDecision::IsolatedDedicatedFallback);
+        CHECK(classify_placed_image_bind(false, true, false, true, false, true) == PlacedImageBindDecision::IsolatedDedicatedFallback);
+        // Overlapping live placed alias broken by cross-arch size/align/mti mismatch -> fail-closed under strict_replay
+        CHECK(classify_placed_image_bind(false, false, true, true, true, true) == PlacedImageBindDecision::StrictAliasBroken);
+        CHECK(classify_placed_image_bind(false, true, true, false, true, true) == PlacedImageBindDecision::StrictAliasBroken);
+        // Non-strict mode still degrades to isolated fallback
+        CHECK(classify_placed_image_bind(false, false, true, true, true, false) == PlacedImageBindDecision::IsolatedDedicatedFallback);
     }
 }

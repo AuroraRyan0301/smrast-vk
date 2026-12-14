@@ -21,6 +21,7 @@
 #include "smrast/replay/zstd_pool.h"
 #include "smrast/replay/image_io.h"
 #include "smrast/replay/vk_device_ctx.h"
+#include "smrast/replay/alloc_policy.h"
 #include "smrast/replay/trace_verify.h"
 #include "smrast/replay/resource_version.h"
 #include "smrast/replay/bda_relocator.h"
@@ -315,6 +316,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     uint64_t stat_img_fit_align = 0;
     uint64_t stat_img_fit_mti = 0;
     uint64_t stat_img_bind_fail = 0;
+    uint64_t stat_img_alias_broken = 0;
     uint64_t stat_iview_fail = 0;
     uint64_t stat_bview_fail = 0;
     uint64_t stat_samp_fail = 0;
@@ -888,6 +890,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     std::unordered_map<uint64_t, VkDeviceSize> mem_sizes;
     std::unordered_map<uint64_t, uint32_t> mem_mtis;
     std::unordered_set<uint64_t> mem_is_ded_img;
+    std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> live_oca_ranges;
     std::unordered_map<uint64_t, VkBuffer> bufs;
     std::unordered_map<uint64_t, VkDeviceSize> buf_sizes;
     std::unordered_map<uint64_t, VkImage> imgs;
@@ -1164,6 +1167,11 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
             mq_free[3].push_back(std::move(ms));
             return std::nullopt;
         }
+    }
+
+    VkResult wait_upload_ticket_bounded(uint64_t ticket_val, const char* tag) {
+        return wait_timeline_sem_bounded(WaitSemaphores, dev, upload_sem, ticket_val,
+                                         sync_faulted, device_lost, stat_submit_fail, tag);
     }
 
     void retire_slot(size_t s);

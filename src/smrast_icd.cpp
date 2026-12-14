@@ -3045,6 +3045,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_AllocateMemory(VkDevice d, const VkMemo
         afi.flags |= VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
         use_afi = true;
     }
+    // P0-2: Dedicated images and non-capture non-OCA replay allocations MUST NOT carry CAPTURE_REPLAY_BIT,
+    // otherwise stripping dai for linear_aliased images causes NVIDIA to place them in the 0xe000000000+ CR
+    // aperture, colliding with subsequent OCA allocs and poisoning heap0 >=16MB allocations to r=-2!
+    if (!use_oca && (dai_was_image || !g_sm_calllog_enabled) &&
+        (afi.flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT)) {
+        afi.flags &= ~VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
+        if (afi.flags == 0u && afi.deviceMask == 0u) use_afi = false;
+    }
     if (has_bda && !use_dai && mai.allocationSize > 0 && (mai.allocationSize & 0xFFFFULL) != 0) {
         mai.allocationSize = (mai.allocationSize + 0xFFFFULL) & ~0xFFFFULL;
     }
