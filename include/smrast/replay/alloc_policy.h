@@ -133,4 +133,26 @@ inline void accumulate_ds_hazard(const DsBindEpoch& st, VkDescriptorSet cur_live
     }
 }
 
+
+// P1-4: When an SW ICD image is already backed by private SmRast-owned memory
+// (linear_aliased or spatial-packed MSAA4, where sm_BindImageMemory ignores caller (mem, off)),
+// report the original image's size/alignment/memoryTypeBits unioned with all DEVICE_LOCAL types
+// so apps and replay never fail ok_sz/ok_mt and allocate wasted dedicated fallback slabs.
+inline void adjust_private_image_mem_reqs(const VkPhysicalDeviceMemoryProperties& mem_props,
+                                          const VkMemoryRequirements& orig_mr,
+                                          VkMemoryRequirements& mr) noexcept {
+    if (orig_mr.size > 0u) {
+        mr.size = orig_mr.size;
+        mr.alignment = orig_mr.alignment;
+        mr.memoryTypeBits |= orig_mr.memoryTypeBits;
+    }
+    uint32_t dl_bits = 0u;
+    for (uint32_t ti = 0u; ti < mem_props.memoryTypeCount && ti < 32u; ++ti) {
+        if ((mem_props.memoryTypes[ti].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0u) {
+            dl_bits |= (1u << ti);
+        }
+    }
+    mr.memoryTypeBits |= dl_bits;
+}
+
 } // namespace smrast::replay

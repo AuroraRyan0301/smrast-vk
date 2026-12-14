@@ -32,6 +32,7 @@
 #include "smrast/replay/checkpoint.h"
 #include "smrast/replay/alloc_policy.h"
 #include "smrast/replay/zstd_pool.h"
+#include "smrast/backend_cb_filter.h"
 #include "smrast/asset/smas02_reader.h"
 #include "smrast/asset/resolver_context.h"
 
@@ -4666,4 +4667,101 @@ TEST_CASE("Round 3 P0/P1 regression gates: R3-07, R3-09, R3-13, R3-14, R3-16, re
     unlink(zst_path.c_str());
     rmdir(dir.c_str());
 }
+
+    SUBCASE("P1-3 BackendCbFilterState bind dedup and barrier coalescing") {
+        smrast::BackendCbFilterState flt;
+        VkPipeline p1 = reinterpret_cast<VkPipeline>(0x101ull);
+        VkPipeline p2 = reinterpret_cast<VkPipeline>(0x102ull);
+        VkPipelineLayout l1 = reinterpret_cast<VkPipelineLayout>(0x201ull);
+        VkPipelineLayout l2 = reinterpret_cast<VkPipelineLayout>(0x202ull);
+        VkDescriptorSet d0 = reinterpret_cast<VkDescriptorSet>(0x301ull);
+        VkDescriptorSet d1 = reinterpret_cast<VkDescriptorSet>(0x302ull);
+
+        // 1. Pipeline bind dedup
+        CHECK(flt.should_emit_bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, p1));
+        CHECK_FALSE(flt.should_emit_bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, p1));
+        CHECK(flt.should_emit_bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, p2));
+        CHECK_EQ(flt.pipe_elided, 1ull);
+
+        // 2. DS bind dedup, layout disturbance, dynOff non-dedup, push constants/descriptors
+        CHECK(flt.should_emit_bind_ds(VK_PIPELINE_BIND_POINT_COMPUTE, l1, 0u, 1u, &d0, 0u));
+        CHECK_FALSE(flt.should_emit_bind_ds(VK_PIPELINE_BIND_POINT_COMPUTE, l1, 0u, 1u, &d0, 0u));
+        CHECK(flt.should_emit_bind_ds(VK_PIPELINE_BIND_POINT_COMPUTE, l1, 1u, 1u, &d1, 0u));
+        CHECK_FALSE(flt.should_emit_bind_ds(VK_PIPELINE_BIND_POINT_COMPUTE, l1, 0u, 1u, &d0, 0u));
+        // Layout change must emit even for same DS handle and disturb set 1
+        CHECK(flt.should_emit_bind_ds(VK_PIPELINE_BIND_POINT_COMPUTE, l2, 0u, 1u, &d0, 0u));
+        CHECK(flt.should_emit_bind_ds(VK_PIPELINE_BIND_POINT_COMPUTE, l2, 1u, 1u, &d1, 0u));
+        // Dynamic offset must never skip and invalidates cached slot
+        CHECK(flt.should_emit_bind_ds(VK_PIPELINE_BIND_POINT_COMPUTE, l2, 0u, 1u, &d0, 1u));
+        CHECK(flt.should_emit_bind_ds(VK_PIPELINE_BIND_POINT_COMPUTE, l2, 0u, 1u, &d0, 0u));
+        // Push constants with incompatible layout disturbs DS
+        flt.on_push_constants(l1);
+        CHECK(flt.should_emit_bind_ds(VK_PIPELINE_BIND_POINT_COMPUTE, l2, 0u, 1u, &d0, 0u));
+        // Push descriptor invalidates target set only
+        flt.on_push_descriptor_set(VK_PIPELINE_BIND_POINT_COMPUTE, l2, 0u);
+        CHECK(flt.should_emit_bind_ds(VK_PIPELINE_BIND_POINT_COMPUTE, l2, 0u, 1u, &d0, 0u));
+        // NVX CUDA launch invalidates both pipeline and DS
+        flt.on_cu_launch();
+        CHECK(flt.should_emit_bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, p2));
+        CHECK(flt.should_emit_bind_ds(VK_PIPELINE_BIND_POINT_COMPUTE, l2, 0u, 1u, &d0, 0u));
+        CHECK_EQ(flt.ds_elided, 2ull);
+
+        // 3. Consecutive barrier coalescing across binds + merge into image barrier + flush
+        struct EmittedBar {
+            VkPipelineStageFlags ss, ds;
+            VkAccessFlags sa, da;
+            uint32_t mbc, ibc;
+        };
+        std::vector<EmittedBar> emitted;
+        auto emit_cb = [&](VkPipelineStageFlags ss, VkPipelineStageFlags ds, VkDependencyFlags,
+                           uint32_t mbc, const VkMemoryBarrier* mbs,
+                           uint32_t, const VkBufferMemoryBarrier*,
+                           uint32_t ibc, const VkImageMemoryBarrier*) {
+            emitted.push_back({ss, ds, mbc ? mbs[0].srcAccessMask : 0u, mbc ? mbs[0].dstAccessMask : 0u, mbc, ibc});
+        };
+        VkMemoryBarrier mb1{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
+        VkMemoryBarrier mb2{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT};
+        flt.on_pipeline_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u, &mb1, 0u, nullptr, 0u, nullptr, emit_cb);
+        flt.on_pipeline_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0u, 1u, &mb2, 0u, nullptr, 0u, nullptr, emit_cb);
+        CHECK_EQ(emitted.size(), 0u);
+        flt.flush_barrier(emit_cb);
+        CHECK_EQ(emitted.size(), 1u);
+        CHECK_EQ(emitted[0].ss, (VkPipelineStageFlags)(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT));
+        CHECK_EQ(emitted[0].ds, (VkPipelineStageFlags)(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT));
+        CHECK_EQ(emitted[0].sa, (VkAccessFlags)(VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT));
+        CHECK_EQ(emitted[0].da, (VkAccessFlags)(VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT));
+        CHECK_EQ(flt.bar_elided, 1ull);
+
+        // Pending memory barrier merges directly into subsequent image barrier
+        VkImageMemoryBarrier imb{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0u, VK_ACCESS_TRANSFER_READ_BIT,
+                                 VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0u, 0u, VK_NULL_HANDLE, {}};
+        flt.on_pipeline_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u, &mb1, 0u, nullptr, 0u, nullptr, emit_cb);
+        flt.on_pipeline_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &imb, emit_cb);
+        CHECK_EQ(emitted.size(), 2u);
+        CHECK_EQ(emitted[1].mbc, 1u);
+        CHECK_EQ(emitted[1].ibc, 1u);
+        CHECK_EQ(emitted[1].ds, (VkPipelineStageFlags)(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT));
+        CHECK_EQ(flt.bar_elided, 2ull);
+        CHECK_FALSE(flt.pend_bar_active);
+    }
+
+    SUBCASE("P1-4 Private-memory SW image GetImageMemoryRequirements preserves original size/mti") {
+        VkPhysicalDeviceMemoryProperties mp{};
+        mp.memoryTypeCount = 6u;
+        mp.memoryTypes[0].propertyFlags = 0u;
+        mp.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        mp.memoryTypes[2].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        mp.memoryTypes[3].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        mp.memoryTypes[4].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        mp.memoryTypes[5].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+        VkMemoryRequirements orig_mr{4096u * 1024u, 65536u, (1u << 2u)}; // Ampere OPTIMAL image on type[2]
+        VkMemoryRequirements cur_mr{16384u * 1024u, 256u, (1u << 1u) | (1u << 3u)}; // SW 4x MSAA / linear-aliased
+        smrast::replay::adjust_private_image_mem_reqs(mp, orig_mr, cur_mr);
+        CHECK_EQ(cur_mr.size, orig_mr.size);
+        CHECK_EQ(cur_mr.alignment, orig_mr.alignment);
+        CHECK((cur_mr.memoryTypeBits & (1u << 1u)) != 0u);
+        CHECK((cur_mr.memoryTypeBits & (1u << 2u)) != 0u);
+        CHECK((cur_mr.memoryTypeBits & (1u << 5u)) != 0u);
+    }
 }

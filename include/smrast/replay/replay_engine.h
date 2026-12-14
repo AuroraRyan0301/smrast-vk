@@ -203,6 +203,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     uint8_t cur_rec_mq_lane = 0u;
     uint64_t cur_rec_mq_target_val = 0ull;
     std::vector<uint64_t> scratch_mutated_ds;
+    std::vector<uint8_t> scratch_reloc_buf;
     void resolve_ds_hazards(const std::vector<uint64_t>& mutated_ds);
     struct CoalescedMqSub {
         std::vector<VkSemaphoreSubmitInfo> w_infos;

@@ -73,6 +73,7 @@ SmConfig sm_config_load_from_env() {
     c.dump_config    = env_present("SMRAST_DUMP_CONFIG");
     c.debug_caps     = env_present("SMRAST_DEBUG_CAPS");
     c.debug_dispatch = env_present("SMRAST_DEBUG_DISPATCH");
+    c.debug_cb_filter = env_present("SMRAST_DEBUG_CB_FILTER");
     c.prof           = env_present("SMRAST_PROF");
     c.diag           = env_present("SMRAST_DIAG");
     c.cpu_prof       = env_present("SMRAST_CPU_PROF");
@@ -186,6 +187,7 @@ SmConfig sm_config_load_from_env() {
     c.no_pf_msaa2             = env_present("SMRAST_NO_PF_MSAA2");
     c.no_quad_tighten         = env_present("SMRAST_NO_QUAD_TIGHTEN");
     c.no_rg_barrier_elide     = env_present("SMRAST_NO_RG_BARRIER_ELIDE");
+    c.no_cb_filter            = env_present("SMRAST_NO_CB_FILTER");
     c.no_ring_copy_pass       = env_present("SMRAST_NO_RING_COPY_PASS");
     c.no_ro_painter           = env_present("SMRAST_NO_RO_PAINTER");
     c.no_rp_reorder           = env_present("SMRAST_NO_RP_REORDER");

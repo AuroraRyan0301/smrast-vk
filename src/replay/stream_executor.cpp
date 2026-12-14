@@ -2622,10 +2622,10 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                                     const uint8_t* final_src = apply_span_to_shadow(mid, sp.off, payload + p_off, sp.len, nullptr);
                                     if (can_direct) {
                                         if (bda_reloc.has_any()) {
-                                            std::vector<uint8_t> tmp(final_src, final_src + sp.len);
-                                            relocate_bda_bytes(tmp.data(), sp.len);
-                                            patch_sbt_handles(tmp.data(), sp.len);
-                                            std::memcpy(pit->second + sp.off, tmp.data(), sp.len);
+                                            scratch_reloc_buf.assign(final_src, final_src + sp.len);
+                                            relocate_bda_bytes(scratch_reloc_buf.data(), sp.len);
+                                            patch_sbt_handles(scratch_reloc_buf.data(), sp.len);
+                                            std::memcpy(pit->second + sp.off, scratch_reloc_buf.data(), sp.len);
                                         } else {
                                             std::memcpy(pit->second + sp.off, final_src, sp.len);
                                         }

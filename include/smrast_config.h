@@ -57,6 +57,7 @@ struct SmConfig {
     bool        dump_config = false;  // SMRAST_DUMP_CONFIG
     bool        debug_caps = false;   // SMRAST_DEBUG_CAPS
     bool        debug_dispatch = false; // SMRAST_DEBUG_DISPATCH
+    bool        debug_cb_filter = false; // SMRAST_DEBUG_CB_FILTER
     bool        prof = false;         // SMRAST_PROF
     bool        diag = false;         // SMRAST_DIAG
     bool        cpu_prof = false;     // SMRAST_CPU_PROF
@@ -185,6 +186,7 @@ struct SmConfig {
     bool        no_pf_msaa2 = false;              // SMRAST_NO_PF_MSAA2
     bool        no_quad_tighten = false;          // SMRAST_NO_QUAD_TIGHTEN
     bool        no_rg_barrier_elide = false;      // SMRAST_NO_RG_BARRIER_ELIDE
+    bool        no_cb_filter = false;             // SMRAST_NO_CB_FILTER
     bool        no_ring_copy_pass = false;        // SMRAST_NO_RING_COPY_PASS
     bool        no_ro_painter = false;            // SMRAST_NO_RO_PAINTER
     bool        no_rp_reorder = false;            // SMRAST_NO_RP_REORDER
