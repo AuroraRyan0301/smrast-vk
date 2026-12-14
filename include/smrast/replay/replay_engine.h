@@ -145,6 +145,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     std::vector<MqExecSlot> mq_free[4];
     std::deque<MqExecSlot> mq_inflight[4];
     std::unordered_map<uint64_t, VkSemaphore> sems;
+    std::unordered_set<uint64_t> bin_sem_gpu_signaled;
     uint64_t stat_mq_submits = 0;
 
     // Inline zero-VA-shift GPU updates (vkCmdUpdateBuffer) for zero-stall HOST_VISIBLE updates
@@ -1290,6 +1291,9 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     bool record_cb_blob_into(VkCommandBuffer cb, const std::vector<uint8_t>& bin, bool do_preamble);
 
     void replay_cb_blob(const std::vector<uint8_t>& bin);
+
+    void signal_binary_sem_gpu(uint64_t sem_id, uint8_t lane);
+    void consume_binary_sems_gpu(const std::vector<uint64_t>& sem_ids, uint8_t lane);
 
     void submit_mq_batch(uint8_t qslot,
                          const std::vector<SmClSemOpV2>& waits,

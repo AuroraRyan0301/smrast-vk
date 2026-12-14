@@ -2787,6 +2787,38 @@ TEST_CASE("Runtime MQ Reorderer, Incremental O(log N) DAG Tracker & Interval WAR
         CHECK_EQ(dag.unresolved_count(), 0u);
     }
 
+    SUBCASE("IncrementalDagTracker tracks WSI binary semaphore acquire/submit/present lifecycle") {
+        IncrementalDagTracker dag;
+        dag.on_create_semaphore(0xB10ull, false, 0ull); // acquire binary sem
+        dag.on_create_semaphore(0xB20ull, false, 0ull); // render-finished binary sem
+
+        // Submit waits on WSI acquire sem BEFORE acquire is processed -> unresolved
+        dag.on_submit(0u, 1ull, {{0xB10ull, 0ull, 0ull, 0u}}, {{0xB20ull, 0ull, 0ull, 0u}});
+        CHECK_EQ(dag.lane_resolved(0u), 0ull);
+        CHECK_EQ(dag.unresolved_count(), 1u);
+
+        // ACQUIRE_SYNC signals 0xB10 -> resolves submit 1 and propagates signal to 0xB20
+        dag.on_binary_signal(0xB10ull);
+        CHECK_EQ(dag.lane_resolved(0u), 1ull);
+        CHECK_EQ(dag.unresolved_count(), 0u);
+
+        // PRESENT_SYNC consumes 0xB20; next frame reuses 0xB10/0xB20 cleanly
+        dag.on_binary_consume(0xB20ull);
+        dag.on_binary_signal(0xB10ull);
+        dag.on_submit(0u, 2ull, {{0xB10ull, 0ull, 0ull, 0u}}, {{0xB20ull, 0ull, 0ull, 0u}});
+        CHECK_EQ(dag.lane_resolved(0u), 2ull);
+        CHECK_EQ(dag.unresolved_count(), 0u);
+
+        // Consuming 0xB20 then waiting on it again must block until signaled
+        dag.on_binary_consume(0xB20ull);
+        dag.on_submit(0u, 3ull, {{0xB20ull, 0ull, 0ull, 0u}}, {});
+        CHECK_EQ(dag.lane_resolved(0u), 2ull);
+        CHECK_EQ(dag.unresolved_count(), 1u);
+        dag.on_binary_signal(0xB20ull);
+        CHECK_EQ(dag.lane_resolved(0u), 3ull);
+        CHECK_EQ(dag.unresolved_count(), 0u);
+    }
+
     SUBCASE("IntervalHazardTracker distinguishes disjoint vs overlapping WAR intervals & retires cleanly") {
         IntervalHazardTracker hz;
         hz.record_read(0x1000ull, 0ull, 4096ull, 0u, 5ull);

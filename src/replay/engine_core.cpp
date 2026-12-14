@@ -552,22 +552,23 @@ void VkReplayEngine::ensure_lazy_retire_for_hazard() {
 }
 
 void VkReplayEngine::exec_destroys(DeferredDestroys& d) {
-    if (DestroyBuffer) for (auto h : d.bufs) if (h) DestroyBuffer(dev, h, nullptr);
-    if (DestroyImage) for (auto h : d.imgs) if (h) DestroyImage(dev, h, nullptr);
-    if (DestroyImageView) for (auto h : d.iviews) if (h) DestroyImageView(dev, h, nullptr);
-    if (DestroyBufferView) for (auto h : d.bviews) if (h) DestroyBufferView(dev, h, nullptr);
-    if (DestroySampler) for (auto h : d.samps) if (h) DestroySampler(dev, h, nullptr);
-    if (DestroyPipeline) for (auto h : d.pipes) if (h) DestroyPipeline(dev, h, nullptr);
-    if (DestroyDescriptorSetLayout) for (auto h : d.dsls) if (h) DestroyDescriptorSetLayout(dev, h, nullptr);
-    if (DestroyFramebuffer) for (auto h : d.fbs) if (h) DestroyFramebuffer(dev, h, nullptr);
-    if (DestroyQueryPool) for (auto h : d.qpools) if (h) DestroyQueryPool(dev, h, nullptr);
-    if (DestroySemaphore) for (auto h : d.sems) if (h) DestroySemaphore(dev, h, nullptr);
+    // Destroy dependent objects (AS/Micromap/views/FBs) BEFORE backing buffers/images/memory!
 #ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
     if (DestroyAccelerationStructureKHR) for (auto h : d.asses) if (h) DestroyAccelerationStructureKHR(dev, h, nullptr);
 #endif
 #ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
     if (DestroyMicromapEXT) for (auto h : d.micromaps) if (h) DestroyMicromapEXT(dev, h, nullptr);
 #endif
+    if (DestroyFramebuffer) for (auto h : d.fbs) if (h) DestroyFramebuffer(dev, h, nullptr);
+    if (DestroyImageView) for (auto h : d.iviews) if (h) DestroyImageView(dev, h, nullptr);
+    if (DestroyBufferView) for (auto h : d.bviews) if (h) DestroyBufferView(dev, h, nullptr);
+    if (DestroyBuffer) for (auto h : d.bufs) if (h) DestroyBuffer(dev, h, nullptr);
+    if (DestroyImage) for (auto h : d.imgs) if (h) DestroyImage(dev, h, nullptr);
+    if (DestroySampler) for (auto h : d.samps) if (h) DestroySampler(dev, h, nullptr);
+    if (DestroyPipeline) for (auto h : d.pipes) if (h) DestroyPipeline(dev, h, nullptr);
+    if (DestroyDescriptorSetLayout) for (auto h : d.dsls) if (h) DestroyDescriptorSetLayout(dev, h, nullptr);
+    if (DestroyQueryPool) for (auto h : d.qpools) if (h) DestroyQueryPool(dev, h, nullptr);
+    if (DestroySemaphore) for (auto h : d.sems) if (h) DestroySemaphore(dev, h, nullptr);
     for (const auto& mp : d.mems) {
         if (mp.first) {
             if (mp.second && UnmapMemory) UnmapMemory(dev, mp.first);
@@ -1537,9 +1538,19 @@ bool VkReplayEngine::ensure_slot_buf(ReadbackSlot& s, VkDeviceSize bytes) {
     if (CreateBuffer(dev, &bci, nullptr, &new_buf) != VK_SUCCESS) return false;
     VkMemoryRequirements mr{};
     GetBufferMemoryRequirements(dev, new_buf, &mr);
-    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size,
-        find_mem_type_readback(mr.memoryTypeBits)};
-    if (AllocateMemory(dev, &mai, nullptr, &new_mem) != VK_SUCCESS) {
+    uint32_t rb_mti = find_mem_type_readback(mr.memoryTypeBits);
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, rb_mti};
+    VkResult ar = AllocateMemory(dev, &mai, nullptr, &new_mem);
+    if (ar != VK_SUCCESS) {
+        uint32_t fb_mti = find_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (fb_mti != rb_mti && fb_mti < mem_props.memoryTypeCount) {
+            mai.memoryTypeIndex = fb_mti;
+            ar = AllocateMemory(dev, &mai, nullptr, &new_mem);
+        }
+    }
+    if (ar != VK_SUCCESS) {
+        fprintf(stderr, "[replay] ERROR: ensure_slot_buf AllocateMemory sz=%llu mti=%u failed r=%d\n",
+                (unsigned long long)mr.size, mai.memoryTypeIndex, (int)ar);
         if (DestroyBuffer) DestroyBuffer(dev, new_buf, nullptr);
         return false;
     }
@@ -1878,6 +1889,71 @@ VkImageAspectFlags VkReplayEngine::tap_full_aspect(VkFormat fmt, bool is_depth) 
     return VK_IMAGE_ASPECT_DEPTH_BIT;
 }
 
+void VkReplayEngine::signal_binary_sem_gpu(uint64_t sem_id, uint8_t lane) {
+    if (device_lost || sem_id == 0ull || bin_sem_gpu_signaled.count(sem_id) != 0u) return;
+    VkSemaphore s = lookup(sems, sem_id);
+    if (!s) return;
+    uint8_t l = (lane < 3u) ? lane : 0u;
+    VkResult sr = VK_SUCCESS;
+    if (QueueSubmit2) {
+        VkSemaphoreSubmitInfo ssi{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, s, 0ull, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0u};
+        VkSubmitInfo2 si2{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0u, 0u, nullptr, 0u, nullptr, 1u, &ssi};
+        sr = QueueSubmit2(q_slots[l], 1u, &si2, VK_NULL_HANDLE);
+    } else if (QueueSubmit) {
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.signalSemaphoreCount = 1u;
+        si.pSignalSemaphores = &s;
+        sr = QueueSubmit(q_slots[l], 1u, &si, VK_NULL_HANDLE);
+    }
+    if (sr == VK_SUCCESS) {
+        bin_sem_gpu_signaled.insert(sem_id);
+    } else {
+        stat_submit_fail++;
+        if (sr == VK_ERROR_DEVICE_LOST) device_lost = true;
+    }
+}
+
+void VkReplayEngine::consume_binary_sems_gpu(const std::vector<uint64_t>& sem_ids, uint8_t lane) {
+    if (device_lost || sem_ids.empty()) return;
+    std::vector<uint64_t> active_ids;
+    std::vector<VkSemaphore> active_sems;
+    active_ids.reserve(sem_ids.size());
+    active_sems.reserve(sem_ids.size());
+    for (uint64_t id : sem_ids) {
+        if (id == 0ull || bin_sem_gpu_signaled.count(id) == 0u) continue;
+        VkSemaphore s = lookup(sems, id);
+        if (!s) { bin_sem_gpu_signaled.erase(id); continue; }
+        active_ids.push_back(id);
+        active_sems.push_back(s);
+    }
+    if (active_sems.empty()) return;
+    uint8_t l = (lane < 3u) ? lane : 0u;
+    VkResult sr = VK_SUCCESS;
+    if (QueueSubmit2) {
+        std::vector<VkSemaphoreSubmitInfo> w_infos;
+        w_infos.reserve(active_sems.size());
+        for (VkSemaphore s : active_sems) {
+            w_infos.push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, s, 0ull, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0u});
+        }
+        VkSubmitInfo2 si2{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0u,
+            (uint32_t)w_infos.size(), w_infos.data(), 0u, nullptr, 0u, nullptr};
+        sr = QueueSubmit2(q_slots[l], 1u, &si2, VK_NULL_HANDLE);
+    } else if (QueueSubmit) {
+        std::vector<VkPipelineStageFlags> w_stages(active_sems.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.waitSemaphoreCount = (uint32_t)active_sems.size();
+        si.pWaitSemaphores = active_sems.data();
+        si.pWaitDstStageMask = w_stages.data();
+        sr = QueueSubmit(q_slots[l], 1u, &si, VK_NULL_HANDLE);
+    }
+    if (sr == VK_SUCCESS) {
+        for (uint64_t id : active_ids) bin_sem_gpu_signaled.erase(id);
+    } else {
+        stat_submit_fail++;
+        if (sr == VK_ERROR_DEVICE_LOST) device_lost = true;
+    }
+}
+
 void VkReplayEngine::submit_mq_batch(uint8_t qslot, const std::vector<SmClSemOpV2>& waits, const std::vector<const std::vector<uint8_t>*>& cb_blobs, const std::vector<SmClSemOpV2>& sigs) {
     if (device_lost) return;
     const bool sq_override = schedule_single_queue;
@@ -1931,6 +2007,23 @@ void VkReplayEngine::submit_mq_batch(uint8_t qslot, const std::vector<SmClSemOpV
     const uint64_t cand_lane_val = lane_done_sem[lane] ? (lane_done_val[lane] + 1ull) : 0ull;
     const uint64_t prev_upload_waited = last_upload_waited[lane];
     uint64_t new_upload_waited = prev_upload_waited;
+    // Prevent VUID-vkQueueSubmit-pSignalSemaphores-00067 double-signal on binary semaphores:
+    // if a binary semaphore is still signaled on GPU (e.g. legacy trace without PRESENT_SYNC), consume it first.
+    if (!sq_override) {
+        std::vector<uint64_t> already_sig_bins;
+        for (const auto& sg : sigs) {
+            if (!sg.is_timeline && sg.sem_id != 0ull && bin_sem_gpu_signaled.count(sg.sem_id) != 0u) {
+                bool also_waited = false;
+                for (const auto& w : waits) {
+                    if (!w.is_timeline && w.sem_id == sg.sem_id) { also_waited = true; break; }
+                }
+                if (!also_waited) already_sig_bins.push_back(sg.sem_id);
+            }
+        }
+        if (!already_sig_bins.empty()) consume_binary_sems_gpu(already_sig_bins, lane);
+    }
+    std::vector<uint64_t> consumed_bin_waits;
+    std::vector<uint64_t> produced_bin_sigs;
     if (QueueSubmit2) {
         std::vector<VkSemaphoreSubmitInfo> w_infos;
         w_infos.reserve(waits.size() + 1);
@@ -1941,9 +2034,14 @@ void VkReplayEngine::submit_mq_batch(uint8_t qslot, const std::vector<SmClSemOpV
         if (!sq_override) {
             for (const auto& w : waits) {
                 VkSemaphore s = lookup(sems, w.sem_id);
-                if (s) w_infos.push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, s,
-                                          w.is_timeline ? w.value : 0ull,
-                                          w.stage_mask ? (VkPipelineStageFlags2)w.stage_mask : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0});
+                if (!s) continue;
+                if (!w.is_timeline) {
+                    if (bin_sem_gpu_signaled.count(w.sem_id) == 0u) continue;
+                    consumed_bin_waits.push_back(w.sem_id);
+                }
+                w_infos.push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, s,
+                                   w.is_timeline ? w.value : 0ull,
+                                   w.stage_mask ? (VkPipelineStageFlags2)w.stage_mask : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0});
             }
         }
         std::vector<VkCommandBufferSubmitInfo> cb_infos(rec_cbs.size());
@@ -1958,9 +2056,11 @@ void VkReplayEngine::submit_mq_batch(uint8_t qslot, const std::vector<SmClSemOpV
         for (const auto& sg : sigs) {
             if (sq_override && !sg.is_timeline) continue;
             VkSemaphore s = lookup(sems, sg.sem_id);
-            if (s) s_infos.push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, s,
-                                      sg.is_timeline ? sg.value : 0ull,
-                                      sg.stage_mask ? (VkPipelineStageFlags2)sg.stage_mask : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0});
+            if (!s) continue;
+            if (!sg.is_timeline) produced_bin_sigs.push_back(sg.sem_id);
+            s_infos.push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, s,
+                               sg.is_timeline ? sg.value : 0ull,
+                               sg.stage_mask ? (VkPipelineStageFlags2)sg.stage_mask : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0});
         }
         VkSubmitInfo2 si2{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0,
             (uint32_t)w_infos.size(), w_infos.empty() ? nullptr : w_infos.data(),
@@ -1979,11 +2079,14 @@ void VkReplayEngine::submit_mq_batch(uint8_t qslot, const std::vector<SmClSemOpV
         if (!sq_override) {
             for (const auto& w : waits) {
                 VkSemaphore s = lookup(sems, w.sem_id);
-                if (s) {
-                    w_sems.push_back(s); w_vals.push_back(w.is_timeline ? w.value : 0ull);
-                    VkPipelineStageFlags st = (VkPipelineStageFlags)(w.stage_mask & 0xFFFFu);
-                    w_stages.push_back(st ? st : (VkPipelineStageFlags)VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                if (!s) continue;
+                if (!w.is_timeline) {
+                    if (bin_sem_gpu_signaled.count(w.sem_id) == 0u) continue;
+                    consumed_bin_waits.push_back(w.sem_id);
                 }
+                w_sems.push_back(s); w_vals.push_back(w.is_timeline ? w.value : 0ull);
+                VkPipelineStageFlags st = (VkPipelineStageFlags)(w.stage_mask & 0xFFFFu);
+                w_stages.push_back(st ? st : (VkPipelineStageFlags)VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
             }
         }
         if (lane_done_sem[lane] && cand_lane_val > 0) {
@@ -1992,7 +2095,9 @@ void VkReplayEngine::submit_mq_batch(uint8_t qslot, const std::vector<SmClSemOpV
         for (const auto& sg : sigs) {
             if (sq_override && !sg.is_timeline) continue;
             VkSemaphore s = lookup(sems, sg.sem_id);
-            if (s) { s_sems.push_back(s); s_vals.push_back(sg.is_timeline ? sg.value : 0ull); }
+            if (!s) continue;
+            if (!sg.is_timeline) produced_bin_sigs.push_back(sg.sem_id);
+            s_sems.push_back(s); s_vals.push_back(sg.is_timeline ? sg.value : 0ull);
         }
         VkTimelineSemaphoreSubmitInfo tsi{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr,
             (uint32_t)w_vals.size(), w_vals.empty() ? nullptr : w_vals.data(),
@@ -2007,6 +2112,8 @@ void VkReplayEngine::submit_mq_batch(uint8_t qslot, const std::vector<SmClSemOpV
     stat_mq_submits++;
     stat_batches_submitted++;
     if (sr == VK_SUCCESS) {
+        for (uint64_t id : consumed_bin_waits) bin_sem_gpu_signaled.erase(id);
+        for (uint64_t id : produced_bin_sigs) bin_sem_gpu_signaled.insert(id);
         last_upload_waited[lane] = new_upload_waited;
         if (cand_lane_val > 0) lane_done_val[lane] = cand_lane_val;
         // Single-writer staging retirement: inline uploads on lane 0 retire on lane_done_sem[0] (NEVER multi-writer upload_sem!)
@@ -2016,9 +2123,16 @@ void VkReplayEngine::submit_mq_batch(uint8_t qslot, const std::vector<SmClSemOpV
         if (cand_lane_val > 0) {
             std::vector<SmClSemOpV2> dag_w, dag_s;
             if (!sq_override) {
-                for (const auto& w : waits) if (lookup(sems, w.sem_id)) dag_w.push_back(w);
+                for (const auto& w : waits) {
+                    if (!lookup(sems, w.sem_id)) continue;
+                    if (!w.is_timeline && std::find(consumed_bin_waits.begin(), consumed_bin_waits.end(), w.sem_id) == consumed_bin_waits.end()) continue;
+                    dag_w.push_back(w);
+                }
             }
-            for (const auto& sg : sigs) if (lookup(sems, sg.sem_id)) dag_s.push_back(sg);
+            for (const auto& sg : sigs) {
+                if (sq_override && !sg.is_timeline) continue;
+                if (lookup(sems, sg.sem_id)) dag_s.push_back(sg);
+            }
             dag_tracker.on_submit(lane, cand_lane_val, dag_w, dag_s);
             hazard_tracker.record_opaque_read(lane, cand_lane_val);
         }
@@ -2044,11 +2158,19 @@ void VkReplayEngine::submit_mq_batch(uint8_t qslot, const std::vector<SmClSemOpV
 bool VkReplayEngine::dump_present_ppm(uint64_t rec_img, uint32_t w, uint32_t h, VkFormat fmt, const std::string& out_path, double& out_mean) {
     if (!seen_mq || sync_mode || schedule_single_queue) flush_pending_cbs();
     VkImage im = lookup(imgs, rec_img);
-    if (!im || w == 0 || h == 0) return false;
+    if (!im || w == 0 || h == 0) {
+        fprintf(stderr, "[replay] WARN: dump_present_ppm skipped rec_img=0x%llx im=%p %ux%u\n",
+                (unsigned long long)rec_img, (void*)im, w, h);
+        return false;
+    }
     const size_t bpp = (fmt == VK_FORMAT_R16G16B16A16_SFLOAT) ? 8u : 4u;
     const VkDeviceSize bytes = (VkDeviceSize)w * (VkDeviceSize)h * (VkDeviceSize)bpp;
     // Use dedicated present_rb (NEVER touches asset rb_ring_idx / rb_ring[2]; N01!)
-    if (!ensure_present_readback(bytes)) return false;
+    if (!ensure_present_readback(bytes)) {
+        fprintf(stderr, "[replay] WARN: dump_present_ppm ensure_present_readback(%llu) failed\n",
+                (unsigned long long)bytes);
+        return false;
+    }
 
     auto record_readback = [&](VkCommandBuffer cbuf) {
         VkImageLayout cur_lay = get_img_layout_subres(im, 0u, 0u, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);

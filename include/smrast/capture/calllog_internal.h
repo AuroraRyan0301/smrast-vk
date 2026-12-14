@@ -160,6 +160,9 @@ struct ClPageGeom {
     size_t size = 4096u;
     size_t mask = 4095u;
     uint32_t shift = 12u;
+    uint32_t ww_gran_pages = 1u;
+    uint32_t ww_gran_override_pages = 0u;
+    uint64_t vm_max_map_count = 65530ull;
     ClPageGeom() {
         long ps = sysconf(_SC_PAGESIZE);
         if (ps >= 4096 && (ps & (ps - 1)) == 0) {
@@ -169,6 +172,26 @@ struct ClPageGeom {
             size_t tmp = size;
             while (tmp > 1u) { tmp >>= 1u; ++sh; }
             shift = sh;
+        }
+        if (FILE* f = std::fopen("/proc/sys/vm/max_map_count", "r")) {
+            unsigned long long mmc = 0ull;
+            if (std::fscanf(f, "%llu", &mmc) == 1 && mmc > 0ull) {
+                vm_max_map_count = static_cast<uint64_t>(mmc);
+            }
+            std::fclose(f);
+        }
+        ww_gran_pages = 1u; // default 4 KB per slab; giant slabs auto-scale + ENOMEM auto-escalates up to 256 KB
+        if (const char* env_kb = std::getenv("SMRAST_CALLLOG_WW_GRAN_KB"); env_kb && *env_kb) {
+            long kb = std::atol(env_kb);
+            if (kb > 0) {
+                size_t req = static_cast<size_t>(kb) * 1024u;
+                if (req < size) req = size;
+                if (req > 1048576u) req = 1048576u;
+                size_t p2 = size;
+                while ((p2 << 1u) <= req) p2 <<= 1u;
+                ww_gran_override_pages = (size >= p2) ? 1u : static_cast<uint32_t>(p2 >> shift);
+                ww_gran_pages = ww_gran_override_pages;
+            }
         }
     }
 };
@@ -224,11 +247,15 @@ struct WwSlab {
     std::atomic<uintptr_t> lo{0};             // page-aligned start (atomic for race-free handler inspection)
     std::atomic<uintptr_t> hi{0};             // page-aligned end
     uint32_t num_pages = 0;
+    std::atomic<uint32_t> gran_pages{1u};     // per-slab unprotect granularity (4KB default, ENOMEM auto-escalates -> 256KB)
     uint8_t* dirty_bytes = nullptr;           // 1 byte per OS page (pre-allocated at vkMapMemory)
+    uint8_t* overflow_bytes = nullptr;        // 1 byte per OS page written ONLY by contended fallback (atomic swap-clear on harvest)
     uint32_t* dirty_list = nullptr;           // pre-allocated list of dirtied page indices
     std::atomic<uint32_t> dirty_cnt{0u};
-    std::atomic<uint32_t> overflow{0u};
-    std::atomic<uint64_t> fault_gen{0u};      // R3-03: monotonic seq_cst fault generation (reentrant-safe)
+    std::atomic<uint32_t> overflow{0u};       // full-slab scan (initial N04 baseline or rearm failure ONLY)
+    std::atomic<uint32_t> bitmap_scan_needed{0u}; // targeted scan of overflow_bytes[] (zero full-slab storms!)
+    std::atomic<uint64_t> fault_gen{0u};      // R3-03: monotonic seq_cst same-thread reentrant fault generation
+    std::atomic<uint64_t> xthread_fault_gen{0u}; // cross-thread bounded-spin fallback generation
     std::atomic<uint64_t> fault_hits{0u};
     std::atomic<uint64_t> spin_fallbacks{0u}; // bounded-spin / reentrant fallbacks (0 deadlocks)
 };
@@ -240,6 +267,7 @@ extern struct sigaction g_prev_sigsegv;
 
 struct MappedRegion;
 void ww_unregister_slab(int slot);
+void ww_release_shadow(MappedRegion& r, bool do_munmap);
 void uffd_wp_unregister_slab(MappedRegion& r, bool do_munmap);
 
 // =============================================================================
@@ -412,6 +440,16 @@ struct MappedRegion {
     size_t tail_off = 0;       // offset from host_ptr to tail after page_hi
     size_t tail_unaligned = 0; // bytes after page_hi
     bool sd_dirty_ever = true; // initial scan flag for softdirty
+    bool uffd_initial_done = false; // submit-thread owned initial baseline flag (never races async encoder shadows)
+    bool uffd_may_gpu_write = false; // true if STORAGE_BUFFER bound to slab (enables byte-selective writeback)
+    std::vector<uint8_t> uffd_submit_shadow; // submit-thread owned shadow for byte-selective writeback (UFFD_WP)
+    // Adaptive Hot-Page WriteWatch state (owned exclusively under g_cl.mtx; never touched by SIGSEGV handler)
+    uint8_t* ww_hot_shadow = nullptr;        // MAP_PRIVATE|MAP_ANONYMOUS demand-paged per-page snapshot shadow
+    size_t ww_hot_shadow_len = 0;
+    std::vector<uint8_t> ww_hot_ttl;         // per-page TTL in frames (0 = cold PROT_READ, 1..s_hot_frames = hot RW)
+    std::vector<uint32_t> ww_hot_pages;      // compact active list of currently hot page indices
+    uint64_t ww_last_decay_frame = ~0ull;    // g_cl.present_frames when SLRU TTL last decayed (1x/frame cooling)
+    uint32_t ww_harvest_seq = 0u;            // fallback harvest tick when present_frames == 0 (unit tests)
 };
 
 struct ShadowMem {
@@ -482,6 +520,12 @@ struct CallLogState {
     uint64_t uffd_slabs_created = 0;
     uint64_t uffd_scans = 0;
     uint64_t uffd_dirty_pages = 0;
+    bool profile_dirty = false;
+    uint64_t dp_frames = 0;
+    uint64_t dp_uffd_scan_ns = 0, dp_uffd_copy_ns = 0, dp_uffd_wb_ns = 0, dp_uffd_pages = 0, dp_uffd_bytes = 0;
+    uint64_t dp_ww_mprot_ns = 0, dp_ww_copy_ns = 0, dp_ww_wb_ns = 0, dp_ww_pages = 0, dp_ww_bytes = 0, dp_ww_mprot_calls = 0;
+    uint64_t dp_memcmp_ns = 0, dp_memcmp_bytes = 0;
+    uint64_t dp_prev_ww_faults = 0;
     std::vector<uint64_t> pagemap_scratch;
     std::vector<uint32_t> ww_pages_scratch;
     ZstdApi zstd;
@@ -849,6 +893,7 @@ inline bool pool_has_key(const CallLogState::PoolBlobKey& key) {
 bool ww_ensure_sig_installed();
 int ww_register_slab(uintptr_t page_lo, uintptr_t page_hi);
 void ww_unregister_slab(int slot);
+void ww_release_shadow(MappedRegion& r, bool do_munmap);
 bool vma_supports_softdirty(uintptr_t addr);
 bool uffd_wp_probe_init();
 void uffd_wp_unregister_slab(MappedRegion& r, bool do_munmap);

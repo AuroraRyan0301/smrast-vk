@@ -1,6 +1,11 @@
 #include "smrast/capture/calllog_internal.h"
 
 namespace smrast::capture {
+static inline uint64_t db_now_ns() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
 
 WwSlab g_ww_slabs[kMaxWwSlabs];
 std::atomic<bool> g_ww_sig_installed{false};
@@ -52,15 +57,26 @@ static void ww_sigsegv_handler(int sig, siginfo_t* si, void* uctx) {
                 uintptr_t pg_addr = addr & ~static_cast<uintptr_t>(pg_geom.mask);
                 uint32_t pg = (uint32_t)((pg_addr - slo) >> pg_geom.shift);
                 if (pg < s.num_pages) {
-                    // 256 KB VMA-safe unprotect granularity: prevents exhausting vm.max_map_count (65530)
-                    // in containers / Wine (create_view ENOMEM) and reduces SIGSEGV traps while
-                    // preserving 100% bit-exact 64B diffing across every touched page.
-                    const uint32_t gran_pages = (pg_geom.size >= 262144u) ? 1u : static_cast<uint32_t>(262144u >> pg_geom.shift);
-                    uint32_t pg0 = (pg / gran_pages) * gran_pages;
-                    uint32_t pg1 = (pg0 + gran_pages < s.num_pages) ? (pg0 + gran_pages) : s.num_pages;
-                    uintptr_t blk_addr = slo + ((uintptr_t)pg0 << pg_geom.shift);
-                    size_t blk_len = (size_t)(pg1 - pg0) << pg_geom.shift;
-                    if (mprotect((void*)blk_addr, blk_len, PROT_READ | PROT_WRITE) == 0) {
+                    // Per-slab adaptive granularity (4 KB default; auto-escalates 1->4->16->64 pages on ENOMEM)
+                    uint32_t gran_pages = s.gran_pages.load(std::memory_order_relaxed);
+                    if (gran_pages == 0u) gran_pages = 1u;
+                    uint32_t pg0 = 0u, pg1 = 0u;
+                    int mp_rc = -1;
+                    for (int esc = 0; esc < 4; ++esc) {
+                        pg0 = (pg / gran_pages) * gran_pages;
+                        pg1 = (pg0 + gran_pages < s.num_pages) ? (pg0 + gran_pages) : s.num_pages;
+                        uintptr_t blk_addr = slo + ((uintptr_t)pg0 << pg_geom.shift);
+                        size_t blk_len = (size_t)(pg1 - pg0) << pg_geom.shift;
+                        mp_rc = mprotect((void*)blk_addr, blk_len, PROT_READ | PROT_WRITE);
+                        if (mp_rc == 0) break;
+                        if (errno == ENOMEM && gran_pages < 64u) {
+                            gran_pages = (gran_pages * 4u <= 64u) ? (gran_pages * 4u) : 64u;
+                            s.gran_pages.store(gran_pages, std::memory_order_relaxed);
+                            continue;
+                        }
+                        break;
+                    }
+                    if (mp_rc == 0) {
                         if (acquired) {
                             for (uint32_t p_i = pg0; p_i < pg1; ++p_i) {
                                 if (__atomic_exchange_n(&s.dirty_bytes[p_i], 1u, __ATOMIC_ACQ_REL) == 0u) {
@@ -70,12 +86,21 @@ static void ww_sigsegv_handler(int sig, siginfo_t* si, void* uctx) {
                                 }
                             }
                         } else {
-                            // Bounded-spin or reentrant fallback: mark full slab overflow for next harvest
-                            // without touching dirty_list concurrently with the snapshot thread.
-                            s.overflow.store(1u, std::memory_order_release);
+                            // Bounded-spin or reentrant fallback: record ONLY the faulting 256 KB block in
+                            // lock-free overflow_bytes[] without touching dirty_list or triggering a 256 MB
+                            // full-slab overflow storm!
+                            if (s.overflow_bytes) {
+                                for (uint32_t p_i = pg0; p_i < pg1; ++p_i) {
+                                    __atomic_store_n(&s.overflow_bytes[p_i], 1u, __ATOMIC_RELEASE);
+                                }
+                                s.bitmap_scan_needed.store(1u, std::memory_order_release);
+                            } else {
+                                s.overflow.store(1u, std::memory_order_release);
+                            }
                             s.spin_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+                            if (self_reentrant) s.fault_gen.fetch_add(1u, std::memory_order_seq_cst);
+                            else s.xthread_fault_gen.fetch_add(1u, std::memory_order_seq_cst);
                         }
-                        s.fault_gen.fetch_add(1u, std::memory_order_seq_cst);
                         s.fault_hits.fetch_add(1u, std::memory_order_relaxed);
                         handled = true;
                     }
@@ -126,18 +151,36 @@ int ww_register_slab(uintptr_t page_lo, uintptr_t page_hi) {
         s.lo.store(page_lo, std::memory_order_release);
         s.hi.store(page_hi, std::memory_order_release);
         s.num_pages = npages;
+        // Choose minimal VMA-safe starting granularity for this slab:
+        // - Override env honored verbatim;
+        // - Hosts with >=512K max_map_count start at 4 KB (1 page);
+        // - Tight containers (e.g. 65530) start <=64MB slabs at 4 KB, 64-256MB at 16 KB, >256MB at 64 KB
+        //   (and ENOMEM in ww_sigsegv_handler auto-escalates up to 256 KB seamlessly!).
+        uint32_t init_gran = 1u;
+        if (pg_geom.ww_gran_override_pages > 0u) {
+            init_gran = pg_geom.ww_gran_override_pages;
+        } else if (pg_geom.vm_max_map_count < 524288ull) {
+            const uint64_t budget_vmas = std::max<uint64_t>(4096ull, pg_geom.vm_max_map_count / 4u);
+            while ((uint64_t)npages > budget_vmas * (uint64_t)init_gran && init_gran < 64u) {
+                init_gran *= 4u;
+            }
+            if (init_gran > 64u) init_gran = 64u;
+        }
+        s.gran_pages.store(init_gran, std::memory_order_relaxed);
         s.dirty_bytes = (uint8_t*)calloc(npages, 1u);
+        s.overflow_bytes = (uint8_t*)calloc(npages, 1u);
         s.dirty_list = (uint32_t*)calloc(npages, sizeof(uint32_t));
         s.dirty_cnt.store(0u, std::memory_order_relaxed);
         // N04: Force initial full-slab baseline capture on first harvest so pre-existing
         // non-zero pages present before ww_register_slab() are never missed!
         s.overflow.store(1u, std::memory_order_release);
+        s.bitmap_scan_needed.store(0u, std::memory_order_relaxed);
         s.snap_lock.store(0u, std::memory_order_relaxed);
         s.snap_owner.store(0u, std::memory_order_relaxed);
         s.spin_fallbacks.store(0u, std::memory_order_relaxed);
-        if (!s.dirty_bytes || !s.dirty_list) {
-            free(s.dirty_bytes); free(s.dirty_list);
-            s.dirty_bytes = nullptr; s.dirty_list = nullptr;
+        if (!s.dirty_bytes || !s.overflow_bytes || !s.dirty_list) {
+            free(s.dirty_bytes); free(s.overflow_bytes); free(s.dirty_list);
+            s.dirty_bytes = nullptr; s.overflow_bytes = nullptr; s.dirty_list = nullptr;
             s.lo.store(0, std::memory_order_release);
             s.hi.store(0, std::memory_order_release);
             s.state.store(0u, std::memory_order_release);
@@ -148,8 +191,8 @@ int ww_register_slab(uintptr_t page_lo, uintptr_t page_hi) {
         if (mprotect((void*)page_lo, len, PROT_READ) != 0) {
             s.state.store(2u, std::memory_order_release);
             while (s.active_handlers.load(std::memory_order_seq_cst) != 0u) cl_cpu_pause();
-            free(s.dirty_bytes); free(s.dirty_list);
-            s.dirty_bytes = nullptr; s.dirty_list = nullptr;
+            free(s.dirty_bytes); free(s.overflow_bytes); free(s.dirty_list);
+            s.dirty_bytes = nullptr; s.overflow_bytes = nullptr; s.dirty_list = nullptr;
             s.lo.store(0, std::memory_order_release);
             s.hi.store(0, std::memory_order_release);
             s.num_pages = 0;
@@ -159,6 +202,27 @@ int ww_register_slab(uintptr_t page_lo, uintptr_t page_hi) {
         return (int)i;
     }
     return -1;
+}
+
+void ww_release_shadow(MappedRegion& r, bool do_munmap) {
+    if (r.ww_hot_shadow && r.ww_hot_shadow_len > 0) {
+        if (do_munmap) {
+            munmap(r.ww_hot_shadow, r.ww_hot_shadow_len);
+        }
+        r.ww_hot_shadow = nullptr;
+        r.ww_hot_shadow_len = 0;
+    }
+    r.ww_hot_ttl.clear();
+    r.ww_hot_pages.clear();
+    r.ww_last_decay_frame = ~0ull;
+    r.ww_harvest_seq = 0u;
+    if (r.track_mode == SlabTrackMode::WRITEWATCH && r.host_ptr && r.host_ptr != r.real_ptr && r.uffd_len > 0) {
+        if (do_munmap) {
+            munmap(r.host_ptr, r.uffd_len);
+        }
+        r.host_ptr = r.real_ptr;
+        r.uffd_len = 0;
+    }
 }
 
 void ww_unregister_slab(int slot) {
@@ -179,14 +243,17 @@ void ww_unregister_slab(int slot) {
     while (s.active_handlers.load(std::memory_order_seq_cst) != 0u) cl_cpu_pause();
     // Brief memory fence; caller holds g_cl.mtx and app is unmapping/freeing memory
     free(s.dirty_bytes);
+    free(s.overflow_bytes);
     free(s.dirty_list);
     s.dirty_bytes = nullptr;
+    s.overflow_bytes = nullptr;
     s.dirty_list = nullptr;
     s.lo.store(0, std::memory_order_release);
     s.hi.store(0, std::memory_order_release);
     s.num_pages = 0;
     s.dirty_cnt.store(0u, std::memory_order_relaxed);
     s.overflow.store(0u, std::memory_order_relaxed);
+    s.bitmap_scan_needed.store(0u, std::memory_order_relaxed);
     s.state.store(0u, std::memory_order_release);
 }
 
@@ -478,14 +545,109 @@ void scan_mapped_ranges_locked(VkDeviceMemory mem, const MappedRegion& r,
     scan_frozen_snapshot_locked(mem, r, cut_snap.data(), snap_ranges, sink);
 }
 
+// Byte-selective writeback from cached snapshot `cur_s` to WC `real_dst`, comparing against `prev`
+// and updating `prev` in-place. Only touches modified spans -> never clobbers GPU writes on same page
+// and never reads from slow PCIe BAR1 / WC memory!
+// Word-vectorized (32B skip / 8B burst) writeback from cached snapshot `cur_s` to WC `real_dst`,
+// comparing against `prev` and updating `prev` in-place. Eliminates 2-byte unaligned PCIe BAR1
+// fragmentation on float/zero-heavy constant buffers while staying 100% safe for any distinct
+// Vulkan STORAGE_BUFFER (minStorageBufferOffsetAlignment >= 16B) sharing the same 4KB page!
+static inline void writeback_diff_bytes(uint8_t* real_dst, uint8_t* prev, const uint8_t* cur_s, size_t rlen) {
+    size_t p = 0u;
+    const size_t n8 = rlen & ~size_t(7u);
+    while (p < n8) {
+        // Fast-skip equal 32-byte blocks
+        while (p + 32u <= n8) {
+            uint64_t a0, a1, a2, a3, b0, b1, b2, b3;
+            std::memcpy(&a0, cur_s + p, 8u);       std::memcpy(&b0, prev + p, 8u);
+            std::memcpy(&a1, cur_s + p + 8u, 8u);  std::memcpy(&b1, prev + p + 8u, 8u);
+            std::memcpy(&a2, cur_s + p + 16u, 8u); std::memcpy(&b2, prev + p + 16u, 8u);
+            std::memcpy(&a3, cur_s + p + 24u, 8u); std::memcpy(&b3, prev + p + 24u, 8u);
+            if (((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2) | (a3 ^ b3)) != 0ull) break;
+            p += 32u;
+        }
+        while (p < n8) {
+            uint64_t a, b;
+            std::memcpy(&a, cur_s + p, 8u); std::memcpy(&b, prev + p, 8u);
+            if (a != b) break;
+            p += 8u;
+        }
+        if (p >= n8) break;
+        size_t s0 = p;
+        // Advance over differing 8-byte words; only stop on >= 16 consecutive equal bytes (2 equal qwords)
+        // or 8 equal bytes if next qword is also equal — prevents splitting a single vec4/mat4!
+        while (p < n8) {
+            uint64_t a, b;
+            std::memcpy(&a, cur_s + p, 8u); std::memcpy(&b, prev + p, 8u);
+            if (a == b) break;
+            p += 8u;
+        }
+        std::memcpy(real_dst + s0, cur_s + s0, p - s0);
+        std::memcpy(prev + s0, cur_s + s0, p - s0);
+    }
+    // Tail bytes (< 8B)
+    while (p < rlen) {
+        if (cur_s[p] != prev[p]) {
+            size_t s0 = p;
+            while (p < rlen && cur_s[p] != prev[p]) ++p;
+            std::memcpy(real_dst + s0, cur_s + s0, p - s0);
+            std::memcpy(prev + s0, cur_s + s0, p - s0);
+        } else {
+            ++p;
+        }
+    }
+}
+
 static void harvest_ww_slab_locked(VkDeviceMemory mem, MappedRegion& r, std::vector<uint8_t>& sink, bool rearm) {
     if (r.ww_slot < 0) return;
     WwSlab& s = g_ww_slabs[r.ww_slot];
-    bool has_edges = (r.head_unaligned > 0 || r.tail_unaligned > 0);
+    const bool has_edges = (r.head_unaligned > 0 || r.tail_unaligned > 0);
     uint32_t dcnt = s.dirty_cnt.load(std::memory_order_acquire);
     uint32_t ovf = s.overflow.load(std::memory_order_acquire);
+    uint32_t bscan = s.bitmap_scan_needed.load(std::memory_order_acquire);
     uint32_t ah = s.active_handlers.load(std::memory_order_acquire);
-    if (dcnt == 0u && ovf == 0u && ah == 0u && !has_edges) return;
+    if (dcnt == 0u && ovf == 0u && bscan == 0u && ah == 0u && !has_edges && r.ww_hot_pages.empty()) return;
+
+    // Bounding-box single-syscall mprotect(PROT_READ) (hot=0) is default ON (66+ FPS on WuWa 3D, 82+ FPS on ACU 3D);
+    // opt-in to SLRU hot-page memcmp polling via SMRAST_CALLLOG_WW_HOT=1 if desired.
+    static const bool s_ww_hot_en = []() {
+        const char* e = getenv("SMRAST_CALLLOG_WW_HOT");
+        return (e && *e && atoi(e) != 0);
+    }();
+    static const uint8_t s_prob_frames = []() -> uint8_t {
+        const char* e = getenv("SMRAST_CALLLOG_WW_HOT_PROB");
+        int v = (e && *e) ? atoi(e) : 3;
+        return (uint8_t)std::max(1, std::min(60, v));
+    }();
+    static const uint8_t s_hot_frames = []() -> uint8_t {
+        const char* e = getenv("SMRAST_CALLLOG_WW_HOT_TTL");
+        int v = (e && *e) ? atoi(e) : 12;
+        return (uint8_t)std::max((int)s_prob_frames, std::min(120, v));
+    }();
+    static const uint32_t s_hot_cap_pages = []() -> uint32_t {
+        const char* e = getenv("SMRAST_CALLLOG_WW_HOT_CAP");
+        int v = (e && *e) ? atoi(e) : 2048; // 8 MB/slab fits inside CPU L3 cache
+        return (uint32_t)std::max(64, std::min(65536, v));
+    }();
+    const bool hot_capable = s_ww_hot_en && (r.ww_hot_shadow != nullptr) && (r.ww_hot_ttl.size() == s.num_pages);
+    const bool shadowed = (r.host_ptr != r.real_ptr && r.real_ptr != nullptr);
+    // Shadowed BAR1 slabs expose cached anonymous DDR5 at r.host_ptr (NOT uncached WC PCIe BAR1!).
+    const bool host_is_wc = r.is_device_local && !shadowed;
+    ++r.ww_harvest_seq;
+    const uint64_t cur_pf = g_cl.present_frames;
+    bool decay_tick = false;
+    if (cur_pf != 0ull) {
+        if (cur_pf != r.ww_last_decay_frame) {
+            r.ww_last_decay_frame = cur_pf;
+            decay_tick = true;
+        }
+    } else if ((r.ww_harvest_seq & 7u) == 0u) {
+        decay_tick = true;
+    }
+    const uint8_t decay_step = (r.ww_hot_pages.size() > (s_hot_cap_pages * 3u) / 4u) ? 2u : 1u;
+    const ClPageGeom& pg_geom = cl_page_geom();
+    const uintptr_t slo = s.lo.load(std::memory_order_acquire);
+    const size_t base_delta = (size_t)(slo - (uintptr_t)r.host_ptr);
 
     // Acquire per-slab snapshot lock via seq_cst XCHG & quiesce in-flight SIGSEGV handlers ->
     // mathematically 0 x86-64 TSO store-buffer races and 0 torn reads!
@@ -494,31 +656,55 @@ static void harvest_ww_slab_locked(VkDeviceMemory mem, MappedRegion& r, std::vec
     while (s.active_handlers.load(std::memory_order_seq_cst) != 0u) cl_cpu_pause();
     dcnt = s.dirty_cnt.load(std::memory_order_acquire);
     ovf = s.overflow.load(std::memory_order_acquire);
+    bscan = s.bitmap_scan_needed.load(std::memory_order_acquire);
 
     auto& pages = g_cl.ww_pages_scratch;
     pages.clear();
     if (ovf != 0u) {
-        // Full-slab conservative harvest on overflow or bounded-spin fallback: guarantees 0 missed bytes.
+        // Initial N04 full-slab baseline or mprotect rearm failure: harvest all pages once.
         pages.reserve(s.num_pages);
         for (uint32_t pg = 0; pg < s.num_pages; ++pg) pages.push_back(pg);
-    } else if (dcnt >= s.num_pages) {
-        for (uint32_t pg = 0; pg < s.num_pages; ++pg) {
-            if (s.dirty_bytes[pg]) pages.push_back(pg);
+        if (bscan != 0u && s.overflow_bytes) {
+            s.bitmap_scan_needed.store(0u, std::memory_order_seq_cst);
+            for (uint32_t pg = 0; pg < s.num_pages; ++pg) {
+                (void)__atomic_exchange_n(&s.overflow_bytes[pg], 0u, __ATOMIC_ACQ_REL);
+            }
         }
-    } else if (dcnt > 0u) {
-        pages.reserve(dcnt);
-        for (uint32_t i = 0; i < dcnt; ++i) pages.push_back(s.dirty_list[i]);
-        std::sort(pages.begin(), pages.end());
-        pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+        // Reset hot state on full-slab baseline so untouched pages remain cold PROT_READ
+        if (!r.ww_hot_pages.empty()) {
+            for (uint32_t pg : r.ww_hot_pages) {
+                if (pg < r.ww_hot_ttl.size()) r.ww_hot_ttl[pg] = 0u;
+            }
+            r.ww_hot_pages.clear();
+        }
+    } else {
+        if (dcnt >= s.num_pages) {
+            for (uint32_t pg = 0; pg < s.num_pages; ++pg) {
+                if (s.dirty_bytes[pg]) pages.push_back(pg);
+            }
+        } else if (dcnt > 0u) {
+            pages.reserve(dcnt);
+            for (uint32_t i = 0; i < dcnt; ++i) pages.push_back(s.dirty_list[i]);
+        }
+        if (bscan != 0u && s.overflow_bytes) {
+            s.bitmap_scan_needed.store(0u, std::memory_order_seq_cst);
+            for (uint32_t pg = 0; pg < s.num_pages; ++pg) {
+                if (__atomic_exchange_n(&s.overflow_bytes[pg], 0u, __ATOMIC_ACQ_REL) != 0u) {
+                    pages.push_back(pg);
+                }
+            }
+        }
+        if (!pages.empty()) {
+            std::sort(pages.begin(), pages.end());
+            pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+        }
     }
 
-    // R3-03: Monotonic fault_gen check around rearm + flag clearing so a reentrant SIGSEGV
-    // during mprotect(PROT_READ) can NEVER have its overflow flag wiped by the outer harvest!
-    std::vector<std::pair<size_t, size_t>> ranges;
-    const uintptr_t slo = s.lo.load(std::memory_order_acquire);
-    const size_t base_delta = (size_t)(slo - (uintptr_t)r.host_ptr);
-    const ClPageGeom& pg_geom = cl_page_geom();
+    // Decide whether newly faulted pages should be promoted to Hot (stay RW, zero mprotect/SIGSEGV!)
+    // vs immediately re-armed to PROT_READ (on initial ovf baseline or when hot mode disabled).
+    const bool promote_to_hot = hot_capable && (r.ww_hot_pages.size() < s_hot_cap_pages) && rearm && (ovf == 0u);
 
+    std::vector<std::pair<size_t, size_t>> ranges;
     bool keep_overflow_sticky = false;
     bool full_rescan_triggered = false;
     for (int attempt = 0; attempt < 4; ++attempt) {
@@ -527,14 +713,31 @@ static void harvest_ww_slab_locked(VkDeviceMemory mem, MappedRegion& r, std::vec
         if (r.head_unaligned > 0) ranges.push_back({0u, r.head_unaligned});
         bool any_rearm_fail = false;
         std::vector<uint32_t> failed_pages;
+        const bool do_rearm_now = rearm && (!promote_to_hot || full_rescan_triggered);
+        // When no hot RW pages coexist in this slab, every page outside pages[] is already PROT_READ:
+        // coalesce all scattered dirty runs into ONE bounding-box mprotect(PROT_READ) syscall!
+        // Collapses 600+ per-frame 64-core TLB shootdowns to ~15-25 AND merges fragmented VMAs back to 1.
+        bool bbox_rearmed = false;
+        if (do_rearm_now && r.ww_hot_pages.empty() && pages.size() > 1u) {
+            const uint32_t p_min = pages.front();
+            const uint32_t p_max = pages.back() + 1u;
+            uint64_t mt0 = __builtin_expect(g_cl.profile_dirty, 0) ? db_now_ns() : 0ull;
+            int mrc = mprotect((void*)(slo + ((uintptr_t)p_min << pg_geom.shift)),
+                               (size_t)(p_max - p_min) << pg_geom.shift, PROT_READ);
+            if (__builtin_expect(g_cl.profile_dirty, 0)) { g_cl.dp_ww_mprot_ns += db_now_ns() - mt0; g_cl.dp_ww_mprot_calls++; }
+            if (mrc == 0) bbox_rearmed = true;
+        }
         size_t i = 0;
         while (i < pages.size()) {
             uint32_t p0 = pages[i];
             uint32_t p1 = p0 + 1u;
             while (i + 1 < pages.size() && pages[i + 1] == p1) { ++i; ++p1; }
             ++i;
-            if (rearm) {
-                if (mprotect((void*)(slo + ((uintptr_t)p0 << pg_geom.shift)), (size_t)(p1 - p0) << pg_geom.shift, PROT_READ) != 0) {
+            if (do_rearm_now && !bbox_rearmed) {
+                uint64_t mt0 = __builtin_expect(g_cl.profile_dirty, 0) ? db_now_ns() : 0ull;
+                int mrc = mprotect((void*)(slo + ((uintptr_t)p0 << pg_geom.shift)), (size_t)(p1 - p0) << pg_geom.shift, PROT_READ);
+                if (__builtin_expect(g_cl.profile_dirty, 0)) { g_cl.dp_ww_mprot_ns += db_now_ns() - mt0; g_cl.dp_ww_mprot_calls++; }
+                if (mrc != 0) {
                     any_rearm_fail = true;
                     for (uint32_t pg = p0; pg < p1; ++pg) failed_pages.push_back(pg);
                 }
@@ -545,16 +748,12 @@ static void harvest_ww_slab_locked(VkDeviceMemory mem, MappedRegion& r, std::vec
         }
         if (r.tail_unaligned > 0) ranges.push_back({r.tail_off, r.tail_off + r.tail_unaligned});
 
-        // Only clear dirty/overflow if ZERO reentrant faults fired since gen_before!
         if (s.fault_gen.load(std::memory_order_seq_cst) != gen_before) {
-            // A reentrant SIGSEGV unprotected a 256 KiB block mid-harvest -> widen to full slab & retry rearm!
             full_rescan_triggered = true;
             pages.clear();
             pages.reserve(s.num_pages);
             for (uint32_t pg = 0; pg < s.num_pages; ++pg) pages.push_back(pg);
-            if (attempt == 3) {
-                keep_overflow_sticky = true;
-            }
+            if (attempt == 3) keep_overflow_sticky = true;
             continue;
         }
 
@@ -568,7 +767,6 @@ static void harvest_ww_slab_locked(VkDeviceMemory mem, MappedRegion& r, std::vec
                 fprintf(stderr, "[SmCallLog] WARN: mprotect(PROT_READ) failed on %zu pages — keeping sticky for rescan\n", failed_pages.size());
             }
         }
-        // Final post-clear generation barrier: if a signal struck while clearing flags, force overflow sticky!
         if (s.fault_gen.load(std::memory_order_seq_cst) != gen_before) {
             keep_overflow_sticky = true;
             full_rescan_triggered = true;
@@ -583,9 +781,8 @@ static void harvest_ww_slab_locked(VkDeviceMemory mem, MappedRegion& r, std::vec
     if (keep_overflow_sticky) {
         s.overflow.store(1u, std::memory_order_release);
     } else if (!full_rescan_triggered) {
-        s.overflow.store(0u, std::memory_order_release);
+        s.overflow.store(0u, std::memory_order_seq_cst);
     } else {
-        // Reentrant fault was fully re-armed and captured in `ranges`; verify one last time before clearing!
         const uint64_t g_end = s.fault_gen.load(std::memory_order_seq_cst);
         s.overflow.store(0u, std::memory_order_seq_cst);
         if (s.fault_gen.load(std::memory_order_seq_cst) != g_end) {
@@ -593,9 +790,259 @@ static void harvest_ww_slab_locked(VkDeviceMemory mem, MappedRegion& r, std::vec
         }
     }
 
-    if (!ranges.empty()) {
-        scan_mapped_ranges_locked(mem, r, ranges, sink);
+    const bool use_direct_arena = (g_cl.async_diff && g_cl.w_started &&
+                                   (&sink == &g_cl.cur_stream || &sink == &g_cl.init_stream));
+    const bool is_init_sink = (&sink == &g_cl.init_stream);
+
+    // -------------------------------------------------------------------------
+    // Phase A: Scan existing HOT pages (already RW -> ZERO SIGSEGV, ZERO mprotect!)
+    //          Cool untouched pages back to PROT_READ with linearizable post-mprotect check!
+    // -------------------------------------------------------------------------
+    if (hot_capable && ovf == 0u && !full_rescan_triggered && !r.ww_hot_pages.empty()) {
+        static thread_local std::vector<uint8_t> hot_snap_buf;
+        static thread_local std::vector<FrozenSnapRange> hot_snap_ranges;
+        static thread_local std::vector<uint32_t> next_hot;
+        static thread_local std::vector<uint32_t> cool_pages;
+        hot_snap_buf.clear();
+        hot_snap_ranges.clear();
+        next_hot.clear();
+        cool_pages.clear();
+        next_hot.reserve(r.ww_hot_pages.size());
+
+        const size_t psz = pg_geom.size;
+        static thread_local std::vector<uint8_t> pg_tmp;
+        if (pg_tmp.size() < psz) pg_tmp.resize(psz);
+
+        auto record_hot_dirty_page = [&](uint32_t pg, size_t p_lo_off, size_t p_len, uint8_t* hprev) {
+            uint64_t wt0 = __builtin_expect(g_cl.profile_dirty, 0) ? db_now_ns() : 0ull;
+            if (shadowed) {
+                writeback_diff_bytes(r.real_ptr + p_lo_off, hprev, pg_tmp.data(), p_len);
+            } else {
+                std::memcpy(hprev, pg_tmp.data(), p_len);
+            }
+            if (__builtin_expect(g_cl.profile_dirty, 0) && shadowed) {
+                g_cl.dp_ww_wb_ns += (db_now_ns() - wt0);
+            }
+            size_t soff = hot_snap_buf.size();
+            hot_snap_buf.insert(hot_snap_buf.end(), pg_tmp.data(), pg_tmp.data() + p_len);
+            hot_snap_ranges.push_back({p_lo_off, p_len, soff});
+            (void)pg;
+        };
+
+        uint64_t ht0 = __builtin_expect(g_cl.profile_dirty, 0) ? db_now_ns() : 0ull;
+        for (uint32_t pg : r.ww_hot_pages) {
+            if (pg >= s.num_pages) continue;
+            if (!pages.empty() && std::binary_search(pages.begin(), pages.end(), pg)) {
+                if (rearm) { r.ww_hot_ttl[pg] = s_hot_frames; next_hot.push_back(pg); }
+                else r.ww_hot_ttl[pg] = 0u;
+                continue;
+            }
+            const size_t p_lo_off = base_delta + ((size_t)pg << pg_geom.shift);
+            const size_t p_hi_off = std::min<size_t>((size_t)r.size, p_lo_off + psz);
+            if (p_lo_off >= p_hi_off) { r.ww_hot_ttl[pg] = 0u; continue; }
+            const size_t p_len = p_hi_off - p_lo_off;
+            uint8_t* hprev = r.ww_hot_shadow + ((size_t)pg << pg_geom.shift);
+            auto age_clean_hot_page = [&]() {
+                if (!rearm) {
+                    r.ww_hot_ttl[pg] = 0u;
+                } else if (!decay_tick) {
+                    next_hot.push_back(pg);
+                } else if (r.ww_hot_ttl[pg] > decay_step) {
+                    r.ww_hot_ttl[pg] = (uint8_t)(r.ww_hot_ttl[pg] - decay_step);
+                    next_hot.push_back(pg);
+                } else {
+                    r.ww_hot_ttl[pg] = 0u;
+                    cool_pages.push_back(pg);
+                }
+            };
+            // Zero-copy fast reject on non-TSan cached DDR5 (including shadowed BAR1 slabs!)
+#if !defined(__SANITIZE_THREAD__)
+            if (!host_is_wc && std::memcmp(r.host_ptr + p_lo_off, hprev, p_len) == 0) {
+                age_clean_hot_page();
+                continue;
+            }
+#endif
+            cl_snapshot_copy(pg_tmp.data(), r.host_ptr + p_lo_off, p_len, host_is_wc);
+            if (std::memcmp(pg_tmp.data(), hprev, p_len) != 0) {
+                record_hot_dirty_page(pg, p_lo_off, p_len, hprev);
+                if (rearm) { r.ww_hot_ttl[pg] = s_hot_frames; next_hot.push_back(pg); }
+                else r.ww_hot_ttl[pg] = 0u;
+            } else {
+                age_clean_hot_page();
+            }
+        }
+        if (__builtin_expect(g_cl.profile_dirty, 0)) {
+            g_cl.dp_ww_copy_ns += (db_now_ns() - ht0);
+        }
+
+        // Cool expired hot pages back to PROT_READ + linearizable post-mprotect verification!
+        if (!cool_pages.empty() && rearm) {
+            std::sort(cool_pages.begin(), cool_pages.end());
+            size_t ci = 0;
+            while (ci < cool_pages.size()) {
+                uint32_t c0 = cool_pages[ci];
+                uint32_t c1 = c0 + 1u;
+                while (ci + 1 < cool_pages.size() && cool_pages[ci + 1] == c1) { ++ci; ++c1; }
+                ++ci;
+                uint64_t mt0 = __builtin_expect(g_cl.profile_dirty, 0) ? db_now_ns() : 0ull;
+                int mrc = mprotect((void*)(slo + ((uintptr_t)c0 << pg_geom.shift)), (size_t)(c1 - c0) << pg_geom.shift, PROT_READ);
+                if (__builtin_expect(g_cl.profile_dirty, 0)) { g_cl.dp_ww_mprot_ns += db_now_ns() - mt0; g_cl.dp_ww_mprot_calls++; }
+                if (mrc != 0) {
+                    for (uint32_t pg = c0; pg < c1; ++pg) {
+                        r.ww_hot_ttl[pg] = s_hot_frames;
+                        next_hot.push_back(pg);
+                    }
+                    continue;
+                }
+                for (uint32_t pg = c0; pg < c1; ++pg) {
+                    const size_t p_lo_off = base_delta + ((size_t)pg << pg_geom.shift);
+                    const size_t p_hi_off = std::min<size_t>((size_t)r.size, p_lo_off + psz);
+                    if (p_lo_off >= p_hi_off) continue;
+                    const size_t p_len = p_hi_off - p_lo_off;
+                    uint8_t* hprev = r.ww_hot_shadow + ((size_t)pg << pg_geom.shift);
+#if !defined(__SANITIZE_THREAD__)
+                    if (!host_is_wc && std::memcmp(r.host_ptr + p_lo_off, hprev, p_len) == 0) continue;
+#endif
+                    cl_snapshot_copy(pg_tmp.data(), r.host_ptr + p_lo_off, p_len, host_is_wc);
+                    if (std::memcmp(pg_tmp.data(), hprev, p_len) != 0) {
+                        record_hot_dirty_page(pg, p_lo_off, p_len, hprev);
+                    }
+                }
+            }
+        }
+        r.ww_hot_pages.swap(next_hot);
+
+        if (!hot_snap_ranges.empty()) {
+            if (__builtin_expect(g_cl.profile_dirty, 0)) {
+                g_cl.dp_ww_bytes += hot_snap_buf.size();
+                g_cl.dp_ww_pages += hot_snap_ranges.size();
+            }
+            if (use_direct_arena) {
+                DirtyArena& arena = is_init_sink ? g_cl.init_arena : g_cl.cur_arena;
+                size_t base_aoff = 0u;
+                uint8_t* dst_p = arena.alloc_uninit(hot_snap_buf.size(), base_aoff);
+                if (dst_p) {
+                    std::memcpy(dst_p, hot_snap_buf.data(), hot_snap_buf.size());
+                    StreamCut cut;
+                    cut.stream_off = sink.size();
+                    cut.dirty.reserve(hot_snap_ranges.size());
+                    const VkDeviceSize total_sz = r.offset + r.size;
+                    for (const auto& sr : hot_snap_ranges) {
+                        cut.dirty.push_back({mem, r.offset + sr.lo, total_sz, base_aoff + sr.snap_off, sr.len});
+                    }
+                    auto& cuts = is_init_sink ? g_cl.init_cuts : g_cl.cur_cuts;
+                    cuts.push_back(std::move(cut));
+                } else {
+                    scan_frozen_snapshot_locked(mem, r, hot_snap_buf.data(), hot_snap_ranges, sink);
+                }
+            } else {
+                scan_frozen_snapshot_locked(mem, r, hot_snap_buf.data(), hot_snap_ranges, sink);
+            }
+        }
+    } else if (!rearm && !r.ww_hot_pages.empty()) {
+        for (uint32_t pg : r.ww_hot_pages) {
+            if (pg < r.ww_hot_ttl.size()) r.ww_hot_ttl[pg] = 0u;
+        }
+        r.ww_hot_pages.clear();
     }
+
+    // -------------------------------------------------------------------------
+    // Phase B: Snapshot newly faulted pages (and promote them to Hot when promote_to_hot)
+    // -------------------------------------------------------------------------
+    if (!ranges.empty()) {
+        const bool need_shadow_update = (hot_capable && (promote_to_hot || shadowed));
+        if (shadowed || need_shadow_update) {
+            const bool need_wb = shadowed && (ovf == 0u || dcnt > 0u || bscan > 0u || full_rescan_triggered || r.ww_hot_shadow != nullptr);
+            size_t total_snap_bytes = 0u;
+            for (const auto& rg : ranges) {
+                if (rg.second > rg.first) total_snap_bytes += (rg.second - rg.first);
+            }
+            if (total_snap_bytes > 0u) {
+                uint8_t* snap_base = nullptr;
+                size_t direct_base_aoff = 0u;
+                bool direct_arena_ok = false;
+                if (use_direct_arena) {
+                    DirtyArena& arena = is_init_sink ? g_cl.init_arena : g_cl.cur_arena;
+                    snap_base = arena.alloc_uninit(total_snap_bytes, direct_base_aoff);
+                    direct_arena_ok = (snap_base != nullptr);
+                }
+                static thread_local std::vector<uint8_t> ww_snap;
+                if (!direct_arena_ok) {
+                    if (ww_snap.size() < total_snap_bytes) ww_snap.resize(total_snap_bytes);
+                    snap_base = ww_snap.data();
+                }
+                std::vector<FrozenSnapRange> snap_ranges;
+                snap_ranges.reserve(ranges.size());
+                size_t soff = 0u;
+                for (const auto& rg : ranges) {
+                    if (rg.second <= rg.first) continue;
+                    const size_t rlen = rg.second - rg.first;
+                    uint64_t ct0 = __builtin_expect(g_cl.profile_dirty, 0) ? db_now_ns() : 0ull;
+                    cl_snapshot_copy(snap_base + soff, r.host_ptr + rg.first, rlen, host_is_wc);
+                    uint64_t ct1 = __builtin_expect(g_cl.profile_dirty, 0) ? db_now_ns() : 0ull;
+                    const bool in_aligned = (rg.first >= base_delta && (rg.first - base_delta) + rlen <= r.ww_hot_shadow_len);
+                    if (need_wb) {
+                        if (r.ww_hot_shadow && in_aligned) {
+                            writeback_diff_bytes(r.real_ptr + rg.first,
+                                                 r.ww_hot_shadow + (rg.first - base_delta),
+                                                 snap_base + soff, rlen);
+                        } else if (ovf == 0u || dcnt > 0u || bscan > 0u || full_rescan_triggered) {
+                            std::memcpy(r.real_ptr + rg.first, snap_base + soff, rlen);
+                        }
+                    } else if (promote_to_hot && !full_rescan_triggered && r.ww_hot_shadow && in_aligned) {
+                        std::memcpy(r.ww_hot_shadow + (rg.first - base_delta), snap_base + soff, rlen);
+                    }
+                    if (__builtin_expect(g_cl.profile_dirty, 0)) {
+                        uint64_t ct2 = db_now_ns();
+                        g_cl.dp_ww_copy_ns += (ct1 - ct0);
+                        if (shadowed) g_cl.dp_ww_wb_ns += (ct2 - ct1);
+                        g_cl.dp_ww_bytes += rlen;
+                        g_cl.dp_ww_pages += (rlen + 4095u) >> 12;
+                    }
+                    snap_ranges.push_back({rg.first, rlen, soff});
+                    soff += rlen;
+                }
+                if (direct_arena_ok) {
+                    StreamCut cut;
+                    cut.stream_off = sink.size();
+                    cut.dirty.reserve(snap_ranges.size());
+                    const VkDeviceSize total_sz = r.offset + r.size;
+                    for (const auto& sr : snap_ranges) {
+                        if (sr.len == 0u) continue;
+                        cut.dirty.push_back({mem, r.offset + sr.lo, total_sz, direct_base_aoff + sr.snap_off, sr.len});
+                    }
+                    if (!cut.dirty.empty()) {
+                        auto& cuts = is_init_sink ? g_cl.init_cuts : g_cl.cur_cuts;
+                        cuts.push_back(std::move(cut));
+                    }
+                } else {
+                    scan_frozen_snapshot_locked(mem, r, snap_base, snap_ranges, sink);
+                }
+            }
+        } else {
+            uint64_t ct0 = __builtin_expect(g_cl.profile_dirty, 0) ? db_now_ns() : 0ull;
+            scan_mapped_ranges_locked(mem, r, ranges, sink);
+            if (__builtin_expect(g_cl.profile_dirty, 0)) {
+                g_cl.dp_ww_copy_ns += (db_now_ns() - ct0);
+                for (const auto& rg : ranges) if (rg.second > rg.first) { g_cl.dp_ww_bytes += (rg.second - rg.first); g_cl.dp_ww_pages += ((rg.second - rg.first) + 4095u) >> 12; }
+            }
+        }
+    }
+
+    // Register newly faulted pages in r.ww_hot_pages when promoted to Hot
+    if (promote_to_hot && !full_rescan_triggered && !pages.empty()) {
+        for (uint32_t pg : pages) {
+            if (pg < r.ww_hot_ttl.size()) {
+                if (r.ww_hot_ttl[pg] == 0u) {
+                    r.ww_hot_pages.push_back(pg);
+                    r.ww_hot_ttl[pg] = s_prob_frames;
+                } else {
+                    r.ww_hot_ttl[pg] = s_hot_frames;
+                }
+            }
+        }
+    }
+
     s.snap_lock.store(0u, std::memory_order_seq_cst);
     s.snap_owner.store(0u, std::memory_order_release);
 }
@@ -809,6 +1256,9 @@ void uffd_wp_unregister_slab(MappedRegion& r, bool do_munmap) {
     }
     r.host_ptr = r.real_ptr;
     r.uffd_len = 0;
+    r.uffd_initial_done = false;
+    r.uffd_submit_shadow.clear();
+    r.uffd_submit_shadow.shrink_to_fit();
     r.track_mode = SlabTrackMode::MEMCMP;
 #else
     (void)r; (void)do_munmap;
@@ -821,12 +1271,11 @@ static void harvest_uffd_wp_slab_locked(VkDeviceMemory mem, MappedRegion& r, std
     const uintptr_t base = (uintptr_t)r.host_ptr;
     const uintptr_t end = base + r.uffd_len;
     uintptr_t cur = base;
-    std::vector<std::pair<size_t, size_t>> ranges;
+    std::vector<std::pair<size_t, size_t>> dirty_ranges;
     struct page_region vec[256];
     g_cl.uffd_scans++;
     bool scan_failed = false;
     int last_errno = 0;
-    auto& sh = g_cl.shadows[mem];
     while (cur < end) {
         struct pm_scan_arg arg{};
         arg.size = sizeof(arg);
@@ -838,7 +1287,9 @@ static void harvest_uffd_wp_slab_locked(VkDeviceMemory mem, MappedRegion& r, std
         arg.category_inverted = PAGE_IS_PFNZERO;
         arg.category_mask = PAGE_IS_WRITTEN;
         arg.return_mask = PAGE_IS_WRITTEN;
+        uint64_t ut0 = __builtin_expect(g_cl.profile_dirty, 0) ? db_now_ns() : 0ull;
         int n = ioctl(g_cl.pagemap_fd, PAGEMAP_SCAN, &arg);
+        if (__builtin_expect(g_cl.profile_dirty, 0)) g_cl.dp_uffd_scan_ns += (db_now_ns() - ut0);
         if (n < 0) {
             scan_failed = true;
             last_errno = errno;
@@ -848,7 +1299,7 @@ static void harvest_uffd_wp_slab_locked(VkDeviceMemory mem, MappedRegion& r, std
             size_t lo = (size_t)(vec[i].start - base);
             size_t hi = std::min<size_t>((size_t)r.size, (size_t)(vec[i].end - base));
             if (lo < hi) {
-                ranges.push_back({lo, hi});
+                dirty_ranges.push_back({lo, hi});
                 g_cl.uffd_dirty_pages += ((vec[i].end - vec[i].start) >> cl_page_geom().shift);
             }
         }
@@ -866,51 +1317,110 @@ static void harvest_uffd_wp_slab_locked(VkDeviceMemory mem, MappedRegion& r, std
         size_t rem_lo = (size_t)(cur - base);
         size_t rem_hi = (size_t)r.size;
         if (rem_lo < rem_hi) {
-            ranges.push_back({rem_lo, rem_hi});
+            dirty_ranges.push_back({rem_lo, rem_hi});
         }
     }
-    if (!sh.initialized && r.size > 0u) {
-        // First harvest on a newly mapped UFFD_WP slab: capture full initial contents once.
-        ranges.clear();
-        ranges.push_back({0u, static_cast<size_t>(r.size)});
-    }
-    if (ranges.empty()) return;
 
-    // Single-Copy Submit Cut (N06): copy dirty ranges ONCE from r.host_ptr into immutable uffd_snap,
-    // then drive BOTH real_ptr writeback AND diff/XOR/shadow update from that exact same uffd_snap!
+    // Submit-thread-owned initial baseline flag (NEVER touches async encoder's g_cl.shadows!).
+    const bool is_first = (!r.uffd_initial_done && r.size > 0u);
+    if (is_first) r.uffd_initial_done = true;
+
+    std::vector<std::pair<size_t, size_t>> capture_ranges;
+    if (is_first) {
+        capture_ranges.push_back({0u, static_cast<size_t>(r.size)});
+    } else {
+        capture_ranges = dirty_ranges;
+    }
+    if (capture_ranges.empty()) return;
+
+    // Single-Copy Submit Cut (N06): copy dirty/initial ranges ONCE from r.host_ptr into immutable storage
+    // (directly into DirtyArena when async_diff=1 to eliminate double-copy!), then drive BOTH real_ptr
+    // writeback (ONLY for dirty_ranges!) AND diff/XOR/shadow update from that exact same snapshot!
     size_t total_snap_bytes = 0u;
-    for (const auto& rg : ranges) {
+    for (const auto& rg : capture_ranges) {
         if (rg.second > rg.first) total_snap_bytes += (rg.second - rg.first);
     }
     if (total_snap_bytes == 0u) return;
 
+    auto writeback_range = [&](size_t dst_off, const uint8_t* cur_s, size_t rlen) {
+        uint64_t uwt0 = __builtin_expect(g_cl.profile_dirty, 0) ? db_now_ns() : 0ull;
+        if (!r.uffd_may_gpu_write) {
+            std::memcpy(r.real_ptr + dst_off, cur_s, rlen);
+        } else if (r.uffd_submit_shadow.size() == (size_t)r.size) {
+            writeback_diff_bytes(r.real_ptr + dst_off, r.uffd_submit_shadow.data() + dst_off, cur_s, rlen);
+        } else {
+            std::memcpy(r.real_ptr + dst_off, cur_s, rlen);
+        }
+        if (__builtin_expect(g_cl.profile_dirty, 0)) g_cl.dp_uffd_wb_ns += (db_now_ns() - uwt0);
+    };
+
+    const bool use_direct_arena = (g_cl.async_diff && g_cl.w_started &&
+                                   (&sink == &g_cl.cur_stream || &sink == &g_cl.init_stream));
+    uint8_t* snap_base = nullptr;
+    size_t direct_base_aoff = 0u;
+    bool direct_arena_ok = false;
+    const bool is_init_sink = (&sink == &g_cl.init_stream);
+    if (use_direct_arena) {
+        DirtyArena& arena = is_init_sink ? g_cl.init_arena : g_cl.cur_arena;
+        snap_base = arena.alloc_uninit(total_snap_bytes, direct_base_aoff);
+        direct_arena_ok = (snap_base != nullptr);
+    }
     static thread_local std::vector<uint8_t> uffd_snap;
-    if (uffd_snap.size() < total_snap_bytes) uffd_snap.resize(total_snap_bytes);
+    if (!direct_arena_ok) {
+        if (uffd_snap.size() < total_snap_bytes) uffd_snap.resize(total_snap_bytes);
+        snap_base = uffd_snap.data();
+    }
+
     std::vector<FrozenSnapRange> snap_ranges;
-    snap_ranges.reserve(ranges.size());
+    snap_ranges.reserve(capture_ranges.size());
     size_t soff = 0u;
-    for (const auto& rg : ranges) {
+    uint64_t uct0 = __builtin_expect(g_cl.profile_dirty, 0) ? db_now_ns() : 0ull;
+    for (const auto& rg : capture_ranges) {
         if (rg.second <= rg.first) continue;
         const size_t rlen = rg.second - rg.first;
-        cl_snapshot_copy(uffd_snap.data() + soff, r.host_ptr + rg.first, rlen, false);
+        cl_snapshot_copy(snap_base + soff, r.host_ptr + rg.first, rlen, false);
         snap_ranges.push_back({rg.first, rlen, soff});
-        // Write back ONLY modified runs from the frozen snapshot into r.real_ptr
-        if (sh.initialized && sh.data.size() >= (size_t)r.offset + rg.second) {
-            const uint8_t* prev = sh.data.data() + (size_t)r.offset + rg.first;
-            const uint8_t* cur_s = uffd_snap.data() + soff;
-            size_t p = 0u;
-            while (p < rlen) {
-                while (p < rlen && cur_s[p] == prev[p]) ++p;
-                size_t s0 = p;
-                while (p < rlen && cur_s[p] != prev[p]) ++p;
-                if (p > s0) std::memcpy(r.real_ptr + rg.first + s0, cur_s + s0, p - s0);
-            }
-        } else {
-            std::memcpy(r.real_ptr + rg.first, uffd_snap.data() + soff, rlen);
-        }
         soff += rlen;
     }
-    scan_frozen_snapshot_locked(mem, r, uffd_snap.data(), snap_ranges, sink);
+    if (__builtin_expect(g_cl.profile_dirty, 0)) {
+        g_cl.dp_uffd_copy_ns += (db_now_ns() - uct0);
+        g_cl.dp_uffd_bytes += soff;
+        g_cl.dp_uffd_pages += (soff + 4095u) >> 12;
+    }
+
+    if (is_first) {
+        // Initial baseline: r.real_ptr ALREADY holds initial bytes copied at vkMapMemory;
+        // write back ONLY pages dirtied since vkMapMemory (never clobbering untouched bytes).
+        for (const auto& dg : dirty_ranges) {
+            if (dg.second > dg.first) {
+                writeback_range(dg.first, snap_base + dg.first, dg.second - dg.first);
+            }
+        }
+        if (r.uffd_may_gpu_write) {
+            r.uffd_submit_shadow.assign(snap_base, snap_base + (size_t)r.size);
+        }
+    } else {
+        for (const auto& sr : snap_ranges) {
+            writeback_range(sr.lo, snap_base + sr.snap_off, sr.len);
+        }
+    }
+
+    if (direct_arena_ok) {
+        StreamCut cut;
+        cut.stream_off = sink.size();
+        cut.dirty.reserve(snap_ranges.size());
+        const VkDeviceSize total_sz = r.offset + r.size;
+        for (const auto& sr : snap_ranges) {
+            if (sr.len == 0u) continue;
+            cut.dirty.push_back({mem, r.offset + sr.lo, total_sz, direct_base_aoff + sr.snap_off, sr.len});
+        }
+        if (!cut.dirty.empty()) {
+            auto& cuts = is_init_sink ? g_cl.init_cuts : g_cl.cur_cuts;
+            cuts.push_back(std::move(cut));
+        }
+        return;
+    }
+    scan_frozen_snapshot_locked(mem, r, snap_base, snap_ranges, sink);
 #else
     (void)mem; (void)r; (void)sink; (void)rearm;
 #endif

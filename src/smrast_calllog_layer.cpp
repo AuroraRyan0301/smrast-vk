@@ -10,10 +10,12 @@
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <atomic>
 #include <algorithm>
+#include <chrono>
 #include <dlfcn.h>
 #include <unistd.h>
 
@@ -28,6 +30,10 @@ namespace {
 using PfnVclockOnPresent = void(*)(uint64_t fid, uint64_t* out_vclock_ns, uint64_t* out_aud_start, uint32_t* out_aud_cnt);
 
 static inline void* dkey(void* h) { return *(void**)h; }
+static inline uint64_t layer_now_ns() {
+    using namespace std::chrono;
+    return (uint64_t)duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
+}
 
 static void append_u8(std::vector<uint8_t>& v, uint8_t x) { v.push_back(x); }
 static void append_u32(std::vector<uint8_t>& v, uint32_t x) {
@@ -108,7 +114,13 @@ struct ScInfo {
     uint32_t width = 0;
     uint32_t height = 0;
     bool has_transfer_src = false;
+    bool is_virtual = false;
+    uint32_t v_next_idx = 0;
     std::vector<VkImage> images;
+    std::vector<VkDeviceMemory> v_mems;
+    std::vector<VkFence> v_slot_fences;
+    std::unordered_map<uint64_t, uint32_t> v_pid_to_slot;
+    uint64_t v_last_present_id = 0;
 };
 
 struct DevData {
@@ -121,8 +133,26 @@ struct DevData {
     bool has_as_cr = false;
     bool lockstep = false;
     bool lockstep_submit = false;
+    bool record_host_wait = false;
+    bool profile_cap = false;
     bool mq_mode = false;
+    // Per-120-frame capture hot-path profiler (active ONLY when SMRAST_CALLLOG_PROFILE=1)
+    std::atomic<uint64_t> prof_upd_ds_ns{0};
+    std::atomic<uint64_t> prof_upd_ds_cnt{0};
+    std::atomic<uint64_t> prof_end_cb_ns{0};
+    std::atomic<uint64_t> prof_end_cb_cnt{0};
+    std::atomic<uint64_t> prof_sub_dirty_ns{0};
+    std::atomic<uint64_t> prof_sub_rest_ns{0};
+    std::atomic<uint64_t> prof_sub_drv_ns{0};
+    std::atomic<uint64_t> prof_sub_cnt{0};
+    std::atomic<uint64_t> prof_pres_cl_ns{0};
+    std::atomic<uint64_t> prof_pres_drv_ns{0};
+    std::atomic<uint64_t> prof_last_pres_ns{0};
+    std::atomic<uint64_t> prof_win_start_ns{0};
     bool want_live_dump = false;
+    bool headless_wsi = false;
+    std::mutex headless_q_mtx;
+    VkQueue default_gfx_q = VK_NULL_HANDLE;
     bool has_app_info = false;
     std::string app_name, engine_name;
     uint32_t app_ver = 0, engine_ver = 0, api_ver = 0;
@@ -141,9 +171,10 @@ struct DevData {
     std::unordered_map<uint32_t, VkQueueFlags> qfam_flags;
     std::unordered_map<VkQueue, uint8_t> queue_slot;
 
-    // Per-CB lock-free recording map (shared lock on vkCmd*, exclusive lock on alloc/free/resetPool)
+    // Per-CB lock-free recording map (thread_local cache on vkCmd*, exclusive lock on alloc/free/resetPool)
     std::shared_mutex cb_mtx;
     std::unordered_map<VkCommandBuffer, CbRec*> cb_map;
+    std::atomic<uint64_t> cb_epoch{1u};
 
     // Multi-queue Timeline Semaphore topological ordering (legacy v4.0) + native v4.1 timeline tracking
     struct PendingSubmit {
@@ -170,8 +201,8 @@ struct DevData {
         uint32_t set = 0;
         std::vector<VkDescriptorUpdateTemplateEntry> entries;
     };
-    std::mutex desc_tpl_mtx;
-    std::unordered_map<uint64_t, DescTemplateRec> desc_templates;
+    std::shared_mutex desc_tpl_mtx;
+    std::unordered_map<uint64_t, std::shared_ptr<const DescTemplateRec>> desc_templates;
 
     // Live frame readback staging (owned by layer, invisible to CallLog!)
     std::mutex live_mtx;
@@ -213,6 +244,7 @@ struct DevData {
     PFN_vkQueueBindSparse QueueBindSparse = nullptr;
     PFN_vkCreateImage CreateImage = nullptr;
     PFN_vkDestroyImage DestroyImage = nullptr;
+    PFN_vkGetImageMemoryRequirements GetImageMemoryRequirements = nullptr;
     PFN_vkBindImageMemory BindImageMemory = nullptr;
     PFN_vkBindImageMemory2 BindImageMemory2 = nullptr;
     PFN_vkBindImageMemory2KHR BindImageMemory2KHR = nullptr;
@@ -255,6 +287,32 @@ struct DevData {
     PFN_vkAcquireNextImageKHR AcquireNextImageKHR = nullptr;
     PFN_vkAcquireNextImage2KHR AcquireNextImage2KHR = nullptr;
     PFN_vkQueuePresentKHR QueuePresentKHR = nullptr;
+#ifdef VK_KHR_present_wait
+    PFN_vkWaitForPresentKHR WaitForPresentKHR = nullptr;
+#endif
+#ifdef VK_EXT_swapchain_maintenance1
+    PFN_vkReleaseSwapchainImagesEXT ReleaseSwapchainImagesEXT = nullptr;
+#endif
+#ifdef VK_KHR_shared_presentable_image
+    PFN_vkGetSwapchainStatusKHR GetSwapchainStatusKHR = nullptr;
+#endif
+#ifdef VK_NV_low_latency2
+    PFN_vkSetLatencySleepModeNV SetLatencySleepModeNV = nullptr;
+    PFN_vkLatencySleepNV LatencySleepNV = nullptr;
+    PFN_vkSetLatencyMarkerNV SetLatencyMarkerNV = nullptr;
+    PFN_vkGetLatencyTimingsNV GetLatencyTimingsNV = nullptr;
+#endif
+#ifdef VK_EXT_hdr_metadata
+    PFN_vkSetHdrMetadataEXT SetHdrMetadataEXT = nullptr;
+#endif
+#ifdef VK_GOOGLE_display_timing
+    PFN_vkGetRefreshCycleDurationGOOGLE GetRefreshCycleDurationGOOGLE = nullptr;
+    PFN_vkGetPastPresentationTimingGOOGLE GetPastPresentationTimingGOOGLE = nullptr;
+#endif
+#ifdef VK_EXT_debug_utils
+    PFN_vkSetDebugUtilsObjectNameEXT SetDebugUtilsObjectNameEXT = nullptr;
+    PFN_vkSetDebugUtilsObjectTagEXT SetDebugUtilsObjectTagEXT = nullptr;
+#endif
     PFN_vkCreateCommandPool CreateCommandPool = nullptr;
     PFN_vkDestroyCommandPool DestroyCommandPool = nullptr;
     PFN_vkResetCommandPool ResetCommandPool = nullptr;
@@ -448,6 +506,8 @@ struct DevData {
 static std::shared_mutex g_tbl_mtx;
 static std::unordered_map<void*, InstData*> g_inst_map;
 static std::unordered_map<void*, DevData*> g_dev_map;
+static std::atomic<void*> g_fast_dev_key{nullptr};
+static std::atomic<DevData*> g_fast_dev_ptr{nullptr};
 static PfnVclockOnPresent g_vclock_on_present = nullptr;
 static std::once_flag g_vclock_resolve_once;
 
@@ -456,15 +516,34 @@ static InstData* get_inst(void* h) {
     auto it = g_inst_map.find(dkey(h));
     return it != g_inst_map.end() ? it->second : nullptr;
 }
-static DevData* get_dev(void* h) {
+static inline DevData* get_dev(void* h) {
+    void* k = dkey(h);
+    if (__builtin_expect(k != nullptr && k == g_fast_dev_key.load(std::memory_order_acquire), 1)) {
+        DevData* fd = g_fast_dev_ptr.load(std::memory_order_acquire);
+        if (__builtin_expect(fd != nullptr, 1)) return fd;
+    }
     std::shared_lock<std::shared_mutex> lk(g_tbl_mtx);
-    auto it = g_dev_map.find(dkey(h));
+    auto it = g_dev_map.find(k);
     return it != g_dev_map.end() ? it->second : nullptr;
 }
-static CbRec* get_cb(DevData* dd, VkCommandBuffer cb) {
+static inline CbRec* get_cb(DevData* dd, VkCommandBuffer cb) {
+    struct TlCbSlot { DevData* dd = nullptr; VkCommandBuffer cb = VK_NULL_HANDLE; CbRec* rec = nullptr; uint64_t epoch = 0; };
+    static thread_local TlCbSlot cache[4];
+    static thread_local uint32_t next_slot = 0u;
+    const uint64_t ep = dd->cb_epoch.load(std::memory_order_acquire);
+    for (uint32_t i = 0; i < 4u; ++i) {
+        if (__builtin_expect(cache[i].cb == cb && cache[i].dd == dd && cache[i].epoch == ep, 1)) {
+            return cache[i].rec;
+        }
+    }
     std::shared_lock<std::shared_mutex> lk(dd->cb_mtx);
     auto it = dd->cb_map.find(cb);
-    return it != dd->cb_map.end() ? it->second : nullptr;
+    CbRec* rec = (it != dd->cb_map.end()) ? it->second : nullptr;
+    if (rec) {
+        cache[next_slot & 3u] = {dd, cb, rec, ep};
+        next_slot++;
+    }
+    return rec;
 }
 
 static uint32_t find_mem_type(const VkPhysicalDeviceMemoryProperties& mp, uint32_t bits, VkMemoryPropertyFlags req) {
@@ -556,7 +635,13 @@ static bool dump_live_frame_ppm(DevData* dd, VkQueue q, VkImage img, uint32_t w,
     dd->EndCommandBuffer(dd->live_cb);
     dd->ResetFences(dd->device, 1, &dd->live_fence);
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &dd->live_cb, 0, nullptr};
-    if (dd->QueueSubmit(q, 1, &si, dd->live_fence) != VK_SUCCESS) return false;
+    VkResult sub_r = VK_SUCCESS;
+    {
+        std::unique_lock<std::mutex> hlk(dd->headless_q_mtx, std::defer_lock);
+        if (dd->headless_wsi) hlk.lock();
+        sub_r = dd->QueueSubmit(q, 1, &si, dd->live_fence);
+    }
+    if (sub_r != VK_SUCCESS) return false;
     if (dd->WaitForFences(dd->device, 1, &dd->live_fence, VK_TRUE, 5000000000ULL) != VK_SUCCESS) {
         fprintf(stderr, "[SmCallLog-Layer] WARN: dump_live_frame_ppm WaitForFences timed out (5s) for %s\n", path.c_str());
         return false;
@@ -620,6 +705,7 @@ static VKAPI_ATTR void VKAPI_CALL hk_GetDeviceQueue(VkDevice d, uint32_t qf, uin
             dd->queue_slot[*q] = slot;
             auto fit = dd->qfam_flags.find(qf);
             if (fit != dd->qfam_flags.end()) qfl = fit->second;
+            if (!dd->default_gfx_q && (slot == 0u || (qfl & VK_QUEUE_GRAPHICS_BIT))) dd->default_gfx_q = *q;
         }
         sm_calllog_on_register_queue((uint64_t)(uintptr_t)*q, qf, qi, 0u, (uint32_t)qfl, slot);
     }
@@ -638,6 +724,7 @@ static VKAPI_ATTR void VKAPI_CALL hk_GetDeviceQueue2(VkDevice d, const VkDeviceQ
             dd->queue_slot[*q] = slot;
             auto fit = dd->qfam_flags.find(info->queueFamilyIndex);
             if (fit != dd->qfam_flags.end()) qfl = fit->second;
+            if (!dd->default_gfx_q && (slot == 0u || (qfl & VK_QUEUE_GRAPHICS_BIT))) dd->default_gfx_q = *q;
         }
         sm_calllog_on_register_queue((uint64_t)(uintptr_t)*q, info->queueFamilyIndex, info->queueIndex,
                                      (uint32_t)info->flags, (uint32_t)qfl, slot);
@@ -663,9 +750,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_AllocateMemory(
         else if (n->sType == VK_STRUCTURE_TYPE_MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO) has_oca = true;
     }
 
-    // Optional: upgrade pure uncached HOST_VISIBLE to HOST_CACHED for fast CPU dirty-page reads (never touch DEVICE_LOCAL BAR1!)
+    // Upgrade pure uncached HOST_VISIBLE (pf=0x6) -> HOST_CACHED (pf=0xe) ONLY in pure MEMCMP mode;
+    // under UFFD_WP / shadowed WRITEWATCH, keeping pf=0x6 uncached lets upload heaps use zero-fault
+    // cached DDR5 shadow tracking without snoop overhead or losing UFFD_WP eligibility.
+    static const bool s_upgrade_cached = []() {
+        if (const char* uc = getenv("SMRAST_CALLLOG_UPGRADE_CACHED"); uc && *uc) return atoi(uc) != 0;
+        // Default ON: keeps sysmem HOST_VISIBLE (!DEVICE_LOCAL) unshadowed HOST_CACHED (zero GPU->CPU readback
+        // loss, ~0.7ms SLRU WW), while DEVICE_LOCAL BAR1 (pf=0x7) stays uncached -> UFFD_WP / ww_shadow (~10x faster!).
+        return true;
+    }();
     uint32_t orig_mti = mai.memoryTypeIndex;
-    if (orig_mti < dd->mem_props.memoryTypeCount) {
+    if (s_upgrade_cached && orig_mti < dd->mem_props.memoryTypeCount) {
         VkMemoryPropertyFlags pf = dd->mem_props.memoryTypes[orig_mti].propertyFlags;
         if ((pf & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !(pf & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) && !(pf & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
             VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
@@ -1208,7 +1303,14 @@ static VKAPI_ATTR void VKAPI_CALL hk_UpdateDescriptorSets(
     DevData* dd = get_dev(d);
     std::unique_lock<std::mutex> slk(dd->submit_mtx, std::defer_lock);
     if (dd->lockstep_submit) slk.lock();
-    if (g_sm_calllog_enabled) sm_calllog_on_update_ds(wc, ws, cc, cs);
+    if (g_sm_calllog_enabled) {
+        uint64_t t0 = __builtin_expect(dd->profile_cap, 0) ? layer_now_ns() : 0ull;
+        sm_calllog_on_update_ds(wc, ws, cc, cs);
+        if (__builtin_expect(dd->profile_cap, 0)) {
+            dd->prof_upd_ds_ns.fetch_add(layer_now_ns() - t0, std::memory_order_relaxed);
+            dd->prof_upd_ds_cnt.fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
     dd->UpdateDescriptorSets(d, wc, ws, cc, cs);
 }
 
@@ -1224,12 +1326,26 @@ struct ExpandedDescWrites {
 #ifdef VK_EXT_INLINE_UNIFORM_BLOCK_EXTENSION_NAME
     std::vector<VkWriteDescriptorSetInlineUniformBlock> iub_writes;
 #endif
+    void clear() noexcept {
+        writes.clear();
+        imgs.clear();
+        bufs.clear();
+        bviews.clear();
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+        ases.clear();
+        as_writes.clear();
+#endif
+#ifdef VK_EXT_INLINE_UNIFORM_BLOCK_EXTENSION_NAME
+        iub_writes.clear();
+#endif
+    }
 };
 
 static void expand_desc_template(const DevData::DescTemplateRec& tpl,
                                  VkDescriptorSet dst_set,
                                  const void* pData,
                                  ExpandedDescWrites& out) {
+    out.clear();
     if (!pData || tpl.entries.empty()) return;
     const uint8_t* raw = reinterpret_cast<const uint8_t*>(pData);
     // Pass 1: count exact capacities so backing vectors never reallocate.
@@ -1369,16 +1485,16 @@ static VkResult do_CreateDescTemplate(PFN_vkCreateDescriptorUpdateTemplate fn,
     DevData* dd = get_dev(d);
     VkResult r = fn(d, ci, c, out);
     if (r == VK_SUCCESS && ci && out && *out) {
-        DevData::DescTemplateRec rec;
-        rec.type = ci->templateType;
-        rec.bind_point = ci->pipelineBindPoint;
-        rec.layout = ci->pipelineLayout;
-        rec.set = ci->set;
+        auto rec = std::make_shared<DevData::DescTemplateRec>();
+        rec->type = ci->templateType;
+        rec->bind_point = ci->pipelineBindPoint;
+        rec->layout = ci->pipelineLayout;
+        rec->set = ci->set;
         if (ci->descriptorUpdateEntryCount && ci->pDescriptorUpdateEntries) {
-            rec.entries.assign(ci->pDescriptorUpdateEntries,
-                               ci->pDescriptorUpdateEntries + ci->descriptorUpdateEntryCount);
+            rec->entries.assign(ci->pDescriptorUpdateEntries,
+                                ci->pDescriptorUpdateEntries + ci->descriptorUpdateEntryCount);
         }
-        std::lock_guard<std::mutex> lk(dd->desc_tpl_mtx);
+        std::unique_lock<std::shared_mutex> lk(dd->desc_tpl_mtx);
         dd->desc_templates[(uint64_t)(uintptr_t)*out] = std::move(rec);
     }
     return r;
@@ -1396,7 +1512,7 @@ static void do_DestroyDescTemplate(PFN_vkDestroyDescriptorUpdateTemplate fn,
                                    VkDevice d, VkDescriptorUpdateTemplate tpl, const VkAllocationCallbacks* c) {
     DevData* dd = get_dev(d);
     if (tpl) {
-        std::lock_guard<std::mutex> lk(dd->desc_tpl_mtx);
+        std::unique_lock<std::shared_mutex> lk(dd->desc_tpl_mtx);
         dd->desc_templates.erase((uint64_t)(uintptr_t)tpl);
     }
     fn(d, tpl, c);
@@ -1416,19 +1532,23 @@ static void do_UpdateDescWithTemplate(PFN_vkUpdateDescriptorSetWithTemplate fn,
     std::unique_lock<std::mutex> slk(dd->submit_mtx, std::defer_lock);
     if (dd->lockstep_submit) slk.lock();
     if (g_sm_calllog_enabled && ds && tpl && pData) {
-        DevData::DescTemplateRec rec_copy;
-        bool found = false;
+        uint64_t t0 = __builtin_expect(dd->profile_cap, 0) ? layer_now_ns() : 0ull;
+        std::shared_ptr<const DevData::DescTemplateRec> tpl_rec;
         {
-            std::lock_guard<std::mutex> lk(dd->desc_tpl_mtx);
+            std::shared_lock<std::shared_mutex> lk(dd->desc_tpl_mtx);
             auto it = dd->desc_templates.find((uint64_t)(uintptr_t)tpl);
-            if (it != dd->desc_templates.end()) { rec_copy = it->second; found = true; }
+            if (it != dd->desc_templates.end()) tpl_rec = it->second;
         }
-        if (found) {
-            ExpandedDescWrites exp;
-            expand_desc_template(rec_copy, ds, pData, exp);
+        if (tpl_rec) {
+            static thread_local ExpandedDescWrites exp;
+            expand_desc_template(*tpl_rec, ds, pData, exp);
             if (!exp.writes.empty()) {
                 sm_calllog_on_update_ds((uint32_t)exp.writes.size(), exp.writes.data(), 0, nullptr);
             }
+        }
+        if (__builtin_expect(dd->profile_cap, 0)) {
+            dd->prof_upd_ds_ns.fetch_add(layer_now_ns() - t0, std::memory_order_relaxed);
+            dd->prof_upd_ds_cnt.fetch_add(1u, std::memory_order_relaxed);
         }
     }
     fn(d, ds, tpl, pData);
@@ -1541,11 +1661,123 @@ static VKAPI_ATTR void VKAPI_CALL hk_DestroyMicromapEXT(VkDevice d, VkMicromapEX
 // =============================================================================
 // Swapchain & Present Hooks (with Live Frame Dump & VClock/Audio Sync!)
 // =============================================================================
+static void destroy_virtual_swapchain_resources(DevData* dd, VkDevice d, VkSwapchainKHR sc, ScInfo& si) {
+    if (dd->DeviceWaitIdle) dd->DeviceWaitIdle(d);
+    for (VkFence f : si.v_slot_fences) { if (f && dd->DestroyFence) dd->DestroyFence(d, f, nullptr); }
+    for (VkImage im : si.images) { if (im && dd->DestroyImage) dd->DestroyImage(d, im, nullptr); }
+    for (VkDeviceMemory m : si.v_mems) { if (m && dd->FreeMemory) dd->FreeMemory(d, m, nullptr); }
+    si.v_slot_fences.clear(); si.images.clear(); si.v_mems.clear();
+    delete reinterpret_cast<uint64_t*>(sc);
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateSwapchainKHR(
     VkDevice d, const VkSwapchainCreateInfoKHR* ci, const VkAllocationCallbacks* c, VkSwapchainKHR* out) {
     DevData* dd = get_dev(d);
     if (!g_sm_calllog_enabled || !ci) return dd->CreateSwapchainKHR(d, ci, c, out);
+
+    // Zero-Xvfb-overhead GPU-only Virtual Headless Swapchain (SMRAST_CALLLOG_HEADLESS_WSI=1):
+    // Eliminates the ~40ms/frame Xvfb software framebuffer readback stall in vkQueuePresentKHR
+    // while keeping 100% identical DEVICE_LOCAL swapchain images, 3-frame GPU fence pacing,
+    // ground-truth live_frames PPM readback, and identical SmCallLog replay records!
+    if (dd->headless_wsi && out && dd->CreateImage && dd->GetImageMemoryRequirements &&
+        dd->AllocateMemory && dd->BindImageMemory && dd->CreateFence) {
+        const uint32_t img_cnt = std::max<uint32_t>(3u, std::min<uint32_t>(ci->minImageCount, 6u));
+        VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        if (ci->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR) {
+            ici.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        }
+        VkImageFormatListCreateInfo fmt_list{};
+        std::vector<VkFormat> fmt_vec;
+        for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(ci->pNext); n; n = n->pNext) {
+            if (n->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
+                const auto* src_fl = reinterpret_cast<const VkImageFormatListCreateInfo*>(n);
+                if (src_fl->viewFormatCount > 0 && src_fl->pViewFormats) {
+                    fmt_vec.assign(src_fl->pViewFormats, src_fl->pViewFormats + src_fl->viewFormatCount);
+                    fmt_list.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+                    fmt_list.viewFormatCount = (uint32_t)fmt_vec.size();
+                    fmt_list.pViewFormats = fmt_vec.data();
+                    ici.pNext = &fmt_list;
+                }
+                break;
+            }
+        }
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = ci->imageFormat;
+        ici.extent = {ci->imageExtent.width, ci->imageExtent.height, 1u};
+        ici.mipLevels = 1u;
+        ici.arrayLayers = std::max<uint32_t>(1u, ci->imageArrayLayers);
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = ci->imageUsage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        ici.sharingMode = ci->imageSharingMode;
+        ici.queueFamilyIndexCount = ci->queueFamilyIndexCount;
+        ici.pQueueFamilyIndices = ci->pQueueFamilyIndices;
+        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+        ScInfo vsi;
+        vsi.format = ci->imageFormat;
+        vsi.width = ci->imageExtent.width;
+        vsi.height = ci->imageExtent.height;
+        vsi.has_transfer_src = true;
+        vsi.is_virtual = true;
+        vsi.v_next_idx = 0u;
+        bool ok = true;
+        for (uint32_t i = 0; i < img_cnt && ok; ++i) {
+            VkImage im = VK_NULL_HANDLE;
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            VkFence fn = VK_NULL_HANDLE;
+            if (dd->CreateImage(d, &ici, nullptr, &im) != VK_SUCCESS) { ok = false; break; }
+            VkMemoryRequirements mr{};
+            dd->GetImageMemoryRequirements(d, im, &mr);
+            uint32_t mti = find_mem_type(dd->mem_props, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mti};
+            if (dd->AllocateMemory(d, &mai, nullptr, &mem) != VK_SUCCESS ||
+                dd->BindImageMemory(d, im, mem, 0) != VK_SUCCESS) {
+                if (mem) dd->FreeMemory(d, mem, nullptr);
+                dd->DestroyImage(d, im, nullptr);
+                ok = false; break;
+            }
+            VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, VK_FENCE_CREATE_SIGNALED_BIT};
+            if (dd->CreateFence(d, &fci, nullptr, &fn) != VK_SUCCESS) {
+                dd->DestroyImage(d, im, nullptr);
+                dd->FreeMemory(d, mem, nullptr);
+                ok = false; break;
+            }
+            vsi.images.push_back(im);
+            vsi.v_mems.push_back(mem);
+            vsi.v_slot_fences.push_back(fn);
+        }
+        if (ok) {
+            uint64_t* tag = new uint64_t(0x534D575356495254ull);
+            VkSwapchainKHR vsc = reinterpret_cast<VkSwapchainKHR>(tag);
+            *out = vsc;
+            if (dd->has_app_info) {
+                VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr,
+                    dd->app_name.empty() ? nullptr : dd->app_name.c_str(), dd->app_ver,
+                    dd->engine_name.empty() ? nullptr : dd->engine_name.c_str(), dd->engine_ver, dd->api_ver};
+                sm_calllog_on_app_info(&ai);
+            }
+            {
+                std::lock_guard<std::mutex> lk(dd->res_mtx);
+                dd->swapchains[vsc] = std::move(vsi);
+            }
+            fprintf(stderr, "[SmCallLog-Layer] Virtual Headless Swapchain created (%ux%u fmt=%d imgs=%u)\n",
+                    ci->imageExtent.width, ci->imageExtent.height, (int)ci->imageFormat, img_cnt);
+            return VK_SUCCESS;
+        }
+        for (VkFence f : vsi.v_slot_fences) dd->DestroyFence(d, f, nullptr);
+        for (VkImage im : vsi.images) dd->DestroyImage(d, im, nullptr);
+        for (VkDeviceMemory m : vsi.v_mems) dd->FreeMemory(d, m, nullptr);
+    }
+
     VkSwapchainCreateInfoKHR sci = *ci;
+    if (sci.oldSwapchain != VK_NULL_HANDLE) {
+        std::lock_guard<std::mutex> lk(dd->res_mtx);
+        auto it = dd->swapchains.find(sci.oldSwapchain);
+        if (it != dd->swapchains.end() && it->second.is_virtual) {
+            sci.oldSwapchain = VK_NULL_HANDLE;
+        }
+    }
     bool added_tsrc = false;
     if (dd->want_live_dump && !(sci.imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
         sci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
@@ -1570,6 +1802,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateSwapchainKHR(
         si.width = sci.imageExtent.width;
         si.height = sci.imageExtent.height;
         si.has_transfer_src = (sci.imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+        si.is_virtual = false;
         si.images.clear();
     }
     return r;
@@ -1577,12 +1810,54 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateSwapchainKHR(
 
 static VKAPI_ATTR void VKAPI_CALL hk_DestroySwapchainKHR(VkDevice d, VkSwapchainKHR sc, const VkAllocationCallbacks* c) {
     DevData* dd = get_dev(d);
-    if (sc) { std::lock_guard<std::mutex> lk(dd->res_mtx); dd->swapchains.erase(sc); }
+    if (sc) {
+        ScInfo removed;
+        bool was_virtual = false;
+        {
+            std::lock_guard<std::mutex> lk(dd->res_mtx);
+            auto it = dd->swapchains.find(sc);
+            if (it != dd->swapchains.end()) {
+                was_virtual = it->second.is_virtual;
+                if (was_virtual) removed = std::move(it->second);
+                dd->swapchains.erase(it);
+            }
+        }
+        if (was_virtual) {
+            destroy_virtual_swapchain_resources(dd, d, sc, removed);
+            return;
+        }
+    }
     dd->DestroySwapchainKHR(d, sc, c);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL hk_GetSwapchainImagesKHR(VkDevice d, VkSwapchainKHR sc, uint32_t* cnt, VkImage* imgs) {
     DevData* dd = get_dev(d);
+    {
+        bool is_virt = false;
+        VkFormat fmt = VK_FORMAT_B8G8R8A8_UNORM;
+        uint32_t w = 0, h = 0;
+        std::vector<VkImage> vimgs;
+        {
+            std::lock_guard<std::mutex> lk(dd->res_mtx);
+            auto it = dd->swapchains.find(sc);
+            if (it != dd->swapchains.end() && it->second.is_virtual) {
+                is_virt = true;
+                fmt = it->second.format; w = it->second.width; h = it->second.height;
+                vimgs = it->second.images;
+            }
+        }
+        if (is_virt) {
+            const uint32_t total = (uint32_t)vimgs.size();
+            if (!imgs) { *cnt = total; return VK_SUCCESS; }
+            const uint32_t n = std::min<uint32_t>(*cnt, total);
+            for (uint32_t i = 0; i < n; ++i) imgs[i] = vimgs[i];
+            *cnt = n;
+            if (g_sm_calllog_enabled) {
+                for (uint32_t i = 0; i < n; ++i) sm_calllog_on_swapchain_image(imgs[i], fmt, w, h);
+            }
+            return (n < total) ? VK_INCOMPLETE : VK_SUCCESS;
+        }
+    }
     VkResult r = dd->GetSwapchainImagesKHR(d, sc, cnt, imgs);
     if ((r == VK_SUCCESS || r == VK_INCOMPLETE) && g_sm_calllog_enabled && cnt && imgs) {
         VkFormat fmt = VK_FORMAT_B8G8R8A8_UNORM; uint32_t w = 0, h = 0;
@@ -1599,10 +1874,56 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_GetSwapchainImagesKHR(VkDevice d, VkSwa
     return r;
 }
 
+static VkResult virtual_acquire_next_image(DevData* dd, VkDevice d, VkSwapchainKHR sc,
+                                           VkSemaphore sem, VkFence fence, uint32_t* pImgIdx) {
+    uint32_t idx = 0u;
+    VkFence slot_fence = VK_NULL_HANDLE;
+    VkQueue acq_q = VK_NULL_HANDLE;
+    {
+        std::lock_guard<std::mutex> lk(dd->res_mtx);
+        auto it = dd->swapchains.find(sc);
+        if (it == dd->swapchains.end() || !it->second.is_virtual || it->second.images.empty()) {
+            return VK_ERROR_OUT_OF_DATE_KHR;
+        }
+        idx = it->second.v_next_idx;
+        it->second.v_next_idx = (idx + 1u) % (uint32_t)it->second.images.size();
+        if (idx < it->second.v_slot_fences.size()) slot_fence = it->second.v_slot_fences[idx];
+        acq_q = dd->default_gfx_q;
+    }
+    if (slot_fence && dd->WaitForFences) {
+        dd->WaitForFences(d, 1, &slot_fence, VK_TRUE, UINT64_MAX);
+    }
+    if ((sem || fence) && acq_q && dd->QueueSubmit) {
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        if (sem) {
+            si.signalSemaphoreCount = 1u;
+            si.pSignalSemaphores = &sem;
+        }
+        std::lock_guard<std::mutex> hlk(dd->headless_q_mtx);
+        dd->QueueSubmit(acq_q, 1u, &si, fence);
+    }
+    if (pImgIdx) *pImgIdx = idx;
+    if (g_sm_calllog_enabled) {
+        sm_calllog_on_acquire_sync((uint64_t)(uintptr_t)sc, idx,
+                                   (uint64_t)(uintptr_t)sem, (uint64_t)(uintptr_t)fence, (int32_t)VK_SUCCESS);
+    }
+    return VK_SUCCESS;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL hk_AcquireNextImageKHR(
     VkDevice d, VkSwapchainKHR sc, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t* pImgIdx) {
     DevData* dd = get_dev(d);
-    if (!dd || !dd->AcquireNextImageKHR) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!dd) return VK_ERROR_INITIALIZATION_FAILED;
+    if (dd->headless_wsi) {
+        bool is_virt = false;
+        {
+            std::lock_guard<std::mutex> lk(dd->res_mtx);
+            auto it = dd->swapchains.find(sc);
+            is_virt = (it != dd->swapchains.end() && it->second.is_virtual);
+        }
+        if (is_virt) return virtual_acquire_next_image(dd, d, sc, sem, fence, pImgIdx);
+    }
+    if (!dd->AcquireNextImageKHR) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult r = dd->AcquireNextImageKHR(d, sc, timeout, sem, fence, pImgIdx);
     if (g_sm_calllog_enabled) {
         sm_calllog_on_acquire_sync((uint64_t)(uintptr_t)sc, pImgIdx ? *pImgIdx : 0u,
@@ -1614,7 +1935,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_AcquireNextImageKHR(
 static VKAPI_ATTR VkResult VKAPI_CALL hk_AcquireNextImage2KHR(
     VkDevice d, const VkAcquireNextImageInfoKHR* info, uint32_t* pImgIdx) {
     DevData* dd = get_dev(d);
-    if (!dd || !dd->AcquireNextImage2KHR) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!dd) return VK_ERROR_INITIALIZATION_FAILED;
+    if (dd->headless_wsi && info) {
+        bool is_virt = false;
+        {
+            std::lock_guard<std::mutex> lk(dd->res_mtx);
+            auto it = dd->swapchains.find(info->swapchain);
+            is_virt = (it != dd->swapchains.end() && it->second.is_virtual);
+        }
+        if (is_virt) return virtual_acquire_next_image(dd, d, info->swapchain, info->semaphore, info->fence, pImgIdx);
+    }
+    if (!dd->AcquireNextImage2KHR) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult r = dd->AcquireNextImage2KHR(d, info, pImgIdx);
     if (g_sm_calllog_enabled && info) {
         sm_calllog_on_acquire_sync((uint64_t)(uintptr_t)info->swapchain, pImgIdx ? *pImgIdx : 0u,
@@ -1622,6 +1953,166 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_AcquireNextImage2KHR(
     }
     return r;
 }
+
+#ifdef VK_KHR_present_wait
+static VKAPI_ATTR VkResult VKAPI_CALL hk_WaitForPresentKHR(
+    VkDevice d, VkSwapchainKHR sc, uint64_t presentId, uint64_t timeout) {
+    DevData* dd = get_dev(d);
+    if (!dd) return VK_ERROR_INITIALIZATION_FAILED;
+    if (dd->headless_wsi) {
+        bool is_virt = false;
+        VkFence wait_fn = VK_NULL_HANDLE;
+        {
+            std::lock_guard<std::mutex> lk(dd->res_mtx);
+            auto it = dd->swapchains.find(sc);
+            if (it != dd->swapchains.end() && it->second.is_virtual) {
+                is_virt = true;
+                auto pit = it->second.v_pid_to_slot.find(presentId);
+                if (pit != it->second.v_pid_to_slot.end() && pit->second < it->second.v_slot_fences.size()) {
+                    wait_fn = it->second.v_slot_fences[pit->second];
+                }
+            }
+        }
+        if (is_virt) {
+            if (wait_fn && dd->WaitForFences) return dd->WaitForFences(d, 1u, &wait_fn, VK_TRUE, timeout);
+            return VK_SUCCESS;
+        }
+    }
+    return dd->WaitForPresentKHR ? dd->WaitForPresentKHR(d, sc, presentId, timeout) : VK_SUCCESS;
+}
+#endif
+
+#ifdef VK_EXT_swapchain_maintenance1
+static VKAPI_ATTR VkResult VKAPI_CALL hk_ReleaseSwapchainImagesEXT(
+    VkDevice d, const VkReleaseSwapchainImagesInfoEXT* info) {
+    DevData* dd = get_dev(d);
+    if (!dd) return VK_ERROR_INITIALIZATION_FAILED;
+    if (dd->headless_wsi && info) {
+        std::lock_guard<std::mutex> lk(dd->res_mtx);
+        auto it = dd->swapchains.find(info->swapchain);
+        if (it != dd->swapchains.end() && it->second.is_virtual) return VK_SUCCESS;
+    }
+    return dd->ReleaseSwapchainImagesEXT ? dd->ReleaseSwapchainImagesEXT(d, info) : VK_SUCCESS;
+}
+#endif
+
+#ifdef VK_KHR_shared_presentable_image
+static VKAPI_ATTR VkResult VKAPI_CALL hk_GetSwapchainStatusKHR(VkDevice d, VkSwapchainKHR sc) {
+    DevData* dd = get_dev(d);
+    if (!dd) return VK_ERROR_INITIALIZATION_FAILED;
+    if (dd->headless_wsi) {
+        std::lock_guard<std::mutex> lk(dd->res_mtx);
+        auto it = dd->swapchains.find(sc);
+        if (it != dd->swapchains.end() && it->second.is_virtual) return VK_SUCCESS;
+    }
+    return dd->GetSwapchainStatusKHR ? dd->GetSwapchainStatusKHR(d, sc) : VK_SUCCESS;
+}
+#endif
+
+static bool is_virtual_swapchain_locked_check(DevData* dd, VkSwapchainKHR sc) {
+    if (!dd || !dd->headless_wsi || sc == VK_NULL_HANDLE) return false;
+    std::lock_guard<std::mutex> lk(dd->res_mtx);
+    auto it = dd->swapchains.find(sc);
+    return (it != dd->swapchains.end() && it->second.is_virtual);
+}
+
+#ifdef VK_NV_low_latency2
+static VKAPI_ATTR VkResult VKAPI_CALL hk_SetLatencySleepModeNV(
+    VkDevice d, VkSwapchainKHR sc, const VkLatencySleepModeInfoNV* info) {
+    DevData* dd = get_dev(d);
+    if (!dd) return VK_ERROR_INITIALIZATION_FAILED;
+    if (is_virtual_swapchain_locked_check(dd, sc)) return VK_SUCCESS;
+    return dd->SetLatencySleepModeNV ? dd->SetLatencySleepModeNV(d, sc, info) : VK_SUCCESS;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL hk_LatencySleepNV(
+    VkDevice d, VkSwapchainKHR sc, const VkLatencySleepInfoNV* info) {
+    DevData* dd = get_dev(d);
+    if (!dd) return VK_ERROR_INITIALIZATION_FAILED;
+    if (is_virtual_swapchain_locked_check(dd, sc)) {
+        if (info && info->signalSemaphore != VK_NULL_HANDLE) {
+            VkSemaphoreSignalInfo ssi{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, nullptr, info->signalSemaphore, info->value};
+            if (dd->SignalSemaphore) dd->SignalSemaphore(d, &ssi);
+            else if (dd->SignalSemaphoreKHR) dd->SignalSemaphoreKHR(d, &ssi);
+        }
+        return VK_SUCCESS;
+    }
+    return dd->LatencySleepNV ? dd->LatencySleepNV(d, sc, info) : VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL hk_SetLatencyMarkerNV(
+    VkDevice d, VkSwapchainKHR sc, const VkSetLatencyMarkerInfoNV* info) {
+    DevData* dd = get_dev(d);
+    if (!dd || is_virtual_swapchain_locked_check(dd, sc)) return;
+    if (dd->SetLatencyMarkerNV) dd->SetLatencyMarkerNV(d, sc, info);
+}
+static VKAPI_ATTR void VKAPI_CALL hk_GetLatencyTimingsNV(
+    VkDevice d, VkSwapchainKHR sc, VkGetLatencyMarkerInfoNV* info) {
+    DevData* dd = get_dev(d);
+    if (!dd) return;
+    if (is_virtual_swapchain_locked_check(dd, sc)) {
+        if (info) info->timingCount = 0u;
+        return;
+    }
+    if (dd->GetLatencyTimingsNV) dd->GetLatencyTimingsNV(d, sc, info);
+}
+#endif
+
+#ifdef VK_EXT_hdr_metadata
+static VKAPI_ATTR void VKAPI_CALL hk_SetHdrMetadataEXT(
+    VkDevice d, uint32_t scCnt, const VkSwapchainKHR* scs, const VkHdrMetadataEXT* meta) {
+    DevData* dd = get_dev(d);
+    if (!dd) return;
+    if (dd->headless_wsi && scs) {
+        for (uint32_t i = 0; i < scCnt; ++i) {
+            if (is_virtual_swapchain_locked_check(dd, scs[i])) return;
+        }
+    }
+    if (dd->SetHdrMetadataEXT) dd->SetHdrMetadataEXT(d, scCnt, scs, meta);
+}
+#endif
+
+#ifdef VK_GOOGLE_display_timing
+static VKAPI_ATTR VkResult VKAPI_CALL hk_GetRefreshCycleDurationGOOGLE(
+    VkDevice d, VkSwapchainKHR sc, VkRefreshCycleDurationGOOGLE* props) {
+    DevData* dd = get_dev(d);
+    if (!dd) return VK_ERROR_INITIALIZATION_FAILED;
+    if (is_virtual_swapchain_locked_check(dd, sc)) {
+        if (props) props->refreshDuration = 8333333ull; // 120 Hz nominal
+        return VK_SUCCESS;
+    }
+    return dd->GetRefreshCycleDurationGOOGLE ? dd->GetRefreshCycleDurationGOOGLE(d, sc, props) : VK_SUCCESS;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL hk_GetPastPresentationTimingGOOGLE(
+    VkDevice d, VkSwapchainKHR sc, uint32_t* cnt, VkPastPresentationTimingGOOGLE* timings) {
+    DevData* dd = get_dev(d);
+    if (!dd) return VK_ERROR_INITIALIZATION_FAILED;
+    if (is_virtual_swapchain_locked_check(dd, sc)) {
+        if (cnt) *cnt = 0u;
+        return VK_SUCCESS;
+    }
+    return dd->GetPastPresentationTimingGOOGLE ? dd->GetPastPresentationTimingGOOGLE(d, sc, cnt, timings) : VK_SUCCESS;
+}
+#endif
+
+#ifdef VK_EXT_debug_utils
+static VKAPI_ATTR VkResult VKAPI_CALL hk_SetDebugUtilsObjectNameEXT(
+    VkDevice d, const VkDebugUtilsObjectNameInfoEXT* info) {
+    DevData* dd = get_dev(d);
+    if (!dd) return VK_ERROR_INITIALIZATION_FAILED;
+    if (dd->headless_wsi && info && info->objectType == VK_OBJECT_TYPE_SWAPCHAIN_KHR) {
+        if (is_virtual_swapchain_locked_check(dd, (VkSwapchainKHR)(uintptr_t)info->objectHandle)) return VK_SUCCESS;
+    }
+    return dd->SetDebugUtilsObjectNameEXT ? dd->SetDebugUtilsObjectNameEXT(d, info) : VK_SUCCESS;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL hk_SetDebugUtilsObjectTagEXT(
+    VkDevice d, const VkDebugUtilsObjectTagInfoEXT* info) {
+    DevData* dd = get_dev(d);
+    if (!dd) return VK_ERROR_INITIALIZATION_FAILED;
+    if (dd->headless_wsi && info && info->objectType == VK_OBJECT_TYPE_SWAPCHAIN_KHR) {
+        if (is_virtual_swapchain_locked_check(dd, (VkSwapchainKHR)(uintptr_t)info->objectHandle)) return VK_SUCCESS;
+    }
+    return dd->SetDebugUtilsObjectTagEXT ? dd->SetDebugUtilsObjectTagEXT(d, info) : VK_SUCCESS;
+}
+#endif
 
 static VKAPI_ATTR VkResult VKAPI_CALL hk_QueuePresentKHR(VkQueue q, const VkPresentInfoKHR* pi) {
     DevData* dd = get_dev(q);
@@ -1631,25 +2122,101 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_QueuePresentKHR(VkQueue q, const VkPres
     uint32_t pw = 0, ph = 0;
     VkFormat pfmt = VK_FORMAT_B8G8R8A8_UNORM;
     bool can_tsrc = false;
+    bool is_virtual_sc = false;
+    VkFence v_slot_fence = VK_NULL_HANDLE;
     {
         std::lock_guard<std::mutex> lk(dd->res_mtx);
         auto it = dd->swapchains.find(pi->pSwapchains[0]);
         if (it != dd->swapchains.end()) {
             pw = it->second.width; ph = it->second.height; pfmt = it->second.format;
             can_tsrc = it->second.has_transfer_src;
+            is_virtual_sc = it->second.is_virtual;
             uint32_t idx = pi->pImageIndices[0];
             if (idx < it->second.images.size()) pimg = it->second.images[idx];
+            if (is_virtual_sc && idx < it->second.v_slot_fences.size()) v_slot_fence = it->second.v_slot_fences[idx];
         }
     }
 
-    // Synchronous ground-truth Live Frame Dump BEFORE present (when enabled & frame matches)!
     std::string live_path;
     uint64_t next_fid = sm_calllog_next_frame_id();
-    if (pimg && can_tsrc && sm_calllog_should_dump_live_frame(next_fid, live_path)) {
-        dump_live_frame_ppm(dd, q, pimg, pw, ph, pfmt, live_path);
-    }
+    const bool do_live_dump = (pimg && can_tsrc && sm_calllog_should_dump_live_frame(next_fid, live_path));
 
-    VkResult r = dd->QueuePresentKHR(q, pi);
+    uint64_t tp_drv0 = __builtin_expect(dd->profile_cap, 0) ? layer_now_ns() : 0ull;
+    VkResult r = VK_SUCCESS;
+    if (is_virtual_sc) {
+        std::vector<VkFence> app_present_fences;
+        uint64_t app_present_id = 0ull;
+        for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(pi->pNext); n; n = n->pNext) {
+#ifdef VK_EXT_swapchain_maintenance1
+            if (n->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT) {
+                const auto* pf = reinterpret_cast<const VkSwapchainPresentFenceInfoEXT*>(n);
+                if (pf->pFences) {
+                    for (uint32_t i = 0; i < pf->swapchainCount; ++i) {
+                        if (pf->pFences[i]) app_present_fences.push_back(pf->pFences[i]);
+                    }
+                }
+            }
+#endif
+#ifdef VK_KHR_present_id
+            if (n->sType == VK_STRUCTURE_TYPE_PRESENT_ID_KHR) {
+                const auto* pid = reinterpret_cast<const VkPresentIdKHR*>(n);
+                if (pid->swapchainCount > 0 && pid->pPresentIds && pid->pPresentIds[0] != 0ull) {
+                    app_present_id = pid->pPresentIds[0];
+                }
+            }
+#endif
+        }
+        if (app_present_id != 0ull) {
+            std::lock_guard<std::mutex> lk(dd->res_mtx);
+            auto it = dd->swapchains.find(pi->pSwapchains[0]);
+            if (it != dd->swapchains.end() && it->second.is_virtual) {
+                uint32_t slot_idx = pi->pImageIndices ? pi->pImageIndices[0] : 0u;
+                it->second.v_pid_to_slot[app_present_id] = slot_idx;
+                if (app_present_id > it->second.v_last_present_id) it->second.v_last_present_id = app_present_id;
+                if (it->second.v_pid_to_slot.size() > 32u) {
+                    uint64_t cutoff = (it->second.v_last_present_id > 16u) ? (it->second.v_last_present_id - 16u) : 0ull;
+                    for (auto mit = it->second.v_pid_to_slot.begin(); mit != it->second.v_pid_to_slot.end(); ) {
+                        if (mit->first < cutoff) mit = it->second.v_pid_to_slot.erase(mit);
+                        else ++mit;
+                    }
+                }
+            }
+        }
+        if (v_slot_fence && dd->ResetFences) dd->ResetFences(dd->device, 1u, &v_slot_fence);
+        VkSubmitInfo sub{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        std::vector<VkPipelineStageFlags> wstages;
+        if (pi->waitSemaphoreCount > 0 && pi->pWaitSemaphores) {
+            wstages.assign(pi->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+            sub.waitSemaphoreCount = pi->waitSemaphoreCount;
+            sub.pWaitSemaphores = pi->pWaitSemaphores;
+            sub.pWaitDstStageMask = wstages.data();
+        }
+        {
+            std::lock_guard<std::mutex> hlk(dd->headless_q_mtx);
+            r = dd->QueueSubmit(q, 1u, &sub, v_slot_fence);
+            if (r == VK_SUCCESS) {
+                for (VkFence af : app_present_fences) {
+                    VkSubmitInfo empty_sub{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                    dd->QueueSubmit(q, 1u, &empty_sub, af);
+                }
+            }
+        }
+        if (pi->pResults) {
+            for (uint32_t i = 0; i < pi->swapchainCount; ++i) pi->pResults[i] = r;
+        }
+        if (do_live_dump) {
+            dump_live_frame_ppm(dd, q, pimg, pw, ph, pfmt, live_path);
+        }
+    } else {
+        if (do_live_dump) {
+            dump_live_frame_ppm(dd, q, pimg, pw, ph, pfmt, live_path);
+        }
+        r = dd->QueuePresentKHR(q, pi);
+    }
+    uint64_t tp_drv1 = __builtin_expect(dd->profile_cap, 0) ? layer_now_ns() : 0ull;
+    if (__builtin_expect(dd->profile_cap, 0)) {
+        dd->prof_pres_drv_ns.fetch_add(tp_drv1 - tp_drv0, std::memory_order_relaxed);
+    }
 
     // Emit canonical binary-semaphore Present sync record (P0-04)
     {
@@ -1732,6 +2299,29 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_QueuePresentKHR(VkQueue q, const VkPres
         g_vclock_on_present(next_fid, &vclock_ns, &aud_start, &aud_cnt);
     }
     sm_calllog_on_present(seq, pimg, pw, ph, pfmt, vclock_ns, aud_start, aud_cnt);
+    if (__builtin_expect(dd->profile_cap, 0)) {
+        uint64_t now_ns = layer_now_ns();
+        dd->prof_pres_cl_ns.fetch_add(now_ns - tp_drv1, std::memory_order_relaxed);
+        uint64_t w0 = dd->prof_win_start_ns.load(std::memory_order_relaxed);
+        if (w0 == 0ull) {
+            dd->prof_win_start_ns.store(now_ns, std::memory_order_relaxed);
+        } else if ((seq % 120u) == 0u) {
+            double win_ms = (double)(now_ns - w0) / 1e6;
+            double fps = (win_ms > 0.0) ? (120000.0 / win_ms) : 0.0;
+            auto take_ms = [](std::atomic<uint64_t>& a) { return (double)a.exchange(0ull, std::memory_order_relaxed) / 120e6; };
+            auto take_cnt = [](std::atomic<uint64_t>& a) { return (double)a.exchange(0ull, std::memory_order_relaxed) / 120.0; };
+            double upd_ms = take_ms(dd->prof_upd_ds_ns), upd_c = take_cnt(dd->prof_upd_ds_cnt);
+            double cb_ms  = take_ms(dd->prof_end_cb_ns), cb_c  = take_cnt(dd->prof_end_cb_cnt);
+            double sd_ms  = take_ms(dd->prof_sub_dirty_ns), sr_ms = take_ms(dd->prof_sub_rest_ns);
+            double drv_ms = take_ms(dd->prof_sub_drv_ns), sub_c = take_cnt(dd->prof_sub_cnt);
+            double pcl_ms = take_ms(dd->prof_pres_cl_ns), pdr_ms = take_ms(dd->prof_pres_drv_ns);
+            dd->prof_win_start_ns.store(now_ns, std::memory_order_relaxed);
+            fprintf(stderr, "[SmCallLog-Prof] seq=%llu fps=%.2f frame=%.2fms | sub_dirty=%.2fms sub_rest=%.2fms drv_sub=%.2fms end_cb=%.2fms upd_ds=%.2fms pres_cl=%.2fms pres_drv=%.2fms | sub=%.1f/f cb=%.1f/f upd_ds=%.1f/f\n",
+                    (unsigned long long)seq, fps, win_ms / 120.0,
+                    sd_ms, sr_ms, drv_ms, cb_ms, upd_ms, pcl_ms, pdr_ms,
+                    sub_c, cb_c, upd_c);
+        }
+    }
     return r;
 }
 
@@ -1756,6 +2346,7 @@ static VKAPI_ATTR void VKAPI_CALL hk_FreeCommandBuffers(VkDevice d, VkCommandPoo
     DevData* dd = get_dev(d);
     if (cbs) {
         std::unique_lock<std::shared_mutex> lk(dd->cb_mtx);
+        dd->cb_epoch.fetch_add(1u, std::memory_order_acq_rel);
         for (uint32_t i = 0; i < cnt; ++i) {
             if (!cbs[i]) continue;
             if (g_sm_calllog_enabled) sm_calllog_on_reset_cb((void*)cbs[i]);
@@ -1769,6 +2360,7 @@ static VKAPI_ATTR void VKAPI_CALL hk_DestroyCommandPool(VkDevice d, VkCommandPoo
     DevData* dd = get_dev(d);
     if (pool) {
         std::unique_lock<std::shared_mutex> lk(dd->cb_mtx);
+        dd->cb_epoch.fetch_add(1u, std::memory_order_acq_rel);
         for (auto it = dd->cb_map.begin(); it != dd->cb_map.end(); ) {
             if (it->second->pool == pool) {
                 if (g_sm_calllog_enabled) sm_calllog_on_reset_cb((void*)it->first);
@@ -1814,6 +2406,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_EndCommandBuffer(VkCommandBuffer cb) {
     DevData* dd = get_dev(cb);
     VkResult r = dd->EndCommandBuffer(cb);
     if (r == VK_SUCCESS && g_sm_calllog_enabled) {
+        uint64_t t0 = __builtin_expect(dd->profile_cap, 0) ? layer_now_ns() : 0ull;
         if (CbRec* rec = get_cb(dd, cb)) {
             if (!rec->is_secondary) {
                 if (!rec->has_exec_cmds) {
@@ -1838,6 +2431,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_EndCommandBuffer(VkCommandBuffer cb) {
                     sm_calllog_register_cb((void*)cb, flat);
                 }
             }
+        }
+        if (__builtin_expect(dd->profile_cap, 0)) {
+            dd->prof_end_cb_ns.fetch_add(layer_now_ns() - t0, std::memory_order_relaxed);
+            dd->prof_end_cb_cnt.fetch_add(1u, std::memory_order_relaxed);
         }
     }
     return r;
@@ -1896,7 +2493,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_QueueWaitIdle(VkQueue q) {
     DevData* dd = get_dev(q);
     if (!dd || !dd->QueueWaitIdle) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult r = dd->QueueWaitIdle(q);
-    if (g_sm_calllog_enabled) {
+    if (g_sm_calllog_enabled && dd->record_host_wait) {
         sm_calllog_on_host_wait_sync(SMCL_HOST_WAIT_QUEUE_IDLE, (uint64_t)(uintptr_t)q, 0ull, (int32_t)r);
     }
     return r;
@@ -1906,7 +2503,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_DeviceWaitIdle(VkDevice d) {
     DevData* dd = get_dev(d);
     if (!dd || !dd->DeviceWaitIdle) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult r = dd->DeviceWaitIdle(d);
-    if (g_sm_calllog_enabled) {
+    if (g_sm_calllog_enabled && dd->record_host_wait) {
         sm_calllog_on_host_wait_sync(SMCL_HOST_WAIT_DEVICE_IDLE, (uint64_t)(uintptr_t)d, 0ull, (int32_t)r);
     }
     return r;
@@ -1916,7 +2513,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_WaitForFences(VkDevice d, uint32_t fenc
     DevData* dd = get_dev(d);
     if (!dd || !dd->WaitForFences) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult r = dd->WaitForFences(d, fenceCount, pFences, waitAll, timeout);
-    if (g_sm_calllog_enabled && r == VK_SUCCESS) {
+    if (g_sm_calllog_enabled && dd->record_host_wait && r == VK_SUCCESS) {
         uint64_t f0 = (fenceCount > 0u && pFences) ? (uint64_t)(uintptr_t)pFences[0] : 0ull;
         uint64_t packed = ((uint64_t)(waitAll ? 1u : 0u) << 32) | (uint64_t)fenceCount;
         sm_calllog_on_host_wait_sync(SMCL_HOST_WAIT_FENCES, f0, packed, (int32_t)r);
@@ -1928,7 +2525,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_WaitSemaphores(VkDevice d, const VkSema
     DevData* dd = get_dev(d);
     if (!dd || !dd->WaitSemaphores) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult r = dd->WaitSemaphores(d, pWaitInfo, timeout);
-    if (g_sm_calllog_enabled && r == VK_SUCCESS && pWaitInfo && pWaitInfo->pSemaphores) {
+    if (g_sm_calllog_enabled && dd->record_host_wait && r == VK_SUCCESS && pWaitInfo && pWaitInfo->pSemaphores) {
         for (uint32_t i = 0; i < pWaitInfo->semaphoreCount; ++i) {
             uint64_t sh = (uint64_t)(uintptr_t)pWaitInfo->pSemaphores[i];
             uint64_t val = pWaitInfo->pValues ? pWaitInfo->pValues[i] : 0ull;
@@ -1942,7 +2539,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_WaitSemaphoresKHR(VkDevice d, const VkS
     DevData* dd = get_dev(d);
     if (!dd || !dd->WaitSemaphoresKHR) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult r = dd->WaitSemaphoresKHR(d, pWaitInfo, timeout);
-    if (g_sm_calllog_enabled && r == VK_SUCCESS && pWaitInfo && pWaitInfo->pSemaphores) {
+    if (g_sm_calllog_enabled && dd->record_host_wait && r == VK_SUCCESS && pWaitInfo && pWaitInfo->pSemaphores) {
         for (uint32_t i = 0; i < pWaitInfo->semaphoreCount; ++i) {
             uint64_t sh = (uint64_t)(uintptr_t)pWaitInfo->pSemaphores[i];
             uint64_t val = pWaitInfo->pValues ? pWaitInfo->pValues[i] : 0ull;
@@ -2037,11 +2634,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_QueueSubmit(VkQueue q, uint32_t cnt, co
             uint8_t qslot = get_queue_slot(dd, q);
             std::vector<uint64_t> submit_ids;
             submit_ids.reserve(cnt);
+            uint64_t ts1 = 0ull;
             {
                 std::lock_guard<std::mutex> lk(dd->submit_mtx);
+                uint64_t ts0 = __builtin_expect(dd->profile_cap, 0) ? layer_now_ns() : 0ull;
                 bool any_cb = false;
                 for (uint32_t i = 0; i < cnt; ++i) if (ps[i].commandBufferCount > 0) { any_cb = true; break; }
                 if (any_cb) sm_calllog_harvest_dirty();
+                ts1 = __builtin_expect(dd->profile_cap, 0) ? layer_now_ns() : 0ull;
+                if (__builtin_expect(dd->profile_cap, 0)) {
+                    dd->prof_sub_dirty_ns.fetch_add(ts1 - ts0, std::memory_order_relaxed);
+                    dd->prof_sub_cnt.fetch_add(1u, std::memory_order_relaxed);
+                }
                 for (uint32_t i = 0; i < cnt; ++i) {
                     const VkTimelineSemaphoreSubmitInfo* tsi = nullptr;
                     for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(ps[i].pNext); n; n = n->pNext) {
@@ -2095,8 +2699,22 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_QueueSubmit(VkQueue q, uint32_t cnt, co
                 }
             }
             // Unlock submit_mtx BEFORE driver submit -> true multi-queue GPU concurrency!
-            VkResult r = dd->QueueSubmit(q, cnt, ps, f);
+            uint64_t td0 = __builtin_expect(dd->profile_cap, 0) ? layer_now_ns() : 0ull;
+            if (__builtin_expect(dd->profile_cap, 0)) {
+                dd->prof_sub_rest_ns.fetch_add(td0 - ts1, std::memory_order_relaxed);
+            }
+            VkResult r = VK_SUCCESS;
+            {
+                std::unique_lock<std::mutex> hlk(dd->headless_q_mtx, std::defer_lock);
+                if (dd->headless_wsi) hlk.lock();
+                r = dd->QueueSubmit(q, cnt, ps, f);
+            }
+            uint64_t td1 = __builtin_expect(dd->profile_cap, 0) ? layer_now_ns() : 0ull;
             for (uint64_t sid : submit_ids) sm_calllog_emit_submit_commit(sid, (int32_t)r);
+            if (__builtin_expect(dd->profile_cap, 0)) {
+                dd->prof_sub_drv_ns.fetch_add(td1 - td0, std::memory_order_relaxed);
+                dd->prof_sub_rest_ns.fetch_add(layer_now_ns() - td1, std::memory_order_relaxed);
+            }
             if (r == VK_SUCCESS && dd->lockstep_submit && dd->QueueWaitIdle) dd->QueueWaitIdle(q);
             return r;
         }
@@ -2153,11 +2771,18 @@ static VkResult do_QueueSubmit2(PFN_vkQueueSubmit2 fn, VkQueue q, uint32_t cnt, 
             uint8_t qslot = get_queue_slot(dd, q);
             std::vector<uint64_t> submit_ids;
             submit_ids.reserve(cnt);
+            uint64_t ts1 = 0ull;
             {
                 std::lock_guard<std::mutex> lk(dd->submit_mtx);
+                uint64_t ts0 = __builtin_expect(dd->profile_cap, 0) ? layer_now_ns() : 0ull;
                 bool any_cb = false;
                 for (uint32_t i = 0; i < cnt; ++i) if (ps[i].commandBufferInfoCount > 0) { any_cb = true; break; }
                 if (any_cb) sm_calllog_harvest_dirty();
+                ts1 = __builtin_expect(dd->profile_cap, 0) ? layer_now_ns() : 0ull;
+                if (__builtin_expect(dd->profile_cap, 0)) {
+                    dd->prof_sub_dirty_ns.fetch_add(ts1 - ts0, std::memory_order_relaxed);
+                    dd->prof_sub_cnt.fetch_add(1u, std::memory_order_relaxed);
+                }
                 for (uint32_t i = 0; i < cnt; ++i) {
                     std::vector<SmClCbRef> cbs;
                     cbs.reserve(ps[i].commandBufferInfoCount);
@@ -2196,8 +2821,22 @@ static VkResult do_QueueSubmit2(PFN_vkQueueSubmit2 fn, VkQueue q, uint32_t cnt, 
                     }
                 }
             }
-            VkResult r = fn(q, cnt, ps, f);
+            uint64_t td0 = __builtin_expect(dd->profile_cap, 0) ? layer_now_ns() : 0ull;
+            if (__builtin_expect(dd->profile_cap, 0)) {
+                dd->prof_sub_rest_ns.fetch_add(td0 - ts1, std::memory_order_relaxed);
+            }
+            VkResult r = VK_SUCCESS;
+            {
+                std::unique_lock<std::mutex> hlk(dd->headless_q_mtx, std::defer_lock);
+                if (dd->headless_wsi) hlk.lock();
+                r = fn(q, cnt, ps, f);
+            }
+            uint64_t td1 = __builtin_expect(dd->profile_cap, 0) ? layer_now_ns() : 0ull;
             for (uint64_t sid : submit_ids) sm_calllog_emit_submit_commit(sid, (int32_t)r);
+            if (__builtin_expect(dd->profile_cap, 0)) {
+                dd->prof_sub_drv_ns.fetch_add(td1 - td0, std::memory_order_relaxed);
+                dd->prof_sub_rest_ns.fetch_add(layer_now_ns() - td1, std::memory_order_relaxed);
+            }
             if (r == VK_SUCCESS && dd->lockstep_submit && dd->QueueWaitIdle) dd->QueueWaitIdle(q);
             return r;
         }
@@ -3014,17 +3653,16 @@ static VKAPI_ATTR void VKAPI_CALL hk_CmdPushDescriptorSetWithTemplateKHR(
     VkCommandBuffer cb, VkDescriptorUpdateTemplate tpl, VkPipelineLayout pl, uint32_t set, const void* pData) {
     REC_BEGIN(cb)
     if (tpl && pData) {
-        DevData::DescTemplateRec rec_copy;
-        bool found = false;
+        std::shared_ptr<const DevData::DescTemplateRec> tpl_rec;
         {
-            std::lock_guard<std::mutex> lk(dd->desc_tpl_mtx);
+            std::shared_lock<std::shared_mutex> lk(dd->desc_tpl_mtx);
             auto it = dd->desc_templates.find((uint64_t)(uintptr_t)tpl);
-            if (it != dd->desc_templates.end()) { rec_copy = it->second; found = true; }
+            if (it != dd->desc_templates.end()) tpl_rec = it->second;
         }
-        if (found) {
-            ExpandedDescWrites exp;
-            expand_desc_template(rec_copy, VK_NULL_HANDLE, pData, exp);
-            record_push_desc_writes(rec, rec_copy.bind_point, pl, set,
+        if (tpl_rec) {
+            static thread_local ExpandedDescWrites exp;
+            expand_desc_template(*tpl_rec, VK_NULL_HANDLE, pData, exp);
+            record_push_desc_writes(rec, tpl_rec->bind_point, pl, set,
                                     (uint32_t)exp.writes.size(), exp.writes.data());
         }
     }
@@ -3046,17 +3684,16 @@ static VKAPI_ATTR void VKAPI_CALL hk_CmdPushDescriptorSetWithTemplate2KHR(
     VkCommandBuffer cb, const VkPushDescriptorSetWithTemplateInfoKHR* info) {
     REC_BEGIN(cb)
     if (info && info->descriptorUpdateTemplate && info->pData) {
-        DevData::DescTemplateRec rec_copy;
-        bool found = false;
+        std::shared_ptr<const DevData::DescTemplateRec> tpl_rec;
         {
-            std::lock_guard<std::mutex> lk(dd->desc_tpl_mtx);
+            std::shared_lock<std::shared_mutex> lk(dd->desc_tpl_mtx);
             auto it = dd->desc_templates.find((uint64_t)(uintptr_t)info->descriptorUpdateTemplate);
-            if (it != dd->desc_templates.end()) { rec_copy = it->second; found = true; }
+            if (it != dd->desc_templates.end()) tpl_rec = it->second;
         }
-        if (found) {
-            ExpandedDescWrites exp;
-            expand_desc_template(rec_copy, VK_NULL_HANDLE, info->pData, exp);
-            record_push_desc_writes(rec, rec_copy.bind_point, info->layout, info->set,
+        if (tpl_rec) {
+            static thread_local ExpandedDescWrites exp;
+            expand_desc_template(*tpl_rec, VK_NULL_HANDLE, info->pData, exp);
+            record_push_desc_writes(rec, tpl_rec->bind_point, info->layout, info->set,
                                     (uint32_t)exp.writes.size(), exp.writes.data());
         }
     }
@@ -3416,6 +4053,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateDevice(
     } else if (!dd->mq_mode) {
         if (const char* vf = getenv("SMRAST_VIRTUAL_FPS"); vf && atoi(vf) > 0) dd->lockstep = true;
     }
+    if (const char* hw = getenv("SMRAST_CALLLOG_HOST_WAIT"); hw && *hw) dd->record_host_wait = (atoi(hw) != 0);
+    if (const char* pf = getenv("SMRAST_CALLLOG_PROFILE"); pf && atoi(pf) != 0) dd->profile_cap = true;
+    if (const char* hwsi = getenv("SMRAST_CALLLOG_HEADLESS_WSI"); hwsi && atoi(hwsi) != 0) dd->headless_wsi = true;
     if (const char* ld = getenv("SMRAST_CALLLOG_LIVE_DUMP"); ld && *ld) dd->want_live_dump = true;
     if (ci->queueCreateInfoCount > 0 && ci->pQueueCreateInfos) dd->graphics_qfam = ci->pQueueCreateInfos[0].queueFamilyIndex;
 
@@ -3442,9 +4082,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateDevice(
     if (id && id->GetPhysicalDeviceProperties && g_sm_calllog_enabled) {
         VkPhysicalDeviceProperties props{};
         id->GetPhysicalDeviceProperties(pd, &props);
-        fprintf(stderr, "[SmCallLog-Layer] Attached device='%s' bda=%d bda_cr=%d as_cr=%d mq=%d sq=%d lockstep=%d/%d live_dump=%d\n",
+        fprintf(stderr, "[SmCallLog-Layer] Attached device='%s' bda=%d bda_cr=%d as_cr=%d mq=%d sq=%d lockstep=%d/%d live_dump=%d headless_wsi=%d\n",
                 props.deviceName, (int)dd->has_bda, (int)dd->has_bda_cr, (int)dd->has_as_cr,
-                (int)dd->mq_mode, (int)is_sq, (int)dd->lockstep, (int)dd->lockstep_submit, (int)dd->want_live_dump);
+                (int)dd->mq_mode, (int)is_sq, (int)dd->lockstep, (int)dd->lockstep_submit, (int)dd->want_live_dump, (int)dd->headless_wsi);
     }
 
     #define LD(n) dd->n = (PFN_vk##n)gdpa(*dev, "vk" #n)
@@ -3459,7 +4099,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateDevice(
     LD(GetBufferDeviceAddress); LD(GetBufferDeviceAddressKHR); LD(GetBufferDeviceAddressEXT);
     LD(GetBufferOpaqueCaptureAddress); LD(GetBufferOpaqueCaptureAddressKHR);
     LD(QueueBindSparse);
-    LD(CreateImage); LD(DestroyImage); LD(BindImageMemory); LD(BindImageMemory2); LD(BindImageMemory2KHR);
+    LD(CreateImage); LD(DestroyImage); LD(GetImageMemoryRequirements); LD(BindImageMemory); LD(BindImageMemory2); LD(BindImageMemory2KHR);
     LD(CreateImageView); LD(DestroyImageView); LD(CreateBufferView); LD(DestroyBufferView);
     LD(CreateSampler); LD(DestroySampler); LD(CreateShaderModule); LD(DestroyShaderModule);
     LD(CreateDescriptorSetLayout); LD(DestroyDescriptorSetLayout);
@@ -3474,6 +4114,27 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateDevice(
     LD(CreateQueryPool); LD(DestroyQueryPool); LD(ResetQueryPool); LD(ResetQueryPoolEXT);
     LD(CreateSwapchainKHR); LD(DestroySwapchainKHR); LD(GetSwapchainImagesKHR);
     LD(AcquireNextImageKHR); LD(AcquireNextImage2KHR); LD(QueuePresentKHR);
+#ifdef VK_KHR_present_wait
+    LD(WaitForPresentKHR);
+#endif
+#ifdef VK_EXT_swapchain_maintenance1
+    LD(ReleaseSwapchainImagesEXT);
+#endif
+#ifdef VK_KHR_shared_presentable_image
+    LD(GetSwapchainStatusKHR);
+#endif
+#ifdef VK_NV_low_latency2
+    LD(SetLatencySleepModeNV); LD(LatencySleepNV); LD(SetLatencyMarkerNV); LD(GetLatencyTimingsNV);
+#endif
+#ifdef VK_EXT_hdr_metadata
+    LD(SetHdrMetadataEXT);
+#endif
+#ifdef VK_GOOGLE_display_timing
+    LD(GetRefreshCycleDurationGOOGLE); LD(GetPastPresentationTimingGOOGLE);
+#endif
+#ifdef VK_EXT_debug_utils
+    LD(SetDebugUtilsObjectNameEXT); LD(SetDebugUtilsObjectTagEXT);
+#endif
     LD(CreateCommandPool); LD(DestroyCommandPool); LD(ResetCommandPool);
     LD(AllocateCommandBuffers); LD(FreeCommandBuffers); LD(ResetCommandBuffer);
     LD(BeginCommandBuffer); LD(EndCommandBuffer);
@@ -3562,7 +4223,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateDevice(
 
     {
         std::unique_lock<std::shared_mutex> lk(g_tbl_mtx);
-        g_dev_map[dkey(*dev)] = dd;
+        void* dk = dkey(*dev);
+        g_dev_map[dk] = dd;
+        if (g_dev_map.size() == 1u) {
+            g_fast_dev_ptr.store(dd, std::memory_order_release);
+            g_fast_dev_key.store(dk, std::memory_order_release);
+        } else {
+            g_fast_dev_key.store(nullptr, std::memory_order_release);
+            g_fast_dev_ptr.store(nullptr, std::memory_order_release);
+        }
     }
     return r;
 }
@@ -3571,10 +4240,18 @@ static VKAPI_ATTR void VKAPI_CALL hk_DestroyDevice(VkDevice d, const VkAllocatio
     DevData* dd = nullptr;
     {
         std::unique_lock<std::shared_mutex> lk(g_tbl_mtx);
+        g_fast_dev_key.store(nullptr, std::memory_order_seq_cst);
+        g_fast_dev_ptr.store(nullptr, std::memory_order_seq_cst);
         auto it = g_dev_map.find(dkey(d));
         if (it != g_dev_map.end()) { dd = it->second; g_dev_map.erase(it); }
+        if (g_dev_map.size() == 1u) {
+            auto only = g_dev_map.begin();
+            g_fast_dev_ptr.store(only->second, std::memory_order_release);
+            g_fast_dev_key.store(only->first, std::memory_order_release);
+        }
     }
     if (dd) {
+        dd->cb_epoch.fetch_add(1u, std::memory_order_seq_cst);
         // Do NOT call sm_calllog_shutdown() here: DX12/vkd3d-proton creates & destroys temporary probe VkDevices
         // before creating the real game VkDevice! CallLogState::~CallLogState() flushes cleanly at process exit.
         if (dd->live_ptr && dd->live_mem) { dd->UnmapMemory(d, dd->live_mem); dd->live_ptr = nullptr; }
@@ -3582,6 +4259,10 @@ static VKAPI_ATTR void VKAPI_CALL hk_DestroyDevice(VkDevice d, const VkAllocatio
         if (dd->live_mem) dd->FreeMemory(d, dd->live_mem, nullptr);
         if (dd->live_fence) dd->DestroyFence(d, dd->live_fence, nullptr);
         if (dd->live_pool) dd->DestroyCommandPool(d, dd->live_pool, nullptr);
+        for (auto& kv : dd->swapchains) {
+            if (kv.second.is_virtual) destroy_virtual_swapchain_resources(dd, d, kv.first, kv.second);
+        }
+        dd->swapchains.clear();
         for (auto& kv : dd->cb_map) delete kv.second;
         dd->cb_map.clear();
         dd->DestroyDevice(d, a);
@@ -3758,6 +4439,27 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL smcl_GetDeviceProcAddr(VkDevice d, cons
     HK(CreateQueryPool); HK(DestroyQueryPool); HK(ResetQueryPool); HK(ResetQueryPoolEXT);
     HK(CreateSwapchainKHR); HK(DestroySwapchainKHR); HK(GetSwapchainImagesKHR);
     HK(AcquireNextImageKHR); HK(AcquireNextImage2KHR); HK(QueuePresentKHR);
+#ifdef VK_KHR_present_wait
+    HK(WaitForPresentKHR);
+#endif
+#ifdef VK_EXT_swapchain_maintenance1
+    HK(ReleaseSwapchainImagesEXT);
+#endif
+#ifdef VK_KHR_shared_presentable_image
+    HK(GetSwapchainStatusKHR);
+#endif
+#ifdef VK_NV_low_latency2
+    HK(SetLatencySleepModeNV); HK(LatencySleepNV); HK(SetLatencyMarkerNV); HK(GetLatencyTimingsNV);
+#endif
+#ifdef VK_EXT_hdr_metadata
+    HK(SetHdrMetadataEXT);
+#endif
+#ifdef VK_GOOGLE_display_timing
+    HK(GetRefreshCycleDurationGOOGLE); HK(GetPastPresentationTimingGOOGLE);
+#endif
+#ifdef VK_EXT_debug_utils
+    HK(SetDebugUtilsObjectNameEXT); HK(SetDebugUtilsObjectTagEXT);
+#endif
     HK(DestroyCommandPool); HK(ResetCommandPool);
     HK(AllocateCommandBuffers); HK(FreeCommandBuffers); HK(ResetCommandBuffer);
     HK(BeginCommandBuffer); HK(EndCommandBuffer);

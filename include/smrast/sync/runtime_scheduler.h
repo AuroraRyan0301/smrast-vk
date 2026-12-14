@@ -30,6 +30,8 @@ public:
     void reset();
     void on_create_semaphore(uint64_t sem_id, bool is_timeline, uint64_t initial_val);
     void on_host_signal(uint64_t sem_id, uint64_t value);
+    void on_binary_signal(uint64_t sem_id);
+    void on_binary_consume(uint64_t sem_id);
 
     // Record a submitted batch on `lane` with monotonic `lane_val` (1-based) and advance resolved frontier.
     void on_submit(uint8_t lane,

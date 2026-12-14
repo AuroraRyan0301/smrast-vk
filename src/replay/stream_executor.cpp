@@ -116,16 +116,28 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 };
                 bool want_oca = (has_bda_cr && opaque_addr != 0ULL);
                 bool want_dai = (live_ded_img != VK_NULL_HANDLE || live_ded_buf != VK_NULL_HANDLE);
-                build_mai_pnext(true, want_oca, want_dai);
-                VkDeviceMemory m = VK_NULL_HANDLE;
-                VkResult r = AllocateMemory(dev, &mai, nullptr, &m);
-                // If a deferred FreeMemory or our staging ring occupies the requested opaque VA, drain & yield staging!
-                if (r != VK_SUCCESS && !sync_mode) {
+                // Preserve exact live FreeMemory -> AllocateMemory temporal order: if prior SMCL_OP_FREE_MEM
+                // was deferred into a FrameSlot, retire and free it BEFORE vkAllocateMemory so NVIDIA's
+                // HOST_CACHED / BDA capture-replay VA slabs never fragment or exceed peak live footprint.
+                if (!sync_mode) {
                     bool has_deferred_mems = false;
                     for (size_t s = 0; s < NUM_SLOTS; ++s) {
                         if (!slots[s].destroys.mems.empty()) { has_deferred_mems = true; break; }
                     }
-                    if (has_gpu_work_inflight() || has_deferred_mems) {
+                    if (has_deferred_mems) {
+                        drain_all_gpu(DrainReason::MemHazard);
+                    }
+                }
+                build_mai_pnext(true, want_oca, want_dai);
+                VkDeviceMemory m = VK_NULL_HANDLE;
+                VkResult r = AllocateMemory(dev, &mai, nullptr, &m);
+                // If a deferred object destroy or our staging/alias buffers occupy the requested opaque VA, drain & yield!
+                if (r != VK_SUCCESS && !sync_mode) {
+                    bool has_deferred_any = false;
+                    for (size_t s = 0; s < NUM_SLOTS; ++s) {
+                        if (!slots[s].destroys.empty()) { has_deferred_any = true; break; }
+                    }
+                    if (has_gpu_work_inflight() || has_deferred_any) {
                         drain_all_gpu(DrainReason::MemHazard);
                         r = AllocateMemory(dev, &mai, nullptr, &m);
                     }
@@ -140,16 +152,20 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                     r = AllocateMemory(dev, &mai, nullptr, &m);
                 }
                 if (r != VK_SUCCESS && (want_oca || (afi.flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT))) {
+                    VkResult r_oca_fail = r;
                     stat_bda_cr_fallback++;
-                    fprintf(stderr, "[replay] WARN: ALLOC_MEM_V2 bda_cr_fb #%llu fid=%llu id=0x%llx sz=%llu mti=%u oca=0x%llx r=%d\n",
-                            (unsigned long long)stat_bda_cr_fallback, (unsigned long long)fid, (unsigned long long)id,
-                            (unsigned long long)sz, use_mti, (unsigned long long)opaque_addr, (int)r);
                     afi.flags &= ~VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
                     build_mai_pnext(true, false, want_dai);
                     r = AllocateMemory(dev, &mai, nullptr, &m);
                     if (r != VK_SUCCESS && want_dai) {
                         build_mai_pnext(true, false, false);
                         r = AllocateMemory(dev, &mai, nullptr, &m);
+                    }
+                    if (stat_bda_cr_fallback <= 25) {
+                        fprintf(stderr, "[replay] WARN: ALLOC_MEM_V2 bda_cr_fb #%llu fid=%llu id=0x%llx sz=%llu mti=%u oca=0x%llx r_oca=%d r_nooca=%d dag_unres=%zu\n",
+                                (unsigned long long)stat_bda_cr_fallback, (unsigned long long)fid, (unsigned long long)id,
+                                (unsigned long long)sz, use_mti, (unsigned long long)opaque_addr,
+                                (int)r_oca_fail, (int)r, dag_tracker.unresolved_count());
                     }
                 }
                 if (r != VK_SUCCESS) {
@@ -525,6 +541,7 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                                 else if (DestroySemaphore) DestroySemaphore(dev, it->second, nullptr);
                             }
                             sems.erase(it);
+                            bin_sem_gpu_signaled.erase(oid);
                         }
                         break;
                     }
@@ -582,7 +599,11 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 VkBuffer b = VK_NULL_HANDLE;
                 VkResult br = CreateBuffer(dev, &bci, nullptr, &b);
                 if (br != VK_SUCCESS && !sync_mode && opaque_addr != 0ULL) {
-                    if (has_gpu_work_inflight()) {
+                    bool has_deferred_any = false;
+                    for (size_t s = 0; s < NUM_SLOTS; ++s) {
+                        if (!slots[s].destroys.empty()) { has_deferred_any = true; break; }
+                    }
+                    if (has_gpu_work_inflight() || has_deferred_any) {
                         drain_all_gpu(DrainReason::MemHazard);
                         br = CreateBuffer(dev, &bci, nullptr, &b);
                     }
@@ -2011,6 +2032,7 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                             else if (DestroySemaphore) DestroySemaphore(dev, old->second, nullptr);
                         }
                         sems[sid] = s;
+                        bin_sem_gpu_signaled.erase(sid);
                         dag_tracker.on_create_semaphore(sid, stype != 0u, init_val);
                         mq_reorderer.on_create_semaphore(sid, stype != 0u, init_val);
                     }
@@ -2092,29 +2114,46 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 (void)c.u64();
                 const int32_t vr = static_cast<int32_t>(c.u32());
                 if (!c.ok) { stat_decode_errors++; break; }
-                if (vr == VK_SUCCESS && acq_sem != 0ull && mq_dynamic_reorder) {
-                    // Acquired binary semaphore becomes signaled for any consumer waiting on it
-                    std::vector<smrast::sync::BufferedMqSubmit> ready_subs;
-                    smrast::sync::BufferedMqSubmit synth{};
-                    synth.frame_id = fid;
-                    synth.qslot = 0u;
-                    synth.sigs.push_back({acq_sem, 0ull, 0ull, 0u});
-                    mq_reorderer.enqueue_or_dispatch(std::move(synth), ready_subs);
-                    for (auto& rs : ready_subs) {
-                        if (rs.cb_blobs.empty()) continue;
-                        std::vector<const std::vector<uint8_t>*> ptrs;
-                        ptrs.reserve(rs.cb_blobs.size());
-                        for (const auto& b : rs.cb_blobs) ptrs.push_back(b.get());
-                        submit_mq_batch(rs.qslot, rs.waits, ptrs, rs.sigs);
+                if (vr == VK_SUCCESS && acq_sem != 0ull) {
+                    // Acquired binary semaphore transitions unsignaled -> signaled on GPU & DAG tracker
+                    dag_tracker.on_binary_signal(acq_sem);
+                    if (!schedule_single_queue) signal_binary_sem_gpu(acq_sem, 0u);
+                    if (mq_dynamic_reorder) {
+                        std::vector<smrast::sync::BufferedMqSubmit> ready_subs;
+                        smrast::sync::BufferedMqSubmit synth{};
+                        synth.frame_id = fid;
+                        synth.qslot = 0u;
+                        synth.sigs.push_back({acq_sem, 0ull, 0ull, 0u});
+                        mq_reorderer.enqueue_or_dispatch(std::move(synth), ready_subs);
+                        for (auto& rs : ready_subs) {
+                            if (rs.cb_blobs.empty()) continue;
+                            std::vector<const std::vector<uint8_t>*> ptrs;
+                            ptrs.reserve(rs.cb_blobs.size());
+                            for (const auto& b : rs.cb_blobs) ptrs.push_back(b.get());
+                            submit_mq_batch(rs.qslot, rs.waits, ptrs, rs.sigs);
+                        }
                     }
                 }
                 break;
             }
             case SMCL_OP_PRESENT_SYNC: {
+                // Wire layout: queue_id(8), swapchain_id(8), img_idx(4), vk_result(4), wc(4), wait_sems[wc](8*wc)
                 if (!c.bytes(24)) { stat_decode_errors++; break; }
                 uint32_t wc = c.u32();
                 if (!c.ok || wc > (c.len - c.off) / 8u) { c.ok = false; stat_decode_errors++; break; }
-                if (!c.bytes(static_cast<size_t>(wc) * 8u)) { stat_decode_errors++; break; }
+                std::vector<uint64_t> wait_sems;
+                wait_sems.reserve(wc);
+                for (uint32_t i = 0; i < wc; ++i) {
+                    uint64_t ws = c.u64();
+                    if (ws != 0ull) {
+                        wait_sems.push_back(ws);
+                        dag_tracker.on_binary_consume(ws);
+                    }
+                }
+                if (!c.ok) { stat_decode_errors++; break; }
+                if (!schedule_single_queue && !wait_sems.empty()) {
+                    consume_binary_sems_gpu(wait_sems, 0u);
+                }
                 break;
             }
             case SMCL_OP_SUBMIT_MQ:

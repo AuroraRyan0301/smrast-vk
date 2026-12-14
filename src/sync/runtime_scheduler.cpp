@@ -35,6 +35,16 @@ void IncrementalDagTracker::on_host_signal(uint64_t sem_id, uint64_t value) {
     drain_ready();
 }
 
+void IncrementalDagTracker::on_binary_signal(uint64_t sem_id) {
+    publish_signal(sem_id, false, 0ull);
+    drain_ready();
+}
+
+void IncrementalDagTracker::on_binary_consume(uint64_t sem_id) {
+    auto it = bin_tok_.find(sem_id);
+    if (it != bin_tok_.end() && it->second > 0u) it->second--;
+}
+
 void IncrementalDagTracker::on_submit(uint8_t lane,
                                       uint64_t lane_val,
                                       const std::vector<SmClSemOpV2>& waits,

@@ -204,8 +204,14 @@ static void tsc_sync_locked(uint64_t vns, bool entering_lock) {
 // --- Process filter (matches SMRAST_CALLLOG_PROC so wineserver/helpers stay untouched!) ---
 static bool g_proc_enabled = false;
 static uint32_t g_vfps = 0;
-static uint64_t g_stall_unlock_ns = 3000ULL * 1000000ULL; // 3 seconds
+static uint64_t g_stall_unlock_ns = 3000ULL * 1000000ULL; // 3 seconds default (override via SMRAST_VCLOCK_STALL_MS)
 static uint64_t g_lock_start_frame = 1;
+static std::atomic<uint64_t> g_atomic_cur_vns{0};
+static std::atomic<int64_t> g_atomic_rt_offset{0};
+static std::atomic<uint32_t> g_atomic_intra_qpc{0};
+static std::atomic<uint64_t> g_atomic_last_present_real{0};
+static std::atomic<uint64_t> g_atomic_qpc_cnt{0};
+static std::atomic<uint64_t> g_atomic_rt_cnt{0};
 static bool g_audio_enabled = false;
 static char g_out_dir[512]{};
 static char g_arm_file[512]{};
@@ -385,6 +391,8 @@ static uint64_t vclock_query_ns_locked(bool is_rt) {
     if (g_vc.locked) {
         // Safety valve: if game is in a loading screen / shader compile (> stall_unlock_ns without Present), revert to FREE
         if (rnow > g_vc.last_present_real && (rnow - g_vc.last_present_real) > g_stall_unlock_ns) {
+            uint64_t hi = g_vc.cur_frame_vns + std::min<uint64_t>((uint64_t)g_atomic_intra_qpc.load(std::memory_order_acquire), 100000ULL);
+            if (hi > g_vc.last_vns) g_vc.last_vns = hi;
             g_vc.locked = false;
             g_atomic_locked.store(false, std::memory_order_release);
             g_vc.last_real_ns = rnow;
@@ -409,14 +417,35 @@ static uint64_t vclock_query_ns_locked(bool is_rt) {
     return is_rt ? (uint64_t)((int64_t)v + g_vc.rt_offset_ns) : v;
 }
 
-static uint64_t vclock_query_ns() {
+static uint64_t vclock_query_ns_fast(bool is_rt) {
+    // Lock-free zero-syscall hot path while locked: eliminates mutex & kernel syscall contention
+    // across multi-threaded UE4/UE5/Anvil games doing 50k+ QPC calls/frame!
+    if (g_atomic_locked.load(std::memory_order_acquire)) {
+        uint32_t intra = g_atomic_intra_qpc.fetch_add(1u, std::memory_order_relaxed);
+        bool stall_trip = false;
+        if ((intra & 4095u) == 0u) {
+            uint64_t rnow = real_mono_ns();
+            uint64_t lp = g_atomic_last_present_real.load(std::memory_order_acquire);
+            if (lp > 0 && rnow > lp && (rnow - lp) > g_stall_unlock_ns) stall_trip = true;
+        }
+        if (!stall_trip) {
+            thread_local uint32_t tl_q = 0, tl_r = 0;
+            if (is_rt) { if ((++tl_r & 255u) == 0u) g_atomic_rt_cnt.fetch_add(256u, std::memory_order_relaxed); }
+            else       { if ((++tl_q & 255u) == 0u) g_atomic_qpc_cnt.fetch_add(256u, std::memory_order_relaxed); }
+            uint64_t v = g_atomic_cur_vns.load(std::memory_order_acquire) + std::min<uint64_t>((uint64_t)intra, 100000ULL);
+            return is_rt ? (uint64_t)((int64_t)v + g_atomic_rt_offset.load(std::memory_order_acquire)) : v;
+        }
+    }
     std::lock_guard<std::mutex> lk(g_vc.mtx);
-    return vclock_query_ns_locked(false);
+    return vclock_query_ns_locked(is_rt);
+}
+
+static uint64_t vclock_query_ns() {
+    return vclock_query_ns_fast(false);
 }
 
 static uint64_t vclock_query_rt_ns() {
-    std::lock_guard<std::mutex> lk(g_vc.mtx);
-    return vclock_query_ns_locked(true);
+    return vclock_query_ns_fast(true);
 }
 
 static uint64_t vclock_step_present() {
@@ -425,18 +454,22 @@ static uint64_t vclock_step_present() {
     ensure_clock_init_locked(rnow);
     g_vc.present_count++;
     g_vc.last_present_real = rnow;
+    g_atomic_last_present_real.store(rnow, std::memory_order_release);
+    g_atomic_rt_offset.store(g_vc.rt_offset_ns, std::memory_order_release);
     if (g_vfps == 0) return g_vc.last_vns;
 
     if (!g_vc.locked) {
         if (g_vc.present_count >= g_lock_start_frame) {
             g_vc.locked = true;
-            g_atomic_locked.store(true, std::memory_order_release);
             g_vc.base_vns = g_vc.last_vns;
             g_vc.locked_frame = 1;
             g_vc.cur_frame_vns = g_vc.base_vns + (g_vc.locked_frame * 1000000000ULL) / (uint64_t)g_vfps;
             if (g_vc.cur_frame_vns <= g_vc.last_vns) g_vc.cur_frame_vns = g_vc.last_vns + 1000ULL;
             g_vc.last_vns = g_vc.cur_frame_vns;
             g_vc.intra_calls = 0;
+            g_atomic_cur_vns.store(g_vc.cur_frame_vns, std::memory_order_release);
+            g_atomic_intra_qpc.store(0u, std::memory_order_release);
+            g_atomic_locked.store(true, std::memory_order_release);
             kusd_attach_locked(g_vc.cur_frame_vns);
             kusd_update_locked(g_vc.cur_frame_vns);
             tsc_sync_locked(g_vc.cur_frame_vns, true);
@@ -446,18 +479,24 @@ static uint64_t vclock_step_present() {
 
     g_vc.locked_frame++;
     uint64_t next_vns = g_vc.base_vns + (g_vc.locked_frame * 1000000000ULL) / (uint64_t)g_vfps;
+    uint64_t prev_hi = g_vc.cur_frame_vns + std::min<uint64_t>((uint64_t)g_atomic_intra_qpc.load(std::memory_order_relaxed), 100000ULL);
+    if (next_vns <= prev_hi) next_vns = prev_hi + 1000ULL;
     if (next_vns <= g_vc.last_vns) next_vns = g_vc.last_vns + 1000ULL;
     g_vc.cur_frame_vns = next_vns;
     g_vc.last_vns = next_vns;
     g_vc.intra_calls = 0;
+    g_atomic_cur_vns.store(next_vns, std::memory_order_release);
+    g_atomic_intra_qpc.store(0u, std::memory_order_release);
     g_atomic_locked.store(true, std::memory_order_release);
     kusd_attach_locked(g_vc.cur_frame_vns);
     kusd_update_locked(g_vc.cur_frame_vns);
     tsc_sync_locked(g_vc.cur_frame_vns, false);
     if ((g_vc.locked_frame % 60ULL) == 0ULL) {
         fprintf(stderr, "[SmVClock] Stats locked_f=%llu qpc=%llu rt=%llu tsc_win=%llu tsc_lin=%llu\n",
-                (unsigned long long)g_vc.locked_frame, (unsigned long long)g_vc.qpc_intercepts,
-                (unsigned long long)g_vc.rt_intercepts, (unsigned long long)g_tsc_win_traps.load(),
+                (unsigned long long)g_vc.locked_frame,
+                (unsigned long long)(g_vc.qpc_intercepts + g_atomic_qpc_cnt.load(std::memory_order_relaxed)),
+                (unsigned long long)(g_vc.rt_intercepts + g_atomic_rt_cnt.load(std::memory_order_relaxed)),
+                (unsigned long long)g_tsc_win_traps.load(),
                 (unsigned long long)g_tsc_lin_traps.load());
     }
     return g_vc.cur_frame_vns;
