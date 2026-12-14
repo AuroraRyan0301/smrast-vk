@@ -546,11 +546,13 @@ static bool sm_init_raster_buffers(SmDevice* dev) {
     if (sm_config().num_slots > 0u) {
         R.num_slots = std::clamp(sm_config().num_slots, 1u, (uint32_t)SM_MAX_RASTER_SLOTS);
     }
-    // Pre-allocate Slot 0: 4.0M verts + 1.8M tris + 1.5M GS-out verts on H20 HBM3; Slots 1..N-1 allocate lazily on demand!
-    if (!sm_ensure_geom_capacity(dev, 4000000, 1800000, 0u)) return false;
+    // Pre-allocate Slot 0: 4.0M verts + 1.8M tris + 1.5M GS-out verts on >=8 GiB GPUs;
+    // on <8 GiB GPUs (e.g. 4 GB RTX A400), start at the safe 1M/512k clip-tail floor & auto-grow on demand.
+    const bool low_vram_gpu = (dev_vram > 0 && dev_vram < (8ULL << 30));
+    if (!sm_ensure_geom_capacity(dev, low_vram_gpu ? 1048576u : 4000000u, low_vram_gpu ? 524288u : 1800000u, 0u)) return false;
 
     VkBufferUsageFlags ssbo_u = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    R.cap_gs_verts = (dev_vram >= (24ULL << 30)) ? 3000000u : 1500000u;
+    R.cap_gs_verts = (dev_vram >= (24ULL << 30)) ? 3000000u : (low_vram_gpu ? 262144u : 1500000u);
     if (!create_buf(dev, (VkDeviceSize)R.cap_gs_verts * SM_VERT_STRIDE_VEC4 * 16, ssbo_u,
                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, R.gs_vert_buf, R.gs_vert_mem, nullptr, 0, &R.gs_vert_bda)) return false;
     R.cap_tess_patch_vec4 = 2097152u; // 32 MB intermediate TCS -> TES patch storage on H20 HBM3
@@ -563,7 +565,7 @@ static bool sm_init_raster_buffers(SmDevice* dev) {
     if (!create_buf(dev, 65536, ssbo_u | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | (dev->has_bda ? (VkBufferUsageFlags)VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : (VkBufferUsageFlags)0u),
                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, R.dummy_buf, R.dummy_mem)) return false;
     VkMemoryPropertyFlags hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    VkMemoryPropertyFlags hv_rebar = (!sm_config().no_rebar)
+    VkMemoryPropertyFlags hv_rebar = (!sm_config().no_rebar && !low_vram_gpu)
                                      ? (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | hv) : hv;
     if (dev->has_bda && dev->fn.GetBufferDeviceAddress) {
         // Reallocate dummy_buf (64KB zeroed) with DEVICE_ADDRESS_BIT memory flag so null BDA UBO pointers safely read zeroes!

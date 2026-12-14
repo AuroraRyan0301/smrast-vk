@@ -59,6 +59,13 @@ struct InstData {
     PFN_vkGetPhysicalDeviceQueueFamilyProperties2 GetPhysicalDeviceQueueFamilyProperties2 = nullptr;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties2KHR GetPhysicalDeviceQueueFamilyProperties2KHR = nullptr;
     PFN_vkEnumerateDeviceExtensionProperties EnumerateDeviceExtensionProperties = nullptr;
+    PFN_vkGetPhysicalDeviceSurfaceSupportKHR GetPhysicalDeviceSurfaceSupportKHR = nullptr;
+    PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR GetPhysicalDeviceSurfaceCapabilitiesKHR = nullptr;
+    PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR GetPhysicalDeviceSurfaceCapabilities2KHR = nullptr;
+    PFN_vkGetPhysicalDeviceSurfaceFormatsKHR GetPhysicalDeviceSurfaceFormatsKHR = nullptr;
+    PFN_vkGetPhysicalDeviceSurfaceFormats2KHR GetPhysicalDeviceSurfaceFormats2KHR = nullptr;
+    PFN_vkGetPhysicalDeviceSurfacePresentModesKHR GetPhysicalDeviceSurfacePresentModesKHR = nullptr;
+    bool headless_wsi = false;
     bool has_app_info = false;
     std::string app_name, engine_name;
     uint32_t app_ver = 0, engine_ver = 0, api_ver = 0;
@@ -4349,6 +4356,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateInstance(
     id->GetPhysicalDeviceQueueFamilyProperties2 = (PFN_vkGetPhysicalDeviceQueueFamilyProperties2)gipa(*inst, "vkGetPhysicalDeviceQueueFamilyProperties2");
     id->GetPhysicalDeviceQueueFamilyProperties2KHR = (PFN_vkGetPhysicalDeviceQueueFamilyProperties2KHR)gipa(*inst, "vkGetPhysicalDeviceQueueFamilyProperties2KHR");
     id->EnumerateDeviceExtensionProperties = (PFN_vkEnumerateDeviceExtensionProperties)gipa(*inst, "vkEnumerateDeviceExtensionProperties");
+    id->GetPhysicalDeviceSurfaceSupportKHR = (PFN_vkGetPhysicalDeviceSurfaceSupportKHR)gipa(*inst, "vkGetPhysicalDeviceSurfaceSupportKHR");
+    id->GetPhysicalDeviceSurfaceCapabilitiesKHR = (PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR)gipa(*inst, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+    id->GetPhysicalDeviceSurfaceCapabilities2KHR = (PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR)gipa(*inst, "vkGetPhysicalDeviceSurfaceCapabilities2KHR");
+    id->GetPhysicalDeviceSurfaceFormatsKHR = (PFN_vkGetPhysicalDeviceSurfaceFormatsKHR)gipa(*inst, "vkGetPhysicalDeviceSurfaceFormatsKHR");
+    id->GetPhysicalDeviceSurfaceFormats2KHR = (PFN_vkGetPhysicalDeviceSurfaceFormats2KHR)gipa(*inst, "vkGetPhysicalDeviceSurfaceFormats2KHR");
+    id->GetPhysicalDeviceSurfacePresentModesKHR = (PFN_vkGetPhysicalDeviceSurfacePresentModesKHR)gipa(*inst, "vkGetPhysicalDeviceSurfacePresentModesKHR");
+    if (const char* hwsi = getenv("SMRAST_CALLLOG_HEADLESS_WSI"); hwsi && atoi(hwsi) != 0) id->headless_wsi = true;
     if (ci && ci->pApplicationInfo) {
         id->has_app_info = true;
         if (ci->pApplicationInfo->pApplicationName) id->app_name = ci->pApplicationInfo->pApplicationName;
@@ -4380,6 +4394,124 @@ static VKAPI_ATTR void VKAPI_CALL hk_DestroyInstance(VkInstance inst, const VkAl
 static bool want_single_queue() {
     const char* sq = getenv("SMRAST_CALLLOG_SINGLE_QUEUE");
     return (sq && atoi(sq) != 0);
+}
+static bool want_headless_wsi_inst(InstData* id) {
+    if (id && id->headless_wsi) return true;
+    const char* hwsi = getenv("SMRAST_CALLLOG_HEADLESS_WSI");
+    return (hwsi && atoi(hwsi) != 0);
+}
+static void fill_virtual_surface_caps(VkSurfaceCapabilitiesKHR* c) {
+    memset(c, 0, sizeof(*c));
+    c->minImageCount = 2u;
+    c->maxImageCount = 8u;
+    c->currentExtent = {0xFFFFFFFFu, 0xFFFFFFFFu};
+    c->minImageExtent = {1u, 1u};
+    c->maxImageExtent = {16384u, 16384u};
+    c->maxImageArrayLayers = 1u;
+    c->supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    c->currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    c->supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    c->supportedUsageFlags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                             VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL hk_GetPhysicalDeviceSurfaceSupportKHR(
+    VkPhysicalDevice pd, uint32_t qfi, VkSurfaceKHR surf, VkBool32* pSupported) {
+    InstData* id = get_inst(pd);
+    VkResult r = (id && id->GetPhysicalDeviceSurfaceSupportKHR)
+        ? id->GetPhysicalDeviceSurfaceSupportKHR(pd, qfi, surf, pSupported) : VK_SUCCESS;
+    if (want_headless_wsi_inst(id)) {
+        if (pSupported) *pSupported = VK_TRUE;
+        return VK_SUCCESS;
+    }
+    return r;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL hk_GetPhysicalDeviceSurfaceCapabilitiesKHR(
+    VkPhysicalDevice pd, VkSurfaceKHR surf, VkSurfaceCapabilitiesKHR* pCaps) {
+    InstData* id = get_inst(pd);
+    VkResult r = (id && id->GetPhysicalDeviceSurfaceCapabilitiesKHR)
+        ? id->GetPhysicalDeviceSurfaceCapabilitiesKHR(pd, surf, pCaps) : VK_ERROR_SURFACE_LOST_KHR;
+    if (want_headless_wsi_inst(id) && pCaps && (r != VK_SUCCESS || pCaps->maxImageCount == 0u)) {
+        fill_virtual_surface_caps(pCaps);
+        return VK_SUCCESS;
+    }
+    return r;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL hk_GetPhysicalDeviceSurfaceCapabilities2KHR(
+    VkPhysicalDevice pd, const VkPhysicalDeviceSurfaceInfo2KHR* pInfo, VkSurfaceCapabilities2KHR* pCaps) {
+    InstData* id = get_inst(pd);
+    VkResult r = (id && id->GetPhysicalDeviceSurfaceCapabilities2KHR)
+        ? id->GetPhysicalDeviceSurfaceCapabilities2KHR(pd, pInfo, pCaps) : VK_ERROR_SURFACE_LOST_KHR;
+    if (want_headless_wsi_inst(id) && pCaps && (r != VK_SUCCESS || pCaps->surfaceCapabilities.maxImageCount == 0u)) {
+        fill_virtual_surface_caps(&pCaps->surfaceCapabilities);
+        return VK_SUCCESS;
+    }
+    return r;
+}
+static const VkSurfaceFormatKHR kVirtualSurfFmts[] = {
+    {VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
+    {VK_FORMAT_B8G8R8A8_SRGB,  VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
+    {VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
+    {VK_FORMAT_R8G8B8A8_SRGB,  VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
+    {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
+    {VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
+};
+static VKAPI_ATTR VkResult VKAPI_CALL hk_GetPhysicalDeviceSurfaceFormatsKHR(
+    VkPhysicalDevice pd, VkSurfaceKHR surf, uint32_t* pCnt, VkSurfaceFormatKHR* pFmts) {
+    InstData* id = get_inst(pd);
+    uint32_t in_cnt = pCnt ? *pCnt : 0u;
+    VkResult r = (id && id->GetPhysicalDeviceSurfaceFormatsKHR)
+        ? id->GetPhysicalDeviceSurfaceFormatsKHR(pd, surf, pCnt, pFmts) : VK_ERROR_SURFACE_LOST_KHR;
+    if (want_headless_wsi_inst(id) && pCnt && (r != VK_SUCCESS || *pCnt == 0u)) {
+        constexpr uint32_t kN = (uint32_t)(sizeof(kVirtualSurfFmts) / sizeof(kVirtualSurfFmts[0]));
+        if (!pFmts) { *pCnt = kN; return VK_SUCCESS; }
+        uint32_t n = std::min(in_cnt, kN);
+        for (uint32_t i = 0; i < n; ++i) pFmts[i] = kVirtualSurfFmts[i];
+        *pCnt = n;
+        return (n < kN) ? VK_INCOMPLETE : VK_SUCCESS;
+    }
+    return r;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL hk_GetPhysicalDeviceSurfaceFormats2KHR(
+    VkPhysicalDevice pd, const VkPhysicalDeviceSurfaceInfo2KHR* pInfo, uint32_t* pCnt, VkSurfaceFormat2KHR* pFmts) {
+    InstData* id = get_inst(pd);
+    uint32_t in_cnt = pCnt ? *pCnt : 0u;
+    VkResult r = (id && id->GetPhysicalDeviceSurfaceFormats2KHR)
+        ? id->GetPhysicalDeviceSurfaceFormats2KHR(pd, pInfo, pCnt, pFmts) : VK_ERROR_SURFACE_LOST_KHR;
+    if (want_headless_wsi_inst(id) && pCnt && (r != VK_SUCCESS || *pCnt == 0u)) {
+        constexpr uint32_t kN = (uint32_t)(sizeof(kVirtualSurfFmts) / sizeof(kVirtualSurfFmts[0]));
+        if (!pFmts) { *pCnt = kN; return VK_SUCCESS; }
+        uint32_t n = std::min(in_cnt, kN);
+        for (uint32_t i = 0; i < n; ++i) {
+            pFmts[i].sType = VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR;
+            pFmts[i].surfaceFormat = kVirtualSurfFmts[i];
+        }
+        *pCnt = n;
+        return (n < kN) ? VK_INCOMPLETE : VK_SUCCESS;
+    }
+    return r;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL hk_GetPhysicalDeviceSurfacePresentModesKHR(
+    VkPhysicalDevice pd, VkSurfaceKHR surf, uint32_t* pCnt, VkPresentModeKHR* pModes) {
+    InstData* id = get_inst(pd);
+    uint32_t in_cnt = pCnt ? *pCnt : 0u;
+    VkResult r = (id && id->GetPhysicalDeviceSurfacePresentModesKHR)
+        ? id->GetPhysicalDeviceSurfacePresentModesKHR(pd, surf, pCnt, pModes) : VK_ERROR_SURFACE_LOST_KHR;
+    if (want_headless_wsi_inst(id) && pCnt && (r != VK_SUCCESS || *pCnt == 0u)) {
+        static const VkPresentModeKHR kModes[] = {
+            VK_PRESENT_MODE_IMMEDIATE_KHR, VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_FIFO_KHR
+        };
+        constexpr uint32_t kN = 3u;
+        if (!pModes) { *pCnt = kN; return VK_SUCCESS; }
+        uint32_t n = std::min(in_cnt, kN);
+        for (uint32_t i = 0; i < n; ++i) pModes[i] = kModes[i];
+        *pCnt = n;
+        return (n < kN) ? VK_INCOMPLETE : VK_SUCCESS;
+    }
+    return r;
+}
+static VKAPI_ATTR VkBool32 VKAPI_CALL hk_GetPhysicalDevicePresentationSupportTrue(
+    VkPhysicalDevice, uint32_t, void*, uint32_t) {
+    return VK_TRUE;
 }
 static VKAPI_ATTR void VKAPI_CALL hk_GetPhysicalDeviceQueueFamilyProperties(
     VkPhysicalDevice pd, uint32_t* pCnt, VkQueueFamilyProperties* pProps) {
@@ -4580,6 +4712,17 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL smcl_GetInstanceProcAddr(VkInstance i, 
     if (!strcmp(n, "vkGetPhysicalDeviceQueueFamilyProperties")) return (PFN_vkVoidFunction)hk_GetPhysicalDeviceQueueFamilyProperties;
     if (!strcmp(n, "vkGetPhysicalDeviceQueueFamilyProperties2")) return (PFN_vkVoidFunction)hk_GetPhysicalDeviceQueueFamilyProperties2;
     if (!strcmp(n, "vkGetPhysicalDeviceQueueFamilyProperties2KHR")) return (PFN_vkVoidFunction)hk_GetPhysicalDeviceQueueFamilyProperties2KHR;
+    if (!strcmp(n, "vkGetPhysicalDeviceSurfaceSupportKHR")) return (PFN_vkVoidFunction)hk_GetPhysicalDeviceSurfaceSupportKHR;
+    if (!strcmp(n, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")) return (PFN_vkVoidFunction)hk_GetPhysicalDeviceSurfaceCapabilitiesKHR;
+    if (!strcmp(n, "vkGetPhysicalDeviceSurfaceCapabilities2KHR")) return (PFN_vkVoidFunction)hk_GetPhysicalDeviceSurfaceCapabilities2KHR;
+    if (!strcmp(n, "vkGetPhysicalDeviceSurfaceFormatsKHR")) return (PFN_vkVoidFunction)hk_GetPhysicalDeviceSurfaceFormatsKHR;
+    if (!strcmp(n, "vkGetPhysicalDeviceSurfaceFormats2KHR")) return (PFN_vkVoidFunction)hk_GetPhysicalDeviceSurfaceFormats2KHR;
+    if (!strcmp(n, "vkGetPhysicalDeviceSurfacePresentModesKHR")) return (PFN_vkVoidFunction)hk_GetPhysicalDeviceSurfacePresentModesKHR;
+    if (want_headless_wsi_inst(nullptr)) {
+        if (!strcmp(n, "vkGetPhysicalDeviceXlibPresentationSupportKHR") ||
+            !strcmp(n, "vkGetPhysicalDeviceXcbPresentationSupportKHR"))
+            return (PFN_vkVoidFunction)hk_GetPhysicalDevicePresentationSupportTrue;
+    }
     if (!i) return nullptr;
     InstData* id = get_inst(i);
     return (id && id->gipa) ? id->gipa(i, n) : nullptr;
