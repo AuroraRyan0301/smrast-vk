@@ -1350,7 +1350,7 @@ struct alignas(256) SmFsParamsUBO {
     uint32_t qv_finst;           // first_instance
     uint32_t qv_draw_id;         // gl_DrawID
     // Bucket A Extension Block (bytes 512..767 = 256B, 16-byte std430 aligned)
-    uint32_t extra_cfg2;         // b0=front_cw, b1=alpha_to_one, b2=drect_en, b3=drect_excl, b4..7=drect_cnt, b8=pstats_fs_en, b9=interlock, b10=post_dep_cov, b11=sample_locs, b12..13=cons_mode, b14=vrs_en, b15=m4_direct_tiles
+    uint32_t extra_cfg2;         // b0=front_cw, b1=alpha_to_one, b2=drect_en, b3=drect_excl, b4..7=drect_cnt, b8=pstats_fs_en, b9=interlock, b10=post_dep_cov, b11=sample_locs, b12..13=cons_mode, b14=vrs_en, b15=bary_ur, b16=m4_direct_tiles
     uint32_t pstats_query_slot;  // uint64 slot index into pstats BDA buffer (query_idx*16 + 7)
     uint32_t pstats_bda_lo;
     uint32_t pstats_bda_hi;

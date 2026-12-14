@@ -987,6 +987,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
             uint64_t ib_addr = scb->idx_buf->bda_addr + scb->idx_offset;
             vsfs_ib_sub = (uint32_t)(ib_addr & 3ULL);
             vsfs_ib_bda = ib_addr & ~3ULL;
+            if ((vsfs_ib_tc == 2u && vsfs_ib_sub != 0u) || (vsfs_ib_tc == 1u && (vsfs_ib_sub & 1u) != 0u)) vb_ok = false;
             uint64_t ib_need = scb->idx_offset + (uint64_t)(first_vert_or_idx + vert_or_idx_count) * ib_esz + (vsfs_ib_sub ? 4ULL : 0ULL);
             if (ib_need > scb->idx_buf->size) vb_ok = false;
         }
@@ -1209,7 +1210,8 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
     const bool use_vs_nobind = (force_nobind && pipe->vs_bindless_ok && pipe->vs_nobind_pipe != VK_NULL_HANDLE);
     bool use_mode5_single = false;
     VkPipeline s_m5_pipe = VK_NULL_HANDLE;
-    if (!can_batch && want_discard_m4 && !use_fs_nobind && !sm_config().no_mode5 && dev->has_bda &&
+    if (!can_batch && want_discard_m4 && !use_fs_nobind &&
+        sm_get_raster_path_mode() != SmRasterPathMode::REFERENCE && !sm_config().no_mode5 && dev->has_bda &&
         pass_msaa == 1u && eff_dwrite && eff_dtest &&
         (eff_dop == VK_COMPARE_OP_LESS || eff_dop == VK_COMPARE_OP_LESS_OR_EQUAL ||
          eff_dop == VK_COMPARE_OP_GREATER || eff_dop == VK_COMPARE_OP_GREATER_OR_EQUAL) &&
@@ -3785,7 +3787,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
         fup->mat_filter_id = 0u;
         fup->extra_cfg     = (s_slot_extra_cfg & ~((7u << 12u) | 32768u | 8388608u | 0x08000000u)) |
                              (any_col_rt ? 0x08000000u : 0u);
-        if (m4_direct_ok) fup->extra_cfg2 = s_slot_fs_cpu.extra_cfg2 | 32768u;
+        if (m4_direct_ok) fup->extra_cfg2 = s_slot_fs_cpu.extra_cfg2 | 65536u;
         fup->qv_vb0_lo     = (uint32_t)(S.tile_count_bda & 0xFFFFFFFFULL);
         fup->qv_vb0_hi     = (uint32_t)(S.tile_count_bda >> 32);
         fup->qv_vb1_lo     = (uint32_t)(S.tile_bins_bda & 0xFFFFFFFFULL);
@@ -3843,7 +3845,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
             fup->ws_cursor_idx = 0u;
             fup->mat_filter_id = 0u;
             fup->extra_cfg     = (s_slot_extra_cfg & ~8388608u) | (any_blend ? 32768u : 0u);
-            if (m4_direct_ok) fup->extra_cfg2 = s_slot_fs_cpu.extra_cfg2 | 32768u;
+            if (m4_direct_ok) fup->extra_cfg2 = s_slot_fs_cpu.extra_cfg2 | 65536u;
             if (eff_stest && ((rflags & 8u) != 0u)) {
                 fup->stencil_enable = (eff_stest ? 1u : 0u) | ((dep_img && dep_img->stencil_buf) ? 2u : 0u) |
                                       4u | (((uint32_t)eff_dop & 7u) << 4u);

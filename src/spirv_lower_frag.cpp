@@ -2782,7 +2782,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     // =========================================================================
     if (is_mode5_only) {
         // Wave 3C-2 / 3E-1: Lean-VGPR Mode 5 + Associative Interleaved-Chunk Hot-Tile Splitting (0B spill, 50% MaxOcc, 8-16x straggler speedup!)
-        ss << "    uint _m5_raw_tid = ((sm_fs.extra_cfg2 & 32768u) != 0u) ? gl_WorkGroupID.x : sm_active_tiles[sm_fs.peel_in_base + gl_WorkGroupID.x];\n";
+        ss << "    uint _m5_raw_tid = ((sm_fs.extra_cfg2 & 65536u) != 0u) ? gl_WorkGroupID.x : sm_active_tiles[sm_fs.peel_in_base + gl_WorkGroupID.x];\n";
         ss << "    uint sm_tile_id = _m5_raw_tid & 0x3FFFFFu;\n";
         ss << "    uint fb_sub = tid >> 5u;\n";
         ss << "    uint fb_wq  = (tid >> 2u) & 7u;\n";
@@ -3508,7 +3508,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         // Wave 3C-3: Lean-VGPR Mode 4 + Tile-Entry Read-Only Early Stencil Early-Out + Already-Sorted Fast Path + Quad-Batch SIMT!
         ss << "    {\n";
         ss << "        bool fb_yslice = (gl_NumWorkGroups.y > 1u);\n";
-        ss << "        uint sm_tile_id = (fb_yslice || (sm_fs.extra_cfg2 & 32768u) != 0u) ? gl_WorkGroupID.x : sm_active_tiles[sm_fs.peel_in_base + gl_WorkGroupID.x];\n";
+        ss << "        uint sm_tile_id = (fb_yslice || (sm_fs.extra_cfg2 & 65536u) != 0u) ? gl_WorkGroupID.x : sm_active_tiles[sm_fs.peel_in_base + gl_WorkGroupID.x];\n";
         ss << "        uint fb_sub = tid >> 5u;\n";
         ss << "        uint fb_wq  = (tid >> 2u) & 7u;\n";
         ss << "        uvec2 p;\n";
@@ -3869,8 +3869,10 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "            }\n";
         ss << "            for (uint fb_base = fb_base_start; fb_base < fb_win_n; fb_base += fb_base_step) {\n";
         ss << "                uint fb_cnt = min(64u, fb_win_n - fb_base);\n";
-        ss << "                if (tid < 16u) sm_fb_sub[tid >> 1u][tid & 1u] = 0u;\n";
-        ss << "                barrier();\n";
+        if (!is_wave_a2_shader) {
+            ss << "                if (tid < 16u) sm_fb_sub[tid >> 1u][tid & 1u] = 0u;\n";
+            ss << "                barrier();\n";
+        }
         ss << "                if (tid < fb_cnt) {\n";
         ss << "                    uint _btid;\n";
         ss << "                    if (fb_use_sort || fb_multi_win) {\n";
@@ -3936,21 +3938,23 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                     ss << "                        sm_fb_bb[tid]   = vec4(b_x0, b_y0, b_x1, b_y1);\n";
                     ss << "                        sm_fb_zmm[tid]  = vec2(tmn, tmx);\n";
                     ss << "                        sm_fb_tl[tid]   = (sm_is_top_left(bs2 - bs1) ? 1u : 0u) | (sm_is_top_left(bs0 - bs2) ? 2u : 0u) | (sm_is_top_left(bs1 - bs0) ? 4u : 0u);\n";
-                    ss << "                        uint widx = tid >> 5u;\n";
-                    ss << "                        uint wbit = 1u << (tid & 31u);\n";
-                    ss << "                        if (SM_M4_MSAA == 2u) {\n";
-                    ss << "                            int ry0 = clamp(int(floor(b_y0 - 1.5)) - fb_tile_y0, 0, 15) >> 3;\n";
-                    ss << "                            int ry1 = clamp(int(ceil(b_y1 + 1.5)) - fb_tile_y0, 0, 15) >> 3;\n";
-                    ss << "                            for (int ry = ry0; ry <= ry1; ++ry) atomicOr(sm_fb_sub[ry][widx], wbit);\n";
-                    ss << "                        } else {\n";
-                    ss << "                            int rx0 = clamp(int(floor(b_x0 - 1.5)) - fb_tile_x0, 0, 15) >> 3;\n";
-                    ss << "                            int rx1 = clamp(int(ceil(b_x1 + 1.5)) - fb_tile_x0, 0, 15) >> 3;\n";
-                    ss << "                            int ry0 = clamp(int(floor(b_y0 - 1.5)) - fb_tile_y0, 0, 15) >> 2;\n";
-                    ss << "                            int ry1 = clamp(int(ceil(b_y1 + 1.5)) - fb_tile_y0, 0, 15) >> 2;\n";
-                    ss << "                            for (int ry = ry0; ry <= ry1; ++ry)\n";
-                    ss << "                                for (int rx = rx0; rx <= rx1; ++rx)\n";
-                    ss << "                                    atomicOr(sm_fb_sub[(ry << 1) | rx][widx], wbit);\n";
-                    ss << "                        }\n";
+                    if (!is_wave_a2_shader) {
+                        ss << "                        uint widx = tid >> 5u;\n";
+                        ss << "                        uint wbit = 1u << (tid & 31u);\n";
+                        ss << "                        if (SM_M4_MSAA == 2u) {\n";
+                        ss << "                            int ry0 = clamp(int(floor(b_y0 - 1.5)) - fb_tile_y0, 0, 15) >> 3;\n";
+                        ss << "                            int ry1 = clamp(int(ceil(b_y1 + 1.5)) - fb_tile_y0, 0, 15) >> 3;\n";
+                        ss << "                            for (int ry = ry0; ry <= ry1; ++ry) atomicOr(sm_fb_sub[ry][widx], wbit);\n";
+                        ss << "                        } else {\n";
+                        ss << "                            int rx0 = clamp(int(floor(b_x0 - 1.5)) - fb_tile_x0, 0, 15) >> 3;\n";
+                        ss << "                            int rx1 = clamp(int(ceil(b_x1 + 1.5)) - fb_tile_x0, 0, 15) >> 3;\n";
+                        ss << "                            int ry0 = clamp(int(floor(b_y0 - 1.5)) - fb_tile_y0, 0, 15) >> 2;\n";
+                        ss << "                            int ry1 = clamp(int(ceil(b_y1 + 1.5)) - fb_tile_y0, 0, 15) >> 2;\n";
+                        ss << "                            for (int ry = ry0; ry <= ry1; ++ry)\n";
+                        ss << "                                for (int rx = rx0; rx <= rx1; ++rx)\n";
+                        ss << "                                    atomicOr(sm_fb_sub[(ry << 1) | rx][widx], wbit);\n";
+                        ss << "                        }\n";
+                    }
                     if (is_wave_a2_shader) {
                         ss << "                    } else {\n";
                         ss << "                        sm_fb_bb[tid] = vec4(1e30, 1e30, -1e30, -1e30);\n";
