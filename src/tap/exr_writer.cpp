@@ -1,9 +1,12 @@
 #include "smrast/tap/exr_writer.h"
 
 #include <algorithm>
+#include <array>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
+#include <set>
 #include <sstream>
 
 namespace smrast::tap {
@@ -252,10 +255,11 @@ float cryptomatte_hash_to_float(uint32_t hash) noexcept {
 }
 
 std::string cryptomatte_hash_hex7(const std::string& layer_name) {
+    // Psyop Cryptomatte 1.2 specification: first 7 hex digits of 8-hex MurmurHash3_32.
     uint32_t h = cryptomatte_murmurhash3_32(layer_name.data(), layer_name.size(), 0u);
     char buf[16];
-    std::snprintf(buf, sizeof(buf), "%07x", h & 0x0FFFFFFFu);
-    return std::string(buf);
+    std::snprintf(buf, sizeof(buf), "%08x", h);
+    return std::string(buf, 7u);
 }
 
 ExrPart build_cryptomatte_part(const std::string& layer_name,
@@ -269,13 +273,28 @@ ExrPart build_cryptomatte_part(const std::string& layer_name,
     part.height = height;
     const size_t npix = static_cast<size_t>(width) * static_cast<size_t>(height);
 
-    // Precompute MurmurHash3_32 float ID for every observed asset ID + build JSON manifest
+    // Precompute MurmurHash3_32 float ID for every observed non-zero asset ID + build complete JSON manifest (R3-13)
+    std::map<uint64_t, std::string> complete_names;
+    for (const auto& kv : id_to_name) {
+        if (kv.first == 0u || kv.second.empty()) continue;
+        complete_names[kv.first] = kv.second;
+    }
+    if (pixel_asset_id) {
+        for (size_t i = 0; i < npix; ++i) {
+            const uint64_t aid = pixel_asset_id[i];
+            if (aid != 0u && complete_names.find(aid) == complete_names.end()) {
+                char fb[32];
+                std::snprintf(fb, sizeof(fb), "id_%016llx", static_cast<unsigned long long>(aid));
+                complete_names[aid] = fb;
+            }
+        }
+    }
+
     std::map<uint64_t, float> id_to_f32;
     std::ostringstream manifest;
     manifest << "{";
     bool first = true;
-    for (const auto& kv : id_to_name) {
-        if (kv.first == 0u) continue;
+    for (const auto& kv : complete_names) {
         const std::string& label = kv.second;
         uint32_t h = cryptomatte_murmurhash3_32(label.data(), label.size(), 0u);
         id_to_f32[kv.first] = cryptomatte_hash_to_float(h);
@@ -296,11 +315,8 @@ ExrPart build_cryptomatte_part(const std::string& layer_name,
             auto it = id_to_f32.find(aid);
             if (it != id_to_f32.end()) {
                 ch_r[i] = it->second;
-            } else {
-                uint32_t h = cryptomatte_murmurhash3_32(&aid, sizeof(aid), 0u);
-                ch_r[i] = cryptomatte_hash_to_float(h);
+                ch_g[i] = 1.0f;
             }
-            ch_g[i] = 1.0f;
         }
     }
 
@@ -336,7 +352,17 @@ bool encode_exr_multipart(const std::vector<ExrPart>& parts,
         return false;
     }
 
-    // Validate all parts & sort channels lexicographically (EXR spec requirement!)
+    // R3-13: Strict OpenEXR 2.0+ multi-part validation (unique names, <= 255B, no embedded NUL,
+    // no reserved attr collisions, checked i32 bounds, and unified shared displayWindow across parts).
+    auto valid_exr_name = [](const std::string& s) -> bool {
+        if (s.empty() || s.size() > 255u) return false;
+        return s.find('\0') == std::string::npos;
+    };
+    static const std::set<std::string> kReservedAttrs = {
+        "channels", "chunkCount", "compression", "dataWindow", "displayWindow",
+        "lineOrder", "name", "pixelAspectRatio", "screenWindowCenter", "screenWindowWidth", "type"
+    };
+
     struct SortedPart {
         const ExrPart* src = nullptr;
         std::vector<const ExrChannel*> chans;
@@ -344,22 +370,52 @@ bool encode_exr_multipart(const std::vector<ExrPart>& parts,
     };
     std::vector<SortedPart> sparts;
     sparts.reserve(parts.size());
+    std::set<std::string> seen_part_names;
+    uint32_t shared_disp_w = 0u, shared_disp_h = 0u;
     for (size_t pi = 0; pi < parts.size(); ++pi) {
         const ExrPart& p = parts[pi];
-        if (p.name.empty() || p.width == 0u || p.height == 0u || p.channels.empty()) {
-            if (err_out) *err_out = "encode_exr_multipart: invalid empty part at index " + std::to_string(pi);
+        if (!valid_exr_name(p.name) || p.width == 0u || p.height == 0u ||
+            p.width > 65536u || p.height > 65536u || p.channels.empty()) {
+            if (err_out) *err_out = "encode_exr_multipart: invalid part name/dimensions at index " + std::to_string(pi);
             return false;
         }
+        if (!seen_part_names.insert(p.name).second) {
+            if (err_out) *err_out = "encode_exr_multipart: duplicate part name '" + p.name + "'";
+            return false;
+        }
+        for (const auto& kv : p.string_attrs) {
+            if (!valid_exr_name(kv.first) || kReservedAttrs.count(kv.first)) {
+                if (err_out) *err_out = "encode_exr_multipart: invalid or reserved attribute name '" + kv.first + "'";
+                return false;
+            }
+        }
+        shared_disp_w = std::max(shared_disp_w, p.width);
+        shared_disp_h = std::max(shared_disp_h, p.height);
+
         SortedPart sp{};
         sp.src = &p;
+        std::set<std::string> seen_ch_names;
         for (const auto& c : p.channels) {
-            const size_t expect = static_cast<size_t>(p.width) * static_cast<size_t>(p.height) * pixel_type_bytes(c.type);
-            if (c.name.empty() || c.data.size() != expect) {
+            if (!valid_exr_name(c.name)) {
+                if (err_out) *err_out = "encode_exr_multipart: invalid channel name (empty, >255B, or embedded NUL)";
+                return false;
+            }
+            if (!seen_ch_names.insert(c.name).second) {
+                if (err_out) *err_out = "encode_exr_multipart: duplicate channel name '" + c.name + "' in part '" + p.name + "'";
+                return false;
+            }
+            const size_t bps = pixel_type_bytes(c.type);
+            const size_t expect = static_cast<size_t>(p.width) * static_cast<size_t>(p.height) * bps;
+            if (c.data.size() != expect) {
                 if (err_out) *err_out = "encode_exr_multipart: channel '" + c.name + "' size mismatch";
                 return false;
             }
             sp.chans.push_back(&c);
-            sp.row_bytes += static_cast<size_t>(p.width) * pixel_type_bytes(c.type);
+            sp.row_bytes += static_cast<size_t>(p.width) * bps;
+            if (sp.row_bytes > static_cast<size_t>(INT32_MAX)) {
+                if (err_out) *err_out = "encode_exr_multipart: scanline row_bytes exceeds INT32_MAX";
+                return false;
+            }
         }
         std::sort(sp.chans.begin(), sp.chans.end(),
                   [](const ExrChannel* a, const ExrChannel* b) { return a->name < b->name; });
@@ -386,10 +442,16 @@ bool encode_exr_multipart(const std::vector<ExrPart>& parts,
         push_u8(chlist, 0u); // end of chlist
         push_attr(out_bytes, "channels", "chlist", chlist);
         push_attr_i32(out_bytes, "chunkCount", static_cast<int32_t>(p.height));
-        const uint8_t comp_code = (p.compression == ExrCompression::ZIPS && get_zlib().loaded) ? 2u : 0u;
+        if (p.compression == ExrCompression::ZIPS && !get_zlib().loaded) {
+            if (err_out) *err_out = "encode_exr_multipart: ZIPS compression requested but libz is unavailable";
+            out_bytes.clear();
+            return false;
+        }
+        const uint8_t comp_code = (p.compression == ExrCompression::ZIPS) ? 2u : 0u;
         push_attr_u8(out_bytes, "compression", "compression", comp_code);
         push_attr_box2i(out_bytes, "dataWindow", 0, 0, static_cast<int32_t>(p.width) - 1, static_cast<int32_t>(p.height) - 1);
-        push_attr_box2i(out_bytes, "displayWindow", 0, 0, static_cast<int32_t>(p.width) - 1, static_cast<int32_t>(p.height) - 1);
+        // OpenEXR 2.0+ multi-part spec: displayWindow MUST be identical across all parts!
+        push_attr_box2i(out_bytes, "displayWindow", 0, 0, static_cast<int32_t>(shared_disp_w) - 1, static_cast<int32_t>(shared_disp_h) - 1);
         push_attr_u8(out_bytes, "lineOrder", "lineOrder", 0u); // INCREASING_Y
         push_attr_str(out_bytes, "name", p.name);
         push_attr_f32(out_bytes, "pixelAspectRatio", 1.0f);
@@ -503,10 +565,15 @@ bool verify_exr_multipart(const uint8_t* data, size_t len, ExrVerifyInfo& out) {
         std::string name;
         uint32_t w = 0u, h = 0u, ccnt = 0u;
         uint8_t comp = 0u;
+        bool has_dw = false;
+        std::array<int32_t, 4> disp_win{0, 0, 0, 0};
         size_t row_bytes = 0u;
         std::vector<ParsedChannel> chans;
     };
     std::vector<ParsedPart> parsed_parts;
+    std::set<std::string> seen_part_names;
+    bool have_shared_dw = false;
+    std::array<int32_t, 4> shared_dw{0, 0, 0, 0};
     while (pos < len) {
         if (data[pos] == 0u) { pos++; break; } // end of multi-part headers
         ParsedPart pp{};
@@ -516,6 +583,10 @@ bool verify_exr_multipart(const uint8_t* data, size_t len, ExrVerifyInfo& out) {
             int32_t asz = 0;
             if (!rd_cstr(aname) || !rd_cstr(atype) || !rd_i32(asz) || asz < 0 || pos + static_cast<size_t>(asz) > len) {
                 out.error_message = "corrupt EXR attribute";
+                return false;
+            }
+            if (aname.empty() || aname.size() > 255u) {
+                out.error_message = "EXR attribute name empty or >255 bytes";
                 return false;
             }
             const size_t astart = pos;
@@ -531,17 +602,29 @@ bool verify_exr_multipart(const uint8_t* data, size_t len, ExrVerifyInfo& out) {
                     pp.w = static_cast<uint32_t>(b[2] - b[0] + 1);
                     pp.h = static_cast<uint32_t>(b[3] - b[1] + 1);
                 }
+            } else if (aname == "displayWindow" && atype == "box2i" && asz == 16) {
+                std::memcpy(pp.disp_win.data(), data + astart, 16);
+                pp.has_dw = true;
             } else if (aname == "chunkCount" && atype == "int" && asz == 4) {
                 int32_t c = 0; std::memcpy(&c, data + astart, 4);
                 if (c > 0) pp.ccnt = static_cast<uint32_t>(c);
             } else if (aname == "channels" && atype == "chlist") {
                 size_t cp = astart;
                 const size_t cend = astart + static_cast<size_t>(asz);
+                std::set<std::string> seen_ch;
                 while (cp < cend && data[cp] != 0u) {
                     const size_t nstart = cp;
                     while (cp < cend && data[cp] != 0u) cp++;
                     if (cp >= cend) { out.error_message = "truncated chlist"; return false; }
                     std::string cname(reinterpret_cast<const char*>(data + nstart), cp - nstart);
+                    if (cname.empty() || cname.size() > 255u) {
+                        out.error_message = "EXR channel name empty or >255 bytes";
+                        return false;
+                    }
+                    if (!seen_ch.insert(cname).second) {
+                        out.error_message = "duplicate EXR channel name: " + cname;
+                        return false;
+                    }
                     cp++; // NUL
                     if (cp + 16u > cend) { out.error_message = "truncated chlist entry"; return false; }
                     int32_t ptype = 2;
@@ -557,8 +640,20 @@ bool verify_exr_multipart(const uint8_t* data, size_t len, ExrVerifyInfo& out) {
             }
             pos = astart + static_cast<size_t>(asz);
         }
-        if (pp.name.empty() || pp.w == 0u || pp.h == 0u || pp.chans.empty()) {
-            out.error_message = "incomplete EXR part header";
+        if (pp.name.empty() || pp.name.size() > 255u || pp.name.find('\0') != std::string::npos ||
+            pp.w == 0u || pp.h == 0u || pp.chans.empty() || !pp.has_dw) {
+            out.error_message = "incomplete or invalid EXR part header";
+            return false;
+        }
+        if (!seen_part_names.insert(pp.name).second) {
+            out.error_message = "duplicate EXR part name: " + pp.name;
+            return false;
+        }
+        if (!have_shared_dw) {
+            shared_dw = pp.disp_win;
+            have_shared_dw = true;
+        } else if (pp.disp_win != shared_dw) {
+            out.error_message = "mismatched displayWindow across multi-part EXR headers";
             return false;
         }
         if (pp.comp != 0u && pp.comp != 2u) {
@@ -567,6 +662,10 @@ bool verify_exr_multipart(const uint8_t* data, size_t len, ExrVerifyInfo& out) {
         }
         for (const auto& c : pp.chans) pp.row_bytes += static_cast<size_t>(pp.w) * pixel_type_bytes(c.type);
         if (pp.ccnt == 0u) pp.ccnt = pp.h;
+        if (pp.ccnt != pp.h) {
+            out.error_message = "EXR chunkCount mismatch with scanline height";
+            return false;
+        }
         out.part_names.push_back(pp.name);
         out.part_widths.push_back(pp.w);
         out.part_heights.push_back(pp.h);
@@ -580,11 +679,13 @@ bool verify_exr_multipart(const uint8_t* data, size_t len, ExrVerifyInfo& out) {
         return false;
     }
 
-    // Verify every chunk offset table entry points to a valid in-bounds chunk with matching part_number,
-    // and verify ZIPS/NONE chunk payload size & decompression integrity.
+    // Verify every chunk offset table entry points to a valid non-overlapping in-bounds chunk with
+    // exact 1:1 scanline y coverage in [0, h), matching part_number, and valid ZIPS/NONE payload.
     std::vector<uint8_t> tmp_line;
+    std::vector<std::pair<uint64_t, uint64_t>> chunk_spans;
     for (size_t pi = 0; pi < parsed_parts.size(); ++pi) {
         const auto& pp = parsed_parts[pi];
+        std::vector<uint8_t> seen_y(pp.h, 0u);
         for (uint32_t ci = 0; ci < pp.ccnt; ++ci) {
             uint64_t off = 0u;
             if (!rd_u64(off)) { out.error_message = "truncated EXR chunk offset table"; return false; }
@@ -598,6 +699,12 @@ bool verify_exr_multipart(const uint8_t* data, size_t len, ExrVerifyInfo& out) {
                 out.error_message = "corrupt EXR chunk header or payload bounds";
                 return false;
             }
+            if (seen_y[static_cast<size_t>(y)]) {
+                out.error_message = "duplicate EXR scanline y in part " + pp.name;
+                return false;
+            }
+            seen_y[static_cast<size_t>(y)] = 1u;
+            chunk_spans.emplace_back(off, off + 12u + static_cast<uint64_t>(dsz));
             if (pp.comp == 0u) {
                 if (static_cast<size_t>(dsz) != pp.row_bytes) {
                     out.error_message = "uncompressed EXR scanline byte size mismatch";
@@ -609,6 +716,13 @@ bool verify_exr_multipart(const uint8_t* data, size_t len, ExrVerifyInfo& out) {
                     return false;
                 }
             }
+        }
+    }
+    std::sort(chunk_spans.begin(), chunk_spans.end());
+    for (size_t i = 1u; i < chunk_spans.size(); ++i) {
+        if (chunk_spans[i].first < chunk_spans[i - 1u].second) {
+            out.error_message = "overlapping EXR chunk payload spans";
+            return false;
         }
     }
     out.valid = true;

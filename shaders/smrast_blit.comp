@@ -183,9 +183,10 @@ void main() {
     float fx = float(pc.sx0) + u * float(pc.sx1 - pc.sx0) - 0.5;
     float fy = float(pc.sy0) + v * float(pc.sy1 - pc.sy0) - 0.5;
 
-    if (pc.linear_filter == 3u) {
-        // Exact bit-for-bit 1:1 rectangle copy (for subpass resolve & linear_aliased CopyBufferToImage across all formats)
-        uint sidx = uint(pc.sy0 + int(gl_GlobalInvocationID.y)) * pc.src_stride + uint(pc.sx0 + int(gl_GlobalInvocationID.x));
+    if (pc.linear_filter == 3u || pc.linear_filter == 5u) {
+        // Exact bit-for-bit copy: 1:1 (filter==3) or 2x2 MSAA sample-0 integer resolve (filter==5)
+        uint step = (pc.linear_filter == 5u) ? 2u : 1u;
+        uint sidx = uint(pc.sy0 + int(gl_GlobalInvocationID.y * step)) * pc.src_stride + uint(pc.sx0 + int(gl_GlobalInvocationID.x * step));
         uint didx = uint(py) * pc.dst_stride + uint(px);
         uint s_boff = (pc.pad >> 8u) & 255u;
         uint d_boff = pc.pad & 255u;

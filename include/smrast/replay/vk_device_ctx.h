@@ -69,7 +69,8 @@ struct VkDeviceCtx {
     PFN_vkGetDeviceProcAddr gdpa = nullptr;
 #define SM_DECL_VK(n) PFN_vk##n n = nullptr
     SM_DECL_VK(CreateInstance); SM_DECL_VK(DestroyInstance); SM_DECL_VK(EnumeratePhysicalDevices);
-    SM_DECL_VK(GetPhysicalDeviceProperties);
+    SM_DECL_VK(EnumerateInstanceExtensionProperties);
+    SM_DECL_VK(GetPhysicalDeviceProperties); SM_DECL_VK(GetPhysicalDeviceProperties2);
     SM_DECL_VK(GetPhysicalDeviceMemoryProperties); SM_DECL_VK(GetPhysicalDeviceQueueFamilyProperties);
     SM_DECL_VK(GetPhysicalDeviceFeatures); SM_DECL_VK(GetPhysicalDeviceFeatures2);
     SM_DECL_VK(EnumerateDeviceExtensionProperties); SM_DECL_VK(CreateDevice); SM_DECL_VK(DestroyDevice);

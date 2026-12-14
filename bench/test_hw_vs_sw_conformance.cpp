@@ -352,7 +352,7 @@ static bool render_scene_on_icd(const std::string& icd_path,
                    ctx.vendor_id, ctx.device_id, ctx.driver_version, ctx.api_version, gpu_index};
     out.depth_f32.resize(npix);
     std::memcpy(out.depth_f32.data(), dep_b.data(), npix * 4u);
-    out.draw_id_u32.resize(npix, 0u);
+    out.draw_id_u32.resize(npix, smrast::replay::kFrozenFrameNoDraw);
     out.asset_id_u64.resize(npix, 0u);
     out.group_id_u32.resize(npix, 0u);
     const uint32_t* au = reinterpret_cast<const uint32_t*>(asset_b.data());

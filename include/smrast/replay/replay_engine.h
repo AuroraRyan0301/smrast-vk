@@ -219,17 +219,43 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     SharedBlobCache* shared_chunk_cache = nullptr;
     const PrefetchedFrame* cur_prefetched = nullptr;
 
-    // Per-stage timing accumulators (ms)
+    // Per-stage timing accumulators (ms) & structural perf telemetry
+    enum class DrainReason : uint8_t {
+        Unknown = 0,
+        InitBoundary = 1,
+        BenchBegin = 2,
+        BenchEnd = 3,
+        Eof = 4,
+        MemHazard = 5,
+        DsHazard = 6,
+        FrameSlot = 7,
+        TapBoundary = 8,
+        Checkpoint = 9,
+        Other = 10,
+    };
     double prof_mem_ms = 0.0;
     double prof_ds_ms = 0.0;
     double prof_cb_rec_ms = 0.0;
     double prof_submit_ms = 0.0;
     double prof_wait_ms = 0.0;
+    double prof_tap_freeze_ms = 0.0;
+    double prof_tap_resolve_ms = 0.0;
+    double prof_tap_harvest_wait_ms = 0.0;
+    bool in_steady_state = false;
     uint64_t stat_drains = 0;
+    uint64_t stat_drains_steady = 0;
+    uint64_t stat_drains_by_reason[11]{};
+    uint64_t stat_wait_mq_lanes = 0;
     uint64_t stat_drain_mem = 0, stat_drain_ds = 0, stat_drain_frame = 0, stat_drain_other = 0;
     uint64_t stat_staging_copies = 0;
     uint64_t stat_staging_bytes = 0;
     uint64_t stat_batches_submitted = 0;
+    // Tap dual-slot & concurrency telemetry
+    uint64_t stat_tap_slot_submits[2]{};
+    uint64_t stat_tap_slot_alternations = 0;
+    int32_t  tap_last_submit_slot = -1;
+    uint32_t stat_tap_max_pending_epochs = 0;
+    uint64_t stat_tap_immediate_harvests = 0;
 
     std::vector<VkDescriptorPool> dp_list;
     std::vector<VkDescriptorPool> dp_uab_list;
@@ -1149,7 +1175,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
 
     void submit_current_batch(bool with_fence);
 
-    bool drain_all_gpu();
+    bool drain_all_gpu(DrainReason reason = DrainReason::Other);
 
     void flush_pending_cbs();
 
@@ -1295,20 +1321,63 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
                      const std::string& render_out, uint64_t fid, size_t& rendered_cnt, uint64_t dump_from = 0,
                      const std::unordered_set<uint64_t>* dump_set = nullptr, double* out_dump_ms = nullptr);
 
-    // Section 5.5: GOP-boundary checkpoint export & fail-closed restore
+    // Section 5.5 / R3-17: GOP-boundary checkpoint export & fail-closed restore
     size_t init_watermark_mems = 0u;
     size_t init_watermark_bufs = 0u;
     size_t init_watermark_imgs = 0u;
     size_t init_watermark_pipes = 0u;
     size_t init_watermark_dss = 0u;
+    uint64_t post_init_lifecycle_ops = 0u;
     bool init_watermark_recorded = false;
+    std::string trace_content_sha256;
     void mark_init_phase_complete() noexcept {
         init_watermark_mems = mems.size();
         init_watermark_bufs = bufs.size();
         init_watermark_imgs = imgs.size();
         init_watermark_pipes = pipes.size();
         init_watermark_dss = dss.size();
+        post_init_lifecycle_ops = 0u;
         init_watermark_recorded = true;
+    }
+    inline void note_post_init_op(uint8_t op) noexcept {
+        if (!init_watermark_recorded) return;
+        switch (op) {
+            case SMCL_OP_ALLOC_MEM:
+            case SMCL_OP_ALLOC_MEM_V2:
+            case SMCL_OP_FREE_MEM:
+            case SMCL_OP_DESTROY_OBJ:
+            case SMCL_OP_CREATE_BUFFER:
+            case SMCL_OP_CREATE_BUFFER_V2:
+            case SMCL_OP_CREATE_IMAGE:
+            case SMCL_OP_CREATE_IMAGE_V2:
+            case SMCL_OP_CREATE_SWAPCHAIN_IMG:
+            case SMCL_OP_CREATE_IMG_VIEW:
+            case SMCL_OP_CREATE_IMG_VIEW_V2:
+            case SMCL_OP_CREATE_BUF_VIEW:
+            case SMCL_OP_CREATE_BUF_VIEW_V2:
+            case SMCL_OP_CREATE_SAMPLER:
+            case SMCL_OP_CREATE_SAMPLER_V2:
+            case SMCL_OP_SHADER_MODULE:
+            case SMCL_OP_CREATE_DSL:
+            case SMCL_OP_CREATE_DSL_V2:
+            case SMCL_OP_CREATE_PIPE_LAYOUT:
+            case SMCL_OP_CREATE_RENDER_PASS:
+            case SMCL_OP_CREATE_FRAMEBUFFER:
+            case SMCL_OP_CREATE_GFX_PIPE:
+            case SMCL_OP_CREATE_GFX_PIPE_V2:
+            case SMCL_OP_CREATE_COMP_PIPE:
+            case SMCL_OP_ALLOC_DS:
+            case SMCL_OP_ALLOC_DS_V2:
+            case SMCL_OP_CREATE_QUERY_POOL:
+            case SMCL_OP_CREATE_AS:
+            case SMCL_OP_CREATE_RT_PIPE:
+            case SMCL_OP_CREATE_MICROMAP:
+            case SMCL_OP_CREATE_SEMAPHORE:
+                post_init_lifecycle_ops++;
+                break;
+            default:
+                break;
+        }
     }
     bool export_gop_checkpoint(const std::string& path, uint64_t fid, std::string* err_out = nullptr);
     bool restore_gop_checkpoint(const std::string& path, uint64_t& out_fid, std::string* err_out = nullptr,

@@ -82,13 +82,40 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
                         app_name.c_str(), app_ver, eng_name.c_str(), eng_ver, api_ver);
         }
     }
+    EnumerateInstanceExtensionProperties = (PFN_vkEnumerateInstanceExtensionProperties)gipa(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties");
+    std::vector<const char*> inst_exts;
+#ifdef VK_EXT_DEBUG_UTILS_EXTENSION_NAME
+    if (EnumerateInstanceExtensionProperties) {
+        uint32_t iec = 0u;
+        if (EnumerateInstanceExtensionProperties(nullptr, &iec, nullptr) == VK_SUCCESS && iec > 0u) {
+            std::vector<VkExtensionProperties> ieps(iec);
+            if (EnumerateInstanceExtensionProperties(nullptr, &iec, ieps.data()) == VK_SUCCESS) {
+                for (const auto& ep : ieps) {
+                    if (std::strcmp(ep.extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0) {
+                        inst_exts.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+#endif
     VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, app_name.c_str(), app_ver, eng_name.c_str(), eng_ver, api_ver};
-    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &ai, 0, nullptr, 0, nullptr};
-    if (CreateInstance(&ici, nullptr, &inst) != VK_SUCCESS) return false;
+    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &ai, 0, nullptr,
+                             (uint32_t)inst_exts.size(), inst_exts.empty() ? nullptr : inst_exts.data()};
+    if (CreateInstance(&ici, nullptr, &inst) != VK_SUCCESS) {
+        if (!inst_exts.empty()) {
+            ici.enabledExtensionCount = 0u;
+            ici.ppEnabledExtensionNames = nullptr;
+            if (CreateInstance(&ici, nullptr, &inst) != VK_SUCCESS) return false;
+        } else {
+            return false;
+        }
+    }
 
 #define LOAD_I(n) n = (PFN_vk##n)gipa(inst, "vk" #n)
     LOAD_I(DestroyInstance); LOAD_I(EnumeratePhysicalDevices);
-    LOAD_I(GetPhysicalDeviceProperties);
+    LOAD_I(GetPhysicalDeviceProperties); LOAD_I(GetPhysicalDeviceProperties2);
     LOAD_I(GetPhysicalDeviceMemoryProperties); LOAD_I(GetPhysicalDeviceQueueFamilyProperties);
     LOAD_I(GetPhysicalDeviceFeatures); LOAD_I(GetPhysicalDeviceFeatures2);
     LOAD_I(EnumerateDeviceExtensionProperties); LOAD_I(CreateDevice);
@@ -115,10 +142,21 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
         device_id = props.deviceID;
         driver_version = props.driverVersion;
         api_version = props.apiVersion;
-        // Record pipelineCacheUUID as a 32-char hex device/driver identity fingerprint
+        uint8_t uuid_bytes[VK_UUID_SIZE]{};
+        bool got_dev_uuid = false;
+        if (GetPhysicalDeviceProperties2) {
+            VkPhysicalDeviceIDProperties id_props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+            VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &id_props};
+            GetPhysicalDeviceProperties2(pd, &props2);
+            for (size_t ui = 0; ui < VK_UUID_SIZE; ++ui) {
+                if (id_props.deviceUUID[ui] != 0u) { got_dev_uuid = true; break; }
+            }
+            if (got_dev_uuid) std::memcpy(uuid_bytes, id_props.deviceUUID, VK_UUID_SIZE);
+        }
+        if (!got_dev_uuid) std::memcpy(uuid_bytes, props.pipelineCacheUUID, VK_UUID_SIZE);
         char ubuf[40]{};
         for (size_t ui = 0; ui < VK_UUID_SIZE; ++ui) {
-            std::snprintf(ubuf + ui * 2u, 3u, "%02x", static_cast<unsigned>(props.pipelineCacheUUID[ui]));
+            std::snprintf(ubuf + ui * 2u, 3u, "%02x", static_cast<unsigned>(uuid_bytes[ui]));
         }
         device_uuid_hex = ubuf;
     }
@@ -628,6 +666,12 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
 #endif
 #ifdef VK_EXT_DEBUG_UTILS_EXTENSION_NAME
     LOAD_D(CmdBeginDebugUtilsLabelEXT); LOAD_D(CmdEndDebugUtilsLabelEXT);
+    if (!CmdBeginDebugUtilsLabelEXT && gipa && inst) {
+        CmdBeginDebugUtilsLabelEXT = (PFN_vkCmdBeginDebugUtilsLabelEXT)gipa(inst, "vkCmdBeginDebugUtilsLabelEXT");
+    }
+    if (!CmdEndDebugUtilsLabelEXT && gipa && inst) {
+        CmdEndDebugUtilsLabelEXT = (PFN_vkCmdEndDebugUtilsLabelEXT)gipa(inst, "vkCmdEndDebugUtilsLabelEXT");
+    }
 #endif
 #undef LOAD_D
 

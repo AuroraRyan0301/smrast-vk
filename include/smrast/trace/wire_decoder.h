@@ -53,6 +53,8 @@ struct SmclWireCallbacks {
     virtual void on_acquire_sync(uint64_t /*sw*/, uint32_t /*img_idx*/, uint64_t /*sem*/, uint64_t /*fence*/, int32_t /*res*/) {}
     virtual void on_present_sync(uint64_t /*qid*/, uint64_t /*sw*/, uint32_t /*img_idx*/,
                                  const std::vector<uint64_t>& /*wait_sems*/, int32_t /*res*/) {}
+    virtual void on_present(uint64_t /*img_id*/, uint32_t /*w*/, uint32_t /*h*/, uint32_t /*fmt*/, bool /*is_v2*/) {}
+    virtual void on_inline_cmd(uint8_t /*op*/) {}
     virtual void on_unknown_op(uint8_t /*op*/, size_t /*offset*/) {}
 };
 

@@ -953,7 +953,12 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
     if ((mode != 0 || any_submitted) && (!g_tap.rps.empty() || any_submitted)) {
         if (q && q->dev) {
             std::lock_guard<std::mutex> qlk(q->mtx);
-            q->dev->fn.QueueWaitIdle(q->real_q);
+            VkResult qwr = q->dev->fn.QueueWaitIdle(q->real_q);
+            if (qwr != VK_SUCCESS) {
+                fprintf(stderr, "[SmTap] ERROR: QueueWaitIdle failed (r=%d) at frame %llu; aborting tap readback\n",
+                        (int)qwr, (unsigned long long)fid);
+                return;
+            }
         }
 
         // 1. Write pass_map JSON on probe frames
@@ -1043,14 +1048,23 @@ void sm_tap_on_present(SmQueue* q, SmSwapchain* sc, SmImage* /*present_img*/) {
             }
             sw_tx_jobs.push_back(smrast::tap::AsyncTapWriter::make_atomic_text_job(dpath, std::move(dbody)));
         }
+        bool frame_write_ok = true;
         if (written > 0) {
+            const uint64_t errs_before = g_tap.async_writer.error_count();
             char mpath[512];
             snprintf(mpath, sizeof(mpath), "%s/f%06llu_manifest.json", g_tap.dir.c_str(), (unsigned long long)fid);
             auto commit_job = smrast::tap::AsyncTapWriter::make_atomic_text_job(
                 mpath, smrast::tap::format_tap_frame_manifest_json(sw_man));
             g_tap.async_writer.enqueue_frame_transaction(std::move(sw_tx_jobs), std::move(commit_job));
+            g_tap.async_writer.flush_and_check();
+            if (g_tap.async_writer.error_count() > errs_before) {
+                frame_write_ok = false;
+                fprintf(stderr, "[SmTap] ERROR: Frame %llu write FAILED (%zu planes rolled back, manifest withheld): %s\n",
+                        (unsigned long long)fid, written, g_tap.async_writer.last_error().c_str());
+                written = 0;
+            }
         }
-        if (written > 0 || !remaining.empty()) {
+        if (frame_write_ok && (written > 0 || !remaining.empty())) {
             fprintf(stderr, "[SmTap] Frame %llu: wrote %zu submitted planes (%zu draws), carried %zu pending next-frame planes\n",
                     (unsigned long long)fid, written, g_tap.draws.size(), remaining.size());
         }

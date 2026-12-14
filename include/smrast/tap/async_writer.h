@@ -3,6 +3,8 @@
 // Decouples filesystem I/O (PPM, binary planes, JSONL legends, manifests) from the GPU replay loop,
 // writes atomically (.tmp -> rename), and propagates every I/O failure fail-closed via error_count().
 
+#include "smrast/tap/exr_writer.h"
+
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -58,6 +60,7 @@ public:
         EntityToPpm      = 3,
         ProvToPpm        = 4,
         FrameTransaction = 5,
+        EncodeExr        = 6,
     };
 
     struct Job {
@@ -71,6 +74,8 @@ public:
         uint32_t h = 0;
         uint32_t vk_format = 0;
         size_t accounted_bytes = 0;
+        // Populated only when kind == JobKind::EncodeExr
+        std::vector<ExrPart> exr_parts;
         // Populated only when kind == JobKind::FrameTransaction
         std::vector<Job> tx_planes;
         std::vector<Job> tx_commit; // 0 or 1 commit file (e.g. manifest.json)
@@ -80,6 +85,7 @@ public:
     static Job make_atomic_text_job(std::string path, std::string text);
     static Job make_entity_ppm_job(std::string path, uint32_t w, uint32_t h, std::vector<uint64_t> hashes);
     static Job make_prov_ppm_job(std::string path, uint32_t w, uint32_t h, std::vector<uint8_t> prov);
+    static Job make_encode_exr_job(std::string path, std::vector<ExrPart> parts);
     void enqueue_frame_transaction(std::vector<Job> data_jobs, Job commit_job);
 
     uint64_t files_written() const noexcept { return files_written_.load(std::memory_order_acquire); }
@@ -87,6 +93,7 @@ public:
     uint64_t error_count() const noexcept { return error_count_.load(std::memory_order_acquire); }
     uint64_t peak_queued_bytes() const noexcept { return peak_queued_bytes_.load(std::memory_order_acquire); }
     uint64_t throttle_waits() const noexcept { return throttle_waits_.load(std::memory_order_acquire); }
+    uint64_t throttle_wait_ns() const noexcept { return throttle_wait_ns_.load(std::memory_order_acquire); }
     size_t max_queued_bytes() const noexcept { return max_queued_bytes_atomic_.load(std::memory_order_acquire); }
     size_t queued_bytes() const noexcept;
     std::string last_error() const;
@@ -102,6 +109,7 @@ private:
     std::condition_variable cv_drained_;
     std::deque<Job> queue_;
     size_t queued_bytes_ = 0;
+    size_t in_flight_bytes_ = 0;
     size_t max_queued_bytes_ = (256ull << 20);
     size_t in_flight_ = 0;
     bool running_ = false;
@@ -113,6 +121,7 @@ private:
     std::atomic<uint64_t> error_count_{0};
     std::atomic<uint64_t> peak_queued_bytes_{0};
     std::atomic<uint64_t> throttle_waits_{0};
+    std::atomic<uint64_t> throttle_wait_ns_{0};
     std::atomic<size_t> max_queued_bytes_atomic_{256ull << 20};
     mutable std::mutex err_mtx_;
     std::string last_error_;

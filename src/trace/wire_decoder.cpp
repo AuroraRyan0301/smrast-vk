@@ -372,8 +372,19 @@ bool decode_smcl_stream(CheckedCursor& c, SmclWireCallbacks& cb) {
                 if (c.ok) cb.on_bind_sparse_mq(qslot, waits, sigs);
                 break;
             }
-            case SMCL_OP_PRESENT: c.skip(20); break;
-            case SMCL_OP_PRESENT_V2: c.skip(40); break;
+            case SMCL_OP_PRESENT: {
+                uint64_t img = c.u64();
+                uint32_t w = c.u32(), h = c.u32(), fmt = c.u32();
+                if (c.ok) cb.on_present(img, w, h, fmt, false);
+                break;
+            }
+            case SMCL_OP_PRESENT_V2: {
+                uint64_t img = c.u64();
+                uint32_t w = c.u32(), h = c.u32(), fmt = c.u32();
+                c.skip(20);
+                if (c.ok) cb.on_present(img, w, h, fmt, true);
+                break;
+            }
             case SMCL_OP_UPLOAD_BATCH: {
                 uint8_t flags = c.u8(); (void)c.u8(); (void)c.u8();
                 const bool is_xor = ((flags & SMCL_UPLOAD_FLAG_XOR) != 0u);
@@ -382,6 +393,7 @@ bool decode_smcl_stream(CheckedCursor& c, SmclWireCallbacks& cb) {
                 struct VSpan { uint64_t off; uint32_t len; };
                 struct VGrp { uint64_t mid; std::vector<VSpan> spans; };
                 std::vector<VGrp> grps(mcnt);
+                uint64_t span_total = 0u;
                 for (uint32_t m = 0; m < mcnt && c.ok; ++m) {
                     grps[m].mid = c.u64();
                     uint32_t scnt = c.u32();
@@ -390,16 +402,20 @@ bool decode_smcl_stream(CheckedCursor& c, SmclWireCallbacks& cb) {
                     for (uint32_t s = 0; s < scnt && c.ok; ++s) {
                         grps[m].spans[s].off = c.u64();
                         grps[m].spans[s].len = c.u32();
+                        if (grps[m].spans[s].len > static_cast<uint64_t>(tpay) - span_total) {
+                            c.ok = false;
+                            break;
+                        }
+                        span_total += grps[m].spans[s].len;
                     }
                 }
+                if (!c.ok || span_total != static_cast<uint64_t>(tpay)) { c.ok = false; break; }
                 const uint8_t* ptr = c.bytes(tpay);
                 if (c.ok && ptr) {
                     uint64_t poff = 0;
                     for (const auto& g : grps) {
                         for (const auto& sp : g.spans) {
-                            if (poff + sp.len <= tpay) {
-                                cb.on_buf_delta(g.mid, sp.off, ptr + poff, sp.len, is_xor);
-                            }
+                            cb.on_buf_delta(g.mid, sp.off, ptr + poff, sp.len, is_xor);
                             poff += sp.len;
                         }
                     }
@@ -407,17 +423,17 @@ bool decode_smcl_stream(CheckedCursor& c, SmclWireCallbacks& cb) {
                 break;
             }
             case SMCL_OP_FRAME_PIPELINE_HINT: c.skip(8); break;
-            case SMCL_OP_SUBMIT_CB_INLINE: { uint32_t rlen = c.u32(); c.skip(rlen); break; }
-            case SMCL_OP_COPY_BUF: { c.skip(16); uint32_t rc = c.u32(); c.skip_array(rc, 24u); break; }
-            case SMCL_OP_COPY_BUF_TO_IMG: { c.skip(16); uint32_t rc = c.u32(); c.skip_array(rc, 20u); break; }
-            case SMCL_OP_BEGIN_RENDERING: c.skip(12); break;
-            case SMCL_OP_END_RENDERING: break;
-            case SMCL_OP_BIND_PIPE: c.skip(9); break;
-            case SMCL_OP_DRAW: case SMCL_OP_DRAW_IDX: c.skip(20); break;
-            case SMCL_OP_DRAW_IND: case SMCL_OP_DRAW_IDX_IND: c.skip(36); break;
-            case SMCL_OP_DISPATCH: c.skip(12); break;
-            case SMCL_OP_DISPATCH_IND: c.skip(16); break;
-            case SMCL_OP_REPEAT_RP_BLOCK: c.skip(12); break;
+            case SMCL_OP_SUBMIT_CB_INLINE: { uint32_t rlen = c.u32(); c.skip(rlen); if (c.ok) cb.on_inline_cmd(op); break; }
+            case SMCL_OP_COPY_BUF: { c.skip(16); uint32_t rc = c.u32(); c.skip_array(rc, 24u); if (c.ok) cb.on_inline_cmd(op); break; }
+            case SMCL_OP_COPY_BUF_TO_IMG: { c.skip(16); uint32_t rc = c.u32(); c.skip_array(rc, 20u); if (c.ok) cb.on_inline_cmd(op); break; }
+            case SMCL_OP_BEGIN_RENDERING: c.skip(12); if (c.ok) cb.on_inline_cmd(op); break;
+            case SMCL_OP_END_RENDERING: cb.on_inline_cmd(op); break;
+            case SMCL_OP_BIND_PIPE: c.skip(9); if (c.ok) cb.on_inline_cmd(op); break;
+            case SMCL_OP_DRAW: case SMCL_OP_DRAW_IDX: c.skip(20); if (c.ok) cb.on_inline_cmd(op); break;
+            case SMCL_OP_DRAW_IND: case SMCL_OP_DRAW_IDX_IND: c.skip(36); if (c.ok) cb.on_inline_cmd(op); break;
+            case SMCL_OP_DISPATCH: c.skip(12); if (c.ok) cb.on_inline_cmd(op); break;
+            case SMCL_OP_DISPATCH_IND: c.skip(16); if (c.ok) cb.on_inline_cmd(op); break;
+            case SMCL_OP_REPEAT_RP_BLOCK: c.skip(12); if (c.ok) cb.on_inline_cmd(op); break;
             default:
                 cb.on_unknown_op(op, op_off);
                 c.ok = false;

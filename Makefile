@@ -268,7 +268,14 @@ $(BUILD_DIR)/test_hw_vs_sw_conformance: bench/test_hw_vs_sw_conformance.cpp $(LI
 test-hw-vs-sw-conformance: $(BUILD_DIR)/test_hw_vs_sw_conformance $(TARGET) $(SHADERS)
 	./$(BUILD_DIR)/test_hw_vs_sw_conformance
 
-.PHONY: all libs icd tools bench test-unit test-unit-asan test-unit-tsan test-unit-noknobs fuzz-smoke test-dirty-backends test-fault-injection test-spirv-exec-diff test-hw-vs-sw-conformance clean
+PERF_SRCS := tests/test_perf.cpp $(SPIRV_SRCS) $(TRACE_SRCS) $(SYNC_SRCS) $(TAP_SRCS)
+$(BUILD_DIR)/test_perf: $(PERF_SRCS) $(UNIT_HDRS) | $(BUILD_DIR)
+	$(CXX) -O3 -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -Wno-unused-const-variable -Wno-unused-parameter -Wno-unused-function -Iinclude $(PERF_SRCS) -o $@ -ldl -lpthread
+
+test-perf: $(BUILD_DIR)/test_perf
+	./$(BUILD_DIR)/test_perf
+
+.PHONY: all libs icd tools bench test-unit test-unit-asan test-unit-tsan test-unit-noknobs fuzz-smoke test-dirty-backends test-fault-injection test-spirv-exec-diff test-hw-vs-sw-conformance test-perf clean
 
 clean:
 	rm -rf $(BUILD_DIR) bench/*.spv

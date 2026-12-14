@@ -18,14 +18,47 @@ std::string to_lower_copy(const std::string& s) {
 
 bool ResolverContext::is_pinned_uri(const std::string& uri) noexcept {
     if (uri.empty()) return false;
+    // Reject control chars, whitespace, percent-encoding evasion (e.g. %6catest),
+    // path traversal (".."), and relative file://./ URLs.
+    for (unsigned char ch : uri) {
+        if (ch <= 0x20u || ch == 0x7Fu || ch == '%') return false;
+    }
+    if (uri.find("..") != std::string::npos) return false;
     const std::string lo = to_lower_copy(uri);
-    if (lo.find(":latest") != std::string::npos ||
-        lo.find("/latest") != std::string::npos ||
-        lo.find("@latest") != std::string::npos ||
-        lo == "latest" ||
-        lo.find("@head") != std::string::npos ||
-        lo.find("/current") != std::string::npos) {
-        return false;
+    if (lo.rfind("file://./", 0) == 0 || lo.rfind("file://../", 0) == 0) return false;
+
+    // Fast-path accept for canonical content-addressed URI: cas://sha256/<64 lowercase/hex>
+    if (lo.rfind("cas://sha256/", 0) == 0) {
+        const size_t hex_len = lo.size() - 13u;
+        if (hex_len != 64u) return false;
+        for (size_t i = 13u; i < lo.size(); ++i) {
+            const char c = lo[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+        }
+        return true;
+    }
+    if (lo.rfind("cas://", 0) == 0) return false; // malformed CAS URI
+
+    // Tokenize on URI/path delimiters so exact floating tags ("latest", "HEAD", "current", ...)
+    // are strictly rejected without false-positiving legitimate identifiers like "/latestStable/".
+    auto is_delim = [](char c) noexcept {
+        return c == '/' || c == '\\' || c == ':' || c == '@' || c == '?' || c == '#' || c == '&' || c == '=';
+    };
+    auto is_floating_token = [](const std::string& tok) noexcept {
+        return tok == "latest" || tok == "head" || tok == "current" ||
+               tok == "main" || tok == "master" || tok == "nightly" ||
+               tok == "canary" || tok == "tip" || tok == "floating" ||
+               tok == "mutable";
+    };
+    size_t pos = 0u;
+    while (pos < lo.size()) {
+        while (pos < lo.size() && is_delim(lo[pos])) ++pos;
+        const size_t start = pos;
+        while (pos < lo.size() && !is_delim(lo[pos])) ++pos;
+        if (pos > start) {
+            const std::string tok = lo.substr(start, pos - start);
+            if (is_floating_token(tok)) return false;
+        }
     }
     return true;
 }
@@ -75,6 +108,8 @@ uint32_t BatchAssetResolver::intern_binding(const BindingResolveKey& key) {
 }
 
 bool BatchAssetResolver::resolve_all(const Smas02MmapIndex& index, std::string* err_out) {
+    // Always clear previous epoch results upfront so a failed resolve NEVER leaves stale found==1 records!
+    results_.clear();
     if (!ctx_.frozen) {
         if (err_out) *err_out = "BatchAssetResolver: ResolverContext is not frozen";
         return false;

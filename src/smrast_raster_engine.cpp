@@ -71,15 +71,38 @@ static bool create_buf(SmDevice* dev, VkDeviceSize sz, VkBufferUsageFlags usage,
     };
     void* mai_next = use_bda ? (void*)&afi : (want_exp ? (void*)&emai : nullptr);
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, mai_next, mr.size, mt};
-    if (dev->fn.AllocateMemory(dev->real_dev, &mai, nullptr, &mem) != VK_SUCCESS) {
-        if (prefer_props != 0 && prefer_props != mem_props) {
-            mai.memoryTypeIndex = sm_find_mem_type(dev->pd, mr.memoryTypeBits, mem_props);
-            if (dev->fn.AllocateMemory(dev->real_dev, &mai, nullptr, &mem) != VK_SUCCESS) return false;
-        } else {
-            return false;
+    VkResult ar = dev->fn.AllocateMemory(dev->real_dev, &mai, nullptr, &mem);
+    if (ar != VK_SUCCESS && prefer_props != 0 && prefer_props != mem_props) {
+        mai.memoryTypeIndex = sm_find_mem_type(dev->pd, mr.memoryTypeBits, mem_props);
+        ar = dev->fn.AllocateMemory(dev->real_dev, &mai, nullptr, &mem);
+    }
+    if (ar != VK_SUCCESS && (mem_props & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+        // R3-11: Fallback to HOST_VISIBLE | HOST_COHERENT when DEVICE_LOCAL heap/sub-pool returns OOM
+        const VkMemoryPropertyFlags hv_req = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        const uint32_t hv_mt = sm_find_mem_type(dev->pd, mr.memoryTypeBits, hv_req);
+        if (hv_mt != mai.memoryTypeIndex) {
+            mai.memoryTypeIndex = hv_mt;
+            if (want_exp) {
+                want_exp = false;
+                afi.pNext = nullptr;
+                mai.pNext = use_bda ? (void*)&afi : nullptr;
+            }
+            ar = dev->fn.AllocateMemory(dev->real_dev, &mai, nullptr, &mem);
         }
     }
-    if (dev->fn.BindBufferMemory(dev->real_dev, buf, mem, 0) != VK_SUCCESS) return false;
+    if (ar != VK_SUCCESS) {
+        dev->fn.DestroyBuffer(dev->real_dev, buf, nullptr);
+        buf = VK_NULL_HANDLE;
+        mem = VK_NULL_HANDLE;
+        return false;
+    }
+    if (dev->fn.BindBufferMemory(dev->real_dev, buf, mem, 0) != VK_SUCCESS) {
+        dev->fn.DestroyBuffer(dev->real_dev, buf, nullptr);
+        dev->fn.FreeMemory(dev->real_dev, mem, nullptr);
+        buf = VK_NULL_HANDLE;
+        mem = VK_NULL_HANDLE;
+        return false;
+    }
     if (out_mem_sz) *out_mem_sz = mr.size;
     if (out_bda) {
         if (use_bda) {
@@ -919,7 +942,8 @@ bool sm_ensure_vis_size(SmDevice* dev, uint32_t w, uint32_t h, uint32_t slot_idx
     }
     if (slot_idx > 0u) {
         if (nw >= 512u || nh >= 512u) {
-            uint32_t snap = (dev_vram_vis >= (48ULL << 30)) ? 4096u : 2048u;
+            // Keep aux wave slots compact (2048x2048 unless app exceeds 2048) to avoid exhausting BDA/heap0 pool
+            uint32_t snap = 2048u;
             if (nw < snap) nw = snap;
             if (nh < snap) nh = snap;
         } else {
@@ -948,17 +972,27 @@ bool sm_ensure_vis_size(SmDevice* dev, uint32_t w, uint32_t h, uint32_t slot_idx
                                     : ((slot_idx == 0u && dev_vram_vis >= (24ULL << 30))
                                        ? std::max<uint64_t>((uint64_t)nw * (uint64_t)nh, 32ULL * 1024ULL * 1024ULL)
                                        : std::max<uint64_t>((uint64_t)nw * (uint64_t)nh, aux_6lay_px));
+    auto cleanup_new = [&]() {
+        if (new_vis) dev->fn.DestroyBuffer(dev->real_dev, new_vis, nullptr);
+        if (new_vis_m) dev->fn.FreeMemory(dev->real_dev, new_vis_m, nullptr);
+        if (new_tc) dev->fn.DestroyBuffer(dev->real_dev, new_tc, nullptr);
+        if (new_tc_m) dev->fn.FreeMemory(dev->real_dev, new_tc_m, nullptr);
+        if (new_tb) dev->fn.DestroyBuffer(dev->real_dev, new_tb, nullptr);
+        if (new_tb_m) dev->fn.FreeMemory(dev->real_dev, new_tb_m, nullptr);
+        if (new_at) dev->fn.DestroyBuffer(dev->real_dev, new_at, nullptr);
+        if (new_at_m) dev->fn.FreeMemory(dev->real_dev, new_at_m, nullptr);
+    };
     if (!create_buf(dev, (VkDeviceSize)new_vis_cap_px * 8ULL, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, new_vis, new_vis_m, nullptr, 0, &new_vis_bda,
-                    exp_fd, exp_fd ? &new_vis_cu_ptr : nullptr, exp_fd ? &new_vis_cu_ext : nullptr, exp_fd ? &new_vis_mem_sz : nullptr)) return false;
-    if (!create_buf(dev, (VkDeviceSize)(num_tiles * 2 + 16) * 4, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, new_tc, new_tc_m, nullptr, 0, &new_tc_bda)) return false;
+                    exp_fd, exp_fd ? &new_vis_cu_ptr : nullptr, exp_fd ? &new_vis_cu_ext : nullptr, exp_fd ? &new_vis_mem_sz : nullptr)) { cleanup_new(); return false; }
+    if (!create_buf(dev, (VkDeviceSize)(num_tiles * 2 + 16) * 4, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, new_tc, new_tc_m, nullptr, 0, &new_tc_bda)) { cleanup_new(); return false; }
     uint64_t new_cap_tb = (uint64_t)num_tiles * (uint64_t)SM_MAX_TRIS_PER_TILE;
     if (nw >= 512u || nh >= 512u) {
         uint64_t min_tb = (dev_vram_vis >= (24ULL << 30)) ? (32ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
         if (new_cap_tb < min_tb) new_cap_tb = min_tb;
     }
-    if (!create_buf(dev, (VkDeviceSize)(new_cap_tb * 4ULL), u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, new_tb, new_tb_m, nullptr, 0, &new_tb_bda)) return false;
+    if (!create_buf(dev, (VkDeviceSize)(new_cap_tb * 4ULL), u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, new_tb, new_tb_m, nullptr, 0, &new_tb_bda)) { cleanup_new(); return false; }
     VkDeviceSize at_bytes = std::max<VkDeviceSize>(32ull * 1024ull * 1024ull, (VkDeviceSize)num_tiles * 6ull * 4ull);
-    if (!create_buf(dev, at_bytes, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, new_at, new_at_m, nullptr, 0, &new_at_bda)) return false;
+    if (!create_buf(dev, at_bytes, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, new_at, new_at_m, nullptr, 0, &new_at_bda)) { cleanup_new(); return false; }
     uint32_t new_cap_at = (uint32_t)(at_bytes / 4ull);
 
     // Synchronously zero-init new_tc and 0xFF-init new_vis on main_queue BEFORE publishing, so multi-threaded

@@ -1688,7 +1688,29 @@ static void sm_resolve_msaa4_buf(SmCommandBuffer* scb, SmImage* si, SmImage* di,
         };
         dev->fn.UpdateDescriptorSets(dev->real_dev, 2, ws, 0, nullptr);
     }
-    uint32_t resolve_filter = (si->samples == VK_SAMPLE_COUNT_2_BIT) ? 4u : 1u;
+    auto is_int_fmt = [](VkFormat f) noexcept {
+        switch (f) {
+            case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT:
+            case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT:
+            case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_R8G8B8A8_SINT:
+            case VK_FORMAT_B8G8R8A8_UINT: case VK_FORMAT_B8G8R8A8_SINT:
+            case VK_FORMAT_A2B10G10R10_UINT_PACK32: case VK_FORMAT_A2R10G10B10_UINT_PACK32:
+            case VK_FORMAT_R16_UINT: case VK_FORMAT_R16_SINT:
+            case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16_SINT:
+            case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_R16G16B16A16_SINT:
+            case VK_FORMAT_R32_UINT: case VK_FORMAT_R32_SINT:
+            case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT:
+            case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT:
+                return true;
+            default: return false;
+        }
+    };
+    const bool int_resolve = is_int_fmt(si->format) || is_int_fmt(di->format);
+    uint32_t resolve_filter = int_resolve ? 5u : ((si->samples == VK_SAMPLE_COUNT_2_BIT) ? 4u : 1u);
+    if (int_resolve) {
+        src_fc = sm_format_bpp(si->format);
+        dst_fc = sm_format_bpp(di->format);
+    }
     struct {
         uint32_t sw, sh, dw, dh;
         int32_t sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1;

@@ -196,6 +196,7 @@ static SmSpirvTaintPatchResult patch_ssbo_taint_impl(std::vector<uint32_t>& spv,
     std::unordered_map<uint32_t, uint32_t> arr_elem;                      // arr_ty -> elem_ty
     std::unordered_map<uint32_t, uint32_t> arr_stride;                    // arr_ty -> stride
     std::unordered_map<uint32_t, uint32_t> struct_m0;                     // struct_ty -> member0_ty
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> int_type_info; // ty -> (width, signedness)
     std::unordered_map<uint32_t, uint32_t> ssa_ty;
 
     // Pass 1: Reflect types, bindless SSBO runtime-array variables, and entry point
@@ -215,6 +216,7 @@ static SmSpirvTaintPatchResult patch_ssbo_taint_impl(std::vector<uint32_t>& spv,
         } else if (op == sm_spv::OpTypeBool && wc == 2u) {
             ty_bool = spv[p + 1u];
         } else if (op == sm_spv::OpTypeInt && wc == 4u) {
+            int_type_info[spv[p + 1u]] = {spv[p + 2u], spv[p + 3u]};
             if (spv[p + 2u] == 32u && spv[p + 3u] == 0u && ty_u32 == 0u) ty_u32 = spv[p + 1u];
             if (spv[p + 2u] == 64u && spv[p + 3u] == 0u && ty_u64 == 0u) ty_u64 = spv[p + 1u];
         } else if (op == sm_spv::OpTypeRuntimeArray && wc >= 3u) {
@@ -422,12 +424,30 @@ static SmSpirvTaintPatchResult patch_ssbo_taint_impl(std::vector<uint32_t>& spv,
         }
     };
 
-    auto ensure_u32_val = [&](uint32_t ssa_id) -> uint32_t {
+    // R3-04: Preserve exact source integer bit-width & signedness when promoting index SSA values to u64!
+    // Uses OpUConvert / OpSConvert / OpBitcast(same-width) — NEVER illegal OpBitcast(%u32, %u64)!
+    // Signed negative values sign-extend to >= 2^63 and are deterministically rejected by 64-bit bounds checks.
+    bool patch_aborted = false;
+    auto ensure_u64_val = [&](uint32_t ssa_id) -> uint32_t {
         auto it = ssa_ty.find(ssa_id);
-        if (it != ssa_ty.end() && it->second == ty_u32) return ssa_id;
-        uint32_t bc = bda.next_id++;
-        push_spv_op(out, sm_spv::OpBitcast, {ty_u32, bc, ssa_id});
-        return bc;
+        if (it == ssa_ty.end()) { patch_aborted = true; return 0u; }
+        auto iit = int_type_info.find(it->second);
+        if (iit == int_type_info.end()) { patch_aborted = true; return 0u; }
+        const uint32_t width = iit->second.first;
+        const uint32_t is_signed = iit->second.second;
+        if (width == 64u) {
+            if (it->second == ty_u64) return ssa_id;
+            uint32_t bc = bda.next_id++;
+            push_spv_op(out, sm_spv::OpBitcast, {ty_u64, bc, ssa_id});
+            return bc;
+        }
+        if (width == 8u || width == 16u || width == 32u) {
+            uint32_t cv = bda.next_id++;
+            push_spv_op(out, is_signed ? sm_spv::OpSConvert : sm_spv::OpUConvert, {ty_u64, cv, ssa_id});
+            return cv;
+        }
+        patch_aborted = true;
+        return 0u;
     };
 
     constexpr uint32_t kOpReturn = 253u;
@@ -480,13 +500,19 @@ static SmSpirvTaintPatchResult patch_ssbo_taint_impl(std::vector<uint32_t>& spv,
             auto sit = pos_to_site.find(p);
             if (sit != pos_to_site.end()) {
                 const auto& site = sit->second;
-                const uint32_t didx = ensure_u32_val(site.desc_idx_ssa);
-                const uint32_t eidx = ensure_u32_val(site.elem_idx_ssa);
-                // N09 strict 64-bit bounds checks (never clamp OOB onto cap-1!)
+                const uint32_t didx64 = ensure_u64_val(site.desc_idx_ssa);
+                const uint32_t eidx64 = ensure_u64_val(site.elem_idx_ssa);
+                if (patch_aborted) return res;
+                // N09 / R3-04: Strict 64-bit bounds checks BEFORE narrowing!
+                // Catches 64-bit indices (e.g. 4294967297ULL) & negative signed indices (-1) with ZERO wraparound!
+                const uint32_t ds_cap64 = bda.next_id++;
+                push_spv_op(out, sm_spv::OpUConvert, {ty_u64, ds_cap64, c_ds_cap});
                 const uint32_t ds_ok = bda.next_id++;
-                push_spv_op(out, sm_spv::OpULessThan, {ty_bool, ds_ok, didx, c_ds_cap});
+                push_spv_op(out, sm_spv::OpULessThan, {ty_bool, ds_ok, didx64, ds_cap64});
+                const uint32_t didx32 = bda.next_id++;
+                push_spv_op(out, sm_spv::OpUConvert, {ty_u32, didx32, didx64});
                 const uint32_t safe_slot = bda.next_id++;
-                push_spv_op(out, sm_spv::OpSelect, {ty_u32, safe_slot, ds_ok, didx, c_zero_u32});
+                push_spv_op(out, sm_spv::OpSelect, {ty_u32, safe_slot, ds_ok, didx32, c_zero_u32});
                 const uint32_t slot2 = bda.next_id++;
                 push_spv_op(out, sm_spv::OpShiftLeftLogical, {ty_u32, slot2, safe_slot, c_one_u32});
                 const uint32_t slot2_p1 = bda.next_id++;
@@ -505,11 +531,15 @@ static SmSpirvTaintPatchResult patch_ssbo_taint_impl(std::vector<uint32_t>& spv,
                 push_spv_op(out, sm_spv::OpINotEqual, {ty_bool, entry_nz, entry, c_zero_u32});
                 const uint32_t is_dyn = bda.next_id++;
                 push_spv_op(out, sm_spv::OpLogicalAnd, {ty_bool, is_dyn, not_static, entry_nz});
-                // 64-bit byte-exact offset + sub-page carry + 64-bit page sum (zero 32-bit wrap or cap-1 clamping!)
-                const uint32_t eidx64 = bda.next_id++;
-                push_spv_op(out, sm_spv::OpUConvert, {ty_u64, eidx64, eidx});
+                // Guard eidx64 * stride against 64-bit multiplication wrap (pg_cap << 12 bytes max!)
+                const uint32_t max_bytes64 = bda.next_id++;
+                push_spv_op(out, sm_spv::OpShiftLeftLogical, {ty_u64, max_bytes64, c_pg_cap_u64, c_twelve_u64});
+                const uint32_t eidx_no_wrap = bda.next_id++;
+                push_spv_op(out, sm_spv::OpULessThan, {ty_bool, eidx_no_wrap, eidx64, max_bytes64});
                 const uint32_t boff64 = bda.next_id++;
                 push_spv_op(out, sm_spv::OpIMul, {ty_u64, boff64, eidx64, stride_const_id[site.stride]});
+                const uint32_t boff_ok = bda.next_id++;
+                push_spv_op(out, sm_spv::OpULessThan, {ty_bool, boff_ok, boff64, max_bytes64});
                 const uint32_t sub64 = bda.next_id++;
                 push_spv_op(out, sm_spv::OpUConvert, {ty_u64, sub64, sub_off});
                 const uint32_t tot64 = bda.next_id++;
@@ -520,8 +550,12 @@ static SmSpirvTaintPatchResult patch_ssbo_taint_impl(std::vector<uint32_t>& spv,
                 push_spv_op(out, sm_spv::OpUConvert, {ty_u64, entry64, entry});
                 const uint32_t raw_pg64 = bda.next_id++;
                 push_spv_op(out, sm_spv::OpIAdd, {ty_u64, raw_pg64, entry64, pg_delta64});
+                const uint32_t pg_ok0 = bda.next_id++;
+                push_spv_op(out, sm_spv::OpULessThan, {ty_bool, pg_ok0, raw_pg64, c_pg_cap_u64});
+                const uint32_t pg_ok1 = bda.next_id++;
+                push_spv_op(out, sm_spv::OpLogicalAnd, {ty_bool, pg_ok1, pg_ok0, eidx_no_wrap});
                 const uint32_t pg_ok = bda.next_id++;
-                push_spv_op(out, sm_spv::OpULessThan, {ty_bool, pg_ok, raw_pg64, c_pg_cap_u64});
+                push_spv_op(out, sm_spv::OpLogicalAnd, {ty_bool, pg_ok, pg_ok1, boff_ok});
                 const uint32_t dyn_in_bounds = bda.next_id++;
                 push_spv_op(out, sm_spv::OpLogicalAnd, {ty_bool, dyn_in_bounds, is_dyn, pg_ok});
                 const uint32_t raw_pg32 = bda.next_id++;
@@ -622,6 +656,7 @@ SmSpirvTaintPatchResult sm_spirv_patch_fs_rt_taint(std::vector<uint32_t>& spv,
     std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> ptr_info;
     std::unordered_map<uint32_t, uint32_t> arr_elem;
     std::unordered_set<uint32_t> img2d_types;
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> int_type_info;
     std::unordered_map<uint32_t, uint32_t> vec_elem_ty;
     std::unordered_map<uint32_t, uint32_t> ssa_ty;
     std::unordered_set<uint32_t> img_arr_vars;
@@ -640,6 +675,7 @@ SmSpirvTaintPatchResult sm_spirv_patch_fs_rt_taint(std::vector<uint32_t>& spv,
         } else if (op == sm_spv::OpTypeBool && wc == 2u) {
             ty_bool = spv[p + 1u];
         } else if (op == sm_spv::OpTypeInt && wc == 4u) {
+            int_type_info[spv[p + 1u]] = {spv[p + 2u], spv[p + 3u]};
             if (spv[p + 2u] == 32u && spv[p + 3u] == 0u && ty_u32 == 0u) ty_u32 = spv[p + 1u];
             if (spv[p + 2u] == 64u && spv[p + 3u] == 0u && ty_u64 == 0u) ty_u64 = spv[p + 1u];
         } else if (op == sm_spv::OpTypeFloat && wc == 3u && spv[p + 2u] == 32u && ty_f32 == 0u) {
@@ -971,15 +1007,27 @@ SmSpirvTaintPatchResult sm_spirv_patch_fs_rt_taint(std::vector<uint32_t>& spv,
                 const auto& site = sit->second;
                 uint32_t didx = site.desc_idx_ssa;
                 auto dtit = ssa_ty.find(didx);
-                if (dtit == ssa_ty.end() || dtit->second != ty_u32) {
-                    uint32_t bc = bda.next_id++;
-                    push_spv_op(out, sm_spv::OpBitcast, {ty_u32, bc, didx});
-                    didx = bc;
+                if (dtit == ssa_ty.end()) return res;
+                auto iit = int_type_info.find(dtit->second);
+                if (iit == int_type_info.end()) return res;
+                uint32_t didx64 = 0u;
+                if (iit->second.first == 64u) {
+                    if (dtit->second == ty_u64) didx64 = didx;
+                    else { didx64 = bda.next_id++; push_spv_op(out, sm_spv::OpBitcast, {ty_u64, didx64, didx}); }
+                } else if (iit->second.first == 8u || iit->second.first == 16u || iit->second.first == 32u) {
+                    didx64 = bda.next_id++;
+                    push_spv_op(out, iit->second.second ? sm_spv::OpSConvert : sm_spv::OpUConvert, {ty_u64, didx64, didx});
+                } else {
+                    return res;
                 }
+                const uint32_t lut_cap64 = bda.next_id++;
+                push_spv_op(out, sm_spv::OpUConvert, {ty_u64, lut_cap64, c_lut_cap});
                 const uint32_t lut_ok = bda.next_id++;
-                push_spv_op(out, sm_spv::OpULessThan, {ty_bool, lut_ok, didx, c_lut_cap});
+                push_spv_op(out, sm_spv::OpULessThan, {ty_bool, lut_ok, didx64, lut_cap64});
+                const uint32_t didx32 = bda.next_id++;
+                push_spv_op(out, sm_spv::OpUConvert, {ty_u32, didx32, didx64});
                 const uint32_t slot = bda.next_id++;
-                push_spv_op(out, sm_spv::OpSelect, {ty_u32, slot, lut_ok, didx, c_zero_u32});
+                push_spv_op(out, sm_spv::OpSelect, {ty_u32, slot, lut_ok, didx32, c_zero_u32});
                 const uint32_t d_off0 = bda.next_id++;
                 push_spv_op(out, sm_spv::OpIMul, {ty_u32, d_off0, slot, c_four_u32});
                 const uint32_t d_off1 = bda.next_id++;

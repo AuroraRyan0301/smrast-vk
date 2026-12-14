@@ -3,8 +3,11 @@
 #include "smrast_seccmd.h"
 #include "smrast/sync/sync_graph.h"
 #include "smrast/trace/trace_scanner.h"
+#include "smrast/trace/wire_decoder.h"
 #include "smrast/common/checked_math.h"
+#include <atomic>
 #include <errno.h>
+#include <set>
 #include <sstream>
 
 static_assert(SMCL_OP_UPLOAD_BATCH_CODE == SMCL_OP_UPLOAD_BATCH, "upload batch opcode mismatch");
@@ -1693,42 +1696,103 @@ static bool copy_file_exact(const std::string& src, const std::string& dst) {
     return true;
 }
 
-static bool materialize_dir_closure(const std::string& src_dir,
-                                    const std::string& dst_dir,
-                                    SmPoolClosureMode mode,
-                                    uint64_t& out_files) {
+static void remove_tree_recursive(const std::string& path) {
     struct stat st{};
-    if (stat(src_dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return true;
+    if (lstat(path.c_str(), &st) != 0) return;
+    if (S_ISDIR(st.st_mode)) {
+        if (DIR* d = opendir(path.c_str())) {
+            while (auto* e = readdir(d)) {
+                if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+                remove_tree_recursive(path + "/" + e->d_name);
+            }
+            closedir(d);
+        }
+        rmdir(path.c_str());
+    } else {
+        unlink(path.c_str());
+    }
+}
+
+struct PoolRefCollector final : smrast::trace::SmclWireCallbacks {
+    struct Ref {
+        uint64_t h0 = 0u, h1 = 0u;
+        std::string ext;
+        bool operator<(const Ref& o) const noexcept {
+            if (h0 != o.h0) return h0 < o.h0;
+            if (h1 != o.h1) return h1 < o.h1;
+            return ext < o.ext;
+        }
+    };
+    std::set<Ref> refs;
+    void on_pool_ref(const char* ext, uint64_t h0, uint64_t h1) override {
+        refs.insert({h0, h1, ext ? ext : "spv"});
+    }
+    void on_pool_mem_ref(uint64_t, uint64_t, uint64_t, uint64_t h0, uint64_t h1, const char* ext) override {
+        refs.insert({h0, h1, ext ? ext : "mem"});
+    }
+    void on_cb_submit(uint64_t h0, uint64_t h1, uint32_t) override {
+        refs.insert({h0, h1, "cb"});
+    }
+};
+
+static void collect_packet_pool_refs(const uint8_t* data, size_t len, PoolRefCollector& col) {
+    if (!data || len < 16u) return;
+    smrast::trace::CheckedCursor c{data, len, 0u};
+    const uint64_t magic = c.u64();
+    if (magic == 0x003230494C434D53ull) {
+        (void)c.u32(); (void)c.u32();
+    } else if (magic == 0x0031304C434D53ull && len >= 28u) {
+        (void)c.u64(); (void)c.u32(); (void)c.u32(); (void)c.u32();
+    } else {
+        return;
+    }
+    if (c.ok) (void)smrast::trace::decode_smcl_stream(c, col);
+}
+
+static bool materialize_referenced_pool_closure(const std::string& src_pool,
+                                                const std::string& dst_pool,
+                                                const std::string& compiled_pool_dir,
+                                                SmPoolClosureMode mode,
+                                                const PoolRefCollector& col,
+                                                uint64_t& out_files) {
+    out_files = 0u;
+    struct stat st{};
+    if (stat(src_pool.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return true;
     if (mode == SmPoolClosureMode::Symlink) {
-        make_symlink_if_exists(src_dir, dst_dir);
+        make_symlink_if_exists(src_pool, dst_pool);
         return true;
     }
-    mkdir(dst_dir.c_str(), 0755);
-    DIR* d = opendir(src_dir.c_str());
-    if (!d) return false;
-    bool ok = true;
-    while (auto* e = readdir(d)) {
-        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
-        std::string sp = src_dir + "/" + e->d_name;
-        std::string dp = dst_dir + "/" + e->d_name;
-        struct stat est{};
-        if (stat(sp.c_str(), &est) != 0) continue;
-        if (S_ISDIR(est.st_mode)) {
-            if (!materialize_dir_closure(sp, dp, mode, out_files)) ok = false;
-        } else if (S_ISREG(est.st_mode)) {
-            unlink(dp.c_str());
-            if (mode == SmPoolClosureMode::Hardlink) {
-                if (link(sp.c_str(), dp.c_str()) != 0) {
-                    if (!copy_file_exact(sp, dp)) ok = false;
-                }
-            } else {
-                if (!copy_file_exact(sp, dp)) ok = false;
-            }
-            out_files++;
+    if (mkdir(dst_pool.c_str(), 0755) != 0 && errno != EEXIST) return false;
+    std::set<std::string> materialized_rel;
+    for (const auto& r : col.refs) {
+        // If this CB was rewritten into pool_compiled, no need to copy raw CB from src_pool
+        if (r.ext == "cb" && !find_pool_file_exact(compiled_pool_dir, r.h0, r.h1, "cb").empty()) continue;
+        std::string sp = find_pool_file(src_pool, r.h0, r.h1, r.ext.c_str());
+        if (sp.empty()) {
+            fprintf(stderr, "[smrast_trace_compile] ERROR: missing referenced pool blob %016llx%016llx.%s\n",
+                    (unsigned long long)r.h0, (unsigned long long)r.h1, r.ext.c_str());
+            return false;
         }
+        if (sp.rfind(src_pool + "/", 0) != 0) continue;
+        std::string rel = sp.substr(src_pool.size() + 1u);
+        if (!materialized_rel.insert(rel).second) continue;
+        std::string dp = dst_pool + "/" + rel;
+        size_t slash = dp.rfind('/');
+        if (slash != std::string::npos) {
+            std::string parent = dp.substr(0, slash);
+            mkdir(parent.c_str(), 0755);
+        }
+        unlink(dp.c_str());
+        if (mode == SmPoolClosureMode::Hardlink) {
+            if (link(sp.c_str(), dp.c_str()) != 0) {
+                if (!copy_file_exact(sp, dp)) return false;
+            }
+        } else {
+            if (!copy_file_exact(sp, dp)) return false;
+        }
+        out_files++;
     }
-    closedir(d);
-    return ok;
+    return true;
 }
 
 static bool sha256_file_hex(const std::string& path, uint64_t& out_bytes, std::string& out_hex) {
@@ -1766,19 +1830,37 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
     char src_real[PATH_MAX]{};
     std::string src_abs = (realpath(opts.src_dir.c_str(), src_real) != nullptr) ? std::string(src_real) : opts.src_dir;
     st.pool_dir = src_abs + "/pool";
-    st.pool_compiled_dir = opts.dst_dir + "/pool_compiled";
 
-    mkdir(opts.dst_dir.c_str(), 0755);
-    uint64_t pool_blobs_materialized = 0u;
-    if (!materialize_dir_closure(src_abs + "/pool", opts.dst_dir + "/pool", opts.pool_closure, pool_blobs_materialized)) {
-        fprintf(stderr, "[smrast_trace_compile] ERROR: failed materializing hermetic pool closure\n");
+    // R3-15: Compile into a fresh empty staging directory and atomically swap into opts.dst_dir on success.
+    // On ANY failure, clean up staging so opts.dst_dir is NEVER contaminated with partial or stale GOPs!
+    std::string dst_clean = opts.dst_dir;
+    while (dst_clean.size() > 1u && dst_clean.back() == '/') dst_clean.pop_back();
+    static std::atomic<uint64_t> s_stage_seq{0u};
+    const uint64_t seq = s_stage_seq.fetch_add(1u, std::memory_order_relaxed);
+    const std::string stage_dir = dst_clean + ".staging." +
+                                  std::to_string(static_cast<unsigned long long>(getpid())) + "." +
+                                  std::to_string(static_cast<unsigned long long>(seq));
+    remove_tree_recursive(stage_dir);
+    if (mkdir(stage_dir.c_str(), 0755) != 0) {
+        fprintf(stderr, "[smrast_trace_compile] ERROR: failed creating staging dir %s: %s\n",
+                stage_dir.c_str(), strerror(errno));
         return false;
     }
-    make_symlink_if_exists(src_abs + "/live_frames", opts.dst_dir + "/live_frames");
-    copy_file_bytes(src_abs + "/app_info.json", opts.dst_dir + "/app_info.json");
-    copy_file_bytes(src_abs + "/appinfo.txt", opts.dst_dir + "/appinfo.txt");
-    make_symlink_if_exists(src_abs + "/audio.wav", opts.dst_dir + "/audio.wav");
-    make_symlink_if_exists(src_abs + "/audio.pcm", opts.dst_dir + "/audio.pcm");
+    struct StageCleanup {
+        std::string dir;
+        bool committed = false;
+        ~StageCleanup() { if (!committed && !dir.empty()) remove_tree_recursive(dir); }
+    } stage_guard{stage_dir, false};
+
+    st.pool_compiled_dir = stage_dir + "/pool_compiled";
+    make_symlink_if_exists(src_abs + "/live_frames", stage_dir + "/live_frames");
+    copy_file_bytes(src_abs + "/app_info.json", stage_dir + "/app_info.json");
+    copy_file_bytes(src_abs + "/appinfo.txt", stage_dir + "/appinfo.txt");
+    make_symlink_if_exists(src_abs + "/audio.wav", stage_dir + "/audio.wav");
+    make_symlink_if_exists(src_abs + "/audio.pcm", stage_dir + "/audio.pcm");
+
+    PoolRefCollector pool_refs;
+    std::vector<std::string> written_artifacts;
 
     // 1. Discover & sort frame files
     std::vector<std::string> frame_files;
@@ -1857,10 +1939,12 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
             bool dummy_lc = false;
             if (!st.compile_stream(ic, out_init, true, false, false, dummy_lc)) return false;
             out_stats.dst_raw_bytes += out_init.size();
-            if (!st.zstd.write_zst_file(opts.dst_dir + "/init.smcl.zst", out_init, opts.zstd_level, &out_stats.dst_disk_bytes)) {
+            collect_packet_pool_refs(out_init.data(), out_init.size(), pool_refs);
+            if (!st.zstd.write_zst_file(stage_dir + "/init.smcl.zst", out_init, opts.zstd_level, &out_stats.dst_disk_bytes)) {
                 fprintf(stderr, "[smrast_trace_compile] ERROR: failed writing init.smcl.zst\n");
                 return false;
             }
+            written_artifacts.push_back("init.smcl.zst");
         }
     }
 
@@ -1873,11 +1957,13 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
         char fn[64];
         snprintf(fn, sizeof(fn), "init_p%04u.smcl.zst", init_chunk_idx++);
         out_stats.dst_raw_bytes += init_chunk_buf.size();
-        if (!st.zstd.write_zst_file(opts.dst_dir + "/" + fn, init_chunk_buf, opts.zstd_level,
+        collect_packet_pool_refs(init_chunk_buf.data(), init_chunk_buf.size(), pool_refs);
+        if (!st.zstd.write_zst_file(stage_dir + "/" + fn, init_chunk_buf, opts.zstd_level,
                                     &out_stats.dst_disk_bytes, opts.zstd_long_log, 4)) {
             fprintf(stderr, "[smrast_trace_compile] ERROR: failed writing %s\n", fn);
             return false;
         }
+        written_artifacts.push_back(fn);
         out_stats.init_chunks_written++;
         init_chunk_buf.clear();
         return true;
@@ -1899,11 +1985,12 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
         sm_encode_gop_pack(gop_frames, gop_pack_buf);
         char fn[64];
         snprintf(fn, sizeof(fn), "g%06u.smgp.zst", gop_idx++);
-        if (!st.zstd.write_zst_file(opts.dst_dir + "/" + fn, gop_pack_buf, opts.zstd_level,
+        if (!st.zstd.write_zst_file(stage_dir + "/" + fn, gop_pack_buf, opts.zstd_level,
                                     &out_stats.dst_disk_bytes, opts.zstd_long_log, 4)) {
             fprintf(stderr, "[smrast_trace_compile] ERROR: failed writing %s\n", fn);
             return false;
         }
+        written_artifacts.push_back(fn);
         out_stats.gop_packs_written++;
         gop_frames.clear();
         return true;
@@ -1987,6 +2074,7 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
             append_raw(full_out, body_out.data(), body_out.size());
 
             out_stats.dst_raw_bytes += full_out.size();
+            collect_packet_pool_refs(full_out.data(), full_out.size(), pool_refs);
             if (opts.gop_size > 0u) {
                 gop_frames.push_back({fid, std::move(full_out)});
                 full_out.clear();
@@ -1996,10 +2084,11 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
             } else {
                 std::string out_fn = fn;
                 if (out_fn.size() < 4 || out_fn.substr(out_fn.size() - 4) != ".zst") out_fn += ".zst";
-                if (!st.zstd.write_zst_file(opts.dst_dir + "/" + out_fn, full_out, opts.zstd_level, &out_stats.dst_disk_bytes)) {
+                if (!st.zstd.write_zst_file(stage_dir + "/" + out_fn, full_out, opts.zstd_level, &out_stats.dst_disk_bytes)) {
                     fprintf(stderr, "[smrast_trace_compile] ERROR: failed writing %s\n", out_fn.c_str());
                     return false;
                 }
+                written_artifacts.push_back(out_fn);
             }
         }
 
@@ -2054,25 +2143,24 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
         return false;
     }
 
-    // Section 5.3: Emit hermetic trace_manifest.json with SHA-256 digests and pass witnesses
+    // R3-15: Materialize ONLY the minimal referenced pool closure (not all unreferenced files in src pool!)
+    uint64_t pool_blobs_materialized = 0u;
+    if (!materialize_referenced_pool_closure(src_abs + "/pool", stage_dir + "/pool",
+                                             st.pool_compiled_dir, opts.pool_closure,
+                                             pool_refs, pool_blobs_materialized)) {
+        fprintf(stderr, "[smrast_trace_compile] ERROR: failed materializing referenced hermetic pool closure\n");
+        return false;
+    }
+
+    // Section 5.3 / R3-15: Emit hermetic trace_manifest.json from ONLY written_artifacts in stage_dir
     {
-        std::vector<std::string> art_files;
-        if (DIR* dd = opendir(opts.dst_dir.c_str())) {
-            while (auto* e = readdir(dd)) {
-                std::string nm = e->d_name;
-                if ((nm.rfind("init", 0) == 0 || nm.rfind("f", 0) == 0 || nm.rfind("g", 0) == 0) &&
-                    (nm.find(".smcl") != std::string::npos || nm.find(".smgp") != std::string::npos)) {
-                    art_files.push_back(nm);
-                }
-            }
-            closedir(dd);
-        }
-        std::sort(art_files.begin(), art_files.end());
+        std::sort(written_artifacts.begin(), written_artifacts.end());
+        written_artifacts.erase(std::unique(written_artifacts.begin(), written_artifacts.end()), written_artifacts.end());
         const char* mode_s = (opts.pool_closure == SmPoolClosureMode::Hardlink) ? "hardlink"
                            : (opts.pool_closure == SmPoolClosureMode::Copy)     ? "copy" : "symlink";
         std::ostringstream mj;
         mj << "{\n"
-           << "  \"schema_version\": 1,\n"
+           << "  \"schema_version\": 2,\n"
            << "  \"pool_closure_mode\": \"" << mode_s << "\",\n"
            << "  \"pool_blobs_materialized\": " << pool_blobs_materialized << ",\n"
            << "  \"compiler_options\": {\n"
@@ -2098,19 +2186,19 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
            << "    \"submits_flattened\": " << out_stats.submits_flattened << "\n"
            << "  },\n"
            << "  \"artifacts\": [\n";
-        for (size_t i = 0; i < art_files.size(); ++i) {
+        for (size_t i = 0; i < written_artifacts.size(); ++i) {
             uint64_t abytes = 0u;
             std::string asha;
-            if (!sha256_file_hex(opts.dst_dir + "/" + art_files[i], abytes, asha)) {
-                fprintf(stderr, "[smrast_trace_compile] ERROR: failed hashing artifact %s\n", art_files[i].c_str());
+            if (!sha256_file_hex(stage_dir + "/" + written_artifacts[i], abytes, asha)) {
+                fprintf(stderr, "[smrast_trace_compile] ERROR: failed hashing artifact %s\n", written_artifacts[i].c_str());
                 return false;
             }
-            mj << "    {\"file\": \"" << smrast::common::json_escape(art_files[i])
+            mj << "    {\"file\": \"" << smrast::common::json_escape(written_artifacts[i])
                << "\", \"bytes\": " << abytes << ", \"sha256\": \"" << asha << "\"}"
-               << (i + 1 < art_files.size() ? "," : "") << "\n";
+               << (i + 1 < written_artifacts.size() ? "," : "") << "\n";
         }
         mj << "  ]\n}\n";
-        const std::string mpath = opts.dst_dir + "/trace_manifest.json";
+        const std::string mpath = stage_dir + "/trace_manifest.json";
         const std::string mtmp = mpath + ".tmp";
         FILE* mf = fopen(mtmp.c_str(), "wb");
         if (!mf) return false;
@@ -2121,5 +2209,28 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
             return false;
         }
     }
+
+    // Atomic directory swap: stage_dir -> dst_clean (zero stale GOPs left from prior compilations!)
+    struct stat dst_st{};
+    std::string old_backup;
+    if (lstat(dst_clean.c_str(), &dst_st) == 0) {
+        old_backup = dst_clean + ".old." +
+                     std::to_string(static_cast<unsigned long long>(getpid())) + "." +
+                     std::to_string(static_cast<unsigned long long>(seq));
+        remove_tree_recursive(old_backup);
+        if (rename(dst_clean.c_str(), old_backup.c_str()) != 0) {
+            fprintf(stderr, "[smrast_trace_compile] ERROR: failed rotating existing output dir %s: %s\n",
+                    dst_clean.c_str(), strerror(errno));
+            return false;
+        }
+    }
+    if (rename(stage_dir.c_str(), dst_clean.c_str()) != 0) {
+        fprintf(stderr, "[smrast_trace_compile] ERROR: failed committing staging dir %s -> %s: %s\n",
+                stage_dir.c_str(), dst_clean.c_str(), strerror(errno));
+        if (!old_backup.empty()) (void)rename(old_backup.c_str(), dst_clean.c_str());
+        return false;
+    }
+    stage_guard.committed = true;
+    if (!old_backup.empty()) remove_tree_recursive(old_backup);
     return true;
 }

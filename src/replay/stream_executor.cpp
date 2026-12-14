@@ -50,11 +50,12 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
     cur_zstd = &zstd;
     while (c.ok && c.off < c.len && !device_lost) {
         uint8_t op = c.u8();
+        note_post_init_op(op);
         if (sync_mode && op != SMCL_OP_SUBMIT_CB_POOL && cb_used > 0) flush_pending_cbs();
         switch (op) {
             case SMCL_OP_ALLOC_MEM:
             case SMCL_OP_ALLOC_MEM_V2: {
-                ensure_lazy_retire_for_hazard();
+                // R3-02: Decode & validate FULL opcode payload BEFORE any driver call or state mutation!
                 uint64_t id = c.u64(), sz = c.u64();
                 uint32_t mti = c.u32(), hv = c.u32();
                 uint32_t alloc_flags = 0u;
@@ -65,6 +66,8 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                     ded_img_id  = c.u64();
                     ded_buf_id  = c.u64();
                 }
+                if (!c.ok) { stat_decode_errors++; break; }
+                ensure_lazy_retire_for_hazard();
                 auto old = mems.find(id);
                 if (old != mems.end()) {
                     bool was_mapped = (mapped_ptrs.count(id) != 0);
@@ -118,12 +121,16 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 VkResult r = AllocateMemory(dev, &mai, nullptr, &m);
                 // If a deferred FreeMemory or our staging ring occupies the requested opaque VA, drain & yield staging!
                 if (r != VK_SUCCESS && !sync_mode) {
-                    if (has_gpu_work_inflight()) {
-                        drain_all_gpu();
+                    bool has_deferred_mems = false;
+                    for (size_t s = 0; s < NUM_SLOTS; ++s) {
+                        if (!slots[s].destroys.mems.empty()) { has_deferred_mems = true; break; }
+                    }
+                    if (has_gpu_work_inflight() || has_deferred_mems) {
+                        drain_all_gpu(DrainReason::MemHazard);
                         r = AllocateMemory(dev, &mai, nullptr, &m);
                     }
                     if (r != VK_SUCCESS && !mem_alias_bufs.empty()) {
-                        drain_all_gpu();
+                        drain_all_gpu(DrainReason::MemHazard);
                         destroy_aliases();
                         r = AllocateMemory(dev, &mai, nullptr, &m);
                     }
@@ -157,8 +164,22 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                         if (m_coh != use_mti) fb_mtis.push_back(m_coh);
                         if (m_cac != use_mti && m_cac != m_coh) fb_mtis.push_back(m_cac);
                     } else {
+                        // R3-11: Try alternate DEVICE_LOCAL types first; if NVIDIA BDA capture-replay VA
+                        // sub-aperture on heap0 is exhausted (r=-2 on SW ICD with 65GB VRAM free), fall back
+                        // cleanly to compatible system-RAM HOST_VISIBLE|COHERENT type (without oca) so replay
+                        // succeeds deterministically with BDA relocation!
                         uint32_t m_dev = find_mem_type(0xFFFFFFFFu, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
                         if (m_dev != use_mti) fb_mtis.push_back(m_dev);
+                        for (uint32_t ti = 0u; ti < mem_props.memoryTypeCount; ++ti) {
+                            if (ti == use_mti || ti == m_dev) continue;
+                            if (mem_props.memoryTypes[ti].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+                                fb_mtis.push_back(ti);
+                            }
+                        }
+                        if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+                            uint32_t m_coh = find_mem_type(0xFFFFFFFFu, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                            if (m_coh != use_mti && m_coh < mem_props.memoryTypeCount) fb_mtis.push_back(m_coh);
+                        }
                     }
                     afi.flags &= ~VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
                     for (uint32_t fb_mti : fb_mtis) {
@@ -254,18 +275,27 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 break;
             }
             case SMCL_OP_FREE_MEM: {
-                ensure_lazy_retire_for_hazard();
                 uint64_t id = c.u64();
+                if (!c.ok) { stat_decode_errors++; break; }
+                ensure_lazy_retire_for_hazard();
                 auto old = mems.find(id);
                 if (old != mems.end()) {
-                    // Drain before FreeMemory so freed GPU VA is immediately available for subsequent opaque_capture_address allocations!
-                    if (!sync_mode && has_gpu_work_inflight()) drain_all_gpu();
                     bool was_mapped = (mapped_ptrs.count(id) != 0);
                     mapped_ptrs.erase(id);
+                    const bool defer = (!sync_mode && has_gpu_work_inflight());
+                    auto& dd = slots[cur_slot].destroys;
                     auto ait = mem_alias_bufs.find(id);
-                    if (ait != mem_alias_bufs.end()) { if (DestroyBuffer) DestroyBuffer(dev, ait->second, nullptr); mem_alias_bufs.erase(ait); }
-                    if (was_mapped && UnmapMemory) UnmapMemory(dev, old->second);
-                    if (FreeMemory) FreeMemory(dev, old->second, nullptr);
+                    if (ait != mem_alias_bufs.end()) {
+                        if (defer) dd.bufs.push_back(ait->second);
+                        else if (DestroyBuffer) DestroyBuffer(dev, ait->second, nullptr);
+                        mem_alias_bufs.erase(ait);
+                    }
+                    if (defer) {
+                        dd.mems.push_back({old->second, was_mapped});
+                    } else {
+                        if (was_mapped && UnmapMemory) UnmapMemory(dev, old->second);
+                        if (FreeMemory) FreeMemory(dev, old->second, nullptr);
+                    }
                     mems.erase(old);
                 }
                 res_versions.on_free_mem(id);
@@ -281,9 +311,10 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 break;
             }
             case SMCL_OP_DESTROY_OBJ: {
-                ensure_lazy_retire_for_hazard();
                 uint8_t kind = c.u8();
                 uint64_t oid = c.u64();
+                if (!c.ok) { stat_decode_errors++; break; }
+                ensure_lazy_retire_for_hazard();
                 stat_destroys++;
                 bool defer = (!sync_mode && has_gpu_work_inflight());
                 auto& dd = slots[cur_slot].destroys;
@@ -552,11 +583,11 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 VkResult br = CreateBuffer(dev, &bci, nullptr, &b);
                 if (br != VK_SUCCESS && !sync_mode && opaque_addr != 0ULL) {
                     if (has_gpu_work_inflight()) {
-                        drain_all_gpu();
+                        drain_all_gpu(DrainReason::MemHazard);
                         br = CreateBuffer(dev, &bci, nullptr, &b);
                     }
                     if (br != VK_SUCCESS && !mem_alias_bufs.empty()) {
-                        drain_all_gpu();
+                        drain_all_gpu(DrainReason::MemHazard);
                         destroy_aliases();
                         br = CreateBuffer(dev, &bci, nullptr, &b);
                     }
@@ -1460,7 +1491,14 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                     flush_mq_uploads();
                     wait_resolved_mq_lanes();
                 } else if (need_drain_ds && has_gpu_work_inflight()) {
-                    stat_drain_ds++; drain_all_gpu();
+                    if (seen_mq) {
+                        for (uint8_t l = 0; l < 4u; ++l) reap_mq_slot(l);
+                    }
+                    if (has_gpu_work_inflight()) {
+                        stat_drain_ds++; drain_all_gpu(DrainReason::DsHazard);
+                    } else {
+                        bound_non_uab_ds.clear();
+                    }
                 }
                 if (!scratch_ws.empty()) UpdateDescriptorSets(dev, (uint32_t)scratch_ws.size(), scratch_ws.data(), 0, nullptr);
                 prof_ds_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dt0).count();
@@ -1552,7 +1590,14 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                     flush_mq_uploads();
                     wait_resolved_mq_lanes();
                 } else if (need_drain_ds && has_gpu_work_inflight()) {
-                    stat_drain_ds++; drain_all_gpu();
+                    if (seen_mq) {
+                        for (uint8_t l = 0; l < 4u; ++l) reap_mq_slot(l);
+                    }
+                    if (has_gpu_work_inflight()) {
+                        stat_drain_ds++; drain_all_gpu(DrainReason::DsHazard);
+                    } else {
+                        bound_non_uab_ds.clear();
+                    }
                 }
                 if (!scratch_cps.empty()) UpdateDescriptorSets(dev, 0, nullptr, (uint32_t)scratch_cps.size(), scratch_cps.data());
                 prof_ds_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dt0).count();
@@ -1973,13 +2018,21 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 break;
             }
             case SMCL_OP_HOST_SIGNAL_SEM: {
-                // N03: validate full 16B payload BEFORE any driver call or state mutation!
+                // N03 / R3-01: validate full 16B payload AND SignalSemaphore VkResult BEFORE mutating DAG/reorderer!
                 uint64_t sid = c.u64(), val = c.u64();
                 if (!c.ok) { stat_decode_errors++; break; }
                 VkSemaphore s = lookup(sems, sid);
                 if (s && SignalSemaphore) {
                     VkSemaphoreSignalInfo ssi{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, nullptr, s, val};
-                    SignalSemaphore(dev, &ssi);
+                    VkResult sr = SignalSemaphore(dev, &ssi);
+                    if (sr != VK_SUCCESS) {
+                        stat_submit_fail++;
+                        sync_faulted = true;
+                        if (sr == VK_ERROR_DEVICE_LOST) device_lost = true;
+                        fprintf(stderr, "[replay] ERROR: vkSignalSemaphore(sid=0x%llx, val=%llu) failed r=%d; NOT advancing sync graph\n",
+                                (unsigned long long)sid, (unsigned long long)val, (int)sr);
+                        break;
+                    }
                 }
                 dag_tracker.on_host_signal(sid, val);
                 // N02: ALWAYS record host signal into mq_reorderer even when pending_count() == 0!
@@ -2121,7 +2174,7 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                     if (rqit != registered_queues.end() && qslot >= 3u) qslot = rqit->second.qslot;
                 }
                 if (!seen_mq && !sync_mode && slots[cur_slot].cb_used > slots[cur_slot].cb_submitted) {
-                    drain_all_gpu();
+                    drain_all_gpu(DrainReason::InitBoundary);
                 }
                 seen_mq = true;
                 std::vector<std::shared_ptr<const std::vector<uint8_t>>> held_blobs;
@@ -2305,7 +2358,18 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 uint64_t iid = c.u64(); uint32_t w = c.u32(), h = c.u32(), fmt = c.u32();
                 if (op == SMCL_OP_PRESENT_V2) { (void)c.u64(); (void)c.u64(); (void)c.u32(); }
                 if (!c.ok) { stat_decode_errors++; break; }
-                flush_uncommitted_v2_submits();
+                // R3-01: In strict mode, any SUBMIT_MQ_V2 lacking a paired SUBMIT_COMMIT is a protocol violation -> fail closed!
+    if (strict_replay && !pending_v2_commits.empty()) {
+        fprintf(stderr, "[replay] ERROR: %zu SUBMIT_MQ_V2 record(s) missing paired SUBMIT_COMMIT at end of stream (fid=%llu)\n",
+                pending_v2_commits.size(), (unsigned long long)fid);
+        pending_v2_commits.clear();
+        pending_v2_order.clear();
+        stat_decode_errors++;
+        sync_faulted = true;
+        c.ok = false;
+        return false;
+    }
+    flush_uncommitted_v2_submits();
                 bool want_dump = false;
                 if (!render_out.empty()) {
                     if (dump_set && !dump_set->empty()) want_dump = (dump_set->count(fid) != 0);
@@ -2316,7 +2380,7 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                     // N01: On MQ path, dump_present_ppm & tap_finish_frame synchronize via timeline semaphore tickets
                     // with ZERO global drain_all_gpu() stalls!
                     if (!seen_mq || sync_mode || schedule_single_queue) {
-                        drain_all_gpu();
+                        drain_all_gpu(DrainReason::TapBoundary);
                     }
                     char opath[512];
                     snprintf(opath, sizeof(opath), "%s/replay_f%06llu.ppm", render_out.c_str(), (unsigned long long)fid);
@@ -2537,12 +2601,23 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 return false;
         }
     }
+    // R3-01: In strict mode, any SUBMIT_MQ_V2 lacking a paired SUBMIT_COMMIT is a protocol violation -> fail closed!
+    if (strict_replay && !pending_v2_commits.empty()) {
+        fprintf(stderr, "[replay] ERROR: %zu SUBMIT_MQ_V2 record(s) missing paired SUBMIT_COMMIT at end of stream (fid=%llu)\n",
+                pending_v2_commits.size(), (unsigned long long)fid);
+        pending_v2_commits.clear();
+        pending_v2_order.clear();
+        stat_decode_errors++;
+        sync_faulted = true;
+        c.ok = false;
+        return false;
+    }
     flush_uncommitted_v2_submits();
     if (sync_mode) {
         flush_pending_cbs();
     } else if (fid == 0) {
         // init.smcl: drain once so all init heaps/images/uploads are 100% ready before Frame 1
-        drain_all_gpu();
+        drain_all_gpu(DrainReason::InitBoundary);
     } else if (seen_mq) {
         // Multi-queue v4.1+: flush pending uploads and reap completed MQ slots without blocking cross-frame producers!
         flush_mq_uploads();
@@ -2566,7 +2641,7 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
         // default frame-end sync prevents v4.0 LOCKSTEP traces from clobbering UAB bindless descriptors of frame N-1.
         submit_current_batch(true);
         static bool sync_frame = (getenv("SMRAST_PIPE_SYNC_FRAME") == nullptr || atoi(getenv("SMRAST_PIPE_SYNC_FRAME")) != 0);
-        if (sync_frame) { stat_drain_frame++; drain_all_gpu(); }
+        if (sync_frame) { stat_drain_frame++; drain_all_gpu(DrainReason::FrameSlot); }
     }
     return c.ok;
 }

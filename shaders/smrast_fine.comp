@@ -965,11 +965,10 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
                                     if (((tt & 0x80000000u) != 0u) ? (e2 < 0.0) : (e2 <= 0.0)) hit = false;
                                     else {
                                         vec4 zi = s_zinv[k];
-                                        precise float l1 = e1 * zi.w;
-                                        precise float l2 = e2 * zi.w;
+                                        precise float inv_s = 1.0 / ((e0 + e1) + e2);
                                         precise float dz1 = zi.y - zi.x;
                                         precise float dz2 = zi.z - zi.x;
-                                        precise float d = clamp(fma(l2, dz2, fma(l1, dz1, zi.x)), 0.0, 1.0);
+                                        precise float d = clamp(fma(fma(e2, dz2, e1 * dz1), inv_s, zi.x), 0.0, 1.0);
                                         if (!(d >= 0.0 && d <= 1.0)) hit = false;
                                         else if (dtest && !depth_pass(d, ref_d, dop)) hit = false;
                                     }
@@ -1015,11 +1014,10 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
                     if (((tt & 0x80000000u) != 0u) ? (e2 < 0.0) : (e2 <= 0.0)) continue;
 
                     vec4 zi = s_zinv[k];
-                    precise float l1 = e1 * zi.w;
-                    precise float l2 = e2 * zi.w;
+                    precise float inv_s = 1.0 / ((e0 + e1) + e2);
                     precise float dz1 = zi.y - zi.x;
                     precise float dz2 = zi.z - zi.x;
-                    precise float d = clamp(fma(l2, dz2, fma(l1, dz1, zi.x)), 0.0, 1.0);
+                    precise float d = clamp(fma(fma(e2, dz2, e1 * dz1), inv_s, zi.x), 0.0, 1.0);
                     if (!(d >= 0.0 && d <= 1.0)) continue;
 
                     // v1.6 Mode 6: 1-Pass Inline Stencil-Only Rasterization (exact front+back Z-fail/Z-pass in registers!)

@@ -106,6 +106,7 @@ inline constexpr uint32_t OpImageQuerySamples                    = 107u;
 inline constexpr uint32_t OpConvertFToU                          = 109u;
 inline constexpr uint32_t OpConvertUToF                          = 112u;
 inline constexpr uint32_t OpUConvert                             = 113u;
+inline constexpr uint32_t OpSConvert                             = 114u;
 inline constexpr uint32_t OpConvertUToPtr                        = 120u;
 inline constexpr uint32_t OpBitcast                              = 124u;
 inline constexpr uint32_t OpIAdd                                 = 128u;

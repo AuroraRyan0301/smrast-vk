@@ -202,7 +202,6 @@ def main() -> int:
                                     planes_ok = False
                                 else:
                                     same = (hw_pay == sw_pay)
-                                    pchk["ok"] = True
                                     pchk["byte_exact"] = same
                                     if not same and hw_bpp in (1, 4, 8):
                                         n_el = hw_w * hw_h
@@ -210,7 +209,18 @@ def main() -> int:
                                             1 for off in range(0, len(hw_pay), hw_bpp)
                                             if hw_pay[off : off + hw_bpp] != sw_pay[off : off + hw_bpp]
                                         )
-                                        pchk["mismatch_ratio"] = round(mism / max(n_el, 1), 6)
+                                        ratio = round(mism / max(n_el, 1), 6)
+                                        pchk["mismatch_ratio"] = ratio
+                                    # R3-10: Exact ID/mask planes MUST match bit-for-bit (never sign ok=True on 100% wrong IDs!)
+                                    exact_id_plane = str(hp_meta.get("name", "")) in (
+                                        "draw_id", "asset_id", "canonical_group_ref", "provenance", "confidence"
+                                    )
+                                    if exact_id_plane and not same:
+                                        pchk["ok"] = False
+                                        pchk["error"] = f"exact_id_mismatch (ratio={pchk.get('mismatch_ratio', 1.0)})"
+                                        planes_ok = False
+                                    else:
+                                        pchk["ok"] = True
                             except Exception as exc:
                                 pchk["ok"] = False
                                 pchk["error"] = str(exc)

@@ -278,10 +278,11 @@ void emit_tap_asset_bundle(AsyncTapWriter& writer, const TapBundleEmitInput& in)
             cp.compression = comp;
             parts.push_back(std::move(cp));
         }
-        std::vector<uint8_t> exr_bytes;
-        if (encode_exr_multipart(parts, exr_bytes)) {
-            tx_planes.push_back(AsyncTapWriter::make_atomic_binary_job(
-                make_out_path("bundle.exr"), {}, std::move(exr_bytes)));
+        if (!parts.empty()) {
+            // Offload OpenEXR 2.0 + ZIPS encoding onto AsyncTapWriter background thread inside FrameTransaction
+            // so the replay main thread is never stalled by deflate while preserving fail-closed atomic commit!
+            tx_planes.push_back(AsyncTapWriter::make_encode_exr_job(
+                make_out_path("bundle.exr"), std::move(parts)));
             emitted_exr = true;
         }
     }

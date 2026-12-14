@@ -75,6 +75,7 @@ static void ww_sigsegv_handler(int sig, siginfo_t* si, void* uctx) {
                             s.overflow.store(1u, std::memory_order_release);
                             s.spin_fallbacks.fetch_add(1u, std::memory_order_relaxed);
                         }
+                        s.fault_gen.fetch_add(1u, std::memory_order_seq_cst);
                         s.fault_hits.fetch_add(1u, std::memory_order_relaxed);
                         handled = true;
                     }
@@ -511,44 +512,85 @@ static void harvest_ww_slab_locked(VkDeviceMemory mem, MappedRegion& r, std::vec
         pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
     }
 
-    // Build coalesced dirty byte ranges & re-arm PROT_READ BEFORE reading (guarantees 0 torn reads!)
+    // R3-03: Monotonic fault_gen check around rearm + flag clearing so a reentrant SIGSEGV
+    // during mprotect(PROT_READ) can NEVER have its overflow flag wiped by the outer harvest!
     std::vector<std::pair<size_t, size_t>> ranges;
-    if (r.head_unaligned > 0) ranges.push_back({0u, r.head_unaligned});
-    size_t i = 0;
     const uintptr_t slo = s.lo.load(std::memory_order_acquire);
     const size_t base_delta = (size_t)(slo - (uintptr_t)r.host_ptr);
-    bool any_rearm_fail = false;
-    std::vector<uint32_t> failed_pages;
     const ClPageGeom& pg_geom = cl_page_geom();
-    while (i < pages.size()) {
-        uint32_t p0 = pages[i];
-        uint32_t p1 = p0 + 1u;
-        while (i + 1 < pages.size() && pages[i + 1] == p1) { ++i; ++p1; }
-        ++i;
-        if (rearm) {
-            if (mprotect((void*)(slo + ((uintptr_t)p0 << pg_geom.shift)), (size_t)(p1 - p0) << pg_geom.shift, PROT_READ) != 0) {
-                any_rearm_fail = true;
-                for (uint32_t pg = p0; pg < p1; ++pg) failed_pages.push_back(pg);
+
+    bool keep_overflow_sticky = false;
+    bool full_rescan_triggered = false;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const uint64_t gen_before = s.fault_gen.load(std::memory_order_seq_cst);
+        ranges.clear();
+        if (r.head_unaligned > 0) ranges.push_back({0u, r.head_unaligned});
+        bool any_rearm_fail = false;
+        std::vector<uint32_t> failed_pages;
+        size_t i = 0;
+        while (i < pages.size()) {
+            uint32_t p0 = pages[i];
+            uint32_t p1 = p0 + 1u;
+            while (i + 1 < pages.size() && pages[i + 1] == p1) { ++i; ++p1; }
+            ++i;
+            if (rearm) {
+                if (mprotect((void*)(slo + ((uintptr_t)p0 << pg_geom.shift)), (size_t)(p1 - p0) << pg_geom.shift, PROT_READ) != 0) {
+                    any_rearm_fail = true;
+                    for (uint32_t pg = p0; pg < p1; ++pg) failed_pages.push_back(pg);
+                }
+            }
+            size_t lo = base_delta + ((size_t)p0 << pg_geom.shift);
+            size_t hi = std::min<size_t>((size_t)r.size, base_delta + ((size_t)p1 << pg_geom.shift));
+            if (lo < hi) ranges.push_back({lo, hi});
+        }
+        if (r.tail_unaligned > 0) ranges.push_back({r.tail_off, r.tail_off + r.tail_unaligned});
+
+        // Only clear dirty/overflow if ZERO reentrant faults fired since gen_before!
+        if (s.fault_gen.load(std::memory_order_seq_cst) != gen_before) {
+            // A reentrant SIGSEGV unprotected a 256 KiB block mid-harvest -> widen to full slab & retry rearm!
+            full_rescan_triggered = true;
+            pages.clear();
+            pages.reserve(s.num_pages);
+            for (uint32_t pg = 0; pg < s.num_pages; ++pg) pages.push_back(pg);
+            if (attempt == 3) {
+                keep_overflow_sticky = true;
+            }
+            continue;
+        }
+
+        for (uint32_t pg : pages) s.dirty_bytes[pg] = 0u;
+        s.dirty_cnt.store(0u, std::memory_order_release);
+        if (any_rearm_fail) {
+            for (uint32_t pg : failed_pages) s.dirty_bytes[pg] = 1u;
+            keep_overflow_sticky = true;
+            static std::atomic<uint32_t> s_rearm_warn{0};
+            if (s_rearm_warn.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+                fprintf(stderr, "[SmCallLog] WARN: mprotect(PROT_READ) failed on %zu pages — keeping sticky for rescan\n", failed_pages.size());
             }
         }
-        size_t lo = base_delta + ((size_t)p0 << pg_geom.shift);
-        size_t hi = std::min<size_t>((size_t)r.size, base_delta + ((size_t)p1 << pg_geom.shift));
-        if (lo < hi) ranges.push_back({lo, hi});
-    }
-    if (r.tail_unaligned > 0) ranges.push_back({r.tail_off, r.tail_off + r.tail_unaligned});
-
-    // Clear dirty flags BEFORE releasing snap_lock (keep failed-rearm pages sticky so they never die!)
-    for (uint32_t pg : pages) s.dirty_bytes[pg] = 0u;
-    s.dirty_cnt.store(0u, std::memory_order_release);
-    if (any_rearm_fail) {
-        for (uint32_t pg : failed_pages) s.dirty_bytes[pg] = 1u;
-        s.overflow.store(1u, std::memory_order_release);
-        static std::atomic<uint32_t> s_rearm_warn{0};
-        if (s_rearm_warn.fetch_add(1u, std::memory_order_relaxed) < 8u) {
-            fprintf(stderr, "[SmCallLog] WARN: mprotect(PROT_READ) failed on %zu pages — keeping sticky for rescan\n", failed_pages.size());
+        // Final post-clear generation barrier: if a signal struck while clearing flags, force overflow sticky!
+        if (s.fault_gen.load(std::memory_order_seq_cst) != gen_before) {
+            keep_overflow_sticky = true;
+            full_rescan_triggered = true;
+            pages.clear();
+            pages.reserve(s.num_pages);
+            for (uint32_t pg = 0; pg < s.num_pages; ++pg) pages.push_back(pg);
+            if (attempt < 3) continue;
         }
-    } else {
+        break;
+    }
+
+    if (keep_overflow_sticky) {
+        s.overflow.store(1u, std::memory_order_release);
+    } else if (!full_rescan_triggered) {
         s.overflow.store(0u, std::memory_order_release);
+    } else {
+        // Reentrant fault was fully re-armed and captured in `ranges`; verify one last time before clearing!
+        const uint64_t g_end = s.fault_gen.load(std::memory_order_seq_cst);
+        s.overflow.store(0u, std::memory_order_seq_cst);
+        if (s.fault_gen.load(std::memory_order_seq_cst) != g_end) {
+            s.overflow.store(1u, std::memory_order_release);
+        }
     }
 
     if (!ranges.empty()) {

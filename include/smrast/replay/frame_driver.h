@@ -45,6 +45,8 @@ struct FrozenFrame {
     std::vector<uint8_t>  provenance_u8;      // width * height
 };
 
+inline constexpr uint32_t kFrozenFrameNoDraw = 0xFFFFFFFFu; // Canonical background sentinel (draw_id=0 is VALID!)
+
 struct ConformanceThresholds {
     double min_rgb_psnr_db = 50.0;
     uint32_t max_rgb_p99_abs_err = 1u;
@@ -55,6 +57,8 @@ struct ConformanceThresholds {
     uint64_t max_depth_connected_anom_px = 0u;
     bool require_nonempty_fg = true;
     bool require_exact_id_parity = true;
+    bool require_depth_plane = true;
+    bool require_draw_id_plane = true;
 };
 
 struct ConformanceReport {
@@ -100,10 +104,25 @@ inline ConformanceReport evaluate_hw_vs_sw_conformance(const FrozenFrame& hw,
         r.failure_reason = "incomplete_or_dimension_mismatch";
         return r;
     }
+    if (hw.frame_id != sw.frame_id) {
+        r.incomplete = true;
+        r.failure_reason = "frame_id_mismatch";
+        return r;
+    }
     const size_t npix = static_cast<size_t>(hw.width) * static_cast<size_t>(hw.height);
     if (hw.rgb_rgba8.size() != npix * 4u || sw.rgb_rgba8.size() != npix * 4u) {
         r.incomplete = true;
         r.failure_reason = "missing_rgb_plane";
+        return r;
+    }
+    if (th.require_depth_plane && (hw.depth_f32.size() != npix || sw.depth_f32.size() != npix)) {
+        r.incomplete = true;
+        r.failure_reason = "missing_depth_plane";
+        return r;
+    }
+    if (th.require_draw_id_plane && (hw.draw_id_u32.size() != npix || sw.draw_id_u32.size() != npix)) {
+        r.incomplete = true;
+        r.failure_reason = "missing_draw_id_plane";
         return r;
     }
     // 1. RGB 8-bit error histogram (R, G, B channels)
@@ -218,8 +237,9 @@ inline ConformanceReport evaluate_hw_vs_sw_conformance(const FrozenFrame& hw,
         }
         uint64_t cov_xor = 0u, cov_union = 0u;
         for (size_t i = 0; i < npix; ++i) {
-            const bool fh = (hw.draw_id_u32[i] != 0u);
-            const bool fs = (sw.draw_id_u32[i] != 0u);
+            // R3-07: Canonical background sentinel is 0xFFFFFFFFu (draw_id=0 is a VALID foreground draw!).
+            const bool fh = (hw.draw_id_u32[i] != kFrozenFrameNoDraw);
+            const bool fs = (sw.draw_id_u32[i] != kFrozenFrameNoDraw);
             if (fh) r.fg_pixels_hw++;
             if (fs) r.fg_pixels_sw++;
             if (fh || fs) cov_union++;

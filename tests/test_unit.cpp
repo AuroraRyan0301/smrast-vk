@@ -16,7 +16,9 @@
 #include "smrast/sync/runtime_scheduler.h"
 #include "smrast/sync/retirement_queue.h"
 #include "smrast/trace/trace_scanner.h"
+#include "smrast/trace/wire_decoder.h"
 #include "smrast/trace/frame_ir.h"
+#include "smrast/replay/frame_driver.h"
 #include "smrast/common/checked_math.h"
 #include "smrast/c_api.h"
 #include "smrast_calllog.h"
@@ -4036,7 +4038,7 @@ TEST_CASE("Phase 6 (Sections 5.1, 5.2, 5.5): OpenEXR Multi-Part + Cryptomatte, U
         CHECK_FALSE(smrast::asset::ResolverContext::is_pinned_uri("db://acu/latest"));
         CHECK_FALSE(smrast::asset::ResolverContext::is_pinned_uri("smas02:latest"));
         CHECK_FALSE(smrast::asset::ResolverContext::is_pinned_uri("asset@head"));
-        CHECK(smrast::asset::ResolverContext::is_pinned_uri("cas://sha256/0123456789abcdef"));
+        CHECK(smrast::asset::ResolverContext::is_pinned_uri("cas://sha256/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
 
         smrast::asset::ResolverContext ctx{};
         smrast::asset::Smas02MmapIndex unopened{};
@@ -4199,7 +4201,8 @@ TEST_CASE("Phase 6 (Sections 5.1, 5.2, 5.5): OpenEXR Multi-Part + Cryptomatte, U
         CHECK_EQ(smrast_exr_verify_buffer(exr_buf.data(), exr_buf.size(), &cexr, ebuf, sizeof(ebuf)), SMRAST_STATUS_OK);
         CHECK_EQ(cexr.valid, 1u);
         CHECK_EQ(cexr.part_count, 5u);
-        CHECK_EQ(smrast_resolver_is_pinned_uri("cas://sha256/abcdef"), 1);
+        CHECK_EQ(smrast_resolver_is_pinned_uri("cas://sha256/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), 1);
+        CHECK_EQ(smrast_resolver_is_pinned_uri("cas://sha256/abcdef"), 0);
         CHECK_EQ(smrast_resolver_is_pinned_uri("smas02:latest"), 0);
 
         // 2. SMCK02 v2 checkpoint + C ABI verification
@@ -4229,6 +4232,167 @@ TEST_CASE("Phase 6 (Sections 5.1, 5.2, 5.5): OpenEXR Multi-Part + Cryptomatte, U
         std::remove(exr_path.c_str());
         std::remove((std::string(td) + "/f000077_manifest.json").c_str());
         std::remove(ck_path.c_str());
+        rmdir(td);
+    }
+}
+
+TEST_CASE("Round 3 P0/P1 regression gates: R3-07, R3-09, R3-13, R3-14, R3-16, resolver & batch clear") {
+    SUBCASE("P1 ResolverContext::is_pinned_uri strict validation") {
+        using smrast::asset::ResolverContext;
+        CHECK(ResolverContext::is_pinned_uri("cas://sha256/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
+        CHECK(ResolverContext::is_pinned_uri("/data/snapshots/latestStable/snap_001.smas"));
+        CHECK_FALSE(ResolverContext::is_pinned_uri(""));
+        CHECK_FALSE(ResolverContext::is_pinned_uri("HEAD"));
+        CHECK_FALSE(ResolverContext::is_pinned_uri("file://./mutable.smas"));
+        CHECK_FALSE(ResolverContext::is_pinned_uri("/snap/%6catest/db.smas"));
+        CHECK_FALSE(ResolverContext::is_pinned_uri("/snap/latest/db.smas"));
+        CHECK_FALSE(ResolverContext::is_pinned_uri("cas://sha256/short"));
+        CHECK_FALSE(ResolverContext::is_pinned_uri("/a/../b/snap.smas"));
+    }
+
+    SUBCASE("R3-07 FrozenFrame conformance: draw_id==0 is foreground, missing required planes fail") {
+        smrast::replay::FrozenFrame a{}, b{};
+        a.frame_id = 10u; a.width = 4u; a.height = 4u; a.complete = true;
+        b.frame_id = 10u; b.width = 4u; b.height = 4u; b.complete = true;
+        a.rgb_rgba8.assign(4u * 4u * 4u, 128u);
+        b.rgb_rgba8.assign(4u * 4u * 4u, 128u);
+        // Missing depth/draw planes MUST fail even when both omit them
+        auto r_miss = smrast::replay::evaluate_hw_vs_sw_conformance(a, b);
+        CHECK_FALSE(r_miss.passed);
+        // Supply depth + draw_id == 0 (valid foreground!) -> must PASS with 16 foreground pixels!
+        a.depth_f32.assign(16u, 0.5f);
+        b.depth_f32.assign(16u, 0.5f);
+        a.draw_id_u32.assign(16u, 0u);
+        b.draw_id_u32.assign(16u, 0u);
+        auto r_ok = smrast::replay::evaluate_hw_vs_sw_conformance(a, b);
+        CHECK(r_ok.passed);
+        CHECK_EQ(r_ok.fg_pixels_hw, 16u);
+        // Mismatched frame_id MUST fail
+        b.frame_id = 11u;
+        CHECK_FALSE(smrast::replay::evaluate_hw_vs_sw_conformance(a, b).passed);
+    }
+
+    SUBCASE("R3-09 FrameTransaction non-destructive rollback preserves prior committed generation") {
+        char tmpl[] = "/tmp/smrast_r309_XXXXXX";
+        char* td = mkdtemp(tmpl);
+        REQUIRE(td != nullptr);
+        const std::string p1 = std::string(td) + "/plane1.bin";
+        const std::string p2_dir = std::string(td) + "/plane2_as_dir";
+        const std::string man = std::string(td) + "/manifest.json";
+        REQUIRE_EQ(mkdir(p2_dir.c_str(), 0755), 0);
+        // Seed prior generation files
+        std::string err;
+        const char* orig1 = "GEN1_PLANE1";
+        const char* origm = "{\"gen\":1}";
+        REQUIRE(smrast::tap::write_file_atomic(p1, reinterpret_cast<const uint8_t*>(orig1), std::strlen(orig1), nullptr, 0u, 1u, err));
+        REQUIRE(smrast::tap::write_file_atomic(man, reinterpret_cast<const uint8_t*>(origm), std::strlen(origm), nullptr, 0u, 2u, err));
+
+        smrast::tap::AsyncTapWriter w;
+        w.start();
+        std::vector<smrast::tap::AsyncTapWriter::Job> planes;
+        planes.push_back(smrast::tap::AsyncTapWriter::make_atomic_text_job(p1, "GEN2_PLANE1"));
+        planes.push_back(smrast::tap::AsyncTapWriter::make_atomic_text_job(p2_dir, "CANNOT_OVERWRITE_DIR"));
+        auto commit = smrast::tap::AsyncTapWriter::make_atomic_text_job(man, "{\"gen\":2}");
+        w.enqueue_frame_transaction(std::move(planes), std::move(commit));
+        CHECK_FALSE(w.flush_and_check());
+        CHECK(w.error_count() >= 1u);
+        w.stop();
+
+        // Prior committed plane1 AND manifest MUST remain intact!
+        auto read_str = [](const std::string& p) -> std::string {
+            FILE* f = std::fopen(p.c_str(), "rb");
+            if (!f) return "";
+            char buf[128]{};
+            size_t n = std::fread(buf, 1u, sizeof(buf) - 1u, f);
+            std::fclose(f);
+            return std::string(buf, n);
+        };
+        CHECK_EQ(read_str(p1), "GEN1_PLANE1");
+        CHECK_EQ(read_str(man), "{\"gen\":1}");
+
+        std::remove(p1.c_str());
+        std::remove(man.c_str());
+        rmdir(p2_dir.c_str());
+        rmdir(td);
+    }
+
+    SUBCASE("R3-13 OpenEXR 2.0 strict validation & Cryptomatte 1.2 top-7 hex hash") {
+        // Cryptomatte spec: top 7 hex digits of MurmurHash3_32
+        const uint32_t h = smrast::tap::cryptomatte_murmurhash3_32("crypto_asset", 12u, 0u);
+        char expect7[16];
+        std::snprintf(expect7, sizeof(expect7), "%07x", (h >> 4u) & 0x0FFFFFFFu);
+        CHECK_EQ(smrast::tap::cryptomatte_hash_hex7("crypto_asset"), std::string(expect7));
+
+        // Duplicate part names, duplicate channel names, reserved attr name -> rejected
+        smrast::tap::ExrPart p{};
+        p.name = "id"; p.width = 2u; p.height = 2u;
+        p.channels.push_back({"A", smrast::tap::ExrPixelType::UINT, std::vector<uint8_t>(16u, 0u)});
+        std::vector<uint8_t> out;
+        std::string err;
+        CHECK_FALSE(smrast::tap::encode_exr_multipart({p, p}, out, &err));
+        smrast::tap::ExrPart dup_ch = p;
+        dup_ch.channels.push_back({"A", smrast::tap::ExrPixelType::UINT, std::vector<uint8_t>(16u, 0u)});
+        CHECK_FALSE(smrast::tap::encode_exr_multipart({dup_ch}, out, &err));
+        smrast::tap::ExrPart bad_attr = p;
+        bad_attr.string_attrs["compression"] = "fake";
+        CHECK_FALSE(smrast::tap::encode_exr_multipart({bad_attr}, out, &err));
+
+        // Multi-resolution parts share unified displayWindow = max(w) x max(h)
+        smrast::tap::ExrPart p_big{};
+        p_big.name = "beauty"; p_big.width = 4u; p_big.height = 4u;
+        p_big.channels.push_back({"R", smrast::tap::ExrPixelType::FLOAT, std::vector<uint8_t>(64u, 0u)});
+        REQUIRE(smrast::tap::encode_exr_multipart({p_big, p}, out, &err));
+        smrast::tap::ExrVerifyInfo vi{};
+        REQUIRE(smrast::tap::verify_exr_multipart(out.data(), out.size(), vi));
+        CHECK_EQ(vi.part_names.size(), 2u);
+    }
+
+    SUBCASE("R3-14 wire_decoder rejects UPLOAD_BATCH span-sum mismatch") {
+        std::vector<uint8_t> pkt;
+        auto push_u8 = [&](uint8_t v) { pkt.push_back(v); };
+        auto push_u32 = [&](uint32_t v) { const auto* p = reinterpret_cast<const uint8_t*>(&v); pkt.insert(pkt.end(), p, p + 4); };
+        auto push_u64 = [&](uint64_t v) { const auto* p = reinterpret_cast<const uint8_t*>(&v); pkt.insert(pkt.end(), p, p + 8); };
+        push_u8(SMCL_OP_UPLOAD_BATCH);
+        push_u8(0u); push_u8(0u); push_u8(0u); // flags + pad[2]
+        push_u32(1u);   // mcnt = 1
+        push_u32(16u);  // tpay = 16 bytes
+        push_u64(0x10ull); // mid
+        push_u32(1u);   // scnt = 1
+        push_u64(0ull); // off
+        push_u32(32u);  // len = 32 != tpay (16)!
+        pkt.resize(pkt.size() + 16u, 0xABu);
+        smrast::trace::CheckedCursor cur{pkt.data(), pkt.size(), 0u, true};
+        smrast::trace::SmclWireCallbacks cb{};
+        CHECK_FALSE(smrast::trace::decode_smcl_stream(cur, cb));
+    }
+
+    SUBCASE("R3-16 trace_scanner fails closed on empty dir and discovers g000000.smgp") {
+        char tmpl[] = "/tmp/smrast_r316_XXXXXX";
+        char* td = mkdtemp(tmpl);
+        REQUIRE(td != nullptr);
+        smrast::sync::SyncGraph g{};
+        smrast::trace::TraceScanSummary empty_scan{};
+        CHECK_FALSE(smrast::trace::scan_trace_dir_to_sync_graph(td, g, empty_scan));
+        // Write a minimal valid 1-frame GOP pack g000000.smgp
+        const std::string g0 = std::string(td) + "/g000000.smgp";
+        std::vector<uint8_t> f0(28u, 0u);
+        uint64_t fmagic = 0x0031304C434D53ull;
+        uint64_t fid0 = 1ull;
+        std::memcpy(f0.data(), &fmagic, 8u);
+        std::memcpy(f0.data() + 8u, &fid0, 8u);
+        std::vector<std::pair<uint64_t, std::vector<uint8_t>>> gframes;
+        gframes.emplace_back(1ull, std::move(f0));
+        std::vector<uint8_t> gpack;
+        sm_encode_gop_pack(gframes, gpack);
+        FILE* f = std::fopen(g0.c_str(), "wb");
+        REQUIRE(f != nullptr);
+        REQUIRE_EQ(std::fwrite(gpack.data(), 1u, gpack.size(), f), gpack.size());
+        std::fclose(f);
+        smrast::trace::TraceScanSummary s{};
+        CHECK(smrast::trace::scan_trace_dir_to_sync_graph(td, g, s));
+        CHECK_EQ(s.gop_files, 1u);
+        CHECK_EQ(s.frames_scanned, 1u);
+        std::remove(g0.c_str());
         rmdir(td);
     }
 }

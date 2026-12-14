@@ -1,11 +1,13 @@
 #include "smrast/asset/smas02_reader.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 namespace smrast::asset {
 
@@ -246,7 +248,10 @@ bool Smas02MmapIndex::open(const std::string& path, bool verify_sha256, std::str
         }
     }
 
-    // Structural FK, string-span, evidence-range, and probe-chain reachability verification
+    // Structural FK, string-span, evidence-range, derived group-intersection & probe-chain verification (R3-05)
+    std::vector<uint32_t> declared_group_members(static_cast<size_t>(info_.group_count) + 1u, 0u);
+    std::vector<uint32_t> actual_group_members(static_cast<size_t>(info_.group_count) + 1u, 0u);
+    std::vector<uint32_t> asset_group_ids(static_cast<size_t>(info_.asset_count) + 1u, 0u);
     for (uint32_t i = 0; i < info_.group_count; ++i) {
         const uint8_t* p = base_ + groups_off_ + static_cast<uint64_t>(i) * kGroupStride;
         const uint32_t gid = load_le32(p + 0);
@@ -257,6 +262,7 @@ bool Smas02MmapIndex::open(const std::string& path, bool verify_sha256, std::str
         if (gid != i + 1u || gev > 5u || !valid_str_span(noff, nlen) || mcnt > info_.asset_count) {
             return fail("SMAS02 corrupt group record at index " + std::to_string(i));
         }
+        declared_group_members[gid] = mcnt;
     }
     for (uint32_t i = 0; i < info_.asset_count; ++i) {
         const uint8_t* p = base_ + assets_off_ + static_cast<uint64_t>(i) * kAssetStride;
@@ -271,6 +277,15 @@ bool Smas02MmapIndex::open(const std::string& path, bool verify_sha256, std::str
             !valid_str_span(loff, llen) || !valid_str_span(poff, plen)) {
             return fail("SMAS02 corrupt asset record at index " + std::to_string(i));
         }
+        asset_group_ids[aid] = gid;
+        if (gid > 0u) actual_group_members[gid]++;
+    }
+    for (uint32_t gid = 1u; gid <= info_.group_count; ++gid) {
+        if (actual_group_members[gid] != declared_group_members[gid]) {
+            return fail("SMAS02 group member_count mismatch at group " + std::to_string(gid) +
+                        " (declared=" + std::to_string(declared_group_members[gid]) +
+                        " actual=" + std::to_string(actual_group_members[gid]) + ")");
+        }
     }
     for (uint32_t i = 0; i < info_.candidate_count; ++i) {
         const uint8_t* p = base_ + cands_off_ + static_cast<uint64_t>(i) * kCandStride;
@@ -280,8 +295,14 @@ bool Smas02MmapIndex::open(const std::string& path, bool verify_sha256, std::str
         if (aid == 0u || aid > info_.asset_count || gid > info_.group_count || cev > 5u) {
             return fail("SMAS02 corrupt candidate record at index " + std::to_string(i));
         }
+        if (gid != asset_group_ids[aid]) {
+            return fail("SMAS02 candidate[" + std::to_string(i) + "] group_id=" + std::to_string(gid) +
+                        " disagrees with asset[" + std::to_string(aid) + "].group_id=" +
+                        std::to_string(asset_group_ids[aid]));
+        }
     }
     const uint64_t mask = static_cast<uint64_t>(info_.bucket_count - 1u);
+    std::vector<uint32_t> bucket_aids;
     for (uint32_t slot = 0; slot < info_.bucket_count; ++slot) {
         const uint8_t* p = base_ + buckets_off_ + static_cast<uint64_t>(slot) * kBucketStride;
         const uint64_t bh = load_le64(p + 0);
@@ -296,6 +317,44 @@ bool Smas02MmapIndex::open(const std::string& path, bool verify_sha256, std::str
         if (ccnt == 0u || !checked_add_u64(cstart, ccnt, cend) || cend > info_.candidate_count ||
             cgid > info_.group_count || aev > 5u || gev > 5u) {
             return fail("SMAS02 corrupt bucket metadata at slot " + std::to_string(slot));
+        }
+        // R3-05: Recompute exact canonical_group_id & uniqueness from candidate -> asset rows!
+        bucket_aids.clear();
+        bucket_aids.reserve(ccnt);
+        uint32_t common_gid = 0u;
+        bool all_same_nonzero_gid = true;
+        for (uint32_t ci = 0u; ci < ccnt; ++ci) {
+            const uint8_t* cp = base_ + cands_off_ + static_cast<uint64_t>(cstart + ci) * kCandStride;
+            const uint32_t caid = load_le32(cp + 0);
+            const uint32_t agid = asset_group_ids[caid];
+            bucket_aids.push_back(caid);
+            if (agid == 0u) {
+                all_same_nonzero_gid = false;
+            } else if (ci == 0u) {
+                common_gid = agid;
+            } else if (agid != common_gid) {
+                all_same_nonzero_gid = false;
+            }
+        }
+        if (ccnt > 1u) {
+            std::sort(bucket_aids.begin(), bucket_aids.end());
+            for (size_t k = 1u; k < bucket_aids.size(); ++k) {
+                if (bucket_aids[k] == bucket_aids[k - 1u]) {
+                    return fail("SMAS02 duplicate candidate asset_id in bucket slot " + std::to_string(slot));
+                }
+            }
+            // Multi-candidate bucket may NEVER claim UniqueFingerprintInSnapshot(2), FullContentDigest(3), or VerifiedNativeReference(4)!
+            if (aev == 2u || aev == 3u || aev == 4u) {
+                return fail("SMAS02 multi-candidate bucket claims verified/unique asset evidence at slot " + std::to_string(slot));
+            }
+        }
+        const uint32_t expected_cgid = all_same_nonzero_gid ? common_gid : 0u;
+        if (cgid != expected_cgid) {
+            return fail("SMAS02 bucket[" + std::to_string(slot) + "] canonical_group_id=" + std::to_string(cgid) +
+                        " disagrees with recomputed candidate group intersection=" + std::to_string(expected_cgid));
+        }
+        if (expected_cgid == 0u && (gev == 2u || gev == 3u || gev == 4u)) {
+            return fail("SMAS02 bucket[" + std::to_string(slot) + "] claims verified group evidence with canonical_group_id=0");
         }
         const uint64_t home = bucket_slot(bh, kk, mask);
         const uint64_t dist = (static_cast<uint64_t>(slot) - home) & mask;

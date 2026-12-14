@@ -303,15 +303,28 @@ bool scan_trace_dir_to_sync_graph(const std::string& trace_dir,
     std::vector<std::string> init_chunks, frame_files, gop_files;
     while (struct dirent* ent = readdir(dp)) {
         std::string name = ent->d_name;
-        if (name == "init.smcl.zst" || name == "init.smcl") init_file = name;
-        else if (name.rfind("init_chunk_", 0) == 0 && (ends_with(name, ".smcl.zst") || ends_with(name, ".smcl"))) init_chunks.push_back(name);
-        else if (name.rfind("f", 0) == 0 && (ends_with(name, ".smcl.zst") || ends_with(name, ".smcl"))) frame_files.push_back(name);
-        else if (name.rfind("gop_", 0) == 0 && (ends_with(name, ".smgp.zst") || ends_with(name, ".smgp"))) gop_files.push_back(name);
+        const bool is_smcl = ends_with(name, ".smcl.zst") || ends_with(name, ".smcl");
+        const bool is_smgp = ends_with(name, ".smgp.zst") || ends_with(name, ".smgp");
+        if (name == "init.smcl.zst" || name == "init.smcl") {
+            init_file = name;
+        } else if ((name.rfind("init_chunk_", 0) == 0 || name.rfind("init_p", 0) == 0) && is_smcl) {
+            init_chunks.push_back(name);
+        } else if (name.size() > 6 && name[0] == 'f' && name[1] >= '0' && name[1] <= '9' && is_smcl) {
+            frame_files.push_back(name);
+        } else if (((name.rfind("gop_", 0) == 0) ||
+                    (name.size() > 6 && name[0] == 'g' && name[1] >= '0' && name[1] <= '9')) && is_smgp) {
+            gop_files.push_back(name);
+        }
     }
     closedir(dp);
     std::sort(init_chunks.begin(), init_chunks.end());
     std::sort(frame_files.begin(), frame_files.end());
     std::sort(gop_files.begin(), gop_files.end());
+    if (gop_files.empty() && frame_files.empty() && init_file.empty() && init_chunks.empty()) {
+        summary.error_detail = "No SMCL/SMGP trace files found in " + trace_dir;
+        summary.ok = false;
+        return false;
+    }
 
     std::vector<uint8_t> buf;
     if (!init_file.empty()) {

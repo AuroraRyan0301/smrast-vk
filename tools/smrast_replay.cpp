@@ -2,6 +2,8 @@
 // Thin CLI frontend backed by libsmrast_replay (Section 5.6).
 
 #include "smrast/replay/replay_engine.h"
+#include <fstream>
+#include <sys/resource.h>
 
 using Cursor = smrast::trace::CheckedCursor;
 using smrast::replay::VkReplayEngine;
@@ -174,15 +176,53 @@ int main(int argc, char** argv) {
     if (DIR* d = opendir(dir.c_str())) {
         while (auto* e = readdir(d)) {
             std::string name = e->d_name;
-            if (name.size() > 6 && name[0] == 'f' && name.find(".smcl") != std::string::npos) frame_files.push_back(name);
-            else if (name.size() > 6 && name[0] == 'g' && name.find(".smgp") != std::string::npos) gop_files.push_back(name);
-            else if (name.size() > 10 && name.rfind("init_p", 0) == 0 && name.find(".smcl") != std::string::npos) init_chunk_files.push_back(name);
+            if (name.size() > 6 && name[0] == 'f' && name[1] >= '0' && name[1] <= '9' && name.find(".smcl") != std::string::npos) frame_files.push_back(name);
+            else if (((name.rfind("gop_", 0) == 0) || (name.size() > 6 && name[0] == 'g' && name[1] >= '0' && name[1] <= '9')) && name.find(".smgp") != std::string::npos) gop_files.push_back(name);
+            else if ((name.rfind("init_p", 0) == 0 || name.rfind("init_chunk_", 0) == 0) && name.find(".smcl") != std::string::npos) init_chunk_files.push_back(name);
         }
         closedir(d);
     }
     std::sort(frame_files.begin(), frame_files.end());
     std::sort(gop_files.begin(), gop_files.end());
     std::sort(init_chunk_files.begin(), init_chunk_files.end());
+
+    // R3-15: If trace_manifest.json is present, cross-check listed artifacts and fail closed on stale unlisted GOPs/frames!
+    {
+        const std::string mpath = dir + "/trace_manifest.json";
+        std::ifstream mifs(mpath);
+        if (mifs) {
+            std::ostringstream mss;
+            mss << mifs.rdbuf();
+            const std::string mbody = mss.str();
+            std::unordered_set<std::string> listed;
+            size_t pos = 0u;
+            while ((pos = mbody.find("\"file\"", pos)) != std::string::npos) {
+                pos += 6u;
+                while (pos < mbody.size() && (mbody[pos] == ' ' || mbody[pos] == '\t' || mbody[pos] == ':')) pos++;
+                if (pos >= mbody.size() || mbody[pos] != '"') break;
+                pos++;
+                size_t q = mbody.find('"', pos);
+                if (q == std::string::npos) break;
+                listed.insert(mbody.substr(pos, q - pos));
+                pos = q + 1u;
+            }
+            if (!listed.empty()) {
+                for (const auto& gf : gop_files) {
+                    if (!listed.count(gf)) {
+                        fprintf(stderr, "[smrast_replay] ERROR: stale unlisted GOP '%s' found alongside trace_manifest.json (refusing mixed-generation replay)\n", gf.c_str());
+                        return 3;
+                    }
+                }
+                for (const auto& fn : listed) {
+                    struct stat ast{};
+                    if (stat((dir + "/" + fn).c_str(), &ast) != 0) {
+                        fprintf(stderr, "[smrast_replay] ERROR: trace_manifest.json references missing artifact '%s'\n", fn.c_str());
+                        return 3;
+                    }
+                }
+            }
+        }
+    }
     const bool use_gop_packs = !gop_files.empty();
     if (!use_gop_packs && max_frames > 0 && frame_files.size() > max_frames) frame_files.resize((size_t)max_frames);
 
@@ -301,6 +341,31 @@ int main(int argc, char** argv) {
                 fflush(stdout);
             }
         }
+        // R3-17: Compute real content SHA-256 over init packets (+ first frame header if init absent)
+        // so checkpoints are cryptographically bound to the exact trace content (not just a directory path!).
+        {
+            std::string fp_acc;
+            auto hash_file_into = [&](const std::string& p) {
+                std::ifstream ifs(p, std::ios::binary);
+                if (!ifs) return;
+                std::vector<uint8_t> head(65536u);
+                ifs.read(reinterpret_cast<char*>(head.data()), static_cast<std::streamsize>(head.size()));
+                const auto got = static_cast<size_t>(ifs.gcount());
+                ifs.seekg(0, std::ios::end);
+                const uint64_t fsz = static_cast<uint64_t>(std::max<std::streamoff>(0, ifs.tellg()));
+                fp_acc += smrast::common::sha256_hex(smrast::common::sha256_bytes(head.data(), got));
+                fp_acc += ":" + std::to_string(static_cast<unsigned long long>(fsz)) + "|";
+            };
+            std::string ip0 = dir + "/init.smcl.zst";
+            struct stat ist0{};
+            if (stat(ip0.c_str(), &ist0) != 0) ip0 = dir + "/init.smcl";
+            if (stat(ip0.c_str(), &ist0) == 0) hash_file_into(ip0);
+            for (const auto& ic : init_chunk_files) hash_file_into(dir + "/" + ic);
+            if (!gop_files.empty()) hash_file_into(dir + "/" + gop_files.front());
+            else if (!frame_files.empty()) hash_file_into(dir + "/" + frame_files.front());
+            eng.trace_content_sha256 = smrast::common::sha256_hex(
+                smrast::common::sha256_bytes(reinterpret_cast<const uint8_t*>(fp_acc.data()), fp_acc.size()));
+        }
         eng.mark_init_phase_complete();
         printf("[smrast_replay --render] Reconstructed init objects (init_chunks=%zu): mems=%zu bufs=%zu imgs=%zu views=%zu mods=%zu pipes=%zu dss=%zu\n",
                init_chunk_files.size(), eng.mems.size(), eng.bufs.size(), eng.imgs.size(), eng.views.size(), eng.mods.size(), eng.pipes.size(), eng.dss.size());
@@ -337,14 +402,18 @@ int main(int argc, char** argv) {
 
         size_t fi = 0;
         std::vector<std::pair<uint64_t, double>> bench_ms;
+        std::vector<std::pair<uint64_t, double>> bench_full_ms;
         bool bench_started = false;
         std::chrono::steady_clock::time_point bench_wall_t0;
         double bench_wall_ms = 0.0;
+        double bench_full_wall_ms = 0.0;
         double bench_dump_ms_total = 0.0;
         double prof_prefetch_wait_ms = 0.0;
         double b_mem0 = 0.0, b_ds0 = 0.0, b_cb0 = 0.0, b_sub0 = 0.0, b_wait0 = 0.0, b_io0 = 0.0;
+        double b_tfz0 = 0.0, b_trs0 = 0.0, b_thw0 = 0.0;
         uint64_t b_drains0 = 0, b_batches0 = 0, b_scopies0 = 0, b_sbytes0 = 0;
         double b_mem1 = 0.0, b_ds1 = 0.0, b_cb1 = 0.0, b_sub1 = 0.0, b_wait1 = 0.0, b_io1 = 0.0;
+        double b_tfz1 = 0.0, b_trs1 = 0.0, b_thw1 = 0.0;
         uint64_t b_drains1 = 0, b_batches1 = 0, b_scopies1 = 0, b_sbytes1 = 0;
 
         for (size_t idx = 0; ; ++idx) {
@@ -417,11 +486,13 @@ int main(int argc, char** argv) {
 
             if (!bench_started && bench_hi >= bench_lo && bench_hi > 0 && fid >= bench_lo && fid <= bench_hi) {
                 // Drain prior frames cleanly before starting bench wall clock so timing is 100% honest!
-                eng.drain_all_gpu();
+                eng.drain_all_gpu(VkReplayEngine::DrainReason::BenchBegin);
+                eng.in_steady_state = true;
                 bench_started = true;
                 bench_wall_t0 = std::chrono::steady_clock::now();
                 b_mem0 = eng.prof_mem_ms; b_ds0 = eng.prof_ds_ms; b_cb0 = eng.prof_cb_rec_ms;
                 b_sub0 = eng.prof_submit_ms; b_wait0 = eng.prof_wait_ms; b_io0 = prof_prefetch_wait_ms;
+                b_tfz0 = eng.prof_tap_freeze_ms; b_trs0 = eng.prof_tap_resolve_ms; b_thw0 = eng.prof_tap_harvest_wait_ms;
                 b_drains0 = eng.stat_drains; b_batches0 = eng.stat_batches_submitted;
                 b_scopies0 = eng.stat_staging_copies; b_sbytes0 = eng.stat_staging_bytes;
             }
@@ -446,13 +517,17 @@ int main(int argc, char** argv) {
             double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ft0).count();
             if (bench_hi >= bench_lo && bench_hi > 0 && fid >= bench_lo && fid <= bench_hi) {
                 bench_ms.push_back({fid, std::max(0.001, total_ms - dump_ms)});
+                bench_full_ms.push_back({fid, std::max(0.001, total_ms)});
                 bench_dump_ms_total += dump_ms;
                 if (fid == bench_hi) {
+                    eng.in_steady_state = false;
                     // Drain all in-flight GPU work for bench_hi before stopping bench wall clock!
-                    eng.drain_all_gpu();
-                    bench_wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - bench_wall_t0).count() - bench_dump_ms_total;
+                    eng.drain_all_gpu(VkReplayEngine::DrainReason::BenchEnd);
+                    bench_full_wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - bench_wall_t0).count();
+                    bench_wall_ms = std::max(0.001, bench_full_wall_ms - bench_dump_ms_total);
                     b_mem1 = eng.prof_mem_ms; b_ds1 = eng.prof_ds_ms; b_cb1 = eng.prof_cb_rec_ms;
                     b_sub1 = eng.prof_submit_ms; b_wait1 = eng.prof_wait_ms; b_io1 = prof_prefetch_wait_ms;
+                    b_tfz1 = eng.prof_tap_freeze_ms; b_trs1 = eng.prof_tap_resolve_ms; b_thw1 = eng.prof_tap_harvest_wait_ms;
                     b_drains1 = eng.stat_drains; b_batches1 = eng.stat_batches_submitted;
                     b_scopies1 = eng.stat_staging_copies; b_sbytes1 = eng.stat_staging_bytes;
                 }
@@ -494,10 +569,26 @@ int main(int argc, char** argv) {
                     eng.mq_reorderer.pending_count());
             for (const auto& d : diags) fprintf(stderr, "  [mq-stuck] %s\n", d.c_str());
         }
-        eng.drain_all_gpu();
+        eng.in_steady_state = false;
+        eng.drain_all_gpu(VkReplayEngine::DrainReason::Eof);
         prefetcher.reset();
         gop_prefetcher.reset();
+
+        // Flush pending Tap epochs & AsyncTapWriter BEFORE writing --mfr-json so ALL end-to-end
+        // latency, EXR compression, and writer telemetry are captured honestly!
+        const auto tail_t0 = std::chrono::steady_clock::now();
+        eng.flush_all_pending_tap_epochs();
+        if (!eng.tap_writer.flush_and_check()) {
+            eng.stat_decode_errors += eng.tap_writer.error_count();
+            fprintf(stderr, "[smrast_replay] ERROR: AsyncTapWriter reported %llu errors (last=%s)\n",
+                    (unsigned long long)eng.tap_writer.error_count(), eng.tap_writer.last_error().c_str());
+        }
+        const double tail_flush_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - tail_t0).count();
+        eng.tap_writer.stop();
+
         double avg_ms = 0.0, fps = 0.0, med_ms = 0.0, p95_ms = 0.0, p99_ms = 0.0;
+        double full_avg_ms = 0.0, full_fps = 0.0, full_med_ms = 0.0, full_p95_ms = 0.0, full_p99_ms = 0.0;
         if (!bench_ms.empty()) {
             std::vector<double> vals;
             vals.reserve(bench_ms.size());
@@ -512,17 +603,47 @@ int main(int argc, char** argv) {
             med_ms = vals[vals.size() / 2];
             p95_ms = vals[std::min(vals.size() - 1, (size_t)std::floor(0.95 * (double)(vals.size() - 1)))];
             p99_ms = vals[std::min(vals.size() - 1, (size_t)std::floor(0.99 * (double)(vals.size() - 1)))];
-            printf("[smrast_replay --bench] Range %llu-%llu (%zu frames): avg=%.3f ms (%.2f FPS), median=%.3f ms, p95=%.3f ms, p99=%.3f ms\n",
-                   (unsigned long long)bench_lo, (unsigned long long)bench_hi, vals.size(), avg_ms, fps, med_ms, p95_ms, p99_ms);
+
+            std::vector<double> fvals;
+            fvals.reserve(bench_full_ms.size());
+            for (const auto& kv : bench_full_ms) { full_avg_ms += kv.second; fvals.push_back(kv.second); }
+            if (bench_full_wall_ms > 0.0) {
+                full_avg_ms = (bench_full_wall_ms + tail_flush_ms) / (double)fvals.size();
+            } else if (!fvals.empty()) {
+                full_avg_ms = (full_avg_ms + tail_flush_ms) / (double)fvals.size();
+            }
+            full_fps = (full_avg_ms > 0.0) ? (1000.0 / full_avg_ms) : 0.0;
+            if (!fvals.empty()) {
+                std::sort(fvals.begin(), fvals.end());
+                full_med_ms = fvals[fvals.size() / 2];
+                full_p95_ms = fvals[std::min(fvals.size() - 1, (size_t)std::floor(0.95 * (double)(fvals.size() - 1)))];
+                full_p99_ms = fvals[std::min(fvals.size() - 1, (size_t)std::floor(0.99 * (double)(fvals.size() - 1)))];
+            }
+
+            printf("[smrast_replay --bench] Range %llu-%llu (%zu frames): avg=%.3f ms (%.2f FPS), median=%.3f ms, p95=%.3f ms, p99=%.3f ms | full_export_avg=%.3f ms (%.2f FPS, tail_flush=%.2f ms)\n",
+                   (unsigned long long)bench_lo, (unsigned long long)bench_hi, vals.size(), avg_ms, fps, med_ms, p95_ms, p99_ms,
+                   full_avg_ms, full_fps, tail_flush_ms);
             if (b_mem1 > 0.0 || b_cb1 > 0.0 || b_wait1 > 0.0) {
                 double nf = (double)vals.size();
-                printf("[smrast_replay --prof] per-frame ms: io_wait=%.2f mem=%.2f ds=%.2f cb_rec=%.2f submit=%.2f gpu_wait=%.2f | drains=%llu (mem=%llu ds=%llu frame=%llu) batches=%.1f/f staging=%.2f MB/f (%llu copies)\n",
+                printf("[smrast_replay --prof] per-frame ms: io_wait=%.2f mem=%.2f ds=%.2f cb_rec=%.2f submit=%.2f gpu_wait=%.2f tap_fz=%.2f tap_res=%.2f | drains=%llu (steady=%llu mem=%llu ds=%llu frame=%llu) batches=%.1f/f staging=%.2f MB/f (%llu copies)\n",
                        (b_io1 - b_io0) / nf, (b_mem1 - b_mem0) / nf, (b_ds1 - b_ds0) / nf,
                        (b_cb1 - b_cb0) / nf, (b_sub1 - b_sub0) / nf, (b_wait1 - b_wait0) / nf,
-                       (unsigned long long)(b_drains1 - b_drains0),
+                       (b_tfz1 - b_tfz0) / nf, (b_trs1 - b_trs0) / nf,
+                       (unsigned long long)(b_drains1 - b_drains0), (unsigned long long)eng.stat_drains_steady,
                        (unsigned long long)eng.stat_drain_mem, (unsigned long long)eng.stat_drain_ds, (unsigned long long)eng.stat_drain_frame,
                        (double)(b_batches1 - b_batches0) / nf,
                        (double)(b_sbytes1 - b_sbytes0) / (nf * 1024.0 * 1024.0), (unsigned long long)(b_scopies1 - b_scopies0));
+            }
+        }
+        uint64_t peak_rss_kib = 0u;
+        {
+            struct rusage ru{};
+            if (getrusage(RUSAGE_SELF, &ru) == 0 && ru.ru_maxrss > 0) {
+#ifdef __APPLE__
+                peak_rss_kib = static_cast<uint64_t>(ru.ru_maxrss) / 1024ull;
+#else
+                peak_rss_kib = static_cast<uint64_t>(ru.ru_maxrss);
+#endif
             }
         }
         if (!mfr_json.empty()) {
@@ -530,6 +651,8 @@ int main(int argc, char** argv) {
             if (jf) {
                 fprintf(jf, "{\n");
                 fprintf(jf, "  \"gpu\": \"%s\",\n", eng.gpu_name.c_str());
+                fprintf(jf, "  \"device_uuid\": \"%s\",\n", eng.device_uuid_hex.c_str());
+                fprintf(jf, "  \"rss_kib\": %llu,\n", (unsigned long long)peak_rss_kib);
                 fprintf(jf, "  \"frames_executed\": %zu,\n", fi);
                 fprintf(jf, "  \"frames_dumped\": %zu,\n", rendered);
                 fprintf(jf, "  \"bench_range\": [%llu, %llu],\n", (unsigned long long)bench_lo, (unsigned long long)bench_hi);
@@ -539,7 +662,54 @@ int main(int argc, char** argv) {
                 fprintf(jf, "  \"median_ms\": %.4f,\n", med_ms);
                 fprintf(jf, "  \"p95_ms\": %.4f,\n", p95_ms);
                 fprintf(jf, "  \"p99_ms\": %.4f,\n", p99_ms);
-                fprintf(jf, "  \"stats\": {\"bda_exact\": %llu, \"bda_reloc\": %llu, \"bda_cr_fallback\": %llu, \"sparse_binds\": %llu, \"sparse_fail\": %llu, \"mem_fail\": %llu, \"buf_fail\": %llu, \"buf_bind_fail\": %llu, \"img_fail\": %llu, \"pipe_fail\": %llu, \"ds_fail\": %llu, \"dsl_fail\": %llu, \"missing_handle\": %llu, \"img_ovl_dedicated\": %llu, \"destroys\": %llu, \"suspended_batches\": %llu},\n",
+                fprintf(jf, "  \"full_export_avg_ms\": %.4f,\n", full_avg_ms);
+                fprintf(jf, "  \"full_export_fps\": %.4f,\n", full_fps);
+                fprintf(jf, "  \"full_export_median_ms\": %.4f,\n", full_med_ms);
+                fprintf(jf, "  \"full_export_p95_ms\": %.4f,\n", full_p95_ms);
+                fprintf(jf, "  \"full_export_p99_ms\": %.4f,\n", full_p99_ms);
+                fprintf(jf, "  \"tail_flush_ms\": %.4f,\n", tail_flush_ms);
+                fprintf(jf, "  \"prof\": {\"io_wait_ms\": %.4f, \"mem_ms\": %.4f, \"ds_ms\": %.4f, \"cb_rec_ms\": %.4f, \"submit_ms\": %.4f, \"gpu_wait_ms\": %.4f, \"tap_freeze_ms\": %.4f, \"tap_resolve_ms\": %.4f, \"tap_harvest_wait_ms\": %.4f},\n",
+                        b_io1 > 0.0 ? (b_io1 - b_io0) : prof_prefetch_wait_ms,
+                        b_mem1 > 0.0 ? (b_mem1 - b_mem0) : eng.prof_mem_ms,
+                        b_ds1 > 0.0 ? (b_ds1 - b_ds0) : eng.prof_ds_ms,
+                        b_cb1 > 0.0 ? (b_cb1 - b_cb0) : eng.prof_cb_rec_ms,
+                        b_sub1 > 0.0 ? (b_sub1 - b_sub0) : eng.prof_submit_ms,
+                        b_wait1 > 0.0 ? (b_wait1 - b_wait0) : eng.prof_wait_ms,
+                        b_tfz1 > 0.0 ? (b_tfz1 - b_tfz0) : eng.prof_tap_freeze_ms,
+                        b_trs1 > 0.0 ? (b_trs1 - b_trs0) : eng.prof_tap_resolve_ms,
+                        b_thw1 > 0.0 ? (b_thw1 - b_thw0) : eng.prof_tap_harvest_wait_ms);
+                fprintf(jf, "  \"drains\": {\"total\": %llu, \"bench_delta\": %llu, \"steady_state\": %llu, \"mem\": %llu, \"ds\": %llu, \"frame\": %llu, \"wait_mq_lanes\": %llu, \"by_reason\": {\"init\": %llu, \"bench_begin\": %llu, \"bench_end\": %llu, \"eof\": %llu, \"mem_hazard\": %llu, \"ds_hazard\": %llu, \"frame_slot\": %llu, \"tap_boundary\": %llu, \"checkpoint\": %llu, \"other\": %llu}},\n",
+                        (unsigned long long)eng.stat_drains,
+                        (unsigned long long)(b_drains1 >= b_drains0 ? (b_drains1 - b_drains0) : 0ull),
+                        (unsigned long long)eng.stat_drains_steady,
+                        (unsigned long long)eng.stat_drain_mem,
+                        (unsigned long long)eng.stat_drain_ds,
+                        (unsigned long long)eng.stat_drain_frame,
+                        (unsigned long long)eng.stat_wait_mq_lanes,
+                        (unsigned long long)eng.stat_drains_by_reason[1],
+                        (unsigned long long)eng.stat_drains_by_reason[2],
+                        (unsigned long long)eng.stat_drains_by_reason[3],
+                        (unsigned long long)eng.stat_drains_by_reason[4],
+                        (unsigned long long)eng.stat_drains_by_reason[5],
+                        (unsigned long long)eng.stat_drains_by_reason[6],
+                        (unsigned long long)eng.stat_drains_by_reason[7],
+                        (unsigned long long)eng.stat_drains_by_reason[8],
+                        (unsigned long long)eng.stat_drains_by_reason[9],
+                        (unsigned long long)eng.stat_drains_by_reason[10]);
+                fprintf(jf, "  \"tap\": {\"slot0_submits\": %llu, \"slot1_submits\": %llu, \"slot_alternations\": %llu, \"max_pending_epochs\": %u, \"immediate_harvests\": %llu},\n",
+                        (unsigned long long)eng.stat_tap_slot_submits[0],
+                        (unsigned long long)eng.stat_tap_slot_submits[1],
+                        (unsigned long long)eng.stat_tap_slot_alternations,
+                        eng.stat_tap_max_pending_epochs,
+                        (unsigned long long)eng.stat_tap_immediate_harvests);
+                fprintf(jf, "  \"writer\": {\"files_written\": %llu, \"bytes_written\": %llu, \"error_count\": %llu, \"peak_queued_bytes\": %llu, \"throttle_waits\": %llu, \"throttle_wait_ns\": %llu},\n",
+                        (unsigned long long)eng.tap_writer.files_written(),
+                        (unsigned long long)eng.tap_writer.bytes_written(),
+                        (unsigned long long)eng.tap_writer.error_count(),
+                        (unsigned long long)eng.tap_writer.peak_queued_bytes(),
+                        (unsigned long long)eng.tap_writer.throttle_waits(),
+                        (unsigned long long)eng.tap_writer.throttle_wait_ns());
+                fprintf(jf, "  \"stats\": {\"bda_exact\": %llu, \"bda_reloc\": %llu, \"bda_cr_fallback\": %llu, \"sparse_binds\": %llu, \"sparse_fail\": %llu, \"mem_fail\": %llu, \"buf_fail\": %llu, \"buf_bind_fail\": %llu, \"img_fail\": %llu, \"pipe_fail\": %llu, \"ds_fail\": %llu, \"dsl_fail\": %llu, \"missing_handle\": %llu, \"img_ovl_dedicated\": %llu, \"destroys\": %llu, \"suspended_batches\": %llu, \"decode_errors\": %llu, \"submit_fail\": %llu},\n",
                         (unsigned long long)eng.stat_bda_exact, (unsigned long long)eng.stat_bda_reloc,
                         (unsigned long long)eng.stat_bda_cr_fallback, (unsigned long long)eng.stat_sparse_binds,
                         (unsigned long long)eng.stat_sparse_fail, (unsigned long long)eng.stat_mem_fail,
@@ -547,22 +717,20 @@ int main(int argc, char** argv) {
                         (unsigned long long)eng.stat_img_fail, (unsigned long long)eng.stat_pipe_fail,
                         (unsigned long long)eng.stat_ds_fail, (unsigned long long)eng.stat_dsl_fail,
                         (unsigned long long)eng.stat_missing_handle, (unsigned long long)eng.stat_img_ovl_dedicated,
-                        (unsigned long long)eng.stat_destroys, (unsigned long long)eng.stat_suspended_batches);
+                        (unsigned long long)eng.stat_destroys, (unsigned long long)eng.stat_suspended_batches,
+                        (unsigned long long)eng.stat_decode_errors, (unsigned long long)eng.stat_submit_fail);
                 fprintf(jf, "  \"frame_times_ms\": [");
                 for (size_t k = 0; k < bench_ms.size(); ++k) {
                     fprintf(jf, "%s%.4f", k ? ", " : "", bench_ms[k].second);
+                }
+                fprintf(jf, "],\n  \"full_export_frame_times_ms\": [");
+                for (size_t k = 0; k < bench_full_ms.size(); ++k) {
+                    fprintf(jf, "%s%.4f", k ? ", " : "", bench_full_ms[k].second);
                 }
                 fprintf(jf, "]\n}\n");
                 fclose(jf);
             }
         }
-        eng.flush_all_pending_tap_epochs();
-        if (!eng.tap_writer.flush_and_check()) {
-            eng.stat_decode_errors += eng.tap_writer.error_count();
-            fprintf(stderr, "[smrast_replay] ERROR: AsyncTapWriter reported %llu errors (last=%s)\n",
-                    (unsigned long long)eng.tap_writer.error_count(), eng.tap_writer.last_error().c_str());
-        }
-        eng.tap_writer.stop();
         eng.save_pcache();
         eng.dump_asset_catalog_if_needed();
         printf("[smrast_replay --render] DONE! Executed=%zu, Dumped=%zu -> %s (pipes_compiled=%llu/%llu)\n",

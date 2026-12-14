@@ -228,6 +228,7 @@ struct WwSlab {
     uint32_t* dirty_list = nullptr;           // pre-allocated list of dirtied page indices
     std::atomic<uint32_t> dirty_cnt{0u};
     std::atomic<uint32_t> overflow{0u};
+    std::atomic<uint64_t> fault_gen{0u};      // R3-03: monotonic seq_cst fault generation (reentrant-safe)
     std::atomic<uint64_t> fault_hits{0u};
     std::atomic<uint64_t> spin_fallbacks{0u}; // bounded-spin / reentrant fallbacks (0 deadlocks)
 };

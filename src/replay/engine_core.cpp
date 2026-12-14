@@ -600,7 +600,10 @@ void VkReplayEngine::reap_mq_slot(uint8_t lane) {
         mq_free[lane].push_back(std::move(front));
         mq_inflight[lane].pop_front();
     }
-    if (advanced) hazard_tracker.retire_completed(lane_completed_val);
+    if (advanced) {
+        hazard_tracker.retire_completed(lane_completed_val);
+        if (!has_gpu_work_inflight()) bound_non_uab_ds.clear();
+    }
 }
 
 VkResult VkReplayEngine::submit_aux_cb_wait(VkQueue target_q) {
@@ -656,6 +659,7 @@ VkReplayEngine::MqExecSlot VkReplayEngine::acquire_mq_slot(uint8_t lane, size_t 
 }
 
 VkResult VkReplayEngine::wait_resolved_mq_lanes() {
+    stat_wait_mq_lanes++;
     if (device_lost) return VK_ERROR_DEVICE_LOST;
     auto wt0 = std::chrono::steady_clock::now();
     VkResult wr = VK_SUCCESS;
@@ -848,6 +852,7 @@ void VkReplayEngine::retire_slot(size_t s) {
     sl.staging_start = 0;
     sl.staging_end = 0;
     if (!sl.destroys.empty()) exec_destroys(sl.destroys);
+    if (!has_gpu_work_inflight()) bound_non_uab_ds.clear();
 }
 
 void VkReplayEngine::begin_frame() {
@@ -1011,8 +1016,17 @@ void VkReplayEngine::submit_current_batch(bool with_fence) {
     }
 }
 
-bool VkReplayEngine::drain_all_gpu() {
+bool VkReplayEngine::drain_all_gpu(DrainReason reason) {
     stat_drains++;
+    const size_t ridx = static_cast<size_t>(reason);
+    if (ridx < 11u) stat_drains_by_reason[ridx]++;
+    const bool is_boundary = (reason == DrainReason::InitBoundary ||
+                              reason == DrainReason::BenchBegin ||
+                              reason == DrainReason::BenchEnd ||
+                              reason == DrainReason::Eof);
+    if (in_steady_state && !is_boundary) {
+        stat_drains_steady++;
+    }
     if (sync_mode) {
         flush_pending_cbs();
         bound_non_uab_ds.clear();
@@ -1126,7 +1140,7 @@ bool VkReplayEngine::drain_all_gpu() {
 
 void VkReplayEngine::flush_pending_cbs() {
     if (!sync_mode) {
-        drain_all_gpu();
+        drain_all_gpu(DrainReason::MemHazard);
         return;
     }
     if (cb_used == 0) return;
@@ -1218,7 +1232,7 @@ void VkReplayEngine::apply_host_mem_write(uint64_t mid, uint64_t off, const uint
             flush_mq_uploads();
             wait_resolved_mq_lanes();
         } else if (no_staging && !sync_mode && has_gpu_work_inflight()) {
-            drain_all_gpu();
+            drain_all_gpu(DrainReason::MemHazard);
         }
         if (bda_reloc.has_any()) {
             std::vector<uint8_t> tmp(src, src + len);
@@ -1294,7 +1308,7 @@ void VkReplayEngine::apply_host_mem_write(uint64_t mid, uint64_t off, const uint
                 (unsigned long long)stat_drain_mem, (unsigned long long)mid, (unsigned long long)off, len,
                 (void*)alias, (unsigned long long)(mem_sizes.count(mid) ? mem_sizes[mid] : 0ull));
     }
-    drain_all_gpu();
+    drain_all_gpu(DrainReason::MemHazard);
     if (bda_reloc.has_any()) {
         std::vector<uint8_t> tmp(src, src + len);
         relocate_bda_bytes(tmp.data(), len);
@@ -2104,17 +2118,18 @@ bool VkReplayEngine::export_gop_checkpoint(const std::string& path, uint64_t fid
     ReplayCheckpoint ckpt{};
     ckpt.frame_id = fid;
     ckpt.generation = 2u;
-    ckpt.trace_digest_sha256 = active_trace_dir;
+    ckpt.trace_digest_sha256 = !trace_content_sha256.empty() ? trace_content_sha256 : active_trace_dir;
     ckpt.backend_fingerprint = active_device_name;
 
     if (init_watermark_recorded) {
-        uint64_t delta = 0u;
+        uint64_t delta = post_init_lifecycle_ops;
         auto diff = [](size_t a, size_t b) -> uint64_t { return (a > b) ? (a - b) : (b - a); };
-        delta += diff(mems.size(), init_watermark_mems);
-        delta += diff(bufs.size(), init_watermark_bufs);
-        delta += diff(imgs.size(), init_watermark_imgs);
-        delta += diff(pipes.size(), init_watermark_pipes);
-        delta += diff(dss.size(), init_watermark_dss);
+        const uint64_t wm_diff = diff(mems.size(), init_watermark_mems)
+                               + diff(bufs.size(), init_watermark_bufs)
+                               + diff(imgs.size(), init_watermark_imgs)
+                               + diff(pipes.size(), init_watermark_pipes)
+                               + diff(dss.size(), init_watermark_dss);
+        if (wm_diff > delta) delta = wm_diff;
         ckpt.post_init_object_count = delta;
         ckpt.has_post_init_dynamic_objects = (delta > 0u);
     }
@@ -2173,21 +2188,41 @@ bool VkReplayEngine::restore_gop_checkpoint(const std::string& path, uint64_t& o
                                             bool allow_partial_checkpoint) {
     ReplayCheckpoint ckpt{};
     if (!load_replay_checkpoint(path, ckpt, err_out)) return false;
-    if (ckpt.has_post_init_dynamic_objects && !allow_partial_checkpoint) {
+    // R3-17: Verify trace content digest BEFORE restoring so cross-trace checkpoints (e.g. Paris -> Iga) fail closed!
+    if (!trace_content_sha256.empty() && !ckpt.trace_digest_sha256.empty() &&
+        ckpt.trace_digest_sha256 != trace_content_sha256) {
         if (err_out) {
-            *err_out = "checkpoint at fid=" + std::to_string(ckpt.frame_id) +
-                       " has " + std::to_string(ckpt.post_init_object_count) +
-                       " post-init dynamic Vulkan objects not present in init.smcl; "
-                       "refusing partial restore (pass --allow-partial-checkpoint to override)";
+            *err_out = "checkpoint trace_digest mismatch (ckpt=" + ckpt.trace_digest_sha256 +
+                       " current=" + trace_content_sha256 + "); refusing cross-trace restore";
         }
         return false;
+    }
+    if ((ckpt.version < 2u || ckpt.has_post_init_dynamic_objects) && !allow_partial_checkpoint) {
+        if (err_out) {
+            *err_out = "checkpoint at fid=" + std::to_string(ckpt.frame_id) +
+                       " (v" + std::to_string(ckpt.version) + ", post_init_ops=" +
+                       std::to_string(ckpt.post_init_object_count) +
+                       ") cannot safely skip post-init Vulkan object creation; "
+                       "refusing partial restore (replay from init.smcl or pass --allow-partial-checkpoint)";
+        }
+        return false;
+    }
+    // Verify EVERY checkpoint memory ID exists in the restored live registry before mutating state!
+    for (const auto& ent : ckpt.memories) {
+        if (!ent.bytes.empty() && !mems.count(ent.mem_id)) {
+            if (err_out) {
+                *err_out = "checkpoint references missing mem_id=" + std::to_string(ent.mem_id) +
+                           " not created by init.smcl; refusing incomplete restore";
+            }
+            return false;
+        }
     }
     if (!drain_all_gpu()) {
         if (err_out) *err_out = "drain_all_gpu failed before checkpoint restore";
         return false;
     }
     for (const auto& ent : ckpt.memories) {
-        if (!ent.bytes.empty() && mems.count(ent.mem_id)) {
+        if (!ent.bytes.empty()) {
             apply_host_mem_write(ent.mem_id, 0u, ent.bytes.data(), ent.bytes.size());
         }
     }

@@ -1018,8 +1018,10 @@ bool VkReplayEngine::harvest_pending_tap_epoch(uint32_t slot) {
             sync_faulted = true;
             return false;
         }
+        const auto hwt0 = std::chrono::steady_clock::now();
         VkSemaphoreWaitInfo swi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &upload_sem, &ep.wait_sem_val};
         VkResult wr = WaitSemaphores(dev, &swi, 30000000000ull);
+        prof_tap_harvest_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - hwt0).count();
         if (wr != VK_SUCCESS) {
             // Quarantine slot permanently: NEVER clear ep.pending or reuse/destroy rb_ring[slot]!
             ep.state = smrast::tap::TapEpochState::FaultedLeaked;
@@ -1104,6 +1106,7 @@ bool VkReplayEngine::harvest_pending_tap_epoch(uint32_t slot) {
     // Section 5.2 (v2:309): Resolve pixels strictly against epoch-frozen snapshots captured at submit time!
     // Never touch live mutable engine maps (img_metas / ds_img_views / view_to_img_id / img_asset_tag)
     // that frame N+1 may have already updated or destroyed.
+    const auto rt0 = std::chrono::steady_clock::now();
     std::vector<uint64_t> pixel_asset_hashes;
     std::vector<uint8_t> pixel_prov_u8;
     std::vector<uint32_t> pixel_asset_ids;
@@ -1119,6 +1122,7 @@ bool VkReplayEngine::harvest_pending_tap_epoch(uint32_t slot) {
         ep.ds_snaps.empty() ? nullptr : &ep.ds_snaps,
         ep.frozen_img_asset_tag.empty() ? nullptr : &ep.frozen_img_asset_tag,
         &pixel_group_ids);
+    prof_tap_resolve_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rt0).count();
 
     smrast::tap::TapBundleEmitInput bin{};
     bin.out_dir = ep.tap_dir;
@@ -1204,7 +1208,7 @@ void VkReplayEngine::tap_begin_frame(uint64_t fid, bool want_tap) {
         flush_mq_uploads();
         if (tap_frame.active) (void)wait_resolved_mq_lanes();
     } else {
-        drain_all_gpu();
+        drain_all_gpu(DrainReason::TapBoundary);
     }
     tap_frame.reset_frame(fid);
     if (tap_cfg.asset_mrt_enabled) taint_begin_frame();
@@ -1886,6 +1890,7 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
             // Section 5.2 (v2:309-310): Freeze ONLY the referenced binding subgraph for this epoch
             // and run Weta Manuka batch resolve-then-scatter against frozen USD ResolverContext!
             {
+                const auto fzt0 = std::chrono::steady_clock::now();
                 std::unordered_set<uint64_t> ref_views;
                 std::unordered_set<uint64_t> ref_imgs;
                 for (const auto& dm : ep.draws) {
@@ -1896,14 +1901,18 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
                         if (dit != ds_img_views.end()) {
                             ep.frozen_ds_img_views.emplace(dsid, dit->second);
                             for (const auto& bkv : dit->second) {
-                                if (bkv.second) ref_views.insert(bkv.second);
+                                for (uint64_t vid : bkv.second) {
+                                    if (vid) ref_views.insert(vid);
+                                }
                             }
                         }
                     }
                 }
                 for (const auto& dskv : ep.ds_snaps) {
                     for (const auto& bkv : dskv.second) {
-                        if (bkv.second) ref_views.insert(bkv.second);
+                        for (uint64_t vid : bkv.second) {
+                            if (vid) ref_views.insert(vid);
+                        }
                     }
                 }
                 for (uint64_t vid : ref_views) {
@@ -1937,7 +1946,7 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
                     if (tagit != img_asset_tag.end()) ep.frozen_img_asset_tag[iid_ref] = tagit->second;
                     if (use_manuka && chash != 0ull) {
                         const uint64_t cver = (mit != img_metas.end()) ? static_cast<uint64_t>(mit->second.write_ops) : 0ull;
-                        uint32_t bslot = batch_resolver.intern_binding({iid_ref, cver, chash, static_cast<uint8_t>(SM_ASSET_FP_TEX_MIP_V2)});
+                        uint32_t bslot = batch_resolver.intern_binding({iid_ref, cver, chash, static_cast<uint8_t>(SmAssetFingerprintKind::TexMipV2)});
                         img_slots.emplace_back(iid_ref, bslot);
                     }
                 }
@@ -1959,7 +1968,15 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
                         }
                     }
                 }
+                prof_tap_freeze_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - fzt0).count();
             }
+
+            const uint32_t sub_slot = rb_ring_idx & 1u;
+            stat_tap_slot_submits[sub_slot]++;
+            if (tap_last_submit_slot >= 0 && tap_last_submit_slot != static_cast<int32_t>(sub_slot)) {
+                stat_tap_slot_alternations++;
+            }
+            tap_last_submit_slot = static_cast<int32_t>(sub_slot);
 
             if (seen_mq && !schedule_single_queue && WaitSemaphores && upload_sem) {
                 auto ticket = submit_mq_upload_cmd(record_asset_rb, /*wait_all_lanes=*/true);
@@ -1967,6 +1984,9 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
                     ep.wait_sem_val = *ticket;
                     ep.pending = true;
                     ep.state = smrast::tap::TapEpochState::Submitted;
+                    const uint32_t pend_now = (pending_tap_epochs[0].pending ? 1u : 0u) +
+                                              (pending_tap_epochs[1].pending ? 1u : 0u);
+                    if (pend_now > stat_tap_max_pending_epochs) stat_tap_max_pending_epochs = pend_now;
                 } else {
                     ep.pending = false;
                     ep.state = smrast::tap::TapEpochState::Free;
@@ -1984,6 +2004,10 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
                     ep.wait_sem_val = 0ull;
                     ep.pending = true;
                     ep.state = smrast::tap::TapEpochState::Submitted;
+                    const uint32_t pend_now = (pending_tap_epochs[0].pending ? 1u : 0u) +
+                                              (pending_tap_epochs[1].pending ? 1u : 0u);
+                    if (pend_now > stat_tap_max_pending_epochs) stat_tap_max_pending_epochs = pend_now;
+                    stat_tap_immediate_harvests++;
                     harvest_pending_tap_epoch(rb_ring_idx);
                 }
             }

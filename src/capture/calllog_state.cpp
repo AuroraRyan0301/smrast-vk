@@ -92,6 +92,13 @@ void sm_calllog_init_env() {
 
     std::string idx_path = g_cl.dir + "/index.jsonl";
     g_cl.index_f = fopen(idx_path.c_str(), "a");
+    if (!g_cl.index_f) {
+        fprintf(stderr, "[SmCallLog] ERROR: failed opening capture index %s: %s\n",
+                idx_path.c_str(), strerror(errno));
+        g_cl.capture_errors.fetch_add(1u, std::memory_order_release);
+        g_cl.session_state.store(static_cast<uint8_t>(SmCaptureSessionState::Failed), std::memory_order_release);
+        return;
+    }
     if (const char* a = getenv("SMRAST_CALLLOG_AUTO"); a && atoi(a) != 0) g_cl.recording = true;
     g_cl.scanner.start();
     g_cl.e_stop = false;
@@ -194,7 +201,15 @@ void sm_calllog_shutdown() {
     }
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     std::lock_guard<std::mutex> ilk(g_cl.index_mtx);
-    if (g_cl.index_f) { fflush(g_cl.index_f); fclose(g_cl.index_f); g_cl.index_f = nullptr; }
+    if (g_cl.index_f) {
+        if (fflush(g_cl.index_f) != 0 || ferror(g_cl.index_f) != 0) {
+            g_cl.capture_errors.fetch_add(1u, std::memory_order_release);
+        }
+        if (fclose(g_cl.index_f) != 0) {
+            g_cl.capture_errors.fetch_add(1u, std::memory_order_release);
+        }
+        g_cl.index_f = nullptr;
+    }
     const bool any_err = (g_cl.capture_errors.load(std::memory_order_acquire) > 0u);
     if (any_err && !g_cl.dir.empty()) {
         std::string idx_path = g_cl.dir + "/index.jsonl";

@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
@@ -127,7 +129,7 @@ void AsyncTapWriter::start(size_t max_queued_bytes) {
 
 size_t AsyncTapWriter::queued_bytes() const noexcept {
     std::lock_guard<std::mutex> lk(mtx_);
-    return queued_bytes_;
+    return queued_bytes_ + in_flight_bytes_;
 }
 
 void AsyncTapWriter::stop() {
@@ -179,17 +181,23 @@ void AsyncTapWriter::enqueue_job(Job&& job) {
         return;
     }
     const size_t sz = job.accounted_bytes;
-    if (!stop_requested_ && !queue_.empty() && (queued_bytes_ + sz > max_queued_bytes_)) {
+    auto total_resident = [&]() noexcept { return queued_bytes_ + in_flight_bytes_; };
+    if (!stop_requested_ && total_resident() > 0u && (total_resident() + sz > max_queued_bytes_)) {
         throttle_waits_.fetch_add(1u, std::memory_order_relaxed);
+        const auto tw0 = std::chrono::steady_clock::now();
+        cv_space_.wait(lk, [&]() {
+            return stop_requested_ || total_resident() == 0u || (total_resident() + sz <= max_queued_bytes_);
+        });
+        const auto tw_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - tw0).count();
+        if (tw_ns > 0) throttle_wait_ns_.fetch_add(static_cast<uint64_t>(tw_ns), std::memory_order_relaxed);
     }
-    cv_space_.wait(lk, [&]() {
-        return stop_requested_ || queue_.empty() || (queued_bytes_ + sz <= max_queued_bytes_);
-    });
     if (stop_requested_) return;
     queued_bytes_ += sz;
+    const uint64_t resident_now = static_cast<uint64_t>(queued_bytes_ + in_flight_bytes_);
     uint64_t cur_peak = peak_queued_bytes_.load(std::memory_order_relaxed);
-    while (queued_bytes_ > cur_peak &&
-           !peak_queued_bytes_.compare_exchange_weak(cur_peak, queued_bytes_, std::memory_order_relaxed)) {
+    while (resident_now > cur_peak &&
+           !peak_queued_bytes_.compare_exchange_weak(cur_peak, resident_now, std::memory_order_relaxed)) {
     }
     queue_.push_back(std::move(job));
     lk.unlock();
@@ -234,6 +242,20 @@ AsyncTapWriter::Job AsyncTapWriter::make_prov_ppm_job(std::string path, uint32_t
     j.h = h;
     j.accounted_bytes = prov.size() + 64u;
     j.payload = std::move(prov);
+    return j;
+}
+
+AsyncTapWriter::Job AsyncTapWriter::make_encode_exr_job(std::string path, std::vector<ExrPart> parts) {
+    Job j{};
+    j.kind = JobKind::EncodeExr;
+    j.path = std::move(path);
+    size_t total = 256u;
+    for (const auto& p : parts) {
+        for (const auto& c : p.channels) total += c.data.size();
+        for (const auto& kv : p.string_attrs) total += kv.first.size() + kv.second.size();
+    }
+    j.accounted_bytes = total;
+    j.exr_parts = std::move(parts);
     return j;
 }
 
@@ -384,34 +406,124 @@ bool AsyncTapWriter::execute_job(const Job& job, uint64_t& seq, std::string& err
             bytes_out = (size_t)hlen + rgb.size();
             return true;
         }
+        case JobKind::EncodeExr: {
+            std::vector<uint8_t> exr_bytes;
+            if (!encode_exr_multipart(job.exr_parts, exr_bytes, &err_out)) {
+                return false;
+            }
+            if (!write_file_atomic(job.path, exr_bytes.data(), exr_bytes.size(), nullptr, 0u, ++seq, err_out)) {
+                return false;
+            }
+            files_out = 1u;
+            bytes_out = exr_bytes.size();
+            return true;
+        }
         case JobKind::FrameTransaction: {
-            // Two-phase frame commit: write/rename all data planes first; on ANY failure,
-            // unlink every plane written by this transaction and NEVER publish manifest.json.
-            std::vector<std::string> committed_paths;
-            committed_paths.reserve(job.tx_planes.size());
-            uint64_t total_f = 0u, total_b = 0u;
-            for (const auto& pj : job.tx_planes) {
+            // R3-09: Non-destructive two-phase commit:
+            // Phase 1: Stage EVERY plane & commit file into unique .tmp files first (ZERO mutation of existing files!).
+            // Phase 2: Back up any pre-existing target file to .bak before renaming staged .tmp -> final path.
+            // On ANY failure in Phase 1 or Phase 2, restore every .bak back to its original path and unlink ONLY
+            // newly created targets/temps — guaranteeing previously committed frames are NEVER corrupted or deleted!
+            struct StagedItem {
+                std::string tmp_path;
+                std::string final_path;
+                std::string bak_path;
+                bool had_existing = false;
+                bool renamed_to_final = false;
+                uint64_t bytes = 0u;
+            };
+            std::vector<StagedItem> staged;
+            staged.reserve(job.tx_planes.size() + job.tx_commit.size());
+
+            auto cleanup_phase1 = [&]() {
+                for (const auto& st : staged) {
+                    if (!st.tmp_path.empty()) std::remove(st.tmp_path.c_str());
+                }
+            };
+
+            auto stage_one = [&](const Job& sub) -> bool {
+                char suffix[64];
+                std::snprintf(suffix, sizeof(suffix), ".txstage.%d.%llu", (int)getpid(), (unsigned long long)(++seq));
+                Job staged_sub = sub;
+                staged_sub.path = sub.path + suffix;
                 uint64_t pf = 0u, pb = 0u;
-                if (!execute_job(pj, seq, err_out, pf, pb)) {
-                    for (const auto& cp : committed_paths) std::remove(cp.c_str());
-                    err_out = "FrameTransaction aborted (rolled back " + std::to_string(committed_paths.size()) +
-                              " planes, manifest withheld): " + err_out;
+                if (!execute_job(staged_sub, seq, err_out, pf, pb)) {
+                    std::remove(staged_sub.path.c_str());
                     return false;
                 }
-                committed_paths.push_back(pj.path);
-                total_f += pf;
-                total_b += pb;
+                StagedItem it{};
+                it.tmp_path = std::move(staged_sub.path);
+                it.final_path = sub.path;
+                it.bytes = pb;
+                staged.push_back(std::move(it));
+                return true;
+            };
+
+            for (const auto& pj : job.tx_planes) {
+                if (!stage_one(pj)) {
+                    cleanup_phase1();
+                    err_out = "FrameTransaction stage failed (prior committed files untouched, manifest withheld): " + err_out;
+                    return false;
+                }
             }
             for (const auto& cj : job.tx_commit) {
-                uint64_t cf = 0u, cb = 0u;
-                if (!execute_job(cj, seq, err_out, cf, cb)) {
-                    for (const auto& cp : committed_paths) std::remove(cp.c_str());
-                    err_out = "FrameTransaction commit failed (rolled back " + std::to_string(committed_paths.size()) +
-                              " planes): " + err_out;
+                if (!stage_one(cj)) {
+                    cleanup_phase1();
+                    err_out = "FrameTransaction commit-stage failed (prior committed files untouched): " + err_out;
                     return false;
                 }
-                total_f += cf;
-                total_b += cb;
+            }
+
+            // Phase 2: Atomic swap with full rollback backup for pre-existing regular files
+            uint64_t total_f = 0u, total_b = 0u;
+            bool phase2_ok = true;
+            for (auto& st : staged) {
+                struct stat sb{};
+                if (lstat(st.final_path.c_str(), &sb) == 0) {
+                    if (S_ISDIR(sb.st_mode)) {
+                        err_out = "commit target is a directory (" + st.final_path + "): Is a directory";
+                        phase2_ok = false;
+                        break;
+                    }
+                    char bsuf[64];
+                    std::snprintf(bsuf, sizeof(bsuf), ".txbak.%d.%llu", (int)getpid(), (unsigned long long)(++seq));
+                    st.bak_path = st.final_path + bsuf;
+                    if (std::rename(st.final_path.c_str(), st.bak_path.c_str()) == 0) {
+                        st.had_existing = true;
+                    } else {
+                        err_out = "backup rename(" + st.final_path + " -> " + st.bak_path + ") failed: " + std::strerror(errno);
+                        phase2_ok = false;
+                        break;
+                    }
+                }
+                if (std::rename(st.tmp_path.c_str(), st.final_path.c_str()) != 0) {
+                    err_out = "commit rename(" + st.tmp_path + " -> " + st.final_path + ") failed: " + std::strerror(errno);
+                    phase2_ok = false;
+                    break;
+                }
+                st.renamed_to_final = true;
+                total_f++;
+                total_b += st.bytes;
+            }
+
+            if (!phase2_ok) {
+                // Rollback: undo any new files and restore ALL backed-up prior files intact!
+                for (auto it = staged.rbegin(); it != staged.rend(); ++it) {
+                    if (it->renamed_to_final) std::remove(it->final_path.c_str());
+                    if (it->had_existing && !it->bak_path.empty()) {
+                        (void)std::rename(it->bak_path.c_str(), it->final_path.c_str());
+                    }
+                    if (!it->renamed_to_final && !it->tmp_path.empty()) {
+                        std::remove(it->tmp_path.c_str());
+                    }
+                }
+                err_out = "FrameTransaction aborted (prior generation restored, manifest withheld): " + err_out;
+                return false;
+            }
+
+            // Phase 2 succeeded: unlink backup copies of previous generation
+            for (const auto& st : staged) {
+                if (st.had_existing && !st.bak_path.empty()) std::remove(st.bak_path.c_str());
             }
             files_out = total_f;
             bytes_out = total_b;
@@ -436,9 +548,9 @@ void AsyncTapWriter::worker_loop() {
             queue_.pop_front();
             if (queued_bytes_ >= job.accounted_bytes) queued_bytes_ -= job.accounted_bytes;
             else queued_bytes_ = 0u;
+            in_flight_bytes_ += job.accounted_bytes;
             in_flight_++;
         }
-        cv_space_.notify_one();
 
         std::string err;
         uint64_t fw = 0, bw = 0;
@@ -457,11 +569,14 @@ void AsyncTapWriter::worker_loop() {
 
         {
             std::lock_guard<std::mutex> lk(mtx_);
+            if (in_flight_bytes_ >= job.accounted_bytes) in_flight_bytes_ -= job.accounted_bytes;
+            else in_flight_bytes_ = 0u;
             in_flight_--;
             if (queue_.empty() && in_flight_ == 0u) {
                 cv_drained_.notify_all();
             }
         }
+        cv_space_.notify_one();
     }
 }
 

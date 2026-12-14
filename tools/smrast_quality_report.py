@@ -132,12 +132,89 @@ _FMT_BPP = {
 }
 
 
+_FMT_VK = {
+    "VK_FORMAT_R8_UINT": 13,
+    "VK_FORMAT_R32_UINT": 98,
+    "VK_FORMAT_R32_SFLOAT": 100,
+    "VK_FORMAT_R64_UINT": 110,
+}
+
+
+def _verify_exr_file(fp: Path) -> str | None:
+    """Fail-closed structural OpenEXR 2.0+ multi-part header & chunk-table verifier (R3-10)."""
+    data = fp.read_bytes()
+    n = len(data)
+    if n < 16:
+        return f"truncated EXR ({n}B)"
+    magic, ver_flags = struct.unpack_from("<II", data, 0)
+    if magic != 20000630:
+        return f"invalid OpenEXR magic 0x{magic:08x}"
+    ver = ver_flags & 0xFF
+    is_mp = (ver_flags & 0x1000) != 0
+    if ver != 2 or not is_mp:
+        return f"expected OpenEXR v2 multi-part (ver={ver}, mp={is_mp})"
+    pos = 8
+    chunk_counts: list[int] = []
+    while pos < n:
+        if data[pos] == 0:
+            pos += 1
+            break
+        ccnt = 0
+        ph = 0
+        while pos < n:
+            if data[pos] == 0:
+                pos += 1
+                break
+            z1 = data.find(b"\x00", pos)
+            if z1 < 0:
+                return "truncated EXR attr name"
+            aname = data[pos:z1].decode("utf-8", errors="replace")
+            pos = z1 + 1
+            z2 = data.find(b"\x00", pos)
+            if z2 < 0:
+                return "truncated EXR attr type"
+            atype = data[pos:z2].decode("utf-8", errors="replace")
+            pos = z2 + 1
+            if pos + 4 > n:
+                return "truncated EXR attr size"
+            (asz,) = struct.unpack_from("<i", data, pos)
+            pos += 4
+            if asz < 0 or pos + asz > n:
+                return f"EXR attr {aname} out of bounds ({asz})"
+            if aname == "chunkCount" and atype == "int" and asz == 4:
+                (ccnt,) = struct.unpack_from("<i", data, pos)
+            elif aname == "dataWindow" and atype == "box2i" and asz == 16:
+                x0, y0, x1, y1 = struct.unpack_from("<iiii", data, pos)
+                if x1 < x0 or y1 < y0:
+                    return "invalid EXR dataWindow"
+                ph = y1 - y0 + 1
+            pos += asz
+        if ph <= 0:
+            return "incomplete EXR part header"
+        chunk_counts.append(ccnt if ccnt > 0 else ph)
+    if not chunk_counts:
+        return "EXR has zero parts"
+    for pi, cc in enumerate(chunk_counts):
+        for _ in range(cc):
+            if pos + 8 > n:
+                return "truncated EXR chunk offset table"
+            (off,) = struct.unpack_from("<Q", data, pos)
+            pos += 8
+            if off + 12 > n:
+                return "EXR chunk offset out of bounds"
+            pnum, _y, dsz = struct.unpack_from("<iii", data, off)
+            if pnum != pi or dsz < 0 or off + 12 + dsz > n:
+                return "corrupt EXR chunk header/payload"
+    return None
+
+
 def validate_manifest_planes(mp: Path, data: dict[str, Any]) -> list[str]:
-    """Fail-closed validation that every plane declared in manifest.json exists on disk with valid SMTAP01 header & size."""
+    """Fail-closed validation that every plane declared in manifest.json exists on disk with valid header & payload (R3-10)."""
     errs: list[str] = []
     planes = data.get("planes", [])
     if not isinstance(planes, list) or len(planes) == 0:
         return [f"{mp}: manifest declares zero planes"]
+    man_fid = int(data.get("frame_id", -1))
     res = data.get("resolution", [0, 0])
     man_w = int(res[0]) if isinstance(res, list) and len(res) >= 2 else 0
     man_h = int(res[1]) if isinstance(res, list) and len(res) >= 2 else 0
@@ -161,9 +238,16 @@ def validate_manifest_planes(mp: Path, data: dict[str, Any]) -> list[str]:
                 continue
             with fp.open("rb") as f:
                 hdr = f.read(40)
-            magic, _fid, _rp, _att, hw, hh, _vkf, bpp = struct.unpack("<QQIIIIII", hdr)
+            magic, fid, _rp, _att, hw, hh, vkf, bpp = struct.unpack("<QQIIIIII", hdr)
             if magic != SMTAP01_MAGIC:
                 errs.append(f"{mp}: invalid SMTAP01 magic in {rel} (0x{magic:016x})")
+                continue
+            if man_fid >= 0 and fid != man_fid:
+                errs.append(f"{mp}: SMTAP01 frame_id mismatch in {rel}: hdr={fid} manifest={man_fid}")
+                continue
+            exp_vkf = _FMT_VK.get(pfmt)
+            if exp_vkf is not None and vkf != exp_vkf:
+                errs.append(f"{mp}: SMTAP01 vk_format mismatch in {rel}: hdr={vkf} expected={exp_vkf} ({pfmt})")
                 continue
             exp_bpp = _FMT_BPP.get(pfmt, bpp)
             if hw != pw or hh != ph or bpp == 0 or (exp_bpp and bpp != exp_bpp):
@@ -172,6 +256,10 @@ def validate_manifest_planes(mp: Path, data: dict[str, Any]) -> list[str]:
             exp_sz = 40 + hw * hh * bpp
             if fsize != exp_sz:
                 errs.append(f"{mp}: size mismatch in {rel}: got {fsize}B expected {exp_sz}B")
+        elif rel.endswith(".exr") or pfmt.startswith("OPENEXR"):
+            exr_err = _verify_exr_file(fp)
+            if exr_err is not None:
+                errs.append(f"{mp}: invalid EXR {rel}: {exr_err}")
         elif fsize == 0:
             errs.append(f"{mp}: empty plane file {rel}")
     return errs
