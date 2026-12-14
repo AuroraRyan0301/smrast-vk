@@ -33,6 +33,9 @@
 #include "smrast/replay/alloc_policy.h"
 #include "smrast/replay/zstd_pool.h"
 #include "smrast/backend_cb_filter.h"
+#include "smrast/capture/live_dump_writer.h"
+#include "smrast/capture/serialize_arena.h"
+#include "smrast/shader_telemetry.h"
 #include "smrast/asset/smas02_reader.h"
 #include "smrast/asset/resolver_context.h"
 
@@ -4763,5 +4766,126 @@ TEST_CASE("Round 3 P0/P1 regression gates: R3-07, R3-09, R3-13, R3-14, R3-16, re
         CHECK((cur_mr.memoryTypeBits & (1u << 1u)) != 0u);
         CHECK((cur_mr.memoryTypeBits & (1u << 2u)) != 0u);
         CHECK((cur_mr.memoryTypeBits & (1u << 5u)) != 0u);
+    }
+
+    SUBCASE("P2-1 Async LIVE_DUMP RGB24 conversion and atomic PPM write") {
+        const uint8_t bgra[8] = {10u, 20u, 30u, 255u, 100u, 150u, 200u, 255u};
+        std::vector<uint8_t> rgb;
+        smrast::capture::convert_live_pixels_to_rgb24(bgra, 2u, 1u, VK_FORMAT_B8G8R8A8_UNORM, rgb);
+        CHECK_EQ(rgb.size(), 6u);
+        CHECK_EQ(rgb[0], 30u); CHECK_EQ(rgb[1], 20u); CHECK_EQ(rgb[2], 10u);
+        CHECK_EQ(rgb[3], 200u); CHECK_EQ(rgb[4], 150u); CHECK_EQ(rgb[5], 100u);
+
+        char tmpl[] = "/tmp/smrast_livedump_ut_XXXXXX";
+        char* d = mkdtemp(tmpl);
+        CHECK(d != nullptr);
+        if (d) {
+            std::string ppm_path = std::string(d) + "/live_f000001.ppm";
+            CHECK(smrast::capture::write_live_ppm_atomic(ppm_path, 2u, 1u, rgb.data()));
+            FILE* f = fopen(ppm_path.c_str(), "rb");
+            CHECK(f != nullptr);
+            if (f) {
+                char buf[64] = {};
+                size_t n = fread(buf, 1, sizeof(buf), f);
+                fclose(f);
+                const char exp_hdr[] = "P6\n2 1\n255\n";
+                CHECK_EQ(n, strlen(exp_hdr) + 6u);
+                CHECK(memcmp(buf, exp_hdr, strlen(exp_hdr)) == 0);
+                CHECK(memcmp(buf + strlen(exp_hdr), rgb.data(), 6u) == 0);
+            }
+            unlink(ppm_path.c_str());
+            rmdir(d);
+        }
+    }
+
+    SUBCASE("P2-2 Capture serialize_arena bit-exact UpdateDS and SmSecCmd serialization") {
+        // 1. UpdateDS + CopyDS bit-exact verification & zero-realloc reuse
+        VkDescriptorBufferInfo bi{reinterpret_cast<VkBuffer>(0x1111ull), 64u, 256u};
+        VkDescriptorImageInfo ii{reinterpret_cast<VkSampler>(0x2222ull), reinterpret_cast<VkImageView>(0x3333ull), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet ws[2] = {};
+        ws[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        ws[0].dstSet = reinterpret_cast<VkDescriptorSet>(0x4444ull);
+        ws[0].dstBinding = 1u; ws[0].dstArrayElement = 0u; ws[0].descriptorCount = 1u;
+        ws[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; ws[0].pBufferInfo = &bi;
+        ws[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        ws[1].dstSet = reinterpret_cast<VkDescriptorSet>(0x5555ull);
+        ws[1].dstBinding = 2u; ws[1].dstArrayElement = 3u; ws[1].descriptorCount = 1u;
+        ws[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; ws[1].pImageInfo = &ii;
+        VkCopyDescriptorSet cp{};
+        cp.srcSet = reinterpret_cast<VkDescriptorSet>(0x4444ull); cp.srcBinding = 1u;
+        cp.dstSet = reinterpret_cast<VkDescriptorSet>(0x5555ull); cp.dstBinding = 4u; cp.descriptorCount = 2u;
+
+        std::vector<uint8_t> arena;
+        uint32_t kept = smrast::capture::serialize_update_ds_ops(2u, ws, 1u, &cp, arena);
+        CHECK_EQ(kept, 2u);
+        // Expected size: UPDATE_DS(5 + (25+24) + (25+20)) + COPY_DS(5 + 36) = 99 + 41 = 140 bytes
+        CHECK_EQ(arena.size(), 140u);
+        CHECK_EQ(arena[0], (uint8_t)SMCL_OP_UPDATE_DS);
+        CHECK_EQ(arena[99], (uint8_t)SMCL_OP_COPY_DS);
+        const uint8_t* ptr0 = arena.data();
+        const size_t cap0 = arena.capacity();
+        // Repeat call reuses exact backing buffer without reallocation
+        uint32_t kept2 = smrast::capture::serialize_update_ds_ops(2u, ws, 1u, &cp, arena);
+        CHECK_EQ(kept2, 2u);
+        CHECK_EQ(arena.data(), ptr0);
+        CHECK_EQ(arena.capacity(), cap0);
+
+        // 2. SmSecCmd binary serializer exact layout verification
+        std::vector<SmSecCmd> cmds(2);
+        cmds[0].type = SmSecCmd::DRAW;
+        cmds[0].u[0] = 36u; cmds[0].u[1] = 1u;
+        cmds[1].type = SmSecCmd::BIND_DS;
+        cmds[1].blob = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u};
+        cmds[1].dyn_offs = {128u, 256u};
+        std::vector<uint8_t> cb_bin;
+        smrast::capture::serialize_seccmd_stream(cmds, cb_bin);
+        constexpr size_t kFix = 1u + sizeof(SmSecCmd::u) + sizeof(SmSecCmd::i) + sizeof(SmSecCmd::f) +
+                                sizeof(SmSecCmd::h) + sizeof(SmSecCmd::off) + 8u;
+        CHECK_EQ(cb_bin.size(), 4u + 2u * kFix + 8u + 8u);
+        uint32_t ncmds = 0u;
+        memcpy(&ncmds, cb_bin.data(), 4u);
+        CHECK_EQ(ncmds, 2u);
+        CHECK_EQ(cb_bin[4], (uint8_t)SmSecCmd::DRAW);
+    }
+
+    SUBCASE("P2-4 ShaderTelemetryCollector occupancy, spills, and JSONL export") {
+        auto occ_a32 = smrast::estimate_cta256_occupancy(32u, 48u);
+        CHECK_EQ(occ_a32.warps, 48u);
+        CHECK(occ_a32.pct > 99.9);
+        auto occ_a96 = smrast::estimate_cta256_occupancy(96u, 48u);
+        CHECK_EQ(occ_a96.warps, 16u);
+        auto occ_h64 = smrast::estimate_cta256_occupancy(64u, 64u);
+        CHECK_EQ(occ_h64.warps, 32u);
+
+        char tmpl[] = "/tmp/smrast_shstat_ut_XXXXXX";
+        char* d = mkdtemp(tmpl);
+        CHECK(d != nullptr);
+        if (d) {
+            std::string jp = std::string(d) + "/stats.jsonl";
+            {
+                smrast::ShaderTelemetryCollector col;
+                col.set_json_path(jp);
+                col.record({"CORE", "smrast_bin.spv", 0u, 0u, 32u, 44u, 0u, 8192u, 4096u, 40u, 83.3});
+                col.record({"FS", "", 7u, 1u, 32u, 112u, 128u, 0u, 8192u, 16u, 33.3});
+                auto sum = col.summarize();
+                CHECK_EQ(sum.total_shaders, 2u);
+                CHECK_EQ(sum.spilling_shaders, 1u);
+                CHECK_EQ(sum.max_regs, 112u);
+                CHECK_EQ(sum.total_local_mem, 128u);
+                CHECK_EQ(sum.worst_name, std::string("FS:#7"));
+            }
+            FILE* f = fopen(jp.c_str(), "rb");
+            CHECK(f != nullptr);
+            if (f) {
+                char buf[1024] = {};
+                size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+                fclose(f);
+                std::string txt(buf, n);
+                CHECK(txt.find("\"name\":\"smrast_bin.spv\"") != std::string::npos);
+                CHECK(txt.find("\"regs\":112,\"local_mem\":128") != std::string::npos);
+            }
+            unlink(jp.c_str());
+            rmdir(d);
+        }
     }
 }

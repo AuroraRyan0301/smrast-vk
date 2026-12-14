@@ -1,4 +1,5 @@
 #include "smrast/capture/calllog_internal.h"
+#include "smrast/capture/serialize_arena.h"
 
 bool g_sm_calllog_enabled = false;
 
@@ -1302,162 +1303,97 @@ void sm_calllog_on_alloc_ds(VkDescriptorSet ds, VkDescriptorSetLayout dsl, uint3
 
 void sm_calllog_on_update_ds(uint32_t write_cnt, const VkWriteDescriptorSet* writes, uint32_t copy_cnt, const VkCopyDescriptorSet* copies) {
     if (!g_sm_calllog_enabled) return;
-    if ((!writes || write_cnt == 0) && (!copies || copy_cnt == 0)) return;
+    if ((!writes || write_cnt == 0u) && (!copies || copy_cnt == 0u)) return;
+
+    // P2-2: Pre-serialize entire SMCL_OP_UPDATE_DS + SMCL_OP_COPY_DS payload into a thread-local
+    // scratch arena OUTSIDE g_cl.mtx — eliminates per-scalar vector::insert churn and slashes lock contention!
+    thread_local std::vector<uint8_t> t_ds_bin;
+    const uint32_t kept_cnt = smrast::capture::serialize_update_ds_ops(write_cnt, writes, copy_cnt, copies, t_ds_bin);
+    if (t_ds_bin.empty()) return;
+
     std::lock_guard<std::mutex> lk(g_cl.mtx);
-    if (writes && write_cnt > 0) {
-        auto find_as_write = [](const VkWriteDescriptorSet& w) -> const VkWriteDescriptorSetAccelerationStructureKHR* {
-#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
-            for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(w.pNext); n; n = n->pNext) {
-                if (n->sType == VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR)
-                    return reinterpret_cast<const VkWriteDescriptorSetAccelerationStructureKHR*>(n);
-            }
-#endif
-            return nullptr;
-        };
-        auto get_kind = [&](const VkWriteDescriptorSet& w) -> uint8_t {
-            switch (w.descriptorType) {
-                case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
-                case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
-                case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
-                case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
-                    return w.pBufferInfo ? 1u : 0u;
-                case VK_DESCRIPTOR_TYPE_SAMPLER:
-                case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
-                case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-                case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-                case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
-                    return w.pImageInfo ? 2u : 0u;
-                case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
-                case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-                    return w.pTexelBufferView ? 3u : 0u;
-#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
-                case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: {
-                    auto* asw = find_as_write(w);
-                    return (asw && asw->pAccelerationStructures && asw->accelerationStructureCount > 0) ? 4u : 0u;
+    auto& dst = obj_sink_locked();
+    const size_t old_sz = dst.size();
+    const size_t add_sz = t_ds_bin.size();
+    if (dst.capacity() < old_sz + add_sz) {
+        dst.reserve(std::max(dst.capacity() * 2u, old_sz + add_sz));
+    }
+    dst.resize(old_sz + add_sz);
+    std::memcpy(dst.data() + old_sz, t_ds_bin.data(), add_sz);
+
+    if (!g_cl.touched_mode_enabled) return;
+
+    // Touched-mode descriptor binding tracking (only when touched_mode_enabled is active)
+    if (kept_cnt > 0u && writes && write_cnt > 0u) {
+        const bool track_img = (g_cl.hv_img_count > 0u || !g_cl.ds_imgs.empty());
+        for (uint32_t i = 0u; i < write_cnt; ++i) {
+            const auto& w = writes[i];
+            const uint8_t kind = smrast::capture::classify_ds_write_kind(w);
+            if (kind == 1u) {
+                const bool is_dyn = (w.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+                                     w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC);
+                auto dit_cur = g_cl.ds_bufs.find(w.dstSet);
+                for (uint32_t k = 0u; k < w.descriptorCount; ++k) {
+                    VkBuffer b = w.pBufferInfo[k].buffer;
+                    uint64_t dk = ((uint64_t)w.dstBinding << 32) | (uint64_t)(w.dstArrayElement + k);
+                    if (is_dyn || (b && buf_is_hv_locked(b))) {
+                        if (dit_cur == g_cl.ds_bufs.end()) dit_cur = g_cl.ds_bufs.emplace(w.dstSet, std::unordered_map<uint64_t, CallLogState::DsBufEntry>{}).first;
+                        dit_cur->second[dk] = {b, w.pBufferInfo[k].offset, w.pBufferInfo[k].range, is_dyn};
+                    } else if (dit_cur != g_cl.ds_bufs.end()) {
+                        dit_cur->second.erase(dk);
+                    }
                 }
-#endif
-                default: return 0u;
-            }
-        };
-        uint32_t kept_cnt = 0;
-        for (uint32_t i = 0; i < write_cnt; ++i) {
-            if (get_kind(writes[i]) != 0u) kept_cnt++;
-        }
-        if (kept_cnt > 0) {
-            auto& dst = obj_sink_locked();
-            append_u8(dst, SMCL_OP_UPDATE_DS);
-            append_u32(dst, kept_cnt);
-            for (uint32_t i = 0; i < write_cnt; ++i) {
-                const auto& w = writes[i];
-                uint8_t kind = get_kind(w);
-                if (kind == 0u) continue;
-                append_u64(dst, (uint64_t)(uintptr_t)w.dstSet);
-                append_u32(dst, w.dstBinding);
-                append_u32(dst, w.dstArrayElement);
-                append_u32(dst, w.descriptorCount);
-                append_u32(dst, (uint32_t)w.descriptorType);
-                append_u8(dst, kind);
-                if (kind == 1u) {
-                    const bool is_dyn = (w.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
-                                         w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC);
-                    const bool track_ds = g_cl.touched_mode_enabled;
-                    auto dit_cur = track_ds ? g_cl.ds_bufs.find(w.dstSet) : g_cl.ds_bufs.end();
-                    for (uint32_t k = 0; k < w.descriptorCount; ++k) {
-                        VkBuffer b = w.pBufferInfo[k].buffer;
-                        append_u64(dst, (uint64_t)(uintptr_t)b);
-                        append_u64(dst, w.pBufferInfo[k].offset);
-                        append_u64(dst, w.pBufferInfo[k].range);
-                        if (track_ds) {
-                            uint64_t dk = ((uint64_t)w.dstBinding << 32) | (uint64_t)(w.dstArrayElement + k);
-                            // Always track dynamic slots (even if DEVICE_LOCAL/null) to keep dyn_offs cursor exact.
-                            if (is_dyn || (b && buf_is_hv_locked(b))) {
-                                if (dit_cur == g_cl.ds_bufs.end()) dit_cur = g_cl.ds_bufs.emplace(w.dstSet, std::unordered_map<uint64_t, CallLogState::DsBufEntry>{}).first;
-                                dit_cur->second[dk] = {b, w.pBufferInfo[k].offset, w.pBufferInfo[k].range, is_dyn};
-                            } else if (dit_cur != g_cl.ds_bufs.end()) {
-                                dit_cur->second.erase(dk);
-                            }
-                        }
+            } else if (kind == 2u && track_img) {
+                auto iit_cur = g_cl.ds_imgs.find(w.dstSet);
+                for (uint32_t k = 0u; k < w.descriptorCount; ++k) {
+                    VkImageView iv = w.pImageInfo[k].imageView;
+                    uint64_t dk = ((uint64_t)w.dstBinding << 32) | (uint64_t)(w.dstArrayElement + k);
+                    if (iv && iview_is_hv_locked(iv)) {
+                        if (iit_cur == g_cl.ds_imgs.end()) iit_cur = g_cl.ds_imgs.emplace(w.dstSet, std::unordered_map<uint64_t, VkImageView>{}).first;
+                        iit_cur->second[dk] = iv;
+                    } else if (iit_cur != g_cl.ds_imgs.end()) {
+                        iit_cur->second.erase(dk);
                     }
-                } else if (kind == 2u) {
-                    const bool track_img = g_cl.touched_mode_enabled && (g_cl.hv_img_count > 0u || !g_cl.ds_imgs.empty());
-                    auto iit_cur = track_img ? g_cl.ds_imgs.find(w.dstSet) : g_cl.ds_imgs.end();
-                    for (uint32_t k = 0; k < w.descriptorCount; ++k) {
-                        VkImageView iv = w.pImageInfo[k].imageView;
-                        append_u64(dst, (uint64_t)(uintptr_t)w.pImageInfo[k].sampler);
-                        append_u64(dst, (uint64_t)(uintptr_t)iv);
-                        append_u32(dst, (uint32_t)w.pImageInfo[k].imageLayout);
-                        if (track_img) {
-                            uint64_t dk = ((uint64_t)w.dstBinding << 32) | (uint64_t)(w.dstArrayElement + k);
-                            if (iv && iview_is_hv_locked(iv)) {
-                                if (iit_cur == g_cl.ds_imgs.end()) iit_cur = g_cl.ds_imgs.emplace(w.dstSet, std::unordered_map<uint64_t, VkImageView>{}).first;
-                                iit_cur->second[dk] = iv;
-                            } else if (iit_cur != g_cl.ds_imgs.end()) {
-                                iit_cur->second.erase(dk);
-                            }
-                        }
-                    }
-                } else if (kind == 3u) {
-                    const bool track_ds = g_cl.touched_mode_enabled;
-                    auto dit_cur = track_ds ? g_cl.ds_bufs.find(w.dstSet) : g_cl.ds_bufs.end();
-                    for (uint32_t k = 0; k < w.descriptorCount; ++k) {
-                        VkBufferView bv = w.pTexelBufferView[k];
-                        append_u64(dst, (uint64_t)(uintptr_t)bv);
-                        if (track_ds) {
-                            uint64_t dk = ((uint64_t)w.dstBinding << 32) | (uint64_t)(w.dstArrayElement + k);
-                            auto bvit = g_cl.bview_slices.find(bv);
-                            if (bvit != g_cl.bview_slices.end() && bvit->second.buf && buf_is_hv_locked(bvit->second.buf)) {
-                                if (dit_cur == g_cl.ds_bufs.end()) dit_cur = g_cl.ds_bufs.emplace(w.dstSet, std::unordered_map<uint64_t, CallLogState::DsBufEntry>{}).first;
-                                dit_cur->second[dk] = {bvit->second.buf, bvit->second.off, bvit->second.range, false};
-                            } else if (dit_cur != g_cl.ds_bufs.end()) {
-                                dit_cur->second.erase(dk);
-                            }
-                        }
-                    }
-                } else if (kind == 4u) {
-                    const auto* asw = find_as_write(w);
-                    for (uint32_t k = 0; k < w.descriptorCount; ++k) {
-                        uint64_t ash = (asw && k < asw->accelerationStructureCount) ? (uint64_t)(uintptr_t)asw->pAccelerationStructures[k] : 0ULL;
-                        append_u64(dst, ash);
+                }
+            } else if (kind == 3u) {
+                auto dit_cur = g_cl.ds_bufs.find(w.dstSet);
+                for (uint32_t k = 0u; k < w.descriptorCount; ++k) {
+                    VkBufferView bv = w.pTexelBufferView[k];
+                    uint64_t dk = ((uint64_t)w.dstBinding << 32) | (uint64_t)(w.dstArrayElement + k);
+                    auto bvit = g_cl.bview_slices.find(bv);
+                    if (bvit != g_cl.bview_slices.end() && bvit->second.buf && buf_is_hv_locked(bvit->second.buf)) {
+                        if (dit_cur == g_cl.ds_bufs.end()) dit_cur = g_cl.ds_bufs.emplace(w.dstSet, std::unordered_map<uint64_t, CallLogState::DsBufEntry>{}).first;
+                        dit_cur->second[dk] = {bvit->second.buf, bvit->second.off, bvit->second.range, false};
+                    } else if (dit_cur != g_cl.ds_bufs.end()) {
+                        dit_cur->second.erase(dk);
                     }
                 }
             }
         }
     }
-    if (copies && copy_cnt > 0) {
-        auto& dst = obj_sink_locked();
-        const size_t need = 5u + (size_t)copy_cnt * 36u;
-        if (dst.capacity() < dst.size() + need) dst.reserve(std::max(dst.capacity() * 2u, dst.size() + need));
-        append_u8(dst, SMCL_OP_COPY_DS);
-        append_u32(dst, copy_cnt);
-        const bool track_copy_buf = g_cl.touched_mode_enabled && !g_cl.ds_bufs.empty();
-        const bool track_copy_img = g_cl.touched_mode_enabled && !g_cl.ds_imgs.empty();
-        for (uint32_t i = 0; i < copy_cnt; ++i) {
+    if (copies && copy_cnt > 0u) {
+        const bool track_copy_buf = !g_cl.ds_bufs.empty();
+        const bool track_copy_img = !g_cl.ds_imgs.empty();
+        thread_local std::vector<std::pair<bool, CallLogState::DsBufEntry>> t_buf_snap;
+        thread_local std::vector<std::pair<bool, VkImageView>> t_img_snap;
+        for (uint32_t i = 0u; i < copy_cnt; ++i) {
             const auto& cp = copies[i];
-            append_u64(dst, (uint64_t)(uintptr_t)cp.srcSet);
-            append_u32(dst, cp.srcBinding);
-            append_u32(dst, cp.srcArrayElement);
-            append_u64(dst, (uint64_t)(uintptr_t)cp.dstSet);
-            append_u32(dst, cp.dstBinding);
-            append_u32(dst, cp.dstArrayElement);
-            append_u32(dst, cp.descriptorCount);
             if (track_copy_buf) {
                 auto sbit = g_cl.ds_bufs.find(cp.srcSet);
                 auto dbit = g_cl.ds_bufs.find(cp.dstSet);
                 if (sbit != g_cl.ds_bufs.end() || dbit != g_cl.ds_bufs.end()) {
-                    // Snapshot source entries first (safe if srcSet == dstSet or unordered_map rehashes)
-                    std::vector<std::pair<bool, CallLogState::DsBufEntry>> snap;
-                    snap.resize(cp.descriptorCount, {false, {}});
+                    t_buf_snap.assign(cp.descriptorCount, {false, {}});
                     if (sbit != g_cl.ds_bufs.end()) {
-                        for (uint32_t k = 0; k < cp.descriptorCount; ++k) {
+                        for (uint32_t k = 0u; k < cp.descriptorCount; ++k) {
                             uint64_t sk = ((uint64_t)cp.srcBinding << 32) | (uint64_t)(cp.srcArrayElement + k);
                             auto se = sbit->second.find(sk);
-                            if (se != sbit->second.end()) snap[k] = {true, se->second};
+                            if (se != sbit->second.end()) t_buf_snap[k] = {true, se->second};
                         }
                     }
-                    for (uint32_t k = 0; k < cp.descriptorCount; ++k) {
+                    for (uint32_t k = 0u; k < cp.descriptorCount; ++k) {
                         uint64_t dk = ((uint64_t)cp.dstBinding << 32) | (uint64_t)(cp.dstArrayElement + k);
-                        if (snap[k].first) {
-                            g_cl.ds_bufs[cp.dstSet][dk] = snap[k].second;
+                        if (t_buf_snap[k].first) {
+                            g_cl.ds_bufs[cp.dstSet][dk] = t_buf_snap[k].second;
                         } else {
                             auto db = g_cl.ds_bufs.find(cp.dstSet);
                             if (db != g_cl.ds_bufs.end()) db->second.erase(dk);
@@ -1469,19 +1405,18 @@ void sm_calllog_on_update_ds(uint32_t write_cnt, const VkWriteDescriptorSet* wri
                 auto siit = g_cl.ds_imgs.find(cp.srcSet);
                 auto diit = g_cl.ds_imgs.find(cp.dstSet);
                 if (siit != g_cl.ds_imgs.end() || diit != g_cl.ds_imgs.end()) {
-                    std::vector<std::pair<bool, VkImageView>> snap;
-                    snap.resize(cp.descriptorCount, {false, VK_NULL_HANDLE});
+                    t_img_snap.assign(cp.descriptorCount, {false, VK_NULL_HANDLE});
                     if (siit != g_cl.ds_imgs.end()) {
-                        for (uint32_t k = 0; k < cp.descriptorCount; ++k) {
+                        for (uint32_t k = 0u; k < cp.descriptorCount; ++k) {
                             uint64_t sk = ((uint64_t)cp.srcBinding << 32) | (uint64_t)(cp.srcArrayElement + k);
                             auto se = siit->second.find(sk);
-                            if (se != siit->second.end()) snap[k] = {true, se->second};
+                            if (se != siit->second.end()) t_img_snap[k] = {true, se->second};
                         }
                     }
-                    for (uint32_t k = 0; k < cp.descriptorCount; ++k) {
+                    for (uint32_t k = 0u; k < cp.descriptorCount; ++k) {
                         uint64_t dk = ((uint64_t)cp.dstBinding << 32) | (uint64_t)(cp.dstArrayElement + k);
-                        if (snap[k].first) {
-                            g_cl.ds_imgs[cp.dstSet][dk] = snap[k].second;
+                        if (t_img_snap[k].first) {
+                            g_cl.ds_imgs[cp.dstSet][dk] = t_img_snap[k].second;
                         } else {
                             auto di = g_cl.ds_imgs.find(cp.dstSet);
                             if (di != g_cl.ds_imgs.end()) di->second.erase(dk);
@@ -1493,9 +1428,6 @@ void sm_calllog_on_update_ds(uint32_t write_cnt, const VkWriteDescriptorSet* wri
     }
 }
 
-// =============================================================================
-// v4.0 QueryPool, Acceleration Structure, RT Pipeline, SBT & Micromap Hooks
-// =============================================================================
 void sm_calllog_on_create_query_pool(VkQueryPool qp, const VkQueryPoolCreateInfo* ci) {
     if (!g_sm_calllog_enabled || !qp || !ci) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
@@ -1904,8 +1836,8 @@ void sm_calllog_on_copy_buf_to_img(void* cb_key, VkBuffer src, VkImage dst, uint
 // =============================================================================
 void sm_calllog_register_cb(void* cb_key, const std::vector<SmSecCmd>& cmds) {
     if (!g_sm_calllog_enabled || !cb_key) return;
-    std::vector<uint8_t> bin;
-    bin.reserve(cmds.size() * 64 + 16);
+    thread_local std::vector<uint8_t> bin;
+    smrast::capture::serialize_seccmd_stream(cmds, bin);
     CallLogState::CbScanMeta meta{};
     const bool need_legacy_meta = (g_cl.dirty_mode == DirtyMode::MEMCMP) || g_cl.touched_mode_enabled;
 
@@ -1931,22 +1863,14 @@ void sm_calllog_register_cb(void* cb_key, const std::vector<SmSecCmd>& cmds) {
         uint32_t idx_cnt; uint32_t inst_cnt; uint32_t first_idx; int32_t vtx_off; uint32_t first_inst;
         bool dyn_vtx_in;
     };
-    std::vector<PendingDrawVb> pending_draw;
-    std::vector<PendingDrawIdxVb> pending_didx;
-    std::vector<VkPipeline> bound_pipes;
+    thread_local std::vector<PendingDrawVb> pending_draw;
+    thread_local std::vector<PendingDrawIdxVb> pending_didx;
+    thread_local std::vector<VkPipeline> bound_pipes;
+    pending_draw.clear();
+    pending_didx.clear();
+    bound_pipes.clear();
 
-    append_u32(bin, (uint32_t)cmds.size());
     for (const auto& c : cmds) {
-        append_u8(bin, (uint8_t)c.type);
-        append_bytes(bin, c.u, sizeof(c.u));
-        append_bytes(bin, c.i, sizeof(c.i));
-        append_bytes(bin, c.f, sizeof(c.f));
-        append_bytes(bin, c.h, sizeof(c.h));
-        append_bytes(bin, c.off, sizeof(c.off));
-        append_u32(bin, (uint32_t)c.blob.size());
-        if (!c.blob.empty()) append_bytes(bin, c.blob.data(), c.blob.size());
-        append_u32(bin, (uint32_t)c.dyn_offs.size());
-        if (!c.dyn_offs.empty()) append_bytes(bin, c.dyn_offs.data(), c.dyn_offs.size() * sizeof(uint32_t));
 
         switch (c.type) {
             case SmSecCmd::DRAW:
@@ -2215,7 +2139,9 @@ void sm_calllog_register_cb(void* cb_key, const std::vector<SmSecCmd>& cmds) {
             }
         }
     }
-    g_cl.cb_blobs[cb_key] = std::move(bin);
+    auto& dst_bin = g_cl.cb_blobs[cb_key];
+    dst_bin.resize(bin.size());
+    if (!bin.empty()) std::memcpy(dst_bin.data(), bin.data(), bin.size());
     g_cl.cb_meta[cb_key] = std::move(meta);
 }
 

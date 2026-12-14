@@ -345,13 +345,16 @@ bool sm_ensure_geom_capacity(SmDevice* dev, uint32_t need_verts, uint32_t need_t
     return true;
 }
 
+extern void sm_dump_pipe_stats(SmDevice* dev, VkPipeline pipe, const char* tag, uint32_t seq_id, uint32_t mode, const char* name = nullptr);
+
 static VkPipeline make_internal_pipe(SmDevice* dev, const char* spv_path, VkPipelineLayout pl) {
     std::vector<uint32_t> spv;
     if (!load_spv_file(spv_path, spv)) return VK_NULL_HANDLE;
     VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, spv.size() * 4, spv.data()};
     VkShaderModule sm = VK_NULL_HANDLE;
     if (dev->fn.CreateShaderModule(dev->real_dev, &smci, nullptr, &sm) != VK_SUCCESS) return VK_NULL_HANDLE;
-    VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
+    VkPipelineCreateFlags pflags = sm_config().pipe_stats ? (VkPipelineCreateFlags)VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR : 0u;
+    VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, pflags,
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main"},
         pl, VK_NULL_HANDLE, -1};
     VkPipeline pipe = VK_NULL_HANDLE;
@@ -360,6 +363,10 @@ static VkPipeline make_internal_pipe(SmDevice* dev, const char* spv_path, VkPipe
     if (r != VK_SUCCESS) {
         fprintf(stderr, "[SmRast] ERROR: CreateComputePipelines(%s) failed: %d\n", spv_path, r);
         return VK_NULL_HANDLE;
+    }
+    if (sm_config().pipe_stats) {
+        const char* base = strrchr(spv_path, '/');
+        sm_dump_pipe_stats(dev, pipe, "CORE", 0u, 0u, base ? base + 1 : spv_path);
     }
     return pipe;
 }

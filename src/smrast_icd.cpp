@@ -2739,6 +2739,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_DestroyDevice(VkDevice device, const VkAllo
     sm_rt_destroy(dev);
     sm_tap_destroy_device(dev);
     sm_save_internal_pipe_cache(dev);
+    sm_print_shader_stats_summary();
     if (sm_config().debug_dispatch) {
         fprintf(stderr,
                 "[SmRast][DispatchSummary] mode=%s opt=%llu ref=%llu (forced_ref=%llu side_fx=%llu interlock=%llu blend=%llu stencil=%llu frag_depth=%llu other=%llu)\n",

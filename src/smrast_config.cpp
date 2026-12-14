@@ -149,7 +149,8 @@ SmConfig sm_config_load_from_env() {
     c.no_se_equal_batch        = env_present("SMRAST_NO_SE_EQUAL_BATCH");
     c.no_trivial_fd            = env_present("SMRAST_NO_TRIVIAL_FD");
     c.nanite_ind_blend         = env_present("SMRAST_NANITE_IND_BLEND");
-    c.pipe_stats               = env_present("SMRAST_PIPE_STATS");
+    c.pipe_stats               = env_present("SMRAST_PIPE_STATS") || env_present("SMRAST_SHADER_STATS");
+    if (const char* sj = std::getenv("SMRAST_SHADER_STATS_JSON"); sj && sj[0]) c.shader_stats_json = sj;
     c.strict_ts_flush          = env_present("SMRAST_STRICT_TS_FLUSH");
 
     c.no_alias_rt_linear      = env_present("SMRAST_NO_ALIAS_RT_LINEAR");

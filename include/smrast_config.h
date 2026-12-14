@@ -148,7 +148,8 @@ struct SmConfig {
     bool        no_se_equal_batch = false;        // SMRAST_NO_SE_EQUAL_BATCH
     bool        no_trivial_fd = false;            // SMRAST_NO_TRIVIAL_FD
     bool        nanite_ind_blend = false;         // SMRAST_NANITE_IND_BLEND
-    bool        pipe_stats = false;               // SMRAST_PIPE_STATS
+    bool        pipe_stats = false;               // SMRAST_PIPE_STATS or SMRAST_SHADER_STATS
+    std::string shader_stats_json;                // SMRAST_SHADER_STATS_JSON
     bool        strict_ts_flush = false;          // SMRAST_STRICT_TS_FLUSH
 
     bool        no_alias_rt_linear = false;       // SMRAST_NO_ALIAS_RT_LINEAR
