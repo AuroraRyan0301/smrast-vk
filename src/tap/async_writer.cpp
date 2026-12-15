@@ -434,13 +434,14 @@ bool AsyncTapWriter::execute_job(const Job& job, const std::string& target_path,
             const size_t px = (size_t)job.w * (size_t)job.h;
             char hdr[64];
             int hlen = std::snprintf(hdr, sizeof(hdr), "P6\n%u %u\n255\n", job.w, job.h);
-            std::vector<uint8_t> rgb(px * 3u, 0u);
+            std::vector<uint8_t> rgb;
             const VkFormat fmt = static_cast<VkFormat>(job.vk_format);
             const bool is_bgra = (fmt == VK_FORMAT_B8G8R8A8_UNORM || fmt == VK_FORMAT_B8G8R8A8_SRGB);
             const bool is_rgba16f = (fmt == VK_FORMAT_R16G16B16A16_SFLOAT);
             const bool is_a2b10 = (fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32);
             const bool is_a2r10 = (fmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32);
             if (is_rgba16f && job.payload.size() >= px * 8u) {
+                rgb.resize(px * 3u);
                 const uint16_t* s = reinterpret_cast<const uint16_t*>(job.payload.data());
                 for (size_t i = 0; i < px; ++i) {
                     rgb[i * 3u + 0u] = float_to_srgb8(half_to_float(s[i * 4u + 0u]));
@@ -448,6 +449,7 @@ bool AsyncTapWriter::execute_job(const Job& job, const std::string& target_path,
                     rgb[i * 3u + 2u] = float_to_srgb8(half_to_float(s[i * 4u + 2u]));
                 }
             } else if ((is_a2b10 || is_a2r10) && job.payload.size() >= px * 4u) {
+                rgb.resize(px * 3u);
                 const uint32_t* s = reinterpret_cast<const uint32_t*>(job.payload.data());
                 for (size_t i = 0; i < px; ++i) {
                     uint32_t v = s[i];
@@ -459,12 +461,15 @@ bool AsyncTapWriter::execute_job(const Job& job, const std::string& target_path,
                     rgb[i * 3u + 2u] = (uint8_t)((is_a2r10 ? c0 : c2) >> 2);
                 }
             } else if (job.payload.size() >= px * 4u) {
+                rgb.resize(px * 3u);
                 const uint8_t* s = job.payload.data();
                 for (size_t i = 0; i < px; ++i) {
                     rgb[i * 3u + 0u] = is_bgra ? s[i * 4u + 2u] : s[i * 4u + 0u];
                     rgb[i * 3u + 1u] = s[i * 4u + 1u];
                     rgb[i * 3u + 2u] = is_bgra ? s[i * 4u + 0u] : s[i * 4u + 2u];
                 }
+            } else {
+                rgb.assign(px * 3u, 0u);
             }
             if (!write_out(reinterpret_cast<const uint8_t*>(hdr), (size_t)hlen,
                            rgb.data(), rgb.size())) {
@@ -684,13 +689,9 @@ void AsyncTapWriter::worker_loop() {
             else queued_bytes_ = 0u;
             in_flight_bytes_ += job.accounted_bytes;
             in_flight_++;
-            const uint32_t nw = worker_count_atomic_.load(std::memory_order_relaxed);
-            if (nw <= 1u) {
-                exr_threads = 0u; // single writer thread -> auto-parallel EXR scanlines
-            } else {
-                const uint32_t active = std::max<uint32_t>(1u, static_cast<uint32_t>(in_flight_ + queue_.size()));
-                exr_threads = std::clamp<uint32_t>(nw / active, 1u, 8u);
-            }
+            // 0u routes EXR ZIPS encoding to the shared FIFO work-stealing pool in exr_writer.cpp,
+            // preventing last-frame tail stragglers from getting stranded on a single thread.
+            exr_threads = 0u;
         }
 
         std::string err;
@@ -724,6 +725,72 @@ void AsyncTapWriter::worker_loop() {
         cv_space_.notify_one();
         if (wake_peers) cv_not_empty_.notify_all();
     }
+}
+
+bool write_rgba_ppm_atomic(const std::string& path,
+                           uint32_t w, uint32_t h, uint32_t vk_format,
+                           const uint8_t* raw_pixels, size_t raw_bytes,
+                           uint64_t seq,
+                           uint64_t& bytes_out,
+                           std::string& err_out) {
+    bytes_out = 0u;
+    const size_t px = static_cast<size_t>(w) * static_cast<size_t>(h);
+    char hdr[64];
+    const int hlen = std::snprintf(hdr, sizeof(hdr), "P6\n%u %u\n255\n", w, h);
+    std::vector<uint8_t> rgb;
+    const VkFormat fmt = static_cast<VkFormat>(vk_format);
+    const bool is_bgra = (fmt == VK_FORMAT_B8G8R8A8_UNORM || fmt == VK_FORMAT_B8G8R8A8_SRGB);
+    const bool is_rgba16f = (fmt == VK_FORMAT_R16G16B16A16_SFLOAT);
+    const bool is_a2b10 = (fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+    const bool is_a2r10 = (fmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32);
+    if (raw_pixels && is_rgba16f && raw_bytes >= px * 8u) {
+        rgb.resize(px * 3u);
+        const uint16_t* s = reinterpret_cast<const uint16_t*>(raw_pixels);
+        uint8_t* d = rgb.data();
+        for (size_t i = 0; i < px; ++i) {
+            d[i * 3u + 0u] = float_to_srgb8(half_to_float(s[i * 4u + 0u]));
+            d[i * 3u + 1u] = float_to_srgb8(half_to_float(s[i * 4u + 1u]));
+            d[i * 3u + 2u] = float_to_srgb8(half_to_float(s[i * 4u + 2u]));
+        }
+    } else if (raw_pixels && (is_a2b10 || is_a2r10) && raw_bytes >= px * 4u) {
+        rgb.resize(px * 3u);
+        const uint32_t* s = reinterpret_cast<const uint32_t*>(raw_pixels);
+        uint8_t* d = rgb.data();
+        for (size_t i = 0; i < px; ++i) {
+            const uint32_t v = s[i];
+            const uint32_t c0 = (v >> 0) & 0x3FFu;
+            const uint32_t c1 = (v >> 10) & 0x3FFu;
+            const uint32_t c2 = (v >> 20) & 0x3FFu;
+            d[i * 3u + 0u] = static_cast<uint8_t>((is_a2r10 ? c2 : c0) >> 2);
+            d[i * 3u + 1u] = static_cast<uint8_t>(c1 >> 2);
+            d[i * 3u + 2u] = static_cast<uint8_t>((is_a2r10 ? c0 : c2) >> 2);
+        }
+    } else if (raw_pixels && raw_bytes >= px * 4u) {
+        rgb.resize(px * 3u);
+        const uint8_t* s = raw_pixels;
+        uint8_t* d = rgb.data();
+        if (is_bgra) {
+            for (size_t i = 0; i < px; ++i) {
+                d[i * 3u + 0u] = s[i * 4u + 2u];
+                d[i * 3u + 1u] = s[i * 4u + 1u];
+                d[i * 3u + 2u] = s[i * 4u + 0u];
+            }
+        } else {
+            for (size_t i = 0; i < px; ++i) {
+                d[i * 3u + 0u] = s[i * 4u + 0u];
+                d[i * 3u + 1u] = s[i * 4u + 1u];
+                d[i * 3u + 2u] = s[i * 4u + 2u];
+            }
+        }
+    } else {
+        rgb.assign(px * 3u, 0u);
+    }
+    if (!write_file_atomic(path, reinterpret_cast<const uint8_t*>(hdr), static_cast<size_t>(hlen),
+                           rgb.data(), rgb.size(), seq, err_out)) {
+        return false;
+    }
+    bytes_out = static_cast<size_t>(hlen) + rgb.size();
+    return true;
 }
 
 } // namespace smrast::tap

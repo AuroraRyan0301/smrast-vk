@@ -2,10 +2,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <climits>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <dlfcn.h>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <thread>
@@ -618,17 +624,22 @@ bool encode_exr_multipart(const std::vector<ExrPart>& parts,
         }
         nthreads = std::min<uint32_t>(nthreads, static_cast<uint32_t>(zips_tasks.size()));
 
-        std::vector<std::vector<uint8_t>> slabs(nthreads);
+        const bool use_pool = (max_threads != 1u && zips_tasks.size() >= 32u);
+        (void)nthreads;
+        constexpr size_t kChunkLines = 16u;
+        const size_t num_chunks = use_pool ? ((zips_tasks.size() + kChunkLines - 1u) / kChunkLines) : 1u;
+        std::vector<std::vector<uint8_t>> slabs(num_chunks);
         std::vector<uint32_t> task_chunk_len(zips_tasks.size(), 0u);
         std::vector<uint32_t> task_worker(zips_tasks.size(), 0u);
         std::vector<size_t> task_slab_off(zips_tasks.size(), 0u);
 
-        auto run_slice = [&](uint32_t wi, size_t lo, size_t hi) {
-            ZlibDeflater deflater;
-            std::vector<uint8_t> raw_line;
-            std::vector<uint8_t> scratch_pred;
-            std::vector<uint8_t> comp_line;
-            auto& slab = slabs[wi];
+        auto run_chunk_fn = [&](size_t ci, ZlibDeflater& deflater,
+                                std::vector<uint8_t>& raw_line,
+                                std::vector<uint8_t>& scratch_pred,
+                                std::vector<uint8_t>& comp_line) {
+            const size_t lo = use_pool ? (ci * kChunkLines) : 0u;
+            const size_t hi = use_pool ? std::min(lo + kChunkLines, zips_tasks.size()) : zips_tasks.size();
+            auto& slab = slabs[ci];
             slab.reserve((hi - lo) * 256u);
             for (size_t ti = lo; ti < hi; ++ti) {
                 const uint32_t pi = zips_tasks[ti].pi;
@@ -648,7 +659,7 @@ bool encode_exr_multipart(const std::vector<ExrPart>& parts,
                     raw_line.data(), sp.row_bytes, deflater, scratch_pred, comp_line);
                 const uint8_t* payload = compressed ? comp_line.data() : raw_line.data();
                 const size_t pay_len = compressed ? comp_line.size() : sp.row_bytes;
-                task_worker[ti] = wi;
+                task_worker[ti] = static_cast<uint32_t>(ci);
                 task_slab_off[ti] = slab.size();
                 task_chunk_len[ti] = static_cast<uint32_t>(12u + pay_len);
                 push_i32(slab, static_cast<int32_t>(pi));
@@ -660,20 +671,136 @@ bool encode_exr_multipart(const std::vector<ExrPart>& parts,
             }
         };
 
-        if (nthreads == 1u) {
-            run_slice(0u, 0u, zips_tasks.size());
+        if (!use_pool) {
+            ZlibDeflater deflater;
+            std::vector<uint8_t> raw_line, scratch_pred, comp_line;
+            run_chunk_fn(0u, deflater, raw_line, scratch_pred, comp_line);
         } else {
-            std::vector<std::thread> pool;
-            pool.reserve(nthreads - 1u);
-            const size_t total = zips_tasks.size();
-            for (uint32_t wi = 0u; wi + 1u < nthreads; ++wi) {
-                const size_t lo = (total * wi) / nthreads;
-                const size_t hi = (total * (wi + 1u)) / nthreads;
-                pool.emplace_back(run_slice, wi, lo, hi);
-            }
-            const size_t last_lo = (total * (nthreads - 1u)) / nthreads;
-            run_slice(nthreads - 1u, last_lo, total);
-            for (auto& th : pool) th.join();
+            struct ExrZipsBatch {
+                size_t num_chunks = 0u;
+                uint32_t max_workers = 0u;
+                size_t next_chunk = 0u;
+                uint32_t active_workers = 0u;
+                std::atomic<size_t> done_chunks{0u};
+                std::mutex done_mtx;
+                std::condition_variable done_cv;
+                bool finished = false;
+                std::function<void(size_t, ZlibDeflater&, std::vector<uint8_t>&, std::vector<uint8_t>&, std::vector<uint8_t>&)> fn;
+            };
+            class ExrZipsPool {
+            public:
+                ExrZipsPool() {
+                    // Ensure ZlibDyn outlives all persistent pool worker threads.
+                    (void)get_zlib();
+                    const uint32_t hw = std::thread::hardware_concurrency();
+                    const uint32_t n = std::clamp(hw > 1u ? (hw / 2u) : 1u, 2u, 32u);
+                    workers_.reserve(n);
+                    for (uint32_t i = 0u; i < n; ++i) {
+                        workers_.emplace_back(&ExrZipsPool::worker_loop, this);
+                    }
+                }
+                ~ExrZipsPool() {
+                    {
+                        std::lock_guard<std::mutex> lk(mtx_);
+                        stop_ = true;
+                    }
+                    cv_.notify_all();
+                    for (auto& th : workers_) {
+                        if (th.joinable()) th.join();
+                    }
+                }
+                void run_batch(const std::shared_ptr<ExrZipsBatch>& b) {
+                    {
+                        std::lock_guard<std::mutex> lk(mtx_);
+                        queue_.push_back(b);
+                    }
+                    cv_.notify_all();
+                    ZlibDeflater deflater;
+                    std::vector<uint8_t> raw_line, scratch_pred, comp_line;
+                    for (;;) {
+                        size_t ci = b->num_chunks;
+                        {
+                            std::lock_guard<std::mutex> lk(mtx_);
+                            if (b->next_chunk < b->num_chunks &&
+                                (b->max_workers == 0u || b->active_workers < b->max_workers)) {
+                                ci = b->next_chunk++;
+                                b->active_workers++;
+                            } else {
+                                break;
+                            }
+                        }
+                        b->fn(ci, deflater, raw_line, scratch_pred, comp_line);
+                        finish_chunk(b);
+                    }
+                    std::unique_lock<std::mutex> dlk(b->done_mtx);
+                    b->done_cv.wait(dlk, [&]() { return b->finished; });
+                }
+            private:
+                void finish_chunk(const std::shared_ptr<ExrZipsBatch>& b) {
+                    bool notify_pool = false;
+                    {
+                        std::lock_guard<std::mutex> lk(mtx_);
+                        if (b->active_workers > 0u) --b->active_workers;
+                        if (b->max_workers > 0u && b->next_chunk < b->num_chunks) notify_pool = true;
+                    }
+                    if (notify_pool) cv_.notify_one();
+                    if (b->done_chunks.fetch_add(1u, std::memory_order_acq_rel) + 1u == b->num_chunks) {
+                        {
+                            std::lock_guard<std::mutex> dlk(b->done_mtx);
+                            b->finished = true;
+                        }
+                        b->done_cv.notify_all();
+                    }
+                }
+                bool claim_fifo_locked(std::shared_ptr<ExrZipsBatch>& out_b, size_t& out_ci) {
+                    while (!queue_.empty() && queue_.front()->next_chunk >= queue_.front()->num_chunks) {
+                        queue_.pop_front();
+                    }
+                    for (auto it = queue_.begin(); it != queue_.end();) {
+                        auto& b = *it;
+                        if (b->next_chunk >= b->num_chunks) {
+                            it = queue_.erase(it);
+                            continue;
+                        }
+                        if (b->max_workers == 0u || b->active_workers < b->max_workers) {
+                            out_b = b;
+                            out_ci = b->next_chunk++;
+                            b->active_workers++;
+                            if (b->next_chunk >= b->num_chunks) queue_.erase(it);
+                            return true;
+                        }
+                        ++it;
+                    }
+                    return false;
+                }
+                void worker_loop() {
+                    ZlibDeflater deflater;
+                    std::vector<uint8_t> raw_line, scratch_pred, comp_line;
+                    for (;;) {
+                        std::shared_ptr<ExrZipsBatch> b;
+                        size_t ci = 0u;
+                        {
+                            std::unique_lock<std::mutex> lk(mtx_);
+                            cv_.wait(lk, [&]() { return stop_ || claim_fifo_locked(b, ci); });
+                            if (!b && stop_) break;
+                            if (!b) continue;
+                        }
+                        b->fn(ci, deflater, raw_line, scratch_pred, comp_line);
+                        finish_chunk(b);
+                    }
+                }
+                std::mutex mtx_;
+                std::condition_variable cv_;
+                std::deque<std::shared_ptr<ExrZipsBatch>> queue_;
+                bool stop_ = false;
+                std::vector<std::thread> workers_;
+            };
+            static ExrZipsPool pool;
+            auto batch = std::make_shared<ExrZipsBatch>();
+            batch->num_chunks = num_chunks;
+            batch->max_workers = max_threads; // 0 = share all pool workers in FIFO frame order
+            batch->fn = std::move(run_chunk_fn);
+            pool.run_batch(batch);
         }
 
         size_t zips_total_bytes = 0u;

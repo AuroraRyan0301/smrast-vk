@@ -3814,17 +3814,17 @@ TEST_CASE("AsyncTapWriter Bounded Atomic I/O & GPU Reduction Shader Validation (
         const std::string ct_m = dir + "/ct_manifest.json";
         smrast::tap::AsyncTapWriter w_ct;
         w_ct.start(8ull << 20, 4u);
-        std::atomic<uint32_t> observed_exr_t{0u};
+        std::atomic<uint32_t> observed_exr_t{99u};
         w_ct.enqueue_custom_task(ct_m, 32u, [&](uint32_t exr_t, std::string& err, uint64_t& fw, uint64_t& bw) -> bool {
             observed_exr_t.store(exr_t, std::memory_order_relaxed);
             std::vector<smrast::tap::AsyncTapWriter::Job> jp;
             jp.push_back(smrast::tap::AsyncTapWriter::make_atomic_text_job(ct_p, "CT_DATA"));
             return w_ct.run_frame_transaction_inline(
                 std::move(jp), smrast::tap::AsyncTapWriter::make_atomic_text_job(ct_m, "CT_MAN"),
-                w_ct.recommended_exr_threads(), err, fw, bw);
+                exr_t, err, fw, bw);
         });
         CHECK(w_ct.flush_and_check());
-        CHECK(observed_exr_t.load(std::memory_order_relaxed) >= 1u);
+        CHECK_EQ(observed_exr_t.load(std::memory_order_relaxed), 0u); // routed to shared EXR ZIPS pool
         CHECK_EQ(w_ct.files_written(), 2u);
         CHECK_EQ(w_ct.bytes_written(), 13u);
         CHECK_EQ(read_str(ct_p), "CT_DATA");
@@ -3842,6 +3842,50 @@ TEST_CASE("AsyncTapWriter Bounded Atomic I/O & GPU Reduction Shader Validation (
             std::vector<smrast::tap::AsyncTapWriter::Job> bp;
             smrast::tap::AsyncTapWriter::Job bc{};
             CHECK_FALSE(smrast::tap::build_tap_asset_bundle_jobs(empty_in, bp, bc));
+        }
+
+        // write_rgba_ppm_atomic matches enqueue_ppm_from_rgba byte-for-byte
+        {
+            const std::string ppm_a = dir + "/rgba_a.ppm";
+            const std::string ppm_b = dir + "/rgba_b.ppm";
+            std::vector<uint8_t> bgra = {10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 1, 2, 3, 255};
+            uint64_t pb = 0u;
+            std::string perr;
+            CHECK(smrast::tap::write_rgba_ppm_atomic(ppm_a, 2u, 2u, 44u /*BGRA8_UNORM*/, bgra.data(), bgra.size(), w.next_seq(), pb, perr));
+            CHECK_EQ(pb, 11u + 12u);
+            smrast::tap::AsyncTapWriter w_ppm;
+            w_ppm.start(4ull << 20, 2u);
+            w_ppm.enqueue_ppm_from_rgba(ppm_b, 2u, 2u, 44u, bgra);
+            CHECK(w_ppm.flush_and_check());
+            w_ppm.stop();
+            CHECK_EQ(read_str(ppm_a), read_str(ppm_b));
+            std::remove(ppm_a.c_str());
+            std::remove(ppm_b.c_str());
+        }
+
+        // Concurrent EXR ZIPS pool determinism: max_threads=0, 1, 4 produce identical bytes across threads
+        {
+            smrast::tap::ExrPart ep{};
+            ep.name = "identity";
+            ep.width = 16u;
+            ep.height = 96u;
+            ep.compression = smrast::tap::ExrCompression::ZIPS;
+            smrast::tap::ExrChannel ch{};
+            ch.name = "asset_lo";
+            ch.type = smrast::tap::ExrPixelType::UINT;
+            ch.data.resize(16u * 96u * 4u);
+            for (size_t i = 0u; i < 16u * 96u; ++i) {
+                uint32_t v = static_cast<uint32_t>(i * 2654435761u);
+                std::memcpy(ch.data.data() + i * 4u, &v, 4u);
+            }
+            ep.channels.push_back(std::move(ch));
+            std::vector<smrast::tap::ExrPart> parts{std::move(ep)};
+            std::vector<uint8_t> b1, b0, b4;
+            CHECK(smrast::tap::encode_exr_multipart(parts, b1, nullptr, 1u));
+            CHECK(smrast::tap::encode_exr_multipart(parts, b0, nullptr, 0u));
+            CHECK(smrast::tap::encode_exr_multipart(parts, b4, nullptr, 4u));
+            CHECK(b0 == b1);
+            CHECK(b4 == b1);
         }
 
         std::remove(inl_p.c_str());

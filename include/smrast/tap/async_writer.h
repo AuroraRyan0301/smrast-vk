@@ -173,4 +173,12 @@ bool write_file_atomic(const std::string& path,
                        uint64_t seq,
                        std::string& err_out);
 
+// Convert raw RGBA/BGRA/A2B10G10R10/A2R10G10B10/RGBA16F pixels to P6 RGB8 PPM and write atomically (zero caller copy).
+bool write_rgba_ppm_atomic(const std::string& path,
+                           uint32_t w, uint32_t h, uint32_t vk_format,
+                           const uint8_t* raw_pixels, size_t raw_bytes,
+                           uint64_t seq,
+                           uint64_t& bytes_out,
+                           std::string& err_out);
+
 } // namespace smrast::tap
