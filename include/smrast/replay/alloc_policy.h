@@ -3,8 +3,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace smrast::replay {
 
@@ -200,4 +202,189 @@ inline bool is_pending_v2_commit_stale(uint64_t cur_fid, uint64_t rec_fid,
     return (cur_fid > rec_fid) && ((cur_fid - rec_fid) > max_lag);
 }
 
+inline bool is_ds_epoch_retired(const DsBindEpoch& st, uint64_t retired_sq_seq,
+                                const uint64_t lane_completed[3]) noexcept {
+    if (st.single_q_seq > retired_sq_seq) return false;
+    for (uint32_t l = 0u; l < 3u; ++l) {
+        if (st.mq_lane_val[l] > lane_completed[l]) return false;
+    }
+    return true;
+}
+
+struct StagedCopyGroup {
+    VkBuffer dst = VK_NULL_HANDLE;
+    std::vector<VkBufferCopy> regions; // strictly sorted by dstOffset and pairwise disjoint within group
+    bool disjoint = false;             // true iff pairwise disjoint with all earlier groups in the current wave
+};
+
+// Enqueue (src_off, dst_off, size) into dst with overlap-free wave merging and contiguous span coalescing.
+// Invariant: all groups in [wave_start, groups.size()) are pairwise disjoint in (dst, [dstOffset, dstOffset+size)),
+// so emit_pending_preamble only needs a TRANSFER->TRANSFER WAW barrier before a group with disjoint == false (gi > 0).
+inline void enqueue_staged_copy_group(std::vector<StagedCopyGroup>& groups, size_t& wave_start,
+                                      VkBuffer dst, VkDeviceSize src_off, VkDeviceSize dst_off, VkDeviceSize size,
+                                      size_t max_regions_per_group = 1024u) {
+    if (!dst || size == 0ull) return;
+    if (wave_start > groups.size()) wave_start = groups.size();
+    const VkDeviceSize dst_end = dst_off + size;
+    size_t target_gi = SIZE_MAX;
+    size_t target_pos = 0u;
+    for (size_t gi = wave_start; gi < groups.size(); ++gi) {
+        auto& g = groups[gi];
+        if (g.dst != dst) continue;
+        auto& regs = g.regions;
+        if (!regs.empty()) {
+            const auto& back = regs.back();
+            const VkDeviceSize back_end = back.dstOffset + back.size;
+            if (dst_off >= back_end) {
+                if (dst_off == back_end && back.srcOffset + back.size == src_off) {
+                    // Contiguous in both src and dst; safe only after confirming no later group in wave overlaps.
+                    if (target_gi == SIZE_MAX) { target_gi = gi; target_pos = SIZE_MAX; }
+                } else if (target_gi == SIZE_MAX && regs.size() < max_regions_per_group) {
+                    target_gi = gi; target_pos = regs.size();
+                }
+                continue;
+            }
+        }
+        auto it = std::lower_bound(regs.begin(), regs.end(), dst_off,
+                                   [](const VkBufferCopy& r, VkDeviceSize v) { return r.dstOffset < v; });
+        if (it != regs.end() && it->dstOffset < dst_end) {
+            // Overlap -> start new wave (disjoint=false emits WAW barrier when gi > 0)
+            wave_start = groups.size();
+            groups.push_back(StagedCopyGroup{dst, {{src_off, dst_off, size}}, false});
+            return;
+        }
+        if (it != regs.begin()) {
+            auto prev = it - 1;
+            if (prev->dstOffset + prev->size > dst_off) {
+                wave_start = groups.size();
+                groups.push_back(StagedCopyGroup{dst, {{src_off, dst_off, size}}, false});
+                return;
+            }
+        }
+        if (target_gi == SIZE_MAX && regs.size() < max_regions_per_group) {
+            target_gi = gi;
+            target_pos = static_cast<size_t>(it - regs.begin());
+        }
+    }
+    if (target_gi != SIZE_MAX) {
+        auto& regs = groups[target_gi].regions;
+        if (target_pos == SIZE_MAX) {
+            regs.back().size += size;
+            return;
+        }
+        if (target_pos > 0u) {
+            auto& prev = regs[target_pos - 1u];
+            if (prev.dstOffset + prev.size == dst_off && prev.srcOffset + prev.size == src_off) {
+                prev.size += size;
+                if (target_pos < regs.size()) {
+                    const auto& nxt = regs[target_pos];
+                    if (prev.dstOffset + prev.size == nxt.dstOffset && prev.srcOffset + prev.size == nxt.srcOffset) {
+                        prev.size += nxt.size;
+                        regs.erase(regs.begin() + static_cast<ptrdiff_t>(target_pos));
+                    }
+                }
+                return;
+            }
+        }
+        if (target_pos < regs.size()) {
+            auto& nxt = regs[target_pos];
+            if (dst_end == nxt.dstOffset && src_off + size == nxt.srcOffset) {
+                nxt.srcOffset = src_off;
+                nxt.dstOffset = dst_off;
+                nxt.size += size;
+                return;
+            }
+        }
+        regs.insert(regs.begin() + static_cast<ptrdiff_t>(target_pos), VkBufferCopy{src_off, dst_off, size});
+        return;
+    }
+    const bool disjoint_in_wave = (groups.size() > wave_start);
+    StagedCopyGroup g{};
+    g.dst = dst;
+    g.regions.push_back(VkBufferCopy{src_off, dst_off, size});
+    g.disjoint = disjoint_in_wave;
+    groups.push_back(std::move(g));
+}
+
+struct DsInitSpan {
+    uint32_t binding = 0u;
+    uint32_t first = 0u;
+    uint32_t count = 0u;
+};
+
+// Merge [first, first+count) into sorted disjoint init_spans and update total_init.
+// Returns false (and clears spans) if total_init would exceed max_total.
+inline bool record_ds_init_span(std::vector<DsInitSpan>& spans, uint32_t& total_init,
+                                uint32_t binding, uint32_t first, uint32_t count,
+                                uint32_t max_total = 256u) {
+    if (count == 0u) return true;
+    if (count > max_total) { spans.clear(); total_init = 0u; return false; }
+    uint64_t end = static_cast<uint64_t>(first) + count;
+    size_t i = 0u;
+    while (i < spans.size() && (spans[i].binding < binding ||
+           (spans[i].binding == binding && static_cast<uint64_t>(spans[i].first) + spans[i].count < first))) {
+        ++i;
+    }
+    uint64_t nfirst = first;
+    uint64_t nend = end;
+    uint32_t removed = 0u;
+    size_t j = i;
+    while (j < spans.size() && spans[j].binding == binding && spans[j].first <= nend) {
+        if (spans[j].first < nfirst) nfirst = spans[j].first;
+        uint64_t je = static_cast<uint64_t>(spans[j].first) + spans[j].count;
+        if (je > nend) nend = je;
+        removed += spans[j].count;
+        ++j;
+    }
+    const uint64_t ncount64 = nend - nfirst;
+    const uint64_t new_total = static_cast<uint64_t>(total_init - removed) + ncount64;
+    if (new_total > max_total) { spans.clear(); total_init = 0u; return false; }
+    DsInitSpan merged{binding, static_cast<uint32_t>(nfirst), static_cast<uint32_t>(ncount64)};
+    if (j == i) {
+        spans.insert(spans.begin() + static_cast<ptrdiff_t>(i), merged);
+    } else {
+        spans[i] = merged;
+        if (j > i + 1u) spans.erase(spans.begin() + static_cast<ptrdiff_t>(i + 1u), spans.begin() + static_cast<ptrdiff_t>(j));
+    }
+    total_init = static_cast<uint32_t>(new_total);
+    return true;
+}
+
+// Compute init_spans minus overwritten spans so shadow DS cloning never copies stale/destroyed descriptors
+// that are about to be replaced by the current UPDATE_DS / COPY_DS call.
+inline void build_shadow_ds_clone_spans(const std::vector<DsInitSpan>& init_spans,
+                                        const std::vector<DsInitSpan>& overwrites,
+                                        std::vector<DsInitSpan>& out) {
+    out.clear();
+    if (init_spans.empty()) return;
+    out = init_spans;
+    for (const auto& ow : overwrites) {
+        if (ow.count == 0u || out.empty()) continue;
+        const uint64_t o0 = ow.first;
+        const uint64_t o1 = o0 + ow.count;
+        for (size_t i = 0u; i < out.size(); ) {
+            if (out[i].binding != ow.binding) { ++i; continue; }
+            const uint64_t s0 = out[i].first;
+            const uint64_t s1 = s0 + out[i].count;
+            if (o1 <= s0 || o0 >= s1) { ++i; continue; }
+            if (o0 <= s0 && o1 >= s1) {
+                out.erase(out.begin() + static_cast<ptrdiff_t>(i));
+            } else if (o0 <= s0) {
+                out[i].first = static_cast<uint32_t>(o1);
+                out[i].count = static_cast<uint32_t>(s1 - o1);
+                ++i;
+            } else if (o1 >= s1) {
+                out[i].count = static_cast<uint32_t>(o0 - s0);
+                ++i;
+            } else {
+                DsInitSpan right{ow.binding, static_cast<uint32_t>(o1), static_cast<uint32_t>(s1 - o1)};
+                out[i].count = static_cast<uint32_t>(o0 - s0);
+                out.insert(out.begin() + static_cast<ptrdiff_t>(i + 1u), right);
+                i += 2u;
+            }
+        }
+    }
+}
+
 } // namespace smrast::replay
+

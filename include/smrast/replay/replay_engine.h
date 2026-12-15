@@ -137,6 +137,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     VkFence mq_present_fences[NUM_SLOTS]{};
     bool mq_present_inflight[NUM_SLOTS]{};
     uint64_t mq_present_lane_val[NUM_SLOTS][3]{};
+    uint64_t mq_present_upload_val[NUM_SLOTS]{};
     struct LastLaneSubmitDiag {
         const char* kind = "none";
         uint64_t val = 0, mq_seq = 0, sparse_seq = 0;
@@ -175,11 +176,8 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     std::vector<uint8_t> pending_upd_bytes;
     std::vector<PendingQReset> pending_qresets;
     // Persistent 64 MB mapped HOST_VISIBLE staging ring + batched vkCmdCopyBuffer (v4.2 fast-path)
-    struct PendingCopyGroup {
-        VkBuffer dst = VK_NULL_HANDLE;
-        std::vector<VkBufferCopy> regions;
-        bool disjoint = false;
-    };
+    using PendingCopyGroup = StagedCopyGroup;
+    size_t pending_copy_wave_start = 0u;
     struct StagingRelease {
         VkSemaphore sem = VK_NULL_HANDLE;
         uint64_t sem_val = 0;
@@ -215,6 +213,49 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     std::vector<uint64_t> scratch_mutated_ds;
     std::vector<uint8_t> scratch_reloc_buf;
     void resolve_ds_hazards(const std::vector<uint64_t>& mutated_ds);
+    // Shadow DS renaming on WAR (non-UAB, non-mutable, non-inline-UBO sets with <= 256 initialized descriptors)
+    struct DsShadowInfo {
+        uint64_t dsl_id = 0ull;
+        uint64_t dsl_gen = 0ull;
+        uint32_t var_cnt = 0u;
+        bool eligible = false;
+        std::vector<DsInitSpan> init_spans;
+        uint32_t total_init = 0u;
+    };
+    struct ShadowDsKey {
+        uint64_t dsl_id = 0ull;
+        uint32_t var_cnt = 0u;
+        bool operator==(const ShadowDsKey& o) const noexcept { return dsl_id == o.dsl_id && var_cnt == o.var_cnt; }
+    };
+    struct ShadowDsKeyHash {
+        size_t operator()(const ShadowDsKey& k) const noexcept {
+            uint64_t h = k.dsl_id ^ (static_cast<uint64_t>(k.var_cnt) * 0x9E3779B97F4A7C15ull);
+            h ^= h >> 33u; h *= 0xff51afd7ed558ccdull; h ^= h >> 33u;
+            return static_cast<size_t>(h);
+        }
+    };
+    struct RetiredShadowDs {
+        VkDescriptorSet ds = VK_NULL_HANDLE;
+        uint64_t dsl_id = 0ull;
+        uint64_t dsl_gen = 0ull;
+        uint32_t var_cnt = 0u;
+        DsBindEpoch epoch{};
+    };
+    uint64_t next_dsl_gen = 1ull;
+    std::unordered_map<uint64_t, DsShadowInfo> ds_shadow;
+    std::unordered_map<ShadowDsKey, std::vector<VkDescriptorSet>, ShadowDsKeyHash> shadow_ds_free;
+    std::deque<RetiredShadowDs> shadow_ds_retired;
+    std::vector<VkCopyDescriptorSet> scratch_clone_cps;
+    std::vector<DsInitSpan> scratch_clone_spans;
+    std::vector<DsInitSpan> scratch_ds_overwrites;
+    std::vector<uint64_t> scratch_rem_mutated_ds;
+    std::vector<std::pair<VkDescriptorSet, VkDescriptorSet>> scratch_ds_remap;
+    struct DsWriteTrack { uint64_t dsid; uint32_t binding; uint32_t first; uint32_t count; };
+    std::vector<DsWriteTrack> scratch_ds_tracks;
+    void reclaim_retired_shadow_ds();
+    void resolve_or_rename_ds_hazards(const std::vector<uint64_t>& mutated_ds,
+                                      const std::vector<DsWriteTrack>& tracks,
+                                      std::vector<std::pair<VkDescriptorSet, VkDescriptorSet>>& out_remap);
     struct CoalescedMqSub {
         std::vector<VkSemaphoreSubmitInfo> w_infos;
         std::vector<VkCommandBufferSubmitInfo> cb_infos;
@@ -271,6 +312,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         Other = 10,
     };
     double prof_mem_ms = 0.0;
+    double prof_pipe_ms = 0.0;
     double prof_ds_ms = 0.0;
     double prof_cb_rec_ms = 0.0;
     double prof_submit_ms = 0.0;
@@ -284,6 +326,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     uint64_t stat_drains_by_reason[11]{};
     uint64_t stat_wait_mq_lanes = 0;
     uint64_t stat_drain_mem = 0, stat_drain_ds = 0, stat_drain_frame = 0, stat_drain_other = 0;
+    uint64_t stat_ds_renames = 0, stat_ds_rename_hits = 0;
     uint64_t stat_staging_copies = 0;
     uint64_t stat_staging_bytes = 0;
     uint64_t stat_batches_submitted = 0;
@@ -297,8 +340,10 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     std::vector<VkDescriptorPool> dp_list;
     std::vector<VkDescriptorPool> dp_uab_list;
     struct DslMeta {
+        uint64_t gen = 0ull;
         bool is_uab = false;
         bool has_mutable = false;
+        bool has_inline_ubo = false;
         bool has_var_cnt = false;
         std::vector<std::vector<VkDescriptorType>> mut_lists;
         std::vector<std::pair<VkDescriptorType, uint32_t>> bindings;

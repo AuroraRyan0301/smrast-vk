@@ -411,11 +411,11 @@ int main(int argc, char** argv) {
         double bench_dump_ms_total = 0.0;
         double prof_prefetch_wait_ms = 0.0;
         double b_mem0 = 0.0, b_ds0 = 0.0, b_cb0 = 0.0, b_sub0 = 0.0, b_wait0 = 0.0, b_io0 = 0.0;
-        double b_tfz0 = 0.0, b_trs0 = 0.0, b_thw0 = 0.0;
-        uint64_t b_drains0 = 0, b_batches0 = 0, b_scopies0 = 0, b_sbytes0 = 0;
+        double b_tfz0 = 0.0, b_trs0 = 0.0, b_thw0 = 0.0, b_pipe0 = 0.0;
+        uint64_t b_drains0 = 0, b_batches0 = 0, b_scopies0 = 0, b_sbytes0 = 0, b_dsren0 = 0;
         double b_mem1 = 0.0, b_ds1 = 0.0, b_cb1 = 0.0, b_sub1 = 0.0, b_wait1 = 0.0, b_io1 = 0.0;
-        double b_tfz1 = 0.0, b_trs1 = 0.0, b_thw1 = 0.0;
-        uint64_t b_drains1 = 0, b_batches1 = 0, b_scopies1 = 0, b_sbytes1 = 0;
+        double b_tfz1 = 0.0, b_trs1 = 0.0, b_thw1 = 0.0, b_pipe1 = 0.0;
+        uint64_t b_drains1 = 0, b_batches1 = 0, b_scopies1 = 0, b_sbytes1 = 0, b_dsren1 = 0;
 
         for (size_t idx = 0; ; ++idx) {
             if (max_frames > 0 && fi >= max_frames) break;
@@ -496,6 +496,7 @@ int main(int argc, char** argv) {
                 b_tfz0 = eng.prof_tap_freeze_ms; b_trs0 = eng.prof_tap_resolve_ms; b_thw0 = eng.prof_tap_harvest_wait_ms;
                 b_drains0 = eng.stat_drains; b_batches0 = eng.stat_batches_submitted;
                 b_scopies0 = eng.stat_staging_copies; b_sbytes0 = eng.stat_staging_bytes;
+                b_pipe0 = eng.prof_pipe_ms; b_dsren0 = eng.stat_ds_renames;
             }
 
             double dump_ms = 0.0;
@@ -531,6 +532,7 @@ int main(int argc, char** argv) {
                     b_tfz1 = eng.prof_tap_freeze_ms; b_trs1 = eng.prof_tap_resolve_ms; b_thw1 = eng.prof_tap_harvest_wait_ms;
                     b_drains1 = eng.stat_drains; b_batches1 = eng.stat_batches_submitted;
                     b_scopies1 = eng.stat_staging_copies; b_sbytes1 = eng.stat_staging_bytes;
+                    b_pipe1 = eng.prof_pipe_ms; b_dsren1 = eng.stat_ds_renames;
                 }
             }
             fi++;
@@ -639,13 +641,13 @@ int main(int argc, char** argv) {
                    full_avg_ms, full_fps, tail_flush_ms);
             if (b_mem1 > 0.0 || b_cb1 > 0.0 || b_wait1 > 0.0) {
                 double nf = (double)vals.size();
-                printf("[smrast_replay --prof] per-frame ms: io_wait=%.2f mem=%.2f ds=%.2f cb_rec=%.2f submit=%.2f gpu_wait=%.2f tap_fz=%.2f tap_res=%.2f | drains=%llu (steady=%llu mem=%llu ds=%llu frame=%llu) batches=%.1f/f staging=%.2f MB/f (%llu copies)\n",
+                printf("[smrast_replay --prof] per-frame ms: io_wait=%.2f mem=%.2f ds=%.2f cb_rec=%.2f pipe=%.2f submit=%.2f gpu_wait=%.2f tap_fz=%.2f tap_res=%.2f | drains=%llu (steady=%llu mem=%llu ds=%llu frame=%llu) batches=%.1f/f ds_ren=%llu staging=%.2f MB/f (%llu copies)\n",
                        (b_io1 - b_io0) / nf, (b_mem1 - b_mem0) / nf, (b_ds1 - b_ds0) / nf,
-                       (b_cb1 - b_cb0) / nf, (b_sub1 - b_sub0) / nf, (b_wait1 - b_wait0) / nf,
+                       (b_cb1 - b_cb0) / nf, (b_pipe1 - b_pipe0) / nf, (b_sub1 - b_sub0) / nf, (b_wait1 - b_wait0) / nf,
                        (b_tfz1 - b_tfz0) / nf, (b_trs1 - b_trs0) / nf,
                        (unsigned long long)(b_drains1 - b_drains0), (unsigned long long)eng.stat_drains_steady,
                        (unsigned long long)eng.stat_drain_mem, (unsigned long long)eng.stat_drain_ds, (unsigned long long)eng.stat_drain_frame,
-                       (double)(b_batches1 - b_batches0) / nf,
+                       (double)(b_batches1 - b_batches0) / nf, (unsigned long long)(b_dsren1 - b_dsren0),
                        (double)(b_sbytes1 - b_sbytes0) / (nf * 1024.0 * 1024.0), (unsigned long long)(b_scopies1 - b_scopies0));
             }
         }
