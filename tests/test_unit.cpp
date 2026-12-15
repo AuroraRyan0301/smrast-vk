@@ -5495,17 +5495,22 @@ TEST_CASE("icd MonotonicRing contiguous wrap, reclaim, overflow, and concurrency
         r.init("mt", 4096u, true);
         std::atomic<uint32_t> seen[4096];
         for (auto& x : seen) x.store(0u);
+        std::atomic<uint32_t> overflows{0u};
         std::vector<std::thread> ts;
         for (int t = 0; t < 4; ++t) {
             ts.emplace_back([&]() {
                 for (int i = 0; i < 1024; ++i) {
                     auto res = r.alloc(1u, false);
-                    CHECK_FALSE(res.overflow);
-                    seen[res.offset].fetch_add(1u, std::memory_order_relaxed);
+                    if (res.overflow || res.offset >= 4096u) {
+                        overflows.fetch_add(1u, std::memory_order_relaxed);
+                    } else {
+                        seen[res.offset].fetch_add(1u, std::memory_order_relaxed);
+                    }
                 }
             });
         }
         for (auto& th : ts) th.join();
+        CHECK_EQ(overflows.load(), 0u);
         CHECK_FALSE(r.has_overflowed());
         for (auto& x : seen) CHECK_EQ(x.load(), 1u);
     }
