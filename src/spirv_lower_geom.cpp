@@ -911,8 +911,20 @@ bool sm_lower_tess_ctrl_spirv(const std::vector<uint32_t>& in_spv,
         for (size_t p = 5; p < in_spv.size(); ) {
             uint32_t w0 = in_spv[p], wc = w0 >> 16, op = w0 & 0xFFFFu;
             if (wc == 0 || p + wc > in_spv.size()) break;
-            if (op == 16u && wc >= 4u && in_spv[p + 2] == SpvExecutionModeOutputVertices)
-                meta.out_cp = std::clamp(in_spv[p + 3], 1u, 32u);
+            if (op == 16u && wc >= 3u) {
+                uint32_t mode = in_spv[p + 2];
+                if (mode == SpvExecutionModeOutputVertices && wc >= 4u)
+                    meta.out_cp = std::clamp(in_spv[p + 3], 1u, 32u);
+                else if (mode == SpvExecutionModeTriangles)             { meta.domain = 0u; meta.has_domain = true; }
+                else if (mode == SpvExecutionModeQuads)                 { meta.domain = 1u; meta.has_domain = true; }
+                else if (mode == SpvExecutionModeIsolines)              { meta.domain = 2u; meta.has_domain = true; }
+                else if (mode == SpvExecutionModeSpacingEqual)          { meta.spacing = 0u; meta.has_spacing = true; }
+                else if (mode == SpvExecutionModeSpacingFractionalEven) { meta.spacing = 1u; meta.has_spacing = true; }
+                else if (mode == SpvExecutionModeSpacingFractionalOdd)  { meta.spacing = 2u; meta.has_spacing = true; }
+                else if (mode == SpvExecutionModeVertexOrderCw)         { meta.ccw = 0u; meta.has_ccw = true; }
+                else if (mode == SpvExecutionModeVertexOrderCcw)        { meta.ccw = 1u; meta.has_ccw = true; }
+                else if (mode == SpvExecutionModePointMode)             { meta.point_mode = 1u; meta.has_point_mode = true; }
+            }
             p += wc;
         }
     }
@@ -1144,10 +1156,17 @@ bool sm_lower_tess_eval_spirv(const std::vector<uint32_t>& in_spv,
                               uint32_t sm_set_idx,
                               std::vector<uint32_t>& out_comp_spv,
                               std::string& err,
-                              SmTessEvalLowerMeta* out_meta) {
+                              SmTessEvalLowerMeta* out_meta,
+                              const SmTessCtrlLowerMeta* tcs_meta) {
     SmCancelDisableGuard _cancel_guard;
     SmTessEvalLowerMeta meta{};
     meta.domain = 0; meta.spacing = 0; meta.ccw = 1; meta.point_mode = 0; meta.out_topo = 0;
+    if (tcs_meta) {
+        if (tcs_meta->has_domain)     meta.domain = tcs_meta->domain;
+        if (tcs_meta->has_spacing)    meta.spacing = tcs_meta->spacing;
+        if (tcs_meta->has_ccw)        meta.ccw = tcs_meta->ccw;
+        if (tcs_meta->has_point_mode) meta.point_mode = tcs_meta->point_mode;
+    }
     if (in_spv.size() >= 5 && in_spv[0] == 0x07230203u) {
         for (size_t p = 5; p < in_spv.size(); ) {
             uint32_t w0 = in_spv[p], wc = w0 >> 16, op = w0 & 0xFFFFu;
@@ -1252,8 +1271,7 @@ bool sm_lower_tess_eval_spirv(const std::vector<uint32_t>& in_spv,
     ss << "int sm_gl_PrimitiveShadingRate = 0;\n";
     ss << "int sm_prim_id = 0;\n";
     if (wg_row_cached) {
-        ss << "shared uint sm_sbase_prim;\n";
-        ss << "shared vec4 sm_srow[" << (2u * 17u * out_stride) << "u];\n";
+        sm_emit_hw_tessellator_shared(ss, out_stride, true);
     }
     ss << "\n";
 
@@ -1322,6 +1340,9 @@ bool sm_lower_tess_eval_spirv(const std::vector<uint32_t>& in_spv,
         }
     };
 
+    ss << "void sm_eval_and_store(vec3 tc, uint dst_v) {\n";
+    emit_tes_eval_body("sm_out_verts", "dst_v * sm_ts.tes_out_stride_vec4", false);
+    ss << "}\n\n";
     if (wg_row_cached) {
         std::string srow_base = "rslot * " + std::to_string(out_stride) + "u";
         ss << "void sm_eval_to_srow(vec3 tc, uint rslot) {\n";
@@ -1333,17 +1354,14 @@ bool sm_lower_tess_eval_spirv(const std::vector<uint32_t>& in_spv,
         ss << "    uint n  = min(" << out_stride << "u, sm_ts.tes_out_stride_vec4);\n";
         ss << "    for (uint c = 0u; c < n; ++c) sm_out_verts[ob + c] = sm_srow[sb + c];\n";
         ss << "}\n\n";
-    } else {
-        ss << "void sm_eval_and_store(vec3 tc, uint dst_v) {\n";
-        emit_tes_eval_body("sm_out_verts", "dst_v * sm_ts.tes_out_stride_vec4", false);
-        ss << "}\n\n";
+        sm_emit_hw_tessellator_helpers(ss);
     }
 
     ss << "int sm_quant_tess(float lvl) {\n";
-    ss << "    float c = clamp(lvl, 1.0, 16.0);\n";
-    ss << "    if (sm_ts.spacing == 1u) { int n = int(ceil(c)); if (n > 1 && (n & 1) != 0) n++; return min(n, 16); }\n";
-    ss << "    if (sm_ts.spacing == 2u) { int n = int(ceil(c)); if ((n & 1) == 0) n++; return min(n, 15); }\n";
-    ss << "    return clamp(int(ceil(c)), 1, 16);\n";
+    ss << "    float c = clamp(lvl, 1.0, 64.0);\n";
+    ss << "    if (sm_ts.spacing == 1u) { int n = int(ceil(max(c, 2.0))); if ((n & 1) != 0) n++; return min(n, 64); }\n";
+    ss << "    if (sm_ts.spacing == 2u) { int n = int(ceil(c)); if ((n & 1) == 0) n++; return min(n, 63); }\n";
+    ss << "    return clamp(int(ceil(c)), 1, 64);\n";
     ss << "}\n";
 
     if (!wg_row_cached) {
@@ -1471,118 +1489,25 @@ bool sm_lower_tess_eval_spirv(const std::vector<uint32_t>& in_spv,
     ss << "    }\n";
 
     // Fixed-function patch domain subdivision (Triangles / Quads / Isolines)
-    if (meta.domain == 0u) { // Triangles
+    const uint32_t tess_srow_half = sm_tess_srow_half_for_stride(out_stride);
+    if (wg_per_patch_tri) {
+        sm_emit_hw_tessellator_tri_main(ss, tess_srow_half);
+    } else if (wg_per_patch_quad) {
+        sm_emit_hw_tessellator_quad_main(ss, tess_srow_half);
+    } else if (meta.domain == 0u) { // Triangles (point_mode)
         ss << "    if (!(sm_tess_outer[0] > 0.0 && sm_tess_outer[1] > 0.0 && sm_tess_outer[2] > 0.0)) return;\n";
         ss << "    int N = sm_quant_tess(max(max(sm_tess_outer[0], sm_tess_outer[1]), max(sm_tess_outer[2], sm_tess_inner[0])));\n";
         ss << "    float invN = 1.0 / float(N);\n";
-        if (meta.point_mode) {
-            ss << "    for (int i = 0; i <= N; ++i) for (int j = 0; j <= N - i; ++j) {\n";
-            ss << "        float u = float(i) * invN, v = float(j) * invN;\n";
-            ss << "        sm_emit_pt(vec3(u, v, max(0.0, 1.0 - u - v)));\n";
-            ss << "    }\n";
-        } else if (wg_per_patch_tri) {
-            // Opt 14.1: 64-thread workgroup-per-patch + 1 atomicAdd/patch + 2-row SMEM vertex reuse!
-            ss << "    if (lid == 0u) sm_sbase_prim = atomicAdd(sm_disp_cmds[14u], uint(N * N));\n";
-            ss << "    barrier();\n";
-            ss << "    uint base_p = sm_sbase_prim;\n";
-            ss << "    if (base_p >= sm_ts.max_out_prims) return;\n";
-            ss << "    bool ccw = (sm_ts.flags & 1u) != 0u;\n";
-            ss << "    if (lid <= uint(N)) {\n";
-            ss << "        float v0 = float(lid) * invN;\n";
-            ss << "        sm_eval_to_srow(vec3(0.0, v0, max(0.0, 1.0 - v0)), lid);\n";
-            ss << "    }\n";
-            ss << "    barrier();\n";
-            ss << "    for (int i = 0; i < N; ++i) {\n";
-            ss << "        uint prv = uint(i & 1) * 17u;\n";
-            ss << "        uint cur = uint((i + 1) & 1) * 17u;\n";
-            ss << "        int rem = N - i;\n";
-            ss << "        if (lid <= uint(rem - 1)) {\n";
-            ss << "            float u1 = float(i + 1) * invN, v1 = float(lid) * invN;\n";
-            ss << "            sm_eval_to_srow(vec3(u1, v1, max(0.0, 1.0 - float(i + 1 + int(lid)) * invN)), cur + lid);\n";
-            ss << "        }\n";
-            ss << "        barrier();\n";
-            ss << "        if (lid < uint(rem)) {\n";
-            ss << "            uint r00 = prv + lid, r10 = cur + lid, r01 = prv + lid + 1u, r11 = cur + lid + 1u;\n";
-            ss << "            uint p0 = base_p + uint(i * (2 * N - i)) + lid * 2u;\n";
-            ss << "            if (p0 < sm_ts.max_out_prims) {\n";
-            ss << "                sm_copy_srow_vert(r00, p0 * 3u + 0u);\n";
-            ss << "                sm_copy_srow_vert(ccw ? r10 : r01, p0 * 3u + 1u);\n";
-            ss << "                sm_copy_srow_vert(ccw ? r01 : r10, p0 * 3u + 2u);\n";
-            ss << "            }\n";
-            ss << "            if (int(lid) + 1 < rem) {\n";
-            ss << "                uint p1 = p0 + 1u;\n";
-            ss << "                if (p1 < sm_ts.max_out_prims) {\n";
-            ss << "                    sm_copy_srow_vert(r10, p1 * 3u + 0u);\n";
-            ss << "                    sm_copy_srow_vert(ccw ? r11 : r01, p1 * 3u + 1u);\n";
-            ss << "                    sm_copy_srow_vert(ccw ? r01 : r11, p1 * 3u + 2u);\n";
-            ss << "                }\n";
-            ss << "            }\n";
-            ss << "        }\n";
-            ss << "        barrier();\n";
-            ss << "    }\n";
-        } else {
-            ss << "    for (int i = 0; i < N; ++i) {\n";
-            ss << "        for (int j = 0; j < N - i; ++j) {\n";
-            ss << "            vec3 p00 = vec3(float(i)*invN, float(j)*invN, max(0.0, 1.0 - float(i+j)*invN));\n";
-            ss << "            vec3 p10 = vec3(float(i+1)*invN, float(j)*invN, max(0.0, 1.0 - float(i+1+j)*invN));\n";
-            ss << "            vec3 p01 = vec3(float(i)*invN, float(j+1)*invN, max(0.0, 1.0 - float(i+j+1)*invN));\n";
-            ss << "            vec3 p11 = vec3(float(i+1)*invN, float(j+1)*invN, max(0.0, 1.0 - float(i+j+2)*invN));\n";
-            ss << "            int ntri = (i + j + 2 <= N) ? 2 : 1;\n";
-            ss << "            for (int st = 0; st < ntri; ++st) {\n";
-            ss << "                sm_emit_tri((st == 0) ? p00 : p10, (st == 0) ? p10 : p11, p01);\n";
-            ss << "            }\n";
-            ss << "        }\n";
-            ss << "    }\n";
-        }
-    } else if (meta.domain == 1u) { // Quads
+        ss << "    for (int i = 0; i <= N; ++i) for (int j = 0; j <= N - i; ++j) {\n";
+        ss << "        float u = float(i) * invN, v = float(j) * invN;\n";
+        ss << "        sm_emit_pt(vec3(u, v, max(0.0, 1.0 - u - v)));\n";
+        ss << "    }\n";
+    } else if (meta.domain == 1u) { // Quads (point_mode)
         ss << "    if (!(sm_tess_outer[0] > 0.0 && sm_tess_outer[1] > 0.0 && sm_tess_outer[2] > 0.0 && sm_tess_outer[3] > 0.0)) return;\n";
         ss << "    int Nu = sm_quant_tess(max(max(sm_tess_outer[1], sm_tess_outer[3]), sm_tess_inner[0]));\n";
         ss << "    int Nv = sm_quant_tess(max(max(sm_tess_outer[0], sm_tess_outer[2]), sm_tess_inner[1]));\n";
         ss << "    float iu = 1.0 / float(Nu), iv = 1.0 / float(Nv);\n";
-        if (meta.point_mode) {
-            ss << "    for (int j = 0; j <= Nv; ++j) for (int i = 0; i <= Nu; ++i) sm_emit_pt(vec3(float(i)*iu, float(j)*iv, 0.0));\n";
-        } else if (wg_per_patch_quad) {
-            // Opt 14.1: 64-thread workgroup-per-patch + 1 atomicAdd/patch + 2-row SMEM vertex reuse (6x fewer TES evals!)
-            ss << "    if (lid == 0u) sm_sbase_prim = atomicAdd(sm_disp_cmds[14u], uint(Nu * Nv * 2));\n";
-            ss << "    barrier();\n";
-            ss << "    uint base_p = sm_sbase_prim;\n";
-            ss << "    if (base_p >= sm_ts.max_out_prims) return;\n";
-            ss << "    bool ccw = (sm_ts.flags & 1u) != 0u;\n";
-            ss << "    if (lid <= uint(Nu)) sm_eval_to_srow(vec3(float(lid) * iu, 0.0, 0.0), lid);\n";
-            ss << "    barrier();\n";
-            ss << "    for (int j = 0; j < Nv; ++j) {\n";
-            ss << "        uint prv = uint(j & 1) * 17u;\n";
-            ss << "        uint cur = uint((j + 1) & 1) * 17u;\n";
-            ss << "        if (lid <= uint(Nu)) sm_eval_to_srow(vec3(float(lid) * iu, float(j + 1) * iv, 0.0), cur + lid);\n";
-            ss << "        barrier();\n";
-            ss << "        if (lid < uint(Nu)) {\n";
-            ss << "            uint r00 = prv + lid, r10 = prv + lid + 1u, r01 = cur + lid, r11 = cur + lid + 1u;\n";
-            ss << "            uint p0 = base_p + uint(j * Nu + int(lid)) * 2u;\n";
-            ss << "            if (p0 < sm_ts.max_out_prims) {\n";
-            ss << "                sm_copy_srow_vert(r00, p0 * 3u + 0u);\n";
-            ss << "                sm_copy_srow_vert(ccw ? r10 : r11, p0 * 3u + 1u);\n";
-            ss << "                sm_copy_srow_vert(ccw ? r11 : r10, p0 * 3u + 2u);\n";
-            ss << "            }\n";
-            ss << "            uint p1 = p0 + 1u;\n";
-            ss << "            if (p1 < sm_ts.max_out_prims) {\n";
-            ss << "                sm_copy_srow_vert(r00, p1 * 3u + 0u);\n";
-            ss << "                sm_copy_srow_vert(ccw ? r11 : r01, p1 * 3u + 1u);\n";
-            ss << "                sm_copy_srow_vert(ccw ? r01 : r11, p1 * 3u + 2u);\n";
-            ss << "            }\n";
-            ss << "        }\n";
-            ss << "        barrier();\n";
-            ss << "    }\n";
-        } else {
-            ss << "    for (int j = 0; j < Nv; ++j) for (int i = 0; i < Nu; ++i) {\n";
-            ss << "        vec3 p00 = vec3(float(i)*iu,   float(j)*iv,   0.0);\n";
-            ss << "        vec3 p10 = vec3(float(i+1)*iu, float(j)*iv,   0.0);\n";
-            ss << "        vec3 p01 = vec3(float(i)*iu,   float(j+1)*iv, 0.0);\n";
-            ss << "        vec3 p11 = vec3(float(i+1)*iu, float(j+1)*iv, 0.0);\n";
-            ss << "        for (int st = 0; st < 2; ++st) {\n";
-            ss << "            sm_emit_tri(p00, (st == 0) ? p10 : p11, (st == 0) ? p11 : p01);\n";
-            ss << "        }\n";
-            ss << "    }\n";
-        }
+        ss << "    for (int j = 0; j <= Nv; ++j) for (int i = 0; i <= Nu; ++i) sm_emit_pt(vec3(float(i)*iu, float(j)*iv, 0.0));\n";
     } else { // Isolines
         ss << "    if (!(sm_tess_outer[0] > 0.0 && sm_tess_outer[1] > 0.0)) return;\n";
         ss << "    int Nl = sm_quant_tess(sm_tess_outer[0]);\n";

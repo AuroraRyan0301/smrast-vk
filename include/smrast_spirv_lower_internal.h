@@ -146,3 +146,9 @@ void sm_emit_unpack_clip_cull(std::ostringstream& ss, const char* ind,
                               const std::string& clip_arr, const std::string& cull_arr);
 
 uint32_t sm_vk_vtx_attr_words(VkFormat fmt);
+
+uint32_t sm_tess_srow_half_for_stride(uint32_t out_stride_vec4);
+void sm_emit_hw_tessellator_shared(std::ostringstream& ss, uint32_t out_stride_vec4, bool use_ring_cache);
+void sm_emit_hw_tessellator_helpers(std::ostringstream& ss);
+void sm_emit_hw_tessellator_tri_main(std::ostringstream& ss, uint32_t srow_half);
+void sm_emit_hw_tessellator_quad_main(std::ostringstream& ss, uint32_t srow_half);

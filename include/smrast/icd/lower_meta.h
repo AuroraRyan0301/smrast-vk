@@ -106,6 +106,15 @@ struct SmTessCtrlLowerMeta {
     bool writes_cull_dist = false;
     uint32_t clip_count = 0;
     uint32_t cull_count = 0;
+    // Tessellation execution modes declared on TCS (per Vulkan spec, DXVK/HLSL emits these on TCS).
+    bool has_domain = false;
+    bool has_spacing = false;
+    bool has_ccw = false;
+    bool has_point_mode = false;
+    uint32_t domain = 0;      // 0=triangles, 1=quads, 2=isolines
+    uint32_t spacing = 0;     // 0=equal, 1=frac_even, 2=frac_odd
+    uint32_t ccw = 1;
+    uint32_t point_mode = 0;
 };
 
 struct SmTessEvalLowerMeta {
@@ -136,7 +145,8 @@ bool sm_lower_tess_eval_spirv(const std::vector<uint32_t>& in_spv,
                               uint32_t sm_set_idx,
                               std::vector<uint32_t>& out_comp_spv,
                               std::string& err,
-                              SmTessEvalLowerMeta* out_meta = nullptr);
+                              SmTessEvalLowerMeta* out_meta = nullptr,
+                              const SmTessCtrlLowerMeta* tcs_meta = nullptr);
 
 struct SmFsBindlessMeta {
     bool     bindless_ok = false;

@@ -23,7 +23,7 @@ static bool sm_compile_gfx_geom_stages(SmDevice* dev, SmPipeline* sp,
     }
     if (tes_spv_ptr) {
         std::vector<uint32_t> comp_spv; std::string err;
-        if (!sm_lower_tess_eval_spirv(*tes_spv_ptr, tes_spec, sp->layout->sm_set_index, comp_spv, err, &tes_meta)) {
+        if (!sm_lower_tess_eval_spirv(*tes_spv_ptr, tes_spec, sp->layout->sm_set_index, comp_spv, err, &tes_meta, tcs_spv_ptr ? &tcs_meta : nullptr)) {
             fprintf(stderr, "[SmRast] TES lowering failed: %s\n", err.c_str()); return false;
         }
         sp->has_tess             = true;
