@@ -29,6 +29,7 @@
 #include "smrast_flags.h"
 #include "smrast_config.h"
 #include "smrast/icd/ring_allocator.h"
+#include "smrast/icd/barrier_tracker.h"
 #include "smrast_batch_plan.h"
 #include "smrast_caps.h"
 #include "smrast_dispatch.h"
@@ -2162,29 +2163,7 @@ struct SmCommandBuffer {
     bool one_time_submit = false;
     bool has_gfx_rp = false;
     // v1.6/v26/v28 Provably-sound consumer-scoped barrier coalescer state (eliminates redundant inter-pass/EndRP/linear-alias/xfer barriers)
-    bool cb_comp_for_comp = true;
-    bool cb_comp_for_xfer = true;
-    bool cb_comp_for_ind  = true;             // Opt 26.1: exact compute -> DRAW_INDIRECT dirty bit
-    bool cb_xfer_for_comp = true;             // Opt 28.1: exact TRANSFER -> COMPUTE dirty bit
-    bool cb_xfer_for_xfer = true;             // Opt 28.1: exact TRANSFER -> TRANSFER dirty bit
-    bool cb_xfer_for_ind  = true;             // Opt 28.1: exact TRANSFER -> DRAW_INDIRECT dirty bit
-    bool cb_comp_emulated_xfer = false;       // Opt 29.1: true iff a Compute BDA copy emulated a TRANSFER write since last sync
-    bool cb_bda_cpy_need_bar = true;          // Opt 30.1: true iff a deferred COMPUTE->TRANSFER barrier is pending before next CopyBufBDA
-    VkPipelineStageFlags cb_deferred_bar_dst = 0u; // Opt 26.1: deferred TRANSFER | DRAW_INDIRECT dst stages from ALL_COMMANDS barriers
-    // Wave 3H-6: Per-buffer transfer-write tracking (prevents unrelated 16B CopyBuf from forcing DrawQuad/Clear barriers!)
-    bool     cb_xfer_dirty      = true;
-    VkBuffer cb_xfer_wr_bufs[8] = {};
-    uint32_t cb_xfer_wr_buf_cnt = 0u;
-    bool     cb_xfer_img_dirty  = true;
-    bool     cb_xfer_buf_overflow = true;
-    // Wave 3B-2 / 3D-3: Render-Graph per-image + SSBO compute hazard tracker (elides disjoint DrawQuad / Clear / AppCS / Barrier!)
-    struct SmCompImgSub { SmImage* img; uint16_t mip; uint16_t lay; }; // 0xFFFF = wildcard
-    SmCompImgSub cb_comp_wr_imgs[32] = {};
-    uint32_t     cb_comp_wr_cnt = 0;
-    SmImage*     cb_comp_rd_imgs[64] = {};
-    uint32_t     cb_comp_rd_cnt = 0;
-    bool         cb_comp_img_unknown = true;
-    bool         cb_comp_ssbo_dirty = true;
+    smrast::icd::BarrierTracker barriers;
     bool ran_bindless_comp = false;
     uint32_t cur_rast_slot = 0;
     std::vector<SmSecCmd> sec_cmds;

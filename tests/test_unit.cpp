@@ -5539,3 +5539,84 @@ TEST_CASE("icd MonotonicRing contiguous wrap, reclaim, overflow, and concurrency
         CHECK_EQ(wm.draw, 40ull);
     }
 }
+
+#include "smrast/icd/barrier_tracker.h"
+
+TEST_CASE("icd BarrierTracker explicit RAW/WAW/WAR transitions and elision") {
+    using namespace smrast::icd;
+
+    SUBCASE("reset_dirty is conservative and compute_barrier clears comp+xfer except indirect") {
+        BarrierTracker bt;
+        bt.reset_dirty();
+        CHECK(bt.comp_for(kStageAllGpu));
+        CHECK(bt.xfer_for(kStageAllGpu));
+        CHECK(bt.comp_img_unknown);
+        CHECK(bt.comp_ssbo_dirty);
+        auto pb = bt.plan_compute_barrier();
+        CHECK(pb.emit);
+        CHECK_EQ(pb.src_stages, static_cast<uint8_t>(kStageCompute | kStageTransfer));
+        CHECK_EQ(pb.dst_stages, static_cast<uint8_t>(kStageCompute | kStageTransfer));
+        CHECK_FALSE(bt.comp_for(kStageCompute | kStageTransfer));
+        CHECK_FALSE(bt.xfer_for(kStageCompute | kStageTransfer));
+        CHECK(bt.comp_for(kStageIndirect));
+        CHECK(bt.xfer_for(kStageIndirect));
+        auto pb2 = bt.plan_compute_barrier();
+        CHECK_FALSE(pb2.emit);
+        CHECK_EQ(bt.stat_elided, 1ull);
+    }
+
+    SUBCASE("fine-grained image subresource and quad conflict elision") {
+        BarrierTracker bt;
+        bt.plan_compute_barrier();
+        const int imgA = 1, imgB = 2;
+        const void* wrA[1] = {&imgA};
+        const uint16_t m0[1] = {0u}, l0[1] = {0u};
+        bt.mark_comp_tracked(wrA, m0, l0, 1u, nullptr, 0u, false);
+        CHECK(bt.has_comp_img_conflict(&imgA, 0u, 1u, 0u, 1u, false));
+        CHECK_FALSE(bt.has_comp_img_conflict(&imgA, 1u, 1u, 0u, 1u, false));
+        CHECK_FALSE(bt.has_comp_img_conflict(&imgB, 0u, 1u, 0u, 1u, false));
+        const void* wrB[1] = {&imgB};
+        CHECK(bt.has_quad_conflict(wrB, m0, l0, 1u, wrA, 1u, false));
+        CHECK_FALSE(bt.has_quad_conflict(wrB, m0, l0, 1u, nullptr, 0u, false));
+        bt.mark_comp_tracked(nullptr, nullptr, nullptr, 0u, wrB, 1u, false);
+        CHECK(bt.has_comp_img_conflict(&imgB, 0u, 1u, 0u, 1u, true));
+        CHECK_FALSE(bt.has_comp_img_conflict(&imgB, 0u, 1u, 0u, 1u, false));
+        bt.mark_comp_tracked(nullptr, nullptr, nullptr, 0u, nullptr, 0u, true);
+        CHECK(bt.has_quad_conflict(wrB, m0, l0, 1u, nullptr, 0u, true));
+    }
+
+    SUBCASE("transfer buffer tracking and overflow fallback") {
+        BarrierTracker bt;
+        bt.plan_compute_barrier();
+        bt.mark_xfer_buf(0x100u);
+        CHECK(bt.xfer_hits_buf(0x100u));
+        CHECK_FALSE(bt.xfer_hits_buf(0x200u));
+        for (uint64_t i = 1u; i <= BarrierTracker::kMaxXferWrBufs; ++i) bt.mark_xfer_buf(i);
+        CHECK(bt.xfer_buf_overflow);
+        CHECK(bt.xfer_hits_buf(0x9999u));
+        auto px = bt.plan_xfer_to_compute(false);
+        CHECK(px.emit);
+        CHECK_EQ(px.src_stages, static_cast<uint8_t>(kStageTransfer));
+        CHECK_EQ(px.dst_stages, static_cast<uint8_t>(kStageCompute));
+        CHECK_FALSE(bt.xfer_hits_buf(0x100u));
+        CHECK(bt.xfer_for(kStageIndirect));
+    }
+
+    SUBCASE("deferred indirect and transfer flush + external barrier prune") {
+        BarrierTracker bt;
+        bt.plan_compute_barrier();
+        bt.mark_comp_emulated_xfer();
+        bt.defer_dst(kStageTransfer | kStageIndirect);
+        bt.on_external_barrier(true, false, true, false, false, false, true);
+        CHECK(bt.comp_emulated_xfer);
+        CHECK_EQ(bt.deferred_dst, static_cast<uint8_t>(kStageTransfer | kStageIndirect));
+        bt.on_external_barrier(true, false, false, true, false, true, true);
+        CHECK_EQ(bt.deferred_dst, static_cast<uint8_t>(kStageIndirect));
+        auto pi = bt.plan_flush_deferred_ind();
+        CHECK(pi.emit);
+        CHECK_EQ(pi.dst_stages, static_cast<uint8_t>(kStageAllGpu));
+        CHECK_EQ(bt.deferred_dst, static_cast<uint8_t>(kStageNone));
+        CHECK_FALSE(bt.comp_emulated_xfer);
+        CHECK_FALSE(bt.plan_flush_deferred_end_cb().emit);
+    }
+}

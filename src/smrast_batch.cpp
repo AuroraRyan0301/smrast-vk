@@ -2307,7 +2307,7 @@ static bool sm_wave_prep_fip_one(SmCommandBuffer* scb, SmDrawBatch& B, SmWaveSta
                 dev->fn.CmdPushConstants(scb->real_cb, dev->rast.ind_prep_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rpc), &rpc);
                 dev->fn.CmdDispatch(scb->real_cb, 1, 1, 1);
             } else {
-                if (scb->cb_comp_for_xfer) emit_compute_barrier(scb);
+                if (scb->barriers.comp_for(smrast::icd::kStageTransfer)) emit_compute_barrier(scb);
                 static const uint32_t kZeroMeta[2] = {0u, 0u};
                 static const uint32_t kZeroActiveAndBatch[8] = {0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u};
                 dev->fn.CmdUpdateBuffer(scb->real_cb, S.tile_count_buf, (VkDeviceSize)cap_tiles * 4, 8, kZeroMeta);
@@ -3160,7 +3160,7 @@ static void sm_batch_emit_occ_direct(SmBatchRasterCtx& ctx) {
         for (uint32_t i = 1u; i < K && occ_single_q; ++i)
             if (B.draws[i].occ_query_idx != q0) occ_single_q = false;
         const bool occ_multi_q = (!occ_single_q && K >= 2u && K <= 512u);
-        if (scb->cb_xfer_for_comp) emit_xfer_to_compute_barrier(scb);
+        if (scb->barriers.xfer_for(smrast::icd::kStageCompute)) emit_xfer_to_compute_barrier(scb);
         uint32_t ws_f2 = sm_fine_ws_flags2(pers_fine, SM_DC_WS_FINE_0, SM_DC_WS_BASE);
         uint32_t occ_f2 = occ_single_q
             ? SM_FINE_F2_RO_PAINTER_OCC_ONE

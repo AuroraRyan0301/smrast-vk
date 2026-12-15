@@ -3213,13 +3213,13 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
             scb->dyn_col_layout[0] = VK_IMAGE_LAYOUT_GENERAL;
         } else if (sanitize_layout(scb->dyn_col_layout[0]) != VK_IMAGE_LAYOUT_GENERAL) {
             VkImageMemoryBarrier ibar{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
-                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | (scb->cb_xfer_for_comp ? (VkAccessFlags)VK_ACCESS_TRANSFER_WRITE_BIT : (VkAccessFlags)0u),
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | (scb->barriers.xfer_for(smrast::icd::kStageCompute) ? (VkAccessFlags)VK_ACCESS_TRANSFER_WRITE_BIT : (VkAccessFlags)0u),
                 VK_ACCESS_SHADER_WRITE_BIT,
                 sanitize_layout(scb->dyn_col_layout[0]), VK_IMAGE_LAYOUT_GENERAL,
                 VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, col_imgs[0]->real_img,
                 {VK_IMAGE_ASPECT_COLOR_BIT, scb->dyn_col_mip[0], 1, scb->dyn_col_lay[0], 1}};
             dev->fn.CmdPipelineBarrier(scb->real_cb,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (scb->cb_xfer_for_comp ? (VkPipelineStageFlags)VK_PIPELINE_STAGE_TRANSFER_BIT : (VkPipelineStageFlags)0u),
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (scb->barriers.xfer_for(smrast::icd::kStageCompute) ? (VkPipelineStageFlags)VK_PIPELINE_STAGE_TRANSFER_BIT : (VkPipelineStageFlags)0u),
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &ibar);
             scb->dyn_col_layout[0] = VK_IMAGE_LAYOUT_GENERAL;
         }
@@ -3259,13 +3259,10 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
             else can_rg_track = false;
         }
         bool quad_reads_ssbo = (pipe->vs_uses_bindless_heap || scb->cond_render_active);
-        bool quad_xfer_haz = scb->cb_xfer_dirty && (scb->cb_xfer_img_dirty || scb->cb_xfer_buf_overflow ||
-                                                    pipe->vs_uses_bindless_heap || scb->cond_render_active);
-        auto xfer_hits_buf = [&](VkBuffer b) -> bool {
-            for (uint32_t xi = 0u; xi < scb->cb_xfer_wr_buf_cnt; ++xi)
-                if (scb->cb_xfer_wr_bufs[xi] == b) return true;
-            return false;
-        };
+        const bool q_xfer_dirty = scb->barriers.xfer_for(smrast::icd::kStageCompute);
+        bool quad_xfer_haz = q_xfer_dirty && (scb->barriers.xfer_img_dirty || scb->barriers.xfer_buf_overflow ||
+                                              pipe->vs_uses_bindless_heap || scb->cond_render_active);
+        auto xfer_hits_buf = [&](VkBuffer b) -> bool { return scb->barriers.xfer_hits_buf(sm_vk_buf_key(b)); };
         for (uint8_t b = 0u; b < pipe->vsfs_vb_count; ++b) {
             uint8_t vb_slot = pipe->vsfs_vb_binds[b];
             SmBuffer* vbb = (vb_slot < SM_MAX_VTX_BINDINGS) ? scb->vtx_bufs[vb_slot] : nullptr;
@@ -3274,7 +3271,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
                 vbb->app_bda_queried.load(std::memory_order_relaxed)) {
                 quad_reads_ssbo = true;
             }
-            if (scb->cb_xfer_dirty && !quad_xfer_haz && (!vbb || xfer_hits_buf(vbb->real_buf))) quad_xfer_haz = true;
+            if (q_xfer_dirty && !quad_xfer_haz && (!vbb || xfer_hits_buf(vbb->real_buf))) quad_xfer_haz = true;
         }
         if (can_rg_track) {
             std::lock_guard<std::mutex> dlk(dev->mtx);
@@ -3282,11 +3279,11 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
                 if (scb->gfx_set_mask & (1u << s)) {
                     const auto* dm = sm_find_ds_meta_locked(dev, scb->gfx_sets[s]);
                     if (!dm || dm->imgs_overflow || dm->has_storage_img) { can_rg_track = false; break; }
-                    if (dm->bufs_overflow) { quad_reads_ssbo = true; if (scb->cb_xfer_dirty) quad_xfer_haz = true; }
+                    if (dm->bufs_overflow) { quad_reads_ssbo = true; if (q_xfer_dirty) quad_xfer_haz = true; }
                     else {
                         for (const auto& br : dm->bufs) {
                             if (!br.is_ubo) quad_reads_ssbo = true;
-                            if (scb->cb_xfer_dirty && !quad_xfer_haz && xfer_hits_buf(br.buf)) quad_xfer_haz = true;
+                            if (q_xfer_dirty && !quad_xfer_haz && xfer_hits_buf(br.buf)) quad_xfer_haz = true;
                         }
                     }
                     for (SmImage* ri : dm->imgs) {
@@ -3299,25 +3296,10 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
                 }
             }
         }
-        bool need_q_bar = (!can_rg_track || quad_xfer_haz || scb->cb_comp_img_unknown ||
-                           (scb->cb_comp_ssbo_dirty && quad_reads_ssbo));
-        if (!need_q_bar && scb->cb_comp_for_comp) {
-            for (uint32_t i = 0; i < scb->cb_comp_wr_cnt && !need_q_bar; ++i) {
-                const auto& w = scb->cb_comp_wr_imgs[i];
-                for (uint32_t wi = 0u; wi < rg_wr_cnt; ++wi) {
-                    if (sm_cb_comp_img_sub_overlaps(w, rg_wr_imgs[wi], rg_wr_mips[wi], 1u, rg_wr_lays[wi], 1u)) { need_q_bar = true; break; }
-                }
-                if (need_q_bar) break;
-                for (uint32_t r = 0; r < rg_rd_cnt; ++r) {
-                    if (w.img == rg_rd_imgs[r]) { need_q_bar = true; break; }
-                }
-            }
-            for (uint32_t r = 0; r < scb->cb_comp_rd_cnt && !need_q_bar; ++r) {
-                for (uint32_t wi = 0u; wi < rg_wr_cnt; ++wi) {
-                    if (scb->cb_comp_rd_imgs[r] == rg_wr_imgs[wi]) { need_q_bar = true; break; }
-                }
-            }
-        }
+        bool need_q_bar = (!can_rg_track || quad_xfer_haz ||
+                           scb->barriers.has_quad_conflict(
+                               reinterpret_cast<const void* const*>(rg_wr_imgs), rg_wr_mips, rg_wr_lays, rg_wr_cnt,
+                               reinterpret_cast<const void* const*>(rg_rd_imgs), rg_rd_cnt, quad_reads_ssbo));
         if (need_q_bar) emit_compute_ready_barrier(scb);
         // v1.8/v2.0 True 1-Dispatch Fused VS+FS Quad (+ Permanent GENERAL Direct imageStore -> 0 per-mip layout barriers!)
         uint32_t fs_dyn_off = slot * (uint32_t)sizeof(SmFsParamsUBO);
