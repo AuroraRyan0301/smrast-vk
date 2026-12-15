@@ -1416,6 +1416,12 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
 
     void flush_uncommitted_v2_submits();
 
+    bool exec_op_resources(uint8_t op, Cursor& c, uint64_t fid);
+    bool exec_op_pipelines(uint8_t op, Cursor& c, const std::string& pool_dir, const ZstdDec& zstd);
+    bool exec_op_descriptors(uint8_t op, Cursor& c, const std::string& pool_dir, const ZstdDec& zstd, uint64_t fid);
+    bool exec_op_submit(uint8_t op, Cursor& c, const std::string& pool_dir, const ZstdDec& zstd,
+                        const std::string& render_out, uint64_t fid, size_t& rendered_cnt,
+                        uint64_t dump_from, const std::unordered_set<uint64_t>* dump_set, double* out_dump_ms);
     bool exec_stream(Cursor& c, const std::string& pool_dir, const ZstdDec& zstd,
                      const std::string& render_out, uint64_t fid, size_t& rendered_cnt, uint64_t dump_from = 0,
                      const std::unordered_set<uint64_t>* dump_set = nullptr, double* out_dump_ms = nullptr);

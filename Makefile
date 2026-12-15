@@ -28,7 +28,7 @@ SYNC_SRCS    := src/sync/sync_graph.cpp src/sync/runtime_scheduler.cpp src/sync/
 SPIRV_SRCS   := src/spirv/parser.cpp src/spirv/asset_mrt_pass.cpp src/spirv/taint_bda_pass.cpp src/smrast_config.cpp src/smrast_dispatch.cpp
 TAP_SRCS     := src/tap/visibility_provider.cpp src/tap/async_writer.cpp src/tap/output_pipeline.cpp src/tap/exr_writer.cpp src/smrast_replay_tap.cpp src/smrast_asset_index.cpp src/asset/smas02_reader.cpp src/asset/resolver_context.cpp
 CAPTURE_SRCS := src/capture/dirty_backends.cpp src/capture/frame_encoder.cpp src/capture/calllog_state.cpp
-REPLAY_SRCS  := src/replay/zstd_pool.cpp src/replay/image_io.cpp src/replay/vk_device_ctx.cpp src/replay/trace_verify.cpp src/replay/checkpoint.cpp src/replay/engine_core.cpp src/replay/tap_driver.cpp src/replay/taint_driver.cpp src/replay/seccmd_recorder.cpp src/replay/stream_executor.cpp src/c_api.cpp
+REPLAY_SRCS  := src/replay/zstd_pool.cpp src/replay/image_io.cpp src/replay/vk_device_ctx.cpp src/replay/trace_verify.cpp src/replay/checkpoint.cpp src/replay/engine_init.cpp src/replay/engine_sync.cpp src/replay/engine_resources.cpp src/replay/engine_core.cpp src/replay/tap_driver.cpp src/replay/taint_driver.cpp src/replay/seccmd_recorder.cpp src/replay/exec_resources.cpp src/replay/exec_pipelines.cpp src/replay/exec_descriptors.cpp src/replay/exec_submit.cpp src/replay/stream_executor.cpp src/c_api.cpp
 
 TRACE_OBJS   := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(TRACE_SRCS))
 SYNC_OBJS    := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(SYNC_SRCS))
@@ -86,8 +86,9 @@ $(LIB_REPLAY): $(REPLAY_OBJS) | $(BUILD_DIR)
 $(TARGET): $(ICD_OBJS) $(LIB_SPIRV) $(LIB_TAP) $(LIB_CAPTURE) $(LIB_TRACE) | $(BUILD_DIR)
 	$(CXX) $(ICD_OBJS) $(LIB_CAPTURE) $(LIB_TAP) $(LIB_SPIRV) $(LIB_TRACE) -o $@ $(LDFLAGS)
 
-$(CALLLOG_LAYER): src/smrast_calllog_layer.cpp $(LIB_CAPTURE) $(LIB_TRACE) include/smrast_calllog.h include/smrast_seccmd.h include/smrast_trace_compiler.h | $(BUILD_DIR)
-	$(CXX) -O3 -std=c++17 -fPIC -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-parameter -Wno-unused-function -Iinclude $(VK_EXTRA_INC) -shared src/smrast_calllog_layer.cpp $(LIB_CAPTURE) $(LIB_TRACE) -o $@ -ldl -lpthread
+CALLLOG_LAYER_SRCS := src/smrast_calllog_layer.cpp src/capture/layer_state.cpp src/capture/layer_device.cpp src/capture/layer_wsi.cpp src/capture/layer_sync.cpp src/capture/layer_cmd.cpp
+$(CALLLOG_LAYER): $(CALLLOG_LAYER_SRCS) src/capture/layer_internal.h $(LIB_CAPTURE) $(LIB_TRACE) include/smrast_calllog.h include/smrast_seccmd.h include/smrast_trace_compiler.h | $(BUILD_DIR)
+	$(CXX) -O3 -std=c++17 -fPIC -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-parameter -Wno-unused-function -Iinclude -Isrc $(VK_EXTRA_INC) -shared $(CALLLOG_LAYER_SRCS) $(LIB_CAPTURE) $(LIB_TRACE) -o $@ -ldl -lpthread
 
 $(CALLLOG_LAYER_JSON): | $(BUILD_DIR)
 	printf '{\n  "file_format_version": "1.0.0",\n  "layer": {\n    "name": "VK_LAYER_SMRAST_calllog",\n    "type": "GLOBAL",\n    "library_path": "./libVkLayer_SMRAST_calllog.so",\n    "api_version": "1.3.290",\n    "implementation_version": "4",\n    "description": "SmCallLog v4.0 Hardware+Software Agnostic Lossless Capture Layer"\n  }\n}\n' > $@
