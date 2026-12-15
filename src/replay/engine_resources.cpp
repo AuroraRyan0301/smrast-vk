@@ -334,7 +334,15 @@ VkShaderModule VkReplayEngine::get_or_create_inline_mod(uint64_t h0, uint64_t h1
 
 bool VkReplayEngine::ensure_slot_buf(ReadbackSlot& s, VkDeviceSize bytes) {
     if (s.cap >= bytes && s.ptr) return true;
-    VkDeviceSize sz = std::max<VkDeviceSize>(bytes, 16ull * 1024ull * 1024ull);
+    // Grow geometrically rounded to 16 MiB so fluctuating Asset-MRT RT provenance slices avoid reallocating every frame.
+    VkDeviceSize target = std::max<VkDeviceSize>(bytes, 16ull << 20);
+    if (s.cap > 0ull) {
+        target = std::max<VkDeviceSize>(target, s.cap + (s.cap >> 1u));
+    } else if (bytes > (16ull << 20)) {
+        target = bytes + (bytes >> 1u);
+    }
+    constexpr VkDeviceSize kRbAlign = 16ull << 20;
+    VkDeviceSize sz = (target + kRbAlign - 1ull) & ~(kRbAlign - 1ull);
     VkBuffer new_buf = VK_NULL_HANDLE;
     VkDeviceMemory new_mem = VK_NULL_HANDLE;
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, sz, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE};
@@ -379,9 +387,33 @@ bool VkReplayEngine::ensure_slot_buf(ReadbackSlot& s, VkDeviceSize bytes) {
     return true;
 }
 
+std::shared_ptr<void> VkReplayEngine::acquire_present_slot_guard(uint32_t slot) {
+    if (slot >= kPresentRbSlots) return {};
+    {
+        std::lock_guard<std::mutex> lk(tap_slot_mtx_);
+        present_refs[slot]++;
+    }
+    return std::shared_ptr<void>(static_cast<void*>(this), [this, slot](void*) {
+        bool zero = false;
+        {
+            std::lock_guard<std::mutex> lk(tap_slot_mtx_);
+            if (present_refs[slot] > 0u) --present_refs[slot];
+            zero = (present_refs[slot] == 0u);
+        }
+        if (zero) tap_slot_cv_.notify_all();
+    });
+}
+
+void VkReplayEngine::wait_present_slot_cpu_idle(uint32_t slot) {
+    if (slot >= kPresentRbSlots) return;
+    std::unique_lock<std::mutex> lk(tap_slot_mtx_);
+    tap_slot_cv_.wait(lk, [&]() { return present_refs[slot] == 0u; });
+}
+
 bool VkReplayEngine::ensure_present_readback(uint32_t slot, VkDeviceSize bytes) {
     if (slot >= kPresentRbSlots || present_pending[slot].faulted) return false;
     if (present_pending[slot].pending && !harvest_pending_present_readback(slot)) return false;
+    wait_present_slot_cpu_idle(slot);
     return ensure_slot_buf(present_rb_ring[slot], bytes);
 }
 
@@ -415,12 +447,25 @@ bool VkReplayEngine::rotate_readback_slot() {
     // Never select or reuse a FaultedLeaked slot (N01). Prefer a completely idle slot first.
     {
         std::lock_guard<std::mutex> lk(tap_slot_mtx_);
-        for (uint32_t k = 1u; k <= nslots; ++k) {
+        // Pass 1a: reuse an already-allocated idle slot different from rb_ring_idx (preserves N01 alternation telemetry).
+        for (uint32_t k = 1u; k < nslots; ++k) {
             const uint32_t cand = (rb_ring_idx + k) % nslots;
-            if (!smrast::tap::tap_epoch_is_faulted(pending_tap_epochs[cand].state) &&
+            if (rb_ring[cand].buf != VK_NULL_HANDLE &&
+                !smrast::tap::tap_epoch_is_faulted(pending_tap_epochs[cand].state) &&
                 !pending_tap_epochs[cand].pending && rb_refs[cand] == 0u) {
                 chosen = cand;
                 break;
+            }
+        }
+        // Pass 1b: allocate a fresh idle slot (only when no other allocated slot is idle).
+        if (chosen >= nslots) {
+            for (uint32_t k = 1u; k <= nslots; ++k) {
+                const uint32_t cand = (rb_ring_idx + k) % nslots;
+                if (!smrast::tap::tap_epoch_is_faulted(pending_tap_epochs[cand].state) &&
+                    !pending_tap_epochs[cand].pending && rb_refs[cand] == 0u) {
+                    chosen = cand;
+                    break;
+                }
             }
         }
         if (chosen >= nslots) {

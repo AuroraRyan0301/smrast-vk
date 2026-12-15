@@ -481,6 +481,38 @@ void VkReplayEngine::submit_mq_batch(uint8_t qslot, const std::vector<SmClSemOpV
     }
 }
 
+void VkReplayEngine::poll_completed_present_readbacks() {
+    if (!GetSemaphoreCounterValue || !upload_sem || device_lost) return;
+    bool any_pending = false;
+    for (uint32_t s = 0u; s < kPresentRbSlots; ++s) {
+        if (present_pending[s].pending && !present_pending[s].faulted) { any_pending = true; break; }
+    }
+    if (!any_pending) return;
+    uint64_t cur = 0ull;
+    if (GetSemaphoreCounterValue(dev, upload_sem, &cur) != VK_SUCCESS) return;
+    if (cur > last_present_waited_val) last_present_waited_val = cur;
+    uint32_t order[kPresentRbSlots];
+    uint32_t cnt = 0u;
+    for (uint32_t s = 0u; s < kPresentRbSlots; ++s) {
+        const auto& pp = present_pending[s];
+        if (pp.pending && !pp.faulted && pp.wait_sem_val <= cur) order[cnt++] = s;
+    }
+    for (uint32_t i = 1u; i < cnt; ++i) {
+        const uint32_t key = order[i];
+        uint32_t j = i;
+        while (j > 0u && (present_pending[key].fid < present_pending[order[j - 1u]].fid ||
+                          (present_pending[key].fid == present_pending[order[j - 1u]].fid &&
+                           present_pending[key].wait_sem_val < present_pending[order[j - 1u]].wait_sem_val))) {
+            order[j] = order[j - 1u];
+            --j;
+        }
+        order[j] = key;
+    }
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        (void)harvest_pending_present_readback(order[i], nullptr);
+    }
+}
+
 bool VkReplayEngine::harvest_pending_present_readback(uint32_t slot, double* opt_out_mean) {
     if (slot >= kPresentRbSlots) return false;
     PendingPresentReadback& pp = present_pending[slot];
@@ -509,19 +541,50 @@ bool VkReplayEngine::harvest_pending_present_readback(uint32_t slot, double* opt
     const uint8_t* p = present_rb_ring[slot].ptr;
     double mean = 0.0;
     if (p && pp.w > 0u && pp.h > 0u && pp.bytes > 0u) {
-        if ((pp.log_frame || opt_out_mean) && pp.bpp == 4u) {
-            const size_t npix = (size_t)pp.w * (size_t)pp.h;
+        const uint32_t pw = pp.w, ph = pp.h;
+        const uint32_t pfmt = (uint32_t)pp.fmt;
+        const size_t pbpp = pp.bpp, pbytes = pp.bytes;
+        const uint64_t pfid = pp.fid;
+        const bool do_log = pp.log_frame;
+        std::string path = std::move(pp.out_path);
+        const bool compute_mean_sync = (opt_out_mean != nullptr);
+        if (compute_mean_sync && pbpp == 4u) {
+            const size_t npix = (size_t)pw * (size_t)ph;
             uint64_t sum_rgb = 0ull;
             for (size_t i = 0; i < npix; ++i) {
                 sum_rgb += (uint64_t)p[i * 4u + 0u] + (uint64_t)p[i * 4u + 1u] + (uint64_t)p[i * 4u + 2u];
             }
             mean = (double)sum_rgb / (3.0 * (double)npix);
         }
-        std::vector<uint8_t> raw_copy(p, p + pp.bytes);
-        tap_writer.enqueue_ppm_from_rgba(pp.out_path, pp.w, pp.h, (uint32_t)pp.fmt, std::move(raw_copy));
-        if (pp.log_frame) {
+        std::shared_ptr<void> guard = acquire_present_slot_guard(slot);
+        const size_t acct = (size_t)pw * (size_t)ph * 3u;
+        const bool log_in_worker = do_log && !compute_mean_sync;
+        tap_writer.enqueue_custom(
+            path, acct,
+            [this, path, pw, ph, pfmt, pbpp, p, pbytes, pfid, log_in_worker, guard = std::move(guard)](
+                std::string& err, uint64_t& out_b) mutable -> bool {
+                double wmean = 0.0;
+                if (log_in_worker && pbpp == 4u) {
+                    const size_t npix = (size_t)pw * (size_t)ph;
+                    uint64_t sum_rgb = 0ull;
+                    for (size_t i = 0; i < npix; ++i) {
+                        sum_rgb += (uint64_t)p[i * 4u + 0u] + (uint64_t)p[i * 4u + 1u] + (uint64_t)p[i * 4u + 2u];
+                    }
+                    wmean = (double)sum_rgb / (3.0 * (double)npix);
+                }
+                const bool ok = smrast::tap::write_rgba_ppm_atomic(
+                    path, pw, ph, pfmt, p, pbytes, tap_writer.next_seq(), out_b, err);
+                guard.reset();
+                if (ok && log_in_worker) {
+                    printf("[smrast_replay --render] Frame %llu -> %s (%ux%u, mean=%.2f)\n",
+                           (unsigned long long)pfid, path.c_str(), pw, ph, wmean);
+                    fflush(stdout);
+                }
+                return ok;
+            });
+        if (do_log && compute_mean_sync) {
             printf("[smrast_replay --render] Frame %llu -> %s (%ux%u, mean=%.2f)\n",
-                   (unsigned long long)pp.fid, pp.out_path.c_str(), pp.w, pp.h, mean);
+                   (unsigned long long)pfid, path.c_str(), pw, ph, mean);
             fflush(stdout);
         }
     }
@@ -559,6 +622,9 @@ bool VkReplayEngine::flush_all_pending_present_readbacks() {
     for (uint32_t i = 0u; i < cnt; ++i) {
         if (!harvest_pending_present_readback(order[i])) ok = false;
     }
+    for (uint32_t s = 0u; s < kPresentRbSlots; ++s) {
+        wait_present_slot_cpu_idle(s);
+    }
     return ok;
 }
 
@@ -573,10 +639,49 @@ bool VkReplayEngine::dump_present_ppm(uint64_t rec_img, uint32_t w, uint32_t h, 
                 (unsigned long long)rec_img, (void*)im, w, h);
         return false;
     }
+    poll_completed_present_readbacks();
     uint32_t slot = kPresentRbSlots;
-    for (uint32_t k = 0u; k < kPresentRbSlots; ++k) {
-        const uint32_t cand = (present_rb_idx + k) % kPresentRbSlots;
-        if (!present_pending[cand].faulted) { slot = cand; break; }
+    {
+        std::lock_guard<std::mutex> lk(tap_slot_mtx_);
+        for (uint32_t k = 0u; k < kPresentRbSlots; ++k) {
+            const uint32_t cand = (present_rb_idx + k) % kPresentRbSlots;
+            if (present_rb_ring[cand].buf != VK_NULL_HANDLE &&
+                !present_pending[cand].faulted && !present_pending[cand].pending && present_refs[cand] == 0u) {
+                slot = cand;
+                break;
+            }
+        }
+        if (slot >= kPresentRbSlots) {
+            for (uint32_t k = 0u; k < kPresentRbSlots; ++k) {
+                const uint32_t cand = (present_rb_idx + k) % kPresentRbSlots;
+                if (!present_pending[cand].faulted && !present_pending[cand].pending && present_refs[cand] == 0u) {
+                    slot = cand;
+                    break;
+                }
+            }
+        }
+        if (slot >= kPresentRbSlots) {
+            uint32_t best_refs = UINT32_MAX;
+            for (uint32_t k = 0u; k < kPresentRbSlots; ++k) {
+                const uint32_t cand = (present_rb_idx + k) % kPresentRbSlots;
+                if (!present_pending[cand].faulted && !present_pending[cand].pending && present_refs[cand] < best_refs) {
+                    best_refs = present_refs[cand];
+                    slot = cand;
+                }
+            }
+        }
+    }
+    if (slot >= kPresentRbSlots) {
+        for (uint32_t k = 0u; k < kPresentRbSlots; ++k) {
+            const uint32_t cand = (present_rb_idx + k) % kPresentRbSlots;
+            if (present_pending[cand].faulted) continue;
+            if (slot >= kPresentRbSlots ||
+                present_pending[cand].wait_sem_val < present_pending[slot].wait_sem_val ||
+                (present_pending[cand].wait_sem_val == present_pending[slot].wait_sem_val &&
+                 present_pending[cand].fid < present_pending[slot].fid)) {
+                slot = cand;
+            }
+        }
     }
     if (slot >= kPresentRbSlots) {
         fprintf(stderr, "[replay] ERROR: dump_present_ppm all present readback slots quarantined\n");
@@ -658,8 +763,18 @@ bool VkReplayEngine::dump_present_ppm(uint64_t rec_img, uint32_t w, uint32_t h, 
         }
         out_mean = (double)sum_rgb / (3.0 * (double)npix);
     }
-    std::vector<uint8_t> raw_copy(p, p + (size_t)bytes);
-    tap_writer.enqueue_ppm_from_rgba(out_path, w, h, (uint32_t)fmt, std::move(raw_copy));
+    std::shared_ptr<void> guard = acquire_present_slot_guard(slot);
+    const size_t pbytes = (size_t)bytes;
+    const uint32_t pfmt = (uint32_t)fmt;
+    tap_writer.enqueue_custom(
+        out_path, (size_t)w * (size_t)h * 3u,
+        [this, out_path, w, h, pfmt, p, pbytes, guard = std::move(guard)](
+            std::string& err, uint64_t& out_b) mutable -> bool {
+            const bool ok = smrast::tap::write_rgba_ppm_atomic(
+                out_path, w, h, pfmt, p, pbytes, tap_writer.next_seq(), out_b, err);
+            guard.reset();
+            return ok;
+        });
     if (log_frame) {
         printf("[smrast_replay --render] Frame %llu -> %s (%ux%u, mean=%.2f)\n",
                (unsigned long long)fid, out_path.c_str(), w, h, out_mean);

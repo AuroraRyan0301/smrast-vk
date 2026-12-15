@@ -32,11 +32,23 @@ bool VkReplayEngine::rotate_tap_staging_slot() {
     uint32_t chosen = kTapStagingSlots;
     {
         std::lock_guard<std::mutex> lk(tap_slot_mtx_);
-        for (uint32_t k = 1u; k <= nslots; ++k) {
+        const uint32_t k_start = tap_staging_gpu_unwaited ? 1u : 0u;
+        const uint32_t k_end = tap_staging_gpu_unwaited ? nslots : (nslots - 1u);
+        for (uint32_t k = k_start; k <= k_end; ++k) {
             const uint32_t cand = (tap_staging_idx + k) % nslots;
-            if (!tap_staging_pending[cand].faulted && !tap_staging_pending[cand].pending && staging_refs[cand] == 0u) {
+            if (tap_staging_ring[cand].buf != VK_NULL_HANDLE &&
+                !tap_staging_pending[cand].faulted && !tap_staging_pending[cand].pending && staging_refs[cand] == 0u) {
                 chosen = cand;
                 break;
+            }
+        }
+        if (chosen >= nslots) {
+            for (uint32_t k = 1u; k <= nslots; ++k) {
+                const uint32_t cand = (tap_staging_idx + k) % nslots;
+                if (!tap_staging_pending[cand].faulted && !tap_staging_pending[cand].pending && staging_refs[cand] == 0u) {
+                    chosen = cand;
+                    break;
+                }
             }
         }
         if (chosen >= nslots) {
@@ -78,6 +90,7 @@ bool VkReplayEngine::rotate_tap_staging_slot() {
     tap_staging_ptr = sl.ptr;
     tap_staging_cap = sl.cap;
     tap_staging_dirty = false;
+    tap_staging_gpu_unwaited = false;
     return true;
 }
 
@@ -93,8 +106,10 @@ bool VkReplayEngine::ensure_tap_staging(VkDeviceSize need) {
     }
     if (sl.buf) return false; // fixed per-slot cap to prevent mid-frame reallocation of recorded copy target
     wait_staging_slot_cpu_idle(tap_staging_idx);
-    const VkDeviceSize base_sz = (nslots <= 4u) ? (192ull << 20) : (256ull << 20);
-    VkDeviceSize sz = (need <= base_sz) ? base_sz : std::max<VkDeviceSize>(need, 512ull << 20);
+    // Use a tiny 4 MiB staging slot when only indirect-IB metadata copies are active (Asset-MRT without GBuffer/PreUI/ROI).
+    const bool need_img_staging = tap_cfg.gbuf_enabled || tap_cfg.preui_enabled || tap_cfg.auto_roi_enabled;
+    const VkDeviceSize base_sz = need_img_staging ? ((nslots <= 4u) ? (128ull << 20) : (160ull << 20)) : (4ull << 20);
+    VkDeviceSize sz = (need <= base_sz) ? base_sz : std::max<VkDeviceSize>(need, need_img_staging ? (512ull << 20) : (16ull << 20));
     auto try_alloc = [&](VkDeviceSize try_sz) -> bool {
         VkBuffer buf = VK_NULL_HANDLE;
         VkDeviceMemory mem = VK_NULL_HANDLE;
@@ -1177,6 +1192,12 @@ bool VkReplayEngine::harvest_pending_tap_epoch(uint32_t slot, bool async_offload
     ep.state = smrast::tap::TapEpochState::Complete;
     const uint8_t* slot_ptr = rb_ring[slot].ptr;
     if (!slot_ptr || ep.w == 0u || ep.h == 0u) {
+        if (ep.write_draws_jsonl && !ep.tap_dir.empty()) {
+            char jpath[512];
+            snprintf(jpath, sizeof(jpath), "%s/f%06llu_draws.jsonl", ep.tap_dir.c_str(), (unsigned long long)ep.fid);
+            tap_writer.enqueue_atomic_text(
+                jpath, sm_replay_tap_format_draws_jsonl(ep.draws, asset_index.empty() ? nullptr : &asset_index));
+        }
         ep.pending = false;
         ep.state = smrast::tap::TapEpochState::Free;
         return true;
@@ -1332,7 +1353,17 @@ bool VkReplayEngine::harvest_pending_tap_epoch(uint32_t slot, bool async_offload
             bin_tpl.pixel_group_ids = pixel_group_ids.data();
             bin_tpl.pixel_img_ids = pixel_img_ids.data();
             bin_tpl.stats = astats;
-            has_bundle = smrast::tap::build_tap_asset_bundle_jobs(bin_tpl, tx_planes, commit_job);
+            if (cep.write_draws_jsonl && !cep.tap_dir.empty()) {
+                char jpath[512];
+                snprintf(jpath, sizeof(jpath), "%s/f%06llu_draws.jsonl", cep.tap_dir.c_str(), (unsigned long long)cep.fid);
+                tx_planes.push_back(smrast::tap::AsyncTapWriter::make_atomic_text_job(
+                    jpath, sm_replay_tap_format_draws_jsonl(cep.draws, asset_idx_ptr)));
+            }
+            std::vector<smrast::tap::AsyncTapWriter::Job> bundle_planes;
+            has_bundle = smrast::tap::build_tap_asset_bundle_jobs(bin_tpl, bundle_planes, commit_job);
+            if (has_bundle) {
+                for (auto& bj : bundle_planes) tx_planes.push_back(std::move(bj));
+            }
 
             const size_t total_static = astats.fingerprint_avail_px;
             printf("[smrast_replay --tap] Asset-MRT f%06llu (slot=%u): covered=%zu tex_res=%zu smas=%zu (geom=%zu rt_inh=%zu ver_asset=%zu ver_grp=%zu) static_hash=%zu gpu_rt=%zu ambig=%zu unaccounted=%zu (static_tot=%zu, uniq_assets=%zu, uniq_imgs=%zu, ib_miss=%zu, gpu_red=%u(draw=%u,prov=%u)/%u/ovf%u, rps=%u, draws=%llu, pipes=%llu/%llu)\n",
@@ -1352,10 +1383,10 @@ bool VkReplayEngine::harvest_pending_tap_epoch(uint32_t slot, bool async_offload
             tap_writer.enqueue_frame_transaction(std::move(tx_planes), std::move(commit_job));
             return true;
         }
-        const uint32_t live_exr_t = tap_writer.recommended_exr_threads();
-        const uint32_t use_exr_t = (live_exr_t > 0u) ? live_exr_t : exr_threads;
+        (void)exr_threads;
+        // 0u delegates EXR ZIPS encoding to the shared FIFO work-stealing pool in exr_writer.cpp.
         return tap_writer.run_frame_transaction_inline(
-            std::move(tx_planes), std::move(commit_job), use_exr_t, err_out, files_out, bytes_out);
+            std::move(tx_planes), std::move(commit_job), /*exr_threads=*/0u, err_out, files_out, bytes_out);
     };
 
     if (async_offload) {
@@ -1436,6 +1467,7 @@ void VkReplayEngine::tap_begin_frame(uint64_t fid, bool want_tap) {
     // flush pending uploads and wait ONLY on already-resolved lanes if a previous Tap frame touched staging.
     poll_completed_tap_epochs();
     poll_completed_tap_staging();
+    poll_completed_present_readbacks();
     bool rotated_staging = false;
     if (tap_staging_dirty || tap_staging_pending[tap_staging_idx].pending) {
         rotated_staging = rotate_tap_staging_slot();
@@ -2265,6 +2297,7 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
     mkdir(tap_dir.c_str(), 0755);
     poll_completed_tap_epochs();
     poll_completed_tap_staging();
+    poll_completed_present_readbacks();
 
     // Because dump_present_ppm and tap_staging_ring are pipelined asynchronously on MQ traces,
     // wait on the main thread ONLY when launching dependent ID/Hide/7MRT passes, reading ind_ib_copies,
@@ -2411,14 +2444,18 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
         ps.has_normal_copy = has_normal_copy;
         ps.normal_copy = std::move(normal_copy);
         tap_staging_dirty = true;
+        tap_staging_gpu_unwaited = (!frame_gpu_done && ps.wait_sem_val > last_present_waited_val);
         if (frame_gpu_done || ps.wait_sem_val <= last_present_waited_val) {
             (void)harvest_pending_tap_staging(stg_slot);
         } else {
             poll_completed_tap_staging();
         }
+    } else if (tap_staging_dirty) {
+        tap_staging_gpu_unwaited = !frame_gpu_done;
     }
 
     // 3. Track B Single-Pass Inline Pixel-Level Asset Provenance + DrawID MRT readback (zero heuristics!)
+    bool draws_jsonl_deferred = false;
     if (tap_cfg.asset_mrt_enabled && tap_frame.inline_asset_cleared && tap_asset_img && tap_asset_draw_img && tap_asset_w > 0 && tap_asset_h > 0) {
         // For 7-MRT BasePasses (nc==7, e.g. UE4/UE5 on DX11/DX12), maxColorAttachments==8 allows only
         // the [7] Asset-MRT inline; recover exact per-pixel draw_ids via our 1-attachment depth-equal ID-Pass!
@@ -2585,6 +2622,7 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
             ep.h = tap_asset_h;
             ep.draw_off = draw_off;
             ep.run_gpu_reduce = run_gpu_reduce;
+            ep.write_draws_jsonl = true;
             ep.tap_dir = tap_dir;
             ep.inline_id_rps = tap_frame.inline_id_rps;
             ep.inline_id_draws = tap_frame.inline_id_draws;
@@ -2701,6 +2739,7 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
                     ep.wait_sem_val = *ticket;
                     ep.pending = true;
                     ep.state = smrast::tap::TapEpochState::Submitted;
+                    draws_jsonl_deferred = true;
                     uint32_t pend_now = 0u;
                     for (uint32_t ps = 0u; ps < active_tap_rb_slots; ++ps) {
                         if (pending_tap_epochs[ps].pending) pend_now++;
@@ -2728,6 +2767,7 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
                         if (pending_tap_epochs[ps].pending) pend_now++;
                     }
                     if (pend_now > stat_tap_max_pending_epochs) stat_tap_max_pending_epochs = pend_now;
+                    draws_jsonl_deferred = true;
                     stat_tap_immediate_harvests++;
                     harvest_pending_tap_epoch(rb_ring_idx);
                 }
@@ -2738,7 +2778,9 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
     }
 
     // Write Draws JSONL after ID-Pass so GPU-readback ind_geo_key & stable_id match the exported ID map!
-    if (tap_cfg.probe || tap_cfg.gbuf_enabled || tap_cfg.id_pass_enabled || tap_cfg.asset_mrt_enabled || tap_cfg.dual_hide_enabled || tap_cfg.preui_enabled) {
+    // (When Asset-MRT submits an epoch, draws.jsonl is committed atomically inside the epoch harvest after ib_miss_copies
+    // resolves, making ib_hash emission deterministic across runs and ring depths.)
+    if (!draws_jsonl_deferred && (tap_cfg.probe || tap_cfg.gbuf_enabled || tap_cfg.id_pass_enabled || tap_cfg.asset_mrt_enabled || tap_cfg.dual_hide_enabled || tap_cfg.preui_enabled)) {
         char jpath[512];
         snprintf(jpath, sizeof(jpath), "%s/f%06llu_draws.jsonl", tap_dir.c_str(), (unsigned long long)fid);
         tap_writer.enqueue_atomic_text(

@@ -321,7 +321,9 @@ bool VkReplayEngine::init(const std::string& icd_path, uint32_t gpu_index, const
     const bool low_ram = (total_ram > 0ull && total_ram < (32ull << 30));
     active_tap_rb_slots = low_ram ? 6u : kTapRbSlots;
     active_tap_staging_slots = low_ram ? 4u : kTapStagingSlots;
-    tap_writer.start(low_ram ? (512ull << 20) : (2048ull << 20), /*num_workers=*/0u);
+    const size_t writer_budget = (total_ram >= (64ull << 30)) ? (4096ull << 20)
+                               : (low_ram ? (512ull << 20) : (2048ull << 20));
+    tap_writer.start(writer_budget, /*num_workers=*/0u);
     if (!init_device(icd_path, gpu_index, calllog_dir)) return false;
     if (CreateSemaphore) {
         VkSemaphoreTypeCreateInfo stci{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};

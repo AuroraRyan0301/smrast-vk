@@ -368,7 +368,8 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     static constexpr uint32_t kTapStagingSlots = 12u;
     uint32_t active_tap_staging_slots = kTapStagingSlots;
     uint32_t staging_refs[kTapStagingSlots]{};
-    static constexpr uint32_t kPresentRbSlots = 6u;
+    static constexpr uint32_t kPresentRbSlots = 12u;
+    uint32_t present_refs[kPresentRbSlots]{};
     ReadbackSlot present_rb_ring[kPresentRbSlots]{}; // dedicated present PPM ring (isolated from asset Tap ring; N01)
     struct PendingPresentReadback {
         bool pending = false;
@@ -611,6 +612,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     ReadbackSlot tap_staging_ring[kTapStagingSlots]{};
     uint32_t tap_staging_idx = 0u;
     bool tap_staging_dirty = false;
+    bool tap_staging_gpu_unwaited = false;
     // Aliases to the currently active tap_staging_ring[tap_staging_idx] slot.
     VkBuffer tap_staging_buf = VK_NULL_HANDLE;
     VkDeviceMemory tap_staging_mem = VK_NULL_HANDLE;
@@ -704,6 +706,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         uint32_t w = 0, h = 0;
         size_t draw_off = 0;
         bool run_gpu_reduce = false;
+        bool write_draws_jsonl = false;
         std::string tap_dir;
         uint32_t inline_id_rps = 0;
         uint64_t inline_id_draws = 0, id_pipes_ok = 0, id_pipes_fail = 0;
@@ -1443,6 +1446,9 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     bool dump_present_ppm(uint64_t rec_img, uint32_t w, uint32_t h, VkFormat fmt,
                           const std::string& out_path, double& out_mean,
                           bool sync_wait = true, uint64_t fid = 0ull, bool log_frame = false);
+    std::shared_ptr<void> acquire_present_slot_guard(uint32_t slot);
+    void wait_present_slot_cpu_idle(uint32_t slot);
+    void poll_completed_present_readbacks();
     bool harvest_pending_present_readback(uint32_t slot, double* opt_out_mean = nullptr);
     bool flush_all_pending_present_readbacks();
 
