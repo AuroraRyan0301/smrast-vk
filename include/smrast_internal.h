@@ -1471,6 +1471,7 @@ struct SmRasterEngine {
     VkDescriptorSetLayout fine_dsl = VK_NULL_HANDLE;
     VkPipelineLayout fine_pl = VK_NULL_HANDLE;
     VkPipeline fine_pipe = VK_NULL_HANDLE;
+    VkPipeline occ_fine_pipe = VK_NULL_HANDLE;
 
     VkDescriptorSetLayout ind_prep_dsl = VK_NULL_HANDLE;
     VkPipelineLayout ind_prep_pl = VK_NULL_HANDLE;

@@ -3176,13 +3176,15 @@ static void sm_batch_emit_occ_direct(SmBatchRasterCtx& ctx) {
                          (B.fine_rflags2 & ~SM_FINE_F2_OCC_FIELD_MASK) | ws_f2 | occ_f2, cap_tiles,
                          B.stn_front_cfg, B.stn_back_cfg, B.stn_refs, B.eff_stest ? 1u : 0u };
         {
+            const bool use_occ_fine = (dev->rast.occ_fine_pipe != VK_NULL_HANDLE && !B.eff_stest &&
+                                       (B.fine_rflags & (262144u | 0x10000000u)) == 0u && (B.fine_rflags2 & 1u) == 0u);
             SmXrayGpuScope _xg_fn(sub_cb, 7, "  -> Occ.Fine(K=%u st=%d)", K, (int)B.eff_stest);
-            dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pipe);
+            dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, use_occ_fine ? dev->rast.occ_fine_pipe : dev->rast.fine_pipe);
             dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pl, 0, 1, &B.fine_ds, 0, nullptr);
             dev->fn.CmdPushConstants(scb->real_cb, dev->rast.fine_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
             if ((occ_single_q || occ_multi_q) && pers_fine) {
-                // 1 persistent CTA per SM -> <= sm_count * K global atomics total instead of per-warp/tri/tile L2 contention.
-                uint32_t occ_wgs = std::min<uint32_t>((dev->hopper.sm_count ? dev->hopper.sm_count : 78u) * 2u,
+                uint32_t occ_mult = use_occ_fine ? 4u : 2u;
+                uint32_t occ_wgs = std::min<uint32_t>((dev->hopper.sm_count ? dev->hopper.sm_count : 78u) * occ_mult,
                                                       std::max<uint32_t>(1u, B.tx * B.ty));
                 dev->fn.CmdDispatch(scb->real_cb, occ_wgs, 1, 1);
             } else {
