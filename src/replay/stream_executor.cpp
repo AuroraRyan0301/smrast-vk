@@ -2441,17 +2441,38 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 if (op == SMCL_OP_PRESENT_V2) { (void)c.u64(); (void)c.u64(); (void)c.u32(); }
                 if (!c.ok) { stat_decode_errors++; break; }
                 // R3-01: In strict mode, any SUBMIT_MQ_V2 lacking a paired SUBMIT_COMMIT is a protocol violation -> fail closed!
-    if (strict_replay && !pending_v2_commits.empty()) {
-        fprintf(stderr, "[replay] ERROR: %zu SUBMIT_MQ_V2 record(s) missing paired SUBMIT_COMMIT at end of stream (fid=%llu)\n",
-                pending_v2_commits.size(), (unsigned long long)fid);
-        pending_v2_commits.clear();
-        pending_v2_order.clear();
-        stat_decode_errors++;
-        sync_faulted = true;
-        c.ok = false;
-        return false;
+    if (!pending_v2_commits.empty()) {
+        std::vector<uint64_t> stale_ids;
+        for (uint64_t sid : pending_v2_order) {
+            auto pit = pending_v2_commits.find(sid);
+            if (pit != pending_v2_commits.end() && is_pending_v2_commit_stale(fid, pit->second.fid)) {
+                stale_ids.push_back(sid);
+            }
+        }
+        if (!stale_ids.empty()) {
+            if (strict_replay) {
+                fprintf(stderr, "[replay] ERROR: %zu stale SUBMIT_MQ_V2 record(s) missing paired SUBMIT_COMMIT (fid=%llu)\n",
+                        stale_ids.size(), (unsigned long long)fid);
+                pending_v2_commits.clear();
+                pending_v2_order.clear();
+                stat_decode_errors++;
+                sync_faulted = true;
+                c.ok = false;
+                return false;
+            }
+            for (uint64_t sid : stale_ids) {
+                auto pit = pending_v2_commits.find(sid);
+                if (pit != pending_v2_commits.end()) {
+                    PendingV2Commit pc = std::move(pit->second);
+                    pending_v2_commits.erase(pit);
+                    dispatch_v2_submit(std::move(pc));
+                }
+            }
+        }
+        while (!pending_v2_order.empty() && pending_v2_commits.find(pending_v2_order.front()) == pending_v2_commits.end()) {
+            pending_v2_order.pop_front();
+        }
     }
-    flush_uncommitted_v2_submits();
                 bool want_dump = false;
                 if (!render_out.empty()) {
                     if (dump_set && !dump_set->empty()) want_dump = (dump_set->count(fid) != 0);
@@ -2651,6 +2672,7 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                     // Prefix-trimmed init_p*.smcl.zst packs multiple frames per chunk:
                     // close previous sub-frame with its fence and rotate slot so Ping-Pong & deferred destroys work identically!
                     if (seen_mq) {
+                        if (coal_active) flush_coalesced_mq();
                         flush_mq_uploads();
                         if (!device_lost && mq_present_fences[cur_slot]) {
                             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -2684,24 +2706,46 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
         }
     }
     // R3-01: In strict mode, any SUBMIT_MQ_V2 lacking a paired SUBMIT_COMMIT is a protocol violation -> fail closed!
-    if (strict_replay && !pending_v2_commits.empty()) {
-        fprintf(stderr, "[replay] ERROR: %zu SUBMIT_MQ_V2 record(s) missing paired SUBMIT_COMMIT at end of stream (fid=%llu)\n",
-                pending_v2_commits.size(), (unsigned long long)fid);
-        pending_v2_commits.clear();
-        pending_v2_order.clear();
-        stat_decode_errors++;
-        sync_faulted = true;
-        c.ok = false;
-        return false;
+    if (!pending_v2_commits.empty()) {
+        std::vector<uint64_t> stale_ids;
+        for (uint64_t sid : pending_v2_order) {
+            auto pit = pending_v2_commits.find(sid);
+            if (pit != pending_v2_commits.end() && is_pending_v2_commit_stale(fid, pit->second.fid)) {
+                stale_ids.push_back(sid);
+            }
+        }
+        if (!stale_ids.empty()) {
+            if (strict_replay) {
+                fprintf(stderr, "[replay] ERROR: %zu stale SUBMIT_MQ_V2 record(s) missing paired SUBMIT_COMMIT (fid=%llu)\n",
+                        stale_ids.size(), (unsigned long long)fid);
+                pending_v2_commits.clear();
+                pending_v2_order.clear();
+                stat_decode_errors++;
+                sync_faulted = true;
+                c.ok = false;
+                return false;
+            }
+            for (uint64_t sid : stale_ids) {
+                auto pit = pending_v2_commits.find(sid);
+                if (pit != pending_v2_commits.end()) {
+                    PendingV2Commit pc = std::move(pit->second);
+                    pending_v2_commits.erase(pit);
+                    dispatch_v2_submit(std::move(pc));
+                }
+            }
+        }
+        while (!pending_v2_order.empty() && pending_v2_commits.find(pending_v2_order.front()) == pending_v2_commits.end()) {
+            pending_v2_order.pop_front();
+        }
     }
-    flush_uncommitted_v2_submits();
     if (sync_mode) {
         flush_pending_cbs();
     } else if (fid == 0) {
         // init.smcl: drain once so all init heaps/images/uploads are 100% ready before Frame 1
         drain_all_gpu(DrainReason::InitBoundary);
     } else if (seen_mq) {
-        // Multi-queue v4.1+: flush pending uploads and reap completed MQ slots without blocking cross-frame producers!
+        // Multi-queue v4.1+: flush coalesced submits & pending uploads before submitting frame fence or reaping slots!
+        if (coal_active) flush_coalesced_mq();
         flush_mq_uploads();
         const bool has_cross_frame_pending = (mq_reorderer.pending_count() > 0u || dag_tracker.unresolved_count() > 0u);
         if (!device_lost && mq_present_fences[cur_slot] && !mq_present_inflight[cur_slot] && !has_cross_frame_pending) {

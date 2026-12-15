@@ -155,4 +155,42 @@ inline void adjust_private_image_mem_reqs(const VkPhysicalDeviceMemoryProperties
     mr.memoryTypeBits |= dl_bits;
 }
 
+// Pure 16-byte-aligned ring-buffer slice allocator matching VkReplayEngine's
+// wrapped [0, cap) staging_head/staging_tail invariants (never overwrites tail).
+inline bool try_alloc_staging_ring_slice(uint64_t& head, uint64_t tail, uint64_t cap,
+                                         uint64_t bytes, uint64_t& out_off) noexcept {
+    if (bytes == 0ull || cap == 0ull) return false;
+    const uint64_t need = (bytes + 15ull) & ~15ull;
+    if (need > cap / 2ull) return false;
+    if (head >= tail) {
+        if (cap - head >= need && (head + need < cap || tail > 0ull)) {
+            out_off = head;
+            head += need;
+            return true;
+        }
+        if (tail > need) {
+            out_off = 0ull;
+            head = need;
+            return true;
+        }
+    } else {
+        if (tail - head > need) {
+            out_off = head;
+            head += need;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Multi-threaded DX12 (LOCKSTEP=0) capture can emit SMCL_OP_SUBMIT_MQ_V2 at the tail of frame N
+// on an async queue thread while Present cuts frame N, landing SMCL_OP_SUBMIT_COMMIT at the head
+// of frame N+1. Keep pending V2 commits alive across a bounded 2-frame window; fail closed at
+// init.smcl (cur_fid==0) or once stale (> max_lag frames) or at true trace EOF.
+inline bool is_pending_v2_commit_stale(uint64_t cur_fid, uint64_t rec_fid,
+                                       uint64_t max_lag = 2ull) noexcept {
+    if (cur_fid == 0ull) return true;
+    return (cur_fid > rec_fid) && ((cur_fid - rec_fid) > max_lag);
+}
+
 } // namespace smrast::replay

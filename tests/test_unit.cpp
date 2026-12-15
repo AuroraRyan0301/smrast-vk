@@ -4903,4 +4903,61 @@ TEST_CASE("Round 3 P0/P1 regression gates: R3-07, R3-09, R3-13, R3-14, R3-16, re
             rmdir(d);
         }
     }
+
+    SUBCASE("Post-merge regression: staging ring wrap safety & 4-slot live_dump fail-closed poisoning") {
+        // 1. Wrapped staging ring: head < tail MUST NOT allow head + bytes to overwrite tail!
+        uint64_t head = 4096ull;
+        const uint64_t tail = 8192ull;
+        const uint64_t cap = 65536ull;
+        uint64_t off = 999999ull;
+        // Requesting 4096 bytes when tail - head == 4096 must fail (head would collide with tail).
+        CHECK_FALSE(smrast::replay::try_alloc_staging_ring_slice(head, tail, cap, 4096ull, off));
+        CHECK_EQ(head, 4096ull);
+        // Requesting 8192 bytes (which the buggy head+bytes <= tail+cap wrongly allowed!) must fail.
+        CHECK_FALSE(smrast::replay::try_alloc_staging_ring_slice(head, tail, cap, 8192ull, off));
+        CHECK_EQ(head, 4096ull);
+        // Requesting 4070 bytes (16B aligned -> 4080) succeeds safely inside [4096, 8176) < tail(8192).
+        CHECK(smrast::replay::try_alloc_staging_ring_slice(head, tail, cap, 4070ull, off));
+        CHECK_EQ(off, 4096ull);
+        CHECK_EQ(head, 4096ull + 4080ull);
+        CHECK(head < tail);
+
+        // Wrap-around when head >= tail and tail > need:
+        uint64_t h2 = 64000ull;
+        const uint64_t t2 = 4096ull;
+        CHECK(smrast::replay::try_alloc_staging_ring_slice(h2, t2, cap, 2000ull, off));
+        CHECK_EQ(off, 0ull);
+        CHECK_EQ(h2, 2000ull);
+
+        // 2. 4-slot async LIVE_DUMP rotation & timeout poisoning (no UAF, no drain deadlock)
+        smrast::capture::LiveDumpSlotBookkeeping slots[smrast::capture::kLiveDumpSlotCount] = {};
+        uint32_t s = 99u;
+        CHECK(smrast::capture::pick_live_dump_slot(slots, 0u, s));
+        CHECK_EQ(s, 0u);
+        slots[0].in_flight = true;
+        smrast::capture::finish_live_dump_slot_wait(slots[0], VK_TIMEOUT);
+        CHECK(slots[0].poisoned);
+        CHECK(slots[0].in_flight);
+        // Picking from cursor 0 skips poisoned slot 0 -> picks slot 1
+        CHECK(smrast::capture::pick_live_dump_slot(slots, 0u, s));
+        CHECK_EQ(s, 1u);
+        // Drain ignores poisoned slots (never deadlocks) when queue is empty and other slots idle
+        CHECK(smrast::capture::live_dump_ring_drained(slots, true));
+        slots[1].in_flight = true;
+        CHECK_FALSE(smrast::capture::live_dump_ring_drained(slots, true));
+        smrast::capture::finish_live_dump_slot_wait(slots[1], VK_SUCCESS);
+        CHECK_FALSE(slots[1].in_flight);
+        CHECK_FALSE(slots[1].poisoned);
+        CHECK(smrast::capture::live_dump_ring_drained(slots, true));
+        // All slots poisoned -> fail closed
+        for (uint32_t i = 0u; i < smrast::capture::kLiveDumpSlotCount; ++i) slots[i].poisoned = true;
+        CHECK_FALSE(smrast::capture::pick_live_dump_slot(slots, 0u, s));
+
+        // 3. Cross-frame SUBMIT_MQ_V2 -> SUBMIT_COMMIT bounded lag window
+        CHECK(smrast::replay::is_pending_v2_commit_stale(0ull, 0ull));      // init.smcl must be self-contained
+        CHECK_FALSE(smrast::replay::is_pending_v2_commit_stale(6205ull, 6205ull));
+        CHECK_FALSE(smrast::replay::is_pending_v2_commit_stale(6206ull, 6205ull));
+        CHECK_FALSE(smrast::replay::is_pending_v2_commit_stale(6207ull, 6205ull));
+        CHECK(smrast::replay::is_pending_v2_commit_stale(6208ull, 6205ull)); // >2 frames without commit -> stale!
+    }
 }

@@ -224,7 +224,8 @@ int main(int argc, char** argv) {
         }
     }
     const bool use_gop_packs = !gop_files.empty();
-    if (!use_gop_packs && max_frames > 0 && frame_files.size() > max_frames) frame_files.resize((size_t)max_frames);
+    const bool truncated_by_max_frames = (!use_gop_packs && max_frames > 0 && frame_files.size() > max_frames);
+    if (truncated_by_max_frames) frame_files.resize((size_t)max_frames);
 
     // Offline 100% Vulkan Render Mode (--render <out_dir> --icd <icd_or_loader.so>)
     if (!render_out.empty()) {
@@ -568,6 +569,19 @@ int main(int argc, char** argv) {
             fprintf(stderr, "[smrast_replay] ERROR: %zu buffered MQ submits remained unsatisfied at trace EOF:\n",
                     eng.mq_reorderer.pending_count());
             for (const auto& d : diags) fprintf(stderr, "  [mq-stuck] %s\n", d.c_str());
+        }
+        const bool stopped_early = truncated_by_max_frames || (use_gop_packs && max_frames > 0 && fi >= max_frames);
+        if (!eng.pending_v2_commits.empty()) {
+            if (eng.strict_replay && !stopped_early) {
+                fprintf(stderr, "[smrast_replay] ERROR: %zu SUBMIT_MQ_V2 record(s) missing paired SUBMIT_COMMIT at trace EOF\n",
+                        eng.pending_v2_commits.size());
+                eng.stat_decode_errors++;
+                eng.sync_faulted = true;
+            } else if (!eng.strict_replay) {
+                eng.flush_uncommitted_v2_submits();
+            }
+            eng.pending_v2_commits.clear();
+            eng.pending_v2_order.clear();
         }
         eng.in_steady_state = false;
         eng.drain_all_gpu(VkReplayEngine::DrainReason::Eof);

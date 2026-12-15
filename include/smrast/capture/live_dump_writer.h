@@ -88,4 +88,44 @@ inline bool write_live_ppm_atomic(const std::string& path, uint32_t w, uint32_t 
     return true;
 }
 
+static constexpr uint32_t kLiveDumpSlotCount = 4u;
+
+struct LiveDumpSlotBookkeeping {
+    bool in_flight = false;
+    bool poisoned = false;
+};
+
+// Pick the next non-poisoned slot in [0, kLiveDumpSlotCount) starting from cursor.
+// Returns false if every slot has been poisoned (caller fails closed without UAF).
+inline bool pick_live_dump_slot(const LiveDumpSlotBookkeeping slots[kLiveDumpSlotCount],
+                                uint32_t cursor, uint32_t& out_slot) noexcept {
+    for (uint32_t i = 0u; i < kLiveDumpSlotCount; ++i) {
+        const uint32_t cand = (cursor + i) % kLiveDumpSlotCount;
+        if (!slots[cand].poisoned) {
+            out_slot = cand;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Update slot state after WaitForFences completes: only VK_SUCCESS releases the slot;
+// timeout/device-lost poisons it permanently so GPU-active cb/buf/fence are never reused.
+inline void finish_live_dump_slot_wait(LiveDumpSlotBookkeeping& sl, VkResult wait_res) noexcept {
+    if (wait_res == VK_SUCCESS) {
+        sl.in_flight = false;
+    } else {
+        sl.poisoned = true;
+    }
+}
+
+inline bool live_dump_ring_drained(const LiveDumpSlotBookkeeping slots[kLiveDumpSlotCount],
+                                   bool queue_empty) noexcept {
+    if (!queue_empty) return false;
+    for (uint32_t i = 0u; i < kLiveDumpSlotCount; ++i) {
+        if (slots[i].in_flight && !slots[i].poisoned) return false;
+    }
+    return true;
+}
+
 } // namespace smrast::capture

@@ -215,7 +215,8 @@ struct DevData {
     std::shared_mutex desc_tpl_mtx;
     std::unordered_map<uint64_t, std::shared_ptr<const DescTemplateRec>> desc_templates;
 
-    // P2-1: Double-buffered async live frame readback ring + background PPM writer
+    // P2-1: 4-slot rotating async live frame readback ring + background PPM writer
+    // (4 slots space binary done_sem reuse past WSI present consumption; buffers allocate lazily per used slot)
     struct LiveDumpSlot {
         VkCommandBuffer cb = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
@@ -224,7 +225,7 @@ struct DevData {
         VkDeviceMemory mem = VK_NULL_HANDLE;
         VkDeviceSize cap = 0;
         uint8_t* ptr = nullptr;
-        bool in_flight = false;
+        smrast::capture::LiveDumpSlotBookkeeping state{};
         uint32_t w = 0, h = 0;
         VkFormat fmt = VK_FORMAT_UNDEFINED;
         std::string path;
@@ -232,7 +233,8 @@ struct DevData {
     std::mutex live_mtx;
     std::condition_variable live_cv;
     VkCommandPool live_pool = VK_NULL_HANDLE;
-    LiveDumpSlot live_slots[2];
+    uint32_t live_pool_qfam = UINT32_MAX;
+    LiveDumpSlot live_slots[smrast::capture::kLiveDumpSlotCount];
     uint32_t live_next_slot = 0u;
     std::deque<uint32_t> live_write_q;
     std::thread live_writer_thread;
@@ -619,17 +621,20 @@ static void live_writer_thread_fn(DevData* dd) {
             fmt = sl.fmt;
             path = sl.path;
         }
+        VkResult wr = VK_SUCCESS;
         if (fence && ptr && w > 0u && h > 0u) {
-            if (dd->WaitForFences(dd->device, 1u, &fence, VK_TRUE, 5000000000ULL) == VK_SUCCESS) {
+            wr = dd->WaitForFences(dd->device, 1u, &fence, VK_TRUE, 5000000000ULL);
+            if (wr == VK_SUCCESS) {
                 smrast::capture::convert_live_pixels_to_rgb24(ptr, w, h, fmt, rgb_scratch);
                 smrast::capture::write_live_ppm_atomic(path, w, h, rgb_scratch.data());
             } else {
-                fprintf(stderr, "[SmCallLog-Layer] WARN: async live_dump WaitForFences timed out (5s) for %s\n", path.c_str());
+                fprintf(stderr, "[SmCallLog-Layer] WARN: async live_dump WaitForFences failed/timed out (r=%d) for %s; poisoning slot %u\n",
+                        (int)wr, path.c_str(), sidx);
             }
         }
         {
             std::lock_guard<std::mutex> lk(dd->live_mtx);
-            dd->live_slots[sidx].in_flight = false;
+            smrast::capture::finish_live_dump_slot_wait(dd->live_slots[sidx].state, wr);
             dd->live_inflight_cnt.fetch_sub(1u, std::memory_order_release);
         }
         dd->live_cv.notify_all();
@@ -640,7 +645,9 @@ static void drain_live_dumps(DevData* dd) {
     if (!dd) return;
     std::unique_lock<std::mutex> lk(dd->live_mtx);
     dd->live_cv.wait(lk, [&]() {
-        return dd->live_write_q.empty() && !dd->live_slots[0].in_flight && !dd->live_slots[1].in_flight;
+        smrast::capture::LiveDumpSlotBookkeeping st[smrast::capture::kLiveDumpSlotCount];
+        for (uint32_t i = 0u; i < smrast::capture::kLiveDumpSlotCount; ++i) st[i] = dd->live_slots[i].state;
+        return smrast::capture::live_dump_ring_drained(st, dd->live_write_q.empty());
     });
 }
 
@@ -658,7 +665,17 @@ static void stop_and_destroy_live_dumps(DevData* dd, VkDevice d) {
     dd->live_cv.notify_all();
     if (joiner.joinable()) joiner.join();
     std::lock_guard<std::mutex> lk(dd->live_mtx);
-    for (int i = 0; i < 2; ++i) {
+    bool any_active_or_poisoned = false;
+    for (uint32_t i = 0u; i < smrast::capture::kLiveDumpSlotCount; ++i) {
+        if (dd->live_slots[i].state.in_flight || dd->live_slots[i].state.poisoned) {
+            any_active_or_poisoned = true;
+            break;
+        }
+    }
+    if (any_active_or_poisoned && dd->DeviceWaitIdle) {
+        dd->DeviceWaitIdle(d);
+    }
+    for (uint32_t i = 0u; i < smrast::capture::kLiveDumpSlotCount; ++i) {
         auto& sl = dd->live_slots[i];
         if (sl.ptr && sl.mem) { dd->UnmapMemory(d, sl.mem); sl.ptr = nullptr; }
         if (sl.buf) { dd->DestroyBuffer(d, sl.buf, nullptr); sl.buf = VK_NULL_HANDLE; }
@@ -667,9 +684,10 @@ static void stop_and_destroy_live_dumps(DevData* dd, VkDevice d) {
         if (sl.done_sem) { dd->DestroySemaphore(d, sl.done_sem, nullptr); sl.done_sem = VK_NULL_HANDLE; }
         sl.cb = VK_NULL_HANDLE;
         sl.cap = 0;
-        sl.in_flight = false;
+        sl.state = {};
     }
     if (dd->live_pool) { dd->DestroyCommandPool(d, dd->live_pool, nullptr); dd->live_pool = VK_NULL_HANDLE; }
+    dd->live_pool_qfam = UINT32_MAX;
 }
 
 static bool enqueue_live_frame_dump(DevData* dd, VkQueue q, VkImage img, uint32_t w, uint32_t h,
@@ -678,36 +696,65 @@ static bool enqueue_live_frame_dump(DevData* dd, VkQueue q, VkImage img, uint32_
                                     VkSemaphore* out_done_sem) {
     if (!dd || !img || w == 0u || h == 0u || !out_done_sem) return false;
     *out_done_sem = VK_NULL_HANDLE;
+    uint32_t qf = dd->graphics_qfam;
+    {
+        std::lock_guard<std::mutex> rlk(dd->res_mtx);
+        auto qit = dd->queue_fam.find(q);
+        if (qit != dd->queue_fam.end()) qf = qit->second;
+    }
     std::unique_lock<std::mutex> lk(dd->live_mtx);
     const uint32_t bpp = (fmt == VK_FORMAT_R16G16B16A16_SFLOAT) ? 8u : 4u;
     const VkDeviceSize bytes = (VkDeviceSize)w * (VkDeviceSize)h * bpp;
     if (!dd->live_pool) {
-        uint32_t qf = dd->graphics_qfam;
-        {
-            std::lock_guard<std::mutex> rlk(dd->res_mtx);
-            auto qit = dd->queue_fam.find(q);
-            if (qit != dd->queue_fam.end()) qf = qit->second;
-        }
         VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, qf};
-        if (dd->CreateCommandPool(dd->device, &cpci, nullptr, &dd->live_pool) != VK_SUCCESS) return false;
-        VkCommandBuffer cbs[2] = {};
-        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, dd->live_pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 2u};
-        if (dd->AllocateCommandBuffers(dd->device, &cbai, cbs) != VK_SUCCESS) return false;
+        VkCommandPool pool = VK_NULL_HANDLE;
+        if (dd->CreateCommandPool(dd->device, &cpci, nullptr, &pool) != VK_SUCCESS) return false;
+        VkCommandBuffer cbs[smrast::capture::kLiveDumpSlotCount] = {};
+        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, smrast::capture::kLiveDumpSlotCount};
+        if (dd->AllocateCommandBuffers(dd->device, &cbai, cbs) != VK_SUCCESS) {
+            dd->DestroyCommandPool(dd->device, pool, nullptr);
+            return false;
+        }
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
         VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0};
-        for (int i = 0; i < 2; ++i) {
+        bool init_ok = true;
+        for (uint32_t i = 0u; i < smrast::capture::kLiveDumpSlotCount; ++i) {
             dd->live_slots[i].cb = cbs[i];
-            if (dd->CreateFence(dd->device, &fci, nullptr, &dd->live_slots[i].fence) != VK_SUCCESS) return false;
-            if (dd->CreateSemaphore(dd->device, &sci, nullptr, &dd->live_slots[i].done_sem) != VK_SUCCESS) return false;
+            if (dd->CreateFence(dd->device, &fci, nullptr, &dd->live_slots[i].fence) != VK_SUCCESS ||
+                dd->CreateSemaphore(dd->device, &sci, nullptr, &dd->live_slots[i].done_sem) != VK_SUCCESS) {
+                init_ok = false;
+                break;
+            }
         }
+        if (!init_ok) {
+            for (uint32_t i = 0u; i < smrast::capture::kLiveDumpSlotCount; ++i) {
+                if (dd->live_slots[i].fence) { dd->DestroyFence(dd->device, dd->live_slots[i].fence, nullptr); dd->live_slots[i].fence = VK_NULL_HANDLE; }
+                if (dd->live_slots[i].done_sem) { dd->DestroySemaphore(dd->device, dd->live_slots[i].done_sem, nullptr); dd->live_slots[i].done_sem = VK_NULL_HANDLE; }
+                dd->live_slots[i].cb = VK_NULL_HANDLE;
+            }
+            dd->DestroyCommandPool(dd->device, pool, nullptr);
+            return false;
+        }
+        dd->live_pool = pool;
+        dd->live_pool_qfam = qf;
         dd->live_writer_stop = false;
         dd->live_writer_thread = std::thread(live_writer_thread_fn, dd);
         dd->live_writer_started = true;
+    } else if (dd->live_pool_qfam != qf) {
+        return false;
     }
 
-    const uint32_t sidx = dd->live_next_slot & 1u;
+    uint32_t sidx = 0u;
+    for (;;) {
+        smrast::capture::LiveDumpSlotBookkeeping st[smrast::capture::kLiveDumpSlotCount];
+        for (uint32_t i = 0u; i < smrast::capture::kLiveDumpSlotCount; ++i) st[i] = dd->live_slots[i].state;
+        if (!smrast::capture::pick_live_dump_slot(st, dd->live_next_slot, sidx)) return false;
+        if (!dd->live_slots[sidx].state.in_flight) break;
+        dd->live_cv.wait(lk, [&]() {
+            return !dd->live_slots[sidx].state.in_flight || dd->live_slots[sidx].state.poisoned;
+        });
+    }
     auto& sl = dd->live_slots[sidx];
-    dd->live_cv.wait(lk, [&]() { return !sl.in_flight; });
 
     if (sl.cap < bytes) {
         if (sl.ptr && sl.mem) { dd->UnmapMemory(dd->device, sl.mem); sl.ptr = nullptr; }
@@ -781,10 +828,10 @@ static bool enqueue_live_frame_dump(DevData* dd, VkQueue q, VkImage img, uint32_
     sl.h = h;
     sl.fmt = fmt;
     sl.path = path;
-    sl.in_flight = true;
+    sl.state.in_flight = true;
     dd->live_inflight_cnt.fetch_add(1u, std::memory_order_release);
     dd->live_write_q.push_back(sidx);
-    dd->live_next_slot = sidx ^ 1u;
+    dd->live_next_slot = (sidx + 1u) % smrast::capture::kLiveDumpSlotCount;
     *out_done_sem = sl.done_sem;
     lk.unlock();
     dd->live_cv.notify_one();

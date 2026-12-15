@@ -488,23 +488,8 @@ bool VkReplayEngine::alloc_staging_slice(size_t bytes, uint64_t& out_off) {
             staging_head = 0;
             staging_tail = 0;
         }
-        if (staging_head >= staging_tail) {
-            if (staging_ring_cap - staging_head >= need && (staging_head + need < staging_ring_cap || staging_tail > 0)) {
-                out_off = staging_head;
-                staging_head += need;
-                return true;
-            }
-            if (staging_tail > need) {
-                out_off = 0;
-                staging_head = need;
-                return true;
-            }
-        } else {
-            if (staging_tail - staging_head > need) {
-                out_off = staging_head;
-                staging_head += need;
-                return true;
-            }
+        if (try_alloc_staging_ring_slice(staging_head, staging_tail, staging_ring_cap, bytes, out_off)) {
+            return true;
         }
         if (has_staging_in_batch) {
             flush_mq_uploads();
@@ -514,13 +499,7 @@ bool VkReplayEngine::alloc_staging_slice(size_t bytes, uint64_t& out_off) {
         if (coal_active && coal_inline_had_staging && !in_coal_recording) {
             flush_coalesced_mq();
             reclaim_staging_ring();
-            if ((staging_head + bytes <= staging_tail + staging_ring_cap) &&
-                (staging_head % staging_ring_cap) + bytes <= staging_ring_cap) {
-                out_off = staging_head % staging_ring_cap;
-                staging_head += bytes;
-                has_staging_in_batch = true;
-                return true;
-            }
+            continue;
         }
         if (!staging_inflight.empty()) {
             VkSemaphore wsem = staging_inflight.front().sem ? staging_inflight.front().sem : upload_sem;
