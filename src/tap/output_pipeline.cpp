@@ -68,9 +68,12 @@ static AsyncTapWriter::Job make_plane_bin_job(const std::string& path,
 
 } // namespace
 
-void emit_tap_asset_bundle(AsyncTapWriter& writer, const TapBundleEmitInput& in) {
+bool build_tap_asset_bundle_jobs(const TapBundleEmitInput& in,
+                                 std::vector<AsyncTapWriter::Job>& out_planes,
+                                 AsyncTapWriter::Job& out_commit) {
+    out_planes.clear();
     const size_t px_cnt = static_cast<size_t>(in.width) * static_cast<size_t>(in.height);
-    if (px_cnt == 0u || in.out_dir.empty()) return;
+    if (px_cnt == 0u || in.out_dir.empty()) return false;
 
     char fn_buf[128];
     auto make_out_path = [&](const char* suffix) -> std::string {
@@ -442,8 +445,16 @@ void emit_tap_asset_bundle(AsyncTapWriter& writer, const TapBundleEmitInput& in)
         std::snprintf(fn_buf, sizeof(fn_buf), "f%06llu_bundle.exr", (unsigned long long)in.frame_id);
         man.planes.push_back({"exr_multipart_cryptomatte", fn_buf, "OPENEXR_MULTIPART_V2", in.width, in.height, asset_ev});
     }
-    auto commit_job = AsyncTapWriter::make_atomic_text_job(
+    out_commit = AsyncTapWriter::make_atomic_text_job(
         make_out_path("manifest.json"), format_tap_frame_manifest_json(man));
+    out_planes = std::move(tx_planes);
+    return true;
+}
+
+void emit_tap_asset_bundle(AsyncTapWriter& writer, const TapBundleEmitInput& in) {
+    std::vector<AsyncTapWriter::Job> tx_planes;
+    AsyncTapWriter::Job commit_job{};
+    if (!build_tap_asset_bundle_jobs(in, tx_planes, commit_job)) return;
     writer.enqueue_frame_transaction(std::move(tx_planes), std::move(commit_job));
 }
 

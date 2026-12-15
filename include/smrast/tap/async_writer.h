@@ -28,7 +28,7 @@ public:
     AsyncTapWriter& operator=(const AsyncTapWriter&) = delete;
 
     // Start background worker thread pool (idempotent).
-    // num_workers: 1 = single worker (default for backwards compatibility), 0 = auto (2..8), >1 = explicit count.
+    // num_workers: 1 = single worker (default for backwards compatibility), 0 = auto (2..24), >1 = explicit count.
     void start(size_t max_queued_bytes = (256ull << 20), uint32_t num_workers = 1u);
 
     // Wait for all queued jobs to complete; returns true iff zero write errors occurred.
@@ -57,6 +57,11 @@ public:
     void enqueue_custom(std::string path, size_t accounted_bytes,
                         std::function<bool(std::string& err_out, uint64_t& bytes_out)> fn);
 
+    // Enqueue a bounded multi-file custom task serialized per target path; receives current recommended EXR threads.
+    void enqueue_custom_task(std::string path, size_t accounted_bytes,
+                             std::function<bool(uint32_t exr_threads, std::string& err_out,
+                                                uint64_t& files_out, uint64_t& bytes_out)> fn);
+
     // Frame-level atomic transaction (N14): all data_jobs execute & rename BEFORE commit_job (manifest.json).
     // If ANY data_job fails, every plane already published by this transaction is rolled back (unlinked)
     // and commit_job is NOT executed, guaranteeing no dangling/incomplete manifest.json is ever published.
@@ -69,6 +74,7 @@ public:
         FrameTransaction = 5,
         EncodeExr        = 6,
         Custom           = 7,
+        CustomTask       = 8,
     };
 
     struct Job {
@@ -89,6 +95,9 @@ public:
         std::vector<Job> tx_commit; // 0 or 1 commit file (e.g. manifest.json)
         // Populated only when kind == JobKind::Custom
         std::function<bool(std::string& err_out, uint64_t& bytes_out)> custom_fn;
+        // Populated only when kind == JobKind::CustomTask
+        std::function<bool(uint32_t exr_threads, std::string& err_out,
+                           uint64_t& files_out, uint64_t& bytes_out)> custom_task_fn;
     };
 
     static Job make_atomic_binary_job(std::string path, std::vector<uint8_t> header, std::vector<uint8_t> payload);
@@ -97,6 +106,18 @@ public:
     static Job make_prov_ppm_job(std::string path, uint32_t w, uint32_t h, std::vector<uint8_t> prov);
     static Job make_encode_exr_job(std::string path, std::vector<ExrPart> parts);
     void enqueue_frame_transaction(std::vector<Job> data_jobs, Job commit_job);
+
+    // Execute a two-phase atomic FrameTransaction inline on the caller thread (deadlock-free inside worker tasks).
+    // Does not acquire mtx_ or update AsyncTapWriter aggregate counters (files/bytes/error_count).
+    bool run_frame_transaction_inline(std::vector<Job> data_jobs, Job commit_job,
+                                      uint32_t exr_threads, std::string& err_out,
+                                      uint64_t& files_out, uint64_t& bytes_out);
+
+    // Allocate a unique monotonically increasing sequence number for atomic temp filenames.
+    uint64_t next_seq() noexcept { return alloc_seq(); }
+
+    // Recommended per-EXR scanline thread count based on live worker pool concurrency (0 = single-worker/stopped auto).
+    uint32_t recommended_exr_threads() const noexcept;
 
     uint64_t files_written() const noexcept { return files_written_.load(std::memory_order_acquire); }
     uint64_t bytes_written() const noexcept { return bytes_written_.load(std::memory_order_acquire); }
@@ -140,6 +161,7 @@ private:
     std::atomic<uint64_t> throttle_wait_ns_{0};
     std::atomic<size_t> max_queued_bytes_atomic_{256ull << 20};
     std::atomic<uint32_t> worker_count_atomic_{0};
+    std::atomic<uint32_t> pending_and_inflight_atomic_{0};
     mutable std::mutex err_mtx_;
     std::string last_error_;
 };

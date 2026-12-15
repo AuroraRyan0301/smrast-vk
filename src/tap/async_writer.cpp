@@ -153,7 +153,7 @@ void AsyncTapWriter::start(size_t max_queued_bytes, uint32_t num_workers) {
     uint32_t n = num_workers;
     if (n == 0u) {
         const uint32_t hw = std::thread::hardware_concurrency();
-        n = std::clamp(hw > 1u ? (hw / 2u) : 1u, 2u, 8u);
+        n = std::clamp(hw > 1u ? (hw / 2u) : 1u, 2u, 24u);
     }
     stop_requested_ = false;
     running_ = true;
@@ -241,6 +241,7 @@ void AsyncTapWriter::enqueue_job(Job&& job) {
     while (resident_now > cur_peak &&
            !peak_queued_bytes_.compare_exchange_weak(cur_peak, resident_now, std::memory_order_relaxed)) {
     }
+    pending_and_inflight_atomic_.fetch_add(1u, std::memory_order_relaxed);
     queue_.push_back(std::move(job));
     lk.unlock();
     cv_not_empty_.notify_one();
@@ -350,6 +351,36 @@ void AsyncTapWriter::enqueue_custom(std::string path, size_t accounted_bytes,
     j.accounted_bytes = accounted_bytes + 64u;
     j.custom_fn = std::move(fn);
     enqueue_job(std::move(j));
+}
+
+void AsyncTapWriter::enqueue_custom_task(
+    std::string path, size_t accounted_bytes,
+    std::function<bool(uint32_t exr_threads, std::string& err_out,
+                       uint64_t& files_out, uint64_t& bytes_out)> fn) {
+    Job j{};
+    j.kind = JobKind::CustomTask;
+    j.path = std::move(path);
+    j.accounted_bytes = accounted_bytes + 64u;
+    j.custom_task_fn = std::move(fn);
+    enqueue_job(std::move(j));
+}
+
+uint32_t AsyncTapWriter::recommended_exr_threads() const noexcept {
+    const uint32_t nw = worker_count_atomic_.load(std::memory_order_relaxed);
+    if (nw <= 1u) return 0u;
+    const uint32_t active = std::max<uint32_t>(1u, pending_and_inflight_atomic_.load(std::memory_order_relaxed));
+    return std::clamp<uint32_t>(nw / active, 1u, 8u);
+}
+
+bool AsyncTapWriter::run_frame_transaction_inline(std::vector<Job> data_jobs, Job commit_job,
+                                                  uint32_t exr_threads, std::string& err_out,
+                                                  uint64_t& files_out, uint64_t& bytes_out) {
+    Job tx{};
+    tx.kind = JobKind::FrameTransaction;
+    tx.path = commit_job.path;
+    tx.tx_planes = std::move(data_jobs);
+    tx.tx_commit.push_back(std::move(commit_job));
+    return execute_job(tx, tx.path, /*direct_stage=*/false, exr_threads, err_out, files_out, bytes_out);
 }
 
 size_t AsyncTapWriter::find_ready_job_locked() const {
@@ -503,6 +534,17 @@ bool AsyncTapWriter::execute_job(const Job& job, const std::string& target_path,
             bytes_out = cb_bytes;
             return true;
         }
+        case JobKind::CustomTask: {
+            if (!job.custom_task_fn) {
+                err_out = "CustomTask job missing callback (" + target_path + ")";
+                return false;
+            }
+            if (!job.custom_task_fn(exr_threads, err_out, files_out, bytes_out)) {
+                if (err_out.empty()) err_out = "CustomTask job failed (" + target_path + ")";
+                return false;
+            }
+            return true;
+        }
         case JobKind::FrameTransaction: {
             // R3-09: Non-destructive two-phase commit:
             // Phase 1: Stage EVERY plane & commit file into unique .tmp files first (ZERO mutation of existing files!).
@@ -645,10 +687,9 @@ void AsyncTapWriter::worker_loop() {
             const uint32_t nw = worker_count_atomic_.load(std::memory_order_relaxed);
             if (nw <= 1u) {
                 exr_threads = 0u; // single writer thread -> auto-parallel EXR scanlines
-            } else if (queue_.empty() && in_flight_ == 1u) {
-                exr_threads = std::min<uint32_t>(4u, nw); // speed up isolated/tail EXR frames without oversubscribing
             } else {
-                exr_threads = 1u;
+                const uint32_t active = std::max<uint32_t>(1u, static_cast<uint32_t>(in_flight_ + queue_.size()));
+                exr_threads = std::clamp<uint32_t>(nw / active, 1u, 8u);
             }
         }
 
@@ -674,6 +715,7 @@ void AsyncTapWriter::worker_loop() {
             if (in_flight_bytes_ >= job.accounted_bytes) in_flight_bytes_ -= job.accounted_bytes;
             else in_flight_bytes_ = 0u;
             in_flight_--;
+            pending_and_inflight_atomic_.fetch_sub(1u, std::memory_order_relaxed);
             wake_peers = !queue_.empty() || (stop_requested_ && queue_.empty());
             if (queue_.empty() && in_flight_ == 0u) {
                 cv_drained_.notify_all();

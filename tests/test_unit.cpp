@@ -3762,12 +3762,92 @@ TEST_CASE("AsyncTapWriter Bounded Atomic I/O & GPU Reduction Shader Validation (
         CHECK_EQ(read_str(p1), "GEN1");
         CHECK_EQ(read_str(man), "M1");
 
-        // Auto worker count (0 -> 2..8)
+        // Auto worker count (0 -> 2..24) & dynamic recommended_exr_threads + next_seq
         w.stop();
         CHECK_EQ(w.worker_count(), 0u);
+        CHECK_EQ(w.recommended_exr_threads(), 0u);
+        const uint64_t s1 = w.next_seq();
+        const uint64_t s2 = w.next_seq();
+        CHECK(s2 > s1);
         w.start(4ull << 20, 0u);
         CHECK(w.worker_count() >= 2u);
-        CHECK(w.worker_count() <= 8u);
+        CHECK(w.worker_count() <= 24u);
+        const uint32_t rec_t = w.recommended_exr_threads();
+        CHECK(rec_t >= 1u);
+        CHECK(rec_t <= 8u);
+
+        // run_frame_transaction_inline: success & rollback without touching aggregate counters
+        const std::string inl_p = dir + "/inline_plane.txt";
+        const std::string inl_m = dir + "/inline_manifest.json";
+        const uint64_t fw_before = w.files_written();
+        const uint64_t err_before = w.error_count();
+        {
+            std::vector<smrast::tap::AsyncTapWriter::Job> jp;
+            jp.push_back(smrast::tap::AsyncTapWriter::make_atomic_text_job(inl_p, "INL1"));
+            std::string ierr;
+            uint64_t ifw = 0u, ibw = 0u;
+            CHECK(w.run_frame_transaction_inline(
+                std::move(jp), smrast::tap::AsyncTapWriter::make_atomic_text_job(inl_m, "IM1"),
+                rec_t, ierr, ifw, ibw));
+            CHECK_EQ(ifw, 2u);
+            CHECK_EQ(ibw, 7u);
+            CHECK_EQ(read_str(inl_p), "INL1");
+            CHECK_EQ(read_str(inl_m), "IM1");
+            CHECK_EQ(w.files_written(), fw_before);
+            CHECK_EQ(w.error_count(), err_before);
+        }
+        {
+            std::vector<smrast::tap::AsyncTapWriter::Job> jp;
+            jp.push_back(smrast::tap::AsyncTapWriter::make_atomic_text_job(inl_p, "INL2"));
+            jp.push_back(smrast::tap::AsyncTapWriter::make_atomic_text_job(p2_dir, "FAIL"));
+            std::string ierr;
+            uint64_t ifw = 0u, ibw = 0u;
+            CHECK_FALSE(w.run_frame_transaction_inline(
+                std::move(jp), smrast::tap::AsyncTapWriter::make_atomic_text_job(inl_m, "IM2"),
+                1u, ierr, ifw, ibw));
+            CHECK_EQ(read_str(inl_p), "INL1");
+            CHECK_EQ(read_str(inl_m), "IM1");
+        }
+
+        // enqueue_custom_task calling run_frame_transaction_inline from worker + build_tap_asset_bundle_jobs
+        const std::string ct_p = dir + "/ct_plane.txt";
+        const std::string ct_m = dir + "/ct_manifest.json";
+        smrast::tap::AsyncTapWriter w_ct;
+        w_ct.start(8ull << 20, 4u);
+        std::atomic<uint32_t> observed_exr_t{0u};
+        w_ct.enqueue_custom_task(ct_m, 32u, [&](uint32_t exr_t, std::string& err, uint64_t& fw, uint64_t& bw) -> bool {
+            observed_exr_t.store(exr_t, std::memory_order_relaxed);
+            std::vector<smrast::tap::AsyncTapWriter::Job> jp;
+            jp.push_back(smrast::tap::AsyncTapWriter::make_atomic_text_job(ct_p, "CT_DATA"));
+            return w_ct.run_frame_transaction_inline(
+                std::move(jp), smrast::tap::AsyncTapWriter::make_atomic_text_job(ct_m, "CT_MAN"),
+                w_ct.recommended_exr_threads(), err, fw, bw);
+        });
+        CHECK(w_ct.flush_and_check());
+        CHECK(observed_exr_t.load(std::memory_order_relaxed) >= 1u);
+        CHECK_EQ(w_ct.files_written(), 2u);
+        CHECK_EQ(w_ct.bytes_written(), 13u);
+        CHECK_EQ(read_str(ct_p), "CT_DATA");
+        CHECK_EQ(read_str(ct_m), "CT_MAN");
+        w_ct.enqueue_custom_task(ct_m, 16u, [](uint32_t, std::string& err, uint64_t&, uint64_t&) -> bool {
+            err = "intentional_ct_fail";
+            return false;
+        });
+        CHECK_FALSE(w_ct.flush_and_check());
+        CHECK_EQ(w_ct.error_count(), 1u);
+        w_ct.stop();
+
+        {
+            smrast::tap::TapBundleEmitInput empty_in{};
+            std::vector<smrast::tap::AsyncTapWriter::Job> bp;
+            smrast::tap::AsyncTapWriter::Job bc{};
+            CHECK_FALSE(smrast::tap::build_tap_asset_bundle_jobs(empty_in, bp, bc));
+        }
+
+        std::remove(inl_p.c_str());
+        std::remove(inl_m.c_str());
+        std::remove(ct_p.c_str());
+        std::remove(ct_m.c_str());
         w.stop();
 
         for (int f = 0; f < 8; ++f) {

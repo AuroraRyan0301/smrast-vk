@@ -75,6 +75,12 @@ struct TapBundleEmitInput {
     SmReplayTapAssetResolveStats stats{};
 };
 
+// Build the schema-v2 Tap asset plane jobs and commit manifest job without enqueueing.
+// Returns false if the input has zero pixels or an empty output directory.
+bool build_tap_asset_bundle_jobs(const TapBundleEmitInput& in,
+                                 std::vector<AsyncTapWriter::Job>& out_planes,
+                                 AsyncTapWriter::Job& out_commit);
+
 // Enqueue the entire schema-v2 Tap asset plane bundle atomically via AsyncTapWriter.
 void emit_tap_asset_bundle(AsyncTapWriter& writer, const TapBundleEmitInput& in);
 
