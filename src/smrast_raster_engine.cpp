@@ -930,8 +930,8 @@ static bool sm_init_raster_ds_rings(SmDevice* dev) {
     uint32_t NI = SmRasterEngine::MAX_IND_SLOTS;
     uint32_t NA = SmRasterEngine::MAX_AUX_SLOTS;
     const bool alloc_img_sync = (R.img_sync_dsl != VK_NULL_HANDLE && (R.img_sync_2d_pipe || R.img_sync_3d_pipe));
-    uint32_t total_sets = ND * 7 + NI + NA * (alloc_img_sync ? 4u : 3u) + SM_MAX_RASTER_SLOTS * 2u;
-    uint32_t total_ssbo = ND * (17 + 4 + 19 + 10 + 9 + 5 + 5) + (NI + SM_MAX_RASTER_SLOTS) * 7u + NA * (13 + 2 + 8) + SM_MAX_RASTER_SLOTS * 5u;
+    uint32_t total_sets = ND * 7 + NI + NA * (alloc_img_sync ? 4u : 3u) + SM_MAX_RASTER_SLOTS * 32u;
+    uint32_t total_ssbo = ND * (17 + 4 + 19 + 10 + 9 + 5 + 5) + (NI + SM_MAX_RASTER_SLOTS * 16u) * 7u + NA * (13 + 2 + 8) + SM_MAX_RASTER_SLOTS * 16u * 5u;
     uint32_t total_dyn_ssbo = ND * 3 + NA;
     VkDescriptorPoolSize ps[4] = {
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, total_ssbo},
@@ -1128,7 +1128,8 @@ bool sm_ensure_vis_size(SmDevice* dev, uint32_t w, uint32_t h, uint32_t slot_idx
 
     {
         std::lock_guard<std::mutex> dlk(dev->mtx);
-        if (S.vis_buf) {
+        const bool was_resize = (S.vis_buf != VK_NULL_HANDLE);
+        if (was_resize) {
             R.retired_bufs.push_back({S.vis_buf, S.vis_mem});
             R.retired_bufs.push_back({S.tile_count_buf, S.tile_count_mem});
             R.retired_bufs.push_back({S.tile_bins_buf, S.tile_bins_mem});
@@ -1158,6 +1159,11 @@ bool sm_ensure_vis_size(SmDevice* dev, uint32_t w, uint32_t h, uint32_t slot_idx
             R.ds_cache_gen.fetch_add(1, std::memory_order_release);
         }
         if (S.direct_reset_ds) {
+            if (was_resize) {
+                VkDescriptorSet fresh_ds = VK_NULL_HANDLE;
+                VkDescriptorSetAllocateInfo fai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, R.desc_pool, 1, &R.ind_prep_dsl};
+                if (R.desc_pool && R.ind_prep_dsl && dev->fn.AllocateDescriptorSets(dev->real_dev, &fai, &fresh_ds) == VK_SUCCESS && fresh_ds) S.direct_reset_ds = fresh_ds;
+            }
             VkBuffer rbufs[7] = {R.dummy_buf, R.vs_ubo_buf, S.tile_count_buf, S.ind_disp_buf, R.dummy_buf, R.dummy_buf, R.mega_meta_buf};
             VkDescriptorBufferInfo rbi[7];
             VkWriteDescriptorSet rws[7];
@@ -1169,6 +1175,11 @@ bool sm_ensure_vis_size(SmDevice* dev, uint32_t w, uint32_t h, uint32_t slot_idx
             dev->fn.UpdateDescriptorSets(dev->real_dev, 7, rws, 0, nullptr);
         }
         if (S.idx_scan_ds) {
+            if (was_resize) {
+                VkDescriptorSet fresh_ds = VK_NULL_HANDLE;
+                VkDescriptorSetAllocateInfo fai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, R.desc_pool, 1, &R.idx_scan_dsl};
+                if (R.desc_pool && R.idx_scan_dsl && dev->fn.AllocateDescriptorSets(dev->real_dev, &fai, &fresh_ds) == VK_SUCCESS && fresh_ds) S.idx_scan_ds = fresh_ds;
+            }
             VkBuffer ibufs[5] = {S.ind_disp_buf, R.vs_ubo_buf, R.mega_meta_buf, R.mega_idx_buf ? R.mega_idx_buf : R.dummy_buf, S.tile_count_buf};
             VkDescriptorBufferInfo ibi[5];
             VkWriteDescriptorSet iws[5];

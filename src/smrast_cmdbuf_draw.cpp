@@ -457,7 +457,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
                 scb->fast_ind.idx_off_dirty = false;
             }
             if (scb->draw_cursor_cur >= scb->draw_cursor_end) {
-                uint32_t base = dev->rast.draw_cursor.fetch_add(64u, std::memory_order_relaxed);
+                uint32_t base = sm_alloc_ring_range(dev->rast.draw_cursor, 64u, SmRasterEngine::MAX_DRAWS_IN_FLIGHT);
                 scb->draw_cursor_cur = base;
                 scb->draw_cursor_end = base + 64u;
             }
@@ -1533,7 +1533,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
 
     auto alloc_draw_slot = [&]() -> uint32_t {
         if (scb->draw_cursor_cur >= scb->draw_cursor_end) {
-            uint32_t base = dev->rast.draw_cursor.fetch_add(64u, std::memory_order_relaxed);
+            uint32_t base = sm_alloc_ring_range(dev->rast.draw_cursor, 64u, SmRasterEngine::MAX_DRAWS_IN_FLIGHT);
             scb->draw_cursor_cur = base;
             scb->draw_cursor_end = base + 64u;
         }

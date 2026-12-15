@@ -183,6 +183,8 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_BeginCommandBuffer(VkCommandBuffer cb, const V
     scb->rp_buckets.clear();
     scb->rp_last_bk = 0u;
     scb->fast_ind.valid = false;
+    scb->draw_cursor_cur = 0u;
+    scb->draw_cursor_end = 0u;
     scb->prof_draws_total = scb->prof_draws_small = scb->prof_draws_ind = 0u;
     scb->prof_draws_dep = scb->prof_draws_batch = scb->prof_disp_opt = 0u;
     scb->last_vs_ds = VK_NULL_HANDLE;
@@ -707,6 +709,8 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_EndCommandBuffer(VkCommandBuffer cb) {
     sm_flush_layered_stack(scb);
     sm_flush_draw_batch(scb);
     scb->fast_ind.valid = false;
+    scb->draw_cursor_cur = 0u;
+    scb->draw_cursor_end = 0u;
     if (g_sm_prof_en && scb->prof_draws_total > 0u) {
         g_sm_prof.draws_total.fetch_add(scb->prof_draws_total, std::memory_order_relaxed);
         if (scb->prof_draws_small) g_sm_prof.draws_small_tri.fetch_add(scb->prof_draws_small, std::memory_order_relaxed);
@@ -757,6 +761,8 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_ResetCommandBuffer(VkCommandBuffer cb, VkComma
     sm_recycle_batch_vec(scb->blend_mats, scb->blend_mat_pool);
     scb->rp_last_bk = 0u;
     scb->fast_ind.valid = false;
+    scb->draw_cursor_cur = 0u;
+    scb->draw_cursor_end = 0u;
     scb->prof_draws_total = scb->prof_draws_small = scb->prof_draws_ind = 0u;
     scb->prof_draws_dep = scb->prof_draws_batch = scb->prof_disp_opt = 0u;
     scb->last_vs_ds = VK_NULL_HANDLE;
