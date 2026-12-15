@@ -6,7 +6,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <regex>
+#include "smrast/spirv/glsl_rewriter.h"
+#include <map>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -72,13 +73,18 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
     body = replace_ident(body, "gl_DrawID", "int(sm_cur_vs.draw_id)");
     body = replace_ident(body, "gl_DrawIDARB", "int(sm_cur_vs.draw_id)");
     body = replace_ident(body, "gl_ViewIndex", "int(sm_cur_vs.view_index)");
-    body = std::regex_replace(body, std::regex(R"(\bvoid\s+main\s*\(\s*\))"), "void sm_user_vs_main()");
+    body = smrast::spirv::glsl::replace_void_main(body, "sm_user_vs_main");
 
     // v1.3 Cross-Push-Constant & Dynamic-UBO + v1.9 Bindless/BDA UBO Persistent Mega-VS Lowering!
     std::string push_init_code, dyn_ubo_init_code, vs_bda_ubo_init_code;
+    std::string vs_push_inst_name;
     bool batched_push = rewrite_block_to_ssbo_unpack(
         body, push_blk, true, "SmVsBatchPushStruct", "sm_bp_raw",
-        "sm_cur_mat_slot * 32u", push_init_code);
+        "sm_cur_mat_slot * 32u", push_init_code, "", &vs_push_inst_name);
+    bool use_vs_nonuniform_ext = false;
+    if (batched_push && !vs_push_inst_name.empty()) {
+        use_vs_nonuniform_ext = smrast::spirv::glsl::wrap_nonuniform_descriptor_indices(body, vs_push_inst_name);
+    }
 
     bool use_vs_bda = false;
     uint32_t vs_bl_ubo_cnt = 0u;
@@ -123,26 +129,13 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
         std::string fn_part  = (main_pos != std::string::npos) ? body.substr(main_pos) : std::string();
         // Only lower if no helper function takes samplerBuffer as a formal parameter
         if (fn_part.find("samplerBuffer") == std::string::npos) {
-            std::regex re_tb(R"(\blayout\s*\(([^)]*)\)\s*uniform\s+(?:(?:highp|mediump|lowp)\s+)?(samplerBuffer|usamplerBuffer|isamplerBuffer)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;)");
-            std::smatch m;
             struct TbMatch { size_t pos, len; uint32_t set, binding, kind; std::string name; };
             std::vector<TbMatch> matches;
-            std::string::const_iterator s_it = hdr_part.cbegin();
-            while (std::regex_search(s_it, hdr_part.cend(), m, re_tb)) {
-                std::string lq = m[1].str();
-                std::smatch ms, mb;
-                if (std::regex_search(lq, ms, std::regex(R"(\bset\s*=\s*(\d+)\b)")) &&
-                    std::regex_search(lq, mb, std::regex(R"(\bbinding\s*=\s*(\d+)\b)"))) {
-                    uint32_t s = (uint32_t)std::strtoul(ms[1].str().c_str(), nullptr, 10);
-                    uint32_t b = (uint32_t)std::strtoul(mb[1].str().c_str(), nullptr, 10);
-                    if (s < 8u && matches.size() < SM_BINDLESS_MAX_UBOS) {
-                        std::string ty = m[2].str();
-                        uint32_t kd = (ty[0] == 'u') ? 1u : ((ty[0] == 'i') ? 2u : 0u);
-                        size_t off = (size_t)(m[0].first - hdr_part.cbegin());
-                        matches.push_back({off, (size_t)m[0].length(), s, b, kd, m[3].str()});
-                    }
+            for (const auto& tb : smrast::spirv::glsl::find_texel_buffer_decls(hdr_part)) {
+                if (tb.set < 8u && matches.size() < SM_BINDLESS_MAX_UBOS) {
+                    uint32_t kd = (tb.type[0] == 'u') ? 1u : ((tb.type[0] == 'i') ? 2u : 0u);
+                    matches.push_back({tb.pos, tb.len, tb.set, tb.binding, kd, tb.name});
                 }
-                s_it = m.suffix().first;
             }
             if (!matches.empty()) {
                 // Erase declarations back-to-front in hdr_part
@@ -184,13 +177,7 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
     uint32_t eff_used_sets = used_sets;
     if (use_vs_bda) {
         uint32_t rem_sets = 0u;
-        std::regex re_rem_set(R"(\blayout\s*\([^)]*\bset\s*=\s*(\d+)\b)");
-        auto beg = std::sregex_iterator(body.begin(), body.end(), re_rem_set);
-        auto end = std::sregex_iterator();
-        for (auto it = beg; it != end; ++it) {
-            uint32_t s = (uint32_t)std::strtoul((*it)[1].str().c_str(), nullptr, 10);
-            if (s < 32u) rem_sets |= (1u << s);
-        }
+        rem_sets = smrast::spirv::glsl::collect_layout_sets(body);
         eff_used_sets = rem_sets;
     }
 
@@ -267,7 +254,7 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
         ss << "#extension GL_ARB_gpu_shader_int64 : require\n";
         ss << "#extension GL_EXT_buffer_reference : require\n";
     }
-    if (use_vs_bl_heap) {
+    if (use_vs_bl_heap || use_vs_nonuniform_ext) {
         ss << "#extension GL_EXT_nonuniform_qualifier : require\n";
     }
     if (!user_exts.empty()) ss << user_exts;
@@ -626,11 +613,11 @@ bool sm_lower_geometry_spirv(const std::vector<uint32_t>& in_spv,
     meta.clip_count        = clip_cnt;
     meta.cull_count        = cull_cnt;
     if (out_meta) *out_meta = meta;
-    body = std::regex_replace(body, std::regex(R"(\bEmitStreamVertex\s*\(\s*\d+\s*\))"), "sm_emit_vertex()");
-    body = std::regex_replace(body, std::regex(R"(\bEndStreamPrimitive\s*\(\s*\d+\s*\))"), "sm_end_primitive()");
+    body = smrast::spirv::glsl::replace_u32_arg_call(body, "EmitStreamVertex", "sm_emit_vertex()");
+    body = smrast::spirv::glsl::replace_u32_arg_call(body, "EndStreamPrimitive", "sm_end_primitive()");
     body = replace_ident(body, "EmitVertex", "sm_emit_vertex");
     body = replace_ident(body, "EndPrimitive", "sm_end_primitive");
-    body = std::regex_replace(body, std::regex(R"(\bvoid\s+main\s*\(\s*\))"), "void sm_user_gs_main()");
+    body = smrast::spirv::glsl::replace_void_main(body, "sm_user_gs_main");
 
     std::ostringstream ss;
     ss << "#version 460\n";
@@ -978,7 +965,7 @@ bool sm_lower_tess_ctrl_spirv(const std::vector<uint32_t>& in_spv,
     body = replace_ident(body, "gl_BuiltIn_14", "sm_ts.in_cp");
     body = replace_ident(body, "gl_MaxPatchVertices", "32");
     body = replace_ident(body, "gl_ViewIndex", "int(sm_ts.view_index)");
-    body = std::regex_replace(body, std::regex(R"(\bvoid\s+main\s*\(\s*\))"), "void sm_user_tcs_main()");
+    body = smrast::spirv::glsl::replace_void_main(body, "sm_user_tcs_main");
 
     std::ostringstream ss;
     ss << "#version 460\n";
@@ -1231,7 +1218,7 @@ bool sm_lower_tess_eval_spirv(const std::vector<uint32_t>& in_spv,
     body = replace_ident(body, "gl_BuiltIn_14", "sm_ts.out_cp");
     body = replace_ident(body, "gl_MaxPatchVertices", "32");
     body = replace_ident(body, "gl_ViewIndex", "int(sm_ts.view_index)");
-    body = std::regex_replace(body, std::regex(R"(\bvoid\s+main\s*\(\s*\))"), "void sm_user_tes_main()");
+    body = smrast::spirv::glsl::replace_void_main(body, "sm_user_tes_main");
 
     std::ostringstream ss;
     ss << "#version 460\n";
@@ -1623,13 +1610,8 @@ static std::string sm_extract_task_payload_decl(const std::string& glsl, std::st
     std::istringstream iss(glsl);
     std::ostringstream oss;
     std::string line;
-    std::regex re_pay(R"(^\s*taskPayloadSharedEXT\s+([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)(\s*\[[^\]]*\])?\s*;)");
     while (std::getline(iss, line)) {
-        std::smatch m;
-        if (std::regex_match(line, m, re_pay)) {
-            out_type = m[1].str();
-            out_name = m[2].str();
-            out_arr  = m[3].matched ? m[3].str() : "";
+        if (smrast::spirv::glsl::parse_task_payload_line(line, out_type, out_name, out_arr)) {
             oss << "shared " << out_type << " " << out_name << out_arr << ";\n";
             oss << "layout(buffer_reference, std430, buffer_reference_align = 16) buffer _SmTaskPayRef { "
                 << out_type << " val" << out_arr << "; };\n";
@@ -1690,17 +1672,23 @@ bool sm_lower_task_spirv(const std::vector<uint32_t>& in_spv,
         std::istringstream iss(glsl);
         std::ostringstream oss, exts;
         std::string line;
-        std::regex re_ver(R"(^\s*#version\b.*)");
-        std::regex re_lsize(R"(^\s*layout\s*\([^)]*(?:local_size_[xyz]\s*=|derivative_group_)[^)]*\)\s*in\s*;)");
-        std::regex re_ext_drop(R"(^\s*#extension\s+(?:GL_EXT_mesh_shader|GL_NV_mesh_shader|GL_EXT_fragment_shading_rate|GL_KHR_compute_shader_derivatives|GL_NV_compute_shader_derivatives)\b.*)");
-        std::regex re_ext_any(R"(^\s*#extension\b.*)");
-        std::regex re_qual_line(R"(^\s*(?:invariant|precise)\s+[A-Za-z_][A-Za-z0-9_]*\s*;)");
+        namespace gl = smrast::spirv::glsl;
+        static constexpr std::string_view kDropExts[] = {
+            "GL_EXT_mesh_shader", "GL_NV_mesh_shader", "GL_EXT_fragment_shading_rate",
+            "GL_KHR_compute_shader_derivatives", "GL_NV_compute_shader_derivatives",
+        };
         while (std::getline(iss, line)) {
-            if (std::regex_match(line, re_ver)) continue;
-            if (std::regex_match(line, re_lsize)) continue;
-            if (std::regex_match(line, re_ext_drop)) continue;
-            if (std::regex_match(line, re_ext_any)) { exts << line << "\n"; continue; }
-            if (std::regex_match(line, re_qual_line)) continue;
+            if (gl::parse_version_line(line)) continue;
+            std::string_view lay, dir, ext_nm;
+            if (gl::parse_layout_dir_line(line, lay, dir, true) && dir == "in" &&
+                (gl::layout_has_prefix(lay, "local_size_") || gl::layout_has_prefix(lay, "derivative_group_"))) continue;
+            if (gl::parse_extension_line(line, ext_nm)) {
+                bool drop = false;
+                for (std::string_view de : kDropExts) { if (ext_nm == de) { drop = true; break; } }
+                if (!drop) exts << line << "\n";
+                continue;
+            }
+            if (gl::parse_qual_stmt_line(line)) continue;
             oss << line << "\n";
         }
         if (deriv_mode != 0u) exts << "#extension GL_NV_compute_shader_derivatives : require\n";
@@ -1716,7 +1704,7 @@ bool sm_lower_task_spirv(const std::vector<uint32_t>& in_spv,
     body = replace_ident(body, "EmitMeshTasksEXT", "sm_emit_mesh_tasks");
     body = replace_ident(body, "gl_DrawID", "int(sm_gs.draw_id)");
     body = replace_ident(body, "gl_ViewIndex", "int(sm_gs.view_index)");
-    body = std::regex_replace(body, std::regex(R"(\bvoid\s+main\s*\(\s*\))"), "void sm_user_task_main()");
+    body = smrast::spirv::glsl::replace_void_main(body, "sm_user_task_main");
 
     // Insert sm_emit_mesh_tasks right before sm_user_task_main() so payload struct & _SmTaskPayRef are in scope!
     std::ostringstream emit_fn;
@@ -1829,36 +1817,39 @@ bool sm_lower_mesh_spirv(const std::vector<uint32_t>& in_spv,
         std::istringstream iss(glsl);
         std::ostringstream oss, exts;
         std::string line;
-        std::regex re_ver(R"(^\s*#version\b.*)");
-        std::regex re_lsize(R"(^\s*layout\s*\([^)]*(?:local_size_[xyz]\s*=|derivative_group_)[^)]*\)\s*in\s*;)");
-        std::regex re_mout(R"(^\s*layout\s*\([^)]*(?:max_vertices|max_primitives|triangles|lines|points)[^)]*\)\s*out\s*;)");
-        std::regex re_out_var(R"(^\s*(?:(?:perprimitiveEXT|perprimitiveNV)\s+)?layout\s*\([^)]*location\s*=\s*\d+[^)]*\)\s*(?:(?:flat|noperspective|smooth|centroid|sample|invariant|precise|perprimitiveEXT|perprimitiveNV)\s+)*out\s+(.+);)");
-        std::regex re_ext_drop(R"(^\s*#extension\s+(?:GL_EXT_mesh_shader|GL_NV_mesh_shader|GL_EXT_fragment_shading_rate|GL_KHR_compute_shader_derivatives|GL_NV_compute_shader_derivatives)\b.*)");
-        std::regex re_ext_any(R"(^\s*#extension\b.*)");
-        std::regex re_qual_line(R"(^\s*(?:invariant|precise)\s+[A-Za-z_][A-Za-z0-9_]*\s*;)");
-        std::regex re_builtin_io(R"(^\s*(?:layout\s*\([^)]*\)\s*)?(?:(?:flat|noperspective|smooth|centroid|sample|invariant|precise|perprimitiveEXT|perprimitiveNV)\s+)*(?:in|out)\s+[^;{]*\bgl_[A-Za-z0-9_]+\b[^;{]*;)");
-        std::regex re_builtin_blk(R"(^\s*(?:layout\s*\([^)]*\)\s*)?(?:(?:perprimitiveEXT|perprimitiveNV)\s+)*(?:in|out)\s+gl_(?:MeshPerVertexEXT|MeshPerVertexNV|MeshPerPrimitiveEXT|MeshPerPrimitiveNV|PerVertex)\b.*)");
+        namespace gl = smrast::spirv::glsl;
+        static constexpr std::string_view kMoutKeys[] = {"max_vertices", "max_primitives", "triangles", "lines", "points"};
+        static constexpr std::string_view kDropExts[] = {
+            "GL_EXT_mesh_shader", "GL_NV_mesh_shader", "GL_EXT_fragment_shading_rate",
+            "GL_KHR_compute_shader_derivatives", "GL_NV_compute_shader_derivatives",
+        };
         bool skip_builtin_blk = false;
         while (std::getline(iss, line)) {
             if (skip_builtin_blk) {
                 if (line.find('}') != std::string::npos && line.find(';') != std::string::npos) skip_builtin_blk = false;
                 continue;
             }
-            if (std::regex_match(line, re_ver)) continue;
-            if (std::regex_match(line, re_lsize)) continue;
-            if (std::regex_match(line, re_mout)) continue;
-            if (std::regex_match(line, re_ext_drop)) continue;
-            if (std::regex_match(line, re_ext_any)) { exts << line << "\n"; continue; }
-            if (std::regex_match(line, re_qual_line)) continue;
-            if (std::regex_match(line, re_builtin_blk)) {
+            if (gl::parse_version_line(line)) continue;
+            std::string_view lay, dir, ext_nm;
+            if (gl::parse_layout_dir_line(line, lay, dir, true)) {
+                if (dir == "in" && (gl::layout_has_prefix(lay, "local_size_") || gl::layout_has_prefix(lay, "derivative_group_"))) continue;
+                if (dir == "out" && gl::layout_has_any_ident(lay, kMoutKeys, sizeof(kMoutKeys) / sizeof(kMoutKeys[0]))) continue;
+            }
+            if (gl::parse_extension_line(line, ext_nm)) {
+                bool drop = false;
+                for (std::string_view de : kDropExts) { if (ext_nm == de) { drop = true; break; } }
+                if (!drop) exts << line << "\n";
+                continue;
+            }
+            if (gl::parse_qual_stmt_line(line)) continue;
+            if (gl::parse_builtin_block_line(line)) {
                 if (!(line.find('}') != std::string::npos && line.find(';') != std::string::npos))
                     skip_builtin_blk = true;
                 continue;
             }
-            if (std::regex_match(line, re_builtin_io)) continue;
-            std::smatch m;
-            if (std::regex_match(line, m, re_out_var)) {
-                std::string decl = m[1].str();
+            if (gl::parse_builtin_io_line(line, true)) continue;
+            std::string decl;
+            if (gl::parse_located_io_line(line, dir, decl, true) && dir == "out") {
                 bool is_pp = (line.find("perprimitive") != std::string::npos);
                 size_t ub = decl.find("[]");
                 if (ub != std::string::npos) {
@@ -1934,7 +1925,7 @@ bool sm_lower_mesh_spirv(const std::vector<uint32_t>& in_spv,
         body = replace_ident(body, "gl_NumWorkGroups", "sm_gl_NumWorkGroups");
         body = replace_ident(body, "gl_GlobalInvocationID", "sm_gl_GlobalInvocationID");
     }
-    body = std::regex_replace(body, std::regex(R"(\bvoid\s+main\s*\(\s*\))"), "void sm_user_mesh_main()");
+    body = smrast::spirv::glsl::replace_void_main(body, "sm_user_mesh_main");
 
     uint32_t wg_threads = meta.local_x * meta.local_y * meta.local_z;
     uint32_t vpp = (meta.out_topo == 5u) ? 1u : ((meta.out_topo == 3u) ? 2u : 3u);

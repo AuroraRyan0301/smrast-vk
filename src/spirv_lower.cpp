@@ -17,7 +17,7 @@
 #include <fstream>
 #include <functional>
 #include <mutex>
-#include <regex>
+#include "smrast/spirv/glsl_rewriter.h"
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -306,6 +306,27 @@ bool compile_glsl_to_spv(const std::string& glsl, const char* tag,
         if (out.good()) {
             out.write((const char*)out_spv.data(), out_spv.size() * 4);
             out.close();
+            static const bool kValidateSpv = (getenv("SMRAST_VALIDATE_SPIRV") != nullptr && atoi(getenv("SMRAST_VALIDATE_SPIRV")) != 0);
+            if (kValidateSpv) {
+                char a0[] = "spirv-val";
+                char a1[] = "--target-env";
+                char a2[] = "vulkan1.3";
+                char a3[] = "--scalar-block-layout";
+                char* vargv[] = { a0, a1, a2, a3, const_cast<char*>(tmp_path), nullptr };
+                pid_t vchild = -1;
+                bool val_ok = false;
+                if (posix_spawnp(&vchild, "spirv-val", nullptr, nullptr, vargv, environ) == 0 && vchild > 0) {
+                    int vst = 0;
+                    while (waitpid(vchild, &vst, 0) < 0 && errno == EINTR) {}
+                    val_ok = (WIFEXITED(vst) && WEXITSTATUS(vst) == 0);
+                }
+                if (!val_ok) {
+                    fprintf(stderr, "[SmRast] ERROR: spirv-val failed for %s (%s)\n", tag ? tag : "?", tmp_path);
+                    err = std::string("spirv-val failed for ") + (tag ? tag : "?");
+                    unlink(tmp_path);
+                    return false;
+                }
+            }
             rename(tmp_path, spv_path);
         }
     }
@@ -695,15 +716,15 @@ bool rewrite_block_to_ssbo_unpack(std::string& body,
                                   const std::string& buf_var,
                                   const std::string& base_word_expr,
                                   std::string& out_init_code,
-                                  const std::string& pre_init_decl) {
+                                  const std::string& pre_init_decl,
+                                  std::string* out_inst_name) {
     if (!blk.batchable || blk.members.empty()) return false;
     size_t main_pos = body.find("void sm_user_fs_main()");
     if (main_pos == std::string::npos) main_pos = body.find("void sm_user_vs_main()");
     size_t search_end = (main_pos == std::string::npos) ? body.size() : main_pos;
 
     auto has_exact_kv = [](const std::string& hdr, const std::string& key, uint32_t val) -> bool {
-        std::regex re("\\b" + key + "\\s*=\\s*" + std::to_string(val) + "\\b");
-        return std::regex_search(hdr, re);
+        return smrast::spirv::glsl::layout_has_u32(hdr, key, val);
     };
 
     size_t pos = 0;
@@ -832,6 +853,7 @@ bool rewrite_block_to_ssbo_unpack(std::string& body,
             }
         }
         init << "    }\n";
+        if (out_inst_name) *out_inst_name = inst;
         out_init_code = init.str();
         return true;
     }
@@ -854,8 +876,7 @@ bool rewrite_ubo_to_bda_ref(std::string& body,
     size_t search_end = (main_pos == std::string::npos) ? body.size() : main_pos;
 
     auto has_exact_kv = [](const std::string& hdr, const std::string& key, uint32_t val) -> bool {
-        std::regex re("\\b" + key + "\\s*=\\s*" + std::to_string(val) + "\\b");
-        return std::regex_search(hdr, re);
+        return smrast::spirv::glsl::layout_has_u32(hdr, key, val);
     };
     auto trim = [](std::string s) {
         size_t a = s.find_first_not_of(" \t\r\n");
@@ -901,11 +922,10 @@ bool rewrite_ubo_to_bda_ref(std::string& body,
         std::string inner_t = trim(inner);
 
         // Fast Path A: Single 16-byte vector array member (`vec4/uvec4/ivec4 m0[N];`) — 100% robustBufferAccess2 safe!
-        std::smatch am;
-        std::regex re_vec4_arr(R"(^(?:layout\s*\([^)]*\)\s*)?(vec4|uvec4|ivec4)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(\d+)\s*\]\s*;\s*$)");
-        if (std::regex_match(inner_t, am, re_vec4_arr)) {
-            std::string vty = am[1].str();
-            std::string mnm = am[2].str();
+        smrast::spirv::glsl::Vec4ArrayMember am;
+        if (smrast::spirv::glsl::parse_vec4_array_member(inner_t, am)) {
+            std::string vty = am.type;
+            std::string mnm = am.name;
             std::string pat = inst + "." + mnm + "[";
             std::string rest = body.substr(semi + 1);
             // Verify every occurrence of `inst` in the shader body is `inst.mnm[` (no whole-array passing!)
@@ -1027,11 +1047,7 @@ bool rewrite_readonly_ssbos_to_bda_ref(std::string& body,
         return (a == std::string::npos) ? std::string() : s.substr(a, b - a + 1);
     };
     auto extract_u32 = [](const std::string& hdr, const std::string& key, uint32_t& out) -> bool {
-        std::smatch m;
-        std::regex re("\\b" + key + "\\s*=\\s*(\\d+)\\b");
-        if (!std::regex_search(hdr, m, re)) return false;
-        out = (uint32_t)std::strtoul(m[1].str().c_str(), nullptr, 10);
-        return true;
+        return smrast::spirv::glsl::layout_get_u32(hdr, key, out);
     };
     bool any = false;
     size_t pos = 0;
@@ -1319,18 +1335,31 @@ std::string strip_version_and_stage_io(const std::string& glsl, std::string& out
     std::ostringstream oss;
     std::ostringstream ext_ss;
     std::string line;
-    std::regex re_ver(R"(^\s*#version\b.*)");
-    std::regex re_in(R"(^\s*(?:(?:patch|pervertexEXT|pervertexNV|perprimitiveEXT|perprimitiveNV)\s+)?layout\s*\([^)]*location\s*=\s*\d+[^)]*\)\s*(?:(?:flat|noperspective|smooth|centroid|sample|invariant|precise|patch|pervertexEXT|pervertexNV|perprimitiveEXT|perprimitiveNV)\s+)*in\s+(.+);)");
-    std::regex re_out(R"(^\s*(?:(?:patch|perprimitiveEXT|perprimitiveNV)\s+)?layout\s*\([^)]*location\s*=\s*\d+[^)]*\)\s*(?:(?:flat|noperspective|smooth|centroid|sample|invariant|precise|patch|perprimitiveEXT|perprimitiveNV)\s+)*out\s+(.+);)");
-    std::regex re_qual_line(R"(^\s*(?:invariant|precise)\s+[A-Za-z_][A-Za-z0-9_]*\s*;)");
-    std::regex re_fs_layout(R"(^\s*layout\s*\([^)]*(?:early_fragment_tests|origin_upper_left|pixel_center_integer|depth_any|depth_greater|depth_less|depth_unchanged|post_depth_coverage|pixel_interlock_ordered|pixel_interlock_unordered|sample_interlock_ordered|sample_interlock_unordered|shading_rate_interlock_ordered|shading_rate_interlock_unordered|blend_support_[A-Za-z0-9_]+)[^)]*\)\s*(?:in|out)\b.*;)");
-    std::regex re_gs_layout(R"(^\s*layout\s*\([^)]*(?:points|lines|lines_adjacency|triangles|triangles_adjacency|line_strip|triangle_strip|max_vertices|invocations|vertices|quads|isolines|equal_spacing|fractional_even_spacing|fractional_odd_spacing|cw|ccw|point_mode|xfb_buffer|xfb_stride)[^)]*\)\s*(?:in|out)\s*;)");
-    std::regex re_xfb_out_stmt(R"(^\s*layout\s*\([^)]*(?:xfb_buffer|xfb_stride)[^)]*\)\s*out\s*;)");
-    std::regex re_perv(R"(^\s*(?:in|out)\s+gl_PerVertex\b.*)");
-    // Strip bare built-in stage I/O redeclarations (e.g. `out float gl_ClipDistance[8];`, `in float gl_CullDistance[4];`)
-    std::regex re_builtin_io(R"(^\s*(?:layout\s*\([^)]*\)\s*)?(?:(?:flat|noperspective|smooth|centroid|sample|invariant|precise|patch)\s+)*(?:in|out)\s+[^;{]*\bgl_[A-Za-z0-9_]+\b[^;{]*;)");
-    std::regex re_ext_fs(R"(^\s*#extension\s+(?:GL_ARB_fragment_shader_interlock|GL_INTEL_fragment_shader_ordering|GL_EXT_demote_to_helper_invocation|GL_ARB_derivative_control|GL_EXT_fragment_shader_barycentric|GL_NV_fragment_shader_barycentric|GL_EXT_post_depth_coverage|GL_EXT_fragment_shading_rate|GL_EXT_mesh_shader|GL_NV_mesh_shader|GL_NV_conservative_rasterization|GL_NV_conservative_raster_underestimation|GL_EXT_conservative_rasterization|GL_EXT_fragment_fully_covered|GL_KHR_blend_equation_advanced|GL_NV_blend_equation_advanced|GL_EXT_blend_equation_advanced)\b.*)");
-    std::regex re_ext_any(R"(^\s*#extension\b.*)");
+    namespace gl = smrast::spirv::glsl;
+    static constexpr std::string_view kFsLayoutKeys[] = {
+        "early_fragment_tests", "origin_upper_left", "pixel_center_integer",
+        "depth_any", "depth_greater", "depth_less", "depth_unchanged", "post_depth_coverage",
+        "pixel_interlock_ordered", "pixel_interlock_unordered",
+        "sample_interlock_ordered", "sample_interlock_unordered",
+        "shading_rate_interlock_ordered", "shading_rate_interlock_unordered",
+    };
+    static constexpr std::string_view kGsLayoutKeys[] = {
+        "points", "lines", "lines_adjacency", "triangles", "triangles_adjacency",
+        "line_strip", "triangle_strip", "max_vertices", "invocations", "vertices",
+        "quads", "isolines", "equal_spacing", "fractional_even_spacing", "fractional_odd_spacing",
+        "cw", "ccw", "point_mode", "xfb_buffer", "xfb_stride",
+    };
+    static constexpr std::string_view kXfbKeys[] = {"xfb_buffer", "xfb_stride"};
+    static constexpr std::string_view kFsDropExts[] = {
+        "GL_ARB_fragment_shader_interlock", "GL_INTEL_fragment_shader_ordering",
+        "GL_EXT_demote_to_helper_invocation", "GL_ARB_derivative_control",
+        "GL_EXT_fragment_shader_barycentric", "GL_NV_fragment_shader_barycentric",
+        "GL_EXT_post_depth_coverage", "GL_EXT_fragment_shading_rate",
+        "GL_EXT_mesh_shader", "GL_NV_mesh_shader",
+        "GL_NV_conservative_rasterization", "GL_NV_conservative_raster_underestimation",
+        "GL_EXT_conservative_rasterization", "GL_EXT_fragment_fully_covered",
+        "GL_KHR_blend_equation_advanced", "GL_NV_blend_equation_advanced", "GL_EXT_blend_equation_advanced",
+    };
     bool skip_perv_block = false;
     int  skip_interlock_if = 0;
 
@@ -1350,24 +1379,41 @@ std::string strip_version_and_stage_io(const std::string& glsl, std::string& out
             if (line.find('}') != std::string::npos && line.find(';') != std::string::npos) skip_perv_block = false;
             continue;
         }
-        if (std::regex_match(line, re_ver)) continue;
-        if (std::regex_match(line, re_qual_line)) continue;
-        if (std::regex_match(line, re_fs_layout)) continue;
-        if (std::regex_match(line, re_xfb_out_stmt)) continue;
-        if ((gs_in_verts > 0 || out_arr_len > 0) && std::regex_match(line, re_gs_layout)) continue;
-        if (std::regex_match(line, re_ext_fs)) continue;
-        if (std::regex_match(line, re_ext_any)) {
-            ext_ss << line << "\n";
-            continue;
+        if (gl::parse_version_line(line)) continue;
+        if (gl::parse_qual_stmt_line(line)) continue;
+        {
+            std::string_view lay_in, lay_dir;
+            if (gl::parse_layout_dir_line(line, lay_in, lay_dir, false) &&
+                (gl::layout_has_any_ident(lay_in, kFsLayoutKeys, sizeof(kFsLayoutKeys) / sizeof(kFsLayoutKeys[0])) ||
+                 gl::layout_has_prefix(lay_in, "blend_support_"))) {
+                continue;
+            }
+            if (gl::parse_layout_dir_line(line, lay_in, lay_dir, true)) {
+                if (lay_dir == "out" && gl::layout_has_any_ident(lay_in, kXfbKeys, 2u)) continue;
+                if ((gs_in_verts > 0 || out_arr_len > 0) &&
+                    gl::layout_has_any_ident(lay_in, kGsLayoutKeys, sizeof(kGsLayoutKeys) / sizeof(kGsLayoutKeys[0]))) {
+                    continue;
+                }
+            }
         }
-        if (std::regex_match(line, re_perv)) {
+        {
+            std::string_view ext_nm;
+            if (gl::parse_extension_line(line, ext_nm)) {
+                bool drop = false;
+                for (std::string_view de : kFsDropExts) { if (ext_nm == de) { drop = true; break; } }
+                if (!drop) ext_ss << line << "\n";
+                continue;
+            }
+        }
+        if (gl::parse_per_vertex_line(line)) {
             if (!(line.find('}') != std::string::npos && line.find(';') != std::string::npos)) skip_perv_block = true;
             continue;
         }
-        if (std::regex_match(line, re_builtin_io)) continue;
-        std::smatch m;
-        if (std::regex_match(line, m, re_in)) {
-            std::string decl = m[1].str();
+        if (gl::parse_builtin_io_line(line, false)) continue;
+        std::string_view io_dir;
+        std::string io_decl;
+        if (gl::parse_located_io_line(line, io_dir, io_decl, false) && io_dir == "in") {
+            std::string decl = std::move(io_decl);
             if (gs_in_verts > 0) {
                 size_t ub = decl.find("[]");
                 if (ub != std::string::npos) decl.replace(ub, 2, "[" + std::to_string(gs_in_verts) + "]");
@@ -1378,8 +1424,8 @@ std::string strip_version_and_stage_io(const std::string& glsl, std::string& out
             oss << decl << "; // lowered stage input\n";
             continue;
         }
-        if (std::regex_match(line, m, re_out)) {
-            std::string decl = m[1].str();
+        if (gl::parse_located_io_line(line, io_dir, io_decl, false) && io_dir == "out") {
+            std::string decl = std::move(io_decl);
             if (out_arr_len > 0) {
                 size_t ub = decl.find("[]");
                 if (ub != std::string::npos) decl.replace(ub, 2, "[" + std::to_string(out_arr_len) + "]");

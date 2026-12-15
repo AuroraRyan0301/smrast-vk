@@ -6,7 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <regex>
+#include "smrast/spirv/glsl_rewriter.h"
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -239,7 +239,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         vs_body = replace_ident(vs_body, "gl_DrawID", "int(sm_fs.qv_draw_id)");
         vs_body = replace_ident(vs_body, "gl_DrawIDARB", "int(sm_fs.qv_draw_id)");
         vs_body = replace_ident(vs_body, "gl_ViewIndex", "int(sm_fs.view_index)");
-        vs_body = std::regex_replace(vs_body, std::regex(R"(\bvoid\s+main\s*\(\s*\))"), "void sm_user_vs_main()");
+        vs_body = smrast::spirv::glsl::replace_void_main(vs_body, "sm_user_vs_main");
         fmeta.stride_vec4 = fused_stride;
         if (out_fused_meta) *out_fused_meta = fmeta;
     }
@@ -264,7 +264,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     body = replace_ident(body, "gl_FrontFacing", "sm_gl_FrontFacing");
     body = replace_ident(body, "gl_FragDepth", "sm_gl_FragDepth");
     body = replace_ident(body, "gl_HelperInvocation", "sm_gl_HelperInvocation");
-    body = std::regex_replace(body, std::regex(R"(\bhelperInvocationEXT\s*\(\s*\))"), "sm_gl_HelperInvocation");
+    body = smrast::spirv::glsl::replace_zero_arg_call(body, "helperInvocationEXT", "sm_gl_HelperInvocation", false);
     body = replace_ident(body, "gl_SampleMask", "sm_gl_SampleMask");
     body = replace_ident(body, "gl_SampleMaskIn", "sm_gl_SampleMaskIn");
     body = replace_ident(body, "gl_SampleID", "sm_gl_SampleID");
@@ -285,12 +285,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     body = replace_ident(body, "gl_FullyCoveredEXT", "sm_gl_FullyCoveredEXT");
     body = replace_ident(body, "gl_FragFullyCoveredNV", "sm_gl_FullyCoveredEXT");
     body = replace_ident(body, "gl_ShadingRateEXT", "sm_gl_ShadingRateEXT");
-    body = std::regex_replace(body, std::regex(R"(\b(?:SPIRV_Cross_)?beginInvocationInterlock(?:ARB|NV)?\s*\(\s*\)\s*;)"),
-                              "{ memoryBarrierBuffer(); memoryBarrierImage(); }");
-    body = std::regex_replace(body, std::regex(R"(\b(?:SPIRV_Cross_)?endInvocationInterlock(?:ARB|NV)?\s*\(\s*\)\s*;)"),
-                              "{ memoryBarrierBuffer(); memoryBarrierImage(); }");
-    body = std::regex_replace(body, std::regex(R"(\bbeginFragmentShaderOrderingINTEL\s*\(\s*\)\s*;)"),
-                              "{ memoryBarrierBuffer(); memoryBarrierImage(); }");
+    body = smrast::spirv::glsl::replace_interlock_stmts(body, "{ memoryBarrierBuffer(); memoryBarrierImage(); }");
     body = replace_ident(body, "dFdx", "sm_dFdx");
     body = replace_ident(body, "dFdy", "sm_dFdy");
     body = replace_ident(body, "dFdxFine", "sm_dFdxFine");
@@ -301,19 +296,24 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     body = replace_ident(body, "fwidthFine", "sm_fwidthFine");
     body = replace_ident(body, "fwidthCoarse", "sm_fwidth");
     body = rewrite_texture_calls(body);
-    body = std::regex_replace(body, std::regex(R"(\bdemote\s*;)"), "{ sm_discarded = true; sm_gl_HelperInvocation = true; }");
-    body = std::regex_replace(body, std::regex(R"(\bdiscard\s*;)"), "{ sm_discarded = true; sm_gl_HelperInvocation = true; }");
+    body = smrast::spirv::glsl::replace_keyword_stmt(body, "demote", "{ sm_discarded = true; sm_gl_HelperInvocation = true; }");
+    body = smrast::spirv::glsl::replace_keyword_stmt(body, "discard", "{ sm_discarded = true; sm_gl_HelperInvocation = true; }");
     bool has_discard = (body.find("sm_discarded = true;") != std::string::npos) || hints.line_stipple || hints.has_discard_rects;
     if (out_fs_has_discard)  *out_fs_has_discard  = has_discard;
     if (out_fs_writes_depth) *out_fs_writes_depth = uses_frag_depth;
-    body = std::regex_replace(body, std::regex(R"(\bvoid\s+main\s*\(\s*\))"), "void sm_user_fs_main()");
+    body = smrast::spirv::glsl::replace_void_main(body, "sm_user_fs_main");
 
     // v0.8/v1.3 Per-Draw Push-Constant, Dynamic-UBO, and Cross-Material Bindless + BDA Lowering!
     std::string push_init_code, dyn_ubo_init_code, bindless_ubo_init_code;
     bool allow_bpush = !is_fused_vsfs && (!is_ded_mode || m5_in->pinned_batched_push);
+    std::string push_inst_name;
     bool batched_push = allow_bpush ? rewrite_block_to_ssbo_unpack(
         body, push_blk, true, "SmBatchPushStruct", "sm_bp_raw",
-        "(sm_fs.batch_push_base + sm_draw_id) * 32u", push_init_code) : false;
+        "(sm_fs.batch_push_base + sm_draw_id) * 32u", push_init_code, "", &push_inst_name) : false;
+    bool use_nonuniform_ext = false;
+    if (batched_push && !push_inst_name.empty()) {
+        use_nonuniform_ext = smrast::spirv::glsl::wrap_nonuniform_descriptor_indices(body, push_inst_name);
+    }
     if (out_fs_batched_push_ok) *out_fs_batched_push_ok = batched_push;
 
     bool use_bindless_set = false;
@@ -331,20 +331,19 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     const std::vector<SmBindlessSlot>* pinned_bl = (is_ded_mode && m5_in->pinned_bl_slots) ? m5_in->pinned_bl_slots : nullptr;
     if (enable_bindless && sm_set_idx < 15u) {
         // 1. Check if any user-defined function takes a sampler/texture/texelBuffer formal parameter (safe guard!)
-        bool has_fn_sampler_param = std::regex_search(body, std::regex(R"(\([^)]*\b(?:sampler2D|texture2DArray|texture2D|utexture2D|texture3D|utexture3D|textureCubeArray|textureCube|sampler|samplerBuffer|usamplerBuffer|isamplerBuffer)\s+[A-Za-z_])"));
+        bool has_fn_sampler_param = smrast::spirv::glsl::has_sampler_formal_param(body);
         if (!has_fn_sampler_param) {
-            std::regex re_res_decl(R"(^\s*layout\s*\(\s*set\s*=\s*(\d+)\s*,\s*binding\s*=\s*(\d+)\s*\)\s*uniform\s+(?:(?:highp|mediump|lowp)\s+)?(sampler2D|texture2DArray|texture2D|utexture2D|texture3D|utexture3D|textureCubeArray|textureCube|sampler|samplerBuffer|usamplerBuffer|isamplerBuffer)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;\s*$)");
             std::istringstream iss_bl(body);
             std::ostringstream oss_bl;
             std::string ln;
             std::vector<std::pair<std::string, std::string>> replacements;
             while (std::getline(iss_bl, ln)) {
-                std::smatch m;
-                if ((pinned_bl != nullptr || bl_res_cnt < SM_BINDLESS_MAX_RES) && std::regex_match(ln, m, re_res_decl)) {
-                    uint32_t s = (uint32_t)std::strtoul(m[1].str().c_str(), nullptr, 10);
-                    uint32_t b = (uint32_t)std::strtoul(m[2].str().c_str(), nullptr, 10);
-                    std::string ty = m[3].str();
-                    std::string nm = m[4].str();
+                smrast::spirv::glsl::UniformResDecl m;
+                if ((pinned_bl != nullptr || bl_res_cnt < SM_BINDLESS_MAX_RES) && smrast::spirv::glsl::parse_uniform_res_decl(ln, m)) {
+                    uint32_t s = m.set;
+                    uint32_t b = m.binding;
+                    std::string ty = std::move(m.type);
+                    std::string nm = std::move(m.name);
                     bool is_tb = (ty == "samplerBuffer" || ty == "usamplerBuffer" || ty == "isamplerBuffer");
                     bool is_ext_tex = (ty == "utexture3D" || ty == "utexture2D" || ty == "texture2DArray");
                     if (s < 8u && (!is_tb || hints.enable_tbuf) && (!is_ext_tex || !kNoBlExtFs)) {
@@ -455,13 +454,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         // 3. Determine which descriptor sets are now 100% eliminated from body (zero remaining `layout(set = S, ...)`!)
         uint32_t rem_sets = 0u;
         {
-            std::regex re_rem_set(R"(\blayout\s*\([^)]*\bset\s*=\s*(\d+)\b)");
-            auto beg = std::sregex_iterator(body.begin(), body.end(), re_rem_set);
-            auto end = std::sregex_iterator();
-            for (auto it = beg; it != end; ++it) {
-                uint32_t s = (uint32_t)std::strtoul((*it)[1].str().c_str(), nullptr, 10);
-                if (s < 32u) rem_sets |= (1u << s);
-            }
+            rem_sets = smrast::spirv::glsl::collect_layout_sets(body);
             if (g_sm_diag_en && rem_sets != 0u) {
                 static std::atomic<int> diag_rem_cnt{0};
                 if (diag_rem_cnt.fetch_add(1, std::memory_order_relaxed) < 24) {
@@ -513,19 +506,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     bool uses_subpass_input = (body.find("subpassInput") != std::string::npos) ||
                               (body.find("subpassLoad") != std::string::npos);
     if (uses_subpass_input) {
-        body = std::regex_replace(body, std::regex(R"(,\s*input_attachment_index\s*=\s*\d+)"), "");
-        body = std::regex_replace(body, std::regex(R"(\binput_attachment_index\s*=\s*\d+\s*,\s*)"), "");
-        body = std::regex_replace(body, std::regex(R"(\binput_attachment_index\s*=\s*\d+\s*)"), "");
-        body = std::regex_replace(body, std::regex(R"(\bsubpassInputMS\b)"), "texture2D");
-        body = std::regex_replace(body, std::regex(R"(\bisubpassInputMS\b)"), "itexture2D");
-        body = std::regex_replace(body, std::regex(R"(\busubpassInputMS\b)"), "utexture2D");
-        body = std::regex_replace(body, std::regex(R"(\bsubpassInput\b)"), "texture2D");
-        body = std::regex_replace(body, std::regex(R"(\bisubpassInput\b)"), "itexture2D");
-        body = std::regex_replace(body, std::regex(R"(\busubpassInput\b)"), "utexture2D");
-        body = std::regex_replace(body, std::regex(R"(\bsubpassLoad\s*\(\s*([^,\)]+?)\s*,\s*[^\)]+\))"),
-                                  "texelFetch($1, ivec2(sm_gl_FragCoord.xy), 0)");
-        body = std::regex_replace(body, std::regex(R"(\bsubpassLoad\s*\(\s*([^\)]+?)\s*\))"),
-                                  "texelFetch($1, ivec2(sm_gl_FragCoord.xy), 0)");
+        body = smrast::spirv::glsl::rewrite_subpass_inputs(body);
     }
 
     const SmShaderSemantics fs_sem = sm_analyze_fragment_spirv(in_spv);
@@ -598,7 +579,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "#extension GL_KHR_shader_subgroup_shuffle : require\n";
     ss << "#extension GL_EXT_texture_shadow_lod : enable\n";
     if (uses_subpass_input) ss << "#extension GL_EXT_samplerless_texture_functions : require\n";
-    if (use_bindless_set) ss << "#extension GL_EXT_nonuniform_qualifier : require\n";
+    if (use_bindless_set || use_nonuniform_ext) ss << "#extension GL_EXT_nonuniform_qualifier : require\n";
     const bool need_qvb_bda = is_fused_vsfs;
     const bool enable_pstats_bda = (!is_fused_vsfs && !is_mode5_only && hints.enable_pstats_bda);
     if (use_bindless_bda || need_qvb_bda || enable_m4 || enable_m5 || enable_pstats_bda) ss << "#extension GL_EXT_buffer_reference : require\n";
@@ -1281,10 +1262,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
 
     // Vulkan Spec (Helper Invocations): helper lanes must never execute storage/image/atomic side effects.
     if (fs_has_side_effects && fs_needs_quad_helpers) {
-        body = std::regex_replace(
-            body,
-            std::regex(R"(((?:imageStore|atomicAdd|atomicMin|atomicMax|atomicAnd|atomicOr|atomicXor|atomicExchange|atomicCompSwap)\s*\([^;]*\)\s*;))"),
-            "if (!sm_gl_HelperInvocation) { $1 }");
+        body = smrast::spirv::glsl::guard_side_effect_stmts(body);
     }
     // Wave 3I-4A: Quad-Safe Early-Return on `discard;` / `demote;` (opt-in: ACU shadow foliage discards at tail!).
     const bool kDiscardRet = sm_config().discard_ret;
@@ -1337,11 +1315,10 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                 }
                 if (bd == 0) {
                     std::string main_slice = body.substr(ob, cur - ob);
-                    std::smatch m;
-                    std::regex re_tfd(R"(^\{\s*sm_gl_FragDepth\s*=\s*(sm_io_in_\d+)(?:\.([xyzw]))?\s*;\s*\}$)");
-                    if (std::regex_match(main_slice, m, re_tfd)) {
-                        std::string vnm = m[1].str();
-                        uint32_t swc = m[2].matched ? (uint32_t)std::string("xyzw").find(m[2].str()[0]) : 0u;
+                    std::string vnm;
+                    char swch = '\0';
+                    if (smrast::spirv::glsl::parse_trivial_frag_depth(main_slice, vnm, swch)) {
+                        uint32_t swc = (swch == 'x') ? 0u : (swch == 'y') ? 1u : (swch == 'z') ? 2u : (swch == 'w') ? 3u : 0u;
                         for (const auto& io : inputs) {
                             if (io.name == vnm && io.array_size == 0u && io.columns <= 1u &&
                                 !io.is_flat && io.basetype == SPVC_BASETYPE_FP32 &&
@@ -2802,7 +2779,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "        sm_m5_sl_cnt = ((_m5_raw_tid >> 26u) & 15u) + 1u;\n";
         ss << "        SmFbU32RW _tc0 = SmFbU32RW(packUint2x32(uvec2(sm_fs.qv_vb0_lo, sm_fs.qv_vb0_hi)));\n";
         ss << "        sm_q_ntri = min(_tc0.w[sm_tile_id], sm_fs.qv_vb0_stride);\n";
-        ss << "        if (!m5_mat_filt) {\n";
+        ss << "        if (!m5_mat_filt && sm_m5_sl_cnt == 1u) {\n";
         ss << "            _tc0.w[sm_tile_id] = 0u;\n";
         ss << "            _tc0.w[sm_fs.qv_vb1_stride + 8u + sm_tile_id] = 0u;\n";
         ss << "        }\n";

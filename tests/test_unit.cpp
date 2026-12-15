@@ -5732,3 +5732,119 @@ TEST_CASE("replay upload_merge merges disjoint spans and stops at overlaps or ba
     CHECK_FALSE(append_merged_copy_group(gs, 2ull, true, r6, 1u));
     CHECK_EQ(gs.size(), 5u);
 }
+
+#include "smrast/spirv/glsl_rewriter.h"
+
+TEST_CASE("spirv glsl_rewriter lexer ignores comments/strings and rewrites structurally") {
+    using namespace smrast::spirv::glsl;
+
+    SUBCASE("void main, discard/demote, interlock, comments & identifier prefixes") {
+        std::string src =
+            "// discard; void main() {}\n"
+            "/* demote; beginInvocationInterlockARB(); */\n"
+            "void main( ) {\n"
+            "    int mydiscard = 1;\n"
+            "    mydiscard;\n"
+            "    discard ;\n"
+            "    demote;\n"
+            "    SPIRV_Cross_beginInvocationInterlockNV();\n"
+            "    endInvocationInterlockARB( );\n"
+            "    bool h = helperInvocationEXT();\n"
+            "}\n";
+        std::string r = replace_void_main(src, "sm_user_fs_main");
+        r = replace_keyword_stmt(r, "discard", "{ D; }");
+        r = replace_keyword_stmt(r, "demote", "{ M; }");
+        r = replace_interlock_stmts(r, "{ BAR; }");
+        r = replace_zero_arg_call(r, "helperInvocationEXT", "sm_h", false);
+        CHECK(r.find("// discard; void main() {}") != std::string::npos);
+        CHECK(r.find("/* demote; beginInvocationInterlockARB(); */") != std::string::npos);
+        CHECK(r.find("void sm_user_fs_main()") != std::string::npos);
+        CHECK(r.find("mydiscard;") != std::string::npos);
+        CHECK(r.find("{ D; }") != std::string::npos);
+        CHECK(r.find("{ M; }") != std::string::npos);
+        CHECK(r.find("{ BAR; }") != std::string::npos);
+        CHECK(r.find("bool h = sm_h;") != std::string::npos);
+    }
+
+    SUBCASE("subpass inputs and nested subpassLoad args") {
+        std::string src =
+            "layout(input_attachment_index = 0, set = 1, binding = 2) uniform subpassInputMS u_col;\n"
+            "layout(set = 1, binding = 3, input_attachment_index = 1) uniform isubpassInput u_id;\n"
+            "vec4 a = subpassLoad(get_inp(u_col, 0), gl_SampleID);\n"
+            "ivec4 b = subpassLoad(u_id);\n";
+        std::string r = rewrite_subpass_inputs(src);
+        CHECK(r.find("input_attachment_index") == std::string::npos);
+        CHECK(r.find("layout(set = 1, binding = 2) uniform texture2D u_col;") != std::string::npos);
+        CHECK(r.find("layout(set = 1, binding = 3) uniform itexture2D u_id;") != std::string::npos);
+        CHECK(r.find("texelFetch(get_inp(u_col, 0), ivec2(sm_gl_FragCoord.xy), 0)") != std::string::npos);
+        CHECK(r.find("texelFetch(u_id, ivec2(sm_gl_FragCoord.xy), 0)") != std::string::npos);
+    }
+
+    SUBCASE("guard_side_effect_stmts nested parens and RHS assignment safety") {
+        std::string src =
+            "void f() {\n"
+            "    atomicAdd(buf[idx(a, b)], val(c));\n"
+            "    imageStore(img, ivec2(0, 1), vec4(1.0));\n"
+            "    uint old = atomicAdd(cnt, 1u);\n"
+            "    // imageStore(img, ivec2(0), vec4(0));\n"
+            "}\n";
+        std::string r = guard_side_effect_stmts(src);
+        CHECK(r.find("if (!sm_gl_HelperInvocation) { atomicAdd(buf[idx(a, b)], val(c)); }") != std::string::npos);
+        CHECK(r.find("if (!sm_gl_HelperInvocation) { imageStore(img, ivec2(0, 1), vec4(1.0)); }") != std::string::npos);
+        CHECK(r.find("uint old = atomicAdd(cnt, 1u);") != std::string::npos);
+        CHECK(r.find("// imageStore(img, ivec2(0), vec4(0));") != std::string::npos);
+    }
+
+    SUBCASE("wrap_nonuniform_descriptor_indices on batched_push") {
+        std::string src =
+            "layout(set = 0, binding = 0) uniform texture2D u_tex[];\n"
+            "layout(set = 0, binding = 1, std430) readonly buffer B { float x; } u_buf[64];\n"
+            "vec4 f() {\n"
+            "    vec4 a = texelFetch(u_tex[registers._m0], ivec2(0), 0);\n"
+            "    vec4 b = texelFetch(u_tex[nonuniformEXT(registers._m1)], ivec2(0), 0);\n"
+            "    vec4 c = texelFetch(u_tex[3u], ivec2(0), 0);\n"
+            "    float d = u_buf[registers._m2 + 1u].x;\n"
+            "    return a + b + c + vec4(d);\n"
+            "}\n";
+        CHECK(wrap_nonuniform_descriptor_indices(src, "registers"));
+        CHECK(src.find("u_tex[nonuniformEXT(registers._m0)]") != std::string::npos);
+        CHECK(src.find("nonuniformEXT(nonuniformEXT(") == std::string::npos);
+        CHECK(src.find("u_tex[3u]") != std::string::npos);
+        CHECK(src.find("u_buf[nonuniformEXT(registers._m2 + 1u)].x") != std::string::npos);
+    }
+
+    SUBCASE("layout parsing, samplers, HO calls, AS decls, IO lines") {
+        CHECK(layout_has_u32("std140, set = 2, binding = 15", "set", 2u));
+        CHECK_FALSE(layout_has_u32("offset = 2, binding = 1", "set", 2u));
+        CHECK_EQ(collect_layout_sets("layout(set=0,binding=0) uniform A; /* layout(set=7) */ layout(binding=1, set=3) uniform B;"), (1u << 0) | (1u << 3));
+
+        UniformResDecl ur;
+        CHECK(parse_uniform_res_decl("layout(set = 1, binding = 4) uniform highp sampler2D s_albedo;", ur));
+        CHECK_EQ(ur.set, 1u); CHECK_EQ(ur.binding, 4u); CHECK_EQ(ur.type, "sampler2D"); CHECK_EQ(ur.name, "s_albedo");
+        CHECK_FALSE(parse_uniform_res_decl("layout(set = 1, binding = 4, std140) uniform sampler2D s;", ur));
+
+        CHECK(has_sampler_formal_param("vec4 foo(in texture2D t, vec2 uv) { return vec4(0); }"));
+        CHECK_FALSE(has_sampler_formal_param("// (sampler2D t)\nvec4 foo(vec2 uv) { return vec4(0); }"));
+
+        Vec4ArrayMember va;
+        CHECK(parse_vec4_array_member("layout(offset = 0) vec4 _m0[16];", va));
+        CHECK_EQ(va.type, "vec4"); CHECK_EQ(va.name, "_m0"); CHECK_EQ(va.count, 16u);
+
+        std::string tv; char sw = ' ';
+        CHECK(parse_trivial_frag_depth("{ sm_gl_FragDepth = sm_io_in_3.z; }", tv, sw));
+        CHECK_EQ(tv, "sm_io_in_3"); CHECK_EQ(sw, 'z');
+
+        std::string_view dir; std::string decl;
+        CHECK(parse_located_io_line("layout(location = 2) flat in uvec4 v_id;", dir, decl, false));
+        CHECK_EQ(dir, "in"); CHECK_EQ(decl, "uvec4 v_id");
+
+        auto hos = find_ho_calls("_sm_ho_trace_ray__p12_0(a, b); _sm_ho_nop_7();");
+        REQUIRE_EQ(hos.size(), 2u);
+        CHECK_EQ(hos[0].base, "_sm_ho_trace_ray"); CHECK(hos[0].has_pay); CHECK_EQ(hos[0].pay_id, 12u); CHECK_EQ(hos[0].idx, 0u);
+        CHECK_EQ(hos[1].base, "_sm_ho_nop"); CHECK_FALSE(hos[1].has_pay); CHECK_EQ(hos[1].idx, 7u);
+
+        auto asd = find_as_decls("layout(set = 0, binding = 1) uniform accelerationStructureEXT tlas[2];");
+        REQUIRE_EQ(asd.size(), 1u);
+        CHECK_EQ(asd[0].name, "tlas"); CHECK_EQ(asd[0].arr, "[2]");
+    }
+}

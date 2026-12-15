@@ -96,7 +96,8 @@ bool rewrite_block_to_ssbo_unpack(std::string& body,
                                   const std::string& buf_var,
                                   const std::string& base_word_expr,
                                   std::string& out_init_code,
-                                  const std::string& pre_init_decl = std::string());
+                                  const std::string& pre_init_decl = std::string(),
+                                  std::string* out_inst_name = nullptr);
 
 bool rewrite_ubo_to_bda_ref(std::string& body,
                             const ReflectedBlock& blk,

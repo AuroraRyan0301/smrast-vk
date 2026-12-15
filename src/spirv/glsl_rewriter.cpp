@@ -1,0 +1,1351 @@
+#include "smrast/spirv/glsl_rewriter.h"
+#include <algorithm>
+#include <unordered_set>
+
+namespace smrast::spirv::glsl {
+namespace {
+
+bool in_list(std::string_view v, const std::string_view* arr, size_t n) noexcept {
+    for (size_t i = 0u; i < n; ++i) {
+        if (v == arr[i]) return true;
+    }
+    return false;
+}
+
+constexpr std::string_view kSamplerTypes[] = {
+    "sampler2D", "texture2DArray", "texture2D", "utexture2D",
+    "texture3D", "utexture3D", "textureCubeArray", "textureCube",
+    "sampler", "samplerBuffer", "usamplerBuffer", "isamplerBuffer",
+};
+constexpr std::string_view kPrecisionQuals[] = {"highp", "mediump", "lowp"};
+constexpr std::string_view kSideEffectFns[] = {
+    "imageStore", "atomicAdd", "atomicMin", "atomicMax", "atomicAnd",
+    "atomicOr", "atomicXor", "atomicExchange", "atomicCompSwap",
+};
+constexpr std::string_view kInterlockFns[] = {
+    "beginInvocationInterlock", "beginInvocationInterlockARB", "beginInvocationInterlockNV",
+    "SPIRV_Cross_beginInvocationInterlock", "SPIRV_Cross_beginInvocationInterlockARB", "SPIRV_Cross_beginInvocationInterlockNV",
+    "endInvocationInterlock", "endInvocationInterlockARB", "endInvocationInterlockNV",
+    "SPIRV_Cross_endInvocationInterlock", "SPIRV_Cross_endInvocationInterlockARB", "SPIRV_Cross_endInvocationInterlockNV",
+    "beginFragmentShaderOrderingINTEL",
+};
+constexpr std::string_view kRtDropExts[] = {
+    "GL_EXT_ray_query", "GL_EXT_ray_tracing", "GL_EXT_ray_flags_primitive_culling",
+    "GL_EXT_ray_tracing_position_fetch", "GL_EXT_opacity_micromap",
+};
+constexpr std::string_view kPreIoQuals[] = {
+    "patch", "pervertexEXT", "pervertexNV", "perprimitiveEXT", "perprimitiveNV",
+};
+constexpr std::string_view kPostIoQuals[] = {
+    "flat", "noperspective", "smooth", "centroid", "sample", "invariant", "precise",
+    "patch", "pervertexEXT", "pervertexNV", "perprimitiveEXT", "perprimitiveNV",
+};
+constexpr std::string_view kBuiltinBlockNames[] = {
+    "gl_MeshPerVertexEXT", "gl_MeshPerVertexNV",
+    "gl_MeshPerPrimitiveEXT", "gl_MeshPerPrimitiveNV",
+    "gl_PerVertex",
+};
+
+bool consume_char(std::string_view s, size_t& i, char ch) noexcept {
+    size_t p = skip_ws(s, i);
+    if (p < s.size() && s[p] == ch) {
+        i = p + 1u;
+        return true;
+    }
+    return false;
+}
+
+bool consume_layout(std::string_view s, size_t& i, std::string_view& out_inner) noexcept {
+    size_t p = i;
+    std::string_view id;
+    if (!read_ident(s, p, id) || id != "layout") return false;
+    p = skip_ws(s, p);
+    if (p >= s.size() || s[p] != '(') return false;
+    size_t rp = find_matching(s, p, '(', ')');
+    if (rp == std::string_view::npos) return false;
+    out_inner = s.substr(p + 1u, rp - p - 1u);
+    i = rp + 1u;
+    return true;
+}
+
+std::string strip_input_attachment_index(std::string_view hdr) {
+    std::string out;
+    size_t start = 0u;
+    int depth = 0;
+    bool first = true;
+    auto emit_item = [&](std::string_view raw) {
+        std::string_view t = trim(raw);
+        if (t.empty()) return;
+        size_t p = 0u;
+        std::string_view k;
+        uint32_t v = 0u;
+        if (read_ident(t, p, k) && k == "input_attachment_index" &&
+            consume_char(t, p, '=') && read_u32(t, p, v) && skip_ws(t, p) == t.size()) {
+            return;
+        }
+        if (!first) out += ", ";
+        out.append(t.data(), t.size());
+        first = false;
+    };
+    for (size_t i = 0u; i < hdr.size(); ) {
+        size_t sk = skip_comment_or_string(hdr, i);
+        if (sk != i) { i = sk; continue; }
+        char c = hdr[i];
+        if (c == '(' || c == '[') depth++;
+        else if (c == ')' || c == ']') depth--;
+        else if (c == ',' && depth == 0) {
+            emit_item(hdr.substr(start, i - start));
+            start = i + 1u;
+        }
+        ++i;
+    }
+    emit_item(hdr.substr(start));
+    return out;
+}
+
+bool is_descriptor_res_type(std::string_view ty) noexcept {
+    constexpr std::string_view kPrefixes[] = {
+        "sampler", "isampler", "usampler",
+        "texture", "itexture", "utexture",
+        "image", "iimage", "uimage",
+        "subpassInput", "isubpassInput", "usubpassInput",
+        "accelerationStructure",
+    };
+    for (std::string_view p : kPrefixes) {
+        if (ty.size() >= p.size() && ty.substr(0u, p.size()) == p) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+std::string_view trim(std::string_view s) noexcept {
+    size_t a = 0u;
+    while (a < s.size() && is_space(s[a])) ++a;
+    size_t b = s.size();
+    while (b > a && is_space(s[b - 1u])) --b;
+    return s.substr(a, b - a);
+}
+
+size_t skip_comment_or_string(std::string_view s, size_t i) noexcept {
+    const size_t n = s.size();
+    if (i >= n) return i;
+    if (s[i] == '/' && i + 1u < n) {
+        if (s[i + 1u] == '/') {
+            i += 2u;
+            while (i < n && s[i] != '\n') ++i;
+            return i;
+        }
+        if (s[i + 1u] == '*') {
+            i += 2u;
+            while (i + 1u < n && !(s[i] == '*' && s[i + 1u] == '/')) ++i;
+            return (i + 1u < n) ? (i + 2u) : n;
+        }
+    } else if (s[i] == '"') {
+        ++i;
+        while (i < n) {
+            if (s[i] == '\\' && i + 1u < n) { i += 2u; continue; }
+            if (s[i] == '"') return i + 1u;
+            ++i;
+        }
+        return n;
+    }
+    return i;
+}
+
+size_t skip_ws(std::string_view s, size_t i) noexcept {
+    const size_t n = s.size();
+    while (i < n) {
+        if (is_space(s[i])) { ++i; continue; }
+        if (s[i] == '/' && i + 1u < n && (s[i + 1u] == '/' || s[i + 1u] == '*')) {
+            i = skip_comment_or_string(s, i);
+            continue;
+        }
+        break;
+    }
+    return i;
+}
+
+size_t find_matching(std::string_view s, size_t open_pos, char open_ch, char close_ch) noexcept {
+    if (open_pos >= s.size() || s[open_pos] != open_ch) return std::string_view::npos;
+    int depth = 1;
+    size_t i = open_pos + 1u;
+    const size_t n = s.size();
+    while (i < n) {
+        size_t sk = skip_comment_or_string(s, i);
+        if (sk != i) { i = sk; continue; }
+        if (s[i] == open_ch) ++depth;
+        else if (s[i] == close_ch) {
+            if (--depth == 0) return i;
+        }
+        ++i;
+    }
+    return std::string_view::npos;
+}
+
+bool read_ident(std::string_view s, size_t& i, std::string_view& out) noexcept {
+    size_t p = skip_ws(s, i);
+    if (p >= s.size() || !is_ident_start(s[p])) return false;
+    size_t e = p + 1u;
+    while (e < s.size() && is_ident_char(s[e])) ++e;
+    out = s.substr(p, e - p);
+    i = e;
+    return true;
+}
+
+bool read_u32(std::string_view s, size_t& i, uint32_t& out) noexcept {
+    size_t p = skip_ws(s, i);
+    if (p >= s.size() || !is_digit(s[p])) return false;
+    uint64_t val = 0ull;
+    while (p < s.size() && is_digit(s[p])) {
+        val = val * 10ull + static_cast<uint64_t>(s[p] - '0');
+        if (val > UINT32_MAX) return false;
+        ++p;
+    }
+    if (p < s.size() && is_ident_start(s[p])) return false;
+    out = static_cast<uint32_t>(val);
+    i = p;
+    return true;
+}
+
+bool contains_ident(std::string_view s, std::string_view ident) noexcept {
+    if (ident.empty()) return false;
+    const size_t n = s.size();
+    for (size_t i = 0u; i < n; ) {
+        size_t sk = skip_comment_or_string(s, i);
+        if (sk != i) { i = sk; continue; }
+        if (is_ident_start(s[i])) {
+            size_t e = i + 1u;
+            while (e < n && is_ident_char(s[e])) ++e;
+            if (s.substr(i, e - i) == ident) return true;
+            i = e;
+            continue;
+        }
+        ++i;
+    }
+    return false;
+}
+
+bool layout_get_u32(std::string_view hdr, std::string_view key, uint32_t& out) noexcept {
+    const size_t n = hdr.size();
+    for (size_t i = 0u; i < n; ) {
+        size_t sk = skip_comment_or_string(hdr, i);
+        if (sk != i) { i = sk; continue; }
+        if (is_ident_start(hdr[i])) {
+            size_t e = i + 1u;
+            while (e < n && is_ident_char(hdr[e])) ++e;
+            if (hdr.substr(i, e - i) == key) {
+                size_t p = skip_ws(hdr, e);
+                if (p < n && hdr[p] == '=') {
+                    ++p;
+                    uint32_t v = 0u;
+                    if (read_u32(hdr, p, v)) {
+                        out = v;
+                        return true;
+                    }
+                }
+            }
+            i = e;
+            continue;
+        }
+        ++i;
+    }
+    return false;
+}
+
+bool layout_has_u32(std::string_view hdr, std::string_view key, uint32_t val) noexcept {
+    uint32_t v = 0u;
+    return layout_get_u32(hdr, key, v) && v == val;
+}
+
+bool layout_has_ident(std::string_view hdr, std::string_view key) noexcept {
+    return contains_ident(hdr, key);
+}
+
+bool layout_has_prefix(std::string_view hdr, std::string_view prefix) noexcept {
+    if (prefix.empty()) return false;
+    const size_t n = hdr.size();
+    for (size_t i = 0u; i < n; ) {
+        size_t sk = skip_comment_or_string(hdr, i);
+        if (sk != i) { i = sk; continue; }
+        if (is_ident_start(hdr[i])) {
+            size_t e = i + 1u;
+            while (e < n && is_ident_char(hdr[e])) ++e;
+            std::string_view tok = hdr.substr(i, e - i);
+            if (tok.size() >= prefix.size() && tok.substr(0u, prefix.size()) == prefix) return true;
+            i = e;
+            continue;
+        }
+        ++i;
+    }
+    return false;
+}
+
+bool layout_has_any_ident(std::string_view hdr, const std::string_view* keys, size_t count) noexcept {
+    const size_t n = hdr.size();
+    for (size_t i = 0u; i < n; ) {
+        size_t sk = skip_comment_or_string(hdr, i);
+        if (sk != i) { i = sk; continue; }
+        if (is_ident_start(hdr[i])) {
+            size_t e = i + 1u;
+            while (e < n && is_ident_char(hdr[e])) ++e;
+            if (in_list(hdr.substr(i, e - i), keys, count)) return true;
+            i = e;
+            continue;
+        }
+        ++i;
+    }
+    return false;
+}
+
+uint32_t collect_layout_sets(std::string_view src) noexcept {
+    uint32_t mask = 0u;
+    const size_t n = src.size();
+    for (size_t i = 0u; i < n; ) {
+        size_t sk = skip_comment_or_string(src, i);
+        if (sk != i) { i = sk; continue; }
+        if (is_ident_start(src[i])) {
+            size_t e = i + 1u;
+            while (e < n && is_ident_char(src[e])) ++e;
+            if (src.substr(i, e - i) == "layout") {
+                size_t p = skip_ws(src, e);
+                if (p < n && src[p] == '(') {
+                    size_t rp = find_matching(src, p, '(', ')');
+                    if (rp != std::string_view::npos) {
+                        uint32_t s = 0u;
+                        if (layout_get_u32(src.substr(p + 1u, rp - p - 1u), "set", s) && s < 32u) {
+                            mask |= (1u << s);
+                        }
+                        i = rp + 1u;
+                        continue;
+                    }
+                }
+            }
+            i = e;
+            continue;
+        }
+        ++i;
+    }
+    return mask;
+}
+
+bool find_layout_set_binding(std::string_view line, uint32_t& out_set, uint32_t& out_binding) noexcept {
+    const size_t n = line.size();
+    for (size_t i = 0u; i < n; ) {
+        size_t sk = skip_comment_or_string(line, i);
+        if (sk != i) { i = sk; continue; }
+        if (is_ident_start(line[i])) {
+            size_t e = i + 1u;
+            while (e < n && is_ident_char(line[e])) ++e;
+            if (line.substr(i, e - i) == "layout") {
+                size_t p = skip_ws(line, e);
+                if (p < n && line[p] == '(') {
+                    size_t rp = find_matching(line, p, '(', ')');
+                    if (rp != std::string_view::npos) {
+                        std::string_view inner = line.substr(p + 1u, rp - p - 1u);
+                        uint32_t s = 0u, b = 0u;
+                        if (layout_get_u32(inner, "set", s) && layout_get_u32(inner, "binding", b)) {
+                            out_set = s;
+                            out_binding = b;
+                            return true;
+                        }
+                        i = rp + 1u;
+                        continue;
+                    }
+                }
+            }
+            i = e;
+            continue;
+        }
+        ++i;
+    }
+    return false;
+}
+
+std::string replace_void_main(std::string_view src, std::string_view new_name) {
+    if (src.find("main") == std::string_view::npos) return std::string(src);
+    std::string out;
+    out.reserve(src.size() + 32u);
+    size_t last = 0u;
+    const size_t n = src.size();
+    for (size_t i = 0u; i < n; ) {
+        size_t sk = skip_comment_or_string(src, i);
+        if (sk != i) { i = sk; continue; }
+        if (is_ident_start(src[i])) {
+            size_t e = i + 1u;
+            while (e < n && is_ident_char(src[e])) ++e;
+            if (src.substr(i, e - i) == "void") {
+                size_t p = e;
+                std::string_view m;
+                if (read_ident(src, p, m) && m == "main" && consume_char(src, p, '(') && consume_char(src, p, ')')) {
+                    out.append(src.data() + last, i - last);
+                    out += "void ";
+                    out.append(new_name.data(), new_name.size());
+                    out += "()";
+                    last = p;
+                    i = p;
+                    continue;
+                }
+            }
+            i = e;
+            continue;
+        }
+        ++i;
+    }
+    out.append(src.data() + last, n - last);
+    return out;
+}
+
+std::string replace_ident(std::string_view src, std::string_view from, std::string_view to) {
+    if (from.empty() || src.find(from) == std::string_view::npos) return std::string(src);
+    std::string out;
+    out.reserve(src.size() + 32u);
+    size_t last = 0u;
+    const size_t n = src.size();
+    for (size_t i = 0u; i < n; ) {
+        size_t sk = skip_comment_or_string(src, i);
+        if (sk != i) { i = sk; continue; }
+        if (is_ident_start(src[i])) {
+            size_t e = i + 1u;
+            while (e < n && is_ident_char(src[e])) ++e;
+            if (src.substr(i, e - i) == from) {
+                out.append(src.data() + last, i - last);
+                out.append(to.data(), to.size());
+                last = e;
+            }
+            i = e;
+            continue;
+        }
+        ++i;
+    }
+    out.append(src.data() + last, n - last);
+    return out;
+}
+
+std::string replace_call_prefix(std::string_view src, std::string_view from, std::string_view to) {
+    if (from.empty() || src.find(from) == std::string_view::npos) return std::string(src);
+    std::string out;
+    out.reserve(src.size() + 32u);
+    size_t last = 0u;
+    const size_t n = src.size();
+    for (size_t i = 0u; i < n; ) {
+        size_t sk = skip_comment_or_string(src, i);
+        if (sk != i) { i = sk; continue; }
+        if (is_ident_start(src[i])) {
+            size_t e = i + 1u;
+            while (e < n && is_ident_char(src[e])) ++e;
+            if (src.substr(i, e - i) == from) {
+                size_t p = skip_ws(src, e);
+                if (p < n && src[p] == '(') {
+                    out.append(src.data() + last, i - last);
+                    out.append(to.data(), to.size());
+                    out.push_back('(');
+                    last = p + 1u;
+                    i = p + 1u;
+                    continue;
+                }
+            }
+            i = e;
+            continue;
+        }
+        ++i;
+    }
+    out.append(src.data() + last, n - last);
+    return out;
+}
+
+std::string replace_zero_arg_call(std::string_view src, std::string_view fn, std::string_view repl, bool consume_semi) {
+    if (fn.empty() || src.find(fn) == std::string_view::npos) return std::string(src);
+    std::string out;
+    out.reserve(src.size() + 32u);
+    size_t last = 0u;
+    const size_t n = src.size();
+    for (size_t i = 0u; i < n; ) {
+        size_t sk = skip_comment_or_string(src, i);
+        if (sk != i) { i = sk; continue; }
+        if (is_ident_start(src[i])) {
+            size_t e = i + 1u;
+            while (e < n && is_ident_char(src[e])) ++e;
+            if (src.substr(i, e - i) == fn) {
+                size_t p = e;
+                if (consume_char(src, p, '(') && consume_char(src, p, ')') &&
+                    (!consume_semi || consume_char(src, p, ';'))) {
+                    out.append(src.data() + last, i - last);
+                    out.append(repl.data(), repl.size());
+                    last = p;
+                    i = p;
+                    continue;
+                }
+            }
+            i = e;
+            continue;
+        }
+        ++i;
+    }
+    out.append(src.data() + last, n - last);
+    return out;
+}
+
+std::string replace_u32_arg_call(std::string_view src, std::string_view fn, std::string_view repl) {
+    if (fn.empty() || src.find(fn) == std::string_view::npos) return std::string(src);
+    std::string out;
+    out.reserve(src.size() + 32u);
+    size_t last = 0u;
+    const size_t n = src.size();
+    for (size_t i = 0u; i < n; ) {
+        size_t sk = skip_comment_or_string(src, i);
+        if (sk != i) { i = sk; continue; }
+        if (is_ident_start(src[i])) {
+            size_t e = i + 1u;
+            while (e < n && is_ident_char(src[e])) ++e;
+            if (src.substr(i, e - i) == fn) {
+                size_t p = e;
+                uint32_t dummy = 0u;
+                if (consume_char(src, p, '(') && read_u32(src, p, dummy) && consume_char(src, p, ')')) {
+                    out.append(src.data() + last, i - last);
+                    out.append(repl.data(), repl.size());
+                    last = p;
+                    i = p;
+                    continue;
+                }
+            }
+            i = e;
+            continue;
+        }
+        ++i;
+    }
+    out.append(src.data() + last, n - last);
+    return out;
+}
+
+std::string replace_keyword_stmt(std::string_view src, std::string_view kw, std::string_view repl) {
+    if (kw.empty() || src.find(kw) == std::string_view::npos) return std::string(src);
+    std::string out;
+    out.reserve(src.size() + 64u);
+    size_t last = 0u;
+    const size_t n = src.size();
+    for (size_t i = 0u; i < n; ) {
+        size_t sk = skip_comment_or_string(src, i);
+        if (sk != i) { i = sk; continue; }
+        if (is_ident_start(src[i])) {
+            size_t e = i + 1u;
+            while (e < n && is_ident_char(src[e])) ++e;
+            if (src.substr(i, e - i) == kw) {
+                size_t p = e;
+                if (consume_char(src, p, ';')) {
+                    out.append(src.data() + last, i - last);
+                    out.append(repl.data(), repl.size());
+                    last = p;
+                    i = p;
+                    continue;
+                }
+            }
+            i = e;
+            continue;
+        }
+        ++i;
+    }
+    out.append(src.data() + last, n - last);
+    return out;
+}
+
+std::string replace_interlock_stmts(std::string_view src, std::string_view repl) {
+    if (src.find("InvocationInterlock") == std::string_view::npos &&
+        src.find("beginFragmentShaderOrderingINTEL") == std::string_view::npos) {
+        return std::string(src);
+    }
+    std::string out;
+    out.reserve(src.size() + 64u);
+    size_t last = 0u;
+    const size_t n = src.size();
+    for (size_t i = 0u; i < n; ) {
+        size_t sk = skip_comment_or_string(src, i);
+        if (sk != i) { i = sk; continue; }
+        if (is_ident_start(src[i])) {
+            size_t e = i + 1u;
+            while (e < n && is_ident_char(src[e])) ++e;
+            if (in_list(src.substr(i, e - i), kInterlockFns, sizeof(kInterlockFns) / sizeof(kInterlockFns[0]))) {
+                size_t p = e;
+                if (consume_char(src, p, '(') && consume_char(src, p, ')') && consume_char(src, p, ';')) {
+                    out.append(src.data() + last, i - last);
+                    out.append(repl.data(), repl.size());
+                    last = p;
+                    i = p;
+                    continue;
+                }
+            }
+            i = e;
+            continue;
+        }
+        ++i;
+    }
+    out.append(src.data() + last, n - last);
+    return out;
+}
+
+std::string rewrite_subpass_inputs(std::string_view src) {
+    std::string out;
+    out.reserve(src.size() + 64u);
+    size_t last = 0u;
+    const size_t n = src.size();
+    for (size_t i = 0u; i < n; ) {
+        size_t sk = skip_comment_or_string(src, i);
+        if (sk != i) { i = sk; continue; }
+        if (is_ident_start(src[i])) {
+            size_t e = i + 1u;
+            while (e < n && is_ident_char(src[e])) ++e;
+            std::string_view tok = src.substr(i, e - i);
+            if (tok == "layout") {
+                size_t p = skip_ws(src, e);
+                if (p < n && src[p] == '(') {
+                    size_t rp = find_matching(src, p, '(', ')');
+                    if (rp != std::string_view::npos) {
+                        std::string_view inner = src.substr(p + 1u, rp - p - 1u);
+                        if (inner.find("input_attachment_index") != std::string_view::npos) {
+                            out.append(src.data() + last, p + 1u - last);
+                            out += strip_input_attachment_index(inner);
+                            last = rp;
+                        }
+                        i = rp + 1u;
+                        continue;
+                    }
+                }
+            } else if (tok == "subpassInput" || tok == "subpassInputMS") {
+                out.append(src.data() + last, i - last);
+                out += "texture2D";
+                last = e;
+            } else if (tok == "isubpassInput" || tok == "isubpassInputMS") {
+                out.append(src.data() + last, i - last);
+                out += "itexture2D";
+                last = e;
+            } else if (tok == "usubpassInput" || tok == "usubpassInputMS") {
+                out.append(src.data() + last, i - last);
+                out += "utexture2D";
+                last = e;
+            } else if (tok == "subpassLoad") {
+                size_t p = skip_ws(src, e);
+                if (p < n && src[p] == '(') {
+                    size_t rp = find_matching(src, p, '(', ')');
+                    if (rp != std::string_view::npos) {
+                        int depth = 0;
+                        size_t comma = rp;
+                        for (size_t k = p + 1u; k < rp; ) {
+                            size_t csk = skip_comment_or_string(src, k);
+                            if (csk != k) { k = csk; continue; }
+                            if (src[k] == '(' || src[k] == '[' || src[k] == '{') ++depth;
+                            else if (src[k] == ')' || src[k] == ']' || src[k] == '}') --depth;
+                            else if (src[k] == ',' && depth == 0) { comma = k; break; }
+                            ++k;
+                        }
+                        std::string_view arg0 = trim(src.substr(p + 1u, comma - p - 1u));
+                        out.append(src.data() + last, i - last);
+                        out += "texelFetch(";
+                        out.append(arg0.data(), arg0.size());
+                        out += ", ivec2(sm_gl_FragCoord.xy), 0)";
+                        last = rp + 1u;
+                        i = rp + 1u;
+                        continue;
+                    }
+                }
+            }
+            i = e;
+            continue;
+        }
+        ++i;
+    }
+    out.append(src.data() + last, n - last);
+    return out;
+}
+
+std::string guard_side_effect_stmts(std::string_view src) {
+    if (src.find("imageStore") == std::string_view::npos && src.find("atomic") == std::string_view::npos) {
+        return std::string(src);
+    }
+    std::string out;
+    out.reserve(src.size() + 128u);
+    size_t last = 0u;
+    const size_t n = src.size();
+    for (size_t i = 0u; i < n; ) {
+        size_t sk = skip_comment_or_string(src, i);
+        if (sk != i) { i = sk; continue; }
+        if (is_ident_start(src[i])) {
+            size_t e = i + 1u;
+            while (e < n && is_ident_char(src[e])) ++e;
+            if (in_list(src.substr(i, e - i), kSideEffectFns, sizeof(kSideEffectFns) / sizeof(kSideEffectFns[0]))) {
+                size_t p = skip_ws(src, e);
+                if (p < n && src[p] == '(') {
+                    size_t rp = find_matching(src, p, '(', ')');
+                    if (rp != std::string_view::npos) {
+                        size_t q = rp + 1u;
+                        if (consume_char(src, q, ';')) {
+                            size_t prev = i;
+                            while (prev > 0u && is_space(src[prev - 1u])) --prev;
+                            const bool is_stmt_start = (prev == 0u || src[prev - 1u] == ';' ||
+                                                        src[prev - 1u] == '{' || src[prev - 1u] == '}' ||
+                                                        src[prev - 1u] == ')' || src[prev - 1u] == ':');
+                            if (is_stmt_start) {
+                                out.append(src.data() + last, i - last);
+                                out += "if (!sm_gl_HelperInvocation) { ";
+                                out.append(src.data() + i, q - i);
+                                out += " }";
+                                last = q;
+                                i = q;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            i = e;
+            continue;
+        }
+        ++i;
+    }
+    out.append(src.data() + last, n - last);
+    return out;
+}
+
+std::string strip_rt_extensions_and_prim_cull(std::string_view src) {
+    std::string out;
+    out.reserve(src.size());
+    size_t pos = 0u;
+    const size_t n = src.size();
+    while (pos < n) {
+        size_t nl = src.find('\n', pos);
+        size_t end = (nl == std::string_view::npos) ? n : (nl + 1u);
+        std::string_view line = src.substr(pos, (nl == std::string_view::npos) ? (n - pos) : (nl - pos));
+        std::string_view ext;
+        bool drop = false;
+        if (parse_extension_line(line, ext) &&
+            in_list(ext, kRtDropExts, sizeof(kRtDropExts) / sizeof(kRtDropExts[0]))) {
+            drop = true;
+        } else {
+            size_t p = 0u;
+            std::string_view inner, id;
+            if (consume_layout(line, p, inner) && consume_char(line, p, ';') && skip_ws(line, p) == line.size()) {
+                size_t ip = 0u;
+                if (read_ident(inner, ip, id) && id == "primitive_culling" && skip_ws(inner, ip) == inner.size()) {
+                    drop = true;
+                }
+            }
+        }
+        if (!drop) out.append(src.data() + pos, end - pos);
+        pos = end;
+    }
+    return out;
+}
+
+std::string rewrite_version_to_460(std::string_view head) {
+    std::string out;
+    out.reserve(head.size() + 8u);
+    size_t pos = 0u;
+    const size_t n = head.size();
+    while (pos < n) {
+        size_t nl = head.find('\n', pos);
+        size_t end = (nl == std::string_view::npos) ? n : (nl + 1u);
+        std::string_view line = head.substr(pos, (nl == std::string_view::npos) ? (n - pos) : (nl - pos));
+        size_t p0 = skip_ws(line, 0u);
+        size_t p = p0;
+        if (p < line.size() && line[p] == '#') {
+            ++p;
+            std::string_view kw;
+            uint32_t ver = 0u;
+            if (read_ident(line, p, kw) && kw == "version" && read_u32(line, p, ver)) {
+                out.append(line.data(), p0);
+                out += "#version 460";
+                out.append(line.data() + p, line.size() - p);
+                if (nl != std::string_view::npos) out.push_back('\n');
+                pos = end;
+                continue;
+            }
+        }
+        out.append(head.data() + pos, end - pos);
+        pos = end;
+    }
+    return out;
+}
+
+bool wrap_nonuniform_descriptor_indices(std::string& src, std::string_view push_inst) {
+    if (push_inst.empty() || src.find(push_inst) == std::string::npos) return false;
+    std::string_view sv(src);
+    std::unordered_set<std::string_view> desc_arrays;
+    const size_t n = sv.size();
+    for (size_t i = 0u; i < n; ) {
+        size_t sk = skip_comment_or_string(sv, i);
+        if (sk != i) { i = sk; continue; }
+        if (is_ident_start(sv[i])) {
+            size_t e = i + 1u;
+            while (e < n && is_ident_char(sv[e])) ++e;
+            if (sv.substr(i, e - i) == "layout") {
+                size_t p = i;
+                std::string_view inner;
+                if (consume_layout(sv, p, inner) && layout_has_ident(inner, "set") && layout_has_ident(inner, "binding")) {
+                    std::string_view kw;
+                    bool is_desc = false;
+                    while (read_ident(sv, p, kw)) {
+                        if (kw == "uniform" || kw == "buffer") { is_desc = true; break; }
+                        if (kw != "readonly" && kw != "writeonly" && kw != "coherent" &&
+                            kw != "volatile" && kw != "restrict" &&
+                            !in_list(kw, kPrecisionQuals, sizeof(kPrecisionQuals) / sizeof(kPrecisionQuals[0]))) {
+                            break;
+                        }
+                    }
+                    if (is_desc) {
+                        std::string_view ty;
+                        size_t q = p;
+                        while (read_ident(sv, q, ty) && in_list(ty, kPrecisionQuals, sizeof(kPrecisionQuals) / sizeof(kPrecisionQuals[0]))) {
+                            p = q;
+                        }
+                        if (read_ident(sv, p, ty)) {
+                            size_t after_ty = skip_ws(sv, p);
+                            if (after_ty < n && sv[after_ty] == '{') {
+                                size_t rb = find_matching(sv, after_ty, '{', '}');
+                                if (rb != std::string_view::npos) {
+                                    size_t np = rb + 1u;
+                                    std::string_view nm;
+                                    if (read_ident(sv, np, nm) && consume_char(sv, np, '[')) {
+                                        desc_arrays.insert(nm);
+                                    }
+                                    i = rb + 1u;
+                                    continue;
+                                }
+                            } else if (is_descriptor_res_type(ty)) {
+                                std::string_view nm;
+                                if (read_ident(sv, p, nm) && consume_char(sv, p, '[')) {
+                                    desc_arrays.insert(nm);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i = e;
+            continue;
+        }
+        ++i;
+    }
+    if (desc_arrays.empty()) return false;
+
+    std::string out;
+    size_t last = 0u;
+    bool changed = false;
+    for (size_t i = 0u; i < n; ) {
+        size_t sk = skip_comment_or_string(sv, i);
+        if (sk != i) { i = sk; continue; }
+        if (is_ident_start(sv[i])) {
+            size_t e = i + 1u;
+            while (e < n && is_ident_char(sv[e])) ++e;
+            std::string_view tok = sv.substr(i, e - i);
+            if (desc_arrays.count(tok) != 0u) {
+                size_t lb = skip_ws(sv, e);
+                if (lb < n && sv[lb] == '[') {
+                    size_t rb = find_matching(sv, lb, '[', ']');
+                    if (rb != std::string_view::npos) {
+                        std::string_view expr = trim(sv.substr(lb + 1u, rb - lb - 1u));
+                        size_t ep = 0u;
+                        std::string_view first_id;
+                        bool already = (read_ident(expr, ep, first_id) && first_id == "nonuniformEXT" &&
+                                        consume_char(expr, ep, '('));
+                        if (!already && !expr.empty() && contains_ident(expr, push_inst)) {
+                            if (!changed) {
+                                out.reserve(src.size() + 64u);
+                                changed = true;
+                            }
+                            out.append(src.data() + last, lb + 1u - last);
+                            out += "nonuniformEXT(";
+                            out.append(expr.data(), expr.size());
+                            out.push_back(')');
+                            last = rb;
+                        }
+                        i = rb + 1u;
+                        continue;
+                    }
+                }
+            }
+            i = e;
+            continue;
+        }
+        ++i;
+    }
+    if (!changed) return false;
+    out.append(src.data() + last, n - last);
+    src = std::move(out);
+    return true;
+}
+
+bool has_sampler_formal_param(std::string_view src) noexcept {
+    const size_t n = src.size();
+    for (size_t i = 0u; i < n; ) {
+        size_t sk = skip_comment_or_string(src, i);
+        if (sk != i) { i = sk; continue; }
+        if (src[i] == '(') {
+            size_t rp = find_matching(src, i, '(', ')');
+            if (rp == std::string_view::npos) break;
+            std::string_view inner = src.substr(i + 1u, rp - i - 1u);
+            for (size_t j = 0u; j < inner.size(); ) {
+                size_t isk = skip_comment_or_string(inner, j);
+                if (isk != j) { j = isk; continue; }
+                if (is_ident_start(inner[j])) {
+                    size_t e = j + 1u;
+                    while (e < inner.size() && is_ident_char(inner[e])) ++e;
+                    if (in_list(inner.substr(j, e - j), kSamplerTypes, sizeof(kSamplerTypes) / sizeof(kSamplerTypes[0]))) {
+                        size_t p = e;
+                        std::string_view pname;
+                        if (read_ident(inner, p, pname)) return true;
+                    }
+                    j = e;
+                    continue;
+                }
+                ++j;
+            }
+            i = rp + 1u;
+            continue;
+        }
+        ++i;
+    }
+    return false;
+}
+
+bool parse_uniform_res_decl(std::string_view line, UniformResDecl& out) {
+    size_t p = 0u;
+    std::string_view inner, kw, ty, nm;
+    if (!consume_layout(line, p, inner)) return false;
+    size_t ip = 0u;
+    std::string_view k1, k2;
+    uint32_t s = 0u, b = 0u;
+    if (!read_ident(inner, ip, k1) || k1 != "set" || !consume_char(inner, ip, '=') || !read_u32(inner, ip, s)) return false;
+    if (!consume_char(inner, ip, ',')) return false;
+    if (!read_ident(inner, ip, k2) || k2 != "binding" || !consume_char(inner, ip, '=') || !read_u32(inner, ip, b)) return false;
+    if (skip_ws(inner, ip) != inner.size()) return false;
+    if (!read_ident(line, p, kw) || kw != "uniform") return false;
+    if (!read_ident(line, p, ty)) return false;
+    if (in_list(ty, kPrecisionQuals, sizeof(kPrecisionQuals) / sizeof(kPrecisionQuals[0]))) {
+        if (!read_ident(line, p, ty)) return false;
+    }
+    if (!in_list(ty, kSamplerTypes, sizeof(kSamplerTypes) / sizeof(kSamplerTypes[0]))) return false;
+    if (!read_ident(line, p, nm)) return false;
+    if (!consume_char(line, p, ';')) return false;
+    if (skip_ws(line, p) != line.size()) return false;
+    out = UniformResDecl{s, b, std::string(ty), std::string(nm)};
+    return true;
+}
+
+std::vector<TexelBufDecl> find_texel_buffer_decls(std::string_view src) {
+    std::vector<TexelBufDecl> res;
+    if (src.find("samplerBuffer") == std::string_view::npos) return res;
+    const size_t n = src.size();
+    for (size_t i = 0u; i < n; ) {
+        size_t sk = skip_comment_or_string(src, i);
+        if (sk != i) { i = sk; continue; }
+        if (is_ident_start(src[i])) {
+            size_t e = i + 1u;
+            while (e < n && is_ident_char(src[e])) ++e;
+            if (src.substr(i, e - i) == "layout") {
+                size_t p = i;
+                std::string_view inner, kw, ty, nm;
+                if (consume_layout(src, p, inner) && read_ident(src, p, kw) && kw == "uniform" && read_ident(src, p, ty)) {
+                    if (in_list(ty, kPrecisionQuals, sizeof(kPrecisionQuals) / sizeof(kPrecisionQuals[0]))) {
+                        if (!read_ident(src, p, ty)) { i = e; continue; }
+                    }
+                    if ((ty == "samplerBuffer" || ty == "usamplerBuffer" || ty == "isamplerBuffer") &&
+                        read_ident(src, p, nm) && consume_char(src, p, ';')) {
+                        uint32_t s = 0u, b = 0u;
+                        if (layout_get_u32(inner, "set", s) && layout_get_u32(inner, "binding", b)) {
+                            res.push_back(TexelBufDecl{i, p - i, s, b, std::string(ty), std::string(nm)});
+                        }
+                        i = p;
+                        continue;
+                    }
+                }
+            }
+            i = e;
+            continue;
+        }
+        ++i;
+    }
+    return res;
+}
+
+bool parse_vec4_array_member(std::string_view inner, Vec4ArrayMember& out) {
+    size_t p = 0u;
+    std::string_view lay;
+    consume_layout(inner, p, lay);
+    std::string_view ty, nm;
+    uint32_t cnt = 0u;
+    if (!read_ident(inner, p, ty) || (ty != "vec4" && ty != "uvec4" && ty != "ivec4")) return false;
+    if (!read_ident(inner, p, nm)) return false;
+    if (!consume_char(inner, p, '[') || !read_u32(inner, p, cnt) || !consume_char(inner, p, ']')) return false;
+    if (!consume_char(inner, p, ';') || skip_ws(inner, p) != inner.size()) return false;
+    out = Vec4ArrayMember{std::string(ty), std::string(nm), cnt};
+    return true;
+}
+
+bool parse_trivial_frag_depth(std::string_view main_slice, std::string& out_var, char& out_swiz) {
+    size_t p = 0u;
+    std::string_view lhs, rhs;
+    if (!consume_char(main_slice, p, '{')) return false;
+    if (!read_ident(main_slice, p, lhs) || lhs != "sm_gl_FragDepth") return false;
+    if (!consume_char(main_slice, p, '=')) return false;
+    if (!read_ident(main_slice, p, rhs)) return false;
+    constexpr std::string_view kPfx = "sm_io_in_";
+    if (rhs.size() <= kPfx.size() || rhs.substr(0u, kPfx.size()) != kPfx) return false;
+    for (size_t k = kPfx.size(); k < rhs.size(); ++k) {
+        if (!is_digit(rhs[k])) return false;
+    }
+    char sw = '\0';
+    size_t q = skip_ws(main_slice, p);
+    if (q < main_slice.size() && main_slice[q] == '.') {
+        ++q;
+        if (q >= main_slice.size()) return false;
+        char c = main_slice[q];
+        if (c != 'x' && c != 'y' && c != 'z' && c != 'w') return false;
+        sw = c;
+        p = q + 1u;
+    }
+    if (!consume_char(main_slice, p, ';') || !consume_char(main_slice, p, '}') || skip_ws(main_slice, p) != main_slice.size()) {
+        return false;
+    }
+    out_var.assign(rhs.data(), rhs.size());
+    out_swiz = sw;
+    return true;
+}
+
+bool parse_version_line(std::string_view line) noexcept {
+    size_t p = skip_ws(line, 0u);
+    if (p >= line.size() || line[p] != '#') return false;
+    ++p;
+    if (p >= line.size() || !is_ident_start(line[p])) return false;
+    size_t e = p + 1u;
+    while (e < line.size() && is_ident_char(line[e])) ++e;
+    return line.substr(p, e - p) == "version";
+}
+
+bool parse_extension_line(std::string_view line, std::string_view& out_ext) noexcept {
+    size_t p = skip_ws(line, 0u);
+    if (p >= line.size() || line[p] != '#') return false;
+    ++p;
+    if (p >= line.size() || !is_ident_start(line[p])) return false;
+    size_t e = p + 1u;
+    while (e < line.size() && is_ident_char(line[e])) ++e;
+    if (line.substr(p, e - p) != "extension") return false;
+    size_t q = skip_ws(line, e);
+    size_t qe = q;
+    while (qe < line.size() && is_ident_char(line[qe])) ++qe;
+    out_ext = line.substr(q, qe - q);
+    return true;
+}
+
+bool parse_qual_stmt_line(std::string_view line) noexcept {
+    size_t p = 0u;
+    std::string_view q, nm;
+    if (!read_ident(line, p, q) || (q != "invariant" && q != "precise")) return false;
+    if (!read_ident(line, p, nm)) return false;
+    return consume_char(line, p, ';') && skip_ws(line, p) == line.size();
+}
+
+bool parse_layout_dir_line(std::string_view line, std::string_view& out_layout,
+                           std::string_view& out_dir, bool require_empty_body) noexcept {
+    size_t p = 0u;
+    std::string_view inner, dir;
+    if (!consume_layout(line, p, inner)) return false;
+    if (!read_ident(line, p, dir) || (dir != "in" && dir != "out")) return false;
+    if (require_empty_body) {
+        if (!consume_char(line, p, ';') || skip_ws(line, p) != line.size()) return false;
+    } else {
+        std::string_view t = trim(line.substr(p));
+        if (t.empty() || t.back() != ';') return false;
+    }
+    out_layout = inner;
+    out_dir = dir;
+    return true;
+}
+
+bool parse_per_vertex_line(std::string_view line) noexcept {
+    size_t p = 0u;
+    std::string_view dir, nm;
+    return read_ident(line, p, dir) && (dir == "in" || dir == "out") &&
+           read_ident(line, p, nm) && nm == "gl_PerVertex";
+}
+
+bool parse_builtin_block_line(std::string_view line) noexcept {
+    size_t p = 0u;
+    std::string_view inner;
+    consume_layout(line, p, inner);
+    std::string_view tok;
+    while (read_ident(line, p, tok)) {
+        if (tok == "perprimitiveEXT" || tok == "perprimitiveNV") continue;
+        if (tok == "in" || tok == "out") {
+            std::string_view nm;
+            return read_ident(line, p, nm) &&
+                   in_list(nm, kBuiltinBlockNames, sizeof(kBuiltinBlockNames) / sizeof(kBuiltinBlockNames[0]));
+        }
+        return false;
+    }
+    return false;
+}
+
+bool parse_builtin_io_line(std::string_view line, bool allow_mesh_quals) noexcept {
+    size_t p = 0u;
+    std::string_view inner;
+    consume_layout(line, p, inner);
+    std::string_view tok;
+    bool saw_dir = false;
+    while (read_ident(line, p, tok)) {
+        if (tok == "in" || tok == "out") { saw_dir = true; break; }
+        if (tok == "flat" || tok == "noperspective" || tok == "smooth" ||
+            tok == "centroid" || tok == "sample" || tok == "invariant" || tok == "precise") continue;
+        if (!allow_mesh_quals && tok == "patch") continue;
+        if (allow_mesh_quals && (tok == "perprimitiveEXT" || tok == "perprimitiveNV")) continue;
+        return false;
+    }
+    if (!saw_dir) return false;
+    std::string_view rest = trim(line.substr(p));
+    if (rest.empty() || rest.back() != ';') return false;
+    bool has_gl = false;
+    for (size_t i = 0u; i + 1u < rest.size(); ) {
+        size_t sk = skip_comment_or_string(rest, i);
+        if (sk != i) { i = sk; continue; }
+        if (rest[i] == '{' || rest[i] == ';') return false;
+        if (is_ident_start(rest[i])) {
+            size_t e = i + 1u;
+            while (e < rest.size() && is_ident_char(rest[e])) ++e;
+            std::string_view id = rest.substr(i, e - i);
+            if (id.size() > 3u && id.substr(0u, 3u) == "gl_") has_gl = true;
+            i = e;
+            continue;
+        }
+        ++i;
+    }
+    return has_gl;
+}
+
+bool parse_located_io_line(std::string_view line, std::string_view& out_dir,
+                           std::string& out_decl, bool allow_mesh_quals) {
+    size_t p = 0u;
+    size_t save = p;
+    std::string_view pre;
+    if (read_ident(line, p, pre)) {
+        bool ok_pre = allow_mesh_quals ? (pre == "perprimitiveEXT" || pre == "perprimitiveNV")
+                                       : in_list(pre, kPreIoQuals, sizeof(kPreIoQuals) / sizeof(kPreIoQuals[0]));
+        if (!ok_pre) p = save;
+    }
+    std::string_view inner;
+    if (!consume_layout(line, p, inner)) return false;
+    uint32_t loc = 0u;
+    if (!layout_get_u32(inner, "location", loc)) return false;
+    std::string_view tok;
+    while (read_ident(line, p, tok)) {
+        if (tok == "in" || tok == "out") {
+            size_t ds = skip_ws(line, p);
+            std::string_view rest = trim(line.substr(ds));
+            if (rest.size() < 2u || rest.back() != ';') return false;
+            out_dir = tok;
+            std::string_view decl = rest.substr(0u, rest.size() - 1u);
+            out_decl.assign(decl.data(), decl.size());
+            return true;
+        }
+        if (!in_list(tok, kPostIoQuals, sizeof(kPostIoQuals) / sizeof(kPostIoQuals[0]))) return false;
+    }
+    return false;
+}
+
+bool parse_task_payload_line(std::string_view line, std::string& out_type,
+                             std::string& out_name, std::string& out_arr) {
+    size_t p = 0u;
+    std::string_view kw, ty, nm;
+    if (!read_ident(line, p, kw) || kw != "taskPayloadSharedEXT") return false;
+    if (!read_ident(line, p, ty) || !read_ident(line, p, nm)) return false;
+    std::string arr;
+    size_t q = skip_ws(line, p);
+    if (q < line.size() && line[q] == '[') {
+        size_t rb = find_matching(line, q, '[', ']');
+        if (rb == std::string_view::npos) return false;
+        arr.assign(line.data() + p, rb + 1u - p);
+        p = rb + 1u;
+    }
+    if (!consume_char(line, p, ';') || skip_ws(line, p) != line.size()) return false;
+    out_type.assign(ty.data(), ty.size());
+    out_name.assign(nm.data(), nm.size());
+    out_arr = std::move(arr);
+    return true;
+}
+
+std::vector<AsDeclMatch> find_as_decls(std::string_view src) {
+    std::vector<AsDeclMatch> res;
+    if (src.find("accelerationStructureEXT") == std::string_view::npos) return res;
+    const size_t n = src.size();
+    for (size_t i = 0u; i < n; ) {
+        size_t sk = skip_comment_or_string(src, i);
+        if (sk != i) { i = sk; continue; }
+        if (is_ident_start(src[i])) {
+            size_t e = i + 1u;
+            while (e < n && is_ident_char(src[e])) ++e;
+            if (src.substr(i, e - i) == "layout") {
+                size_t p = i;
+                std::string_view inner, kw, ty, nm;
+                if (consume_layout(src, p, inner) &&
+                    read_ident(src, p, kw) && kw == "uniform" &&
+                    read_ident(src, p, ty) && ty == "accelerationStructureEXT" &&
+                    read_ident(src, p, nm)) {
+                    std::string arr;
+                    size_t q = skip_ws(src, p);
+                    if (q < n && src[q] == '[') {
+                        size_t rb = find_matching(src, q, '[', ']');
+                        if (rb == std::string_view::npos) { i = e; continue; }
+                        arr.assign(src.data() + p, rb + 1u - p);
+                        p = rb + 1u;
+                    }
+                    if (consume_char(src, p, ';')) {
+                        res.push_back(AsDeclMatch{i, p - i, std::string(inner), std::string(nm), std::move(arr)});
+                        i = p;
+                        continue;
+                    }
+                }
+            }
+            i = e;
+            continue;
+        }
+        ++i;
+    }
+    return res;
+}
+
+bool parse_as_decl_line(std::string_view line, AsDeclMatch& out) {
+    size_t p = skip_ws(line, 0u);
+    std::string_view inner, kw, ty, nm;
+    if (!consume_layout(line, p, inner)) return false;
+    if (!read_ident(line, p, kw) || kw != "uniform") return false;
+    if (!read_ident(line, p, ty) || ty != "accelerationStructureEXT") return false;
+    if (!read_ident(line, p, nm)) return false;
+    std::string arr;
+    size_t q = skip_ws(line, p);
+    if (q < line.size() && line[q] == '[') {
+        size_t rb = find_matching(line, q, '[', ']');
+        if (rb == std::string_view::npos) return false;
+        arr.assign(line.data() + p, rb + 1u - p);
+        p = rb + 1u;
+    }
+    if (!consume_char(line, p, ';') || skip_ws(line, p) != line.size()) return false;
+    out = AsDeclMatch{0u, line.size(), std::string(inner), std::string(nm), std::move(arr)};
+    return true;
+}
+
+std::vector<HoCallMatch> find_ho_calls(std::string_view src) {
+    std::vector<HoCallMatch> res;
+    constexpr std::string_view kPfx = "_sm_ho_";
+    if (src.find(kPfx) == std::string_view::npos) return res;
+    const size_t n = src.size();
+    for (size_t i = 0u; i < n; ) {
+        size_t sk = skip_comment_or_string(src, i);
+        if (sk != i) { i = sk; continue; }
+        if (is_ident_start(src[i])) {
+            size_t e = i + 1u;
+            while (e < n && is_ident_char(src[e])) ++e;
+            std::string_view tok = src.substr(i, e - i);
+            if (tok.size() > kPfx.size() + 2u && tok.substr(0u, kPfx.size()) == kPfx) {
+                size_t lp = skip_ws(src, e);
+                if (lp < n && src[lp] == '(') {
+                    size_t d_end = tok.size();
+                    size_t d_start = d_end;
+                    while (d_start > kPfx.size() && is_digit(tok[d_start - 1u])) --d_start;
+                    if (d_start < d_end && d_start > kPfx.size() && tok[d_start - 1u] == '_') {
+                        uint32_t idx = 0u;
+                        size_t tmp = 0u;
+                        if (read_u32(tok.substr(d_start, d_end - d_start), tmp, idx)) {
+                            size_t stem_end = d_start - 1u;
+                            bool has_pay = false;
+                            uint32_t pay_id = 0u;
+                            size_t pd_start = stem_end;
+                            while (pd_start > kPfx.size() && is_digit(tok[pd_start - 1u])) --pd_start;
+                            if (pd_start < stem_end && pd_start > kPfx.size() + 1u && tok[pd_start - 1u] == 'p') {
+                                size_t us_start = pd_start - 1u;
+                                while (us_start > kPfx.size() && tok[us_start - 1u] == '_') --us_start;
+                                if (us_start < pd_start - 1u && us_start > kPfx.size()) {
+                                    uint32_t pid = 0u;
+                                    size_t ptmp = 0u;
+                                    if (read_u32(tok.substr(pd_start, stem_end - pd_start), ptmp, pid)) {
+                                        has_pay = true;
+                                        pay_id = pid;
+                                        stem_end = us_start;
+                                    }
+                                }
+                            }
+                            bool base_ok = (stem_end > kPfx.size());
+                            for (size_t k = kPfx.size(); k < stem_end && base_ok; ++k) {
+                                if (!((tok[k] >= 'a' && tok[k] <= 'z') || tok[k] == '_')) base_ok = false;
+                            }
+                            if (base_ok) {
+                                res.push_back(HoCallMatch{i, lp + 1u, std::string(tok.substr(0u, stem_end)), has_pay, pay_id, idx});
+                                i = lp + 1u;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            i = e;
+            continue;
+        }
+        ++i;
+    }
+    return res;
+}
+
+bool parse_rt_loc_var_line(std::string_view line, std::string_view kw, bool allow_in_suffix,
+                           int& out_loc, std::string& out_type, std::string& out_name) {
+    size_t p = 0u;
+    std::string_view inner, q, ty, nm;
+    if (!consume_layout(line, p, inner)) return false;
+    uint32_t loc = 0u;
+    if (!layout_get_u32(inner, "location", loc)) return false;
+    if (!read_ident(line, p, q)) return false;
+    bool match = (q.size() >= kw.size() + 3u && q.substr(0u, kw.size()) == kw &&
+                  (q.substr(kw.size()) == "EXT" || (allow_in_suffix && q.substr(kw.size()) == "InEXT")));
+    if (!match) return false;
+    if (!read_ident(line, p, ty) || !read_ident(line, p, nm)) return false;
+    if (!consume_char(line, p, ';') || skip_ws(line, p) != line.size()) return false;
+    out_loc = static_cast<int>(loc);
+    out_type.assign(ty.data(), ty.size());
+    out_name.assign(nm.data(), nm.size());
+    return true;
+}
+
+bool parse_hit_attr_line(std::string_view line, std::string& out_type, std::string& out_name) {
+    size_t p = 0u;
+    std::string_view kw, ty, nm;
+    if (!read_ident(line, p, kw) || kw != "hitAttributeEXT") return false;
+    if (!read_ident(line, p, ty) || !read_ident(line, p, nm)) return false;
+    if (!consume_char(line, p, ';') || skip_ws(line, p) != line.size()) return false;
+    out_type.assign(ty.data(), ty.size());
+    out_name.assign(nm.data(), nm.size());
+    return true;
+}
+
+bool parse_struct_decl_line(std::string_view line, std::string& out_name) {
+    size_t p = 0u;
+    std::string_view kw, nm;
+    if (!read_ident(line, p, kw) || kw != "struct") return false;
+    if (!read_ident(line, p, nm)) return false;
+    out_name.assign(nm.data(), nm.size());
+    return true;
+}
+
+bool parse_field_name_before_semi(std::string_view line, std::string& out_name) {
+    size_t semi = line.find(';');
+    if (semi == std::string_view::npos) return false;
+    size_t end = semi;
+    while (end > 0u && is_space(line[end - 1u])) --end;
+    if (end > 0u && line[end - 1u] == ']') {
+        size_t lb = line.rfind('[', end - 1u);
+        if (lb == std::string_view::npos) return false;
+        end = lb;
+        while (end > 0u && is_space(line[end - 1u])) --end;
+    }
+    size_t start = end;
+    while (start > 0u && is_ident_char(line[start - 1u])) --start;
+    if (start == end || !is_ident_start(line[start])) return false;
+    out_name.assign(line.data() + start, end - start);
+    return true;
+}
+
+} // namespace smrast::spirv::glsl
