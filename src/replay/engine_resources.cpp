@@ -385,24 +385,77 @@ bool VkReplayEngine::ensure_present_readback(uint32_t slot, VkDeviceSize bytes) 
     return ensure_slot_buf(present_rb_ring[slot], bytes);
 }
 
+std::shared_ptr<void> VkReplayEngine::acquire_rb_slot_guard(uint32_t slot) {
+    if (slot >= kTapRbSlots) return {};
+    {
+        std::lock_guard<std::mutex> lk(tap_slot_mtx_);
+        rb_refs[slot]++;
+    }
+    return std::shared_ptr<void>(static_cast<void*>(this), [this, slot](void*) {
+        bool zero = false;
+        {
+            std::lock_guard<std::mutex> lk(tap_slot_mtx_);
+            if (rb_refs[slot] > 0u) --rb_refs[slot];
+            zero = (rb_refs[slot] == 0u);
+        }
+        if (zero) tap_slot_cv_.notify_all();
+    });
+}
+
+void VkReplayEngine::wait_rb_slot_cpu_idle(uint32_t slot) {
+    if (slot >= kTapRbSlots) return;
+    std::unique_lock<std::mutex> lk(tap_slot_mtx_);
+    tap_slot_cv_.wait(lk, [&]() { return rb_refs[slot] == 0u; });
+}
+
 bool VkReplayEngine::rotate_readback_slot() {
-    const uint32_t next_idx = rb_ring_idx ^ 1u;
-    // Never select or reuse a FaultedLeaked slot (N01); try fallback to other slot if free
-    uint32_t chosen = next_idx;
-    if (smrast::tap::tap_epoch_is_faulted(pending_tap_epochs[chosen].state)) {
-        if (!smrast::tap::tap_epoch_is_faulted(pending_tap_epochs[rb_ring_idx].state)) {
-            chosen = rb_ring_idx;
-        } else {
-            return false;
+    poll_completed_tap_epochs();
+    const uint32_t nslots = std::clamp<uint32_t>(active_tap_rb_slots, 2u, kTapRbSlots);
+    uint32_t chosen = kTapRbSlots;
+    // Never select or reuse a FaultedLeaked slot (N01). Prefer a completely idle slot first.
+    {
+        std::lock_guard<std::mutex> lk(tap_slot_mtx_);
+        for (uint32_t k = 1u; k <= nslots; ++k) {
+            const uint32_t cand = (rb_ring_idx + k) % nslots;
+            if (!smrast::tap::tap_epoch_is_faulted(pending_tap_epochs[cand].state) &&
+                !pending_tap_epochs[cand].pending && rb_refs[cand] == 0u) {
+                chosen = cand;
+                break;
+            }
+        }
+        if (chosen >= nslots) {
+            uint32_t best_refs = UINT32_MAX;
+            for (uint32_t k = 1u; k <= nslots; ++k) {
+                const uint32_t cand = (rb_ring_idx + k) % nslots;
+                if (!smrast::tap::tap_epoch_is_faulted(pending_tap_epochs[cand].state) &&
+                    !pending_tap_epochs[cand].pending && rb_refs[cand] < best_refs) {
+                    best_refs = rb_refs[cand];
+                    chosen = cand;
+                }
+            }
         }
     }
+    if (chosen >= nslots) {
+        for (uint32_t k = 1u; k <= nslots; ++k) {
+            const uint32_t cand = (rb_ring_idx + k) % nslots;
+            if (smrast::tap::tap_epoch_is_faulted(pending_tap_epochs[cand].state)) continue;
+            if (chosen >= nslots ||
+                pending_tap_epochs[cand].wait_sem_val < pending_tap_epochs[chosen].wait_sem_val ||
+                (pending_tap_epochs[cand].wait_sem_val == pending_tap_epochs[chosen].wait_sem_val &&
+                 pending_tap_epochs[cand].fid < pending_tap_epochs[chosen].fid)) {
+                chosen = cand;
+            }
+        }
+    }
+    if (chosen >= nslots) return false;
     rb_ring_idx = chosen;
     if (pending_tap_epochs[rb_ring_idx].pending) {
-        if (!harvest_pending_tap_epoch(rb_ring_idx)) {
+        if (!harvest_pending_tap_epoch(rb_ring_idx, /*async_offload=*/true)) {
             rb_buf = VK_NULL_HANDLE; rb_mem = VK_NULL_HANDLE; rb_ptr = nullptr; rb_cap = 0;
             return false;
         }
     }
+    wait_rb_slot_cpu_idle(rb_ring_idx);
     const ReadbackSlot& s = rb_ring[rb_ring_idx];
     rb_buf = s.buf;
     rb_mem = s.mem;
@@ -412,12 +465,14 @@ bool VkReplayEngine::rotate_readback_slot() {
 }
 
 bool VkReplayEngine::ensure_readback(VkDeviceSize bytes) {
+    if (rb_ring_idx >= active_tap_rb_slots) rb_ring_idx %= std::clamp<uint32_t>(active_tap_rb_slots, 1u, kTapRbSlots);
     if (smrast::tap::tap_epoch_is_faulted(pending_tap_epochs[rb_ring_idx].state)) {
         return false; // Quarantined in-flight slot after timeout/device_lost (N01)
     }
     if (pending_tap_epochs[rb_ring_idx].pending) {
-        if (!harvest_pending_tap_epoch(rb_ring_idx)) return false;
+        if (!harvest_pending_tap_epoch(rb_ring_idx, /*async_offload=*/true)) return false;
     }
+    wait_rb_slot_cpu_idle(rb_ring_idx);
     ReadbackSlot& s = rb_ring[rb_ring_idx];
     if (!ensure_slot_buf(s, bytes)) return false;
     rb_buf = s.buf; rb_mem = s.mem; rb_ptr = s.ptr; rb_cap = s.cap;

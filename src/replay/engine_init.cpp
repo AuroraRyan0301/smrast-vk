@@ -314,7 +314,13 @@ void VkReplayEngine::dump_asset_catalog_if_needed() const {
 }
 
 bool VkReplayEngine::init(const std::string& icd_path, uint32_t gpu_index, const std::string& calllog_dir) {
-    tap_writer.start(1024ull << 20, /*num_workers=*/0u);
+    const long phys_pages = sysconf(_SC_PHYS_PAGES);
+    const long page_sz = sysconf(_SC_PAGE_SIZE);
+    const uint64_t total_ram = (phys_pages > 0 && page_sz > 0)
+        ? (static_cast<uint64_t>(phys_pages) * static_cast<uint64_t>(page_sz)) : 0ull;
+    const bool low_ram = (total_ram > 0ull && total_ram < (32ull << 30));
+    active_tap_rb_slots = low_ram ? 6u : kTapRbSlots;
+    tap_writer.start(low_ram ? (512ull << 20) : (2048ull << 20), /*num_workers=*/0u);
     if (!init_device(icd_path, gpu_index, calllog_dir)) return false;
     if (CreateSemaphore) {
         VkSemaphoreTypeCreateInfo stci{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};

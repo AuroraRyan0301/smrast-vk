@@ -297,6 +297,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     double prof_wait_ms = 0.0;
     double prof_tap_freeze_ms = 0.0;
     double prof_tap_resolve_ms = 0.0;
+    std::atomic<uint64_t> prof_tap_resolve_ns{0};
     double prof_tap_harvest_wait_ms = 0.0;
     bool in_steady_state = false;
     uint64_t stat_drains = 0;
@@ -356,9 +357,15 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         uint8_t* ptr = nullptr;
         VkDeviceSize cap = 0;
     };
-    ReadbackSlot rb_ring[2]{};
-    uint32_t rb_ring_idx = 0u; // alternates 1, 0, 1, 0... on each Tap rotate_readback_slot()
-    static constexpr uint32_t kPresentRbSlots = 3u;
+    static constexpr uint32_t kTapRbSlots = 16u;
+    uint32_t active_tap_rb_slots = kTapRbSlots;
+    ReadbackSlot rb_ring[kTapRbSlots]{};
+    uint32_t rb_ring_idx = 0u;
+    // Declared strictly BEFORE tap_writer so reverse destruction never tears down slot guards while workers run.
+    mutable std::mutex tap_slot_mtx_;
+    std::condition_variable tap_slot_cv_;
+    uint32_t rb_refs[kTapRbSlots]{};
+    static constexpr uint32_t kPresentRbSlots = 6u;
     ReadbackSlot present_rb_ring[kPresentRbSlots]{}; // dedicated present PPM ring (isolated from asset Tap ring; N01)
     struct PendingPresentReadback {
         bool pending = false;
@@ -672,7 +679,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     VkPipelineLayout tap_reduce_pl = VK_NULL_HANDLE;
     VkPipeline tap_reduce_pipe = VK_NULL_HANDLE;
     VkDescriptorPool tap_reduce_dp = VK_NULL_HANDLE;
-    VkDescriptorSet tap_reduce_ds[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkDescriptorSet tap_reduce_ds[kTapRbSlots]{};
     struct PendingDrawIbRec { uint32_t draw_vec_idx = 0u; IbSliceKey key{}; };
     struct IbMissCopyRec {
         IbSliceKey key{};
@@ -710,16 +717,16 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         std::unordered_map<uint64_t, smrast::tap::ImageLegendMeta> frozen_legend_meta;
         uint64_t manuka_unique_bindings = 0u;
     };
-    PendingTapAssetEpoch pending_tap_epochs[2]{};
+    PendingTapAssetEpoch pending_tap_epochs[kTapRbSlots]{};
     smrast::asset::ResolverContext resolver_ctx;
     smrast::asset::BatchAssetResolver batch_resolver;
     smrast::sync::RetirementQueue retirement_queue;
-    VkBuffer tap_reduce_buf[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    VkDeviceMemory tap_reduce_mem[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    uint8_t* tap_reduce_ptr[2] = {nullptr, nullptr};
+    VkBuffer tap_reduce_buf[kTapRbSlots]{};
+    VkDeviceMemory tap_reduce_mem[kTapRbSlots]{};
+    uint8_t* tap_reduce_ptr[kTapRbSlots]{};
     uint32_t tap_reduce_bound_w = 0, tap_reduce_bound_h = 0;
-    VkImageView tap_reduce_bound_asset_view[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    VkImageView tap_reduce_bound_draw_view[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkImageView tap_reduce_bound_asset_view[kTapRbSlots]{};
+    VkImageView tap_reduce_bound_draw_view[kTapRbSlots]{};
     struct PatchedFsEntry { VkShaderModule mod = VK_NULL_HANDLE; bool has_asset_tex = false; };
     struct TapAssetFsKey {
         uint64_t skey = 0;
@@ -1420,7 +1427,13 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     bool harvest_pending_present_readback(uint32_t slot, double* opt_out_mean = nullptr);
     bool flush_all_pending_present_readbacks();
 
-    bool harvest_pending_tap_epoch(uint32_t slot);
+    ~VkReplayEngine() { tap_writer.stop(); }
+
+    std::shared_ptr<void> acquire_rb_slot_guard(uint32_t slot);
+    void wait_rb_slot_cpu_idle(uint32_t slot);
+    void poll_completed_tap_epochs();
+
+    bool harvest_pending_tap_epoch(uint32_t slot, bool async_offload = true);
 
     bool flush_all_pending_tap_epochs();
 
