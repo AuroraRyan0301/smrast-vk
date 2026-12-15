@@ -613,7 +613,10 @@ dep_img != nullptr && !eff_db_en && fq_ro_stest_ok &&
         }
     }
 
+    const bool unorm_depth = dep_img && (dep_img->format == VK_FORMAT_D24_UNORM_S8_UINT || dep_img->format == VK_FORMAT_X8_D24_UNORM_PACK32 ||
+                                         dep_img->format == VK_FORMAT_D16_UNORM || dep_img->format == VK_FORMAT_D16_UNORM_S8_UINT);
     if (!disp.allow_hiz_cull || pass_msaa > 1u || eff_drect_en || wave_a2_m4) { can_use_hiz = false; use_prebin_hiz = false; }
+    if (unorm_depth && (eff_dop == VK_COMPARE_OP_EQUAL || eff_dop == VK_COMPARE_OP_NOT_EQUAL)) { use_prebin_hiz = false; }
     can_batch = disp.allow_mega_batch && !use_prim_bin && !wave_a1_no_fast && lay_batch_ok;
     fused_quad = disp.allow_fused_quad && fused_quad_elig && !can_batch && !wave_a1_no_fast;
     static const bool kNoVsFsQuadFuse = (sm_config().no_vsfs_quad);

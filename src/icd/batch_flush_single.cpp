@@ -854,14 +854,14 @@ void sm_batch_emit_standard_fine_fs(SmBatchRasterCtx& ctx) {
                     fpc.flags, fpc.flags2, B.min_db, B.max_db, cap_tiles, S.sync_bda);
             }
             if (!b_is_msaa && !m_hopper_fine_ok) {
-                m_hopper_fine_ok = sm_hopper_try_fine_v17(
+                m_hopper_fine_ok = !sm_needs_unorm_depth_eq(fpc.flags, fpc.flags2) && sm_hopper_try_fine_v17(
                     scb, S.tri_setup_bda, S.tile_count_bda, S.tile_bins_bda,
                     S.vis_bda, dep_bda, S.active_tiles_bda, hiz_bda, S.ind_disp_bda, b_stn_bda,
                     B.W, B.H, B.tx, B.ty, b_max_tpt,
                     fpc.flags, fpc.flags2, B.min_db, B.max_db, cap_tiles,
                     fpc.stn_front_cfg, fpc.stn_back_cfg, fpc.stn_refs, fpc.stn_flags, tile_wgs);
             }
-            if (!b_is_msaa && !m_hopper_fine_ok && b_stn_fl == 0u && !b_painter_only && !is_single_small) {
+            if (!b_is_msaa && !m_hopper_fine_ok && b_stn_fl == 0u && !b_painter_only && !is_single_small && !sm_needs_unorm_depth_eq(fpc.flags, fpc.flags2)) {
                 m_hopper_fine_ok = sm_hopper_try_fine(
                     scb, S.tri_setup_bda, S.tile_count_bda, S.tile_bins_bda,
                     S.vis_bda, dep_bda, S.active_tiles_bda, hiz_bda, S.ind_disp_bda,

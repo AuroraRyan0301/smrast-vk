@@ -584,7 +584,7 @@ void DrawCoreCtx::execute_single_draw() {
         uint64_t u_dep_bda = dep_img ? dep_img->attach_bda : dev->rast.dummy_buf_bda;
         uint64_t u_hiz_bda = (dep_img && dep_img->hiz_bda) ? dep_img->hiz_bda : dev->rast.dummy_buf_bda;
         const uint32_t s_max_tpt = sm_slot_max_tris_per_tile(S, tx, ty);
-        if (sm_hopper_try_uber_bin_fine_hiz(
+        if (!sm_needs_unorm_depth_eq(rflags, fine_rflags2) && sm_hopper_try_uber_bin_fine_hiz(
                 scb, S.clip_vert_bda, S.tri_setup_bda, S.tile_count_bda,
                 S.tile_bins_bda, S.vis_bda, u_dep_bda, S.active_tiles_bda,
                 u_hiz_bda, S.ind_disp_bda, total_tris, pipe->vert_stride_vec4,
@@ -912,7 +912,8 @@ void DrawCoreCtx::execute_single_draw() {
                     S.vis_bda, s_dep_bda, W, H, tx, ty, s_max_tpt,
                     fpc.flags, fpc.flags2, eff_min_db, eff_max_db, cap_tiles, S.sync_bda);
             }
-            if (!s_hopper_fine_ok && pass_msaa == 1u) {
+            const bool s_allow_ptx_fine = !sm_needs_unorm_depth_eq(fpc.flags, fpc.flags2);
+            if (s_allow_ptx_fine && !s_hopper_fine_ok && pass_msaa == 1u) {
                 s_hopper_fine_ok = sm_hopper_try_fine_v17(
                     scb, S.tri_setup_bda, S.tile_count_bda, S.tile_bins_bda,
                     S.vis_bda, s_dep_bda, S.active_tiles_bda, s_hiz_bda, S.ind_disp_bda, s_stn_bda,
@@ -920,7 +921,7 @@ void DrawCoreCtx::execute_single_draw() {
                     fpc.flags, fpc.flags2, eff_min_db, eff_max_db, cap_tiles,
                     fpc.stn_front_cfg, fpc.stn_back_cfg, fpc.stn_refs, fpc.stn_flags, s_tile_wgs);
             }
-            if (!s_hopper_fine_ok && pass_msaa == 1u && s_stn_fl == 0u && !s_painter_only && (fpc.flags & 65536u) == 0u) {
+            if (s_allow_ptx_fine && !s_hopper_fine_ok && pass_msaa == 1u && s_stn_fl == 0u && !s_painter_only && (fpc.flags & 65536u) == 0u) {
                 s_hopper_fine_ok = sm_hopper_try_fine(
                     scb, S.tri_setup_bda, S.tile_count_bda, S.tile_bins_bda,
                     S.vis_bda, s_dep_bda, S.active_tiles_bda, s_hiz_bda, S.ind_disp_bda,

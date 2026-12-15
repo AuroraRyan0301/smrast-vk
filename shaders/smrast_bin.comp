@@ -118,7 +118,14 @@ uint  g_idx_bda_lo = 0u, g_idx_bda_hi = 0u, g_idx_byte_off = 0u, g_idx_first = 0
 bool  g_idx_prestart = false;
 #endif
 
+float quant_depth(float z, uint dq) {
+    if (dq == 0u) return z;
+    return roundEven(clamp(z, 0.0, 1.0) * ((dq == 1u) ? 16777215.0 : 65535.0));
+}
+
 bool depth_pass(float d, float ref_d, uint op) {
+    uint dq = (g_flags2 >> 22u) & 3u;
+    if (dq != 0u) { d = quant_depth(d, dq); ref_d = quant_depth(ref_d, dq); }
     if (op == 0u) return false;
     if (op == 1u) return d <  ref_d;
     if (op == 2u) return d == ref_d;
@@ -130,6 +137,11 @@ bool depth_pass(float d, float ref_d, uint op) {
 }
 
 bool hiz_tile_pass(float tri_min_z, float tri_max_z, vec2 hz, uint dop) {
+    uint dq = (g_flags2 >> 22u) & 3u;
+    if (dq != 0u && hz.x <= hz.y) {
+        tri_min_z = quant_depth(tri_min_z, dq); tri_max_z = quant_depth(tri_max_z, dq);
+        hz = vec2(quant_depth(hz.x, dq), quant_depth(hz.y, dq));
+    }
     if (dop == 1u) return tri_min_z <  hz.y;
     if (dop == 2u) return (tri_max_z >= hz.x) && (tri_min_z <= hz.y);
     if (dop == 3u) return tri_min_z <= hz.y;
@@ -1003,7 +1015,12 @@ void flush_big_tris(bool use_hiz, uint dop, bool direct_2d, bool dtest, bool pee
                 uint ty = bb.y + (idx / bw);
                 if (!tri_overlaps_tile(be0, be1, be2, tx, ty, b_pad)) continue;
                 uint tile_id = ty * pc.tiles_x + tx;
-                if (use_hiz && !hiz_tile_pass(bz.x, bz.y, tile_hiz[tile_id], dop)) continue;
+                if (use_hiz) {
+                    uint _saved_gf2 = g_flags2; g_flags2 = pc.flags2;
+                    bool _hp = hiz_tile_pass(bz.x, bz.y, tile_hiz[tile_id], dop);
+                    g_flags2 = _saved_gf2;
+                    if (!_hp) continue;
+                }
                 uint slot = atomicAdd(tile_counts[tile_id], 1u);
                 if (slot < pc.max_tris_per_tile) {
                     tile_bins[tile_id * pc.max_tris_per_tile + slot] = raw_btid;

@@ -647,7 +647,7 @@ void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmDrawBatc
     if (nanite_uber_ok) {
         uint32_t u_fine_f2 = B0.fine_rflags2 | SM_FINE_F2_NANITE_CLASSIFY;
         SmXrayGpuScope _xg_ub(sub_cb, 7, "  -> N.Uber(K=%u)", K);
-        nanite_uber_done = sm_hopper_try_uber_mega_bin_fine(
+        nanite_uber_done = !sm_needs_unorm_depth_eq(B0.fine_rflags, u_fine_f2) && sm_hopper_try_uber_mega_bin_fine(
             scb, S.clip_vert_bda, S.tri_setup_bda, S.tile_count_bda,
             S.tile_bins_bda, S.vis_bda, n_dep_bda, S.active_tiles_bda,
             n_hiz_bda, S.ind_disp_bda, dev->rast.mega_meta_bda,
@@ -1066,13 +1066,14 @@ void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmDrawBatc
                          0u, 0u, B0.min_db, B0.max_db, fine_f2, cap_tiles };
         uint32_t n_fine_wgs = std::min<uint32_t>(max_pers_wgs, std::max<uint32_t>(1u, num_tiles));
         SmXrayGpuScope _xg_fn(sub_cb, 7, "  -> N.Fine");
-        bool n_hopper_fine_ok = sm_hopper_try_fine_v17(
+        const bool n_allow_ptx_fine = !sm_needs_unorm_depth_eq(fpc.flags, fpc.flags2);
+        bool n_hopper_fine_ok = n_allow_ptx_fine && sm_hopper_try_fine_v17(
             scb, S.tri_setup_bda, S.tile_count_bda, S.tile_bins_bda,
             S.vis_bda, n_dep_bda, S.active_tiles_bda, n_hiz_bda, S.ind_disp_bda, 0ULL,
             B0.W, B0.H, B0.tx, B0.ty, n_max_tpt,
             fpc.flags, fpc.flags2, B0.min_db, B0.max_db, cap_tiles,
             0u, 0u, 0u, 0u, n_fine_wgs);
-        if (!n_hopper_fine_ok && !is_ro_painter) {
+        if (n_allow_ptx_fine && !n_hopper_fine_ok && !is_ro_painter) {
             n_hopper_fine_ok = sm_hopper_try_fine(
                 scb, S.tri_setup_bda, S.tile_count_bda, S.tile_bins_bda,
                 S.vis_bda, n_dep_bda, S.active_tiles_bda, n_hiz_bda, S.ind_disp_bda,

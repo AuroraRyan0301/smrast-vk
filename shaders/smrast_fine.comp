@@ -128,7 +128,14 @@ void emit_nanite_mat_tiles(uint tile_id, uint local_tid, bool has_hit, uint64_t 
     emit_nanite_mat_tiles_m0(tile_id, local_tid, m0);
 }
 
+float quant_depth(float z, uint dq) {
+    if (dq == 0u) return z;
+    return roundEven(clamp(z, 0.0, 1.0) * ((dq == 1u) ? 16777215.0 : 65535.0));
+}
+
 bool depth_pass(float d, float ref_d, uint op) {
+    uint dq = (pc.flags2 >> 28u) & 3u;
+    if (dq != 0u) { d = quant_depth(d, dq); ref_d = quant_depth(ref_d, dq); }
     if (op == 0u) return false;
     if (op == 1u) return d <  ref_d;
     if (op == 2u) return d == ref_d;
@@ -763,25 +770,28 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
                 if (!(painter_only && tid < tile_min_tid)) {
                     TriSetup t = tris[tid];
                     bool pass = true;
+                    uint _fdq = (pc.flags2 >> 28u) & 3u;
                     if (hiz_less) {
-                        float tri_min_z = clamp(min(t.v0.z, min(t.v1.z, t.v2.z)), 0.0, 1.0);
+                        float tri_min_z = quant_depth(clamp(min(t.v0.z, min(t.v1.z, t.v2.z)), 0.0, 1.0), _fdq);
+                        float hmax_q = (tile_zmin <= tile_zmax) ? quant_depth(tile_zmax, _fdq) : tile_zmax;
                         if (!tightened && dop == 1u) {
-                            if (tri_min_z >= tile_zmax) pass = false;
+                            if (tri_min_z >= hmax_q) pass = false;
                         } else {
-                            if (tri_min_z > tile_zmax) pass = false;
+                            if (tri_min_z > hmax_q) pass = false;
                         }
                     } else if (hiz_greater) {
-                        float tri_max_z = clamp(max(t.v0.z, max(t.v1.z, t.v2.z)), 0.0, 1.0);
+                        float tri_max_z = quant_depth(clamp(max(t.v0.z, max(t.v1.z, t.v2.z)), 0.0, 1.0), _fdq);
+                        float hmin_q = (tile_zmin <= tile_zmax) ? quant_depth(tile_zmin, _fdq) : tile_zmin;
                         if (!tightened && dop == 4u) {
-                            if (tri_max_z <= tile_zmin) pass = false;
+                            if (tri_max_z <= hmin_q) pass = false;
                         } else {
-                            if (tri_max_z < tile_zmin) pass = false;
+                            if (tri_max_z < hmin_q) pass = false;
                         }
                     } else if (hiz_equal) {
-                        float tri_min_z = clamp(min(t.v0.z, min(t.v1.z, t.v2.z)), 0.0, 1.0);
-                        float tri_max_z = clamp(max(t.v0.z, max(t.v1.z, t.v2.z)), 0.0, 1.0);
-                        float hmin = clamp(tile_zmin, 0.0, 1.0);
-                        float hmax = clamp(tile_zmax, 0.0, 1.0);
+                        float tri_min_z = quant_depth(clamp(min(t.v0.z, min(t.v1.z, t.v2.z)), 0.0, 1.0), _fdq);
+                        float tri_max_z = quant_depth(clamp(max(t.v0.z, max(t.v1.z, t.v2.z)), 0.0, 1.0), _fdq);
+                        float hmin = quant_depth(clamp(tile_zmin, 0.0, 1.0), _fdq);
+                        float hmax = quant_depth(clamp(tile_zmax, 0.0, 1.0), _fdq);
                         if (tri_max_z < hmin || tri_min_z > hmax) pass = false;
                     }
                     if (pass) {
@@ -797,7 +807,7 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
                                     float zmin_c = clamp(zmin_r, 0.0, 1.0) + 0.0;
                                     float zmax_c = clamp(zmax_r, 0.0, 1.0) + 0.0;
                                     bool z_ok = (!dtest || dop == 7u);
-                                    if (!z_ok && (hiz_less || hiz_greater) && tile_zmin >= 0.0 && tile_zmax <= 1.0 && tile_zmin <= tile_zmax) {
+                                    if (!z_ok && _fdq == 0u && (hiz_less || hiz_greater) && tile_zmin >= 0.0 && tile_zmax <= 1.0 && tile_zmin <= tile_zmax) {
                                         uint umin_t = floatBitsToUint(zmin_c), umax_t = floatBitsToUint(zmax_c);
                                         uint umin_h = floatBitsToUint(tile_zmin + 0.0), umax_h = floatBitsToUint(tile_zmax + 0.0);
                                         if (hiz_greater) z_ok = (umin_t > umax_h + 2u);

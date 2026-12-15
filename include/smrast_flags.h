@@ -82,6 +82,8 @@ constexpr uint32_t SM_BIN_F2_GS_PRIM_ID        = 1u << 17;  // 131072u
 constexpr uint32_t SM_BIN_F2_TOPO_BIT3         = 1u << 18;  // 262144u
 constexpr uint32_t SM_BIN_F2_LINE_MODE_SHIFT   = 19u;       // bits 19..20
 constexpr uint32_t SM_BIN_F2_LINE_STIPPLE_EN   = 1u << 21;  // 2097152u
+constexpr uint32_t SM_BIN_F2_DEPTH_FMT_SHIFT   = 22u;       // bits 22..23 (0=F32, 1=UNORM24, 2=UNORM16)
+constexpr uint32_t SM_BIN_F2_DEPTH_FMT_MASK    = 3u << SM_BIN_F2_DEPTH_FMT_SHIFT;
 constexpr uint32_t SM_BIN_F2_DIRECT_DEPTH_ONLY = 1u << 24;  // 16777216u
 constexpr uint32_t SM_BIN_F2_TRISETUP_ONLY     = 1u << 25;  // 33554432u (cluster TriSetup-only)
 constexpr uint32_t SM_BIN_F2_CONS_PAD_SHIFT    = 27u;       // bits 27..28
@@ -111,6 +113,8 @@ constexpr uint32_t SM_FINE_F2_OCC_MULTI_Q         = 1u << 27;  // 0x08000000u (m
 constexpr uint32_t SM_FINE_F2_OCC_NQ_SHIFT        = 16u;       // bits 16..25 (mode 7 only: query draw count K, 1..512)
 constexpr uint32_t SM_FINE_F2_OCC_FIELD_MASK      = 0x0FFF0000u;
 constexpr uint32_t SM_FINE_F2_HOPPER_ZVIS_ADEP    = SM_FINE_F2_ZVIS_ONLY | SM_FINE_F2_SP_DEPTH_ATOMIC; // 0x0A000000u
+constexpr uint32_t SM_FINE_F2_DEPTH_FMT_SHIFT     = 28u;       // bits 28..29 (0=F32, 1=UNORM24, 2=UNORM16)
+constexpr uint32_t SM_FINE_F2_DEPTH_FMT_MASK      = 3u << SM_FINE_F2_DEPTH_FMT_SHIFT;
 
 // ----------------------------------------------------------------------------
 // 5. Fine Peel Mode Values (smrast_fine.comp pc.peel_mode)
@@ -167,6 +171,11 @@ constexpr bool sm_rflag_has_msaa(uint32_t rflags) {
 
 constexpr bool sm_rflag_is_msaa_2x(uint32_t rflags) {
     return (rflags & SM_RFLAG_MSAA_2X_PACKED) == SM_RFLAG_MSAA_2X_PACKED;
+}
+constexpr bool sm_needs_unorm_depth_eq(uint32_t rflags, uint32_t fine_rflags2) {
+    if ((fine_rflags2 & SM_FINE_F2_DEPTH_FMT_MASK) == 0u || (rflags & SM_RFLAG_DEPTH_TEST) == 0u) return false;
+    const uint32_t dop = sm_rflag_depth_op(rflags);
+    return dop == SM_CMP_EQUAL || dop == SM_CMP_NOT_EQUAL;
 }
 
 constexpr bool sm_fine_f2_is_late_z(uint32_t fine_rflags2) {

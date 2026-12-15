@@ -135,8 +135,14 @@ SmDrawFlagOutput sm_build_draw_flags(const SmDrawFlagInput& in) {
     }
     if (in.cons_pad > 0u) rflags2 |= ((in.cons_pad & 3u) << SM_BIN_F2_CONS_PAD_SHIFT);
 
+    uint32_t fine_f2 = in.use_late_z ? SM_FINE_F2_LATE_Z : 0u;
+    if (in.has_depth_img && in.depth_fmt != SmDepthFormatKind::FLOAT32) {
+        const uint32_t dq = (in.depth_fmt == SmDepthFormatKind::UNORM16) ? 2u : 1u;
+        rflags2 |= (dq << SM_BIN_F2_DEPTH_FMT_SHIFT);
+        fine_f2 |= (dq << SM_FINE_F2_DEPTH_FMT_SHIFT);
+    }
     out.rflags       = rflags;
     out.rflags2      = rflags2;
-    out.fine_rflags2 = in.use_late_z ? SM_FINE_F2_LATE_Z : 0u;
+    out.fine_rflags2 = fine_f2;
     return out;
 }

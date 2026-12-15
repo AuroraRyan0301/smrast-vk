@@ -854,14 +854,14 @@ void sm_wave_exec_stage2_wave(SmCommandBuffer* scb, const std::vector<SmWaveRtJo
             uint32_t fine_f2 = J.fine_rflags2 | fine_ws_f2 | SM_FINE_F2_NANITE_CLASSIFY;
             SmFinePC fpc = { J.W, J.H, J.tx, j_max_tpt, J.fine_rflags, J.ty,
                              0u, 0u, J.min_db, J.max_db, fine_f2, J.cap_tiles };
-            ok = sm_hopper_try_fine_v17(
+            ok = !sm_needs_unorm_depth_eq(fpc.flags, fpc.flags2) && sm_hopper_try_fine_v17(
                 scb, S.tri_setup_bda, S.tile_count_bda, S.tile_bins_bda,
                 S.vis_bda, dep_bda, S.active_tiles_bda, hiz_bda, S.ind_disp_bda, 0ULL,
                 J.W, J.H, J.tx, J.ty, j_max_tpt,
                 fpc.flags, fpc.flags2, J.min_db, J.max_db, J.cap_tiles,
                 0u, 0u, 0u, 0u, tile_wgs);
             if (!ok) {
-                ok = sm_hopper_try_fine(
+                ok = !sm_needs_unorm_depth_eq(fpc.flags, fpc.flags2) && sm_hopper_try_fine(
                     scb, S.tri_setup_bda, S.tile_count_bda, S.tile_bins_bda,
                     S.vis_bda, dep_bda, S.active_tiles_bda, hiz_bda, S.ind_disp_bda,
                     J.W, J.H, J.tx, J.ty, j_max_tpt,
@@ -888,7 +888,7 @@ void sm_wave_exec_stage2_wave(SmCommandBuffer* scb, const std::vector<SmWaveRtJo
                     fpc.flags, fpc.flags2, J.min_db, J.max_db, J.cap_tiles, S.sync_bda);
             }
             if (!ok) {
-                ok = sm_hopper_try_fine_v17(
+                ok = !sm_needs_unorm_depth_eq(fpc.flags, fpc.flags2) && sm_hopper_try_fine_v17(
                     scb, S.tri_setup_bda, S.tile_count_bda, S.tile_bins_bda,
                     S.vis_bda, dep_bda, S.active_tiles_bda, hiz_bda, S.ind_disp_bda, stn_bda,
                     J.W, J.H, J.tx, J.ty, j_max_tpt,
@@ -896,7 +896,7 @@ void sm_wave_exec_stage2_wave(SmCommandBuffer* scb, const std::vector<SmWaveRtJo
                     0u, 0u, 0u, 0u, tile_wgs);
             }
             if (!ok && !painter_only) {
-                ok = sm_hopper_try_fine(
+                ok = !sm_needs_unorm_depth_eq(fpc.flags, fpc.flags2) && sm_hopper_try_fine(
                     scb, S.tri_setup_bda, S.tile_count_bda, S.tile_bins_bda,
                     S.vis_bda, dep_bda, S.active_tiles_bda, hiz_bda, S.ind_disp_bda,
                     J.W, J.H, J.tx, J.ty, j_max_tpt,
@@ -1072,7 +1072,7 @@ void sm_wave_exec_stage2_wave(SmCommandBuffer* scb, const std::vector<SmWaveRtJo
         uint64_t dep_bda = J.dep_img ? J.dep_img->attach_bda : dev->rast.dummy_buf_bda;
         uint64_t hiz_bda = (J.dep_img && J.dep_img->hiz_bda) ? J.dep_img->hiz_bda : dev->rast.dummy_buf_bda;
         uint32_t u_fine_f2 = J.is_nanite ? (J.fine_rflags2 | SM_FINE_F2_NANITE_CLASSIFY) : (J.fine_rflags2 | J.fuse_bits);
-        single_uber_done = sm_hopper_try_uber_mega_bin_fine(
+        single_uber_done = !sm_needs_unorm_depth_eq(J.fine_rflags, u_fine_f2) && sm_hopper_try_uber_mega_bin_fine(
             scb, S.clip_vert_bda, S.tri_setup_bda, S.tile_count_bda,
             S.tile_bins_bda, S.vis_bda, dep_bda, S.active_tiles_bda,
             hiz_bda, S.ind_disp_bda, dev->rast.mega_meta_bda,

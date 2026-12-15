@@ -355,11 +355,23 @@ void FragLowerCtx::emit_header() {
         ss << "vec3  sm_fwidthFine(vec3  v) { return abs(sm_dFdxFine(v)) + abs(sm_dFdyFine(v)); }\n";
         ss << "vec4  sm_fwidthFine(vec4  v) { return abs(sm_dFdxFine(v)) + abs(sm_dFdyFine(v)); }\n\n";
     }
+    ss << "float sm_quant_depth(float z) {\n"
+       << "    uint dq = (sm_fs.extra_cfg2 >> 18u) & 3u;\n"
+       << "    if (dq == 0u) return z;\n"
+       << "    return roundEven(clamp(z, 0.0, 1.0) * ((dq == 1u) ? 16777215.0 : 65535.0));\n"
+       << "}\n"
+       << "uint sm_depth_key(float z, bool gw) {\n"
+       << "    uint dq = (sm_fs.extra_cfg2 >> 18u) & 3u;\n"
+       << "    if (dq == 0u) { uint du = floatBitsToUint(z) & 0x7FFFFFFFu; return gw ? (0x3F800000u - du) : du; }\n"
+       << "    uint mx = (dq == 1u) ? 16777215u : 65535u;\n"
+       << "    uint q = uint(roundEven(clamp(z, 0.0, 1.0) * float(mx)));\n"
+       << "    return gw ? (mx - q) : q;\n"
+       << "}\n\n";
     if (enable_m4) {
         ss << "bool sm_fb_hiz_cull(uint wv, uint dop, float tz0, float tz1) {\n"
            << "    SmTriSetup zt = sm_tris[wv];\n"
-           << "    float tmn = clamp(min(zt.v0.z, min(zt.v1.z, zt.v2.z)), 0.0, 1.0);\n"
-           << "    float tmx = clamp(max(zt.v0.z, max(zt.v1.z, zt.v2.z)), 0.0, 1.0);\n"
+           << "    float tmn = sm_quant_depth(clamp(min(zt.v0.z, min(zt.v1.z, zt.v2.z)), 0.0, 1.0));\n"
+           << "    float tmx = sm_quant_depth(clamp(max(zt.v0.z, max(zt.v1.z, zt.v2.z)), 0.0, 1.0));\n"
            << "    return (dop == 1u && tmn >= tz1) || (dop == 3u && tmn > tz1) ||\n"
            << "           (dop == 4u && tmx <= tz0) || (dop == 6u && tmx < tz0) ||\n"
            << "           (dop == 2u && (tmx < tz0 || tmn > tz1));\n"
@@ -930,6 +942,12 @@ void FragLowerCtx::emit_header() {
        << "    return sm_kahan_edge(sm_make_edge(a, b), fx, fy);\n"
        << "}\n";
     ss << "bool sm_depth_cmp(float fz, float rz, uint dop) {\n"
+       << "    uint dq = (sm_fs.extra_cfg2 >> 18u) & 3u;\n"
+       << "    if (dq != 0u) {\n"
+       << "        float s = (dq == 1u) ? 16777215.0 : 65535.0;\n"
+       << "        fz = roundEven(clamp(fz, 0.0, 1.0) * s);\n"
+       << "        rz = roundEven(clamp(rz, 0.0, 1.0) * s);\n"
+       << "    }\n"
        << "    if (dop == 0u) return false;\n"
        << "    if (dop == 1u) return (fz <  rz);\n"
        << "    if (dop == 2u) return (fz == rz);\n"

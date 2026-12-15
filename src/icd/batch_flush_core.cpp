@@ -630,7 +630,7 @@ void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
         //   Eliminates the Mega-Bin -> Fine Vulkan pipeline barrier & launch gap completely!
         if (!hopper_cluster_done && uber_draws_ok) {
             uint32_t u_fine_f2 = B.fine_rflags2 | fuse_bits;
-            hopper_uber_mega_done = sm_hopper_try_uber_mega_bin_fine(
+            hopper_uber_mega_done = !sm_needs_unorm_depth_eq(B.fine_rflags, u_fine_f2) && sm_hopper_try_uber_mega_bin_fine(
                 scb, S.clip_vert_bda, S.tri_setup_bda, S.tile_count_bda,
                 S.tile_bins_bda, S.vis_bda, dep_bda, S.active_tiles_bda,
                 hiz_bda, S.ind_disp_bda, dev->rast.mega_meta_bda,

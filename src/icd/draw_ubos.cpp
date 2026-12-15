@@ -54,7 +54,9 @@ uint32_t DrawCoreCtx::write_fs_ubo_to_slot(uint32_t dst_slot, uint32_t p_in, uin
                         ((eff_cons_mode & 3u) << 12u) |
                         (eff_vrs_active ? 16384u : 0u) |
                         ((pipe->last_provoking_vertex && topo_code <= 1u) ? 32768u : 0u) |
-                        ((vsfs_quad_fused && absorb_dclr) ? 0x00020000u : 0u);
+                        ((vsfs_quad_fused && absorb_dclr) ? 0x00020000u : 0u) |
+                        (((dep_img && (dep_img->format == VK_FORMAT_D24_UNORM_S8_UINT || dep_img->format == VK_FORMAT_X8_D24_UNORM_PACK32)) ? 1u :
+                          (dep_img && (dep_img->format == VK_FORMAT_D16_UNORM || dep_img->format == VK_FORMAT_D16_UNORM_S8_UINT)) ? 2u : 0u) << 18u);
         if (vsfs_quad_fused && absorb_dclr) memcpy(fu.blend_const, scb->deferred_clear_words0, 16u);
         if (eff_sample_locs_en) {
             memcpy(fu.sample_locs, eff_sample_locs, sizeof(fu.sample_locs));

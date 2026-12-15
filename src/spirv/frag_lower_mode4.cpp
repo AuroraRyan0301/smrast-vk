@@ -170,9 +170,10 @@ bool FragLowerCtx::emit_mode4() {
         }
         ss << "        float fb_w_zmin = 0.0, fb_w_zmax = 1.0;\n";
         ss << "        if (fb_hiz_en) {\n";
-        ss << "            float _d0mn = fb_px_en ? fb_ref_d : 1e30;\n";
-        ss << "            float _d0mx = fb_px_en ? fb_ref_d : -1e30;\n";
-        ss << "            if (SM_M4_MSAA == 2u && fb_px_en1) { _d0mn = min(_d0mn, fb_ref_d1); _d0mx = max(_d0mx, fb_ref_d1); }\n";
+        ss << "            float _qd0 = fb_px_en ? sm_quant_depth(fb_ref_d) : 0.0;\n";
+        ss << "            float _d0mn = fb_px_en ? _qd0 : 1e30;\n";
+        ss << "            float _d0mx = fb_px_en ? _qd0 : -1e30;\n";
+        ss << "            if (SM_M4_MSAA == 2u && fb_px_en1) { float _qd1 = sm_quant_depth(fb_ref_d1); _d0mn = min(_d0mn, _qd1); _d0mx = max(_d0mx, _qd1); }\n";
         ss << "            fb_w_zmin = subgroupMin(_d0mn);\n";
         ss << "            fb_w_zmax = subgroupMax(_d0mx);\n";
         ss << "            if (subgroupElect()) { sm_fb_wzmin[gl_SubgroupID] = fb_w_zmin; sm_fb_wzmax[gl_SubgroupID] = fb_w_zmax; }\n";
@@ -401,8 +402,8 @@ bool FragLowerCtx::emit_mode4() {
                         ss << "                        _td2 = sm_clip_verts[(bt.idx.z & 0x7FFFFFu) * sm_fs.vert_stride_vec4 + " << tf_off << "u]." << tfc << ";\n";
                         ss << "                        if (fb_hiz_en && bt.v0.w > 0.0 && bt.v1.w > 0.0 && bt.v2.w > 0.0) {\n";
                         ss << "                            float _tz0 = sm_fb_tzmin, _tz1 = sm_fb_tzmax;\n";
-                        ss << "                            tmn = clamp(min(_td0, min(_td1, _td2)), 0.0, 1.0);\n";
-                        ss << "                            tmx = clamp(max(_td0, max(_td1, _td2)), 0.0, 1.0);\n";
+                        ss << "                            tmn = sm_quant_depth(clamp(min(_td0, min(_td1, _td2)), 0.0, 1.0));\n";
+                        ss << "                            tmx = sm_quant_depth(clamp(max(_td0, max(_td1, _td2)), 0.0, 1.0));\n";
                         ss << "                            if (fb_dop == 1u) { if (tmn >= _tz1) bok = false; }\n";
                         ss << "                            else if (fb_dop == 3u) { if (tmn > _tz1) bok = false; }\n";
                         ss << "                            else if (fb_dop == 4u) { if (tmx <= _tz0) bok = false; }\n";
@@ -413,8 +414,8 @@ bool FragLowerCtx::emit_mode4() {
                     } else {
                         ss << "                    if (fb_hiz_en) {\n";
                         ss << "                        float _tz0 = sm_fb_tzmin, _tz1 = sm_fb_tzmax;\n";
-                        ss << "                        tmn = clamp(min(bt.v0.z, min(bt.v1.z, bt.v2.z)), 0.0, 1.0);\n";
-                        ss << "                        tmx = clamp(max(bt.v0.z, max(bt.v1.z, bt.v2.z)), 0.0, 1.0);\n";
+                        ss << "                        tmn = sm_quant_depth(clamp(min(bt.v0.z, min(bt.v1.z, bt.v2.z)), 0.0, 1.0));\n";
+                        ss << "                        tmx = sm_quant_depth(clamp(max(bt.v0.z, max(bt.v1.z, bt.v2.z)), 0.0, 1.0));\n";
                         ss << "                        if (fb_dop == 1u) { if (tmn >= _tz1) bok = false; }\n";
                         ss << "                        else if (fb_dop == 3u) { if (tmn > _tz1) bok = false; }\n";
                         ss << "                        else if (fb_dop == 4u) { if (tmx <= _tz0) bok = false; }\n";
@@ -738,8 +739,9 @@ bool FragLowerCtx::emit_mode4() {
             ss << "                                }\n";
             ss << "                            }\n";
             ss << "                            if (fb_hiz_mono && subgroupAny(_upd)) {\n";
-            ss << "                                fb_w_zmin = subgroupMin(fb_px_en ? fb_ref_d : 1e30);\n";
-            ss << "                                fb_w_zmax = subgroupMax(fb_px_en ? fb_ref_d : -1e30);\n";
+            ss << "                                float _qru = fb_px_en ? sm_quant_depth(fb_ref_d) : 0.0;\n";
+            ss << "                                fb_w_zmin = subgroupMin(fb_px_en ? _qru : 1e30);\n";
+            ss << "                                fb_w_zmax = subgroupMax(fb_px_en ? _qru : -1e30);\n";
             ss << "                            }\n";
             ss << "                        }\n";
             ss << "                    }\n";
@@ -844,8 +846,8 @@ bool FragLowerCtx::emit_mode4() {
             ss << "                            vec2 zmm = sm_fb_zmm[eff_tri];\n";
             ss << "                            if ((sm_pf_mask & 1u) != 0u) {\n";
             ss << "                                bool zpass = !fb_hiz_en ||\n";
-            ss << "                                    !((fb_dop == 1u && zmm.x >= fb_ref_d) || (fb_dop == 3u && zmm.x > fb_ref_d) ||\n";
-            ss << "                                      (fb_dop == 4u && zmm.y <= fb_ref_d) || (fb_dop == 6u && zmm.y < fb_ref_d));\n";
+            ss << "                                    !((fb_dop == 1u && zmm.x >= sm_quant_depth(fb_ref_d)) || (fb_dop == 3u && zmm.x > sm_quant_depth(fb_ref_d)) ||\n";
+            ss << "                                      (fb_dop == 4u && zmm.y <= sm_quant_depth(fb_ref_d)) || (fb_dop == 6u && zmm.y < sm_quant_depth(fb_ref_d)));\n";
             ss << "                                if (zpass) {\n";
             ss << "                                    vec4 zi = sm_fb_zinv[eff_tri];\n";
             ss << "                                    precise float e0 = sm_kahan_edge(sm_fb_e0[eff_tri], qfx, qfy);\n";
@@ -857,8 +859,8 @@ bool FragLowerCtx::emit_mode4() {
             ss << "                            }\n";
             ss << "                            if (SM_M4_MSAA == 2u && (sm_pf_mask & 2u) != 0u) {\n";
             ss << "                                bool zpass1 = !fb_hiz_en ||\n";
-            ss << "                                    !((fb_dop == 1u && zmm.x >= fb_ref_d1) || (fb_dop == 3u && zmm.x > fb_ref_d1) ||\n";
-            ss << "                                      (fb_dop == 4u && zmm.y <= fb_ref_d1) || (fb_dop == 6u && zmm.y < fb_ref_d1));\n";
+            ss << "                                    !((fb_dop == 1u && zmm.x >= sm_quant_depth(fb_ref_d1)) || (fb_dop == 3u && zmm.x > sm_quant_depth(fb_ref_d1)) ||\n";
+            ss << "                                      (fb_dop == 4u && zmm.y <= sm_quant_depth(fb_ref_d1)) || (fb_dop == 6u && zmm.y < sm_quant_depth(fb_ref_d1)));\n";
             ss << "                                if (zpass1) {\n";
             ss << "                                    vec4 zi = sm_fb_zinv[eff_tri];\n";
             ss << "                                    precise float e0 = sm_kahan_edge(sm_fb_e0[eff_tri], qfx - 1.0, qfy - 1.0);\n";
@@ -912,8 +914,8 @@ bool FragLowerCtx::emit_mode4() {
             ss << "                            vec2 zmm = sm_fb_zmm[cand];\n";
             ss << "                            vec4 zi = sm_fb_zinv[cand];\n";
             ss << "                            if ((_sm & 1u) != 0u) {\n";
-            ss << "                                if (fb_hiz_en && ((fb_dop == 1u && zmm.x >= fb_ref_d) || (fb_dop == 3u && zmm.x > fb_ref_d) ||\n";
-            ss << "                                                  (fb_dop == 4u && zmm.y <= fb_ref_d) || (fb_dop == 6u && zmm.y < fb_ref_d))) _sm &= ~1u;\n";
+            ss << "                                if (fb_hiz_en) { float _qrd = sm_quant_depth(fb_ref_d); if ((fb_dop == 1u && zmm.x >= _qrd) || (fb_dop == 3u && zmm.x > _qrd) ||\n";
+            ss << "                                                  (fb_dop == 4u && zmm.y <= _qrd) || (fb_dop == 6u && zmm.y < _qrd)) _sm &= ~1u; }\n";
             ss << "                                else {\n";
             ss << "                                    precise float e0 = sm_kahan_edge(sm_fb_e0[cand], qfx, qfy);\n";
             ss << "                                    precise float e1 = sm_kahan_edge(sm_fb_e1[cand], qfx, qfy);\n";
@@ -923,8 +925,8 @@ bool FragLowerCtx::emit_mode4() {
             ss << "                                }\n";
             ss << "                            }\n";
             ss << "                            if (SM_M4_MSAA == 2u && (_sm & 2u) != 0u) {\n";
-            ss << "                                if (fb_hiz_en && ((fb_dop == 1u && zmm.x >= fb_ref_d1) || (fb_dop == 3u && zmm.x > fb_ref_d1) ||\n";
-            ss << "                                                  (fb_dop == 4u && zmm.y <= fb_ref_d1) || (fb_dop == 6u && zmm.y < fb_ref_d1))) _sm &= ~2u;\n";
+            ss << "                                if (fb_hiz_en) { float _qrd1 = sm_quant_depth(fb_ref_d1); if ((fb_dop == 1u && zmm.x >= _qrd1) || (fb_dop == 3u && zmm.x > _qrd1) ||\n";
+            ss << "                                                  (fb_dop == 4u && zmm.y <= _qrd1) || (fb_dop == 6u && zmm.y < _qrd1)) _sm &= ~2u; }\n";
             ss << "                                else {\n";
             ss << "                                    precise float e0 = sm_kahan_edge(sm_fb_e0[cand], qfx - 1.0, qfy - 1.0);\n";
             ss << "                                    precise float e1 = sm_kahan_edge(sm_fb_e1[cand], qfx - 1.0, qfy - 1.0);\n";
@@ -975,9 +977,10 @@ bool FragLowerCtx::emit_mode4() {
         ss << "                if (SM_M4_DWRITE && fb_hiz_mono && sm_fs.depth_write != 0u && ((fb_base + fb_base_step < fb_win_n) || (fb_multi_win && fb_split_hi < fb_win_max))) {\n";
         ss << "                    bool _wd_chg = subgroupAny(m4_d_changed);\n";
         ss << "                    if (_wd_chg) {\n";
-        ss << "                        float _dmn = fb_px_en ? fb_ref_d : 1e30;\n";
-        ss << "                        float _dmx = fb_px_en ? fb_ref_d : -1e30;\n";
-        ss << "                        if (SM_M4_MSAA == 2u && fb_px_en1) { _dmn = min(_dmn, fb_ref_d1); _dmx = max(_dmx, fb_ref_d1); }\n";
+        ss << "                        float _qd = fb_px_en ? sm_quant_depth(fb_ref_d) : 0.0;\n";
+        ss << "                        float _dmn = fb_px_en ? _qd : 1e30;\n";
+        ss << "                        float _dmx = fb_px_en ? _qd : -1e30;\n";
+        ss << "                        if (SM_M4_MSAA == 2u && fb_px_en1) { float _qd1 = sm_quant_depth(fb_ref_d1); _dmn = min(_dmn, _qd1); _dmx = max(_dmx, _qd1); }\n";
         ss << "                        fb_w_zmin = subgroupMin(_dmn);\n";
         ss << "                        fb_w_zmax = subgroupMax(_dmx);\n";
         ss << "                        if (subgroupElect()) { sm_fb_wzmin[gl_SubgroupID] = fb_w_zmin; sm_fb_wzmax[gl_SubgroupID] = fb_w_zmax; }\n";

@@ -491,6 +491,31 @@ TEST_CASE("smrast_batch_plan: sm_build_draw_flags bit-exact matrix") {
         in.dbias_repr = SmDepthBiasReprKind::FLOAT;
         auto out_f = sm_build_draw_flags(in);
         CHECK_EQ(out_f.rflags & SM_RFLAG_DBIAS_REP_FLOAT, SM_RFLAG_DBIAS_REP_FLOAT);
+
+        // UNORM24 / UNORM16 depth-quantization bits (Vulkan 28.10) only set when has_depth_img=true
+        SmDrawFlagInput dq_in{};
+        dq_in.has_depth_img = false; dq_in.depth_fmt = SmDepthFormatKind::UNORM24;
+        auto dq_none = sm_build_draw_flags(dq_in);
+        CHECK_EQ(dq_none.rflags2 & SM_BIN_F2_DEPTH_FMT_MASK, 0u);
+        CHECK_EQ(dq_none.fine_rflags2 & SM_FINE_F2_DEPTH_FMT_MASK, 0u);
+        dq_in.has_depth_img = true; dq_in.depth_test = true; dq_in.depth_op = SM_CMP_EQUAL;
+        auto dq_24 = sm_build_draw_flags(dq_in);
+        CHECK_EQ((dq_24.rflags2 >> SM_BIN_F2_DEPTH_FMT_SHIFT) & 3u, 1u);
+        CHECK_EQ((dq_24.fine_rflags2 >> SM_FINE_F2_DEPTH_FMT_SHIFT) & 3u, 1u);
+        CHECK(sm_needs_unorm_depth_eq(dq_24.rflags, dq_24.fine_rflags2));
+        dq_in.depth_op = SM_CMP_GREATER_OR_EQUAL;
+        auto dq_24_ge = sm_build_draw_flags(dq_in);
+        CHECK_FALSE(sm_needs_unorm_depth_eq(dq_24_ge.rflags, dq_24_ge.fine_rflags2));
+        dq_in.depth_fmt = SmDepthFormatKind::UNORM16; dq_in.depth_op = SM_CMP_NOT_EQUAL;
+        auto dq_16 = sm_build_draw_flags(dq_in);
+        CHECK_EQ((dq_16.rflags2 >> SM_BIN_F2_DEPTH_FMT_SHIFT) & 3u, 2u);
+        CHECK_EQ((dq_16.fine_rflags2 >> SM_FINE_F2_DEPTH_FMT_SHIFT) & 3u, 2u);
+        CHECK(sm_needs_unorm_depth_eq(dq_16.rflags, dq_16.fine_rflags2));
+        dq_in.depth_fmt = SmDepthFormatKind::FLOAT32; dq_in.depth_op = SM_CMP_EQUAL;
+        auto dq_32 = sm_build_draw_flags(dq_in);
+        CHECK_EQ(dq_32.rflags2 & SM_BIN_F2_DEPTH_FMT_MASK, 0u);
+        CHECK_EQ(dq_32.fine_rflags2 & SM_FINE_F2_DEPTH_FMT_MASK, 0u);
+        CHECK_FALSE(sm_needs_unorm_depth_eq(dq_32.rflags, dq_32.fine_rflags2));
     }
 
     SUBCASE("bin flags2 clip/cull distances, late-Z, topology bit3, lines, conservative raster") {

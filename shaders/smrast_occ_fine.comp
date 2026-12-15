@@ -64,7 +64,14 @@ shared float s_warp_zmax[32];
 shared float s_tile_zmin;
 shared float s_tile_zmax;
 
+float quant_depth(float z, uint dq) {
+    if (dq == 0u) return z;
+    return roundEven(clamp(z, 0.0, 1.0) * ((dq == 1u) ? 16777215.0 : 65535.0));
+}
+
 bool depth_pass(float d, float ref_d, uint op) {
+    uint dq = (pc.flags2 >> 28u) & 3u;
+    if (dq != 0u) { d = quant_depth(d, dq); ref_d = quant_depth(ref_d, dq); }
     if (op == 0u) return false;
     if (op == 1u) return d <  ref_d;
     if (op == 2u) return d == ref_d;
@@ -210,14 +217,21 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
             float zmax_r = max(t.v0.z, max(t.v1.z, t.v2.z));
             float zmin_c = clamp(zmin_r, 0.0, 1.0);
             float zmax_c = clamp(zmax_r, 0.0, 1.0);
+            uint _odq = (pc.flags2 >> 28u) & 3u;
             if (hiz_less) {
-                if ((dop == 1u) ? (zmin_c >= tile_zmax) : (zmin_c > tile_zmax)) pass = false;
+                float zmn_q = quant_depth(zmin_c, _odq);
+                float hmx_q = (tile_zmin <= tile_zmax) ? quant_depth(tile_zmax, _odq) : tile_zmax;
+                if ((dop == 1u) ? (zmn_q >= hmx_q) : (zmn_q > hmx_q)) pass = false;
             } else if (hiz_greater) {
-                if ((dop == 4u) ? (zmax_c <= tile_zmin) : (zmax_c < tile_zmin)) pass = false;
+                float zmx_q = quant_depth(zmax_c, _odq);
+                float hmn_q = (tile_zmin <= tile_zmax) ? quant_depth(tile_zmin, _odq) : tile_zmin;
+                if ((dop == 4u) ? (zmx_q <= hmn_q) : (zmx_q < hmn_q)) pass = false;
             } else if (hiz_equal) {
-                float hmin = clamp(tile_zmin, 0.0, 1.0);
-                float hmax = clamp(tile_zmax, 0.0, 1.0);
-                if (zmax_c < hmin || zmin_c > hmax) pass = false;
+                float zmn_q = quant_depth(zmin_c, _odq);
+                float zmx_q = quant_depth(zmax_c, _odq);
+                float hmin = quant_depth(clamp(tile_zmin, 0.0, 1.0), _odq);
+                float hmax = quant_depth(clamp(tile_zmax, 0.0, 1.0), _odq);
+                if (zmx_q < hmin || zmn_q > hmax) pass = false;
             }
             if (pass) {
                 uint maxy_u = t.idx.w & 0xFFFFu;
@@ -232,7 +246,7 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
                         t.area.z <= ty0 && maxy_f >= ty0 + 15.0 &&
                         (depth_clamp || (zmin_r >= 0.0 && zmax_r <= 1.0))) {
                         bool z_ok = (!dtest || dop == 7u);
-                        if (!z_ok && hiz_range_ok && (hiz_less || hiz_greater)) {
+                        if (!z_ok && _odq == 0u && hiz_range_ok && (hiz_less || hiz_greater)) {
                             uint umin_t = floatBitsToUint(zmin_c + 0.0);
                             uint umax_t = floatBitsToUint(zmax_c + 0.0);
                             z_ok = hiz_greater ? (umin_t > umax_h + 2u) : (umin_h > umax_t + 2u);
@@ -329,7 +343,7 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
                                 float zx = max(zi.x, max(zi.y, zi.z));
                                 bool in_clip = depth_clamp || (zn >= 0.0 && zx <= 1.0);
                                 bool resolved = false;
-                                if (in_clip && need_ref_d && ref_in_01 && (hiz_greater || hiz_less)) {
+                                if (in_clip && ((pc.flags2 >> 28u) & 3u) == 0u && need_ref_d && ref_in_01 && (hiz_greater || hiz_less)) {
                                     uint un = floatBitsToUint(clamp(zn, 0.0, 1.0) + 0.0);
                                     uint ux = floatBitsToUint(clamp(zx, 0.0, 1.0) + 0.0);
                                     if (hiz_greater) {
