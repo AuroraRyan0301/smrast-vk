@@ -273,10 +273,18 @@ PERF_SRCS := tests/test_perf.cpp $(SPIRV_SRCS) $(TRACE_SRCS) $(SYNC_SRCS) $(TAP_
 $(BUILD_DIR)/test_perf: $(PERF_SRCS) $(UNIT_HDRS) | $(BUILD_DIR)
 	$(CXX) -O3 -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -Wno-unused-const-variable -Wno-unused-parameter -Wno-unused-function -Iinclude $(PERF_SRCS) -o $@ -ldl -lpthread
 
+REPLAY_EXPORT_CASES ?= all
+REPLAY_EXPORT_GPU ?= 0
+test-replay-export: $(BUILD_DIR)/smrast_replay
+	python3 -I tests/test_quality_report.py -v && python3 -I tests/test_replay_export.py -v
+
+test-replay-export-games: $(BUILD_DIR)/smrast_replay $(TARGET) $(SHADERS)
+	python3 -I scripts/verify_replay_export.py --build-dir $(BUILD_DIR) --cases $(REPLAY_EXPORT_CASES) --gpu $(REPLAY_EXPORT_GPU)
+
 test-perf: $(BUILD_DIR)/test_perf
 	./$(BUILD_DIR)/test_perf
 
-.PHONY: all libs icd tools bench test-unit test-unit-asan test-unit-tsan test-unit-noknobs fuzz-smoke test-dirty-backends test-fault-injection test-spirv-exec-diff test-hw-vs-sw-conformance test-perf clean
+.PHONY: all libs icd tools bench test-unit test-unit-asan test-unit-tsan test-unit-noknobs fuzz-smoke test-dirty-backends test-fault-injection test-spirv-exec-diff test-hw-vs-sw-conformance test-replay-export test-replay-export-games test-perf clean
 
 clean:
 	rm -rf $(BUILD_DIR) bench/*.spv

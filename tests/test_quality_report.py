@@ -17,7 +17,7 @@ SMTAP01_MAGIC = 0x0031305041544D53
 
 
 def _write_plane(path: Path, fid: int, w: int, h: int, bpp: int, payload: bytes) -> None:
-    hdr = struct.pack("<QQIIIIII", SMTAP01_MAGIC, fid, 0, 0xFFFA, w, h, 98, bpp)
+    hdr = struct.pack("<QQIIIIII", SMTAP01_MAGIC, fid, 0, 0xFFFA, w, h, 110 if bpp == 8 else 98, bpp)
     path.write_bytes(hdr + payload)
 
 
