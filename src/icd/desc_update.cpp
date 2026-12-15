@@ -404,11 +404,7 @@ static void sm_update_ds_stack_fast(SmDevice* dev, SmDsLookupCtx& ctx,
             for (uint32_t k = 0; k < ntouched; ++k) {
                 auto* dm = get_m(touched_ds[k]);
                 if (dm->imgs_overflow) continue;
-                auto& dst = dm->imgs;
-                if ((!dst.empty() && dst.back() == touched[k]) ||
-                    std::find(dst.begin(), dst.end(), touched[k]) != dst.end()) continue;
-                if (dst.size() >= 64u) { dst.clear(); dm->imgs_overflow = true; dev->any_ds_imgs_overflow.store(true, std::memory_order_relaxed); }
-                else dst.push_back(touched[k]);
+                sm_ds_meta_add_img_locked(dev, dm, touched[k]);
                 sm_sync_ds_fast_flags_locked(dev, touched_ds[k], dm);
             }
             for (uint32_t k = 0; k < npend_dag; ++k) {
@@ -430,16 +426,7 @@ static void sm_update_ds_stack_fast(SmDevice* dev, SmDsLookupCtx& ctx,
                     prev_sb = cs[c].srcBinding; prev_db = cs[c].dstBinding;
                     if (!same_pair) {
                         if (sm->has_storage_img) dm->has_storage_img = true;
-                        if (sm->imgs_overflow) {
-                            dm->imgs.clear(); dm->imgs_overflow = true; dev->any_ds_imgs_overflow.store(true, std::memory_order_relaxed);
-                        } else if (!dm->imgs_overflow) {
-                            for (SmImage* im : sm->imgs) {
-                                if (std::find(dm->imgs.begin(), dm->imgs.end(), im) == dm->imgs.end()) {
-                                    if (dm->imgs.size() >= 64u) { dm->imgs.clear(); dm->imgs_overflow = true; dev->any_ds_imgs_overflow.store(true, std::memory_order_relaxed); break; }
-                                    dm->imgs.push_back(im);
-                                }
-                            }
-                        }
+                        sm_ds_meta_copy_imgs_locked(dev, dm, sm);
                     }
                     if (!same_bind) {
                         if (sm->bufs_overflow) {
@@ -668,10 +655,8 @@ static void sm_update_ds_heap_slow(SmDevice* dev, SmDsLookupCtx& ctx,
                 if (dt == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) dm->has_storage_img = true;
                 if (!dm->imgs_overflow) {
                     for (SmImage* img : touched) {
-                        if (std::find(dm->imgs.begin(), dm->imgs.end(), img) == dm->imgs.end()) {
-                            if (dm->imgs.size() >= 64u) { dm->imgs.clear(); dm->imgs_overflow = true; dev->any_ds_imgs_overflow.store(true, std::memory_order_relaxed); break; }
-                            dm->imgs.push_back(img);
-                        }
+                        sm_ds_meta_add_img_locked(dev, dm, img);
+                        if (dm->imgs_overflow) break;
                     }
                 }
                 sm_sync_ds_fast_flags_locked(dev, mws[i].dstSet, dm);
@@ -739,16 +724,7 @@ static void sm_update_ds_heap_slow(SmDevice* dev, SmDsLookupCtx& ctx,
             prev_sb = cs[c].srcBinding; prev_db = cs[c].dstBinding;
             if (!same_pair) {
                 if (sm->has_storage_img) dm->has_storage_img = true;
-                if (sm->imgs_overflow) {
-                    dm->imgs.clear(); dm->imgs_overflow = true; dev->any_ds_imgs_overflow.store(true, std::memory_order_relaxed);
-                } else if (!dm->imgs_overflow) {
-                    for (SmImage* im : sm->imgs) {
-                        if (std::find(dm->imgs.begin(), dm->imgs.end(), im) == dm->imgs.end()) {
-                            if (dm->imgs.size() >= 64u) { dm->imgs.clear(); dm->imgs_overflow = true; dev->any_ds_imgs_overflow.store(true, std::memory_order_relaxed); break; }
-                            dm->imgs.push_back(im);
-                        }
-                    }
-                }
+                sm_ds_meta_copy_imgs_locked(dev, dm, sm);
             }
             if (!same_bind) {
                 if (sm->bufs_overflow) {

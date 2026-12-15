@@ -995,6 +995,7 @@ static inline void sm_cleanup_ds_locked(SmDevice* dev, VkDescriptorSet ds) {
         SmDevice::SmDsMeta* m = it->second;
         dev->ds_meta_map.erase(it);
         // Opt 25.2: Keep SmDsMeta alive in free-list until vkDestroyDevice so lock-free per-DS mat_cache pointers never dangle!
+        sm_ds_meta_clear_imgs_locked(m);
         m->clear();
         dev->ds_meta_free.push_back(m);
     }

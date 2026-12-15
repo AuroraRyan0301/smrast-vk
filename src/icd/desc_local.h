@@ -59,6 +59,40 @@ void sm_bindless_store_iv_tex_cache_locked(SmDevice* dev, SmImageView* iv, VkSam
 uint32_t sm_bindless_reg_img_view(SmDevice* dev, SmImageView* iv, VkImageLayout lay);
 uint32_t sm_bindless_reg_tbuf_locked(SmDevice* dev, VkBufferView bv, uint8_t& out_kind, uint64_t* out_res_id = nullptr);
 void sm_sync_ds_fast_flags_locked(SmDevice* dev, VkDescriptorSet ds, SmDevice::SmDsMeta* dm);
+static inline void sm_ds_meta_clear_imgs_locked(SmDevice::SmDsMeta* dm) {
+    for (SmImage* im : dm->imgs) {
+        if (im) im->ref_ds_metas.erase(dm);
+    }
+    dm->imgs.clear();
+}
+static inline void sm_ds_meta_add_img_locked(SmDevice* dev, SmDevice::SmDsMeta* dm, SmImage* im) {
+    if (!im || dm->imgs_overflow) return;
+    auto& dst = dm->imgs;
+    if ((!dst.empty() && dst.back() == im) || std::find(dst.begin(), dst.end(), im) != dst.end()) return;
+    if (dst.size() >= 64u) {
+        sm_ds_meta_clear_imgs_locked(dm);
+        dm->imgs_overflow = true;
+        dev->any_ds_imgs_overflow.store(true, std::memory_order_relaxed);
+    } else {
+        dst.push_back(im);
+        im->ref_ds_metas.insert(dm);
+    }
+}
+static inline void sm_ds_meta_copy_imgs_locked(SmDevice* dev, SmDevice::SmDsMeta* dm, const SmDevice::SmDsMeta* sm) {
+    if (sm == dm) return;
+    if (sm->imgs_overflow) {
+        if (!dm->imgs_overflow) {
+            sm_ds_meta_clear_imgs_locked(dm);
+            dm->imgs_overflow = true;
+            dev->any_ds_imgs_overflow.store(true, std::memory_order_relaxed);
+        }
+    } else if (!dm->imgs_overflow) {
+        for (SmImage* im : sm->imgs) {
+            sm_ds_meta_add_img_locked(dev, dm, im);
+            if (dm->imgs_overflow) break;
+        }
+    }
+}
 bool sm_record_ds_res_in_meta(SmDevice::SmDsMeta* m, uint32_t binding, const SmDsResourceRec& rec);
 bool sm_record_ds_dyn_in_meta(SmDevice::SmDsMeta* m, uint32_t binding, const SmDsBufBinding& rec);
 bool sm_update_ds_try_copy_only_fast(SmDevice* dev, uint32_t cc, const VkCopyDescriptorSet* cs);

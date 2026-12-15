@@ -8,6 +8,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 struct SmInstance {
     VK_LOADER_DATA loader_data;
@@ -126,6 +127,7 @@ struct SmImage {
     VkBuffer host_buf = VK_NULL_HANDLE;
     VkDeviceMemory host_mem = VK_NULL_HANDLE;
     void* host_ptr = nullptr;
+    std::unordered_set<void*> ref_ds_metas; // reverse index of SmDevice::SmDsMeta* referencing this image (guarded by dev->mtx)
 };
 
 struct SmImageView {
