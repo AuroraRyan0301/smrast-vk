@@ -218,7 +218,12 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
                 scb->cur_view_index = 0u;
                 sm_execute_draw_core(scb, vert_or_idx_count, instance_count, first_vert_or_idx, vertex_offset, first_instance,
                                      indexed, indirect_buf, indirect_offset, count_buf, count_offset, draw_idx, mesh_args);
-                sm_flush_draw_batch(scb);
+                // Keep gs_bypass_layer single-FS batch open across consecutive layered_stack draws;
+                // sm_flush_layered_stack() flushes the batch before syncing and restoring attach_buf.
+                if (!scb->layered_stack_active || (scb->batch.active && !scb->batch.draws.empty() &&
+                    (scb->batch.draws[0].bin_rflags2 & SM_BIN_F2_LAYER_FROM_ATTR) == 0u)) {
+                    sm_flush_draw_batch(scb);
+                }
                 scb->layered_stack_in_draw = false;
                 scb->cur_view_index = saved_view;
                 return;
@@ -1026,7 +1031,8 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
     bool blend_m4_elig = (any_blend && !fused_quad_elig && !direct_2d && !wave_a2_m4 &&
                           !poly_non_fill && !use_late_z && !occ_active && !eff_no_fs && pipe->fs_comp_pipe != nullptr &&
                           !pipe->is_null_fs_stencil && (is_indirect || use_emit || gs_bypass_layer || total_tris > 2u));
-    bool batchable_blend_elig = (kBatchBlendPeel && blend_m4_elig && !use_emit && !scb->layered_stack_in_draw && !pipe->logic_op_enable &&
+    const bool lay_batch_ok = (!scb->layered_stack_in_draw || (gs_bypass_layer && !is_indirect && !use_emit && !eff_db_en));
+    bool batchable_blend_elig = (kBatchBlendPeel && blend_m4_elig && !use_emit && lay_batch_ok && !pipe->logic_op_enable &&
                                  stencil_batch_ok && !needs_stencil_dfail && !do_xfb && !eff_rast_discard &&
                                  !pipe->fs_writes_depth && !scb->cond_render_active &&
                                  (is_indirect || total_tris < max_batch_tris) && dyn_off_fit && !has_push_desc);
@@ -1043,7 +1049,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
     disp_in.equal_prepass_op    = equal_prepass_op;
     disp_in.batchable_blend     = batchable_blend_elig;
     disp_in.use_late_z          = use_late_z;
-    disp_in.use_emit            = use_emit || scb->layered_stack_in_draw;
+    disp_in.use_emit            = use_emit || !lay_batch_ok;
     disp_in.poly_non_fill       = poly_non_fill;
     disp_in.do_xfb              = do_xfb;
     disp_in.rast_discard        = eff_rast_discard;
@@ -1077,7 +1083,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
     }
 
     if (!disp.allow_hiz_cull || pass_msaa > 1u || eff_drect_en || wave_a2_m4) { can_use_hiz = false; use_prebin_hiz = false; }
-    bool can_batch      = disp.allow_mega_batch && !use_prim_bin && !wave_a1_no_fast && !scb->layered_stack_in_draw;
+    bool can_batch      = disp.allow_mega_batch && !use_prim_bin && !wave_a1_no_fast && lay_batch_ok;
     bool fused_quad     = disp.allow_fused_quad && fused_quad_elig && !can_batch && !wave_a1_no_fast;
     static const bool kNoVsFsQuadFuse = (sm_config().no_vsfs_quad);
     bool vsfs_quad_elig = (!kNoVsFsQuadFuse && dev->has_bda && fused_quad && !occ_active && !use_emit && instance_count == 1u &&
@@ -1380,7 +1386,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
     const bool stn_writes_pre = eff_stest && dep_img && dep_img->has_stencil && (stn_can_write(eff_sf) || stn_can_write(eff_sb));
     const bool stn_reorder_ok_pre = !eff_stest || !stn_writes_pre ||
                                     (stencil_batch_ok && eff_sf.compareOp == VK_COMPARE_OP_ALWAYS && eff_sb.compareOp == VK_COMPARE_OP_ALWAYS);
-    const bool reorder_ok_pre = can_batch && pass_msaa == 1u && kEnableRpReorderPre && pers_mega_pre && !batchable_blend && stn_reorder_ok_pre &&
+    const bool reorder_ok_pre = can_batch && !scb->layered_stack_in_draw && pass_msaa == 1u && kEnableRpReorderPre && pers_mega_pre && !batchable_blend && stn_reorder_ok_pre &&
                                 ((eff_dwrite && depth_ordered_op) || equal_prepass_op);
     uint64_t pkey_pre = 1469598103934665603ULL;
     if (reorder_ok_pre) {
@@ -2776,6 +2782,12 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
             }
             for (uint32_t r = 0; r < num_col; ++r) mix64(pipe->color_write_mask[r]);
         }
+        if (scb->layered_stack_in_draw && gs_bypass_layer) {
+            const uint32_t lh_lc = 0x3F000000u | (scb->layered_stack_h & 0x3FFFu) | ((scb->layered_stack_lc & 0x1FFu) << 14u);
+            const uint32_t lf    = 0x3F000000u | (uint32_t)pipe->gs_layer_in_loc | (((uint32_t)pipe->gs_layer_in_comp & 3u) << 8u);
+            mix64(0x4C4159535441434BULL);
+            mix64(((uint64_t)lh_lc << 32u) | lf);
+        }
 
         // v1.4 Render-Pass Multi-Bucket Opaque-First / Discard-Second Coalescing Pool + Nanite Multi-FS
         //   AND Strict-Order Multi-FS BlendPeel Pool (coalesces heterogeneous blended decals/UI in exact API order!)
@@ -2785,7 +2797,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
         bool stn_writes = eff_stest && dep_img && dep_img->has_stencil && (stn_can_write(eff_sf) || stn_can_write(eff_sb));
         bool stn_reorder_ok = !eff_stest || !stn_writes ||
                               (stencil_batch_ok && eff_sf.compareOp == VK_COMPARE_OP_ALWAYS && eff_sb.compareOp == VK_COMPARE_OP_ALWAYS);
-        bool reorder_ok = kEnableRpReorder && pass_msaa == 1u && pers_mega && !batchable_blend && stn_reorder_ok &&
+        bool reorder_ok = kEnableRpReorder && !scb->layered_stack_in_draw && pass_msaa == 1u && pers_mega && !batchable_blend && stn_reorder_ok &&
                           ((eff_dwrite && depth_ordered_op) || equal_prepass_op);
         const uint32_t b_num_tiles = tx * ty;
         const uint32_t b_max_mats = (b_num_tiles > 0u && S.cap_active_tiles > b_num_tiles)
@@ -2794,7 +2806,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
         const bool m4_blend_pool_ok = (dev->has_bda && pipe->fs_fused_blend_ok && !pipe->fs_writes_depth &&
                                        !pipe->fs_sem.has_side_effects());
         const bool dw_m4_blend_ok = (eff_dtest && eff_dwrite && m4_blend_pool_ok);
-        bool blend_pool_ok = kEnableNaniteBlend && (pass_msaa == 1u || m4_blend_pool_ok) && pers_mega && batchable_blend &&
+        bool blend_pool_ok = kEnableNaniteBlend && !scb->layered_stack_in_draw && (pass_msaa == 1u || m4_blend_pool_ok) && pers_mega && batchable_blend &&
                              (!eff_stest || !stn_writes || m4_blend_pool_ok) &&
                              (!(!is_indirect && total_tris >= 512u) || m4_blend_pool_ok) &&
                              (kEnableNaniteIndBlend || !(eff_dtest && (is_indirect || total_tris >= 32u)) || dw_m4_blend_ok || (m4_blend_pool_ok && !eff_dwrite)) &&
@@ -2809,7 +2821,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
         }
         bool ro_dop_ok = (!eff_dtest || dep_img == nullptr || depth_ordered_op ||
                           eff_dop == VK_COMPARE_OP_ALWAYS || eff_dop == VK_COMPARE_OP_EQUAL);
-        bool ro_painter_pool_ok = kEnableRoPainter && kEnableNaniteBlend && pass_msaa == 1u && pers_mega && !any_blend && !batchable_blend &&
+        bool ro_painter_pool_ok = kEnableRoPainter && kEnableNaniteBlend && !scb->layered_stack_in_draw && pass_msaa == 1u && pers_mega && !any_blend && !batchable_blend &&
                                   !eff_dwrite && ro_dop_ok && !eff_stest && !pipe->fs_has_discard && !eff_no_fs &&
                                   !pipe->logic_op_enable && ro_wm_sig != 0u &&
                                   pipe->fs_comp_pipe != VK_NULL_HANDLE && !dev->rast.hiz_update_ds.empty() && b_max_mats >= 2u;
@@ -3027,7 +3039,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
             B.has_col_rt = !occ_direct_ok && any_col_rt;
             B.fs_owner_pipe = (occ_direct_ok || eff_no_fs) ? nullptr : pipe;
             B.W = W; B.H = H; B.tx = tx; B.ty = ty;
-            B.vert_stride_vec4 = pipe->vert_stride_vec4;
+            B.vert_stride_vec4 = eff_vstride;
             B.fs_slot = slot;
             B.stn_front_cfg = stn_fc_packed;
             B.stn_back_cfg  = stn_bc_packed;
@@ -3068,7 +3080,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
             if (B.draws.capacity() < 16u) B.draws.reserve(16u);
         }
         if (is_indirect && !B.is_indirect) B.is_indirect = true;
-        if (pipe->vert_stride_vec4 > B.vert_stride_vec4) B.vert_stride_vec4 = pipe->vert_stride_vec4;
+        if (eff_vstride > B.vert_stride_vec4) B.vert_stride_vec4 = eff_vstride;
         uint32_t cv_base = B.is_indirect ? 0u : B.accum_verts;
         uint32_t ts_base = B.is_indirect ? 0u : B.accum_tris;
         if (cv_base != 0u) vs_ubo->clip_vert_base = cv_base;
@@ -3090,6 +3102,13 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
         bd.bin_rflags = rflags;
         bd.bin_rflags2 = rflags2;
         bd.min_db = eff_min_db; bd.max_db = eff_max_db;
+        if (scb->layered_stack_in_draw && gs_bypass_layer) {
+            bd.bin_rflags2 = (rflags2 & ~SM_BIN_F2_DEPTH_BOUNDS_EN) | SM_BIN_F2_LAYER_FROM_ATTR;
+            const uint32_t lh_lc = 0x3F000000u | (scb->layered_stack_h & 0x3FFFu) | ((scb->layered_stack_lc & 0x1FFu) << 14u);
+            const uint32_t lf    = 0x3F000000u | (uint32_t)pipe->gs_layer_in_loc | (((uint32_t)pipe->gs_layer_in_comp & 3u) << 8u);
+            memcpy(&bd.min_db, &lh_lc, 4u);
+            memcpy(&bd.max_db, &lf, 4u);
+        }
         bd.clip_cull_slot = 0u;
         bd.vs_pipe = pipe->vs_comp_pipe;
         bd.vs_layout = pipe->vs_canon_layout ? pipe->vs_canon_layout : pipe->layout->sm_vs_layout;
@@ -3120,7 +3139,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
         bd.vs_owner_pipe       = pipe;
         bd.vs_pl = pipe->layout;
         bd.vs_run_key = sm_compute_vs_run_key(bd, scb->batch_push_pool.empty() ? nullptr : scb->batch_push_pool.data());
-        bd.vp = vp; bd.sc_x0 = sc_x0; bd.sc_y0 = sc_y0; bd.sc_x1 = sc_x1; bd.sc_y1 = sc_y1;
+        bd.vp = vp; bd.sc_x0 = sc_x0; bd.sc_y0 = bin_sc_y0; bd.sc_x1 = sc_x1; bd.sc_y1 = bin_sc_y1;
         bd.dbias_const = eff_dbias_const; bd.dbias_slope = eff_dbias_slope;
         bd.dbias_clamp = eff_dbias_clamp; bd.line_width = eff_line_width;
         uint32_t idx_tc = indexed ? (scb->idx_type == VK_INDEX_TYPE_UINT16 ? 1u : (scb->idx_type == VK_INDEX_TYPE_UINT8_EXT ? 3u : 2u)) : 0u;

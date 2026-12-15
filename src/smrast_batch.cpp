@@ -2399,13 +2399,13 @@ static bool sm_wave_prep_fip_one(SmCommandBuffer* scb, SmDrawBatch& B, SmWaveSta
         uint32_t topo = (di.bin_rflags >> 8u) & 7u;
         if (dpx_bin_ok && (topo > 2u || (di.bin_rflags & (65536u | 131072u)) != 0u ||
                            (di.bin_rflags & 1572864u) == 1572864u ||
-                           (di.bin_rflags2 & (8u | 16u | 131072u | 262144u)) != 0u)) dpx_bin_ok = false;
+                           (di.bin_rflags2 & (8u | 16u | 131072u | 262144u | SM_BIN_F2_LAYER_FROM_ATTR)) != 0u)) dpx_bin_ok = false;
         if (uber_ok && (topo > 2u || (di.bin_rflags & (65536u | 131072u)) != 0u ||
                         (di.bin_rflags & 1572864u) == 1572864u ||
                         ((di.bin_rflags2 >> 5u) & 0xFu) != 0u || ((di.bin_rflags2 >> 19u) & 7u) != 0u ||
-                        (di.bin_rflags2 & 131072u) != 0u)) uber_ok = false;
+                        (di.bin_rflags2 & (131072u | SM_BIN_F2_LAYER_FROM_ATTR)) != 0u)) uber_ok = false;
         if (all_dd_ok && ((di.bin_rflags & 8u) == 0u || ((di.bin_rflags >> 4u) & 7u) != fine_dop ||
-                          (di.bin_rflags2 & (1u | 2048u)) != 0u)) all_dd_ok = false;
+                          (di.bin_rflags2 & (1u | 2048u | SM_BIN_F2_LAYER_FROM_ATTR)) != 0u)) all_dd_ok = false;
     }
     static const bool kNoDirectDepthCurast = (sm_config().no_direct_depth_curast);
     bool can_fuse_dep = (!batch_has_fs && B.eff_dwrite && B.dep_img != nullptr &&
@@ -3019,11 +3019,11 @@ static bool sm_wave_prep_fip_nanite(SmCommandBuffer* scb, const std::vector<SmDr
         uint32_t topo = (di.bin_rflags >> 8u) & 7u;
         if (nanite_dpx_bin_ok && (topo > 2u || (di.bin_rflags & (65536u | 131072u)) != 0u ||
                                   (di.bin_rflags & 1572864u) == 1572864u ||
-                                  (di.bin_rflags2 & (8u | 16u | 131072u | 262144u)) != 0u)) nanite_dpx_bin_ok = false;
+                                  (di.bin_rflags2 & (8u | 16u | 131072u | 262144u | SM_BIN_F2_LAYER_FROM_ATTR)) != 0u)) nanite_dpx_bin_ok = false;
         if (nanite_uber_ok && (topo > 2u || (di.bin_rflags & (65536u | 131072u)) != 0u ||
                                (di.bin_rflags & 1572864u) == 1572864u ||
                                ((di.bin_rflags2 >> 5u) & 0xFu) != 0u || ((di.bin_rflags2 >> 19u) & 7u) != 0u ||
-                               (di.bin_rflags2 & 131072u) != 0u)) nanite_uber_ok = false;
+                               (di.bin_rflags2 & (131072u | SM_BIN_F2_LAYER_FROM_ATTR)) != 0u)) nanite_uber_ok = false;
     }
     J.is_nanite = true;
     J.is_indirect = any_ind;
@@ -4086,19 +4086,19 @@ void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
             uint32_t topo = (di.bin_rflags >> 8u) & 7u;
             if (dpx_bin_ok) {
                 if (topo > 2u || (di.bin_rflags & (65536u | 131072u)) != 0u ||
-                    (di.bin_rflags2 & (8u | 16u | 131072u | 262144u)) != 0u) {
+                    (di.bin_rflags2 & (8u | 16u | 131072u | 262144u | SM_BIN_F2_LAYER_FROM_ATTR)) != 0u) {
                     dpx_bin_ok = false;
                 }
             }
             if (uber_draws_ok) {
                 if (topo > 2u || (di.bin_rflags & (65536u | 131072u)) != 0u ||
                     ((di.bin_rflags2 >> 5u) & 0xFu) != 0u || ((di.bin_rflags2 >> 19u) & 7u) != 0u ||
-                    (di.bin_rflags2 & 131072u) != 0u) {
+                    (di.bin_rflags2 & (131072u | SM_BIN_F2_LAYER_FROM_ATTR)) != 0u) {
                     uber_draws_ok = false;
                 }
             }
             if (all_dd_ok && ((di.bin_rflags & 8u) == 0u || ((di.bin_rflags >> 4u) & 7u) != fine_dop ||
-                              (di.bin_rflags2 & (1u | 2048u)) != 0u)) all_dd_ok = false;
+                              (di.bin_rflags2 & (1u | 2048u | SM_BIN_F2_LAYER_FROM_ATTR)) != 0u)) all_dd_ok = false;
         }
         static const bool kNoDirectDepthCurastM = (sm_config().no_direct_depth_curast);
         occ_small_coop = (B.is_occ_direct && !B.is_indirect && uni_state && B.accum_tris > 0u && B.accum_tris <= 128u &&
@@ -5040,14 +5040,14 @@ static void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmD
         uint32_t topo = (di.bin_rflags >> 8u) & 7u;
         if (nanite_dpx_bin_ok) {
             if (topo > 2u || (di.bin_rflags & (65536u | 131072u)) != 0u ||
-                (di.bin_rflags2 & (8u | 16u | 131072u | 262144u)) != 0u) {
+                (di.bin_rflags2 & (8u | 16u | 131072u | 262144u | SM_BIN_F2_LAYER_FROM_ATTR)) != 0u) {
                 nanite_dpx_bin_ok = false;
             }
         }
         if (nanite_uber_ok) {
             if (topo > 2u || (di.bin_rflags & (65536u | 131072u)) != 0u ||
                 ((di.bin_rflags2 >> 5u) & 0xFu) != 0u || ((di.bin_rflags2 >> 19u) & 7u) != 0u ||
-                (di.bin_rflags2 & 131072u) != 0u) {
+                (di.bin_rflags2 & (131072u | SM_BIN_F2_LAYER_FROM_ATTR)) != 0u) {
                 nanite_uber_ok = false;
             }
         }
