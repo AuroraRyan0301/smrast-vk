@@ -562,7 +562,8 @@ dep_img != nullptr && !eff_db_en && fq_ro_stest_ok &&
     bool blend_m4_elig = (any_blend && !fused_quad_elig && !direct_2d && !wave_a2_m4 &&
                           !poly_non_fill && !use_late_z && !occ_active && !eff_no_fs && pipe->fs_comp_pipe != nullptr &&
                           !pipe->is_null_fs_stencil && (is_indirect || use_emit || gs_bypass_layer || total_tris > 2u));
-    bool batchable_blend_elig = (kBatchBlendPeel && blend_m4_elig && !use_emit && !scb->layered_stack_in_draw && !pipe->logic_op_enable &&
+    const bool lay_batch_ok = (!scb->layered_stack_in_draw || (gs_bypass_layer && !is_indirect && !use_emit && !eff_db_en));
+    bool batchable_blend_elig = (kBatchBlendPeel && blend_m4_elig && !use_emit && lay_batch_ok && !pipe->logic_op_enable &&
                                  stencil_batch_ok && !needs_stencil_dfail && !do_xfb && !eff_rast_discard &&
                                  !pipe->fs_writes_depth && !scb->cond_render_active &&
                                  (is_indirect || total_tris < max_batch_tris) && dyn_off_fit && !has_push_desc);
@@ -579,7 +580,7 @@ dep_img != nullptr && !eff_db_en && fq_ro_stest_ok &&
     disp_in.equal_prepass_op    = equal_prepass_op;
     disp_in.batchable_blend     = batchable_blend_elig;
     disp_in.use_late_z          = use_late_z;
-    disp_in.use_emit            = use_emit || scb->layered_stack_in_draw;
+    disp_in.use_emit            = use_emit || !lay_batch_ok;
     disp_in.poly_non_fill       = poly_non_fill;
     disp_in.do_xfb              = do_xfb;
     disp_in.rast_discard        = eff_rast_discard;
@@ -613,7 +614,7 @@ dep_img != nullptr && !eff_db_en && fq_ro_stest_ok &&
     }
 
     if (!disp.allow_hiz_cull || pass_msaa > 1u || eff_drect_en || wave_a2_m4) { can_use_hiz = false; use_prebin_hiz = false; }
-    can_batch = disp.allow_mega_batch && !use_prim_bin && !wave_a1_no_fast && !scb->layered_stack_in_draw;
+    can_batch = disp.allow_mega_batch && !use_prim_bin && !wave_a1_no_fast && lay_batch_ok;
     fused_quad = disp.allow_fused_quad && fused_quad_elig && !can_batch && !wave_a1_no_fast;
     static const bool kNoVsFsQuadFuse = (sm_config().no_vsfs_quad);
     bool vsfs_quad_elig = (!kNoVsFsQuadFuse && dev->has_bda && fused_quad && !occ_active && !use_emit && instance_count == 1u &&
@@ -1062,7 +1063,12 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
                 scb->cur_view_index = 0u;
                 sm_execute_draw_core(scb, vert_or_idx_count, instance_count, first_vert_or_idx, vertex_offset, first_instance,
                                      indexed, indirect_buf, indirect_offset, count_buf, count_offset, draw_idx, mesh_args);
-                sm_flush_draw_batch(scb);
+                // Keep gs_bypass_layer single-FS batch open across consecutive layered_stack draws;
+                // sm_flush_layered_stack() flushes the batch before syncing and restoring attach_buf.
+                if (!scb->layered_stack_active || (scb->batch.active && !scb->batch.draws.empty() &&
+                    (scb->batch.draws[0].bin_rflags2 & SM_BIN_F2_LAYER_FROM_ATTR) == 0u)) {
+                    sm_flush_draw_batch(scb);
+                }
                 scb->layered_stack_in_draw = false;
                 scb->cur_view_index = saved_view;
                 return;

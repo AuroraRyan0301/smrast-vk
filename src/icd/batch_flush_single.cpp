@@ -480,11 +480,11 @@ bool sm_wave_prep_fip_nanite(SmCommandBuffer* scb, const std::vector<SmDrawBatch
         uint32_t topo = (di.bin_rflags >> 8u) & 7u;
         if (nanite_dpx_bin_ok && (topo > 2u || (di.bin_rflags & (65536u | 131072u)) != 0u ||
                                   (di.bin_rflags & 1572864u) == 1572864u ||
-                                  (di.bin_rflags2 & (8u | 16u | 131072u | 262144u)) != 0u)) nanite_dpx_bin_ok = false;
+                                  (di.bin_rflags2 & (8u | 16u | 131072u | 262144u | SM_BIN_F2_LAYER_FROM_ATTR)) != 0u)) nanite_dpx_bin_ok = false;
         if (nanite_uber_ok && (topo > 2u || (di.bin_rflags & (65536u | 131072u)) != 0u ||
                                (di.bin_rflags & 1572864u) == 1572864u ||
                                ((di.bin_rflags2 >> 5u) & 0xFu) != 0u || ((di.bin_rflags2 >> 19u) & 7u) != 0u ||
-                               (di.bin_rflags2 & 131072u) != 0u)) nanite_uber_ok = false;
+                               (di.bin_rflags2 & (131072u | SM_BIN_F2_LAYER_FROM_ATTR)) != 0u)) nanite_uber_ok = false;
     }
     J.is_nanite = true;
     J.is_indirect = any_ind;

@@ -177,7 +177,7 @@ bool DrawCoreCtx::prepare_ubos() {
     const bool stn_writes_pre = eff_stest && dep_img && dep_img->has_stencil && (stn_can_write(eff_sf) || stn_can_write(eff_sb));
     const bool stn_reorder_ok_pre = !eff_stest || !stn_writes_pre ||
                                     (stencil_batch_ok && eff_sf.compareOp == VK_COMPARE_OP_ALWAYS && eff_sb.compareOp == VK_COMPARE_OP_ALWAYS);
-    const bool reorder_ok_pre = can_batch && pass_msaa == 1u && kEnableRpReorderPre && pers_mega_pre && !batchable_blend && stn_reorder_ok_pre &&
+    const bool reorder_ok_pre = can_batch && !scb->layered_stack_in_draw && pass_msaa == 1u && kEnableRpReorderPre && pers_mega_pre && !batchable_blend && stn_reorder_ok_pre &&
                                 ((eff_dwrite && depth_ordered_op) || equal_prepass_op);
     pkey_pre = 1469598103934665603ULL;
     if (reorder_ok_pre) {
