@@ -106,6 +106,9 @@ constexpr uint32_t SM_FINE_F2_SP_OVF_SEL_BIT3     = 1u << 24;  // 0x01000000u (o
 constexpr uint32_t SM_FINE_F2_SP_DEPTH_ATOMIC     = 1u << 25;  // 0x02000000u (atomic depth continuation / adep)
 constexpr uint32_t SM_FINE_F2_RO_PAINTER_OCC_ONE  = 1u << 26;  // 0x04000000u (ro_painter in mode 0 / occ_single_q in mode 7)
 constexpr uint32_t SM_FINE_F2_ZVIS_ONLY           = 1u << 27;  // 0x08000000u (Hopper zvis fast-path bit)
+constexpr uint32_t SM_FINE_F2_OCC_MULTI_Q         = 1u << 27;  // 0x08000000u (mode 7 only: CTA-local SMEM reduction for K<=512 queries)
+constexpr uint32_t SM_FINE_F2_OCC_NQ_SHIFT        = 16u;       // bits 16..25 (mode 7 only: query draw count K, 1..512)
+constexpr uint32_t SM_FINE_F2_OCC_FIELD_MASK      = 0x0FFF0000u;
 constexpr uint32_t SM_FINE_F2_HOPPER_ZVIS_ADEP    = SM_FINE_F2_ZVIS_ONLY | SM_FINE_F2_SP_DEPTH_ATOMIC; // 0x0A000000u
 
 // ----------------------------------------------------------------------------

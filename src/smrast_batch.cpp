@@ -3158,24 +3158,29 @@ static void sm_batch_emit_occ_direct(SmBatchRasterCtx& ctx) {
     const VkDeviceSize pers_tile_ind_off = ctx.pers_tile_ind_off;
     auto ensure_m_ind_bar = [&]() { ctx.ensure_m_ind_bar(); };
         // Opt 15.2 + Opt 19.1b: Multi-Query Direct Occlusion Count (peel_mode==7, 0 vis_px, 0 FS, 0 HiZ!)
-        // When all K draws share 1 query index, bit 26 (0x04000000u) enables 1-atomic-per-tile workgroup reduction (8x less L2 contention)!
+        // Single-query batches accumulate into s_cta_occ (1 atomic/CTA); multi-query batches (K<=512) accumulate into
+        // s_m7_tmp[0..K-1] (0 extra SMEM; unused in mode 7) and flush once per persistent CTA (78*K atomics vs millions).
         bool occ_single_q = (K >= 1u);
         const uint32_t q0 = (K >= 1u) ? B.draws[0].occ_query_idx : 0u;
         for (uint32_t i = 1u; i < K && occ_single_q; ++i)
             if (B.draws[i].occ_query_idx != q0) occ_single_q = false;
+        const bool occ_multi_q = (!occ_single_q && K >= 2u && K <= 512u);
         if (scb->cb_xfer_for_comp) emit_xfer_to_compute_barrier(scb);
         uint32_t ws_f2 = sm_fine_ws_flags2(pers_fine, SM_DC_WS_FINE_0, SM_DC_WS_BASE);
+        uint32_t occ_f2 = occ_single_q
+            ? SM_FINE_F2_RO_PAINTER_OCC_ONE
+            : (occ_multi_q ? (SM_FINE_F2_OCC_MULTI_Q | ((K & 0x3FFu) << SM_FINE_F2_OCC_NQ_SHIFT)) : 0u);
         SmFinePC fpc = { B.W, B.H, B.tx, b_max_tpt, B.fine_rflags, B.ty,
                          7u, 0u, B.min_db, B.max_db,
-                         B.fine_rflags2 | ws_f2 | (occ_single_q ? SM_FINE_F2_RO_PAINTER_OCC_ONE : 0u), cap_tiles,
+                         (B.fine_rflags2 & ~SM_FINE_F2_OCC_FIELD_MASK) | ws_f2 | occ_f2, cap_tiles,
                          B.stn_front_cfg, B.stn_back_cfg, B.stn_refs, B.eff_stest ? 1u : 0u };
         {
             SmXrayGpuScope _xg_fn(sub_cb, 7, "  -> Occ.Fine(K=%u st=%d)", K, (int)B.eff_stest);
             dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pipe);
             dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pl, 0, 1, &B.fine_ds, 0, nullptr);
             dev->fn.CmdPushConstants(scb->real_cb, dev->rast.fine_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
-            if (occ_single_q && pers_fine) {
-                // Opt 20.2: 1 persistent CTA per SM (78 CTAs on H20) -> 78 global atomics TOTAL vs 28,800 (3.58ms -> 0.04ms)!
+            if ((occ_single_q || occ_multi_q) && pers_fine) {
+                // 1 persistent CTA per SM -> <= sm_count * K global atomics total instead of per-warp/tri/tile L2 contention.
                 uint32_t occ_wgs = std::min<uint32_t>(dev->hopper.sm_count ? dev->hopper.sm_count : 78u,
                                                       std::max<uint32_t>(1u, B.tx * B.ty));
                 dev->fn.CmdDispatch(scb->real_cb, occ_wgs, 1, 1);
@@ -3777,7 +3782,7 @@ void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
     // --- PASS 0 / 0.5 / 0.75: v1.7 Hopper Single-Launch Fused Reset + BDA IndPrep + redux.sync IdxScan ---
     static const bool kXraySubM = (sm_config().xray_sub);
     static const bool kM5XrayM  = (sm_config().m5_xray);
-    SmCommandBuffer* sub_cb = (kXraySubM && (K >= 100u || B.is_blend_peel || (kM5XrayM && K >= 10u))) ? scb : nullptr;
+    SmCommandBuffer* sub_cb = (kXraySubM && (K >= 100u || B.is_blend_peel || B.is_occ_direct || (kM5XrayM && K >= 10u))) ? scb : nullptr;
     bool hopper_fip_done = false;
     if (can_hopper_fip && (B.is_indirect || use_mega_idx_reuse)) {
         uint32_t fip_flags = (use_mega_idx_reuse ? 1u : 0u) |

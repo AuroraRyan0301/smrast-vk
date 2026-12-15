@@ -4096,7 +4096,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             // Wave 3D-1/3I: Quad-Synchronized Mode 4 + PF 2x MSAA (tid < 64) + 1-pass trivial gl_FragDepth!
             ss << "                if ((SM_M4_MSAA != 2u || tid < 64u) && (sm_fb_sub[fb_sub][0] | sm_fb_sub[fb_sub][1]) != 0u) {\n";
         const bool kNoM4QBatch = sm_config().m4_no_qbatch;
-        const bool m4_quad_batch = (!fs_needs_quad_helpers || (!kNoM4QBatch && body.size() < 32000u));
+        const bool m4_quad_batch = (!fs_needs_quad_helpers || !kNoM4QBatch);
         static const bool kPipeStatsGen = (sm_config().pipe_stats);
         if (kPipeStatsGen) {
             fprintf(stderr, "[SmPipeStats] FS_M4_GEN body=%zu qh=%d qbatch=%d bl=%d dw=%d st=%d\n",

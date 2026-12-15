@@ -3789,7 +3789,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
 
         {
             static const bool kXraySubS = (sm_config().xray_sub);
-            SmXrayGpuScope _xg_bin((g_sm_fault_trace_en || direct_2d || is_indirect || (kXraySubS && ((W == 64u && H == 64u && total_tris >= 1000u) || (W == 1280u && total_tris == 7200u)))) ? scb : nullptr, 7, "  -> Bin(tris=%u ind=%d d2d=%d)", total_tris, (int)bin_is_ind, (int)direct_2d);
+            SmXrayGpuScope _xg_bin((g_sm_fault_trace_en || direct_2d || is_indirect || (kXraySubS && (use_mode4 || use_emit || total_tris >= 1000u || W >= 4096u))) ? scb : nullptr, 7, "  -> Bin(tris=%u ind=%d d2d=%d)", total_tris, (int)bin_is_ind, (int)direct_2d);
             uint64_t sb_dep_bda = dep_img ? dep_img->attach_bda : dev->rast.dummy_buf_bda;
             uint64_t sb_hiz_bda = (dep_img && dep_img->hiz_bda) ? dep_img->hiz_bda : dev->rast.dummy_buf_bda;
             uint32_t sb_ctas = bin_is_ind
@@ -3997,12 +3997,14 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
                     }
                 }
             } else if (m4_direct_ok) {
-                SmXrayGpuScope _xg_m4(g_sm_fault_trace_en ? scb : nullptr, 7, "  -> M4Dir(t=%u bl=%d fsd=%d)",
+                static const bool kXraySubM4 = (sm_config().xray_sub);
+                SmXrayGpuScope _xg_m4((g_sm_fault_trace_en || kXraySubM4) ? scb : nullptr, 7, "  -> M4Dir(t=%u bl=%d fsd=%d)",
                                       total_tris, (int)any_blend, (int)pipe->fs_has_discard);
                 dev->fn.CmdDispatch(scb->real_cb, tx * ty, 1u, 1u);
                 emit_pure_compute_barrier(scb);
             } else {
-                SmXrayGpuScope _xg_m4(g_sm_fault_trace_en ? scb : nullptr, 7, "  -> M4Fused(t=%u bl=%d fsd=%d)",
+                static const bool kXraySubM4f = (sm_config().xray_sub);
+                SmXrayGpuScope _xg_m4((g_sm_fault_trace_en || kXraySubM4f) ? scb : nullptr, 7, "  -> M4Fused(t=%u bl=%d fsd=%d)",
                                       total_tris, (int)any_blend, (int)pipe->fs_has_discard);
                 ensure_s_ind_bar();
                 dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, 32u);
