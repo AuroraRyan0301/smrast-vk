@@ -1463,6 +1463,12 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
         sm_ensure_geom_capacity(dev, req_v, req_t, rslot);
         scb->last_vs_ds = VK_NULL_HANDLE;
     }
+    if (use_emit && (dev->rast.cap_gs_verts < 1500000u || dev->rast.gs_vert_buf == VK_NULL_HANDLE)) {
+        if (!sm_ensure_gs_capacity(dev, 1500000u)) {
+            fprintf(stderr, "[SmRast] WARN: sm_ensure_gs_capacity(1500000) failed (cap=%u); TES/GS/Mesh output may clamp\n",
+                    dev->rast.cap_gs_verts);
+        }
+    }
     const uint32_t cap_tiles = S.tiles_x * S.tiles_y;
     if (!can_batch && !(is_light_mark || is_light_shade_cand) && !scb->wave_rt_jobs.empty()) {
         sm_wave_flush_if_rt_overlap(scb, dep_img, col_imgs,

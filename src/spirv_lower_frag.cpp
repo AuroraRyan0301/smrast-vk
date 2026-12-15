@@ -3696,12 +3696,15 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "                uint wv = m4_mat_filt ? (raw & 0x00FFFFFFu) : raw;\n";
         ss << "                lmn = min(lmn, wv); lmx = max(lmx, wv);\n";
         ss << "            }\n";
-        ss << "            uint wmn_u = subgroupMin(lmn), wmx_u = subgroupMax(lmx);\n";
+        // Use direct shared-memory atomics instead of uint subgroupMin/Max (OpGroupNonUniformUMin/UMax):
+        // on Ampere sm_86 (driver 595.91.07), integer REDUX.SYNC.{MIN,MAX} miscompiles in fb_multi_win even
+        // with explicit barrier() before it, causing non-deterministic window drops (Bug #2, Case 5 0/10 -> 20/20).
         ss << "            if (tid == 0u) { sm_fb_wmin = 0xFFFFFFFFu; sm_fb_wmax = 0u; }\n";
         ss << "            barrier();\n";
-        ss << "            if (subgroupElect()) { atomicMin(sm_fb_wmin, wmn_u); atomicMax(sm_fb_wmax, wmx_u); }\n";
+        ss << "            if (lmn <= lmx) { atomicMin(sm_fb_wmin, lmn); atomicMax(sm_fb_wmax, lmx); }\n";
         ss << "            barrier();\n";
         ss << "            fb_win_lo = sm_fb_wmin; fb_win_max = sm_fb_wmax;\n";
+        ss << "            barrier();\n";
         ss << "        }\n";
         ss << "        uint fb_base_start = fb_yslice ? (gl_WorkGroupID.y * 64u) : 0u;\n";
         ss << "        uint fb_base_step  = fb_yslice ? (gl_NumWorkGroups.y * 64u) : 64u;\n";
@@ -3721,8 +3724,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "                    uint wv = m4_mat_filt ? (raw & 0x00FFFFFFu) : raw;\n";
         ss << "                    if (wv >= fb_win_lo) lc++;\n";
         ss << "                }\n";
-        ss << "                uint wc = subgroupAdd(lc);\n";
-        ss << "                if (subgroupElect() && wc > 0u) atomicAdd(sm_fb_wcnt, wc);\n";
+        ss << "                if (lc > 0u) atomicAdd(sm_fb_wcnt, lc);\n";
         ss << "                barrier();\n";
         ss << "                uint _wc_rem = sm_fb_wcnt;\n";
         ss << "                barrier();\n";

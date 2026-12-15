@@ -554,7 +554,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateInstance(
 
         // When Nsight Systems traces Vulkan GPU workloads, NSYS_VK_vkCreateDevice treats vendorID 0x10DE
         // as a native libnvidia-eglcore VkDevice and hands our SmDevice* to NvEglDevtoolsQuery (SIGSEGV).
-        if (spd->props.vendorID == 0x10DEu && dlsym(RTLD_DEFAULT, "NSYS_VK_vkCreateDevice") != nullptr) {
+        // Nsight Systems 2025.6+ preloads libToolsInjectionProxy64.so and dlopens the Vulkan layer with
+        // RTLD_LOCAL, so dlsym(RTLD_DEFAULT, ...) returns nullptr; also check the injection env variables.
+        auto nsys_vk_active = []() -> bool {
+            if (dlsym(RTLD_DEFAULT, "NSYS_VK_vkCreateDevice") != nullptr) return true;
+            if (const char* layers = std::getenv("VK_INSTANCE_LAYERS")) {
+                if (std::strstr(layers, "VK_LAYER_NV_nsight-sys") != nullptr) return true;
+            }
+            if (const char* proxy = std::getenv("QUADD_INJECTION_PROXY")) {
+                if (std::strstr(proxy, "Vulkan") != nullptr) return true;
+            }
+            return false;
+        };
+        if (spd->props.vendorID == 0x10DEu && nsys_vk_active()) {
             spd->props.vendorID = 0x10006u;
         }
         char new_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];

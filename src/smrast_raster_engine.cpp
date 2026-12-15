@@ -345,6 +345,36 @@ bool sm_ensure_geom_capacity(SmDevice* dev, uint32_t need_verts, uint32_t need_t
     return true;
 }
 
+bool sm_ensure_gs_capacity(SmDevice* dev, uint32_t need_verts) {
+    std::lock_guard<std::recursive_mutex> rlk(dev->res_mtx);
+    auto& R = dev->rast;
+    if (need_verts <= R.cap_gs_verts && R.gs_vert_buf != VK_NULL_HANDLE) return true;
+    const uint32_t nv = std::min(SM_MAX_VERTS_PER_DRAW, std::max(need_verts, R.cap_gs_verts * 2u));
+    const VkBufferUsageFlags ssbo_u = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    VkBuffer new_buf = VK_NULL_HANDLE;
+    VkDeviceMemory new_mem = VK_NULL_HANDLE;
+    uint64_t new_bda = 0;
+    // create_buf automatically falls back to HOST_VISIBLE|HOST_COHERENT when DEVICE_LOCAL is exhausted (e.g. 4 GB GPUs).
+    if (!create_buf(dev, (VkDeviceSize)nv * SM_VERT_STRIDE_VEC4 * 16, ssbo_u,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, new_buf, new_mem, nullptr, 0, &new_bda)) return false;
+    {
+        std::lock_guard<std::mutex> dlk(dev->mtx);
+        if (R.gs_vert_buf) {
+            R.retired_bufs.push_back({R.gs_vert_buf, R.gs_vert_mem});
+        }
+        R.gs_vert_buf = new_buf;
+        R.gs_vert_mem = new_mem;
+        R.gs_vert_bda = new_bda;
+        R.cap_gs_verts = nv;
+        {
+            std::unique_lock<std::shared_mutex> clk(R.ds_pool_mtx);
+            R.bin_ds_cache.clear(); R.fs_ds_cache.clear(); R.gs_ds_cache.clear(); R.dep_ds_cache.clear();
+            R.ds_cache_gen.fetch_add(1, std::memory_order_release);
+        }
+    }
+    return true;
+}
+
 extern void sm_dump_pipe_stats(SmDevice* dev, VkPipeline pipe, const char* tag, uint32_t seq_id, uint32_t mode, const char* name = nullptr);
 
 static VkPipeline make_internal_pipe(SmDevice* dev, const char* spv_path, VkPipelineLayout pl) {
@@ -380,6 +410,22 @@ static uint64_t sm_query_device_vram(SmDevice* dev) {
         }
     }
     return dev_vram;
+}
+
+static uint64_t sm_query_rebar_heap_bytes(SmDevice* dev) {
+    uint64_t rebar_bytes = 0;
+    if (dev && dev->pd) {
+        const auto& mp = dev->pd->mem_props;
+        const VkMemoryPropertyFlags both = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+        for (uint32_t mt = 0; mt < mp.memoryTypeCount; ++mt) {
+            if ((mp.memoryTypes[mt].propertyFlags & both) == both) {
+                const uint32_t hi = mp.memoryTypes[mt].heapIndex;
+                if (hi < mp.memoryHeapCount)
+                    rebar_bytes = std::max<uint64_t>(rebar_bytes, mp.memoryHeaps[hi].size);
+            }
+        }
+    }
+    return rebar_bytes;
 }
 
 static void sm_init_raster_dsls(SmDevice* dev) {
@@ -559,7 +605,9 @@ static bool sm_init_raster_buffers(SmDevice* dev) {
     if (!sm_ensure_geom_capacity(dev, low_vram_gpu ? 1048576u : 4000000u, low_vram_gpu ? 524288u : 1800000u, 0u)) return false;
 
     VkBufferUsageFlags ssbo_u = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    R.cap_gs_verts = (dev_vram >= (24ULL << 30)) ? 3000000u : (low_vram_gpu ? 262144u : 1500000u);
+    // On <8 GiB GPUs, allocate a minimal 1 MiB placeholder and grow lazily to 1.5M on first TES/GS/Mesh draw
+    // so non-emit games save ~63 MiB VRAM while tessellation draws do not silently clamp at 21,845 tris.
+    R.cap_gs_verts = (dev_vram >= (24ULL << 30)) ? 3000000u : (low_vram_gpu ? 4096u : 1500000u);
     if (!create_buf(dev, (VkDeviceSize)R.cap_gs_verts * SM_VERT_STRIDE_VEC4 * 16, ssbo_u,
                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, R.gs_vert_buf, R.gs_vert_mem, nullptr, 0, &R.gs_vert_bda)) return false;
     R.cap_tess_patch_vec4 = 2097152u; // 32 MB intermediate TCS -> TES patch storage on H20 HBM3
@@ -572,7 +620,10 @@ static bool sm_init_raster_buffers(SmDevice* dev) {
     if (!create_buf(dev, 65536, ssbo_u | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | (dev->has_bda ? (VkBufferUsageFlags)VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : (VkBufferUsageFlags)0u),
                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, R.dummy_buf, R.dummy_mem)) return false;
     VkMemoryPropertyFlags hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    VkMemoryPropertyFlags hv_rebar = (!sm_config().no_rebar && !low_vram_gpu)
+    // Require >= 1 GiB DEVICE_LOCAL|HOST_VISIBLE heap before placing internal UBO/meta rings (~300+ MiB) there;
+    // on legacy 256 MiB BAR1 systems, internal rings starve app mti=4 capture-replay BDA allocations.
+    const bool has_rebar = (sm_query_rebar_heap_bytes(dev) >= (1ULL << 30));
+    VkMemoryPropertyFlags hv_rebar = (!sm_config().no_rebar && !low_vram_gpu && has_rebar)
                                      ? (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | hv) : hv;
     if (dev->has_bda && dev->fn.GetBufferDeviceAddress) {
         // Reallocate dummy_buf (64KB zeroed) with DEVICE_ADDRESS_BIT memory flag so null BDA UBO pointers safely read zeroes!
@@ -1199,6 +1250,9 @@ void sm_destroy_raster_engine(SmDevice* dev) {
         dbuf(S.vis_buf, S.vis_mem);
         dbuf(S.ind_disp_buf, S.ind_disp_mem);
     }
+    dbuf(R.gs_vert_buf, R.gs_vert_mem);
+    R.gs_vert_bda = 0;
+    dbuf(R.tess_patch_buf, R.tess_patch_mem);
     dbuf(R.mesh_task_buf, R.mesh_task_mem);
     R.mesh_task_bda = 0;
     dbuf(R.blit_scratch_buf, R.blit_scratch_mem);
