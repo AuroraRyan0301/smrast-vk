@@ -5076,3 +5076,331 @@ TEST_CASE("BdaRelocator copy_and_relocate_bda_bytes write-only equivalence") {
     CHECK(empty_rel.copy_and_relocate_bda_bytes(eout.data(), inp.data(), inp.size()) == 0ull);
     CHECK(eout == inp);
 }
+
+// ============================================================================
+// 19. sm_fold_nan_minmax & sm_detect_passthrough_layer_gs
+// ============================================================================
+namespace {
+
+bool run_spirv_val_if_present(const std::vector<uint32_t>& spv) {
+    static const int have_val = (std::system("command -v spirv-val >/dev/null 2>&1") == 0) ? 1 : 0;
+    if (!have_val) return true;
+    char tmpl[] = "/tmp/smrast_ut_sval_XXXXXX";
+    char* td = mkdtemp(tmpl);
+    if (!td) return false;
+    const std::string p = std::string(td) + "/m.spv";
+    FILE* f = std::fopen(p.c_str(), "wb");
+    if (!f) { rmdir(td); return false; }
+    std::fwrite(spv.data(), 4, spv.size(), f);
+    std::fclose(f);
+    const std::string cmd = "spirv-val --target-env vulkan1.3 \"" + p + "\"";
+    const int rc = std::system(cmd.c_str());
+    std::remove(p.c_str());
+    rmdir(td);
+    return rc == 0;
+}
+
+uint32_t count_spv_op(const std::vector<uint32_t>& spv, uint32_t target_op) {
+    uint32_t n = 0;
+    for (size_t p = 5; p < spv.size(); ) {
+        uint32_t wc = spv[p] >> 16, op = spv[p] & 0xFFFFu;
+        if (wc == 0 || p + wc > spv.size()) break;
+        if (op == target_op) n++;
+        p += wc;
+    }
+    return n;
+}
+
+uint32_t count_glsl_ext(const std::vector<uint32_t>& spv, uint32_t ext_op) {
+    uint32_t n = 0;
+    for (size_t p = 5; p < spv.size(); ) {
+        uint32_t wc = spv[p] >> 16, op = spv[p] & 0xFFFFu;
+        if (wc == 0 || p + wc > spv.size()) break;
+        if (op == 12u && wc >= 5u && spv[p + 4] == ext_op) n++;
+        p += wc;
+    }
+    return n;
+}
+
+bool has_decorate(const std::vector<uint32_t>& spv, uint32_t id, uint32_t dec) {
+    for (size_t p = 5; p < spv.size(); ) {
+        uint32_t wc = spv[p] >> 16, op = spv[p] & 0xFFFFu;
+        if (wc == 0 || p + wc > spv.size()) break;
+        if (op == 71u && wc >= 3u && spv[p + 1] == id && spv[p + 2] == dec) return true;
+        p += wc;
+    }
+    return false;
+}
+
+} // namespace
+
+TEST_CASE("sm_fold_nan_minmax: CFG diamond folding and fail-closed gates") {
+    struct Opts {
+        uint32_t ext_op = 37u;      // 37=FMin, 40=FMax
+        uint32_t c_bits = 0x3F000000u; // 0.5f
+        bool chained_saturate = false;
+        bool no_contract = false;
+        bool extra_dec_on_r = false;
+        bool wrong_phi_true = false;
+        bool non_const_rhs = false;
+        bool merge_has_loop = false;
+    };
+    auto build = [](const Opts& o) -> std::vector<uint32_t> {
+        SpvBuilder b;
+        b.words[3] = 96u;
+        b.emit(17, {1u}); // Cap Shader
+        b.emit(11, {1u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu, 0u}); // GLSL.std.450
+        b.emit(14, {0u, 1u}); // Logical GLSL450
+        b.emit(15, {5u, 2u, 0x6E69616Du, 0u, 12u, 13u, 14u}); // GLCompute %2 "main"
+        b.emit(16, {2u, 17u, 1u, 1u, 1u}); // LocalSize 1,1,1
+        if (o.no_contract) b.emit(71, {24u, 42u}); // NoContraction on %r
+        if (o.extra_dec_on_r) b.emit(71, {24u, 1u}); // SpecId (other dec) on %r
+        b.emit(19, {3u});          // void
+        b.emit(33, {4u, 3u});      // void()
+        b.emit(20, {5u});          // bool
+        b.emit(22, {6u, 32u});     // float
+        b.emit(32, {7u, 6u, 6u});  // ptr Private float
+        b.emit(43, {6u, 8u, o.c_bits});     // %c
+        b.emit(43, {6u, 9u, 0x3F800000u});  // %one = 1.0f
+        b.emit(43, {6u, 10u, 0x00000000u}); // %zero = 0.0f
+        b.emit(41, {5u, 11u});     // %true (OpConstantTrue)
+        b.emit(59, {7u, 12u, 6u}); // %pv_in
+        b.emit(59, {7u, 13u, 6u}); // %pv_out
+        b.emit(59, {7u, 14u, 6u}); // %pv_z
+
+        b.emit(54, {3u, 2u, 0u, 4u}); // OpFunction %main
+        b.emit(248, {20u});           // %entry
+        b.emit(61, {6u, 21u, 12u});   // %x = load %pv_in
+        b.emit(61, {6u, 22u, 14u});   // %z = load %pv_z
+        uint32_t rhs = o.non_const_rhs ? 22u : (o.chained_saturate ? 10u : 8u);
+        uint32_t phi_t = o.wrong_phi_true ? 9u : rhs;
+        uint32_t op1 = o.chained_saturate ? 40u : o.ext_op;
+        b.emit(156, {5u, 23u, 21u});  // %nan1 = isnan(%x)
+        b.emit(247, {27u, 0u});       // SelectionMerge %m1
+        b.emit(250, {23u, 25u, 26u}); // BranchConditional %nan1 %t1 %f1
+        b.emit(248, {25u});           // %t1
+        b.emit(249, {27u});           // Branch %m1
+        b.emit(248, {26u});           // %f1
+        b.emit(12, {6u, 24u, 1u, op1, 21u, rhs}); // %r1 = FMin/FMax(%x, rhs)
+        b.emit(249, {27u});           // Branch %m1
+        b.emit(248, {27u});           // %m1
+        b.emit(245, {6u, 28u, 24u, 26u, phi_t, 25u}); // %res1 = Phi
+        uint32_t final_res = 28u;
+        if (o.chained_saturate) {
+            b.emit(156, {5u, 33u, 28u});  // %nan2 = isnan(%res1)
+            b.emit(247, {37u, 0u});       // SelectionMerge %m2
+            b.emit(250, {33u, 35u, 36u});
+            b.emit(248, {35u});
+            b.emit(249, {37u});
+            b.emit(248, {36u});
+            b.emit(12, {6u, 34u, 1u, 37u, 28u, 9u}); // FMin(%res1, 1.0)
+            b.emit(249, {37u});
+            b.emit(248, {37u});
+            b.emit(245, {6u, 38u, 34u, 36u, 9u, 35u}); // %res2
+            final_res = 38u;
+        }
+        if (o.merge_has_loop) {
+            b.emit(246, {41u, 40u, 0u}); // LoopMerge %exit %cont
+            b.emit(249, {40u});
+            b.emit(248, {40u});          // %cont
+            b.emit(250, {11u, 41u, 27u}); // break immediately
+            b.emit(248, {41u});          // %exit
+        }
+        b.emit(62, {13u, final_res});
+        b.emit(253, {});
+        b.emit(56, {});
+        return b.words;
+    };
+
+    SUBCASE("folds FMin -> NMin and is idempotent") {
+        auto spv = build(Opts{});
+        REQUIRE(run_spirv_val_if_present(spv));
+        CHECK(sm_fold_nan_minmax(spv));
+        CHECK_EQ(count_glsl_ext(spv, 79u), 1u); // NMin
+        CHECK_EQ(count_glsl_ext(spv, 37u), 0u);
+        CHECK_EQ(count_spv_op(spv, 247u), 0u);  // SelectionMerge gone
+        CHECK_EQ(count_spv_op(spv, 245u), 0u);  // Phi gone
+        CHECK(run_spirv_val_if_present(spv));
+        CHECK_FALSE(sm_fold_nan_minmax(spv));   // idempotent
+    }
+
+    SUBCASE("folds FMax -> NMax and preserves NoContraction") {
+        Opts o; o.ext_op = 40u; o.no_contract = true;
+        auto spv = build(o);
+        REQUIRE(run_spirv_val_if_present(spv));
+        CHECK(sm_fold_nan_minmax(spv));
+        CHECK_EQ(count_glsl_ext(spv, 80u), 1u); // NMax
+        CHECK(has_decorate(spv, 28u, 42u));
+        CHECK(run_spirv_val_if_present(spv));
+    }
+
+    SUBCASE("folds chained saturate(x) into NMax + NMin") {
+        Opts o; o.chained_saturate = true;
+        auto spv = build(o);
+        REQUIRE(run_spirv_val_if_present(spv));
+        CHECK(sm_fold_nan_minmax(spv));
+        CHECK_EQ(count_glsl_ext(spv, 80u), 1u);
+        CHECK_EQ(count_glsl_ext(spv, 79u), 1u);
+        CHECK_EQ(count_spv_op(spv, 247u), 0u);
+        CHECK(run_spirv_val_if_present(spv));
+    }
+
+    SUBCASE("rejects merge block with extra predecessor (loop back-edge, pred_cnt == 3)") {
+        Opts o; o.merge_has_loop = true;
+        auto spv = build(o);
+        auto orig = spv;
+        CHECK_FALSE(sm_fold_nan_minmax(spv));
+        CHECK(spv == orig);
+    }
+
+    SUBCASE("rejects NaN constant, wrong Phi, non-const rhs, extra decoration, malformed") {
+        { Opts o; o.c_bits = 0x7FC00000u; auto s = build(o); auto orig = s; CHECK_FALSE(sm_fold_nan_minmax(s)); CHECK(s == orig); }
+        { Opts o; o.wrong_phi_true = true; auto s = build(o); auto orig = s; CHECK_FALSE(sm_fold_nan_minmax(s)); CHECK(s == orig); }
+        { Opts o; o.non_const_rhs = true; auto s = build(o); auto orig = s; CHECK_FALSE(sm_fold_nan_minmax(s)); CHECK(s == orig); }
+        { Opts o; o.extra_dec_on_r = true; auto s = build(o); auto orig = s; CHECK_FALSE(sm_fold_nan_minmax(s)); CHECK(s == orig); }
+        { std::vector<uint32_t> empty; CHECK_FALSE(sm_fold_nan_minmax(empty)); }
+        { std::vector<uint32_t> trunc = {SM_SPIRV_MAGIC, 0x00010500u, 0u}; CHECK_FALSE(sm_fold_nan_minmax(trunc)); }
+    }
+}
+
+TEST_CASE("sm_detect_passthrough_layer_gs: exact match and fail-closed rejections") {
+    struct Opts {
+        uint32_t out_uv_loc = 0u;
+        bool float_layer_src = false;
+        bool write_point_size = false;
+        uint32_t emit_count = 3u;
+        bool add_uniform = false;
+        bool add_spec_const = false;
+        bool non_const_select = false;
+        bool validate_spv = false;
+    };
+    auto build = [](const Opts& o) -> std::vector<uint32_t> {
+        SpvBuilder b;
+        b.words[3] = 200u;
+        b.emit(17, {2u}); // Cap Geometry (implies Shader)
+        b.emit(14, {0u, 1u}); // Logical GLSL450
+        // EntryPoint Geometry %1 "main" %30 %31 %32 %33 %34 %35
+        b.emit(15, {3u, 1u, 0x6E69616Du, 0u, 30u, 31u, 32u, 33u, 34u, 35u});
+        b.emit(16, {1u, 22u});    // Triangles
+        b.emit(16, {1u, 0u, 1u}); // Invocations 1
+        b.emit(16, {1u, 29u});    // OutputTriangleStrip
+        b.emit(16, {1u, 26u, 3u}); // OutputVertices 3
+        // Decorations
+        b.emit(72, {10u, 0u, 11u, 0u}); // gl_PerVertex.Pos = BuiltIn Position
+        b.emit(72, {10u, 1u, 11u, 1u}); // gl_PerVertex.PointSize = BuiltIn PointSize (unused unless write_point_size)
+        b.emit(71, {10u, 2u});          // Block
+        b.emit(71, {31u, 30u, 0u});     // in_uv loc=0
+        b.emit(71, {32u, 30u, 2u});     // in_lay loc=2
+        b.emit(71, {34u, 30u, o.out_uv_loc}); // out_uv loc
+        b.emit(71, {35u, 11u, 9u});     // out_lay BuiltIn Layer
+        if (o.add_uniform) {
+            b.emit(71, {40u, 2u});      // Block
+            b.emit(72, {40u, 0u, 35u, 0u}); // Offset 0
+            b.emit(71, {42u, 34u, 0u}); // DescriptorSet 0
+            b.emit(71, {42u, 33u, 0u}); // Binding 0
+        }
+        // Types
+        b.emit(19, {2u});          // void
+        b.emit(33, {3u, 2u});      // void()
+        b.emit(20, {4u});          // bool
+        b.emit(22, {5u, 32u});     // float
+        b.emit(23, {6u, 5u, 2u});  // vec2
+        b.emit(23, {7u, 5u, 4u});  // vec4
+        b.emit(21, {8u, 32u, 0u}); // uint
+        b.emit(21, {9u, 32u, 1u}); // int
+        b.emit(43, {8u, 11u, 0u}); // u0
+        b.emit(43, {8u, 12u, 1u}); // u1
+        b.emit(43, {8u, 13u, 2u}); // u2
+        b.emit(43, {8u, 14u, 3u}); // u3
+        b.emit(43, {5u, 15u, 0x3F800000u}); // f1 = 1.0f
+        b.emit(43, {9u, 16u, 0u}); // i0
+        if (o.add_spec_const) b.emit(50, {8u, 17u, 1u}); // OpSpecConstant
+        b.emit(30, {10u, 7u, 5u}); // gl_PerVertex
+        b.emit(28, {20u, 10u, 14u}); // gl_PerVertex[3]
+        b.emit(28, {21u, 6u, 14u});  // vec2[3]
+        uint32_t lay_elem = o.float_layer_src ? 5u : 8u;
+        b.emit(28, {22u, lay_elem, 14u}); // (uint|float)[3]
+        // Pointers
+        b.emit(32, {23u, 1u, 20u}); // ptr In gl_PerVertex[3]
+        b.emit(32, {24u, 1u, 21u}); // ptr In vec2[3]
+        b.emit(32, {25u, 1u, 22u}); // ptr In lay[3]
+        b.emit(32, {26u, 3u, 10u}); // ptr Out gl_PerVertex
+        b.emit(32, {27u, 3u, 6u});  // ptr Out vec2
+        b.emit(32, {28u, 3u, 9u});  // ptr Out int
+        b.emit(32, {29u, 1u, 7u});  // ptr In vec4
+        b.emit(32, {36u, 1u, 6u});  // ptr In vec2
+        b.emit(32, {37u, 1u, lay_elem}); // ptr In lay
+        b.emit(32, {38u, 3u, 7u});  // ptr Out vec4
+        b.emit(32, {39u, 3u, 5u});  // ptr Out float
+        // Global vars
+        b.emit(59, {23u, 30u, 1u}); // in_pv
+        b.emit(59, {24u, 31u, 1u}); // in_uv
+        b.emit(59, {25u, 32u, 1u}); // in_lay
+        b.emit(59, {26u, 33u, 3u}); // out_pv
+        b.emit(59, {27u, 34u, 3u}); // out_uv
+        b.emit(59, {28u, 35u, 3u}); // out_lay
+        if (o.add_uniform) {
+            b.emit(30, {40u, 5u});
+            b.emit(32, {41u, 2u, 40u});
+            b.emit(59, {41u, 42u, 2u});
+        }
+        // main
+        b.emit(54, {2u, 1u, 0u, 3u});
+        b.emit(248, {50u});
+        // Constant OpUGreaterThan(3, 1) -> true (used on layer value via OpSelect)
+        b.emit(173, {4u, 51u, 14u, 12u}); // 3u > 1u
+        const uint32_t v_idx[3] = {11u, 12u, 13u};
+        for (uint32_t v = 0; v < o.emit_count; ++v) {
+            uint32_t base = 60u + v * 16u;
+            b.emit(65, {29u, base + 0u, 30u, v_idx[v], 16u}); // &in_pv[v].Pos
+            b.emit(61, {7u, base + 1u, base + 0u});
+            b.emit(65, {38u, base + 2u, 33u, 16u});           // &out_pv.Pos
+            b.emit(62, {base + 2u, base + 1u});
+            b.emit(65, {36u, base + 3u, 31u, v_idx[v]});      // &in_uv[v]
+            b.emit(61, {6u, base + 4u, base + 3u});
+            b.emit(62, {34u, base + 4u});
+            b.emit(65, {37u, base + 5u, 32u, v_idx[v]});      // &in_lay[v]
+            b.emit(61, {lay_elem, base + 6u, base + 5u});
+            uint32_t lay_i = base + 7u;
+            b.emit(124, {9u, lay_i, base + 6u});              // OpBitcast -> int
+            b.emit(169, {9u, base + 11u, 51u, lay_i, 16u});   // const select(3>1, lay_i, 0)
+            lay_i = base + 11u;
+            if (o.non_const_select && v == 0u) {
+                b.emit(171, {4u, base + 8u, lay_i, 16u});     // lay_i != 0
+                b.emit(169, {9u, base + 9u, base + 8u, lay_i, 16u});
+                lay_i = base + 9u;
+            }
+            b.emit(62, {35u, lay_i});
+            if (o.write_point_size && v == 0u) {
+                b.emit(65, {39u, base + 10u, 33u, 12u});      // &out_pv.PointSize
+                b.emit(62, {base + 10u, 15u});
+            }
+            b.emit(218, {}); // OpEmitVertex
+        }
+        b.emit(219, {}); // OpEndPrimitive
+        b.emit(253, {});
+        b.emit(56, {});
+        return b.words;
+    };
+
+    SUBCASE("accepts valid 3-vertex pass-through GS with unused PointSize and constant OpSelect") {
+        auto spv = build(Opts{});
+        REQUIRE(run_spirv_val_if_present(spv));
+        auto r = sm_detect_passthrough_layer_gs(spv);
+        CHECK(r.ok);
+        CHECK_EQ(r.loc, 2u);
+        CHECK_EQ(r.comp, 0u);
+    }
+
+    SUBCASE("rejects every contract violation") {
+        { Opts o; o.out_uv_loc = 1u; CHECK_FALSE(sm_detect_passthrough_layer_gs(build(o)).ok); }
+        { Opts o; o.float_layer_src = true; CHECK_FALSE(sm_detect_passthrough_layer_gs(build(o)).ok); }
+        { Opts o; o.write_point_size = true; CHECK_FALSE(sm_detect_passthrough_layer_gs(build(o)).ok); }
+        { Opts o; o.emit_count = 2u; CHECK_FALSE(sm_detect_passthrough_layer_gs(build(o)).ok); }
+        { Opts o; o.add_uniform = true; CHECK_FALSE(sm_detect_passthrough_layer_gs(build(o)).ok); }
+        { Opts o; o.add_spec_const = true; CHECK_FALSE(sm_detect_passthrough_layer_gs(build(o)).ok); }
+        { Opts o; o.non_const_select = true; CHECK_FALSE(sm_detect_passthrough_layer_gs(build(o)).ok); }
+        { std::vector<uint32_t> empty; CHECK_FALSE(sm_detect_passthrough_layer_gs(empty).ok); }
+        { std::vector<uint32_t> trunc = {SM_SPIRV_MAGIC, 0x00010500u}; CHECK_FALSE(sm_detect_passthrough_layer_gs(trunc).ok); }
+    }
+}
