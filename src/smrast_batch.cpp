@@ -3094,6 +3094,7 @@ struct SmBatchRasterCtx {
     bool pers_fs = false;
     bool pers_dh = false;
     bool is_single_small = false;
+    bool occ_small_coop = false;
     bool b_is_msaa = false;
     bool has_fs = false;
     bool batch_early_stn = false;
@@ -3170,7 +3171,7 @@ static void sm_batch_emit_occ_direct(SmBatchRasterCtx& ctx) {
         uint32_t occ_f2 = occ_single_q
             ? SM_FINE_F2_RO_PAINTER_OCC_ONE
             : (occ_multi_q ? (SM_FINE_F2_OCC_MULTI_Q | ((K & 0x3FFu) << SM_FINE_F2_OCC_NQ_SHIFT)) : 0u);
-        SmFinePC fpc = { B.W, B.H, B.tx, b_max_tpt, B.fine_rflags, B.ty,
+        SmFinePC fpc = { B.W, B.H, B.tx, b_max_tpt, B.fine_rflags | (ctx.occ_small_coop ? SM_RFLAG_SMALL_TRI_DIRECT : 0u), B.ty,
                          7u, 0u, B.min_db, B.max_db,
                          (B.fine_rflags2 & ~SM_FINE_F2_OCC_FIELD_MASK) | ws_f2 | occ_f2, cap_tiles,
                          B.stn_front_cfg, B.stn_back_cfg, B.stn_refs, B.eff_stest ? 1u : 0u };
@@ -3181,7 +3182,7 @@ static void sm_batch_emit_occ_direct(SmBatchRasterCtx& ctx) {
             dev->fn.CmdPushConstants(scb->real_cb, dev->rast.fine_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
             if ((occ_single_q || occ_multi_q) && pers_fine) {
                 // 1 persistent CTA per SM -> <= sm_count * K global atomics total instead of per-warp/tri/tile L2 contention.
-                uint32_t occ_wgs = std::min<uint32_t>(dev->hopper.sm_count ? dev->hopper.sm_count : 78u,
+                uint32_t occ_wgs = std::min<uint32_t>((dev->hopper.sm_count ? dev->hopper.sm_count : 78u) * 2u,
                                                       std::max<uint32_t>(1u, B.tx * B.ty));
                 dev->fn.CmdDispatch(scb->real_cb, occ_wgs, 1, 1);
             } else {
@@ -4056,6 +4057,7 @@ void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
     bool hopper_uber_mega_done = false;
     bool hopper_cluster_done   = false;
     bool m_bin_direct_depth    = false;
+    bool occ_small_coop        = false;
     const bool b_is_msaa       = (B.fine_rflags & SM_RFLAG_MSAA_PACKED) != 0u;
     const uint32_t b_max_tpt   = sm_slot_max_tris_per_tile(S, B.tx, B.ty);
 
@@ -4093,7 +4095,11 @@ void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
                               (di.bin_rflags2 & (1u | 2048u)) != 0u)) all_dd_ok = false;
         }
         static const bool kNoDirectDepthCurastM = (sm_config().no_direct_depth_curast);
-        uint32_t b_fl  = uni_state ? d0.bin_rflags : B.fine_rflags;
+        occ_small_coop = (B.is_occ_direct && !B.is_indirect && uni_state && B.accum_tris > 0u && B.accum_tris <= 128u &&
+                          !B.eff_stest && !b_is_msaa && (B.fine_rflags & SM_RFLAG_DEPTH_BOUNDS_EN) == 0u &&
+                          (d0.bin_rflags & (65536u | 131072u)) == 0u && b_max_tpt >= 256u);
+        if (occ_small_coop) dpx_bin_ok = false;
+        uint32_t b_fl  = (uni_state ? d0.bin_rflags : B.fine_rflags) | (occ_small_coop ? SM_RFLAG_SMALL_TRI_DIRECT : 0u);
         bool skip_curast_ts = (can_fuse_dep && !B.eff_stest && !B.is_blend_peel && !B.fs_has_discard && !B.is_occ_direct && !batch_early_stn);
         bool direct_depth_curast = (!kNoDirectDepthCurastM && skip_curast_ts && all_dd_ok &&
                                     (B.fine_rflags & SM_RFLAG_DEPTH_BOUNDS_EN) == 0u && (B.fine_rflags2 & SM_FINE_F2_LATE_Z) == 0u);
@@ -4206,7 +4212,7 @@ void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
                 if (B.is_indirect) {
                     dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, (VkDeviceSize)SM_DC_MEGA_BIN_IND * 4u);
                 } else {
-                    uint32_t bin_wgs = std::min<uint32_t>(max_pers_wgs * 2u, std::max<uint32_t>(1u, (B.accum_tris + 63u) / 64u));
+                    uint32_t bin_wgs = occ_small_coop ? 1u : std::min<uint32_t>(max_pers_wgs * 2u, std::max<uint32_t>(1u, (B.accum_tris + 63u) / 64u));
                     dev->fn.CmdDispatch(scb->real_cb, bin_wgs, 1, 1);
                 }
             }
@@ -4289,6 +4295,7 @@ void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
     rctx.pers_fs               = pers_fs;
     rctx.pers_dh               = pers_dh;
     rctx.is_single_small       = is_single_small;
+    rctx.occ_small_coop        = occ_small_coop;
     rctx.b_is_msaa             = b_is_msaa;
     rctx.has_fs                = has_fs;
     rctx.batch_early_stn       = batch_early_stn;

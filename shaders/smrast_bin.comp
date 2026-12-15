@@ -494,7 +494,7 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
     if ((g_flags & 65536u) != 0u) {
         tris[tid] = ts;
         uint slot = atomicAdd(s_out_n, 1u);
-        if (slot < 128u) tile_bins[slot] = tid;
+        if (slot < max(128u, min(pc.max_tris_per_tile, 2048u))) tile_bins[slot] = tid;
         atomicMin(s_tx0, tx0);
         atomicMin(s_ty0, ty0);
         atomicMax(s_tx1, tx1);
@@ -1016,9 +1016,16 @@ void main() {
     if ((pc.flags2 & 32768u) != 0u) {
         uint mega_base = pc.clip_vert_base;
         uint K         = pc.tri_setup_base;
-        uint tot_tris  = min(disp_cmds[4229u], 2500000u); // SM_DC_MEGA_TOTAL_TRIS (hard clamped!)
-        if (K == 0u || tot_tris == 0u) return;
         bool uni_state = (pc.flags2 & 65536u) != 0u;
+        bool mega_small_coop = uni_state && ((pc.flags & 65536u) != 0u);
+        uint tot_tris  = min(disp_cmds[4229u], 2500000u); // SM_DC_MEGA_TOTAL_TRIS (hard clamped!)
+        if (K == 0u || tot_tris == 0u) {
+            if (mega_small_coop && gl_LocalInvocationIndex == 0u) {
+                tile_counts[meta_idx + 5u] = 0u;
+                disp_cmds[8u] = 0u;
+            }
+            return;
+        }
         uint uni_flags2 = pc.flags2 & ~(98304u | 8192u | 4194304u | 33554432u | 0x80000000u);
         if (uni_state) {
             g_flags       = pc.flags;
@@ -1048,7 +1055,10 @@ void main() {
             ? SmIdxBdaU32(packUint2x32(uvec2(disp_cmds[4814u], disp_cmds[4815u])))
             : SmIdxBdaU32(0ul);
 #endif
-        if (gl_LocalInvocationIndex == 0u) s_big_cnt = 0u;
+        if (gl_LocalInvocationIndex == 0u) {
+            s_big_cnt = 0u;
+            if (mega_small_coop) { s_out_n = 0u; s_tx0 = pc.tiles_x; s_ty0 = pc.tiles_y; s_tx1 = 0u; s_ty1 = 0u; }
+        }
         barrier();
         for (uint ws_it = 0u; ws_it < 65536u; ++ws_it) {
             if (gl_LocalInvocationIndex == 0u) {
@@ -1137,6 +1147,31 @@ void main() {
                 flush_big_tris(batch_hiz, batch_dop, batch_d2d, batch_dtest, batch_peel, batch_db);
                 barrier();
                 if (gl_LocalInvocationIndex == 0u) s_big_cnt = 0u;
+            }
+        }
+        if (mega_small_coop) {
+            barrier();
+            uint out_cap = max(128u, min(pc.max_tris_per_tile, 2048u));
+            uint out_n = min(s_out_n, out_cap);
+            uint ntiles = 0u;
+            if (out_n > 0u && s_tx0 <= s_tx1 && s_ty0 <= s_ty1) {
+                uint bw = s_tx1 - s_tx0 + 1u;
+                uint bh = s_ty1 - s_ty0 + 1u;
+                ntiles = bw * bh;
+                for (uint idx = gl_LocalInvocationIndex; idx < ntiles; idx += 64u) {
+                    uint tx = s_tx0 + (idx % bw);
+                    uint ty = s_ty0 + (idx / bw);
+                    active_tiles[idx] = ty * pc.tiles_x + tx;
+                }
+            }
+            if (gl_LocalInvocationIndex == 0u) {
+                tile_counts[meta_idx + 5u] = out_n;
+                disp_cmds[8u] = ntiles;
+                disp_cmds[9u] = 1u;
+                disp_cmds[10u] = 1u;
+                disp_cmds[4200u] = 0u;
+                disp_cmds[4201u] = 1u;
+                disp_cmds[4202u] = 1u;
             }
         }
         return;

@@ -558,7 +558,7 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
 
     bool m2_odd = ((pc.flags & 0x30000000u) == 0x30000000u) && ((p.y & 1u) != 0u);
     bool eff_in_bounds = in_bounds && !m2_odd;
-    uint total = small_tri_direct ? min(tile_counts[pc.meta_idx + 5u], BATCH)
+    uint total = small_tri_direct ? (occ_direct ? tile_counts[pc.meta_idx + 5u] : min(tile_counts[pc.meta_idx + 5u], BATCH))
                                   : min(tile_counts[tile_id], pc.max_tris_per_tile);
     if (total == 0u) {
         if (small_tri_direct) return;
@@ -633,7 +633,7 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
 
     int tx0_i = int(tile_x * 16u);
     int ty0_i = int(tile_y * 16u);
-    if (small_tri_direct) {
+    if (small_tri_direct && !occ_direct) {
         if (local_tid == 0u) s_valid_cnt = 0u;
         if (local_tid < 32u) s_sub[local_tid >> 2u][local_tid & 3u] = 0u;
         barrier();
@@ -675,7 +675,9 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
     bool use_prebin_hiz = ((pc.flags & 8192u) != 0u) && !late_z && !stencil_only;
 
     bool need_ref_d = dtest || db_en || direct_dep_w;
-    float ref_d = (eff_in_bounds && need_ref_d) ? depth_px[pidx] : (greater_wins ? 1.0 : 0.0);
+    bool lazy_occ_ref_d = occ_direct && use_prebin_hiz && !db_en && !direct_dep_w && (hiz_less || hiz_greater || hiz_equal);
+    float ref_d = (eff_in_bounds && need_ref_d && !lazy_occ_ref_d) ? depth_px[pidx] : (greater_wins ? 1.0 : 0.0);
+    bool ref_d_loaded = !lazy_occ_ref_d;
     bool db_ok = (!db_en) || (ref_d >= pc.min_db && ref_d <= pc.max_db);
     uint orig_s = (stencil_only && eff_in_bounds) ? (stencil_px[pidx] & 0xFFu) : 0u;
     uint cur_s  = orig_s;
@@ -752,12 +754,12 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
         uint base  = painter_only ? ((n_batches - 1u - bi) * BATCH) : (bi * BATCH);
         uint count = min(BATCH, total - base);
         uint vc;
-        if (!small_tri_direct) {
+        if (!small_tri_direct || occ_direct) {
             if (local_tid == 0u) s_valid_cnt = 0u;
             if (local_tid < 32u) s_sub[local_tid >> 2u][local_tid & 3u] = 0u;
             barrier();
             if (local_tid < count) {
-                uint tid = tile_bins[bin_base + base + local_tid];
+                uint tid = tile_bins[(small_tri_direct ? 0u : bin_base) + base + local_tid];
                 if (!(painter_only && tid < tile_min_tid)) {
                     TriSetup t = tris[tid];
                     bool pass = true;
@@ -785,8 +787,48 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
                     if (pass) {
                         float maxy_f = float(t.idx.w & 0xFFFFu);
                         if (!(tx1 <= t.area.y || tx0 > t.area.w + 1.0 || ty1 <= t.area.z || ty0 > maxy_f + 1.0)) {
-                            uint slot = atomicAdd(s_valid_cnt, 1u);
-                            pack_tri_to_shared(slot, tid, t, tx0_i, ty0_i, tri_mat_mode);
+                            bool triv_acc = false;
+                            if (occ_direct && !early_stn && !db_en && ((pc.flags & 0x10000000u) == 0u) &&
+                                tx0_i + 16 <= int(pc.width) && ty0_i + 16 <= int(pc.height) &&
+                                t.area.y <= tx0 && t.area.w >= tx0 + 15.0 && t.area.z <= ty0 && maxy_f >= ty0 + 15.0) {
+                                float zmin_r = min(t.v0.z, min(t.v1.z, t.v2.z));
+                                float zmax_r = max(t.v0.z, max(t.v1.z, t.v2.z));
+                                if (depth_clamp || (zmin_r >= 0.0 && zmax_r <= 1.0)) {
+                                    float zmin_c = clamp(zmin_r, 0.0, 1.0) + 0.0;
+                                    float zmax_c = clamp(zmax_r, 0.0, 1.0) + 0.0;
+                                    bool z_ok = (!dtest || dop == 7u);
+                                    if (!z_ok && (hiz_less || hiz_greater) && tile_zmin >= 0.0 && tile_zmax <= 1.0 && tile_zmin <= tile_zmax) {
+                                        uint umin_t = floatBitsToUint(zmin_c), umax_t = floatBitsToUint(zmax_c);
+                                        uint umin_h = floatBitsToUint(tile_zmin + 0.0), umax_h = floatBitsToUint(tile_zmax + 0.0);
+                                        if (hiz_greater) z_ok = (umin_t > umax_h + 2u);
+                                        else             z_ok = (umin_h > umax_t + 2u);
+                                    }
+                                    if (z_ok) {
+                                        vec4 ce0 = make_edge(t.v1.xy, t.v2.xy);
+                                        vec4 ce1 = make_edge(t.v2.xy, t.v0.xy);
+                                        vec4 ce2 = make_edge(t.v0.xy, t.v1.xy);
+                                        float wx0 = (ce0.w > 0.0) ? (tx0 + 15.5) : (tx0 + 0.5), wy0 = (ce0.z > 0.0) ? (ty0 + 0.5) : (ty0 + 15.5);
+                                        float wx1 = (ce1.w > 0.0) ? (tx0 + 15.5) : (tx0 + 0.5), wy1 = (ce1.z > 0.0) ? (ty0 + 0.5) : (ty0 + 15.5);
+                                        float wx2 = (ce2.w > 0.0) ? (tx0 + 15.5) : (tx0 + 0.5), wy2 = (ce2.z > 0.0) ? (ty0 + 0.5) : (ty0 + 15.5);
+                                        precise float cd0 = ce0.w * (wx0 - ce0.x);
+                                        precise float ev0 = fma(ce0.z, wy0 - ce0.y, -cd0) + fma(-ce0.w, wx0 - ce0.x, cd0);
+                                        precise float cd1 = ce1.w * (wx1 - ce1.x);
+                                        precise float ev1 = fma(ce1.z, wy1 - ce1.y, -cd1) + fma(-ce1.w, wx1 - ce1.x, cd1);
+                                        precise float cd2 = ce2.w * (wx2 - ce2.x);
+                                        precise float ev2 = fma(ce2.z, wy2 - ce2.y, -cd2) + fma(-ce2.w, wx2 - ce2.x, cd2);
+                                        if (ev0 > 0.0 && ev1 > 0.0 && ev2 > 0.0) {
+                                            triv_acc = true;
+                                            if (occ_single_q) atomicAdd(s_cta_occ, 256u);
+                                            else if (occ_multi_q) { uint di = (t.idx.w >> 16u) & 0xFFFu; if (di < occ_n_q) atomicAdd(s_m7_tmp[di], 256u); }
+                                            else atomicAdd(occ_counts[disp_cmds[5632u + ((t.idx.w >> 16u) & 0xFFFu)]], 256u);
+                                        }
+                                    }
+                                }
+                            }
+                            if (!triv_acc) {
+                                uint slot = atomicAdd(s_valid_cnt, 1u);
+                                pack_tri_to_shared(slot, tid, t, tx0_i, ty0_i, tri_mat_mode);
+                            }
                         }
                     }
                 }
@@ -799,6 +841,10 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
         }
 
         if (occ_direct) {
+            if (!ref_d_loaded && need_ref_d) {
+                if (eff_in_bounds) ref_d = depth_px[pidx];
+                ref_d_loaded = true;
+            }
             // Opt 15.2 Mode 7: Multi-Query Direct Occlusion Count (warp-uniform sub-tile loop, 1 atomic/warp/tri!)
             for (uint ph = 0u; ph < 4u; ++ph) {
                 uint mask = s_sub[sub][ph];
