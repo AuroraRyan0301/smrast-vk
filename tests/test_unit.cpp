@@ -1476,6 +1476,13 @@ TEST_CASE("smrast_replay_tap: ID-Pass SPIR-V, BlendConstants roundtrip, Auto-ROI
         sm_replay_tap_unpack_id_rgba8(rgba.data(), 9u, out.data());
         for (size_t i = 0; i < 8u; ++i) CHECK_EQ(out[i], ids[i]);
         CHECK_EQ(out[8], SM_REPLAY_TAP_NO_DRAW);
+
+        // Unaligned input + low non-zero alpha (1) + zero alpha
+        std::vector<uint8_t> unaligned = {0xFF, 0x34, 0x12, 0x56, 0x01, 0x78, 0x9A, 0xBC, 0x00};
+        uint32_t uout[2] = {0u, 0u};
+        sm_replay_tap_unpack_id_rgba8(unaligned.data() + 1, 2u, uout);
+        CHECK_EQ(uout[0], 0x00561234u);
+        CHECK_EQ(uout[1], SM_REPLAY_TAP_NO_DRAW);
     }
 
     SUBCASE("Auto-ROI isolates foreground draws in Reverse-Z and Standard-Z and generates binary mask") {
@@ -1518,6 +1525,54 @@ TEST_CASE("smrast_replay_tap: ID-Pass SPIR-V, BlendConstants roundtrip, Auto-ROI
             did.data(), z_std.data(), W, H, 4, 4, 10, 10, -0.80f, 16u, 60u, sel_std, nullptr);
         CHECK_EQ(r2.selected_draws, 1u);
         CHECK(sel_std.count(10u) == 1u);
+
+        // High draw_id (>= 2,000,000) fallback path matches flat path + pre-populated out_draw_ids & UINT32_MAX ROI
+        std::vector<uint32_t> did_hi = did;
+        for (uint32_t& v : did_hi) {
+            if (v == 10u) v = 2500010u;
+            else if (v == 20u) v = SM_REPLAY_TAP_NO_DRAW;
+        }
+        std::unordered_set<uint32_t> sel_hi{9999999u};
+        std::vector<uint8_t> mask_hi;
+        SmReplayTapAutoRoiResult r_hi = sm_replay_tap_auto_roi_select(
+            did_hi.data(), z.data(), W, H, 4, 4, UINT32_MAX, 10, 0.04f, 0u, 60u, sel_hi, &mask_hi);
+        CHECK_EQ(r_hi.selected_draws, 1u);
+        CHECK_EQ(r_hi.selected_pixels, 24u);
+        CHECK(sel_hi.count(2500010u) == 1u);
+        CHECK(sel_hi.count(30u) == 0u);
+        CHECK(mask_hi == mask);
+
+        // Flat path with pre-populated out_draw_ids, depth=nullptr, and min_px=0 (draw outside ROI not selected)
+        std::vector<uint32_t> did_null(W * H, SM_REPLAY_TAP_NO_DRAW);
+        did_null[0] = 5u; // outside ROI
+        did_null[5 * W + 5] = 7u; // inside ROI
+        did_null[1] = 3u; // pre-populated
+        std::unordered_set<uint32_t> sel_null{3u, 500u};
+        std::vector<uint8_t> mask_null;
+        SmReplayTapAutoRoiResult r_null = sm_replay_tap_auto_roi_select(
+            did_null.data(), nullptr, W, H, 4, 4, 10, 10, 0.0f, 0u, 100u, sel_null, &mask_null);
+        CHECK_EQ(r_null.selected_draws, 1u);
+        CHECK_EQ(sel_null.count(7u), 1u);
+        CHECK_EQ(sel_null.count(5u), 0u);
+        CHECK_EQ(mask_null[5 * W + 5], 255u);
+        CHECK_EQ(mask_null[1], 255u);
+        CHECK_EQ(mask_null[0], 0u);
+
+        // Inverted ROI and all-background
+        std::unordered_set<uint32_t> sel_inv;
+        std::vector<uint8_t> mask_inv;
+        SmReplayTapAutoRoiResult r_inv = sm_replay_tap_auto_roi_select(
+            did.data(), z.data(), W, H, 10, 4, 4, 10, 0.04f, 1u, 1u, sel_inv, &mask_inv);
+        CHECK_EQ(r_inv.selected_draws, 0u);
+        CHECK(std::all_of(mask_inv.begin(), mask_inv.end(), [](uint8_t b) { return b == 0u; }));
+
+        std::vector<uint32_t> did_bg(16u, SM_REPLAY_TAP_NO_DRAW);
+        std::vector<uint8_t> mask_bg(16u, 7u);
+        std::unordered_set<uint32_t> sel_bg;
+        SmReplayTapAutoRoiResult r_bg = sm_replay_tap_auto_roi_select(
+            did_bg.data(), nullptr, 4, 4, 0, 0, 3, 3, 0.0f, 0u, 0u, sel_bg, &mask_bg);
+        CHECK_EQ(r_bg.selected_draws, 0u);
+        CHECK(std::all_of(mask_bg.begin(), mask_bg.end(), [](uint8_t b) { return b == 0u; }));
     }
 
     SUBCASE("RP classification, draw filtering, ROI parser, and format BPP") {

@@ -1215,6 +1215,51 @@ void VkReplayEngine::tap_begin_frame(uint64_t fid, bool want_tap) {
     if (tap_cfg.asset_mrt_enabled) taint_begin_frame();
 }
 
+static bool tap_convert_depth_roi_to_f32(const uint8_t* src, size_t bytes, VkFormat fmt,
+                                         uint32_t w, uint32_t h,
+                                         uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+                                         float* out_f32) {
+    const size_t n = (size_t)w * (size_t)h;
+    if (!src || !out_f32 || n == 0) return false;
+    const uint32_t rx0 = (x0 <= x1 && x0 < w) ? x0 : w;
+    const uint32_t rx1_excl = (x0 <= x1 && x0 < w)
+        ? (uint32_t)std::min<uint64_t>((uint64_t)x1 + 1ull, w) : rx0;
+    const uint32_t ry0 = (y0 <= y1 && y0 < h) ? y0 : h;
+    const uint32_t ry1_excl = (y0 <= y1 && y0 < h)
+        ? (uint32_t)std::min<uint64_t>((uint64_t)y1 + 1ull, h) : ry0;
+    const size_t rw = (size_t)(rx1_excl - rx0);
+    if (fmt == VK_FORMAT_D32_SFLOAT || fmt == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+        if (bytes < n * 4u) return false;
+        if (rw == 0) return true;
+        for (uint32_t y = ry0; y < ry1_excl; ++y) {
+            const size_t off = (size_t)y * w + rx0;
+            std::memcpy(out_f32 + off, src + off * 4u, rw * 4u);
+        }
+        return true;
+    }
+    if (fmt == VK_FORMAT_D16_UNORM || fmt == VK_FORMAT_D16_UNORM_S8_UINT) {
+        if (bytes < n * 2u) return false;
+        if (rw == 0) return true;
+        const uint16_t* p16 = reinterpret_cast<const uint16_t*>(src);
+        for (uint32_t y = ry0; y < ry1_excl; ++y) {
+            const size_t row = (size_t)y * w;
+            for (uint32_t x = rx0; x < rx1_excl; ++x) out_f32[row + x] = (float)p16[row + x] / 65535.0f;
+        }
+        return true;
+    }
+    if (fmt == VK_FORMAT_X8_D24_UNORM_PACK32 || fmt == VK_FORMAT_D24_UNORM_S8_UINT) {
+        if (bytes < n * 4u) return false;
+        if (rw == 0) return true;
+        const uint32_t* p32 = reinterpret_cast<const uint32_t*>(src);
+        for (uint32_t y = ry0; y < ry1_excl; ++y) {
+            const size_t row = (size_t)y * w;
+            for (uint32_t x = rx0; x < rx1_excl; ++x) out_f32[row + x] = (float)(p32[row + x] & 0x00FFFFFFu) / 16777215.0f;
+        }
+        return true;
+    }
+    return false;
+}
+
 bool VkReplayEngine::tap_convert_depth_to_f32(const uint8_t* src, size_t bytes, VkFormat fmt, uint32_t w, uint32_t h, std::vector<float>& out_f32) {
     const size_t n = (size_t)w * (size_t)h;
     if (!src || n == 0) return false;
@@ -1460,13 +1505,17 @@ bool VkReplayEngine::tap_run_id_pass_and_roi(const std::string& tap_dir, std::ve
     const bool has_locked_keys = !tap_cfg.skip_draws.empty() || !tap_cfg.skip_fs.empty() || !tap_cfg.skip_vs.empty() ||
                                  !tap_cfg.skip_vb0.empty() || !tap_cfg.skip_ib.empty() || !tap_cfg.skip_ind.empty();
     if (tap_cfg.auto_roi_enabled) {
-        std::vector<float> depth_f32;
+        std::unique_ptr<float[]> depth_f32;
         const float* depth_ptr = nullptr;
         if (tap_frame.id_depth_copy_idx < tap_frame.copies.size() && tap_staging_ptr) {
             const auto& dc = tap_frame.copies[tap_frame.id_depth_copy_idx];
-            if (dc.w == tap_id_w && dc.h == tap_id_h &&
-                tap_convert_depth_to_f32(tap_staging_ptr + dc.staging_off, dc.bytes, dc.fmt, dc.w, dc.h, depth_f32)) {
-                depth_ptr = depth_f32.data();
+            if (dc.w == tap_id_w && dc.h == tap_id_h) {
+                depth_f32.reset(new float[px_cnt]);
+                if (tap_convert_depth_roi_to_f32(tap_staging_ptr + dc.staging_off, dc.bytes, dc.fmt, dc.w, dc.h,
+                                                 tap_cfg.roi_x0, tap_cfg.roi_y0, tap_cfg.roi_x1, tap_cfg.roi_y1,
+                                                 depth_f32.get())) {
+                    depth_ptr = depth_f32.get();
+                }
             }
         }
         std::vector<uint8_t> mask_u8;

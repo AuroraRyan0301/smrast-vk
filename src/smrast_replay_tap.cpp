@@ -295,14 +295,18 @@ void sm_replay_tap_encode_draw_id_rgba(uint32_t draw_id, float out_rgba[4]) {
 void sm_replay_tap_unpack_id_rgba8(const uint8_t* rgba8, size_t pixel_count, uint32_t* out_ids) {
     if (!rgba8 || !out_ids) return;
     for (size_t i = 0; i < pixel_count; ++i) {
+        uint32_t v = 0u;
+        std::memcpy(&v, rgba8 + i * 4u, sizeof(v));
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
         const uint8_t* p = rgba8 + i * 4u;
-        if (p[3] == 0u) {
-            out_ids[i] = SM_REPLAY_TAP_NO_DRAW;
-        } else {
-            out_ids[i] = static_cast<uint32_t>(p[0]) |
-                         (static_cast<uint32_t>(p[1]) << 8u) |
-                         (static_cast<uint32_t>(p[2]) << 16u);
-        }
+        out_ids[i] = (p[3] == 0u)
+            ? SM_REPLAY_TAP_NO_DRAW
+            : (static_cast<uint32_t>(p[0]) |
+               (static_cast<uint32_t>(p[1]) << 8u) |
+               (static_cast<uint32_t>(p[2]) << 16u));
+#else
+        out_ids[i] = (v & 0xFF000000u) ? (v & 0x00FFFFFFu) : SM_REPLAY_TAP_NO_DRAW;
+#endif
     }
 }
 
@@ -369,45 +373,134 @@ SmReplayTapAutoRoiResult sm_replay_tap_auto_roi_select(
     const bool reverse_z = (min_z >= 0.0f);
     const float z_thresh = reverse_z ? min_z : -min_z;
 
-    std::unordered_map<uint32_t, uint32_t> tot_px;
-    std::unordered_map<uint32_t, uint32_t> roi_px;
-    for (uint32_t y = 0; y < height; ++y) {
-        const bool in_y = (y >= y0 && y <= y1);
-        const size_t row = static_cast<size_t>(y) * width;
-        for (uint32_t x = 0; x < width; ++x) {
-            const uint32_t did = draw_ids[row + x];
-            if (did == SM_REPLAY_TAP_NO_DRAW) continue;
-            tot_px[did]++;
-            if (in_y && x >= x0 && x <= x1) {
-                bool z_ok = true;
-                if (depth_f32) {
-                    const float z = depth_f32[row + x];
-                    z_ok = reverse_z ? (z >= z_thresh) : (z <= z_thresh);
-                }
-                if (z_ok) roi_px[did]++;
-            }
+    const size_t npix = static_cast<size_t>(width) * height;
+    constexpr uint32_t kFlatDidLimit = 2000000u;
+    uint32_t max_did = 0u;
+    bool any_valid = false;
+    for (size_t i = 0; i < npix; ++i) {
+        const uint32_t did = draw_ids[i];
+        if (did != SM_REPLAY_TAP_NO_DRAW) {
+            any_valid = true;
+            if (did > max_did) max_did = did;
         }
     }
 
-    for (const auto& kv : roi_px) {
-        const uint32_t did = kv.first;
-        const uint32_t rpx = kv.second;
-        const uint32_t tpx = tot_px[did];
-        if (rpx >= min_px && static_cast<uint64_t>(rpx) * 100ull >= static_cast<uint64_t>(tpx) * static_cast<uint64_t>(min_pct)) {
-            if (out_draw_ids.insert(did).second) {
-                res.selected_draws++;
-                res.selected_pixels += tpx;
-            }
-        }
+    if (!any_valid) {
+        if (out_mask_u8) out_mask_u8->assign(npix, 0u);
+        return res;
     }
 
-    if (out_mask_u8) {
-        const size_t npix = static_cast<size_t>(width) * height;
-        out_mask_u8->assign(npix, 0u);
+    const uint32_t rx0 = (x0 <= x1 && x0 < width) ? x0 : width;
+    const uint32_t rx1_excl = (x0 <= x1 && x0 < width)
+        ? static_cast<uint32_t>(std::min<uint64_t>(static_cast<uint64_t>(x1) + 1ull, width))
+        : rx0;
+    const uint32_t ry0 = (y0 <= y1 && y0 < height) ? y0 : height;
+    const uint32_t ry1_excl = (y0 <= y1 && y0 < height)
+        ? static_cast<uint32_t>(std::min<uint64_t>(static_cast<uint64_t>(y1) + 1ull, height))
+        : ry0;
+
+    if (max_did < kFlatDidLimit) {
+        const size_t n_did = static_cast<size_t>(max_did) + 1u;
+        std::vector<uint32_t> tot_px(n_did, 0u);
+        std::vector<uint32_t> roi_px(n_did, 0u);
         for (size_t i = 0; i < npix; ++i) {
             const uint32_t did = draw_ids[i];
-            if (did != SM_REPLAY_TAP_NO_DRAW && out_draw_ids.count(did) != 0) {
-                (*out_mask_u8)[i] = 255u;
+            if (did != SM_REPLAY_TAP_NO_DRAW) tot_px[did]++;
+        }
+        if (rx0 < rx1_excl && ry0 < ry1_excl) {
+            if (!depth_f32) {
+                for (uint32_t y = ry0; y < ry1_excl; ++y) {
+                    const uint32_t* drow = draw_ids + static_cast<size_t>(y) * width;
+                    for (uint32_t x = rx0; x < rx1_excl; ++x) {
+                        const uint32_t did = drow[x];
+                        if (did != SM_REPLAY_TAP_NO_DRAW) roi_px[did]++;
+                    }
+                }
+            } else if (reverse_z) {
+                for (uint32_t y = ry0; y < ry1_excl; ++y) {
+                    const size_t row = static_cast<size_t>(y) * width;
+                    const uint32_t* drow = draw_ids + row;
+                    const float* zrow = depth_f32 + row;
+                    for (uint32_t x = rx0; x < rx1_excl; ++x) {
+                        const uint32_t did = drow[x];
+                        if (did != SM_REPLAY_TAP_NO_DRAW && zrow[x] >= z_thresh) roi_px[did]++;
+                    }
+                }
+            } else {
+                for (uint32_t y = ry0; y < ry1_excl; ++y) {
+                    const size_t row = static_cast<size_t>(y) * width;
+                    const uint32_t* drow = draw_ids + row;
+                    const float* zrow = depth_f32 + row;
+                    for (uint32_t x = rx0; x < rx1_excl; ++x) {
+                        const uint32_t did = drow[x];
+                        if (did != SM_REPLAY_TAP_NO_DRAW && zrow[x] <= z_thresh) roi_px[did]++;
+                    }
+                }
+            }
+        }
+        for (size_t did = 0; did < n_did; ++did) {
+            const uint32_t rpx = roi_px[did];
+            if (rpx == 0u) continue;
+            const uint32_t tpx = tot_px[did];
+            if (rpx >= min_px && static_cast<uint64_t>(rpx) * 100ull >= static_cast<uint64_t>(tpx) * static_cast<uint64_t>(min_pct)) {
+                if (out_draw_ids.insert(static_cast<uint32_t>(did)).second) {
+                    res.selected_draws++;
+                    res.selected_pixels += tpx;
+                }
+            }
+        }
+        if (out_mask_u8) {
+            std::vector<uint8_t> sel_lut(n_did, 0u);
+            for (uint32_t d : out_draw_ids) {
+                if (d < n_did) sel_lut[d] = 255u;
+            }
+            out_mask_u8->resize(npix);
+            uint8_t* mp = out_mask_u8->data();
+            for (size_t i = 0; i < npix; ++i) {
+                const uint32_t did = draw_ids[i];
+                mp[i] = (did != SM_REPLAY_TAP_NO_DRAW) ? sel_lut[did] : 0u;
+            }
+        }
+    } else {
+        std::unordered_map<uint32_t, uint32_t> tot_px;
+        std::unordered_map<uint32_t, uint32_t> roi_px;
+        for (uint32_t y = 0; y < height; ++y) {
+            const bool in_y = (y >= ry0 && y < ry1_excl);
+            const size_t row = static_cast<size_t>(y) * width;
+            for (uint32_t x = 0; x < width; ++x) {
+                const uint32_t did = draw_ids[row + x];
+                if (did == SM_REPLAY_TAP_NO_DRAW) continue;
+                tot_px[did]++;
+                if (in_y && x >= rx0 && x < rx1_excl) {
+                    bool z_ok = true;
+                    if (depth_f32) {
+                        const float z = depth_f32[row + x];
+                        z_ok = reverse_z ? (z >= z_thresh) : (z <= z_thresh);
+                    }
+                    if (z_ok) roi_px[did]++;
+                }
+            }
+        }
+
+        for (const auto& kv : roi_px) {
+            const uint32_t did = kv.first;
+            const uint32_t rpx = kv.second;
+            const uint32_t tpx = tot_px[did];
+            if (rpx >= min_px && static_cast<uint64_t>(rpx) * 100ull >= static_cast<uint64_t>(tpx) * static_cast<uint64_t>(min_pct)) {
+                if (out_draw_ids.insert(did).second) {
+                    res.selected_draws++;
+                    res.selected_pixels += tpx;
+                }
+            }
+        }
+
+        if (out_mask_u8) {
+            out_mask_u8->assign(npix, 0u);
+            for (size_t i = 0; i < npix; ++i) {
+                const uint32_t did = draw_ids[i];
+                if (did != SM_REPLAY_TAP_NO_DRAW && out_draw_ids.count(did) != 0) {
+                    (*out_mask_u8)[i] = 255u;
+                }
             }
         }
     }

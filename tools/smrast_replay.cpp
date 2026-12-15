@@ -4,6 +4,9 @@
 #include "smrast/replay/replay_engine.h"
 #include <fstream>
 #include <sys/resource.h>
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#include <malloc.h>
+#endif
 
 using Cursor = smrast::trace::CheckedCursor;
 using smrast::replay::VkReplayEngine;
@@ -22,6 +25,11 @@ static void sm_replay_crash_handler(int sig) {
 }
 
 int main(int argc, char** argv) {
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+    // Keep 8-32 MiB per-frame staging/plane buffers on the arena instead of mmap/munmap + TLB shootdown.
+    (void)mallopt(M_MMAP_THRESHOLD, 32 * 1024 * 1024);
+    (void)mallopt(M_TRIM_THRESHOLD, -1);
+#endif
     signal(SIGSEGV, sm_replay_crash_handler);
     signal(SIGABRT, sm_replay_crash_handler);
     if (argc < 2) {
