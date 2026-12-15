@@ -1008,6 +1008,9 @@ struct SmPipeline {
     bool has_gs = false;
     bool gs_writes_prim_id = false;
     bool gs_writes_layer = false;
+    bool gs_passthrough_layer = false;
+    uint8_t gs_layer_in_loc = 0u;
+    uint8_t gs_layer_in_comp = 0u;
     uint32_t gs_in_verts = 3;       // 1=points, 2=lines, 3=tris, 4=lines_adj, 6=tris_adj
     uint32_t gs_out_topo = 0;       // 0=TRI_LIST, 3=LINE_LIST, 5=POINT_LIST
     uint32_t gs_invocations = 1;
@@ -2584,6 +2587,9 @@ struct SmGsLowerMeta {
     bool writes_cull_dist = false;
     bool writes_prim_id = false;
     bool writes_layer = false;
+    bool passthrough_layer = false;
+    uint8_t layer_in_loc = 0u;
+    uint8_t layer_in_comp = 0u;
     uint32_t clip_count = 0;
     uint32_t cull_count = 0;
 };

@@ -14,6 +14,8 @@
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <cstdlib>
+#include <cstdio>
 #include <unordered_set>
 #include <vector>
 
@@ -2822,4 +2824,761 @@ bool sm_fold_nan_minmax(std::vector<uint32_t>& spv) {
     }
     spv.swap(out);
     return true;
+}
+
+SmGsPassthroughLayerInfo sm_detect_passthrough_layer_gs(const std::vector<uint32_t>& spv) {
+    using namespace sm_spv;
+    SmGsPassthroughLayerInfo none{};
+    const bool dbg = (getenv("SMRAST_DEBUG_GS_BYPASS") != nullptr && atoi(getenv("SMRAST_DEBUG_GS_BYPASS")) != 0);
+    auto fail = [&](const char* why) -> SmGsPassthroughLayerInfo {
+        if (dbg) fprintf(stderr, "[SmRast GS-Bypass] reject: %s\n", why);
+        return none;
+    };
+    if (spv.size() < 5u || spv[0] != SM_SPIRV_MAGIC) return fail("magic");
+    const uint32_t bound = spv[3];
+    if (bound == 0u || bound > (1u << 22)) return fail("bound");
+
+    struct Deco {
+        int32_t builtin = -1;
+        int32_t loc     = -1;
+        int32_t comp    = 0;
+        bool    has_xfb = false;
+    };
+    std::unordered_map<uint32_t, Deco> decos;
+    std::unordered_map<uint64_t, Deco> mdecos;
+    auto mkey = [](uint32_t tid, uint32_t mem) -> uint64_t { return ((uint64_t)tid << 32) | mem; };
+
+    enum class TKind : uint8_t { Unknown, Void, Bool, Int, Float, Vec, Arr, Struct, Ptr, Func };
+    struct TypeInfo {
+        TKind kind = TKind::Unknown;
+        uint32_t width = 0u;
+        bool is_signed = false;
+        uint32_t elem = 0u;
+        uint32_t count = 0u;
+        uint32_t len_id = 0u;
+        uint32_t sclass = 0u;
+        std::vector<uint32_t> members;
+    };
+    std::unordered_map<uint32_t, TypeInfo> types;
+
+    struct ConstRaw {
+        enum : uint8_t { None, Bool, U32, Null, Composite } kind = None;
+        uint32_t type_id = 0u;
+        uint32_t u32 = 0u;
+        bool b = false;
+        std::vector<uint32_t> elems;
+    };
+    std::unordered_map<uint32_t, ConstRaw> consts;
+
+    struct VarDecl {
+        uint32_t id = 0u;
+        uint32_t ptr_type = 0u;
+        uint32_t sclass = 0u;
+        uint32_t init_id = 0u;
+    };
+    std::vector<VarDecl> global_vars;
+
+    uint32_t entry_id = 0u;
+    uint32_t entry_count = 0u;
+    struct ExecModeRec { uint32_t target, mode, arg; bool has_arg; };
+    std::vector<ExecModeRec> emodes;
+
+    struct Inst { uint32_t op, wc; size_t off; };
+    std::vector<Inst> insts;
+    insts.reserve(spv.size() / 3u + 8u);
+    bool in_func = false;
+    for (size_t p = 5u; p < spv.size(); ) {
+        uint32_t w0 = spv[p];
+        uint32_t wc = w0 >> 16;
+        uint32_t op = w0 & 0xFFFFu;
+        if (wc == 0u || p + wc > spv.size()) return fail("trunc");
+        insts.push_back({op, wc, p});
+        if (op == OpFunction) in_func = true;
+        else if (op == OpFunctionEnd) in_func = false;
+        else if (!in_func) {
+            if (op == OpEntryPoint && wc >= 4u) {
+                entry_count++;
+                if (spv[p + 1] != 3u) return fail("not_geom_entry");
+                entry_id = spv[p + 2];
+            } else if (op == OpExecutionMode && wc >= 3u) {
+                emodes.push_back({spv[p + 1], spv[p + 2], wc >= 4u ? spv[p + 3] : 0u, wc >= 4u});
+            } else if (op == OpDecorate && wc >= 3u) {
+                uint32_t tid = spv[p + 1], d = spv[p + 2];
+                if (d == DecorationBuiltIn && wc >= 4u) decos[tid].builtin = (int32_t)spv[p + 3];
+                else if (d == DecorationLocation && wc >= 4u) decos[tid].loc = (int32_t)spv[p + 3];
+                else if (d == DecorationComponent && wc >= 4u) decos[tid].comp = (int32_t)spv[p + 3];
+                else if (d == DecorationXfbBuffer || d == DecorationXfbStride) decos[tid].has_xfb = true;
+            } else if (op == OpMemberDecorate && wc >= 4u) {
+                uint32_t tid = spv[p + 1], mem = spv[p + 2], d = spv[p + 3];
+                auto& md = mdecos[mkey(tid, mem)];
+                if (d == DecorationBuiltIn && wc >= 5u) md.builtin = (int32_t)spv[p + 4];
+                else if (d == DecorationLocation && wc >= 5u) md.loc = (int32_t)spv[p + 4];
+                else if (d == DecorationComponent && wc >= 5u) md.comp = (int32_t)spv[p + 4];
+                else if (d == DecorationXfbBuffer || d == DecorationXfbStride) md.has_xfb = true;
+            } else if (op == OpDecorationGroup || op == OpGroupDecorate || op == OpGroupMemberDecorate) {
+                return fail("deco_group");
+            } else if (op == OpTypeVoid && wc >= 2u) {
+                types[spv[p + 1]].kind = TKind::Void;
+            } else if (op == OpTypeBool && wc >= 2u) {
+                types[spv[p + 1]].kind = TKind::Bool;
+            } else if (op == OpTypeInt && wc >= 4u) {
+                TypeInfo t; t.kind = TKind::Int; t.width = spv[p + 2]; t.is_signed = (spv[p + 3] != 0u);
+                types[spv[p + 1]] = t;
+            } else if (op == OpTypeFloat && wc >= 3u) {
+                TypeInfo t; t.kind = TKind::Float; t.width = spv[p + 2];
+                types[spv[p + 1]] = t;
+            } else if (op == OpTypeVector && wc >= 4u) {
+                TypeInfo t; t.kind = TKind::Vec; t.elem = spv[p + 2]; t.count = spv[p + 3];
+                types[spv[p + 1]] = t;
+            } else if (op == OpTypeArray && wc >= 4u) {
+                TypeInfo t; t.kind = TKind::Arr; t.elem = spv[p + 2]; t.len_id = spv[p + 3];
+                types[spv[p + 1]] = t;
+            } else if (op == OpTypeStruct && wc >= 2u) {
+                TypeInfo t; t.kind = TKind::Struct;
+                for (uint32_t k = 2u; k < wc; ++k) t.members.push_back(spv[p + k]);
+                types[spv[p + 1]] = std::move(t);
+            } else if (op == OpTypePointer && wc >= 4u) {
+                TypeInfo t; t.kind = TKind::Ptr; t.sclass = spv[p + 2]; t.elem = spv[p + 3];
+                types[spv[p + 1]] = t;
+            } else if (op == OpTypeFunction && wc >= 3u) {
+                TypeInfo t; t.kind = TKind::Func; t.elem = spv[p + 2];
+                for (uint32_t k = 3u; k < wc; ++k) t.members.push_back(spv[p + k]);
+                types[spv[p + 1]] = std::move(t);
+            } else if (op == OpConstantTrue && wc >= 3u) {
+                consts[spv[p + 2]] = {ConstRaw::Bool, spv[p + 1], 1u, true, {}};
+            } else if (op == OpConstantFalse && wc >= 3u) {
+                consts[spv[p + 2]] = {ConstRaw::Bool, spv[p + 1], 0u, false, {}};
+            } else if (op == OpConstant && wc >= 4u) {
+                auto it = types.find(spv[p + 1]);
+                if (it != types.end() && (it->second.kind == TKind::Int || it->second.kind == TKind::Float) && it->second.width == 32u && wc == 4u) {
+                    consts[spv[p + 2]] = {ConstRaw::U32, spv[p + 1], spv[p + 3], false, {}};
+                }
+            } else if (op == OpConstantNull && wc >= 3u) {
+                consts[spv[p + 2]] = {ConstRaw::Null, spv[p + 1], 0u, false, {}};
+            } else if (op == OpConstantComposite && wc >= 3u) {
+                ConstRaw cr; cr.kind = ConstRaw::Composite; cr.type_id = spv[p + 1];
+                for (uint32_t k = 3u; k < wc; ++k) cr.elems.push_back(spv[p + k]);
+                consts[spv[p + 2]] = std::move(cr);
+            } else if (op >= OpSpecConstantTrue && op <= OpSpecConstantOp) {
+                return fail("spec_const");
+            } else if (op == OpVariable && wc >= 4u) {
+                global_vars.push_back({spv[p + 2], spv[p + 1], spv[p + 3], wc >= 5u ? spv[p + 4] : 0u});
+            }
+        }
+        p += wc;
+    }
+    if (entry_count != 1u || entry_id == 0u) return fail("entry_count");
+
+    bool has_tris = false, has_tristrip = false;
+    uint32_t invoc = 1u, max_v = 0u;
+    for (const auto& em : emodes) {
+        if (em.target != entry_id) continue;
+        if (em.mode == 0u && em.has_arg) invoc = em.arg;
+        else if (em.mode == 22u) has_tris = true;
+        else if (em.mode == 19u || em.mode == 20u || em.mode == 21u || em.mode == 23u) return fail("in_topo");
+        else if (em.mode == 26u && em.has_arg) max_v = em.arg;
+        else if (em.mode == 29u) has_tristrip = true;
+        else if (em.mode == 27u || em.mode == 28u) return fail("out_topo");
+        else if (em.mode == ExecutionModeXfb) return fail("xfb_mode");
+    }
+    if (!has_tris || !has_tristrip || invoc != 1u || max_v != 3u) return fail("exec_mode");
+
+    auto get_const_u32 = [&](uint32_t cid, uint32_t& out) -> bool {
+        auto it = consts.find(cid);
+        if (it == consts.end()) return false;
+        if (it->second.kind == ConstRaw::U32) { out = it->second.u32; return true; }
+        if (it->second.kind == ConstRaw::Null) { out = 0u; return true; }
+        return false;
+    };
+    for (auto& kv : types) {
+        if (kv.second.kind == TKind::Arr) {
+            uint32_t n = 0u;
+            if (!get_const_u32(kv.second.len_id, n) || n > 64u) kv.second.count = 0xFFFFFFFFu;
+            else kv.second.count = n;
+        }
+    }
+
+    auto leaf_count = [&](auto& self, uint32_t tid, int depth) -> uint32_t {
+        if (depth > 8) return 0u;
+        auto it = types.find(tid);
+        if (it == types.end()) return 0u;
+        const auto& t = it->second;
+        if (t.kind == TKind::Bool || t.kind == TKind::Int || t.kind == TKind::Float) return 1u;
+        if (t.kind == TKind::Vec) return (t.count >= 1u && t.count <= 4u) ? t.count : 0u;
+        if (t.kind == TKind::Arr) {
+            if (t.count == 0xFFFFFFFFu || t.count == 0u) return 0u;
+            uint32_t ec = self(self, t.elem, depth + 1);
+            return (ec > 0u && ec * t.count <= 256u) ? (ec * t.count) : 0u;
+        }
+        if (t.kind == TKind::Struct) {
+            uint32_t sum = 0u;
+            for (uint32_t m : t.members) {
+                uint32_t mc = self(self, m, depth + 1);
+                if (mc == 0u || sum + mc > 256u) return 0u;
+                sum += mc;
+            }
+            return sum;
+        }
+        return 0u;
+    };
+
+    enum class VKind : uint8_t { Unknown, ConstBool, ConstU32, InPos, InAttr };
+    struct Val {
+        VKind kind = VKind::Unknown;
+        uint8_t vtx = 0u;
+        uint8_t loc = 0u;
+        uint8_t comp = 0u;
+        bool is_int32 = false;
+        bool b = false;
+        uint32_t u32 = 0u;
+    };
+    enum class OutKind : uint8_t { Forbidden, Pos, Layer, Attr };
+    struct OutMeta {
+        OutKind kind = OutKind::Forbidden;
+        uint8_t loc = 0u;
+        uint8_t comp = 0u;
+    };
+    struct VarState {
+        uint32_t sclass = 0u;
+        uint32_t val_type = 0u;
+        std::vector<Val> vals;
+        std::vector<uint8_t> written;
+        std::vector<OutMeta> ometa;
+    };
+    std::unordered_map<uint32_t, VarState> vars;
+
+    auto is_scalar_or_vec32 = [&](uint32_t tid, bool& is_int, bool& is_flt, uint32_t& ncomp) -> bool {
+        auto it = types.find(tid);
+        if (it == types.end()) return false;
+        if (it->second.kind == TKind::Int && it->second.width == 32u) { is_int = true; is_flt = false; ncomp = 1u; return true; }
+        if (it->second.kind == TKind::Float && it->second.width == 32u) { is_int = false; is_flt = true; ncomp = 1u; return true; }
+        if (it->second.kind == TKind::Vec) {
+            auto eit = types.find(it->second.elem);
+            if (eit == types.end()) return false;
+            if (eit->second.kind == TKind::Int && eit->second.width == 32u) { is_int = true; is_flt = false; ncomp = it->second.count; return ncomp >= 1u && ncomp <= 4u; }
+            if (eit->second.kind == TKind::Float && eit->second.width == 32u) { is_int = false; is_flt = true; ncomp = it->second.count; return ncomp >= 1u && ncomp <= 4u; }
+        }
+        return false;
+    };
+
+    auto eval_const = [&](auto& self, uint32_t cid, std::vector<Val>& out) -> bool {
+        auto it = consts.find(cid);
+        if (it == consts.end()) return false;
+        const auto& cr = it->second;
+        if (cr.kind == ConstRaw::Bool) { Val v; v.kind = VKind::ConstBool; v.b = cr.b; out.push_back(v); return true; }
+        if (cr.kind == ConstRaw::U32)  { Val v; v.kind = VKind::ConstU32; v.u32 = cr.u32; out.push_back(v); return true; }
+        if (cr.kind == ConstRaw::Null) {
+            uint32_t n = leaf_count(leaf_count, cr.type_id, 0);
+            if (n == 0u) return false;
+            Val v; v.kind = VKind::ConstU32; v.u32 = 0u;
+            auto tit = types.find(cr.type_id);
+            if (tit != types.end() && tit->second.kind == TKind::Bool) { v.kind = VKind::ConstBool; v.b = false; }
+            out.insert(out.end(), n, v);
+            return true;
+        }
+        if (cr.kind == ConstRaw::Composite) {
+            for (uint32_t e : cr.elems) if (!self(self, e, out)) return false;
+            return true;
+        }
+        return false;
+    };
+
+    uint32_t pos_decl_mask = 0u;
+    uint32_t layer_decl_cnt = 0u;
+    std::vector<std::pair<uint32_t, uint32_t>> req_out_leaves;
+
+    auto fill_in_elem = [&](auto& self, uint32_t tid, uint32_t vtx, const Deco& d, std::vector<Val>& dst, int depth) -> void {
+        if (depth > 6) return;
+        auto it = types.find(tid);
+        if (it == types.end()) return;
+        const auto& t = it->second;
+        if (t.kind == TKind::Struct) {
+            int32_t cur_loc = d.loc;
+            for (uint32_t mi = 0u; mi < t.members.size(); ++mi) {
+                Deco md = d;
+                auto mit = mdecos.find(mkey(tid, mi));
+                if (mit != mdecos.end()) {
+                    if (mit->second.builtin >= 0) md.builtin = mit->second.builtin;
+                    if (mit->second.loc >= 0) { md.loc = mit->second.loc; cur_loc = md.loc; }
+                    else if (md.builtin < 0 && cur_loc >= 0) { md.loc = cur_loc; }
+                    md.comp = mit->second.comp;
+                } else if (md.builtin < 0 && cur_loc >= 0) {
+                    md.loc = cur_loc;
+                }
+                self(self, t.members[mi], vtx, md, dst, depth + 1);
+                if (md.builtin < 0 && cur_loc >= 0) cur_loc++;
+            }
+            return;
+        }
+        bool is_int = false, is_flt = false; uint32_t nc = 0u;
+        if (is_scalar_or_vec32(tid, is_int, is_flt, nc)) {
+            if (d.builtin == 0 && is_flt && nc == 4u) {
+                for (uint32_t c = 0u; c < 4u; ++c) { Val v; v.kind = VKind::InPos; v.vtx = (uint8_t)vtx; v.comp = (uint8_t)c; dst.push_back(v); }
+                return;
+            }
+            if (d.builtin < 0 && d.loc >= 0 && d.loc < 32 && d.comp >= 0 && (uint32_t)d.comp + nc <= 4u) {
+                for (uint32_t c = 0u; c < nc; ++c) {
+                    Val v; v.kind = VKind::InAttr; v.vtx = (uint8_t)vtx;
+                    v.loc = (uint8_t)d.loc; v.comp = (uint8_t)(d.comp + c); v.is_int32 = is_int;
+                    dst.push_back(v);
+                }
+                return;
+            }
+        }
+        uint32_t n = leaf_count(leaf_count, tid, 0);
+        dst.insert(dst.end(), n, Val{});
+    };
+
+    auto fill_out_elem = [&](auto& self, uint32_t vid, uint32_t tid, const Deco& d, VarState& vs, int depth) -> bool {
+        if (depth > 6) return false;
+        auto it = types.find(tid);
+        if (it == types.end()) return false;
+        const auto& t = it->second;
+        if (t.kind == TKind::Struct) {
+            int32_t cur_loc = d.loc;
+            for (uint32_t mi = 0u; mi < t.members.size(); ++mi) {
+                Deco md = d;
+                auto mit = mdecos.find(mkey(tid, mi));
+                if (mit != mdecos.end()) {
+                    if (mit->second.has_xfb) return false;
+                    if (mit->second.builtin >= 0) md.builtin = mit->second.builtin;
+                    if (mit->second.loc >= 0) { md.loc = mit->second.loc; cur_loc = md.loc; }
+                    else if (md.builtin < 0 && cur_loc >= 0) { md.loc = cur_loc; }
+                    md.comp = mit->second.comp;
+                } else if (md.builtin < 0 && cur_loc >= 0) {
+                    md.loc = cur_loc;
+                }
+                if (!self(self, vid, t.members[mi], md, vs, depth + 1)) return false;
+                if (md.builtin < 0 && cur_loc >= 0) cur_loc++;
+            }
+            return true;
+        }
+        bool is_int = false, is_flt = false; uint32_t nc = 0u;
+        if (is_scalar_or_vec32(tid, is_int, is_flt, nc)) {
+            if (d.builtin == 0) {
+                if (!is_flt || nc != 4u) return false;
+                for (uint32_t c = 0u; c < 4u; ++c) {
+                    req_out_leaves.push_back({vid, (uint32_t)vs.ometa.size()});
+                    vs.ometa.push_back({OutKind::Pos, 0u, (uint8_t)c});
+                    pos_decl_mask |= (1u << c);
+                }
+                return true;
+            }
+            if (d.builtin == 9) {
+                if (!is_int || nc != 1u) return false;
+                req_out_leaves.push_back({vid, (uint32_t)vs.ometa.size()});
+                vs.ometa.push_back({OutKind::Layer, 0u, 0u});
+                layer_decl_cnt++;
+                return true;
+            }
+            if (d.builtin < 0) {
+                if (d.loc < 0 || d.loc >= 32 || d.comp < 0 || (uint32_t)d.comp + nc > 4u) return false;
+                for (uint32_t c = 0u; c < nc; ++c) {
+                    req_out_leaves.push_back({vid, (uint32_t)vs.ometa.size()});
+                    vs.ometa.push_back({OutKind::Attr, (uint8_t)d.loc, (uint8_t)(d.comp + c)});
+                }
+                return true;
+            }
+            for (uint32_t c = 0u; c < nc; ++c) vs.ometa.push_back({OutKind::Forbidden, 0u, 0u});
+            return true;
+        }
+        if (d.builtin >= 0) {
+            uint32_t n = leaf_count(leaf_count, tid, 0);
+            if (n == 0u) return false;
+            vs.ometa.insert(vs.ometa.end(), n, OutMeta{OutKind::Forbidden, 0u, 0u});
+            return true;
+        }
+        return false;
+    };
+
+    for (const auto& gv : global_vars) {
+        if (gv.sclass != StorageClassInput && gv.sclass != StorageClassOutput && gv.sclass != StorageClassPrivate) {
+            return fail("global_storage_class");
+        }
+        auto pit = types.find(gv.ptr_type);
+        if (pit == types.end() || pit->second.kind != TKind::Ptr) return fail("var_ptr_type");
+        uint32_t vt = pit->second.elem;
+        uint32_t n = leaf_count(leaf_count, vt, 0);
+        if (n == 0u) return fail("var_leaf_count");
+        Deco d;
+        auto dit = decos.find(gv.id);
+        if (dit != decos.end()) d = dit->second;
+        if (d.has_xfb) return fail("var_xfb");
+
+        VarState vs;
+        vs.sclass = gv.sclass;
+        vs.val_type = vt;
+        if (gv.sclass == StorageClassInput) {
+            auto vtit = types.find(vt);
+            if (vtit != types.end() && vtit->second.kind == TKind::Arr && vtit->second.count == 3u) {
+                vs.vals.reserve(n);
+                for (uint32_t vtx = 0u; vtx < 3u; ++vtx) {
+                    fill_in_elem(fill_in_elem, vtit->second.elem, vtx, d, vs.vals, 0);
+                }
+                if (vs.vals.size() != n) return fail("in_flatten");
+            } else if (d.builtin == 7 || d.builtin == 8) {
+                vs.vals.assign(n, Val{});
+            } else {
+                return fail("in_not_arr3");
+            }
+        } else if (gv.sclass == StorageClassOutput) {
+            vs.vals.assign(n, Val{});
+            vs.written.assign(n, 0u);
+            vs.ometa.reserve(n);
+            if (!fill_out_elem(fill_out_elem, gv.id, vt, d, vs, 0) || vs.ometa.size() != n) return fail("out_flatten");
+        } else {
+            vs.vals.assign(n, Val{});
+            if (gv.init_id != 0u) {
+                std::vector<Val> iv;
+                if (eval_const(eval_const, gv.init_id, iv) && iv.size() == n) vs.vals = std::move(iv);
+            }
+        }
+        vars[gv.id] = std::move(vs);
+    }
+    if (pos_decl_mask != 0xFu || layer_decl_cnt != 1u) return fail("missing_pos_or_layer");
+
+    size_t f_start = insts.size(), f_end = insts.size();
+    for (size_t i = 0u; i < insts.size(); ++i) {
+        if (insts[i].op == OpFunction && insts[i].wc >= 5u && spv[insts[i].off + 2] == entry_id) {
+            f_start = i + 1u;
+            for (size_t j = f_start; j < insts.size(); ++j) {
+                if (insts[j].op == OpFunctionEnd) { f_end = j; break; }
+            }
+            break;
+        }
+    }
+    if (f_start >= f_end || f_end - f_start > 4096u) return fail("entry_body");
+
+    std::unordered_map<uint32_t, size_t> label_idx;
+    size_t first_label = insts.size();
+    for (size_t i = f_start; i < f_end; ++i) {
+        if (insts[i].op == OpLabel && insts[i].wc >= 2u) {
+            if (first_label == insts.size()) first_label = i;
+            label_idx[spv[insts[i].off + 1]] = i;
+        }
+    }
+    if (first_label == insts.size()) return fail("no_label");
+
+    struct PtrRef { uint32_t var_id = 0u; uint32_t off = 0u; uint32_t val_type = 0u; };
+    std::unordered_map<uint32_t, PtrRef> ptrs;
+    for (const auto& kv : vars) ptrs[kv.first] = {kv.first, 0u, kv.second.val_type};
+
+    struct SsaVal { uint32_t type_id = 0u; std::vector<Val> vals; };
+    std::unordered_map<uint32_t, SsaVal> ssa;
+    auto get_ssa = [&](uint32_t id, std::vector<Val>& out) -> bool {
+        auto it = ssa.find(id);
+        if (it != ssa.end()) { out = it->second.vals; return true; }
+        std::vector<Val> cv;
+        if (eval_const(eval_const, id, cv)) { out = std::move(cv); return true; }
+        return false;
+    };
+    auto get_val_type = [&](uint32_t id) -> uint32_t {
+        auto it = ssa.find(id);
+        if (it != ssa.end()) return it->second.type_id;
+        auto cit = consts.find(id);
+        if (cit != consts.end()) return cit->second.type_id;
+        return 0u;
+    };
+
+    uint32_t emit_count = 0u;
+    bool ended = false;
+    bool have_layer_src = false;
+    uint8_t layer_loc = 0u, layer_comp = 0u;
+
+    std::unordered_set<uint32_t> visited_labels;
+    size_t pc = first_label;
+    uint32_t steps = 0u;
+    while (pc < f_end) {
+        if (++steps > 8192u) return fail("step_limit");
+        const Inst& in = insts[pc];
+        const size_t p = in.off;
+        const uint32_t op = in.op, wc = in.wc;
+        if (op == OpLabel) {
+            uint32_t lid = spv[p + 1];
+            if (!visited_labels.insert(lid).second || visited_labels.size() > 64u) return fail("loop_or_revisit");
+            pc++; continue;
+        }
+        if (op == OpNop || op == OpLine || op == 317u /*OpNoLine*/ || op == OpSelectionMerge) { pc++; continue; }
+        if (op == OpVariable && wc >= 4u) {
+            if (spv[p + 3] != StorageClassFunction) return fail("func_var_sc");
+            uint32_t vid = spv[p + 2];
+            auto pit = types.find(spv[p + 1]);
+            if (pit == types.end() || pit->second.kind != TKind::Ptr) return fail("func_var_ptr");
+            uint32_t vt = pit->second.elem;
+            uint32_t n = leaf_count(leaf_count, vt, 0);
+            if (n == 0u) return fail("func_var_leaves");
+            VarState vs; vs.sclass = StorageClassFunction; vs.val_type = vt; vs.vals.assign(n, Val{});
+            if (wc >= 5u) {
+                std::vector<Val> iv;
+                if (get_ssa(spv[p + 4], iv) && iv.size() == n) vs.vals = std::move(iv);
+            }
+            vars[vid] = std::move(vs);
+            ptrs[vid] = {vid, 0u, vt};
+            pc++; continue;
+        }
+        if ((op == OpAccessChain || op == OpInBoundsAccessChain) && wc >= 4u) {
+            auto bit = ptrs.find(spv[p + 3]);
+            if (bit == ptrs.end()) return fail("ac_base");
+            PtrRef pr = bit->second;
+            for (uint32_t k = 4u; k < wc; ++k) {
+                uint32_t idx = 0u;
+                if (!get_const_u32(spv[p + k], idx)) return fail("ac_dyn_idx");
+                auto tit = types.find(pr.val_type);
+                if (tit == types.end()) return fail("ac_type");
+                const auto& t = tit->second;
+                if (t.kind == TKind::Arr) {
+                    if (idx >= t.count || t.count == 0xFFFFFFFFu) return fail("ac_arr_oob");
+                    pr.off += idx * leaf_count(leaf_count, t.elem, 0);
+                    pr.val_type = t.elem;
+                } else if (t.kind == TKind::Vec) {
+                    if (idx >= t.count) return fail("ac_vec_oob");
+                    pr.off += idx;
+                    pr.val_type = t.elem;
+                } else if (t.kind == TKind::Struct) {
+                    if (idx >= t.members.size()) return fail("ac_struct_oob");
+                    for (uint32_t mi = 0u; mi < idx; ++mi) pr.off += leaf_count(leaf_count, t.members[mi], 0);
+                    pr.val_type = t.members[idx];
+                } else return fail("ac_kind");
+            }
+            ptrs[spv[p + 2]] = pr;
+            pc++; continue;
+        }
+        if (op == OpLoad && wc >= 4u) {
+            auto bit = ptrs.find(spv[p + 3]);
+            if (bit == ptrs.end()) return fail("load_ptr");
+            if (wc >= 5u && (spv[p + 4] & ~0x3u) != 0u) return fail("load_mem_access");
+            const auto& vs = vars.at(bit->second.var_id);
+            uint32_t n = leaf_count(leaf_count, spv[p + 1], 0);
+            if (n == 0u || bit->second.off + n > vs.vals.size()) return fail("load_oob");
+            SsaVal sv; sv.type_id = spv[p + 1];
+            sv.vals.assign(vs.vals.begin() + bit->second.off, vs.vals.begin() + bit->second.off + n);
+            ssa[spv[p + 2]] = std::move(sv);
+            pc++; continue;
+        }
+        if (op == OpStore && wc >= 3u) {
+            auto bit = ptrs.find(spv[p + 1]);
+            if (bit == ptrs.end()) return fail("store_ptr");
+            if (wc >= 4u && (spv[p + 3] & ~0x3u) != 0u) return fail("store_mem_access");
+            auto& vs = vars.at(bit->second.var_id);
+            if (vs.sclass == StorageClassInput) return fail("store_input");
+            std::vector<Val> sv;
+            uint32_t n = leaf_count(leaf_count, bit->second.val_type, 0);
+            if (!get_ssa(spv[p + 2], sv)) sv.assign(n, Val{});
+            if (n == 0u || sv.size() != n || bit->second.off + n > vs.vals.size()) return fail("store_oob");
+            for (uint32_t k = 0u; k < n; ++k) {
+                uint32_t li = bit->second.off + k;
+                if (vs.sclass == StorageClassOutput) {
+                    if (vs.ometa[li].kind == OutKind::Forbidden) return fail("store_forbidden_builtin");
+                    vs.written[li] = 1u;
+                }
+                vs.vals[li] = sv[k];
+            }
+            pc++; continue;
+        }
+        if (op == OpCopyObject && wc >= 4u) {
+            auto pit = ptrs.find(spv[p + 3]);
+            if (pit != ptrs.end()) { ptrs[spv[p + 2]] = pit->second; pc++; continue; }
+            std::vector<Val> sv;
+            if (get_ssa(spv[p + 3], sv)) ssa[spv[p + 2]] = {spv[p + 1], std::move(sv)};
+            pc++; continue;
+        }
+        if (op == OpBitcast && wc >= 4u) {
+            bool di = false, df = false, si = false, sf = false; uint32_t dn = 0u, sn = 0u;
+            uint32_t st = get_val_type(spv[p + 3]);
+            if (is_scalar_or_vec32(spv[p + 1], di, df, dn) && is_scalar_or_vec32(st, si, sf, sn) && dn == sn) {
+                std::vector<Val> sv;
+                if (get_ssa(spv[p + 3], sv) && sv.size() == dn) {
+                    for (auto& v : sv) if (v.kind == VKind::ConstBool) v = Val{};
+                    ssa[spv[p + 2]] = {spv[p + 1], std::move(sv)};
+                }
+            }
+            pc++; continue;
+        }
+        if (op == OpCompositeConstruct && wc >= 4u) {
+            SsaVal sv; sv.type_id = spv[p + 1];
+            bool ok = true;
+            for (uint32_t k = 3u; k < wc; ++k) {
+                std::vector<Val> ev;
+                uint32_t et = get_val_type(spv[p + k]);
+                if (!get_ssa(spv[p + k], ev)) {
+                    uint32_t en = leaf_count(leaf_count, et, 0);
+                    if (en == 0u) { ok = false; break; }
+                    ev.assign(en, Val{});
+                }
+                sv.vals.insert(sv.vals.end(), ev.begin(), ev.end());
+            }
+            if (ok) ssa[spv[p + 2]] = std::move(sv);
+            pc++; continue;
+        }
+        if (op == OpCompositeExtract && wc >= 5u) {
+            uint32_t ct = get_val_type(spv[p + 3]);
+            std::vector<Val> cv;
+            if (ct != 0u && get_ssa(spv[p + 3], cv)) {
+                uint32_t off = 0u, cur = ct; bool ok = true;
+                for (uint32_t k = 4u; k < wc && ok; ++k) {
+                    uint32_t idx = spv[p + k];
+                    auto tit = types.find(cur);
+                    if (tit == types.end()) { ok = false; break; }
+                    const auto& t = tit->second;
+                    if (t.kind == TKind::Vec && idx < t.count) { off += idx; cur = t.elem; }
+                    else if (t.kind == TKind::Arr && idx < t.count && t.count != 0xFFFFFFFFu) { off += idx * leaf_count(leaf_count, t.elem, 0); cur = t.elem; }
+                    else if (t.kind == TKind::Struct && idx < t.members.size()) { for (uint32_t mi = 0u; mi < idx; ++mi) off += leaf_count(leaf_count, t.members[mi], 0); cur = t.members[idx]; }
+                    else ok = false;
+                }
+                uint32_t n = ok ? leaf_count(leaf_count, spv[p + 1], 0) : 0u;
+                if (ok && n > 0u && off + n <= cv.size()) {
+                    ssa[spv[p + 2]] = {spv[p + 1], std::vector<Val>(cv.begin() + off, cv.begin() + off + n)};
+                }
+            }
+            pc++; continue;
+        }
+        if (op == OpCompositeInsert && wc >= 6u) {
+            uint32_t ct = spv[p + 1];
+            std::vector<Val> ov, cv;
+            if (get_ssa(spv[p + 3], ov) && get_ssa(spv[p + 4], cv)) {
+                uint32_t off = 0u, cur = ct; bool ok = true;
+                for (uint32_t k = 5u; k < wc && ok; ++k) {
+                    uint32_t idx = spv[p + k];
+                    auto tit = types.find(cur);
+                    if (tit == types.end()) { ok = false; break; }
+                    const auto& t = tit->second;
+                    if (t.kind == TKind::Vec && idx < t.count) { off += idx; cur = t.elem; }
+                    else if (t.kind == TKind::Arr && idx < t.count && t.count != 0xFFFFFFFFu) { off += idx * leaf_count(leaf_count, t.elem, 0); cur = t.elem; }
+                    else if (t.kind == TKind::Struct && idx < t.members.size()) { for (uint32_t mi = 0u; mi < idx; ++mi) off += leaf_count(leaf_count, t.members[mi], 0); cur = t.members[idx]; }
+                    else ok = false;
+                }
+                if (ok && off + ov.size() <= cv.size()) {
+                    for (size_t k = 0u; k < ov.size(); ++k) cv[off + k] = ov[k];
+                    ssa[spv[p + 2]] = {ct, std::move(cv)};
+                }
+            }
+            pc++; continue;
+        }
+        if (op == OpVectorShuffle && wc >= 6u) {
+            std::vector<Val> v1, v2;
+            uint32_t n1 = leaf_count(leaf_count, get_val_type(spv[p + 3]), 0);
+            uint32_t n2 = leaf_count(leaf_count, get_val_type(spv[p + 4]), 0);
+            if (!get_ssa(spv[p + 3], v1)) v1.assign(n1, Val{});
+            if (!get_ssa(spv[p + 4], v2)) v2.assign(n2, Val{});
+            if (n1 > 0u && n2 > 0u) {
+                SsaVal sv; sv.type_id = spv[p + 1];
+                for (uint32_t k = 5u; k < wc; ++k) {
+                    uint32_t idx = spv[p + k];
+                    if (idx < v1.size()) sv.vals.push_back(v1[idx]);
+                    else if (idx < v1.size() + v2.size()) sv.vals.push_back(v2[idx - v1.size()]);
+                    else sv.vals.push_back(Val{});
+                }
+                ssa[spv[p + 2]] = std::move(sv);
+            }
+            pc++; continue;
+        }
+        if ((op == OpLogicalNot && wc >= 4u) ||
+            ((op == OpLogicalOr || op == OpLogicalAnd || (op >= OpIEqual && op <= OpSLessThanEqual)) && wc >= 5u)) {
+            uint32_t n = leaf_count(leaf_count, spv[p + 1], 0);
+            if (n > 0u) {
+                SsaVal sv; sv.type_id = spv[p + 1]; sv.vals.assign(n, Val{});
+                std::vector<Val> a, b;
+                if (op == OpLogicalNot) {
+                    if (get_ssa(spv[p + 3], a) && a.size() == n) {
+                        for (uint32_t k = 0u; k < n; ++k) if (a[k].kind == VKind::ConstBool) { sv.vals[k].kind = VKind::ConstBool; sv.vals[k].b = !a[k].b; }
+                    }
+                } else if (get_ssa(spv[p + 3], a) && get_ssa(spv[p + 4], b) && a.size() == n && b.size() == n) {
+                    for (uint32_t k = 0u; k < n; ++k) {
+                        if ((op == OpLogicalOr || op == OpLogicalAnd) && a[k].kind == VKind::ConstBool && b[k].kind == VKind::ConstBool) {
+                            sv.vals[k].kind = VKind::ConstBool;
+                            sv.vals[k].b = (op == OpLogicalOr) ? (a[k].b || b[k].b) : (a[k].b && b[k].b);
+                        } else if (op >= OpIEqual && a[k].kind == VKind::ConstU32 && b[k].kind == VKind::ConstU32) {
+                            uint32_t ua = a[k].u32, ub = b[k].u32;
+                            int32_t sa = (int32_t)ua, sb = (int32_t)ub;
+                            bool r = false;
+                            if      (op == OpIEqual)            r = (ua == ub);
+                            else if (op == OpINotEqual)         r = (ua != ub);
+                            else if (op == OpUGreaterThan)      r = (ua > ub);
+                            else if (op == OpSGreaterThan)      r = (sa > sb);
+                            else if (op == OpUGreaterThanEqual) r = (ua >= ub);
+                            else if (op == OpSGreaterThanEqual) r = (sa >= sb);
+                            else if (op == OpULessThan)         r = (ua < ub);
+                            else if (op == OpSLessThan)         r = (sa < sb);
+                            else if (op == OpULessThanEqual)    r = (ua <= ub);
+                            else if (op == OpSLessThanEqual)    r = (sa <= sb);
+                            sv.vals[k].kind = VKind::ConstBool; sv.vals[k].b = r;
+                        }
+                    }
+                }
+                ssa[spv[p + 2]] = std::move(sv);
+            }
+            pc++; continue;
+        }
+        if (op == OpSelect && wc >= 6u) {
+            uint32_t n = leaf_count(leaf_count, spv[p + 1], 0);
+            std::vector<Val> cv, tv, fv;
+            if (n > 0u && get_ssa(spv[p + 3], cv)) {
+                if (!get_ssa(spv[p + 4], tv)) tv.assign(n, Val{});
+                if (!get_ssa(spv[p + 5], fv)) fv.assign(n, Val{});
+                if (tv.size() == n && fv.size() == n && (cv.size() == 1u || cv.size() == n)) {
+                    SsaVal sv; sv.type_id = spv[p + 1]; sv.vals.assign(n, Val{});
+                    for (uint32_t k = 0u; k < n; ++k) {
+                        const Val& c = (cv.size() == 1u) ? cv[0] : cv[k];
+                        if (c.kind == VKind::ConstBool) sv.vals[k] = c.b ? tv[k] : fv[k];
+                    }
+                    ssa[spv[p + 2]] = std::move(sv);
+                }
+            }
+            pc++; continue;
+        }
+        if (op == OpEmitVertex) {
+            if (ended || emit_count >= 3u) return fail("emit_count");
+            for (const auto& rl : req_out_leaves) {
+                const auto& vs = vars.at(rl.first);
+                const uint32_t li = rl.second;
+                if (!vs.written[li]) return fail("out_unwritten");
+                const Val& v = vs.vals[li];
+                const OutMeta& om = vs.ometa[li];
+                if (om.kind == OutKind::Pos) {
+                    if (v.kind != VKind::InPos || v.vtx != emit_count || v.comp != om.comp) return fail("pos_mismatch");
+                } else if (om.kind == OutKind::Layer) {
+                    if (v.kind != VKind::InAttr || v.vtx != emit_count || !v.is_int32) return fail("layer_mismatch");
+                    if (!have_layer_src) { layer_loc = v.loc; layer_comp = v.comp; have_layer_src = true; }
+                    else if (layer_loc != v.loc || layer_comp != v.comp) return fail("layer_src_varies");
+                } else if (om.kind == OutKind::Attr) {
+                    if (v.kind != VKind::InAttr || v.vtx != emit_count || v.loc != om.loc || v.comp != om.comp) return fail("attr_mismatch");
+                }
+            }
+            emit_count++;
+            for (auto& kv : vars) {
+                if (kv.second.sclass == StorageClassOutput) {
+                    std::fill(kv.second.vals.begin(), kv.second.vals.end(), Val{});
+                    std::fill(kv.second.written.begin(), kv.second.written.end(), 0u);
+                }
+            }
+            pc++; continue;
+        }
+        if (op == OpEndPrimitive) {
+            if (emit_count != 3u) return fail("end_prim_early");
+            ended = true;
+            pc++; continue;
+        }
+        if (op == OpBranch && wc >= 2u) {
+            auto lit = label_idx.find(spv[p + 1]);
+            if (lit == label_idx.end()) return fail("br_target");
+            pc = lit->second; continue;
+        }
+        if (op == OpBranchConditional && wc >= 4u) {
+            std::vector<Val> cv;
+            if (!get_ssa(spv[p + 1], cv) || cv.size() != 1u || cv[0].kind != VKind::ConstBool) return fail("dyn_branch");
+            auto lit = label_idx.find(cv[0].b ? spv[p + 2] : spv[p + 3]);
+            if (lit == label_idx.end()) return fail("brc_target");
+            pc = lit->second; continue;
+        }
+        if (op == OpReturn) break;
+        if (op == OpUndef || (op >= 109u && op <= 206u && op != 117u && op != 120u)) {
+            pc++; continue;
+        }
+        if (dbg) fprintf(stderr, "[SmRast GS-Bypass] reject opcode=%u\n", op);
+        return none;
+    }
+
+    if (emit_count != 3u || !have_layer_src) return fail("final_emit_count");
+    if (dbg) fprintf(stderr, "[SmRast GS-Bypass] MATCH loc=%u comp=%u\n", layer_loc, layer_comp);
+    return {true, layer_loc, layer_comp};
 }

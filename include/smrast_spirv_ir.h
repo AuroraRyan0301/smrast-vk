@@ -61,6 +61,16 @@ bool sm_lower_wave_a4_spirv(std::vector<uint32_t>& spv, uint32_t lower_mask);
 // so it can safely execute inside the 1-dispatch Fused VS+FS Quad kernel.
 bool sm_spirv_vs_fused_quad_safe(const std::vector<uint32_t>& spv);
 
+// Fail-closed symbolic detector for pure 3-vertex pass-through gl_Layer Geometry Shaders
+// (triangles -> triangle_strip, max_vertices=3, invocations=1, no bindings/side effects,
+// identity gl_Position + all output (loc,comp), and gl_Layer copied from 32-bit int/uint input (loc,comp)).
+struct SmGsPassthroughLayerInfo {
+    bool    ok   = false;
+    uint8_t loc  = 0u;
+    uint8_t comp = 0u;
+};
+SmGsPassthroughLayerInfo sm_detect_passthrough_layer_gs(const std::vector<uint32_t>& spv);
+
 // Vulkan-independent specialization constant map entry (ABI-compatible fields with VkSpecializationMapEntry).
 struct SmSpirvSpecMapEntry {
     uint32_t constant_id = 0u;

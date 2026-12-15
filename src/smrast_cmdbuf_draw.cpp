@@ -761,8 +761,18 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
     bool use_tess            = (!is_mesh_draw && pipe->has_tess && pipe->tes_comp_pipe != VK_NULL_HANDLE);
     bool use_gs              = (!is_mesh_draw && pipe->has_gs && pipe->gs_comp_pipe != VK_NULL_HANDLE);
     bool use_mesh            = (is_mesh_draw && pipe->has_mesh && pipe->mesh_comp_pipe != VK_NULL_HANDLE);
+    static const bool kNoGsLayerBypass = (getenv("SMRAST_NO_GS_LAYER_BYPASS") != nullptr && atoi(getenv("SMRAST_NO_GS_LAYER_BYPASS")) != 0);
+    const uint32_t eff_vstride_cand = std::max(pipe->vs_out_stride_vec4, pipe->vert_stride_vec4);
+    const bool gs_prim_restart = ((dmask & (1u << 21u)) && scb->has_dyn_prim_restart) ? scb->dyn_prim_restart : pipe->prim_restart;
+    const bool gs_bypass_layer = (!kNoGsLayerBypass && scb->layered_stack_in_draw && use_gs && !use_tess && !use_mesh &&
+                                  pipe->gs_passthrough_layer && !is_indirect && !do_xfb && topo_code <= 1u &&
+                                  !(indexed && gs_prim_restart) && !(topo_code == 1u && pipe->fs_uses_flat_or_primid) &&
+                                  dep_img == nullptr && scb->layered_stack_h < 16384u && scb->layered_stack_lc < 512u &&
+                                  pipe->gs_layer_in_loc + 1u < eff_vstride_cand && eff_vstride_cand <= SM_VERT_STRIDE_VEC4);
+    const uint32_t eff_vstride = gs_bypass_layer ? eff_vstride_cand : pipe->vert_stride_vec4;
+    if (gs_bypass_layer) use_gs = false;
     bool use_emit            = (use_tess || use_gs || use_mesh);
-    uint32_t rslot           = (use_emit || do_xfb || scb->cond_render_active) ? 0u : scb->cur_rast_slot;
+    uint32_t rslot           = (use_emit || scb->layered_stack_in_draw || do_xfb || scb->cond_render_active) ? 0u : scb->cur_rast_slot;
     sm_ensure_slot_vis_ready(scb, W, scb->layered_stack_in_draw ? (scb->layered_stack_h * scb->layered_stack_lc) : H, 0u);
     const auto& S_init       = dev->rast.slot(0u);
     uint32_t tx = (W + 15) / 16, ty = (H + 15) / 16;
@@ -999,7 +1009,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
                              (eff_sf.writeMask & 0xFFu) == (eff_sb.writeMask & 0xFFu) &&
                              eff_sf.passOp == eff_sb.passOp)));
     const uint32_t max_batch_tris = 262144u;
-    bool direct_2d      = (!is_indirect && !use_gs && total_tris >= max_batch_tris);
+    bool direct_2d      = (!is_indirect && !use_gs && !scb->layered_stack_in_draw && total_tris >= max_batch_tris);
     static const bool kNoFqDepthWrite = (sm_config().no_fq_depth_write);
     bool fq_no_depth    = (!eff_dtest || dep_img == nullptr) && (!eff_dwrite || dep_img == nullptr);
     bool fq_ro_dtest    = (eff_dtest && dep_img != nullptr && !eff_dwrite && !pipe->fs_writes_depth && fq_ro_stest_ok);
@@ -1007,15 +1017,15 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
     bool fq_2tri_depth  = (!kNoFqDepthWrite && !fq_no_depth && !fq_ro_dtest && total_tris == 2u &&
                            dep_img != nullptr && !eff_db_en && fq_ro_stest_ok &&
                            !eff_stest && !any_blend && !pipe->logic_op_enable && !occ_active);
-    bool fused_quad_elig = (!is_indirect && !use_emit && !poly_non_fill && !do_xfb &&
+    bool fused_quad_elig = (!is_indirect && !use_emit && !scb->layered_stack_in_draw && !poly_non_fill && !do_xfb &&
                             topo_code <= 2u && total_tris <= 2u &&
                             !eff_no_fs && pipe->fs_comp_pipe != nullptr && !pipe->is_null_fs_stencil &&
                             (fq_no_depth || fq_ro_dtest || fq_1tri_depth || fq_2tri_depth));
     static const bool kBatchBlendPeel = (!sm_config().no_batch_blend);
     bool blend_m4_elig = (any_blend && !fused_quad_elig && !direct_2d && !wave_a2_m4 &&
                           !poly_non_fill && !use_late_z && !occ_active && !eff_no_fs && pipe->fs_comp_pipe != nullptr &&
-                          !pipe->is_null_fs_stencil && (is_indirect || use_emit || total_tris > 2u));
-    bool batchable_blend_elig = (kBatchBlendPeel && blend_m4_elig && !use_emit && !pipe->logic_op_enable &&
+                          !pipe->is_null_fs_stencil && (is_indirect || use_emit || gs_bypass_layer || total_tris > 2u));
+    bool batchable_blend_elig = (kBatchBlendPeel && blend_m4_elig && !use_emit && !scb->layered_stack_in_draw && !pipe->logic_op_enable &&
                                  stencil_batch_ok && !needs_stencil_dfail && !do_xfb && !eff_rast_discard &&
                                  !pipe->fs_writes_depth && !scb->cond_render_active &&
                                  (is_indirect || total_tris < max_batch_tris) && dyn_off_fit && !has_push_desc);
@@ -1032,7 +1042,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
     disp_in.equal_prepass_op    = equal_prepass_op;
     disp_in.batchable_blend     = batchable_blend_elig;
     disp_in.use_late_z          = use_late_z;
-    disp_in.use_emit            = use_emit;
+    disp_in.use_emit            = use_emit || scb->layered_stack_in_draw;
     disp_in.poly_non_fill       = poly_non_fill;
     disp_in.do_xfb              = do_xfb;
     disp_in.rast_discard        = eff_rast_discard;
@@ -1066,7 +1076,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
     }
 
     if (!disp.allow_hiz_cull || pass_msaa > 1u || eff_drect_en || wave_a2_m4) { can_use_hiz = false; use_prebin_hiz = false; }
-    bool can_batch      = disp.allow_mega_batch && !use_prim_bin && !wave_a1_no_fast;
+    bool can_batch      = disp.allow_mega_batch && !use_prim_bin && !wave_a1_no_fast && !scb->layered_stack_in_draw;
     bool fused_quad     = disp.allow_fused_quad && fused_quad_elig && !can_batch && !wave_a1_no_fast;
     static const bool kNoVsFsQuadFuse = (sm_config().no_vsfs_quad);
     bool vsfs_quad_elig = (!kNoVsFsQuadFuse && dev->has_bda && fused_quad && !occ_active && !use_emit && instance_count == 1u &&
@@ -1138,13 +1148,13 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
     // Universal lossless Tile-SRAM Mode 4 (replaces all truncating peel / stipple / gl_FragDepth paths)
     const bool has_m4_fs = (!eff_no_fs && pipe->fs_comp_pipe != VK_NULL_HANDLE && !pipe->is_null_fs_stencil);
     const bool want_blend_m4 = (disp.allow_blend_peel && !wave_a2_m4 && any_blend && !fused_quad && !poly_non_fill &&
-                                !use_late_z && !occ_active && has_m4_fs && (is_indirect || use_emit || total_tris > 2u));
+                                !use_late_z && !occ_active && has_m4_fs && (is_indirect || use_emit || gs_bypass_layer || total_tris > 2u));
     const bool want_depth_m4 = has_m4_fs && (wave_a2_m4 || (!fused_quad && use_late_z && !poly_non_fill && !want_blend_m4));
     const bool want_stipple_m4 = (eff_line_stipple_en && !want_blend_m4 && !want_depth_m4 && !fused_quad &&
                                   !poly_non_fill && !occ_active && has_m4_fs);
     bool batchable_blend = can_batch && batchable_blend_elig;
     bool small_tri_coop = disp.allow_small_tri_coop && !wave_a1_no_fast && !eff_dbias_float && !wave_a2_m4 &&
-                          (!is_indirect && !use_emit && !poly_non_fill && !do_xfb && !fused_quad &&
+                          (!is_indirect && !use_emit && !scb->layered_stack_in_draw && !poly_non_fill && !do_xfb && !fused_quad &&
                            !want_blend_m4 && !want_depth_m4 && !want_stipple_m4 && !pipe->fs_has_discard &&
                            topo_code <= 2u && total_tris <= 24u);
     static const bool kNoFineStencil = (sm_config().no_fine_stencil);
@@ -1224,7 +1234,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
     const bool want_discard_m4 = (!want_blend_m4 && !want_depth_m4 && !want_stipple_m4 &&
                                   !fused_quad && !stencil_only_fine && !occ_active && has_m4_fs &&
                                   pipe->fs_has_discard && !s_equal_disc_1lay &&
-                                  (is_indirect || use_emit || total_tris > 1u));
+                                  (is_indirect || use_emit || gs_bypass_layer || total_tris > 1u));
     bool use_mode4 = (want_blend_m4 || want_depth_m4 || want_stipple_m4 || want_discard_m4);
     if (use_mode4) direct_2d = false;
     const bool can_compact_stn = early_stn && !direct_2d && !occ_active && !use_mode4 &&
@@ -1244,7 +1254,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
                           pass_msaa == 1u && !any_col_rt && !eff_dwrite &&
                           !pipe->fs_has_discard_or_depth && !pipe->fs_sem.has_side_effects() &&
                           !pipe->fs_sem.writes_sample_mask && occ_stn_ro &&
-                          topo_code <= 2u && !use_emit && !use_prim_bin && !poly_non_fill &&
+                          topo_code <= 2u && !use_emit && !scb->layered_stack_in_draw && !use_prim_bin && !poly_non_fill &&
                           !do_xfb && !eff_rast_discard && !scb->cond_render_active &&
                           !has_push_desc && dyn_off_fit &&
                           (!eff_stest || (dep_img != nullptr && dep_img->stencil_buf != VK_NULL_HANDLE)) &&
@@ -1274,7 +1284,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
                                      dev->hopper.fn_dpx_bin != VK_NULL_HANDLE &&
                                      dev->hopper.fn_fused_ip != VK_NULL_HANDLE &&
                                      l_kmax >= 2u && l_cur_hits <= l_max_pairs && !is_indirect && !use_emit && !use_prim_bin &&
-                                     !use_gs && !use_tess && !do_xfb && !occ_active && !scb->cond_render_active &&
+                                     !use_gs && !use_tess && !scb->layered_stack_in_draw && !do_xfb && !occ_active && !scb->cond_render_active &&
                                      !eff_rast_discard && !eff_db_en && !eff_dwrite && eff_stest && !poly_non_fill &&
                                      !has_push_desc &&
                                      topo_code <= 2u && total_tris > 0u && total_tris <= 1024u &&
@@ -1623,7 +1633,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
     vs_tmp.indexed            = indexed ? (scb->idx_type == VK_INDEX_TYPE_UINT16 ? 1u : (scb->idx_type == VK_INDEX_TYPE_UINT8_EXT ? 3u : 2u)) : 0u;
     vs_tmp.first_index        = indexed ? first_vert_or_idx : 0;
     vs_tmp.vertex_offset      = vertex_offset;
-    vs_tmp.vert_stride_vec4   = use_emit ? pipe->vs_out_stride_vec4 : pipe->vert_stride_vec4;
+    vs_tmp.vert_stride_vec4   = use_emit ? pipe->vs_out_stride_vec4 : eff_vstride;
     vs_tmp.idx_buf_offset     = (uint32_t)scb->idx_offset;
     vs_tmp.verts_per_instance = verts_per_inst;
     vs_tmp.vtx_inst_rate_mask = eff_vtx_inst_mask;
@@ -1795,7 +1805,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
                                 W > 0u && H > 0u && W <= 64u && H <= 64u && tx > 0u && ty > 0u && tx <= 4u && ty <= 4u &&
                                 (s_p64_ok || s_depth64_ok) && !eff_stest &&
                                 !stencil_only_fine && !early_stn && !occ_active && !scb->cond_render_active &&
-                                !is_indirect && !use_emit && !use_prim_bin && !use_gs && !use_tess && !do_xfb &&
+                                !is_indirect && !use_emit && !scb->layered_stack_in_draw && !use_prim_bin && !use_gs && !use_tess && !do_xfb &&
                                 !eff_rast_discard && !fused_quad && !small_tri_coop && !poly_non_fill &&
                                 !pipe->vs_writes_clip_dist && !pipe->vs_writes_cull_dist && !pipe->vs_writes_point_size &&
                                 (!eff_db_en || (dep_img != nullptr && dep_img->attach_bda != 0ULL)) &&
@@ -1811,7 +1821,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
         SmFsParamsUBO fu{};
         fu.width = W;
         fu.height = H;
-        fu.vert_stride_vec4 = pipe->vert_stride_vec4;
+        fu.vert_stride_vec4 = eff_vstride;
         fu.depth_write = (eff_dwrite && dep_img != nullptr) ? 1u : 0u;
         fu.rt_active_mask = 0;
         bool fq_stn_dtest_inline = (fused_quad && (fq_ro_dtest || (fq_1tri_depth && eff_dtest)) && eff_stest && dep_img && dep_img->stencil_buf &&
@@ -3336,7 +3346,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
     if (use_mode4 || stencil_only_fine || early_stn) rflags2 |= SM_BIN_F2_NO_CURAST_BYPASS;
     bool need_bpeel_rst = single_compact_stn;
     bool use_single_idx_reuse = sm_idx_reuse_enabled(dev, rslot) && indexed && !is_indirect &&
-                                !use_emit && !use_prim_bin && !do_xfb && !fused_quad && !small_tri_coop &&
+                                !use_emit && !scb->layered_stack_in_draw && !use_prim_bin && !do_xfb && !fused_quad && !small_tri_coop &&
                                 topo_code <= 2u && !(topo_code == 2u && eff_prim_restart) &&
                                 total_verts >= 65536u && verts_per_inst >= 256u &&
                                 total_verts >= verts_per_inst && ((total_verts % verts_per_inst) == 0u) &&
@@ -3734,7 +3744,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
     bool painter64_bin_ok = false;
     static const bool kEnableHopperUber = sm_config().hopper_uber;
     if (kEnableHopperUber && pass_msaa == 1u && !eff_dbias_float && !use_painter64 && !fused_quad && !small_tri_coop && !use_prim_bin &&
-        !is_indirect && !use_emit && !use_single_idx_reuse && !use_mode4 && !use_gs_vbuf &&
+        !is_indirect && !use_emit && !scb->layered_stack_in_draw && !use_single_idx_reuse && !use_mode4 && !use_gs_vbuf &&
         !direct_depth_only && !stencil_only_fine && !early_stn &&
         !occ_active && (rflags2 & (SM_BIN_F2_GS_PRIM_ID | SM_BIN_F2_TOPO_BIT3)) == 0u && total_tris > 0u) {
         bool u_has_fs = (!eff_no_fs && pipe->fs_comp_pipe != VK_NULL_HANDLE);
@@ -3763,7 +3773,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
     // v1.7 Hopper Zero-Bin Single-Launch Small-Tri Stencil-Only Fast-Path (<= 12 tris: skips Bin + Bin->Fine barrier!)
     if (pass_msaa == 1u && stencil_only_fine && small_tri_coop && !is_indirect && !use_emit && instance_count == 1u &&
         total_tris > 0u && total_tris <= 12u && topo_code <= 2u && !(topo_code == 2u && eff_prim_restart) &&
-        !pipe->vs_writes_clip_dist && !pipe->vs_writes_cull_dist && !eff_dbias_active && !use_gs_vbuf &&
+        !pipe->vs_writes_clip_dist && !pipe->vs_writes_cull_dist && !eff_dbias_active && !use_gs_vbuf && !scb->layered_stack_in_draw &&
         dep_img != nullptr && dep_img->stencil_bda != 0ULL) {
         uint32_t stn_rflags = rflags | ((eff_dtest && dep_img != nullptr) ? 8u : 0u);
         uint64_t s_dep_bda = dep_img ? dep_img->attach_bda : dev->rast.dummy_buf_bda;
@@ -3792,13 +3802,22 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
         bool bin_is_ind = is_indirect || use_emit;
         uint32_t single_bin_f2 = rflags2 | (use_single_idx_reuse ? 4194304u : 0u) |
                                  ((fused_quad && pipe->fs_uses_flat_or_primid) ? 8388608u : 0u) |
-                                 (scb->layered_stack_in_draw ? 0x20000000u : 0u);
-        SmBinPC bpc = { bin_is_ind ? 0xFFFFFFFFu : total_tris, pipe->vert_stride_vec4, W, H, tx, ty, s_max_tpt, rflags,
+                                 (scb->layered_stack_in_draw ? (gs_bypass_layer ? SM_BIN_F2_LAYER_FROM_ATTR : 0x20000000u) : 0u);
+        float bin_min_db = eff_min_db, bin_max_db = eff_max_db;
+        if (gs_bypass_layer) {
+            single_bin_f2 &= ~SM_BIN_F2_DEPTH_BOUNDS_EN;
+            // Encode in [0.5, 1.0) IEEE-754 mantissa (0x3F000000) to avoid denormal/NaN canonicalization.
+            uint32_t lh_lc = 0x3F000000u | (scb->layered_stack_h & 0x3FFFu) | ((scb->layered_stack_lc & 0x1FFu) << 14u);
+            uint32_t lf    = 0x3F000000u | (uint32_t)pipe->gs_layer_in_loc | (((uint32_t)pipe->gs_layer_in_comp & 3u) << 8u);
+            memcpy(&bin_min_db, &lh_lc, 4u);
+            memcpy(&bin_max_db, &lf, 4u);
+        }
+        SmBinPC bpc = { bin_is_ind ? 0xFFFFFFFFu : total_tris, eff_vstride, W, H, tx, ty, s_max_tpt, rflags,
                         vp.x, vp.y, vp.width, vp.height, vp.minDepth, vp.maxDepth, sc_x0, bin_sc_y0, sc_x1, bin_sc_y1,
-                        scb->layered_stack_in_draw ? scb->layered_stack_h : tris_per_inst, verts_per_inst,
+                        (scb->layered_stack_in_draw && !gs_bypass_layer) ? scb->layered_stack_h : tris_per_inst, verts_per_inst,
                         use_gs_vbuf ? gs_extra_v_base : extra_v_base, extra_t_base,
                         eff_dbias_const, eff_dbias_slope, eff_dbias_clamp, eff_line_width, 0u, 0u,
-                        single_bin_f2, eff_min_db, eff_max_db, cap_tiles };
+                        single_bin_f2, bin_min_db, bin_max_db, cap_tiles };
 
         {
             static const bool kXraySubS = (sm_config().xray_sub);

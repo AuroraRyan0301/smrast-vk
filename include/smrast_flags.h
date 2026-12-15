@@ -85,6 +85,7 @@ constexpr uint32_t SM_BIN_F2_LINE_STIPPLE_EN   = 1u << 21;  // 2097152u
 constexpr uint32_t SM_BIN_F2_DIRECT_DEPTH_ONLY = 1u << 24;  // 16777216u
 constexpr uint32_t SM_BIN_F2_TRISETUP_ONLY     = 1u << 25;  // 33554432u (cluster TriSetup-only)
 constexpr uint32_t SM_BIN_F2_CONS_PAD_SHIFT    = 27u;       // bits 27..28
+constexpr uint32_t SM_BIN_F2_LAYER_FROM_ATTR   = 1u << 30;  // 0x40000000u (pass-through gl_Layer GS bypass: min_db=lay_h|lc, max_db=loc|comp)
 
 // ----------------------------------------------------------------------------
 // 4. Fine Secondary Flags (fine_rflags2 / smrast_fine.comp pc.flags2)

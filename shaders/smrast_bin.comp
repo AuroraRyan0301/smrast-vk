@@ -827,6 +827,18 @@ void run_one_tri(uint tid, uint meta_idx, bool small_coop, uint eff_tpi, uint ef
     vec4 c1 = clip_verts[i1 * pc.vert_stride_vec4];
     vec4 c2 = clip_verts[i2 * pc.vert_stride_vec4];
     if (floatBitsToUint(c0.w) == 0x7FC0DEADu || floatBitsToUint(c1.w) == 0x7FC0DEADu || floatBitsToUint(c2.w) == 0x7FC0DEADu) return;
+    if ((g_flags2 & 0x40000000u) != 0u) {
+        uint _lhlc  = floatBitsToUint(pc.min_db);
+        uint _lay_h = _lhlc & 0x3FFFu;
+        uint _lc    = (_lhlc >> 14u) & 0x1FFu;
+        uint _lf    = floatBitsToUint(pc.max_db);
+        uint _lloc  = _lf & 0xFFu;
+        uint _lcomp = (_lf >> 8u) & 3u;
+        uint _lay_v = (topo == 1u && !last_pv && ((tri_local & 1u) != 0u)) ? i2 : i0;
+        int _lay = floatBitsToInt(clip_verts[_lay_v * pc.vert_stride_vec4 + 1u + _lloc][_lcomp]);
+        if (_lay < 0 || uint(_lay) >= _lc) return;
+        g_layer_yoff = uint(_lay) * _lay_h;
+    }
 
     if (any(isnan(c0)) || any(isnan(c1)) || any(isnan(c2)) ||
         any(isinf(c0)) || any(isinf(c1)) || any(isinf(c2))) return;

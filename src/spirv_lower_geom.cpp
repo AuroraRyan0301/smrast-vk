@@ -614,6 +614,15 @@ bool sm_lower_geometry_spirv(const std::vector<uint32_t>& in_spv,
     meta.writes_cull_dist  = writes_cull;
     meta.writes_prim_id    = writes_prim_id;
     meta.writes_layer      = writes_layer;
+    if (meta.in_verts == 3u && meta.out_topo == 0u && meta.max_verts == 3u && meta.invocations == 1u &&
+        writes_layer && !writes_ps && !writes_clip && !writes_cull && !writes_prim_id && !gs_bi.uses_viewport_index) {
+        SmGsPassthroughLayerInfo pt = sm_detect_passthrough_layer_gs(in_spv);
+        if (pt.ok && pt.loc < SM_MAX_VARYINGS) {
+            meta.passthrough_layer = true;
+            meta.layer_in_loc      = pt.loc;
+            meta.layer_in_comp     = pt.comp;
+        }
+    }
     meta.clip_count        = clip_cnt;
     meta.cull_count        = cull_cnt;
     if (out_meta) *out_meta = meta;

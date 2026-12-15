@@ -1453,6 +1453,9 @@ static bool sm_compile_gfx_geom_stages(SmDevice* dev, SmPipeline* sp,
         sp->gs_max_verts         = gs_meta.max_verts;
         sp->gs_writes_prim_id    = gs_meta.writes_prim_id;
         sp->gs_writes_layer      = gs_meta.writes_layer;
+        sp->gs_passthrough_layer = gs_meta.passthrough_layer && (!gs_spec || gs_spec->mapEntryCount == 0u);
+        sp->gs_layer_in_loc      = gs_meta.layer_in_loc;
+        sp->gs_layer_in_comp     = gs_meta.layer_in_comp;
         sp->vs_writes_point_size = gs_meta.writes_point_size;
         sp->vs_writes_clip_dist  = gs_meta.writes_clip_dist;
         sp->vs_writes_cull_dist  = gs_meta.writes_cull_dist;
