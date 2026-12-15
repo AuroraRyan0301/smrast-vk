@@ -104,9 +104,11 @@ shared vec2  s_big_db[64];
 shared uint  s_mega_chunk;
 shared uint  s_bin_lo;
 shared uint  s_bin_same;
+shared uint  s_clip_id[2][16][64]; // per-lane Sutherland-Hodgman vertex-ID ping-pong (eliminates lmem spill; no barrier needed)
 
 // Active per-draw parameters (loaded from push constants in legacy mode OR SmMegaDrawMeta in Persistent Mega-Bin mode!)
 uint  g_flags, g_flags2, g_draw_id12;
+uint  g_layer_yoff = 0u;
 float g_vp_x, g_vp_y, g_vp_w, g_vp_h, g_vp_min_d, g_vp_max_d;
 int   g_sc_x0, g_sc_y0, g_sc_x1, g_sc_y1;
 float g_dbias_const, g_dbias_slope, g_dbias_clamp, g_min_db, g_max_db;
@@ -347,6 +349,10 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
     precise float s1y = roundEven(fma(fma(c1.y * invw1, 0.5, 0.5), g_vp_h, g_vp_y) * sub_snap) * sub_isnap;
     precise float s2x = roundEven(fma(fma(c2.x * invw2, 0.5, 0.5), g_vp_w, g_vp_x) * sub_snap) * sub_isnap;
     precise float s2y = roundEven(fma(fma(c2.y * invw2, 0.5, 0.5), g_vp_h, g_vp_y) * sub_snap) * sub_isnap;
+    if (g_layer_yoff != 0u) {
+        float _lyf = float(g_layer_yoff);
+        s0y += _lyf; s1y += _lyf; s2y += _lyf;
+    }
     vec2 s0 = vec2(s0x, s0y), s1 = vec2(s1x, s1y), s2 = vec2(s2x, s2y);
 
     precise float a_dx1 = s1.x - s0.x, a_dy2 = s2.y - s0.y;
@@ -382,26 +388,28 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
     bool is_msaa2 = is_msaa4 && ((g_flags & 0x20000000u) != 0u);
     float bb_min_off = is_msaa2 ? 0.5 : (is_msaa4 ? 0.75 : 0.5);
     float bb_max_off = is_msaa2 ? 0.5 : (is_msaa4 ? 0.25 : 0.5);
+    int _sc_y0 = g_sc_y0 + int(g_layer_yoff);
+    int _sc_y1 = g_sc_y1 + int(g_layer_yoff);
     int minx = max(0, max(g_sc_x0, int(ceil(clamp(min(s0.x, min(s1.x, s2.x)), -16384.0, 32768.0) - bb_min_off))));
-    int miny = max(0, max(g_sc_y0, int(ceil(clamp(min(s0.y, min(s1.y, s2.y)), -16384.0, 32768.0) - bb_min_off))));
+    int miny = max(0, max(_sc_y0, int(ceil(clamp(min(s0.y, min(s1.y, s2.y)), -16384.0, 32768.0) - bb_min_off))));
     int maxx = min(int(pc.width)  - 1, min(g_sc_x1 - 1, int(floor(clamp(max(s0.x, max(s1.x, s2.x)), -16384.0, 32768.0) - bb_max_off))));
-    int maxy = min(int(pc.height) - 1, min(g_sc_y1 - 1, int(floor(clamp(max(s0.y, max(s1.y, s2.y)), -16384.0, 32768.0) - bb_max_off))));
+    int maxy = min(int(pc.height) - 1, min(_sc_y1 - 1, int(floor(clamp(max(s0.y, max(s1.y, s2.y)), -16384.0, 32768.0) - bb_max_off))));
     uint cons_pad = (g_flags2 >> 27u) & 3u;
     if (cons_pad > 0u) {
         int cp = int(cons_pad) * (is_msaa4 ? 2 : 1);
         minx = max(0, max(g_sc_x0, int(floor(clamp(min(s0.x, min(s1.x, s2.x)), -16384.0, 32768.0))) - cp));
-        miny = max(0, max(g_sc_y0, int(floor(clamp(min(s0.y, min(s1.y, s2.y)), -16384.0, 32768.0))) - cp));
+        miny = max(0, max(_sc_y0, int(floor(clamp(min(s0.y, min(s1.y, s2.y)), -16384.0, 32768.0))) - cp));
         maxx = min(int(pc.width)  - 1, min(g_sc_x1 - 1, int(ceil(clamp(max(s0.x, max(s1.x, s2.x)), -16384.0, 32768.0))) + cp));
-        maxy = min(int(pc.height) - 1, min(g_sc_y1 - 1, int(ceil(clamp(max(s0.y, max(s1.y, s2.y)), -16384.0, 32768.0))) + cp));
+        maxy = min(int(pc.height) - 1, min(_sc_y1 - 1, int(ceil(clamp(max(s0.y, max(s1.y, s2.y)), -16384.0, 32768.0))) + cp));
     }
     if (minx > maxx || miny > maxy) return;
     if (is_msaa2) {
         // 2x MSAA maps sample 0 -> (0.75,0.75) and sample 1 -> (0.25,0.25) inside each 2x2 pixel block,
         // so snap bbox outward to full 2x2 pixel boundaries before tile binning & s_bbox/s_sub culling.
         minx = max(0, max(g_sc_x0, minx & ~1));
-        miny = max(0, max(g_sc_y0, miny & ~1));
+        miny = max(0, max(_sc_y0, miny & ~1));
         maxx = min(int(pc.width)  - 1, min(g_sc_x1 - 1, maxx | 1));
-        maxy = min(int(pc.height) - 1, min(g_sc_y1 - 1, maxy | 1));
+        maxy = min(int(pc.height) - 1, min(_sc_y1 - 1, maxy | 1));
         if (minx > maxx || miny > maxy) return;
     }
 
@@ -668,6 +676,19 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
     }
 }
 
+float eval_clip_dist(uint pl, uint vid, vec4 p, float GB) {
+    if (pl == 0u)      return p.w - 1e-4;
+    else if (pl == 1u) return p.z;
+    else if (pl == 2u) return p.w - p.z;
+    else if (pl == 3u) return p.x + GB * p.w;
+    else if (pl == 4u) return GB * p.w - p.x;
+    else if (pl == 5u) return p.y + GB * p.w;
+    else if (pl == 6u) return GB * p.w - p.y;
+    uint ci = pl - 7u;
+    uint slot = (ci < 4u) ? 13u : 14u;
+    return clip_verts[vid * pc.vert_stride_vec4 + slot][ci & 3u];
+}
+
 void run_one_tri(uint tid, uint meta_idx, bool small_coop, uint eff_tpi, uint eff_vpi, uint eff_cv_base, uint eff_ts_base) {
     uint inst_local = tid / max(eff_tpi, 1u);
     uint tri_local  = tid - inst_local * max(eff_tpi, 1u);
@@ -870,79 +891,79 @@ void run_one_tri(uint tid, uint meta_idx, bool small_coop, uint eff_tpi, uint ef
         return;
     }
 
-    uint poly_id[16];
-    vec4 poly_pos[16];
-    poly_id[0] = i0; poly_id[1] = i1; poly_id[2] = i2;
-    poly_pos[0] = c0; poly_pos[1] = c1; poly_pos[2] = c2;
+    uint lid = gl_LocalInvocationIndex;
+    uint cur_b = 0u;
+    s_clip_id[0u][0u][lid] = i0;
+    s_clip_id[0u][1u][lid] = i1;
+    s_clip_id[0u][2u][lid] = i2;
     uint n_poly = 3u;
 
     // 7-plane frustum + up to 8 user gl_ClipDistance[] Sutherland-Hodgman clipper!
+    // Reloads clip_verts[] by ID to avoid spilling poly_pos[16]/out_pos[16]/dists[16] to local memory.
     uint total_planes = 7u + clip_cnt;
     for (uint pl = 0u; pl < total_planes && n_poly >= 3u; ++pl) {
         if (no_depth_clip && (pl == 1u || pl == 2u)) continue;
         bool all_in = true, any_in = false;
-        float dists[16];
         for (uint e = 0u; e < n_poly; ++e) {
-            vec4 p = poly_pos[e];
-            float d;
-            if (pl == 0u)      d = p.w - 1e-4;
-            else if (pl == 1u) d = p.z;
-            else if (pl == 2u) d = p.w - p.z;
-            else if (pl == 3u) d = p.x + GB * p.w;
-            else if (pl == 4u) d = GB * p.w - p.x;
-            else if (pl == 5u) d = p.y + GB * p.w;
-            else if (pl == 6u) d = GB * p.w - p.y;
-            else {
-                uint ci = pl - 7u;
-                uint slot = (ci < 4u) ? 13u : 14u;
-                d = clip_verts[poly_id[e] * pc.vert_stride_vec4 + slot][ci & 3u];
-            }
-            dists[e] = d;
+            uint id_e = s_clip_id[cur_b][e][lid];
+            float d = eval_clip_dist(pl, id_e, clip_verts[id_e * pc.vert_stride_vec4], GB);
             if (d < 0.0) all_in = false;
             else         any_in = true;
         }
         if (all_in) continue;
         if (!any_in) { n_poly = 0u; break; }
 
-        uint out_id[16];
-        vec4 out_pos[16];
+        uint nxt_b = 1u - cur_b;
         uint n_out = 0u;
-        // Standard Sutherland-Hodgman (S = poly[n-1], E = poly[e]) order:
-        // emits intersect(S, E) then E (if E is inside), matching HW clipper vertex & fan triangulation order!
+        uint id_a = s_clip_id[cur_b][n_poly - 1u][lid];
+        vec4 pa = clip_verts[id_a * pc.vert_stride_vec4];
+        float da = eval_clip_dist(pl, id_a, pa, GB);
+        bool a_in = (da >= 0.0);
         for (uint e = 0u; e < n_poly; ++e) {
-            uint pe = (e == 0u) ? (n_poly - 1u) : (e - 1u);
-            float da = dists[pe], db = dists[e];
-            bool a_in = (da >= 0.0), b_in = (db >= 0.0);
+            uint id_b = s_clip_id[cur_b][e][lid];
+            vec4 pb = clip_verts[id_b * pc.vert_stride_vec4];
+            float db = eval_clip_dist(pl, id_b, pb, GB);
+            bool b_in = (db >= 0.0);
             if (a_in != b_in && n_out < 16u) {
                 precise float denom = da - db;
                 precise float t = (abs(denom) > 1e-12) ? clamp(sm_div_rn(da, denom), 0.0, 1.0) : 0.5;
                 uint vslot = small_coop ? atomicAdd(s_clip_v, 1u) : atomicAdd(tile_counts[meta_idx], 1u);
                 if (vslot >= 900000u) return;
                 uint nv = pc.extra_vert_base + vslot;
-                emit_interp_vert(nv, poly_id[pe], poly_id[e], t);
-                vec4 np = mix(poly_pos[pe], poly_pos[e], t);
+                emit_interp_vert(nv, id_a, id_b, t);
+                vec4 np = mix(pa, pb, t);
                 if (pl == 0u)      np.w = max(np.w, 1e-4);
                 else if (pl == 1u) np.z = 0.0;
                 else if (pl == 2u) { np.w = max(np.w, 1e-4); np.z = np.w; }
                 clip_verts[nv * pc.vert_stride_vec4] = np;
-                out_id[n_out] = nv;
-                out_pos[n_out] = np;
+                s_clip_id[nxt_b][n_out][lid] = nv;
                 n_out++;
             }
             if (b_in && n_out < 16u) {
-                out_id[n_out] = poly_id[e];
-                out_pos[n_out] = poly_pos[e];
+                s_clip_id[nxt_b][n_out][lid] = id_b;
                 n_out++;
             }
+            id_a = id_b; pa = pb; da = db; a_in = b_in;
         }
-        for (uint k = 0u; k < n_out; ++k) { poly_id[k] = out_id[k]; poly_pos[k] = out_pos[k]; }
+        cur_b = nxt_b;
         n_poly = n_out;
     }
 
-    if (n_poly >= 3u) process_tri(gtid, tri_local, poly_id[0], poly_id[1], poly_id[2], poly_pos[0], poly_pos[1], poly_pos[2]);
-    for (uint k = 3u; k < n_poly; ++k) {
-        uint tslot = small_coop ? atomicAdd(s_clip_t, 1u) : atomicAdd(tile_counts[meta_idx + 1u], 1u);
-        if (tslot < 390000u) process_tri(pc.extra_tri_base + tslot, tri_local, poly_id[0], poly_id[k - 1u], poly_id[k], poly_pos[0], poly_pos[k - 1u], poly_pos[k]);
+    if (n_poly >= 3u) {
+        uint v0 = s_clip_id[cur_b][0u][lid];
+        uint v1 = s_clip_id[cur_b][1u][lid];
+        uint v2 = s_clip_id[cur_b][2u][lid];
+        vec4 p0 = clip_verts[v0 * pc.vert_stride_vec4];
+        vec4 p1 = clip_verts[v1 * pc.vert_stride_vec4];
+        vec4 p2 = clip_verts[v2 * pc.vert_stride_vec4];
+        process_tri(gtid, tri_local, v0, v1, v2, p0, p1, p2);
+        for (uint k = 3u; k < n_poly; ++k) {
+            uint vk = s_clip_id[cur_b][k][lid];
+            vec4 pk = clip_verts[vk * pc.vert_stride_vec4];
+            uint tslot = small_coop ? atomicAdd(s_clip_t, 1u) : atomicAdd(tile_counts[meta_idx + 1u], 1u);
+            if (tslot < 390000u) process_tri(pc.extra_tri_base + tslot, tri_local, v0, v2, vk, p0, p2, pk);
+            v2 = vk; p2 = pk;
+        }
     }
 }
 
@@ -1194,6 +1215,9 @@ void main() {
     }
 #endif
     if (tid < eff_tri_count) {
+        if ((pc.flags2 & 0x20000000u) != 0u && tid < 16384u) {
+            g_layer_yoff = disp_cmds[40960u + tid] * pc.tris_per_inst;
+        }
         run_one_tri(tid, meta_idx, small_coop || fused_quad, eff_tpi, eff_vpi, eff_cv_base, eff_ts_base);
     }
 

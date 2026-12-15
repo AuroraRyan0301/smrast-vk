@@ -402,7 +402,13 @@ void sm_load_internal_pipe_cache(SmDevice* dev) {
         pci.initialDataSize = 0;
         pci.pInitialData = nullptr;
         dev->fn.CreatePipelineCache(dev->real_dev, &pci, nullptr, &dev->internal_pipe_cache);
+        dev->pcache_last_saved_sz = 0;
+    } else {
+        dev->pcache_last_saved_sz = init_data.size();
     }
+    const uint64_t now_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    dev->pcache_last_save_ns.store(now_ns, std::memory_order_relaxed);
 }
 
 void sm_save_internal_pipe_cache(SmDevice* dev) {
@@ -413,17 +419,32 @@ void sm_save_internal_pipe_cache(SmDevice* dev) {
     uint32_t cur_dirty = dev->pcache_dirty_cnt.load(std::memory_order_relaxed);
     if (cur_dirty == dev->pcache_saved_cnt.load(std::memory_order_relaxed)) return;
     size_t sz = 0;
-    if (dev->fn.GetPipelineCacheData(dev->real_dev, dev->internal_pipe_cache, &sz, nullptr) != VK_SUCCESS || sz == 0 || sz > SM_NV_PCACHE_MAX_BYTES)
+    if (dev->fn.GetPipelineCacheData(dev->real_dev, dev->internal_pipe_cache, &sz, nullptr) != VK_SUCCESS || sz == 0)
         return;
+    const uint64_t now_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (sz > SM_NV_PCACHE_MAX_BYTES || sz == dev->pcache_last_saved_sz) {
+        // Skip redundant multi-hundred-MB writes on warm cache hits or capped caches.
+        dev->pcache_saved_cnt.store(cur_dirty, std::memory_order_relaxed);
+        dev->pcache_last_save_ns.store(now_ns, std::memory_order_relaxed);
+        return;
+    }
     std::vector<uint8_t> blob(sz);
     if (dev->fn.GetPipelineCacheData(dev->real_dev, dev->internal_pipe_cache, &sz, blob.data()) != VK_SUCCESS || sz == 0)
         return;
+    if (sz == dev->pcache_last_saved_sz) {
+        dev->pcache_saved_cnt.store(cur_dirty, std::memory_order_relaxed);
+        dev->pcache_last_save_ns.store(now_ns, std::memory_order_relaxed);
+        return;
+    }
     const std::string pcache_path = sm_get_nv_pcache_path();
     const std::string tmp_path = pcache_path + ".tmp." + std::to_string((int)getpid());
     if (FILE* f = fopen(tmp_path.c_str(), "wb")) {
         bool ok = (fwrite(blob.data(), 1, sz, f) == sz);
         fclose(f);
         if (ok && rename(tmp_path.c_str(), pcache_path.c_str()) == 0) {
+            dev->pcache_last_saved_sz = sz;
+            dev->pcache_last_save_ns.store(now_ns, std::memory_order_relaxed);
             dev->pcache_saved_cnt.store(cur_dirty, std::memory_order_relaxed);
         } else {
             remove(tmp_path.c_str());
@@ -571,7 +592,14 @@ void sm_start_async_compiler(SmDevice* dev) {
                         std::lock_guard<std::mutex> qlk(dev->async_mtx);
                         q_empty = dev->async_q.empty();
                     }
-                    if ((d >= s + 16u || (q_empty && d > s)) && !g_sm_process_exiting.load(std::memory_order_acquire)) {
+                    bool save_due = (d >= s + 128u);
+                    if (!save_due && q_empty && d > s) {
+                        const uint64_t now_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+                        const uint64_t prev_ns = dev->pcache_last_save_ns.load(std::memory_order_relaxed);
+                        save_due = (now_ns >= prev_ns + 250000000ull);
+                    }
+                    if (save_due && !g_sm_process_exiting.load(std::memory_order_acquire)) {
                         sm_save_internal_pipe_cache(dev);
                     }
                 }

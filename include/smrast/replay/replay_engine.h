@@ -1043,6 +1043,21 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     void relocate_bda_bytes(uint8_t* data, size_t len) const {
         (void)bda_reloc.relocate_bda_bytes(data, len);
     }
+    void copy_and_relocate_mem(uint8_t* dst, const uint8_t* src, size_t len) {
+        if (len == 0) return;
+        if (!bda_reloc.has_any()) {
+            if (dst != src) std::memcpy(dst, src, len);
+            return;
+        }
+        if (bda_reloc.sbt_empty()) {
+            (void)bda_reloc.copy_and_relocate_bda_bytes(dst, src, len);
+            return;
+        }
+        if (scratch_reloc_buf.size() < len) scratch_reloc_buf.resize(len);
+        (void)bda_reloc.copy_and_relocate_bda_bytes(scratch_reloc_buf.data(), src, len);
+        patch_sbt_handles(scratch_reloc_buf.data(), len);
+        std::memcpy(dst, scratch_reloc_buf.data(), len);
+    }
 
     // find_mem_type / find_mem_type_readback inherited from smrast::replay::VkDeviceCtx
 

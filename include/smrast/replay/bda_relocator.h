@@ -67,17 +67,21 @@ public:
         return a;
     }
 
-    uint64_t relocate_bda_bytes(uint8_t* data, size_t len) const {
-        if (ranges_.empty() || len < 8) return 0ull;
+    // Copy src -> dst while scanning only cached src (never reads dst, safe & fast for WC BAR mappings).
+    uint64_t copy_and_relocate_bda_bytes(uint8_t* dst, const uint8_t* src, size_t len) const {
+        if (len == 0) return 0ull;
+        if (dst != src) std::memcpy(dst, src, len);
+        if (ranges_.empty() || len < 8 || min_rec_ >= max_rec_) return 0ull;
+        const uint64_t span = max_rec_ - min_rec_;
         uint64_t patched = 0ull;
         for (size_t off = 0; off + 8 <= len; off += 4) {
             uint64_t v = 0;
-            std::memcpy(&v, data + off, 8);
-            if (v < min_rec_ || v >= max_rec_) continue;
+            std::memcpy(&v, src + off, 8);
+            if (v - min_rec_ >= span) continue;
             for (const auto& r : ranges_) {
                 if (v >= r.rec_start && v < r.rec_end) {
                     uint64_t nv = r.live_start + (v - r.rec_start);
-                    std::memcpy(data + off, &nv, 8);
+                    std::memcpy(dst + off, &nv, 8);
                     patched++;
                     off += 4;
                     break;
@@ -85,6 +89,10 @@ public:
             }
         }
         return patched;
+    }
+
+    uint64_t relocate_bda_bytes(uint8_t* data, size_t len) const {
+        return copy_and_relocate_bda_bytes(data, data, len);
     }
 
     uint64_t patch_sbt_handles(uint8_t* data, size_t len) const {

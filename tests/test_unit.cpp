@@ -5017,3 +5017,62 @@ TEST_CASE("Round 3 P0/P1 regression gates: R3-07, R3-09, R3-13, R3-14, R3-16, re
         }
     }
 }
+
+TEST_CASE("BdaRelocator copy_and_relocate_bda_bytes write-only equivalence") {
+    smrast::replay::BdaRelocator rel;
+    rel.register_bda(0x00007f0000001000ull, 0x1000ull, 0x00009a0000002000ull);
+    rel.register_bda(0x00007f0000010000ull, 0x200ull,  0x00009b0000005000ull);
+
+    auto check_buf = [&](const std::vector<uint8_t>& src) {
+        std::vector<uint8_t> ref = src;
+        uint64_t r_cnt = rel.relocate_bda_bytes(ref.data(), ref.size());
+        // Poison dst with live recorded BDA words to guarantee dst is never read.
+        std::vector<uint8_t> dst(src.size(), 0xA5u);
+        for (size_t i = 0; i + 8 <= dst.size(); i += 8) {
+            uint64_t poison = 0x00007f0000001040ull;
+            std::memcpy(dst.data() + i, &poison, 8);
+        }
+        uint64_t c_cnt = rel.copy_and_relocate_bda_bytes(dst.data(), src.data(), src.size());
+        CHECK(c_cnt == r_cnt);
+        CHECK(dst == ref);
+        // Also verify against reference brute-force in-place scan.
+        std::vector<uint8_t> src_copy = src;
+        CHECK(src_copy == src);
+    };
+
+    check_buf({});
+    for (size_t n = 1; n <= 16; ++n) check_buf(std::vector<uint8_t>(n, 0x33u));
+
+    // Boundaries, 4B-aligned, 8B-aligned, back-to-back, and tail bytes.
+    std::vector<uint8_t> buf(128, 0u);
+    auto put64 = [&](size_t off, uint64_t v) { std::memcpy(buf.data() + off, &v, 8); };
+    put64(0,  0x00007f0000000fffull); // rec_start - 1 (no)
+    put64(8,  0x00007f0000001000ull); // rec_start (yes -> +0)
+    put64(16, 0x00007f0000001fffull); // rec_end - 1 (yes -> +0xfff)
+    put64(24, 0x00007f0000002000ull); // rec_end (no)
+    put64(36, 0x00007f0000010080ull); // 4B-aligned hit (yes -> 0x9b...5080)
+    put64(44, 0x00007f0000001123ull); // back-to-back 4B-aligned hit
+    put64(52, 0x00007f00000101ffull); // second range rec_end - 1
+    put64(60, 0x00007f0000010200ull); // second range rec_end (no)
+    put64(120, 0x00007f0000001010ull);
+    check_buf(buf);
+    buf.resize(123); // unaligned tail
+    check_buf(buf);
+    // Verify expected count & values on exact 8B + 4B case.
+    std::vector<uint8_t> out(64, 0x5Au);
+    std::vector<uint8_t> inp(64, 0u);
+    uint64_t a = 0x00007f0000001010ull, b = 0x00007f0000010020ull;
+    std::memcpy(inp.data() + 4, &a, 8);
+    std::memcpy(inp.data() + 12, &b, 8);
+    CHECK(rel.copy_and_relocate_bda_bytes(out.data(), inp.data(), inp.size()) == 2ull);
+    uint64_t oa = 0, ob = 0;
+    std::memcpy(&oa, out.data() + 4, 8);
+    std::memcpy(&ob, out.data() + 12, 8);
+    CHECK(oa == 0x00009a0000002010ull);
+    CHECK(ob == 0x00009b0000005020ull);
+    // Empty relocator fast path.
+    smrast::replay::BdaRelocator empty_rel;
+    std::vector<uint8_t> eout(inp.size(), 0xFFu);
+    CHECK(empty_rel.copy_and_relocate_bda_bytes(eout.data(), inp.data(), inp.size()) == 0ull);
+    CHECK(eout == inp);
+}

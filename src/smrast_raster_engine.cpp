@@ -1145,6 +1145,12 @@ void sm_destroy_raster_engine(SmDevice* dev) {
         if (R.cubemap_face_mem[f]) { dev->fn.FreeMemory(dev->real_dev, R.cubemap_face_mem[f], nullptr); R.cubemap_face_mem[f] = VK_NULL_HANDLE; }
         R.cubemap_face_bda[f] = 0;
     }
+    for (uint32_t r = 0; r < SM_MAX_MRT; ++r) {
+        if (R.layered_stack_buf[r]) { dev->fn.DestroyBuffer(dev->real_dev, R.layered_stack_buf[r], nullptr); R.layered_stack_buf[r] = VK_NULL_HANDLE; }
+        if (R.layered_stack_mem[r]) { dev->fn.FreeMemory(dev->real_dev, R.layered_stack_mem[r], nullptr); R.layered_stack_mem[r] = VK_NULL_HANDLE; }
+        R.layered_stack_bda[r] = 0;
+        R.layered_stack_cap[r] = 0;
+    }
     if (R.dummy_img2darr_view) { dev->fn.DestroyImageView(dev->real_dev, R.dummy_img2darr_view, nullptr); R.dummy_img2darr_view = VK_NULL_HANDLE; }
     if (R.dummy_tex_view) { dev->fn.DestroyImageView(dev->real_dev, R.dummy_tex_view, nullptr); R.dummy_tex_view = VK_NULL_HANDLE; }
     if (R.dummy_tex_img)  { dev->fn.DestroyImage(dev->real_dev, R.dummy_tex_img, nullptr); R.dummy_tex_img = VK_NULL_HANDLE; }
@@ -1202,4 +1208,26 @@ void sm_destroy_raster_engine(SmDevice* dev) {
         if (rb.second) dev->fn.FreeMemory(dev->real_dev, rb.second, nullptr);
     }
     R.retired_bufs.clear();
+}
+
+bool sm_ensure_layered_stack_buf(SmDevice* dev, uint32_t slot_r, VkDeviceSize need_sz) {
+    constexpr VkDeviceSize kMaxStackBuf = 8ULL * 1024ULL * 1024ULL;
+    if (!dev || slot_r >= SM_MAX_MRT || need_sz == 0 || need_sz > kMaxStackBuf) return false;
+    auto& R = dev->rast;
+    if (R.layered_stack_buf[slot_r] != VK_NULL_HANDLE) return need_sz <= R.layered_stack_cap[slot_r];
+    std::lock_guard<std::mutex> lk(dev->mtx);
+    if (R.layered_stack_buf[slot_r] != VK_NULL_HANDLE) return need_sz <= R.layered_stack_cap[slot_r];
+    // Fixed immutable 8 MiB per-MRT scratch buffer so cached descriptor sets referencing it never dangle.
+    VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                               VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    if (!create_buf(dev, kMaxStackBuf, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                    R.layered_stack_buf[slot_r], R.layered_stack_mem[slot_r], nullptr, 0, &R.layered_stack_bda[slot_r])) {
+        R.layered_stack_buf[slot_r] = VK_NULL_HANDLE;
+        R.layered_stack_mem[slot_r] = VK_NULL_HANDLE;
+        R.layered_stack_bda[slot_r] = 0;
+        R.layered_stack_cap[slot_r] = 0;
+        return false;
+    }
+    R.layered_stack_cap[slot_r] = kMaxStackBuf;
+    return true;
 }

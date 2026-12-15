@@ -2611,7 +2611,12 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                                 for (size_t s = 0; s < grps[m].spans.size(); ++s) {
                                     const auto& sp = grps[m].spans[s];
                                     if (p_off + sp.len <= total_payload) {
-                                        apply_span_to_shadow(grps[m].mid, sp.off, payload + p_off, sp.len, dst_p + p_off);
+                                        if (bda_reloc.has_any()) {
+                                            const uint8_t* final_src = apply_span_to_shadow(grps[m].mid, sp.off, payload + p_off, sp.len, nullptr);
+                                            copy_and_relocate_mem(dst_p + p_off, final_src, sp.len);
+                                        } else {
+                                            apply_span_to_shadow(grps[m].mid, sp.off, payload + p_off, sp.len, dst_p + p_off);
+                                        }
                                     }
                                     pcg.regions[s] = {ring_off + p_off, (VkDeviceSize)sp.off, (VkDeviceSize)sp.len};
                                     pending_upload_spans.push_back({grps[m].mid, sp.off, sp.len});
@@ -2619,8 +2624,6 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                                 }
                                 pending_copy_groups.push_back(std::move(pcg));
                             }
-                            if (!bda_reloc.empty()) relocate_bda_bytes(dst_p, total_payload);
-                            if (!bda_reloc.sbt_empty()) patch_sbt_handles(dst_p, total_payload);
                             has_staging_in_batch = true;
                             pending_war_lane_mask |= (war_mask ? war_mask : 0x7u);
                             stat_staging_copies += total_spans;
@@ -2642,14 +2645,7 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                                 if (pit != mapped_ptrs.end() && sp.off + sp.len <= msz && p_off + sp.len <= total_payload) {
                                     const uint8_t* final_src = apply_span_to_shadow(mid, sp.off, payload + p_off, sp.len, nullptr);
                                     if (can_direct) {
-                                        if (bda_reloc.has_any()) {
-                                            scratch_reloc_buf.assign(final_src, final_src + sp.len);
-                                            relocate_bda_bytes(scratch_reloc_buf.data(), sp.len);
-                                            patch_sbt_handles(scratch_reloc_buf.data(), sp.len);
-                                            std::memcpy(pit->second + sp.off, scratch_reloc_buf.data(), sp.len);
-                                        } else {
-                                            std::memcpy(pit->second + sp.off, final_src, sp.len);
-                                        }
+                                        copy_and_relocate_mem(pit->second + sp.off, final_src, sp.len);
                                     } else {
                                         apply_host_mem_write(mid, sp.off, final_src, sp.len);
                                     }

@@ -28,6 +28,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
     SmCpuScope _cs_drw(g_sm_cpu_prof.draw_ns, &g_sm_cpu_prof.draw_n);
     // VK_KHR_multiview: fan out draw across all active views in cur_view_mask!
     if (scb->cur_view_mask != 0u) {
+        sm_flush_layered_stack(scb);
         uint32_t vm = scb->cur_view_mask;
         scb->cur_view_mask = 0u;
         for (uint32_t v = 0; v < 32u; ++v) {
@@ -69,7 +70,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
         SmPipeline* lp_check = scb->cur_gfx_pipe;
         if (lp_check && !lp_check->is_compute && !lp_check->gfx_compiled.load(std::memory_order_acquire))
             sm_ensure_gfx_pipe_compiled(scb->dev, lp_check);
-        if (scb->cur_layer_count > 1u && scb->cur_view_mask == 0u && !scb->layer_filter_active &&
+        if (!scb->layered_stack_in_draw && scb->cur_layer_count > 1u && scb->cur_view_mask == 0u && !scb->layer_filter_active &&
             lp_check && ((lp_check->has_gs && lp_check->gs_writes_layer) || (lp_check->has_mesh && lp_check->mesh_writes_layer))) {
             sm_flush_draw_batch(scb);
             uint32_t lc = scb->cur_layer_count;
@@ -117,7 +118,75 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
                     if (l_dep) { l_dmip = iv->base_mip; l_dlbase = iv->base_layer; }
                 }
             }
-            if (!scb->did_layered_sync) {
+            // 1-Pass Vertical-Stack W x (H * lc) Layered Rendering (RP-persistent across consecutive matching GS draws).
+            static const bool kNoLayeredStack = (getenv("SMRAST_NO_LAYERED_STACK") != nullptr && atoi(getenv("SMRAST_NO_LAYERED_STACK")) != 0);
+            bool fast_stack = false;
+            if (!kNoLayeredStack && lc > 1u && lc <= 128u && l_nc >= 1u && l_nc <= SM_MAX_MRT && l_dep == nullptr &&
+                l_w > 0u && l_h > 0u && (l_h & 15u) == 0u &&
+                (uint64_t)l_h * (uint64_t)lc <= 8192ULL && (uint64_t)l_w * (uint64_t)l_h * (uint64_t)lc <= 4194304ULL &&
+                lp_check->has_gs && lp_check->gs_writes_layer && !lp_check->has_mesh && !lp_check->has_tess &&
+                lp_check->gs_comp_pipe != VK_NULL_HANDLE && lp_check->gs_out_topo == 0u &&
+                lp_check->rasterization_samples == VK_SAMPLE_COUNT_1_BIT && !lp_check->sample_shading &&
+                !lp_check->discard_rect_enable && !((lp_check->dyn_state_mask2 & (1u << 2u)) && scb->has_dyn_drect_en && scb->dyn_drect_en) &&
+                lp_check->polygon_mode == VK_POLYGON_MODE_FILL &&
+                indirect_buf == nullptr && count_buf == nullptr && mesh_args == nullptr &&
+                !scb->xfb_active && !scb->cond_render_active &&
+                !(scb->active_occ_qp != nullptr && scb->active_occ_qp->occ_buf != VK_NULL_HANDLE)) {
+                const uint32_t ldmask = lp_check->dyn_state_mask;
+                VkPrimitiveTopology ltopo = ((ldmask & (1u << 11u)) && scb->has_dyn_topo) ? scb->dyn_topo : lp_check->topology;
+                uint64_t ppi = 0ull;
+                switch (ltopo) {
+                    case VK_PRIMITIVE_TOPOLOGY_POINT_LIST: ppi = vert_or_idx_count; break;
+                    case VK_PRIMITIVE_TOPOLOGY_LINE_LIST: ppi = vert_or_idx_count / 2u; break;
+                    case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP: ppi = (vert_or_idx_count >= 2u) ? (vert_or_idx_count - 1u) : 0u; break;
+                    case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: ppi = vert_or_idx_count / 3u; break;
+                    case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
+                    case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN: ppi = (vert_or_idx_count >= 3u) ? (vert_or_idx_count - 2u) : 0u; break;
+                    case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY: ppi = vert_or_idx_count / 4u; break;
+                    case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY: ppi = (vert_or_idx_count >= 4u) ? (vert_or_idx_count - 3u) : 0u; break;
+                    case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY: ppi = vert_or_idx_count / 6u; break;
+                    case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY: ppi = (vert_or_idx_count >= 6u) ? ((vert_or_idx_count - 4u) / 2u) : 0u; break;
+                    default: ppi = 0xFFFFFFFFull; break;
+                }
+                const uint64_t out_per_inv = (lp_check->gs_max_verts >= 3u) ? (lp_check->gs_max_verts - 2u) : 0u;
+                const uint64_t est_out = ppi * (uint64_t)instance_count * (uint64_t)std::max(1u, lp_check->gs_invocations) * out_per_inv;
+                // Per-slice scissor is enforced per pixel via TriSetup bbox (minx..maxx, miny..maxy) in bin/fine/M4/M5;
+                // (l_h & 15u) == 0 ensures 16x16 tiles and 2x2 derivative quads never straddle slice boundaries.
+                if (est_out <= SM_DC_LAYER_MAP_CAP) {
+                    bool cols_ok = true;
+                    bool has_col = false;
+                    for (uint32_t r = 0; r < l_nc && cols_ok; ++r) {
+                        SmImage* c = l_cols[r];
+                        if (!c) continue;
+                        has_col = true;
+                        uint32_t mw = std::max(1u, c->extent.width >> l_cmips[r]);
+                        uint32_t mh = std::max(1u, c->extent.height >> l_cmips[r]);
+                        uint32_t max_l = (c->image_type == VK_IMAGE_TYPE_3D) ? std::max(1u, c->extent.depth >> l_cmips[r]) : c->array_layers;
+                        if (c->is_swapchain || c->linear_aliased || !c->real_img || c->msaa_scale > 1u ||
+                            !(c->array_layers > 1 || c->image_type == VK_IMAGE_TYPE_3D) ||
+                            mw != l_w || mh != l_h || (uint64_t)l_clbase[r] + lc > max_l ||
+                            (uint64_t)l_w * l_h * lc * sm_format_bpp(c->format) > 8ULL * 1024ULL * 1024ULL) {
+                            cols_ok = false;
+                        }
+                        for (uint32_t q = 0; q < r && cols_ok; ++q)
+                            if (l_cols[q] == c) cols_ok = false;
+                    }
+                    fast_stack = (cols_ok && has_col);
+                }
+            }
+            if (fast_stack && scb->layered_stack_active) {
+                bool match = (scb->layered_stack_w == l_w && scb->layered_stack_h == l_h &&
+                              scb->layered_stack_lc == lc && scb->layered_stack_nc == l_nc);
+                for (uint32_t r = 0; r < l_nc && match; ++r) {
+                    if (scb->layered_stack_imgs[r] != l_cols[r] ||
+                        scb->layered_stack_mips[r] != l_cmips[r] ||
+                        scb->layered_stack_lbases[r] != l_clbase[r]) match = false;
+                }
+                if (!match) sm_flush_layered_stack(scb);
+            } else if (!fast_stack && scb->layered_stack_active) {
+                sm_flush_layered_stack(scb);
+            }
+            if (!scb->did_layered_sync && !scb->layered_stack_active) {
                 for (uint32_t r = 0; r < l_nc; ++r) {
                     SmImage* c = l_cols[r];
                     if (c && !c->is_swapchain && c->real_img && c->attach_buf &&
@@ -137,6 +206,22 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
                 }
             }
             uint32_t saved_view = scb->cur_view_index;
+            if (fast_stack) {
+                if (!scb->layered_stack_active && !sm_begin_layered_stack(scb, l_w, l_h, lc, l_nc, l_cols, l_cmips, l_clbase)) {
+                    fast_stack = false;
+                }
+            }
+            if (fast_stack) {
+                scb->layered_stack_in_draw = true;
+                scb->cur_target_layer = 0u;
+                scb->cur_view_index = 0u;
+                sm_execute_draw_core(scb, vert_or_idx_count, instance_count, first_vert_or_idx, vertex_offset, first_instance,
+                                     indexed, indirect_buf, indirect_offset, count_buf, count_offset, draw_idx, mesh_args);
+                sm_flush_draw_batch(scb);
+                scb->layered_stack_in_draw = false;
+                scb->cur_view_index = saved_view;
+                return;
+            }
             // Wave 3D-4 / 3H-2: 6-Face Layered Cubemap Batched Scratch-Buffer Path (supports CLEAR, DONT_CARE, AND LOAD_OP_LOAD!)
             static const bool kNoCubeBatch = (sm_config().no_cube6_batch);
             SmImage* c0_img = (l_nc == 1u) ? l_cols[0] : nullptr;
@@ -329,6 +414,9 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
             scb->did_layered_sync = true;
             return;
         }
+    }
+    if (scb->layered_stack_active && !scb->layered_stack_in_draw) {
+        sm_flush_layered_stack(scb);
     }
 
     auto* dev = scb->dev;
@@ -666,7 +754,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
     bool use_mesh            = (is_mesh_draw && pipe->has_mesh && pipe->mesh_comp_pipe != VK_NULL_HANDLE);
     bool use_emit            = (use_tess || use_gs || use_mesh);
     uint32_t rslot           = (use_emit || do_xfb || scb->cond_render_active) ? 0u : scb->cur_rast_slot;
-    sm_ensure_slot_vis_ready(scb, W, H, 0u);
+    sm_ensure_slot_vis_ready(scb, W, scb->layered_stack_in_draw ? (scb->layered_stack_h * scb->layered_stack_lc) : H, 0u);
     const auto& S_init       = dev->rast.slot(0u);
     uint32_t tx = (W + 15) / 16, ty = (H + 15) / 16;
     VkBuffer dep_buf = dep_img ? dep_img->attach_buf : dev->rast.dummy_buf;
@@ -785,6 +873,13 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
         sc_y0 = std::max(sc_y0, ivy0);
         sc_x1 = std::min(sc_x1, ivx1);
         sc_y1 = std::min(sc_y1, ivy1);
+    }
+    int bin_sc_y0 = sc_y0, bin_sc_y1 = sc_y1;
+    if (scb->layered_stack_in_draw) {
+        H = scb->layered_stack_h * scb->layered_stack_lc;
+        ty = (H + 15u) / 16u;
+        sc_y0 = 0;
+        sc_y1 = (int)H;
     }
     bool is_line_draw        = (bin_topo_code == 3u || bin_topo_code == 4u || bin_topo_code == 6u || bin_topo_code == 7u ||
                                 (poly_non_fill && pipe->polygon_mode == VK_POLYGON_MODE_LINE));
@@ -1575,8 +1670,10 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
         gs_ubo->clip_vert_base = 0u;
         gs_ubo->last_pv        = pipe->last_provoking_vertex ? 1u : 0u;
         uint32_t gs_in_cc      = use_tess ? (pipe->tes_writes_clip_dist ? pipe->tes_clip_count : 0u) : pipe->vs_stage_clip_count;
-        gs_ubo->flags          = ((!use_tess && indexed && eff_prim_restart) ? 1u : 0u) | ((gs_in_cc & 15u) << 4u) |
-                                 (scb->layer_filter_active ? (0x100u | ((scb->cur_target_layer & 0xFFFFu) << 16u)) : 0u);
+        uint32_t gs_layer_bits = scb->layered_stack_in_draw
+                                 ? (0x200u | ((scb->layered_stack_lc & 0xFFFFu) << 16u))
+                                 : (scb->layer_filter_active ? (0x100u | ((scb->cur_target_layer & 0xFFFFu) << 16u)) : 0u);
+        gs_ubo->flags          = ((!use_tess && indexed && eff_prim_restart) ? 1u : 0u) | ((gs_in_cc & 15u) << 4u) | gs_layer_bits;
     }
     if (use_mesh) {
         auto* gs_ubo = reinterpret_cast<SmGsParamsUBO*>((uint8_t*)dev->rast.gs_ubo_ptr + slot * sizeof(SmGsParamsUBO));
@@ -1626,7 +1723,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
         (pass_msaa == 1u && !can_batch && !use_mode4 && !stencil_only_fine && !eff_no_fs && pipe->fs_comp_pipe != VK_NULL_HANDLE);
     if (direct_rt0_mode_ok && dev->has_storage_write_no_fmt && dev->rast.dummy_storage_view != VK_NULL_HANDLE &&
         !any_blend && !pipe->logic_op_enable && !eff_stest &&
-        scb->in_dyn_rendering && scb->dyn_col_count == 1u && scb->cur_view_mask == 0u && scb->cur_layer_count == 1u &&
+        scb->in_dyn_rendering && scb->dyn_col_count == 1u && scb->cur_view_mask == 0u && scb->cur_layer_count == 1u && !scb->layered_stack_active &&
         scb->dyn_res_imgs[0] == nullptr && !scb->col_attach_authoritative[0] &&
         col_imgs[0] != nullptr && col_imgs[0]->direct_storage_ok &&
         !col_imgs[0]->linear_aliased && !col_imgs[0]->is_swapchain &&
@@ -1842,6 +1939,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
             fu.qv_vb0_lo = fu.qv_vb0_hi = fu.qv_vb1_lo = fu.qv_vb1_hi = 0u;
             fu.qv_vb0_stride = fu.qv_vb1_stride = fu.qv_vcount = fu.qv_fvert = fu.qv_finst = fu.qv_draw_id = 0u;
         }
+        fu.fs_ext_pad[0] = scb->layered_stack_in_draw ? scb->layered_stack_h : 0u;
         if (out_cpu) *out_cpu = fu;
         memcpy((uint8_t*)dev->rast.fs_ubo_ptr + dst_slot * sizeof(SmFsParamsUBO), &fu, sizeof(SmFsParamsUBO));
         return fu.extra_cfg;
@@ -3674,10 +3772,12 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
     if (!hopper_uber_done) {
         bool bin_is_ind = is_indirect || use_emit;
         uint32_t single_bin_f2 = rflags2 | (use_single_idx_reuse ? 4194304u : 0u) |
-                                 ((fused_quad && pipe->fs_uses_flat_or_primid) ? 8388608u : 0u);
+                                 ((fused_quad && pipe->fs_uses_flat_or_primid) ? 8388608u : 0u) |
+                                 (scb->layered_stack_in_draw ? 0x20000000u : 0u);
         SmBinPC bpc = { bin_is_ind ? 0xFFFFFFFFu : total_tris, pipe->vert_stride_vec4, W, H, tx, ty, s_max_tpt, rflags,
-                        vp.x, vp.y, vp.width, vp.height, vp.minDepth, vp.maxDepth, sc_x0, sc_y0, sc_x1, sc_y1,
-                        tris_per_inst, verts_per_inst, use_gs_vbuf ? gs_extra_v_base : extra_v_base, extra_t_base,
+                        vp.x, vp.y, vp.width, vp.height, vp.minDepth, vp.maxDepth, sc_x0, bin_sc_y0, sc_x1, bin_sc_y1,
+                        scb->layered_stack_in_draw ? scb->layered_stack_h : tris_per_inst, verts_per_inst,
+                        use_gs_vbuf ? gs_extra_v_base : extra_v_base, extra_t_base,
                         eff_dbias_const, eff_dbias_slope, eff_dbias_clamp, eff_line_width, 0u, 0u,
                         single_bin_f2, eff_min_db, eff_max_db, cap_tiles };
 
@@ -3690,7 +3790,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
                 ? std::min<uint32_t>(std::max(1u, dev->hopper.sm_count * 5u), 1024u)
                 : std::max<uint32_t>(1u, (total_tris + 127u) / 128u);
             bool s_hopper_bin_ok = false;
-            if (pass_msaa == 1u && use_painter64 && !bin_is_ind && !use_prim_bin && !fused_quad && !small_tri_coop && !direct_depth_only && !use_gs_vbuf) {
+            if (pass_msaa == 1u && use_painter64 && !bin_is_ind && !use_prim_bin && !fused_quad && !small_tri_coop && !direct_depth_only && !use_gs_vbuf && !scb->layered_stack_in_draw) {
                 painter64_bin_ok = sm_hopper_try_painter64_bin(
                     scb, S.clip_vert_bda, S.tri_setup_bda, S.tile_count_bda,
                     S.tile_bins_bda, S.ind_disp_bda,
@@ -3700,7 +3800,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
                     extra_v_base, extra_t_base, eff_dbias_const, eff_dbias_slope, eff_dbias_clamp, cap_tiles);
                 s_hopper_bin_ok = painter64_bin_ok;
             }
-            if (!s_hopper_bin_ok && pass_msaa == 1u && !eff_dbias_float && cons_pad == 0u && !use_prim_bin && !fused_quad && !small_tri_coop && !direct_depth_only && !use_gs_vbuf) {
+            if (!s_hopper_bin_ok && pass_msaa == 1u && !eff_dbias_float && cons_pad == 0u && !use_prim_bin && !fused_quad && !small_tri_coop && !direct_depth_only && !use_gs_vbuf && !scb->layered_stack_in_draw) {
                 s_hopper_bin_ok = sm_hopper_try_dpx_bin(
                     scb, S.clip_vert_bda, S.tri_setup_bda, S.tile_count_bda,
                     S.tile_bins_bda, S.vis_bda, sb_dep_bda, S.active_tiles_bda,

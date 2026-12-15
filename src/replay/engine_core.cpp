@@ -432,7 +432,7 @@ bool VkReplayEngine::ensure_staging_ring() {
     }
     VkMemoryRequirements mr{};
     GetBufferMemoryRequirements(dev, staging_ring_buf, &mr);
-    uint32_t mti = find_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    uint32_t mti = find_mem_type_readback(mr.memoryTypeBits);
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mti};
     if (AllocateMemory(dev, &mai, nullptr, &staging_ring_mem) != VK_SUCCESS || !staging_ring_mem ||
         BindBufferMemory(dev, staging_ring_buf, staging_ring_mem, 0) != VK_SUCCESS) {
@@ -1341,14 +1341,7 @@ void VkReplayEngine::apply_host_mem_write(uint64_t mid, uint64_t off, const uint
         } else if (no_staging && !sync_mode && has_gpu_work_inflight()) {
             drain_all_gpu(DrainReason::MemHazard);
         }
-        if (bda_reloc.has_any()) {
-            std::vector<uint8_t> tmp(src, src + len);
-            relocate_bda_bytes(tmp.data(), len);
-            patch_sbt_handles(tmp.data(), len);
-            std::memcpy(pit->second + off, tmp.data(), len);
-        } else {
-            std::memcpy(pit->second + off, src, len);
-        }
+        copy_and_relocate_mem(pit->second + off, src, len);
         return;
     }
     // Fast-path: persistent 64 MB staging ring + batched vkCmdCopyBuffer (handles ANY size up to 32 MB with zero drain!)
@@ -1358,9 +1351,7 @@ void VkReplayEngine::apply_host_mem_write(uint64_t mid, uint64_t off, const uint
         uint64_t ring_off = 0;
         if (alloc_staging_slice(len, ring_off)) {
             uint8_t* dst_p = staging_ring_ptr + ring_off;
-            std::memcpy(dst_p, src, len);
-            if (!bda_reloc.empty()) relocate_bda_bytes(dst_p, len);
-            if (!bda_reloc.sbt_empty()) patch_sbt_handles(dst_p, len);
+            copy_and_relocate_mem(dst_p, src, len);
             if (!pending_copy_groups.empty() && pending_copy_groups.back().dst == alias &&
                 !pending_copy_groups.back().disjoint && pending_copy_groups.back().regions.size() < 256u) {
                 // Check overlap with last group's regions only if small; if overlapping, start a new group for WAW barrier
@@ -1400,9 +1391,7 @@ void VkReplayEngine::apply_host_mem_write(uint64_t mid, uint64_t off, const uint
         size_t vec_off = pending_upd_bytes.size();
         pending_upd_bytes.resize(vec_off + a_len);
         uint8_t* dst_p = pending_upd_bytes.data() + vec_off;
-        std::memcpy(dst_p, sh.data() + a_off, a_len);
-        if (!bda_reloc.empty()) relocate_bda_bytes(dst_p, a_len);
-        if (!bda_reloc.sbt_empty()) patch_sbt_handles(dst_p, a_len);
+        copy_and_relocate_mem(dst_p, sh.data() + a_off, a_len);
         pending_upds.push_back({alias, vec_off, (VkDeviceSize)a_off, (VkDeviceSize)a_len});
         pending_upload_spans.push_back({mid, a_off, a_len});
         stat_staging_copies++;
@@ -1416,14 +1405,7 @@ void VkReplayEngine::apply_host_mem_write(uint64_t mid, uint64_t off, const uint
                 (void*)alias, (unsigned long long)(mem_sizes.count(mid) ? mem_sizes[mid] : 0ull));
     }
     drain_all_gpu(DrainReason::MemHazard);
-    if (bda_reloc.has_any()) {
-        std::vector<uint8_t> tmp(src, src + len);
-        relocate_bda_bytes(tmp.data(), len);
-        patch_sbt_handles(tmp.data(), len);
-        std::memcpy(pit->second + off, tmp.data(), len);
-    } else {
-        std::memcpy(pit->second + off, src, len);
-    }
+    copy_and_relocate_mem(pit->second + off, src, len);
 }
 
 bool VkReplayEngine::add_desc_pool(bool uab) {

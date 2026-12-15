@@ -748,9 +748,13 @@ bool sm_lower_geometry_spirv(const std::vector<uint32_t>& in_spv,
     } else { // OutputTriangleStrip -> TRIANGLE_LIST (exact Vulkan strip winding & provoking vertex!)
         ss << "    if (sm_strip_cnt >= 2u) {\n";
         ss << "        int _sm_pl = (sm_gs.last_pv == 0u) ? sm_strip_l0 : sm_gl_Layer;\n";
-        ss << "        if (((sm_gs.flags & 0x100u) == 0u) || (_sm_pl == int((sm_gs.flags >> 16u) & 0xFFFFu))) {\n";
+        ss << "        bool _sm_stack = (sm_gs.flags & 0x200u) != 0u;\n";
+        ss << "        uint _sm_sarg = (sm_gs.flags >> 16u) & 0xFFFFu;\n";
+        ss << "        bool _sm_lok = _sm_stack ? (_sm_pl >= 0 && uint(_sm_pl) < _sm_sarg) : (((sm_gs.flags & 0x100u) == 0u) || (_sm_pl == int(_sm_sarg)));\n";
+        ss << "        if (_sm_lok) {\n";
         ss << "            uint pslot = atomicAdd(sm_disp_cmds[14u], 1u);\n";
         ss << "            if (pslot < sm_gs.max_out_prims) {\n";
+        ss << "                if (_sm_stack && pslot < 16384u) sm_disp_cmds[40960u + pslot] = uint(_sm_pl);\n";
         ss << "                bool odd = ((sm_strip_cnt & 1u) != 0u);\n";
         ss << "                if (!odd) {\n";
         ss << "                    { "; emit_write_vert("pslot * 3u + 0u", "sm_strip_v0"); ss << " }\n";

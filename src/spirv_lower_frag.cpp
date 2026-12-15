@@ -1991,7 +1991,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
             if ((!in_m5 && !in_m4_ded) || sm_body_uses_ident("sm_gl_PrimitiveID"))
                 ss << "        sm_gl_PrimitiveID = int((_fidx.x >> 23u) | ((_fidx.y >> 23u) << 9u) | ((_fidx.z >> 23u) << 18u));\n";
             if ((!in_m5 && !in_m4_ded) || sm_body_uses_ident("sm_gl_Layer"))
-                ss << "        sm_gl_Layer = int(sm_fs.view_index);\n";
+                ss << "        sm_gl_Layer = (sm_fs.fs_ext_pad.x != 0u) ? int(p.y / sm_fs.fs_ext_pad.x) : int(sm_fs.view_index);\n";
             if (sm_body_uses_ident("sm_gl_FrontFacing"))
                 ss << "        sm_gl_FrontFacing = (_fidx.w & 0x80000000u) != 0u;\n";
             else if (in_m4_ded)
@@ -2000,7 +2000,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                 ss << "        sm_gl_FrontFacing = (_fidx.w & 0x80000000u) != 0u;\n";
         } else {
             ss << "        sm_gl_PrimitiveID = int((ts.idx.x >> 23u) | ((ts.idx.y >> 23u) << 9u) | ((ts.idx.z >> 23u) << 18u));\n";
-            ss << "        sm_gl_Layer = int(sm_fs.view_index);\n";
+            ss << "        sm_gl_Layer = (sm_fs.fs_ext_pad.x != 0u) ? int(p.y / sm_fs.fs_ext_pad.x) : int(sm_fs.view_index);\n";
             ss << "        sm_gl_FrontFacing = (ts.idx.w & 0x80000000u) != 0u;\n";
         }
         if (in_m5) {
@@ -2228,7 +2228,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         }
         if (in_m5) {
             if (sm_body_uses_ident("sm_gl_FragCoord"))
-                ss << "        sm_gl_FragCoord = vec4(fx, fy, pz, wsum);\n";
+                ss << "        sm_gl_FragCoord = vec4(fx, (sm_fs.fs_ext_pad.x != 0u) ? (fy - float(p.y - (p.y % sm_fs.fs_ext_pad.x))) : fy, pz, wsum);\n";
         } else if (in_m4_ded) {
             const bool need_fc = sm_body_uses_ident("sm_gl_FragCoord");
             const bool need_sid = sm_body_uses_ident("sm_gl_SampleID");
@@ -2247,7 +2247,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                 if (need_fc || need_spos) {
                     ss << " else {\n";
                     if (need_spos) ss << "            sm_gl_SamplePosition = ((sm_fs.extra_cfg2 & 2048u) != 0u) ? sm_fs.sample_locs[0] : vec2(0.5);\n";
-                    if (need_fc)   ss << "            sm_gl_FragCoord = vec4(fx, fy, pz, wsum);\n";
+                    if (need_fc)   ss << "            sm_gl_FragCoord = vec4(fx, (sm_fs.fs_ext_pad.x != 0u) ? (fy - float(p.y - (p.y % sm_fs.fs_ext_pad.x))) : fy, pz, wsum);\n";
                     ss << "        }\n";
                 } else {
                     ss << "\n";
@@ -2271,7 +2271,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                 if (need_fc || need_spos) {
                     ss << " else {\n";
                     if (need_spos) ss << "            sm_gl_SamplePosition = ((sm_fs.extra_cfg2 & 2048u) != 0u) ? sm_fs.sample_locs[0] : vec2(0.5);\n";
-                    if (need_fc)   ss << "            sm_gl_FragCoord = vec4(fx, fy, pz, wsum);\n";
+                    if (need_fc)   ss << "            sm_gl_FragCoord = vec4(fx, (sm_fs.fs_ext_pad.x != 0u) ? (fy - float(p.y - (p.y % sm_fs.fs_ext_pad.x))) : fy, pz, wsum);\n";
                     ss << "        }\n";
                 } else {
                     ss << "\n";

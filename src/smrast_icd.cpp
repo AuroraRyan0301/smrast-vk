@@ -5280,8 +5280,10 @@ static VKAPI_ATTR void VKAPI_CALL sm_CmdPushDescriptorSetWithTemplate2KHR(VkComm
     sm_CmdPushDescriptorSetWithTemplateKHR(cb, info->descriptorUpdateTemplate, info->layout, info->set, info->pData);
 }
 
+extern void sm_flush_layered_stack(SmCommandBuffer* scb);
 VKAPI_ATTR void VKAPI_CALL sm_CmdNextSubpass(VkCommandBuffer cb, VkSubpassContents) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    sm_flush_layered_stack(scb);
     sm_flush_draw_batch(scb);
     sm_resolve_subpass_attachments(scb);
     emit_compute_barrier(scb);

@@ -170,6 +170,11 @@ void sm_begin_pass_clear_mrt(SmCommandBuffer* scb, SmImage* col_imgs[SM_MAX_MRT]
                              const uint32_t clear_rect[4] = nullptr);
 void sm_sync_attach_to_image(SmCommandBuffer* scb, SmImage* img, VkImageLayout target_layout, uint32_t mip = 0, uint32_t layer = 0);
 void sm_sync_attaches_batch(SmCommandBuffer* scb, const SmSyncJob* jobs, uint32_t count);
+bool sm_ensure_layered_stack_buf(SmDevice* dev, uint32_t slot_r, VkDeviceSize need_sz);
+bool sm_begin_layered_stack(SmCommandBuffer* scb, uint32_t l_w, uint32_t l_h, uint32_t lc, uint32_t l_nc,
+                            SmImage* l_cols[SM_MAX_MRT], const uint32_t l_cmips[SM_MAX_MRT], const uint32_t l_clbase[SM_MAX_MRT]);
+void sm_flush_layered_stack(SmCommandBuffer* scb);
+void sm_abort_layered_stack(SmCommandBuffer* scb);
 void sm_flush_pending_syncs(SmCommandBuffer* scb, SmImage* only_img = nullptr);
 void sm_sync_image_to_stencil(SmCommandBuffer* scb, SmImage* img, VkImageLayout cur_layout, uint32_t mip = 0, uint32_t layer = 0);
 void sm_sync_stencil_to_image(SmCommandBuffer* scb, SmImage* img, VkImageLayout target_layout, uint32_t mip = 0, uint32_t layer = 0);

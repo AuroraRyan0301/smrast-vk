@@ -683,6 +683,8 @@ static constexpr uint32_t SM_DC_NANITE_LAY_BASE  = 6144u;
 static constexpr uint32_t SM_DC_NANITE_LAY_STRIDE = 512u;
 static constexpr uint32_t SM_DC_NANITE_OVF_BASE  = 8704u; // up to 8 ovf rounds x 6 layers x 128 mats x 4 words = 24576 words (8704..33279)
 static constexpr uint32_t SM_DC_NANITE_OVF_RSTRIDE = 3072u; // 6 * 512 words per overflow round
+static constexpr uint32_t SM_DC_LAYER_MAP_BASE     = 40960u; // 16384 words (40960..57343): per-prim gl_Layer for 1-pass layered stack
+static constexpr uint32_t SM_DC_LAYER_MAP_CAP      = 16384u;
 
 enum SmBindlessResKind : uint8_t {
     SM_BL_COMBINED_2D = 1,
@@ -1590,6 +1592,8 @@ struct SmRasterEngine {
     std::atomic<uint32_t> idx_snap_cursor{1};
     VkBuffer dummy_buf = VK_NULL_HANDLE;       VkDeviceMemory dummy_mem = VK_NULL_HANDLE;
     VkBuffer cubemap_face_buf[6] = {};         VkDeviceMemory cubemap_face_mem[6] = {};         uint64_t cubemap_face_bda[6] = {};
+    VkBuffer layered_stack_buf[SM_MAX_MRT] = {}; VkDeviceMemory layered_stack_mem[SM_MAX_MRT] = {};
+    uint64_t layered_stack_bda[SM_MAX_MRT] = {}; VkDeviceSize layered_stack_cap[SM_MAX_MRT] = {};
 
     static constexpr uint32_t MAX_DRAWS_IN_FLIGHT = 262144;
     static constexpr uint32_t MAX_DS_RING         = 32768;
@@ -1856,6 +1860,8 @@ struct SmDevice {
     VkPipelineCache internal_pipe_cache = VK_NULL_HANDLE;
     std::atomic<uint32_t> pcache_dirty_cnt{0};
     std::atomic<uint32_t> pcache_saved_cnt{0};
+    std::atomic<uint64_t> pcache_last_save_ns{0};
+    size_t pcache_last_saved_sz = 0;
     std::mutex pcache_save_mtx;
     struct SmAsyncCompileJob {
         SmPipeline* sp = nullptr;
@@ -2167,6 +2173,17 @@ struct SmCommandBuffer {
     float    layered_clear_depth = 1.0f;
     uint32_t layered_clear_stencil = 0;
     uint64_t layered_touched_mask = 0ULL;
+    bool     layered_stack_active = false;
+    bool     layered_stack_in_draw = false;
+    uint32_t layered_stack_w = 0;
+    uint32_t layered_stack_h = 0;
+    uint32_t layered_stack_lc = 0;
+    uint32_t layered_stack_nc = 0;
+    SmImage* layered_stack_imgs[SM_MAX_MRT] = {};
+    uint32_t layered_stack_mips[SM_MAX_MRT] = {};
+    uint32_t layered_stack_lbases[SM_MAX_MRT] = {};
+    VkBuffer layered_stack_orig_buf[SM_MAX_MRT] = {};
+    uint64_t layered_stack_orig_bda[SM_MAX_MRT] = {};
     VkAttachmentLoadOp layered_col_load_op[SM_MAX_MRT] = {};
     VkAttachmentLoadOp layered_dep_load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     VkAttachmentLoadOp layered_stn_load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
