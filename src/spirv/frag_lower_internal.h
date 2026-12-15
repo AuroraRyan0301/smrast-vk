@@ -145,7 +145,6 @@ struct FragLowerCtx {
     const ReflectedIO* dual_src1 = nullptr;
     bool early_stencil = false;
     static constexpr const char* comps = "xyzw";
-    std::unordered_map<std::string, bool> ident_cache;
 
     bool prepare();
     void emit_header();
