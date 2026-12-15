@@ -5404,3 +5404,138 @@ TEST_CASE("sm_detect_passthrough_layer_gs: exact match and fail-closed rejection
         { std::vector<uint32_t> trunc = {SM_SPIRV_MAGIC, 0x00010500u}; CHECK_FALSE(sm_detect_passthrough_layer_gs(trunc).ok); }
     }
 }
+
+#include "smrast/icd/ring_allocator.h"
+#include <thread>
+
+TEST_CASE("icd MonotonicRing contiguous wrap, reclaim, overflow, and concurrency") {
+    using namespace smrast::icd;
+
+    SUBCASE("power-of-two contiguous padding and monotonic tickets") {
+        MonotonicRing r;
+        r.init("test", 16u, true);
+        auto a = r.alloc(10u, true);
+        CHECK_EQ(a.offset, 0u);
+        CHECK_EQ(a.ticket, 10ull);
+        CHECK_FALSE(a.wrapped);
+        CHECK_FALSE(a.overflow);
+
+        // 10 + 10 > 16 -> pads 6, wraps to 0, total head = 26 -> overflows since tail=0!
+        auto b = r.alloc(10u, true);
+        CHECK_EQ(b.offset, 0u);
+        CHECK_EQ(b.ticket, 26ull);
+        CHECK(b.wrapped);
+        CHECK(b.overflow);
+        CHECK(r.has_overflowed());
+        CHECK_EQ(r.wrap_count.load(), 1ull);
+    }
+
+    SUBCASE("lazy reclaim callback prevents false-positive overflow") {
+        MonotonicRing r;
+        r.init("reclaim", 16u, true);
+        auto a = r.alloc(12u, true);
+        CHECK_FALSE(a.overflow);
+        struct Ctx { MonotonicRing* ring; uint64_t ready; int calls; } ctx{&r, a.ticket, 0};
+        auto reclaim = [](void* p) {
+            auto* c = reinterpret_cast<Ctx*>(p);
+            c->calls++;
+            c->ring->retire_up_to(c->ready);
+        };
+        auto b = r.alloc(4u, true, reclaim, &ctx);
+        CHECK_EQ(b.offset, 12u);
+        CHECK_FALSE(b.overflow);
+        CHECK_EQ(ctx.calls, 0); // fast path never calls reclaim
+        auto c = r.alloc(8u, true, reclaim, &ctx);
+        CHECK_EQ(c.offset, 0u);
+        CHECK_FALSE(c.overflow);
+        CHECK_EQ(ctx.calls, 1); // slow path reclaimed a's 12 slots -> 24 - 12 = 12 <= 16
+        CHECK_FALSE(r.has_overflowed());
+    }
+
+    SUBCASE("invalid count > capacity fails closed and non-pow2 works") {
+        MonotonicRing r;
+        r.init("np2", 10u, true);
+        CHECK_EQ(r.pow2_mask, 0u);
+        auto bad = r.alloc(11u, true);
+        CHECK(bad.overflow);
+        CHECK_EQ(r.overflow_count.load(), 1ull);
+        auto z = r.alloc(0u, true);
+        CHECK_FALSE(z.overflow);
+        auto ok = r.alloc(7u, true);
+        CHECK_EQ(ok.offset, 0u);
+        r.retire_all();
+        auto ok2 = r.alloc(7u, true);
+        CHECK_EQ(ok2.offset, 0u);
+        CHECK(ok2.wrapped);
+        CHECK_FALSE(ok2.overflow); // padded 3 + 7 = 10 <= 10
+    }
+
+    SUBCASE("CbRingSlab resets cleanly and detects single-CB overflow") {
+        MonotonicRing r;
+        r.init("slab", 128u, true);
+        CbRingSlab slab;
+        for (uint32_t i = 0u; i < 64u; ++i) CHECK_EQ(slab.alloc_one(r, 64u), i);
+        CHECK_FALSE(slab.cb_overflow);
+        CHECK_EQ(slab.alloc_one(r, 64u), 64u);
+        CHECK_EQ(slab.cb_allocated, 65u);
+        slab.reset();
+        r.retire_all();
+        CHECK_EQ(slab.alloc_one(r, 64u), 0u); // wrapped cleanly back to 0
+        CHECK_FALSE(slab.cb_overflow);
+
+        // Allocate > capacity within a single CB without reset
+        r.retire_all();
+        slab.reset();
+        for (uint32_t i = 0u; i < 129u; ++i) (void)slab.alloc_one(r, 32u);
+        CHECK(slab.cb_overflow);
+    }
+
+    SUBCASE("multithreaded lock-free alloc produces unique slots") {
+        MonotonicRing r;
+        r.init("mt", 4096u, true);
+        std::atomic<uint32_t> seen[4096];
+        for (auto& x : seen) x.store(0u);
+        std::vector<std::thread> ts;
+        for (int t = 0; t < 4; ++t) {
+            ts.emplace_back([&]() {
+                for (int i = 0; i < 1024; ++i) {
+                    auto res = r.alloc(1u, false);
+                    CHECK_FALSE(res.overflow);
+                    seen[res.offset].fetch_add(1u, std::memory_order_relaxed);
+                }
+            });
+        }
+        for (auto& th : ts) th.join();
+        CHECK_FALSE(r.has_overflowed());
+        for (auto& x : seen) CHECK_EQ(x.load(), 1u);
+    }
+
+    SUBCASE("RingRetirementTracker drains strictly in prefix order across queues") {
+        RingRetirementTracker tr;
+        tr.record(1u, 100u, 0u, 0u, {10, 1, 1, 0});
+        tr.record(2u, 0u, 200u, 5u, {20, 2, 2, 0});
+        tr.record(1u, 101u, 0u, 0u, {30, 3, 3, 0});
+
+        RingWatermark wm{};
+        // Queue 1 submit #3 finishes first -> marks entries 0 and 2 done, but entry 1 (queue 2) blocks!
+        CHECK(tr.complete_fence(101u, wm));
+        CHECK_EQ(wm.draw, 10ull); // ONLY entry 0 drained!
+        CHECK_EQ(tr.pending_count(), 2u);
+
+        // Timeline sem 200 reaches 4 (< 5) -> nothing drains
+        CHECK_FALSE(tr.complete_timeline(200u, 4u, wm));
+        // Timeline sem 200 reaches 5 -> drains both entry 1 and entry 2!
+        CHECK(tr.complete_timeline(200u, 5u, wm));
+        CHECK_EQ(wm.draw, 30ull);
+        CHECK_EQ(tr.pending_count(), 0u);
+
+        // detach_semaphore prevents polling destroyed semaphore
+        tr.record(2u, 0u, 999u, 1u, {40, 0, 0, 0});
+        tr.detach_semaphore(999u);
+        bool sem_called = false;
+        CHECK_FALSE(tr.poll_and_drain(nullptr, [](void* p, uint64_t, uint64_t) { *reinterpret_cast<bool*>(p) = true; return true; }, &sem_called, wm));
+        CHECK_FALSE(sem_called);
+        CHECK(tr.complete_queue(2u, wm));
+        CHECK_EQ(wm.draw, 40ull);
+    }
+}

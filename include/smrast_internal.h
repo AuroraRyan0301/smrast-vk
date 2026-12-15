@@ -28,6 +28,7 @@
 
 #include "smrast_flags.h"
 #include "smrast_config.h"
+#include "smrast/icd/ring_allocator.h"
 #include "smrast_batch_plan.h"
 #include "smrast_caps.h"
 #include "smrast_dispatch.h"
@@ -1566,7 +1567,7 @@ struct SmRasterEngine {
     VkDeviceMemory        mega_ind_bda_mem = VK_NULL_HANDLE;
     uint64_t*             mega_ind_bda_ptr = nullptr; // 2x u64/draw: {ind_buf_bda, cnt_buf_bda}
     uint64_t              mega_ind_bda_bda = 0;
-    std::atomic<uint32_t> mega_meta_cursor{0};
+    smrast::icd::MonotonicRing mega_meta_ring;
     std::atomic<uint32_t> mdi_gen_cursor{1};
     std::unordered_map<uint64_t, uint32_t> bl_tex_map;  // hash(view, samp, lay) -> slot 1..SM_BINDLESS_MAX_TEX-1
     std::unordered_map<VkImageView, std::vector<uint64_t>> bl_tex_view_keys;
@@ -1631,8 +1632,8 @@ struct SmRasterEngine {
     VkBuffer batch_dyn_off_buf = VK_NULL_HANDLE; VkDeviceMemory batch_dyn_off_mem = VK_NULL_HANDLE; uint32_t* batch_dyn_off_ptr = nullptr; uint64_t batch_dyn_off_bda = 0;
     VkBuffer xfb_state_buf = VK_NULL_HANDLE;   VkDeviceMemory xfb_state_mem = VK_NULL_HANDLE;
     VkBuffer xfb_meta_buf = VK_NULL_HANDLE;    VkDeviceMemory xfb_meta_mem = VK_NULL_HANDLE; void* xfb_meta_ptr = nullptr;
-    std::atomic<uint32_t> batch_meta_cursor{0};
-    std::atomic<uint32_t> xfb_meta_cursor{0};
+    smrast::icd::MonotonicRing batch_meta_ring;
+    smrast::icd::MonotonicRing xfb_meta_ring;
 
     VkDescriptorPool desc_pool = VK_NULL_HANDLE;
     std::vector<VkDescriptorSet> clear_ds;
@@ -1647,7 +1648,8 @@ struct SmRasterEngine {
     std::vector<VkDescriptorSet> vs_int_ds;
     std::vector<VkDescriptorSet> gs_int_ds;
     std::vector<VkDescriptorSet> fs_int_ds;
-    std::atomic<uint32_t> draw_cursor{0};
+    smrast::icd::MonotonicRing draw_ring;
+    smrast::icd::RingRetirementTracker ring_retire;
     uint32_t ind_cursor = 0;
     uint32_t clear_cursor = 0;
     uint32_t blit_cursor = 0;
@@ -2352,8 +2354,7 @@ struct SmCommandBuffer {
     VkBuffer last_ind_cnt_buf = VK_NULL_HANDLE;
     VkBuffer last_ind_cond_buf = VK_NULL_HANDLE;
     // v2.0 Step 4.3: 64-slot CB-local draw_cursor slab (64x fewer global atomic cacheline bounces!)
-    uint32_t draw_cursor_cur = 0u;
-    uint32_t draw_cursor_end = 0u;
+    smrast::icd::CbRingSlab draw_slab;
 
     // v2.0 Lock-free per-CB 64-entry Dynamic-Offset-Aware Bindless Material Cache
     // Keyed by (pipe, set_mask, sets[0..3]) ignoring gfx_dyn_offs so per-draw dynamic UBO offset

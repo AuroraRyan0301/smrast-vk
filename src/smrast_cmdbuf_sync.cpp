@@ -2363,6 +2363,22 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit2(
                 }
             }
         }
+        if (r == VK_SUCCESS) {
+            VkSemaphore tl_s = VK_NULL_HANDLE; uint64_t tl_v = 0ull;
+            for (uint32_t si = count; si > 0u && !tl_s; --si) {
+                const auto& sb = submits[si - 1u];
+                for (uint32_t k = 0u; k < sb.signalSemaphoreInfoCount && sb.pSignalSemaphoreInfos; ++k) {
+                    if (sb.pSignalSemaphoreInfos[k].semaphore && sb.pSignalSemaphoreInfos[k].value > 0ull) {
+                        tl_s = sb.pSignalSemaphoreInfos[k].semaphore; tl_v = sb.pSignalSemaphoreInfos[k].value;
+                    }
+                }
+            }
+            sm_rings_record_submit(q->dev, q, fence, tl_s, tl_v);
+            if (__builtin_expect(sm_config().ring_strict && sm_rings_any_overflow(q->dev), 0)) {
+                sm_rings_print_summary(q->dev);
+                r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            }
+        }
         if (r != VK_SUCCESS) sm_fault_bc_dump("QueueSubmit2", r);
         if (g_sm_tldiag_env) {
             uint64_t sv0 = (count && submits[0].signalSemaphoreInfoCount >= 1 && submits[0].pSignalSemaphoreInfos) ? submits[0].pSignalSemaphoreInfos[0].value : 0ull;

@@ -146,7 +146,7 @@ void sm_dump_device_fault(SmDevice* dev, SmQueue* q, const char* where, VkResult
     if (n_dump >= 3u) return;
     fprintf(stderr, "[SmDeviceFault] #%u %s returned %d (draw=%u ds_cache_gen=%llu rec_seq=%u)\n",
             n_dump, where ? where : "?", (int)r,
-            dev->rast.draw_cursor.load(std::memory_order_relaxed),
+            dev->rast.draw_ring.current_offset(),
             (unsigned long long)dev->rast.ds_cache_gen.load(std::memory_order_relaxed),
             g_xray_gpu.bc_seq);
 #ifdef VK_EXT_device_fault
@@ -236,6 +236,129 @@ void sm_dump_device_fault(SmDevice* dev, SmQueue* q, const char* where, VkResult
     }
 #endif
     fflush(stderr);
+}
+
+
+static void sm_rings_apply_watermark(SmDevice* dev, const smrast::icd::RingWatermark& wm) {
+    dev->rast.draw_ring.retire_up_to(wm.draw);
+    dev->rast.batch_meta_ring.retire_up_to(wm.batch_meta);
+    dev->rast.mega_meta_ring.retire_up_to(wm.mega_meta);
+    dev->rast.xfb_meta_ring.retire_up_to(wm.xfb_meta);
+}
+
+static smrast::icd::RingWatermark sm_rings_snapshot(const SmDevice* dev) {
+    smrast::icd::RingWatermark wm{};
+    wm.draw = dev->rast.draw_ring.current_head();
+    wm.batch_meta = dev->rast.batch_meta_ring.current_head();
+    wm.mega_meta = dev->rast.mega_meta_ring.current_head();
+    wm.xfb_meta = dev->rast.xfb_meta_ring.current_head();
+    return wm;
+}
+
+static bool sm_rings_poll_fence(void* ctx, uint64_t fkey) {
+    auto* dev = reinterpret_cast<SmDevice*>(ctx);
+    if (!dev || !dev->fn.GetFenceStatus || !dev->real_dev || !fkey) return false;
+    return dev->fn.GetFenceStatus(dev->real_dev, reinterpret_cast<VkFence>(static_cast<uintptr_t>(fkey))) == VK_SUCCESS;
+}
+
+static bool sm_rings_poll_sem(void* ctx, uint64_t skey, uint64_t target) {
+    auto* dev = reinterpret_cast<SmDevice*>(ctx);
+    if (!dev || !dev->fn.GetSemaphoreCounterValue || !dev->real_dev || !skey) return false;
+    uint64_t cur = 0ull;
+    if (dev->fn.GetSemaphoreCounterValue(dev->real_dev, reinterpret_cast<VkSemaphore>(static_cast<uintptr_t>(skey)), &cur) != VK_SUCCESS)
+        return false;
+    return cur >= target;
+}
+
+void sm_rings_try_reclaim(void* dev_ptr) {
+    auto* dev = reinterpret_cast<SmDevice*>(dev_ptr);
+    if (!dev) return;
+    smrast::icd::RingWatermark wm{};
+    if (dev->rast.ring_retire.poll_and_drain(sm_rings_poll_fence, sm_rings_poll_sem, dev, wm)) {
+        sm_rings_apply_watermark(dev, wm);
+    }
+}
+
+uint32_t sm_ring_alloc_range(SmDevice* dev, smrast::icd::MonotonicRing& ring, uint32_t count, bool contiguous) {
+    return ring.alloc(count, contiguous, sm_rings_try_reclaim, dev).offset;
+}
+
+uint32_t sm_ring_alloc_one(SmDevice* dev, smrast::icd::MonotonicRing& ring) {
+    return ring.alloc_single(nullptr, sm_rings_try_reclaim, dev);
+}
+
+void sm_rings_record_submit(SmDevice* dev, SmQueue* q, VkFence fence, VkSemaphore tl_sem, uint64_t tl_val) {
+    if (!dev || !q) return;
+    const uint64_t qk = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(q->real_q));
+    const uint64_t fk = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fence));
+    const uint64_t sk = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(tl_sem));
+    if (fk == 0ull && sk == 0ull) return;
+    dev->rast.ring_retire.record(qk, fk, sk, tl_val, sm_rings_snapshot(dev));
+}
+
+void sm_rings_on_fence_done(SmDevice* dev, VkFence fence) {
+    if (!dev || !fence) return;
+    smrast::icd::RingWatermark wm{};
+    if (dev->rast.ring_retire.complete_fence(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fence)), wm)) {
+        sm_rings_apply_watermark(dev, wm);
+    }
+}
+
+void sm_rings_on_timeline_done(SmDevice* dev, VkSemaphore sem, uint64_t val) {
+    if (!dev || !sem) return;
+    smrast::icd::RingWatermark wm{};
+    if (dev->rast.ring_retire.complete_timeline(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sem)), val, wm)) {
+        sm_rings_apply_watermark(dev, wm);
+    }
+}
+
+void sm_rings_on_semaphore_destroy(SmDevice* dev, VkSemaphore sem) {
+    if (!dev || !sem) return;
+    dev->rast.ring_retire.detach_semaphore(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sem)));
+}
+
+void sm_rings_on_queue_idle(SmDevice* dev, SmQueue* q) {
+    if (!dev || !q) return;
+    smrast::icd::RingWatermark wm{};
+    if (dev->rast.ring_retire.complete_queue(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(q->real_q)), wm)) {
+        sm_rings_apply_watermark(dev, wm);
+    }
+}
+
+void sm_rings_on_device_idle(SmDevice* dev) {
+    if (!dev) return;
+    dev->rast.draw_ring.retire_all();
+    dev->rast.batch_meta_ring.retire_all();
+    dev->rast.mega_meta_ring.retire_all();
+    dev->rast.xfb_meta_ring.retire_all();
+    dev->rast.ring_retire.clear();
+}
+
+bool sm_rings_any_overflow(const SmDevice* dev) {
+    if (!dev) return false;
+    return dev->rast.draw_ring.has_overflowed() ||
+           dev->rast.batch_meta_ring.has_overflowed() ||
+           dev->rast.mega_meta_ring.has_overflowed() ||
+           dev->rast.xfb_meta_ring.has_overflowed();
+}
+
+void sm_rings_print_summary(const SmDevice* dev) {
+    if (!dev) return;
+    const smrast::icd::MonotonicRing* rs[4] = {
+        &dev->rast.draw_ring, &dev->rast.batch_meta_ring,
+        &dev->rast.mega_meta_ring, &dev->rast.xfb_meta_ring
+    };
+    fprintf(stderr, "[SmRast][RingSummary]");
+    for (const auto* r : rs) {
+        fprintf(stderr, " %s(head=%llu peak=%llu/%u wraps=%llu ovf=%llu)",
+                r->name ? r->name : "?",
+                (unsigned long long)r->current_head(),
+                (unsigned long long)r->peak_in_flight.load(std::memory_order_relaxed),
+                r->capacity,
+                (unsigned long long)r->wrap_count.load(std::memory_order_relaxed),
+                (unsigned long long)r->overflow_count.load(std::memory_order_relaxed));
+    }
+    fprintf(stderr, "\n");
 }
 
 void sm_xray_gpu_ensure(SmDevice* dev) {
@@ -2937,6 +3060,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_DestroyDevice(VkDevice device, const VkAllo
     sm_tap_destroy_device(dev);
     sm_save_internal_pipe_cache(dev);
     sm_print_shader_stats_summary();
+    if (sm_config().ring_stats || sm_rings_any_overflow(dev)) sm_rings_print_summary(dev);
     if (sm_config().debug_dispatch) {
         fprintf(stderr,
                 "[SmRast][DispatchSummary] mode=%s opt=%llu ref=%llu (forced_ref=%llu side_fx=%llu interlock=%llu blend=%llu stencil=%llu frag_depth=%llu other=%llu)\n",
@@ -3021,6 +3145,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_DeviceWaitIdle(VkDevice device) {
     SM_TRACE_SYNC("DeviceWaitIdle enter");
     auto* dev = reinterpret_cast<SmDevice*>(device);
     VkResult r = dev->fn.DeviceWaitIdle(dev->real_dev);
+    if (r == VK_SUCCESS) sm_rings_on_device_idle(dev);
     if (r == VK_ERROR_DEVICE_LOST) sm_dump_device_fault(dev, nullptr, "DeviceWaitIdle", r);
     SM_TRACE_SYNC("DeviceWaitIdle -> %d", (int)r);
     return r;
@@ -3031,6 +3156,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_QueueWaitIdle(VkQueue queue) {
     auto* q = reinterpret_cast<SmQueue*>(queue);
     std::lock_guard<std::mutex> qlk(q->mtx);
     VkResult r = q->dev->fn.QueueWaitIdle(q->real_q);
+    if (r == VK_SUCCESS) sm_rings_on_queue_idle(q->dev, q);
     if (r == VK_ERROR_DEVICE_LOST) sm_dump_device_fault(q->dev, q, "QueueWaitIdle", r);
     SM_TRACE_SYNC("QueueWaitIdle(q=%p) -> %d", (void*)queue, (int)r);
     return r;
@@ -3359,11 +3485,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit(
             mod[i].pWaitDstStageMask = stages[i].data();
         }
     }
+    if (__builtin_expect(sm_config().ring_strict && sm_rings_any_overflow(q->dev), 0)) {
+        sm_rings_print_summary(q->dev);
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
     VkResult r;
     {
         std::lock_guard<std::mutex> qlk(q->mtx);
         r = q->dev->fn.QueueSubmit(q->real_q, submitCount, mod.data(), fence);
     }
+    if (r == VK_SUCCESS && fence != VK_NULL_HANDLE) sm_rings_record_submit(q->dev, q, fence, VK_NULL_HANDLE, 0ull);
     if (g_sm_prof_en) g_sm_prof.submits.fetch_add(1, std::memory_order_relaxed);
     sm_xray_on_submit(q);
     SM_TRACE("QueueSubmit(n=%u, fence=%p) -> %d", submitCount, (void*)fence, (int)r);

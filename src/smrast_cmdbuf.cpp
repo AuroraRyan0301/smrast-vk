@@ -183,8 +183,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_BeginCommandBuffer(VkCommandBuffer cb, const V
     scb->rp_buckets.clear();
     scb->rp_last_bk = 0u;
     scb->fast_ind.valid = false;
-    scb->draw_cursor_cur = 0u;
-    scb->draw_cursor_end = 0u;
+    scb->draw_slab.reset();
     scb->prof_draws_total = scb->prof_draws_small = scb->prof_draws_ind = 0u;
     scb->prof_draws_dep = scb->prof_draws_batch = scb->prof_disp_opt = 0u;
     scb->last_vs_ds = VK_NULL_HANDLE;
@@ -709,8 +708,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_EndCommandBuffer(VkCommandBuffer cb) {
     sm_flush_layered_stack(scb);
     sm_flush_draw_batch(scb);
     scb->fast_ind.valid = false;
-    scb->draw_cursor_cur = 0u;
-    scb->draw_cursor_end = 0u;
+    scb->draw_slab.reset();
     if (g_sm_prof_en && scb->prof_draws_total > 0u) {
         g_sm_prof.draws_total.fetch_add(scb->prof_draws_total, std::memory_order_relaxed);
         if (scb->prof_draws_small) g_sm_prof.draws_small_tri.fetch_add(scb->prof_draws_small, std::memory_order_relaxed);
@@ -761,8 +759,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_ResetCommandBuffer(VkCommandBuffer cb, VkComma
     sm_recycle_batch_vec(scb->blend_mats, scb->blend_mat_pool);
     scb->rp_last_bk = 0u;
     scb->fast_ind.valid = false;
-    scb->draw_cursor_cur = 0u;
-    scb->draw_cursor_end = 0u;
+    scb->draw_slab.reset();
     scb->prof_draws_total = scb->prof_draws_small = scb->prof_draws_ind = 0u;
     scb->prof_draws_dep = scb->prof_draws_batch = scb->prof_disp_opt = 0u;
     scb->last_vs_ds = VK_NULL_HANDLE;
@@ -816,13 +813,20 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateFence(VkDevice d, const VkFenceCreateInf
     return reinterpret_cast<SmDevice*>(d)->fn.CreateFence(reinterpret_cast<SmDevice*>(d)->real_dev, ci, a, f);
 }
 VKAPI_ATTR void VKAPI_CALL sm_DestroyFence(VkDevice d, VkFence f, const VkAllocationCallbacks* a) {
-    reinterpret_cast<SmDevice*>(d)->fn.DestroyFence(reinterpret_cast<SmDevice*>(d)->real_dev, f, a);
+    auto* dev = reinterpret_cast<SmDevice*>(d);
+    sm_rings_on_fence_done(dev, f);
+    dev->fn.DestroyFence(dev->real_dev, f, a);
 }
 VKAPI_ATTR VkResult VKAPI_CALL sm_ResetFences(VkDevice d, uint32_t n, const VkFence* f) {
-    return reinterpret_cast<SmDevice*>(d)->fn.ResetFences(reinterpret_cast<SmDevice*>(d)->real_dev, n, f);
+    auto* dev = reinterpret_cast<SmDevice*>(d);
+    if (f) for (uint32_t i = 0u; i < n; ++i) sm_rings_on_fence_done(dev, f[i]);
+    return dev->fn.ResetFences(dev->real_dev, n, f);
 }
 VKAPI_ATTR VkResult VKAPI_CALL sm_GetFenceStatus(VkDevice d, VkFence f) {
-    return reinterpret_cast<SmDevice*>(d)->fn.GetFenceStatus(reinterpret_cast<SmDevice*>(d)->real_dev, f);
+    auto* dev = reinterpret_cast<SmDevice*>(d);
+    VkResult r = dev->fn.GetFenceStatus(dev->real_dev, f);
+    if (r == VK_SUCCESS) sm_rings_on_fence_done(dev, f);
+    return r;
 }
 VKAPI_ATTR VkResult VKAPI_CALL sm_WaitForFences(VkDevice d, uint32_t n, const VkFence* f, VkBool32 all, uint64_t t) {
     SM_TRACE("WaitForFences(n=%u, timeout=%llu) enter", n, (unsigned long long)t);
@@ -830,6 +834,9 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_WaitForFences(VkDevice d, uint32_t n, const Vk
     uint64_t t0 = (g_sm_prof_en || g_sm_tldiag_env) ? sm_prof_now_us() : 0;
     auto* wdev = reinterpret_cast<SmDevice*>(d);
     VkResult r = wdev->fn.WaitForFences(wdev->real_dev, n, f, all, t);
+    if (r == VK_SUCCESS && all == VK_TRUE && f) {
+        for (uint32_t i = 0u; i < n; ++i) sm_rings_on_fence_done(wdev, f[i]);
+    }
     if (r == VK_ERROR_DEVICE_LOST || (r == VK_TIMEOUT && t >= 2000000000ull)) sm_dump_device_fault(wdev, nullptr, "WaitForFences", r);
     if (g_sm_prof_en || g_sm_tldiag_env) {
         uint64_t dt = sm_prof_now_us() - t0;
@@ -844,7 +851,9 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateSemaphore(VkDevice d, const VkSemaphoreC
     return reinterpret_cast<SmDevice*>(d)->fn.CreateSemaphore(reinterpret_cast<SmDevice*>(d)->real_dev, ci, a, s);
 }
 VKAPI_ATTR void VKAPI_CALL sm_DestroySemaphore(VkDevice d, VkSemaphore s, const VkAllocationCallbacks* a) {
-    reinterpret_cast<SmDevice*>(d)->fn.DestroySemaphore(reinterpret_cast<SmDevice*>(d)->real_dev, s, a);
+    auto* dev = reinterpret_cast<SmDevice*>(d);
+    sm_rings_on_semaphore_destroy(dev, s);
+    dev->fn.DestroySemaphore(dev->real_dev, s, a);
 }
 VKAPI_ATTR VkResult VKAPI_CALL sm_GetSemaphoreCounterValue(VkDevice d, VkSemaphore s, uint64_t* v) {
     auto* dev = reinterpret_cast<SmDevice*>(d);
@@ -865,6 +874,9 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_WaitSemaphores(VkDevice d, const VkSemaphoreWa
     SM_TRACE_SYNC("WaitSemaphores(n=%u, s0=%p, val0=%llu, t=%llu) enter", wi ? wi->semaphoreCount : 0, (wi && wi->semaphoreCount) ? (void*)wi->pSemaphores[0] : nullptr, (unsigned long long)wval0, (unsigned long long)t);
     uint64_t t0 = (g_sm_prof_en || g_sm_tldiag_env) ? sm_prof_now_us() : 0;
     VkResult r = dev->fn.WaitSemaphores(dev->real_dev, wi, t);
+    if (r == VK_SUCCESS && wi && (wi->flags & VK_SEMAPHORE_WAIT_ANY_BIT) == 0u && wi->pSemaphores && wi->pValues) {
+        for (uint32_t i = 0u; i < wi->semaphoreCount; ++i) sm_rings_on_timeline_done(dev, wi->pSemaphores[i], wi->pValues[i]);
+    }
     if (r == VK_ERROR_DEVICE_LOST || (r == VK_TIMEOUT && t >= 2000000000ull)) sm_dump_device_fault(dev, nullptr, "WaitSemaphores", r);
     if (g_sm_prof_en || g_sm_tldiag_env) {
         uint64_t dt = sm_prof_now_us() - t0;

@@ -72,6 +72,8 @@ struct SmConfig {
     bool        fault_trace = false;  // SMRAST_FAULT_TRACE
     bool        fault_sync = false;   // SMRAST_FAULT_SYNC
     int32_t     device_fault = 0;     // SMRAST_DEVICE_FAULT (1=EXT_device_fault+NV_checkpoints, 2=+NV_diagnostics_config)
+    bool        ring_strict = false;  // SMRAST_RING_STRICT (fail-closed on internal UBO/meta ring overflow)
+    bool        ring_stats = false;   // SMRAST_RING_STATS (print ring peak/wrap/overflow on DestroyDevice)
     bool        sync_audit = false;   // SMRAST_SYNC_AUDIT
     bool        xray = false;         // SMRAST_XRAY
     bool        xray_quiet = false;   // SMRAST_XRAY_QUIET

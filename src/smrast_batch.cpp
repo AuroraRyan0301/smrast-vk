@@ -635,16 +635,6 @@ static bool sm_vs_run_less(const SmBatchedDraw& a, const SmBatchedDraw& b, const
     return false;
 }
 
-uint32_t sm_alloc_ring_range(std::atomic<uint32_t>& cursor, uint32_t count, uint32_t cap) {
-    uint32_t cur = cursor.load(std::memory_order_relaxed);
-    for (;;) {
-        uint32_t base = cur % cap;
-        if (base + count > cap) base = 0u;
-        uint32_t next = (base + count) % cap;
-        if (cursor.compare_exchange_weak(cur, next, std::memory_order_relaxed, std::memory_order_relaxed))
-            return base;
-    }
-}
 
 uint32_t sm_fine_sp_k_bits(uint32_t sp_k) {
     return ((sp_k & 7u) << 13u) | (((sp_k >> 3u) & 1u) << 28u);
@@ -1897,7 +1887,7 @@ static void sm_wave_emit_vs_runs(SmCommandBuffer* scb, const SmWaveStage1State& 
         const auto& d0 = *st.dptrs[run.r0];
         bind_vs_draw_state(d0);
         if (run.ws_vs_idx != 0xFFFFFFFFu) {
-            uint32_t ctrl_slot = dev->rast.draw_cursor.fetch_add(1, std::memory_order_relaxed) % SmRasterEngine::MAX_DRAWS_IN_FLIGHT;
+            uint32_t ctrl_slot = sm_ring_alloc_one(dev, dev->rast.draw_ring);
             auto* ctrl_ubo = reinterpret_cast<SmVsParamsUBO*>((uint8_t*)dev->rast.vs_ubo_ptr + ctrl_slot * sizeof(SmVsParamsUBO));
             SmVsParamsUBO tmp{};
             tmp.vs_pad[0] = (run.len & 0xFFFFu) | (run.ws_vs_idx << 16u);
@@ -1922,7 +1912,7 @@ static void sm_wave_emit_vs_runs(SmCommandBuffer* scb, const SmWaveStage1State& 
             dev->fn.CmdUpdateBuffer(scb->real_cb, S.ind_disp_buf, (VkDeviceSize)SM_DC_WS_MEGA_VS_BASE * 4u, 4u, &kZ);
             sm_cb_mark_xfer(scb);
             emit_compute_barrier(scb);
-            uint32_t ctrl_slot = dev->rast.draw_cursor.fetch_add(1, std::memory_order_relaxed) % SmRasterEngine::MAX_DRAWS_IN_FLIGHT;
+            uint32_t ctrl_slot = sm_ring_alloc_one(dev, dev->rast.draw_ring);
             auto* ctrl_ubo = reinterpret_cast<SmVsParamsUBO*>((uint8_t*)dev->rast.vs_ubo_ptr + ctrl_slot * sizeof(SmVsParamsUBO));
             SmVsParamsUBO tmp{};
             tmp.vs_pad[0] = (run.len & 0xFFFFu);
@@ -2151,7 +2141,7 @@ static bool sm_wave_prep_fip_one(SmCommandBuffer* scb, SmDrawBatch& B, SmWaveSta
     uint32_t bp_base = 0u;
     bool copy_push_cfg = false, copy_dyn_cfg = false, copy_bl_mat_cfg = false;
     if (need_mat_slots) {
-        bp_base = sm_alloc_ring_range(dev->rast.batch_meta_cursor, mdi_shared_bp ? 1u : K, SmRasterEngine::MAX_DRAWS_IN_FLIGHT);
+        bp_base = sm_ring_alloc_range(dev, dev->rast.batch_meta_ring, mdi_shared_bp ? 1u : K);
         bool copy_push = any_vs_push || (B.fs_owner_pipe && B.fs_owner_pipe->fs_batched_push_ok);
         bool copy_dyn  = (B.fs_owner_pipe && B.fs_owner_pipe->fs_batched_dyn_ubo_ok);
         bool copy_fs_bl = (B.fs_owner_pipe && B.fs_owner_pipe->fs_bindless_ok);
@@ -2185,7 +2175,7 @@ static bool sm_wave_prep_fip_one(SmCommandBuffer* scb, SmDrawBatch& B, SmWaveSta
         B.fs_ubo_cpu.vert_stride_vec4 = B.vert_stride_vec4;
     }
 
-    uint32_t meta_base = sm_alloc_ring_range(dev->rast.mega_meta_cursor, K, SmRasterEngine::MAX_DRAWS_IN_FLIGHT);
+    uint32_t meta_base = sm_ring_alloc_range(dev, dev->rast.mega_meta_ring, K);
     const bool can_idx_reuse = !mdi_compact && sm_idx_reuse_enabled(dev, B.slot_id);
     bool any_idx_elig = false;
     uint32_t idx_elig_tris = 0u;
@@ -2499,7 +2489,7 @@ static bool sm_wave_prep_fip_one(SmCommandBuffer* scb, SmDrawBatch& B, SmWaveSta
             fu0.qv_vcount     = B.fine_rflags;
             memcpy((uint8_t*)dev->rast.fs_ubo_ptr + B.fs_slot * sizeof(SmFsParamsUBO), &fu0, sizeof(SmFsParamsUBO));
             if (m5_vis_one) {
-                uint32_t s_b = dev->rast.draw_cursor.fetch_add(1, std::memory_order_relaxed) % SmRasterEngine::MAX_DRAWS_IN_FLIGHT;
+                uint32_t s_b = sm_ring_alloc_one(dev, dev->rast.draw_ring);
                 SmFsParamsUBO fu1 = B.fs_ubo_cpu;
                 fu1.vert_stride_vec4 = B.vert_stride_vec4;
                 if (need_mat_slots) fu1.batch_push_base = bp_base;
@@ -2710,8 +2700,8 @@ static bool sm_wave_prep_fip_nanite(SmCommandBuffer* scb, const std::vector<SmDr
         g_sm_prof.mega_draws_merged.fetch_add(K, std::memory_order_relaxed);
     }
 
-    uint32_t bp_base   = sm_alloc_ring_range(dev->rast.batch_meta_cursor, K, SmRasterEngine::MAX_DRAWS_IN_FLIGHT);
-    uint32_t meta_base = sm_alloc_ring_range(dev->rast.mega_meta_cursor,  K, SmRasterEngine::MAX_DRAWS_IN_FLIGHT);
+    uint32_t bp_base   = sm_ring_alloc_range(dev, dev->rast.batch_meta_ring, K);
+    uint32_t meta_base = sm_ring_alloc_range(dev, dev->rast.mega_meta_ring, K);
     uint32_t cv_cur = 0u, ts_cur = 0u;
     const bool can_idx_reuse = sm_idx_reuse_enabled(dev, B0.slot_id);
     bool any_idx_elig = false;
@@ -2867,7 +2857,7 @@ static bool sm_wave_prep_fip_nanite(SmCommandBuffer* scb, const std::vector<SmDr
             memcpy((uint8_t*)dev->rast.fs_ubo_ptr + Bm.fs_slot * sizeof(SmFsParamsUBO), &fu0, sizeof(SmFsParamsUBO));
             mr.lay_slots[0] = Bm.fs_slot;
             if (m5_vis_nan) {
-                uint32_t s_b = dev->rast.draw_cursor.fetch_add(1, std::memory_order_relaxed) % SmRasterEngine::MAX_DRAWS_IN_FLIGHT;
+                uint32_t s_b = sm_ring_alloc_one(dev, dev->rast.draw_ring);
                 SmFsParamsUBO fu1 = Bm.fs_ubo_cpu;
                 fu1.vert_stride_vec4 = common_stride;
                 fu1.batch_push_base  = bp_base;
@@ -3345,7 +3335,7 @@ static void sm_batch_emit_discard_peel(SmBatchRasterCtx& ctx) {
             }
             if (b_m5_vis) {
                 emit_pure_compute_barrier(scb);
-                uint32_t s_b = dev->rast.draw_cursor.fetch_add(1, std::memory_order_relaxed) % SmRasterEngine::MAX_DRAWS_IN_FLIGHT;
+                uint32_t s_b = sm_ring_alloc_one(dev, dev->rast.draw_ring);
                 SmFsParamsUBO fu1 = B.fs_ubo_cpu;
                 fu1.vert_stride_vec4 = B.vert_stride_vec4;
                 if (need_mat_slots) fu1.batch_push_base = bp_base;
@@ -3674,7 +3664,7 @@ void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
     bool need_mat_slots = need_fs_mat || any_vs_push || any_vs_bl;
     uint32_t bp_base = 0;
     if (need_mat_slots) {
-        bp_base = sm_alloc_ring_range(dev->rast.batch_meta_cursor, K, SmRasterEngine::MAX_DRAWS_IN_FLIGHT);
+        bp_base = sm_ring_alloc_range(dev, dev->rast.batch_meta_ring, K);
         bool copy_push = any_vs_push || (B.fs_owner_pipe && B.fs_owner_pipe->fs_batched_push_ok);
         bool copy_dyn  = (B.fs_owner_pipe && B.fs_owner_pipe->fs_batched_dyn_ubo_ok);
         bool copy_fs_bl = (B.fs_owner_pipe && B.fs_owner_pipe->fs_bindless_ok);
@@ -3718,7 +3708,7 @@ void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
     uint32_t num_ws_vs_runs = 0;
     bool use_mega_idx_reuse = false;
     if (use_mega_pipe) {
-        meta_base = sm_alloc_ring_range(dev->rast.mega_meta_cursor, K, SmRasterEngine::MAX_DRAWS_IN_FLIGHT);
+        meta_base = sm_ring_alloc_range(dev, dev->rast.mega_meta_ring, K);
         const bool can_idx_reuse = sm_idx_reuse_enabled(dev, B.slot_id);
         bool any_idx_elig = false;
         uint32_t idx_elig_tris = 0u;
@@ -3983,7 +3973,7 @@ void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
             const auto& d0 = B.draws[run.r0];
             bind_vs_draw_state(d0);
             if (run.ws_vs_idx != 0xFFFFFFFFu) {
-                uint32_t ctrl_slot = dev->rast.draw_cursor.fetch_add(1, std::memory_order_relaxed) % SmRasterEngine::MAX_DRAWS_IN_FLIGHT;
+                uint32_t ctrl_slot = sm_ring_alloc_one(dev, dev->rast.draw_ring);
                 auto* ctrl_ubo = reinterpret_cast<SmVsParamsUBO*>((uint8_t*)dev->rast.vs_ubo_ptr + ctrl_slot * sizeof(SmVsParamsUBO));
                 SmVsParamsUBO tmp{};
                 tmp.vs_pad[0] = (run.len & 0xFFFFu) | (run.ws_vs_idx << 16u);
@@ -4011,7 +4001,7 @@ void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
                 dev->fn.CmdUpdateBuffer(scb->real_cb, S.ind_disp_buf, (VkDeviceSize)SM_DC_WS_MEGA_VS_BASE * 4u, 4u, &kZ);
                 sm_cb_mark_xfer(scb);
                 emit_compute_barrier(scb);
-                uint32_t ctrl_slot = dev->rast.draw_cursor.fetch_add(1, std::memory_order_relaxed) % SmRasterEngine::MAX_DRAWS_IN_FLIGHT;
+                uint32_t ctrl_slot = sm_ring_alloc_one(dev, dev->rast.draw_ring);
                 auto* ctrl_ubo = reinterpret_cast<SmVsParamsUBO*>((uint8_t*)dev->rast.vs_ubo_ptr + ctrl_slot * sizeof(SmVsParamsUBO));
                 SmVsParamsUBO tmp{};
                 tmp.vs_pad[0] = (run.len & 0xFFFFu);
@@ -4655,8 +4645,8 @@ static void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmD
     const uint32_t eff_M = use_m4_runs ? (uint32_t)run_mat.size() : M;
 
     // 1. Allocate contiguous material metadata & mega_meta ring slices (lock-free CAS!)
-    uint32_t bp_base   = sm_alloc_ring_range(dev->rast.batch_meta_cursor, K, SmRasterEngine::MAX_DRAWS_IN_FLIGHT);
-    uint32_t meta_base = sm_alloc_ring_range(dev->rast.mega_meta_cursor,  K, SmRasterEngine::MAX_DRAWS_IN_FLIGHT);
+    uint32_t bp_base   = sm_ring_alloc_range(dev, dev->rast.batch_meta_ring, K);
+    uint32_t meta_base = sm_ring_alloc_range(dev, dev->rast.mega_meta_ring, K);
 
     uint32_t cv_cur = 0, ts_cur = 0;
     const bool can_idx_reuse = sm_idx_reuse_enabled(dev, B0.slot_id);
@@ -4947,7 +4937,7 @@ static void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmD
         const auto& d0 = *dptrs[run.r0];
         bind_vs_draw_state(d0);
         if (run.ws_vs_idx != 0xFFFFFFFFu) {
-            uint32_t ctrl_slot = dev->rast.draw_cursor.fetch_add(1, std::memory_order_relaxed) % SmRasterEngine::MAX_DRAWS_IN_FLIGHT;
+            uint32_t ctrl_slot = sm_ring_alloc_one(dev, dev->rast.draw_ring);
             auto* ctrl_ubo = reinterpret_cast<SmVsParamsUBO*>((uint8_t*)dev->rast.vs_ubo_ptr + ctrl_slot * sizeof(SmVsParamsUBO));
             SmVsParamsUBO tmp{};
             tmp.vs_pad[0] = (run.len & 0xFFFFu) | (run.ws_vs_idx << 16u);
@@ -4972,7 +4962,7 @@ static void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmD
             dev->fn.CmdUpdateBuffer(target_cb, S.ind_disp_buf, (VkDeviceSize)SM_DC_WS_MEGA_VS_BASE * 4u, 4u, &kZ);
             sm_cb_mark_xfer(scb);
             emit_compute_barrier(scb);
-            uint32_t ctrl_slot = dev->rast.draw_cursor.fetch_add(1, std::memory_order_relaxed) % SmRasterEngine::MAX_DRAWS_IN_FLIGHT;
+            uint32_t ctrl_slot = sm_ring_alloc_one(dev, dev->rast.draw_ring);
             auto* ctrl_ubo = reinterpret_cast<SmVsParamsUBO*>((uint8_t*)dev->rast.vs_ubo_ptr + ctrl_slot * sizeof(SmVsParamsUBO));
             SmVsParamsUBO tmp{};
             tmp.vs_pad[0] = (run.len & 0xFFFFu);
@@ -5219,7 +5209,7 @@ static void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmD
                         wave_runs_mask = 0ULL;
                     }
                     uint32_t r_slot = (r == 0u) ? Bm.fs_slot
-                                                : (dev->rast.draw_cursor.fetch_add(1, std::memory_order_relaxed) % SmRasterEngine::MAX_DRAWS_IN_FLIGHT);
+                                                : (sm_ring_alloc_one(dev, dev->rast.draw_ring));
                     SmFsParamsUBO fu = Bm.fs_ubo_cpu;
                     fu.vert_stride_vec4 = common_stride;
                     fu.batch_push_base  = bp_base;
@@ -5390,7 +5380,7 @@ static void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmD
                     fu0.qv_vcount        = B0.fine_rflags;
                     memcpy((uint8_t*)dev->rast.fs_ubo_ptr + Bm.fs_slot * sizeof(SmFsParamsUBO), &fu0, sizeof(SmFsParamsUBO));
                     if (m5_vis_nan) {
-                        uint32_t s_b = dev->rast.draw_cursor.fetch_add(1, std::memory_order_relaxed) % SmRasterEngine::MAX_DRAWS_IN_FLIGHT;
+                        uint32_t s_b = sm_ring_alloc_one(dev, dev->rast.draw_ring);
                         SmFsParamsUBO fu1 = Bm.fs_ubo_cpu;
                         fu1.vert_stride_vec4 = common_stride;
                         fu1.batch_push_base  = bp_base;
@@ -5634,8 +5624,8 @@ void sm_flush_light_batch(SmCommandBuffer* scb) {
     const uint64_t vis_cap_px = S.vis_cap_px ? S.vis_cap_px : ((uint64_t)S.cur_w * (uint64_t)S.cur_h);
     const uint32_t K_MAX = std::max<uint32_t>(1u, std::min<uint32_t>(63u, (uint32_t)(vis_cap_px / std::max<uint64_t>(1ULL, (uint64_t)L.W * (uint64_t)L.H))));
 
-    uint32_t bp_base   = sm_alloc_ring_range(dev->rast.batch_meta_cursor, K, SmRasterEngine::MAX_DRAWS_IN_FLIGHT);
-    uint32_t meta_base = sm_alloc_ring_range(dev->rast.mega_meta_cursor,  K, SmRasterEngine::MAX_DRAWS_IN_FLIGHT);
+    uint32_t bp_base   = sm_ring_alloc_range(dev, dev->rast.batch_meta_ring, K);
+    uint32_t meta_base = sm_ring_alloc_range(dev, dev->rast.mega_meta_ring, K);
 
     uint32_t cv_cur = 0u, ts_cur = 0u;
     for (uint32_t i = 0; i < K; ++i) {
@@ -5769,7 +5759,7 @@ void sm_flush_light_batch(SmCommandBuffer* scb) {
             const auto& d0 = *draws[run.r0];
             bind_vs_draw_state(d0);
             if (run.ws_vs_idx != 0xFFFFFFFFu) {
-                uint32_t ctrl_slot = dev->rast.draw_cursor.fetch_add(1, std::memory_order_relaxed) % SmRasterEngine::MAX_DRAWS_IN_FLIGHT;
+                uint32_t ctrl_slot = sm_ring_alloc_one(dev, dev->rast.draw_ring);
                 auto* ctrl_ubo = reinterpret_cast<SmVsParamsUBO*>((uint8_t*)dev->rast.vs_ubo_ptr + ctrl_slot * sizeof(SmVsParamsUBO));
                 SmVsParamsUBO tmp{};
                 tmp.vs_pad[0] = (run.len & 0xFFFFu) | (run.ws_vs_idx << 16u);
