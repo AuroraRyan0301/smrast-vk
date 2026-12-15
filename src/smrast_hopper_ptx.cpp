@@ -3208,7 +3208,7 @@ bool sm_hopper_try_bda_copy_batch(SmCommandBuffer* scb, uint64_t src_bda, uint64
     auto& R = dev->rast;
     if (!H.ready || !H.use_tma_copy || !H.fn_bda_copy_batch || !R.copy_desc_ptr || R.copy_desc_bda == 0ULL) return false;
     if (src_bda == 0ULL || dst_bda == 0ULL || !regions || count == 0u || count > (SmRasterEngine::MAX_COPY_DESCS >> 2u)) return false;
-    const uint32_t base = sm_alloc_ring_range(R.copy_desc_cursor, count, SmRasterEngine::MAX_COPY_DESCS);
+    const uint32_t base = sm_ring_alloc_range(dev, R.copy_desc_ring, count);
     memcpy(R.copy_desc_ptr + base, regions, (size_t)count * sizeof(VkBufferCopy));
     const uint64_t desc_bda = R.copy_desc_bda + (uint64_t)base * sizeof(VkBufferCopy);
     const uint32_t grid = (count + 7u) >> 3u;

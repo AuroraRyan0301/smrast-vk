@@ -24,49 +24,27 @@ static inline uint32_t sm_wave_rp_exclude_mask(const SmCommandBuffer* scb) {
     return m;
 }
 
+static inline uint8_t sm_vk_to_stage_bits(VkPipelineStageFlags s) {
+    uint8_t b = smrast::icd::kStageNone;
+    if (s & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) b |= smrast::icd::kStageCompute;
+    if (s & VK_PIPELINE_STAGE_TRANSFER_BIT)       b |= smrast::icd::kStageTransfer;
+    if (s & VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT)  b |= smrast::icd::kStageIndirect;
+    return b;
+}
+
+static inline uint64_t sm_vk_buf_key(VkBuffer b) {
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(b));
+}
+
 static inline void sm_cb_clear_comp_img_track(SmCommandBuffer* scb) {
-    scb->cb_comp_wr_cnt = 0;
-    scb->cb_comp_rd_cnt = 0;
-    scb->cb_comp_img_unknown = false;
-    scb->cb_comp_ssbo_dirty = false;
+    scb->barriers.clear_comp_img_track();
 }
 
 static inline void sm_cb_mark_comp_tracked_multi(SmCommandBuffer* scb,
                                                  SmImage* const* wr_imgs, const uint16_t* wr_mips, const uint16_t* wr_lays, uint32_t wr_cnt,
                                                  SmImage* const* rd_imgs, uint32_t rd_cnt, bool wrote_ssbo = false) {
-    scb->cb_comp_for_comp = true;
-    scb->cb_comp_for_xfer = true;
-    scb->cb_comp_for_ind  = true;
-    if (wrote_ssbo) scb->cb_comp_ssbo_dirty = true;
-    if (scb->cb_comp_img_unknown) return;
-    for (uint32_t i = 0u; i < wr_cnt; ++i) {
-        SmImage* wi = wr_imgs[i];
-        if (!wi) continue;
-        uint16_t wm = wr_mips ? wr_mips[i] : 0xFFFFu;
-        uint16_t wl = wr_lays ? wr_lays[i] : 0xFFFFu;
-        bool seen = false;
-        for (uint32_t j = 0u; j < scb->cb_comp_wr_cnt; ++j) {
-            if (scb->cb_comp_wr_imgs[j].img == wi && scb->cb_comp_wr_imgs[j].mip == wm && scb->cb_comp_wr_imgs[j].lay == wl) {
-                seen = true; break;
-            }
-        }
-        if (!seen) {
-            if (scb->cb_comp_wr_cnt < 32u) scb->cb_comp_wr_imgs[scb->cb_comp_wr_cnt++] = {wi, wm, wl};
-            else { scb->cb_comp_img_unknown = true; return; }
-        }
-    }
-    for (uint32_t i = 0u; i < rd_cnt; ++i) {
-        SmImage* ri = rd_imgs[i];
-        if (!ri) continue;
-        bool seen = false;
-        for (uint32_t j = 0u; j < scb->cb_comp_rd_cnt; ++j) {
-            if (scb->cb_comp_rd_imgs[j] == ri) { seen = true; break; }
-        }
-        if (!seen) {
-            if (scb->cb_comp_rd_cnt < 64u) scb->cb_comp_rd_imgs[scb->cb_comp_rd_cnt++] = ri;
-            else { scb->cb_comp_img_unknown = true; return; }
-        }
-    }
+    scb->barriers.mark_comp_tracked(reinterpret_cast<const void* const*>(wr_imgs), wr_mips, wr_lays, wr_cnt,
+                                    reinterpret_cast<const void* const*>(rd_imgs), rd_cnt, wrote_ssbo);
 }
 
 static inline void sm_cb_mark_comp_tracked(SmCommandBuffer* scb, SmImage* wr_img, uint16_t wr_mip, uint16_t wr_lay,
@@ -74,42 +52,20 @@ static inline void sm_cb_mark_comp_tracked(SmCommandBuffer* scb, SmImage* wr_img
     sm_cb_mark_comp_tracked_multi(scb, wr_img ? &wr_img : nullptr, &wr_mip, &wr_lay, wr_img ? 1u : 0u, rd_imgs, rd_cnt, false);
 }
 
-static inline bool sm_cb_comp_img_sub_overlaps(const SmCommandBuffer::SmCompImgSub& w, SmImage* img,
-                                               uint32_t m0, uint32_t mc, uint32_t l0, uint32_t lc) {
-    if (w.img != img) return false;
-    if (w.mip != 0xFFFFu && (w.mip < m0 || w.mip >= m0 + mc)) return false;
-    if (w.lay != 0xFFFFu && (w.lay < l0 || w.lay >= l0 + lc)) return false;
-    return true;
-}
-
 static inline void sm_cb_clear_xfer_comp(SmCommandBuffer* scb) {
-    scb->cb_xfer_for_comp = false;
-    scb->cb_xfer_dirty = false;
-    scb->cb_xfer_wr_buf_cnt = 0u;
-    scb->cb_xfer_img_dirty = false;
-    scb->cb_xfer_buf_overflow = false;
+    scb->barriers.clear_xfer_comp();
 }
 
 static inline void sm_cb_clear_xfer(SmCommandBuffer* scb) {
-    sm_cb_clear_xfer_comp(scb);
-    scb->cb_xfer_for_xfer = false;
+    scb->barriers.clear_xfer_all_except_ind();
 }
 
 static inline void sm_cb_mark_xfer_buf(SmCommandBuffer* scb, VkBuffer dst) {
-    scb->cb_xfer_for_comp = true;
-    scb->cb_xfer_for_xfer = true;
-    scb->cb_xfer_for_ind  = true;
-    scb->cb_bda_cpy_need_bar = true;
-    scb->cb_xfer_dirty = true;
-    if (!dst) { scb->cb_xfer_buf_overflow = true; return; }
-    for (uint32_t i = 0u; i < scb->cb_xfer_wr_buf_cnt; ++i)
-        if (scb->cb_xfer_wr_bufs[i] == dst) return;
-    if (scb->cb_xfer_wr_buf_cnt < 8u) scb->cb_xfer_wr_bufs[scb->cb_xfer_wr_buf_cnt++] = dst;
-    else scb->cb_xfer_buf_overflow = true;
+    scb->barriers.mark_xfer_buf(sm_vk_buf_key(dst));
 }
 
 static inline bool sm_cb_xfer_any(const SmCommandBuffer* scb) {
-    return scb->cb_xfer_for_comp || scb->cb_xfer_for_xfer || scb->cb_xfer_for_ind || scb->cb_xfer_dirty;
+    return scb->barriers.has_xfer_any();
 }
 
 static inline void sm_ensure_slot_vis_ready(SmCommandBuffer* scb, uint32_t W, uint32_t H, uint32_t slot_idx) {

@@ -980,6 +980,13 @@ static bool sm_init_raster_ds_rings(SmDevice* dev) {
 }
 
 bool sm_init_raster_engine(SmDevice* dev) {
+    const bool r_strict = sm_config().ring_strict;
+    dev->rast.draw_ring.init("draw", SmRasterEngine::MAX_DRAWS_IN_FLIGHT, r_strict);
+    dev->rast.batch_meta_ring.init("batch_meta", SmRasterEngine::MAX_DRAWS_IN_FLIGHT, r_strict);
+    dev->rast.mega_meta_ring.init("mega_meta", SmRasterEngine::MAX_DRAWS_IN_FLIGHT, r_strict);
+    dev->rast.xfb_meta_ring.init("xfb_meta", SmRasterEngine::MAX_AUX_SLOTS, r_strict);
+    dev->rast.copy_desc_ring.init("copy_desc", SmRasterEngine::MAX_COPY_DESCS, r_strict);
+    dev->rast.ring_retire.clear();
     std::string auto_shader_dir;
     const char* shader_dir = sm_config().shader_dir.empty() ? nullptr : sm_config().shader_dir.c_str();
     if (!shader_dir || !shader_dir[0]) {

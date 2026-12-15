@@ -496,7 +496,7 @@ int main(int argc, char** argv) {
                 b_tfz0 = eng.prof_tap_freeze_ms; b_trs0 = eng.prof_tap_resolve_ms; b_thw0 = eng.prof_tap_harvest_wait_ms;
                 b_drains0 = eng.stat_drains; b_batches0 = eng.stat_batches_submitted;
                 b_scopies0 = eng.stat_staging_copies; b_sbytes0 = eng.stat_staging_bytes;
-                b_pipe0 = eng.prof_pipe_ms; b_dsren0 = eng.stat_ds_renames;
+                b_pipe0 = eng.prof_pipe_ms; b_dsren0 = eng.ds_renamer.stat_renames;
             }
 
             double dump_ms = 0.0;
@@ -532,7 +532,7 @@ int main(int argc, char** argv) {
                     b_tfz1 = eng.prof_tap_freeze_ms; b_trs1 = eng.prof_tap_resolve_ms; b_thw1 = eng.prof_tap_harvest_wait_ms;
                     b_drains1 = eng.stat_drains; b_batches1 = eng.stat_batches_submitted;
                     b_scopies1 = eng.stat_staging_copies; b_sbytes1 = eng.stat_staging_bytes;
-                    b_pipe1 = eng.prof_pipe_ms; b_dsren1 = eng.stat_ds_renames;
+                    b_pipe1 = eng.prof_pipe_ms; b_dsren1 = eng.ds_renamer.stat_renames;
                 }
             }
             fi++;

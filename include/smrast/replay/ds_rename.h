@@ -1,0 +1,289 @@
+#pragma once
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace smrast::replay {
+
+struct DsInitSpan {
+    uint32_t binding = 0u;
+    uint32_t start   = 0u;
+    uint32_t count   = 0u;
+};
+
+struct DsInitSet {
+    uint64_t dsl_id = 0ull;
+    uint32_t var_cnt = 0u;
+    uint32_t total = 0u;
+    bool non_renameable = false;
+    std::vector<DsInitSpan> spans; // sorted by (binding, start), disjoint & non-adjacent
+};
+
+struct DsShadowPoolKey {
+    uint64_t dsl_id = 0ull;
+    uint32_t var_cnt = 0u;
+    bool operator==(const DsShadowPoolKey& o) const noexcept {
+        return dsl_id == o.dsl_id && var_cnt == o.var_cnt;
+    }
+};
+
+struct DsShadowPoolKeyHash {
+    size_t operator()(const DsShadowPoolKey& k) const noexcept {
+        uint64_t h = k.dsl_id * 0x9E3779B97F4A7C15ull;
+        h ^= static_cast<uint64_t>(k.var_cnt) + 0x9E3779B97F4A7C15ull + (h << 6u) + (h >> 2u);
+        return static_cast<size_t>(h);
+    }
+};
+
+struct DsRetiredShadow {
+    uint64_t handle = 0ull;
+    DsShadowPoolKey key{};
+    uint64_t single_q_seq = 0ull;
+    uint64_t lane_val[3] = {0ull, 0ull, 0ull};
+};
+
+// Pure, Vulkan-independent tracker for copy-on-write descriptor set renaming.
+// Tracks initialized (binding, arrayElement, count) spans so only unmodified,
+// previously written descriptors are copied into a shadow VkDescriptorSet,
+// and retires replaced handles until their last binding epoch completes.
+class DsRenameTracker {
+public:
+    static constexpr uint32_t kMaxRenameDescriptors = 256u;
+    static constexpr uint32_t kMaxShadowsPerKey     = 128u;
+    static constexpr uint32_t kMaxShadowsTotal      = 4096u;
+
+    uint64_t stat_renames   = 0ull;
+    uint64_t stat_reuses    = 0ull;
+    uint64_t stat_allocs    = 0ull;
+    uint64_t stat_fallbacks = 0ull;
+
+    void on_alloc(uint64_t dsid, uint64_t dsl_id, uint32_t var_cnt) {
+        live_dsls_.insert(dsl_id);
+        DsInitSet& st = metas_[dsid];
+        st.dsl_id = dsl_id;
+        st.var_cnt = var_cnt;
+        st.total = 0u;
+        st.non_renameable = false;
+        st.spans.clear();
+    }
+
+    void mark_non_renameable(uint64_t dsid) {
+        auto it = metas_.find(dsid);
+        if (it == metas_.end()) return;
+        it->second.non_renameable = true;
+        it->second.spans.clear();
+        it->second.spans.shrink_to_fit();
+    }
+
+    void on_destroy_dsl(uint64_t dsl_id) {
+        live_dsls_.erase(dsl_id);
+        for (auto it = free_pools_.begin(); it != free_pools_.end(); ) {
+            if (it->first.dsl_id == dsl_id) {
+                const size_t n = it->second.size();
+                total_live_shadows_ = (total_live_shadows_ > n) ? (total_live_shadows_ - n) : 0u;
+                live_per_key_.erase(it->first);
+                it = free_pools_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    const DsInitSet* find_meta(uint64_t dsid) const noexcept {
+        auto it = metas_.find(dsid);
+        return (it != metas_.end()) ? &it->second : nullptr;
+    }
+
+    void record_write(uint64_t dsid, uint32_t binding, uint32_t start, uint32_t count) {
+        if (count == 0u) return;
+        auto it = metas_.find(dsid);
+        if (it == metas_.end()) return;
+        DsInitSet& st = it->second;
+        if (st.non_renameable) return;
+        const uint64_t end64 = static_cast<uint64_t>(start) + static_cast<uint64_t>(count);
+        if (count > kMaxRenameDescriptors || end64 > UINT32_MAX) {
+            st.non_renameable = true;
+            st.spans.clear();
+            st.spans.shrink_to_fit();
+            return;
+        }
+        const uint32_t end = static_cast<uint32_t>(end64);
+        auto& v = st.spans;
+        size_t pos = 0u;
+        while (pos < v.size() && (v[pos].binding < binding || (v[pos].binding == binding && v[pos].start + v[pos].count < start))) {
+            ++pos;
+        }
+        uint32_t ns = start;
+        uint32_t ne = end;
+        uint32_t removed_cnt = 0u;
+        size_t first = pos;
+        while (pos < v.size() && v[pos].binding == binding && v[pos].start <= ne) {
+            ns = std::min(ns, v[pos].start);
+            ne = std::max(ne, v[pos].start + v[pos].count);
+            removed_cnt += v[pos].count;
+            ++pos;
+        }
+        const uint32_t added_cnt = ne - ns;
+        st.total = st.total - removed_cnt + added_cnt;
+        if (first == pos) {
+            v.insert(v.begin() + static_cast<ptrdiff_t>(first), DsInitSpan{binding, ns, added_cnt});
+        } else {
+            v[first] = DsInitSpan{binding, ns, added_cnt};
+            if (pos > first + 1u) {
+                v.erase(v.begin() + static_cast<ptrdiff_t>(first + 1u), v.begin() + static_cast<ptrdiff_t>(pos));
+            }
+        }
+        if (st.total > kMaxRenameDescriptors || v.size() > kMaxRenameDescriptors) {
+            st.non_renameable = true;
+            v.clear();
+            v.shrink_to_fit();
+        }
+    }
+
+    // Emits all initialized spans of `dsid` not covered by `overwrites` (which may be unsorted/overlapping).
+    void collect_unmodified(uint64_t dsid, std::vector<DsInitSpan>& overwrites,
+                            std::vector<DsInitSpan>& out) const {
+        out.clear();
+        auto it = metas_.find(dsid);
+        if (it == metas_.end() || it->second.spans.empty()) return;
+        std::sort(overwrites.begin(), overwrites.end(), [](const DsInitSpan& a, const DsInitSpan& b) {
+            return (a.binding != b.binding) ? (a.binding < b.binding) : (a.start < b.start);
+        });
+        size_t oi = 0u;
+        for (const auto& sp : it->second.spans) {
+            uint32_t cur = sp.start;
+            const uint32_t sp_end = sp.start + sp.count;
+            while (oi < overwrites.size() &&
+                   (overwrites[oi].binding < sp.binding ||
+                    (overwrites[oi].binding == sp.binding && overwrites[oi].start + overwrites[oi].count <= cur))) {
+                ++oi;
+            }
+            size_t j = oi;
+            while (j < overwrites.size() && overwrites[j].binding == sp.binding && overwrites[j].start < sp_end && cur < sp_end) {
+                const uint32_t os = overwrites[j].start;
+                const uint32_t oe = os + overwrites[j].count;
+                if (os > cur) {
+                    out.push_back(DsInitSpan{sp.binding, cur, os - cur});
+                }
+                if (oe > cur) cur = oe;
+                ++j;
+            }
+            if (cur < sp_end) {
+                out.push_back(DsInitSpan{sp.binding, cur, sp_end - cur});
+            }
+        }
+    }
+
+    uint64_t try_pop_free(uint64_t dsl_id, uint32_t var_cnt) {
+        auto it = free_pools_.find(DsShadowPoolKey{dsl_id, var_cnt});
+        if (it == free_pools_.end() || it->second.empty()) return 0ull;
+        uint64_t h = it->second.back();
+        it->second.pop_back();
+        stat_reuses++;
+        return h;
+    }
+
+    bool can_alloc_new(uint64_t dsl_id, uint32_t var_cnt) const noexcept {
+        if (total_live_shadows_ >= kMaxShadowsTotal) return false;
+        auto it = live_per_key_.find(DsShadowPoolKey{dsl_id, var_cnt});
+        const size_t pk = (it != live_per_key_.end()) ? it->second : 0u;
+        return pk < kMaxShadowsPerKey;
+    }
+
+    void note_alloc_new(uint64_t dsl_id, uint32_t var_cnt) {
+        live_dsls_.insert(dsl_id);
+        live_per_key_[DsShadowPoolKey{dsl_id, var_cnt}]++;
+        total_live_shadows_++;
+        stat_allocs++;
+    }
+
+    void retire(uint64_t handle, uint64_t dsl_id, uint32_t var_cnt,
+                uint64_t single_q_seq, const uint64_t lane_val[3]) {
+        if (handle == 0ull) return;
+        DsRetiredShadow r{};
+        r.handle = handle;
+        r.key = DsShadowPoolKey{dsl_id, var_cnt};
+        r.single_q_seq = single_q_seq;
+        r.lane_val[0] = lane_val[0];
+        r.lane_val[1] = lane_val[1];
+        r.lane_val[2] = lane_val[2];
+        retired_.push_back(r);
+        stat_renames++;
+    }
+
+    size_t reap(uint64_t retired_sq_seq, const uint64_t lane_completed[3]) {
+        size_t reaped = 0u;
+        size_t i = 0u;
+        while (i < retired_.size()) {
+            const auto& r = retired_[i];
+            if (r.single_q_seq <= retired_sq_seq &&
+                r.lane_val[0] <= lane_completed[0] &&
+                r.lane_val[1] <= lane_completed[1] &&
+                r.lane_val[2] <= lane_completed[2]) {
+                recycle_or_drop(r);
+                retired_[i] = retired_.back();
+                retired_.pop_back();
+                reaped++;
+            } else {
+                ++i;
+            }
+        }
+        return reaped;
+    }
+
+    void reap_all() {
+        for (const auto& r : retired_) recycle_or_drop(r);
+        retired_.clear();
+    }
+
+    size_t retired_count() const noexcept { return retired_.size(); }
+    size_t total_live_shadows() const noexcept { return total_live_shadows_; }
+    size_t free_count(uint64_t dsl_id, uint32_t var_cnt) const noexcept {
+        auto it = free_pools_.find(DsShadowPoolKey{dsl_id, var_cnt});
+        return (it != free_pools_.end()) ? it->second.size() : 0u;
+    }
+
+private:
+    void recycle_or_drop(const DsRetiredShadow& r) {
+        if (live_dsls_.count(r.key.dsl_id) != 0u) {
+            auto& fp = free_pools_[r.key];
+            if (fp.size() < kMaxShadowsPerKey) {
+                fp.push_back(r.handle);
+                return;
+            }
+        }
+        if (total_live_shadows_ > 0u) total_live_shadows_--;
+        auto it = live_per_key_.find(r.key);
+        if (it != live_per_key_.end()) {
+            if (it->second > 1u) it->second--;
+            else live_per_key_.erase(it);
+        }
+    }
+
+    std::unordered_map<uint64_t, DsInitSet> metas_;
+    std::unordered_set<uint64_t> live_dsls_;
+    std::unordered_map<DsShadowPoolKey, std::vector<uint64_t>, DsShadowPoolKeyHash> free_pools_;
+    std::unordered_map<DsShadowPoolKey, size_t, DsShadowPoolKeyHash> live_per_key_;
+    std::vector<DsRetiredShadow> retired_;
+    size_t total_live_shadows_ = 0u;
+};
+
+// Returns true if any copy's dstSet is read as srcSet by a strictly later copy
+// in the same pDescriptorCopies array (e.g. X->A, A->B), so callers must wait
+// rather than renaming A and leaving A->B reading the stale descriptor set.
+template <typename CopyDesc>
+inline bool has_chained_descriptor_copy(const CopyDesc* cps, size_t count) noexcept {
+    if (!cps || count < 2u) return false;
+    for (size_t i = 0u; i + 1u < count; ++i) {
+        const auto dset = cps[i].dstSet;
+        for (size_t j = i + 1u; j < count; ++j) {
+            if (cps[j].srcSet == dset) return true;
+        }
+    }
+    return false;
+}
+
+} // namespace smrast::replay

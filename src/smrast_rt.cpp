@@ -17,7 +17,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <fstream>
-#include <regex>
+#include "smrast/spirv/glsl_rewriter.h"
 #include <set>
 #include <sstream>
 #include <string>
@@ -1895,42 +1895,33 @@ static std::string sm_strip_dummy_fn_def(const std::string& glsl, const std::str
 static std::string sm_rewrite_ray_query_glsl(const std::string& glsl_in) {
     std::string s = glsl_in;
     // Strip ray_query / ray_tracing extension lines & primitive_culling qualifier
-    s = std::regex_replace(s, std::regex(R"(#extension\s+GL_EXT_ray_query\s*:\s*\w+\s*\n?)"), "");
-    s = std::regex_replace(s, std::regex(R"(#extension\s+GL_EXT_ray_tracing\s*:\s*\w+\s*\n?)"), "");
-    s = std::regex_replace(s, std::regex(R"(#extension\s+GL_EXT_ray_flags_primitive_culling\s*:\s*\w+\s*\n?)"), "");
-    s = std::regex_replace(s, std::regex(R"(layout\s*\(\s*primitive_culling\s*\)\s*;\s*\n?)"), "");
-    s = std::regex_replace(s, std::regex(R"(#extension\s+GL_EXT_ray_tracing_position_fetch\s*:\s*\w+\s*\n?)"), "");
-    s = std::regex_replace(s, std::regex(R"(#extension\s+GL_EXT_opacity_micromap\s*:\s*\w+\s*\n?)"), "");
+    s = smrast::spirv::glsl::strip_rt_extensions_and_prim_cull(s);
 
     // Strip any synthetic _sm_rq_pos_fetch dummy definition emitted from SPIR-V preprocessor
     s = sm_strip_dummy_fn_def(s, "_sm_rq_pos_fetch(");
 
     std::vector<std::string> as_names;
-    std::regex as_decl_re(R"(layout\s*\(([^)]*)\)\s*uniform\s+accelerationStructureEXT\s+([A-Za-z_][A-Za-z0-9_]*)(\s*\[[^\]]*\])?\s*;)");
-    std::smatch m;
-    std::string out;
-    auto it = s.cbegin();
-    int blk_idx = 0;
-    while (std::regex_search(it, s.cend(), m, as_decl_re)) {
-        out.append(it, m[0].first);
-        std::string lay = m[1].str();
-        std::string name = m[2].str();
-        std::string arr = m[3].matched ? m[3].str() : "";
-        as_names.push_back(name);
-        out += "layout(" + lay + ", scalar) readonly buffer _sm_as_blk_" + std::to_string(blk_idx++) +
-               " { uint64_t bda; } " + name + arr + ";";
-        it = m[0].second;
+    {
+        auto matches = smrast::spirv::glsl::find_as_decls(s);
+        if (!matches.empty()) {
+            std::string out;
+            out.reserve(s.size() + matches.size() * 64u);
+            size_t last = 0u;
+            int blk_idx = 0;
+            for (const auto& m : matches) {
+                out.append(s, last, m.pos - last);
+                as_names.push_back(m.name);
+                out += "layout(" + m.layout + ", scalar) readonly buffer _sm_as_blk_" + std::to_string(blk_idx++) +
+                       " { uint64_t bda; } " + m.name + m.arr + ";";
+                last = m.pos + m.len;
+            }
+            out.append(s, last, s.size() - last);
+            s = std::move(out);
+        }
     }
-    out.append(it, s.cend());
-    s = std::move(out);
-
-    // Handle DX12 / vkd3d-proton OpConvertUToAccelerationStructureKHR: accelerationStructureEXT(uvec2 / uint64_t)
-    s = std::regex_replace(s, std::regex(R"(\baccelerationStructureEXT\s*\()"), "_sm_as_to_u64(");
-    // Replace any remaining accelerationStructureEXT variable/param type with uint64_t
-    s = std::regex_replace(s, std::regex(R"(\baccelerationStructureEXT\b)"), "uint64_t");
-
-    // Replace rayQueryEXT type with SmRayQuery
-    s = std::regex_replace(s, std::regex(R"(\brayQueryEXT\b)"), "SmRayQuery");
+    s = smrast::spirv::glsl::replace_call_prefix(s, "accelerationStructureEXT", "_sm_as_to_u64");
+    s = smrast::spirv::glsl::replace_ident(s, "accelerationStructureEXT", "uint64_t");
+    s = smrast::spirv::glsl::replace_ident(s, "rayQueryEXT", "SmRayQuery");
 
     // Rewrite rayQueryInitializeEXT(rq, AS_EXPR, ...) -> rayQueryInitializeEXT(rq, (AS_EXPR).bda, ...)
     // Skip .bda if AS_EXPR is already a 64-bit BDA via _sm_as_to_u64(...) or a local uint64_t variable!
@@ -1987,7 +1978,7 @@ static std::string sm_rewrite_ray_query_glsl(const std::string& glsl_in) {
         }
     }
     std::string head = s.substr(0, ins);
-    head = std::regex_replace(head, std::regex(R"(#version\s+[0-9]+)"), "#version 460");
+    head = smrast::spirv::glsl::rewrite_version_to_460(head);
     if (head.find("#version") == std::string::npos) head = "#version 460\n" + head;
     return head + exts + kSmRayQueryRuntimeGlsl + "\n" + s.substr(ins);
 }
@@ -2180,21 +2171,20 @@ static std::string sm_rewrite_rt_calls(const std::string& body, const std::unord
 
     // Rewrite every synthetic `_sm_ho_<op>[_+p<id>]_<idx>(` call!
     // Note: SPIRV-Cross sanitizes double underscores `__` -> `_`, so match `_+p(\d+)`!
-    std::regex re_ho_call(R"(\b(_sm_ho_[a-z_]+?)(?:_+p(\d+))?_(\d+)\s*\()");
-    std::smatch m;
+    auto ho_matches = smrast::spirv::glsl::find_ho_calls(s);
     std::string out;
+    out.reserve(s.size() + 64u);
     auto it = s.cbegin();
-    while (std::regex_search(it, s.cend(), m, re_ho_call)) {
-        out.append(it, m[0].first);
-        std::string base = m[1].str();
+    for (const auto& hm : ho_matches) {
+        if ((size_t)(it - s.cbegin()) > hm.pos) continue;
+        out.append(s.data() + (size_t)(it - s.cbegin()), hm.pos - (size_t)(it - s.cbegin()));
+        std::string base = hm.base;
         int pay_loc = -1;
-        if (m[2].matched) {
-            uint32_t vid = (uint32_t)std::stoul(m[2].str());
-            auto vit = var_to_loc.find(vid);
+        if (hm.has_pay) {
+            auto vit = var_to_loc.find(hm.pay_id);
             pay_loc = (vit != var_to_loc.end()) ? vit->second : 0;
         }
-        // Parse arguments up to matching ')'
-        size_t lp = (size_t)(m[0].second - s.cbegin());
+        size_t lp = hm.open_paren_after;
         int d = 1;
         size_t k = lp;
         while (k < s.size() && d > 0) {
@@ -2329,11 +2319,10 @@ static bool sm_compile_rt_uber_pipeline(SmDevice* dev, const VkRayTracingPipelin
                         // Anonymous shaderRecordEXT block: rewrite each field name -> _SmSbtRec_N(_sm_cur_sbt_rec_bda).field
                         std::istringstream fiss(cur_block.substr(lb + 1, rb - lb - 1));
                         std::string fl;
-                        std::regex re_fld(R"(\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*;)");
                         while (std::getline(fiss, fl)) {
-                            std::smatch fm;
-                            if (std::regex_search(fl, fm, re_fld)) {
-                                local_renames[fm[1].str()] = "(" + rtype + "(_sm_cur_sbt_rec_bda)." + fm[1].str() + ")";
+                            std::string fnm;
+                            if (smrast::spirv::glsl::parse_field_name_before_semi(fl, fnm)) {
+                                local_renames[fnm] = "(" + rtype + "(_sm_cur_sbt_rec_bda)." + fnm + ")";
                             }
                         }
                     }
@@ -2343,15 +2332,7 @@ static bool sm_compile_rt_uber_pipeline(SmDevice* dev, const VkRayTracingPipelin
             in_block = false; blk_depth = 0;
         };
 
-        std::regex re_ver(R"(^\s*#version\b.*)");
-        std::regex re_ext(R"(^\s*#extension\s+([A-Za-z0-9_]+)\b.*)");
-        std::regex re_struct(R"(^\s*struct\s+([A-Za-z_][A-Za-z0-9_]*)\b.*)");
-        std::regex re_set_bind(R"(layout\s*\([^)]*set\s*=\s*(\d+)[^)]*binding\s*=\s*(\d+)[^)]*\))");
-        std::regex re_as_decl(R"(^\s*layout\s*\(([^)]*)\)\s*uniform\s+accelerationStructureEXT\s+([A-Za-z_][A-Za-z0-9_]*)(\s*\[[^\]]*\])?\s*;)");
-        std::regex re_pay(R"(^\s*layout\s*\([^)]*location\s*=\s*(\d+)[^)]*\)\s*rayPayload(?:In)?EXT\s+([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;)");
-        std::regex re_call(R"(^\s*layout\s*\([^)]*location\s*=\s*(\d+)[^)]*\)\s*callableData(?:In)?EXT\s+([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;)");
-        std::regex re_hattr(R"(^\s*hitAttributeEXT\s+([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;)");
-
+        namespace gl = smrast::spirv::glsl;
         while (std::getline(iss, line)) {
             if (in_block) {
                 cur_block += line + "\n";
@@ -2359,51 +2340,47 @@ static bool sm_compile_rt_uber_pipeline(SmDevice* dev, const VkRayTracingPipelin
                 if (blk_depth <= 0 && line.find(';') != std::string::npos) flush_block();
                 continue;
             }
-            if (std::regex_match(line, re_ver)) continue;
-            std::smatch m;
-            if (std::regex_match(line, m, re_ext)) {
-                std::string en = m[1].str();
-                if (en != "GL_EXT_ray_tracing" && en != "GL_EXT_ray_query" &&
-                    en != "GL_EXT_ray_flags_primitive_culling" && en != "GL_EXT_ray_tracing_position_fetch" &&
-                    en != "GL_NV_shader_invocation_reorder" && en != "GL_EXT_shader_invocation_reorder" &&
-                    en != "GL_EXT_opacity_micromap") {
+            if (gl::parse_version_line(line)) continue;
+            std::string_view ext_sv;
+            if (gl::parse_extension_line(line, ext_sv)) {
+                if (ext_sv != "GL_EXT_ray_tracing" && ext_sv != "GL_EXT_ray_query" &&
+                    ext_sv != "GL_EXT_ray_flags_primitive_culling" && ext_sv != "GL_EXT_ray_tracing_position_fetch" &&
+                    ext_sv != "GL_NV_shader_invocation_reorder" && ext_sv != "GL_EXT_shader_invocation_reorder" &&
+                    ext_sv != "GL_EXT_opacity_micromap") {
                     extra_exts.insert(line);
                 }
                 continue;
             }
-            if (std::regex_match(line, m, re_pay)) {
-                int loc = std::stoi(m[1].str());
-                std::string ty = m[2].str(), nm = m[3].str();
+            int loc = 0; std::string ty, nm;
+            if (gl::parse_rt_loc_var_line(line, "rayPayload", true, loc, ty, nm)) {
                 std::string gname = "_sm_pay_" + std::to_string(loc);
                 payloads[loc] = {ty, gname};
                 local_renames[nm] = gname;
                 continue;
             }
-            if (std::regex_match(line, m, re_call)) {
-                int loc = std::stoi(m[1].str());
-                std::string ty = m[2].str(), nm = m[3].str();
+            if (gl::parse_rt_loc_var_line(line, "callableData", true, loc, ty, nm)) {
                 std::string gname = "_sm_call_" + std::to_string(loc);
                 callables[loc] = {ty, gname};
                 local_renames[nm] = gname;
                 continue;
             }
-            if (std::regex_match(line, m, re_hattr)) {
-                hit_attr_type = m[1].str();
-                local_renames[m[2].str()] = "_sm_hit_attr";
+            if (gl::parse_hit_attr_line(line, ty, nm)) {
+                hit_attr_type = ty;
+                local_renames[nm] = "_sm_hit_attr";
                 continue;
             }
-            if (std::regex_match(line, m, re_as_decl)) {
-                std::string lay = m[1].str(), nm = m[2].str(), arr = m[3].matched ? m[3].str() : "";
-                std::smatch sbm;
-                std::string key = "as_" + nm;
-                if (std::regex_search(line, sbm, re_set_bind)) key = sbm[1].str() + ":" + sbm[2].str();
-                std::string decl = "layout(" + lay + ", scalar) readonly buffer _sm_rt_as_" +
-                                   std::to_string(shared_desc_order.size()) + " { uint64_t bda; } " + nm + arr + ";\n";
+            gl::AsDeclMatch adm;
+            if (gl::parse_as_decl_line(line, adm)) {
+                uint32_t ds = 0u, db = 0u;
+                std::string key = gl::find_layout_set_binding(line, ds, db) ? (std::to_string(ds) + ":" + std::to_string(db)) : ("as_" + adm.name);
+                std::string decl = "layout(" + adm.layout + ", scalar) readonly buffer _sm_rt_as_" +
+                                   std::to_string(shared_desc_order.size()) + " { uint64_t bda; } " + adm.name + adm.arr + ";\n";
                 add_desc(key, decl);
                 continue;
             }
-            if (std::regex_match(line, m, re_struct)) {
-                in_block = true; cur_block_kind = "struct"; cur_block_key = m[1].str();
+            std::string snm;
+            if (gl::parse_struct_decl_line(line, snm)) {
+                in_block = true; cur_block_kind = "struct"; cur_block_key = std::move(snm);
                 cur_block = line + "\n";
                 for (char c : line) { if (c == '{') blk_depth++; else if (c == '}') blk_depth--; }
                 if (blk_depth <= 0 && line.find('}') != std::string::npos && line.find(';') != std::string::npos) flush_block();
@@ -2423,8 +2400,9 @@ static bool sm_compile_rt_uber_pipeline(SmDevice* dev, const VkRayTracingPipelin
                 if (blk_depth <= 0 && line.find('}') != std::string::npos && line.find(';') != std::string::npos) flush_block();
                 continue;
             }
-            if (std::regex_search(line, m, re_set_bind)) {
-                std::string key = m[1].str() + ":" + m[2].str();
+            uint32_t dset = 0u, dbind = 0u;
+            if (gl::find_layout_set_binding(line, dset, dbind)) {
+                std::string key = std::to_string(dset) + ":" + std::to_string(dbind);
                 // Single-line uniform (image2D/sampler2D) or multi-line buffer/uniform block
                 if (line.find(';') != std::string::npos && line.find('{') == std::string::npos) {
                     add_desc(key, line + "\n");
@@ -2463,12 +2441,12 @@ static bool sm_compile_rt_uber_pipeline(SmDevice* dev, const VkRayTracingPipelin
         b = sm_rt_replace_ident(b, "gl_WorldToObjectEXT", "_sm_rt_wto");
         b = sm_rt_replace_ident(b, "gl_HitTriangleVertexPositionsEXT", "_sm_rt_hit_pos");
         b = sm_rt_replace_ident(b, "gl_BuiltIn_5335", "_sm_rt_hit_pos");
-        b = std::regex_replace(b, std::regex(R"(\bignoreIntersectionEXT\s*\(\s*\)\s*;)"), "{ _sm_ahit_state = 1u; return; }");
-        b = std::regex_replace(b, std::regex(R"(\bterminateRayEXT\s*\(\s*\)\s*;)"), "{ _sm_ahit_state = 2u; return; }");
+        b = gl::replace_zero_arg_call(b, "ignoreIntersectionEXT", "{ _sm_ahit_state = 1u; return; }", true);
+        b = gl::replace_zero_arg_call(b, "terminateRayEXT", "{ _sm_ahit_state = 2u; return; }", true);
         b = sm_rt_replace_ident(b, "reportIntersectionEXT", "_sm_report_isect");
         b = sm_rt_replace_ident(b, "executeCallableEXT", "_sm_exec_callable");
         b = sm_rewrite_rt_calls(b, var_to_loc);
-        b = std::regex_replace(b, std::regex(R"(\bvoid\s+main\s*\(\s*\))"), "void " + stages[si].fn_name + "()");
+        b = gl::replace_void_main(b, stages[si].fn_name);
         stages[si].body = std::move(b);
     }
 

@@ -27,6 +27,8 @@
 #include "smrast/replay/bda_relocator.h"
 #include "smrast/replay/image_layout_tracker.h"
 #include "smrast/replay/checkpoint.h"
+#include "smrast/replay/ds_rename.h"
+#include "smrast/replay/upload_merge.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -120,6 +122,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     bool schedule_single_queue = false;
     VkSemaphore upload_sem = VK_NULL_HANDLE;
     uint64_t upload_sem_val = 0;
+    uint64_t upload_completed_val = 0;
     uint64_t last_upload_waited[4]{};
     // Per-lane completion timeline semaphores + deadlock-free DAG reachability tracker
     // Guarantees q_slots[3] (upload) NEVER overwrites memory still being read by resolved submits on q_slots[0..2]!
@@ -176,8 +179,11 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     std::vector<uint8_t> pending_upd_bytes;
     std::vector<PendingQReset> pending_qresets;
     // Persistent 64 MB mapped HOST_VISIBLE staging ring + batched vkCmdCopyBuffer (v4.2 fast-path)
-    using PendingCopyGroup = StagedCopyGroup;
-    size_t pending_copy_wave_start = 0u;
+    struct PendingCopyGroup {
+        VkBuffer dst = VK_NULL_HANDLE;
+        std::vector<VkBufferCopy> regions;
+        bool disjoint = false;
+    };
     struct StagingRelease {
         VkSemaphore sem = VK_NULL_HANDLE;
         uint64_t sem_val = 0;
@@ -212,50 +218,22 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     uint64_t cur_rec_mq_target_val = 0ull;
     std::vector<uint64_t> scratch_mutated_ds;
     std::vector<uint8_t> scratch_reloc_buf;
+    std::vector<uint64_t> scratch_w_dsids;
+    std::vector<uint64_t> scratch_cp_dst_dsids;
+    std::vector<VkCopyDescriptorSet> scratch_rename_copies;
+    std::vector<DsInitSpan> scratch_ds_ovw;
+    std::vector<DsInitSpan> scratch_ds_unmod;
+    std::vector<uint64_t> scratch_still_mut_ds;
+    std::vector<VkBufferCopy> scratch_copy_regs;
+    DsRenameTracker ds_renamer;
+
+    static bool ds_rename_enabled() noexcept {
+        static const bool en = (getenv("SMRAST_NO_DS_RENAME") == nullptr || atoi(getenv("SMRAST_NO_DS_RENAME")) == 0);
+        return en;
+    }
+
     void resolve_ds_hazards(const std::vector<uint64_t>& mutated_ds);
-    // Shadow DS renaming on WAR (non-UAB, non-mutable, non-inline-UBO sets with <= 256 initialized descriptors)
-    struct DsShadowInfo {
-        uint64_t dsl_id = 0ull;
-        uint64_t dsl_gen = 0ull;
-        uint32_t var_cnt = 0u;
-        bool eligible = false;
-        std::vector<DsInitSpan> init_spans;
-        uint32_t total_init = 0u;
-    };
-    struct ShadowDsKey {
-        uint64_t dsl_id = 0ull;
-        uint32_t var_cnt = 0u;
-        bool operator==(const ShadowDsKey& o) const noexcept { return dsl_id == o.dsl_id && var_cnt == o.var_cnt; }
-    };
-    struct ShadowDsKeyHash {
-        size_t operator()(const ShadowDsKey& k) const noexcept {
-            uint64_t h = k.dsl_id ^ (static_cast<uint64_t>(k.var_cnt) * 0x9E3779B97F4A7C15ull);
-            h ^= h >> 33u; h *= 0xff51afd7ed558ccdull; h ^= h >> 33u;
-            return static_cast<size_t>(h);
-        }
-    };
-    struct RetiredShadowDs {
-        VkDescriptorSet ds = VK_NULL_HANDLE;
-        uint64_t dsl_id = 0ull;
-        uint64_t dsl_gen = 0ull;
-        uint32_t var_cnt = 0u;
-        DsBindEpoch epoch{};
-    };
-    uint64_t next_dsl_gen = 1ull;
-    std::unordered_map<uint64_t, DsShadowInfo> ds_shadow;
-    std::unordered_map<ShadowDsKey, std::vector<VkDescriptorSet>, ShadowDsKeyHash> shadow_ds_free;
-    std::deque<RetiredShadowDs> shadow_ds_retired;
-    std::vector<VkCopyDescriptorSet> scratch_clone_cps;
-    std::vector<DsInitSpan> scratch_clone_spans;
-    std::vector<DsInitSpan> scratch_ds_overwrites;
-    std::vector<uint64_t> scratch_rem_mutated_ds;
-    std::vector<std::pair<VkDescriptorSet, VkDescriptorSet>> scratch_ds_remap;
-    struct DsWriteTrack { uint64_t dsid; uint32_t binding; uint32_t first; uint32_t count; };
-    std::vector<DsWriteTrack> scratch_ds_tracks;
-    void reclaim_retired_shadow_ds();
-    void resolve_or_rename_ds_hazards(const std::vector<uint64_t>& mutated_ds,
-                                      const std::vector<DsWriteTrack>& tracks,
-                                      std::vector<std::pair<VkDescriptorSet, VkDescriptorSet>>& out_remap);
+    void resolve_or_rename_ds_hazards(bool is_copy);
     struct CoalescedMqSub {
         std::vector<VkSemaphoreSubmitInfo> w_infos;
         std::vector<VkCommandBufferSubmitInfo> cb_infos;
@@ -326,7 +304,6 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     uint64_t stat_drains_by_reason[11]{};
     uint64_t stat_wait_mq_lanes = 0;
     uint64_t stat_drain_mem = 0, stat_drain_ds = 0, stat_drain_frame = 0, stat_drain_other = 0;
-    uint64_t stat_ds_renames = 0, stat_ds_rename_hits = 0;
     uint64_t stat_staging_copies = 0;
     uint64_t stat_staging_bytes = 0;
     uint64_t stat_batches_submitted = 0;
@@ -340,14 +317,26 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     std::vector<VkDescriptorPool> dp_list;
     std::vector<VkDescriptorPool> dp_uab_list;
     struct DslMeta {
-        uint64_t gen = 0ull;
         bool is_uab = false;
         bool has_mutable = false;
-        bool has_inline_ubo = false;
         bool has_var_cnt = false;
+        bool has_inline_uniform = false;
+        int32_t var_binding = -1;
         std::vector<std::vector<VkDescriptorType>> mut_lists;
         std::vector<std::pair<VkDescriptorType, uint32_t>> bindings;
+        std::vector<std::pair<uint32_t, uint32_t>> binding_counts;
         VkDescriptorPool cached_pool = VK_NULL_HANDLE;
+        bool fits_binding(uint32_t b, uint32_t start, uint32_t count, uint32_t var_cnt) const noexcept {
+            for (const auto& kv : binding_counts) {
+                if (kv.first == b) {
+                    const uint32_t lim = (has_var_cnt && var_binding >= 0 && b == static_cast<uint32_t>(var_binding))
+                                             ? std::min(kv.second, var_cnt)
+                                             : kv.second;
+                    return static_cast<uint64_t>(start) + static_cast<uint64_t>(count) <= static_cast<uint64_t>(lim);
+                }
+            }
+            return false;
+        }
     };
     std::unordered_map<uint64_t, DslMeta> dsl_metas;
 
@@ -1266,8 +1255,11 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     }
 
     VkResult wait_upload_ticket_bounded(uint64_t ticket_val, const char* tag) {
-        return wait_timeline_sem_bounded(WaitSemaphores, dev, upload_sem, ticket_val,
-                                         sync_faulted, device_lost, stat_submit_fail, tag);
+        if (ticket_val == 0ull || ticket_val <= upload_completed_val) return VK_SUCCESS;
+        VkResult r = wait_timeline_sem_bounded(WaitSemaphores, dev, upload_sem, ticket_val,
+                                               sync_faulted, device_lost, stat_submit_fail, tag);
+        if (r == VK_SUCCESS && ticket_val > upload_completed_val) upload_completed_val = ticket_val;
+        return r;
     }
 
     void retire_slot(size_t s);
@@ -1425,6 +1417,12 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
 
     void flush_uncommitted_v2_submits();
 
+    bool exec_op_resources(uint8_t op, Cursor& c, uint64_t fid);
+    bool exec_op_pipelines(uint8_t op, Cursor& c, const std::string& pool_dir, const ZstdDec& zstd);
+    bool exec_op_descriptors(uint8_t op, Cursor& c, const std::string& pool_dir, const ZstdDec& zstd, uint64_t fid);
+    bool exec_op_submit(uint8_t op, Cursor& c, const std::string& pool_dir, const ZstdDec& zstd,
+                        const std::string& render_out, uint64_t fid, size_t& rendered_cnt,
+                        uint64_t dump_from, const std::unordered_set<uint64_t>* dump_set, double* out_dump_ms);
     bool exec_stream(Cursor& c, const std::string& pool_dir, const ZstdDec& zstd,
                      const std::string& render_out, uint64_t fid, size_t& rendered_cnt, uint64_t dump_from = 0,
                      const std::unordered_set<uint64_t>* dump_set = nullptr, double* out_dump_ms = nullptr);

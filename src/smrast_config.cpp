@@ -88,6 +88,8 @@ SmConfig sm_config_load_from_env() {
     c.fault_trace    = env_present("SMRAST_FAULT_TRACE");
     c.fault_sync     = env_present("SMRAST_FAULT_SYNC");
     c.device_fault   = env_int_or("SMRAST_DEVICE_FAULT", 0);
+    c.ring_strict    = env_present("SMRAST_RING_STRICT");
+    c.ring_stats     = env_present("SMRAST_RING_STATS");
     c.sync_audit     = env_present("SMRAST_SYNC_AUDIT");
     c.xray           = env_present("SMRAST_XRAY");
     c.xray_quiet     = env_present("SMRAST_XRAY_QUIET");

@@ -5405,6 +5405,455 @@ TEST_CASE("sm_detect_passthrough_layer_gs: exact match and fail-closed rejection
     }
 }
 
+#include "smrast/icd/ring_allocator.h"
+#include <thread>
+
+TEST_CASE("icd MonotonicRing contiguous wrap, reclaim, overflow, and concurrency") {
+    using namespace smrast::icd;
+
+    SUBCASE("power-of-two contiguous padding and monotonic tickets") {
+        MonotonicRing r;
+        r.init("test", 16u, true);
+        auto a = r.alloc(10u, true);
+        CHECK_EQ(a.offset, 0u);
+        CHECK_EQ(a.ticket, 10ull);
+        CHECK_FALSE(a.wrapped);
+        CHECK_FALSE(a.overflow);
+
+        // 10 + 10 > 16 -> pads 6, wraps to 0, total head = 26 -> overflows since tail=0!
+        auto b = r.alloc(10u, true);
+        CHECK_EQ(b.offset, 0u);
+        CHECK_EQ(b.ticket, 26ull);
+        CHECK(b.wrapped);
+        CHECK(b.overflow);
+        CHECK(r.has_overflowed());
+        CHECK_EQ(r.wrap_count.load(), 1ull);
+    }
+
+    SUBCASE("lazy reclaim callback prevents false-positive overflow") {
+        MonotonicRing r;
+        r.init("reclaim", 16u, true);
+        auto a = r.alloc(12u, true);
+        CHECK_FALSE(a.overflow);
+        struct Ctx { MonotonicRing* ring; uint64_t ready; int calls; } ctx{&r, a.ticket, 0};
+        auto reclaim = [](void* p) {
+            auto* c = reinterpret_cast<Ctx*>(p);
+            c->calls++;
+            c->ring->retire_up_to(c->ready);
+        };
+        auto b = r.alloc(4u, true, reclaim, &ctx);
+        CHECK_EQ(b.offset, 12u);
+        CHECK_FALSE(b.overflow);
+        CHECK_EQ(ctx.calls, 0); // fast path never calls reclaim
+        auto c = r.alloc(8u, true, reclaim, &ctx);
+        CHECK_EQ(c.offset, 0u);
+        CHECK_FALSE(c.overflow);
+        CHECK_EQ(ctx.calls, 1); // slow path reclaimed a's 12 slots -> 24 - 12 = 12 <= 16
+        CHECK_FALSE(r.has_overflowed());
+    }
+
+    SUBCASE("invalid count > capacity fails closed and non-pow2 works") {
+        MonotonicRing r;
+        r.init("np2", 10u, true);
+        CHECK_EQ(r.pow2_mask, 0u);
+        auto bad = r.alloc(11u, true);
+        CHECK(bad.overflow);
+        CHECK_EQ(r.overflow_count.load(), 1ull);
+        auto z = r.alloc(0u, true);
+        CHECK_FALSE(z.overflow);
+        auto ok = r.alloc(7u, true);
+        CHECK_EQ(ok.offset, 0u);
+        r.retire_all();
+        auto ok2 = r.alloc(7u, true);
+        CHECK_EQ(ok2.offset, 0u);
+        CHECK(ok2.wrapped);
+        CHECK_FALSE(ok2.overflow); // padded 3 + 7 = 10 <= 10
+    }
+
+    SUBCASE("CbRingSlab resets cleanly and detects single-CB overflow") {
+        MonotonicRing r;
+        r.init("slab", 128u, true);
+        CbRingSlab slab;
+        for (uint32_t i = 0u; i < 64u; ++i) CHECK_EQ(slab.alloc_one(r, 64u), i);
+        CHECK_FALSE(slab.cb_overflow);
+        CHECK_EQ(slab.alloc_one(r, 64u), 64u);
+        CHECK_EQ(slab.cb_allocated, 65u);
+        slab.reset();
+        r.retire_all();
+        CHECK_EQ(slab.alloc_one(r, 64u), 0u); // wrapped cleanly back to 0
+        CHECK_FALSE(slab.cb_overflow);
+
+        // Allocate > capacity within a single CB without reset
+        r.retire_all();
+        slab.reset();
+        for (uint32_t i = 0u; i < 129u; ++i) (void)slab.alloc_one(r, 32u);
+        CHECK(slab.cb_overflow);
+    }
+
+    SUBCASE("multithreaded lock-free alloc produces unique slots") {
+        MonotonicRing r;
+        r.init("mt", 4096u, true);
+        std::atomic<uint32_t> seen[4096];
+        for (auto& x : seen) x.store(0u);
+        std::atomic<uint32_t> overflows{0u};
+        std::vector<std::thread> ts;
+        for (int t = 0; t < 4; ++t) {
+            ts.emplace_back([&]() {
+                for (int i = 0; i < 1024; ++i) {
+                    auto res = r.alloc(1u, false);
+                    if (res.overflow || res.offset >= 4096u) {
+                        overflows.fetch_add(1u, std::memory_order_relaxed);
+                    } else {
+                        seen[res.offset].fetch_add(1u, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        for (auto& th : ts) th.join();
+        CHECK_EQ(overflows.load(), 0u);
+        CHECK_FALSE(r.has_overflowed());
+        for (auto& x : seen) CHECK_EQ(x.load(), 1u);
+    }
+
+    SUBCASE("RingRetirementTracker drains strictly in prefix order across queues") {
+        RingRetirementTracker tr;
+        tr.record(1u, 100u, 0u, 0u, {10, 1, 1, 0});
+        tr.record(2u, 0u, 200u, 5u, {20, 2, 2, 0});
+        tr.record(1u, 101u, 0u, 0u, {30, 3, 3, 0});
+
+        RingWatermark wm{};
+        // Queue 1 submit #3 finishes first -> marks entries 0 and 2 done, but entry 1 (queue 2) blocks!
+        CHECK(tr.complete_fence(101u, wm));
+        CHECK_EQ(wm.draw, 10ull); // ONLY entry 0 drained!
+        CHECK_EQ(tr.pending_count(), 2u);
+
+        // Timeline sem 200 reaches 4 (< 5) -> nothing drains
+        CHECK_FALSE(tr.complete_timeline(200u, 4u, wm));
+        // Timeline sem 200 reaches 5 -> drains both entry 1 and entry 2!
+        CHECK(tr.complete_timeline(200u, 5u, wm));
+        CHECK_EQ(wm.draw, 30ull);
+        CHECK_EQ(tr.pending_count(), 0u);
+
+        // detach_semaphore prevents polling destroyed semaphore
+        tr.record(2u, 0u, 999u, 1u, {40, 0, 0, 0});
+        tr.detach_semaphore(999u);
+        bool sem_called = false;
+        CHECK_FALSE(tr.poll_and_drain(nullptr, [](void* p, uint64_t, uint64_t) { *reinterpret_cast<bool*>(p) = true; return true; }, &sem_called, wm));
+        CHECK_FALSE(sem_called);
+        CHECK(tr.complete_queue(2u, wm));
+        CHECK_EQ(wm.draw, 40ull);
+    }
+}
+
+#include "smrast/icd/barrier_tracker.h"
+
+TEST_CASE("icd BarrierTracker explicit RAW/WAW/WAR transitions and elision") {
+    using namespace smrast::icd;
+
+    SUBCASE("reset_dirty is conservative and compute_barrier clears comp+xfer except indirect") {
+        BarrierTracker bt;
+        bt.reset_dirty();
+        CHECK(bt.comp_for(kStageAllGpu));
+        CHECK(bt.xfer_for(kStageAllGpu));
+        CHECK(bt.comp_img_unknown);
+        CHECK(bt.comp_ssbo_dirty);
+        auto pb = bt.plan_compute_barrier();
+        CHECK(pb.emit);
+        CHECK_EQ(pb.src_stages, static_cast<uint8_t>(kStageCompute | kStageTransfer));
+        CHECK_EQ(pb.dst_stages, static_cast<uint8_t>(kStageCompute | kStageTransfer));
+        CHECK_FALSE(bt.comp_for(kStageCompute | kStageTransfer));
+        CHECK_FALSE(bt.xfer_for(kStageCompute | kStageTransfer));
+        CHECK(bt.comp_for(kStageIndirect));
+        CHECK(bt.xfer_for(kStageIndirect));
+        auto pb2 = bt.plan_compute_barrier();
+        CHECK_FALSE(pb2.emit);
+        CHECK_EQ(bt.stat_elided, 1ull);
+    }
+
+    SUBCASE("fine-grained image subresource and quad conflict elision") {
+        BarrierTracker bt;
+        bt.plan_compute_barrier();
+        const int imgA = 1, imgB = 2;
+        const void* wrA[1] = {&imgA};
+        const uint16_t m0[1] = {0u}, l0[1] = {0u};
+        bt.mark_comp_tracked(wrA, m0, l0, 1u, nullptr, 0u, false);
+        CHECK(bt.has_comp_img_conflict(&imgA, 0u, 1u, 0u, 1u, false));
+        CHECK_FALSE(bt.has_comp_img_conflict(&imgA, 1u, 1u, 0u, 1u, false));
+        CHECK_FALSE(bt.has_comp_img_conflict(&imgB, 0u, 1u, 0u, 1u, false));
+        const void* wrB[1] = {&imgB};
+        CHECK(bt.has_quad_conflict(wrB, m0, l0, 1u, wrA, 1u, false));
+        CHECK_FALSE(bt.has_quad_conflict(wrB, m0, l0, 1u, nullptr, 0u, false));
+        bt.mark_comp_tracked(nullptr, nullptr, nullptr, 0u, wrB, 1u, false);
+        CHECK(bt.has_comp_img_conflict(&imgB, 0u, 1u, 0u, 1u, true));
+        CHECK_FALSE(bt.has_comp_img_conflict(&imgB, 0u, 1u, 0u, 1u, false));
+        bt.mark_comp_tracked(nullptr, nullptr, nullptr, 0u, nullptr, 0u, true);
+        CHECK(bt.has_quad_conflict(wrB, m0, l0, 1u, nullptr, 0u, true));
+    }
+
+    SUBCASE("transfer buffer tracking and overflow fallback") {
+        BarrierTracker bt;
+        bt.plan_compute_barrier();
+        bt.mark_xfer_buf(0x100u);
+        CHECK(bt.xfer_hits_buf(0x100u));
+        CHECK_FALSE(bt.xfer_hits_buf(0x200u));
+        for (uint64_t i = 1u; i <= BarrierTracker::kMaxXferWrBufs; ++i) bt.mark_xfer_buf(i);
+        CHECK(bt.xfer_buf_overflow);
+        CHECK(bt.xfer_hits_buf(0x9999u));
+        auto px = bt.plan_xfer_to_compute(false);
+        CHECK(px.emit);
+        CHECK_EQ(px.src_stages, static_cast<uint8_t>(kStageTransfer));
+        CHECK_EQ(px.dst_stages, static_cast<uint8_t>(kStageCompute));
+        CHECK_FALSE(bt.xfer_hits_buf(0x100u));
+        CHECK(bt.xfer_for(kStageIndirect));
+    }
+
+    SUBCASE("deferred indirect and transfer flush + external barrier prune") {
+        BarrierTracker bt;
+        bt.plan_compute_barrier();
+        bt.mark_comp_emulated_xfer();
+        bt.defer_dst(kStageTransfer | kStageIndirect);
+        bt.on_external_barrier(true, false, true, false, false, false, true);
+        CHECK(bt.comp_emulated_xfer);
+        CHECK_EQ(bt.deferred_dst, static_cast<uint8_t>(kStageTransfer | kStageIndirect));
+        bt.on_external_barrier(true, false, false, true, false, true, true);
+        CHECK_EQ(bt.deferred_dst, static_cast<uint8_t>(kStageIndirect));
+        auto pi = bt.plan_flush_deferred_ind();
+        CHECK(pi.emit);
+        CHECK_EQ(pi.dst_stages, static_cast<uint8_t>(kStageAllGpu));
+        CHECK_EQ(bt.deferred_dst, static_cast<uint8_t>(kStageNone));
+        CHECK_FALSE(bt.comp_emulated_xfer);
+        CHECK_FALSE(bt.plan_flush_deferred_end_cb().emit);
+    }
+}
+
+#include "smrast/replay/ds_rename.h"
+#include "smrast/replay/upload_merge.h"
+
+TEST_CASE("icd RingRetirementTracker unsignaled submit and queue-idle retirement") {
+    using namespace smrast::icd;
+    RingRetirementTracker tr;
+    RingWatermark wm{};
+    tr.record(10u, 0ull, 0ull, 0ull, {100, 10, 5, 0});
+    tr.record(10u, 0ull, 0ull, 0ull, {250, 20, 8, 1}); // coalesces on same queue
+    CHECK_EQ(tr.pending_count(), 1u);
+    tr.record(10u, 777ull, 0ull, 0ull, {400, 30, 9, 1});
+    CHECK_EQ(tr.pending_count(), 2u);
+    struct PollCtx { bool done = false; int calls = 0; } ctx{};
+    auto pf = [](void* p, uint64_t fk) -> bool {
+        auto* c = static_cast<PollCtx*>(p);
+        c->calls++;
+        return fk == 777ull && c->done;
+    };
+    CHECK_FALSE(tr.poll_and_drain(pf, nullptr, &ctx, wm));
+    CHECK_EQ(ctx.calls, 1);
+    ctx.done = true;
+    CHECK(tr.poll_and_drain(pf, nullptr, &ctx, wm));
+    CHECK_EQ(wm.draw, 400ull);
+    CHECK_EQ(tr.pending_count(), 0u);
+    tr.record(20u, 0ull, 0ull, 0ull, {512, 0, 0, 0});
+    wm = {};
+    CHECK(tr.complete_queue(20u, wm));
+    CHECK_EQ(wm.draw, 512ull);
+    CHECK_EQ(tr.pending_count(), 0u);
+}
+
+TEST_CASE("replay DsRenameTracker span merge, subtraction, retirement, and caps") {
+    using namespace smrast::replay;
+    DsRenameTracker rt;
+    rt.on_alloc(1ull, 100ull, 0u);
+    rt.record_write(1ull, 0u, 0u, 2u);
+    rt.record_write(1ull, 0u, 2u, 3u); // adjacent -> [0,5)
+    rt.record_write(1ull, 0u, 1u, 2u); // subset -> [0,5)
+    rt.record_write(1ull, 2u, 4u, 2u); // separate binding
+    const auto* m = rt.find_meta(1ull);
+    REQUIRE(m != nullptr);
+    CHECK_EQ(m->total, 7u);
+    CHECK_EQ(m->spans.size(), 2u);
+
+    std::vector<DsInitSpan> ovw = {{0u, 3u, 1u}, {0u, 1u, 1u}, {2u, 0u, 10u}};
+    std::vector<DsInitSpan> unmod;
+    rt.collect_unmodified(1ull, ovw, unmod);
+    REQUIRE_EQ(unmod.size(), 3u);
+    CHECK_EQ(unmod[0].binding, 0u); CHECK_EQ(unmod[0].start, 0u); CHECK_EQ(unmod[0].count, 1u);
+    CHECK_EQ(unmod[1].binding, 0u); CHECK_EQ(unmod[1].start, 2u); CHECK_EQ(unmod[1].count, 1u);
+    CHECK_EQ(unmod[2].binding, 0u); CHECK_EQ(unmod[2].start, 4u); CHECK_EQ(unmod[2].count, 1u);
+
+    // Oversized bindless set immediately switches to non_renameable and frees span vector.
+    rt.on_alloc(2ull, 100ull, 0u);
+    rt.record_write(2ull, 0u, 0u, 1024u);
+    REQUIRE(rt.find_meta(2ull) != nullptr);
+    CHECK(rt.find_meta(2ull)->non_renameable);
+    CHECK(rt.find_meta(2ull)->spans.empty());
+
+    // Retirement & out-of-order reaping.
+    const uint64_t lA[3] = {5ull, 0ull, 2ull};
+    const uint64_t lB[3] = {1ull, 0ull, 0ull};
+    rt.note_alloc_new(100ull, 0u);
+    rt.note_alloc_new(100ull, 0u);
+    rt.retire(0xAAAull, 100ull, 0u, 0ull, lA);
+    rt.retire(0xBBBull, 100ull, 0u, 0ull, lB);
+    const uint64_t c1[3] = {2ull, 0ull, 0ull};
+    CHECK_EQ(rt.reap(0ull, c1), 1u);
+    CHECK_EQ(rt.try_pop_free(100ull, 0u), 0xBBBull);
+    CHECK_EQ(rt.try_pop_free(100ull, 0u), 0ull);
+    const uint64_t c2[3] = {5ull, 0ull, 2ull};
+    CHECK_EQ(rt.reap(0ull, c2), 1u);
+    CHECK_EQ(rt.free_count(100ull, 0u), 1u);
+
+    // Destroying DSL drops its free pool cleanly without underflow.
+    rt.on_destroy_dsl(100ull);
+    CHECK_EQ(rt.free_count(100ull, 0u), 0u);
+    CHECK_EQ(rt.total_live_shadows(), 1u);
+}
+
+TEST_CASE("replay upload_merge merges disjoint spans and stops at overlaps or barriers") {
+    using namespace smrast::replay;
+    struct Reg { uint64_t srcOffset; uint64_t dstOffset; uint64_t size; };
+    struct Grp { uint64_t dst = 0ull; std::vector<Reg> regions; bool disjoint = false; };
+    std::vector<Grp> gs;
+
+    Reg r1[1] = {{0, 0, 64}};
+    CHECK_FALSE(append_merged_copy_group(gs, 1ull, true, r1, 1u));
+    Reg r2[1] = {{64, 0, 32}};
+    CHECK_FALSE(append_merged_copy_group(gs, 2ull, true, r2, 1u));
+    // Non-overlapping span targeting dst=1 across interleaved dst=2 merges into gs[0].
+    Reg r3[1] = {{96, 64, 64}};
+    CHECK(append_merged_copy_group(gs, 1ull, true, r3, 1u));
+    REQUIRE_EQ(gs.size(), 2u);
+    CHECK_EQ(gs[0].regions.size(), 2u);
+
+    // Overlapping span targeting dst=1 starts a new group (preserving WAW order).
+    Reg r4[1] = {{160, 32, 32}};
+    CHECK_FALSE(append_merged_copy_group(gs, 1ull, true, r4, 1u));
+    REQUIRE_EQ(gs.size(), 3u);
+
+    // Raw caller_disjoint=false with self-overlapping regions creates a non-disjoint barrier group.
+    Reg r5[2] = {{200, 100, 40}, {240, 120, 40}};
+    CHECK_FALSE(append_merged_copy_group(gs, 1ull, false, r5, 2u));
+    CHECK_FALSE(gs.back().disjoint);
+
+    // Subsequent non-overlapping write to dst=2 cannot jump past a non-disjoint barrier group.
+    Reg r6[1] = {{280, 128, 32}};
+    CHECK_FALSE(append_merged_copy_group(gs, 2ull, true, r6, 1u));
+    CHECK_EQ(gs.size(), 5u);
+}
+
+#include "smrast/spirv/glsl_rewriter.h"
+
+TEST_CASE("spirv glsl_rewriter lexer ignores comments/strings and rewrites structurally") {
+    using namespace smrast::spirv::glsl;
+
+    SUBCASE("void main, discard/demote, interlock, comments & identifier prefixes") {
+        std::string src =
+            "// discard; void main() {}\n"
+            "/* demote; beginInvocationInterlockARB(); */\n"
+            "void main( ) {\n"
+            "    int mydiscard = 1;\n"
+            "    mydiscard;\n"
+            "    discard ;\n"
+            "    demote;\n"
+            "    SPIRV_Cross_beginInvocationInterlockNV();\n"
+            "    endInvocationInterlockARB( );\n"
+            "    bool h = helperInvocationEXT();\n"
+            "}\n";
+        std::string r = replace_void_main(src, "sm_user_fs_main");
+        r = replace_keyword_stmt(r, "discard", "{ D; }");
+        r = replace_keyword_stmt(r, "demote", "{ M; }");
+        r = replace_interlock_stmts(r, "{ BAR; }");
+        r = replace_zero_arg_call(r, "helperInvocationEXT", "sm_h", false);
+        CHECK(r.find("// discard; void main() {}") != std::string::npos);
+        CHECK(r.find("/* demote; beginInvocationInterlockARB(); */") != std::string::npos);
+        CHECK(r.find("void sm_user_fs_main()") != std::string::npos);
+        CHECK(r.find("mydiscard;") != std::string::npos);
+        CHECK(r.find("{ D; }") != std::string::npos);
+        CHECK(r.find("{ M; }") != std::string::npos);
+        CHECK(r.find("{ BAR; }") != std::string::npos);
+        CHECK(r.find("bool h = sm_h;") != std::string::npos);
+    }
+
+    SUBCASE("subpass inputs and nested subpassLoad args") {
+        std::string src =
+            "layout(input_attachment_index = 0, set = 1, binding = 2) uniform subpassInputMS u_col;\n"
+            "layout(set = 1, binding = 3, input_attachment_index = 1) uniform isubpassInput u_id;\n"
+            "vec4 a = subpassLoad(get_inp(u_col, 0), gl_SampleID);\n"
+            "ivec4 b = subpassLoad(u_id);\n";
+        std::string r = rewrite_subpass_inputs(src);
+        CHECK(r.find("input_attachment_index") == std::string::npos);
+        CHECK(r.find("layout(set = 1, binding = 2) uniform texture2D u_col;") != std::string::npos);
+        CHECK(r.find("layout(set = 1, binding = 3) uniform itexture2D u_id;") != std::string::npos);
+        CHECK(r.find("texelFetch(get_inp(u_col, 0), ivec2(sm_gl_FragCoord.xy), 0)") != std::string::npos);
+        CHECK(r.find("texelFetch(u_id, ivec2(sm_gl_FragCoord.xy), 0)") != std::string::npos);
+    }
+
+    SUBCASE("guard_side_effect_stmts nested parens and RHS assignment safety") {
+        std::string src =
+            "void f() {\n"
+            "    atomicAdd(buf[idx(a, b)], val(c));\n"
+            "    imageStore(img, ivec2(0, 1), vec4(1.0));\n"
+            "    uint old = atomicAdd(cnt, 1u);\n"
+            "    // imageStore(img, ivec2(0), vec4(0));\n"
+            "}\n";
+        std::string r = guard_side_effect_stmts(src);
+        CHECK(r.find("if (!sm_gl_HelperInvocation) { atomicAdd(buf[idx(a, b)], val(c)); }") != std::string::npos);
+        CHECK(r.find("if (!sm_gl_HelperInvocation) { imageStore(img, ivec2(0, 1), vec4(1.0)); }") != std::string::npos);
+        CHECK(r.find("uint old = atomicAdd(cnt, 1u);") != std::string::npos);
+        CHECK(r.find("// imageStore(img, ivec2(0), vec4(0));") != std::string::npos);
+    }
+
+    SUBCASE("wrap_nonuniform_descriptor_indices on batched_push") {
+        std::string src =
+            "layout(set = 0, binding = 0) uniform texture2D u_tex[];\n"
+            "layout(set = 0, binding = 1, std430) readonly buffer B { float x; } u_buf[64];\n"
+            "vec4 f() {\n"
+            "    vec4 a = texelFetch(u_tex[registers._m0], ivec2(0), 0);\n"
+            "    vec4 b = texelFetch(u_tex[nonuniformEXT(registers._m1)], ivec2(0), 0);\n"
+            "    vec4 c = texelFetch(u_tex[3u], ivec2(0), 0);\n"
+            "    float d = u_buf[registers._m2 + 1u].x;\n"
+            "    return a + b + c + vec4(d);\n"
+            "}\n";
+        CHECK(wrap_nonuniform_descriptor_indices(src, "registers"));
+        CHECK(src.find("u_tex[nonuniformEXT(registers._m0)]") != std::string::npos);
+        CHECK(src.find("nonuniformEXT(nonuniformEXT(") == std::string::npos);
+        CHECK(src.find("u_tex[3u]") != std::string::npos);
+        CHECK(src.find("u_buf[nonuniformEXT(registers._m2 + 1u)].x") != std::string::npos);
+    }
+
+    SUBCASE("layout parsing, samplers, HO calls, AS decls, IO lines") {
+        CHECK(layout_has_u32("std140, set = 2, binding = 15", "set", 2u));
+        CHECK_FALSE(layout_has_u32("offset = 2, binding = 1", "set", 2u));
+        CHECK_EQ(collect_layout_sets("layout(set=0,binding=0) uniform A; /* layout(set=7) */ layout(binding=1, set=3) uniform B;"), (1u << 0) | (1u << 3));
+
+        UniformResDecl ur;
+        CHECK(parse_uniform_res_decl("layout(set = 1, binding = 4) uniform highp sampler2D s_albedo;", ur));
+        CHECK_EQ(ur.set, 1u); CHECK_EQ(ur.binding, 4u); CHECK_EQ(ur.type, "sampler2D"); CHECK_EQ(ur.name, "s_albedo");
+        CHECK_FALSE(parse_uniform_res_decl("layout(set = 1, binding = 4, std140) uniform sampler2D s;", ur));
+
+        CHECK(has_sampler_formal_param("vec4 foo(in texture2D t, vec2 uv) { return vec4(0); }"));
+        CHECK_FALSE(has_sampler_formal_param("// (sampler2D t)\nvec4 foo(vec2 uv) { return vec4(0); }"));
+
+        Vec4ArrayMember va;
+        CHECK(parse_vec4_array_member("layout(offset = 0) vec4 _m0[16];", va));
+        CHECK_EQ(va.type, "vec4"); CHECK_EQ(va.name, "_m0"); CHECK_EQ(va.count, 16u);
+
+        std::string tv; char sw = ' ';
+        CHECK(parse_trivial_frag_depth("{ sm_gl_FragDepth = sm_io_in_3.z; }", tv, sw));
+        CHECK_EQ(tv, "sm_io_in_3"); CHECK_EQ(sw, 'z');
+
+        std::string_view dir; std::string decl;
+        CHECK(parse_located_io_line("layout(location = 2) flat in uvec4 v_id;", dir, decl, false));
+        CHECK_EQ(dir, "in"); CHECK_EQ(decl, "uvec4 v_id");
+
+        auto hos = find_ho_calls("_sm_ho_trace_ray__p12_0(a, b); _sm_ho_nop_7();");
+        REQUIRE_EQ(hos.size(), 2u);
+        CHECK_EQ(hos[0].base, "_sm_ho_trace_ray"); CHECK(hos[0].has_pay); CHECK_EQ(hos[0].pay_id, 12u); CHECK_EQ(hos[0].idx, 0u);
+        CHECK_EQ(hos[1].base, "_sm_ho_nop"); CHECK_FALSE(hos[1].has_pay); CHECK_EQ(hos[1].idx, 7u);
+
+        auto asd = find_as_decls("layout(set = 0, binding = 1) uniform accelerationStructureEXT tlas[2];");
+        REQUIRE_EQ(asd.size(), 1u);
+        CHECK_EQ(asd[0].name, "tlas"); CHECK_EQ(asd[0].arr, "[2]");
+    }
+}
+
 TEST_CASE("smrast_spirv_ir: sm_lower_msaa_image_to_1x_ex keeps earliest OpTypeImage and avoids forward refs") {
     using namespace smrast::replay;
     auto build_ms_before_1x = [&](bool include_ms1) {
@@ -5501,109 +5950,18 @@ TEST_CASE("smrast_spirv_ir: sm_lower_msaa_image_to_1x_ex keeps earliest OpTypeIm
     }
 }
 
-TEST_CASE("replay alloc_policy: enqueue_staged_copy_group wave merging and coalescing") {
-    using namespace smrast::replay;
-    VkBuffer bufA = reinterpret_cast<VkBuffer>(static_cast<uintptr_t>(0x1001u));
-    VkBuffer bufB = reinterpret_cast<VkBuffer>(static_cast<uintptr_t>(0x2002u));
-    std::vector<StagedCopyGroup> gs;
-    size_t ws = 0u;
 
-    // Zero-size and null-buffer are no-ops
-    enqueue_staged_copy_group(gs, ws, VK_NULL_HANDLE, 0, 0, 16);
-    enqueue_staged_copy_group(gs, ws, bufA, 0, 0, 0);
-    CHECK(gs.empty());
-
-    // Interleaved non-overlapping A, B, A merge into 2 groups in 1 disjoint wave
-    enqueue_staged_copy_group(gs, ws, bufA, 0, 100, 16);
-    enqueue_staged_copy_group(gs, ws, bufB, 16, 0, 32);
-    enqueue_staged_copy_group(gs, ws, bufA, 48, 200, 16);
-    REQUIRE_EQ(gs.size(), 2u);
-    CHECK_EQ(gs[0].dst, bufA);
-    CHECK_FALSE(gs[0].disjoint);
-    CHECK_EQ(gs[0].regions.size(), 2u);
-    CHECK_EQ(gs[1].dst, bufB);
-    CHECK(gs[1].disjoint);
-
-    // Contiguous in both src and dst coalesces into a single region
-    enqueue_staged_copy_group(gs, ws, bufA, 64, 216, 16);
-    CHECK_EQ(gs[0].regions.size(), 2u);
-    CHECK_EQ(gs[0].regions[1].srcOffset, 48u);
-    CHECK_EQ(gs[0].regions[1].dstOffset, 200u);
-    CHECK_EQ(gs[0].regions[1].size, 32u);
-
-    // Out-of-order insert stays sorted by dstOffset and coalesces when contiguous
-    enqueue_staged_copy_group(gs, ws, bufA, 80, 16, 16);
-    CHECK_EQ(gs[0].regions.size(), 3u);
-    CHECK_EQ(gs[0].regions[0].dstOffset, 16u);
-    CHECK_EQ(gs[0].regions[1].dstOffset, 100u);
-    CHECK_EQ(gs[0].regions[2].dstOffset, 200u);
-
-    // Overlap with bufA starts a new wave with disjoint=false
-    enqueue_staged_copy_group(gs, ws, bufA, 112, 210, 8);
-    REQUIRE_EQ(gs.size(), 3u);
-    CHECK_EQ(ws, 2u);
-    CHECK_EQ(gs[2].dst, bufA);
-    CHECK_FALSE(gs[2].disjoint);
-
-    // Subsequent bufB write in new wave is disjoint within wave 1 (no extra barrier after gs[2])
-    enqueue_staged_copy_group(gs, ws, bufB, 128, 0, 16);
-    REQUIRE_EQ(gs.size(), 4u);
-    CHECK(gs[3].disjoint);
-
-    // max_regions_per_group splits same dst into disjoint sibling group within same wave
-    gs.clear(); ws = 0u;
-    enqueue_staged_copy_group(gs, ws, bufA, 0, 0, 4, 2u);
-    enqueue_staged_copy_group(gs, ws, bufA, 16, 64, 4, 2u);
-    enqueue_staged_copy_group(gs, ws, bufA, 32, 128, 4, 2u);
-    REQUIRE_EQ(gs.size(), 2u);
-    CHECK_EQ(gs[0].regions.size(), 2u);
-    CHECK_EQ(gs[1].regions.size(), 1u);
-    CHECK(gs[1].disjoint);
-    // Overlap against FIRST group of wave still splits a new wave
-    enqueue_staged_copy_group(gs, ws, bufA, 48, 2, 4, 2u);
-    REQUIRE_EQ(gs.size(), 3u);
-    CHECK_EQ(ws, 2u);
-    CHECK_FALSE(gs[2].disjoint);
-}
-
-TEST_CASE("replay alloc_policy: shadow DS init spans, overwrite subtraction, and epoch retirement") {
-    using namespace smrast::replay;
-    std::vector<DsInitSpan> spans;
-    uint32_t total = 0u;
-    CHECK(record_ds_init_span(spans, total, 0u, 2u, 4u));  // [2,6)
-    CHECK(record_ds_init_span(spans, total, 0u, 6u, 2u));  // merges -> [2,8)
-    CHECK(record_ds_init_span(spans, total, 0u, 0u, 1u));  // [0,1)
-    CHECK(record_ds_init_span(spans, total, 1u, 0u, 3u));  // binding 1 [0,3)
-    CHECK_EQ(total, 10u);
-    REQUIRE_EQ(spans.size(), 3u);
-
-    // Overlap merge across [0,1) and [2,8)
-    CHECK(record_ds_init_span(spans, total, 0u, 1u, 2u));
-    CHECK_EQ(total, 11u);
-    REQUIRE_EQ(spans.size(), 2u);
-    CHECK_EQ(spans[0].first, 0u);
-    CHECK_EQ(spans[0].count, 8u);
-
-    // Subtraction splits [0,8) around overwritten [2,5) and wipes binding 1 [0,3)
-    std::vector<DsInitSpan> ow = {{0u, 2u, 3u}, {1u, 0u, 3u}};
-    std::vector<DsInitSpan> clone;
-    build_shadow_ds_clone_spans(spans, ow, clone);
-    REQUIRE_EQ(clone.size(), 2u);
-    CHECK_EQ(clone[0].binding, 0u); CHECK_EQ(clone[0].first, 0u); CHECK_EQ(clone[0].count, 2u);
-    CHECK_EQ(clone[1].binding, 0u); CHECK_EQ(clone[1].first, 5u); CHECK_EQ(clone[1].count, 3u);
-
-    // Overflow past max_total fails closed and clears spans
-    CHECK_FALSE(record_ds_init_span(spans, total, 2u, 0u, 250u, 256u));
-    CHECK(spans.empty());
-    CHECK_EQ(total, 0u);
-
-    // Epoch retirement check
-    DsBindEpoch ep{};
-    ep.single_q_seq = 5u;
-    ep.mq_lane_val[0] = 10u; ep.mq_lane_val[1] = 2u; ep.mq_lane_val[2] = 0u;
-    uint64_t lc0[3] = {10u, 1u, 0u};
-    CHECK_FALSE(is_ds_epoch_retired(ep, 5u, lc0));
-    uint64_t lc1[3] = {10u, 2u, 0u};
-    CHECK_FALSE(is_ds_epoch_retired(ep, 4u, lc1));
-    CHECK(is_ds_epoch_retired(ep, 5u, lc1));
+TEST_CASE("replay ds_rename: has_chained_descriptor_copy detects dst->src chain") {
+    struct FakeCp { uint64_t srcSet; uint64_t dstSet; };
+    CHECK_FALSE(smrast::replay::has_chained_descriptor_copy<FakeCp>(nullptr, 0u));
+    const FakeCp single[1] = {{1u, 1u}};
+    CHECK_FALSE(smrast::replay::has_chained_descriptor_copy(single, 1u));
+    const FakeCp disjoint[2] = {{1u, 2u}, {3u, 4u}};
+    CHECK_FALSE(smrast::replay::has_chained_descriptor_copy(disjoint, 2u));
+    const FakeCp rev_order[2] = {{2u, 3u}, {1u, 2u}};
+    CHECK_FALSE(smrast::replay::has_chained_descriptor_copy(rev_order, 2u));
+    const FakeCp chained[2] = {{1u, 2u}, {2u, 3u}};
+    CHECK(smrast::replay::has_chained_descriptor_copy(chained, 2u));
+    const FakeCp self_chain[2] = {{1u, 1u}, {1u, 1u}};
+    CHECK(smrast::replay::has_chained_descriptor_copy(self_chain, 2u));
 }
