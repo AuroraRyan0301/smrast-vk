@@ -3050,13 +3050,21 @@ VkResult sm_dag_execute_submit2(SmQueue* q, uint32_t count, const VkSubmitInfo2*
     for (uint32_t si = 0; si < count; ++si) {
         const auto& S = submits[si];
         std::vector<VkSemaphoreSubmitInfo> app_waits, app_sigs;
+        const bool widen_xfer = (dev->hopper.ready && dev->hopper.fn_bda_copy_buf != VK_NULL_HANDLE && dev->hopper.use_tma_copy);
+        constexpr VkPipelineStageFlags2 kXfer2 = VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
         if (S.waitSemaphoreInfoCount > 0 && S.pWaitSemaphoreInfos) {
             app_waits.assign(S.pWaitSemaphoreInfos, S.pWaitSemaphoreInfos + S.waitSemaphoreInfoCount);
-            for (auto& ws : app_waits) ws.stageMask = sanitize_stage_mask2(ws.stageMask);
+            for (auto& ws : app_waits) {
+                ws.stageMask = sanitize_stage_mask2(ws.stageMask);
+                if (widen_xfer && (ws.stageMask & kXfer2)) ws.stageMask |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            }
         }
         if (S.signalSemaphoreInfoCount > 0 && S.pSignalSemaphoreInfos) {
             app_sigs.assign(S.pSignalSemaphoreInfos, S.pSignalSemaphoreInfos + S.signalSemaphoreInfoCount);
-            for (auto& ss : app_sigs) ss.stageMask = sanitize_stage_mask2(ss.stageMask);
+            for (auto& ss : app_sigs) {
+                ss.stageMask = sanitize_stage_mask2(ss.stageMask);
+                if (widen_xfer && (ss.stageMask & kXfer2)) ss.stageMask |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            }
         }
         if (S.commandBufferInfoCount == 0u || !S.pCommandBufferInfos) {
             all_waits.push_back(std::move(app_waits));
@@ -3267,6 +3275,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit(
             for (uint32_t w = 0; w < S.waitSemaphoreCount; ++w) {
                 uint64_t val = (tsi && w < tsi->waitSemaphoreValueCount && tsi->pWaitSemaphoreValues) ? tsi->pWaitSemaphoreValues[w] : 0ULL;
                 VkPipelineStageFlags2 st = S.pWaitDstStageMask ? sanitize_stage_mask2((VkPipelineStageFlags2)S.pWaitDstStageMask[w]) : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                if (q->dev->hopper.ready && q->dev->hopper.fn_bda_copy_buf != VK_NULL_HANDLE && q->dev->hopper.use_tma_copy && (st & VK_PIPELINE_STAGE_2_TRANSFER_BIT)) st |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
                 ws2.back().push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, S.pWaitSemaphores[w], val, st, 0u});
             }
             cb2.emplace_back();
@@ -3295,8 +3304,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit(
             std::vector<VkSemaphore> cur_waits(S.pWaitSemaphores, S.pWaitSemaphores + S.waitSemaphoreCount);
             std::vector<VkPipelineStageFlags> cur_stages;
             cur_stages.reserve(S.waitSemaphoreCount);
-            for (uint32_t w = 0; w < S.waitSemaphoreCount; ++w)
-                cur_stages.push_back(S.pWaitDstStageMask ? sanitize_stage_mask(S.pWaitDstStageMask[w]) : (VkPipelineStageFlags)VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            const bool widen_xfer_c = (q->dev->hopper.ready && q->dev->hopper.fn_bda_copy_buf != VK_NULL_HANDLE && q->dev->hopper.use_tma_copy);
+            for (uint32_t w = 0; w < S.waitSemaphoreCount; ++w) {
+                VkPipelineStageFlags st = S.pWaitDstStageMask ? sanitize_stage_mask(S.pWaitDstStageMask[w]) : (VkPipelineStageFlags)VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                if (widen_xfer_c && (st & VK_PIPELINE_STAGE_TRANSFER_BIT)) st |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                cur_stages.push_back(st);
+            }
             for (uint32_t j = 0; j < S.commandBufferCount; ++j) {
                 auto* scb = reinterpret_cast<SmCommandBuffer*>(S.pCommandBuffers[j]);
                 for (const auto& seg : scb->cluster_segs) {
@@ -3353,9 +3366,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit(
             cbs[i][j] = reinterpret_cast<SmCommandBuffer*>(pSubmits[i].pCommandBuffers[j])->real_cb;
         mod[i].pCommandBuffers = cbs[i].data();
         if (pSubmits[i].waitSemaphoreCount && pSubmits[i].pWaitDstStageMask) {
+            const bool widen_xfer_q = (q->dev->hopper.ready && q->dev->hopper.fn_bda_copy_buf != VK_NULL_HANDLE && q->dev->hopper.use_tma_copy);
             stages[i].resize(pSubmits[i].waitSemaphoreCount);
-            for (uint32_t j = 0; j < pSubmits[i].waitSemaphoreCount; ++j)
-                stages[i][j] = sanitize_stage_mask(pSubmits[i].pWaitDstStageMask[j]);
+            for (uint32_t j = 0; j < pSubmits[i].waitSemaphoreCount; ++j) {
+                VkPipelineStageFlags st = sanitize_stage_mask(pSubmits[i].pWaitDstStageMask[j]);
+                if (widen_xfer_q && (st & VK_PIPELINE_STAGE_TRANSFER_BIT)) st |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                stages[i][j] = st;
+            }
             mod[i].pWaitDstStageMask = stages[i].data();
         }
     }

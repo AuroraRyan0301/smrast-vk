@@ -1613,6 +1613,9 @@ struct SmRasterEngine {
     static constexpr uint32_t IDX_SNAP_SLOTS = 16384u; // 16384 * 64 * 4B = 4 MB immutable per-buffer chunk-gen snapshots
     VkBuffer idx_snap_buf = VK_NULL_HANDLE;    VkDeviceMemory idx_snap_mem = VK_NULL_HANDLE;    uint32_t* idx_snap_ptr = nullptr; uint64_t idx_snap_bda = 0;
     std::atomic<uint32_t> idx_snap_cursor{1};
+    static constexpr uint32_t MAX_COPY_DESCS = 262144u; // 262144 * 24B = 6 MB ring of VkBufferCopy descriptors for batched BDA copy
+    VkBuffer copy_desc_buf = VK_NULL_HANDLE;   VkDeviceMemory copy_desc_mem = VK_NULL_HANDLE;   VkBufferCopy* copy_desc_ptr = nullptr; uint64_t copy_desc_bda = 0;
+    std::atomic<uint32_t> copy_desc_cursor{0};
     VkBuffer dummy_buf = VK_NULL_HANDLE;       VkDeviceMemory dummy_mem = VK_NULL_HANDLE;
     VkBuffer cubemap_face_buf[6] = {};         VkDeviceMemory cubemap_face_mem[6] = {};         uint64_t cubemap_face_bda[6] = {};
     VkBuffer layered_stack_buf[SM_MAX_MRT] = {}; VkDeviceMemory layered_stack_mem[SM_MAX_MRT] = {};

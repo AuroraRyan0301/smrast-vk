@@ -11,6 +11,7 @@
 
 #include "smrast_internal.h"
 #include "smrast_hopper_ptx.h"
+#include "smrast_icd_internal.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -363,6 +364,86 @@ BDA_LP_1B:
     bra BDA_LP_1B;
 
 BDA_DONE:
+    ret;
+}
+
+// Batched 1-warp-per-region BDA scatter copy (reads VkBufferCopy[count]: {srcOffset, dstOffset, size} = 24 B).
+// Bit-exact for any alignment and memory type (DEVICE_LOCAL or HOST_VISIBLE); assumes disjoint destination ranges.
+.visible .entry hopper_bda_copy_batch(
+    .param .u64 src_base,
+    .param .u64 dst_base,
+    .param .u64 desc_ptr,
+    .param .u32 reg_count
+)
+.reqntid 256, 1, 1
+{
+    .reg .u64 %rd<12>;
+    .reg .u32 %r<16>;
+    .reg .pred %p<6>;
+
+    mov.u32 %r1, %tid.x;
+    shr.u32 %r2, %r1, 5;
+    and.b32 %r3, %r1, 31;
+    mov.u32 %r4, %ctaid.x;
+    mad.lo.u32 %r5, %r4, 8, %r2;
+    ld.param.u32 %r6, [reg_count];
+    setp.ge.u32 %p1, %r5, %r6;
+    @%p1 bra BB_DONE;
+
+    ld.param.u64 %rd1, [src_base];
+    ld.param.u64 %rd2, [dst_base];
+    ld.param.u64 %rd3, [desc_ptr];
+    mul.wide.u32 %rd4, %r5, 24;
+    add.u64 %rd3, %rd3, %rd4;
+    ld.global.u64 %rd5, [%rd3];
+    ld.global.u64 %rd6, [%rd3+8];
+    ld.global.u64 %rd7, [%rd3+16];
+    setp.eq.u64 %p1, %rd7, 0;
+    @%p1 bra BB_DONE;
+    add.u64 %rd1, %rd1, %rd5;
+    add.u64 %rd2, %rd2, %rd6;
+
+    or.b64 %rd4, %rd1, %rd2;
+    or.b64 %rd4, %rd4, %rd7;
+    and.b64 %rd5, %rd4, 15;
+    setp.ne.u64 %p1, %rd5, 0;
+    @%p1 bra BB_CHK_4B;
+        cvt.u64.u32 %rd6, %r3; shl.b64 %rd6, %rd6, 4;
+BB_LP_16B:
+        setp.ge.u64 %p2, %rd6, %rd7; @%p2 bra BB_DONE;
+        add.u64 %rd8, %rd1, %rd6;
+        add.u64 %rd9, %rd2, %rd6;
+        ld.global.v4.u32 {%r8, %r9, %r10, %r11}, [%rd8];
+        st.global.v4.u32 [%rd9], {%r8, %r9, %r10, %r11};
+        add.u64 %rd6, %rd6, 512;
+        bra BB_LP_16B;
+
+BB_CHK_4B:
+    and.b64 %rd5, %rd4, 3;
+    setp.ne.u64 %p1, %rd5, 0;
+    @%p1 bra BB_DO_1B;
+        cvt.u64.u32 %rd6, %r3; shl.b64 %rd6, %rd6, 2;
+BB_LP_4B:
+        setp.ge.u64 %p2, %rd6, %rd7; @%p2 bra BB_DONE;
+        add.u64 %rd8, %rd1, %rd6;
+        add.u64 %rd9, %rd2, %rd6;
+        ld.global.u32 %r8, [%rd8];
+        st.global.u32 [%rd9], %r8;
+        add.u64 %rd6, %rd6, 128;
+        bra BB_LP_4B;
+
+BB_DO_1B:
+    cvt.u64.u32 %rd6, %r3;
+BB_LP_1B:
+    setp.ge.u64 %p2, %rd6, %rd7; @%p2 bra BB_DONE;
+    add.u64 %rd8, %rd1, %rd6;
+    add.u64 %rd9, %rd2, %rd6;
+    ld.global.u8 %r8, [%rd8];
+    st.global.u8 [%rd9], %r8;
+    add.u64 %rd6, %rd6, 32;
+    bra BB_LP_1B;
+
+BB_DONE:
     ret;
 }
 )PTX";
@@ -2825,7 +2906,8 @@ bool sm_hopper_init(SmDevice* dev) {
         get_nvx_fn(dev, H.mod_tma_clear, "hopper_tma_clear_u64", &H.fn_tma_clear_u64);
         get_nvx_fn(dev, H.mod_tma_clear, "hopper_tma_clear_16b", &H.fn_tma_clear_16b);
         get_nvx_fn(dev, H.mod_tma_clear, "hopper_tma_copy_buf",  &H.fn_tma_copy_buf);
-        get_nvx_fn(dev, H.mod_tma_clear, "hopper_bda_copy_buf",  &H.fn_bda_copy_buf);
+        get_nvx_fn(dev, H.mod_tma_clear, "hopper_bda_copy_buf",   &H.fn_bda_copy_buf);
+        get_nvx_fn(dev, H.mod_tma_clear, "hopper_bda_copy_batch", &H.fn_bda_copy_batch);
     }
     bool ok_hiz  = compile_nvx_module(dev, "hiz_redux", kPtxHizRedux, &H.mod_hiz_redux);
     if (ok_hiz) {
@@ -2952,7 +3034,7 @@ void sm_hopper_destroy(SmDevice* dev) {
     auto dmod = [&](VkCuModuleNVX& m) {
         if (m && dev->fn.DestroyCuModuleNVX) { dev->fn.DestroyCuModuleNVX(dev->real_dev, m, nullptr); m = VK_NULL_HANDLE; }
     };
-    dfn(H.fn_tma_clear_u32); dfn(H.fn_tma_clear_u64); dfn(H.fn_tma_clear_16b); dfn(H.fn_tma_copy_buf); dfn(H.fn_bda_copy_buf);
+    dfn(H.fn_tma_clear_u32); dfn(H.fn_tma_clear_u64); dfn(H.fn_tma_clear_16b); dfn(H.fn_tma_copy_buf); dfn(H.fn_bda_copy_buf); dfn(H.fn_bda_copy_batch);
     dfn(H.fn_hiz_redux); dfn(H.fn_depth_only); dfn(H.fn_direct_ddo); dfn(H.fn_dpx_fine); dfn(H.fn_uber_bin_fine);
     dmod(H.mod_tma_clear); dmod(H.mod_hiz_redux); dmod(H.mod_depth_only); dmod(H.mod_dpx_fine); dmod(H.mod_uber_rast);
     if (H.sync_buf) { dev->fn.DestroyBuffer(dev->real_dev, H.sync_buf, nullptr); H.sync_buf = VK_NULL_HANDLE; }
@@ -3111,6 +3193,28 @@ bool sm_hopper_try_bda_copy_buf(SmCommandBuffer* scb, uint64_t src_bda, uint64_t
     const void* params[] = { &src_bda, &dst_bda, &byte_size };
     VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX, nullptr, H.fn_bda_copy_buf,
                          grid, 1, 1, 256, 1, 1, 0, 3, params, 0, nullptr};
+    dev->fn.CmdCuLaunchKernelNVX(scb->real_cb, &li);
+    H.stats.tma_copies.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+bool sm_hopper_try_bda_copy_batch(SmCommandBuffer* scb, uint64_t src_bda, uint64_t dst_bda,
+                                  const VkBufferCopy* regions, uint32_t count) {
+    static_assert(sizeof(VkBufferCopy) == 24u && offsetof(VkBufferCopy, srcOffset) == 0u &&
+                  offsetof(VkBufferCopy, dstOffset) == 8u && offsetof(VkBufferCopy, size) == 16u,
+                  "VkBufferCopy layout must match hopper_bda_copy_batch PTX (24 bytes)");
+    auto* dev = scb->dev;
+    auto& H = dev->hopper;
+    auto& R = dev->rast;
+    if (!H.ready || !H.use_tma_copy || !H.fn_bda_copy_batch || !R.copy_desc_ptr || R.copy_desc_bda == 0ULL) return false;
+    if (src_bda == 0ULL || dst_bda == 0ULL || !regions || count == 0u || count > (SmRasterEngine::MAX_COPY_DESCS >> 2u)) return false;
+    const uint32_t base = sm_alloc_ring_range(R.copy_desc_cursor, count, SmRasterEngine::MAX_COPY_DESCS);
+    memcpy(R.copy_desc_ptr + base, regions, (size_t)count * sizeof(VkBufferCopy));
+    const uint64_t desc_bda = R.copy_desc_bda + (uint64_t)base * sizeof(VkBufferCopy);
+    const uint32_t grid = (count + 7u) >> 3u;
+    const void* params[] = { &src_bda, &dst_bda, &desc_bda, &count };
+    VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX, nullptr, H.fn_bda_copy_batch,
+                         grid, 1, 1, 256, 1, 1, 0, 4, params, 0, nullptr};
     dev->fn.CmdCuLaunchKernelNVX(scb->real_cb, &li);
     H.stats.tma_copies.fetch_add(1, std::memory_order_relaxed);
     return true;
