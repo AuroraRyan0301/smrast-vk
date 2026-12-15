@@ -152,6 +152,7 @@ void VkReplayEngine::exec_destroys(DeferredDestroys& d) {
     if (DestroyMicromapEXT) for (auto h : d.micromaps) if (h) DestroyMicromapEXT(dev, h, nullptr);
 #endif
     if (DestroyFramebuffer) for (auto h : d.fbs) if (h) DestroyFramebuffer(dev, h, nullptr);
+    if (DestroyRenderPass) for (auto h : d.rpasses) if (h) DestroyRenderPass(dev, h, nullptr);
     if (DestroyImageView) for (auto h : d.iviews) if (h) DestroyImageView(dev, h, nullptr);
     if (DestroyBufferView) for (auto h : d.bviews) if (h) DestroyBufferView(dev, h, nullptr);
     if (DestroyBuffer) for (auto h : d.bufs) if (h) DestroyBuffer(dev, h, nullptr);
@@ -168,7 +169,7 @@ void VkReplayEngine::exec_destroys(DeferredDestroys& d) {
         }
     }
     d.bufs.clear(); d.imgs.clear(); d.iviews.clear(); d.bviews.clear();
-    d.samps.clear(); d.pipes.clear(); d.dsls.clear(); d.fbs.clear();
+    d.samps.clear(); d.pipes.clear(); d.dsls.clear(); d.fbs.clear(); d.rpasses.clear();
     d.qpools.clear(); d.sems.clear(); d.mems.clear();
 #ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
     d.asses.clear();
@@ -950,6 +951,9 @@ bool VkReplayEngine::drain_all_gpu(DrainReason reason) {
     }
     if (sync_mode) {
         flush_pending_cbs();
+        if (!device_lost && !sync_faulted && !slots[cur_slot].destroys.empty()) {
+            exec_destroys(slots[cur_slot].destroys);
+        }
         bound_non_uab_ds.clear();
         return !device_lost && !sync_faulted;
     }
@@ -1094,6 +1098,8 @@ void VkReplayEngine::flush_pending_cbs() {
                         (int)sr, (int)wr, cb_used);
             }
             if (sr == VK_ERROR_DEVICE_LOST || wr == VK_ERROR_DEVICE_LOST) device_lost = true;
+        } else if (!slots[cur_slot].destroys.empty()) {
+            exec_destroys(slots[cur_slot].destroys);
         }
     }
     cb_used = 0;

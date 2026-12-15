@@ -153,46 +153,12 @@ bool VkReplayEngine::ensure_tap_id_targets(uint32_t w, uint32_t h, VkFormat dept
         (!need_legacy_rp || (tap_id_rp && tap_id_fb))) {
         return true;
     }
-    if (tap_id_fb && DestroyFramebuffer) { DestroyFramebuffer(dev, tap_id_fb, nullptr); tap_id_fb = VK_NULL_HANDLE; }
-    if (tap_id_rp && DestroyRenderPass) { DestroyRenderPass(dev, tap_id_rp, nullptr); tap_id_rp = VK_NULL_HANDLE; }
-    if (tap_id_view && DestroyImageView) { DestroyImageView(dev, tap_id_view, nullptr); tap_id_view = VK_NULL_HANDLE; }
-    if (tap_id_img && DestroyImage) { DestroyImage(dev, tap_id_img, nullptr); tap_id_img = VK_NULL_HANDLE; }
-    if (tap_id_mem && FreeMemory) { FreeMemory(dev, tap_id_mem, nullptr); tap_id_mem = VK_NULL_HANDLE; }
-    if (tap_id_depth_view && DestroyImageView) { DestroyImageView(dev, tap_id_depth_view, nullptr); tap_id_depth_view = VK_NULL_HANDLE; }
-    if (tap_id_depth_img && DestroyImage) { DestroyImage(dev, tap_id_depth_img, nullptr); tap_id_depth_img = VK_NULL_HANDLE; }
-    if (tap_id_depth_mem && FreeMemory) { FreeMemory(dev, tap_id_depth_mem, nullptr); tap_id_depth_mem = VK_NULL_HANDLE; }
-
-    // Color ID target (R8G8B8A8_UNORM)
-    VkImageCreateInfo cci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
-        {w, h, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
-        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-        VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
-    if (CreateImage(dev, &cci, nullptr, &tap_id_img) != VK_SUCCESS) return false;
-    VkMemoryRequirements cmr{}; GetImageMemoryRequirements(dev, tap_id_img, &cmr);
-    VkMemoryAllocateInfo cmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, cmr.size,
-        find_mem_type(cmr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
-    if (AllocateMemory(dev, &cmai, nullptr, &tap_id_mem) != VK_SUCCESS) return false;
-    if (BindImageMemory(dev, tap_id_img, tap_id_mem, 0) != VK_SUCCESS) return false;
-    VkImageViewCreateInfo cvci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, tap_id_img,
-        VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-    if (CreateImageView(dev, &cvci, nullptr, &tap_id_view) != VK_SUCCESS) return false;
-
-    // Depth snapshot target (exact GBuffer depth format)
-    VkImageCreateInfo dci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, depth_fmt,
-        {w, h, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
-        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-        VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
-    if (CreateImage(dev, &dci, nullptr, &tap_id_depth_img) != VK_SUCCESS) return false;
-    VkMemoryRequirements dmr{}; GetImageMemoryRequirements(dev, tap_id_depth_img, &dmr);
-    VkMemoryAllocateInfo dmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, dmr.size,
-        find_mem_type(dmr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
-    if (AllocateMemory(dev, &dmai, nullptr, &tap_id_depth_mem) != VK_SUCCESS) return false;
-    if (BindImageMemory(dev, tap_id_depth_img, tap_id_depth_mem, 0) != VK_SUCCESS) return false;
-    VkImageViewCreateInfo dvci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, tap_id_depth_img,
-        VK_IMAGE_VIEW_TYPE_2D, depth_fmt, {}, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
-    if (CreateImageView(dev, &dvci, nullptr, &tap_id_depth_view) != VK_SUCCESS) return false;
-
-    if (need_legacy_rp) {
+    // Cache targets by (w, h, depth_fmt) and defer-destroy any evicted entry via DeferredDestroys.
+    // Immediate DestroyImage/FreeMemory here causes a GPU UAF when a larger GBuffer RP replaces a
+    // smaller candidate RP (e.g. 960x540 -> 1920x1080) inside the same unsubmitted command buffer,
+    // and also avoids per-frame create/destroy thrashing on multi-resolution traces.
+    auto ensure_legacy_rp_fb = [&](TapIdTarget& t) -> bool {
+        if (!need_legacy_rp || (t.rp && t.fb)) return true;
         VkAttachmentDescription atts[2]{};
         atts[0].format = VK_FORMAT_R8G8B8A8_UNORM;
         atts[0].samples = VK_SAMPLE_COUNT_1_BIT;
@@ -220,12 +186,99 @@ bool VkReplayEngine::ensure_tap_id_targets(uint32_t w, uint32_t h, VkFormat dept
         sub.pColorAttachments = &col_ref;
         sub.pDepthStencilAttachment = &dep_ref;
         VkRenderPassCreateInfo rpci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, 0, 2, atts, 1, &sub, 0, nullptr};
-        if (CreateRenderPass(dev, &rpci, nullptr, &tap_id_rp) != VK_SUCCESS) return false;
-        VkImageView fb_views[2] = {tap_id_view, tap_id_depth_view};
-        VkFramebufferCreateInfo fbci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, nullptr, 0, tap_id_rp, 2, fb_views, w, h, 1};
-        if (CreateFramebuffer(dev, &fbci, nullptr, &tap_id_fb) != VK_SUCCESS) return false;
+        if (!t.rp && CreateRenderPass(dev, &rpci, nullptr, &t.rp) != VK_SUCCESS) {
+            t.rp = VK_NULL_HANDLE;
+            return false;
+        }
+        VkImageView fb_views[2] = {t.view, t.depth_view};
+        VkFramebufferCreateInfo fbci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, nullptr, 0, t.rp, 2, fb_views, w, h, 1};
+        if (!t.fb && CreateFramebuffer(dev, &fbci, nullptr, &t.fb) != VK_SUCCESS) {
+            t.fb = VK_NULL_HANDLE;
+            return false;
+        }
+        return true;
+    };
+    auto select_target = [&](const TapIdTarget& t) {
+        tap_id_img = t.img; tap_id_mem = t.mem; tap_id_view = t.view;
+        tap_id_depth_img = t.depth_img; tap_id_depth_mem = t.depth_mem; tap_id_depth_view = t.depth_view;
+        tap_id_rp = t.rp; tap_id_fb = t.fb;
+        tap_id_w = t.w; tap_id_h = t.h; tap_id_depth_fmt = t.depth_fmt;
+    };
+    for (size_t i = 0; i < tap_id_target_cache.size(); ++i) {
+        if (tap_id_target_cache[i].w == w && tap_id_target_cache[i].h == h &&
+            tap_id_target_cache[i].depth_fmt == depth_fmt) {
+            if (!ensure_legacy_rp_fb(tap_id_target_cache[i])) return false;
+            if (i + 1u < tap_id_target_cache.size()) {
+                TapIdTarget found = tap_id_target_cache[i];
+                tap_id_target_cache.erase(tap_id_target_cache.begin() + (ptrdiff_t)i);
+                tap_id_target_cache.push_back(found);
+            }
+            select_target(tap_id_target_cache.back());
+            return true;
+        }
     }
-    tap_id_w = w; tap_id_h = h; tap_id_depth_fmt = depth_fmt;
+
+    TapIdTarget t{};
+    t.w = w; t.h = h; t.depth_fmt = depth_fmt;
+    auto destroy_unused = [&]() {
+        if (t.fb && DestroyFramebuffer) DestroyFramebuffer(dev, t.fb, nullptr);
+        if (t.rp && DestroyRenderPass) DestroyRenderPass(dev, t.rp, nullptr);
+        if (t.view && DestroyImageView) DestroyImageView(dev, t.view, nullptr);
+        if (t.img && DestroyImage) DestroyImage(dev, t.img, nullptr);
+        if (t.mem && FreeMemory) FreeMemory(dev, t.mem, nullptr);
+        if (t.depth_view && DestroyImageView) DestroyImageView(dev, t.depth_view, nullptr);
+        if (t.depth_img && DestroyImage) DestroyImage(dev, t.depth_img, nullptr);
+        if (t.depth_mem && FreeMemory) FreeMemory(dev, t.depth_mem, nullptr);
+    };
+
+    // Color ID target (R8G8B8A8_UNORM)
+    VkImageCreateInfo cci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+        {w, h, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+    if (CreateImage(dev, &cci, nullptr, &t.img) != VK_SUCCESS) { destroy_unused(); return false; }
+    VkMemoryRequirements cmr{}; GetImageMemoryRequirements(dev, t.img, &cmr);
+    VkMemoryAllocateInfo cmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, cmr.size,
+        find_mem_type(cmr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+    if (AllocateMemory(dev, &cmai, nullptr, &t.mem) != VK_SUCCESS ||
+        BindImageMemory(dev, t.img, t.mem, 0) != VK_SUCCESS) { destroy_unused(); return false; }
+    VkImageViewCreateInfo cvci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, t.img,
+        VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    if (CreateImageView(dev, &cvci, nullptr, &t.view) != VK_SUCCESS) { destroy_unused(); return false; }
+
+    // Depth snapshot target (exact GBuffer depth format)
+    VkImageCreateInfo dci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, depth_fmt,
+        {w, h, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+    if (CreateImage(dev, &dci, nullptr, &t.depth_img) != VK_SUCCESS) { destroy_unused(); return false; }
+    VkMemoryRequirements dmr{}; GetImageMemoryRequirements(dev, t.depth_img, &dmr);
+    VkMemoryAllocateInfo dmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, dmr.size,
+        find_mem_type(dmr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+    if (AllocateMemory(dev, &dmai, nullptr, &t.depth_mem) != VK_SUCCESS ||
+        BindImageMemory(dev, t.depth_img, t.depth_mem, 0) != VK_SUCCESS) { destroy_unused(); return false; }
+    VkImageViewCreateInfo dvci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, t.depth_img,
+        VK_IMAGE_VIEW_TYPE_2D, depth_fmt, {}, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
+    if (CreateImageView(dev, &dvci, nullptr, &t.depth_view) != VK_SUCCESS) { destroy_unused(); return false; }
+
+    if (!ensure_legacy_rp_fb(t)) { destroy_unused(); return false; }
+
+    constexpr size_t kMaxTapIdTargets = 16u;
+    if (tap_id_target_cache.size() >= kMaxTapIdTargets) {
+        const TapIdTarget evicted = tap_id_target_cache.front();
+        tap_id_target_cache.erase(tap_id_target_cache.begin());
+        auto& dd = slots[cur_slot].destroys;
+        if (evicted.fb) dd.fbs.push_back(evicted.fb);
+        if (evicted.rp) dd.rpasses.push_back(evicted.rp);
+        if (evicted.view) dd.iviews.push_back(evicted.view);
+        if (evicted.img) dd.imgs.push_back(evicted.img);
+        if (evicted.mem) dd.mems.push_back({evicted.mem, false});
+        if (evicted.depth_view) dd.iviews.push_back(evicted.depth_view);
+        if (evicted.depth_img) dd.imgs.push_back(evicted.depth_img);
+        if (evicted.depth_mem) dd.mems.push_back({evicted.depth_mem, false});
+    }
+    tap_id_target_cache.push_back(t);
+    select_target(tap_id_target_cache.back());
     return true;
 }
 
@@ -457,13 +510,16 @@ bool VkReplayEngine::ensure_tap_inline_asset_targets(uint32_t w, uint32_t h) {
         if (!flush_all_pending_tap_epochs()) return false;
         if (any_epoch_busy()) return false;
     }
-    auto destroy_pair = [&](VkImage& img, VkDeviceMemory& mem, VkImageView& view) {
-        if (view && DestroyImageView) { DestroyImageView(dev, view, nullptr); view = VK_NULL_HANDLE; }
-        if (img && DestroyImage) { DestroyImage(dev, img, nullptr); img = VK_NULL_HANDLE; }
-        if (mem && FreeMemory) { FreeMemory(dev, mem, nullptr); mem = VK_NULL_HANDLE; }
+    // Defer destruction of prior Asset-MRT targets so an unsubmitted or still-retiring CB cannot UAF them.
+    auto defer_pair = [&](VkImage& img, VkDeviceMemory& mem, VkImageView& view) {
+        auto& dd = slots[cur_slot].destroys;
+        if (view) { dd.iviews.push_back(view); view = VK_NULL_HANDLE; }
+        if (img) { dd.imgs.push_back(img); img = VK_NULL_HANDLE; }
+        if (mem) { dd.mems.push_back({mem, false}); mem = VK_NULL_HANDLE; }
     };
-    destroy_pair(tap_asset_img, tap_asset_mem, tap_asset_view);
-    destroy_pair(tap_asset_draw_img, tap_asset_draw_mem, tap_asset_draw_view);
+    defer_pair(tap_asset_img, tap_asset_mem, tap_asset_view);
+    defer_pair(tap_asset_draw_img, tap_asset_draw_mem, tap_asset_draw_view);
+    tap_asset_w = 0; tap_asset_h = 0;
     auto make_target = [&](VkFormat fmt, VkImage& img, VkDeviceMemory& mem, VkImageView& view) -> bool {
         VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         ici.imageType = VK_IMAGE_TYPE_2D;

@@ -79,6 +79,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         std::vector<VkPipeline> pipes;
         std::vector<VkDescriptorSetLayout> dsls;
         std::vector<VkFramebuffer> fbs;
+        std::vector<VkRenderPass> rpasses;
         std::vector<VkQueryPool> qpools;
         std::vector<VkSemaphore> sems;
         std::vector<std::pair<VkDeviceMemory, bool>> mems; // (mem, was_mapped)
@@ -90,7 +91,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
 #endif
         bool empty() const {
             return bufs.empty() && imgs.empty() && iviews.empty() && bviews.empty() && samps.empty() &&
-                   pipes.empty() && dsls.empty() && fbs.empty() && qpools.empty() && sems.empty() && mems.empty()
+                   pipes.empty() && dsls.empty() && fbs.empty() && rpasses.empty() && qpools.empty() && sems.empty() && mems.empty()
 #ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
                    && asses.empty()
 #endif
@@ -630,6 +631,19 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     VkFramebuffer tap_id_fb = VK_NULL_HANDLE;
     uint32_t tap_id_w = 0, tap_id_h = 0;
     VkFormat tap_id_depth_fmt = VK_FORMAT_UNDEFINED;
+    struct TapIdTarget {
+        uint32_t w = 0, h = 0;
+        VkFormat depth_fmt = VK_FORMAT_UNDEFINED;
+        VkImage img = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        VkImage depth_img = VK_NULL_HANDLE;
+        VkDeviceMemory depth_mem = VK_NULL_HANDLE;
+        VkImageView depth_view = VK_NULL_HANDLE;
+        VkRenderPass rp = VK_NULL_HANDLE;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+    };
+    std::vector<TapIdTarget> tap_id_target_cache;
     std::unordered_map<uint64_t, VkPipeline> tap_id_pipes;
     std::unordered_map<uint64_t, std::vector<uint64_t>> tap_id_pipe_keys_by_oid;
 
