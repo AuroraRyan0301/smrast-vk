@@ -358,7 +358,25 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     };
     ReadbackSlot rb_ring[2]{};
     uint32_t rb_ring_idx = 0u; // alternates 1, 0, 1, 0... on each Tap rotate_readback_slot()
-    ReadbackSlot present_rb{}; // dedicated present PPM readback slot (isolated from asset Tap ring; N01)
+    static constexpr uint32_t kPresentRbSlots = 3u;
+    ReadbackSlot present_rb_ring[kPresentRbSlots]{}; // dedicated present PPM ring (isolated from asset Tap ring; N01)
+    struct PendingPresentReadback {
+        bool pending = false;
+        bool faulted = false;
+        bool log_frame = false;
+        uint64_t fid = 0ull;
+        uint64_t wait_sem_val = 0ull;
+        uint32_t w = 0u, h = 0u;
+        VkFormat fmt = VK_FORMAT_UNDEFINED;
+        size_t bpp = 4u;
+        size_t bytes = 0u;
+        std::string out_path;
+    };
+    PendingPresentReadback present_pending[kPresentRbSlots]{};
+    uint32_t present_rb_idx = 0u;
+    uint64_t last_present_fid = UINT64_MAX;
+    uint64_t last_present_sem_val = 0ull;
+    uint64_t last_present_waited_val = 0ull;
     smrast::tap::AsyncTapWriter tap_writer;
     VkBuffer rb_buf = VK_NULL_HANDLE;
     VkDeviceMemory rb_mem = VK_NULL_HANDLE;
@@ -1292,7 +1310,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
 
     bool ensure_slot_buf(ReadbackSlot& s, VkDeviceSize bytes);
 
-    bool ensure_present_readback(VkDeviceSize bytes);
+    bool ensure_present_readback(uint32_t slot, VkDeviceSize bytes);
 
     bool rotate_readback_slot();
 
@@ -1396,7 +1414,11 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
                          const std::vector<const std::vector<uint8_t>*>& cb_blobs,
                          const std::vector<SmClSemOpV2>& sigs);
 
-    bool dump_present_ppm(uint64_t rec_img, uint32_t w, uint32_t h, VkFormat fmt, const std::string& out_path, double& out_mean);
+    bool dump_present_ppm(uint64_t rec_img, uint32_t w, uint32_t h, VkFormat fmt,
+                          const std::string& out_path, double& out_mean,
+                          bool sync_wait = true, uint64_t fid = 0ull, bool log_frame = false);
+    bool harvest_pending_present_readback(uint32_t slot, double* opt_out_mean = nullptr);
+    bool flush_all_pending_present_readbacks();
 
     bool harvest_pending_tap_epoch(uint32_t slot);
 

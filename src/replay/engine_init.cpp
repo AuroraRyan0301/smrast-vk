@@ -314,7 +314,7 @@ void VkReplayEngine::dump_asset_catalog_if_needed() const {
 }
 
 bool VkReplayEngine::init(const std::string& icd_path, uint32_t gpu_index, const std::string& calllog_dir) {
-    tap_writer.start();
+    tap_writer.start(1024ull << 20, /*num_workers=*/0u);
     if (!init_device(icd_path, gpu_index, calllog_dir)) return false;
     if (CreateSemaphore) {
         VkSemaphoreTypeCreateInfo stci{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};

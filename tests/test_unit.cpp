@@ -3776,6 +3776,50 @@ TEST_CASE("AsyncTapWriter Bounded Atomic I/O & GPU Reduction Shader Validation (
         rmdir(td);
     }
 
+    SUBCASE("Tap JSON/JSONL format helpers match file writers byte-for-byte") {
+        char tmpl[] = "/tmp/smrast_fmt_ut_XXXXXX";
+        char* td = mkdtemp(tmpl);
+        REQUIRE(td != nullptr);
+        const std::string dir(td);
+        auto read_all = [](const std::string& p) -> std::string {
+            FILE* f = std::fopen(p.c_str(), "rb");
+            if (!f) return "";
+            std::fseek(f, 0, SEEK_END);
+            const long sz = std::ftell(f);
+            std::fseek(f, 0, SEEK_SET);
+            std::string s(static_cast<size_t>(sz), '\0');
+            if (sz > 0) CHECK_EQ(std::fread(s.data(), 1u, s.size(), f), s.size());
+            std::fclose(f);
+            return s;
+        };
+
+        std::vector<SmReplayTapRpLog> rps(1u);
+        rps[0].rp_idx = 2u; rps[0].width = 1920u; rps[0].height = 1080u;
+        rps[0].color_count = 2u; rps[0].color_fmts[0] = 37u; rps[0].color_fmts[1] = 64u;
+        rps[0].uniq_fs = {0xCAFEBABEull};
+        const std::string pm_p = dir + "/pm.json";
+        REQUIRE(sm_replay_tap_write_pass_map_json(pm_p, 42u, rps, 5u, 1048576u));
+        CHECK_EQ(read_all(pm_p), sm_replay_tap_format_pass_map_json(42u, rps, 5u, 1048576u));
+
+        uint32_t nv[SM_REPLAY_TAP_MAX_MRT]{}, vv[SM_REPLAY_TAP_MAX_MRT]{}, cf[SM_REPLAY_TAP_MAX_MRT]{};
+        nv[1] = 12u; cf[0] = 37u; cf[1] = 64u;
+        const std::string gm_p = dir + "/gm.json";
+        REQUIRE(sm_replay_tap_write_gbuf_meta_json(gm_p, 42u, 1, nv, vv, 2u, cf, 2u, 1920u, 1080u));
+        CHECK_EQ(read_all(gm_p), sm_replay_tap_format_gbuf_meta_json(42u, 1, nv, vv, 2u, cf, 2u, 1920u, 1080u));
+
+        std::vector<SmReplayTapDrawMeta> draws(1u);
+        draws[0].draw_id = 7u; draws[0].rp_idx = 2u; draws[0].ib_slice_hash = 0x1234ull;
+        const std::string dl_p = dir + "/draws.jsonl";
+        REQUIRE(sm_replay_tap_write_draws_jsonl(dl_p, draws, nullptr));
+        CHECK_EQ(read_all(dl_p), sm_replay_tap_format_draws_jsonl(draws, nullptr));
+        CHECK(sm_replay_tap_preview_format_supported(37u, 0u));
+        CHECK(sm_replay_tap_preview_format_supported(129u, SM_REPLAY_TAP_ATT_DEPTH));
+        CHECK_FALSE(sm_replay_tap_preview_format_supported(13u, 4u)); // R8_UINT color attachment
+
+        std::remove(pm_p.c_str()); std::remove(gm_p.c_str()); std::remove(dl_p.c_str());
+        rmdir(td);
+    }
+
     SUBCASE("GPU unique-asset reduction compute shader compiles and passes Khronos spirv-val") {
         const bool have_tools =
             (std::system("command -v glslangValidator >/dev/null 2>&1 && command -v spirv-val >/dev/null 2>&1") == 0);

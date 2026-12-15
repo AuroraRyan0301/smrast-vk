@@ -486,13 +486,10 @@ while (!pending_v2_order.empty() && pending_v2_commits.find(pending_v2_order.fro
             char opath[512];
             snprintf(opath, sizeof(opath), "%s/replay_f%06llu.ppm", render_out.c_str(), (unsigned long long)fid);
             double mean = 0.0;
-            if (dump_present_ppm(iid, w, h, (VkFormat)fmt, opath, mean)) {
+            const bool want_log = (rendered_cnt < 10u || ((rendered_cnt + 1u) % 15u) == 0u ||
+                                   (dump_set && !dump_set->empty()));
+            if (dump_present_ppm(iid, w, h, (VkFormat)fmt, opath, mean, /*sync_wait=*/false, fid, want_log)) {
                 rendered_cnt++;
-                if (rendered_cnt <= 10 || (rendered_cnt % 15) == 0 || (dump_set && !dump_set->empty())) {
-                    printf("[smrast_replay --render] Frame %llu -> %s (%ux%u, mean=%.2f)\n",
-                           (unsigned long long)fid, opath, w, h, mean);
-                    fflush(stdout);
-                }
             }
             if (__builtin_expect(tap_frame.active && tap_frame.fid == fid, 0)) {
                 tap_finish_frame(fid, iid, w, h, (VkFormat)fmt, render_out);

@@ -190,11 +190,17 @@ void sm_replay_tap_build_locked_mask(
 bool sm_replay_tap_write_bin(const std::string& path,
                              const SmReplayTapFileHeader& hdr,
                              const void* payload, size_t bytes);
+std::string sm_replay_tap_format_pass_map_json(uint64_t frame_id,
+                                               const std::vector<SmReplayTapRpLog>& rps,
+                                               size_t copy_count,
+                                               size_t staging_bytes);
 bool sm_replay_tap_write_pass_map_json(const std::string& path,
                                        uint64_t frame_id,
                                        const std::vector<SmReplayTapRpLog>& rps,
                                        size_t copy_count,
                                        size_t staging_bytes);
+std::string sm_replay_tap_format_draws_jsonl(const std::vector<SmReplayTapDrawMeta>& draws,
+                                             const SmAssetIndex* opt_assets = nullptr);
 bool sm_replay_tap_write_draws_jsonl(const std::string& path,
                                      const std::vector<SmReplayTapDrawMeta>& draws,
                                      const SmAssetIndex* opt_assets = nullptr);
@@ -205,6 +211,15 @@ bool sm_replay_tap_write_stable_id_ppm(const std::string& path,
 bool sm_replay_tap_write_entity_ppm(const std::string& path,
                                     uint32_t width, uint32_t height,
                                     const uint64_t* entity_uids);
+std::string sm_replay_tap_format_gbuf_meta_json(uint64_t frame_id,
+                                                int32_t normal_att,
+                                                const uint32_t normal_votes[SM_REPLAY_TAP_MAX_MRT],
+                                                const uint32_t vel_votes[SM_REPLAY_TAP_MAX_MRT],
+                                                uint32_t color_count,
+                                                const uint32_t color_fmts[SM_REPLAY_TAP_MAX_MRT],
+                                                uint32_t primary_rp = UINT32_MAX,
+                                                uint32_t width = 0u,
+                                                uint32_t height = 0u);
 bool sm_replay_tap_write_gbuf_meta_json(const std::string& path,
                                         uint64_t frame_id,
                                         int32_t normal_att,
@@ -215,6 +230,7 @@ bool sm_replay_tap_write_gbuf_meta_json(const std::string& path,
                                         uint32_t primary_rp = UINT32_MAX,
                                         uint32_t width = 0u,
                                         uint32_t height = 0u);
+bool sm_replay_tap_preview_format_supported(uint32_t vk_format, uint32_t att_idx) noexcept;
 bool sm_replay_tap_write_preview_ppm(const std::string& path,
                                      uint32_t width, uint32_t height,
                                      uint32_t vk_format, uint32_t att_idx,

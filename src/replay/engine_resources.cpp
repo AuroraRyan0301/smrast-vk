@@ -379,8 +379,10 @@ bool VkReplayEngine::ensure_slot_buf(ReadbackSlot& s, VkDeviceSize bytes) {
     return true;
 }
 
-bool VkReplayEngine::ensure_present_readback(VkDeviceSize bytes) {
-    return ensure_slot_buf(present_rb, bytes);
+bool VkReplayEngine::ensure_present_readback(uint32_t slot, VkDeviceSize bytes) {
+    if (slot >= kPresentRbSlots || present_pending[slot].faulted) return false;
+    if (present_pending[slot].pending && !harvest_pending_present_readback(slot)) return false;
+    return ensure_slot_buf(present_rb_ring[slot], bytes);
 }
 
 bool VkReplayEngine::rotate_readback_slot() {

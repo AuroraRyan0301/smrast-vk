@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <climits>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -424,40 +425,76 @@ bool sm_replay_tap_write_bin(const std::string& path,
     return ok;
 }
 
+static void append_fmt(std::string& out, const char* fmt, ...) {
+    char stack_buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    va_list ap2;
+    va_copy(ap2, ap);
+    const int n = std::vsnprintf(stack_buf, sizeof(stack_buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0) {
+        va_end(ap2);
+        return;
+    }
+    if (static_cast<size_t>(n) < sizeof(stack_buf)) {
+        out.append(stack_buf, static_cast<size_t>(n));
+    } else {
+        std::string tmp(static_cast<size_t>(n) + 1u, '\0');
+        std::vsnprintf(tmp.data(), tmp.size(), fmt, ap2);
+        out.append(tmp.data(), static_cast<size_t>(n));
+    }
+    va_end(ap2);
+}
+
+static bool write_text_file(const std::string& path, const std::string& body) {
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) return false;
+    bool ok = body.empty() || (fwrite(body.data(), 1u, body.size(), f) == body.size());
+    if (fclose(f) != 0) ok = false;
+    return ok;
+}
+
+std::string sm_replay_tap_format_pass_map_json(uint64_t frame_id,
+                                               const std::vector<SmReplayTapRpLog>& rps,
+                                               size_t copy_count,
+                                               size_t staging_bytes) {
+    std::string out;
+    out.reserve(rps.size() * 256u + 128u);
+    append_fmt(out, "{\"frame_id\":%llu,\"rp_count\":%zu,\"copies\":%zu,\"staging_mb\":%.2f,\"rps\":[\n",
+               static_cast<unsigned long long>(frame_id), rps.size(), copy_count,
+               static_cast<double>(staging_bytes) / (1024.0 * 1024.0));
+    for (size_t i = 0; i < rps.size(); ++i) {
+        const auto& r = rps[i];
+        append_fmt(out, "  {\"rp\":%u,\"w\":%u,\"h\":%u,\"cc\":%u,\"dyn\":%d,\"draws\":%u,\"mesh_draws\":%u,\"verts\":%llu,"
+                        "\"blend\":%d,\"dwrite\":%d,\"dfmt\":%u,"
+                        "\"first_vs\":\"%016llx\",\"first_fs\":\"%016llx\","
+                        "\"last_vs\":\"%016llx\",\"last_fs\":\"%016llx\",\"cfmts\":[",
+                   r.rp_idx, r.width, r.height, r.color_count, static_cast<int>(r.is_dynamic),
+                   r.draw_count, r.mesh_draw_count, static_cast<unsigned long long>(r.vert_count),
+                   static_cast<int>(r.any_blend), static_cast<int>(r.any_depth_write), r.depth_fmt,
+                   static_cast<unsigned long long>(r.first_vs), static_cast<unsigned long long>(r.first_fs),
+                   static_cast<unsigned long long>(r.last_vs), static_cast<unsigned long long>(r.last_fs));
+        for (uint32_t c = 0; c < r.color_count && c < SM_REPLAY_TAP_MAX_MRT; ++c)
+            append_fmt(out, "%s%u", c ? "," : "", r.color_fmts[c]);
+        out.append("],\"cswap\":[");
+        for (uint32_t c = 0; c < r.color_count && c < SM_REPLAY_TAP_MAX_MRT; ++c)
+            append_fmt(out, "%s%d", c ? "," : "", static_cast<int>(r.color_swapchain[c]));
+        out.append("],\"uniq_fs\":[");
+        for (size_t u = 0; u < r.uniq_fs.size(); ++u)
+            append_fmt(out, "%s\"%016llx\"", u ? "," : "", static_cast<unsigned long long>(r.uniq_fs[u]));
+        append_fmt(out, "]}%s\n", (i + 1 < rps.size()) ? "," : "");
+    }
+    out.append("]}\n");
+    return out;
+}
+
 bool sm_replay_tap_write_pass_map_json(const std::string& path,
                                        uint64_t frame_id,
                                        const std::vector<SmReplayTapRpLog>& rps,
                                        size_t copy_count,
                                        size_t staging_bytes) {
-    FILE* jf = fopen(path.c_str(), "w");
-    if (!jf) return false;
-    fprintf(jf, "{\"frame_id\":%llu,\"rp_count\":%zu,\"copies\":%zu,\"staging_mb\":%.2f,\"rps\":[\n",
-            static_cast<unsigned long long>(frame_id), rps.size(), copy_count,
-            static_cast<double>(staging_bytes) / (1024.0 * 1024.0));
-    for (size_t i = 0; i < rps.size(); ++i) {
-        const auto& r = rps[i];
-        fprintf(jf, "  {\"rp\":%u,\"w\":%u,\"h\":%u,\"cc\":%u,\"dyn\":%d,\"draws\":%u,\"mesh_draws\":%u,\"verts\":%llu,"
-                    "\"blend\":%d,\"dwrite\":%d,\"dfmt\":%u,"
-                    "\"first_vs\":\"%016llx\",\"first_fs\":\"%016llx\","
-                    "\"last_vs\":\"%016llx\",\"last_fs\":\"%016llx\",\"cfmts\":[",
-                r.rp_idx, r.width, r.height, r.color_count, static_cast<int>(r.is_dynamic),
-                r.draw_count, r.mesh_draw_count, static_cast<unsigned long long>(r.vert_count),
-                static_cast<int>(r.any_blend), static_cast<int>(r.any_depth_write), r.depth_fmt,
-                static_cast<unsigned long long>(r.first_vs), static_cast<unsigned long long>(r.first_fs),
-                static_cast<unsigned long long>(r.last_vs), static_cast<unsigned long long>(r.last_fs));
-        for (uint32_t c = 0; c < r.color_count && c < SM_REPLAY_TAP_MAX_MRT; ++c)
-            fprintf(jf, "%s%u", c ? "," : "", r.color_fmts[c]);
-        fprintf(jf, "],\"cswap\":[");
-        for (uint32_t c = 0; c < r.color_count && c < SM_REPLAY_TAP_MAX_MRT; ++c)
-            fprintf(jf, "%s%d", c ? "," : "", static_cast<int>(r.color_swapchain[c]));
-        fprintf(jf, "],\"uniq_fs\":[");
-        for (size_t u = 0; u < r.uniq_fs.size(); ++u)
-            fprintf(jf, "%s\"%016llx\"", u ? "," : "", static_cast<unsigned long long>(r.uniq_fs[u]));
-        fprintf(jf, "]}%s\n", (i + 1 < rps.size()) ? "," : "");
-    }
-    fprintf(jf, "]}\n");
-    fclose(jf);
-    return true;
+    return write_text_file(path, sm_replay_tap_format_pass_map_json(frame_id, rps, copy_count, staging_bytes));
 }
 
 void sm_replay_tap_build_locked_mask(
@@ -489,51 +526,55 @@ void sm_replay_tap_build_locked_mask(
     }
 }
 
-static void write_json_escaped(FILE* f, const std::string& s) {
-    fputc('"', f);
+static void append_json_escaped(std::string& out, const std::string& s) {
+    out.push_back('"');
     for (unsigned char c : s) {
-        if (c == '"' || c == '\\') { fputc('\\', f); fputc(c, f); }
-        else if (c < 0x20u) fprintf(f, "\\u%04x", c);
-        else fputc(c, f);
+        if (c == '"' || c == '\\') { out.push_back('\\'); out.push_back(static_cast<char>(c)); }
+        else if (c < 0x20u) append_fmt(out, "\\u%04x", c);
+        else out.push_back(static_cast<char>(c));
     }
-    fputc('"', f);
+    out.push_back('"');
+}
+
+std::string sm_replay_tap_format_draws_jsonl(const std::vector<SmReplayTapDrawMeta>& draws,
+                                             const SmAssetIndex* opt_assets) {
+    std::string out;
+    out.reserve(draws.size() * 256u);
+    for (const auto& d : draws) {
+        const uint64_t sk = sm_replay_tap_stable_instance_key(d);
+        append_fmt(out, "{\"id\":%u,\"rp\":%u,\"pipe\":\"%016llx\",\"vs\":\"%016llx\",\"fs\":\"%016llx\","
+                        "\"idx\":%u,\"cnt\":%u,\"inst\":%u,\"vb0\":\"%016llx\",\"ib\":\"%016llx\",\"ind\":\"%016llx\","
+                        "\"pc\":\"%016llx\",\"ind_geo\":\"%016llx\",\"stable_id\":\"%016llx\"",
+                   d.draw_id, d.rp_idx, static_cast<unsigned long long>(d.pipe_id),
+                   static_cast<unsigned long long>(d.vs_hash), static_cast<unsigned long long>(d.fs_hash),
+                   static_cast<unsigned>(d.indexed), d.cnt, d.inst,
+                   static_cast<unsigned long long>(d.vb0_key),
+                   static_cast<unsigned long long>(d.ib_key),
+                   static_cast<unsigned long long>(d.ind_key),
+                   static_cast<unsigned long long>(d.pc_hash),
+                   static_cast<unsigned long long>(d.ind_geo_key),
+                   static_cast<unsigned long long>(sk));
+        if (d.ib_slice_hash != 0ull) {
+            append_fmt(out, ",\"ib_hash\":\"%016llx\"", static_cast<unsigned long long>(d.ib_slice_hash));
+        }
+        if (d.asset_id != 0u) {
+            append_fmt(out, ",\"asset_id\":%u", d.asset_id);
+            if (opt_assets) {
+                if (const SmAssetEntry* ae = opt_assets->get(d.asset_id)) {
+                    out.append(",\"asset_path\":"); append_json_escaped(out, ae->path);
+                    out.append(",\"asset_group\":"); append_json_escaped(out, ae->group);
+                }
+            }
+        }
+        out.append("}\n");
+    }
+    return out;
 }
 
 bool sm_replay_tap_write_draws_jsonl(const std::string& path,
                                      const std::vector<SmReplayTapDrawMeta>& draws,
                                      const SmAssetIndex* opt_assets) {
-    FILE* df = fopen(path.c_str(), "w");
-    if (!df) return false;
-    for (const auto& d : draws) {
-        const uint64_t sk = sm_replay_tap_stable_instance_key(d);
-        fprintf(df, "{\"id\":%u,\"rp\":%u,\"pipe\":\"%016llx\",\"vs\":\"%016llx\",\"fs\":\"%016llx\","
-                    "\"idx\":%u,\"cnt\":%u,\"inst\":%u,\"vb0\":\"%016llx\",\"ib\":\"%016llx\",\"ind\":\"%016llx\","
-                    "\"pc\":\"%016llx\",\"ind_geo\":\"%016llx\",\"stable_id\":\"%016llx\"",
-                d.draw_id, d.rp_idx, static_cast<unsigned long long>(d.pipe_id),
-                static_cast<unsigned long long>(d.vs_hash), static_cast<unsigned long long>(d.fs_hash),
-                static_cast<unsigned>(d.indexed), d.cnt, d.inst,
-                static_cast<unsigned long long>(d.vb0_key),
-                static_cast<unsigned long long>(d.ib_key),
-                static_cast<unsigned long long>(d.ind_key),
-                static_cast<unsigned long long>(d.pc_hash),
-                static_cast<unsigned long long>(d.ind_geo_key),
-                static_cast<unsigned long long>(sk));
-        if (d.ib_slice_hash != 0ull) {
-            fprintf(df, ",\"ib_hash\":\"%016llx\"", static_cast<unsigned long long>(d.ib_slice_hash));
-        }
-        if (d.asset_id != 0u) {
-            fprintf(df, ",\"asset_id\":%u", d.asset_id);
-            if (opt_assets) {
-                if (const SmAssetEntry* ae = opt_assets->get(d.asset_id)) {
-                    fputs(",\"asset_path\":", df); write_json_escaped(df, ae->path);
-                    fputs(",\"asset_group\":", df); write_json_escaped(df, ae->group);
-                }
-            }
-        }
-        fputs("}\n", df);
-    }
-    fclose(df);
-    return true;
+    return write_text_file(path, sm_replay_tap_format_draws_jsonl(draws, opt_assets));
 }
 
 bool sm_replay_tap_write_stable_id_ppm(const std::string& path,
@@ -605,6 +646,34 @@ bool sm_replay_tap_write_entity_ppm(const std::string& path,
     return true;
 }
 
+std::string sm_replay_tap_format_gbuf_meta_json(uint64_t frame_id,
+                                                int32_t normal_att,
+                                                const uint32_t normal_votes[SM_REPLAY_TAP_MAX_MRT],
+                                                const uint32_t vel_votes[SM_REPLAY_TAP_MAX_MRT],
+                                                uint32_t color_count,
+                                                const uint32_t color_fmts[SM_REPLAY_TAP_MAX_MRT],
+                                                uint32_t primary_rp,
+                                                uint32_t width,
+                                                uint32_t height) {
+    std::string out;
+    out.reserve(256u);
+    append_fmt(out, "{\"frame_id\":%llu,", static_cast<unsigned long long>(frame_id));
+    if (primary_rp != UINT32_MAX && width > 0u && height > 0u) {
+        append_fmt(out, "\"rp_idx\":%u,\"width\":%u,\"height\":%u,", primary_rp, width, height);
+    }
+    append_fmt(out, "\"normal_att\":%d,\"color_count\":%u,\"color_fmts\":[", normal_att, color_count);
+    for (uint32_t i = 0; i < color_count && i < SM_REPLAY_TAP_MAX_MRT; ++i)
+        append_fmt(out, "%s%u", i ? "," : "", color_fmts[i]);
+    out.append("],\"normal_votes\":[");
+    for (uint32_t i = 0; i < SM_REPLAY_TAP_MAX_MRT; ++i)
+        append_fmt(out, "%s%u", i ? "," : "", normal_votes[i]);
+    out.append("],\"packed_velocity_votes\":[");
+    for (uint32_t i = 0; i < SM_REPLAY_TAP_MAX_MRT; ++i)
+        append_fmt(out, "%s%u", i ? "," : "", vel_votes[i]);
+    out.append("]}\n");
+    return out;
+}
+
 bool sm_replay_tap_write_gbuf_meta_json(const std::string& path,
                                         uint64_t frame_id,
                                         int32_t normal_att,
@@ -615,24 +684,8 @@ bool sm_replay_tap_write_gbuf_meta_json(const std::string& path,
                                         uint32_t primary_rp,
                                         uint32_t width,
                                         uint32_t height) {
-    FILE* f = fopen(path.c_str(), "w");
-    if (!f) return false;
-    fprintf(f, "{\"frame_id\":%llu,", static_cast<unsigned long long>(frame_id));
-    if (primary_rp != UINT32_MAX && width > 0u && height > 0u) {
-        fprintf(f, "\"rp_idx\":%u,\"width\":%u,\"height\":%u,", primary_rp, width, height);
-    }
-    fprintf(f, "\"normal_att\":%d,\"color_count\":%u,\"color_fmts\":[", normal_att, color_count);
-    for (uint32_t i = 0; i < color_count && i < SM_REPLAY_TAP_MAX_MRT; ++i)
-        fprintf(f, "%s%u", i ? "," : "", color_fmts[i]);
-    fprintf(f, "],\"normal_votes\":[");
-    for (uint32_t i = 0; i < SM_REPLAY_TAP_MAX_MRT; ++i)
-        fprintf(f, "%s%u", i ? "," : "", normal_votes[i]);
-    fprintf(f, "],\"packed_velocity_votes\":[");
-    for (uint32_t i = 0; i < SM_REPLAY_TAP_MAX_MRT; ++i)
-        fprintf(f, "%s%u", i ? "," : "", vel_votes[i]);
-    fprintf(f, "]}\n");
-    fclose(f);
-    return true;
+    return write_text_file(path, sm_replay_tap_format_gbuf_meta_json(
+        frame_id, normal_att, normal_votes, vel_votes, color_count, color_fmts, primary_rp, width, height));
 }
 
 SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
@@ -1015,6 +1068,17 @@ bool sm_replay_tap_write_asset_prov_ppm(const std::string& path,
     fwrite(rgb.data(), 1, rgb.size(), f);
     fclose(f);
     return true;
+}
+
+bool sm_replay_tap_preview_format_supported(uint32_t vk_format, uint32_t att_idx) noexcept {
+    if (att_idx == SM_REPLAY_TAP_ATT_MASK || att_idx == SM_REPLAY_TAP_ATT_DRAWID || att_idx == SM_REPLAY_TAP_ATT_DEPTH) {
+        return true;
+    }
+    return vk_format == kFmtR8G8B8A8Unorm || vk_format == kFmtR8G8B8A8Srgb ||
+           vk_format == kFmtB8G8R8A8Unorm || vk_format == kFmtB8G8R8A8Srgb ||
+           vk_format == kFmtA2B10G10R10Unorm || vk_format == kFmtB10G11R11Ufloat ||
+           vk_format == kFmtR16G16B16A16Sfloat || vk_format == kFmtR16G16Sfloat ||
+           vk_format == kFmtR32Sfloat;
 }
 
 bool sm_replay_tap_write_preview_ppm(const std::string& path,

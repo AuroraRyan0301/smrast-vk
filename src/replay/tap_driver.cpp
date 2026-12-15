@@ -1192,6 +1192,7 @@ bool VkReplayEngine::flush_all_pending_tap_epochs() {
         if (!harvest_pending_tap_epoch(0u)) ok = false;
         if (!harvest_pending_tap_epoch(1u)) ok = false;
     }
+    if (!flush_all_pending_present_readbacks()) ok = false;
     return ok;
 }
 
@@ -1335,16 +1336,8 @@ bool VkReplayEngine::tap_run_id_pass_and_roi(const std::string& tap_dir, std::ve
            (unsigned long long)tap_frame.id_pipes_ok, (unsigned long long)tap_frame.id_pipes_fail,
            tap_id_w, tap_id_h, (int)tap_id_depth_fmt);
     fflush(stdout);
-    if (ci > 0) {
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.commandBufferCount = (uint32_t)ci;
-        si.pCommandBuffers = id_cbs.data();
-        QueueSubmit(q_slots[0], 1, &si, VK_NULL_HANDLE);
-        QueueWaitIdle(q_slots[0]);
-    }
-    if (DestroyCommandPool) DestroyCommandPool(dev, id_pool, nullptr);
-
-    // Read back tap_id_img (R8G8B8A8_UNORM) via rb_buf (live GPU indirect commands were already copied right before each RP!)
+    // Record readback of tap_id_img (R8G8B8A8_UNORM) via rb_buf and submit alongside id_cbs
+    // in a single fence-waited QueueSubmit (eliminates two back-to-back QueueWaitIdle stalls).
     ResetCommandBuffer(aux_cb, 0);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
     BeginCommandBuffer(aux_cb, &bi);
@@ -1361,11 +1354,42 @@ bool VkReplayEngine::tap_run_id_pass_and_roi(const std::string& tap_dir, std::ve
     reg.imageExtent = {tap_id_w, tap_id_h, 1};
     CmdCopyImageToBuffer(aux_cb, tap_id_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb_buf, 1, &reg);
     EndCommandBuffer(aux_cb);
-    VkSubmitInfo rsi{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    rsi.commandBufferCount = 1;
-    rsi.pCommandBuffers = &aux_cb;
-    QueueSubmit(q_slots[0], 1, &rsi, VK_NULL_HANDLE);
-    QueueWaitIdle(q_slots[0]);
+
+    std::vector<VkCommandBuffer> sub_cbs;
+    sub_cbs.reserve(ci + 1u);
+    for (size_t k = 0; k < ci; ++k) sub_cbs.push_back(id_cbs[k]);
+    sub_cbs.push_back(aux_cb);
+    VkFence id_fence = VK_NULL_HANDLE;
+    if (CreateFence && WaitForFences) {
+        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        if (CreateFence(dev, &fci, nullptr, &id_fence) != VK_SUCCESS) id_fence = VK_NULL_HANDLE;
+    }
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = (uint32_t)sub_cbs.size();
+    si.pCommandBuffers = sub_cbs.data();
+    VkResult sr = QueueSubmit(q_slots[0], 1, &si, id_fence);
+    bool id_done = (sr == VK_SUCCESS);
+    if (sr == VK_SUCCESS && id_fence && WaitForFences) {
+        VkResult wr = WaitForFences(dev, 1, &id_fence, VK_TRUE, 10000000000ull);
+        if (wr != VK_SUCCESS) {
+            id_done = false;
+            sync_faulted = true;
+            fprintf(stderr, "[replay] ERROR: tap_run_id_pass_and_roi WaitForFences r=%d\n", (int)wr);
+            if (wr == VK_ERROR_DEVICE_LOST) device_lost = true;
+        }
+    } else if (sr == VK_SUCCESS) {
+        QueueWaitIdle(q_slots[0]);
+    } else {
+        sync_faulted = true;
+        fprintf(stderr, "[replay] ERROR: tap_run_id_pass_and_roi QueueSubmit r=%d\n", (int)sr);
+        if (sr == VK_ERROR_DEVICE_LOST) device_lost = true;
+    }
+    if (id_done) {
+        if (id_fence && DestroyFence) DestroyFence(dev, id_fence, nullptr);
+        if (DestroyCommandPool) DestroyCommandPool(dev, id_pool, nullptr);
+    } else {
+        return false; // Quarantine id_fence/id_pool if GPU may still execute them (N01).
+    }
 
     // Decode live GPU indirect draw commands into hardware-invariant geometry signature (ind_geo_key).
     // For multi-part character/prop draws (cnt = 2..12), pick the dominant active sub-mesh (argmax indexCount)
@@ -1410,15 +1434,26 @@ bool VkReplayEngine::tap_run_id_pass_and_roi(const std::string& tap_dir, std::ve
     char bpath[512];
     snprintf(bpath, sizeof(bpath), "%s/f%06llu_rp%03u_gbuf_drawid_fmt98.bin",
              tap_dir.c_str(), (unsigned long long)tap_frame.fid, tap_frame.id_target_rp);
-    SmReplayTapFileHeader hdr{SM_REPLAY_TAP_MAGIC, tap_frame.fid, tap_frame.id_target_rp,
-        SM_REPLAY_TAP_ATT_DRAWID, tap_id_w, tap_id_h, (uint32_t)VK_FORMAT_R32_UINT, 4u};
-    sm_replay_tap_write_bin(bpath, hdr, draw_ids.data(), px_cnt * sizeof(uint32_t));
+    smrast::tap::emit_tap_raw_plane(tap_writer, bpath, tap_frame.fid, tap_frame.id_target_rp,
+                                    SM_REPLAY_TAP_ATT_DRAWID, tap_id_w, tap_id_h,
+                                    (uint32_t)VK_FORMAT_R32_UINT, 4u, draw_ids.data(), px_cnt * sizeof(uint32_t));
     if (tap_cfg.export_previews) {
         char ppath[512];
         snprintf(ppath, sizeof(ppath), "%s/f%06llu_rp%03u_gbuf_drawid.ppm",
                  tap_dir.c_str(), (unsigned long long)tap_frame.fid, tap_frame.id_target_rp);
-        // Temporally stable instance coloring using per-draw persistent (ind_key / vb0+ib / vs+fs) keys
-        sm_replay_tap_write_stable_id_ppm(ppath, tap_id_w, tap_id_h, draw_ids.data(), tap_frame.draws);
+        std::string ps(ppath);
+        auto ids_copy = std::make_shared<std::vector<uint32_t>>(draw_ids);
+        auto draws_copy = std::make_shared<std::vector<SmReplayTapDrawMeta>>(tap_frame.draws);
+        const uint32_t pw = tap_id_w, ph = tap_id_h;
+        const size_t acct = ids_copy->size() * sizeof(uint32_t) + draws_copy->size() * sizeof(SmReplayTapDrawMeta);
+        tap_writer.enqueue_custom(ps, acct, [ps, pw, ph, ids_copy, draws_copy](std::string& err, uint64_t& bytes) -> bool {
+            if (!sm_replay_tap_write_stable_id_ppm(ps, pw, ph, ids_copy->data(), *draws_copy)) {
+                err = "sm_replay_tap_write_stable_id_ppm(" + ps + ") failed";
+                return false;
+            }
+            bytes = (uint64_t)pw * (uint64_t)ph * 3ull + 16ull;
+            return true;
+        });
     }
 
     // Run Auto-ROI foreground selection OR Locked-Key exact player mask generation
@@ -1463,11 +1498,25 @@ bool VkReplayEngine::tap_run_id_pass_and_roi(const std::string& tap_dir, std::ve
             snprintf(mpath, sizeof(mpath), "%s/f%06llu_player_mask.bin", tap_dir.c_str(), (unsigned long long)tap_frame.fid);
             SmReplayTapFileHeader mhdr{SM_REPLAY_TAP_MAGIC, tap_frame.fid, tap_frame.id_target_rp,
                 SM_REPLAY_TAP_ATT_MASK, tap_id_w, tap_id_h, (uint32_t)VK_FORMAT_R8_UNORM, 1u};
-            sm_replay_tap_write_bin(mpath, mhdr, mask_u8.data(), mask_u8.size());
+            std::vector<uint8_t> mhbytes(sizeof(mhdr));
+            std::memcpy(mhbytes.data(), &mhdr, sizeof(mhdr));
             if (tap_cfg.export_previews) {
+                auto mcopy = std::make_shared<std::vector<uint8_t>>(mask_u8);
+                tap_writer.enqueue_atomic_binary(mpath, std::move(mhbytes), std::move(mask_u8));
                 snprintf(mpath, sizeof(mpath), "%s/f%06llu_player_mask.ppm", tap_dir.c_str(), (unsigned long long)tap_frame.fid);
-                sm_replay_tap_write_preview_ppm(mpath, tap_id_w, tap_id_h, (uint32_t)VK_FORMAT_R8_UNORM,
-                                                SM_REPLAY_TAP_ATT_MASK, mask_u8.data(), mask_u8.size());
+                std::string ps(mpath);
+                const uint32_t pw = tap_id_w, ph = tap_id_h;
+                tap_writer.enqueue_custom(ps, mcopy->size(), [ps, pw, ph, mcopy](std::string& err, uint64_t& bytes) -> bool {
+                    if (!sm_replay_tap_write_preview_ppm(ps, pw, ph, (uint32_t)VK_FORMAT_R8_UNORM,
+                                                         SM_REPLAY_TAP_ATT_MASK, mcopy->data(), mcopy->size())) {
+                        err = "sm_replay_tap_write_preview_ppm(" + ps + ") failed";
+                        return false;
+                    }
+                    bytes = (uint64_t)pw * (uint64_t)ph * 3ull + 16ull;
+                    return true;
+                });
+            } else {
+                tap_writer.enqueue_atomic_binary(mpath, std::move(mhbytes), std::move(mask_u8));
             }
         }
         printf("[smrast_replay --tap] Auto-ROI f%06llu (rp=%u, roi=%u,%u-%u,%u min_z=%.4f): selected=%zu draws (%zu px, prop_vb=%zu prop_ib=%zu prop_ind=%zu)\n",
@@ -1486,11 +1535,25 @@ bool VkReplayEngine::tap_run_id_pass_and_roi(const std::string& tap_dir, std::ve
             snprintf(mpath, sizeof(mpath), "%s/f%06llu_player_mask.bin", tap_dir.c_str(), (unsigned long long)tap_frame.fid);
             SmReplayTapFileHeader mhdr{SM_REPLAY_TAP_MAGIC, tap_frame.fid, tap_frame.id_target_rp,
                 SM_REPLAY_TAP_ATT_MASK, tap_id_w, tap_id_h, (uint32_t)VK_FORMAT_R8_UNORM, 1u};
-            sm_replay_tap_write_bin(mpath, mhdr, mask_u8.data(), mask_u8.size());
+            std::vector<uint8_t> mhbytes(sizeof(mhdr));
+            std::memcpy(mhbytes.data(), &mhdr, sizeof(mhdr));
             if (tap_cfg.export_previews) {
+                auto mcopy = std::make_shared<std::vector<uint8_t>>(mask_u8);
+                tap_writer.enqueue_atomic_binary(mpath, std::move(mhbytes), std::move(mask_u8));
                 snprintf(mpath, sizeof(mpath), "%s/f%06llu_player_mask.ppm", tap_dir.c_str(), (unsigned long long)tap_frame.fid);
-                sm_replay_tap_write_preview_ppm(mpath, tap_id_w, tap_id_h, (uint32_t)VK_FORMAT_R8_UNORM,
-                                                SM_REPLAY_TAP_ATT_MASK, mask_u8.data(), mask_u8.size());
+                std::string ps(mpath);
+                const uint32_t pw = tap_id_w, ph = tap_id_h;
+                tap_writer.enqueue_custom(ps, mcopy->size(), [ps, pw, ph, mcopy](std::string& err, uint64_t& bytes) -> bool {
+                    if (!sm_replay_tap_write_preview_ppm(ps, pw, ph, (uint32_t)VK_FORMAT_R8_UNORM,
+                                                         SM_REPLAY_TAP_ATT_MASK, mcopy->data(), mcopy->size())) {
+                        err = "sm_replay_tap_write_preview_ppm(" + ps + ") failed";
+                        return false;
+                    }
+                    bytes = (uint64_t)pw * (uint64_t)ph * 3ull + 16ull;
+                    return true;
+                });
+            } else {
+                tap_writer.enqueue_atomic_binary(mpath, std::move(mhbytes), std::move(mask_u8));
             }
         }
         printf("[smrast_replay --tap] Locked-Mask f%06llu (rp=%u): matched=%zu draws (%zu px)\n",
@@ -1588,41 +1651,89 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
     const std::string tap_dir = tap_cfg.out_dir.empty() ? render_out : tap_cfg.out_dir;
     mkdir(tap_dir.c_str(), 0755);
 
-    // 1. Write Pass-Map JSON
+    // Because dump_present_ppm is pipelined asynchronously on MQ traces, explicitly wait for this frame's
+    // GPU work before touching tap_staging_ptr or launching dependent ID/Hide/7MRT passes.
+    if (seen_mq && !schedule_single_queue) {
+        const bool need_frame_gpu_done =
+            !tap_frame.copies.empty() ||
+            tap_cfg.id_pass_enabled ||
+            tap_cfg.auto_roi_enabled ||
+            tap_cfg.dual_hide_enabled ||
+            (tap_cfg.asset_mrt_enabled && !tap_frame.ind_ib_copies.empty()) ||
+            (tap_frame.inline_has_7mrt && !tap_frame.inline_7mrt_shadow_done);
+        if (need_frame_gpu_done) {
+            if (WaitSemaphores && upload_sem && last_present_fid == fid && last_present_sem_val > 0ull) {
+                if (last_present_sem_val > last_present_waited_val) {
+                    uint64_t tv = last_present_sem_val;
+                    VkSemaphoreWaitInfo swi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &upload_sem, &tv};
+                    VkResult wr = WaitSemaphores(dev, &swi, 10000000000ull);
+                    if (wr != VK_SUCCESS) {
+                        sync_faulted = true;
+                        fprintf(stderr, "[replay] ERROR: tap_finish_frame WaitSemaphores r=%d (fid=%llu)\n",
+                                (int)wr, (unsigned long long)fid);
+                        if (wr == VK_ERROR_DEVICE_LOST) device_lost = true;
+                        return;
+                    }
+                    last_present_waited_val = tv;
+                }
+            } else if (wait_resolved_mq_lanes() != VK_SUCCESS) {
+                return;
+            }
+        }
+    }
+
+    // 1. Write Pass-Map JSON asynchronously
     if (tap_cfg.probe || tap_cfg.gbuf_enabled || tap_cfg.id_pass_enabled || tap_cfg.dual_hide_enabled || tap_cfg.preui_enabled) {
         char jpath[512];
         snprintf(jpath, sizeof(jpath), "%s/pass_map_f%06llu.json", tap_dir.c_str(), (unsigned long long)fid);
-        sm_replay_tap_write_pass_map_json(jpath, fid, tap_frame.rps, tap_frame.copies.size(), (size_t)tap_frame.staging_cursor);
+        tap_writer.enqueue_atomic_text(
+            jpath, sm_replay_tap_format_pass_map_json(fid, tap_frame.rps, tap_frame.copies.size(), (size_t)tap_frame.staging_cursor));
     }
 
-    // 2. Write Pass-1 staged GBuffer & Pre-UI planes (.bin + optional .ppm preview)
-    // Pre-decode matching RP depth buffer so sky pixels (depth == 0.0, LOAD_OP_DONT_CARE VRAM) are cleanly masked in GBuffer color previews
-    // and reused by Step 3 (Entity-Tree Auto-ROI).
-    std::unordered_map<uint32_t, std::vector<float>> rp_depths;
+    // 2. Write Pass-1 staged GBuffer & Pre-UI planes (.bin + optional .ppm preview) via AsyncTapWriter.
+    // Decode depth-to-f32 only when previews are enabled (Step 3 decodes id_depth_copy_idx on demand).
+    std::unordered_map<uint32_t, std::shared_ptr<const std::vector<float>>> rp_depths;
     std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> rp_depth_dims;
     if (tap_staging_ptr && !tap_frame.copies.empty()) {
-        for (const auto& cr : tap_frame.copies) {
-            if (cr.att_idx == SM_REPLAY_TAP_ATT_DEPTH) {
-                std::vector<float> df;
-                if (tap_convert_depth_to_f32(tap_staging_ptr + cr.staging_off, cr.bytes, cr.fmt, cr.w, cr.h, df)) {
-                    rp_depths[cr.rp_idx] = std::move(df);
-                    rp_depth_dims[cr.rp_idx] = {cr.w, cr.h};
+        if (tap_cfg.export_previews) {
+            for (const auto& cr : tap_frame.copies) {
+                if (cr.att_idx == SM_REPLAY_TAP_ATT_DEPTH) {
+                    auto df = std::make_shared<std::vector<float>>();
+                    if (tap_convert_depth_to_f32(tap_staging_ptr + cr.staging_off, cr.bytes, cr.fmt, cr.w, cr.h, *df)) {
+                        rp_depths[cr.rp_idx] = std::move(df);
+                        rp_depth_dims[cr.rp_idx] = {cr.w, cr.h};
+                    }
                 }
             }
         }
-        auto find_depth_mask = [&](uint32_t rp_idx, uint32_t cw, uint32_t ch) -> const float* {
+        auto find_depth_mask = [&](uint32_t rp_idx, uint32_t cw, uint32_t ch) -> std::shared_ptr<const std::vector<float>> {
             auto dit = rp_depths.find(rp_idx);
             auto dimit = rp_depth_dims.find(rp_idx);
             if (dit != rp_depths.end() && dimit != rp_depth_dims.end() &&
                 dimit->second.first == cw && dimit->second.second == ch) {
-                return dit->second.data();
+                return dit->second;
             }
             for (const auto& kv : rp_depth_dims) {
                 if (kv.second.first == cw && kv.second.second == ch) {
-                    return rp_depths[kv.first].data();
+                    return rp_depths[kv.first];
                 }
             }
             return nullptr;
+        };
+        auto enqueue_preview = [&](std::string ppath, uint32_t cw, uint32_t ch, uint32_t cfmt, uint32_t catt,
+                                   const uint8_t* ptr, size_t bytes, std::shared_ptr<const std::vector<float>> dm) {
+            if (!sm_replay_tap_preview_format_supported(cfmt, catt)) return;
+            auto raw_copy = std::make_shared<std::vector<uint8_t>>(ptr, ptr + bytes);
+            const size_t acct = bytes + (dm ? dm->size() * sizeof(float) : 0u);
+            tap_writer.enqueue_custom(ppath, acct, [ppath, cw, ch, cfmt, catt, raw_copy, dm](std::string& err, uint64_t& out_b) -> bool {
+                if (!sm_replay_tap_write_preview_ppm(ppath, cw, ch, cfmt, catt, raw_copy->data(), raw_copy->size(),
+                                                     dm ? dm->data() : nullptr)) {
+                    err = "sm_replay_tap_write_preview_ppm(" + ppath + ") failed";
+                    return false;
+                }
+                out_b = (uint64_t)cw * (uint64_t)ch * 3ull + 16ull;
+                return true;
+            });
         };
         struct GbufRpSummary { uint32_t w = 0u, h = 0u, color_cnt = 0u; uint32_t fmts[SM_REPLAY_TAP_MAX_MRT]{}; };
         std::unordered_map<uint32_t, GbufRpSummary> gbuf_rp_info;
@@ -1631,8 +1742,8 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
             char bpath[512];
             snprintf(bpath, sizeof(bpath), "%s/f%06llu_rp%03u_%s_fmt%u.bin",
                      tap_dir.c_str(), (unsigned long long)fid, cr.rp_idx, cr.tag.c_str(), (unsigned)cr.fmt);
-            SmReplayTapFileHeader hdr{SM_REPLAY_TAP_MAGIC, fid, cr.rp_idx, cr.att_idx, cr.w, cr.h, (uint32_t)cr.fmt, cr.bpp};
-            sm_replay_tap_write_bin(bpath, hdr, ptr, (size_t)cr.bytes);
+            smrast::tap::emit_tap_raw_plane(tap_writer, bpath, fid, cr.rp_idx, cr.att_idx,
+                                            cr.w, cr.h, (uint32_t)cr.fmt, cr.bpp, ptr, (size_t)cr.bytes);
             if (cr.att_idx < SM_REPLAY_TAP_MAX_MRT) {
                 auto& gs = gbuf_rp_info[cr.rp_idx];
                 gs.w = cr.w; gs.h = cr.h;
@@ -1643,8 +1754,8 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
                 char ppath[512];
                 snprintf(ppath, sizeof(ppath), "%s/f%06llu_rp%03u_%s.ppm",
                          tap_dir.c_str(), (unsigned long long)fid, cr.rp_idx, cr.tag.c_str());
-                const float* depth_mask = (cr.att_idx < SM_REPLAY_TAP_MAX_MRT) ? find_depth_mask(cr.rp_idx, cr.w, cr.h) : nullptr;
-                sm_replay_tap_write_preview_ppm(ppath, cr.w, cr.h, (uint32_t)cr.fmt, cr.att_idx, ptr, (size_t)cr.bytes, depth_mask);
+                auto dm = (cr.att_idx < SM_REPLAY_TAP_MAX_MRT) ? find_depth_mask(cr.rp_idx, cr.w, cr.h) : nullptr;
+                enqueue_preview(ppath, cr.w, cr.h, (uint32_t)cr.fmt, cr.att_idx, ptr, (size_t)cr.bytes, std::move(dm));
             }
         }
         uint32_t primary_gbuf_rp = UINT32_MAX;
@@ -1707,9 +1818,10 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
             }
             char mpath[512];
             snprintf(mpath, sizeof(mpath), "%s/f%06llu_gbuf_meta.json", tap_dir.c_str(), (unsigned long long)fid);
-            sm_replay_tap_write_gbuf_meta_json(mpath, fid, best_norm_att, normal_votes, vel_votes,
-                                               gbuf_color_cnt, gbuf_color_fmts,
-                                               primary_gbuf_rp, primary_gbuf_w, primary_gbuf_h);
+            tap_writer.enqueue_atomic_text(
+                mpath, sm_replay_tap_format_gbuf_meta_json(fid, best_norm_att, normal_votes, vel_votes,
+                                                           gbuf_color_cnt, gbuf_color_fmts,
+                                                           primary_gbuf_rp, primary_gbuf_w, primary_gbuf_h));
             if (best_norm_att >= 0) {
                 for (const auto& cr : tap_frame.copies) {
                     if (cr.rp_idx == primary_gbuf_rp && (int32_t)cr.att_idx == best_norm_att) {
@@ -1717,12 +1829,12 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
                         char npath[512];
                         snprintf(npath, sizeof(npath), "%s/f%06llu_gbuf_normal_fmt%u.bin",
                                  tap_dir.c_str(), (unsigned long long)fid, (unsigned)cr.fmt);
-                        SmReplayTapFileHeader nhdr{SM_REPLAY_TAP_MAGIC, fid, cr.rp_idx, cr.att_idx, cr.w, cr.h, (uint32_t)cr.fmt, cr.bpp};
-                        sm_replay_tap_write_bin(npath, nhdr, ptr, (size_t)cr.bytes);
+                        smrast::tap::emit_tap_raw_plane(tap_writer, npath, fid, cr.rp_idx, cr.att_idx,
+                                                        cr.w, cr.h, (uint32_t)cr.fmt, cr.bpp, ptr, (size_t)cr.bytes);
                         if (tap_cfg.export_previews) {
                             snprintf(npath, sizeof(npath), "%s/f%06llu_gbuf_normal.ppm", tap_dir.c_str(), (unsigned long long)fid);
-                            const float* dm = find_depth_mask(cr.rp_idx, cr.w, cr.h);
-                            sm_replay_tap_write_preview_ppm(npath, cr.w, cr.h, (uint32_t)cr.fmt, cr.att_idx, ptr, (size_t)cr.bytes, dm);
+                            enqueue_preview(npath, cr.w, cr.h, (uint32_t)cr.fmt, cr.att_idx, ptr, (size_t)cr.bytes,
+                                            find_depth_mask(cr.rp_idx, cr.w, cr.h));
                         }
                         break;
                     }
@@ -2050,7 +2162,8 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
     if (tap_cfg.probe || tap_cfg.gbuf_enabled || tap_cfg.id_pass_enabled || tap_cfg.asset_mrt_enabled || tap_cfg.dual_hide_enabled || tap_cfg.preui_enabled) {
         char jpath[512];
         snprintf(jpath, sizeof(jpath), "%s/f%06llu_draws.jsonl", tap_dir.c_str(), (unsigned long long)fid);
-        sm_replay_tap_write_draws_jsonl(jpath, tap_frame.draws, asset_index.empty() ? nullptr : &asset_index);
+        tap_writer.enqueue_atomic_text(
+            jpath, sm_replay_tap_format_draws_jsonl(tap_frame.draws, asset_index.empty() ? nullptr : &asset_index));
     }
 
     // 4. Execute Dual-Pass Hide Replay (skipped if hide_continuous already hid inline, or mask_only is set)

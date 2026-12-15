@@ -481,7 +481,91 @@ void VkReplayEngine::submit_mq_batch(uint8_t qslot, const std::vector<SmClSemOpV
     }
 }
 
-bool VkReplayEngine::dump_present_ppm(uint64_t rec_img, uint32_t w, uint32_t h, VkFormat fmt, const std::string& out_path, double& out_mean) {
+bool VkReplayEngine::harvest_pending_present_readback(uint32_t slot, double* opt_out_mean) {
+    if (slot >= kPresentRbSlots) return false;
+    PendingPresentReadback& pp = present_pending[slot];
+    if (pp.faulted) return false;
+    if (!pp.pending) return true;
+    if (pp.wait_sem_val > 0ull && pp.wait_sem_val > last_present_waited_val && WaitSemaphores && upload_sem) {
+        if (device_lost) {
+            pp.faulted = true;
+            sync_faulted = true;
+            return false;
+        }
+        uint64_t tv = pp.wait_sem_val;
+        VkSemaphoreWaitInfo swi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &upload_sem, &tv};
+        VkResult wr = WaitSemaphores(dev, &swi, 10000000000ull);
+        if (wr != VK_SUCCESS) {
+            // Quarantine slot permanently: never reuse or destroy a buffer the GPU may still write (N01).
+            pp.faulted = true;
+            sync_faulted = true;
+            fprintf(stderr, "[replay] ERROR: dump_present_ppm WaitSemaphores(slot=%u fid=%llu) r=%d (slot quarantined)\n",
+                    slot, (unsigned long long)pp.fid, (int)wr);
+            if (wr == VK_ERROR_DEVICE_LOST) device_lost = true;
+            return false;
+        }
+        last_present_waited_val = tv;
+    }
+    const uint8_t* p = present_rb_ring[slot].ptr;
+    double mean = 0.0;
+    if (p && pp.w > 0u && pp.h > 0u && pp.bytes > 0u) {
+        if ((pp.log_frame || opt_out_mean) && pp.bpp == 4u) {
+            const size_t npix = (size_t)pp.w * (size_t)pp.h;
+            uint64_t sum_rgb = 0ull;
+            for (size_t i = 0; i < npix; ++i) {
+                sum_rgb += (uint64_t)p[i * 4u + 0u] + (uint64_t)p[i * 4u + 1u] + (uint64_t)p[i * 4u + 2u];
+            }
+            mean = (double)sum_rgb / (3.0 * (double)npix);
+        }
+        std::vector<uint8_t> raw_copy(p, p + pp.bytes);
+        tap_writer.enqueue_ppm_from_rgba(pp.out_path, pp.w, pp.h, (uint32_t)pp.fmt, std::move(raw_copy));
+        if (pp.log_frame) {
+            printf("[smrast_replay --render] Frame %llu -> %s (%ux%u, mean=%.2f)\n",
+                   (unsigned long long)pp.fid, pp.out_path.c_str(), pp.w, pp.h, mean);
+            fflush(stdout);
+        }
+    }
+    if (opt_out_mean) *opt_out_mean = mean;
+    pp.pending = false;
+    pp.wait_sem_val = 0ull;
+    pp.log_frame = false;
+    pp.out_path.clear();
+    return true;
+}
+
+bool VkReplayEngine::flush_all_pending_present_readbacks() {
+    uint32_t order[kPresentRbSlots];
+    uint32_t cnt = 0u;
+    bool ok = true;
+    for (uint32_t s = 0u; s < kPresentRbSlots; ++s) {
+        if (present_pending[s].faulted) { ok = false; continue; }
+        if (present_pending[s].pending) order[cnt++] = s;
+    }
+    auto comes_before = [&](uint32_t a, uint32_t b) noexcept {
+        if (present_pending[a].fid != present_pending[b].fid) {
+            return present_pending[a].fid < present_pending[b].fid;
+        }
+        return present_pending[a].wait_sem_val < present_pending[b].wait_sem_val;
+    };
+    for (uint32_t i = 1u; i < cnt; ++i) {
+        const uint32_t key = order[i];
+        uint32_t j = i;
+        while (j > 0u && comes_before(key, order[j - 1u])) {
+            order[j] = order[j - 1u];
+            --j;
+        }
+        order[j] = key;
+    }
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        if (!harvest_pending_present_readback(order[i])) ok = false;
+    }
+    return ok;
+}
+
+bool VkReplayEngine::dump_present_ppm(uint64_t rec_img, uint32_t w, uint32_t h, VkFormat fmt,
+                                      const std::string& out_path, double& out_mean,
+                                      bool sync_wait, uint64_t fid, bool log_frame) {
+    out_mean = 0.0;
     if (!seen_mq || sync_mode || schedule_single_queue) flush_pending_cbs();
     VkImage im = lookup(imgs, rec_img);
     if (!im || w == 0 || h == 0) {
@@ -489,14 +573,24 @@ bool VkReplayEngine::dump_present_ppm(uint64_t rec_img, uint32_t w, uint32_t h, 
                 (unsigned long long)rec_img, (void*)im, w, h);
         return false;
     }
-    const size_t bpp = (fmt == VK_FORMAT_R16G16B16A16_SFLOAT) ? 8u : 4u;
-    const VkDeviceSize bytes = (VkDeviceSize)w * (VkDeviceSize)h * (VkDeviceSize)bpp;
-    // Use dedicated present_rb (NEVER touches asset rb_ring_idx / rb_ring[2]; N01!)
-    if (!ensure_present_readback(bytes)) {
-        fprintf(stderr, "[replay] WARN: dump_present_ppm ensure_present_readback(%llu) failed\n",
-                (unsigned long long)bytes);
+    uint32_t slot = kPresentRbSlots;
+    for (uint32_t k = 0u; k < kPresentRbSlots; ++k) {
+        const uint32_t cand = (present_rb_idx + k) % kPresentRbSlots;
+        if (!present_pending[cand].faulted) { slot = cand; break; }
+    }
+    if (slot >= kPresentRbSlots) {
+        fprintf(stderr, "[replay] ERROR: dump_present_ppm all present readback slots quarantined\n");
         return false;
     }
+    const size_t bpp = (fmt == VK_FORMAT_R16G16B16A16_SFLOAT) ? 8u : 4u;
+    const VkDeviceSize bytes = (VkDeviceSize)w * (VkDeviceSize)h * (VkDeviceSize)bpp;
+    // Use dedicated present_rb_ring (NEVER touches asset rb_ring_idx / rb_ring[2]; N01!)
+    if (!ensure_present_readback(slot, bytes)) {
+        fprintf(stderr, "[replay] WARN: dump_present_ppm ensure_present_readback(slot=%u, %llu) failed\n",
+                slot, (unsigned long long)bytes);
+        return false;
+    }
+    VkBuffer dst_buf = present_rb_ring[slot].buf;
 
     auto record_readback = [&](VkCommandBuffer cbuf) {
         VkImageLayout cur_lay = get_img_layout_subres(im, 0u, 0u, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
@@ -512,7 +606,7 @@ bool VkReplayEngine::dump_present_ppm(uint64_t rec_img, uint32_t w, uint32_t h, 
         VkBufferImageCopy reg{};
         reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         reg.imageExtent = {w, h, 1};
-        CmdCopyImageToBuffer(cbuf, im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, present_rb.buf, 1, &reg);
+        CmdCopyImageToBuffer(cbuf, im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_buf, 1, &reg);
         if (cur_lay != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
             VkImageMemoryBarrier restore{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
                 VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
@@ -526,35 +620,51 @@ bool VkReplayEngine::dump_present_ppm(uint64_t rec_img, uint32_t w, uint32_t h, 
     if (seen_mq && !schedule_single_queue && WaitSemaphores && upload_sem) {
         auto ticket = submit_mq_upload_cmd(record_readback, /*wait_all_lanes=*/true);
         if (!ticket) return false;
-        uint64_t tv = *ticket;
-        VkSemaphoreWaitInfo swi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &upload_sem, &tv};
-        VkResult wr = WaitSemaphores(dev, &swi, 10000000000ull);
-        if (wr != VK_SUCCESS) {
-            sync_faulted = true;
-            fprintf(stderr, "[replay] ERROR: dump_present_ppm WaitSemaphores r=%d\n", (int)wr);
-            if (wr == VK_ERROR_DEVICE_LOST) device_lost = true;
-            return false;
+        last_present_fid = fid;
+        last_present_sem_val = *ticket;
+        PendingPresentReadback& pp = present_pending[slot];
+        pp.pending = true;
+        pp.log_frame = log_frame;
+        pp.fid = fid;
+        pp.wait_sem_val = *ticket;
+        pp.w = w;
+        pp.h = h;
+        pp.fmt = fmt;
+        pp.bpp = bpp;
+        pp.bytes = (size_t)bytes;
+        pp.out_path = out_path;
+        present_rb_idx = (slot + 1u) % kPresentRbSlots;
+        if (sync_wait) {
+            return harvest_pending_present_readback(slot, &out_mean);
         }
-    } else {
-        ResetCommandBuffer(aux_cb, 0);
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-        BeginCommandBuffer(aux_cb, &bi);
-        debug_label_begin(aux_cb, "smrast/present_readback", 0.2f, 0.9f, 0.4f);
-        record_readback(aux_cb);
-        debug_label_end(aux_cb);
-        EndCommandBuffer(aux_cb);
-        if (submit_aux_cb_wait(q) != VK_SUCCESS) return false;
+        return true;
     }
 
-    const uint8_t* p = present_rb.ptr;
-    double sum = 0.0;
-    if (bpp == 4u) {
-        for (size_t i = 0; i < (size_t)w * h; ++i) sum += (p[i*4] + p[i*4+1] + p[i*4+2]) / 3.0;
+    ResetCommandBuffer(aux_cb, 0);
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+    BeginCommandBuffer(aux_cb, &bi);
+    debug_label_begin(aux_cb, "smrast/present_readback", 0.2f, 0.9f, 0.4f);
+    record_readback(aux_cb);
+    debug_label_end(aux_cb);
+    EndCommandBuffer(aux_cb);
+    if (submit_aux_cb_wait(q) != VK_SUCCESS) return false;
+
+    const uint8_t* p = present_rb_ring[slot].ptr;
+    if ((log_frame || sync_wait) && bpp == 4u) {
+        const size_t npix = (size_t)w * (size_t)h;
+        uint64_t sum_rgb = 0ull;
+        for (size_t i = 0; i < npix; ++i) {
+            sum_rgb += (uint64_t)p[i * 4u + 0u] + (uint64_t)p[i * 4u + 1u] + (uint64_t)p[i * 4u + 2u];
+        }
+        out_mean = (double)sum_rgb / (3.0 * (double)npix);
     }
-    out_mean = sum / (double)((size_t)w * h);
-    const size_t copy_bytes = (size_t)bytes;
-    std::vector<uint8_t> raw_copy(p, p + copy_bytes);
+    std::vector<uint8_t> raw_copy(p, p + (size_t)bytes);
     tap_writer.enqueue_ppm_from_rgba(out_path, w, h, (uint32_t)fmt, std::move(raw_copy));
+    if (log_frame) {
+        printf("[smrast_replay --render] Frame %llu -> %s (%ux%u, mean=%.2f)\n",
+               (unsigned long long)fid, out_path.c_str(), w, h, out_mean);
+        fflush(stdout);
+    }
     return true;
 }
 
