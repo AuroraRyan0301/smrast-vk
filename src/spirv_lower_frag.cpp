@@ -3396,8 +3396,8 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     ss << "            bool in_b = (p.x < sm_fs.width && p.y < sm_fs.height);\n";
     ss << "            pidx = in_b ? (p.y * sm_fs.width + p.x) : 0u;\n";
     ss << "            active_px = in_b && !sm_m2_odd;\n";
-    ss << "            sq0 = sm_q_ftri;\n";
-    ss << "            my_tri = sq0;\n";
+    ss << "            sm_sq0 = sm_q_ftri;\n";
+    ss << "            my_tri = sm_sq0;\n";
     ss << "            sm_qn = 1u;\n";
     ss << "        } else {\n";
     ss << "        bool in_bounds = (p.x < sm_fs.width && p.y < sm_fs.height && !sm_m2_odd &&\n";
