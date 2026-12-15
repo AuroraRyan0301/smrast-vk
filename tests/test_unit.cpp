@@ -5404,3 +5404,206 @@ TEST_CASE("sm_detect_passthrough_layer_gs: exact match and fail-closed rejection
         { std::vector<uint32_t> trunc = {SM_SPIRV_MAGIC, 0x00010500u}; CHECK_FALSE(sm_detect_passthrough_layer_gs(trunc).ok); }
     }
 }
+
+TEST_CASE("smrast_spirv_ir: sm_lower_msaa_image_to_1x_ex keeps earliest OpTypeImage and avoids forward refs") {
+    using namespace smrast::replay;
+    auto build_ms_before_1x = [&](bool include_ms1) {
+        SpvBuilder b;
+        b.words[3] = 64u;
+        b.emit(17, {1u});  // OpCapability Shader
+        b.emit(17, {5302u}); // OpCapability RuntimeDescriptorArray
+        b.emit(14, {0u, 1u}); // OpMemoryModel Logical GLSL450
+        // OpEntryPoint GLCompute %1 "main"
+        b.emit(15, {5u, 1u, 0x6E69616Du, 0u});
+        // OpExecutionMode %1 LocalSize 1 1 1
+        b.emit(16, {1u, 17u, 1u, 1u, 1u});
+        // OpName on %10 and %11 and %20 and %21 (must not create duplicate/dangling refs)
+        b.emit(5, {10u, 0x3054u});
+        b.emit(5, {11u, 0x3154u});
+        // OpDecorate DescriptorSet / Binding on %30 and %31
+        b.emit(71, {30u, 34u, 0u});
+        b.emit(71, {30u, 33u, 0u});
+        b.emit(71, {31u, 34u, 0u});
+        b.emit(71, {31u, 33u, 1u});
+        b.emit(19, {2u}); // OpTypeVoid %2
+        b.emit(33, {3u, 2u}); // OpTypeFunction %3 %2
+        b.emit(22, {4u, 32u}); // OpTypeFloat %4 32
+        if (include_ms1) {
+            // %10: OpTypeImage float 2D depth=0 arrayed=0 MS=1 sampled=1 Unknown (BEFORE MS=0!)
+            b.emit(25, {10u, 4u, 1u, 0u, 0u, 1u, 1u, 0u});
+            // %12: OpTypeRuntimeArray %10 (between %10 and %11! Old MS=0-first prepass made this forward-ref %11!)
+            b.emit(29, {12u, 10u});
+            // %13: OpTypeSampledImage %10
+            b.emit(27, {13u, 10u});
+            // %14: OpTypePointer UniformConstant %12
+            b.emit(32, {14u, 0u, 12u});
+            // %11: OpTypeImage float 2D depth=0 arrayed=0 MS=0 sampled=1 Unknown (AFTER %12!)
+            b.emit(25, {11u, 4u, 1u, 0u, 0u, 0u, 1u, 0u});
+            // %15: OpTypeSampledImage %11 (duplicate once %10 lowered to MS=0)
+            b.emit(27, {15u, 11u});
+            // %16: OpTypeRuntimeArray %11
+            b.emit(29, {16u, 11u});
+            // %17: OpTypePointer UniformConstant %16
+            b.emit(32, {17u, 0u, 16u});
+            // %30, %31: OpVariable UniformConstant
+            b.emit(59, {14u, 30u, 0u});
+            b.emit(59, {17u, 31u, 0u});
+        } else {
+            b.emit(25, {10u, 4u, 1u, 0u, 0u, 0u, 1u, 0u});
+            b.emit(29, {12u, 10u});
+            b.emit(32, {14u, 0u, 12u});
+            b.emit(59, {14u, 30u, 0u});
+            b.emit(59, {14u, 31u, 0u});
+        }
+        b.emit(54, {2u, 1u, 0u, 3u});
+        b.emit(248, {50u});
+        b.emit(253, {});
+        b.emit(56, {});
+        return b.words;
+    };
+
+    SUBCASE("MS=1 before MS=0 with intervening OpTypeRuntimeArray remains def-before-use valid") {
+        auto spv = build_ms_before_1x(true);
+        REQUIRE(run_spirv_val_if_present(spv));
+        bool changed = sm_lower_msaa_image_to_1x_ex(spv, true);
+        CHECK(changed);
+        CHECK(run_spirv_val_if_present(spv));
+        // Verify %10 survived (earliest) and no OpTypeImage has MS=1, and no forward ref in OpTypeRuntimeArray
+        bool seen_10 = false;
+        bool found_rt_arr = false;
+        uint32_t img_count = 0u;
+        for (size_t i = 5u; i < spv.size(); ) {
+            uint16_t op = static_cast<uint16_t>(spv[i] & 0xFFFFu);
+            uint16_t wc = static_cast<uint16_t>(spv[i] >> 16u);
+            REQUIRE(wc >= 1u);
+            if (op == 25u && wc >= 9u) {
+                img_count++;
+                CHECK_EQ(spv[i + 6u], 0u); // MS=0
+                if (spv[i + 1u] == 10u) seen_10 = true;
+            } else if (op == 29u && wc >= 3u) {
+                found_rt_arr = true;
+                CHECK(seen_10);
+                CHECK_EQ(spv[i + 2u], 10u);
+            }
+            i += wc;
+        }
+        CHECK(seen_10);
+        CHECK(found_rt_arr);
+        CHECK_EQ(img_count, 1u);
+    }
+
+    SUBCASE("non-MSAA shader returns false untouched") {
+        auto spv = build_ms_before_1x(false);
+        auto orig = spv;
+        CHECK_FALSE(sm_lower_msaa_image_to_1x_ex(spv, true));
+        CHECK_EQ(spv.size(), orig.size());
+        CHECK(spv == orig);
+    }
+}
+
+TEST_CASE("replay alloc_policy: enqueue_staged_copy_group wave merging and coalescing") {
+    using namespace smrast::replay;
+    VkBuffer bufA = reinterpret_cast<VkBuffer>(static_cast<uintptr_t>(0x1001u));
+    VkBuffer bufB = reinterpret_cast<VkBuffer>(static_cast<uintptr_t>(0x2002u));
+    std::vector<StagedCopyGroup> gs;
+    size_t ws = 0u;
+
+    // Zero-size and null-buffer are no-ops
+    enqueue_staged_copy_group(gs, ws, VK_NULL_HANDLE, 0, 0, 16);
+    enqueue_staged_copy_group(gs, ws, bufA, 0, 0, 0);
+    CHECK(gs.empty());
+
+    // Interleaved non-overlapping A, B, A merge into 2 groups in 1 disjoint wave
+    enqueue_staged_copy_group(gs, ws, bufA, 0, 100, 16);
+    enqueue_staged_copy_group(gs, ws, bufB, 16, 0, 32);
+    enqueue_staged_copy_group(gs, ws, bufA, 48, 200, 16);
+    REQUIRE_EQ(gs.size(), 2u);
+    CHECK_EQ(gs[0].dst, bufA);
+    CHECK_FALSE(gs[0].disjoint);
+    CHECK_EQ(gs[0].regions.size(), 2u);
+    CHECK_EQ(gs[1].dst, bufB);
+    CHECK(gs[1].disjoint);
+
+    // Contiguous in both src and dst coalesces into a single region
+    enqueue_staged_copy_group(gs, ws, bufA, 64, 216, 16);
+    CHECK_EQ(gs[0].regions.size(), 2u);
+    CHECK_EQ(gs[0].regions[1].srcOffset, 48u);
+    CHECK_EQ(gs[0].regions[1].dstOffset, 200u);
+    CHECK_EQ(gs[0].regions[1].size, 32u);
+
+    // Out-of-order insert stays sorted by dstOffset and coalesces when contiguous
+    enqueue_staged_copy_group(gs, ws, bufA, 80, 16, 16);
+    CHECK_EQ(gs[0].regions.size(), 3u);
+    CHECK_EQ(gs[0].regions[0].dstOffset, 16u);
+    CHECK_EQ(gs[0].regions[1].dstOffset, 100u);
+    CHECK_EQ(gs[0].regions[2].dstOffset, 200u);
+
+    // Overlap with bufA starts a new wave with disjoint=false
+    enqueue_staged_copy_group(gs, ws, bufA, 112, 210, 8);
+    REQUIRE_EQ(gs.size(), 3u);
+    CHECK_EQ(ws, 2u);
+    CHECK_EQ(gs[2].dst, bufA);
+    CHECK_FALSE(gs[2].disjoint);
+
+    // Subsequent bufB write in new wave is disjoint within wave 1 (no extra barrier after gs[2])
+    enqueue_staged_copy_group(gs, ws, bufB, 128, 0, 16);
+    REQUIRE_EQ(gs.size(), 4u);
+    CHECK(gs[3].disjoint);
+
+    // max_regions_per_group splits same dst into disjoint sibling group within same wave
+    gs.clear(); ws = 0u;
+    enqueue_staged_copy_group(gs, ws, bufA, 0, 0, 4, 2u);
+    enqueue_staged_copy_group(gs, ws, bufA, 16, 64, 4, 2u);
+    enqueue_staged_copy_group(gs, ws, bufA, 32, 128, 4, 2u);
+    REQUIRE_EQ(gs.size(), 2u);
+    CHECK_EQ(gs[0].regions.size(), 2u);
+    CHECK_EQ(gs[1].regions.size(), 1u);
+    CHECK(gs[1].disjoint);
+    // Overlap against FIRST group of wave still splits a new wave
+    enqueue_staged_copy_group(gs, ws, bufA, 48, 2, 4, 2u);
+    REQUIRE_EQ(gs.size(), 3u);
+    CHECK_EQ(ws, 2u);
+    CHECK_FALSE(gs[2].disjoint);
+}
+
+TEST_CASE("replay alloc_policy: shadow DS init spans, overwrite subtraction, and epoch retirement") {
+    using namespace smrast::replay;
+    std::vector<DsInitSpan> spans;
+    uint32_t total = 0u;
+    CHECK(record_ds_init_span(spans, total, 0u, 2u, 4u));  // [2,6)
+    CHECK(record_ds_init_span(spans, total, 0u, 6u, 2u));  // merges -> [2,8)
+    CHECK(record_ds_init_span(spans, total, 0u, 0u, 1u));  // [0,1)
+    CHECK(record_ds_init_span(spans, total, 1u, 0u, 3u));  // binding 1 [0,3)
+    CHECK_EQ(total, 10u);
+    REQUIRE_EQ(spans.size(), 3u);
+
+    // Overlap merge across [0,1) and [2,8)
+    CHECK(record_ds_init_span(spans, total, 0u, 1u, 2u));
+    CHECK_EQ(total, 11u);
+    REQUIRE_EQ(spans.size(), 2u);
+    CHECK_EQ(spans[0].first, 0u);
+    CHECK_EQ(spans[0].count, 8u);
+
+    // Subtraction splits [0,8) around overwritten [2,5) and wipes binding 1 [0,3)
+    std::vector<DsInitSpan> ow = {{0u, 2u, 3u}, {1u, 0u, 3u}};
+    std::vector<DsInitSpan> clone;
+    build_shadow_ds_clone_spans(spans, ow, clone);
+    REQUIRE_EQ(clone.size(), 2u);
+    CHECK_EQ(clone[0].binding, 0u); CHECK_EQ(clone[0].first, 0u); CHECK_EQ(clone[0].count, 2u);
+    CHECK_EQ(clone[1].binding, 0u); CHECK_EQ(clone[1].first, 5u); CHECK_EQ(clone[1].count, 3u);
+
+    // Overflow past max_total fails closed and clears spans
+    CHECK_FALSE(record_ds_init_span(spans, total, 2u, 0u, 250u, 256u));
+    CHECK(spans.empty());
+    CHECK_EQ(total, 0u);
+
+    // Epoch retirement check
+    DsBindEpoch ep{};
+    ep.single_q_seq = 5u;
+    ep.mq_lane_val[0] = 10u; ep.mq_lane_val[1] = 2u; ep.mq_lane_val[2] = 0u;
+    uint64_t lc0[3] = {10u, 1u, 0u};
+    CHECK_FALSE(is_ds_epoch_retired(ep, 5u, lc0));
+    uint64_t lc1[3] = {10u, 2u, 0u};
+    CHECK_FALSE(is_ds_epoch_retired(ep, 4u, lc1));
+    CHECK(is_ds_epoch_retired(ep, 5u, lc1));
+}
