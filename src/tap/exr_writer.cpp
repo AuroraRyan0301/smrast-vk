@@ -8,6 +8,16 @@
 #include <dlfcn.h>
 #include <set>
 #include <sstream>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+
+#if __has_include(<zlib.h>)
+#include <zlib.h>
+#define SMRAST_HAVE_ZLIB_HEADER 1
+#else
+#define SMRAST_HAVE_ZLIB_HEADER 0
+#endif
 
 namespace smrast::tap {
 
@@ -16,12 +26,27 @@ namespace {
 using CompressBoundFn = unsigned long (*)(unsigned long);
 using Compress2Fn = int (*)(uint8_t*, unsigned long*, const uint8_t*, unsigned long, int);
 using UncompressFn = int (*)(uint8_t*, unsigned long*, const uint8_t*, unsigned long);
+#if SMRAST_HAVE_ZLIB_HEADER
+using ZlibVersionFn = const char* (*)();
+using DeflateInitFn = int (*)(z_streamp, int, const char*, int);
+using DeflateFn = int (*)(z_streamp, int);
+using DeflateResetFn = int (*)(z_streamp);
+using DeflateEndFn = int (*)(z_streamp);
+#endif
 
 struct ZlibDyn {
     void* handle = nullptr;
     CompressBoundFn compressBound = nullptr;
     Compress2Fn compress2 = nullptr;
     UncompressFn uncompress = nullptr;
+#if SMRAST_HAVE_ZLIB_HEADER
+    ZlibVersionFn zlibVersion = nullptr;
+    DeflateInitFn deflateInit_ = nullptr;
+    DeflateFn deflate = nullptr;
+    DeflateResetFn deflateReset = nullptr;
+    DeflateEndFn deflateEnd = nullptr;
+    bool stream_ready = false;
+#endif
     bool loaded = false;
 
     ZlibDyn() {
@@ -35,6 +60,14 @@ struct ZlibDyn {
             compress2 = reinterpret_cast<Compress2Fn>(dlsym(handle, "compress2"));
             uncompress = reinterpret_cast<UncompressFn>(dlsym(handle, "uncompress"));
             loaded = (compressBound && compress2 && uncompress);
+#if SMRAST_HAVE_ZLIB_HEADER
+            zlibVersion = reinterpret_cast<ZlibVersionFn>(dlsym(handle, "zlibVersion"));
+            deflateInit_ = reinterpret_cast<DeflateInitFn>(dlsym(handle, "deflateInit_"));
+            deflate = reinterpret_cast<DeflateFn>(dlsym(handle, "deflate"));
+            deflateReset = reinterpret_cast<DeflateResetFn>(dlsym(handle, "deflateReset"));
+            deflateEnd = reinterpret_cast<DeflateEndFn>(dlsym(handle, "deflateEnd"));
+            stream_ready = (loaded && zlibVersion && deflateInit_ && deflate && deflateReset && deflateEnd);
+#endif
         }
     }
 };
@@ -44,20 +77,95 @@ const ZlibDyn& get_zlib() noexcept {
     return z;
 }
 
+// Reusable per-worker zlib level-1 deflate stream (bit-exact with compress2(..., 1) while avoiding
+// per-scanline deflateInit/deflateEnd allocations across thousands of ZIPS scanlines).
+class ZlibDeflater {
+public:
+    ZlibDeflater() = default;
+    ~ZlibDeflater() {
+#if SMRAST_HAVE_ZLIB_HEADER
+        if (inited_) {
+            get_zlib().deflateEnd(&strm_);
+            inited_ = false;
+        }
+#endif
+    }
+    ZlibDeflater(const ZlibDeflater&) = delete;
+    ZlibDeflater& operator=(const ZlibDeflater&) = delete;
+
+    bool compress_level1(const uint8_t* src, size_t n, std::vector<uint8_t>& out_chunk) {
+        const auto& z = get_zlib();
+        if (!z.loaded || n == 0u) return false;
+        const unsigned long bound = z.compressBound(static_cast<unsigned long>(n));
+        out_chunk.resize(static_cast<size_t>(bound));
+#if SMRAST_HAVE_ZLIB_HEADER
+        if (z.stream_ready && n <= static_cast<size_t>(UINT_MAX) && bound <= static_cast<unsigned long>(UINT_MAX)) {
+            if (!inited_) {
+                strm_.zalloc = Z_NULL;
+                strm_.zfree = Z_NULL;
+                strm_.opaque = Z_NULL;
+                const char* ver = z.zlibVersion();
+                if (ver && z.deflateInit_(&strm_, 1, ver, static_cast<int>(sizeof(z_stream))) == Z_OK) {
+                    inited_ = true;
+                }
+            } else if (z.deflateReset(&strm_) != Z_OK) {
+                z.deflateEnd(&strm_);
+                inited_ = false;
+                strm_.zalloc = Z_NULL;
+                strm_.zfree = Z_NULL;
+                strm_.opaque = Z_NULL;
+                const char* ver = z.zlibVersion();
+                if (ver && z.deflateInit_(&strm_, 1, ver, static_cast<int>(sizeof(z_stream))) == Z_OK) {
+                    inited_ = true;
+                }
+            }
+            if (inited_) {
+                strm_.next_in = const_cast<Bytef*>(reinterpret_cast<const Bytef*>(src));
+                strm_.avail_in = static_cast<uInt>(n);
+                strm_.next_out = reinterpret_cast<Bytef*>(out_chunk.data());
+                strm_.avail_out = static_cast<uInt>(bound);
+                const int rc = z.deflate(&strm_, Z_FINISH);
+                if (rc == Z_STREAM_END) {
+                    const size_t produced = static_cast<size_t>(strm_.total_out);
+                    if (produced >= n) return false;
+                    out_chunk.resize(produced);
+                    return true;
+                }
+                z.deflateEnd(&strm_);
+                inited_ = false;
+            }
+        }
+#endif
+        unsigned long dst_len = bound;
+        const int rc = z.compress2(out_chunk.data(), &dst_len, src, static_cast<unsigned long>(n), 1);
+        if (rc != 0 || dst_len >= n) return false;
+        out_chunk.resize(static_cast<size_t>(dst_len));
+        return true;
+    }
+
+private:
+#if SMRAST_HAVE_ZLIB_HEADER
+    z_stream strm_{};
+    bool inited_ = false;
+#endif
+};
+
 // OpenEXR ImfZip exact forward transform: even/odd byte interleave + delta predictor.
 void exr_zip_apply_predictor(const uint8_t* raw, size_t n, std::vector<uint8_t>& tmp) {
     tmp.resize(n);
     if (n == 0u) return;
     const size_t half = (n + 1u) / 2u;
-    size_t t1 = 0u;
-    size_t t2 = half;
-    for (size_t i = 0u; i < n; ++i) {
-        if ((i & 1u) == 0u) tmp[t1++] = raw[i];
-        else tmp[t2++] = raw[i];
+    uint8_t* t1 = tmp.data();
+    uint8_t* t2 = tmp.data() + half;
+    size_t i = 0u;
+    for (; i + 1u < n; i += 2u) {
+        *t1++ = raw[i];
+        *t2++ = raw[i + 1u];
     }
-    for (size_t i = n - 1u; i >= 1u; --i) {
-        int d = static_cast<int>(tmp[i]) - static_cast<int>(tmp[i - 1u]) + 128;
-        tmp[i] = static_cast<uint8_t>(d & 0xFF);
+    if (i < n) *t1 = raw[i];
+    uint8_t* d = tmp.data();
+    for (size_t k = n - 1u; k >= 1u; --k) {
+        d[k] = static_cast<uint8_t>((static_cast<int>(d[k]) - static_cast<int>(d[k - 1u]) + 128) & 0xFF);
     }
 }
 
@@ -80,21 +188,13 @@ void exr_zip_reconstruct(std::vector<uint8_t>& buf, std::vector<uint8_t>& out) {
 }
 
 bool exr_zips_compress_scanline(const uint8_t* raw, size_t n,
+                                ZlibDeflater& deflater,
                                 std::vector<uint8_t>& scratch_pred,
                                 std::vector<uint8_t>& out_chunk) {
-    const auto& z = get_zlib();
-    if (!z.loaded || n == 0u) return false;
+    if (n == 0u) return false;
     exr_zip_apply_predictor(raw, n, scratch_pred);
-    unsigned long dst_len = z.compressBound(static_cast<unsigned long>(n));
-    out_chunk.resize(static_cast<size_t>(dst_len));
-    // Level 1 gives fast industrial write throughput while still achieving ~10x compression on ID/evidence masks.
-    int rc = z.compress2(out_chunk.data(), &dst_len, scratch_pred.data(), static_cast<unsigned long>(n), 1);
-    if (rc != 0 || dst_len >= n) {
-        // OpenEXR specification: if compressed size >= raw size, store raw bytes directly!
-        return false;
-    }
-    out_chunk.resize(static_cast<size_t>(dst_len));
-    return true;
+    // OpenEXR specification: if compressed size >= raw size, store raw bytes directly!
+    return deflater.compress_level1(scratch_pred.data(), n, out_chunk);
 }
 
 bool exr_zips_decompress_scanline(const uint8_t* chunk, size_t chunk_len,
@@ -275,14 +375,20 @@ ExrPart build_cryptomatte_part(const std::string& layer_name,
 
     // Precompute MurmurHash3_32 float ID for every observed non-zero asset ID + build complete JSON manifest (R3-13)
     std::map<uint64_t, std::string> complete_names;
+    std::unordered_set<uint64_t> seen_ids;
+    seen_ids.reserve(id_to_name.size() * 2u + 64u);
     for (const auto& kv : id_to_name) {
         if (kv.first == 0u || kv.second.empty()) continue;
         complete_names[kv.first] = kv.second;
+        seen_ids.insert(kv.first);
     }
     if (pixel_asset_id) {
+        uint64_t last_seen = 0u;
         for (size_t i = 0; i < npix; ++i) {
             const uint64_t aid = pixel_asset_id[i];
-            if (aid != 0u && complete_names.find(aid) == complete_names.end()) {
+            if (aid == 0u || aid == last_seen) continue;
+            last_seen = aid;
+            if (seen_ids.insert(aid).second) {
                 char fb[32];
                 std::snprintf(fb, sizeof(fb), "id_%016llx", static_cast<unsigned long long>(aid));
                 complete_names[aid] = fb;
@@ -290,7 +396,8 @@ ExrPart build_cryptomatte_part(const std::string& layer_name,
         }
     }
 
-    std::map<uint64_t, float> id_to_f32;
+    std::unordered_map<uint64_t, float> id_to_f32;
+    id_to_f32.reserve(complete_names.size() * 2u + 16u);
     std::ostringstream manifest;
     manifest << "{";
     bool first = true;
@@ -307,33 +414,37 @@ ExrPart build_cryptomatte_part(const std::string& layer_name,
     manifest << "}";
 
     // Rank 00 channels: R = id0 (float32), G = cov0 (1.0f for covered else 0.0f), B = id1 (0.0f), A = cov1 (0.0f)
-    std::vector<float> ch_r(npix, 0.0f), ch_g(npix, 0.0f), ch_b(npix, 0.0f), ch_a(npix, 0.0f);
-    if (pixel_asset_id) {
+    const std::string pfx = layer_name + "00.";
+    ExrChannel c_a{pfx + "A", ExrPixelType::FLOAT, std::vector<uint8_t>(npix * 4u, 0u)};
+    ExrChannel c_b{pfx + "B", ExrPixelType::FLOAT, std::vector<uint8_t>(npix * 4u, 0u)};
+    ExrChannel c_g{pfx + "G", ExrPixelType::FLOAT, std::vector<uint8_t>(npix * 4u, 0u)};
+    ExrChannel c_r{pfx + "R", ExrPixelType::FLOAT, std::vector<uint8_t>(npix * 4u, 0u)};
+    if (pixel_asset_id && !id_to_f32.empty()) {
+        uint8_t* r_bytes = c_r.data.data();
+        uint8_t* g_bytes = c_g.data.data();
+        const float kOne = 1.0f;
+        uint64_t last_aid = 0u;
+        float last_f = 0.0f;
+        bool last_hit = false;
         for (size_t i = 0; i < npix; ++i) {
-            uint64_t aid = pixel_asset_id[i];
+            const uint64_t aid = pixel_asset_id[i];
             if (aid == 0u) continue;
-            auto it = id_to_f32.find(aid);
-            if (it != id_to_f32.end()) {
-                ch_r[i] = it->second;
-                ch_g[i] = 1.0f;
+            if (aid != last_aid) {
+                last_aid = aid;
+                auto it = id_to_f32.find(aid);
+                last_hit = (it != id_to_f32.end());
+                last_f = last_hit ? it->second : 0.0f;
+            }
+            if (last_hit) {
+                std::memcpy(r_bytes + i * 4u, &last_f, 4u);
+                std::memcpy(g_bytes + i * 4u, &kOne, 4u);
             }
         }
     }
-
-    auto make_f32_ch = [&](const std::string& ch_name, const std::vector<float>& src) {
-        ExrChannel c{};
-        c.name = ch_name;
-        c.type = ExrPixelType::FLOAT;
-        c.data.resize(npix * 4u);
-        std::memcpy(c.data.data(), src.data(), npix * 4u);
-        return c;
-    };
-
-    const std::string pfx = layer_name + "00.";
-    part.channels.push_back(make_f32_ch(pfx + "A", ch_a));
-    part.channels.push_back(make_f32_ch(pfx + "B", ch_b));
-    part.channels.push_back(make_f32_ch(pfx + "G", ch_g));
-    part.channels.push_back(make_f32_ch(pfx + "R", ch_r));
+    part.channels.push_back(std::move(c_a));
+    part.channels.push_back(std::move(c_b));
+    part.channels.push_back(std::move(c_g));
+    part.channels.push_back(std::move(c_r));
 
     const std::string h7 = cryptomatte_hash_hex7(layer_name);
     part.string_attrs["cryptomatte/" + h7 + "/name"]       = layer_name;
@@ -345,7 +456,8 @@ ExrPart build_cryptomatte_part(const std::string& layer_name,
 
 bool encode_exr_multipart(const std::vector<ExrPart>& parts,
                           std::vector<uint8_t>& out_bytes,
-                          std::string* err_out) {
+                          std::string* err_out,
+                          uint32_t max_threads) {
     out_bytes.clear();
     if (parts.empty()) {
         if (err_out) *err_out = "encode_exr_multipart: zero parts";
@@ -472,21 +584,58 @@ bool encode_exr_multipart(const std::vector<ExrPart>& parts,
         out_bytes.resize(out_bytes.size() + static_cast<size_t>(sparts[pi].src->height) * 8u, 0u);
     }
 
-    // 4. Write scanline chunks (multi-part chunk header: i32 part_number, i32 y, i32 pixel_data_size)
-    std::vector<uint8_t> raw_line;
-    std::vector<uint8_t> scratch_pred;
-    std::vector<uint8_t> comp_line;
+    // 4. Write scanline chunks (multi-part chunk header: i32 part_number, i32 y, i32 pixel_data_size).
+    // ZIPS scanlines are compressed independently using reusable per-worker zlib streams and
+    // assembled strictly in (pi, y) order so output bytes are invariant to thread count.
+    struct ZipsTask { uint32_t pi; uint32_t y; };
+    std::vector<ZipsTask> zips_tasks;
+    std::vector<size_t> part_zips_base(sparts.size(), 0u);
+    size_t none_total_bytes = 0u;
+    const bool zlib_ok = get_zlib().loaded;
     for (size_t pi = 0; pi < sparts.size(); ++pi) {
         const auto& sp = sparts[pi];
         const ExrPart& p = *sp.src;
-        const bool use_zips = (p.compression == ExrCompression::ZIPS && get_zlib().loaded);
-        if (use_zips) raw_line.resize(sp.row_bytes);
-        for (uint32_t y = 0u; y < p.height; ++y) {
-            const uint64_t chunk_off = static_cast<uint64_t>(out_bytes.size());
-            std::memcpy(out_bytes.data() + offset_table_pos[pi] + static_cast<size_t>(y) * 8u, &chunk_off, 8u);
-            push_i32(out_bytes, static_cast<int32_t>(pi));
-            push_i32(out_bytes, static_cast<int32_t>(y));
-            if (use_zips) {
+        if (p.compression == ExrCompression::ZIPS && zlib_ok) {
+            part_zips_base[pi] = zips_tasks.size();
+            zips_tasks.reserve(zips_tasks.size() + static_cast<size_t>(p.height));
+            for (uint32_t y = 0u; y < p.height; ++y) {
+                zips_tasks.push_back({static_cast<uint32_t>(pi), y});
+            }
+        } else {
+            none_total_bytes += static_cast<size_t>(p.height) * (12u + sp.row_bytes);
+        }
+    }
+
+    if (!zips_tasks.empty()) {
+        uint32_t nthreads = 1u;
+        if (max_threads == 0u) {
+            if (zips_tasks.size() >= 128u) {
+                const uint32_t hw = std::thread::hardware_concurrency();
+                nthreads = std::clamp(hw > 1u ? (hw / 2u) : 1u, 1u, 8u);
+            }
+        } else if (max_threads > 1u && zips_tasks.size() >= 2u) {
+            nthreads = max_threads;
+        }
+        nthreads = std::min<uint32_t>(nthreads, static_cast<uint32_t>(zips_tasks.size()));
+
+        std::vector<std::vector<uint8_t>> slabs(nthreads);
+        std::vector<uint32_t> task_chunk_len(zips_tasks.size(), 0u);
+        std::vector<uint32_t> task_worker(zips_tasks.size(), 0u);
+        std::vector<size_t> task_slab_off(zips_tasks.size(), 0u);
+
+        auto run_slice = [&](uint32_t wi, size_t lo, size_t hi) {
+            ZlibDeflater deflater;
+            std::vector<uint8_t> raw_line;
+            std::vector<uint8_t> scratch_pred;
+            std::vector<uint8_t> comp_line;
+            auto& slab = slabs[wi];
+            slab.reserve((hi - lo) * 256u);
+            for (size_t ti = lo; ti < hi; ++ti) {
+                const uint32_t pi = zips_tasks[ti].pi;
+                const uint32_t y = zips_tasks[ti].y;
+                const auto& sp = sparts[pi];
+                const ExrPart& p = *sp.src;
+                raw_line.resize(sp.row_bytes);
                 size_t off = 0u;
                 for (const ExrChannel* c : sp.chans) {
                     const size_t bps = pixel_type_bytes(c->type);
@@ -495,20 +644,93 @@ bool encode_exr_multipart(const std::vector<ExrPart>& parts,
                     std::memcpy(raw_line.data() + off, src, line_bytes);
                     off += line_bytes;
                 }
-                if (exr_zips_compress_scanline(raw_line.data(), sp.row_bytes, scratch_pred, comp_line)) {
-                    push_i32(out_bytes, static_cast<int32_t>(comp_line.size()));
-                    out_bytes.insert(out_bytes.end(), comp_line.begin(), comp_line.end());
-                } else {
-                    push_i32(out_bytes, static_cast<int32_t>(sp.row_bytes));
-                    out_bytes.insert(out_bytes.end(), raw_line.begin(), raw_line.end());
+                const bool compressed = exr_zips_compress_scanline(
+                    raw_line.data(), sp.row_bytes, deflater, scratch_pred, comp_line);
+                const uint8_t* payload = compressed ? comp_line.data() : raw_line.data();
+                const size_t pay_len = compressed ? comp_line.size() : sp.row_bytes;
+                task_worker[ti] = wi;
+                task_slab_off[ti] = slab.size();
+                task_chunk_len[ti] = static_cast<uint32_t>(12u + pay_len);
+                push_i32(slab, static_cast<int32_t>(pi));
+                push_i32(slab, static_cast<int32_t>(y));
+                push_i32(slab, static_cast<int32_t>(pay_len));
+                const size_t cur = slab.size();
+                slab.resize(cur + pay_len);
+                if (pay_len > 0u) std::memcpy(slab.data() + cur, payload, pay_len);
+            }
+        };
+
+        if (nthreads == 1u) {
+            run_slice(0u, 0u, zips_tasks.size());
+        } else {
+            std::vector<std::thread> pool;
+            pool.reserve(nthreads - 1u);
+            const size_t total = zips_tasks.size();
+            for (uint32_t wi = 0u; wi + 1u < nthreads; ++wi) {
+                const size_t lo = (total * wi) / nthreads;
+                const size_t hi = (total * (wi + 1u)) / nthreads;
+                pool.emplace_back(run_slice, wi, lo, hi);
+            }
+            const size_t last_lo = (total * (nthreads - 1u)) / nthreads;
+            run_slice(nthreads - 1u, last_lo, total);
+            for (auto& th : pool) th.join();
+        }
+
+        size_t zips_total_bytes = 0u;
+        for (const auto& sl : slabs) zips_total_bytes += sl.size();
+        out_bytes.reserve(out_bytes.size() + zips_total_bytes + none_total_bytes);
+
+        for (size_t pi = 0; pi < sparts.size(); ++pi) {
+            const auto& sp = sparts[pi];
+            const ExrPart& p = *sp.src;
+            if (p.compression == ExrCompression::ZIPS && zlib_ok) {
+                const size_t base = part_zips_base[pi];
+                for (uint32_t y = 0u; y < p.height; ++y) {
+                    const size_t ti = base + static_cast<size_t>(y);
+                    const uint64_t chunk_off = static_cast<uint64_t>(out_bytes.size());
+                    std::memcpy(out_bytes.data() + offset_table_pos[pi] + static_cast<size_t>(y) * 8u, &chunk_off, 8u);
+                    const uint32_t clen = task_chunk_len[ti];
+                    const uint8_t* csrc = slabs[task_worker[ti]].data() + task_slab_off[ti];
+                    const size_t cur = out_bytes.size();
+                    out_bytes.resize(cur + clen);
+                    std::memcpy(out_bytes.data() + cur, csrc, clen);
                 }
             } else {
+                for (uint32_t y = 0u; y < p.height; ++y) {
+                    const uint64_t chunk_off = static_cast<uint64_t>(out_bytes.size());
+                    std::memcpy(out_bytes.data() + offset_table_pos[pi] + static_cast<size_t>(y) * 8u, &chunk_off, 8u);
+                    push_i32(out_bytes, static_cast<int32_t>(pi));
+                    push_i32(out_bytes, static_cast<int32_t>(y));
+                    push_i32(out_bytes, static_cast<int32_t>(sp.row_bytes));
+                    for (const ExrChannel* c : sp.chans) {
+                        const size_t bps = pixel_type_bytes(c->type);
+                        const size_t line_bytes = static_cast<size_t>(p.width) * bps;
+                        const uint8_t* src = c->data.data() + static_cast<size_t>(y) * line_bytes;
+                        const size_t cur = out_bytes.size();
+                        out_bytes.resize(cur + line_bytes);
+                        std::memcpy(out_bytes.data() + cur, src, line_bytes);
+                    }
+                }
+            }
+        }
+    } else {
+        out_bytes.reserve(out_bytes.size() + none_total_bytes);
+        for (size_t pi = 0; pi < sparts.size(); ++pi) {
+            const auto& sp = sparts[pi];
+            const ExrPart& p = *sp.src;
+            for (uint32_t y = 0u; y < p.height; ++y) {
+                const uint64_t chunk_off = static_cast<uint64_t>(out_bytes.size());
+                std::memcpy(out_bytes.data() + offset_table_pos[pi] + static_cast<size_t>(y) * 8u, &chunk_off, 8u);
+                push_i32(out_bytes, static_cast<int32_t>(pi));
+                push_i32(out_bytes, static_cast<int32_t>(y));
                 push_i32(out_bytes, static_cast<int32_t>(sp.row_bytes));
                 for (const ExrChannel* c : sp.chans) {
                     const size_t bps = pixel_type_bytes(c->type);
                     const size_t line_bytes = static_cast<size_t>(p.width) * bps;
                     const uint8_t* src = c->data.data() + static_cast<size_t>(y) * line_bytes;
-                    out_bytes.insert(out_bytes.end(), src, src + line_bytes);
+                    const size_t cur = out_bytes.size();
+                    out_bytes.resize(cur + line_bytes);
+                    std::memcpy(out_bytes.data() + cur, src, line_bytes);
                 }
             }
         }

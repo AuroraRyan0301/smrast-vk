@@ -59,9 +59,12 @@ ExrPart build_cryptomatte_part(const std::string& layer_name,
                                const std::map<uint64_t, std::string>& id_to_name);
 
 // Serialize a Multi-Part OpenEXR 2.0+ binary image (NONE or ZIPS scanline compression, bit-exact).
+// max_threads: 0 = auto (up to 8 threads for >=128 ZIPS scanlines), 1 = caller thread only, >1 = explicit cap.
+// Output bytes are strictly deterministic and identical regardless of max_threads.
 bool encode_exr_multipart(const std::vector<ExrPart>& parts,
                           std::vector<uint8_t>& out_bytes,
-                          std::string* err_out = nullptr);
+                          std::string* err_out = nullptr,
+                          uint32_t max_threads = 0u);
 
 struct ExrVerifyInfo {
     bool valid = false;

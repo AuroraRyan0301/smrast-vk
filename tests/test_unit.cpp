@@ -4429,6 +4429,68 @@ TEST_CASE("Round 3 P0/P1 regression gates: R3-07, R3-09, R3-13, R3-14, R3-16, re
         CHECK_EQ(vi.part_names.size(), 2u);
     }
 
+    SUBCASE("EXR ZIPS reusable deflate & parallel scanline encoding are bit-exact across thread counts") {
+        const uint32_t W = 131u; // odd byte width tests odd-length ImfZip predictor
+        const uint32_t H = 260u; // >= 128 scanlines triggers parallel auto mode
+        std::vector<uint64_t> ahash(static_cast<size_t>(W) * H, 0u);
+        std::map<uint64_t, std::string> names{{11u, "mesh/hero"}, {22u, "mesh/wall"}};
+        uint32_t rng = 0x12345678u;
+        auto next_u32 = [&]() {
+            rng ^= rng << 13u; rng ^= rng >> 17u; rng ^= rng << 5u;
+            return rng;
+        };
+        smrast::tap::ExrPart zpart{};
+        zpart.name = "identity"; zpart.width = W; zpart.height = H;
+        zpart.compression = smrast::tap::exr_zips_available() ? smrast::tap::ExrCompression::ZIPS : smrast::tap::ExrCompression::NONE;
+        std::vector<uint8_t> ch_u32(static_cast<size_t>(W) * H * 4u, 0u);
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                const size_t i = static_cast<size_t>(y) * W + x;
+                uint32_t v = (y % 5u == 0u) ? next_u32() : ((x / 16u) + (y / 32u) * 10u);
+                std::memcpy(ch_u32.data() + i * 4u, &v, 4u);
+                if (y >= 40u && y < 120u) ahash[i] = (x < 60u) ? 11u : ((x < 100u) ? 22u : 33u); // 33u auto-named
+            }
+        }
+        zpart.channels.push_back({"draw_id", smrast::tap::ExrPixelType::UINT, ch_u32});
+
+        // Interleave a NONE part between two ZIPS parts
+        smrast::tap::ExrPart npart{};
+        npart.name = "raw_mask"; npart.width = 17u; npart.height = 19u;
+        npart.compression = smrast::tap::ExrCompression::NONE;
+        std::vector<uint8_t> raw_ch(17u * 19u * 4u, 0xA5u);
+        npart.channels.push_back({"M", smrast::tap::ExrPixelType::UINT, raw_ch});
+
+        smrast::tap::ExrPart cpart = smrast::tap::build_cryptomatte_part("crypto_asset", W, H, ahash.data(), names);
+        cpart.compression = zpart.compression;
+        const std::vector<smrast::tap::ExrPart> parts = {zpart, npart, cpart};
+
+        std::vector<uint8_t> e1, e4, e8, e0;
+        std::string err;
+        REQUIRE(smrast::tap::encode_exr_multipart(parts, e1, &err, 1u));
+        REQUIRE(smrast::tap::encode_exr_multipart(parts, e4, &err, 4u));
+        REQUIRE(smrast::tap::encode_exr_multipart(parts, e8, &err, 8u));
+        REQUIRE(smrast::tap::encode_exr_multipart(parts, e0, &err, 0u));
+        CHECK(e1 == e4);
+        CHECK(e1 == e8);
+        CHECK(e1 == e0);
+
+        smrast::tap::ExrVerifyInfo vi{};
+        REQUIRE(smrast::tap::verify_exr_multipart(e0.data(), e0.size(), vi));
+        REQUIRE_EQ(vi.part_names.size(), 3u);
+        std::vector<uint8_t> dec_id, dec_raw, dec_cr;
+        REQUIRE(smrast::tap::decode_exr_part_channel(e0.data(), e0.size(), "identity", "draw_id", dec_id, &err));
+        REQUIRE(smrast::tap::decode_exr_part_channel(e0.data(), e0.size(), "raw_mask", "M", dec_raw, &err));
+        REQUIRE(smrast::tap::decode_exr_part_channel(e0.data(), e0.size(), "crypto_asset", "crypto_asset00.R", dec_cr, &err));
+        CHECK(dec_id == ch_u32);
+        CHECK(dec_raw == raw_ch);
+        CHECK(dec_cr == cpart.channels[3].data);
+        // Ensure auto-named unknown asset 33u appears in deterministic Cryptomatte manifest
+        const std::string h7 = smrast::tap::cryptomatte_hash_hex7("crypto_asset");
+        const auto mit = cpart.string_attrs.find("cryptomatte/" + h7 + "/manifest");
+        REQUIRE(mit != cpart.string_attrs.end());
+        CHECK(mit->second.find("id_0000000000000021") != std::string::npos);
+    }
+
     SUBCASE("R3-14 wire_decoder rejects UPLOAD_BATCH span-sum mismatch") {
         std::vector<uint8_t> pkt;
         auto push_u8 = [&](uint8_t v) { pkt.push_back(v); };
