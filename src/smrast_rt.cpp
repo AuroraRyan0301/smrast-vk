@@ -7,6 +7,7 @@
 // BVH build pipeline adapted from Mesa MIT (src/vulkan/runtime/bvh/) + Aila-Laine / tinybvh dual-child layout.
 
 #include "smrast_internal.h"
+#include "smrast_icd_internal.h"
 #include "smrast_rt.h"
 #include <spirv_cross_c.h>
 #include <algorithm>
@@ -372,6 +373,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdBuildAccelerationStructuresKHR(
     static std::atomic<uint64_t> s_total_leaves_built{0};
     static const bool kRtDbg = (sm_config().rt_dbg);
     uint64_t call_id = s_build_calls.fetch_add(1, std::memory_order_relaxed);
+    SmXrayGpuScope _xg_bas(scb, 3, "BuildAS(n=%u id=%llu)", infoCount, (unsigned long long)call_id);
     for (uint32_t bi = 0; bi < infoCount; ++bi) {
         const auto& info = pInfos[bi];
         const auto* ranges = ppBuildRangeInfos[bi];
@@ -2869,6 +2871,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdTraceRaysKHR(
     static const bool kRtDbgTr = (sm_config().rt_dbg);
     uint64_t tid = s_tr_calls.fetch_add(1, std::memory_order_relaxed);
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    SmXrayGpuScope _xg_tr(scb, 3, "TraceRays(%ux%ux%u id=%llu)", width, height, depth, (unsigned long long)tid);
     if (kRtDbgTr && (tid < 10 || (tid % 200) == 0)) {
         fprintf(stderr, "[SMRast-RT] CmdTraceRaysKHR #%llu (%ux%ux%u, pipe=%p)\n",
                 (unsigned long long)tid, width, height, depth,

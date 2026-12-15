@@ -1,6 +1,7 @@
 // smrast_raster_engine.cpp — SmRast-VK v0.3 HBM3 Rasterizer Buffers & Compute Pipelines
 // Supports: MRT (4x Color + HDR bpp), GPU-Driven DrawIndirect Prep, On-Demand Geometry Buffer Growth (<15ms init!)
 #include "smrast_internal.h"
+#include "smrast_icd_internal.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -108,6 +109,7 @@ static bool create_buf(SmDevice* dev, VkDeviceSize sz, VkBufferUsageFlags usage,
         if (use_bda) {
             VkBufferDeviceAddressInfo bdai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buf};
             *out_bda = dev->fn.GetBufferDeviceAddress(dev->real_dev, &bdai);
+            if (__builtin_expect(g_sm_dev_fault_en, 0)) sm_fault_bda_track(dev, buf, *out_bda, mr.size, "IntBuf");
         } else {
             *out_bda = 0;
         }
@@ -375,7 +377,6 @@ bool sm_ensure_gs_capacity(SmDevice* dev, uint32_t need_verts) {
     return true;
 }
 
-extern void sm_dump_pipe_stats(SmDevice* dev, VkPipeline pipe, const char* tag, uint32_t seq_id, uint32_t mode, const char* name = nullptr);
 
 static VkPipeline make_internal_pipe(SmDevice* dev, const char* spv_path, VkPipelineLayout pl) {
     std::vector<uint32_t> spv;

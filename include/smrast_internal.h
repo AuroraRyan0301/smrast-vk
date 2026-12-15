@@ -443,6 +443,13 @@ struct BackendDevFns {
     PFN_vkCmdCuLaunchKernelNVX CmdCuLaunchKernelNVX = nullptr;
     PFN_vkGetMemoryFdKHR GetMemoryFdKHR = nullptr;
     PFN_vkGetSemaphoreFdKHR GetSemaphoreFdKHR = nullptr;
+#ifdef VK_EXT_device_fault
+    PFN_vkGetDeviceFaultInfoEXT GetDeviceFaultInfoEXT = nullptr;
+#endif
+#ifdef VK_NV_device_diagnostic_checkpoints
+    PFN_vkCmdSetCheckpointNV CmdSetCheckpointNV = nullptr;
+    PFN_vkGetQueueCheckpointDataNV GetQueueCheckpointDataNV = nullptr;
+#endif
 };
 
 struct SmInstance {
@@ -1866,6 +1873,14 @@ struct SmDevice {
     std::vector<SmImage*> aliased_images; // protected by dev->mtx; exact memory-range overlap tracking for DX12 Placed Resources
     bool has_bda = false;
     bool has_bda_cr = false;
+    bool has_device_fault = false;
+    bool has_nv_checkpoints = false;
+    struct SmFaultBdaRec { uint64_t addr = 0; uint64_t size = 0; uint32_t seq = 0; char tag[48] = {0}; };
+    std::mutex fault_bda_mtx;
+    std::unordered_map<uint64_t, SmFaultBdaRec> fault_bda_live;
+    std::vector<SmFaultBdaRec> fault_bda_freed;
+    uint32_t fault_bda_seq = 0;
+    std::atomic<uint32_t> device_fault_dump_cnt{0};
     bool has_tbuf_bindless = false;
     bool has_dyn_rend_local_read = false;
     uint32_t max_uab_sampled_images = 1048576u;

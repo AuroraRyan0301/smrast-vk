@@ -13,6 +13,7 @@ std::atomic<int> g_sm_xray_frames{0};
 bool g_sm_xray_env = false;
 bool g_sm_xray_quiet = false;
 const bool g_sm_fault_trace_en = (sm_config().fault_trace);
+const bool g_sm_dev_fault_en = (sm_config().device_fault > 0);
 std::atomic<uint32_t> g_sm_comp_pipe_seq{0};
 SmXrayGpuState g_xray_gpu;
 const bool g_sm_tldiag_env = (sm_config().timeline_diag);
@@ -111,6 +112,129 @@ void sm_fault_bc_dump(const char* where, VkResult r) {
                           (k == e_id) ? " <<< LAST FINISHED" : "";
         fprintf(stderr, "  #%u: %s%s\n", k, g_xray_gpu.bc_desc[k % SmXrayGpuState::BC_RING], tag);
     }
+    fflush(stderr);
+}
+
+
+void sm_fault_bda_track(SmDevice* dev, VkBuffer real_buf, uint64_t addr, uint64_t size, const char* tag) {
+    if (!dev || !real_buf || !addr || !g_sm_dev_fault_en) return;
+    std::lock_guard<std::mutex> lk(dev->fault_bda_mtx);
+    SmDevice::SmFaultBdaRec rec{};
+    rec.addr = addr; rec.size = size; rec.seq = ++dev->fault_bda_seq;
+    if (tag) { snprintf(rec.tag, sizeof(rec.tag), "%s", tag); }
+    dev->fault_bda_live[(uint64_t)(uintptr_t)real_buf] = rec;
+}
+
+void sm_fault_bda_free(SmDevice* dev, VkBuffer real_buf) {
+    if (!dev || !real_buf || !g_sm_dev_fault_en) return;
+    std::lock_guard<std::mutex> lk(dev->fault_bda_mtx);
+    auto it = dev->fault_bda_live.find((uint64_t)(uintptr_t)real_buf);
+    if (it != dev->fault_bda_live.end()) {
+        if (dev->fault_bda_freed.size() >= 65536u) {
+            dev->fault_bda_freed.erase(dev->fault_bda_freed.begin(), dev->fault_bda_freed.begin() + 16384u);
+        }
+        dev->fault_bda_freed.push_back(it->second);
+        dev->fault_bda_live.erase(it);
+    }
+}
+
+void sm_dump_device_fault(SmDevice* dev, SmQueue* q, const char* where, VkResult r) {
+    if (!dev) return;
+    if (g_sm_fault_trace_en) sm_fault_bc_dump(where, r);
+    if (!g_sm_dev_fault_en) return;
+    uint32_t n_dump = dev->device_fault_dump_cnt.fetch_add(1u, std::memory_order_acq_rel);
+    if (n_dump >= 3u) return;
+    fprintf(stderr, "[SmDeviceFault] #%u %s returned %d (draw=%u ds_cache_gen=%llu rec_seq=%u)\n",
+            n_dump, where ? where : "?", (int)r,
+            dev->rast.draw_cursor.load(std::memory_order_relaxed),
+            (unsigned long long)dev->rast.ds_cache_gen.load(std::memory_order_relaxed),
+            g_xray_gpu.bc_seq);
+#ifdef VK_EXT_device_fault
+    if (dev->has_device_fault && dev->fn.GetDeviceFaultInfoEXT) {
+        VkDeviceFaultCountsEXT cnt{VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT, nullptr, 0, 0, 0};
+        VkResult fr = dev->fn.GetDeviceFaultInfoEXT(dev->real_dev, &cnt, nullptr);
+        if (fr == VK_SUCCESS || fr == VK_INCOMPLETE) {
+            std::vector<VkDeviceFaultAddressInfoEXT> addrs(cnt.addressInfoCount);
+            std::vector<VkDeviceFaultVendorInfoEXT> vends(cnt.vendorInfoCount);
+            std::vector<uint8_t> vbin(cnt.vendorBinarySize);
+            VkDeviceFaultInfoEXT info{VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT, nullptr, {},
+                                      addrs.empty() ? nullptr : addrs.data(),
+                                      vends.empty() ? nullptr : vends.data(),
+                                      vbin.empty() ? nullptr : vbin.data()};
+            fr = dev->fn.GetDeviceFaultInfoEXT(dev->real_dev, &cnt, &info);
+            fprintf(stderr, "[SmDeviceFault] EXT_device_fault r=%d desc=\"%s\" addrs=%u vendors=%u vbin=%llu\n",
+                    (int)fr, info.description, cnt.addressInfoCount, cnt.vendorInfoCount,
+                    (unsigned long long)cnt.vendorBinarySize);
+            for (uint32_t i = 0; i < cnt.addressInfoCount && i < (uint32_t)addrs.size(); ++i) {
+                uint64_t a = addrs[i].reportedAddress;
+                fprintf(stderr, "  ADDR[%u]: type=%d addr=0x%llx prec=0x%llx",
+                        i, (int)addrs[i].addressType, (unsigned long long)a, (unsigned long long)addrs[i].addressPrecision);
+                if (a >= 0x10000ull) {
+                    std::lock_guard<std::mutex> lk(dev->fault_bda_mtx);
+                    for (const auto& kv : dev->fault_bda_live) {
+                        if (a >= kv.second.addr && a < kv.second.addr + kv.second.size) {
+                            fprintf(stderr, " [LIVE %s +0x%llx/0x%llx seq=%u]", kv.second.tag,
+                                    (unsigned long long)(a - kv.second.addr), (unsigned long long)kv.second.size, kv.second.seq);
+                            break;
+                        }
+                    }
+                    for (auto it = dev->fault_bda_freed.rbegin(); it != dev->fault_bda_freed.rend(); ++it) {
+                        if (a >= it->addr && a < it->addr + it->size) {
+                            fprintf(stderr, " [FREED %s +0x%llx/0x%llx seq=%u]", it->tag,
+                                    (unsigned long long)(a - it->addr), (unsigned long long)it->size, it->seq);
+                            break;
+                        }
+                    }
+                }
+                fprintf(stderr, "\n");
+            }
+            for (uint32_t i = 0; i < cnt.vendorInfoCount && i < (uint32_t)vends.size(); ++i) {
+                fprintf(stderr, "  VEND[%u]: code=0x%llx data=0x%llx desc=\"%s\"\n",
+                        i, (unsigned long long)vends[i].vendorFaultCode,
+                        (unsigned long long)vends[i].vendorFaultData, vends[i].description);
+            }
+        }
+    }
+#endif
+#ifdef VK_NV_device_diagnostic_checkpoints
+    if (dev->has_nv_checkpoints && dev->fn.GetQueueCheckpointDataNV) {
+        std::vector<SmQueue*> qs;
+        auto add_q = [&](SmQueue* cand) {
+            if (!cand || !cand->real_q) return;
+            for (SmQueue* ex : qs) if (ex->real_q == cand->real_q) return;
+            qs.push_back(cand);
+        };
+        add_q(q);
+        add_q(dev->main_queue);
+        for (SmQueue* eq : dev->queues) add_q(eq);
+        for (SmQueue* aq : dev->dag_async_queues) add_q(aq);
+        for (size_t qi = 0; qi < qs.size(); ++qi) {
+            uint32_t qc = 0u;
+            dev->fn.GetQueueCheckpointDataNV(qs[qi]->real_q, &qc, nullptr);
+            if (qc == 0u) continue;
+            std::vector<VkCheckpointDataNV> cps(qc, VkCheckpointDataNV{VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV, nullptr, (VkPipelineStageFlagBits)0, nullptr});
+            dev->fn.GetQueueCheckpointDataNV(qs[qi]->real_q, &qc, cps.data());
+            fprintf(stderr, "[SmDeviceFault] NV_checkpoints q[%zu] (%u entries):\n", qi, qc);
+            uint32_t max_id = 0u, min_id = UINT32_MAX;
+            for (uint32_t i = 0; i < qc; ++i) {
+                uintptr_t raw = (uintptr_t)cps[i].pCheckpointMarker;
+                uint32_t id = (uint32_t)(raw >> 1);
+                bool is_end = (raw & 1u) != 0u;
+                const char* desc = (id > 0u) ? g_xray_gpu.bc_desc[id % SmXrayGpuState::BC_RING] : "?";
+                fprintf(stderr, "  CP[%u]: stage=0x%x %s #%u: %s\n", i, (unsigned)cps[i].stage, is_end ? "END  " : "BEGIN", id, desc);
+                if (id > 0u) { max_id = std::max(max_id, id); min_id = std::min(min_id, id); }
+            }
+            if (max_id > 0u) {
+                uint32_t lo = (min_id > 6u) ? (min_id - 6u) : 1u;
+                uint32_t hi = std::min(g_xray_gpu.bc_seq, max_id + 12u);
+                fprintf(stderr, "[SmDeviceFault] Recorded scopes [%u..%u] around checkpoints:\n", lo, hi);
+                for (uint32_t k = lo; k <= hi; ++k) {
+                    fprintf(stderr, "  #%u: %s\n", k, g_xray_gpu.bc_desc[k % SmXrayGpuState::BC_RING]);
+                }
+            }
+        }
+    }
+#endif
     fflush(stderr);
 }
 
@@ -2097,6 +2221,12 @@ static VKAPI_ATTR void VKAPI_CALL sm_flt_CmdWriteTimestamp2(VkCommandBuffer cb, 
     if (auto* ent = sm_cb_filter_get(cb)) { sm_cb_filter_flush_bar(cb, ent); ent->raw->CmdWriteTimestamp2(cb, ps, qp, q); }
 }
 
+#ifdef VK_NV_device_diagnostic_checkpoints
+static VKAPI_ATTR void VKAPI_CALL sm_flt_CmdSetCheckpointNV(VkCommandBuffer cb, const void* marker) {
+    if (auto* ent = sm_cb_filter_get(cb)) { sm_cb_filter_flush_bar(cb, ent); ent->raw->CmdSetCheckpointNV(cb, marker); }
+}
+#endif
+
 static void sm_install_backend_cb_filter(SmDevice* dev) {
     dev->raw_fn = dev->fn;
     if (sm_config().no_cb_filter) return;
@@ -2129,6 +2259,9 @@ static void sm_install_backend_cb_filter(SmDevice* dev) {
     dev->fn.CmdClearColorImage     = sm_flt_CmdClearColorImage;
     if (dev->raw_fn.CmdWriteTimestamp)  dev->fn.CmdWriteTimestamp  = sm_flt_CmdWriteTimestamp;
     if (dev->raw_fn.CmdWriteTimestamp2) dev->fn.CmdWriteTimestamp2 = sm_flt_CmdWriteTimestamp2;
+#ifdef VK_NV_device_diagnostic_checkpoints
+    if (dev->raw_fn.CmdSetCheckpointNV) dev->fn.CmdSetCheckpointNV = sm_flt_CmdSetCheckpointNV;
+#endif
 }
 
 static void sm_uninstall_backend_cb_filter(SmDevice* dev) {
@@ -2619,6 +2752,33 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
     bool want_ext_sem = maybe_add_bext(VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME) &&
                         maybe_add_bext(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
 
+    bool want_dev_fault = false, want_nv_cp = false;
+#ifdef VK_EXT_device_fault
+    VkPhysicalDeviceFaultFeaturesEXT df_feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT, nullptr, VK_TRUE, VK_FALSE};
+    if (g_sm_dev_fault_en && maybe_add_bext(VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
+        want_dev_fault = true;
+        chain_tail(&df_feat);
+    }
+#endif
+#ifdef VK_NV_device_diagnostic_checkpoints
+    if (g_sm_dev_fault_en && maybe_add_bext(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME)) {
+        want_nv_cp = true;
+    }
+#endif
+#ifdef VK_NV_device_diagnostics_config
+    VkPhysicalDeviceDiagnosticsConfigFeaturesNV dc_feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DIAGNOSTICS_CONFIG_FEATURES_NV, nullptr, VK_TRUE};
+    VkDeviceDiagnosticsConfigCreateInfoNV dc_ci{
+        VK_STRUCTURE_TYPE_DEVICE_DIAGNOSTICS_CONFIG_CREATE_INFO_NV, nullptr,
+        VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_SHADER_DEBUG_INFO_BIT_NV |
+        VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_RESOURCE_TRACKING_BIT_NV |
+        VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_AUTOMATIC_CHECKPOINTS_BIT_NV |
+        VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_SHADER_ERROR_REPORTING_BIT_NV};
+    if (sm_config().device_fault >= 2 && maybe_add_bext(VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME)) {
+        chain_tail(&dc_feat);
+        chain_tail(&dc_ci);
+    }
+#endif
+    (void)want_dev_fault; (void)want_nv_cp;
     VkDeviceCreateInfo bdci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f2, 0, 1, &qci, 0, nullptr,
                             (uint32_t)bexts.size(), bexts.data(), nullptr};
     VkDevice rdev = VK_NULL_HANDLE;
@@ -2697,6 +2857,23 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
     dev->has_bda_cr = dev->has_bda && (f12.bufferDeviceAddressCaptureReplay == VK_TRUE) &&
                       (dev->fn.GetDeviceMemoryOpaqueCaptureAddress != nullptr);
     dev->has_tbuf_bindless = tbuf_bl_ok && spd->profile.enable_bindless && (dev->fn.CreateBufferView != nullptr);
+#ifdef VK_EXT_device_fault
+    if (want_dev_fault) {
+        LOAD_D(GetDeviceFaultInfoEXT);
+        dev->has_device_fault = (dev->fn.GetDeviceFaultInfoEXT != nullptr);
+    }
+#endif
+#ifdef VK_NV_device_diagnostic_checkpoints
+    if (want_nv_cp) {
+        LOAD_D(CmdSetCheckpointNV);
+        LOAD_D(GetQueueCheckpointDataNV);
+        dev->has_nv_checkpoints = (dev->fn.CmdSetCheckpointNV != nullptr && dev->fn.GetQueueCheckpointDataNV != nullptr);
+    }
+#endif
+    if (g_sm_dev_fault_en) {
+        fprintf(stderr, "[SmDeviceFault] enabled=%d ext_device_fault=%d nv_checkpoints=%d\n",
+                sm_config().device_fault, (int)dev->has_device_fault, (int)dev->has_nv_checkpoints);
+    }
 #undef LOAD_D
 
     sm_install_backend_cb_filter(dev);
@@ -2844,6 +3021,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_DeviceWaitIdle(VkDevice device) {
     SM_TRACE_SYNC("DeviceWaitIdle enter");
     auto* dev = reinterpret_cast<SmDevice*>(device);
     VkResult r = dev->fn.DeviceWaitIdle(dev->real_dev);
+    if (r == VK_ERROR_DEVICE_LOST) sm_dump_device_fault(dev, nullptr, "DeviceWaitIdle", r);
     SM_TRACE_SYNC("DeviceWaitIdle -> %d", (int)r);
     return r;
 }
@@ -2853,6 +3031,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_QueueWaitIdle(VkQueue queue) {
     auto* q = reinterpret_cast<SmQueue*>(queue);
     std::lock_guard<std::mutex> qlk(q->mtx);
     VkResult r = q->dev->fn.QueueWaitIdle(q->real_q);
+    if (r == VK_ERROR_DEVICE_LOST) sm_dump_device_fault(q->dev, q, "QueueWaitIdle", r);
     SM_TRACE_SYNC("QueueWaitIdle(q=%p) -> %d", (void*)queue, (int)r);
     return r;
 }
@@ -2990,6 +3169,7 @@ VkResult sm_dag_execute_submit2(SmQueue* q, uint32_t count, const VkSubmitInfo2*
                                  lane_subs[0].empty() ? nullptr : lane_subs[0].data(), fence);
     }
     if (r != VK_SUCCESS) {
+        if (r == VK_ERROR_DEVICE_LOST) { dev->device_lost.store(true, std::memory_order_release); sm_dump_device_fault(dev, q, "DAG_QueueSubmit2_L0", r); }
         fprintf(stderr, "[SmRast] ERROR: DAG QueueSubmit2(lane=0, n=%zu) failed: %d\n", lane_subs[0].size(), (int)r);
         return r;
     }
@@ -2999,6 +3179,7 @@ VkResult sm_dag_execute_submit2(SmQueue* q, uint32_t count, const VkSubmitInfo2*
         std::lock_guard<std::mutex> aqlk(aq->mtx);
         VkResult ar = dev->fn.QueueSubmit2(aq->real_q, (uint32_t)lane_subs[L].size(), lane_subs[L].data(), VK_NULL_HANDLE);
         if (ar != VK_SUCCESS) {
+            if (ar == VK_ERROR_DEVICE_LOST) { dev->device_lost.store(true, std::memory_order_release); sm_dump_device_fault(dev, aq, "DAG_QueueSubmit2_LA", ar); }
             fprintf(stderr, "[SmRast] ERROR: DAG QueueSubmit2(lane=%u, n=%zu) failed: %d\n", L, lane_subs[L].size(), (int)ar);
             return ar;
         }
@@ -3186,7 +3367,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit(
     if (g_sm_prof_en) g_sm_prof.submits.fetch_add(1, std::memory_order_relaxed);
     sm_xray_on_submit(q);
     SM_TRACE("QueueSubmit(n=%u, fence=%p) -> %d", submitCount, (void*)fence, (int)r);
-    if (r == VK_ERROR_DEVICE_LOST) q->dev->device_lost.store(true, std::memory_order_release);
+    if (r == VK_ERROR_DEVICE_LOST) { q->dev->device_lost.store(true, std::memory_order_release); sm_dump_device_fault(q->dev, q, "QueueSubmit", r); }
     if (r != VK_SUCCESS) fprintf(stderr, "[SmRast] ERROR: QueueSubmit returned %d\n", (int)r);
     return r;
 }
@@ -3739,6 +3920,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_DestroyBuffer(VkDevice d, VkBuffer b, const
         dev->ds_destroy_gen.fetch_add(1, std::memory_order_release);
         dev->ds_dyn_ubo_gen.fetch_add(1, std::memory_order_release);
     }
+    if (__builtin_expect(g_sm_dev_fault_en, 0)) sm_fault_bda_free(dev, sb->real_buf);
     dev->fn.DestroyBuffer(dev->real_dev, sb->real_buf, nullptr);
     delete sb;
 }
@@ -3753,6 +3935,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_BindBufferMemory(VkDevice d, VkBuffer b
         if (dev->has_bda && (sb->usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)) {
             VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, sb->real_buf};
             sb->bda_addr = dev->fn.GetBufferDeviceAddress(dev->real_dev, &ai);
+            if (__builtin_expect(g_sm_dev_fault_en, 0) && sb->bda_addr) sm_fault_bda_track(dev, sb->real_buf, sb->bda_addr, sb->size, "SmBuf");
         }
         sb->bound_mem = m;
         sb->bound_off = o;

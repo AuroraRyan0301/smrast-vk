@@ -3209,8 +3209,8 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
         }
     }
     SmXrayGpuScope _xg_drw(scb, is_indirect ? 1 : ((fused_quad || small_tri_coop) ? 2 : 0),
-        "Draw(%ux%u v=%u i=%u t=%u idx=%d fq=%d sc=%d fsd=%d wd=%d occ=%d bl=%d m4=%d se=%d stn=%d dft=%d rsn=%d)",
-        W, H, vert_or_idx_count, instance_count, total_tris, (int)indexed,
+        "Draw(p=#%u %ux%u v=%u i=%u t=%u idx=%d fq=%d sc=%d fsd=%d wd=%d occ=%d bl=%d m4=%d se=%d stn=%d dft=%d rsn=%d)",
+        pipe->seq_id, W, H, vert_or_idx_count, instance_count, total_tris, (int)indexed,
         vsfs_quad_fused ? 2 : (int)fused_quad, (int)small_tri_coop,
         (int)pipe->fs_has_discard, (int)pipe->fs_writes_depth, (int)occ_active, (int)any_blend,
         (int)use_mode4, (int)pipe->fs_sem.has_side_effects(),
@@ -3593,7 +3593,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
     }
     {
         static const bool kXraySubS = (sm_config().xray_sub);
-        SmXrayGpuScope _xg_vs((g_sm_fault_trace_en || direct_2d || is_indirect || (kXraySubS && (W == 1280u && total_tris == 7200u))) ? scb : nullptr,
+        SmXrayGpuScope _xg_vs((g_sm_fault_trace_en || g_sm_dev_fault_en || direct_2d || is_indirect || (kXraySubS && (W == 1280u && total_tris == 7200u))) ? scb : nullptr,
                               7, "  -> VS(v=%u inst=%u ind=%d)",
                               vert_or_idx_count, instance_count, (int)is_indirect);
         if (is_indirect)               dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, 0);
@@ -3838,7 +3838,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
 
         {
             static const bool kXraySubS = (sm_config().xray_sub);
-            SmXrayGpuScope _xg_bin((g_sm_fault_trace_en || direct_2d || is_indirect || (kXraySubS && (use_mode4 || use_emit || total_tris >= 1000u || W >= 4096u))) ? scb : nullptr, 7, "  -> Bin(tris=%u ind=%d d2d=%d)", total_tris, (int)bin_is_ind, (int)direct_2d);
+            SmXrayGpuScope _xg_bin((g_sm_fault_trace_en || g_sm_dev_fault_en || direct_2d || is_indirect || (kXraySubS && (use_mode4 || use_emit || total_tris >= 1000u || W >= 4096u))) ? scb : nullptr, 7, "  -> Bin(tris=%u ind=%d d2d=%d)", total_tris, (int)bin_is_ind, (int)direct_2d);
             uint64_t sb_dep_bda = dep_img ? dep_img->attach_bda : dev->rast.dummy_buf_bda;
             uint64_t sb_hiz_bda = (dep_img && dep_img->hiz_bda) ? dep_img->hiz_bda : dev->rast.dummy_buf_bda;
             uint32_t sb_ctas = bin_is_ind
@@ -4047,14 +4047,14 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
                 }
             } else if (m4_direct_ok) {
                 static const bool kXraySubM4 = (sm_config().xray_sub);
-                SmXrayGpuScope _xg_m4((g_sm_fault_trace_en || kXraySubM4) ? scb : nullptr, 7, "  -> M4Dir(t=%u bl=%d fsd=%d)",
-                                      total_tris, (int)any_blend, (int)pipe->fs_has_discard);
+                SmXrayGpuScope _xg_m4((g_sm_fault_trace_en || g_sm_dev_fault_en || kXraySubM4) ? scb : nullptr, 7, "  -> M4Dir(p=#%u vm=0x%x sl=%u ds=%u bp=%u cap=%u tpt=%u)",
+                                      pipe->seq_id, s_m4_vm, rslot, slot, single_bp_slot, cap_tiles, s_max_tpt);
                 dev->fn.CmdDispatch(scb->real_cb, tx * ty, 1u, 1u);
                 emit_pure_compute_barrier(scb);
             } else {
                 static const bool kXraySubM4f = (sm_config().xray_sub);
-                SmXrayGpuScope _xg_m4((g_sm_fault_trace_en || kXraySubM4f) ? scb : nullptr, 7, "  -> M4Fused(t=%u bl=%d fsd=%d)",
-                                      total_tris, (int)any_blend, (int)pipe->fs_has_discard);
+                SmXrayGpuScope _xg_m4((g_sm_fault_trace_en || g_sm_dev_fault_en || kXraySubM4f) ? scb : nullptr, 7, "  -> M4Fused(p=#%u vm=0x%x sl=%u ds=%u bp=%u cap=%u tpt=%u hiz=%d)",
+                                      pipe->seq_id, s_m4_vm, rslot, slot, single_bp_slot, cap_tiles, s_max_tpt, (int)can_use_hiz);
                 ensure_s_ind_bar();
                 dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, 32u);
                 emit_pure_compute_barrier(scb);
@@ -4074,7 +4074,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
             uint64_t s_hiz_bda = (dep_img && dep_img->hiz_bda) ? dep_img->hiz_bda : dev->rast.dummy_buf_bda;
             uint32_t s_tile_wgs = s_tile_wgs_all;
             static const bool kXraySubS = (sm_config().xray_sub);
-            SmXrayGpuScope _xg_fn((g_sm_fault_trace_en || direct_2d || is_indirect || (kXraySubS && ((W == 64u && H == 64u && total_tris >= 1000u) || (W == 1280u && total_tris == 7200u)))) ? scb : nullptr, 7, "  -> Fine(%ux%u d2d=%d)", W, H, (int)direct_2d);
+            SmXrayGpuScope _xg_fn((g_sm_fault_trace_en || g_sm_dev_fault_en || direct_2d || is_indirect || (kXraySubS && ((W == 64u && H == 64u && total_tris >= 1000u) || (W == 1280u && total_tris == 7200u)))) ? scb : nullptr, 7, "  -> Fine(%ux%u d2d=%d)", W, H, (int)direct_2d);
             bool s_painter_only = (((rflags & 8u) == 0u) || use_late_z || (((rflags >> 4u) & 7u) == 7u));
             bool s_hopper_fine_ok = false;
             uint64_t s_stn_bda = dep_img ? dep_img->stencil_bda : 0ULL;
@@ -4151,7 +4151,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
             }
             {
                 static const bool kXraySubS = (sm_config().xray_sub);
-                SmXrayGpuScope _xg_fs((g_sm_fault_trace_en || direct_2d || is_indirect || (kXraySubS && ((W == 64u && H == 64u && total_tris >= 1000u) || (W == 1280u && total_tris == 7200u)))) ? scb : nullptr,
+                SmXrayGpuScope _xg_fs((g_sm_fault_trace_en || g_sm_dev_fault_en || direct_2d || is_indirect || (kXraySubS && ((W == 64u && H == 64u && total_tris >= 1000u) || (W == 1280u && total_tris == 7200u)))) ? scb : nullptr,
                                       7, "  -> FS(%ux%u d2d=%d p=%p)", W, H, (int)direct_2d, (void*)pipe);
                 if (direct_2d || fused_quad) dev->fn.CmdDispatch(scb->real_cb, tx, ty, 1);
                 else if (small_pers_fs)           dev->fn.CmdDispatch(scb->real_cb, s_tile_wgs_all, 1, 1);

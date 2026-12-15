@@ -70,6 +70,7 @@ extern std::atomic<int> g_sm_xray_frames;
 extern bool g_sm_xray_env;
 extern bool g_sm_xray_quiet;
 extern const bool g_sm_fault_trace_en;
+extern const bool g_sm_dev_fault_en;
 extern std::atomic<uint32_t> g_sm_comp_pipe_seq;
 extern std::atomic<uint32_t> g_wave_diag_cnt;
 extern std::atomic<bool> g_sm_process_exiting;
@@ -106,6 +107,9 @@ extern SmXrayGpuState g_xray_gpu;
 
 void sm_fault_bc_ensure(SmDevice* dev);
 void sm_fault_bc_dump(const char* where, VkResult r);
+void sm_dump_device_fault(SmDevice* dev, SmQueue* q, const char* where, VkResult r);
+void sm_fault_bda_track(SmDevice* dev, VkBuffer real_buf, uint64_t addr, uint64_t size, const char* tag);
+void sm_fault_bda_free(SmDevice* dev, VkBuffer real_buf);
 void sm_xray_gpu_ensure(SmDevice* dev);
 void sm_xray_gpu_dump(SmDevice* dev, bool final_frame = true);
 
@@ -113,16 +117,17 @@ struct SmXrayGpuScope {
     SmCommandBuffer* scb = nullptr;
     uint32_t q1 = UINT32_MAX;
     uint32_t bc_id = 0;
+    uint32_t cp_id = 0;
     SmXrayGpuScope() = default;
     SmXrayGpuScope(SmCommandBuffer* cb, uint8_t cat, const char* fmt, ...) {
-        if (!cb || (!g_sm_fault_trace_en && g_sm_xray_frames.load(std::memory_order_relaxed) <= 0)) return;
+        if (!cb || (!g_sm_fault_trace_en && !g_sm_dev_fault_en && g_sm_xray_frames.load(std::memory_order_relaxed) <= 0)) return;
         va_list ap; va_start(ap, fmt);
         begin_va(cb, cat, fmt, ap);
         va_end(ap);
     }
     void begin(SmCommandBuffer* cb, uint8_t cat, const char* fmt, ...) {
         end();
-        if (!cb || (!g_sm_fault_trace_en && g_sm_xray_frames.load(std::memory_order_relaxed) <= 0)) return;
+        if (!cb || (!g_sm_fault_trace_en && !g_sm_dev_fault_en && g_sm_xray_frames.load(std::memory_order_relaxed) <= 0)) return;
         va_list ap; va_start(ap, fmt);
         begin_va(cb, cat, fmt, ap);
         va_end(ap);
@@ -145,6 +150,20 @@ struct SmXrayGpuScope {
                 scb = cb;
                 bc_id = id;
             }
+        }
+        if (g_sm_dev_fault_en) {
+            uint32_t id = (bc_id != 0u) ? bc_id : ++g_xray_gpu.bc_seq;
+            if (bc_id == 0u) {
+                memcpy(g_xray_gpu.bc_desc[id % SmXrayGpuState::BC_RING], tmp_desc, sizeof(tmp_desc));
+                g_xray_gpu.bc_cb[id % SmXrayGpuState::BC_RING] = (void*)cb;
+            }
+            scb = cb;
+            cp_id = id;
+#ifdef VK_NV_device_diagnostic_checkpoints
+            if (cb->dev->fn.CmdSetCheckpointNV && cb->real_cb) {
+                cb->dev->fn.CmdSetCheckpointNV(cb->real_cb, (const void*)((uintptr_t)id << 1));
+            }
+#endif
         }
         if (g_sm_xray_frames.load(std::memory_order_relaxed) > 0) {
             sm_xray_gpu_ensure(cb->dev);
@@ -170,7 +189,12 @@ struct SmXrayGpuScope {
                                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
             scb->dev->fn.CmdFillBuffer(scb->real_cb, g_xray_gpu.bc_buf, 4, 4, bc_id);
         }
-        scb = nullptr; q1 = UINT32_MAX; bc_id = 0;
+#ifdef VK_NV_device_diagnostic_checkpoints
+        if (scb && cp_id != 0u && scb->dev->fn.CmdSetCheckpointNV && scb->real_cb) {
+            scb->dev->fn.CmdSetCheckpointNV(scb->real_cb, (const void*)(((uintptr_t)cp_id << 1) | 1u));
+        }
+#endif
+        scb = nullptr; q1 = UINT32_MAX; bc_id = 0; cp_id = 0;
     }
     ~SmXrayGpuScope() { end(); }
 };

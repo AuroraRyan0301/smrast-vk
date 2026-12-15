@@ -1054,6 +1054,10 @@ static void sm_wave_exec_stage2_wave(SmCommandBuffer* scb, const std::vector<SmW
             SmXrayGpuScope _xg_m5;
             if (kM5Xray && is_m5_stageA) {
                 _xg_m5.begin(scb, 7, "    -> M5(m=%u p=#%u sl=%d)", m, fp->seq_id, (int)(target_pipe != fp->fs_comp_pipe));
+            } else if (g_sm_dev_fault_en) {
+                _xg_m5.begin(scb, 7, "    -> FS(m=%u p=#%u m4=%d vm=0x%x m5=%d sl=%u pfs=%d tp=%d)",
+                             m, fp->seq_id, (int)J.mode4_single, J.m4_var_mask, (int)is_m5_stageA, J.slot_id,
+                             (int)use_pfs, (int)(target_pipe != fp->fs_comp_pipe));
             }
             if (J.is_nanite) {
                 const uint32_t hdr_base = (J.mode5_atest && L > 0u) ? SM_DC_NANITE_LAY_BASE : 5120u;
@@ -1102,7 +1106,7 @@ static void sm_wave_exec_stage2_wave(SmCommandBuffer* scb, const std::vector<SmW
     }
 
     static const bool kXraySubW = (sm_config().xray_sub);
-    SmCommandBuffer* sub_cb_w = kXraySubW ? scb : nullptr;
+    SmCommandBuffer* sub_cb_w = (kXraySubW || g_sm_dev_fault_en) ? scb : nullptr;
     bool any_ind_bar = single_uber_done;
     if (!single_uber_done) {
         // Phase 2A: All N jobs' Bin back-to-back with ZERO barriers between them! (skipped if already hoisted!)

@@ -828,7 +828,9 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_WaitForFences(VkDevice d, uint32_t n, const Vk
     SM_TRACE("WaitForFences(n=%u, timeout=%llu) enter", n, (unsigned long long)t);
     SM_TRACE_SYNC("WaitForFences(n=%u, f0=%p, all=%u, t=%llu) enter", n, n ? (void*)f[0] : nullptr, (unsigned)all, (unsigned long long)t);
     uint64_t t0 = (g_sm_prof_en || g_sm_tldiag_env) ? sm_prof_now_us() : 0;
-    VkResult r = reinterpret_cast<SmDevice*>(d)->fn.WaitForFences(reinterpret_cast<SmDevice*>(d)->real_dev, n, f, all, t);
+    auto* wdev = reinterpret_cast<SmDevice*>(d);
+    VkResult r = wdev->fn.WaitForFences(wdev->real_dev, n, f, all, t);
+    if (r == VK_ERROR_DEVICE_LOST || (r == VK_TIMEOUT && t >= 2000000000ull)) sm_dump_device_fault(wdev, nullptr, "WaitForFences", r);
     if (g_sm_prof_en || g_sm_tldiag_env) {
         uint64_t dt = sm_prof_now_us() - t0;
         if (g_sm_prof_en) g_sm_prof.wait_fences_us.fetch_add(dt, std::memory_order_relaxed);
@@ -863,6 +865,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_WaitSemaphores(VkDevice d, const VkSemaphoreWa
     SM_TRACE_SYNC("WaitSemaphores(n=%u, s0=%p, val0=%llu, t=%llu) enter", wi ? wi->semaphoreCount : 0, (wi && wi->semaphoreCount) ? (void*)wi->pSemaphores[0] : nullptr, (unsigned long long)wval0, (unsigned long long)t);
     uint64_t t0 = (g_sm_prof_en || g_sm_tldiag_env) ? sm_prof_now_us() : 0;
     VkResult r = dev->fn.WaitSemaphores(dev->real_dev, wi, t);
+    if (r == VK_ERROR_DEVICE_LOST || (r == VK_TIMEOUT && t >= 2000000000ull)) sm_dump_device_fault(dev, nullptr, "WaitSemaphores", r);
     if (g_sm_prof_en || g_sm_tldiag_env) {
         uint64_t dt = sm_prof_now_us() - t0;
         if (g_sm_prof_en) g_sm_prof.wait_sems_us.fetch_add(dt, std::memory_order_relaxed);
@@ -1244,6 +1247,7 @@ VKAPI_ATTR VkDeviceAddress VKAPI_CALL sm_GetBufferDeviceAddress(VkDevice d, cons
         addr = fn ? fn(dev->real_dev, &m) : 0;
     }
     if (addr != 0 && sb->bda_addr == 0) sb->bda_addr = addr;
+    if (__builtin_expect(g_sm_dev_fault_en, 0) && addr != 0) sm_fault_bda_track(dev, sb->real_buf, addr, sb->size, "SmBufBDA");
     if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_get_bda(info->buffer, addr);
     return addr;
 }
@@ -2048,6 +2052,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_QueueBindSparse(VkQueue q, uint32_t bindInfoCo
                         if (sb->bda_addr == 0 && dev->has_bda && (sb->usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)) {
                             VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, sb->real_buf};
                             sb->bda_addr = dev->fn.GetBufferDeviceAddress(dev->real_dev, &ai);
+                            if (__builtin_expect(g_sm_dev_fault_en, 0)) sm_fault_bda_track(dev, sb->real_buf, sb->bda_addr, sb->size, "SparseBuf");
                         }
                         b.buffer = sb->real_buf;
                     }
@@ -2067,6 +2072,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_QueueBindSparse(VkQueue q, uint32_t bindInfoCo
         }
         std::lock_guard<std::mutex> qlk(sq->mtx);
         VkResult sr = dev->fn.QueueBindSparse(sq->real_q, bindInfoCount, bindInfoCount ? mod.data() : nullptr, fence);
+        if (sr == VK_ERROR_DEVICE_LOST) sm_dump_device_fault(dev, sq, "QueueBindSparse", sr);
         if (sr == VK_SUCCESS && __builtin_expect(g_sm_calllog_enabled, 0) && bindInfoCount > 0 && pBindInfo)
             sm_calllog_on_bind_sparse(bindInfoCount, pBindInfo);
         return sr;

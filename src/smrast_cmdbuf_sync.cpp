@@ -520,6 +520,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdCopyImage(VkCommandBuffer cb, VkImage s, VkImag
         return;
     }
     sm_flush_draw_batch(scb);
+    SmXrayGpuScope _xg_df(scb, 6, "CopyImg(n=%u)", n);
     sm_flush_deferred_bar_for_xfer(scb);
     auto* si = from_h<SmImage>(s);
     auto* di = from_h<SmImage>(d);
@@ -734,6 +735,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer 
         return;
     }
     sm_flush_draw_batch(scb);
+    SmXrayGpuScope _xg_df(scb, 6, "CopyB2I(n=%u)", n);
     sm_flush_deferred_bar_for_xfer(scb);
     auto* di = from_h<SmImage>(d);
     auto* sb = from_h<SmBuffer>(s);
@@ -878,6 +880,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdCopyImageToBuffer(VkCommandBuffer cb, VkImage s
         return;
     }
     sm_flush_draw_batch(scb);
+    SmXrayGpuScope _xg_df(scb, 6, "CopyI2B(n=%u)", n);
     sm_flush_deferred_bar_for_xfer(scb);
     auto* si = from_h<SmImage>(s);
     auto* db = from_h<SmBuffer>(d);
@@ -2374,7 +2377,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit2(
                  count ? submits[0].signalSemaphoreInfoCount : 0,
                  (count && submits[0].signalSemaphoreInfoCount && submits[0].pSignalSemaphoreInfos) ? (unsigned long long)submits[0].pSignalSemaphoreInfos[0].value : 0ull,
                  (void*)fence, (int)r);
-        if (r == VK_ERROR_DEVICE_LOST) q->dev->device_lost.store(true, std::memory_order_release);
+        if (r == VK_ERROR_DEVICE_LOST) { q->dev->device_lost.store(true, std::memory_order_release); sm_dump_device_fault(q->dev, q, "QueueSubmit2", r); }
         if (r != VK_SUCCESS) fprintf(stderr, "[SmRast] ERROR: QueueSubmit2 returned %d\n", (int)r);
         return r;
     }
