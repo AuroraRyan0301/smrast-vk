@@ -67,6 +67,16 @@ static GlobalShaderc& sm_get_shaderc() {
 
 static std::atomic<uint64_t> g_tmp_seq{0};
 
+static std::string sm_spv_cache_path(const char* name) {
+    const std::string& dir = sm_config().shader_cache_dir;
+    if (!dir.empty()) {
+        if (dir.back() == '/') return dir + name;
+        return dir + "/" + name;
+    }
+    return std::string("/tmp/") + name;
+}
+
+
 // Pure SPIR-V binary IR passes (sm_sink_op_sampled_image, sm_strip_explicit_lod_bias,
 // sm_promote_ubo_array_to_ssbo, sm_sanitize_divergent_workgroup_barrier_ir,
 // sm_lower_msaa_image_to_1x, sm_lower_wave_a4_spirv) live in src/smrast_spirv_ir.cpp.
@@ -87,8 +97,10 @@ bool sm_sanitize_divergent_workgroup_barrier(std::vector<uint32_t>& spv) {
                 return true;
             }
         }
-        char spv_path[256];
-        snprintf(spv_path, sizeof(spv_path), "/tmp/smrast_v12v_cache_san_%016llx.spv", (unsigned long long)h);
+        char spv_name[128];
+        snprintf(spv_name, sizeof(spv_name), "smrast_v12v_cache_san_%016llx.spv", (unsigned long long)h);
+        const std::string spv_path_s = sm_spv_cache_path(spv_name);
+        const char* spv_path = spv_path_s.c_str();
         {
             std::ifstream cached(spv_path, std::ios::binary | std::ios::ate);
             if (cached.good()) {
@@ -135,8 +147,8 @@ bool sm_sanitize_divergent_workgroup_barrier(std::vector<uint32_t>& spv) {
                         sm_sink_op_sampled_image(rt);
                         sm_promote_ubo_array_to_ssbo(rt);
                         sm_lower_msaa_image_to_1x(rt);
-                        char tmp_path[300];
-                        snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d.%llu", spv_path, (int)getpid(), (unsigned long long)g_tmp_seq.fetch_add(1));
+                        const std::string tmp_path_s = spv_path_s + ".tmp." + std::to_string((int)getpid()) + "." + std::to_string((unsigned long long)g_tmp_seq.fetch_add(1));
+                        const char* tmp_path = tmp_path_s.c_str();
                         std::ofstream fout(tmp_path, std::ios::binary);
                         if (fout.good()) {
                             fout.write((const char*)rt.data(), rt.size() * 4);
@@ -175,8 +187,10 @@ bool compile_glsl_to_spv(const std::string& glsl, const char* tag,
     }
 
     // 2. Warm disk cache (<0.1 ms, written atomically via rename so 16 threads never race!)
-    char spv_path[256];
-    snprintf(spv_path, sizeof(spv_path), "/tmp/smrast_v13n_cache_%s_%016llx.spv", tag, (unsigned long long)h);
+    char spv_name[128];
+    snprintf(spv_name, sizeof(spv_name), "smrast_v13n_cache_%s_%016llx.spv", tag, (unsigned long long)h);
+    const std::string spv_path_s = sm_spv_cache_path(spv_name);
+    const char* spv_path = spv_path_s.c_str();
     {
         std::ifstream cached(spv_path, std::ios::binary | std::ios::ate);
         if (cached.good()) {
@@ -286,8 +300,8 @@ bool compile_glsl_to_spv(const std::string& glsl, const char* tag,
     }
 
     {
-        char tmp_path[300];
-        snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d.%llu", spv_path, (int)getpid(), (unsigned long long)g_tmp_seq.fetch_add(1));
+        const std::string tmp_path_s = spv_path_s + ".tmp." + std::to_string((int)getpid()) + "." + std::to_string((unsigned long long)g_tmp_seq.fetch_add(1));
+        const char* tmp_path = tmp_path_s.c_str();
         std::ofstream out(tmp_path, std::ios::binary);
         if (out.good()) {
             out.write((const char*)out_spv.data(), out_spv.size() * 4);
