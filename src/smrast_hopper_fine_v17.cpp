@@ -406,7 +406,6 @@ STD_CLR_BAR:
         selp.f32 %f37, %f11, %f15, %p1; selp.f32 %f38, %f12, %f16, %p1;
         selp.f32 %f39, %f33, %f35, %p1; selp.f32 %f40, %f34, %f36, %p1; neg.f32 %f40, %f40;
         mov.u32 %r60, s_e2; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f37, %f38, %f39, %f40};
-        sub.rn.f32 %f17, %f17, %f13; sub.rn.f32 %f21, %f21, %f13;
         mov.u32 %r60, s_zinv; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f13, %f17, %f21, %f25};
         shl.b32 %r59, %r58, 2;
         mov.u32 %r60, s_tid_tl; add.u32 %r60, %r60, %r59; st.shared.u32 [%r60], %r56;
@@ -716,7 +715,6 @@ PACK_MB:
     selp.f32 %f39, %f33, %f35, %p1; selp.f32 %f40, %f34, %f36, %p1; neg.f32 %f40, %f40;
     mov.u32 %r60, s_e2; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f37, %f38, %f39, %f40};
 
-    sub.rn.f32 %f17, %f17, %f13; sub.rn.f32 %f21, %f21, %f13;
     mov.u32 %r60, s_zinv; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f13, %f17, %f21, %f25};
     shl.b32 %r59, %r58, 2;
     mov.u32 %r60, s_tid_tl; add.u32 %r60, %r60, %r59; st.shared.u32 [%r60], %r56;
@@ -808,11 +806,7 @@ TRI_LOOP:
 
     // Canonical barycentric depth z0 + dz1*l1 + dz2*l2 & NaN guard (strict .rn prevents ptxas FMA contraction vs GLSL precise!)
     mov.u32 %r79, s_zinv; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
-    mul.rn.f32 %f39, %f41, %f38;
-    mul.rn.f32 %f40, %f43, %f38;
-    sub.rn.f32 %f42, 0f3F800000, %f39; sub.rn.f32 %f42, %f42, %f40;
-    fma.rn.f32 %f45, %f40, %f36, %f35;
-    fma.rn.f32 %f45, %f42, %f37, %f45;
+    )PTX" SM_PTX_INTERP_DEPTH("%f41", "%f43", "%f44", "%f35", "%f36", "%f37", "%f45") R"PTX(
     max.f32 %f45, %f45, 0f00000000; min.f32 %f45, %f45, 0f3F800000;
     setp.ge.f32 %p1, %f45, 0f00000000; setp.le.f32 %p2, %f45, 0f3F800000;
     and.pred %p1, %p1, %p2; @!%p1 bra TRI_LOOP;
@@ -1423,7 +1417,6 @@ BP_STD_BAR0:
         sub.f32 %f35, %f11, %f15; neg.f32 %f35, %f35; sub.f32 %f36, %f12, %f16; neg.f32 %f36, %f36;
         selp.f32 %f37, %f11, %f15, %p1; selp.f32 %f38, %f12, %f16, %p1; selp.f32 %f39, %f33, %f35, %p1; selp.f32 %f40, %f34, %f36, %p1; neg.f32 %f40, %f40;
         mov.u32 %r60, s_e2; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f37, %f38, %f39, %f40};
-        sub.rn.f32 %f17, %f17, %f13; sub.rn.f32 %f21, %f21, %f13;
         mov.u32 %r60, s_zinv; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f13, %f17, %f21, %f25};
         shl.b32 %r59, %r58, 2;
         mov.u32 %r60, s_tid_tl; add.u32 %r60, %r60, %r59; st.shared.u32 [%r60], %r56;
@@ -1865,7 +1858,6 @@ BP_PACK_MB:
     sub.f32 %f35, %f11, %f15; neg.f32 %f35, %f35; sub.f32 %f36, %f12, %f16; neg.f32 %f36, %f36;
     selp.f32 %f37, %f11, %f15, %p1; selp.f32 %f38, %f12, %f16, %p1; selp.f32 %f39, %f33, %f35, %p1; selp.f32 %f40, %f34, %f36, %p1; neg.f32 %f40, %f40;
     mov.u32 %r60, s_e2; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f37, %f38, %f39, %f40};
-    sub.rn.f32 %f17, %f17, %f13; sub.rn.f32 %f21, %f21, %f13;
     mov.u32 %r60, s_zinv; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f13, %f17, %f21, %f25};
     shl.b32 %r59, %r58, 2;
     mov.u32 %r60, s_tid_tl; add.u32 %r60, %r60, %r59; st.shared.u32 [%r60], %r56;
@@ -1956,9 +1948,7 @@ BP_TRI_LOOP:
     @%p2  bra BP_TRI_LOOP;
 
     mov.u32 %r79, s_zinv; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
-    mul.rn.f32 %f39, %f41, %f38; mul.rn.f32 %f40, %f43, %f38;
-    sub.rn.f32 %f42, 0f3F800000, %f39; sub.rn.f32 %f42, %f42, %f40;
-    fma.rn.f32 %f45, %f40, %f36, %f35; fma.rn.f32 %f45, %f42, %f37, %f45;
+    )PTX" SM_PTX_INTERP_DEPTH("%f41", "%f43", "%f44", "%f35", "%f36", "%f37", "%f45") R"PTX(
     max.f32 %f45, %f45, 0f00000000; min.f32 %f45, %f45, 0f3F800000;
     setp.ge.f32 %p1, %f45, 0f00000000; setp.le.f32 %p2, %f45, 0f3F800000;
     and.pred %p1, %p1, %p2; @!%p1 bra BP_TRI_LOOP;

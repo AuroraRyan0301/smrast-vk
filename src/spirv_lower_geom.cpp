@@ -962,6 +962,7 @@ bool sm_lower_tess_ctrl_spirv(const std::vector<uint32_t>& in_spv,
     body = replace_ident(body, "gl_InvocationID", "int(gl_LocalInvocationID.x)");
     body = replace_ident(body, "gl_PrimitiveID", "int(gl_WorkGroupID.x)");
     body = replace_ident(body, "gl_PatchVerticesIn", "int(sm_ts.in_cp)");
+    body = replace_ident(body, "gl_BuiltIn_14", "sm_ts.in_cp");
     body = replace_ident(body, "gl_MaxPatchVertices", "32");
     body = replace_ident(body, "gl_ViewIndex", "int(sm_ts.view_index)");
     body = std::regex_replace(body, std::regex(R"(\bvoid\s+main\s*\(\s*\))"), "void sm_user_tcs_main()");
@@ -1214,6 +1215,7 @@ bool sm_lower_tess_eval_spirv(const std::vector<uint32_t>& in_spv,
     body = replace_ident(body, "gl_TessLevelInner", "sm_tess_inner");
     body = replace_ident(body, "gl_PrimitiveID", "sm_prim_id");
     body = replace_ident(body, "gl_PatchVerticesIn", "int(sm_ts.out_cp)");
+    body = replace_ident(body, "gl_BuiltIn_14", "sm_ts.out_cp");
     body = replace_ident(body, "gl_MaxPatchVertices", "32");
     body = replace_ident(body, "gl_ViewIndex", "int(sm_ts.view_index)");
     body = std::regex_replace(body, std::regex(R"(\bvoid\s+main\s*\(\s*\))"), "void sm_user_tes_main()");

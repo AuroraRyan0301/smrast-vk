@@ -2674,7 +2674,8 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                     if (seen_mq) {
                         if (coal_active) flush_coalesced_mq();
                         flush_mq_uploads();
-                        if (!device_lost && mq_present_fences[cur_slot]) {
+                        const bool has_cf_pending = (mq_reorderer.pending_count() > 0u || dag_tracker.unresolved_count() > 0u || !pending_v2_commits.empty());
+                        if (!device_lost && mq_present_fences[cur_slot] && !mq_present_inflight[cur_slot] && !has_cf_pending) {
                             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
                             VkResult sr = QueueSubmit(q_slots[0], 1, &si, mq_present_fences[cur_slot]);
                             if (sr == VK_SUCCESS) mq_present_inflight[cur_slot] = true;

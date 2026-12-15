@@ -314,9 +314,12 @@ int main(int argc, char** argv) {
     VkInstance inst = VK_NULL_HANDLE;
     VK_CHK(vkCreateInstance(&ici, nullptr, &inst));
 
-    uint32_t pd_cnt = 1;
-    VkPhysicalDevice pd = VK_NULL_HANDLE;
-    VK_CHK(vkEnumeratePhysicalDevices(inst, &pd_cnt, &pd));
+    uint32_t pd_cnt = 0;
+    VK_CHK(vkEnumeratePhysicalDevices(inst, &pd_cnt, nullptr));
+    if (pd_cnt == 0) { fprintf(stderr, "No Vulkan physical devices\n"); return 1; }
+    std::vector<VkPhysicalDevice> pds(pd_cnt);
+    VK_CHK(vkEnumeratePhysicalDevices(inst, &pd_cnt, pds.data()));
+    VkPhysicalDevice pd = pds[0];
 
     uint32_t qf_cnt = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_cnt, nullptr);

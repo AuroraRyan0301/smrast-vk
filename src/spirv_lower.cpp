@@ -965,7 +965,19 @@ bool rewrite_ubo_to_bda_ref(std::string& body,
         const uint32_t max_struct_ubo = kNoBlExtUbo ? 4096u : 65536u;
         bool has_any_arr = false;
         for (const auto& bm : blk.members) if (bm.array_size > 0) { has_any_arr = true; break; }
-        if (blk.batchable && !has_any_arr && blk.byte_size > 0 && blk.byte_size <= max_struct_ubo) {
+        bool layout_aligned = true;
+        {
+            for (const auto& bm : blk.members) {
+                uint32_t esz = (bm.basetype == SPVC_BASETYPE_FP16 || bm.basetype == SPVC_BASETYPE_UINT16 || bm.basetype == SPVC_BASETYPE_INT16) ? 2u
+                             : (bm.basetype == SPVC_BASETYPE_FP64 || bm.basetype == SPVC_BASETYPE_UINT64 || bm.basetype == SPVC_BASETYPE_INT64) ? 8u : 4u;
+                uint32_t req = (bm.vecsize <= 1u) ? esz : ((bm.vecsize == 2u) ? (2u * esz) : (4u * esz));
+                if (qual == "std140" && (bm.cols > 1u || bm.array_size > 0u)) req = std::max(req, 16u);
+                if ((bm.offset % req) != 0u || (bm.cols > 1u && bm.matrix_stride > 0u && (bm.matrix_stride % req) != 0u)) {
+                    layout_aligned = false; break;
+                }
+            }
+        }
+        if (blk.batchable && layout_aligned && !has_any_arr && blk.byte_size > 0 && blk.byte_size <= max_struct_ubo) {
             std::string ref_ty = "SmBdaUbo" + std::to_string(ubo_slot);
             std::ostringstream repl;
             uint32_t align = (blk.byte_size < 16u) ? 4u : 16u;

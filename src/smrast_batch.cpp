@@ -3262,8 +3262,14 @@ static void sm_batch_emit_blend_peel(SmBatchRasterCtx& ctx) {
             }
             if (B.eff_dwrite && B.can_use_hiz) emit_pure_compute_barrier(scb);
         } else {
-            fprintf(stderr, "[SmRast ERROR] Mode-4 untruncated shader unavailable for batched blend draw (pipe=#%u tris=%u bda=%d)\n",
-                    B.fs_owner_pipe ? B.fs_owner_pipe->seq_id : 0u, B.accum_tris, (int)dev->has_bda);
+            fprintf(stderr, "[SmRast ERROR] Mode-4 untruncated shader unavailable for batched blend draw (pipe=#%u tris=%u bda=%d is_ss=%d stest=%d dep=%d stnbuf=%d fok=%d/%d tbda=%d/%d m4p=%p m4_eq_base=%d)\n",
+                    B.fs_owner_pipe ? B.fs_owner_pipe->seq_id : 0u, B.accum_tris, (int)dev->has_bda,
+                    (int)is_single_small, (int)B.eff_stest, (int)(B.dep_img != nullptr),
+                    (int)(B.dep_img && B.dep_img->stencil_buf != VK_NULL_HANDLE),
+                    (int)(B.fs_owner_pipe && B.fs_owner_pipe->fs_fused_blend_ok),
+                    (int)(B.fs_owner_pipe && B.fs_owner_pipe->fs_fused_depth_ok),
+                    (int)(S.tile_count_bda != 0ULL), (int)(S.tile_bins_bda != 0ULL),
+                    (void*)m4_pipe, (int)(m4_pipe != VK_NULL_HANDLE && B.fs_owner_pipe && m4_pipe == B.fs_owner_pipe->fs_comp_pipe));
         }
 }
 

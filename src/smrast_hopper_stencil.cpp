@@ -863,12 +863,7 @@ MASK_LOOP:
     // Canonical depth d = clamp(z0 + (z1-z0)*l1 + (z2-z0)*l2, 0.0, 1.0)
     mov.u32 %r58, s_zinv; add.u32 %r58, %r58, %r57;
     ld.shared.v4.f32 {%f24, %f25, %f26, %f27}, [%r58];
-    mul.rn.f32 %f35, %f32, %f27; // l1 = e1 * inv_area
-    mul.rn.f32 %f36, %f33, %f27; // l2 = e2 * inv_area
-    sub.f32 %f25, %f25, %f24;
-    sub.f32 %f26, %f26, %f24;
-    fma.rn.f32 %f37, %f35, %f25, %f24;
-    fma.rn.f32 %f37, %f36, %f26, %f37;
+    )PTX" SM_PTX_INTERP_DEPTH("%f31", "%f32", "%f33", "%f24", "%f25", "%f26", "%f37") R"PTX(
     max.f32 %f37, %f37, 0.0; min.f32 %f37, %f37, 1.0; // d
     setp.ge.f32 %p1, %f37, 0.0; setp.le.f32 %p2, %f37, 1.0; and.pred %p1, %p1, %p2;
     @!%p1 bra MASK_LOOP;
@@ -1459,13 +1454,7 @@ F_MASK_LOOP:
     // Canonical depth interpolation z0 + (z1-z0)*l1 + (z2-z0)*l2
     mov.u32 %r53, s_zinv; add.u32 %r53, %r53, %r57;
     ld.shared.v4.f32 {%f10, %f11, %f12, %f13}, [%r53];
-    mul.f32 %f20, %f17, %f13;
-    mul.f32 %f21, %f18, %f13;
-    sub.f32 %f22, 1.0, %f20; sub.f32 %f22, %f22, %f21;
-    sub.f32 %f11, %f11, %f10;
-    sub.f32 %f12, %f12, %f10;
-    fma.rn.f32 %f23, %f21, %f11, %f10;
-    fma.rn.f32 %f23, %f22, %f12, %f23;
+    )PTX" SM_PTX_INTERP_DEPTH("%f17", "%f18", "%f19", "%f10", "%f11", "%f12", "%f23") R"PTX(
     max.f32 %f23, %f23, 0.0; min.f32 %f23, %f23, 1.0; // d
     setp.ge.f32 %p1, %f23, 0.0; setp.le.f32 %p2, %f23, 1.0; and.pred %p1, %p1, %p2;
     @!%p1 bra F_MASK_LOOP;
@@ -2072,7 +2061,6 @@ DL_A_HIZ_OK:
         sub.f32 %f35, %f11, %f15; neg.f32 %f35, %f35; sub.f32 %f36, %f12, %f16; neg.f32 %f36, %f36;
         selp.f32 %f37, %f11, %f15, %p1; selp.f32 %f38, %f12, %f16, %p1; selp.f32 %f39, %f33, %f35, %p1; selp.f32 %f40, %f34, %f36, %p1; neg.f32 %f40, %f40;
         mov.u32 %r60, s_e2; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f37, %f38, %f39, %f40};
-        sub.f32 %f17, %f17, %f13; sub.f32 %f21, %f21, %f13;
         mov.u32 %r60, s_zinv; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f13, %f17, %f21, %f25};
         shl.b32 %r59, %r58, 2;
         mov.u32 %r60, s_tid_tl; add.u32 %r60, %r60, %r59; st.shared.u32 [%r60], %r56;
@@ -2155,9 +2143,7 @@ DL_A_NO_TID_SKIP:
 
     // Canonical depth interpolation + NaN check
     mov.u32 %r79, s_zinv; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
-    mul.rn.f32 %f39, %f41, %f38; mul.rn.f32 %f40, %f43, %f38;
-    sub.rn.f32 %f42, 0f3F800000, %f39; sub.rn.f32 %f42, %f42, %f40;
-    fma.rn.f32 %f45, %f40, %f36, %f35; fma.rn.f32 %f45, %f42, %f37, %f45;
+    )PTX" SM_PTX_INTERP_DEPTH("%f41", "%f43", "%f44", "%f35", "%f36", "%f37", "%f45") R"PTX(
     max.f32 %f45, %f45, 0f00000000; min.f32 %f45, %f45, 0f3F800000;
     setp.ge.f32 %p1, %f45, 0f00000000; setp.le.f32 %p2, %f45, 0f3F800000; and.pred %p1, %p1, %p2;
     @!%p1 bra DL_A_TRI;
@@ -2400,7 +2386,6 @@ DL_B_HIZ_OK:
         sub.f32 %f35, %f11, %f15; neg.f32 %f35, %f35; sub.f32 %f36, %f12, %f16; neg.f32 %f36, %f36;
         selp.f32 %f37, %f11, %f15, %p1; selp.f32 %f38, %f12, %f16, %p1; selp.f32 %f39, %f33, %f35, %p1; selp.f32 %f40, %f34, %f36, %p1; neg.f32 %f40, %f40;
         mov.u32 %r60, s_e2; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f37, %f38, %f39, %f40};
-        sub.f32 %f17, %f17, %f13; sub.f32 %f21, %f21, %f13;
         mov.u32 %r60, s_zinv; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f13, %f17, %f21, %f25};
         shl.b32 %r59, %r58, 2;
         mov.u32 %r60, s_tid_tl; add.u32 %r60, %r60, %r59; st.shared.u32 [%r60], %r56;
@@ -2481,9 +2466,7 @@ DL_B_TRI:
     @%p2  bra DL_B_TRI;
 
     mov.u32 %r79, s_zinv; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
-    mul.rn.f32 %f39, %f41, %f38; mul.rn.f32 %f40, %f43, %f38;
-    sub.rn.f32 %f42, 0f3F800000, %f39; sub.rn.f32 %f42, %f42, %f40;
-    fma.rn.f32 %f45, %f40, %f36, %f35; fma.rn.f32 %f45, %f42, %f37, %f45;
+    )PTX" SM_PTX_INTERP_DEPTH("%f41", "%f43", "%f44", "%f35", "%f36", "%f37", "%f45") R"PTX(
     max.f32 %f45, %f45, 0f00000000; min.f32 %f45, %f45, 0f3F800000;
     setp.ge.f32 %p1, %f45, 0f00000000; setp.le.f32 %p2, %f45, 0f3F800000; and.pred %p1, %p1, %p2;
     @!%p1 bra DL_B_TRI;

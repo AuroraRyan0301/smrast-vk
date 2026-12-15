@@ -183,6 +183,13 @@ inline bool try_alloc_staging_ring_slice(uint64_t& head, uint64_t tail, uint64_t
     return false;
 }
 
+// Ring head/tail may only be reset to 0 when no submitted, staged, or unsubmitted
+// coalesced inline-preamble copy references the ring.
+inline bool can_reset_staging_ring(bool inflight_empty, bool has_staging_in_batch,
+                                   bool coal_active, bool coal_inline_had_staging) noexcept {
+    return inflight_empty && !has_staging_in_batch && !(coal_active && coal_inline_had_staging);
+}
+
 // Multi-threaded DX12 (LOCKSTEP=0) capture can emit SMCL_OP_SUBMIT_MQ_V2 at the tail of frame N
 // on an async queue thread while Present cuts frame N, landing SMCL_OP_SUBMIT_COMMIT at the head
 // of frame N+1. Keep pending V2 commits alive across a bounded 2-frame window; fail closed at

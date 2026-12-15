@@ -457,7 +457,9 @@ bool VkReplayEngine::ensure_staging_ring() {
 
 void VkReplayEngine::reclaim_staging_ring() {
     if (staging_inflight.empty()) {
-        if (!has_staging_in_batch) { staging_head = 0; staging_tail = 0; }
+        if (can_reset_staging_ring(true, has_staging_in_batch, coal_active, coal_inline_had_staging)) {
+            staging_head = 0; staging_tail = 0;
+        }
         return;
     }
     if (GetSemaphoreCounterValue) {
@@ -471,7 +473,7 @@ void VkReplayEngine::reclaim_staging_ring() {
             staging_tail = fr.new_tail;
             staging_inflight.pop_front();
         }
-        if (staging_inflight.empty() && !has_staging_in_batch) {
+        if (can_reset_staging_ring(staging_inflight.empty(), has_staging_in_batch, coal_active, coal_inline_had_staging)) {
             staging_head = 0;
             staging_tail = 0;
         }
@@ -484,7 +486,7 @@ bool VkReplayEngine::alloc_staging_slice(size_t bytes, uint64_t& out_off) {
     if (need > staging_ring_cap / 2ull) return false;
     reclaim_staging_ring();
     for (int iter = 0; iter < 64 && !device_lost; ++iter) {
-        if (staging_inflight.empty() && !has_staging_in_batch) {
+        if (can_reset_staging_ring(staging_inflight.empty(), has_staging_in_batch, coal_active, coal_inline_had_staging)) {
             staging_head = 0;
             staging_tail = 0;
         }
@@ -659,14 +661,16 @@ VkResult VkReplayEngine::wait_resolved_mq_lanes() {
     if (WaitSemaphores) {
         VkSemaphore wsems[4];
         uint64_t wvals[4];
+        const char* wtags[4] = {};
+        static const char* kLaneTags[3] = {"lane0", "lane1", "lane2"};
         uint32_t wcnt = 0;
         if (upload_sem && upload_sem_val > 0) {
-            wsems[wcnt] = upload_sem; wvals[wcnt] = upload_sem_val; wcnt++;
+            wsems[wcnt] = upload_sem; wvals[wcnt] = upload_sem_val; wtags[wcnt] = "upload"; wcnt++;
         }
         for (int l = 0; l < 3; ++l) {
             const uint64_t rv = lane_resolved_val(static_cast<uint8_t>(l));
             if (lane_done_sem[l] && rv > 0) {
-                wsems[wcnt] = lane_done_sem[l]; wvals[wcnt] = rv; wcnt++;
+                wsems[wcnt] = lane_done_sem[l]; wvals[wcnt] = rv; wtags[wcnt] = kLaneTags[l]; wcnt++;
             }
         }
         if (wcnt > 0) {
@@ -675,8 +679,14 @@ VkResult VkReplayEngine::wait_resolved_mq_lanes() {
             if (wr != VK_SUCCESS) {
                 stat_submit_fail++;
                 sync_faulted = true;
-                fprintf(stderr, "[replay] ERROR: wait_resolved_mq_lanes WaitSemaphores r=%d (unresolved_dag=%zu)\n",
-                        (int)wr, dag_tracker.unresolved_count());
+                fprintf(stderr, "[replay] ERROR: wait_resolved_mq_lanes WaitSemaphores r=%d (unresolved_dag=%zu pending_reord=%zu)",
+                        (int)wr, dag_tracker.unresolved_count(), mq_reorderer.pending_count());
+                for (uint32_t i = 0; i < wcnt; ++i) {
+                    uint64_t cur = 0;
+                    VkResult gr = GetSemaphoreCounterValue ? GetSemaphoreCounterValue(dev, wsems[i], &cur) : VK_ERROR_FEATURE_NOT_PRESENT;
+                    fprintf(stderr, " %s=%llu/%llu(gr=%d)", wtags[i], (unsigned long long)cur, (unsigned long long)wvals[i], (int)gr);
+                }
+                fprintf(stderr, "\n");
                 if (wr == VK_ERROR_DEVICE_LOST) device_lost = true;
             }
         }
@@ -789,6 +799,7 @@ void VkReplayEngine::flush_mq_uploads() {
 void VkReplayEngine::retire_slot(size_t s) {
     FrameSlot& sl = slots[s];
     bool proven_complete = true;
+    bool waited_mq_lanes = false;
     if (mq_present_inflight[s] && !device_lost && mq_present_fences[s]) {
         if (mq_reorderer.pending_count() > 0u || dag_tracker.unresolved_count() > 0u) {
             // Bounded non-blocking poll when cross-frame future producers are still pending
@@ -813,11 +824,21 @@ void VkReplayEngine::retire_slot(size_t s) {
                 ResetFences(dev, 1, &mq_present_fences[s]);
                 mq_present_inflight[s] = false;
                 if (!sl.destroys.empty()) {
-                    if (wait_resolved_mq_lanes() != VK_SUCCESS || dag_tracker.unresolved_count() > 0u) proven_complete = false;
+                    if (wait_resolved_mq_lanes() != VK_SUCCESS || dag_tracker.unresolved_count() > 0u || !pending_v2_commits.empty()) proven_complete = false;
+                    else waited_mq_lanes = true;
                 } else {
                     for (uint8_t l = 0; l < 4u; ++l) reap_mq_slot(l);
                 }
             }
+        }
+    }
+    if (seen_mq && !mq_present_inflight[s] && !waited_mq_lanes && !sl.destroys.empty() && !device_lost) {
+        if (mq_reorderer.pending_count() > 0u || dag_tracker.unresolved_count() > 0u || !pending_v2_commits.empty()) {
+            proven_complete = false;
+        } else if (wait_resolved_mq_lanes() != VK_SUCCESS || dag_tracker.unresolved_count() > 0u) {
+            proven_complete = false;
+        } else {
+            waited_mq_lanes = true;
         }
     }
     if (sl.in_flight && !device_lost) {

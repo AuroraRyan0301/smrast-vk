@@ -685,7 +685,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
     bool eff_db_en           = (((dmask & (1u << 16u)) && scb->has_dyn_depth_bounds_en) ? scb->dyn_depth_bounds_en : pipe->depth_bounds_test) && (dep_img != nullptr);
     float eff_min_db         = ((dmask & (1u << 5u))  && scb->has_dyn_depth_bounds)    ? scb->dyn_min_depth_bounds : pipe->min_depth_bounds;
     float eff_max_db         = ((dmask & (1u << 5u))  && scb->has_dyn_depth_bounds)    ? scb->dyn_max_depth_bounds : pipe->max_depth_bounds;
-    bool eff_stest           = ((dmask & (1u << 17u)) && scb->has_dyn_stencil_test)    ? scb->dyn_stencil_test    : pipe->stencil_test;
+    bool eff_stest           = (((dmask & (1u << 17u)) && scb->has_dyn_stencil_test)   ? scb->dyn_stencil_test    : pipe->stencil_test) && (dep_img != nullptr && dep_img->has_stencil && dep_img->stencil_buf != VK_NULL_HANDLE);
     bool eff_dbias_en        = ((dmask & (1u << 20u)) && scb->has_dyn_depth_bias_en)   ? scb->dyn_depth_bias_en   : pipe->depth_bias_enable;
     float eff_dbias_const    = ((dmask & (1u << 3u))  && scb->has_dyn_depth_bias)      ? scb->dyn_depth_bias_const : pipe->depth_bias_const;
     float eff_dbias_clamp    = ((dmask & (1u << 3u))  && scb->has_dyn_depth_bias)      ? scb->dyn_depth_bias_clamp : pipe->depth_bias_clamp;

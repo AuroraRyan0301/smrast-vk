@@ -994,8 +994,6 @@ CR_NO_DB:
     ld.param.u64 %rd12, [p_depth];
     ld.param.u64 %rd13, [p_vis];
     // Hoist dz1, dz2 & negated edge-w outside pixel loop (0-ULP bit-identical to hopper_dpx_fine_v17!)
-    sub.f32 %f46, %f40, %f39;
-    sub.f32 %f47, %f41, %f39;
     neg.f32 %f53, %f53;
     neg.f32 %f57, %f57;
     neg.f32 %f61, %f61;
@@ -1029,11 +1027,7 @@ CR_X_LOOP:
     @!%p17 setp.le.f32 %p1, %f14, 0.0;
     @%p1 bra CR_X_NEXT;
 
-    mul.rn.f32 %f67, %f67, %f45;
-    mul.rn.f32 %f13, %f13, %f45;
-    sub.rn.f32 %f14, 1.0, %f67; sub.rn.f32 %f14, %f14, %f13;
-    fma.rn.f32 %f15, %f13, %f46, %f39;
-    fma.rn.f32 %f15, %f14, %f47, %f15;
+    )PTX" SM_PTX_INTERP_DEPTH("%f67", "%f13", "%f14", "%f39", "%f40", "%f41", "%f15") R"PTX(
     max.f32 %f15, %f15, 0.0; min.f32 %f15, %f15, 1.0;
 
     mov.b32 %r73, %rs17; add.u32 %r73, %r72, %r73;
@@ -1389,11 +1383,7 @@ SBO_X:
     setp.lt.f32 %p1, %f8, 0.0; setp.le.f32 %p2, %f8, 0.0;
     selp.u32 %r54, 1, 0, %p1; selp.u32 %r55, 1, 0, %p2; selp.u32 %r54, %r54, %r55, %p17;
     setp.ne.u32 %p1, %r54, 0; @%p1 bra SBO_XN;
-    mul.rn.f32 %f6, %f6, %f45;
-    mul.rn.f32 %f7, %f7, %f45;
-    sub.rn.f32 %f8, 1.0, %f6; sub.rn.f32 %f8, %f8, %f7;
-    sub.rn.f32 %f11, %f40, %f39; fma.rn.f32 %f9, %f7, %f11, %f39;
-    sub.rn.f32 %f11, %f41, %f39; fma.rn.f32 %f9, %f8, %f11, %f9;
+    )PTX" SM_PTX_INTERP_DEPTH("%f6", "%f7", "%f8", "%f39", "%f40", "%f41", "%f9") R"PTX(
     max.f32 %f9, %f9, 0.0; min.f32 %f9, %f9, 1.0;
     setp.ge.f32 %p1, %f9, 0.0; setp.le.f32 %p2, %f9, 1.0; and.pred %p1, %p1, %p2;
     @!%p1 bra SBO_XN;
@@ -1891,11 +1881,7 @@ BGO_X:
     setp.lt.f32 %p1, %f8, 0.0; setp.le.f32 %p2, %f8, 0.0;
     selp.u32 %r54, 1, 0, %p1; selp.u32 %r55, 1, 0, %p2; selp.u32 %r54, %r54, %r55, %p17;
     setp.ne.u32 %p1, %r54, 0; @%p1 bra BGO_XN;
-    mul.rn.f32 %f6, %f6, %f45;
-    mul.rn.f32 %f7, %f7, %f45;
-    sub.rn.f32 %f8, 1.0, %f6; sub.rn.f32 %f8, %f8, %f7;
-    sub.rn.f32 %f11, %f40, %f39; fma.rn.f32 %f9, %f7, %f11, %f39;
-    sub.rn.f32 %f11, %f41, %f39; fma.rn.f32 %f9, %f8, %f11, %f9;
+    )PTX" SM_PTX_INTERP_DEPTH("%f6", "%f7", "%f8", "%f39", "%f40", "%f41", "%f9") R"PTX(
     max.f32 %f9, %f9, 0.0; min.f32 %f9, %f9, 1.0;
     setp.ge.f32 %p1, %f9, 0.0; setp.le.f32 %p2, %f9, 1.0; and.pred %p1, %p1, %p2;
     @!%p1 bra BGO_XN;

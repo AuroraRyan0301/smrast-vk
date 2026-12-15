@@ -552,6 +552,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateInstance(
             }
         }
 
+        // When Nsight Systems traces Vulkan GPU workloads, NSYS_VK_vkCreateDevice treats vendorID 0x10DE
+        // as a native libnvidia-eglcore VkDevice and hands our SmDevice* to NvEglDevtoolsQuery (SIGSEGV).
+        if (spd->props.vendorID == 0x10DEu && dlsym(RTLD_DEFAULT, "NSYS_VK_vkCreateDevice") != nullptr) {
+            spd->props.vendorID = 0x10006u;
+        }
         char new_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
         snprintf(new_name, sizeof(new_name), "%.200s (SmRast-VK Compute Rasterizer)", spd->props.deviceName);
         strncpy(spd->props.deviceName, new_name, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE - 1);
@@ -2736,6 +2741,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_DestroyDevice(VkDevice device, const VkAllo
     auto* dev = reinterpret_cast<SmDevice*>(device);
     if (!dev) return;
     sm_stop_async_compiler(dev);
+    if (dev->fn.DeviceWaitIdle && dev->real_dev) dev->fn.DeviceWaitIdle(dev->real_dev);
     sm_rt_destroy(dev);
     sm_tap_destroy_device(dev);
     sm_save_internal_pipe_cache(dev);
@@ -6023,19 +6029,52 @@ static PFN_vkVoidFunction sm_lookup_fn(const char* name) {
     return nullptr;
 }
 
-static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL sm_GetDeviceProcAddr(VkDevice, const char* name) {
+static bool sm_is_global_cmd(const char* name) {
+    return strcmp(name, "vkCreateInstance") == 0 ||
+           strcmp(name, "vkEnumerateInstanceExtensionProperties") == 0 ||
+           strcmp(name, "vkEnumerateInstanceLayerProperties") == 0 ||
+           strcmp(name, "vkEnumerateInstanceVersion") == 0 ||
+           strcmp(name, "vkGetInstanceProcAddr") == 0;
+}
+
+static bool sm_is_physdev_cmd(const char* name) {
+    return strncmp(name, "vkGetPhysicalDevice", 19) == 0 ||
+           strcmp(name, "vkEnumerateDeviceExtensionProperties") == 0 ||
+           strcmp(name, "vkEnumerateDeviceLayerProperties") == 0 ||
+           strcmp(name, "vkCreateDevice") == 0;
+}
+
+static bool sm_is_non_device_cmd(const char* name) {
+    if (sm_is_global_cmd(name) || sm_is_physdev_cmd(name)) return true;
+    if (strcmp(name, "vkDestroyInstance") == 0 ||
+        strncmp(name, "vkEnumeratePhysicalDevice", 25) == 0 ||
+        strcmp(name, "vkDestroySurfaceKHR") == 0 ||
+        strcmp(name, "vkCreateDebugUtilsMessengerEXT") == 0 ||
+        strcmp(name, "vkDestroyDebugUtilsMessengerEXT") == 0 ||
+        strcmp(name, "vkSubmitDebugUtilsMessageEXT") == 0 ||
+        strcmp(name, "vkCreateDebugReportCallbackEXT") == 0 ||
+        strcmp(name, "vkDestroyDebugReportCallbackEXT") == 0 ||
+        strcmp(name, "vkDebugReportMessageEXT") == 0) return true;
+    if (strncmp(name, "vkCreate", 8) == 0 && strstr(name, "Surface") != nullptr) return true;
+    return false;
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL sm_GetDeviceProcAddr(VkDevice device, const char* name) {
+    if (!device || !name || sm_is_non_device_cmd(name)) return nullptr;
     if (strcmp(name, "vkGetDeviceProcAddr") == 0) return (PFN_vkVoidFunction)sm_GetDeviceProcAddr;
     return sm_lookup_fn(name);
 }
 
-SM_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance, const char* name) {
+SM_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance inst, const char* name) {
     if (!name) return nullptr;
+    if (inst == VK_NULL_HANDLE && !sm_is_global_cmd(name)) return nullptr;
     if (strcmp(name, "vkGetInstanceProcAddr") == 0) return (PFN_vkVoidFunction)vk_icdGetInstanceProcAddr;
     if (strcmp(name, "vkGetDeviceProcAddr") == 0)   return (PFN_vkVoidFunction)sm_GetDeviceProcAddr;
     return sm_lookup_fn(name);
 }
 
-SM_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetPhysicalDeviceProcAddr(VkInstance, const char* name) {
+SM_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetPhysicalDeviceProcAddr(VkInstance inst, const char* name) {
+    if (!inst || !name || !sm_is_physdev_cmd(name)) return nullptr;
     return sm_lookup_fn(name);
 }
 

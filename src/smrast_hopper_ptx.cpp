@@ -770,7 +770,6 @@ _PB_7:
     mul.rn.f32 %f20, %f17, %f19;
     neg.f32 %f32, %f20; fma.rn.f32 %f32, %f17, %f19, %f32;
     neg.f32 %f20, %f20; fma.rn.f32 %f21, %f16, %f18, %f20; sub.rn.f32 %f21, %f21, %f32; // e0 exact Kahan 2-FMA
-    mul.rn.f32 %f21, %f21, %f13;           // l0 = e0 * inv_area
 
     // Canonical edge e1 = make_edge(s2, s0)
     setp.lt.f32 %p10, %f10, %f2;
@@ -797,15 +796,22 @@ _PB_9:
     mul.rn.f32 %f20, %f17, %f19;
     neg.f32 %f32, %f20; fma.rn.f32 %f32, %f17, %f19, %f32;
     neg.f32 %f20, %f20; fma.rn.f32 %f22, %f16, %f18, %f20; sub.rn.f32 %f22, %f22, %f32;
-    mul.rn.f32 %f22, %f22, %f13;           // l1 = e1 * inv_area
-
-    sub.rn.f32 %f23, 0f3F800000, %f21;
-    sub.rn.f32 %f23, %f23, %f22;           // l2 = (1.0 - l0) - l1
-
-    sub.rn.f32 %f16, %f7, %f3;             // z1 - z0
-    sub.rn.f32 %f17, %f11, %f3;            // z2 - z0
-    fma.rn.f32 %f24, %f22, %f16, %f3;
-    fma.rn.f32 %f24, %f23, %f17, %f24;  // pz = z0 + (z1-z0)*l1 + (z2-z0)*l2
+    // Canonical edge e2 = make_edge(s0, s1)
+    setp.lt.f32 %p10, %f2, %f6;
+    setp.eq.f32 %p11, %f2, %f6;
+    setp.lt.f32 %p12, %f1, %f5;
+    and.pred %p11, %p11, %p12;
+    or.pred  %p10, %p10, %p11;
+    sub.f32 %f16, %f5, %f1;
+    sub.f32 %f17, %f6, %f2;
+    selp.f32 %f19, %f1, %f5, %p10;
+    selp.f32 %f18, %f2, %f6, %p10;
+    sub.f32 %f19, %f14, %f19;
+    sub.f32 %f18, %f15, %f18;
+    mul.rn.f32 %f20, %f17, %f19;
+    neg.f32 %f32, %f20; fma.rn.f32 %f32, %f17, %f19, %f32;
+    neg.f32 %f20, %f20; fma.rn.f32 %f23, %f16, %f18, %f20; sub.rn.f32 %f23, %f23, %f32;
+    )PTX" SM_PTX_INTERP_DEPTH("%f21", "%f22", "%f23", "%f3", "%f7", "%f11", "%f24") R"PTX(
     max.f32 %f24, %f24, 0f00000000;
     min.f32 %f24, %f24, 0f3F800000;
 
@@ -1517,12 +1523,7 @@ TRI_LOOP:
     // Canonical barycentric depth interpolation: z0 + (z1-z0)*l1 + (z2-z0)*l2 (exact constant-plane invariance)
     mov.u32 %r56, s_zinv; add.u32 %r56, %r56, %r55;
     ld.shared.v4.f32 {%f48, %f49, %f50, %f51}, [%r56]; // z0, z1, z2, inv_area
-    mul.rn.f32 %f56, %f56, %f51;     // l1 = e1 * inv_area
-    mul.rn.f32 %f57, %f57, %f51;     // l2 = e2 * inv_area
-    sub.rn.f32 %f49, %f49, %f48;       // z1 - z0
-    sub.rn.f32 %f50, %f50, %f48;       // z2 - z0
-    fma.rn.f32 %f58, %f56, %f49, %f48;
-    fma.rn.f32 %f58, %f57, %f50, %f58;
+    )PTX" SM_PTX_INTERP_DEPTH("%f55", "%f56", "%f57", "%f48", "%f49", "%f50", "%f58") R"PTX(
     max.f32 %f58, %f58, 0f00000000;
     min.f32 %f58, %f58, 0f3F800000; // d
 
@@ -2428,10 +2429,7 @@ UB_TRI_LOOP:
     selp.u32 %r59, 1, 0, %p13; selp.u32 %r60, 1, 0, %p14; selp.u32 %r59, %r59, %r60, %p12; setp.ne.u32 %p13, %r59, 0; @%p13 bra UB_NEXT_TRI;
 
     mov.u32 %r54, s_zinv; add.u32 %r54, %r54, %r53; ld.shared.v4.f32 {%f48, %f49, %f50, %f51}, [%r54];
-    mul.rn.f32 %f55, %f55, %f51; mul.rn.f32 %f56, %f56, %f51;
-    sub.rn.f32 %f57, 0f3F800000, %f55; sub.rn.f32 %f57, %f57, %f56;
-    sub.rn.f32 %f49, %f49, %f48; sub.rn.f32 %f50, %f50, %f48;
-    fma.rn.f32 %f58, %f56, %f49, %f48; fma.rn.f32 %f58, %f57, %f50, %f58;
+    )PTX" SM_PTX_INTERP_DEPTH("%f55", "%f56", "%f57", "%f48", "%f49", "%f50", "%f58") R"PTX(
     max.f32 %f58, %f58, 0f00000000; min.f32 %f58, %f58, 0f3F800000;
 
     @!%p3 bra _PB_11;
@@ -2703,17 +2701,46 @@ static bool get_nvx_fn(SmDevice* dev, VkCuModuleNVX mod, const char* fn_name, Vk
     return true;
 }
 
-static void probe_libcuda_hopper(SmHopperBackend& H) {
+static void probe_libcuda_hopper(SmDevice* dev, SmHopperBackend& H) {
     void* dl = dlopen("libcuda.so.1", RTLD_LAZY);
     if (!dl) return;
     H.libcuda_dl = dl;
     auto pInit = (CUresult(*)(unsigned))dlsym(dl, "cuInit");
+    auto pDevCnt = (CUresult(*)(int*))dlsym(dl, "cuDeviceGetCount");
     auto pDevGet = (CUresult(*)(CUdevice*, int))dlsym(dl, "cuDeviceGet");
     auto pAttr = (CUresult(*)(int*, int, CUdevice))dlsym(dl, "cuDeviceGetAttribute");
-    if (!pInit || !pDevGet || !pAttr) return;
+    struct SmCuUuid { char bytes[16]; };
+    auto pUuid = (CUresult(*)(SmCuUuid*, CUdevice))dlsym(dl, "cuDeviceGetUuid_v2");
+    if (!pUuid) pUuid = (CUresult(*)(SmCuUuid*, CUdevice))dlsym(dl, "cuDeviceGetUuid");
+    if (!pInit || !pDevCnt || !pDevGet || !pAttr) return;
     if (pInit(0) != 0) return;
+    int cnt = 0;
+    if (pDevCnt(&cnt) != 0 || cnt <= 0) return;
+    bool have_vk_uuid = false;
+    uint8_t vk_uuid[16] = {};
+    if (dev && dev->pd && dev->pd->inst && dev->pd->inst->fn.GetPhysicalDeviceProperties2) {
+        VkPhysicalDeviceIDProperties idp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &idp};
+        dev->pd->inst->fn.GetPhysicalDeviceProperties2(dev->pd->real_pd, &p2);
+        memcpy(vk_uuid, idp.deviceUUID, 16);
+        have_vk_uuid = true;
+    }
     CUdevice cdev = 0;
-    if (pDevGet(&cdev, 0) != 0) return;
+    bool matched = false;
+    if (have_vk_uuid && pUuid) {
+        for (int i = 0; i < cnt; ++i) {
+            CUdevice cand = 0;
+            SmCuUuid cu{};
+            if (pDevGet(&cand, i) == 0 && pUuid(&cu, cand) == 0 && memcmp(cu.bytes, vk_uuid, 16) == 0) {
+                cdev = cand;
+                matched = true;
+                break;
+            }
+        }
+    } else if (cnt == 1) {
+        matched = (pDevGet(&cdev, 0) == 0);
+    }
+    if (!matched) return;
     int v = 0;
     if (pAttr(&v, 75 /* MAJOR */, cdev) == 0) H.cc_major = (uint32_t)v;
     if (pAttr(&v, 76 /* MINOR */, cdev) == 0) H.cc_minor = (uint32_t)v;
@@ -2739,9 +2766,9 @@ bool sm_hopper_init(SmDevice* dev) {
         return false;
     }
 
-    probe_libcuda_hopper(H);
-    // Require Hopper sm_90+ (or explicit SMRAST_HOPPER_PTX=1 override)
-    if (H.cc_major > 0 && H.cc_major < 9 && cfg.hopper_ptx != "1") {
+    probe_libcuda_hopper(dev, H);
+    // Require Hopper sm_90+ (fail closed when CC could not be matched, unless explicit SMRAST_HOPPER_PTX=1)
+    if ((H.cc_major == 0 || H.cc_major < 9) && cfg.hopper_ptx != "1") {
         return false;
     }
     H.has_nvx_binary = true;

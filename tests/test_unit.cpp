@@ -39,6 +39,8 @@
 #include "smrast/asset/smas02_reader.h"
 #include "smrast/asset/resolver_context.h"
 
+#include <dlfcn.h>
+#include <cstdlib>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -4953,11 +4955,65 @@ TEST_CASE("Round 3 P0/P1 regression gates: R3-07, R3-09, R3-13, R3-14, R3-16, re
         for (uint32_t i = 0u; i < smrast::capture::kLiveDumpSlotCount; ++i) slots[i].poisoned = true;
         CHECK_FALSE(smrast::capture::pick_live_dump_slot(slots, 0u, s));
 
+        // 2b. Bug #8a: staging ring reset guard while coalesced inline preamble holds slices
+        CHECK(smrast::replay::can_reset_staging_ring(true, false, false, false));
+        CHECK(smrast::replay::can_reset_staging_ring(true, false, true, false));
+        CHECK(smrast::replay::can_reset_staging_ring(true, false, false, true));
+        CHECK_FALSE(smrast::replay::can_reset_staging_ring(false, false, false, false));
+        CHECK_FALSE(smrast::replay::can_reset_staging_ring(true, true, false, false));
+        CHECK_FALSE(smrast::replay::can_reset_staging_ring(true, false, true, true));
+
         // 3. Cross-frame SUBMIT_MQ_V2 -> SUBMIT_COMMIT bounded lag window
         CHECK(smrast::replay::is_pending_v2_commit_stale(0ull, 0ull));      // init.smcl must be self-contained
         CHECK_FALSE(smrast::replay::is_pending_v2_commit_stale(6205ull, 6205ull));
         CHECK_FALSE(smrast::replay::is_pending_v2_commit_stale(6206ull, 6205ull));
         CHECK_FALSE(smrast::replay::is_pending_v2_commit_stale(6207ull, 6205ull));
         CHECK(smrast::replay::is_pending_v2_commit_stale(6208ull, 6205ull)); // >2 frames without commit -> stale!
+
+        // 4. Vulkan §4.1 ICD ProcAddr scoping (Bug #6: prevents NSYS_VK_vkCreateDevice segfault)
+        const char* icd_so = std::getenv("SMRAST_TEST_ICD_SO");
+        const bool require_icd = (icd_so && icd_so[0]);
+        if (!require_icd) icd_so = "build/libvulkan_smrast.so";
+        void* h = dlopen(icd_so, RTLD_LAZY | RTLD_LOCAL);
+        if (require_icd) CHECK(h != nullptr);
+        if (h) {
+            using FnVoid = void(*)();
+            using FnGipa = FnVoid(*)(void*, const char*);
+            using FnGdpa = FnVoid(*)(void*, const char*);
+            auto gipa = reinterpret_cast<FnGipa>(dlsym(h, "vk_icdGetInstanceProcAddr"));
+            auto gpdpa = reinterpret_cast<FnGipa>(dlsym(h, "vk_icdGetPhysicalDeviceProcAddr"));
+            CHECK(gipa != nullptr);
+            CHECK(gpdpa != nullptr);
+            if (gipa && gpdpa) {
+                void* dummy = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1000u));
+                CHECK(gipa(nullptr, "vkCreateInstance") != nullptr);
+                CHECK(gipa(nullptr, "vkEnumerateInstanceVersion") != nullptr);
+                CHECK(gipa(nullptr, "vkCreateDevice") == nullptr);
+                CHECK(gipa(nullptr, "vkDestroyDevice") == nullptr);
+                CHECK(gpdpa(dummy, "vkGetPhysicalDeviceMemoryProperties") != nullptr);
+                CHECK(gpdpa(dummy, "vkCreateDevice") != nullptr);
+                CHECK(gpdpa(dummy, "vkDestroyDevice") == nullptr);
+                CHECK(gpdpa(nullptr, "vkGetPhysicalDeviceProperties") == nullptr);
+                auto gdpa = reinterpret_cast<FnGdpa>(gipa(dummy, "vkGetDeviceProcAddr"));
+                CHECK(gdpa != nullptr);
+                if (gdpa) {
+                    CHECK(gdpa(nullptr, "vkDestroyDevice") == nullptr);
+                    CHECK(gdpa(dummy, "vkGetPhysicalDeviceMemoryProperties") == nullptr);
+                    CHECK(gdpa(dummy, "vkGetPhysicalDeviceProperties2KHR") == nullptr);
+                    CHECK(gdpa(dummy, "vkGetInstanceProcAddr") == nullptr);
+                    CHECK(gdpa(dummy, "vkCreateInstance") == nullptr);
+                    CHECK(gdpa(dummy, "vkDestroyInstance") == nullptr);
+                    CHECK(gdpa(dummy, "vkCreateDevice") == nullptr);
+                    CHECK(gdpa(dummy, "vkEnumeratePhysicalDevices") == nullptr);
+                    CHECK(gdpa(dummy, "vkEnumerateDeviceExtensionProperties") == nullptr);
+                    CHECK(gdpa(dummy, "vkCreateDebugUtilsMessengerEXT") == nullptr);
+                    CHECK(gdpa(dummy, "vkDestroySurfaceKHR") == nullptr);
+                    CHECK(gdpa(dummy, "vkDestroyDevice") != nullptr);
+                    CHECK(gdpa(dummy, "vkGetDeviceProcAddr") != nullptr);
+                    CHECK(gdpa(dummy, "vkSetDebugUtilsObjectNameEXT") != nullptr);
+                }
+            }
+            dlclose(h);
+        }
     }
 }

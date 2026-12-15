@@ -829,5 +829,23 @@ void main() {
     }
 
     printf("[test_lossless_diff] SUMMARY: %d/6 PASS (%d failures)\n", 6 - failures, failures);
+    fflush(stdout);
+    if (C.dev) {
+        vkDeviceWaitIdle(C.dev);
+        if (pl) vkDestroyPipelineLayout(C.dev, pl, nullptr);
+        if (C.cp) vkDestroyCommandPool(C.dev, C.cp, nullptr);
+        if (C.fb) vkDestroyFramebuffer(C.dev, C.fb, nullptr);
+        if (C.rp) vkDestroyRenderPass(C.dev, C.rp, nullptr);
+        if (C.rb.buf) vkDestroyBuffer(C.dev, C.rb.buf, nullptr);
+        if (C.rb.mem) vkFreeMemory(C.dev, C.rb.mem, nullptr);
+        if (C.ds.view) vkDestroyImageView(C.dev, C.ds.view, nullptr);
+        if (C.ds.img) vkDestroyImage(C.dev, C.ds.img, nullptr);
+        if (C.ds.mem) vkFreeMemory(C.dev, C.ds.mem, nullptr);
+        if (C.col.view) vkDestroyImageView(C.dev, C.col.view, nullptr);
+        if (C.col.img) vkDestroyImage(C.dev, C.col.img, nullptr);
+        if (C.col.mem) vkFreeMemory(C.dev, C.col.mem, nullptr);
+        vkDestroyDevice(C.dev, nullptr);
+    }
+    if (C.inst) vkDestroyInstance(C.inst, nullptr);
     return failures ? 1 : 0;
 }

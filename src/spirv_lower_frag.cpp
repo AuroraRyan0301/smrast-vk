@@ -3619,6 +3619,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "                }\n";
         ss << "                barrier();\n";
         ss << "                uint slo4 = sm_fb_wmin, shi4 = sm_fb_wmax;\n";
+        ss << "                barrier();\n";
         ss << "                fb_eff_total = (shi4 > slo4) ? (shi4 - slo4) : 0u;\n";
         ss << "                if (fb_eff_total == 0u) return;\n";
         ss << "                if (m4_presorted) {\n";
@@ -3640,6 +3641,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "                }\n";
         ss << "                barrier();\n";
         ss << "                fb_eff_total = sm_fb_wcnt;\n";
+        ss << "                barrier();\n";
         ss << "                if (fb_eff_total == 0u) return;\n";
         ss << "                fb_pre_loaded = (fb_eff_total <= 2048u);\n";
         ss << "            }\n";
@@ -3722,8 +3724,10 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "                uint wc = subgroupAdd(lc);\n";
         ss << "                if (subgroupElect() && wc > 0u) atomicAdd(sm_fb_wcnt, wc);\n";
         ss << "                barrier();\n";
-        ss << "                if (sm_fb_wcnt == 0u) { fb_win_done = true; break; }\n";
-        ss << "                if (sm_fb_wcnt > 2048u) {\n";
+        ss << "                uint _wc_rem = sm_fb_wcnt;\n";
+        ss << "                barrier();\n";
+        ss << "                if (_wc_rem == 0u) { fb_win_done = true; break; }\n";
+        ss << "                if (_wc_rem > 2048u) {\n";
         ss << "                    uint rlo = fb_win_lo, rhi = fb_win_max, rem_cap = 2048u, rbest = fb_win_lo;\n";
         ss << "                    for (int rpass = 0; rpass < 4; ++rpass) {\n";
         ss << "                        uint rspan = rhi - rlo;\n";
@@ -3761,6 +3765,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "                        }\n";
         ss << "                        barrier();\n";
         ss << "                        rlo = sm_fb_wmin; rhi = sm_fb_wmax; rem_cap = sm_fb_wcnt;\n";
+        ss << "                        barrier();\n";
         ss << "                        if (rem_cap == 0u) break;\n";
         ss << "                    }\n";
         ss << "                    fb_split_hi = rlo;\n";
@@ -3803,6 +3808,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "                    barrier();\n";
         ss << "                    uint _any_u = 0u; for (uint _w = 0u; _w < gl_NumSubgroups; ++_w) _any_u |= sm_fb_sub[_w][0];\n";
         ss << "                    bool _need_sort = (_any_u != 0u);\n";
+        ss << "                    barrier();\n";
         ss << "                    if (_need_sort) {\n";
         if (hints.subgroup_size == 32u) {
             // Wave 3G: Ultra-compact single-loop warp32 subgroupShuffleXor bitonic sort (eliminates 3-copy VGPR bloat!)
@@ -4478,6 +4484,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "                    if (subgroupElect()) sm_fb_sub[gl_SubgroupID][0] = _wd_chg ? 1u : 0u;\n";
         ss << "                    barrier();\n";
         ss << "                    uint _any_dc = 0u; for (uint _w = 0u; _w < gl_NumSubgroups; ++_w) _any_dc |= sm_fb_sub[_w][0];\n";
+        ss << "                    barrier();\n";
         ss << "                    if (_any_dc != 0u) {\n";
         ss << "                        if (tid == 0u) {\n";
         ss << "                            float mn = 1e30, mx = -1e30;\n";

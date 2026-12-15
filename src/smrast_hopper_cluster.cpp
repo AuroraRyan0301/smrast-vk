@@ -542,12 +542,7 @@ CL_TRI_LOOP:
 
     // Pixel inside triangle! Compute canonical interpolated depth pz = z0 + (z1-z0)*l1 + (z2-z0)*l2
     add.u32 %r70, %r66, %r69; ld.shared::cluster.v4.f32 {%f41, %f42, %f43, %f44}, [%r70]; // z0,z1,z2,inv_area
-    mul.rn.f32 %f46, %f39, %f44; // l1 = e1 * inv_area
-    mul.rn.f32 %f47, %f40, %f44; // l2 = e2 * inv_area
-    sub.rn.f32 %f42, %f42, %f41;
-    sub.rn.f32 %f43, %f43, %f41;
-    fma.rn.f32 %f48, %f46, %f42, %f41;
-    fma.rn.f32 %f48, %f47, %f43, %f48;
+    )PTX" SM_PTX_INTERP_DEPTH("%f38", "%f39", "%f40", "%f41", "%f42", "%f43", "%f48") R"PTX(
     max.f32 %f48, %f48, 0f00000000;
     min.f32 %f48, %f48, 0f3F800000; // pz
 

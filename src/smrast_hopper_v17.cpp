@@ -2320,13 +2320,7 @@ PIXEL_LOOP:
 
     // Canonical depth clamp & NaN check: z0 + (z1-z0)*l1 + (z2-z0)*l2
     mov.u32 %r52, s_zinv; add.u32 %r52, %r52, %r51; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r52];
-    mul.rn.f32 %f39, %f41, %f38;
-    mul.rn.f32 %f40, %f43, %f38;
-    sub.rn.f32 %f42, 0f3F800000, %f39; sub.rn.f32 %f42, %f42, %f40;
-    sub.rn.f32 %f36, %f36, %f35;
-    sub.rn.f32 %f37, %f37, %f35;
-    fma.rn.f32 %f45, %f40, %f36, %f35;
-    fma.rn.f32 %f45, %f42, %f37, %f45;
+    )PTX" SM_PTX_INTERP_DEPTH("%f41", "%f43", "%f44", "%f35", "%f36", "%f37", "%f45") R"PTX(
     max.f32 %f45, %f45, 0f00000000; min.f32 %f45, %f45, 0f3F800000;
     setp.ge.f32 %p6, %f45, 0f00000000;
     setp.le.f32 %p7, %f45, 0f3F800000;
@@ -2861,12 +2855,7 @@ P64F_CHK_BBOX:
     @!%p15 bra P64F_PACK_PAINTER;
         mov.u32 %r52, s_zinv; add.u32 %r52, %r52, %r51;
         ld.shared.v4.f32 {%f47, %f48, %f49, %f50}, [%r52];
-        mul.rn.f32 %f41, %f41, %f50;
-        mul.rn.f32 %f43, %f43, %f50;
-        sub.rn.f32 %f44, 0f3F800000, %f41; sub.rn.f32 %f44, %f44, %f43;
-        sub.rn.f32 %f48, %f48, %f47; sub.rn.f32 %f49, %f49, %f47;
-        fma.rn.f32 %f51, %f43, %f48, %f47;
-        fma.rn.f32 %f51, %f44, %f49, %f51;
+        )PTX" SM_PTX_INTERP_DEPTH("%f41", "%f43", "%f44", "%f47", "%f48", "%f49", "%f51") R"PTX(
         max.f32 %f51, %f51, 0f00000000;
         min.f32 %f51, %f51, 0f3F800000;
         @%p16 bra P64F_DT_GT;
@@ -3426,10 +3415,7 @@ D64_TLOOP:
 
     // Exact barycentric depth + IEEE-754 depth test
     mov.u32 %r53, s_zinv; add.u32 %r53, %r53, %r57; ld.shared.v4.f32 {%f30, %f31, %f32, %f33}, [%r53];
-    mul.rn.f32 %f34, %f36, %f33; mul.rn.f32 %f35, %f38, %f33;
-    sub.rn.f32 %f37, 0f3F800000, %f34; sub.rn.f32 %f37, %f37, %f35;
-    sub.rn.f32 %f31, %f31, %f30; sub.rn.f32 %f32, %f32, %f30;
-    fma.rn.f32 %f42, %f35, %f31, %f30; fma.rn.f32 %f42, %f37, %f32, %f42;
+    )PTX" SM_PTX_INTERP_DEPTH("%f36", "%f38", "%f39", "%f30", "%f31", "%f32", "%f42") R"PTX(
     max.f32 %f42, %f42, 0f00000000; min.f32 %f42, %f42, 0f3F800000;
     setp.ge.f32 %p5, %f42, 0f00000000; setp.le.f32 %p6, %f42, 0f3F800000; and.pred %p5, %p5, %p6;
     @!%p5 bra D64_TNEXT;
@@ -4121,7 +4107,6 @@ PACK_MB:
     selp.f32 %f39, %f33, %f35, %p1; selp.f32 %f40, %f34, %f36, %p1; neg.f32 %f40, %f40;
     mov.u32 %r60, s_e2; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f37, %f38, %f39, %f40};
 
-    sub.f32 %f17, %f17, %f13; sub.f32 %f21, %f21, %f13; // precompute dz1, dz2 once per tri!
     mov.u32 %r60, s_zinv; add.u32 %r60, %r60, %r59; st.shared.v4.f32 [%r60], {%f13, %f17, %f21, %f25};
     shl.b32 %r59, %r58, 2;
     mov.u32 %r60, s_tid_tl; add.u32 %r60, %r60, %r59; st.shared.u32 [%r60], %r56;
@@ -4245,10 +4230,7 @@ TRI_LOOP:
 
     // Canonical interpolate depth z0 + dz1*l1 + dz2*l2 & NaN check
     mov.u32 %r79, s_zinv; add.u32 %r79, %r79, %r83; ld.shared.v4.f32 {%f35, %f36, %f37, %f38}, [%r79];
-    mul.rn.f32 %f40, %f43, %f38;     // l1 = e1 * inv_area
-    mul.rn.f32 %f42, %f44, %f38;     // l2 = e2 * inv_area
-    fma.rn.f32 %f45, %f40, %f36, %f35;
-    fma.rn.f32 %f45, %f42, %f37, %f45;
+    )PTX" SM_PTX_INTERP_DEPTH("%f41", "%f43", "%f44", "%f35", "%f36", "%f37", "%f45") R"PTX(
     max.f32 %f45, %f45, 0f00000000; min.f32 %f45, %f45, 0f3F800000;
     setp.ge.f32 %p1, %f45, 0f00000000;
     setp.le.f32 %p2, %f45, 0f3F800000;

@@ -431,8 +431,15 @@ void sm_save_internal_pipe_cache(SmDevice* dev) {
     }
 }
 
+static std::once_flag g_sm_atexit_post_compile_once;
+static void sm_stop_all_async_compilers_at_exit();
+
 void sm_note_pcache_dirty(SmDevice* dev) {
-    if (dev) dev->pcache_dirty_cnt.fetch_add(1u, std::memory_order_relaxed);
+    if (!dev) return;
+    dev->pcache_dirty_cnt.fetch_add(1u, std::memory_order_relaxed);
+    std::call_once(g_sm_atexit_post_compile_once, []() {
+        std::atexit(sm_stop_all_async_compilers_at_exit);
+    });
 }
 
 static void sm_release_pipeline(SmDevice* dev, SmPipeline* sp);
@@ -499,6 +506,9 @@ static void sm_stop_all_async_compilers_at_exit() {
             if (th.joinable()) th.join();
         }
         dev->async_workers.clear();
+        if (dev->real_dev && dev->fn.DeviceWaitIdle) {
+            dev->fn.DeviceWaitIdle(dev->real_dev);
+        }
     }
 }
 
@@ -509,8 +519,6 @@ static void sm_icd_dso_destructor() {
 
 void sm_start_async_compiler(SmDevice* dev) {
     if (!dev) return;
-    static const bool kNoAsync = (sm_config().no_async_compile);
-    if (kNoAsync) return;
     std::call_once(g_sm_atexit_once, []() {
         std::atexit(sm_stop_all_async_compilers_at_exit);
     });
@@ -519,6 +527,8 @@ void sm_start_async_compiler(SmDevice* dev) {
         if (std::find(g_sm_live_devs.begin(), g_sm_live_devs.end(), dev) == g_sm_live_devs.end())
             g_sm_live_devs.push_back(dev);
     }
+    static const bool kNoAsync = (sm_config().no_async_compile);
+    if (kNoAsync) return;
     const uint32_t n_workers = 4u;
     dev->async_stop = false;
     dev->async_workers.reserve(n_workers);
@@ -871,7 +881,7 @@ VkPipeline sm_get_fs_m4_pipe(SmDevice* dev, SmPipeline* sp, uint32_t var_mask, b
             }
             if (c_m4_mod == VK_NULL_HANDLE) {
                 VkShaderModule built_mod = build_m4_mod();
-                if (built_mod == VK_NULL_HANDLE) return sp->fs_comp_pipe;
+                if (built_mod == VK_NULL_HANDLE) return VK_NULL_HANDLE;
                 {
                     std::lock_guard<std::mutex> dlk(dev->mtx);
                     if (cp_ptr->m4_mod == VK_NULL_HANDLE) {

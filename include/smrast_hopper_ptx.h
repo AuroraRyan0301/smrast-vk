@@ -10,6 +10,51 @@
 #include <mutex>
 #include <vector>
 
+// Exact 0-ULP-identical PTX translation of GLSL sm_interp_depth() (shaders/smrast_bin.comp:184-206):
+// 48-bit compensated FP32 (e0*z0 + e1*z1 + e2*z2) / (e0 + e1 + e2) with strict .rn.f32 rounding.
+// Safe when OUT aliases any input register.
+#define SM_PTX_INTERP_DEPTH(E0, E1, E2, Z0, Z1, Z2, OUT) \
+    "\n    {\n" \
+    "        .reg .f32 %smz_e0, %smz_e1, %smz_e2, %smz_z0, %smz_z1, %smz_z2;\n" \
+    "        .reg .f32 %smz_p0, %smz_r0, %smz_p1, %smz_r1, %smz_p2, %smz_r2;\n" \
+    "        .reg .f32 %smz_t0, %smz_t1, %smz_s01, %smz_e01, %smz_nh, %smz_nl;\n" \
+    "        .reg .f32 %smz_d01, %smz_ed01, %smz_dh, %smz_dl, %smz_id, %smz_q, %smz_rem;\n" \
+    "        mov.f32 %smz_e0, " E0 "; mov.f32 %smz_e1, " E1 "; mov.f32 %smz_e2, " E2 ";\n" \
+    "        mov.f32 %smz_z0, " Z0 "; mov.f32 %smz_z1, " Z1 "; mov.f32 %smz_z2, " Z2 ";\n" \
+    "        mul.rn.f32 %smz_p0, %smz_e0, %smz_z0; neg.f32 %smz_t0, %smz_p0; fma.rn.f32 %smz_r0, %smz_e0, %smz_z0, %smz_t0;\n" \
+    "        mul.rn.f32 %smz_p1, %smz_e1, %smz_z1; neg.f32 %smz_t0, %smz_p1; fma.rn.f32 %smz_r1, %smz_e1, %smz_z1, %smz_t0;\n" \
+    "        mul.rn.f32 %smz_p2, %smz_e2, %smz_z2; neg.f32 %smz_t0, %smz_p2; fma.rn.f32 %smz_r2, %smz_e2, %smz_z2, %smz_t0;\n" \
+    "        add.rn.f32 %smz_s01, %smz_p0, %smz_p1;\n" \
+    "        sub.rn.f32 %smz_t0, %smz_s01, %smz_p0;\n" \
+    "        sub.rn.f32 %smz_t1, %smz_s01, %smz_t0; sub.rn.f32 %smz_t1, %smz_p0, %smz_t1;\n" \
+    "        sub.rn.f32 %smz_t0, %smz_p1, %smz_t0; add.rn.f32 %smz_e01, %smz_t1, %smz_t0;\n" \
+    "        add.rn.f32 %smz_nh, %smz_s01, %smz_p2;\n" \
+    "        sub.rn.f32 %smz_t0, %smz_nh, %smz_s01;\n" \
+    "        sub.rn.f32 %smz_t1, %smz_nh, %smz_t0; sub.rn.f32 %smz_t1, %smz_s01, %smz_t1;\n" \
+    "        sub.rn.f32 %smz_t0, %smz_p2, %smz_t0; add.rn.f32 %smz_t0, %smz_t1, %smz_t0;\n" \
+    "        add.rn.f32 %smz_nl, %smz_e01, %smz_t0; add.rn.f32 %smz_nl, %smz_nl, %smz_r0;\n" \
+    "        add.rn.f32 %smz_t1, %smz_r1, %smz_r2; add.rn.f32 %smz_nl, %smz_nl, %smz_t1;\n" \
+    "        add.rn.f32 %smz_d01, %smz_e0, %smz_e1;\n" \
+    "        sub.rn.f32 %smz_t0, %smz_d01, %smz_e0;\n" \
+    "        sub.rn.f32 %smz_t1, %smz_d01, %smz_t0; sub.rn.f32 %smz_t1, %smz_e0, %smz_t1;\n" \
+    "        sub.rn.f32 %smz_t0, %smz_e1, %smz_t0; add.rn.f32 %smz_ed01, %smz_t1, %smz_t0;\n" \
+    "        add.rn.f32 %smz_dh, %smz_d01, %smz_e2;\n" \
+    "        sub.rn.f32 %smz_t0, %smz_dh, %smz_d01;\n" \
+    "        sub.rn.f32 %smz_t1, %smz_dh, %smz_t0; sub.rn.f32 %smz_t1, %smz_d01, %smz_t1;\n" \
+    "        sub.rn.f32 %smz_t0, %smz_e2, %smz_t0; add.rn.f32 %smz_t0, %smz_t1, %smz_t0;\n" \
+    "        add.rn.f32 %smz_dl, %smz_ed01, %smz_t0;\n" \
+    "        rcp.rn.f32 %smz_id, %smz_dh;\n" \
+    "        mul.rn.f32 %smz_q, %smz_nh, %smz_id;\n" \
+    "        neg.f32 %smz_t0, %smz_dh;\n" \
+    "        fma.rn.f32 %smz_t1, %smz_t0, %smz_q, %smz_nh;\n" \
+    "        fma.rn.f32 %smz_q, %smz_id, %smz_t1, %smz_q;\n" \
+    "        fma.rn.f32 %smz_rem, %smz_t0, %smz_q, %smz_nh;\n" \
+    "        add.rn.f32 %smz_rem, %smz_rem, %smz_nl;\n" \
+    "        mul.rn.f32 %smz_t1, %smz_q, %smz_dl;\n" \
+    "        sub.rn.f32 %smz_rem, %smz_rem, %smz_t1;\n" \
+    "        fma.rn.f32 " OUT ", %smz_rem, %smz_id, %smz_q;\n" \
+    "    }\n"
+
 struct SmDevice;
 struct SmCommandBuffer;
 struct SmImage;

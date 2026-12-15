@@ -414,5 +414,33 @@ int main(int argc, char** argv) {
     }
     bool ok = (bot_lit > 8000 && center_inv > 200);
     printf("[test_dx12_perf] %s\n", ok ? "PASS" : "FAIL");
+    fflush(stdout);
+    vkDeviceWaitIdle(dev);
+    auto rm_buf = [&](const Buf& b) {
+        if (b.b) vkDestroyBuffer(dev, b.b, nullptr);
+        if (b.m) vkFreeMemory(dev, b.m, nullptr);
+    };
+    vkDestroyPipeline(dev, gfx_pipe, nullptr);
+    vkDestroyPipeline(dev, comp_pipe, nullptr);
+    vkDestroyPipelineLayout(dev, gfx_pl, nullptr);
+    vkDestroyPipelineLayout(dev, comp_pl, nullptr);
+    vkDestroyShaderModule(dev, vsm, nullptr);
+    vkDestroyShaderModule(dev, fsm, nullptr);
+    vkDestroyShaderModule(dev, csm, nullptr);
+    vkDestroyDescriptorPool(dev, dp, nullptr);
+    vkDestroyDescriptorSetLayout(dev, bl_dsl, nullptr);
+    for (uint32_t i = 0; i < N_RTS; ++i) {
+        if (rt_views[i]) vkDestroyImageView(dev, rt_views[i], nullptr);
+        if (rts[i]) vkDestroyImage(dev, rts[i], nullptr);
+    }
+    if (rt_heap) vkFreeMemory(dev, rt_heap, nullptr);
+    if (dep_view) vkDestroyImageView(dev, dep_view, nullptr);
+    if (dep_img) vkDestroyImage(dev, dep_img, nullptr);
+    if (dep_mem) vkFreeMemory(dev, dep_mem, nullptr);
+    for (const auto& db : dummy_bufs) rm_buf(db);
+    rm_buf(rb_b); rm_buf(cnt_b); rm_buf(mdi_b); rm_buf(ib); rm_buf(vb);
+    vkDestroyCommandPool(dev, cp, nullptr);
+    vkDestroyDevice(dev, nullptr);
+    vkDestroyInstance(inst, nullptr);
     return ok ? 0 : 1;
 }
