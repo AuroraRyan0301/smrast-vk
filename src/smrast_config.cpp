@@ -73,6 +73,7 @@ SmConfig sm_config_load_from_env() {
     c.dump_config    = env_present("SMRAST_DUMP_CONFIG");
     c.debug_caps     = env_present("SMRAST_DEBUG_CAPS");
     c.debug_dispatch = env_present("SMRAST_DEBUG_DISPATCH");
+    c.debug_cb_filter = env_present("SMRAST_DEBUG_CB_FILTER");
     c.prof           = env_present("SMRAST_PROF");
     c.diag           = env_present("SMRAST_DIAG");
     c.cpu_prof       = env_present("SMRAST_CPU_PROF");
@@ -148,7 +149,8 @@ SmConfig sm_config_load_from_env() {
     c.no_se_equal_batch        = env_present("SMRAST_NO_SE_EQUAL_BATCH");
     c.no_trivial_fd            = env_present("SMRAST_NO_TRIVIAL_FD");
     c.nanite_ind_blend         = env_present("SMRAST_NANITE_IND_BLEND");
-    c.pipe_stats               = env_present("SMRAST_PIPE_STATS");
+    c.pipe_stats               = env_present("SMRAST_PIPE_STATS") || env_present("SMRAST_SHADER_STATS");
+    if (const char* sj = std::getenv("SMRAST_SHADER_STATS_JSON"); sj && sj[0]) c.shader_stats_json = sj;
     c.strict_ts_flush          = env_present("SMRAST_STRICT_TS_FLUSH");
 
     c.no_alias_rt_linear      = env_present("SMRAST_NO_ALIAS_RT_LINEAR");
@@ -186,6 +188,7 @@ SmConfig sm_config_load_from_env() {
     c.no_pf_msaa2             = env_present("SMRAST_NO_PF_MSAA2");
     c.no_quad_tighten         = env_present("SMRAST_NO_QUAD_TIGHTEN");
     c.no_rg_barrier_elide     = env_present("SMRAST_NO_RG_BARRIER_ELIDE");
+    c.no_cb_filter            = env_present("SMRAST_NO_CB_FILTER");
     c.no_ring_copy_pass       = env_present("SMRAST_NO_RING_COPY_PASS");
     c.no_ro_painter           = env_present("SMRAST_NO_RO_PAINTER");
     c.no_rp_reorder           = env_present("SMRAST_NO_RP_REORDER");

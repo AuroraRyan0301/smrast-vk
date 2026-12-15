@@ -57,6 +57,7 @@ struct SmConfig {
     bool        dump_config = false;  // SMRAST_DUMP_CONFIG
     bool        debug_caps = false;   // SMRAST_DEBUG_CAPS
     bool        debug_dispatch = false; // SMRAST_DEBUG_DISPATCH
+    bool        debug_cb_filter = false; // SMRAST_DEBUG_CB_FILTER
     bool        prof = false;         // SMRAST_PROF
     bool        diag = false;         // SMRAST_DIAG
     bool        cpu_prof = false;     // SMRAST_CPU_PROF
@@ -147,7 +148,8 @@ struct SmConfig {
     bool        no_se_equal_batch = false;        // SMRAST_NO_SE_EQUAL_BATCH
     bool        no_trivial_fd = false;            // SMRAST_NO_TRIVIAL_FD
     bool        nanite_ind_blend = false;         // SMRAST_NANITE_IND_BLEND
-    bool        pipe_stats = false;               // SMRAST_PIPE_STATS
+    bool        pipe_stats = false;               // SMRAST_PIPE_STATS or SMRAST_SHADER_STATS
+    std::string shader_stats_json;                // SMRAST_SHADER_STATS_JSON
     bool        strict_ts_flush = false;          // SMRAST_STRICT_TS_FLUSH
 
     bool        no_alias_rt_linear = false;       // SMRAST_NO_ALIAS_RT_LINEAR
@@ -185,6 +187,7 @@ struct SmConfig {
     bool        no_pf_msaa2 = false;              // SMRAST_NO_PF_MSAA2
     bool        no_quad_tighten = false;          // SMRAST_NO_QUAD_TIGHTEN
     bool        no_rg_barrier_elide = false;      // SMRAST_NO_RG_BARRIER_ELIDE
+    bool        no_cb_filter = false;             // SMRAST_NO_CB_FILTER
     bool        no_ring_copy_pass = false;        // SMRAST_NO_RING_COPY_PASS
     bool        no_ro_painter = false;            // SMRAST_NO_RO_PAINTER
     bool        no_rp_reorder = false;            // SMRAST_NO_RP_REORDER

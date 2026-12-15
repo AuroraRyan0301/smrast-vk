@@ -21,6 +21,7 @@
 #include "smrast/replay/zstd_pool.h"
 #include "smrast/replay/image_io.h"
 #include "smrast/replay/vk_device_ctx.h"
+#include "smrast/replay/alloc_policy.h"
 #include "smrast/replay/trace_verify.h"
 #include "smrast/replay/resource_version.h"
 #include "smrast/replay/bda_relocator.h"
@@ -196,7 +197,32 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     std::unordered_map<uint64_t, uint64_t> mem_full_buf_id; // existing app buffer covering (mid, 0..mem_size) with TRANSFER_DST
     std::unordered_set<uint64_t> mem_alias_failed;
     std::unordered_map<uint64_t, bool> ds_is_uab;
-    std::unordered_set<uint64_t> bound_non_uab_ds;
+    std::unordered_map<uint64_t, DsBindEpoch> bound_non_uab_ds;
+    uint64_t retired_submit_seq = 0ull;
+    bool cur_rec_is_mq = false;
+    uint8_t cur_rec_mq_lane = 0u;
+    uint64_t cur_rec_mq_target_val = 0ull;
+    std::vector<uint64_t> scratch_mutated_ds;
+    std::vector<uint8_t> scratch_reloc_buf;
+    void resolve_ds_hazards(const std::vector<uint64_t>& mutated_ds);
+    struct CoalescedMqSub {
+        std::vector<VkSemaphoreSubmitInfo> w_infos;
+        std::vector<VkCommandBufferSubmitInfo> cb_infos;
+        std::vector<VkSemaphoreSubmitInfo> s_infos;
+        std::vector<SmClSemOpV2> dag_w;
+        std::vector<SmClSemOpV2> dag_s;
+    };
+    bool coal_active = false;
+    bool in_coal_recording = false;
+    uint8_t coal_lane = 0u;
+    MqExecSlot coal_ms{};
+    uint64_t coal_cand_lane_val = 0ull;
+    uint64_t coal_new_upload_waited = 0ull;
+    bool coal_inline_had_staging = false;
+    uint64_t coal_inline_staging_end = 0ull;
+    size_t coal_total_cbs = 0u;
+    std::vector<CoalescedMqSub> coal_subs;
+    void flush_coalesced_mq();
 
     // Reusable hot-path scratch buffers to eliminate per-command heap allocations
     SmSecCmd scratch_cmd;
@@ -315,6 +341,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     uint64_t stat_img_fit_align = 0;
     uint64_t stat_img_fit_mti = 0;
     uint64_t stat_img_bind_fail = 0;
+    uint64_t stat_img_alias_broken = 0;
     uint64_t stat_iview_fail = 0;
     uint64_t stat_bview_fail = 0;
     uint64_t stat_samp_fail = 0;
@@ -888,6 +915,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     std::unordered_map<uint64_t, VkDeviceSize> mem_sizes;
     std::unordered_map<uint64_t, uint32_t> mem_mtis;
     std::unordered_set<uint64_t> mem_is_ded_img;
+    std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> live_oca_ranges;
     std::unordered_map<uint64_t, VkBuffer> bufs;
     std::unordered_map<uint64_t, VkDeviceSize> buf_sizes;
     std::unordered_map<uint64_t, VkImage> imgs;
@@ -1080,6 +1108,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     template<typename Fn>
     std::optional<uint64_t> submit_mq_upload_cmd(Fn&& fn, bool wait_all_lanes = false) {
         if (device_lost) return std::nullopt;
+        if (coal_active) flush_coalesced_mq();
         static bool war_sync = (getenv("SMRAST_MQ_WAR_SYNC") == nullptr || atoi(getenv("SMRAST_MQ_WAR_SYNC")) != 0);
         const bool had_staging = has_staging_in_batch;
         const uint64_t batch_staging_end = staging_head;
@@ -1164,6 +1193,11 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
             mq_free[3].push_back(std::move(ms));
             return std::nullopt;
         }
+    }
+
+    VkResult wait_upload_ticket_bounded(uint64_t ticket_val, const char* tag) {
+        return wait_timeline_sem_bounded(WaitSemaphores, dev, upload_sem, ticket_val,
+                                         sync_faulted, device_lost, stat_submit_fail, tag);
     }
 
     void retire_slot(size_t s);

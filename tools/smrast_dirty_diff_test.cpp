@@ -8,6 +8,7 @@
 // frame and asserts 100% byte-for-byte equality against ground truth across all 4 backends.
 
 #include "smrast_calllog.h"
+#include "smrast_seccmd.h"
 #include "smrast/replay/zstd_pool.h"
 #include "smrast/trace/trace_scanner.h"
 
@@ -240,6 +241,26 @@ static bool replay_stream_mem(const uint8_t* data, size_t len, bool is_init,
             }
             case SMCL_OP_PRESENT: c.skip(20u); break;
             case SMCL_OP_PRESENT_V2: c.skip(40u); break;
+            case SMCL_OP_CREATE_BUFFER: c.skip(24u); break;
+            case SMCL_OP_CREATE_BUFFER_V2: c.skip(36u); break;
+            case SMCL_OP_BIND_BUF_MEM: c.skip(24u); break;
+            case SMCL_OP_GET_BDA: c.skip(24u); break;
+            case SMCL_OP_SHADER_MODULE: c.skip(28u); break;
+            case SMCL_OP_ALLOC_DS: c.skip(16u); break;
+            case SMCL_OP_ALLOC_DS_V2: c.skip(20u); break;
+            case SMCL_OP_SUBMIT_CB_POOL: c.skip(20u); break;
+            case SMCL_OP_UPDATE_DS: {
+                uint32_t wc = c.u32();
+                for (uint32_t i = 0; i < wc && c.ok; ++i) {
+                    (void)c.u64(); (void)c.u32(); (void)c.u32();
+                    uint32_t dc = c.u32(); (void)c.u32();
+                    uint8_t kind = c.u8();
+                    if (kind == 1u) c.skip((size_t)dc * 24u);
+                    else if (kind == 2u) c.skip((size_t)dc * 20u);
+                    else if (kind == 3u || kind == 4u) c.skip((size_t)dc * 8u);
+                }
+                break;
+            }
             default:
                 std::fprintf(stderr, "[dirty-diff] unexpected opcode 0x%02x\n", (unsigned)op);
                 return false;
@@ -269,7 +290,7 @@ int main() {
     smrast::replay::ZstdDec zstd;
     zstd.init();
 
-    const std::vector<std::string> modes = {"memcmp", "writewatch", "uffd", "softdirty"};
+    const std::vector<std::string> modes = {"memcmp", "writewatch", "uffd", "softdirty", "touched", "auto"};
     bool all_ok = true;
 
     for (const auto& mode : modes) {
@@ -350,6 +371,220 @@ int main() {
                     (unsigned long long)delta_ops, (unsigned long long)delta_bytes, ms);
         if (!mode_ok) all_ok = false;
         rm_rf_tmp(dir);
+    }
+
+    // Dedicated CB-driven Touched-Range + Dynamic UBO + Unmap-before-Submit + BDA Fail-Closed Upgrade test
+    // Runs both synchronous (ASYNC_DIFF=0) and async DirtyArena encoder (ASYNC_DIFF=1).
+    for (int async_mode = 0; async_mode <= 1; ++async_mode) {
+        const std::string tdir = "/tmp/smrast_touched_cb_" + std::to_string((int)getpid()) + "_a" + std::to_string(async_mode);
+        rm_rf_tmp(tdir);
+        pid_t pid = fork();
+        if (pid == 0) {
+            setenv("SMRAST_CALLLOG_DIR", tdir.c_str(), 1);
+            setenv("SMRAST_CALLLOG_DIRTY_MODE", "touched", 1);
+            setenv("SMRAST_CALLLOG_AUTO", "1", 1);
+            setenv("SMRAST_CALLLOG_ASYNC_DIFF", async_mode ? "1" : "0", 1);
+            sm_calllog_set_standalone_layer(true);
+            sm_calllog_init_env();
+
+            constexpr size_t kSlabSz = 512u * 1024u;
+            constexpr uint64_t kMemMain = 0x3333000011110000ull;
+            constexpr uint64_t kMemBda  = 0x4444000022220000ull;
+            constexpr uint64_t kMemStg  = 0x5555000033330000ull;
+            uint8_t* p_main = reinterpret_cast<uint8_t*>(mmap(nullptr, kSlabSz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+            uint8_t* p_bda  = reinterpret_cast<uint8_t*>(mmap(nullptr, 65536u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+            uint8_t* p_stg  = reinterpret_cast<uint8_t*>(mmap(nullptr, 65536u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+            if (p_main == MAP_FAILED || p_bda == MAP_FAILED || p_stg == MAP_FAILED) _exit(2);
+
+            VkDeviceMemory m_main = (VkDeviceMemory)(uintptr_t)kMemMain;
+            VkDeviceMemory m_bda  = (VkDeviceMemory)(uintptr_t)kMemBda;
+            VkDeviceMemory m_stg  = (VkDeviceMemory)(uintptr_t)kMemStg;
+            sm_calllog_on_alloc_memory(m_main, kSlabSz, 0, 1);
+            sm_calllog_on_alloc_memory(m_bda, 65536u, 0, 1);
+            sm_calllog_on_alloc_memory(m_stg, 65536u, 0, 1);
+
+            VkBuffer b_copy = (VkBuffer)(uintptr_t)0xB001ull;
+            VkBuffer b_ubo  = (VkBuffer)(uintptr_t)0xB002ull;
+            VkBuffer b_dl   = (VkBuffer)(uintptr_t)0xB003ull;
+            VkBuffer b_bda  = (VkBuffer)(uintptr_t)0xB004ull;
+            VkBuffer b_stg  = (VkBuffer)(uintptr_t)0xB005ull;
+            VkBufferCreateInfo bci{}; bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+            bci.size = 65536u; bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+            sm_calllog_on_create_buffer(b_copy, &bci);
+            bci.size = 65536u; bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+            sm_calllog_on_create_buffer(b_ubo, &bci);
+            bci.size = 65536u; bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+            sm_calllog_on_create_buffer(b_dl, &bci);
+            bci.size = 65536u; bci.usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+            sm_calllog_on_create_buffer(b_bda, &bci);
+            bci.size = 65536u; bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+            sm_calllog_on_create_buffer(b_stg, &bci);
+
+            sm_calllog_on_bind_buffer_mem(b_copy, m_main, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0, 65536u);
+            sm_calllog_on_bind_buffer_mem(b_ubo,  m_main, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, 131072u, 65536u);
+            sm_calllog_on_bind_buffer_mem(b_bda,  m_bda,  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, 0, 65536u);
+            sm_calllog_on_bind_buffer_mem(b_stg,  m_stg,  VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0, 65536u);
+
+            void* app_main = p_main;
+            void* app_bda  = p_bda;
+            void* app_stg  = p_stg;
+            sm_calllog_on_map_memory(m_main, p_main, 0, kSlabSz, false, 0x6u, &app_main);
+            sm_calllog_on_map_memory(m_bda,  p_bda,  0, 65536u,  false, 0x6u, &app_bda);
+            sm_calllog_on_map_memory(m_stg,  p_stg,  0, 65536u,  false, 0x6u, &app_stg);
+
+            // Descriptor set with binding 0 = DEVICE_LOCAL dyn UBO, binding 1 = HV dyn UBO (tests dyn_offs alignment!)
+            VkDescriptorSet ds = (VkDescriptorSet)(uintptr_t)0xD001ull;
+            VkDescriptorSetLayout dsl = (VkDescriptorSetLayout)(uintptr_t)0xD101ull;
+            sm_calllog_on_alloc_ds(ds, dsl, 0u);
+            VkDescriptorBufferInfo dbi0{b_dl, 0, 256u};
+            VkDescriptorBufferInfo dbi1{b_ubo, 0, 1024u};
+            VkWriteDescriptorSet ws[2]{};
+            ws[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            ws[0].dstSet = ds; ws[0].dstBinding = 0; ws[0].descriptorCount = 1;
+            ws[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC; ws[0].pBufferInfo = &dbi0;
+            ws[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            ws[1].dstSet = ds; ws[1].dstBinding = 1; ws[1].descriptorCount = 1;
+            ws[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC; ws[1].pBufferInfo = &dbi1;
+            sm_calllog_on_update_ds(2u, ws, 0u, nullptr);
+
+            // Frame 1: COPY_BUF [4096..8192) on b_copy + BIND_DS(dyn_off[0]=512, dyn_off[1]=8192) + DISPATCH on b_ubo
+            // Plus write untouched canary byte at offset 300000 (proves true CB slicing, not full scan).
+            for (size_t i = 0; i < 4096u; ++i) p_main[4096u + i] = static_cast<uint8_t>((i * 5u + 3u) & 0xFFu);
+            for (size_t i = 0; i < 1024u; ++i) p_main[131072u + 8192u + i] = static_cast<uint8_t>((i * 9u + 7u) & 0xFFu);
+            p_main[300000u] = 0xABu;
+
+            // Unmap-before-submit staging upload on m_stg
+            for (size_t i = 0; i < 2048u; ++i) p_stg[1024u + i] = static_cast<uint8_t>((i * 17u + 1u) & 0xFFu);
+            sm_calllog_on_unmap_memory(m_stg);
+
+            std::vector<SmSecCmd> cmds1;
+            {
+                SmSecCmd c{}; c.type = SmSecCmd::COPY_BUF;
+                c.h[0] = (uint64_t)(uintptr_t)b_copy; c.u[0] = 1u;
+                VkBufferCopy rg{4096u, 0u, 4096u};
+                c.blob.resize(sizeof(rg)); std::memcpy(c.blob.data(), &rg, sizeof(rg));
+                cmds1.push_back(std::move(c));
+            }
+            {
+                SmSecCmd c{}; c.type = SmSecCmd::BIND_DS;
+                c.u[2] = 1u;
+                c.blob.resize(8u); uint64_t dsh = (uint64_t)(uintptr_t)ds;
+                std::memcpy(c.blob.data(), &dsh, 8u);
+                c.dyn_offs = {512u, 8192u};
+                cmds1.push_back(std::move(c));
+            }
+            {
+                SmSecCmd c{}; c.type = SmSecCmd::DISPATCH;
+                c.u[0] = 1u; c.u[1] = 1u; c.u[2] = 1u;
+                cmds1.push_back(std::move(c));
+            }
+            void* cb1 = (void*)(uintptr_t)0xC001ull;
+            sm_calllog_register_cb(cb1, cmds1);
+            void* cbs1[1] = {cb1};
+            sm_calllog_harvest_dirty(cbs1, 1u);
+            sm_calllog_on_present(1u, VK_NULL_HANDLE, 64, 64, VK_FORMAT_R8G8B8A8_UNORM);
+
+            // Frame 2: First test DXVK 2.6 eager GetBDA + boilerplate OpCapability(5347) shader
+            // (must NOT prematurely promote slab out of TOUCHED_RANGE), THEN load a real SPIR-V
+            // with OpTypePointer(PhysicalStorageBuffer=5349) which MUST fail-closed promote m_bda!
+            p_bda[123u] = 0x42u; // written BEFORE upgrade (must be flushed by upgrade!)
+            sm_calllog_on_get_bda(b_bda, 0x700000000000ull);
+            const uint32_t spv_dxvk_boilerplate[] = {
+                0x07230203u, 0x00010500u, 0u, 10u, 0u,
+                (2u << 16) | 17u, 5347u,          // OpCapability PhysicalStorageBufferAddresses (DXVK boilerplate)
+                (3u << 16) | 14u, 5348u, 3u,      // OpMemoryModel PhysicalStorageBuffer64 Vulkan
+                (4u << 16) | 32u, 2u, 2u, 1u      // OpTypePointer Uniform (NOT PhysicalStorageBuffer)
+            };
+            sm_calllog_on_shader_module(0x5001ull, spv_dxvk_boilerplate, sizeof(spv_dxvk_boilerplate));
+            // Now emit a REAL PhysicalStorageBuffer pointer shader -> MUST immediately promote m_bda!
+            const uint32_t spv_real_bda[] = {
+                0x07230203u, 0x00010500u, 0u, 10u, 0u,
+                (2u << 16) | 17u, 5347u,          // OpCapability PhysicalStorageBufferAddresses
+                (3u << 16) | 14u, 5348u, 3u,      // OpMemoryModel PhysicalStorageBuffer64 Vulkan
+                (4u << 16) | 32u, 3u, 5349u, 1u   // OpTypePointer PhysicalStorageBuffer (REAL BDA deref!)
+            };
+            sm_calllog_on_shader_module(0x5002ull, spv_real_bda, sizeof(spv_real_bda));
+            p_bda[20000u] = 0x99u; // written AFTER upgrade, NOT referenced in any CB!
+            p_bda[20001u] = 0x77u;
+
+            std::vector<SmSecCmd> cmds2;
+            {
+                SmSecCmd c{}; c.type = SmSecCmd::DISPATCH;
+                c.u[0] = 1u; c.u[1] = 1u; c.u[2] = 1u;
+                cmds2.push_back(std::move(c));
+            }
+            void* cb2 = (void*)(uintptr_t)0xC002ull;
+            sm_calllog_register_cb(cb2, cmds2);
+            void* cbs2[1] = {cb2};
+            sm_calllog_harvest_dirty(cbs2, 1u);
+            sm_calllog_on_present(2u, VK_NULL_HANDLE, 64, 64, VK_FORMAT_R8G8B8A8_UNORM);
+
+            sm_calllog_on_unmap_memory(m_main);
+            sm_calllog_on_unmap_memory(m_bda);
+            sm_calllog_shutdown();
+            munmap(p_main, kSlabSz);
+            munmap(p_bda, 65536u);
+            munmap(p_stg, 65536u);
+            _exit(0);
+        }
+        int st = 0;
+        waitpid(pid, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+            std::fprintf(stderr, "[dirty-diff] FAIL touched-cb async=%d child status=0x%x\n", async_mode, st);
+            rm_rf_tmp(tdir);
+            return 1;
+        }
+        std::unordered_map<uint64_t, std::vector<uint8_t>> vmem;
+        uint64_t dops = 0, dbytes = 0;
+        const std::string pdir = tdir + "/pool";
+        auto load_apply = [&](const std::string& path, bool is_init) -> bool {
+            struct stat st2{};
+            if (stat(path.c_str(), &st2) != 0) return is_init;
+            std::vector<uint8_t> pkt;
+            return zstd.read_file(path, pkt) && replay_stream_mem(pkt.data(), pkt.size(), is_init, pdir, zstd, vmem, dops, dbytes);
+        };
+        bool ok = load_apply(tdir + "/init.smcl.zst", true)
+               && load_apply(tdir + "/f000001.smcl.zst", false);
+        if (ok) {
+            const auto& vm_main = vmem[0x3333000011110000ull];
+            const auto& vm_stg  = vmem[0x5555000033330000ull];
+            for (size_t i = 0; i < 4096u && ok; ++i) {
+                uint8_t exp = static_cast<uint8_t>((i * 5u + 3u) & 0xFFu);
+                if (vm_main.size() <= 4096u + i || vm_main[4096u + i] != exp) ok = false;
+            }
+            for (size_t i = 0; i < 1024u && ok; ++i) {
+                uint8_t exp = static_cast<uint8_t>((i * 9u + 7u) & 0xFFu);
+                if (vm_main.size() <= 131072u + 8192u + i || vm_main[131072u + 8192u + i] != exp) ok = false;
+            }
+            if (ok && vm_main.size() > 300000u && vm_main[300000u] == 0xABu) {
+                std::fprintf(stderr, "[dirty-diff] FAIL touched-cb async=%d scanned untouched byte 300000 (not slicing!)\n", async_mode);
+                ok = false;
+            }
+            for (size_t i = 0; i < 2048u && ok; ++i) {
+                uint8_t exp = static_cast<uint8_t>((i * 17u + 1u) & 0xFFu);
+                if (vm_stg.size() <= 1024u + i || vm_stg[1024u + i] != exp) ok = false;
+            }
+        }
+        if (ok) ok = load_apply(tdir + "/f000002.smcl.zst", false);
+        if (ok) {
+            const auto& vm_bda = vmem[0x4444000022220000ull];
+            if (vm_bda.size() <= 20001u || vm_bda[123u] != 0x42u || vm_bda[20000u] != 0x99u || vm_bda[20001u] != 0x77u) {
+                std::fprintf(stderr, "[dirty-diff] FAIL touched-cb async=%d BDA upgrade mismatch (123=%02x 20000=%02x 20001=%02x)\n",
+                             async_mode,
+                             vm_bda.size() > 123u ? (unsigned)vm_bda[123u] : 0u,
+                             vm_bda.size() > 20000u ? (unsigned)vm_bda[20000u] : 0u,
+                             vm_bda.size() > 20001u ? (unsigned)vm_bda[20001u] : 0u);
+                ok = false;
+            }
+        }
+        rm_rf_tmp(tdir);
+        if (!ok) {
+            std::fprintf(stderr, "[dirty-diff] FAIL touched-cb async=%d\n", async_mode);
+            all_ok = false;
+        } else {
+            std::printf("[dirty-diff] mode=touched-cb(async=%d) status=PASS (exact CB slice + dyn UBO + unmap-before-submit + BDA auto-upgrade)\n",
+                        async_mode);
+        }
     }
 
     return all_ok ? 0 : 1;

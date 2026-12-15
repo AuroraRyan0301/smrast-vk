@@ -88,16 +88,19 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                     mem_alias_sizes.erase(id);
                     mem_ded_buf_id.erase(id);
                     mem_alias_failed.erase(id);
+                    live_oca_ranges.erase(id);
                 }
-                bool mti_ok = (mti < mem_props.memoryTypeCount) &&
-                    (hv ? ((mem_props.memoryTypes[mti].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0)
-                        : ((mem_props.memoryTypes[mti].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0));
-                uint32_t use_mti = mti_ok ? mti :
-                    find_mem_type(0xFFFFFFFFu, hv ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                bool cross_heap = false;
+                uint32_t use_mti = select_replay_alloc_mti(mem_props, mti, hv, sz, cross_heap);
+                const bool oca_ok = has_bda_cr && opaque_addr != 0ULL && !cross_heap &&
+                                    !oca_range_overlaps(live_oca_ranges, opaque_addr, sz);
                 VkMemoryAllocateFlags af = (VkMemoryAllocateFlags)alloc_flags;
                 if (has_bda) af |= VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
-                if (has_bda_cr && opaque_addr != 0ULL) af |= VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
-                if (!has_bda_cr) af &= ~VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
+                if (oca_ok) {
+                    af |= VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
+                } else {
+                    af &= ~VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
+                }
                 VkMemoryAllocateFlagsInfo afi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr, af, 0};
                 VkMemoryOpaqueCaptureAddressAllocateInfo oca{VK_STRUCTURE_TYPE_MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO, nullptr, opaque_addr};
                 VkImage live_ded_img = ded_img_id ? lookup(imgs, ded_img_id) : VK_NULL_HANDLE;
@@ -114,7 +117,8 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                     if (inc_oca && has_bda_cr && opaque_addr != 0ULL) lk(&oca);
                     if (inc_afi && afi.flags != 0u) lk(&afi);
                 };
-                bool want_oca = (has_bda_cr && opaque_addr != 0ULL);
+                bool want_oca = oca_ok;
+                bool used_oca = false;
                 bool want_dai = (live_ded_img != VK_NULL_HANDLE || live_ded_buf != VK_NULL_HANDLE);
                 // Preserve exact live FreeMemory -> AllocateMemory temporal order: if prior SMCL_OP_FREE_MEM
                 // was deferred into a FrameSlot, retire and free it BEFORE vkAllocateMemory so NVIDIA's
@@ -131,6 +135,7 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 build_mai_pnext(true, want_oca, want_dai);
                 VkDeviceMemory m = VK_NULL_HANDLE;
                 VkResult r = AllocateMemory(dev, &mai, nullptr, &m);
+                if (r == VK_SUCCESS && want_oca) used_oca = true;
                 // If a deferred object destroy or our staging/alias buffers occupy the requested opaque VA, drain & yield!
                 if (r != VK_SUCCESS && !sync_mode) {
                     bool has_deferred_any = false;
@@ -140,11 +145,13 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                     if (has_gpu_work_inflight() || has_deferred_any) {
                         drain_all_gpu(DrainReason::MemHazard);
                         r = AllocateMemory(dev, &mai, nullptr, &m);
+                        if (r == VK_SUCCESS && want_oca) used_oca = true;
                     }
                     if (r != VK_SUCCESS && !mem_alias_bufs.empty()) {
                         drain_all_gpu(DrainReason::MemHazard);
                         destroy_aliases();
                         r = AllocateMemory(dev, &mai, nullptr, &m);
+                        if (r == VK_SUCCESS && want_oca) used_oca = true;
                     }
                 }
                 if (r != VK_SUCCESS && want_dai) {
@@ -218,6 +225,8 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                     mems[id] = m;
                     mem_sizes[id] = sz;
                     mem_mtis[id] = use_mti;
+                    if (used_oca && opaque_addr != 0ULL) live_oca_ranges[id] = {opaque_addr, sz};
+                    else live_oca_ranges.erase(id);
                     mem_img_ranges.erase(id);
                     mem_alias_failed.erase(id);
                     if (live_ded_img) mem_is_ded_img.insert(id);
@@ -245,17 +254,16 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                                 // costs ~0.01 ms/frame amortized since Kyoto steady-state has <0.05 allocs/frame).
                                 VkQueue zq = q_slots[3] ? q_slots[3] : q;
                                 if (!sync_mode && seen_mq) {
-                                    submit_mq_upload_cmd([&](VkCommandBuffer zcb) {
+                                    auto ztick = submit_mq_upload_cmd([&](VkCommandBuffer zcb) {
                                         CmdFillBuffer(zcb, zb, 0, sz & ~3ull, 0u);
                                         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
                                             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
                                         CmdPipelineBarrier(zcb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                                            0, 1, &mb, 0, nullptr, 0, nullptr);
                                     });
-                                    if (!device_lost && WaitSemaphores && upload_sem && upload_sem_val > 0) {
-                                        VkSemaphoreWaitInfo swi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &upload_sem, &upload_sem_val};
-                                        WaitSemaphores(dev, &swi, UINT64_MAX);
-                                    } else if (!device_lost) {
+                                    if (ztick && !device_lost && WaitSemaphores && upload_sem) {
+                                        wait_upload_ticket_bounded(*ztick, "ALLOC_MEM zero-fill");
+                                    } else if (ztick && !device_lost) {
                                         QueueWaitIdle(zq);
                                     }
                                 } else {
@@ -324,6 +332,7 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 mem_ded_buf_id.erase(id);
                 mem_full_buf_id.erase(id);
                 mem_alias_failed.erase(id);
+                live_oca_ranges.erase(id);
                 break;
             }
             case SMCL_OP_DESTROY_OBJ: {
@@ -850,7 +859,9 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                     // size, alignment, and memoryTypeBits (same-ICD RTX HW or SmRast). Only fall back to
                     // isolated dedicated memory when cross-ICD tiling/alignment requirements differ.
                     bool force_ded = (getenv("SMRAST_REPLAY_DED_IMG") != nullptr && atoi(getenv("SMRAST_REPLAY_DED_IMG")) != 0);
-                    bool fit = !force_ded && ok_sz && ok_al && ok_mt;
+                    const PlacedImageBindDecision bind_dec =
+                        classify_placed_image_bind(force_ded, ok_sz, ok_al, ok_mt, overlap, strict_replay);
+                    bool fit = (bind_dec == PlacedImageBindDecision::DirectBind);
                     VkResult ir = fit ? BindImageMemory(dev, im, m, off) : VK_ERROR_UNKNOWN;
                     bool bound_ok = false;
                     bool used_dedicated = false;
@@ -861,17 +872,44 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                             img_bound_mem[iid] = {mid, off, off + imr.size, VK_NULL_HANDLE};
                         }
                     } else {
+                        if (bind_dec == PlacedImageBindDecision::StrictAliasBroken) {
+                            stat_img_alias_broken++;
+                            fprintf(stderr, "[replay] ERROR: BIND_IMG_MEM cross-arch placed alias broken (strict-replay): iid=0x%llx mid=0x%llx off=%llu imr_sz=%llu msz=%llu align=%llu mtBits=0x%x mti=%u\n",
+                                    (unsigned long long)iid, (unsigned long long)mid, (unsigned long long)off,
+                                    (unsigned long long)imr.size, (unsigned long long)msz, (unsigned long long)imr.alignment,
+                                    (unsigned)imr.memoryTypeBits, (unsigned)mti);
+                        }
                         if (force_ded || overlap) stat_img_ovl_dedicated++;
                         else if (!ok_sz) stat_img_fit_size++;
                         else if (!ok_al) stat_img_fit_align++;
                         else if (!ok_mt) stat_img_fit_mti++;
                         else stat_img_bind_fail++;
+                        if (!force_ded && (stat_img_fit_size + stat_img_fit_align + stat_img_fit_mti + stat_img_bind_fail) <= 8u) {
+                            auto imit_d = img_metas.find(iid);
+                            fprintf(stderr, "[replay] NOTE: BIND_IMG_MEM cross-arch fallback (sz=%d al=%d mt=%d ovl=%d) iid=0x%llx fmt=%d %ux%u off=%llu imr_sz=%llu msz=%llu align=%llu mtBits=0x%x mti=%u\n",
+                                    (int)ok_sz, (int)ok_al, (int)ok_mt, (int)overlap,
+                                    (unsigned long long)iid, imit_d != img_metas.end() ? (int)imit_d->second.fmt : -1,
+                                    imit_d != img_metas.end() ? imit_d->second.w : 0u,
+                                    imit_d != img_metas.end() ? imit_d->second.h : 0u,
+                                    (unsigned long long)off, (unsigned long long)imr.size, (unsigned long long)msz,
+                                    (unsigned long long)imr.alignment, (unsigned)imr.memoryTypeBits, (unsigned)mti);
+                        }
                         VkMemoryDedicatedAllocateInfo idai{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, nullptr, im, VK_NULL_HANDLE};
                         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &idai, imr.size,
                             find_mem_type(imr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
                         VkDeviceMemory dm = VK_NULL_HANDLE;
                         VkResult ar = AllocateMemory(dev, &mai, nullptr, &dm);
                         if (ar != VK_SUCCESS) { mai.pNext = nullptr; ar = AllocateMemory(dev, &mai, nullptr, &dm); }
+                        if (ar == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+                            uint32_t hv_mti = find_mem_type(imr.memoryTypeBits,
+                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                            if (hv_mti < mem_props.memoryTypeCount && hv_mti != mai.memoryTypeIndex &&
+                                (imr.memoryTypeBits & (1u << hv_mti))) {
+                                mai.pNext = nullptr;
+                                mai.memoryTypeIndex = hv_mti;
+                                ar = AllocateMemory(dev, &mai, nullptr, &dm);
+                            }
+                        }
                         if (ar == VK_SUCCESS && dm) {
                             if (BindImageMemory(dev, im, dm, 0) == VK_SUCCESS) { bound_ok = true; used_dedicated = true; }
                             else stat_img_bind_fail++;
@@ -885,14 +923,15 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                     bool is_app_ded_img = (mem_is_ded_img.count(mid) != 0);
                     if (bound_ok && (used_dedicated || is_app_ded_img) && !is_hv) {
                         auto im_it = img_metas.find(iid);
-                        if (im_it != img_metas.end() && im_it->second.can_xfer_dst) {
+                        if (im_it != img_metas.end()) {
                             VkFormat fmt = im_it->second.fmt;
                             bool is_ds = (fmt == VK_FORMAT_D16_UNORM || fmt == VK_FORMAT_X8_D24_UNORM_PACK32 ||
                                           fmt == VK_FORMAT_D32_SFLOAT || fmt == VK_FORMAT_S8_UINT ||
                                           fmt == VK_FORMAT_D16_UNORM_S8_UINT || fmt == VK_FORMAT_D24_UNORM_S8_UINT ||
                                           fmt == VK_FORMAT_D32_SFLOAT_S8_UINT);
                             bool is_bc = (fmt >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && fmt <= VK_FORMAT_BC7_SRGB_BLOCK);
-                            if (!is_bc) {
+                            const bool do_clear = im_it->second.can_xfer_dst && !is_bc;
+                            if (do_clear || used_dedicated) {
                                 VkImageAspectFlags asp = is_ds ? ((fmt == VK_FORMAT_S8_UINT) ? VK_IMAGE_ASPECT_STENCIL_BIT
                                     : ((fmt == VK_FORMAT_D16_UNORM || fmt == VK_FORMAT_X8_D24_UNORM_PACK32 || fmt == VK_FORMAT_D32_SFLOAT)
                                        ? VK_IMAGE_ASPECT_DEPTH_BIT : (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)))
@@ -900,48 +939,61 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                                 VkImageSubresourceRange srr{asp, 0, im_it->second.mips, 0, im_it->second.layers};
                                 VkQueue cq = q_slots[3] ? q_slots[3] : q;
                                 if (!sync_mode && seen_mq) {
-                                    submit_mq_upload_cmd([&](VkCommandBuffer ccb) {
-                                        VkImageMemoryBarrier b1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                                            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im, srr};
-                                        CmdPipelineBarrier(ccb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b1);
-                                        if (is_ds) {
-                                            VkClearDepthStencilValue dsv{0.0f, 0u};
-                                            CmdClearDepthStencilImage(ccb, im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &dsv, 1, &srr);
+                                    auto ctick = submit_mq_upload_cmd([&](VkCommandBuffer ccb) {
+                                        if (do_clear) {
+                                            VkImageMemoryBarrier b1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im, srr};
+                                            CmdPipelineBarrier(ccb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b1);
+                                            if (is_ds) {
+                                                VkClearDepthStencilValue dsv{0.0f, 0u};
+                                                CmdClearDepthStencilImage(ccb, im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &dsv, 1, &srr);
+                                            } else {
+                                                VkClearColorValue cv{};
+                                                CmdClearColorImage(ccb, im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &srr);
+                                            }
+                                            VkImageMemoryBarrier b2{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                                                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im, srr};
+                                            CmdPipelineBarrier(ccb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b2);
                                         } else {
-                                            VkClearColorValue cv{};
-                                            CmdClearColorImage(ccb, im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &srr);
+                                            VkImageMemoryBarrier b2{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                                                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                                                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im, srr};
+                                            CmdPipelineBarrier(ccb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b2);
                                         }
-                                        VkImageMemoryBarrier b2{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-                                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                                            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im, srr};
-                                        CmdPipelineBarrier(ccb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b2);
                                     });
-                                    if (!device_lost && WaitSemaphores && upload_sem && upload_sem_val > 0) {
-                                        VkSemaphoreWaitInfo swi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &upload_sem, &upload_sem_val};
-                                        WaitSemaphores(dev, &swi, UINT64_MAX);
-                                    } else if (!device_lost) {
+                                    if (ctick && !device_lost && WaitSemaphores && upload_sem) {
+                                        wait_upload_ticket_bounded(*ctick, "BIND_IMG_MEM zero-clear");
+                                    } else if (ctick && !device_lost) {
                                         QueueWaitIdle(cq);
                                     }
                                 } else {
                                     ResetCommandBuffer(aux_cb, 0);
                                     VkCommandBufferBeginInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
                                     BeginCommandBuffer(aux_cb, &cbi);
-                                    VkImageMemoryBarrier b1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im, srr};
-                                    CmdPipelineBarrier(aux_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b1);
-                                    if (is_ds) {
-                                        VkClearDepthStencilValue dsv{0.0f, 0u};
-                                        CmdClearDepthStencilImage(aux_cb, im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &dsv, 1, &srr);
+                                    if (do_clear) {
+                                        VkImageMemoryBarrier b1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im, srr};
+                                        CmdPipelineBarrier(aux_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b1);
+                                        if (is_ds) {
+                                            VkClearDepthStencilValue dsv{0.0f, 0u};
+                                            CmdClearDepthStencilImage(aux_cb, im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &dsv, 1, &srr);
+                                        } else {
+                                            VkClearColorValue cv{};
+                                            CmdClearColorImage(aux_cb, im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &srr);
+                                        }
+                                        VkImageMemoryBarrier b2{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                                            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im, srr};
+                                        CmdPipelineBarrier(aux_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b2);
                                     } else {
-                                        VkClearColorValue cv{};
-                                        CmdClearColorImage(aux_cb, im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &srr);
+                                        VkImageMemoryBarrier b2{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                                            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                                            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im, srr};
+                                        CmdPipelineBarrier(aux_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b2);
                                     }
-                                    VkImageMemoryBarrier b2{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-                                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                                        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im, srr};
-                                    CmdPipelineBarrier(aux_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b2);
                                     EndCommandBuffer(aux_cb);
                                     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &aux_cb;
                                     QueueSubmit(cq, 1, &si, VK_NULL_HANDLE); QueueWaitIdle(cq);
@@ -1357,6 +1409,7 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 VkDescriptorSet ds = alloc_ds(dslid, var_cnt);
                 if (ds) {
                     dss[dsid] = ds;
+                    bound_non_uab_ds.erase(dsid);
                     auto mit = dsl_metas.find(dslid);
                     ds_is_uab[dsid] = (mit != dsl_metas.end() && mit->second.is_uab);
                 }
@@ -1375,10 +1428,10 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 scratch_as.clear();
                 scratch_as_w.clear();
 #endif
-                bool need_drain_ds = false;
+                scratch_mutated_ds.clear();
                 for (uint32_t i = 0; i < wc; ++i) {
                     uint64_t dsid = c.u64();
-                    if (!sync_mode && !need_drain_ds && bound_non_uab_ds.count(dsid)) need_drain_ds = true;
+                    if (!sync_mode && !bound_non_uab_ds.empty() && bound_non_uab_ds.count(dsid)) scratch_mutated_ds.push_back(dsid);
                     uint32_t b = c.u32(), ae = c.u32(), dc = c.u32(), dt = c.u32();
                     uint8_t kind = c.u8();
                     VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -1511,15 +1564,8 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 if (seen_mq && mq_sync_ds && !scratch_ws.empty()) {
                     flush_mq_uploads();
                     wait_resolved_mq_lanes();
-                } else if (need_drain_ds && has_gpu_work_inflight()) {
-                    if (seen_mq) {
-                        for (uint8_t l = 0; l < 4u; ++l) reap_mq_slot(l);
-                    }
-                    if (has_gpu_work_inflight()) {
-                        stat_drain_ds++; drain_all_gpu(DrainReason::DsHazard);
-                    } else {
-                        bound_non_uab_ds.clear();
-                    }
+                } else if (!scratch_mutated_ds.empty()) {
+                    resolve_ds_hazards(scratch_mutated_ds);
                 }
                 if (!scratch_ws.empty()) UpdateDescriptorSets(dev, (uint32_t)scratch_ws.size(), scratch_ws.data(), 0, nullptr);
                 prof_ds_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dt0).count();
@@ -1531,7 +1577,7 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 uint32_t cc = c.u32();
                 scratch_cps.clear();
                 scratch_cps.reserve(cc);
-                bool need_drain_ds = false;
+                scratch_mutated_ds.clear();
                 for (uint32_t i = 0; i < cc; ++i) {
                     VkCopyDescriptorSet cp{VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET};
                     uint64_t src_id = c.u64();
@@ -1539,7 +1585,7 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                     cp.srcBinding = c.u32();
                     cp.srcArrayElement = c.u32();
                     uint64_t dst_id = c.u64();
-                    if (!sync_mode && !need_drain_ds && bound_non_uab_ds.count(dst_id)) need_drain_ds = true;
+                    if (!sync_mode && !bound_non_uab_ds.empty() && bound_non_uab_ds.count(dst_id)) scratch_mutated_ds.push_back(dst_id);
                     cp.dstSet = lookup(dss, dst_id);
                     cp.dstBinding = c.u32();
                     cp.dstArrayElement = c.u32();
@@ -1610,15 +1656,8 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 if (seen_mq && mq_sync_ds2 && !scratch_cps.empty()) {
                     flush_mq_uploads();
                     wait_resolved_mq_lanes();
-                } else if (need_drain_ds && has_gpu_work_inflight()) {
-                    if (seen_mq) {
-                        for (uint8_t l = 0; l < 4u; ++l) reap_mq_slot(l);
-                    }
-                    if (has_gpu_work_inflight()) {
-                        stat_drain_ds++; drain_all_gpu(DrainReason::DsHazard);
-                    } else {
-                        bound_non_uab_ds.clear();
-                    }
+                } else if (!scratch_mutated_ds.empty()) {
+                    resolve_ds_hazards(scratch_mutated_ds);
                 }
                 if (!scratch_cps.empty()) UpdateDescriptorSets(dev, 0, nullptr, (uint32_t)scratch_cps.size(), scratch_cps.data());
                 prof_ds_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dt0).count();
@@ -2040,6 +2079,7 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 break;
             }
             case SMCL_OP_HOST_SIGNAL_SEM: {
+                if (coal_active) flush_coalesced_mq();
                 // N03 / R3-01: validate full 16B payload AND SignalSemaphore VkResult BEFORE mutating DAG/reorderer!
                 uint64_t sid = c.u64(), val = c.u64();
                 if (!c.ok) { stat_decode_errors++; break; }
@@ -2137,6 +2177,7 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 break;
             }
             case SMCL_OP_PRESENT_SYNC: {
+                if (coal_active) flush_coalesced_mq();
                 // Wire layout: queue_id(8), swapchain_id(8), img_idx(4), vk_result(4), wc(4), wait_sems[wc](8*wc)
                 if (!c.bytes(24)) { stat_decode_errors++; break; }
                 uint32_t wc = c.u32();
@@ -2261,6 +2302,7 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 break;
             }
             case SMCL_OP_BIND_SPARSE_MQ: {
+                if (coal_active) flush_coalesced_mq();
                 ensure_lazy_retire_for_hazard();
                 seen_mq = true;
                 uint8_t qslot = c.u8();
@@ -2394,6 +2436,7 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
             }
             case SMCL_OP_PRESENT:
             case SMCL_OP_PRESENT_V2: {
+                if (coal_active) flush_coalesced_mq();
                 uint64_t iid = c.u64(); uint32_t w = c.u32(), h = c.u32(), fmt = c.u32();
                 if (op == SMCL_OP_PRESENT_V2) { (void)c.u64(); (void)c.u64(); (void)c.u32(); }
                 if (!c.ok) { stat_decode_errors++; break; }
@@ -2579,10 +2622,10 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                                     const uint8_t* final_src = apply_span_to_shadow(mid, sp.off, payload + p_off, sp.len, nullptr);
                                     if (can_direct) {
                                         if (bda_reloc.has_any()) {
-                                            std::vector<uint8_t> tmp(final_src, final_src + sp.len);
-                                            relocate_bda_bytes(tmp.data(), sp.len);
-                                            patch_sbt_handles(tmp.data(), sp.len);
-                                            std::memcpy(pit->second + sp.off, tmp.data(), sp.len);
+                                            scratch_reloc_buf.assign(final_src, final_src + sp.len);
+                                            relocate_bda_bytes(scratch_reloc_buf.data(), sp.len);
+                                            patch_sbt_handles(scratch_reloc_buf.data(), sp.len);
+                                            std::memcpy(pit->second + sp.off, scratch_reloc_buf.data(), sp.len);
                                         } else {
                                             std::memcpy(pit->second + sp.off, final_src, sp.len);
                                         }

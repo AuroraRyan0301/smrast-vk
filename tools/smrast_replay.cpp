@@ -755,9 +755,11 @@ int main(int argc, char** argv) {
                (unsigned long long)eng.stat_qpool_ops, (unsigned long long)eng.stat_mq_submits);
         fflush(stdout); fflush(stderr);
         bool ok_exit = (fi > 0) && (rendered > 0 || !bench_ms.empty()) && !eng.device_lost;
-        if (eng.strict_replay && (eng.sync_faulted || eng.stat_decode_errors > 0 || eng.stat_submit_fail > 0)) {
-            fprintf(stderr, "[smrast_replay] STRICT FAILURE: sync_faulted=%d decode_errors=%llu submit_fail=%llu\n",
-                    (int)eng.sync_faulted, (unsigned long long)eng.stat_decode_errors, (unsigned long long)eng.stat_submit_fail);
+        if (eng.strict_replay && (eng.sync_faulted || eng.stat_decode_errors > 0 || eng.stat_submit_fail > 0 ||
+                                  eng.stat_img_alias_broken > 0 || eng.stat_mem_fail > 0 || eng.stat_img_bind_fail > 0)) {
+            fprintf(stderr, "[smrast_replay] STRICT FAILURE: sync_faulted=%d decode_errors=%llu submit_fail=%llu img_alias_broken=%llu mem_fail=%llu img_bind_fail=%llu\n",
+                    (int)eng.sync_faulted, (unsigned long long)eng.stat_decode_errors, (unsigned long long)eng.stat_submit_fail,
+                    (unsigned long long)eng.stat_img_alias_broken, (unsigned long long)eng.stat_mem_fail, (unsigned long long)eng.stat_img_bind_fail);
             ok_exit = false;
         }
         _exit(ok_exit ? 0 : 2);

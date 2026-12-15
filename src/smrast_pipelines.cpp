@@ -1,5 +1,6 @@
 // smrast_pipelines.cpp — Pipeline layouts, RenderPass, Framebuffer, PipelineCache & Shader Lowering
 #include "smrast_icd_internal.h"
+#include "smrast/shader_telemetry.h"
 #include "smrast_batch_plan.h"
 #include "smrast_spirv_defs.h"
 
@@ -338,10 +339,12 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateComputePipelines(
         }
         VkPipeline rp = VK_NULL_HANDLE;
         VkPipelineCache use_cache = (spv_sanitized || cache == VK_NULL_HANDLE) ? dev->internal_pipe_cache : cache;
+        if (sm_config().pipe_stats) m.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
         VkResult r = dev->fn.CreateComputePipelines(dev->real_dev, use_cache, 1, &m, nullptr, &rp);
         if (r == VK_SUCCESS && use_cache == dev->internal_pipe_cache) sm_note_pcache_dirty(dev);
         if (tmp_sm) dev->fn.DestroyShaderModule(dev->real_dev, tmp_sm, nullptr);
         if (r != VK_SUCCESS) return r;
+        if (sm_config().pipe_stats) sm_dump_pipe_stats(dev, rp, "APP_CS", i, 0u);
         auto* sp = new (std::nothrow) SmPipeline();
         if (!sp) {
             dev->fn.DestroyPipeline(dev->real_dev, rp, nullptr);
@@ -594,56 +597,85 @@ void sm_stop_async_compiler(SmDevice* dev) {
 }
 
 // v1.5 Specialization-Constant FS Mode Helper (0=Non-Persistent Tile/VisBuf, 1=Persistent WS, 2=Dedicated Fused-Quad)
-static void sm_dump_pipe_stats(SmDevice* dev, VkPipeline pipe, const char* tag, uint32_t seq_id, uint32_t mode) {
+static smrast::ShaderTelemetryCollector& sm_shader_telemetry() {
+    static smrast::ShaderTelemetryCollector col;
+    static std::once_flag init_once;
+    std::call_once(init_once, []() {
+        if (!sm_config().shader_stats_json.empty()) {
+            col.set_json_path(sm_config().shader_stats_json);
+        }
+    });
+    return col;
+}
+
+void sm_print_shader_stats_summary() {
+    if (!sm_config().pipe_stats) return;
+    auto sum = sm_shader_telemetry().summarize();
+    if (sum.total_shaders == 0u) return;
+    fprintf(stderr,
+            "[SmShaderStats][Summary] total=%zu max_regs=%llu (%s) spilling=%zu total_local_mem=%llu B\n",
+            sum.total_shaders, (unsigned long long)sum.max_regs, sum.worst_name.c_str(),
+            sum.spilling_shaders, (unsigned long long)sum.total_local_mem);
+}
+
+void sm_dump_pipe_stats(SmDevice* dev, VkPipeline pipe, const char* tag, uint32_t seq_id, uint32_t mode, const char* name) {
     static const bool kPipeStatsEn = (sm_config().pipe_stats);
     if (!kPipeStatsEn || !dev || !pipe) return;
-    static PFN_vkGetPipelineExecutablePropertiesKHR pfnProps = nullptr;
-    static PFN_vkGetPipelineExecutableStatisticsKHR pfnStats = nullptr;
-    static std::atomic<bool> inited{false};
-    if (!inited.load(std::memory_order_acquire)) {
-        pfnProps = reinterpret_cast<PFN_vkGetPipelineExecutablePropertiesKHR>(
-            dev->pd->inst->fn.GetDeviceProcAddr(dev->real_dev, "vkGetPipelineExecutablePropertiesKHR"));
-        pfnStats = reinterpret_cast<PFN_vkGetPipelineExecutableStatisticsKHR>(
-            dev->pd->inst->fn.GetDeviceProcAddr(dev->real_dev, "vkGetPipelineExecutableStatisticsKHR"));
-        inited.store(true, std::memory_order_release);
-    }
+    auto pfnProps = reinterpret_cast<PFN_vkGetPipelineExecutablePropertiesKHR>(
+        dev->pd->inst->fn.GetDeviceProcAddr(dev->real_dev, "vkGetPipelineExecutablePropertiesKHR"));
+    auto pfnStats = reinterpret_cast<PFN_vkGetPipelineExecutableStatisticsKHR>(
+        dev->pd->inst->fn.GetDeviceProcAddr(dev->real_dev, "vkGetPipelineExecutableStatisticsKHR"));
     if (!pfnProps || !pfnStats) return;
     VkPipelineInfoKHR pinfo{VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR, nullptr, pipe};
     uint32_t ecnt = 0;
     if (pfnProps(dev->real_dev, &pinfo, &ecnt, nullptr) != VK_SUCCESS || ecnt == 0) return;
     std::vector<VkPipelineExecutablePropertiesKHR> eprops(ecnt, {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR});
     if (pfnProps(dev->real_dev, &pinfo, &ecnt, eprops.data()) != VK_SUCCESS) return;
+    const uint64_t max_warps = (dev->pd && dev->pd->props.deviceName[0] &&
+        (strstr(dev->pd->props.deviceName, "H100") || strstr(dev->pd->props.deviceName, "H20") ||
+         strstr(dev->pd->props.deviceName, "6000") || strstr(dev->pd->props.deviceName, "5090") ||
+         strstr(dev->pd->props.deviceName, "B200"))) ? 64ull : 48ull;
     for (uint32_t e = 0; e < ecnt; ++e) {
         VkPipelineExecutableInfoKHR einfo{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR, nullptr, pipe, e};
         uint32_t scnt = 0;
         if (pfnStats(dev->real_dev, &einfo, &scnt, nullptr) != VK_SUCCESS || scnt == 0) continue;
         std::vector<VkPipelineExecutableStatisticKHR> stats(scnt, {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR});
         if (pfnStats(dev->real_dev, &einfo, &scnt, stats.data()) != VK_SUCCESS) continue;
+        smrast::ShaderExecRecord rec{};
+        rec.tag = tag ? tag : "PIPE";
+        rec.name = name ? name : "";
+        rec.seq_id = seq_id;
+        rec.mode = mode;
+        rec.subgroup_size = eprops[e].subgroupSize;
         char buf[1024];
-        int pos = snprintf(buf, sizeof(buf), "[SmPipeStats] %s #%u m=%u sg=%u |", tag, seq_id, mode, eprops[e].subgroupSize);
-        uint64_t regs = 0;
-        for (const auto& s : stats) {
+        int pos = (name && name[0])
+            ? snprintf(buf, sizeof(buf), "[SmShaderStats] %s(%s) #%u m=%u sg=%u |", rec.tag.c_str(), name, seq_id, mode, eprops[e].subgroupSize)
+            : snprintf(buf, sizeof(buf), "[SmShaderStats] %s #%u m=%u sg=%u |", rec.tag.c_str(), seq_id, mode, eprops[e].subgroupSize);
+        for (const auto& st : stats) {
             if (pos >= (int)sizeof(buf) - 64) break;
-            if (s.format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR) {
-                uint64_t v = s.value.u64;
-                if (strcmp(s.name, "Register Count") == 0) regs = v;
-                if (strcmp(s.name, "Local Memory Size") == 0) v &= 0xFFFFFFFFull;
-                pos += snprintf(buf + pos, sizeof(buf) - pos, " %s=%llu", s.name, (unsigned long long)v);
-            } else if (s.format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR) {
-                pos += snprintf(buf + pos, sizeof(buf) - pos, " %s=%lld", s.name, (long long)s.value.i64);
-            } else if (s.format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR) {
-                pos += snprintf(buf + pos, sizeof(buf) - pos, " %s=%.2f", s.name, s.value.f64);
+            if (st.format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR) {
+                uint64_t v = st.value.u64;
+                if (strcmp(st.name, "Register Count") == 0) rec.register_count = v;
+                else if (strcmp(st.name, "Local Memory Size") == 0) { v &= 0xFFFFFFFFull; rec.local_mem_bytes = v; }
+                else if (strcmp(st.name, "Shared Memory Size") == 0) rec.shared_mem_bytes = v;
+                else if (strcmp(st.name, "Binary Size") == 0) rec.binary_size_bytes = v;
+                pos += snprintf(buf + pos, sizeof(buf) - pos, " %s=%llu", st.name, (unsigned long long)v);
+            } else if (st.format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR) {
+                pos += snprintf(buf + pos, sizeof(buf) - pos, " %s=%lld", st.name, (long long)st.value.i64);
+            } else if (st.format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR) {
+                pos += snprintf(buf + pos, sizeof(buf) - pos, " %s=%.2f", st.name, st.value.f64);
             } else {
-                pos += snprintf(buf + pos, sizeof(buf) - pos, " %s=%u", s.name, s.value.b32);
+                pos += snprintf(buf + pos, sizeof(buf) - pos, " %s=%u", st.name, st.value.b32);
             }
         }
-        if (regs > 0 && pos < (int)sizeof(buf) - 48) {
-            // Hopper sm_90 (65536 regs / 4 partitions, 256-thread CTA = 8 warps/CTA, max 64 warps/SM)
-            uint64_t r_al = ((regs + 7u) / 8u) * 8u;
-            uint64_t w_max = (65536u / (r_al * 32u));
-            uint64_t ctas = std::min<uint64_t>(8u, w_max / 8u);
-            pos += snprintf(buf + pos, sizeof(buf) - pos, " MaxOcc=%.0f%%(%lluW)", (double)(ctas * 8u) * 100.0 / 64.0, (unsigned long long)(ctas * 8u));
+        if (rec.register_count > 0 && pos < (int)sizeof(buf) - 48) {
+            auto occ = smrast::estimate_cta256_occupancy(rec.register_count, max_warps);
+            rec.max_occ_warps = occ.warps;
+            rec.max_occ_pct = occ.pct;
+            pos += snprintf(buf + pos, sizeof(buf) - pos, " MaxOcc=%.0f%%(%llu/%lluW)",
+                            occ.pct, (unsigned long long)occ.warps, (unsigned long long)max_warps);
         }
+        sm_shader_telemetry().record(rec);
         fprintf(stderr, "%s\n", buf);
     }
 }
@@ -1747,6 +1779,7 @@ bool sm_ensure_nobind_pipes(SmDevice* dev, SmPipeline* sp) {
                 VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
                     {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, csm, "main", sp->vs_spec_copy.ptr()},
                     sp->layout->sm_vs_layout, VK_NULL_HANDLE, -1};
+                if (sm_config().pipe_stats) cpci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
                 if (dev->fn.CreateComputePipelines(dev->real_dev, dev->internal_pipe_cache, 1, &cpci, nullptr, &sp->vs_nobind_pipe) == VK_SUCCESS)
                     sm_note_pcache_dirty(dev);
                 dev->fn.DestroyShaderModule(dev->real_dev, csm, nullptr);
@@ -1804,9 +1837,11 @@ const SmPipeline::SmDynVsEntry* sm_get_dyn_vs_pipe(
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, csm, "main", sp->vs_spec_copy.ptr()},
         sp->layout->sm_vs_layout, VK_NULL_HANDLE, -1};
     VkPipeline vp = VK_NULL_HANDLE;
+    if (sm_config().pipe_stats) cpci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
     VkResult r = dev->fn.CreateComputePipelines(dev->real_dev, dev->internal_pipe_cache, 1, &cpci, nullptr, &vp);
     dev->fn.DestroyShaderModule(dev->real_dev, csm, nullptr);
     if (r != VK_SUCCESS || vp == VK_NULL_HANDLE) return nullptr;
+    if (sm_config().pipe_stats) sm_dump_pipe_stats(dev, vp, "VS", sp ? sp->seq_id : 0u, 0u);
     sm_note_pcache_dirty(dev);
     SmPipeline::SmDynVsEntry entry{};
     entry.pipe = vp;

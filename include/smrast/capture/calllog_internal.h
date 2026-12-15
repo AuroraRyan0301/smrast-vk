@@ -119,6 +119,7 @@ enum class DirtyMode : uint8_t {
     SOFTDIRTY = 2,
     MEMCMP = 3,
     UFFD_WP = 4,
+    TOUCHED = 5,
 };
 
 enum class SlabTrackMode : uint8_t {
@@ -126,6 +127,7 @@ enum class SlabTrackMode : uint8_t {
     WRITEWATCH = 1,
     SOFTDIRTY = 2,
     UFFD_WP = 3,
+    TOUCHED_RANGE = 4,
 };
 
 // Optional runtime-loaded libzstd.so.1 (zero build-time header dependency)
@@ -524,8 +526,17 @@ struct CallLogState {
     uint64_t dp_frames = 0;
     uint64_t dp_uffd_scan_ns = 0, dp_uffd_copy_ns = 0, dp_uffd_wb_ns = 0, dp_uffd_pages = 0, dp_uffd_bytes = 0;
     uint64_t dp_ww_mprot_ns = 0, dp_ww_copy_ns = 0, dp_ww_wb_ns = 0, dp_ww_pages = 0, dp_ww_bytes = 0, dp_ww_mprot_calls = 0;
+    uint64_t dp_touched_ns = 0, dp_touched_bytes = 0;
     uint64_t dp_memcmp_ns = 0, dp_memcmp_bytes = 0;
     uint64_t dp_prev_ww_faults = 0;
+    bool touched_mode_enabled = false;
+    bool has_real_bda_shader = false;
+    uint64_t touched_slabs_active = 0;
+    uint64_t touched_slabs_created = 0;
+    uint64_t touched_slabs_upgraded = 0;
+    uint64_t touched_submits = 0;
+    uint64_t touched_scan_bytes = 0;
+    uint32_t hv_img_count = 0;
     std::vector<uint64_t> pagemap_scratch;
     std::vector<uint32_t> ww_pages_scratch;
     ZstdApi zstd;
@@ -611,6 +622,8 @@ struct CallLogState {
     struct PipeVtxInfo { uint32_t inst_mask = 0u; uint32_t strides[16]{}; };
     std::unordered_map<VkBufferView, BViewSlice> bview_slices;
     std::unordered_map<VkPipeline, PipeVtxInfo> pipe_vtx_info;
+    std::unordered_map<VkDescriptorSet, std::unordered_map<uint64_t, DsBufEntry>> ds_bufs;
+    std::unordered_map<VkDescriptorSet, std::unordered_map<uint64_t, VkImageView>> ds_imgs;
     std::unordered_map<uint64_t, uint64_t> as_sizes;
     std::unordered_map<VkDeviceMemory, MappedRegion> mapped;
     std::unordered_map<VkDeviceMemory, ShadowMem> shadows;
@@ -850,6 +863,12 @@ inline std::vector<uint8_t>& obj_sink_locked() {
     return g_cl.recording ? g_cl.cur_stream : g_cl.init_stream;
 }
 
+// Returns true ONLY if the SPIR-V module can actually dereference a 64-bit BDA address
+// (OpTypePointer/OpTypeForwardPointer with StorageClass PhysicalStorageBuffer=5349,
+// OpConvertUToPtr=120, or RayQueryKHR=4472/RayTracingKHR=4479).
+// Note: DXVK 2.6+ emits boilerplate OpCapability PhysicalStorageBufferAddresses (5347) and
+// OpMemoryModel PhysicalStorageBuffer64 on ~99.5% of DX11 shaders that bind all buffers via
+// standard DescriptorSet Uniform/StorageBuffer with ZERO PhysicalStorageBuffer pointers.
 inline bool spirv_uses_physical_storage_buffer(const void* code, size_t byte_len) {
     if (!code || byte_len < 20) return false;
     const uint32_t* w = reinterpret_cast<const uint32_t*>(code);
@@ -860,11 +879,10 @@ inline bool spirv_uses_physical_storage_buffer(const void* code, size_t byte_len
         uint32_t wc = w[i] >> 16;
         uint32_t op = w[i] & 0xFFFFu;
         if (wc == 0 || i + wc > n) break;
-        if (op == 17u && wc >= 2u) {
-            if (w[i + 1] == 5347u) return true;
-        } else if (op == 14u) {
-            break;
-        }
+        if (op == 32u /* OpTypePointer */ && wc >= 4u && w[i + 2] == 5349u) return true;
+        if (op == 39u /* OpTypeForwardPointer */ && wc >= 3u && w[i + 2] == 5349u) return true;
+        if (op == 120u /* OpConvertUToPtr */) return true;
+        if (op == 17u /* OpCapability */ && wc >= 2u && (w[i + 1] == 4472u || w[i + 1] == 4479u)) return true;
         i += wc;
     }
     return false;

@@ -22,6 +22,7 @@
 #include "smrast/common/checked_math.h"
 #include "smrast/c_api.h"
 #include "smrast_calllog.h"
+#include "smrast/capture/calllog_internal.h"
 #include "smrast/tap/visibility_provider.h"
 #include "smrast/tap/async_writer.h"
 #include "smrast/tap/output_pipeline.h"
@@ -29,6 +30,12 @@
 #include "smrast/replay/bda_relocator.h"
 #include "smrast/replay/image_layout_tracker.h"
 #include "smrast/replay/checkpoint.h"
+#include "smrast/replay/alloc_policy.h"
+#include "smrast/replay/zstd_pool.h"
+#include "smrast/backend_cb_filter.h"
+#include "smrast/capture/live_dump_writer.h"
+#include "smrast/capture/serialize_arena.h"
+#include "smrast/shader_telemetry.h"
 #include "smrast/asset/smas02_reader.h"
 #include "smrast/asset/resolver_context.h"
 
@@ -4485,5 +4492,415 @@ TEST_CASE("Round 3 P0/P1 regression gates: R3-07, R3-09, R3-13, R3-14, R3-16, re
         std::string s_keep_ident = "    float precise_val = precise_helper(x);";
         CHECK_FALSE(sm_strip_glsl_local_precise_line(s_keep_ident));
         CHECK_EQ(s_keep_ident, "    float precise_val = precise_helper(x);");
+    }
+
+    SUBCASE("Capture SPIR-V real PhysicalStorageBuffer detection (DXVK 2.6 boilerplate vs real BDA/RT)") {
+        // 1. DXVK 2.6 boilerplate: OpCapability PhysicalStorageBufferAddresses (5347) + MemoryModel 5348,
+        //    but only standard Uniform/StorageBuffer pointers -> MUST return false (stays in TOUCHED_RANGE).
+        const uint32_t spv_dxvk[] = {
+            0x07230203u, 0x00010500u, 0u, 16u, 0u,
+            (2u << 16) | 17u, 5347u,
+            (3u << 16) | 14u, 5348u, 3u,
+            (4u << 16) | 32u, 2u, 2u, 1u,      // OpTypePointer Uniform
+            (4u << 16) | 32u, 3u, 12u, 1u      // OpTypePointer StorageBuffer
+        };
+        CHECK_FALSE(smrast::capture::spirv_uses_physical_storage_buffer(spv_dxvk, sizeof(spv_dxvk)));
+
+        // 2. Real OpTypePointer PhysicalStorageBuffer (5349) -> MUST return true.
+        const uint32_t spv_psb_ptr[] = {
+            0x07230203u, 0x00010500u, 0u, 16u, 0u,
+            (2u << 16) | 17u, 5347u,
+            (4u << 16) | 32u, 2u, 5349u, 1u
+        };
+        CHECK(smrast::capture::spirv_uses_physical_storage_buffer(spv_psb_ptr, sizeof(spv_psb_ptr)));
+
+        // 3. Real OpTypeForwardPointer PhysicalStorageBuffer (5349) -> MUST return true.
+        const uint32_t spv_fwd_ptr[] = {
+            0x07230203u, 0x00010500u, 0u, 16u, 0u,
+            (3u << 16) | 39u, 2u, 5349u
+        };
+        CHECK(smrast::capture::spirv_uses_physical_storage_buffer(spv_fwd_ptr, sizeof(spv_fwd_ptr)));
+
+        // 4. Real OpConvertUToPtr (120) -> MUST return true.
+        const uint32_t spv_u2ptr[] = {
+            0x07230203u, 0x00010500u, 0u, 16u, 0u,
+            (4u << 16) | 120u, 2u, 3u, 4u
+        };
+        CHECK(smrast::capture::spirv_uses_physical_storage_buffer(spv_u2ptr, sizeof(spv_u2ptr)));
+
+        // 5. RayQueryKHR (4472) and RayTracingKHR (4479) -> MUST return true.
+        const uint32_t spv_rq[] = {
+            0x07230203u, 0x00010500u, 0u, 16u, 0u,
+            (2u << 16) | 17u, 4472u
+        };
+        const uint32_t spv_rt[] = {
+            0x07230203u, 0x00010500u, 0u, 16u, 0u,
+            (2u << 16) | 17u, 4479u
+        };
+        CHECK(smrast::capture::spirv_uses_physical_storage_buffer(spv_rq, sizeof(spv_rq)));
+        CHECK(smrast::capture::spirv_uses_physical_storage_buffer(spv_rt, sizeof(spv_rt)));
+    }
+
+    SUBCASE("P0-2 Cross-GPU mti remapping, OCA overlap guard, and bounded WaitSemaphores") {
+        // Construct RTX A400 memory property table:
+        // heap0=4094MiB DEV, heap1=192GiB SYS, heap2=246MiB BAR1 DEV
+        // type0=SYS(0x0), type1=DEV(0x1), type2=DEV(0x1), type3=SYS_HV_COH(0x6), type4=SYS_HV_COH_CAC(0xe), type5=BAR1_DEV_HV(0x7)
+        VkPhysicalDeviceMemoryProperties mp{};
+        mp.memoryHeapCount = 3;
+        mp.memoryHeaps[0] = {4094ull << 20, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+        mp.memoryHeaps[1] = {192482ull << 20, 0u};
+        mp.memoryHeaps[2] = {246ull << 20, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+        mp.memoryTypeCount = 6;
+        mp.memoryTypes[0] = {0u, 1u};
+        mp.memoryTypes[1] = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0u};
+        mp.memoryTypes[2] = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0u};
+        mp.memoryTypes[3] = {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1u};
+        mp.memoryTypes[4] = {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 1u};
+        mp.memoryTypes[5] = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 2u};
+
+        bool cross = false;
+        // 6000D type[2] (HV|COH) on A400 hits DEV-only type[2] -> must remap to SysRAM HV|COH type[3]
+        uint32_t m_hv = smrast::replay::select_replay_alloc_mti(mp, 2u, 1u, 64ull << 20, cross);
+        CHECK_EQ(m_hv, 3u);
+        CHECK(cross);
+
+        // Large 64MiB HV slab on A400 tiny 246MiB BAR1 type[5] -> must redirect to SysRAM type[3]
+        uint32_t m_bar1_big = smrast::replay::select_replay_alloc_mti(mp, 5u, 1u, 64ull << 20, cross);
+        CHECK_EQ(m_bar1_big, 3u);
+        CHECK(cross);
+
+        // Small 4MiB HV slab on BAR1 type[5] -> stays on type[5]
+        uint32_t m_bar1_small = smrast::replay::select_replay_alloc_mti(mp, 5u, 1u, 4ull << 20, cross);
+        CHECK_EQ(m_bar1_small, 5u);
+        CHECK_FALSE(cross);
+
+        // DEV type[1] -> stays on type[1]
+        uint32_t m_dev = smrast::replay::select_replay_alloc_mti(mp, 1u, 0u, 16ull << 20, cross);
+        CHECK_EQ(m_dev, 1u);
+        CHECK_FALSE(cross);
+
+        // OCA range overlap detection
+        std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> live;
+        live[1] = {0xe000000000ull, 0x400000ull};
+        CHECK(smrast::replay::oca_range_overlaps(live, 0xe000200000ull, 0x400000ull));
+        CHECK_FALSE(smrast::replay::oca_range_overlaps(live, 0xe000400000ull, 0x400000ull));
+        CHECK_FALSE(smrast::replay::oca_range_overlaps(live, 0ull, 0x400000ull));
+
+        // Bounded WaitSemaphores fail-closed on VK_TIMEOUT (never passes UINT64_MAX)
+        bool sync_faulted = false, dev_lost = false;
+        uint64_t submit_fail = 0ull;
+        auto fake_wait = [](VkDevice, const VkSemaphoreWaitInfo*, uint64_t timeout) -> VkResult {
+            return (timeout < UINT64_MAX) ? VK_TIMEOUT : VK_SUCCESS;
+        };
+        VkResult wr = smrast::replay::wait_timeline_sem_bounded(
+            fake_wait, VK_NULL_HANDLE, reinterpret_cast<VkSemaphore>(0x1234ull),
+            42ull, sync_faulted, dev_lost, submit_fail, "unit_test_timeout");
+        CHECK_EQ(wr, VK_TIMEOUT);
+        CHECK(sync_faulted);
+        CHECK(dev_lost);
+        CHECK_EQ(submit_fail, 1ull);
+    }
+
+    SUBCASE("P0-3 Cross-arch placed-image fallback & strict alias-break policy") {
+        using smrast::replay::PlacedImageBindDecision;
+        using smrast::replay::classify_placed_image_bind;
+        CHECK(classify_placed_image_bind(false, true, true, true, false, true) == PlacedImageBindDecision::DirectBind);
+        CHECK(classify_placed_image_bind(false, true, true, true, true, true) == PlacedImageBindDecision::DirectBind);
+        // Non-overlapping cross-arch size/alignment delta -> lossless isolated dedicated fallback even under strict_replay
+        CHECK(classify_placed_image_bind(false, false, true, true, false, true) == PlacedImageBindDecision::IsolatedDedicatedFallback);
+        CHECK(classify_placed_image_bind(false, true, false, true, false, true) == PlacedImageBindDecision::IsolatedDedicatedFallback);
+        // Overlapping live placed alias broken by cross-arch size/align/mti mismatch -> fail-closed under strict_replay
+        CHECK(classify_placed_image_bind(false, false, true, true, true, true) == PlacedImageBindDecision::StrictAliasBroken);
+        CHECK(classify_placed_image_bind(false, true, true, false, true, true) == PlacedImageBindDecision::StrictAliasBroken);
+        // Non-strict mode still degrades to isolated fallback
+        CHECK(classify_placed_image_bind(false, false, true, true, true, false) == PlacedImageBindDecision::IsolatedDedicatedFallback);
+    }
+
+    SUBCASE("P1-1 Per-DS epoch hazard tracking (handle reuse, retired lane, active lane)") {
+        using smrast::replay::DsBindEpoch;
+        using smrast::replay::DsHazardPlan;
+        using smrast::replay::accumulate_ds_hazard;
+        VkDescriptorSet dsA = reinterpret_cast<VkDescriptorSet>(0xA001ull);
+        VkDescriptorSet dsB = reinterpret_cast<VkDescriptorSet>(0xB002ull);
+        DsBindEpoch st{};
+        st.live_ds = dsA;
+        st.single_q_seq = 10ull;
+        st.mq_lane_val[0] = 25ull;
+        uint64_t done_lanes[3] = {20ull, 0ull, 0ull};
+
+        // 1. Handle reuse (ALLOC_DS gave new live_ds dsB for same recorded dsid): MUST require 0 wait!
+        DsHazardPlan p_reuse{};
+        accumulate_ds_hazard(st, dsB, 5ull, done_lanes, p_reuse);
+        CHECK_FALSE(p_reuse.any_wait());
+
+        // 2. Same live_ds, already retired on both single-q and MQ lane -> 0 wait!
+        uint64_t done_after[3] = {25ull, 0ull, 0ull};
+        DsHazardPlan p_retired{};
+        accumulate_ds_hazard(st, dsA, 10ull, done_after, p_retired);
+        CHECK_FALSE(p_retired.any_wait());
+
+        // 3. Same live_ds, still in flight -> exact targeted lane/seq wait (no global drain)!
+        DsHazardPlan p_inflight{};
+        accumulate_ds_hazard(st, dsA, 9ull, done_lanes, p_inflight);
+        CHECK(p_inflight.any_wait());
+        CHECK_EQ(p_inflight.req_single_q_seq, 10ull);
+        CHECK_EQ(p_inflight.req_mq_lane_val[0], 25ull);
+        CHECK_EQ(p_inflight.req_mq_lane_val[1], 0ull);
+    }
+
+    SUBCASE("P1-2 PoolDirIndex O(1) directory scan and POSIX ZstdDec::read_file") {
+    char tmpl[] = "/tmp/smrast_pool_idx_ut_XXXXXX";
+    char* d = mkdtemp(tmpl);
+    CHECK(d != nullptr);
+    if (!d) return;
+    std::string dir(d);
+    const uint64_t h0 = 0x0123456789abcdefull;
+    const uint64_t h1 = 0xfedcba9876543210ull;
+    std::string raw_path = dir + "/0123456789abcdeffedcba9876543210.cb";
+    std::string zst_path = dir + "/0123456789abcdeffedcba9876543210.chk.zst";
+    {
+        FILE* f = fopen(raw_path.c_str(), "wb");
+        CHECK(f != nullptr);
+        const char payload[] = "SMRAST_POOL_TEST_PAYLOAD";
+        fwrite(payload, 1, sizeof(payload) - 1, f);
+        fclose(f);
+    }
+    {
+        FILE* f = fopen(zst_path.c_str(), "wb");
+        CHECK(f != nullptr);
+        const char payload[] = "RAW_NON_ZST";
+        fwrite(payload, 1, sizeof(payload) - 1, f);
+        fclose(f);
+    }
+    smrast::replay::invalidate_pool_dir_index(dir);
+    CHECK_EQ(smrast::replay::find_pool_file_exact(dir, h0, h1, "cb"), raw_path);
+    CHECK_EQ(smrast::replay::find_pool_file_exact(dir, h0, h1, "chk"), zst_path);
+    CHECK_EQ(smrast::replay::find_pool_file_exact(dir, h0, h1, "mem"), std::string());
+    smrast::replay::ZstdDec dec{};
+    std::vector<uint8_t> buf;
+    CHECK(dec.read_file(raw_path, buf));
+    CHECK_EQ(std::string(buf.begin(), buf.end()), std::string("SMRAST_POOL_TEST_PAYLOAD"));
+    smrast::replay::invalidate_pool_dir_index(dir);
+    unlink(raw_path.c_str());
+    unlink(zst_path.c_str());
+    rmdir(dir.c_str());
+}
+
+    SUBCASE("P1-3 BackendCbFilterState bind dedup and barrier coalescing") {
+        smrast::BackendCbFilterState flt;
+        VkPipeline p1 = reinterpret_cast<VkPipeline>(0x101ull);
+        VkPipeline p2 = reinterpret_cast<VkPipeline>(0x102ull);
+        VkPipelineLayout l1 = reinterpret_cast<VkPipelineLayout>(0x201ull);
+        VkPipelineLayout l2 = reinterpret_cast<VkPipelineLayout>(0x202ull);
+        VkDescriptorSet d0 = reinterpret_cast<VkDescriptorSet>(0x301ull);
+        VkDescriptorSet d1 = reinterpret_cast<VkDescriptorSet>(0x302ull);
+
+        // 1. Pipeline bind dedup
+        CHECK(flt.should_emit_bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, p1));
+        CHECK_FALSE(flt.should_emit_bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, p1));
+        CHECK(flt.should_emit_bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, p2));
+        CHECK_EQ(flt.pipe_elided, 1ull);
+
+        // 2. DS bind dedup, layout disturbance, dynOff non-dedup, push constants/descriptors
+        CHECK(flt.should_emit_bind_ds(VK_PIPELINE_BIND_POINT_COMPUTE, l1, 0u, 1u, &d0, 0u));
+        CHECK_FALSE(flt.should_emit_bind_ds(VK_PIPELINE_BIND_POINT_COMPUTE, l1, 0u, 1u, &d0, 0u));
+        CHECK(flt.should_emit_bind_ds(VK_PIPELINE_BIND_POINT_COMPUTE, l1, 1u, 1u, &d1, 0u));
+        CHECK_FALSE(flt.should_emit_bind_ds(VK_PIPELINE_BIND_POINT_COMPUTE, l1, 0u, 1u, &d0, 0u));
+        // Layout change must emit even for same DS handle and disturb set 1
+        CHECK(flt.should_emit_bind_ds(VK_PIPELINE_BIND_POINT_COMPUTE, l2, 0u, 1u, &d0, 0u));
+        CHECK(flt.should_emit_bind_ds(VK_PIPELINE_BIND_POINT_COMPUTE, l2, 1u, 1u, &d1, 0u));
+        // Dynamic offset must never skip and invalidates cached slot
+        CHECK(flt.should_emit_bind_ds(VK_PIPELINE_BIND_POINT_COMPUTE, l2, 0u, 1u, &d0, 1u));
+        CHECK(flt.should_emit_bind_ds(VK_PIPELINE_BIND_POINT_COMPUTE, l2, 0u, 1u, &d0, 0u));
+        // Push constants with incompatible layout disturbs DS
+        flt.on_push_constants(l1);
+        CHECK(flt.should_emit_bind_ds(VK_PIPELINE_BIND_POINT_COMPUTE, l2, 0u, 1u, &d0, 0u));
+        // Push descriptor invalidates target set only
+        flt.on_push_descriptor_set(VK_PIPELINE_BIND_POINT_COMPUTE, l2, 0u);
+        CHECK(flt.should_emit_bind_ds(VK_PIPELINE_BIND_POINT_COMPUTE, l2, 0u, 1u, &d0, 0u));
+        // NVX CUDA launch invalidates both pipeline and DS
+        flt.on_cu_launch();
+        CHECK(flt.should_emit_bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, p2));
+        CHECK(flt.should_emit_bind_ds(VK_PIPELINE_BIND_POINT_COMPUTE, l2, 0u, 1u, &d0, 0u));
+        CHECK_EQ(flt.ds_elided, 2ull);
+
+        // 3. Consecutive barrier coalescing across binds + merge into image barrier + flush
+        struct EmittedBar {
+            VkPipelineStageFlags ss, ds;
+            VkAccessFlags sa, da;
+            uint32_t mbc, ibc;
+        };
+        std::vector<EmittedBar> emitted;
+        auto emit_cb = [&](VkPipelineStageFlags ss, VkPipelineStageFlags ds, VkDependencyFlags,
+                           uint32_t mbc, const VkMemoryBarrier* mbs,
+                           uint32_t, const VkBufferMemoryBarrier*,
+                           uint32_t ibc, const VkImageMemoryBarrier*) {
+            emitted.push_back({ss, ds, mbc ? mbs[0].srcAccessMask : 0u, mbc ? mbs[0].dstAccessMask : 0u, mbc, ibc});
+        };
+        VkMemoryBarrier mb1{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
+        VkMemoryBarrier mb2{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT};
+        flt.on_pipeline_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u, &mb1, 0u, nullptr, 0u, nullptr, emit_cb);
+        flt.on_pipeline_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0u, 1u, &mb2, 0u, nullptr, 0u, nullptr, emit_cb);
+        CHECK_EQ(emitted.size(), 0u);
+        flt.flush_barrier(emit_cb);
+        CHECK_EQ(emitted.size(), 1u);
+        CHECK_EQ(emitted[0].ss, (VkPipelineStageFlags)(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT));
+        CHECK_EQ(emitted[0].ds, (VkPipelineStageFlags)(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT));
+        CHECK_EQ(emitted[0].sa, (VkAccessFlags)(VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT));
+        CHECK_EQ(emitted[0].da, (VkAccessFlags)(VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT));
+        CHECK_EQ(flt.bar_elided, 1ull);
+
+        // Pending memory barrier merges directly into subsequent image barrier
+        VkImageMemoryBarrier imb{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0u, VK_ACCESS_TRANSFER_READ_BIT,
+                                 VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0u, 0u, VK_NULL_HANDLE, {}};
+        flt.on_pipeline_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u, &mb1, 0u, nullptr, 0u, nullptr, emit_cb);
+        flt.on_pipeline_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &imb, emit_cb);
+        CHECK_EQ(emitted.size(), 2u);
+        CHECK_EQ(emitted[1].mbc, 1u);
+        CHECK_EQ(emitted[1].ibc, 1u);
+        CHECK_EQ(emitted[1].ds, (VkPipelineStageFlags)(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT));
+        CHECK_EQ(flt.bar_elided, 2ull);
+        CHECK_FALSE(flt.pend_bar_active);
+    }
+
+    SUBCASE("P1-4 Private-memory SW image GetImageMemoryRequirements preserves original size/mti") {
+        VkPhysicalDeviceMemoryProperties mp{};
+        mp.memoryTypeCount = 6u;
+        mp.memoryTypes[0].propertyFlags = 0u;
+        mp.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        mp.memoryTypes[2].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        mp.memoryTypes[3].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        mp.memoryTypes[4].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        mp.memoryTypes[5].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+        VkMemoryRequirements orig_mr{4096u * 1024u, 65536u, (1u << 2u)}; // Ampere OPTIMAL image on type[2]
+        VkMemoryRequirements cur_mr{16384u * 1024u, 256u, (1u << 1u) | (1u << 3u)}; // SW 4x MSAA / linear-aliased
+        smrast::replay::adjust_private_image_mem_reqs(mp, orig_mr, cur_mr);
+        CHECK_EQ(cur_mr.size, orig_mr.size);
+        CHECK_EQ(cur_mr.alignment, orig_mr.alignment);
+        CHECK((cur_mr.memoryTypeBits & (1u << 1u)) != 0u);
+        CHECK((cur_mr.memoryTypeBits & (1u << 2u)) != 0u);
+        CHECK((cur_mr.memoryTypeBits & (1u << 5u)) != 0u);
+    }
+
+    SUBCASE("P2-1 Async LIVE_DUMP RGB24 conversion and atomic PPM write") {
+        const uint8_t bgra[8] = {10u, 20u, 30u, 255u, 100u, 150u, 200u, 255u};
+        std::vector<uint8_t> rgb;
+        smrast::capture::convert_live_pixels_to_rgb24(bgra, 2u, 1u, VK_FORMAT_B8G8R8A8_UNORM, rgb);
+        CHECK_EQ(rgb.size(), 6u);
+        CHECK_EQ(rgb[0], 30u); CHECK_EQ(rgb[1], 20u); CHECK_EQ(rgb[2], 10u);
+        CHECK_EQ(rgb[3], 200u); CHECK_EQ(rgb[4], 150u); CHECK_EQ(rgb[5], 100u);
+
+        char tmpl[] = "/tmp/smrast_livedump_ut_XXXXXX";
+        char* d = mkdtemp(tmpl);
+        CHECK(d != nullptr);
+        if (d) {
+            std::string ppm_path = std::string(d) + "/live_f000001.ppm";
+            CHECK(smrast::capture::write_live_ppm_atomic(ppm_path, 2u, 1u, rgb.data()));
+            FILE* f = fopen(ppm_path.c_str(), "rb");
+            CHECK(f != nullptr);
+            if (f) {
+                char buf[64] = {};
+                size_t n = fread(buf, 1, sizeof(buf), f);
+                fclose(f);
+                const char exp_hdr[] = "P6\n2 1\n255\n";
+                CHECK_EQ(n, strlen(exp_hdr) + 6u);
+                CHECK(memcmp(buf, exp_hdr, strlen(exp_hdr)) == 0);
+                CHECK(memcmp(buf + strlen(exp_hdr), rgb.data(), 6u) == 0);
+            }
+            unlink(ppm_path.c_str());
+            rmdir(d);
+        }
+    }
+
+    SUBCASE("P2-2 Capture serialize_arena bit-exact UpdateDS and SmSecCmd serialization") {
+        // 1. UpdateDS + CopyDS bit-exact verification & zero-realloc reuse
+        VkDescriptorBufferInfo bi{reinterpret_cast<VkBuffer>(0x1111ull), 64u, 256u};
+        VkDescriptorImageInfo ii{reinterpret_cast<VkSampler>(0x2222ull), reinterpret_cast<VkImageView>(0x3333ull), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet ws[2] = {};
+        ws[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        ws[0].dstSet = reinterpret_cast<VkDescriptorSet>(0x4444ull);
+        ws[0].dstBinding = 1u; ws[0].dstArrayElement = 0u; ws[0].descriptorCount = 1u;
+        ws[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; ws[0].pBufferInfo = &bi;
+        ws[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        ws[1].dstSet = reinterpret_cast<VkDescriptorSet>(0x5555ull);
+        ws[1].dstBinding = 2u; ws[1].dstArrayElement = 3u; ws[1].descriptorCount = 1u;
+        ws[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; ws[1].pImageInfo = &ii;
+        VkCopyDescriptorSet cp{};
+        cp.srcSet = reinterpret_cast<VkDescriptorSet>(0x4444ull); cp.srcBinding = 1u;
+        cp.dstSet = reinterpret_cast<VkDescriptorSet>(0x5555ull); cp.dstBinding = 4u; cp.descriptorCount = 2u;
+
+        std::vector<uint8_t> arena;
+        uint32_t kept = smrast::capture::serialize_update_ds_ops(2u, ws, 1u, &cp, arena);
+        CHECK_EQ(kept, 2u);
+        // Expected size: UPDATE_DS(5 + (25+24) + (25+20)) + COPY_DS(5 + 36) = 99 + 41 = 140 bytes
+        CHECK_EQ(arena.size(), 140u);
+        CHECK_EQ(arena[0], (uint8_t)SMCL_OP_UPDATE_DS);
+        CHECK_EQ(arena[99], (uint8_t)SMCL_OP_COPY_DS);
+        const uint8_t* ptr0 = arena.data();
+        const size_t cap0 = arena.capacity();
+        // Repeat call reuses exact backing buffer without reallocation
+        uint32_t kept2 = smrast::capture::serialize_update_ds_ops(2u, ws, 1u, &cp, arena);
+        CHECK_EQ(kept2, 2u);
+        CHECK_EQ(arena.data(), ptr0);
+        CHECK_EQ(arena.capacity(), cap0);
+
+        // 2. SmSecCmd binary serializer exact layout verification
+        std::vector<SmSecCmd> cmds(2);
+        cmds[0].type = SmSecCmd::DRAW;
+        cmds[0].u[0] = 36u; cmds[0].u[1] = 1u;
+        cmds[1].type = SmSecCmd::BIND_DS;
+        cmds[1].blob = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u};
+        cmds[1].dyn_offs = {128u, 256u};
+        std::vector<uint8_t> cb_bin;
+        smrast::capture::serialize_seccmd_stream(cmds, cb_bin);
+        constexpr size_t kFix = 1u + sizeof(SmSecCmd::u) + sizeof(SmSecCmd::i) + sizeof(SmSecCmd::f) +
+                                sizeof(SmSecCmd::h) + sizeof(SmSecCmd::off) + 8u;
+        CHECK_EQ(cb_bin.size(), 4u + 2u * kFix + 8u + 8u);
+        uint32_t ncmds = 0u;
+        memcpy(&ncmds, cb_bin.data(), 4u);
+        CHECK_EQ(ncmds, 2u);
+        CHECK_EQ(cb_bin[4], (uint8_t)SmSecCmd::DRAW);
+    }
+
+    SUBCASE("P2-4 ShaderTelemetryCollector occupancy, spills, and JSONL export") {
+        auto occ_a32 = smrast::estimate_cta256_occupancy(32u, 48u);
+        CHECK_EQ(occ_a32.warps, 48u);
+        CHECK(occ_a32.pct > 99.9);
+        auto occ_a96 = smrast::estimate_cta256_occupancy(96u, 48u);
+        CHECK_EQ(occ_a96.warps, 16u);
+        auto occ_h64 = smrast::estimate_cta256_occupancy(64u, 64u);
+        CHECK_EQ(occ_h64.warps, 32u);
+
+        char tmpl[] = "/tmp/smrast_shstat_ut_XXXXXX";
+        char* d = mkdtemp(tmpl);
+        CHECK(d != nullptr);
+        if (d) {
+            std::string jp = std::string(d) + "/stats.jsonl";
+            {
+                smrast::ShaderTelemetryCollector col;
+                col.set_json_path(jp);
+                col.record({"CORE", "smrast_bin.spv", 0u, 0u, 32u, 44u, 0u, 8192u, 4096u, 40u, 83.3});
+                col.record({"FS", "", 7u, 1u, 32u, 112u, 128u, 0u, 8192u, 16u, 33.3});
+                auto sum = col.summarize();
+                CHECK_EQ(sum.total_shaders, 2u);
+                CHECK_EQ(sum.spilling_shaders, 1u);
+                CHECK_EQ(sum.max_regs, 112u);
+                CHECK_EQ(sum.total_local_mem, 128u);
+                CHECK_EQ(sum.worst_name, std::string("FS:#7"));
+            }
+            FILE* f = fopen(jp.c_str(), "rb");
+            CHECK(f != nullptr);
+            if (f) {
+                char buf[1024] = {};
+                size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+                fclose(f);
+                std::string txt(buf, n);
+                CHECK(txt.find("\"name\":\"smrast_bin.spv\"") != std::string::npos);
+                CHECK(txt.find("\"regs\":112,\"local_mem\":128") != std::string::npos);
+            }
+            unlink(jp.c_str());
+            rmdir(d);
+        }
     }
 }

@@ -514,6 +514,7 @@ struct SmImage {
     bool has_stencil = false;
     bool orig_pref_ded = false;
     bool orig_req_ded = false;
+    VkMemoryRequirements orig_mr{};
     bool a8_emulated = false;
     bool attach_dirty = false;
     int32_t attach_mip = -1;
@@ -1714,6 +1715,7 @@ struct SmDevice {
     VK_LOADER_DATA loader_data;
     SmPhysicalDevice* pd = nullptr;
     BackendDevFns fn;
+    BackendDevFns raw_fn;
     VkDevice real_dev = VK_NULL_HANDLE;
     std::atomic<bool> device_lost{false};
     SmQueue* main_queue = nullptr;

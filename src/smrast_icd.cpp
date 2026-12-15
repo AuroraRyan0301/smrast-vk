@@ -1,5 +1,7 @@
 // smrast_icd.cpp — Core SMRast-VK ICD: Instance, PhysicalDevice, Device, Queue, Sync, Memory, Image, WSI & Dispatch
 #include "smrast_icd_internal.h"
+#include "smrast/backend_cb_filter.h"
+#include "smrast/replay/alloc_policy.h"
 
 bool g_sm_prof_en = false;
 bool g_sm_diag_en = false;
@@ -1752,6 +1754,389 @@ static void sm_probe_linear_storage_coherence(SmDevice* dev, SmPhysicalDevice* s
 
 }
 
+
+// ============================================================================
+// P1-3: Centralized SW ICD Backend Compute State Dedup & Barrier Coalescer
+// ============================================================================
+namespace {
+
+struct SmBackendCbEntry {
+    BackendDevFns* raw = nullptr;
+    VkDevice real_dev = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    smrast::BackendCbFilterState st;
+};
+
+struct SmBackendFilterRegistry {
+    std::mutex mtx;
+    std::unordered_map<VkDevice, BackendDevFns*> dev_raw;
+    std::unordered_map<VkCommandBuffer, std::unique_ptr<SmBackendCbEntry>> cbs;
+    std::atomic<uint64_t> epoch{1ull};
+    std::atomic<uint64_t> pipe_total{0ull};
+    std::atomic<uint64_t> pipe_elided{0ull};
+    std::atomic<uint64_t> ds_total{0ull};
+    std::atomic<uint64_t> ds_elided{0ull};
+    std::atomic<uint64_t> bar_total{0ull};
+    std::atomic<uint64_t> bar_elided{0ull};
+    std::atomic<bool> printed{false};
+    void print_summary(bool force = false) {
+        if (!sm_config().debug_cb_filter) return;
+        if (!force && printed.exchange(true)) return;
+        uint64_t pt = pipe_total.load(), pe = pipe_elided.load();
+        uint64_t dt = ds_total.load(), de = ds_elided.load();
+        uint64_t bt = bar_total.load(), be = bar_elided.load();
+        if (pt == 0 && dt == 0 && bt == 0) return;
+        fprintf(stderr,
+                "[SmRast][CbFilter] pipe_bind=%llu/%llu (elided %.1f%%) ds_bind=%llu/%llu (elided %.1f%%) barriers=%llu/%llu (elided %.1f%%)\n",
+                (unsigned long long)(pt - pe), (unsigned long long)pt, pt ? 100.0 * pe / pt : 0.0,
+                (unsigned long long)(dt - de), (unsigned long long)dt, dt ? 100.0 * de / dt : 0.0,
+                (unsigned long long)(bt - be), (unsigned long long)bt, bt ? 100.0 * be / bt : 0.0);
+    }
+    void print_summary_once() { print_summary(false); }
+    ~SmBackendFilterRegistry() { print_summary_once(); }
+};
+
+SmBackendFilterRegistry& sm_cb_filter_reg() {
+    static SmBackendFilterRegistry reg;
+    return reg;
+}
+
+thread_local VkCommandBuffer t_sm_filter_last_cb = VK_NULL_HANDLE;
+thread_local SmBackendCbEntry* t_sm_filter_last_ent = nullptr;
+thread_local uint64_t t_sm_filter_last_epoch = 0ull;
+
+static inline SmBackendCbEntry* sm_cb_filter_get(VkCommandBuffer cb) {
+    auto& reg = sm_cb_filter_reg();
+    const uint64_t ep = reg.epoch.load(std::memory_order_acquire);
+    if (__builtin_expect(cb == t_sm_filter_last_cb && ep == t_sm_filter_last_epoch && t_sm_filter_last_ent != nullptr, 1)) {
+        return t_sm_filter_last_ent;
+    }
+    std::lock_guard<std::mutex> lk(reg.mtx);
+    auto it = reg.cbs.find(cb);
+    if (it == reg.cbs.end()) return nullptr;
+    t_sm_filter_last_cb = cb;
+    t_sm_filter_last_ent = it->second.get();
+    t_sm_filter_last_epoch = reg.epoch.load(std::memory_order_acquire);
+    return t_sm_filter_last_ent;
+}
+
+static inline void sm_cb_filter_flush_stats(SmBackendCbEntry* ent) {
+    auto& reg = sm_cb_filter_reg();
+    auto& st = ent->st;
+    if (st.pipe_total) { reg.pipe_total.fetch_add(st.pipe_total, std::memory_order_relaxed); st.pipe_total = 0; }
+    if (st.pipe_elided) { reg.pipe_elided.fetch_add(st.pipe_elided, std::memory_order_relaxed); st.pipe_elided = 0; }
+    if (st.ds_total) { reg.ds_total.fetch_add(st.ds_total, std::memory_order_relaxed); st.ds_total = 0; }
+    if (st.ds_elided) { reg.ds_elided.fetch_add(st.ds_elided, std::memory_order_relaxed); st.ds_elided = 0; }
+    if (st.bar_total) { reg.bar_total.fetch_add(st.bar_total, std::memory_order_relaxed); st.bar_total = 0; }
+    if (st.bar_elided) { reg.bar_elided.fetch_add(st.bar_elided, std::memory_order_relaxed); st.bar_elided = 0; }
+}
+
+static inline void sm_cb_filter_flush_bar(VkCommandBuffer cb, SmBackendCbEntry* ent) {
+    if (!ent || !ent->st.pend_bar_active) return;
+    auto* raw = ent->raw;
+    ent->st.flush_barrier([&](VkPipelineStageFlags ss, VkPipelineStageFlags ds, VkDependencyFlags dep,
+                              uint32_t mbc, const VkMemoryBarrier* mbs,
+                              uint32_t bbc, const VkBufferMemoryBarrier* bbs,
+                              uint32_t ibc, const VkImageMemoryBarrier* ibs) {
+        raw->CmdPipelineBarrier(cb, ss, ds, dep, mbc, mbs, bbc, bbs, ibc, ibs);
+    });
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL sm_flt_AllocateCommandBuffers(
+    VkDevice dev, const VkCommandBufferAllocateInfo* ai, VkCommandBuffer* cbs) {
+    auto& reg = sm_cb_filter_reg();
+    BackendDevFns* raw = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(reg.mtx);
+        auto it = reg.dev_raw.find(dev);
+        if (it != reg.dev_raw.end()) raw = it->second;
+    }
+    if (!raw || !raw->AllocateCommandBuffers) return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult r = raw->AllocateCommandBuffers(dev, ai, cbs);
+    if (r == VK_SUCCESS && ai && cbs) {
+        std::lock_guard<std::mutex> lk(reg.mtx);
+        for (uint32_t i = 0; i < ai->commandBufferCount; ++i) {
+            auto e = std::make_unique<SmBackendCbEntry>();
+            e->raw = raw;
+            e->real_dev = dev;
+            e->pool = ai->commandPool;
+            reg.cbs[cbs[i]] = std::move(e);
+        }
+    }
+    return r;
+}
+
+static VKAPI_ATTR void VKAPI_CALL sm_flt_FreeCommandBuffers(
+    VkDevice dev, VkCommandPool pool, uint32_t cnt, const VkCommandBuffer* cbs) {
+    auto& reg = sm_cb_filter_reg();
+    BackendDevFns* raw = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(reg.mtx);
+        auto it = reg.dev_raw.find(dev);
+        if (it != reg.dev_raw.end()) raw = it->second;
+        if (cbs) {
+            for (uint32_t i = 0; i < cnt; ++i) {
+                auto cit = reg.cbs.find(cbs[i]);
+                if (cit != reg.cbs.end()) {
+                    sm_cb_filter_flush_stats(cit->second.get());
+                    reg.cbs.erase(cit);
+                }
+            }
+        }
+        reg.epoch.fetch_add(1ull, std::memory_order_release);
+    }
+    t_sm_filter_last_cb = VK_NULL_HANDLE;
+    t_sm_filter_last_ent = nullptr;
+    if (raw && raw->FreeCommandBuffers) raw->FreeCommandBuffers(dev, pool, cnt, cbs);
+}
+
+static VKAPI_ATTR void VKAPI_CALL sm_flt_DestroyCommandPool(
+    VkDevice dev, VkCommandPool pool, const VkAllocationCallbacks* alloc) {
+    auto& reg = sm_cb_filter_reg();
+    BackendDevFns* raw = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(reg.mtx);
+        auto it = reg.dev_raw.find(dev);
+        if (it != reg.dev_raw.end()) raw = it->second;
+        for (auto cit = reg.cbs.begin(); cit != reg.cbs.end(); ) {
+            if (cit->second->real_dev == dev && cit->second->pool == pool) {
+                sm_cb_filter_flush_stats(cit->second.get());
+                cit = reg.cbs.erase(cit);
+            } else {
+                ++cit;
+            }
+        }
+        reg.epoch.fetch_add(1ull, std::memory_order_release);
+    }
+    t_sm_filter_last_cb = VK_NULL_HANDLE;
+    t_sm_filter_last_ent = nullptr;
+    if (raw && raw->DestroyCommandPool) raw->DestroyCommandPool(dev, pool, alloc);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL sm_flt_ResetCommandPool(
+    VkDevice dev, VkCommandPool pool, VkCommandPoolResetFlags flags) {
+    auto& reg = sm_cb_filter_reg();
+    BackendDevFns* raw = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(reg.mtx);
+        auto it = reg.dev_raw.find(dev);
+        if (it != reg.dev_raw.end()) raw = it->second;
+        for (auto& kv : reg.cbs) {
+            if (kv.second->real_dev == dev && kv.second->pool == pool) {
+                sm_cb_filter_flush_stats(kv.second.get());
+                kv.second->st.reset_state();
+            }
+        }
+        reg.epoch.fetch_add(1ull, std::memory_order_release);
+    }
+    t_sm_filter_last_cb = VK_NULL_HANDLE;
+    t_sm_filter_last_ent = nullptr;
+    return (raw && raw->ResetCommandPool) ? raw->ResetCommandPool(dev, pool, flags) : VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL sm_flt_BeginCommandBuffer(
+    VkCommandBuffer cb, const VkCommandBufferBeginInfo* bi) {
+    if (auto* ent = sm_cb_filter_get(cb)) {
+        sm_cb_filter_flush_stats(ent);
+        ent->st.reset_state();
+        return ent->raw->BeginCommandBuffer(cb, bi);
+    }
+    return VK_ERROR_INITIALIZATION_FAILED;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL sm_flt_EndCommandBuffer(VkCommandBuffer cb) {
+    if (auto* ent = sm_cb_filter_get(cb)) {
+        sm_cb_filter_flush_bar(cb, ent);
+        sm_cb_filter_flush_stats(ent);
+        if (sm_config().debug_cb_filter) {
+            static std::atomic<uint64_t> cb_ends{0};
+            if ((cb_ends.fetch_add(1, std::memory_order_relaxed) % 2000ull) == 1999ull) {
+                sm_cb_filter_reg().print_summary(true);
+            }
+        }
+        ent->st.reset_state();
+        auto fn = ent->raw->EndCommandBuffer;
+        if (t_sm_filter_last_cb == cb) {
+            t_sm_filter_last_cb = VK_NULL_HANDLE;
+            t_sm_filter_last_ent = nullptr;
+        }
+        return fn(cb);
+    }
+    return VK_ERROR_INITIALIZATION_FAILED;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL sm_flt_ResetCommandBuffer(VkCommandBuffer cb, VkCommandBufferResetFlags f) {
+    if (auto* ent = sm_cb_filter_get(cb)) {
+        sm_cb_filter_flush_stats(ent);
+        ent->st.reset_state();
+        auto fn = ent->raw->ResetCommandBuffer;
+        if (t_sm_filter_last_cb == cb) {
+            t_sm_filter_last_cb = VK_NULL_HANDLE;
+            t_sm_filter_last_ent = nullptr;
+        }
+        return fn(cb, f);
+    }
+    return VK_ERROR_INITIALIZATION_FAILED;
+}
+
+static VKAPI_ATTR void VKAPI_CALL sm_flt_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) {
+    if (auto* ent = sm_cb_filter_get(cb)) {
+        if (!ent->st.should_emit_bind_pipeline(bp, p)) return;
+        ent->raw->CmdBindPipeline(cb, bp, p);
+    }
+}
+
+static VKAPI_ATTR void VKAPI_CALL sm_flt_CmdBindDescriptorSets(
+    VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout lay,
+    uint32_t first, uint32_t cnt, const VkDescriptorSet* sets,
+    uint32_t dcnt, const uint32_t* doffs) {
+    if (auto* ent = sm_cb_filter_get(cb)) {
+        if (!ent->st.should_emit_bind_ds(bp, lay, first, cnt, sets, dcnt)) return;
+        ent->raw->CmdBindDescriptorSets(cb, bp, lay, first, cnt, sets, dcnt, doffs);
+    }
+}
+
+static VKAPI_ATTR void VKAPI_CALL sm_flt_CmdPushConstants(
+    VkCommandBuffer cb, VkPipelineLayout lay, VkShaderStageFlags stages, uint32_t off, uint32_t sz, const void* vals) {
+    if (auto* ent = sm_cb_filter_get(cb)) {
+        ent->st.on_push_constants(lay);
+        ent->raw->CmdPushConstants(cb, lay, stages, off, sz, vals);
+    }
+}
+
+static VKAPI_ATTR void VKAPI_CALL sm_flt_CmdPushDescriptorSetKHR(
+    VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout lay, uint32_t set,
+    uint32_t cnt, const VkWriteDescriptorSet* writes) {
+    if (auto* ent = sm_cb_filter_get(cb)) {
+        ent->st.on_push_descriptor_set(bp, lay, set);
+        ent->raw->CmdPushDescriptorSetKHR(cb, bp, lay, set, cnt, writes);
+    }
+}
+
+static VKAPI_ATTR void VKAPI_CALL sm_flt_CmdPipelineBarrier(
+    VkCommandBuffer cb, VkPipelineStageFlags ss, VkPipelineStageFlags ds, VkDependencyFlags dep,
+    uint32_t mbc, const VkMemoryBarrier* mbs,
+    uint32_t bbc, const VkBufferMemoryBarrier* bbs,
+    uint32_t ibc, const VkImageMemoryBarrier* ibs) {
+    if (auto* ent = sm_cb_filter_get(cb)) {
+        auto* raw = ent->raw;
+        ent->st.on_pipeline_barrier(ss, ds, dep, mbc, mbs, bbc, bbs, ibc, ibs,
+            [&](VkPipelineStageFlags s2, VkPipelineStageFlags d2, VkDependencyFlags dep2,
+                uint32_t m2c, const VkMemoryBarrier* m2s,
+                uint32_t b2c, const VkBufferMemoryBarrier* b2s,
+                uint32_t i2c, const VkImageMemoryBarrier* i2s) {
+                raw->CmdPipelineBarrier(cb, s2, d2, dep2, m2c, m2s, b2c, b2s, i2c, i2s);
+            });
+    }
+}
+
+static VKAPI_ATTR void VKAPI_CALL sm_flt_CmdDispatch(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) {
+    if (auto* ent = sm_cb_filter_get(cb)) {
+        sm_cb_filter_flush_bar(cb, ent);
+        ent->raw->CmdDispatch(cb, x, y, z);
+    }
+}
+
+static VKAPI_ATTR void VKAPI_CALL sm_flt_CmdDispatchIndirect(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off) {
+    if (auto* ent = sm_cb_filter_get(cb)) {
+        sm_cb_filter_flush_bar(cb, ent);
+        ent->raw->CmdDispatchIndirect(cb, buf, off);
+    }
+}
+
+static VKAPI_ATTR void VKAPI_CALL sm_flt_CmdCuLaunchKernelNVX(VkCommandBuffer cb, const VkCuLaunchInfoNVX* info) {
+    if (auto* ent = sm_cb_filter_get(cb)) {
+        sm_cb_filter_flush_bar(cb, ent);
+        ent->st.on_cu_launch();
+        ent->raw->CmdCuLaunchKernelNVX(cb, info);
+    }
+}
+
+static VKAPI_ATTR void VKAPI_CALL sm_flt_CmdCopyBuffer(VkCommandBuffer cb, VkBuffer s, VkBuffer d, uint32_t rc, const VkBufferCopy* rs) {
+    if (auto* ent = sm_cb_filter_get(cb)) { sm_cb_filter_flush_bar(cb, ent); ent->raw->CmdCopyBuffer(cb, s, d, rc, rs); }
+}
+static VKAPI_ATTR void VKAPI_CALL sm_flt_CmdCopyImage(VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage d, VkImageLayout dl, uint32_t rc, const VkImageCopy* rs) {
+    if (auto* ent = sm_cb_filter_get(cb)) { sm_cb_filter_flush_bar(cb, ent); ent->raw->CmdCopyImage(cb, s, sl, d, dl, rc, rs); }
+}
+static VKAPI_ATTR void VKAPI_CALL sm_flt_CmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer s, VkImage d, VkImageLayout dl, uint32_t rc, const VkBufferImageCopy* rs) {
+    if (auto* ent = sm_cb_filter_get(cb)) { sm_cb_filter_flush_bar(cb, ent); ent->raw->CmdCopyBufferToImage(cb, s, d, dl, rc, rs); }
+}
+static VKAPI_ATTR void VKAPI_CALL sm_flt_CmdCopyImageToBuffer(VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkBuffer d, uint32_t rc, const VkBufferImageCopy* rs) {
+    if (auto* ent = sm_cb_filter_get(cb)) { sm_cb_filter_flush_bar(cb, ent); ent->raw->CmdCopyImageToBuffer(cb, s, sl, d, rc, rs); }
+}
+static VKAPI_ATTR void VKAPI_CALL sm_flt_CmdFillBuffer(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkDeviceSize sz, uint32_t data) {
+    if (auto* ent = sm_cb_filter_get(cb)) { sm_cb_filter_flush_bar(cb, ent); ent->raw->CmdFillBuffer(cb, b, o, sz, data); }
+}
+static VKAPI_ATTR void VKAPI_CALL sm_flt_CmdUpdateBuffer(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkDeviceSize sz, const void* data) {
+    if (auto* ent = sm_cb_filter_get(cb)) { sm_cb_filter_flush_bar(cb, ent); ent->raw->CmdUpdateBuffer(cb, b, o, sz, data); }
+}
+static VKAPI_ATTR void VKAPI_CALL sm_flt_CmdClearColorImage(VkCommandBuffer cb, VkImage img, VkImageLayout lay, const VkClearColorValue* c, uint32_t rc, const VkImageSubresourceRange* rs) {
+    if (auto* ent = sm_cb_filter_get(cb)) { sm_cb_filter_flush_bar(cb, ent); ent->raw->CmdClearColorImage(cb, img, lay, c, rc, rs); }
+}
+static VKAPI_ATTR void VKAPI_CALL sm_flt_CmdWriteTimestamp(VkCommandBuffer cb, VkPipelineStageFlagBits ps, VkQueryPool qp, uint32_t q) {
+    if (auto* ent = sm_cb_filter_get(cb)) { sm_cb_filter_flush_bar(cb, ent); ent->raw->CmdWriteTimestamp(cb, ps, qp, q); }
+}
+static VKAPI_ATTR void VKAPI_CALL sm_flt_CmdWriteTimestamp2(VkCommandBuffer cb, VkPipelineStageFlags2 ps, VkQueryPool qp, uint32_t q) {
+    if (auto* ent = sm_cb_filter_get(cb)) { sm_cb_filter_flush_bar(cb, ent); ent->raw->CmdWriteTimestamp2(cb, ps, qp, q); }
+}
+
+static void sm_install_backend_cb_filter(SmDevice* dev) {
+    dev->raw_fn = dev->fn;
+    if (sm_config().no_cb_filter) return;
+    auto& reg = sm_cb_filter_reg();
+    {
+        std::lock_guard<std::mutex> lk(reg.mtx);
+        reg.dev_raw[dev->real_dev] = &dev->raw_fn;
+    }
+    dev->fn.AllocateCommandBuffers = sm_flt_AllocateCommandBuffers;
+    dev->fn.FreeCommandBuffers     = sm_flt_FreeCommandBuffers;
+    dev->fn.DestroyCommandPool     = sm_flt_DestroyCommandPool;
+    dev->fn.ResetCommandPool       = sm_flt_ResetCommandPool;
+    dev->fn.BeginCommandBuffer     = sm_flt_BeginCommandBuffer;
+    dev->fn.EndCommandBuffer       = sm_flt_EndCommandBuffer;
+    dev->fn.ResetCommandBuffer     = sm_flt_ResetCommandBuffer;
+    dev->fn.CmdBindPipeline        = sm_flt_CmdBindPipeline;
+    dev->fn.CmdBindDescriptorSets  = sm_flt_CmdBindDescriptorSets;
+    dev->fn.CmdPushConstants       = sm_flt_CmdPushConstants;
+    if (dev->raw_fn.CmdPushDescriptorSetKHR) dev->fn.CmdPushDescriptorSetKHR = sm_flt_CmdPushDescriptorSetKHR;
+    dev->fn.CmdPipelineBarrier     = sm_flt_CmdPipelineBarrier;
+    dev->fn.CmdDispatch            = sm_flt_CmdDispatch;
+    dev->fn.CmdDispatchIndirect    = sm_flt_CmdDispatchIndirect;
+    if (dev->raw_fn.CmdCuLaunchKernelNVX) dev->fn.CmdCuLaunchKernelNVX = sm_flt_CmdCuLaunchKernelNVX;
+    dev->fn.CmdCopyBuffer          = sm_flt_CmdCopyBuffer;
+    dev->fn.CmdCopyImage           = sm_flt_CmdCopyImage;
+    dev->fn.CmdCopyBufferToImage   = sm_flt_CmdCopyBufferToImage;
+    dev->fn.CmdCopyImageToBuffer   = sm_flt_CmdCopyImageToBuffer;
+    dev->fn.CmdFillBuffer          = sm_flt_CmdFillBuffer;
+    dev->fn.CmdUpdateBuffer        = sm_flt_CmdUpdateBuffer;
+    dev->fn.CmdClearColorImage     = sm_flt_CmdClearColorImage;
+    if (dev->raw_fn.CmdWriteTimestamp)  dev->fn.CmdWriteTimestamp  = sm_flt_CmdWriteTimestamp;
+    if (dev->raw_fn.CmdWriteTimestamp2) dev->fn.CmdWriteTimestamp2 = sm_flt_CmdWriteTimestamp2;
+}
+
+static void sm_uninstall_backend_cb_filter(SmDevice* dev) {
+    if (!dev || sm_config().no_cb_filter) return;
+    auto& reg = sm_cb_filter_reg();
+    {
+        std::lock_guard<std::mutex> lk(reg.mtx);
+        for (auto cit = reg.cbs.begin(); cit != reg.cbs.end(); ) {
+            if (cit->second->real_dev == dev->real_dev) {
+                sm_cb_filter_flush_stats(cit->second.get());
+                cit = reg.cbs.erase(cit);
+            } else {
+                ++cit;
+            }
+        }
+        reg.dev_raw.erase(dev->real_dev);
+        reg.epoch.fetch_add(1ull, std::memory_order_release);
+    }
+    t_sm_filter_last_cb = VK_NULL_HANDLE;
+    t_sm_filter_last_ent = nullptr;
+    reg.print_summary_once();
+}
+
+} // namespace
+
 static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
         VkPhysicalDevice pd, const VkDeviceCreateInfo* pCreateInfo, const VkAllocationCallbacks*, VkDevice* pDevice) {
     auto* spd = reinterpret_cast<SmPhysicalDevice*>(pd);
@@ -2295,6 +2680,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
     dev->has_tbuf_bindless = tbuf_bl_ok && spd->profile.enable_bindless && (dev->fn.CreateBufferView != nullptr);
 #undef LOAD_D
 
+    sm_install_backend_cb_filter(dev);
+
     sm_init_device_queues_and_dag(dev, spd, rdev, req_qf, n_queues);
 
     VkDescriptorSetLayoutCreateInfo edci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 0, nullptr};
@@ -2305,6 +2692,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
             if (dev->dag_lane_sem[L]) dev->fn.DestroySemaphore(dev->real_dev, dev->dag_lane_sem[L], nullptr);
         }
         for (auto* sq : dev->queues) delete sq;
+        sm_uninstall_backend_cb_filter(dev);
         dev->fn.DestroyDevice(dev->real_dev, nullptr);
         delete dev;
         return r_edsl;
@@ -2330,6 +2718,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
             if (dev->dag_lane_sem[L]) dev->fn.DestroySemaphore(dev->real_dev, dev->dag_lane_sem[L], nullptr);
         }
         for (auto* sq : dev->queues) delete sq;
+        sm_uninstall_backend_cb_filter(dev);
         dev->fn.DestroyDevice(dev->real_dev, nullptr);
         delete dev;
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -2350,6 +2739,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_DestroyDevice(VkDevice device, const VkAllo
     sm_rt_destroy(dev);
     sm_tap_destroy_device(dev);
     sm_save_internal_pipe_cache(dev);
+    sm_print_shader_stats_summary();
     if (sm_config().debug_dispatch) {
         fprintf(stderr,
                 "[SmRast][DispatchSummary] mode=%s opt=%llu ref=%llu (forced_ref=%llu side_fx=%llu interlock=%llu blend=%llu stencil=%llu frag_depth=%llu other=%llu)\n",
@@ -2409,6 +2799,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_DestroyDevice(VkDevice device, const VkAllo
     dev->ds_meta_map.clear();
     for (auto* m : dev->ds_meta_free) delete m;
     dev->ds_meta_free.clear();
+    sm_uninstall_backend_cb_filter(dev);
     dev->fn.DestroyDevice(dev->real_dev, nullptr);
     for (auto* sq : dev->queues) delete sq;
     dev->queues.clear();
@@ -2429,6 +2820,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_GetDeviceQueue(VkDevice device, uint32_t qu
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL sm_DeviceWaitIdle(VkDevice device) {
+    if (sm_config().debug_cb_filter) sm_cb_filter_reg().print_summary(true);
     SM_TRACE_SYNC("DeviceWaitIdle enter");
     auto* dev = reinterpret_cast<SmDevice*>(device);
     VkResult r = dev->fn.DeviceWaitIdle(dev->real_dev);
@@ -3044,6 +3436,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_AllocateMemory(VkDevice d, const VkMemo
     if (g_sm_calllog_enabled && dev->has_bda_cr && has_bda && !has_imp && !use_oca) {
         afi.flags |= VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
         use_afi = true;
+    }
+    // P0-2: Dedicated images and non-capture non-OCA replay allocations MUST NOT carry CAPTURE_REPLAY_BIT,
+    // otherwise stripping dai for linear_aliased images causes NVIDIA to place them in the 0xe000000000+ CR
+    // aperture, colliding with subsequent OCA allocs and poisoning heap0 >=16MB allocations to r=-2!
+    if (!use_oca && (dai_was_image || !g_sm_calllog_enabled) &&
+        (afi.flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT)) {
+        afi.flags &= ~VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
+        if (afi.flags == 0u && afi.deviceMask == 0u) use_afi = false;
     }
     if (has_bda && !use_dai && mai.allocationSize > 0 && (mai.allocationSize & 0xFFFFULL) != 0) {
         mai.allocationSize = (mai.allocationSize + 0xFFFFULL) & ~0xFFFFULL;
@@ -3773,6 +4173,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImage(VkDevice d, const VkImageCr
             VkMemoryRequirements2 qmr{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &qdr, {}};
             dfn(dev->real_dev, &dimr, &qmr);
             if (qmr.memoryRequirements.size > 0) {
+                si->orig_mr       = qmr.memoryRequirements;
                 si->orig_pref_ded = (qdr.prefersDedicatedAllocation == VK_TRUE);
                 si->orig_req_ded  = (qdr.requiresDedicatedAllocation == VK_TRUE);
             }
@@ -3885,6 +4286,10 @@ static VKAPI_ATTR void VKAPI_CALL sm_GetImageMemoryRequirements(VkDevice d, VkIm
     auto* dev = reinterpret_cast<SmDevice*>(d);
     auto* si = from_h<SmImage>(i);
     dev->fn.GetImageMemoryRequirements(dev->real_dev, si->real_img, mr);
+    if (si->real_img_mem != VK_NULL_HANDLE) {
+        smrast::replay::adjust_private_image_mem_reqs(dev->pd->mem_props, si->orig_mr, *mr);
+        return;
+    }
     if (si->linear_aliased && si->attach_buf) {
         VkMemoryRequirements bmr{};
         dev->fn.GetBufferMemoryRequirements(dev->real_dev, si->attach_buf, &bmr);
@@ -4386,7 +4791,9 @@ static VKAPI_ATTR void VKAPI_CALL sm_GetImageMemoryRequirements2(VkDevice d, con
         VkImageMemoryRequirementsInfo2 m = *info;
         m.image = si->real_img;
         fn(dev->real_dev, &m, mr);
-        if (si->linear_aliased && si->attach_buf) {
+        if (si->real_img_mem != VK_NULL_HANDLE) {
+            smrast::replay::adjust_private_image_mem_reqs(dev->pd->mem_props, si->orig_mr, mr->memoryRequirements);
+        } else if (si->linear_aliased && si->attach_buf) {
             VkMemoryRequirements bmr{};
             dev->fn.GetBufferMemoryRequirements(dev->real_dev, si->attach_buf, &bmr);
             if (bmr.size > mr->memoryRequirements.size) mr->memoryRequirements.size = bmr.size;
