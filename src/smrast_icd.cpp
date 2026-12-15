@@ -4544,10 +4544,11 @@ static VKAPI_ATTR void VKAPI_CALL sm_DestroyImage(VkDevice d, VkImage i, const V
             auto& v = dev->aliased_images;
             v.erase(std::remove(v.begin(), v.end(), si), v.end());
         }
-        for (auto& kv : dev->ds_meta_map) {
-            auto& v = kv.second->imgs;
+        for (void* mp : si->ref_ds_metas) {
+            auto& v = static_cast<SmDevice::SmDsMeta*>(mp)->imgs;
             if (!v.empty()) v.erase(std::remove(v.begin(), v.end(), si), v.end());
         }
+        si->ref_ds_metas.clear();
     }
     if (si->attach_buf || si->hiz_buf || si->stencil_buf || !si->direct_img_views.empty()) sm_invalidate_ds_caches(dev);
     for (auto& kv : si->direct_img_views) {
