@@ -37,6 +37,10 @@ void sm_sink_op_sampled_image(std::vector<uint32_t>& spv);
 // Strip explicit Bias (bit 0) from OpImageSample*ExplicitLod instructions (invalid per SPIR-V spec).
 void sm_strip_explicit_lod_bias(std::vector<uint32_t>& spv);
 
+// Fold exact `isnan(x) ? c : FMin/FMax(x, c)` (non-NaN constant c) CFG diamonds into
+// branchless GLSL.std.450 NMin/NMax (strictly NaN-preserving per SPIR-V spec).
+bool sm_fold_nan_minmax(std::vector<uint32_t>& spv);
+
 // Promote uniform buffer descriptor arrays to storage buffer arrays for bindless compatibility.
 bool sm_promote_ubo_array_to_ssbo(std::vector<uint32_t>& spv);
 

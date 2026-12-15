@@ -162,7 +162,7 @@ bool compile_glsl_to_spv(const std::string& glsl, const char* tag,
                          std::vector<uint32_t>& out_spv, std::string& err,
                          bool quiet_on_fail) {
     static const bool kSpvNoMsaa4 = (sm_config().no_msaa4);
-    uint64_t h = fnv1a_64(glsl.data(), glsl.size()) ^ (kSpvNoMsaa4 ? 0x4D53414130000001ULL : 0x4D53414134000002ULL);
+    uint64_t h = fnv1a_64(glsl.data(), glsl.size()) ^ (kSpvNoMsaa4 ? 0x4D53414130000001ULL : 0x4D53414134000002ULL) ^ 0x4E4D494E00000001ULL;
 
     // 1. Hot in-memory cache (<1 microsecond)
     {
@@ -240,6 +240,7 @@ bool compile_glsl_to_spv(const std::string& glsl, const char* tag,
     sm_sink_op_sampled_image(out_spv);
     sm_promote_ubo_array_to_ssbo(out_spv);
     sm_lower_msaa_image_to_1x(out_spv);
+    sm_fold_nan_minmax(out_spv);
 
     // For the ~1% of shaders that fell back to -O0 due to pre-sink cross-block OpSampledImage,
     // run spirv-opt -O AFTER sinking so all helper functions (sm_user_fs_main) are inlined and
@@ -273,6 +274,7 @@ bool compile_glsl_to_spv(const std::string& glsl, const char* tag,
                             sm_sink_op_sampled_image(opt_spv);
                             sm_promote_ubo_array_to_ssbo(opt_spv);
                             sm_lower_msaa_image_to_1x(opt_spv);
+                            sm_fold_nan_minmax(opt_spv);
                             out_spv.swap(opt_spv);
                         }
                     }

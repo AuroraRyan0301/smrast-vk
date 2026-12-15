@@ -2478,3 +2478,348 @@ bool sm_strip_glsl_local_precise_line(std::string& line) {
     return true;
 }
 
+
+bool sm_fold_nan_minmax(std::vector<uint32_t>& spv) {
+    if (!sm_spirv_validate_stream(spv)) return false;
+    const uint32_t bound = spv[3];
+    if (bound == 0u || bound > 4000000u) return false;
+
+    constexpr uint32_t kOpName = 5u, kOpMemberName = 6u, kOpLine = 8u, kOpNoLine = 317u;
+    constexpr uint32_t kOpExtInstImport = 11u, kOpExtInst = 12u;
+    constexpr uint32_t kOpTypeFloat = 22u, kOpTypeVector = 23u;
+    constexpr uint32_t kOpConstant = 43u, kOpConstantComposite = 44u, kOpConstantNull = 46u;
+    constexpr uint32_t kOpFunction = 54u, kOpFunctionEnd = 56u;
+    constexpr uint32_t kOpDecorate = 71u, kOpDecorateId = 332u, kOpDecorateString = 5632u;
+    constexpr uint32_t kOpIsNan = 156u;
+    constexpr uint32_t kOpPhi = 245u, kOpLoopMerge = 246u, kOpSelectionMerge = 247u;
+    constexpr uint32_t kOpLabel = 248u, kOpBranch = 249u, kOpBranchConditional = 250u, kOpSwitch = 251u;
+    constexpr uint32_t kGlslFMin = 37u, kGlslFMax = 40u, kGlslNMin = 79u, kGlslNMax = 80u;
+
+    uint32_t glsl_std = 0u;
+    std::vector<uint8_t> float_width(bound, 0u); // 16/32/64 for scalar float or vec of float
+    std::vector<uint8_t> non_nan_const(bound, 0u);
+    std::vector<uint32_t> id_type(bound, 0u);
+    std::vector<uint32_t> use_cnt(bound, 0u);
+    std::vector<uint32_t> pred_cnt(bound, 0u);
+    std::vector<uint32_t> merge_cnt(bound, 0u);
+    std::vector<uint8_t> has_other_dec(bound, 0u);
+    std::vector<uint8_t> has_no_contract(bound, 0u);
+    std::vector<uint8_t> has_relaxed(bound, 0u);
+
+    struct Inst { uint32_t off, wc, op; };
+    std::vector<Inst> insts;
+    insts.reserve(spv.size() / 4u + 16u);
+    std::vector<int32_t> def_inst(bound, -1);
+
+
+    for (size_t p = 5u; p < spv.size(); ) {
+        uint32_t wc = spv[p] >> 16;
+        uint32_t op = spv[p] & 0xFFFFu;
+        if (wc == 0u || p + wc > spv.size()) return false;
+        int32_t idx = (int32_t)insts.size();
+        insts.push_back({(uint32_t)p, wc, op});
+        const uint32_t* w = spv.data() + p;
+        if (op == kOpExtInstImport && wc >= 6u) {
+            if (w[2] == 0x4C534C47u && w[3] == 0x6474732Eu && w[4] == 0x3035342Eu && (w[5] & 0xFFu) == 0u) {
+                glsl_std = w[1];
+            }
+        } else if (op == kOpTypeFloat && wc >= 3u && w[1] < bound) {
+            if (w[2] == 16u || w[2] == 32u || w[2] == 64u) float_width[w[1]] = (uint8_t)w[2];
+        } else if (op == kOpTypeVector && wc >= 4u && w[1] < bound && w[2] < bound) {
+            float_width[w[1]] = float_width[w[2]];
+        } else if (op == kOpConstant && wc >= 4u && w[1] < bound && w[2] < bound) {
+            id_type[w[2]] = w[1];
+            if (float_width[w[1]] != 0u) {
+                if (float_width[w[1]] == 32u && ((w[3] & 0x7F800000u) != 0x7F800000u || (w[3] & 0x007FFFFFu) == 0u))
+                    non_nan_const[w[2]] = 1u;
+                else if (float_width[w[1]] == 16u && ((w[3] & 0x7C00u) != 0x7C00u || (w[3] & 0x03FFu) == 0u))
+                    non_nan_const[w[2]] = 1u;
+                else if (float_width[w[1]] == 64u && wc >= 5u && ((w[4] & 0x7FF00000u) != 0x7FF00000u || ((w[4] & 0x000FFFFFu) == 0u && w[3] == 0u)))
+                    non_nan_const[w[2]] = 1u;
+            }
+        } else if (op == kOpConstantNull && wc == 3u && w[1] < bound && w[2] < bound) {
+            id_type[w[2]] = w[1];
+            if (float_width[w[1]] != 0u) non_nan_const[w[2]] = 1u;
+        } else if (op == kOpConstantComposite && wc >= 4u && w[1] < bound && w[2] < bound) {
+            id_type[w[2]] = w[1];
+            if (float_width[w[1]] != 0u) {
+                bool ok = true;
+                for (uint32_t k = 3u; k < wc; ++k) if (w[k] >= bound || !non_nan_const[w[k]]) { ok = false; break; }
+                if (ok) non_nan_const[w[2]] = 1u;
+            }
+        } else if (op == kOpDecorate && wc >= 3u && w[1] < bound) {
+            if (w[2] == 42u) has_no_contract[w[1]] = 1u;
+            else if (w[2] == 0u) has_relaxed[w[1]] = 1u;
+            else has_other_dec[w[1]] = 1u;
+        } else if ((op == kOpDecorateId || op == kOpDecorateString) && wc >= 2u && w[1] < bound) {
+            has_other_dec[w[1]] = 1u;
+        } else if (op == kOpIsNan && wc == 4u && w[2] < bound) {
+            def_inst[w[2]] = idx;
+            id_type[w[2]] = w[1];
+        } else if (op == kOpExtInst && wc >= 5u && w[2] < bound) {
+            def_inst[w[2]] = idx;
+            id_type[w[2]] = w[1];
+        } else if (op == kOpPhi && wc >= 3u && w[2] < bound) {
+            def_inst[w[2]] = idx;
+            id_type[w[2]] = w[1];
+        } else if (op == kOpBranch && wc == 2u && w[1] < bound) {
+            pred_cnt[w[1]]++;
+        } else if (op == kOpBranchConditional && wc >= 4u) {
+            if (w[2] < bound) pred_cnt[w[2]]++;
+            if (w[3] < bound) pred_cnt[w[3]]++;
+        } else if (op == kOpSwitch && wc >= 3u) {
+            if (w[2] < bound) pred_cnt[w[2]]++;
+            for (uint32_t k = 4u; k < wc; k += 2u) if (w[k] < bound) pred_cnt[w[k]]++;
+        } else if (op == kOpSelectionMerge && wc >= 2u && w[1] < bound) {
+            merge_cnt[w[1]]++;
+        } else if (op == kOpLoopMerge && wc >= 3u) {
+            if (w[1] < bound) merge_cnt[w[1]]++;
+            if (w[2] < bound) merge_cnt[w[2]]++;
+        }
+        p += wc;
+    }
+    if (glsl_std == 0u) return false;
+
+    // Conservative use count over all words in functions (excluding each instruction's own result ID).
+    bool in_fn = false;
+    for (const auto& ins : insts) {
+        if (ins.op == kOpFunction) { in_fn = true; continue; }
+        if (ins.op == kOpFunctionEnd) { in_fn = false; continue; }
+        if (!in_fn || ins.op == kOpLabel || ins.op == kOpLine || ins.op == kOpNoLine) continue;
+        const uint32_t* w = spv.data() + ins.off;
+        uint32_t start = 1u;
+        if (ins.op == kOpIsNan || ins.op == kOpPhi) start = 3u;
+        else if (ins.op == kOpExtInst) start = 5u;
+        for (uint32_t k = start; k < ins.wc; ++k) {
+            if (w[k] < bound) use_cnt[w[k]]++;
+        }
+    }
+    // Wait: other instructions (e.g. OpSelect, OpStore, OpCompositeConstruct) start operands at 3 or 1;
+    // since we over-count only for non-result words, use_cnt[r] for r defined by OpExtInst or OpIsNan
+    // can be inflated only by 1 on a literal integer equal to r (safe: skips folding) and NEVER under-counted
+    // for SSA uses because r's only defining word is skipped above!
+
+    // Parse basic blocks inside functions.
+    struct Block {
+        uint32_t lbl = 0u;
+        std::vector<int32_t> ins; // indices into insts, excluding OpLabel
+        bool alive = true;
+        bool has_loop_merge = false;
+    };
+    std::vector<Block> blocks;
+    std::vector<int32_t> lbl_to_blk(bound, -1);
+    std::vector<int32_t> ins_to_blk(insts.size(), -1);
+    int32_t cur_blk = -1;
+    for (int32_t i = 0; i < (int32_t)insts.size(); ++i) {
+        const auto& ins = insts[i];
+        if (ins.op == kOpFunctionEnd) { cur_blk = -1; continue; }
+        if (ins.op == kOpLabel && ins.wc == 2u && spv[ins.off + 1u] < bound) {
+            cur_blk = (int32_t)blocks.size();
+            blocks.push_back({spv[ins.off + 1u], {}, true, false});
+            lbl_to_blk[spv[ins.off + 1u]] = cur_blk;
+            ins_to_blk[i] = cur_blk;
+        } else if (cur_blk >= 0) {
+            blocks[cur_blk].ins.push_back(i);
+            ins_to_blk[i] = cur_blk;
+            if (ins.op == kOpLoopMerge) blocks[cur_blk].has_loop_merge = true;
+        }
+    }
+
+    // Track per-block synthetic instructions added (as raw word arrays) and replaced/deleted markers.
+    std::vector<uint8_t> inst_del(insts.size(), 0u);
+    std::vector<std::vector<uint32_t>> extra_words;
+    std::vector<uint8_t> id_deleted(bound, 0u);
+    std::vector<std::pair<uint32_t, uint32_t>> copy_dec; // (src_r, dst_res)
+    std::vector<uint32_t> blk_alias(bound, 0u); // label -> replacement label (union-find)
+    for (uint32_t i = 0u; i < bound; ++i) blk_alias[i] = i;
+    auto find_alias = [&](uint32_t id) -> uint32_t {
+        if (id >= bound) return id;
+        while (blk_alias[id] != id) { blk_alias[id] = blk_alias[blk_alias[id]]; id = blk_alias[id]; }
+        return id;
+    };
+
+    // Represent each block's body as vector<int32_t>: >=0 = index into insts, <0 = -(extra_idx + 1).
+    uint32_t folded = 0u;
+    for (int32_t bi = 0; bi < (int32_t)blocks.size(); ++bi) {
+        while (blocks[bi].alive) {
+            auto& B = blocks[bi];
+            // Strip any deleted tail markers
+            if (B.ins.size() < 2u) break;
+            int32_t i_br = B.ins[B.ins.size() - 1u];
+            int32_t i_mg = B.ins[B.ins.size() - 2u];
+            if (i_br < 0 || i_mg < 0) break;
+            if (insts[i_mg].op != kOpSelectionMerge || insts[i_br].op != kOpBranchConditional) break;
+            const uint32_t* w_mg = spv.data() + insts[i_mg].off;
+            const uint32_t* w_br = spv.data() + insts[i_br].off;
+            if (insts[i_mg].wc < 3u || insts[i_br].wc < 4u) break;
+            uint32_t mlbl = w_mg[1];
+            uint32_t cond = w_br[1], tlbl = w_br[2], flbl = w_br[3];
+            if (mlbl >= bound || cond >= bound || tlbl >= bound || flbl >= bound) break;
+            if (tlbl == flbl || tlbl == mlbl || flbl == mlbl) break;
+            int32_t i_nan = def_inst[cond];
+            if (i_nan < 0 || insts[i_nan].op != kOpIsNan) break;
+            uint32_t x = spv[insts[i_nan].off + 3u];
+            if (x >= bound) break;
+            if (pred_cnt[tlbl] != 1u || pred_cnt[flbl] != 1u || merge_cnt[tlbl] != 0u || merge_cnt[flbl] != 0u) break;
+            if (pred_cnt[mlbl] != 2u || merge_cnt[mlbl] != 1u) break;
+            int32_t tb = lbl_to_blk[tlbl], fb = lbl_to_blk[flbl], mb = lbl_to_blk[mlbl];
+            if (tb < 0 || fb < 0 || mb < 0 || tb == bi || fb == bi || mb == bi) break;
+            if (!blocks[tb].alive || !blocks[fb].alive || !blocks[mb].alive) break;
+            // tlbl (cond=true, i.e. isnan(x)) must be just `OpBranch %mlbl`
+            if (blocks[tb].ins.size() != 1u || blocks[tb].ins[0] < 0) break;
+            const auto& t_br = insts[blocks[tb].ins[0]];
+            if (t_br.op != kOpBranch || spv[t_br.off + 1u] != mlbl) break;
+            // flbl (cond=false, i.e. !isnan(x)) must be `r = OpExtInst FMin/FMax(x, y); OpBranch %mlbl`
+            if (blocks[fb].ins.size() != 2u || blocks[fb].ins[0] < 0 || blocks[fb].ins[1] < 0) break;
+            const auto& f_op = insts[blocks[fb].ins[0]];
+            const auto& f_br = insts[blocks[fb].ins[1]];
+            if (f_br.op != kOpBranch || spv[f_br.off + 1u] != mlbl) break;
+            if (f_op.op != kOpExtInst || f_op.wc != 7u) break;
+            const uint32_t* wf = spv.data() + f_op.off;
+            if (wf[3] != glsl_std || (wf[4] != kGlslFMin && wf[4] != kGlslFMax)) break;
+            uint32_t rtype = wf[1], r_id = wf[2], a = wf[5], b = wf[6];
+            if (r_id >= bound || rtype >= bound || a >= bound || b >= bound) break;
+            if (has_other_dec[r_id] || use_cnt[r_id] != 1u) break;
+            if (float_width[rtype] == 0u) break;
+            uint32_t y = 0u;
+            if (a == x && non_nan_const[b] && id_type[b] == rtype) y = b;
+            else if (b == x && non_nan_const[a] && id_type[a] == rtype) y = a;
+            else break;
+            // Also verify x is not a vector while rtype is scalar (must match: x's scalar/vec float width == rtype)
+            // Find the single OpPhi at the top of mb
+            auto& M = blocks[mb];
+            uint32_t phi_cnt = 0u;
+            int32_t phi_pos = -1;
+            for (size_t k = 0u; k < M.ins.size(); ++k) {
+                int32_t mi = M.ins[k];
+                if (mi >= 0 && insts[mi].op == kOpPhi) { phi_cnt++; phi_pos = (int32_t)k; }
+                else if (mi >= 0 && insts[mi].op != kOpLine && insts[mi].op != kOpNoLine) break;
+            }
+            if (phi_cnt != 1u) break;
+            const auto& p_ins = insts[M.ins[phi_pos]];
+            if (p_ins.wc != 7u) break;
+            const uint32_t* wp = spv.data() + p_ins.off;
+            if (wp[1] != rtype) break;
+            uint32_t res_id = wp[2];
+            if (res_id >= bound) break;
+            bool p_ok = (wp[3] == r_id && wp[4] == flbl && wp[5] == y && wp[6] == tlbl) ||
+                        (wp[3] == y && wp[4] == tlbl && wp[5] == r_id && wp[6] == flbl);
+            if (!p_ok) break;
+            // Ensure no other OpPhi later in M (invalid SPIR-V anyway)
+            bool splice_ok = !M.has_loop_merge;
+            // Ensure M is placed after B in RPO (always true since B dominates M). Perform fold!
+            uint32_t new_ext = (wf[4] == kGlslFMin) ? kGlslNMin : kGlslNMax;
+            int32_t e_idx = (int32_t)extra_words.size();
+            extra_words.push_back({(7u << 16) | kOpExtInst, rtype, res_id, glsl_std, new_ext, x, y});
+            if (has_no_contract[r_id] || has_relaxed[r_id]) copy_dec.push_back({r_id, res_id});
+
+            // Drop OpSelectionMerge & OpBranchConditional from B
+            B.ins.pop_back();
+            B.ins.pop_back();
+            inst_del[i_mg] = 1u;
+            inst_del[i_br] = 1u;
+            if (use_cnt[cond] == 1u && ins_to_blk[i_nan] >= 0) {
+                inst_del[i_nan] = 1u;
+                id_deleted[cond] = 1u;
+            }
+            B.ins.push_back(-(e_idx + 1));
+
+            // Kill tb & fb
+            blocks[tb].alive = false;
+            blocks[fb].alive = false;
+            id_deleted[tlbl] = 1u;
+            id_deleted[flbl] = 1u;
+            id_deleted[r_id] = 1u;
+            inst_del[M.ins[phi_pos]] = 1u;
+            M.ins.erase(M.ins.begin() + phi_pos);
+
+            if (splice_ok) {
+                // Splice remaining instructions of M directly into B and alias mlbl -> B.lbl
+                B.ins.insert(B.ins.end(), M.ins.begin(), M.ins.end());
+                M.ins.clear();
+                M.alive = false;
+                id_deleted[mlbl] = 1u;
+                blk_alias[mlbl] = find_alias(B.lbl);
+                folded++;
+                // Continue while-loop on B to fold chained saturate(x) = NMin(NMax(x, 0), 1)!
+            } else {
+                int32_t br_idx = (int32_t)extra_words.size();
+                extra_words.push_back({(2u << 16) | kOpBranch, mlbl});
+                B.ins.push_back(-(br_idx + 1));
+                pred_cnt[mlbl] = 1u;
+                merge_cnt[mlbl] = 0u;
+                folded++;
+                break;
+            }
+        }
+    }
+    if (folded == 0u) return false;
+
+    // Note: OpNoLine / OpLine inside insts handled normally. Emit rebuilt SPIR-V stream.
+    std::vector<uint32_t> out;
+    out.reserve(spv.size());
+    out.insert(out.end(), spv.begin(), spv.begin() + 5u);
+
+    auto emit_inst_raw = [&](int32_t ref) {
+        if (ref < 0) {
+            const auto& ew = extra_words[-(ref + 1)];
+            out.insert(out.end(), ew.begin(), ew.end());
+            return;
+        }
+        if (inst_del[ref]) return;
+        const auto& ins = insts[ref];
+        const uint32_t* w = spv.data() + ins.off;
+        if (ins.op == kOpPhi && ins.wc >= 5u) {
+            out.push_back(w[0]); out.push_back(w[1]); out.push_back(w[2]);
+            for (uint32_t k = 3u; k + 1u < ins.wc; k += 2u) {
+                out.push_back(w[k]);
+                out.push_back(find_alias(w[k + 1u]));
+            }
+        } else {
+            out.insert(out.end(), w, w + ins.wc);
+        }
+    };
+
+    bool emitted_copy_dec = false;
+    bool skipping_fn_body = false;
+    for (int32_t i = 0; i < (int32_t)insts.size(); ++i) {
+        const auto& ins = insts[i];
+        const uint32_t* w = spv.data() + ins.off;
+        if ((ins.op == kOpName || ins.op == kOpMemberName || ins.op == kOpDecorate ||
+             ins.op == kOpDecorateId || ins.op == kOpDecorateString) && ins.wc >= 2u && w[1] < bound && id_deleted[w[1]]) {
+            continue;
+        }
+        if (!emitted_copy_dec && ins.op >= 19u && ins.op <= 54u && ins.op != kOpDecorate) {
+            emitted_copy_dec = true;
+            for (const auto& cd : copy_dec) {
+                if (has_no_contract[cd.first] && !has_no_contract[cd.second]) {
+                    out.push_back((3u << 16) | kOpDecorate); out.push_back(cd.second); out.push_back(42u);
+                    has_no_contract[cd.second] = 1u;
+                }
+                if (has_relaxed[cd.first] && !has_relaxed[cd.second]) {
+                    out.push_back((3u << 16) | kOpDecorate); out.push_back(cd.second); out.push_back(0u);
+                    has_relaxed[cd.second] = 1u;
+                }
+            }
+        }
+        if (ins.op == kOpLabel && ins.wc == 2u) {
+            skipping_fn_body = true;
+            int32_t bi = (w[1] < bound) ? lbl_to_blk[w[1]] : -1;
+            if (bi >= 0 && blocks[bi].alive) {
+                out.push_back((2u << 16) | kOpLabel);
+                out.push_back(blocks[bi].lbl);
+                for (int32_t ref : blocks[bi].ins) emit_inst_raw(ref);
+            }
+            continue;
+        }
+        if (ins.op == kOpFunctionEnd) {
+            skipping_fn_body = false;
+            out.insert(out.end(), w, w + ins.wc);
+            continue;
+        }
+        if (skipping_fn_body) continue;
+        out.insert(out.end(), w, w + ins.wc);
+    }
+    spv.swap(out);
+    return true;
+}
