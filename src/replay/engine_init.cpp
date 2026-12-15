@@ -320,6 +320,7 @@ bool VkReplayEngine::init(const std::string& icd_path, uint32_t gpu_index, const
         ? (static_cast<uint64_t>(phys_pages) * static_cast<uint64_t>(page_sz)) : 0ull;
     const bool low_ram = (total_ram > 0ull && total_ram < (32ull << 30));
     active_tap_rb_slots = low_ram ? 6u : kTapRbSlots;
+    active_tap_staging_slots = low_ram ? 4u : kTapStagingSlots;
     tap_writer.start(low_ram ? (512ull << 20) : (2048ull << 20), /*num_workers=*/0u);
     if (!init_device(icd_path, gpu_index, calllog_dir)) return false;
     if (CreateSemaphore) {

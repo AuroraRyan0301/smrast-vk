@@ -3,26 +3,124 @@
 
 namespace smrast::replay {
 
-bool VkReplayEngine::ensure_tap_staging(VkDeviceSize need) {
-    if (tap_staging_cap >= need && tap_staging_ptr) return true;
-    if (tap_staging_buf) return false; // fixed upfront 512 MB cap to prevent mid-frame reallocation
-    VkDeviceSize sz = std::max<VkDeviceSize>(need, 512ull * 1024ull * 1024ull);
-    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, sz, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE};
-    if (CreateBuffer(dev, &bci, nullptr, &tap_staging_buf) != VK_SUCCESS) {
-        sz = std::max<VkDeviceSize>(need, 256ull * 1024ull * 1024ull);
-        bci.size = sz;
-        if (CreateBuffer(dev, &bci, nullptr, &tap_staging_buf) != VK_SUCCESS) return false;
+std::shared_ptr<void> VkReplayEngine::acquire_staging_slot_guard(uint32_t slot) {
+    if (slot >= kTapStagingSlots) return {};
+    {
+        std::lock_guard<std::mutex> lk(tap_slot_mtx_);
+        staging_refs[slot]++;
     }
-    VkMemoryRequirements mr{};
-    GetBufferMemoryRequirements(dev, tap_staging_buf, &mr);
-    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size,
-        find_mem_type_readback(mr.memoryTypeBits)};
-    if (AllocateMemory(dev, &mai, nullptr, &tap_staging_mem) != VK_SUCCESS) return false;
-    if (BindBufferMemory(dev, tap_staging_buf, tap_staging_mem, 0) != VK_SUCCESS) return false;
-    void* p = nullptr;
-    if (MapMemory(dev, tap_staging_mem, 0, sz, 0, &p) != VK_SUCCESS || !p) return false;
-    tap_staging_ptr = reinterpret_cast<uint8_t*>(p);
-    tap_staging_cap = sz;
+    return std::shared_ptr<void>(static_cast<void*>(this), [this, slot](void*) {
+        bool zero = false;
+        {
+            std::lock_guard<std::mutex> lk(tap_slot_mtx_);
+            if (staging_refs[slot] > 0u) --staging_refs[slot];
+            zero = (staging_refs[slot] == 0u);
+        }
+        if (zero) tap_slot_cv_.notify_all();
+    });
+}
+
+void VkReplayEngine::wait_staging_slot_cpu_idle(uint32_t slot) {
+    if (slot >= kTapStagingSlots) return;
+    std::unique_lock<std::mutex> lk(tap_slot_mtx_);
+    tap_slot_cv_.wait(lk, [&]() { return staging_refs[slot] == 0u; });
+}
+
+bool VkReplayEngine::rotate_tap_staging_slot() {
+    poll_completed_tap_staging();
+    const uint32_t nslots = std::clamp<uint32_t>(active_tap_staging_slots, 2u, kTapStagingSlots);
+    uint32_t chosen = kTapStagingSlots;
+    {
+        std::lock_guard<std::mutex> lk(tap_slot_mtx_);
+        for (uint32_t k = 1u; k <= nslots; ++k) {
+            const uint32_t cand = (tap_staging_idx + k) % nslots;
+            if (!tap_staging_pending[cand].faulted && !tap_staging_pending[cand].pending && staging_refs[cand] == 0u) {
+                chosen = cand;
+                break;
+            }
+        }
+        if (chosen >= nslots) {
+            uint32_t best_refs = UINT32_MAX;
+            for (uint32_t k = 1u; k <= nslots; ++k) {
+                const uint32_t cand = (tap_staging_idx + k) % nslots;
+                if (!tap_staging_pending[cand].faulted && !tap_staging_pending[cand].pending && staging_refs[cand] < best_refs) {
+                    best_refs = staging_refs[cand];
+                    chosen = cand;
+                }
+            }
+        }
+    }
+    if (chosen >= nslots) {
+        for (uint32_t k = 1u; k <= nslots; ++k) {
+            const uint32_t cand = (tap_staging_idx + k) % nslots;
+            if (tap_staging_pending[cand].faulted) continue;
+            if (chosen >= nslots ||
+                tap_staging_pending[cand].wait_sem_val < tap_staging_pending[chosen].wait_sem_val ||
+                (tap_staging_pending[cand].wait_sem_val == tap_staging_pending[chosen].wait_sem_val &&
+                 tap_staging_pending[cand].fid < tap_staging_pending[chosen].fid)) {
+                chosen = cand;
+            }
+        }
+    }
+    if (chosen >= nslots) {
+        tap_staging_buf = VK_NULL_HANDLE; tap_staging_mem = VK_NULL_HANDLE; tap_staging_ptr = nullptr; tap_staging_cap = 0;
+        return false;
+    }
+    tap_staging_idx = chosen;
+    if (tap_staging_pending[chosen].pending && !harvest_pending_tap_staging(chosen)) {
+        tap_staging_buf = VK_NULL_HANDLE; tap_staging_mem = VK_NULL_HANDLE; tap_staging_ptr = nullptr; tap_staging_cap = 0;
+        return false;
+    }
+    wait_staging_slot_cpu_idle(chosen);
+    const ReadbackSlot& sl = tap_staging_ring[chosen];
+    tap_staging_buf = sl.buf;
+    tap_staging_mem = sl.mem;
+    tap_staging_ptr = sl.ptr;
+    tap_staging_cap = sl.cap;
+    tap_staging_dirty = false;
+    return true;
+}
+
+bool VkReplayEngine::ensure_tap_staging(VkDeviceSize need) {
+    const uint32_t nslots = std::clamp<uint32_t>(active_tap_staging_slots, 1u, kTapStagingSlots);
+    if (tap_staging_idx >= nslots) tap_staging_idx %= nslots;
+    if (tap_staging_pending[tap_staging_idx].faulted) return false;
+    ReadbackSlot& sl = tap_staging_ring[tap_staging_idx];
+    if (sl.cap >= need && sl.ptr) {
+        tap_staging_buf = sl.buf; tap_staging_mem = sl.mem; tap_staging_ptr = sl.ptr; tap_staging_cap = sl.cap;
+        tap_staging_dirty = true;
+        return true;
+    }
+    if (sl.buf) return false; // fixed per-slot cap to prevent mid-frame reallocation of recorded copy target
+    wait_staging_slot_cpu_idle(tap_staging_idx);
+    const VkDeviceSize base_sz = (nslots <= 4u) ? (192ull << 20) : (256ull << 20);
+    VkDeviceSize sz = (need <= base_sz) ? base_sz : std::max<VkDeviceSize>(need, 512ull << 20);
+    auto try_alloc = [&](VkDeviceSize try_sz) -> bool {
+        VkBuffer buf = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, try_sz, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE};
+        if (CreateBuffer(dev, &bci, nullptr, &buf) != VK_SUCCESS || !buf) return false;
+        VkMemoryRequirements mr{};
+        GetBufferMemoryRequirements(dev, buf, &mr);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size,
+            find_mem_type_readback(mr.memoryTypeBits)};
+        void* p = nullptr;
+        if (AllocateMemory(dev, &mai, nullptr, &mem) != VK_SUCCESS || !mem ||
+            BindBufferMemory(dev, buf, mem, 0) != VK_SUCCESS ||
+            MapMemory(dev, mem, 0, try_sz, 0, &p) != VK_SUCCESS || !p) {
+            if (DestroyBuffer && buf) DestroyBuffer(dev, buf, nullptr);
+            if (FreeMemory && mem) FreeMemory(dev, mem, nullptr);
+            return false;
+        }
+        sl.buf = buf; sl.mem = mem; sl.ptr = reinterpret_cast<uint8_t*>(p); sl.cap = try_sz;
+        return true;
+    };
+    if (!try_alloc(sz)) {
+        const VkDeviceSize fb_sz = std::max<VkDeviceSize>(need, (sz > (256ull << 20)) ? (256ull << 20) : (128ull << 20));
+        if (fb_sz == sz || !try_alloc(fb_sz)) return false;
+    }
+    tap_staging_buf = sl.buf; tap_staging_mem = sl.mem; tap_staging_ptr = sl.ptr; tap_staging_cap = sl.cap;
+    tap_staging_dirty = true;
     return true;
 }
 
@@ -1297,6 +1395,30 @@ bool VkReplayEngine::flush_all_pending_tap_epochs() {
     for (uint32_t s = 0u; s < active_tap_rb_slots; ++s) {
         wait_rb_slot_cpu_idle(s);
     }
+    uint32_t sorder[kTapStagingSlots];
+    uint32_t scnt = 0u;
+    const uint32_t nstg = std::clamp<uint32_t>(active_tap_staging_slots, 1u, kTapStagingSlots);
+    for (uint32_t s = 0u; s < nstg; ++s) {
+        if (tap_staging_pending[s].faulted) { ok = false; continue; }
+        if (tap_staging_pending[s].pending) sorder[scnt++] = s;
+    }
+    for (uint32_t i = 1u; i < scnt; ++i) {
+        const uint32_t key = sorder[i];
+        uint32_t j = i;
+        while (j > 0u && (tap_staging_pending[key].fid < tap_staging_pending[sorder[j - 1u]].fid ||
+                          (tap_staging_pending[key].fid == tap_staging_pending[sorder[j - 1u]].fid &&
+                           tap_staging_pending[key].wait_sem_val < tap_staging_pending[sorder[j - 1u]].wait_sem_val))) {
+            sorder[j] = sorder[j - 1u];
+            --j;
+        }
+        sorder[j] = key;
+    }
+    for (uint32_t i = 0u; i < scnt; ++i) {
+        if (!harvest_pending_tap_staging(sorder[i])) ok = false;
+    }
+    for (uint32_t s = 0u; s < nstg; ++s) {
+        wait_staging_slot_cpu_idle(s);
+    }
     const uint64_t rns = prof_tap_resolve_ns.exchange(0ull, std::memory_order_relaxed);
     if (rns > 0ull) prof_tap_resolve_ms += static_cast<double>(rns) * 1e-6;
     if (!flush_all_pending_present_readbacks()) ok = false;
@@ -1312,13 +1434,18 @@ void VkReplayEngine::tap_begin_frame(uint64_t fid, bool want_tap) {
     // Non-draining TapEpoch boundary (P0-07):
     // On multi-queue traces, NEVER call drain_all_gpu() (which blocks on cross-frame async-compute queues);
     // flush pending uploads and wait ONLY on already-resolved lanes if a previous Tap frame touched staging.
+    poll_completed_tap_epochs();
+    poll_completed_tap_staging();
+    bool rotated_staging = false;
+    if (tap_staging_dirty || tap_staging_pending[tap_staging_idx].pending) {
+        rotated_staging = rotate_tap_staging_slot();
+    }
     if (seen_mq && !schedule_single_queue) {
         flush_mq_uploads();
-        if (tap_frame.active) (void)wait_resolved_mq_lanes();
+        if (tap_frame.active && !rotated_staging) (void)wait_resolved_mq_lanes();
     } else {
         drain_all_gpu(DrainReason::TapBoundary);
     }
-    poll_completed_tap_epochs();
     tap_frame.reset_frame(fid);
     if (tap_cfg.asset_mrt_enabled) taint_begin_frame();
 }
@@ -1368,7 +1495,7 @@ static bool tap_convert_depth_roi_to_f32(const uint8_t* src, size_t bytes, VkFor
     return false;
 }
 
-bool VkReplayEngine::tap_convert_depth_to_f32(const uint8_t* src, size_t bytes, VkFormat fmt, uint32_t w, uint32_t h, std::vector<float>& out_f32) {
+static bool tap_convert_depth_to_f32_impl(const uint8_t* src, size_t bytes, VkFormat fmt, uint32_t w, uint32_t h, std::vector<float>& out_f32) {
     const size_t n = (size_t)w * (size_t)h;
     if (!src || n == 0) return false;
     out_f32.resize(n);
@@ -1390,6 +1517,178 @@ bool VkReplayEngine::tap_convert_depth_to_f32(const uint8_t* src, size_t bytes, 
         return true;
     }
     return false;
+}
+
+bool VkReplayEngine::tap_convert_depth_to_f32(const uint8_t* src, size_t bytes, VkFormat fmt, uint32_t w, uint32_t h, std::vector<float>& out_f32) {
+    return tap_convert_depth_to_f32_impl(src, bytes, fmt, w, h, out_f32);
+}
+
+void VkReplayEngine::poll_completed_tap_staging() {
+    if (!GetSemaphoreCounterValue || !upload_sem || device_lost) return;
+    const uint32_t nstg = std::clamp<uint32_t>(active_tap_staging_slots, 1u, kTapStagingSlots);
+    bool any_pending = false;
+    for (uint32_t s = 0u; s < nstg; ++s) {
+        if (tap_staging_pending[s].pending && !tap_staging_pending[s].faulted) { any_pending = true; break; }
+    }
+    if (!any_pending) return;
+    uint64_t cur = 0ull;
+    if (GetSemaphoreCounterValue(dev, upload_sem, &cur) != VK_SUCCESS) return;
+    if (cur > last_present_waited_val) last_present_waited_val = cur;
+    uint32_t order[kTapStagingSlots];
+    uint32_t cnt = 0u;
+    for (uint32_t s = 0u; s < nstg; ++s) {
+        const auto& ps = tap_staging_pending[s];
+        if (ps.pending && !ps.faulted && ps.wait_sem_val <= cur) order[cnt++] = s;
+    }
+    for (uint32_t i = 1u; i < cnt; ++i) {
+        const uint32_t key = order[i];
+        uint32_t j = i;
+        while (j > 0u && (tap_staging_pending[key].fid < tap_staging_pending[order[j - 1u]].fid ||
+                          (tap_staging_pending[key].fid == tap_staging_pending[order[j - 1u]].fid &&
+                           tap_staging_pending[key].wait_sem_val < tap_staging_pending[order[j - 1u]].wait_sem_val))) {
+            order[j] = order[j - 1u];
+            --j;
+        }
+        order[j] = key;
+    }
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        (void)harvest_pending_tap_staging(order[i]);
+    }
+}
+
+bool VkReplayEngine::harvest_pending_tap_staging(uint32_t slot) {
+    if (slot >= kTapStagingSlots) return false;
+    PendingTapStaging& ps = tap_staging_pending[slot];
+    if (ps.faulted) return false;
+    if (!ps.pending) return true;
+    if (ps.wait_sem_val > 0ull && WaitSemaphores && upload_sem && ps.wait_sem_val > last_present_waited_val) {
+        if (device_lost) {
+            ps.faulted = true;
+            sync_faulted = true;
+            return false;
+        }
+        uint64_t tv = ps.wait_sem_val;
+        VkSemaphoreWaitInfo swi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &upload_sem, &tv};
+        VkResult wr = WaitSemaphores(dev, &swi, 10000000000ull);
+        if (wr != VK_SUCCESS) {
+            // Quarantine staging slot permanently: never reuse/destroy a buffer the GPU may still write (N01).
+            ps.faulted = true;
+            sync_faulted = true;
+            fprintf(stderr, "[replay] ERROR: harvest_pending_tap_staging(slot=%u fid=%llu) WaitSemaphores r=%d (slot quarantined)\n",
+                    slot, (unsigned long long)ps.fid, (int)wr);
+            if (wr == VK_ERROR_DEVICE_LOST) device_lost = true;
+            return false;
+        }
+        if (tv > last_present_waited_val) last_present_waited_val = tv;
+    }
+    PendingTapStaging work = std::move(ps);
+    ps = PendingTapStaging{};
+    const uint8_t* base = tap_staging_ring[slot].ptr;
+    if (!base || work.copies.empty()) return true;
+
+    struct LazyDepth {
+        uint32_t rp_idx = 0u, w = 0u, h = 0u;
+        VkFormat fmt = VK_FORMAT_UNDEFINED;
+        const uint8_t* src = nullptr;
+        size_t bytes = 0u;
+        std::shared_ptr<void> slot_guard;
+        std::once_flag once;
+        std::vector<float> data;
+        bool ok = false;
+        const float* get() {
+            std::call_once(once, [&]() {
+                ok = tap_convert_depth_to_f32_impl(src, bytes, fmt, w, h, data);
+                slot_guard.reset();
+            });
+            return ok ? data.data() : nullptr;
+        }
+    };
+    std::unordered_map<uint32_t, std::shared_ptr<LazyDepth>> rp_depths;
+    if (work.export_previews) {
+        for (const auto& cr : work.copies) {
+            if (cr.att_idx == SM_REPLAY_TAP_ATT_DEPTH) {
+                auto ld = std::make_shared<LazyDepth>();
+                ld->rp_idx = cr.rp_idx; ld->w = cr.w; ld->h = cr.h; ld->fmt = cr.fmt;
+                ld->src = base + cr.staging_off; ld->bytes = (size_t)cr.bytes;
+                ld->slot_guard = acquire_staging_slot_guard(slot);
+                rp_depths[cr.rp_idx] = std::move(ld);
+            }
+        }
+    }
+    auto find_lazy_depth = [&](uint32_t rp_idx, uint32_t cw, uint32_t ch) -> std::shared_ptr<LazyDepth> {
+        auto dit = rp_depths.find(rp_idx);
+        if (dit != rp_depths.end() && dit->second->w == cw && dit->second->h == ch) return dit->second;
+        for (const auto& kv : rp_depths) {
+            if (kv.second->w == cw && kv.second->h == ch) return kv.second;
+        }
+        return nullptr;
+    };
+    const uint64_t fid = work.fid;
+    auto enqueue_direct_bin = [&](std::string bpath, const TapCopyRec& cr) {
+        SmReplayTapFileHeader hdr{SM_REPLAY_TAP_MAGIC, fid, cr.rp_idx, cr.att_idx,
+                                  cr.w, cr.h, (uint32_t)cr.fmt, cr.bpp};
+        const uint8_t* ptr = base + cr.staging_off;
+        const size_t nbytes = (size_t)cr.bytes;
+        std::shared_ptr<void> guard = acquire_staging_slot_guard(slot);
+        tap_writer.enqueue_custom(bpath, 4096u, [this, bpath, hdr, ptr, nbytes, guard = std::move(guard)](
+                                      std::string& err, uint64_t& out_b) mutable -> bool {
+            const bool ok = smrast::tap::write_file_atomic(
+                bpath,
+                reinterpret_cast<const uint8_t*>(&hdr), sizeof(hdr),
+                ptr, nbytes,
+                tap_writer.next_seq(), err);
+            guard.reset();
+            if (ok) out_b = sizeof(hdr) + nbytes;
+            return ok;
+        });
+    };
+    auto enqueue_direct_preview = [&](std::string ppath, const TapCopyRec& cr, std::shared_ptr<LazyDepth> ld) {
+        if (!sm_replay_tap_preview_format_supported((uint32_t)cr.fmt, cr.att_idx)) return;
+        const uint8_t* ptr = base + cr.staging_off;
+        const size_t nbytes = (size_t)cr.bytes;
+        const uint32_t cw = cr.w, ch = cr.h, cfmt = (uint32_t)cr.fmt, catt = cr.att_idx;
+        std::shared_ptr<void> guard = acquire_staging_slot_guard(slot);
+        const size_t acct = (size_t)cw * (size_t)ch * 3u;
+        tap_writer.enqueue_custom(ppath, acct, [ppath, cw, ch, cfmt, catt, ptr, nbytes, ld, guard = std::move(guard)](
+                                      std::string& err, uint64_t& out_b) mutable -> bool {
+            const float* dm = ld ? ld->get() : nullptr;
+            const bool ok = sm_replay_tap_write_preview_ppm(ppath, cw, ch, cfmt, catt, ptr, nbytes, dm);
+            ld.reset();
+            guard.reset();
+            if (!ok) {
+                err = "sm_replay_tap_write_preview_ppm(" + ppath + ") failed";
+                return false;
+            }
+            out_b = (uint64_t)cw * (uint64_t)ch * 3ull + 16ull;
+            return true;
+        });
+    };
+    for (const auto& cr : work.copies) {
+        char bpath[512];
+        snprintf(bpath, sizeof(bpath), "%s/f%06llu_rp%03u_%s_fmt%u.bin",
+                 work.tap_dir.c_str(), (unsigned long long)fid, cr.rp_idx, cr.tag.c_str(), (unsigned)cr.fmt);
+        enqueue_direct_bin(bpath, cr);
+        if (work.export_previews) {
+            char ppath[512];
+            snprintf(ppath, sizeof(ppath), "%s/f%06llu_rp%03u_%s.ppm",
+                     work.tap_dir.c_str(), (unsigned long long)fid, cr.rp_idx, cr.tag.c_str());
+            auto ld = (cr.att_idx < SM_REPLAY_TAP_MAX_MRT) ? find_lazy_depth(cr.rp_idx, cr.w, cr.h) : nullptr;
+            enqueue_direct_preview(ppath, cr, std::move(ld));
+        }
+    }
+    if (work.has_normal_copy) {
+        const auto& cr = work.normal_copy;
+        char npath[512];
+        snprintf(npath, sizeof(npath), "%s/f%06llu_gbuf_normal_fmt%u.bin",
+                 work.tap_dir.c_str(), (unsigned long long)fid, (unsigned)cr.fmt);
+        enqueue_direct_bin(npath, cr);
+        if (work.export_previews) {
+            snprintf(npath, sizeof(npath), "%s/f%06llu_gbuf_normal.ppm",
+                     work.tap_dir.c_str(), (unsigned long long)fid);
+            enqueue_direct_preview(npath, cr, find_lazy_depth(cr.rp_idx, cr.w, cr.h));
+        }
+    }
+    return true;
 }
 
 bool VkReplayEngine::tap_run_id_pass_and_roi(const std::string& tap_dir, std::vector<uint32_t>* opt_out_draw_ids) {
@@ -1470,7 +1769,11 @@ bool VkReplayEngine::tap_run_id_pass_and_roi(const std::string& tap_dir, std::ve
             ind_cursor = (ind_cursor + need_bytes + 15ull) & ~15ull;
         }
     }
-    if (!ensure_readback(ind_cursor)) return false;
+    if (!rotate_readback_slot() || !ensure_readback(ind_cursor)) {
+        if (DestroyCommandPool) DestroyCommandPool(dev, id_pool, nullptr);
+        return false;
+    }
+    const uint32_t id_rb_slot = rb_ring_idx;
 
     tap_frame.reset_pass(TapPassMode::ID_PASS);
     size_t ci = 0;
@@ -1541,7 +1844,8 @@ bool VkReplayEngine::tap_run_id_pass_and_roi(const std::string& tap_dir, std::ve
         if (id_fence && DestroyFence) DestroyFence(dev, id_fence, nullptr);
         if (DestroyCommandPool) DestroyCommandPool(dev, id_pool, nullptr);
     } else {
-        return false; // Quarantine id_fence/id_pool if GPU may still execute them (N01).
+        pending_tap_epochs[id_rb_slot].state = smrast::tap::TapEpochState::FaultedLeaked;
+        return false; // Quarantine id_fence/id_pool/rb_ring slot if GPU may still execute them (N01).
     }
 
     // Decode live GPU indirect draw commands into hardware-invariant geometry signature (ind_geo_key).
@@ -1576,6 +1880,160 @@ bool VkReplayEngine::tap_run_id_pass_and_roi(const std::string& tap_dir, std::ve
     }
 
     const size_t px_cnt = (size_t)tap_id_w * (size_t)tap_id_h;
+    const bool has_locked_keys = !tap_cfg.skip_draws.empty() || !tap_cfg.skip_fs.empty() || !tap_cfg.skip_vs.empty() ||
+                                 !tap_cfg.skip_vb0.empty() || !tap_cfg.skip_ib.empty() || !tap_cfg.skip_ind.empty();
+    const bool can_offload_id = (opt_out_draw_ids == nullptr) &&
+                                (tap_cfg.mask_only || (!tap_cfg.dual_hide_enabled && !tap_cfg.hide_continuous));
+    if (can_offload_id) {
+        char bpath[512];
+        snprintf(bpath, sizeof(bpath), "%s/f%06llu_rp%03u_gbuf_drawid_fmt98.bin",
+                 tap_dir.c_str(), (unsigned long long)tap_frame.fid, tap_frame.id_target_rp);
+        std::string drawid_path(bpath);
+        const uint64_t fid = tap_frame.fid;
+        const uint32_t id_rp = tap_frame.id_target_rp;
+        const uint32_t pw = tap_id_w, ph = tap_id_h;
+        const uint8_t* id_rgba_ptr = rb_ring[id_rb_slot].ptr;
+        std::shared_ptr<void> rb_guard = acquire_rb_slot_guard(id_rb_slot);
+        const bool exp_prev = tap_cfg.export_previews;
+        const bool auto_roi = tap_cfg.auto_roi_enabled;
+        const bool hide_prop = tap_cfg.hide_propagate_mesh;
+        const uint32_t rx0 = tap_cfg.roi_x0, ry0 = tap_cfg.roi_y0, rx1 = tap_cfg.roi_x1, ry1 = tap_cfg.roi_y1;
+        const float rmin_z = tap_cfg.roi_min_z;
+        const uint32_t rmin_px = tap_cfg.roi_min_px, rmin_pct = tap_cfg.roi_min_pct;
+        const uint8_t* depth_src = nullptr;
+        size_t depth_bytes = 0u;
+        VkFormat depth_fmt = VK_FORMAT_UNDEFINED;
+        std::shared_ptr<void> stg_guard;
+        if (auto_roi && tap_frame.id_depth_copy_idx < tap_frame.copies.size() && tap_staging_ptr) {
+            const auto& dc = tap_frame.copies[tap_frame.id_depth_copy_idx];
+            if (dc.w == pw && dc.h == ph) {
+                tap_staging_dirty = true;
+                stg_guard = acquire_staging_slot_guard(tap_staging_idx);
+                depth_src = tap_staging_ptr + dc.staging_off;
+                depth_bytes = (size_t)dc.bytes;
+                depth_fmt = dc.fmt;
+            }
+        }
+        std::shared_ptr<std::vector<SmReplayTapDrawMeta>> draws_copy;
+        if (exp_prev || has_locked_keys || (auto_roi && hide_prop)) {
+            draws_copy = std::make_shared<std::vector<SmReplayTapDrawMeta>>(tap_frame.draws);
+        }
+        std::shared_ptr<SmReplayTapConfig> cfg_copy;
+        if (has_locked_keys) cfg_copy = std::make_shared<SmReplayTapConfig>(tap_cfg);
+        const size_t acct = px_cnt * sizeof(uint32_t) + (exp_prev ? px_cnt * 3u : 0u);
+        tap_writer.enqueue_custom_task(
+            drawid_path, acct,
+            [this, drawid_path, tap_dir, fid, id_rp, pw, ph, px_cnt, id_rgba_ptr,
+             rb_guard = std::move(rb_guard), stg_guard = std::move(stg_guard),
+             depth_src, depth_bytes, depth_fmt, exp_prev, auto_roi, has_locked_keys, hide_prop,
+             rx0, ry0, rx1, ry1, rmin_z, rmin_px, rmin_pct, draws_copy, cfg_copy](
+                uint32_t, std::string& err, uint64_t& files_out, uint64_t& bytes_out) mutable -> bool {
+                std::vector<uint32_t> draw_ids(px_cnt);
+                sm_replay_tap_unpack_id_rgba8(id_rgba_ptr, px_cnt, draw_ids.data());
+                rb_guard.reset();
+
+                SmReplayTapFileHeader dhdr{SM_REPLAY_TAP_MAGIC, fid, id_rp,
+                    SM_REPLAY_TAP_ATT_DRAWID, pw, ph, (uint32_t)VK_FORMAT_R32_UINT, 4u};
+                if (!smrast::tap::write_file_atomic(
+                        drawid_path,
+                        reinterpret_cast<const uint8_t*>(&dhdr), sizeof(dhdr),
+                        reinterpret_cast<const uint8_t*>(draw_ids.data()), px_cnt * sizeof(uint32_t),
+                        tap_writer.next_seq(), err)) {
+                    stg_guard.reset();
+                    return false;
+                }
+                files_out += 1u;
+                bytes_out += sizeof(dhdr) + px_cnt * sizeof(uint32_t);
+                if (exp_prev) {
+                    char ppath[512];
+                    snprintf(ppath, sizeof(ppath), "%s/f%06llu_rp%03u_gbuf_drawid.ppm",
+                             tap_dir.c_str(), (unsigned long long)fid, id_rp);
+                    if (!sm_replay_tap_write_stable_id_ppm(ppath, pw, ph, draw_ids.data(), *draws_copy)) {
+                        stg_guard.reset();
+                        err = std::string("sm_replay_tap_write_stable_id_ppm(") + ppath + ") failed";
+                        return false;
+                    }
+                    files_out += 1u;
+                    bytes_out += (uint64_t)pw * (uint64_t)ph * 3ull + 16ull;
+                }
+
+                auto write_mask = [&](const std::vector<uint8_t>& mask_u8) -> bool {
+                    if (mask_u8.size() != px_cnt) return true;
+                    char mpath[512];
+                    snprintf(mpath, sizeof(mpath), "%s/f%06llu_player_mask.bin", tap_dir.c_str(), (unsigned long long)fid);
+                    SmReplayTapFileHeader mhdr{SM_REPLAY_TAP_MAGIC, fid, id_rp,
+                        SM_REPLAY_TAP_ATT_MASK, pw, ph, (uint32_t)VK_FORMAT_R8_UNORM, 1u};
+                    if (!smrast::tap::write_file_atomic(
+                            mpath,
+                            reinterpret_cast<const uint8_t*>(&mhdr), sizeof(mhdr),
+                            mask_u8.data(), mask_u8.size(),
+                            tap_writer.next_seq(), err)) {
+                        return false;
+                    }
+                    files_out += 1u;
+                    bytes_out += sizeof(mhdr) + mask_u8.size();
+                    if (exp_prev) {
+                        snprintf(mpath, sizeof(mpath), "%s/f%06llu_player_mask.ppm", tap_dir.c_str(), (unsigned long long)fid);
+                        if (!sm_replay_tap_write_preview_ppm(mpath, pw, ph, (uint32_t)VK_FORMAT_R8_UNORM,
+                                                             SM_REPLAY_TAP_ATT_MASK, mask_u8.data(), mask_u8.size())) {
+                            err = std::string("sm_replay_tap_write_preview_ppm(") + mpath + ") failed";
+                            return false;
+                        }
+                        files_out += 1u;
+                        bytes_out += (uint64_t)pw * (uint64_t)ph * 3ull + 16ull;
+                    }
+                    return true;
+                };
+
+                if (auto_roi) {
+                    std::unique_ptr<float[]> depth_f32;
+                    const float* depth_ptr = nullptr;
+                    if (depth_src) {
+                        depth_f32.reset(new float[px_cnt]);
+                        if (tap_convert_depth_roi_to_f32(depth_src, depth_bytes, depth_fmt, pw, ph,
+                                                         rx0, ry0, rx1, ry1, depth_f32.get())) {
+                            depth_ptr = depth_f32.get();
+                        }
+                    }
+                    stg_guard.reset();
+                    std::unordered_set<uint32_t> local_skip_draws;
+                    std::vector<uint8_t> mask_u8;
+                    SmReplayTapAutoRoiResult rr = sm_replay_tap_auto_roi_select(
+                        draw_ids.data(), depth_ptr, pw, ph, rx0, ry0, rx1, ry1,
+                        rmin_z, rmin_px, rmin_pct, local_skip_draws, &mask_u8);
+                    std::unordered_set<uint64_t> pvb, pib, pind;
+                    if (hide_prop && !local_skip_draws.empty() && draws_copy) {
+                        for (const auto& dm : *draws_copy) {
+                            if (local_skip_draws.count(dm.draw_id)) {
+                                if (dm.indexed >= 2u) { if (dm.ind_key) pind.insert(dm.ind_key); }
+                                else if (dm.ib_key) pib.insert(dm.ib_key);
+                                else if (dm.vb0_key) pvb.insert(dm.vb0_key);
+                            }
+                        }
+                    }
+                    if (!write_mask(mask_u8)) return false;
+                    printf("[smrast_replay --tap] Auto-ROI f%06llu (rp=%u, roi=%u,%u-%u,%u min_z=%.4f): selected=%zu draws (%zu px, prop_vb=%zu prop_ib=%zu prop_ind=%zu)\n",
+                           (unsigned long long)fid, id_rp, rx0, ry0, rx1, ry1, rmin_z,
+                           rr.selected_draws, rr.selected_pixels, pvb.size(), pib.size(), pind.size());
+                    fflush(stdout);
+                } else {
+                    stg_guard.reset();
+                    if (has_locked_keys && draws_copy && cfg_copy) {
+                        std::vector<uint8_t> mask_u8;
+                        size_t sel_draws = 0u, sel_px = 0u;
+                        sm_replay_tap_build_locked_mask(draw_ids.data(), px_cnt, *draws_copy, *cfg_copy,
+                                                        mask_u8, sel_draws, sel_px);
+                        if (!write_mask(mask_u8)) return false;
+                        printf("[smrast_replay --tap] Locked-Mask f%06llu (rp=%u): matched=%zu draws (%zu px)\n",
+                               (unsigned long long)fid, id_rp, sel_draws, sel_px);
+                        fflush(stdout);
+                    }
+                }
+                return true;
+            });
+        return true;
+    }
+
     std::vector<uint32_t> draw_ids(px_cnt, SM_REPLAY_TAP_NO_DRAW);
     sm_replay_tap_unpack_id_rgba8(rb_ptr, px_cnt, draw_ids.data());
     if (opt_out_draw_ids) {
@@ -1609,9 +2067,7 @@ bool VkReplayEngine::tap_run_id_pass_and_roi(const std::string& tap_dir, std::ve
         });
     }
 
-    // Run Auto-ROI foreground selection OR Locked-Key exact player mask generation
-    const bool has_locked_keys = !tap_cfg.skip_draws.empty() || !tap_cfg.skip_fs.empty() || !tap_cfg.skip_vs.empty() ||
-                                 !tap_cfg.skip_vb0.empty() || !tap_cfg.skip_ib.empty() || !tap_cfg.skip_ind.empty();
+    // Run Auto-ROI foreground selection OR Locked-Key exact player mask generation (synchronous Dual-Hide path)
     if (tap_cfg.auto_roi_enabled) {
         std::unique_ptr<float[]> depth_f32;
         const float* depth_ptr = nullptr;
@@ -1808,19 +2264,24 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
     const std::string tap_dir = tap_cfg.out_dir.empty() ? render_out : tap_cfg.out_dir;
     mkdir(tap_dir.c_str(), 0755);
     poll_completed_tap_epochs();
+    poll_completed_tap_staging();
 
-    // Because dump_present_ppm is pipelined asynchronously on MQ traces, explicitly wait for this frame's
-    // GPU work before touching tap_staging_ptr or launching dependent ID/Hide/7MRT passes.
+    // Because dump_present_ppm and tap_staging_ring are pipelined asynchronously on MQ traces,
+    // wait on the main thread ONLY when launching dependent ID/Hide/7MRT passes, reading ind_ib_copies,
+    // or when no present timeline ticket exists to track tap_frame.copies asynchronously.
+    bool frame_gpu_done = (!seen_mq || schedule_single_queue);
+    const bool have_present_ticket = (seen_mq && !schedule_single_queue && WaitSemaphores && upload_sem &&
+                                      last_present_fid == fid && last_present_sem_val > 0ull);
     if (seen_mq && !schedule_single_queue) {
         const bool need_frame_gpu_done =
-            !tap_frame.copies.empty() ||
+            (!tap_frame.copies.empty() && !have_present_ticket) ||
             tap_cfg.id_pass_enabled ||
             tap_cfg.auto_roi_enabled ||
             tap_cfg.dual_hide_enabled ||
             (tap_cfg.asset_mrt_enabled && !tap_frame.ind_ib_copies.empty()) ||
             (tap_frame.inline_has_7mrt && !tap_frame.inline_7mrt_shadow_done);
         if (need_frame_gpu_done) {
-            if (WaitSemaphores && upload_sem && last_present_fid == fid && last_present_sem_val > 0ull) {
+            if (have_present_ticket) {
                 if (last_present_sem_val > last_present_waited_val) {
                     uint64_t tv = last_present_sem_val;
                     VkSemaphoreWaitInfo swi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &upload_sem, &tv};
@@ -1837,6 +2298,7 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
             } else if (wait_resolved_mq_lanes() != VK_SUCCESS) {
                 return;
             }
+            frame_gpu_done = true;
         }
     }
 
@@ -1848,74 +2310,21 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
             jpath, sm_replay_tap_format_pass_map_json(fid, tap_frame.rps, tap_frame.copies.size(), (size_t)tap_frame.staging_cursor));
     }
 
-    // 2. Write Pass-1 staged GBuffer & Pre-UI planes (.bin + optional .ppm preview) via AsyncTapWriter.
-    // Decode depth-to-f32 only when previews are enabled (Step 3 decodes id_depth_copy_idx on demand).
-    std::unordered_map<uint32_t, std::shared_ptr<const std::vector<float>>> rp_depths;
-    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> rp_depth_dims;
+    // 2. Write Pass-1 staged GBuffer & Pre-UI planes (.bin + optional .ppm preview) directly from tap_staging_ring
+    // via AsyncTapWriter workers (zero main-thread memcpy; GPU-gated asynchronously via PendingTapStaging).
     if (tap_staging_ptr && !tap_frame.copies.empty()) {
-        if (tap_cfg.export_previews) {
-            for (const auto& cr : tap_frame.copies) {
-                if (cr.att_idx == SM_REPLAY_TAP_ATT_DEPTH) {
-                    auto df = std::make_shared<std::vector<float>>();
-                    if (tap_convert_depth_to_f32(tap_staging_ptr + cr.staging_off, cr.bytes, cr.fmt, cr.w, cr.h, *df)) {
-                        rp_depths[cr.rp_idx] = std::move(df);
-                        rp_depth_dims[cr.rp_idx] = {cr.w, cr.h};
-                    }
-                }
-            }
-        }
-        auto find_depth_mask = [&](uint32_t rp_idx, uint32_t cw, uint32_t ch) -> std::shared_ptr<const std::vector<float>> {
-            auto dit = rp_depths.find(rp_idx);
-            auto dimit = rp_depth_dims.find(rp_idx);
-            if (dit != rp_depths.end() && dimit != rp_depth_dims.end() &&
-                dimit->second.first == cw && dimit->second.second == ch) {
-                return dit->second;
-            }
-            for (const auto& kv : rp_depth_dims) {
-                if (kv.second.first == cw && kv.second.second == ch) {
-                    return rp_depths[kv.first];
-                }
-            }
-            return nullptr;
-        };
-        auto enqueue_preview = [&](std::string ppath, uint32_t cw, uint32_t ch, uint32_t cfmt, uint32_t catt,
-                                   const uint8_t* ptr, size_t bytes, std::shared_ptr<const std::vector<float>> dm) {
-            if (!sm_replay_tap_preview_format_supported(cfmt, catt)) return;
-            auto raw_copy = std::make_shared<std::vector<uint8_t>>(ptr, ptr + bytes);
-            const size_t acct = bytes + (dm ? dm->size() * sizeof(float) : 0u);
-            tap_writer.enqueue_custom(ppath, acct, [ppath, cw, ch, cfmt, catt, raw_copy, dm](std::string& err, uint64_t& out_b) -> bool {
-                if (!sm_replay_tap_write_preview_ppm(ppath, cw, ch, cfmt, catt, raw_copy->data(), raw_copy->size(),
-                                                     dm ? dm->data() : nullptr)) {
-                    err = "sm_replay_tap_write_preview_ppm(" + ppath + ") failed";
-                    return false;
-                }
-                out_b = (uint64_t)cw * (uint64_t)ch * 3ull + 16ull;
-                return true;
-            });
-        };
         struct GbufRpSummary { uint32_t w = 0u, h = 0u, color_cnt = 0u; uint32_t fmts[SM_REPLAY_TAP_MAX_MRT]{}; };
         std::unordered_map<uint32_t, GbufRpSummary> gbuf_rp_info;
         for (const auto& cr : tap_frame.copies) {
-            const uint8_t* ptr = tap_staging_ptr + cr.staging_off;
-            char bpath[512];
-            snprintf(bpath, sizeof(bpath), "%s/f%06llu_rp%03u_%s_fmt%u.bin",
-                     tap_dir.c_str(), (unsigned long long)fid, cr.rp_idx, cr.tag.c_str(), (unsigned)cr.fmt);
-            smrast::tap::emit_tap_raw_plane(tap_writer, bpath, fid, cr.rp_idx, cr.att_idx,
-                                            cr.w, cr.h, (uint32_t)cr.fmt, cr.bpp, ptr, (size_t)cr.bytes);
             if (cr.att_idx < SM_REPLAY_TAP_MAX_MRT) {
                 auto& gs = gbuf_rp_info[cr.rp_idx];
                 gs.w = cr.w; gs.h = cr.h;
                 if (cr.att_idx + 1u > gs.color_cnt) gs.color_cnt = cr.att_idx + 1u;
                 gs.fmts[cr.att_idx] = (uint32_t)cr.fmt;
             }
-            if (tap_cfg.export_previews) {
-                char ppath[512];
-                snprintf(ppath, sizeof(ppath), "%s/f%06llu_rp%03u_%s.ppm",
-                         tap_dir.c_str(), (unsigned long long)fid, cr.rp_idx, cr.tag.c_str());
-                auto dm = (cr.att_idx < SM_REPLAY_TAP_MAX_MRT) ? find_depth_mask(cr.rp_idx, cr.w, cr.h) : nullptr;
-                enqueue_preview(ppath, cr.w, cr.h, (uint32_t)cr.fmt, cr.att_idx, ptr, (size_t)cr.bytes, std::move(dm));
-            }
         }
+        bool has_normal_copy = false;
+        TapCopyRec normal_copy{};
         uint32_t primary_gbuf_rp = UINT32_MAX;
         uint32_t primary_gbuf_w = 0u, primary_gbuf_h = 0u, gbuf_color_cnt = 0u;
         uint32_t gbuf_color_fmts[SM_REPLAY_TAP_MAX_MRT]{};
@@ -1983,21 +2392,29 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
             if (best_norm_att >= 0) {
                 for (const auto& cr : tap_frame.copies) {
                     if (cr.rp_idx == primary_gbuf_rp && (int32_t)cr.att_idx == best_norm_att) {
-                        const uint8_t* ptr = tap_staging_ptr + cr.staging_off;
-                        char npath[512];
-                        snprintf(npath, sizeof(npath), "%s/f%06llu_gbuf_normal_fmt%u.bin",
-                                 tap_dir.c_str(), (unsigned long long)fid, (unsigned)cr.fmt);
-                        smrast::tap::emit_tap_raw_plane(tap_writer, npath, fid, cr.rp_idx, cr.att_idx,
-                                                        cr.w, cr.h, (uint32_t)cr.fmt, cr.bpp, ptr, (size_t)cr.bytes);
-                        if (tap_cfg.export_previews) {
-                            snprintf(npath, sizeof(npath), "%s/f%06llu_gbuf_normal.ppm", tap_dir.c_str(), (unsigned long long)fid);
-                            enqueue_preview(npath, cr.w, cr.h, (uint32_t)cr.fmt, cr.att_idx, ptr, (size_t)cr.bytes,
-                                            find_depth_mask(cr.rp_idx, cr.w, cr.h));
-                        }
+                        has_normal_copy = true;
+                        normal_copy = cr;
                         break;
                     }
                 }
             }
+        }
+        const uint32_t stg_slot = tap_staging_idx;
+        PendingTapStaging& ps = tap_staging_pending[stg_slot];
+        ps = PendingTapStaging{};
+        ps.pending = true;
+        ps.fid = fid;
+        ps.wait_sem_val = (frame_gpu_done || !have_present_ticket) ? 0ull : last_present_sem_val;
+        ps.export_previews = tap_cfg.export_previews;
+        ps.tap_dir = tap_dir;
+        ps.copies = tap_frame.copies;
+        ps.has_normal_copy = has_normal_copy;
+        ps.normal_copy = std::move(normal_copy);
+        tap_staging_dirty = true;
+        if (frame_gpu_done || ps.wait_sem_val <= last_present_waited_val) {
+            (void)harvest_pending_tap_staging(stg_slot);
+        } else {
+            poll_completed_tap_staging();
         }
     }
 

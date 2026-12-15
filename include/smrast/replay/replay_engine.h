@@ -365,6 +365,9 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     mutable std::mutex tap_slot_mtx_;
     std::condition_variable tap_slot_cv_;
     uint32_t rb_refs[kTapRbSlots]{};
+    static constexpr uint32_t kTapStagingSlots = 12u;
+    uint32_t active_tap_staging_slots = kTapStagingSlots;
+    uint32_t staging_refs[kTapStagingSlots]{};
     static constexpr uint32_t kPresentRbSlots = 6u;
     ReadbackSlot present_rb_ring[kPresentRbSlots]{}; // dedicated present PPM ring (isolated from asset Tap ring; N01)
     struct PendingPresentReadback {
@@ -605,6 +608,10 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     uint64_t stat_asset_tex_hashed = 0, stat_asset_tex_hits = 0;
     uint64_t stat_asset_ib_hashed = 0, stat_asset_ib_hits = 0;
     enum class TapPassMode : uint8_t { OFF = 0, NORMAL = 1, ID_PASS = 2, HIDE = 3 };
+    ReadbackSlot tap_staging_ring[kTapStagingSlots]{};
+    uint32_t tap_staging_idx = 0u;
+    bool tap_staging_dirty = false;
+    // Aliases to the currently active tap_staging_ring[tap_staging_idx] slot.
     VkBuffer tap_staging_buf = VK_NULL_HANDLE;
     VkDeviceMemory tap_staging_mem = VK_NULL_HANDLE;
     uint8_t* tap_staging_ptr = nullptr;
@@ -765,6 +772,18 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         uint64_t staging_off = 0;
         uint64_t bytes = 0;
     };
+    struct PendingTapStaging {
+        bool pending = false;
+        bool faulted = false;
+        uint64_t fid = 0ull;
+        uint64_t wait_sem_val = 0ull;
+        bool export_previews = false;
+        std::string tap_dir;
+        std::vector<TapCopyRec> copies;
+        bool has_normal_copy = false;
+        TapCopyRec normal_copy{};
+    };
+    PendingTapStaging tap_staging_pending[kTapStagingSlots]{};
     struct TapSubmitRec {
         std::vector<std::shared_ptr<const std::vector<uint8_t>>> cbs;
     };
@@ -1432,6 +1451,12 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     std::shared_ptr<void> acquire_rb_slot_guard(uint32_t slot);
     void wait_rb_slot_cpu_idle(uint32_t slot);
     void poll_completed_tap_epochs();
+
+    std::shared_ptr<void> acquire_staging_slot_guard(uint32_t slot);
+    void wait_staging_slot_cpu_idle(uint32_t slot);
+    bool rotate_tap_staging_slot();
+    bool harvest_pending_tap_staging(uint32_t slot);
+    void poll_completed_tap_staging();
 
     bool harvest_pending_tap_epoch(uint32_t slot, bool async_offload = true);
 
