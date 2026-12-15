@@ -452,11 +452,18 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdCopyBuffer(VkCommandBuffer cb, VkBuffer s, VkBu
     }
     // Opt 29.1: Hopper Native Vectorized BDA Compute Buffer Copy — executes small/medium buffer copies
     // directly on Hopper SMs (100% L2-hot, ZERO GR<->CE Copy-Engine round-trips & L2 flushes, 100% bit-exact!).
-    if (n >= 1u && n <= 8u && r != nullptr &&
+    static const bool kNoBdaCopyBatch = (getenv("SMRAST_NO_BDA_COPY_BATCH") != nullptr && atoi(getenv("SMRAST_NO_BDA_COPY_BATCH")) != 0);
+    const bool bda_batch_ready = (!kNoBdaCopyBatch && scb->dev->hopper.ready && scb->dev->hopper.fn_bda_copy_batch != VK_NULL_HANDLE &&
+                                  scb->dev->rast.copy_desc_ptr != nullptr && scb->dev->rast.copy_desc_bda != 0ULL && scb->dev->hopper.use_tma_copy);
+    const uint32_t max_bda_n = bda_batch_ready ? 4096u : 8u;
+    if (n >= 1u && n <= max_bda_n && r != nullptr &&
         sb && db && sb->bda_addr != 0ULL && db->bda_addr != 0ULL &&
-        (sb != db || n == 1u) && scb->dev->hopper.ready && scb->dev->hopper.fn_bda_copy_buf) {
+        (sb != db || n == 1u) && scb->dev->hopper.ready && scb->dev->hopper.fn_bda_copy_buf && scb->dev->hopper.use_tma_copy) {
         bool can_bda_cpy = true;
+        bool sorted_disjoint = true;
+        uint64_t prev_end = 0ULL;
         uint64_t tot_cpy = 0ULL;
+        uint32_t big_cnt = 0u;
         for (uint32_t k = 0; k < n; ++k) {
             if (r[k].size == 0ULL || r[k].size > 1048576ULL ||
                 r[k].srcOffset > sb->size || r[k].size > sb->size - r[k].srcOffset ||
@@ -468,31 +475,74 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdCopyBuffer(VkCommandBuffer cb, VkBuffer s, VkBu
                 const uint64_t d0 = r[k].dstOffset, d1 = d0 + r[k].size;
                 if (!(s1 <= d0 || d1 <= s0)) { can_bda_cpy = false; break; }
             }
+            if (k > 0u && r[k].dstOffset < prev_end) sorted_disjoint = false;
+            prev_end = r[k].dstOffset + r[k].size;
             tot_cpy += r[k].size;
+            if (r[k].size > 65536ULL) big_cnt++;
         }
-        if (can_bda_cpy && n > 1u) {
-            for (uint32_t i = 0; i < n && can_bda_cpy; ++i) {
-                const uint64_t a0 = r[i].dstOffset, a1 = a0 + r[i].size;
-                for (uint32_t j = i + 1u; j < n; ++j) {
-                    const uint64_t b0 = r[j].dstOffset, b1 = b0 + r[j].size;
-                    if (!(a1 <= b0 || b1 <= a0)) { can_bda_cpy = false; break; }
+        const uint64_t max_tot = bda_batch_ready ? 16777216ULL : 2097152ULL;
+        if (can_bda_cpy && tot_cpy <= max_tot && n > 1u && !sorted_disjoint) {
+            if (n <= 16u) {
+                for (uint32_t i = 0; i < n && can_bda_cpy; ++i) {
+                    const uint64_t a0 = r[i].dstOffset, a1 = a0 + r[i].size;
+                    for (uint32_t j = i + 1u; j < n; ++j) {
+                        const uint64_t b0 = r[j].dstOffset, b1 = b0 + r[j].size;
+                        if (!(a1 <= b0 || b1 <= a0)) { can_bda_cpy = false; break; }
+                    }
+                }
+            } else {
+                thread_local std::vector<std::pair<uint64_t, uint64_t>> spans;
+                spans.resize(n);
+                for (uint32_t i = 0; i < n; ++i) spans[i] = {r[i].dstOffset, r[i].dstOffset + r[i].size};
+                std::sort(spans.begin(), spans.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+                for (uint32_t i = 1u; i < n; ++i) {
+                    if (spans[i].first < spans[i - 1u].second) { can_bda_cpy = false; break; }
                 }
             }
         }
-        if (can_bda_cpy && tot_cpy <= 2097152ULL) {
+        if (can_bda_cpy && tot_cpy <= max_tot) {
             if (scb->barriers.bda_copy_need_bar || scb->barriers.xfer_for(smrast::icd::kStageCompute)) {
                 emit_compute_ready_barrier(scb);
                 scb->barriers.bda_copy_need_bar = false;
             }
+            bool dispatched = false;
             {
                 SmXrayGpuScope _xg_cb(scb, 6, "CopyBufBDA(n=%u b=%llu)", n, (unsigned long long)tot_cpy);
-                for (uint32_t k = 0; k < n; ++k) {
-                    sm_hopper_try_bda_copy_buf(scb, sb->bda_addr + r[k].srcOffset, db->bda_addr + r[k].dstOffset, r[k].size);
+                const uint32_t small_cnt = n - big_cnt;
+                if (bda_batch_ready && small_cnt >= 2u) {
+                    if (big_cnt == 0u) {
+                        dispatched = sm_hopper_try_bda_copy_batch(scb, sb->bda_addr, db->bda_addr, r, n);
+                    } else {
+                        thread_local std::vector<VkBufferCopy> small_r;
+                        small_r.clear();
+                        small_r.reserve(small_cnt);
+                        for (uint32_t k = 0; k < n; ++k) {
+                            if (r[k].size <= 65536ULL) small_r.push_back(r[k]);
+                        }
+                        if (sm_hopper_try_bda_copy_batch(scb, sb->bda_addr, db->bda_addr, small_r.data(), (uint32_t)small_r.size())) {
+                            dispatched = true;
+                            for (uint32_t k = 0; k < n; ++k) {
+                                if (r[k].size > 65536ULL) {
+                                    sm_hopper_try_bda_copy_buf(scb, sb->bda_addr + r[k].srcOffset, db->bda_addr + r[k].dstOffset, r[k].size);
+                                }
+                            }
+                        }
+                    }
+                } else if (n <= 8u) {
+                    dispatched = true;
+                    for (uint32_t k = 0; k < n; ++k) {
+                        if (!sm_hopper_try_bda_copy_buf(scb, sb->bda_addr + r[k].srcOffset, db->bda_addr + r[k].dstOffset, r[k].size)) {
+                            dispatched = false;
+                            break;
+                        }
+                    }
                 }
             }
-            scb->barriers.mark_comp_emulated_xfer();
-            scb->comp_state_dirty = true;
-            return;
+            if (dispatched) {
+                scb->barriers.mark_comp_emulated_xfer();
+                scb->comp_state_dirty = true;
+                return;
+            }
         }
     }
     sm_flush_deferred_bar_for_xfer(scb);

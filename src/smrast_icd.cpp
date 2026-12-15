@@ -242,6 +242,7 @@ static void sm_rings_apply_watermark(SmDevice* dev, const smrast::icd::RingWater
     dev->rast.batch_meta_ring.retire_up_to(wm.batch_meta);
     dev->rast.mega_meta_ring.retire_up_to(wm.mega_meta);
     dev->rast.xfb_meta_ring.retire_up_to(wm.xfb_meta);
+    dev->rast.copy_desc_ring.retire_up_to(wm.copy_desc);
 }
 
 static smrast::icd::RingWatermark sm_rings_snapshot(const SmDevice* dev) {
@@ -250,6 +251,7 @@ static smrast::icd::RingWatermark sm_rings_snapshot(const SmDevice* dev) {
     wm.batch_meta = dev->rast.batch_meta_ring.current_head();
     wm.mega_meta = dev->rast.mega_meta_ring.current_head();
     wm.xfb_meta = dev->rast.xfb_meta_ring.current_head();
+    wm.copy_desc = dev->rast.copy_desc_ring.current_head();
     return wm;
 }
 
@@ -328,6 +330,7 @@ void sm_rings_on_device_idle(SmDevice* dev) {
     dev->rast.batch_meta_ring.retire_all();
     dev->rast.mega_meta_ring.retire_all();
     dev->rast.xfb_meta_ring.retire_all();
+    dev->rast.copy_desc_ring.retire_all();
     dev->rast.ring_retire.clear();
 }
 
@@ -336,14 +339,16 @@ bool sm_rings_any_overflow(const SmDevice* dev) {
     return dev->rast.draw_ring.has_overflowed() ||
            dev->rast.batch_meta_ring.has_overflowed() ||
            dev->rast.mega_meta_ring.has_overflowed() ||
-           dev->rast.xfb_meta_ring.has_overflowed();
+           dev->rast.xfb_meta_ring.has_overflowed() ||
+           dev->rast.copy_desc_ring.has_overflowed();
 }
 
 void sm_rings_print_summary(const SmDevice* dev) {
     if (!dev) return;
-    const smrast::icd::MonotonicRing* rs[4] = {
+    const smrast::icd::MonotonicRing* rs[5] = {
         &dev->rast.draw_ring, &dev->rast.batch_meta_ring,
-        &dev->rast.mega_meta_ring, &dev->rast.xfb_meta_ring
+        &dev->rast.mega_meta_ring, &dev->rast.xfb_meta_ring,
+        &dev->rast.copy_desc_ring
     };
     fprintf(stderr, "[SmRast][RingSummary]");
     for (const auto* r : rs) {

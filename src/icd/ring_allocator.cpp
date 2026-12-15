@@ -123,6 +123,7 @@ void RingRetirementTracker::record(uint64_t queue_key, uint64_t fence_key,
                     it->wm.batch_meta = std::max(it->wm.batch_meta, wm.batch_meta);
                     it->wm.mega_meta = std::max(it->wm.mega_meta, wm.mega_meta);
                     it->wm.xfb_meta = std::max(it->wm.xfb_meta, wm.xfb_meta);
+                    it->wm.copy_desc = std::max(it->wm.copy_desc, wm.copy_desc);
                     return;
                 }
                 break;
@@ -142,6 +143,7 @@ void RingRetirementTracker::record(uint64_t queue_key, uint64_t fence_key,
                 it->wm.batch_meta = std::max(it->wm.batch_meta, wm.batch_meta);
                 it->wm.mega_meta = std::max(it->wm.mega_meta, wm.mega_meta);
                 it->wm.xfb_meta = std::max(it->wm.xfb_meta, wm.xfb_meta);
+                it->wm.copy_desc = std::max(it->wm.copy_desc, wm.copy_desc);
                 return;
             }
         }
@@ -164,6 +166,7 @@ bool RingRetirementTracker::drain_prefix_locked(RingWatermark& out_wm) {
         out_wm.batch_meta = std::max(out_wm.batch_meta, w.batch_meta);
         out_wm.mega_meta = std::max(out_wm.mega_meta, w.mega_meta);
         out_wm.xfb_meta = std::max(out_wm.xfb_meta, w.xfb_meta);
+        out_wm.copy_desc = std::max(out_wm.copy_desc, w.copy_desc);
         entries.pop_front();
         any = true;
     }

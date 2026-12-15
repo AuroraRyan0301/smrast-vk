@@ -681,6 +681,13 @@ static bool sm_init_raster_buffers(SmDevice* dev) {
             if (R.idx_snap_ptr) memset(R.idx_snap_ptr, 0, 64u * sizeof(uint32_t));
         }
     }
+    if (dev->has_bda) {
+        void* cd_p = nullptr;
+        if (create_buf(dev, (VkDeviceSize)SmRasterEngine::MAX_COPY_DESCS * sizeof(VkBufferCopy),
+                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hv, R.copy_desc_buf, R.copy_desc_mem, &cd_p, hv_rebar, &R.copy_desc_bda)) {
+            R.copy_desc_ptr = static_cast<VkBufferCopy*>(cd_p);
+        }
+    }
     // VS, GS, Tess & FS param buffers use STORAGE_BUFFER_BIT (zero UBO bank contention at set>=5 for vkd3d-proton!)
     if (!create_buf(dev, (VkDeviceSize)SmRasterEngine::MAX_DRAWS_IN_FLIGHT * sizeof(SmVsParamsUBO),
                     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hv, R.vs_ubo_buf, R.vs_ubo_mem, &R.vs_ubo_ptr, hv_rebar, &R.vs_ubo_bda)) return false;
@@ -978,6 +985,7 @@ bool sm_init_raster_engine(SmDevice* dev) {
     dev->rast.batch_meta_ring.init("batch_meta", SmRasterEngine::MAX_DRAWS_IN_FLIGHT, r_strict);
     dev->rast.mega_meta_ring.init("mega_meta", SmRasterEngine::MAX_DRAWS_IN_FLIGHT, r_strict);
     dev->rast.xfb_meta_ring.init("xfb_meta", SmRasterEngine::MAX_AUX_SLOTS, r_strict);
+    dev->rast.copy_desc_ring.init("copy_desc", SmRasterEngine::MAX_COPY_DESCS, r_strict);
     dev->rast.ring_retire.clear();
     std::string auto_shader_dir;
     const char* shader_dir = sm_config().shader_dir.empty() ? nullptr : sm_config().shader_dir.c_str();
@@ -1225,6 +1233,9 @@ void sm_destroy_raster_engine(SmDevice* dev) {
     if (R.idx_snap_buf)   { dev->fn.DestroyBuffer(dev->real_dev, R.idx_snap_buf, nullptr); R.idx_snap_buf = VK_NULL_HANDLE; }
     if (R.idx_snap_mem)   { dev->fn.FreeMemory(dev->real_dev, R.idx_snap_mem, nullptr); R.idx_snap_mem = VK_NULL_HANDLE; }
     R.idx_snap_ptr = nullptr; R.idx_snap_bda = 0;
+    if (R.copy_desc_buf)  { dev->fn.DestroyBuffer(dev->real_dev, R.copy_desc_buf, nullptr); R.copy_desc_buf = VK_NULL_HANDLE; }
+    if (R.copy_desc_mem)  { dev->fn.FreeMemory(dev->real_dev, R.copy_desc_mem, nullptr); R.copy_desc_mem = VK_NULL_HANDLE; }
+    R.copy_desc_ptr = nullptr; R.copy_desc_bda = 0;
     if (R.mega_ind_bda_buf) { dev->fn.DestroyBuffer(dev->real_dev, R.mega_ind_bda_buf, nullptr); R.mega_ind_bda_buf = VK_NULL_HANDLE; }
     if (R.mega_ind_bda_mem) { dev->fn.FreeMemory(dev->real_dev, R.mega_ind_bda_mem, nullptr); R.mega_ind_bda_mem = VK_NULL_HANDLE; }
     for (int f = 0; f < 6; ++f) {

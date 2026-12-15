@@ -147,6 +147,7 @@ struct RingWatermark {
     uint64_t batch_meta = 0ull;
     uint64_t mega_meta = 0ull;
     uint64_t xfb_meta = 0ull;
+    uint64_t copy_desc = 0ull;
 };
 
 // In-order retirement ledger supporting out-of-order queue/fence/timeline

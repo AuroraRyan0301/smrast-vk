@@ -579,7 +579,9 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit2(
             mod[i] = submits[i];
             if (submits[i].waitSemaphoreInfoCount > 0 && submits[i].pWaitSemaphoreInfos) {
                 wsems[i].assign(submits[i].pWaitSemaphoreInfos, submits[i].pWaitSemaphoreInfos + submits[i].waitSemaphoreInfoCount);
-                for (auto& ws : wsems[i]) ws.stageMask = sanitize_stage_mask2(ws.stageMask);
+                const bool widen_xfer = (q->dev->hopper.ready && q->dev->hopper.fn_bda_copy_buf != VK_NULL_HANDLE && q->dev->hopper.use_tma_copy);
+                constexpr VkPipelineStageFlags2 kXfer2 = VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+                for (auto& ws : wsems[i]) { ws.stageMask = sanitize_stage_mask2(ws.stageMask); if (widen_xfer && (ws.stageMask & kXfer2)) ws.stageMask |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT; }
                 mod[i].pWaitSemaphoreInfos = wsems[i].data();
             }
             if (submits[i].commandBufferInfoCount > 0 && submits[i].pCommandBufferInfos) {
@@ -589,7 +591,9 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit2(
             }
             if (submits[i].signalSemaphoreInfoCount > 0 && submits[i].pSignalSemaphoreInfos) {
                 ssems[i].assign(submits[i].pSignalSemaphoreInfos, submits[i].pSignalSemaphoreInfos + submits[i].signalSemaphoreInfoCount);
-                for (auto& ss : ssems[i]) ss.stageMask = sanitize_stage_mask2(ss.stageMask);
+                const bool widen_xfer_s = (q->dev->hopper.ready && q->dev->hopper.fn_bda_copy_buf != VK_NULL_HANDLE && q->dev->hopper.use_tma_copy);
+                constexpr VkPipelineStageFlags2 kXfer2S = VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+                for (auto& ss : ssems[i]) { ss.stageMask = sanitize_stage_mask2(ss.stageMask); if (widen_xfer_s && (ss.stageMask & kXfer2S)) ss.stageMask |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT; }
                 mod[i].pSignalSemaphoreInfos = ssems[i].data();
             }
         }
