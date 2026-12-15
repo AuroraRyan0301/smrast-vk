@@ -5620,3 +5620,115 @@ TEST_CASE("icd BarrierTracker explicit RAW/WAW/WAR transitions and elision") {
         CHECK_FALSE(bt.plan_flush_deferred_end_cb().emit);
     }
 }
+
+#include "smrast/replay/ds_rename.h"
+#include "smrast/replay/upload_merge.h"
+
+TEST_CASE("icd RingRetirementTracker unsignaled submit and queue-idle retirement") {
+    using namespace smrast::icd;
+    RingRetirementTracker tr;
+    RingWatermark wm{};
+    tr.record(10u, 0ull, 0ull, 0ull, {100, 10, 5, 0});
+    tr.record(10u, 0ull, 0ull, 0ull, {250, 20, 8, 1}); // coalesces on same queue
+    CHECK_EQ(tr.pending_count(), 1u);
+    tr.record(10u, 777ull, 0ull, 0ull, {400, 30, 9, 1});
+    CHECK_EQ(tr.pending_count(), 2u);
+    struct PollCtx { bool done = false; int calls = 0; } ctx{};
+    auto pf = [](void* p, uint64_t fk) -> bool {
+        auto* c = static_cast<PollCtx*>(p);
+        c->calls++;
+        return fk == 777ull && c->done;
+    };
+    CHECK_FALSE(tr.poll_and_drain(pf, nullptr, &ctx, wm));
+    CHECK_EQ(ctx.calls, 1);
+    ctx.done = true;
+    CHECK(tr.poll_and_drain(pf, nullptr, &ctx, wm));
+    CHECK_EQ(wm.draw, 400ull);
+    CHECK_EQ(tr.pending_count(), 0u);
+    tr.record(20u, 0ull, 0ull, 0ull, {512, 0, 0, 0});
+    wm = {};
+    CHECK(tr.complete_queue(20u, wm));
+    CHECK_EQ(wm.draw, 512ull);
+    CHECK_EQ(tr.pending_count(), 0u);
+}
+
+TEST_CASE("replay DsRenameTracker span merge, subtraction, retirement, and caps") {
+    using namespace smrast::replay;
+    DsRenameTracker rt;
+    rt.on_alloc(1ull, 100ull, 0u);
+    rt.record_write(1ull, 0u, 0u, 2u);
+    rt.record_write(1ull, 0u, 2u, 3u); // adjacent -> [0,5)
+    rt.record_write(1ull, 0u, 1u, 2u); // subset -> [0,5)
+    rt.record_write(1ull, 2u, 4u, 2u); // separate binding
+    const auto* m = rt.find_meta(1ull);
+    REQUIRE(m != nullptr);
+    CHECK_EQ(m->total, 7u);
+    CHECK_EQ(m->spans.size(), 2u);
+
+    std::vector<DsInitSpan> ovw = {{0u, 3u, 1u}, {0u, 1u, 1u}, {2u, 0u, 10u}};
+    std::vector<DsInitSpan> unmod;
+    rt.collect_unmodified(1ull, ovw, unmod);
+    REQUIRE_EQ(unmod.size(), 3u);
+    CHECK_EQ(unmod[0].binding, 0u); CHECK_EQ(unmod[0].start, 0u); CHECK_EQ(unmod[0].count, 1u);
+    CHECK_EQ(unmod[1].binding, 0u); CHECK_EQ(unmod[1].start, 2u); CHECK_EQ(unmod[1].count, 1u);
+    CHECK_EQ(unmod[2].binding, 0u); CHECK_EQ(unmod[2].start, 4u); CHECK_EQ(unmod[2].count, 1u);
+
+    // Oversized bindless set immediately switches to non_renameable and frees span vector.
+    rt.on_alloc(2ull, 100ull, 0u);
+    rt.record_write(2ull, 0u, 0u, 1024u);
+    REQUIRE(rt.find_meta(2ull) != nullptr);
+    CHECK(rt.find_meta(2ull)->non_renameable);
+    CHECK(rt.find_meta(2ull)->spans.empty());
+
+    // Retirement & out-of-order reaping.
+    const uint64_t lA[3] = {5ull, 0ull, 2ull};
+    const uint64_t lB[3] = {1ull, 0ull, 0ull};
+    rt.note_alloc_new(100ull, 0u);
+    rt.note_alloc_new(100ull, 0u);
+    rt.retire(0xAAAull, 100ull, 0u, 0ull, lA);
+    rt.retire(0xBBBull, 100ull, 0u, 0ull, lB);
+    const uint64_t c1[3] = {2ull, 0ull, 0ull};
+    CHECK_EQ(rt.reap(0ull, c1), 1u);
+    CHECK_EQ(rt.try_pop_free(100ull, 0u), 0xBBBull);
+    CHECK_EQ(rt.try_pop_free(100ull, 0u), 0ull);
+    const uint64_t c2[3] = {5ull, 0ull, 2ull};
+    CHECK_EQ(rt.reap(0ull, c2), 1u);
+    CHECK_EQ(rt.free_count(100ull, 0u), 1u);
+
+    // Destroying DSL drops its free pool cleanly without underflow.
+    rt.on_destroy_dsl(100ull);
+    CHECK_EQ(rt.free_count(100ull, 0u), 0u);
+    CHECK_EQ(rt.total_live_shadows(), 1u);
+}
+
+TEST_CASE("replay upload_merge merges disjoint spans and stops at overlaps or barriers") {
+    using namespace smrast::replay;
+    struct Reg { uint64_t srcOffset; uint64_t dstOffset; uint64_t size; };
+    struct Grp { uint64_t dst = 0ull; std::vector<Reg> regions; bool disjoint = false; };
+    std::vector<Grp> gs;
+
+    Reg r1[1] = {{0, 0, 64}};
+    CHECK_FALSE(append_merged_copy_group(gs, 1ull, true, r1, 1u));
+    Reg r2[1] = {{64, 0, 32}};
+    CHECK_FALSE(append_merged_copy_group(gs, 2ull, true, r2, 1u));
+    // Non-overlapping span targeting dst=1 across interleaved dst=2 merges into gs[0].
+    Reg r3[1] = {{96, 64, 64}};
+    CHECK(append_merged_copy_group(gs, 1ull, true, r3, 1u));
+    REQUIRE_EQ(gs.size(), 2u);
+    CHECK_EQ(gs[0].regions.size(), 2u);
+
+    // Overlapping span targeting dst=1 starts a new group (preserving WAW order).
+    Reg r4[1] = {{160, 32, 32}};
+    CHECK_FALSE(append_merged_copy_group(gs, 1ull, true, r4, 1u));
+    REQUIRE_EQ(gs.size(), 3u);
+
+    // Raw caller_disjoint=false with self-overlapping regions creates a non-disjoint barrier group.
+    Reg r5[2] = {{200, 100, 40}, {240, 120, 40}};
+    CHECK_FALSE(append_merged_copy_group(gs, 1ull, false, r5, 2u));
+    CHECK_FALSE(gs.back().disjoint);
+
+    // Subsequent non-overlapping write to dst=2 cannot jump past a non-disjoint barrier group.
+    Reg r6[1] = {{280, 128, 32}};
+    CHECK_FALSE(append_merged_copy_group(gs, 2ull, true, r6, 1u));
+    CHECK_EQ(gs.size(), 5u);
+}

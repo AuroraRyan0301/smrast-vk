@@ -596,6 +596,7 @@ void VkReplayEngine::reap_mq_slot(uint8_t lane) {
     }
     if (advanced) {
         hazard_tracker.retire_completed(lane_completed_val);
+        ds_renamer.reap(retired_submit_seq, lane_completed_val);
         if (!has_gpu_work_inflight()) bound_non_uab_ds.clear();
     }
 }
@@ -657,6 +658,7 @@ VkResult VkReplayEngine::wait_resolved_mq_lanes() {
     if (device_lost) return VK_ERROR_DEVICE_LOST;
     if (coal_active) flush_coalesced_mq();
     auto wt0 = std::chrono::steady_clock::now();
+    const uint64_t snap_upload_val = upload_sem_val;
     VkResult wr = VK_SUCCESS;
     if (WaitSemaphores) {
         VkSemaphore wsems[4];
@@ -699,6 +701,7 @@ VkResult VkReplayEngine::wait_resolved_mq_lanes() {
             if (wr == VK_ERROR_DEVICE_LOST) device_lost = true;
         }
     }
+    if (wr == VK_SUCCESS && snap_upload_val > upload_completed_val) upload_completed_val = snap_upload_val;
     prof_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wt0).count();
     for (uint8_t l = 0; l < 4u; ++l) reap_mq_slot(l);
     return wr;
@@ -830,28 +833,44 @@ void VkReplayEngine::retire_slot(size_t s) {
             } else {
                 ResetFences(dev, 1, &mq_present_fences[s]);
                 mq_present_inflight[s] = false;
-                if (!sl.destroys.empty()) {
-                    if (wait_resolved_mq_lanes() != VK_SUCCESS || dag_tracker.unresolved_count() > 0u || !pending_v2_commits.empty()) proven_complete = false;
-                    else waited_mq_lanes = true;
-                } else {
-                    for (uint8_t l = 1u; l < 3u && !device_lost; ++l) {
-                        const uint64_t req = mq_present_lane_val[s][l];
-                        if (req <= lane_completed_val[l]) continue;
-                        if (lane_done_sem[l] && WaitSemaphores && req <= lane_resolved_val(l)) {
-                            auto wt1 = std::chrono::steady_clock::now();
-                            VkResult lwr = wait_timeline_sem_bounded(WaitSemaphores, dev, lane_done_sem[l], req,
-                                                                     sync_faulted, device_lost, stat_submit_fail,
-                                                                     "retire_slot async lane");
-                            prof_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wt1).count();
-                            if (lwr == VK_SUCCESS && req > lane_completed_val[l]) lane_completed_val[l] = req;
-                            else if (lwr != VK_SUCCESS) proven_complete = false;
+                // Wait only on slot `s`'s own recorded async-lane watermarks (plus slot `s`'s upload
+                // watermark when executing deferred destroys), never draining newer in-flight frames.
+                for (uint8_t l = 1u; l < 3u && !device_lost; ++l) {
+                    const uint64_t req = mq_present_lane_val[s][l];
+                    if (req <= lane_completed_val[l]) continue;
+                    if (lane_done_sem[l] && WaitSemaphores && req <= lane_resolved_val(l)) {
+                        auto wt1 = std::chrono::steady_clock::now();
+                        VkResult lwr = wait_timeline_sem_bounded(WaitSemaphores, dev, lane_done_sem[l], req,
+                                                                 sync_faulted, device_lost, stat_submit_fail,
+                                                                 "retire_slot async lane");
+                        prof_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wt1).count();
+                        if (lwr == VK_SUCCESS && req > lane_completed_val[l]) lane_completed_val[l] = req;
+                        else if (lwr != VK_SUCCESS) proven_complete = false;
+                    } else {
+                        proven_complete = false;
+                    }
+                }
+                if (!sl.destroys.empty() && !device_lost) {
+                    const uint64_t ureq = mq_present_upload_val[s];
+                    if (ureq > upload_completed_val) {
+                        if (upload_sem && WaitSemaphores) {
+                            auto wt2 = std::chrono::steady_clock::now();
+                            VkResult uwr = wait_upload_ticket_bounded(ureq, "retire_slot upload");
+                            prof_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wt2).count();
+                            if (uwr != VK_SUCCESS) proven_complete = false;
                         } else {
                             proven_complete = false;
                         }
                     }
-                    for (uint8_t l = 0; l < 4u; ++l) reap_mq_slot(l);
+                    if (dag_tracker.unresolved_count() > 0u || !pending_v2_commits.empty() || mq_reorderer.pending_count() > 0u) {
+                        proven_complete = false;
+                    } else if (proven_complete) {
+                        waited_mq_lanes = true;
+                    }
                 }
+                for (uint8_t l = 0; l < 4u; ++l) reap_mq_slot(l);
                 for (int _l = 0; _l < 3; ++_l) mq_present_lane_val[s][_l] = 0ull;
+                mq_present_upload_val[s] = 0ull;
             }
         }
     }
@@ -891,6 +910,7 @@ void VkReplayEngine::retire_slot(size_t s) {
     sl.staging_start = 0;
     sl.staging_end = 0;
     if (!sl.destroys.empty()) exec_destroys(sl.destroys);
+    ds_renamer.reap(retired_submit_seq, lane_completed_val);
     if (!has_gpu_work_inflight()) bound_non_uab_ds.clear();
 }
 
@@ -943,20 +963,39 @@ void VkReplayEngine::emit_pending_preamble(VkCommandBuffer cb) {
 
     // 2a. Fast batched vkCmdCopyBuffer from persistent 64 MB staging ring (v4.2 compiled & large uploads)
     if (!pending_copy_groups.empty() && staging_ring_buf && CmdCopyBuffer) {
+        constexpr size_t kSmallDsts = 16u;
+        VkBuffer small_dsts[kSmallDsts];
+        size_t small_cnt = 0u;
         std::unordered_set<VkBuffer> written_dsts;
-        written_dsts.reserve(pending_copy_groups.size());
+        const bool use_set = pending_copy_groups.size() > kSmallDsts;
+        if (use_set) written_dsts.reserve(pending_copy_groups.size());
+        auto has_dst = [&](VkBuffer b) -> bool {
+            if (use_set) return written_dsts.count(b) != 0u;
+            for (size_t i = 0u; i < small_cnt; ++i) if (small_dsts[i] == b) return true;
+            return false;
+        };
+        auto add_dst = [&](VkBuffer b) {
+            if (use_set) written_dsts.insert(b);
+            else small_dsts[small_cnt++] = b;
+        };
+        auto clr_dst = [&]() {
+            if (use_set) written_dsts.clear();
+            else small_cnt = 0u;
+        };
+        bool emitted_any = false;
         for (size_t gi = 0; gi < pending_copy_groups.size(); ++gi) {
             const auto& grp = pending_copy_groups[gi];
             if (!grp.dst || grp.regions.empty()) continue;
-            if (gi > 0 && (!grp.disjoint || written_dsts.count(grp.dst) != 0)) {
+            if (emitted_any && (!grp.disjoint || has_dst(grp.dst))) {
                 VkMemoryBarrier waw{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
                 CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                    0, 1, &waw, 0, nullptr, 0, nullptr);
-                written_dsts.clear();
+                clr_dst();
             }
             CmdCopyBuffer(cb, staging_ring_buf, grp.dst, static_cast<uint32_t>(grp.regions.size()), grp.regions.data());
-            written_dsts.insert(grp.dst);
+            add_dst(grp.dst);
+            emitted_any = true;
         }
         if (!pending_upds.empty()) {
             VkMemoryBarrier waw{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
@@ -1176,6 +1215,125 @@ void VkReplayEngine::resolve_ds_hazards(const std::vector<uint64_t>& mutated_ds)
     }
 }
 
+void VkReplayEngine::resolve_or_rename_ds_hazards(bool is_copy) {
+    if (sync_mode || scratch_mutated_ds.empty() || bound_non_uab_ds.empty()) return;
+    if (!ds_rename_enabled() || asset_tag_active || tap_frame.active || device_lost) {
+        resolve_ds_hazards(scratch_mutated_ds);
+        return;
+    }
+    if (scratch_mutated_ds.size() > 1u) {
+        std::sort(scratch_mutated_ds.begin(), scratch_mutated_ds.end());
+        scratch_mutated_ds.erase(std::unique(scratch_mutated_ds.begin(), scratch_mutated_ds.end()),
+                                 scratch_mutated_ds.end());
+    }
+    if (seen_mq) {
+        DsHazardPlan probe{};
+        for (uint64_t dsid : scratch_mutated_ds) {
+            auto bit = bound_non_uab_ds.find(dsid);
+            if (bit == bound_non_uab_ds.end()) continue;
+            auto dit = dss.find(dsid);
+            if (dit == dss.end() || bit->second.live_ds != dit->second) {
+                bound_non_uab_ds.erase(bit);
+                continue;
+            }
+            accumulate_ds_hazard(bit->second, dit->second, retired_submit_seq, lane_completed_val, probe);
+        }
+        if (!probe.any_wait()) {
+            for (uint64_t dsid : scratch_mutated_ds) bound_non_uab_ds.erase(dsid);
+            return;
+        }
+        for (uint8_t l = 0u; l < 3u; ++l) {
+            if (probe.req_mq_lane_val[l] > lane_completed_val[l]) reap_mq_slot(l);
+        }
+    }
+    ds_renamer.reap(retired_submit_seq, lane_completed_val);
+    scratch_still_mut_ds.clear();
+    scratch_rename_copies.clear();
+    for (uint64_t dsid : scratch_mutated_ds) {
+        auto bit = bound_non_uab_ds.find(dsid);
+        if (bit == bound_non_uab_ds.end()) continue;
+        auto dit = dss.find(dsid);
+        if (dit == dss.end() || !dit->second || bit->second.live_ds != dit->second) {
+            bound_non_uab_ds.erase(bit);
+            continue;
+        }
+        DsHazardPlan p{};
+        accumulate_ds_hazard(bit->second, dit->second, retired_submit_seq, lane_completed_val, p);
+        if (!p.any_wait()) {
+            bound_non_uab_ds.erase(bit);
+            continue;
+        }
+        const DsInitSet* meta = ds_renamer.find_meta(dsid);
+        bool can_rename = (meta != nullptr && !meta->non_renameable &&
+                           meta->total <= DsRenameTracker::kMaxRenameDescriptors);
+        if (can_rename) {
+            auto mit = dsl_metas.find(meta->dsl_id);
+            if (mit == dsl_metas.end() || mit->second.has_mutable || mit->second.has_inline_uniform) {
+                can_rename = false;
+            }
+        }
+        VkDescriptorSet new_ds = VK_NULL_HANDLE;
+        if (can_rename) {
+            const uint64_t recycled = ds_renamer.try_pop_free(meta->dsl_id, meta->var_cnt);
+            if (recycled != 0ull) {
+                new_ds = reinterpret_cast<VkDescriptorSet>(static_cast<uintptr_t>(recycled));
+            } else if (ds_renamer.can_alloc_new(meta->dsl_id, meta->var_cnt)) {
+                new_ds = alloc_ds(meta->dsl_id, meta->var_cnt);
+                if (new_ds) ds_renamer.note_alloc_new(meta->dsl_id, meta->var_cnt);
+            }
+        }
+        if (!new_ds) {
+            ds_renamer.stat_fallbacks++;
+            scratch_still_mut_ds.push_back(dsid);
+            continue;
+        }
+        VkDescriptorSet old_ds = dit->second;
+        scratch_ds_ovw.clear();
+        if (!is_copy) {
+            for (size_t k = 0u; k < scratch_ws.size(); ++k) {
+                if (scratch_w_dsids[k] == dsid) {
+                    const auto& w = scratch_ws[k];
+                    scratch_ds_ovw.push_back(DsInitSpan{w.dstBinding, w.dstArrayElement, w.descriptorCount});
+                    scratch_ws[k].dstSet = new_ds;
+                }
+            }
+        } else {
+            for (size_t k = 0u; k < scratch_cps.size(); ++k) {
+                if (scratch_cp_dst_dsids[k] == dsid) {
+                    const auto& cp = scratch_cps[k];
+                    scratch_ds_ovw.push_back(DsInitSpan{cp.dstBinding, cp.dstArrayElement, cp.descriptorCount});
+                    scratch_cps[k].dstSet = new_ds; // cp.srcSet stays old_ds for self-copies
+                }
+            }
+        }
+        ds_renamer.collect_unmodified(dsid, scratch_ds_ovw, scratch_ds_unmod);
+        for (const auto& u : scratch_ds_unmod) {
+            VkCopyDescriptorSet cpy{VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET};
+            cpy.srcSet = old_ds;
+            cpy.srcBinding = u.binding;
+            cpy.srcArrayElement = u.start;
+            cpy.dstSet = new_ds;
+            cpy.dstBinding = u.binding;
+            cpy.dstArrayElement = u.start;
+            cpy.descriptorCount = u.count;
+            scratch_rename_copies.push_back(cpy);
+        }
+        dit->second = new_ds;
+        const DsBindEpoch ep = bit->second;
+        ds_renamer.retire(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(old_ds)),
+                          meta->dsl_id, meta->var_cnt, ep.single_q_seq, ep.mq_lane_val);
+        bound_non_uab_ds.erase(bit);
+    }
+    if (!scratch_still_mut_ds.empty()) {
+        resolve_ds_hazards(scratch_still_mut_ds);
+    }
+    if (!scratch_rename_copies.empty() && !device_lost) {
+        UpdateDescriptorSets(dev, 0u, nullptr,
+                             static_cast<uint32_t>(scratch_rename_copies.size()),
+                             scratch_rename_copies.data());
+    }
+}
+
 bool VkReplayEngine::drain_all_gpu(DrainReason reason) {
     stat_drains++;
     const size_t ridx = static_cast<size_t>(reason);
@@ -1243,6 +1401,7 @@ bool VkReplayEngine::drain_all_gpu(DrainReason reason) {
             }
             mq_present_inflight[s] = false;
             for (int _l = 0; _l < 3; ++_l) mq_present_lane_val[s][_l] = 0ull;
+            mq_present_upload_val[s] = 0ull;
             FrameSlot& sl = slots[s];
             if (sl.in_flight && !device_lost && sl.fence) ResetFences(dev, 1, &sl.fence);
             sl.in_flight = false;
@@ -1257,6 +1416,8 @@ bool VkReplayEngine::drain_all_gpu(DrainReason reason) {
         for (uint8_t l = 0u; l < 3u; ++l) {
             if (lane_done_val[l] > lane_completed_val[l]) lane_completed_val[l] = lane_done_val[l];
         }
+        if (upload_sem_val > upload_completed_val) upload_completed_val = upload_sem_val;
+        ds_renamer.reap_all();
         bound_non_uab_ds.clear();
         return true;
     }
@@ -1301,6 +1462,7 @@ bool VkReplayEngine::drain_all_gpu(DrainReason reason) {
     }
     in_suspended_rp = false;
     if (global_submit_seq > retired_submit_seq) retired_submit_seq = global_submit_seq;
+    ds_renamer.reap_all();
     bound_non_uab_ds.clear();
     return true;
 }
@@ -1412,21 +1574,8 @@ void VkReplayEngine::apply_host_mem_write(uint64_t mid, uint64_t off, const uint
         if (alloc_staging_slice(len, ring_off)) {
             uint8_t* dst_p = staging_ring_ptr + ring_off;
             copy_and_relocate_mem(dst_p, src, len);
-            if (!pending_copy_groups.empty() && pending_copy_groups.back().dst == alias &&
-                !pending_copy_groups.back().disjoint && pending_copy_groups.back().regions.size() < 256u) {
-                // Check overlap with last group's regions only if small; if overlapping, start a new group for WAW barrier
-                bool ovl = false;
-                for (const auto& r : pending_copy_groups.back().regions) {
-                    if (off < r.dstOffset + r.size && (off + len) > r.dstOffset) { ovl = true; break; }
-                }
-                if (!ovl) {
-                    pending_copy_groups.back().regions.push_back({ring_off, (VkDeviceSize)off, (VkDeviceSize)len});
-                } else {
-                    pending_copy_groups.push_back({alias, {{ring_off, (VkDeviceSize)off, (VkDeviceSize)len}}, false});
-                }
-            } else {
-                pending_copy_groups.push_back({alias, {{ring_off, (VkDeviceSize)off, (VkDeviceSize)len}}, false});
-            }
+            const VkBufferCopy reg{ring_off, (VkDeviceSize)off, (VkDeviceSize)len};
+            append_merged_copy_group(pending_copy_groups, alias, true, &reg, 1u);
             has_staging_in_batch = true;
             pending_war_lane_mask = 0x7u;
             pending_upload_spans.push_back({mid, off, len});
