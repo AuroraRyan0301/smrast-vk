@@ -109,20 +109,35 @@ void MonotonicRing::retire_up_to(uint64_t new_tail) noexcept {
 void RingRetirementTracker::record(uint64_t queue_key, uint64_t fence_key,
                                    uint64_t sem_key, uint64_t sem_val,
                                    const RingWatermark& wm) {
-    if (fence_key == 0ull && sem_key == 0ull) return;
+    if (queue_key == 0ull && fence_key == 0ull && sem_key == 0ull) return;
     std::lock_guard<std::mutex> lk(mtx);
-    // Bound deque growth under pathological submit bursts without waits.
-    // Drop only already-done entries first; never advance tail for uncompleted entries.
     RingWatermark unused{};
     drain_prefix_locked(unused);
-    if (entries.size() >= kMaxEntries) {
-        // Coalesce onto the newest entry of the same queue if it carries a fence/sem,
-        // preserving conservative retirement (only retires when the newer submit finishes).
+    // Coalesce consecutive unsignaled submits on the same queue so QueueWaitIdle
+    // or a later signaled submit on that queue retires them without growing the deque.
+    if (fence_key == 0ull && sem_key == 0ull) {
         for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
             if (!it->done && it->queue_key == queue_key) {
-                it->fence_key = fence_key;
-                it->sem_key = sem_key;
-                it->sem_val = sem_val;
+                if (it->fence_key == 0ull && it->sem_key == 0ull) {
+                    it->wm.draw = std::max(it->wm.draw, wm.draw);
+                    it->wm.batch_meta = std::max(it->wm.batch_meta, wm.batch_meta);
+                    it->wm.mega_meta = std::max(it->wm.mega_meta, wm.mega_meta);
+                    it->wm.xfb_meta = std::max(it->wm.xfb_meta, wm.xfb_meta);
+                    return;
+                }
+                break;
+            }
+        }
+    }
+    if (entries.size() >= kMaxEntries) {
+        // Coalesce onto the newest entry of the same queue, preserving conservative retirement.
+        for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+            if (!it->done && it->queue_key == queue_key) {
+                if (fence_key != 0ull || sem_key != 0ull) {
+                    it->fence_key = fence_key;
+                    it->sem_key = sem_key;
+                    it->sem_val = sem_val;
+                }
                 it->wm.draw = std::max(it->wm.draw, wm.draw);
                 it->wm.batch_meta = std::max(it->wm.batch_meta, wm.batch_meta);
                 it->wm.mega_meta = std::max(it->wm.mega_meta, wm.mega_meta);
@@ -199,16 +214,20 @@ bool RingRetirementTracker::poll_and_drain(bool (*fence_done_fn)(void*, uint64_t
                                            void* ctx, RingWatermark& out_wm) {
     std::unique_lock<std::mutex> lk(mtx, std::try_to_lock);
     if (!lk.owns_lock() || entries.empty()) return false;
-    for (size_t i = 0u; i < entries.size(); ++i) {
+    const uint64_t front_q = entries.front().queue_key;
+    size_t probed = 0u;
+    for (size_t i = 0u; i < entries.size() && probed < 64u; ++i) {
         auto& e = entries[i];
         if (e.done) continue;
+        if (e.fence_key == 0ull && e.sem_key == 0ull) continue;
+        ++probed;
         bool finished = false;
         if (e.fence_key != 0ull && fence_done_fn) finished = fence_done_fn(ctx, e.fence_key);
         if (!finished && e.sem_key != 0ull && sem_done_fn) finished = sem_done_fn(ctx, e.sem_key, e.sem_val);
         if (finished) {
             mark_queue_prefix_locked(e.queue_key, i);
-        } else {
-            break; // stop at first uncompleted front entry so slow-path stays O(1) when busy
+        } else if (e.queue_key == front_q && !entries.front().done) {
+            break; // front queue has an uncompleted signaled entry; later entries cannot unblock front
         }
     }
     return drain_prefix_locked(out_wm);

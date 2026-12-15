@@ -292,7 +292,6 @@ void sm_rings_record_submit(SmDevice* dev, SmQueue* q, VkFence fence, VkSemaphor
     const uint64_t qk = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(q->real_q));
     const uint64_t fk = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fence));
     const uint64_t sk = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(tl_sem));
-    if (fk == 0ull && sk == 0ull) return;
     dev->rast.ring_retire.record(qk, fk, sk, tl_val, sm_rings_snapshot(dev));
 }
 
@@ -3409,6 +3408,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit(
                      (uint32_t)ss2.back().size(), ss2.back().empty() ? nullptr : ss2.back().data()};
         }
         VkResult r = sm_dag_execute_submit2(q, submitCount, s2.data(), fence);
+        if (r == VK_SUCCESS) {
+            VkSemaphore tl_s = VK_NULL_HANDLE; uint64_t tl_v = 0ull;
+            for (uint32_t si = submitCount; si > 0u && !tl_s; --si) {
+                const auto& sb = s2[si - 1u];
+                for (uint32_t k = 0u; k < sb.signalSemaphoreInfoCount && sb.pSignalSemaphoreInfos; ++k) {
+                    if (sb.pSignalSemaphoreInfos[k].semaphore && sb.pSignalSemaphoreInfos[k].value > 0ull) {
+                        tl_s = sb.pSignalSemaphoreInfos[k].semaphore; tl_v = sb.pSignalSemaphoreInfos[k].value;
+                    }
+                }
+            }
+            sm_rings_record_submit(q->dev, q, fence, tl_s, tl_v);
+        }
         if (g_sm_prof_en) g_sm_prof.submits.fetch_add(1, std::memory_order_relaxed);
         sm_xray_on_submit(q);
         return r;
@@ -3466,6 +3477,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit(
                 if (r != VK_SUCCESS) return r;
             }
         }
+        if (r == VK_SUCCESS) sm_rings_record_submit(q->dev, q, fence, VK_NULL_HANDLE, 0ull);
         if (g_sm_prof_en) g_sm_prof.submits.fetch_add(1, std::memory_order_relaxed);
         return r;
     }
@@ -3494,7 +3506,25 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit(
         std::lock_guard<std::mutex> qlk(q->mtx);
         r = q->dev->fn.QueueSubmit(q->real_q, submitCount, mod.data(), fence);
     }
-    if (r == VK_SUCCESS && fence != VK_NULL_HANDLE) sm_rings_record_submit(q->dev, q, fence, VK_NULL_HANDLE, 0ull);
+    if (r == VK_SUCCESS) {
+        VkSemaphore tl_s = VK_NULL_HANDLE; uint64_t tl_v = 0ull;
+        for (uint32_t si = submitCount; si > 0u && !tl_s; --si) {
+            const auto& sb = pSubmits[si - 1u];
+            if (!sb.signalSemaphoreCount || !sb.pSignalSemaphores) continue;
+            for (const auto* pn = reinterpret_cast<const VkBaseInStructure*>(sb.pNext); pn; pn = pn->pNext) {
+                if (pn->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO) {
+                    const auto* tsi = reinterpret_cast<const VkTimelineSemaphoreSubmitInfo*>(pn);
+                    for (uint32_t k = 0u; k < sb.signalSemaphoreCount && k < tsi->signalSemaphoreValueCount && tsi->pSignalSemaphoreValues; ++k) {
+                        if (sb.pSignalSemaphores[k] && tsi->pSignalSemaphoreValues[k] > 0ull) {
+                            tl_s = sb.pSignalSemaphores[k]; tl_v = tsi->pSignalSemaphoreValues[k];
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        sm_rings_record_submit(q->dev, q, fence, tl_s, tl_v);
+    }
     if (g_sm_prof_en) g_sm_prof.submits.fetch_add(1, std::memory_order_relaxed);
     sm_xray_on_submit(q);
     SM_TRACE("QueueSubmit(n=%u, fence=%p) -> %d", submitCount, (void*)fence, (int)r);
