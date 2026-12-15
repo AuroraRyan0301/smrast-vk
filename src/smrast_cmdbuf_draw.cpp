@@ -549,6 +549,15 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
         uint32_t raw_nc = std::min<uint32_t>(scb->dyn_col_count, SM_MAX_MRT);
         dyn_lr_remapped = scb->has_dyn_att_locs || pipe->has_rend_att_locs;
         if (dyn_lr_remapped) {
+            if (scb->has_dyn_att_locs && !pipe->has_rend_att_locs) {
+                bool non_id = false;
+                for (uint32_t i = 0; i < raw_nc; ++i) if (scb->dyn_att_locs[i] != i) { non_id = true; break; }
+                if (non_id) {
+                    static std::atomic<bool> s_warned_lr{false};
+                    if (!s_warned_lr.exchange(true, std::memory_order_relaxed))
+                        fprintf(stderr, "[SmRast WARN] non-identity vkCmdSetRenderingAttachmentLocationsKHR on pipeline without VkRenderingAttachmentLocationInfo (violates VUID-09529)\n");
+                }
+            }
             for (uint32_t i = 0; i < SM_MAX_MRT; ++i) loc_to_att[i] = 0xFFFFFFFFu;
             const uint32_t* map_arr = scb->has_dyn_att_locs ? scb->dyn_att_locs : pipe->rend_att_locs;
             for (uint32_t att = 0; att < raw_nc; ++att) {

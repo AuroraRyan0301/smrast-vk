@@ -1631,6 +1631,9 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         auto u4 = [&](const char* f) -> std::string {
             return std::string("sm_fs.") + f + "[" + std::to_string(rt_i >> 2) + "u]." + "xyzw"[rt_i & 3];
         };
+        auto bf_or = [&](int8_t kv, const char* f) -> std::string {
+            return (kv >= 0) ? (std::to_string((int)kv) + "u") : u4(f);
+        };
         int kfc = hints.rt_fmt[rt_i];
         bool ben = hints.blend_en[rt_i] && !hints.logic_op_en;
         uint32_t kwm = hints.write_mask[rt_i] & 0xFu;
@@ -1790,17 +1793,17 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                         ss << "                out_c = sm_adv_blend(_bop - 16u, out_c, dst_c, sm_fs.adv_blend_cfg);\n"
                            << "            } else {\n";
                     }
-                    ss << "            vec3 sf_rgb = sm_blend_factor(" << u4("rt_src_blend") << ", out_c, dst_c, src1_c).rgb;\n";
-                    ss << "            vec3 df_rgb = sm_blend_factor(" << u4("rt_dst_blend") << ", out_c, dst_c, src1_c).rgb;\n";
-                    ss << "            float sf_a  = sm_blend_factor(" << u4("rt_src_alpha") << ", out_c, dst_c, src1_c).a;\n";
-                    ss << "            float df_a  = sm_blend_factor(" << u4("rt_dst_alpha") << ", out_c, dst_c, src1_c).a;\n";
+                    ss << "            vec3 sf_rgb = sm_blend_factor(" << bf_or(hints.src_blend[rt_i], "rt_src_blend") << ", out_c, dst_c, src1_c).rgb;\n";
+                    ss << "            vec3 df_rgb = sm_blend_factor(" << bf_or(hints.dst_blend[rt_i], "rt_dst_blend") << ", out_c, dst_c, src1_c).rgb;\n";
+                    ss << "            float sf_a  = sm_blend_factor(" << bf_or(hints.src_alpha[rt_i], "rt_src_alpha") << ", out_c, dst_c, src1_c).a;\n";
+                    ss << "            float df_a  = sm_blend_factor(" << bf_or(hints.dst_alpha[rt_i], "rt_dst_alpha") << ", out_c, dst_c, src1_c).a;\n";
                     if (kfc_unorm) {
                         ss << "            sf_rgb = clamp(sf_rgb, 0.0, 1.0); df_rgb = clamp(df_rgb, 0.0, 1.0); sf_a = clamp(sf_a, 0.0, 1.0); df_a = clamp(df_a, 0.0, 1.0);\n";
                     } else if (kfc_snorm) {
                         ss << "            sf_rgb = clamp(sf_rgb, -1.0, 1.0); df_rgb = clamp(df_rgb, -1.0, 1.0); sf_a = clamp(sf_a, -1.0, 1.0); df_a = clamp(df_a, -1.0, 1.0);\n";
                     }
-                    ss << "            out_c = vec4(sm_blend_combine3(" << u4("rt_blend_op") << ", out_c.rgb, dst_c.rgb, sf_rgb, df_rgb), "
-                       << "sm_blend_combine1(" << u4("rt_alpha_op") << ", out_c.a, dst_c.a, sf_a, df_a));\n";
+                    ss << "            out_c = vec4(sm_blend_combine3(" << bf_or(hints.blend_op[rt_i], "rt_blend_op") << ", out_c.rgb, dst_c.rgb, sf_rgb, df_rgb), "
+                       << "sm_blend_combine1(" << bf_or(hints.alpha_op[rt_i], "rt_alpha_op") << ", out_c.a, dst_c.a, sf_a, df_a));\n";
                     if (hints.has_adv_blend) ss << "            }\n";
                 }
                 if (need_wm && !hints.logic_op_en) {
@@ -1870,14 +1873,14 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
                        << "                            out_c = sm_adv_blend(_bop - 16u, out_c, dst_c, sm_fs.adv_blend_cfg);\n"
                        << "                        } else {\n";
                 }
-                ss << "                        vec3 sf_rgb = sm_blend_factor(" << u4("rt_src_blend") << ", out_c, dst_c, src1_c).rgb;\n";
-                ss << "                        vec3 df_rgb = sm_blend_factor(" << u4("rt_dst_blend") << ", out_c, dst_c, src1_c).rgb;\n";
-                ss << "                        float sf_a  = sm_blend_factor(" << u4("rt_src_alpha") << ", out_c, dst_c, src1_c).a;\n";
-                ss << "                        float df_a  = sm_blend_factor(" << u4("rt_dst_alpha") << ", out_c, dst_c, src1_c).a;\n";
+                ss << "                        vec3 sf_rgb = sm_blend_factor(" << bf_or(hints.src_blend[rt_i], "rt_src_blend") << ", out_c, dst_c, src1_c).rgb;\n";
+                ss << "                        vec3 df_rgb = sm_blend_factor(" << bf_or(hints.dst_blend[rt_i], "rt_dst_blend") << ", out_c, dst_c, src1_c).rgb;\n";
+                ss << "                        float sf_a  = sm_blend_factor(" << bf_or(hints.src_alpha[rt_i], "rt_src_alpha") << ", out_c, dst_c, src1_c).a;\n";
+                ss << "                        float df_a  = sm_blend_factor(" << bf_or(hints.dst_alpha[rt_i], "rt_dst_alpha") << ", out_c, dst_c, src1_c).a;\n";
                 ss << "                        if (_bl_unorm) { sf_rgb = clamp(sf_rgb, 0.0, 1.0); df_rgb = clamp(df_rgb, 0.0, 1.0); sf_a = clamp(sf_a, 0.0, 1.0); df_a = clamp(df_a, 0.0, 1.0); }\n";
                 ss << "                        else if (_bl_snorm) { sf_rgb = clamp(sf_rgb, -1.0, 1.0); df_rgb = clamp(df_rgb, -1.0, 1.0); sf_a = clamp(sf_a, -1.0, 1.0); df_a = clamp(df_a, -1.0, 1.0); }\n";
-                ss << "                        out_c = vec4(sm_blend_combine3(" << u4("rt_blend_op") << ", out_c.rgb, dst_c.rgb, sf_rgb, df_rgb), "
-                   << "sm_blend_combine1(" << u4("rt_alpha_op") << ", out_c.a, dst_c.a, sf_a, df_a));\n";
+                ss << "                        out_c = vec4(sm_blend_combine3(" << bf_or(hints.blend_op[rt_i], "rt_blend_op") << ", out_c.rgb, dst_c.rgb, sf_rgb, df_rgb), "
+                   << "sm_blend_combine1(" << bf_or(hints.alpha_op[rt_i], "rt_alpha_op") << ", out_c.a, dst_c.a, sf_a, df_a));\n";
                 if (hints.has_adv_blend) ss << "                        }\n";
                 ss << "                    }\n";
             }

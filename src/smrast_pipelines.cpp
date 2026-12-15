@@ -2289,12 +2289,30 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateGraphicsPipelines(
             pend->fs_hints.has_wave_a2_m4 = (sp->cons_rast_mode != 0u) || sp->sample_locs_en ||
                                             ((dyn_mask2 & ((1u << 5u) | (1u << 9u))) != 0u) ||
                                             pend->fs_hints.has_vrs || pend->fs_hints.has_adv_blend;
-            const bool dyn_lr_flex = (gci.renderPass == VK_NULL_HANDLE) && (dev->has_dyn_rend_local_read || sp->has_rend_att_locs);
+            // Per Vulkan VK_KHR_dynamic_rendering_local_read (VUID-vkCmdDraw-pColorAttachmentLocations-09529),
+            // omitting VkRenderingAttachmentLocationInfo fixes locations to identity (0..N-1) even when the
+            // device enables dynamicRenderingLocalRead. Only keep dynamic RT slots when the pipeline itself
+            // supplies VkRenderingAttachmentLocationInfo (sp->has_rend_att_locs).
+            const bool dyn_lr_flex = (gci.renderPass == VK_NULL_HANDLE) && sp->has_rend_att_locs;
             bool any_pipe_blend = false;
             for (uint32_t b = 0; b < SM_MAX_MRT; ++b) if (sp->blend_enable[b]) any_pipe_blend = true;
             for (uint32_t b = 0; b < SM_MAX_MRT; ++b) {
                 pend->fs_hints.blend_en[b]   = dyn_lr_flex ? any_pipe_blend : sp->blend_enable[b];
                 pend->fs_hints.write_mask[b] = dyn_lr_flex ? 0xFu : sp->color_write_mask[b];
+                if (!dyn_lr_flex && sp->blend_enable[b] && !sp->logic_op_enable) {
+                    const uint32_t sb = (uint32_t)sp->src_color_blend[b];
+                    const uint32_t db = (uint32_t)sp->dst_color_blend[b];
+                    const uint32_t sa = (uint32_t)sp->src_alpha_blend[b];
+                    const uint32_t da = (uint32_t)sp->dst_alpha_blend[b];
+                    const uint32_t bo = sm_encode_blend_op(sp->color_blend_op[b]);
+                    const uint32_t ao = sm_encode_blend_op(sp->alpha_blend_op[b]);
+                    if (sb <= 18u) pend->fs_hints.src_blend[b] = (int8_t)sb;
+                    if (db <= 18u) pend->fs_hints.dst_blend[b] = (int8_t)db;
+                    if (sa <= 18u) pend->fs_hints.src_alpha[b] = (int8_t)sa;
+                    if (da <= 18u) pend->fs_hints.dst_alpha[b] = (int8_t)da;
+                    if (bo <= 4u)  pend->fs_hints.blend_op[b]  = (int8_t)bo;
+                    if (ao <= 4u)  pend->fs_hints.alpha_op[b]  = (int8_t)ao;
+                }
             }
             if (gci.renderPass != VK_NULL_HANDLE) {
                 auto* rp = from_h<SmRenderPass>(gci.renderPass);

@@ -819,6 +819,12 @@ struct SmFsCompileHints {
     int      rt_fmt[SM_MAX_MRT]     = {-1,-1,-1,-1,-1,-1,-1,-1};
     bool     blend_en[SM_MAX_MRT]   = {true,true,true,true,true,true,true,true};
     uint32_t write_mask[SM_MAX_MRT] = {0xFu,0xFu,0xFu,0xFu,0xFu,0xFu,0xFu,0xFu};
+    int8_t   src_blend[SM_MAX_MRT]  = {-1,-1,-1,-1,-1,-1,-1,-1};
+    int8_t   dst_blend[SM_MAX_MRT]  = {-1,-1,-1,-1,-1,-1,-1,-1};
+    int8_t   blend_op[SM_MAX_MRT]   = {-1,-1,-1,-1,-1,-1,-1,-1};
+    int8_t   src_alpha[SM_MAX_MRT]  = {-1,-1,-1,-1,-1,-1,-1,-1};
+    int8_t   dst_alpha[SM_MAX_MRT]  = {-1,-1,-1,-1,-1,-1,-1,-1};
+    int8_t   alpha_op[SM_MAX_MRT]   = {-1,-1,-1,-1,-1,-1,-1,-1};
     bool     stencil_en             = false;
     bool     logic_op_en            = false;
     uint32_t logic_op               = 3u; // VK_LOGIC_OP_COPY
