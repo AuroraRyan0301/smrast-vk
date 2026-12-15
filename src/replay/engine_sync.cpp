@@ -345,7 +345,7 @@ void VkReplayEngine::flush_mq_uploads() {
                 const uint64_t rv = std::min(lane_resolved_val(static_cast<uint8_t>(l)), war_req[l]);
                 if (lane_done_sem[l] && rv > cand_waited[l]) {
                     w_infos[wcnt++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr,
-                        lane_done_sem[l], rv, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0};
+                        lane_done_sem[l], rv, VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
                     cand_waited[l] = rv;
                 }
             }
@@ -365,7 +365,7 @@ void VkReplayEngine::flush_mq_uploads() {
                 if (lane_done_sem[l] && rv > cand_waited[l]) {
                     w_sems[wcnt] = lane_done_sem[l];
                     w_vals[wcnt] = rv;
-                    w_stages[wcnt] = VK_PIPELINE_STAGE_TRANSFER_BIT;
+                    w_stages[wcnt] = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
                     wcnt++;
                     cand_waited[l] = rv;
                 }
@@ -432,6 +432,9 @@ void VkReplayEngine::retire_slot(size_t s) {
             } else {
                 ResetFences(dev, 1, &mq_present_fences[s]);
                 mq_present_inflight[s] = false;
+                if (mq_present_lane_val[s][0] > lane_completed_val[0]) {
+                    lane_completed_val[0] = mq_present_lane_val[s][0];
+                }
                 // Wait only on slot `s`'s own recorded async-lane watermarks (plus slot `s`'s upload
                 // watermark when executing deferred destroys), never draining newer in-flight frames.
                 for (uint8_t l = 1u; l < 3u && !device_lost; ++l) {
@@ -467,6 +470,7 @@ void VkReplayEngine::retire_slot(size_t s) {
                         waited_mq_lanes = true;
                     }
                 }
+                hazard_tracker.retire_completed(lane_completed_val);
                 for (uint8_t l = 0; l < 4u; ++l) reap_mq_slot(l);
                 for (int _l = 0; _l < 3; ++_l) mq_present_lane_val[s][_l] = 0ull;
                 mq_present_upload_val[s] = 0ull;
@@ -816,7 +820,7 @@ void VkReplayEngine::resolve_ds_hazards(const std::vector<uint64_t>& mutated_ds)
 
 void VkReplayEngine::resolve_or_rename_ds_hazards(bool is_copy) {
     if (sync_mode || scratch_mutated_ds.empty() || bound_non_uab_ds.empty()) return;
-    if (!ds_rename_enabled() || asset_tag_active || tap_frame.active || device_lost) {
+    if (!ds_rename_enabled() || asset_tag_active || tap_frame.active || taint_ready || device_lost) {
         resolve_ds_hazards(scratch_mutated_ds);
         return;
     }

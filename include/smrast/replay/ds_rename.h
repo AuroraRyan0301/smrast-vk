@@ -271,4 +271,19 @@ private:
     size_t total_live_shadows_ = 0u;
 };
 
+// Returns true if any copy's dstSet is read as srcSet by a strictly later copy
+// in the same pDescriptorCopies array (e.g. X->A, A->B), so callers must wait
+// rather than renaming A and leaving A->B reading the stale descriptor set.
+template <typename CopyDesc>
+inline bool has_chained_descriptor_copy(const CopyDesc* cps, size_t count) noexcept {
+    if (!cps || count < 2u) return false;
+    for (size_t i = 0u; i + 1u < count; ++i) {
+        const auto dset = cps[i].dstSet;
+        for (size_t j = i + 1u; j < count; ++j) {
+            if (cps[j].srcSet == dset) return true;
+        }
+    }
+    return false;
+}
+
 } // namespace smrast::replay

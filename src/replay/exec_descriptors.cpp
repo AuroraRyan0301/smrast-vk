@@ -299,7 +299,11 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
             flush_mq_uploads();
             wait_resolved_mq_lanes();
         } else if (!scratch_mutated_ds.empty()) {
-            resolve_or_rename_ds_hazards(true);
+            if (smrast::replay::has_chained_descriptor_copy(scratch_cps.data(), scratch_cps.size())) {
+                resolve_ds_hazards(scratch_mutated_ds);
+            } else {
+                resolve_or_rename_ds_hazards(true);
+            }
         }
         if (!scratch_cps.empty()) {
             UpdateDescriptorSets(dev, 0, nullptr, (uint32_t)scratch_cps.size(), scratch_cps.data());

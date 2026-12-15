@@ -5853,3 +5853,115 @@ TEST_CASE("spirv glsl_rewriter lexer ignores comments/strings and rewrites struc
         CHECK_EQ(asd[0].name, "tlas"); CHECK_EQ(asd[0].arr, "[2]");
     }
 }
+
+TEST_CASE("smrast_spirv_ir: sm_lower_msaa_image_to_1x_ex keeps earliest OpTypeImage and avoids forward refs") {
+    using namespace smrast::replay;
+    auto build_ms_before_1x = [&](bool include_ms1) {
+        SpvBuilder b;
+        b.words[3] = 64u;
+        b.emit(17, {1u});  // OpCapability Shader
+        b.emit(17, {5302u}); // OpCapability RuntimeDescriptorArray
+        b.emit(14, {0u, 1u}); // OpMemoryModel Logical GLSL450
+        // OpEntryPoint GLCompute %1 "main"
+        b.emit(15, {5u, 1u, 0x6E69616Du, 0u});
+        // OpExecutionMode %1 LocalSize 1 1 1
+        b.emit(16, {1u, 17u, 1u, 1u, 1u});
+        // OpName on %10 and %11 and %20 and %21 (must not create duplicate/dangling refs)
+        b.emit(5, {10u, 0x3054u});
+        b.emit(5, {11u, 0x3154u});
+        // OpDecorate DescriptorSet / Binding on %30 and %31
+        b.emit(71, {30u, 34u, 0u});
+        b.emit(71, {30u, 33u, 0u});
+        b.emit(71, {31u, 34u, 0u});
+        b.emit(71, {31u, 33u, 1u});
+        b.emit(19, {2u}); // OpTypeVoid %2
+        b.emit(33, {3u, 2u}); // OpTypeFunction %3 %2
+        b.emit(22, {4u, 32u}); // OpTypeFloat %4 32
+        if (include_ms1) {
+            // %10: OpTypeImage float 2D depth=0 arrayed=0 MS=1 sampled=1 Unknown (BEFORE MS=0!)
+            b.emit(25, {10u, 4u, 1u, 0u, 0u, 1u, 1u, 0u});
+            // %12: OpTypeRuntimeArray %10 (between %10 and %11! Old MS=0-first prepass made this forward-ref %11!)
+            b.emit(29, {12u, 10u});
+            // %13: OpTypeSampledImage %10
+            b.emit(27, {13u, 10u});
+            // %14: OpTypePointer UniformConstant %12
+            b.emit(32, {14u, 0u, 12u});
+            // %11: OpTypeImage float 2D depth=0 arrayed=0 MS=0 sampled=1 Unknown (AFTER %12!)
+            b.emit(25, {11u, 4u, 1u, 0u, 0u, 0u, 1u, 0u});
+            // %15: OpTypeSampledImage %11 (duplicate once %10 lowered to MS=0)
+            b.emit(27, {15u, 11u});
+            // %16: OpTypeRuntimeArray %11
+            b.emit(29, {16u, 11u});
+            // %17: OpTypePointer UniformConstant %16
+            b.emit(32, {17u, 0u, 16u});
+            // %30, %31: OpVariable UniformConstant
+            b.emit(59, {14u, 30u, 0u});
+            b.emit(59, {17u, 31u, 0u});
+        } else {
+            b.emit(25, {10u, 4u, 1u, 0u, 0u, 0u, 1u, 0u});
+            b.emit(29, {12u, 10u});
+            b.emit(32, {14u, 0u, 12u});
+            b.emit(59, {14u, 30u, 0u});
+            b.emit(59, {14u, 31u, 0u});
+        }
+        b.emit(54, {2u, 1u, 0u, 3u});
+        b.emit(248, {50u});
+        b.emit(253, {});
+        b.emit(56, {});
+        return b.words;
+    };
+
+    SUBCASE("MS=1 before MS=0 with intervening OpTypeRuntimeArray remains def-before-use valid") {
+        auto spv = build_ms_before_1x(true);
+        REQUIRE(run_spirv_val_if_present(spv));
+        bool changed = sm_lower_msaa_image_to_1x_ex(spv, true);
+        CHECK(changed);
+        CHECK(run_spirv_val_if_present(spv));
+        // Verify %10 survived (earliest) and no OpTypeImage has MS=1, and no forward ref in OpTypeRuntimeArray
+        bool seen_10 = false;
+        bool found_rt_arr = false;
+        uint32_t img_count = 0u;
+        for (size_t i = 5u; i < spv.size(); ) {
+            uint16_t op = static_cast<uint16_t>(spv[i] & 0xFFFFu);
+            uint16_t wc = static_cast<uint16_t>(spv[i] >> 16u);
+            REQUIRE(wc >= 1u);
+            if (op == 25u && wc >= 9u) {
+                img_count++;
+                CHECK_EQ(spv[i + 6u], 0u); // MS=0
+                if (spv[i + 1u] == 10u) seen_10 = true;
+            } else if (op == 29u && wc >= 3u) {
+                found_rt_arr = true;
+                CHECK(seen_10);
+                CHECK_EQ(spv[i + 2u], 10u);
+            }
+            i += wc;
+        }
+        CHECK(seen_10);
+        CHECK(found_rt_arr);
+        CHECK_EQ(img_count, 1u);
+    }
+
+    SUBCASE("non-MSAA shader returns false untouched") {
+        auto spv = build_ms_before_1x(false);
+        auto orig = spv;
+        CHECK_FALSE(sm_lower_msaa_image_to_1x_ex(spv, true));
+        CHECK_EQ(spv.size(), orig.size());
+        CHECK(spv == orig);
+    }
+}
+
+
+TEST_CASE("replay ds_rename: has_chained_descriptor_copy detects dst->src chain") {
+    struct FakeCp { uint64_t srcSet; uint64_t dstSet; };
+    CHECK_FALSE(smrast::replay::has_chained_descriptor_copy<FakeCp>(nullptr, 0u));
+    const FakeCp single[1] = {{1u, 1u}};
+    CHECK_FALSE(smrast::replay::has_chained_descriptor_copy(single, 1u));
+    const FakeCp disjoint[2] = {{1u, 2u}, {3u, 4u}};
+    CHECK_FALSE(smrast::replay::has_chained_descriptor_copy(disjoint, 2u));
+    const FakeCp rev_order[2] = {{2u, 3u}, {1u, 2u}};
+    CHECK_FALSE(smrast::replay::has_chained_descriptor_copy(rev_order, 2u));
+    const FakeCp chained[2] = {{1u, 2u}, {2u, 3u}};
+    CHECK(smrast::replay::has_chained_descriptor_copy(chained, 2u));
+    const FakeCp self_chain[2] = {{1u, 1u}, {1u, 1u}};
+    CHECK(smrast::replay::has_chained_descriptor_copy(self_chain, 2u));
+}

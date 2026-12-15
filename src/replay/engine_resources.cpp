@@ -427,6 +427,11 @@ VkPipeline VkReplayEngine::resolve_pipe(uint64_t id) {
     if (pit != pipes.end()) return pit->second;
     auto lit = lazy_pipes.find(id);
     if (lit == lazy_pipes.end()) return VK_NULL_HANDLE;
+    struct ScopedPipeTimer {
+        double& acc;
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        ~ScopedPipeTimer() { acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); }
+    } _pt{prof_pipe_ms};
     LazyPipeRec rec = std::move(lit->second);
     lazy_pipes.erase(lit);
     Cursor c{rec.payload.data(), rec.payload.size(), 0, true};

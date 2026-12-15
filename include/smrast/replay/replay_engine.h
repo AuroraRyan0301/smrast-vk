@@ -290,6 +290,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         Other = 10,
     };
     double prof_mem_ms = 0.0;
+    double prof_pipe_ms = 0.0;
     double prof_ds_ms = 0.0;
     double prof_cb_rec_ms = 0.0;
     double prof_submit_ms = 0.0;
