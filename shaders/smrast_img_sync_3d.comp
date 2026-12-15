@@ -1,0 +1,45 @@
+#version 460
+// Bit-exact raw-integer buffer <-> OPTIMAL 3D image sync (stacked layers [z_off..z_off+d-1]).
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_image_load_formatted : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 4) in;
+layout(set = 0, binding = 0) uniform uimage3D u_img;
+
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer SmSyncB32  { uint  w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8)  buffer SmSyncB64  { uvec2 w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer SmSyncB128 { uvec4 w[]; };
+
+layout(push_constant) uniform PC {
+    uint buf_lo;
+    uint buf_hi;
+    uint w;
+    uint h;
+    uint d;
+    uint z_off;
+    uint wpp; // 1=R32_UINT (4B), 2=R32G32_UINT (8B), 4=R32G32B32A32_UINT (16B)
+    uint dir; // 0=A2I (buf->img), 1=I2A (img->buf)
+} pc;
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    uint z = gl_GlobalInvocationID.z;
+    if (x >= pc.w || y >= pc.h || z >= pc.d) return;
+    uint64_t addr = packUint2x32(uvec2(pc.buf_lo, pc.buf_hi));
+    uint idx = (z * pc.h + y) * pc.w + x;
+    ivec3 p = ivec3(int(x), int(y), int(z + pc.z_off));
+    if (pc.dir == 0u) {
+        uvec4 v = uvec4(0u);
+        if (pc.wpp == 2u)      v.xy = SmSyncB64(addr).w[idx];
+        else if (pc.wpp == 4u) v    = SmSyncB128(addr).w[idx];
+        else                   v.x  = SmSyncB32(addr).w[idx];
+        imageStore(u_img, p, v);
+    } else {
+        uvec4 v = imageLoad(u_img, p);
+        if (pc.wpp == 2u)      SmSyncB64(addr).w[idx]  = v.xy;
+        else if (pc.wpp == 4u) SmSyncB128(addr).w[idx] = v;
+        else                   SmSyncB32(addr).w[idx]  = v.x;
+    }
+}

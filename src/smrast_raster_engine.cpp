@@ -459,6 +459,14 @@ static void sm_init_raster_dsls(SmDevice* dev) {
     make_ssbo_dsl_pl( 5u,  48u, R.idx_scan_dsl,   R.idx_scan_pl);
     make_ssbo_dsl_pl( 5u,  24u, R.depth_only_dsl, R.depth_only_pl);
     make_ssbo_dsl_pl( 2u,  80u, R.blit_dsl,       R.blit_pl);
+    {
+        VkDescriptorSetLayoutBinding b{0u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1u, &b};
+        dev->fn.CreateDescriptorSetLayout(dev->real_dev, &ci, nullptr, &R.img_sync_dsl);
+        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0u, 32u};
+        VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1u, &R.img_sync_dsl, 1u, &pcr};
+        dev->fn.CreatePipelineLayout(dev->real_dev, &plci, nullptr, &R.img_sync_pl);
+    }
     make_ssbo_dsl_pl( 5u,  24u, R.hiz_update_dsl, R.hiz_update_pl);
     {
         // XFB capture set: 0=InVert, 1..4=XfbOut0..3, 5=XfbMeta(DYN), 6=XfbState, 7=TileCounts, 8=XfbQuery
@@ -568,6 +576,10 @@ static bool sm_init_raster_pipelines(SmDevice* dev, const char* shader_dir) {
         load_push_only_pipe("smrast_mdi_compact.comp.spv", 128u, R.mdi_compact_pl, R.mdi_compact_pipe);
         load_push_only_pipe("smrast_qadd.comp.spv",         80u, R.qadd_pl,        R.qadd_pipe);
         load_push_only_pipe("smrast_mesh_prep.comp.spv",    80u, R.mesh_prep_pl,   R.mesh_prep_pipe);
+        if (dev->has_storage_write_no_fmt && dev->has_storage_read_no_fmt && R.img_sync_pl) {
+            R.img_sync_2d_pipe = load_pipe("smrast_img_sync_2d.comp.spv", R.img_sync_pl);
+            R.img_sync_3d_pipe = load_pipe("smrast_img_sync_3d.comp.spv", R.img_sync_pl);
+        }
     }
     {
         VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &R.fs_int_dsl, 0, nullptr};
@@ -916,14 +928,15 @@ static bool sm_init_raster_ds_rings(SmDevice* dev) {
     uint32_t ND = SmRasterEngine::MAX_DS_RING;
     uint32_t NI = SmRasterEngine::MAX_IND_SLOTS;
     uint32_t NA = SmRasterEngine::MAX_AUX_SLOTS;
-    uint32_t total_sets = ND * 7 + NI + NA * 3 + SM_MAX_RASTER_SLOTS * 2u;
+    const bool alloc_img_sync = (R.img_sync_dsl != VK_NULL_HANDLE && (R.img_sync_2d_pipe || R.img_sync_3d_pipe));
+    uint32_t total_sets = ND * 7 + NI + NA * (alloc_img_sync ? 4u : 3u) + SM_MAX_RASTER_SLOTS * 2u;
     uint32_t total_ssbo = ND * (17 + 4 + 19 + 10 + 9 + 5 + 5) + (NI + SM_MAX_RASTER_SLOTS) * 7u + NA * (13 + 2 + 8) + SM_MAX_RASTER_SLOTS * 5u;
     uint32_t total_dyn_ssbo = ND * 3 + NA;
     VkDescriptorPoolSize ps[4] = {
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, total_ssbo},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, total_dyn_ssbo},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, NA},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, ND},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, ND + (alloc_img_sync ? NA : 0u)},
     };
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, total_sets, 4, ps};
     if (dev->fn.CreateDescriptorPool(dev->real_dev, &dpci, nullptr, &R.desc_pool) != VK_SUCCESS) return false;
@@ -936,6 +949,7 @@ static bool sm_init_raster_ds_rings(SmDevice* dev) {
     };
     if (!alloc_batch(R.clear_dsl,      NA, R.clear_ds)      ||
         !alloc_batch(R.blit_dsl,       NA, R.blit_ds)       ||
+        (alloc_img_sync && !alloc_batch(R.img_sync_dsl, NA, R.img_sync_ds)) ||
         !alloc_batch(R.xfb_dsl,        NA, R.xfb_ds)        ||
         !alloc_batch(R.ind_prep_dsl,   NI, R.ind_prep_ds)   ||
         !alloc_batch(R.bin_dsl,        ND, R.bin_ds)        ||
@@ -1178,7 +1192,10 @@ void sm_destroy_raster_engine(SmDevice* dev) {
     if (R.mdi_compact_pl) { dev->fn.DestroyPipelineLayout(dev->real_dev, R.mdi_compact_pl, nullptr); R.mdi_compact_pl = VK_NULL_HANDLE; }
     if (R.qadd_pl)        { dev->fn.DestroyPipelineLayout(dev->real_dev, R.qadd_pl, nullptr);        R.qadd_pl = VK_NULL_HANDLE; }
     if (R.mesh_prep_pl)   { dev->fn.DestroyPipelineLayout(dev->real_dev, R.mesh_prep_pl, nullptr);   R.mesh_prep_pl = VK_NULL_HANDLE; }
-    dpipe(R.depth_only_pipe); dpipe(R.blit_pipe); dpipe(R.hiz_update_pipe); dpipe(R.xfb_pipe); dpipe(R.null_fs_occ_pipe);
+    dpipe(R.depth_only_pipe); dpipe(R.blit_pipe); dpipe(R.img_sync_2d_pipe); dpipe(R.img_sync_3d_pipe); dpipe(R.hiz_update_pipe); dpipe(R.xfb_pipe); dpipe(R.null_fs_occ_pipe);
+    if (R.img_sync_pl)    { dev->fn.DestroyPipelineLayout(dev->real_dev, R.img_sync_pl, nullptr); R.img_sync_pl = VK_NULL_HANDLE; }
+    if (R.img_sync_dsl)   { dev->fn.DestroyDescriptorSetLayout(dev->real_dev, R.img_sync_dsl, nullptr); R.img_sync_dsl = VK_NULL_HANDLE; }
+    R.img_sync_ds.clear(); R.img_sync_ds_cache.clear();
     if (R.idx_scan_pl)    { dev->fn.DestroyPipelineLayout(dev->real_dev, R.idx_scan_pl, nullptr); R.idx_scan_pl = VK_NULL_HANDLE; }
     if (R.idx_scan_dsl)   { dev->fn.DestroyDescriptorSetLayout(dev->real_dev, R.idx_scan_dsl, nullptr); R.idx_scan_dsl = VK_NULL_HANDLE; }
     if (R.mega_idx_buf)   { dev->fn.DestroyBuffer(dev->real_dev, R.mega_idx_buf, nullptr); R.mega_idx_buf = VK_NULL_HANDLE; }

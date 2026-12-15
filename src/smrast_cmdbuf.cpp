@@ -2701,6 +2701,90 @@ static void sm_sync_audit_rec(const char* dir, const SmImage* img) {
         fflush(stderr);
     }
 }
+
+struct SmImgSyncPC {
+    uint32_t buf_lo, buf_hi, w, h, d, z_off, wpp, dir;
+};
+
+static VkDescriptorSet sm_get_img_sync_ds(SmDevice* dev, VkImageView view) {
+    auto& R = dev->rast;
+    if (R.img_sync_ds.empty() || !view) return VK_NULL_HANDLE;
+    const uint64_t key = (uint64_t)(uintptr_t)view;
+    {
+        std::shared_lock<std::shared_mutex> lk(R.ds_pool_mtx);
+        auto it = R.img_sync_ds_cache.find(key);
+        if (it != R.img_sync_ds_cache.end()) return it->second;
+    }
+    std::unique_lock<std::shared_mutex> lk(R.ds_pool_mtx);
+    auto it = R.img_sync_ds_cache.find(key);
+    if (it != R.img_sync_ds_cache.end()) return it->second;
+    if (R.img_sync_ds_cache.size() >= SmRasterEngine::MAX_AUX_SLOTS) R.img_sync_ds_cache.clear();
+    uint32_t slot = R.img_sync_cursor++ % (uint32_t)R.img_sync_ds.size();
+    VkDescriptorSet ds = R.img_sync_ds[slot];
+    VkDescriptorImageInfo dii{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 0u, 0u, 1u,
+                             VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dii, nullptr, nullptr};
+    dev->fn.UpdateDescriptorSets(dev->real_dev, 1u, &wds, 0u, nullptr);
+    R.img_sync_ds_cache.emplace(key, ds);
+    return ds;
+}
+
+struct SmImgSyncDispatch {
+    SmImage* img = nullptr;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VkDescriptorSet ds = VK_NULL_HANDLE;
+    uint64_t bda = 0;
+    uint32_t w = 0, h = 0, d = 1, z_off = 0, wpp = 0, dir = 0;
+    bool is_3d = false;
+};
+
+static bool sm_try_build_img_sync(SmDevice* dev, SmImage* img, uint64_t buf_bda,
+                                  uint32_t mip, uint32_t layer, uint32_t w, uint32_t h, uint32_t d,
+                                  uint32_t dir, SmImgSyncDispatch& out) {
+    if (!dev || !img || !img->compute_sync_ok || !sm_img_always_general(img) || buf_bda == 0ULL) return false;
+    if (w == 0u || h == 0u || d == 0u) return false;
+    VkFormat raw_fmt = sm_raw_uint_sync_fmt(img->format);
+    if (raw_fmt == VK_FORMAT_UNDEFINED) return false;
+    const uint32_t wpp = sm_format_exact_bpp(img->format) >> 2u;
+    if (wpp != 1u && wpp != 2u && wpp != 4u) return false;
+    const bool is_3d = (img->image_type == VK_IMAGE_TYPE_3D);
+    if (!is_3d && d > 1u) return false;
+    VkPipeline pipe = is_3d ? dev->rast.img_sync_3d_pipe : dev->rast.img_sync_2d_pipe;
+    if (!pipe || !dev->rast.img_sync_pl) return false;
+    VkImageView view = sm_get_compute_sync_view(dev, img, raw_fmt, mip, layer, is_3d);
+    if (!view) return false;
+    VkDescriptorSet ds = sm_get_img_sync_ds(dev, view);
+    if (!ds) return false;
+    out = {img, pipe, ds, buf_bda, w, h, d, is_3d ? layer : 0u, wpp, dir, is_3d};
+    return true;
+}
+
+static void sm_exec_img_sync_batch(SmCommandBuffer* scb, const SmImgSyncDispatch* jobs, uint32_t n) {
+    if (n == 0u) return;
+    auto* dev = scb->dev;
+    for (uint32_t i = 0u; i < n; ++i) sm_ensure_always_general_inited(scb, jobs[i].img);
+    if (scb->cb_xfer_for_comp || scb->cb_xfer_dirty) emit_xfer_to_compute_barrier(scb);
+    emit_pure_compute_barrier(scb);
+    VkPipeline cur_pipe = VK_NULL_HANDLE;
+    for (uint32_t i = 0u; i < n; ++i) {
+        const auto& j = jobs[i];
+        if (j.pipe != cur_pipe) {
+            dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, j.pipe);
+            cur_pipe = j.pipe;
+        }
+        dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.img_sync_pl, 0u, 1u, &j.ds, 0u, nullptr);
+        SmImgSyncPC pc{(uint32_t)(j.bda & 0xFFFFFFFFULL), (uint32_t)(j.bda >> 32), j.w, j.h, j.d, j.z_off, j.wpp, j.dir};
+        dev->fn.CmdPushConstants(scb->real_cb, dev->rast.img_sync_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), &pc);
+        if (j.is_3d)
+            dev->fn.CmdDispatch(scb->real_cb, (j.w + 7u) / 8u, (j.h + 7u) / 8u, (j.d + 3u) / 4u);
+        else
+            dev->fn.CmdDispatch(scb->real_cb, (j.w + 15u) / 16u, (j.h + 15u) / 16u, 1u);
+    }
+    sm_cb_mark_comp(scb);
+    emit_pure_compute_barrier(scb);
+    scb->comp_state_dirty = true;
+}
+
 void sm_sync_image_to_attach(SmCommandBuffer* scb, SmImage* img, VkImageLayout cur_layout, uint32_t mip, uint32_t layer) {
     if (!img || !img->real_img || img->extent.width == 0 || img->extent.height == 0) return;
     if (img->linear_aliased) {
@@ -2730,6 +2814,15 @@ void sm_sync_image_to_attach(SmCommandBuffer* scb, SmImage* img, VkImageLayout c
     bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, bar_lay, 1};
     bic.imageOffset = {0, 0, is_3d ? (int32_t)layer : 0};
     bic.imageExtent = {mw, mh, 1};
+    SmImgSyncDispatch cjob{};
+    if (sm_try_build_img_sync(dev, img, img->attach_bda, mip, layer, mw, mh, 1u, 1u, cjob)) {
+        sm_exec_img_sync_batch(scb, &cjob, 1u);
+        img->attach_dirty = true;
+        img->attach_mip = (int32_t)mip;
+        img->attach_layer = (int32_t)layer;
+        if (img->is_depth) img->hiz_valid = false;
+        return;
+    }
     if (sm_img_always_general(img)) {
         sm_ensure_always_general_inited(scb, img);
         emit_compute_barrier(scb);
@@ -2825,6 +2918,27 @@ static void sm_sync_images_to_attach_batch(SmCommandBuffer* scb, const SmI2AJob*
     SmXrayGpuScope _xg_i2a(scb, 5, "SyncI2ABatch(n=%u %ux%u fmt=%d)",
                            n, active[0].img->extent.width >> active[0].mip,
                            active[0].img->extent.height >> active[0].mip, (int)active[0].img->format);
+    SmImgSyncDispatch cjobs[12];
+    uint32_t ncjobs = 0u;
+    uint32_t nrem = 0u;
+    for (uint32_t i = 0u; i < n; ++i) {
+        SmImage* img = active[i].img;
+        uint32_t mw = std::max(1u, img->extent.width >> active[i].mip);
+        uint32_t mh = std::max(1u, img->extent.height >> active[i].mip);
+        SmImgSyncDispatch cj{};
+        if (sm_try_build_img_sync(dev, img, img->attach_bda, active[i].mip, active[i].layer, mw, mh, 1u, 1u, cj)) {
+            cjobs[ncjobs++] = cj;
+            img->attach_dirty = true;
+            img->attach_mip = (int32_t)active[i].mip;
+            img->attach_layer = (int32_t)active[i].layer;
+            if (img->is_depth) img->hiz_valid = false;
+        } else {
+            active[nrem++] = active[i];
+        }
+    }
+    if (ncjobs > 0u) sm_exec_img_sync_batch(scb, cjobs, ncjobs);
+    n = nrem;
+    if (n == 0u) return;
     VkImageMemoryBarrier pre[12], post[12];
     uint32_t npre = 0u, npost = 0u;
     for (uint32_t i = 0u; i < n; ++i) {
@@ -2948,6 +3062,11 @@ void sm_sync_attach_to_image(SmCommandBuffer* scb, SmImage* img, VkImageLayout t
     bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, bar_lay, 1};
     bic.imageOffset = {0, 0, is_3d ? (int32_t)layer : 0};
     bic.imageExtent = {mw, mh, 1};
+    SmImgSyncDispatch cjob{};
+    if (sm_try_build_img_sync(dev, img, img->attach_bda, mip, layer, mw, mh, 1u, 0u, cjob)) {
+        sm_exec_img_sync_batch(scb, &cjob, 1u);
+        return;
+    }
     if (sm_img_always_general(img)) {
         sm_ensure_always_general_inited(scb, img);
         VkMemoryBarrier pre_mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
@@ -3005,11 +3124,29 @@ void sm_sync_attaches_batch(SmCommandBuffer* scb, const SmSyncJob* jobs, uint32_
                            jobs[0].mip, jobs[0].sm_img ? jobs[0].sm_img->mip_levels : 0u,
                            jobs[0].layer, jobs[0].sm_img ? jobs[0].sm_img->array_layers : 0u,
                            jobs[0].sm_img ? (int)jobs[0].sm_img->image_type : -1);
+    uint32_t n_all = std::min(count, 12u);
+    SmImgSyncDispatch cjobs[12];
+    uint32_t ncjobs = 0u;
+    SmSyncJob rem_jobs[12];
+    uint32_t nrem = 0u;
+    for (uint32_t i = 0u; i < n_all; ++i) {
+        SmImage* si = jobs[i].sm_img;
+        SmImgSyncDispatch cj{};
+        if (si && jobs[i].src_buf == si->attach_buf &&
+            sm_try_build_img_sync(dev, si, si->attach_bda, jobs[i].mip, jobs[i].layer, jobs[i].mw, jobs[i].mh, 1u, 0u, cj)) {
+            cjobs[ncjobs++] = cj;
+        } else {
+            rem_jobs[nrem++] = jobs[i];
+        }
+    }
+    if (ncjobs > 0u) sm_exec_img_sync_batch(scb, cjobs, ncjobs);
+    if (nrem == 0u) return;
+    jobs = rem_jobs;
+    uint32_t n = nrem;
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
                        VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                        VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
     VkImageMemoryBarrier pre[12], post[12];
-    uint32_t n = std::min(count, 12u);
     uint32_t npre = 0u, npost = 0u;
     bool any_gen = false;
     for (uint32_t i = 0; i < n; ++i) {
@@ -3139,6 +3276,27 @@ bool sm_begin_layered_stack(SmCommandBuffer* scb, uint32_t l_w, uint32_t l_h, ui
 
     if ((load_full_mask | load_s0_mask) != 0u) {
         SmXrayGpuScope _xg_li2a(scb, 5, "SyncI2A_Stack(%ux%ux%u f=0x%x s0=0x%x)", l_w, l_h, lc, load_full_mask, load_s0_mask);
+        SmImgSyncDispatch cs_jobs[SM_MAX_MRT];
+        uint32_t n_cs = 0u;
+        uint32_t cs_mask = 0u;
+        for (uint32_t r = 0; r < l_nc; ++r) {
+            if (!((load_full_mask | load_s0_mask) & (1u << r))) continue;
+            SmImage* c = l_cols[r];
+            const uint32_t cnt = ((load_s0_mask & (1u << r)) != 0u) ? 1u : lc;
+            SmImgSyncDispatch cj{};
+            if (sm_try_build_img_sync(dev, c, dev->rast.layered_stack_bda[r], l_cmips[r], l_clbase[r], l_w, l_h, cnt, 1u, cj)) {
+                if (g_sm_prof_en) g_sm_prof.sync_i2a.fetch_add(1, std::memory_order_relaxed);
+                sm_sync_audit_rec("I2A_CS", c);
+                cs_jobs[n_cs++] = cj;
+                cs_mask |= (1u << r);
+            }
+        }
+        if (n_cs > 0u) sm_exec_img_sync_batch(scb, cs_jobs, n_cs);
+        load_full_mask &= ~cs_mask;
+        load_s0_mask   &= ~cs_mask;
+        if ((load_full_mask | load_s0_mask) == 0u) {
+            // All stack slices copied via compute shader.
+        } else {
         VkImageMemoryBarrier pre[SM_MAX_MRT * 2];
         VkImageMemoryBarrier post[SM_MAX_MRT * 2];
         uint32_t npre = 0u, npost = 0u;
@@ -3238,6 +3396,7 @@ bool sm_begin_layered_stack(SmCommandBuffer* scb, uint32_t l_w, uint32_t l_h, ui
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
             0, 1u, &post_mb, 0, nullptr, npost, npost ? post : nullptr);
         sm_cb_clear_xfer(scb);
+        }
     }
 
     if (full_clear_mask != 0u) {
@@ -3261,6 +3420,32 @@ void sm_flush_layered_stack(SmCommandBuffer* scb) {
     const uint32_t lc = scb->layered_stack_lc;
     const uint32_t nc = scb->layered_stack_nc;
     SmXrayGpuScope _xg_la2i(scb, 4, "SyncA2I_Stack(%ux%ux%u nc=%u)", w, h, lc, nc);
+    SmImgSyncDispatch cs_jobs[SM_MAX_MRT];
+    uint32_t n_cs = 0u;
+    for (uint32_t r = 0; r < nc && r < SM_MAX_MRT; ++r) {
+        SmImage* c = scb->layered_stack_imgs[r];
+        if (!c || !c->real_img) continue;
+        SmImgSyncDispatch cj{};
+        if (sm_try_build_img_sync(dev, c, dev->rast.layered_stack_bda[r], scb->layered_stack_mips[r], scb->layered_stack_lbases[r], w, h, lc, 0u, cj)) {
+            if (!scb->wave_rt_jobs.empty()) sm_wave_flush_if_img(scb, c);
+            if (g_sm_prof_en) g_sm_prof.sync_a2i.fetch_add(1, std::memory_order_relaxed);
+            sm_sync_audit_rec("A2I_CS", c);
+            cs_jobs[n_cs++] = cj;
+            c->attach_buf = scb->layered_stack_orig_buf[r];
+            c->attach_bda = scb->layered_stack_orig_bda[r];
+            c->attach_mip = (int32_t)scb->layered_stack_mips[r];
+            c->attach_layer = (int32_t)(scb->layered_stack_lbases[r] + lc - 1u);
+            c->attach_dirty = false;
+            c->real_img_dirty_external = false;
+            scb->layered_stack_imgs[r] = nullptr;
+            scb->layered_stack_orig_buf[r] = VK_NULL_HANDLE;
+            scb->layered_stack_orig_bda[r] = 0;
+        }
+    }
+    if (n_cs > 0u) sm_exec_img_sync_batch(scb, cs_jobs, n_cs);
+    bool any_rem_stack = false;
+    for (uint32_t r = 0; r < nc && r < SM_MAX_MRT; ++r) if (scb->layered_stack_imgs[r] && scb->layered_stack_imgs[r]->real_img) any_rem_stack = true;
+    if (any_rem_stack) {
     VkImageMemoryBarrier pre[SM_MAX_MRT];
     VkImageMemoryBarrier post[SM_MAX_MRT];
     uint32_t npre = 0u, npost = 0u;
@@ -3333,6 +3518,7 @@ void sm_flush_layered_stack(SmCommandBuffer* scb) {
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
         0, 1u, &post_mb, 0, nullptr, npost, npost ? post : nullptr);
     sm_cb_clear_xfer(scb);
+    }
     scb->did_layered_sync = true;
     scb->layered_touched_mask |= (lc >= 64u) ? ~0ULL : ((1ULL << lc) - 1ULL);
     scb->layered_stack_active = false;
@@ -4298,11 +4484,14 @@ static inline void sm_dyn_apply_attachment_loads(
                                 ci_img->attach_layer == (int32_t)col_eff_lay[i] && !ci_img->real_img_dirty_external &&
                                 scb->dev->recording_gfx_cbs.load(std::memory_order_relaxed) <= 1);
             if (!resident_ok) {
-                if (nc == 1u && i == 0u && ci_img->direct_storage_ok && !ci_img->linear_aliased &&
-                    !ci_img->is_swapchain && scb->dyn_res_imgs[0] == nullptr && scb->cur_view_mask == 0u &&
-                    scb->cur_layer_count == 1u && ci_img->image_type == VK_IMAGE_TYPE_2D) {
-                    scb->deferred_i2a_col[0] = true;
-                    scb->col_attach_authoritative[0] = false;
+                const bool defer_layered_i2a = (scb->cur_layer_count > 1u && scb->cur_view_mask == 0u &&
+                    !ci_img->linear_aliased && !ci_img->is_swapchain &&
+                    (ci_img->image_type == VK_IMAGE_TYPE_3D || ci_img->array_layers > 1u));
+                if ((nc == 1u && i == 0u && ci_img->direct_storage_ok && !ci_img->linear_aliased &&
+                     !ci_img->is_swapchain && scb->dyn_res_imgs[0] == nullptr && scb->cur_view_mask == 0u &&
+                     scb->cur_layer_count == 1u && ci_img->image_type == VK_IMAGE_TYPE_2D) || defer_layered_i2a) {
+                    scb->deferred_i2a_col[i] = true;
+                    scb->col_attach_authoritative[i] = false;
                 } else {
                     if (n_batch_i2a < SM_MAX_MRT + 1)
                         batch_i2a[n_batch_i2a++] = {ci_img, col_layout[i], col_eff_mip[i], col_eff_lay[i]};

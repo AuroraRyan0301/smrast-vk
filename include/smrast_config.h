@@ -163,6 +163,7 @@ struct SmConfig {
     bool        no_direct_depth = false;          // SMRAST_NO_DIRECT_DEPTH
     bool        no_direct_depth_curast = false;   // SMRAST_NO_DIRECT_DEPTH_CURAST
     bool        no_direct_storage_rt = false;     // SMRAST_NO_DIRECT_STORAGE_RT
+    bool        no_compute_img_sync = false;      // SMRAST_NO_COMPUTE_IMG_SYNC
     bool        no_dx12_barrier_sync = false;     // SMRAST_NO_DX12_BARRIER_SYNC
     bool        no_equal_kdp1 = false;            // SMRAST_NO_EQUAL_KDP1
     bool        no_fine_stencil = false;          // SMRAST_NO_FINE_STENCIL

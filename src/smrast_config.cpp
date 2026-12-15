@@ -164,6 +164,7 @@ SmConfig sm_config_load_from_env() {
     c.no_direct_depth         = env_present("SMRAST_NO_DIRECT_DEPTH");
     c.no_direct_depth_curast  = env_present("SMRAST_NO_DIRECT_DEPTH_CURAST");
     c.no_direct_storage_rt    = env_present("SMRAST_NO_DIRECT_STORAGE_RT");
+    c.no_compute_img_sync     = env_present("SMRAST_NO_COMPUTE_IMG_SYNC");
     c.no_dx12_barrier_sync    = env_present("SMRAST_NO_DX12_BARRIER_SYNC");
     c.no_equal_kdp1           = env_present("SMRAST_NO_EQUAL_KDP1");
     c.no_fine_stencil         = env_present("SMRAST_NO_FINE_STENCIL");

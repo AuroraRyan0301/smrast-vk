@@ -372,7 +372,7 @@ VkImageLayout sanitize_layout(VkImageLayout l) {
 }
 
 bool sm_img_always_general(const SmImage* si) {
-    return si && (si->linear_aliased || (si->direct_storage_ok && !si->is_swapchain && !si->is_depth));
+    return si && (si->linear_aliased || ((si->direct_storage_ok || si->compute_sync_ok) && !si->is_swapchain && !si->is_depth));
 }
 
 void sm_ensure_always_general_inited(SmCommandBuffer* scb, SmImage* img) {
@@ -2528,6 +2528,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
         f12.bufferDeviceAddressCaptureReplay = VK_TRUE;
     if (qf2.features.imageCubeArray) f2.features.imageCubeArray = VK_TRUE;
     if (qf2.features.shaderStorageImageWriteWithoutFormat) f2.features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+    if (qf2.features.shaderStorageImageReadWithoutFormat)  f2.features.shaderStorageImageReadWithoutFormat  = VK_TRUE;
     // Strip SmRast-emulated core graphics/query features so compute-only backends (e.g., H20) never fail vkCreateDevice!
     f2.features.alphaToOne &= qf2.features.alphaToOne;
     f2.features.variableMultisampleRate &= qf2.features.variableMultisampleRate;
@@ -2633,6 +2634,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
     dev->real_dev = rdev;
     dev->has_dyn_rend_local_read = req_dyn_rend_lr;
     dev->has_storage_write_no_fmt = (f2.features.shaderStorageImageWriteWithoutFormat == VK_TRUE);
+    dev->has_storage_read_no_fmt  = (f2.features.shaderStorageImageReadWithoutFormat  == VK_TRUE);
     dev->a4_lower_mask =
         (!be_has_cs_deriv_khr ? SM_A4_LOWER_CS_DERIV      : 0u) |
         (!be_has_quad_ctrl    ? SM_A4_LOWER_QUAD_CTRL     : 0u) |
@@ -3692,6 +3694,7 @@ void sm_invalidate_ds_caches(SmDevice* dev) {
     dev->rast.dep_ds_cache.clear();
     dev->rast.hiz_ds_cache.clear();
     dev->rast.ind_prep_ds_cache.clear();
+    dev->rast.img_sync_ds_cache.clear();
     dev->rast.ds_cache_gen.fetch_add(1, std::memory_order_release);
 }
 uint64_t sm_hash_bufs(const VkBuffer* b, uint32_t n) {
@@ -3862,6 +3865,40 @@ bool sm_is_direct_storage_fmt(VkFormat fmt) {
         default:
             return false;
     }
+}
+
+VkFormat sm_raw_uint_sync_fmt(VkFormat fmt) {
+    if (is_depth_format(fmt)) return VK_FORMAT_UNDEFINED;
+    uint32_t eb = sm_format_exact_bpp(fmt);
+    if (eb == 0u || eb != sm_format_bpp(fmt)) return VK_FORMAT_UNDEFINED;
+    if (eb == 4u)  return VK_FORMAT_R32_UINT;
+    if (eb == 8u)  return VK_FORMAT_R32G32_UINT;
+    if (eb == 16u) return VK_FORMAT_R32G32B32A32_UINT;
+    return VK_FORMAT_UNDEFINED;
+}
+
+VkImageView sm_get_compute_sync_view(SmDevice* dev, SmImage* img, VkFormat raw_fmt, uint32_t mip, uint32_t layer, bool is_3d) {
+    if (!dev || !img || !img->real_img || !img->compute_sync_ok || raw_fmt == VK_FORMAT_UNDEFINED) return VK_NULL_HANDLE;
+    uint32_t eff_layer = is_3d ? 0u : layer;
+    uint64_t key = (is_3d ? (1ULL << 63) : (1ULL << 62)) | ((uint64_t)(uint32_t)raw_fmt << 32) | ((uint64_t)(mip & 0xFFFFu) << 16) | (uint64_t)(eff_layer & 0xFFFFu);
+    {
+        std::lock_guard<std::mutex> lk(dev->mtx);
+        auto it = img->direct_img_views.find(key);
+        if (it != img->direct_img_views.end()) return it->second;
+    }
+    VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0,
+                               img->real_img, is_3d ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D, raw_fmt, {},
+                               {VK_IMAGE_ASPECT_COLOR_BIT, mip, 1u, eff_layer, 1u}};
+    VkImageView view = VK_NULL_HANDLE;
+    if (dev->fn.CreateImageView(dev->real_dev, &ivci, nullptr, &view) != VK_SUCCESS || !view)
+        return VK_NULL_HANDLE;
+    std::lock_guard<std::mutex> lk(dev->mtx);
+    auto [it, ins] = img->direct_img_views.emplace(key, view);
+    if (!ins) {
+        dev->fn.DestroyImageView(dev->real_dev, view, nullptr);
+        return it->second;
+    }
+    return view;
 }
 
 VkImageView sm_get_direct_storage_view(SmDevice* dev, SmImage* img, VkFormat fmt, uint32_t mip, uint32_t layer) {
@@ -4136,8 +4173,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImage(VkDevice d, const VkImageCr
     }
 
     bool direct_storage_ok = false;
+    bool compute_sync_ok = false;
     if (ri == VK_NULL_HANDLE) {
         static const bool kNoDirectStorage = (sm_config().no_direct_storage_rt);
+        static const bool kNoComputeImgSync = (sm_config().no_compute_img_sync);
         bool want_ds = (!kNoDirectStorage && dev->has_storage_write_no_fmt && !depth &&
                         (ci->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0u &&
                         ci->imageType == VK_IMAGE_TYPE_2D && ci->tiling == VK_IMAGE_TILING_OPTIMAL &&
@@ -4145,7 +4184,42 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImage(VkDevice d, const VkImageCr
                                       VK_IMAGE_CREATE_SPARSE_ALIASED_BIT | VK_IMAGE_CREATE_PROTECTED_BIT)) == 0u &&
                         sm_is_direct_storage_fmt(ci->format) &&
                         (sm_get_optimal_fmt_feats(dev, ci->format) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0u);
-        if (want_ds) {
+        VkFormat raw_sync_fmt = sm_raw_uint_sync_fmt(ci->format);
+        bool want_csync = (!kNoComputeImgSync && dev->has_bda && dev->has_storage_write_no_fmt && dev->has_storage_read_no_fmt &&
+                           (ci->imageType == VK_IMAGE_TYPE_3D ? dev->rast.img_sync_3d_pipe : dev->rast.img_sync_2d_pipe) != VK_NULL_HANDLE &&
+                           !depth && !a8_emulated && ci->pNext == nullptr &&
+                           (ci->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0u &&
+                           (ci->imageType == VK_IMAGE_TYPE_2D || ci->imageType == VK_IMAGE_TYPE_3D) &&
+                           ci->tiling == VK_IMAGE_TILING_OPTIMAL &&
+                           (ci->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                                         VK_IMAGE_CREATE_SPARSE_ALIASED_BIT | VK_IMAGE_CREATE_PROTECTED_BIT)) == 0u &&
+                           raw_sync_fmt != VK_FORMAT_UNDEFINED &&
+                           (sm_get_optimal_fmt_feats(dev, raw_sync_fmt) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0u);
+        if (want_csync) {
+            VkImageCreateInfo dci = ici;
+            dci.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+            dci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+            VkImage cand = VK_NULL_HANDLE, base = VK_NULL_HANDLE;
+            if (dev->fn.CreateImage(dev->real_dev, &dci, nullptr, &cand) == VK_SUCCESS && cand) {
+                bool mr_ok = true;
+                if (dev->fn.CreateImage(dev->real_dev, &ici, nullptr, &base) == VK_SUCCESS && base) {
+                    VkMemoryRequirements cmr{}, bmr{};
+                    dev->fn.GetImageMemoryRequirements(dev->real_dev, cand, &cmr);
+                    dev->fn.GetImageMemoryRequirements(dev->real_dev, base, &bmr);
+                    mr_ok = (cmr.size <= bmr.size && cmr.alignment <= bmr.alignment &&
+                             (bmr.memoryTypeBits & ~cmr.memoryTypeBits) == 0u);
+                    dev->fn.DestroyImage(dev->real_dev, base, nullptr);
+                }
+                if (mr_ok) {
+                    ri = cand;
+                    compute_sync_ok = true;
+                    direct_storage_ok = want_ds;
+                } else {
+                    dev->fn.DestroyImage(dev->real_dev, cand, nullptr);
+                }
+            }
+        }
+        if (ri == VK_NULL_HANDLE && want_ds) {
             VkImageCreateInfo dci = ici;
             dci.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
             if (dci.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) dci.flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
@@ -4170,6 +4244,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImage(VkDevice d, const VkImageCr
     }
     si->real_img = ri;
     si->direct_storage_ok = direct_storage_ok;
+    si->compute_sync_ok = compute_sync_ok;
     si->image_type = ci->imageType;
     si->format = ci->format;
     si->extent = ici.extent;

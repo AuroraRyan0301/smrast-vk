@@ -527,6 +527,7 @@ struct SmImage {
     bool stencil_linear_aliased = false;
     bool stencil_layout_inited = false;
     bool direct_storage_ok = false;
+    bool compute_sync_ok = false;
     bool is_aliased = false;
     bool has_mem_alias_overlap = false; // true ONLY when another live image overlaps [bound_off, bound_off+bound_size) on bound_mem
     VkDeviceMemory bound_mem = VK_NULL_HANDLE;
@@ -1479,6 +1480,11 @@ struct SmRasterEngine {
     VkPipelineLayout blit_pl = VK_NULL_HANDLE;
     VkPipeline blit_pipe = VK_NULL_HANDLE;
 
+    VkDescriptorSetLayout img_sync_dsl = VK_NULL_HANDLE;
+    VkPipelineLayout img_sync_pl = VK_NULL_HANDLE;
+    VkPipeline img_sync_2d_pipe = VK_NULL_HANDLE;
+    VkPipeline img_sync_3d_pipe = VK_NULL_HANDLE;
+
     VkDescriptorSetLayout hiz_update_dsl = VK_NULL_HANDLE;
     VkPipelineLayout hiz_update_pl = VK_NULL_HANDLE;
     VkPipeline hiz_update_pipe = VK_NULL_HANDLE;
@@ -1618,6 +1624,7 @@ struct SmRasterEngine {
     std::vector<VkDescriptorSet> ind_prep_ds;
     std::vector<VkDescriptorSet> depth_only_ds;
     std::vector<VkDescriptorSet> blit_ds;
+    std::vector<VkDescriptorSet> img_sync_ds;
     std::vector<VkDescriptorSet> hiz_update_ds;
     std::vector<VkDescriptorSet> xfb_ds;
     std::vector<VkDescriptorSet> vs_int_ds;
@@ -1627,6 +1634,7 @@ struct SmRasterEngine {
     uint32_t ind_cursor = 0;
     uint32_t clear_cursor = 0;
     uint32_t blit_cursor = 0;
+    uint32_t img_sync_cursor = 0;
     uint32_t xfb_ds_cursor = 0;
     uint32_t vs_ds_cursor = 0, gs_ds_cursor = 0, fs_ds_cursor = 0, bin_ds_cursor = 0, fine_ds_cursor = 0, dep_ds_cursor = 0, hiz_ds_cursor = 0;
     std::atomic<uint64_t> ds_cache_gen{1};
@@ -1639,6 +1647,7 @@ struct SmRasterEngine {
     std::unordered_map<uint64_t, VkDescriptorSet> dep_ds_cache;
     std::unordered_map<uint64_t, VkDescriptorSet> hiz_ds_cache;
     std::unordered_map<uint64_t, VkDescriptorSet> ind_prep_ds_cache;
+    std::unordered_map<uint64_t, VkDescriptorSet> img_sync_ds_cache;
 
     VkBuffer blit_scratch_buf = VK_NULL_HANDLE;
     VkDeviceMemory blit_scratch_mem = VK_NULL_HANDLE;
@@ -1851,6 +1860,7 @@ struct SmDevice {
     bool has_dyn_rend_local_read = false;
     uint32_t max_uab_sampled_images = 1048576u;
     bool has_storage_write_no_fmt = false;
+    bool has_storage_read_no_fmt = false;
     bool linear_storage_image_coherent = false;
     std::atomic<int32_t> recording_cbs{0};
     std::atomic<int32_t> recording_gfx_cbs{0};
