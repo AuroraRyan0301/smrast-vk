@@ -10,9 +10,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace smrast::tap {
@@ -25,8 +27,9 @@ public:
     AsyncTapWriter(const AsyncTapWriter&) = delete;
     AsyncTapWriter& operator=(const AsyncTapWriter&) = delete;
 
-    // Start background worker thread (idempotent).
-    void start(size_t max_queued_bytes = (256ull << 20));
+    // Start background worker thread pool (idempotent).
+    // num_workers: 1 = single worker (default for backwards compatibility), 0 = auto (2..8), >1 = explicit count.
+    void start(size_t max_queued_bytes = (256ull << 20), uint32_t num_workers = 1u);
 
     // Wait for all queued jobs to complete; returns true iff zero write errors occurred.
     bool flush_and_check();
@@ -50,6 +53,10 @@ public:
     // Enqueue 8-bit provenance tag buffer -> false-color PPM conversion + atomic write.
     void enqueue_prov_ppm(std::string path, uint32_t w, uint32_t h, std::vector<uint8_t> prov);
 
+    // Enqueue a bounded custom file-writing callback serialized per target path.
+    void enqueue_custom(std::string path, size_t accounted_bytes,
+                        std::function<bool(std::string& err_out, uint64_t& bytes_out)> fn);
+
     // Frame-level atomic transaction (N14): all data_jobs execute & rename BEFORE commit_job (manifest.json).
     // If ANY data_job fails, every plane already published by this transaction is rolled back (unlinked)
     // and commit_job is NOT executed, guaranteeing no dangling/incomplete manifest.json is ever published.
@@ -61,6 +68,7 @@ public:
         ProvToPpm        = 4,
         FrameTransaction = 5,
         EncodeExr        = 6,
+        Custom           = 7,
     };
 
     struct Job {
@@ -79,6 +87,8 @@ public:
         // Populated only when kind == JobKind::FrameTransaction
         std::vector<Job> tx_planes;
         std::vector<Job> tx_commit; // 0 or 1 commit file (e.g. manifest.json)
+        // Populated only when kind == JobKind::Custom
+        std::function<bool(std::string& err_out, uint64_t& bytes_out)> custom_fn;
     };
 
     static Job make_atomic_binary_job(std::string path, std::vector<uint8_t> header, std::vector<uint8_t> payload);
@@ -95,27 +105,33 @@ public:
     uint64_t throttle_waits() const noexcept { return throttle_waits_.load(std::memory_order_acquire); }
     uint64_t throttle_wait_ns() const noexcept { return throttle_wait_ns_.load(std::memory_order_acquire); }
     size_t max_queued_bytes() const noexcept { return max_queued_bytes_atomic_.load(std::memory_order_acquire); }
+    uint32_t worker_count() const noexcept { return worker_count_atomic_.load(std::memory_order_acquire); }
     size_t queued_bytes() const noexcept;
     std::string last_error() const;
 
 private:
     void enqueue_job(Job&& job);
     void worker_loop();
-    bool execute_job(const Job& job, uint64_t& seq, std::string& err_out, uint64_t& files_out, uint64_t& bytes_out);
+    uint64_t alloc_seq() noexcept { return next_seq_.fetch_add(1u, std::memory_order_relaxed) + 1u; }
+    size_t find_ready_job_locked() const;
+    bool execute_job(const Job& job, const std::string& target_path, bool direct_stage,
+                     uint32_t exr_threads, std::string& err_out, uint64_t& files_out, uint64_t& bytes_out);
 
     mutable std::mutex mtx_;
     std::condition_variable cv_not_empty_;
     std::condition_variable cv_space_;
     std::condition_variable cv_drained_;
     std::deque<Job> queue_;
+    std::unordered_set<std::string> active_paths_;
     size_t queued_bytes_ = 0;
     size_t in_flight_bytes_ = 0;
     size_t max_queued_bytes_ = (256ull << 20);
     size_t in_flight_ = 0;
     bool running_ = false;
     bool stop_requested_ = false;
-    std::thread worker_;
+    std::vector<std::thread> workers_;
 
+    std::atomic<uint64_t> next_seq_{0};
     std::atomic<uint64_t> files_written_{0};
     std::atomic<uint64_t> bytes_written_{0};
     std::atomic<uint64_t> error_count_{0};
@@ -123,6 +139,7 @@ private:
     std::atomic<uint64_t> throttle_waits_{0};
     std::atomic<uint64_t> throttle_wait_ns_{0};
     std::atomic<size_t> max_queued_bytes_atomic_{256ull << 20};
+    std::atomic<uint32_t> worker_count_atomic_{0};
     mutable std::mutex err_mtx_;
     std::string last_error_;
 };

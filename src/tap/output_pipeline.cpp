@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <unordered_set>
 
 namespace smrast::tap {
 
@@ -106,9 +107,12 @@ void emit_tap_asset_bundle(AsyncTapWriter& writer, const TapBundleEmitInput& in)
 
         std::vector<uint8_t> conf(px_cnt);
         for (size_t i = 0; i < px_cnt; ++i) conf[i] = prov_to_confidence(in.pixel_prov_u8[i]);
-        tx_planes.push_back(make_plane_bin_job(
-            make_out_path("confidence_r8ui.bin"), in.frame_id, SM_REPLAY_TAP_ATT_MASK,
-            in.width, in.height, kVkFmtR8Uint, 1u, conf.data(), px_cnt));
+        SmReplayTapFileHeader chdr{SM_REPLAY_TAP_MAGIC, in.frame_id, 0u, SM_REPLAY_TAP_ATT_MASK,
+                                   in.width, in.height, kVkFmtR8Uint, 1u};
+        std::vector<uint8_t> chbytes(sizeof(chdr));
+        std::memcpy(chbytes.data(), &chdr, sizeof(chdr));
+        tx_planes.push_back(AsyncTapWriter::make_atomic_binary_job(
+            make_out_path("confidence_r8ui.bin"), std::move(chbytes), std::move(conf)));
     }
 
     const bool emit_group_plane = (in.pixel_group_ids != nullptr || in.pixel_asset_ids != nullptr);
@@ -184,26 +188,27 @@ void emit_tap_asset_bundle(AsyncTapWriter& writer, const TapBundleEmitInput& in)
             idp.width = in.width;
             idp.height = in.height;
             idp.compression = comp;
-            auto make_u32_ch = [&](const std::string& nm, const std::vector<uint32_t>& v) {
-                ExrChannel c{};
-                c.name = nm; c.type = ExrPixelType::UINT;
-                c.data.resize(px_cnt * 4u);
-                std::memcpy(c.data.data(), v.data(), px_cnt * 4u);
-                return c;
-            };
-            std::vector<uint32_t> ch_draw(px_cnt, 0u), ch_alo(px_cnt, 0u), ch_ahi(px_cnt, 0u), ch_grp(px_cnt, 0u);
-            for (size_t i = 0; i < px_cnt; ++i) {
-                if (in.draw_ids) ch_draw[i] = in.draw_ids[i];
-                if (in.pixel_asset_hashes) {
-                    ch_alo[i] = static_cast<uint32_t>(in.pixel_asset_hashes[i] & 0xFFFFFFFFull);
-                    ch_ahi[i] = static_cast<uint32_t>(in.pixel_asset_hashes[i] >> 32u);
+            ExrChannel c_draw{"draw_id", ExrPixelType::UINT, std::vector<uint8_t>(px_cnt * 4u, 0u)};
+            ExrChannel c_alo{"asset_lo", ExrPixelType::UINT, std::vector<uint8_t>(px_cnt * 4u, 0u)};
+            ExrChannel c_ahi{"asset_hi", ExrPixelType::UINT, std::vector<uint8_t>(px_cnt * 4u, 0u)};
+            ExrChannel c_grp{"group_ref", ExrPixelType::UINT, std::vector<uint8_t>(px_cnt * 4u, 0u)};
+            if (in.draw_ids) std::memcpy(c_draw.data.data(), in.draw_ids, px_cnt * 4u);
+            if (in.pixel_asset_hashes) {
+                uint8_t* alo_p = c_alo.data.data();
+                uint8_t* ahi_p = c_ahi.data.data();
+                for (size_t i = 0; i < px_cnt; ++i) {
+                    const uint64_t h = in.pixel_asset_hashes[i];
+                    const uint32_t lo = static_cast<uint32_t>(h & 0xFFFFFFFFull);
+                    const uint32_t hi = static_cast<uint32_t>(h >> 32u);
+                    std::memcpy(alo_p + i * 4u, &lo, 4u);
+                    std::memcpy(ahi_p + i * 4u, &hi, 4u);
                 }
-                if (in.pixel_group_ids) ch_grp[i] = in.pixel_group_ids[i];
             }
-            idp.channels.push_back(make_u32_ch("draw_id", ch_draw));
-            idp.channels.push_back(make_u32_ch("asset_lo", ch_alo));
-            idp.channels.push_back(make_u32_ch("asset_hi", ch_ahi));
-            idp.channels.push_back(make_u32_ch("group_ref", ch_grp));
+            if (in.pixel_group_ids) std::memcpy(c_grp.data.data(), in.pixel_group_ids, px_cnt * 4u);
+            idp.channels.push_back(std::move(c_draw));
+            idp.channels.push_back(std::move(c_alo));
+            idp.channels.push_back(std::move(c_ahi));
+            idp.channels.push_back(std::move(c_grp));
             idp.string_attrs["smrast_backend"] = in.backend;
             idp.string_attrs["smrast_snapshot_digest"] = in.snapshot.snapshot_digest;
             idp.string_attrs["smrast_snapshot_uri"] = in.snapshot.snapshot_path;
@@ -217,52 +222,62 @@ void emit_tap_asset_bundle(AsyncTapWriter& writer, const TapBundleEmitInput& in)
             evp.width = in.width;
             evp.height = in.height;
             evp.compression = comp;
-            std::vector<uint32_t> ch_aev(px_cnt, 0u), ch_gev(px_cnt, 0u), ch_ccnt(px_cnt, 0u);
-            std::vector<uint32_t> ch_prov(px_cnt, 0u), ch_conf(px_cnt, 0u), ch_valid(px_cnt, 0u);
+            ExrChannel c_aev{"asset_evidence", ExrPixelType::UINT, std::vector<uint8_t>(px_cnt * 4u, 0u)};
+            ExrChannel c_gev{"group_evidence", ExrPixelType::UINT, std::vector<uint8_t>(px_cnt * 4u, 0u)};
+            ExrChannel c_ccnt{"candidate_count", ExrPixelType::UINT, std::vector<uint8_t>(px_cnt * 4u, 0u)};
+            ExrChannel c_prov{"provenance", ExrPixelType::UINT, std::vector<uint8_t>(px_cnt * 4u, 0u)};
+            ExrChannel c_conf{"confidence", ExrPixelType::UINT, std::vector<uint8_t>(px_cnt * 4u, 0u)};
+            ExrChannel c_valid{"valid_mask", ExrPixelType::UINT, std::vector<uint8_t>(px_cnt * 4u, 0u)};
+            uint8_t* p_aev = c_aev.data.data();
+            uint8_t* p_gev = c_gev.data.data();
+            uint8_t* p_ccnt = c_ccnt.data.data();
+            uint8_t* p_prov = c_prov.data.data();
+            uint8_t* p_conf = c_conf.data.data();
+            uint8_t* p_valid = c_valid.data.data();
             for (size_t i = 0; i < px_cnt; ++i) {
                 const uint8_t pv = in.pixel_prov_u8[i];
-                ch_prov[i] = static_cast<uint32_t>(pv);
-                ch_conf[i] = static_cast<uint32_t>(prov_to_confidence(pv));
-                ch_valid[i] = (pv != SM_ASSET_PROV_NONE) ? 1u : 0u;
-                if (in.pixel_asset_ev_u8) {
-                    ch_aev[i] = static_cast<uint32_t>(in.pixel_asset_ev_u8[i]);
-                } else {
-                    ch_aev[i] = (pv == SM_ASSET_PROV_SMAS01) ? 3u
-                              : ((pv == SM_ASSET_PROV_AMBIGUOUS) ? 2u
-                              : ((pv == SM_ASSET_PROV_STATIC_HASH) ? 1u : 0u));
-                }
-                if (in.pixel_group_ev_u8) {
-                    ch_gev[i] = static_cast<uint32_t>(in.pixel_group_ev_u8[i]);
-                } else {
-                    const uint32_t gid = in.pixel_group_ids ? in.pixel_group_ids[i] : 0u;
-                    ch_gev[i] = (gid != 0u) ? 3u : ((pv == SM_ASSET_PROV_AMBIGUOUS) ? 2u : 0u);
-                }
-                if (in.pixel_cand_cnt_u32) {
-                    ch_ccnt[i] = in.pixel_cand_cnt_u32[i];
-                } else {
-                    ch_ccnt[i] = (pv == SM_ASSET_PROV_SMAS01) ? 1u : ((pv == SM_ASSET_PROV_AMBIGUOUS) ? 2u : 0u);
-                }
+                const uint32_t v_prov = static_cast<uint32_t>(pv);
+                const uint32_t v_conf = static_cast<uint32_t>(prov_to_confidence(pv));
+                const uint32_t v_valid = (pv != SM_ASSET_PROV_NONE) ? 1u : 0u;
+                const uint32_t v_aev = in.pixel_asset_ev_u8
+                    ? static_cast<uint32_t>(in.pixel_asset_ev_u8[i])
+                    : ((pv == SM_ASSET_PROV_SMAS01) ? 3u
+                      : ((pv == SM_ASSET_PROV_AMBIGUOUS) ? 2u
+                      : ((pv == SM_ASSET_PROV_STATIC_HASH) ? 1u : 0u)));
+                const uint32_t v_gev = in.pixel_group_ev_u8
+                    ? static_cast<uint32_t>(in.pixel_group_ev_u8[i])
+                    : (((in.pixel_group_ids ? in.pixel_group_ids[i] : 0u) != 0u) ? 3u
+                      : ((pv == SM_ASSET_PROV_AMBIGUOUS) ? 2u : 0u));
+                const uint32_t v_ccnt = in.pixel_cand_cnt_u32
+                    ? in.pixel_cand_cnt_u32[i]
+                    : ((pv == SM_ASSET_PROV_SMAS01) ? 1u : ((pv == SM_ASSET_PROV_AMBIGUOUS) ? 2u : 0u));
+                const size_t bo = i * 4u;
+                std::memcpy(p_aev + bo, &v_aev, 4u);
+                std::memcpy(p_gev + bo, &v_gev, 4u);
+                std::memcpy(p_ccnt + bo, &v_ccnt, 4u);
+                std::memcpy(p_prov + bo, &v_prov, 4u);
+                std::memcpy(p_conf + bo, &v_conf, 4u);
+                std::memcpy(p_valid + bo, &v_valid, 4u);
             }
-            auto make_ev_ch = [&](const char* nm, const std::vector<uint32_t>& src) {
-                ExrChannel c{nm, ExrPixelType::UINT, {}};
-                c.data.resize(px_cnt * 4u);
-                std::memcpy(c.data.data(), src.data(), px_cnt * 4u);
-                return c;
-            };
-            evp.channels.push_back(make_ev_ch("asset_evidence", ch_aev));
-            evp.channels.push_back(make_ev_ch("group_evidence", ch_gev));
-            evp.channels.push_back(make_ev_ch("candidate_count", ch_ccnt));
-            evp.channels.push_back(make_ev_ch("provenance", ch_prov));
-            evp.channels.push_back(make_ev_ch("confidence", ch_conf));
-            evp.channels.push_back(make_ev_ch("valid_mask", ch_valid));
+            evp.channels.push_back(std::move(c_aev));
+            evp.channels.push_back(std::move(c_gev));
+            evp.channels.push_back(std::move(c_ccnt));
+            evp.channels.push_back(std::move(c_prov));
+            evp.channels.push_back(std::move(c_conf));
+            evp.channels.push_back(std::move(c_valid));
             parts.push_back(std::move(evp));
         }
         // Cryptomatte 1.2 part ("crypto_asset")
         if (in.pixel_asset_hashes) {
             std::map<uint64_t, std::string> id_names;
+            std::unordered_set<uint64_t> seen_h;
+            seen_h.reserve(256u);
+            uint64_t last_h = 0u;
             for (size_t i = 0; i < px_cnt; ++i) {
-                uint64_t h = in.pixel_asset_hashes[i];
-                if (h == 0u || id_names.count(h)) continue;
+                const uint64_t h = in.pixel_asset_hashes[i];
+                if (h == 0u || h == last_h) continue;
+                last_h = h;
+                if (!seen_h.insert(h).second) continue;
                 uint32_t aid = in.pixel_asset_ids ? in.pixel_asset_ids[i] : 0u;
                 const SmAssetEntry* ae = (aid && in.opt_asset_index && !in.opt_asset_index->empty())
                     ? in.opt_asset_index->get(aid) : nullptr;
@@ -301,15 +316,26 @@ void emit_tap_asset_bundle(AsyncTapWriter& writer, const TapBundleEmitInput& in)
     if (in.pixel_prov_u8 && in.pixel_img_ids && in.pixel_asset_ids && in.pixel_asset_hashes) {
         std::unordered_map<LegendKey, LegendRec, LegendKeyHash> agg;
         agg.reserve(512u);
+        bool has_last_k = false;
+        LegendKey last_k{};
+        LegendRec* last_lr = nullptr;
         for (size_t i = 0; i < px_cnt; ++i) {
             if (in.pixel_prov_u8[i] == SM_ASSET_PROV_NONE) continue;
             const uint32_t gid = in.pixel_group_ids ? in.pixel_group_ids[i] : 0u;
-            auto& lr = agg[{in.pixel_img_ids[i], in.pixel_asset_ids[i], gid}];
-            lr.px++;
-            lr.aid = in.pixel_asset_ids[i];
-            lr.gid = gid;
-            lr.hash = in.pixel_asset_hashes[i];
-            lr.prov = in.pixel_prov_u8[i];
+            const LegendKey k{in.pixel_img_ids[i], in.pixel_asset_ids[i], gid};
+            if (!has_last_k || !(k == last_k)) {
+                last_k = k;
+                has_last_k = true;
+                last_lr = &agg[k];
+                last_lr->aid = k.aid;
+                last_lr->gid = gid;
+                last_lr->hash = in.pixel_asset_hashes[i];
+                last_lr->prov = in.pixel_prov_u8[i];
+            } else {
+                last_lr->hash = in.pixel_asset_hashes[i];
+                last_lr->prov = in.pixel_prov_u8[i];
+            }
+            last_lr->px++;
         }
         std::vector<std::pair<LegendKey, LegendRec>> rows(agg.begin(), agg.end());
         std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {

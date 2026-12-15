@@ -67,6 +67,61 @@ static inline void prov_to_rgb(uint8_t p, uint8_t& r, uint8_t& g, uint8_t& b) no
 
 } // namespace
 
+namespace {
+
+bool write_file_direct(const std::string& dst,
+                       const uint8_t* p0, size_t n0,
+                       const uint8_t* p1, size_t n1,
+                       std::string& err_out) {
+    FILE* f = std::fopen(dst.c_str(), "wb");
+    if (!f) {
+        err_out = "fopen(" + dst + ") failed: " + std::strerror(errno);
+        return false;
+    }
+    bool ok = true;
+    if (n0 > 0u && p0) {
+        if (std::fwrite(p0, 1, n0, f) != n0) {
+            ok = false;
+            err_out = "fwrite(part0, " + dst + ") short write: " + std::strerror(errno);
+        }
+    }
+    if (ok && n1 > 0u && p1) {
+        if (std::fwrite(p1, 1, n1, f) != n1) {
+            ok = false;
+            err_out = "fwrite(part1, " + dst + ") short write: " + std::strerror(errno);
+        }
+    }
+    if (ok && std::fflush(f) != 0) {
+        ok = false;
+        err_out = "fflush(" + dst + ") failed: " + std::strerror(errno);
+    }
+    if (std::fclose(f) != 0 && ok) {
+        ok = false;
+        err_out = "fclose(" + dst + ") failed: " + std::strerror(errno);
+    }
+    if (!ok) {
+        std::remove(dst.c_str());
+        return false;
+    }
+    return true;
+}
+
+template <typename Fn>
+void visit_job_paths(const AsyncTapWriter::Job& j, Fn&& fn) {
+    if (j.kind == AsyncTapWriter::JobKind::FrameTransaction) {
+        for (const auto& pj : j.tx_planes) {
+            if (!pj.path.empty()) fn(pj.path);
+        }
+        for (const auto& cj : j.tx_commit) {
+            if (!cj.path.empty()) fn(cj.path);
+        }
+    } else if (!j.path.empty()) {
+        fn(j.path);
+    }
+}
+
+} // namespace
+
 bool write_file_atomic(const std::string& path,
                        const uint8_t* p0, size_t n0,
                        const uint8_t* p1, size_t n1,
@@ -75,34 +130,7 @@ bool write_file_atomic(const std::string& path,
     char suffix[64];
     std::snprintf(suffix, sizeof(suffix), ".tmp.%d.%llu", (int)getpid(), (unsigned long long)seq);
     const std::string tmp = path + suffix;
-    FILE* f = std::fopen(tmp.c_str(), "wb");
-    if (!f) {
-        err_out = "fopen(" + tmp + ") failed: " + std::strerror(errno);
-        return false;
-    }
-    bool ok = true;
-    if (n0 > 0u && p0) {
-        if (std::fwrite(p0, 1, n0, f) != n0) {
-            ok = false;
-            err_out = "fwrite(part0, " + tmp + ") short write: " + std::strerror(errno);
-        }
-    }
-    if (ok && n1 > 0u && p1) {
-        if (std::fwrite(p1, 1, n1, f) != n1) {
-            ok = false;
-            err_out = "fwrite(part1, " + tmp + ") short write: " + std::strerror(errno);
-        }
-    }
-    if (ok && std::fflush(f) != 0) {
-        ok = false;
-        err_out = "fflush(" + tmp + ") failed: " + std::strerror(errno);
-    }
-    if (std::fclose(f) != 0 && ok) {
-        ok = false;
-        err_out = "fclose(" + tmp + ") failed: " + std::strerror(errno);
-    }
-    if (!ok) {
-        std::remove(tmp.c_str());
+    if (!write_file_direct(tmp, p0, n0, p1, n1, err_out)) {
         return false;
     }
     if (std::rename(tmp.c_str(), path.c_str()) != 0) {
@@ -117,14 +145,24 @@ AsyncTapWriter::~AsyncTapWriter() {
     stop();
 }
 
-void AsyncTapWriter::start(size_t max_queued_bytes) {
+void AsyncTapWriter::start(size_t max_queued_bytes, uint32_t num_workers) {
     std::lock_guard<std::mutex> lk(mtx_);
     if (running_) return;
     max_queued_bytes_ = std::max<size_t>(max_queued_bytes, 64ull << 10); // allow small quotas in tests (min 64 KiB)
     max_queued_bytes_atomic_.store(max_queued_bytes_, std::memory_order_release);
+    uint32_t n = num_workers;
+    if (n == 0u) {
+        const uint32_t hw = std::thread::hardware_concurrency();
+        n = std::clamp(hw > 1u ? (hw / 2u) : 1u, 2u, 8u);
+    }
     stop_requested_ = false;
     running_ = true;
-    worker_ = std::thread(&AsyncTapWriter::worker_loop, this);
+    worker_count_atomic_.store(n, std::memory_order_release);
+    workers_.clear();
+    workers_.reserve(n);
+    for (uint32_t i = 0u; i < n; ++i) {
+        workers_.emplace_back(&AsyncTapWriter::worker_loop, this);
+    }
 }
 
 size_t AsyncTapWriter::queued_bytes() const noexcept {
@@ -133,18 +171,23 @@ size_t AsyncTapWriter::queued_bytes() const noexcept {
 }
 
 void AsyncTapWriter::stop() {
+    std::vector<std::thread> to_join;
     {
         std::lock_guard<std::mutex> lk(mtx_);
         if (!running_) return;
         stop_requested_ = true;
+        to_join.swap(workers_);
     }
     cv_not_empty_.notify_all();
     cv_space_.notify_all();
-    if (worker_.joinable()) worker_.join();
+    for (auto& th : to_join) {
+        if (th.joinable()) th.join();
+    }
     {
         std::lock_guard<std::mutex> lk(mtx_);
         running_ = false;
         stop_requested_ = false;
+        worker_count_atomic_.store(0u, std::memory_order_release);
     }
 }
 
@@ -168,8 +211,7 @@ void AsyncTapWriter::enqueue_job(Job&& job) {
         lk.unlock();
         std::string err;
         uint64_t fw = 0, bw = 0;
-        uint64_t seq = files_written_.load(std::memory_order_relaxed) + 1u;
-        if (execute_job(job, seq, err, fw, bw)) {
+        if (execute_job(job, job.path, /*direct_stage=*/false, /*exr_threads=*/0u, err, fw, bw)) {
             files_written_.fetch_add(fw, std::memory_order_release);
             bytes_written_.fetch_add(bw, std::memory_order_release);
         } else {
@@ -300,15 +342,48 @@ void AsyncTapWriter::enqueue_prov_ppm(std::string path, uint32_t w, uint32_t h, 
     enqueue_job(make_prov_ppm_job(std::move(path), w, h, std::move(prov)));
 }
 
-bool AsyncTapWriter::execute_job(const Job& job, uint64_t& seq, std::string& err_out, uint64_t& files_out, uint64_t& bytes_out) {
+void AsyncTapWriter::enqueue_custom(std::string path, size_t accounted_bytes,
+                                    std::function<bool(std::string& err_out, uint64_t& bytes_out)> fn) {
+    Job j{};
+    j.kind = JobKind::Custom;
+    j.path = std::move(path);
+    j.accounted_bytes = accounted_bytes + 64u;
+    j.custom_fn = std::move(fn);
+    enqueue_job(std::move(j));
+}
+
+size_t AsyncTapWriter::find_ready_job_locked() const {
+    if (queue_.empty()) return 0u;
+    if (active_paths_.empty()) return 0u;
+    // Preserve strict per-path FIFO ordering across both single-file jobs and multi-file FrameTransactions.
+    std::unordered_set<std::string> blocked;
+    for (size_t i = 0u; i < queue_.size(); ++i) {
+        bool conflict = false;
+        visit_job_paths(queue_[i], [&](const std::string& p) {
+            if (!conflict && (active_paths_.count(p) != 0u || blocked.count(p) != 0u)) {
+                conflict = true;
+            }
+        });
+        if (!conflict) return i;
+        visit_job_paths(queue_[i], [&](const std::string& p) { blocked.insert(p); });
+    }
+    return queue_.size();
+}
+
+bool AsyncTapWriter::execute_job(const Job& job, const std::string& target_path, bool direct_stage,
+                                 uint32_t exr_threads, std::string& err_out, uint64_t& files_out, uint64_t& bytes_out) {
     files_out = 0u;
     bytes_out = 0u;
+    auto write_out = [&](const uint8_t* p0, size_t n0, const uint8_t* p1, size_t n1) -> bool {
+        if (direct_stage) {
+            return write_file_direct(target_path, p0, n0, p1, n1, err_out);
+        }
+        return write_file_atomic(target_path, p0, n0, p1, n1, alloc_seq(), err_out);
+    };
     switch (job.kind) {
         case JobKind::AtomicBinary: {
-            if (!write_file_atomic(job.path,
-                                   job.header.empty() ? nullptr : job.header.data(), job.header.size(),
-                                   job.payload.empty() ? nullptr : job.payload.data(), job.payload.size(),
-                                   ++seq, err_out)) {
+            if (!write_out(job.header.empty() ? nullptr : job.header.data(), job.header.size(),
+                           job.payload.empty() ? nullptr : job.payload.data(), job.payload.size())) {
                 return false;
             }
             files_out = 1u;
@@ -316,9 +391,8 @@ bool AsyncTapWriter::execute_job(const Job& job, uint64_t& seq, std::string& err
             return true;
         }
         case JobKind::AtomicText: {
-            if (!write_file_atomic(job.path,
-                                   reinterpret_cast<const uint8_t*>(job.text.data()), job.text.size(),
-                                   nullptr, 0u, ++seq, err_out)) {
+            if (!write_out(reinterpret_cast<const uint8_t*>(job.text.data()), job.text.size(),
+                           nullptr, 0u)) {
                 return false;
             }
             files_out = 1u;
@@ -361,9 +435,8 @@ bool AsyncTapWriter::execute_job(const Job& job, uint64_t& seq, std::string& err
                     rgb[i * 3u + 2u] = is_bgra ? s[i * 4u + 0u] : s[i * 4u + 2u];
                 }
             }
-            if (!write_file_atomic(job.path,
-                                   reinterpret_cast<const uint8_t*>(hdr), (size_t)hlen,
-                                   rgb.data(), rgb.size(), ++seq, err_out)) {
+            if (!write_out(reinterpret_cast<const uint8_t*>(hdr), (size_t)hlen,
+                           rgb.data(), rgb.size())) {
                 return false;
             }
             files_out = 1u;
@@ -379,9 +452,8 @@ bool AsyncTapWriter::execute_job(const Job& job, uint64_t& seq, std::string& err
             for (size_t i = 0; i < n; ++i) {
                 hash_to_rgb(job.hashes[i], rgb[i * 3u + 0u], rgb[i * 3u + 1u], rgb[i * 3u + 2u]);
             }
-            if (!write_file_atomic(job.path,
-                                   reinterpret_cast<const uint8_t*>(hdr), (size_t)hlen,
-                                   rgb.data(), rgb.size(), ++seq, err_out)) {
+            if (!write_out(reinterpret_cast<const uint8_t*>(hdr), (size_t)hlen,
+                           rgb.data(), rgb.size())) {
                 return false;
             }
             files_out = 1u;
@@ -397,9 +469,8 @@ bool AsyncTapWriter::execute_job(const Job& job, uint64_t& seq, std::string& err
             for (size_t i = 0; i < n; ++i) {
                 prov_to_rgb(job.payload[i], rgb[i * 3u + 0u], rgb[i * 3u + 1u], rgb[i * 3u + 2u]);
             }
-            if (!write_file_atomic(job.path,
-                                   reinterpret_cast<const uint8_t*>(hdr), (size_t)hlen,
-                                   rgb.data(), rgb.size(), ++seq, err_out)) {
+            if (!write_out(reinterpret_cast<const uint8_t*>(hdr), (size_t)hlen,
+                           rgb.data(), rgb.size())) {
                 return false;
             }
             files_out = 1u;
@@ -408,14 +479,28 @@ bool AsyncTapWriter::execute_job(const Job& job, uint64_t& seq, std::string& err
         }
         case JobKind::EncodeExr: {
             std::vector<uint8_t> exr_bytes;
-            if (!encode_exr_multipart(job.exr_parts, exr_bytes, &err_out)) {
+            if (!encode_exr_multipart(job.exr_parts, exr_bytes, &err_out, exr_threads)) {
                 return false;
             }
-            if (!write_file_atomic(job.path, exr_bytes.data(), exr_bytes.size(), nullptr, 0u, ++seq, err_out)) {
+            if (!write_out(exr_bytes.data(), exr_bytes.size(), nullptr, 0u)) {
                 return false;
             }
             files_out = 1u;
             bytes_out = exr_bytes.size();
+            return true;
+        }
+        case JobKind::Custom: {
+            if (!job.custom_fn) {
+                err_out = "Custom job missing callback (" + target_path + ")";
+                return false;
+            }
+            uint64_t cb_bytes = 0u;
+            if (!job.custom_fn(err_out, cb_bytes)) {
+                if (err_out.empty()) err_out = "Custom job failed (" + target_path + ")";
+                return false;
+            }
+            files_out = 1u;
+            bytes_out = cb_bytes;
             return true;
         }
         case JobKind::FrameTransaction: {
@@ -443,16 +528,17 @@ bool AsyncTapWriter::execute_job(const Job& job, uint64_t& seq, std::string& err
 
             auto stage_one = [&](const Job& sub) -> bool {
                 char suffix[64];
-                std::snprintf(suffix, sizeof(suffix), ".txstage.%d.%llu", (int)getpid(), (unsigned long long)(++seq));
-                Job staged_sub = sub;
-                staged_sub.path = sub.path + suffix;
+                std::snprintf(suffix, sizeof(suffix), ".txstage.%d.%llu",
+                              (int)getpid(), (unsigned long long)alloc_seq());
+                std::string stage_path = sub.path + suffix;
                 uint64_t pf = 0u, pb = 0u;
-                if (!execute_job(staged_sub, seq, err_out, pf, pb)) {
-                    std::remove(staged_sub.path.c_str());
+                // Stage directly into unique .txstage path without deep-copying sub's buffers or double-renaming.
+                if (!execute_job(sub, stage_path, /*direct_stage=*/true, exr_threads, err_out, pf, pb)) {
+                    std::remove(stage_path.c_str());
                     return false;
                 }
                 StagedItem it{};
-                it.tmp_path = std::move(staged_sub.path);
+                it.tmp_path = std::move(stage_path);
                 it.final_path = sub.path;
                 it.bytes = pb;
                 staged.push_back(std::move(it));
@@ -486,7 +572,7 @@ bool AsyncTapWriter::execute_job(const Job& job, uint64_t& seq, std::string& err
                         break;
                     }
                     char bsuf[64];
-                    std::snprintf(bsuf, sizeof(bsuf), ".txbak.%d.%llu", (int)getpid(), (unsigned long long)(++seq));
+                    std::snprintf(bsuf, sizeof(bsuf), ".txbak.%d.%llu", (int)getpid(), (unsigned long long)alloc_seq());
                     st.bak_path = st.final_path + bsuf;
                     if (std::rename(st.final_path.c_str(), st.bak_path.c_str()) == 0) {
                         st.had_existing = true;
@@ -534,27 +620,41 @@ bool AsyncTapWriter::execute_job(const Job& job, uint64_t& seq, std::string& err
 }
 
 void AsyncTapWriter::worker_loop() {
-    uint64_t seq = 0;
     for (;;) {
         Job job{};
+        uint32_t exr_threads = 1u;
         {
             std::unique_lock<std::mutex> lk(mtx_);
-            cv_not_empty_.wait(lk, [&]() { return stop_requested_ || !queue_.empty(); });
+            size_t pick = queue_.size();
+            cv_not_empty_.wait(lk, [&]() {
+                if (queue_.empty()) return stop_requested_;
+                pick = find_ready_job_locked();
+                return pick < queue_.size();
+            });
             if (queue_.empty()) {
                 if (stop_requested_) break;
                 continue;
             }
-            job = std::move(queue_.front());
-            queue_.pop_front();
+            job = std::move(queue_[pick]);
+            queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(pick));
+            visit_job_paths(job, [&](const std::string& p) { active_paths_.insert(p); });
             if (queued_bytes_ >= job.accounted_bytes) queued_bytes_ -= job.accounted_bytes;
             else queued_bytes_ = 0u;
             in_flight_bytes_ += job.accounted_bytes;
             in_flight_++;
+            const uint32_t nw = worker_count_atomic_.load(std::memory_order_relaxed);
+            if (nw <= 1u) {
+                exr_threads = 0u; // single writer thread -> auto-parallel EXR scanlines
+            } else if (queue_.empty() && in_flight_ == 1u) {
+                exr_threads = std::min<uint32_t>(4u, nw); // speed up isolated/tail EXR frames without oversubscribing
+            } else {
+                exr_threads = 1u;
+            }
         }
 
         std::string err;
         uint64_t fw = 0, bw = 0;
-        bool ok = execute_job(job, seq, err, fw, bw);
+        bool ok = execute_job(job, job.path, /*direct_stage=*/false, exr_threads, err, fw, bw);
         if (ok) {
             files_written_.fetch_add(fw, std::memory_order_release);
             bytes_written_.fetch_add(bw, std::memory_order_release);
@@ -567,16 +667,20 @@ void AsyncTapWriter::worker_loop() {
             std::fprintf(stderr, "[AsyncTapWriter] ERROR: %s\n", err.c_str());
         }
 
+        bool wake_peers = false;
         {
             std::lock_guard<std::mutex> lk(mtx_);
+            visit_job_paths(job, [&](const std::string& p) { active_paths_.erase(p); });
             if (in_flight_bytes_ >= job.accounted_bytes) in_flight_bytes_ -= job.accounted_bytes;
             else in_flight_bytes_ = 0u;
             in_flight_--;
+            wake_peers = !queue_.empty() || (stop_requested_ && queue_.empty());
             if (queue_.empty() && in_flight_ == 0u) {
                 cv_drained_.notify_all();
             }
         }
         cv_space_.notify_one();
+        if (wake_peers) cv_not_empty_.notify_all();
     }
 }
 

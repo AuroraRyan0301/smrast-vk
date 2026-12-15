@@ -3640,6 +3640,94 @@ TEST_CASE("AsyncTapWriter Bounded Atomic I/O & GPU Reduction Shader Validation (
         std::remove(prv_p.c_str());
     }
 
+    SUBCASE("AsyncTapWriter multi-worker pool preserves per-path FIFO, atomic rollback, and custom jobs") {
+        char tmpl[] = "/tmp/smrast_aw_mp_XXXXXX";
+        char* td = mkdtemp(tmpl);
+        REQUIRE(td != nullptr);
+        const std::string dir(td);
+        const std::string fifo_p = dir + "/same_path.txt";
+        const std::string p1 = dir + "/tx_ok.bin";
+        const std::string p2_dir = dir + "/tx_blocker_dir";
+        const std::string man = dir + "/tx_manifest.json";
+        const std::string cust_p = dir + "/custom.ppm";
+        REQUIRE_EQ(mkdir(p2_dir.c_str(), 0755), 0);
+
+        auto read_str = [](const std::string& p) -> std::string {
+            FILE* f = std::fopen(p.c_str(), "rb");
+            if (!f) return "";
+            std::string s(256u, '\0');
+            size_t n = std::fread(s.data(), 1u, s.size(), f);
+            std::fclose(f);
+            s.resize(n);
+            return s;
+        };
+
+        smrast::tap::AsyncTapWriter w;
+        w.start(64ull << 20, 4u);
+        CHECK_EQ(w.worker_count(), 4u);
+
+        // Concurrent distinct frames + EXR transactions
+        for (int f = 0; f < 8; ++f) {
+            smrast::tap::ExrPart ep{};
+            ep.name = "id"; ep.width = 16u; ep.height = 16u;
+            ep.compression = smrast::tap::exr_zips_available() ? smrast::tap::ExrCompression::ZIPS : smrast::tap::ExrCompression::NONE;
+            ep.channels.push_back({"A", smrast::tap::ExrPixelType::UINT, std::vector<uint8_t>(16u * 16u * 4u, static_cast<uint8_t>(f + 1))});
+            std::vector<smrast::tap::AsyncTapWriter::Job> planes;
+            planes.push_back(smrast::tap::AsyncTapWriter::make_encode_exr_job(dir + "/f" + std::to_string(f) + ".exr", {ep}));
+            planes.push_back(smrast::tap::AsyncTapWriter::make_atomic_binary_job(dir + "/f" + std::to_string(f) + ".bin", {1, 2, 3, 4}, {static_cast<uint8_t>(f)}));
+            auto commit = smrast::tap::AsyncTapWriter::make_atomic_text_job(dir + "/f" + std::to_string(f) + ".json", "{\"f\":" + std::to_string(f) + "}");
+            w.enqueue_frame_transaction(std::move(planes), std::move(commit));
+        }
+
+        // Strict per-path FIFO: 16 back-to-back writes to same_path.txt without flushing -> final must be "gen_15"
+        for (int g = 0; g < 16; ++g) {
+            w.enqueue_atomic_text(fifo_p, "gen_" + std::to_string(g));
+        }
+
+        // Custom job
+        w.enqueue_custom(cust_p, 16u, [cust_p](std::string& err, uint64_t& bytes) -> bool {
+            const uint8_t d[4] = {9, 8, 7, 6};
+            bytes = 4u;
+            return smrast::tap::write_file_atomic(cust_p, d, 4u, nullptr, 0u, 1u, err);
+        });
+
+        CHECK(w.flush_and_check());
+        CHECK_EQ(read_str(fifo_p), "gen_15");
+        CHECK_EQ(read_str(cust_p).size(), 4u);
+
+        // Seed gen1 then run failing FrameTransaction on same target under 4 workers -> gen1 stays intact
+        w.enqueue_atomic_text(p1, "GEN1");
+        w.enqueue_atomic_text(man, "M1");
+        CHECK(w.flush_and_check());
+        std::vector<smrast::tap::AsyncTapWriter::Job> bad_planes;
+        bad_planes.push_back(smrast::tap::AsyncTapWriter::make_atomic_text_job(p1, "GEN2"));
+        bad_planes.push_back(smrast::tap::AsyncTapWriter::make_atomic_text_job(p2_dir, "FAIL"));
+        w.enqueue_frame_transaction(std::move(bad_planes), smrast::tap::AsyncTapWriter::make_atomic_text_job(man, "M2"));
+        CHECK_FALSE(w.flush_and_check());
+        CHECK_EQ(read_str(p1), "GEN1");
+        CHECK_EQ(read_str(man), "M1");
+
+        // Auto worker count (0 -> 2..8)
+        w.stop();
+        CHECK_EQ(w.worker_count(), 0u);
+        w.start(4ull << 20, 0u);
+        CHECK(w.worker_count() >= 2u);
+        CHECK(w.worker_count() <= 8u);
+        w.stop();
+
+        for (int f = 0; f < 8; ++f) {
+            std::remove((dir + "/f" + std::to_string(f) + ".exr").c_str());
+            std::remove((dir + "/f" + std::to_string(f) + ".bin").c_str());
+            std::remove((dir + "/f" + std::to_string(f) + ".json").c_str());
+        }
+        std::remove(fifo_p.c_str());
+        std::remove(p1.c_str());
+        std::remove(man.c_str());
+        std::remove(cust_p.c_str());
+        rmdir(p2_dir.c_str());
+        rmdir(td);
+    }
+
     SUBCASE("GPU unique-asset reduction compute shader compiles and passes Khronos spirv-val") {
         const bool have_tools =
             (std::system("command -v glslangValidator >/dev/null 2>&1 && command -v spirv-val >/dev/null 2>&1") == 0);
