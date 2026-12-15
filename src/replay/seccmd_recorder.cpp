@@ -428,8 +428,10 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                         }
                     }
                     if (!sync_mode && dsid) {
-                        auto uit = ds_is_uab.find(dsid);
-                        if (uit == ds_is_uab.end() || !uit->second) {
+                        {
+                            // Track both non-UAB and UPDATE_AFTER_BIND sets: Vulkan forbids overwriting
+                            // dynamically-accessed UAB slots (VUID-vkUpdateDescriptorSets-None-03047),
+                            // and host-side fence waits that protected slot recycling are not replayed.
                             VkDescriptorSet live_ds = scratch_ds[k];
                             auto& st = bound_non_uab_ds[dsid];
                             if (st.live_ds != live_ds) {

@@ -801,7 +801,7 @@ void VkReplayEngine::retire_slot(size_t s) {
     bool proven_complete = true;
     bool waited_mq_lanes = false;
     if (mq_present_inflight[s] && !device_lost && mq_present_fences[s]) {
-        if (mq_reorderer.pending_count() > 0u || dag_tracker.unresolved_count() > 0u) {
+        if (mq_reorderer.pending_count() > 0u || dag_tracker.unresolved_count() > 0u || !pending_v2_commits.empty()) {
             // Bounded non-blocking poll when cross-frame future producers are still pending
             if (GetFenceStatus && GetFenceStatus(dev, mq_present_fences[s]) == VK_SUCCESS) {
                 ResetFences(dev, 1, &mq_present_fences[s]);
@@ -811,6 +811,7 @@ void VkReplayEngine::retire_slot(size_t s) {
             }
             for (uint8_t l = 0; l < 4u; ++l) reap_mq_slot(l);
         } else {
+            if (coal_active) flush_coalesced_mq();
             auto wt0 = std::chrono::steady_clock::now();
             VkResult wr = WaitForFences(dev, 1, &mq_present_fences[s], VK_TRUE, 30000000000ull);
             prof_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wt0).count();
@@ -818,7 +819,13 @@ void VkReplayEngine::retire_slot(size_t s) {
                 stat_submit_fail++;
                 sync_faulted = true;
                 proven_complete = false;
-                fprintf(stderr, "[replay] ERROR: retire_slot(%zu) mq_present WaitForFences r=%d\n", s, (int)wr);
+                fprintf(stderr, "[replay] ERROR: retire_slot(%zu) mq_present WaitForFences r=%d "
+                        "(cur_slot=%zu safe_depth=%u v2_pend=%zu reord=%zu dag_unres=%zu "
+                        "inflight=[%zu,%zu,%zu,%zu] coal=%d copy_grps=%zu destroys=%d)\n",
+                        s, (int)wr, cur_slot, (unsigned)cur_frame_safe_depth,
+                        pending_v2_commits.size(), mq_reorderer.pending_count(), dag_tracker.unresolved_count(),
+                        mq_inflight[0].size(), mq_inflight[1].size(), mq_inflight[2].size(), mq_inflight[3].size(),
+                        (int)coal_active, pending_copy_groups.size(), (int)!sl.destroys.empty());
                 if (wr == VK_ERROR_DEVICE_LOST) device_lost = true;
             } else {
                 ResetFences(dev, 1, &mq_present_fences[s]);
@@ -827,8 +834,24 @@ void VkReplayEngine::retire_slot(size_t s) {
                     if (wait_resolved_mq_lanes() != VK_SUCCESS || dag_tracker.unresolved_count() > 0u || !pending_v2_commits.empty()) proven_complete = false;
                     else waited_mq_lanes = true;
                 } else {
+                    for (uint8_t l = 1u; l < 3u && !device_lost; ++l) {
+                        const uint64_t req = mq_present_lane_val[s][l];
+                        if (req <= lane_completed_val[l]) continue;
+                        if (lane_done_sem[l] && WaitSemaphores && req <= lane_resolved_val(l)) {
+                            auto wt1 = std::chrono::steady_clock::now();
+                            VkResult lwr = wait_timeline_sem_bounded(WaitSemaphores, dev, lane_done_sem[l], req,
+                                                                     sync_faulted, device_lost, stat_submit_fail,
+                                                                     "retire_slot async lane");
+                            prof_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wt1).count();
+                            if (lwr == VK_SUCCESS && req > lane_completed_val[l]) lane_completed_val[l] = req;
+                            else if (lwr != VK_SUCCESS) proven_complete = false;
+                        } else {
+                            proven_complete = false;
+                        }
+                    }
                     for (uint8_t l = 0; l < 4u; ++l) reap_mq_slot(l);
                 }
+                for (int _l = 0; _l < 3; ++_l) mq_present_lane_val[s][_l] = 0ull;
             }
         }
     }
@@ -1065,15 +1088,14 @@ void VkReplayEngine::resolve_ds_hazards(const std::vector<uint64_t>& mutated_ds)
         }
     }
     // Step 2: Targeted MQ per-lane timeline semaphore wait (ZERO vkQueueWaitIdle / global drain!)
-    if (coal_active && coal_lane < 3u && plan.req_mq_lane_val[coal_lane] >= coal_cand_lane_val) {
-        flush_coalesced_mq();
-    }
+    if (coal_active) flush_coalesced_mq();
     bool need_fallback_drain = false;
+    bool all_waits_ok = true;
     if (seen_mq) {
         for (uint8_t l = 0u; l < 3u; ++l) {
             const uint64_t req = plan.req_mq_lane_val[l];
             if (req <= lane_completed_val[l]) continue;
-            if (lane_done_sem[l] && WaitSemaphores && req <= lane_done_val[l] && !device_lost) {
+            if (lane_done_sem[l] && WaitSemaphores && req <= lane_done_val[l] && req <= lane_resolved_val(l) && !device_lost) {
                 auto wt0 = std::chrono::steady_clock::now();
                 VkResult wr = wait_timeline_sem_bounded(WaitSemaphores, dev, lane_done_sem[l], req,
                                                         sync_faulted, device_lost, stat_submit_fail,
@@ -1082,6 +1104,43 @@ void VkReplayEngine::resolve_ds_hazards(const std::vector<uint64_t>& mutated_ds)
                 if (wr == VK_SUCCESS) {
                     if (req > lane_completed_val[l]) lane_completed_val[l] = req;
                     reap_mq_slot(l);
+                } else {
+                    all_waits_ok = false;
+                    uint64_t lcur[3] = {0,0,0}, ucur = 0;
+                    if (GetSemaphoreCounterValue) {
+                        for (int _k = 0; _k < 3; ++_k) if (lane_done_sem[_k]) GetSemaphoreCounterValue(dev, lane_done_sem[_k], &lcur[_k]);
+                        if (upload_sem) GetSemaphoreCounterValue(dev, upload_sem, &ucur);
+                    }
+                    fprintf(stderr, "[replay]   ds_wait lane=%u req=%llu done=%llu res=%llu lcur=[%llu/%llu,%llu/%llu,%llu/%llu] up=%llu/%llu v2=%zu reord=%zu unres=%zu\n",
+                            (unsigned)l, (unsigned long long)req, (unsigned long long)lane_done_val[l], (unsigned long long)lane_resolved_val(l),
+                            (unsigned long long)lcur[0], (unsigned long long)lane_done_val[0],
+                            (unsigned long long)lcur[1], (unsigned long long)lane_done_val[1],
+                            (unsigned long long)lcur[2], (unsigned long long)lane_done_val[2],
+                            (unsigned long long)ucur, (unsigned long long)upload_sem_val,
+                            pending_v2_commits.size(), mq_reorderer.pending_count(), dag_tracker.unresolved_count());
+                    const auto& ld = last_lane_sub[l];
+                    VkResult fstat = (GetFenceStatus && !mq_inflight[l].empty() && mq_inflight[l].back().fence)
+                                     ? GetFenceStatus(dev, mq_inflight[l].back().fence) : VK_NOT_READY;
+                    fprintf(stderr, "[replay]   last_sub[%u] kind=%s val=%llu mq=%llu sp=%llu subs=%u cbs=%u fstat=%d waits=%zu sigs=%zu\n",
+                            (unsigned)l, ld.kind, (unsigned long long)ld.val, (unsigned long long)ld.mq_seq,
+                            (unsigned long long)ld.sparse_seq, ld.n_subs, ld.n_cbs, (int)fstat, ld.waits.size(), ld.sigs.size());
+                    for (size_t wi = 0; wi < ld.waits.size() && wi < 16u; ++wi) {
+                        uint64_t cv = 0;
+                        if (ld.waits[wi].is_tl && GetSemaphoreCounterValue && ld.waits[wi].sem)
+                            GetSemaphoreCounterValue(dev, ld.waits[wi].sem, &cv);
+                        fprintf(stderr, "[replay]     w[%zu] id=0x%llx tl=%u req=%llu cur=%llu up=%d\n",
+                                wi, (unsigned long long)ld.waits[wi].id, (unsigned)ld.waits[wi].is_tl,
+                                (unsigned long long)ld.waits[wi].val, (unsigned long long)cv,
+                                (int)(ld.waits[wi].sem == upload_sem));
+                    }
+                    for (size_t si = 0; si < ld.sigs.size() && si < 16u; ++si) {
+                        uint64_t cv = 0;
+                        if (ld.sigs[si].is_tl && GetSemaphoreCounterValue && ld.sigs[si].sem)
+                            GetSemaphoreCounterValue(dev, ld.sigs[si].sem, &cv);
+                        fprintf(stderr, "[replay]     s[%zu] id=0x%llx tl=%u val=%llu cur=%llu\n",
+                                si, (unsigned long long)ld.sigs[si].id, (unsigned)ld.sigs[si].is_tl,
+                                (unsigned long long)ld.sigs[si].val, (unsigned long long)cv);
+                    }
                 }
             } else {
                 need_fallback_drain = true;
@@ -1112,7 +1171,7 @@ void VkReplayEngine::resolve_ds_hazards(const std::vector<uint64_t>& mutated_ds)
     if (need_fallback_drain && has_gpu_work_inflight()) {
         stat_drain_ds++;
         drain_all_gpu(DrainReason::DsHazard);
-    } else {
+    } else if (all_waits_ok && !device_lost) {
         for (uint64_t dsid : mutated_ds) bound_non_uab_ds.erase(dsid);
     }
 }
@@ -1183,6 +1242,7 @@ bool VkReplayEngine::drain_all_gpu(DrainReason reason) {
                 ResetFences(dev, 1, &mq_present_fences[s]);
             }
             mq_present_inflight[s] = false;
+            for (int _l = 0; _l < 3; ++_l) mq_present_lane_val[s][_l] = 0ull;
             FrameSlot& sl = slots[s];
             if (sl.in_flight && !device_lost && sl.fence) ResetFences(dev, 1, &sl.fence);
             sl.in_flight = false;
@@ -2091,6 +2151,17 @@ void VkReplayEngine::flush_coalesced_mq() {
             }
             hazard_tracker.record_opaque_read(lane, cand_lane_val);
         }
+        if (lane < 3u && cand_lane_val > 0) {
+            auto& ld = last_lane_sub[lane];
+            ld.kind = "coal"; ld.val = cand_lane_val; ld.mq_seq = stat_mq_submits; ld.sparse_seq = stat_sparse_binds;
+            ld.n_subs = (uint32_t)subs.size(); ld.n_cbs = 0;
+            ld.waits.clear(); ld.sigs.clear();
+            for (const auto& sub : subs) {
+                ld.n_cbs += (uint32_t)sub.cb_infos.size();
+                for (const auto& w : sub.w_infos) ld.waits.push_back({w.semaphore, 0, w.value, 1});
+                for (const auto& s : sub.s_infos) ld.sigs.push_back({s.semaphore, 0, s.value, 1});
+            }
+        }
         ms.lane_seq = cand_lane_val;
         mq_inflight[lane].push_back(std::move(ms));
     } else {
@@ -2243,6 +2314,7 @@ void VkReplayEngine::submit_mq_batch(uint8_t qslot, const std::vector<SmClSemOpV
         inline_staging_end = staging_head;
         has_staging_in_batch = false;
         pending_war_lane_mask = 0u;
+        pending_upload_spans.clear();
     }
     const size_t pre_cnt = (inline_pre_q0 || sq_need_barrier) ? 1u : 0u;
     MqExecSlot ms = acquire_mq_slot(lane, cb_blobs.size() + pre_cnt);
@@ -2405,6 +2477,16 @@ void VkReplayEngine::submit_mq_batch(uint8_t qslot, const std::vector<SmClSemOpV
             }
             dag_tracker.on_submit(lane, cand_lane_val, dag_w, dag_s);
             hazard_tracker.record_opaque_read(lane, cand_lane_val);
+        }
+        if (lane < 3u && cand_lane_val > 0) {
+            auto& ld = last_lane_sub[lane];
+            ld.kind = "batch"; ld.val = cand_lane_val; ld.mq_seq = stat_mq_submits; ld.sparse_seq = stat_sparse_binds;
+            ld.n_subs = 1; ld.n_cbs = (uint32_t)rec_cbs.size();
+            ld.waits.clear(); ld.sigs.clear();
+            if (upload_sem && new_upload_waited > prev_upload_waited)
+                ld.waits.push_back({upload_sem, 0, new_upload_waited, 1});
+            for (const auto& w : waits) ld.waits.push_back({lookup(sems, w.sem_id), w.sem_id, w.value, w.is_timeline ? (uint8_t)1 : (uint8_t)0});
+            for (const auto& sg : sigs) ld.sigs.push_back({lookup(sems, sg.sem_id), sg.sem_id, sg.value, sg.is_timeline ? (uint8_t)1 : (uint8_t)0});
         }
         ms.lane_seq = cand_lane_val;
         mq_inflight[lane].push_back(std::move(ms));

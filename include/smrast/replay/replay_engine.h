@@ -136,6 +136,16 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     uint64_t lane_resolved_val(uint8_t l) const noexcept { return dag_tracker.lane_resolved(l); }
     VkFence mq_present_fences[NUM_SLOTS]{};
     bool mq_present_inflight[NUM_SLOTS]{};
+    uint64_t mq_present_lane_val[NUM_SLOTS][3]{};
+    struct LastLaneSubmitDiag {
+        const char* kind = "none";
+        uint64_t val = 0, mq_seq = 0, sparse_seq = 0;
+        uint32_t n_subs = 0, n_cbs = 0;
+        struct W { VkSemaphore sem = VK_NULL_HANDLE; uint64_t id = 0, val = 0; uint8_t is_tl = 0; };
+        std::vector<W> waits;
+        std::vector<W> sigs;
+    };
+    LastLaneSubmitDiag last_lane_sub[3]{};
     VkFence aux_fence = VK_NULL_HANDLE;
     struct MqExecSlot {
         VkCommandPool cp = VK_NULL_HANDLE;

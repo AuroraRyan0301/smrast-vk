@@ -2412,6 +2412,14 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                     VkResult sr = QueueBindSparse(q_slots[lane], info_cnt, infos.data(), VK_NULL_HANDLE);
                     if (sr == VK_SUCCESS) {
                         stat_sparse_binds++;
+                        if (lane < 3u && my_lane_val > 0) {
+                            auto& ld = last_lane_sub[lane];
+                            ld.kind = "sparse"; ld.val = my_lane_val; ld.mq_seq = stat_mq_submits; ld.sparse_seq = stat_sparse_binds;
+                            ld.n_subs = info_cnt; ld.n_cbs = 0;
+                            ld.waits.clear(); ld.sigs.clear();
+                            for (size_t wi = 0; wi < w_sems.size(); ++wi) ld.waits.push_back({w_sems[wi], 0, wi < w_vals.size() ? w_vals[wi] : 0, 1});
+                            for (size_t si = 0; si < s_sems.size(); ++si) ld.sigs.push_back({s_sems[si], 0, si < s_vals.size() ? s_vals[si] : 0, 1});
+                        }
                         if (my_lane_val > 0) {
                             dag_tracker.on_submit(lane, my_lane_val, dag_waits, dag_sigs);
                         }
@@ -2674,7 +2682,7 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                         if (!device_lost && mq_present_fences[cur_slot] && !mq_present_inflight[cur_slot] && !has_cf_pending) {
                             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
                             VkResult sr = QueueSubmit(q_slots[0], 1, &si, mq_present_fences[cur_slot]);
-                            if (sr == VK_SUCCESS) mq_present_inflight[cur_slot] = true;
+                            if (sr == VK_SUCCESS) { mq_present_inflight[cur_slot] = true; for (int _l = 0; _l < 3; ++_l) mq_present_lane_val[cur_slot][_l] = lane_done_val[_l]; }
                             else if (sr == VK_ERROR_DEVICE_LOST) device_lost = true;
                         }
                     }
@@ -2744,11 +2752,11 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
         // Multi-queue v4.1+: flush coalesced submits & pending uploads before submitting frame fence or reaping slots!
         if (coal_active) flush_coalesced_mq();
         flush_mq_uploads();
-        const bool has_cross_frame_pending = (mq_reorderer.pending_count() > 0u || dag_tracker.unresolved_count() > 0u);
+        const bool has_cross_frame_pending = (mq_reorderer.pending_count() > 0u || dag_tracker.unresolved_count() > 0u || !pending_v2_commits.empty());
         if (!device_lost && mq_present_fences[cur_slot] && !mq_present_inflight[cur_slot] && !has_cross_frame_pending) {
             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
             VkResult sr = QueueSubmit(q_slots[0], 1, &si, mq_present_fences[cur_slot]);
-            if (sr == VK_SUCCESS) mq_present_inflight[cur_slot] = true;
+            if (sr == VK_SUCCESS) { mq_present_inflight[cur_slot] = true; for (int _l = 0; _l < 3; ++_l) mq_present_lane_val[cur_slot][_l] = lane_done_val[_l]; }
             else if (sr == VK_ERROR_DEVICE_LOST) device_lost = true;
         }
         const char* env_sync_frame = getenv("SMRAST_MQ_SYNC_FRAME");
