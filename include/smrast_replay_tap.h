@@ -99,6 +99,7 @@ struct SmReplayTapRpLog {
     bool is_dynamic = false;
     uint32_t draw_count = 0;
     uint32_t mesh_draw_count = 0;
+    uint32_t indirect_draw_count = 0;
     uint64_t vert_count = 0;
     bool any_blend = false;
     bool any_depth_write = false;
@@ -210,7 +211,10 @@ bool sm_replay_tap_write_gbuf_meta_json(const std::string& path,
                                         const uint32_t normal_votes[SM_REPLAY_TAP_MAX_MRT],
                                         const uint32_t vel_votes[SM_REPLAY_TAP_MAX_MRT],
                                         uint32_t color_count,
-                                        const uint32_t color_fmts[SM_REPLAY_TAP_MAX_MRT]);
+                                        const uint32_t color_fmts[SM_REPLAY_TAP_MAX_MRT],
+                                        uint32_t primary_rp = UINT32_MAX,
+                                        uint32_t width = 0u,
+                                        uint32_t height = 0u);
 bool sm_replay_tap_write_preview_ppm(const std::string& path,
                                      uint32_t width, uint32_t height,
                                      uint32_t vk_format, uint32_t att_idx,

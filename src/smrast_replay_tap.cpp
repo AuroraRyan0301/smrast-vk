@@ -3,6 +3,8 @@
 #include "smrast_spirv_ir.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -184,14 +186,39 @@ void sm_replay_tap_parse_dec_csv(const char* csv, std::unordered_set<uint32_t>& 
 
 bool sm_replay_tap_parse_roi(const char* spec, uint32_t& x0, uint32_t& y0, uint32_t& x1, uint32_t& y1, float& min_z) {
     if (!spec || !*spec) return false;
+    auto parse_u32 = [](const char*& p, uint32_t& out) -> bool {
+        if (*p < '0' || *p > '9') return false;
+        errno = 0;
+        char* end = nullptr;
+        unsigned long v = std::strtoul(p, &end, 10);
+        if (end == p || errno == ERANGE || v > UINT32_MAX) return false;
+        out = static_cast<uint32_t>(v);
+        p = end;
+        return true;
+    };
+    const char* p = spec;
     uint32_t a = 0, b = 0, c = 0, d = 0;
+    if (!parse_u32(p, a) || *p++ != ',') return false;
+    if (!parse_u32(p, b) || *p++ != ',') return false;
+    if (!parse_u32(p, c) || *p++ != ',') return false;
+    if (!parse_u32(p, d)) return false;
+    bool has_mz = false;
     float mz = 0.04f;
-    int got = sscanf(spec, "%u,%u,%u,%u,%f", &a, &b, &c, &d, &mz);
-    if (got < 4) return false;
+    if (*p == ',') {
+        ++p;
+        if (!*p || (*p != '-' && *p != '+' && *p != '.' && (*p < '0' || *p > '9'))) return false;
+        errno = 0;
+        char* end = nullptr;
+        mz = std::strtof(p, &end);
+        if (end == p || *end != '\0' || errno == ERANGE || !std::isfinite(mz)) return false;
+        has_mz = true;
+    } else if (*p != '\0') {
+        return false;
+    }
     if (c < a) std::swap(a, c);
     if (d < b) std::swap(b, d);
     x0 = a; y0 = b; x1 = c; y1 = d;
-    if (got >= 5) min_z = mz;
+    if (has_mz) min_z = mz;
     return true;
 }
 
@@ -288,7 +315,7 @@ bool sm_replay_tap_is_gbuf_candidate(const SmReplayTapRpLog& rp, const SmReplayT
     if (cfg.gbuf_rp >= 0) return static_cast<int32_t>(rp.rp_idx) == cfg.gbuf_rp;
     // Auto-detect opaque MRT GBuffer pass (>=2 color targets + depth, non-blend, non-swapchain, non-fullscreen-quad)
     if (rp.any_blend) return false;
-    if (rp.draw_count <= 2u && rp.vert_count <= 8ull && rp.mesh_draw_count == 0u) return false;
+    if (rp.draw_count <= 2u && rp.vert_count <= 8ull && rp.mesh_draw_count == 0u && rp.indirect_draw_count == 0u) return false;
     if (rp.color_count < 2u || rp.depth_fmt == kFmtUndefined) return false;
     if (rp.color_swapchain[0]) return false;
     return true;
@@ -584,11 +611,17 @@ bool sm_replay_tap_write_gbuf_meta_json(const std::string& path,
                                         const uint32_t normal_votes[SM_REPLAY_TAP_MAX_MRT],
                                         const uint32_t vel_votes[SM_REPLAY_TAP_MAX_MRT],
                                         uint32_t color_count,
-                                        const uint32_t color_fmts[SM_REPLAY_TAP_MAX_MRT]) {
+                                        const uint32_t color_fmts[SM_REPLAY_TAP_MAX_MRT],
+                                        uint32_t primary_rp,
+                                        uint32_t width,
+                                        uint32_t height) {
     FILE* f = fopen(path.c_str(), "w");
     if (!f) return false;
-    fprintf(f, "{\"frame_id\":%llu,\"normal_att\":%d,\"color_count\":%u,\"color_fmts\":[",
-            static_cast<unsigned long long>(frame_id), normal_att, color_count);
+    fprintf(f, "{\"frame_id\":%llu,", static_cast<unsigned long long>(frame_id));
+    if (primary_rp != UINT32_MAX && width > 0u && height > 0u) {
+        fprintf(f, "\"rp_idx\":%u,\"width\":%u,\"height\":%u,", primary_rp, width, height);
+    }
+    fprintf(f, "\"normal_att\":%d,\"color_count\":%u,\"color_fmts\":[", normal_att, color_count);
     for (uint32_t i = 0; i < color_count && i < SM_REPLAY_TAP_MAX_MRT; ++i)
         fprintf(f, "%s%u", i ? "," : "", color_fmts[i]);
     fprintf(f, "],\"normal_votes\":[");

@@ -1526,6 +1526,20 @@ TEST_CASE("smrast_replay_tap: ID-Pass SPIR-V, BlendConstants roundtrip, Auto-ROI
         CHECK(sm_replay_tap_parse_roi("640,360,1280,1000,0.05", x0, y0, x1, y1, mz));
         CHECK_EQ(x0, 640u); CHECK_EQ(y0, 360u); CHECK_EQ(x1, 1280u); CHECK_EQ(y1, 1000u);
         CHECK(std::fabs(mz - 0.05f) < 1e-5f);
+        mz = 0.123f;
+        CHECK(sm_replay_tap_parse_roi("200,300,10,20", x0, y0, x1, y1, mz));
+        CHECK_EQ(x0, 10u); CHECK_EQ(y0, 20u); CHECK_EQ(x1, 200u); CHECK_EQ(y1, 300u);
+        CHECK(std::fabs(mz - 0.123f) < 1e-6f); // omitted min_z keeps caller default
+        CHECK_FALSE(sm_replay_tap_parse_roi("0.3,0.2,0.7,0.9", x0, y0, x1, y1, mz));
+        CHECK_FALSE(sm_replay_tap_parse_roi("-1,0,10,10", x0, y0, x1, y1, mz));
+        CHECK_FALSE(sm_replay_tap_parse_roi("1,2,3", x0, y0, x1, y1, mz));
+        CHECK_FALSE(sm_replay_tap_parse_roi("1,2,3,4,5,6", x0, y0, x1, y1, mz));
+        CHECK_FALSE(sm_replay_tap_parse_roi("1,2,3,4abc", x0, y0, x1, y1, mz));
+        CHECK_FALSE(sm_replay_tap_parse_roi("1,2,3,4,nan", x0, y0, x1, y1, mz));
+        CHECK_FALSE(sm_replay_tap_parse_roi("1,2,3,4,inf", x0, y0, x1, y1, mz));
+        CHECK_FALSE(sm_replay_tap_parse_roi(" 1,2,3,4", x0, y0, x1, y1, mz));
+        CHECK_FALSE(sm_replay_tap_parse_roi("99999999999,0,1,1", x0, y0, x1, y1, mz));
+        CHECK_FALSE(sm_replay_tap_parse_roi("", x0, y0, x1, y1, mz));
 
         CHECK_EQ(sm_replay_tap_format_bpp(37u, false), 4u);  // R8G8B8A8_UNORM
         CHECK_EQ(sm_replay_tap_format_bpp(97u, false), 8u);  // R16G16B16A16_SFLOAT
@@ -1540,7 +1554,13 @@ TEST_CASE("smrast_replay_tap: ID-Pass SPIR-V, BlendConstants roundtrip, Auto-ROI
         SmReplayTapRpLog rp{};
         rp.rp_idx = 12; rp.width = 1920; rp.height = 1080; rp.color_count = 4; rp.depth_fmt = 130;
         CHECK_FALSE(sm_replay_tap_is_gbuf_candidate(rp, cfg)); // 0 draws -> not a GBuffer pass
-        rp.draw_count = 100;
+        rp.draw_count = 1; rp.vert_count = 3;
+        CHECK_FALSE(sm_replay_tap_is_gbuf_candidate(rp, cfg)); // fullscreen quad rejected
+        rp.vert_count = 1; rp.indirect_draw_count = 1;
+        CHECK(sm_replay_tap_is_gbuf_candidate(rp, cfg)); // single GPU-driven indirect draw accepted
+        rp.indirect_draw_count = 0; rp.mesh_draw_count = 1;
+        CHECK(sm_replay_tap_is_gbuf_candidate(rp, cfg)); // single mesh-shader draw accepted
+        rp.mesh_draw_count = 0; rp.draw_count = 100;
         CHECK(sm_replay_tap_is_gbuf_candidate(rp, cfg));
 
         SmReplayTapDrawMeta dm{};

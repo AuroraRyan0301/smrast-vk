@@ -242,6 +242,7 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                 auto& rl = tap_frame.rps[tap_frame.cur_rp_idx];
                 rl.draw_count++;
                 if (idx_kind == 3u || pm.is_mesh) rl.mesh_draw_count++;
+                if (idx_kind == 2u) rl.indirect_draw_count++;
                 rl.vert_count += (uint64_t)cnt * (uint64_t)(inst ? inst : 1u);
                 if (pm.blend0) rl.any_blend = true;
                 if (pm.depth_write) rl.any_depth_write = true;

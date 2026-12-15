@@ -94,13 +94,20 @@ int main(int argc, char** argv) {
             else { tap_cfg.preui_rp = (int32_t)strtol(v, nullptr, 10); }
         }
         else if (strcmp(argv[i], "--tap-id-pass") == 0) { tap_cfg.id_pass_enabled = true; tap_cfg.enabled = true; }
-        else if (strcmp(argv[i], "--tap-hide-auto") == 0 && i + 1 < argc) {
-            if (sm_replay_tap_parse_roi(argv[++i], tap_cfg.roi_x0, tap_cfg.roi_y0, tap_cfg.roi_x1, tap_cfg.roi_y1, tap_cfg.roi_min_z)) {
-                tap_cfg.auto_roi_enabled = true;
-                tap_cfg.id_pass_enabled = true;
-                tap_cfg.dual_hide_enabled = true;
-                tap_cfg.enabled = true;
+        else if (strcmp(argv[i], "--tap-hide-auto") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[smrast_replay] ERROR: --tap-hide-auto requires integer pixel ROI x0,y0,x1,y1[,min_z]\n");
+                return 1;
             }
+            const char* spec = argv[++i];
+            if (!sm_replay_tap_parse_roi(spec, tap_cfg.roi_x0, tap_cfg.roi_y0, tap_cfg.roi_x1, tap_cfg.roi_y1, tap_cfg.roi_min_z)) {
+                fprintf(stderr, "[smrast_replay] ERROR: invalid --tap-hide-auto ROI '%s' (expected integer pixels x0,y0,x1,y1[,min_z])\n", spec);
+                return 1;
+            }
+            tap_cfg.auto_roi_enabled = true;
+            tap_cfg.id_pass_enabled = true;
+            tap_cfg.dual_hide_enabled = true;
+            tap_cfg.enabled = true;
         }
         else if (strcmp(argv[i], "--tap-hide-draws") == 0 && i + 1 < argc) {
             sm_replay_tap_parse_dec_csv(argv[++i], tap_cfg.skip_draws);

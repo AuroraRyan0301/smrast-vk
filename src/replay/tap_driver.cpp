@@ -1263,7 +1263,7 @@ bool VkReplayEngine::tap_run_id_pass_and_roi(const std::string& tap_dir, std::ve
         // and post-GBuffer non-depth-writing lighting/skybox passes)!
         for (const auto& rl : tap_frame.rps) {
             if (rl.draw_count == 0u || rl.any_blend) continue;
-            if (rl.draw_count <= 2u && rl.vert_count <= 8ull && rl.mesh_draw_count == 0u) continue;
+            if (rl.draw_count <= 2u && rl.vert_count <= 8ull && rl.mesh_draw_count == 0u && rl.indirect_draw_count == 0u) continue;
             if (rl.width == tap_frame.id_target_w && rl.height == tap_frame.id_target_h &&
                 rl.dep_img_id == tap_frame.id_target_dep_img_id &&
                 rl.is_dynamic == tap_frame.id_target_is_dynamic &&
@@ -1624,9 +1624,8 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
             }
             return nullptr;
         };
-        std::unordered_set<uint32_t> gbuf_copy_rps;
-        uint32_t gbuf_color_cnt = 0u;
-        uint32_t gbuf_color_fmts[SM_REPLAY_TAP_MAX_MRT]{};
+        struct GbufRpSummary { uint32_t w = 0u, h = 0u, color_cnt = 0u; uint32_t fmts[SM_REPLAY_TAP_MAX_MRT]{}; };
+        std::unordered_map<uint32_t, GbufRpSummary> gbuf_rp_info;
         for (const auto& cr : tap_frame.copies) {
             const uint8_t* ptr = tap_staging_ptr + cr.staging_off;
             char bpath[512];
@@ -1635,9 +1634,10 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
             SmReplayTapFileHeader hdr{SM_REPLAY_TAP_MAGIC, fid, cr.rp_idx, cr.att_idx, cr.w, cr.h, (uint32_t)cr.fmt, cr.bpp};
             sm_replay_tap_write_bin(bpath, hdr, ptr, (size_t)cr.bytes);
             if (cr.att_idx < SM_REPLAY_TAP_MAX_MRT) {
-                gbuf_copy_rps.insert(cr.rp_idx);
-                if (cr.att_idx + 1u > gbuf_color_cnt) gbuf_color_cnt = cr.att_idx + 1u;
-                gbuf_color_fmts[cr.att_idx] = (uint32_t)cr.fmt;
+                auto& gs = gbuf_rp_info[cr.rp_idx];
+                gs.w = cr.w; gs.h = cr.h;
+                if (cr.att_idx + 1u > gs.color_cnt) gs.color_cnt = cr.att_idx + 1u;
+                gs.fmts[cr.att_idx] = (uint32_t)cr.fmt;
             }
             if (tap_cfg.export_previews) {
                 char ppath[512];
@@ -1647,15 +1647,43 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
                 sm_replay_tap_write_preview_ppm(ppath, cr.w, cr.h, (uint32_t)cr.fmt, cr.att_idx, ptr, (size_t)cr.bytes, depth_mask);
             }
         }
+        uint32_t primary_gbuf_rp = UINT32_MAX;
+        uint32_t primary_gbuf_w = 0u, primary_gbuf_h = 0u, gbuf_color_cnt = 0u;
+        uint32_t gbuf_color_fmts[SM_REPLAY_TAP_MAX_MRT]{};
+        for (const auto& kv : gbuf_rp_info) {
+            const uint32_t rpi = kv.first;
+            const auto& gs = kv.second;
+            if (tap_cfg.gbuf_rp >= 0 && static_cast<int32_t>(rpi) != tap_cfg.gbuf_rp) continue;
+            const uint64_t area = static_cast<uint64_t>(gs.w) * gs.h;
+            const uint64_t best_area = static_cast<uint64_t>(primary_gbuf_w) * primary_gbuf_h;
+            const bool better = (primary_gbuf_rp == UINT32_MAX) ||
+                                (area > best_area) ||
+                                (area == best_area && gs.color_cnt > gbuf_color_cnt) ||
+                                (area == best_area && gs.color_cnt == gbuf_color_cnt && rpi > primary_gbuf_rp);
+            if (better) {
+                primary_gbuf_rp = rpi;
+                primary_gbuf_w = gs.w; primary_gbuf_h = gs.h;
+                gbuf_color_cnt = gs.color_cnt;
+                memcpy(gbuf_color_fmts, gs.fmts, sizeof(gbuf_color_fmts));
+            }
+        }
 
         // Universal SPIR-V IR GBuffer Normal MRT Auto-Detection:
-        // Vote across all GBuffer FS draws, rejecting packed nonlinear velocity attachments!
-        if (tap_cfg.gbuf_enabled && gbuf_color_cnt > 0u && !tap_fs_normal_info.empty()) {
+        // Vote across the primary GBuffer RP (and matching full-res buckets), rejecting packed nonlinear velocity!
+        if (tap_cfg.gbuf_enabled && primary_gbuf_rp != UINT32_MAX && gbuf_color_cnt > 0u && !tap_fs_normal_info.empty()) {
             uint32_t normal_votes[SM_REPLAY_TAP_MAX_MRT]{};
             uint32_t vel_votes[SM_REPLAY_TAP_MAX_MRT]{};
-            std::unordered_set<uint32_t> primary_gbuf_rps = gbuf_copy_rps;
+            uint64_t primary_dep_id = 0ull;
             for (const auto& rpl : tap_frame.rps) {
-                if (sm_replay_tap_is_gbuf_candidate(rpl, tap_cfg)) primary_gbuf_rps.insert(rpl.rp_idx);
+                if (rpl.rp_idx == primary_gbuf_rp) { primary_dep_id = rpl.dep_img_id; break; }
+            }
+            std::unordered_set<uint32_t> primary_gbuf_rps;
+            primary_gbuf_rps.insert(primary_gbuf_rp);
+            for (const auto& rpl : tap_frame.rps) {
+                if (!sm_replay_tap_is_gbuf_candidate(rpl, tap_cfg)) continue;
+                if (rpl.width != primary_gbuf_w || rpl.height != primary_gbuf_h) continue;
+                if (primary_dep_id != 0ull && rpl.dep_img_id != primary_dep_id) continue;
+                primary_gbuf_rps.insert(rpl.rp_idx);
             }
             for (const auto& d : tap_frame.draws) {
                 if (!primary_gbuf_rps.count(d.rp_idx) || d.fs_hash == 0ull) continue;
@@ -1679,10 +1707,12 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
             }
             char mpath[512];
             snprintf(mpath, sizeof(mpath), "%s/f%06llu_gbuf_meta.json", tap_dir.c_str(), (unsigned long long)fid);
-            sm_replay_tap_write_gbuf_meta_json(mpath, fid, best_norm_att, normal_votes, vel_votes, gbuf_color_cnt, gbuf_color_fmts);
+            sm_replay_tap_write_gbuf_meta_json(mpath, fid, best_norm_att, normal_votes, vel_votes,
+                                               gbuf_color_cnt, gbuf_color_fmts,
+                                               primary_gbuf_rp, primary_gbuf_w, primary_gbuf_h);
             if (best_norm_att >= 0) {
                 for (const auto& cr : tap_frame.copies) {
-                    if ((int32_t)cr.att_idx == best_norm_att) {
+                    if (cr.rp_idx == primary_gbuf_rp && (int32_t)cr.att_idx == best_norm_att) {
                         const uint8_t* ptr = tap_staging_ptr + cr.staging_off;
                         char npath[512];
                         snprintf(npath, sizeof(npath), "%s/f%06llu_gbuf_normal_fmt%u.bin",
