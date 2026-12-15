@@ -3375,7 +3375,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     ss << "                    if (disj[0]) sm_q_ntri = 0u;\n";
     ss << "                    else if (cov[0]) { qfull = 1u; qftri = 0u; }\n";
     ss << "                } else {\n";
-    ss << "                    bool mdt = ((sm_fs.extra_cfg & 32u) != 0u);\n";
+    ss << "                    bool mdt = ((sm_fs.extra_cfg & 32u) != 0u) || (sm_fs.depth_write != 0u);\n";
     ss << "                    if (disj[0] && disj[1]) sm_q_ntri = 0u;\n";
     ss << "                    else if (cov[1] && (!mdt || disj[0])) { qfull = 1u; qftri = 1u; }\n";
     ss << "                    else if (cov[0] && disj[1]) { qfull = 1u; qftri = 0u; }\n";
@@ -3392,6 +3392,8 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     ss << "        bool active_px = false;\n";
     ss << "        uint sm_sq0 = 0xFFFFFFFFu, sm_sq1 = 0xFFFFFFFFu, sm_sq2 = 0xFFFFFFFFu, sm_sq3 = 0xFFFFFFFFu;\n";
     ss << "        uint sm_qn = 0u;\n";
+    ss << "        uint sm_qcov = 0u;\n";
+    ss << "        bool sm_q_seq = false;\n";
     ss << "        if (sm_q_full == 1u) {\n";
     ss << "            bool in_b = (p.x < sm_fs.width && p.y < sm_fs.height);\n";
     ss << "            pidx = in_b ? (p.y * sm_fs.width + p.x) : 0u;\n";
@@ -3400,6 +3402,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     ss << "            my_tri = sm_sq0;\n";
     ss << "            sm_qn = 1u;\n";
     ss << "        } else {\n";
+    ss << "        sm_q_seq = (sm_fs.depth_write != 0u) && (ntri > 1u);\n";
     ss << "        bool in_bounds = (p.x < sm_fs.width && p.y < sm_fs.height && !sm_m2_odd &&\n";
     ss << "                          int(p.x) >= sm_fs.quad_sc.x && int(p.x) < sm_fs.quad_sc.z &&\n";
     ss << "                          int(p.y) >= sm_fs.quad_sc.y && int(p.y) < sm_fs.quad_sc.w);\n";
@@ -3417,7 +3420,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     ss << "            }\n";
     ss << "            uint best_ord = 0u;\n";
     if (hints.depth_test_en && !uses_frag_depth) {
-        ss << "            bool multi_dt = ((sm_fs.extra_cfg & 32u) != 0u) && (ntri > 1u);\n";
+        ss << "            bool multi_dt = !sm_q_seq && ((sm_fs.extra_cfg & 32u) != 0u) && (ntri > 1u);\n";
         ss << "            uint fq_dop = (sm_fs.extra_cfg >> 6u) & 7u;\n";
         ss << "            float fq_rz = multi_dt ? uintBitsToFloat(sm_depth_px[pidx]) : 0.0;\n";
     }
@@ -3463,23 +3466,31 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         ss << "                    }\n";
     }
     ss << "                }\n";
+    ss << "                sm_qcov |= (1u << k);\n";
     ss << "                uint ord = pe.idx.z;\n";
     ss << "                if (ord >= best_ord) { best_ord = ord; my_tri = k; }\n";
     ss << "            }\n";
     ss << "        }\n";
     ss << "        active_px = (my_tri != 0xFFFFFFFFu);\n";
-    ss << "        uint sm_qt0 = subgroupQuadBroadcast(my_tri, 0u);\n";
-    ss << "        uint sm_qt1 = subgroupQuadBroadcast(my_tri, 1u);\n";
-    ss << "        uint sm_qt2 = subgroupQuadBroadcast(my_tri, 2u);\n";
-    ss << "        uint sm_qt3 = subgroupQuadBroadcast(my_tri, 3u);\n";
-    ss << "        if (sm_qt0 != 0xFFFFFFFFu) { sm_sq0 = sm_qt0; sm_qn = 1u; }\n";
-    ss << "        if (sm_qt1 != 0xFFFFFFFFu && sm_qt1 != sm_qt0) { if (sm_qn == 0u) sm_sq0 = sm_qt1; else sm_sq1 = sm_qt1; sm_qn++; }\n";
-    ss << "        if (sm_qt2 != 0xFFFFFFFFu && sm_qt2 != sm_qt0 && sm_qt2 != sm_qt1) { if (sm_qn == 0u) sm_sq0 = sm_qt2; else if (sm_qn == 1u) sm_sq1 = sm_qt2; else sm_sq2 = sm_qt2; sm_qn++; }\n";
-    ss << "        if (sm_qt3 != 0xFFFFFFFFu && sm_qt3 != sm_qt0 && sm_qt3 != sm_qt1 && sm_qt3 != sm_qt2) { if (sm_qn == 0u) sm_sq0 = sm_qt3; else if (sm_qn == 1u) sm_sq1 = sm_qt3; else if (sm_qn == 2u) sm_sq2 = sm_qt3; else sm_sq3 = sm_qt3; sm_qn++; }\n";
+    ss << "        if (sm_q_seq) {\n";
+    ss << "            uint sm_gm = subgroupQuadBroadcast(sm_qcov, 0u) | subgroupQuadBroadcast(sm_qcov, 1u) |\n";
+    ss << "                         subgroupQuadBroadcast(sm_qcov, 2u) | subgroupQuadBroadcast(sm_qcov, 3u);\n";
+    ss << "            if ((sm_gm & 1u) != 0u) { sm_sq0 = 0u; sm_qn = 1u; }\n";
+    ss << "            if ((sm_gm & 2u) != 0u) { if (sm_qn == 0u) sm_sq0 = 1u; else sm_sq1 = 1u; sm_qn++; }\n";
+    ss << "        } else {\n";
+    ss << "            uint sm_qt0 = subgroupQuadBroadcast(my_tri, 0u);\n";
+    ss << "            uint sm_qt1 = subgroupQuadBroadcast(my_tri, 1u);\n";
+    ss << "            uint sm_qt2 = subgroupQuadBroadcast(my_tri, 2u);\n";
+    ss << "            uint sm_qt3 = subgroupQuadBroadcast(my_tri, 3u);\n";
+    ss << "            if (sm_qt0 != 0xFFFFFFFFu) { sm_sq0 = sm_qt0; sm_qn = 1u; }\n";
+    ss << "            if (sm_qt1 != 0xFFFFFFFFu && sm_qt1 != sm_qt0) { if (sm_qn == 0u) sm_sq0 = sm_qt1; else sm_sq1 = sm_qt1; sm_qn++; }\n";
+    ss << "            if (sm_qt2 != 0xFFFFFFFFu && sm_qt2 != sm_qt0 && sm_qt2 != sm_qt1) { if (sm_qn == 0u) sm_sq0 = sm_qt2; else if (sm_qn == 1u) sm_sq1 = sm_qt2; else sm_sq2 = sm_qt2; sm_qn++; }\n";
+    ss << "            if (sm_qt3 != 0xFFFFFFFFu && sm_qt3 != sm_qt0 && sm_qt3 != sm_qt1 && sm_qt3 != sm_qt2) { if (sm_qn == 0u) sm_sq0 = sm_qt3; else if (sm_qn == 1u) sm_sq1 = sm_qt3; else if (sm_qn == 2u) sm_sq2 = sm_qt3; else sm_sq3 = sm_qt3; sm_qn++; }\n";
+    ss << "        }\n";
     ss << "        }\n";
     ss << "        for (uint sm_qi = 0u; sm_qi < sm_qn; ++sm_qi) {\n";
     ss << "            uint eff_tri = (sm_qi == 0u) ? sm_sq0 : ((sm_qi == 1u) ? sm_sq1 : ((sm_qi == 2u) ? sm_sq2 : sm_sq3));\n";
-    ss << "            bool lane_active = active_px && (my_tri == eff_tri);\n";
+    ss << "            bool lane_active = sm_q_seq ? ((sm_qcov & (1u << eff_tri)) != 0u) : (active_px && (my_tri == eff_tri));\n";
     ss << "            sm_gl_HelperInvocation = !lane_active;\n";
     ss << "            sm_gl_SampleMask[0] = 1;\n";
     emit_shade_body("eff_tri", true, false, true);

@@ -995,10 +995,13 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
     bool fq_no_depth    = (!eff_dtest || dep_img == nullptr) && (!eff_dwrite || dep_img == nullptr);
     bool fq_ro_dtest    = (eff_dtest && dep_img != nullptr && !eff_dwrite && !pipe->fs_writes_depth && fq_ro_stest_ok);
     bool fq_1tri_depth  = (!kNoFqDepthWrite && total_tris == 1u && dep_img != nullptr && !eff_db_en && fq_ro_stest_ok);
+    bool fq_2tri_depth  = (!kNoFqDepthWrite && !fq_no_depth && !fq_ro_dtest && total_tris == 2u &&
+                           dep_img != nullptr && !eff_db_en && fq_ro_stest_ok &&
+                           !eff_stest && !any_blend && !pipe->logic_op_enable && !occ_active);
     bool fused_quad_elig = (!is_indirect && !use_emit && !poly_non_fill && !do_xfb &&
                             topo_code <= 2u && total_tris <= 2u &&
                             !eff_no_fs && pipe->fs_comp_pipe != nullptr && !pipe->is_null_fs_stencil &&
-                            (fq_no_depth || fq_ro_dtest || fq_1tri_depth));
+                            (fq_no_depth || fq_ro_dtest || fq_1tri_depth || fq_2tri_depth));
     static const bool kBatchBlendPeel = (!sm_config().no_batch_blend);
     bool blend_m4_elig = (any_blend && !fused_quad_elig && !direct_2d && !wave_a2_m4 &&
                           !poly_non_fill && !use_late_z && !occ_active && !eff_no_fs && pipe->fs_comp_pipe != nullptr &&
@@ -1109,6 +1112,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
         if (!vb_ok) vsfs_pipe = VK_NULL_HANDLE;
     }
     bool vsfs_quad_fused = (vsfs_pipe != VK_NULL_HANDLE);
+    if (fq_2tri_depth && !vsfs_quad_fused) fused_quad = false;
     uint32_t q_rej_mask = 0u;
     if (fused_quad && !vsfs_quad_fused) {
         if (pipe->vs_writes_clip_dist || pipe->vs_writes_cull_dist) q_rej_mask |= 1u;
@@ -1885,7 +1889,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
         fu.peel_out_base = p_out;
         fu.peel_out_hdr  = p_hdr;
         uint32_t pre_fs_cc = pipe->vs_writes_clip_dist ? pipe->vs_clip_count : 0u;
-        bool fq_need_dtest = (fused_quad && (fq_ro_dtest || (fq_1tri_depth && eff_dtest)) && eff_dop != VK_COMPARE_OP_ALWAYS);
+        bool fq_need_dtest = (fused_quad && (fq_ro_dtest || ((fq_1tri_depth || fq_2tri_depth) && eff_dtest)) && eff_dop != VK_COMPARE_OP_ALWAYS);
         static const bool kNoPfMsaa2 = (sm_config().no_pf_msaa2);
         const bool allow_pf_msaa2 = (!pipe->sample_shading && !kNoPfMsaa2);
         const uint32_t msaa_ec = (pass_msaa > 1u)
