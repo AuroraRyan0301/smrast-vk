@@ -81,6 +81,8 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_BeginCommandBuffer(VkCommandBuffer cb, const V
     scb->sec_cmds.clear();
     scb->in_render_pass = false;
     scb->in_dyn_rendering = false;
+    scb->deferred_clear_col0 = false;
+    scb->deferred_clear_img0 = nullptr;
     scb->cur_subpass = 0;
     scb->cur_view_mask = 0;
     scb->cur_view_index = 0;
@@ -231,6 +233,8 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_BeginCommandBuffer(VkCommandBuffer cb, const V
     scb->light_batch.accum_hits = 0;
     scb->occ_batch.active = false;
     scb->occ_batch.is_occ_direct = false;
+    scb->deferred_clear_col0 = false;
+    scb->deferred_clear_img0 = nullptr;
     scb->occ_batch.occ_qp = nullptr;
     scb->occ_batch.draws.clear();
     scb->occ_batch.accum_verts = 0;
@@ -781,6 +785,8 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_ResetCommandBuffer(VkCommandBuffer cb, VkComma
     scb->light_batch.accum_hits = 0;
     scb->occ_batch.active = false;
     scb->occ_batch.is_occ_direct = false;
+    scb->deferred_clear_col0 = false;
+    scb->deferred_clear_img0 = nullptr;
     scb->occ_batch.occ_qp = nullptr;
     scb->occ_batch.draws.clear();
     scb->occ_batch.accum_verts = 0;
@@ -3411,7 +3417,21 @@ bool sm_begin_layered_stack(SmCommandBuffer* scb, uint32_t l_w, uint32_t l_h, ui
     return true;
 }
 
+void sm_flush_deferred_clear_col0(SmCommandBuffer* scb) {
+    if (!scb || !scb->deferred_clear_col0) return;
+    scb->deferred_clear_col0 = false;
+    SmImage* img0 = scb->deferred_clear_img0;
+    scb->deferred_clear_img0 = nullptr;
+    if (!img0) return;
+    SmImage* cols[SM_MAX_MRT] = {};
+    cols[0] = img0;
+    uint32_t cwords[SM_MAX_MRT][4] = {};
+    memcpy(cwords[0], scb->deferred_clear_words0, 16u);
+    sm_begin_pass_clear_mrt(scb, cols, nullptr, scb->deferred_clear_w, scb->deferred_clear_h, 1u, cwords, 1.0f, 0u);
+}
+
 void sm_flush_layered_stack(SmCommandBuffer* scb) {
+    if (scb && scb->deferred_clear_col0) sm_flush_deferred_clear_col0(scb);
     if (!scb || !scb->layered_stack_active || scb->layered_stack_in_draw) return;
     sm_flush_draw_batch(scb);
     auto* dev = scb->dev;
@@ -3931,6 +3951,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdBeginRenderPass(
     auto* fb  = from_h<SmFramebuffer>(bi->framebuffer);
     scb->in_render_pass = true;
     scb->in_dyn_rendering = false;
+    if (scb->deferred_clear_col0) sm_flush_deferred_clear_col0(scb);
     scb->cur_rp = rp;
     scb->cur_fb = fb;
     scb->cur_rp_area = bi->renderArea;
@@ -4602,6 +4623,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdBeginRendering(VkCommandBuffer cb, const VkRend
     bool merged_dep_wrote = false;
     const bool merged_cross_rp = sm_dyn_try_merge_cross_rp(scb, ri, dyn_resuming, merged_col_wrote, merged_dep_wrote);
 
+    if (scb->deferred_clear_col0) sm_flush_deferred_clear_col0(scb);
     scb->in_render_pass = false;
     scb->in_dyn_rendering = true;
     scb->cur_view_mask = ri->viewMask;
@@ -4778,7 +4800,32 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdBeginRendering(VkCommandBuffer cb, const VkRend
         if (ri->pStencilAttachment && ri->pStencilAttachment->imageView != VK_NULL_HANDLE)
             scb->layered_stn_load_op = dyn_resuming ? VK_ATTACHMENT_LOAD_OP_LOAD : ri->pStencilAttachment->loadOp;
     }
-    sm_begin_pass_clear_mrt(scb, scb->dyn_col_imgs, scb->dyn_dep_img, scb->dyn_w, scb->dyn_h, clear_mask, clear_words, clear_depth, clear_stencil);
+    static const bool kNoDeferClear = (getenv("SMRAST_NO_DEFER_CLEAR") != nullptr && atoi(getenv("SMRAST_NO_DEFER_CLEAR")) != 0);
+    bool can_defer_c0 = false;
+    if (!kNoDeferClear && !g_sm_tap_enabled && clear_mask == 1u && !merged_cross_rp &&
+        !dyn_resuming && !dyn_suspending && scb->cur_layer_count == 1u && scb->cur_view_mask == 0u &&
+        scb->dyn_col_imgs[0] != nullptr && !scb->dyn_col_imgs[0]->is_swapchain &&
+        scb->dyn_col_imgs[0]->msaa_scale <= 1u &&
+        ri->renderArea.offset.x == 0 && ri->renderArea.offset.y == 0 &&
+        ri->renderArea.extent.width == scb->dyn_w && ri->renderArea.extent.height == scb->dyn_h) {
+        VkFormat ef0 = (scb->dyn_col_views[0] && scb->dyn_col_views[0]->format != VK_FORMAT_UNDEFINED)
+                       ? scb->dyn_col_views[0]->format : scb->dyn_col_imgs[0]->format;
+        uint32_t bc0 = sm_format_bpp_code(ef0);
+        if (bc0 <= 2u && bc0 == sm_format_bpp_code(scb->dyn_col_imgs[0]->format)) can_defer_c0 = true;
+    }
+    if (can_defer_c0) {
+        sm_begin_pass_clear_mrt(scb, scb->dyn_col_imgs, scb->dyn_dep_img, scb->dyn_w, scb->dyn_h, 0u, clear_words, clear_depth, clear_stencil);
+        scb->dyn_col_imgs[0]->attach_dirty = true;
+        scb->pass_wrote_col[0] = true;
+        if (!scb->wave_rt_jobs.empty()) sm_wave_flush_if_img(scb, scb->dyn_col_imgs[0], "clear_col");
+        scb->deferred_clear_col0 = true;
+        scb->deferred_clear_img0 = scb->dyn_col_imgs[0];
+        scb->deferred_clear_w = scb->dyn_w;
+        scb->deferred_clear_h = scb->dyn_h;
+        memcpy(scb->deferred_clear_words0, clear_words[0], 16u);
+    } else {
+        sm_begin_pass_clear_mrt(scb, scb->dyn_col_imgs, scb->dyn_dep_img, scb->dyn_w, scb->dyn_h, clear_mask, clear_words, clear_depth, clear_stencil);
+    }
     if (__builtin_expect(g_sm_tap_enabled, 0)) sm_tap_on_begin_rp(scb);
     if (__builtin_expect(g_sm_calllog_enabled, 0) && scb->in_dyn_rendering) {
         VkRenderingInfo ri_cl{}; ri_cl.renderArea.extent = {scb->dyn_w, scb->dyn_h}; ri_cl.colorAttachmentCount = scb->dyn_col_count;

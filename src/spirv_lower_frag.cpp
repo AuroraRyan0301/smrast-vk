@@ -1625,6 +1625,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     };
 
     // Per-RT write helper: compile-time specialized when format/blend/writeMask/logicOp are known!
+    const bool vsfs_can_dclr = (is_fused_vsfs && !hints.blend_en[0] && !hints.logic_op_en && (hints.write_mask[0] & 0xFu) == 0xFu);
     auto emit_rt_store = [&](int rt_i, const ReflectedIO& io, bool reg_bacc_ctx, bool pf_sample1 = false) {
         std::string buf = "sm_col" + std::to_string(rt_i);
         std::string rts = std::to_string(rt_i) + "u";
@@ -1640,6 +1641,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
         if (kwm == 0u) return;
 
         ss << "        if ((sm_fs.rt_active_mask & (1u << " << rts << ")) != 0u) {\n";
+        if (vsfs_can_dclr && rt_i == 0 && !pf_sample1) ss << "            sm_wrote_rt0 = true;\n";
         ss << "            uint rpidx = p.y * " << u4("rt_stride") << " + p.x" << (pf_sample1 ? " + 1u" : "") << ";\n";
         bool is_int_io = (io.basetype == SPVC_BASETYPE_UINT32 || io.basetype == SPVC_BASETYPE_INT32 ||
                           kfc == 11 || (kfc >= 24 && kfc <= 30));
@@ -3387,8 +3389,12 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     ss << "            sm_q_full = qfull; sm_q_ftri = qftri;\n";
     ss << "        }\n";
     ss << "        barrier();\n";
+    if (vsfs_can_dclr) {
+        ss << "        bool sm_dclr = (sm_fs.extra_cfg2 & 0x00020000u) != 0u;\n";
+        ss << "        bool sm_wrote_rt0 = false;\n";
+    }
     ss << "        uint ntri = sm_q_ntri;\n";
-    ss << "        if (ntri == 0u) return;\n";
+    ss << (vsfs_can_dclr ? "        if (ntri == 0u && !sm_dclr) return;\n" : "        if (ntri == 0u) return;\n");
     ss << "        bool sm_m2_odd = ((sm_fs.extra_cfg & 0x05000000u) == 0x05000000u) && ((p.y & 1u) != 0u);\n";
     ss << "        uint pidx = 0u;\n";
     ss << "        uint my_tri = 0xFFFFFFFFu;\n";
@@ -3397,6 +3403,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     ss << "        uint sm_qn = 0u;\n";
     ss << "        uint sm_qcov = 0u;\n";
     ss << "        bool sm_q_seq = false;\n";
+    if (vsfs_can_dclr) ss << "        if (ntri > 0u) {\n";
     ss << "        if (sm_q_full == 1u) {\n";
     ss << "            bool in_b = (p.x < sm_fs.width && p.y < sm_fs.height);\n";
     ss << "            pidx = in_b ? (p.y * sm_fs.width + p.x) : 0u;\n";
@@ -3491,6 +3498,7 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     ss << "            if (sm_qt3 != 0xFFFFFFFFu && sm_qt3 != sm_qt0 && sm_qt3 != sm_qt1 && sm_qt3 != sm_qt2) { if (sm_qn == 0u) sm_sq0 = sm_qt3; else if (sm_qn == 1u) sm_sq1 = sm_qt3; else if (sm_qn == 2u) sm_sq2 = sm_qt3; else sm_sq3 = sm_qt3; sm_qn++; }\n";
     ss << "        }\n";
     ss << "        }\n";
+    if (vsfs_can_dclr) ss << "        }\n";
     ss << "        for (uint sm_qi = 0u; sm_qi < sm_qn; ++sm_qi) {\n";
     ss << "            uint eff_tri = (sm_qi == 0u) ? sm_sq0 : ((sm_qi == 1u) ? sm_sq1 : ((sm_qi == 2u) ? sm_sq2 : sm_sq3));\n";
     ss << "            bool lane_active = sm_q_seq ? ((sm_qcov & (1u << eff_tri)) != 0u) : (active_px && (my_tri == eff_tri));\n";
@@ -3498,6 +3506,25 @@ static bool sm_lower_fragment_spirv_impl(const std::vector<uint32_t>& in_spv,
     ss << "            sm_gl_SampleMask[0] = 1;\n";
     emit_shade_body("eff_tri", true, false, true);
     ss << "        }\n";
+    if (vsfs_can_dclr) {
+        ss << "        if (sm_dclr && !sm_wrote_rt0 && p.x < sm_fs.width && p.y < sm_fs.height) {\n"
+           << "            uint _drp = p.y * sm_fs.rt_stride[0u].x + p.x;\n"
+           << "            uvec4 _cw = floatBitsToUint(sm_fs.blend_const);\n";
+        int kfc0 = hints.rt_fmt[0];
+        if (kfc0 == 8 || kfc0 == 29) {
+            ss << "            sm_col0[_drp * 4u] = _cw.x; sm_col0[_drp * 4u + 1u] = _cw.y; sm_col0[_drp * 4u + 2u] = _cw.z; sm_col0[_drp * 4u + 3u] = _cw.w;\n";
+        } else if (kfc0 == 4 || kfc0 == 10 || kfc0 == 15 || kfc0 == 16 || kfc0 == 27 || kfc0 == 28) {
+            ss << "            sm_col0[_drp * 2u] = _cw.x; sm_col0[_drp * 2u + 1u] = _cw.y;\n";
+        } else if (kfc0 >= 0) {
+            ss << "            sm_col0[_drp] = _cw.x;\n";
+        } else {
+            ss << "            uint _dfc0 = sm_fs.rt_fmt[0u].x;\n"
+               << "            if (_dfc0 == 8u || _dfc0 == 29u) { sm_col0[_drp * 4u] = _cw.x; sm_col0[_drp * 4u + 1u] = _cw.y; sm_col0[_drp * 4u + 2u] = _cw.z; sm_col0[_drp * 4u + 3u] = _cw.w; }\n"
+               << "            else if (_dfc0 == 4u || _dfc0 == 10u || _dfc0 == 15u || _dfc0 == 16u || _dfc0 == 27u || _dfc0 == 28u) { sm_col0[_drp * 2u] = _cw.x; sm_col0[_drp * 2u + 1u] = _cw.y; }\n"
+               << "            else { sm_col0[_drp] = _cw.x; }\n";
+        }
+        ss << "        }\n";
+    }
     ss << "        return;\n";
     ss << "    }\n";
     } // is_fused_vsfs

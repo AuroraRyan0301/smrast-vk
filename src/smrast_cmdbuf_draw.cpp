@@ -72,6 +72,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
             sm_ensure_gfx_pipe_compiled(scb->dev, lp_check);
         if (!scb->layered_stack_in_draw && scb->cur_layer_count > 1u && scb->cur_view_mask == 0u && !scb->layer_filter_active &&
             lp_check && ((lp_check->has_gs && lp_check->gs_writes_layer) || (lp_check->has_mesh && lp_check->mesh_writes_layer))) {
+            if (scb->deferred_clear_col0) sm_flush_deferred_clear_col0(scb);
             sm_flush_draw_batch(scb);
             uint32_t lc = scb->cur_layer_count;
             SmImage* l_cols[SM_MAX_MRT] = {nullptr};
@@ -424,7 +425,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
     const bool is_mesh_draw = (mesh_args != nullptr);
     bool is_indirect = (!is_mesh_draw && indirect_buf != nullptr);
     // v2.0 Strike 5.9: Hot Indirect Draw Fast-Path (~15-25 ns/draw instead of ~545 ns/draw!)
-    if (!is_mesh_draw && is_indirect && scb->fast_ind.valid &&
+    if (!is_mesh_draw && is_indirect && scb->fast_ind.valid && !scb->deferred_clear_col0 &&
         pipe == scb->fast_ind.pipe &&
         indexed == scb->fast_ind.indexed &&
         indirect_buf == scb->fast_ind.ind_buf &&
@@ -1766,6 +1767,19 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
             if (direct_rt0_view != VK_NULL_HANDLE) can_direct_img_quad = true;
         }
     }
+    const bool absorb_dclr = (scb->deferred_clear_col0 && !can_batch && !is_light_mark && !occ_direct_ok &&
+                              !is_light_shade_cand && vsfs_quad_fused && !any_blend && !pipe->logic_op_enable &&
+                              (eff_cwm[0] & 0xFu) == 0xFu && !pipe->fs_hints_copy.blend_en[0] &&
+                              !pipe->fs_hints_copy.logic_op_en && (pipe->fs_hints_copy.write_mask[0] & 0xFu) == 0xFu &&
+                              !can_direct_img_quad && !dyn_lr_remapped && !eff_drect_en && !occ_active &&
+                              !eff_rast_discard && !pipe->fs_sem.has_side_effects() && pass_msaa == 1u &&
+                              scb->in_dyn_rendering && col_imgs[0] != nullptr && col_imgs[0] == scb->dyn_col_imgs[0] &&
+                              W == scb->deferred_clear_w && H == scb->deferred_clear_h &&
+                              std::max<int32_t>(sc_x0, 0) < std::min<int32_t>(sc_x1, (int32_t)W) &&
+                              std::max<int32_t>(sc_y0, 0) < std::min<int32_t>(sc_y1, (int32_t)H));
+    if (scb->deferred_clear_col0 && !absorb_dclr) {
+        sm_flush_deferred_clear_col0(scb);
+    }
     if (!can_direct_img_quad) {
         sm_flush_deferred_i2a(scb);
         // Mark color attachments dirty (cheap), and defer 480B WC PCIe fs_ubo write so batched draws #1..K-1 skip it 100%!
@@ -1866,7 +1880,9 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
                         (eff_sample_locs_en ? 2048u : 0u) |
                         ((eff_cons_mode & 3u) << 12u) |
                         (eff_vrs_active ? 16384u : 0u) |
-                        ((pipe->last_provoking_vertex && topo_code <= 1u) ? 32768u : 0u);
+                        ((pipe->last_provoking_vertex && topo_code <= 1u) ? 32768u : 0u) |
+                        ((vsfs_quad_fused && absorb_dclr) ? 0x00020000u : 0u);
+        if (vsfs_quad_fused && absorb_dclr) memcpy(fu.blend_const, scb->deferred_clear_words0, 16u);
         if (eff_sample_locs_en) {
             memcpy(fu.sample_locs, eff_sample_locs, sizeof(fu.sample_locs));
         }
@@ -2014,7 +2030,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
     uint32_t q_tx0 = 0u, q_ty0 = 0u, q_tnx = tx, q_tny = ty, q_tile_org = 0u;
     if (!can_batch && !is_light_mark && vsfs_quad_fused) {
         if (q_ex0 >= q_ex1 || q_ey0 >= q_ey1) return; // empty scissor -> 0 pixels
-        if (kEnableQuadTighten) {
+        if (kEnableQuadTighten && !absorb_dclr) {
             q_tx0 = (uint32_t)(q_ex0 / 16);
             q_ty0 = (uint32_t)(q_ey0 / 16);
             q_tnx = (uint32_t)((q_ex1 - 1) / 16) - q_tx0 + 1u;
@@ -2027,6 +2043,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
     if (!can_batch && !is_light_mark) {
         uint32_t p_in_val = vsfs_quad_fused ? q_tile_org : (single_compact_stn ? (tx * ty) : 0u);
         s_slot_extra_cfg = write_fs_ubo_to_slot(slot, p_in_val, 0u, 0u, false, small_pers_fs ? (SM_DC_WS_FS_0 | (8u << 16u)) : 0u, 0u, &s_slot_fs_cpu);
+        if (absorb_dclr) { scb->deferred_clear_col0 = false; scb->deferred_clear_img0 = nullptr; }
     }
 
     // v1.2/v2.0 Lock-Free Per-CB MRU + Direct-Mapped Descriptor Set Resolver (eliminates 99.9% of dev->mtx locks!)
@@ -3235,7 +3252,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
                              !pipe->fs_sem.has_side_effects() && !eff_dwrite && !quad_stn_writes && !occ_active &&
                              !scb->cond_render_active);
         for (uint32_t r = 0u; r < num_col && can_rg_track; ++r) {
-            if (!col_imgs[r] || (pipe->color_write_mask[r] & 0xFu) == 0u) continue;
+            if (!col_imgs[r] || ((pipe->color_write_mask[r] & 0xFu) == 0u && !(r == 0u && absorb_dclr))) continue;
             if (col_imgs[r]->has_mem_alias_overlap || !((r == 0u && can_direct_img_quad) || col_imgs[r]->linear_aliased)) {
                 can_rg_track = false;
                 break;
@@ -4216,6 +4233,7 @@ static void sm_execute_draw_compute(SmCommandBuffer* scb, uint32_t vert_or_idx_c
 void sm_execute_mdi_fast(SmCommandBuffer* scb, SmBuffer* sb, VkDeviceSize offset,
                          SmBuffer* ctb, VkDeviceSize countOff, uint32_t drawCount,
                          uint32_t stride, bool indexed) {
+    if (scb->deferred_clear_col0) sm_flush_deferred_clear_col0(scb);
     if (drawCount == 0u || !sb) return;
     if (drawCount == 1u) {
         sm_execute_draw_core(scb, 0, 1, 0, 0, 0, indexed, sb, offset, ctb, countOff, 0u);

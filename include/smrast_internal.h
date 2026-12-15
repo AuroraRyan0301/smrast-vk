@@ -2189,6 +2189,11 @@ struct SmCommandBuffer {
     bool     layer_filter_active = false;
     bool     did_layered_sync = false;
     uint32_t layered_clear_mask = 0;
+    bool     deferred_clear_col0 = false;
+    SmImage* deferred_clear_img0 = nullptr;
+    uint32_t deferred_clear_w = 0;
+    uint32_t deferred_clear_h = 0;
+    uint32_t deferred_clear_words0[4] = {};
     uint32_t layered_clear_words[SM_MAX_MRT][4] = {{0}};
     float    layered_clear_depth = 1.0f;
     uint32_t layered_clear_stencil = 0;
