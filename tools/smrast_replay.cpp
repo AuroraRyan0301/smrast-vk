@@ -30,7 +30,7 @@ int main(int argc, char** argv) {
                         "    [--tap-dir <dir>] [--tap-probe] [--tap-gbuf auto|<rp>] [--tap-preui auto|<rp>|fs:<HEX>]\n"
                         "    [--tap-id-pass] [--tap-hide-auto x0,y0,x1,y1[,min_z]] [--tap-hide-draws <csv>]\n"
                         "    [--tap-hide-fs <hex_csv>] [--tap-hide-vs <hex_csv>] [--tap-hide-vb0 <hex_csv>]\n"
-                        "    [--tap-hide-ib <hex_csv>] [--tap-hide-ind <hex_csv>] [--tap-no-propagate-mesh] [--tap-no-preview]\n",
+                        "    [--tap-hide-ib <hex_csv>] [--tap-hide-ind <hex_csv>] [--tap-no-propagate-mesh] [--tap-preview|--tap-no-preview]\n",
                 argv[0]);
         return 1;
     }
@@ -157,6 +157,7 @@ int main(int argc, char** argv) {
             tap_cfg.dump_asset_catalog_path = argv[++i];
         }
         else if (strcmp(argv[i], "--tap-no-propagate-mesh") == 0) { tap_cfg.hide_propagate_mesh = false; }
+        else if (strcmp(argv[i], "--tap-preview") == 0) { tap_cfg.export_previews = true; }
         else if (strcmp(argv[i], "--tap-no-preview") == 0) { tap_cfg.export_previews = false; }
         else if (strcmp(argv[i], "--tap-format") == 0 && i + 1 < argc) {
             std::string fm = argv[++i];

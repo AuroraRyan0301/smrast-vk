@@ -40,7 +40,7 @@ struct TapBundleEmitInput {
     uint64_t frame_id = 0;
     uint32_t width = 0;
     uint32_t height = 0;
-    bool export_previews = true;
+    bool export_previews = false;
     TapExportFormat export_format = TapExportFormat::V2;
 
     std::string backend;

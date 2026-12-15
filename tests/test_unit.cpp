@@ -3728,6 +3728,54 @@ TEST_CASE("AsyncTapWriter Bounded Atomic I/O & GPU Reduction Shader Validation (
         rmdir(td);
     }
 
+    SUBCASE("Tap export_previews defaults to false and opt-in emits preview PPMs") {
+        SmReplayTapConfig cfg{};
+        CHECK_FALSE(cfg.export_previews);
+        smrast::tap::TapBundleEmitInput def_in{};
+        CHECK_FALSE(def_in.export_previews);
+
+        char tmpl[] = "/tmp/smrast_prev_def_XXXXXX";
+        char* td = mkdtemp(tmpl);
+        REQUIRE(td != nullptr);
+        const std::string dir(td);
+        const std::vector<uint32_t> did(4u, 1u);
+        const std::vector<uint64_t> ahash(4u, 0x1234ull);
+        const std::vector<uint8_t> prov(4u, SM_ASSET_PROV_SMAS01);
+        const std::vector<uint32_t> aid(4u, 1u);
+        const std::vector<uint32_t> gid(4u, 1u);
+        const std::vector<uint64_t> iid(4u, 77u);
+
+        smrast::tap::AsyncTapWriter w;
+        w.start(8ull << 20, 2u);
+        def_in.out_dir = dir; def_in.frame_id = 1u; def_in.width = 2u; def_in.height = 2u;
+        def_in.draw_ids = did.data(); def_in.pixel_asset_hashes = ahash.data();
+        def_in.pixel_prov_u8 = prov.data(); def_in.pixel_asset_ids = aid.data();
+        def_in.pixel_group_ids = gid.data(); def_in.pixel_img_ids = iid.data();
+        smrast::tap::emit_tap_asset_bundle(w, def_in);
+        def_in.frame_id = 2u;
+        def_in.export_previews = true;
+        smrast::tap::emit_tap_asset_bundle(w, def_in);
+        CHECK(w.flush_and_check());
+        w.stop();
+
+        CHECK(access((dir + "/f000001_asset_id.ppm").c_str(), F_OK) != 0);
+        CHECK(access((dir + "/f000001_asset_prov.ppm").c_str(), F_OK) != 0);
+        CHECK_EQ(access((dir + "/f000002_asset_id.ppm").c_str(), F_OK), 0);
+        CHECK_EQ(access((dir + "/f000002_asset_prov.ppm").c_str(), F_OK), 0);
+
+        const char* files[] = {
+            "f000001_gbuf_drawid_fmt98.bin", "f000001_asset_id_fmt110.bin",
+            "f000001_provenance_r8ui.bin", "f000001_confidence_r8ui.bin",
+            "f000001_canonical_group_ref.r32ui", "f000001_asset_legend.jsonl", "f000001_manifest.json",
+            "f000002_gbuf_drawid_fmt98.bin", "f000002_asset_id_fmt110.bin",
+            "f000002_provenance_r8ui.bin", "f000002_confidence_r8ui.bin",
+            "f000002_canonical_group_ref.r32ui", "f000002_asset_legend.jsonl", "f000002_manifest.json",
+            "f000002_asset_id.ppm", "f000002_asset_prov.ppm",
+        };
+        for (const char* fn : files) std::remove((dir + "/" + fn).c_str());
+        rmdir(td);
+    }
+
     SUBCASE("GPU unique-asset reduction compute shader compiles and passes Khronos spirv-val") {
         const bool have_tools =
             (std::system("command -v glslangValidator >/dev/null 2>&1 && command -v spirv-val >/dev/null 2>&1") == 0);
