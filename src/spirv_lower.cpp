@@ -88,7 +88,7 @@ bool sm_sanitize_divergent_workgroup_barrier(std::vector<uint32_t>& spv) {
             }
         }
         char spv_path[256];
-        snprintf(spv_path, sizeof(spv_path), "/tmp/smrast_v12u_cache_san_%016llx.spv", (unsigned long long)h);
+        snprintf(spv_path, sizeof(spv_path), "/tmp/smrast_v12v_cache_san_%016llx.spv", (unsigned long long)h);
         {
             std::ifstream cached(spv_path, std::ios::binary | std::ios::ate);
             if (cached.good()) {
@@ -176,7 +176,7 @@ bool compile_glsl_to_spv(const std::string& glsl, const char* tag,
 
     // 2. Warm disk cache (<0.1 ms, written atomically via rename so 16 threads never race!)
     char spv_path[256];
-    snprintf(spv_path, sizeof(spv_path), "/tmp/smrast_v13m_cache_%s_%016llx.spv", tag, (unsigned long long)h);
+    snprintf(spv_path, sizeof(spv_path), "/tmp/smrast_v13n_cache_%s_%016llx.spv", tag, (unsigned long long)h);
     {
         std::ifstream cached(spv_path, std::ios::binary | std::ios::ate);
         if (cached.good()) {

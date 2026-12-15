@@ -777,33 +777,42 @@ bool sm_lower_msaa_image_to_1x_ex(std::vector<uint32_t>& spv, bool enable_spatia
     uint32_t i32_type_id = 0, u32_type_id = 0;
     size_t first_func_pos = spv.size();
 
-    // Pre-pass 1: collect all existing MS=0 OpTypeImage declarations first so order doesn't matter!
+    std::unordered_map<uint32_t, uint32_t> sampled_img_by_img;
+
+    // Single forward pre-pass: keep the EARLIEST OpTypeImage in module order for each
+    // (MS=0-normalized) key so def-before-use SSA dominance is preserved even when
+    // an MS=1 OpTypeImage is declared before an otherwise-identical MS=0 OpTypeImage!
     for (size_t p = 5; p < spv.size(); ) {
         uint32_t wc = spv[p] >> 16;
         uint32_t op = spv[p] & 0xFFFFu;
         if (wc == 0 || p + wc > spv.size()) return false;
-        if (op == sm_spv::OpTypeImage && wc >= 9u && spv[p + 6] == 0u) {
-            ms0_img_by_key[make_img_key(spv, p, wc)] = spv[p + 1];
-        }
-        p += wc;
-    }
-
-    // Pre-pass 2: collect MS=1 OpTypeImage (and deduplicate against MS=0), types, constants, value types.
-    for (size_t p = 5; p < spv.size(); ) {
-        uint32_t wc = spv[p] >> 16;
-        uint32_t op = spv[p] & 0xFFFFu;
         if (op == sm_spv::OpFunction && first_func_pos == spv.size()) first_func_pos = p;
-        if (op == sm_spv::OpTypeImage && wc >= 9u && spv[p + 6] == 1u) {
+        if (op == sm_spv::OpTypeImage && wc >= 9u) {
             uint32_t tid = spv[p + 1];
-            ms_img_types.insert(tid);
-            if (spv[p + 3] == sm_spv::Dim2D && spv[p + 5] == 0u) ms_2d_img_types.insert(tid);
-            if (spv[p + 7] == 1u) ms_sampled1_img_types.insert(tid);
-            std::string key = make_img_key(spv, p, wc);
-            auto it = ms0_img_by_key.find(key);
-            if (it != ms0_img_by_key.end()) {
-                img_type_remap[tid] = it->second;
+            if (spv[p + 6] == 1u) {
+                ms_img_types.insert(tid);
+                if (spv[p + 3] == sm_spv::Dim2D && spv[p + 5] == 0u) ms_2d_img_types.insert(tid);
+                if (spv[p + 7] == 1u) ms_sampled1_img_types.insert(tid);
+            }
+            if (spv[p + 6] == 0u || spv[p + 6] == 1u) {
+                std::string key = make_img_key(spv, p, wc);
+                auto it = ms0_img_by_key.find(key);
+                if (it != ms0_img_by_key.end()) {
+                    img_type_remap[tid] = it->second;
+                } else {
+                    ms0_img_by_key[key] = tid;
+                }
+            }
+        } else if (op == sm_spv::OpTypeSampledImage && wc == 3u) {
+            uint32_t sid = spv[p + 1];
+            uint32_t img_id = spv[p + 2];
+            auto rit = img_type_remap.find(img_id);
+            if (rit != img_type_remap.end()) img_id = rit->second;
+            auto sit = sampled_img_by_img.find(img_id);
+            if (sit != sampled_img_by_img.end()) {
+                img_type_remap[sid] = sit->second;
             } else {
-                ms0_img_by_key[key] = tid;
+                sampled_img_by_img[img_id] = sid;
             }
         } else if (op == sm_spv::OpTypeInt && wc == 4u && spv[p + 2] == 32u) {
             if (spv[p + 3] == 1u && i32_type_id == 0) i32_type_id = spv[p + 1];
@@ -934,13 +943,19 @@ bool sm_lower_msaa_image_to_1x_ex(std::vector<uint32_t>& spv, bool enable_spatia
         if ((op == sm_spv::OpName || op == sm_spv::OpDecorate || op == sm_spv::OpDecorateId || op == sm_spv::OpDecorateString) &&
             wc >= 2u && img_type_remap.count(spv[p + 1])) {
             // Drop OpName / OpDecorate targeting a deduplicated OpTypeImage
-        } else if (op == sm_spv::OpTypeImage && wc >= 9u && spv[p + 6] == 1u) {
+        } else if (op == sm_spv::OpTypeImage && wc >= 9u) {
             if (!img_type_remap.count(spv[p + 1])) {
                 size_t base = dst.size();
                 dst.insert(dst.end(), spv.begin() + p, spv.begin() + p + wc);
-                dst[base + 6] = 0u; // Flip MS = 1 -> MS = 0
+                if (dst[base + 6] == 1u) dst[base + 6] = 0u; // Flip MS = 1 -> MS = 0
             }
-        } else if ((op == sm_spv::OpTypeSampledImage || op == sm_spv::OpTypeArray || op == sm_spv::OpTypeRuntimeArray) && wc >= 3u) {
+        } else if (op == sm_spv::OpTypeSampledImage && wc >= 3u) {
+            if (!img_type_remap.count(spv[p + 1])) {
+                size_t base = dst.size();
+                dst.insert(dst.end(), spv.begin() + p, spv.begin() + p + wc);
+                dst[base + 2] = remap_ty(dst[base + 2]);
+            }
+        } else if ((op == sm_spv::OpTypeArray || op == sm_spv::OpTypeRuntimeArray) && wc >= 3u) {
             size_t base = dst.size();
             dst.insert(dst.end(), spv.begin() + p, spv.begin() + p + wc);
             dst[base + 2] = remap_ty(dst[base + 2]);
@@ -1095,8 +1110,9 @@ bool sm_lower_msaa_image_to_1x_ex(std::vector<uint32_t>& spv, bool enable_spatia
             size_t base = dst.size();
             dst.insert(dst.end(), spv.begin() + p, spv.begin() + p + wc);
             // Remap Result Type for any value-producing op that can yield an OpTypeImage
-            if (wc >= 3u && (op == sm_spv::OpConstantComposite || op == sm_spv::OpFunctionParameter ||
-                             op == sm_spv::OpFunctionCall || op == sm_spv::OpLoad ||
+            if (wc >= 3u && (op == sm_spv::OpUndef || op == sm_spv::OpConstantComposite ||
+                             op == sm_spv::OpFunctionParameter || op == sm_spv::OpFunctionCall ||
+                             op == sm_spv::OpLoad || op == sm_spv::OpSampledImage ||
                              op == sm_spv::OpCompositeExtract || op == sm_spv::OpCopyObject ||
                              op == sm_spv::OpImage || op == sm_spv::OpSelect || op == sm_spv::OpPhi)) {
                 dst[base + 1] = remap_ty(dst[base + 1]);
