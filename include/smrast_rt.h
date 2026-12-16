@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <vector>
 #include <mutex>
+#include "smrast/icd/ring_allocator.h"
 
 struct SmDevice;
 struct SmCommandBuffer;
@@ -110,7 +111,7 @@ struct SmRtEngine {
     uint32_t as_handle_next = 1u; // slot 0 = null AS (bda = 0)
     std::vector<uint32_t> as_handle_free;
     // RT pipeline dispatch ring (params + indirect dispatch commands)
-    static constexpr uint32_t MAX_RT_DISPATCH_SLOTS = 256u;
+    static constexpr uint32_t MAX_RT_DISPATCH_SLOTS = 2048u;
     VkDescriptorSetLayout rt_params_dsl = VK_NULL_HANDLE;
     VkDescriptorPool rt_params_pool = VK_NULL_HANDLE;
     VkDescriptorSet rt_params_ds = VK_NULL_HANDLE;
@@ -121,7 +122,7 @@ struct SmRtEngine {
     VkBuffer rt_ind_disp_buf = VK_NULL_HANDLE;
     VkDeviceMemory rt_ind_disp_mem = VK_NULL_HANDLE;
     uint64_t rt_ind_disp_bda = 0;
-    uint32_t rt_dispatch_cursor = 0;
+    smrast::icd::MonotonicRing rt_dispatch_ring;
     std::mutex rt_mtx;
 };
 

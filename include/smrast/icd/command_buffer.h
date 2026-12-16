@@ -639,6 +639,8 @@ VkBuffer sm_ensure_blit_scratch(SmDevice* dev, VkDeviceSize min_sz);
 bool sm_ensure_image_stencil_buf(SmDevice* dev, SmImage* img);
 bool sm_ensure_geom_capacity(SmDevice* dev, uint32_t need_verts, uint32_t need_tris, uint32_t slot_idx = 0u);
 bool sm_ensure_gs_capacity(SmDevice* dev, uint32_t need_verts);
+bool sm_ensure_tess_patch_capacity(SmDevice* dev, uint32_t need_vec4);
+bool sm_ensure_mesh_task_capacity(SmDevice* dev, uint32_t need_tasks);
 bool sm_init_raster_engine(SmDevice* dev);
 void sm_destroy_raster_engine(SmDevice* dev);
 bool sm_ensure_vis_size(SmDevice* dev, uint32_t w, uint32_t h, uint32_t slot_idx = 0u, bool need_vis = true);

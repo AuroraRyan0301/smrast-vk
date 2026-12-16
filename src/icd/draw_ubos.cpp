@@ -462,6 +462,19 @@ bool DrawCoreCtx::prepare_ubos() {
         uint32_t icp = std::max(1u, pipe->patch_control_points);
         uint32_t ocp = pipe->has_tcs ? std::max(1u, pipe->tcs_out_cp) : icp;
         uint32_t psz = pipe->tcs_patch_stride_vec4 + ocp * pipe->tcs_vert_stride_vec4;
+        if (!is_indirect && total_tris > 0u) {
+            uint64_t need_v4 = (uint64_t)total_tris * (uint64_t)std::max(1u, psz);
+            if (need_v4 > dev->rast.cap_tess_patch_vec4) {
+                uint32_t req_v4 = (uint32_t)std::min<uint64_t>(need_v4, 0xFFFFFFFFULL);
+                if (!sm_ensure_tess_patch_capacity(dev, req_v4)) {
+                    static std::atomic<uint32_t> s_tp_err{0};
+                    if (s_tp_err.fetch_add(1, std::memory_order_relaxed) < 8u) {
+                        fprintf(stderr, "[SmRast] ERROR: tess_patch_buf capacity exhausted (patches=%u, need_vec4=%llu, cap_vec4=%u); excess patches will be clipped!\n",
+                                total_tris, (unsigned long long)need_v4, dev->rast.cap_tess_patch_vec4);
+                    }
+                }
+            }
+        }
         auto* ts_ubo = reinterpret_cast<SmTessParamsUBO*>((uint8_t*)dev->rast.tess_ubo_ptr + slot * sizeof(SmTessParamsUBO));
         ts_ubo->num_patches           = is_indirect ? 0xFFFFFFFFu : total_tris;
         ts_ubo->in_cp                 = icp;
@@ -501,8 +514,28 @@ bool DrawCoreCtx::prepare_ubos() {
                                  ? (0x200u | ((scb->layered_stack_lc & 0xFFFFu) << 16u))
                                  : (scb->layer_filter_active ? (0x100u | ((scb->cur_target_layer & 0xFFFFu) << 16u)) : 0u);
         gs_ubo->flags          = ((!use_tess && indexed && eff_prim_restart) ? 1u : 0u) | ((gs_in_cc & 15u) << 4u) | gs_layer_bits;
+        if (scb->layered_stack_in_draw && !gs_bypass_layer && !is_indirect && !use_tess && total_tris > 16384u) {
+            static std::atomic<uint32_t> s_lay_err{0};
+            if (s_lay_err.fetch_add(1, std::memory_order_relaxed) < 8u) {
+                fprintf(stderr, "[SmRast] ERROR: GS layered_stack input prims=%u exceeds 16384 layer table slots; prims >= 16384 lose per-prim gl_Layer!\n",
+                        total_tris);
+            }
+        }
     }
     if (use_mesh) {
+        if (pipe->has_task && !is_indirect && mesh_args) {
+            uint64_t need_tasks = (uint64_t)mesh_args->gx * (uint64_t)mesh_args->gy * (uint64_t)mesh_args->gz;
+            if (need_tasks > dev->rast.cap_mesh_tasks) {
+                uint32_t req_t = (uint32_t)std::min<uint64_t>(need_tasks, 0xFFFFFFFFULL);
+                if (!sm_ensure_mesh_task_capacity(dev, req_t)) {
+                    static std::atomic<uint32_t> s_mt_err{0};
+                    if (s_mt_err.fetch_add(1, std::memory_order_relaxed) < 8u) {
+                        fprintf(stderr, "[SmRast] ERROR: mesh_task_buf capacity exhausted (tasks=%llu, cap=%u); excess task payloads will be dropped!\n",
+                                (unsigned long long)need_tasks, dev->rast.cap_mesh_tasks);
+                    }
+                }
+            }
+        }
         auto* gs_ubo = reinterpret_cast<SmGsParamsUBO*>((uint8_t*)dev->rast.gs_ubo_ptr + slot * sizeof(SmGsParamsUBO));
         SmGsParamsUBO mu{};
         const bool q_layer_ok = (!scb->layer_filter_active || scb->cur_target_layer == 0u);
@@ -539,7 +572,7 @@ bool DrawCoreCtx::prepare_ubos() {
         }
         mu.draw_id    = mesh_args->draw_idx;
         mu.view_index = scb->cur_view_index;
-        mu.max_tasks  = 1020u;
+        mu.max_tasks  = dev->rast.cap_mesh_tasks;
         memcpy(gs_ubo, &mu, sizeof(SmGsParamsUBO));
     }
 

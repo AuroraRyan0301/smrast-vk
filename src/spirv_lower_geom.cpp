@@ -1,3 +1,5 @@
+#include <atomic>
+#include <cstdio>
 // spirv_lower_geom.cpp — Vertex / Geometry / Tessellation / Task / Mesh SPIR-V -> Compute Lowering
 #include "smrast_spirv_lower_internal.h"
 
@@ -11,6 +13,14 @@
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
+
+static void sm_geom_warn_varying_overflow(const char* stage, const std::string& name, uint32_t loc) {
+    static std::atomic<uint32_t> s_var_err{0};
+    if (s_var_err.fetch_add(1, std::memory_order_relaxed) < 16u) {
+        fprintf(stderr, "[SmRast] ERROR: %s varying `%s` at location %u exceeds SM_MAX_VARYINGS (%u); attribute dropped!\n",
+                stage, name.c_str(), loc, SM_MAX_VARYINGS);
+    }
+}
 
 bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
                            const SmVertexInputState& vtx_in,
@@ -390,6 +400,13 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
                     col_io.name = io.name + "[" + std::to_string(col) + "]";
                     col_io.glsl_type = glsl_type_str(io.basetype, io.vecsize);
                 }
+                if (found->binding >= SM_MAX_VTX_BINDINGS) {
+                    static std::atomic<uint32_t> s_vb_err{0};
+                    if (s_vb_err.fetch_add(1, std::memory_order_relaxed) < 8u) {
+                        fprintf(stderr, "[SmRast] ERROR: VS vertex attribute binding %u exceeds SM_MAX_VTX_BINDINGS (%u)!\n",
+                                found->binding, SM_MAX_VTX_BINDINGS);
+                    }
+                }
                 uint32_t div = (found->binding < SM_MAX_VTX_BINDINGS) ? vtx_in.divisors[found->binding] : 1u;
                 ss << emit_attr_unpack(col_io, found, div);
             }
@@ -404,11 +421,12 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
         for (const auto& io : outputs) {
             if (io.array_size == 0 && io.columns <= 1u) {
                 if (io.location < SM_MAX_VARYINGS) loc_map[io.location].push_back(&io);
+                else sm_geom_warn_varying_overflow("geom", io.name, io.location);
             } else {
                 uint32_t n = (io.array_size > 0) ? io.array_size : io.columns;
                 for (uint32_t a = 0; a < n; ++a) {
                     uint32_t loc = io.location + a;
-                    if (loc >= SM_MAX_VARYINGS) continue;
+                    if (loc >= SM_MAX_VARYINGS) { sm_geom_warn_varying_overflow("geom", io.name, loc); continue; }
                     std::string expr = io.name + "[" + std::to_string(a) + "]";
                     ss << "    sm_clip_verts[base_slot + " << (1u + loc) << "u] = "
                        << pack_varying_to_vec4(expr, io.basetype, io.vecsize) << ";\n";
@@ -686,7 +704,8 @@ bool sm_lower_geometry_spirv(const std::vector<uint32_t>& in_spv,
         uint32_t elems = (io.array_size > 0) ? io.array_size : 1u;
         for (uint32_t a = 0; a < elems; ++a) {
             uint32_t loc = io.location + a;
-            if (loc >= SM_MAX_VARYINGS || (1u + loc) >= out_stride) continue;
+            if (loc >= SM_MAX_VARYINGS) { sm_geom_warn_varying_overflow("geom", io.name, loc); continue; }
+            if ((1u + loc) >= out_stride) continue;
             std::string expr = (io.array_size > 0) ? (io.name + "[" + std::to_string(a) + "]") : io.name;
             if (io.component == 0 && io.vecsize == 4) {
                 ss << "    cur[" << (1u + loc) << "u] = "
@@ -870,7 +889,7 @@ bool sm_lower_geometry_spirv(const std::vector<uint32_t>& in_spv,
         for (uint32_t v = 0; v < meta.in_verts; ++v) {
             for (uint32_t a = 0; a < inner_elems; ++a) {
                 uint32_t loc = io.location + a;
-                if (loc >= SM_MAX_VARYINGS) continue;
+                if (loc >= SM_MAX_VARYINGS) { sm_geom_warn_varying_overflow("geom", io.name, loc); continue; }
                 uint32_t off = 1u + loc;
                 std::string dst = is_2d ? (io.name + "[" + std::to_string(v) + "][" + std::to_string(a) + "]")
                                         : (io.name + "[" + std::to_string(v) + "]");
@@ -1040,7 +1059,7 @@ bool sm_lower_tess_ctrl_spirv(const std::vector<uint32_t>& in_spv,
         else { s = "."; for (uint32_t c = 0; c < io.vecsize && (io.component + c) < 4; ++c) s += comps[io.component + c]; }
         for (uint32_t a = 0; a < inner_elems; ++a) {
             uint32_t loc = io.location + a;
-            if (loc >= SM_MAX_VARYINGS) continue;
+            if (loc >= SM_MAX_VARYINGS) { sm_geom_warn_varying_overflow("geom", io.name, loc); continue; }
             uint32_t off = 1u + loc;
             std::string dst = is_2d ? (io.name + "[k][" + std::to_string(a) + "]") : (io.name + "[k]");
             std::string raw = "((" + std::to_string(off) + "u < sm_ts.vs_stride_vec4) ? sm_vs_verts[vb + " + std::to_string(off) + "u] : vec4(0.0))";
@@ -1107,7 +1126,8 @@ bool sm_lower_tess_ctrl_spirv(const std::vector<uint32_t>& in_spv,
             bool is_2d = (io.num_array_dims >= 2);
             for (uint32_t a = 0; a < inner_elems; ++a) {
                 uint32_t loc = io.location + a;
-                if (loc >= SM_MAX_VARYINGS || (1u + loc) >= meta.out_stride_vec4) continue;
+                if (loc >= SM_MAX_VARYINGS) { sm_geom_warn_varying_overflow("TCS out", io.name, loc); continue; }
+                if ((1u + loc) >= meta.out_stride_vec4) continue;
                 std::string expr = is_2d ? (io.name + "[iid][" + std::to_string(a) + "]") : (io.name + "[iid]");
                 vert_slots[1u + loc].push_back({&io, expr});
             }
@@ -1291,10 +1311,12 @@ bool sm_lower_tess_eval_spirv(const std::vector<uint32_t>& in_spv,
         for (const auto& io : outputs) {
             if (io.array_size == 0) {
                 if (io.location < SM_MAX_VARYINGS) loc_map[io.location].push_back(&io);
+                else sm_geom_warn_varying_overflow("geom", io.name, io.location);
             } else {
                 for (uint32_t a = 0; a < io.array_size; ++a) {
                     uint32_t loc = io.location + a;
-                    if (loc >= SM_MAX_VARYINGS || (1u + loc) >= out_stride) continue;
+                    if (loc >= SM_MAX_VARYINGS) { sm_geom_warn_varying_overflow("geom", io.name, loc); continue; }
+                    if ((1u + loc) >= out_stride) continue;
                     std::string expr = io.name + "[" + std::to_string(a) + "]";
                     if (io.basetype == SPVC_BASETYPE_INT32) expr = "intBitsToFloat(" + expr + ")";
                     else if (io.basetype == SPVC_BASETYPE_UINT32) expr = "uintBitsToFloat(" + expr + ")";

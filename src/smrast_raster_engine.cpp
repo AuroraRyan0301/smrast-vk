@@ -377,6 +377,70 @@ bool sm_ensure_gs_capacity(SmDevice* dev, uint32_t need_verts) {
     return true;
 }
 
+bool sm_ensure_tess_patch_capacity(SmDevice* dev, uint32_t need_vec4) {
+    std::lock_guard<std::recursive_mutex> rlk(dev->res_mtx);
+    auto& R = dev->rast;
+    if (need_vec4 <= R.cap_tess_patch_vec4 && R.tess_patch_buf != VK_NULL_HANDLE) return true;
+    const uint32_t max_v4 = (([&](){ uint64_t v = 0; if (dev && dev->pd) for (uint32_t hi = 0; hi < dev->pd->mem_props.memoryHeapCount; ++hi) if (dev->pd->mem_props.memoryHeaps[hi].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) v = std::max<uint64_t>(v, dev->pd->mem_props.memoryHeaps[hi].size); return v; }()) >= (16ULL << 30))
+                                ? (16u * 1024u * 1024u) : (4u * 1024u * 1024u);
+    const uint32_t nv = std::min(max_v4, std::max(need_vec4, std::max(2097152u, R.cap_tess_patch_vec4 * 2u)));
+    if (nv <= R.cap_tess_patch_vec4 && R.tess_patch_buf != VK_NULL_HANDLE) return need_vec4 <= R.cap_tess_patch_vec4;
+    const VkBufferUsageFlags ssbo_u = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    VkBuffer new_buf = VK_NULL_HANDLE;
+    VkDeviceMemory new_mem = VK_NULL_HANDLE;
+    if (!create_buf(dev, (VkDeviceSize)nv * 16ull, ssbo_u,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, new_buf, new_mem)) return false;
+    {
+        std::lock_guard<std::mutex> dlk(dev->mtx);
+        if (R.tess_patch_buf) {
+            R.retired_bufs.push_back({R.tess_patch_buf, R.tess_patch_mem});
+        }
+        R.tess_patch_buf = new_buf;
+        R.tess_patch_mem = new_mem;
+        R.cap_tess_patch_vec4 = nv;
+        {
+            std::unique_lock<std::shared_mutex> clk(R.ds_pool_mtx);
+            R.gs_ds_cache.clear();
+            R.ds_cache_gen.fetch_add(1, std::memory_order_release);
+        }
+    }
+    return need_vec4 <= R.cap_tess_patch_vec4;
+}
+
+bool sm_ensure_mesh_task_capacity(SmDevice* dev, uint32_t need_tasks) {
+    std::lock_guard<std::recursive_mutex> rlk(dev->res_mtx);
+    auto& R = dev->rast;
+    if (need_tasks <= R.cap_mesh_tasks && R.mesh_task_buf != VK_NULL_HANDLE) return true;
+    const uint32_t max_t = (([&](){ uint64_t v = 0; if (dev && dev->pd) for (uint32_t hi = 0; hi < dev->pd->mem_props.memoryHeapCount; ++hi) if (dev->pd->mem_props.memoryHeaps[hi].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) v = std::max<uint64_t>(v, dev->pd->mem_props.memoryHeaps[hi].size); return v; }()) >= (16ULL << 30)) ? 16384u : 2048u;
+    const uint32_t nt = std::min(max_t, std::max(need_tasks, std::max(1020u, R.cap_mesh_tasks * 2u)));
+    if (nt <= R.cap_mesh_tasks && R.mesh_task_buf != VK_NULL_HANDLE) return need_tasks <= R.cap_mesh_tasks;
+    const VkDeviceSize hdr_bytes = std::max<VkDeviceSize>(65536ull, (64ull + (VkDeviceSize)nt * 32ull + 255ull) & ~255ull);
+    const VkDeviceSize total_bytes = hdr_bytes + (VkDeviceSize)nt * 16384ull;
+    const VkBufferUsageFlags ssbo_u = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+    VkBuffer new_buf = VK_NULL_HANDLE;
+    VkDeviceMemory new_mem = VK_NULL_HANDLE;
+    uint64_t new_bda = 0;
+    if (!create_buf(dev, total_bytes, ssbo_u,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, new_buf, new_mem, nullptr, 0, &new_bda)) return false;
+    {
+        std::lock_guard<std::mutex> dlk(dev->mtx);
+        if (R.mesh_task_buf) {
+            R.retired_bufs.push_back({R.mesh_task_buf, R.mesh_task_mem});
+        }
+        R.mesh_task_buf = new_buf;
+        R.mesh_task_mem = new_mem;
+        R.mesh_task_bda = new_bda;
+        R.cap_mesh_tasks = nt;
+        {
+            std::unique_lock<std::shared_mutex> clk(R.ds_pool_mtx);
+            R.gs_ds_cache.clear();
+            R.ds_cache_gen.fetch_add(1, std::memory_order_release);
+        }
+    }
+    return need_tasks <= R.cap_mesh_tasks;
+}
+
 
 static VkPipeline make_internal_pipe(SmDevice* dev, const char* spv_path, VkPipelineLayout pl) {
     std::vector<uint32_t> spv;
@@ -986,6 +1050,7 @@ bool sm_init_raster_engine(SmDevice* dev) {
     dev->rast.mega_meta_ring.init("mega_meta", SmRasterEngine::MAX_DRAWS_IN_FLIGHT, r_strict);
     dev->rast.xfb_meta_ring.init("xfb_meta", SmRasterEngine::MAX_AUX_SLOTS, r_strict);
     dev->rast.copy_desc_ring.init("copy_desc", SmRasterEngine::MAX_COPY_DESCS, r_strict);
+    dev->rt.rt_dispatch_ring.init("rt_dispatch", SmRtEngine::MAX_RT_DISPATCH_SLOTS, r_strict);
     dev->rast.ring_retire.clear();
     std::string auto_shader_dir;
     const char* shader_dir = sm_config().shader_dir.empty() ? nullptr : sm_config().shader_dir.c_str();

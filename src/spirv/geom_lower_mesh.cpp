@@ -133,7 +133,7 @@ bool sm_lower_task_spirv(const std::vector<uint32_t>& in_spv,
             << "                sm_mt_words[eo + 4u] = slot;\n"
             << "                sm_mt_words[eo + 5u] = total;\n";
     if (meta.has_task_payload) {
-        emit_fn << "                uint64_t pay_addr = packUint2x32(uvec2(sm_gs.task_pay_bda_lo, sm_gs.task_pay_bda_hi)) + 65536ul + uint64_t(slot) * 16384ul;\n"
+        emit_fn << "                uint64_t pay_hdr = max(65536ul, (64ul + uint64_t(sm_gs.max_tasks) * 32ul + 255ul) & ~255ul); uint64_t pay_addr = packUint2x32(uvec2(sm_gs.task_pay_bda_lo, sm_gs.task_pay_bda_hi)) + pay_hdr + uint64_t(slot) * 16384ul;\n"
                 << "                _SmTaskPayRef(pay_addr).val = " << pay_name << ";\n";
     }
     emit_fn << "            }\n"
@@ -418,7 +418,7 @@ bool sm_lower_mesh_spirv(const std::vector<uint32_t>& in_spv,
         if (meta.has_task_payload) {
             ss << "    if (lid == 0u) {\n"
                << "        uint pslot = sm_mt_words[16u + sm_task_slot * 8u + 4u];\n"
-               << "        uint64_t pay_addr = packUint2x32(uvec2(sm_gs.task_pay_bda_lo, sm_gs.task_pay_bda_hi)) + 65536ul + uint64_t(pslot) * 16384ul;\n"
+               << "        uint64_t pay_hdr = max(65536ul, (64ul + uint64_t(sm_gs.max_tasks) * 32ul + 255ul) & ~255ul); uint64_t pay_addr = packUint2x32(uvec2(sm_gs.task_pay_bda_lo, sm_gs.task_pay_bda_hi)) + pay_hdr + uint64_t(pslot) * 16384ul;\n"
                << "        " << pay_name << " = _SmTaskPayRef(pay_addr).val;\n"
                << "    }\n"
                << "    barrier();\n";
@@ -510,7 +510,14 @@ bool sm_lower_mesh_spirv(const std::vector<uint32_t>& in_spv,
         std::string idx_expr = io.is_perprim ? "p" : "vi";
         for (uint32_t a = 0; a < elems; ++a) {
             uint32_t loc = io.location + a;
-            if (loc >= SM_MAX_VARYINGS) continue;
+            if (loc >= SM_MAX_VARYINGS) {
+                static std::atomic<uint32_t> s_mesh_var_err{0};
+                if (s_mesh_var_err.fetch_add(1, std::memory_order_relaxed) < 8u) {
+                    fprintf(stderr, "[SmRast] ERROR: Mesh shader output varying `%s` at location %u exceeds SM_MAX_VARYINGS (%u); attribute dropped!\n",
+                            io.name.c_str(), loc, SM_MAX_VARYINGS);
+                }
+                continue;
+            }
             uint32_t off = 1u + loc;
             std::string src = is_2d ? (io.name + "[" + idx_expr + "][" + std::to_string(a) + "]")
                                     : (io.name + "[" + idx_expr + "]");

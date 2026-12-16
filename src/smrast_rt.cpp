@@ -328,6 +328,14 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateAccelerationStructureKHR(
             dev->rt.as_handle_free.pop_back();
         } else if (dev->rt.as_handle_next < SmRtEngine::MAX_AS_HANDLES) {
             slot = dev->rt.as_handle_next++;
+        } else {
+            static std::atomic<uint32_t> s_as_err{0};
+            if (s_as_err.fetch_add(1, std::memory_order_relaxed) < 8u) {
+                fprintf(stderr, "[SMRast-RT] ERROR: acceleration structure handle table exhausted (MAX_AS_HANDLES=%u)\n",
+                        SmRtEngine::MAX_AS_HANDLES);
+            }
+            delete as;
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
         }
         as->handle_slot = slot;
         if (slot > 0u && dev->rt.as_handle_ptr) {
@@ -1482,9 +1490,9 @@ struct SmRayQuery {
     vec3  o_orig;
     vec3  o_dir;
     vec3  o_inv_dir;
-    uint  tlas_stack[32];
+    uint  tlas_stack[64];
     int   tlas_sp;
-    uint  blas_stack[32];
+    uint  blas_stack[64];
     int   blas_sp;
     uint  done;
     uint  cand_type;
@@ -1703,16 +1711,16 @@ bool rayQueryProceedEXT(inout SmRayQuery rq) {
                 bool hr = (nd.right_child != 0xFFFFFFFFu) && _sm_aabb_hit(nd.rmin, nd.rmax, rq.o_orig, rq.o_inv_dir, rq.t_min, rq.t_max, tr);
                 if (hl && hr) {
                     if (tl < tr) {
-                        if (rq.blas_sp < 31) rq.blas_stack[rq.blas_sp++] = nd.right_child;
-                        if (rq.blas_sp < 32) rq.blas_stack[rq.blas_sp++] = nd.left_child;
+                        if (rq.blas_sp < 63) rq.blas_stack[rq.blas_sp++] = nd.right_child;
+                        if (rq.blas_sp < 64) rq.blas_stack[rq.blas_sp++] = nd.left_child;
                     } else {
-                        if (rq.blas_sp < 31) rq.blas_stack[rq.blas_sp++] = nd.left_child;
-                        if (rq.blas_sp < 32) rq.blas_stack[rq.blas_sp++] = nd.right_child;
+                        if (rq.blas_sp < 63) rq.blas_stack[rq.blas_sp++] = nd.left_child;
+                        if (rq.blas_sp < 64) rq.blas_stack[rq.blas_sp++] = nd.right_child;
                     }
                 } else if (hl) {
-                    if (rq.blas_sp < 32) rq.blas_stack[rq.blas_sp++] = nd.left_child;
+                    if (rq.blas_sp < 64) rq.blas_stack[rq.blas_sp++] = nd.left_child;
                 } else if (hr) {
-                    if (rq.blas_sp < 32) rq.blas_stack[rq.blas_sp++] = nd.right_child;
+                    if (rq.blas_sp < 64) rq.blas_stack[rq.blas_sp++] = nd.right_child;
                 }
             }
             continue;
@@ -1748,16 +1756,16 @@ bool rayQueryProceedEXT(inout SmRayQuery rq) {
             bool hr = (nd.right_child != 0xFFFFFFFFu) && _sm_aabb_hit(nd.rmin, nd.rmax, rq.w_orig, rq.w_inv_dir, rq.t_min, rq.t_max, tr);
             if (hl && hr) {
                 if (tl < tr) {
-                    if (rq.tlas_sp < 31) rq.tlas_stack[rq.tlas_sp++] = nd.right_child;
-                    if (rq.tlas_sp < 32) rq.tlas_stack[rq.tlas_sp++] = nd.left_child;
+                    if (rq.tlas_sp < 63) rq.tlas_stack[rq.tlas_sp++] = nd.right_child;
+                    if (rq.tlas_sp < 64) rq.tlas_stack[rq.tlas_sp++] = nd.left_child;
                 } else {
-                    if (rq.tlas_sp < 31) rq.tlas_stack[rq.tlas_sp++] = nd.left_child;
-                    if (rq.tlas_sp < 32) rq.tlas_stack[rq.tlas_sp++] = nd.right_child;
+                    if (rq.tlas_sp < 63) rq.tlas_stack[rq.tlas_sp++] = nd.left_child;
+                    if (rq.tlas_sp < 64) rq.tlas_stack[rq.tlas_sp++] = nd.right_child;
                 }
             } else if (hl) {
-                if (rq.tlas_sp < 32) rq.tlas_stack[rq.tlas_sp++] = nd.left_child;
+                if (rq.tlas_sp < 64) rq.tlas_stack[rq.tlas_sp++] = nd.left_child;
             } else if (hr) {
-                if (rq.tlas_sp < 32) rq.tlas_stack[rq.tlas_sp++] = nd.right_child;
+                if (rq.tlas_sp < 64) rq.tlas_stack[rq.tlas_sp++] = nd.right_child;
             }
         }
     }
@@ -2832,10 +2840,13 @@ static void sm_rt_bind_rt_sets_and_push(SmCommandBuffer* scb, SmPipeline* pipe, 
 }
 
 static uint32_t sm_rt_alloc_dispatch_slot(SmDevice* dev) {
-    std::lock_guard<std::mutex> lk(dev->rt.rt_mtx);
-    uint32_t s = dev->rt.rt_dispatch_cursor % SmRtEngine::MAX_RT_DISPATCH_SLOTS;
-    dev->rt.rt_dispatch_cursor++;
-    return s;
+    {
+        std::lock_guard<std::mutex> lk(dev->rt.rt_mtx);
+        if (dev->rt.rt_dispatch_ring.capacity == 0u) {
+            dev->rt.rt_dispatch_ring.init("rt_dispatch", SmRtEngine::MAX_RT_DISPATCH_SLOTS, sm_config().ring_strict);
+        }
+    }
+    return sm_ring_alloc_one(dev, dev->rt.rt_dispatch_ring);
 }
 
 VKAPI_ATTR void VKAPI_CALL sm_CmdTraceRaysKHR(
