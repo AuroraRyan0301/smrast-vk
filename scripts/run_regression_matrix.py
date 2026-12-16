@@ -39,6 +39,15 @@ def main() -> int:
     ap.add_argument("--trace-roots", nargs="+", default=["/workspace/smrast_bench/calllogs", "/workspace/smrast_cap/calllogs"])
     ap.add_argument("--verify-frames", type=int, default=20)
     ap.add_argument("--out-json", default="")
+    ap.add_argument("--baseline-json", default="", help="Optional keyed baseline JSON checked/recorded via tools/smrast_perf_bench.py")
+    ap.add_argument("--baseline-mode", choices=["check", "record"], default="check")
+    ap.add_argument("--gpu", type=int, default=None, help="Explicit GPU index when --baseline-json is supplied")
+    ap.add_argument("--icd", default="/usr/lib/x86_64-linux-gnu/libGLX_nvidia.so.0")
+    ap.add_argument("--profile-tag", default="matrix_pure")
+    ap.add_argument("--bench-frames", type=int, default=10)
+    ap.add_argument("--bench-skip", type=int, default=10, help="Skip first N frames before bench window when trace has enough frames")
+    ap.add_argument("--auto-rerun-on-burst", type=int, default=1)
+    ap.add_argument("--max-regression-pct", type=float, default=5.0)
     args = ap.parse_args()
 
     bdir = Path(args.build_dir)
@@ -50,6 +59,7 @@ def main() -> int:
 
     rows: list[dict[str, Any]] = []
     all_ok = True
+    baseline_exit = 0
 
     for label, dirname in ENGINE_SPECS:
         found: Path | None = None
@@ -84,14 +94,56 @@ def main() -> int:
         row["verify_ok"] = (rc_v == 0)
         if rc_v != 0 or row.get("decode_errors", 0) != 0:
             all_ok = False
+        elif args.baseline_json:
+            if args.gpu is None:
+                print("[regression] ERROR: --gpu is required when --baseline-json is set", file=sys.stderr)
+                return 2
+            fids = sorted(
+                int(p.name[1:].split(".", 1)[0])
+                for p in found.iterdir()
+                if p.name.startswith("f") and ".smcl" in p.name and p.name[1:].split(".", 1)[0].isdigit()
+            )
+            fids = [x for x in fids if x >= 1]
+            if fids:
+                skip = min(max(0, args.bench_skip), max(0, len(fids) - max(1, args.bench_frames)))
+                lo = fids[skip]
+                hi = fids[min(len(fids) - 1, skip + max(0, args.bench_frames - 1))]
+                pb = Path(__file__).resolve().parent.parent / "tools" / "smrast_perf_bench.py"
+                bcmd = [
+                    sys.executable, "-I", "-B", str(pb),
+                    "--mode", f"baseline-{args.baseline_mode}",
+                    "--baseline-file", args.baseline_json,
+                    "--replay-bin", str(rp_bin),
+                    "--trace", str(found),
+                    "--icd", args.icd,
+                    "--gpu", str(args.gpu),
+                    "--bench-range", f"{lo}-{hi}",
+                    "--profile-tag", args.profile_tag,
+                    "--auto-rerun-on-burst", str(args.auto_rerun_on_burst),
+                    "--max-regression-pct", str(args.max_regression_pct),
+                    "--no-strict-steady-drains",
+                ]
+                rc_b, out_b, err_b, ms_b = run_cmd(bcmd, timeout_s=300)
+                row["baseline_rc"] = rc_b
+                row["baseline_ms"] = ms_b
+                row["baseline_tail"] = (out_b + "\n" + err_b)[-400:]
+                if rc_b == 1:
+                    all_ok = False
+                    baseline_exit = 1
+                elif rc_b == 2 and baseline_exit == 0:
+                    baseline_exit = 2
+                elif rc_b == 3 and baseline_exit == 0:
+                    baseline_exit = 3
         rows.append(row)
 
-    report = {"host_traces_tested": len(rows), "all_ok": all_ok, "matrix": rows}
+    report = {"host_traces_tested": len(rows), "all_ok": all_ok, "baseline_exit": baseline_exit, "matrix": rows}
     txt = json.dumps(report, indent=2)
     if args.out_json:
         Path(args.out_json).write_text(txt + "\n", encoding="utf-8")
     print(txt)
-    return 0 if (all_ok and len(rows) > 0) else 1
+    if not all_ok or len(rows) == 0:
+        return 1
+    return baseline_exit
 
 
 if __name__ == "__main__":

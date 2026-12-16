@@ -410,6 +410,27 @@ def _compute_shard_manifest_sha256(mfr_path: Path, tap_dir: Path, render_dir: Pa
     return h.hexdigest()
 
 
+def detect_trace_first_frame_id(trace_dir: str) -> int:
+    td = Path(trace_dir)
+    if not td.is_dir():
+        return 1
+    best: Optional[int] = None
+    try:
+        for entry in os.scandir(td):
+            name = entry.name
+            if not name.startswith("f") or ".smcl" not in name:
+                continue
+            stem = name[1:].split(".", 1)[0]
+            if not stem.isdigit():
+                continue
+            fid = int(stem)
+            if fid >= 1 and (best is None or fid < best):
+                best = fid
+    except OSError:
+        return 1
+    return best if best is not None else 1
+
+
 def run_farm_workers(
     db_path: str,
     backend_fp: str,
@@ -427,9 +448,11 @@ def run_farm_workers(
     worker_prefix: str = "",
     max_consecutive_fails: int = 3,
     poll_sleep_sec: float = 0.5,
+    trace_first_frame_id: int = 0,
 ) -> Dict[str, Any]:
     """Dynamic work-stealing GOP shard executor (Cycles WorkBalancer style over SQLite WAL leases)."""
     prefix = worker_prefix or socket.gethostname()
+    eff_first_fid = trace_first_frame_id if trace_first_frame_id >= 1 else detect_trace_first_frame_id(trace_dir)
     extra = list(extra_args or [])
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
@@ -484,7 +507,7 @@ def run_farm_workers(
                     "--icd", icd_path,
                     "--gpu", str(gpu_idx),
                     "--dump-from", str(f0),
-                    "--max-frames", str(f1),
+                    "--max-frames", str(max(1, f1 - eff_first_fid + 1)),
                     "--bench-range", f"{f0}-{f1}",
                     "--mfr-json", str(mfr_path),
                     "--workers", str(eff_replay_workers),
@@ -537,7 +560,7 @@ def run_farm_workers(
                 if ok:
                     digest = _compute_shard_manifest_sha256(mfr_path, tap_dir, render_dir)
                     peak_cpu = int(mfr.get("rss_kib") or 0) * 1024
-                    peak_vram = int(mfr.get("vram_bytes") or 0)
+                    peak_vram = int(mfr.get("peak_vram_delta_bytes") or mfr.get("peak_vram_used_bytes") or 0)
                     sched.complete_shard(sk, wid, digest, elapsed_ms, peak_cpu, peak_vram, epoch, token)
                     nf = max(1, f1 - f0 + 1)
                     wstat["completed"] += 1
@@ -660,7 +683,8 @@ def run_self_test() -> int:
             "if br == '31-40':\n"
             "    print('VK_ERROR_DEVICE_LOST')\n"
             "    sys.exit(1)\n"
-            "mfr.write_text(json.dumps({'rss_kib': 1234, 'writer': {'error_count': 0}, 'stats': {'submit_fail': 0}}))\n",
+            "mf = int(args[args.index('--max-frames')+1])\n"
+            "mfr.write_text(json.dumps({'rss_kib': 1234, 'vram_bytes': 99999999999, 'peak_vram_delta_bytes': 42000000, 'max_frames_seen': mf, 'writer': {'error_count': 0}, 'stats': {'submit_fail': 0}}))\n",
             encoding="utf-8",
         )
         mock_bin.chmod(0o755)
@@ -679,6 +703,24 @@ def run_self_test() -> int:
         )
         assert summary["telemetry"]["state_counts"]["COMPLETED"] == 3, summary
         assert summary["telemetry"]["state_counts"]["QUARANTINED"] == 1, summary
+        assert summary["telemetry"]["peak_vram_bytes"] == 42000000, summary["telemetry"]
+        t_off = Path(td) / "acs_mock"
+        t_off.mkdir()
+        (t_off / "f000000.smcl.zst").write_bytes(b"")
+        (t_off / "f001600.smcl.zst").write_bytes(b"")
+        (t_off / "f001665.smcl.zst").write_bytes(b"")
+        assert detect_trace_first_frame_id(str(t_off)) == 1600
+        db3 = str(Path(td) / "farm_off.db")
+        s3 = FarmScheduler(db3)
+        s3.enqueue_gop_shards("td3", "ck3", total_frames=6, gop_size=6, backend_fp="fp3", first_frame_id=1660)
+        s3.close()
+        out3 = Path(td) / "out3"
+        sum3 = run_farm_workers(db_path=db3, backend_fp="fp3", gpu_slots=[(0, 0)], replay_bin=str(mock_bin),
+                                trace_dir=str(t_off), icd_path="/dev/null", out_dir=str(out3),
+                                replay_workers=1, lease_sec=10.0, heartbeat_sec=1.0, poll_sleep_sec=0.05)
+        assert sum3["telemetry"]["state_counts"]["COMPLETED"] == 1
+        mfrs = list(out3.rglob("mfr.json"))
+        assert len(mfrs) == 1 and json.loads(mfrs[0].read_text())["max_frames_seen"] == 66
         print("[smrast_farm_scheduler] self-test PASS:", json.dumps(rep, sort_keys=True))
     return 0
 
@@ -704,6 +746,7 @@ def main() -> int:
     ap.add_argument("--out-dir", default="")
     ap.add_argument("--replay-workers", type=int, default=0)
     ap.add_argument("--mem-budget-mb", type=int, default=0)
+    ap.add_argument("--trace-first-frame-id", type=int, default=0, help="Override trace first frame ID (0 = auto-detect from fNNNNNN.smcl*)")
     ap.add_argument("--lease-sec", type=float, default=120.0)
     ap.add_argument("--heartbeat-sec", type=float, default=15.0)
     ap.add_argument("--extra-arg", action="append", default=[])
@@ -746,6 +789,7 @@ def main() -> int:
                 lease_sec=args.lease_sec,
                 heartbeat_sec=args.heartbeat_sec,
                 extra_args=args.extra_arg,
+                trace_first_frame_id=args.trace_first_frame_id,
             )
             if args.json_out:
                 Path(args.json_out).write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")

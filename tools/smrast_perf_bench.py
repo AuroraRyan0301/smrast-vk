@@ -295,10 +295,27 @@ def run_replay_once(
     return proc.returncode, mfr, wall_s, (proc.stdout + "\n" + proc.stderr)[-4000:]
 
 
+def _decode_driver_str(mfr: Dict[str, Any]) -> str:
+    s = str(mfr.get("driver_version_str") or "").strip()
+    if s:
+        return s
+    raw = mfr.get("driver_version")
+    if isinstance(raw, int) and raw > 0:
+        gpu = str(mfr.get("gpu") or "").lower()
+        if "nvidia" in gpu or (raw >= (400 << 22)):
+            maj = (raw >> 22) & 0x3FF
+            minr = (raw >> 14) & 0xFF
+            sec = (raw >> 6) & 0xFF
+            return f"{maj}.{minr:02d}.{sec:02d}"
+        return f"{(raw >> 22) & 0x3FF}.{(raw >> 12) & 0x3FF}.{raw & 0xFFF}"
+    return str(raw or "unknown")
+
+
 def make_baseline_key(mfr: Dict[str, Any], trace_name: str, profile_tag: str = "default", bench_range: Any = "") -> str:
     dev_uuid = str(mfr.get("device_uuid") or "unknown")
-    drv = str(mfr.get("driver_version_str") or mfr.get("driver_version") or "unknown")
-    icd_kind = str(mfr.get("icd_kind") or ("sw" if "smrast" in str(mfr.get("gpu", "")).lower() else "hw"))
+    drv = _decode_driver_str(mfr)
+    gpu_l = str(mfr.get("gpu", "")).lower()
+    icd_kind = str(mfr.get("icd_kind") or ("sw" if ("smrast" in gpu_l or "llvmpipe" in gpu_l) else "hw"))
     raw_br = mfr.get("bench_range") if mfr.get("bench_range") else bench_range
     if isinstance(raw_br, (list, tuple)) and len(raw_br) == 2:
         br_s = f"{raw_br[0]}-{raw_br[1]}"
@@ -318,6 +335,14 @@ def extract_gpu_wait_per_frame_ms(mfr: Dict[str, Any]) -> float:
     return gw / nf
 
 
+def extract_gpu_active_ms(mfr: Dict[str, Any]) -> float:
+    for k in ("gpu_active_median_ms", "gpu_active_ms"):
+        v = mfr.get(k)
+        if v is not None and float(v) > 0.0:
+            return float(v)
+    return 0.0
+
+
 def detect_burst_interference(
     mfr: Dict[str, Any],
     baseline_entry: Optional[Dict[str, Any]] = None,
@@ -335,7 +360,7 @@ def detect_burst_interference(
     if med > 0.0 and (p95 / med) > ratio_thresh and (p95 - med) > 5.0:
         reasons.append(f"p95/median={p95 / med:.2f} > {ratio_thresh:.2f} (p95={p95:.2f}ms med={med:.2f}ms)")
     gw_pf = extract_gpu_wait_per_frame_ms(mfr)
-    if baseline_entry is not None:
+    if baseline_entry is not None and baseline_entry.get("gpu_wait_per_frame_ms") is not None:
         b_gw = float(baseline_entry.get("gpu_wait_per_frame_ms") or 0.0)
         if gw_pf > max(b_gw * 2.0, b_gw + 5.0):
             reasons.append(f"gpu_wait/f spike {gw_pf:.2f}ms vs baseline {b_gw:.2f}ms")
@@ -347,21 +372,31 @@ def evaluate_baseline_check(
     entry: Dict[str, Any],
     max_regression_pct: float = 5.0,
     max_rss_regression_pct: float = 15.0,
+    max_gpu_wait_regression_pct: Optional[float] = None,
+    max_gpu_active_regression_pct: Optional[float] = None,
 ) -> Dict[str, Any]:
     checks: List[Dict[str, Any]] = []
-    timing_regressed = False
+    wall_regressed = False
+    gpu_regressed = False
     rss_regressed = False
+    missing_required = False
 
-    def cmp_metric(name: str, cur_v: float, base_v: float, limit_pct: float, is_timing: bool) -> None:
-        nonlocal timing_regressed, rss_regressed
+    def cmp_metric(name: str, cur_v: float, base_v: float, limit_pct: float, kind: str, required: bool = False) -> None:
+        nonlocal wall_regressed, gpu_regressed, rss_regressed, missing_required
         if base_v <= 0.0 or cur_v <= 0.0:
-            checks.append({"metric": name, "baseline": base_v, "current": cur_v, "delta_pct": 0.0, "passed": True, "skipped": True})
+            if required and base_v > 0.0 and cur_v <= 0.0:
+                missing_required = True
+                checks.append({"metric": name, "baseline": base_v, "current": cur_v, "delta_pct": 0.0, "passed": False, "missing": True})
+            else:
+                checks.append({"metric": name, "baseline": base_v, "current": cur_v, "delta_pct": 0.0, "passed": True, "skipped": True})
             return
         delta_pct = (cur_v / base_v - 1.0) * 100.0
         ok = delta_pct <= limit_pct
         if not ok:
-            if is_timing:
-                timing_regressed = True
+            if kind == "wall":
+                wall_regressed = True
+            elif kind == "gpu":
+                gpu_regressed = True
             else:
                 rss_regressed = True
         checks.append({
@@ -373,14 +408,22 @@ def evaluate_baseline_check(
             "passed": ok,
         })
 
-    cmp_metric("median_ms", float(mfr.get("median_ms") or 0.0), float(entry.get("median_ms") or 0.0), max_regression_pct, True)
-    cmp_metric("full_export_median_ms", float(mfr.get("full_export_median_ms") or 0.0), float(entry.get("full_export_median_ms") or 0.0), max_regression_pct, True)
-    cmp_metric("rss_kib", float(mfr.get("rss_kib") or 0.0), float(entry.get("rss_kib") or 0.0), max_rss_regression_pct, False)
+    cmp_metric("median_ms", float(mfr.get("median_ms") or 0.0), float(entry.get("median_ms") or 0.0), max_regression_pct, "wall", required=True)
+    cmp_metric("full_export_median_ms", float(mfr.get("full_export_median_ms") or 0.0), float(entry.get("full_export_median_ms") or 0.0), max_regression_pct, "wall")
+    gact_lim = max_gpu_active_regression_pct if max_gpu_active_regression_pct is not None else max_regression_pct
+    cmp_metric("gpu_active_ms", extract_gpu_active_ms(mfr), extract_gpu_active_ms(entry), gact_lim, "gpu")
+    cmp_metric("rss_kib", float(mfr.get("rss_kib") or 0.0), float(entry.get("rss_kib") or 0.0), max_rss_regression_pct, "rss")
+    if max_gpu_wait_regression_pct is not None:
+        cmp_metric("gpu_wait_per_frame_ms", extract_gpu_wait_per_frame_ms(mfr),
+                   float(entry.get("gpu_wait_per_frame_ms") or 0.0), max_gpu_wait_regression_pct, "wall")
 
     burst_reasons = detect_burst_interference(mfr, entry)
-    if burst_reasons and timing_regressed and not rss_regressed:
+    has_gpu_burst = any("gpu_wait/f spike" in r for r in burst_reasons)
+    if missing_required or rss_regressed or (gpu_regressed and not has_gpu_burst):
+        verdict = "FAIL"
+    elif burst_reasons and (wall_regressed or gpu_regressed):
         verdict = "INCONCLUSIVE"
-    elif timing_regressed or rss_regressed:
+    elif wall_regressed or gpu_regressed:
         verdict = "FAIL"
     else:
         verdict = "PASS"
@@ -390,9 +433,117 @@ def evaluate_baseline_check(
         "checks": checks,
         "gpu_wait_per_frame_ms": round(extract_gpu_wait_per_frame_ms(mfr), 4),
         "baseline_gpu_wait_per_frame_ms": round(float(entry.get("gpu_wait_per_frame_ms") or 0.0), 4),
+        "gpu_active_ms": round(extract_gpu_active_ms(mfr), 4),
+        "baseline_gpu_active_ms": round(extract_gpu_active_ms(entry), 4),
         "burst_interference": burst_reasons,
     }
 
+
+def evaluate_cross_hw_ab(
+    pairs: List[Tuple[str, Dict[str, Any], Dict[str, Any]]],
+    min_target_gain_pct: float = 10.0,
+    max_companion_regression_pct: float = 3.0,
+    max_rss_regression_pct: float = 15.0,
+    max_gpu_active_regression_pct: Optional[float] = None,
+) -> Dict[str, Any]:
+    results: List[Dict[str, Any]] = []
+    any_mismatch = False
+    any_fail = False
+    any_inconclusive = False
+    gact_lim = max_gpu_active_regression_pct if max_gpu_active_regression_pct is not None else max_companion_regression_pct
+    for role, bef, aft in pairs:
+        kb = make_baseline_key(bef, "_", "_")
+        ka = make_baseline_key(aft, "_", "_")
+        if kb != ka:
+            any_mismatch = True
+            results.append({"role": role, "verdict": "MISMATCH", "before_hw": kb, "after_hw": ka})
+            continue
+        b_med = float(bef.get("median_ms") or 0.0)
+        a_med = float(aft.get("median_ms") or 0.0)
+        if b_med <= 0.0 or a_med <= 0.0:
+            any_fail = True
+            results.append({
+                "role": role, "hw": ka, "gpu": aft.get("gpu") or bef.get("gpu") or "",
+                "verdict": "FAIL", "reason": "missing or zero median_ms",
+                "before_median_ms": b_med, "after_median_ms": a_med,
+                "median_delta_pct": 0.0, "before_full_median_ms": 0.0, "after_full_median_ms": 0.0,
+                "full_median_delta_pct": 0.0, "before_gpu_wait_ms": 0.0, "after_gpu_wait_ms": 0.0,
+                "after_gpu_active_ms": 0.0, "after_gpu_bubble_ms": 0.0,
+                "before_rss_kib": int(bef.get("rss_kib") or 0), "after_rss_kib": int(aft.get("rss_kib") or 0),
+                "bursts": [],
+            })
+            continue
+        b_fmed = float(bef.get("full_export_median_ms") or 0.0)
+        a_fmed = float(aft.get("full_export_median_ms") or 0.0)
+        b_rss = int(bef.get("rss_kib") or 0)
+        a_rss = int(aft.get("rss_kib") or 0)
+        b_gact = extract_gpu_active_ms(bef)
+        a_gact = extract_gpu_active_ms(aft)
+        delta_pct = ((a_med / b_med) - 1.0) * 100.0
+        fdelta_pct = ((a_fmed / b_fmed) - 1.0) * 100.0 if (b_fmed > 0.0 and a_fmed > 0.0) else 0.0
+        rss_delta_pct = ((a_rss / b_rss) - 1.0) * 100.0 if (b_rss > 0 and a_rss > 0) else 0.0
+        gact_delta_pct = ((a_gact / b_gact) - 1.0) * 100.0 if (b_gact > 0.0 and a_gact > 0.0) else 0.0
+
+        bef_bursts = [f"before: {r}" for r in detect_burst_interference(bef, {
+            "median_ms": a_med,
+            "p95_ms": float(aft.get("p95_ms") or 0.0),
+        })]
+        aft_bursts = detect_burst_interference(aft, {
+            "median_ms": b_med,
+            "p95_ms": float(bef.get("p95_ms") or 0.0),
+            "gpu_wait_per_frame_ms": extract_gpu_wait_per_frame_ms(bef),
+        })
+        all_bursts = bef_bursts + aft_bursts
+        has_aft_gpu_burst = any("gpu_wait/f spike" in r for r in aft_bursts)
+
+        med_ok = (delta_pct <= -min_target_gain_pct) if role == "target" else (delta_pct <= max_companion_regression_pct)
+        fmed_reg = (b_fmed > 0.0 and a_fmed > 0.0 and fdelta_pct > max_companion_regression_pct)
+        rss_reg = (b_rss > 0 and a_rss > 0 and rss_delta_pct > max_rss_regression_pct)
+        gact_reg = (b_gact > 0.0 and a_gact > 0.0 and gact_delta_pct > gact_lim)
+
+        if rss_reg or (gact_reg and not has_aft_gpu_burst):
+            v = "FAIL"
+            any_fail = True
+        elif bef_bursts:
+            # Never certify PASS against a spiked 'before' baseline
+            v = "INCONCLUSIVE"
+            any_inconclusive = True
+        elif med_ok and not fmed_reg and not gact_reg:
+            v = "PASS"
+        elif aft_bursts:
+            v = "INCONCLUSIVE"
+            any_inconclusive = True
+        else:
+            v = "FAIL"
+            any_fail = True
+        results.append({
+            "role": role,
+            "hw": ka,
+            "gpu": aft.get("gpu") or bef.get("gpu") or "",
+            "verdict": v,
+            "before_median_ms": round(b_med, 4),
+            "after_median_ms": round(a_med, 4),
+            "median_delta_pct": round(delta_pct, 2),
+            "before_full_median_ms": round(b_fmed, 4),
+            "after_full_median_ms": round(a_fmed, 4),
+            "full_median_delta_pct": round(fdelta_pct, 2),
+            "before_gpu_wait_ms": round(extract_gpu_wait_per_frame_ms(bef), 4),
+            "after_gpu_wait_ms": round(extract_gpu_wait_per_frame_ms(aft), 4),
+            "before_gpu_active_ms": round(b_gact, 4),
+            "after_gpu_active_ms": round(a_gact, 4),
+            "gpu_active_delta_pct": round(gact_delta_pct, 2),
+            "after_gpu_bubble_ms": round(float(aft.get("gpu_bubble_median_ms") or aft.get("gpu_bubble_ms") or 0.0), 4),
+            "before_rss_kib": b_rss,
+            "after_rss_kib": a_rss,
+            "rss_delta_pct": round(rss_delta_pct, 2),
+            "bursts": all_bursts,
+        })
+    overall = "MISMATCH" if any_mismatch else ("FAIL" if any_fail else ("INCONCLUSIVE" if any_inconclusive else "PASS"))
+    return {"verdict": overall, "min_target_gain_pct": min_target_gain_pct,
+            "max_companion_regression_pct": max_companion_regression_pct,
+            "max_rss_regression_pct": max_rss_regression_pct,
+            "max_gpu_active_regression_pct": gact_lim,
+            "pairs": results}
 
 def run_self_test() -> int:
     # 1. Identical distributions -> PASS
@@ -454,14 +605,44 @@ def run_self_test() -> int:
     bursty_base = {**base_mfr, "median_ms": 5.0, "p95_ms": 16.0, "full_export_median_ms": 5.3, "gpu_wait_per_frame_ms": 1.6}
     bursty_reg = {**bursty_base, "median_ms": 5.6, "p95_ms": 17.5, "full_export_median_ms": 5.9}
     assert evaluate_baseline_check(bursty_reg, bursty_base, 5.0)["verdict"] == "FAIL"
-    print("[smrast_perf_bench --self-test] ALL PASSED (Paired Bootstrap CI + Fail-Closed Structural Gates + Keyed Baselines)")
+    legacy = {"device_uuid": "deadbeef", "driver_version": (595 << 22) | (99 << 14) | (2 << 6), "gpu": "NVIDIA RTX PRO 5000"}
+    assert make_baseline_key(legacy, "acs", "gid") == "deadbeef|595.99.02|hw|acs|gid|default"
+    assert evaluate_baseline_check({**base_mfr, "gpu_wait_per_frame_ms": 1.5}, base_mfr, 5.0, 15.0, 20.0)["verdict"] == "FAIL"
+    # GPU timestamp regression must FAIL even when CPU-only p95/median jitter is present (no gpu_wait spike)
+    ts_base = {**base_mfr, "gpu_timestamp_valid": True, "gpu_active_median_ms": 10.0, "gpu_active_ms": 10.0}
+    ts_reg_cpu_jitter = {**ts_base, "p95_ms": 60.0, "gpu_active_median_ms": 11.2, "gpu_active_ms": 11.2}
+    assert evaluate_baseline_check(ts_reg_cpu_jitter, ts_base, 5.0)["verdict"] == "FAIL"
+    # Missing/zero required median_ms must FAIL (never skip/pass)
+    assert evaluate_baseline_check({**base_mfr, "median_ms": 0.0}, base_mfr, 5.0)["verdict"] == "FAIL"
+    comp_b = {**base_mfr, "device_uuid": "cafebabe", "median_ms": 50.0, "p95_ms": 52.0, "full_export_median_ms": 52.0}
+    assert evaluate_cross_hw_ab([("target", base_mfr, {**base_mfr, "median_ms": 17.5}),
+                                 ("companion", comp_b, {**comp_b, "median_ms": 51.0, "full_export_median_ms": 53.0})])["verdict"] == "PASS"
+    assert evaluate_cross_hw_ab([("target", base_mfr, {**base_mfr, "median_ms": 19.0})])["verdict"] == "FAIL"
+    assert evaluate_cross_hw_ab([("companion", comp_b, {**comp_b, "median_ms": 53.0})])["verdict"] == "FAIL"
+    # Companion full_export_median_ms and rss_kib regressions must FAIL
+    assert evaluate_cross_hw_ab([("companion", comp_b, {**comp_b, "full_export_median_ms": 55.0})])["verdict"] == "FAIL"
+    assert evaluate_cross_hw_ab([("companion", comp_b, {**comp_b, "rss_kib": 1200000})])["verdict"] == "FAIL"
+    # Missing/zero median_ms must FAIL in ab-check
+    assert evaluate_cross_hw_ab([("companion", comp_b, {**comp_b, "median_ms": 0.0})])["verdict"] == "FAIL"
+    # Naturally bursty trace (e.g. wuwa_pure p95/med=3.8) passes symmetric ab-check against itself
+    nat_bursty = {**base_mfr, "median_ms": 2.54, "p95_ms": 9.66, "full_export_median_ms": 2.54}
+    assert evaluate_cross_hw_ab([("companion", nat_bursty, nat_bursty)])["verdict"] == "PASS"
+    # Spiked 'before' must return INCONCLUSIVE (never fake PASS)
+    spiked_bef = {**base_mfr, "median_ms": 20.0, "p95_ms": 60.0}
+    assert evaluate_cross_hw_ab([("target", spiked_bef, {**base_mfr, "median_ms": 15.0})])["verdict"] == "INCONCLUSIVE"
+    assert evaluate_cross_hw_ab([("companion", spiked_bef, {**base_mfr, "median_ms": 20.0})])["verdict"] == "INCONCLUSIVE"
+    # GPU active regression must FAIL in ab-check
+    assert evaluate_cross_hw_ab([("companion", ts_base, {**ts_base, "gpu_active_median_ms": 10.6})])["verdict"] == "FAIL"
+    assert evaluate_cross_hw_ab([("target", base_mfr, comp_b)])["verdict"] == "MISMATCH"
+    assert evaluate_cross_hw_ab([("companion", comp_b, {**comp_b, "median_ms": 53.0, "gpu_wait_per_frame_ms": 15.0})])["verdict"] == "INCONCLUSIVE"
+    print("[smrast_perf_bench --self-test] ALL PASSED (Paired Bootstrap CI + Fail-Closed Structural Gates + Keyed Baselines + Cross-HW A/B)")
     return 0
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="SmRast Industrial Perf Benchmark & Gate Harness")
     ap.add_argument("--self-test", action="store_true", help="Run built-in unit self-test")
-    ap.add_argument("--mode", choices=["l1", "l3", "compare", "baseline-record", "baseline-check"], default="l3")
+    ap.add_argument("--mode", choices=["l1", "l3", "compare", "baseline-record", "baseline-check", "ab-check"], default="l3")
     ap.add_argument("--test-perf-bin", default="./build/test_perf")
     ap.add_argument("--replay-bin", default="./build/smrast_replay")
     ap.add_argument("--before-bin", default="", help="Baseline binary for --mode compare (e.g. baseline-r3)")
@@ -485,6 +666,13 @@ def main() -> int:
     ap.add_argument("--trace-name", default="", help="Override trace name in baseline key")
     ap.add_argument("--mfr-in", default="", help="Reuse existing mfr.json instead of running smrast_replay")
     ap.add_argument("--max-rss-regression-pct", type=float, default=15.0)
+    ap.add_argument("--max-gpu-wait-regression-pct", type=float, default=None)
+    ap.add_argument("--max-gpu-active-regression-pct", type=float, default=None)
+    ap.add_argument("--auto-rerun-on-burst", type=int, default=0, help="Re-run replay up to N extra times when burst interference is detected")
+    ap.add_argument("--burst-sleep-sec", type=float, default=4.0, help="Sleep seconds before burst rerun")
+    ap.add_argument("--ab-pair", action="append", default=[], help="For --mode ab-check: role:before_mfr.json:after_mfr.json (role=target|companion)")
+    ap.add_argument("--min-target-gain-pct", type=float, default=10.0)
+    ap.add_argument("--max-companion-regression-pct", type=float, default=3.0)
     args = ap.parse_args()
 
     if args.self_test:
@@ -498,6 +686,31 @@ def main() -> int:
                 cmd.append("--quick")
             proc = subprocess.run(cmd)
             return proc.returncode
+
+    if args.mode == "ab-check":
+        if not args.ab_pair:
+            print("ERROR: --ab-pair role:before.json:after.json is required for --mode ab-check", file=sys.stderr)
+            return 2
+        parsed_pairs: List[Tuple[str, Dict[str, Any], Dict[str, Any]]] = []
+        for spec in args.ab_pair:
+            parts = spec.split(":", 2)
+            if len(parts) != 3 or parts[0] not in ("target", "companion"):
+                print(f"ERROR: invalid --ab-pair {spec!r} (expected target|companion:before.json:after.json)", file=sys.stderr)
+                return 2
+            bef = json.loads(Path(parts[1]).read_text(encoding="utf-8"))
+            aft = json.loads(Path(parts[2]).read_text(encoding="utf-8"))
+            parsed_pairs.append((parts[0], bef, aft))
+        rep = evaluate_cross_hw_ab(parsed_pairs, args.min_target_gain_pct, args.max_companion_regression_pct, args.max_rss_regression_pct, args.max_gpu_active_regression_pct)
+        if args.json_out:
+            Path(args.json_out).write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+        print(f"[smrast_perf_bench ab-check] verdict={rep['verdict']}")
+        for r in rep["pairs"]:
+            if r["verdict"] == "MISMATCH":
+                print(f"  [{r['role']}] MISMATCH {r['before_hw']} vs {r['after_hw']}")
+            else:
+                print(f"  [{r['role']}] {r['verdict']} {r['gpu']} med={r['before_median_ms']:.2f}->{r['after_median_ms']:.2f}ms ({r['median_delta_pct']:+.2f}%) full={r['before_full_median_ms']:.2f}->{r['after_full_median_ms']:.2f}ms ({r['full_median_delta_pct']:+.2f}%) gw={r['before_gpu_wait_ms']:.2f}->{r['after_gpu_wait_ms']:.2f}ms act={r['after_gpu_active_ms']:.2f}ms bub={r['after_gpu_bubble_ms']:.2f}ms bursts={r['bursts']}")
+        v = rep["verdict"]
+        return 0 if v == "PASS" else (2 if v == "MISMATCH" else (3 if v == "INCONCLUSIVE" else 1))
 
     if args.mode in ("baseline-record", "baseline-check"):
         if not args.baseline_file:
@@ -523,20 +736,35 @@ def main() -> int:
             if args.gpu is None or not args.trace:
                 print("ERROR: --gpu and --trace are required when --mfr-in is not supplied", file=sys.stderr)
                 return 2
-            with tempfile.TemporaryDirectory(prefix="smrast_base_") as td:
-                wd = Path(td)
-                rc, mfr, wall_s, log_tail = run_replay_once(
-                    args.replay_bin, args.trace, args.icd, args.gpu, args.bench_range, wd, args.extra_arg,
-                    clear_smrast_gpu_env=args.clear_smrast_gpu_env,
-                )
-                tap_dir_check = wd / "tap_out"
-                gates = evaluate_structural_gates(
-                    mfr,
-                    expect_tap_frames=args.expect_tap_frames,
-                    expect_exr_comp=args.expect_exr_comp,
-                    tap_dir=tap_dir_check,
-                    strict_steady_drains=not args.no_strict_steady_drains,
-                )
+            max_tries = 1 + max(0, int(args.auto_rerun_on_burst))
+            best_pack = None
+            for attempt in range(max_tries):
+                with tempfile.TemporaryDirectory(prefix="smrast_base_") as td:
+                    wd = Path(td)
+                    a_rc, a_mfr, a_wall, a_tail = run_replay_once(
+                        args.replay_bin, args.trace, args.icd, args.gpu, args.bench_range, wd, args.extra_arg,
+                        clear_smrast_gpu_env=args.clear_smrast_gpu_env,
+                    )
+                    a_gates = evaluate_structural_gates(
+                        a_mfr,
+                        expect_tap_frames=args.expect_tap_frames,
+                        expect_exr_comp=args.expect_exr_comp,
+                        tap_dir=wd / "tap_out",
+                        strict_steady_drains=not args.no_strict_steady_drains,
+                    )
+                a_key = make_baseline_key(a_mfr, tname, args.profile_tag, args.bench_range)
+                b_ent = store["entries"].get(a_key) if args.mode == "baseline-check" else None
+                bursts = detect_burst_interference(a_mfr, b_ent) if a_rc == 0 else []
+                a_med = float(a_mfr.get("median_ms") or 1e18)
+                if best_pack is None or (len(bursts) == 0 and len(best_pack[5]) > 0) or (
+                    (len(bursts) == 0) == (len(best_pack[5]) == 0) and a_med < best_pack[4]
+                ):
+                    best_pack = (a_rc, a_mfr, a_wall, a_tail, a_med, bursts, a_gates)
+                if a_rc != 0 or not bursts or attempt + 1 >= max_tries:
+                    break
+                print(f"[smrast_perf_bench] burst detected on attempt {attempt+1}/{max_tries} ({bursts}); sleeping {args.burst_sleep_sec:.1f}s to rerun...", file=sys.stderr)
+                time.sleep(max(0.0, float(args.burst_sleep_sec)))
+            rc, mfr, wall_s, log_tail, _, _, gates = best_pack
         if args.mfr_in:
             gates = evaluate_structural_gates(
                 mfr,
@@ -579,7 +807,15 @@ def main() -> int:
                 "avg_ms": float(mfr.get("avg_ms") or 0.0),
                 "full_export_avg_ms": float(mfr.get("full_export_avg_ms") or 0.0),
                 "p95_ms": float(mfr.get("p95_ms") or 0.0),
+                "cc_major": int(mfr.get("cc_major") or 0),
+                "cc_minor": int(mfr.get("cc_minor") or 0),
                 "gpu_wait_per_frame_ms": round(extract_gpu_wait_per_frame_ms(mfr), 4),
+                "gpu_active_ms": float(mfr.get("gpu_active_ms") or 0.0),
+                "gpu_active_median_ms": float(mfr.get("gpu_active_median_ms") or 0.0),
+                "gpu_bubble_ms": float(mfr.get("gpu_bubble_ms") or 0.0),
+                "gpu_bubble_median_ms": float(mfr.get("gpu_bubble_median_ms") or 0.0),
+                "peak_vram_used_bytes": int(mfr.get("peak_vram_used_bytes") or 0),
+                "peak_vram_delta_bytes": int(mfr.get("peak_vram_delta_bytes") or 0),
                 "rss_kib": int(mfr.get("rss_kib") or 0),
                 "recorded_at_unix": int(time.time()),
             }
@@ -594,7 +830,7 @@ def main() -> int:
         if key not in store["entries"]:
             print(f"[smrast_perf_bench baseline-check] MISSING key={key} in {bf} (refusing cross-hardware comparison)", file=sys.stderr)
             return 2
-        ev = evaluate_baseline_check(mfr, store["entries"][key], args.max_regression_pct, args.max_rss_regression_pct)
+        ev = evaluate_baseline_check(mfr, store["entries"][key], args.max_regression_pct, args.max_rss_regression_pct, args.max_gpu_wait_regression_pct, args.max_gpu_active_regression_pct)
         verdict = ev["verdict"]
         if rc != 0 or not gates_ok:
             verdict = "FAIL"
