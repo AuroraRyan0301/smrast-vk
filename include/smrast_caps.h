@@ -51,7 +51,9 @@ struct SmQueueFamilySelection {
 struct SmMicroProbeResults {
     bool valid = false;
     bool from_cache = false;
-    double vram_bw_gbps = 0.0;          // L2-busting DEVICE_LOCAL -> DEVICE_LOCAL copy
+    double vram_bw_gbps = 0.0;          // L2-busting DEVICE_LOCAL -> DEVICE_LOCAL max(CE, CS) unidirectional copy
+    double vram_ce_bw_gbps = 0.0;       // Copy Engine (vkCmdCopyBuffer) unidirectional bandwidth
+    double vram_cs_bw_gbps = 0.0;       // Compute shader (uvec4 grid-stride) unidirectional bandwidth
     double pcie_d2h_bw_gbps = 0.0;      // 16 MiB DEVICE_LOCAL -> HOST_VISIBLE copy
     double vram_to_pcie_ratio = 0.0;    // vram_bw / pcie_d2h_bw
     double host_cached_read_gbps = 0.0; // 4 MiB HOST_CACHED sequential CPU read

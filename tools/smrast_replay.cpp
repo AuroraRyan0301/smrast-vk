@@ -803,10 +803,12 @@ int main(int argc, char** argv) {
                 fprintf(jf, "  \"max_coalesce_cbs\": %u,\n", eng.resource_plan.max_coalesce_cbs);
                 fprintf(jf, "  \"prefer_host_cached_rb\": %s,\n", eng.prefer_host_cached_rb ? "true" : "false");
                 fprintf(jf, "  \"policy_notes\": \"%s\",\n", eng.resource_plan.policy_notes.c_str());
-                fprintf(jf, "  \"micro_probe\": {\"valid\": %s, \"from_cache\": %s, \"vram_bw_gbps\": %.4f, \"pcie_d2h_bw_gbps\": %.4f, \"vram_to_pcie_ratio\": %.4f, \"host_cached_read_gbps\": %.4f, \"host_wc_read_gbps\": %.4f, \"empty_submit_us\": %.4f, \"spirv_jit_ms\": %.4f, \"probe_wall_ms\": %.4f},\n",
+                fprintf(jf, "  \"micro_probe\": {\"valid\": %s, \"from_cache\": %s, \"vram_bw_gbps\": %.4f, \"vram_ce_bw_gbps\": %.4f, \"vram_cs_bw_gbps\": %.4f, \"pcie_d2h_bw_gbps\": %.4f, \"vram_to_pcie_ratio\": %.4f, \"host_cached_read_gbps\": %.4f, \"host_wc_read_gbps\": %.4f, \"empty_submit_us\": %.4f, \"spirv_jit_ms\": %.4f, \"probe_wall_ms\": %.4f},\n",
                         eng.caps.micro_probe.valid ? "true" : "false",
                         eng.caps.micro_probe.from_cache ? "true" : "false",
                         eng.caps.micro_probe.vram_bw_gbps,
+                        eng.caps.micro_probe.vram_ce_bw_gbps,
+                        eng.caps.micro_probe.vram_cs_bw_gbps,
                         eng.caps.micro_probe.pcie_d2h_bw_gbps,
                         eng.caps.micro_probe.vram_to_pcie_ratio,
                         eng.caps.micro_probe.host_cached_read_gbps,

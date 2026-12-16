@@ -746,6 +746,11 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
         mpfn.CreateShaderModule = CreateShaderModule; mpfn.DestroyShaderModule = DestroyShaderModule;
         mpfn.CreatePipelineLayout = CreatePipelineLayout; mpfn.DestroyPipelineLayout = DestroyPipelineLayout;
         mpfn.CreateComputePipelines = CreateComputePipelines; mpfn.DestroyPipeline = DestroyPipeline;
+        mpfn.CreateDescriptorSetLayout = CreateDescriptorSetLayout; mpfn.DestroyDescriptorSetLayout = DestroyDescriptorSetLayout;
+        mpfn.CreateDescriptorPool = CreateDescriptorPool; mpfn.DestroyDescriptorPool = DestroyDescriptorPool;
+        mpfn.AllocateDescriptorSets = AllocateDescriptorSets; mpfn.UpdateDescriptorSets = UpdateDescriptorSets;
+        mpfn.CmdBindPipeline = CmdBindPipeline; mpfn.CmdBindDescriptorSets = CmdBindDescriptorSets;
+        mpfn.CmdPushConstants = CmdPushConstants; mpfn.CmdDispatch = CmdDispatch;
         caps.micro_probe = smrast::common::run_or_load_vk_micro_probe(
             mpfn, dev, q, qf_idx, mem_props, caps, device_uuid_hex, driver_version_str,
             timestamp_period_ns, timestamp_valid_bits);
@@ -774,10 +779,12 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
                 static_cast<unsigned long long>(host_quota.effective_ram_bytes >> 20),
                 static_cast<unsigned long long>(host_quota.host_ram_bytes >> 20));
     if (caps.micro_probe.valid) {
-        std::printf("[smrast_replay] MicroProbe (%s, %.2fms): vram=%.1fGB/s pcie_d2h=%.1fGB/s ratio=%.1fx cached_rd=%.2fGB/s wc_rd=%.3fGB/s empty_sub=%.1fus jit=%.2fms\n",
+        std::printf("[smrast_replay] MicroProbe (%s, %.2fms): vram=%.1fGB/s(ce=%.1f,cs=%.1f) pcie_d2h=%.1fGB/s ratio=%.1fx cached_rd=%.2fGB/s wc_rd=%.3fGB/s empty_sub=%.1fus jit=%.2fms\n",
                     caps.micro_probe.from_cache ? "cached" : "live",
                     caps.micro_probe.probe_wall_ms,
                     caps.micro_probe.vram_bw_gbps,
+                    caps.micro_probe.vram_ce_bw_gbps,
+                    caps.micro_probe.vram_cs_bw_gbps,
                     caps.micro_probe.pcie_d2h_bw_gbps,
                     caps.micro_probe.vram_to_pcie_ratio,
                     caps.micro_probe.host_cached_read_gbps,
