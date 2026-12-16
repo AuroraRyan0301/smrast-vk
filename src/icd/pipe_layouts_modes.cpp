@@ -916,12 +916,15 @@ VkPipeline sm_get_fs_m4_pipe(SmDevice* dev, SmPipeline* sp, uint32_t var_mask, b
             SmDynUboDesc pinned_du{sp->fs_dyn_ubo_set, sp->fs_dyn_ubo_binding, sp->fs_batched_dyn_ubo_ok ? sp->fs_dyn_ubo_slot : 0xFFFFFFFFu};
             std::vector<uint32_t> md_spv;
             std::string md_err;
+            auto nb_hints = sp->fs_hints_copy;
+            nb_hints.enable_tbuf = false;
             if (!sm_lower_fragment_spirv_mode4(sp->fs_orig_spv, sp->fs_spec_copy.ptr(),
-                                               sp->layout->sm_set_index, sp->fs_hints_copy,
+                                               sp->layout->sm_set_index, nb_hints,
                                                md_spv, md_err, &sp->pipe_dyn_ubos_copy,
                                                false, nullptr,
                                                sp->fs_batched_push_ok,
                                                sp->fs_batched_dyn_ubo_ok ? &pinned_du : nullptr)) {
+                fprintf(stderr, "[SmRast ERROR] Mode4-nobind lower failed pipe #%u: %s\n", sp->seq_id, md_err.c_str());
                 return VK_NULL_HANDLE;
             }
             VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
