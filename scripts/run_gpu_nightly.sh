@@ -104,6 +104,7 @@ check_static() {
     r3="$(grep -rnE 'smrast_v1[23]' src/ include/ tools/ scripts/ tests/ | wc -l || true)"
     echo "[nightly] static std::regex=$r1 hardcode_78u=$r2 legacy_v13=$r3"
     [[ "$r1" -eq 0 && "$r2" -eq 0 && "$r3" -eq 0 ]]
+    python3 scripts/check_env_manifest.py
 }
 
 check_shader_stats() {

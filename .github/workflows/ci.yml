@@ -42,6 +42,9 @@ jobs:
       - name: Verify Single-Source VkFormat Block-Info Schema Parity
         run: python3 scripts/gen_vk_format_table.py --check
 
+      - name: Verify SMRAST_* Env Manifest & Dead-Switch Gate
+        run: python3 scripts/check_env_manifest.py
+
   build:
     runs-on: ubuntu-24.04
     needs: unit-tests

@@ -250,6 +250,9 @@ $(BUILD_DIR)/test_unit_tsan: $(UNIT_SRCS) $(UNIT_HDRS) | $(BUILD_DIR)
 $(BUILD_DIR)/test_unit_noknobs: $(UNIT_SRCS) $(UNIT_HDRS) | $(BUILD_DIR)
 	$(CXX) -O2 -std=c++17 -DSMRAST_ENABLE_INTERNAL_KNOBS=0 -Wall -Wextra -Werror -Wno-missing-field-initializers -Wno-unused-const-variable -Wno-unused-parameter -Wno-unused-function -Iinclude -Ibuild -Itests $(UNIT_SRCS) -o $@ -ldl -lpthread
 
+test-env-manifest:
+	python3 scripts/check_env_manifest.py
+
 test-unit: $(BUILD_DIR)/test_unit
 	./$(BUILD_DIR)/test_unit
 
@@ -320,7 +323,7 @@ test-smcl-contract: $(BUILD_DIR)/smrast_replay $(TARGET) $(SHADERS)
 test-vvl: $(BUILD_DIR)/test_lossless_diff $(BUILD_DIR)/test_hw_vs_sw_conformance $(BUILD_DIR)/smrast_replay $(TARGET) $(SHADERS)
 	bash scripts/run_vvl_check.sh $(BUILD_DIR)
 
-.PHONY: all libs icd tools bench test-unit test-unit-asan test-unit-tsan test-unit-noknobs fuzz-smoke test-dirty-backends test-fault-injection test-spirv-exec-diff test-hw-vs-sw-conformance test-replay-export test-replay-export-games test-perf test-smcl-contract test-vvl clean
+.PHONY: all libs icd tools bench test-env-manifest test-unit test-unit-asan test-unit-tsan test-unit-noknobs fuzz-smoke test-dirty-backends test-fault-injection test-spirv-exec-diff test-hw-vs-sw-conformance test-replay-export test-replay-export-games test-perf test-smcl-contract test-vvl clean
 
 clean:
 	rm -rf $(BUILD_DIR) bench/*.spv

@@ -56,7 +56,7 @@ SMRAST_PROFILE=generic SMRAST_DISABLE_BINDLESS=1 SMRAST_DEBUG_CAPS=1 "${BUILD_DI
 SMRAST_RASTER_PATH=reference "${BUILD_DIR}/test_v16_features" --dump /tmp/sm_v16_ref.raw
 SMRAST_RASTER_PATH=auto      "${BUILD_DIR}/test_v16_features" --dump /tmp/sm_v16_auto.raw
 SMRAST_HOPPER_PTX=0          "${BUILD_DIR}/test_v16_features" --dump /tmp/sm_v16_nohopper.raw
-SMRAST_NO_QUAD_INLINE=1 SMRAST_NO_DIRECT_DEPTH=1 SMRAST_NO_FINE_STENCIL=1 SMRAST_NO_VS_SORT=1 "${BUILD_DIR}/test_v16_features" --dump /tmp/sm_v16_nofp.raw
+SMRAST_NO_DIRECT_DEPTH=1 SMRAST_NO_FINE_STENCIL=1 SMRAST_NO_VS_SORT=1 "${BUILD_DIR}/test_v16_features" --dump /tmp/sm_v16_nofp.raw
 
 python3 - << 'PY'
 import sys

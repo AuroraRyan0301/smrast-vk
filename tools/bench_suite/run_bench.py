@@ -74,7 +74,6 @@ def build_env(mode, cfg, cache_group, is_calllog=False):
         env["SMRAST_ALLOW_BAR1_HVV"] = "1"
         env["SMRAST_NO_ASYNC_COMPILE"] = "1"
         if mode == "rtx_smrast":
-            env["SMRAST_REAL_ICD"] = "/usr/share/vulkan/icd.d/nvidia_icd.json"
             env["SMRAST_HOPPER_PTX"] = "0"
     return env
 

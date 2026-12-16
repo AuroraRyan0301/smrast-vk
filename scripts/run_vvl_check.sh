@@ -85,7 +85,7 @@ if [[ "$SKIP_HW" != "1" ]]; then
         --render "$TMPDIR_VVL/c_hw" --max-frames 2 --dump-from 1
 fi
 
-run_case "lossless_diff_sw_frontend" env VK_ICD_FILENAMES="$SM_ICD_JSON" SMRAST_ENABLE=1 "$BDIR/test_lossless_diff"
+run_case "lossless_diff_sw_frontend" env VK_ICD_FILENAMES="$SM_ICD_JSON" "$BDIR/test_lossless_diff"
 run_case "smcl_contract_sw_backend" env VK_ICD_FILENAMES="$NV_ICD_JSON" SMRAST_BACKEND_ICD="$LOADER_SO" \
     "$BDIR/smrast_replay" "$FIXTURE" --icd "$BDIR/libvulkan_smrast.so" --gpu "$GPU_IDX" \
     --render "$TMPDIR_VVL/c_sw" --max-frames 2 --dump-from 1
