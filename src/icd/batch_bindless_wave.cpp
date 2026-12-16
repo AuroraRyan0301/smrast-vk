@@ -1031,9 +1031,10 @@ void sm_wave_exec_stage2_wave(SmCommandBuffer* scb, const std::vector<SmWaveRtJo
                 }
             }
             if (!fp->fs_batched_push_ok && mr.fs_push_size > 0 && !fp->layout->push_ranges.empty()) {
+                const uint32_t max_ps = std::min<uint32_t>(mr.fs_push_size, (uint32_t)sizeof(mr.fs_push_data));
                 for (const auto& pr : fp->layout->push_ranges) {
-                    if (pr.offset < mr.fs_push_size) {
-                        uint32_t sz = std::min(pr.size, mr.fs_push_size - pr.offset);
+                    if (pr.offset < max_ps) {
+                        uint32_t sz = std::min(pr.size, max_ps - pr.offset);
                         if (sz > 0)
                             dev->fn.CmdPushConstants(scb->real_cb, fpl, VK_SHADER_STAGE_COMPUTE_BIT, pr.offset, sz, mr.fs_push_data + pr.offset);
                     }

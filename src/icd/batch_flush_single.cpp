@@ -307,8 +307,8 @@ bool sm_wave_prep_fip_nanite(SmCommandBuffer* scb, const std::vector<SmDrawBatch
             mr.fs_app_dyn_cnt[s] = Bm.fs_app_dyn_cnt[s];
             for (uint32_t k = 0; k < SmBatchedDraw::MAX_DYN; ++k) mr.fs_app_dyn_off[s][k] = Bm.fs_app_dyn_off[s][k];
         }
-        mr.fs_push_size = Bm.fs_push_size;
-        if (Bm.fs_push_size > 0) memcpy(mr.fs_push_data, Bm.fs_push_data, std::min(Bm.fs_push_size, 128u));
+        mr.fs_push_size = std::min<uint32_t>(Bm.fs_push_size, (uint32_t)sizeof(mr.fs_push_data));
+        if (mr.fs_push_size > 0u) memcpy(mr.fs_push_data, Bm.fs_push_data, mr.fs_push_size);
         if (use_mode5_atest) {
             SmFsParamsUBO fu0 = Bm.fs_ubo_cpu;
             fu0.vert_stride_vec4 = common_stride;

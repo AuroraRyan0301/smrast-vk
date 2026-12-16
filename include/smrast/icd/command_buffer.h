@@ -159,7 +159,7 @@ struct SmWaveMatRec {
     uint32_t        fs_app_dyn_cnt[8] = {};
     uint32_t        fs_app_dyn_off[8][SmBatchedDraw::MAX_DYN] = {};
     uint32_t        fs_push_size = 0u;
-    uint8_t         fs_push_data[128] = {};
+    uint8_t         fs_push_data[256] = {};
     uint32_t        lay_slots[6] = {};
 };
 

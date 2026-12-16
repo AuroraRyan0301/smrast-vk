@@ -1157,8 +1157,8 @@ bool sm_wave_prep_fip_one(SmCommandBuffer* scb, SmDrawBatch& B, SmWaveStage1Stat
             mr.fs_app_dyn_cnt[s] = B.fs_app_dyn_cnt[s];
             for (uint32_t k = 0; k < SmBatchedDraw::MAX_DYN; ++k) mr.fs_app_dyn_off[s][k] = B.fs_app_dyn_off[s][k];
         }
-        mr.fs_push_size = B.fs_push_size;
-        if (B.fs_push_size > 0) memcpy(mr.fs_push_data, B.fs_push_data, std::min(B.fs_push_size, 128u));
+        mr.fs_push_size = std::min<uint32_t>(B.fs_push_size, (uint32_t)sizeof(mr.fs_push_data));
+        if (mr.fs_push_size > 0u) memcpy(mr.fs_push_data, B.fs_push_data, mr.fs_push_size);
         mr.lay_slots[0] = B.fs_slot;
         if (use_mode5_atest) {
             const uint32_t j_max_tpt = sm_slot_max_tris_per_tile(S, B.tx, B.ty);
