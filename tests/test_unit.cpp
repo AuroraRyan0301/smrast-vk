@@ -20,6 +20,7 @@
 #include "smrast/trace/frame_ir.h"
 #include "smrast/replay/frame_driver.h"
 #include "smrast/common/checked_math.h"
+#include "smrast/common/host_quota.h"
 #include "smrast/c_api.h"
 #include "smrast_calllog.h"
 #include "smrast/capture/calllog_internal.h"
@@ -3853,11 +3854,15 @@ TEST_CASE("AsyncTapWriter Bounded Atomic I/O & GPU Reduction Shader Validation (
         const uint64_t s2 = w.next_seq();
         CHECK(s2 > s1);
         w.start(4ull << 20, 0u);
-        CHECK(w.worker_count() >= 2u);
-        CHECK(w.worker_count() <= 24u);
+        CHECK(w.worker_count() >= 1u);
+        CHECK(w.worker_count() <= 16u);
         const uint32_t rec_t = w.recommended_exr_threads();
-        CHECK(rec_t >= 1u);
-        CHECK(rec_t <= 8u);
+        if (w.worker_count() > 1u) {
+            CHECK(rec_t >= 1u);
+            CHECK(rec_t <= 8u);
+        } else {
+            CHECK_EQ(rec_t, 0u);
+        }
 
         // run_frame_transaction_inline: success & rollback without touching aggregate counters
         const std::string inl_p = dir + "/inline_plane.txt";
@@ -6870,4 +6875,192 @@ TEST_CASE("replay alloc_policy: DsBindEpoch prev_frame_only hazard accumulation"
     DsHazardPlan stale_plan{};
     accumulate_ds_hazard(st, reinterpret_cast<VkDescriptorSet>(0x9999ull), 0u, comp, stale_plan, false);
     CHECK_FALSE(stale_plan.any_wait());
+}
+
+// ============================================================================
+// Hardware Capability Hygiene, Host Quota & Unified Pool Tests
+// ============================================================================
+TEST_CASE("host_quota: cgroup v2/v1, mountinfo, ancestor walk, and PCIe link parsers") {
+    using namespace smrast::common;
+    CHECK_EQ(parse_cgroup_v2_cpu_max("max 100000\n"), 0u);
+    CHECK_EQ(parse_cgroup_v2_cpu_max("400000 100000\n"), 4u);
+    CHECK_EQ(parse_cgroup_v2_cpu_max("150000 100000"), 2u); // ceil(1.5)
+    CHECK_EQ(parse_cgroup_v2_cpu_max("bad 100000"), 0u);
+
+    CHECK_EQ(parse_cgroup_v1_cpu_quota("-1\n", "100000\n"), 0u);
+    CHECK_EQ(parse_cgroup_v1_cpu_quota("250000", "100000"), 3u);
+
+    CHECK_EQ(parse_cgroup_memory_max("max\n"), 0ull);
+    CHECK_EQ(parse_cgroup_memory_max("9223372036854771712\n"), 0ull); // v1 sentinel
+    CHECK_EQ(parse_cgroup_memory_max("4294967296\n"), 4ull << 30);
+
+    std::string rel;
+    CHECK(parse_proc_cgroup_v2_relpath("0::/kubepods/burstable/pod123\n", rel));
+    CHECK_EQ(rel, "/kubepods/burstable/pod123");
+    CHECK(parse_proc_cgroup_v1_relpath("4:cpu,cpuacct:/docker/abc\n5:memory:/docker/abc\n", "cpu", rel));
+    CHECK_EQ(rel, "/docker/abc");
+
+    std::string mp, mr;
+    const std::string mi = "29 24 0:26 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n";
+    CHECK(parse_mountinfo_cgroup2_root(mi, mp, mr));
+    CHECK_EQ(mp, "/sys/fs/cgroup");
+    CHECK_EQ(mr, "/");
+    const auto dirs = build_cgroup_ancestor_dirs("/sys/fs/cgroup", "/a/b/c");
+    REQUIRE_EQ(dirs.size(), 4u);
+    CHECK_EQ(dirs[0], "/sys/fs/cgroup/a/b/c");
+    CHECK_EQ(dirs[1], "/sys/fs/cgroup/a/b");
+    CHECK_EQ(dirs[2], "/sys/fs/cgroup/a");
+    CHECK_EQ(dirs[3], "/sys/fs/cgroup");
+
+    uint32_t gen = 0u;
+    CHECK_EQ(parse_pcie_link_speed_mtps("32.0 GT/s PCIe\n", &gen), 32000ull);
+    CHECK_EQ(gen, 5u);
+    CHECK_EQ(parse_pcie_link_speed_mtps("16.0 GT/s PCIe", &gen), 16000ull);
+    CHECK_EQ(gen, 4u);
+    CHECK_EQ(parse_pcie_link_speed_mtps("8 GT/s", &gen), 8000ull);
+    CHECK_EQ(gen, 3u);
+}
+
+TEST_CASE("smrast_caps: driver decode, SM scaling, Hopper BAR1 gate, resource plan") {
+    // NVIDIA 10|8|8|6 packing: 535.161.08 and 595.99.02
+    const uint32_t nv535 = (535u << 22u) | (161u << 14u) | (8u << 6u);
+    const uint32_t nv595 = (595u << 22u) | (99u << 14u) | (2u << 6u);
+    auto d535 = sm_decode_driver_version(0x10DEu, nv535, 4u);
+    CHECK(d535.valid);
+    CHECK_EQ(d535.major, 535u);
+    CHECK_EQ(d535.minor, 161u);
+    CHECK_EQ(d535.patch, 8u);
+    CHECK_EQ(sm_format_driver_version(d535, nv535), "535.161.08");
+
+    auto d595 = sm_decode_driver_version(0x10DEu, nv595, 0u);
+    CHECK_EQ(d595.major, 595u);
+    CHECK_EQ(d595.minor, 99u);
+    CHECK_EQ(d595.patch, 2u);
+
+    // Khronos 10|10|12 for Mesa/AMD
+    const uint32_t mesa = (24u << 22u) | (2u << 12u) | 7u;
+    auto dm = sm_decode_driver_version(0x1002u, mesa, 3u);
+    CHECK_EQ(dm.major, 24u);
+    CHECK_EQ(dm.minor, 2u);
+    CHECK_EQ(dm.patch, 7u);
+
+    // Hopper BAR1/HVV disabled only on driver < 550 (or unknown == 0)
+    SmConfig cfg{};
+    SmDeviceCapabilities caps{};
+    caps.vendor_id = 0x10DEu;
+    caps.raw_device_name = "NVIDIA H20";
+    caps.vendor_class = sm_classify_vendor(caps.vendor_id, caps.raw_device_name);
+    caps.driver_version = nv535;
+    CHECK(sm_build_backend_profile(caps, cfg).disable_bar1_hvv);
+    caps.driver_version = nv595;
+    CHECK_FALSE(sm_build_backend_profile(caps, cfg).disable_bar1_hvv);
+
+    // SM-count scaling
+    caps.raw_device_name = "NVIDIA RTX PRO 5000 72GB Blackwell";
+    caps.vendor_class = sm_classify_vendor(caps.vendor_id, caps.raw_device_name);
+    caps.sm_count = 110u;
+    CHECK_EQ(sm_build_backend_profile(caps, cfg).persistent_wgs, 440u);
+    caps.sm_count = 12u; // A400
+    CHECK_EQ(sm_build_backend_profile(caps, cfg).persistent_wgs, 64u);
+
+    // Resource plan: 72 GiB discrete vs 4 GiB A400 vs UMA vs tight CLI mem budget
+    SmDeviceCapabilities big{};
+    big.vram_total_bytes = 72ull << 30;
+    auto p_big = sm_compute_replay_resource_plan(big, 64u, 256ull << 30, 0u, 0ull, 5u);
+    CHECK_EQ(p_big.workers, 16u);
+    CHECK_EQ(p_big.rb_slots, 16u);
+    CHECK_EQ(p_big.staging_slots, 12u);
+    CHECK(p_big.allow_dev_scratch);
+    CHECK(p_big.allow_double_asset_rt);
+    CHECK(p_big.use_dedicated_rb_queue);
+
+    SmDeviceCapabilities small{};
+    small.vram_total_bytes = 4ull << 30;
+    auto p_a400 = sm_compute_replay_resource_plan(small, 64u, 256ull << 30, 0u, 0ull, 4u);
+    CHECK_EQ(p_a400.rb_slots, 4u);
+    CHECK_EQ(p_a400.staging_slots, 3u);
+    CHECK_EQ(p_a400.taint_budget_mb, 16u);
+    CHECK_FALSE(p_a400.allow_dev_scratch);
+    CHECK_FALSE(p_a400.use_dedicated_rb_queue);
+
+    SmDeviceCapabilities uma{};
+    uma.vram_total_bytes = 32ull << 30;
+    uma.is_uma = true;
+    CHECK_FALSE(sm_compute_replay_resource_plan(uma, 16u, 32ull << 30, 0u, 0ull, 4u).allow_dev_scratch);
+
+    auto p_tight = sm_compute_replay_resource_plan(big, 4u, 64ull << 30, 2u, 2048ull, 5u);
+    CHECK_EQ(p_tight.workers, 2u);
+    CHECK_EQ(p_tight.prefetch_workers, 2u);
+    CHECK_EQ(p_tight.rb_slots, 2u);
+    CHECK_EQ(p_tight.staging_slots, 2u);
+    CHECK_FALSE(p_tight.allow_dev_scratch);
+
+}
+
+TEST_CASE("async_writer + exr_writer: unified single pool deadlock-free at N=1 and concurrent N=4") {
+    using namespace smrast::tap;
+    char tmpl[] = "/tmp/smrast_upool_XXXXXX";
+    char* td = mkdtemp(tmpl);
+    REQUIRE(td != nullptr);
+    const std::string dir(td);
+
+    auto make_part = []() {
+        ExrPart pt{};
+        pt.name = "beauty";
+        pt.width = 64u;
+        pt.height = 128u; // >= 32 scanlines to engage chunked pool path
+        pt.compression = exr_zips_available() ? ExrCompression::ZIPS : ExrCompression::NONE;
+        ExrChannel ch{};
+        ch.name = "R";
+        ch.type = ExrPixelType::FLOAT;
+        ch.data.resize(64u * 128u * 4u);
+        for (size_t i = 0; i < ch.data.size(); ++i) ch.data[i] = static_cast<uint8_t>((i * 37u) & 0xFFu);
+        pt.channels.push_back(std::move(ch));
+        return pt;
+    };
+
+    const bool fb_before = exr_fallback_pool_created();
+    std::vector<uint8_t> ref_bytes;
+    std::string ref_err;
+    REQUIRE(encode_exr_multipart({make_part()}, ref_bytes, &ref_err, /*max_threads=*/1u));
+
+    for (uint32_t nw : {1u, 4u}) {
+        AsyncTapWriter w;
+        w.start(64ull << 20, nw);
+        std::atomic<uint32_t> custom_ok{0u};
+        for (uint32_t i = 0u; i < 6u; ++i) {
+            const std::string outp = dir + "/n" + std::to_string(nw) + "_f" + std::to_string(i) + ".exr";
+            w.enqueue_frame_transaction(
+                {AsyncTapWriter::make_encode_exr_job(outp, {make_part()})},
+                AsyncTapWriter::make_atomic_text_job(outp + ".ok", "ok"));
+            w.enqueue_custom_task(
+                dir + "/ct_" + std::to_string(nw) + "_" + std::to_string(i), 1024u,
+                [&, nw, i](uint32_t, std::string& err, uint64_t& fw, uint64_t& bw) -> bool {
+                    std::vector<uint8_t> buf;
+                    const uint32_t cap = (i % 2u == 0u) ? 0u : 2u;
+                    if (!encode_exr_multipart({make_part()}, buf, &err, cap)) return false;
+                    if (buf != ref_bytes) { err = "byte mismatch vs single-thread EXR"; return false; }
+                    custom_ok.fetch_add(1u, std::memory_order_relaxed);
+                    fw = 0u; bw = 0u;
+                    return true;
+                });
+        }
+        CHECK(w.flush_and_check());
+        CHECK_EQ(w.error_count(), 0u);
+        CHECK_EQ(custom_ok.load(), 6u);
+        w.stop();
+        // Verify one written file matches ref_bytes verbatim
+        std::ifstream ifs(dir + "/n" + std::to_string(nw) + "_f0.exr", std::ios::binary);
+        std::vector<uint8_t> got((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        CHECK(got == ref_bytes);
+    }
+    CHECK_EQ(exr_fallback_pool_created(), fb_before);
+    for (uint32_t nw : {1u, 4u}) {
+        for (uint32_t i = 0u; i < 6u; ++i) {
+            const std::string outp = dir + "/n" + std::to_string(nw) + "_f" + std::to_string(i) + ".exr";
+            std::remove(outp.c_str());
+            std::remove((outp + ".ok").c_str());
+        }
+    }
+    (void)rmdir(dir.c_str());
 }
