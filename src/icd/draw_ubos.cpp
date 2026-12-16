@@ -474,7 +474,10 @@ bool DrawCoreCtx::prepare_ubos() {
         ts_ubo->clip_vert_base        = 0u;
         ts_ubo->domain                = pipe->tes_domain;
         ts_ubo->spacing               = pipe->tes_spacing;
-        ts_ubo->flags                 = (pipe->tes_ccw ? 1u : 0u) | (pipe->tes_point_mode ? 2u : 0u) | (pipe->has_tcs ? 4u : 0u);
+        // CHWTessellator (geom_tessellator.cpp) bit 0 is CCW in lower-left (v-up) domain space,
+        // which is the opposite winding of Vulkan's default VK_TESSELLATION_DOMAIN_ORIGIN_UPPER_LEFT (v-down).
+        const bool tes_ll_ccw         = pipe->tes_domain_lower_left ? (pipe->tes_ccw != 0u) : (pipe->tes_ccw == 0u);
+        ts_ubo->flags                 = (tes_ll_ccw ? 1u : 0u) | (pipe->tes_point_mode ? 2u : 0u) | (pipe->has_tcs ? 4u : 0u);
         ts_ubo->view_index            = scb->cur_view_index;
         ts_ubo->max_patch_slots       = std::max(1u, dev->rast.cap_tess_patch_vec4 / std::max(1u, psz));
         ts_ubo->pad0                  = (pipe->vs_stage_clip_count & 15u) | ((pipe->tcs_clip_count & 15u) << 4u);

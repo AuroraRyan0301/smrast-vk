@@ -595,8 +595,17 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateGraphicsPipelines(
             sp->topology     = gci.pInputAssemblyState->topology;
             sp->prim_restart = (gci.pInputAssemblyState->primitiveRestartEnable == VK_TRUE);
         }
-        if (gci.pTessellationState && gci.pTessellationState->patchControlPoints > 0) {
-            sp->patch_control_points = std::clamp(gci.pTessellationState->patchControlPoints, 1u, 32u);
+        if (gci.pTessellationState) {
+            if (gci.pTessellationState->patchControlPoints > 0) {
+                sp->patch_control_points = std::clamp(gci.pTessellationState->patchControlPoints, 1u, 32u);
+            }
+            for (const auto* n = static_cast<const VkBaseInStructure*>(gci.pTessellationState->pNext); n; n = n->pNext) {
+                if (n->sType == VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_DOMAIN_ORIGIN_STATE_CREATE_INFO) {
+                    const auto* doci = reinterpret_cast<const VkPipelineTessellationDomainOriginStateCreateInfo*>(n);
+                    sp->tes_domain_lower_left = (doci->domainOrigin == VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT);
+                    break;
+                }
+            }
         }
         if (gci.pRasterizationState) {
             sp->polygon_mode       = gci.pRasterizationState->polygonMode;

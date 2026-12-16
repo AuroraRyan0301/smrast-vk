@@ -165,8 +165,8 @@ int sm_patch_idx(int idx) {
     return idx;
 }
 
-// Note: D3D11 CHWTessellator's CW triangle (v-down) equals Vulkan's CCW triangle (v-up)
-// (matches Mesa draw_tess.c). Indices 0..255 reference outer ring; 256..511 reference inner ring.
+// Note: vk_ccw (sm_ts.flags bit 0) is CCW in lower-left (v-up) domain space (= D3D11/Vulkan UPPER_LEFT CW,
+// flipped by draw_ubos.cpp when domainOrigin is UPPER_LEFT). Indices 0..255 = outer ring; 256..511 = inner ring.
 void sm_push_rtri(int a, int b, int c, bool vk_ccw) {
     uint ia = uint(sm_patch_idx(a)) & 511u;
     uint ib = uint(sm_patch_idx(b)) & 511u;

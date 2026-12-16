@@ -738,7 +738,7 @@ static bool sm_try_split_non_opaque_draw(SmCommandBuffer* scb, uint32_t count, u
     // Only auto-split giant direct alpha-blended draws (>2048 tris so every tile fits Tile-SRAM Mode 4 sort with 0 tile_bins overflow!)
     // Do NOT fragment normal screen-spread foliage discard meshes (3K-15K tris across 3600 tiles = ~5 tris/tile).
     if (!any_blend) return false;
-    VkPrimitiveTopology topo = ((pipe->dyn_state_mask & (1u << 12u)) && scb->has_dyn_topo) ? scb->dyn_topo : pipe->topology;
+    VkPrimitiveTopology topo = ((pipe->dyn_state_mask & (1u << 11u)) && scb->has_dyn_topo) ? scb->dyn_topo : pipe->topology;
     if (topo != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) return false;
     uint32_t W = scb->in_dyn_rendering ? scb->dyn_w : (scb->cur_fb ? scb->cur_fb->width  : 0u);
     uint32_t H = scb->in_dyn_rendering ? scb->dyn_h : (scb->cur_fb ? scb->cur_fb->height : 0u);

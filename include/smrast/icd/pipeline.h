@@ -325,6 +325,7 @@ struct SmPipeline {
     uint32_t tes_domain = 0;      // 0=triangles, 1=quads, 2=isolines
     uint32_t tes_spacing = 0;     // 0=equal, 1=frac_even, 2=frac_odd
     uint32_t tes_ccw = 1;
+    bool tes_domain_lower_left = false; // Vulkan default: VK_TESSELLATION_DOMAIN_ORIGIN_UPPER_LEFT
     uint32_t tes_point_mode = 0;
     uint32_t tes_out_topo = 0;    // 0=TRI_LIST, 3=LINE_LIST, 5=POINT_LIST
     uint32_t tes_out_stride_vec4 = 2;
