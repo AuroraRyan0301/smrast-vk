@@ -6539,3 +6539,248 @@ TEST_CASE("replay ds_rename: has_chained_descriptor_copy detects dst->src chain"
     const FakeCp self_chain[2] = {{1u, 1u}, {1u, 1u}};
     CHECK(smrast::replay::has_chained_descriptor_copy(self_chain, 2u));
 }
+
+#include "smrast/replay/cow_map.h"
+
+TEST_CASE("replay cow_map: CowPtr, CowPagedU64, CowDsBindings, CowHashMap snapshot isolation and concurrency") {
+    using namespace smrast::replay;
+    CowPtr<int> p0;
+    CHECK_FALSE(static_cast<bool>(p0));
+    CHECK_FALSE(p0.unique());
+    *p0.mutate() = 42;
+    CHECK(p0.unique());
+    CowPtr<int> p1 = p0;
+    CHECK_FALSE(p0.unique());
+    CHECK_FALSE(p1.unique());
+    *p0.mutate() = 99;
+    CHECK(p0.unique());
+    CHECK(p1.unique());
+    CHECK_EQ(*p0.get(), 99);
+    CHECK_EQ(*p1.get(), 42);
+
+    CowPagedU64 arr;
+    CHECK(arr.empty());
+    arr.set(5u, 0x11ull);
+    arr.set(300u, 0x22ull); // crosses 256-entry page boundary
+    const uint64_t vals[4] = {0xAAull, 0ull, 0xCCull, 0xDDull};
+    arr.set_range(254u, vals, 4u); // straddles page 0 and page 1
+    const CowPagedU64 snap = arr;
+    arr.set(254u, 0x999ull);
+    arr.set(1000u, 0x777ull);
+    CHECK_EQ(snap.get(5u), 0x11ull);
+    CHECK_EQ(snap.get(254u), 0xAAull);
+    CHECK_EQ(snap.get(255u), 0ull);
+    CHECK_EQ(snap.get(256u), 0xCCull);
+    CHECK_EQ(snap.get(257u), 0xDDull);
+    CHECK_EQ(snap.get(300u), 0x22ull);
+    CHECK_EQ(snap.get(1000u), 0ull);
+    CHECK_EQ(arr.get(254u), 0x999ull);
+    CHECK_EQ(arr.get(1000u), 0x777ull);
+    std::vector<std::pair<size_t, uint64_t>> nz;
+    snap.for_each_nonzero(250u, 260u, [&](size_t i, uint64_t v) { nz.emplace_back(i, v); return true; });
+    REQUIRE_EQ(nz.size(), 3u);
+    CHECK_EQ(nz[0].first, 254u);
+    CHECK_EQ(nz[1].first, 256u);
+    CHECK_EQ(nz[2].first, 257u);
+
+    CowHashMap<CowDsBindings> m;
+    for (uint64_t k = 1u; k <= 64u; ++k) {
+        m.get_or_emplace(k).get_or_add(0u).set(k * 7u, k * 100u);
+    }
+    const CowHashMap<CowDsBindings> msnap = m.snapshot();
+    m.erase(3u);
+    m.get_or_emplace(1u).get_or_add(0u).set(7u, 999999ull);
+    CHECK(m.find(3u) == nullptr);
+    REQUIRE(msnap.find(3u) != nullptr);
+    CHECK_EQ(msnap.find(3u)->find(0u)->get(21u), 300u);
+    CHECK_EQ(msnap.find(1u)->find(0u)->get(7u), 100u);
+
+    // Multi-thread single-writer vs multi-reader snapshot isolation (TSan-verified).
+    std::vector<CowHashMap<CowDsBindings>> snaps;
+    for (int i = 0; i < 4; ++i) snaps.push_back(msnap.snapshot());
+    std::atomic<bool> start{false};
+    std::atomic<uint64_t> bad{0u};
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&, t]() {
+            while (!start.load(std::memory_order_acquire)) {}
+            const auto& s = snaps[static_cast<size_t>(t)];
+            for (int rep = 0; rep < 200; ++rep) {
+                for (uint64_t k = 1u; k <= 64u; ++k) {
+                    const CowDsBindings* b = s.find(k);
+                    const CowPagedU64* a = b ? b->find(0u) : nullptr;
+                    if (!a || a->get(k * 7u) != k * 100u) bad.fetch_add(1u, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    start.store(true, std::memory_order_release);
+    for (int rep = 0; rep < 200; ++rep) {
+        for (uint64_t k = 1u; k <= 64u; ++k) {
+            m.get_or_emplace(k).get_or_add(0u).set(k * 7u, static_cast<uint64_t>(rep + 1) * 1000u + k);
+        }
+    }
+    for (auto& th : readers) th.join();
+    CHECK_EQ(bad.load(), 0u);
+}
+
+TEST_CASE("replay tap: resolve_pixel_assets_cb memo, RLE stats, dirty resize, epoch bump, and rt_prov bypass") {
+    SmAssetIndex idx;
+    const uint32_t a1 = idx.add_asset("pkg/tex_a", "g/a");
+    const uint32_t a2 = idx.add_asset("pkg/tex_b", "g/b");
+    REQUIRE(a1 != 0u);
+    REQUIRE(a2 != 0u);
+    const SmAssetEntry* e1 = idx.get(a1);
+    const SmAssetEntry* e2 = idx.get(a2);
+    REQUIRE(e1 != nullptr);
+    REQUIRE(e2 != nullptr);
+
+    struct Ctx {
+        uint64_t lookup_calls = 0u;
+        uint32_t a1 = 0u, a2 = 0u;
+        uint64_t h1 = 0x1111ull;
+        bool rt_mode = false;
+    } ctx{0u, a1, a2, 0x1111ull, false};
+
+    auto cb_ds = [](void* vc, uint64_t dsid, uint32_t binding, uint32_t slot) -> uint64_t {
+        auto* c = static_cast<Ctx*>(vc);
+        c->lookup_calls++;
+        if (dsid != 0xD100ull || binding != 2u) return 0ull;
+        if (slot == 1u) return 0xA001ull;
+        if (slot == 2u) return 0xA002ull;
+        if (slot == 3u) return 0xA003ull;
+        return 0ull;
+    };
+    auto cb_img = [](void* vc, uint64_t iid, SmTapImgMetaInfo& out) -> bool {
+        auto* c = static_cast<Ctx*>(vc);
+        out = {};
+        if (iid == 0xA001ull) { out.content_hash = c->h1; out.asset_id = c->a1; return true; }
+        if (iid == 0xA002ull) { out.content_hash = 0x2222ull; return true; }
+        if (iid == 0xA003ull) { out.is_gpu_gen = true; return true; }
+        return false;
+    };
+
+    std::vector<SmReplayTapDrawMeta> draws(1);
+    draws[0].draw_id = 7u;
+    draws[0].bound_ds[1] = 0xD100ull;
+
+    // Pre-fill outputs with non-zero garbage to verify single-pass resize zeroes uncovered pixels.
+    std::vector<uint64_t> out_h(8u, 0xDEADBEEFull), out_img(8u, 0xDEADBEEFull);
+    std::vector<uint8_t> out_p(8u, 0xEEu);
+    std::vector<uint32_t> out_a(8u, 0xEEu), out_g(8u, 0xEEu);
+
+    // Nullptr guard must zero-fill.
+    auto st_null = sm_replay_tap_resolve_pixel_assets_cb(
+        4u, 1u, nullptr, nullptr, draws, cb_ds, cb_img, &ctx, &idx, out_h, &out_p, &out_a, &out_img, nullptr, &out_g);
+    CHECK_EQ(st_null.covered_px, 0u);
+    CHECK_EQ(out_h.size(), 4u);
+    for (size_t i = 0; i < 4u; ++i) {
+        CHECK_EQ(out_h[i], 0ull);
+        CHECK_EQ(out_p[i], static_cast<uint8_t>(SM_ASSET_PROV_NONE));
+        CHECK_EQ(out_a[i], 0u);
+        CHECK_EQ(out_img[i], 0ull);
+        CHECK_EQ(out_g[i], 0u);
+    }
+
+    // 6 pixels: [a1, a1, a1 (RLE run=3), uncovered, a1 (memo hit), a2_static]
+    out_h.assign(6u, 0xBADull); out_img.assign(6u, 0xBADull);
+    out_p.assign(6u, 0xBAu); out_a.assign(6u, 0xBAu); out_g.assign(6u, 0xBAu);
+    const uint32_t sb = (1u << 31u) | (1u << 16u) | 2u;
+    const uint32_t rgba[24] = {
+        1u, sb, 0u, 0u,
+        1u, sb, 0u, 0u,
+        1u, sb, 0u, 0u,
+        0u, 0u, 0u, 0u,
+        1u, sb, 0u, 0u,
+        2u, sb, 0u, 0u,
+    };
+    const uint32_t dids[6] = {7u, 7u, 7u, 7u, 7u, 7u};
+    auto st = sm_replay_tap_resolve_pixel_assets_cb(
+        6u, 1u, rgba, dids, draws, cb_ds, cb_img, &ctx, &idx, out_h, &out_p, &out_a, &out_img, nullptr, &out_g);
+    CHECK_EQ(st.covered_px, 5u);
+    CHECK_EQ(st.tex_resolved_px, 5u);
+    CHECK_EQ(st.smas_hit_px, 4u);
+    CHECK_EQ(st.static_hash_px, 1u);
+    CHECK_EQ(ctx.lookup_calls, 2u); // memoized across RLE and across uncovered gap
+    CHECK_EQ(out_h[0], e1->group_hash);
+    CHECK_EQ(out_h[2], e1->group_hash);
+    CHECK_EQ(out_h[3], 0ull);
+    CHECK_EQ(out_p[3], static_cast<uint8_t>(SM_ASSET_PROV_NONE));
+    CHECK_EQ(out_img[3], 0ull);
+    CHECK_EQ(out_h[4], e1->group_hash);
+    CHECK_EQ(out_h[5], 0x2222ull);
+
+    // Epoch bump invalidates previous call's thread_local memo cleanly.
+    ctx.a1 = a2;
+    auto st2 = sm_replay_tap_resolve_pixel_assets_cb(
+        6u, 1u, rgba, dids, draws, cb_ds, cb_img, &ctx, &idx, out_h, &out_p, &out_a, &out_img, nullptr, &out_g);
+    CHECK_EQ(st2.smas_hit_px, 4u);
+    CHECK_EQ(out_h[0], e2->group_hash);
+    CHECK_EQ(out_h[4], e2->group_hash);
+    CHECK_EQ(out_a[0], a2);
+
+    // Per-pixel RT provenance must bypass memoization even for identical (did, w0..w3).
+    const uint32_t rgba_rt[12] = {3u, sb, 0u, 0u, 3u, sb, 0u, 0u, 3u, sb, 0u, 0u};
+    const uint32_t rt_prov[3] = {a1, a2, 0u};
+    std::unordered_map<uint64_t, const uint32_t*> rt_map = {{0xA003ull, rt_prov}};
+    auto st_rt = sm_replay_tap_resolve_pixel_assets_cb(
+        3u, 1u, rgba_rt, dids, draws, cb_ds, cb_img, &ctx, &idx, out_h, &out_p, &out_a, &out_img, &rt_map, &out_g);
+    CHECK_EQ(st_rt.covered_px, 3u);
+    CHECK_EQ(st_rt.smas_hit_px, 2u);
+    CHECK_EQ(st_rt.gpu_rt_px, 1u);
+    CHECK_EQ(out_a[0], a1);
+    CHECK_EQ(out_a[1], a2);
+    CHECK_EQ(out_a[2], 0u);
+    CHECK_EQ(out_p[2], static_cast<uint8_t>(SM_ASSET_PROV_GPU_RT));
+}
+
+TEST_CASE("replay ds_rename: has_chained_descriptor_copy O(N) large single-dst, cap, and chain") {
+    struct FakeCp { uint64_t srcSet; uint64_t dstSet; };
+    std::vector<FakeCp> many(10000u);
+    for (size_t i = 0; i < many.size(); ++i) many[i] = {10u, 20u};
+    CHECK_FALSE(smrast::replay::has_chained_descriptor_copy(many.data(), many.size()));
+    many[9999u] = {20u, 30u};
+    CHECK(smrast::replay::has_chained_descriptor_copy(many.data(), many.size()));
+    // >48 distinct dstSets must fail closed to conservative true.
+    std::vector<FakeCp> cap48(48u);
+    for (uint64_t i = 0; i < 48u; ++i) cap48[static_cast<size_t>(i)] = {1000u + i, 2000u + i};
+    CHECK_FALSE(smrast::replay::has_chained_descriptor_copy(cap48.data(), cap48.size()));
+    cap48.push_back({1048u, 2048u});
+    CHECK(smrast::replay::has_chained_descriptor_copy(cap48.data(), cap48.size()));
+    // Pointer-typed handles also compile and work cleanly.
+    struct PtrCp { void* srcSet; void* dstSet; };
+    const PtrCp pc[2] = {{reinterpret_cast<void*>(0x100), reinterpret_cast<void*>(0x200)},
+                         {reinterpret_cast<void*>(0x200), reinterpret_cast<void*>(0x300)}};
+    CHECK(smrast::replay::has_chained_descriptor_copy(pc, 2u));
+}
+
+TEST_CASE("replay alloc_policy: DsBindEpoch prev_frame_only hazard accumulation") {
+    using namespace smrast::replay;
+    DsBindEpoch st{};
+    const VkDescriptorSet ds = reinterpret_cast<VkDescriptorSet>(0x55551234ull);
+    st.live_ds = ds;
+    st.cur_frame_seq = 10u;
+    st.single_q_seq = 100u;
+    st.prev_single_q_seq = 50u;
+    st.mq_lane_val[0] = 200u; st.mq_lane_val[1] = 210u; st.mq_lane_val[2] = 0u;
+    st.prev_mq_lane_val[0] = 150u; st.prev_mq_lane_val[1] = 100u; st.prev_mq_lane_val[2] = 0u;
+    const uint64_t comp[3] = {160u, 90u, 0u};
+
+    DsHazardPlan prev_plan{};
+    accumulate_ds_hazard(st, ds, 40u, comp, prev_plan, /*prev_frame_only=*/true);
+    CHECK_EQ(prev_plan.req_single_q_seq, 50u);
+    CHECK_EQ(prev_plan.req_mq_lane_val[0], 0u);   // 150 <= 160 retired
+    CHECK_EQ(prev_plan.req_mq_lane_val[1], 100u); // 100 > 90 still in flight
+    CHECK_EQ(prev_plan.req_mq_lane_val[2], 0u);
+
+    DsHazardPlan full_plan{};
+    accumulate_ds_hazard(st, ds, 40u, comp, full_plan, /*prev_frame_only=*/false);
+    CHECK_EQ(full_plan.req_single_q_seq, 100u);
+    CHECK_EQ(full_plan.req_mq_lane_val[0], 200u);
+    CHECK_EQ(full_plan.req_mq_lane_val[1], 210u);
+
+    // Mismatched live_ds (destroyed/recycled handle) must be ignored.
+    DsHazardPlan stale_plan{};
+    accumulate_ds_hazard(st, reinterpret_cast<VkDescriptorSet>(0x9999ull), 0u, comp, stale_plan, false);
+    CHECK_FALSE(stale_plan.any_wait());
+}
