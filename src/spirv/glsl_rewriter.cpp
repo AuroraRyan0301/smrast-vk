@@ -107,7 +107,7 @@ bool is_descriptor_res_type(std::string_view ty) noexcept {
     constexpr std::string_view kPrefixes[] = {
         "sampler", "isampler", "usampler",
         "texture", "itexture", "utexture",
-        "image", "iimage", "uimage",
+        "image", "iimage", "uimage", "i64image", "u64image",
         "subpassInput", "isubpassInput", "usubpassInput",
         "accelerationStructure",
     };

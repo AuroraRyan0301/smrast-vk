@@ -18,6 +18,7 @@
 #include <functional>
 #include <mutex>
 #include "smrast/spirv/glsl_rewriter.h"
+#include "smrast_spirv_defs.h"
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -80,6 +81,140 @@ static std::string sm_spv_cache_path(const char* name) {
 // Pure SPIR-V binary IR passes (sm_sink_op_sampled_image, sm_strip_explicit_lod_bias,
 // sm_promote_ubo_array_to_ssbo, sm_sanitize_divergent_workgroup_barrier_ir,
 // sm_lower_msaa_image_to_1x, sm_lower_wave_a4_spirv) live in src/smrast_spirv_ir.cpp.
+// SPIRV-Cross 1.3.239 (Ubuntu 24.04) predates SPV_EXT_shader_image_int64 GLSL emission and lowers
+// `OpTypeImage %ulong/%long ... Sampled=2 R64ui/R64i` to unqualified `uniform image<Dim>` without
+// `GL_EXT_shader_image_int64`. Restore the exact 64-bit image type, format qualifier, and extension
+// directly from SPIR-V bytecode (matched by exact variable name + set/binding).
+static void sm_fixup_int64_storage_images_glsl(const std::vector<uint32_t>& spv,
+                                               spvc_compiler comp,
+                                               std::string& glsl) {
+    if (spv.size() < 5u || glsl.empty()) return;
+    struct Img64 { bool is_signed = false; uint32_t fmt = 0u; };
+    std::unordered_map<uint32_t, bool> i64_types;
+    std::unordered_map<uint32_t, Img64> img64_types;
+    std::unordered_map<uint32_t, Img64> var_img64;
+    std::unordered_map<uint32_t, uint32_t> set_dec, bind_dec;
+    for (size_t p = 5u; p < spv.size(); ) {
+        const uint32_t wc = spv[p] >> 16, op = spv[p] & 0xFFFFu;
+        if (wc == 0u || p + wc > spv.size()) break;
+        if (op == sm_spv::OpTypeInt && wc >= 4u && spv[p + 2] == 64u) {
+            i64_types[spv[p + 1]] = (spv[p + 3] != 0u);
+        } else if (op == sm_spv::OpTypeImage && wc >= 9u && spv[p + 7] == 2u) {
+            auto it = i64_types.find(spv[p + 2]);
+            if (it != i64_types.end()) img64_types[spv[p + 1]] = Img64{it->second, spv[p + 8]};
+        } else if ((op == sm_spv::OpTypeArray || op == sm_spv::OpTypeRuntimeArray) && wc >= 3u) {
+            auto it = img64_types.find(spv[p + 2]);
+            if (it != img64_types.end()) img64_types[spv[p + 1]] = it->second;
+        } else if (op == sm_spv::OpTypePointer && wc >= 4u && spv[p + 2] == 0u /* UniformConstant */) {
+            auto it = img64_types.find(spv[p + 3]);
+            if (it != img64_types.end()) img64_types[spv[p + 1]] = it->second;
+        } else if (op == sm_spv::OpVariable && wc >= 4u && spv[p + 3] == 0u /* UniformConstant */) {
+            auto it = img64_types.find(spv[p + 1]);
+            if (it != img64_types.end()) var_img64[spv[p + 2]] = it->second;
+        } else if (op == sm_spv::OpDecorate && wc >= 4u) {
+            if (spv[p + 2] == 34u /* DescriptorSet */) set_dec[spv[p + 1]] = spv[p + 3];
+            else if (spv[p + 2] == 33u /* Binding */) bind_dec[spv[p + 1]] = spv[p + 3];
+        } else if (op == sm_spv::OpFunction) {
+            break;
+        }
+        p += wc;
+    }
+    if (var_img64.empty()) return;
+
+    struct Target { std::string name; uint32_t set; uint32_t binding; bool is_signed; uint32_t fmt; };
+    std::vector<Target> targets;
+    targets.reserve(var_img64.size());
+    for (const auto& kv : var_img64) {
+        auto sit = set_dec.find(kv.first), bit = bind_dec.find(kv.first);
+        if (sit == set_dec.end() || bit == bind_dec.end()) continue;
+        const char* cn = comp ? spvc_compiler_get_name(comp, kv.first) : nullptr;
+        std::string nm = (cn && cn[0]) ? std::string(cn) : ("_" + std::to_string(kv.first));
+        targets.push_back(Target{std::move(nm), sit->second, bit->second, kv.second.is_signed, kv.second.fmt});
+    }
+    if (targets.empty()) return;
+
+    namespace gl = smrast::spirv::glsl;
+    auto is_qual = [](std::string_view w) noexcept {
+        return w == "uniform" || w == "readonly" || w == "writeonly" || w == "coherent" ||
+               w == "volatile" || w == "restrict" || w == "highp" || w == "mediump" || w == "lowp";
+    };
+    bool any_fixed = false;
+    std::istringstream iss(glsl);
+    std::ostringstream oss;
+    std::string line;
+    bool in_globals = true;
+    while (std::getline(iss, line)) {
+        if (in_globals && line.find("void ") == 0u && line.find('(') != std::string::npos) {
+            in_globals = false;
+        }
+        if (in_globals && line.find("layout(") != std::string::npos && line.find("uniform") != std::string::npos &&
+            line.find(';') != std::string::npos) {
+            uint32_t ls = 0u, lb = 0u;
+            if (gl::find_layout_set_binding(line, ls, lb)) {
+                size_t lp = line.find("layout(");
+                size_t rp = gl::find_matching(line, lp + 6u, '(', ')');
+                if (rp != std::string::npos) {
+                    size_t pos = rp + 1u;
+                    std::string_view tok;
+                    bool saw_uniform = false;
+                    while (gl::read_ident(line, pos, tok) && is_qual(tok)) {
+                        if (tok == "uniform") saw_uniform = true;
+                    }
+                    if (saw_uniform && !tok.empty()) {
+                        const size_t ty_off = static_cast<size_t>(tok.data() - line.data());
+                        const size_t ty_len = tok.size();
+                        const std::string ty_s(tok);
+                        std::string_view vnm;
+                        if (gl::read_ident(line, pos, vnm)) {
+                            size_t after = gl::skip_ws(line, pos);
+                            const bool ok_end = (after < line.size() && (line[after] == ';' || line[after] == '['));
+                            if (ok_end) {
+                                for (const auto& t : targets) {
+                                    if (t.set == ls && t.binding == lb && vnm == t.name) {
+                                        // 1. Upgrade image type token (replace later offset first so rp stays valid)
+                                        if (ty_s.rfind("u64image", 0) != 0 && ty_s.rfind("i64image", 0) != 0) {
+                                            std::string suffix;
+                                            if (ty_s.rfind("image", 0) == 0) suffix = ty_s;
+                                            else if (ty_s.rfind("uimage", 0) == 0 || ty_s.rfind("iimage", 0) == 0) suffix = ty_s.substr(1u);
+                                            if (!suffix.empty()) {
+                                                const std::string new_ty = (t.is_signed ? "i64" : "u64") + suffix;
+                                                line.replace(ty_off, ty_len, new_ty);
+                                                any_fixed = true;
+                                            }
+                                        }
+                                        // 2. Restore r64ui (40) / r64i (41) format qualifier inside layout(...)
+                                        const char* fq = (t.fmt == 40u) ? "r64ui" : (t.fmt == 41u ? "r64i" : nullptr);
+                                        if (fq) {
+                                            std::string_view inner(line.data() + lp + 7u, rp - (lp + 7u));
+                                            if (!gl::layout_has_ident(inner, fq)) {
+                                                line.insert(rp, std::string(", ") + fq);
+                                                any_fixed = true;
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        oss << line << '\n';
+    }
+    if (!any_fixed) return;
+    glsl = oss.str();
+    size_t vpos = glsl.find("#version ");
+    size_t ins = (vpos != std::string::npos) ? glsl.find('\n', vpos) : std::string::npos;
+    ins = (ins != std::string::npos) ? (ins + 1u) : 0u;
+    std::string exts;
+    if (glsl.find("GL_ARB_gpu_shader_int64") == std::string::npos)
+        exts += "#extension GL_ARB_gpu_shader_int64 : require\n";
+    if (glsl.find("GL_EXT_shader_image_int64") == std::string::npos)
+        exts += "#extension GL_EXT_shader_image_int64 : require\n";
+    if (!exts.empty()) glsl.insert(ins, exts);
+}
+
 bool sm_sanitize_divergent_workgroup_barrier(std::vector<uint32_t>& spv) {
     if (!sm_sanitize_divergent_workgroup_barrier_ir(spv)) return false;
     // Round-trip the sanitized compute shader through SPIRV-Cross -> shaderc (cached in-memory + on-disk)
@@ -132,11 +267,13 @@ bool sm_sanitize_divergent_workgroup_barrier(std::vector<uint32_t>& spv) {
             spvc_compiler_options_set_bool(opts, SPVC_COMPILER_OPTION_GLSL_VULKAN_SEMANTICS, SPVC_TRUE);
             spvc_compiler_install_compiler_options(comp, opts);
             if (spvc_compiler_compile(comp, &compiled_glsl) == SPVC_SUCCESS && compiled_glsl && compiled_glsl[0]) {
+                std::string san_glsl(compiled_glsl);
+                sm_fixup_int64_storage_images_glsl(spv, comp, san_glsl);
                 GlobalShaderc& sc = sm_get_shaderc();
                 char fname[64];
                 snprintf(fname, sizeof(fname), "smrast_san_%016llx.comp", (unsigned long long)h);
                 shaderc_compilation_result_t res = shaderc_compile_into_spv(
-                    sc.compiler, compiled_glsl, strlen(compiled_glsl), shaderc_compute_shader, fname, "main", sc.opts_zero);
+                    sc.compiler, san_glsl.data(), san_glsl.size(), shaderc_compute_shader, fname, "main", sc.opts_zero);
                 if (res && shaderc_result_get_compilation_status(res) == shaderc_compilation_status_success) {
                     size_t len = shaderc_result_get_length(res);
                     const char* bytes = shaderc_result_get_bytes(res);
@@ -705,6 +842,7 @@ bool decompile_spirv(const std::vector<uint32_t>& spv,
     sync_names(SPVC_RESOURCE_TYPE_STAGE_INPUT,  inputs);
     sync_names(SPVC_RESOURCE_TYPE_STAGE_OUTPUT, outputs);
     out_glsl = compiled;
+    sm_fixup_int64_storage_images_glsl(*use_spv, comp, out_glsl);
     spvc_context_destroy(ctx);
     return true;
 }
