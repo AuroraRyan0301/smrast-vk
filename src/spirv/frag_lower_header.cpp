@@ -703,8 +703,8 @@ void FragLowerCtx::emit_header() {
     }
     if (out_uses_flat_or_primid) *out_uses_flat_or_primid = uses_flat_or_primid;
 
-    // Vulkan Spec (Helper Invocations): helper lanes must never execute storage/image/atomic side effects.
-    if (fs_has_side_effects && fs_needs_quad_helpers) {
+    // Vulkan Spec (Helper Invocations): helper lanes (and discarded/demoted lanes) must never execute side effects.
+    if (fs_has_side_effects) {
         body = smrast::spirv::glsl::guard_side_effect_stmts(body);
     }
     // Wave 3I-4A: Quad-Safe Early-Return on `discard;` / `demote;` (opt-in: ACU shadow foliage discards at tail!).

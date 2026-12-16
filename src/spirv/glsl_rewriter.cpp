@@ -21,6 +21,8 @@ constexpr std::string_view kPrecisionQuals[] = {"highp", "mediump", "lowp"};
 constexpr std::string_view kSideEffectFns[] = {
     "imageStore", "atomicAdd", "atomicMin", "atomicMax", "atomicAnd",
     "atomicOr", "atomicXor", "atomicExchange", "atomicCompSwap",
+    "imageAtomicAdd", "imageAtomicMin", "imageAtomicMax", "imageAtomicAnd",
+    "imageAtomicOr", "imageAtomicXor", "imageAtomicExchange", "imageAtomicCompSwap",
 };
 constexpr std::string_view kInterlockFns[] = {
     "beginInvocationInterlock", "beginInvocationInterlockARB", "beginInvocationInterlockNV",
@@ -658,20 +660,65 @@ std::string rewrite_subpass_inputs(std::string_view src) {
 }
 
 std::string guard_side_effect_stmts(std::string_view src) {
-    if (src.find("imageStore") == std::string_view::npos && src.find("atomic") == std::string_view::npos) {
+    if (src.find("imageStore") == std::string_view::npos &&
+        src.find("atomic") == std::string_view::npos &&
+        src.find("imageAtomic") == std::string_view::npos) {
         return std::string(src);
     }
+    auto is_ctrl_kw = [](std::string_view id) noexcept -> bool {
+        return id == "if" || id == "else" || id == "for" || id == "while" ||
+               id == "do" || id == "switch" || id == "case" || id == "default" ||
+               id == "return" || id == "const" || id == "in" || id == "out" || id == "inout";
+    };
+    auto is_lvalue_expr = [&](std::string_view lhs) noexcept -> bool {
+        size_t pos = 0u;
+        std::string_view root_id;
+        if (!read_ident(lhs, pos, root_id) || is_ctrl_kw(root_id)) return false;
+        while (pos < lhs.size()) {
+            pos = skip_ws(lhs, pos);
+            if (pos >= lhs.size()) break;
+            if (lhs[pos] == '.') {
+                ++pos;
+                std::string_view fld;
+                if (!read_ident(lhs, pos, fld)) return false;
+            } else if (lhs[pos] == '[') {
+                size_t rb = find_matching(lhs, pos, '[', ']');
+                if (rb == std::string_view::npos || skip_ws(lhs, pos + 1u) == rb) return false;
+                pos = rb + 1u;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    };
     std::string out;
-    out.reserve(src.size() + 128u);
+    out.reserve(src.size() + 256u);
     size_t last = 0u;
+    size_t stmt_base = 0u;
+    bool stmt_has_tok = false;
+    int pdepth = 0;
+    int bdepth = 0;
     const size_t n = src.size();
     for (size_t i = 0u; i < n; ) {
         size_t sk = skip_comment_or_string(src, i);
-        if (sk != i) { i = sk; continue; }
-        if (is_ident_start(src[i])) {
+        if (sk != i) {
+            if (!stmt_has_tok) stmt_base = sk;
+            i = sk;
+            continue;
+        }
+        char ch = src[i];
+        if (is_space(ch)) { ++i; continue; }
+        if (ch == '#' && !stmt_has_tok) {
+            while (i < n && src[i] != '\n') ++i;
+            if (i < n) ++i;
+            stmt_base = i;
+            continue;
+        }
+        if (is_ident_start(ch)) {
             size_t e = i + 1u;
             while (e < n && is_ident_char(src[e])) ++e;
-            if (in_list(src.substr(i, e - i), kSideEffectFns, sizeof(kSideEffectFns) / sizeof(kSideEffectFns[0]))) {
+            std::string_view ident = src.substr(i, e - i);
+            if (in_list(ident, kSideEffectFns, sizeof(kSideEffectFns) / sizeof(kSideEffectFns[0]))) {
                 size_t p = skip_ws(src, e);
                 if (p < n && src[p] == '(') {
                     size_t rp = find_matching(src, p, '(', ')');
@@ -690,15 +737,98 @@ std::string guard_side_effect_stmts(std::string_view src) {
                                 out += " }";
                                 last = q;
                                 i = q;
+                                stmt_base = q;
+                                stmt_has_tok = false;
                                 continue;
+                            }
+                            if (pdepth == 0 && bdepth == 0 && prev > 0u && src[prev - 1u] == '=') {
+                                const size_t eq = prev - 1u;
+                                const char b2 = (eq > 0u) ? src[eq - 1u] : '\0';
+                                const bool plain_eq = (b2 != '=' && b2 != '!' && b2 != '<' && b2 != '>' &&
+                                                       b2 != '+' && b2 != '-' && b2 != '*' && b2 != '/' &&
+                                                       b2 != '%' && b2 != '&' && b2 != '|' && b2 != '^');
+                                const size_t sb = (stmt_base > last) ? stmt_base : last;
+                                if (plain_eq && eq > sb) {
+                                    size_t stmt_pos = skip_ws(src, sb);
+                                    size_t lhs_end = eq;
+                                    while (lhs_end > stmt_pos && is_space(src[lhs_end - 1u])) --lhs_end;
+                                    if (stmt_pos >= last && lhs_end > stmt_pos) {
+                                        std::string_view lhs = src.substr(stmt_pos, lhs_end - stmt_pos);
+                                        std::string_view call_stmt = src.substr(i, q - i);
+                                        // Case A: [const] [prec] Type var = fn(...);
+                                        size_t tp = 0u;
+                                        std::string_view tok;
+                                        std::string quals;
+                                        bool is_decl = false;
+                                        std::string_view ty_id, var_id;
+                                        while (read_ident(lhs, tp, tok)) {
+                                            if (tok == "const") continue;
+                                            if (tok == "highp" || tok == "mediump" || tok == "lowp") {
+                                                quals.append(tok);
+                                                quals.push_back(' ');
+                                                continue;
+                                            }
+                                            ty_id = tok;
+                                            if (!is_ctrl_kw(ty_id) && read_ident(lhs, tp, var_id) &&
+                                                !is_ctrl_kw(var_id) && skip_ws(lhs, tp) == lhs.size()) {
+                                                is_decl = true;
+                                            }
+                                            break;
+                                        }
+                                        if (is_decl) {
+                                            out.append(src.data() + last, stmt_pos - last);
+                                            out += quals;
+                                            out.append(ty_id);
+                                            out.push_back(' ');
+                                            out.append(var_id);
+                                            out += " = ";
+                                            out.append(ty_id);
+                                            out += "(0); if (!sm_gl_HelperInvocation) { ";
+                                            out.append(var_id);
+                                            out += " = ";
+                                            out.append(call_stmt);
+                                            out += " }";
+                                            last = q;
+                                            i = q;
+                                            stmt_base = q;
+                                            stmt_has_tok = false;
+                                            continue;
+                                        }
+                                        // Case B: lvalue = fn(...);
+                                        if (is_lvalue_expr(lhs)) {
+                                            out.append(src.data() + last, stmt_pos - last);
+                                            out += "if (!sm_gl_HelperInvocation) { ";
+                                            out.append(lhs);
+                                            out += " = ";
+                                            out.append(call_stmt);
+                                            out += " }";
+                                            last = q;
+                                            i = q;
+                                            stmt_base = q;
+                                            stmt_has_tok = false;
+                                            continue;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
+            if (!stmt_has_tok && ident == "else") stmt_base = e;
+            else stmt_has_tok = true;
             i = e;
             continue;
         }
+        if (ch == '(') { ++pdepth; stmt_has_tok = true; }
+        else if (ch == ')') {
+            if (pdepth > 0) --pdepth;
+            if (pdepth == 0 && bdepth == 0) { stmt_base = i + 1u; stmt_has_tok = false; }
+        } else if (ch == '[') { ++bdepth; stmt_has_tok = true; }
+        else if (ch == ']') { if (bdepth > 0) --bdepth; stmt_has_tok = true; }
+        else if (ch == ';' || ch == '{' || ch == '}') { stmt_base = i + 1u; stmt_has_tok = false; pdepth = 0; bdepth = 0; }
+        else if (ch == ':' && pdepth == 0 && bdepth == 0) { stmt_base = i + 1u; stmt_has_tok = false; }
+        else { stmt_has_tok = true; }
         ++i;
     }
     out.append(src.data() + last, n - last);

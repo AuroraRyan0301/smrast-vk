@@ -737,7 +737,17 @@ eff_sf.depthFailOp == VK_STENCIL_OP_KEEP && eff_sb.depthFailOp == VK_STENCIL_OP_
                                   !fused_quad && !stencil_only_fine && !occ_active && has_m4_fs &&
                                   pipe->fs_has_discard && !s_equal_disc_1lay &&
                                   (is_indirect || use_emit || gs_bypass_layer || total_tris > 1u));
-    use_mode4 = (want_blend_m4 || want_depth_m4 || want_stipple_m4 || want_discard_m4);
+    // Route non-EQUAL-prepass FS side-effect draws (e.g. Nanite attachmentless imageAtomicMax) to Mode 4
+    // so every covering triangle executes its side effects in order instead of only the last VisBuf winner.
+    const bool s_se_equal_img_ok = (!ref_mode_forced && !sm_config().no_se_equal_batch && s_equal_disc_1lay &&
+                                    pipe->fs_sem.has_early_fragment_tests && !pipe->fs_sem.has_fragment_interlock &&
+                                    !pipe->fs_sem.has_storage_buffer_write && !pipe->fs_sem.has_atomic_ops &&
+                                    !pipe->fs_has_discard && !pipe->fs_writes_depth);
+    const bool want_se_m4 = (!want_blend_m4 && !want_depth_m4 && !want_stipple_m4 && !want_discard_m4 &&
+                             !fused_quad && !stencil_only_fine && !occ_active && has_m4_fs &&
+                             pipe->fs_sem.has_side_effects() && !s_se_equal_img_ok && !poly_non_fill &&
+                             (is_indirect || use_emit || gs_bypass_layer || total_tris > 1u));
+    use_mode4 = (want_blend_m4 || want_depth_m4 || want_stipple_m4 || want_discard_m4 || want_se_m4);
     if (use_mode4) direct_2d = false;
     can_compact_stn = early_stn && !direct_2d && !occ_active && !use_mode4 &&
 ((uint64_t)2u * (uint64_t)tx * (uint64_t)ty <= (uint64_t)S_init.cap_active_tiles);

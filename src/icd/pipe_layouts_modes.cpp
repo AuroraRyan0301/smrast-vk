@@ -466,7 +466,8 @@ bool sm_pipe_may_use_m4(const SmPipeline* sp) {
     if (!sp) return false;
     if (sp->fs_writes_depth || sp->fs_has_discard || sp->line_stipple_enable || sp->logic_op_enable ||
         sp->fs_hints_copy.has_wave_a2_m4 || sp->fs_hints_copy.has_vrs || sp->fs_hints_copy.has_adv_blend ||
-        sp->fs_sem.has_fragment_interlock || sp->fs_sem.has_post_depth_coverage) return true;
+        sp->fs_sem.has_fragment_interlock || sp->fs_sem.has_post_depth_coverage ||
+        sp->fs_sem.has_side_effects()) return true;
     if ((sp->dyn_state_mask & (1u << 22u)) != 0u) return true;
     if ((sp->dyn_state_mask2 & ((1u << 5u) | (1u << 6u) | (1u << 9u))) != 0u) return true;
     for (uint32_t b = 0; b < SM_MAX_MRT; ++b) if (sp->blend_enable[b]) return true;
