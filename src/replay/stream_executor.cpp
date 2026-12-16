@@ -121,7 +121,7 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
         if (!device_lost && mq_present_fences[cur_slot] && !mq_present_inflight[cur_slot] && !has_cross_frame_pending) {
             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
             VkResult sr = QueueSubmit(q_slots[0], 1, &si, mq_present_fences[cur_slot]);
-            if (sr == VK_SUCCESS) { mq_present_inflight[cur_slot] = true; for (int _l = 0; _l < 3; ++_l) mq_present_lane_val[cur_slot][_l] = lane_done_val[_l]; mq_present_upload_val[cur_slot] = upload_sem_val; }
+            if (sr == VK_SUCCESS) { mq_present_inflight[cur_slot] = true; for (int _l = 0; _l < 3; ++_l) mq_present_lane_val[cur_slot][_l] = lane_done_val[_l]; mq_present_upload_val[cur_slot] = upload_sem_val; mq_present_rb_val[cur_slot] = tap_rb_sem_val; }
             else if (sr == VK_ERROR_DEVICE_LOST) device_lost = true;
         }
         const char* env_sync_frame = getenv("SMRAST_MQ_SYNC_FRAME");
@@ -130,7 +130,7 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
             stat_drain_frame++;
             retire_slot(cur_slot);
         } else {
-            for (uint8_t l = 0; l < 4u; ++l) reap_mq_slot(l);
+            for (uint8_t l = 0; l < 5u; ++l) reap_mq_slot(l);
         }
     } else {
         // Normal legacy v4.0 single-queue frame: submit remaining CBs with this slot's fence;

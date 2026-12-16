@@ -214,7 +214,7 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
                 }
             }
             if (qf_idx < qfc && qfps[qf_idx].queueCount > 0) {
-                num_hw_queues = std::min<uint32_t>(qfps[qf_idx].queueCount, 4u);
+                num_hw_queues = std::min<uint32_t>(qfps[qf_idx].queueCount, caps.is_sw_icd ? 4u : 5u);
                 timestamp_valid_bits = qfps[qf_idx].timestampValidBits;
             }
         }
@@ -544,7 +544,7 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
 #endif
     }
 
-    float prios[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    float prios[5] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, qf_idx, num_hw_queues, prios};
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, GetPhysicalDeviceFeatures2 ? (void*)&f2 : nullptr, 0,
         1, &qci, 0, nullptr, (uint32_t)en_exts.size(), en_exts.empty() ? nullptr : en_exts.data(), nullptr};
@@ -719,6 +719,13 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
     }
     for (uint32_t qi = 0; qi < 4u; ++qi) {
         GetDeviceQueue(dev, qf_idx, qi % num_hw_queues, &q_slots[qi]);
+    }
+    if (num_hw_queues >= 5u && !caps.is_sw_icd) {
+        GetDeviceQueue(dev, qf_idx, 4u, &q_readback);
+        has_dedicated_rb_queue = (q_readback != VK_NULL_HANDLE && q_readback != q_slots[3]);
+    } else {
+        q_readback = q_slots[3];
+        has_dedicated_rb_queue = false;
     }
     q = q_slots[0];
     {

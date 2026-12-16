@@ -140,11 +140,19 @@ void VkReplayEngine::flush_coalesced_mq() {
                    (uint32_t)subs[i].s_infos.size(), subs[i].s_infos.empty() ? nullptr : subs[i].s_infos.data()};
     }
     auto st0 = std::chrono::steady_clock::now();
+    uint64_t new_rb_waited = last_rb_waited[lane];
+    if (tap_rb_sem && pending_render_rb_wait > new_rb_waited && pending_render_rb_wait > last_present_waited_val) {
+        subs[0].w_infos.push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, tap_rb_sem, pending_render_rb_wait, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0});
+        si2s[0].waitSemaphoreInfoCount = (uint32_t)subs[0].w_infos.size();
+        si2s[0].pWaitSemaphoreInfos = subs[0].w_infos.data();
+        new_rb_waited = pending_render_rb_wait;
+    }
     VkResult sr = QueueSubmit2(q_slots[lane], (uint32_t)si2s.size(), si2s.data(), ms.fence);
     prof_submit_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - st0).count();
     stat_batches_submitted++;
     if (sr == VK_SUCCESS) {
         last_upload_waited[lane] = new_upload_waited;
+        last_rb_waited[lane] = new_rb_waited;
         if (cand_lane_val > 0) lane_done_val[lane] = cand_lane_val;
         if (inline_had_staging && lane_done_sem[lane] && cand_lane_val > 0) {
             staging_inflight.push_back({lane_done_sem[lane], cand_lane_val, inline_staging_end});
@@ -209,6 +217,10 @@ void VkReplayEngine::submit_mq_batch(uint8_t qslot, const std::vector<SmClSemOpV
         const bool inline_pre_q0 = (lane == 0u && (has_pending_pre || sq_need_barrier) &&
                                     lane_done_val[1] == 0ull && lane_done_val[2] == 0ull &&
                                     mq_inflight[1].empty() && mq_inflight[2].empty() && mq_inflight[3].empty());
+    if (inline_pre_q0 && tap_rb_sem && pending_upload_rb_wait > pending_render_rb_wait) require_render_rb_wait(pending_upload_rb_wait);
+        if (inline_pre_q0 && tap_rb_sem && pending_upload_rb_wait > pending_render_rb_wait) {
+            require_render_rb_wait(pending_upload_rb_wait);
+        }
         const size_t pre_cnt = (inline_pre_q0 || sq_need_barrier) ? 1u : 0u;
         const size_t need_more = cb_blobs.size() + pre_cnt;
         if (coal_active && (coal_lane != lane || coal_subs.size() >= max_subs ||
@@ -397,6 +409,9 @@ void VkReplayEngine::submit_mq_batch(uint8_t qslot, const std::vector<SmClSemOpV
             w_infos.push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, upload_sem, upload_sem_val, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0});
             new_upload_waited = upload_sem_val;
         }
+        if (tap_rb_sem && pending_render_rb_wait > last_rb_waited[lane] && pending_render_rb_wait > last_present_waited_val) {
+            w_infos.push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, tap_rb_sem, pending_render_rb_wait, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0});
+        }
         if (!sq_override) {
             for (const auto& w : waits) {
                 VkSemaphore s = lookup(sems, w.sem_id);
@@ -448,6 +463,10 @@ void VkReplayEngine::submit_mq_batch(uint8_t qslot, const std::vector<SmClSemOpV
             w_stages.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
             new_upload_waited = upload_sem_val;
         }
+        if (tap_rb_sem && pending_render_rb_wait > last_rb_waited[lane] && pending_render_rb_wait > last_present_waited_val) {
+            w_sems.push_back(tap_rb_sem); w_vals.push_back(pending_render_rb_wait);
+            w_stages.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        }
         if (!sq_override) {
             for (const auto& w : waits) {
                 VkSemaphore s = lookup(sems, w.sem_id);
@@ -494,6 +513,7 @@ void VkReplayEngine::submit_mq_batch(uint8_t qslot, const std::vector<SmClSemOpV
         for (uint64_t id : consumed_bin_waits) bin_sem_gpu_signaled.erase(id);
         for (uint64_t id : produced_bin_sigs) bin_sem_gpu_signaled.insert(id);
         last_upload_waited[lane] = new_upload_waited;
+        if (tap_rb_sem && pending_render_rb_wait > last_rb_waited[lane]) last_rb_waited[lane] = pending_render_rb_wait;
         if (cand_lane_val > 0) lane_done_val[lane] = cand_lane_val;
         // Single-writer staging retirement: inline uploads on lane 0 retire on lane_done_sem[0] (NEVER multi-writer upload_sem!)
         if (inline_had_staging && lane_done_sem[lane] && cand_lane_val > 0) {
@@ -551,14 +571,15 @@ void VkReplayEngine::submit_mq_batch(uint8_t qslot, const std::vector<SmClSemOpV
 }
 
 void VkReplayEngine::poll_completed_present_readbacks() {
-    if (!GetSemaphoreCounterValue || !upload_sem || device_lost) return;
+    VkSemaphore rsem = readback_sem();
+    if (!GetSemaphoreCounterValue || !rsem || device_lost) return;
     bool any_pending = false;
     for (uint32_t s = 0u; s < kPresentRbSlots; ++s) {
         if (present_pending[s].pending && !present_pending[s].faulted) { any_pending = true; break; }
     }
     if (!any_pending) return;
     uint64_t cur = 0ull;
-    if (GetSemaphoreCounterValue(dev, upload_sem, &cur) != VK_SUCCESS) return;
+    if (GetSemaphoreCounterValue(dev, rsem, &cur) != VK_SUCCESS) return;
     if (cur > last_present_waited_val) last_present_waited_val = cur;
     uint32_t order[kPresentRbSlots];
     uint32_t cnt = 0u;
@@ -587,14 +608,14 @@ bool VkReplayEngine::harvest_pending_present_readback(uint32_t slot, double* opt
     PendingPresentReadback& pp = present_pending[slot];
     if (pp.faulted) return false;
     if (!pp.pending) return true;
-    if (pp.wait_sem_val > 0ull && pp.wait_sem_val > last_present_waited_val && WaitSemaphores && upload_sem) {
+    if (VkSemaphore rsem = readback_sem(); pp.wait_sem_val > 0ull && pp.wait_sem_val > last_present_waited_val && WaitSemaphores && rsem) {
         if (device_lost) {
             pp.faulted = true;
             sync_faulted = true;
             return false;
         }
         uint64_t tv = pp.wait_sem_val;
-        VkSemaphoreWaitInfo swi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &upload_sem, &tv};
+        VkSemaphoreWaitInfo swi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &rsem, &tv};
         VkResult wr = WaitSemaphores(dev, &swi, 10000000000ull);
         if (wr != VK_SUCCESS) {
             // Quarantine slot permanently: never reuse or destroy a buffer the GPU may still write (N01).
@@ -766,8 +787,9 @@ bool VkReplayEngine::dump_present_ppm(uint64_t rec_img, uint32_t w, uint32_t h, 
     }
     VkBuffer dst_buf = present_rb_ring[slot].buf;
 
+    const VkImageLayout orig_lay = get_img_layout_subres(im, 0u, 0u, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     auto record_readback = [&](VkCommandBuffer cbuf) {
-        VkImageLayout cur_lay = get_img_layout_subres(im, 0u, 0u, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        VkImageLayout cur_lay = orig_lay;
         if (cur_lay != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
             VkImageMemoryBarrier to_src{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
                 VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
@@ -791,9 +813,17 @@ bool VkReplayEngine::dump_present_ppm(uint64_t rec_img, uint32_t w, uint32_t h, 
                                0, 0, nullptr, 0, nullptr, 1, &restore);
         }
     };
-    if (seen_mq && !schedule_single_queue && WaitSemaphores && upload_sem) {
-        auto ticket = submit_mq_upload_cmd(record_readback, /*wait_all_lanes=*/true);
+    if (seen_mq && !schedule_single_queue && WaitSemaphores && readback_sem()) {
+        auto ticket = submit_mq_readback_cmd(record_readback, /*wait_all_lanes=*/true);
         if (!ticket) return false;
+        if (tap_rb_sem) {
+            auto& prev_t = present_img_rb_ticket[im];
+            if (*ticket > prev_t) prev_t = *ticket;
+            if (orig_lay != VK_IMAGE_LAYOUT_PRESENT_SRC_KHR && orig_lay != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+                require_render_rb_wait(*ticket);
+                require_upload_rb_wait(*ticket);
+            }
+        }
         last_present_fid = fid;
         last_present_sem_val = *ticket;
         PendingPresentReadback& pp = present_pending[slot];

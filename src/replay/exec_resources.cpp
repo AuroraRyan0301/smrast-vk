@@ -256,7 +256,23 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
         if (old != mems.end()) {
             bool was_mapped = (mapped_ptrs.count(id) != 0);
             mapped_ptrs.erase(id);
-            const bool defer = (!sync_mode && has_gpu_work_inflight());
+            if (__builtin_expect(pending_ind_ib_epochs > 0u, 0)) flush_pending_ind_ib_for_mem(id);
+            bool defer = (!sync_mode && has_gpu_work_inflight());
+            if (!defer && tap_rb_sem) {
+                if (taint_rb_ticket > last_present_waited_val &&
+                    wait_rb_ticket_bounded(taint_rb_ticket, "free_mem_taint") != VK_SUCCESS) {
+                    defer = true;
+                }
+                uint64_t max_pt = 0ull;
+                for (auto it = present_img_rb_ticket.begin(); it != present_img_rb_ticket.end(); ) {
+                    if (it->second <= last_present_waited_val) it = present_img_rb_ticket.erase(it);
+                    else { if (it->second > max_pt) max_pt = it->second; ++it; }
+                }
+                if (max_pt > last_present_waited_val &&
+                    wait_rb_ticket_bounded(max_pt, "free_mem_present_img") != VK_SUCCESS) {
+                    defer = true;
+                }
+            }
             auto& dd = slots[cur_slot].destroys;
             auto ait = mem_alias_bufs.find(id);
             if (ait != mem_alias_bufs.end()) {
@@ -294,11 +310,17 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
         auto& dd = slots[cur_slot].destroys;
         switch (kind) {
             case SMCL_DESTROY_BUF: {
+                if (__builtin_expect(pending_ind_ib_epochs > 0u, 0)) flush_pending_ind_ib_for_buf(oid);
                 res_versions.on_destroy_buf(oid);
                 auto it = bufs.find(oid);
                 if (it != bufs.end()) {
                     if (it->second && it->second != dummy_buf) {
-                        if (defer) dd.bufs.push_back(it->second);
+                        bool defer_buf = defer;
+                        if (!defer_buf && tap_rb_sem && taint_rb_ticket > last_present_waited_val &&
+                            wait_rb_ticket_bounded(taint_rb_ticket, "destroy_buf_taint") != VK_SUCCESS) {
+                            defer_buf = true;
+                        }
+                        if (defer_buf) dd.bufs.push_back(it->second);
                         else if (DestroyBuffer) DestroyBuffer(dev, it->second, nullptr);
                     }
                     bufs.erase(it);
@@ -313,7 +335,16 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
                 if (it != imgs.end()) {
                     erase_img_layouts(it->second);
                     if (it->second && it->second != dummy_img) {
-                        if (defer) dd.imgs.push_back(it->second);
+                        bool defer_img = defer;
+                        auto pit = present_img_rb_ticket.find(it->second);
+                        if (pit != present_img_rb_ticket.end()) {
+                            if (wait_rb_ticket_bounded(pit->second, "destroy_present_img") == VK_SUCCESS) {
+                                present_img_rb_ticket.erase(pit);
+                            } else {
+                                defer_img = true;
+                            }
+                        }
+                        if (defer_img) dd.imgs.push_back(it->second);
                         else if (DestroyImage) DestroyImage(dev, it->second, nullptr);
                     }
                     imgs.erase(it);

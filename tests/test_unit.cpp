@@ -6996,6 +6996,22 @@ TEST_CASE("smrast_caps: driver decode, SM scaling, Hopper BAR1 gate, resource pl
     CHECK_EQ(p_tight.staging_slots, 2u);
     CHECK_FALSE(p_tight.allow_dev_scratch);
 
+    // Deterministic dev_scratch hysteresis
+    bool active = false;
+    uint32_t streak = 0u;
+    sm_update_dev_scratch_hysteresis(true, 0u, active, streak);
+    CHECK_FALSE(active);
+    sm_update_dev_scratch_hysteresis(true, 3u, active, streak);
+    CHECK(active);
+    sm_update_dev_scratch_hysteresis(true, 0u, active, streak);
+    sm_update_dev_scratch_hysteresis(true, 0u, active, streak);
+    CHECK(active); // 2 clean frames < 3
+    sm_update_dev_scratch_hysteresis(true, 0u, active, streak);
+    CHECK_FALSE(active); // 3rd clean frame disables
+    sm_update_dev_scratch_hysteresis(true, 1u, active, streak);
+    CHECK(active);
+    sm_update_dev_scratch_hysteresis(false, 5u, active, streak);
+    CHECK_FALSE(active);
 }
 
 TEST_CASE("async_writer + exr_writer: unified single pool deadlock-free at N=1 and concurrent N=4") {

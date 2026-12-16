@@ -364,6 +364,7 @@ bool VkReplayEngine::init(const std::string& icd_path, uint32_t gpu_index, const
         VkSemaphoreTypeCreateInfo stci{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};
         VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &stci, 0};
         if (CreateSemaphore(dev, &sci, nullptr, &upload_sem) != VK_SUCCESS) upload_sem = VK_NULL_HANDLE;
+        if (CreateSemaphore(dev, &sci, nullptr, &tap_rb_sem) != VK_SUCCESS) tap_rb_sem = VK_NULL_HANDLE;
         for (int l = 0; l < 3; ++l) {
             if (CreateSemaphore(dev, &sci, nullptr, &lane_done_sem[l]) != VK_SUCCESS) lane_done_sem[l] = VK_NULL_HANDLE;
         }

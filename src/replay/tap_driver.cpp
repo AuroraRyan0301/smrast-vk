@@ -94,6 +94,51 @@ bool VkReplayEngine::rotate_tap_staging_slot() {
     return true;
 }
 
+bool VkReplayEngine::ensure_tap_dev_scratch(VkDeviceSize need) {
+    static const bool kNoDevScratch = (getenv("SMRAST_NO_TAP_DEV_SCRATCH") != nullptr && atoi(getenv("SMRAST_NO_TAP_DEV_SCRATCH")) != 0);
+    if (kNoDevScratch || !resource_plan.allow_dev_scratch || resource_plan.dev_scratch_slots < 2u || !CmdCopyBuffer) return false;
+    if (need == 0ull || (resource_plan.dev_scratch_cap_bytes > 0ull && need > resource_plan.dev_scratch_cap_bytes)) return false;
+    TapDevScratchSlot& sl = tap_dev_scratch[tap_dev_scratch_idx & 1u];
+    if (sl.buf != VK_NULL_HANDLE) return sl.cap >= need;
+    if (!CreateBuffer || !AllocateMemory || !BindBufferMemory || !GetBufferMemoryRequirements) return false;
+    VkDeviceSize try_sz = std::max<VkDeviceSize>(need, 128ull << 20);
+    if (resource_plan.dev_scratch_cap_bytes > 0ull) try_sz = std::min(try_sz, resource_plan.dev_scratch_cap_bytes);
+    if (try_sz < need) return false;
+    refresh_memory_budget();
+    if (caps.has_memory_budget && caps.vram_budget_bytes > 0ull) {
+        const uint64_t free_vram = (caps.vram_budget_bytes > caps.vram_usage_bytes)
+            ? (caps.vram_budget_bytes - caps.vram_usage_bytes) : 0ull;
+        constexpr uint64_t kHeadroom = 256ull << 20;
+        if (free_vram < static_cast<uint64_t>(try_sz) + kHeadroom) {
+            if (free_vram < static_cast<uint64_t>(need) + kHeadroom) return false;
+            try_sz = (need + (16ull << 20) - 1ull) & ~((16ull << 20) - 1ull);
+        }
+    }
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, try_sz,
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+    if (CreateBuffer(dev, &bci, nullptr, &buf) != VK_SUCCESS || !buf) return false;
+    VkMemoryRequirements mr{};
+    GetBufferMemoryRequirements(dev, buf, &mr);
+    uint32_t mti = find_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mti >= mem_props.memoryTypeCount) {
+        if (DestroyBuffer) DestroyBuffer(dev, buf, nullptr);
+        return false;
+    }
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mti};
+    if (AllocateMemory(dev, &mai, nullptr, &mem) != VK_SUCCESS || !mem ||
+        BindBufferMemory(dev, buf, mem, 0) != VK_SUCCESS) {
+        if (DestroyBuffer && buf) DestroyBuffer(dev, buf, nullptr);
+        if (FreeMemory && mem) FreeMemory(dev, mem, nullptr);
+        return false;
+    }
+    sl.buf = buf;
+    sl.mem = mem;
+    sl.cap = try_sz;
+    return true;
+}
+
 bool VkReplayEngine::ensure_tap_staging(VkDeviceSize need) {
     const uint32_t nslots = std::clamp<uint32_t>(active_tap_staging_slots, 1u, kTapStagingSlots);
     if (tap_staging_idx >= nslots) tap_staging_idx %= nslots;
@@ -136,40 +181,6 @@ bool VkReplayEngine::ensure_tap_staging(VkDeviceSize need) {
     }
     tap_staging_buf = sl.buf; tap_staging_mem = sl.mem; tap_staging_ptr = sl.ptr; tap_staging_cap = sl.cap;
     tap_staging_dirty = true;
-    return true;
-}
-
-bool VkReplayEngine::ensure_tap_dev_scratch(VkDeviceSize need) {
-    if (!CmdCopyBuffer || !CreateBuffer || !AllocateMemory || !BindBufferMemory || !GetBufferMemoryRequirements) return false;
-    static const bool kNoDevScratch = (getenv("SMRAST_NO_TAP_DEV_SCRATCH") != nullptr && atoi(getenv("SMRAST_NO_TAP_DEV_SCRATCH")) != 0);
-    if (kNoDevScratch) return false;
-    if (tap_dev_scratch_buf && tap_dev_scratch_cap >= need) return true;
-    if (tap_dev_scratch_buf) return false; // fixed cap to avoid invalidating earlier in-frame copy target
-    const uint32_t nslots = std::clamp<uint32_t>(active_tap_staging_slots, 1u, kTapStagingSlots);
-    const VkDeviceSize base_sz = (nslots <= 4u) ? (128ull << 20) : (160ull << 20);
-    const VkDeviceSize sz = (need <= base_sz) ? base_sz : std::max<VkDeviceSize>(need, 512ull << 20);
-    VkBuffer buf = VK_NULL_HANDLE;
-    VkDeviceMemory mem = VK_NULL_HANDLE;
-    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, sz,
-        VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_SHARING_MODE_EXCLUSIVE};
-    if (CreateBuffer(dev, &bci, nullptr, &buf) != VK_SUCCESS || !buf) return false;
-    VkMemoryRequirements mr{};
-    GetBufferMemoryRequirements(dev, buf, &mr);
-    const uint32_t mti = find_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (mti >= mem_props.memoryTypeCount) {
-        if (DestroyBuffer) DestroyBuffer(dev, buf, nullptr);
-        return false;
-    }
-    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mti};
-    if (AllocateMemory(dev, &mai, nullptr, &mem) != VK_SUCCESS || !mem ||
-        BindBufferMemory(dev, buf, mem, 0) != VK_SUCCESS) {
-        if (DestroyBuffer) DestroyBuffer(dev, buf, nullptr);
-        if (FreeMemory && mem) FreeMemory(dev, mem, nullptr);
-        return false;
-    }
-    tap_dev_scratch_buf = buf;
-    tap_dev_scratch_mem = mem;
-    tap_dev_scratch_cap = sz;
     return true;
 }
 
@@ -634,29 +645,38 @@ VkPipeline VkReplayEngine::get_or_create_id_pipe(uint64_t pipe_id, VkFormat dept
 bool VkReplayEngine::ensure_tap_inline_asset_targets(uint32_t w, uint32_t h) {
     if (w == 0 || h == 0) return false;
     if (tap_asset_img && tap_asset_draw_img && tap_asset_w == w && tap_asset_h == h) return true;
-    // N01: Never destroy tap_asset_img / tap_asset_draw_img while any TapEpoch is still in-flight or faulted!
-    auto any_epoch_busy = [&]() {
-        for (uint32_t s = 0u; s < active_tap_rb_slots; ++s) {
-            if (pending_tap_epochs[s].pending || smrast::tap::tap_epoch_is_faulted(pending_tap_epochs[s].state)) {
-                return true;
+    const auto& other_as = tap_asset_ring[(tap_asset_idx + 1u) & 1u];
+    const bool fresh_same_size = (tap_asset_img == VK_NULL_HANDLE && tap_asset_draw_img == VK_NULL_HANDLE &&
+                                  (other_as.asset_img == VK_NULL_HANDLE || (other_as.w == w && other_as.h == h)));
+    if (!fresh_same_size) {
+        // N01: Never destroy tap_asset_img / tap_asset_draw_img while any TapEpoch is still in-flight or faulted!
+        auto any_epoch_busy = [&]() {
+            for (uint32_t s = 0u; s < active_tap_rb_slots; ++s) {
+                if (pending_tap_epochs[s].pending || smrast::tap::tap_epoch_is_faulted(pending_tap_epochs[s].state)) {
+                    return true;
+                }
             }
+            return false;
+        };
+        if (any_epoch_busy()) {
+            if (!flush_all_pending_tap_epochs()) return false;
+            if (any_epoch_busy()) return false;
         }
-        return false;
-    };
-    if (any_epoch_busy()) {
-        if (!flush_all_pending_tap_epochs()) return false;
-        if (any_epoch_busy()) return false;
+        auto defer_pair = [&](VkImage& img, VkDeviceMemory& mem, VkImageView& view) {
+            auto& dd = slots[cur_slot].destroys;
+            if (view) { dd.iviews.push_back(view); view = VK_NULL_HANDLE; }
+            if (img) { dd.imgs.push_back(img); img = VK_NULL_HANDLE; }
+            if (mem) { dd.mems.push_back({mem, false}); mem = VK_NULL_HANDLE; }
+        };
+        for (uint32_t si = 0u; si < 2u; ++si) {
+            defer_pair(tap_asset_ring[si].asset_img, tap_asset_ring[si].asset_mem, tap_asset_ring[si].asset_view);
+            defer_pair(tap_asset_ring[si].draw_img, tap_asset_ring[si].draw_mem, tap_asset_ring[si].draw_view);
+            tap_asset_ring[si].w = 0u; tap_asset_ring[si].h = 0u; tap_asset_ring[si].last_rb_ticket = 0ull;
+        }
+        tap_asset_img = VK_NULL_HANDLE; tap_asset_mem = VK_NULL_HANDLE; tap_asset_view = VK_NULL_HANDLE;
+        tap_asset_draw_img = VK_NULL_HANDLE; tap_asset_draw_mem = VK_NULL_HANDLE; tap_asset_draw_view = VK_NULL_HANDLE;
+        tap_asset_w = 0; tap_asset_h = 0;
     }
-    // Defer destruction of prior Asset-MRT targets so an unsubmitted or still-retiring CB cannot UAF them.
-    auto defer_pair = [&](VkImage& img, VkDeviceMemory& mem, VkImageView& view) {
-        auto& dd = slots[cur_slot].destroys;
-        if (view) { dd.iviews.push_back(view); view = VK_NULL_HANDLE; }
-        if (img) { dd.imgs.push_back(img); img = VK_NULL_HANDLE; }
-        if (mem) { dd.mems.push_back({mem, false}); mem = VK_NULL_HANDLE; }
-    };
-    defer_pair(tap_asset_img, tap_asset_mem, tap_asset_view);
-    defer_pair(tap_asset_draw_img, tap_asset_draw_mem, tap_asset_draw_view);
-    tap_asset_w = 0; tap_asset_h = 0;
     auto make_target = [&](VkFormat fmt, VkImage& img, VkDeviceMemory& mem, VkImageView& view) -> bool {
         VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         ici.imageType = VK_IMAGE_TYPE_2D;
@@ -682,6 +702,12 @@ bool VkReplayEngine::ensure_tap_inline_asset_targets(uint32_t w, uint32_t h) {
     if (!make_target(VK_FORMAT_R32G32B32A32_UINT, tap_asset_img, tap_asset_mem, tap_asset_view)) return false;
     if (!make_target(VK_FORMAT_R8G8B8A8_UNORM, tap_asset_draw_img, tap_asset_draw_mem, tap_asset_draw_view)) return false;
     tap_asset_w = w; tap_asset_h = h;
+    {
+        auto& as = tap_asset_ring[tap_asset_idx & 1u];
+        as.asset_img = tap_asset_img; as.asset_mem = tap_asset_mem; as.asset_view = tap_asset_view;
+        as.draw_img = tap_asset_draw_img; as.draw_mem = tap_asset_draw_mem; as.draw_view = tap_asset_draw_view;
+        as.w = w; as.h = h; as.last_rb_ticket = 0ull;
+    }
     return true;
 }
 
@@ -1152,13 +1178,22 @@ void VkReplayEngine::tap_record_img_copies(VkCommandBuffer cb, const TapImgCopyR
                 }
             }
         }
-        if (!reuse_buf) {
-            if (!ensure_tap_staging(off + bytes) || off + bytes > tap_staging_cap) continue;
-            tap_frame.staging_cursor = off + bytes;
-        } else {
+        bool use_dev = false;
+        if (reuse_buf) {
             any_waw = true;
+            tap_frame.overwrite_count++;
+            tap_frame.overwrite_bytes += bytes;
+            use_dev = tap_frame.copies[reuse_idx].in_dev_scratch;
+            if (use_dev && tap_dev_scratch[tap_dev_scratch_idx & 1u].buf == VK_NULL_HANDLE) continue;
+        } else {
+            if (r.overwrite_gbuf_slot && tap_dev_scratch_active && ensure_tap_dev_scratch(off + bytes)) {
+                use_dev = true;
+            } else {
+                if (!ensure_tap_staging(off + bytes) || off + bytes > tap_staging_cap) continue;
+            }
+            tap_frame.staging_cursor = off + bytes;
         }
-        const bool use_dev = r.overwrite_gbuf_slot && ensure_tap_dev_scratch(off + bytes);
+        if (use_dev) tap_frame.has_dev_scratch_copies = true;
         Prepared& p = items[n++];
         p.req = r; p.im = im; p.base_mip = vm.base_mip; p.base_layer = vm.base_layer;
         p.w = w; p.h = h; p.bpp = bpp; p.fmt = fmt; p.bytes = bytes; p.off = off;
@@ -1234,7 +1269,7 @@ void VkReplayEngine::tap_record_img_copies(VkCommandBuffer cb, const TapImgCopyR
         reg.bufferOffset = p.off;
         reg.imageSubresource = {p.cpy_asp, p.base_mip, p.base_layer, 1u};
         reg.imageExtent = {p.w, p.h, 1u};
-        VkBuffer dst_buf = p.use_dev ? tap_dev_scratch_buf : tap_staging_buf;
+        VkBuffer dst_buf = p.use_dev ? tap_dev_scratch[tap_dev_scratch_idx & 1u].buf : tap_staging_buf;
         CmdCopyImageToBuffer(cb, p.im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_buf, 1, &reg);
     }
     if (nb > 0u) {
@@ -1616,7 +1651,8 @@ void VkReplayEngine::tap_on_rp_end(VkCommandBuffer cb) {
 void VkReplayEngine::poll_completed_tap_epochs() {
     const uint64_t rns = prof_tap_resolve_ns.exchange(0ull, std::memory_order_relaxed);
     if (rns > 0ull) prof_tap_resolve_ms += static_cast<double>(rns) * 1e-6;
-    if (!GetSemaphoreCounterValue || !upload_sem || device_lost) return;
+    VkSemaphore rsem = readback_sem();
+    if (!GetSemaphoreCounterValue || !rsem || device_lost) return;
     bool any_pending = false;
     for (uint32_t s = 0u; s < active_tap_rb_slots; ++s) {
         if (pending_tap_epochs[s].pending && !smrast::tap::tap_epoch_is_faulted(pending_tap_epochs[s].state)) {
@@ -1626,7 +1662,7 @@ void VkReplayEngine::poll_completed_tap_epochs() {
     }
     if (!any_pending) return;
     uint64_t cur = 0ull;
-    if (GetSemaphoreCounterValue(dev, upload_sem, &cur) != VK_SUCCESS) return;
+    if (GetSemaphoreCounterValue(dev, rsem, &cur) != VK_SUCCESS) return;
     if (cur > last_present_waited_val) last_present_waited_val = cur;
     uint32_t order[kTapRbSlots];
     uint32_t cnt = 0u;
@@ -1660,7 +1696,7 @@ bool VkReplayEngine::harvest_pending_tap_epoch(uint32_t slot, bool async_offload
     const uint8_t* slot_ptr = rb_ring[slot].ptr;
     for (int stage = 0; stage < 2; ++stage) {
         // Wait for GPU completion BEFORE clearing pending or touching slot memory (N01).
-        if (ep.wait_sem_val > 0ull && WaitSemaphores && upload_sem && ep.wait_sem_val > last_present_waited_val) {
+        if (VkSemaphore rsem = readback_sem(); ep.wait_sem_val > 0ull && WaitSemaphores && rsem && ep.wait_sem_val > last_present_waited_val) {
             if (device_lost) {
                 if (!ep.pending_ind_ib_bufs.empty() || !ep.pending_ind_ib_mems.empty()) { ep.pending_ind_ib_bufs.clear(); ep.pending_ind_ib_mems.clear(); if (pending_ind_ib_epochs > 0u) pending_ind_ib_epochs--; }
                 ep.state = smrast::tap::TapEpochState::FaultedLeaked;
@@ -1668,7 +1704,7 @@ bool VkReplayEngine::harvest_pending_tap_epoch(uint32_t slot, bool async_offload
                 return false;
             }
             const auto hwt0 = std::chrono::steady_clock::now();
-            VkSemaphoreWaitInfo swi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &upload_sem, &ep.wait_sem_val};
+            VkSemaphoreWaitInfo swi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &rsem, &ep.wait_sem_val};
             VkResult wr = WaitSemaphores(dev, &swi, 30000000000ull);
             prof_tap_harvest_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - hwt0).count();
             if (wr != VK_SUCCESS) {
@@ -1794,10 +1830,10 @@ bool VkReplayEngine::harvest_pending_tap_epoch(uint32_t slot, bool async_offload
             ep.pending_ind_ib.clear();
             if (!ep.pending_ind_ib_bufs.empty() || !ep.pending_ind_ib_mems.empty()) { ep.pending_ind_ib_bufs.clear(); ep.pending_ind_ib_mems.clear(); if (pending_ind_ib_epochs > 0u) pending_ind_ib_epochs--; }
             if (!new_misses.empty() && aux_off > 0ull && CmdCopyBuffer &&
-                seen_mq && !schedule_single_queue && WaitSemaphores && upload_sem &&
+                seen_mq && !schedule_single_queue && WaitSemaphores && readback_sem() &&
                 ensure_slot_buf(tap_ib_miss_ring[slot], aux_off)) {
                 VkBuffer aux_dst = tap_ib_miss_ring[slot].buf;
-                auto ticket = submit_mq_upload_cmd([&](VkCommandBuffer cbuf) {
+                auto ticket = submit_mq_readback_cmd([&](VkCommandBuffer cbuf) {
                     for (const auto& mc : new_misses) {
                         const VkDeviceSize esz = mc.key.idx_type ? 4ull : 2ull;
                         VkBufferCopy bcs[2]{};
@@ -1813,6 +1849,10 @@ bool VkReplayEngine::harvest_pending_tap_epoch(uint32_t slot, bool async_offload
                     }
                 }, /*wait_all_lanes=*/false);
                 if (ticket) {
+                    if (tap_rb_sem) {
+                        require_upload_rb_wait(*ticket);
+                        require_render_rb_wait(*ticket);
+                    }
                     ep.ib_miss_copies = std::move(new_misses);
                     ep.ib_miss_from_aux = true;
                     ep.wait_sem_val = *ticket;
@@ -2144,6 +2184,7 @@ void VkReplayEngine::tap_begin_frame(uint64_t fid, bool want_tap) {
     // Non-draining TapEpoch boundary (P0-07):
     // On multi-queue traces, NEVER call drain_all_gpu() (which blocks on cross-frame async-compute queues);
     // flush pending uploads and wait ONLY on already-resolved lanes if a previous Tap frame touched staging.
+    if (coal_active) flush_coalesced_mq();
     poll_completed_tap_epochs();
     poll_completed_tap_staging();
     poll_completed_present_readbacks();
@@ -2156,6 +2197,27 @@ void VkReplayEngine::tap_begin_frame(uint64_t fid, bool want_tap) {
         if (tap_frame.active && !rotated_staging) (void)wait_resolved_mq_lanes();
     } else {
         drain_all_gpu(DrainReason::TapBoundary);
+    }
+    if (tap_dev_scratch_active && resource_plan.dev_scratch_slots >= 2u) {
+        tap_dev_scratch_idx = (tap_dev_scratch_idx + 1u) & 1u;
+        const uint64_t ds_tkt = tap_dev_scratch[tap_dev_scratch_idx].last_rb_ticket;
+        if (ds_tkt > 0ull) require_render_rb_wait(ds_tkt);
+    }
+    if (tap_cfg.asset_mrt_enabled) {
+        if (resource_plan.allow_double_asset_rt && tap_asset_ring[0].asset_img != VK_NULL_HANDLE) {
+            tap_asset_idx = (tap_asset_idx + 1u) & 1u;
+            const auto& as = tap_asset_ring[tap_asset_idx];
+            tap_asset_img = as.asset_img; tap_asset_mem = as.asset_mem; tap_asset_view = as.asset_view;
+            tap_asset_draw_img = as.draw_img; tap_asset_draw_mem = as.draw_mem; tap_asset_draw_view = as.draw_view;
+            tap_asset_w = as.w; tap_asset_h = as.h;
+        }
+        const uint64_t atkt = tap_asset_ring[tap_asset_idx & 1u].last_rb_ticket;
+        if (atkt > 0ull) require_render_rb_wait(atkt);
+        if (taint_rb_ticket > 0ull) {
+            require_render_rb_wait(taint_rb_ticket);
+            require_upload_rb_wait(taint_rb_ticket);
+            taint_rb_ticket = 0ull;
+        }
     }
     tap_frame.reset_frame(fid);
     if (tap_cfg.asset_mrt_enabled) taint_begin_frame();
@@ -2235,7 +2297,8 @@ bool VkReplayEngine::tap_convert_depth_to_f32(const uint8_t* src, size_t bytes, 
 }
 
 void VkReplayEngine::poll_completed_tap_staging() {
-    if (!GetSemaphoreCounterValue || !upload_sem || device_lost) return;
+    VkSemaphore rsem = readback_sem();
+    if (!GetSemaphoreCounterValue || !rsem || device_lost) return;
     const uint32_t nstg = std::clamp<uint32_t>(active_tap_staging_slots, 1u, kTapStagingSlots);
     bool any_pending = false;
     for (uint32_t s = 0u; s < nstg; ++s) {
@@ -2243,7 +2306,7 @@ void VkReplayEngine::poll_completed_tap_staging() {
     }
     if (!any_pending) return;
     uint64_t cur = 0ull;
-    if (GetSemaphoreCounterValue(dev, upload_sem, &cur) != VK_SUCCESS) return;
+    if (GetSemaphoreCounterValue(dev, rsem, &cur) != VK_SUCCESS) return;
     if (cur > last_present_waited_val) last_present_waited_val = cur;
     uint32_t order[kTapStagingSlots];
     uint32_t cnt = 0u;
@@ -2272,14 +2335,14 @@ bool VkReplayEngine::harvest_pending_tap_staging(uint32_t slot) {
     PendingTapStaging& ps = tap_staging_pending[slot];
     if (ps.faulted) return false;
     if (!ps.pending) return true;
-    if (ps.wait_sem_val > 0ull && WaitSemaphores && upload_sem && ps.wait_sem_val > last_present_waited_val) {
+    if (VkSemaphore rsem = readback_sem(); ps.wait_sem_val > 0ull && WaitSemaphores && rsem && ps.wait_sem_val > last_present_waited_val) {
         if (device_lost) {
             ps.faulted = true;
             sync_faulted = true;
             return false;
         }
         uint64_t tv = ps.wait_sem_val;
-        VkSemaphoreWaitInfo swi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &upload_sem, &tv};
+        VkSemaphoreWaitInfo swi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &rsem, &tv};
         VkResult wr = WaitSemaphores(dev, &swi, 10000000000ull);
         if (wr != VK_SUCCESS) {
             // Quarantine staging slot permanently: never reuse/destroy a buffer the GPU may still write (N01).
@@ -3069,7 +3132,8 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
     // wait on the main thread ONLY when launching dependent ID/Hide/7MRT passes, reading ind_ib_copies,
     // or when no present timeline ticket exists to track tap_frame.copies asynchronously.
     bool frame_gpu_done = (!seen_mq || schedule_single_queue);
-    const bool mq_async_ok = (seen_mq && !schedule_single_queue && WaitSemaphores != nullptr && upload_sem != VK_NULL_HANDLE);
+    VkSemaphore rsem_ff = readback_sem();
+    const bool mq_async_ok = (seen_mq && !schedule_single_queue && WaitSemaphores != nullptr && rsem_ff != VK_NULL_HANDLE);
     const bool have_present_ticket = (mq_async_ok && last_present_fid == fid && last_present_sem_val > 0ull);
     const bool has_skip_filters = !tap_cfg.skip_draws.empty() || !tap_cfg.skip_fs.empty() || !tap_cfg.skip_vs.empty() ||
                                   !tap_cfg.skip_vb0.empty() || !tap_cfg.skip_ib.empty() || !tap_cfg.skip_ind.empty() ||
@@ -3114,10 +3178,8 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
                     off = prev.staging_off;
                 }
             }
-            if (!reuse_buf) {
-                if (!ensure_tap_staging(off + cbytes) || off + cbytes > tap_staging_cap) continue;
-                tap_frame.staging_cursor = off + cbytes;
-            }
+            if (!ensure_tap_staging(off + cbytes) || off + cbytes > tap_staging_cap) continue;
+            if (!reuse_buf) tap_frame.staging_cursor = off + cbytes;
             VkImageLayout lay = get_img_layout_subres(im, vm.base_mip, vm.base_layer, dg.req.cur_lay);
             if (lay == VK_IMAGE_LAYOUT_UNDEFINED) {
                 lay = dg.req.is_depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -3180,7 +3242,7 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
             if (have_present_ticket) {
                 if (last_present_sem_val > last_present_waited_val) {
                     uint64_t tv = last_present_sem_val;
-                    VkSemaphoreWaitInfo swi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &upload_sem, &tv};
+                    VkSemaphoreWaitInfo swi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &rsem_ff, &tv};
                     VkResult wr = WaitSemaphores(dev, &swi, 10000000000ull);
                     if (wr != VK_SUCCESS) {
                         sync_faulted = true;
@@ -3220,7 +3282,7 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
     // 2. Write Pass-1 staged GBuffer & Pre-UI planes (.bin + optional .ppm preview) directly from tap_staging_ring
     // via AsyncTapWriter workers (zero main-thread memcpy; GPU-gated asynchronously via PendingTapStaging).
     bool inline_id_handled_async = false;
-    if (tap_staging_ptr && (!tap_frame.copies.empty() || async_inline_id)) {
+    if ((tap_staging_ptr || any_dev_scratch_copy || tap_frame.has_dev_scratch_copies) && (!tap_frame.copies.empty() || async_inline_id)) {
         struct GbufRpSummary { uint32_t w = 0u, h = 0u, color_cnt = 0u; uint32_t fmts[SM_REPLAY_TAP_MAX_MRT]{}; };
         std::unordered_map<uint32_t, GbufRpSummary> gbuf_rp_info;
         for (const auto& cr : tap_frame.copies) {
@@ -3348,20 +3410,35 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
             ps.inline_id_h = tap_frame.inline_draw_only_h;
             ps.inline_id_off = async_inline_id_off;
         }
+        auto& dss = tap_dev_scratch[tap_dev_scratch_idx & 1u];
         std::vector<VkBufferCopy> dev_copies;
-        if (any_dev_scratch_copy && tap_dev_scratch_buf && CmdCopyBuffer) {
-            dev_copies.reserve(ps.copies.size() + 1u);
-            auto add_dev_copy = [&](const TapCopyRec& cr) {
-                if (!cr.in_dev_scratch || cr.bytes == 0ull) return;
-                for (const auto& ex : dev_copies) {
-                    if (ex.srcOffset == cr.staging_off && ex.size == cr.bytes) return;
-                }
-                dev_copies.push_back({cr.staging_off, cr.staging_off, cr.bytes});
-            };
-            for (const auto& cr : ps.copies) add_dev_copy(cr);
-            if (ps.has_normal_copy) add_dev_copy(ps.normal_copy);
+        uint64_t max_dev_end = 0ull;
+        bool ds_copy_ok = true;
+        if ((any_dev_scratch_copy || tap_frame.has_dev_scratch_copies)) {
+            stat_tap_dev_scratch_frames++;
+            stat_tap_dev_scratch_overwrites += tap_frame.overwrite_count;
+            if (dss.buf && CmdCopyBuffer) {
+                dev_copies.reserve(ps.copies.size() + 1u);
+                auto add_dev_copy = [&](const TapCopyRec& cr) {
+                    if (!cr.in_dev_scratch || cr.bytes == 0ull) return;
+                    for (const auto& ex : dev_copies) {
+                        if (ex.srcOffset == cr.staging_off && ex.size == cr.bytes) return;
+                    }
+                    dev_copies.push_back({cr.staging_off, cr.staging_off, cr.bytes});
+                    if (cr.staging_off + cr.bytes > max_dev_end) max_dev_end = cr.staging_off + cr.bytes;
+                };
+                for (const auto& cr : ps.copies) add_dev_copy(cr);
+                if (ps.has_normal_copy) add_dev_copy(ps.normal_copy);
+            }
         }
-        const bool need_stg_xfer = (!dev_copies.empty() || !direct_gbuf_xfers.empty() || async_inline_id);
+        if (!dev_copies.empty() && (!ensure_tap_staging(max_dev_end) || max_dev_end > tap_staging_cap)) {
+            ds_copy_ok = false;
+            ps.faulted = true;
+            sync_faulted = true;
+            fprintf(stderr, "[replay] ERROR: tap_dev_scratch flush ensure_tap_staging(%llu) failed (fid=%llu)\n",
+                    (unsigned long long)max_dev_end, (unsigned long long)fid);
+        }
+        const bool need_stg_xfer = ds_copy_ok && (!dev_copies.empty() || !direct_gbuf_xfers.empty() || async_inline_id);
         if (need_stg_xfer) {
             VkBuffer dst_stg = tap_staging_buf;
             const bool id_written = tap_frame.inline_draw_cleared;
@@ -3373,7 +3450,7 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
                         VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
                     CmdPipelineBarrier(cbuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                        0, 1u, &bmb, 0, nullptr, 0, nullptr);
-                    CmdCopyBuffer(cbuf, tap_dev_scratch_buf, dst_stg, (uint32_t)dev_copies.size(), dev_copies.data());
+                    CmdCopyBuffer(cbuf, dss.buf, dst_stg, (uint32_t)dev_copies.size(), dev_copies.data());
                 }
                 if (!direct_gbuf_xfers.empty()) {
                     VkImageMemoryBarrier pre[SM_REPLAY_TAP_MAX_MRT + 1u]{};
@@ -3434,9 +3511,27 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
             const bool must_sync_stg = (!mq_async_ok || tap_cfg.auto_roi_enabled || tap_cfg.dual_hide_enabled ||
                                         (tap_cfg.id_pass_enabled && !async_inline_id));
             if (mq_async_ok && !must_sync_stg) {
-                auto ticket = submit_mq_upload_cmd(record_stg_xfer, /*wait_all_lanes=*/true);
+                auto ticket = submit_mq_readback_cmd(record_stg_xfer, /*wait_all_lanes=*/!frame_gpu_done);
                 if (ticket) {
                     ps.wait_sem_val = *ticket;
+                    if (!dev_copies.empty()) dss.last_rb_ticket = *ticket;
+                    if (tap_rb_sem && (!direct_gbuf_xfers.empty() || async_inline_id)) {
+                        require_render_rb_wait(*ticket);
+                        bool need_up_w = false;
+                        for (const auto& dx : direct_gbuf_xfers) {
+                            auto& prev_t = present_img_rb_ticket[dx.im];
+                            if (*ticket > prev_t) prev_t = *ticket;
+                            if (dx.eff_lay != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+                                dx.eff_lay != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL &&
+                                dx.eff_lay != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL &&
+                                dx.eff_lay != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+                                dx.eff_lay != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
+                                dx.eff_lay != VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
+                                need_up_w = true;
+                            }
+                        }
+                        if (need_up_w) require_upload_rb_wait(*ticket);
+                    }
                     if (async_inline_id) {
                         inline_id_handled_async = true;
                         tap_id_w = id_w; tap_id_h = id_h;
@@ -3464,12 +3559,16 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
                 }
             }
         }
+        sm_update_dev_scratch_hysteresis(resource_plan.allow_dev_scratch, tap_frame.overwrite_count,
+                                         tap_dev_scratch_active, tap_dev_scratch_idle_streak);
         tap_staging_dirty = true;
-        tap_staging_gpu_unwaited = (ps.pending && ps.wait_sem_val > last_present_waited_val);
-        if (ps.pending && ps.wait_sem_val <= last_present_waited_val) {
-            (void)harvest_pending_tap_staging(stg_slot);
-        } else {
-            poll_completed_tap_staging();
+        if (ds_copy_ok) {
+            tap_staging_gpu_unwaited = (ps.pending && ps.wait_sem_val > last_present_waited_val);
+            if (ps.pending && ps.wait_sem_val <= last_present_waited_val) {
+                (void)harvest_pending_tap_staging(stg_slot);
+            } else {
+                poll_completed_tap_staging();
+            }
         }
     } else if (tap_staging_dirty) {
         tap_staging_gpu_unwaited = !frame_gpu_done;
@@ -3741,10 +3840,18 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
             }
             tap_last_submit_slot = static_cast<int32_t>(sub_slot);
 
-            if (seen_mq && !schedule_single_queue && WaitSemaphores && upload_sem) {
-                auto ticket = submit_mq_upload_cmd(record_asset_rb, /*wait_all_lanes=*/true);
+            if (seen_mq && !schedule_single_queue && WaitSemaphores && rsem_ff) {
+                auto ticket = submit_mq_readback_cmd(record_asset_rb, /*wait_all_lanes=*/true);
                 if (ticket) {
                     ep.wait_sem_val = *ticket;
+                    if (tap_rb_sem) {
+                        tap_asset_ring[tap_asset_idx & 1u].last_rb_ticket = *ticket;
+                        if (!rt_copies.empty()) taint_rb_ticket = *ticket;
+                        if (!ep.ib_miss_copies.empty() || !ep.pending_ind_ib_bufs.empty() || !ind_ib_snap_copies.empty()) {
+                            require_upload_rb_wait(*ticket);
+                            require_render_rb_wait(*ticket);
+                        }
+                    }
                     ep.pending = true;
                     if (!ep.pending_ind_ib_bufs.empty() || !ep.pending_ind_ib_mems.empty()) pending_ind_ib_epochs++;
                     if (!ind_ib_rb_copies.empty() && tap_staging_idx < kTapStagingSlots) {

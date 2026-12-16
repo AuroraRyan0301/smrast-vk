@@ -518,7 +518,7 @@ while (!pending_v2_order.empty() && pending_v2_commits.find(pending_v2_order.fro
                 if (!device_lost && mq_present_fences[cur_slot] && !mq_present_inflight[cur_slot] && !has_cf_pending) {
                     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
                     VkResult sr = QueueSubmit(q_slots[0], 1, &si, mq_present_fences[cur_slot]);
-                    if (sr == VK_SUCCESS) { mq_present_inflight[cur_slot] = true; for (int _l = 0; _l < 3; ++_l) mq_present_lane_val[cur_slot][_l] = lane_done_val[_l]; mq_present_upload_val[cur_slot] = upload_sem_val; }
+                    if (sr == VK_SUCCESS) { mq_present_inflight[cur_slot] = true; for (int _l = 0; _l < 3; ++_l) mq_present_lane_val[cur_slot][_l] = lane_done_val[_l]; mq_present_upload_val[cur_slot] = upload_sem_val; mq_present_rb_val[cur_slot] = tap_rb_sem_val; }
                     else if (sr == VK_ERROR_DEVICE_LOST) device_lost = true;
                 }
             }

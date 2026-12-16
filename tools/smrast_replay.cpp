@@ -735,6 +735,10 @@ int main(int argc, char** argv) {
                 fprintf(jf, "  \"mem_budget_mb\": %llu,\n", (unsigned long long)(eng.resource_plan.mem_budget_bytes >> 20));
                 fprintf(jf, "  \"rb_slots\": %u,\n", eng.active_tap_rb_slots);
                 fprintf(jf, "  \"staging_slots\": %u,\n", eng.active_tap_staging_slots);
+                fprintf(jf, "  \"dedicated_rb_queue\": %s,\n", eng.has_dedicated_rb_queue ? "true" : "false");
+                fprintf(jf, "  \"dev_scratch_active\": %s,\n", eng.tap_dev_scratch_active ? "true" : "false");
+                fprintf(jf, "  \"dev_scratch_frames\": %llu,\n", (unsigned long long)eng.stat_tap_dev_scratch_frames);
+                fprintf(jf, "  \"dev_scratch_overwrites\": %llu,\n", (unsigned long long)eng.stat_tap_dev_scratch_overwrites);
                 fprintf(jf, "  \"max_coalesce_cbs\": %u,\n", eng.resource_plan.max_coalesce_cbs);
                 fprintf(jf, "  \"prefer_host_cached_rb\": %s,\n", eng.prefer_host_cached_rb ? "true" : "false");
                 fprintf(jf, "  \"policy_notes\": \"%s\",\n", eng.resource_plan.policy_notes.c_str());

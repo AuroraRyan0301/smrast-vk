@@ -203,6 +203,28 @@ SmBackendProfile sm_build_backend_profile(const SmDeviceCapabilities& caps);
 // Effective SM/CU count derived from probed caps with conservative profile fallback (never hardcoded 78).
 uint32_t sm_effective_sm_count(const SmDeviceCapabilities& caps, const SmBackendProfile& profile);
 
+// Deterministic frame-content hysteresis for double-buffered DEVICE_LOCAL tap scratch.
+// Enables immediately when a frame overwrites a GBuffer/PreUI slot in-place; disables after 3 clean frames.
+inline void sm_update_dev_scratch_hysteresis(bool allowed,
+                                             uint64_t overwrite_count,
+                                             bool& active,
+                                             uint32_t& idle_streak) noexcept {
+    if (!allowed) {
+        active = false;
+        idle_streak = 0u;
+        return;
+    }
+    if (overwrite_count > 0ull) {
+        active = true;
+        idle_streak = 0u;
+    } else if (active) {
+        if (++idle_streak >= 3u) {
+            active = false;
+            idle_streak = 0u;
+        }
+    }
+}
+
 // Computes RAM + VRAM + CPU dual-constrained replay ring sizes, worker counts, and scratch budgets.
 SmReplayResourcePlan sm_compute_replay_resource_plan(
     const SmDeviceCapabilities& caps,

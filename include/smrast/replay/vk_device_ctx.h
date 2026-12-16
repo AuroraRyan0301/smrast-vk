@@ -19,6 +19,8 @@ struct VkDeviceCtx {
     VkQueue q = VK_NULL_HANDLE;
     uint32_t num_hw_queues = 1;
     VkQueue q_slots[4]{};
+    VkQueue q_readback = VK_NULL_HANDLE;
+    bool has_dedicated_rb_queue = false;
     uint32_t qf_idx = 0;
     std::string gpu_name;
     std::string device_uuid_hex;
