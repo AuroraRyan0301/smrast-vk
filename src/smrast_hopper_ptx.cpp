@@ -234,67 +234,6 @@ DONE:
 
 // Hopper TMA Async Bulk Buffer Copy (Global -> SMEM via mbarrier -> Global via bulk_group)
 // Requires 16B-aligned src_ptr, dst_ptr, total_bytes.
-.visible .entry hopper_tma_copy_buf(
-    .param .u64 src_ptr,
-    .param .u64 dst_ptr,
-    .param .u64 total_bytes
-)
-.reqntid 32, 1, 1
-{
-    .shared .align 128 .b8 smem[8192];
-    .shared .align 8 .b64 mbar;
-    .reg .u64 %rd<12>;
-    .reg .u32 %r<12>;
-    .reg .pred %p<6>;
-
-    ld.param.u64 %rd1, [src_ptr];
-    ld.param.u64 %rd2, [dst_ptr];
-    ld.param.u64 %rd3, [total_bytes];
-
-    mov.u32 %r1, %tid.x;
-    setp.ne.u32 %p1, %r1, 0;
-    @%p1 bra DONE;
-
-    mov.u32 %r2, %ctaid.x;
-    mov.u32 %r3, %nctaid.x;
-    mov.u32 %r4, smem;
-    mov.u32 %r5, mbar;
-    mbarrier.init.shared::cta.b64 [%r5], 1;
-
-    cvt.u64.u32 %rd4, %r2;
-    shl.b64 %rd4, %rd4, 13;       // off = ctaid * 8192
-    cvt.u64.u32 %rd5, %r3;
-    shl.b64 %rd5, %rd5, 13;       // stride = nctaid * 8192
-    mov.u32 %r6, 0;               // parity
-
-COPY_LOOP:
-    setp.ge.u64 %p2, %rd4, %rd3;
-    @%p2 bra COPY_DONE;
-    sub.u64 %rd6, %rd3, %rd4;
-    min.u64 %rd7, %rd6, 8192;
-    cvt.u32.u64 %r7, %rd7;
-    add.u64 %rd8, %rd1, %rd4;
-    add.u64 %rd9, %rd2, %rd4;
-
-    mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r5], %r7;
-    cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%r4], [%rd8], %r7, [%r5];
-
-WAIT_MB:
-    mbarrier.try_wait.parity.shared::cta.b64 %p3, [%r5], %r6;
-    @!%p3 bra WAIT_MB;
-    xor.b32 %r6, %r6, 1;
-
-    cp.async.bulk.global.shared::cta.bulk_group [%rd9], [%r4], %r7;
-    cp.async.bulk.commit_group;
-    cp.async.bulk.wait_group 0;
-
-    add.u64 %rd4, %rd4, %rd5;
-    bra COPY_LOOP;
-
-COPY_DONE:
-DONE:
-    ret;
-}
 
 // Opt 29.1: 256-thread vectorized BDA compute buffer copy (works on ALL BDA memory: DEVICE_LOCAL & HOST_VISIBLE,
 // ANY size & ANY alignment; stays 100% L2-hot on Hopper Compute Engine with ZERO GR<->CE copy-engine handoffs!)
@@ -2909,7 +2848,6 @@ bool sm_hopper_init(SmDevice* dev) {
         get_nvx_fn(dev, H.mod_tma_clear, "hopper_tma_clear_u32", &H.fn_tma_clear_u32);
         get_nvx_fn(dev, H.mod_tma_clear, "hopper_tma_clear_u64", &H.fn_tma_clear_u64);
         get_nvx_fn(dev, H.mod_tma_clear, "hopper_tma_clear_16b", &H.fn_tma_clear_16b);
-        get_nvx_fn(dev, H.mod_tma_clear, "hopper_tma_copy_buf",  &H.fn_tma_copy_buf);
         get_nvx_fn(dev, H.mod_tma_clear, "hopper_bda_copy_buf",   &H.fn_bda_copy_buf);
         get_nvx_fn(dev, H.mod_tma_clear, "hopper_bda_copy_batch", &H.fn_bda_copy_batch);
     }
@@ -2958,7 +2896,7 @@ bool sm_hopper_init(SmDevice* dev) {
     if (H.ready && (cfg.prof || cfg.debug_caps || cfg.hopper_debug)) {
         fprintf(stderr,
                 "[SmRast-Hopper] ACTIVE: sm_%u%u (%u SMs, %u KB SMEM, %u MB L2, Cluster=%d/%d, AsyncQ=%zu) | "
-                "PTX 8.2 JIT %.1f ms | TMA=%d HiZ=%d Dep=%d Fine=%d Uber(%u CTAs)=%d MegaUber=%d FusedIP=%d(1cta=%d) SubPaint=%d Paint64=%d/%d FineSP=%d SmallStn=%d FineStn=%d DefLight=%d Bin=%d FineV17=%d BPeel=%d\n",
+                "PTX 8.2 JIT %.1f ms | TMA=%d HiZ=%d Dep=%d Fine=%d Uber(%u CTAs)=%d MegaUber=%d FusedIP=%d(1cta=%d) SubPaint=%d Paint64=%d/%d SmallStn=%d FineStn=%d DefLight=%d Bin=%d FineV17=%d\n",
                 H.cc_major, H.cc_minor, H.sm_count, H.max_smem_optin / 1024u, H.l2_cache_bytes / (1024u * 1024u),
                 (int)H.has_cluster_launch, (int)ok_cluster, H.async_queues.size(), ms,
                 (int)(H.fn_tma_clear_u32 != VK_NULL_HANDLE),
@@ -2973,13 +2911,11 @@ bool sm_hopper_init(SmDevice* dev) {
                 (int)(H.fn_painter_sub != VK_NULL_HANDLE),
                 (int)(H.fn_painter64_bin != VK_NULL_HANDLE),
                 (int)(H.fn_painter64_fine != VK_NULL_HANDLE),
-                (int)(H.fn_dpx_fine_sp != VK_NULL_HANDLE),
                 (int)(H.fn_small_stn != VK_NULL_HANDLE),
                 (int)(H.fn_fine_stn != VK_NULL_HANDLE),
                 (int)(H.fn_def_light != VK_NULL_HANDLE),
                 (int)(H.fn_dpx_bin != VK_NULL_HANDLE),
-                (int)(H.fn_dpx_fine_v17 != VK_NULL_HANDLE),
-                (int)(H.fn_dpx_fine_bpeel != VK_NULL_HANDLE));
+                (int)(H.fn_dpx_fine_v17 != VK_NULL_HANDLE));
     }
     return H.ready;
 }
@@ -2988,7 +2924,7 @@ void sm_hopper_print_stats(const SmHopperBackend& H) {
     if (!H.ready) return;
     fprintf(stderr,
             "[SmRast-Hopper-STATS] tma_clear=%llu tma_copy=%llu hiz_redux=%llu dep_only=%llu "
-            "dpx_fine=%llu uber_bin_fine=%llu uber_mega=%llu cluster_dsmem=%llu fused_ip=%llu sub_paint=%llu fine_sp=%llu small_stn=%llu fine_stn=%llu def_light=%llu dpx_bin=%llu fine_v17=%llu fine_bpeel=%llu m5_cls=%llu clr_act=%llu\n",
+            "dpx_fine=%llu uber_bin_fine=%llu uber_mega=%llu cluster_dsmem=%llu fused_ip=%llu sub_paint=%llu small_stn=%llu fine_stn=%llu def_light=%llu dpx_bin=%llu fine_v17=%llu m5_cls=%llu clr_act=%llu\n",
             (unsigned long long)H.stats.tma_clears.load(),
             (unsigned long long)H.stats.tma_copies.load(),
             (unsigned long long)H.stats.hiz_redux.load(),
@@ -2999,13 +2935,11 @@ void sm_hopper_print_stats(const SmHopperBackend& H) {
             (unsigned long long)H.stats.cluster_dsmem.load(),
             (unsigned long long)H.stats.fused_indprep_idxscan.load(),
             (unsigned long long)H.stats.painter_subtile_fine.load(),
-            (unsigned long long)H.stats.dpx_fine_sp.load(),
             (unsigned long long)H.stats.small_stencil_only.load(),
             (unsigned long long)H.stats.dpx_fine_stencil.load(),
             (unsigned long long)H.stats.def_light_fine.load(),
             (unsigned long long)H.stats.dpx_bin.load(),
             (unsigned long long)H.stats.dpx_fine_v17.load(),
-            (unsigned long long)H.stats.dpx_fine_bpeel.load(),
             (unsigned long long)H.stats.m5_bin_cls.load(),
             (unsigned long long)H.stats.clear_act_tiles.load());
 }
@@ -3038,7 +2972,7 @@ void sm_hopper_destroy(SmDevice* dev) {
     auto dmod = [&](VkCuModuleNVX& m) {
         if (m && dev->fn.DestroyCuModuleNVX) { dev->fn.DestroyCuModuleNVX(dev->real_dev, m, nullptr); m = VK_NULL_HANDLE; }
     };
-    dfn(H.fn_tma_clear_u32); dfn(H.fn_tma_clear_u64); dfn(H.fn_tma_clear_16b); dfn(H.fn_tma_copy_buf); dfn(H.fn_bda_copy_buf); dfn(H.fn_bda_copy_batch);
+    dfn(H.fn_tma_clear_u32); dfn(H.fn_tma_clear_u64); dfn(H.fn_tma_clear_16b); dfn(H.fn_bda_copy_buf); dfn(H.fn_bda_copy_batch);
     dfn(H.fn_hiz_redux); dfn(H.fn_depth_only); dfn(H.fn_direct_ddo); dfn(H.fn_dpx_fine); dfn(H.fn_uber_bin_fine);
     dmod(H.mod_tma_clear); dmod(H.mod_hiz_redux); dmod(H.mod_depth_only); dmod(H.mod_dpx_fine); dmod(H.mod_uber_rast);
     if (H.sync_buf) { dev->fn.DestroyBuffer(dev->real_dev, H.sync_buf, nullptr); H.sync_buf = VK_NULL_HANDLE; }
@@ -3165,22 +3099,6 @@ bool sm_hopper_try_clear_u32_range(SmCommandBuffer* scb,
     if (dst_bda == 0 || (dst_bda & 15ULL) != 0 || byte_size == 0 || (byte_size & 3ULL) != 0) return false;
     launch_tma_u32(scb, dst_bda, byte_size, value);
     H.stats.tma_clears.fetch_add(1, std::memory_order_relaxed);
-    return true;
-}
-
-bool sm_hopper_try_copy_buf(SmCommandBuffer* scb, uint64_t src_bda, uint64_t dst_bda, uint64_t byte_size) {
-    auto* dev = scb->dev;
-    auto& H = dev->hopper;
-    if (!H.ready || !H.use_tma_copy || !H.fn_tma_copy_buf) return false;
-    if (src_bda == 0 || dst_bda == 0 || byte_size < 4096ULL) return false;
-    if ((src_bda & 15ULL) != 0 || (dst_bda & 15ULL) != 0 || (byte_size & 15ULL) != 0) return false;
-    uint32_t chunks = (uint32_t)((byte_size + 8191ULL) / 8192ULL);
-    uint32_t grid = std::max(1u, std::min(chunks, H.sm_count * 8u));
-    const void* params[] = { &src_bda, &dst_bda, &byte_size };
-    VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX, nullptr, H.fn_tma_copy_buf,
-                         grid, 1, 1, 32, 1, 1, 0, 3, params, 0, nullptr};
-    dev->fn.CmdCuLaunchKernelNVX(scb->real_cb, &li);
-    H.stats.tma_copies.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 

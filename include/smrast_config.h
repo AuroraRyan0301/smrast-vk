@@ -132,10 +132,6 @@ struct SmConfig {
     bool        hopper_no_depth64 = false;        // SMRAST_HOPPER_NO_DEPTH64
     bool        hopper_no_dpx_bin = false;        // SMRAST_HOPPER_NO_DPX_BIN
     bool        hopper_no_fine = false;           // SMRAST_HOPPER_NO_FINE
-    bool        hopper_no_fine_bpeel = false;     // SMRAST_HOPPER_NO_FINE_BPEEL
-    bool        hopper_no_fine_bpeel_cont = false;// SMRAST_HOPPER_NO_FINE_BPEEL_CONT
-    bool        hopper_no_fine_sp = false;        // SMRAST_HOPPER_NO_FINE_SP
-    bool        hopper_no_fine_sp_cont = false;   // SMRAST_HOPPER_NO_FINE_SP_CONT
     bool        hopper_no_fine_stn = false;       // SMRAST_HOPPER_NO_FINE_STN
     bool        hopper_no_fine_v17 = false;       // SMRAST_HOPPER_NO_FINE_V17
     bool        hopper_no_fused_ip = false;       // SMRAST_HOPPER_NO_FUSED_IP

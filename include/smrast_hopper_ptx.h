@@ -71,12 +71,10 @@ struct SmHopperStats {
     std::atomic<uint64_t> cluster_dsmem{0};
     std::atomic<uint64_t> fused_indprep_idxscan{0};
     std::atomic<uint64_t> painter_subtile_fine{0};
-    std::atomic<uint64_t> dpx_fine_sp{0};
     std::atomic<uint64_t> small_stencil_only{0};
     std::atomic<uint64_t> dpx_fine_stencil{0};
     std::atomic<uint64_t> dpx_bin{0};
     std::atomic<uint64_t> dpx_fine_v17{0};
-    std::atomic<uint64_t> dpx_fine_bpeel{0};
     std::atomic<uint64_t> def_light_fine{0};
     std::atomic<uint64_t> painter64{0};
     std::atomic<uint64_t> m5_bin_cls{0};
@@ -107,7 +105,6 @@ struct SmHopperBackend {
     VkCuFunctionNVX fn_tma_clear_u32 = VK_NULL_HANDLE; // TMA bulk fill 32-bit pattern (depth/stencil/4B color/tile_counts)
     VkCuFunctionNVX fn_tma_clear_u64 = VK_NULL_HANDLE; // TMA bulk fill 64-bit pattern (vis_px / tile_hiz / 8B color)
     VkCuFunctionNVX fn_tma_clear_16b = VK_NULL_HANDLE; // TMA bulk fill 128-bit pattern (16B HDR color)
-    VkCuFunctionNVX fn_tma_copy_buf  = VK_NULL_HANDLE; // TMA double-buffered async bulk copy (global -> SMEM -> global)
     VkCuFunctionNVX fn_bda_copy_buf   = VK_NULL_HANDLE; // Opt 29.1: 256-thread vectorized BDA compute copy (any alignment/mem type, 0 CE handoff!)
     VkCuFunctionNVX fn_bda_copy_batch = VK_NULL_HANDLE; // Batched 1-warp-per-region BDA scatter copy (eliminates per-region CE/compute launch overhead)
 
@@ -136,8 +133,6 @@ struct SmHopperBackend {
     VkCuFunctionNVX fn_painter64_fine  = VK_NULL_HANDLE;    // v2.0 4-Warp Strict-Descending Early-Exit Painter64 Fine (256x128)
     VkCuModuleNVX   mod_depth64_fine   = VK_NULL_HANDLE;
     VkCuFunctionNVX fn_depth64_fine    = VK_NULL_HANDLE;    // v2.0 64-CTA 8x8 Sub-Tile Zero-Reduction Exact Depth64 Fine (64x64)
-    VkCuModuleNVX   mod_dpx_fine_sp  = VK_NULL_HANDLE;
-    VkCuFunctionNVX fn_dpx_fine_sp   = VK_NULL_HANDLE;      // v1.7 Dedicated sm_90a Single-Pass Top-K Discard Fine (BATCH=128, 8x4 s_sub, Nanite PL)
     VkCuModuleNVX   mod_small_stn    = VK_NULL_HANDLE;
     VkCuFunctionNVX fn_small_stn     = VK_NULL_HANDLE;      // v1.7 Zero-Bin Single-Launch Small-Tri Stencil-Only Rasterizer
     VkCuModuleNVX   mod_fine_stn     = VK_NULL_HANDLE;
@@ -148,8 +143,6 @@ struct SmHopperBackend {
     VkCuFunctionNVX fn_dpx_bin       = VK_NULL_HANDLE;      // v1.7 1.8KB-SMEM 8-CTA/SM Hopper sm_90a DPX Mega-Bin & Single-Bin
     VkCuModuleNVX   mod_dpx_fine_v17 = VK_NULL_HANDLE;
     VkCuFunctionNVX fn_dpx_fine_v17  = VK_NULL_HANDLE;      // v1.7 Upgraded Mode-0 Fine (BATCH=128, 8x4 s_sub, s_tkey, HiZ-EQ, Early/Compact Stn)
-    VkCuModuleNVX   mod_dpx_fine_bpeel = VK_NULL_HANDLE;
-    VkCuFunctionNVX fn_dpx_fine_bpeel  = VK_NULL_HANDLE;    // v1.7 Mode-5 sp_blend Fine (32-bit Top-K t0..t5, k=2..6, Early/Compact Stn, Nanite PL)
     VkCuModuleNVX   mod_m5_bin_cls     = VK_NULL_HANDLE;
     VkCuFunctionNVX fn_m5_bin_cls      = VK_NULL_HANDLE;    // Wave 3G Native sm_90a Mode-8 Material/Z-Bucket Classifier
     VkCuModuleNVX   mod_clear_act      = VK_NULL_HANDLE;
@@ -212,10 +205,6 @@ bool sm_hopper_try_clear_u32_range(SmCommandBuffer* scb,
                                    uint64_t dst_bda,
                                    uint64_t byte_size,
                                    uint32_t value);
-
-bool sm_hopper_try_copy_buf(SmCommandBuffer* scb,
-                            uint64_t src_bda, uint64_t dst_bda,
-                            uint64_t byte_size);
 
 bool sm_hopper_try_bda_copy_buf(SmCommandBuffer* scb,
                                 uint64_t src_bda, uint64_t dst_bda,
@@ -360,27 +349,6 @@ bool sm_hopper_try_painter_subtile_fine(SmCommandBuffer* scb,
                                         float min_db, float max_db,
                                         uint32_t meta_idx,
                                         uint64_t sync_bda = 0ULL);
-bool sm_hopper_try_fine_sp(SmCommandBuffer* scb,
-                           uint64_t tris_bda,
-                           uint64_t tile_counts_bda,
-                           uint64_t tile_bins_bda,
-                           uint64_t vis_bda,
-                           uint64_t depth_bda,
-                           uint64_t active_tiles_bda,
-                           uint64_t tile_hiz_bda,
-                           uint64_t disp_cmds_bda,
-                           uint32_t W, uint32_t H_px,
-                           uint32_t tx, uint32_t ty,
-                           uint32_t max_tris_per_tile,
-                           uint32_t flags,
-                           uint32_t flags2,
-                           float min_db, float max_db,
-                           uint32_t meta_idx,
-                           uint32_t launch_wgs,
-                           uint32_t active_base = 0u,
-                           uint32_t in_hdr_idx = 8u);
-
-// v1.7 Native Hopper sm_90a Stencil-Only Accelerators (src/smrast_hopper_stencil.cpp)
 bool sm_hopper_init_stencil(SmDevice* dev);
 void sm_hopper_destroy_stencil(SmDevice* dev);
 bool sm_hopper_try_small_stencil_only(SmCommandBuffer* scb,
@@ -552,29 +520,6 @@ bool sm_hopper_try_fine_v17(SmCommandBuffer* scb,
                             uint32_t stn_refs,
                             uint32_t stn_flags,
                             uint32_t launch_wgs);
-bool sm_hopper_try_fine_bpeel(SmCommandBuffer* scb,
-                              uint64_t tris_bda,
-                              uint64_t tile_counts_bda,
-                              uint64_t tile_bins_bda,
-                              uint64_t vis_bda,
-                              uint64_t depth_bda,
-                              uint64_t active_tiles_bda,
-                              uint64_t disp_cmds_bda,
-                              uint64_t stencil_bda,
-                              uint32_t W, uint32_t H_px,
-                              uint32_t tx, uint32_t ty,
-                              uint32_t max_tris_per_tile,
-                              uint32_t flags,
-                              uint32_t flags2,
-                              float min_db, float max_db,
-                              uint32_t meta_idx,
-                              uint32_t stn_front_cfg,
-                              uint32_t stn_back_cfg,
-                              uint32_t stn_refs,
-                              uint32_t stn_flags,
-                              uint32_t launch_wgs,
-                              uint32_t active_base = 0u,
-                              uint32_t in_hdr_idx = 8u);
 bool sm_hopper_try_m5_bin_cls(SmCommandBuffer* scb,
                               uint64_t tris_bda,
                               uint64_t tile_counts_bda,

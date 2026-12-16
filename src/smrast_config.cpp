@@ -133,10 +133,6 @@ SmConfig sm_config_load_from_env() {
     c.hopper_no_depth64        = env_present("SMRAST_HOPPER_NO_DEPTH64");
     c.hopper_no_dpx_bin        = env_present("SMRAST_HOPPER_NO_DPX_BIN");
     c.hopper_no_fine           = env_present("SMRAST_HOPPER_NO_FINE");
-    c.hopper_no_fine_bpeel     = env_present("SMRAST_HOPPER_NO_FINE_BPEEL");
-    c.hopper_no_fine_bpeel_cont= env_present("SMRAST_HOPPER_NO_FINE_BPEEL_CONT");
-    c.hopper_no_fine_sp        = env_present("SMRAST_HOPPER_NO_FINE_SP");
-    c.hopper_no_fine_sp_cont   = env_present("SMRAST_HOPPER_NO_FINE_SP_CONT");
     c.hopper_no_fine_stn       = env_present("SMRAST_HOPPER_NO_FINE_STN");
     c.hopper_no_fine_v17       = env_present("SMRAST_HOPPER_NO_FINE_V17");
     c.hopper_no_fused_ip       = env_present("SMRAST_HOPPER_NO_FUSED_IP");
