@@ -832,6 +832,13 @@ void main() {
     fflush(stdout);
     if (C.dev) {
         vkDeviceWaitIdle(C.dev);
+        auto dp = [&](VkPipeline& x) { if (x) { vkDestroyPipeline(C.dev, x, nullptr); x = VK_NULL_HANDLE; } };
+        dp(pipe_opaque); dp(pipe_disc); dp(pipe_blend_over); dp(pipe_blend_add); dp(pipe_blend_over_nd);
+        dp(pipe_lmark_back); dp(pipe_lmark_none); dp(pipe_lshade);
+        for (int m = 0; m < 8; ++m) dp(pipe_nanite_bl[m]);
+        auto dm = [&](VkShaderModule& x) { if (x) { vkDestroyShaderModule(C.dev, x, nullptr); x = VK_NULL_HANDLE; } };
+        dm(vs_m); dm(fs_op_m); dm(fs_disc_m); dm(fs_bl_m);
+        for (int m = 0; m < 8; ++m) dm(fs_nanite_m[m]);
         if (pl) vkDestroyPipelineLayout(C.dev, pl, nullptr);
         if (C.cp) vkDestroyCommandPool(C.dev, C.cp, nullptr);
         if (C.fb) vkDestroyFramebuffer(C.dev, C.fb, nullptr);

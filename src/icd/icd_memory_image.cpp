@@ -854,6 +854,10 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImage(VkDevice d, const VkImageCreateInf
               | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (ci->usage & (VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR))
         ici.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+    if ((ci->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
+        !(ici.usage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT))) {
+        ici.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+    }
     ici.samples = VK_SAMPLE_COUNT_1_BIT;
     ici.extent.width  *= msaa_scale;
     ici.extent.height *= msaa_scale;
@@ -1266,7 +1270,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImageView(VkDevice d, const VkImageViewC
                 san_ivu.usage &= ~(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
                                    VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
                 if (had_inp) san_ivu.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
-                if (san_ivu.usage == 0) san_ivu.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+                if (san_ivu.usage == 0) san_ivu.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
                 has_ivu = true;
             } else if (n->sType == VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT) {
                 san_minlod = *reinterpret_cast<const VkImageViewMinLodCreateInfoEXT*>(n);

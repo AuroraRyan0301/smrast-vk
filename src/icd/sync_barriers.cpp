@@ -1036,6 +1036,10 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier(
     }
     VkPipelineStageFlags san_src = sanitize_stage_mask(srcS);
     VkPipelineStageFlags san_dst = sanitize_stage_mask(dstS);
+    if (need_lin_mb) {
+        san_src |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        san_dst |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    }
     if (scb->barriers.comp_emulated_xfer && (san_src & VK_PIPELINE_STAGE_TRANSFER_BIT) != 0u) {
         san_src |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         for (auto& m : mmb) if (m.srcAccessMask & (VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT)) m.srcAccessMask |= VK_ACCESS_SHADER_WRITE_BIT;

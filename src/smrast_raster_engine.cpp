@@ -48,6 +48,7 @@ static bool create_buf(SmDevice* dev, VkDeviceSize sz, VkBufferUsageFlags usage,
                        VkDeviceSize* out_mem_sz = nullptr) {
     bool use_bda = (out_bda != nullptr) && dev->has_bda && (dev->fn.GetBufferDeviceAddress != nullptr);
     if (use_bda) usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    bool want_bda_mem = use_bda || ((usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0);
     bool want_exp = export_fd && dev->hopper.has_ext_mem_fd &&
                     (sm_config().hopper_cluster || sm_config().hopper_cluster_init);
     VkExternalMemoryBufferCreateInfo embci{
@@ -70,7 +71,7 @@ static bool create_buf(SmDevice* dev, VkDeviceSize sz, VkBufferUsageFlags usage,
         want_exp ? (void*)&emai : nullptr,
         VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0
     };
-    void* mai_next = use_bda ? (void*)&afi : (want_exp ? (void*)&emai : nullptr);
+    void* mai_next = want_bda_mem ? (void*)&afi : (want_exp ? (void*)&emai : nullptr);
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, mai_next, mr.size, mt};
     VkResult ar = dev->fn.AllocateMemory(dev->real_dev, &mai, nullptr, &mem);
     if (ar != VK_SUCCESS && prefer_props != 0 && prefer_props != mem_props) {
@@ -86,7 +87,7 @@ static bool create_buf(SmDevice* dev, VkDeviceSize sz, VkBufferUsageFlags usage,
             if (want_exp) {
                 want_exp = false;
                 afi.pNext = nullptr;
-                mai.pNext = use_bda ? (void*)&afi : nullptr;
+                mai.pNext = want_bda_mem ? (void*)&afi : nullptr;
             }
             ar = dev->fn.AllocateMemory(dev->real_dev, &mai, nullptr, &mem);
         }
@@ -1362,6 +1363,24 @@ void sm_destroy_raster_engine(SmDevice* dev) {
     R.mesh_task_bda = 0;
     dbuf(R.blit_scratch_buf, R.blit_scratch_mem);
     R.blit_scratch_sz = 0;
+    dbuf(R.dummy_buf, R.dummy_mem); R.dummy_buf_bda = 0;
+    dbuf(R.vs_ubo_buf, R.vs_ubo_mem); R.vs_ubo_ptr = nullptr; R.vs_ubo_bda = 0;
+    dbuf(R.gs_ubo_buf, R.gs_ubo_mem); R.gs_ubo_ptr = nullptr;
+    dbuf(R.tess_ubo_buf, R.tess_ubo_mem); R.tess_ubo_ptr = nullptr;
+    dbuf(R.fs_ubo_buf, R.fs_ubo_mem); R.fs_ubo_ptr = nullptr;
+    dbuf(R.clr_ubo_buf, R.clr_ubo_mem); R.clr_ubo_ptr = nullptr;
+    dbuf(R.batch_push_buf, R.batch_push_mem); R.batch_push_ptr = nullptr; R.batch_push_bda = 0;
+    dbuf(R.batch_dyn_off_buf, R.batch_dyn_off_mem); R.batch_dyn_off_ptr = nullptr; R.batch_dyn_off_bda = 0;
+    dbuf(R.xfb_state_buf, R.xfb_state_mem);
+    dbuf(R.xfb_meta_buf, R.xfb_meta_mem); R.xfb_meta_ptr = nullptr;
+    if (R.desc_pool) { dev->fn.DestroyDescriptorPool(dev->real_dev, R.desc_pool, nullptr); R.desc_pool = VK_NULL_HANDLE; }
+    auto dpl = [&](VkPipelineLayout& pl) { if (pl) { dev->fn.DestroyPipelineLayout(dev->real_dev, pl, nullptr); pl = VK_NULL_HANDLE; } };
+    auto ddsl = [&](VkDescriptorSetLayout& dl) { if (dl) { dev->fn.DestroyDescriptorSetLayout(dev->real_dev, dl, nullptr); dl = VK_NULL_HANDLE; } };
+    dpl(R.clear_pl); dpl(R.bin_pl); dpl(R.fine_pl); dpl(R.ind_prep_pl); dpl(R.depth_only_pl);
+    dpl(R.blit_pl); dpl(R.hiz_update_pl); dpl(R.xfb_pl); dpl(R.null_fs_occ_pl);
+    ddsl(R.clear_dsl); ddsl(R.bin_dsl); ddsl(R.fine_dsl); ddsl(R.ind_prep_dsl); ddsl(R.depth_only_dsl);
+    ddsl(R.blit_dsl); ddsl(R.hiz_update_dsl); ddsl(R.xfb_dsl);
+    ddsl(R.vs_int_dsl); ddsl(R.gs_int_dsl); ddsl(R.fs_int_dsl);
     for (auto& rb : R.retired_bufs) {
         if (rb.first)  dev->fn.DestroyBuffer(dev->real_dev, rb.first, nullptr);
         if (rb.second) dev->fn.FreeMemory(dev->real_dev, rb.second, nullptr);

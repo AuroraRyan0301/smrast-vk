@@ -39,7 +39,7 @@ static void sm_nanite_bind_fs_mat(SmDevice* dev, VkCommandBuffer target_cb, cons
             last_bl_set = bl_idx;
         }
     }
-    if (!fp->fs_batched_push_ok && Bm.fs_push_size > 0u && !fp->layout->push_ranges.empty()) {
+    if (fp->fs_uses_push_constants && !fp->fs_batched_push_ok && Bm.fs_push_size > 0u && !fp->layout->push_ranges.empty()) {
         for (const auto& pr : fp->layout->push_ranges) {
             if (pr.offset < Bm.fs_push_size) {
                 uint32_t sz = std::min(pr.size, Bm.fs_push_size - pr.offset);
@@ -859,7 +859,7 @@ void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmDrawBatc
                             last_bl = bl_idx;
                         }
                     }
-                    if (!fp->fs_batched_push_ok && Bm.fs_push_size > 0 && !fp->layout->push_ranges.empty()) {
+                    if (fp->fs_uses_push_constants && !fp->fs_batched_push_ok && Bm.fs_push_size > 0 && !fp->layout->push_ranges.empty()) {
                         for (const auto& pr : fp->layout->push_ranges) {
                             if (pr.offset < Bm.fs_push_size) {
                                 uint32_t sz = std::min(pr.size, Bm.fs_push_size - pr.offset);
@@ -1011,7 +1011,7 @@ void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmDrawBatc
                             last_bl = bl_idx;
                         }
                     }
-                    if (!fp->fs_batched_push_ok && Bm.fs_push_size > 0 && !fp->layout->push_ranges.empty()) {
+                    if (fp->fs_uses_push_constants && !fp->fs_batched_push_ok && Bm.fs_push_size > 0 && !fp->layout->push_ranges.empty()) {
                         for (const auto& pr : fp->layout->push_ranges) {
                             if (pr.offset < Bm.fs_push_size) {
                                 uint32_t sz = std::min(pr.size, Bm.fs_push_size - pr.offset);
