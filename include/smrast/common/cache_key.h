@@ -439,4 +439,75 @@ inline PcacheSaveResult save_pcache_atomic_merged(const std::string& path,
     return res;
 }
 
+
+struct IcdTelemetry {
+    double ptx_jit_ms = 0.0;
+    uint32_t ptx_cubin_hits = 0u;
+    uint32_t ptx_cubin_misses = 0u;
+    uint64_t dropped_draws = 0ull;
+    uint64_t tcs_fail_count = 0ull;
+    std::string compiler_abi;
+    std::string shader_cache_dir;
+    bool shader_cache_ephemeral = false;
+    bool present = false;
+};
+
+inline bool write_icd_telemetry_file(const std::string& path, const IcdTelemetry& t) {
+    if (path.empty()) return false;
+    char hdr[512];
+    std::snprintf(hdr, sizeof(hdr),
+                  "ptx_jit_ms=%.4f\nptx_cubin_hits=%u\nptx_cubin_misses=%u\n"
+                  "dropped_draws=%llu\ntcs_fail_count=%llu\nshader_cache_ephemeral=%d\n",
+                  t.ptx_jit_ms, t.ptx_cubin_hits, t.ptx_cubin_misses,
+                  static_cast<unsigned long long>(t.dropped_draws),
+                  static_cast<unsigned long long>(t.tcs_fail_count),
+                  t.shader_cache_ephemeral ? 1 : 0);
+    std::string body(hdr);
+    body += "compiler_abi=" + t.compiler_abi + "\n";
+    body += "shader_cache_dir=" + t.shader_cache_dir + "\n";
+    return write_file_atomic(path, reinterpret_cast<const uint8_t*>(body.data()), body.size(), /*do_fsync=*/false);
+}
+
+inline IcdTelemetry read_icd_telemetry_file(const std::string& path) {
+    IcdTelemetry t{};
+    std::vector<uint8_t> raw;
+    if (!read_file_bounded(path, 1024u * 1024u, raw)) return t;
+    std::string body(reinterpret_cast<const char*>(raw.data()), raw.size());
+    size_t pos = 0u;
+    while (pos < body.size()) {
+        size_t nl = body.find('\n', pos);
+        if (nl == std::string::npos) nl = body.size();
+        const std::string line = body.substr(pos, nl - pos);
+        pos = nl + 1u;
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string k = line.substr(0u, eq);
+        const std::string v = line.substr(eq + 1u);
+        if (k == "ptx_jit_ms") t.ptx_jit_ms = std::strtod(v.c_str(), nullptr);
+        else if (k == "ptx_cubin_hits") t.ptx_cubin_hits = static_cast<uint32_t>(std::strtoul(v.c_str(), nullptr, 10));
+        else if (k == "ptx_cubin_misses") t.ptx_cubin_misses = static_cast<uint32_t>(std::strtoul(v.c_str(), nullptr, 10));
+        else if (k == "dropped_draws") t.dropped_draws = std::strtoull(v.c_str(), nullptr, 10);
+        else if (k == "tcs_fail_count") t.tcs_fail_count = std::strtoull(v.c_str(), nullptr, 10);
+        else if (k == "shader_cache_ephemeral") t.shader_cache_ephemeral = (std::atoi(v.c_str()) != 0);
+        else if (k == "compiler_abi") t.compiler_abi = v;
+        else if (k == "shader_cache_dir") t.shader_cache_dir = v;
+    }
+    t.present = true;
+    return t;
+}
+
+inline std::string json_escape_basic(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 4u);
+    for (char c : s) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else out.push_back(c);
+    }
+    return out;
+}
+
 } // namespace smrast::common

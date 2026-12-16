@@ -429,6 +429,7 @@ void sm_load_internal_pipe_cache(SmDevice* dev) {
     const uint64_t now_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
     dev->pcache_last_save_ns.store(now_ns, std::memory_order_relaxed);
+    sm_write_icd_telemetry(dev);
 }
 
 void sm_save_internal_pipe_cache(SmDevice* dev, bool try_lock_only) {
@@ -575,6 +576,23 @@ static void sm_icd_dso_destructor() {
     sm_stop_all_async_compilers_at_exit();
 }
 
+void sm_write_icd_telemetry(const SmDevice* dev) {
+    if (!dev) return;
+    const char* tp = std::getenv("SMRAST_ICD_TELEMETRY_FILE");
+    if (!tp || !tp[0]) return;
+    const auto root = smrast::common::resolve_cache_root(sm_config().shader_cache_dir);
+    smrast::common::IcdTelemetry t{};
+    t.ptx_jit_ms = dev->hopper.ptx_jit_ms;
+    t.ptx_cubin_hits = dev->hopper.ptx_cubin_hits.load(std::memory_order_relaxed);
+    t.ptx_cubin_misses = dev->hopper.ptx_cubin_misses.load(std::memory_order_relaxed);
+    t.dropped_draws = dev->stat_dropped_draws.load(std::memory_order_relaxed);
+    t.tcs_fail_count = dev->stat_tcs_fail.load(std::memory_order_relaxed);
+    t.compiler_abi = sm_get_compiler_abi_tag();
+    t.shader_cache_dir = root.dir;
+    t.shader_cache_ephemeral = root.is_ephemeral;
+    smrast::common::write_icd_telemetry_file(tp, t);
+}
+
 void sm_start_async_compiler(SmDevice* dev) {
     if (!dev) return;
     std::call_once(g_sm_atexit_once, []() {
@@ -597,8 +615,9 @@ void sm_start_async_compiler(SmDevice* dev) {
                 SmDevice::SmAsyncCompileJob job{};
                 {
                     std::unique_lock<std::mutex> lk(dev->async_mtx);
-                    dev->async_cv.wait(lk, [dev]() { return dev->async_stop || !dev->async_q.empty(); });
+                    dev->async_cv.wait(lk, [dev]() { return dev->async_stop || dev->async_drain_on_stop || !dev->async_q.empty(); });
                     if (dev->async_stop) return;
+                    if (dev->async_drain_on_stop && dev->async_q.empty()) return;
                     job = dev->async_q.front();
                     dev->async_q.pop_front();
                 }
@@ -656,7 +675,10 @@ void sm_stop_async_compiler(SmDevice* dev) {
     }
     {
         std::lock_guard<std::mutex> lk(dev->async_mtx);
-        dev->async_stop = true;
+        if (sm_config().eager_mode_variants && !g_sm_process_exiting.load(std::memory_order_acquire))
+            dev->async_drain_on_stop = true;
+        else
+            dev->async_stop = true;
     }
     dev->async_cv.notify_all();
     for (auto& th : dev->async_workers) {

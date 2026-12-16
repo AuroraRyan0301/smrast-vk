@@ -244,6 +244,9 @@ struct SmDevice {
     std::deque<SmAsyncCompileJob> async_q;
     std::vector<std::thread> async_workers;
     bool async_stop = false;
+    bool async_drain_on_stop = false;
+    std::atomic<uint64_t> stat_dropped_draws{0};
+    std::atomic<uint64_t> stat_tcs_fail{0};
     uint32_t a4_lower_mask = 0u;
     std::mutex mtx;
     std::recursive_mutex res_mtx;

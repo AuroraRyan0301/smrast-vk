@@ -2914,6 +2914,7 @@ bool sm_hopper_init(SmDevice* dev) {
     }
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     H.ptx_jit_ms = ms;
+    sm_write_icd_telemetry(dev);
 
     // Populate Multi-Queue Async Compute pool from H20's backend compute queues
     for (auto* sq : dev->queues) {

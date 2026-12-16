@@ -107,8 +107,8 @@ $(CALLLOG_LAYER_JSON): | $(BUILD_DIR)
 $(VCLOCK_LIB): src/smrast_vclock_audio.cpp src/smrast_vclock.map | $(BUILD_DIR)
 	$(CXX) -O3 -std=c++17 -fPIC -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-parameter -shared -Wl,--version-script=src/smrast_vclock.map src/smrast_vclock_audio.cpp -o $@ -ldl -lpthread
 
-$(BUILD_DIR)/smrast_replay: tools/smrast_replay.cpp $(LIB_REPLAY) $(LIB_TAP) $(LIB_SPIRV) $(LIB_SYNC) $(LIB_TRACE) | $(BUILD_DIR)
-	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude $(VK_EXTRA_INC) tools/smrast_replay.cpp $(LIB_REPLAY) $(LIB_TAP) $(LIB_SPIRV) $(LIB_SYNC) $(LIB_TRACE) -o $@ -ldl -lpthread
+$(BUILD_DIR)/smrast_replay: tools/smrast_replay.cpp $(ABI_SHA_HDR) $(LIB_REPLAY) $(LIB_TAP) $(LIB_SPIRV) $(LIB_SYNC) $(LIB_TRACE) | $(BUILD_DIR)
+	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude -Ibuild $(VK_EXTRA_INC) tools/smrast_replay.cpp $(LIB_REPLAY) $(LIB_TAP) $(LIB_SPIRV) $(LIB_SYNC) $(LIB_TRACE) -o $@ -ldl -lpthread
 
 OOZ_OBJS := $(BUILD_DIR)/ooz_kraken.o $(BUILD_DIR)/ooz_bitknit.o $(BUILD_DIR)/ooz_lzna.o
 

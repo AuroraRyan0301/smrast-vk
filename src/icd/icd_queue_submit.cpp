@@ -9,6 +9,7 @@ VKAPI_ATTR void VKAPI_CALL sm_DestroyDevice(VkDevice device, const VkAllocationC
     sm_rt_destroy(dev);
     sm_tap_destroy_device(dev);
     sm_save_internal_pipe_cache(dev);
+    sm_write_icd_telemetry(dev);
     sm_print_shader_stats_summary();
     if (sm_config().ring_stats || sm_rings_any_overflow(dev)) sm_rings_print_summary(dev);
     if (sm_config().debug_dispatch) {
