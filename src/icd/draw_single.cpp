@@ -681,12 +681,14 @@ void DrawCoreCtx::execute_single_draw() {
             }
             if (!s_hopper_bin_ok) {
                 if (bin_is_ind && !gs_fin_ind_bar_done) emit_bin_to_indirect_barrier(scb);
+                const uint32_t bin_by = (!bin_is_ind && !use_prim_bin && !scb->layered_stack_in_draw)
+                    ? sm_bin_stripe_y(dev->rast, S, use_single_idx_reuse, total_tris, tx, ty, bpc.flags, bpc.flags2, bpc.extra_vert_base, bpc.extra_tri_base) : 1u;
                 dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                        use_prim_bin ? dev->rast.prim_bin_pipe : sm_select_bin_pipe(dev->rast, use_single_idx_reuse, bpc.flags, bpc.flags2));
+                                        use_prim_bin ? dev->rast.prim_bin_pipe : sm_select_bin_pipe(dev->rast, use_single_idx_reuse, bpc.flags, bpc.flags2, bin_by > 1u));
                 dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.bin_pl, 0, 1, &cur_bin_ds, 0, nullptr);
                 dev->fn.CmdPushConstants(scb->real_cb, dev->rast.bin_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bpc), &bpc);
                 if (bin_is_ind) dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, 16);
-                else            dev->fn.CmdDispatch(scb->real_cb, (fused_quad || small_tri_coop) ? 1u : ((total_tris + 63) / 64), 1, 1);
+                else            dev->fn.CmdDispatch(scb->real_cb, (fused_quad || small_tri_coop) ? 1u : ((total_tris + 63u) / 64u), bin_by, 1u);
             }
         }
         if (direct_depth_only) {

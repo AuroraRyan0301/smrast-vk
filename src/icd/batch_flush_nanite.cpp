@@ -684,12 +684,16 @@ void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmDrawBatc
                                 1u, 1u, B0.extra_v_base, B0.extra_t_base,
                                 d0.dbias_const, d0.dbias_slope, d0.dbias_clamp, d0.line_width,
                                 meta_base, K, b_fl2, d0.min_db, d0.max_db, cap_tiles };
+                const uint32_t req_wgs = std::max<uint32_t>(1u, (total_t + 63u) / 64u);
+                const uint32_t bin_wgs = std::min<uint32_t>(max_pers_wgs * 2u, req_wgs);
+                const uint32_t bin_by = (!any_ind && req_wgs == bin_wgs)
+                    ? sm_bin_stripe_y(dev->rast, S, use_mega_idx_reuse, total_t, B0.tx, B0.ty, b_fl, bpc.flags2, B0.extra_v_base, B0.extra_t_base) : 1u;
                 dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                        sm_select_bin_pipe(dev->rast, use_mega_idx_reuse, b_fl, b_fl2));
+                                        sm_select_bin_pipe(dev->rast, use_mega_idx_reuse, b_fl, b_fl2, bin_by > 1u));
                 dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.bin_pl, 0, 1, &B0.bin_ds, 0, nullptr);
                 dev->fn.CmdPushConstants(scb->real_cb, dev->rast.bin_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bpc), &bpc);
                 if (any_ind) dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, (VkDeviceSize)SM_DC_MEGA_BIN_IND * 4u);
-                else         dev->fn.CmdDispatch(scb->real_cb, std::min<uint32_t>(max_pers_wgs * 2u, std::max<uint32_t>(1u, (total_t + 63u) / 64u)), 1, 1);
+                else         dev->fn.CmdDispatch(scb->real_cb, bin_wgs, bin_by, 1u);
             }
         }
         bool n_bin_ind_bar = false;

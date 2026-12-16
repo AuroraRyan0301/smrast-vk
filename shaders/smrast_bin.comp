@@ -108,6 +108,10 @@ shared uint  s_bin_lo;
 shared uint  s_bin_same;
 shared uint  s_clip_id[2][16][64]; // per-lane Sutherland-Hodgman vertex-ID ping-pong (eliminates lmem spill; no barrier needed)
 shared uint  s_clip_st[3][64];     // [0]=gtid, [1]=tri_local, [2]=(n_poly<<2)|(cur_b<<1)|small_coop
+#ifdef SMRAST_BIN_STRIPED
+shared vec4  s_cpos[2][16][64];    // 32 KB clip-space ping-pong (total SMEM ~44.6 KB < 48 KB)
+shared uint  s_max_npoly;
+#endif
 
 // Compact per-draw state (avoids holding 17+ state VGPRs and 9 BDA index VGPRs live across clip/process_tri!)
 uint  g_draw_id12 = 0u;
@@ -356,7 +360,11 @@ void emit_interp_vert(uint dst_idx, uint ia, uint ib, float t) {
     }
 }
 
+#ifdef SMRAST_BIN_STRIPED
+void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec4 c1, vec4 c2, uint inact_bank) {
+#else
 void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec4 c1, vec4 c2) {
+#endif
     if (!(c0.w > 1e-6 && c1.w > 1e-6 && c2.w > 1e-6)) return;
     if (any(isnan(c0)) || any(isnan(c1)) || any(isnan(c2)) ||
         any(isinf(c0)) || any(isinf(c1)) || any(isinf(c2))) return;
@@ -502,6 +510,9 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
     //   1 single Bin WG computes clipped TriSetup[0..15] + canonical edges [17..32] + full-screen cover flag [16]
     //   so all 8,160 FS WGs run with ZERO barriers, ZERO shared memory, and ZERO sm_make_edge branches!
     if (SM_BIN_MODE == 3u && (g_flags_val() & 131072u) != 0u) {
+#ifdef SMRAST_BIN_STRIPED
+        if (gl_WorkGroupID.y > 0u) return;
+#endif
         // Pack painter's order (tid & 0x7Fu) into bits 24..30 so overlapping 2-tri draws obey API draw order!
         ts.idx.w = (ts.idx.w & 0x80FFFFFFu) | ((tid & 0x7Fu) << 24u);
         uint slot = atomicAdd(s_out_n, 1u);
@@ -524,6 +535,9 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
     // v0.7 Cooperative Zero-Atomic Small-Triangle Fast-Path (<=8 tris: post-process, skybox, fog, UI, video):
     // Accumulates union tile AABB in shared memory -> all 64 threads fill active_tiles[] in parallel with 0 global atomics!
     if ((g_flags_val() & 65536u) != 0u) {
+#ifdef SMRAST_BIN_STRIPED
+        if (gl_WorkGroupID.y > 0u) return;
+#endif
         tris[tid] = ts;
         uint slot = atomicAdd(s_out_n, 1u);
         if (slot < max(128u, min(pc.max_tris_per_tile, 2048u))) tile_bins[slot] = tid;
@@ -538,6 +552,9 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
     //   Write TriSetup only — ZERO tile_counts atomics, ZERO tile_bins HBM3 writes!
     //   The 4-SM Hopper Cluster consumes TriSetup directly via TMA + Cross-SM DSMEM.
     if ((pc.flags2 & 33554432u) != 0u) {
+#ifdef SMRAST_BIN_STRIPED
+        if (gl_WorkGroupID.y > 0u) return;
+#endif
         tris[tid] = ts;
         return;
     }
@@ -571,6 +588,9 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
     // v1.6 Direct L1/L2 Parallel Atomic Depth-Only Fast-Path (flags2 bit 24 = 16777216u, tiny RTs W*H <= 16384):
     //   Saturates all 78 SMs across per-triangle WGs directly into L2-resident depth_u32[] with ZERO tile_bins/Fine/DepthOnly!
     if (is_direct_dep) {
+#ifdef SMRAST_BIN_STRIPED
+        if (gl_WorkGroupID.y > 0u) return;
+#endif
         bool greater_wins = (dop == 4u || dop == 6u);
         bool tl0 = is_top_left(s2 - s1), tl1 = is_top_left(s0 - s2), tl2 = is_top_left(s1 - s0);
         for (int py = miny; py <= maxy; ++py) {
@@ -613,6 +633,9 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
 
     // v0.9/v1.6 CuRast Micro-Triangle Fast-Path (hoisted Y-edge ALU + deferred TriSetup write ONLY on pixel hit!)
     if (is_curast) {
+#ifdef SMRAST_BIN_STRIPED
+        if (gl_WorkGroupID.y > 0u) return;
+#endif
         bool greater_wins = (dop == 4u || dop == 6u);
         bool tl0 = is_top_left(s2 - s1), tl1 = is_top_left(s0 - s2), tl2 = is_top_left(s1 - s0);
         precise float dz1 = z1 - z0, dz2 = z2 - z0;
@@ -674,6 +697,23 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
         : tid;
     uint ntiles = (tx1 - tx0 + 1u) * (ty1 - ty0 + 1u);
     if (ntiles > 32u) {
+#ifdef SMRAST_BIN_STRIPED
+        if (gl_WorkGroupID.y == 0u) tris[tid] = ts;
+        uint bslot = atomicAdd(s_big_cnt, 1u);
+        if (bslot < 64u) {
+            uint _l = gl_LocalInvocationIndex;
+            s_cpos[inact_bank][0u][_l] = ts.v0;
+            s_cpos[inact_bank][1u][_l] = ts.v1;
+            s_cpos[inact_bank][2u][_l] = ts.v2;
+            s_cpos[inact_bank][3u][_l] = ts.area;
+            s_cpos[inact_bank][4u][_l] = uintBitsToFloat(ts.idx);
+            s_big_tid[bslot] = bin_entry;
+            s_big_bb[bslot]  = uvec4(tx0 | (inact_bank << 31u), ty0 | (_l << 16u), tx1, ty1);
+            s_big_z[bslot]   = vec2(tri_min_z, tri_max_z);
+            s_big_db[bslot]  = vec2(g_min_db_val(), g_max_db_val());
+            return;
+        }
+#else
         tris[tid] = ts;
         uint bslot = atomicAdd(s_big_cnt, 1u);
         if (bslot < 64u) {
@@ -683,7 +723,11 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
             s_big_db[bslot]  = vec2(g_min_db_val(), g_max_db_val());
             return;
         }
+#endif
     }
+#ifdef SMRAST_BIN_STRIPED
+    if (gl_WorkGroupID.y > 0u) return;
+#endif
 
     bool wrote_ts = (ntiles > 32u);
     float tile_pad = float(cons_pad * (is_msaa4 ? 2u : 1u));
@@ -956,6 +1000,72 @@ void run_one_tri(uint tid, uint meta_idx, bool small_coop, uint eff_tpi, uint ef
     bool in1 = (c1.w > 1e-4) && (abs(c1.x) <= GB * c1.w) && (abs(c1.y) <= GB * c1.w) && (no_depth_clip || (c1.z >= 0.0 && c1.z <= c1.w));
     bool in2 = (c2.w > 1e-4) && (abs(c2.x) <= GB * c2.w) && (abs(c2.y) <= GB * c2.w) && (no_depth_clip || (c2.z >= 0.0 && c2.z <= c2.w));
 
+#ifdef SMRAST_BIN_STRIPED
+    uint lid = gl_LocalInvocationIndex;
+    uint cur_b = 0u;
+    uint n_poly = 3u;
+    s_clip_id[0u][0u][lid] = i0; s_cpos[0u][0u][lid] = c0;
+    s_clip_id[0u][1u][lid] = i1; s_cpos[0u][1u][lid] = c1;
+    s_clip_id[0u][2u][lid] = i2; s_cpos[0u][2u][lid] = c2;
+    if (!(in0 && in1 && in2 && all_clip_in)) {
+        uint tri_ord = gl_WorkGroupID.x * 64u + lid;
+        uint local_vcnt = 0u;
+        for (uint pl = 0u; pl < 7u && n_poly >= 3u; ++pl) {
+            if (no_depth_clip && (pl == 1u || pl == 2u)) continue;
+            bool all_in = true, any_in = false;
+            for (uint e = 0u; e < n_poly; ++e) {
+                float d = eval_clip_dist(pl, 0u, s_cpos[cur_b][e][lid], GB);
+                if (d < 0.0) all_in = false; else any_in = true;
+            }
+            if (all_in) continue;
+            if (!any_in) { n_poly = 0u; break; }
+            uint nxt_b = 1u - cur_b;
+            uint n_out = 0u;
+            uint id_a = s_clip_id[cur_b][n_poly - 1u][lid];
+            vec4 pa   = s_cpos[cur_b][n_poly - 1u][lid];
+            float da  = eval_clip_dist(pl, 0u, pa, GB);
+            bool a_in = (da >= 0.0);
+            for (uint e = 0u; e < n_poly; ++e) {
+                uint id_b = s_clip_id[cur_b][e][lid];
+                vec4 pb   = s_cpos[cur_b][e][lid];
+                float db  = eval_clip_dist(pl, 0u, pb, GB);
+                bool b_in = (db >= 0.0);
+                if (a_in != b_in && n_out < 16u) {
+                    precise float denom = da - db;
+                    precise float t = (abs(denom) > 1e-12) ? clamp(sm_div_rn(da, denom), 0.0, 1.0) : 0.5;
+                    if (local_vcnt >= 32u) return;
+                    uint nv = pc.extra_vert_base + tri_ord * 32u + local_vcnt;
+                    local_vcnt++;
+                    vec4 np = mix(pa, pb, t);
+                    if (pl == 0u)      np.w = max(np.w, 1e-4);
+                    else if (pl == 1u) np.z = 0.0;
+                    else if (pl == 2u) { np.w = max(np.w, 1e-4); np.z = np.w; }
+                    if (gl_WorkGroupID.y == 0u) {
+                        emit_interp_vert(nv, id_a, id_b, t);
+                        clip_verts[nv * pc.vert_stride_vec4] = np;
+                    }
+                    s_clip_id[nxt_b][n_out][lid] = nv;
+                    s_cpos[nxt_b][n_out][lid]    = np;
+                    n_out++;
+                }
+                if (b_in && n_out < 16u) {
+                    s_clip_id[nxt_b][n_out][lid] = id_b;
+                    s_cpos[nxt_b][n_out][lid]    = pb;
+                    n_out++;
+                }
+                id_a = id_b; pa = pb; da = db; a_in = b_in;
+            }
+            cur_b = nxt_b;
+            n_poly = n_out;
+        }
+    }
+    if (n_poly >= 3u) {
+        s_clip_st[0u][lid] = gtid;
+        s_clip_st[1u][lid] = tri_local;
+        s_clip_st[2u][lid] = (n_poly << 1u) | cur_b;
+        atomicMax(s_max_npoly, n_poly);
+    }
+#else
     uint lid = gl_LocalInvocationIndex;
     uint cur_b = 0u;
     uint n_poly = 3u;
@@ -1040,6 +1150,7 @@ void run_one_tri(uint tid, uint meta_idx, bool small_coop, uint eff_tpi, uint ef
                         clip_verts[v2 * pc.vert_stride_vec4]);
         }
     }
+#endif
 }
 
 void flush_big_tris(bool use_hiz, uint dop, bool direct_2d, bool dtest, bool peel_mode, bool db_en) {
@@ -1049,11 +1160,27 @@ void flush_big_tris(bool use_hiz, uint dop, bool direct_2d, bool dtest, bool pee
         for (uint b = 0u; b < nbig; ++b) {
             uint raw_btid = s_big_tid[b];
             uint btid = mat_pack ? (raw_btid & 0x00FFFFFFu) : raw_btid;
+#ifdef SMRAST_BIN_STRIPED
+            uvec4 raw_bb = s_big_bb[b];
+            uint inact = raw_bb.x >> 31u;
+            uint blane = (raw_bb.y >> 16u) & 0x3Fu;
+            uvec4 bb   = uvec4(raw_bb.x & 0x7FFFFFFFu, raw_bb.y & 0xFFFFu, raw_bb.z, raw_bb.w);
+            if (bb.x > bb.z || bb.y > bb.w || bb.z >= pc.tiles_x || bb.w >= pc.tiles_y) continue;
+            vec2 bz   = s_big_z[b];
+            vec2 bdb  = s_big_db[b];
+            TriSetup bts;
+            bts.v0   = s_cpos[inact][0u][blane];
+            bts.v1   = s_cpos[inact][1u][blane];
+            bts.v2   = s_cpos[inact][2u][blane];
+            bts.area = s_cpos[inact][3u][blane];
+            bts.idx  = floatBitsToUint(s_cpos[inact][4u][blane]);
+#else
             uvec4 bb  = s_big_bb[b];
             if (bb.x > bb.z || bb.y > bb.w || bb.z >= pc.tiles_x || bb.w >= pc.tiles_y) continue;
             vec2 bz   = s_big_z[b];
             vec2 bdb  = s_big_db[b];
             TriSetup bts = tris[btid];
+#endif
             vec4 be0 = make_edge(bts.v1.xy, bts.v2.xy);
             vec4 be1 = make_edge(bts.v2.xy, bts.v0.xy);
             vec4 be2 = make_edge(bts.v0.xy, bts.v1.xy);
@@ -1061,7 +1188,13 @@ void flush_big_tris(bool use_hiz, uint dop, bool direct_2d, bool dtest, bool pee
             uint bh   = bb.w - bb.y + 1u;
             uint tot  = bw * bh;
             float b_pad = float(((pc.flags2 >> 27u) & 3u) * (((pc.flags & 0x10000000u) != 0u) ? 2u : 1u));
+#ifdef SMRAST_BIN_STRIPED
+            uint _i0 = gl_WorkGroupID.y * 64u + gl_LocalInvocationIndex;
+            uint _is = gl_NumWorkGroups.y * 64u;
+            for (uint idx = _i0; idx < tot; idx += _is) {
+#else
             for (uint idx = gl_LocalInvocationIndex; idx < tot; idx += 64u) {
+#endif
                 uint tx = bb.x + (idx % bw);
                 uint ty = bb.y + (idx / bw);
                 if (!tri_overlaps_tile(be0, be1, be2, tx, ty, b_pad)) continue;
@@ -1083,6 +1216,38 @@ void flush_big_tris(bool use_hiz, uint dop, bool direct_2d, bool dtest, bool pee
         }
     }
 }
+
+#ifdef SMRAST_BIN_STRIPED
+void flush_striped_fans(bool use_hiz, uint dop, bool direct_2d, bool dtest, bool peel_mode, bool db_en) {
+    barrier();
+    uint max_np = min(s_max_npoly, 16u);
+    uint lid = gl_LocalInvocationIndex;
+    uint st = s_clip_st[2u][lid];
+    uint np = st >> 1u;
+    uint cb = st & 1u;
+    uint inact = 1u - cb;
+    uint gtid = s_clip_st[0u][lid];
+    uint tri_local = s_clip_st[1u][lid];
+    uint tri_ord = gl_WorkGroupID.x * 64u + lid;
+    for (uint k = 2u; k < max_np; ++k) {
+        if (k < np) {
+            uint v0 = s_clip_id[cb][0u][lid];
+            uint v1 = s_clip_id[cb][k - 1u][lid];
+            uint v2 = s_clip_id[cb][k][lid];
+            uint emit_tid = (k == 2u) ? gtid : (pc.extra_tri_base + tri_ord * 16u + (k - 3u));
+            process_tri(emit_tid, tri_local, v0, v1, v2,
+                        s_cpos[cb][0u][lid], s_cpos[cb][k - 1u][lid], s_cpos[cb][k][lid], inact);
+        }
+        barrier();
+        if (s_big_cnt > 0u) {
+            flush_big_tris(use_hiz, dop, direct_2d, dtest, peel_mode, db_en);
+            barrier();
+            if (lid == 0u) s_big_cnt = 0u;
+            barrier();
+        }
+    }
+}
+#endif
 
 void main() {
     uint meta_idx = pc.meta_idx;
@@ -1113,6 +1278,14 @@ void main() {
             ? SmIdxBdaU32(packUint2x32(uvec2(disp_cmds[4814u], disp_cmds[4815u])))
             : SmIdxBdaU32(0ul);
 #endif
+#ifdef SMRAST_BIN_STRIPED
+        s_clip_st[2u][gl_LocalInvocationIndex] = 0u;
+        if (gl_LocalInvocationIndex == 0u) { s_big_cnt = 0u; s_max_npoly = 0u; }
+        barrier();
+        for (uint ws_it = 0u; ws_it < 1u; ++ws_it) {
+            if (gl_LocalInvocationIndex == 0u) {
+                uint cb = gl_WorkGroupID.x * 64u;
+#else
         if (gl_LocalInvocationIndex == 0u) {
             s_big_cnt = 0u;
             if (mega_small_coop) { s_out_n = 0u; s_tx0 = pc.tiles_x; s_ty0 = pc.tiles_y; s_tx1 = 0u; s_ty1 = 0u; }
@@ -1121,6 +1294,7 @@ void main() {
         for (uint ws_it = 0u; ws_it < 65536u; ++ws_it) {
             if (gl_LocalInvocationIndex == 0u) {
                 uint cb = atomicAdd(disp_cmds[4227u], 64u); // SM_DC_WS_MEGA_BIN
+#endif
                 s_mega_chunk = cb;
                 if (cb < tot_tris) {
                     uint lo0 = 0u, hi0 = K - 1u;
@@ -1171,6 +1345,11 @@ void main() {
                     run_one_tri(gid - draw_tb, meta_idx, false, draw_tpi, draw_vpi, draw_cvb, draw_tb, idx_slot);
                 }
             }
+#ifdef SMRAST_BIN_STRIPED
+            flush_striped_fans(batch_hiz, batch_dop, batch_d2d,
+                               ((pc.flags & 8u) != 0u) && ((pc.flags2 & 4096u) == 0u),
+                               (pc.flags2 & 4u) != 0u, (pc.flags2 & 2048u) != 0u);
+#else
             barrier();
             if (s_big_cnt > 0u) {
                 bool batch_dtest = ((pc.flags & 8u) != 0u) && ((pc.flags2 & 4096u) == 0u);
@@ -1180,6 +1359,7 @@ void main() {
                 barrier();
                 if (gl_LocalInvocationIndex == 0u) s_big_cnt = 0u;
             }
+#endif
         }
         if (mega_small_coop) {
             barrier();
@@ -1221,7 +1401,12 @@ void main() {
         }
         barrier();
     } else {
+#ifdef SMRAST_BIN_STRIPED
+        s_clip_st[2u][gl_LocalInvocationIndex] = 0u;
+        if (gl_LocalInvocationIndex == 0u) { s_big_cnt = 0u; s_max_npoly = 0u; }
+#else
         if (gl_LocalInvocationIndex == 0u) s_big_cnt = 0u;
+#endif
         barrier();
     }
 
@@ -1401,11 +1586,18 @@ void main() {
             disp_cmds[4255u] = 0u;
         }
     } else {
+#ifdef SMRAST_BIN_STRIPED
+        flush_striped_fans(((pc.flags & 8192u) != 0u) && ((pc.flags2 & 4096u) == 0u),
+                           (pc.flags >> 4u) & 7u, (pc.flags & 32768u) != 0u,
+                           ((pc.flags & 8u) != 0u) && ((pc.flags2 & 4096u) == 0u),
+                           (pc.flags2 & 4u) != 0u, (pc.flags2 & 2048u) != 0u);
+#else
         // 64-way warp-cooperative large-triangle binning (eliminates single-thread 3,600-tile atomic bottleneck!)
         barrier();
         flush_big_tris(((pc.flags & 8192u) != 0u) && ((pc.flags2 & 4096u) == 0u),
                        (pc.flags >> 4u) & 7u, (pc.flags & 32768u) != 0u,
                        ((pc.flags & 8u) != 0u) && ((pc.flags2 & 4096u) == 0u),
                        (pc.flags2 & 4u) != 0u, (pc.flags2 & 2048u) != 0u);
+#endif
     }
 }

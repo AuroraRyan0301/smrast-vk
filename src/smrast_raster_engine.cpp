@@ -468,7 +468,7 @@ static VkPipeline make_internal_pipe(SmDevice* dev, const char* spv_path, VkPipe
     return pipe;
 }
 
-static bool make_bin_mode_pipes(SmDevice* dev, const char* spv_path, const char* base_name, VkPipelineLayout pl, VkPipeline out[4]) {
+static bool make_bin_mode_pipes(SmDevice* dev, const char* spv_path, const char* base_name, VkPipelineLayout pl, VkPipeline* out, uint32_t count = 4u) {
     static const char* kModeTag[4] = {"leg", "mega_uni", "mega_het", "fquad"};
     std::vector<uint32_t> spv;
     if (!load_spv_file(spv_path, spv)) return false;
@@ -478,7 +478,7 @@ static bool make_bin_mode_pipes(SmDevice* dev, const char* spv_path, const char*
     const bool ps = sm_config().pipe_stats;
     VkPipelineCreateFlags pflags = ps ? (VkPipelineCreateFlags)VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR : 0u;
     bool ok = true;
-    for (uint32_t m = 0; m < 4u; ++m) {
+    for (uint32_t m = 0; m < count; ++m) {
         VkSpecializationMapEntry me{0u, 0u, sizeof(uint32_t)};
         VkSpecializationInfo si{1u, &me, sizeof(uint32_t), &m};
         VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", &si};
@@ -645,8 +645,12 @@ static bool sm_init_raster_pipelines(SmDevice* dev, const char* shader_dir) {
     {
         char bp[512];
         snprintf(bp, sizeof(bp), "%s/smrast_bin.comp.spv", shader_dir);
-        if (make_bin_mode_pipes(dev, bp, "smrast_bin.comp.spv", R.bin_pl, R.bin_pipes))
+        if (make_bin_mode_pipes(dev, bp, "smrast_bin.comp.spv", R.bin_pl, R.bin_pipes, 4u))
             R.bin_pipe = R.bin_pipes[0];
+        if (!dev->pd || dev->pd->caps.max_compute_shared_mem >= 49152u) {
+            snprintf(bp, sizeof(bp), "%s/smrast_bin_striped.comp.spv", shader_dir);
+            (void)make_bin_mode_pipes(dev, bp, "smrast_bin_striped.comp.spv", R.bin_pl, R.bin_st_pipes, 2u);
+        }
     }
     R.prim_bin_pipe   = load_pipe("smrast_prim_bin.comp.spv",      R.bin_pl);
     R.fine_pipe       = load_pipe("smrast_fine.comp.spv",          R.fine_pl);
@@ -662,8 +666,12 @@ static bool sm_init_raster_pipelines(SmDevice* dev, const char* shader_dir) {
         {
             char bp[512];
             snprintf(bp, sizeof(bp), "%s/smrast_bin_bda.comp.spv", shader_dir);
-            if (make_bin_mode_pipes(dev, bp, "smrast_bin_bda.comp.spv", R.bin_pl, R.bin_bda_pipes))
+            if (make_bin_mode_pipes(dev, bp, "smrast_bin_bda.comp.spv", R.bin_pl, R.bin_bda_pipes, 4u))
                 R.bin_bda_pipe = R.bin_bda_pipes[0];
+            if (!dev->pd || dev->pd->caps.max_compute_shared_mem >= 49152u) {
+                snprintf(bp, sizeof(bp), "%s/smrast_bin_bda_striped.comp.spv", shader_dir);
+                (void)make_bin_mode_pipes(dev, bp, "smrast_bin_bda_striped.comp.spv", R.bin_pl, R.bin_bda_st_pipes, 2u);
+            }
         }
         R.idx_scan_pipe = load_pipe("smrast_idx_scan.comp.spv", R.idx_scan_pl);
         load_push_only_pipe("smrast_mdi_compact.comp.spv", 128u, R.mdi_compact_pl, R.mdi_compact_pipe);
@@ -1316,7 +1324,7 @@ void sm_destroy_raster_engine(SmDevice* dev) {
     dev->fn.DeviceWaitIdle(dev->real_dev);
     sm_hopper_destroy(dev);
     auto dpipe = [&](VkPipeline& p) { if (p) { dev->fn.DestroyPipeline(dev->real_dev, p, nullptr); p = VK_NULL_HANDLE; } };
-    dpipe(R.clear_pipe); R.bin_pipe = VK_NULL_HANDLE; R.bin_bda_pipe = VK_NULL_HANDLE; for (int _i = 0; _i < 4; ++_i) { dpipe(R.bin_pipes[_i]); dpipe(R.bin_bda_pipes[_i]); } dpipe(R.prim_bin_pipe); dpipe(R.fine_pipe); dpipe(R.occ_fine_pipe); dpipe(R.ind_prep_pipe); dpipe(R.mdi_compact_pipe); dpipe(R.qadd_pipe); dpipe(R.mesh_prep_pipe); dpipe(R.idx_scan_pipe);
+    dpipe(R.clear_pipe); R.bin_pipe = VK_NULL_HANDLE; R.bin_bda_pipe = VK_NULL_HANDLE; for (int _i = 0; _i < 4; ++_i) { dpipe(R.bin_pipes[_i]); dpipe(R.bin_bda_pipes[_i]); } for (int _i = 0; _i < 2; ++_i) { dpipe(R.bin_st_pipes[_i]); dpipe(R.bin_bda_st_pipes[_i]); } dpipe(R.prim_bin_pipe); dpipe(R.fine_pipe); dpipe(R.occ_fine_pipe); dpipe(R.ind_prep_pipe); dpipe(R.mdi_compact_pipe); dpipe(R.qadd_pipe); dpipe(R.mesh_prep_pipe); dpipe(R.idx_scan_pipe);
     if (R.mdi_compact_pl) { dev->fn.DestroyPipelineLayout(dev->real_dev, R.mdi_compact_pl, nullptr); R.mdi_compact_pl = VK_NULL_HANDLE; }
     if (R.qadd_pl)        { dev->fn.DestroyPipelineLayout(dev->real_dev, R.qadd_pl, nullptr);        R.qadd_pl = VK_NULL_HANDLE; }
     if (R.mesh_prep_pl)   { dev->fn.DestroyPipelineLayout(dev->real_dev, R.mesh_prep_pl, nullptr);   R.mesh_prep_pl = VK_NULL_HANDLE; }

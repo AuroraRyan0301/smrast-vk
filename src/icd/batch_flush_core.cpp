@@ -660,22 +660,23 @@ void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
                 meta_base, K, cap_tiles, hbin_ctas);
             m_bin_direct_depth = (m_hopper_bin_ok && (b_fl2 & 0x10000000u) != 0u);
             if (!m_hopper_bin_ok) {
+                const uint32_t req_wgs = std::max<uint32_t>(1u, (B.accum_tris + 63u) / 64u);
+                const uint32_t bin_wgs = occ_small_coop ? 1u : std::min<uint32_t>(max_pers_wgs * 2u, req_wgs);
+                const uint32_t bin_f2 = b_fl2 & ~0x30000000u;
+                const uint32_t bin_by = (!B.is_indirect && !occ_small_coop && req_wgs == bin_wgs)
+                    ? sm_bin_stripe_y(dev->rast, S, use_mega_idx_reuse, B.accum_tris, B.tx, B.ty, b_fl, bin_f2, B.extra_v_base, B.extra_t_base) : 1u;
                 dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                        sm_select_bin_pipe(dev->rast, use_mega_idx_reuse, b_fl, b_fl2));
+                                        sm_select_bin_pipe(dev->rast, use_mega_idx_reuse, b_fl, b_fl2, bin_by > 1u));
                 dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.bin_pl, 0, 1, &B.bin_ds, 0, nullptr);
                 SmBinPC bpc = { 0u, B.vert_stride_vec4, B.W, B.H, B.tx, B.ty, b_max_tpt, b_fl,
                                 d0.vp.x, d0.vp.y, d0.vp.width, d0.vp.height, d0.vp.minDepth, d0.vp.maxDepth,
                                 d0.sc_x0, d0.sc_y0, d0.sc_x1, d0.sc_y1,
                                 1u, 1u, B.extra_v_base, B.extra_t_base,
                                 d0.dbias_const, d0.dbias_slope, d0.dbias_clamp, d0.line_width,
-                                meta_base, K, b_fl2 & ~0x30000000u, d0.min_db, d0.max_db, cap_tiles };
+                                meta_base, K, bin_f2, d0.min_db, d0.max_db, cap_tiles };
                 dev->fn.CmdPushConstants(scb->real_cb, dev->rast.bin_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bpc), &bpc);
-                if (B.is_indirect) {
-                    dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, (VkDeviceSize)SM_DC_MEGA_BIN_IND * 4u);
-                } else {
-                    uint32_t bin_wgs = occ_small_coop ? 1u : std::min<uint32_t>(max_pers_wgs * 2u, std::max<uint32_t>(1u, (B.accum_tris + 63u) / 64u));
-                    dev->fn.CmdDispatch(scb->real_cb, bin_wgs, 1, 1);
-                }
+                if (B.is_indirect) dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, (VkDeviceSize)SM_DC_MEGA_BIN_IND * 4u);
+                else               dev->fn.CmdDispatch(scb->real_cb, bin_wgs, bin_by, 1u);
             }
         }
     } else {
