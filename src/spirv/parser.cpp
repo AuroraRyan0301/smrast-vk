@@ -2370,7 +2370,18 @@ SmSpirvFsNormalInfo sm_spirv_detect_fs_normal_mrt(const std::vector<uint32_t>& s
         }
         uint32_t half_mul_add_cnt = 0u;
         uint32_t norm_ops_cnt = 0u;
-        uint32_t oct_div_abs_cnt = 0u;
+        uint32_t oct_div_cnt = 0u, oct_abs_cnt = 0u;
+        auto mul_chain_has_half = [&](auto& self, uint32_t id, uint32_t hops) -> bool {
+            if (is_near(id, 0.5f)) return true;
+            if (hops == 0u) return false;
+            auto oit = defs.find(id);
+            if (oit == defs.end()) return false;
+            const DefNode& od = oit->second;
+            if ((od.op == kOpFMul || od.op == kOpVectorTimesScalar) && od.nargs == 2u) {
+                return self(self, od.args[0], hops - 1u) || self(self, od.args[1], hops - 1u);
+            }
+            return false;
+        };
         bool has_log2 = false, has_exp2 = false, has_pow025 = false, has_pow_fn = false;
         bool has_nibble_pack = false, has_scale_2047 = false, has_int_bitpack = false;
 
@@ -2383,15 +2394,14 @@ SmSpirvFsNormalInfo sm_spirv_detect_fs_normal_mrt(const std::vector<uint32_t>& s
             if (dn.op == kOpFAdd && dn.nargs == 2u) {
                 if (depth <= 5u && (is_near(dn.args[0], 0.5f) || is_near(dn.args[1], 0.5f))) {
                     uint32_t other = is_near(dn.args[0], 0.5f) ? dn.args[1] : dn.args[0];
-                    auto oit = defs.find(other);
-                    if (oit != defs.end() && (oit->second.op == kOpFMul || oit->second.op == kOpVectorTimesScalar) &&
-                        oit->second.nargs == 2u &&
-                        (is_near(oit->second.args[0], 0.5f) || is_near(oit->second.args[1], 0.5f))) {
+                    if (!is_near(other, 0.5f) && mul_chain_has_half(mul_chain_has_half, other, 4u)) {
                         half_mul_add_cnt++;
                     }
                 }
             } else if (dn.op == kOpExtInst && dn.ext_op == kGlslFma && dn.nargs == 3u) {
-                if (depth <= 5u && is_near(dn.args[1], 0.5f) && is_near(dn.args[2], 0.5f)) {
+                if (depth <= 5u && is_near(dn.args[2], 0.5f) &&
+                    (mul_chain_has_half(mul_chain_has_half, dn.args[0], 3u) ||
+                     mul_chain_has_half(mul_chain_has_half, dn.args[1], 3u))) {
                     half_mul_add_cnt++;
                 }
             } else if (dn.op == kOpExtInst && (dn.ext_op == kGlslNormalize || dn.ext_op == kGlslInverseSqrt || dn.ext_op == kGlslCross)) {
@@ -2415,9 +2425,9 @@ SmSpirvFsNormalInfo sm_spirv_detect_fs_normal_mrt(const std::vector<uint32_t>& s
             } else if (dn.op == kOpExtInst && (dn.ext_op == kGlslFract || dn.ext_op == kGlslFloor) && depth <= 5u) {
                 if (has_scale_2047) has_nibble_pack = true;
             } else if (dn.op == kOpFDiv && depth <= 8u) {
-                oct_div_abs_cnt++;
+                oct_div_cnt++;
             } else if (dn.op == kOpExtInst && dn.ext_op == kGlslFAbs && depth <= 8u) {
-                oct_div_abs_cnt++;
+                oct_abs_cnt++;
             }
             if (depth < 14u) {
                 for (uint32_t k = 0u; k < dn.nargs; ++k) {
@@ -2436,7 +2446,7 @@ SmSpirvFsNormalInfo sm_spirv_detect_fs_normal_mrt(const std::vector<uint32_t>& s
         bool is_oct = false;
         if (half_mul_add_cnt >= 2u || (half_mul_add_cnt >= 1u && norm_ops_cnt >= 1u)) {
             score = 100 + (int32_t)std::min<uint32_t>(half_mul_add_cnt, 4u) * 10 + (int32_t)std::min<uint32_t>(norm_ops_cnt, 5u) * 5;
-        } else if (norm_ops_cnt >= 2u && oct_div_abs_cnt >= 3u && !has_log2) {
+        } else if (norm_ops_cnt >= 2u && oct_div_cnt >= 1u && oct_abs_cnt >= 1u && (oct_div_cnt + oct_abs_cnt) >= 3u && !has_log2) {
             score = 65 + (int32_t)std::min<uint32_t>(norm_ops_cnt, 5u) * 4;
             is_oct = true;
         }

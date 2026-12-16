@@ -96,6 +96,7 @@ struct SmReplayTapRpLog {
     bool color_swapchain[SM_REPLAY_TAP_MAX_MRT]{};
     uint32_t depth_fmt = 0;
     uint64_t dep_img_id = 0;
+    uint64_t col0_img_id = 0;
     bool is_dynamic = false;
     uint32_t draw_count = 0;
     uint32_t mesh_draw_count = 0;

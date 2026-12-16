@@ -282,6 +282,109 @@ bool VkReplayEngine::ensure_tap_id_targets(uint32_t w, uint32_t h, VkFormat dept
     return true;
 }
 
+bool VkReplayEngine::ensure_tap_id_aux_depth(uint32_t w, uint32_t h, VkFormat depth_fmt, uint32_t slot,
+                                             bool need_legacy_rp, TapIdDepthSnap& out) {
+    out = TapIdDepthSnap{};
+    if (w == 0 || h == 0 || depth_fmt == VK_FORMAT_UNDEFINED) return false;
+    if (need_legacy_rp && !tap_id_view) return false;
+    auto ensure_legacy = [&](TapIdAuxDepth& a) -> bool {
+        if (!need_legacy_rp) return true;
+        if (!a.rp) {
+            VkAttachmentDescription atts[2]{};
+            atts[0].format = VK_FORMAT_R8G8B8A8_UNORM;
+            atts[0].samples = VK_SAMPLE_COUNT_1_BIT;
+            atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            atts[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            atts[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            atts[0].initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            atts[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            atts[1].format = depth_fmt;
+            atts[1].samples = VK_SAMPLE_COUNT_1_BIT;
+            atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            atts[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            atts[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            atts[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            atts[1].initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+            atts[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+            VkAttachmentReference col_ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+            VkAttachmentReference dep_ref{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+            VkSubpassDescription sub{};
+            sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            sub.colorAttachmentCount = 1;
+            sub.pColorAttachments = &col_ref;
+            sub.pDepthStencilAttachment = &dep_ref;
+            VkRenderPassCreateInfo rpci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, 0, 2, atts, 1, &sub, 0, nullptr};
+            if (CreateRenderPass(dev, &rpci, nullptr, &a.rp) != VK_SUCCESS) { a.rp = VK_NULL_HANDLE; return false; }
+        }
+        if (a.fb && a.fb_color_view != tap_id_view) {
+            slots[cur_slot].destroys.fbs.push_back(a.fb);
+            a.fb = VK_NULL_HANDLE;
+            a.fb_color_view = VK_NULL_HANDLE;
+        }
+        if (!a.fb) {
+            VkImageView fb_views[2] = {tap_id_view, a.depth_view};
+            VkFramebufferCreateInfo fbci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, nullptr, 0, a.rp, 2, fb_views, w, h, 1};
+            if (CreateFramebuffer(dev, &fbci, nullptr, &a.fb) != VK_SUCCESS) { a.fb = VK_NULL_HANDLE; return false; }
+            a.fb_color_view = tap_id_view;
+        }
+        return true;
+    };
+    auto fill_out = [&](const TapIdAuxDepth& a) {
+        out = TapIdDepthSnap{a.depth_img, a.depth_view, a.rp, a.fb, a.depth_fmt, a.w, a.h};
+    };
+    for (size_t i = 0; i < tap_id_aux_depth_cache.size(); ++i) {
+        auto& a = tap_id_aux_depth_cache[i];
+        if (a.w == w && a.h == h && a.depth_fmt == depth_fmt && a.slot == slot) {
+            if (!ensure_legacy(a)) return false;
+            if (i + 1u < tap_id_aux_depth_cache.size()) {
+                TapIdAuxDepth found = a;
+                tap_id_aux_depth_cache.erase(tap_id_aux_depth_cache.begin() + (ptrdiff_t)i);
+                tap_id_aux_depth_cache.push_back(found);
+            }
+            fill_out(tap_id_aux_depth_cache.back());
+            return true;
+        }
+    }
+    TapIdAuxDepth a{};
+    a.w = w; a.h = h; a.slot = slot; a.depth_fmt = depth_fmt;
+    auto destroy_unused = [&]() {
+        if (a.fb && DestroyFramebuffer) DestroyFramebuffer(dev, a.fb, nullptr);
+        if (a.rp && DestroyRenderPass) DestroyRenderPass(dev, a.rp, nullptr);
+        if (a.depth_view && DestroyImageView) DestroyImageView(dev, a.depth_view, nullptr);
+        if (a.depth_img && DestroyImage) DestroyImage(dev, a.depth_img, nullptr);
+        if (a.depth_mem && FreeMemory) FreeMemory(dev, a.depth_mem, nullptr);
+    };
+    VkImageCreateInfo dci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, depth_fmt,
+        {w, h, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+    if (CreateImage(dev, &dci, nullptr, &a.depth_img) != VK_SUCCESS) { destroy_unused(); return false; }
+    VkMemoryRequirements dmr{}; GetImageMemoryRequirements(dev, a.depth_img, &dmr);
+    VkMemoryAllocateInfo dmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, dmr.size,
+        find_mem_type(dmr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+    if (AllocateMemory(dev, &dmai, nullptr, &a.depth_mem) != VK_SUCCESS ||
+        BindImageMemory(dev, a.depth_img, a.depth_mem, 0) != VK_SUCCESS) { destroy_unused(); return false; }
+    VkImageViewCreateInfo dvci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, a.depth_img,
+        VK_IMAGE_VIEW_TYPE_2D, depth_fmt, {}, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
+    if (CreateImageView(dev, &dvci, nullptr, &a.depth_view) != VK_SUCCESS) { destroy_unused(); return false; }
+    if (!ensure_legacy(a)) { destroy_unused(); return false; }
+    constexpr size_t kMaxTapIdAuxDepths = 16u;
+    if (tap_id_aux_depth_cache.size() >= kMaxTapIdAuxDepths) {
+        const TapIdAuxDepth ev = tap_id_aux_depth_cache.front();
+        tap_id_aux_depth_cache.erase(tap_id_aux_depth_cache.begin());
+        auto& dd = slots[cur_slot].destroys;
+        if (ev.fb) dd.fbs.push_back(ev.fb);
+        if (ev.rp) dd.rpasses.push_back(ev.rp);
+        if (ev.depth_view) dd.iviews.push_back(ev.depth_view);
+        if (ev.depth_img) dd.imgs.push_back(ev.depth_img);
+        if (ev.depth_mem) dd.mems.push_back({ev.depth_mem, false});
+    }
+    tap_id_aux_depth_cache.push_back(a);
+    fill_out(tap_id_aux_depth_cache.back());
+    return true;
+}
+
 VkPipeline VkReplayEngine::get_or_create_id_pipe(uint64_t pipe_id, VkFormat depth_fmt, bool is_dynamic) {
     if (!ensure_tap_id_fs()) return VK_NULL_HANDLE;
     uint64_t key = pipe_id ^ ((uint64_t)depth_fmt * 0x9E3779B97F4A7C15ull) ^ (is_dynamic ? 1ull : 0x5555ull);
@@ -662,10 +765,11 @@ bool VkReplayEngine::ensure_tap_gpu_reducer(uint32_t slot) {
     return true;
 }
 
-VkPipeline VkReplayEngine::get_or_create_inline_asset_pipe(uint64_t pipe_id, const VkFormat* col_fmts, uint32_t nc, VkFormat depth_fmt, VkFormat stencil_fmt) {
+VkPipeline VkReplayEngine::get_or_create_inline_asset_pipe(uint64_t pipe_id, const VkFormat* col_fmts, uint32_t nc, VkFormat depth_fmt, VkFormat stencil_fmt, bool draw_only) {
     TapAssetPipeKey key{};
     key.pipe_id = pipe_id;
     key.nc = nc;
+    key.draw_only = draw_only;
     key.depth_fmt = depth_fmt;
     key.stencil_fmt = stencil_fmt;
     for (uint32_t i = 0; i < nc && i < 8u; ++i) key.col_fmts[i] = col_fmts[i];
@@ -753,8 +857,8 @@ VkPipeline VkReplayEngine::get_or_create_inline_asset_pipe(uint64_t pipe_id, con
 
     // Track B: Pure FS SPIR-V IR pass appending [nc] Asset-Texture MRT (+ [nc+1] DrawID MRT when nc <= 6).
     // When nc == 7 (e.g. UE5 7-MRT BasePass), maxColorAttachments == 8 allows 1 extra slot [7] for Asset-MRT!
-    const bool has_draw_mrt = (nc <= 6u);
-    const uint32_t extra_mrts = has_draw_mrt ? 2u : 1u;
+    const bool has_draw_mrt = draw_only ? true : (nc <= 6u);
+    const uint32_t extra_mrts = draw_only ? 1u : (has_draw_mrt ? 2u : 1u);
     bool fs_patched = false;
     bool fs_has_asset_tex = false;
     if (fs_idx >= 0 && stage_spvs[fs_idx]) {
@@ -762,10 +866,13 @@ VkPipeline VkReplayEngine::get_or_create_inline_asset_pipe(uint64_t pipe_id, con
         fck.skey = stage_skeys[fs_idx];
         fck.nc = nc;
         fck.has_draw_mrt = has_draw_mrt;
+        fck.draw_only = draw_only;
         uint32_t col_fmts_u32[8]{};
-        for (uint32_t fi = 0u; fi < nc && fi < 8u; ++fi) {
-            col_fmts_u32[fi] = static_cast<uint32_t>(col_fmts[fi]);
-            fck.col_fmts[fi] = col_fmts_u32[fi];
+        if (!draw_only) {
+            for (uint32_t fi = 0u; fi < nc && fi < 8u; ++fi) {
+                col_fmts_u32[fi] = static_cast<uint32_t>(col_fmts[fi]);
+                fck.col_fmts[fi] = col_fmts_u32[fi];
+            }
         }
         auto fcit = (stage_skeys[fs_idx] != 0ull) ? tap_asset_fs_cache.find(fck) : tap_asset_fs_cache.end();
         if (fcit != tap_asset_fs_cache.end()) {
@@ -777,48 +884,62 @@ VkPipeline VkReplayEngine::get_or_create_inline_asset_pipe(uint64_t pipe_id, con
         } else {
             std::vector<uint32_t> pfs = *stage_spvs[fs_idx];
             VkShaderModule nm = VK_NULL_HANDLE;
-            SmSpirvAssetTexPatchResult atr = sm_spirv_patch_fs_append_asset_mrt(
-                pfs, nc, has_draw_mrt ? (nc + 1u) : 0xFFFFFFFFu, col_fmts_u32, std::min(nc, 8u));
-            if (atr.patched) {
+            bool patched_ok = false;
+            bool has_tex_ok = false;
+            if (draw_only) {
+                patched_ok = sm_spirv_patch_fs_append_draw_id_mrt(pfs, nc);
+                has_tex_ok = true;
+            } else {
+                SmSpirvAssetTexPatchResult atr = sm_spirv_patch_fs_append_asset_mrt(
+                    pfs, nc, has_draw_mrt ? (nc + 1u) : 0xFFFFFFFFu, col_fmts_u32, std::min(nc, 8u));
+                patched_ok = atr.patched;
+                has_tex_ok = atr.has_tex_sample;
+            }
+            if (patched_ok) {
                 VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, pfs.size() * 4u, pfs.data()};
                 if (CreateShaderModule(dev, &smci, nullptr, &nm) == VK_SUCCESS && nm) {
                     stages[fs_idx].module = nm;
                     tap_asset_patched_mods.push_back(nm);
-                    fs_has_asset_tex = atr.has_tex_sample;
+                    fs_has_asset_tex = has_tex_ok;
                     fs_patched = true;
                 }
             }
-            if (stage_skeys[fs_idx] != 0ull) tap_asset_fs_cache[fck] = {nm, atr.has_tex_sample};
+            if (stage_skeys[fs_idx] != 0ull) tap_asset_fs_cache[fck] = {nm, has_tex_ok};
         }
     }
 
-    // Write to [nc] Asset-Texture MRT (+ [nc+1] DrawID MRT when nc <= 6) ONLY for opaque textured scene geometry
+    // Write to extra MRT(s) ONLY for opaque scene geometry (in draw_only mode, include untextured opaque too)
     uint32_t any_blend_mask = 0u;
     for (uint32_t i = 0; i < nc && i < cbs.size(); ++i) {
         if (cbs[i].blendEnable == VK_TRUE) any_blend_mask |= (1u << i);
     }
     uint32_t cwm0 = (!cbs.empty()) ? (uint32_t)cbs[0].colorWriteMask : 0xFu;
-    const bool write_asset_mrts = fs_patched && fs_has_asset_tex && (any_blend_mask == 0u) && (cwm0 != 0u);
+    const bool write_extra_mrts = fs_patched && (draw_only || fs_has_asset_tex) && (any_blend_mask == 0u) && (cwm0 != 0u) && (!draw_only || logic_en == 0u);
     std::vector<VkPipelineColorBlendAttachmentState> ext_cbs(nc + extra_mrts);
     for (uint32_t i = 0; i < nc; ++i) {
         if (i < cbs.size()) ext_cbs[i] = cbs[i];
         else { ext_cbs[i] = {}; ext_cbs[i].colorWriteMask = 0xFu; }
     }
-    // [nc] = R32G32B32A32_UINT Track B pixel-level Asset-Texture descriptor capture
-    ext_cbs[nc] = {};
-    ext_cbs[nc].blendEnable = VK_FALSE;
-    ext_cbs[nc].colorWriteMask = write_asset_mrts ? 0xFu : 0u;
-    if (has_draw_mrt) {
-        // [nc+1] = R8G8B8A8_UNORM hardware draw_id via BlendConstants
-        ext_cbs[nc + 1u] = {};
-        ext_cbs[nc + 1u].blendEnable = VK_TRUE;
-        ext_cbs[nc + 1u].srcColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_COLOR;
-        ext_cbs[nc + 1u].dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
-        ext_cbs[nc + 1u].colorBlendOp = VK_BLEND_OP_ADD;
-        ext_cbs[nc + 1u].srcAlphaBlendFactor = VK_BLEND_FACTOR_CONSTANT_ALPHA;
-        ext_cbs[nc + 1u].dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
-        ext_cbs[nc + 1u].alphaBlendOp = VK_BLEND_OP_ADD;
-        ext_cbs[nc + 1u].colorWriteMask = write_asset_mrts ? 0xFu : 0u;
+    auto make_draw_blend = [&]() {
+        VkPipelineColorBlendAttachmentState d{};
+        d.blendEnable = VK_TRUE;
+        d.srcColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_COLOR;
+        d.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+        d.colorBlendOp = VK_BLEND_OP_ADD;
+        d.srcAlphaBlendFactor = VK_BLEND_FACTOR_CONSTANT_ALPHA;
+        d.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        d.alphaBlendOp = VK_BLEND_OP_ADD;
+        d.colorWriteMask = write_extra_mrts ? 0xFu : 0u;
+        return d;
+    };
+    if (draw_only) {
+        ext_cbs[nc] = make_draw_blend();
+    } else {
+        // [nc] = R32G32B32A32_UINT Track B pixel-level Asset-Texture descriptor capture
+        ext_cbs[nc] = {};
+        ext_cbs[nc].blendEnable = VK_FALSE;
+        ext_cbs[nc].colorWriteMask = write_extra_mrts ? 0xFu : 0u;
+        if (has_draw_mrt) ext_cbs[nc + 1u] = make_draw_blend();
     }
     VkPipelineColorBlendStateCreateInfo cb_st{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0,
         (VkBool32)logic_en, (VkLogicOp)logic_op, nc + extra_mrts, ext_cbs.data(), {bconst[0], bconst[1], bconst[2], bconst[3]}};
@@ -908,8 +1029,12 @@ VkPipeline VkReplayEngine::get_or_create_inline_asset_pipe(uint64_t pipe_id, con
     }
     std::vector<VkFormat> ext_fmts(nc + extra_mrts);
     for (uint32_t i = 0; i < nc; ++i) ext_fmts[i] = col_fmts[i];
-    ext_fmts[nc] = VK_FORMAT_R32G32B32A32_UINT;
-    if (has_draw_mrt) ext_fmts[nc + 1u] = VK_FORMAT_R8G8B8A8_UNORM;
+    if (draw_only) {
+        ext_fmts[nc] = VK_FORMAT_R8G8B8A8_UNORM;
+    } else {
+        ext_fmts[nc] = VK_FORMAT_R32G32B32A32_UINT;
+        if (has_draw_mrt) ext_fmts[nc + 1u] = VK_FORMAT_R8G8B8A8_UNORM;
+    }
     VkPipelineRenderingCreateInfo dr_ci{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, nullptr, dr_view_mask,
         nc + extra_mrts, ext_fmts.data(), depth_fmt, stencil_fmt};
     if (has_fsr && fsr_ci.fragmentSize.width > 0u) dr_ci.pNext = &fsr_ci;
@@ -963,18 +1088,20 @@ void VkReplayEngine::tap_record_img_copy(VkCommandBuffer cb, uint32_t rp_idx, ui
     // When auto-exporting multi-bucket DX12 GBuffers, reuse the existing staging slot per att_idx
     // so the GPU overwrites in-place (constant ~45 MB footprint, always holds the final composite GBuffer).
     size_t reuse_idx = SIZE_MAX;
+    bool reuse_buf = false;
     uint64_t off = (tap_frame.staging_cursor + 255ull) & ~255ull;
     if (overwrite_gbuf_slot) {
         auto sit = tap_frame.gbuf_copy_slot.find(att_idx);
         if (sit != tap_frame.gbuf_copy_slot.end() && sit->second < tap_frame.copies.size()) {
-            const auto& prev = tap_frame.copies[sit->second];
+            reuse_idx = sit->second;
+            const auto& prev = tap_frame.copies[reuse_idx];
             if (prev.bytes >= bytes && prev.w == w && prev.h == h) {
-                reuse_idx = sit->second;
+                reuse_buf = true;
                 off = prev.staging_off;
             }
         }
     }
-    if (reuse_idx == SIZE_MAX) {
+    if (!reuse_buf) {
         if (!ensure_tap_staging(off + bytes) || off + bytes > tap_staging_cap) return;
     }
 
@@ -1015,6 +1142,7 @@ void VkReplayEngine::tap_record_img_copy(VkCommandBuffer cb, uint32_t rp_idx, ui
     if (reuse_idx != SIZE_MAX) {
         tap_frame.copies[reuse_idx] = std::move(cr);
         if (is_depth) tap_frame.id_depth_copy_idx = reuse_idx;
+        if (!reuse_buf) tap_frame.staging_cursor = off + bytes;
     } else {
         size_t new_idx = tap_frame.copies.size();
         if (is_depth) tap_frame.id_depth_copy_idx = new_idx;
@@ -1039,7 +1167,7 @@ void VkReplayEngine::tap_snapshot_ds_before_mutate(uint64_t dsid) {
     tap_frame.ds_ref_draws.erase(rit);
 }
 
-void VkReplayEngine::tap_copy_depth_for_id(VkCommandBuffer cb, uint32_t rp_idx, uint32_t draw_count, uint32_t color_count, bool is_dynamic, uint64_t dep_view_id, VkImageLayout dep_lay) {
+void VkReplayEngine::tap_copy_depth_for_id(VkCommandBuffer cb, uint32_t rp_idx, uint32_t draw_count, uint32_t color_count, bool is_dynamic, uint64_t dep_view_id, VkImageLayout dep_lay, bool update_primary_meta, uint64_t col0_img_id) {
     if (!dep_view_id || !CmdCopyImage) return;
     auto vit = view_metas.find(dep_view_id);
     if (vit == view_metas.end()) return;
@@ -1050,7 +1178,33 @@ void VkReplayEngine::tap_copy_depth_for_id(VkCommandBuffer cb, uint32_t rp_idx, 
     uint32_t w = std::max(1u, imit->second.w >> vm.base_mip);
     uint32_t h = std::max(1u, imit->second.h >> vm.base_mip);
     VkFormat fmt = imit->second.fmt;
-    if (!ensure_tap_id_targets(w, h, fmt, !is_dynamic)) return;
+    const bool need_legacy = !is_dynamic;
+
+    TapIdDepthSnap snap{};
+    if (update_primary_meta) {
+        if (!ensure_tap_id_targets(w, h, fmt, need_legacy)) return;
+        snap = TapIdDepthSnap{tap_id_depth_img, tap_id_depth_view, tap_id_rp, tap_id_fb, fmt, w, h};
+    } else {
+        if (!tap_id_img || !tap_id_view || tap_id_w != w || tap_id_h != h) {
+            if (tap_frame.id_target_w != 0u && (tap_frame.id_target_w != w || tap_frame.id_target_h != h)) return;
+            if (!ensure_tap_id_targets(w, h, fmt, need_legacy)) return;
+        }
+        auto existing = tap_frame.id_depth_snaps.find(vm.img_id);
+        if (existing != tap_frame.id_depth_snaps.end() &&
+            existing->second.w == w && existing->second.h == h && existing->second.fmt == fmt &&
+            (!need_legacy || (existing->second.legacy_rp && existing->second.legacy_fb))) {
+            snap = existing->second;
+        } else if (vm.img_id == tap_frame.id_target_dep_img_id && tap_id_depth_img &&
+                   tap_id_depth_fmt == fmt && (!need_legacy || (tap_id_rp && tap_id_fb))) {
+            snap = TapIdDepthSnap{tap_id_depth_img, tap_id_depth_view, tap_id_rp, tap_id_fb, fmt, w, h};
+        } else {
+            auto slit = tap_frame.id_aux_depth_slots.find(vm.img_id);
+            uint32_t slot = (slit != tap_frame.id_aux_depth_slots.end()) ? slit->second : (++tap_frame.id_aux_depth_next_slot);
+            if (!ensure_tap_id_aux_depth(w, h, fmt, slot, need_legacy, snap)) return;
+            tap_frame.id_aux_depth_slots[vm.img_id] = slot;
+        }
+    }
+    VkImage dst_im = snap.img;
 
     VkImageAspectFlags asp = tap_full_aspect(fmt, true);
     VkImageLayout eff_lay = (dep_lay != VK_IMAGE_LAYOUT_UNDEFINED) ? dep_lay : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -1066,7 +1220,7 @@ void VkReplayEngine::tap_copy_depth_for_id(VkCommandBuffer cb, uint32_t rp_idx, 
     pre[pre_cnt++] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
         0, VK_ACCESS_TRANSFER_WRITE_BIT,
         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, tap_id_depth_img,
+        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, dst_im,
         {asp, 0u, 1u, 0u, 1u}};
     CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                        0, 0, nullptr, 0, nullptr, pre_cnt, pre);
@@ -1075,7 +1229,7 @@ void VkReplayEngine::tap_copy_depth_for_id(VkCommandBuffer cb, uint32_t rp_idx, 
     ic.srcSubresource = {asp, vm.base_mip, vm.base_layer, 1u};
     ic.dstSubresource = {asp, 0u, 0u, 1u};
     ic.extent = {w, h, 1u};
-    CmdCopyImage(cb, src_im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tap_id_depth_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+    CmdCopyImage(cb, src_im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
 
     VkImageMemoryBarrier post[2]{};
     uint32_t post_cnt = 0;
@@ -1089,19 +1243,29 @@ void VkReplayEngine::tap_copy_depth_for_id(VkCommandBuffer cb, uint32_t rp_idx, 
     post[post_cnt++] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
         VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT,
         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, tap_id_depth_img,
+        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, dst_im,
         {asp, 0u, 1u, 0u, 1u}};
     CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                        0, 0, nullptr, 0, nullptr, post_cnt, post);
 
-    tap_frame.id_target_rp = rp_idx;
-    if (draw_count > tap_frame.id_target_draws) tap_frame.id_target_draws = draw_count;
-    if (color_count > tap_frame.id_target_max_cc) tap_frame.id_target_max_cc = color_count;
-    tap_frame.id_target_dep_img_id = vm.img_id;
-    tap_frame.id_target_is_dynamic = is_dynamic;
-    tap_frame.id_target_w = w;
-    tap_frame.id_target_h = h;
-    tap_frame.id_target_depth_fmt = fmt;
+    tap_frame.id_depth_snaps[vm.img_id] = snap;
+    if (update_primary_meta) {
+        if (!tap_frame.id_target_gbuf_closed) tap_frame.id_target_rp = rp_idx;
+        if (draw_count > tap_frame.id_target_draws) tap_frame.id_target_draws = draw_count;
+        if (color_count > tap_frame.id_target_max_cc) tap_frame.id_target_max_cc = color_count;
+        tap_frame.id_target_dep_img_id = vm.img_id;
+        if (col0_img_id != 0ull) tap_frame.id_target_col0_img_id = col0_img_id;
+        tap_frame.id_target_is_dynamic = is_dynamic;
+        tap_frame.id_target_w = w;
+        tap_frame.id_target_h = h;
+        tap_frame.id_target_depth_fmt = fmt;
+    } else if (tap_frame.id_target_rp == UINT32_MAX) {
+        tap_frame.id_target_rp = rp_idx;
+        tap_frame.id_target_is_dynamic = is_dynamic;
+        tap_frame.id_target_w = w;
+        tap_frame.id_target_h = h;
+        tap_frame.id_target_depth_fmt = fmt;
+    }
 }
 
 void VkReplayEngine::tap_on_rp_end(VkCommandBuffer cb) {
@@ -1114,45 +1278,84 @@ void VkReplayEngine::tap_on_rp_end(VkCommandBuffer cb) {
     // Track the primary GBuffer depth target (preferring higher resolution & MRT count) and update
     // tap_id_depth_img after EVERY opaque geometry bucket sharing that same depth image so ID-Pass
     // sees the complete final visible depth of all buckets (static world + characters + foliage + hair).
+    // Close the auto GBuffer BasePass window once a single-RT blended HDR lighting pass writes to col0
+    // (e.g. UE5 SceneColor deferred lighting before post-lighting SingleLayerWater), so post-lighting MRT
+    // passes cannot hijack primary_gbuf_rp or overwrite unlit SceneColor.
+    if (tap_cfg.gbuf_rp < 0 && !is_gbuf && !tap_frame.id_target_gbuf_closed &&
+        tap_frame.id_target_col0_img_id != 0ull && rp.color_count == 1u && rp.any_blend &&
+        rp.col0_img_id == tap_frame.id_target_col0_img_id &&
+        (rp.color_fmts[0] == (uint32_t)VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+         rp.color_fmts[0] == (uint32_t)VK_FORMAT_R16G16B16A16_SFLOAT)) {
+        tap_frame.id_target_gbuf_closed = true;
+    }
+
     const bool same_primary_depth = (tap_frame.id_target_dep_img_id != 0 &&
                                      rp.dep_img_id == tap_frame.id_target_dep_img_id &&
                                      rp.width == tap_frame.id_target_w && rp.height == tap_frame.id_target_h);
-    const bool is_better_gbuf = (is_gbuf && (tap_frame.id_target_rp == UINT32_MAX ||
-                                             (tap_cfg.gbuf_rp < 0 &&
-                                              ((uint64_t)rp.width * rp.height > (uint64_t)tap_frame.id_target_w * tap_frame.id_target_h ||
-                                               ((uint64_t)rp.width * rp.height == (uint64_t)tap_frame.id_target_w * tap_frame.id_target_h &&
-                                                rp.color_count > tap_frame.id_target_max_cc)))));
-    // In auto mode, only export the primary GBuffer MRT set (highest color_count on primary depth),
-    // overwriting staging slots in-place across consecutive buckets so we dump the final complete GBuffer.
+    const bool same_primary_col0 = (tap_frame.id_target_col0_img_id != 0 &&
+                                    rp.col0_img_id == tap_frame.id_target_col0_img_id &&
+                                    rp.width == tap_frame.id_target_w && rp.height == tap_frame.id_target_h);
+    // VisBuffer / Nanite / Micropolygon material-resolve RP writes the same GBuffer col0 while testing
+    // against a separate MaterialDepth buffer; keep primary SceneDepth intact and snapshot aux depth for ID-Pass.
+    const bool is_visbuf_resolve_gbuf = (is_gbuf && !same_primary_depth && same_primary_col0 &&
+                                         rp.color_count >= 4u && tap_frame.id_target_max_cc >= 4u);
+    const bool is_better_gbuf = (is_gbuf && !is_visbuf_resolve_gbuf && !tap_frame.id_target_gbuf_closed &&
+                                 (tap_frame.id_target_rp == UINT32_MAX ||
+                                  (tap_cfg.gbuf_rp < 0 &&
+                                   ((uint64_t)rp.width * rp.height > (uint64_t)tap_frame.id_target_w * tap_frame.id_target_h ||
+                                    ((uint64_t)rp.width * rp.height == (uint64_t)tap_frame.id_target_w * tap_frame.id_target_h &&
+                                     rp.color_count > tap_frame.id_target_max_cc)))));
+    if (is_better_gbuf) {
+        tap_frame.id_depth_snaps.clear();
+        tap_frame.id_aux_depth_slots.clear();
+        tap_frame.id_aux_depth_next_slot = 0u;
+    }
     const bool is_same_gbuf_bucket = (is_gbuf && same_primary_depth &&
                                       (rp.any_depth_write || rp.color_count >= tap_frame.id_target_max_cc));
     const bool need_7mrt_id_depth = (tap_cfg.asset_mrt_enabled && tap_frame.inline_7mrt_rps.count(rp.rp_idx) != 0);
     const bool need_id_pass_depth = ((!tap_cfg.asset_mrt_enabled && (tap_cfg.id_pass_enabled || tap_cfg.auto_roi_enabled)) || need_7mrt_id_depth);
-    if (need_id_pass_depth && tap_frame.cur_dep_view != 0 &&
-        (is_better_gbuf || is_same_gbuf_bucket || need_7mrt_id_depth)) {
+    const bool is_primary_depth_update = (is_better_gbuf || (is_same_gbuf_bucket && !tap_frame.id_target_gbuf_closed));
+    const bool want_depth_snap = is_primary_depth_update || is_same_gbuf_bucket || is_visbuf_resolve_gbuf || need_7mrt_id_depth;
+    if (need_id_pass_depth && tap_frame.cur_dep_view != 0 && want_depth_snap) {
+        const bool upd_primary = is_primary_depth_update && !need_7mrt_id_depth;
+        const bool upd_col0 = is_better_gbuf || tap_frame.id_target_col0_img_id == 0ull;
         tap_copy_depth_for_id(cb, rp.rp_idx, rp.draw_count, rp.color_count, rp.is_dynamic,
-                              tap_frame.cur_dep_view, tap_frame.cur_dep_layout);
-    } else if (is_better_gbuf && rp.dep_img_id != 0) {
+                              tap_frame.cur_dep_view, tap_frame.cur_dep_layout,
+                              upd_primary, upd_col0 ? rp.col0_img_id : 0ull);
+    }
+    if (is_better_gbuf && rp.dep_img_id != 0) {
         tap_frame.id_target_rp = rp.rp_idx;
         tap_frame.id_target_dep_img_id = rp.dep_img_id;
+        if (rp.col0_img_id != 0ull) tap_frame.id_target_col0_img_id = rp.col0_img_id;
+        tap_frame.id_target_is_dynamic = rp.is_dynamic;
         tap_frame.id_target_w = rp.width;
         tap_frame.id_target_h = rp.height;
+        tap_frame.id_target_depth_fmt = (VkFormat)rp.depth_fmt;
+        if (rp.color_count > tap_frame.id_target_max_cc) tap_frame.id_target_max_cc = rp.color_count;
+    } else if ((is_visbuf_resolve_gbuf || (is_gbuf && same_primary_depth)) &&
+               !tap_frame.id_target_gbuf_closed && rp.color_count >= tap_frame.id_target_max_cc) {
+        tap_frame.id_target_rp = rp.rp_idx;
         if (rp.color_count > tap_frame.id_target_max_cc) tap_frame.id_target_max_cc = rp.color_count;
     }
     const bool primary_gbuf_mrt = (tap_cfg.gbuf_rp >= 0) ? is_gbuf
-        : (is_gbuf && (tap_frame.id_target_dep_img_id == 0 ||
-                       (rp.dep_img_id == tap_frame.id_target_dep_img_id &&
-                        (rp.color_count >= tap_frame.id_target_max_cc || rp.color_count >= 4u))));
+        : (is_gbuf && !tap_frame.id_target_gbuf_closed &&
+           (tap_frame.id_target_dep_img_id == 0 ||
+            ((same_primary_depth || is_visbuf_resolve_gbuf || is_better_gbuf) &&
+             rp.color_count >= tap_frame.id_target_max_cc)));
+    // Invalidate any premature auto Pre-UI lock captured before a later primary GBuffer bucket.
+    if (tap_cfg.preui_enabled && tap_cfg.preui_rp < 0 && primary_gbuf_mrt) {
+        tap_frame.preui_captured = false;
+    }
     const bool need_gbuf_copy = (tap_cfg.gbuf_enabled && primary_gbuf_mrt);
-    const bool need_roi_depth_only = (!need_gbuf_copy && tap_cfg.auto_roi_enabled && (is_better_gbuf || is_same_gbuf_bucket));
+    const bool need_roi_depth_only = (!need_gbuf_copy && tap_cfg.auto_roi_enabled && !tap_frame.id_target_gbuf_closed && (is_better_gbuf || is_same_gbuf_bucket));
     if (need_gbuf_copy) {
         if (tap_frame.id_target_dep_img_id == 0) {
             tap_frame.id_target_dep_img_id = rp.dep_img_id;
+            if (rp.col0_img_id != 0ull) tap_frame.id_target_col0_img_id = rp.col0_img_id;
             tap_frame.id_target_w = rp.width;
             tap_frame.id_target_h = rp.height;
             tap_frame.id_target_max_cc = rp.color_count;
-        } else if (rp.dep_img_id == tap_frame.id_target_dep_img_id && rp.color_count > tap_frame.id_target_max_cc) {
-            tap_frame.id_target_max_cc = rp.color_count;
+            tap_frame.id_target_rp = rp.rp_idx;
         }
         const bool reuse = (tap_cfg.gbuf_rp < 0);
         for (uint32_t i = 0; i < tap_frame.cur_col_cnt && i < SM_REPLAY_TAP_MAX_MRT; ++i) {
@@ -1160,14 +1363,14 @@ void VkReplayEngine::tap_on_rp_end(VkCommandBuffer cb) {
             snprintf(tag, sizeof(tag), "gbuf_col%u", i);
             tap_record_img_copy(cb, rp.rp_idx, i, tag, tap_frame.cur_col_views[i], tap_frame.cur_col_layouts[i], false, reuse);
         }
-        if (tap_frame.cur_dep_view) {
+        if (tap_frame.cur_dep_view && (!is_visbuf_resolve_gbuf || tap_frame.id_depth_copy_idx == UINT64_MAX)) {
             tap_record_img_copy(cb, rp.rp_idx, SM_REPLAY_TAP_ATT_DEPTH, "gbuf_depth", tap_frame.cur_dep_view, tap_frame.cur_dep_layout, true, reuse);
         }
     } else if (need_roi_depth_only && tap_frame.cur_dep_view) {
         tap_record_img_copy(cb, rp.rp_idx, SM_REPLAY_TAP_ATT_DEPTH, "gbuf_depth", tap_frame.cur_dep_view, tap_frame.cur_dep_layout, true, true);
     }
     // In auto Pre-UI mode, only capture full-res post-GBuffer 2D passes (overwrite in-place until first blended UI pass)
-    if (is_preui && tap_frame.cur_col_cnt > 0 && tap_frame.cur_col_views[0]) {
+    if (is_preui && !primary_gbuf_mrt && tap_frame.cur_col_cnt > 0 && tap_frame.cur_col_views[0]) {
         bool ok_preui = (tap_cfg.preui_rp >= 0) ||
                         (rp.width >= 1280u && rp.height >= 720u &&
                          (tap_frame.id_target_rp == UINT32_MAX || rp.rp_idx > tap_frame.id_target_rp));
@@ -1780,35 +1983,57 @@ bool VkReplayEngine::harvest_pending_tap_staging(uint32_t slot) {
 }
 
 bool VkReplayEngine::tap_run_id_pass_and_roi(const std::string& tap_dir, std::vector<uint32_t>* opt_out_draw_ids) {
-    if (tap_frame.id_target_rp == UINT32_MAX || !tap_id_img || !tap_id_view || !tap_id_depth_view || tap_id_w == 0 || tap_id_h == 0) {
+    const bool use_inline_shadow = (opt_out_draw_ids == nullptr &&
+                                    tap_frame.inline_draw_only_used &&
+                                    tap_frame.id_target_is_dynamic &&
+                                    tap_frame.inline_draw_only_img != VK_NULL_HANDLE &&
+                                    tap_frame.inline_draw_only_w > 0u && tap_frame.inline_draw_only_h > 0u &&
+                                    tap_frame.id_target_w == tap_frame.inline_draw_only_w &&
+                                    tap_frame.id_target_h == tap_frame.inline_draw_only_h &&
+                                    tap_frame.inline_draw_only_rps.count(tap_frame.id_target_rp) != 0);
+    if (tap_frame.id_target_rp == UINT32_MAX ||
+        (!use_inline_shadow && (!tap_id_img || !tap_id_view || tap_frame.id_depth_snaps.empty() || tap_id_w == 0 || tap_id_h == 0))) {
         fprintf(stderr, "[smrast_replay --tap] WARN: ID-Pass skipped (no matching GBuffer+Depth RP found on f%06llu)\n",
                 (unsigned long long)tap_frame.fid);
         return false;
     }
     tap_frame.id_target_rps.clear();
     tap_frame.id_max_rp = 0;
-    tap_frame.id_draws_exec = 0;
-    tap_frame.id_pipes_ok = 0;
-    tap_frame.id_pipes_fail = 0;
+    if (!use_inline_shadow) {
+        tap_frame.id_draws_exec = 0;
+        tap_frame.id_pipes_ok = 0;
+        tap_frame.id_pipes_fail = 0;
+    }
     if (opt_out_draw_ids && !tap_frame.inline_7mrt_rps.empty()) {
-        tap_frame.id_target_rps = tap_frame.inline_7mrt_rps;
-        for (uint32_t rpi : tap_frame.id_target_rps) {
-            if (rpi > tap_frame.id_max_rp) tap_frame.id_max_rp = rpi;
+        for (uint32_t rpi : tap_frame.inline_7mrt_rps) {
+            if (rpi < tap_frame.rps.size() &&
+                tap_frame.id_depth_snaps.find(tap_frame.rps[rpi].dep_img_id) != tap_frame.id_depth_snaps.end()) {
+                tap_frame.id_target_rps.insert(rpi);
+                if (rpi > tap_frame.id_max_rp) tap_frame.id_max_rp = rpi;
+            }
         }
+        if (tap_frame.id_target_rps.empty()) return false;
     } else if (tap_cfg.gbuf_rp >= 0) {
         tap_frame.id_target_rps.insert((uint32_t)tap_cfg.gbuf_rp);
         tap_frame.id_max_rp = (uint32_t)tap_cfg.gbuf_rp;
     } else {
-        // Multi-bucket DX12/Anvil/UE5 support: include EVERY opaque geometry RP that rendered
-        // into the exact same primary depth buffer (skipping fullscreen quads, blended passes,
-        // and post-GBuffer non-depth-writing lighting/skybox passes)!
+        // Multi-bucket DX12/Anvil/UE5 support: include every opaque geometry RP on the primary depth
+        // buffer (allowing cc >= min(max_cc, 4) so Z-prepass BasePass buckets with dw=0 and cc=6 are not
+        // dropped when a single velocity bucket has cc=7) AND every VisBuffer/Nanite material-resolve RP
+        // that shares the primary GBuffer col0 image with its own snapshotted MaterialDepth buffer.
+        const uint32_t min_gbuf_cc = std::min<uint32_t>(tap_frame.id_target_max_cc, 4u);
         for (const auto& rl : tap_frame.rps) {
             if (rl.draw_count == 0u || rl.any_blend) continue;
             if (rl.draw_count <= 2u && rl.vert_count <= 8ull && rl.mesh_draw_count == 0u && rl.indirect_draw_count == 0u) continue;
-            if (rl.width == tap_frame.id_target_w && rl.height == tap_frame.id_target_h &&
-                rl.dep_img_id == tap_frame.id_target_dep_img_id &&
-                rl.is_dynamic == tap_frame.id_target_is_dynamic &&
-                (rl.any_depth_write || rl.color_count >= tap_frame.id_target_max_cc)) {
+            if (rl.width != tap_frame.id_target_w || rl.height != tap_frame.id_target_h) continue;
+            if (rl.is_dynamic != tap_frame.id_target_is_dynamic) continue;
+            if (tap_frame.id_depth_snaps.find(rl.dep_img_id) == tap_frame.id_depth_snaps.end()) continue;
+            const bool same_dep = (rl.dep_img_id == tap_frame.id_target_dep_img_id);
+            const bool is_primary_geom = same_dep && (rl.any_depth_write || (min_gbuf_cc >= 2u && rl.color_count >= min_gbuf_cc));
+            const bool is_aux_gbuf = !same_dep && rl.color_count >= 4u &&
+                                     tap_frame.id_target_col0_img_id != 0ull &&
+                                     rl.col0_img_id == tap_frame.id_target_col0_img_id;
+            if (is_primary_geom || is_aux_gbuf) {
                 tap_frame.id_target_rps.insert(rl.rp_idx);
                 if (rl.rp_idx > tap_frame.id_max_rp) tap_frame.id_max_rp = rl.rp_idx;
             }
@@ -1820,16 +2045,24 @@ bool VkReplayEngine::tap_run_id_pass_and_roi(const std::string& tap_dir, std::ve
     }
     size_t total_cbs = 0;
     for (const auto& sr : tap_frame.frame_submits) total_cbs += sr.cbs.size();
-    if (total_cbs == 0) return false;
+    if (!use_inline_shadow && total_cbs == 0) return false;
 
     VkCommandPool id_pool = VK_NULL_HANDLE;
-    VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, qf_idx};
-    if (CreateCommandPool(dev, &pci, nullptr, &id_pool) != VK_SUCCESS || !id_pool) return false;
-    std::vector<VkCommandBuffer> id_cbs(total_cbs, VK_NULL_HANDLE);
-    VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, id_pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, (uint32_t)total_cbs};
-    if (AllocateCommandBuffers(dev, &cbai, id_cbs.data()) != VK_SUCCESS) {
-        if (DestroyCommandPool) DestroyCommandPool(dev, id_pool, nullptr);
-        return false;
+    std::vector<VkCommandBuffer> id_cbs;
+    if (!use_inline_shadow) {
+        VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, qf_idx};
+        if (CreateCommandPool(dev, &pci, nullptr, &id_pool) != VK_SUCCESS || !id_pool) return false;
+        id_cbs.assign(total_cbs, VK_NULL_HANDLE);
+        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, id_pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, (uint32_t)total_cbs};
+        if (AllocateCommandBuffers(dev, &cbai, id_cbs.data()) != VK_SUCCESS) {
+            if (id_pool && DestroyCommandPool) DestroyCommandPool(dev, id_pool, nullptr);
+            return false;
+        }
+    }
+    VkImage read_id_img = use_inline_shadow ? tap_frame.inline_draw_only_img : tap_id_img;
+    if (use_inline_shadow) {
+        tap_id_w = tap_frame.inline_draw_only_w;
+        tap_id_h = tap_frame.inline_draw_only_h;
     }
 
     // Plan live GPU indirect draw buffer snapshots (copied into rb_buf right before each RP executes!)
@@ -1837,7 +2070,7 @@ bool VkReplayEngine::tap_run_id_pass_and_roi(const std::string& tap_dir, std::ve
     tap_frame.id_ind_copies.clear();
     tap_frame.id_ind_copied_rps.clear();
     VkDeviceSize ind_cursor = (rgba_bytes + 63ull) & ~63ull;
-    if (CmdCopyBuffer && !tap_frame.ind_reads.empty()) {
+    if (!use_inline_shadow && CmdCopyBuffer && !tap_frame.ind_reads.empty()) {
         tap_frame.id_ind_copies.reserve(tap_frame.ind_reads.size());
         for (const auto& ir : tap_frame.ind_reads) {
             if (ir.draw_idx >= tap_frame.draws.size()) continue;
@@ -1858,45 +2091,55 @@ bool VkReplayEngine::tap_run_id_pass_and_roi(const std::string& tap_dir, std::ve
         }
     }
     if (!rotate_readback_slot() || !ensure_readback(ind_cursor)) {
-        if (DestroyCommandPool) DestroyCommandPool(dev, id_pool, nullptr);
+        if (id_pool && DestroyCommandPool) DestroyCommandPool(dev, id_pool, nullptr);
         return false;
     }
     const uint32_t id_rb_slot = rb_ring_idx;
 
-    tap_frame.reset_pass(TapPassMode::ID_PASS);
     size_t ci = 0;
-    for (const auto& sr : tap_frame.frame_submits) {
-        if (!tap_frame.in_rp && tap_frame.next_rp_idx > tap_frame.id_max_rp) break;
-        for (const auto& blob : sr.cbs) {
+    if (!use_inline_shadow) {
+        tap_frame.id_color_cleared = false;
+        tap_frame.reset_pass(TapPassMode::ID_PASS);
+        for (const auto& sr : tap_frame.frame_submits) {
             if (!tap_frame.in_rp && tap_frame.next_rp_idx > tap_frame.id_max_rp) break;
-            if (blob && ci < id_cbs.size()) {
-                record_cb_blob_into(id_cbs[ci++], *blob, false);
+            for (const auto& blob : sr.cbs) {
+                if (!tap_frame.in_rp && tap_frame.next_rp_idx > tap_frame.id_max_rp) break;
+                if (blob && ci < id_cbs.size()) {
+                    record_cb_blob_into(id_cbs[ci++], *blob, false);
+                }
             }
         }
+        printf("[smrast_replay --tap] ID-Pass f%06llu: targeting %zu opaque RP(s) (max_rp=%u, cbs=%zu/%zu, draws=%llu, id_pipes=%llu ok/%llu fail) on %ux%u depth fmt=%d\n",
+               (unsigned long long)tap_frame.fid, tap_frame.id_target_rps.size(), tap_frame.id_max_rp,
+               ci, total_cbs, (unsigned long long)tap_frame.id_draws_exec,
+               (unsigned long long)tap_frame.id_pipes_ok, (unsigned long long)tap_frame.id_pipes_fail,
+               tap_id_w, tap_id_h, (int)tap_id_depth_fmt);
+    } else {
+        printf("[smrast_replay --tap] ID-Pass f%06llu: inline draw-id MRT %zu RP(s) (draws=%llu, id_pipes=%llu ok/%llu fail) on %ux%u depth fmt=%d\n",
+               (unsigned long long)tap_frame.fid, tap_frame.inline_draw_only_rps.size(),
+               (unsigned long long)tap_frame.inline_id_draws,
+               (unsigned long long)tap_frame.id_pipes_ok, (unsigned long long)tap_frame.id_pipes_fail,
+               tap_id_w, tap_id_h, (int)tap_id_depth_fmt);
     }
-    printf("[smrast_replay --tap] ID-Pass f%06llu: targeting %zu opaque RP(s) (max_rp=%u, cbs=%zu/%zu, draws=%llu, id_pipes=%llu ok/%llu fail) on %ux%u depth fmt=%d\n",
-           (unsigned long long)tap_frame.fid, tap_frame.id_target_rps.size(), tap_frame.id_max_rp,
-           ci, total_cbs, (unsigned long long)tap_frame.id_draws_exec,
-           (unsigned long long)tap_frame.id_pipes_ok, (unsigned long long)tap_frame.id_pipes_fail,
-           tap_id_w, tap_id_h, (int)tap_id_depth_fmt);
     fflush(stdout);
     // Record readback of tap_id_img (R8G8B8A8_UNORM) via rb_buf and submit alongside id_cbs
     // in a single fence-waited QueueSubmit (eliminates two back-to-back QueueWaitIdle stalls).
     ResetCommandBuffer(aux_cb, 0);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
     BeginCommandBuffer(aux_cb, &bi);
+    const bool id_was_written = use_inline_shadow ? tap_frame.inline_draw_cleared : tap_frame.id_color_cleared;
     VkImageMemoryBarrier to_src{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-        tap_frame.id_color_cleared ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+        id_was_written ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, tap_id_img,
+        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, read_id_img,
         {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
     CmdPipelineBarrier(aux_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
                        0, nullptr, 0, nullptr, 1, &to_src);
     VkBufferImageCopy reg{};
     reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     reg.imageExtent = {tap_id_w, tap_id_h, 1};
-    CmdCopyImageToBuffer(aux_cb, tap_id_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb_buf, 1, &reg);
+    CmdCopyImageToBuffer(aux_cb, read_id_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb_buf, 1, &reg);
     EndCommandBuffer(aux_cb);
 
     std::vector<VkCommandBuffer> sub_cbs;
@@ -1930,7 +2173,7 @@ bool VkReplayEngine::tap_run_id_pass_and_roi(const std::string& tap_dir, std::ve
     }
     if (id_done) {
         if (id_fence && DestroyFence) DestroyFence(dev, id_fence, nullptr);
-        if (DestroyCommandPool) DestroyCommandPool(dev, id_pool, nullptr);
+        if (id_pool && DestroyCommandPool) DestroyCommandPool(dev, id_pool, nullptr);
     } else {
         pending_tap_epochs[id_rb_slot].state = smrast::tap::TapEpochState::FaultedLeaked;
         return false; // Quarantine id_fence/id_pool/rb_ring slot if GPU may still execute them (N01).
@@ -2437,19 +2680,34 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
 
         // Universal SPIR-V IR GBuffer Normal MRT Auto-Detection:
         // Vote across the primary GBuffer RP (and matching full-res buckets), rejecting packed nonlinear velocity!
+        if (tap_cfg.gbuf_rp < 0 && primary_gbuf_rp != UINT32_MAX &&
+            tap_frame.id_depth_copy_idx < tap_frame.copies.size()) {
+            auto& dcr = tap_frame.copies[(size_t)tap_frame.id_depth_copy_idx];
+            if (dcr.att_idx == SM_REPLAY_TAP_ATT_DEPTH && dcr.w == primary_gbuf_w && dcr.h == primary_gbuf_h) {
+                dcr.rp_idx = primary_gbuf_rp;
+            }
+        }
         if (tap_cfg.gbuf_enabled && primary_gbuf_rp != UINT32_MAX && gbuf_color_cnt > 0u && !tap_fs_normal_info.empty()) {
             uint32_t normal_votes[SM_REPLAY_TAP_MAX_MRT]{};
             uint32_t vel_votes[SM_REPLAY_TAP_MAX_MRT]{};
-            uint64_t primary_dep_id = 0ull;
+            uint64_t primary_dep_id = tap_frame.id_target_dep_img_id;
+            uint64_t primary_col0_id = tap_frame.id_target_col0_img_id;
             for (const auto& rpl : tap_frame.rps) {
-                if (rpl.rp_idx == primary_gbuf_rp) { primary_dep_id = rpl.dep_img_id; break; }
+                if (rpl.rp_idx == primary_gbuf_rp) {
+                    if (primary_dep_id == 0ull) primary_dep_id = rpl.dep_img_id;
+                    if (primary_col0_id == 0ull) primary_col0_id = rpl.col0_img_id;
+                    break;
+                }
             }
             std::unordered_set<uint32_t> primary_gbuf_rps;
             primary_gbuf_rps.insert(primary_gbuf_rp);
             for (const auto& rpl : tap_frame.rps) {
                 if (!sm_replay_tap_is_gbuf_candidate(rpl, tap_cfg)) continue;
+                if (rpl.rp_idx > primary_gbuf_rp) continue;
                 if (rpl.width != primary_gbuf_w || rpl.height != primary_gbuf_h) continue;
-                if (primary_dep_id != 0ull && rpl.dep_img_id != primary_dep_id) continue;
+                const bool same_dep = (primary_dep_id != 0ull && rpl.dep_img_id == primary_dep_id);
+                const bool same_col0 = (primary_col0_id != 0ull && rpl.col0_img_id == primary_col0_id);
+                if (!same_dep && !same_col0) continue;
                 primary_gbuf_rps.insert(rpl.rp_idx);
             }
             for (const auto& d : tap_frame.draws) {
@@ -2496,7 +2754,15 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
         ps.wait_sem_val = (frame_gpu_done || !have_present_ticket) ? 0ull : last_present_sem_val;
         ps.export_previews = tap_cfg.export_previews;
         ps.tap_dir = tap_dir;
-        ps.copies = tap_frame.copies;
+        ps.copies.clear();
+        ps.copies.reserve(tap_frame.copies.size());
+        for (const auto& cr : tap_frame.copies) {
+            if (tap_cfg.preui_rp < 0 && cr.att_idx == SM_REPLAY_TAP_ATT_PREUI &&
+                primary_gbuf_rp != UINT32_MAX && cr.rp_idx <= primary_gbuf_rp) {
+                continue;
+            }
+            ps.copies.push_back(cr);
+        }
         ps.has_normal_copy = has_normal_copy;
         ps.normal_copy = std::move(normal_copy);
         tap_staging_dirty = true;

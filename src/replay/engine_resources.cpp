@@ -314,14 +314,15 @@ VkShaderModule VkReplayEngine::get_or_create_inline_mod(uint64_t h0, uint64_t h1
             sh = sm_replay_tap_hash_spv(reinterpret_cast<const uint32_t*>(spv.data()), spv.size() / 4u);
             inline_mod_spv_hash[k] = sh;
         }
-        if (tap_cfg.asset_mrt_enabled || (tap_cfg.gbuf_enabled && sh != 0ull && tap_fs_normal_info.find(sh) == tap_fs_normal_info.end())) {
+        const bool want_fs_spv_id = (!tap_cfg.asset_mrt_enabled && (tap_cfg.id_pass_enabled || tap_cfg.auto_roi_enabled));
+        if (tap_cfg.asset_mrt_enabled || want_fs_spv_id || (tap_cfg.gbuf_enabled && sh != 0ull && tap_fs_normal_info.find(sh) == tap_fs_normal_info.end())) {
             size_t nw = spv.size() / 4u;
             std::vector<uint32_t> words(nw);
             std::memcpy(words.data(), spv.data(), nw * 4u);
             if (tap_cfg.gbuf_enabled && sh != 0ull && tap_fs_normal_info.find(sh) == tap_fs_normal_info.end()) {
                 tap_fs_normal_info[sh] = sm_spirv_detect_fs_normal_mrt(words);
             }
-            if (tap_cfg.asset_mrt_enabled) {
+            if (tap_cfg.asset_mrt_enabled || (want_fs_spv_id && sm_spirv_is_fragment_module(words))) {
                 inline_mod_spv_words[k] = std::move(words);
             }
         }

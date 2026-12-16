@@ -19,14 +19,16 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
                 mod_spv_hash[mid] = sh;
                 inline_mod_spv_hash[skey] = sh;
             }
-            if (tap_cfg.asset_mrt_enabled || (tap_cfg.gbuf_enabled && sh != 0ull && tap_fs_normal_info.find(sh) == tap_fs_normal_info.end())) {
+            const bool want_fs_spv_id = (!tap_cfg.asset_mrt_enabled && (tap_cfg.id_pass_enabled || tap_cfg.auto_roi_enabled) && inline_mod_spv_words.find(skey) == inline_mod_spv_words.end());
+            if (tap_cfg.asset_mrt_enabled || want_fs_spv_id || (tap_cfg.gbuf_enabled && sh != 0ull && tap_fs_normal_info.find(sh) == tap_fs_normal_info.end())) {
                 size_t nw = spv.size() / 4u;
                 std::vector<uint32_t> words(nw);
                 std::memcpy(words.data(), spv.data(), nw * 4u);
                 if (tap_cfg.gbuf_enabled && sh != 0ull && tap_fs_normal_info.find(sh) == tap_fs_normal_info.end()) {
                     tap_fs_normal_info[sh] = sm_spirv_detect_fs_normal_mrt(words);
                 }
-                if (tap_cfg.asset_mrt_enabled && inline_mod_spv_words.find(skey) == inline_mod_spv_words.end()) {
+                if ((tap_cfg.asset_mrt_enabled || (want_fs_spv_id && sm_spirv_is_fragment_module(words))) &&
+                    inline_mod_spv_words.find(skey) == inline_mod_spv_words.end()) {
                     inline_mod_spv_words[skey] = std::move(words);
                 }
             }

@@ -161,6 +161,9 @@ struct SmSpirvAssetTexPatchResult {
     uint32_t num_captured   = 0u; // 0, 1, or 2 distinct 2D sampled textures captured
 };
 
+bool sm_spirv_is_fragment_module(const std::vector<uint32_t>& spv) noexcept;
+bool sm_spirv_patch_fs_append_draw_id_mrt(std::vector<uint32_t>& spv, uint32_t out_draw_loc);
+
 SmSpirvAssetTexPatchResult sm_spirv_patch_fs_append_asset_mrt(std::vector<uint32_t>& spv,
                                                               uint32_t out_asset_loc,
                                                               uint32_t out_draw_loc = 0xFFFFFFFFu,

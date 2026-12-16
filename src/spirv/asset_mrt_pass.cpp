@@ -16,6 +16,115 @@
 #include <unordered_set>
 #include <vector>
 
+bool sm_spirv_is_fragment_module(const std::vector<uint32_t>& spv) noexcept {
+    if (!sm_spirv_validate_stream(spv)) return false;
+    constexpr uint32_t kExecModelFragment = 4u;
+    for (size_t p = 5u; p < spv.size(); ) {
+        const uint32_t wc = spv[p] >> 16, op = spv[p] & 0xFFFFu;
+        if (op == sm_spv::OpEntryPoint && wc >= 4u && spv[p + 1] == kExecModelFragment) return true;
+        if (op == sm_spv::OpFunction) break;
+        p += wc;
+    }
+    return false;
+}
+
+bool sm_spirv_patch_fs_append_draw_id_mrt(std::vector<uint32_t>& spv, uint32_t out_draw_loc) {
+    if (!sm_spirv_validate_stream(spv)) return false;
+    constexpr uint32_t kExecModelFragment = 4u;
+    constexpr uint32_t kOpReturn          = 253u;
+    uint32_t main_func_id = 0u, ep_count = 0u;
+    uint32_t ty_f32 = 0u, ty_v4f32 = 0u, ty_ptr_out_v4f32 = 0u;
+    std::unordered_set<uint32_t> f32_types;
+    std::unordered_map<uint32_t, uint32_t> var_sc, loc_dec;
+    for (size_t p = 5u; p < spv.size(); ) {
+        const uint32_t wc = spv[p] >> 16, op = spv[p] & 0xFFFFu;
+        if (op == sm_spv::OpEntryPoint && wc >= 4u) {
+            ep_count++;
+            if (spv[p + 1] == kExecModelFragment && main_func_id == 0u) main_func_id = spv[p + 2];
+        } else if (op == sm_spv::OpTypeFloat && wc >= 3u && spv[p + 2] == 32u) {
+            f32_types.insert(spv[p + 1]);
+            if (!ty_f32) ty_f32 = spv[p + 1];
+        } else if (op == sm_spv::OpTypeVector && wc >= 4u && spv[p + 3] == 4u) {
+            if (f32_types.count(spv[p + 2]) && !ty_v4f32) ty_v4f32 = spv[p + 1];
+        } else if (op == sm_spv::OpTypePointer && wc >= 4u) {
+            if (spv[p + 2] == sm_spv::StorageClassOutput && ty_v4f32 && spv[p + 3] == ty_v4f32 && !ty_ptr_out_v4f32) {
+                ty_ptr_out_v4f32 = spv[p + 1];
+            }
+        } else if (op == sm_spv::OpVariable && wc >= 4u) {
+            var_sc[spv[p + 2]] = spv[p + 3];
+        } else if (op == sm_spv::OpDecorate && wc >= 4u && spv[p + 2] == sm_spv::DecorationLocation) {
+            loc_dec[spv[p + 1]] = spv[p + 3];
+        } else if (op == sm_spv::OpFunction) {
+            break;
+        }
+        p += wc;
+    }
+    if (main_func_id == 0u || ep_count != 1u) return false;
+    for (const auto& kv : var_sc) {
+        if (kv.second == sm_spv::StorageClassOutput) {
+            auto lit = loc_dec.find(kv.first);
+            if (lit != loc_dec.end() && lit->second == out_draw_loc) return false;
+        }
+    }
+    uint32_t next_id = spv[3];
+    const bool need_f32 = (ty_f32 == 0u); if (need_f32) ty_f32 = next_id++;
+    const bool need_v4f32 = (ty_v4f32 == 0u); if (need_v4f32) ty_v4f32 = next_id++;
+    const bool need_ptr_out_f = (ty_ptr_out_v4f32 == 0u); if (need_ptr_out_f) ty_ptr_out_v4f32 = next_id++;
+    const uint32_t var_draw_out_id = next_id++;
+    const uint32_t c_one_f32 = next_id++;
+    const uint32_t c_ones_v4f32 = next_id++;
+    auto push_op = [](std::vector<uint32_t>& dst, uint32_t op, std::initializer_list<uint32_t> args) {
+        dst.push_back(sm_spv::make_op(1u + (uint32_t)args.size(), op));
+        for (uint32_t a : args) dst.push_back(a);
+    };
+    auto is_type_const_or_var = [](uint32_t op) {
+        return (op >= 19u && op <= 39u) || (op >= 41u && op <= 52u) || op == sm_spv::OpVariable || op == sm_spv::OpFunction;
+    };
+    std::vector<uint32_t> out;
+    out.reserve(spv.size() + 48u);
+    out.insert(out.end(), spv.begin(), spv.begin() + 5u);
+    bool decs_flushed = false, decls_flushed = false, in_main = false;
+    auto flush_decs = [&]() {
+        if (decs_flushed) return;
+        decs_flushed = true;
+        push_op(out, sm_spv::OpDecorate, {var_draw_out_id, sm_spv::DecorationLocation, out_draw_loc});
+    };
+    auto flush_decls = [&]() {
+        if (decls_flushed) return;
+        decls_flushed = true;
+        if (need_f32)       push_op(out, sm_spv::OpTypeFloat, {ty_f32, 32u});
+        if (need_v4f32)     push_op(out, sm_spv::OpTypeVector, {ty_v4f32, ty_f32, 4u});
+        if (need_ptr_out_f) push_op(out, sm_spv::OpTypePointer, {ty_ptr_out_v4f32, sm_spv::StorageClassOutput, ty_v4f32});
+        push_op(out, sm_spv::OpConstant, {ty_f32, c_one_f32, 0x3f800000u});
+        push_op(out, sm_spv::OpConstantComposite, {ty_v4f32, c_ones_v4f32, c_one_f32, c_one_f32, c_one_f32, c_one_f32});
+        push_op(out, sm_spv::OpVariable, {ty_ptr_out_v4f32, var_draw_out_id, sm_spv::StorageClassOutput});
+    };
+    for (size_t p = 5u; p < spv.size(); ) {
+        const uint32_t wc = spv[p] >> 16, op = spv[p] & 0xFFFFu;
+        if (!decs_flushed && is_type_const_or_var(op)) flush_decs();
+        if (!decls_flushed && op == sm_spv::OpFunction) flush_decls();
+        if (op == sm_spv::OpEntryPoint && wc >= 4u && spv[p + 2] == main_func_id) {
+            std::vector<uint32_t> ep(spv.begin() + p, spv.begin() + p + wc);
+            ep.push_back(var_draw_out_id);
+            ep[0] = sm_spv::make_op((uint32_t)ep.size(), sm_spv::OpEntryPoint);
+            out.insert(out.end(), ep.begin(), ep.end());
+            p += wc; continue;
+        }
+        if (op == sm_spv::OpFunction && wc >= 3u) in_main = (spv[p + 2] == main_func_id);
+        else if (op == sm_spv::OpFunctionEnd) in_main = false;
+        else if (in_main && op == kOpReturn) {
+            push_op(out, sm_spv::OpStore, {var_draw_out_id, c_ones_v4f32});
+        }
+        out.insert(out.end(), spv.begin() + p, spv.begin() + p + wc);
+        p += wc;
+    }
+    if (!decs_flushed) flush_decs();
+    if (!decls_flushed) flush_decls();
+    out[3] = next_id;
+    spv.swap(out);
+    return true;
+}
+
 SmSpirvAssetTexPatchResult sm_spirv_patch_fs_append_asset_mrt(std::vector<uint32_t>& spv,
                                                               uint32_t out_asset_loc,
                                                               uint32_t out_draw_loc,

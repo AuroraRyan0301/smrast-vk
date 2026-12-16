@@ -644,6 +644,25 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         VkFramebuffer fb = VK_NULL_HANDLE;
     };
     std::vector<TapIdTarget> tap_id_target_cache;
+    struct TapIdAuxDepth {
+        uint32_t w = 0, h = 0, slot = 0;
+        VkFormat depth_fmt = VK_FORMAT_UNDEFINED;
+        VkImage depth_img = VK_NULL_HANDLE;
+        VkDeviceMemory depth_mem = VK_NULL_HANDLE;
+        VkImageView depth_view = VK_NULL_HANDLE;
+        VkRenderPass rp = VK_NULL_HANDLE;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        VkImageView fb_color_view = VK_NULL_HANDLE;
+    };
+    std::vector<TapIdAuxDepth> tap_id_aux_depth_cache;
+    struct TapIdDepthSnap {
+        VkImage img = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        VkRenderPass legacy_rp = VK_NULL_HANDLE;
+        VkFramebuffer legacy_fb = VK_NULL_HANDLE;
+        VkFormat fmt = VK_FORMAT_UNDEFINED;
+        uint32_t w = 0, h = 0;
+    };
     std::unordered_map<uint64_t, VkPipeline> tap_id_pipes;
     std::unordered_map<uint64_t, std::vector<uint64_t>> tap_id_pipe_keys_by_oid;
 
@@ -658,17 +677,18 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     struct TapAssetPipeKey {
         uint64_t pipe_id = 0;
         uint32_t nc = 0;
+        bool draw_only = false;
         VkFormat depth_fmt = VK_FORMAT_UNDEFINED;
         VkFormat stencil_fmt = VK_FORMAT_UNDEFINED;
         std::array<VkFormat, 8> col_fmts{};
         bool operator==(const TapAssetPipeKey& o) const noexcept {
-            return pipe_id == o.pipe_id && nc == o.nc && depth_fmt == o.depth_fmt &&
+            return pipe_id == o.pipe_id && nc == o.nc && draw_only == o.draw_only && depth_fmt == o.depth_fmt &&
                    stencil_fmt == o.stencil_fmt && col_fmts == o.col_fmts;
         }
     };
     struct TapAssetPipeKeyHash {
         size_t operator()(const TapAssetPipeKey& k) const noexcept {
-            uint64_t h = k.pipe_id ^ (static_cast<uint64_t>(k.nc) << 32u) ^
+            uint64_t h = k.pipe_id ^ (static_cast<uint64_t>(k.nc) << 32u) ^ (k.draw_only ? 0xD4A001ull : 0ull) ^
                          (static_cast<uint64_t>(k.depth_fmt) * 0x9E3779B97F4A7C15ull) ^
                          (static_cast<uint64_t>(k.stencil_fmt) * 0xBF58476D1CE4E5B9ull);
             for (uint32_t i = 0; i < 8u; ++i) {
@@ -756,14 +776,15 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         uint64_t skey = 0;
         uint32_t nc = 0;
         bool has_draw_mrt = false;
+        bool draw_only = false;
         std::array<uint32_t, 8> col_fmts{};
         bool operator==(const TapAssetFsKey& o) const {
-            return skey == o.skey && nc == o.nc && has_draw_mrt == o.has_draw_mrt && col_fmts == o.col_fmts;
+            return skey == o.skey && nc == o.nc && has_draw_mrt == o.has_draw_mrt && draw_only == o.draw_only && col_fmts == o.col_fmts;
         }
     };
     struct TapAssetFsKeyHash {
         size_t operator()(const TapAssetFsKey& k) const noexcept {
-            uint64_t h = k.skey ^ (static_cast<uint64_t>(k.nc) << 32u) ^ (k.has_draw_mrt ? 0xA55E7001ull : 0xA55E7002ull);
+            uint64_t h = k.skey ^ (static_cast<uint64_t>(k.nc) << 32u) ^ (k.has_draw_mrt ? 0xA55E7001ull : 0xA55E7002ull) ^ (k.draw_only ? 0xD4A001ull : 0ull);
             for (uint32_t i = 0; i < 8u; ++i) {
                 h ^= static_cast<uint64_t>(k.col_fmts[i]) + 0x9E3779B97F4A7C15ull + (h << 6u) + (h >> 2u);
             }
@@ -814,12 +835,18 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         bool cur_rp_is_dynamic = false;
         bool cur_rp_suspended = false;
         bool cur_rp_inline_id = false;
+        bool cur_rp_inline_draw_only = false;
         bool inline_id_cleared = false;
         bool inline_asset_cleared = false;
         bool inline_draw_cleared = false;
         bool inline_7mrt_shadow_done = false;
         bool inline_has_7mrt = false;
         std::unordered_set<uint32_t> inline_7mrt_rps;
+        bool inline_draw_only_used = false;
+        std::unordered_set<uint32_t> inline_draw_only_rps;
+        VkImage inline_draw_only_img = VK_NULL_HANDLE;
+        VkImageView inline_draw_only_view = VK_NULL_HANDLE;
+        uint32_t inline_draw_only_w = 0, inline_draw_only_h = 0;
         uint64_t inline_primary_dep_img = 0;
         uint64_t inline_primary_gbuf_col0_img = 0;
         uint32_t cur_rp_orig_nc = 0;
@@ -840,15 +867,21 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         uint32_t id_target_draws = 0;
         uint32_t id_target_max_cc = 0;
         uint64_t id_target_dep_img_id = 0;
+        uint64_t id_target_col0_img_id = 0;
+        bool id_target_gbuf_closed = false;
         bool id_target_is_dynamic = true;
         uint32_t id_target_w = 0, id_target_h = 0;
         VkFormat id_target_depth_fmt = VK_FORMAT_UNDEFINED;
+        VkFormat cur_id_depth_fmt = VK_FORMAT_UNDEFINED;
         uint64_t id_depth_copy_idx = UINT64_MAX;
         bool id_color_cleared = false;
         uint32_t id_max_rp = 0;
         uint64_t id_draws_exec = 0;
         uint64_t id_pipes_ok = 0;
         uint64_t id_pipes_fail = 0;
+        uint32_t id_aux_depth_next_slot = 0;
+        std::unordered_map<uint64_t, TapIdDepthSnap> id_depth_snaps;
+        std::unordered_map<uint64_t, uint32_t> id_aux_depth_slots;
         std::unordered_set<uint32_t> id_target_rps;
         std::unordered_map<uint32_t, size_t> gbuf_copy_slot; // att_idx -> copies[] index (overwrite in-place across multi-bucket GBuffer RPs)
         uint64_t cur_gfx_pipe_id = 0;
@@ -936,9 +969,11 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
             cur_rp_is_dynamic = false;
             cur_rp_suspended = false;
             cur_rp_inline_id = false;
+            cur_rp_inline_draw_only = false;
             cur_rp_orig_nc = 0;
             cur_rp_dep_fmt = VK_FORMAT_UNDEFINED;
             cur_rp_stn_fmt = VK_FORMAT_UNDEFINED;
+            cur_id_depth_fmt = VK_FORMAT_UNDEFINED;
             cur_rp_idx = 0;
             cur_rp_w = 0; cur_rp_h = 0;
             cur_col_cnt = 0;
@@ -974,6 +1009,15 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
             inline_7mrt_shadow_done = false;
             inline_has_7mrt = false;
             inline_7mrt_rps.clear();
+            cur_rp_inline_draw_only = false;
+            inline_draw_only_used = false;
+            inline_draw_only_rps.clear();
+            inline_draw_only_img = VK_NULL_HANDLE;
+            inline_draw_only_view = VK_NULL_HANDLE;
+            inline_draw_only_w = 0; inline_draw_only_h = 0;
+            id_draws_exec = 0;
+            id_pipes_ok = 0;
+            id_pipes_fail = 0;
             inline_primary_dep_img = 0;
             inline_primary_gbuf_col0_img = 0;
             inline_id_rps = 0;
@@ -982,10 +1026,16 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
             id_target_draws = 0;
             id_target_max_cc = 0;
             id_target_dep_img_id = 0;
+            id_target_col0_img_id = 0;
+            id_target_gbuf_closed = false;
             id_target_is_dynamic = true;
             id_target_w = 0; id_target_h = 0;
             id_target_depth_fmt = VK_FORMAT_UNDEFINED;
+            cur_id_depth_fmt = VK_FORMAT_UNDEFINED;
             id_depth_copy_idx = UINT64_MAX;
+            id_aux_depth_next_slot = 0;
+            id_depth_snaps.clear();
+            id_aux_depth_slots.clear();
             id_target_rps.clear();
             gbuf_copy_slot.clear();
             staging_cursor = 0;
@@ -1375,6 +1425,9 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
 
     bool ensure_tap_id_targets(uint32_t w, uint32_t h, VkFormat depth_fmt, bool need_legacy_rp);
 
+    bool ensure_tap_id_aux_depth(uint32_t w, uint32_t h, VkFormat depth_fmt, uint32_t slot,
+                                 bool need_legacy_rp, TapIdDepthSnap& out);
+
     VkPipeline get_or_create_id_pipe(uint64_t pipe_id, VkFormat depth_fmt, bool is_dynamic);
 
     bool ensure_tap_inline_asset_targets(uint32_t w, uint32_t h);
@@ -1382,7 +1435,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     bool ensure_tap_gpu_reducer(uint32_t slot);
 
     VkPipeline get_or_create_inline_asset_pipe(uint64_t pipe_id, const VkFormat* col_fmts, uint32_t nc,
-                                               VkFormat depth_fmt, VkFormat stencil_fmt);
+                                               VkFormat depth_fmt, VkFormat stencil_fmt, bool draw_only = false);
 
     // =========================================================================
     // Universal GPU Render-Graph Shadow Taint Manager (Zero Heuristics, BDA)
@@ -1441,7 +1494,8 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     void tap_snapshot_ds_before_mutate(uint64_t dsid);
 
     void tap_copy_depth_for_id(VkCommandBuffer cb, uint32_t rp_idx, uint32_t draw_count, uint32_t color_count,
-                               bool is_dynamic, uint64_t dep_view_id, VkImageLayout dep_lay);
+                               bool is_dynamic, uint64_t dep_view_id, VkImageLayout dep_lay,
+                               bool update_primary_meta = true, uint64_t col0_img_id = 0ull);
 
     void tap_on_rp_end(VkCommandBuffer cb);
 

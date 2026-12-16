@@ -170,12 +170,19 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
         }
         if (tap_norm) {
             if (tap_frame.cur_rp_inline_id) {
-                if (CmdSetBlendConstants) {
-                    float bc[4];
-                    sm_replay_tap_encode_draw_id_rgba(did, bc);
-                    CmdSetBlendConstants(cb, bc);
+                bool pipe_blended = false;
+                auto pmit = pipe_metas.find(tap_frame.cur_gfx_pipe_id);
+                if (pmit != pipe_metas.end()) pipe_blended = pmit->second.blend0;
+                if (!pipe_blended) {
+                    if (CmdSetBlendConstants) {
+                        float bc[4];
+                        sm_replay_tap_encode_draw_id_rgba(did, bc);
+                        CmdSetBlendConstants(cb, bc);
+                    }
+                    tap_frame.inline_id_draws++;
+                } else if (has_last_bconst && CmdSetBlendConstants) {
+                    CmdSetBlendConstants(cb, last_bconst);
                 }
-                tap_frame.inline_id_draws++;
             } else if (__builtin_expect(taint_ready && tap_frame.in_rp && !tap_frame.cur_rp_any_sw &&
                                         has_gfx_pipe && tap_frame.cur_gfx_pipe_id != 0ull &&
                                         (!taint_dirty_gpu_bufs.empty() || !taint_dirty_imgs.empty()), 0)) {
@@ -221,7 +228,7 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
             }
             const uint32_t draw_vec_idx = static_cast<uint32_t>(tap_frame.draws.size());
             tap_frame.draws.push_back(dm);
-            if (tap_frame.cur_rp_inline_id && tap_frame.cur_rp_orig_nc == 7u) tap_frame.draws[draw_vec_idx].is_7mrt = true;
+            if (tap_frame.cur_rp_inline_id && !tap_frame.cur_rp_inline_draw_only && tap_frame.cur_rp_orig_nc == 7u) tap_frame.draws[draw_vec_idx].is_7mrt = true;
             if (rp7_rec) rp7_dids.push_back(dm.draw_id);
             if (tap_frame.cur_rp_inline_id && asset_tag_active && tap_frame.cur_ib_id != 0ull) {
                 if (idx_kind == 2u && ind_is_indexed != 0u && ind_buf_id != 0ull && cnt == 1u) {
@@ -308,7 +315,7 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                 default: break;
             }
         }
-        if (__builtin_expect(tap_norm && tap_cfg.asset_mrt_enabled, 0)) {
+        if (__builtin_expect(tap_norm && (tap_cfg.asset_mrt_enabled || tap_cfg.id_pass_enabled || tap_cfg.auto_roi_enabled), 0)) {
             if (cmd.type == SmSecCmd::BIND_DS && (VkPipelineBindPoint)cmd.u[0] == VK_PIPELINE_BIND_POINT_GRAPHICS) {
                 const uint32_t fs = cmd.u[1], cnt = cmd.u[2];
                 if (fs < 4u) {
@@ -357,7 +364,8 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                     if ((VkPipelineBindPoint)cmd.u[0] == VK_PIPELINE_BIND_POINT_GRAPHICS) {
                         tap_frame.cur_gfx_pipe_id = cmd.h[0];
                         if (tap_frame.in_rp && tap_frame.id_target_rps.count(tap_frame.cur_rp_idx) != 0) {
-                            VkPipeline idp = get_or_create_id_pipe(cmd.h[0], tap_frame.id_target_depth_fmt, tap_frame.id_target_is_dynamic);
+                            const VkFormat id_dfmt = (tap_frame.cur_id_depth_fmt != VK_FORMAT_UNDEFINED) ? tap_frame.cur_id_depth_fmt : tap_frame.id_target_depth_fmt;
+                            VkPipeline idp = get_or_create_id_pipe(cmd.h[0], id_dfmt, tap_frame.cur_rp_is_dynamic);
                             has_gfx_pipe = (idp != VK_NULL_HANDLE);
                             if (idp) CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, idp);
                         } else {
@@ -372,7 +380,7 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                     tap_frame.cur_gfx_pipe_tainted = false;
                     if (__builtin_expect(tap_norm && tap_frame.cur_rp_inline_id, 0)) {
                         VkPipeline ip = get_or_create_inline_asset_pipe(cmd.h[0], tap_frame.cur_rp_orig_fmts,
-                            tap_frame.cur_rp_orig_nc, tap_frame.cur_rp_dep_fmt, tap_frame.cur_rp_stn_fmt);
+                            tap_frame.cur_rp_orig_nc, tap_frame.cur_rp_dep_fmt, tap_frame.cur_rp_stn_fmt, tap_frame.cur_rp_inline_draw_only);
                         has_gfx_pipe = (ip != VK_NULL_HANDLE);
                         if (ip) {
                             CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, ip);
@@ -428,7 +436,7 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                             if (first_set + k < 4u) tap_frame.cur_comp_bound_ds[first_set + k] = dsid;
                         }
                     }
-                    if (!sync_mode && dsid) {
+                    if (!sync_mode && dsid && (!tap_on || tap_norm)) {
                         {
                             // Track both non-UAB and UPDATE_AFTER_BIND sets: Vulkan forbids overwriting
                             // dynamically-accessed UAB slots (VUID-vkUpdateDescriptorSets-None-03047),
@@ -657,7 +665,7 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                     uint32_t cnt = std::min(cmd.u[0], 14u);
                     for (uint32_t k = 0; k < cnt; ++k) en[k] = ((cmd.u[1] & (1u << k)) != 0u) ? VK_TRUE : VK_FALSE;
                     if (__builtin_expect(tap_norm && tap_frame.cur_rp_inline_id, 0)) {
-                        const uint32_t extra = (tap_frame.cur_rp_orig_nc <= 6u) ? 2u : 1u;
+                        const uint32_t extra = tap_frame.cur_rp_inline_draw_only ? 1u : ((tap_frame.cur_rp_orig_nc <= 6u) ? 2u : 1u);
                         for (uint32_t ek = 0; ek < extra && cnt < 16u; ++ek) en[cnt++] = VK_TRUE;
                     }
                     CmdSetColorWriteEnableEXT(cb, cnt, en);
@@ -770,7 +778,19 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                     tap_frame.cur_rp_suspended = false;
                     tap_frame.cur_rp_idx = rp_idx;
                     if (tap_id) {
-                        if (tap_frame.id_target_rps.count(rp_idx) != 0 && tap_id_rp && tap_id_fb) {
+                        VkRenderPass use_id_rp = tap_id_rp;
+                        VkFramebuffer use_id_fb = tap_id_fb;
+                        VkFormat use_id_dfmt = tap_frame.id_target_depth_fmt;
+                        if (rp_idx < tap_frame.rps.size()) {
+                            auto snit = tap_frame.id_depth_snaps.find(tap_frame.rps[rp_idx].dep_img_id);
+                            if (snit != tap_frame.id_depth_snaps.end()) {
+                                use_id_rp = snit->second.legacy_rp;
+                                use_id_fb = snit->second.legacy_fb;
+                                use_id_dfmt = snit->second.fmt;
+                            }
+                        }
+                        if (tap_frame.id_target_rps.count(rp_idx) != 0 && use_id_rp && use_id_fb) {
+                            tap_frame.cur_id_depth_fmt = use_id_dfmt;
                             if (!tap_frame.id_color_cleared) {
                                 VkImageMemoryBarrier b0{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                                     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -788,12 +808,12 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                                 tap_frame.id_color_cleared = true;
                             }
                             VkRenderPassBeginInfo irbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-                            irbi.renderPass = tap_id_rp;
-                            irbi.framebuffer = tap_id_fb;
+                            irbi.renderPass = use_id_rp;
+                            irbi.framebuffer = use_id_fb;
                             irbi.renderArea = {{0, 0}, {tap_id_w, tap_id_h}};
                             CmdBeginRenderPass(cb, &irbi, VK_SUBPASS_CONTENTS_INLINE);
                             if (tap_frame.cur_gfx_pipe_id != 0) {
-                                VkPipeline idp = get_or_create_id_pipe(tap_frame.cur_gfx_pipe_id, tap_frame.id_target_depth_fmt, false);
+                                VkPipeline idp = get_or_create_id_pipe(tap_frame.cur_gfx_pipe_id, use_id_dfmt, false);
                                 has_gfx_pipe = (idp != VK_NULL_HANDLE);
                                 if (idp) CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, idp);
                             }
@@ -827,6 +847,7 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                                     rl.color_fmts[k] = ((size_t)ci < rpm.att_fmts.size()) ? (uint32_t)rpm.att_fmts[(size_t)ci] : 0u;
                                     auto vit = view_metas.find(vid);
                                     if (vit != view_metas.end()) {
+                                        if (k == 0u) rl.col0_img_id = vit->second.img_id;
                                         auto imit = img_metas.find(vit->second.img_id);
                                         if (imit != img_metas.end()) rl.color_swapchain[k] = imit->second.is_swapchain;
                                     }
@@ -966,7 +987,17 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                         tap_frame.cur_rp_suspended = is_susp;
                         if (tap_id) {
                             ended_suspended = false;
-                            if (tap_frame.id_target_rps.count(tap_frame.cur_rp_idx) != 0 && tap_id_view && tap_id_depth_view) {
+                            VkImageView use_id_dview = tap_id_depth_view;
+                            VkFormat use_id_dfmt = tap_frame.id_target_depth_fmt;
+                            if (tap_frame.cur_rp_idx < tap_frame.rps.size()) {
+                                auto snit = tap_frame.id_depth_snaps.find(tap_frame.rps[tap_frame.cur_rp_idx].dep_img_id);
+                                if (snit != tap_frame.id_depth_snaps.end()) {
+                                    use_id_dview = snit->second.view;
+                                    use_id_dfmt = snit->second.fmt;
+                                }
+                            }
+                            if (tap_frame.id_target_rps.count(tap_frame.cur_rp_idx) != 0 && tap_id_view && use_id_dview) {
+                                tap_frame.cur_id_depth_fmt = use_id_dfmt;
                                 // Snapshot live GPU indirect draw buffers right BEFORE this RP begins (after its culling compute pass, before any later pass overwrites it!)
                                 if (CmdCopyBuffer && rb_buf && !tap_frame.id_ind_copies.empty() && tap_frame.id_ind_copied_rps.insert(tap_frame.cur_rp_idx).second) {
                                     bool any_for_rp = false;
@@ -1008,7 +1039,7 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                                 id_col.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
                                 id_col.clearValue.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
                                 VkRenderingAttachmentInfo id_dep{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-                                id_dep.imageView = tap_id_depth_view;
+                                id_dep.imageView = use_id_dview;
                                 id_dep.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
                                 id_dep.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
                                 id_dep.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -1021,7 +1052,7 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                                 id_ri.pDepthAttachment = &id_dep;
                                 CmdBeginRendering(cb, &id_ri);
                                 if (tap_frame.cur_gfx_pipe_id != 0) {
-                                    VkPipeline idp = get_or_create_id_pipe(tap_frame.cur_gfx_pipe_id, tap_frame.id_target_depth_fmt, true);
+                                    VkPipeline idp = get_or_create_id_pipe(tap_frame.cur_gfx_pipe_id, use_id_dfmt, true);
                                     has_gfx_pipe = (idp != VK_NULL_HANDLE);
                                     if (idp) CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, idp);
                                 }
@@ -1042,6 +1073,7 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                                     if (col_vids[k]) {
                                         auto vit = view_metas.find(col_vids[k]);
                                         if (vit != view_metas.end()) {
+                                            if (k == 0u) rl.col0_img_id = vit->second.img_id;
                                             rl.color_fmts[k] = (uint32_t)vit->second.fmt;
                                             auto imit = img_metas.find(vit->second.img_id);
                                             if (imit != img_metas.end()) {
@@ -1082,7 +1114,11 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                             // Track B: Single-Pass Inline Pixel-Level Asset Provenance (+ DrawID MRT when nc <= 6, zero heuristics!)
                             // Supports nc=1..7 (including UE5 7-MRT BasePass) AND dynamic/TSR internal render resolution!
                             tap_frame.cur_rp_inline_id = false;
-                            if (tap_cfg.asset_mrt_enabled && has_dep && nc >= 1u && nc <= 7u && ri.layerCount <= 1u) {
+                            tap_frame.cur_rp_inline_draw_only = false;
+                            const bool want_inline_id = tap_cfg.asset_mrt_enabled || tap_cfg.id_pass_enabled || tap_cfg.auto_roi_enabled;
+                            const bool draw_only_mode = !tap_cfg.asset_mrt_enabled;
+                            if (want_inline_id && has_dep && nc >= 1u && nc <= 7u && ri.layerCount <= 1u &&
+                                (!draw_only_mode || !tap_frame.id_target_gbuf_closed || tap_cfg.gbuf_rp >= 0)) {
                                 bool any_sw = false;
                                 const auto& cur_rl = tap_frame.rps.back();
                                 for (uint32_t k = 0; k < nc && k < SM_REPLAY_TAP_MAX_MRT; ++k) {
@@ -1101,24 +1137,69 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                                      f0 != (uint32_t)VK_FORMAT_R16_SFLOAT &&
                                      f0 != (uint32_t)VK_FORMAT_R32_SFLOAT &&
                                      cur_rl.dep_img_id != 0ull);
-                                // Dynamically match internal 3D scene resolution (handles TSR/FSR/DLSS 60% scale as well as native 1080p!)
-                                if (!any_sw && !tap_frame.inline_asset_cleared && (is_visbuf_rp || is_gbuf_rp) &&
-                                    cur_rl.width >= 320u && cur_rl.height >= 240u &&
-                                    cur_rl.width == ri.renderArea.extent.width && cur_rl.height == ri.renderArea.extent.height) {
-                                    if (tap_asset_w != cur_rl.width || tap_asset_h != cur_rl.height) {
-                                        ensure_tap_inline_asset_targets(cur_rl.width, cur_rl.height);
-                                    }
-                                } else if (tap_asset_w == 0u || tap_asset_h == 0u) {
-                                    for (const auto& ikv : img_metas) {
-                                        if (ikv.second.is_swapchain && ikv.second.w >= 320u && ikv.second.h >= 240u) {
-                                            ensure_tap_inline_asset_targets(ikv.second.w, ikv.second.h);
-                                            break;
+                                const bool explicit_draw_rp = (draw_only_mode && tap_cfg.gbuf_rp >= 0);
+                                const bool explicit_draw_match = explicit_draw_rp && (cur_rl.rp_idx == (uint32_t)tap_cfg.gbuf_rp);
+                                uint32_t tgt_w = 0u, tgt_h = 0u;
+                                bool tgt_ready = false;
+                                if (draw_only_mode) {
+                                    const bool full_area = (cur_rl.width == ri.renderArea.extent.width && cur_rl.height == ri.renderArea.extent.height);
+                                    if (!any_sw && full_area && cur_rl.depth_fmt != 0u) {
+                                        if (explicit_draw_match && cur_rl.width >= 64u && cur_rl.height >= 64u) {
+                                            if ((!tap_frame.inline_draw_only_view || tap_frame.inline_draw_only_w != cur_rl.width || tap_frame.inline_draw_only_h != cur_rl.height) &&
+                                                ensure_tap_id_targets(cur_rl.width, cur_rl.height, (VkFormat)cur_rl.depth_fmt, false)) {
+                                                tap_frame.inline_draw_only_img = tap_id_img;
+                                                tap_frame.inline_draw_only_view = tap_id_view;
+                                                tap_frame.inline_draw_only_w = cur_rl.width;
+                                                tap_frame.inline_draw_only_h = cur_rl.height;
+                                                tap_frame.inline_draw_cleared = false;
+                                                tap_frame.inline_draw_only_used = false;
+                                                tap_frame.inline_draw_only_rps.clear();
+                                                tap_frame.inline_id_draws = 0; tap_frame.inline_id_rps = 0;
+                                            }
+                                        } else if (!explicit_draw_rp && (is_visbuf_rp || is_gbuf_rp) && cur_rl.width >= 320u && cur_rl.height >= 240u) {
+                                            const uint64_t new_area = (uint64_t)cur_rl.width * cur_rl.height;
+                                            const uint64_t old_area = (uint64_t)tap_frame.inline_draw_only_w * tap_frame.inline_draw_only_h;
+                                            if ((!tap_frame.inline_draw_only_view || new_area > old_area) &&
+                                                ensure_tap_id_targets(cur_rl.width, cur_rl.height, (VkFormat)cur_rl.depth_fmt, false)) {
+                                                tap_frame.inline_draw_only_img = tap_id_img;
+                                                tap_frame.inline_draw_only_view = tap_id_view;
+                                                tap_frame.inline_draw_only_w = cur_rl.width;
+                                                tap_frame.inline_draw_only_h = cur_rl.height;
+                                                tap_frame.inline_draw_cleared = false;
+                                                tap_frame.inline_draw_only_used = false;
+                                                tap_frame.inline_draw_only_rps.clear();
+                                                tap_frame.inline_primary_dep_img = 0ull;
+                                                tap_frame.inline_primary_gbuf_col0_img = 0ull;
+                                                tap_frame.inline_id_draws = 0; tap_frame.inline_id_rps = 0;
+                                            }
                                         }
                                     }
+                                    tgt_w = tap_frame.inline_draw_only_w;
+                                    tgt_h = tap_frame.inline_draw_only_h;
+                                    tgt_ready = (tap_frame.inline_draw_only_view != VK_NULL_HANDLE) && (!explicit_draw_rp || explicit_draw_match);
+                                } else {
+                                    // Dynamically match internal 3D scene resolution (handles TSR/FSR/DLSS 60% scale as well as native 1080p!)
+                                    if (!any_sw && !tap_frame.inline_asset_cleared && (is_visbuf_rp || is_gbuf_rp) &&
+                                        cur_rl.width >= 320u && cur_rl.height >= 240u &&
+                                        cur_rl.width == ri.renderArea.extent.width && cur_rl.height == ri.renderArea.extent.height) {
+                                        if (tap_asset_w != cur_rl.width || tap_asset_h != cur_rl.height) {
+                                            ensure_tap_inline_asset_targets(cur_rl.width, cur_rl.height);
+                                        }
+                                    } else if (tap_asset_w == 0u || tap_asset_h == 0u) {
+                                        for (const auto& ikv : img_metas) {
+                                            if (ikv.second.is_swapchain && ikv.second.w >= 320u && ikv.second.h >= 240u) {
+                                                ensure_tap_inline_asset_targets(ikv.second.w, ikv.second.h);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    tgt_w = tap_asset_w;
+                                    tgt_h = tap_asset_h;
+                                    tgt_ready = (tap_asset_view != VK_NULL_HANDLE && tap_asset_draw_view != VK_NULL_HANDLE);
                                 }
-                                if (!any_sw && tap_asset_view && tap_asset_draw_view &&
-                                    cur_rl.width == tap_asset_w && cur_rl.height == tap_asset_h &&
-                                    ri.renderArea.extent.width == tap_asset_w && ri.renderArea.extent.height == tap_asset_h) {
+                                if (!any_sw && tgt_ready &&
+                                    cur_rl.width == tgt_w && cur_rl.height == tgt_h &&
+                                    ri.renderArea.extent.width == tgt_w && ri.renderArea.extent.height == tgt_h) {
                                     uint64_t col0_img_id = 0ull;
                                     if (nc >= 1u && tap_frame.cur_col_views[0] != 0ull) {
                                         auto cvit = view_metas.find(tap_frame.cur_col_views[0]);
@@ -1137,50 +1218,73 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                                     const bool is_visbuf_resolve_rp = (is_gbuf_rp && !same_primary_dep &&
                                                                        tap_frame.inline_primary_gbuf_col0_img != 0ull &&
                                                                        col0_img_id == tap_frame.inline_primary_gbuf_col0_img);
-                                    if ((is_non_hdr_scene_rp && same_primary_dep && writes_gbuf_col0) || is_visbuf_resolve_rp) {
-                                    const bool has_draw_mrt = (nc <= 6u);
-                                    if (!has_draw_mrt) {
-                                        tap_frame.inline_has_7mrt = true;
-                                        tap_frame.inline_7mrt_rps.insert(tap_frame.cur_rp_idx);
-                                    }
-                                    bool first_entry = !tap_frame.inline_asset_cleared;
-                                    if (first_entry) {
-                                        VkImageMemoryBarrier bs[2]{};
-                                        VkImage ims[2] = {tap_asset_img, tap_asset_draw_img};
-                                        for (uint32_t bi_i = 0; bi_i < 2u; ++bi_i) {
-                                            bs[bi_i] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                    if (explicit_draw_match || (is_non_hdr_scene_rp && same_primary_dep && writes_gbuf_col0) || is_visbuf_resolve_rp) {
+                                    if (draw_only_mode) {
+                                        if (!tap_frame.inline_draw_cleared && tap_frame.inline_draw_only_img) {
+                                            VkImageMemoryBarrier b0{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                                                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, ims[bi_i],
+                                                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, tap_frame.inline_draw_only_img,
                                                 {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+                                            CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                                               0, 0, nullptr, 0, nullptr, 1, &b0);
                                         }
-                                        CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                                           0, 0, nullptr, 0, nullptr, 2, bs);
-                                        tap_frame.inline_asset_cleared = true;
-                                        tap_frame.inline_id_cleared = true;
-                                    }
-                                    VkRenderingAttachmentInfo asset_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-                                    asset_att.imageView = tap_asset_view;
-                                    asset_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-                                    asset_att.loadOp = first_entry ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-                                    asset_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-                                    asset_att.clearValue.color.uint32[0] = 0u; asset_att.clearValue.color.uint32[1] = 0u;
-                                    asset_att.clearValue.color.uint32[2] = 0u; asset_att.clearValue.color.uint32[3] = 0u;
-
-                                    cols.push_back(asset_att);
-                                    if (has_draw_mrt) {
                                         VkRenderingAttachmentInfo draw_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-                                        draw_att.imageView = tap_asset_draw_view;
+                                        draw_att.imageView = tap_frame.inline_draw_only_view;
                                         draw_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                                         draw_att.loadOp = tap_frame.inline_draw_cleared ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
                                         draw_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
                                         draw_att.clearValue.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
                                         cols.push_back(draw_att);
                                         tap_frame.inline_draw_cleared = true;
+                                        tap_frame.inline_draw_only_used = true;
+                                        tap_frame.inline_draw_only_rps.insert(tap_frame.cur_rp_idx);
+                                        ri.colorAttachmentCount = nc + 1u;
+                                        ri.pColorAttachments = cols.data();
+                                    } else {
+                                        const bool has_draw_mrt = (nc <= 6u);
+                                        if (!has_draw_mrt) {
+                                            tap_frame.inline_has_7mrt = true;
+                                            tap_frame.inline_7mrt_shadow_done = false;
+                                            tap_frame.inline_7mrt_rps.insert(tap_frame.cur_rp_idx);
+                                        }
+                                        bool first_entry = !tap_frame.inline_asset_cleared;
+                                        if (first_entry) {
+                                            VkImageMemoryBarrier bs[2]{};
+                                            VkImage ims[2] = {tap_asset_img, tap_asset_draw_img};
+                                            for (uint32_t bi_i = 0; bi_i < 2u; ++bi_i) {
+                                                bs[bi_i] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                                    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, ims[bi_i],
+                                                    {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+                                            }
+                                            CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                                               0, 0, nullptr, 0, nullptr, 2, bs);
+                                            tap_frame.inline_asset_cleared = true;
+                                            tap_frame.inline_id_cleared = true;
+                                        }
+                                        VkRenderingAttachmentInfo asset_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+                                        asset_att.imageView = tap_asset_view;
+                                        asset_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                                        asset_att.loadOp = first_entry ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+                                        asset_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                                        asset_att.clearValue.color.uint32[0] = 0u; asset_att.clearValue.color.uint32[1] = 0u;
+                                        asset_att.clearValue.color.uint32[2] = 0u; asset_att.clearValue.color.uint32[3] = 0u;
+                                        cols.push_back(asset_att);
+                                        if (has_draw_mrt) {
+                                            VkRenderingAttachmentInfo draw_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+                                            draw_att.imageView = tap_asset_draw_view;
+                                            draw_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                                            draw_att.loadOp = tap_frame.inline_draw_cleared ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
+                                            draw_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                                            draw_att.clearValue.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
+                                            cols.push_back(draw_att);
+                                            tap_frame.inline_draw_cleared = true;
+                                        }
+                                        ri.colorAttachmentCount = nc + (has_draw_mrt ? 2u : 1u);
+                                        ri.pColorAttachments = cols.data();
                                     }
-                                    ri.colorAttachmentCount = nc + (has_draw_mrt ? 2u : 1u);
-                                    ri.pColorAttachments = cols.data();
-
                                     tap_frame.cur_rp_inline_id = true;
+                                    tap_frame.cur_rp_inline_draw_only = draw_only_mode;
                                     tap_frame.cur_rp_orig_nc = nc;
                                     for (uint32_t k = 0; k < nc && k < SM_REPLAY_TAP_MAX_MRT; ++k) {
                                         tap_frame.cur_rp_orig_fmts[k] = (VkFormat)cur_rl.color_fmts[k];
@@ -1270,7 +1374,7 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                         }
                     }
                     static const bool disable_rp7 = (getenv("SMRAST_NO_RP7") != nullptr && atoi(getenv("SMRAST_NO_RP7")) != 0);
-                    if (__builtin_expect(!disable_rp7 && !is_vkd3d_trace && tap_norm && tap_frame.cur_rp_inline_id && tap_frame.cur_rp_orig_nc == 7u &&
+                    if (__builtin_expect(!disable_rp7 && !is_vkd3d_trace && tap_norm && tap_frame.cur_rp_inline_id && !tap_frame.cur_rp_inline_draw_only && tap_frame.cur_rp_orig_nc == 7u &&
                                          has_dep && !is_res && !is_susp, 0)) {
                         rp7_rec = true;
                         rp7_init_pipe = tap_frame.cur_gfx_pipe_id;
@@ -1307,7 +1411,7 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                     CmdBeginRendering(cb, &ri);
                     if (__builtin_expect(tap_norm && tap_frame.cur_rp_inline_id && tap_frame.cur_gfx_pipe_id != 0, 0)) {
                         VkPipeline ip = get_or_create_inline_asset_pipe(tap_frame.cur_gfx_pipe_id, tap_frame.cur_rp_orig_fmts,
-                            tap_frame.cur_rp_orig_nc, tap_frame.cur_rp_dep_fmt, tap_frame.cur_rp_stn_fmt);
+                            tap_frame.cur_rp_orig_nc, tap_frame.cur_rp_dep_fmt, tap_frame.cur_rp_stn_fmt, tap_frame.cur_rp_inline_draw_only);
                         has_gfx_pipe = (ip != VK_NULL_HANDLE);
                         if (ip) CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, ip);
                     }
@@ -1389,7 +1493,8 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                             datt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
                             datt.clearValue.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
                             tap_frame.inline_draw_cleared = true;
-                            tap_frame.inline_7mrt_shadow_done = true;
+                            tap_frame.inline_7mrt_rps.erase(tap_frame.cur_rp_idx);
+                            tap_frame.inline_7mrt_shadow_done = tap_frame.inline_7mrt_rps.empty();
                             rp7_ri.colorAttachmentCount = 1u;
                             rp7_ri.pColorAttachments = &datt;
                             rp7_ri.pDepthAttachment = rp7_has_dep ? &rp7_dep : nullptr;
@@ -1634,8 +1739,16 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                     tap_on_rp_end(cb);
                 }
                 if (__builtin_expect(tap_on, 0) && !tap_frame.cur_rp_suspended) {
+                    if (tap_norm && tap_frame.cur_rp_inline_id) {
+                        if (tap_frame.cur_gfx_pipe_id != 0ull) {
+                            VkPipeline orig_p = resolve_pipe(tap_frame.cur_gfx_pipe_id);
+                            if (orig_p) CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, orig_p);
+                        }
+                        if (has_last_bconst && CmdSetBlendConstants) CmdSetBlendConstants(cb, last_bconst);
+                    }
                     tap_frame.in_rp = false;
                     tap_frame.cur_rp_inline_id = false;
+                    tap_frame.cur_rp_inline_draw_only = false;
                 }
                 break;
             }
