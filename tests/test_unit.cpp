@@ -3467,6 +3467,89 @@ void main() {
         CHECK(sm_spirv_validate_stream(spv_vs));
         CHECK(run_spirv_val("e14_vs_taint", spv_vs));
     }
+
+    // 15. sm_spirv_is_fragment_module + sm_spirv_patch_fs_append_draw_id_mrt -> spirv-val
+    {
+        std::vector<uint32_t> fs_spv, vs_spv, cs_spv;
+        REQUIRE(compile_glsl("frag", R"(
+#version 460
+layout(location = 0) in vec4 vCol;
+layout(location = 0) out vec4 o0;
+layout(location = 1) out vec4 o1;
+void main() { o0 = vCol; o1 = vCol * 0.5; }
+)", fs_spv));
+        REQUIRE(compile_glsl("vert", "#version 460\nvoid main() { gl_Position = vec4(0.0); }\n", vs_spv));
+        REQUIRE(compile_glsl("comp", "#version 460\nvoid main() {}\n", cs_spv));
+        CHECK(sm_spirv_is_fragment_module(fs_spv));
+        CHECK_FALSE(sm_spirv_is_fragment_module(vs_spv));
+        CHECK_FALSE(sm_spirv_is_fragment_module(cs_spv));
+        CHECK_FALSE(sm_spirv_is_fragment_module({}));
+        CHECK_FALSE(sm_spirv_is_fragment_module({0x07230203u, 0x00010000u}));
+
+        // Reject duplicate output location
+        std::vector<uint32_t> dup = fs_spv;
+        CHECK_FALSE(sm_spirv_patch_fs_append_draw_id_mrt(dup, 0u));
+        CHECK_FALSE(sm_spirv_patch_fs_append_draw_id_mrt(dup, 1u));
+        // Reject non-fragment module
+        std::vector<uint32_t> vs_dup = vs_spv;
+        CHECK_FALSE(sm_spirv_patch_fs_append_draw_id_mrt(vs_dup, 0u));
+        // Append Location = 2 vec4 and verify with spirv-val
+        REQUIRE(sm_spirv_patch_fs_append_draw_id_mrt(fs_spv, 2u));
+        uint32_t max_out = 0u;
+        CHECK(sm_spirv_max_io_location(fs_spv, true, max_out));
+        CHECK_EQ(max_out, 2u);
+        CHECK(sm_spirv_validate_stream(fs_spv));
+        CHECK(run_spirv_val("e15_append_draw_id", fs_spv));
+    }
+
+    // 16. sm_spirv_detect_fs_normal_mrt: DXC-reassociated ((sign*0.5)*N)*rsqrt + 0.5 & reject FDiv-only BaseColor
+    {
+        std::vector<uint32_t> n_spv;
+        REQUIRE(compile_glsl("frag", R"(
+#version 460
+layout(location = 0) in vec3 vN;
+layout(location = 1) in vec3 vAlbedo;
+layout(location = 2) in float vSgn;
+layout(location = 3) in float vDen;
+layout(location = 0) out vec4 oBaseColor;
+layout(location = 1) out vec4 oNormal;
+void main() {
+    // FDiv-only BaseColor without FAbs must not be misclassified as octahedral normal (inline SSA to match DXC)
+    oBaseColor = vec4(
+        (vAlbedo.x * inversesqrt(dot(vAlbedo, vAlbedo))) / (vDen + 1.0),
+        (vAlbedo.y * inversesqrt(dot(vN, vN))) / (vDen + 2.0),
+        (vAlbedo.z * inversesqrt(dot(vAlbedo, vAlbedo))) / (vDen + 3.0),
+        1.0);
+    // DXC-reassociated ((sign * 0.5) * N) * inversesqrt(dot(N, N)) + 0.5
+    oNormal = vec4(
+        (((vSgn * 0.5) * vN.x) * inversesqrt(dot(vN, vN))) + 0.5,
+        (((vSgn * 0.5) * vN.y) * inversesqrt(dot(vN, vN))) + 0.5,
+        (((vSgn * 0.5) * vN.z) * inversesqrt(dot(vN, vN))) + 0.5,
+        1.0);
+}
+)", n_spv));
+        SmSpirvFsNormalInfo ni = sm_spirv_detect_fs_normal_mrt(n_spv);
+        CHECK_EQ(ni.normal_loc, 1);
+        CHECK_FALSE(ni.is_octahedral);
+
+        // Standalone FDiv-only output without FAbs must return normal_loc == -1
+        std::vector<uint32_t> div_spv;
+        REQUIRE(compile_glsl("frag", R"(
+#version 460
+layout(location = 0) in vec3 vA;
+layout(location = 1) in vec3 vB;
+layout(location = 0) out vec4 o0;
+void main() {
+    o0 = vec4(
+        (vA.x * inversesqrt(dot(vA, vA))) / (vB.x + 1.0),
+        (vA.y * inversesqrt(dot(vB, vB))) / (vB.y + 1.0),
+        (vA.z * inversesqrt(dot(vA, vA))) / (vB.z + 1.0),
+        1.0);
+}
+)", div_spv));
+        SmSpirvFsNormalInfo di = sm_spirv_detect_fs_normal_mrt(div_spv);
+        CHECK_EQ(di.normal_loc, -1);
+    }
 }
 
 TEST_CASE("SMCL Wire & SMAS02 Fault-Injection & Fuzz Hardening (P2-07)") {
@@ -4943,6 +5026,14 @@ TEST_CASE("Round 3 P0/P1 regression gates: R3-07, R3-09, R3-13, R3-14, R3-16, re
         // 2. Identity VRS ({1,1}+{KEEP,KEEP}) vs coarse/non-KEEP VRS
         CHECK_FALSE(sm_is_nontrivial_vrs(1u, 1u, 0u, 0u));
         CHECK_FALSE(sm_is_nontrivial_vrs(0u, 0u, 0u, 0u)); // clamped to {1,1}
+        CHECK_EQ(sm_max_coalesced_draws(false, 2048u), 2048u);
+        CHECK_EQ(sm_max_coalesced_draws(false, 255u), 255u);
+        CHECK_EQ(sm_max_coalesced_draws(true, 0u), 0u);
+        CHECK_EQ(sm_max_coalesced_draws(true, 1u), 1u);
+        CHECK_EQ(sm_max_coalesced_draws(true, 255u), 255u);
+        CHECK_EQ(sm_max_coalesced_draws(true, 256u), 256u);
+        CHECK_EQ(sm_max_coalesced_draws(true, 257u), SM_MAX_INDIRECT_COALESCED_DRAWS);
+        CHECK_EQ(sm_max_coalesced_draws(true, 2048u), SM_MAX_INDIRECT_COALESCED_DRAWS);
         CHECK(sm_is_nontrivial_vrs(2u, 1u, 0u, 0u));
         CHECK(sm_is_nontrivial_vrs(1u, 2u, 0u, 0u));
         CHECK(sm_is_nontrivial_vrs(1u, 1u, 1u, 0u)); // non-KEEP combinerOp[0]
@@ -6256,13 +6347,24 @@ TEST_CASE("spirv glsl_rewriter lexer ignores comments/strings and rewrites struc
             "void f() {\n"
             "    atomicAdd(buf[idx(a, b)], val(c));\n"
             "    imageStore(img, ivec2(0, 1), vec4(1.0));\n"
+            "    imageAtomicAdd(uimg, ivec2(0, 1), 1u);\n"
             "    uint old = atomicAdd(cnt, 1u);\n"
+            "    uint64_t _374 = imageAtomicMax(vis[r], ivec2(1, 2), uint64_t(3));\n"
+            "    const int c0 = atomicExchange(icnt, 7);\n"
+            "    // foo = bar\n"
+            "    arr[k].x = atomicOr(mask, 2u);\n"
+            "    uint expr = 1u + atomicAdd(cnt, 2u);\n"
             "    // imageStore(img, ivec2(0), vec4(0));\n"
             "}\n";
         std::string r = guard_side_effect_stmts(src);
         CHECK(r.find("if (!sm_gl_HelperInvocation) { atomicAdd(buf[idx(a, b)], val(c)); }") != std::string::npos);
         CHECK(r.find("if (!sm_gl_HelperInvocation) { imageStore(img, ivec2(0, 1), vec4(1.0)); }") != std::string::npos);
-        CHECK(r.find("uint old = atomicAdd(cnt, 1u);") != std::string::npos);
+        CHECK(r.find("if (!sm_gl_HelperInvocation) { imageAtomicAdd(uimg, ivec2(0, 1), 1u); }") != std::string::npos);
+        CHECK(r.find("uint old = uint(0); if (!sm_gl_HelperInvocation) { old = atomicAdd(cnt, 1u); }") != std::string::npos);
+        CHECK(r.find("uint64_t _374 = uint64_t(0); if (!sm_gl_HelperInvocation) { _374 = imageAtomicMax(vis[r], ivec2(1, 2), uint64_t(3)); }") != std::string::npos);
+        CHECK(r.find("int c0 = int(0); if (!sm_gl_HelperInvocation) { c0 = atomicExchange(icnt, 7); }") != std::string::npos);
+        CHECK(r.find("if (!sm_gl_HelperInvocation) { arr[k].x = atomicOr(mask, 2u); }") != std::string::npos);
+        CHECK(r.find("uint expr = 1u + atomicAdd(cnt, 2u);") != std::string::npos);
         CHECK(r.find("// imageStore(img, ivec2(0), vec4(0));") != std::string::npos);
     }
 
@@ -6270,11 +6372,15 @@ TEST_CASE("spirv glsl_rewriter lexer ignores comments/strings and rewrites struc
         std::string src =
             "layout(set = 0, binding = 0) uniform texture2D u_tex[];\n"
             "layout(set = 0, binding = 1, std430) readonly buffer B { float x; } u_buf[64];\n"
+            "layout(set = 0, binding = 2, r64ui) uniform u64image2D u_vis64[];\n"
+            "layout(set = 0, binding = 3, r64i) coherent uniform i64image2D u_i64[8];\n"
             "vec4 f() {\n"
             "    vec4 a = texelFetch(u_tex[registers._m0], ivec2(0), 0);\n"
             "    vec4 b = texelFetch(u_tex[nonuniformEXT(registers._m1)], ivec2(0), 0);\n"
             "    vec4 c = texelFetch(u_tex[3u], ivec2(0), 0);\n"
             "    float d = u_buf[registers._m2 + 1u].x;\n"
+            "    imageAtomicMax(u_vis64[registers._m3], ivec2(0), uint64_t(1));\n"
+            "    imageAtomicMin(u_i64[registers._m4], ivec2(0), int64_t(2));\n"
             "    return a + b + c + vec4(d);\n"
             "}\n";
         CHECK(wrap_nonuniform_descriptor_indices(src, "registers"));
@@ -6282,6 +6388,8 @@ TEST_CASE("spirv glsl_rewriter lexer ignores comments/strings and rewrites struc
         CHECK(src.find("nonuniformEXT(nonuniformEXT(") == std::string::npos);
         CHECK(src.find("u_tex[3u]") != std::string::npos);
         CHECK(src.find("u_buf[nonuniformEXT(registers._m2 + 1u)].x") != std::string::npos);
+        CHECK(src.find("u_vis64[nonuniformEXT(registers._m3)]") != std::string::npos);
+        CHECK(src.find("u_i64[nonuniformEXT(registers._m4)]") != std::string::npos);
     }
 
     SUBCASE("layout parsing, samplers, HO calls, AS decls, IO lines") {
