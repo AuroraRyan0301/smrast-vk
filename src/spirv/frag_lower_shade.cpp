@@ -178,42 +178,77 @@ void FragLowerCtx::emit_rt_store(int rt_i, const ReflectedIO& io, bool reg_bacc_
                 if (!hints.logic_op_en) return sw;
                 return "sm_logic_op(" + std::to_string(hints.logic_op) + "u, " + sw + ", " + dw + ")";
             };
+            const bool int_full_wm = (kfc >= 0 && kwm == 0xFu);
+            if (!int_full_wm) {
+                ss << "            uint iwm = " << (kfc >= 0 ? (std::to_string(kwm) + "u") : (u4("rt_write_mask") + " & 0xFu")) << ";\n";
+            }
+            auto store_u32_m = [&](const std::string& idx_e, const std::string& sw_e, const char* bm_e) {
+                if (int_full_wm) {
+                    ss << "                " << buf << "[" << idx_e << "] = " << lop_w(sw_e, buf + "[" + idx_e + "]") << ";\n";
+                } else {
+                    ss << "                { uint _bm = " << bm_e << "; if (_bm == 0xFFFFFFFFu) { "
+                       << buf << "[" << idx_e << "] = " << lop_w(sw_e, buf + "[" + idx_e + "]") << "; } "
+                       << "else if (_bm != 0u) { uint _dw = " << buf << "[" << idx_e << "]; uint _rw = "
+                       << lop_w(sw_e, "_dw") << "; " << buf << "[" << idx_e << "] = (_dw & ~_bm) | (_rw & _bm); } }\n";
+                }
+            };
             ss << "            if (ifc == 17u) {\n"
+               << (int_full_wm ? "" : "                if ((iwm & 1u) != 0u) {\n")
                << "                uint sh = (rpidx & 3u) << 3u; uint dw = (" << buf << "[rpidx >> 2u] >> sh) & 0xFFu;\n"
                << "                uint v8 = (" << lop_w("iv.x & 0xFFu", "dw") << ") & 0xFFu;\n"
                << "                atomicAnd(" << buf << "[rpidx >> 2u], ~(0xFFu << sh)); atomicOr(" << buf << "[rpidx >> 2u], v8 << sh);\n"
+               << (int_full_wm ? "" : "                }\n")
                << "            } else if (ifc == 20u) {\n"
+               << (int_full_wm ? "" : "                if ((iwm & 1u) != 0u) {\n")
                << "                uint sh = (rpidx & 1u) << 4u; uint dw = (" << buf << "[rpidx >> 1u] >> sh) & 0xFFFFu;\n"
                << "                uint v16 = (" << lop_w("iv.x & 0xFFFFu", "dw") << ") & 0xFFFFu;\n"
                << "                atomicAnd(" << buf << "[rpidx >> 1u], ~(0xFFFFu << sh)); atomicOr(" << buf << "[rpidx >> 1u], v16 << sh);\n"
-               << "            } else if (ifc == 24u) {\n"
-               << "                uint sh = (rpidx & 1u) << 4u; uint dw = (" << buf << "[rpidx >> 1u] >> sh) & 0xFFFFu;\n"
-               << "                uint sw = (iv.x & 0xFFu) | ((iv.y & 0xFFu) << 8u);\n"
-               << "                uint v16 = (" << lop_w("sw", "dw") << ") & 0xFFFFu;\n"
-               << "                atomicAnd(" << buf << "[rpidx >> 1u], ~(0xFFFFu << sh)); atomicOr(" << buf << "[rpidx >> 1u], v16 << sh);\n"
-               << "            } else if (ifc == 25u) {\n"
-               << "                uint sw = (iv.x & 0xFFu) | ((iv.y & 0xFFu) << 8u) | ((iv.z & 0xFFu) << 16u) | ((iv.w & 0xFFu) << 24u);\n"
-               << "                " << buf << "[rpidx] = " << lop_w("sw", buf + "[rpidx]") << ";\n"
-               << "            } else if (ifc == 26u) {\n"
-               << "                uint sw = (iv.x & 0xFFFFu) | ((iv.y & 0xFFFFu) << 16u);\n"
-               << "                " << buf << "[rpidx] = " << lop_w("sw", buf + "[rpidx]") << ";\n"
-               << "            } else if (ifc == 30u) {\n"
-               << "                uint sw = (iv.x & 1023u) | ((iv.y & 1023u) << 10u) | ((iv.z & 1023u) << 20u) | ((iv.w & 3u) << 30u);\n"
-               << "                " << buf << "[rpidx] = " << lop_w("sw", buf + "[rpidx]") << ";\n"
-               << "            } else if (ifc == 27u) {\n"
-               << "                uint sw0 = (iv.x & 0xFFFFu) | ((iv.y & 0xFFFFu) << 16u), sw1 = (iv.z & 0xFFFFu) | ((iv.w & 0xFFFFu) << 16u);\n"
-               << "                " << buf << "[rpidx*2u] = " << lop_w("sw0", buf + "[rpidx*2u]") << ";\n"
-               << "                " << buf << "[rpidx*2u+1u] = " << lop_w("sw1", buf + "[rpidx*2u+1u]") << ";\n"
-               << "            } else if (ifc == 28u) {\n"
-               << "                " << buf << "[rpidx*2u] = " << lop_w("iv.x", buf + "[rpidx*2u]") << ";\n"
-               << "                " << buf << "[rpidx*2u+1u] = " << lop_w("iv.y", buf + "[rpidx*2u+1u]") << ";\n"
+               << (int_full_wm ? "" : "                }\n")
+               << "            } else if (ifc == 24u) {\n";
+            if (int_full_wm) {
+                ss << "                uint sh = (rpidx & 1u) << 4u; uint dw = (" << buf << "[rpidx >> 1u] >> sh) & 0xFFFFu;\n"
+                   << "                uint sw = (iv.x & 0xFFu) | ((iv.y & 0xFFu) << 8u);\n"
+                   << "                uint v16 = (" << lop_w("sw", "dw") << ") & 0xFFFFu;\n"
+                   << "                atomicAnd(" << buf << "[rpidx >> 1u], ~(0xFFFFu << sh)); atomicOr(" << buf << "[rpidx >> 1u], v16 << sh);\n";
+            } else {
+                ss << "                uint _bm = (((iwm & 1u) != 0u) ? 0x00FFu : 0u) | (((iwm & 2u) != 0u) ? 0xFF00u : 0u);\n"
+                   << "                if (_bm != 0u) {\n"
+                   << "                uint sh = (rpidx & 1u) << 4u; uint dw = (" << buf << "[rpidx >> 1u] >> sh) & 0xFFFFu;\n"
+                   << "                uint sw = (iv.x & 0xFFu) | ((iv.y & 0xFFu) << 8u);\n"
+                   << "                uint v16 = (" << lop_w("sw", "dw") << ") & _bm;\n"
+                   << "                atomicAnd(" << buf << "[rpidx >> 1u], ~(_bm << sh)); atomicOr(" << buf << "[rpidx >> 1u], v16 << sh);\n"
+                   << "                }\n";
+            }
+            ss << "            } else if (ifc == 25u) {\n"
+               << "                uint sw = (iv.x & 0xFFu) | ((iv.y & 0xFFu) << 8u) | ((iv.z & 0xFFu) << 16u) | ((iv.w & 0xFFu) << 24u);\n";
+            store_u32_m("rpidx", "sw", "(((iwm & 1u) != 0u) ? 0x000000FFu : 0u) | (((iwm & 2u) != 0u) ? 0x0000FF00u : 0u) | (((iwm & 4u) != 0u) ? 0x00FF0000u : 0u) | (((iwm & 8u) != 0u) ? 0xFF000000u : 0u)");
+            ss << "            } else if (ifc == 26u) {\n"
+               << "                uint sw = (iv.x & 0xFFFFu) | ((iv.y & 0xFFFFu) << 16u);\n";
+            store_u32_m("rpidx", "sw", "(((iwm & 1u) != 0u) ? 0x0000FFFFu : 0u) | (((iwm & 2u) != 0u) ? 0xFFFF0000u : 0u)");
+            ss << "            } else if (ifc == 30u) {\n"
+               << "                uint sw = (iv.x & 1023u) | ((iv.y & 1023u) << 10u) | ((iv.z & 1023u) << 20u) | ((iv.w & 3u) << 30u);\n";
+            store_u32_m("rpidx", "sw", "(((iwm & 1u) != 0u) ? 0x000003FFu : 0u) | (((iwm & 2u) != 0u) ? 0x000FFC00u : 0u) | (((iwm & 4u) != 0u) ? 0x3FF00000u : 0u) | (((iwm & 8u) != 0u) ? 0xC0000000u : 0u)");
+            ss << "            } else if (ifc == 27u) {\n"
+               << "                uint sw0 = (iv.x & 0xFFFFu) | ((iv.y & 0xFFFFu) << 16u), sw1 = (iv.z & 0xFFFFu) | ((iv.w & 0xFFFFu) << 16u);\n";
+            store_u32_m("rpidx*2u", "sw0", "(((iwm & 1u) != 0u) ? 0x0000FFFFu : 0u) | (((iwm & 2u) != 0u) ? 0xFFFF0000u : 0u)");
+            store_u32_m("rpidx*2u+1u", "sw1", "(((iwm & 4u) != 0u) ? 0x0000FFFFu : 0u) | (((iwm & 8u) != 0u) ? 0xFFFF0000u : 0u)");
+            ss << "            } else if (ifc == 28u) {\n"
+               << (int_full_wm ? "" : "                if ((iwm & 1u) != 0u) ")
+               << buf << "[rpidx*2u] = " << lop_w("iv.x", buf + "[rpidx*2u]") << ";\n"
+               << (int_full_wm ? "" : "                if ((iwm & 2u) != 0u) ")
+               << buf << "[rpidx*2u+1u] = " << lop_w("iv.y", buf + "[rpidx*2u+1u]") << ";\n"
                << "            } else if (ifc == 29u) {\n"
-               << "                " << buf << "[rpidx*4u+0u] = " << lop_w("iv.x", buf + "[rpidx*4u+0u]") << ";\n"
-               << "                " << buf << "[rpidx*4u+1u] = " << lop_w("iv.y", buf + "[rpidx*4u+1u]") << ";\n"
-               << "                " << buf << "[rpidx*4u+2u] = " << lop_w("iv.z", buf + "[rpidx*4u+2u]") << ";\n"
-               << "                " << buf << "[rpidx*4u+3u] = " << lop_w("iv.w", buf + "[rpidx*4u+3u]") << ";\n"
+               << (int_full_wm ? "" : "                if ((iwm & 1u) != 0u) ")
+               << buf << "[rpidx*4u+0u] = " << lop_w("iv.x", buf + "[rpidx*4u+0u]") << ";\n"
+               << (int_full_wm ? "" : "                if ((iwm & 2u) != 0u) ")
+               << buf << "[rpidx*4u+1u] = " << lop_w("iv.y", buf + "[rpidx*4u+1u]") << ";\n"
+               << (int_full_wm ? "" : "                if ((iwm & 4u) != 0u) ")
+               << buf << "[rpidx*4u+2u] = " << lop_w("iv.z", buf + "[rpidx*4u+2u]") << ";\n"
+               << (int_full_wm ? "" : "                if ((iwm & 8u) != 0u) ")
+               << buf << "[rpidx*4u+3u] = " << lop_w("iv.w", buf + "[rpidx*4u+3u]") << ";\n"
                << "            } else {\n"
-               << "                " << buf << "[rpidx] = " << lop_w("iv.x", buf + "[rpidx]") << ";\n"
+               << (int_full_wm ? "" : "                if ((iwm & 1u) != 0u) ")
+               << buf << "[rpidx] = " << lop_w("iv.x", buf + "[rpidx]") << ";\n"
                << "            }\n";
             ss << "        }\n";
             return;
