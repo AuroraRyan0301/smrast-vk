@@ -295,7 +295,8 @@ bool sm_ensure_geom_capacity(SmDevice* dev, uint32_t need_verts, uint32_t need_t
     uint32_t nv = std::min(SM_MAX_VERTS_PER_DRAW, std::max(need_verts, std::max(S.cap_verts * 2u, 1048576u)));
     uint32_t nt = std::min(SM_MAX_TRIS_PER_DRAW,  std::max(need_tris,  std::max(S.cap_tris  * 2u, 524288u)));
     // On >=48 GiB GPUs (e.g. 96 GB H20) at real-game resolutions (>=1024px), size wave slots 1..N-1 to
-    // 4M/1.8M up front so Indirect MegaBatches never trigger mid-frame reallocations!
+    // 2M/1M up front (1.1M/610k above the 900k/390k clip tail) so MegaBatches do not split at 148k verts
+    // while cutting per-aux-slot geometry VRAM ~52% vs 4M/2.5M (still grows on demand if req exceeds 2M/1M).
     if (slot_idx > 0u && S.clip_vert_buf == VK_NULL_HANDLE && (S.cur_w >= 1024u || S.cur_h >= 1024u) && dev->pd) {
         uint64_t dev_vram = 0;
         for (uint32_t hi = 0; hi < dev->pd->mem_props.memoryHeapCount; ++hi) {
@@ -303,8 +304,8 @@ bool sm_ensure_geom_capacity(SmDevice* dev, uint32_t need_verts, uint32_t need_t
                 dev_vram = std::max<uint64_t>(dev_vram, dev->pd->mem_props.memoryHeaps[hi].size);
         }
         if (dev_vram >= (48ULL << 30)) {
-            nv = std::max(nv, 4000000u);
-            nt = std::max(nt, SM_MAX_TRIS_PER_DRAW);
+            nv = std::max(nv, 2000000u);
+            nt = std::max(nt, 1000000u);
         }
     }
     // Always reserve extra tail space for near-plane clipped vertices/triangles!
@@ -705,10 +706,8 @@ static bool sm_init_raster_pipelines(SmDevice* dev, const char* shader_dir) {
 static bool sm_init_raster_buffers(SmDevice* dev) {
     auto& R = dev->rast;
     const uint64_t dev_vram = sm_query_device_vram(dev);
-    R.num_slots = (dev_vram >= (80ULL << 30)) ? SM_MAX_RASTER_SLOTS
-                : ((dev_vram >= (64ULL << 30)) ? std::min<uint32_t>(16u, SM_MAX_RASTER_SLOTS)
-                : ((dev_vram >= (48ULL << 30)) ? std::min<uint32_t>(8u, SM_MAX_RASTER_SLOTS)
-                : ((dev_vram >= (24ULL << 30)) ? std::min<uint32_t>(4u, SM_MAX_RASTER_SLOTS) : 1u)));
+    R.num_slots = (dev_vram >= (48ULL << 30)) ? std::min<uint32_t>(8u, SM_MAX_RASTER_SLOTS)
+                : ((dev_vram >= (24ULL << 30)) ? std::min<uint32_t>(4u, SM_MAX_RASTER_SLOTS) : 1u);
     if (sm_config().num_slots > 0u) {
         R.num_slots = std::clamp(sm_config().num_slots, 1u, (uint32_t)SM_MAX_RASTER_SLOTS);
     }
@@ -718,9 +717,9 @@ static bool sm_init_raster_buffers(SmDevice* dev) {
     if (!sm_ensure_geom_capacity(dev, low_vram_gpu ? 1048576u : 4000000u, low_vram_gpu ? 524288u : SM_MAX_TRIS_PER_DRAW, 0u)) return false;
 
     VkBufferUsageFlags ssbo_u = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    // On <8 GiB GPUs, allocate a minimal 1 MiB placeholder and grow lazily to 1.5M on first TES/GS/Mesh draw
-    // so non-emit games save ~63 MiB VRAM while tessellation draws do not silently clamp at 21,845 tris.
-    R.cap_gs_verts = (dev_vram >= (24ULL << 30)) ? 3000000u : (low_vram_gpu ? 4096u : 1500000u);
+    // Allocate a minimal 1 MiB placeholder and grow lazily to 1.5M on first TES/GS/Mesh draw
+    // (draw_ubos.cpp) so non-emit workloads avoid ~768 MiB upfront and emit workloads still have full headroom.
+    R.cap_gs_verts = 4096u;
     if (!create_buf(dev, (VkDeviceSize)R.cap_gs_verts * SM_VERT_STRIDE_VEC4 * 16, ssbo_u,
                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, R.gs_vert_buf, R.gs_vert_mem, nullptr, 0, &R.gs_vert_bda)) return false;
     R.cap_tess_patch_vec4 = 2097152u; // 32 MB intermediate TCS -> TES patch storage on H20 HBM3
@@ -1181,7 +1180,8 @@ bool sm_ensure_vis_size(SmDevice* dev, uint32_t w, uint32_t h, uint32_t slot_idx
         uint64_t min_tb = (dev_vram_vis >= (24ULL << 30)) ? (32ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
         if (new_cap_tb < min_tb) new_cap_tb = min_tb;
     }
-    const uint64_t max_tb = (dev_vram_vis >= (48ULL << 30)) ? (512ULL * 1024ULL * 1024ULL)
+    const uint64_t max_tb = (slot_idx > 0u) ? (64ULL * 1024ULL * 1024ULL)
+                          : (dev_vram_vis >= (48ULL << 30)) ? (512ULL * 1024ULL * 1024ULL)
                           : ((dev_vram_vis >= (24ULL << 30)) ? (256ULL * 1024ULL * 1024ULL)
                              : (64ULL * 1024ULL * 1024ULL));
     if (new_cap_tb > max_tb) new_cap_tb = max_tb;
