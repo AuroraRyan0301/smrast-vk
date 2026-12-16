@@ -1119,6 +1119,492 @@ void main() {
     return qok;
 }
 
+
+// Regression test 1: FS writable SSBO direct store + nested atomicAdd expression + dFdx (helper lanes) + discard.
+// Verifies helper invocations and discarded lanes execute ZERO SSBO writes and ZERO atomics (bit-exact vs HW).
+static bool check_fs_ssbo_nested_atomic_helper_guard(const std::string& hw_icd, const std::string& sw_icd, uint32_t gpu_index) {
+    const char* vs_src = R"(#version 450
+layout(location = 0) out vec2 vUv;
+void main() {
+    // Small off-grid diagonal triangle so 2x2 quad boundaries have active helper invocations!
+    vec2 p[3] = vec2[](vec2(-0.63, -0.57), vec2(0.71, -0.49), vec2(-0.41, 0.77));
+    gl_Position = vec4(p[gl_VertexIndex], 0.5, 1.0);
+    vUv = p[gl_VertexIndex] * 0.5 + 0.5;
+})";
+    const char* fs_src = R"(#version 450
+layout(set = 0, binding = 0, std430) buffer OutSSBO {
+    uint live_count;
+    uint px[4096];
+} out_buf;
+layout(location = 0) in vec2 vUv;
+layout(location = 0) out vec4 oCol;
+void main() {
+    // Force 2x2 quad helper invocations via explicit screen-space derivatives
+    vec2 g = dFdx(vUv) + dFdy(vUv);
+    ivec2 xy = ivec2(gl_FragCoord.xy);
+    // Discard upper half to verify post-discard lanes also execute zero SSBO writes / atomics
+    if (xy.y >= 32) discard;
+    uint idx = uint(xy.y * 64 + xy.x);
+    if (atomicAdd(out_buf.live_count, 1u) < 100000u) {
+        out_buf.px[idx] = 0xA5000000u | idx | (g.x > -100.0 ? 0x10000u : 0u);
+    }
+    oCol = vec4(vUv, g.x, 1.0);
+})";
+    std::vector<uint32_t> vs, fs;
+    if (!compile_glsl(vs_src, "vert", vs) || !compile_glsl(fs_src, "frag", fs)) return false;
+    constexpr uint32_t W = 64u, H = 64u;
+    constexpr VkDeviceSize kBufSz = (1ull + W * H) * sizeof(uint32_t);
+    auto run = [&](const std::string& icd, std::vector<uint32_t>& out) -> bool {
+        smrast::replay::VkDeviceCtx ctx{};
+        if (!ctx.init_device(icd, gpu_index, "") || !ctx.CmdBeginRendering || !ctx.CmdEndRendering) return false;
+        bool ok = false;
+        VkImage im{}; VkDeviceMemory imm{}; VkImageView iv{};
+        VkBuffer sb{}; VkDeviceMemory sbm{}; void* sbp = nullptr;
+        VkDescriptorSetLayout dsl{}; VkDescriptorPool dp{}; VkDescriptorSet ds{};
+        VkShaderModule vm{}, fm{}; VkPipelineLayout pl{}; VkPipeline pipe{};
+        VkCommandPool cp{}; VkCommandBuffer cb{};
+        do {
+            VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+                {W, H, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+            if (ctx.CreateImage(ctx.dev, &ici, nullptr, &im) != VK_SUCCESS) break;
+            VkMemoryRequirements mr{}; ctx.GetImageMemoryRequirements(ctx.dev, im, &mr);
+            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, ctx.find_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+            if (ctx.AllocateMemory(ctx.dev, &mai, nullptr, &imm) != VK_SUCCESS || ctx.BindImageMemory(ctx.dev, im, imm, 0) != VK_SUCCESS) break;
+            VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, im, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            if (ctx.CreateImageView(ctx.dev, &vci, nullptr, &iv) != VK_SUCCESS) break;
+
+            VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, kBufSz,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE};
+            if (ctx.CreateBuffer(ctx.dev, &bci, nullptr, &sb) != VK_SUCCESS) break;
+            ctx.GetBufferMemoryRequirements(ctx.dev, sb, &mr);
+            mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size,
+                   ctx.find_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+            if (ctx.AllocateMemory(ctx.dev, &mai, nullptr, &sbm) != VK_SUCCESS || ctx.BindBufferMemory(ctx.dev, sb, sbm, 0) != VK_SUCCESS ||
+                ctx.MapMemory(ctx.dev, sbm, 0, kBufSz, 0, &sbp) != VK_SUCCESS) break;
+            std::memset(sbp, 0, kBufSz);
+
+            VkDescriptorSetLayoutBinding dsb{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT};
+            VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsb};
+            if (ctx.CreateDescriptorSetLayout(ctx.dev, &dslci, nullptr, &dsl) != VK_SUCCESS) break;
+            VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+            VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 1, &dps};
+            if (ctx.CreateDescriptorPool(ctx.dev, &dpci, nullptr, &dp) != VK_SUCCESS) break;
+            VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dp, 1, &dsl};
+            if (ctx.AllocateDescriptorSets(ctx.dev, &dsai, &ds) != VK_SUCCESS) break;
+            VkDescriptorBufferInfo dbi{sb, 0, kBufSz};
+            VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbi};
+            ctx.UpdateDescriptorSets(ctx.dev, 1, &wds, 0, nullptr);
+
+            VkShaderModuleCreateInfo smv{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, vs.size() * 4, vs.data()};
+            VkShaderModuleCreateInfo smf{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, fs.size() * 4, fs.data()};
+            if (ctx.CreateShaderModule(ctx.dev, &smv, nullptr, &vm) != VK_SUCCESS || ctx.CreateShaderModule(ctx.dev, &smf, nullptr, &fm) != VK_SUCCESS) break;
+            VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl, 0, nullptr};
+            if (ctx.CreatePipelineLayout(ctx.dev, &plci, nullptr, &pl) != VK_SUCCESS) break;
+            VkFormat cf = VK_FORMAT_R8G8B8A8_UNORM;
+            VkPipelineRenderingCreateInfo prci{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, nullptr, 0, 1, &cf};
+            VkPipelineShaderStageCreateInfo stg[2]{
+                {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vm, "main"},
+                {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fm, "main"}};
+            VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+            VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+            VkViewport vp{0, 0, (float)W, (float)H, 0.0f, 1.0f}; VkRect2D sc{{0, 0}, {W, H}};
+            VkPipelineViewportStateCreateInfo vps{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, &vp, 1, &sc};
+            VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO}; rs.lineWidth = 1.0f;
+            VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, nullptr, 0, VK_SAMPLE_COUNT_1_BIT};
+            VkPipelineColorBlendAttachmentState cba{}; cba.colorWriteMask = 0xFu;
+            VkPipelineColorBlendStateCreateInfo cbci{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_LOGIC_OP_COPY, 1, &cba};
+            VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &prci, 0, 2, stg, &vi, &ia, nullptr, &vps, &rs, &ms, nullptr, &cbci, nullptr, pl, VK_NULL_HANDLE, 0};
+            if (ctx.CreateGraphicsPipelines(ctx.dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &pipe) != VK_SUCCESS) break;
+
+            VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, 0, ctx.qf_idx};
+            if (ctx.CreateCommandPool(ctx.dev, &cpci, nullptr, &cp) != VK_SUCCESS) break;
+            VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cp, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+            if (ctx.AllocateCommandBuffers(ctx.dev, &cbai, &cb) != VK_SUCCESS) break;
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+            ctx.BeginCommandBuffer(cb, &bi);
+            VkImageSubresourceRange srr{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            VkImageMemoryBarrier b0{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im, srr};
+            ctx.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &b0);
+            VkRenderingAttachmentInfo cai{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, nullptr, iv, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                VK_RESOLVE_MODE_NONE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE, {}};
+            VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO, nullptr, 0, {{0, 0}, {W, H}}, 1, 0, 1, &cai, nullptr, nullptr};
+            ctx.CmdBeginRendering(cb, &ri);
+            ctx.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            ctx.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &ds, 0, nullptr);
+            ctx.CmdDraw(cb, 3, 1, 0, 0);
+            ctx.CmdEndRendering(cb);
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+            ctx.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+            ctx.EndCommandBuffer(cb);
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb};
+            if (ctx.QueueSubmit(ctx.q, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS || ctx.QueueWaitIdle(ctx.q) != VK_SUCCESS) break;
+            const auto* u32 = reinterpret_cast<const uint32_t*>(sbp);
+            out.assign(u32, u32 + (1u + W * H));
+            ok = true;
+        } while (false);
+        if (cp) ctx.DestroyCommandPool(ctx.dev, cp, nullptr);
+        if (pipe) ctx.DestroyPipeline(ctx.dev, pipe, nullptr);
+        if (vm) ctx.DestroyShaderModule(ctx.dev, vm, nullptr);
+        if (fm) ctx.DestroyShaderModule(ctx.dev, fm, nullptr);
+        if (pl) ctx.DestroyPipelineLayout(ctx.dev, pl, nullptr);
+        if (dp) ctx.DestroyDescriptorPool(ctx.dev, dp, nullptr);
+        if (dsl) ctx.DestroyDescriptorSetLayout(ctx.dev, dsl, nullptr);
+        if (sb) ctx.DestroyBuffer(ctx.dev, sb, nullptr);
+        if (sbm) ctx.FreeMemory(ctx.dev, sbm, nullptr);
+        if (iv) ctx.DestroyImageView(ctx.dev, iv, nullptr);
+        if (im) ctx.DestroyImage(ctx.dev, im, nullptr);
+        if (imm) ctx.FreeMemory(ctx.dev, imm, nullptr);
+        ctx.DestroyDevice(ctx.dev, nullptr); ctx.DestroyInstance(ctx.inst, nullptr);
+        return ok;
+    };
+    std::vector<uint32_t> hw, sw;
+    if (!run(hw_icd, hw) || !run(sw_icd, sw)) return false;
+    size_t px_diff = 0, nonzero_sw = 0, discard_leaks = 0;
+    for (size_t i = 1; i < hw.size(); ++i) {
+        if (hw[i] != sw[i]) ++px_diff;
+        if (sw[i] != 0u) ++nonzero_sw;
+        if ((i - 1u) >= 32u * 64u && sw[i] != 0u) ++discard_leaks;
+    }
+    const bool pass = (hw[0] == sw[0] && px_diff == 0 && discard_leaks == 0 && hw[0] > 100u && nonzero_sw == hw[0]);
+    std::printf("[fs-ssbo-nested-atomic-guard] live_cnt(hw=%u sw=%u) nonzero=%zu px_diff=%zu disc_leaks=%zu -> %s\n",
+                hw[0], sw[0], nonzero_sw, px_diff, discard_leaks, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+// Regression test 2: 256-byte FS push constants through batched WaveRT path (SmWaveMatRec::fs_push_data[256]).
+// Verifies high push-constant bytes [128..255] are never truncated or OOB-read (bit-exact vs HW).
+static bool check_push_constant_256b_wave_batch(const std::string& hw_icd, const std::string& sw_icd, uint32_t gpu_index) {
+    const char* vs_src = R"(#version 450
+layout(push_constant) uniform PC {
+    uvec4 pad[12];    // bytes 0..191
+    uvec4 hi_a;       // bytes 192..207
+    uvec4 pad2[2];    // bytes 208..239
+    uvec4 hi_b;       // bytes 240..255
+} pc;
+void main() {
+    uint q = pc.hi_a.w & 3u;
+    float x0 = (q & 1u) == 0u ? -1.0 : 0.0;
+    float y0 = (q & 2u) == 0u ? -1.0 : 0.0;
+    vec2 p[6] = vec2[](
+        vec2(x0, y0), vec2(x0 + 1.0, y0), vec2(x0 + 1.0, y0 + 1.0),
+        vec2(x0, y0), vec2(x0 + 1.0, y0 + 1.0), vec2(x0, y0 + 1.0));
+    gl_Position = vec4(p[gl_VertexIndex], 0.5, 1.0);
+})";
+    const char* fs_src = R"(#version 450
+layout(push_constant) uniform PC {
+    uvec4 pad[12];    // bytes 0..191
+    uvec4 hi_a;       // bytes 192..207
+    uvec4 pad2[2];    // bytes 208..239
+    uvec4 hi_b;       // bytes 240..255
+} pc;
+layout(location = 0) out uvec4 oCol;
+void main() {
+    oCol = uvec4(pc.hi_a.x ^ pc.hi_b.x, pc.hi_a.y + pc.hi_b.y, pc.hi_a.z, pc.hi_b.w);
+})";
+    std::vector<uint32_t> vs, fs;
+    if (!compile_glsl(vs_src, "vert", vs) || !compile_glsl(fs_src, "frag", fs)) return false;
+    constexpr uint32_t W = 64u, H = 64u;
+    constexpr VkDeviceSize kRbSz = W * H * 4ull * sizeof(uint32_t);
+    auto run = [&](const std::string& icd, std::vector<uint32_t>& out) -> bool {
+        smrast::replay::VkDeviceCtx ctx{};
+        if (!ctx.init_device(icd, gpu_index, "") || !ctx.CmdBeginRendering || !ctx.CmdEndRendering || !ctx.CmdPushConstants) return false;
+        bool ok = false;
+        VkImage im{}, dim{}; VkDeviceMemory imm{}, dimm{}; VkImageView iv{}, div{};
+        VkBuffer rb{}; VkDeviceMemory rbm{}; void* rbp = nullptr;
+        VkShaderModule vm{}, fm{}; VkPipelineLayout pl{}; VkPipeline pipe{};
+        VkCommandPool cp{}; VkCommandBuffer cb{};
+        do {
+            VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_R32G32B32A32_UINT,
+                {W, H, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+            if (ctx.CreateImage(ctx.dev, &ici, nullptr, &im) != VK_SUCCESS) break;
+            VkMemoryRequirements mr{}; ctx.GetImageMemoryRequirements(ctx.dev, im, &mr);
+            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, ctx.find_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+            if (ctx.AllocateMemory(ctx.dev, &mai, nullptr, &imm) != VK_SUCCESS || ctx.BindImageMemory(ctx.dev, im, imm, 0) != VK_SUCCESS) break;
+            VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, im, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R32G32B32A32_UINT, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            if (ctx.CreateImageView(ctx.dev, &vci, nullptr, &iv) != VK_SUCCESS) break;
+
+            VkImageCreateInfo dici = ici; dici.format = VK_FORMAT_D32_SFLOAT; dici.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+            if (ctx.CreateImage(ctx.dev, &dici, nullptr, &dim) != VK_SUCCESS) break;
+            ctx.GetImageMemoryRequirements(ctx.dev, dim, &mr);
+            mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, ctx.find_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+            if (ctx.AllocateMemory(ctx.dev, &mai, nullptr, &dimm) != VK_SUCCESS || ctx.BindImageMemory(ctx.dev, dim, dimm, 0) != VK_SUCCESS) break;
+            VkImageViewCreateInfo dvci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, dim, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D32_SFLOAT, {}, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
+            if (ctx.CreateImageView(ctx.dev, &dvci, nullptr, &div) != VK_SUCCESS) break;
+
+            VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, kRbSz, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE};
+            if (ctx.CreateBuffer(ctx.dev, &bci, nullptr, &rb) != VK_SUCCESS) break;
+            ctx.GetBufferMemoryRequirements(ctx.dev, rb, &mr);
+            mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size,
+                   ctx.find_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+            if (ctx.AllocateMemory(ctx.dev, &mai, nullptr, &rbm) != VK_SUCCESS || ctx.BindBufferMemory(ctx.dev, rb, rbm, 0) != VK_SUCCESS ||
+                ctx.MapMemory(ctx.dev, rbm, 0, kRbSz, 0, &rbp) != VK_SUCCESS) break;
+
+            VkShaderModuleCreateInfo smv{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, vs.size() * 4, vs.data()};
+            VkShaderModuleCreateInfo smf{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, fs.size() * 4, fs.data()};
+            if (ctx.CreateShaderModule(ctx.dev, &smv, nullptr, &vm) != VK_SUCCESS || ctx.CreateShaderModule(ctx.dev, &smf, nullptr, &fm) != VK_SUCCESS) break;
+            VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 256u};
+            VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 0, nullptr, 1, &pcr};
+            if (ctx.CreatePipelineLayout(ctx.dev, &plci, nullptr, &pl) != VK_SUCCESS) break;
+            VkFormat cf = VK_FORMAT_R32G32B32A32_UINT;
+            VkPipelineRenderingCreateInfo prci{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, nullptr, 0, 1, &cf, VK_FORMAT_D32_SFLOAT};
+            VkPipelineShaderStageCreateInfo stg[2]{
+                {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vm, "main"},
+                {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fm, "main"}};
+            VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+            VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+            VkViewport vp{0, 0, (float)W, (float)H, 0.0f, 1.0f}; VkRect2D sc{{0, 0}, {W, H}};
+            VkPipelineViewportStateCreateInfo vps{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, &vp, 1, &sc};
+            VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO}; rs.lineWidth = 1.0f;
+            VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, nullptr, 0, VK_SAMPLE_COUNT_1_BIT};
+            VkPipelineDepthStencilStateCreateInfo ds_ci{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+            ds_ci.depthTestEnable = VK_TRUE; ds_ci.depthWriteEnable = VK_TRUE; ds_ci.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+            VkPipelineColorBlendAttachmentState cba{}; cba.colorWriteMask = 0xFu;
+            VkPipelineColorBlendStateCreateInfo cbci{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_LOGIC_OP_COPY, 1, &cba};
+            VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &prci, 0, 2, stg, &vi, &ia, nullptr, &vps, &rs, &ms, &ds_ci, &cbci, nullptr, pl, VK_NULL_HANDLE, 0};
+            if (ctx.CreateGraphicsPipelines(ctx.dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &pipe) != VK_SUCCESS) break;
+
+            VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, 0, ctx.qf_idx};
+            if (ctx.CreateCommandPool(ctx.dev, &cpci, nullptr, &cp) != VK_SUCCESS) break;
+            VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cp, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+            if (ctx.AllocateCommandBuffers(ctx.dev, &cbai, &cb) != VK_SUCCESS) break;
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+            ctx.BeginCommandBuffer(cb, &bi);
+            VkImageSubresourceRange srr{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            VkImageSubresourceRange dsrr{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+            VkImageMemoryBarrier b0[2]{
+                {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im, srr},
+                {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, dim, dsrr}};
+            ctx.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 2, b0);
+            VkRenderingAttachmentInfo cai{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, nullptr, iv, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                VK_RESOLVE_MODE_NONE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE, {}};
+            VkClearValue dcv{}; dcv.depthStencil = {1.0f, 0u};
+            VkRenderingAttachmentInfo dai{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, nullptr, div, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                VK_RESOLVE_MODE_NONE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE, dcv};
+            VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO, nullptr, 0, {{0, 0}, {W, H}}, 1, 0, 1, &cai, &dai, nullptr};
+            ctx.CmdBeginRendering(cb, &ri);
+            ctx.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            for (uint32_t q = 0; q < 4u; ++q) {
+                uint32_t pc_words[64]{};
+                pc_words[48] = 0x11223340u + q;  // byte 192: hi_a.x
+                pc_words[49] = 0x55667780u + q;  // byte 196: hi_a.y
+                pc_words[50] = 0xCAFE0000u | q;  // byte 200: hi_a.z
+                pc_words[51] = q;                // byte 204: hi_a.w
+                pc_words[60] = 0x0F0E0D00u + q;  // byte 240: hi_b.x
+                pc_words[61] = 0x01020300u + q;  // byte 244: hi_b.y
+                pc_words[62] = 0xDEAD0000u | q;  // byte 248: hi_b.z
+                pc_words[63] = 0xBEEF0000u | q;  // byte 252: hi_b.w
+                ctx.CmdPushConstants(cb, pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 256u, pc_words);
+                ctx.CmdDraw(cb, 6, 1, 0, 0);
+            }
+            ctx.CmdEndRendering(cb);
+            VkImageMemoryBarrier b2{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im, srr};
+            ctx.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b2);
+            VkBufferImageCopy reg{}; reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; reg.imageExtent = {W, H, 1};
+            ctx.CmdCopyImageToBuffer(cb, im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &reg);
+            ctx.EndCommandBuffer(cb);
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb};
+            if (ctx.QueueSubmit(ctx.q, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS || ctx.QueueWaitIdle(ctx.q) != VK_SUCCESS) break;
+            const auto* u32 = reinterpret_cast<const uint32_t*>(rbp);
+            out.assign(u32, u32 + W * H * 4u);
+            ok = true;
+        } while (false);
+        if (cp) ctx.DestroyCommandPool(ctx.dev, cp, nullptr);
+        if (pipe) ctx.DestroyPipeline(ctx.dev, pipe, nullptr);
+        if (vm) ctx.DestroyShaderModule(ctx.dev, vm, nullptr);
+        if (fm) ctx.DestroyShaderModule(ctx.dev, fm, nullptr);
+        if (pl) ctx.DestroyPipelineLayout(ctx.dev, pl, nullptr);
+        if (rb) ctx.DestroyBuffer(ctx.dev, rb, nullptr);
+        if (rbm) ctx.FreeMemory(ctx.dev, rbm, nullptr);
+        if (div) ctx.DestroyImageView(ctx.dev, div, nullptr);
+        if (dim) ctx.DestroyImage(ctx.dev, dim, nullptr);
+        if (dimm) ctx.FreeMemory(ctx.dev, dimm, nullptr);
+        if (iv) ctx.DestroyImageView(ctx.dev, iv, nullptr);
+        if (im) ctx.DestroyImage(ctx.dev, im, nullptr);
+        if (imm) ctx.FreeMemory(ctx.dev, imm, nullptr);
+        ctx.DestroyDevice(ctx.dev, nullptr); ctx.DestroyInstance(ctx.inst, nullptr);
+        return ok;
+    };
+    std::vector<uint32_t> hw, sw;
+    if (!run(hw_icd, hw) || !run(sw_icd, sw)) return false;
+    size_t diff = 0, hi_match = 0;
+    for (size_t i = 0; i < hw.size(); ++i) {
+        if (hw[i] != sw[i]) ++diff;
+        if ((i & 3u) == 3u && (sw[i] & 0xFFFF0000u) == 0xBEEF0000u) ++hi_match;
+    }
+    const bool pass = (diff == 0 && hi_match == W * H);
+    std::printf("[push-const-256b-wave] diff=%zu/%zu hi_match=%zu/%u -> %s\n",
+                diff, hw.size(), hi_match, W * H, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+// Regression test 3: Indexed draw (>= 65536 indices) with VS SSBO side effects and a 2045-vertex unreferenced hole.
+// Verifies range-dedup (indexed == 4) is disabled so VS NEVER executes on unreferenced vertex holes [3..2047].
+static bool check_indexed_vs_side_effect_holes(const std::string& hw_icd, const std::string& sw_icd, uint32_t gpu_index) {
+    const char* vs_src = R"(#version 450
+layout(set = 0, binding = 0, std430) buffer VsOut {
+    uint touched[4096];
+} vs_out;
+void main() {
+    uint vi = uint(gl_VertexIndex);
+    if (vi < 4096u) atomicOr(vs_out.touched[vi], 1u);
+    vec2 p[3] = vec2[](vec2(-0.5, -0.5), vec2(0.5, -0.5), vec2(0.0, 0.5));
+    gl_Position = vec4(p[vi % 3u], 0.5, 1.0);
+})";
+    const char* fs_src = R"(#version 450
+layout(location = 0) out vec4 oCol;
+void main() { oCol = vec4(0.25, 0.5, 0.75, 1.0); })";
+    std::vector<uint32_t> vs, fs;
+    if (!compile_glsl(vs_src, "vert", vs) || !compile_glsl(fs_src, "frag", fs)) return false;
+    constexpr uint32_t W = 32u, H = 32u;
+    constexpr uint32_t kIdxCount = 65538u; // >= 65536 so use_single_idx_reuse would trigger if unguarded
+    constexpr VkDeviceSize kSsboSz = 4096ull * sizeof(uint32_t);
+    constexpr VkDeviceSize kIdxSz  = kIdxCount * sizeof(uint32_t);
+    auto run = [&](const std::string& icd, std::vector<uint32_t>& out) -> bool {
+        smrast::replay::VkDeviceCtx ctx{};
+        if (!ctx.init_device(icd, gpu_index, "") || !ctx.CmdBeginRendering || !ctx.CmdEndRendering ||
+            !ctx.CmdBindIndexBuffer || !ctx.CmdDrawIndexed) return false;
+        bool ok = false;
+        VkImage im{}; VkDeviceMemory imm{}; VkImageView iv{};
+        VkBuffer sb{}, ib{}; VkDeviceMemory sbm{}, ibm{}; void* sbp = nullptr; void* ibp = nullptr;
+        VkDescriptorSetLayout dsl{}; VkDescriptorPool dp{}; VkDescriptorSet ds{};
+        VkShaderModule vm{}, fm{}; VkPipelineLayout pl{}; VkPipeline pipe{};
+        VkCommandPool cp{}; VkCommandBuffer cb{};
+        do {
+            VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+                {W, H, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+            if (ctx.CreateImage(ctx.dev, &ici, nullptr, &im) != VK_SUCCESS) break;
+            VkMemoryRequirements mr{}; ctx.GetImageMemoryRequirements(ctx.dev, im, &mr);
+            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, ctx.find_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+            if (ctx.AllocateMemory(ctx.dev, &mai, nullptr, &imm) != VK_SUCCESS || ctx.BindImageMemory(ctx.dev, im, imm, 0) != VK_SUCCESS) break;
+            VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, im, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            if (ctx.CreateImageView(ctx.dev, &vci, nullptr, &iv) != VK_SUCCESS) break;
+
+            VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, kSsboSz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE};
+            if (ctx.CreateBuffer(ctx.dev, &bci, nullptr, &sb) != VK_SUCCESS) break;
+            ctx.GetBufferMemoryRequirements(ctx.dev, sb, &mr);
+            mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size,
+                   ctx.find_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+            if (ctx.AllocateMemory(ctx.dev, &mai, nullptr, &sbm) != VK_SUCCESS || ctx.BindBufferMemory(ctx.dev, sb, sbm, 0) != VK_SUCCESS ||
+                ctx.MapMemory(ctx.dev, sbm, 0, kSsboSz, 0, &sbp) != VK_SUCCESS) break;
+            std::memset(sbp, 0, kSsboSz);
+
+            VkBufferCreateInfo ibci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, kIdxSz, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE};
+            if (ctx.CreateBuffer(ctx.dev, &ibci, nullptr, &ib) != VK_SUCCESS) break;
+            ctx.GetBufferMemoryRequirements(ctx.dev, ib, &mr);
+            mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size,
+                   ctx.find_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+            if (ctx.AllocateMemory(ctx.dev, &mai, nullptr, &ibm) != VK_SUCCESS || ctx.BindBufferMemory(ctx.dev, ib, ibm, 0) != VK_SUCCESS ||
+                ctx.MapMemory(ctx.dev, ibm, 0, kIdxSz, 0, &ibp) != VK_SUCCESS) break;
+            auto* idx_u32 = reinterpret_cast<uint32_t*>(ibp);
+            for (uint32_t i = 0; i < kIdxCount; i += 3u) {
+                const uint32_t base = ((i / 3u) & 1u) ? 2048u : 0u;
+                idx_u32[i + 0u] = base + 0u;
+                idx_u32[i + 1u] = base + 1u;
+                idx_u32[i + 2u] = base + 2u;
+            }
+
+            VkDescriptorSetLayoutBinding dsb{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT};
+            VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsb};
+            if (ctx.CreateDescriptorSetLayout(ctx.dev, &dslci, nullptr, &dsl) != VK_SUCCESS) break;
+            VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+            VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 1, &dps};
+            if (ctx.CreateDescriptorPool(ctx.dev, &dpci, nullptr, &dp) != VK_SUCCESS) break;
+            VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dp, 1, &dsl};
+            if (ctx.AllocateDescriptorSets(ctx.dev, &dsai, &ds) != VK_SUCCESS) break;
+            VkDescriptorBufferInfo dbi{sb, 0, kSsboSz};
+            VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbi};
+            ctx.UpdateDescriptorSets(ctx.dev, 1, &wds, 0, nullptr);
+
+            VkShaderModuleCreateInfo smv{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, vs.size() * 4, vs.data()};
+            VkShaderModuleCreateInfo smf{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, fs.size() * 4, fs.data()};
+            if (ctx.CreateShaderModule(ctx.dev, &smv, nullptr, &vm) != VK_SUCCESS || ctx.CreateShaderModule(ctx.dev, &smf, nullptr, &fm) != VK_SUCCESS) break;
+            VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl, 0, nullptr};
+            if (ctx.CreatePipelineLayout(ctx.dev, &plci, nullptr, &pl) != VK_SUCCESS) break;
+            VkFormat cf = VK_FORMAT_R8G8B8A8_UNORM;
+            VkPipelineRenderingCreateInfo prci{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, nullptr, 0, 1, &cf};
+            VkPipelineShaderStageCreateInfo stg[2]{
+                {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vm, "main"},
+                {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fm, "main"}};
+            VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+            VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+            VkViewport vp{0, 0, (float)W, (float)H, 0.0f, 1.0f}; VkRect2D sc{{0, 0}, {W, H}};
+            VkPipelineViewportStateCreateInfo vps{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, &vp, 1, &sc};
+            VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO}; rs.lineWidth = 1.0f;
+            VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, nullptr, 0, VK_SAMPLE_COUNT_1_BIT};
+            VkPipelineColorBlendAttachmentState cba{}; cba.colorWriteMask = 0xFu;
+            VkPipelineColorBlendStateCreateInfo cbci{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_LOGIC_OP_COPY, 1, &cba};
+            VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &prci, 0, 2, stg, &vi, &ia, nullptr, &vps, &rs, &ms, nullptr, &cbci, nullptr, pl, VK_NULL_HANDLE, 0};
+            if (ctx.CreateGraphicsPipelines(ctx.dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &pipe) != VK_SUCCESS) break;
+
+            VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, 0, ctx.qf_idx};
+            if (ctx.CreateCommandPool(ctx.dev, &cpci, nullptr, &cp) != VK_SUCCESS) break;
+            VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cp, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+            if (ctx.AllocateCommandBuffers(ctx.dev, &cbai, &cb) != VK_SUCCESS) break;
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+            ctx.BeginCommandBuffer(cb, &bi);
+            VkImageSubresourceRange srr{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            VkImageMemoryBarrier b0{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im, srr};
+            ctx.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &b0);
+            VkRenderingAttachmentInfo cai{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, nullptr, iv, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                VK_RESOLVE_MODE_NONE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE, {}};
+            VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO, nullptr, 0, {{0, 0}, {W, H}}, 1, 0, 1, &cai, nullptr, nullptr};
+            ctx.CmdBeginRendering(cb, &ri);
+            ctx.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            ctx.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &ds, 0, nullptr);
+            ctx.CmdBindIndexBuffer(cb, ib, 0, VK_INDEX_TYPE_UINT32);
+            ctx.CmdDrawIndexed(cb, kIdxCount, 1, 0, 0, 0);
+            ctx.CmdEndRendering(cb);
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+            ctx.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+            ctx.EndCommandBuffer(cb);
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb};
+            if (ctx.QueueSubmit(ctx.q, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS || ctx.QueueWaitIdle(ctx.q) != VK_SUCCESS) break;
+            const auto* u32 = reinterpret_cast<const uint32_t*>(sbp);
+            out.assign(u32, u32 + 4096u);
+            ok = true;
+        } while (false);
+        if (cp) ctx.DestroyCommandPool(ctx.dev, cp, nullptr);
+        if (pipe) ctx.DestroyPipeline(ctx.dev, pipe, nullptr);
+        if (vm) ctx.DestroyShaderModule(ctx.dev, vm, nullptr);
+        if (fm) ctx.DestroyShaderModule(ctx.dev, fm, nullptr);
+        if (pl) ctx.DestroyPipelineLayout(ctx.dev, pl, nullptr);
+        if (dp) ctx.DestroyDescriptorPool(ctx.dev, dp, nullptr);
+        if (dsl) ctx.DestroyDescriptorSetLayout(ctx.dev, dsl, nullptr);
+        if (ib) ctx.DestroyBuffer(ctx.dev, ib, nullptr);
+        if (ibm) ctx.FreeMemory(ctx.dev, ibm, nullptr);
+        if (sb) ctx.DestroyBuffer(ctx.dev, sb, nullptr);
+        if (sbm) ctx.FreeMemory(ctx.dev, sbm, nullptr);
+        if (iv) ctx.DestroyImageView(ctx.dev, iv, nullptr);
+        if (im) ctx.DestroyImage(ctx.dev, im, nullptr);
+        if (imm) ctx.FreeMemory(ctx.dev, imm, nullptr);
+        ctx.DestroyDevice(ctx.dev, nullptr); ctx.DestroyInstance(ctx.inst, nullptr);
+        return ok;
+    };
+    std::vector<uint32_t> hw, sw;
+    if (!run(hw_icd, hw) || !run(sw_icd, sw)) return false;
+    size_t diff = 0, holes_touched = 0, live_touched = 0;
+    for (size_t i = 0; i < hw.size(); ++i) {
+        if (hw[i] != sw[i]) ++diff;
+        if (sw[i] != 0u) {
+            if (i >= 3u && i <= 2047u) ++holes_touched;
+            else ++live_touched;
+        }
+    }
+    const bool pass = (diff == 0 && holes_touched == 0 && live_touched == 6u);
+    std::printf("[indexed-vs-se-holes] diff=%zu holes_touched=%zu live_touched=%zu/6 -> %s\n",
+                diff, holes_touched, live_touched, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1177,5 +1663,9 @@ int main(int argc, char** argv) {
     const bool attless_ok = check_attachless_image_atomic_max(hw_icd, sw_icd, gpu_index);
     const bool tess_ok = check_tess_domain_origin(hw_icd, sw_icd, gpu_index);
     const bool ind_nan_ok = check_indirect_nanite_budget(hw_icd, sw_icd, gpu_index);
-    return (rep.passed && unorm_ok && int_cwm_ok && attless_ok && tess_ok && ind_nan_ok) ? 0 : 1;
+    const bool fs_se_ok   = check_fs_ssbo_nested_atomic_helper_guard(hw_icd, sw_icd, gpu_index);
+    const bool pc256_ok   = check_push_constant_256b_wave_batch(hw_icd, sw_icd, gpu_index);
+    const bool vs_hole_ok = check_indexed_vs_side_effect_holes(hw_icd, sw_icd, gpu_index);
+    return (rep.passed && unorm_ok && int_cwm_ok && attless_ok && tess_ok && ind_nan_ok &&
+            fs_se_ok && pc256_ok && vs_hole_ok) ? 0 : 1;
 }

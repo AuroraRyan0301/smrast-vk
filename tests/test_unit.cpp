@@ -6364,8 +6364,70 @@ TEST_CASE("spirv glsl_rewriter lexer ignores comments/strings and rewrites struc
         CHECK(r.find("uint64_t _374 = uint64_t(0); if (!sm_gl_HelperInvocation) { _374 = imageAtomicMax(vis[r], ivec2(1, 2), uint64_t(3)); }") != std::string::npos);
         CHECK(r.find("int c0 = int(0); if (!sm_gl_HelperInvocation) { c0 = atomicExchange(icnt, 7); }") != std::string::npos);
         CHECK(r.find("if (!sm_gl_HelperInvocation) { arr[k].x = atomicOr(mask, 2u); }") != std::string::npos);
-        CHECK(r.find("uint expr = 1u + atomicAdd(cnt, 2u);") != std::string::npos);
+        CHECK(r.find("uint expr = 1u + (!sm_gl_HelperInvocation ? atomicAdd(cnt, 2u) : sm_se_zero(2u));") != std::string::npos);
         CHECK(r.find("// imageStore(img, ivec2(0), vec4(0));") != std::string::npos);
+    }
+
+    SUBCASE("guard_side_effect_stmts SSBO/BDA direct writes, nested atomics, and readonly safety") {
+        std::string src =
+            "layout(set = 0, binding = 0, std430) buffer OutSSBO { uint data[]; } ssbo;\n"
+            "layout(set = 0, binding = 3, std430) buffer RenamedSSBO { uint px[]; } sm_ur2_0;\n"
+            "layout(set = 0, binding = 1, std430) readonly buffer RoSSBO { uint ro[]; } ro_buf;\n"
+            "layout(set = 0, binding = 2, std430) buffer InstlessSSBO { uint g_cnt; vec4 g_arr[]; };\n"
+            "layout(buffer_reference, std430, buffer_reference_align = 4) buffer OutPtr { uint v[]; };\n"
+            "layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RoPtr { uint v[]; };\n"
+            "layout(push_constant) uniform PC { OutPtr dst; uint64_t addr; } pc;\n"
+            "struct LocalS { vec4 dst; };\n"
+            "uint f(OutPtr p, uint idx) {\n"
+            "    uint rd = ssbo.data[idx] + ro_buf.ro[idx];\n"
+            "    ssbo.data[idx] = rd;\n"
+            "    sm_ur2_0.px[idx] = rd;\n"
+            "    ssbo.data[idx] += 3u;\n"
+            "    ssbo.data[idx]++;\n"
+            "    ++g_cnt;\n"
+            "    g_arr[idx].xy = vec2(1.0, 2.0);\n"
+            "    OutPtr lp = OutPtr(pc.addr);\n"
+            "    lp = p;\n"
+            "    lp.v[idx] = 7u;\n"
+            "    OutPtr(pc.addr).v[idx] = 9u;\n"
+            "    pc.dst.v[idx] = 11u;\n"
+            "    LocalS ls;\n"
+            "    ls.dst.x = 1.0;\n"
+            "    if (atomicCompSwap(ssbo.data[0], 0u, 1u) == 0u) {\n"
+            "        ssbo.data[1] = atomicAdd(ssbo.data[2], 1u) + 5u;\n"
+            "    }\n"
+            "    if (idx > 0u)\n"
+            "        ssbo.data[3] = 4u;\n"
+            "    else\n"
+            "        ssbo.data[3] = 5u;\n"
+            "    return atomicAdd(ssbo.data[4], atomicAdd(ssbo.data[5], 1u));\n"
+            "}\n";
+        std::string r = guard_side_effect_stmts(src);
+        // Reads and local pointer bindings / unrelated local structs MUST NOT be guarded
+        CHECK(r.find("    uint rd = ssbo.data[idx] + ro_buf.ro[idx];\n") != std::string::npos);
+        CHECK(r.find("    OutPtr lp = OutPtr(pc.addr);\n") != std::string::npos);
+        CHECK(r.find("    lp = p;\n") != std::string::npos);
+        CHECK(r.find("    ls.dst.x = 1.0;\n") != std::string::npos);
+        // Writable SSBO direct writes (named & instance-less, compound, inc) MUST be guarded
+        CHECK(r.find("if (!sm_gl_HelperInvocation) { ssbo.data[idx] = rd; }") != std::string::npos);
+        CHECK(r.find("if (!sm_gl_HelperInvocation) { sm_ur2_0.px[idx] = rd; }") != std::string::npos);
+        CHECK(r.find("if (!sm_gl_HelperInvocation) { ssbo.data[idx] += 3u; }") != std::string::npos);
+        CHECK(r.find("if (!sm_gl_HelperInvocation) { ssbo.data[idx]++; }") != std::string::npos);
+        CHECK(r.find("if (!sm_gl_HelperInvocation) { ++g_cnt; }") != std::string::npos);
+        CHECK(r.find("if (!sm_gl_HelperInvocation) { g_arr[idx].xy = vec2(1.0, 2.0); }") != std::string::npos);
+        // Writable BDA pointer derefs (local var, cast, push_constant member) MUST be guarded
+        CHECK(r.find("if (!sm_gl_HelperInvocation) { lp.v[idx] = 7u; }") != std::string::npos);
+        CHECK(r.find("if (!sm_gl_HelperInvocation) { OutPtr(pc.addr).v[idx] = 9u; }") != std::string::npos);
+        CHECK(r.find("if (!sm_gl_HelperInvocation) { pc.dst.v[idx] = 11u; }") != std::string::npos);
+        // Nested atomics in if() and return MUST be ternary-guarded with sm_se_zero
+        CHECK(r.find("if ((!sm_gl_HelperInvocation ? atomicCompSwap(ssbo.data[0], 0u, 1u) : sm_se_zero(1u)) == 0u)") != std::string::npos);
+        // Statement-wrapped SSBO write with RHS atomic does not need inner double-wrap
+        CHECK(r.find("if (!sm_gl_HelperInvocation) { ssbo.data[1] = atomicAdd(ssbo.data[2], 1u) + 5u; }") != std::string::npos);
+        // Unbraced if/else wraps with braces to avoid dangling-else
+        CHECK(r.find("{ if (!sm_gl_HelperInvocation) { ssbo.data[3] = 4u; } }") != std::string::npos);
+        CHECK(r.find("if (!sm_gl_HelperInvocation) { ssbo.data[3] = 5u; }") != std::string::npos);
+        // Nested atomic inside return + atomic arg
+        CHECK(r.find("return (!sm_gl_HelperInvocation ? atomicAdd(ssbo.data[4], (!sm_gl_HelperInvocation ? atomicAdd(ssbo.data[5], 1u) : sm_se_zero(1u))) : sm_se_zero((!sm_gl_HelperInvocation ? atomicAdd(ssbo.data[5], 1u) : sm_se_zero(1u))));") != std::string::npos);
     }
 
     SUBCASE("wrap_nonuniform_descriptor_indices on batched_push") {
@@ -6541,6 +6603,31 @@ TEST_CASE("replay ds_rename: has_chained_descriptor_copy detects dst->src chain"
 }
 
 #include "smrast/replay/cow_map.h"
+
+TEST_CASE("spirv glsl_rewriter: guards dereferenced BDA writes through nested structs") {
+    const std::string src =
+        "layout(buffer_reference, std430) buffer OutBuf { uint val; };\n"
+        "struct Inner { OutBuf dst; uint tag; };\n"
+        "struct Outer { Inner inr; };\n"
+        "layout(push_constant) uniform PC { Outer o; uint64_t addr; } pc;\n"
+        "void main() {\n"
+        "    Inner h;\n"
+        "    Inner h2;\n"
+        "    h = h2;\n"
+        "    h.tag = 7u;\n"
+        "    h.dst = OutBuf(pc.addr);\n"
+        "    h.dst.val = 1u;\n"
+        "    pc.o.inr.dst.val += 2u;\n"
+        "    pc.o.inr.tag = 3u;\n"
+        "}\n";
+    const std::string out = smrast::spirv::glsl::guard_side_effect_stmts(src);
+    CHECK(out.find("if (!sm_gl_HelperInvocation) { h.dst.val = 1u; }") != std::string::npos);
+    CHECK(out.find("if (!sm_gl_HelperInvocation) { pc.o.inr.dst.val += 2u; }") != std::string::npos);
+    CHECK(out.find("if (!sm_gl_HelperInvocation) { h = h2; }") == std::string::npos);
+    CHECK(out.find("if (!sm_gl_HelperInvocation) { h.tag = 7u; }") == std::string::npos);
+    CHECK(out.find("if (!sm_gl_HelperInvocation) { h.dst = OutBuf(pc.addr); }") == std::string::npos);
+    CHECK(out.find("if (!sm_gl_HelperInvocation) { pc.o.inr.tag = 3u; }") == std::string::npos);
+}
 
 TEST_CASE("replay cow_map: CowPtr, CowPagedU64, CowDsBindings, CowHashMap snapshot isolation and concurrency") {
     using namespace smrast::replay;
