@@ -46,6 +46,7 @@ void VkReplayEngine::flush_uncommitted_v2_submits() {
 }
 
 bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const ZstdDec& zstd, const std::string& render_out, uint64_t fid, size_t& rendered_cnt, uint64_t dump_from, const std::unordered_set<uint64_t>* dump_set, double* out_dump_ms) {
+    cur_exec_is_init = (fid == 0ull);
     cur_pool_dir = pool_dir;
     cur_zstd = &zstd;
     while (c.ok && c.off < c.len && !device_lost) {

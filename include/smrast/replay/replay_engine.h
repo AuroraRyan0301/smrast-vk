@@ -205,6 +205,8 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     // Compiled trace pipeline-hint & lazy frame-fence retirement state
     bool seen_compiled_hint = false;
     uint16_t cur_frame_safe_depth = 1u;
+    uint64_t replay_frame_seq = 1ull;
+    bool cur_exec_is_init = true;
     bool pending_lazy_retire = false;
     std::unordered_map<uint64_t, VkBuffer> mem_alias_bufs;
     std::unordered_map<uint64_t, VkDeviceSize> mem_alias_sizes;
@@ -212,6 +214,85 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     std::unordered_map<uint64_t, uint64_t> mem_full_buf_id; // existing app buffer covering (mid, 0..mem_size) with TRANSFER_DST
     std::unordered_set<uint64_t> mem_alias_failed;
     std::unordered_map<uint64_t, bool> ds_is_uab;
+    // Per-(dsid, binding) same-frame write generation for UAB sets (capped at 4M slots/binding).
+    static constexpr uint32_t kMaxTrackedUabSlots = 4u << 20;
+    std::unordered_map<uint64_t, std::unordered_map<uint32_t, std::vector<uint32_t>>> uab_slot_write_gen;
+    std::vector<uint64_t> scratch_mutated_uab_prev_ds;
+    bool is_ds_uab(uint64_t dsid) const noexcept {
+        auto it = ds_is_uab.find(dsid);
+        return it != ds_is_uab.end() && it->second;
+    }
+    bool uab_range_written_this_frame(uint64_t dsid, uint32_t binding, uint32_t ae, uint32_t cnt, uint32_t gen) const noexcept {
+        if (cnt == 0u) return false;
+        if (ae > kMaxTrackedUabSlots || cnt > kMaxTrackedUabSlots - ae) return true;
+        auto dit = uab_slot_write_gen.find(dsid);
+        if (dit == uab_slot_write_gen.end()) return false;
+        auto bit = dit->second.find(binding);
+        if (bit == dit->second.end()) return false;
+        const auto& v = bit->second;
+        const size_t end = std::min<size_t>(v.size(), (size_t)ae + cnt);
+        for (size_t i = ae; i < end; ++i) {
+            if (v[i] == gen) return true;
+        }
+        return false;
+    }
+    void uab_mark_range_written(uint64_t dsid, uint32_t binding, uint32_t ae, uint32_t cnt, uint32_t gen) {
+        if (cnt == 0u || ae > kMaxTrackedUabSlots || cnt > kMaxTrackedUabSlots - ae) return;
+        auto& v = uab_slot_write_gen[dsid][binding];
+        const size_t need = (size_t)ae + cnt;
+        if (v.size() < need) v.resize(std::max<size_t>(need, std::min<size_t>(kMaxTrackedUabSlots, v.size() ? v.size() * 2u : 1024u)), 0u);
+        for (size_t i = ae; i < need; ++i) v[i] = gen;
+    }
+    const std::vector<uint32_t>* uab_find_gen_vec(uint64_t dsid, uint32_t binding) const noexcept {
+        auto dit = uab_slot_write_gen.find(dsid);
+        if (dit == uab_slot_write_gen.end()) return nullptr;
+        auto bit = dit->second.find(binding);
+        return (bit != dit->second.end()) ? &bit->second : nullptr;
+    }
+    void uab_copy_range_gen(uint64_t src_id, uint32_t sb, uint32_t sae,
+                            uint64_t dst_id, uint32_t db, uint32_t dae, uint32_t cnt) {
+        if (cnt == 0u || dae > kMaxTrackedUabSlots || cnt > kMaxTrackedUabSlots - dae) return;
+        const auto* sv = uab_find_gen_vec(src_id, sb);
+        if (!sv || sae >= sv->size()) {
+            // Source range has generation 0 (never authored in a tracked frame): zero destination slots only if present.
+            auto dit = uab_slot_write_gen.find(dst_id);
+            if (dit == uab_slot_write_gen.end()) return;
+            auto bit = dit->second.find(db);
+            if (bit == dit->second.end()) return;
+            auto& dv = bit->second;
+            const size_t end = std::min<size_t>(dv.size(), (size_t)dae + cnt);
+            for (size_t i = dae; i < end; ++i) dv[i] = 0u;
+            return;
+        }
+        const size_t s_avail = std::min<size_t>(cnt, sv->size() - sae);
+        if (src_id == dst_id && sb == db) {
+            auto& dv = uab_slot_write_gen[dst_id][db];
+            const size_t need = (size_t)dae + s_avail;
+            if (dv.size() < need) dv.resize(std::max<size_t>(need, std::min<size_t>(kMaxTrackedUabSlots, dv.size() * 2u)), 0u);
+            if (s_avail > 0u) std::memmove(dv.data() + dae, dv.data() + sae, s_avail * sizeof(uint32_t));
+            const size_t zend = std::min<size_t>(dv.size(), (size_t)dae + cnt);
+            for (size_t i = need; i < zend; ++i) dv[i] = 0u;
+            return;
+        }
+        bool any_nz = false;
+        for (size_t k = 0u; k < s_avail; ++k) { if ((*sv)[sae + k] != 0u) { any_nz = true; break; } }
+        if (!any_nz) {
+            auto dit = uab_slot_write_gen.find(dst_id);
+            if (dit == uab_slot_write_gen.end()) return;
+            auto bit = dit->second.find(db);
+            if (bit == dit->second.end()) return;
+            auto& dv = bit->second;
+            const size_t end = std::min<size_t>(dv.size(), (size_t)dae + cnt);
+            for (size_t i = dae; i < end; ++i) dv[i] = 0u;
+            return;
+        }
+        auto& dv = uab_slot_write_gen[dst_id][db];
+        const size_t need = (size_t)dae + s_avail;
+        if (dv.size() < need) dv.resize(std::max<size_t>(need, std::min<size_t>(kMaxTrackedUabSlots, dv.size() ? dv.size() * 2u : 1024u)), 0u);
+        std::memcpy(dv.data() + dae, sv->data() + sae, s_avail * sizeof(uint32_t));
+        const size_t zend = std::min<size_t>(dv.size(), (size_t)dae + cnt);
+        for (size_t i = need; i < zend; ++i) dv[i] = 0u;
+    }
     std::unordered_map<uint64_t, DsBindEpoch> bound_non_uab_ds;
     uint64_t retired_submit_seq = 0ull;
     bool cur_rec_is_mq = false;
@@ -233,7 +314,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         return en;
     }
 
-    void resolve_ds_hazards(const std::vector<uint64_t>& mutated_ds);
+    void resolve_ds_hazards(const std::vector<uint64_t>& mutated_ds, bool prev_frame_only = false);
     void resolve_or_rename_ds_hazards(bool is_copy);
     struct CoalescedMqSub {
         std::vector<VkSemaphoreSubmitInfo> w_infos;

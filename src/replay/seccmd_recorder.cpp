@@ -446,6 +446,13 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                             if (st.live_ds != live_ds) {
                                 st = DsBindEpoch{};
                                 st.live_ds = live_ds;
+                                st.cur_frame_seq = replay_frame_seq;
+                            } else if (st.cur_frame_seq != replay_frame_seq) {
+                                if (st.single_q_seq > st.prev_single_q_seq) st.prev_single_q_seq = st.single_q_seq;
+                                for (uint32_t l = 0u; l < 3u; ++l) {
+                                    if (st.mq_lane_val[l] > st.prev_mq_lane_val[l]) st.prev_mq_lane_val[l] = st.mq_lane_val[l];
+                                }
+                                st.cur_frame_seq = replay_frame_seq;
                             }
                             if (cur_rec_is_mq && cur_rec_mq_lane < 3u) {
                                 if (cur_rec_mq_target_val > st.mq_lane_val[cur_rec_mq_lane])

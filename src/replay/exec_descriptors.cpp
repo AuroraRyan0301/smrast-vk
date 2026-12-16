@@ -13,6 +13,7 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
         if (ds) {
             dss[dsid] = ds;
             bound_non_uab_ds.erase(dsid);
+            uab_slot_write_gen.erase(dsid);
             auto mit = dsl_metas.find(dslid);
             ds_is_uab[dsid] = (mit != dsl_metas.end() && mit->second.is_uab);
             if (!sync_mode && ds_rename_enabled()) ds_renamer.on_alloc(dsid, dslid, var_cnt);
@@ -34,22 +35,45 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
         scratch_as_w.clear();
 #endif
         scratch_mutated_ds.clear();
+        scratch_mutated_uab_prev_ds.clear();
+        const uint32_t cur_uab_gen = static_cast<uint32_t>(replay_frame_seq);
+        const bool track_uab = (!sync_mode && !cur_exec_is_init);
         uint64_t last_w_dsid = UINT64_MAX;
         VkDescriptorSet last_w_ds = VK_NULL_HANDLE;
-        uint64_t last_w_mut_dsid = UINT64_MAX;
+        bool last_w_uab = false;
+        const DsBindEpoch* last_w_bound = nullptr;
+        bool last_w_added_full = false, last_w_added_prev = false;
         for (uint32_t i = 0; i < wc; ++i) {
             uint64_t dsid = c.u64();
             if (dsid != last_w_dsid) {
                 last_w_dsid = dsid;
                 auto dit = dss.find(dsid);
                 last_w_ds = (dit != dss.end()) ? dit->second : VK_NULL_HANDLE;
-            }
-            if (!sync_mode && !bound_non_uab_ds.empty() && dsid != last_w_mut_dsid &&
-                bound_non_uab_ds.find(dsid) != bound_non_uab_ds.end()) {
-                scratch_mutated_ds.push_back(dsid);
-                last_w_mut_dsid = dsid;
+                last_w_uab = track_uab && is_ds_uab(dsid);
+                last_w_bound = nullptr;
+                if (!sync_mode && !bound_non_uab_ds.empty()) {
+                    auto bit = bound_non_uab_ds.find(dsid);
+                    if (bit != bound_non_uab_ds.end()) last_w_bound = &bit->second;
+                }
+                last_w_added_full = last_w_added_prev = false;
             }
             uint32_t b = c.u32(), ae = c.u32(), dc = c.u32(), dt = c.u32();
+            if (last_w_uab && dc > 0u) {
+                if (last_w_bound && !last_w_added_full) {
+                    const bool same_frame_bound = (last_w_bound->cur_frame_seq == replay_frame_seq);
+                    if (!same_frame_bound || uab_range_written_this_frame(dsid, b, ae, dc, cur_uab_gen)) {
+                        scratch_mutated_ds.push_back(dsid);
+                        last_w_added_full = true;
+                    } else if (!last_w_added_prev) {
+                        scratch_mutated_uab_prev_ds.push_back(dsid);
+                        last_w_added_prev = true;
+                    }
+                }
+                uab_mark_range_written(dsid, b, ae, dc, cur_uab_gen);
+            } else if (last_w_bound && !last_w_added_full) {
+                scratch_mutated_ds.push_back(dsid);
+                last_w_added_full = true;
+            }
             uint8_t kind = c.u8();
             VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             w.dstSet = last_w_ds; w.dstBinding = b; w.dstArrayElement = ae;
@@ -182,8 +206,9 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
         if (seen_mq && mq_sync_ds && !scratch_ws.empty()) {
             flush_mq_uploads();
             wait_resolved_mq_lanes();
-        } else if (!scratch_mutated_ds.empty()) {
-            resolve_or_rename_ds_hazards(false);
+        } else {
+            if (!scratch_mutated_ds.empty()) resolve_or_rename_ds_hazards(false);
+            if (!scratch_mutated_uab_prev_ds.empty()) resolve_ds_hazards(scratch_mutated_uab_prev_ds, /*prev_frame_only=*/true);
         }
         if (!scratch_ws.empty()) {
             UpdateDescriptorSets(dev, (uint32_t)scratch_ws.size(), scratch_ws.data(), 0, nullptr);
@@ -217,18 +242,62 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
         scratch_cp_dst_dsids.clear();
         scratch_cp_dst_dsids.reserve(cc);
         scratch_mutated_ds.clear();
+        scratch_mutated_uab_prev_ds.clear();
+        const uint32_t cur_uab_gen = static_cast<uint32_t>(replay_frame_seq);
+        const bool track_uab = (!sync_mode && !cur_exec_is_init);
+        uint64_t last_cd_id = UINT64_MAX;
+        VkDescriptorSet last_cd_ds = VK_NULL_HANDLE;
+        bool last_cd_uab = false;
+        const DsBindEpoch* last_cd_bound = nullptr;
+        bool last_cd_added_full = false, last_cd_added_prev = false;
+        uint64_t last_cs_id = UINT64_MAX;
+        bool last_cs_uab = false;
         for (uint32_t i = 0; i < cc; ++i) {
             VkCopyDescriptorSet cp{VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET};
             uint64_t src_id = c.u64();
-            cp.srcSet = lookup(dss, src_id);
+            cp.srcSet = (src_id == last_cd_id) ? last_cd_ds : lookup(dss, src_id);
             cp.srcBinding = c.u32();
             cp.srcArrayElement = c.u32();
             uint64_t dst_id = c.u64();
-            if (!sync_mode && !bound_non_uab_ds.empty() && bound_non_uab_ds.find(dst_id) != bound_non_uab_ds.end()) scratch_mutated_ds.push_back(dst_id);
-            cp.dstSet = (dst_id == src_id) ? cp.srcSet : lookup(dss, dst_id);
+            if (dst_id != last_cd_id) {
+                last_cd_id = dst_id;
+                last_cd_ds = (dst_id == src_id) ? cp.srcSet : lookup(dss, dst_id);
+                last_cd_uab = track_uab && is_ds_uab(dst_id);
+                last_cd_bound = nullptr;
+                if (!sync_mode && !bound_non_uab_ds.empty()) {
+                    auto bit = bound_non_uab_ds.find(dst_id);
+                    if (bit != bound_non_uab_ds.end()) last_cd_bound = &bit->second;
+                }
+                last_cd_added_full = last_cd_added_prev = false;
+            }
+            cp.dstSet = last_cd_ds;
             cp.dstBinding = c.u32();
             cp.dstArrayElement = c.u32();
             cp.descriptorCount = c.u32();
+            if (last_cd_uab && cp.descriptorCount > 0u) {
+                if (last_cd_bound && !last_cd_added_full) {
+                    const bool same_frame_bound = (last_cd_bound->cur_frame_seq == replay_frame_seq);
+                    if (!same_frame_bound || uab_range_written_this_frame(dst_id, cp.dstBinding, cp.dstArrayElement, cp.descriptorCount, cur_uab_gen)) {
+                        scratch_mutated_ds.push_back(dst_id);
+                        last_cd_added_full = true;
+                    } else if (!last_cd_added_prev) {
+                        scratch_mutated_uab_prev_ds.push_back(dst_id);
+                        last_cd_added_prev = true;
+                    }
+                }
+                if (src_id != last_cs_id) { last_cs_id = src_id; last_cs_uab = is_ds_uab(src_id); }
+                if (last_cs_uab) {
+                    // Propagate original authoring generation across UAB-to-UAB heap mirrors (e.g. vkd3d ping-pong sync)
+                    // so stale mirrored slots are not treated as freshly written this frame.
+                    uab_copy_range_gen(src_id, cp.srcBinding, cp.srcArrayElement,
+                                       dst_id, cp.dstBinding, cp.dstArrayElement, cp.descriptorCount);
+                } else {
+                    uab_mark_range_written(dst_id, cp.dstBinding, cp.dstArrayElement, cp.descriptorCount, cur_uab_gen);
+                }
+            } else if (last_cd_bound && !last_cd_added_full) {
+                scratch_mutated_ds.push_back(dst_id);
+                last_cd_added_full = true;
+            }
             if (asset_tag_active && cp.descriptorCount > 0u) {
                 auto sit = ds_img_views.find(src_id);
                 if (sit != ds_img_views.end()) {
@@ -298,18 +367,26 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
         if (seen_mq && mq_sync_ds2 && !scratch_cps.empty()) {
             flush_mq_uploads();
             wait_resolved_mq_lanes();
-        } else if (!scratch_mutated_ds.empty()) {
-            if (smrast::replay::has_chained_descriptor_copy(scratch_cps.data(), scratch_cps.size())) {
-                resolve_ds_hazards(scratch_mutated_ds);
-            } else {
-                resolve_or_rename_ds_hazards(true);
+        } else {
+            if (!scratch_mutated_ds.empty()) {
+                const bool may_rename = (ds_rename_enabled() && !asset_tag_active && !tap_frame.active && !taint_ready && !device_lost);
+                if (!may_rename || smrast::replay::has_chained_descriptor_copy(scratch_cps.data(), scratch_cps.size())) {
+                    resolve_ds_hazards(scratch_mutated_ds);
+                } else {
+                    resolve_or_rename_ds_hazards(true);
+                }
+            }
+            if (!scratch_mutated_uab_prev_ds.empty()) {
+                resolve_ds_hazards(scratch_mutated_uab_prev_ds, /*prev_frame_only=*/true);
             }
         }
         if (!scratch_cps.empty()) {
             UpdateDescriptorSets(dev, 0, nullptr, (uint32_t)scratch_cps.size(), scratch_cps.data());
             if (!sync_mode && ds_rename_enabled()) {
+                uint64_t last_nr_cd = UINT64_MAX;
                 for (size_t k = 0u; k < scratch_cps.size(); ++k) {
                     const uint64_t cd = scratch_cp_dst_dsids[k];
+                    if (cd == last_nr_cd) continue;
                     const auto& cp = scratch_cps[k];
                     if (const DsInitSet* dm = ds_renamer.find_meta(cd)) {
                         if (!dm->non_renameable) {
@@ -319,13 +396,21 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                                 ds_renamer.record_write(cd, cp.dstBinding, cp.dstArrayElement, cp.descriptorCount);
                             } else {
                                 ds_renamer.mark_non_renameable(cd);
+                                last_nr_cd = cd;
                             }
+                        } else {
+                            last_nr_cd = cd;
                         }
+                    } else {
+                        last_nr_cd = cd;
                     }
                 }
             }
         }
-        { const double _de = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dt0).count() - (prof_wait_ms - pw0); if (_de > 0.0) prof_ds_ms += _de; }
+        {
+            const double _de = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dt0).count() - (prof_wait_ms - pw0);
+            if (_de > 0.0) prof_ds_ms += _de;
+        }
         break;
     }
     case SMCL_OP_POOL_BLOB_REF: {

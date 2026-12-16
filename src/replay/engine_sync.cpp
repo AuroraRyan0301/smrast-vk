@@ -519,6 +519,11 @@ void VkReplayEngine::retire_slot(size_t s) {
 }
 
 void VkReplayEngine::begin_frame() {
+    replay_frame_seq++;
+    if (static_cast<uint32_t>(replay_frame_seq) == 0u) {
+        uab_slot_write_gen.clear();
+        replay_frame_seq++;
+    }
     if (sync_mode) return;
     cur_slot = (cur_slot + 1) % NUM_SLOTS;
     retire_slot(cur_slot);
@@ -698,8 +703,23 @@ void VkReplayEngine::submit_current_batch(bool with_fence) {
     }
 }
 
-void VkReplayEngine::resolve_ds_hazards(const std::vector<uint64_t>& mutated_ds) {
+void VkReplayEngine::resolve_ds_hazards(const std::vector<uint64_t>& mutated_ds, bool prev_frame_only) {
     if (sync_mode || mutated_ds.empty() || bound_non_uab_ds.empty()) return;
+    auto clear_retired = [&]() {
+        for (uint64_t dsid : mutated_ds) {
+            auto it = bound_non_uab_ds.find(dsid);
+            if (it == bound_non_uab_ds.end()) continue;
+            if (prev_frame_only) {
+                it->second.prev_single_q_seq = 0ull;
+                it->second.prev_mq_lane_val[0] = it->second.prev_mq_lane_val[1] = it->second.prev_mq_lane_val[2] = 0ull;
+                DsHazardPlan rem{};
+                accumulate_ds_hazard(it->second, it->second.live_ds, retired_submit_seq, lane_completed_val, rem, false);
+                if (!rem.any_wait()) bound_non_uab_ds.erase(it);
+            } else {
+                bound_non_uab_ds.erase(it);
+            }
+        }
+    };
     auto build_plan = [&]() -> DsHazardPlan {
         DsHazardPlan plan{};
         for (uint64_t dsid : mutated_ds) {
@@ -710,13 +730,13 @@ void VkReplayEngine::resolve_ds_hazards(const std::vector<uint64_t>& mutated_ds)
                 bound_non_uab_ds.erase(it);
                 continue;
             }
-            accumulate_ds_hazard(it->second, live_ds, retired_submit_seq, lane_completed_val, plan);
+            accumulate_ds_hazard(it->second, live_ds, retired_submit_seq, lane_completed_val, plan, prev_frame_only);
         }
         return plan;
     };
     DsHazardPlan plan = build_plan();
     if (!plan.any_wait()) {
-        for (uint64_t dsid : mutated_ds) bound_non_uab_ds.erase(dsid);
+        clear_retired();
         return;
     }
     // Step 1: Non-blocking reap of completed MQ lanes before waiting
@@ -726,12 +746,14 @@ void VkReplayEngine::resolve_ds_hazards(const std::vector<uint64_t>& mutated_ds)
         }
         plan = build_plan();
         if (!plan.any_wait()) {
-            for (uint64_t dsid : mutated_ds) bound_non_uab_ds.erase(dsid);
+            clear_retired();
             return;
         }
     }
     // Step 2: Targeted MQ per-lane timeline semaphore wait (ZERO vkQueueWaitIdle / global drain!)
-    if (coal_active) flush_coalesced_mq();
+    if (coal_active) {
+        flush_coalesced_mq();
+    }
     bool need_fallback_drain = false;
     bool all_waits_ok = true;
     if (seen_mq) {
@@ -815,7 +837,7 @@ void VkReplayEngine::resolve_ds_hazards(const std::vector<uint64_t>& mutated_ds)
         stat_drain_ds++;
         drain_all_gpu(DrainReason::DsHazard);
     } else if (all_waits_ok && !device_lost) {
-        for (uint64_t dsid : mutated_ds) bound_non_uab_ds.erase(dsid);
+        clear_retired();
     }
 }
 

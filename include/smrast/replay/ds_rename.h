@@ -277,11 +277,51 @@ private:
 template <typename CopyDesc>
 inline bool has_chained_descriptor_copy(const CopyDesc* cps, size_t count) noexcept {
     if (!cps || count < 2u) return false;
-    for (size_t i = 0u; i + 1u < count; ++i) {
-        const auto dset = cps[i].dstSet;
-        for (size_t j = i + 1u; j < count; ++j) {
-            if (cps[j].srcSet == dset) return true;
+    // O(N) check with zero heap allocations: track distinct prior dstSet handles in a small
+    // stack table; return true conservatively if more than 48 distinct destination sets appear.
+    constexpr size_t kCap = 64u;
+    constexpr size_t kMask = kCap - 1u;
+    uint64_t keys[kCap]{};
+    bool used[kCap]{};
+    size_t n_used = 0u;
+    auto to_u64 = [](auto h) noexcept -> uint64_t {
+        if constexpr (std::is_pointer_v<std::decay_t<decltype(h)>>) {
+            return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h));
+        } else {
+            return static_cast<uint64_t>(h);
         }
+    };
+    uint64_t last_dst = 0ull;
+    bool has_last_dst = false;
+    for (size_t i = 0u; i < count; ++i) {
+        const uint64_t s = to_u64(cps[i].srcSet);
+        if (i > 0u) {
+            if (n_used == 1u && has_last_dst) {
+                if (s == last_dst) return true;
+            } else {
+                size_t p = static_cast<size_t>((s ^ (s >> 17u) ^ (s >> 33u)) * 11400714819323198485ull) & kMask;
+                while (used[p]) {
+                    if (keys[p] == s) return true;
+                    p = (p + 1u) & kMask;
+                }
+            }
+        }
+        const uint64_t d = to_u64(cps[i].dstSet);
+        if (has_last_dst && d == last_dst) continue;
+        size_t p = static_cast<size_t>((d ^ (d >> 17u) ^ (d >> 33u)) * 11400714819323198485ull) & kMask;
+        bool found = false;
+        while (used[p]) {
+            if (keys[p] == d) { found = true; break; }
+            p = (p + 1u) & kMask;
+        }
+        if (!found) {
+            if (n_used >= 48u) return true;
+            used[p] = true;
+            keys[p] = d;
+            n_used++;
+        }
+        last_dst = d;
+        has_last_dst = true;
     }
     return false;
 }

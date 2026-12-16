@@ -163,7 +163,8 @@ void VkReplayEngine::submit_mq_batch(uint8_t qslot, const std::vector<SmClSemOpV
         for (const auto& w : waits) if (!w.is_timeline && w.sem_id != 0ull) { has_bin_sem = true; break; }
         if (!has_bin_sem) for (const auto& s : sigs) if (!s.is_timeline && s.sem_id != 0ull) { has_bin_sem = true; break; }
     }
-    const bool can_coalesce = (!kNoCoalesce && !sync_mode && !kWaitEveryMq && !tap_cfg.enabled &&
+    const bool can_coalesce = (!kNoCoalesce && !sync_mode && !kWaitEveryMq &&
+                               !tap_frame.active &&
                                QueueSubmit2 != nullptr && !has_bin_sem);
     if (can_coalesce) {
         if (coal_active && coal_lane != lane) {

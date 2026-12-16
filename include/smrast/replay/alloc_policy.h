@@ -108,6 +108,12 @@ struct DsBindEpoch {
     VkDescriptorSet live_ds = VK_NULL_HANDLE;
     uint64_t single_q_seq = 0ull;
     uint64_t mq_lane_val[3] = {0ull, 0ull, 0ull};
+    // For UPDATE_AFTER_BIND sets outside init: track prior-frame watermarks separately
+    // so same-frame disjoint ring writes never stall on earlier submits of the same frame,
+    // while cross-frame writes remain protected against prior-frame dynamic access (VUID-03047).
+    uint64_t cur_frame_seq = 0ull;
+    uint64_t prev_single_q_seq = 0ull;
+    uint64_t prev_mq_lane_val[3] = {0ull, 0ull, 0ull};
 };
 
 struct DsHazardPlan {
@@ -121,14 +127,16 @@ struct DsHazardPlan {
 
 inline void accumulate_ds_hazard(const DsBindEpoch& st, VkDescriptorSet cur_live_ds,
                                  uint64_t retired_sq_seq, const uint64_t lane_completed[3],
-                                 DsHazardPlan& plan) {
+                                 DsHazardPlan& plan, bool prev_frame_only = false) {
     if (st.live_ds == VK_NULL_HANDLE || st.live_ds != cur_live_ds) return;
-    if (st.single_q_seq > retired_sq_seq && st.single_q_seq > plan.req_single_q_seq) {
-        plan.req_single_q_seq = st.single_q_seq;
+    const uint64_t sq = prev_frame_only ? st.prev_single_q_seq : st.single_q_seq;
+    const uint64_t* lv = prev_frame_only ? st.prev_mq_lane_val : st.mq_lane_val;
+    if (sq > retired_sq_seq && sq > plan.req_single_q_seq) {
+        plan.req_single_q_seq = sq;
     }
     for (uint32_t l = 0u; l < 3u; ++l) {
-        if (st.mq_lane_val[l] > lane_completed[l] && st.mq_lane_val[l] > plan.req_mq_lane_val[l]) {
-            plan.req_mq_lane_val[l] = st.mq_lane_val[l];
+        if (lv[l] > lane_completed[l] && lv[l] > plan.req_mq_lane_val[l]) {
+            plan.req_mq_lane_val[l] = lv[l];
         }
     }
 }
