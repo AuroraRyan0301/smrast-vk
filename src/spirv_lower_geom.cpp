@@ -1273,7 +1273,7 @@ bool sm_lower_tess_eval_spirv(const std::vector<uint32_t>& in_spv,
        << "    uint clip_vert_base; uint domain; uint spacing; uint flags;\n"
        << "    uint view_index; uint max_patch_slots; uint pad0; uint pad1;\n"
        << "} sm_ts;\n";
-    ss << "layout(std430, set = " << sm_set_idx << ", binding = 4) readonly buffer SmTessPatchBuf { vec4 sm_tess_patch[]; };\n\n";
+    ss << "layout(std430, set = " << sm_set_idx << ", binding = 4) buffer SmTessPatchBuf { vec4 sm_tess_patch[]; };\n\n";
 
     const bool wg_per_patch_tri  = (!meta.point_mode && meta.domain == 0u && meta.out_topo == 0u);
     const bool wg_per_patch_quad = (!meta.point_mode && meta.domain == 1u && meta.out_topo == 0u);
@@ -1422,6 +1422,36 @@ bool sm_lower_tess_eval_spirv(const std::vector<uint32_t>& in_spv,
     ss << "    uint lid = gl_LocalInvocationID.x;\n";
     if (!wg_row_cached) ss << "    if (lid != 0u) return;\n";
     ss << "    uint sm_num_patches = (sm_ts.num_patches == 0xFFFFFFFFu) ? sm_disp_cmds[16u] : sm_ts.num_patches;\n";
+    if (wg_row_cached) {
+        // Pass B (flags bit 5): deterministic exclusive prefix scan of per-patch prim counts (pbase+1).z -> .w,
+        // writing total emitted primitives to sm_disp_cmds[14u] so TES output strictly preserves patch_id order.
+        ss << "    if ((sm_ts.flags & 32u) != 0u) {\n";
+        ss << "        if (pid != 0u) return;\n";
+        ss << "        uint n = min(sm_num_patches, sm_ts.max_patch_slots);\n";
+        ss << "        uint psz = sm_ts.tcs_patch_stride_vec4 + sm_ts.out_cp * sm_ts.tcs_vert_stride_vec4;\n";
+        ss << "        uint carry = 0u;\n";
+        ss << "        for (uint base = 0u; base < n; base += 64u) {\n";
+        ss << "            uint i = base + lid;\n";
+        ss << "            sm_rtri[lid] = (i < n) ? floatBitsToUint(sm_tess_patch[i * psz + 1u].z) : 0u;\n";
+        ss << "            barrier();\n";
+        ss << "            for (uint off = 1u; off < 64u; off <<= 1u) {\n";
+        ss << "                uint v = (lid >= off) ? sm_rtri[lid - off] : 0u;\n";
+        ss << "                barrier();\n";
+        ss << "                sm_rtri[lid] += v;\n";
+        ss << "                barrier();\n";
+        ss << "            }\n";
+        ss << "            uint excl = carry + ((lid > 0u) ? sm_rtri[lid - 1u] : 0u);\n";
+        ss << "            if (i < n) sm_tess_patch[i * psz + 1u].w = uintBitsToFloat(excl);\n";
+        ss << "            carry += sm_rtri[63u];\n";
+        ss << "            barrier();\n";
+        ss << "        }\n";
+        ss << "        if (lid == 0u) sm_disp_cmds[14u] = carry;\n";
+        ss << "        return;\n";
+        ss << "    }\n";
+        ss << "    bool sm_tess_count_only = ((sm_ts.flags & 8u) != 0u);\n";
+        ss << "    bool sm_tess_det_base   = ((sm_ts.flags & 16u) != 0u);\n";
+        ss << "    if (sm_tess_count_only && lid != 0u) return;\n";
+    }
     ss << "    if (pid >= sm_num_patches || pid >= sm_ts.max_patch_slots) return;\n";
     ss << "    sm_prim_id = int(pid);\n";
     ss << "    bool has_tcs = ((sm_ts.flags & 4u) != 0u);\n";
@@ -1434,9 +1464,13 @@ bool sm_lower_tess_eval_spirv(const std::vector<uint32_t>& in_spv,
     ss << "        sm_tess_outer[0]=ol.x; sm_tess_outer[1]=ol.y; sm_tess_outer[2]=ol.z; sm_tess_outer[3]=ol.w;\n";
     ss << "        sm_tess_inner[0]=il.x; sm_tess_inner[1]=il.y;\n";
     // Early patch cull BEFORE loading control points & attributes (skips culled patches in 2 cycles!)
-    if (meta.domain == 0u)      ss << "        if (!(ol.x > 0.0 && ol.y > 0.0 && ol.z > 0.0)) return;\n";
-    else if (meta.domain == 1u) ss << "        if (!(ol.x > 0.0 && ol.y > 0.0 && ol.z > 0.0 && ol.w > 0.0)) return;\n";
-    else                        ss << "        if (!(ol.x > 0.0 && ol.y > 0.0)) return;\n";
+    const char* cull_ret = wg_row_cached
+        ? "{ if (sm_tess_count_only) sm_tess_patch[pbase + 1u].z = 0.0; return; }"
+        : "return;";
+    if (meta.domain == 0u)      ss << "        if (!(ol.x > 0.0 && ol.y > 0.0 && ol.z > 0.0)) " << cull_ret << "\n";
+    else if (meta.domain == 1u) ss << "        if (!(ol.x > 0.0 && ol.y > 0.0 && ol.z > 0.0 && ol.w > 0.0)) " << cull_ret << "\n";
+    else                        ss << "        if (!(ol.x > 0.0 && ol.y > 0.0)) " << cull_ret << "\n";
+    if (wg_row_cached) ss << "        if (!sm_tess_count_only) {\n";
     for (const auto& io : inputs) {
         if (!io.is_patch) continue;
         uint32_t elems = (io.array_size > 0) ? io.array_size : 1u;
@@ -1478,9 +1512,11 @@ bool sm_lower_tess_eval_spirv(const std::vector<uint32_t>& in_spv,
         }
     }
     ss << "        }\n";
+    if (wg_row_cached) ss << "        }\n";
     ss << "    } else {\n";
     ss << "        sm_tess_outer[0]=1.0; sm_tess_outer[1]=1.0; sm_tess_outer[2]=1.0; sm_tess_outer[3]=1.0;\n";
     ss << "        sm_tess_inner[0]=1.0; sm_tess_inner[1]=1.0;\n";
+    if (wg_row_cached) ss << "        if (!sm_tess_count_only) {\n";
     ss << "        uint vbase = sm_ts.clip_vert_base + pid * sm_ts.in_cp;\n";
     ss << "        for (uint k = 0u; k < ocp; ++k) {\n";
     ss << "            uint vb = (vbase + k) * sm_ts.vs_stride_vec4;\n";
@@ -1508,6 +1544,7 @@ bool sm_lower_tess_eval_spirv(const std::vector<uint32_t>& in_spv,
         }
     }
     ss << "        }\n";
+    if (wg_row_cached) ss << "        }\n";
     ss << "    }\n";
 
     // Fixed-function patch domain subdivision (Triangles / Quads / Isolines)

@@ -85,7 +85,7 @@ struct alignas(256) SmTessParamsUBO {
     uint32_t clip_vert_base;
     uint32_t domain;             // 0=triangles, 1=quads, 2=isolines
     uint32_t spacing;            // 0=equal, 1=frac_even, 2=frac_odd
-    uint32_t flags;              // bit0=ccw, bit1=point_mode, bit2=has_tcs
+    uint32_t flags;              // bit0=ccw, bit1=point_mode, bit2=has_tcs, bit3=count_only, bit4=det_base, bit5=prefix_scan
     uint32_t view_index;
     uint32_t max_patch_slots;    // max patches that fit in tess_patch_buf
     uint32_t pad0, pad1;
