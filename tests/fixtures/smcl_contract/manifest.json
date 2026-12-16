@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "format": "smcl_v4",
+  "generator": "bench/gen_smcl_contract.cpp",
+  "recorded_on": "NVIDIA RTX PRO 5000 72GB Blackwell (drv 595.99.02, SMRAST_CALLLOG_HEADLESS_WSI=1)",
+  "resolution": [
+    64,
+    64
+  ],
+  "frames": [
+    1,
+    2
+  ],
+  "covers": [
+    "opaque_depth_write",
+    "bda_buffer_reference_vec4_std430",
+    "dynamic_ubo_cross_frame_delta",
+    "staging_copy_buffer_to_image",
+    "alpha_test_discard",
+    "alpha_blend_src_alpha",
+    "offscreen_copy_to_swapchain"
+  ],
+  "files": {
+    "app_info.json": {
+      "bytes": 103,
+      "sha256": "cd19f0e0dd9de44632b1b99e62ade2fe142ccfaa50608c856cbc0689ea2ae734"
+    },
+    "f000001.smcl.zst": {
+      "bytes": 927,
+      "sha256": "5a93691bf839865fa746ecf888d43389dd23ff43de471228888e5e5cda604015"
+    },
+    "f000002.smcl.zst": {
+      "bytes": 176,
+      "sha256": "44e1939aeecbb0fea43e7e89da43d733808b35ef0f7d72552745164a116c5eb1"
+    },
+    "index.jsonl": {
+      "bytes": 475,
+      "sha256": "8b105033d1a7015aeb5630279d8d94503006841bcca2c678a93f0e5b66072379"
+    },
+    "init.smcl.zst": {
+      "bytes": 40,
+      "sha256": "de985557b72581fdb5f9e07c9bf93e7f58751d9fd8a7cccd1c2b94f0ba0716c1"
+    },
+    "pool/10e047f1a9f6772f89385a189df9ef88.cb.zst": {
+      "bytes": 236,
+      "sha256": "9ef00de39141f1b4bee3db45f3c0bfe1b9fb78471fb3cb7db792f1113782b031"
+    },
+    "pool/3b968375d2de42054a9f7182264e49d7.cb.zst": {
+      "bytes": 126,
+      "sha256": "38e1a4ab326b8dfd843eeca96a1d5a1e88502610ed93a179e0d4118815e8ac58"
+    },
+    "pool/6ca9003912942ea1003afbebe5396e4d.spv.zst": {
+      "bytes": 219,
+      "sha256": "51a257f27f5c3bbb5414ed3a4ad88c22f67b6d24873ada25a2cd9b85e5150777"
+    },
+    "pool/79475869a345d281c223bd9d7c074901.spv.zst": {
+      "bytes": 390,
+      "sha256": "bc7122df41da238b2fada0caede4872deb3343ed5901b243fd223d543d3f7d87"
+    },
+    "pool/7e04c3e8e5b96777253be3b09bffc77e.spv.zst": {
+      "bytes": 772,
+      "sha256": "fa6f8ba0079e5ba37aba5773b0e2134a981091cd5dba536cf1dafc85c90f231b"
+    },
+    "pool/8c0b0e257a1ea07bfe2005d553df56b3.spv.zst": {
+      "bytes": 942,
+      "sha256": "3e526c5104913972c9d3e59f400eeaaaa37bcba1bc4f83d1ec5854b4f4b8c8b9"
+    },
+    "pool/8f7ece8e789a80b24a043fed3fe6ea8d.spv.zst": {
+      "bytes": 586,
+      "sha256": "c79db59528d8947075d1f3d5c7862227e6383df185956343d0aa0262b915a341"
+    },
+    "pool/9a068d13f2155ef4089d27e64c005a1a.cb.zst": {
+      "bytes": 234,
+      "sha256": "99dab482784d02d4c1758f8d39b87e607c4d5c1ddf1fb2d05f5a8e171a8ea3fb"
+    }
+  },
+  "expected": {
+    "pipes_compiled": 3,
+    "min_bda_used": 1,
+    "max_pipe_fail": 0,
+    "max_decode_errors": 0,
+    "max_submit_fail": 0,
+    "max_dropped_draws": 0,
+    "max_tcs_fail_count": 0,
+    "max_sw_vs_hw_lsb": 1,
+    "hw_ppm_sha256": {
+      "1": "2f04a8feae2921c6293fb6d131f9bbbe067209c22a9b93e91b2ce2118511a0fb",
+      "2": "abab7871eaf928655634b42f5966a4c59752f35662d451e07b2e6b874ad557b5"
+    },
+    "sw_ppm_sha256": {
+      "1": "e591da842999dbeb6277fa4dbfdf3eccd517795b8f8631c1d481c1b4cced32ef",
+      "2": "c1cf412249a1314a22062b6289bd4a5355ae0c8a99fcca1f3a9b05b3d7a8739d"
+    }
+  },
+  "notes": "Uses vec4[] std430 buffer_reference to avoid Ubuntu 24.04 libspirv-cross 1.3.239 struct-copy OpCopyLogical bug. bda_reloc and img_ovl_dedicated are reported as cross-arch telemetry."
+}

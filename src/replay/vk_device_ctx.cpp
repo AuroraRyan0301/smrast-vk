@@ -94,22 +94,28 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
     }
     EnumerateInstanceExtensionProperties = (PFN_vkEnumerateInstanceExtensionProperties)gipa(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties");
     std::vector<const char*> inst_exts;
-#ifdef VK_EXT_DEBUG_UTILS_EXTENSION_NAME
+    bool has_khr_surface = false;
     if (EnumerateInstanceExtensionProperties) {
         uint32_t iec = 0u;
         if (EnumerateInstanceExtensionProperties(nullptr, &iec, nullptr) == VK_SUCCESS && iec > 0u) {
             std::vector<VkExtensionProperties> ieps(iec);
             if (EnumerateInstanceExtensionProperties(nullptr, &iec, ieps.data()) == VK_SUCCESS) {
+                bool has_dbg = false;
                 for (const auto& ep : ieps) {
-                    if (std::strcmp(ep.extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0) {
+#ifdef VK_EXT_DEBUG_UTILS_EXTENSION_NAME
+                    if (!has_dbg && std::strcmp(ep.extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0) {
                         inst_exts.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
-                        break;
+                        has_dbg = true;
+                    }
+#endif
+                    if (!has_khr_surface && std::strcmp(ep.extensionName, VK_KHR_SURFACE_EXTENSION_NAME) == 0) {
+                        inst_exts.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+                        has_khr_surface = true;
                     }
                 }
             }
         }
     }
-#endif
     VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, app_name.c_str(), app_ver, eng_name.c_str(), eng_ver, api_ver};
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &ai, 0, nullptr,
                              (uint32_t)inst_exts.size(), inst_exts.empty() ? nullptr : inst_exts.data()};
@@ -117,6 +123,7 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
         if (!inst_exts.empty()) {
             ici.enabledExtensionCount = 0u;
             ici.ppEnabledExtensionNames = nullptr;
+            has_khr_surface = false;
             if (CreateInstance(&ici, nullptr, &inst) != VK_SUCCESS) return false;
         } else {
             return false;
@@ -315,6 +322,9 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
     std::vector<const char*> en_exts;
     for (const char* e : want_exts) {
         if (avail_exts.count(e)) en_exts.push_back(e);
+    }
+    if (has_khr_surface && avail_exts.count(VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
+        en_exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     }
     has_custom_border = avail_exts.count(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME) != 0;
     has_min_lod       = avail_exts.count(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME) != 0;

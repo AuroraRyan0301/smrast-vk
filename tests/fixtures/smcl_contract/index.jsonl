@@ -1,0 +1,2 @@
+{"frame":1,"gop":0,"raw_b":3633,"disk_b":927,"delta_b":416,"draws":3,"dispatches":0,"rp_cnt":0,"rp_rep":0,"scan_us":8,"present_us":5,"write_us":178,"pool_hits":0,"pool_misses":8,"pool_disk_b":3505,"vclock_ns":0,"aud_start":0,"aud_cnt":0}
+{"frame":2,"gop":0,"raw_b":318,"disk_b":176,"delta_b":64,"draws":3,"dispatches":0,"rp_cnt":0,"rp_rep":0,"scan_us":48,"present_us":1,"write_us":239,"pool_hits":0,"pool_misses":8,"pool_disk_b":3505,"vclock_ns":0,"aud_start":0,"aud_cnt":0}

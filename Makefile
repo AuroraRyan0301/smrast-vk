@@ -282,7 +282,7 @@ test-hw-vs-sw-conformance: $(BUILD_DIR)/test_hw_vs_sw_conformance $(TARGET) $(SH
 
 PERF_SRCS := tests/test_perf.cpp $(SPIRV_SRCS) $(TRACE_SRCS) $(SYNC_SRCS) $(TAP_SRCS)
 $(BUILD_DIR)/test_perf: $(PERF_SRCS) $(UNIT_HDRS) | $(BUILD_DIR)
-	$(CXX) -O3 -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -Wno-unused-const-variable -Wno-unused-parameter -Wno-unused-function -Iinclude $(PERF_SRCS) -o $@ -ldl -lpthread
+	$(CXX) -O3 -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -Wno-unused-const-variable -Wno-unused-parameter -Wno-unused-function -Iinclude -Ibuild $(PERF_SRCS) -o $@ -ldl -lpthread
 
 REPLAY_EXPORT_CASES ?= all
 REPLAY_EXPORT_GPU ?= 0
@@ -295,7 +295,18 @@ test-replay-export-games: $(BUILD_DIR)/smrast_replay $(TARGET) $(SHADERS)
 test-perf: $(BUILD_DIR)/test_perf
 	./$(BUILD_DIR)/test_perf
 
-.PHONY: all libs icd tools bench test-unit test-unit-asan test-unit-tsan test-unit-noknobs fuzz-smoke test-dirty-backends test-fault-injection test-spirv-exec-diff test-hw-vs-sw-conformance test-replay-export test-replay-export-games test-perf clean
+$(BUILD_DIR)/gen_smcl_contract: bench/gen_smcl_contract.cpp | $(BUILD_DIR)
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers bench/gen_smcl_contract.cpp -o $@ -lvulkan -lX11
+
+SMCL_CONTRACT_MODE ?= both
+SMCL_CONTRACT_GPU ?= 0
+test-smcl-contract: $(BUILD_DIR)/smrast_replay $(TARGET) $(SHADERS)
+	python3 -I scripts/verify_smcl_contract.py --build-dir $(BUILD_DIR) --mode $(SMCL_CONTRACT_MODE) --gpu $(SMCL_CONTRACT_GPU)
+
+test-vvl: $(BUILD_DIR)/test_lossless_diff $(BUILD_DIR)/test_hw_vs_sw_conformance $(BUILD_DIR)/smrast_replay $(TARGET) $(SHADERS)
+	bash scripts/run_vvl_check.sh $(BUILD_DIR)
+
+.PHONY: all libs icd tools bench test-unit test-unit-asan test-unit-tsan test-unit-noknobs fuzz-smoke test-dirty-backends test-fault-injection test-spirv-exec-diff test-hw-vs-sw-conformance test-replay-export test-replay-export-games test-perf test-smcl-contract test-vvl clean
 
 clean:
 	rm -rf $(BUILD_DIR) bench/*.spv

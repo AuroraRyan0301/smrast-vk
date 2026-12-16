@@ -686,7 +686,29 @@ def verify_export_dirs(
                 if req.require_exr and not saw_exr:
                     record("exr_bundle", {"ok": False, "error": "manifest_missing_exr_plane"})
 
-    return {"ok": ok, "frame": frame, "checks": checks}
+    det_keys = {"gbuf_meta", "gbuf_depth", "gbuf_normal", "idpass_drawid", "player_mask",
+                "manifest", "exr_bundle", "asset_id", "group_ref", "draws_jsonl"}
+    nondet_keys = {"preui", "rgb"}
+    deterministic_planes: dict[str, Any] = {}
+    nondeterministic_planes: dict[str, Any] = {}
+    for k, v in checks.items():
+        if k in nondet_keys:
+            nondeterministic_planes[k] = v
+        elif k in det_keys or k.startswith("gbuf_col") or k.startswith("asset_") or k.startswith("id_"):
+            deterministic_planes[k] = v
+        else:
+            deterministic_planes[k] = v
+    det_ok = all(bool(v.get("ok")) for v in deterministic_planes.values())
+    nondet_ok = all(bool(v.get("ok")) for v in nondeterministic_planes.values())
+    return {
+        "ok": ok,
+        "frame": frame,
+        "checks": checks,
+        "deterministic_ok": det_ok,
+        "nondeterministic_ok": nondet_ok,
+        "deterministic_planes": deterministic_planes,
+        "nondeterministic_planes": nondeterministic_planes,
+    }
 
 
 def _seed_cache(src_candidates: tuple[str, ...], dst: Path) -> None:
@@ -695,22 +717,28 @@ def _seed_cache(src_candidates: tuple[str, ...], dst: Path) -> None:
         src = Path(raw)
         if not src.is_dir():
             continue
-        pc = src / "smrast_v13l_nv_pcache.bin"
-        if pc.is_file() and not (dst / pc.name).exists():
-            try:
-                shutil.copy2(pc, dst / pc.name)
-            except OSError:
-                pass
-        for spv in src.glob("smrast_v1[23]*_cache_*.spv"):
-            tp = dst / spv.name
-            if not tp.exists():
+        for sub in ("pcache", "spv", "ptx_cubin"):
+            sdir = src / sub
+            if not sdir.is_dir():
+                continue
+            for item in sdir.rglob("*"):
+                if not item.is_file():
+                    continue
+                rel = item.relative_to(src)
+                tp = dst / rel
+                if tp.exists():
+                    continue
                 try:
-                    os.link(spv, tp)
+                    tp.parent.mkdir(parents=True, exist_ok=True)
+                    if sub == "pcache":
+                        shutil.copy2(item, tp)
+                    else:
+                        try:
+                            os.link(item, tp)
+                        except OSError:
+                            shutil.copy2(item, tp)
                 except OSError:
-                    try:
-                        shutil.copy2(spv, tp)
-                    except OSError:
-                        pass
+                    pass
 
 
 def _run_replay(
