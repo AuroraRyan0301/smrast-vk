@@ -185,7 +185,13 @@ inline SmMicroProbeResults run_or_load_vk_micro_probe(
 
     const std::string cache_path = sm_micro_probe_default_cache_path();
     const std::string key = sm_micro_probe_make_key(uuid_hex, driver_ver_str, caps.is_sw_icd ? "sw" : "hw");
-    const bool force_refresh = (std::getenv("SMRAST_REFRESH_MICROPROBE") != nullptr &&
+    const bool no_cache_env = (std::getenv("SMRAST_NO_MICROPROBE_CACHE") != nullptr &&
+                               std::atoi(std::getenv("SMRAST_NO_MICROPROBE_CACHE")) != 0);
+    const char* inst_layers = std::getenv("VK_INSTANCE_LAYERS");
+    const bool under_vvl = (inst_layers != nullptr && std::strstr(inst_layers, "validation") != nullptr);
+    const bool bypass_cache = no_cache_env || under_vvl;
+    const bool force_refresh = bypass_cache ||
+                               (std::getenv("SMRAST_REFRESH_MICROPROBE") != nullptr &&
                                 std::atoi(std::getenv("SMRAST_REFRESH_MICROPROBE")) != 0);
     if (!force_refresh && !cache_path.empty() && !key.empty()) {
         if (sm_micro_probe_cache_load(cache_path, key, out)) {
@@ -570,7 +576,7 @@ inline SmMicroProbeResults run_or_load_vk_micro_probe(
 
     out.probe_wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall_t0).count();
     out.valid = (out.vram_bw_gbps > 0.0 || out.pcie_d2h_bw_gbps > 0.0 || out.empty_submit_us > 0.0 || out.spirv_jit_ms > 0.0);
-    if (out.valid && !cache_path.empty() && !key.empty()) {
+    if (out.valid && !bypass_cache && !cache_path.empty() && !key.empty()) {
         (void)sm_micro_probe_cache_save(cache_path, key, out);
     }
     return out;
