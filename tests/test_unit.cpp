@@ -7012,6 +7012,74 @@ TEST_CASE("smrast_caps: driver decode, SM scaling, Hopper BAR1 gate, resource pl
     CHECK(active);
     sm_update_dev_scratch_hysteresis(false, 5u, active, streak);
     CHECK_FALSE(active);
+
+    // Unified ReBAR, SMEM, and Hopper PTX policy gates (Hopper cc=9 vs Blackwell cc=12 vs 246 MiB BAR1)
+    SmDeviceCapabilities h20_r535{};
+    h20_r535.vendor_id = 0x10DEu;
+    h20_r535.raw_device_name = "NVIDIA H20";
+    h20_r535.cc_major = 9u;
+    h20_r535.driver_ver = d535;
+    h20_r535.bar1_bytes = 96ull << 30;
+    h20_r535.max_compute_shared_mem = 49152u;
+    h20_r535.max_smem_optin = 232448u;
+    SmConfig c_def{};
+    auto ph = sm_build_backend_profile(h20_r535, c_def);
+    CHECK(ph.disable_bar1_hvv);
+    CHECK_FALSE(ph.has_rebar); // blocked by Hopper <550 disable_bar1_hvv
+    CHECK_EQ(ph.effective_smem_bytes, 232448u);
+    CHECK(ph.enable_hopper_ptx);
+    CHECK(ph.hopper_use_uber_kernel);
+    CHECK(ph.hopper_use_fine_v17);
+    CHECK_EQ(ph.hopper_fine_mult, 4u);
+    CHECK_EQ(ph.hopper_fip_1cta_max_k, 0u);
+    CHECK(ph.hopper_fip_allow_multi);
+    CHECK_FALSE(ph.hopper_portable_sm90);
+
+    SmDeviceCapabilities h20_r595 = h20_r535;
+    h20_r595.driver_ver = d595;
+    auto ph595 = sm_build_backend_profile(h20_r595, c_def);
+    CHECK_FALSE(ph595.disable_bar1_hvv);
+    CHECK(ph595.has_rebar);
+    SmConfig c_norebar{};
+    c_norebar.no_rebar = true;
+    CHECK_FALSE(sm_build_backend_profile(h20_r595, c_norebar).has_rebar);
+
+    SmDeviceCapabilities bw_6000d{};
+    bw_6000d.vendor_id = 0x10DEu;
+    bw_6000d.raw_device_name = "NVIDIA RTX PRO 6000D";
+    bw_6000d.cc_major = 12u;
+    bw_6000d.driver_ver = d595;
+    bw_6000d.bar1_bytes = 85651ull << 20;
+    bw_6000d.max_compute_shared_mem = 49152u;
+    auto pbw = sm_build_backend_profile(bw_6000d, c_def);
+    CHECK(pbw.has_rebar);
+    CHECK_EQ(pbw.effective_smem_bytes, 49152u); // falls back to Vulkan limit when opt-in == 0
+    CHECK_FALSE(pbw.hopper_use_uber_kernel);
+    CHECK_FALSE(pbw.hopper_use_fine_v17);
+    CHECK_EQ(pbw.hopper_fine_mult, 0u);
+    CHECK_EQ(pbw.hopper_fip_1cta_max_k, 64u);
+    CHECK_FALSE(pbw.hopper_fip_allow_multi);
+    CHECK(pbw.hopper_portable_sm90);
+
+    SmConfig c_ptx_off{};
+    c_ptx_off.hopper_ptx = "0";
+    CHECK_FALSE(sm_build_backend_profile(h20_r535, c_ptx_off).enable_hopper_ptx);
+    SmConfig c_ptx_on{};
+    c_ptx_on.hopper_ptx = "1";
+    c_ptx_on.hopper_uber_present = true;
+    c_ptx_on.hopper_uber = true;
+    c_ptx_on.hopper_fip_multi = true;
+    auto pbw_on = sm_build_backend_profile(bw_6000d, c_ptx_on);
+    CHECK(pbw_on.enable_hopper_ptx);
+    CHECK(pbw_on.hopper_use_uber_kernel);
+    CHECK(pbw_on.hopper_fip_allow_multi);
+
+    SmDeviceCapabilities small_bar1 = bw_6000d;
+    small_bar1.bar1_bytes = 246ull << 20;
+    CHECK_FALSE(sm_build_backend_profile(small_bar1, c_def).has_rebar);
+    SmDeviceCapabilities uma_bar1 = bw_6000d;
+    uma_bar1.is_uma = true;
+    CHECK_FALSE(sm_build_backend_profile(uma_bar1, c_def).has_rebar);
 }
 
 TEST_CASE("async_writer + exr_writer: unified single pool deadlock-free at N=1 and concurrent N=4") {

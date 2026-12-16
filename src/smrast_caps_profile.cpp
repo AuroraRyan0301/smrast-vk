@@ -491,6 +491,24 @@ SmBackendProfile sm_build_backend_profile(const SmDeviceCapabilities& caps, cons
     }
     if (!prof.enable_persistent_ws) prof.default_pers_mask = 0u;
 
+    // Unified BAR1/ReBAR, shared-memory, and Hopper PTX policy gates.
+    const bool bar1_hvv_blocked = prof.disable_bar1_hvv && !cfg.allow_bar1_hvv;
+    prof.has_rebar = (!caps.is_uma && !bar1_hvv_blocked && !cfg.no_rebar &&
+                      caps.bar1_bytes >= (1ull << 30));
+    prof.effective_smem_bytes = (caps.max_smem_optin > 0u) ? caps.max_smem_optin : caps.max_compute_shared_mem;
+
+    const uint32_t eff_cc = (caps.vendor_id == 0x10DEu && caps.cc_major > 0u)
+        ? caps.cc_major
+        : ((eff_vc == SmVendorClass::NVIDIA_HOPPER) ? 9u : 0u);
+    prof.enable_hopper_ptx = (cfg.hopper_ptx == "1") || (cfg.hopper_ptx != "0" && eff_cc >= 9u);
+    prof.hopper_use_uber_kernel = !cfg.hopper_no_uber &&
+                                  (eff_cc == 9u || (cfg.hopper_uber_present && cfg.hopper_uber && eff_cc >= 9u));
+    prof.hopper_use_fine_v17 = (eff_cc == 9u);
+    prof.hopper_fine_mult = (eff_cc == 9u) ? 4u : 0u;
+    prof.hopper_fip_1cta_max_k = (eff_cc >= 10u) ? 64u : 0u;
+    prof.hopper_fip_allow_multi = (eff_cc < 10u) || cfg.hopper_fip_multi;
+    prof.hopper_portable_sm90 = (eff_cc >= 10u);
+
     return prof;
 }
 

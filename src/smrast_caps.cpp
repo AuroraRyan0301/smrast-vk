@@ -30,7 +30,7 @@ void sm_log_device_capabilities(const SmDeviceCapabilities& caps,
     const unsigned long long vram_mib = static_cast<unsigned long long>(caps.vram_total_bytes >> 20);
     const unsigned long long bar1_mib = static_cast<unsigned long long>(caps.bar1_bytes >> 20);
     fprintf(stderr,
-            "[SmRast] Profile=%s vendor=%s drv=%s cc=%u.%u sm=%u wave=%u vram=%lluMiB bar1=%lluMiB uma=%d pcie=g%ux%u qf=%u(%s,q=%u) sparse=%d int64Atom=%d bda=%d bindless=%d persWGs=%u\n",
+            "[SmRast] Profile=%s vendor=%s drv=%s cc=%u.%u sm=%u wave=%u vram=%lluMiB bar1=%lluMiB uma=%d pcie=g%ux%u qf=%u(%s,q=%u) sparse=%d int64Atom=%d bda=%d bindless=%d persWGs=%u rebar=%d ptx=%d smem=%uKB\n",
             profile.profile_name.c_str(),
             sm_vendor_class_name(caps.vendor_class),
             drv_str.c_str(),
@@ -50,7 +50,10 @@ void sm_log_device_capabilities(const SmDeviceCapabilities& caps,
             caps.has_buffer_int64_atomics ? 1 : 0,
             profile.enable_bda ? 1 : 0,
             profile.enable_bindless ? 1 : 0,
-            profile.persistent_wgs);
+            profile.persistent_wgs,
+            profile.has_rebar ? 1 : 0,
+            profile.enable_hopper_ptx ? 1 : 0,
+            profile.effective_smem_bytes / 1024u);
     if (profile.disable_bar1_hvv) {
         fprintf(stderr, "[SmRast] Fallback: BAR1/HVV disabled (%s%s)\n",
                 profile.bar1_reason.empty() ? "profile" : profile.bar1_reason.c_str(),

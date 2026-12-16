@@ -477,22 +477,6 @@ static uint64_t sm_query_device_vram(SmDevice* dev) {
     return dev_vram;
 }
 
-static uint64_t sm_query_rebar_heap_bytes(SmDevice* dev) {
-    uint64_t rebar_bytes = 0;
-    if (dev && dev->pd) {
-        const auto& mp = dev->pd->mem_props;
-        const VkMemoryPropertyFlags both = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
-        for (uint32_t mt = 0; mt < mp.memoryTypeCount; ++mt) {
-            if ((mp.memoryTypes[mt].propertyFlags & both) == both) {
-                const uint32_t hi = mp.memoryTypes[mt].heapIndex;
-                if (hi < mp.memoryHeapCount)
-                    rebar_bytes = std::max<uint64_t>(rebar_bytes, mp.memoryHeaps[hi].size);
-            }
-        }
-    }
-    return rebar_bytes;
-}
-
 static void sm_init_raster_dsls(SmDevice* dev) {
     auto& R = dev->rast;
     auto make_ssbo_dsl_pl = [&](uint32_t n_ssbo, uint32_t push_bytes, VkDescriptorSetLayout& dsl, VkPipelineLayout& pl) {
@@ -698,10 +682,10 @@ static bool sm_init_raster_buffers(SmDevice* dev) {
     if (!create_buf(dev, 65536, ssbo_u | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | (dev->has_bda ? (VkBufferUsageFlags)VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : (VkBufferUsageFlags)0u),
                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, R.dummy_buf, R.dummy_mem)) return false;
     VkMemoryPropertyFlags hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    // Require >= 1 GiB DEVICE_LOCAL|HOST_VISIBLE heap before placing internal UBO/meta rings (~300+ MiB) there;
-    // on legacy 256 MiB BAR1 systems, internal rings starve app mti=4 capture-replay BDA allocations.
-    const bool has_rebar = (sm_query_rebar_heap_bytes(dev) >= (1ULL << 30));
-    VkMemoryPropertyFlags hv_rebar = (!sm_config().no_rebar && !low_vram_gpu && has_rebar)
+    // Require >= 1 GiB DEVICE_LOCAL|HOST_VISIBLE heap (via SmBackendProfile::has_rebar, which also excludes
+    // UMA, Hopper <550 disable_bar1_hvv, and SMRAST_NO_REBAR) before placing internal UBO/meta rings there.
+    const bool has_rebar = (dev && dev->pd) && dev->pd->profile.has_rebar;
+    VkMemoryPropertyFlags hv_rebar = (!low_vram_gpu && has_rebar)
                                      ? (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | hv) : hv;
     if (dev->has_bda && dev->fn.GetBufferDeviceAddress) {
         // Reallocate dummy_buf (64KB zeroed) with DEVICE_ADDRESS_BIT memory flag so null BDA UBO pointers safely read zeroes!

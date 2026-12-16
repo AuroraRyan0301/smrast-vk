@@ -5055,11 +5055,11 @@ bool sm_hopper_try_fused_indprep_idxscan(SmCommandBuffer* scb,
     const bool kNoIdxCache = cfg.hopper_no_idx_cache;
     const bool kLegacyFip  = cfg.hopper_fip_legacy;
     const int kFip1CtaMaxKEnv = (cfg.hopper_fip_1cta_max >= 0) ? std::clamp(cfg.hopper_fip_1cta_max, 0, 2048) : -1;
-    const uint32_t kFip1CtaMaxK = (kFip1CtaMaxKEnv >= 0) ? (uint32_t)kFip1CtaMaxKEnv : ((H.cc_major >= 10u) ? 64u : 0u);
+    const uint32_t kFip1CtaMaxK = (kFip1CtaMaxKEnv >= 0) ? (uint32_t)kFip1CtaMaxKEnv : dev->pd->profile.hopper_fip_1cta_max_k;
     const uint32_t kFipDrawsPerCta = (cfg.hopper_fip_dpc >= 0) ? (uint32_t)std::clamp(cfg.hopper_fip_dpc, 1, 128) : 8u;
     const bool use_1cta = (!kLegacyFip && H.fn_fused_ip_1cta != VK_NULL_HANDLE && K <= kFip1CtaMaxK);
     // Multi-CTA fused_ip uses a spin-wait PHASE2_BARRIER tuned for sm_90a; on cc >= 10 fall back to parallel GLSL for K > 64.
-    if (!use_1cta && H.cc_major >= 10u && !cfg.hopper_fip_multi) return false;
+    if (!use_1cta && !dev->pd->profile.hopper_fip_allow_multi) return false;
     uint32_t max_ctas = std::max(1u, H.sm_count); // 1 CTA/SM single-wave -> 3-4x less PHASE2_BARRIER contention!
     uint32_t num_ctas = use_1cta ? 1u : std::clamp<uint32_t>((K + kFipDrawsPerCta - 1u) / kFipDrawsPerCta, 1u, max_ctas);
     uint64_t mega_idx_bda = ((mode_flags & 1u) != 0u) ? R.mega_idx_bda : 0ULL;
@@ -5233,7 +5233,7 @@ bool sm_hopper_try_fine_sp(SmCommandBuffer* scb,
         const int kFineMultEnv = sm_config().hopper_fine_cta_mult;
         const int kOvfMultEnv = (sm_config().hopper_ovf_cta_mult >= 1) ? sm_config().hopper_ovf_cta_mult : 1;
         const bool is_ovf_cont = (flags2 & 0x00080000u) != 0u;
-        uint32_t mult = (kFineMultEnv >= 0) ? (uint32_t)kFineMultEnv : ((H.cc_major == 9u) ? 4u : 0u);
+        uint32_t mult = (kFineMultEnv >= 0) ? (uint32_t)kFineMultEnv : dev->pd->profile.hopper_fine_mult;
         uint32_t cap = is_ovf_cont
             ? std::max(1u, H.sm_count * (uint32_t)kOvfMultEnv)
             : ((mult > 0u) ? std::max(launch_wgs, H.sm_count * mult) : std::max(1u, launch_wgs));

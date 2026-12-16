@@ -79,6 +79,9 @@ struct SmDeviceCapabilities {
     uint32_t max_warps_per_sm = 0u;
     uint32_t cc_major = 0u;            // Compute capability major (0 = unknown)
     uint32_t cc_minor = 0u;            // Compute capability minor (0 = unknown)
+    uint32_t max_compute_shared_mem = 0u; // VkPhysicalDeviceLimits::maxComputeSharedMemorySize
+    uint32_t max_smem_optin = 0u;      // CUDA CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN (0 = unknown)
+    uint32_t l2_cache_bytes = 0u;      // CUDA CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE (0 = unknown)
     uint8_t device_uuid[16]{};         // VkPhysicalDeviceIDProperties::deviceUUID
     bool has_device_uuid = false;
     uint64_t vram_total_bytes = 0ull;  // Sum of DEVICE_LOCAL heaps
@@ -139,6 +142,15 @@ struct SmBackendProfile {
     bool enable_bda = false;                    // Buffer device address for UBO pointers
     bool enable_linear_aliasing = true;         // Zero-copy dedicated linear-aliased color RT
     bool enable_persistent_ws = true;           // Persistent work-stealing dispatch
+    bool has_rebar = false;                     // >= 1 GiB BAR1 (non-UMA, not blocked by disable_bar1_hvv / no_rebar)
+    uint32_t effective_smem_bytes = 0u;         // max_smem_optin if probed, else max_compute_shared_mem
+    bool enable_hopper_ptx = false;             // Hopper PTX backend gate
+    bool hopper_use_uber_kernel = false;        // Single-launch Bin+Fine+HiZ uber-kernel (cc 9.x default when PTX enabled)
+    bool hopper_use_fine_v17 = false;           // Persistent fine_v17 kernel (cc 9.x only; N16 hang on cc >= 10)
+    uint32_t hopper_fine_mult = 0u;             // Default persistent fine CTA/SM multiplier (4 on cc 9.x, 0 otherwise)
+    uint32_t hopper_fip_1cta_max_k = 0u;        // 1-CTA fused indirect-prep threshold (64 on cc >= 10, 0 otherwise)
+    bool hopper_fip_allow_multi = false;        // Multi-CTA fused indirect-prep (disabled on cc >= 10 unless overridden)
+    bool hopper_portable_sm90 = false;          // Rewrite .target sm_90a -> .target sm_90 on cc >= 10
     std::string bar1_reason;                    // Diagnostic explanation when disable_bar1_hvv is true
 };
 

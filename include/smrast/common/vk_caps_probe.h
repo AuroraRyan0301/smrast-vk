@@ -94,6 +94,13 @@ inline void probe_cuda_compute_capability(SmDeviceCapabilities& caps) {
     if (caps.sm_count == 0u && pAttr(&sms, 16 /* MULTIPROCESSOR_COUNT */, matched) == 0 && sms > 0) {
         caps.sm_count = static_cast<uint32_t>(sms);
     }
+    int smem_optin = 0, l2_bytes = 0;
+    if (pAttr(&smem_optin, 97 /* MAX_SHARED_MEMORY_PER_BLOCK_OPTIN */, matched) == 0 && smem_optin > 0) {
+        caps.max_smem_optin = static_cast<uint32_t>(smem_optin);
+    }
+    if (pAttr(&l2_bytes, 38 /* L2_CACHE_SIZE */, matched) == 0 && l2_bytes > 0) {
+        caps.l2_cache_bytes = static_cast<uint32_t>(l2_bytes);
+    }
 #else
     (void)caps;
 #endif
@@ -198,6 +205,7 @@ inline SmDeviceCapabilities probe_vk_physical_device(
     caps.api_version = base_props.apiVersion;
     caps.driver_version = base_props.driverVersion;
     caps.raw_device_name = base_props.deviceName;
+    caps.max_compute_shared_mem = base_props.limits.maxComputeSharedMemorySize;
     caps.vendor_class = sm_classify_vendor(caps.vendor_id, caps.raw_device_name);
     caps.is_sw_icd = sm_detect_sw_icd(
         caps.raw_device_name, icd_hint, base_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU);

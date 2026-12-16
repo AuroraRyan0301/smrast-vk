@@ -2840,13 +2840,20 @@ bool sm_hopper_init(SmDevice* dev) {
     auto& H = dev->hopper;
 
     const SmConfig& cfg = sm_config();
-    if (cfg.hopper_ptx == "0") {
+    if (cfg.hopper_ptx == "0" || (dev->pd && dev->pd->caps.cc_major > 0u && !dev->pd->profile.enable_hopper_ptx)) {
         return false;
     }
     if (!dev->has_bda || !dev->fn.CreateCuModuleNVX || !dev->fn.CreateCuFunctionNVX || !dev->fn.CmdCuLaunchKernelNVX) {
         return false;
     }
 
+    if (dev->pd) {
+        const SmDeviceCapabilities& caps = dev->pd->caps;
+        if (caps.cc_major > 0u) { H.cc_major = caps.cc_major; H.cc_minor = caps.cc_minor; }
+        if (caps.sm_count > 0u) H.sm_count = caps.sm_count;
+        if (caps.max_smem_optin > 0u) H.max_smem_optin = caps.max_smem_optin;
+        if (caps.l2_cache_bytes > 0u) H.l2_cache_bytes = caps.l2_cache_bytes;
+    }
     probe_libcuda_hopper(dev, H);
     // Require Hopper sm_90+ (fail closed when CC could not be matched, unless explicit SMRAST_HOPPER_PTX=1)
     if ((H.cc_major == 0 || H.cc_major < 9) && cfg.hopper_ptx != "1") {
@@ -2863,11 +2870,8 @@ bool sm_hopper_init(SmDevice* dev) {
     if (cfg.hopper_no_hiz)   H.use_hiz_redux   = false;
     if (cfg.hopper_no_depth) H.use_depth_only  = false;
     if (cfg.hopper_no_fine)  H.use_dpx_fine    = false;
-    if (cfg.hopper_no_uber)  H.use_uber_kernel = false;
     if (cfg.hopper_no_copy)  H.use_tma_copy    = false;
-    // On Blackwell+ (cc >= 10), spin-wait multi-CTA grid barriers tuned for sm_90a occupancy can deadlock
-    // under desktop preemption / different SMEM-reg limits; disable uber grid-barrier by default on cc >= 10.
-    if (H.cc_major >= 10u && !cfg.hopper_uber_present) H.use_uber_kernel = false;
+    H.use_uber_kernel = (dev->pd != nullptr) && dev->pd->profile.hopper_use_uber_kernel;
 
     // 1. Bind 4 KB PURE DEVICE_LOCAL GPU-resident sync buffer (BDA) for L2-cached atomics & sense-reversing Grid Barrier!
     //    CRITICAL: Must NEVER use HOST_VISIBLE|HOST_COHERENT BAR1 memory (82x slower on GPU atomics: 27 us vs 2,234 us!).
@@ -3547,7 +3551,7 @@ bool sm_hopper_compile_ptx_module(SmDevice* dev, const char* name, const char* r
     const bool kNoHopperL2 = sm_config().no_hopper_l2;
     const bool has_l2_tok = (strstr(raw_ptx, "/*L2_INIT*/") != nullptr);
     // Keep .target sm_90a on Hopper (cc 9.x); rewrite to forward-compatible .target sm_90 on Blackwell+ (cc >= 10.x)!
-    const bool portable_sm90 = (dev->hopper.cc_major >= 10u);
+    const bool portable_sm90 = (dev->pd != nullptr) && dev->pd->profile.hopper_portable_sm90;
     auto try_once = [&](const char* ptx, bool log_err) -> bool {
         VkCuModuleCreateInfoNVX mci{VK_STRUCTURE_TYPE_CU_MODULE_CREATE_INFO_NVX, nullptr, strlen(ptx) + 1, ptx};
         VkResult r = dev->fn.CreateCuModuleNVX(dev->real_dev, &mci, nullptr, out_mod);

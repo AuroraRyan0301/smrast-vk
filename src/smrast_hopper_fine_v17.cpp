@@ -3730,7 +3730,7 @@ bool sm_hopper_try_fine_v17(SmCommandBuffer* scb,
     // N16: hopper_dpx_fine_v17 targets Hopper sm_90a persistent work-stealing; on Blackwell+ (cc >= 10)
     // indirect draws with empty/sparse tiles can hang inside the sm_90a fine_v17 loop, so route
     // non-Hopper GPUs to sm_hopper_try_fine / portable Vulkan compute fine unless explicitly forced.
-    if (kNoFineV17 || (!kForceFineV17 && H.cc_major != 9u) || !H.ready || !H.fn_dpx_fine_v17 || !H.use_dpx_fine) return false;
+    if (kNoFineV17 || (!kForceFineV17 && !dev->pd->profile.hopper_use_fine_v17) || !H.ready || !H.fn_dpx_fine_v17 || !H.use_dpx_fine) return false;
     if ((flags & 0x30000000u) != 0u) return false; // MSAA 2x/4x uses portable GLSL
     if ((flags2 & 2u) != 0u) return false; // blend_order uses bpeel or Vulkan peel
     if (((flags2 >> 8u) & 7u) != 0u) return false; // hdr_sel != 0
@@ -3755,7 +3755,7 @@ bool sm_hopper_try_fine_v17(SmCommandBuffer* scb,
     const int kFineMultEnv17 = sm_config().hopper_fine_cta_mult;
     const int kOvfMultEnv17 = (sm_config().hopper_ovf_cta_mult >= 1) ? sm_config().hopper_ovf_cta_mult : 1;
     const bool is_ovf_cont = (flags2 & 0x00080000u) != 0u;
-    uint32_t mult = (kFineMultEnv17 >= 0) ? (uint32_t)kFineMultEnv17 : ((H.cc_major == 9u) ? 4u : 0u);
+    uint32_t mult = (kFineMultEnv17 >= 0) ? (uint32_t)kFineMultEnv17 : dev->pd->profile.hopper_fine_mult;
     uint32_t cap = is_ovf_cont
         ? std::max(1u, H.sm_count * (uint32_t)kOvfMultEnv17)
         : ((mult > 0u) ? std::max(launch_wgs, H.sm_count * mult) : std::max(1u, launch_wgs));
@@ -3822,7 +3822,7 @@ bool sm_hopper_try_fine_bpeel(SmCommandBuffer* scb,
     const int kFineMultEnv17 = sm_config().hopper_fine_cta_mult;
     const int kOvfMultEnv17 = (sm_config().hopper_ovf_cta_mult >= 1) ? sm_config().hopper_ovf_cta_mult : 1;
     const bool is_ovf_cont = (flags2 & 0x00080000u) != 0u;
-    uint32_t mult = (kFineMultEnv17 >= 0) ? (uint32_t)kFineMultEnv17 : ((H.cc_major == 9u) ? 4u : 0u);
+    uint32_t mult = (kFineMultEnv17 >= 0) ? (uint32_t)kFineMultEnv17 : dev->pd->profile.hopper_fine_mult;
     uint32_t cap = is_ovf_cont
         ? std::max(1u, H.sm_count * (uint32_t)kOvfMultEnv17)
         : ((mult > 0u) ? std::max(launch_wgs, H.sm_count * mult) : std::max(1u, launch_wgs));
