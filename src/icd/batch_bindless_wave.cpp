@@ -728,7 +728,7 @@ void sm_wave_emit_one_bin(SmCommandBuffer* scb, const SmWaveRtJob& J, size_t wav
                         J.dbias_const, J.dbias_slope, J.dbias_clamp, J.line_width,
                         J.meta_base, J.K, eff_b_fl2 & ~0x30000000u, J.d0_min_db, J.d0_max_db, J.cap_tiles };
         dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                J.use_mega_idx_reuse ? dev->rast.bin_bda_pipe : dev->rast.bin_pipe);
+                                sm_select_bin_pipe(dev->rast, J.use_mega_idx_reuse, J.b_fl, eff_b_fl2));
         dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.bin_pl, 0, 1, &J.bin_ds, 0, nullptr);
         dev->fn.CmdPushConstants(scb->real_cb, dev->rast.bin_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bpc), &bpc);
         if (J.is_indirect) dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, (VkDeviceSize)SM_DC_MEGA_BIN_IND * 4u);

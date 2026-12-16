@@ -685,7 +685,7 @@ void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmDrawBatc
                                 d0.dbias_const, d0.dbias_slope, d0.dbias_clamp, d0.line_width,
                                 meta_base, K, b_fl2, d0.min_db, d0.max_db, cap_tiles };
                 dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                        use_mega_idx_reuse ? dev->rast.bin_bda_pipe : dev->rast.bin_pipe);
+                                        sm_select_bin_pipe(dev->rast, use_mega_idx_reuse, b_fl, b_fl2));
                 dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.bin_pl, 0, 1, &B0.bin_ds, 0, nullptr);
                 dev->fn.CmdPushConstants(scb->real_cb, dev->rast.bin_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bpc), &bpc);
                 if (any_ind) dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, (VkDeviceSize)SM_DC_MEGA_BIN_IND * 4u);

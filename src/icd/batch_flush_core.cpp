@@ -589,7 +589,7 @@ void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
                             d0.dbias_const, d0.dbias_slope, d0.dbias_clamp, d0.line_width,
                             meta_base, K, b_fl2 | 33554432u, d0.min_db, d0.max_db, cap_tiles };
             dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                    use_mega_idx_reuse ? dev->rast.bin_bda_pipe : dev->rast.bin_pipe);
+                                    sm_select_bin_pipe(dev->rast, use_mega_idx_reuse, b_fl, b_fl2 | 33554432u));
             dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.bin_pl, 0, 1, &B.bin_ds, 0, nullptr);
             dev->fn.CmdPushConstants(scb->real_cb, dev->rast.bin_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bpc), &bpc);
             uint32_t bin_wgs = std::min<uint32_t>(max_pers_wgs * 2u, std::max<uint32_t>(1u, (B.accum_tris + 63u) / 64u));
@@ -661,7 +661,7 @@ void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
             m_bin_direct_depth = (m_hopper_bin_ok && (b_fl2 & 0x10000000u) != 0u);
             if (!m_hopper_bin_ok) {
                 dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                        use_mega_idx_reuse ? dev->rast.bin_bda_pipe : dev->rast.bin_pipe);
+                                        sm_select_bin_pipe(dev->rast, use_mega_idx_reuse, b_fl, b_fl2));
                 dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.bin_pl, 0, 1, &B.bin_ds, 0, nullptr);
                 SmBinPC bpc = { 0u, B.vert_stride_vec4, B.W, B.H, B.tx, B.ty, b_max_tpt, b_fl,
                                 d0.vp.x, d0.vp.y, d0.vp.width, d0.vp.height, d0.vp.minDepth, d0.vp.maxDepth,
@@ -681,7 +681,7 @@ void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
     } else {
         SmXrayGpuScope _xg_bn(sub_cb, 7, "  -> M.Bin(K=%u)", K);
         dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                use_mega_idx_reuse ? dev->rast.bin_bda_pipe : dev->rast.bin_pipe);
+                                sm_select_bin_pipe(dev->rast, use_mega_idx_reuse, 0u, 0u));
         dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.bin_pl, 0, 1, &B.bin_ds, 0, nullptr);
         for (uint32_t i = 0; i < K; ++i) {
             const auto& d = B.draws[i];

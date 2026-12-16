@@ -52,8 +52,10 @@ struct SmRasterEngine {
 
     VkDescriptorSetLayout bin_dsl = VK_NULL_HANDLE;
     VkPipelineLayout bin_pl = VK_NULL_HANDLE;
-    VkPipeline bin_pipe = VK_NULL_HANDLE;
-    VkPipeline bin_bda_pipe = VK_NULL_HANDLE;
+    VkPipeline bin_pipe = VK_NULL_HANDLE;          // alias of bin_pipes[0] (legacy)
+    VkPipeline bin_bda_pipe = VK_NULL_HANDLE;      // alias of bin_bda_pipes[0] (legacy BDA)
+    VkPipeline bin_pipes[4] = {};                  // SM_BIN_MODE: 0=legacy, 1=mega_uni, 2=mega_het, 3=fused_quad
+    VkPipeline bin_bda_pipes[4] = {};
     VkPipeline prim_bin_pipe = VK_NULL_HANDLE;
 
     VkDescriptorSetLayout idx_scan_dsl = VK_NULL_HANDLE;
@@ -259,3 +261,9 @@ struct SmRasterEngine {
     std::vector<std::pair<VkBuffer, VkDeviceMemory>> retired_bufs;
 };
 
+
+inline VkPipeline sm_select_bin_pipe(const SmRasterEngine& R, bool use_bda, uint32_t flags, uint32_t flags2) {
+    const uint32_t mode = (flags2 & 32768u) ? ((flags2 & 65536u) ? 1u : 2u) : ((flags & 131072u) ? 3u : 0u);
+    VkPipeline p = (use_bda && R.bin_bda_pipes[mode]) ? R.bin_bda_pipes[mode] : R.bin_pipes[mode];
+    return p ? p : (use_bda && R.bin_bda_pipe ? R.bin_bda_pipe : R.bin_pipe);
+}

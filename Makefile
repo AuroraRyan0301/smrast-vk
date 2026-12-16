@@ -6,6 +6,7 @@ LIB_CXXFLAGS := -O3 -std=c++17 -fPIC -Wall -Wextra -Wno-missing-field-initialize
 SHADERC_LIB ?= -lshaderc
 LDFLAGS := -shared -Wl,--no-undefined -ldl -lspirv-cross-c-shared $(SHADERC_LIB) -lxcb -lxcb-shm -lX11 -lXext -lpthread
 GLSLANG := glslangValidator
+SPIRV_OPT := $(shell command -v spirv-opt 2>/dev/null)
 
 BUILD_DIR := build
 TARGET := $(BUILD_DIR)/libvulkan_smrast.so
@@ -139,8 +140,15 @@ $(BUILD_DIR)/smrast_smas02_bench: tools/smrast_smas02_bench.cpp $(LIB_TAP) inclu
 $(BUILD_DIR)/smrast_bin_bda.comp.spv: shaders/smrast_bin.comp | $(BUILD_DIR)
 	$(GLSLANG) --target-env vulkan1.3 -DSMRAST_USE_BDA=1 -V $< -o $@
 
+$(BUILD_DIR)/smrast_bin.comp.spv: shaders/smrast_bin.comp | $(BUILD_DIR)
+	$(GLSLANG) --target-env vulkan1.3 -V $< -o $@
+
+$(BUILD_DIR)/smrast_occ_fine.comp.spv: shaders/smrast_occ_fine.comp | $(BUILD_DIR)
+	$(GLSLANG) --target-env vulkan1.3 -V $< -o $@
+
 $(BUILD_DIR)/%.comp.spv: shaders/%.comp | $(BUILD_DIR)
 	$(GLSLANG) --target-env vulkan1.3 -V $< -o $@
+	@if [ -n "$(SPIRV_OPT)" ]; then $(SPIRV_OPT) -O $@ -o $@; fi
 
 bench: $(BUILD_DIR)/smrast_stress_bench $(BUILD_DIR)/test_vk13_game_features $(BUILD_DIR)/test_v04_features $(BUILD_DIR)/test_v05_features $(BUILD_DIR)/test_v06_features $(BUILD_DIR)/test_v07_features $(BUILD_DIR)/test_v08_features $(BUILD_DIR)/test_v09_features $(BUILD_DIR)/test_v10_features $(BUILD_DIR)/test_v11_features $(BUILD_DIR)/test_v12_features $(BUILD_DIR)/test_v13_features $(BUILD_DIR)/test_v14_features $(BUILD_DIR)/test_v14_correctness_and_portability $(BUILD_DIR)/test_v15_features $(BUILD_DIR)/test_v16_features $(BUILD_DIR)/test_hopper_cuda $(BUILD_DIR)/test_audit_hardening $(BUILD_DIR)/test_lossless_diff $(BUILD_DIR)/test_rt_sw $(BUILD_DIR)/test_dx12_perf $(BUILD_DIR)/test_bucket_a $(BUILD_DIR)/test_hw_vs_sw_conformance
 

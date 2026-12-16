@@ -757,10 +757,13 @@ void sm_dump_pipe_stats(SmDevice* dev, VkPipeline pipe, const char* tag, uint32_
     if (pfnProps(dev->real_dev, &pinfo, &ecnt, nullptr) != VK_SUCCESS || ecnt == 0) return;
     std::vector<VkPipelineExecutablePropertiesKHR> eprops(ecnt, {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR});
     if (pfnProps(dev->real_dev, &pinfo, &ecnt, eprops.data()) != VK_SUCCESS) return;
-    const uint64_t max_warps = (dev->pd && dev->pd->props.deviceName[0] &&
-        (strstr(dev->pd->props.deviceName, "H100") || strstr(dev->pd->props.deviceName, "H20") ||
-         strstr(dev->pd->props.deviceName, "6000") || strstr(dev->pd->props.deviceName, "5090") ||
-         strstr(dev->pd->props.deviceName, "B200"))) ? 64ull : 48ull;
+    uint64_t max_warps = 48ull;
+    if (dev->pd && dev->pd->caps.vendor_id == 0x10DEu && dev->pd->caps.cc_major > 0u) {
+        const uint32_t cc = dev->pd->caps.cc_major * 10u + dev->pd->caps.cc_minor;
+        if (cc == 75u) max_warps = 32ull;
+        else if (cc == 70u || cc == 80u || cc == 90u || cc == 100u) max_warps = 64ull;
+        else max_warps = 48ull; // cc 8.6/8.9/12.0 (Ampere RTX, Ada, Blackwell RTX 5090/PRO 5000/6000D)
+    }
     for (uint32_t e = 0; e < ecnt; ++e) {
         VkPipelineExecutableInfoKHR einfo{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR, nullptr, pipe, e};
         uint32_t scnt = 0;

@@ -28,6 +28,8 @@ uint sm_read_bda_idx(SmIdxBdaU32 ptr, uint byte_off, uint elem, uint itype) {
 #endif
 
 layout(local_size_x = 64) in;
+// 0 = legacy single-draw, 1 = mega-bin uniform state, 2 = mega-bin heterogeneous state, 3 = fused quad
+layout(constant_id = 0) const uint SM_BIN_MODE = 0u;
 
 struct TriSetup {
     vec4 v0;     // sx, sy, ndc_z, inv_w
@@ -105,18 +107,37 @@ shared uint  s_mega_chunk;
 shared uint  s_bin_lo;
 shared uint  s_bin_same;
 shared uint  s_clip_id[2][16][64]; // per-lane Sutherland-Hodgman vertex-ID ping-pong (eliminates lmem spill; no barrier needed)
+shared uint  s_clip_st[3][64];     // [0]=gtid, [1]=tri_local, [2]=(n_poly<<2)|(cur_b<<1)|small_coop
 
-// Active per-draw parameters (loaded from push constants in legacy mode OR SmMegaDrawMeta in Persistent Mega-Bin mode!)
-uint  g_flags, g_flags2, g_draw_id12;
+// Compact per-draw state (avoids holding 17+ state VGPRs and 9 BDA index VGPRs live across clip/process_tri!)
+uint  g_draw_id12 = 0u;
+uint  g_meta_off = 0u;
 uint  g_layer_yoff = 0u;
-float g_vp_x, g_vp_y, g_vp_w, g_vp_h, g_vp_min_d, g_vp_max_d;
-int   g_sc_x0, g_sc_y0, g_sc_x1, g_sc_y1;
-float g_dbias_const, g_dbias_slope, g_dbias_clamp, g_min_db, g_max_db;
-#ifdef SMRAST_USE_BDA
-bool  g_idx_reuse = false;
-uint  g_idx_bda_lo = 0u, g_idx_bda_hi = 0u, g_idx_byte_off = 0u, g_idx_first = 0u, g_idx_type = 0u, g_idx_min = 0u, g_idx_max_elem = 0u;
-bool  g_idx_prestart = false;
-#endif
+bool  g_clear_prestart = false;
+uint  g_flags_val()       { return (SM_BIN_MODE == 2u) ? mega_meta_raw[g_meta_off + 6u] : pc.flags; }
+uint  g_flags2_val() {
+    if (SM_BIN_MODE == 2u) return mega_meta_raw[g_meta_off + 7u] | (pc.flags2 & 16777216u);
+    if (SM_BIN_MODE == 1u) {
+        uint u = pc.flags2 & ~(98304u | 8192u | 4194304u | 33554432u | 0x80000000u);
+        return g_clear_prestart ? (u & ~2u) : u;
+    }
+    return pc.flags2;
+}
+float g_vp_x_val()        { return (SM_BIN_MODE == 2u) ? uintBitsToFloat(mega_meta_raw[g_meta_off + 8u])  : pc.vp_x; }
+float g_vp_y_val()        { return (SM_BIN_MODE == 2u) ? uintBitsToFloat(mega_meta_raw[g_meta_off + 9u])  : pc.vp_y; }
+float g_vp_w_val()        { return (SM_BIN_MODE == 2u) ? uintBitsToFloat(mega_meta_raw[g_meta_off + 10u]) : pc.vp_w; }
+float g_vp_h_val()        { return (SM_BIN_MODE == 2u) ? uintBitsToFloat(mega_meta_raw[g_meta_off + 11u]) : pc.vp_h; }
+float g_vp_min_d_val()    { return (SM_BIN_MODE == 2u) ? uintBitsToFloat(mega_meta_raw[g_meta_off + 12u]) : pc.vp_min_d; }
+float g_vp_max_d_val()    { return (SM_BIN_MODE == 2u) ? uintBitsToFloat(mega_meta_raw[g_meta_off + 13u]) : pc.vp_max_d; }
+int   g_sc_x0_val()       { return (SM_BIN_MODE == 2u) ? int(mega_meta_raw[g_meta_off + 14u])             : pc.sc_x0; }
+int   g_sc_y0_val()       { return (SM_BIN_MODE == 2u) ? int(mega_meta_raw[g_meta_off + 15u])             : pc.sc_y0; }
+int   g_sc_x1_val()       { return (SM_BIN_MODE == 2u) ? int(mega_meta_raw[g_meta_off + 16u])             : pc.sc_x1; }
+int   g_sc_y1_val()       { return (SM_BIN_MODE == 2u) ? int(mega_meta_raw[g_meta_off + 17u])             : pc.sc_y1; }
+float g_dbias_const_val() { return (SM_BIN_MODE == 2u) ? uintBitsToFloat(mega_meta_raw[g_meta_off + 18u]) : pc.depth_bias_const; }
+float g_dbias_slope_val() { return (SM_BIN_MODE == 2u) ? uintBitsToFloat(mega_meta_raw[g_meta_off + 19u]) : pc.depth_bias_slope; }
+float g_dbias_clamp_val() { return (SM_BIN_MODE == 2u) ? uintBitsToFloat(mega_meta_raw[g_meta_off + 20u]) : pc.depth_bias_clamp; }
+float g_min_db_val()      { return (SM_BIN_MODE == 2u) ? uintBitsToFloat(mega_meta_raw[g_meta_off + 21u]) : pc.min_db; }
+float g_max_db_val()      { return (SM_BIN_MODE == 2u) ? uintBitsToFloat(mega_meta_raw[g_meta_off + 22u]) : pc.max_db; }
 
 float quant_depth(float z, uint dq) {
     if (dq == 0u) return z;
@@ -124,7 +145,7 @@ float quant_depth(float z, uint dq) {
 }
 
 bool depth_pass(float d, float ref_d, uint op) {
-    uint dq = (g_flags2 >> 22u) & 3u;
+    uint dq = (g_flags2_val() >> 22u) & 3u;
     if (dq != 0u) { d = quant_depth(d, dq); ref_d = quant_depth(ref_d, dq); }
     if (op == 0u) return false;
     if (op == 1u) return d <  ref_d;
@@ -136,8 +157,7 @@ bool depth_pass(float d, float ref_d, uint op) {
     return true;
 }
 
-bool hiz_tile_pass(float tri_min_z, float tri_max_z, vec2 hz, uint dop) {
-    uint dq = (g_flags2 >> 22u) & 3u;
+bool hiz_tile_pass(float tri_min_z, float tri_max_z, vec2 hz, uint dop, uint dq) {
     if (dq != 0u && hz.x <= hz.y) {
         tri_min_z = quant_depth(tri_min_z, dq); tri_max_z = quant_depth(tri_max_z, dq);
         hz = vec2(quant_depth(hz.x, dq), quant_depth(hz.y, dq));
@@ -332,7 +352,7 @@ void emit_interp_vert(uint dst_idx, uint ia, uint ib, float t) {
     }
     if (pc.vert_stride_vec4 >= 16u) {
         clip_verts[base_d + 15u].y = clip_verts[base_a + 15u].y;
-        if ((g_flags2 & 131072u) != 0u) clip_verts[base_d + 15u].z = clip_verts[base_a + 15u].z;
+        if ((g_flags2_val() & 131072u) != 0u) clip_verts[base_d + 15u].z = clip_verts[base_a + 15u].z;
     }
 }
 
@@ -341,7 +361,7 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
     if (any(isnan(c0)) || any(isnan(c1)) || any(isnan(c2)) ||
         any(isinf(c0)) || any(isinf(c1)) || any(isinf(c2))) return;
 
-    bool depth_clamp = (g_flags & 2048u) != 0u;
+    bool depth_clamp = (g_flags_val() & 2048u) != 0u;
     if ((c0.x < -c0.w && c1.x < -c1.w && c2.x < -c2.w) ||
         (c0.x >  c0.w && c1.x >  c1.w && c2.x >  c2.w) ||
         (c0.y < -c0.w && c1.y < -c1.w && c2.y < -c2.w) ||
@@ -353,14 +373,14 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
     precise float invw1 = sm_rcp_rn(c1.w);
     precise float invw2 = sm_rcp_rn(c2.w);
 
-    float sub_snap  = ((g_flags & 0x10000000u) != 0u) ? 128.0 : 256.0;
-    float sub_isnap = ((g_flags & 0x10000000u) != 0u) ? 0.0078125 : 0.00390625;
-    precise float s0x = roundEven(fma(fma(c0.x * invw0, 0.5, 0.5), g_vp_w, g_vp_x) * sub_snap) * sub_isnap;
-    precise float s0y = roundEven(fma(fma(c0.y * invw0, 0.5, 0.5), g_vp_h, g_vp_y) * sub_snap) * sub_isnap;
-    precise float s1x = roundEven(fma(fma(c1.x * invw1, 0.5, 0.5), g_vp_w, g_vp_x) * sub_snap) * sub_isnap;
-    precise float s1y = roundEven(fma(fma(c1.y * invw1, 0.5, 0.5), g_vp_h, g_vp_y) * sub_snap) * sub_isnap;
-    precise float s2x = roundEven(fma(fma(c2.x * invw2, 0.5, 0.5), g_vp_w, g_vp_x) * sub_snap) * sub_isnap;
-    precise float s2y = roundEven(fma(fma(c2.y * invw2, 0.5, 0.5), g_vp_h, g_vp_y) * sub_snap) * sub_isnap;
+    float sub_snap  = ((g_flags_val() & 0x10000000u) != 0u) ? 128.0 : 256.0;
+    float sub_isnap = ((g_flags_val() & 0x10000000u) != 0u) ? 0.0078125 : 0.00390625;
+    precise float s0x = roundEven(fma(fma(c0.x * invw0, 0.5, 0.5), g_vp_w_val(), g_vp_x_val()) * sub_snap) * sub_isnap;
+    precise float s0y = roundEven(fma(fma(c0.y * invw0, 0.5, 0.5), g_vp_h_val(), g_vp_y_val()) * sub_snap) * sub_isnap;
+    precise float s1x = roundEven(fma(fma(c1.x * invw1, 0.5, 0.5), g_vp_w_val(), g_vp_x_val()) * sub_snap) * sub_isnap;
+    precise float s1y = roundEven(fma(fma(c1.y * invw1, 0.5, 0.5), g_vp_h_val(), g_vp_y_val()) * sub_snap) * sub_isnap;
+    precise float s2x = roundEven(fma(fma(c2.x * invw2, 0.5, 0.5), g_vp_w_val(), g_vp_x_val()) * sub_snap) * sub_isnap;
+    precise float s2y = roundEven(fma(fma(c2.y * invw2, 0.5, 0.5), g_vp_h_val(), g_vp_y_val()) * sub_snap) * sub_isnap;
     if (g_layer_yoff != 0u) {
         float _lyf = float(g_layer_yoff);
         s0y += _lyf; s1y += _lyf; s2y += _lyf;
@@ -373,20 +393,20 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
     precise float area  = fma(a_dx1, a_dy2, -a_cd) + fma(-a_dy1, a_dx2, a_cd);
     if (!(abs(area) >= 1e-6)) return;
 
-    bool front_cw = (g_flags & 4u) != 0u;
+    bool front_cw = (g_flags_val() & 4u) != 0u;
     bool is_front = front_cw ? (area > 0.0) : (area < 0.0);
-    bool cull_back  = (g_flags & 1u) != 0u;
-    bool cull_front = (g_flags & 2u) != 0u;
+    bool cull_back  = (g_flags_val() & 1u) != 0u;
+    bool cull_front = (g_flags_val() & 2u) != 0u;
     if ((cull_back && !is_front) || (cull_front && is_front)) return;
 
-    if ((g_flags2 & 131072u) != 0u && pc.vert_stride_vec4 >= 16u) {
+    if ((g_flags2_val() & 131072u) != 0u && pc.vert_stride_vec4 >= 16u) {
         prim_id = uint(floatBitsToInt(clip_verts[i0 * pc.vert_stride_vec4 + 15u].z));
     }
 
-    precise float z_span = g_vp_max_d - g_vp_min_d;
-    precise float z0 = fma(c0.z * invw0, z_span, g_vp_min_d);
-    precise float z1 = fma(c1.z * invw1, z_span, g_vp_min_d);
-    precise float z2 = fma(c2.z * invw2, z_span, g_vp_min_d);
+    precise float z_span = g_vp_max_d_val() - g_vp_min_d_val();
+    precise float z0 = fma(c0.z * invw0, z_span, g_vp_min_d_val());
+    precise float z1 = fma(c1.z * invw1, z_span, g_vp_min_d_val());
+    precise float z2 = fma(c2.z * invw2, z_span, g_vp_min_d_val());
 
     if (area < 0.0) {
         vec2 ts = s1; s1 = s2; s2 = ts;
@@ -396,57 +416,57 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
         area = -area;
     }
 
-    bool is_msaa4 = (g_flags & 0x10000000u) != 0u;
-    bool is_msaa2 = is_msaa4 && ((g_flags & 0x20000000u) != 0u);
+    bool is_msaa4 = (g_flags_val() & 0x10000000u) != 0u;
+    bool is_msaa2 = is_msaa4 && ((g_flags_val() & 0x20000000u) != 0u);
     float bb_min_off = is_msaa2 ? 0.5 : (is_msaa4 ? 0.75 : 0.5);
     float bb_max_off = is_msaa2 ? 0.5 : (is_msaa4 ? 0.25 : 0.5);
-    int _sc_y0 = g_sc_y0 + int(g_layer_yoff);
-    int _sc_y1 = g_sc_y1 + int(g_layer_yoff);
-    int minx = max(0, max(g_sc_x0, int(ceil(clamp(min(s0.x, min(s1.x, s2.x)), -16384.0, 32768.0) - bb_min_off))));
+    int _sc_y0 = g_sc_y0_val() + int(g_layer_yoff);
+    int _sc_y1 = g_sc_y1_val() + int(g_layer_yoff);
+    int minx = max(0, max(g_sc_x0_val(), int(ceil(clamp(min(s0.x, min(s1.x, s2.x)), -16384.0, 32768.0) - bb_min_off))));
     int miny = max(0, max(_sc_y0, int(ceil(clamp(min(s0.y, min(s1.y, s2.y)), -16384.0, 32768.0) - bb_min_off))));
-    int maxx = min(int(pc.width)  - 1, min(g_sc_x1 - 1, int(floor(clamp(max(s0.x, max(s1.x, s2.x)), -16384.0, 32768.0) - bb_max_off))));
+    int maxx = min(int(pc.width)  - 1, min(g_sc_x1_val() - 1, int(floor(clamp(max(s0.x, max(s1.x, s2.x)), -16384.0, 32768.0) - bb_max_off))));
     int maxy = min(int(pc.height) - 1, min(_sc_y1 - 1, int(floor(clamp(max(s0.y, max(s1.y, s2.y)), -16384.0, 32768.0) - bb_max_off))));
-    uint cons_pad = (g_flags2 >> 27u) & 3u;
+    uint cons_pad = (g_flags2_val() >> 27u) & 3u;
     if (cons_pad > 0u) {
         int cp = int(cons_pad) * (is_msaa4 ? 2 : 1);
-        minx = max(0, max(g_sc_x0, int(floor(clamp(min(s0.x, min(s1.x, s2.x)), -16384.0, 32768.0))) - cp));
+        minx = max(0, max(g_sc_x0_val(), int(floor(clamp(min(s0.x, min(s1.x, s2.x)), -16384.0, 32768.0))) - cp));
         miny = max(0, max(_sc_y0, int(floor(clamp(min(s0.y, min(s1.y, s2.y)), -16384.0, 32768.0))) - cp));
-        maxx = min(int(pc.width)  - 1, min(g_sc_x1 - 1, int(ceil(clamp(max(s0.x, max(s1.x, s2.x)), -16384.0, 32768.0))) + cp));
+        maxx = min(int(pc.width)  - 1, min(g_sc_x1_val() - 1, int(ceil(clamp(max(s0.x, max(s1.x, s2.x)), -16384.0, 32768.0))) + cp));
         maxy = min(int(pc.height) - 1, min(_sc_y1 - 1, int(ceil(clamp(max(s0.y, max(s1.y, s2.y)), -16384.0, 32768.0))) + cp));
     }
     if (minx > maxx || miny > maxy) return;
     if (is_msaa2) {
         // 2x MSAA maps sample 0 -> (0.75,0.75) and sample 1 -> (0.25,0.25) inside each 2x2 pixel block,
         // so snap bbox outward to full 2x2 pixel boundaries before tile binning & s_bbox/s_sub culling.
-        minx = max(0, max(g_sc_x0, minx & ~1));
+        minx = max(0, max(g_sc_x0_val(), minx & ~1));
         miny = max(0, max(_sc_y0, miny & ~1));
-        maxx = min(int(pc.width)  - 1, min(g_sc_x1 - 1, maxx | 1));
+        maxx = min(int(pc.width)  - 1, min(g_sc_x1_val() - 1, maxx | 1));
         maxy = min(int(pc.height) - 1, min(_sc_y1 - 1, maxy | 1));
         if (minx > maxx || miny > maxy) return;
     }
 
     precise float inv_area = sm_rcp_rn(area);
 
-    if ((g_flags & 4096u) != 0u) {
+    if ((g_flags_val() & 4096u) != 0u) {
         float dzdx = (-(s2.y - s1.y) * z0 - (s0.y - s2.y) * z1 - (s1.y - s0.y) * z2) * inv_area;
         float dzdy = ( (s2.x - s1.x) * z0 + (s0.x - s2.x) * z1 + (s1.x - s0.x) * z2) * inv_area;
         float max_slope = max(abs(dzdx), abs(dzdy));
         float db_r = 5.9604645e-8; // 2^-24 (D24_UNORM / FORCE_UNORM D32F)
-        if ((g_flags & 1572864u) == 1572864u) {
+        if ((g_flags_val() & 1572864u) == 1572864u) {
             db_r = 1.0; // VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT
-        } else if ((g_flags & 524288u) != 0u) {
+        } else if ((g_flags_val() & 524288u) != 0u) {
             // Vulkan §25.8.3 D32_SFLOAT: r = 2^(max_exp(|z0|,|z1|,|z2|) - 23)
             float mz = max(abs(z0), max(abs(z1), abs(z2)));
             uint eb = (floatBitsToUint(mz) >> 23u) & 0xFFu;
             if (eb > 23u)      db_r = uintBitsToFloat((eb - 23u) << 23u);
             else if (eb >= 1u) db_r = uintBitsToFloat(1u << (eb - 1u));
             else               db_r = uintBitsToFloat(1u);
-        } else if ((g_flags & 1048576u) != 0u) {
+        } else if ((g_flags_val() & 1048576u) != 0u) {
             db_r = 1.52587890625e-5; // 2^-16 (D16_UNORM)
         }
-        float bias = g_dbias_const * db_r + g_dbias_slope * max_slope;
-        if (g_dbias_clamp > 0.0) bias = min(bias, g_dbias_clamp);
-        else if (g_dbias_clamp < 0.0) bias = max(bias, g_dbias_clamp);
+        float bias = g_dbias_const_val() * db_r + g_dbias_slope_val() * max_slope;
+        if (g_dbias_clamp_val() > 0.0) bias = min(bias, g_dbias_clamp_val());
+        else if (g_dbias_clamp_val() < 0.0) bias = max(bias, g_dbias_clamp_val());
         z0 += bias; z1 += bias; z2 += bias;
     }
 
@@ -456,13 +476,13 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
     uint ty1 = min(pc.tiles_y - 1u, uint(maxy) >> 4u);
     if (pc.tiles_x == 0u || pc.tiles_y == 0u || tx0 > tx1 || ty0 > ty1) return;
 
-    bool late_z    = (g_flags2 & 4096u) != 0u;
-    bool dtest     = ((g_flags & 8u) != 0u) && !late_z;
-    uint dop       = (g_flags >> 4u) & 7u;
-    bool use_hiz   = ((g_flags & 8192u) != 0u) && !late_z;
-    bool direct_2d = (g_flags & 32768u) != 0u;
-    bool peel_mode = (g_flags2 & 4u) != 0u;
-    bool db_en     = (g_flags2 & 2048u) != 0u;
+    bool late_z    = (g_flags2_val() & 4096u) != 0u;
+    bool dtest     = ((g_flags_val() & 8u) != 0u) && !late_z;
+    uint dop       = (g_flags_val() >> 4u) & 7u;
+    bool use_hiz   = ((g_flags_val() & 8192u) != 0u) && !late_z;
+    bool direct_2d = (g_flags_val() & 32768u) != 0u;
+    bool peel_mode = (g_flags2_val() & 4u) != 0u;
+    bool db_en     = (g_flags2_val() & 2048u) != 0u;
     float tri_min_z = clamp(min(z0, min(z1, z2)), 0.0, 1.0);
     float tri_max_z = clamp(max(z0, max(z1, z2)), 0.0, 1.0);
 
@@ -481,7 +501,7 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
     // v1.5 Precomputed-Edge Fused Quad FS Fast-Path (bit 17 = 131072u):
     //   1 single Bin WG computes clipped TriSetup[0..15] + canonical edges [17..32] + full-screen cover flag [16]
     //   so all 8,160 FS WGs run with ZERO barriers, ZERO shared memory, and ZERO sm_make_edge branches!
-    if ((g_flags & 131072u) != 0u) {
+    if (SM_BIN_MODE == 3u && (g_flags_val() & 131072u) != 0u) {
         // Pack painter's order (tid & 0x7Fu) into bits 24..30 so overlapping 2-tri draws obey API draw order!
         ts.idx.w = (ts.idx.w & 0x80FFFFFFu) | ((tid & 0x7Fu) << 24u);
         uint slot = atomicAdd(s_out_n, 1u);
@@ -503,7 +523,7 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
 
     // v0.7 Cooperative Zero-Atomic Small-Triangle Fast-Path (<=8 tris: post-process, skybox, fog, UI, video):
     // Accumulates union tile AABB in shared memory -> all 64 threads fill active_tiles[] in parallel with 0 global atomics!
-    if ((g_flags & 65536u) != 0u) {
+    if ((g_flags_val() & 65536u) != 0u) {
         tris[tid] = ts;
         uint slot = atomicAdd(s_out_n, 1u);
         if (slot < max(128u, min(pc.max_tris_per_tile, 2048u))) tile_bins[slot] = tid;
@@ -524,18 +544,18 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
 
     // v1.6 Fast 1-tile Pre-Bin Hi-Z Early-Reject BEFORE make_edge & TriSetup HBM3 store!
     if (use_hiz && tx0 == tx1 && ty0 == ty1) {
-        if (!hiz_tile_pass(tri_min_z, tri_max_z, tile_hiz[ty0 * pc.tiles_x + tx0], dop)) return;
+        if (!hiz_tile_pass(tri_min_z, tri_max_z, tile_hiz[ty0 * pc.tiles_x + tx0], dop, (g_flags2_val() >> 22u) & 3u)) return;
     }
 
     int bw = maxx - minx + 1;
     int bh = maxy - miny + 1;
-    bool is_direct_dep = !is_msaa4 && (cons_pad == 0u) && ((g_flags2 & 16777216u) != 0u);
+    bool is_direct_dep = !is_msaa4 && (cons_pad == 0u) && ((g_flags2_val() & 16777216u) != 0u);
     bool is_curast = !is_msaa4 && (cons_pad == 0u) && !is_direct_dep && !peel_mode && ((pc.flags2 & 0x80000000u) == 0u) && (bw * bh <= 128);
     if (is_curast && use_hiz && (tx0 != tx1 || ty0 != ty1)) {
         bool any_pass = false;
         for (uint ty = ty0; ty <= ty1 && !any_pass; ++ty) {
             for (uint tx = tx0; tx <= tx1; ++tx) {
-                if (hiz_tile_pass(tri_min_z, tri_max_z, tile_hiz[ty * pc.tiles_x + tx], dop)) {
+                if (hiz_tile_pass(tri_min_z, tri_max_z, tile_hiz[ty * pc.tiles_x + tx], dop, (g_flags2_val() >> 22u) & 3u)) {
                     any_pass = true;
                     break;
                 }
@@ -553,7 +573,6 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
     if (is_direct_dep) {
         bool greater_wins = (dop == 4u || dop == 6u);
         bool tl0 = is_top_left(s2 - s1), tl1 = is_top_left(s0 - s2), tl2 = is_top_left(s1 - s0);
-        precise float dz1 = z1 - z0, dz2 = z2 - z0;
         for (int py = miny; py <= maxy; ++py) {
             float fy = float(py) + 0.5;
             precise float dy0 = fy - e0.y, ry0 = e0.z * dy0, ey0 = fma(e0.z, dy0, -ry0);
@@ -576,7 +595,7 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
                     bool db_ok = true;
                     if (db_en) {
                         float rz = uintBitsToFloat(old_u);
-                        db_ok = (rz >= g_min_db && rz <= g_max_db);
+                        db_ok = (rz >= g_min_db_val() && rz <= g_max_db_val());
                     }
                     if (db_ok) {
                         uint du = floatBitsToUint(d) & 0x7FFFFFFFu;
@@ -617,7 +636,7 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
                 uint pidx = uint(py) * pc.width + uint(px);
                 float cur_depth = uintBitsToFloat(depth_u32[pidx]);
                 if (db_en) {
-                    if (cur_depth < g_min_db || cur_depth > g_max_db) continue;
+                    if (cur_depth < g_min_db_val() || cur_depth > g_max_db_val()) continue;
                 }
                 if (dtest && !depth_pass(d, cur_depth, dop)) continue;
                 uint64_t packed;
@@ -661,7 +680,7 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
             s_big_tid[bslot] = bin_entry;
             s_big_bb[bslot]  = uvec4(tx0, ty0, tx1, ty1);
             s_big_z[bslot]   = vec2(tri_min_z, tri_max_z);
-            s_big_db[bslot]  = vec2(g_min_db, g_max_db);
+            s_big_db[bslot]  = vec2(g_min_db_val(), g_max_db_val());
             return;
         }
     }
@@ -672,14 +691,14 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
         for (uint tx = tx0; tx <= tx1; ++tx) {
             if (!tri_overlaps_tile(e0, e1, e2, tx, ty, tile_pad)) continue;
             uint tile_id = ty * pc.tiles_x + tx;
-            if (use_hiz && !hiz_tile_pass(tri_min_z, tri_max_z, tile_hiz[tile_id], dop)) continue;
+            if (use_hiz && !hiz_tile_pass(tri_min_z, tri_max_z, tile_hiz[tile_id], dop, (g_flags2_val() >> 22u) & 3u)) continue;
             if (!wrote_ts) { tris[tid] = ts; wrote_ts = true; }
             uint slot = atomicAdd(tile_counts[tile_id], 1u);
             if (slot < pc.max_tris_per_tile) {
                 tile_bins[tile_id * pc.max_tris_per_tile + slot] = bin_entry;
                 if (slot == 0u && !direct_2d) mark_tile_active(tile_id);
             } else if (!peel_mode) {
-                rasterize_overflow_tri_in_tile(tid, ts, e0, e1, e2, tx, ty, dtest, dop, db_en, g_min_db, g_max_db);
+                rasterize_overflow_tri_in_tile(tid, ts, e0, e1, e2, tx, ty, dtest, dop, db_en, g_min_db_val(), g_max_db_val());
                 if (!direct_2d) mark_tile_active(tile_id);
             } else {
                 atomicAdd(tile_counts[pc.meta_idx + 7u], 1u);
@@ -701,17 +720,49 @@ float eval_clip_dist(uint pl, uint vid, vec4 p, float GB) {
     return clip_verts[vid * pc.vert_stride_vec4 + slot][ci & 3u];
 }
 
-void run_one_tri(uint tid, uint meta_idx, bool small_coop, uint eff_tpi, uint eff_vpi, uint eff_cv_base, uint eff_ts_base) {
+void run_one_tri(uint tid, uint meta_idx, bool small_coop, uint eff_tpi, uint eff_vpi, uint eff_cv_base, uint eff_ts_base, uint idx_slot_or_none) {
     uint inst_local = tid / max(eff_tpi, 1u);
     uint tri_local  = tid - inst_local * max(eff_tpi, 1u);
     uint vbase      = eff_cv_base + inst_local * eff_vpi;
     uint gtid       = eff_ts_base + tid;
 
-    uint topo = ((g_flags >> 8u) & 7u) | (((g_flags2 >> 18u) & 1u) << 3u);
-    bool last_pv = (g_flags2 & 1u) != 0u;
+    uint topo = ((g_flags_val() >> 8u) & 7u) | (((g_flags2_val() >> 18u) & 1u) << 3u);
+    bool last_pv = (g_flags2_val() & 1u) != 0u;
     uint i0, i1, i2;
 #ifdef SMRAST_USE_BDA
-    if (g_idx_reuse && topo <= 2u) {
+    bool _idx_reuse = false;
+    uint g_idx_bda_lo = 0u, g_idx_bda_hi = 0u, g_idx_byte_off = 0u, g_idx_first = 0u, g_idx_type = 0u, g_idx_min = 0u, g_idx_max_elem = 0u;
+    bool g_idx_prestart = false;
+    if (idx_slot_or_none != 0xFFFFFFFFu && topo <= 2u) {
+        if (SM_BIN_MODE == 1u || SM_BIN_MODE == 2u) {
+            SmIdxBdaU32 mptr = SmIdxBdaU32(packUint2x32(uvec2(disp_cmds[4814u], disp_cmds[4815u])));
+            uint ib = idx_slot_or_none * 8u;
+            uint ifl = mptr.d[ib + 4u];
+            if ((ifl & 16u) != 0u) {
+                _idx_reuse     = true;
+                g_idx_bda_lo   = mptr.d[ib + 0u];
+                g_idx_bda_hi   = mptr.d[ib + 1u];
+                g_idx_byte_off = mptr.d[ib + 2u];
+                g_idx_first    = mptr.d[ib + 3u];
+                g_idx_type     = ifl & 3u;
+                g_idx_prestart = (ifl & 4u) != 0u;
+                g_idx_min      = mptr.d[ib + 5u];
+                g_idx_max_elem = mptr.d[ib + 7u];
+            }
+        } else {
+            _idx_reuse     = true;
+            g_idx_min      = disp_cmds[4808u];
+            g_idx_first    = disp_cmds[4810u];
+            uint tf        = disp_cmds[4811u];
+            g_idx_type     = tf & 3u;
+            g_idx_prestart = (tf & 256u) != 0u;
+            g_idx_bda_lo   = disp_cmds[4812u];
+            g_idx_bda_hi   = disp_cmds[4813u];
+            g_idx_byte_off = disp_cmds[4817u];
+            g_idx_max_elem = 0u;
+        }
+    }
+    if (_idx_reuse) {
         SmIdxBdaU32 iptr = SmIdxBdaU32(packUint2x32(uvec2(g_idx_bda_lo, g_idx_bda_hi)));
         uint sent = (g_idx_type == 1u) ? 0xFFFFu : ((g_idx_type == 3u) ? 0xFFu : 0xFFFFFFFFu);
         uint p0, p1, p2;
@@ -784,7 +835,7 @@ void run_one_tri(uint tid, uint meta_idx, bool small_coop, uint eff_tpi, uint ef
     } else if (topo == 1u) {
         // Vulkan 1.3 spec-exact TRIANGLE_STRIP winding + provoking vertex (i0) + primitive-restart parity reset!
         uint parity = tri_local & 1u;
-        if ((g_flags2 & 2u) != 0u && tri_local > 0u) {
+        if ((g_flags2_val() & 2u) != 0u && tri_local > 0u) {
             uint strip_start = 0u;
             uint back_lim = min(tri_local, 256u);
             for (uint bk = 1u; bk <= back_lim; ++bk) {
@@ -806,7 +857,7 @@ void run_one_tri(uint tid, uint meta_idx, bool small_coop, uint eff_tpi, uint ef
     } else if (topo == 8u) {
         // TRIANGLE_LIST_WITH_ADJACENCY: vertices 6p, 6p+2, 6p+4 (adjacent: +1,+3,+5)
         uint b = vbase + tri_local * 6u;
-        if ((g_flags2 & 2u) != 0u) {
+        if ((g_flags2_val() & 2u) != 0u) {
             if (floatBitsToUint(clip_verts[(b + 1u) * pc.vert_stride_vec4].w) == 0x7FC0DEADu ||
                 floatBitsToUint(clip_verts[(b + 3u) * pc.vert_stride_vec4].w) == 0x7FC0DEADu ||
                 floatBitsToUint(clip_verts[(b + 5u) * pc.vert_stride_vec4].w) == 0x7FC0DEADu) return;
@@ -816,7 +867,7 @@ void run_one_tri(uint tid, uint meta_idx, bool small_coop, uint eff_tpi, uint ef
     } else if (topo == 9u) {
         // TRIANGLE_STRIP_WITH_ADJACENCY: even (2p,2p+2,2p+4), odd (2p,2p+4,2p+2); provoking = 2p (FIRST) or 2p+4 (LAST)
         uint b = vbase + tri_local * 2u;
-        if ((g_flags2 & 2u) != 0u) {
+        if ((g_flags2_val() & 2u) != 0u) {
             if (floatBitsToUint(clip_verts[(b + 1u) * pc.vert_stride_vec4].w) == 0x7FC0DEADu ||
                 floatBitsToUint(clip_verts[(b + 3u) * pc.vert_stride_vec4].w) == 0x7FC0DEADu ||
                 floatBitsToUint(clip_verts[(b + 5u) * pc.vert_stride_vec4].w) == 0x7FC0DEADu) return;
@@ -839,7 +890,7 @@ void run_one_tri(uint tid, uint meta_idx, bool small_coop, uint eff_tpi, uint ef
     vec4 c1 = clip_verts[i1 * pc.vert_stride_vec4];
     vec4 c2 = clip_verts[i2 * pc.vert_stride_vec4];
     if (floatBitsToUint(c0.w) == 0x7FC0DEADu || floatBitsToUint(c1.w) == 0x7FC0DEADu || floatBitsToUint(c2.w) == 0x7FC0DEADu) return;
-    if ((g_flags2 & 0x40000000u) != 0u) {
+    if ((g_flags2_val() & 0x40000000u) != 0u) {
         uint _lhlc  = floatBitsToUint(pc.min_db);
         uint _lay_h = _lhlc & 0x3FFFu;
         uint _lc    = (_lhlc >> 14u) & 0x1FFu;
@@ -856,24 +907,23 @@ void run_one_tri(uint tid, uint meta_idx, bool small_coop, uint eff_tpi, uint ef
         any(isinf(c0)) || any(isinf(c1)) || any(isinf(c2))) return;
 
     // Vulkan 1.3 Unified Packed Clip+Cull Distances (slots 13..14: Clip[0..clip_cnt-1], Cull[clip_cnt..clip_cnt+cull_cnt-1])
-    bool has_clip_d = (g_flags2 & 8u) != 0u;
-    uint clip_cnt = has_clip_d ? min(((g_flags2 >> 5u) & 7u) + 1u, 8u) : 0u;
-    bool has_cull_d = (g_flags2 & 16u) != 0u;
+    bool has_clip_d = (g_flags2_val() & 8u) != 0u;
+    uint clip_cnt = has_clip_d ? min(((g_flags2_val() >> 5u) & 7u) + 1u, 8u) : 0u;
+    bool has_cull_d = (g_flags2_val() & 16u) != 0u;
     if (has_cull_d && pc.vert_stride_vec4 >= 15u) {
-        uint cull_cnt = min(((g_flags2 >> 8u) & 7u) + 1u, 8u - clip_cnt);
-        vec4 p0a = clip_verts[i0 * pc.vert_stride_vec4 + 13u], p0b = clip_verts[i0 * pc.vert_stride_vec4 + 14u];
-        vec4 p1a = clip_verts[i1 * pc.vert_stride_vec4 + 13u], p1b = clip_verts[i1 * pc.vert_stride_vec4 + 14u];
-        vec4 p2a = clip_verts[i2 * pc.vert_stride_vec4 + 13u], p2b = clip_verts[i2 * pc.vert_stride_vec4 + 14u];
+        uint cull_cnt = min(((g_flags2_val() >> 8u) & 7u) + 1u, 8u - clip_cnt);
         for (uint ci = 0u; ci < cull_cnt; ++ci) {
             uint pi = clip_cnt + ci;
-            float d0 = (pi < 4u) ? p0a[pi] : p0b[pi - 4u];
-            float d1 = (pi < 4u) ? p1a[pi] : p1b[pi - 4u];
-            float d2 = (pi < 4u) ? p2a[pi] : p2b[pi - 4u];
+            uint sl = (pi < 4u) ? 13u : 14u;
+            uint cc = pi & 3u;
+            float d0 = clip_verts[i0 * pc.vert_stride_vec4 + sl][cc];
+            float d1 = clip_verts[i1 * pc.vert_stride_vec4 + sl][cc];
+            float d2 = clip_verts[i2 * pc.vert_stride_vec4 + sl][cc];
             if (d0 < 0.0 && d1 < 0.0 && d2 < 0.0) return;
         }
     }
 
-    bool no_depth_clip = (g_flags & 2048u) != 0u;
+    bool no_depth_clip = (g_flags_val() & 2048u) != 0u;
     // Exact homogeneous 4D frustum trivial-reject (valid for ALL w, including w <= 0!)
     if (c0.w <= 1e-5 && c1.w <= 1e-5 && c2.w <= 1e-5) return;
     if ((c0.x + c0.w < 0.0 && c1.x + c1.w < 0.0 && c2.x + c2.w < 0.0) ||
@@ -887,16 +937,12 @@ void run_one_tri(uint tid, uint meta_idx, bool small_coop, uint eff_tpi, uint ef
 
     bool all_clip_in = true;
     if (has_clip_d && pc.vert_stride_vec4 >= 15u) {
-        vec4 cl0a = clip_verts[i0 * pc.vert_stride_vec4 + 13u];
-        vec4 cl1a = clip_verts[i1 * pc.vert_stride_vec4 + 13u];
-        vec4 cl2a = clip_verts[i2 * pc.vert_stride_vec4 + 13u];
-        vec4 cl0b = (clip_cnt > 4u) ? clip_verts[i0 * pc.vert_stride_vec4 + 14u] : vec4(0.0);
-        vec4 cl1b = (clip_cnt > 4u) ? clip_verts[i1 * pc.vert_stride_vec4 + 14u] : vec4(0.0);
-        vec4 cl2b = (clip_cnt > 4u) ? clip_verts[i2 * pc.vert_stride_vec4 + 14u] : vec4(0.0);
         for (uint ci = 0u; ci < clip_cnt; ++ci) {
-            float d0 = (ci < 4u) ? cl0a[ci] : cl0b[ci - 4u];
-            float d1 = (ci < 4u) ? cl1a[ci] : cl1b[ci - 4u];
-            float d2 = (ci < 4u) ? cl2a[ci] : cl2b[ci - 4u];
+            uint sl = (ci < 4u) ? 13u : 14u;
+            uint cc = ci & 3u;
+            float d0 = clip_verts[i0 * pc.vert_stride_vec4 + sl][cc];
+            float d1 = clip_verts[i1 * pc.vert_stride_vec4 + sl][cc];
+            float d2 = clip_verts[i2 * pc.vert_stride_vec4 + sl][cc];
             if (d0 < 0.0 && d1 < 0.0 && d2 < 0.0) return;
             if (d0 < 0.0 || d1 < 0.0 || d2 < 0.0) all_clip_in = false;
         }
@@ -910,17 +956,13 @@ void run_one_tri(uint tid, uint meta_idx, bool small_coop, uint eff_tpi, uint ef
     bool in1 = (c1.w > 1e-4) && (abs(c1.x) <= GB * c1.w) && (abs(c1.y) <= GB * c1.w) && (no_depth_clip || (c1.z >= 0.0 && c1.z <= c1.w));
     bool in2 = (c2.w > 1e-4) && (abs(c2.x) <= GB * c2.w) && (abs(c2.y) <= GB * c2.w) && (no_depth_clip || (c2.z >= 0.0 && c2.z <= c2.w));
 
-    if (in0 && in1 && in2 && all_clip_in) {
-        process_tri(gtid, tri_local, i0, i1, i2, c0, c1, c2);
-        return;
-    }
-
     uint lid = gl_LocalInvocationIndex;
     uint cur_b = 0u;
+    uint n_poly = 3u;
     s_clip_id[0u][0u][lid] = i0;
     s_clip_id[0u][1u][lid] = i1;
     s_clip_id[0u][2u][lid] = i2;
-    uint n_poly = 3u;
+    if (!(in0 && in1 && in2 && all_clip_in)) {
 
     // 7-plane frustum + up to 8 user gl_ClipDistance[] Sutherland-Hodgman clipper!
     // Reloads clip_verts[] by ID to avoid spilling poly_pos[16]/out_pos[16]/dists[16] to local memory.
@@ -973,20 +1015,29 @@ void run_one_tri(uint tid, uint meta_idx, bool small_coop, uint eff_tpi, uint ef
         n_poly = n_out;
     }
 
+    } // end clipped
+
     if (n_poly >= 3u) {
-        uint v0 = s_clip_id[cur_b][0u][lid];
-        uint v1 = s_clip_id[cur_b][1u][lid];
-        uint v2 = s_clip_id[cur_b][2u][lid];
-        vec4 p0 = clip_verts[v0 * pc.vert_stride_vec4];
-        vec4 p1 = clip_verts[v1 * pc.vert_stride_vec4];
-        vec4 p2 = clip_verts[v2 * pc.vert_stride_vec4];
-        process_tri(gtid, tri_local, v0, v1, v2, p0, p1, p2);
-        for (uint k = 3u; k < n_poly; ++k) {
-            uint vk = s_clip_id[cur_b][k][lid];
-            vec4 pk = clip_verts[vk * pc.vert_stride_vec4];
-            uint tslot = small_coop ? atomicAdd(s_clip_t, 1u) : atomicAdd(tile_counts[meta_idx + 1u], 1u);
-            if (tslot < 390000u) process_tri(pc.extra_tri_base + tslot, tri_local, v0, v2, vk, p0, p2, pk);
-            v2 = vk; p2 = pk;
+        s_clip_st[0u][lid] = gtid;
+        s_clip_st[1u][lid] = tri_local;
+        s_clip_st[2u][lid] = (n_poly << 2u) | (cur_b << 1u) | (small_coop ? 1u : 0u);
+        for (uint k = 2u; k < (s_clip_st[2u][gl_LocalInvocationIndex] >> 2u); ++k) {
+            uint _l = gl_LocalInvocationIndex;
+            uint _st = s_clip_st[2u][_l];
+            uint _cb = (_st >> 1u) & 1u;
+            uint v0 = s_clip_id[_cb][0u][_l];
+            uint v1 = s_clip_id[_cb][k - 1u][_l];
+            uint v2 = s_clip_id[_cb][k][_l];
+            uint emit_tid = s_clip_st[0u][_l];
+            if (k > 2u) {
+                uint tslot = ((_st & 1u) != 0u) ? atomicAdd(s_clip_t, 1u) : atomicAdd(tile_counts[pc.meta_idx + 1u], 1u);
+                if (tslot >= 390000u) continue;
+                emit_tid = pc.extra_tri_base + tslot;
+            }
+            process_tri(emit_tid, s_clip_st[1u][_l], v0, v1, v2,
+                        clip_verts[v0 * pc.vert_stride_vec4],
+                        clip_verts[v1 * pc.vert_stride_vec4],
+                        clip_verts[v2 * pc.vert_stride_vec4]);
         }
     }
 }
@@ -1016,10 +1067,7 @@ void flush_big_tris(bool use_hiz, uint dop, bool direct_2d, bool dtest, bool pee
                 if (!tri_overlaps_tile(be0, be1, be2, tx, ty, b_pad)) continue;
                 uint tile_id = ty * pc.tiles_x + tx;
                 if (use_hiz) {
-                    uint _saved_gf2 = g_flags2; g_flags2 = pc.flags2;
-                    bool _hp = hiz_tile_pass(bz.x, bz.y, tile_hiz[tile_id], dop);
-                    g_flags2 = _saved_gf2;
-                    if (!_hp) continue;
+                    if (!hiz_tile_pass(bz.x, bz.y, tile_hiz[tile_id], dop, (pc.flags2 >> 22u) & 3u)) continue;
                 }
                 uint slot = atomicAdd(tile_counts[tile_id], 1u);
                 if (slot < pc.max_tris_per_tile) {
@@ -1042,10 +1090,10 @@ void main() {
     // v1.3f Persistent Work-Stealing Mega-Bin Mode (flags2 bit 15 = 32768u, bit 16 = 65536u uniform vp/sc/flags!):
     //   1 single GPU-driven capped persistent dispatch (0..156 WGs) bins up to 2,048 heterogeneous draws!
     //   pc.clip_vert_base = mega_meta_base, pc.tri_setup_base = K (draw count)
-    if ((pc.flags2 & 32768u) != 0u) {
+    if (SM_BIN_MODE == 1u || SM_BIN_MODE == 2u) {
         uint mega_base = pc.clip_vert_base;
         uint K         = pc.tri_setup_base;
-        bool uni_state = (pc.flags2 & 65536u) != 0u;
+        const bool uni_state = (SM_BIN_MODE == 1u);
         bool mega_small_coop = uni_state && ((pc.flags & 65536u) != 0u);
         uint tot_tris  = min(disp_cmds[4229u], 2500000u); // SM_DC_MEGA_TOTAL_TRIS (hard clamped!)
         if (K == 0u || tot_tris == 0u) {
@@ -1055,26 +1103,7 @@ void main() {
             }
             return;
         }
-        uint uni_flags2 = pc.flags2 & ~(98304u | 8192u | 4194304u | 33554432u | 0x80000000u);
-        if (uni_state) {
-            g_flags       = pc.flags;
-            g_flags2      = uni_flags2;
-            g_vp_x        = pc.vp_x;
-            g_vp_y        = pc.vp_y;
-            g_vp_w        = pc.vp_w;
-            g_vp_h        = pc.vp_h;
-            g_vp_min_d    = pc.vp_min_d;
-            g_vp_max_d    = pc.vp_max_d;
-            g_sc_x0       = pc.sc_x0;
-            g_sc_y0       = pc.sc_y0;
-            g_sc_x1       = pc.sc_x1;
-            g_sc_y1       = pc.sc_y1;
-            g_dbias_const = pc.depth_bias_const;
-            g_dbias_slope = pc.depth_bias_slope;
-            g_dbias_clamp = pc.depth_bias_clamp;
-            g_min_db      = pc.min_db;
-            g_max_db      = pc.max_db;
-        }
+        g_clear_prestart = false;
         bool batch_hiz = ((pc.flags & 8192u) != 0u) && ((pc.flags2 & 4096u) == 0u);
         uint batch_dop = (pc.flags >> 4u) & 7u;
         bool batch_d2d = (pc.flags & 32768u) != 0u;
@@ -1124,48 +1153,22 @@ void main() {
                 uint draw_tt  = mega_meta_raw[m + 24u];
                 if (gid >= draw_tb && gid < draw_tb + draw_tt) {
                     g_draw_id12 = lo & 0xFFFu;
-                    if (!uni_state) {
-                        g_flags       = mega_meta_raw[m + 6u];
-                        g_flags2      = mega_meta_raw[m + 7u] | (pc.flags2 & 16777216u);
-                        g_vp_x        = uintBitsToFloat(mega_meta_raw[m + 8u]);
-                        g_vp_y        = uintBitsToFloat(mega_meta_raw[m + 9u]);
-                        g_vp_w        = uintBitsToFloat(mega_meta_raw[m + 10u]);
-                        g_vp_h        = uintBitsToFloat(mega_meta_raw[m + 11u]);
-                        g_vp_min_d    = uintBitsToFloat(mega_meta_raw[m + 12u]);
-                        g_vp_max_d    = uintBitsToFloat(mega_meta_raw[m + 13u]);
-                        g_sc_x0       = int(mega_meta_raw[m + 14u]);
-                        g_sc_y0       = int(mega_meta_raw[m + 15u]);
-                        g_sc_x1       = int(mega_meta_raw[m + 16u]);
-                        g_sc_y1       = int(mega_meta_raw[m + 17u]);
-                        g_dbias_const = uintBitsToFloat(mega_meta_raw[m + 18u]);
-                        g_dbias_slope = uintBitsToFloat(mega_meta_raw[m + 19u]);
-                        g_dbias_clamp = uintBitsToFloat(mega_meta_raw[m + 20u]);
-                        g_min_db      = uintBitsToFloat(mega_meta_raw[m + 21u]);
-                        g_max_db      = uintBitsToFloat(mega_meta_raw[m + 22u]);
-                    }
+                    g_meta_off = m;
                     uint draw_tpi = mega_meta_raw[m + 25u];
                     uint draw_vpi = mega_meta_raw[m + 26u];
                     uint draw_cvb = mega_meta_raw[m + 27u];
+                    uint idx_slot = 0xFFFFFFFFu;
 #ifdef SMRAST_USE_BDA
-                    g_idx_reuse = false;
+                    g_clear_prestart = false;
                     if (mega_idx_en) {
-                        uint ib = (mega_base + lo) * 8u;
-                        uint ifl = mega_idx_ptr.d[ib + 4u];
-                        if (uni_state) g_flags2 = ((ifl & 8u) != 0u && (ifl & 4u) == 0u) ? (uni_flags2 & ~2u) : uni_flags2;
-                        if ((ifl & 16u) != 0u) {
-                            g_idx_reuse    = true;
-                            g_idx_bda_lo   = mega_idx_ptr.d[ib + 0u];
-                            g_idx_bda_hi   = mega_idx_ptr.d[ib + 1u];
-                            g_idx_byte_off = mega_idx_ptr.d[ib + 2u];
-                            g_idx_first    = mega_idx_ptr.d[ib + 3u];
-                            g_idx_type     = ifl & 3u;
-                            g_idx_prestart = (ifl & 4u) != 0u;
-                            g_idx_min      = mega_idx_ptr.d[ib + 5u];
-                            g_idx_max_elem = mega_idx_ptr.d[ib + 7u];
+                        if (uni_state) {
+                            uint ifl = mega_idx_ptr.d[(mega_base + lo) * 8u + 4u];
+                            g_clear_prestart = ((ifl & 8u) != 0u && (ifl & 4u) == 0u);
                         }
+                        idx_slot = mega_base + lo;
                     }
 #endif
-                    run_one_tri(gid - draw_tb, meta_idx, false, draw_tpi, draw_vpi, draw_cvb, draw_tb);
+                    run_one_tri(gid - draw_tb, meta_idx, false, draw_tpi, draw_vpi, draw_cvb, draw_tb, idx_slot);
                 }
             }
             barrier();
@@ -1207,27 +1210,10 @@ void main() {
     }
 
     // Legacy single-draw / small-coop / fused-quad path
-    g_flags       = pc.flags;
-    g_flags2      = pc.flags2;
-    g_draw_id12   = (pc.flags >> 20u) & 0xFFu;
-    g_vp_x        = pc.vp_x;
-    g_vp_y        = pc.vp_y;
-    g_vp_w        = pc.vp_w;
-    g_vp_h        = pc.vp_h;
-    g_vp_min_d    = pc.vp_min_d;
-    g_vp_max_d    = pc.vp_max_d;
-    g_sc_x0       = pc.sc_x0;
-    g_sc_y0       = pc.sc_y0;
-    g_sc_x1       = pc.sc_x1;
-    g_sc_y1       = pc.sc_y1;
-    g_dbias_const = pc.depth_bias_const;
-    g_dbias_slope = pc.depth_bias_slope;
-    g_dbias_clamp = pc.depth_bias_clamp;
-    g_min_db      = pc.min_db;
-    g_max_db      = pc.max_db;
-
-    bool fused_quad = (pc.flags & 131072u) != 0u;
-    bool small_coop = (pc.flags & 65536u) != 0u;
+    g_draw_id12 = (pc.flags >> 20u) & 0xFFu;
+    g_clear_prestart = false;
+    const bool fused_quad = (SM_BIN_MODE == 3u);
+    bool small_coop = (SM_BIN_MODE == 0u) && ((pc.flags & 65536u) != 0u);
     if (small_coop || fused_quad) {
         if (gl_LocalInvocationIndex == 0u) {
             s_clip_v = 0u; s_clip_t = 0u; s_out_n = 0u;
@@ -1262,27 +1248,18 @@ void main() {
     }
 
     uint tid = gl_GlobalInvocationID.x;
+    uint leg_idx_slot = 0xFFFFFFFFu;
 #ifdef SMRAST_USE_BDA
-    g_idx_reuse = false;
     if ((pc.flags2 & 4194304u) != 0u && disp_cmds[4803u] != 0u) {
-        g_idx_reuse    = true;
-        g_idx_min      = disp_cmds[4808u];
-        eff_vpi        = disp_cmds[4809u];
-        g_idx_first    = disp_cmds[4810u];
-        uint tf        = disp_cmds[4811u];
-        g_idx_type     = tf & 3u;
-        g_idx_prestart = (tf & 256u) != 0u;
-        g_idx_bda_lo   = disp_cmds[4812u];
-        g_idx_bda_hi   = disp_cmds[4813u];
-        g_idx_byte_off = disp_cmds[4817u];
-        g_idx_max_elem = 0u;
+        eff_vpi = disp_cmds[4809u];
+        leg_idx_slot = 0u;
     }
 #endif
     if (tid < eff_tri_count) {
         if ((pc.flags2 & 0x20000000u) != 0u && tid < 16384u) {
             g_layer_yoff = disp_cmds[40960u + tid] * pc.tris_per_inst;
         }
-        run_one_tri(tid, meta_idx, small_coop || fused_quad, eff_tpi, eff_vpi, eff_cv_base, eff_ts_base);
+        run_one_tri(tid, meta_idx, small_coop || fused_quad, eff_tpi, eff_vpi, eff_cv_base, eff_ts_base, leg_idx_slot);
     }
 
     if (fused_quad) {
@@ -1292,8 +1269,8 @@ void main() {
             tris[16u].idx.x = nout;
             uint full_cov = 0u;
             bool sc_full = (pc.width > 0u && pc.height > 0u &&
-                            g_sc_x0 <= 0 && g_sc_y0 <= 0 &&
-                            g_sc_x1 >= int(pc.width) && g_sc_y1 >= int(pc.height));
+                            g_sc_x0_val() <= 0 && g_sc_y0_val() <= 0 &&
+                            g_sc_x1_val() >= int(pc.width) && g_sc_y1_val() >= int(pc.height));
             float cx0 = 0.5, cy0 = 0.5;
             float cx1 = float(pc.width) - 0.5, cy1 = float(pc.height) - 0.5;
             if (nout == 1u && sc_full) {
@@ -1307,7 +1284,7 @@ void main() {
                     float c11 = min(min(e0.z*(cy1-e0.y)-e0.w*(cx1-e0.x), e1.z*(cy1-e1.y)-e1.w*(cx1-e1.x)), e2.z*(cy1-e2.y)-e2.w*(cx1-e2.x));
                     if (min(min(c00, c10), min(c01, c11)) > 0.0) full_cov = 1u;
                 }
-            } else if (nout == 2u && sc_full && (g_flags2 & 8388608u) == 0u) {
+            } else if (nout == 2u && sc_full && (g_flags2_val() & 8388608u) == 0u) {
                 // Exact Convex Affine 2-Tri Fullscreen Quad Check (covers 99% of post-process TRIANGLE_STRIP/LIST/FAN quads!):
                 TriSetup t0 = tris[0u], t1 = tris[1u];
                 TriSetup p0 = tris[17u], p1 = tris[18u];
