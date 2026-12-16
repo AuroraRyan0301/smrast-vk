@@ -1,4 +1,5 @@
 #include "smrast/capture/calllog_internal.h"
+#include "smrast/common/host_quota.h"
 #include "smrast/capture/serialize_arena.h"
 
 bool g_sm_calllog_enabled = false;
@@ -142,6 +143,12 @@ void sm_calllog_init_env() {
             (unsigned long long)init_pg.vm_max_map_count,
             (int)g_cl.async_diff, (int)g_cl.dedup_ds, (int)g_cl.fastcdc_enabled,
             (int)g_cl.zstd.ready(), g_cl.zstd.level, CallLogState::kFrameWriterThreads, CallLogState::kPoolWriterThreads, g_cl.gop_interval, (int)g_cl.recording, (int)g_cl.live_dump.enabled);
+    if (!g_cl.uffd_wp_ready && (g_cl.dirty_mode == DirtyMode::AUTO || g_cl.dirty_mode == DirtyMode::UFFD_WP)) {
+        const auto hq = smrast::common::probe_host_quota(/*probe_uffd=*/true);
+        fprintf(stderr, "[SmCallLog] Fallback: uffd_wp unavailable (%s) -> using %s\n",
+                hq.uffd_errno ? strerror(hq.uffd_errno) : (g_cl.pagemap_fd < 0 ? "pagemap_fd unavailable" : "self-test failed"),
+                g_cl.touched_mode_enabled ? "touched+writewatch" : "writewatch");
+    }
 }
 
 SmCaptureSessionState sm_calllog_session_state() {

@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <string>
 #include <vulkan/vulkan.h>
+#include "smrast_caps.h"
+#include "smrast/common/host_quota.h"
 
 namespace smrast::replay {
 
@@ -24,6 +26,13 @@ struct VkDeviceCtx {
     uint32_t device_id = 0u;
     uint32_t driver_version = 0u;
     uint32_t api_version = 0u;
+    std::string driver_version_str;
+    SmDeviceCapabilities caps{};
+    smrast::common::HostQuota host_quota{};
+    SmReplayResourcePlan resource_plan{};
+    uint32_t requested_workers = 0u;
+    uint64_t requested_mem_budget_mb = 0ull;
+    bool has_memory_budget = false;
     bool is_vkd3d_trace = false;
     std::string active_icd_path;
     std::string active_device_name;
@@ -71,7 +80,7 @@ struct VkDeviceCtx {
     SM_DECL_VK(CreateInstance); SM_DECL_VK(DestroyInstance); SM_DECL_VK(EnumeratePhysicalDevices);
     SM_DECL_VK(EnumerateInstanceExtensionProperties);
     SM_DECL_VK(GetPhysicalDeviceProperties); SM_DECL_VK(GetPhysicalDeviceProperties2);
-    SM_DECL_VK(GetPhysicalDeviceMemoryProperties); SM_DECL_VK(GetPhysicalDeviceQueueFamilyProperties);
+    SM_DECL_VK(GetPhysicalDeviceMemoryProperties); SM_DECL_VK(GetPhysicalDeviceMemoryProperties2); SM_DECL_VK(GetPhysicalDeviceQueueFamilyProperties);
     SM_DECL_VK(GetPhysicalDeviceFeatures); SM_DECL_VK(GetPhysicalDeviceFeatures2);
     SM_DECL_VK(EnumerateDeviceExtensionProperties); SM_DECL_VK(CreateDevice); SM_DECL_VK(DestroyDevice);
     SM_DECL_VK(GetDeviceQueue); SM_DECL_VK(QueueSubmit); SM_DECL_VK(QueueSubmit2); SM_DECL_VK(QueueBindSparse); SM_DECL_VK(QueueWaitIdle); SM_DECL_VK(DeviceWaitIdle);
@@ -178,6 +187,7 @@ struct VkDeviceCtx {
 
     uint32_t find_mem_type(uint32_t bits, VkMemoryPropertyFlags req) const;
     uint32_t find_mem_type_readback(uint32_t bits) const;
+    void refresh_memory_budget();
     bool init_device(const std::string& icd_path, uint32_t gpu_index = 0, const std::string& calllog_dir = "");
 };
 

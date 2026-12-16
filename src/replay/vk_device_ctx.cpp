@@ -1,4 +1,5 @@
 #include "smrast/replay/vk_device_ctx.h"
+#include "smrast/common/vk_caps_probe.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -116,7 +117,9 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
 #define LOAD_I(n) n = (PFN_vk##n)gipa(inst, "vk" #n)
     LOAD_I(DestroyInstance); LOAD_I(EnumeratePhysicalDevices);
     LOAD_I(GetPhysicalDeviceProperties); LOAD_I(GetPhysicalDeviceProperties2);
-    LOAD_I(GetPhysicalDeviceMemoryProperties); LOAD_I(GetPhysicalDeviceQueueFamilyProperties);
+    LOAD_I(GetPhysicalDeviceMemoryProperties); LOAD_I(GetPhysicalDeviceMemoryProperties2);
+    if (!GetPhysicalDeviceMemoryProperties2) GetPhysicalDeviceMemoryProperties2 = (PFN_vkGetPhysicalDeviceMemoryProperties2)gipa(inst, "vkGetPhysicalDeviceMemoryProperties2KHR");
+    LOAD_I(GetPhysicalDeviceQueueFamilyProperties);
     LOAD_I(GetPhysicalDeviceFeatures); LOAD_I(GetPhysicalDeviceFeatures2);
     LOAD_I(EnumerateDeviceExtensionProperties); LOAD_I(CreateDevice);
     gdpa = (PFN_vkGetDeviceProcAddr)gipa(inst, "vkGetDeviceProcAddr");
@@ -161,6 +164,22 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
         device_uuid_hex = ubuf;
     }
     GetPhysicalDeviceMemoryProperties(pd, &mem_props);
+    host_quota = smrast::common::probe_host_quota(/*probe_uffd=*/false);
+    {
+        VkPhysicalDeviceProperties base_props{};
+        GetPhysicalDeviceProperties(pd, &base_props);
+        smrast::common::VkCapsProbeFns pfn{};
+        pfn.EnumerateDeviceExtensionProperties = EnumerateDeviceExtensionProperties;
+        pfn.GetPhysicalDeviceQueueFamilyProperties = GetPhysicalDeviceQueueFamilyProperties;
+        pfn.GetPhysicalDeviceProperties2 = GetPhysicalDeviceProperties2;
+        pfn.GetPhysicalDeviceFeatures = GetPhysicalDeviceFeatures;
+        pfn.GetPhysicalDeviceFeatures2 = GetPhysicalDeviceFeatures2;
+        pfn.GetPhysicalDeviceMemoryProperties = GetPhysicalDeviceMemoryProperties;
+        pfn.GetPhysicalDeviceMemoryProperties2 = GetPhysicalDeviceMemoryProperties2;
+        caps = smrast::common::probe_vk_physical_device(pfn, pd, base_props, -1, icd_path);
+        driver_version_str = sm_format_driver_version(caps.driver_ver, caps.driver_version);
+        has_memory_budget = caps.has_memory_budget;
+    }
 
     qf_idx = 0;
     if (GetPhysicalDeviceQueueFamilyProperties) {
@@ -201,6 +220,12 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
         }
     }
     const char* want_exts[] = {
+#ifdef VK_EXT_MEMORY_BUDGET_EXTENSION_NAME
+        VK_EXT_MEMORY_BUDGET_EXTENSION_NAME,
+#endif
+#ifdef VK_EXT_PCI_BUS_INFO_EXTENSION_NAME
+        VK_EXT_PCI_BUS_INFO_EXTENSION_NAME,
+#endif
         VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
         VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME,
         VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME,
@@ -685,7 +710,34 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
         GetDeviceQueue(dev, qf_idx, qi % num_hw_queues, &q_slots[qi]);
     }
     q = q_slots[0];
+    std::printf("[smrast_replay] Caps: icd=%s drv=%s sm=%u vram=%lluMiB budget=%d(%llu/%lluMiB) bar1=%lluMiB uma=%d pcie=g%ux%u host_cpu=%u/%u(cg_v%u) host_ram=%llu/%lluMiB\n",
+                caps.is_sw_icd ? "sw" : "hw",
+                driver_version_str.c_str(),
+                caps.sm_count,
+                static_cast<unsigned long long>(caps.vram_total_bytes >> 20),
+                caps.has_memory_budget ? 1 : 0,
+                static_cast<unsigned long long>(caps.vram_usage_bytes >> 20),
+                static_cast<unsigned long long>(caps.vram_budget_bytes >> 20),
+                static_cast<unsigned long long>(caps.bar1_bytes >> 20),
+                caps.is_uma ? 1 : 0,
+                caps.pcie_gen,
+                caps.pcie_width,
+                host_quota.effective_cpus,
+                host_quota.hw_cpus,
+                static_cast<unsigned>(host_quota.cgroup_version),
+                static_cast<unsigned long long>(host_quota.effective_ram_bytes >> 20),
+                static_cast<unsigned long long>(host_quota.host_ram_bytes >> 20));
+    std::fflush(stdout);
     return true;
+}
+
+void VkDeviceCtx::refresh_memory_budget() {
+    if (!pd) return;
+    smrast::common::VkCapsProbeFns pfn{};
+    pfn.GetPhysicalDeviceMemoryProperties = GetPhysicalDeviceMemoryProperties;
+    pfn.GetPhysicalDeviceMemoryProperties2 = GetPhysicalDeviceMemoryProperties2;
+    smrast::common::refresh_vk_memory_budget(pfn, pd, caps);
+    has_memory_budget = caps.has_memory_budget;
 }
 
 } // namespace smrast::replay

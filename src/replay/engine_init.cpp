@@ -322,17 +322,32 @@ void VkReplayEngine::dump_asset_catalog_if_needed() const {
 }
 
 bool VkReplayEngine::init(const std::string& icd_path, uint32_t gpu_index, const std::string& calllog_dir) {
-    const long phys_pages = sysconf(_SC_PHYS_PAGES);
-    const long page_sz = sysconf(_SC_PAGE_SIZE);
-    const uint64_t total_ram = (phys_pages > 0 && page_sz > 0)
-        ? (static_cast<uint64_t>(phys_pages) * static_cast<uint64_t>(page_sz)) : 0ull;
-    const bool low_ram = (total_ram > 0ull && total_ram < (32ull << 30));
-    active_tap_rb_slots = low_ram ? 6u : kTapRbSlots;
-    active_tap_staging_slots = low_ram ? 4u : kTapStagingSlots;
-    const size_t writer_budget = (total_ram >= (64ull << 30)) ? (4096ull << 20)
-                               : (low_ram ? (512ull << 20) : (2048ull << 20));
-    tap_writer.start(writer_budget, /*num_workers=*/0u);
     if (!init_device(icd_path, gpu_index, calllog_dir)) return false;
+    uint64_t eff_cli_mem_mb = requested_mem_budget_mb;
+    if (eff_cli_mem_mb == 0ull) {
+        if (const char* env_mb = getenv("SMRAST_MEM_BUDGET_MB"); env_mb && *env_mb) {
+            eff_cli_mem_mb = strtoull(env_mb, nullptr, 10);
+        }
+    }
+    resource_plan = sm_compute_replay_resource_plan(
+        caps, host_quota.effective_cpus, host_quota.effective_ram_bytes,
+        requested_workers, eff_cli_mem_mb, num_hw_queues);
+    active_tap_rb_slots = std::clamp<uint32_t>(resource_plan.rb_slots, 2u, kTapRbSlots);
+    active_tap_staging_slots = std::clamp<uint32_t>(resource_plan.staging_slots, 2u, kTapStagingSlots);
+    tap_writer.start(static_cast<size_t>(resource_plan.writer_budget_bytes), resource_plan.workers);
+    printf("[smrast_replay] ResourcePlan: workers=%u prefetch=%u gop_prefetch=%u arena_max=%u mem_budget=%lluMiB writer=%lluMiB rb_slots=%u staging_slots=%u taint=%uMiB dev_scratch=%d(%s,cap=%lluMiB) double_asset_rt=%d ded_rb_q=%d\n",
+           resource_plan.workers, resource_plan.prefetch_workers, resource_plan.gop_prefetch_workers,
+           resource_plan.arena_max,
+           static_cast<unsigned long long>(resource_plan.mem_budget_bytes >> 20),
+           static_cast<unsigned long long>(resource_plan.writer_budget_bytes >> 20),
+           active_tap_rb_slots, active_tap_staging_slots,
+           resource_plan.taint_budget_mb,
+           resource_plan.allow_dev_scratch ? 1 : 0,
+           resource_plan.dev_scratch_reason.c_str(),
+           static_cast<unsigned long long>(resource_plan.dev_scratch_cap_bytes >> 20),
+           resource_plan.allow_double_asset_rt ? 1 : 0,
+           resource_plan.use_dedicated_rb_queue ? 1 : 0);
+    fflush(stdout);
     if (CreateSemaphore) {
         VkSemaphoreTypeCreateInfo stci{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};
         VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &stci, 0};

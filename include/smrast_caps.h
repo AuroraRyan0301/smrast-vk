@@ -2,8 +2,8 @@
 // Decouples runtime behavior from Hopper/H20-specific hardcoded assumptions.
 //
 // Define SMRAST_CAPS_NO_VULKAN before including to use the pure GPU-free
-// capability classification, queue-family selection, and backend profile matrix
-// without linking or including Vulkan headers (used by CPU unit tests).
+// capability classification, queue-family selection, driver version decoding,
+// backend profile matrix, and replay resource planner without Vulkan headers.
 #pragma once
 
 #ifndef SMRAST_CAPS_NO_VULKAN
@@ -25,6 +25,15 @@ enum class SmVendorClass : uint8_t {
     INTEL_ARC,       // Arc Alchemist / Battlemage
 };
 
+// Decoded Vulkan driver version (handles NVIDIA 10|8|8|6 vs Khronos 10|10|12).
+struct SmDriverVersion {
+    uint32_t major = 0u;
+    uint32_t minor = 0u;
+    uint32_t patch = 0u;
+    uint32_t tweak = 0u;
+    bool valid = false;
+};
+
 // Pure queue-family descriptor (flag bits match VkQueueFlagBits: GRAPHICS=1, COMPUTE=2, SPARSE=8)
 struct SmQueueFamilyDesc {
     uint32_t queue_flags = 0u;
@@ -43,8 +52,32 @@ struct SmDeviceCapabilities {
     uint32_t device_id = 0u;
     uint32_t api_version = (1u << 22); // VK_API_VERSION_1_0
     uint32_t driver_version = 0u;
+    uint32_t driver_id = 0u;           // Matches VkDriverId (0 = unknown, 4 = NVIDIA proprietary)
+    SmDriverVersion driver_ver{};
     std::string raw_device_name;
+    std::string driver_name;
+    std::string driver_info;
     SmVendorClass vendor_class = SmVendorClass::GENERIC;
+    bool is_sw_icd = false;
+
+    // Hardware topology & memory hierarchy (0 = unknown)
+    uint32_t sm_count = 0u;            // NVIDIA SM / AMD active CU / ARM shader core count
+    uint32_t max_warps_per_sm = 0u;
+    uint32_t cc_major = 0u;            // Optional compute capability major
+    uint64_t vram_total_bytes = 0ull;  // Sum of DEVICE_LOCAL heaps
+    uint64_t vram_budget_bytes = 0ull; // VK_EXT_memory_budget heapBudget sum (0 if unavailable)
+    uint64_t vram_usage_bytes = 0ull;  // VK_EXT_memory_budget heapUsage sum
+    uint64_t bar1_bytes = 0ull;        // Distinct DEVICE_LOCAL|HOST_VISIBLE heap bytes
+    bool is_uma = false;               // All DEVICE_LOCAL memory types are also HOST_VISIBLE
+    bool has_memory_budget = false;
+    bool has_pci_bus_info = false;
+    uint32_t pci_domain = 0u;
+    uint32_t pci_bus = 0u;
+    uint32_t pci_device = 0u;
+    uint32_t pci_function = 0u;
+    uint32_t pcie_gen = 0u;            // 1..6 (0 = unknown)
+    uint32_t pcie_width = 0u;          // e.g. 8, 16 (0 = unknown)
+    uint64_t pcie_link_mtps = 0ull;    // Per-lane link rate in MT/s (0 = unknown)
 
     // Queue family selection
     uint32_t compute_qf = 0u;
@@ -79,18 +112,47 @@ struct SmBackendProfile {
     std::string profile_name = "generic";
     uint32_t persistent_wgs = 64u;              // Capped persistent workgroup count
     uint32_t default_pers_mask = 0x0Bu;         // Bitmask of persistent stages
-    bool disable_bar1_hvv = false;              // Hopper BAR1/HVV CPU page-fault workaround
+    bool disable_bar1_hvv = false;              // Hopper <550 BAR1/HVV CPU page-fault workaround
     bool enable_hopper_gcc_wa = false;          // Hopper GPCCLIENT_GCC Xid 31 workaround
     bool enable_wave64_elect_sanitizer = false; // Warp32 ITS sanitizer for Wave64 shaders
     bool enable_bindless = false;               // Cross-material bindless + BDA mega-batching
     bool enable_bda = false;                    // Buffer device address for UBO pointers
     bool enable_linear_aliasing = true;         // Zero-copy dedicated linear-aliased color RT
     bool enable_persistent_ws = true;           // Persistent work-stealing dispatch
+    std::string bar1_reason;                    // Diagnostic explanation when disable_bar1_hvv is true
 };
 
-// Pure GPU-free classification & selection functions (unit-tested without Vulkan)
+// RAM + VRAM + CPU dual-constrained resource plan shared by replay engine and CLI telemetry.
+struct SmReplayResourcePlan {
+    uint32_t workers = 2u;
+    uint32_t prefetch_workers = 2u;
+    uint32_t gop_prefetch_workers = 1u;
+    uint32_t arena_max = 4u;
+    uint64_t mem_budget_bytes = 0ull;
+    uint64_t effective_vram_bytes = 0ull;
+    uint64_t writer_budget_bytes = 0ull;
+    uint32_t rb_slots = 4u;
+    uint32_t staging_slots = 4u;
+    uint32_t taint_budget_mb = 24u;
+    bool allow_dev_scratch = false;
+    uint32_t dev_scratch_slots = 0u;
+    uint64_t dev_scratch_cap_bytes = 0ull;
+    bool allow_double_asset_rt = false;
+    bool use_dedicated_rb_queue = false;
+    bool low_ram = false;
+    bool low_vram = false;
+    bool tight_budget = false;
+    std::string dev_scratch_reason;
+};
+
+// Pure GPU-free classification, decoding, selection, and resource-planning functions.
 SmVendorClass sm_classify_vendor(uint32_t vendor_id, const std::string& dev_name);
 const char* sm_vendor_class_name(SmVendorClass vc);
+
+SmDriverVersion sm_decode_driver_version(uint32_t vendor_id, uint32_t raw_version, uint32_t driver_id = 0u);
+std::string sm_format_driver_version(const SmDriverVersion& dv, uint32_t raw_version = 0u);
+
+bool sm_detect_sw_icd(const std::string& dev_name, const std::string& icd_hint = "", bool is_cpu_device = false);
 
 SmQueueFamilySelection sm_select_compute_queue_family(
     const SmQueueFamilyDesc* qfs,
@@ -102,6 +164,18 @@ SmBackendProfile sm_build_backend_profile(const SmDeviceCapabilities& caps, cons
 
 // Convenience overload reading process-wide sm_config().
 SmBackendProfile sm_build_backend_profile(const SmDeviceCapabilities& caps);
+
+// Effective SM/CU count derived from probed caps with conservative profile fallback (never hardcoded 78).
+uint32_t sm_effective_sm_count(const SmDeviceCapabilities& caps, const SmBackendProfile& profile);
+
+// Computes RAM + VRAM + CPU dual-constrained replay ring sizes, worker counts, and scratch budgets.
+SmReplayResourcePlan sm_compute_replay_resource_plan(
+    const SmDeviceCapabilities& caps,
+    uint32_t effective_cpus,
+    uint64_t effective_ram_bytes,
+    uint32_t cli_workers = 0u,
+    uint64_t cli_mem_budget_mb = 0ull,
+    uint32_t num_hw_queues = 1u);
 
 #ifndef SMRAST_CAPS_NO_VULKAN
 struct SmInstance;

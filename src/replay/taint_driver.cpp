@@ -218,7 +218,7 @@ bool VkReplayEngine::ensure_taint_buffers() {
         return false;
     }
     // Budgeted lazy provenance sizing (P2-04): default 24 MiB (vs legacy 292 MiB = 12.2x VRAM savings)
-    uint64_t budget_mb = 24ull;
+    uint64_t budget_mb = resource_plan.taint_budget_mb ? static_cast<uint64_t>(resource_plan.taint_budget_mb) : 24ull;
     if (const char* env_b = getenv("SMRAST_TAINT_BUDGET_MB")) {
         unsigned long long v = strtoull(env_b, nullptr, 10);
         if (v >= 16ull && v <= 1024ull) budget_mb = v;
