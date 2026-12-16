@@ -1,6 +1,9 @@
 #include "smrast/spirv/glsl_rewriter.h"
 #include <algorithm>
+#include <functional>
+#include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace smrast::spirv::glsl {
 namespace {
@@ -660,15 +663,11 @@ std::string rewrite_subpass_inputs(std::string_view src) {
 }
 
 std::string guard_side_effect_stmts(std::string_view src) {
-    if (src.find("imageStore") == std::string_view::npos &&
-        src.find("atomic") == std::string_view::npos &&
-        src.find("imageAtomic") == std::string_view::npos) {
-        return std::string(src);
-    }
     auto is_ctrl_kw = [](std::string_view id) noexcept -> bool {
         return id == "if" || id == "else" || id == "for" || id == "while" ||
                id == "do" || id == "switch" || id == "case" || id == "default" ||
-               id == "return" || id == "const" || id == "in" || id == "out" || id == "inout";
+               id == "return" || id == "const" || id == "in" || id == "out" || id == "inout" ||
+               id == "discard" || id == "demote" || id == "break" || id == "continue";
     };
     auto is_lvalue_expr = [&](std::string_view lhs) noexcept -> bool {
         size_t pos = 0u;
@@ -691,14 +690,532 @@ std::string guard_side_effect_stmts(std::string_view src) {
         }
         return true;
     };
+
+    // Pass 0: collect writable SSBO roots, writable buffer_reference types, and BDA pointer vars.
+    std::unordered_set<std::string> writable_ssbo_roots;
+    std::unordered_set<std::string> writable_bda_types;
+    std::unordered_set<std::string> writable_bda_vars;
+    std::unordered_set<std::string> bda_holding_structs;
+    std::unordered_map<std::string, std::string> struct_field_types;
+    std::unordered_map<std::string, std::string> block_member_types;
+    std::unordered_map<std::string, std::string> var_struct_types;
+    {
+        const size_t n = src.size();
+        int brace_depth = 0;
+        size_t decl_start = 0u;
+        for (size_t i = 0u; i < n; ) {
+            size_t sk = skip_comment_or_string(src, i);
+            if (sk != i) { i = sk; continue; }
+            char ch = src[i];
+            if (ch == '#' && brace_depth == 0) {
+                while (i < n && src[i] != '\n') ++i;
+                if (i < n) ++i;
+                decl_start = i;
+                continue;
+            }
+            if (ch == '{') { ++brace_depth; ++i; continue; }
+            if (ch == '}') {
+                if (brace_depth > 0) --brace_depth;
+                ++i;
+                if (brace_depth == 0) decl_start = i;
+                continue;
+            }
+            if (ch == ';' && brace_depth == 0) { ++i; decl_start = i; continue; }
+            if (brace_depth == 0 && is_ident_start(ch)) {
+                size_t e = i + 1u;
+                while (e < n && is_ident_char(src[e])) ++e;
+                std::string_view id = src.substr(i, e - i);
+                if (id == "buffer") {
+                    size_t p = skip_ws(src, e);
+                    std::string_view blk_name;
+                    if (read_ident(src, p, blk_name)) {
+                        size_t lb = skip_ws(src, p);
+                        if (lb < n && src[lb] == '{') {
+                            size_t rb = find_matching(src, lb, '{', '}');
+                            if (rb != std::string_view::npos) {
+                                std::string_view prefix = src.substr(decl_start, i - decl_start);
+                                bool is_readonly = false;
+                                bool is_bda_ref = false;
+                                for (size_t k = 0u; k < prefix.size(); ) {
+                                    size_t ksk = skip_comment_or_string(prefix, k);
+                                    if (ksk != k) { k = ksk; continue; }
+                                    if (is_ident_start(prefix[k])) {
+                                        size_t ke = k + 1u;
+                                        while (ke < prefix.size() && is_ident_char(prefix[ke])) ++ke;
+                                        std::string_view tok = prefix.substr(k, ke - k);
+                                        if (tok == "readonly") is_readonly = true;
+                                        else if (tok == "buffer_reference") is_bda_ref = true;
+                                        k = ke;
+                                        continue;
+                                    }
+                                    ++k;
+                                }
+                                size_t after = skip_ws(src, rb + 1u);
+                                std::string_view inst_name;
+                                bool has_inst = false;
+                                if (after < n && is_ident_start(src[after])) {
+                                    size_t tmp = after;
+                                    if (read_ident(src, tmp, inst_name)) {
+                                        has_inst = true;
+                                        after = tmp;
+                                    }
+                                }
+                                if (!is_readonly) {
+                                    if (is_bda_ref) {
+                                        writable_bda_types.emplace(blk_name);
+                                    } else if (has_inst) {
+                                        writable_ssbo_roots.emplace(inst_name);
+                                    } else {
+                                        // Instance-less writable SSBO: collect top-level member names.
+                                        std::string_view body_blk = src.substr(lb + 1u, rb - lb - 1u);
+                                        size_t m_start = 0u;
+                                        int mb_depth = 0;
+                                        for (size_t m = 0u; m < body_blk.size(); ) {
+                                            size_t msk = skip_comment_or_string(body_blk, m);
+                                            if (msk != m) { m = msk; continue; }
+                                            if (body_blk[m] == '{') { ++mb_depth; ++m; continue; }
+                                            if (body_blk[m] == '}') { if (mb_depth > 0) --mb_depth; ++m; continue; }
+                                            if (body_blk[m] == ';' && mb_depth == 0) {
+                                                std::string_view decl = trim(body_blk.substr(m_start, m - m_start));
+                                                // Strip trailing array dims `[...]`
+                                                while (!decl.empty() && decl.back() == ']') {
+                                                    int bd = 0;
+                                                    size_t j = decl.size();
+                                                    while (j > 0u) {
+                                                        --j;
+                                                        if (decl[j] == ']') ++bd;
+                                                        else if (decl[j] == '[') { if (--bd == 0) break; }
+                                                    }
+                                                    if (bd != 0) break;
+                                                    decl = trim(decl.substr(0u, j));
+                                                }
+                                                size_t j = decl.size();
+                                                while (j > 0u && is_ident_char(decl[j - 1u])) --j;
+                                                if (j < decl.size() && is_ident_start(decl[j])) {
+                                                    std::string_view mname = decl.substr(j);
+                                                    if (!is_ctrl_kw(mname)) {
+                                                        writable_ssbo_roots.emplace(mname);
+                                                    }
+                                                }
+                                                m_start = m + 1u;
+                                            }
+                                            ++m;
+                                        }
+                                    }
+                                }
+                                // Advance past block closing `;`
+                                size_t semi = src.find(';', after);
+                                if (semi != std::string_view::npos) {
+                                    i = semi + 1u;
+                                    decl_start = i;
+                                } else {
+                                    i = rb + 1u;
+                                    decl_start = i;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+                i = e;
+                continue;
+            }
+            ++i;
+        }
+        // Collect struct/uniform/push_constant/buffer fields and local/param BDA variables,
+        // transitively propagating writable buffer_reference types through nested structs.
+        if (!writable_bda_types.empty()) {
+            struct RawField { std::string owner; std::string type; std::string name; };
+            std::unordered_set<std::string> all_structs;
+            std::vector<RawField> raw_struct_fields;
+            std::vector<RawField> raw_block_fields;
+            std::vector<RawField> raw_bare_block_fields;
+            int bd = 0;
+            for (size_t i = 0u; i < n; ) {
+                size_t sk = skip_comment_or_string(src, i);
+                if (sk != i) { i = sk; continue; }
+                char c = src[i];
+                if (c == '{') { ++bd; ++i; continue; }
+                if (c == '}') { if (bd > 0) --bd; ++i; continue; }
+                if (bd == 0 && is_ident_start(c)) {
+                    size_t e = i + 1u;
+                    while (e < n && is_ident_char(src[e])) ++e;
+                    std::string_view kw = src.substr(i, e - i);
+                    if (kw == "uniform" || kw == "struct" || kw == "buffer") {
+                        size_t p = skip_ws(src, e);
+                        std::string_view bname;
+                        if (read_ident(src, p, bname)) {
+                            size_t lb = skip_ws(src, p);
+                            if (lb < n && src[lb] == '{') {
+                                size_t rb = find_matching(src, lb, '{', '}');
+                                if (rb != std::string_view::npos) {
+                                    if (kw == "struct") all_structs.emplace(bname);
+                                    size_t after = skip_ws(src, rb + 1u);
+                                    std::string_view inst;
+                                    bool has_inst = false;
+                                    if (after < n && is_ident_start(src[after])) {
+                                        size_t tmp = after;
+                                        if (read_ident(src, tmp, inst)) { has_inst = true; after = tmp; }
+                                    }
+                                    std::string_view inner = src.substr(lb + 1u, rb - lb - 1u);
+                                    size_t m_start = 0u;
+                                    int mb_depth = 0;
+                                    for (size_t m = 0u; m < inner.size(); ) {
+                                        size_t msk = skip_comment_or_string(inner, m);
+                                        if (msk != m) { m = msk; continue; }
+                                        if (inner[m] == '{') { ++mb_depth; ++m; continue; }
+                                        if (inner[m] == '}') { if (mb_depth > 0) --mb_depth; ++m; continue; }
+                                        if (inner[m] == ';' && mb_depth == 0) {
+                                            std::string_view fdecl = trim(inner.substr(m_start, m - m_start));
+                                            while (!fdecl.empty() && fdecl.back() == ']') {
+                                                int ad = 0;
+                                                size_t j = fdecl.size();
+                                                while (j > 0u) {
+                                                    --j;
+                                                    if (fdecl[j] == ']') ++ad;
+                                                    else if (fdecl[j] == '[') { if (--ad == 0) break; }
+                                                }
+                                                if (ad != 0) break;
+                                                fdecl = trim(fdecl.substr(0u, j));
+                                            }
+                                            size_t fe = fdecl.size();
+                                            while (fe > 0u && is_ident_char(fdecl[fe - 1u])) --fe;
+                                            std::string_view fname = (fe < fdecl.size() && is_ident_start(fdecl[fe])) ? fdecl.substr(fe) : std::string_view{};
+                                            std::string_view fhead = trim(fdecl.substr(0u, fe));
+                                            // Strip trailing array dims on type if `Type[N] name`
+                                            while (!fhead.empty() && fhead.back() == ']') {
+                                                int ad = 0;
+                                                size_t j = fhead.size();
+                                                while (j > 0u) {
+                                                    --j;
+                                                    if (fhead[j] == ']') ++ad;
+                                                    else if (fhead[j] == '[') { if (--ad == 0) break; }
+                                                }
+                                                if (ad != 0) break;
+                                                fhead = trim(fhead.substr(0u, j));
+                                            }
+                                            size_t te = fhead.size();
+                                            while (te > 0u && is_ident_char(fhead[te - 1u])) --te;
+                                            std::string_view ftype = (te < fhead.size() && is_ident_start(fhead[te])) ? fhead.substr(te) : std::string_view{};
+                                            if (!fname.empty() && !ftype.empty() && !is_ctrl_kw(fname)) {
+                                                if (kw == "struct") {
+                                                    raw_struct_fields.push_back({std::string(bname), std::string(ftype), std::string(fname)});
+                                                } else if (has_inst) {
+                                                    raw_block_fields.push_back({std::string(inst), std::string(ftype), std::string(fname)});
+                                                } else {
+                                                    raw_bare_block_fields.push_back({std::string(bname), std::string(ftype), std::string(fname)});
+                                                }
+                                            }
+                                            m_start = m + 1u;
+                                        }
+                                        ++m;
+                                    }
+                                    size_t semi = src.find(';', after);
+                                    i = (semi != std::string_view::npos) ? (semi + 1u) : (rb + 1u);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    i = e;
+                    continue;
+                }
+                ++i;
+            }
+            // Fixed-point: identify structs that transitively contain a writable BDA reference.
+            bool changed = true;
+            while (changed) {
+                changed = false;
+                for (const auto& rf : raw_struct_fields) {
+                    if (bda_holding_structs.count(rf.owner)) continue;
+                    if (writable_bda_types.count(rf.type) || bda_holding_structs.count(rf.type)) {
+                        bda_holding_structs.insert(rf.owner);
+                        changed = true;
+                    }
+                }
+            }
+            for (const auto& rf : raw_struct_fields) {
+                if (writable_bda_types.count(rf.type) || bda_holding_structs.count(rf.type)) {
+                    struct_field_types[rf.owner + "." + rf.name] = rf.type;
+                }
+            }
+            for (const auto& rf : raw_block_fields) {
+                if (writable_bda_types.count(rf.type) || bda_holding_structs.count(rf.type)) {
+                    block_member_types[rf.owner + "." + rf.name] = rf.type;
+                }
+            }
+            for (const auto& rf : raw_bare_block_fields) {
+                if (writable_bda_types.count(rf.type)) writable_bda_vars.insert(rf.name);
+                else if (bda_holding_structs.count(rf.type)) var_struct_types[rf.name] = rf.type;
+            }
+            // Scan function bodies / signatures for local/param BDA or BDA-holding struct variables.
+            for (size_t i = 0u; i < n; ) {
+                size_t sk = skip_comment_or_string(src, i);
+                if (sk != i) { i = sk; continue; }
+                if (is_ident_start(src[i])) {
+                    size_t e = i + 1u;
+                    while (e < n && is_ident_char(src[e])) ++e;
+                    std::string_view id = src.substr(i, e - i);
+                    if (id == "struct" || id == "uniform" || id == "buffer") {
+                        size_t p = skip_ws(src, e);
+                        std::string_view bn;
+                        if (read_ident(src, p, bn)) {
+                            size_t lb = skip_ws(src, p);
+                            if (lb < n && src[lb] == '{') {
+                                size_t rb = find_matching(src, lb, '{', '}');
+                                if (rb != std::string_view::npos) {
+                                    i = rb + 1u;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    std::string id_s(id);
+                    const bool is_bt = writable_bda_types.count(id_s) != 0u;
+                    const bool is_st = !is_bt && bda_holding_structs.count(id_s) != 0u;
+                    if (is_bt || is_st) {
+                        size_t p = skip_ws(src, e);
+                        std::string_view var_name;
+                        if (p < n && is_ident_start(src[p]) && read_ident(src, p, var_name) && !is_ctrl_kw(var_name)) {
+                            size_t nxt = skip_ws(src, p);
+                            if (nxt < n && (src[nxt] == '=' || src[nxt] == ';' || src[nxt] == ',' ||
+                                            src[nxt] == ')' || src[nxt] == '[')) {
+                                if (is_bt) writable_bda_vars.emplace(var_name);
+                                else var_struct_types[std::string(var_name)] = id_s;
+                            }
+                        }
+                    }
+                    i = e;
+                    continue;
+                }
+                ++i;
+            }
+        }
+    }
+
+    const bool has_fn_se = (src.find("imageStore") != std::string_view::npos ||
+                            src.find("atomic") != std::string_view::npos ||
+                            src.find("imageAtomic") != std::string_view::npos);
+    if (!has_fn_se && writable_ssbo_roots.empty() && writable_bda_types.empty()) {
+        return std::string(src);
+    }
+
+    auto is_writable_target_lvalue = [&](std::string_view raw_lhs) -> bool {
+        std::string_view lhs = trim(raw_lhs);
+        if (lhs.empty()) return false;
+        while (lhs.size() >= 2u && lhs.front() == '(' &&
+               find_matching(lhs, 0u, '(', ')') == lhs.size() - 1u) {
+            lhs = trim(lhs.substr(1u, lhs.size() - 2u));
+        }
+        size_t pos = 0u;
+        std::string_view root_id;
+        if (!read_ident(lhs, pos, root_id) || is_ctrl_kw(root_id)) return false;
+        std::string root_s(root_id);
+        const bool is_ssbo = writable_ssbo_roots.count(root_s) != 0u;
+        bool on_bda = !is_ssbo && writable_bda_vars.count(root_s) != 0u;
+        if (!is_ssbo && !on_bda && writable_bda_types.count(root_s) != 0u) {
+            size_t lp = skip_ws(lhs, pos);
+            if (lp < lhs.size() && lhs[lp] == '(') {
+                size_t rp = find_matching(lhs, lp, '(', ')');
+                if (rp != std::string_view::npos) {
+                    pos = rp + 1u;
+                    on_bda = true;
+                }
+            }
+        }
+        std::string cur_struct;
+        if (!is_ssbo && !on_bda && !var_struct_types.empty()) {
+            auto vsit = var_struct_types.find(root_s);
+            if (vsit != var_struct_types.end()) cur_struct = vsit->second;
+        }
+        size_t bda_derefs = 0u;
+        bool checked_block_root = false;
+        while (pos < lhs.size()) {
+            pos = skip_ws(lhs, pos);
+            if (pos >= lhs.size()) break;
+            if (lhs[pos] == '.') {
+                ++pos;
+                std::string_view fld;
+                if (!read_ident(lhs, pos, fld)) return false;
+                if (is_ssbo) continue;
+                if (on_bda) {
+                    ++bda_derefs;
+                } else if (!cur_struct.empty()) {
+                    auto fit = struct_field_types.find(cur_struct + "." + std::string(fld));
+                    if (fit == struct_field_types.end()) return false;
+                    if (writable_bda_types.count(fit->second)) {
+                        on_bda = true;
+                        cur_struct.clear();
+                    } else {
+                        cur_struct = fit->second;
+                    }
+                } else if (!checked_block_root && !block_member_types.empty()) {
+                    checked_block_root = true;
+                    auto bit = block_member_types.find(root_s + "." + std::string(fld));
+                    if (bit == block_member_types.end()) return false;
+                    if (writable_bda_types.count(bit->second)) {
+                        on_bda = true;
+                    } else {
+                        cur_struct = bit->second;
+                    }
+                } else {
+                    return false;
+                }
+            } else if (lhs[pos] == '[') {
+                size_t rb = find_matching(lhs, pos, '[', ']');
+                if (rb == std::string_view::npos || skip_ws(lhs, pos + 1u) == rb) return false;
+                pos = rb + 1u;
+                if (on_bda) ++bda_derefs;
+            } else {
+                return false;
+            }
+        }
+        if (is_ssbo) return true;
+        // BDA pointers/casts only write memory when dereferenced (not `p = MyPtr(addr)` or `h = other`).
+        return on_bda && bda_derefs > 0u;
+    };
+
+    auto is_writable_mem_stmt = [&](std::string_view stmt) -> bool {
+        if (writable_ssbo_roots.empty() && writable_bda_types.empty()) return false;
+        stmt = trim(stmt);
+        if (stmt.empty()) return false;
+        // Prefix ++/--
+        if (stmt.size() > 2u && ((stmt[0] == '+' && stmt[1] == '+') || (stmt[0] == '-' && stmt[1] == '-'))) {
+            return is_writable_target_lvalue(stmt.substr(2u));
+        }
+        // Postfix ++/--
+        if (stmt.size() > 2u && ((stmt[stmt.size() - 2u] == '+' && stmt[stmt.size() - 1u] == '+') ||
+                                 (stmt[stmt.size() - 2u] == '-' && stmt[stmt.size() - 1u] == '-'))) {
+            return is_writable_target_lvalue(stmt.substr(0u, stmt.size() - 2u));
+        }
+        // Top-level assignment or compound assignment: =, +=, -=, *=, /=, %=, &=, |=, ^=, <<=, >>=
+        int pd = 0, bd = 0;
+        for (size_t k = 0u; k < stmt.size(); ) {
+            size_t sk = skip_comment_or_string(stmt, k);
+            if (sk != k) { k = sk; continue; }
+            char c = stmt[k];
+            if (c == '(') { ++pd; ++k; continue; }
+            if (c == ')') { if (pd > 0) --pd; ++k; continue; }
+            if (c == '[') { ++bd; ++k; continue; }
+            if (c == ']') { if (bd > 0) --bd; ++k; continue; }
+            if (pd == 0 && bd == 0 && c == '=') {
+                // Reject ==, !=, <=, >=
+                if (k + 1u < stmt.size() && stmt[k + 1u] == '=') { k += 2u; continue; }
+                char prev = (k > 0u) ? stmt[k - 1u] : '\0';
+                if (prev == '!' || prev == '=') { ++k; continue; }
+                size_t lhs_end = k;
+                if (prev == '<' || prev == '>') {
+                    if (k >= 2u && stmt[k - 2u] == prev) {
+                        lhs_end = k - 2u; // <<= or >>=
+                    } else {
+                        ++k;
+                        continue; // <= or >=
+                    }
+                } else if (prev == '+' || prev == '-' || prev == '*' || prev == '/' ||
+                           prev == '%' || prev == '&' || prev == '|' || prev == '^') {
+                    lhs_end = k - 1u;
+                }
+                return is_writable_target_lvalue(stmt.substr(0u, lhs_end));
+            }
+            ++k;
+        }
+        return false;
+    };
+
+    // Recursively rewrite any value-returning atomic*/imageAtomic* call inside an expression
+    // into `(!sm_gl_HelperInvocation ? fn(args...) : sm_se_zero(last_arg))`.
+    std::function<std::string(std::string_view)> rewrite_nested_atomics =
+        [&](std::string_view seg) -> std::string {
+        if (seg.find("atomic") == std::string_view::npos &&
+            seg.find("imageAtomic") == std::string_view::npos) {
+            return std::string(seg);
+        }
+        std::string r;
+        r.reserve(seg.size() + 64u);
+        size_t rlast = 0u;
+        const size_t sn = seg.size();
+        for (size_t j = 0u; j < sn; ) {
+            size_t sk = skip_comment_or_string(seg, j);
+            if (sk != j) { j = sk; continue; }
+            if (is_ident_start(seg[j])) {
+                size_t je = j + 1u;
+                while (je < sn && is_ident_char(seg[je])) ++je;
+                std::string_view id = seg.substr(j, je - j);
+                if (id != "imageStore" &&
+                    in_list(id, kSideEffectFns, sizeof(kSideEffectFns) / sizeof(kSideEffectFns[0]))) {
+                    size_t p = skip_ws(seg, je);
+                    if (p < sn && seg[p] == '(') {
+                        size_t rp = find_matching(seg, p, '(', ')');
+                        if (rp != std::string_view::npos) {
+                            std::string_view args_inner = seg.substr(p + 1u, rp - p - 1u);
+                            // Find the last top-level comma-separated argument (exact return type `data`).
+                            size_t last_arg_start = 0u;
+                            int apd = 0, abd = 0;
+                            for (size_t a = 0u; a < args_inner.size(); ) {
+                                size_t ask = skip_comment_or_string(args_inner, a);
+                                if (ask != a) { a = ask; continue; }
+                                char ac = args_inner[a];
+                                if (ac == '(') ++apd;
+                                else if (ac == ')') { if (apd > 0) --apd; }
+                                else if (ac == '[') ++abd;
+                                else if (ac == ']') { if (abd > 0) --abd; }
+                                else if (ac == ',' && apd == 0 && abd == 0) last_arg_start = a + 1u;
+                                ++a;
+                            }
+                            std::string_view last_arg = trim(args_inner.substr(last_arg_start));
+                            if (!last_arg.empty()) {
+                                std::string rw_args = rewrite_nested_atomics(args_inner);
+                                std::string rw_last = rewrite_nested_atomics(last_arg);
+                                r.append(seg.data() + rlast, j - rlast);
+                                r += "(!sm_gl_HelperInvocation ? ";
+                                r.append(id.data(), id.size());
+                                r.push_back('(');
+                                r += rw_args;
+                                r += ") : sm_se_zero(";
+                                r += rw_last;
+                                r += "))";
+                                rlast = rp + 1u;
+                                j = rp + 1u;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                j = je;
+                continue;
+            }
+            ++j;
+        }
+        r.append(seg.data() + rlast, sn - rlast);
+        return r;
+    };
+
+    auto append_unguarded = [&](std::string& dst, std::string_view seg) {
+        if (seg.empty()) return;
+        if (has_fn_se) {
+            dst += rewrite_nested_atomics(seg);
+        } else {
+            dst.append(seg.data(), seg.size());
+        }
+    };
+
+    auto needs_dangling_else_braces = [&](size_t pos) noexcept -> bool {
+        size_t p = pos;
+        while (p > 0u && is_space(src[p - 1u])) --p;
+        return p > 0u && src[p - 1u] == ')';
+    };
+
     std::string out;
     out.reserve(src.size() + 256u);
     size_t last = 0u;
     size_t stmt_base = 0u;
     bool stmt_has_tok = false;
+    bool ctrl_paren = false;
+    bool stmt_is_case_label = false;
     int pdepth = 0;
     int bdepth = 0;
     const size_t n = src.size();
+
     for (size_t i = 0u; i < n; ) {
         size_t sk = skip_comment_or_string(src, i);
         if (sk != i) {
@@ -718,7 +1235,7 @@ std::string guard_side_effect_stmts(std::string_view src) {
             size_t e = i + 1u;
             while (e < n && is_ident_char(src[e])) ++e;
             std::string_view ident = src.substr(i, e - i);
-            if (in_list(ident, kSideEffectFns, sizeof(kSideEffectFns) / sizeof(kSideEffectFns[0]))) {
+            if (has_fn_se && in_list(ident, kSideEffectFns, sizeof(kSideEffectFns) / sizeof(kSideEffectFns[0]))) {
                 size_t p = skip_ws(src, e);
                 if (p < n && src[p] == '(') {
                     size_t rp = find_matching(src, p, '(', ')');
@@ -727,18 +1244,20 @@ std::string guard_side_effect_stmts(std::string_view src) {
                         if (consume_char(src, q, ';')) {
                             size_t prev = i;
                             while (prev > 0u && is_space(src[prev - 1u])) --prev;
-                            const bool is_stmt_start = (prev == 0u || src[prev - 1u] == ';' ||
-                                                        src[prev - 1u] == '{' || src[prev - 1u] == '}' ||
-                                                        src[prev - 1u] == ')' || src[prev - 1u] == ':');
-                            if (is_stmt_start) {
-                                out.append(src.data() + last, i - last);
+                            if (pdepth == 0 && bdepth == 0 && !stmt_has_tok) {
+                                append_unguarded(out, src.substr(last, i - last));
+                                const bool wrap_br = (prev > 0u && src[prev - 1u] == ')');
+                                if (wrap_br) out += "{ ";
                                 out += "if (!sm_gl_HelperInvocation) { ";
                                 out.append(src.data() + i, q - i);
                                 out += " }";
+                                if (wrap_br) out += " }";
                                 last = q;
                                 i = q;
                                 stmt_base = q;
                                 stmt_has_tok = false;
+                                ctrl_paren = false;
+                                stmt_is_case_label = false;
                                 continue;
                             }
                             if (pdepth == 0 && bdepth == 0 && prev > 0u && src[prev - 1u] == '=') {
@@ -776,7 +1295,7 @@ std::string guard_side_effect_stmts(std::string_view src) {
                                             break;
                                         }
                                         if (is_decl) {
-                                            out.append(src.data() + last, stmt_pos - last);
+                                            append_unguarded(out, src.substr(last, stmt_pos - last));
                                             out += quals;
                                             out.append(ty_id);
                                             out.push_back(' ');
@@ -792,20 +1311,27 @@ std::string guard_side_effect_stmts(std::string_view src) {
                                             i = q;
                                             stmt_base = q;
                                             stmt_has_tok = false;
+                                            ctrl_paren = false;
+                                            stmt_is_case_label = false;
                                             continue;
                                         }
-                                        // Case B: lvalue = fn(...);
-                                        if (is_lvalue_expr(lhs)) {
-                                            out.append(src.data() + last, stmt_pos - last);
+                                        // Case B: lvalue = fn(...); (including BDA cast LHS)
+                                        if (is_lvalue_expr(lhs) || is_writable_target_lvalue(lhs)) {
+                                            append_unguarded(out, src.substr(last, stmt_pos - last));
+                                            const bool wrap_br = needs_dangling_else_braces(stmt_pos);
+                                            if (wrap_br) out += "{ ";
                                             out += "if (!sm_gl_HelperInvocation) { ";
                                             out.append(lhs);
                                             out += " = ";
                                             out.append(call_stmt);
                                             out += " }";
+                                            if (wrap_br) out += " }";
                                             last = q;
                                             i = q;
                                             stmt_base = q;
                                             stmt_has_tok = false;
+                                            ctrl_paren = false;
+                                            stmt_is_case_label = false;
                                             continue;
                                         }
                                     }
@@ -815,23 +1341,69 @@ std::string guard_side_effect_stmts(std::string_view src) {
                     }
                 }
             }
-            if (!stmt_has_tok && ident == "else") stmt_base = e;
-            else stmt_has_tok = true;
+            if (!stmt_has_tok) {
+                if (ident == "else") {
+                    stmt_base = e;
+                    ctrl_paren = false;
+                    stmt_is_case_label = false;
+                } else {
+                    stmt_has_tok = true;
+                    ctrl_paren = (ident == "if" || ident == "while" || ident == "for" || ident == "switch");
+                    stmt_is_case_label = (ident == "case" || ident == "default");
+                }
+            }
             i = e;
             continue;
         }
         if (ch == '(') { ++pdepth; stmt_has_tok = true; }
         else if (ch == ')') {
             if (pdepth > 0) --pdepth;
-            if (pdepth == 0 && bdepth == 0) { stmt_base = i + 1u; stmt_has_tok = false; }
+            if (pdepth == 0 && bdepth == 0 && ctrl_paren) {
+                stmt_base = i + 1u;
+                stmt_has_tok = false;
+                ctrl_paren = false;
+                stmt_is_case_label = false;
+            }
         } else if (ch == '[') { ++bdepth; stmt_has_tok = true; }
         else if (ch == ']') { if (bdepth > 0) --bdepth; stmt_has_tok = true; }
-        else if (ch == ';' || ch == '{' || ch == '}') { stmt_base = i + 1u; stmt_has_tok = false; pdepth = 0; bdepth = 0; }
-        else if (ch == ':' && pdepth == 0 && bdepth == 0) { stmt_base = i + 1u; stmt_has_tok = false; }
-        else { stmt_has_tok = true; }
+        else if (ch == ';' && pdepth == 0 && bdepth == 0) {
+            const size_t sb = (stmt_base > last) ? stmt_base : last;
+            size_t stmt_pos = skip_ws(src, sb);
+            if (stmt_has_tok && stmt_pos >= last && stmt_pos < i) {
+                std::string_view stmt = src.substr(stmt_pos, i - stmt_pos);
+                if (is_writable_mem_stmt(stmt)) {
+                    append_unguarded(out, src.substr(last, stmt_pos - last));
+                    const bool wrap_br = needs_dangling_else_braces(stmt_pos);
+                    if (wrap_br) out += "{ ";
+                    out += "if (!sm_gl_HelperInvocation) { ";
+                    out.append(src.data() + stmt_pos, (i + 1u) - stmt_pos);
+                    out += " }";
+                    if (wrap_br) out += " }";
+                    last = i + 1u;
+                }
+            }
+            stmt_base = i + 1u;
+            stmt_has_tok = false;
+            ctrl_paren = false;
+            stmt_is_case_label = false;
+        } else if (ch == '{' || ch == '}') {
+            stmt_base = i + 1u;
+            stmt_has_tok = false;
+            ctrl_paren = false;
+            stmt_is_case_label = false;
+            pdepth = 0;
+            bdepth = 0;
+        } else if (ch == ':' && pdepth == 0 && bdepth == 0 && stmt_is_case_label) {
+            stmt_base = i + 1u;
+            stmt_has_tok = false;
+            ctrl_paren = false;
+            stmt_is_case_label = false;
+        } else {
+            stmt_has_tok = true;
+        }
         ++i;
     }
-    out.append(src.data() + last, n - last);
+    append_unguarded(out, src.substr(last, n - last));
     return out;
 }
 

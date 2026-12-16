@@ -175,6 +175,7 @@ void DrawCoreCtx::execute_single_draw() {
     if (use_mode4 || stencil_only_fine || early_stn) rflags2 |= SM_BIN_F2_NO_CURAST_BYPASS;
     bool need_bpeel_rst = single_compact_stn;
     bool use_single_idx_reuse = sm_idx_reuse_enabled(dev, rslot) && indexed && !is_indirect &&
+                                !pipe->vs_has_side_effects && pipe->bda_write_mode == 0u &&
                                 !use_emit && !scb->layered_stack_in_draw && !use_prim_bin && !do_xfb && !fused_quad && !small_tri_coop &&
                                 topo_code <= 2u && !(topo_code == 2u && eff_prim_restart) &&
                                 total_verts >= 65536u && verts_per_inst >= 256u &&

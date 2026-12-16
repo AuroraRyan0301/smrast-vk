@@ -352,6 +352,15 @@ void sm_ensure_gfx_pipe_compiled(SmDevice* dev, SmPipeline* sp) {
                                             gs_spv_ptr, P.gs_spec.ptr(), task_spv_ptr, P.task_spec.ptr(),
                                             mesh_spv_ptr, P.mesh_spec.ptr(),
                                             tcs_meta, tes_meta, gs_meta, task_meta, mesh_meta);
+    if (ok) {
+        const std::vector<uint32_t>* geom_se_spvs[] = {tcs_spv_ptr, tes_spv_ptr, gs_spv_ptr, task_spv_ptr, mesh_spv_ptr};
+        for (const auto* gspv : geom_se_spvs) {
+            if (gspv && !gspv->empty() && sm_analyze_fragment_spirv(*gspv).has_side_effects()) {
+                sp->vs_has_side_effects = true;
+                break;
+            }
+        }
+    }
     const std::vector<uint32_t>* xfb_spv = gs_spv_ptr ? gs_spv_ptr : (tes_spv_ptr ? tes_spv_ptr : vs_spv_ptr);
     if (ok && xfb_spv) sp->has_xfb = sm_reflect_xfb_spirv(*xfb_spv, sp->xfb_attrs, sp->xfb_strides);
     if (ok) ok = sm_compile_gfx_fs_stage(dev, sp, P, fs_spv_ptr, P.fs_spec.ptr(), fs_stride);

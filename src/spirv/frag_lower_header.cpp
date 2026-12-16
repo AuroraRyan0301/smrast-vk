@@ -278,6 +278,17 @@ void FragLowerCtx::emit_header() {
         ss << "uint sm_pf_mask = 0u;\n";
     }
     ss << "bool sm_quad_any_alive() { uint _a = sm_gl_HelperInvocation ? 0u : 1u; _a |= subgroupQuadSwapHorizontal(_a); _a |= subgroupQuadSwapVertical(_a); return _a != 0u; }\n\n";
+    if (fs_has_side_effects) {
+        ss << "uint sm_se_zero(uint x) { return 0u; }\n"
+           << "int sm_se_zero(int x) { return 0; }\n"
+           << "float sm_se_zero(float x) { return 0.0; }\n"
+           << "uint64_t sm_se_zero(uint64_t x) { return uint64_t(0); }\n"
+           << "int64_t sm_se_zero(int64_t x) { return int64_t(0); }\n";
+        if (user_exts.find("GL_ARB_gpu_shader_fp64") != std::string::npos) {
+            ss << "double sm_se_zero(double x) { return 0.0; }\n";
+        }
+        ss << "\n";
+    }
 
     // 1-cycle Branchless Hopper/Blackwell Quad Subgroup Derivatives:
     // NVIDIA hardware OpImageSampleImplicitLod / dFdx / dFdxCoarse use coarse quad differences

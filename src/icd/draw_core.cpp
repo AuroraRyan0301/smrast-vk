@@ -753,8 +753,8 @@ eff_sf.depthFailOp == VK_STENCIL_OP_KEEP && eff_sb.depthFailOp == VK_STENCIL_OP_
                                     !pipe->fs_has_discard && !pipe->fs_writes_depth);
     const bool want_se_m4 = (!want_blend_m4 && !want_depth_m4 && !want_stipple_m4 && !want_discard_m4 &&
                              !fused_quad && !stencil_only_fine && !occ_active && has_m4_fs &&
-                             pipe->fs_sem.has_side_effects() && !s_se_equal_img_ok && !poly_non_fill &&
-                             (is_indirect || use_emit || gs_bypass_layer || total_tris > 1u));
+                             pipe->fs_sem.has_side_effects() && !s_se_equal_img_ok &&
+                             (is_indirect || use_emit || gs_bypass_layer || use_prim_bin || total_tris >= 1u));
     use_mode4 = (want_blend_m4 || want_depth_m4 || want_stipple_m4 || want_discard_m4 || want_se_m4);
     if (use_mode4) direct_2d = false;
     if (skip_huge_vis && !use_mode4 && !fused_quad) {

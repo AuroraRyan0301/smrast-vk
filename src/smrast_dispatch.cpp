@@ -78,7 +78,9 @@ constexpr uint32_t kStorageUniformConstant = 0;
 constexpr uint32_t kStorageInput = 1;
 constexpr uint32_t kStorageUniform = 2; // legacy SSBO (BufferBlock)
 constexpr uint32_t kStorageOutput = 3;
+constexpr uint32_t kStorageWorkgroup = 4;
 constexpr uint32_t kStoragePrivate = 6;
+constexpr uint32_t kStorageTaskPayloadWorkgroupEXT = 5402;
 constexpr uint32_t kStorageFunction = 7;
 constexpr uint32_t kStoragePushConstant = 9;
 constexpr uint32_t kStorageStorageBuffer = 12;
@@ -108,7 +110,8 @@ static bool is_atomic_write_op(uint16_t op) {
 
 static bool is_safe_local_storage_class(uint32_t sc) {
     return sc == kStorageFunction || sc == kStoragePrivate || sc == kStorageOutput ||
-           sc == kStorageInput || sc == kStorageUniformConstant || sc == kStoragePushConstant;
+           sc == kStorageInput || sc == kStorageUniformConstant || sc == kStoragePushConstant ||
+           sc == kStorageWorkgroup || sc == kStorageTaskPayloadWorkgroupEXT;
 }
 
 } // namespace

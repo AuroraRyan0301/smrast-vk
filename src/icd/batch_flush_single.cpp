@@ -270,7 +270,8 @@ bool sm_wave_prep_fip_nanite(SmCommandBuffer* scb, const std::vector<SmDrawBatch
         for (uint32_t i = 0; i < K; ++i) {
             const auto& d = *dptrs[i];
             bool d_elig = (d.indexed != 0u && d.idx_bda != 0ULL && d.idx_type_code != 0u &&
-                           d.topo_code <= 2u && !(d.topo_code == 2u && d.idx_prim_restart));
+                           d.topo_code <= 2u && !(d.topo_code == 2u && d.idx_prim_restart) &&
+                           (!d.vs_owner_pipe || (!d.vs_owner_pipe->vs_has_side_effects && d.vs_owner_pipe->bda_write_mode == 0u)));
             if (d_elig) { any_idx_elig = true; idx_elig_tris += d.total_tris; }
             SmMegaIdxMeta im{};
             im.idx_bda_lo = (uint32_t)(d.idx_bda & 0xFFFFFFFFULL); im.idx_bda_hi = (uint32_t)(d.idx_bda >> 32);
