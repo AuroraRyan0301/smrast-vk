@@ -179,6 +179,18 @@ struct SmHopperBackend {
     void* cu_cluster_mod = nullptr;
     void* cu_cluster_fn = nullptr;
 
+    // C4b: Lazy mega-uber & CUBIN disk cache state
+    int cu_device_idx = -1;
+    void* cubin_cu_ctx = nullptr;
+    bool cubin_ctx_retained = false;
+    std::mutex cubin_ctx_mtx;
+    std::atomic<bool> cubin_disabled{false};
+    std::atomic<uint32_t> ptx_cubin_hits{0};
+    std::atomic<uint32_t> ptx_cubin_misses{0};
+    std::atomic<bool> mega_uber_tried{false};
+    std::mutex mega_uber_mtx;
+    double ptx_jit_ms = 0.0;
+
     SmHopperStats stats;
 };
 

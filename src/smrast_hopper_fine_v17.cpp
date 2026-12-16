@@ -2285,7 +2285,7 @@ bool sm_hopper_init_fine_v17(SmDevice* dev) {
                                       H.mod_clear_act, "hopper_clear_active_tiles"};
         dev->fn.CreateCuFunctionNVX(dev->real_dev, &fci, nullptr, &H.fn_clear_act);
     }
-    return ok1 || ok2;
+    return ok1;
 }
 
 void sm_hopper_destroy_fine_v17(SmDevice* dev) {
