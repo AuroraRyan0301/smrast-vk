@@ -19,6 +19,7 @@
 #include <mutex>
 #include "smrast/spirv/glsl_rewriter.h"
 #include "smrast_spirv_defs.h"
+#include "smrast/common/cache_key.h"
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -32,15 +33,8 @@ extern char** environ;
 
 
 
-static uint64_t fnv1a_64(const void* data, size_t len) {
-    const uint8_t* p = (const uint8_t*)data;
-    uint64_t h = 1469598103934665603ULL;
-    for (size_t i = 0; i < len; ++i) { h ^= p[i]; h *= 1099511628211ULL; }
-    return h;
-}
-
 static std::mutex g_spv_cache_mtx;
-static std::unordered_map<uint64_t, std::vector<uint32_t>> g_spv_mem_cache;
+static std::unordered_map<std::string, std::vector<uint32_t>> g_spv_mem_cache;
 
 // Process-lifetime in-process shaderc compiler (zero fork/exec; avoids thread-exit shaderc_compiler_release()
 // tearing down glslang global state concurrently with active worker threads!).
@@ -68,13 +62,16 @@ static GlobalShaderc& sm_get_shaderc() {
 
 static std::atomic<uint64_t> g_tmp_seq{0};
 
-static std::string sm_spv_cache_path(const char* name) {
-    const std::string& dir = sm_config().shader_cache_dir;
-    if (!dir.empty()) {
-        if (dir.back() == '/') return dir + name;
-        return dir + "/" + name;
-    }
-    return std::string("/tmp/") + name;
+const std::string& sm_get_compiler_abi_tag() {
+    static const std::string kTag = []() {
+        unsigned int spv_ver = 0u, spv_rev = 0u;
+        shaderc_get_spv_version(&spv_ver, &spv_rev);
+        std::string flags = "vk1.3_spv1.6_perf";
+        flags += sm_config().no_msaa4 ? "_nomsaa4" : "_msaa4";
+        return smrast::common::make_compiler_abi_tag(
+            SMRAST_COMPILER_ABI_SRC_SHA, spv_ver, spv_rev, flags);
+    }();
+    return kTag;
 }
 
 
@@ -222,19 +219,20 @@ bool sm_sanitize_divergent_workgroup_barrier(std::vector<uint32_t>& spv) {
     // frontier-PHI ladders that can still miscompile on Hopper 535 drivers after CFG rewrites.
     {
         SmCancelDisableGuard _cg;
-        static const bool kSanNoMsaa4 = (sm_config().no_msaa4);
-        uint64_t h = fnv1a_64(spv.data(), spv.size() * 4) ^ (kSanNoMsaa4 ? 0x53414E4353313201ULL : 0x53414E4353313202ULL);
+        const std::string& abi = sm_get_compiler_abi_tag();
+        const std::string h_hex = smrast::common::hash_spv_source_hex(
+            "san", abi, reinterpret_cast<const char*>(spv.data()), spv.size() * 4u);
+        const std::string h_short = h_hex.substr(0u, 16u);
         {
             std::lock_guard<std::mutex> lk(g_spv_cache_mtx);
-            auto it = g_spv_mem_cache.find(h);
+            auto it = g_spv_mem_cache.find(h_hex);
             if (it != g_spv_mem_cache.end()) {
                 spv = it->second;
                 return true;
             }
         }
-        char spv_name[128];
-        snprintf(spv_name, sizeof(spv_name), "smrast_v12v_cache_san_%016llx.spv", (unsigned long long)h);
-        const std::string spv_path_s = sm_spv_cache_path(spv_name);
+        const auto cache_root = smrast::common::resolve_cache_root(sm_config().shader_cache_dir);
+        const std::string spv_path_s = smrast::common::make_spv_cache_path(cache_root.dir, abi, "san", h_hex);
         const char* spv_path = spv_path_s.c_str();
         {
             std::ifstream cached(spv_path, std::ios::binary | std::ios::ate);
@@ -246,7 +244,7 @@ bool sm_sanitize_divergent_workgroup_barrier(std::vector<uint32_t>& spv) {
                     cached.read((char*)cbuf.data(), sz);
                     if (cached.good() && cbuf[0] == 0x07230203u) {
                         std::lock_guard<std::mutex> lk(g_spv_cache_mtx);
-                        g_spv_mem_cache[h] = cbuf;
+                        g_spv_mem_cache[h_hex] = cbuf;
                         spv.swap(cbuf);
                         return true;
                     }
@@ -271,7 +269,7 @@ bool sm_sanitize_divergent_workgroup_barrier(std::vector<uint32_t>& spv) {
                 sm_fixup_int64_storage_images_glsl(spv, comp, san_glsl);
                 GlobalShaderc& sc = sm_get_shaderc();
                 char fname[64];
-                snprintf(fname, sizeof(fname), "smrast_san_%016llx.comp", (unsigned long long)h);
+                snprintf(fname, sizeof(fname), "smrast_san_%s.comp", h_short.c_str());
                 shaderc_compilation_result_t res = shaderc_compile_into_spv(
                     sc.compiler, san_glsl.data(), san_glsl.size(), shaderc_compute_shader, fname, "main", sc.opts_zero);
                 if (res && shaderc_result_get_compilation_status(res) == shaderc_compilation_status_success) {
@@ -284,6 +282,7 @@ bool sm_sanitize_divergent_workgroup_barrier(std::vector<uint32_t>& spv) {
                         sm_sink_op_sampled_image(rt);
                         sm_promote_ubo_array_to_ssbo(rt);
                         sm_lower_msaa_image_to_1x(rt);
+                        smrast::common::mkdir_p(smrast::common::parent_dir_of(spv_path_s));
                         const std::string tmp_path_s = spv_path_s + ".tmp." + std::to_string((int)getpid()) + "." + std::to_string((unsigned long long)g_tmp_seq.fetch_add(1));
                         const char* tmp_path = tmp_path_s.c_str();
                         std::ofstream fout(tmp_path, std::ios::binary);
@@ -294,7 +293,7 @@ bool sm_sanitize_divergent_workgroup_barrier(std::vector<uint32_t>& spv) {
                         }
                         {
                             std::lock_guard<std::mutex> lk(g_spv_cache_mtx);
-                            g_spv_mem_cache[h] = rt;
+                            g_spv_mem_cache[h_hex] = rt;
                         }
                         spv.swap(rt);
                     }
@@ -310,23 +309,23 @@ bool sm_sanitize_divergent_workgroup_barrier(std::vector<uint32_t>& spv) {
 bool compile_glsl_to_spv(const std::string& glsl, const char* tag,
                          std::vector<uint32_t>& out_spv, std::string& err,
                          bool quiet_on_fail) {
-    static const bool kSpvNoMsaa4 = (sm_config().no_msaa4);
-    uint64_t h = fnv1a_64(glsl.data(), glsl.size()) ^ (kSpvNoMsaa4 ? 0x4D53414130000001ULL : 0x4D53414134000002ULL) ^ 0x4E4D494E00000001ULL;
+    const std::string& abi = sm_get_compiler_abi_tag();
+    const std::string h_hex = smrast::common::hash_spv_source_hex(tag, abi, glsl.data(), glsl.size());
+    const std::string h_short = h_hex.substr(0u, 16u);
 
     // 1. Hot in-memory cache (<1 microsecond)
     {
         std::lock_guard<std::mutex> lk(g_spv_cache_mtx);
-        auto it = g_spv_mem_cache.find(h);
+        auto it = g_spv_mem_cache.find(h_hex);
         if (it != g_spv_mem_cache.end()) {
             out_spv = it->second;
             return true;
         }
     }
 
-    // 2. Warm disk cache (<0.1 ms, written atomically via rename so 16 threads never race!)
-    char spv_name[128];
-    snprintf(spv_name, sizeof(spv_name), "smrast_v13n_cache_%s_%016llx.spv", tag, (unsigned long long)h);
-    const std::string spv_path_s = sm_spv_cache_path(spv_name);
+    // 2. Warm disk cache (<0.1 ms, SHA-256 256-bucket layout, written atomically via rename)
+    const auto cache_root = smrast::common::resolve_cache_root(sm_config().shader_cache_dir);
+    const std::string spv_path_s = smrast::common::make_spv_cache_path(cache_root.dir, abi, tag, h_hex);
     const char* spv_path = spv_path_s.c_str();
     {
         std::ifstream cached(spv_path, std::ios::binary | std::ios::ate);
@@ -338,7 +337,7 @@ bool compile_glsl_to_spv(const std::string& glsl, const char* tag,
                 cached.read((char*)out_spv.data(), sz);
                 if (cached.good() && out_spv[0] == 0x07230203u) {
                     std::lock_guard<std::mutex> lk(g_spv_cache_mtx);
-                    g_spv_mem_cache[h] = out_spv;
+                    g_spv_mem_cache[h_hex] = out_spv;
                     return true;
                 }
                 out_spv.clear();
@@ -350,7 +349,7 @@ bool compile_glsl_to_spv(const std::string& glsl, const char* tag,
     //    glslang emitted a cross-block OpSampledImage before shaderc's internal optimizer could run!)
     GlobalShaderc& sc = sm_get_shaderc();
     char fname[64];
-    snprintf(fname, sizeof(fname), "smrast_%s_%016llx.comp", tag, (unsigned long long)h);
+    snprintf(fname, sizeof(fname), "smrast_%s_%s.comp", tag, h_short.c_str());
     bool used_o0_fallback = false;
     shaderc_compilation_result_t res = shaderc_compile_into_spv(
         sc.compiler, glsl.data(), glsl.size(), shaderc_compute_shader, fname, "main", sc.opts);
@@ -369,7 +368,7 @@ bool compile_glsl_to_spv(const std::string& glsl, const char* tag,
         const char* msg = res ? shaderc_result_get_error_message(res) : "null shaderc result";
         if (!quiet_on_fail) {
             char dump_path[256];
-            snprintf(dump_path, sizeof(dump_path), "/tmp/smrast_fail_%s_%016llx.comp", tag, (unsigned long long)h);
+            snprintf(dump_path, sizeof(dump_path), "/tmp/smrast_fail_%s_%s.comp", tag, h_short.c_str());
             std::ofstream df(dump_path); df << glsl;
             err = std::string("shaderc failed for ") + dump_path + ":\n" + (msg ? msg : "");
             fprintf(stderr, "[SmRast] %s\n", err.c_str());
@@ -437,6 +436,7 @@ bool compile_glsl_to_spv(const std::string& glsl, const char* tag,
     }
 
     {
+        smrast::common::mkdir_p(smrast::common::parent_dir_of(spv_path_s));
         const std::string tmp_path_s = spv_path_s + ".tmp." + std::to_string((int)getpid()) + "." + std::to_string((unsigned long long)g_tmp_seq.fetch_add(1));
         const char* tmp_path = tmp_path_s.c_str();
         std::ofstream out(tmp_path, std::ios::binary);
@@ -469,7 +469,7 @@ bool compile_glsl_to_spv(const std::string& glsl, const char* tag,
     }
     {
         std::lock_guard<std::mutex> lk(g_spv_cache_mtx);
-        g_spv_mem_cache[h] = out_spv;
+        g_spv_mem_cache[h_hex] = out_spv;
     }
     return true;
 }

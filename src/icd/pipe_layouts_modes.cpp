@@ -368,14 +368,40 @@ static std::once_flag g_sm_atexit_once;
 
 static constexpr size_t SM_NV_PCACHE_MAX_BYTES = 2048ull * 1024u * 1024u;
 
-static std::string sm_get_nv_pcache_path() {
-    if (!sm_config().shader_cache_dir.empty()) return sm_config().shader_cache_dir + "/smrast_v13l_nv_pcache.bin";
-    return "/tmp/smrast_v13l_nv_pcache.bin";
+static std::string sm_format_drv_ver(const SmDeviceCapabilities& caps) {
+    if (caps.driver_ver.valid) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%u.%u.%u", caps.driver_ver.major, caps.driver_ver.minor, caps.driver_ver.patch);
+        return buf;
+    }
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "0x%x", caps.driver_version);
+    return buf;
+}
+
+static std::string sm_get_nv_pcache_path(const SmDevice* dev, bool* out_ephemeral = nullptr) {
+    const auto root = smrast::common::resolve_cache_root(sm_config().shader_cache_dir);
+    if (out_ephemeral) *out_ephemeral = root.is_ephemeral;
+    if (dev && dev->pd) {
+        return smrast::common::make_icd_pcache_path(
+            root.dir, sm_get_compiler_abi_tag(),
+            dev->pd->caps.vendor_id, dev->pd->caps.cc_major, dev->pd->caps.cc_minor,
+            sm_format_drv_ver(dev->pd->caps), dev->pd->props.pipelineCacheUUID);
+    }
+    static const uint8_t kZeroUuid[16]{};
+    return smrast::common::make_icd_pcache_path(root.dir, sm_get_compiler_abi_tag(), 0u, 0u, 0u, "0", kZeroUuid);
 }
 
 void sm_load_internal_pipe_cache(SmDevice* dev) {
     if (!dev || !dev->fn.CreatePipelineCache) return;
-    const std::string pcache_path = sm_get_nv_pcache_path();
+    bool pcache_eph = false;
+    const std::string pcache_path = sm_get_nv_pcache_path(dev, &pcache_eph);
+    if (pcache_eph && dev->pd && dev->pd->profile.slow_jit_driver) {
+        static std::once_flag w_once;
+        std::call_once(w_once, [&]() {
+            fprintf(stderr, "[SmRast] WARN: using ephemeral shader cache '%s' on slow-JIT driver; set SMRAST_SHADER_CACHE_DIR to a persistent path\n", pcache_path.c_str());
+        });
+    }
     std::vector<uint8_t> init_data;
     if (FILE* f = fopen(pcache_path.c_str(), "rb")) {
         if (fseek(f, 0, SEEK_END) == 0) {
@@ -434,7 +460,8 @@ void sm_save_internal_pipe_cache(SmDevice* dev) {
         dev->pcache_last_save_ns.store(now_ns, std::memory_order_relaxed);
         return;
     }
-    const std::string pcache_path = sm_get_nv_pcache_path();
+    const std::string pcache_path = sm_get_nv_pcache_path(dev);
+    smrast::common::mkdir_p(smrast::common::parent_dir_of(pcache_path));
     const std::string tmp_path = pcache_path + ".tmp." + std::to_string((int)getpid());
     if (FILE* f = fopen(tmp_path.c_str(), "wb")) {
         bool ok = (fwrite(blob.data(), 1, sz, f) == sz);

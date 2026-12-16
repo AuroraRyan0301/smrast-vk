@@ -1,8 +1,8 @@
 CXX := g++
 AR := ar
 VK_EXTRA_INC ?=
-CXXFLAGS := -O3 -std=c++17 -fPIC -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-parameter -Wno-unused-function -Iinclude -I/usr/include/spirv_cross $(VK_EXTRA_INC)
-LIB_CXXFLAGS := -O3 -std=c++17 -fPIC -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-parameter -Wno-unused-function -Iinclude $(VK_EXTRA_INC)
+CXXFLAGS := -O3 -std=c++17 -fPIC -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-parameter -Wno-unused-function -Iinclude -Ibuild -I/usr/include/spirv_cross $(VK_EXTRA_INC)
+LIB_CXXFLAGS := -O3 -std=c++17 -fPIC -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-parameter -Wno-unused-function -Iinclude -Ibuild $(VK_EXTRA_INC)
 SHADERC_LIB ?= -lshaderc
 LDFLAGS := -shared -Wl,--no-undefined -ldl -lspirv-cross-c-shared $(SHADERC_LIB) -lxcb -lxcb-shm -lX11 -lXext -lpthread
 GLSLANG := glslangValidator
@@ -56,10 +56,21 @@ icd: $(TARGET) $(SHADERS)
 
 tools: $(CALLLOG_LAYER) $(CALLLOG_LAYER_JSON) $(VCLOCK_LIB) $(BUILD_DIR)/smrast_replay $(BUILD_DIR)/smrast_trace_compile $(BUILD_DIR)/smrast_compile_verify $(BUILD_DIR)/smrast_trace_graph $(BUILD_DIR)/smrast_index_forge $(BUILD_DIR)/smrast_smas02_bench
 
+ABI_SHA_SRCS := $(sort $(wildcard src/spirv_lower*.cpp src/spirv/*.cpp include/smrast_spirv*.h include/smrast/spirv/*.h shaders/*.comp))
+ABI_SHA_HDR := $(BUILD_DIR)/smrast_abi_sha.h
+
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/%.o: src/%.cpp | $(BUILD_DIR)
+$(ABI_SHA_HDR): $(ABI_SHA_SRCS) | $(BUILD_DIR)
+	@h=$$(LC_ALL=C cat $(ABI_SHA_SRCS) | sha256sum | cut -c1-16); \
+	printf '#pragma once\n#define SMRAST_COMPILER_ABI_SRC_SHA "%s"\n' "$$h" > $@.tmp; \
+	cmp -s $@.tmp $@ || mv $@.tmp $@; \
+	rm -f $@.tmp
+
+$(BUILD_DIR)/spirv_lower.o $(BUILD_DIR)/icd/pipe_layouts_modes.o $(BUILD_DIR)/smrast_hopper_ptx.o $(BUILD_DIR)/replay/engine_init.o: $(ABI_SHA_HDR)
+
+$(BUILD_DIR)/%.o: src/%.cpp | $(BUILD_DIR) $(ABI_SHA_HDR)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
@@ -211,19 +222,19 @@ $(BUILD_DIR)/test_vk13_game_features: bench/test_vk13_game_features.cpp bench/in
 	$(CXX) -O3 -std=c++17 bench/test_vk13_game_features.cpp -o $@ -lvulkan -lm
 
 UNIT_SRCS := tests/test_unit.cpp src/icd/ring_allocator.cpp src/icd/barrier_tracker.cpp $(SPIRV_SRCS) src/smrast_batch_plan.cpp $(TRACE_SRCS) $(SYNC_SRCS) $(TAP_SRCS) $(CAPTURE_SRCS) src/replay/checkpoint.cpp src/replay/zstd_pool.cpp src/c_api.cpp
-UNIT_HDRS := include/smrast/icd/ring_allocator.h include/smrast/icd/barrier_tracker.h include/smrast_flags.h include/smrast_config.h include/smrast_batch_plan.h include/smrast_dispatch.h include/smrast_caps.h include/smrast_spirv_defs.h include/smrast_spirv_ir.h include/smrast_trace_compiler.h include/smrast_replay_tap.h include/smrast_asset_index.h include/smrast/sync/sync_graph.h include/smrast/sync/runtime_scheduler.h include/smrast/sync/retirement_queue.h include/smrast/trace/trace_scanner.h include/smrast/trace/wire_decoder.h include/smrast/trace/frame_ir.h include/smrast/common/checked_math.h include/smrast/common/host_quota.h include/smrast/common/ts_interval.h include/smrast/tap/visibility_provider.h include/smrast/tap/async_writer.h include/smrast/tap/exr_writer.h include/smrast/tap/output_pipeline.h include/smrast/asset/smas02_reader.h include/smrast/replay/resource_version.h include/smrast/replay/bda_relocator.h include/smrast/replay/image_layout_tracker.h include/smrast/replay/ds_rename.h include/smrast/replay/upload_merge.h include/smrast/spirv/glsl_rewriter.h include/smrast/c_api.h include/smrast/capture/calllog_internal.h tests/doctest.h
+UNIT_HDRS := include/smrast/icd/ring_allocator.h include/smrast/icd/barrier_tracker.h include/smrast_flags.h include/smrast_config.h include/smrast_batch_plan.h include/smrast_dispatch.h include/smrast_caps.h include/smrast_spirv_defs.h include/smrast_spirv_ir.h include/smrast_trace_compiler.h include/smrast_replay_tap.h include/smrast_asset_index.h include/smrast/sync/sync_graph.h include/smrast/sync/runtime_scheduler.h include/smrast/sync/retirement_queue.h include/smrast/trace/trace_scanner.h include/smrast/trace/wire_decoder.h include/smrast/trace/frame_ir.h include/smrast/common/checked_math.h include/smrast/common/cache_key.h $(ABI_SHA_HDR) include/smrast/common/host_quota.h include/smrast/common/ts_interval.h include/smrast/tap/visibility_provider.h include/smrast/tap/async_writer.h include/smrast/tap/exr_writer.h include/smrast/tap/output_pipeline.h include/smrast/asset/smas02_reader.h include/smrast/replay/resource_version.h include/smrast/replay/bda_relocator.h include/smrast/replay/image_layout_tracker.h include/smrast/replay/ds_rename.h include/smrast/replay/upload_merge.h include/smrast/spirv/glsl_rewriter.h include/smrast/c_api.h include/smrast/capture/calllog_internal.h tests/doctest.h
 
 $(BUILD_DIR)/test_unit: $(UNIT_SRCS) $(UNIT_HDRS) | $(BUILD_DIR)
-	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -Wno-unused-const-variable -Wno-unused-parameter -Wno-unused-function -Iinclude -Itests $(UNIT_SRCS) -o $@ -ldl -lpthread
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -Wno-unused-const-variable -Wno-unused-parameter -Wno-unused-function -Iinclude -Ibuild -Itests $(UNIT_SRCS) -o $@ -ldl -lpthread
 
 $(BUILD_DIR)/test_unit_asan: $(UNIT_SRCS) $(UNIT_HDRS) | $(BUILD_DIR)
-	$(CXX) -O1 -g -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Wno-missing-field-initializers -Wno-unused-const-variable -Wno-unused-parameter -Wno-unused-function -Iinclude -Itests $(UNIT_SRCS) -o $@ -ldl -lpthread
+	$(CXX) -O1 -g -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Wno-missing-field-initializers -Wno-unused-const-variable -Wno-unused-parameter -Wno-unused-function -Iinclude -Ibuild -Itests $(UNIT_SRCS) -o $@ -ldl -lpthread
 
 $(BUILD_DIR)/test_unit_tsan: $(UNIT_SRCS) $(UNIT_HDRS) | $(BUILD_DIR)
-	$(CXX) -O1 -g -std=c++17 -fsanitize=thread -fno-omit-frame-pointer -Wall -Wextra -Werror -Wno-missing-field-initializers -Wno-unused-const-variable -Wno-unused-parameter -Wno-unused-function -Iinclude -Itests $(UNIT_SRCS) -o $@ -ldl -lpthread
+	$(CXX) -O1 -g -std=c++17 -fsanitize=thread -fno-omit-frame-pointer -Wall -Wextra -Werror -Wno-missing-field-initializers -Wno-unused-const-variable -Wno-unused-parameter -Wno-unused-function -Iinclude -Ibuild -Itests $(UNIT_SRCS) -o $@ -ldl -lpthread
 
 $(BUILD_DIR)/test_unit_noknobs: $(UNIT_SRCS) $(UNIT_HDRS) | $(BUILD_DIR)
-	$(CXX) -O2 -std=c++17 -DSMRAST_ENABLE_INTERNAL_KNOBS=0 -Wall -Wextra -Werror -Wno-missing-field-initializers -Wno-unused-const-variable -Wno-unused-parameter -Wno-unused-function -Iinclude -Itests $(UNIT_SRCS) -o $@ -ldl -lpthread
+	$(CXX) -O2 -std=c++17 -DSMRAST_ENABLE_INTERNAL_KNOBS=0 -Wall -Wextra -Werror -Wno-missing-field-initializers -Wno-unused-const-variable -Wno-unused-parameter -Wno-unused-function -Iinclude -Ibuild -Itests $(UNIT_SRCS) -o $@ -ldl -lpthread
 
 test-unit: $(BUILD_DIR)/test_unit
 	./$(BUILD_DIR)/test_unit
@@ -239,20 +250,20 @@ test-unit-noknobs: $(BUILD_DIR)/test_unit_noknobs
 
 FUZZ_SRCS := tests/fuzz_smcl_smas02.cpp $(SYNC_SRCS) $(TRACE_SRCS) $(SPIRV_SRCS) src/asset/smas02_reader.cpp
 $(BUILD_DIR)/fuzz_smcl_smas02_smoke: $(FUZZ_SRCS) | $(BUILD_DIR)
-	$(CXX) -O1 -g -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Iinclude $(FUZZ_SRCS) -o $@ -ldl -lpthread
+	$(CXX) -O1 -g -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Iinclude -Ibuild $(FUZZ_SRCS) -o $@ -ldl -lpthread
 
 fuzz-smoke: $(BUILD_DIR)/fuzz_smcl_smas02_smoke
 	ASAN_OPTIONS=detect_leaks=0 ./$(BUILD_DIR)/fuzz_smcl_smas02_smoke
 
 $(BUILD_DIR)/smrast_dirty_diff_test: tools/smrast_dirty_diff_test.cpp $(LIB_CAPTURE) $(LIB_REPLAY) $(LIB_SYNC) $(LIB_TRACE) include/smrast_calllog.h | $(BUILD_DIR)
-	$(CXX) -O2 -std=c++17 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Iinclude tools/smrast_dirty_diff_test.cpp $(LIB_CAPTURE) $(LIB_REPLAY) $(LIB_TAP) $(LIB_SPIRV) $(LIB_SYNC) $(LIB_TRACE) -o $@ -ldl -lpthread
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Iinclude -Ibuild tools/smrast_dirty_diff_test.cpp $(LIB_CAPTURE) $(LIB_REPLAY) $(LIB_TAP) $(LIB_SPIRV) $(LIB_SYNC) $(LIB_TRACE) -o $@ -ldl -lpthread
 
 test-dirty-backends: $(BUILD_DIR)/smrast_dirty_diff_test
 	./$(BUILD_DIR)/smrast_dirty_diff_test
 
 FAULT_INJ_SRCS := tests/test_fault_injection.cpp $(SPIRV_SRCS) $(TRACE_SRCS) $(SYNC_SRCS) $(TAP_SRCS)
 $(BUILD_DIR)/test_fault_injection: $(FAULT_INJ_SRCS) $(UNIT_HDRS) | $(BUILD_DIR)
-	$(CXX) -O1 -g -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Wno-unused-const-variable -Iinclude -Itests $(FAULT_INJ_SRCS) -o $@ -ldl -lpthread
+	$(CXX) -O1 -g -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Wno-unused-const-variable -Iinclude -Ibuild -Itests $(FAULT_INJ_SRCS) -o $@ -ldl -lpthread
 
 test-fault-injection: $(BUILD_DIR)/test_fault_injection
 	ASAN_OPTIONS=detect_leaks=0 ./$(BUILD_DIR)/test_fault_injection

@@ -20,6 +20,7 @@
 #include "smrast/trace/frame_ir.h"
 #include "smrast/replay/frame_driver.h"
 #include "smrast/common/checked_math.h"
+#include "smrast/common/cache_key.h"
 #include "smrast/common/host_quota.h"
 #include "smrast/common/ts_interval.h"
 #include "smrast/c_api.h"
@@ -7318,4 +7319,60 @@ TEST_CASE("ts_interval: oversized CB chunk split and GPU-active vs bubble interv
         CHECK_EQ(norm[1].start_ns, 0ull);
         CHECK_EQ(norm[1].end_ns, 70ull);
     }
+}
+
+TEST_CASE("cache_key: root resolution, ABI hash, 256-bucket spv, and pcache bucketing") {
+    using namespace smrast::common;
+    auto r1 = resolve_cache_root("/data/cache/", "/xdg", "/home/u");
+    CHECK(r1.dir == "/data/cache");
+    CHECK(!r1.is_ephemeral);
+
+    auto r2 = resolve_cache_root("/tmp/mycache", "/xdg", "/home/u");
+    CHECK(r2.dir == "/tmp/mycache");
+    CHECK(r2.is_ephemeral);
+
+    auto r3 = resolve_cache_root("", "/xdg", "/home/u");
+    CHECK(r3.dir == "/xdg/smrast");
+    CHECK(!r3.is_ephemeral);
+
+    auto r4 = resolve_cache_root("", "", "/home/u");
+    CHECK(r4.dir == "/home/u/.cache/smrast");
+    CHECK(!r4.is_ephemeral);
+
+    auto r5 = resolve_cache_root("", "", "");
+    CHECK(r5.dir == "/tmp/smrast_cache");
+    CHECK(r5.is_ephemeral);
+
+    CHECK(std::string(SMRAST_COMPILER_ABI_SRC_SHA).size() >= 3u);
+    auto a1 = make_compiler_abi_tag("0123456789abcdef", 0x10600u, 1u, "vk1.3_msaa4");
+    auto a2 = make_compiler_abi_tag("0123456789abcdee", 0x10600u, 1u, "vk1.3_msaa4");
+    auto a3 = make_compiler_abi_tag("0123456789abcdef", 0x10600u, 2u, "vk1.3_msaa4");
+    CHECK(a1.size() == 16u);
+    CHECK(a1 != a2);
+    CHECK(a1 != a3);
+
+    const std::string g1 = "#version 460\nvoid main(){}\n";
+    const std::string g2 = "#version 460\nvoid main(){ }\n";
+    auto h1 = hash_spv_source_hex("fs", a1, g1.data(), g1.size());
+    auto h2 = hash_spv_source_hex("fs", a1, g2.data(), g2.size());
+    auto h3 = hash_spv_source_hex("fs", a2, g1.data(), g1.size());
+    CHECK(h1.size() == 64u);
+    CHECK(h1 != h2);
+    CHECK(h1 != h3);
+    auto sp1 = make_spv_cache_path("/var/cache/sm", a1, "fs", h1);
+    CHECK(sp1 == "/var/cache/sm/spv/" + a1 + "/" + h1.substr(0, 2) + "/fs_" + h1 + ".spv");
+
+    uint8_t u1[16]{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    uint8_t u2[16]{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,17};
+    auto p1 = make_icd_pcache_path("/var/cache/sm", a1, 0x10deu, 9u, 0u, "535.161.08", u1);
+    auto p2 = make_icd_pcache_path("/var/cache/sm", a1, 0x10deu, 12u, 0u, "595.99.02", u1);
+    auto p3 = make_icd_pcache_path("/var/cache/sm", a1, 0x10deu, 9u, 0u, "535.161.08", u2);
+    CHECK(p1 != p2);
+    CHECK(p1 != p3);
+    CHECK(p1.find("/pcache/" + a1 + "/v10de_cc9_0_drv535.161.08_pcu0102030405060708090a0b0c0d0e0f10/icd.pcache") != std::string::npos);
+
+    auto c1 = make_ptx_cubin_path("/var/cache/sm", "fine_v17", ".version 8.2", 12, 9, 0, true, "535.161.08", false, true);
+    auto c2 = make_ptx_cubin_path("/var/cache/sm", "fine_v17", ".version 8.2", 12, 9, 0, true, "535.161.08", false, false);
+    CHECK(c1 != c2);
+    CHECK(c1.find("_sm90a_drv535.161.08.cubin") != std::string::npos);
 }
