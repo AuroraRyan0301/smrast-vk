@@ -7449,3 +7449,14 @@ TEST_CASE("cache_key: flocked multi-process pcache merge, atomic rename, and cap
     rmdir((dir + "/sub").c_str());
     rmdir(dir.c_str());
 }
+
+TEST_CASE("cache_key: select_async_compile_workers scales with HostQuota and honors override") {
+    using smrast::common::select_async_compile_workers;
+    CHECK(select_async_compile_workers(1u, 0u) == 4u);
+    CHECK(select_async_compile_workers(8u, 0u) == 4u);
+    CHECK(select_async_compile_workers(16u, 0u) == 8u);
+    CHECK(select_async_compile_workers(47u, 0u) == 16u);
+    CHECK(select_async_compile_workers(64u, 0u) == 16u);
+    CHECK(select_async_compile_workers(64u, 2u) == 2u);
+    CHECK(select_async_compile_workers(64u, 128u) == 64u);
+}

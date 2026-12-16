@@ -1,5 +1,6 @@
 // pipe_layouts_modes.cpp — Pipeline layouts, RenderPass, Framebuffer, stats, and mode pipeline creation
 #include "pipe_local.h"
+#include "smrast/common/host_quota.h"
 
 VKAPI_ATTR VkResult VKAPI_CALL sm_CreatePipelineLayout(VkDevice d, const VkPipelineLayoutCreateInfo* ci, const VkAllocationCallbacks*, VkPipelineLayout* out) {
     if (!d || !ci || !out) return VK_ERROR_INITIALIZATION_FAILED;
@@ -396,7 +397,7 @@ void sm_load_internal_pipe_cache(SmDevice* dev) {
     if (!dev || !dev->fn.CreatePipelineCache) return;
     bool pcache_eph = false;
     const std::string pcache_path = sm_get_nv_pcache_path(dev, &pcache_eph);
-    if (pcache_eph && dev->pd && dev->pd->profile.slow_jit_driver) {
+    if (pcache_eph && dev->pd && (dev->pd->caps.vendor_id == 0x10deu && dev->pd->caps.driver_ver.valid && dev->pd->caps.driver_ver.major < 550u)) {
         static std::once_flag w_once;
         std::call_once(w_once, [&]() {
             fprintf(stderr, "[SmRast] WARN: using ephemeral shader cache '%s' on slow-JIT driver; set SMRAST_SHADER_CACHE_DIR to a persistent path\n", pcache_path.c_str());
@@ -586,7 +587,8 @@ void sm_start_async_compiler(SmDevice* dev) {
     }
     static const bool kNoAsync = (sm_config().no_async_compile);
     if (kNoAsync) return;
-    const uint32_t n_workers = 4u;
+    const uint32_t n_workers = smrast::common::select_async_compile_workers(
+        smrast::common::cached_host_quota().effective_cpus, sm_config().async_compile_workers);
     dev->async_stop = false;
     dev->async_workers.reserve(n_workers);
     for (uint32_t i = 0; i < n_workers; ++i) {
@@ -604,7 +606,8 @@ void sm_start_async_compiler(SmDevice* dev) {
                 if (sp && !sp->destroyed.load(std::memory_order_acquire) && !g_sm_process_exiting.load(std::memory_order_acquire)) {
                     if (job.kind == 0u) {
                         sm_ensure_gfx_pipe_compiled(dev, sp);
-                        if (!sp->destroyed.load(std::memory_order_acquire) && !g_sm_process_exiting.load(std::memory_order_acquire) &&
+                        if (sm_config().eager_mode_variants &&
+                            !sp->destroyed.load(std::memory_order_acquire) && !g_sm_process_exiting.load(std::memory_order_acquire) &&
                             sp->fs_comp_pipe != VK_NULL_HANDLE && sp->fs_comp_mod != VK_NULL_HANDLE) {
                             sm_get_fs_mode_pipe(dev, sp, 1u, false);
                             if (sm_pipe_may_use_m4(sp) && (sp->fs_fused_blend_ok || sp->fs_fused_depth_ok) && !sp->destroyed.load(std::memory_order_acquire)) {
