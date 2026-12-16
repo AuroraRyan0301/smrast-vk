@@ -899,7 +899,7 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
             bool will_ind = scb->blend_any_ind || is_indirect;
             bool need_bflush = !scb->blend_mats.empty() && (
                 scb->blend_pool_key != bkey ||
-                scb->blend_order.size() >= max_k ||
+                scb->blend_order.size() >= sm_max_coalesced_draws(will_ind, max_k) ||
                 (mi < 0 && scb->blend_mats.size() >= b_max_mats) ||
                 (!will_ind && (scb->blend_accum_verts + total_verts > std::min(extra_v_base, 2800000u) ||
                                scb->blend_accum_tris  + total_tris  > std::min(extra_t_base, 1200000u))));

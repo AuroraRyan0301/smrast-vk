@@ -259,7 +259,7 @@ bool DrawCoreCtx::prepare_ubos() {
     }
     if (is_light_mark || is_light_shade_cand || occ_direct_ok) rslot = 0u;
     uint32_t req_v = is_indirect ? 4000000u : (total_verts + 900000u);
-    uint32_t req_t = is_indirect ? 1800000u : (total_tris * (use_prim_bin ? (poly_non_fill ? 6u : 2u) : 1u) + 390000u);
+    uint32_t req_t = is_indirect ? SM_MAX_TRIS_PER_DRAW : (total_tris * (use_prim_bin ? (poly_non_fill ? 6u : 2u) : 1u) + 390000u);
     {
         auto& S_pre = dev->rast.slot(rslot);
         bool grow_vis  = (S_pre.vis_buf != VK_NULL_HANDLE && (W > S_pre.cur_w || H > S_pre.cur_h));

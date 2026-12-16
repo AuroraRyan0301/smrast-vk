@@ -450,8 +450,8 @@ void sm_flush_draw_batch(SmCommandBuffer* scb, bool rotate_slot) {
                             (bj.fine_rflags & kFineMask) != (bi.fine_rflags & kFineMask) ||
                             bj.fine_rflags2 != bi.fine_rflags2 || bj.min_db != bi.min_db || bj.max_db != bi.max_db ||
                             bj.eff_dwrite != bi.eff_dwrite || bj.can_use_hiz != bi.can_use_hiz) continue;
-                        if (sum_k + bj.draws.size() > SM_MEGA_MAX_DRAWS) continue;
                         bool next_ind = any_ind || bj.is_indirect;
+                        if (sum_k + bj.draws.size() > sm_max_coalesced_draws(next_ind, SM_MEGA_MAX_DRAWS)) continue;
                         if (!next_ind && (sum_v + bj.accum_verts > std::min(bi.extra_v_base, 2800000u) ||
                                           sum_t + bj.accum_tris  > std::min(bi.extra_t_base, 1200000u))) continue;
                         dgrp_idx.push_back(j);
@@ -531,8 +531,8 @@ void sm_flush_draw_batch(SmCommandBuffer* scb, bool rotate_slot) {
                         (bj.fine_rflags & kFineMask) != (bi.fine_rflags & kFineMask) ||
                         bj.fine_rflags2 != bi.fine_rflags2 || bj.min_db != bi.min_db || bj.max_db != bi.max_db ||
                         bj.eff_dwrite != bi.eff_dwrite || bj.can_use_hiz != bi.can_use_hiz) continue;
-                    if (sum_k + bj.draws.size() > SM_MEGA_MAX_DRAWS) continue;
                     bool next_ind = any_ind || bj.is_indirect;
+                    if (sum_k + bj.draws.size() > sm_max_coalesced_draws(next_ind, SM_MEGA_MAX_DRAWS)) continue;
                     if (!next_ind && (sum_v + bj.accum_verts > std::min(bi.extra_v_base, 2800000u) ||
                                       sum_t + bj.accum_tris  > std::min(bi.extra_t_base, 1200000u))) continue;
                     claimed[j] = 1u;
@@ -621,8 +621,8 @@ void sm_flush_draw_batch(SmCommandBuffer* scb, bool rotate_slot) {
                         (bj.fine_rflags & kFineMask) != (bi.fine_rflags & kFineMask) ||
                         bj.fine_rflags2 != bi.fine_rflags2 || bj.min_db != bi.min_db || bj.max_db != bi.max_db ||
                         bj.eff_dwrite != bi.eff_dwrite || bj.can_use_hiz != bi.can_use_hiz) continue;
-                    if (sum_k + bj.draws.size() > SM_MEGA_MAX_DRAWS) continue;
                     bool next_ind = any_ind || bj.is_indirect;
+                    if (sum_k + bj.draws.size() > sm_max_coalesced_draws(next_ind, SM_MEGA_MAX_DRAWS)) continue;
                     if (!next_ind && (sum_v + bj.accum_verts > std::min(bi.extra_v_base, 2800000u) ||
                                       sum_t + bj.accum_tris  > std::min(bi.extra_t_base, 1200000u))) continue;
                     claimed[j] = 1u;

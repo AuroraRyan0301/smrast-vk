@@ -303,7 +303,7 @@ bool sm_ensure_geom_capacity(SmDevice* dev, uint32_t need_verts, uint32_t need_t
         }
         if (dev_vram >= (48ULL << 30)) {
             nv = std::max(nv, 4000000u);
-            nt = std::max(nt, 1800000u);
+            nt = std::max(nt, SM_MAX_TRIS_PER_DRAW);
         }
     }
     // Always reserve extra tail space for near-plane clipped vertices/triangles!
@@ -616,7 +616,7 @@ static bool sm_init_raster_buffers(SmDevice* dev) {
     // Pre-allocate Slot 0: 4.0M verts + 1.8M tris + 1.5M GS-out verts on >=8 GiB GPUs;
     // on <8 GiB GPUs (e.g. 4 GB RTX A400), start at the safe 1M/512k clip-tail floor & auto-grow on demand.
     const bool low_vram_gpu = (dev_vram > 0 && dev_vram < (8ULL << 30));
-    if (!sm_ensure_geom_capacity(dev, low_vram_gpu ? 1048576u : 4000000u, low_vram_gpu ? 524288u : 1800000u, 0u)) return false;
+    if (!sm_ensure_geom_capacity(dev, low_vram_gpu ? 1048576u : 4000000u, low_vram_gpu ? 524288u : SM_MAX_TRIS_PER_DRAW, 0u)) return false;
 
     VkBufferUsageFlags ssbo_u = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     // On <8 GiB GPUs, allocate a minimal 1 MiB placeholder and grow lazily to 1.5M on first TES/GS/Mesh draw

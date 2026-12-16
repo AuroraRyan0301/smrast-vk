@@ -366,7 +366,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateComputePipelines(
 std::atomic<bool> g_sm_process_exiting{false};
 static std::once_flag g_sm_atexit_once;
 
-static constexpr size_t SM_NV_PCACHE_MAX_BYTES = 512u * 1024u * 1024u;
+static constexpr size_t SM_NV_PCACHE_MAX_BYTES = 2048ull * 1024u * 1024u;
 
 static std::string sm_get_nv_pcache_path() {
     if (!sm_config().shader_cache_dir.empty()) return sm_config().shader_cache_dir + "/smrast_v13l_nv_pcache.bin";

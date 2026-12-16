@@ -57,6 +57,17 @@ constexpr bool sm_is_nontrivial_vrs(uint32_t width, uint32_t height, uint32_t co
     return w > 1u || h > 1u || comb0 != 0u || comb1 != 0u;
 }
 
+// Indirect draw batches have unknown GPU-side vertex/triangle counts at CPU record time.
+// Cap cross-material coalescing (NaniteMultiFS / depth-only MegaBatch / blend pool) below
+// SM_MEGA_MAX_DRAWS so many heterogeneous indirect draws cannot exceed one slot's fixed
+// clip_vert/tri_setup budget and get silently clamped to tv=0/tt=0 by indirect_prep/FusedIP.
+static constexpr uint32_t SM_MAX_INDIRECT_COALESCED_DRAWS = 256u;
+constexpr uint32_t sm_max_coalesced_draws(bool any_indirect, uint32_t direct_max_k) {
+    return any_indirect
+        ? ((direct_max_k < SM_MAX_INDIRECT_COALESCED_DRAWS) ? direct_max_k : SM_MAX_INDIRECT_COALESCED_DRAWS)
+        : direct_max_k;
+}
+
 // Input snapshot to the pure batch-flush decision planner.
 struct SmBatchPlanInput {
     uint32_t draw_count = 0;
