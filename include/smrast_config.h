@@ -27,7 +27,7 @@ struct SmConfig {
     std::string shader_cache_dir;     // SMRAST_SHADER_CACHE_DIR
     std::string profile = "auto";     // SMRAST_PROFILE (auto|h20|h100|rtx|mi300x|rdna|intel|generic)
     std::string raster_path;          // SMRAST_RASTER_PATH (auto|reference|optimized)
-    std::string hopper_ptx;           // SMRAST_HOPPER_PTX ("0" disables Hopper PTX)
+    std::string hopper_ptx;           // SMRAST_HOPPER_PTX ("1" enables Hopper PTX; disabled by default)
     int32_t     gpu_index = -1;       // SMRAST_GPU_INDEX (-1 = auto/all)
     int32_t     force_compute_qf = -1;// SMRAST_FORCE_COMPUTE_QF (-1 = auto)
     uint64_t    vram_cap_bytes = 0;   // SMRAST_VRAM_CAP_MB (0 = uncapped)

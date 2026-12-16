@@ -500,7 +500,7 @@ SmBackendProfile sm_build_backend_profile(const SmDeviceCapabilities& caps, cons
     const uint32_t eff_cc = (caps.vendor_id == 0x10DEu && caps.cc_major > 0u)
         ? caps.cc_major
         : ((eff_vc == SmVendorClass::NVIDIA_HOPPER) ? 9u : 0u);
-    prof.enable_hopper_ptx = (cfg.hopper_ptx == "1") || (cfg.hopper_ptx != "0" && eff_cc >= 9u);
+    prof.enable_hopper_ptx = (cfg.hopper_ptx == "1");
     prof.hopper_use_uber_kernel = !cfg.hopper_no_uber &&
                                   (eff_cc == 9u || (cfg.hopper_uber_present && cfg.hopper_uber && eff_cc >= 9u));
     prof.hopper_use_fine_v17 = (eff_cc == 9u);

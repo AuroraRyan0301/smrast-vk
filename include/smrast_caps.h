@@ -144,7 +144,7 @@ struct SmBackendProfile {
     bool enable_persistent_ws = true;           // Persistent work-stealing dispatch
     bool has_rebar = false;                     // >= 1 GiB BAR1 (non-UMA, not blocked by disable_bar1_hvv / no_rebar)
     uint32_t effective_smem_bytes = 0u;         // max_smem_optin if probed, else max_compute_shared_mem
-    bool enable_hopper_ptx = false;             // Hopper PTX backend gate
+    bool enable_hopper_ptx = false;             // Hopper PTX backend gate (default off; opt-in via SMRAST_HOPPER_PTX=1)
     bool hopper_use_uber_kernel = false;        // Single-launch Bin+Fine+HiZ uber-kernel (cc 9.x default when PTX enabled)
     bool hopper_use_fine_v17 = false;           // Persistent fine_v17 kernel (cc 9.x only; N16 hang on cc >= 10)
     uint32_t hopper_fine_mult = 0u;             // Default persistent fine CTA/SM multiplier (4 on cc 9.x, 0 otherwise)

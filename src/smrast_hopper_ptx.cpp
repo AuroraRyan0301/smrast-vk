@@ -2840,7 +2840,7 @@ bool sm_hopper_init(SmDevice* dev) {
     auto& H = dev->hopper;
 
     const SmConfig& cfg = sm_config();
-    if (cfg.hopper_ptx == "0" || (dev->pd && dev->pd->caps.cc_major > 0u && !dev->pd->profile.enable_hopper_ptx)) {
+    if (!dev->pd || !dev->pd->profile.enable_hopper_ptx) {
         return false;
     }
     if (!dev->has_bda || !dev->fn.CreateCuModuleNVX || !dev->fn.CreateCuFunctionNVX || !dev->fn.CmdCuLaunchKernelNVX) {

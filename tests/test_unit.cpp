@@ -7027,7 +7027,7 @@ TEST_CASE("smrast_caps: driver decode, SM scaling, Hopper BAR1 gate, resource pl
     CHECK(ph.disable_bar1_hvv);
     CHECK_FALSE(ph.has_rebar); // blocked by Hopper <550 disable_bar1_hvv
     CHECK_EQ(ph.effective_smem_bytes, 232448u);
-    CHECK(ph.enable_hopper_ptx);
+    CHECK_FALSE(ph.enable_hopper_ptx); // disabled by default; opt-in via SMRAST_HOPPER_PTX=1
     CHECK(ph.hopper_use_uber_kernel);
     CHECK(ph.hopper_use_fine_v17);
     CHECK_EQ(ph.hopper_fine_mult, 4u);
@@ -7053,6 +7053,7 @@ TEST_CASE("smrast_caps: driver decode, SM scaling, Hopper BAR1 gate, resource pl
     bw_6000d.max_compute_shared_mem = 49152u;
     auto pbw = sm_build_backend_profile(bw_6000d, c_def);
     CHECK(pbw.has_rebar);
+    CHECK_FALSE(pbw.enable_hopper_ptx);
     CHECK_EQ(pbw.effective_smem_bytes, 49152u); // falls back to Vulkan limit when opt-in == 0
     CHECK_FALSE(pbw.hopper_use_uber_kernel);
     CHECK_FALSE(pbw.hopper_use_fine_v17);
@@ -7064,6 +7065,9 @@ TEST_CASE("smrast_caps: driver decode, SM scaling, Hopper BAR1 gate, resource pl
     SmConfig c_ptx_off{};
     c_ptx_off.hopper_ptx = "0";
     CHECK_FALSE(sm_build_backend_profile(h20_r535, c_ptx_off).enable_hopper_ptx);
+    SmConfig c_ptx_h{};
+    c_ptx_h.hopper_ptx = "1";
+    CHECK(sm_build_backend_profile(h20_r535, c_ptx_h).enable_hopper_ptx);
     SmConfig c_ptx_on{};
     c_ptx_on.hopper_ptx = "1";
     c_ptx_on.hopper_uber_present = true;
