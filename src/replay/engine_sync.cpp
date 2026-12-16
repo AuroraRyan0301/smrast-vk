@@ -185,6 +185,22 @@ void VkReplayEngine::reap_mq_slot(uint8_t lane) {
     while (!mq_inflight[lane].empty()) {
         auto& front = mq_inflight[lane].front();
         if (GetFenceStatus(dev, front.fence) != VK_SUCCESS) break;
+        const uint32_t np = front.ts_active_pairs;
+        if (np > 0u && front.ts_pool && GetQueryPoolResults && timestamp_period_ns > 0.0f && timestamp_valid_bits > 0u) {
+            uint64_t stack_ts[32]{};
+            std::vector<uint64_t> heap_ts;
+            const uint32_t nq = np * 2u;
+            uint64_t* ts = stack_ts;
+            if (nq > 32u) { heap_ts.assign(nq, 0ull); ts = heap_ts.data(); }
+            if (GetQueryPoolResults(dev, front.ts_pool, 0u, nq, nq * sizeof(uint64_t), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+                const uint64_t mask = (timestamp_valid_bits >= 64u) ? ~0ull : ((1ull << timestamp_valid_bits) - 1ull);
+                for (uint32_t k = 0u; k < np; ++k) {
+                    bench_gpu_ts_raw.push_back({front.ts_fid, ts[2u * k] & mask, ts[2u * k + 1u] & mask, lane});
+                }
+            }
+        }
+        front.ts_active_pairs = 0u;
+        front.ts_fid = 0ull;
         if (lane < 3u && front.lane_seq > lane_completed_val[lane]) {
             lane_completed_val[lane] = front.lane_seq;
             advanced = true;
@@ -199,6 +215,65 @@ void VkReplayEngine::reap_mq_slot(uint8_t lane) {
         ds_renamer.reap(retired_submit_seq, lane_completed_val);
         if (!has_gpu_work_inflight()) bound_non_uab_ds.clear();
     }
+}
+
+bool VkReplayEngine::prepare_slot_gpu_ts(MqExecSlot& ms, uint64_t fid, uint32_t num_pairs) {
+    if (!gpu_ts_enabled || num_pairs == 0u || !ms.cp || !CreateQueryPool || !AllocateCommandBuffers ||
+        !BeginCommandBuffer || !EndCommandBuffer || !CmdResetQueryPool || !CmdWriteTimestamp) return false;
+    if (ms.ts_pool == VK_NULL_HANDLE || ms.ts_pool_pairs < num_pairs) {
+        if (ms.ts_pool != VK_NULL_HANDLE && DestroyQueryPool) {
+            DestroyQueryPool(dev, ms.ts_pool, nullptr);
+            ms.ts_pool = VK_NULL_HANDLE;
+            ms.ts_pool_pairs = 0u;
+        } else if (ms.ts_pool != VK_NULL_HANDLE) {
+            abandoned_ts_pools.push_back(ms.ts_pool);
+            ms.ts_pool = VK_NULL_HANDLE;
+            ms.ts_pool_pairs = 0u;
+        }
+        VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, num_pairs * 2u, 0};
+        if (CreateQueryPool(dev, &qpci, nullptr, &ms.ts_pool) != VK_SUCCESS || !ms.ts_pool) {
+            ms.ts_pool = VK_NULL_HANDLE;
+            ms.ts_pool_pairs = 0u;
+            return false;
+        }
+        ms.ts_pool_pairs = num_pairs;
+    }
+    const size_t need_cbs = static_cast<size_t>(num_pairs) * 2u;
+    if (ms.ts_cbs.size() < need_cbs) {
+        const size_t add = need_cbs - ms.ts_cbs.size();
+        std::vector<VkCommandBuffer> extra(add, VK_NULL_HANDLE);
+        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr,
+            ms.cp, VK_COMMAND_BUFFER_LEVEL_PRIMARY, static_cast<uint32_t>(add)};
+        if (AllocateCommandBuffers(dev, &cbai, extra.data()) != VK_SUCCESS) return false;
+        for (VkCommandBuffer c : extra) if (!c) return false;
+        ms.ts_cbs.insert(ms.ts_cbs.end(), extra.begin(), extra.end());
+    }
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+    for (uint32_t k = 0u; k < num_pairs; ++k) {
+        VkCommandBuffer bcb = ms.ts_cbs[2u * k];
+        VkCommandBuffer ecb = ms.ts_cbs[2u * k + 1u];
+        BeginCommandBuffer(bcb, &bi);
+        CmdResetQueryPool(bcb, ms.ts_pool, 2u * k, 2u);
+        CmdWriteTimestamp(bcb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ms.ts_pool, 2u * k);
+        EndCommandBuffer(bcb);
+        BeginCommandBuffer(ecb, &bi);
+        CmdWriteTimestamp(ecb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ms.ts_pool, 2u * k + 1u);
+        EndCommandBuffer(ecb);
+    }
+    ms.ts_active_pairs = num_pairs;
+    ms.ts_fid = fid;
+    return true;
+}
+
+void VkReplayEngine::flush_gpu_ts_samples() {
+    for (uint8_t l = 0u; l < 3u; ++l) {
+        if (WaitForFences && !mq_inflight[l].empty() && mq_inflight[l].back().fence && !device_lost) {
+            (void)WaitForFences(dev, 1u, &mq_inflight[l].back().fence, VK_TRUE, 5000000000ull);
+        }
+        reap_mq_slot(l);
+    }
+    smrast::common::sm_normalize_gpu_ts_raw_ticks(
+        bench_gpu_ts_raw, timestamp_valid_bits, static_cast<double>(timestamp_period_ns), bench_gpu_ts_intervals);
 }
 
 VkResult VkReplayEngine::submit_aux_cb_wait(VkQueue target_q) {

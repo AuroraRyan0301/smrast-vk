@@ -378,6 +378,13 @@ bool VkReplayEngine::init(const std::string& icd_path, uint32_t gpu_index, const
     if (CreateCommandPool(dev, &cpci, nullptr, &cp) != VK_SUCCESS) return false;
     VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cp, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
     if (AllocateCommandBuffers(dev, &cbai, &aux_cb) != VK_SUCCESS) return false;
+    {
+        const bool no_ts = (getenv("SMRAST_NO_GPU_TIMESTAMPS") != nullptr && atoi(getenv("SMRAST_NO_GPU_TIMESTAMPS")) != 0);
+        const bool sw_ts = (getenv("SMRAST_GPU_TIMESTAMPS_SW") != nullptr && atoi(getenv("SMRAST_GPU_TIMESTAMPS_SW")) != 0);
+        gpu_ts_enabled = (!no_ts && (!caps.is_sw_icd || sw_ts) &&
+                          timestamp_period_ns > 0.0f && timestamp_valid_bits > 0u &&
+                          CreateQueryPool && CmdResetQueryPool && CmdWriteTimestamp && GetQueryPoolResults);
+    }
 
     // Initialize 3-slot pipelined command pools + fences (gracefully fall back to sync_mode if missing)
     if (!sync_mode && ResetCommandPool && CreateFence && WaitForFences && ResetFences) {

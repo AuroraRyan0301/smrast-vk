@@ -519,6 +519,8 @@ int main(int argc, char** argv) {
             if (!bench_started && bench_hi >= bench_lo && bench_hi > 0 && fid >= bench_lo && fid <= bench_hi) {
                 // Drain prior frames cleanly before starting bench wall clock so timing is 100% honest!
                 eng.drain_all_gpu(VkReplayEngine::DrainReason::BenchBegin);
+                eng.flush_gpu_ts_samples();
+                eng.reset_gpu_ts_samples();
                 eng.in_steady_state = true;
                 bench_started = true;
                 bench_wall_t0 = std::chrono::steady_clock::now();
@@ -532,6 +534,7 @@ int main(int argc, char** argv) {
 
             double dump_ms = 0.0;
             auto ft0 = std::chrono::steady_clock::now();
+            eng.cur_bench_fid = fid;
             eng.cur_prefetched = pf.get();
             eng.begin_frame();
             bool want_tap_frame = false;
@@ -557,6 +560,9 @@ int main(int argc, char** argv) {
                     // Drain all in-flight GPU work for bench_hi before stopping bench wall clock!
                     eng.drain_all_gpu(VkReplayEngine::DrainReason::BenchEnd);
                     bench_full_wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - bench_wall_t0).count();
+                    eng.flush_gpu_ts_samples();
+                    eng.bench_gpu_ts_summary = smrast::common::sm_summarize_gpu_ts_intervals(eng.bench_gpu_ts_intervals, bench_ms.size());
+                    eng.refresh_memory_budget();
                     bench_wall_ms = std::max(0.001, bench_full_wall_ms - bench_dump_ms_total);
                     b_mem1 = eng.prof_mem_ms; b_ds1 = eng.prof_ds_ms; b_cb1 = eng.prof_cb_rec_ms;
                     b_sub1 = eng.prof_submit_ms; b_wait1 = eng.prof_wait_ms; b_io1 = prof_prefetch_wait_ms;
@@ -685,6 +691,12 @@ int main(int argc, char** argv) {
                        (unsigned long long)eng.stat_drain_mem, (unsigned long long)eng.stat_drain_ds, (unsigned long long)eng.stat_drain_frame,
                        (double)(b_batches1 - b_batches0) / nf, (unsigned long long)(b_dsren1 - b_dsren0),
                        (double)(b_sbytes1 - b_sbytes0) / (nf * 1024.0 * 1024.0), (unsigned long long)(b_scopies1 - b_scopies0));
+                if (eng.bench_gpu_ts_summary.valid) {
+                    const auto& ts = eng.bench_gpu_ts_summary;
+                    printf("[smrast_replay --gpu-ts] samples=%zu active=%.3f ms/f (med=%.3f) bubble=%.3f ms/f (med=%.3f) span=%.3f ms/f chunks_split=%llu\n",
+                           ts.samples, ts.active_ms, ts.active_median_ms, ts.bubble_ms, ts.bubble_median_ms, ts.span_ms,
+                           (unsigned long long)eng.stat_submit_chunks_split);
+                }
             }
         }
         uint64_t peak_rss_kib = 0u;
@@ -756,6 +768,17 @@ int main(int argc, char** argv) {
                 const double bench_gpu_wait_ms = (b_wait1 > 0.0) ? (b_wait1 - b_wait0) : eng.prof_wait_ms;
                 const double gpu_wait_pf_ms = bench_ms.empty() ? 0.0 : (bench_gpu_wait_ms / static_cast<double>(bench_ms.size()));
                 fprintf(jf, "  \"gpu_wait_per_frame_ms\": %.4f,\n", gpu_wait_pf_ms);
+                fprintf(jf, "  \"submit_chunks_split\": %llu,\n", (unsigned long long)eng.stat_submit_chunks_split);
+                {
+                    const auto& ts = eng.bench_gpu_ts_summary;
+                    fprintf(jf, "  \"gpu_timestamp_valid\": %s,\n", ts.valid ? "true" : "false");
+                    fprintf(jf, "  \"gpu_ts_samples\": %zu,\n", ts.samples);
+                    fprintf(jf, "  \"gpu_active_ms\": %.4f,\n", ts.active_ms);
+                    fprintf(jf, "  \"gpu_active_median_ms\": %.4f,\n", ts.active_median_ms);
+                    fprintf(jf, "  \"gpu_bubble_ms\": %.4f,\n", ts.bubble_ms);
+                    fprintf(jf, "  \"gpu_bubble_median_ms\": %.4f,\n", ts.bubble_median_ms);
+                    fprintf(jf, "  \"gpu_span_ms\": %.4f,\n", ts.span_ms);
+                }
                 fprintf(jf, "  \"prof\": {\"io_wait_ms\": %.4f, \"mem_ms\": %.4f, \"ds_ms\": %.4f, \"cb_rec_ms\": %.4f, \"submit_ms\": %.4f, \"gpu_wait_ms\": %.4f, \"tap_freeze_ms\": %.4f, \"tap_resolve_ms\": %.4f, \"tap_harvest_wait_ms\": %.4f},\n",
                         b_io1 > 0.0 ? (b_io1 - b_io0) : prof_prefetch_wait_ms,
                         b_mem1 > 0.0 ? (b_mem1 - b_mem0) : eng.prof_mem_ms,

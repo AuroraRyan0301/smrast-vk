@@ -21,6 +21,7 @@
 #include "smrast/replay/frame_driver.h"
 #include "smrast/common/checked_math.h"
 #include "smrast/common/host_quota.h"
+#include "smrast/common/ts_interval.h"
 #include "smrast/c_api.h"
 #include "smrast_calllog.h"
 #include "smrast/capture/calllog_internal.h"
@@ -7063,4 +7064,170 @@ TEST_CASE("async_writer + exr_writer: unified single pool deadlock-free at N=1 a
         }
     }
     (void)rmdir(dir.c_str());
+}
+
+TEST_CASE("caps: cc_major==9 Hopper gate, micro-probe cache round-trip, and extended resource plan") {
+    CHECK(sm_classify_vendor(0x10DEu, "Unknown NVIDIA Prototype", 9u) == SmVendorClass::NVIDIA_HOPPER);
+    CHECK(sm_classify_vendor(0x10DEu, "NVIDIA H20", 12u) == SmVendorClass::NVIDIA_GENERIC);
+    CHECK(sm_classify_vendor(0x10DEu, "NVIDIA H20", 0u) == SmVendorClass::NVIDIA_HOPPER);
+    CHECK(sm_classify_vendor(0x10DEu, "NVIDIA RTX A400", 8u) == SmVendorClass::NVIDIA_GENERIC);
+
+    SmDeviceCapabilities hopper535{};
+    hopper535.vendor_id = 0x10DEu;
+    hopper535.cc_major = 9u;
+    hopper535.sm_count = 78u;
+    hopper535.raw_device_name = "NVIDIA Custom 9.0";
+    hopper535.driver_ver = {535u, 161u, 8u, 0u, true};
+    SmConfig cfg{};
+    const SmBackendProfile p535 = sm_build_backend_profile(hopper535, cfg);
+    CHECK(p535.disable_bar1_hvv);
+    CHECK_EQ(p535.persistent_wgs, 312u);
+
+    SmDeviceCapabilities hopper550 = hopper535;
+    hopper550.driver_ver = {550u, 54u, 15u, 0u, true};
+    const SmBackendProfile p550 = sm_build_backend_profile(hopper550, cfg);
+    CHECK_FALSE(p550.disable_bar1_hvv);
+
+    const std::string k1 = sm_micro_probe_make_key("deadbeef", "595.99.02", "hw");
+    const std::string k2 = sm_micro_probe_make_key("deadbeef", "535 161", "sw");
+    CHECK_EQ(k1, "deadbeef|595.99.02|hw");
+    CHECK_EQ(k2, "deadbeef|535_161|sw");
+    char tmpl[] = "/tmp/smrast_mp_test_XXXXXX";
+    char* tdir = mkdtemp(tmpl);
+    REQUIRE(tdir != nullptr);
+    const std::string cpath = std::string(tdir) + "/sub/mp.cache";
+    SmMicroProbeResults r1{};
+    r1.valid = true; r1.vram_bw_gbps = 1234.5; r1.pcie_d2h_bw_gbps = 45.25;
+    r1.vram_to_pcie_ratio = r1.vram_bw_gbps / r1.pcie_d2h_bw_gbps;
+    r1.host_cached_read_gbps = 18.5; r1.host_wc_read_gbps = 0.12;
+    r1.empty_submit_us = 14.2; r1.spirv_jit_ms = 3.7;
+    CHECK(sm_micro_probe_cache_save(cpath, k1, r1));
+    SmMicroProbeResults r2 = r1; r2.vram_bw_gbps = 3000.0; r2.spirv_jit_ms = 120.0;
+    CHECK(sm_micro_probe_cache_save(cpath, k2, r2));
+    SmMicroProbeResults got{};
+    CHECK(sm_micro_probe_cache_load(cpath, k1, got));
+    CHECK(got.valid); CHECK(got.from_cache);
+    CHECK(std::abs(got.vram_bw_gbps - 1234.5) < 0.01);
+    CHECK(sm_micro_probe_cache_load(cpath, k2, got));
+    CHECK(std::abs(got.spirv_jit_ms - 120.0) < 0.01);
+    CHECK_FALSE(sm_micro_probe_cache_load(cpath, "missing|key|hw", got));
+    // Concurrent multi-thread saves to distinct keys must not clobber each other (mutex + flock)
+    {
+        std::vector<std::thread> ths;
+        int save_ok[4]{0, 0, 0, 0};
+        for (int ti = 0; ti < 4; ++ti) {
+            ths.emplace_back([&, ti]() {
+                SmMicroProbeResults rt = r1;
+                rt.vram_bw_gbps = 500.0 + static_cast<double>(ti) * 100.0;
+                const std::string kt = sm_micro_probe_make_key("gpu_" + std::to_string(ti), "595.99.02", "hw");
+                save_ok[ti] = sm_micro_probe_cache_save(cpath, kt, rt) ? 1 : 0;
+            });
+        }
+        for (auto& t : ths) t.join();
+        for (int ti = 0; ti < 4; ++ti) CHECK_EQ(save_ok[ti], 1);
+        for (int ti = 0; ti < 4; ++ti) {
+            SmMicroProbeResults gt{};
+            const std::string kt = sm_micro_probe_make_key("gpu_" + std::to_string(ti), "595.99.02", "hw");
+            CHECK(sm_micro_probe_cache_load(cpath, kt, gt));
+            CHECK(std::abs(gt.vram_bw_gbps - (500.0 + static_cast<double>(ti) * 100.0)) < 0.01);
+        }
+    }
+    (void)std::remove(cpath.c_str());
+    (void)std::remove((cpath + ".lock").c_str());
+    (void)rmdir((std::string(tdir) + "/sub").c_str());
+    (void)rmdir(tdir);
+
+    SmDeviceCapabilities swc{};
+    swc.is_sw_icd = true; swc.vram_total_bytes = 64ull << 30;
+    const auto psw = sm_compute_replay_resource_plan(swc, 16u, 64ull << 30, 0u, 0ull, 8u);
+    CHECK(psw.sw_icd_mode);
+    CHECK_FALSE(psw.use_dedicated_rb_queue);
+
+    SmDeviceCapabilities r535c{};
+    r535c.vendor_id = 0x10DEu; r535c.driver_ver = {535u, 161u, 8u, 0u, true};
+    r535c.vram_total_bytes = 96ull << 30;
+    const auto pr535 = sm_compute_replay_resource_plan(r535c, 32u, 128ull << 30, 0u, 0ull, 5u);
+    CHECK(pr535.slow_jit_driver);
+    CHECK_EQ(pr535.max_coalesce_cbs, 32u);
+    CHECK_EQ(pr535.max_coalesce_subs, 8u);
+
+    SmDeviceCapabilities a400{};
+    a400.vendor_id = 0x10DEu; a400.driver_ver = {595u, 91u, 7u, 0u, true};
+    a400.vram_total_bytes = 4ull << 30; a400.pcie_gen = 4u; a400.pcie_width = 8u;
+    const auto pa400 = sm_compute_replay_resource_plan(a400, 16u, 64ull << 30, 0u, 0ull, 5u);
+    CHECK(pa400.narrow_pcie);
+    CHECK(pa400.allow_dev_scratch);
+    CHECK_EQ(pa400.dev_scratch_cap_bytes, 64ull << 20);
+    CHECK_EQ(pa400.taint_budget_mb, 16u);
+    CHECK_EQ(pa400.rb_slots, 4u);
+    CHECK_EQ(pa400.staging_slots, 3u);
+
+    SmDeviceCapabilities wc_fast{};
+    wc_fast.vram_total_bytes = 24ull << 30;
+    wc_fast.micro_probe.valid = true;
+    wc_fast.micro_probe.host_cached_read_gbps = 5.0;
+    wc_fast.micro_probe.host_wc_read_gbps = 10.0;
+    const auto pwc = sm_compute_replay_resource_plan(wc_fast, 8u, 64ull << 30, 0u, 0ull, 5u);
+    CHECK_FALSE(pwc.prefer_host_cached_rb);
+}
+
+TEST_CASE("ts_interval: oversized CB chunk split and GPU-active vs bubble interval merge") {
+    using namespace smrast::common;
+    std::vector<SmCbChunk> ch;
+    sm_compute_cb_chunks(0u, 64u, ch);
+    CHECK(ch.empty());
+    sm_compute_cb_chunks(162u, 64u, ch);
+    REQUIRE_EQ(ch.size(), 3u);
+    CHECK_EQ(ch[0].offset, 0u);   CHECK_EQ(ch[0].count, 64u);
+    CHECK_EQ(ch[1].offset, 64u);  CHECK_EQ(ch[1].count, 64u);
+    CHECK_EQ(ch[2].offset, 128u); CHECK_EQ(ch[2].count, 34u);
+
+    const uint64_t M = 1000000ull;
+    std::vector<SmGpuTsInterval> ivs = {
+        {10u, 0ull * M, 3ull * M, 0u},
+        {10u, 2ull * M, 5ull * M, 1u},
+        {10u, 7ull * M, 8ull * M, 0u},
+        {11u, 10ull * M, 12ull * M, 0u},
+        {11u, 14ull * M, 16ull * M, 0u},
+        {11u, 20ull * M, 15ull * M, 0u},
+    };
+    const SmGpuTsSummary sum = sm_summarize_gpu_ts_intervals(ivs, 2u);
+    CHECK(sum.valid);
+    CHECK_EQ(sum.samples, 5u);
+    CHECK(std::abs(sum.active_total_ms - 10.0) < 1e-6);
+    CHECK(std::abs(sum.span_total_ms - 16.0) < 1e-6);
+    CHECK(std::abs(sum.bubble_total_ms - 6.0) < 1e-6);
+    CHECK(std::abs(sum.active_ms - 5.0) < 1e-6);
+    CHECK(std::abs(sum.bubble_ms - 3.0) < 1e-6);
+    CHECK(std::abs(sum.span_ms - 8.0) < 1e-6);
+
+    // Out-of-order cross-lane reaping & 32-bit/64-bit wraparound must preserve earlier intervals
+    {
+        const uint64_t wrap32_start = 0xFFFFFFF0ull;
+        std::vector<SmGpuTsRawTick> raw = {
+            {20u, 10ull, 20ull, 1u},              // reaped first (started later)
+            {20u, wrap32_start, 50ull, 0u},       // reaped second (started earlier across 32-bit wrap)
+            {20u, 100ull, 0x70000000ull + 100ull, 0u}, // invalid-looking huge? still < half (0x80000000) -> skip via >half below
+        };
+        raw.pop_back();
+        raw.push_back({20u, 100ull, 99ull, 0u});  // backward (dt = 0xFFFFFFFF >= half) -> dropped
+        std::vector<SmGpuTsInterval> norm;
+        sm_normalize_gpu_ts_raw_ticks(raw, 32u, 1.0, norm);
+        REQUIRE_EQ(norm.size(), 2u);
+        CHECK_EQ(norm[0].start_ns, 26ull);
+        CHECK_EQ(norm[0].end_ns, 36ull);
+        CHECK_EQ(norm[1].start_ns, 0ull);
+        CHECK_EQ(norm[1].end_ns, 66ull);
+
+        std::vector<SmGpuTsRawTick> raw64 = {
+            {21u, 5ull, 15ull, 1u},
+            {21u, ~0ull - 9ull, 25ull, 0u},
+        };
+        sm_normalize_gpu_ts_raw_ticks(raw64, 64u, 2.0, norm);
+        REQUIRE_EQ(norm.size(), 2u);
+        CHECK_EQ(norm[0].start_ns, 30ull);
+        CHECK_EQ(norm[0].end_ns, 50ull);
+        CHECK_EQ(norm[1].start_ns, 0ull);
+        CHECK_EQ(norm[1].end_ns, 70ull);
+    }
 }

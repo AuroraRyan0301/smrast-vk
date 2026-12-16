@@ -21,6 +21,7 @@
 #include "smrast/replay/zstd_pool.h"
 #include "smrast/replay/image_io.h"
 #include "smrast/replay/vk_device_ctx.h"
+#include "smrast/common/ts_interval.h"
 #include "smrast/replay/alloc_policy.h"
 #include "smrast/replay/trace_verify.h"
 #include "smrast/replay/cow_map.h"
@@ -158,12 +159,31 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         std::vector<VkCommandBuffer> cbs;
         VkFence fence = VK_NULL_HANDLE;
         uint64_t lane_seq = 0;
+        VkQueryPool ts_pool = VK_NULL_HANDLE;
+        uint32_t ts_pool_pairs = 0u;
+        std::vector<VkCommandBuffer> ts_cbs;
+        uint32_t ts_active_pairs = 0u;
+        uint64_t ts_fid = 0ull;
     };
     std::vector<MqExecSlot> mq_free[4];
     std::deque<MqExecSlot> mq_inflight[4];
     std::unordered_map<uint64_t, VkSemaphore> sems;
     std::unordered_set<uint64_t> bin_sem_gpu_signaled;
     uint64_t stat_mq_submits = 0;
+    uint64_t stat_submit_chunks_split = 0;
+    bool gpu_ts_enabled = false;
+    uint64_t cur_bench_fid = 0ull;
+    std::vector<smrast::common::SmGpuTsRawTick> bench_gpu_ts_raw;
+    std::vector<smrast::common::SmGpuTsInterval> bench_gpu_ts_intervals;
+    std::vector<VkQueryPool> abandoned_ts_pools;
+    smrast::common::SmGpuTsSummary bench_gpu_ts_summary{};
+    void reset_gpu_ts_samples() {
+        bench_gpu_ts_raw.clear();
+        bench_gpu_ts_intervals.clear();
+        bench_gpu_ts_summary = {};
+    }
+    bool prepare_slot_gpu_ts(MqExecSlot& ms, uint64_t fid, uint32_t num_pairs = 1u);
+    void flush_gpu_ts_samples();
 
     // Inline zero-VA-shift GPU updates (vkCmdUpdateBuffer) for zero-stall HOST_VISIBLE updates
     struct PendingUpd {
@@ -1724,7 +1744,35 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     bool harvest_pending_present_readback(uint32_t slot, double* opt_out_mean = nullptr);
     bool flush_all_pending_present_readbacks();
 
-    ~VkReplayEngine() { tap_writer.stop(); }
+    ~VkReplayEngine() {
+        tap_writer.stop();
+        if (dev && DestroyQueryPool) {
+            bool any_inflight_ts = false;
+            for (int l = 0; l < 4 && !any_inflight_ts; ++l) {
+                for (const auto& ms : mq_inflight[l]) {
+                    if (ms.ts_pool != VK_NULL_HANDLE) { any_inflight_ts = true; break; }
+                }
+            }
+            if (any_inflight_ts && !device_lost && DeviceWaitIdle) {
+                (void)DeviceWaitIdle(dev);
+            }
+            auto drop_ts = [&](MqExecSlot& ms) {
+                if (ms.ts_pool != VK_NULL_HANDLE) {
+                    DestroyQueryPool(dev, ms.ts_pool, nullptr);
+                    ms.ts_pool = VK_NULL_HANDLE;
+                }
+            };
+            drop_ts(coal_ms);
+            for (int l = 0; l < 4; ++l) {
+                for (auto& ms : mq_free[l]) drop_ts(ms);
+                for (auto& ms : mq_inflight[l]) drop_ts(ms);
+            }
+            for (VkQueryPool qp : abandoned_ts_pools) {
+                if (qp != VK_NULL_HANDLE) DestroyQueryPool(dev, qp, nullptr);
+            }
+            abandoned_ts_pools.clear();
+        }
+    }
 
     std::shared_ptr<void> acquire_rb_slot_guard(uint32_t slot);
     void wait_rb_slot_cpu_idle(uint32_t slot);

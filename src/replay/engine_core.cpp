@@ -102,6 +102,36 @@ void VkReplayEngine::flush_coalesced_mq() {
         subs.back().s_infos.push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr,
                                        lane_done_sem[lane], cand_lane_val, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0});
     }
+    ms.ts_active_pairs = 0u;
+    if (gpu_ts_enabled && in_steady_state && lane < 3u) {
+        // Bracket each contiguous CB-bearing submit span without crossing intermediate semaphore waits,
+        // so cross-queue wait stalls are not counted as GPU-active time.
+        struct TsSpan { size_t first_cb; size_t last_cb; };
+        std::vector<TsSpan> spans;
+        for (size_t i = 0u; i < subs.size(); ) {
+            size_t j = i;
+            size_t first_cb = SIZE_MAX, last_cb = SIZE_MAX;
+            while (j < subs.size()) {
+                if (j > i && !subs[j].w_infos.empty()) break;
+                if (!subs[j].cb_infos.empty()) {
+                    if (first_cb == SIZE_MAX) first_cb = j;
+                    last_cb = j;
+                }
+                ++j;
+            }
+            if (first_cb != SIZE_MAX) spans.push_back({first_cb, last_cb});
+            i = j;
+        }
+        if (!spans.empty() && spans.size() <= 64u &&
+            prepare_slot_gpu_ts(ms, cur_bench_fid, static_cast<uint32_t>(spans.size()))) {
+            for (size_t k = 0u; k < spans.size(); ++k) {
+                VkCommandBufferSubmitInfo binfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, ms.ts_cbs[2u * k], 0u};
+                VkCommandBufferSubmitInfo einfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, ms.ts_cbs[2u * k + 1u], 0u};
+                subs[spans[k].first_cb].cb_infos.insert(subs[spans[k].first_cb].cb_infos.begin(), binfo);
+                subs[spans[k].last_cb].cb_infos.push_back(einfo);
+            }
+        }
+    }
     std::vector<VkSubmitInfo2> si2s(subs.size());
     for (size_t i = 0; i < subs.size(); ++i) {
         si2s[i] = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0,
@@ -145,9 +175,11 @@ void VkReplayEngine::flush_coalesced_mq() {
             fprintf(stderr, "[replay] ERROR: flush_coalesced_mq(lane=%u, subs=%zu) r=%d\n",
                     (unsigned)lane, subs.size(), (int)sr);
         }
+        ms.ts_active_pairs = 0u;
         if (sr == VK_ERROR_DEVICE_LOST) device_lost = true;
-        if (ms.cp && ResetCommandPool) ResetCommandPool(dev, ms.cp, 0);
-        mq_free[lane].push_back(std::move(ms));
+        if (ms.cp && ResetCommandPool && !device_lost) ResetCommandPool(dev, ms.cp, 0);
+        if (ms.cp && !device_lost) mq_free[lane].push_back(std::move(ms));
+        else if (ms.ts_pool != VK_NULL_HANDLE) abandoned_ts_pools.push_back(ms.ts_pool);
     }
 }
 
@@ -163,9 +195,12 @@ void VkReplayEngine::submit_mq_batch(uint8_t qslot, const std::vector<SmClSemOpV
         for (const auto& w : waits) if (!w.is_timeline && w.sem_id != 0ull) { has_bin_sem = true; break; }
         if (!has_bin_sem) for (const auto& s : sigs) if (!s.is_timeline && s.sem_id != 0ull) { has_bin_sem = true; break; }
     }
-    const bool can_coalesce = (!kNoCoalesce && !sync_mode && !kWaitEveryMq &&
-                               !tap_frame.active &&
-                               QueueSubmit2 != nullptr && !has_bin_sem);
+    static const bool kNoSplitSubmit = (getenv("SMRAST_NO_SPLIT_SUBMIT") != nullptr && atoi(getenv("SMRAST_NO_SPLIT_SUBMIT")) != 0);
+    const size_t max_cbs = std::max<size_t>(1u, static_cast<size_t>(resource_plan.max_coalesce_cbs));
+    const size_t max_subs = std::max<size_t>(1u, static_cast<size_t>(resource_plan.max_coalesce_subs));
+    const bool can_coalesce = (!kNoCoalesce && !sync_mode && !kWaitEveryMq && !tap_frame.active &&
+                               QueueSubmit2 != nullptr && !has_bin_sem &&
+                               (cb_blobs.size() + 1u <= max_cbs));
     if (can_coalesce) {
         if (coal_active && coal_lane != lane) {
             flush_coalesced_mq();
@@ -176,8 +211,8 @@ void VkReplayEngine::submit_mq_batch(uint8_t qslot, const std::vector<SmClSemOpV
                                     mq_inflight[1].empty() && mq_inflight[2].empty() && mq_inflight[3].empty());
         const size_t pre_cnt = (inline_pre_q0 || sq_need_barrier) ? 1u : 0u;
         const size_t need_more = cb_blobs.size() + pre_cnt;
-        if (coal_active && (coal_lane != lane || coal_subs.size() >= 16u ||
-                            coal_total_cbs + need_more > 64u ||
+        if (coal_active && (coal_lane != lane || coal_subs.size() >= max_subs ||
+                            coal_total_cbs + need_more > max_cbs ||
                             (!inline_pre_q0 && has_pending_pre) ||
                             (inline_pre_q0 && pending_upd_bytes.size() > (8ull << 20)))) {
             flush_coalesced_mq();
@@ -187,7 +222,7 @@ void VkReplayEngine::submit_mq_batch(uint8_t qslot, const std::vector<SmClSemOpV
         }
         if (!coal_active || coal_ms.cbs.size() < coal_total_cbs + need_more) {
             if (coal_active) flush_coalesced_mq();
-            const size_t alloc_cbs = std::max<size_t>(64u, need_more);
+            const size_t alloc_cbs = std::max<size_t>(max_cbs, need_more);
             coal_ms = acquire_mq_slot(lane, alloc_cbs);
             coal_lane = lane;
             coal_cand_lane_val = lane_done_sem[lane] ? (lane_done_val[lane] + 1ull) : 0ull;
@@ -320,6 +355,20 @@ void VkReplayEngine::submit_mq_batch(uint8_t qslot, const std::vector<SmClSemOpV
         }
     }
     cur_rec_is_mq = false;
+    ms.ts_active_pairs = 0u;
+    const size_t payload_cbs = rec_cbs.size();
+    const bool do_chunk_split = (!kNoSplitSubmit && !has_bin_sem && payload_cbs > max_cbs);
+    if (gpu_ts_enabled && in_steady_state && lane < 3u && payload_cbs > 0u && prepare_slot_gpu_ts(ms, cur_bench_fid, 1u)) {
+        rec_cbs.insert(rec_cbs.begin(), ms.ts_cbs[0]);
+        rec_cbs.push_back(ms.ts_cbs[1]);
+    }
+    std::vector<smrast::common::SmCbChunk> chunks;
+    if (do_chunk_split) {
+        smrast::common::sm_compute_cb_chunks(rec_cbs.size(), max_cbs, chunks);
+    } else {
+        chunks.push_back({0u, rec_cbs.size()});
+    }
+    size_t chunks_submitted = 0u;
     auto st0 = std::chrono::steady_clock::now();
     VkResult sr = VK_SUCCESS;
     const uint64_t prev_upload_waited = last_upload_waited[lane];
@@ -379,11 +428,17 @@ void VkReplayEngine::submit_mq_batch(uint8_t qslot, const std::vector<SmClSemOpV
                                sg.is_timeline ? sg.value : 0ull,
                                sg.stage_mask ? (VkPipelineStageFlags2)sg.stage_mask : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0});
         }
-        VkSubmitInfo2 si2{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0,
-            (uint32_t)w_infos.size(), w_infos.empty() ? nullptr : w_infos.data(),
-            (uint32_t)cb_infos.size(), cb_infos.empty() ? nullptr : cb_infos.data(),
-            (uint32_t)s_infos.size(), s_infos.empty() ? nullptr : s_infos.data()};
-        sr = QueueSubmit2(q_slots[lane], 1, &si2, ms.fence);
+        for (size_t ci = 0u; ci < chunks.size(); ++ci) {
+            const bool is_last = (ci + 1u == chunks.size());
+            const auto& ch = chunks[ci];
+            VkSubmitInfo2 si2{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0,
+                (uint32_t)w_infos.size(), w_infos.empty() ? nullptr : w_infos.data(),
+                (uint32_t)ch.count, ch.count ? (cb_infos.data() + ch.offset) : nullptr,
+                is_last ? (uint32_t)s_infos.size() : 0u, (is_last && !s_infos.empty()) ? s_infos.data() : nullptr};
+            sr = QueueSubmit2(q_slots[lane], 1u, &si2, is_last ? ms.fence : VK_NULL_HANDLE);
+            if (sr != VK_SUCCESS) break;
+            chunks_submitted++;
+        }
     } else {
         std::vector<VkSemaphore> w_sems, s_sems;
         std::vector<uint64_t> w_vals, s_vals;
@@ -416,17 +471,24 @@ void VkReplayEngine::submit_mq_batch(uint8_t qslot, const std::vector<SmClSemOpV
             if (!sg.is_timeline) produced_bin_sigs.push_back(sg.sem_id);
             s_sems.push_back(s); s_vals.push_back(sg.is_timeline ? sg.value : 0ull);
         }
-        VkTimelineSemaphoreSubmitInfo tsi{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr,
-            (uint32_t)w_vals.size(), w_vals.empty() ? nullptr : w_vals.data(),
-            (uint32_t)s_vals.size(), s_vals.empty() ? nullptr : s_vals.data()};
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, &tsi,
-            (uint32_t)w_sems.size(), w_sems.empty() ? nullptr : w_sems.data(), w_stages.empty() ? nullptr : w_stages.data(),
-            (uint32_t)rec_cbs.size(), rec_cbs.empty() ? nullptr : rec_cbs.data(),
-            (uint32_t)s_sems.size(), s_sems.empty() ? nullptr : s_sems.data()};
-        sr = QueueSubmit(q_slots[lane], 1, &si, ms.fence);
+        for (size_t ci = 0u; ci < chunks.size(); ++ci) {
+            const bool is_last = (ci + 1u == chunks.size());
+            const auto& ch = chunks[ci];
+            VkTimelineSemaphoreSubmitInfo tsi{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr,
+                (uint32_t)w_vals.size(), w_vals.empty() ? nullptr : w_vals.data(),
+                is_last ? (uint32_t)s_vals.size() : 0u, (is_last && !s_vals.empty()) ? s_vals.data() : nullptr};
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, &tsi,
+                (uint32_t)w_sems.size(), w_sems.empty() ? nullptr : w_sems.data(), w_stages.empty() ? nullptr : w_stages.data(),
+                (uint32_t)ch.count, ch.count ? (rec_cbs.data() + ch.offset) : nullptr,
+                is_last ? (uint32_t)s_sems.size() : 0u, (is_last && !s_sems.empty()) ? s_sems.data() : nullptr};
+            sr = QueueSubmit(q_slots[lane], 1u, &si, is_last ? ms.fence : VK_NULL_HANDLE);
+            if (sr != VK_SUCCESS) break;
+            chunks_submitted++;
+        }
     }
     prof_submit_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - st0).count();
-    stat_mq_submits++;
+    stat_mq_submits += std::max<size_t>(1u, chunks_submitted);
+    if (chunks_submitted > 1u) stat_submit_chunks_split += (chunks_submitted - 1u);
     stat_batches_submitted++;
     if (sr == VK_SUCCESS) {
         for (uint64_t id : consumed_bin_waits) bin_sem_gpu_signaled.erase(id);
@@ -472,9 +534,15 @@ void VkReplayEngine::submit_mq_batch(uint8_t qslot, const std::vector<SmClSemOpV
             fprintf(stderr, "[replay] ERROR: submit_mq_batch(lane=%u, cbs=%zu, w=%zu, s=%zu) r=%d\n",
                     (unsigned)lane, rec_cbs.size(), waits.size(), sigs.size(), (int)sr);
         }
-        if (sr == VK_ERROR_DEVICE_LOST) device_lost = true;
-        if (ms.cp && ResetCommandPool) ResetCommandPool(dev, ms.cp, 0);
-        mq_free[lane].push_back(std::move(ms));
+        ms.ts_active_pairs = 0u;
+        if (sr == VK_ERROR_DEVICE_LOST) {
+            device_lost = true;
+        } else if (chunks_submitted > 0u && QueueWaitIdle) {
+            (void)QueueWaitIdle(q_slots[lane]);
+        }
+        if (ms.cp && ResetCommandPool && !device_lost) ResetCommandPool(dev, ms.cp, 0);
+        if (ms.cp && !device_lost) mq_free[lane].push_back(std::move(ms));
+        else if (ms.ts_pool != VK_NULL_HANDLE) abandoned_ts_pools.push_back(ms.ts_pool);
     }
     static bool wait_every_mq = (getenv("SMRAST_MQ_WAIT_EVERY_SUBMIT") != nullptr && atoi(getenv("SMRAST_MQ_WAIT_EVERY_SUBMIT")) != 0);
     if ((sync_mode || wait_every_mq) && !device_lost) {
