@@ -431,6 +431,112 @@ def detect_trace_first_frame_id(trace_dir: str) -> int:
     return best if best is not None else 1
 
 
+def resolve_farm_shader_cache_dir(explicit: str = "") -> str:
+    if explicit:
+        return os.path.normpath(explicit)
+    for k, suffix in (("SMRAST_SHADER_CACHE_DIR", ""), ("XDG_CACHE_HOME", "smrast"), ("HOME", ".cache/smrast")):
+        v = os.environ.get(k, "").strip()
+        if v:
+            return os.path.normpath(os.path.join(v, suffix) if suffix else v)
+    return "/tmp/smrast_cache"
+
+
+def build_worker_cache_env(
+    base_env: Dict[str, str],
+    shader_cache_dir: str,
+    total_workers: int,
+    avail_cpus: int,
+    is_warmup: bool = False,
+    nv_cache_size_bytes: int = 8 * 1024 * 1024 * 1024,
+) -> Dict[str, str]:
+    env = dict(base_env)
+    if shader_cache_dir:
+        cdir = os.path.normpath(shader_cache_dir)
+        gl_dir = os.path.join(cdir, "nv_gl_cache")
+        cu_dir = os.path.join(cdir, "nv_cuda_cache")
+        os.makedirs(gl_dir, exist_ok=True)
+        os.makedirs(cu_dir, exist_ok=True)
+        env["SMRAST_SHADER_CACHE_DIR"] = cdir
+        env.setdefault("__GL_SHADER_DISK_CACHE", "1")
+        env.setdefault("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1")
+        env.setdefault("__GL_SHADER_DISK_CACHE_PATH", gl_dir)
+        env.setdefault("__GL_SHADER_DISK_CACHE_SIZE", str(nv_cache_size_bytes))
+        env.setdefault("CUDA_CACHE_DISABLE", "0")
+        env.setdefault("CUDA_CACHE_PATH", cu_dir)
+        env.setdefault("CUDA_CACHE_MAXSIZE", str(nv_cache_size_bytes))
+    if is_warmup:
+        env.setdefault("SMRAST_EAGER_MODE_VARIANTS", "1")
+        env.setdefault("SMRAST_ASYNC_COMPILE_WORKERS", str(max(4, min(avail_cpus, 32))))
+    else:
+        per_w = max(1, min(16, avail_cpus // max(1, total_workers)))
+        env.setdefault("SMRAST_ASYNC_COMPILE_WORKERS", str(per_w))
+        env.setdefault("SMRAST_STRICT_NO_DROP", "1")
+    return env
+
+
+def run_shared_cache_warmup(
+    replay_bin: str,
+    trace_dir: str,
+    icd_path: str,
+    gpu_idx: int,
+    backend_fp: str,
+    shader_cache_dir: str,
+    pcache_path: str = "",
+    avail_cpus: int = 8,
+    trace_digest: str = "",
+) -> Dict[str, Any]:
+    td_key = trace_digest or os.path.abspath(trace_dir)
+    bin_mtime = "0"
+    try:
+        st = os.stat(replay_bin)
+        bin_mtime = f"{st.st_size}:{int(st.st_mtime)}"
+    except OSError:
+        pass
+    icd_mtime = "0"
+    try:
+        st = os.stat(icd_path)
+        icd_mtime = f"{st.st_size}:{int(st.st_mtime)}"
+    except OSError:
+        pass
+    wkey = hashlib.sha256(
+        f"warmup-v1|{td_key}|{backend_fp}|{icd_path}|{icd_mtime}|{bin_mtime}".encode("utf-8")
+    ).hexdigest()[:16]
+    marker_dir = Path(shader_cache_dir) / "warmup_markers"
+    marker_dir.mkdir(parents=True, exist_ok=True)
+    marker_path = marker_dir / f"{wkey}.done"
+    if marker_path.exists():
+        return {"key": wkey, "ran": False, "skipped_cached": True, "rc": 0, "marker": str(marker_path)}
+    mfr_tmp = marker_dir / f"{wkey}.{os.getpid()}.mfr.json"
+    cmd = [
+        replay_bin, trace_dir,
+        "--warmup-cache-only",
+        "--icd", icd_path,
+        "--gpu", str(gpu_idx),
+        "--mfr-json", str(mfr_tmp),
+    ]
+    if pcache_path:
+        cmd.extend(["--pcache", pcache_path])
+    env = build_worker_cache_env(os.environ, shader_cache_dir, total_workers=1, avail_cpus=avail_cpus, is_warmup=True)
+    t0 = time.monotonic()
+    proc = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    dt_ms = (time.monotonic() - t0) * 1000.0
+    mfr_data: Dict[str, Any] = {}
+    if mfr_tmp.exists():
+        try:
+            mfr_data = json.loads(mfr_tmp.read_text(encoding="utf-8"))
+        except Exception:
+            mfr_data = {}
+    if proc.returncode == 0:
+        tmp_mk = marker_dir / f"{wkey}.{os.getpid()}.tmp"
+        tmp_mk.write_text(json.dumps({"key": wkey, "elapsed_ms": round(dt_ms, 2), "mfr": mfr_data}, sort_keys=True), encoding="utf-8")
+        os.replace(tmp_mk, marker_path)
+    try:
+        mfr_tmp.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return {"key": wkey, "ran": True, "skipped_cached": False, "rc": int(proc.returncode), "elapsed_ms": round(dt_ms, 2), "marker": str(marker_path), "tail": (proc.stdout or "")[-500:]}
+
+
 def run_farm_workers(
     db_path: str,
     backend_fp: str,
@@ -449,6 +555,9 @@ def run_farm_workers(
     max_consecutive_fails: int = 3,
     poll_sleep_sec: float = 0.5,
     trace_first_frame_id: int = 0,
+    shader_cache_dir: str = "",
+    warmup_cache: bool = False,
+    trace_digest: str = "",
 ) -> Dict[str, Any]:
     """Dynamic work-stealing GOP shard executor (Cycles WorkBalancer style over SQLite WAL leases)."""
     prefix = worker_prefix or socket.gethostname()
@@ -457,14 +566,22 @@ def run_farm_workers(
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
 
-    # Divide host affinity CPUs evenly across co-scheduled slots when replay_workers == 0.
-    eff_replay_workers = replay_workers
-    if eff_replay_workers <= 0:
-        try:
-            avail_cpus = len(os.sched_getaffinity(0))
-        except Exception:
-            avail_cpus = os.cpu_count() or 1
-        eff_replay_workers = max(1, avail_cpus // max(1, len(gpu_slots)))
+    try:
+        avail_cpus = len(os.sched_getaffinity(0))
+    except Exception:
+        avail_cpus = os.cpu_count() or 1
+    eff_replay_workers = replay_workers if replay_workers > 0 else max(1, avail_cpus // max(1, len(gpu_slots)))
+    eff_cache_dir = resolve_farm_shader_cache_dir(shader_cache_dir) if (shader_cache_dir or warmup_cache) else ""
+    warmup_info: Dict[str, Any] = {"ran": False, "skipped_cached": False}
+    if warmup_cache and gpu_slots:
+        warmup_info = run_shared_cache_warmup(
+            replay_bin=replay_bin, trace_dir=trace_dir, icd_path=icd_path,
+            gpu_idx=gpu_slots[0][0], backend_fp=backend_fp,
+            shader_cache_dir=eff_cache_dir, pcache_path=pcache_path,
+            avail_cpus=avail_cpus, trace_digest=trace_digest,
+        )
+        if warmup_info.get("rc", 0) != 0:
+            raise RuntimeError(f"shared cache warmup failed (rc={warmup_info.get('rc')}): {warmup_info.get('tail', '')}")
 
     worker_stats: Dict[str, Dict[str, Any]] = {}
     stats_lock = threading.Lock()
@@ -536,7 +653,8 @@ def run_farm_workers(
                 rc = -1
                 out_tail = ""
                 try:
-                    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                    w_env = build_worker_cache_env(os.environ, eff_cache_dir, total_workers=len(gpu_slots), avail_cpus=avail_cpus, is_warmup=False)
+                    proc = subprocess.Popen(cmd, env=w_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
                     stdout_txt, _ = proc.communicate()
                     rc = int(proc.returncode or 0)
                     out_tail = (stdout_txt or "")[-2000:]
@@ -600,6 +718,8 @@ def run_farm_workers(
         "replay_workers_per_slot": eff_replay_workers,
         "workers": [worker_stats[k] for k in sorted(worker_stats.keys())],
         "telemetry": rep,
+        "warmup": warmup_info,
+        "shader_cache_dir": eff_cache_dir,
     }
 
 
@@ -721,6 +841,43 @@ def run_self_test() -> int:
         assert sum3["telemetry"]["state_counts"]["COMPLETED"] == 1
         mfrs = list(out3.rglob("mfr.json"))
         assert len(mfrs) == 1 and json.loads(mfrs[0].read_text())["max_frames_seen"] == 66
+        # Verify warmup-cache-only runs once, skips on repeat, and propagates persistent cache env + thread cap
+        mock_w = Path(td) / "mock_warmup.py"
+        w_log = Path(td) / "w_log.txt"
+        mock_w.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            f"log = pathlib.Path({str(w_log)!r})\n"
+            "if '--warmup-cache-only' in args:\n"
+            "    with log.open('a') as f: f.write('WARMUP:' + os.environ.get('SMRAST_EAGER_MODE_VARIANTS','') + ':' + os.environ.get('SMRAST_SHADER_CACHE_DIR','') + '\\n')\n"
+            "    mfr = pathlib.Path(args[args.index('--mfr-json')+1])\n"
+            "    mfr.write_text(json.dumps({'warmup_cache_only': True, 'warmup_pipes_compiled': 7}))\n"
+            "    sys.exit(0)\n"
+            "with log.open('a') as f: f.write('WORK:' + os.environ.get('SMRAST_SHADER_CACHE_DIR','') + ':' + os.environ.get('SMRAST_STRICT_NO_DROP','') + ':' + os.environ.get('__GL_SHADER_DISK_CACHE_SIZE','') + '\\n')\n"
+            "mfr = pathlib.Path(args[args.index('--mfr-json')+1])\n"
+            "mfr.write_text(json.dumps({'rss_kib': 100, 'writer': {'error_count': 0}, 'stats': {'submit_fail': 0}}))\n",
+            encoding="utf-8",
+        )
+        mock_w.chmod(0o755)
+        cdir_test = str(Path(td) / "shared_cache")
+        db4 = str(Path(td) / "farm_w.db")
+        s4 = FarmScheduler(db4)
+        s4.enqueue_gop_shards("td4", "ck4", total_frames=4, gop_size=4, backend_fp="fp4", first_frame_id=1)
+        s4.close()
+        sum4 = run_farm_workers(db_path=db4, backend_fp="fp4", gpu_slots=[(0, 0), (0, 1)], replay_bin=str(mock_w),
+                                trace_dir=td, icd_path="/dev/null", out_dir=str(Path(td) / "out4"),
+                                shader_cache_dir=cdir_test, warmup_cache=True, trace_digest="td4",
+                                lease_sec=10.0, heartbeat_sec=1.0, poll_sleep_sec=0.05)
+        assert sum4["warmup"]["ran"] is True and sum4["warmup"]["skipped_cached"] is False, sum4["warmup"]
+        # Second warmup call with same key must skip
+        w2 = run_shared_cache_warmup(str(mock_w), td, "/dev/null", 0, "fp4", cdir_test, avail_cpus=8, trace_digest="td4")
+        assert w2["skipped_cached"] is True and w2["ran"] is False, w2
+        lines_w = w_log.read_text(encoding="utf-8").splitlines()
+        assert lines_w[0] == f"WARMUP:1:{cdir_test}", lines_w
+        assert any(ln == f"WORK:{cdir_test}:1:{8*1024*1024*1024}" for ln in lines_w), lines_w
+        env_cap = build_worker_cache_env({}, cdir_test, total_workers=4, avail_cpus=16, is_warmup=False)
+        assert env_cap["SMRAST_ASYNC_COMPILE_WORKERS"] == "4", env_cap
         print("[smrast_farm_scheduler] self-test PASS:", json.dumps(rep, sort_keys=True))
     return 0
 
@@ -743,6 +900,8 @@ def main() -> int:
     ap.add_argument("--trace", default="")
     ap.add_argument("--icd", default="/usr/lib/x86_64-linux-gnu/libGLX_nvidia.so.0")
     ap.add_argument("--pcache", default="")
+    ap.add_argument("--shader-cache-dir", default="", help="Persistent shared shader/pcache/CUBIN root")
+    ap.add_argument("--warmup-cache", action="store_true", help="Run single-process --warmup-cache-only before spawning workers")
     ap.add_argument("--out-dir", default="")
     ap.add_argument("--replay-workers", type=int, default=0)
     ap.add_argument("--mem-budget-mb", type=int, default=0)
@@ -790,6 +949,9 @@ def main() -> int:
                 heartbeat_sec=args.heartbeat_sec,
                 extra_args=args.extra_arg,
                 trace_first_frame_id=args.trace_first_frame_id,
+                shader_cache_dir=args.shader_cache_dir,
+                warmup_cache=args.warmup_cache,
+                trace_digest=args.trace_digest,
             )
             if args.json_out:
                 Path(args.json_out).write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
