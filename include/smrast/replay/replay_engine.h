@@ -11,6 +11,7 @@
 #include "smrast/sync/retirement_queue.h"
 #include "smrast/trace/trace_scanner.h"
 #include "smrast/common/checked_math.h"
+#include "smrast/common/cache_key.h"
 #include "smrast/tap/visibility_provider.h"
 #include "smrast/tap/async_writer.h"
 #include "smrast/tap/output_pipeline.h"
@@ -603,6 +604,8 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     bool device_lost = false;
     VkPipelineCache pcache = VK_NULL_HANDLE;
     std::string pcache_path;
+    smrast::common::PcacheFileState pcache_state_{};
+    std::mutex pcache_save_mtx_;
     struct LazyPipeRec {
         uint8_t op = 0;
         std::vector<uint8_t> payload;

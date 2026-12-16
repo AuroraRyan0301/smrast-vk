@@ -25,6 +25,7 @@ struct SmConfig {
     std::string backend_icd;          // SMRAST_BACKEND_ICD
     std::string shader_dir;           // SMRAST_SHADER_DIR
     std::string shader_cache_dir;     // SMRAST_SHADER_CACHE_DIR
+    uint32_t    pcache_max_mb = 2048u;// SMRAST_PCACHE_MAX_MB (clamped [64..8192])
     std::string profile = "auto";     // SMRAST_PROFILE (auto|h20|h100|rtx|mi300x|rdna|intel|generic)
     std::string raster_path;          // SMRAST_RASTER_PATH (auto|reference|optimized)
     std::string hopper_ptx;           // SMRAST_HOPPER_PTX ("1" enables Hopper PTX; disabled by default)

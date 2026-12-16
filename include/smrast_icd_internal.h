@@ -351,7 +351,7 @@ bool sm_res_rec_alive_locked(const SmDevice* dev, const SmDsResourceRec& r);
 VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t wc, const VkWriteDescriptorSet* ws, uint32_t cc, const VkCopyDescriptorSet* cs);
 const std::string& sm_get_compiler_abi_tag();
 void sm_load_internal_pipe_cache(SmDevice* dev);
-void sm_save_internal_pipe_cache(SmDevice* dev);
+void sm_save_internal_pipe_cache(SmDevice* dev, bool try_lock_only = false);
 void sm_note_pcache_dirty(SmDevice* dev);
 uint32_t sm_m4_var_mask(bool eff_stest, bool has_stn_buf, bool eff_dwrite, bool eff_dtest, bool eff_db, bool has_dep, uint32_t extra_cfg, bool pstats_en = false);
 void sm_start_async_compiler(SmDevice* dev);

@@ -1,3 +1,5 @@
+#include "smrast/common/cache_key.h"
+#include "smrast_config.h"
 // Part of libsmrast_replay (engine_init)
 #include "smrast/replay/replay_engine.h"
 
@@ -425,34 +427,58 @@ void VkReplayEngine::destroy_aliases() {
 void VkReplayEngine::init_pcache(const std::string& path) {
     if (!CreatePipelineCache) return;
     pcache_path = path;
+    pcache_state_ = {};
+    const size_t max_bytes = (size_t)sm_config().pcache_max_mb * 1024ull * 1024ull;
     std::vector<uint8_t> init_data;
+    struct stat st{};
+    bool oversized = false;
+    bool loaded = false;
     if (!path.empty()) {
-        FILE* f = fopen(path.c_str(), "rb");
-        if (f) {
-            fseek(f, 0, SEEK_END);
-            long sz = ftell(f);
-            fseek(f, 0, SEEK_SET);
-            if (sz > 0 && sz < 512l * 1024l * 1024l) {
-                init_data.resize((size_t)sz);
-                if (fread(init_data.data(), 1, (size_t)sz, f) != (size_t)sz) init_data.clear();
-            }
-            fclose(f);
+        loaded = smrast::common::read_file_bounded(path, max_bytes, init_data, &st, &oversized);
+        if (oversized) {
+            fprintf(stderr, "[smrast_replay] WARN: pcache '%s' exceeds %zu MiB cap; starting fresh in-memory cache\n",
+                    path.c_str(), max_bytes >> 20);
         }
     }
     VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, nullptr, 0,
         init_data.size(), init_data.empty() ? nullptr : init_data.data()};
-    if (CreatePipelineCache(dev, &pcci, nullptr, &pcache) != VK_SUCCESS) pcache = VK_NULL_HANDLE;
+    if (CreatePipelineCache(dev, &pcci, nullptr, &pcache) != VK_SUCCESS) {
+        pcci.initialDataSize = 0;
+        pcci.pInitialData = nullptr;
+        if (CreatePipelineCache(dev, &pcci, nullptr, &pcache) != VK_SUCCESS) pcache = VK_NULL_HANDLE;
+    } else if (loaded) {
+        pcache_state_.record_stat(st);
+        pcache_state_.last_fp = smrast::common::fingerprint_blob(init_data.data(), init_data.size());
+    }
 }
 
 void VkReplayEngine::save_pcache() {
     if (!pcache || pcache_path.empty() || !GetPipelineCacheData) return;
-    size_t sz = 0;
-    if (GetPipelineCacheData(dev, pcache, &sz, nullptr) == VK_SUCCESS && sz > 0 && sz < 512u * 1024u * 1024u) {
-        std::vector<uint8_t> data(sz);
-        if (GetPipelineCacheData(dev, pcache, &sz, data.data()) == VK_SUCCESS && sz > 0) {
-            FILE* f = fopen(pcache_path.c_str(), "wb");
-            if (f) { fwrite(data.data(), 1, sz, f); fclose(f); }
-        }
+    std::lock_guard<std::mutex> lk(pcache_save_mtx_);
+    const size_t max_bytes = (size_t)sm_config().pcache_max_mb * 1024ull * 1024ull;
+    auto load_cur = [&](std::vector<uint8_t>& out, bool& oversized) -> bool {
+        size_t sz = 0;
+        if (GetPipelineCacheData(dev, pcache, &sz, nullptr) != VK_SUCCESS || sz == 0) return false;
+        if (sz > max_bytes) { oversized = true; return false; }
+        out.resize(sz);
+        if (GetPipelineCacheData(dev, pcache, &sz, out.data()) != VK_SUCCESS || sz == 0) return false;
+        out.resize(sz);
+        return true;
+    };
+    auto merge_disk = [&](const uint8_t* data, size_t len) -> bool {
+        if (!MergePipelineCaches || !CreatePipelineCache || !DestroyPipelineCache) return false;
+        VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, nullptr, 0, len, data};
+        VkPipelineCache disk_cache = VK_NULL_HANDLE;
+        if (CreatePipelineCache(dev, &pcci, nullptr, &disk_cache) != VK_SUCCESS || !disk_cache) return false;
+        VkResult mr = MergePipelineCaches(dev, pcache, 1u, &disk_cache);
+        DestroyPipelineCache(dev, disk_cache, nullptr);
+        return mr == VK_SUCCESS;
+    };
+    const auto res = smrast::common::save_pcache_atomic_merged(
+        pcache_path, max_bytes, pcache_state_, load_cur, merge_disk, /*do_fsync=*/true);
+    if (res.oversized) {
+        fprintf(stderr, "[smrast_replay] WARN: pcache '%s' exceeded %zu MiB cap; keeping prior file untouched\n",
+                pcache_path.c_str(), max_bytes >> 20);
     }
 }
 

@@ -74,6 +74,7 @@ struct BackendDevFns {
     PFN_vkCreatePipelineCache CreatePipelineCache = nullptr;
     PFN_vkDestroyPipelineCache DestroyPipelineCache = nullptr;
     PFN_vkGetPipelineCacheData GetPipelineCacheData = nullptr;
+    PFN_vkMergePipelineCaches MergePipelineCaches = nullptr;
 
     PFN_vkCreateDescriptorPool CreateDescriptorPool = nullptr;
     PFN_vkDestroyDescriptorPool DestroyDescriptorPool = nullptr;

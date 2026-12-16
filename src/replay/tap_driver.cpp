@@ -777,7 +777,7 @@ bool VkReplayEngine::ensure_tap_gpu_reducer(uint32_t slot) {
     VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     cpci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", nullptr};
     cpci.layout = tap_reduce_pl;
-    VkResult pr = CreateComputePipelines(dev, VK_NULL_HANDLE, 1u, &cpci, nullptr, &tap_reduce_pipe);
+    VkResult pr = CreateComputePipelines(dev, pcache, 1u, &cpci, nullptr, &tap_reduce_pipe);
     if (DestroyShaderModule) DestroyShaderModule(dev, mod, nullptr);
     if (pr != VK_SUCCESS || !tap_reduce_pipe) return false;
 

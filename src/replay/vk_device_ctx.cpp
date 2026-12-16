@@ -623,7 +623,7 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
     LOAD_D(CreateRenderPass); LOAD_D(DestroyRenderPass);
     LOAD_D(CreateFramebuffer); LOAD_D(DestroyFramebuffer);
     LOAD_D(CreateGraphicsPipelines); LOAD_D(CreateComputePipelines); LOAD_D(DestroyPipeline);
-    LOAD_D(CreatePipelineCache); LOAD_D(DestroyPipelineCache); LOAD_D(GetPipelineCacheData);
+    LOAD_D(CreatePipelineCache); LOAD_D(DestroyPipelineCache); LOAD_D(GetPipelineCacheData); LOAD_D(MergePipelineCaches);
     LOAD_D(CreateDescriptorPool); LOAD_D(DestroyDescriptorPool); LOAD_D(AllocateDescriptorSets); LOAD_D(UpdateDescriptorSets);
     LOAD_D(CmdBindPipeline); LOAD_D(CmdBindDescriptorSets); LOAD_D(CmdPushConstants);
     LOAD_D(CmdPushDescriptorSetKHR); LOAD_D(CmdBindVertexBuffers2);

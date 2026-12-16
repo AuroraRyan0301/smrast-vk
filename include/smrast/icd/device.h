@@ -6,6 +6,7 @@
 #include "smrast_dispatch.h"
 #include "smrast_rt.h"
 #include <deque>
+#include "smrast/common/cache_key.h"
 #include <shared_mutex>
 #include <thread>
 struct SmQueue {
@@ -232,6 +233,7 @@ struct SmDevice {
     std::atomic<uint32_t> pcache_saved_cnt{0};
     std::atomic<uint64_t> pcache_last_save_ns{0};
     size_t pcache_last_saved_sz = 0;
+    smrast::common::PcacheFileState pcache_state{};
     std::mutex pcache_save_mtx;
     struct SmAsyncCompileJob {
         SmPipeline* sp = nullptr;

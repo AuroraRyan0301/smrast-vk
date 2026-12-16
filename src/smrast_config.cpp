@@ -30,6 +30,7 @@ SmConfig sm_config_load_from_env() {
     if (const char* s = env_nonempty("SMRAST_BACKEND_ICD"))      c.backend_icd = s;
     if (const char* s = env_nonempty("SMRAST_SHADER_DIR"))       c.shader_dir = s;
     if (const char* s = env_nonempty("SMRAST_SHADER_CACHE_DIR")) c.shader_cache_dir = s;
+    if (const char* s = env_nonempty("SMRAST_PCACHE_MAX_MB")) { int v = std::atoi(s); if (v > 0) c.pcache_max_mb = (uint32_t)(v < 64 ? 64 : (v > 8192 ? 8192 : v)); }
     if (const char* s = env_nonempty("SMRAST_PROFILE"))          c.profile = s;
     if (const char* s = env_nonempty("SMRAST_RASTER_PATH"))      c.raster_path = s;
     if (const char* s = env_nonempty("SMRAST_HOPPER_PTX"))       c.hopper_ptx = s;
@@ -305,6 +306,7 @@ std::string sm_config_format_summary(const SmConfig& c) {
     add_str("backend_icd", c.backend_icd);
     add_str("shader_dir", c.shader_dir);
     add_str("shader_cache_dir", c.shader_cache_dir);
+    add_u64("pcache_max_mb", c.pcache_max_mb, def.pcache_max_mb);
     if (c.profile != def.profile) add_str("profile", c.profile);
     add_str("raster_path", c.raster_path);
     add_str("hopper_ptx", c.hopper_ptx);

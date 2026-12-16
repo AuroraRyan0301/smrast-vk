@@ -366,7 +366,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateComputePipelines(
 std::atomic<bool> g_sm_process_exiting{false};
 static std::once_flag g_sm_atexit_once;
 
-static constexpr size_t SM_NV_PCACHE_MAX_BYTES = 2048ull * 1024u * 1024u;
+static size_t sm_nv_pcache_max_bytes() { return (size_t)sm_config().pcache_max_mb * 1024ull * 1024ull; }
 
 static std::string sm_format_drv_ver(const SmDeviceCapabilities& caps) {
     if (caps.driver_ver.valid) {
@@ -403,21 +403,13 @@ void sm_load_internal_pipe_cache(SmDevice* dev) {
         });
     }
     std::vector<uint8_t> init_data;
-    if (FILE* f = fopen(pcache_path.c_str(), "rb")) {
-        if (fseek(f, 0, SEEK_END) == 0) {
-            long sz = ftell(f);
-            if (sz > 0 && (size_t)sz <= SM_NV_PCACHE_MAX_BYTES && fseek(f, 0, SEEK_SET) == 0) {
-                init_data.resize((size_t)sz);
-                if (fread(init_data.data(), 1, (size_t)sz, f) != (size_t)sz)
-                    init_data.clear();
-            } else if (sz > 0 && (size_t)sz > SM_NV_PCACHE_MAX_BYTES) {
-                // Rotate oversized stale cache instead of permanently failing to save new pipelines.
-                fclose(f);
-                remove(pcache_path.c_str());
-                f = nullptr;
-            }
-        }
-        if (f) fclose(f);
+    const size_t max_bytes = sm_nv_pcache_max_bytes();
+    struct stat init_st{};
+    bool oversized = false;
+    const bool loaded = smrast::common::read_file_bounded(pcache_path, max_bytes, init_data, &init_st, &oversized);
+    if (oversized) {
+        fprintf(stderr, "[SmRast] WARN: internal pcache '%s' exceeds %zu MiB cap; starting fresh in-memory cache\n",
+                pcache_path.c_str(), max_bytes >> 20);
     }
     VkPipelineCacheCreateInfo pci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, nullptr, 0,
                                   init_data.size(), init_data.empty() ? nullptr : init_data.data()};
@@ -428,51 +420,61 @@ void sm_load_internal_pipe_cache(SmDevice* dev) {
         dev->pcache_last_saved_sz = 0;
     } else {
         dev->pcache_last_saved_sz = init_data.size();
+        if (loaded) {
+            dev->pcache_state.record_stat(init_st);
+            dev->pcache_state.last_fp = smrast::common::fingerprint_blob(init_data.data(), init_data.size());
+        }
     }
     const uint64_t now_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
     dev->pcache_last_save_ns.store(now_ns, std::memory_order_relaxed);
 }
 
-void sm_save_internal_pipe_cache(SmDevice* dev) {
+void sm_save_internal_pipe_cache(SmDevice* dev, bool try_lock_only) {
     if (!dev || !dev->internal_pipe_cache || !dev->fn.GetPipelineCacheData) return;
     if (dev->pcache_dirty_cnt.load(std::memory_order_relaxed) == dev->pcache_saved_cnt.load(std::memory_order_relaxed))
         return;
-    std::lock_guard<std::mutex> slk(dev->pcache_save_mtx);
+    std::unique_lock<std::mutex> slk(dev->pcache_save_mtx, std::defer_lock);
+    if (try_lock_only) { if (!slk.try_lock()) return; }
+    else { slk.lock(); }
     uint32_t cur_dirty = dev->pcache_dirty_cnt.load(std::memory_order_relaxed);
     if (cur_dirty == dev->pcache_saved_cnt.load(std::memory_order_relaxed)) return;
-    size_t sz = 0;
-    if (dev->fn.GetPipelineCacheData(dev->real_dev, dev->internal_pipe_cache, &sz, nullptr) != VK_SUCCESS || sz == 0)
-        return;
+
+    const size_t max_bytes = sm_nv_pcache_max_bytes();
+    const std::string pcache_path = sm_get_nv_pcache_path(dev);
+    auto load_cur = [&](std::vector<uint8_t>& out, bool& oversized) -> bool {
+        size_t sz = 0;
+        if (dev->fn.GetPipelineCacheData(dev->real_dev, dev->internal_pipe_cache, &sz, nullptr) != VK_SUCCESS || sz == 0)
+            return false;
+        if (sz > max_bytes) { oversized = true; return false; }
+        out.resize(sz);
+        if (dev->fn.GetPipelineCacheData(dev->real_dev, dev->internal_pipe_cache, &sz, out.data()) != VK_SUCCESS || sz == 0)
+            return false;
+        out.resize(sz);
+        return true;
+    };
+    auto merge_disk = [&](const uint8_t* data, size_t len) -> bool {
+        if (!dev->fn.MergePipelineCaches || !dev->fn.CreatePipelineCache || !dev->fn.DestroyPipelineCache) return false;
+        VkPipelineCacheCreateInfo pci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, nullptr, 0, len, data};
+        VkPipelineCache disk_cache = VK_NULL_HANDLE;
+        if (dev->fn.CreatePipelineCache(dev->real_dev, &pci, nullptr, &disk_cache) != VK_SUCCESS || !disk_cache)
+            return false;
+        VkResult mr = dev->fn.MergePipelineCaches(dev->real_dev, dev->internal_pipe_cache, 1u, &disk_cache);
+        dev->fn.DestroyPipelineCache(dev->real_dev, disk_cache, nullptr);
+        return mr == VK_SUCCESS;
+    };
+    const auto res = smrast::common::save_pcache_atomic_merged(
+        pcache_path, max_bytes, dev->pcache_state, load_cur, merge_disk, /*do_fsync=*/true);
     const uint64_t now_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
-    if (sz > SM_NV_PCACHE_MAX_BYTES || sz == dev->pcache_last_saved_sz) {
-        // Skip redundant multi-hundred-MB writes on warm cache hits or capped caches.
+    if (res.oversized) {
+        fprintf(stderr, "[SmRast] WARN: internal pcache exceeded %zu MiB cap; keeping prior file untouched\n", max_bytes >> 20);
         dev->pcache_saved_cnt.store(cur_dirty, std::memory_order_relaxed);
         dev->pcache_last_save_ns.store(now_ns, std::memory_order_relaxed);
-        return;
-    }
-    std::vector<uint8_t> blob(sz);
-    if (dev->fn.GetPipelineCacheData(dev->real_dev, dev->internal_pipe_cache, &sz, blob.data()) != VK_SUCCESS || sz == 0)
-        return;
-    if (sz == dev->pcache_last_saved_sz) {
+    } else if (res.saved || res.unchanged) {
+        if (res.saved) dev->pcache_last_saved_sz = res.bytes_written;
         dev->pcache_saved_cnt.store(cur_dirty, std::memory_order_relaxed);
         dev->pcache_last_save_ns.store(now_ns, std::memory_order_relaxed);
-        return;
-    }
-    const std::string pcache_path = sm_get_nv_pcache_path(dev);
-    smrast::common::mkdir_p(smrast::common::parent_dir_of(pcache_path));
-    const std::string tmp_path = pcache_path + ".tmp." + std::to_string((int)getpid());
-    if (FILE* f = fopen(tmp_path.c_str(), "wb")) {
-        bool ok = (fwrite(blob.data(), 1, sz, f) == sz);
-        fclose(f);
-        if (ok && rename(tmp_path.c_str(), pcache_path.c_str()) == 0) {
-            dev->pcache_last_saved_sz = sz;
-            dev->pcache_last_save_ns.store(now_ns, std::memory_order_relaxed);
-            dev->pcache_saved_cnt.store(cur_dirty, std::memory_order_relaxed);
-        } else {
-            remove(tmp_path.c_str());
-        }
     }
 }
 
@@ -481,10 +483,20 @@ static void sm_stop_all_async_compilers_at_exit();
 
 void sm_note_pcache_dirty(SmDevice* dev) {
     if (!dev) return;
-    dev->pcache_dirty_cnt.fetch_add(1u, std::memory_order_relaxed);
+    const uint32_t d = dev->pcache_dirty_cnt.fetch_add(1u, std::memory_order_relaxed) + 1u;
     std::call_once(g_sm_atexit_post_compile_once, []() {
         std::atexit(sm_stop_all_async_compilers_at_exit);
     });
+    if (dev->internal_pipe_cache == VK_NULL_HANDLE || g_sm_process_exiting.load(std::memory_order_acquire)) return;
+    const uint32_t sv = dev->pcache_saved_cnt.load(std::memory_order_relaxed);
+    bool due = (d >= sv + 64u);
+    if (!due && d > sv) {
+        const uint64_t now_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        const uint64_t prev_ns = dev->pcache_last_save_ns.load(std::memory_order_relaxed);
+        due = (now_ns >= prev_ns + 30000000000ull);
+    }
+    if (due) sm_save_internal_pipe_cache(dev, /*try_lock_only=*/true);
 }
 
 
@@ -624,7 +636,7 @@ void sm_start_async_compiler(SmDevice* dev) {
                         save_due = (now_ns >= prev_ns + 250000000ull);
                     }
                     if (save_due && !g_sm_process_exiting.load(std::memory_order_acquire)) {
-                        sm_save_internal_pipe_cache(dev);
+                        sm_save_internal_pipe_cache(dev, true);
                     }
                 }
                 if (sp) sm_release_pipeline(dev, sp);

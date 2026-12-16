@@ -1,3 +1,4 @@
+#include <sys/wait.h>
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
@@ -7375,4 +7376,76 @@ TEST_CASE("cache_key: root resolution, ABI hash, 256-bucket spv, and pcache buck
     auto c2 = make_ptx_cubin_path("/var/cache/sm", "fine_v17", ".version 8.2", 12, 9, 0, true, "535.161.08", false, false);
     CHECK(c1 != c2);
     CHECK(c1.find("_sm90a_drv535.161.08.cubin") != std::string::npos);
+}
+
+TEST_CASE("cache_key: flocked multi-process pcache merge, atomic rename, and cap guard") {
+    using namespace smrast::common;
+    const std::string dir = "/tmp/smrast_ut_pcache_" + std::to_string((int)getpid());
+    const std::string path = dir + "/sub/test.pcache";
+    REQUIRE(mkdir_p(parent_dir_of(path)));
+
+    // 4 forked workers each add 1 unique byte token and merge disk state (sorted unique bytes = fake VkPipelineCache).
+    std::vector<pid_t> pids;
+    for (int w = 0; w < 4; ++w) {
+        pid_t pid = fork();
+        REQUIRE(pid >= 0);
+        if (pid == 0) {
+            PcacheFileState st{};
+            std::vector<uint8_t> items = {static_cast<uint8_t>('A' + w)};
+            auto load_cur = [&](std::vector<uint8_t>& out, bool&) -> bool {
+                std::sort(items.begin(), items.end());
+                items.erase(std::unique(items.begin(), items.end()), items.end());
+                out = items;
+                return true;
+            };
+            auto merge_disk = [&](const uint8_t* d, size_t n) -> bool {
+                items.insert(items.end(), d, d + n);
+                return true;
+            };
+            auto r = save_pcache_atomic_merged(path, 1024u, st, load_cur, merge_disk, /*do_fsync=*/false);
+            _exit((r.saved || r.unchanged) ? 0 : 1);
+        }
+        pids.push_back(pid);
+    }
+    for (pid_t pid : pids) {
+        int status = 0;
+        REQUIRE(waitpid(pid, &status, 0) == pid);
+        CHECK(WIFEXITED(status));
+        CHECK(WEXITSTATUS(status) == 0);
+    }
+    std::vector<uint8_t> final_blob;
+    REQUIRE(read_file_bounded(path, 1024u, final_blob));
+    CHECK(std::string(final_blob.begin(), final_blob.end()) == "ABCD");
+
+    // Oversized blob must leave prior file untouched.
+    PcacheFileState st2{};
+    auto r_ov = save_pcache_atomic_merged(
+        path, 8u, st2,
+        [](std::vector<uint8_t>& out, bool&) { out.assign(16u, 'Z'); return true; },
+        [](const uint8_t*, size_t) { return true; }, false);
+    CHECK(r_ov.oversized);
+    CHECK(!r_ov.saved);
+    std::vector<uint8_t> after_ov;
+    REQUIRE(read_file_bounded(path, 1024u, after_ov));
+    CHECK(std::string(after_ov.begin(), after_ov.end()) == "ABCD");
+
+    // Same-size 1-byte mutation must still save (not skipped on size equality).
+    PcacheFileState st3{};
+    struct stat fst{};
+    REQUIRE(stat(path.c_str(), &fst) == 0);
+    st3.record_stat(fst);
+    st3.last_fp = fingerprint_blob(after_ov.data(), after_ov.size());
+    auto r_mut = save_pcache_atomic_merged(
+        path, 1024u, st3,
+        [](std::vector<uint8_t>& out, bool&) { out = {'A','B','C','X'}; return true; },
+        [](const uint8_t*, size_t) { return true; }, false);
+    CHECK(r_mut.saved);
+    std::vector<uint8_t> after_mut;
+    REQUIRE(read_file_bounded(path, 1024u, after_mut));
+    CHECK(std::string(after_mut.begin(), after_mut.end()) == "ABCX");
+
+    std::remove(path.c_str());
+    std::remove((path + ".lock").c_str());
+    rmdir((dir + "/sub").c_str());
+    rmdir(dir.c_str());
 }

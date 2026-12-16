@@ -109,7 +109,7 @@ struct VkDeviceCtx {
     SM_DECL_VK(CreateRenderPass); SM_DECL_VK(DestroyRenderPass);
     SM_DECL_VK(CreateFramebuffer); SM_DECL_VK(DestroyFramebuffer);
     SM_DECL_VK(CreateGraphicsPipelines); SM_DECL_VK(CreateComputePipelines); SM_DECL_VK(DestroyPipeline);
-    SM_DECL_VK(CreatePipelineCache); SM_DECL_VK(DestroyPipelineCache); SM_DECL_VK(GetPipelineCacheData);
+    SM_DECL_VK(CreatePipelineCache); SM_DECL_VK(DestroyPipelineCache); SM_DECL_VK(GetPipelineCacheData); SM_DECL_VK(MergePipelineCaches);
     SM_DECL_VK(CreateDescriptorPool); SM_DECL_VK(DestroyDescriptorPool); SM_DECL_VK(AllocateDescriptorSets); SM_DECL_VK(UpdateDescriptorSets);
     SM_DECL_VK(CmdBindPipeline); SM_DECL_VK(CmdBindDescriptorSets); SM_DECL_VK(CmdPushConstants);
     SM_DECL_VK(CmdPushDescriptorSetKHR); SM_DECL_VK(CmdBindVertexBuffers2);
