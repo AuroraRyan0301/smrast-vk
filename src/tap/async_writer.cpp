@@ -1,4 +1,5 @@
 #include "smrast/tap/async_writer.h"
+#include "smrast/common/host_quota.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -152,8 +153,8 @@ void AsyncTapWriter::start(size_t max_queued_bytes, uint32_t num_workers) {
     max_queued_bytes_atomic_.store(max_queued_bytes_, std::memory_order_release);
     uint32_t n = num_workers;
     if (n == 0u) {
-        const uint32_t hw = std::thread::hardware_concurrency();
-        n = std::clamp(hw > 1u ? (hw / 2u) : 1u, 2u, 24u);
+        const uint32_t eff = smrast::common::cached_host_quota().effective_cpus;
+        n = std::clamp(eff > 1u ? (eff / 2u) : 1u, 1u, 16u);
     }
     stop_requested_ = false;
     running_ = true;
@@ -514,15 +515,18 @@ bool AsyncTapWriter::execute_job(const Job& job, const std::string& target_path,
             return true;
         }
         case JobKind::EncodeExr: {
-            std::vector<uint8_t> exr_bytes;
+            thread_local std::vector<uint8_t> exr_bytes;
+            exr_bytes.clear();
             if (!encode_exr_multipart(job.exr_parts, exr_bytes, &err_out, exr_threads)) {
+                if (exr_bytes.capacity() > (8ull << 20)) { exr_bytes.clear(); exr_bytes.shrink_to_fit(); }
                 return false;
             }
-            if (!write_out(exr_bytes.data(), exr_bytes.size(), nullptr, 0u)) {
-                return false;
-            }
+            const bool wok = write_out(exr_bytes.data(), exr_bytes.size(), nullptr, 0u);
+            const size_t nbytes = exr_bytes.size();
+            if (exr_bytes.capacity() > (8ull << 20)) { exr_bytes.clear(); exr_bytes.shrink_to_fit(); }
+            if (!wok) return false;
             files_out = 1u;
-            bytes_out = exr_bytes.size();
+            bytes_out = nbytes;
             return true;
         }
         case JobKind::Custom: {
@@ -666,20 +670,109 @@ bool AsyncTapWriter::execute_job(const Job& job, const std::string& target_path,
     return false;
 }
 
+bool AsyncTapWriter::claim_leaf_chunk_locked(LeafBatch* preferred, LeafBatch*& out_b, size_t& out_ci) {
+    if (preferred && preferred->next_chunk < preferred->num_chunks &&
+        (preferred->max_workers == 0u || preferred->active_workers < preferred->max_workers)) {
+        out_b = preferred;
+        out_ci = preferred->next_chunk++;
+        preferred->active_workers++;
+        if (preferred->next_chunk >= preferred->num_chunks) {
+            auto it = std::find(leaf_queue_.begin(), leaf_queue_.end(), preferred);
+            if (it != leaf_queue_.end()) leaf_queue_.erase(it);
+        }
+        return true;
+    }
+    for (auto it = leaf_queue_.begin(); it != leaf_queue_.end();) {
+        LeafBatch* b = *it;
+        if (!b || b->next_chunk >= b->num_chunks) {
+            it = leaf_queue_.erase(it);
+            continue;
+        }
+        if (b->max_workers == 0u || b->active_workers < b->max_workers) {
+            out_b = b;
+            out_ci = b->next_chunk++;
+            b->active_workers++;
+            if (b->next_chunk >= b->num_chunks) leaf_queue_.erase(it);
+            return true;
+        }
+        ++it;
+    }
+    return false;
+}
+
+void AsyncTapWriter::finish_leaf_chunk_locked(LeafBatch* b) {
+    if (b->active_workers > 0u) --b->active_workers;
+    if (b->max_workers > 0u && b->next_chunk < b->num_chunks) { cv_not_empty_.notify_one(); b->done_cv.notify_one(); }
+    if (++b->done_chunks == b->num_chunks) {
+        b->finished = true;
+        b->done_cv.notify_all();
+    }
+}
+
+void AsyncTapWriter::run_leaf_batch(size_t num_chunks, uint32_t max_workers, ExrLeafTaskFn task_fn, void* task_ctx) {
+    if (num_chunks == 0u || !task_fn) return;
+    if (worker_count_atomic_.load(std::memory_order_relaxed) <= 1u || max_workers == 1u || num_chunks == 1u) {
+        for (size_t ci = 0u; ci < num_chunks; ++ci) task_fn(task_ctx, ci);
+        return;
+    }
+    LeafBatch batch{};
+    batch.num_chunks = num_chunks;
+    batch.max_workers = max_workers;
+    batch.task_fn = task_fn;
+    batch.task_ctx = task_ctx;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        leaf_queue_.push_back(&batch);
+    }
+    cv_not_empty_.notify_all();
+
+    // Caller-helps loop: drain our own batch first, and help peer leaf batches while waiting so
+    // even when all N workers are running concurrent EXR jobs, zero deadlock is possible.
+    std::unique_lock<std::mutex> lk(mtx_);
+    while (!batch.finished) {
+        LeafBatch* b = nullptr;
+        size_t ci = 0u;
+        if (claim_leaf_chunk_locked(&batch, b, ci)) {
+            lk.unlock();
+            b->task_fn(b->task_ctx, ci);
+            lk.lock();
+            finish_leaf_chunk_locked(b);
+            continue;
+        }
+        batch.done_cv.wait(lk, [&]() { return batch.finished || (batch.next_chunk < batch.num_chunks && (batch.max_workers == 0u || batch.active_workers < batch.max_workers)); });
+    }
+}
+
+void AsyncTapWriter::leaf_batch_runner_thunk(void* ctx, size_t num_chunks, uint32_t max_workers,
+                                             ExrLeafTaskFn task_fn, void* task_ctx) {
+    static_cast<AsyncTapWriter*>(ctx)->run_leaf_batch(num_chunks, max_workers, task_fn, task_ctx);
+}
+
 void AsyncTapWriter::worker_loop() {
+    ScopedExrLeafBatchRunner exr_scope(&AsyncTapWriter::leaf_batch_runner_thunk, this);
     for (;;) {
+        LeafBatch* leaf_b = nullptr;
+        size_t leaf_ci = 0u;
         Job job{};
         uint32_t exr_threads = 1u;
         {
             std::unique_lock<std::mutex> lk(mtx_);
             size_t pick = queue_.size();
             cv_not_empty_.wait(lk, [&]() {
-                if (queue_.empty()) return stop_requested_;
+                if (claim_leaf_chunk_locked(nullptr, leaf_b, leaf_ci)) return true;
+                if (queue_.empty()) return stop_requested_ && in_flight_ == 0u;
                 pick = find_ready_job_locked();
                 return pick < queue_.size();
             });
+            if (leaf_b != nullptr) {
+                lk.unlock();
+                leaf_b->task_fn(leaf_b->task_ctx, leaf_ci);
+                lk.lock();
+                finish_leaf_chunk_locked(leaf_b);
+                continue;
+            }
             if (queue_.empty()) {
-                if (stop_requested_) break;
+                if (stop_requested_ && in_flight_ == 0u) break;
                 continue;
             }
             job = std::move(queue_[pick]);

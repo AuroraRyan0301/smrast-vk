@@ -8,6 +8,7 @@
 // ============================================================================
 
 #include "smrast_asset_index.h"
+#include "smrast/common/host_quota.h"
 #include "ooz.h"
 
 #include <algorithm>
@@ -1163,7 +1164,7 @@ int main(int argc, char** argv) {
     std::string out_path;
     std::vector<std::string> dirs, forges, forge_dirs;
     size_t max_entries = 0u;
-    unsigned num_threads = std::min(16u, std::max(1u, std::thread::hardware_concurrency()));
+    unsigned num_threads = std::min(16u, std::max(1u, smrast::common::cached_host_quota().effective_cpus));
     bool include_sound = false;
 
     for (int i = 1; i < argc; ++i) {

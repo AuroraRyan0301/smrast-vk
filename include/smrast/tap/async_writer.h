@@ -131,8 +131,24 @@ public:
     std::string last_error() const;
 
 private:
+    struct LeafBatch {
+        size_t num_chunks = 0u;
+        uint32_t max_workers = 0u;
+        size_t next_chunk = 0u;
+        uint32_t active_workers = 0u;
+        size_t done_chunks = 0u;
+        bool finished = false;
+        ExrLeafTaskFn task_fn = nullptr;
+        void* task_ctx = nullptr;
+        std::condition_variable done_cv;
+    };
     void enqueue_job(Job&& job);
     void worker_loop();
+    void run_leaf_batch(size_t num_chunks, uint32_t max_workers, ExrLeafTaskFn task_fn, void* task_ctx);
+    static void leaf_batch_runner_thunk(void* ctx, size_t num_chunks, uint32_t max_workers,
+                                        ExrLeafTaskFn task_fn, void* task_ctx);
+    bool claim_leaf_chunk_locked(LeafBatch* preferred, LeafBatch*& out_b, size_t& out_ci);
+    void finish_leaf_chunk_locked(LeafBatch* b);
     uint64_t alloc_seq() noexcept { return next_seq_.fetch_add(1u, std::memory_order_relaxed) + 1u; }
     size_t find_ready_job_locked() const;
     bool execute_job(const Job& job, const std::string& target_path, bool direct_stage,
@@ -143,6 +159,7 @@ private:
     std::condition_variable cv_space_;
     std::condition_variable cv_drained_;
     std::deque<Job> queue_;
+    std::deque<LeafBatch*> leaf_queue_;
     std::unordered_set<std::string> active_paths_;
     size_t queued_bytes_ = 0;
     size_t in_flight_bytes_ = 0;

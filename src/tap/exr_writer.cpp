@@ -1,4 +1,5 @@
 #include "smrast/tap/exr_writer.h"
+#include "smrast/common/host_quota.h"
 
 #include <algorithm>
 #include <array>
@@ -26,6 +27,27 @@
 #endif
 
 namespace smrast::tap {
+
+namespace {
+thread_local ExrLeafBatchRunner g_tls_exr_runner = nullptr;
+thread_local void* g_tls_exr_runner_ctx = nullptr;
+std::atomic<bool> g_exr_fallback_pool_created{false};
+} // namespace
+
+ScopedExrLeafBatchRunner::ScopedExrLeafBatchRunner(ExrLeafBatchRunner runner, void* ctx) noexcept
+    : prev_runner(g_tls_exr_runner), prev_ctx(g_tls_exr_runner_ctx) {
+    g_tls_exr_runner = runner;
+    g_tls_exr_runner_ctx = ctx;
+}
+
+ScopedExrLeafBatchRunner::~ScopedExrLeafBatchRunner() noexcept {
+    g_tls_exr_runner = prev_runner;
+    g_tls_exr_runner_ctx = prev_ctx;
+}
+
+bool exr_fallback_pool_created() noexcept {
+    return g_exr_fallback_pool_created.load(std::memory_order_acquire);
+}
 
 namespace {
 
@@ -616,7 +638,7 @@ bool encode_exr_multipart(const std::vector<ExrPart>& parts,
         uint32_t nthreads = 1u;
         if (max_threads == 0u) {
             if (zips_tasks.size() >= 128u) {
-                const uint32_t hw = std::thread::hardware_concurrency();
+                const uint32_t hw = smrast::common::cached_host_quota().effective_cpus;
                 nthreads = std::clamp(hw > 1u ? (hw / 2u) : 1u, 1u, 8u);
             }
         } else if (max_threads > 1u && zips_tasks.size() >= 2u) {
@@ -672,9 +694,22 @@ bool encode_exr_multipart(const std::vector<ExrPart>& parts,
         };
 
         if (!use_pool) {
-            ZlibDeflater deflater;
-            std::vector<uint8_t> raw_line, scratch_pred, comp_line;
+            (void)get_zlib();
+            thread_local ZlibDeflater deflater;
+            thread_local std::vector<uint8_t> raw_line, scratch_pred, comp_line;
             run_chunk_fn(0u, deflater, raw_line, scratch_pred, comp_line);
+        } else if (g_tls_exr_runner != nullptr) {
+            auto leaf_thunk = [](void* ctx, size_t ci) {
+                (void)get_zlib();
+                thread_local ZlibDeflater tl_deflater;
+                thread_local std::vector<uint8_t> tl_raw, tl_pred, tl_comp;
+                auto* fn = static_cast<decltype(run_chunk_fn)*>(ctx);
+                (*fn)(ci, tl_deflater, tl_raw, tl_pred, tl_comp);
+                if (tl_raw.capacity() > (4ull << 20)) { tl_raw.clear(); tl_raw.shrink_to_fit(); }
+                if (tl_pred.capacity() > (4ull << 20)) { tl_pred.clear(); tl_pred.shrink_to_fit(); }
+                if (tl_comp.capacity() > (4ull << 20)) { tl_comp.clear(); tl_comp.shrink_to_fit(); }
+            };
+            g_tls_exr_runner(g_tls_exr_runner_ctx, num_chunks, max_threads, leaf_thunk, &run_chunk_fn);
         } else {
             struct ExrZipsBatch {
                 size_t num_chunks = 0u;
@@ -692,8 +727,9 @@ bool encode_exr_multipart(const std::vector<ExrPart>& parts,
                 ExrZipsPool() {
                     // Ensure ZlibDyn outlives all persistent pool worker threads.
                     (void)get_zlib();
-                    const uint32_t hw = std::thread::hardware_concurrency();
-                    const uint32_t n = std::clamp(hw > 1u ? (hw / 2u) : 1u, 2u, 32u);
+                    const uint32_t hw = smrast::common::cached_host_quota().effective_cpus;
+                    g_exr_fallback_pool_created.store(true, std::memory_order_release);
+                    const uint32_t n = std::clamp(hw > 1u ? (hw / 2u) : 1u, 1u, 16u);
                     workers_.reserve(n);
                     for (uint32_t i = 0u; i < n; ++i) {
                         workers_.emplace_back(&ExrZipsPool::worker_loop, this);

@@ -25,15 +25,12 @@ static void sm_replay_crash_handler(int sig) {
 }
 
 int main(int argc, char** argv) {
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
-    // Keep 8-32 MiB per-frame staging/plane buffers on the arena instead of mmap/munmap + TLB shootdown.
-    (void)mallopt(M_MMAP_THRESHOLD, 32 * 1024 * 1024);
-    (void)mallopt(M_TRIM_THRESHOLD, -1);
-#endif
+    uint32_t cli_workers = 0u;
+    uint64_t cli_mem_budget_mb = 0ull;
     signal(SIGSEGV, sm_replay_crash_handler);
     signal(SIGABRT, sm_replay_crash_handler);
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s <calllog_dir> [--verify] [--render <out_dir> --icd <icd.so> [--gpu N] [--max-frames N] [--dump-from N] [--dump-frames A,B,C] [--bench-range A-B] [--mfr-json <path>]]\n"
+        fprintf(stderr, "Usage: %s <calllog_dir> [--verify] [--render <out_dir> --icd <icd.so> [--gpu N] [--max-frames N] [--dump-from N] [--dump-frames A,B,C] [--bench-range A-B] [--mfr-json <path>] [--workers N] [--mem-budget-mb M]]\n"
                         "  Unified Data Export (--tap-* works identically on HW Vulkan and Software SmRast ICD):\n"
                         "    [--tap-dir <dir>] [--tap-probe] [--tap-gbuf auto|<rp>] [--tap-preui auto|<rp>|fs:<HEX>]\n"
                         "    [--tap-id-pass] [--tap-hide-auto x0,y0,x1,y1[,min_z]] [--tap-hide-draws <csv>]\n"
@@ -181,8 +178,21 @@ int main(int argc, char** argv) {
         else if (strcmp(argv[i], "--checkpoint-frame") == 0 && i + 1 < argc) { ckpt_frame_id = strtoull(argv[++i], nullptr, 10); }
         else if (strcmp(argv[i], "--load-checkpoint") == 0 && i + 1 < argc) { load_ckpt_path = argv[++i]; }
         else if (strcmp(argv[i], "--allow-partial-checkpoint") == 0) { allow_partial_ckpt = true; }
+        else if (strcmp(argv[i], "--workers") == 0 && i + 1 < argc) { cli_workers = static_cast<uint32_t>(std::max(1ul, strtoul(argv[++i], nullptr, 10))); }
+        else if (strcmp(argv[i], "--mem-budget-mb") == 0 && i + 1 < argc) { cli_mem_budget_mb = strtoull(argv[++i], nullptr, 10); }
     }
 
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+    // Keep glibc's dynamic mmap/trim threshold intact (avoid pinning arenas via M_TRIM_THRESHOLD=-1),
+    // and bound arena fan-out to limit RSS bloat under multi-process farm replay.
+    {
+        const auto& hq = smrast::common::cached_host_quota();
+        const uint32_t est_w = cli_workers ? std::clamp(cli_workers, 1u, 64u)
+                                           : std::clamp(hq.effective_cpus > 1u ? (hq.effective_cpus / 2u) : 1u, 1u, 16u);
+        const uint32_t arena_max = std::clamp(std::min(hq.effective_cpus, est_w + std::min(4u, est_w)), 2u, 8u);
+        (void)mallopt(M_ARENA_MAX, static_cast<int>(arena_max));
+    }
+#endif
     ZstdDec zstd;
     if (!zstd.init()) fprintf(stderr, "[smrast_replay] WARNING: libzstd.so.1 not available\n");
 
@@ -251,6 +261,8 @@ int main(int argc, char** argv) {
         eng.sync_mode = sync_mode;
         eng.strict_replay = strict_replay_cli;
         eng.tap_cfg = tap_cfg;
+        eng.requested_workers = cli_workers;
+        eng.requested_mem_budget_mb = cli_mem_budget_mb;
         if (!eng.init_asset_index()) {
             fprintf(stderr, "[smrast_replay] ERROR: aborting because --asset-index '%s' failed validation\n",
                     tap_cfg.asset_index_path.c_str());
@@ -384,6 +396,9 @@ int main(int argc, char** argv) {
                 smrast::common::sha256_bytes(reinterpret_cast<const uint8_t*>(fp_acc.data()), fp_acc.size()));
         }
         eng.mark_init_phase_complete();
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+        if (eng.resource_plan.tight_budget) (void)malloc_trim(0);
+#endif
         printf("[smrast_replay --render] Reconstructed init objects (init_chunks=%zu): mems=%zu bufs=%zu imgs=%zu views=%zu mods=%zu pipes=%zu dss=%zu\n",
                init_chunk_files.size(), eng.mems.size(), eng.bufs.size(), eng.imgs.size(), eng.views.size(), eng.mods.size(), eng.pipes.size(), eng.dss.size());
         fflush(stdout);
@@ -406,9 +421,9 @@ int main(int argc, char** argv) {
         std::unique_ptr<GopPrefetcher> gop_prefetcher;
         if (!sync_mode) {
             if (use_gop_packs) {
-                gop_prefetcher = std::make_unique<GopPrefetcher>(dir, pool_dir, zstd, gop_files, shared_cb_cache, shared_chunk_cache, 2);
+                gop_prefetcher = std::make_unique<GopPrefetcher>(dir, pool_dir, zstd, gop_files, shared_cb_cache, shared_chunk_cache, std::max<size_t>(1u, eng.resource_plan.gop_prefetch_workers));
             } else if (frame_files.size() > 1) {
-                prefetcher = std::make_unique<FramePrefetcher>(dir, pool_dir, zstd, frame_files, shared_cb_cache, shared_chunk_cache, 4);
+                prefetcher = std::make_unique<FramePrefetcher>(dir, pool_dir, zstd, frame_files, shared_cb_cache, shared_chunk_cache, std::max<size_t>(1u, eng.resource_plan.prefetch_workers));
             }
         }
         // Sync-mode GOP unpacking cursor
@@ -618,6 +633,9 @@ int main(int argc, char** argv) {
         const double tail_flush_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - tail_t0).count();
         eng.tap_writer.stop();
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+        (void)malloc_trim(0);
+#endif
 
         double avg_ms = 0.0, fps = 0.0, med_ms = 0.0, p95_ms = 0.0, p99_ms = 0.0;
         double full_avg_ms = 0.0, full_fps = 0.0, full_med_ms = 0.0, full_p95_ms = 0.0, full_p99_ms = 0.0;
@@ -684,6 +702,20 @@ int main(int argc, char** argv) {
                 fprintf(jf, "{\n");
                 fprintf(jf, "  \"gpu\": \"%s\",\n", eng.gpu_name.c_str());
                 fprintf(jf, "  \"device_uuid\": \"%s\",\n", eng.device_uuid_hex.c_str());
+                fprintf(jf, "  \"driver_version\": %u,\n", eng.driver_version);
+                fprintf(jf, "  \"driver_version_str\": \"%s\",\n", eng.driver_version_str.c_str());
+                fprintf(jf, "  \"icd_kind\": \"%s\",\n", eng.caps.is_sw_icd ? "sw" : "hw");
+                fprintf(jf, "  \"sm_count\": %u,\n", eng.caps.sm_count);
+                fprintf(jf, "  \"vram_bytes\": %llu,\n", (unsigned long long)eng.caps.vram_total_bytes);
+                fprintf(jf, "  \"vram_budget_bytes\": %llu,\n", (unsigned long long)eng.caps.vram_budget_bytes);
+                fprintf(jf, "  \"pcie_gen\": %u,\n", eng.caps.pcie_gen);
+                fprintf(jf, "  \"pcie_width\": %u,\n", eng.caps.pcie_width);
+                fprintf(jf, "  \"avail_cpus\": %u,\n", eng.host_quota.effective_cpus);
+                fprintf(jf, "  \"avail_ram_bytes\": %llu,\n", (unsigned long long)eng.host_quota.effective_ram_bytes);
+                fprintf(jf, "  \"workers\": %u,\n", eng.resource_plan.workers);
+                fprintf(jf, "  \"mem_budget_mb\": %llu,\n", (unsigned long long)(eng.resource_plan.mem_budget_bytes >> 20));
+                fprintf(jf, "  \"rb_slots\": %u,\n", eng.active_tap_rb_slots);
+                fprintf(jf, "  \"staging_slots\": %u,\n", eng.active_tap_staging_slots);
                 fprintf(jf, "  \"rss_kib\": %llu,\n", (unsigned long long)peak_rss_kib);
                 fprintf(jf, "  \"frames_executed\": %zu,\n", fi);
                 fprintf(jf, "  \"frames_dumped\": %zu,\n", rendered);
@@ -700,6 +732,9 @@ int main(int argc, char** argv) {
                 fprintf(jf, "  \"full_export_p95_ms\": %.4f,\n", full_p95_ms);
                 fprintf(jf, "  \"full_export_p99_ms\": %.4f,\n", full_p99_ms);
                 fprintf(jf, "  \"tail_flush_ms\": %.4f,\n", tail_flush_ms);
+                const double bench_gpu_wait_ms = (b_wait1 > 0.0) ? (b_wait1 - b_wait0) : eng.prof_wait_ms;
+                const double gpu_wait_pf_ms = bench_ms.empty() ? 0.0 : (bench_gpu_wait_ms / static_cast<double>(bench_ms.size()));
+                fprintf(jf, "  \"gpu_wait_per_frame_ms\": %.4f,\n", gpu_wait_pf_ms);
                 fprintf(jf, "  \"prof\": {\"io_wait_ms\": %.4f, \"mem_ms\": %.4f, \"ds_ms\": %.4f, \"cb_rec_ms\": %.4f, \"submit_ms\": %.4f, \"gpu_wait_ms\": %.4f, \"tap_freeze_ms\": %.4f, \"tap_resolve_ms\": %.4f, \"tap_harvest_wait_ms\": %.4f},\n",
                         b_io1 > 0.0 ? (b_io1 - b_io0) : prof_prefetch_wait_ms,
                         b_mem1 > 0.0 ? (b_mem1 - b_mem0) : eng.prof_mem_ms,

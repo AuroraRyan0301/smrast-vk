@@ -61,6 +61,23 @@ ExrPart build_cryptomatte_part(const std::string& layer_name,
 // Serialize a Multi-Part OpenEXR 2.0+ binary image (NONE or ZIPS scanline compression, bit-exact).
 // max_threads: 0 = auto (up to 8 threads for >=128 ZIPS scanlines), 1 = caller thread only, >1 = explicit cap.
 // Output bytes are strictly deterministic and identical regardless of max_threads.
+// Optional leaf-subtask parallel executor hook installed on AsyncTapWriter worker threads so
+// EXR ZIPS scanline chunks reuse AsyncTapWriter's single pool instead of spawning a second pool.
+// Implementations MUST execute caller-helps so even N=1 pools never deadlock.
+using ExrLeafTaskFn = void (*)(void* task_ctx, size_t chunk_idx);
+using ExrLeafBatchRunner = void (*)(void* runner_ctx, size_t num_chunks, uint32_t max_workers,
+                                    ExrLeafTaskFn task_fn, void* task_ctx);
+struct ScopedExrLeafBatchRunner {
+    ExrLeafBatchRunner prev_runner = nullptr;
+    void* prev_ctx = nullptr;
+    ScopedExrLeafBatchRunner(ExrLeafBatchRunner runner, void* ctx) noexcept;
+    ~ScopedExrLeafBatchRunner() noexcept;
+    ScopedExrLeafBatchRunner(const ScopedExrLeafBatchRunner&) = delete;
+    ScopedExrLeafBatchRunner& operator=(const ScopedExrLeafBatchRunner&) = delete;
+};
+// Diagnostic counter: returns true iff the standalone fallback ExrZipsPool was ever constructed.
+bool exr_fallback_pool_created() noexcept;
+
 bool encode_exr_multipart(const std::vector<ExrPart>& parts,
                           std::vector<uint8_t>& out_bytes,
                           std::string* err_out = nullptr,
