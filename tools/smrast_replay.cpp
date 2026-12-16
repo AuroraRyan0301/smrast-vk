@@ -705,6 +705,8 @@ int main(int argc, char** argv) {
                 fprintf(jf, "  \"driver_version\": %u,\n", eng.driver_version);
                 fprintf(jf, "  \"driver_version_str\": \"%s\",\n", eng.driver_version_str.c_str());
                 fprintf(jf, "  \"icd_kind\": \"%s\",\n", eng.caps.is_sw_icd ? "sw" : "hw");
+                fprintf(jf, "  \"cc_major\": %u,\n", eng.caps.cc_major);
+                fprintf(jf, "  \"cc_minor\": %u,\n", eng.caps.cc_minor);
                 fprintf(jf, "  \"sm_count\": %u,\n", eng.caps.sm_count);
                 fprintf(jf, "  \"vram_bytes\": %llu,\n", (unsigned long long)eng.caps.vram_total_bytes);
                 fprintf(jf, "  \"vram_budget_bytes\": %llu,\n", (unsigned long long)eng.caps.vram_budget_bytes);

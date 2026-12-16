@@ -7,8 +7,13 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
+#ifdef __linux__
+#include <dlfcn.h>
+#endif
 
 namespace smrast::common {
 
@@ -21,6 +26,78 @@ struct VkCapsProbeFns {
     PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties2 GetPhysicalDeviceMemoryProperties2 = nullptr;
 };
+
+// Lightweight UUID/PCI-matched CUDA compute-capability query (NO cuCtxCreate, NO VRAM alloc).
+// Keeps src/smrast_hopper_*.cpp untouched while populating cc_major/cc_minor (and sm_count fallback).
+inline void probe_cuda_compute_capability(SmDeviceCapabilities& caps) {
+#ifdef __linux__
+    if (caps.vendor_id != 0x10DEu || caps.cc_major > 0u) return;
+    if (const char* e = std::getenv("SMRAST_NO_CUDA_PROBE"); e && *e && std::atoi(e) != 0) return;
+    static void* s_cuda = nullptr;
+    static std::once_flag s_once;
+    std::call_once(s_once, []() {
+        s_cuda = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
+        if (!s_cuda) s_cuda = dlopen("libcuda.so", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
+    });
+    if (!s_cuda) return;
+    using PfnCuInit = int (*)(unsigned int);
+    using PfnCuDeviceGetCount = int (*)(int*);
+    using PfnCuDeviceGet = int (*)(int*, int);
+    using PfnCuDeviceGetAttr = int (*)(int*, int, int);
+    using PfnCuDeviceGetUuid = int (*)(unsigned char[16], int);
+    auto pInit = reinterpret_cast<PfnCuInit>(dlsym(s_cuda, "cuInit"));
+    auto pCnt = reinterpret_cast<PfnCuDeviceGetCount>(dlsym(s_cuda, "cuDeviceGetCount"));
+    auto pGet = reinterpret_cast<PfnCuDeviceGet>(dlsym(s_cuda, "cuDeviceGet"));
+    auto pAttr = reinterpret_cast<PfnCuDeviceGetAttr>(dlsym(s_cuda, "cuDeviceGetAttribute"));
+    auto pUuid = reinterpret_cast<PfnCuDeviceGetUuid>(dlsym(s_cuda, "cuDeviceGetUuid_v2"));
+    if (!pUuid) pUuid = reinterpret_cast<PfnCuDeviceGetUuid>(dlsym(s_cuda, "cuDeviceGetUuid"));
+    if (!pInit || !pCnt || !pGet || !pAttr) return;
+    if (pInit(0u) != 0) return;
+    int cnt = 0;
+    if (pCnt(&cnt) != 0 || cnt <= 0) return;
+    int matched = -1;
+    for (int i = 0; i < cnt; ++i) {
+        int dev = 0;
+        if (pGet(&dev, i) != 0) continue;
+        if (caps.has_device_uuid && pUuid) {
+            unsigned char u[16]{};
+            if (pUuid(u, dev) == 0 && std::memcmp(u, caps.device_uuid, 16u) == 0) {
+                matched = dev;
+                break;
+            }
+        } else if (caps.has_pci_bus_info) {
+            int dom = -1, bus = -1, dnum = -1;
+            if (pAttr(&bus, 33 /* PCI_BUS_ID */, dev) == 0 &&
+                pAttr(&dnum, 34 /* PCI_DEVICE_ID */, dev) == 0) {
+                (void)pAttr(&dom, 50 /* PCI_DOMAIN_ID */, dev);
+                if ((dom < 0 || static_cast<uint32_t>(dom) == caps.pci_domain) &&
+                    static_cast<uint32_t>(bus) == caps.pci_bus &&
+                    static_cast<uint32_t>(dnum) == caps.pci_device) {
+                    matched = dev;
+                    break;
+                }
+            }
+        }
+    }
+    if (matched < 0 && cnt == 1 && !caps.has_device_uuid && !caps.has_pci_bus_info) {
+        int dev = 0;
+        if (pGet(&dev, 0) == 0) matched = dev;
+    }
+    if (matched < 0) return;
+    int maj = 0, minr = 0, sms = 0;
+    if (pAttr(&maj, 75 /* COMPUTE_CAPABILITY_MAJOR */, matched) == 0 && maj > 0) {
+        caps.cc_major = static_cast<uint32_t>(maj);
+        if (pAttr(&minr, 76 /* COMPUTE_CAPABILITY_MINOR */, matched) == 0 && minr >= 0) {
+            caps.cc_minor = static_cast<uint32_t>(minr);
+        }
+    }
+    if (caps.sm_count == 0u && pAttr(&sms, 16 /* MULTIPROCESSOR_COUNT */, matched) == 0 && sms > 0) {
+        caps.sm_count = static_cast<uint32_t>(sms);
+    }
+#else
+    (void)caps;
+#endif
+}
 
 inline void probe_pcie_link_sysfs(SmDeviceCapabilities& caps) {
 #ifdef __linux__
@@ -173,6 +250,16 @@ inline SmDeviceCapabilities probe_vk_physical_device(
         sg_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
         chain(sg_props);
 
+        bool q_id = false;
+#ifdef VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES
+        VkPhysicalDeviceIDProperties id_props{};
+        if (caps.api_version >= VK_API_VERSION_1_1) {
+            id_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+            chain(id_props);
+            q_id = true;
+        }
+#endif
+
         bool q_drv = false;
 #ifdef VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES
         VkPhysicalDeviceDriverProperties drv_props{};
@@ -229,6 +316,20 @@ inline SmDeviceCapabilities probe_vk_physical_device(
         caps.subgroup_stages = static_cast<uint32_t>(sg_props.supportedStages);
         caps.subgroup_ops = static_cast<uint32_t>(sg_props.supportedOperations);
         caps.quad_ops_in_all_stages = (sg_props.quadOperationsInAllStages == VK_TRUE);
+#ifdef VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES
+        if (q_id) {
+            bool nz = false;
+            for (size_t ui = 0u; ui < 16u; ++ui) {
+                if (id_props.deviceUUID[ui] != 0u) { nz = true; break; }
+            }
+            if (nz) {
+                std::memcpy(caps.device_uuid, id_props.deviceUUID, 16u);
+                caps.has_device_uuid = true;
+            }
+        }
+#else
+        (void)q_id;
+#endif
 
 #ifdef VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES
         if (q_drv) {
@@ -277,6 +378,12 @@ inline SmDeviceCapabilities probe_vk_physical_device(
     }
 
     caps.driver_ver = sm_decode_driver_version(caps.vendor_id, caps.driver_version, caps.driver_id);
+    if (base_props.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU) {
+        probe_cuda_compute_capability(caps);
+        if (caps.cc_major > 0u) {
+            caps.vendor_class = sm_classify_vendor(caps.vendor_id, caps.raw_device_name, caps.cc_major);
+        }
+    }
 
     // 4. Core & Vulkan 1.2 compute features
     if (fn.GetPhysicalDeviceFeatures2) {

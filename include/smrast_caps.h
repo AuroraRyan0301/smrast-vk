@@ -63,7 +63,10 @@ struct SmDeviceCapabilities {
     // Hardware topology & memory hierarchy (0 = unknown)
     uint32_t sm_count = 0u;            // NVIDIA SM / AMD active CU / ARM shader core count
     uint32_t max_warps_per_sm = 0u;
-    uint32_t cc_major = 0u;            // Optional compute capability major
+    uint32_t cc_major = 0u;            // Compute capability major (0 = unknown)
+    uint32_t cc_minor = 0u;            // Compute capability minor (0 = unknown)
+    uint8_t device_uuid[16]{};         // VkPhysicalDeviceIDProperties::deviceUUID
+    bool has_device_uuid = false;
     uint64_t vram_total_bytes = 0ull;  // Sum of DEVICE_LOCAL heaps
     uint64_t vram_budget_bytes = 0ull; // VK_EXT_memory_budget heapBudget sum (0 if unavailable)
     uint64_t vram_usage_bytes = 0ull;  // VK_EXT_memory_budget heapUsage sum
@@ -146,7 +149,7 @@ struct SmReplayResourcePlan {
 };
 
 // Pure GPU-free classification, decoding, selection, and resource-planning functions.
-SmVendorClass sm_classify_vendor(uint32_t vendor_id, const std::string& dev_name);
+SmVendorClass sm_classify_vendor(uint32_t vendor_id, const std::string& dev_name, uint32_t cc_major = 0u);
 const char* sm_vendor_class_name(SmVendorClass vc);
 
 SmDriverVersion sm_decode_driver_version(uint32_t vendor_id, uint32_t raw_version, uint32_t driver_id = 0u);

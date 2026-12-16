@@ -710,9 +710,11 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
         GetDeviceQueue(dev, qf_idx, qi % num_hw_queues, &q_slots[qi]);
     }
     q = q_slots[0];
-    std::printf("[smrast_replay] Caps: icd=%s drv=%s sm=%u vram=%lluMiB budget=%d(%llu/%lluMiB) bar1=%lluMiB uma=%d pcie=g%ux%u host_cpu=%u/%u(cg_v%u) host_ram=%llu/%lluMiB\n",
+    std::printf("[smrast_replay] Caps: icd=%s drv=%s cc=%u.%u sm=%u vram=%lluMiB budget=%d(%llu/%lluMiB) bar1=%lluMiB uma=%d pcie=g%ux%u host_cpu=%u/%u(cg_v%u) host_ram=%llu/%lluMiB\n",
                 caps.is_sw_icd ? "sw" : "hw",
                 driver_version_str.c_str(),
+                caps.cc_major,
+                caps.cc_minor,
                 caps.sm_count,
                 static_cast<unsigned long long>(caps.vram_total_bytes >> 20),
                 caps.has_memory_budget ? 1 : 0,

@@ -44,9 +44,13 @@ const char* sm_vendor_class_name(SmVendorClass vc) {
     }
 }
 
-SmVendorClass sm_classify_vendor(uint32_t vendor_id, const std::string& dev_name) {
+SmVendorClass sm_classify_vendor(uint32_t vendor_id, const std::string& dev_name, uint32_t cc_major) {
     std::string low = to_lower_copy(dev_name);
     if (vendor_id == 0x10DEu) { // NVIDIA
+        // Prefer numeric compute capability when known; use device name strictly as cc_major==0 fallback.
+        if (cc_major > 0u) {
+            return (cc_major == 9u) ? SmVendorClass::NVIDIA_HOPPER : SmVendorClass::NVIDIA_GENERIC;
+        }
         if (low.find("h20") != std::string::npos ||
             low.find("h100") != std::string::npos ||
             low.find("h200") != std::string::npos ||
@@ -224,6 +228,9 @@ SmBackendProfile sm_build_backend_profile(const SmDeviceCapabilities& caps, cons
         prof.enable_wave64_elect_sanitizer = (caps.subgroup_size == 32u);
     };
 
+    const SmVendorClass eff_vc = (caps.vendor_id == 0x10DEu && caps.cc_major > 0u)
+        ? ((caps.cc_major == 9u) ? SmVendorClass::NVIDIA_HOPPER : SmVendorClass::NVIDIA_GENERIC)
+        : caps.vendor_class;
     const bool is_auto = (forced == "auto");
     if (forced == "h20") {
         apply_h20();
@@ -238,7 +245,7 @@ SmBackendProfile sm_build_backend_profile(const SmDeviceCapabilities& caps, cons
     } else if (forced == "generic") {
         apply_generic();
     } else {
-        switch (caps.vendor_class) {
+        switch (eff_vc) {
             case SmVendorClass::NVIDIA_HOPPER:
                 if (low_name.find("h20") != std::string::npos && low_name.find("h200") == std::string::npos) {
                     apply_h20();
@@ -263,7 +270,7 @@ SmBackendProfile sm_build_backend_profile(const SmDeviceCapabilities& caps, cons
 
     // Dynamic SM/CU-based persistent WG scaling when hardware SM count is probed (auto mode).
     if (is_auto && caps.sm_count > 0u) {
-        switch (caps.vendor_class) {
+        switch (eff_vc) {
             case SmVendorClass::NVIDIA_HOPPER:
             case SmVendorClass::NVIDIA_GENERIC:
                 prof.persistent_wgs = std::clamp(caps.sm_count * 4u, 64u, 1024u);

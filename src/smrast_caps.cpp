@@ -30,10 +30,12 @@ void sm_log_device_capabilities(const SmDeviceCapabilities& caps,
     const unsigned long long vram_mib = static_cast<unsigned long long>(caps.vram_total_bytes >> 20);
     const unsigned long long bar1_mib = static_cast<unsigned long long>(caps.bar1_bytes >> 20);
     fprintf(stderr,
-            "[SmRast] Profile=%s vendor=%s drv=%s sm=%u wave=%u vram=%lluMiB bar1=%lluMiB uma=%d pcie=g%ux%u qf=%u(%s,q=%u) sparse=%d int64Atom=%d bda=%d bindless=%d persWGs=%u\n",
+            "[SmRast] Profile=%s vendor=%s drv=%s cc=%u.%u sm=%u wave=%u vram=%lluMiB bar1=%lluMiB uma=%d pcie=g%ux%u qf=%u(%s,q=%u) sparse=%d int64Atom=%d bda=%d bindless=%d persWGs=%u\n",
             profile.profile_name.c_str(),
             sm_vendor_class_name(caps.vendor_class),
             drv_str.c_str(),
+            caps.cc_major,
+            caps.cc_minor,
             caps.sm_count,
             caps.subgroup_size,
             vram_mib,
