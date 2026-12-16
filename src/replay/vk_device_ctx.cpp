@@ -1,5 +1,6 @@
 #include "smrast/replay/vk_device_ctx.h"
 #include "smrast/common/vk_caps_probe.h"
+#include "smrast/common/vk_micro_probe.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -22,13 +23,21 @@ uint32_t VkDeviceCtx::find_mem_type(uint32_t bits, VkMemoryPropertyFlags req) co
 }
 
 uint32_t VkDeviceCtx::find_mem_type_readback(uint32_t bits) const {
-    const VkMemoryPropertyFlags cached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                                         VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-    for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
-        if ((bits & (1u << i)) && ((mem_props.memoryTypes[i].propertyFlags & cached) == cached)) return i;
+    const VkMemoryPropertyFlags hv_coh = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    if (prefer_host_cached_rb) {
+        const VkMemoryPropertyFlags cached = hv_coh | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
+            if ((bits & (1u << i)) && ((mem_props.memoryTypes[i].propertyFlags & cached) == cached)) return i;
+        }
+    } else {
+        for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
+            const VkMemoryPropertyFlags pf = mem_props.memoryTypes[i].propertyFlags;
+            if ((bits & (1u << i)) && ((pf & hv_coh) == hv_coh) && ((pf & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) == 0u) &&
+                ((pf & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0u)) return i;
+        }
     }
-    return find_mem_type(bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    return find_mem_type(bits, hv_coh);
 }
 
 bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, const std::string& calllog_dir) {
@@ -145,6 +154,7 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
         device_id = props.deviceID;
         driver_version = props.driverVersion;
         api_version = props.apiVersion;
+        timestamp_period_ns = props.limits.timestampPeriod;
         uint8_t uuid_bytes[VK_UUID_SIZE]{};
         bool got_dev_uuid = false;
         if (GetPhysicalDeviceProperties2) {
@@ -205,6 +215,7 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
             }
             if (qf_idx < qfc && qfps[qf_idx].queueCount > 0) {
                 num_hw_queues = std::min<uint32_t>(qfps[qf_idx].queueCount, 4u);
+                timestamp_valid_bits = qfps[qf_idx].timestampValidBits;
             }
         }
     }
@@ -666,7 +677,7 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
     if (!CmdSetRenderingInputAttachmentIndicesKHR)
         CmdSetRenderingInputAttachmentIndicesKHR = (PFN_vkCmdSetRenderingInputAttachmentIndicesKHR)gdpa(dev, "vkCmdSetRenderingInputAttachmentIndices");
 #endif
-    LOAD_D(CreateQueryPool); LOAD_D(DestroyQueryPool); LOAD_D(ResetQueryPool);
+    LOAD_D(CreateQueryPool); LOAD_D(DestroyQueryPool); LOAD_D(ResetQueryPool); LOAD_D(GetQueryPoolResults);
     if (!ResetQueryPool) ResetQueryPool = (PFN_vkResetQueryPool)gdpa(dev, "vkResetQueryPoolEXT");
     LOAD_D(CmdResetQueryPool); LOAD_D(CmdBeginQuery); LOAD_D(CmdEndQuery);
     LOAD_D(CmdBeginQueryIndexedEXT); LOAD_D(CmdEndQueryIndexedEXT);
@@ -710,6 +721,32 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
         GetDeviceQueue(dev, qf_idx, qi % num_hw_queues, &q_slots[qi]);
     }
     q = q_slots[0];
+    {
+        smrast::common::VkMicroProbeFns mpfn{};
+        mpfn.CreateCommandPool = CreateCommandPool; mpfn.DestroyCommandPool = DestroyCommandPool;
+        mpfn.AllocateCommandBuffers = AllocateCommandBuffers; mpfn.BeginCommandBuffer = BeginCommandBuffer;
+        mpfn.EndCommandBuffer = EndCommandBuffer; mpfn.ResetCommandBuffer = ResetCommandBuffer;
+        mpfn.CreateFence = CreateFence; mpfn.DestroyFence = DestroyFence;
+        mpfn.WaitForFences = WaitForFences; mpfn.ResetFences = ResetFences;
+        mpfn.CreateBuffer = CreateBuffer; mpfn.DestroyBuffer = DestroyBuffer;
+        mpfn.GetBufferMemoryRequirements = GetBufferMemoryRequirements;
+        mpfn.AllocateMemory = AllocateMemory; mpfn.FreeMemory = FreeMemory;
+        mpfn.BindBufferMemory = BindBufferMemory; mpfn.MapMemory = MapMemory; mpfn.UnmapMemory = UnmapMemory;
+        mpfn.CmdCopyBuffer = CmdCopyBuffer; mpfn.CmdPipelineBarrier = CmdPipelineBarrier; mpfn.QueueSubmit = QueueSubmit; mpfn.QueueSubmit2 = QueueSubmit2;
+        mpfn.CreateQueryPool = CreateQueryPool; mpfn.DestroyQueryPool = DestroyQueryPool;
+        mpfn.CmdResetQueryPool = CmdResetQueryPool; mpfn.CmdWriteTimestamp = CmdWriteTimestamp;
+        mpfn.GetQueryPoolResults = GetQueryPoolResults;
+        mpfn.CreateShaderModule = CreateShaderModule; mpfn.DestroyShaderModule = DestroyShaderModule;
+        mpfn.CreatePipelineLayout = CreatePipelineLayout; mpfn.DestroyPipelineLayout = DestroyPipelineLayout;
+        mpfn.CreateComputePipelines = CreateComputePipelines; mpfn.DestroyPipeline = DestroyPipeline;
+        caps.micro_probe = smrast::common::run_or_load_vk_micro_probe(
+            mpfn, dev, q, qf_idx, mem_props, caps, device_uuid_hex, driver_version_str,
+            timestamp_period_ns, timestamp_valid_bits);
+    }
+    refresh_memory_budget();
+    baseline_vram_usage_bytes = caps.vram_usage_bytes;
+    peak_vram_used_bytes = caps.vram_usage_bytes;
+    peak_vram_delta_bytes = 0ull;
     std::printf("[smrast_replay] Caps: icd=%s drv=%s cc=%u.%u sm=%u vram=%lluMiB budget=%d(%llu/%lluMiB) bar1=%lluMiB uma=%d pcie=g%ux%u host_cpu=%u/%u(cg_v%u) host_ram=%llu/%lluMiB\n",
                 caps.is_sw_icd ? "sw" : "hw",
                 driver_version_str.c_str(),
@@ -729,6 +766,22 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
                 static_cast<unsigned>(host_quota.cgroup_version),
                 static_cast<unsigned long long>(host_quota.effective_ram_bytes >> 20),
                 static_cast<unsigned long long>(host_quota.host_ram_bytes >> 20));
+    if (caps.micro_probe.valid) {
+        std::printf("[smrast_replay] MicroProbe (%s, %.2fms): vram=%.1fGB/s pcie_d2h=%.1fGB/s ratio=%.1fx cached_rd=%.2fGB/s wc_rd=%.3fGB/s empty_sub=%.1fus jit=%.2fms\n",
+                    caps.micro_probe.from_cache ? "cached" : "live",
+                    caps.micro_probe.probe_wall_ms,
+                    caps.micro_probe.vram_bw_gbps,
+                    caps.micro_probe.pcie_d2h_bw_gbps,
+                    caps.micro_probe.vram_to_pcie_ratio,
+                    caps.micro_probe.host_cached_read_gbps,
+                    caps.micro_probe.host_wc_read_gbps,
+                    caps.micro_probe.empty_submit_us,
+                    caps.micro_probe.spirv_jit_ms);
+        if (caps.micro_probe.spirv_jit_ms > 50.0) {
+            std::fprintf(stderr, "[smrast_replay] Warning: slow SPIR-V JIT detected (%.1f ms > 50 ms; recommend --pcache)\n",
+                         caps.micro_probe.spirv_jit_ms);
+        }
+    }
     std::fflush(stdout);
     return true;
 }
@@ -740,6 +793,12 @@ void VkDeviceCtx::refresh_memory_budget() {
     pfn.GetPhysicalDeviceMemoryProperties2 = GetPhysicalDeviceMemoryProperties2;
     smrast::common::refresh_vk_memory_budget(pfn, pd, caps);
     has_memory_budget = caps.has_memory_budget;
+    if (caps.has_memory_budget) {
+        if (caps.vram_usage_bytes > peak_vram_used_bytes) peak_vram_used_bytes = caps.vram_usage_bytes;
+        const uint64_t delta = (caps.vram_usage_bytes > baseline_vram_usage_bytes)
+            ? (caps.vram_usage_bytes - baseline_vram_usage_bytes) : 0ull;
+        if (delta > peak_vram_delta_bytes) peak_vram_delta_bytes = delta;
+    }
 }
 
 } // namespace smrast::replay

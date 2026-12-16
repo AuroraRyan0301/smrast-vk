@@ -47,6 +47,20 @@ struct SmQueueFamilySelection {
     bool     has_sparse_binding      = false;
 };
 
+// Cached Category-2 startup micro-probe results (0 = unavailable/skipped).
+struct SmMicroProbeResults {
+    bool valid = false;
+    bool from_cache = false;
+    double vram_bw_gbps = 0.0;          // L2-busting DEVICE_LOCAL -> DEVICE_LOCAL copy
+    double pcie_d2h_bw_gbps = 0.0;      // 16 MiB DEVICE_LOCAL -> HOST_VISIBLE copy
+    double vram_to_pcie_ratio = 0.0;    // vram_bw / pcie_d2h_bw
+    double host_cached_read_gbps = 0.0; // 4 MiB HOST_CACHED sequential CPU read
+    double host_wc_read_gbps = 0.0;     // 512 KiB HOST_COHERENT non-cached/WC CPU read
+    double empty_submit_us = 0.0;       // Median empty QueueSubmit(2) round-trip (us)
+    double spirv_jit_ms = 0.0;          // Minimal SPIR-V compute pipeline compile (ms)
+    double probe_wall_ms = 0.0;         // Elapsed probe time (0 when loaded from cache)
+};
+
 struct SmDeviceCapabilities {
     uint32_t vendor_id = 0u;
     uint32_t device_id = 0u;
@@ -106,6 +120,9 @@ struct SmDeviceCapabilities {
     bool has_robustness2 = false;
     bool has_timeline_semaphore = false;
 
+    // Cached Category-2 startup micro-probe telemetry (populated on device creation when enabled)
+    SmMicroProbeResults micro_probe{};
+
     // Device extension availability set (for safe vkCreateDevice filtering)
     std::vector<std::string> supported_extensions;
     bool supports_extension(const char* ext_name) const;
@@ -145,8 +162,23 @@ struct SmReplayResourcePlan {
     bool low_ram = false;
     bool low_vram = false;
     bool tight_budget = false;
+    bool sw_icd_mode = false;
+    bool slow_jit_driver = false;
+    bool narrow_pcie = false;
+    bool high_vram_pcie_ratio = false;
+    bool prefer_host_cached_rb = true;
+    uint32_t max_coalesce_cbs = 64u;
+    uint32_t max_coalesce_subs = 16u;
+    double est_pcie_gbps = 0.0;
     std::string dev_scratch_reason;
+    std::string policy_notes;
 };
+
+// Pure GPU-free micro-probe cache persistence (keyed by uuid|driver_version_str|icd_kind, zero regex).
+std::string sm_micro_probe_default_cache_path();
+std::string sm_micro_probe_make_key(const std::string& uuid_hex, const std::string& driver_ver_str, const std::string& icd_kind);
+bool sm_micro_probe_cache_load(const std::string& path, const std::string& key, SmMicroProbeResults& out);
+bool sm_micro_probe_cache_save(const std::string& path, const std::string& key, const SmMicroProbeResults& res);
 
 // Pure GPU-free classification, decoding, selection, and resource-planning functions.
 SmVendorClass sm_classify_vendor(uint32_t vendor_id, const std::string& dev_name, uint32_t cc_major = 0u);

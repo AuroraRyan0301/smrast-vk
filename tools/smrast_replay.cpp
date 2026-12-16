@@ -582,6 +582,7 @@ int main(int argc, char** argv) {
                            (unsigned long long)fid, save_ckpt_path.c_str());
                 }
             }
+            if (fi == 1 || (fi % 16) == 0) eng.refresh_memory_budget();
             if (fi == 1 || (fi % 50) == 0) {
                 printf("[smrast_replay --render] Progress: %zu/%zu frames (fid=%llu, pipes=%llu/%llu, mems=%zu, bda_exact=%llu, bda_reloc=%llu, rendered=%zu)\n",
                        fi, use_gop_packs ? (gop_files.size() * 32u) : frame_files.size(), (unsigned long long)fid,
@@ -618,6 +619,7 @@ int main(int argc, char** argv) {
         }
         eng.in_steady_state = false;
         eng.drain_all_gpu(VkReplayEngine::DrainReason::Eof);
+        eng.refresh_memory_budget();
         prefetcher.reset();
         gop_prefetcher.reset();
 
@@ -710,6 +712,9 @@ int main(int argc, char** argv) {
                 fprintf(jf, "  \"sm_count\": %u,\n", eng.caps.sm_count);
                 fprintf(jf, "  \"vram_bytes\": %llu,\n", (unsigned long long)eng.caps.vram_total_bytes);
                 fprintf(jf, "  \"vram_budget_bytes\": %llu,\n", (unsigned long long)eng.caps.vram_budget_bytes);
+                fprintf(jf, "  \"vram_usage_bytes\": %llu,\n", (unsigned long long)eng.caps.vram_usage_bytes);
+                fprintf(jf, "  \"peak_vram_used_bytes\": %llu,\n", (unsigned long long)eng.peak_vram_used_bytes);
+                fprintf(jf, "  \"peak_vram_delta_bytes\": %llu,\n", (unsigned long long)eng.peak_vram_delta_bytes);
                 fprintf(jf, "  \"pcie_gen\": %u,\n", eng.caps.pcie_gen);
                 fprintf(jf, "  \"pcie_width\": %u,\n", eng.caps.pcie_width);
                 fprintf(jf, "  \"avail_cpus\": %u,\n", eng.host_quota.effective_cpus);
@@ -718,6 +723,20 @@ int main(int argc, char** argv) {
                 fprintf(jf, "  \"mem_budget_mb\": %llu,\n", (unsigned long long)(eng.resource_plan.mem_budget_bytes >> 20));
                 fprintf(jf, "  \"rb_slots\": %u,\n", eng.active_tap_rb_slots);
                 fprintf(jf, "  \"staging_slots\": %u,\n", eng.active_tap_staging_slots);
+                fprintf(jf, "  \"max_coalesce_cbs\": %u,\n", eng.resource_plan.max_coalesce_cbs);
+                fprintf(jf, "  \"prefer_host_cached_rb\": %s,\n", eng.prefer_host_cached_rb ? "true" : "false");
+                fprintf(jf, "  \"policy_notes\": \"%s\",\n", eng.resource_plan.policy_notes.c_str());
+                fprintf(jf, "  \"micro_probe\": {\"valid\": %s, \"from_cache\": %s, \"vram_bw_gbps\": %.4f, \"pcie_d2h_bw_gbps\": %.4f, \"vram_to_pcie_ratio\": %.4f, \"host_cached_read_gbps\": %.4f, \"host_wc_read_gbps\": %.4f, \"empty_submit_us\": %.4f, \"spirv_jit_ms\": %.4f, \"probe_wall_ms\": %.4f},\n",
+                        eng.caps.micro_probe.valid ? "true" : "false",
+                        eng.caps.micro_probe.from_cache ? "true" : "false",
+                        eng.caps.micro_probe.vram_bw_gbps,
+                        eng.caps.micro_probe.pcie_d2h_bw_gbps,
+                        eng.caps.micro_probe.vram_to_pcie_ratio,
+                        eng.caps.micro_probe.host_cached_read_gbps,
+                        eng.caps.micro_probe.host_wc_read_gbps,
+                        eng.caps.micro_probe.empty_submit_us,
+                        eng.caps.micro_probe.spirv_jit_ms,
+                        eng.caps.micro_probe.probe_wall_ms);
                 fprintf(jf, "  \"rss_kib\": %llu,\n", (unsigned long long)peak_rss_kib);
                 fprintf(jf, "  \"frames_executed\": %zu,\n", fi);
                 fprintf(jf, "  \"frames_dumped\": %zu,\n", rendered);

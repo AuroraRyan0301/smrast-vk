@@ -33,7 +33,13 @@ struct VkDeviceCtx {
     uint32_t requested_workers = 0u;
     uint64_t requested_mem_budget_mb = 0ull;
     bool has_memory_budget = false;
+    bool prefer_host_cached_rb = true;
     bool is_vkd3d_trace = false;
+    float timestamp_period_ns = 0.0f;
+    uint32_t timestamp_valid_bits = 0u;
+    uint64_t baseline_vram_usage_bytes = 0ull;
+    uint64_t peak_vram_used_bytes = 0ull;
+    uint64_t peak_vram_delta_bytes = 0ull;
     std::string active_icd_path;
     std::string active_device_name;
     std::string active_trace_dir;
@@ -141,7 +147,7 @@ struct VkDeviceCtx {
     SM_DECL_VK(CmdSetRenderingAttachmentLocationsKHR);
     SM_DECL_VK(CmdSetRenderingInputAttachmentIndicesKHR);
 #endif
-    SM_DECL_VK(CreateQueryPool); SM_DECL_VK(DestroyQueryPool); SM_DECL_VK(ResetQueryPool);
+    SM_DECL_VK(CreateQueryPool); SM_DECL_VK(DestroyQueryPool); SM_DECL_VK(ResetQueryPool); SM_DECL_VK(GetQueryPoolResults);
     SM_DECL_VK(CmdResetQueryPool); SM_DECL_VK(CmdBeginQuery); SM_DECL_VK(CmdEndQuery);
     SM_DECL_VK(CmdBeginQueryIndexedEXT); SM_DECL_VK(CmdEndQueryIndexedEXT);
     SM_DECL_VK(CmdCopyQueryPoolResults); SM_DECL_VK(CmdWriteTimestamp); SM_DECL_VK(CmdWriteTimestamp2);

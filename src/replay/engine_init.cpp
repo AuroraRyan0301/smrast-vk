@@ -332,10 +332,18 @@ bool VkReplayEngine::init(const std::string& icd_path, uint32_t gpu_index, const
     resource_plan = sm_compute_replay_resource_plan(
         caps, host_quota.effective_cpus, host_quota.effective_ram_bytes,
         requested_workers, eff_cli_mem_mb, num_hw_queues);
+    prefer_host_cached_rb = resource_plan.prefer_host_cached_rb;
+    if (const char* e = getenv("SMRAST_NO_HOST_CACHED_RB"); e && *e && atoi(e) != 0) {
+        prefer_host_cached_rb = false;
+    }
+    if (const char* e = getenv("SMRAST_MAX_COALESCE_CBS"); e && *e) {
+        const int v = atoi(e);
+        if (v >= 1 && v <= 4096) resource_plan.max_coalesce_cbs = static_cast<uint32_t>(v);
+    }
     active_tap_rb_slots = std::clamp<uint32_t>(resource_plan.rb_slots, 2u, kTapRbSlots);
     active_tap_staging_slots = std::clamp<uint32_t>(resource_plan.staging_slots, 2u, kTapStagingSlots);
     tap_writer.start(static_cast<size_t>(resource_plan.writer_budget_bytes), resource_plan.workers);
-    printf("[smrast_replay] ResourcePlan: workers=%u prefetch=%u gop_prefetch=%u arena_max=%u mem_budget=%lluMiB writer=%lluMiB rb_slots=%u staging_slots=%u taint=%uMiB dev_scratch=%d(%s,cap=%lluMiB) double_asset_rt=%d ded_rb_q=%d\n",
+    printf("[smrast_replay] ResourcePlan: workers=%u prefetch=%u gop_prefetch=%u arena_max=%u mem_budget=%lluMiB writer=%lluMiB rb_slots=%u staging_slots=%u taint=%uMiB dev_scratch=%d(%s,cap=%lluMiB) double_asset_rt=%d ded_rb_q=%d max_cbs=%u cached_rb=%d est_pcie=%.1fGB/s policy=[%s]\n",
            resource_plan.workers, resource_plan.prefetch_workers, resource_plan.gop_prefetch_workers,
            resource_plan.arena_max,
            static_cast<unsigned long long>(resource_plan.mem_budget_bytes >> 20),
@@ -346,7 +354,11 @@ bool VkReplayEngine::init(const std::string& icd_path, uint32_t gpu_index, const
            resource_plan.dev_scratch_reason.c_str(),
            static_cast<unsigned long long>(resource_plan.dev_scratch_cap_bytes >> 20),
            resource_plan.allow_double_asset_rt ? 1 : 0,
-           resource_plan.use_dedicated_rb_queue ? 1 : 0);
+           resource_plan.use_dedicated_rb_queue ? 1 : 0,
+           resource_plan.max_coalesce_cbs,
+           prefer_host_cached_rb ? 1 : 0,
+           resource_plan.est_pcie_gbps,
+           resource_plan.policy_notes.c_str());
     fflush(stdout);
     if (CreateSemaphore) {
         VkSemaphoreTypeCreateInfo stci{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};

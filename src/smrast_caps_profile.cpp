@@ -4,9 +4,20 @@
 #include "smrast_caps.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
+#include <fstream>
+#include <mutex>
+#include <sstream>
+#include <unordered_map>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace {
 
@@ -24,6 +35,181 @@ std::string to_lower_copy(const std::string& s) {
 }
 
 } // namespace
+
+namespace {
+
+void mkdir_parents_posix(const std::string& file_path) {
+    const size_t slash = file_path.find_last_of('/');
+    if (slash == std::string::npos || slash == 0u) return;
+    const std::string dir = file_path.substr(0u, slash);
+    std::string cur;
+    for (size_t i = 0u; i < dir.size(); ++i) {
+        cur.push_back(dir[i]);
+        if (dir[i] == '/' || i + 1u == dir.size()) {
+            if (!cur.empty() && cur != "/") (void)mkdir(cur.c_str(), 0755);
+        }
+    }
+}
+
+std::string sanitize_cache_token(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if (c == '|' || c == '\t' || c == '\n' || c == '\r' || c == ' ') out.push_back('_');
+        else out.push_back(c);
+    }
+    return out;
+}
+
+bool parse_micro_probe_line(const std::string& line, std::string& out_key, SmMicroProbeResults& out) {
+    if (line.empty() || line[0] == '#') return false;
+    const size_t tab = line.find('\t');
+    if (tab == std::string::npos || tab == 0u) return false;
+    out_key = line.substr(0u, tab);
+    std::string rest = line.substr(tab + 1u);
+    SmMicroProbeResults r{};
+    std::istringstream iss(rest);
+    std::string tok;
+    bool any = false;
+    while (iss >> tok) {
+        const size_t eq = tok.find('=');
+        if (eq == std::string::npos || eq == 0u) continue;
+        const std::string k = tok.substr(0u, eq);
+        const std::string v = tok.substr(eq + 1u);
+        char* endp = nullptr;
+        const double dv = std::strtod(v.c_str(), &endp);
+        if (!endp || *endp != '\0') continue;
+        if (k == "vram") { r.vram_bw_gbps = dv; any = true; }
+        else if (k == "pcie") { r.pcie_d2h_bw_gbps = dv; any = true; }
+        else if (k == "ratio") { r.vram_to_pcie_ratio = dv; any = true; }
+        else if (k == "cached") { r.host_cached_read_gbps = dv; any = true; }
+        else if (k == "wc") { r.host_wc_read_gbps = dv; any = true; }
+        else if (k == "sub_us") { r.empty_submit_us = dv; any = true; }
+        else if (k == "jit_ms") { r.spirv_jit_ms = dv; any = true; }
+    }
+    if (!any) return false;
+    if (r.vram_to_pcie_ratio <= 0.0 && r.vram_bw_gbps > 0.0 && r.pcie_d2h_bw_gbps > 0.01) {
+        r.vram_to_pcie_ratio = r.vram_bw_gbps / r.pcie_d2h_bw_gbps;
+    }
+    r.valid = true;
+    r.from_cache = true;
+    out = r;
+    return true;
+}
+
+std::string format_micro_probe_line(const std::string& key, const SmMicroProbeResults& r) {
+    char buf[512];
+    std::snprintf(buf, sizeof(buf),
+                  "%s\tvram=%.4f pcie=%.4f ratio=%.4f cached=%.4f wc=%.4f sub_us=%.4f jit_ms=%.4f",
+                  key.c_str(), r.vram_bw_gbps, r.pcie_d2h_bw_gbps, r.vram_to_pcie_ratio,
+                  r.host_cached_read_gbps, r.host_wc_read_gbps, r.empty_submit_us, r.spirv_jit_ms);
+    return std::string(buf);
+}
+
+double pcie_theoretical_gbps(uint32_t gen, uint32_t width) {
+    if (gen == 0u || width == 0u) return 0.0;
+    double per_lane = 0.0;
+    switch (gen) {
+        case 1u: per_lane = 0.250; break;
+        case 2u: per_lane = 0.500; break;
+        case 3u: per_lane = 0.985; break;
+        case 4u: per_lane = 1.969; break;
+        case 5u: per_lane = 3.938; break;
+        case 6u: per_lane = 7.877; break;
+        default: per_lane = 0.0; break;
+    }
+    return per_lane * static_cast<double>(width);
+}
+
+} // namespace
+
+std::string sm_micro_probe_default_cache_path() {
+    if (const char* e = std::getenv("SMRAST_MICROPROBE_CACHE"); e && *e) return std::string(e);
+    if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg && *xdg) {
+        return std::string(xdg) + "/smrast/microprobe_v2.cache";
+    }
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        return std::string(home) + "/.cache/smrast/microprobe_v2.cache";
+    }
+    return "/tmp/smrast_microprobe_v2.cache";
+}
+
+std::string sm_micro_probe_make_key(const std::string& uuid_hex, const std::string& driver_ver_str, const std::string& icd_kind) {
+    if (uuid_hex.empty()) return "";
+    return sanitize_cache_token(uuid_hex) + "|" + sanitize_cache_token(driver_ver_str.empty() ? "0" : driver_ver_str) +
+           "|" + sanitize_cache_token(icd_kind.empty() ? "hw" : icd_kind);
+}
+
+bool sm_micro_probe_cache_load(const std::string& path, const std::string& key, SmMicroProbeResults& out) {
+    if (path.empty() || key.empty()) return false;
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) return false;
+    std::string line;
+    bool found = false;
+    while (std::getline(ifs, line)) {
+        std::string lk;
+        SmMicroProbeResults r{};
+        if (parse_micro_probe_line(line, lk, r) && lk == key) {
+            out = r;
+            found = true;
+        }
+    }
+    return found;
+}
+
+bool sm_micro_probe_cache_save(const std::string& path, const std::string& key, const SmMicroProbeResults& res) {
+    if (path.empty() || key.empty() || !res.valid) return false;
+    mkdir_parents_posix(path);
+    static std::mutex s_cache_mtx;
+    std::lock_guard<std::mutex> mtx_guard(s_cache_mtx);
+    const std::string lock_path = path + ".lock";
+    int lock_fd = open(lock_path.c_str(), O_CREAT | O_RDWR, 0644);
+    if (lock_fd < 0) return false;
+    struct FlockGuard {
+        int fd;
+        ~FlockGuard() {
+            if (fd >= 0) {
+                while (flock(fd, LOCK_UN) != 0 && errno == EINTR) {}
+                close(fd);
+            }
+        }
+    } flock_guard{lock_fd};
+    while (flock(lock_fd, LOCK_EX) != 0) {
+        if (errno != EINTR) return false;
+    }
+    std::unordered_map<std::string, std::string> entries;
+    std::vector<std::string> order;
+    {
+        std::ifstream ifs(path);
+        std::string line;
+        while (std::getline(ifs, line)) {
+            std::string lk;
+            SmMicroProbeResults r{};
+            if (parse_micro_probe_line(line, lk, r)) {
+                if (entries.find(lk) == entries.end()) order.push_back(lk);
+                entries[lk] = format_micro_probe_line(lk, r);
+            }
+        }
+    }
+    if (entries.find(key) == entries.end()) order.push_back(key);
+    entries[key] = format_micro_probe_line(key, res);
+    static std::atomic<uint64_t> s_tmp_seq{0ull};
+    const std::string tmp = path + ".tmp." + std::to_string(static_cast<unsigned long>(getpid())) +
+                            "." + std::to_string(s_tmp_seq.fetch_add(1ull, std::memory_order_relaxed) + 1ull);
+    {
+        std::ofstream ofs(tmp, std::ios::trunc);
+        if (!ofs.is_open()) return false;
+        ofs << "# smrast_microprobe_v2\n";
+        for (const auto& k : order) ofs << entries[k] << "\n";
+        ofs.flush();
+        if (!ofs.good()) { (void)std::remove(tmp.c_str()); return false; }
+    }
+    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+        (void)std::remove(tmp.c_str());
+        return false;
+    }
+    return true;
+}
 
 bool SmDeviceCapabilities::supports_extension(const char* ext_name) const {
     if (!ext_name) return false;
@@ -408,28 +594,81 @@ SmReplayResourcePlan sm_compute_replay_resource_plan(
     p.rb_slots = std::min(ram_rb, vram_rb);
     p.staging_slots = std::min(ram_stg, vram_stg);
 
-    p.taint_budget_mb = (p.effective_vram_bytes > 0ull && p.effective_vram_bytes < 6ull * kGiB) ? 16u : 24u;
+    auto add_note = [&](const char* n) {
+        if (!p.policy_notes.empty()) p.policy_notes.push_back(';');
+        p.policy_notes += n;
+    };
 
+    p.sw_icd_mode = caps.is_sw_icd;
+    if (p.sw_icd_mode) add_note("sw-icd");
+
+    const SmDriverVersion dv = caps.driver_ver.valid
+        ? caps.driver_ver
+        : sm_decode_driver_version(caps.vendor_id, caps.driver_version, caps.driver_id);
+    const bool nv_r535 = (caps.vendor_id == 0x10DEu && dv.valid && dv.major < 550u);
+    const bool probe_slow_jit = (caps.micro_probe.valid && caps.micro_probe.spirv_jit_ms > 50.0);
+    p.slow_jit_driver = nv_r535 || probe_slow_jit;
+    if (nv_r535) add_note("nv-drv<550");
+    else if (probe_slow_jit) add_note("probe-slow-jit");
+
+    const double link_gbps = pcie_theoretical_gbps(caps.pcie_gen, caps.pcie_width);
+    if (caps.micro_probe.valid && caps.micro_probe.pcie_d2h_bw_gbps > 0.0) {
+        p.est_pcie_gbps = caps.micro_probe.pcie_d2h_bw_gbps;
+    } else {
+        p.est_pcie_gbps = link_gbps;
+    }
+    p.narrow_pcie = (!caps.is_uma) && (p.est_pcie_gbps > 0.0 && p.est_pcie_gbps < 20.0);
+    p.high_vram_pcie_ratio = (!caps.is_uma) && caps.micro_probe.valid && (caps.micro_probe.vram_to_pcie_ratio >= 16.0);
+    if (p.narrow_pcie) add_note("narrow-pcie");
+    if (p.high_vram_pcie_ratio) add_note("high-vram-pcie-ratio");
+
+    // Coalesce/chunk submission cap: tighter on older NV R535 drivers unless empty submit overhead is very high.
+    p.max_coalesce_cbs = 64u;
+    p.max_coalesce_subs = 16u;
+    if (nv_r535 && !(caps.micro_probe.valid && caps.micro_probe.empty_submit_us > 100.0)) {
+        p.max_coalesce_cbs = 32u;
+        p.max_coalesce_subs = 8u;
+        add_note("r535-chunk32");
+    }
+
+    // Readback memory caching preference: prefer HOST_CACHED unless WC readback is measurably >15% faster.
+    p.prefer_host_cached_rb = true;
+    if (caps.micro_probe.valid && caps.micro_probe.host_cached_read_gbps > 0.0 &&
+        caps.micro_probe.host_wc_read_gbps > caps.micro_probe.host_cached_read_gbps * 1.15) {
+        p.prefer_host_cached_rb = false;
+        add_note("prefer-wc-rb");
+    }
+
+    p.taint_budget_mb = (p.tight_budget || (p.effective_vram_bytes > 0ull && p.effective_vram_bytes < 6ull * kGiB)) ? 16u : 24u;
+
+    // Narrow PCIe (e.g. Gen4 x8) or very high VRAM/PCIe ratio benefits strongly from avoiding repeated D2H copies;
+    // allow a compact 64 MiB dev_scratch down to 3 GiB free VRAM on narrow PCIe while keeping 8 GiB floor elsewhere.
+    const uint64_t ds_vram_floor = (p.narrow_pcie || p.high_vram_pcie_ratio) ? (3ull * kGiB) : (8ull * kGiB);
     if (caps.is_uma) {
         p.allow_dev_scratch = false;
         p.dev_scratch_reason = "uma";
-    } else if (p.effective_vram_bytes > 0ull && p.effective_vram_bytes < 8ull * kGiB) {
-        p.allow_dev_scratch = false;
-        p.dev_scratch_reason = "low-vram";
     } else if (p.tight_budget) {
         p.allow_dev_scratch = false;
         p.dev_scratch_reason = "tight-mem-budget";
+    } else if (p.effective_vram_bytes > 0ull && p.effective_vram_bytes < ds_vram_floor) {
+        p.allow_dev_scratch = false;
+        p.dev_scratch_reason = "low-vram";
     } else {
         p.allow_dev_scratch = true;
         p.dev_scratch_slots = 2u;
-        p.dev_scratch_cap_bytes = (p.effective_vram_bytes == 0ull || p.effective_vram_bytes >= 32ull * kGiB)
-            ? (512ull * kMiB)
-            : (128ull * kMiB);
-        p.dev_scratch_reason = "vram-ok";
+        if (p.effective_vram_bytes == 0ull || p.effective_vram_bytes >= 32ull * kGiB) {
+            p.dev_scratch_cap_bytes = 512ull * kMiB;
+        } else if (p.effective_vram_bytes >= 8ull * kGiB) {
+            p.dev_scratch_cap_bytes = 128ull * kMiB;
+        } else {
+            p.dev_scratch_cap_bytes = 64ull * kMiB;
+        }
+        p.dev_scratch_reason = p.narrow_pcie ? "narrow-pcie-vram-ok" : (p.high_vram_pcie_ratio ? "high-ratio-vram-ok" : "vram-ok");
     }
 
     p.allow_double_asset_rt = p.allow_dev_scratch &&
                               (p.effective_vram_bytes == 0ull || p.effective_vram_bytes >= 12ull * kGiB);
-    p.use_dedicated_rb_queue = (num_hw_queues >= 5u);
+    p.use_dedicated_rb_queue = (!p.sw_icd_mode) && (num_hw_queues >= 5u);
+    if (p.policy_notes.empty()) p.policy_notes = "default";
     return p;
 }
