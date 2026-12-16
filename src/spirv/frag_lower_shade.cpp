@@ -352,17 +352,27 @@ void FragLowerCtx::emit_rt_store(int rt_i, const ReflectedIO& io, bool reg_bacc_
                         ss << "                out_c = sm_adv_blend(_bop - 16u, out_c, dst_c, sm_fs.adv_blend_cfg);\n"
                            << "            } else {\n";
                     }
-                    ss << "            vec3 sf_rgb = sm_blend_factor(" << bf_or(hints.src_blend[rt_i], "rt_src_blend") << ", out_c, dst_c, src1_c).rgb;\n";
-                    ss << "            vec3 df_rgb = sm_blend_factor(" << bf_or(hints.dst_blend[rt_i], "rt_dst_blend") << ", out_c, dst_c, src1_c).rgb;\n";
-                    ss << "            float sf_a  = sm_blend_factor(" << bf_or(hints.src_alpha[rt_i], "rt_src_alpha") << ", out_c, dst_c, src1_c).a;\n";
-                    ss << "            float df_a  = sm_blend_factor(" << bf_or(hints.dst_alpha[rt_i], "rt_dst_alpha") << ", out_c, dst_c, src1_c).a;\n";
-                    if (kfc_unorm) {
-                        ss << "            sf_rgb = clamp(sf_rgb, 0.0, 1.0); df_rgb = clamp(df_rgb, 0.0, 1.0); sf_a = clamp(sf_a, 0.0, 1.0); df_a = clamp(df_a, 0.0, 1.0);\n";
-                    } else if (kfc_snorm) {
-                        ss << "            sf_rgb = clamp(sf_rgb, -1.0, 1.0); df_rgb = clamp(df_rgb, -1.0, 1.0); sf_a = clamp(sf_a, -1.0, 1.0); df_a = clamp(df_a, -1.0, 1.0);\n";
+                    if (kfc == 0 || kfc == 1 || kfc == 17 || kfc == 18) {
+                        ss << "            ivec4 _su = sm_u8_q4(out_c), _du = ivec4(clamp(dst_c, 0.0, 1.0) * 255.0 + 0.5), _s1u = sm_u8_q4(src1_c), _bcu = sm_u8_q4(sm_fs.blend_const);\n";
+                        ss << "            ivec3 _sfr = sm_bf_u8(" << bf_or(hints.src_blend[rt_i], "rt_src_blend") << ", _su, _du, _s1u, _bcu).rgb;\n";
+                        ss << "            ivec3 _dfr = sm_bf_u8(" << bf_or(hints.dst_blend[rt_i], "rt_dst_blend") << ", _su, _du, _s1u, _bcu).rgb;\n";
+                        ss << "            int   _sfa = sm_bf_u8(" << bf_or(hints.src_alpha[rt_i], "rt_src_alpha") << ", _su, _du, _s1u, _bcu).a;\n";
+                        ss << "            int   _dfa = sm_bf_u8(" << bf_or(hints.dst_alpha[rt_i], "rt_dst_alpha") << ", _su, _du, _s1u, _bcu).a;\n";
+                        ss << "            out_c = vec4(sm_bc3_u8(" << bf_or(hints.blend_op[rt_i], "rt_blend_op") << ", _su.rgb, _du.rgb, _sfr, _dfr), "
+                           << "sm_bc1_u8(" << bf_or(hints.alpha_op[rt_i], "rt_alpha_op") << ", _su.a, _du.a, _sfa, _dfa)) * (1.0 / 255.0);\n";
+                    } else {
+                        ss << "            vec3 sf_rgb = sm_blend_factor(" << bf_or(hints.src_blend[rt_i], "rt_src_blend") << ", out_c, dst_c, src1_c).rgb;\n";
+                        ss << "            vec3 df_rgb = sm_blend_factor(" << bf_or(hints.dst_blend[rt_i], "rt_dst_blend") << ", out_c, dst_c, src1_c).rgb;\n";
+                        ss << "            float sf_a  = sm_blend_factor(" << bf_or(hints.src_alpha[rt_i], "rt_src_alpha") << ", out_c, dst_c, src1_c).a;\n";
+                        ss << "            float df_a  = sm_blend_factor(" << bf_or(hints.dst_alpha[rt_i], "rt_dst_alpha") << ", out_c, dst_c, src1_c).a;\n";
+                        if (kfc_unorm) {
+                            ss << "            sf_rgb = clamp(sf_rgb, 0.0, 1.0); df_rgb = clamp(df_rgb, 0.0, 1.0); sf_a = clamp(sf_a, 0.0, 1.0); df_a = clamp(df_a, 0.0, 1.0);\n";
+                        } else if (kfc_snorm) {
+                            ss << "            sf_rgb = clamp(sf_rgb, -1.0, 1.0); df_rgb = clamp(df_rgb, -1.0, 1.0); sf_a = clamp(sf_a, -1.0, 1.0); df_a = clamp(df_a, -1.0, 1.0);\n";
+                        }
+                        ss << "            out_c = vec4(sm_blend_combine3(" << bf_or(hints.blend_op[rt_i], "rt_blend_op") << ", out_c.rgb, dst_c.rgb, sf_rgb, df_rgb), "
+                           << "sm_blend_combine1(" << bf_or(hints.alpha_op[rt_i], "rt_alpha_op") << ", out_c.a, dst_c.a, sf_a, df_a));\n";
                     }
-                    ss << "            out_c = vec4(sm_blend_combine3(" << bf_or(hints.blend_op[rt_i], "rt_blend_op") << ", out_c.rgb, dst_c.rgb, sf_rgb, df_rgb), "
-                       << "sm_blend_combine1(" << bf_or(hints.alpha_op[rt_i], "rt_alpha_op") << ", out_c.a, dst_c.a, sf_a, df_a));\n";
                     if (hints.has_adv_blend) ss << "            }\n";
                 }
                 if (need_wm && !hints.logic_op_en) {
@@ -432,14 +442,24 @@ void FragLowerCtx::emit_rt_store(int rt_i, const ReflectedIO& io, bool reg_bacc_
                        << "                            out_c = sm_adv_blend(_bop - 16u, out_c, dst_c, sm_fs.adv_blend_cfg);\n"
                        << "                        } else {\n";
                 }
-                ss << "                        vec3 sf_rgb = sm_blend_factor(" << bf_or(hints.src_blend[rt_i], "rt_src_blend") << ", out_c, dst_c, src1_c).rgb;\n";
-                ss << "                        vec3 df_rgb = sm_blend_factor(" << bf_or(hints.dst_blend[rt_i], "rt_dst_blend") << ", out_c, dst_c, src1_c).rgb;\n";
-                ss << "                        float sf_a  = sm_blend_factor(" << bf_or(hints.src_alpha[rt_i], "rt_src_alpha") << ", out_c, dst_c, src1_c).a;\n";
-                ss << "                        float df_a  = sm_blend_factor(" << bf_or(hints.dst_alpha[rt_i], "rt_dst_alpha") << ", out_c, dst_c, src1_c).a;\n";
-                ss << "                        if (_bl_unorm) { sf_rgb = clamp(sf_rgb, 0.0, 1.0); df_rgb = clamp(df_rgb, 0.0, 1.0); sf_a = clamp(sf_a, 0.0, 1.0); df_a = clamp(df_a, 0.0, 1.0); }\n";
-                ss << "                        else if (_bl_snorm) { sf_rgb = clamp(sf_rgb, -1.0, 1.0); df_rgb = clamp(df_rgb, -1.0, 1.0); sf_a = clamp(sf_a, -1.0, 1.0); df_a = clamp(df_a, -1.0, 1.0); }\n";
-                ss << "                        out_c = vec4(sm_blend_combine3(" << bf_or(hints.blend_op[rt_i], "rt_blend_op") << ", out_c.rgb, dst_c.rgb, sf_rgb, df_rgb), "
+                ss << "                        if (fc == 0u || fc == 1u || fc == 17u || fc == 18u) {\n";
+                ss << "                            ivec4 _su = sm_u8_q4(out_c), _du = ivec4(clamp(dst_c, 0.0, 1.0) * 255.0 + 0.5), _s1u = sm_u8_q4(src1_c), _bcu = sm_u8_q4(sm_fs.blend_const);\n";
+                ss << "                            ivec3 _sfr = sm_bf_u8(" << bf_or(hints.src_blend[rt_i], "rt_src_blend") << ", _su, _du, _s1u, _bcu).rgb;\n";
+                ss << "                            ivec3 _dfr = sm_bf_u8(" << bf_or(hints.dst_blend[rt_i], "rt_dst_blend") << ", _su, _du, _s1u, _bcu).rgb;\n";
+                ss << "                            int   _sfa = sm_bf_u8(" << bf_or(hints.src_alpha[rt_i], "rt_src_alpha") << ", _su, _du, _s1u, _bcu).a;\n";
+                ss << "                            int   _dfa = sm_bf_u8(" << bf_or(hints.dst_alpha[rt_i], "rt_dst_alpha") << ", _su, _du, _s1u, _bcu).a;\n";
+                ss << "                            out_c = vec4(sm_bc3_u8(" << bf_or(hints.blend_op[rt_i], "rt_blend_op") << ", _su.rgb, _du.rgb, _sfr, _dfr), "
+                   << "sm_bc1_u8(" << bf_or(hints.alpha_op[rt_i], "rt_alpha_op") << ", _su.a, _du.a, _sfa, _dfa)) * (1.0 / 255.0);\n";
+                ss << "                        } else {\n";
+                ss << "                            vec3 sf_rgb = sm_blend_factor(" << bf_or(hints.src_blend[rt_i], "rt_src_blend") << ", out_c, dst_c, src1_c).rgb;\n";
+                ss << "                            vec3 df_rgb = sm_blend_factor(" << bf_or(hints.dst_blend[rt_i], "rt_dst_blend") << ", out_c, dst_c, src1_c).rgb;\n";
+                ss << "                            float sf_a  = sm_blend_factor(" << bf_or(hints.src_alpha[rt_i], "rt_src_alpha") << ", out_c, dst_c, src1_c).a;\n";
+                ss << "                            float df_a  = sm_blend_factor(" << bf_or(hints.dst_alpha[rt_i], "rt_dst_alpha") << ", out_c, dst_c, src1_c).a;\n";
+                ss << "                            if (_bl_unorm) { sf_rgb = clamp(sf_rgb, 0.0, 1.0); df_rgb = clamp(df_rgb, 0.0, 1.0); sf_a = clamp(sf_a, 0.0, 1.0); df_a = clamp(df_a, 0.0, 1.0); }\n";
+                ss << "                            else if (_bl_snorm) { sf_rgb = clamp(sf_rgb, -1.0, 1.0); df_rgb = clamp(df_rgb, -1.0, 1.0); sf_a = clamp(sf_a, -1.0, 1.0); df_a = clamp(df_a, -1.0, 1.0); }\n";
+                ss << "                            out_c = vec4(sm_blend_combine3(" << bf_or(hints.blend_op[rt_i], "rt_blend_op") << ", out_c.rgb, dst_c.rgb, sf_rgb, df_rgb), "
                    << "sm_blend_combine1(" << bf_or(hints.alpha_op[rt_i], "rt_alpha_op") << ", out_c.a, dst_c.a, sf_a, df_a));\n";
+                ss << "                        }\n";
                 if (hints.has_adv_blend) ss << "                        }\n";
                 ss << "                    }\n";
             }
@@ -810,6 +830,17 @@ void FragLowerCtx::emit_shade_body(const char* eff_tri_expr, bool is_quad_mode, 
             ss << "        }\n";
         }
 
+        bool _has_q_np = false;
+        if (is_quad_mode) {
+            for (const auto& _io : inputs) { if (_io.is_noperspective && !_io.is_flat) { _has_q_np = true; break; } }
+            if (_has_q_np) {
+                const char* hom_ok = (use_shared_q && !is_full_cov) ? "((pe_b.idx.w & 1u) == 0u)" : "true";
+                ss << "        float _ix1 = ts.v1.x - ts.v0.x, _iy1 = ts.v1.y - ts.v0.y, _ix2 = ts.v2.x - ts.v0.x, _iy2 = ts.v2.y - ts.v0.y;\n"
+                   << "        float _ia = " << hom_ok << " ? sm_det2_kahan(_ix1, _iy2, _ix2, _iy1) : 0.0;\n";
+                if (!is_full_cov)
+                    ss << "        bool _ipa_uni = (_ia != 0.0) && subgroupAllEqual(vi0) && subgroupAllEqual(vi1) && subgroupAllEqual(vi2);\n";
+            }
+        }
         for (const auto& io : inputs) {
             if (io.is_pervertex) {
                 uint32_t pv_inner = (io.num_array_dims >= 2 && io.array_size > 0) ? io.array_size : 1u;
@@ -854,7 +885,7 @@ void FragLowerCtx::emit_shade_body(const char* eff_tri_expr, bool is_quad_mode, 
                 ss << "        }\n";
                 continue;
             }
-            if ((in_m5 || in_m4_ded || is_fused_vsfs) && !sm_body_uses_ident(io.name)) continue;
+            if ((in_m5 || in_m4_ded || is_fused_vsfs || is_quad_mode) && !sm_body_uses_ident(io.name)) continue;
             uint32_t elems = (io.array_size > 0) ? io.array_size : std::max(1u, io.columns);
             for (uint32_t a = 0; a < elems; ++a) {
                 uint32_t loc = io.location + a;
@@ -883,6 +914,33 @@ void FragLowerCtx::emit_shade_body(const char* eff_tri_expr, bool is_quad_mode, 
                     std::string cs = cp.empty() ? "" : ")";
                     if (io.is_flat) {
                         ss << "            " << dst_var << " = " << cp << vbuf_name << "[vi0 + " << off << "u]" << s << cs << ";\n";
+                    } else if (is_quad_mode && io.is_noperspective) {
+                        ss << "            vec4 _v0 = " << vbuf_name << "[vi0 + " << off << "u];\n"
+                           << "            vec4 _v1 = " << vbuf_name << "[vi1 + " << off << "u];\n"
+                           << "            vec4 _v2 = " << vbuf_name << "[vi2 + " << off << "u];\n"
+                           << "            vec4 interp = vec4(0.0);\n"
+                           << "            if (_ia != 0.0) {\n";
+                        if (is_full_cov) {
+                            for (uint32_t c = 0; c < io.vecsize && (io.component + c) < 4u; ++c) {
+                                char ch = comps[io.component + c];
+                                ss << "                vec3 _p" << ch << " = vec3(0.0); if (subgroupElect()) _p" << ch
+                                   << " = sm_ipa_rtz_plane(_v0." << ch << ", _v1." << ch << ", _v2." << ch
+                                   << ", ts.v0.xy, _ix1, _iy1, _ix2, _iy2, _ia); _p" << ch << " = subgroupBroadcastFirst(_p" << ch << ");\n"
+                                   << "                interp." << ch << " = sm_ipa_rtz_eval(_p" << ch << ", vfx, vfy);\n";
+                            }
+                        } else {
+                            ss << "                bool _ipa_do = (!_ipa_uni) || subgroupElect();\n";
+                            for (uint32_t c = 0; c < io.vecsize && (io.component + c) < 4u; ++c) {
+                                char ch = comps[io.component + c];
+                                ss << "                vec3 _p" << ch << " = vec3(0.0); if (_ipa_do) _p" << ch
+                                   << " = sm_ipa_rtz_plane(_v0." << ch << ", _v1." << ch << ", _v2." << ch
+                                   << ", ts.v0.xy, _ix1, _iy1, _ix2, _iy2, _ia); if (_ipa_uni) _p" << ch << " = subgroupBroadcastFirst(_p" << ch << ");\n"
+                                   << "                interp." << ch << " = sm_ipa_rtz_eval(_p" << ch << ", vfx, vfy);\n";
+                            }
+                        }
+                        ss << "            } else { interp" << s << " = _v0" << s << " + (_v1" << s << " - _v0" << s << ") * vl1"
+                           << " + (_v2" << s << " - _v0" << s << ") * vl2; }\n"
+                           << "            " << dst_var << " = " << cp << "interp" << s << cs << ";\n";
                     } else if (io.is_noperspective) {
                         ss << "            vec4 _v0 = " << vbuf_name << "[vi0 + " << off << "u];\n"
                            << "            vec4 interp = _v0 + (" << vbuf_name << "[vi1 + " << off << "u] - _v0) * vl1 + "
