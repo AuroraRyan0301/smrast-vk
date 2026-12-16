@@ -577,7 +577,7 @@ void sm_batch_emit_occ_direct(SmBatchRasterCtx& ctx) {
             dev->fn.CmdPushConstants(scb->real_cb, dev->rast.fine_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
             if ((occ_single_q || occ_multi_q) && pers_fine) {
                 uint32_t occ_mult = use_occ_fine ? 4u : 2u;
-                uint32_t occ_wgs = std::min<uint32_t>((dev->hopper.sm_count ? dev->hopper.sm_count : 78u) * occ_mult,
+                uint32_t occ_wgs = std::min<uint32_t>(sm_get_effective_sm_count(dev) * occ_mult,
                                                       std::max<uint32_t>(1u, B.tx * B.ty));
                 dev->fn.CmdDispatch(scb->real_cb, occ_wgs, 1, 1);
             } else {

@@ -486,6 +486,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_QueueSubmit2( VkQueue queue, uint32_t count, c
 VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier( VkCommandBuffer cb, VkPipelineStageFlags srcS, VkPipelineStageFlags dstS, VkDependencyFlags dep, uint32_t mbc, const VkMemoryBarrier* mbs, uint32_t bbc, const VkBufferMemoryBarrier* bbs, uint32_t ibc, const VkImageMemoryBarrier* ibs);
 bool sm_pack_bindless_mat_entry(SmDevice* dev, SmCommandBuffer* scb, const SmPipeline* pipe, SmBindlessMatEntry& out);
 uint32_t sm_get_persistent_wgs(const SmDevice* dev = nullptr);
+uint32_t sm_get_effective_sm_count(const SmDevice* dev);
 uint32_t sm_get_pers_mask(const SmDevice* dev = nullptr);
 bool sm_idx_reuse_enabled(const SmDevice* dev, uint32_t slot_idx = 0u);
 void sm_bd_store_push(SmCommandBuffer* scb, SmBatchedDraw& d, const uint8_t* src, uint32_t sz);

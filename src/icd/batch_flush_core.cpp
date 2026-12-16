@@ -475,7 +475,7 @@ void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
                 uint32_t vs_dyn_off = ctrl_slot * (uint32_t)sizeof(SmVsParamsUBO);
                 dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, d0.vs_layout,
                                               d0.sm_set_index, 1, &d0.vs_ds, 1, &vs_dyn_off);
-                dev->fn.CmdDispatch(scb->real_cb, std::min(max_pers_wgs, 78u), 1, 1);
+                dev->fn.CmdDispatch(scb->real_cb, std::min(max_pers_wgs, sm_get_effective_sm_count(dev)), 1, 1);
             } else {
                 for (uint32_t i = run.r0; i < run.r0 + run.len; ++i) {
                     const auto& d = B.draws[i];

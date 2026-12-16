@@ -591,7 +591,7 @@ void sm_wave_emit_vs_runs(SmCommandBuffer* scb, const SmWaveStage1State& st,
             } else {
                 uint32_t vs_cap = max_pers_wgs * 2u;
                 uint32_t min_run_wgs = (st.vs_runs.size() >= 16u) ? 32u :
-                                       ((st.vs_runs.size() >= 6u) ? 64u : std::max<uint32_t>(78u, max_pers_wgs / 2u));
+                                       ((st.vs_runs.size() >= 6u) ? 64u : std::max<uint32_t>(sm_get_effective_sm_count(dev), max_pers_wgs / 2u));
                 uint32_t ind_cap = std::min<uint32_t>(vs_cap, std::max<uint32_t>(min_run_wgs, run.len * 16u));
                 uint32_t vs_wgs = st.any_ind ? ind_cap : std::min<uint32_t>(vs_cap, std::max<uint32_t>(1u, (run.verts + 127u) / 128u));
                 dev->fn.CmdDispatch(scb->real_cb, vs_wgs, 1, 1);
@@ -611,7 +611,7 @@ void sm_wave_emit_vs_runs(SmCommandBuffer* scb, const SmWaveStage1State& st,
             uint32_t vs_dyn_off = ctrl_slot * (uint32_t)sizeof(SmVsParamsUBO);
             dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, d0.vs_layout,
                                           d0.sm_set_index, 1, &d0.vs_ds, 1, &vs_dyn_off);
-            dev->fn.CmdDispatch(scb->real_cb, std::min(max_pers_wgs, 78u), 1, 1);
+            dev->fn.CmdDispatch(scb->real_cb, std::min(max_pers_wgs, sm_get_effective_sm_count(dev)), 1, 1);
         } else {
             for (uint32_t i = run.r0; i < run.r0 + run.len; ++i) {
                 const auto& d = *st.dptrs[i];

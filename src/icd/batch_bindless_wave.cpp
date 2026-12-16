@@ -467,6 +467,13 @@ uint32_t sm_get_persistent_wgs(const SmDevice* dev) {
     return kWgs;
 }
 
+uint32_t sm_get_effective_sm_count(const SmDevice* dev) {
+    if (dev && dev->pd && dev->pd->caps.sm_count > 0u) return dev->pd->caps.sm_count;
+    if (dev && dev->hopper.sm_count > 0u) return dev->hopper.sm_count;
+    if (dev && dev->pd) return sm_effective_sm_count(dev->pd->caps, dev->pd->profile);
+    return std::max(1u, sm_get_persistent_wgs(dev) / 4u);
+}
+
 uint32_t sm_get_pers_mask(const SmDevice* dev) {
     if (sm_get_raster_path_mode() == SmRasterPathMode::REFERENCE) return 0u;
     if (dev && dev->pd) return dev->pd->profile.default_pers_mask;
