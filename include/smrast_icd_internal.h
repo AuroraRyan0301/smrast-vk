@@ -354,6 +354,8 @@ void sm_load_internal_pipe_cache(SmDevice* dev);
 void sm_save_internal_pipe_cache(SmDevice* dev, bool try_lock_only = false);
 void sm_note_pcache_dirty(SmDevice* dev);
 void sm_write_icd_telemetry(const SmDevice* dev);
+void sm_record_dropped_draw(SmDevice* dev, const char* reason);
+void sm_record_tcs_fail(SmDevice* dev, const char* reason);
 uint32_t sm_m4_var_mask(bool eff_stest, bool has_stn_buf, bool eff_dwrite, bool eff_dtest, bool eff_db, bool has_dep, uint32_t extra_cfg, bool pstats_en = false);
 void sm_start_async_compiler(SmDevice* dev);
 void sm_stop_async_compiler(SmDevice* dev);

@@ -284,6 +284,10 @@ int main(int argc, char** argv) {
             setenv("SMRAST_ASYNC_COMPILE_WORKERS", nw.c_str(), 0);
             tap_cfg.enabled = false;
         }
+        if (!warmup_cache_only && tap_cfg.enabled) {
+            setenv("SMRAST_STRICT_NO_DROP", "1", 0);
+        }
+        const bool strict_no_drop_active = (getenv("SMRAST_STRICT_NO_DROP") != nullptr && atoi(getenv("SMRAST_STRICT_NO_DROP")) != 0);
         const auto warmup_t0 = std::chrono::steady_clock::now();
         if (vk_icd.empty()) { fprintf(stderr, "[smrast_replay] ERROR: --render requires --icd <libvulkan_smrast.so|libvulkan.so.1>\n"); return 1; }
         mkdir(render_out.c_str(), 0755);
@@ -926,6 +930,15 @@ int main(int argc, char** argv) {
         }
         eng.save_pcache();
         eng.dump_asset_catalog_if_needed();
+        if (strict_no_drop_active) {
+            const char* tel_env = getenv("SMRAST_ICD_TELEMETRY_FILE");
+            const auto icd_tel = (tel_env && tel_env[0]) ? smrast::common::read_icd_telemetry_file(tel_env) : smrast::common::IcdTelemetry{};
+            if (icd_tel.dropped_draws > 0ull || icd_tel.tcs_fail_count > 0ull) {
+                fprintf(stderr, "[smrast_replay] ERROR: SMRAST_STRICT_NO_DROP=1 triggered (dropped_draws=%llu tcs_fail_count=%llu)\n",
+                        (unsigned long long)icd_tel.dropped_draws, (unsigned long long)icd_tel.tcs_fail_count);
+                return 17;
+            }
+        }
         printf("[smrast_replay --render] DONE! Executed=%zu, Dumped=%zu -> %s (pipes_compiled=%llu/%llu)\n",
                fi, rendered, render_out.c_str(), (unsigned long long)eng.stat_pipes_compiled, (unsigned long long)eng.stat_pipes_deferred);
         printf("[smrast_replay --stats] bda_exact=%llu bda_reloc=%llu bda_cr_fb=%llu sparse_binds=%llu sparse_fail=%llu pipe_fail=%llu ds_fail=%llu dsl_fail=%llu mem_fail=%llu buf_fail=%llu buf_bfail=%llu img_fail=%llu iv_fail=%llu bv_fail=%llu samp_fail=%llu mod_fail=%llu pl_fail=%llu miss_h=%llu img_fb(ovl=%llu sz=%llu al=%llu mt=%llu err=%llu) destroys=%llu susp_batch=%llu mem_wmiss=%llu xor_ops=%llu sub_fail=%llu v4(chunks=%llu as=%llu rays=%llu sbt=%llu qops=%llu mq=%llu)\n",

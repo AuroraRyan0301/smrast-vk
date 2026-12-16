@@ -876,6 +876,7 @@ void DrawCoreCtx::execute_single_draw() {
             fprintf(stderr, "[SmRast ERROR] Mode-4 untruncated shader unavailable for single draw (pipe=#%u blend=%d disc=%d stipple=%d latez=%d nobind=%d bda=%d)\n",
                     pipe->seq_id, (int)any_blend, (int)pipe->fs_has_discard, (int)eff_line_stipple_en,
                     (int)use_late_z, (int)use_fs_nobind, (int)dev->has_bda);
+            sm_record_dropped_draw(dev, "single_draw_mode4_unavailable");
         }
     } else {
         if (!fused_quad && !hopper_uber_done) {

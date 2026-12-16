@@ -593,6 +593,33 @@ void sm_write_icd_telemetry(const SmDevice* dev) {
     smrast::common::write_icd_telemetry_file(tp, t);
 }
 
+static void sm_maybe_abort_strict_no_drop(const SmDevice* dev, const char* reason, uint64_t cnt) {
+    if (!sm_config().strict_no_drop) return;
+    sm_write_icd_telemetry(dev);
+    const char* tel = std::getenv("SMRAST_ICD_TELEMETRY_FILE");
+    const bool force_abort = (std::getenv("SMRAST_STRICT_NO_DROP_ABORT") != nullptr && std::atoi(std::getenv("SMRAST_STRICT_NO_DROP_ABORT")) != 0);
+    if (!tel || !tel[0] || force_abort) {
+        fprintf(stderr, "[SmRast FATAL] SMRAST_STRICT_NO_DROP=1 aborting on %s (count=%llu)\n",
+                reason ? reason : "unknown", (unsigned long long)cnt);
+        fflush(stderr);
+        std::_Exit(17);
+    }
+}
+
+void sm_record_dropped_draw(SmDevice* dev, const char* reason) {
+    if (!dev) return;
+    const uint64_t n = dev->stat_dropped_draws.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+    if (n <= 8ull || (n % 64ull) == 0ull || sm_config().strict_no_drop) sm_write_icd_telemetry(dev);
+    sm_maybe_abort_strict_no_drop(dev, reason, n);
+}
+
+void sm_record_tcs_fail(SmDevice* dev, const char* reason) {
+    if (!dev) return;
+    const uint64_t n = dev->stat_tcs_fail.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+    if (n <= 8ull || (n % 64ull) == 0ull || sm_config().strict_no_drop) sm_write_icd_telemetry(dev);
+    sm_maybe_abort_strict_no_drop(dev, reason, n);
+}
+
 void sm_start_async_compiler(SmDevice* dev) {
     if (!dev) return;
     std::call_once(g_sm_atexit_once, []() {

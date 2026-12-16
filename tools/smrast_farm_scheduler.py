@@ -673,7 +673,9 @@ def run_farm_workers(
                         mfr = {}
                 writer_errs = int((mfr.get("writer") or {}).get("error_count") or 0)
                 submit_fails = int((mfr.get("stats") or {}).get("submit_fail") or 0)
-                ok = (rc == 0 and writer_errs == 0 and submit_fails == 0)
+                dropped_draws = int(mfr.get("dropped_draws") or 0)
+                tcs_fails = int(mfr.get("tcs_fail_count") or 0)
+                ok = (rc == 0 and writer_errs == 0 and submit_fails == 0 and dropped_draws == 0 and tcs_fails == 0)
 
                 if ok:
                     digest = _compute_shard_manifest_sha256(mfr_path, tap_dir, render_dir)

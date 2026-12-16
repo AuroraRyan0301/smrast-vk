@@ -7460,3 +7460,49 @@ TEST_CASE("cache_key: select_async_compile_workers scales with HostQuota and hon
     CHECK(select_async_compile_workers(64u, 2u) == 2u);
     CHECK(select_async_compile_workers(64u, 128u) == 64u);
 }
+
+TEST_CASE("strict_no_drop: IcdTelemetry round-trip, gl_BuiltIn_14 rewrite, and SMRAST_REQUIRE_UFFD") {
+    using namespace smrast::common;
+    const std::string tp = "/tmp/smrast_ut_tel_" + std::to_string((int)getpid()) + ".txt";
+    IcdTelemetry w{};
+    w.ptx_jit_ms = 12.345;
+    w.ptx_cubin_hits = 16u;
+    w.ptx_cubin_misses = 2u;
+    w.dropped_draws = 3ull;
+    w.tcs_fail_count = 1ull;
+    w.compiler_abi = "abcdef0123456789";
+    w.shader_cache_dir = "/var/cache/smrast";
+    w.shader_cache_ephemeral = false;
+    REQUIRE(write_icd_telemetry_file(tp, w));
+    IcdTelemetry r = read_icd_telemetry_file(tp);
+    std::remove(tp.c_str());
+    CHECK(r.present);
+    CHECK(r.ptx_cubin_hits == 16u);
+    CHECK(r.ptx_cubin_misses == 2u);
+    CHECK(r.dropped_draws == 3ull);
+    CHECK(r.tcs_fail_count == 1ull);
+    CHECK(r.compiler_abi == "abcdef0123456789");
+    CHECK(r.shader_cache_dir == "/var/cache/smrast");
+    CHECK(!r.shader_cache_ephemeral);
+
+    // gl_BuiltIn_14 identifier boundary rewrite
+    const std::string src = "uint n = gl_BuiltIn_14; uint m = my_gl_BuiltIn_14x + gl_BuiltIn_14;";
+    const std::string dst = smrast::spirv::glsl::replace_ident(src, "gl_BuiltIn_14", "sm_ts.in_cp");
+    CHECK(dst == "uint n = sm_ts.in_cp; uint m = my_gl_BuiltIn_14x + sm_ts.in_cp;");
+
+    // SMRAST_REQUIRE_UFFD=1 with forced writewatch (uffd_wp_ready stays false) must exit 18
+    pid_t pid = fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        setenv("SMRAST_CALLLOG_DIR", "/tmp/smrast_ut_uffd_req", 1);
+        setenv("SMRAST_CALLLOG_DIRTY_MODE", "writewatch", 1);
+        setenv("SMRAST_REQUIRE_UFFD", "1", 1);
+        sm_calllog_init_env();
+        _exit(0);
+    }
+    int st = 0;
+    REQUIRE(waitpid(pid, &st, 0) == pid);
+    CHECK(WIFEXITED(st));
+    CHECK(WEXITSTATUS(st) == 18);
+    rmdir("/tmp/smrast_ut_uffd_req");
+}

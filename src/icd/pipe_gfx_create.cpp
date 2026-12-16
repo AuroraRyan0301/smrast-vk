@@ -12,7 +12,7 @@ static bool sm_compile_gfx_geom_stages(SmDevice* dev, SmPipeline* sp,
     if (tcs_spv_ptr) {
         std::vector<uint32_t> comp_spv; std::string err;
         if (!sm_lower_tess_ctrl_spirv(*tcs_spv_ptr, tcs_spec, sp->layout->sm_set_index, comp_spv, err, &tcs_meta)) {
-            fprintf(stderr, "[SmRast] TCS lowering failed: %s\n", err.c_str()); return false;
+            fprintf(stderr, "[SmRast] TCS lowering failed: %s\n", err.c_str()); sm_record_tcs_fail(dev, "tcs_lowering_failed"); return false;
         }
         sp->has_tcs               = true;
         sp->tcs_out_cp            = tcs_meta.out_cp;
@@ -24,7 +24,7 @@ static bool sm_compile_gfx_geom_stages(SmDevice* dev, SmPipeline* sp,
     if (tes_spv_ptr) {
         std::vector<uint32_t> comp_spv; std::string err;
         if (!sm_lower_tess_eval_spirv(*tes_spv_ptr, tes_spec, sp->layout->sm_set_index, comp_spv, err, &tes_meta, tcs_spv_ptr ? &tcs_meta : nullptr)) {
-            fprintf(stderr, "[SmRast] TES lowering failed: %s\n", err.c_str()); return false;
+            fprintf(stderr, "[SmRast] TES lowering failed: %s\n", err.c_str()); sm_record_tcs_fail(dev, "tes_lowering_failed"); return false;
         }
         sp->has_tess             = true;
         sp->tes_domain           = tes_meta.domain;

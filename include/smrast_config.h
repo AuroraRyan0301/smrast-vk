@@ -28,6 +28,7 @@ struct SmConfig {
     uint32_t    pcache_max_mb = 2048u;// SMRAST_PCACHE_MAX_MB (clamped [64..8192])
     uint32_t    async_compile_workers = 0u; // SMRAST_ASYNC_COMPILE_WORKERS (0 = auto clamp(eff_cpus/2,4,16))
     bool        eager_mode_variants = false; // SMRAST_EAGER_MODE_VARIANTS (precompile mode 1/4/5 eagerly)
+    bool        strict_no_drop = false;      // SMRAST_STRICT_NO_DROP (fail closed on dropped draw / TCS failure)
     std::string profile = "auto";     // SMRAST_PROFILE (auto|h20|h100|rtx|mi300x|rdna|intel|generic)
     std::string raster_path;          // SMRAST_RASTER_PATH (auto|reference|optimized)
     std::string hopper_ptx;           // SMRAST_HOPPER_PTX ("1" enables Hopper PTX; disabled by default)

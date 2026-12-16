@@ -33,6 +33,7 @@ SmConfig sm_config_load_from_env() {
     if (const char* s = env_nonempty("SMRAST_PCACHE_MAX_MB")) { int v = std::atoi(s); if (v > 0) c.pcache_max_mb = (uint32_t)(v < 64 ? 64 : (v > 8192 ? 8192 : v)); }
     if (const char* s = env_nonempty("SMRAST_ASYNC_COMPILE_WORKERS")) { int v = std::atoi(s); if (v > 0) c.async_compile_workers = (uint32_t)(v > 64 ? 64 : v); }
     c.eager_mode_variants  = (env_int_or("SMRAST_EAGER_MODE_VARIANTS", 0) != 0);
+    c.strict_no_drop       = (env_int_or("SMRAST_STRICT_NO_DROP", 0) != 0);
     if (const char* s = env_nonempty("SMRAST_PROFILE"))          c.profile = s;
     if (const char* s = env_nonempty("SMRAST_RASTER_PATH"))      c.raster_path = s;
     if (const char* s = env_nonempty("SMRAST_HOPPER_PTX"))       c.hopper_ptx = s;
@@ -307,6 +308,7 @@ std::string sm_config_format_summary(const SmConfig& c) {
     add_u64("pcache_max_mb", c.pcache_max_mb, def.pcache_max_mb);
     add_u64("async_compile_workers", c.async_compile_workers, def.async_compile_workers);
     add_bool("eager_mode_variants", c.eager_mode_variants, def.eager_mode_variants);
+    add_bool("strict_no_drop", c.strict_no_drop, def.strict_no_drop);
     if (c.profile != def.profile) add_str("profile", c.profile);
     add_str("raster_path", c.raster_path);
     add_str("hopper_ptx", c.hopper_ptx);
