@@ -781,33 +781,38 @@ bool sm_replay_tap_write_gbuf_meta_json(const std::string& path,
         frame_id, normal_att, normal_votes, vel_votes, color_count, color_fmts, primary_rp, width, height));
 }
 
-SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
+namespace {
+template <typename LookupDsFn, typename LookupImgFn>
+SmReplayTapAssetResolveStats resolve_pixel_assets_impl(
     uint32_t width, uint32_t height,
     const uint32_t* asset_rgba32,
     const uint32_t* draw_ids,
     const std::vector<SmReplayTapDrawMeta>& draws,
-    const SmDsImgViewMap& ds_img_views,
-    const std::unordered_map<uint64_t, uint64_t>& view_to_img,
-    const std::unordered_map<uint64_t, uint64_t>& img_content_hash,
-    const std::unordered_map<uint64_t, uint32_t>& img_asset_id,
-    const std::unordered_set<uint64_t>& img_is_gpu_gen,
+    LookupDsFn&& lookup_ds_img,
+    LookupImgFn&& lookup_img_info,
     const SmAssetIndex* opt_asset_index,
     std::vector<uint64_t>& out_asset_hashes,
     std::vector<uint8_t>* opt_out_prov_u8,
     std::vector<uint32_t>* opt_out_asset_ids,
     std::vector<uint64_t>* opt_out_img_ids,
     const std::unordered_map<uint64_t, const uint32_t*>* opt_rt_prov_pixels,
-    const SmDsImgViewMap* opt_frame_ds_snaps,
-    const std::unordered_map<uint64_t, SmAssetLookupTag>* opt_img_asset_tag,
     std::vector<uint32_t>* opt_out_group_ids) {
     SmReplayTapAssetResolveStats st{};
     const size_t npix = static_cast<size_t>(width) * height;
-    out_asset_hashes.assign(npix, 0ull);
-    if (opt_out_prov_u8) opt_out_prov_u8->assign(npix, static_cast<uint8_t>(SM_ASSET_PROV_NONE));
-    if (opt_out_asset_ids) opt_out_asset_ids->assign(npix, 0u);
-    if (opt_out_img_ids) opt_out_img_ids->assign(npix, 0ull);
-    if (opt_out_group_ids) opt_out_group_ids->assign(npix, 0u);
-    if (!asset_rgba32 || npix == 0u) return st;
+    if (!asset_rgba32 || npix == 0u) {
+        out_asset_hashes.assign(npix, 0ull);
+        if (opt_out_prov_u8) opt_out_prov_u8->assign(npix, static_cast<uint8_t>(SM_ASSET_PROV_NONE));
+        if (opt_out_asset_ids) opt_out_asset_ids->assign(npix, 0u);
+        if (opt_out_img_ids) opt_out_img_ids->assign(npix, 0ull);
+        if (opt_out_group_ids) opt_out_group_ids->assign(npix, 0u);
+        return st;
+    }
+    // Single-pass fill (resize avoids redundant zero-fill before writing every pixel 0..npix-1).
+    out_asset_hashes.resize(npix);
+    if (opt_out_prov_u8) opt_out_prov_u8->resize(npix);
+    if (opt_out_asset_ids) opt_out_asset_ids->resize(npix);
+    if (opt_out_img_ids) opt_out_img_ids->resize(npix);
+    if (opt_out_group_ids) opt_out_group_ids->resize(npix);
 
     uint32_t max_did = 0u;
     for (const auto& d : draws) if (d.draw_id > max_did) max_did = d.draw_id;
@@ -854,16 +859,7 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
         if (set_i >= 4u) return s;
         auto lookup_img_in_ds = [&](uint64_t dsid) -> uint64_t {
             if (dsid == 0ull) return 0ull;
-            const SmDsImgViewMap& src_map = ((dsid & 0x8000000000000000ull) != 0ull && opt_frame_ds_snaps)
-                ? *opt_frame_ds_snaps : ds_img_views;
-            auto dsit = src_map.find(dsid);
-            if (dsit == src_map.end()) return 0ull;
-            auto bit = dsit->second.find(bind_i);
-            if (bit == dsit->second.end() || idx >= bit->second.size()) return 0ull;
-            const uint64_t vid = bit->second[idx];
-            if (vid == 0ull) return 0ull;
-            auto vit = view_to_img.find(vid);
-            return (vit != view_to_img.end()) ? vit->second : 0ull;
+            return lookup_ds_img(dsid, bind_i, idx);
         };
         uint64_t resolved_img = 0ull;
         if (dm) {
@@ -880,18 +876,14 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
         }
         if (resolved_img == 0ull) return s;
         s.img_id = resolved_img;
-        if (opt_img_asset_tag) {
-            auto tit = opt_img_asset_tag->find(s.img_id);
-            if (tit != opt_img_asset_tag->end() && tit->second.hit) {
-                s.tag = tit->second;
-            }
-        }
-        if (!s.tag.hit) {
-            auto ait = img_asset_id.find(s.img_id);
-            if (ait != img_asset_id.end() && ait->second != 0u) {
+        SmTapImgMetaInfo mi{};
+        if (lookup_img_info(s.img_id, mi)) {
+            if (mi.asset_tag.hit) {
+                s.tag = mi.asset_tag;
+            } else if (mi.asset_id != 0u) {
                 s.tag.hit = true;
                 s.tag.cand_count = 1u;
-                s.tag.unique_asset_id = ait->second;
+                s.tag.unique_asset_id = mi.asset_id;
                 s.tag.asset_evidence = 2u; // UniqueFingerprintInSnapshot (SMAS01 legacy)
                 if (opt_asset_index) {
                     if (const SmAssetEntry* ae = opt_asset_index->get(s.tag.unique_asset_id)) {
@@ -900,12 +892,9 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
                     }
                 }
             }
+            s.content_hash = mi.content_hash;
+            s.is_gpu_gen = mi.is_gpu_gen;
         }
-        auto hit = img_content_hash.find(s.img_id);
-        if (hit != img_content_hash.end() && hit->second != 0ull) {
-            s.content_hash = hit->second;
-        }
-        s.is_gpu_gen = (img_is_gpu_gen.count(s.img_id) != 0u);
         return s;
     };
 
@@ -914,57 +903,108 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
     uniq_assets.reserve(1024u);
     uniq_imgs.reserve(1024u);
 
-    // Exact 1-entry scanline cache (pure memoization of deterministic lookup; bypassed for per-pixel RT taint!)
-    uint32_t last_did = SM_REPLAY_TAP_NO_DRAW;
-    uint32_t last_w0 = 0u, last_w1 = 0u, last_w2 = 0u, last_w3 = 0u;
-    uint64_t last_out_h = 0ull, last_out_img = 0ull;
-    uint32_t last_out_aid = 0u, last_out_gid = 0u;
-    uint8_t  last_prov = SM_ASSET_PROV_NONE;
-    bool     last_tex_ok = false;
-    bool     last_geom_hit = false;
-    bool     last_fp_avail = false;
-    bool     last_cand_hit = false;
-    bool     last_uniq_cand = false;
-    bool     last_ver_asset = false;
-    bool     last_ver_group = false;
-    bool     last_ambig = false;
-    bool     last_unsup = false;
-    bool     last_cacheable = false;
+    // Exact 1-entry scanline fast path + 4096-entry direct-mapped memo table (pure deterministic memoization;
+    // bypassed whenever per-pixel RT taint provenance is read!).
+    struct MemoEntry {
+        uint32_t did = SM_REPLAY_TAP_NO_DRAW;
+        uint32_t w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
+        uint16_t flags = 0u;
+        uint8_t  prov = SM_ASSET_PROV_NONE;
+        uint8_t  valid = 0u;
+        uint32_t epoch = 0u;
+        uint64_t out_h = 0ull;
+        uint64_t out_img = 0ull;
+        uint32_t out_aid = 0u;
+        uint32_t out_gid = 0u;
+    };
+    constexpr size_t kMemoSize = 4096u;
+    constexpr size_t kMemoMask = kMemoSize - 1u;
+    thread_local std::vector<MemoEntry> memo(kMemoSize);
+    thread_local uint32_t memo_epoch = 0u;
+    if (++memo_epoch == 0u) {
+        for (auto& e : memo) e.epoch = 0u;
+        memo_epoch = 1u;
+    }
+    MemoEntry last{};
+    uint64_t* const out_h_ptr = out_asset_hashes.data();
+    uint8_t*  const out_p_ptr = opt_out_prov_u8 ? opt_out_prov_u8->data() : nullptr;
+    uint32_t* const out_a_ptr = opt_out_asset_ids ? opt_out_asset_ids->data() : nullptr;
+    uint64_t* const out_i_ptr = opt_out_img_ids ? opt_out_img_ids->data() : nullptr;
+    uint32_t* const out_g_ptr = opt_out_group_ids ? opt_out_group_ids->data() : nullptr;
+    auto add_memo_stats = [&](const MemoEntry& e, uint64_t cnt) {
+        const uint16_t fl = e.flags;
+        if (fl & (1u << 0u)) st.tex_resolved_px      += cnt;
+        if (fl & (1u << 2u)) st.fingerprint_avail_px += cnt;
+        if (fl & (1u << 3u)) st.candidate_hit_px     += cnt;
+        if (fl & (1u << 4u)) st.unique_candidate_px  += cnt;
+        if (fl & (1u << 5u)) st.verified_asset_px    += cnt;
+        if (fl & (1u << 6u)) st.verified_group_px    += cnt;
+        if (fl & (1u << 8u)) st.unsupported_px       += cnt;
+        if (e.prov == SM_ASSET_PROV_SMAS01) {
+            st.smas_hit_px += cnt;
+            if (fl & (1u << 1u)) st.geom_hit_px += cnt;
+        } else if (e.prov == SM_ASSET_PROV_STATIC_HASH) {
+            st.static_hash_px += cnt;
+        } else if (e.prov == SM_ASSET_PROV_GPU_RT) {
+            st.gpu_rt_px += cnt;
+        } else if (e.prov == SM_ASSET_PROV_AMBIGUOUS || ((fl >> 7u) & 1u)) {
+            st.ambiguous_px += cnt;
+        } else {
+            st.unaccounted_px += cnt;
+        }
+    };
+    auto emit_memo = [&](size_t pi, const MemoEntry& e) {
+        out_h_ptr[pi] = e.out_h;
+        if (out_p_ptr) out_p_ptr[pi] = e.prov;
+        if (out_a_ptr) out_a_ptr[pi] = e.out_aid;
+        if (out_i_ptr) out_i_ptr[pi] = e.out_img;
+        if (out_g_ptr) out_g_ptr[pi] = e.out_gid;
+        add_memo_stats(e, 1u);
+    };
+    uint64_t last_run = 0u;
+    auto flush_last_run = [&]() {
+        if (last_run > 0u) { add_memo_stats(last, last_run); last_run = 0u; }
+    };
 
     for (size_t i = 0; i < npix; ++i) {
         const uint32_t w0 = asset_rgba32[i * 4 + 0];
         const uint32_t w1 = asset_rgba32[i * 4 + 1];
         const uint32_t w2 = asset_rgba32[i * 4 + 2];
         const uint32_t w3 = asset_rgba32[i * 4 + 3];
-        if (w1 == 0u && w3 == 0u) continue;
+        if ((w1 | w3) == 0u) {
+            out_h_ptr[i] = 0ull;
+            if (out_p_ptr) out_p_ptr[i] = static_cast<uint8_t>(SM_ASSET_PROV_NONE);
+            if (out_a_ptr) out_a_ptr[i] = 0u;
+            if (out_i_ptr) out_i_ptr[i] = 0ull;
+            if (out_g_ptr) out_g_ptr[i] = 0u;
+            continue;
+        }
         st.covered_px++;
 
         const uint32_t did = draw_ids ? draw_ids[i] : SM_REPLAY_TAP_NO_DRAW;
-        if (last_cacheable && did == last_did && w0 == last_w0 && w1 == last_w1 && w2 == last_w2 && w3 == last_w3) {
-            out_asset_hashes[i] = last_out_h;
-            if (opt_out_prov_u8) (*opt_out_prov_u8)[i] = last_prov;
-            if (opt_out_asset_ids) (*opt_out_asset_ids)[i] = last_out_aid;
-            if (opt_out_img_ids) (*opt_out_img_ids)[i] = last_out_img;
-            if (opt_out_group_ids) (*opt_out_group_ids)[i] = last_out_gid;
-            if (last_tex_ok) st.tex_resolved_px++;
-            if (last_fp_avail) st.fingerprint_avail_px++;
-            if (last_cand_hit) st.candidate_hit_px++;
-            if (last_uniq_cand) st.unique_candidate_px++;
-            if (last_ver_asset) st.verified_asset_px++;
-            if (last_ver_group) st.verified_group_px++;
-            if (last_unsup) st.unsupported_px++;
-            if (last_prov == SM_ASSET_PROV_SMAS01) {
-                st.smas_hit_px++;
-                if (last_geom_hit) st.geom_hit_px++;
-            } else if (last_prov == SM_ASSET_PROV_STATIC_HASH) {
-                st.static_hash_px++;
-            } else if (last_prov == SM_ASSET_PROV_GPU_RT) {
-                st.gpu_rt_px++;
-            } else if (last_prov == SM_ASSET_PROV_AMBIGUOUS || last_ambig) {
-                st.ambiguous_px++;
-            } else {
-                st.unaccounted_px++;
-            }
+        if (last.valid && did == last.did && w0 == last.w0 && w1 == last.w1 && w2 == last.w2 && w3 == last.w3) {
+            out_h_ptr[i] = last.out_h;
+            if (out_p_ptr) out_p_ptr[i] = last.prov;
+            if (out_a_ptr) out_a_ptr[i] = last.out_aid;
+            if (out_i_ptr) out_i_ptr[i] = last.out_img;
+            if (out_g_ptr) out_g_ptr[i] = last.out_gid;
+            last_run++;
+            continue;
+        }
+        flush_last_run();
+        const uint64_t hk = (static_cast<uint64_t>(did) * 0x9e3779b97f4a7c15ull) ^
+                            (static_cast<uint64_t>(w0) | (static_cast<uint64_t>(w1) << 32)) ^
+                            ((static_cast<uint64_t>(w2) | (static_cast<uint64_t>(w3) << 32)) * 0xbf58476d1ce4e5b9ull);
+        const size_t mslot = static_cast<size_t>(mix64_tap(hk)) & kMemoMask;
+        const MemoEntry& me = memo[mslot];
+        if (me.epoch == memo_epoch && me.did == did && me.w0 == w0 && me.w1 == w1 && me.w2 == w2 && me.w3 == w3) {
+            last = me;
+            out_h_ptr[i] = last.out_h;
+            if (out_p_ptr) out_p_ptr[i] = last.prov;
+            if (out_a_ptr) out_a_ptr[i] = last.out_aid;
+            if (out_i_ptr) out_i_ptr[i] = last.out_img;
+            if (out_g_ptr) out_g_ptr[i] = last.out_gid;
+            last_run = 1u;
             continue;
         }
 
@@ -1090,53 +1130,116 @@ SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
             }
         }
 
-        last_did = did; last_w0 = w0; last_w1 = w1; last_w2 = w2; last_w3 = w3;
-        last_out_h = final_h; last_out_aid = final_aid; last_out_gid = final_gid; last_out_img = final_img;
-        last_prov = prov;
-        last_tex_ok = (s0.img_id != 0ull || s1.img_id != 0ull);
-        last_geom_hit = geom_hit;
-        last_fp_avail = fp_avail;
-        last_cand_hit = cand_hit;
-        last_uniq_cand = uniq_cand;
-        last_ver_asset = ver_asset;
-        last_ver_group = ver_group;
-        last_ambig = ambig;
-        last_unsup = unsup;
-        last_cacheable = !used_rt_prov;
-
+        const bool tex_ok = (s0.img_id != 0ull || s1.img_id != 0ull);
+        MemoEntry cur{};
+        cur.did = did; cur.w0 = w0; cur.w1 = w1; cur.w2 = w2; cur.w3 = w3;
+        cur.flags = static_cast<uint16_t>(
+            (tex_ok ? (1u << 0u) : 0u) |
+            (geom_hit ? (1u << 1u) : 0u) |
+            (fp_avail ? (1u << 2u) : 0u) |
+            (cand_hit ? (1u << 3u) : 0u) |
+            (uniq_cand ? (1u << 4u) : 0u) |
+            (ver_asset ? (1u << 5u) : 0u) |
+            (ver_group ? (1u << 6u) : 0u) |
+            (ambig ? (1u << 7u) : 0u) |
+            (unsup ? (1u << 8u) : 0u));
+        cur.prov = prov;
+        cur.valid = used_rt_prov ? 0u : 1u;
+        cur.out_h = final_h;
+        cur.out_img = final_img;
+        cur.out_aid = final_aid;
+        cur.out_gid = final_gid;
+        if (!used_rt_prov) {
+            cur.epoch = memo_epoch; memo[mslot] = cur;
+            last = cur;
+        } else {
+            last.valid = 0u;
+        }
         if (s0.img_id) uniq_imgs.insert(s0.img_id);
         if (s1.img_id) uniq_imgs.insert(s1.img_id);
         if (final_h) uniq_assets.insert(final_h);
-        if (last_tex_ok) st.tex_resolved_px++;
-        if (fp_avail) st.fingerprint_avail_px++;
-        if (cand_hit) st.candidate_hit_px++;
-        if (uniq_cand) st.unique_candidate_px++;
-        if (ver_asset) st.verified_asset_px++;
-        if (ver_group) st.verified_group_px++;
-        if (unsup) st.unsupported_px++;
-        if (prov == SM_ASSET_PROV_SMAS01) {
-            st.smas_hit_px++;
-            if (geom_hit) st.geom_hit_px++;
-        } else if (prov == SM_ASSET_PROV_STATIC_HASH) {
-            st.static_hash_px++;
-        } else if (prov == SM_ASSET_PROV_GPU_RT) {
-            st.gpu_rt_px++;
-        } else if (prov == SM_ASSET_PROV_AMBIGUOUS || ambig) {
-            st.ambiguous_px++;
-        } else {
-            st.unaccounted_px++;
-        }
-
-        out_asset_hashes[i] = final_h;
-        if (opt_out_prov_u8) (*opt_out_prov_u8)[i] = prov;
-        if (opt_out_asset_ids) (*opt_out_asset_ids)[i] = final_aid;
-        if (opt_out_img_ids) (*opt_out_img_ids)[i] = final_img;
-        if (opt_out_group_ids) (*opt_out_group_ids)[i] = final_gid;
+        emit_memo(i, cur);
     }
 
+    flush_last_run();
     st.unique_assets = uniq_assets.size();
     st.unique_imgs = uniq_imgs.size();
     return st;
+}
+} // namespace
+
+SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets_cb(
+    uint32_t width, uint32_t height,
+    const uint32_t* asset_rgba32,
+    const uint32_t* draw_ids,
+    const std::vector<SmReplayTapDrawMeta>& draws,
+    SmTapLookupDsImgFn lookup_ds_img,
+    SmTapLookupImgInfoFn lookup_img_info,
+    void* lookup_ctx,
+    const SmAssetIndex* opt_asset_index,
+    std::vector<uint64_t>& out_asset_hashes,
+    std::vector<uint8_t>* opt_out_prov_u8,
+    std::vector<uint32_t>* opt_out_asset_ids,
+    std::vector<uint64_t>* opt_out_img_ids,
+    const std::unordered_map<uint64_t, const uint32_t*>* opt_rt_prov_pixels,
+    std::vector<uint32_t>* opt_out_group_ids) {
+    return resolve_pixel_assets_impl(
+        width, height, asset_rgba32, draw_ids, draws,
+        [&](uint64_t dsid, uint32_t b, uint32_t idx) -> uint64_t { return lookup_ds_img(lookup_ctx, dsid, b, idx); },
+        [&](uint64_t img_id, SmTapImgMetaInfo& out) -> bool { return lookup_img_info(lookup_ctx, img_id, out); },
+        opt_asset_index, out_asset_hashes, opt_out_prov_u8, opt_out_asset_ids, opt_out_img_ids,
+        opt_rt_prov_pixels, opt_out_group_ids);
+}
+
+SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
+    uint32_t width, uint32_t height,
+    const uint32_t* asset_rgba32,
+    const uint32_t* draw_ids,
+    const std::vector<SmReplayTapDrawMeta>& draws,
+    const SmDsImgViewMap& ds_img_views,
+    const std::unordered_map<uint64_t, uint64_t>& view_to_img,
+    const std::unordered_map<uint64_t, uint64_t>& img_content_hash,
+    const std::unordered_map<uint64_t, uint32_t>& img_asset_id,
+    const std::unordered_set<uint64_t>& img_is_gpu_gen,
+    const SmAssetIndex* opt_asset_index,
+    std::vector<uint64_t>& out_asset_hashes,
+    std::vector<uint8_t>* opt_out_prov_u8,
+    std::vector<uint32_t>* opt_out_asset_ids,
+    std::vector<uint64_t>* opt_out_img_ids,
+    const std::unordered_map<uint64_t, const uint32_t*>* opt_rt_prov_pixels,
+    const SmDsImgViewMap* opt_frame_ds_snaps,
+    const std::unordered_map<uint64_t, SmAssetLookupTag>* opt_img_asset_tag,
+    std::vector<uint32_t>* opt_out_group_ids) {
+    auto l_ds = [&](uint64_t dsid, uint32_t bind_i, uint32_t idx) -> uint64_t {
+        const SmDsImgViewMap& src_map = ((dsid & 0x8000000000000000ull) != 0ull && opt_frame_ds_snaps)
+            ? *opt_frame_ds_snaps : ds_img_views;
+        auto dsit = src_map.find(dsid);
+        if (dsit == src_map.end()) return 0ull;
+        auto bit = dsit->second.find(bind_i);
+        if (bit == dsit->second.end() || idx >= bit->second.size()) return 0ull;
+        const uint64_t vid = bit->second[idx];
+        if (vid == 0ull) return 0ull;
+        auto vit = view_to_img.find(vid);
+        return (vit != view_to_img.end()) ? vit->second : 0ull;
+    };
+    auto l_img = [&](uint64_t img_id, SmTapImgMetaInfo& out) -> bool {
+        if (opt_img_asset_tag) {
+            auto tit = opt_img_asset_tag->find(img_id);
+            if (tit != opt_img_asset_tag->end() && tit->second.hit) out.asset_tag = tit->second;
+        }
+        if (!out.asset_tag.hit) {
+            auto ait = img_asset_id.find(img_id);
+            if (ait != img_asset_id.end()) out.asset_id = ait->second;
+        }
+        auto hit = img_content_hash.find(img_id);
+        if (hit != img_content_hash.end()) out.content_hash = hit->second;
+        out.is_gpu_gen = (img_is_gpu_gen.count(img_id) != 0u);
+        return true;
+    };
+    return resolve_pixel_assets_impl(
+        width, height, asset_rgba32, draw_ids, draws, l_ds, l_img,
+        opt_asset_index, out_asset_hashes, opt_out_prov_u8, opt_out_asset_ids, opt_out_img_ids,
+        opt_rt_prov_pixels, opt_out_group_ids);
 }
 
 bool sm_replay_tap_write_asset_prov_ppm(const std::string& path,

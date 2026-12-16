@@ -294,6 +294,31 @@ struct SmReplayTapAssetResolveStats {
 
 using SmDsImgViewMap = std::unordered_map<uint64_t, std::unordered_map<uint32_t, std::vector<uint64_t>>>;
 
+struct SmTapImgMetaInfo {
+    uint64_t content_hash = 0ull;
+    uint32_t asset_id = 0u;
+    SmAssetLookupTag asset_tag{};
+    bool is_gpu_gen = false;
+};
+using SmTapLookupDsImgFn   = uint64_t (*)(void* ctx, uint64_t dsid, uint32_t binding, uint32_t idx);
+using SmTapLookupImgInfoFn = bool (*)(void* ctx, uint64_t img_id, SmTapImgMetaInfo& out);
+
+SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets_cb(
+    uint32_t width, uint32_t height,
+    const uint32_t* asset_rgba32,
+    const uint32_t* draw_ids,
+    const std::vector<SmReplayTapDrawMeta>& draws,
+    SmTapLookupDsImgFn lookup_ds_img,
+    SmTapLookupImgInfoFn lookup_img_info,
+    void* lookup_ctx,
+    const SmAssetIndex* opt_asset_index,
+    std::vector<uint64_t>& out_asset_hashes,
+    std::vector<uint8_t>* opt_out_prov_u8 = nullptr,
+    std::vector<uint32_t>* opt_out_asset_ids = nullptr,
+    std::vector<uint64_t>* opt_out_img_ids = nullptr,
+    const std::unordered_map<uint64_t, const uint32_t*>* opt_rt_prov_pixels = nullptr,
+    std::vector<uint32_t>* opt_out_group_ids = nullptr);
+
 SmReplayTapAssetResolveStats sm_replay_tap_resolve_pixel_assets(
     uint32_t width, uint32_t height,
     const uint32_t* asset_rgba32,
