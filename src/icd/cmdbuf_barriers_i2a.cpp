@@ -147,8 +147,6 @@ void sm_begin_pass_clear_mrt(SmCommandBuffer* scb, SmImage* col_imgs[SM_MAX_MRT]
                                     const uint32_t clear_rect[4]) {
     auto* dev = scb->dev;
     const uint32_t rslot = scb->cur_rast_slot;
-    sm_ensure_slot_vis_ready(scb, W, H, rslot);
-    auto& S = dev->rast.slot(rslot);
     bool is_partial = (clear_rect != nullptr && clear_rect[2] > clear_rect[0] && clear_rect[3] > clear_rect[1]);
     SM_GRAPH("RP_BEGIN(cb=%p slot=%u %ux%u clr=0x%x dep=%p(lay=%d/%u mip=%d lin=%d) col0=%p(lay=%d/%u mip=%d lin=%d))",
              (void*)scb, rslot, W, H, clear_mask,
@@ -182,6 +180,8 @@ void sm_begin_pass_clear_mrt(SmCommandBuffer* scb, SmImage* col_imgs[SM_MAX_MRT]
         if (g_sm_prof_en) g_sm_prof.rp_skip_clears.fetch_add(1, std::memory_order_relaxed);
         return;
     }
+    sm_ensure_slot_vis_ready(scb, W, H, rslot);
+    auto& S = dev->rast.slot(rslot);
     if (!scb->wave_rt_jobs.empty()) {
         if (is_partial) {
             SmImage* clr_cols[SM_MAX_MRT] = {nullptr};

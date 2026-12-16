@@ -291,10 +291,16 @@ bool DrawCoreCtx::setup_state() {
         sc.extent.height = (uint32_t)std::min<uint64_t>((uint64_t)sc.extent.height * pass_msaa, (uint64_t)H * 2u);
     }
     if (!has_any_attach) {
-        double vpw = (double)vp.x + (vp.width  < 0.0f ? -(double)vp.width  : (double)vp.width);
-        double vph = (double)vp.y + (vp.height < 0.0f ? -(double)vp.height : (double)vp.height);
-        uint32_t vw = (uint32_t)std::clamp<int64_t>((int64_t)(vpw + 0.9999), 1, 8192);
-        uint32_t vh = (uint32_t)std::clamp<int64_t>((int64_t)(vph + 0.9999), 1, 8192);
+        double vpw = std::max((double)vp.x, (double)vp.x + (double)vp.width);
+        double vph = std::max((double)vp.y, (double)vp.y + (double)vp.height);
+        if (sc_from_app) {
+            double scw = std::max(0.0, (double)sc.offset.x + (double)sc.extent.width);
+            double sch = std::max(0.0, (double)sc.offset.y + (double)sc.extent.height);
+            vpw = std::min(vpw, scw);
+            vph = std::min(vph, sch);
+        }
+        uint32_t vw = (uint32_t)std::clamp<int64_t>((int64_t)std::ceil(vpw), 1, 16384);
+        uint32_t vh = (uint32_t)std::clamp<int64_t>((int64_t)std::ceil(vph), 1, 16384);
         W = std::min(W, vw);
         H = std::min(H, vh);
     }
@@ -312,8 +318,10 @@ pipe->gs_layer_in_loc + 1u < eff_vstride_cand && eff_vstride_cand <= SM_VERT_STR
     eff_vstride = gs_bypass_layer ? eff_vstride_cand : pipe->vert_stride_vec4;
     if (gs_bypass_layer) use_gs = false;
     use_emit = (use_tess || use_gs || use_mesh);
-    rslot = (use_emit || scb->layered_stack_in_draw || do_xfb || scb->cond_render_active) ? 0u : scb->cur_rast_slot;
-    sm_ensure_slot_vis_ready(scb, W, scb->layered_stack_in_draw ? (scb->layered_stack_h * scb->layered_stack_lc) : H, 0u);
+    const bool huge_attachless = (!has_any_attach && (W > 4096u || H > 4096u));
+    const bool skip_huge_vis = (!has_any_attach && (W > 8192u || H > 8192u) && pipe->fs_sem.has_side_effects());
+    rslot = (use_emit || scb->layered_stack_in_draw || do_xfb || scb->cond_render_active || huge_attachless) ? 0u : scb->cur_rast_slot;
+    sm_ensure_slot_vis_ready(scb, W, scb->layered_stack_in_draw ? (scb->layered_stack_h * scb->layered_stack_lc) : H, 0u, !skip_huge_vis);
     const auto& S_init       = dev->rast.slot(0u);
     tx = (W + 15) / 16; ty = (H + 15) / 16;
     dep_buf = dep_img ? dep_img->attach_buf : dev->rast.dummy_buf;
@@ -749,6 +757,9 @@ eff_sf.depthFailOp == VK_STENCIL_OP_KEEP && eff_sb.depthFailOp == VK_STENCIL_OP_
                              (is_indirect || use_emit || gs_bypass_layer || total_tris > 1u));
     use_mode4 = (want_blend_m4 || want_depth_m4 || want_stipple_m4 || want_discard_m4 || want_se_m4);
     if (use_mode4) direct_2d = false;
+    if (skip_huge_vis && !use_mode4 && !fused_quad) {
+        sm_ensure_slot_vis_ready(scb, W, H, 0u, true);
+    }
     can_compact_stn = early_stn && !direct_2d && !occ_active && !use_mode4 &&
 ((uint64_t)2u * (uint64_t)tx * (uint64_t)ty <= (uint64_t)S_init.cap_active_tiles);
     stn_fc_packed = eff_stest ? sm_pack_stencil_cfg(eff_sf) : 0u;

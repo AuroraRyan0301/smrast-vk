@@ -989,8 +989,8 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdBeginRendering(VkCommandBuffer cb, const VkRend
                                   clear_mask, clear_words, clear_depth, clear_stencil);
 
     if (!got_dim) {
-        scb->dyn_w = std::min(scb->dyn_w, 4096u);
-        scb->dyn_h = std::min(scb->dyn_h, 4096u);
+        scb->dyn_w = std::min(scb->dyn_w, 16384u);
+        scb->dyn_h = std::min(scb->dyn_h, 16384u);
     }
     if (scb->dyn_w == 0) scb->dyn_w = 1;
     if (scb->dyn_h == 0) scb->dyn_h = 1;

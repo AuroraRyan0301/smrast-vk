@@ -1011,13 +1011,15 @@ bool sm_init_raster_engine(SmDevice* dev) {
     return true;
 }
 
-bool sm_ensure_vis_size(SmDevice* dev, uint32_t w, uint32_t h, uint32_t slot_idx) {
+bool sm_ensure_vis_size(SmDevice* dev, uint32_t w, uint32_t h, uint32_t slot_idx, bool need_vis) {
     std::lock_guard<std::recursive_mutex> rlk(dev->res_mtx);
     auto& R = dev->rast;
     auto& S = R.slot(slot_idx);
-    w = std::clamp(w, 1u, 8192u);
-    h = std::clamp(h, 1u, 8192u);
-    if (w <= S.cur_w && h <= S.cur_h && S.vis_buf != VK_NULL_HANDLE) return true;
+    const uint32_t max_dim = (slot_idx == 0u) ? 16384u : 8192u;
+    w = std::clamp(w, 1u, max_dim);
+    h = std::clamp(h, 1u, max_dim);
+    if (w <= S.cur_w && h <= S.cur_h && S.vis_buf != VK_NULL_HANDLE &&
+        (!need_vis || (uint64_t)w * (uint64_t)h <= S.vis_cap_px)) return true;
     uint32_t nw = std::max(w, S.cur_w);
     uint32_t nh = std::max(h, S.cur_h);
     // Avoid repeated small reallocations on slots 1..N-1:
@@ -1053,11 +1055,14 @@ bool sm_ensure_vis_size(SmDevice* dev, uint32_t w, uint32_t h, uint32_t slot_idx
     bool exp_fd = (slot_idx == 0u);
     // Slot 0 gets 60M/32M pixels on >=24 GiB GPUs for Hopper DeferredLightBatch (K_MAX=63).
     // Auxiliary wave slots (slot_idx > 0) only ever store 1 layer of vis_px (legacy 10-layer peel removed).
+    const uint64_t req_vis_px = need_vis
+                                ? std::max<uint64_t>((uint64_t)nw * (uint64_t)nh, S.vis_cap_px)
+                                : std::max<uint64_t>(std::min<uint64_t>((uint64_t)nw * (uint64_t)nh, 64ULL * 1024ULL * 1024ULL), S.vis_cap_px);
     const uint64_t new_vis_cap_px = (slot_idx == 0u && dev_vram_vis >= (48ULL << 30))
-                                    ? std::max<uint64_t>((uint64_t)nw * (uint64_t)nh, 60ULL * 1024ULL * 1024ULL)
+                                    ? std::max<uint64_t>(req_vis_px, 60ULL * 1024ULL * 1024ULL)
                                     : ((slot_idx == 0u && dev_vram_vis >= (24ULL << 30))
-                                       ? std::max<uint64_t>((uint64_t)nw * (uint64_t)nh, 32ULL * 1024ULL * 1024ULL)
-                                       : ((uint64_t)nw * (uint64_t)nh));
+                                       ? std::max<uint64_t>(req_vis_px, 32ULL * 1024ULL * 1024ULL)
+                                       : req_vis_px);
     auto cleanup_new = [&]() {
         if (new_vis) dev->fn.DestroyBuffer(dev->real_dev, new_vis, nullptr);
         if (new_vis_m) dev->fn.FreeMemory(dev->real_dev, new_vis_m, nullptr);
@@ -1076,6 +1081,10 @@ bool sm_ensure_vis_size(SmDevice* dev, uint32_t w, uint32_t h, uint32_t slot_idx
         uint64_t min_tb = (dev_vram_vis >= (24ULL << 30)) ? (32ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
         if (new_cap_tb < min_tb) new_cap_tb = min_tb;
     }
+    const uint64_t max_tb = (dev_vram_vis >= (48ULL << 30)) ? (512ULL * 1024ULL * 1024ULL)
+                          : ((dev_vram_vis >= (24ULL << 30)) ? (256ULL * 1024ULL * 1024ULL)
+                             : (64ULL * 1024ULL * 1024ULL));
+    if (new_cap_tb > max_tb) new_cap_tb = max_tb;
     if (!create_buf(dev, (VkDeviceSize)(new_cap_tb * 4ULL), u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, new_tb, new_tb_m, nullptr, 0, &new_tb_bda)) { cleanup_new(); return false; }
     VkDeviceSize at_bytes = std::max<VkDeviceSize>(32ull * 1024ull * 1024ull, (VkDeviceSize)num_tiles * 6ull * 4ull);
     if (!create_buf(dev, at_bytes, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, new_at, new_at_m, nullptr, 0, &new_at_bda)) { cleanup_new(); return false; }

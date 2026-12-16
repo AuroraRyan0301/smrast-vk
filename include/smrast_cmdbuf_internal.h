@@ -68,11 +68,13 @@ static inline bool sm_cb_xfer_any(const SmCommandBuffer* scb) {
     return scb->barriers.has_xfer_any();
 }
 
-static inline void sm_ensure_slot_vis_ready(SmCommandBuffer* scb, uint32_t W, uint32_t H, uint32_t slot_idx) {
+static inline void sm_ensure_slot_vis_ready(SmCommandBuffer* scb, uint32_t W, uint32_t H, uint32_t slot_idx, bool need_vis = true) {
     auto* dev = scb->dev;
     auto& S = dev->rast.slot(slot_idx);
-    if (W > S.cur_w || H > S.cur_h || S.vis_buf == VK_NULL_HANDLE) {
-        if (!sm_ensure_vis_size(dev, W, H, slot_idx)) {
+    const uint32_t max_d = (slot_idx == 0u) ? 16384u : 8192u;
+    const bool vis_short = need_vis && ((uint64_t)std::min(W, max_d) * (uint64_t)std::min(H, max_d) > S.vis_cap_px);
+    if (W > S.cur_w || H > S.cur_h || S.vis_buf == VK_NULL_HANDLE || vis_short) {
+        if (!sm_ensure_vis_size(dev, W, H, slot_idx, need_vis)) {
             fprintf(stderr, "[SmRast] ERROR: sm_ensure_vis_size failed (OOM?) slot=%u %ux%u\n", slot_idx, W, H);
             return;
         }
