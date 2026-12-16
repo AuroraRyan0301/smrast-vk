@@ -2902,7 +2902,8 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
                 VkMemoryBarrier tmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
                     VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                     VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_READ_BIT};
-                const bool need_buf_bar = (run_gpu_reduce || !rt_copies.empty() || !ib_miss_copies.empty());
+                const auto& ep_ib_misses = pending_tap_epochs[red_slot].ib_miss_copies;
+                const bool need_buf_bar = (run_gpu_reduce || !rt_copies.empty() || !ep_ib_misses.empty());
                 CmdPipelineBarrier(cbuf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                    VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
                                    0, need_buf_bar ? 1u : 0u, need_buf_bar ? &tmb : nullptr, 0, nullptr, 2, bs);
@@ -2921,7 +2922,7 @@ void VkReplayEngine::tap_finish_frame(uint64_t fid, uint64_t iid, uint32_t w, ui
                     CmdCopyBuffer(cbuf, taint_img_prov_buf, rb_buf, 1, &bc);
                 }
                 if (CmdCopyBuffer) {
-                    for (const auto& mc : ib_miss_copies) {
+                    for (const auto& mc : ep_ib_misses) {
                         const VkDeviceSize esz = mc.key.idx_type ? 4ull : 2ull;
                         VkBufferCopy bcs[2]{};
                         uint32_t nbc = 1u;
