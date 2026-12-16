@@ -304,6 +304,7 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
                     bufs.erase(it);
                 }
                 buf_sizes.erase(oid);
+                tap_dyn_ind_ib_bufs.erase(oid);
                 break;
             }
             case SMCL_DESTROY_IMG: {
@@ -319,6 +320,7 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
                 }
                 img_flags.erase(oid);
                 img_metas.erase(oid);
+                if (__builtin_expect(asset_tag_active, 0)) cow_erase_img_meta(oid);
                 auto bit = img_bound_mem.find(oid);
                 if (bit != img_bound_mem.end()) {
                     if (bit->second.ded_mem) {
@@ -767,6 +769,7 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
                 ici.extent.width, ici.extent.height, (uint32_t)ici.samples, false,
                 (ici.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0u,
                 (uint32_t)orig_u, (uint32_t)ici.flags, 0u, 0u};
+            cow_sync_img_meta(id, img_metas[id]);
             layout_tracker.set_whole(im, VK_IMAGE_LAYOUT_UNDEFINED);
         } else {
             stat_img_fail++;
@@ -786,7 +789,7 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
             bool is_hv = (mapped_ptrs.count(mid) != 0);
             if (is_hv) {
                 auto imit = img_metas.find(iid);
-                if (imit != img_metas.end()) imit->second.write_ops |= (1u << 8u);
+                if (imit != img_metas.end()) mark_img_write_ops(iid, imit->second, (1u << 8u));
             }
             auto mit = mem_sizes.find(mid);
             auto tit = mem_mtis.find(mid);
@@ -972,6 +975,7 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
             if (AllocateMemory(dev, &mai, nullptr, &sm) == VK_SUCCESS && sm) BindImageMemory(dev, im, sm, 0);
             imgs[id] = im;
             img_metas[id] = {fmt, 1u, 1u, true, w, h, 1u, true, true};
+            cow_sync_img_meta(id, img_metas[id]);
         }
         break;
     }
@@ -1012,6 +1016,7 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
                 view_metas[vid] = {iid, vci.format, vci.subresourceRange.aspectMask,
                                    vci.subresourceRange.baseMipLevel, vci.subresourceRange.baseArrayLayer};
                 view_to_img_id[vid] = iid;
+                if (__builtin_expect(asset_tag_active, 0)) cow_view_to_img.set(vid, iid);
             }
         } else {
             stat_iview_fail++;

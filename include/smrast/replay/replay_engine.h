@@ -23,6 +23,7 @@
 #include "smrast/replay/vk_device_ctx.h"
 #include "smrast/replay/alloc_policy.h"
 #include "smrast/replay/trace_verify.h"
+#include "smrast/replay/cow_map.h"
 #include "smrast/replay/resource_version.h"
 #include "smrast/replay/bda_relocator.h"
 #include "smrast/replay/image_layout_tracker.h"
@@ -293,6 +294,13 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         const size_t zend = std::min<size_t>(dv.size(), (size_t)dae + cnt);
         for (size_t i = need; i < zend; ++i) dv[i] = 0u;
     }
+    // Scratch buffers for BARRIER decoding in record_cb_blob_into (avoid per-barrier heap allocs).
+    std::vector<VkMemoryBarrier> scratch_mb1;
+    std::vector<VkBufferMemoryBarrier> scratch_bb1;
+    std::vector<VkImageMemoryBarrier> scratch_ib1;
+    std::vector<VkMemoryBarrier2> scratch_mb2;
+    std::vector<VkBufferMemoryBarrier2> scratch_bb2;
+    std::vector<VkImageMemoryBarrier2> scratch_ib2;
     std::unordered_map<uint64_t, DsBindEpoch> bound_non_uab_ds;
     uint64_t retired_submit_seq = 0ull;
     bool cur_rec_is_mq = false;
@@ -442,7 +450,22 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     static constexpr uint32_t kTapRbSlots = 16u;
     uint32_t active_tap_rb_slots = kTapRbSlots;
     ReadbackSlot rb_ring[kTapRbSlots]{};
+    ReadbackSlot tap_ib_miss_ring[kTapRbSlots]{};
+    std::unordered_set<uint64_t> tap_dyn_ind_ib_bufs;
+    struct TapResolveScratch {
+        std::vector<uint32_t> draw_ids;
+        std::vector<uint64_t> pixel_asset_hashes;
+        std::vector<uint8_t>  pixel_prov_u8;
+        std::vector<uint32_t> pixel_asset_ids;
+        std::vector<uint32_t> pixel_group_ids;
+        std::vector<uint64_t> pixel_img_ids;
+    };
+    std::mutex tap_resolve_pool_mu;
+    std::vector<std::unique_ptr<TapResolveScratch>> tap_resolve_pool;
     uint32_t rb_ring_idx = 0u;
+    uint32_t pending_ind_ib_epochs = 0u;
+    void flush_pending_ind_ib_for_buf(uint64_t buf_id);
+    void flush_pending_ind_ib_for_mem(uint64_t mem_id);
     // Declared strictly BEFORE tap_writer so reverse destruction never tears down slot guards while workers run.
     mutable std::mutex tap_slot_mtx_;
     std::condition_variable tap_slot_cv_;
@@ -564,7 +587,43 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     std::unordered_map<uint64_t, uint32_t> img_content_hash_dim;       // img_id -> min(w,h) of chosen stable mip (prefers lowest >= 64)
     std::unordered_map<uint64_t, uint8_t>  img_content_hash_degen;     // img_id -> 1 if stored mip is constant/zero placeholder
     std::unordered_map<uint64_t, uint64_t> view_to_img_id;             // view_id -> img_id (O(1) CPU mirror)
-    SmDsImgViewMap ds_img_views;                                       // ds_id -> binding -> array_idx -> view_id (O(1) CPU mirror)
+    struct FrozenImgRec {
+        uint32_t fmt = 0u, w = 0u, h = 0u, write_ops = 0u;
+        uint64_t content_hash = 0ull;
+        uint32_t asset_id = 0u;
+        SmAssetLookupTag asset_tag{};
+        bool has_meta = false;
+    };
+    CowHashMap<CowDsBindings> ds_img_views;                            // ds_id -> binding -> paged COW array of view_id
+    CowHashMap<uint64_t> cow_view_to_img;                              // O(1)-snapshot mirror of view_to_img_id (when asset_tag_active)
+    CowHashMap<FrozenImgRec> cow_img_rec;                              // O(1)-snapshot mirror of img_metas/hash/asset (when asset_tag_active)
+    inline void cow_sync_img_meta_fields(uint64_t iid, uint32_t fmt, uint32_t w, uint32_t h, uint32_t write_ops) {
+        FrozenImgRec& r = cow_img_rec.get_or_emplace(iid);
+        r.fmt = fmt; r.w = w; r.h = h; r.write_ops = write_ops; r.has_meta = true;
+    }
+    inline void cow_erase_img_meta(uint64_t iid) {
+        const FrozenImgRec* c = cow_img_rec.find(iid);
+        if (!c) return;
+        if (c->content_hash == 0ull && c->asset_id == 0u && !c->asset_tag.hit) {
+            cow_img_rec.erase(iid);
+        } else {
+            FrozenImgRec& r = cow_img_rec.get_or_emplace(iid);
+            r.fmt = 0u; r.w = 0u; r.h = 0u; r.write_ops = 0u; r.has_meta = false;
+        }
+    }
+    inline void cow_sync_img_hash(uint64_t iid, uint64_t h) {
+        const FrozenImgRec* c = cow_img_rec.find(iid);
+        if (c && c->content_hash == h) return;
+        cow_img_rec.get_or_emplace(iid).content_hash = h;
+    }
+    inline void cow_sync_img_tag(uint64_t iid, const SmAssetLookupTag& tag) {
+        cow_img_rec.get_or_emplace(iid).asset_tag = tag;
+    }
+    inline void cow_sync_img_asset_id(uint64_t iid, uint32_t aid) {
+        const FrozenImgRec* c = cow_img_rec.find(iid);
+        if (c && c->asset_id == aid) return;
+        cow_img_rec.get_or_emplace(iid).asset_id = aid;
+    }
     struct SmDsBufBinding { uint64_t buf_id = 0; uint64_t off = 0; uint64_t rng = 0; };
     std::unordered_map<uint64_t, std::unordered_map<uint32_t, std::vector<SmDsBufBinding>>> ds_bufs;
 
@@ -700,6 +759,9 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     VkDeviceMemory tap_staging_mem = VK_NULL_HANDLE;
     uint8_t* tap_staging_ptr = nullptr;
     VkDeviceSize tap_staging_cap = 0;
+    VkBuffer tap_dev_scratch_buf = VK_NULL_HANDLE;
+    VkDeviceMemory tap_dev_scratch_mem = VK_NULL_HANDLE;
+    VkDeviceSize tap_dev_scratch_cap = 0;
 
     VkShaderModule tap_id_fs_mod = VK_NULL_HANDLE;
     VkImage tap_id_img = VK_NULL_HANDLE;
@@ -805,6 +867,14 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     VkDescriptorPool tap_reduce_dp = VK_NULL_HANDLE;
     VkDescriptorSet tap_reduce_ds[kTapRbSlots]{};
     struct PendingDrawIbRec { uint32_t draw_vec_idx = 0u; IbSliceKey key{}; };
+    struct PendingIndIbRec {
+        uint32_t draw_vec_idx = 0u;
+        uint64_t ib_buf_id = 0ull;
+        uint64_t ib_off = 0ull;
+        uint32_t ib_type = 0u;
+        uint64_t ib_buf_ver = 0ull;
+        VkDeviceSize rb_off = 0ull;
+    };
     struct IbMissCopyRec {
         IbSliceKey key{};
         VkBuffer vk_buf = VK_NULL_HANDLE;
@@ -826,21 +896,23 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         uint32_t inline_id_rps = 0;
         uint64_t inline_id_draws = 0, id_pipes_ok = 0, id_pipes_fail = 0;
         std::vector<SmReplayTapDrawMeta> draws;
-        SmDsImgViewMap ds_snaps;
+        std::unordered_map<uint64_t, CowDsBindings> ds_snaps;
         std::vector<uint32_t> draw_ids_7mrt;
         std::unordered_map<uint64_t, VkDeviceSize> rt_img_rb_off;
         std::vector<IbMissCopyRec> ib_miss_copies;
         std::vector<PendingDrawIbRec> pending_ib_draws;
-        // Section 5.2 (v2:309): Epoch-frozen binding & metadata snapshots captured at frame submit time
-        // so delayed readback harvest NEVER reads mutated state from frame N+1!
-        SmDsImgViewMap frozen_ds_img_views;
-        std::unordered_map<uint64_t, uint64_t> frozen_view_to_img;
-        std::unordered_map<uint64_t, uint64_t> frozen_img_content_hash;
-        std::unordered_map<uint64_t, uint32_t> frozen_img_asset_id;
-        std::unordered_map<uint64_t, SmAssetLookupTag> frozen_img_asset_tag;
-        std::unordered_set<uint64_t> frozen_img_is_gpu_gen;
-        std::unordered_map<uint64_t, smrast::tap::ImageLegendMeta> frozen_legend_meta;
-        uint64_t manuka_unique_bindings = 0u;
+        std::vector<PendingIndIbRec> pending_ind_ib;
+        bool ib_miss_from_aux = false;
+        size_t ib_miss_total = 0u;
+        std::unordered_set<uint64_t> pending_ind_ib_bufs;
+        std::unordered_map<uint64_t, uint64_t> ib_rb_snap_off;
+        std::unordered_set<uint64_t> pending_ind_ib_mems;
+        // Section 5.2 (v2:309): O(1) persistent COW epoch snapshots captured at frame submit time
+        // so delayed readback harvest NEVER reads mutated state from frame N+1 or copies DX12 heaps!
+        CowHashMap<CowDsBindings> frozen_ds_snap;
+        CowHashMap<uint64_t> frozen_view_to_img_snap;
+        CowHashMap<FrozenImgRec> frozen_img_rec_snap;
+        bool use_manuka = false;
     };
     PendingTapAssetEpoch pending_tap_epochs[kTapRbSlots]{};
     smrast::asset::ResolverContext resolver_ctx;
@@ -881,6 +953,29 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     std::unordered_map<uint64_t, SmSpirvFsNormalInfo> tap_fs_normal_info;
     std::vector<VkShaderModule> tap_asset_patched_mods;
 
+    struct TapImgCopyReq {
+        uint32_t rp_idx = 0u;
+        uint32_t att_idx = 0u;
+        const char* tag = "";
+        uint64_t view_id = 0ull;
+        VkImageLayout cur_lay = VK_IMAGE_LAYOUT_UNDEFINED;
+        bool is_depth = false;
+        bool overwrite_gbuf_slot = false;
+    };
+    struct DeferredTapGbuf {
+        bool active = false;
+        uint64_t img_id = 0ull;
+        TapImgCopyReq req{};
+        std::string tag;
+    };
+    struct TapCbSpan {
+        uint32_t first_rp = 0u;
+        uint32_t end_rp = 0u;
+        uint32_t end_draw_id = 0u;
+        bool susp_in = false;
+        bool susp_out = false;
+        bool has_buf_side_effect = false;
+    };
     struct TapCopyRec {
         uint32_t rp_idx = 0;
         uint32_t att_idx = 0;
@@ -890,6 +985,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         uint32_t bpp = 4;
         uint64_t staging_off = 0;
         uint64_t bytes = 0;
+        bool in_dev_scratch = false;
     };
     struct PendingTapStaging {
         bool pending = false;
@@ -901,6 +997,10 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         std::vector<TapCopyRec> copies;
         bool has_normal_copy = false;
         TapCopyRec normal_copy{};
+        bool has_inline_id = false;
+        uint32_t inline_id_rp = 0u;
+        uint32_t inline_id_w = 0u, inline_id_h = 0u;
+        uint64_t inline_id_off = 0ull;
     };
     PendingTapStaging tap_staging_pending[kTapStagingSlots]{};
     struct TapSubmitRec {
@@ -1031,11 +1131,16 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         std::vector<SmReplayTapRpLog> rps;
         std::vector<SmReplayTapDrawMeta> draws;
         // Per-frame Copy-on-Write DS image-view snapshots (exact for DX11/DXVK mid-frame DS reuse & PushDescriptorSet!)
-        SmDsImgViewMap ds_snaps;
+        std::unordered_map<uint64_t, CowDsBindings> ds_snaps;
         std::unordered_map<uint64_t, std::vector<std::pair<uint32_t, uint8_t>>> ds_ref_draws;
         uint64_t ds_snap_seq = 0ull;
         std::vector<TapCopyRec> copies;
+        DeferredTapGbuf deferred_gbuf[SM_REPLAY_TAP_MAX_MRT + 1u]{};
+        uint32_t deferred_gbuf_cnt = 0u;
+        uint32_t deferred_gbuf_col_cnt = 0u, deferred_gbuf_w = 0u, deferred_gbuf_h = 0u;
+        uint64_t deferred_gbuf_dep_img_id = 0ull, deferred_gbuf_col0_img_id = 0ull;
         std::vector<TapSubmitRec> frame_submits;
+        std::unordered_map<uint64_t, TapCbSpan> cb_spans;
         std::unordered_set<uint32_t> auto_skip_draws;
         std::unordered_set<uint64_t> auto_skip_vb0;
         std::unordered_set<uint64_t> auto_skip_ib;
@@ -1119,6 +1224,11 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
             id_aux_depth_slots.clear();
             id_target_rps.clear();
             gbuf_copy_slot.clear();
+            for (auto& dg : deferred_gbuf) { dg.active = false; dg.img_id = 0ull; }
+            deferred_gbuf_cnt = 0u;
+            deferred_gbuf_col_cnt = deferred_gbuf_w = deferred_gbuf_h = 0u;
+            deferred_gbuf_dep_img_id = deferred_gbuf_col0_img_id = 0ull;
+            cb_spans.clear();
             staging_cursor = 0;
             rps.clear();
             draws.clear();
@@ -1172,6 +1282,15 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         uint32_t last_fail_reason = 0; // 1=fmt_unsupported, 2=no_cpu_buf, 3=oob, 4=hash0
     };
     std::unordered_map<uint64_t, ImgMeta> img_metas;
+    inline void cow_sync_img_meta(uint64_t iid, const ImgMeta& m) {
+        if (__builtin_expect(asset_tag_active, 0)) cow_sync_img_meta_fields(iid, (uint32_t)m.fmt, m.w, m.h, m.write_ops);
+    }
+    inline void mark_img_write_ops(uint64_t iid, ImgMeta& m, uint32_t bits) {
+        const uint32_t nw = m.write_ops | bits;
+        if (nw == m.write_ops) return;
+        m.write_ops = nw;
+        if (__builtin_expect(asset_tag_active, 0)) cow_sync_img_meta_fields(iid, (uint32_t)m.fmt, m.w, m.h, nw);
+    }
     struct ViewMeta {
         uint64_t img_id = 0;
         VkFormat fmt = VK_FORMAT_UNDEFINED;
@@ -1501,6 +1620,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     static VkImageAspectFlags tap_full_aspect(VkFormat fmt, bool is_depth);
 
     bool ensure_tap_staging(VkDeviceSize need);
+    bool ensure_tap_dev_scratch(VkDeviceSize need);
 
     bool ensure_tap_id_fs();
 
@@ -1569,6 +1689,9 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
 
     VkPipeline get_or_create_taint_gfx_pipe(uint64_t pipe_id, bool want_vs, bool want_out_rt);
 
+    void tap_record_img_copies(VkCommandBuffer cb, const TapImgCopyReq* reqs, size_t count);
+    void tap_flush_deferred_gbuf_mask(VkCommandBuffer cb, uint32_t mask, bool pause_cr = false, const VkConditionalRenderingBeginInfoEXT* cr = nullptr);
+    void tap_flush_deferred_gbuf_img(VkCommandBuffer cb, uint64_t img_id, bool pause_cr = false, const VkConditionalRenderingBeginInfoEXT* cr = nullptr);
     void tap_record_img_copy(VkCommandBuffer cb, uint32_t rp_idx, uint32_t att_idx, const char* tag,
                              uint64_t view_id, VkImageLayout cur_lay, bool is_depth, bool overwrite_gbuf_slot = false);
 
@@ -1613,7 +1736,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     bool harvest_pending_tap_staging(uint32_t slot);
     void poll_completed_tap_staging();
 
-    bool harvest_pending_tap_epoch(uint32_t slot, bool async_offload = true);
+    bool harvest_pending_tap_epoch(uint32_t slot, bool async_offload = true, bool allow_defer = false);
 
     bool flush_all_pending_tap_epochs();
 

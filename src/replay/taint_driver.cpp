@@ -111,14 +111,10 @@ void VkReplayEngine::taint_sync_img_slot(uint32_t slot, uint64_t view_id) {
 void VkReplayEngine::taint_broadcast_img_slice(uint64_t img_id, const TaintImgSlice& sl) {
     if (!taint_ready || !taint_img_lut_ptr || !img_id) return;
     for (uint64_t dsid : taint_bound_ds_ids) {
-        auto dit = ds_img_views.find(dsid);
-        if (dit == ds_img_views.end()) continue;
-        for (const auto& bkv : dit->second) {
-            const auto& vec = bkv.second;
-            const size_t n = std::min<size_t>(vec.size(), taint_img_lut_cap);
-            for (size_t s = 0u; s < n; ++s) {
-                const uint64_t vid = vec[s];
-                if (!vid) continue;
+        const CowDsBindings* dit = ds_img_views.find(dsid);
+        if (!dit) continue;
+        dit->for_each([&](uint32_t, const CowPagedU64& arr) {
+            arr.for_each_nonzero(0u, taint_img_lut_cap, [&](size_t s, uint64_t vid) -> bool {
                 auto v2i = view_to_img_id.find(vid);
                 if (v2i != view_to_img_id.end() && v2i->second == img_id) {
                     uint32_t* dst = taint_img_lut_ptr + s * 4u;
@@ -128,8 +124,9 @@ void VkReplayEngine::taint_broadcast_img_slice(uint64_t img_id, const TaintImgSl
                     dst[2] = sl.h;
                     dst[3] = 0u;
                 }
-            }
-        }
+                return true;
+            });
+        });
     }
 }
 
@@ -204,15 +201,13 @@ void VkReplayEngine::taint_sync_bound_ds(uint64_t dsid) {
             }
         }
     }
-    auto iit = ds_img_views.find(dsid);
-    if (iit != ds_img_views.end()) {
-        for (const auto& bkv : iit->second) {
-            const auto& vec = bkv.second;
-            const size_t n = std::min<size_t>(vec.size(), taint_img_lut_cap);
-            for (size_t s = 0u; s < n; ++s) {
-                if (vec[s]) taint_sync_img_slot((uint32_t)s, vec[s]);
-            }
-        }
+    if (const CowDsBindings* iit = ds_img_views.find(dsid)) {
+        iit->for_each([&](uint32_t, const CowPagedU64& arr) {
+            arr.for_each_nonzero(0u, taint_img_lut_cap, [&](size_t s, uint64_t vid) -> bool {
+                taint_sync_img_slot((uint32_t)s, vid);
+                return true;
+            });
+        });
     }
 }
 
@@ -525,18 +520,21 @@ bool VkReplayEngine::taint_refs_touch_dirty_img(const std::vector<SmSpirvDescRef
         for (int s = 0; s < 4; ++s) {
             const uint64_t dsid = bound_ds[s];
             if (!dsid) continue;
-            auto dit = ds_img_views.find(dsid);
-            if (dit == ds_img_views.end()) continue;
-            for (const auto& bkv : dit->second) {
-                const auto& vec = bkv.second;
-                const size_t end = std::min<size_t>(vec.size(), hi);
-                for (size_t idx = slot; idx < end; ++idx) {
-                    const uint64_t vid = vec[idx];
-                    if (!vid) continue;
+            const CowDsBindings* dit = ds_img_views.find(dsid);
+            if (!dit) continue;
+            bool hit_dirty = false;
+            dit->for_each([&](uint32_t, const CowPagedU64& arr) {
+                if (hit_dirty) return;
+                arr.for_each_nonzero(slot, hi, [&](size_t, uint64_t vid) -> bool {
                     auto v2i = view_to_img_id.find(vid);
-                    if (v2i != view_to_img_id.end() && taint_dirty_imgs.count(v2i->second) != 0u) return true;
-                }
-            }
+                    if (v2i != view_to_img_id.end() && taint_dirty_imgs.count(v2i->second) != 0u) {
+                        hit_dirty = true;
+                        return false;
+                    }
+                    return true;
+                });
+            });
+            if (hit_dirty) return true;
         }
     }
     return false;
@@ -553,24 +551,21 @@ void VkReplayEngine::taint_ensure_ref_write_imgs_dirty(const std::vector<SmSpirv
         for (int s = 0; s < 4; ++s) {
             const uint64_t dsid = bound_ds[s];
             if (!dsid) continue;
-            auto dit = ds_img_views.find(dsid);
-            if (dit == ds_img_views.end()) continue;
-            for (const auto& bkv : dit->second) {
-                const auto& vec = bkv.second;
-                const size_t end = std::min<size_t>(vec.size(), hi);
-                for (size_t idx = slot; idx < end; ++idx) {
-                    const uint64_t vid = vec[idx];
-                    if (!vid) continue;
+            const CowDsBindings* dit = ds_img_views.find(dsid);
+            if (!dit) continue;
+            dit->for_each([&](uint32_t, const CowPagedU64& arr) {
+                arr.for_each_nonzero(slot, hi, [&](size_t, uint64_t vid) -> bool {
                     auto v2i = view_to_img_id.find(vid);
-                    if (v2i == view_to_img_id.end()) continue;
+                    if (v2i == view_to_img_id.end()) return true;
                     const uint64_t iid = v2i->second;
                     auto imit = img_metas.find(iid);
                     if (imit != img_metas.end() && !imit->second.is_swapchain) {
                         TaintImgSlice sl = taint_ensure_img_slice(iid);
                         if (sl.base_word != 0u) taint_dirty_imgs.insert(iid);
                     }
-                }
-            }
+                    return true;
+                });
+            });
         }
     }
 }

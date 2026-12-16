@@ -41,10 +41,16 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
     std::vector<SmSecCmd> rp7_cmds;
     std::vector<uint32_t> rp7_dids;
 
+    static const bool disable_rp7_global = (getenv("SMRAST_NO_RP7") != nullptr && atoi(getenv("SMRAST_NO_RP7")) != 0);
     const bool tap_on = tap_frame.active;
     const bool tap_norm = (tap_on && tap_frame.pass_mode == TapPassMode::NORMAL);
     const bool tap_id = (tap_on && tap_frame.pass_mode == TapPassMode::ID_PASS);
     const bool tap_hide = (tap_on && tap_frame.pass_mode == TapPassMode::HIDE);
+    const bool want_rp7_save = (tap_norm && tap_cfg.asset_mrt_enabled && !disable_rp7_global && !is_vkd3d_trace);
+    const bool track_cb_span = (tap_norm && (tap_cfg.id_pass_enabled || tap_cfg.asset_mrt_enabled || tap_cfg.auto_roi_enabled || tap_cfg.dual_hide_enabled));
+    const uint32_t span_first_rp = tap_frame.next_rp_idx;
+    const bool span_susp_in = (in_suspended_rp || tap_frame.cur_rp_suspended || tap_frame.in_rp);
+    bool span_has_buf_se = false;
     const bool tap_hide_cont = tap_cfg.hide_continuous && !tap_id;
     // Saved dynamic rendering info for mid-pass Pre-UI capture (--tap-preui fs:<HEX>)
     VkRenderingInfo saved_ri{};
@@ -315,7 +321,21 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                 default: break;
             }
         }
-        if (__builtin_expect(tap_norm && (tap_cfg.asset_mrt_enabled || tap_cfg.id_pass_enabled || tap_cfg.auto_roi_enabled), 0)) {
+        if (__builtin_expect(track_cb_span && !span_has_buf_se, 0)) {
+            switch (cmd.type) {
+                case SmSecCmd::DISPATCH: case SmSecCmd::DISPATCH_IND:
+                case SmSecCmd::COPY_BUF: case SmSecCmd::FILL_BUF: case SmSecCmd::UPD_BUF:
+                case SmSecCmd::COPY_IMG_TO_BUF: case SmSecCmd::COPY_QPOOL_RES:
+                    span_has_buf_se = true;
+                    break;
+                default: break;
+            }
+        }
+        if (__builtin_expect(tap_norm && cmd.type == SmSecCmd::SET_BCONST &&
+                             (tap_cfg.asset_mrt_enabled || tap_cfg.id_pass_enabled || tap_cfg.auto_roi_enabled), 0)) {
+            std::memcpy(last_bconst, cmd.f, 16); has_last_bconst = true;
+        }
+        if (__builtin_expect(want_rp7_save, 0)) {
             if (cmd.type == SmSecCmd::BIND_DS && (VkPipelineBindPoint)cmd.u[0] == VK_PIPELINE_BIND_POINT_GRAPHICS) {
                 const uint32_t fs = cmd.u[1], cnt = cmd.u[2];
                 if (fs < 4u) {
@@ -329,8 +349,6 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                 last_vp_cmd = cmd; has_last_vp_cmd = true;
             } else if (cmd.type == SmSecCmd::SET_SC) {
                 last_sc_cmd = cmd; has_last_sc_cmd = true;
-            } else if (cmd.type == SmSecCmd::SET_BCONST) {
-                std::memcpy(last_bconst, cmd.f, 16); has_last_bconst = true;
             }
             if (rp7_rec) {
                 switch (cmd.type) {
@@ -884,7 +902,7 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                             auto v2i = view_to_img_id.find(vid);
                             if (v2i != view_to_img_id.end()) {
                                 auto imit = img_metas.find(v2i->second);
-                                if (imit != img_metas.end()) imit->second.write_ops |= (1u << 4u);
+                                if (imit != img_metas.end()) mark_img_write_ops(v2i->second, imit->second, (1u << 4u));
                             }
                         }
                     }
@@ -896,6 +914,21 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                 rbi.clearValueCount = cmd.u[2];
                 rbi.pClearValues = (cmd.u[2] && cmd.blob.size() >= cmd.u[2] * sizeof(VkClearValue))
                     ? reinterpret_cast<const VkClearValue*>(cmd.blob.data()) : nullptr;
+                if (__builtin_expect(tap_norm && tap_frame.deferred_gbuf_cnt > 0u, 0)) {
+                    auto fbm_it = fb_metas.find(cmd.h[1]);
+                    if (fbm_it != fb_metas.end()) {
+                        uint32_t fmask = 0u;
+                        for (uint64_t vid : fbm_it->second.view_ids) {
+                            if (!vid) continue;
+                            auto v2i = view_to_img_id.find(vid);
+                            if (v2i == view_to_img_id.end()) continue;
+                            for (uint32_t di = 0u; di <= SM_REPLAY_TAP_MAX_MRT; ++di) {
+                                if (tap_frame.deferred_gbuf[di].active && tap_frame.deferred_gbuf[di].img_id == v2i->second) fmask |= (1u << di);
+                            }
+                        }
+                        if (fmask) tap_flush_deferred_gbuf_mask(cb, fmask, active_cr, &cur_cr);
+                    }
+                }
                 if (rbi.renderPass && rbi.framebuffer) CmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
                 break;
             }
@@ -926,7 +959,7 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                         auto v2i = view_to_img_id.find(raw_vid);
                         if (v2i != view_to_img_id.end()) {
                             auto imit = img_metas.find(v2i->second);
-                            if (imit != img_metas.end()) imit->second.write_ops |= (1u << bit);
+                            if (imit != img_metas.end()) mark_img_write_ops(v2i->second, imit->second, (1u << bit));
                         }
                     };
                     for (uint32_t k = 0; k < nc; ++k) {
@@ -1380,8 +1413,133 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                             }
                         }
                     }
-                    static const bool disable_rp7 = (getenv("SMRAST_NO_RP7") != nullptr && atoi(getenv("SMRAST_NO_RP7")) != 0);
-                    if (__builtin_expect(!disable_rp7 && !is_vkd3d_trace && tap_norm && tap_frame.cur_rp_inline_id && !tap_frame.cur_rp_inline_draw_only && tap_frame.cur_rp_orig_nc == 7u &&
+                    if (__builtin_expect(tap_norm && tap_frame.deferred_gbuf_cnt > 0u && !is_res, 0)) {
+                        auto vid_to_iid = [&](uint64_t vid) -> uint64_t {
+                            if (!vid) return 0ull;
+                            auto it = view_to_img_id.find(vid);
+                            return (it != view_to_img_id.end()) ? it->second : 0ull;
+                        };
+                        uint64_t c_iids[SM_REPLAY_TAP_MAX_MRT]{};
+                        uint32_t omask = 0u;
+                        auto mark_iid = [&](uint64_t iid) {
+                            if (!iid) return;
+                            for (uint32_t di = 0u; di <= SM_REPLAY_TAP_MAX_MRT; ++di) {
+                                if (tap_frame.deferred_gbuf[di].active && tap_frame.deferred_gbuf[di].img_id == iid) omask |= (1u << di);
+                            }
+                        };
+                        const bool has_cur_rl = !tap_frame.rps.empty();
+                        const auto* cur_rl_p = has_cur_rl ? &tap_frame.rps.back() : nullptr;
+                        for (uint32_t k = 0u; k < nc && k < SM_REPLAY_TAP_MAX_MRT; ++k) {
+                            const uint64_t ci = vid_to_iid(col_vids[k]);
+                            c_iids[k] = ci;
+                            if (cols[k].loadOp != VK_ATTACHMENT_LOAD_OP_LOAD || cols[k].storeOp != VK_ATTACHMENT_STORE_OP_NONE) {
+                                mark_iid(ci);
+                            }
+                            if (cols[k].resolveImageView != VK_NULL_HANDLE) {
+                                const uint64_t rvi = (uint64_t)(uintptr_t)reinterpret_cast<const VkRenderingAttachmentInfo*>(
+                                    cmd.blob.data() + sizeof(VkRenderingInfo) + k * sizeof(VkRenderingAttachmentInfo))->resolveImageView;
+                                mark_iid(vid_to_iid(rvi));
+                            }
+                        }
+                        const uint64_t d_iid = has_dep ? vid_to_iid(dep_vid) : 0ull;
+                        if (has_dep && d_iid) {
+                            const bool dep_ro_lay =
+                                (dep.imageLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ||
+                                 dep.imageLayout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL ||
+                                 dep.imageLayout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL);
+                            if (dep.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD ||
+                                (dep.storeOp != VK_ATTACHMENT_STORE_OP_NONE && !dep_ro_lay)) {
+                                mark_iid(d_iid);
+                            }
+                            if (dep.resolveImageView != VK_NULL_HANDLE) {
+                                const uint64_t drvi = (uint64_t)(uintptr_t)reinterpret_cast<const VkRenderingAttachmentInfo*>(
+                                    cmd.blob.data() + sizeof(VkRenderingInfo) + nc * sizeof(VkRenderingAttachmentInfo))->resolveImageView;
+                                mark_iid(vid_to_iid(drvi));
+                            }
+                        }
+                        if (omask != 0u) {
+                            uint32_t keep_mask = 0u;
+                            if (!is_susp && !tap_frame.id_target_gbuf_closed && tap_cfg.gbuf_rp < 0 &&
+                                cur_rl_p && nc >= 2u && nc >= tap_frame.deferred_gbuf_col_cnt &&
+                                cur_rl_p->depth_fmt != 0u && !cur_rl_p->color_swapchain[0] &&
+                                cur_rl_p->width >= 640u && cur_rl_p->height >= 360u) {
+                                const uint64_t area = (uint64_t)cur_rl_p->width * (uint64_t)cur_rl_p->height;
+                                const uint64_t darea = (uint64_t)tap_frame.deferred_gbuf_w * (uint64_t)tap_frame.deferred_gbuf_h;
+                                const bool same_res = (cur_rl_p->width == tap_frame.deferred_gbuf_w && cur_rl_p->height == tap_frame.deferred_gbuf_h);
+                                const bool same_dep = (same_res && tap_frame.deferred_gbuf_dep_img_id != 0ull && d_iid == tap_frame.deferred_gbuf_dep_img_id);
+                                const bool same_c0 = (same_res && tap_frame.deferred_gbuf_col0_img_id != 0ull && c_iids[0] == tap_frame.deferred_gbuf_col0_img_id);
+                                const bool vis_res = (!same_dep && same_c0 && nc >= 4u && tap_frame.deferred_gbuf_col_cnt >= 4u);
+                                const bool better_geo = (!vis_res && (area > darea || (same_res && nc > tap_frame.deferred_gbuf_col_cnt)));
+                                if (better_geo || same_dep || vis_res) {
+                                    // Peek ahead to END_REND to verify this RP matches sm_replay_tap_is_gbuf_candidate.
+                                    static constexpr size_t kPreI = sizeof(cmd.u);
+                                    static constexpr size_t kPreH = sizeof(cmd.u) + sizeof(cmd.i) + sizeof(cmd.f);
+                                    static constexpr size_t kPostH = sizeof(cmd.h) - sizeof(uint64_t) + sizeof(cmd.off);
+                                    Cursor pk = c;
+                                    bool cur_b0 = false;
+                                    if (tap_frame.cur_gfx_pipe_id) {
+                                        auto pmi = pipe_metas.find(tap_frame.cur_gfx_pipe_id);
+                                        if (pmi != pipe_metas.end()) cur_b0 = pmi->second.blend0;
+                                    }
+                                    uint32_t p_draws = 0u, p_mesh = 0u, p_ind = 0u;
+                                    uint64_t p_verts = 0ull;
+                                    bool p_blend = false, p_end = false;
+                                    for (uint32_t pi = idx + 1u; pi < n && pk.ok; ++pi) {
+                                        const auto pt = (SmSecCmd::Type)pk.u8();
+                                        const uint8_t* pu = pk.bytes(kPreI);
+                                        if (!pu) break;
+                                        if (!pk.bytes(kPreH - kPreI)) break;
+                                        const uint64_t h0 = pk.u64();
+                                        if (!pk.bytes(kPostH)) break;
+                                        const uint32_t pbl = pk.u32();
+                                        if (pbl && !pk.bytes(pbl)) break;
+                                        const uint32_t pdc = pk.u32();
+                                        if (pdc && !pk.bytes((size_t)pdc * 4u)) break;
+                                        if (pt == SmSecCmd::END_REND) { p_end = true; break; }
+                                        if (pt == SmSecCmd::BEGIN_REND || pt == SmSecCmd::BEGIN_RP) break;
+                                        if (pt == SmSecCmd::BIND_PIPE) {
+                                            uint32_t bp = 0u; std::memcpy(&bp, pu, 4u);
+                                            if ((VkPipelineBindPoint)bp == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+                                                auto pmi = pipe_metas.find(h0);
+                                                cur_b0 = (pmi != pipe_metas.end() && pmi->second.blend0);
+                                            }
+                                        } else if (pt == SmSecCmd::DRAW || pt == SmSecCmd::DRAW_IDX) {
+                                            uint32_t u0 = 0u, u1 = 0u;
+                                            std::memcpy(&u0, pu, 4u); std::memcpy(&u1, pu + 4u, 4u);
+                                            p_draws++; p_verts += (uint64_t)u0 * (uint64_t)(u1 ? u1 : 1u);
+                                            if (cur_b0) { p_blend = true; break; }
+                                        } else if (pt == SmSecCmd::DRAW_IND || pt == SmSecCmd::DRAW_IDX_IND ||
+                                                   pt == SmSecCmd::DRAW_IND_CNT || pt == SmSecCmd::DRAW_IDX_IND_CNT) {
+                                            p_draws++; p_ind++;
+                                            if (cur_b0) { p_blend = true; break; }
+                                        } else if (pt == SmSecCmd::DRAW_MESH_TASKS || pt == SmSecCmd::DRAW_MESH_TASKS_IND ||
+                                                   pt == SmSecCmd::DRAW_MESH_TASKS_IND_CNT) {
+                                            p_draws++; p_mesh++;
+                                            if (cur_b0) { p_blend = true; break; }
+                                        }
+                                    }
+                                    const bool p_fsq = (p_draws <= 2u && p_verts <= 8ull && p_mesh == 0u && p_ind == 0u);
+                                    if (p_end && p_draws > 0u && !p_blend && !p_fsq) {
+                                        for (uint32_t di = 0u; di < nc && di < SM_REPLAY_TAP_MAX_MRT; ++di) {
+                                            if (tap_frame.deferred_gbuf[di].active && tap_frame.deferred_gbuf[di].img_id == c_iids[di]) {
+                                                keep_mask |= (1u << di);
+                                            }
+                                        }
+                                        if (better_geo) {
+                                            // Strictly better GBuffer replaces all deferred slots on tap_on_rp_end.
+                                            keep_mask = omask;
+                                        } else if (same_dep && tap_frame.deferred_gbuf[SM_REPLAY_TAP_MAX_MRT].active &&
+                                                   tap_frame.deferred_gbuf[SM_REPLAY_TAP_MAX_MRT].img_id == d_iid) {
+                                            keep_mask |= (1u << SM_REPLAY_TAP_MAX_MRT);
+                                        }
+                                    }
+                                }
+                            }
+                            const uint32_t fmask = omask & ~keep_mask;
+                            if (fmask) tap_flush_deferred_gbuf_mask(cb, fmask, active_cr, &cur_cr);
+                        }
+                    }
+                    if (__builtin_expect(!disable_rp7_global && !is_vkd3d_trace && tap_norm && tap_frame.cur_rp_inline_id && !tap_frame.cur_rp_inline_draw_only && tap_frame.cur_rp_orig_nc == 7u &&
                                          has_dep && !is_res && !is_susp, 0)) {
                         rp7_rec = true;
                         rp7_init_pipe = tap_frame.cur_gfx_pipe_id;
@@ -1762,6 +1920,7 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
             case SmSecCmd::COPY_BUF: {
                 VkBuffer s = lookup(bufs, cmd.h[0]), d = lookup(bufs, cmd.h[1]);
                 if (s && d && cmd.u[0]) {
+                    if (__builtin_expect(pending_ind_ib_epochs != 0u, 0)) flush_pending_ind_ib_for_buf(cmd.h[1]);
                     res_versions.on_buf_write(cmd.h[1]);
                     const auto* regs = reinterpret_cast<const VkBufferCopy*>(cmd.blob.data());
                     if (__builtin_expect(asset_tag_active, 0)) {
@@ -1791,6 +1950,7 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
             case SmSecCmd::COPY_BUF_TO_IMG: {
                 VkBuffer s = lookup(bufs, cmd.h[0]); VkImage d = lookup(imgs, cmd.h[1]);
                 if (s && d && cmd.u[1]) {
+                    if (__builtin_expect(tap_norm && tap_frame.deferred_gbuf_cnt > 0u, 0)) tap_flush_deferred_gbuf_img(cb, cmd.h[1], active_cr, &cur_cr);
                     res_versions.on_img_write(cmd.h[1]);
                     const auto* regs = reinterpret_cast<const VkBufferImageCopy*>(cmd.blob.data());
                     if (__builtin_expect(asset_tag_active, 0)) {
@@ -1802,17 +1962,20 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
             }
             case SmSecCmd::COPY_IMG_TO_BUF: {
                 VkImage s = lookup(imgs, cmd.h[0]); VkBuffer d = lookup(bufs, cmd.h[1]);
-                if (s && d && cmd.u[1]) CmdCopyImageToBuffer(cb, s, (VkImageLayout)cmd.u[0], d, cmd.u[1], reinterpret_cast<const VkBufferImageCopy*>(cmd.blob.data()));
+                if (s && d && cmd.u[1]) {
+                    if (__builtin_expect(pending_ind_ib_epochs != 0u, 0)) flush_pending_ind_ib_for_buf(cmd.h[1]);
+                    CmdCopyImageToBuffer(cb, s, (VkImageLayout)cmd.u[0], d, cmd.u[1], reinterpret_cast<const VkBufferImageCopy*>(cmd.blob.data()));
+                }
                 break;
             }
             case SmSecCmd::FILL_BUF: {
                 VkBuffer b = lookup(bufs, cmd.h[0]);
-                if (b) { res_versions.on_buf_write(cmd.h[0]); CmdFillBuffer(cb, b, cmd.off[0], cmd.off[1], cmd.u[0]); }
+                if (b) { if (__builtin_expect(pending_ind_ib_epochs != 0u, 0)) flush_pending_ind_ib_for_buf(cmd.h[0]); res_versions.on_buf_write(cmd.h[0]); CmdFillBuffer(cb, b, cmd.off[0], cmd.off[1], cmd.u[0]); }
                 break;
             }
             case SmSecCmd::UPD_BUF: {
                 VkBuffer b = lookup(bufs, cmd.h[0]);
-                if (b && !cmd.blob.empty()) { res_versions.on_buf_write(cmd.h[0]); CmdUpdateBuffer(cb, b, cmd.off[0], cmd.off[1], cmd.blob.data()); }
+                if (b && !cmd.blob.empty()) { if (__builtin_expect(pending_ind_ib_epochs != 0u, 0)) flush_pending_ind_ib_for_buf(cmd.h[0]); res_versions.on_buf_write(cmd.h[0]); CmdUpdateBuffer(cb, b, cmd.off[0], cmd.off[1], cmd.blob.data()); }
                 break;
             }
             case SmSecCmd::CLEAR_ATT: {
@@ -1828,12 +1991,13 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                 VkImage im = lookup(imgs, cmd.h[0]);
                 if (asset_tag_active) {
                     auto mit = img_metas.find(cmd.h[0]);
-                    if (mit != img_metas.end()) mit->second.write_ops |= (1u << 6u);
+                    if (mit != img_metas.end()) mark_img_write_ops(cmd.h[0], mit->second, (1u << 6u));
                 }
                 if (__builtin_expect(tap_norm && taint_ready, 0)) {
                     taint_on_img_clear(cb, cmd.h[0], active_cr, &cur_cr);
                 }
                 if (im && cmd.u[1]) {
+                    if (__builtin_expect(tap_norm && tap_frame.deferred_gbuf_cnt > 0u, 0)) tap_flush_deferred_gbuf_img(cb, cmd.h[0], active_cr, &cur_cr);
                     CmdClearColorImage(cb, im, (VkImageLayout)cmd.u[0],
                         reinterpret_cast<const VkClearColorValue*>(cmd.blob.data()), cmd.u[1],
                         reinterpret_cast<const VkImageSubresourceRange*>(cmd.blob.data() + sizeof(VkClearColorValue)));
@@ -1843,6 +2007,7 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
             case SmSecCmd::CLR_DEP: {
                 VkImage im = lookup(imgs, cmd.h[0]);
                 if (im && cmd.u[1]) {
+                    if (__builtin_expect(tap_norm && tap_frame.deferred_gbuf_cnt > 0u, 0)) tap_flush_deferred_gbuf_img(cb, cmd.h[0], active_cr, &cur_cr);
                     CmdClearDepthStencilImage(cb, im, (VkImageLayout)cmd.u[0],
                         reinterpret_cast<const VkClearDepthStencilValue*>(cmd.blob.data()), cmd.u[1],
                         reinterpret_cast<const VkImageSubresourceRange*>(cmd.blob.data() + sizeof(VkClearDepthStencilValue)));
@@ -1853,9 +2018,10 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                 VkImage s = lookup(imgs, cmd.h[0]), d = lookup(imgs, cmd.h[1]);
                 if (asset_tag_active) {
                     auto mit = img_metas.find(cmd.h[1]);
-                    if (mit != img_metas.end()) mit->second.write_ops |= (1u << 2u);
+                    if (mit != img_metas.end()) mark_img_write_ops(cmd.h[1], mit->second, (1u << 2u));
                 }
                 if (s && d && cmd.u[2]) {
+                    if (__builtin_expect(tap_norm && tap_frame.deferred_gbuf_cnt > 0u, 0)) tap_flush_deferred_gbuf_img(cb, cmd.h[1], active_cr, &cur_cr);
                     CmdBlitImage(cb, s, (VkImageLayout)cmd.u[0], d, (VkImageLayout)cmd.u[1], cmd.u[2],
                         reinterpret_cast<const VkImageBlit*>(cmd.blob.data()), (VkFilter)cmd.u[3]);
                 }
@@ -1865,7 +2031,7 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                 VkImage s = lookup(imgs, cmd.h[0]), d = lookup(imgs, cmd.h[1]);
                 if (asset_tag_active) {
                     auto mit = img_metas.find(cmd.h[1]);
-                    if (mit != img_metas.end()) mit->second.write_ops |= (1u << 1u);
+                    if (mit != img_metas.end()) mark_img_write_ops(cmd.h[1], mit->second, (1u << 1u));
                     auto sit = img_content_hash.find(cmd.h[0]);
                     if (sit != img_content_hash.end() && sit->second != 0ull) {
                         const uint32_t sdim = img_content_hash_dim[cmd.h[0]];
@@ -1874,20 +2040,24 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                         uint8_t& ddeg = img_content_hash_degen[cmd.h[1]];
                         if (should_replace_content_hash(ddim, ddeg, sdim, sdeg)) {
                             img_content_hash[cmd.h[1]] = sit->second;
+                            cow_sync_img_hash(cmd.h[1], sit->second);
                             ddim = sdim;
                             ddeg = sdeg;
                         }
                         auto sait = img_asset_id.find(cmd.h[0]);
                         if (sait != img_asset_id.end() && sait->second != 0u && img_asset_id[cmd.h[1]] == 0u) {
                             img_asset_id[cmd.h[1]] = sait->second;
+                            cow_sync_img_asset_id(cmd.h[1], sait->second);
                         }
                         auto stit = img_asset_tag.find(cmd.h[0]);
                         if (stit != img_asset_tag.end() && stit->second.hit && !img_asset_tag[cmd.h[1]].hit) {
                             img_asset_tag[cmd.h[1]] = stit->second;
+                            cow_sync_img_tag(cmd.h[1], stit->second);
                         }
                     }
                 }
                 if (s && d && cmd.u[2] && CmdCopyImage) {
+                    if (__builtin_expect(tap_norm && tap_frame.deferred_gbuf_cnt > 0u, 0)) tap_flush_deferred_gbuf_img(cb, cmd.h[1], active_cr, &cur_cr);
                     CmdCopyImage(cb, s, (VkImageLayout)cmd.u[0], d, (VkImageLayout)cmd.u[1], cmd.u[2],
                         reinterpret_cast<const VkImageCopy*>(cmd.blob.data()));
                 }
@@ -1897,9 +2067,10 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                 VkImage s = lookup(imgs, cmd.h[0]), d = lookup(imgs, cmd.h[1]);
                 if (asset_tag_active) {
                     auto mit = img_metas.find(cmd.h[1]);
-                    if (mit != img_metas.end()) mit->second.write_ops |= (1u << 3u);
+                    if (mit != img_metas.end()) mark_img_write_ops(cmd.h[1], mit->second, (1u << 3u));
                 }
                 if (s && d && cmd.u[2] && CmdResolveImage) {
+                    if (__builtin_expect(tap_norm && tap_frame.deferred_gbuf_cnt > 0u, 0)) tap_flush_deferred_gbuf_img(cb, cmd.h[1], active_cr, &cur_cr);
                     CmdResolveImage(cb, s, (VkImageLayout)cmd.u[0], d, (VkImageLayout)cmd.u[1], cmd.u[2],
                         reinterpret_cast<const VkImageResolve*>(cmd.blob.data()));
                 }
@@ -1920,15 +2091,20 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                         : cb(c), active(a), pEnd(e), pBeg(b), cr(i) { if (active && pEnd) pEnd(cb); }
                     ~CrBarrierGuard() { if (active && pBeg) pBeg(cb, cr); }
                 } _crg(cb, active_cr, CmdEndConditionalRenderingEXT, CmdBeginConditionalRenderingEXT, &cur_cr);
+                const bool chk_def_gbuf = (__builtin_expect(tap_norm && tap_frame.deferred_gbuf_cnt > 0u && !tap_frame.in_rp, 0));
                 if (cmd.u[6] == 1u) {
                     uint32_t mbc = cmd.u[3], bbc = cmd.u[4], ibc = cmd.u[5];
                     size_t need = mbc * sizeof(VkMemoryBarrier) + bbc * sizeof(VkBufferMemoryBarrier) + ibc * sizeof(VkImageMemoryBarrier);
                     if (cmd.blob.size() >= need) {
                         const uint8_t* p = cmd.blob.data();
-                        std::vector<VkMemoryBarrier> mbs(mbc);
+                        auto& mbs = scratch_mb1; mbs.resize(mbc);
                         if (mbc) { std::memcpy(mbs.data(), p, mbc * sizeof(VkMemoryBarrier)); p += mbc * sizeof(VkMemoryBarrier); }
-                        for (auto& m : mbs) m.pNext = nullptr;
-                        std::vector<VkBufferMemoryBarrier> bbs; bbs.reserve(bbc);
+                        bool any_mb_sw = false;
+                        for (auto& m : mbs) {
+                            m.pNext = nullptr;
+                            if (chk_def_gbuf && (m.dstAccessMask & (VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT)) != 0u) any_mb_sw = true;
+                        }
+                        auto& bbs = scratch_bb1; bbs.clear(); if (bbs.capacity() < bbc) bbs.reserve(bbc);
                         for (uint32_t k = 0; k < bbc; ++k) {
                             VkBufferMemoryBarrier b{}; std::memcpy(&b, p, sizeof(b)); p += sizeof(b);
                             b.pNext = nullptr;
@@ -1937,7 +2113,10 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                             b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                             if (b.buffer) bbs.push_back(b);
                         }
-                        std::vector<VkImageMemoryBarrier> ibs; ibs.reserve(ibc);
+                        auto& ibs = scratch_ib1; ibs.clear(); if (ibs.capacity() < ibc) ibs.reserve(ibc);
+                        uint32_t fmask = 0u;
+                        static constexpr VkAccessFlags kDefFlushAcc1 =
+                            VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
                         for (uint32_t k = 0; k < ibc; ++k) {
                             VkImageMemoryBarrier im{}; std::memcpy(&im, p, sizeof(im)); p += sizeof(im);
                             im.pNext = nullptr;
@@ -1946,17 +2125,39 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                             im.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                             im.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                             if (im.image) {
-                                set_img_layout_range(im.image, im.subresourceRange, im.newLayout);
+                                if (chk_def_gbuf &&
+                                    (im.oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+                                     im.newLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+                                     im.newLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL ||
+                                     im.newLayout == VK_IMAGE_LAYOUT_GENERAL ||
+                                     (im.dstAccessMask & kDefFlushAcc1) != 0u)) {
+                                    for (uint32_t di = 0u; di <= SM_REPLAY_TAP_MAX_MRT; ++di) {
+                                        if (tap_frame.deferred_gbuf[di].active && tap_frame.deferred_gbuf[di].img_id == raw_iid) fmask |= (1u << di);
+                                    }
+                                }
                                 if (__builtin_expect(asset_tag_active, 0) &&
                                     im.newLayout == VK_IMAGE_LAYOUT_GENERAL &&
                                     (im.dstAccessMask & VK_ACCESS_SHADER_WRITE_BIT) != 0u) {
                                     auto imit = img_metas.find(raw_iid);
                                     if (imit != img_metas.end() && (imit->second.orig_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0u)
-                                        imit->second.write_ops |= (1u << 5u);
+                                        mark_img_write_ops(raw_iid, imit->second, (1u << 5u));
                                 }
                                 ibs.push_back(im);
                             }
                         }
+                        if (any_mb_sw && tap_frame.deferred_gbuf_cnt > 0u) {
+                            for (uint32_t di = 0u; di <= SM_REPLAY_TAP_MAX_MRT; ++di) {
+                                const auto& dg = tap_frame.deferred_gbuf[di];
+                                if (!dg.active) continue;
+                                auto vit = view_metas.find(dg.req.view_id);
+                                VkImage gim = (vit != view_metas.end()) ? lookup(imgs, vit->second.img_id) : VK_NULL_HANDLE;
+                                if (gim && get_img_layout_subres(gim, vit->second.base_mip, vit->second.base_layer, dg.req.cur_lay) == VK_IMAGE_LAYOUT_GENERAL) {
+                                    fmask |= (1u << di);
+                                }
+                            }
+                        }
+                        if (fmask) tap_flush_deferred_gbuf_mask(cb, fmask, false, nullptr);
+                        for (const auto& im : ibs) set_img_layout_range(im.image, im.subresourceRange, im.newLayout);
                         CmdPipelineBarrier(cb, (VkPipelineStageFlags)cmd.u[0], (VkPipelineStageFlags)cmd.u[1],
                                            (VkDependencyFlags)cmd.u[2],
                                            (uint32_t)mbs.size(), mbs.empty() ? nullptr : mbs.data(),
@@ -1969,10 +2170,16 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                     size_t need = mbc * sizeof(VkMemoryBarrier2) + bbc * sizeof(VkBufferMemoryBarrier2) + ibc * sizeof(VkImageMemoryBarrier2);
                     if (cmd.blob.size() >= need) {
                         const uint8_t* p = cmd.blob.data();
-                        std::vector<VkMemoryBarrier2> mbs(mbc);
+                        auto& mbs = scratch_mb2; mbs.resize(mbc);
                         if (mbc) { std::memcpy(mbs.data(), p, mbc * sizeof(VkMemoryBarrier2)); p += mbc * sizeof(VkMemoryBarrier2); }
-                        for (auto& m : mbs) m.pNext = nullptr;
-                        std::vector<VkBufferMemoryBarrier2> bbs; bbs.reserve(bbc);
+                        bool any_mb_sw = false;
+                        static constexpr VkAccessFlags2 kDefFlushMb2 =
+                            VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+                        for (auto& m : mbs) {
+                            m.pNext = nullptr;
+                            if (chk_def_gbuf && (m.dstAccessMask & kDefFlushMb2) != 0ull) any_mb_sw = true;
+                        }
+                        auto& bbs = scratch_bb2; bbs.clear(); if (bbs.capacity() < bbc) bbs.reserve(bbc);
                         for (uint32_t k = 0; k < bbc; ++k) {
                             VkBufferMemoryBarrier2 b{}; std::memcpy(&b, p, sizeof(b)); p += sizeof(b);
                             b.pNext = nullptr;
@@ -1981,7 +2188,11 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                             b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                             if (b.buffer) bbs.push_back(b);
                         }
-                        std::vector<VkImageMemoryBarrier2> ibs; ibs.reserve(ibc);
+                        auto& ibs = scratch_ib2; ibs.clear(); if (ibs.capacity() < ibc) ibs.reserve(ibc);
+                        uint32_t fmask = 0u;
+                        static constexpr VkAccessFlags2 kDefFlushAcc2 =
+                            VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                            VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_HOST_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
                         for (uint32_t k = 0; k < ibc; ++k) {
                             VkImageMemoryBarrier2 im{}; std::memcpy(&im, p, sizeof(im)); p += sizeof(im);
                             im.pNext = nullptr;
@@ -1990,17 +2201,39 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                             im.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                             im.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                             if (im.image) {
-                                set_img_layout_range(im.image, im.subresourceRange, im.newLayout);
+                                if (chk_def_gbuf &&
+                                    (im.oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+                                     im.newLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+                                     im.newLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL ||
+                                     im.newLayout == VK_IMAGE_LAYOUT_GENERAL ||
+                                     (im.dstAccessMask & kDefFlushAcc2) != 0ull)) {
+                                    for (uint32_t di = 0u; di <= SM_REPLAY_TAP_MAX_MRT; ++di) {
+                                        if (tap_frame.deferred_gbuf[di].active && tap_frame.deferred_gbuf[di].img_id == raw_iid) fmask |= (1u << di);
+                                    }
+                                }
                                 if (__builtin_expect(asset_tag_active, 0) &&
                                     im.newLayout == VK_IMAGE_LAYOUT_GENERAL &&
                                     (im.dstAccessMask & (VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)) != 0ull) {
                                     auto imit = img_metas.find(raw_iid);
                                     if (imit != img_metas.end() && (imit->second.orig_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0u)
-                                        imit->second.write_ops |= (1u << 5u);
+                                        mark_img_write_ops(raw_iid, imit->second, (1u << 5u));
                                 }
                                 ibs.push_back(im);
                             }
                         }
+                        if (any_mb_sw && tap_frame.deferred_gbuf_cnt > 0u) {
+                            for (uint32_t di = 0u; di <= SM_REPLAY_TAP_MAX_MRT; ++di) {
+                                const auto& dg = tap_frame.deferred_gbuf[di];
+                                if (!dg.active) continue;
+                                auto vit = view_metas.find(dg.req.view_id);
+                                VkImage gim = (vit != view_metas.end()) ? lookup(imgs, vit->second.img_id) : VK_NULL_HANDLE;
+                                if (gim && get_img_layout_subres(gim, vit->second.base_mip, vit->second.base_layer, dg.req.cur_lay) == VK_IMAGE_LAYOUT_GENERAL) {
+                                    fmask |= (1u << di);
+                                }
+                            }
+                        }
+                        if (fmask) tap_flush_deferred_gbuf_mask(cb, fmask, false, nullptr);
+                        for (const auto& im : ibs) set_img_layout_range(im.image, im.subresourceRange, im.newLayout);
                         if (CmdPipelineBarrier2 && has_sync2) {
                             VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
                             di.dependencyFlags = (VkDependencyFlags)cmd.u[2];
@@ -2050,8 +2283,7 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                                 auto pit = tap_frame.ds_snaps.find(prev_id);
                                 if (pit != tap_frame.ds_snaps.end()) tap_frame.ds_snaps[push_snap_id] = pit->second;
                             } else {
-                                auto pit = ds_img_views.find(prev_id);
-                                if (pit != ds_img_views.end()) tap_frame.ds_snaps[push_snap_id] = pit->second;
+                                if (const CowDsBindings* pit = ds_img_views.find(prev_id)) tap_frame.ds_snaps[push_snap_id] = *pit;
                             }
                         }
                         tap_frame.cur_bound_ds[cmd.u[1]] = push_snap_id;
@@ -2099,10 +2331,7 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                                 uint64_t r_smp = (uint64_t)(uintptr_t)iis[k][j].sampler;
                                 uint64_t r_iv  = (uint64_t)(uintptr_t)iis[k][j].imageView;
                                 if (track_push_img && push_snap_id && ws[k].descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER) {
-                                    auto& pv = tap_frame.ds_snaps[push_snap_id][ws[k].dstBinding];
-                                    const size_t idx_p = (size_t)ws[k].dstArrayElement + j;
-                                    if (pv.size() <= idx_p) pv.resize(idx_p + 1u, 0ull);
-                                    pv[idx_p] = r_iv;
+                                    tap_frame.ds_snaps[push_snap_id].get_or_add(ws[k].dstBinding).set((size_t)ws[k].dstArrayElement + j, r_iv);
                                 }
                                 VkSampler smp = r_smp ? lookup(samps, r_smp) : VK_NULL_HANDLE;
                                 VkImageView iv = r_iv ? lookup(views, r_iv) : VK_NULL_HANDLE;
@@ -2453,6 +2682,14 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
 #endif
             default: break;
         }
+    }
+    if (__builtin_expect(track_cb_span, 0)) {
+        const uint64_t skey = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&bin)) ^
+                              (static_cast<uint64_t>(span_first_rp) * 0x9e3779b97f4a7c15ull);
+        tap_frame.cb_spans[skey] = TapCbSpan{
+            span_first_rp, tap_frame.next_rp_idx, tap_frame.next_draw_id,
+            span_susp_in, (ended_suspended || tap_frame.in_rp), span_has_buf_se
+        };
     }
     EndCommandBuffer(cb);
     prof_cb_rec_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rt0).count();

@@ -57,6 +57,7 @@ VkBuffer VkReplayEngine::ensure_mem_alias_buf(uint64_t mid) {
 
 void VkReplayEngine::apply_host_mem_write(uint64_t mid, uint64_t off, const uint8_t* src, size_t len) {
     if (len == 0) return;
+    if (__builtin_expect(pending_ind_ib_epochs > 0u, 0)) flush_pending_ind_ib_for_mem(mid);
     res_versions.on_mem_write(mid);
     auto pit = mapped_ptrs.find(mid);
     if (pit == mapped_ptrs.end()) return;

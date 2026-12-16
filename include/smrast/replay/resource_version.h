@@ -32,6 +32,8 @@ public:
         global_epoch_ = 1ull;
     }
 
+    uint64_t buf_mem_id(uint64_t buf_id) const noexcept { auto it = buf_bind_.find(buf_id); return it != buf_bind_.end() ? it->second.first : 0ull; }
+
     // --- VkDeviceMemory ---
     uint32_t on_alloc_mem(uint64_t mem_id) {
         uint32_t g = ++mem_gen_[mem_id];

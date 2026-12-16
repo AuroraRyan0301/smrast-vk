@@ -8,6 +8,9 @@ bool VkReplayEngine::init_asset_index() {
     smas02_index.close();
     img_asset_id.clear();
     img_asset_tag.clear();
+    ds_img_views.clear();
+    cow_view_to_img.clear();
+    cow_img_rec.clear();
     stat_asset_ambiguous = 0;
     asset_tag_active = false;
     if (!tap_cfg.asset_index_path.empty()) {
@@ -187,7 +190,7 @@ void VkReplayEngine::tag_copy_buf_to_img_assets(uint64_t src_buf_id, uint64_t ds
     if (!asset_tag_active || !regs || reg_cnt == 0u) return;
     auto imit = img_metas.find(dst_img_id);
     if (imit == img_metas.end()) return;
-    imit->second.write_ops |= (1u << 0u);
+    mark_img_write_ops(dst_img_id, imit->second, (1u << 0u));
     uint32_t bw = 0u, bh = 0u, bbytes = 0u;
     if (!sm_asset_vk_format_block_info((uint32_t)imit->second.fmt, bw, bh, bbytes)) {
         imit->second.last_fail_reason = 1u;
@@ -216,6 +219,7 @@ void VkReplayEngine::tag_copy_buf_to_img_assets(uint64_t src_buf_id, uint64_t ds
         uint8_t& old_degen = img_content_hash_degen[dst_img_id];
         if (should_replace_content_hash(old_dim, old_degen, dim, degen)) {
             img_content_hash[dst_img_id] = h;
+            cow_sync_img_hash(dst_img_id, h);
             old_dim = dim;
             old_degen = degen;
         }
@@ -225,8 +229,12 @@ void VkReplayEngine::tag_copy_buf_to_img_assets(uint64_t src_buf_id, uint64_t ds
             auto& cur_tag = img_asset_tag[dst_img_id];
             if (!cur_tag.hit || (cur_tag.unique_asset_id == 0u && tag.unique_asset_id != 0u)) {
                 cur_tag = tag;
+                cow_sync_img_tag(dst_img_id, tag);
             }
-            if (aid != 0u && img_asset_id[dst_img_id] == 0u) img_asset_id[dst_img_id] = aid;
+            if (aid != 0u && img_asset_id[dst_img_id] == 0u) {
+                img_asset_id[dst_img_id] = aid;
+                cow_sync_img_asset_id(dst_img_id, aid);
+            }
             stat_asset_tex_hits++;
         }
         if (!tap_cfg.dump_asset_catalog_path.empty() && asset_upload_log.size() < 200000u) {

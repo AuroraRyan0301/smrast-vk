@@ -85,7 +85,7 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                 scratch_bis.resize(ref_off + dc);
                 std::vector<SmDsBufBinding>* db_vec = nullptr;
                 const bool sync_taint_b = (taint_ready && dsid && taint_bound_ds_ids.count(dsid) != 0u);
-                if (asset_tag_active && dsid && dc > 0u) {
+                if (asset_tag_active && (!asset_index.empty() || smas02_index.is_open()) && dsid && dc > 0u) {
                     db_vec = &ds_bufs[dsid][b];
                     if (db_vec->size() < (size_t)ae + dc) db_vec->resize((size_t)ae + dc);
                 }
@@ -106,17 +106,16 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
             } else if (kind == 2) {
                 ref_off = scratch_iis.size();
                 scratch_iis.resize(ref_off + dc);
-                std::vector<uint64_t>* ds_vec = nullptr;
+                CowPagedU64* ds_arr = nullptr;
                 const bool sync_taint_i = (taint_ready && dsid && w.descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER && taint_bound_ds_ids.count(dsid) != 0u);
                 if (asset_tag_active && dsid && w.descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER && dc > 0u) {
                     tap_snapshot_ds_before_mutate(dsid);
-                    ds_vec = &ds_img_views[dsid][b];
-                    if (ds_vec->size() < (size_t)ae + dc) ds_vec->resize((size_t)ae + dc, 0ull);
+                    ds_arr = &ds_img_views.get_or_emplace(dsid).get_or_add(b);
                 }
                 for (uint32_t k = 0; k < dc; ++k) {
                     uint64_t r_s = c.u64(), r_v = c.u64();
-                    if (ds_vec) {
-                        (*ds_vec)[(size_t)ae + k] = r_v;
+                    if (ds_arr) {
+                        ds_arr->set((size_t)ae + k, r_v);
                         if (sync_taint_i) taint_sync_img_slot(ae + k, r_v);
                     }
                     VkSampler ls = r_s ? lookup(samps, r_s) : VK_NULL_HANDLE;
@@ -132,7 +131,7 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                                 (w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
                                  ((imit->second.orig_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0u &&
                                   (imit->second.write_ops & 1u) == 0u))) {
-                                imit->second.write_ops |= (1u << 5u);
+                                mark_img_write_ops(v2i->second, imit->second, (1u << 5u));
                             }
                         }
                     }
@@ -299,12 +298,9 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                 last_cd_added_full = true;
             }
             if (asset_tag_active && cp.descriptorCount > 0u) {
-                auto sit = ds_img_views.find(src_id);
-                if (sit != ds_img_views.end()) {
-                    auto sbit = sit->second.find(cp.srcBinding);
-                    if (sbit != sit->second.end()) {
-                        const auto& sv = sbit->second;
-                        // Copy source slice before mutating ds_img_views (avoids rehash/self-alias UB)
+                if (const CowDsBindings* sb = ds_img_views.find(src_id)) {
+                    if (const CowPagedU64* sv = sb->find(cp.srcBinding)) {
+                        // Copy source slice before mutating ds_img_views (avoids self-alias UB)
                         uint64_t small_buf[16];
                         std::vector<uint64_t> big_buf;
                         uint64_t* tmp = small_buf;
@@ -313,14 +309,10 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                             tmp = big_buf.data();
                         }
                         for (uint32_t k = 0; k < cp.descriptorCount; ++k) {
-                            const size_t si = (size_t)cp.srcArrayElement + k;
-                            tmp[k] = (si < sv.size()) ? sv[si] : 0ull;
+                            tmp[k] = sv->get((size_t)cp.srcArrayElement + k);
                         }
                         tap_snapshot_ds_before_mutate(dst_id);
-                        auto& dv = ds_img_views[dst_id][cp.dstBinding];
-                        const size_t need = (size_t)cp.dstArrayElement + cp.descriptorCount;
-                        if (dv.size() < need) dv.resize(need, 0ull);
-                        std::memcpy(dv.data() + cp.dstArrayElement, tmp, (size_t)cp.descriptorCount * sizeof(uint64_t));
+                        ds_img_views.get_or_emplace(dst_id).get_or_add(cp.dstBinding).set_range(cp.dstArrayElement, tmp, cp.descriptorCount);
                         if (taint_ready && taint_bound_ds_ids.count(dst_id) != 0u) {
                             for (uint32_t k = 0; k < cp.descriptorCount; ++k) {
                                 taint_sync_img_slot(cp.dstArrayElement + k, tmp[k]);
@@ -328,7 +320,7 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                         }
                     }
                 }
-                auto bsit = ds_bufs.find(src_id);
+                auto bsit = (!ds_bufs.empty()) ? ds_bufs.find(src_id) : ds_bufs.end();
                 if (bsit != ds_bufs.end()) {
                     auto bsbit = bsit->second.find(cp.srcBinding);
                     if (bsbit != bsit->second.end()) {
@@ -576,6 +568,7 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
             const bool is_xor = ((flags & SMCL_UPLOAD_FLAG_XOR) != 0u);
             if (is_xor) stat_xor_ops += total_spans;
             auto apply_span_to_shadow = [&](uint64_t mid, uint64_t off, const uint8_t* src, uint32_t len, uint8_t* opt_dst) -> const uint8_t* {
+                if (__builtin_expect(pending_ind_ib_epochs > 0u, 0)) flush_pending_ind_ib_for_mem(mid);
                 res_versions.on_mem_write(mid);
                 auto& sh = mem_shadows[mid];
                 const size_t need = (size_t)(off + len);
