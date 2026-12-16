@@ -13,10 +13,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install SPIR-V Validation Tools
+      - name: Install Vulkan Headers & SPIR-V Validation Tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends glslang-tools spirv-tools
+          sudo apt-get install -y --no-install-recommends libvulkan-dev libzstd1 glslang-tools spirv-tools
 
       - name: Run GPU-Free Unit Tests (Release + spirv-val)
         run: make test-unit
@@ -61,7 +61,9 @@ jobs:
             libxcb1-dev \
             libxcb-shm0-dev \
             libx11-dev \
-            libxext-dev
+            libxext-dev \
+            libzstd1 \
+            spirv-tools
 
       - name: Build Core ICD, Optional Tools & Benchmarks
         run: make -j$(nproc) all
