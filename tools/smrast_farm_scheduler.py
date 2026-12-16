@@ -14,12 +14,17 @@ Features:
 import argparse
 import hashlib
 import json
+import os
 import secrets
+import socket
 import sqlite3
+import subprocess
 import sys
+import tempfile
+import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 SCHEMA_SQL = """
@@ -368,6 +373,213 @@ class FarmScheduler:
         }
 
 
+def parse_gpu_specs(spec_str: str) -> List[Tuple[int, int]]:
+    """Parse heterogeneous GPU worker spec like '0:2,1' -> [(0,0), (0,1), (1,0)]."""
+    slots: List[Tuple[int, int]] = []
+    for raw in spec_str.split(","):
+        tok = raw.strip()
+        if not tok:
+            continue
+        if ":" in tok:
+            g_s, c_s = tok.split(":", 1)
+            gpu_idx = int(g_s.strip())
+            cnt = int(c_s.strip())
+        else:
+            gpu_idx = int(tok)
+            cnt = 1
+        if gpu_idx < 0 or cnt <= 0:
+            raise ValueError(f"invalid --gpus token '{tok}'")
+        for si in range(cnt):
+            slots.append((gpu_idx, si))
+    if not slots:
+        raise ValueError("--gpus must specify at least one GPU slot")
+    return slots
+
+
+def _compute_shard_manifest_sha256(mfr_path: Path, tap_dir: Path, render_dir: Path) -> str:
+    h = hashlib.sha256()
+    if mfr_path.exists():
+        h.update(b"mfr:")
+        h.update(mfr_path.read_bytes())
+    for label, d in ((b"tap:", tap_dir), (b"render:", render_dir)):
+        if d.is_dir():
+            for p in sorted(d.rglob("*")):
+                if p.is_file():
+                    rel = p.relative_to(d).as_posix().encode("utf-8")
+                    h.update(label + rel + f":{p.stat().st_size}\n".encode("ascii"))
+    return h.hexdigest()
+
+
+def run_farm_workers(
+    db_path: str,
+    backend_fp: str,
+    gpu_slots: List[Tuple[int, int]],
+    replay_bin: str,
+    trace_dir: str,
+    icd_path: str,
+    out_dir: str,
+    pcache_path: str = "",
+    replay_workers: int = 0,
+    mem_budget_mb: int = 0,
+    lease_sec: float = 120.0,
+    heartbeat_sec: float = 15.0,
+    extra_args: Optional[List[str]] = None,
+    worker_prefix: str = "",
+    max_consecutive_fails: int = 3,
+    poll_sleep_sec: float = 0.5,
+) -> Dict[str, Any]:
+    """Dynamic work-stealing GOP shard executor (Cycles WorkBalancer style over SQLite WAL leases)."""
+    prefix = worker_prefix or socket.gethostname()
+    extra = list(extra_args or [])
+    out_root = Path(out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    # Divide host affinity CPUs evenly across co-scheduled slots when replay_workers == 0.
+    eff_replay_workers = replay_workers
+    if eff_replay_workers <= 0:
+        try:
+            avail_cpus = len(os.sched_getaffinity(0))
+        except Exception:
+            avail_cpus = os.cpu_count() or 1
+        eff_replay_workers = max(1, avail_cpus // max(1, len(gpu_slots)))
+
+    worker_stats: Dict[str, Dict[str, Any]] = {}
+    stats_lock = threading.Lock()
+    t_wall0 = time.monotonic()
+
+    def worker_main(gpu_idx: int, slot_idx: int) -> None:
+        wid = f"{prefix}-gpu{gpu_idx}-s{slot_idx}"
+        wstat = {"worker_id": wid, "gpu": gpu_idx, "slot": slot_idx, "completed": 0, "failed": 0, "frames": 0, "elapsed_ms": 0.0}
+        consec_fail = 0
+        sched = FarmScheduler(db_path)
+        try:
+            while consec_fail < max(1, max_consecutive_fails):
+                shard = sched.claim_shard(wid, backend_fp, lease_sec=lease_sec)
+                if shard is None:
+                    row = sched.conn.execute(
+                        "SELECT COUNT(*) AS c FROM shards WHERE backend_fp = ? AND state IN ('PENDING','LEASED')",
+                        (backend_fp,),
+                    ).fetchone()
+                    if row is None or int(row["c"]) == 0:
+                        break
+                    time.sleep(poll_sleep_sec)
+                    continue
+
+                sk = str(shard["shard_key"])
+                f0 = int(shard["frame_start"])
+                f1 = int(shard["frame_end"])
+                epoch = int(shard["lease_epoch"])
+                token = str(shard["lease_token"])
+                shard_dir = out_root / f"shard_{f0:06d}_{f1:06d}_{sk[:8]}"
+                render_dir = shard_dir / "render"
+                tap_dir = shard_dir / "tap"
+                mfr_path = shard_dir / "mfr.json"
+                render_dir.mkdir(parents=True, exist_ok=True)
+                tap_dir.mkdir(parents=True, exist_ok=True)
+
+                cmd = [
+                    replay_bin,
+                    trace_dir,
+                    "--render", str(render_dir),
+                    "--icd", icd_path,
+                    "--gpu", str(gpu_idx),
+                    "--dump-from", str(f0),
+                    "--max-frames", str(f1),
+                    "--bench-range", f"{f0}-{f1}",
+                    "--mfr-json", str(mfr_path),
+                    "--workers", str(eff_replay_workers),
+                ]
+                if mem_budget_mb > 0:
+                    cmd.extend(["--mem-budget-mb", str(mem_budget_mb)])
+                if pcache_path:
+                    cmd.extend(["--pcache", pcache_path])
+                for a in extra:
+                    cmd.append(str(tap_dir) if a == "__TAP_DIR__" else a)
+
+                stop_hb = threading.Event()
+                hb_interval = max(0.05, min(heartbeat_sec, lease_sec * 0.4))
+
+                def hb_loop() -> None:
+                    hb_sched = FarmScheduler(db_path)
+                    try:
+                        while not stop_hb.wait(hb_interval):
+                            hb_sched.heartbeat_shard(sk, wid, epoch, token, extend_sec=lease_sec)
+                    finally:
+                        hb_sched.close()
+
+                hb_th = threading.Thread(target=hb_loop, daemon=True)
+                hb_th.start()
+                st0 = time.monotonic()
+                rc = -1
+                out_tail = ""
+                try:
+                    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                    stdout_txt, _ = proc.communicate()
+                    rc = int(proc.returncode or 0)
+                    out_tail = (stdout_txt or "")[-2000:]
+                except Exception as exc:
+                    out_tail = f"spawn_error: {exc}"
+                finally:
+                    stop_hb.set()
+                    hb_th.join(timeout=5.0)
+                elapsed_ms = (time.monotonic() - st0) * 1000.0
+
+                mfr: Dict[str, Any] = {}
+                if mfr_path.exists():
+                    try:
+                        mfr = json.loads(mfr_path.read_text(encoding="utf-8"))
+                    except Exception:
+                        mfr = {}
+                writer_errs = int((mfr.get("writer") or {}).get("error_count") or 0)
+                submit_fails = int((mfr.get("stats") or {}).get("submit_fail") or 0)
+                ok = (rc == 0 and writer_errs == 0 and submit_fails == 0)
+
+                if ok:
+                    digest = _compute_shard_manifest_sha256(mfr_path, tap_dir, render_dir)
+                    peak_cpu = int(mfr.get("rss_kib") or 0) * 1024
+                    peak_vram = int(mfr.get("vram_bytes") or 0)
+                    sched.complete_shard(sk, wid, digest, elapsed_ms, peak_cpu, peak_vram, epoch, token)
+                    nf = max(1, f1 - f0 + 1)
+                    wstat["completed"] += 1
+                    wstat["frames"] += nf
+                    wstat["elapsed_ms"] += elapsed_ms
+                    consec_fail = 0
+                else:
+                    fatal = ("VK_ERROR_DEVICE_LOST" in out_tail)
+                    err_code = "VK_ERROR_DEVICE_LOST" if fatal else f"rc={rc}:werr={writer_errs}:sfail={submit_fails}"
+                    sched.fail_shard(sk, wid, err_code, fatal_device_lost=fatal, lease_epoch=epoch, lease_token=token)
+                    wstat["failed"] += 1
+                    consec_fail += 1
+        finally:
+            sched.close()
+        wstat["elapsed_ms"] = round(wstat["elapsed_ms"], 3)
+        wstat["avg_fps"] = round((wstat["frames"] * 1000.0 / wstat["elapsed_ms"]) if wstat["elapsed_ms"] > 0 else 0.0, 3)
+        with stats_lock:
+            worker_stats[wid] = wstat
+
+    threads = [threading.Thread(target=worker_main, args=(g, si)) for (g, si) in gpu_slots]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+
+    wall_s = max(1e-6, time.monotonic() - t_wall0)
+    total_frames = sum(w["frames"] for w in worker_stats.values())
+    sched = FarmScheduler(db_path)
+    try:
+        rep = sched.telemetry_report()
+    finally:
+        sched.close()
+    return {
+        "wall_s": round(wall_s, 3),
+        "total_frames": total_frames,
+        "aggregate_fps": round(total_frames / wall_s, 3),
+        "replay_workers_per_slot": eff_replay_workers,
+        "workers": [worker_stats[k] for k in sorted(worker_stats.keys())],
+        "telemetry": rep,
+    }
+
+
 def run_self_test() -> int:
     import tempfile
 
@@ -425,6 +637,48 @@ def run_self_test() -> int:
         assert rep["state_counts"]["QUARANTINED"] == 1
         assert rep["quarantined_shards"][0]["first_error"] == "VK_ERROR_DEVICE_LOST"
         sched.close()
+        assert parse_gpu_specs("0:2,1") == [(0, 0), (0, 1), (1, 0)]
+        # End-to-end heterogeneous run_farm_workers smoke with mock replay executable
+        db2 = str(Path(td) / "farm_run.db")
+        s2 = FarmScheduler(db2)
+        s2.enqueue_gop_shards("td2", "ck2", total_frames=40, gop_size=10, backend_fp="fp2", first_frame_id=1, max_attempts=2)
+        s2.close()
+        mock_bin = Path(td) / "mock_replay.py"
+        marker = Path(td) / "flaky_once"
+        mock_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys, time\n"
+            "args = sys.argv[1:]\n"
+            "gpu = args[args.index('--gpu')+1]\n"
+            "mfr = pathlib.Path(args[args.index('--mfr-json')+1])\n"
+            "br = args[args.index('--bench-range')+1]\n"
+            "time.sleep(0.01 if gpu == '0' else 0.06)\n"
+            f"mk = pathlib.Path({str(marker)!r})\n"
+            "if br == '21-30' and not mk.exists():\n"
+            "    mk.write_text('1')\n"
+            "    sys.exit(9)\n"
+            "if br == '31-40':\n"
+            "    print('VK_ERROR_DEVICE_LOST')\n"
+            "    sys.exit(1)\n"
+            "mfr.write_text(json.dumps({'rss_kib': 1234, 'writer': {'error_count': 0}, 'stats': {'submit_fail': 0}}))\n",
+            encoding="utf-8",
+        )
+        mock_bin.chmod(0o755)
+        summary = run_farm_workers(
+            db_path=db2,
+            backend_fp="fp2",
+            gpu_slots=[(0, 0), (1, 0)],
+            replay_bin=str(mock_bin),
+            trace_dir=td,
+            icd_path="/dev/null",
+            out_dir=str(Path(td) / "out"),
+            replay_workers=1,
+            lease_sec=10.0,
+            heartbeat_sec=1.0,
+            poll_sleep_sec=0.05,
+        )
+        assert summary["telemetry"]["state_counts"]["COMPLETED"] == 3, summary
+        assert summary["telemetry"]["state_counts"]["QUARANTINED"] == 1, summary
         print("[smrast_farm_scheduler] self-test PASS:", json.dumps(rep, sort_keys=True))
     return 0
 
@@ -441,6 +695,19 @@ def main() -> int:
     ap.add_argument("--first-frame-id", type=int, default=1)
     ap.add_argument("--gop-size", type=int, default=32)
     ap.add_argument("--backend-fp", default="default")
+    ap.add_argument("--run-workers", action="store_true", help="Spawn dynamic work-stealing replay workers")
+    ap.add_argument("--gpus", default="", help="GPU slot spec, e.g. '0:2,1:1'")
+    ap.add_argument("--replay-bin", default="./build/smrast_replay")
+    ap.add_argument("--trace", default="")
+    ap.add_argument("--icd", default="/usr/lib/x86_64-linux-gnu/libGLX_nvidia.so.0")
+    ap.add_argument("--pcache", default="")
+    ap.add_argument("--out-dir", default="")
+    ap.add_argument("--replay-workers", type=int, default=0)
+    ap.add_argument("--mem-budget-mb", type=int, default=0)
+    ap.add_argument("--lease-sec", type=float, default=120.0)
+    ap.add_argument("--heartbeat-sec", type=float, default=15.0)
+    ap.add_argument("--extra-arg", action="append", default=[])
+    ap.add_argument("--json-out", default="")
     args = ap.parse_args()
 
     if args.self_test:
@@ -460,6 +727,30 @@ def main() -> int:
                 first_frame_id=args.first_frame_id,
             )
             print(f"[smrast_farm_scheduler] enqueued={n}")
+        if args.run_workers:
+            if not args.gpus or not args.trace or not args.out_dir:
+                print("ERROR: --run-workers requires --gpus, --trace, and --out-dir", file=sys.stderr)
+                return 2
+            sched.close()
+            summary = run_farm_workers(
+                db_path=args.db,
+                backend_fp=args.backend_fp,
+                gpu_slots=parse_gpu_specs(args.gpus),
+                replay_bin=args.replay_bin,
+                trace_dir=args.trace,
+                icd_path=args.icd,
+                out_dir=args.out_dir,
+                pcache_path=args.pcache,
+                replay_workers=args.replay_workers,
+                mem_budget_mb=args.mem_budget_mb,
+                lease_sec=args.lease_sec,
+                heartbeat_sec=args.heartbeat_sec,
+                extra_args=args.extra_arg,
+            )
+            if args.json_out:
+                Path(args.json_out).write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
+            print(json.dumps(summary, indent=2, sort_keys=True))
+            return 0 if summary["telemetry"]["state_counts"].get("QUARANTINED", 0) == 0 else 1
         if args.report:
             print(json.dumps(sched.telemetry_report(), indent=2, sort_keys=True))
     finally:

@@ -8,6 +8,8 @@ Modes:
   --mode l3       Run single replay binary on a real trace & evaluate structural perf gates
   --mode compare  Interleaved A-B-B-A paired Before-vs-After GPU benchmark with
                   Paired Bootstrap 95% CI (PASS / FAIL / INCONCLUSIVE) + structural gates
+  --mode baseline-record  Record keyed (device_uuid|driver|icd_kind|trace|profile|bench_range) baseline JSON
+  --mode baseline-check   Verify replay against keyed baseline (PASS/FAIL/INCONCLUSIVE on bursts)
   --self-test     Deterministic unit verification of bootstrap CI & fail-closed gates
 """
 from __future__ import annotations
@@ -293,6 +295,105 @@ def run_replay_once(
     return proc.returncode, mfr, wall_s, (proc.stdout + "\n" + proc.stderr)[-4000:]
 
 
+def make_baseline_key(mfr: Dict[str, Any], trace_name: str, profile_tag: str = "default", bench_range: Any = "") -> str:
+    dev_uuid = str(mfr.get("device_uuid") or "unknown")
+    drv = str(mfr.get("driver_version_str") or mfr.get("driver_version") or "unknown")
+    icd_kind = str(mfr.get("icd_kind") or ("sw" if "smrast" in str(mfr.get("gpu", "")).lower() else "hw"))
+    raw_br = mfr.get("bench_range") if mfr.get("bench_range") else bench_range
+    if isinstance(raw_br, (list, tuple)) and len(raw_br) == 2:
+        br_s = f"{raw_br[0]}-{raw_br[1]}"
+    elif raw_br:
+        br_s = str(raw_br)
+    else:
+        br_s = "default"
+    return f"{dev_uuid}|{drv}|{icd_kind}|{trace_name}|{profile_tag}|{br_s}"
+
+
+def extract_gpu_wait_per_frame_ms(mfr: Dict[str, Any]) -> float:
+    if "gpu_wait_per_frame_ms" in mfr and mfr["gpu_wait_per_frame_ms"] is not None:
+        return float(mfr["gpu_wait_per_frame_ms"])
+    prof = mfr.get("prof") or {}
+    gw = float(prof.get("gpu_wait_ms") or 0.0)
+    nf = max(1, int(mfr.get("bench_count") or len(mfr.get("frame_times_ms") or []) or 1))
+    return gw / nf
+
+
+def detect_burst_interference(
+    mfr: Dict[str, Any],
+    baseline_entry: Optional[Dict[str, Any]] = None,
+) -> List[str]:
+    reasons: List[str] = []
+    med = float(mfr.get("median_ms") or 0.0)
+    p95 = float(mfr.get("p95_ms") or 0.0)
+    base_ratio = 1.0
+    if baseline_entry is not None:
+        b_med = float(baseline_entry.get("median_ms") or 0.0)
+        b_p95 = float(baseline_entry.get("p95_ms") or 0.0)
+        if b_med > 0.0 and b_p95 > 0.0:
+            base_ratio = max(1.0, b_p95 / b_med)
+    ratio_thresh = max(1.8, base_ratio * 1.5)
+    if med > 0.0 and (p95 / med) > ratio_thresh and (p95 - med) > 5.0:
+        reasons.append(f"p95/median={p95 / med:.2f} > {ratio_thresh:.2f} (p95={p95:.2f}ms med={med:.2f}ms)")
+    gw_pf = extract_gpu_wait_per_frame_ms(mfr)
+    if baseline_entry is not None:
+        b_gw = float(baseline_entry.get("gpu_wait_per_frame_ms") or 0.0)
+        if gw_pf > max(b_gw * 2.0, b_gw + 5.0):
+            reasons.append(f"gpu_wait/f spike {gw_pf:.2f}ms vs baseline {b_gw:.2f}ms")
+    return reasons
+
+
+def evaluate_baseline_check(
+    mfr: Dict[str, Any],
+    entry: Dict[str, Any],
+    max_regression_pct: float = 5.0,
+    max_rss_regression_pct: float = 15.0,
+) -> Dict[str, Any]:
+    checks: List[Dict[str, Any]] = []
+    timing_regressed = False
+    rss_regressed = False
+
+    def cmp_metric(name: str, cur_v: float, base_v: float, limit_pct: float, is_timing: bool) -> None:
+        nonlocal timing_regressed, rss_regressed
+        if base_v <= 0.0 or cur_v <= 0.0:
+            checks.append({"metric": name, "baseline": base_v, "current": cur_v, "delta_pct": 0.0, "passed": True, "skipped": True})
+            return
+        delta_pct = (cur_v / base_v - 1.0) * 100.0
+        ok = delta_pct <= limit_pct
+        if not ok:
+            if is_timing:
+                timing_regressed = True
+            else:
+                rss_regressed = True
+        checks.append({
+            "metric": name,
+            "baseline": round(base_v, 4),
+            "current": round(cur_v, 4),
+            "delta_pct": round(delta_pct, 2),
+            "limit_pct": limit_pct,
+            "passed": ok,
+        })
+
+    cmp_metric("median_ms", float(mfr.get("median_ms") or 0.0), float(entry.get("median_ms") or 0.0), max_regression_pct, True)
+    cmp_metric("full_export_median_ms", float(mfr.get("full_export_median_ms") or 0.0), float(entry.get("full_export_median_ms") or 0.0), max_regression_pct, True)
+    cmp_metric("rss_kib", float(mfr.get("rss_kib") or 0.0), float(entry.get("rss_kib") or 0.0), max_rss_regression_pct, False)
+
+    burst_reasons = detect_burst_interference(mfr, entry)
+    if burst_reasons and timing_regressed and not rss_regressed:
+        verdict = "INCONCLUSIVE"
+    elif timing_regressed or rss_regressed:
+        verdict = "FAIL"
+    else:
+        verdict = "PASS"
+
+    return {
+        "verdict": verdict,
+        "checks": checks,
+        "gpu_wait_per_frame_ms": round(extract_gpu_wait_per_frame_ms(mfr), 4),
+        "baseline_gpu_wait_per_frame_ms": round(float(entry.get("gpu_wait_per_frame_ms") or 0.0), 4),
+        "burst_interference": burst_reasons,
+    }
+
+
 def run_self_test() -> int:
     # 1. Identical distributions -> PASS
     b = [10.0, 10.1, 9.9, 10.0, 10.2, 9.8, 10.0, 10.1]
@@ -329,14 +430,38 @@ def run_self_test() -> int:
     assert gates["S05"] is False
     assert gates["S06"] is False
     assert gates["S07"] is False
-    print("[smrast_perf_bench --self-test] ALL PASSED (Paired Bootstrap CI + Fail-Closed Structural Gates)")
+    # Baseline key + burst interference + regression checks
+    base_mfr = {
+        "device_uuid": "deadbeef",
+        "driver_version_str": "595.99.02",
+        "icd_kind": "hw",
+        "median_ms": 20.0,
+        "full_export_median_ms": 22.0,
+        "p95_ms": 21.5,
+        "gpu_wait_per_frame_ms": 1.0,
+        "rss_kib": 1000000,
+    }
+    assert make_baseline_key(base_mfr, "acs", "gid") == "deadbeef|595.99.02|hw|acs|gid|default"
+    assert make_baseline_key({**base_mfr, "bench_range": [1660, 1685]}, "acs", "gid") == "deadbeef|595.99.02|hw|acs|gid|1660-1685"
+    assert make_baseline_key({**base_mfr, "icd_kind": "sw"}, "acs", "gid", "200-225") == "deadbeef|595.99.02|sw|acs|gid|200-225"
+    assert evaluate_baseline_check({**base_mfr, "median_ms": 20.5}, base_mfr, 5.0)["verdict"] == "PASS"
+    assert evaluate_baseline_check({**base_mfr, "median_ms": 22.0}, base_mfr, 5.0)["verdict"] == "FAIL"
+    assert evaluate_baseline_check({**base_mfr, "rss_kib": 1250000}, base_mfr, 5.0, 15.0)["verdict"] == "FAIL"
+    burst_mfr = {**base_mfr, "median_ms": 22.0, "p95_ms": 60.0, "gpu_wait_per_frame_ms": 12.0}
+    br = evaluate_baseline_check(burst_mfr, base_mfr, 5.0)
+    assert br["verdict"] == "INCONCLUSIVE" and len(br["burst_interference"]) >= 1, br
+    # Naturally bursty baseline (e.g. ring-harvest p95/med ~3.2) must still FAIL on a real regression
+    bursty_base = {**base_mfr, "median_ms": 5.0, "p95_ms": 16.0, "full_export_median_ms": 5.3, "gpu_wait_per_frame_ms": 1.6}
+    bursty_reg = {**bursty_base, "median_ms": 5.6, "p95_ms": 17.5, "full_export_median_ms": 5.9}
+    assert evaluate_baseline_check(bursty_reg, bursty_base, 5.0)["verdict"] == "FAIL"
+    print("[smrast_perf_bench --self-test] ALL PASSED (Paired Bootstrap CI + Fail-Closed Structural Gates + Keyed Baselines)")
     return 0
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="SmRast Industrial Perf Benchmark & Gate Harness")
     ap.add_argument("--self-test", action="store_true", help="Run built-in unit self-test")
-    ap.add_argument("--mode", choices=["l1", "l3", "compare"], default="l3")
+    ap.add_argument("--mode", choices=["l1", "l3", "compare", "baseline-record", "baseline-check"], default="l3")
     ap.add_argument("--test-perf-bin", default="./build/test_perf")
     ap.add_argument("--replay-bin", default="./build/smrast_replay")
     ap.add_argument("--before-bin", default="", help="Baseline binary for --mode compare (e.g. baseline-r3)")
@@ -355,6 +480,11 @@ def main() -> int:
     ap.add_argument("--json-out", default="")
     ap.add_argument("--md-out", default="")
     ap.add_argument("--quick", action="store_true")
+    ap.add_argument("--baseline-file", default="", help="JSON file storing keyed hardware baselines")
+    ap.add_argument("--profile-tag", default="default", help="Mode/profile tag for baseline key (e.g. pure, gid, am_v2)")
+    ap.add_argument("--trace-name", default="", help="Override trace name in baseline key")
+    ap.add_argument("--mfr-in", default="", help="Reuse existing mfr.json instead of running smrast_replay")
+    ap.add_argument("--max-rss-regression-pct", type=float, default=15.0)
     args = ap.parse_args()
 
     if args.self_test:
@@ -368,6 +498,115 @@ def main() -> int:
                 cmd.append("--quick")
             proc = subprocess.run(cmd)
             return proc.returncode
+
+    if args.mode in ("baseline-record", "baseline-check"):
+        if not args.baseline_file:
+            print("ERROR: --baseline-file is required for baseline-record/baseline-check", file=sys.stderr)
+            return 2
+        tname = args.trace_name or (Path(args.trace).name if args.trace else "")
+        if not tname:
+            print("ERROR: --trace or --trace-name is required for baseline modes", file=sys.stderr)
+            return 2
+        bf = Path(args.baseline_file)
+        store: Dict[str, Any] = {"schema": 1, "entries": {}}
+        if bf.exists():
+            store = json.loads(bf.read_text(encoding="utf-8"))
+            if "entries" not in store or not isinstance(store["entries"], dict):
+                store = {"schema": 1, "entries": {}}
+        rc = 0
+        wall_s = 0.0
+        log_tail = ""
+        tap_dir_check: Optional[Path] = None
+        if args.mfr_in:
+            mfr = json.loads(Path(args.mfr_in).read_text(encoding="utf-8"))
+        else:
+            if args.gpu is None or not args.trace:
+                print("ERROR: --gpu and --trace are required when --mfr-in is not supplied", file=sys.stderr)
+                return 2
+            with tempfile.TemporaryDirectory(prefix="smrast_base_") as td:
+                wd = Path(td)
+                rc, mfr, wall_s, log_tail = run_replay_once(
+                    args.replay_bin, args.trace, args.icd, args.gpu, args.bench_range, wd, args.extra_arg,
+                    clear_smrast_gpu_env=args.clear_smrast_gpu_env,
+                )
+                tap_dir_check = wd / "tap_out"
+                gates = evaluate_structural_gates(
+                    mfr,
+                    expect_tap_frames=args.expect_tap_frames,
+                    expect_exr_comp=args.expect_exr_comp,
+                    tap_dir=tap_dir_check,
+                    strict_steady_drains=not args.no_strict_steady_drains,
+                )
+        if args.mfr_in:
+            gates = evaluate_structural_gates(
+                mfr,
+                expect_tap_frames=0,
+                expect_exr_comp=None,
+                tap_dir=None,
+                strict_steady_drains=not args.no_strict_steady_drains,
+            )
+        gates_ok = all(g["passed"] for g in gates)
+        key = make_baseline_key(mfr, tname, args.profile_tag, args.bench_range)
+        if args.mode == "baseline-record":
+            if rc != 0 or not gates_ok:
+                print(f"[smrast_perf_bench baseline-record] REFUSED (rc={rc}, gates_ok={gates_ok}) key={key}", file=sys.stderr)
+                for g in gates:
+                    if not g["passed"]:
+                        print(f"  [{g['id']}] FAIL {g['name']}: {g['detail']}", file=sys.stderr)
+                if log_tail:
+                    print(log_tail, file=sys.stderr)
+                return 1
+            entry = {
+                "key": key,
+                "gpu": mfr.get("gpu", ""),
+                "device_uuid": mfr.get("device_uuid", ""),
+                "driver_version": mfr.get("driver_version", 0),
+                "driver_version_str": mfr.get("driver_version_str", ""),
+                "icd_kind": mfr.get("icd_kind", "hw"),
+                "sm_count": mfr.get("sm_count", 0),
+                "vram_bytes": mfr.get("vram_bytes", 0),
+                "pcie_gen": mfr.get("pcie_gen", 0),
+                "pcie_width": mfr.get("pcie_width", 0),
+                "workers": mfr.get("workers", 0),
+                "mem_budget_mb": mfr.get("mem_budget_mb", 0),
+                "rb_slots": mfr.get("rb_slots", 0),
+                "staging_slots": mfr.get("staging_slots", 0),
+                "trace": tname,
+                "profile_tag": args.profile_tag,
+                "bench_range": mfr.get("bench_range", args.bench_range),
+                "median_ms": float(mfr.get("median_ms") or 0.0),
+                "full_export_median_ms": float(mfr.get("full_export_median_ms") or 0.0),
+                "avg_ms": float(mfr.get("avg_ms") or 0.0),
+                "full_export_avg_ms": float(mfr.get("full_export_avg_ms") or 0.0),
+                "p95_ms": float(mfr.get("p95_ms") or 0.0),
+                "gpu_wait_per_frame_ms": round(extract_gpu_wait_per_frame_ms(mfr), 4),
+                "rss_kib": int(mfr.get("rss_kib") or 0),
+                "recorded_at_unix": int(time.time()),
+            }
+            store["entries"][key] = entry
+            bf.parent.mkdir(parents=True, exist_ok=True)
+            tmp_bf = bf.with_suffix(bf.suffix + f".tmp.{os.getpid()}")
+            tmp_bf.write_text(json.dumps(store, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            os.replace(tmp_bf, bf)
+            print(f"[smrast_perf_bench baseline-record] SAVED key={key} med={entry['median_ms']:.3f}ms full_med={entry['full_export_median_ms']:.3f}ms gw/f={entry['gpu_wait_per_frame_ms']:.3f}ms rss={entry['rss_kib']}KiB")
+            return 0
+        # baseline-check
+        if key not in store["entries"]:
+            print(f"[smrast_perf_bench baseline-check] MISSING key={key} in {bf} (refusing cross-hardware comparison)", file=sys.stderr)
+            return 2
+        ev = evaluate_baseline_check(mfr, store["entries"][key], args.max_regression_pct, args.max_rss_regression_pct)
+        verdict = ev["verdict"]
+        if rc != 0 or not gates_ok:
+            verdict = "FAIL"
+        rep = {"mode": "baseline-check", "key": key, "verdict": verdict, "rc": rc, "wall_s": round(wall_s, 3), "gates": gates, "evaluation": ev}
+        if args.json_out:
+            Path(args.json_out).write_text(json.dumps(rep, indent=2), encoding="utf-8")
+        print(f"[smrast_perf_bench baseline-check] verdict={verdict} key={key} bursts={ev['burst_interference']}")
+        for c in ev["checks"]:
+            print(f"  {c['metric']}: base={c['baseline']} cur={c['current']} delta={c['delta_pct']:+.2f}% ({'PASS' if c['passed'] else 'FAIL'})")
+        if verdict == "PASS":
+            return 0
+        return 3 if verdict == "INCONCLUSIVE" else 1
 
     if args.gpu is None:
         print("ERROR: --gpu <idx> MUST be explicitly provided for l3/compare modes (never default to GPU 0!)", file=sys.stderr)
