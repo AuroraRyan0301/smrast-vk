@@ -7577,3 +7577,140 @@ TEST_CASE("SPIR-V OpCopyLogical lowering (struct, nested array, fail-closed)") {
     CHECK_FALSE(sm_lower_op_copy_logical_spirv(spv_bad, &failed, &err));
     CHECK(failed);
 }
+
+#include "smrast/replay/dump_frames.h"
+
+TEST_CASE("replay DsRecyclePool: defer/reap, dsl_gen invalidation, needs_drain, rename, and caps") {
+    using smrast::replay::DsRecyclePool;
+    DsRecyclePool pool;
+    const uint64_t z3[3] = {0ull, 0ull, 0ull};
+
+    const uint64_t g1 = pool.on_create_dsl(10ull);
+    CHECK(g1 == 1ull);
+    CHECK(pool.try_pop_free(10ull) == 0ull);
+
+    // Track live set, then overwrite dsid=1 on GPU submit seq=5, lane0=3
+    pool.track_live(1ull, 0x1001ull, 10ull);
+    CHECK(pool.live_count() == 1u);
+    const uint64_t l_ret[3] = {3ull, 0ull, 0ull};
+    pool.retire_live(1ull, 5ull, l_ret, /*needs_drain=*/false);
+    CHECK(pool.live_count() == 0u);
+    CHECK(pool.retired_count() == 1u);
+
+    // Not reaped until BOTH sq_seq and lane_cp_reset reach retired epoch
+    const uint64_t l_part[3] = {2ull, 0ull, 0ull};
+    CHECK(pool.reap(5ull, l_part) == 0u);
+    CHECK(pool.reap(4ull, l_ret) == 0u);
+    CHECK(pool.try_pop_free(10ull) == 0u);
+
+    CHECK(pool.reap(5ull, l_ret) == 1u);
+    CHECK(pool.retired_count() == 0u);
+    CHECK(pool.free_count(10ull) == 1u);
+    CHECK(pool.try_pop_free(10ull) == 0x1001ull);
+    CHECK(pool.stat_reuses == 1u);
+    CHECK(pool.total_free() == 0u);
+
+    // Destroy & recreate same dsl_id must NEVER return old-generation handle (free or retired)
+    pool.track_live(2ull, 0x2001ull, 10ull);
+    pool.track_live(3ull, 0x2002ull, 10ull);
+    pool.retire_live(2ull, 5ull, l_ret, false);
+    CHECK(pool.reap(5ull, l_ret) == 1u); // 0x2001 now in free list
+    pool.retire_live(3ull, 6ull, l_ret, false); // 0x2002 still retired
+    pool.on_destroy_dsl(10ull);
+    CHECK(pool.total_free() == 0u);
+    const uint64_t g2 = pool.on_create_dsl(10ull);
+    CHECK(g2 > g1);
+    CHECK(pool.try_pop_free(10ull) == 0ull);
+    CHECK(pool.reap(10ull, l_ret) == 0u); // 0x2002 discarded because gen expired
+    CHECK(pool.retired_count() == 0u);
+    CHECK(pool.try_pop_free(10ull) == 0ull);
+
+    // Overwriting active dsl_id via on_create_dsl also invalidates old generation
+    pool.track_live(4ull, 0x3001ull, 10ull);
+    pool.retire_live(4ull, 0ull, z3, false);
+    CHECK(pool.reap(10ull, l_ret) == 1u);
+    const uint64_t g3 = pool.on_create_dsl(10ull);
+    CHECK(g3 > g2);
+    CHECK(pool.try_pop_free(10ull) == 0ull);
+
+    // needs_drain entry stays retired across reap() until reap_all()
+    pool.track_live(5ull, 0x4001ull, 10ull);
+    pool.retire_live(5ull, 0ull, z3, /*needs_drain=*/true);
+    CHECK(pool.reap(999ull, l_ret) == 0u);
+    CHECK(pool.retired_count() == 1u);
+    CHECK(pool.reap_all() == 1u);
+    CHECK(pool.try_pop_free(10ull) == 0x4001ull);
+
+    // on_rename updates tracked live handle only when old_handle matches
+    pool.track_live(6ull, 0x5001ull, 10ull);
+    pool.on_rename(6ull, 0x9999ull, 0x5002ull); // mismatch ignored
+    pool.on_rename(6ull, 0x5001ull, 0x5002ull);
+    pool.retire_live(6ull, 0ull, z3, false);
+    CHECK(pool.reap(0ull, z3) == 1u);
+    CHECK(pool.try_pop_free(10ull) == 0x5002ull);
+
+    // Per-key free-list cap drops excess handles cleanly
+    pool.on_create_dsl(20ull);
+    for (uint64_t i = 0; i < DsRecyclePool::kMaxFreePerKey + 16u; ++i) {
+        pool.track_live(1000ull + i, 0x10000ull + i, 20ull);
+        pool.retire_live(1000ull + i, 0ull, z3, false);
+    }
+    pool.reap_all();
+    CHECK(pool.free_count(20ull) == DsRecyclePool::kMaxFreePerKey);
+    CHECK(pool.total_free() == DsRecyclePool::kMaxFreePerKey);
+}
+
+TEST_CASE("replay dump_frames: parse_dump_frames_spec ranges, validation, and segment-end flush") {
+    using smrast::replay::parse_dump_frames_spec;
+    using smrast::replay::should_flush_dump_segment;
+
+    std::unordered_set<uint64_t> s;
+    uint64_t mx = 0ull;
+    std::string err;
+    CHECK(parse_dump_frames_spec("10,20-23,100-100,,20", s, &mx, &err));
+    CHECK(s.size() == 6u);
+    CHECK(s.count(10u) == 1u);
+    CHECK(s.count(20u) == 1u);
+    CHECK(s.count(21u) == 1u);
+    CHECK(s.count(22u) == 1u);
+    CHECK(s.count(23u) == 1u);
+    CHECK(s.count(100u) == 1u);
+    CHECK(mx == 100u);
+
+    // Second call merges and preserves max
+    CHECK(parse_dump_frames_spec("5-6,105", s, &mx, &err));
+    CHECK(s.size() == 9u);
+    CHECK(mx == 105u);
+
+    // UINT64_MAX single-frame range & segment-end overflow safety
+    std::unordered_set<uint64_t> umax;
+    uint64_t umax_v = 0ull;
+    CHECK(parse_dump_frames_spec("18446744073709551615-18446744073709551615", umax, &umax_v, &err));
+    CHECK(umax_v == UINT64_MAX);
+    CHECK(should_flush_dump_segment(true, UINT64_MAX, umax, false, false));
+
+    // Segment-end predicate
+    CHECK_FALSE(should_flush_dump_segment(false, 10u, s, false, false));
+    CHECK(should_flush_dump_segment(true, 10u, s, false, false));
+    CHECK_FALSE(should_flush_dump_segment(true, 20u, s, false, false));
+    CHECK_FALSE(should_flush_dump_segment(true, 22u, s, false, false));
+    CHECK(should_flush_dump_segment(true, 23u, s, false, false));
+    CHECK_FALSE(should_flush_dump_segment(true, 23u, s, /*device_lost=*/true, false));
+    CHECK_FALSE(should_flush_dump_segment(true, 23u, s, false, /*in_steady_state=*/true));
+
+    // Invalid specs fail closed
+    for (const char* bad : {"abc", "-5", "10-", "10-5", "1-2-3", "18446744073709551616"}) {
+        std::unordered_set<uint64_t> tmp;
+        err.clear();
+        CHECK_FALSE(parse_dump_frames_spec(bad, tmp, nullptr, &err));
+        CHECK_FALSE(err.empty());
+    }
+
+    // Cap enforcement & duplicate single-id allowed at cap
+    std::unordered_set<uint64_t> capped;
+    uint64_t cmx = 0ull;
+    CHECK(parse_dump_frames_spec("1-4", capped, &cmx, &err, /*max_total=*/4u));
+    CHECK(parse_dump_frames_spec("2", capped, &cmx, &err, /*max_total=*/4u));
+    CHECK_FALSE(parse_dump_frames_spec("5", capped, &cmx, &err, /*max_total=*/4u));
+    CHECK_FALSE(parse_dump_frames_spec("10-12", capped, &cmx, &err, /*max_total=*/6u));
+}

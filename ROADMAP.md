@@ -14,7 +14,7 @@
 ---
 
 ## Next Up (Post-`v5.0.0`)
-- [ ] **Replay Long-Trace & Segment-Boundary Fixes**: Deferred `VkDescriptorSet` recycling in `src/replay/exec_descriptors.cpp` for long (>100k-frame) DX11/DXVK traces, explicit tap/present tail flush across discontiguous `--dump-frames` gaps, and `A-B` range syntax for `--dump-frames`.
+- [x] **Replay Long-Trace & Segment-Boundary Fixes**: Deferred `VkDescriptorSet` recycling (`DsRecyclePool`), segment-end tap/present tail flush across discontiguous `--dump-frames` gaps, cached `dump_set_max`, and `A-B` range syntax.
 - [ ] **Mode 4 VGPR Pressure & Remaining SW Bubbles**: Reduce Mode 4 translucent shader register footprint (currently 255 regs/thread in heavy scenes) and shrink remaining small-draw SW serialization bubbles.
 - [ ] **Fresh `VK-GL-CTS` Run & Expanded Coverage**: Re-run the 36-module `VK-GL-CTS` baseline on `v5.0.0` (currently `v1.9.0`, `16,432 / 16,432`), and expand into `texture`, `spirv_assembly`, `ray_query`, and `ray_tracing_pipeline`.
 - [ ] **Hopper PTX Lifecycle & H20 Host Stack**: Decide whether to keep frozen or remove `src/smrast_hopper_*.cpp` once Mode 4 & cache optimizations settle; validate on newer H20 host drivers/kernels beyond `535.161.08` (`LINEAR+STORAGE`, BAR1/HVV, PDL, fast JIT).
