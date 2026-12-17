@@ -196,5 +196,22 @@ class TestReplayExportFailClosed(unittest.TestCase):
         self.assertNotEqual(cp.returncode, 0, cp.stdout)
 
 
+    def test_splits_deterministic_and_nondeterministic_planes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _populate_valid_pair(root)
+            # Corrupt only preui (nondeterministic post-process plane); deterministic planes must remain ok.
+            _write_smtap(root / "sw_tap" / "f000005_rp010_preui_fmt50.bin", 5, 10, 0, 4, 4, 50, 4, bytes([0] * 64))
+            cp = _run_verify(root)
+            self.assertNotEqual(cp.returncode, 0, cp.stdout)
+            rep = json.loads(cp.stdout)
+            self.assertTrue(rep["deterministic_ok"], rep)
+            self.assertFalse(rep["nondeterministic_ok"], rep)
+            self.assertIn("gbuf_depth", rep["deterministic_planes"])
+            self.assertIn("idpass_drawid", rep["deterministic_planes"])
+            self.assertIn("preui", rep["nondeterministic_planes"])
+            self.assertNotIn("preui", rep["deterministic_planes"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -658,7 +658,7 @@ total_tris >= 64u && total_tris <= 65536u &&
 S.clip_vert_bda != 0ULL && S.tri_setup_bda != 0ULL &&
 S.tile_count_bda != 0ULL && S.tile_bins_bda != 0ULL &&
 S.vis_bda != 0ULL && S.ind_disp_bda != 0ULL &&
-p64_need_bytes <= (uint64_t)cap_tiles * (uint64_t)SM_MAX_TRIS_PER_TILE * 4ULL);
+p64_need_bytes <= S.cap_tile_bins * 4ULL);
     if (use_painter64) direct_2d = true;
 
     const uint32_t pmask = disp.allow_persistent_ws ? sm_get_pers_mask(dev) : 0u;

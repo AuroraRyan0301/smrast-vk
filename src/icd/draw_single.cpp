@@ -439,12 +439,51 @@ void DrawCoreCtx::execute_single_draw() {
             SmXrayGpuScope _xg_tes((g_sm_fault_trace_en || kXraySubT) ? scb : nullptr, 7, "  -> TES(p=%u)", total_tris);
             dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->tes_comp_pipe);
             bind_app_sets_and_push(pipe->layout->sm_gs_layout);
-            dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->layout->sm_gs_layout,
-                                          pipe->layout->sm_set_index, 1, &cur_tess_ds, 1, &tess_dyn_off);
-            // Opt 14.1: 1 workgroup (64 threads) per patch for parallel row-cached 1-atomic TES!
-            if (is_indirect) dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, 16u * 4u);
-            else             dev->fn.CmdDispatch(scb->real_cb, std::max(1u, total_tris), 1, 1);
-            emit_pure_compute_barrier(scb);
+            const bool det_tess = (pipe->tes_point_mode == 0u && pipe->tes_out_topo == 0u &&
+                                   (pipe->tes_domain == 0u || pipe->tes_domain == 1u) &&
+                                   pipe->tcs_patch_stride_vec4 >= 2u &&
+                                   dev->rast.tess_ubo_ptr != nullptr);
+            if (det_tess) {
+                // 3-pass deterministic TES (count -> exclusive prefix scan -> emit) preserves Vulkan strict
+                // patch_id primitive order instead of arbitrary WG atomicAdd order (fixes overlapping blend nondet).
+                const uint32_t slot_cnt  = scb->draw_slab.alloc_one(dev->rast.draw_ring, 64u, sm_rings_try_reclaim, dev);
+                const uint32_t slot_scan = scb->draw_slab.alloc_one(dev->rast.draw_ring, 64u, sm_rings_try_reclaim, dev);
+                const uint32_t slot_emit = scb->draw_slab.alloc_one(dev->rast.draw_ring, 64u, sm_rings_try_reclaim, dev);
+                const auto* base_ubo = reinterpret_cast<const SmTessParamsUBO*>((const uint8_t*)dev->rast.tess_ubo_ptr + tess_dyn_off);
+                auto* u_cnt  = reinterpret_cast<SmTessParamsUBO*>((uint8_t*)dev->rast.tess_ubo_ptr + slot_cnt  * sizeof(SmTessParamsUBO));
+                auto* u_scan = reinterpret_cast<SmTessParamsUBO*>((uint8_t*)dev->rast.tess_ubo_ptr + slot_scan * sizeof(SmTessParamsUBO));
+                auto* u_emit = reinterpret_cast<SmTessParamsUBO*>((uint8_t*)dev->rast.tess_ubo_ptr + slot_emit * sizeof(SmTessParamsUBO));
+                *u_cnt  = *base_ubo; u_cnt->flags  |= 8u;  // count_only
+                *u_scan = *base_ubo; u_scan->flags |= 32u; // prefix_scan
+                *u_emit = *base_ubo; u_emit->flags |= 16u; // det_base
+                uint32_t off_cnt  = slot_cnt  * (uint32_t)sizeof(SmTessParamsUBO);
+                uint32_t off_scan = slot_scan * (uint32_t)sizeof(SmTessParamsUBO);
+                uint32_t off_emit = slot_emit * (uint32_t)sizeof(SmTessParamsUBO);
+                // Pass A: count_only (1 thread/patch, skips control-point loads)
+                dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->layout->sm_gs_layout,
+                                              pipe->layout->sm_set_index, 1, &cur_tess_ds, 1, &off_cnt);
+                if (is_indirect) dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, 16u * 4u);
+                else             dev->fn.CmdDispatch(scb->real_cb, std::max(1u, total_tris), 1, 1);
+                emit_pure_compute_barrier(scb);
+                // Pass B: exclusive prefix scan over [0, min(num_patches, max_patch_slots))
+                dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->layout->sm_gs_layout,
+                                              pipe->layout->sm_set_index, 1, &cur_tess_ds, 1, &off_scan);
+                dev->fn.CmdDispatch(scb->real_cb, 1, 1, 1);
+                emit_pure_compute_barrier(scb);
+                // Pass C: parallel row-cached TES emit using deterministic base offset
+                dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->layout->sm_gs_layout,
+                                              pipe->layout->sm_set_index, 1, &cur_tess_ds, 1, &off_emit);
+                if (is_indirect) dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, 16u * 4u);
+                else             dev->fn.CmdDispatch(scb->real_cb, std::max(1u, total_tris), 1, 1);
+                emit_pure_compute_barrier(scb);
+            } else {
+                dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->layout->sm_gs_layout,
+                                              pipe->layout->sm_set_index, 1, &cur_tess_ds, 1, &tess_dyn_off);
+                // Opt 14.1: 1 workgroup (64 threads) per patch for parallel row-cached TES!
+                if (is_indirect) dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, 16u * 4u);
+                else             dev->fn.CmdDispatch(scb->real_cb, std::max(1u, total_tris), 1, 1);
+                emit_pure_compute_barrier(scb);
+            }
         }
     }
 
@@ -681,12 +720,14 @@ void DrawCoreCtx::execute_single_draw() {
             }
             if (!s_hopper_bin_ok) {
                 if (bin_is_ind && !gs_fin_ind_bar_done) emit_bin_to_indirect_barrier(scb);
+                const uint32_t bin_by = (!bin_is_ind && !use_prim_bin && !scb->layered_stack_in_draw)
+                    ? sm_bin_stripe_y(dev->rast, S, use_single_idx_reuse, total_tris, tx, ty, bpc.flags, bpc.flags2, bpc.extra_vert_base, bpc.extra_tri_base) : 1u;
                 dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                        use_prim_bin ? dev->rast.prim_bin_pipe : (use_single_idx_reuse ? dev->rast.bin_bda_pipe : dev->rast.bin_pipe));
+                                        use_prim_bin ? dev->rast.prim_bin_pipe : sm_select_bin_pipe(dev->rast, use_single_idx_reuse, bpc.flags, bpc.flags2, bin_by > 1u));
                 dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.bin_pl, 0, 1, &cur_bin_ds, 0, nullptr);
                 dev->fn.CmdPushConstants(scb->real_cb, dev->rast.bin_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bpc), &bpc);
                 if (bin_is_ind) dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, 16);
-                else            dev->fn.CmdDispatch(scb->real_cb, (fused_quad || small_tri_coop) ? 1u : ((total_tris + 63) / 64), 1, 1);
+                else            dev->fn.CmdDispatch(scb->real_cb, (fused_quad || small_tri_coop) ? 1u : ((total_tris + 63u) / 64u), bin_by, 1u);
             }
         }
         if (direct_depth_only) {
@@ -876,6 +917,7 @@ void DrawCoreCtx::execute_single_draw() {
             fprintf(stderr, "[SmRast ERROR] Mode-4 untruncated shader unavailable for single draw (pipe=#%u blend=%d disc=%d stipple=%d latez=%d nobind=%d bda=%d)\n",
                     pipe->seq_id, (int)any_blend, (int)pipe->fs_has_discard, (int)eff_line_stipple_en,
                     (int)use_late_z, (int)use_fs_nobind, (int)dev->has_bda);
+            sm_record_dropped_draw(dev, "single_draw_mode4_unavailable");
         }
     } else {
         if (!fused_quad && !hopper_uber_done) {

@@ -52,8 +52,12 @@ struct SmRasterEngine {
 
     VkDescriptorSetLayout bin_dsl = VK_NULL_HANDLE;
     VkPipelineLayout bin_pl = VK_NULL_HANDLE;
-    VkPipeline bin_pipe = VK_NULL_HANDLE;
-    VkPipeline bin_bda_pipe = VK_NULL_HANDLE;
+    VkPipeline bin_pipe = VK_NULL_HANDLE;          // alias of bin_pipes[0] (legacy)
+    VkPipeline bin_bda_pipe = VK_NULL_HANDLE;      // alias of bin_bda_pipes[0] (legacy BDA)
+    VkPipeline bin_pipes[4] = {};                  // SM_BIN_MODE: 0=legacy, 1=mega_uni, 2=mega_het, 3=fused_quad
+    VkPipeline bin_bda_pipes[4] = {};
+    VkPipeline bin_st_pipes[2] = {};               // SMRAST_BIN_STRIPED: 0=legacy, 1=mega_uni
+    VkPipeline bin_bda_st_pipes[2] = {};           // SMRAST_USE_BDA|SMRAST_BIN_STRIPED: 0=legacy, 1=mega_uni
     VkPipeline prim_bin_pipe = VK_NULL_HANDLE;
 
     VkDescriptorSetLayout idx_scan_dsl = VK_NULL_HANDLE;
@@ -259,3 +263,32 @@ struct SmRasterEngine {
     std::vector<std::pair<VkBuffer, VkDeviceMemory>> retired_bufs;
 };
 
+
+inline uint32_t sm_bin_stripe_y(const SmRasterEngine& R, const SmRasterSlot& S, bool use_bda,
+                                uint32_t total_tris, uint32_t tx, uint32_t ty,
+                                uint32_t flags, uint32_t flags2, uint32_t extra_v_base, uint32_t extra_t_base) {
+    if (total_tris == 0u || total_tris > 256u) return 1u;
+    if ((flags & (65536u | 131072u)) != 0u) return 1u;           // exclude small_coop / fused_quad
+    if ((flags2 & (8u | 33554432u)) != 0u) return 1u;            // exclude user clip_dist / cluster
+    const uint32_t mode = (flags2 & 32768u) ? ((flags2 & 65536u) ? 1u : 2u) : 0u;
+    if (mode >= 2u) return 1u;
+    const VkPipeline stp = use_bda ? R.bin_bda_st_pipes[mode] : R.bin_st_pipes[mode];
+    if (stp == VK_NULL_HANDLE) return 1u;
+    if ((uint64_t)extra_v_base + (uint64_t)total_tris * 32u > (uint64_t)S.cap_verts) return 1u;
+    if ((uint64_t)extra_t_base + (uint64_t)total_tris * 16u > (uint64_t)S.cap_tris) return 1u;
+    if ((flags2 & 8192u) != 0u && (uint64_t)extra_t_base + (uint64_t)total_tris * 16u > 0x00FFFFFFu) return 1u;
+    const uint64_t ntiles = (uint64_t)tx * (uint64_t)ty;
+    if (ntiles < 1024u) return 1u;
+    const uint32_t sy = (uint32_t)((ntiles + 255u) / 256u);
+    return sy > 32u ? 32u : sy;
+}
+
+inline VkPipeline sm_select_bin_pipe(const SmRasterEngine& R, bool use_bda, uint32_t flags, uint32_t flags2, bool striped = false) {
+    const uint32_t mode = (flags2 & 32768u) ? ((flags2 & 65536u) ? 1u : 2u) : ((flags & 131072u) ? 3u : 0u);
+    if (striped && mode < 2u) {
+        VkPipeline sp = use_bda ? R.bin_bda_st_pipes[mode] : R.bin_st_pipes[mode];
+        if (sp != VK_NULL_HANDLE) return sp;
+    }
+    VkPipeline p = (use_bda && R.bin_bda_pipes[mode]) ? R.bin_bda_pipes[mode] : R.bin_pipes[mode];
+    return p ? p : (use_bda && R.bin_bda_pipe ? R.bin_bda_pipe : R.bin_pipe);
+}

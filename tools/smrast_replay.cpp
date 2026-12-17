@@ -1,3 +1,6 @@
+#include "smrast_config.h"
+#include "smrast/common/cache_key.h"
+#include "smrast/common/host_quota.h"
 // Standalone offline SmRast Call-Log (.smcl / .smcl.zst) verifier & Vulkan Replayer CLI
 // Thin CLI frontend backed by libsmrast_replay (Section 5.6).
 
@@ -47,6 +50,8 @@ int main(int argc, char** argv) {
     bool sync_mode = (getenv("SMRAST_REPLAY_SYNC") != nullptr && atoi(getenv("SMRAST_REPLAY_SYNC")) != 0);
     bool strict_replay_cli = false;
     bool validate_sync_graph_cli = false;
+    bool warmup_cache_only = false;
+    bool warmup_auto_render_dir = false;
     std::string schedule_mode_cli = "native"; // native | single-queue | auto
     uint32_t gpu_index = 0;
     std::string save_ckpt_path;
@@ -60,6 +65,7 @@ int main(int argc, char** argv) {
         else if (strcmp(argv[i], "--sync") == 0) sync_mode = true;
         else if (strcmp(argv[i], "--strict-replay") == 0) strict_replay_cli = true;
         else if (strcmp(argv[i], "--validate-sync-graph") == 0) validate_sync_graph_cli = true;
+        else if (strcmp(argv[i], "--warmup-cache-only") == 0 || strcmp(argv[i], "--compile-all-pipelines") == 0) warmup_cache_only = true;
         else if (strncmp(argv[i], "--schedule=", 11) == 0) schedule_mode_cli = argv[i] + 11;
         else if (strcmp(argv[i], "--schedule") == 0 && i + 1 < argc) schedule_mode_cli = argv[++i];
         else if ((strcmp(argv[i], "--vk-check") == 0 || strcmp(argv[i], "--icd") == 0) && i + 1 < argc) vk_icd = argv[++i];
@@ -254,7 +260,35 @@ int main(int argc, char** argv) {
     if (truncated_by_max_frames) frame_files.resize((size_t)max_frames);
 
     // Offline 100% Vulkan Render Mode (--render <out_dir> --icd <icd_or_loader.so>)
+    if (warmup_cache_only && render_out.empty()) {
+        render_out = "/tmp/smrast_warmup_" + std::to_string((int)getpid());
+        warmup_auto_render_dir = true;
+    }
     if (!render_out.empty()) {
+        std::string auto_tel_path;
+        if (!getenv("SMRAST_ICD_TELEMETRY_FILE") || !getenv("SMRAST_ICD_TELEMETRY_FILE")[0]) {
+            auto_tel_path = "/tmp/smrast_tel_" + std::to_string((int)getpid()) + ".txt";
+            setenv("SMRAST_ICD_TELEMETRY_FILE", auto_tel_path.c_str(), 1);
+        }
+        struct TelCleanup {
+            std::string tel_p, ren_p; bool rm_ren;
+            ~TelCleanup() {
+                if (!tel_p.empty()) std::remove(tel_p.c_str());
+                if (rm_ren && !ren_p.empty()) rmdir(ren_p.c_str());
+            }
+        } _tel_cleanup{auto_tel_path, render_out, warmup_auto_render_dir};
+        if (warmup_cache_only) {
+            setenv("SMRAST_EAGER_MODE_VARIANTS", "1", 0);
+            const uint32_t eff = smrast::common::cached_host_quota().effective_cpus;
+            const std::string nw = std::to_string(std::max(4u, std::min(eff, 32u)));
+            setenv("SMRAST_ASYNC_COMPILE_WORKERS", nw.c_str(), 0);
+            tap_cfg.enabled = false;
+        }
+        if (!warmup_cache_only && tap_cfg.enabled) {
+            setenv("SMRAST_STRICT_NO_DROP", "1", 0);
+        }
+        const bool strict_no_drop_active = (getenv("SMRAST_STRICT_NO_DROP") != nullptr && atoi(getenv("SMRAST_STRICT_NO_DROP")) != 0);
+        const auto warmup_t0 = std::chrono::steady_clock::now();
         if (vk_icd.empty()) { fprintf(stderr, "[smrast_replay] ERROR: --render requires --icd <libvulkan_smrast.so|libvulkan.so.1>\n"); return 1; }
         mkdir(render_out.c_str(), 0755);
         VkReplayEngine eng;
@@ -417,6 +451,37 @@ int main(int argc, char** argv) {
                    (unsigned long long)cfid, load_ckpt_path.c_str(), (unsigned long long)cfid);
         }
 
+        if (warmup_cache_only) {
+            const uint32_t w_th = std::max(1u, std::min(eng.host_quota.effective_cpus, 16u));
+            const size_t total_lazy = eng.lazy_pipes.size();
+            const uint32_t compiled_lazy = eng.warmup_compile_all_lazy_pipes(w_th, pool_dir, zstd);
+            eng.save_pcache();
+            const double warmup_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - warmup_t0).count();
+            const char* tel_env = getenv("SMRAST_ICD_TELEMETRY_FILE");
+            const auto icd_tel = (tel_env && tel_env[0]) ? smrast::common::read_icd_telemetry_file(tel_env) : smrast::common::IcdTelemetry{};
+            const auto croot = smrast::common::resolve_cache_root(sm_config().shader_cache_dir);
+            const std::string eff_cdir = icd_tel.present && !icd_tel.shader_cache_dir.empty() ? icd_tel.shader_cache_dir : croot.dir;
+            const bool eff_ceph = icd_tel.present ? icd_tel.shader_cache_ephemeral : croot.is_ephemeral;
+            const std::string eff_abi = icd_tel.present && !icd_tel.compiler_abi.empty() ? icd_tel.compiler_abi : SMRAST_COMPILER_ABI_SRC_SHA;
+            printf("[smrast_replay --warmup-cache-only] DONE! lazy=%u/%zu total_compiled=%llu wall_ms=%.1f ptx_jit_ms=%.1f first10_ms=%.1f cache=%s (ephemeral=%d)\n",
+                   compiled_lazy, total_lazy, (unsigned long long)eng.stat_pipes_compiled, warmup_ms,
+                   icd_tel.ptx_jit_ms, eng.first_10_pipes_compile_ms, eff_cdir.c_str(), (int)eff_ceph);
+            if (!mfr_json.empty()) {
+                if (FILE* jf = fopen(mfr_json.c_str(), "w")) {
+                    fprintf(jf, "{\n  \"warmup_cache_only\": true,\n  \"gpu\": \"%s\",\n  \"device_uuid\": \"%s\",\n  \"driver_version_str\": \"%s\",\n  \"icd_kind\": \"%s\",\n  \"warmup_lazy_total\": %zu,\n  \"warmup_pipes_compiled\": %u,\n  \"warmup_wall_ms\": %.4f,\n  \"ptx_jit_ms\": %.4f,\n  \"ptx_cubin_hits\": %u,\n  \"ptx_cubin_misses\": %u,\n  \"first_10_pipes_compile_ms\": %.4f,\n  \"shader_cache_dir\": \"%s\",\n  \"shader_cache_ephemeral\": %s,\n  \"compiler_abi\": \"%s\"\n}\n",
+                            smrast::common::json_escape_basic(eng.gpu_name).c_str(),
+                            eng.device_uuid_hex.c_str(), eng.driver_version_str.c_str(),
+                            eng.caps.is_sw_icd ? "sw" : "hw",
+                            total_lazy, compiled_lazy, warmup_ms,
+                            icd_tel.ptx_jit_ms, icd_tel.ptx_cubin_hits, icd_tel.ptx_cubin_misses,
+                            eng.first_10_pipes_compile_ms,
+                            smrast::common::json_escape_basic(eff_cdir).c_str(),
+                            eff_ceph ? "true" : "false", eff_abi.c_str());
+                    fclose(jf);
+                }
+            }
+            return 0;
+        }
         std::unique_ptr<FramePrefetcher> prefetcher;
         std::unique_ptr<GopPrefetcher> gop_prefetcher;
         if (!sync_mode) {
@@ -742,10 +807,12 @@ int main(int argc, char** argv) {
                 fprintf(jf, "  \"max_coalesce_cbs\": %u,\n", eng.resource_plan.max_coalesce_cbs);
                 fprintf(jf, "  \"prefer_host_cached_rb\": %s,\n", eng.prefer_host_cached_rb ? "true" : "false");
                 fprintf(jf, "  \"policy_notes\": \"%s\",\n", eng.resource_plan.policy_notes.c_str());
-                fprintf(jf, "  \"micro_probe\": {\"valid\": %s, \"from_cache\": %s, \"vram_bw_gbps\": %.4f, \"pcie_d2h_bw_gbps\": %.4f, \"vram_to_pcie_ratio\": %.4f, \"host_cached_read_gbps\": %.4f, \"host_wc_read_gbps\": %.4f, \"empty_submit_us\": %.4f, \"spirv_jit_ms\": %.4f, \"probe_wall_ms\": %.4f},\n",
+                fprintf(jf, "  \"micro_probe\": {\"valid\": %s, \"from_cache\": %s, \"vram_bw_gbps\": %.4f, \"vram_ce_bw_gbps\": %.4f, \"vram_cs_bw_gbps\": %.4f, \"pcie_d2h_bw_gbps\": %.4f, \"vram_to_pcie_ratio\": %.4f, \"host_cached_read_gbps\": %.4f, \"host_wc_read_gbps\": %.4f, \"empty_submit_us\": %.4f, \"spirv_jit_ms\": %.4f, \"probe_wall_ms\": %.4f},\n",
                         eng.caps.micro_probe.valid ? "true" : "false",
                         eng.caps.micro_probe.from_cache ? "true" : "false",
                         eng.caps.micro_probe.vram_bw_gbps,
+                        eng.caps.micro_probe.vram_ce_bw_gbps,
+                        eng.caps.micro_probe.vram_cs_bw_gbps,
                         eng.caps.micro_probe.pcie_d2h_bw_gbps,
                         eng.caps.micro_probe.vram_to_pcie_ratio,
                         eng.caps.micro_probe.host_cached_read_gbps,
@@ -753,6 +820,21 @@ int main(int argc, char** argv) {
                         eng.caps.micro_probe.empty_submit_us,
                         eng.caps.micro_probe.spirv_jit_ms,
                         eng.caps.micro_probe.probe_wall_ms);
+                {
+                    const char* tel_env = getenv("SMRAST_ICD_TELEMETRY_FILE");
+                    const auto icd_tel = (tel_env && tel_env[0]) ? smrast::common::read_icd_telemetry_file(tel_env) : smrast::common::IcdTelemetry{};
+                    const auto croot = smrast::common::resolve_cache_root(sm_config().shader_cache_dir);
+                    const std::string eff_cdir = icd_tel.present && !icd_tel.shader_cache_dir.empty() ? icd_tel.shader_cache_dir : croot.dir;
+                    const bool eff_ceph = icd_tel.present ? icd_tel.shader_cache_ephemeral : croot.is_ephemeral;
+                    const std::string eff_abi = icd_tel.present && !icd_tel.compiler_abi.empty() ? icd_tel.compiler_abi : SMRAST_COMPILER_ABI_SRC_SHA;
+                    fprintf(jf, "  \"ptx_jit_ms\": %.4f,\n  \"ptx_cubin_hits\": %u,\n  \"ptx_cubin_misses\": %u,\n  \"first_10_pipes_compile_ms\": %.4f,\n  \"shader_cache_dir\": \"%s\",\n  \"shader_cache_ephemeral\": %s,\n  \"compiler_abi\": \"%s\",\n  \"dropped_draws\": %llu,\n  \"tcs_fail_count\": %llu,\n",
+                            icd_tel.ptx_jit_ms, icd_tel.ptx_cubin_hits, icd_tel.ptx_cubin_misses,
+                            eng.first_10_pipes_compile_ms,
+                            smrast::common::json_escape_basic(eff_cdir).c_str(),
+                            eff_ceph ? "true" : "false", eff_abi.c_str(),
+                            (unsigned long long)icd_tel.dropped_draws,
+                            (unsigned long long)icd_tel.tcs_fail_count);
+                }
                 fprintf(jf, "  \"rss_kib\": %llu,\n", (unsigned long long)peak_rss_kib);
                 fprintf(jf, "  \"frames_executed\": %zu,\n", fi);
                 fprintf(jf, "  \"frames_dumped\": %zu,\n", rendered);
@@ -848,6 +930,15 @@ int main(int argc, char** argv) {
         }
         eng.save_pcache();
         eng.dump_asset_catalog_if_needed();
+        if (strict_no_drop_active) {
+            const char* tel_env = getenv("SMRAST_ICD_TELEMETRY_FILE");
+            const auto icd_tel = (tel_env && tel_env[0]) ? smrast::common::read_icd_telemetry_file(tel_env) : smrast::common::IcdTelemetry{};
+            if (icd_tel.dropped_draws > 0ull || icd_tel.tcs_fail_count > 0ull) {
+                fprintf(stderr, "[smrast_replay] ERROR: SMRAST_STRICT_NO_DROP=1 triggered (dropped_draws=%llu tcs_fail_count=%llu)\n",
+                        (unsigned long long)icd_tel.dropped_draws, (unsigned long long)icd_tel.tcs_fail_count);
+                return 17;
+            }
+        }
         printf("[smrast_replay --render] DONE! Executed=%zu, Dumped=%zu -> %s (pipes_compiled=%llu/%llu)\n",
                fi, rendered, render_out.c_str(), (unsigned long long)eng.stat_pipes_compiled, (unsigned long long)eng.stat_pipes_deferred);
         printf("[smrast_replay --stats] bda_exact=%llu bda_reloc=%llu bda_cr_fb=%llu sparse_binds=%llu sparse_fail=%llu pipe_fail=%llu ds_fail=%llu dsl_fail=%llu mem_fail=%llu buf_fail=%llu buf_bfail=%llu img_fail=%llu iv_fail=%llu bv_fail=%llu samp_fail=%llu mod_fail=%llu pl_fail=%llu miss_h=%llu img_fb(ovl=%llu sz=%llu al=%llu mt=%llu err=%llu) destroys=%llu susp_batch=%llu mem_wmiss=%llu xor_ops=%llu sub_fail=%llu v4(chunks=%llu as=%llu rays=%llu sbt=%llu qops=%llu mq=%llu)\n",

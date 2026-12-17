@@ -842,7 +842,7 @@ scb->light_batch.dep_img == dep_img);
             sm_ensure_nobind_pipes(dev, pipe);
         }
     }
-    use_fs_nobind = (force_nobind && pipe->fs_bindless_ok && pipe->fs_nobind_pipe != VK_NULL_HANDLE);
+    use_fs_nobind = (force_nobind && pipe->fs_bindless_ok && (pipe->fs_nobind_pipe != VK_NULL_HANDLE || (use_mode4 && !pipe->fs_orig_spv.empty())));
     use_vs_nobind = (force_nobind && pipe->vs_bindless_ok && pipe->vs_nobind_pipe != VK_NULL_HANDLE);
     use_mode5_single = false;
     s_m5_pipe = VK_NULL_HANDLE;

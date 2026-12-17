@@ -295,7 +295,7 @@ void sm_flush_ring_tris(uint base_p, uint out_bank, uint in_bank, bool out_cache
 void sm_emit_hw_tessellator_tri_main(std::ostringstream& ss, uint32_t srow_half) {
     ss << "    const uint SROW_HALF = " << srow_half << "u;\n";
     ss << R"GLSL(
-    if (!(sm_tess_outer[0] > 0.0 && sm_tess_outer[1] > 0.0 && sm_tess_outer[2] > 0.0)) return;
+    if (!(sm_tess_outer[0] > 0.0 && sm_tess_outer[1] > 0.0 && sm_tess_outer[2] > 0.0)) { if (sm_tess_count_only) sm_tess_patch[pbase + 1u].z = 0.0; return; }
     bool is_int = (sm_ts.spacing == 0u);
     bool orig_odd = (sm_ts.spacing == 2u);
     float lo = (sm_ts.spacing == 1u) ? 2.0 : 1.0;
@@ -327,7 +327,8 @@ void sm_emit_hw_tessellator_tri_main(std::ostringstream& ss, uint32_t srow_half)
     bool vk_ccw = (sm_ts.flags & 1u) != 0u;
 
     if ((is_int || inOdd) && fIn == SM_FXP_ONE && fO[0] == SM_FXP_ONE && fO[1] == SM_FXP_ONE && fO[2] == SM_FXP_ONE) {
-        if (lid == 0u) sm_sbase_prim = atomicAdd(sm_disp_cmds[14u], 1u);
+        if (sm_tess_count_only) { sm_tess_patch[pbase + 1u].z = uintBitsToFloat(1u); return; }
+        if (lid == 0u) sm_sbase_prim = sm_tess_det_base ? floatBitsToUint(sm_tess_patch[pbase + 1u].w) : atomicAdd(sm_disp_cmds[14u], 1u);
         barrier();
         uint dp = sm_sbase_prim;
         if (dp < sm_ts.max_out_prims) {
@@ -358,7 +359,8 @@ void sm_emit_hw_tessellator_tri_main(std::ostringstream& ss, uint32_t srow_half)
         }
         if (inOdd) total_prims += 1u;
     }
-    if (lid == 0u) sm_sbase_prim = atomicAdd(sm_disp_cmds[14u], total_prims);
+    if (sm_tess_count_only) { sm_tess_patch[pbase + 1u].z = uintBitsToFloat(total_prims); return; }
+    if (lid == 0u) sm_sbase_prim = sm_tess_det_base ? floatBitsToUint(sm_tess_patch[pbase + 1u].w) : atomicAdd(sm_disp_cmds[14u], total_prims);
     barrier();
     uint base_p = sm_sbase_prim;
     if (base_p >= sm_ts.max_out_prims) return;
@@ -473,7 +475,7 @@ void sm_emit_hw_tessellator_tri_main(std::ostringstream& ss, uint32_t srow_half)
 void sm_emit_hw_tessellator_quad_main(std::ostringstream& ss, uint32_t srow_half) {
     ss << "    const uint SROW_HALF = " << srow_half << "u;\n";
     ss << R"GLSL(
-    if (!(sm_tess_outer[0] > 0.0 && sm_tess_outer[1] > 0.0 && sm_tess_outer[2] > 0.0 && sm_tess_outer[3] > 0.0)) return;
+    if (!(sm_tess_outer[0] > 0.0 && sm_tess_outer[1] > 0.0 && sm_tess_outer[2] > 0.0 && sm_tess_outer[3] > 0.0)) { if (sm_tess_count_only) sm_tess_patch[pbase + 1u].z = 0.0; return; }
     bool is_int = (sm_ts.spacing == 0u);
     bool orig_odd = (sm_ts.spacing == 2u);
     float lo = (sm_ts.spacing == 1u) ? 2.0 : 1.0;
@@ -506,7 +508,8 @@ void sm_emit_hw_tessellator_quad_main(std::ostringstream& ss, uint32_t srow_half
 
     if ((is_int || orig_odd) && fIn[0] == SM_FXP_ONE && fIn[1] == SM_FXP_ONE &&
         fO[0] == SM_FXP_ONE && fO[1] == SM_FXP_ONE && fO[2] == SM_FXP_ONE && fO[3] == SM_FXP_ONE) {
-        if (lid == 0u) sm_sbase_prim = atomicAdd(sm_disp_cmds[14u], 2u);
+        if (sm_tess_count_only) { sm_tess_patch[pbase + 1u].z = uintBitsToFloat(2u); return; }
+        if (lid == 0u) sm_sbase_prim = sm_tess_det_base ? floatBitsToUint(sm_tess_patch[pbase + 1u].w) : atomicAdd(sm_disp_cmds[14u], 2u);
         barrier();
         uint dp = sm_sbase_prim;
         if (dp + 0u < sm_ts.max_out_prims) {
@@ -552,7 +555,8 @@ void sm_emit_hw_tessellator_quad_main(std::ostringstream& ss, uint32_t srow_half
             total_prims += uint(sq * 2);
         }
     }
-    if (lid == 0u) sm_sbase_prim = atomicAdd(sm_disp_cmds[14u], total_prims);
+    if (sm_tess_count_only) { sm_tess_patch[pbase + 1u].z = uintBitsToFloat(total_prims); return; }
+    if (lid == 0u) sm_sbase_prim = sm_tess_det_base ? floatBitsToUint(sm_tess_patch[pbase + 1u].w) : atomicAdd(sm_disp_cmds[14u], total_prims);
     barrier();
     uint base_p = sm_sbase_prim;
     if (base_p >= sm_ts.max_out_prims) return;

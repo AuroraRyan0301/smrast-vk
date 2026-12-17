@@ -48,6 +48,7 @@ static bool create_buf(SmDevice* dev, VkDeviceSize sz, VkBufferUsageFlags usage,
                        VkDeviceSize* out_mem_sz = nullptr) {
     bool use_bda = (out_bda != nullptr) && dev->has_bda && (dev->fn.GetBufferDeviceAddress != nullptr);
     if (use_bda) usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    bool want_bda_mem = use_bda || ((usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0);
     bool want_exp = export_fd && dev->hopper.has_ext_mem_fd &&
                     (sm_config().hopper_cluster || sm_config().hopper_cluster_init);
     VkExternalMemoryBufferCreateInfo embci{
@@ -70,7 +71,7 @@ static bool create_buf(SmDevice* dev, VkDeviceSize sz, VkBufferUsageFlags usage,
         want_exp ? (void*)&emai : nullptr,
         VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0
     };
-    void* mai_next = use_bda ? (void*)&afi : (want_exp ? (void*)&emai : nullptr);
+    void* mai_next = want_bda_mem ? (void*)&afi : (want_exp ? (void*)&emai : nullptr);
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, mai_next, mr.size, mt};
     VkResult ar = dev->fn.AllocateMemory(dev->real_dev, &mai, nullptr, &mem);
     if (ar != VK_SUCCESS && prefer_props != 0 && prefer_props != mem_props) {
@@ -86,7 +87,7 @@ static bool create_buf(SmDevice* dev, VkDeviceSize sz, VkBufferUsageFlags usage,
             if (want_exp) {
                 want_exp = false;
                 afi.pNext = nullptr;
-                mai.pNext = use_bda ? (void*)&afi : nullptr;
+                mai.pNext = want_bda_mem ? (void*)&afi : nullptr;
             }
             ar = dev->fn.AllocateMemory(dev->real_dev, &mai, nullptr, &mem);
         }
@@ -294,7 +295,8 @@ bool sm_ensure_geom_capacity(SmDevice* dev, uint32_t need_verts, uint32_t need_t
     uint32_t nv = std::min(SM_MAX_VERTS_PER_DRAW, std::max(need_verts, std::max(S.cap_verts * 2u, 1048576u)));
     uint32_t nt = std::min(SM_MAX_TRIS_PER_DRAW,  std::max(need_tris,  std::max(S.cap_tris  * 2u, 524288u)));
     // On >=48 GiB GPUs (e.g. 96 GB H20) at real-game resolutions (>=1024px), size wave slots 1..N-1 to
-    // 4M/1.8M up front so Indirect MegaBatches never trigger mid-frame reallocations!
+    // 2M/1M up front (1.1M/610k above the 900k/390k clip tail) so MegaBatches do not split at 148k verts
+    // while cutting per-aux-slot geometry VRAM ~52% vs 4M/2.5M (still grows on demand if req exceeds 2M/1M).
     if (slot_idx > 0u && S.clip_vert_buf == VK_NULL_HANDLE && (S.cur_w >= 1024u || S.cur_h >= 1024u) && dev->pd) {
         uint64_t dev_vram = 0;
         for (uint32_t hi = 0; hi < dev->pd->mem_props.memoryHeapCount; ++hi) {
@@ -302,8 +304,8 @@ bool sm_ensure_geom_capacity(SmDevice* dev, uint32_t need_verts, uint32_t need_t
                 dev_vram = std::max<uint64_t>(dev_vram, dev->pd->mem_props.memoryHeaps[hi].size);
         }
         if (dev_vram >= (48ULL << 30)) {
-            nv = std::max(nv, 4000000u);
-            nt = std::max(nt, SM_MAX_TRIS_PER_DRAW);
+            nv = std::max(nv, 2000000u);
+            nt = std::max(nt, 1000000u);
         }
     }
     // Always reserve extra tail space for near-plane clipped vertices/triangles!
@@ -442,28 +444,60 @@ bool sm_ensure_mesh_task_capacity(SmDevice* dev, uint32_t need_tasks) {
 }
 
 
-static VkPipeline make_internal_pipe(SmDevice* dev, const char* spv_path, VkPipelineLayout pl) {
+static VkPipeline make_internal_pipe(SmDevice* dev, const char* spv_path, VkPipelineLayout pl,
+                                     const VkSpecializationInfo* spec = nullptr, const char* stats_name = nullptr) {
     std::vector<uint32_t> spv;
     if (!load_spv_file(spv_path, spv)) return VK_NULL_HANDLE;
     VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, spv.size() * 4, spv.data()};
     VkShaderModule sm = VK_NULL_HANDLE;
     if (dev->fn.CreateShaderModule(dev->real_dev, &smci, nullptr, &sm) != VK_SUCCESS) return VK_NULL_HANDLE;
     VkPipelineCreateFlags pflags = sm_config().pipe_stats ? (VkPipelineCreateFlags)VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR : 0u;
-    VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, pflags,
-        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main"},
-        pl, VK_NULL_HANDLE, -1};
+    VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", spec};
+    VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, pflags, stage, pl, VK_NULL_HANDLE, -1};
     VkPipeline pipe = VK_NULL_HANDLE;
-    VkResult r = dev->fn.CreateComputePipelines(dev->real_dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipe);
+    VkResult r = dev->fn.CreateComputePipelines(dev->real_dev, dev->internal_pipe_cache, 1, &cpci, nullptr, &pipe);
     dev->fn.DestroyShaderModule(dev->real_dev, sm, nullptr);
     if (r != VK_SUCCESS) {
-        fprintf(stderr, "[SmRast] ERROR: CreateComputePipelines(%s) failed: %d\n", spv_path, r);
+        fprintf(stderr, "[SmRast] ERROR: CreateComputePipelines(%s) failed: %d\n", stats_name ? stats_name : spv_path, r);
         return VK_NULL_HANDLE;
     }
+    sm_note_pcache_dirty(dev);
     if (sm_config().pipe_stats) {
-        const char* base = strrchr(spv_path, '/');
-        sm_dump_pipe_stats(dev, pipe, "CORE", 0u, 0u, base ? base + 1 : spv_path);
+        const char* base = stats_name ? stats_name : strrchr(spv_path, '/');
+        sm_dump_pipe_stats(dev, pipe, "CORE", 0u, 0u, (stats_name ? stats_name : (base ? base + 1 : spv_path)));
     }
     return pipe;
+}
+
+static bool make_bin_mode_pipes(SmDevice* dev, const char* spv_path, const char* base_name, VkPipelineLayout pl, VkPipeline* out, uint32_t count = 4u) {
+    static const char* kModeTag[4] = {"leg", "mega_uni", "mega_het", "fquad"};
+    std::vector<uint32_t> spv;
+    if (!load_spv_file(spv_path, spv)) return false;
+    VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, spv.size() * 4, spv.data()};
+    VkShaderModule sm = VK_NULL_HANDLE;
+    if (dev->fn.CreateShaderModule(dev->real_dev, &smci, nullptr, &sm) != VK_SUCCESS) return false;
+    const bool ps = sm_config().pipe_stats;
+    VkPipelineCreateFlags pflags = ps ? (VkPipelineCreateFlags)VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR : 0u;
+    bool ok = true;
+    for (uint32_t m = 0; m < count; ++m) {
+        VkSpecializationMapEntry me{0u, 0u, sizeof(uint32_t)};
+        VkSpecializationInfo si{1u, &me, sizeof(uint32_t), &m};
+        VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", &si};
+        VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, pflags, stage, pl, VK_NULL_HANDLE, -1};
+        VkResult r = dev->fn.CreateComputePipelines(dev->real_dev, dev->internal_pipe_cache, 1, &cpci, nullptr, &out[m]);
+        if (r != VK_SUCCESS) {
+            fprintf(stderr, "[SmRast] ERROR: CreateComputePipelines(%s:%s) failed: %d\n", base_name, kModeTag[m], r);
+            ok = false; break;
+        }
+        sm_note_pcache_dirty(dev);
+        if (ps) {
+            char lbl[128];
+            snprintf(lbl, sizeof(lbl), "%s:%s", base_name, kModeTag[m]);
+            sm_dump_pipe_stats(dev, out[m], "CORE", 0u, m, lbl);
+        }
+    }
+    dev->fn.DestroyShaderModule(dev->real_dev, sm, nullptr);
+    return ok;
 }
 
 static uint64_t sm_query_device_vram(SmDevice* dev) {
@@ -609,7 +643,16 @@ static bool sm_init_raster_pipelines(SmDevice* dev, const char* shader_dir) {
             pipe = load_pipe(spv_name, pl);
     };
     R.clear_pipe      = load_pipe("smrast_clear.comp.spv",         R.clear_pl);
-    R.bin_pipe        = load_pipe("smrast_bin.comp.spv",           R.bin_pl);
+    {
+        char bp[512];
+        snprintf(bp, sizeof(bp), "%s/smrast_bin.comp.spv", shader_dir);
+        if (make_bin_mode_pipes(dev, bp, "smrast_bin.comp.spv", R.bin_pl, R.bin_pipes, 4u))
+            R.bin_pipe = R.bin_pipes[0];
+        if (!dev->pd || dev->pd->caps.max_compute_shared_mem >= 49152u) {
+            snprintf(bp, sizeof(bp), "%s/smrast_bin_striped.comp.spv", shader_dir);
+            (void)make_bin_mode_pipes(dev, bp, "smrast_bin_striped.comp.spv", R.bin_pl, R.bin_st_pipes, 2u);
+        }
+    }
     R.prim_bin_pipe   = load_pipe("smrast_prim_bin.comp.spv",      R.bin_pl);
     R.fine_pipe       = load_pipe("smrast_fine.comp.spv",          R.fine_pl);
     R.occ_fine_pipe   = load_pipe("smrast_occ_fine.comp.spv",      R.fine_pl);
@@ -621,7 +664,16 @@ static bool sm_init_raster_pipelines(SmDevice* dev, const char* shader_dir) {
     if (!R.clear_pipe || !R.bin_pipe || !R.prim_bin_pipe || !R.fine_pipe || !R.ind_prep_pipe ||
         !R.depth_only_pipe || !R.blit_pipe || !R.hiz_update_pipe || !R.xfb_pipe) return false;
     if (dev->has_bda) {
-        R.bin_bda_pipe  = load_pipe("smrast_bin_bda.comp.spv",  R.bin_pl);
+        {
+            char bp[512];
+            snprintf(bp, sizeof(bp), "%s/smrast_bin_bda.comp.spv", shader_dir);
+            if (make_bin_mode_pipes(dev, bp, "smrast_bin_bda.comp.spv", R.bin_pl, R.bin_bda_pipes, 4u))
+                R.bin_bda_pipe = R.bin_bda_pipes[0];
+            if (!dev->pd || dev->pd->caps.max_compute_shared_mem >= 49152u) {
+                snprintf(bp, sizeof(bp), "%s/smrast_bin_bda_striped.comp.spv", shader_dir);
+                (void)make_bin_mode_pipes(dev, bp, "smrast_bin_bda_striped.comp.spv", R.bin_pl, R.bin_bda_st_pipes, 2u);
+            }
+        }
         R.idx_scan_pipe = load_pipe("smrast_idx_scan.comp.spv", R.idx_scan_pl);
         load_push_only_pipe("smrast_mdi_compact.comp.spv", 128u, R.mdi_compact_pl, R.mdi_compact_pipe);
         load_push_only_pipe("smrast_qadd.comp.spv",         80u, R.qadd_pl,        R.qadd_pipe);
@@ -654,10 +706,8 @@ static bool sm_init_raster_pipelines(SmDevice* dev, const char* shader_dir) {
 static bool sm_init_raster_buffers(SmDevice* dev) {
     auto& R = dev->rast;
     const uint64_t dev_vram = sm_query_device_vram(dev);
-    R.num_slots = (dev_vram >= (80ULL << 30)) ? SM_MAX_RASTER_SLOTS
-                : ((dev_vram >= (64ULL << 30)) ? std::min<uint32_t>(16u, SM_MAX_RASTER_SLOTS)
-                : ((dev_vram >= (48ULL << 30)) ? std::min<uint32_t>(8u, SM_MAX_RASTER_SLOTS)
-                : ((dev_vram >= (24ULL << 30)) ? std::min<uint32_t>(4u, SM_MAX_RASTER_SLOTS) : 1u)));
+    R.num_slots = (dev_vram >= (48ULL << 30)) ? std::min<uint32_t>(8u, SM_MAX_RASTER_SLOTS)
+                : ((dev_vram >= (24ULL << 30)) ? std::min<uint32_t>(4u, SM_MAX_RASTER_SLOTS) : 1u);
     if (sm_config().num_slots > 0u) {
         R.num_slots = std::clamp(sm_config().num_slots, 1u, (uint32_t)SM_MAX_RASTER_SLOTS);
     }
@@ -667,9 +717,9 @@ static bool sm_init_raster_buffers(SmDevice* dev) {
     if (!sm_ensure_geom_capacity(dev, low_vram_gpu ? 1048576u : 4000000u, low_vram_gpu ? 524288u : SM_MAX_TRIS_PER_DRAW, 0u)) return false;
 
     VkBufferUsageFlags ssbo_u = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    // On <8 GiB GPUs, allocate a minimal 1 MiB placeholder and grow lazily to 1.5M on first TES/GS/Mesh draw
-    // so non-emit games save ~63 MiB VRAM while tessellation draws do not silently clamp at 21,845 tris.
-    R.cap_gs_verts = (dev_vram >= (24ULL << 30)) ? 3000000u : (low_vram_gpu ? 4096u : 1500000u);
+    // Allocate a minimal 1 MiB placeholder and grow lazily to 1.5M on first TES/GS/Mesh draw
+    // (draw_ubos.cpp) so non-emit workloads avoid ~768 MiB upfront and emit workloads still have full headroom.
+    R.cap_gs_verts = 4096u;
     if (!create_buf(dev, (VkDeviceSize)R.cap_gs_verts * SM_VERT_STRIDE_VEC4 * 16, ssbo_u,
                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, R.gs_vert_buf, R.gs_vert_mem, nullptr, 0, &R.gs_vert_bda)) return false;
     R.cap_tess_patch_vec4 = 2097152u; // 32 MB intermediate TCS -> TES patch storage on H20 HBM3
@@ -1130,7 +1180,8 @@ bool sm_ensure_vis_size(SmDevice* dev, uint32_t w, uint32_t h, uint32_t slot_idx
         uint64_t min_tb = (dev_vram_vis >= (24ULL << 30)) ? (32ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
         if (new_cap_tb < min_tb) new_cap_tb = min_tb;
     }
-    const uint64_t max_tb = (dev_vram_vis >= (48ULL << 30)) ? (512ULL * 1024ULL * 1024ULL)
+    const uint64_t max_tb = (slot_idx > 0u) ? (64ULL * 1024ULL * 1024ULL)
+                          : (dev_vram_vis >= (48ULL << 30)) ? (512ULL * 1024ULL * 1024ULL)
                           : ((dev_vram_vis >= (24ULL << 30)) ? (256ULL * 1024ULL * 1024ULL)
                              : (64ULL * 1024ULL * 1024ULL));
     if (new_cap_tb > max_tb) new_cap_tb = max_tb;
@@ -1273,7 +1324,7 @@ void sm_destroy_raster_engine(SmDevice* dev) {
     dev->fn.DeviceWaitIdle(dev->real_dev);
     sm_hopper_destroy(dev);
     auto dpipe = [&](VkPipeline& p) { if (p) { dev->fn.DestroyPipeline(dev->real_dev, p, nullptr); p = VK_NULL_HANDLE; } };
-    dpipe(R.clear_pipe); dpipe(R.bin_pipe); dpipe(R.bin_bda_pipe); dpipe(R.prim_bin_pipe); dpipe(R.fine_pipe); dpipe(R.occ_fine_pipe); dpipe(R.ind_prep_pipe); dpipe(R.mdi_compact_pipe); dpipe(R.qadd_pipe); dpipe(R.mesh_prep_pipe); dpipe(R.idx_scan_pipe);
+    dpipe(R.clear_pipe); R.bin_pipe = VK_NULL_HANDLE; R.bin_bda_pipe = VK_NULL_HANDLE; for (int _i = 0; _i < 4; ++_i) { dpipe(R.bin_pipes[_i]); dpipe(R.bin_bda_pipes[_i]); } for (int _i = 0; _i < 2; ++_i) { dpipe(R.bin_st_pipes[_i]); dpipe(R.bin_bda_st_pipes[_i]); } dpipe(R.prim_bin_pipe); dpipe(R.fine_pipe); dpipe(R.occ_fine_pipe); dpipe(R.ind_prep_pipe); dpipe(R.mdi_compact_pipe); dpipe(R.qadd_pipe); dpipe(R.mesh_prep_pipe); dpipe(R.idx_scan_pipe);
     if (R.mdi_compact_pl) { dev->fn.DestroyPipelineLayout(dev->real_dev, R.mdi_compact_pl, nullptr); R.mdi_compact_pl = VK_NULL_HANDLE; }
     if (R.qadd_pl)        { dev->fn.DestroyPipelineLayout(dev->real_dev, R.qadd_pl, nullptr);        R.qadd_pl = VK_NULL_HANDLE; }
     if (R.mesh_prep_pl)   { dev->fn.DestroyPipelineLayout(dev->real_dev, R.mesh_prep_pl, nullptr);   R.mesh_prep_pl = VK_NULL_HANDLE; }
@@ -1362,6 +1413,24 @@ void sm_destroy_raster_engine(SmDevice* dev) {
     R.mesh_task_bda = 0;
     dbuf(R.blit_scratch_buf, R.blit_scratch_mem);
     R.blit_scratch_sz = 0;
+    dbuf(R.dummy_buf, R.dummy_mem); R.dummy_buf_bda = 0;
+    dbuf(R.vs_ubo_buf, R.vs_ubo_mem); R.vs_ubo_ptr = nullptr; R.vs_ubo_bda = 0;
+    dbuf(R.gs_ubo_buf, R.gs_ubo_mem); R.gs_ubo_ptr = nullptr;
+    dbuf(R.tess_ubo_buf, R.tess_ubo_mem); R.tess_ubo_ptr = nullptr;
+    dbuf(R.fs_ubo_buf, R.fs_ubo_mem); R.fs_ubo_ptr = nullptr;
+    dbuf(R.clr_ubo_buf, R.clr_ubo_mem); R.clr_ubo_ptr = nullptr;
+    dbuf(R.batch_push_buf, R.batch_push_mem); R.batch_push_ptr = nullptr; R.batch_push_bda = 0;
+    dbuf(R.batch_dyn_off_buf, R.batch_dyn_off_mem); R.batch_dyn_off_ptr = nullptr; R.batch_dyn_off_bda = 0;
+    dbuf(R.xfb_state_buf, R.xfb_state_mem);
+    dbuf(R.xfb_meta_buf, R.xfb_meta_mem); R.xfb_meta_ptr = nullptr;
+    if (R.desc_pool) { dev->fn.DestroyDescriptorPool(dev->real_dev, R.desc_pool, nullptr); R.desc_pool = VK_NULL_HANDLE; }
+    auto dpl = [&](VkPipelineLayout& pl) { if (pl) { dev->fn.DestroyPipelineLayout(dev->real_dev, pl, nullptr); pl = VK_NULL_HANDLE; } };
+    auto ddsl = [&](VkDescriptorSetLayout& dl) { if (dl) { dev->fn.DestroyDescriptorSetLayout(dev->real_dev, dl, nullptr); dl = VK_NULL_HANDLE; } };
+    dpl(R.clear_pl); dpl(R.bin_pl); dpl(R.fine_pl); dpl(R.ind_prep_pl); dpl(R.depth_only_pl);
+    dpl(R.blit_pl); dpl(R.hiz_update_pl); dpl(R.xfb_pl); dpl(R.null_fs_occ_pl);
+    ddsl(R.clear_dsl); ddsl(R.bin_dsl); ddsl(R.fine_dsl); ddsl(R.ind_prep_dsl); ddsl(R.depth_only_dsl);
+    ddsl(R.blit_dsl); ddsl(R.hiz_update_dsl); ddsl(R.xfb_dsl);
+    ddsl(R.vs_int_dsl); ddsl(R.gs_int_dsl); ddsl(R.fs_int_dsl);
     for (auto& rb : R.retired_bufs) {
         if (rb.first)  dev->fn.DestroyBuffer(dev->real_dev, rb.first, nullptr);
         if (rb.second) dev->fn.FreeMemory(dev->real_dev, rb.second, nullptr);

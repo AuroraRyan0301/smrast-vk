@@ -13,6 +13,7 @@ Features:
 """
 import argparse
 import hashlib
+import math
 import json
 import os
 import secrets
@@ -431,6 +432,303 @@ def detect_trace_first_frame_id(trace_dir: str) -> int:
     return best if best is not None else 1
 
 
+def resolve_farm_shader_cache_dir(explicit: str = "") -> str:
+    if explicit:
+        return os.path.normpath(explicit)
+    for k, suffix in (("SMRAST_SHADER_CACHE_DIR", ""), ("XDG_CACHE_HOME", "smrast"), ("HOME", ".cache/smrast")):
+        v = os.environ.get(k, "").strip()
+        if v:
+            return os.path.normpath(os.path.join(v, suffix) if suffix else v)
+    return "/tmp/smrast_cache"
+
+
+def build_worker_cache_env(
+    base_env: Dict[str, str],
+    shader_cache_dir: str,
+    total_workers: int,
+    avail_cpus: int,
+    is_warmup: bool = False,
+    nv_cache_size_bytes: int = 8 * 1024 * 1024 * 1024,
+) -> Dict[str, str]:
+    env = dict(base_env)
+    if shader_cache_dir:
+        cdir = os.path.normpath(shader_cache_dir)
+        gl_dir = os.path.join(cdir, "nv_gl_cache")
+        cu_dir = os.path.join(cdir, "nv_cuda_cache")
+        os.makedirs(gl_dir, exist_ok=True)
+        os.makedirs(cu_dir, exist_ok=True)
+        env["SMRAST_SHADER_CACHE_DIR"] = cdir
+        env.setdefault("__GL_SHADER_DISK_CACHE", "1")
+        env.setdefault("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1")
+        env.setdefault("__GL_SHADER_DISK_CACHE_PATH", gl_dir)
+        env.setdefault("__GL_SHADER_DISK_CACHE_SIZE", str(nv_cache_size_bytes))
+        env.setdefault("CUDA_CACHE_DISABLE", "0")
+        env.setdefault("CUDA_CACHE_PATH", cu_dir)
+        env.setdefault("CUDA_CACHE_MAXSIZE", str(nv_cache_size_bytes))
+    if is_warmup:
+        env.setdefault("SMRAST_EAGER_MODE_VARIANTS", "1")
+        env.setdefault("SMRAST_ASYNC_COMPILE_WORKERS", str(max(4, min(avail_cpus, 16))))
+    else:
+        per_w = max(1, min(16, avail_cpus // max(1, total_workers)))
+        env.setdefault("SMRAST_ASYNC_COMPILE_WORKERS", str(per_w))
+        env.setdefault("SMRAST_STRICT_NO_DROP", "1")
+    return env
+
+
+
+SW_DEFAULT_WORKER_VRAM_BYTES = 14 * 1024 * 1024 * 1024
+
+
+def query_nvidia_smi_gpus() -> Dict[int, Dict[str, Any]]:
+    """Query per-GPU free/total VRAM (bytes) and compute capability via nvidia-smi."""
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,memory.free,memory.total,compute_cap",
+                "--format=csv,noheader,nounits",
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5.0,
+        )
+    except Exception:
+        return {}
+    info: Dict[int, Dict[str, Any]] = {}
+    for line in out.splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) < 4:
+            continue
+        try:
+            idx = int(parts[0])
+            free_mb = float(parts[1]) if parts[1] not in ("", "N/A", "[N/A]") else 0.0
+            total_mb = float(parts[2]) if parts[2] not in ("", "N/A", "[N/A]") else 0.0
+            cc_parts = parts[3].split(".", 1)
+            cc_maj = int(cc_parts[0]) if cc_parts and cc_parts[0].isdigit() else 0
+            cc_min = int(cc_parts[1]) if len(cc_parts) > 1 and cc_parts[1].isdigit() else 0
+            info[idx] = {
+                "free_bytes": int(max(0.0, free_mb) * 1024.0 * 1024.0),
+                "total_bytes": int(max(0.0, total_mb) * 1024.0 * 1024.0),
+                "cc_major": cc_maj,
+                "cc_minor": cc_min,
+            }
+        except ValueError:
+            continue
+    return info
+
+
+def is_sw_icd(icd_path: str, warmup_mfr: Optional[Dict[str, Any]] = None) -> bool:
+    if warmup_mfr and warmup_mfr.get("icd_kind"):
+        return str(warmup_mfr["icd_kind"]).strip().lower() == "sw"
+    return "smrast" in Path(icd_path or "").name.lower()
+
+
+def resolve_hopper_ptx(
+    mode: str,
+    sw_backend: bool,
+    gpu_indices: List[int],
+    gpu_info: Dict[int, Dict[str, Any]],
+    warmup_mfr: Optional[Dict[str, Any]] = None,
+    warmup_gpu: Optional[int] = None,
+    base_env: Optional[Dict[str, str]] = None,
+) -> Tuple[str, str]:
+    """Return a single uniform ('0'|'1', reason) for SMRAST_HOPPER_PTX across the whole job."""
+    m = (mode or "auto").strip().lower()
+    if m == "on":
+        return "1", "explicit-on"
+    if m == "off":
+        return "0", "explicit-off"
+    if m != "auto":
+        raise ValueError(f"invalid hopper_ptx mode '{mode}' (expected auto|on|off)")
+    if base_env:
+        ev = base_env.get("SMRAST_HOPPER_PTX", "").strip()
+        if ev in ("0", "1"):
+            return ev, "env-override"
+    if not sw_backend:
+        return "0", "hw-icd"
+    uniq = sorted(set(gpu_indices))
+    if not uniq:
+        return "0", "no-gpus"
+    ccs: Dict[int, int] = {}
+    for g in uniq:
+        cm = int((gpu_info.get(g) or {}).get("cc_major") or 0)
+        if cm <= 0 and warmup_mfr and warmup_gpu == g:
+            cm = int(warmup_mfr.get("cc_major") or 0)
+        if cm > 0:
+            ccs[g] = cm
+    if len(ccs) == len(uniq) and set(ccs.values()) == {9}:
+        return "1", "auto-hopper-uniform"
+    if 9 in ccs.values():
+        print(
+            f"[smrast_farm_scheduler] Hopper PTX auto-disabled: heterogeneous/unknown GPU cc={ccs} (uniformity required)",
+            file=sys.stderr,
+        )
+        return "0", "auto-mixed-cc-disabled"
+    return "0", "auto-non-hopper"
+
+
+def compute_vram_capped_slots(
+    gpu_slots: List[Tuple[int, int]],
+    gpu_info: Dict[int, Dict[str, Any]],
+    warmup_mfr: Optional[Dict[str, Any]],
+    warmup_gpu: Optional[int],
+    sw_backend: bool,
+    est_worker_vram_mb: int = 0,
+    max_workers_per_gpu: int = 0,
+    headroom_frac: float = 0.85,
+) -> Tuple[List[Tuple[int, int]], Dict[str, Any]]:
+    """Clamp per-GPU worker counts to floor(headroom_frac * free_vram / per_worker_vram)."""
+    if headroom_frac <= 0.0 or headroom_frac > 1.0:
+        raise ValueError(f"vram_headroom_frac must be in (0, 1], got {headroom_frac}")
+    per_gpu_req: Dict[int, int] = {}
+    gpu_order: List[int] = []
+    for g, _ in gpu_slots:
+        if g not in per_gpu_req:
+            per_gpu_req[g] = 0
+            gpu_order.append(g)
+        per_gpu_req[g] += 1
+
+    wp_used = int((warmup_mfr or {}).get("peak_vram_used_bytes") or 0)
+    if est_worker_vram_mb > 0:
+        per_worker_bytes = int(est_worker_vram_mb) * 1024 * 1024
+        est_source = "explicit"
+    elif wp_used > 0:
+        if sw_backend:
+            per_worker_bytes = max(wp_used, SW_DEFAULT_WORKER_VRAM_BYTES)
+            est_source = "warmup+sw-floor" if wp_used < SW_DEFAULT_WORKER_VRAM_BYTES else "warmup"
+        else:
+            per_worker_bytes = wp_used
+            est_source = "warmup"
+    elif sw_backend:
+        per_worker_bytes = SW_DEFAULT_WORKER_VRAM_BYTES
+        est_source = "sw-default"
+    else:
+        per_worker_bytes = 0
+        est_source = "none"
+
+    capped: List[Tuple[int, int]] = []
+    adjustments: List[Dict[str, Any]] = []
+    for g in gpu_order:
+        req = per_gpu_req[g]
+        eff = req
+        reasons: List[str] = []
+        free_b = int((gpu_info.get(g) or {}).get("free_bytes") or 0)
+        if free_b <= 0 and warmup_mfr and warmup_gpu == g:
+            wb = int(warmup_mfr.get("vram_budget_bytes") or 0)
+            wu = int(warmup_mfr.get("vram_usage_bytes") or 0)
+            free_b = max(0, wb - wu)
+        vram_cap: Optional[int] = None
+        if per_worker_bytes > 0 and free_b > 0:
+            vram_cap = max(1, int(math.floor(headroom_frac * free_b / per_worker_bytes)))
+            if vram_cap < eff:
+                eff = vram_cap
+                reasons.append(f"vram_cap={vram_cap}")
+        if max_workers_per_gpu > 0 and max_workers_per_gpu < eff:
+            eff = max_workers_per_gpu
+            reasons.append(f"max_workers_per_gpu={max_workers_per_gpu}")
+        if eff < req:
+            print(
+                f"[smrast_farm_scheduler] Capped gpu={g} workers {req} -> {eff} "
+                f"(free={free_b / (1 << 30):.2f} GiB, est={per_worker_bytes / (1 << 30):.2f} GiB [{est_source}], "
+                f"headroom={headroom_frac:.2f}, reasons={','.join(reasons)})",
+                file=sys.stderr,
+            )
+            adjustments.append({
+                "gpu": g,
+                "requested": req,
+                "effective": eff,
+                "free_vram_bytes": free_b,
+                "per_worker_vram_bytes": per_worker_bytes,
+                "vram_cap": vram_cap,
+                "reasons": reasons,
+            })
+        for si in range(eff):
+            capped.append((g, si))
+
+    meta = {
+        "est_worker_vram_bytes": per_worker_bytes,
+        "est_source": est_source,
+        "headroom_frac": headroom_frac,
+        "max_workers_per_gpu": max_workers_per_gpu,
+        "requested_total": len(gpu_slots),
+        "effective_total": len(capped),
+        "adjustments": adjustments,
+    }
+    return capped, meta
+
+
+def run_shared_cache_warmup(
+    replay_bin: str,
+    trace_dir: str,
+    icd_path: str,
+    gpu_idx: int,
+    backend_fp: str,
+    shader_cache_dir: str,
+    pcache_path: str = "",
+    avail_cpus: int = 8,
+    trace_digest: str = "",
+    hopper_ptx: str = "",
+) -> Dict[str, Any]:
+    td_key = trace_digest or os.path.abspath(trace_dir)
+    bin_mtime = "0"
+    try:
+        st = os.stat(replay_bin)
+        bin_mtime = f"{st.st_size}:{int(st.st_mtime)}"
+    except OSError:
+        pass
+    icd_mtime = "0"
+    try:
+        st = os.stat(icd_path)
+        icd_mtime = f"{st.st_size}:{int(st.st_mtime)}"
+    except OSError:
+        pass
+    ptx_tag = f"|ptx={hopper_ptx}" if hopper_ptx == "1" else ""
+    wkey = hashlib.sha256(
+        f"warmup-v1|{td_key}|{backend_fp}|{icd_path}|{icd_mtime}|{bin_mtime}{ptx_tag}".encode("utf-8")
+    ).hexdigest()[:16]
+    marker_dir = Path(shader_cache_dir) / "warmup_markers"
+    marker_dir.mkdir(parents=True, exist_ok=True)
+    marker_path = marker_dir / f"{wkey}.done"
+    if marker_path.exists():
+        cached_mfr: Dict[str, Any] = {}
+        try:
+            cached_mfr = json.loads(marker_path.read_text(encoding="utf-8")).get("mfr") or {}
+        except Exception:
+            cached_mfr = {}
+        return {"key": wkey, "ran": False, "skipped_cached": True, "rc": 0, "marker": str(marker_path), "mfr": cached_mfr}
+    mfr_tmp = marker_dir / f"{wkey}.{os.getpid()}.mfr.json"
+    cmd = [
+        replay_bin, trace_dir,
+        "--warmup-cache-only",
+        "--icd", icd_path,
+        "--gpu", str(gpu_idx),
+        "--mfr-json", str(mfr_tmp),
+    ]
+    if pcache_path:
+        cmd.extend(["--pcache", pcache_path])
+    env = build_worker_cache_env(os.environ, shader_cache_dir, total_workers=1, avail_cpus=avail_cpus, is_warmup=True)
+    if hopper_ptx in ("0", "1"):
+        env["SMRAST_HOPPER_PTX"] = hopper_ptx
+    t0 = time.monotonic()
+    proc = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    dt_ms = (time.monotonic() - t0) * 1000.0
+    mfr_data: Dict[str, Any] = {}
+    if mfr_tmp.exists():
+        try:
+            mfr_data = json.loads(mfr_tmp.read_text(encoding="utf-8"))
+        except Exception:
+            mfr_data = {}
+    if proc.returncode == 0:
+        tmp_mk = marker_dir / f"{wkey}.{os.getpid()}.tmp"
+        tmp_mk.write_text(json.dumps({"key": wkey, "elapsed_ms": round(dt_ms, 2), "mfr": mfr_data}, sort_keys=True), encoding="utf-8")
+        os.replace(tmp_mk, marker_path)
+    try:
+        mfr_tmp.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return {"key": wkey, "ran": True, "skipped_cached": False, "rc": int(proc.returncode), "elapsed_ms": round(dt_ms, 2), "marker": str(marker_path), "mfr": mfr_data, "tail": (proc.stdout or "")[-500:]}
+
+
 def run_farm_workers(
     db_path: str,
     backend_fp: str,
@@ -449,6 +747,14 @@ def run_farm_workers(
     max_consecutive_fails: int = 3,
     poll_sleep_sec: float = 0.5,
     trace_first_frame_id: int = 0,
+    shader_cache_dir: str = "",
+    warmup_cache: bool = False,
+    trace_digest: str = "",
+    est_worker_vram_mb: int = 0,
+    max_workers_per_gpu: int = 0,
+    vram_headroom_frac: float = 0.85,
+    hopper_ptx: str = "auto",
+    gpu_info_override: Optional[Dict[int, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Dynamic work-stealing GOP shard executor (Cycles WorkBalancer style over SQLite WAL leases)."""
     prefix = worker_prefix or socket.gethostname()
@@ -457,14 +763,48 @@ def run_farm_workers(
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
 
-    # Divide host affinity CPUs evenly across co-scheduled slots when replay_workers == 0.
-    eff_replay_workers = replay_workers
-    if eff_replay_workers <= 0:
-        try:
-            avail_cpus = len(os.sched_getaffinity(0))
-        except Exception:
-            avail_cpus = os.cpu_count() or 1
-        eff_replay_workers = max(1, avail_cpus // max(1, len(gpu_slots)))
+    try:
+        avail_cpus = len(os.sched_getaffinity(0))
+    except Exception:
+        avail_cpus = os.cpu_count() or 1
+    gpu_info = dict(gpu_info_override) if gpu_info_override is not None else query_nvidia_smi_gpus()
+    gpu_indices = [g for g, _ in gpu_slots]
+    warmup_gpu = gpu_slots[0][0] if gpu_slots else None
+    sw_pre = is_sw_icd(icd_path)
+    eff_hopper_ptx, hopper_ptx_reason = resolve_hopper_ptx(
+        hopper_ptx, sw_pre, gpu_indices, gpu_info, base_env=os.environ
+    )
+    eff_cache_dir = resolve_farm_shader_cache_dir(shader_cache_dir) if (shader_cache_dir or warmup_cache) else ""
+    warmup_info: Dict[str, Any] = {"ran": False, "skipped_cached": False}
+    if warmup_cache and gpu_slots:
+        warmup_info = run_shared_cache_warmup(
+            replay_bin=replay_bin, trace_dir=trace_dir, icd_path=icd_path,
+            gpu_idx=gpu_slots[0][0], backend_fp=backend_fp,
+            shader_cache_dir=eff_cache_dir, pcache_path=pcache_path,
+            avail_cpus=avail_cpus, trace_digest=trace_digest,
+            hopper_ptx=eff_hopper_ptx,
+        )
+        if warmup_info.get("rc", 0) != 0:
+            raise RuntimeError(f"shared cache warmup failed (rc={warmup_info.get('rc')}): {warmup_info.get('tail', '')}")
+    warmup_mfr = warmup_info.get("mfr") if isinstance(warmup_info.get("mfr"), dict) else {}
+    sw_backend = is_sw_icd(icd_path, warmup_mfr)
+    eff_hopper_ptx, hopper_ptx_reason = resolve_hopper_ptx(
+        hopper_ptx, sw_backend, gpu_indices, gpu_info,
+        warmup_mfr=warmup_mfr, warmup_gpu=warmup_gpu, base_env=os.environ,
+    )
+    if eff_hopper_ptx == "1" and hopper_ptx_reason == "auto-hopper-uniform":
+        print(f"[smrast_farm_scheduler] Auto-enabled SMRAST_HOPPER_PTX=1 uniformly across Hopper GPUs {sorted(set(gpu_indices))}", file=sys.stderr)
+    eff_gpu_slots, vram_cap_meta = compute_vram_capped_slots(
+        gpu_slots=gpu_slots,
+        gpu_info=gpu_info,
+        warmup_mfr=warmup_mfr,
+        warmup_gpu=warmup_gpu,
+        sw_backend=sw_backend,
+        est_worker_vram_mb=est_worker_vram_mb,
+        max_workers_per_gpu=max_workers_per_gpu,
+        headroom_frac=vram_headroom_frac,
+    )
+    eff_replay_workers = replay_workers if replay_workers > 0 else max(1, avail_cpus // max(1, len(eff_gpu_slots)))
 
     worker_stats: Dict[str, Dict[str, Any]] = {}
     stats_lock = threading.Lock()
@@ -472,7 +812,7 @@ def run_farm_workers(
 
     def worker_main(gpu_idx: int, slot_idx: int) -> None:
         wid = f"{prefix}-gpu{gpu_idx}-s{slot_idx}"
-        wstat = {"worker_id": wid, "gpu": gpu_idx, "slot": slot_idx, "completed": 0, "failed": 0, "frames": 0, "elapsed_ms": 0.0}
+        wstat = {"worker_id": wid, "gpu": gpu_idx, "slot": slot_idx, "completed": 0, "failed": 0, "frames": 0, "elapsed_ms": 0.0, "peak_vram_used_bytes": 0, "peak_vram_delta_bytes": 0}
         consec_fail = 0
         sched = FarmScheduler(db_path)
         try:
@@ -536,7 +876,9 @@ def run_farm_workers(
                 rc = -1
                 out_tail = ""
                 try:
-                    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                    w_env = build_worker_cache_env(os.environ, eff_cache_dir, total_workers=len(eff_gpu_slots), avail_cpus=avail_cpus, is_warmup=False)
+                    w_env["SMRAST_HOPPER_PTX"] = eff_hopper_ptx
+                    proc = subprocess.Popen(cmd, env=w_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
                     stdout_txt, _ = proc.communicate()
                     rc = int(proc.returncode or 0)
                     out_tail = (stdout_txt or "")[-2000:]
@@ -555,12 +897,18 @@ def run_farm_workers(
                         mfr = {}
                 writer_errs = int((mfr.get("writer") or {}).get("error_count") or 0)
                 submit_fails = int((mfr.get("stats") or {}).get("submit_fail") or 0)
-                ok = (rc == 0 and writer_errs == 0 and submit_fails == 0)
+                dropped_draws = int(mfr.get("dropped_draws") or 0)
+                tcs_fails = int(mfr.get("tcs_fail_count") or 0)
+                ok = (rc == 0 and writer_errs == 0 and submit_fails == 0 and dropped_draws == 0 and tcs_fails == 0)
 
                 if ok:
                     digest = _compute_shard_manifest_sha256(mfr_path, tap_dir, render_dir)
                     peak_cpu = int(mfr.get("rss_kib") or 0) * 1024
-                    peak_vram = int(mfr.get("peak_vram_delta_bytes") or mfr.get("peak_vram_used_bytes") or 0)
+                    peak_vram_used = int(mfr.get("peak_vram_used_bytes") or 0)
+                    peak_vram_delta = int(mfr.get("peak_vram_delta_bytes") or 0)
+                    peak_vram = peak_vram_used or peak_vram_delta
+                    wstat["peak_vram_used_bytes"] = max(wstat["peak_vram_used_bytes"], peak_vram_used)
+                    wstat["peak_vram_delta_bytes"] = max(wstat["peak_vram_delta_bytes"], peak_vram_delta)
                     sched.complete_shard(sk, wid, digest, elapsed_ms, peak_cpu, peak_vram, epoch, token)
                     nf = max(1, f1 - f0 + 1)
                     wstat["completed"] += 1
@@ -569,7 +917,7 @@ def run_farm_workers(
                     consec_fail = 0
                 else:
                     fatal = ("VK_ERROR_DEVICE_LOST" in out_tail)
-                    err_code = "VK_ERROR_DEVICE_LOST" if fatal else f"rc={rc}:werr={writer_errs}:sfail={submit_fails}"
+                    err_code = "VK_ERROR_DEVICE_LOST" if fatal else f"rc={rc}:werr={writer_errs}:sfail={submit_fails}:drop={dropped_draws}:tcs={tcs_fails}"
                     sched.fail_shard(sk, wid, err_code, fatal_device_lost=fatal, lease_epoch=epoch, lease_token=token)
                     wstat["failed"] += 1
                     consec_fail += 1
@@ -580,7 +928,7 @@ def run_farm_workers(
         with stats_lock:
             worker_stats[wid] = wstat
 
-    threads = [threading.Thread(target=worker_main, args=(g, si)) for (g, si) in gpu_slots]
+    threads = [threading.Thread(target=worker_main, args=(g, si)) for (g, si) in eff_gpu_slots]
     for th in threads:
         th.start()
     for th in threads:
@@ -593,13 +941,23 @@ def run_farm_workers(
         rep = sched.telemetry_report()
     finally:
         sched.close()
+    max_pv_used = max((int(w.get("peak_vram_used_bytes") or 0) for w in worker_stats.values()), default=0)
+    max_pv_delta = max((int(w.get("peak_vram_delta_bytes") or 0) for w in worker_stats.values()), default=0)
+    rep["peak_vram_used_bytes"] = max_pv_used
+    rep["peak_vram_delta_bytes"] = max_pv_delta
     return {
         "wall_s": round(wall_s, 3),
         "total_frames": total_frames,
         "aggregate_fps": round(total_frames / wall_s, 3),
         "replay_workers_per_slot": eff_replay_workers,
+        "effective_gpu_slots": [[g, si] for (g, si) in eff_gpu_slots],
+        "vram_cap": vram_cap_meta,
+        "hopper_ptx": eff_hopper_ptx,
+        "hopper_ptx_reason": hopper_ptx_reason,
         "workers": [worker_stats[k] for k in sorted(worker_stats.keys())],
         "telemetry": rep,
+        "warmup": warmup_info,
+        "shader_cache_dir": eff_cache_dir,
     }
 
 
@@ -721,6 +1079,106 @@ def run_self_test() -> int:
         assert sum3["telemetry"]["state_counts"]["COMPLETED"] == 1
         mfrs = list(out3.rglob("mfr.json"))
         assert len(mfrs) == 1 and json.loads(mfrs[0].read_text())["max_frames_seen"] == 66
+        # Verify warmup-cache-only runs once, skips on repeat, and propagates persistent cache env + thread cap
+        mock_w = Path(td) / "mock_warmup.py"
+        w_log = Path(td) / "w_log.txt"
+        mock_w.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            f"log = pathlib.Path({str(w_log)!r})\n"
+            "if '--warmup-cache-only' in args:\n"
+            "    with log.open('a') as f: f.write('WARMUP:' + os.environ.get('SMRAST_EAGER_MODE_VARIANTS','') + ':' + os.environ.get('SMRAST_SHADER_CACHE_DIR','') + '\\n')\n"
+            "    mfr = pathlib.Path(args[args.index('--mfr-json')+1])\n"
+            "    mfr.write_text(json.dumps({'warmup_cache_only': True, 'warmup_pipes_compiled': 7}))\n"
+            "    sys.exit(0)\n"
+            "with log.open('a') as f: f.write('WORK:' + os.environ.get('SMRAST_SHADER_CACHE_DIR','') + ':' + os.environ.get('SMRAST_STRICT_NO_DROP','') + ':' + os.environ.get('__GL_SHADER_DISK_CACHE_SIZE','') + '\\n')\n"
+            "mfr = pathlib.Path(args[args.index('--mfr-json')+1])\n"
+            "mfr.write_text(json.dumps({'rss_kib': 100, 'writer': {'error_count': 0}, 'stats': {'submit_fail': 0}}))\n",
+            encoding="utf-8",
+        )
+        mock_w.chmod(0o755)
+        cdir_test = str(Path(td) / "shared_cache")
+        db4 = str(Path(td) / "farm_w.db")
+        s4 = FarmScheduler(db4)
+        s4.enqueue_gop_shards("td4", "ck4", total_frames=4, gop_size=4, backend_fp="fp4", first_frame_id=1)
+        s4.close()
+        sum4 = run_farm_workers(db_path=db4, backend_fp="fp4", gpu_slots=[(0, 0), (0, 1)], replay_bin=str(mock_w),
+                                trace_dir=td, icd_path="/dev/null", out_dir=str(Path(td) / "out4"),
+                                shader_cache_dir=cdir_test, warmup_cache=True, trace_digest="td4",
+                                lease_sec=10.0, heartbeat_sec=1.0, poll_sleep_sec=0.05)
+        assert sum4["warmup"]["ran"] is True and sum4["warmup"]["skipped_cached"] is False, sum4["warmup"]
+        # Second warmup call with same key must skip
+        w2 = run_shared_cache_warmup(str(mock_w), td, "/dev/null", 0, "fp4", cdir_test, avail_cpus=8, trace_digest="td4")
+        assert w2["skipped_cached"] is True and w2["ran"] is False, w2
+        lines_w = w_log.read_text(encoding="utf-8").splitlines()
+        assert lines_w[0] == f"WARMUP:1:{cdir_test}", lines_w
+        assert any(ln == f"WORK:{cdir_test}:1:{8*1024*1024*1024}" for ln in lines_w), lines_w
+        env_cap = build_worker_cache_env({}, cdir_test, total_workers=4, avail_cpus=16, is_warmup=False)
+        assert env_cap["SMRAST_ASYNC_COMPILE_WORKERS"] == "4", env_cap
+        # D08: VRAM auto-cap & Hopper PTX uniform policy & peak_vram_used_bytes precedence
+        gi_mix = {
+            0: {"free_bytes": 70 << 30, "total_bytes": 72 << 30, "cc_major": 12, "cc_minor": 0},
+            1: {"free_bytes": 90 << 30, "total_bytes": 96 << 30, "cc_major": 9, "cc_minor": 0},
+        }
+        gi_hop = {
+            0: {"free_bytes": 90 << 30, "total_bytes": 96 << 30, "cc_major": 9, "cc_minor": 0},
+            1: {"free_bytes": 90 << 30, "total_bytes": 96 << 30, "cc_major": 9, "cc_minor": 0},
+        }
+        assert resolve_hopper_ptx("auto", True, [0, 1], gi_hop, base_env={}) == ("1", "auto-hopper-uniform")
+        assert resolve_hopper_ptx("auto", True, [0, 1], gi_mix, base_env={}) == ("0", "auto-mixed-cc-disabled")
+        assert resolve_hopper_ptx("auto", True, [0], gi_mix, base_env={}) == ("0", "auto-non-hopper")
+        assert resolve_hopper_ptx("auto", False, [0, 1], gi_hop, base_env={}) == ("0", "hw-icd")
+        assert resolve_hopper_ptx("off", True, [0], gi_hop, base_env={}) == ("0", "explicit-off")
+        assert resolve_hopper_ptx("on", True, [0], gi_mix, base_env={}) == ("1", "explicit-on")
+        assert resolve_hopper_ptx("auto", True, [0], gi_hop, base_env={"SMRAST_HOPPER_PTX": "0"}) == ("0", "env-override")
+        # floor(0.85 * 70 / 14) = 4 on gpu 0 (SW default floor), floor(0.85 * 90 / 20) = 3 with warmup=20GiB
+        cs1, cm1 = compute_vram_capped_slots([(0, i) for i in range(8)], gi_mix, {}, 0, True)
+        assert len(cs1) == 4 and cm1["est_source"] == "sw-default" and len(cm1["adjustments"]) == 1, (cs1, cm1)
+        cs2, cm2 = compute_vram_capped_slots([(1, i) for i in range(6)], gi_mix, {"peak_vram_used_bytes": 20 << 30}, 1, True)
+        assert len(cs2) == 3 and cm2["est_source"] == "warmup", (cs2, cm2)
+        cs3, _ = compute_vram_capped_slots([(0, i) for i in range(6)], gi_mix, {}, 0, False, est_worker_vram_mb=1024, max_workers_per_gpu=2)
+        assert len(cs3) == 2, cs3
+        # Tiny GPU still keeps at least 1 worker
+        cs4, _ = compute_vram_capped_slots([(0, 0), (0, 1)], {0: {"free_bytes": 4 << 30, "total_bytes": 4 << 30, "cc_major": 8, "cc_minor": 6}}, {}, 0, True)
+        assert cs4 == [(0, 0)], cs4
+        # peak_vram_used_bytes preferred over peak_vram_delta_bytes & vram_bytes + Hopper PTX env injected
+        mock_p = Path(td) / "mock_ptx.py"
+        p_log = Path(td) / "p_log.txt"
+        mock_p.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            f"log = pathlib.Path({str(p_log)!r})\n"
+            "mfr = pathlib.Path(args[args.index('--mfr-json')+1])\n"
+            "with log.open('a') as f: f.write(('W:' if '--warmup-cache-only' in args else 'R:') + os.environ.get('SMRAST_HOPPER_PTX','') + chr(10))\n"
+            "mfr.write_text(json.dumps({'icd_kind': 'sw', 'cc_major': 9, 'rss_kib': 200, 'vram_bytes': 99999999999, 'peak_vram_used_bytes': 55000000, 'peak_vram_delta_bytes': 42000000, 'writer': {'error_count': 0}, 'stats': {'submit_fail': 0}}))\n",
+            encoding="utf-8",
+        )
+        mock_p.chmod(0o755)
+        db5 = str(Path(td) / "farm_p.db")
+        s5 = FarmScheduler(db5)
+        s5.enqueue_gop_shards("td5", "ck5", total_frames=4, gop_size=2, backend_fp="fp5", first_frame_id=1)
+        s5.close()
+        sum5 = run_farm_workers(
+            db_path=db5, backend_fp="fp5", gpu_slots=[(0, i) for i in range(8)],
+            replay_bin=str(mock_p), trace_dir=td, icd_path="/tmp/libvulkan_smrast.so",
+            out_dir=str(Path(td) / "out5"), shader_cache_dir=str(Path(td) / "sc5"),
+            warmup_cache=True, trace_digest="td5", est_worker_vram_mb=30720,
+            lease_sec=10.0, heartbeat_sec=1.0, poll_sleep_sec=0.05,
+            gpu_info_override={0: {"free_bytes": 90 << 30, "total_bytes": 96 << 30, "cc_major": 9, "cc_minor": 0}},
+        )
+        assert sum5["hopper_ptx"] == "1" and sum5["hopper_ptx_reason"] == "auto-hopper-uniform", sum5
+        # floor(0.85 * 90 GiB / 30 GiB) = 2
+        assert len(sum5["effective_gpu_slots"]) == 2, sum5
+        assert sum5["telemetry"]["peak_vram_bytes"] == 55000000, sum5["telemetry"]
+        assert sum5["telemetry"]["peak_vram_used_bytes"] == 55000000, sum5["telemetry"]
+        assert sum5["telemetry"]["peak_vram_delta_bytes"] == 42000000, sum5["telemetry"]
+        plines = p_log.read_text(encoding="utf-8").splitlines()
+        assert plines[0] == "W:1" and all(x == "R:1" for x in plines[1:]), plines
+        # Cached warmup must still return mfr
+        w5_cached = run_shared_cache_warmup(str(mock_p), td, "/tmp/libvulkan_smrast.so", 0, "fp5", str(Path(td) / "sc5"), trace_digest="td5", hopper_ptx="1")
+        assert w5_cached["skipped_cached"] is True and w5_cached["mfr"].get("peak_vram_used_bytes") == 55000000, w5_cached
         print("[smrast_farm_scheduler] self-test PASS:", json.dumps(rep, sort_keys=True))
     return 0
 
@@ -743,9 +1201,15 @@ def main() -> int:
     ap.add_argument("--trace", default="")
     ap.add_argument("--icd", default="/usr/lib/x86_64-linux-gnu/libGLX_nvidia.so.0")
     ap.add_argument("--pcache", default="")
+    ap.add_argument("--shader-cache-dir", default="", help="Persistent shared shader/pcache/CUBIN root")
+    ap.add_argument("--warmup-cache", action="store_true", help="Run single-process --warmup-cache-only before spawning workers")
     ap.add_argument("--out-dir", default="")
     ap.add_argument("--replay-workers", type=int, default=0)
     ap.add_argument("--mem-budget-mb", type=int, default=0)
+    ap.add_argument("--est-worker-vram-mb", type=int, default=0, help="Estimated per-worker VRAM (MiB) for concurrency auto-cap (0 = auto)")
+    ap.add_argument("--max-workers-per-gpu", type=int, default=0, help="Hard cap on workers spawned per GPU (0 = unlimited)")
+    ap.add_argument("--vram-headroom-frac", type=float, default=0.85, help="Fraction of free VRAM usable by auto-capped workers (default 0.85)")
+    ap.add_argument("--hopper-ptx", choices=["auto", "on", "off"], default="auto", help="Uniform SMRAST_HOPPER_PTX policy (auto enables 1 only on uniform Hopper cc=9 SW)")
     ap.add_argument("--trace-first-frame-id", type=int, default=0, help="Override trace first frame ID (0 = auto-detect from fNNNNNN.smcl*)")
     ap.add_argument("--lease-sec", type=float, default=120.0)
     ap.add_argument("--heartbeat-sec", type=float, default=15.0)
@@ -790,6 +1254,13 @@ def main() -> int:
                 heartbeat_sec=args.heartbeat_sec,
                 extra_args=args.extra_arg,
                 trace_first_frame_id=args.trace_first_frame_id,
+                shader_cache_dir=args.shader_cache_dir,
+                warmup_cache=args.warmup_cache,
+                trace_digest=args.trace_digest,
+                est_worker_vram_mb=args.est_worker_vram_mb,
+                max_workers_per_gpu=args.max_workers_per_gpu,
+                vram_headroom_frac=args.vram_headroom_frac,
+                hopper_ptx=args.hopper_ptx,
             )
             if args.json_out:
                 Path(args.json_out).write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")

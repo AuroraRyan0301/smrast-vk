@@ -85,6 +85,18 @@ void sm_calllog_init_env() {
     if (g_cl.dirty_mode == DirtyMode::AUTO || g_cl.dirty_mode == DirtyMode::UFFD_WP) {
         uffd_wp_probe_init();
     }
+    if (const char* ru = getenv("SMRAST_REQUIRE_UFFD"); ru && atoi(ru) != 0 && !g_cl.uffd_wp_ready) {
+        const auto hq = smrast::common::probe_host_quota(/*probe_uffd=*/true);
+        fprintf(stderr, "[SmCallLog] FATAL: SMRAST_REQUIRE_UFFD=1 but uffd_wp is unavailable (%s); refusing silent fallback to writewatch\n",
+                hq.uffd_errno ? strerror(hq.uffd_errno) : (g_cl.pagemap_fd < 0 ? "pagemap_fd unavailable" : "self-test/mode failed"));
+        fflush(stderr);
+        g_cl.capture_errors.fetch_add(1u, std::memory_order_release);
+        g_cl.session_state.store(static_cast<uint8_t>(SmCaptureSessionState::Failed), std::memory_order_release);
+        if (g_cl.clear_refs_fd >= 0) { close(g_cl.clear_refs_fd); g_cl.clear_refs_fd = -1; }
+        if (g_cl.pagemap_fd >= 0) { close(g_cl.pagemap_fd); g_cl.pagemap_fd = -1; }
+        if (getenv("SMRAST_REQUIRE_UFFD_NO_EXIT") && atoi(getenv("SMRAST_REQUIRE_UFFD_NO_EXIT")) != 0) return;
+        std::_Exit(18);
+    }
     bool auto_touched = true;
     if (const char* at = getenv("SMRAST_CALLLOG_AUTO_TOUCHED"); at && *at) {
         auto_touched = (atoi(at) != 0);

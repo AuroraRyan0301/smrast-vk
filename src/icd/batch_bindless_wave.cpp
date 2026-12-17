@@ -727,12 +727,16 @@ void sm_wave_emit_one_bin(SmCommandBuffer* scb, const SmWaveRtJob& J, size_t wav
                         1u, 1u, J.extra_v_base, J.extra_t_base,
                         J.dbias_const, J.dbias_slope, J.dbias_clamp, J.line_width,
                         J.meta_base, J.K, eff_b_fl2 & ~0x30000000u, J.d0_min_db, J.d0_max_db, J.cap_tiles };
+        const uint32_t req_wgs = std::max<uint32_t>(1u, (J.total_tris + 63u) / 64u);
+        const uint32_t bin_wgs = std::min<uint32_t>(max_pers_wgs * 2u, req_wgs);
+        const uint32_t bin_by = (!J.is_indirect && req_wgs == bin_wgs)
+            ? sm_bin_stripe_y(dev->rast, S, J.use_mega_idx_reuse, J.total_tris, J.tx, J.ty, J.b_fl, bpc.flags2, J.extra_v_base, J.extra_t_base) : 1u;
         dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                J.use_mega_idx_reuse ? dev->rast.bin_bda_pipe : dev->rast.bin_pipe);
+                                sm_select_bin_pipe(dev->rast, J.use_mega_idx_reuse, J.b_fl, eff_b_fl2, bin_by > 1u));
         dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.bin_pl, 0, 1, &J.bin_ds, 0, nullptr);
         dev->fn.CmdPushConstants(scb->real_cb, dev->rast.bin_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bpc), &bpc);
         if (J.is_indirect) dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, (VkDeviceSize)SM_DC_MEGA_BIN_IND * 4u);
-        else               dev->fn.CmdDispatch(scb->real_cb, std::min<uint32_t>(max_pers_wgs * 2u, std::max<uint32_t>(1u, (J.total_tris + 63u) / 64u)), 1, 1);
+        else               dev->fn.CmdDispatch(scb->real_cb, bin_wgs, bin_by, 1u);
     }
     scb->comp_state_dirty = true;
     out_dpx_ok = ok;
@@ -1037,7 +1041,7 @@ void sm_wave_exec_stage2_wave(SmCommandBuffer* scb, const std::vector<SmWaveRtJo
                     last_bl = bl_idx;
                 }
             }
-            if (!fp->fs_batched_push_ok && mr.fs_push_size > 0 && !fp->layout->push_ranges.empty()) {
+            if (fp->fs_uses_push_constants && !fp->fs_batched_push_ok && mr.fs_push_size > 0 && !fp->layout->push_ranges.empty()) {
                 const uint32_t max_ps = std::min<uint32_t>(mr.fs_push_size, (uint32_t)sizeof(mr.fs_push_data));
                 for (const auto& pr : fp->layout->push_ranges) {
                     if (pr.offset < max_ps) {

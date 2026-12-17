@@ -1,5 +1,6 @@
 // pipe_layouts_modes.cpp — Pipeline layouts, RenderPass, Framebuffer, stats, and mode pipeline creation
 #include "pipe_local.h"
+#include "smrast/common/host_quota.h"
 
 VKAPI_ATTR VkResult VKAPI_CALL sm_CreatePipelineLayout(VkDevice d, const VkPipelineLayoutCreateInfo* ci, const VkAllocationCallbacks*, VkPipelineLayout* out) {
     if (!d || !ci || !out) return VK_ERROR_INITIALIZATION_FAILED;
@@ -366,32 +367,50 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateComputePipelines(
 std::atomic<bool> g_sm_process_exiting{false};
 static std::once_flag g_sm_atexit_once;
 
-static constexpr size_t SM_NV_PCACHE_MAX_BYTES = 2048ull * 1024u * 1024u;
+static size_t sm_nv_pcache_max_bytes() { return (size_t)sm_config().pcache_max_mb * 1024ull * 1024ull; }
 
-static std::string sm_get_nv_pcache_path() {
-    if (!sm_config().shader_cache_dir.empty()) return sm_config().shader_cache_dir + "/smrast_v13l_nv_pcache.bin";
-    return "/tmp/smrast_v13l_nv_pcache.bin";
+static std::string sm_format_drv_ver(const SmDeviceCapabilities& caps) {
+    if (caps.driver_ver.valid) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%u.%u.%u", caps.driver_ver.major, caps.driver_ver.minor, caps.driver_ver.patch);
+        return buf;
+    }
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "0x%x", caps.driver_version);
+    return buf;
+}
+
+static std::string sm_get_nv_pcache_path(const SmDevice* dev, bool* out_ephemeral = nullptr) {
+    const auto root = smrast::common::resolve_cache_root(sm_config().shader_cache_dir);
+    if (out_ephemeral) *out_ephemeral = root.is_ephemeral;
+    if (dev && dev->pd) {
+        return smrast::common::make_icd_pcache_path(
+            root.dir, sm_get_compiler_abi_tag(),
+            dev->pd->caps.vendor_id, dev->pd->caps.cc_major, dev->pd->caps.cc_minor,
+            sm_format_drv_ver(dev->pd->caps), dev->pd->props.pipelineCacheUUID);
+    }
+    static const uint8_t kZeroUuid[16]{};
+    return smrast::common::make_icd_pcache_path(root.dir, sm_get_compiler_abi_tag(), 0u, 0u, 0u, "0", kZeroUuid);
 }
 
 void sm_load_internal_pipe_cache(SmDevice* dev) {
     if (!dev || !dev->fn.CreatePipelineCache) return;
-    const std::string pcache_path = sm_get_nv_pcache_path();
+    bool pcache_eph = false;
+    const std::string pcache_path = sm_get_nv_pcache_path(dev, &pcache_eph);
+    if (pcache_eph && dev->pd && (dev->pd->caps.vendor_id == 0x10deu && dev->pd->caps.driver_ver.valid && dev->pd->caps.driver_ver.major < 550u)) {
+        static std::once_flag w_once;
+        std::call_once(w_once, [&]() {
+            fprintf(stderr, "[SmRast] WARN: using ephemeral shader cache '%s' on slow-JIT driver; set SMRAST_SHADER_CACHE_DIR to a persistent path\n", pcache_path.c_str());
+        });
+    }
     std::vector<uint8_t> init_data;
-    if (FILE* f = fopen(pcache_path.c_str(), "rb")) {
-        if (fseek(f, 0, SEEK_END) == 0) {
-            long sz = ftell(f);
-            if (sz > 0 && (size_t)sz <= SM_NV_PCACHE_MAX_BYTES && fseek(f, 0, SEEK_SET) == 0) {
-                init_data.resize((size_t)sz);
-                if (fread(init_data.data(), 1, (size_t)sz, f) != (size_t)sz)
-                    init_data.clear();
-            } else if (sz > 0 && (size_t)sz > SM_NV_PCACHE_MAX_BYTES) {
-                // Rotate oversized stale cache instead of permanently failing to save new pipelines.
-                fclose(f);
-                remove(pcache_path.c_str());
-                f = nullptr;
-            }
-        }
-        if (f) fclose(f);
+    const size_t max_bytes = sm_nv_pcache_max_bytes();
+    struct stat init_st{};
+    bool oversized = false;
+    const bool loaded = smrast::common::read_file_bounded(pcache_path, max_bytes, init_data, &init_st, &oversized);
+    if (oversized) {
+        fprintf(stderr, "[SmRast] WARN: internal pcache '%s' exceeds %zu MiB cap; starting fresh in-memory cache\n",
+                pcache_path.c_str(), max_bytes >> 20);
     }
     VkPipelineCacheCreateInfo pci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, nullptr, 0,
                                   init_data.size(), init_data.empty() ? nullptr : init_data.data()};
@@ -402,50 +421,62 @@ void sm_load_internal_pipe_cache(SmDevice* dev) {
         dev->pcache_last_saved_sz = 0;
     } else {
         dev->pcache_last_saved_sz = init_data.size();
+        if (loaded) {
+            dev->pcache_state.record_stat(init_st);
+            dev->pcache_state.last_fp = smrast::common::fingerprint_blob(init_data.data(), init_data.size());
+        }
     }
     const uint64_t now_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
     dev->pcache_last_save_ns.store(now_ns, std::memory_order_relaxed);
+    sm_write_icd_telemetry(dev);
 }
 
-void sm_save_internal_pipe_cache(SmDevice* dev) {
+void sm_save_internal_pipe_cache(SmDevice* dev, bool try_lock_only) {
     if (!dev || !dev->internal_pipe_cache || !dev->fn.GetPipelineCacheData) return;
     if (dev->pcache_dirty_cnt.load(std::memory_order_relaxed) == dev->pcache_saved_cnt.load(std::memory_order_relaxed))
         return;
-    std::lock_guard<std::mutex> slk(dev->pcache_save_mtx);
+    std::unique_lock<std::mutex> slk(dev->pcache_save_mtx, std::defer_lock);
+    if (try_lock_only) { if (!slk.try_lock()) return; }
+    else { slk.lock(); }
     uint32_t cur_dirty = dev->pcache_dirty_cnt.load(std::memory_order_relaxed);
     if (cur_dirty == dev->pcache_saved_cnt.load(std::memory_order_relaxed)) return;
-    size_t sz = 0;
-    if (dev->fn.GetPipelineCacheData(dev->real_dev, dev->internal_pipe_cache, &sz, nullptr) != VK_SUCCESS || sz == 0)
-        return;
+
+    const size_t max_bytes = sm_nv_pcache_max_bytes();
+    const std::string pcache_path = sm_get_nv_pcache_path(dev);
+    auto load_cur = [&](std::vector<uint8_t>& out, bool& oversized) -> bool {
+        size_t sz = 0;
+        if (dev->fn.GetPipelineCacheData(dev->real_dev, dev->internal_pipe_cache, &sz, nullptr) != VK_SUCCESS || sz == 0)
+            return false;
+        if (sz > max_bytes) { oversized = true; return false; }
+        out.resize(sz);
+        if (dev->fn.GetPipelineCacheData(dev->real_dev, dev->internal_pipe_cache, &sz, out.data()) != VK_SUCCESS || sz == 0)
+            return false;
+        out.resize(sz);
+        return true;
+    };
+    auto merge_disk = [&](const uint8_t* data, size_t len) -> bool {
+        if (!dev->fn.MergePipelineCaches || !dev->fn.CreatePipelineCache || !dev->fn.DestroyPipelineCache) return false;
+        VkPipelineCacheCreateInfo pci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, nullptr, 0, len, data};
+        VkPipelineCache disk_cache = VK_NULL_HANDLE;
+        if (dev->fn.CreatePipelineCache(dev->real_dev, &pci, nullptr, &disk_cache) != VK_SUCCESS || !disk_cache)
+            return false;
+        VkResult mr = dev->fn.MergePipelineCaches(dev->real_dev, dev->internal_pipe_cache, 1u, &disk_cache);
+        dev->fn.DestroyPipelineCache(dev->real_dev, disk_cache, nullptr);
+        return mr == VK_SUCCESS;
+    };
+    const auto res = smrast::common::save_pcache_atomic_merged(
+        pcache_path, max_bytes, dev->pcache_state, load_cur, merge_disk, /*do_fsync=*/true);
     const uint64_t now_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
-    if (sz > SM_NV_PCACHE_MAX_BYTES || sz == dev->pcache_last_saved_sz) {
-        // Skip redundant multi-hundred-MB writes on warm cache hits or capped caches.
+    if (res.oversized) {
+        fprintf(stderr, "[SmRast] WARN: internal pcache exceeded %zu MiB cap; keeping prior file untouched\n", max_bytes >> 20);
         dev->pcache_saved_cnt.store(cur_dirty, std::memory_order_relaxed);
         dev->pcache_last_save_ns.store(now_ns, std::memory_order_relaxed);
-        return;
-    }
-    std::vector<uint8_t> blob(sz);
-    if (dev->fn.GetPipelineCacheData(dev->real_dev, dev->internal_pipe_cache, &sz, blob.data()) != VK_SUCCESS || sz == 0)
-        return;
-    if (sz == dev->pcache_last_saved_sz) {
+    } else if (res.saved || res.unchanged) {
+        if (res.saved) dev->pcache_last_saved_sz = res.bytes_written;
         dev->pcache_saved_cnt.store(cur_dirty, std::memory_order_relaxed);
         dev->pcache_last_save_ns.store(now_ns, std::memory_order_relaxed);
-        return;
-    }
-    const std::string pcache_path = sm_get_nv_pcache_path();
-    const std::string tmp_path = pcache_path + ".tmp." + std::to_string((int)getpid());
-    if (FILE* f = fopen(tmp_path.c_str(), "wb")) {
-        bool ok = (fwrite(blob.data(), 1, sz, f) == sz);
-        fclose(f);
-        if (ok && rename(tmp_path.c_str(), pcache_path.c_str()) == 0) {
-            dev->pcache_last_saved_sz = sz;
-            dev->pcache_last_save_ns.store(now_ns, std::memory_order_relaxed);
-            dev->pcache_saved_cnt.store(cur_dirty, std::memory_order_relaxed);
-        } else {
-            remove(tmp_path.c_str());
-        }
     }
 }
 
@@ -454,10 +485,20 @@ static void sm_stop_all_async_compilers_at_exit();
 
 void sm_note_pcache_dirty(SmDevice* dev) {
     if (!dev) return;
-    dev->pcache_dirty_cnt.fetch_add(1u, std::memory_order_relaxed);
+    const uint32_t d = dev->pcache_dirty_cnt.fetch_add(1u, std::memory_order_relaxed) + 1u;
     std::call_once(g_sm_atexit_post_compile_once, []() {
         std::atexit(sm_stop_all_async_compilers_at_exit);
     });
+    if (dev->internal_pipe_cache == VK_NULL_HANDLE || g_sm_process_exiting.load(std::memory_order_acquire)) return;
+    const uint32_t sv = dev->pcache_saved_cnt.load(std::memory_order_relaxed);
+    bool due = (d >= sv + 64u);
+    if (!due && d > sv) {
+        const uint64_t now_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        const uint64_t prev_ns = dev->pcache_last_save_ns.load(std::memory_order_relaxed);
+        due = (now_ns >= prev_ns + 30000000000ull);
+    }
+    if (due) sm_save_internal_pipe_cache(dev, /*try_lock_only=*/true);
 }
 
 
@@ -535,6 +576,50 @@ static void sm_icd_dso_destructor() {
     sm_stop_all_async_compilers_at_exit();
 }
 
+void sm_write_icd_telemetry(const SmDevice* dev) {
+    if (!dev) return;
+    const char* tp = std::getenv("SMRAST_ICD_TELEMETRY_FILE");
+    if (!tp || !tp[0]) return;
+    const auto root = smrast::common::resolve_cache_root(sm_config().shader_cache_dir);
+    smrast::common::IcdTelemetry t{};
+    t.ptx_jit_ms = dev->hopper.ptx_jit_ms;
+    t.ptx_cubin_hits = dev->hopper.ptx_cubin_hits.load(std::memory_order_relaxed);
+    t.ptx_cubin_misses = dev->hopper.ptx_cubin_misses.load(std::memory_order_relaxed);
+    t.dropped_draws = dev->stat_dropped_draws.load(std::memory_order_relaxed);
+    t.tcs_fail_count = dev->stat_tcs_fail.load(std::memory_order_relaxed);
+    t.compiler_abi = sm_get_compiler_abi_tag();
+    t.shader_cache_dir = root.dir;
+    t.shader_cache_ephemeral = root.is_ephemeral;
+    smrast::common::write_icd_telemetry_file(tp, t);
+}
+
+static void sm_maybe_abort_strict_no_drop(const SmDevice* dev, const char* reason, uint64_t cnt) {
+    if (!sm_config().strict_no_drop) return;
+    sm_write_icd_telemetry(dev);
+    const char* tel = std::getenv("SMRAST_ICD_TELEMETRY_FILE");
+    const bool force_abort = (std::getenv("SMRAST_STRICT_NO_DROP_ABORT") != nullptr && std::atoi(std::getenv("SMRAST_STRICT_NO_DROP_ABORT")) != 0);
+    if (!tel || !tel[0] || force_abort) {
+        fprintf(stderr, "[SmRast FATAL] SMRAST_STRICT_NO_DROP=1 aborting on %s (count=%llu)\n",
+                reason ? reason : "unknown", (unsigned long long)cnt);
+        fflush(stderr);
+        std::_Exit(17);
+    }
+}
+
+void sm_record_dropped_draw(SmDevice* dev, const char* reason) {
+    if (!dev) return;
+    const uint64_t n = dev->stat_dropped_draws.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+    if (n <= 8ull || (n % 64ull) == 0ull || sm_config().strict_no_drop) sm_write_icd_telemetry(dev);
+    sm_maybe_abort_strict_no_drop(dev, reason, n);
+}
+
+void sm_record_tcs_fail(SmDevice* dev, const char* reason) {
+    if (!dev) return;
+    const uint64_t n = dev->stat_tcs_fail.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+    if (n <= 8ull || (n % 64ull) == 0ull || sm_config().strict_no_drop) sm_write_icd_telemetry(dev);
+    sm_maybe_abort_strict_no_drop(dev, reason, n);
+}
+
 void sm_start_async_compiler(SmDevice* dev) {
     if (!dev) return;
     std::call_once(g_sm_atexit_once, []() {
@@ -547,7 +632,8 @@ void sm_start_async_compiler(SmDevice* dev) {
     }
     static const bool kNoAsync = (sm_config().no_async_compile);
     if (kNoAsync) return;
-    const uint32_t n_workers = 4u;
+    const uint32_t n_workers = smrast::common::select_async_compile_workers(
+        smrast::common::cached_host_quota().effective_cpus, sm_config().async_compile_workers);
     dev->async_stop = false;
     dev->async_workers.reserve(n_workers);
     for (uint32_t i = 0; i < n_workers; ++i) {
@@ -556,8 +642,9 @@ void sm_start_async_compiler(SmDevice* dev) {
                 SmDevice::SmAsyncCompileJob job{};
                 {
                     std::unique_lock<std::mutex> lk(dev->async_mtx);
-                    dev->async_cv.wait(lk, [dev]() { return dev->async_stop || !dev->async_q.empty(); });
+                    dev->async_cv.wait(lk, [dev]() { return dev->async_stop || dev->async_drain_on_stop || !dev->async_q.empty(); });
                     if (dev->async_stop) return;
+                    if (dev->async_drain_on_stop && dev->async_q.empty()) return;
                     job = dev->async_q.front();
                     dev->async_q.pop_front();
                 }
@@ -565,7 +652,8 @@ void sm_start_async_compiler(SmDevice* dev) {
                 if (sp && !sp->destroyed.load(std::memory_order_acquire) && !g_sm_process_exiting.load(std::memory_order_acquire)) {
                     if (job.kind == 0u) {
                         sm_ensure_gfx_pipe_compiled(dev, sp);
-                        if (!sp->destroyed.load(std::memory_order_acquire) && !g_sm_process_exiting.load(std::memory_order_acquire) &&
+                        if (sm_config().eager_mode_variants &&
+                            !sp->destroyed.load(std::memory_order_acquire) && !g_sm_process_exiting.load(std::memory_order_acquire) &&
                             sp->fs_comp_pipe != VK_NULL_HANDLE && sp->fs_comp_mod != VK_NULL_HANDLE) {
                             sm_get_fs_mode_pipe(dev, sp, 1u, false);
                             if (sm_pipe_may_use_m4(sp) && (sp->fs_fused_blend_ok || sp->fs_fused_depth_ok) && !sp->destroyed.load(std::memory_order_acquire)) {
@@ -597,7 +685,7 @@ void sm_start_async_compiler(SmDevice* dev) {
                         save_due = (now_ns >= prev_ns + 250000000ull);
                     }
                     if (save_due && !g_sm_process_exiting.load(std::memory_order_acquire)) {
-                        sm_save_internal_pipe_cache(dev);
+                        sm_save_internal_pipe_cache(dev, true);
                     }
                 }
                 if (sp) sm_release_pipeline(dev, sp);
@@ -614,7 +702,10 @@ void sm_stop_async_compiler(SmDevice* dev) {
     }
     {
         std::lock_guard<std::mutex> lk(dev->async_mtx);
-        dev->async_stop = true;
+        if (sm_config().eager_mode_variants && !g_sm_process_exiting.load(std::memory_order_acquire))
+            dev->async_drain_on_stop = true;
+        else
+            dev->async_stop = true;
     }
     dev->async_cv.notify_all();
     for (auto& th : dev->async_workers) {
@@ -666,10 +757,13 @@ void sm_dump_pipe_stats(SmDevice* dev, VkPipeline pipe, const char* tag, uint32_
     if (pfnProps(dev->real_dev, &pinfo, &ecnt, nullptr) != VK_SUCCESS || ecnt == 0) return;
     std::vector<VkPipelineExecutablePropertiesKHR> eprops(ecnt, {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR});
     if (pfnProps(dev->real_dev, &pinfo, &ecnt, eprops.data()) != VK_SUCCESS) return;
-    const uint64_t max_warps = (dev->pd && dev->pd->props.deviceName[0] &&
-        (strstr(dev->pd->props.deviceName, "H100") || strstr(dev->pd->props.deviceName, "H20") ||
-         strstr(dev->pd->props.deviceName, "6000") || strstr(dev->pd->props.deviceName, "5090") ||
-         strstr(dev->pd->props.deviceName, "B200"))) ? 64ull : 48ull;
+    uint64_t max_warps = 48ull;
+    if (dev->pd && dev->pd->caps.vendor_id == 0x10DEu && dev->pd->caps.cc_major > 0u) {
+        const uint32_t cc = dev->pd->caps.cc_major * 10u + dev->pd->caps.cc_minor;
+        if (cc == 75u) max_warps = 32ull;
+        else if (cc == 70u || cc == 80u || cc == 90u || cc == 100u) max_warps = 64ull;
+        else max_warps = 48ull; // cc 8.6/8.9/12.0 (Ampere RTX, Ada, Blackwell RTX 5090/PRO 5000/6000D)
+    }
     for (uint32_t e = 0; e < ecnt; ++e) {
         VkPipelineExecutableInfoKHR einfo{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR, nullptr, pipe, e};
         uint32_t scnt = 0;
@@ -825,12 +919,15 @@ VkPipeline sm_get_fs_m4_pipe(SmDevice* dev, SmPipeline* sp, uint32_t var_mask, b
             SmDynUboDesc pinned_du{sp->fs_dyn_ubo_set, sp->fs_dyn_ubo_binding, sp->fs_batched_dyn_ubo_ok ? sp->fs_dyn_ubo_slot : 0xFFFFFFFFu};
             std::vector<uint32_t> md_spv;
             std::string md_err;
+            auto nb_hints = sp->fs_hints_copy;
+            nb_hints.enable_tbuf = false;
             if (!sm_lower_fragment_spirv_mode4(sp->fs_orig_spv, sp->fs_spec_copy.ptr(),
-                                               sp->layout->sm_set_index, sp->fs_hints_copy,
+                                               sp->layout->sm_set_index, nb_hints,
                                                md_spv, md_err, &sp->pipe_dyn_ubos_copy,
                                                false, nullptr,
                                                sp->fs_batched_push_ok,
                                                sp->fs_batched_dyn_ubo_ok ? &pinned_du : nullptr)) {
+                fprintf(stderr, "[SmRast ERROR] Mode4-nobind lower failed pipe #%u: %s\n", sp->seq_id, md_err.c_str());
                 return VK_NULL_HANDLE;
             }
             VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
@@ -843,6 +940,8 @@ VkPipeline sm_get_fs_m4_pipe(SmDevice* dev, SmPipeline* sp, uint32_t var_mask, b
                                   sp->fs_spec_copy.ptr(), vm, &built, sp->seq_id) == VK_SUCCESS &&
             built != VK_NULL_HANDLE) {
             __atomic_store_n(&sp->fs_m4_nobind_vars[vm], built, __ATOMIC_RELEASE);
+            if (sm_config().pipe_stats)
+                fprintf(stderr, "[SmPipeStats] FS_M4_NOBIND pipe #%u vm=%u\n", sp->seq_id, vm);
             return built;
         }
         return VK_NULL_HANDLE;

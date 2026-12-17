@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <unordered_set>
+#include <functional>
 #include <vector>
 
 bool sm_spirv_validate_stream(const std::vector<uint32_t>& spv) {
@@ -1142,6 +1143,263 @@ bool sm_lower_msaa_image_to_1x(std::vector<uint32_t>& spv) {
 //   - SPV_KHR_expect_assume -> OpCopyObject / drop AssumeTrue hint
 //   - SPV_KHR_cooperative_matrix -> SPV_NV_cooperative_matrix (Hopper Tensor Cores!)
 // =============================================================================
+
+static bool sm_spv_op_has_type_and_result(uint32_t op) {
+    // Opcodes WITHOUT (type_id, result_id) pair at words [1,2]:
+    // annotations, debug, header, types, declarations without type, control flow, stores, barriers.
+    switch (op) {
+        case 0u:   // OpNop
+        case 2u:   // OpSourceContinued
+        case 3u:   // OpSource
+        case 4u:   // OpSourceExtension
+        case 5u:   // OpName
+        case 6u:   // OpMemberName
+        case 7u:   // OpString (res only)
+        case 8u:   // OpLine
+        case 10u:  // OpExtension
+        case 11u:  // OpExtInstImport (res only)
+        case 14u:  // OpMemoryModel
+        case 15u:  // OpEntryPoint
+        case 16u:  // OpExecutionMode
+        case 17u:  // OpCapability
+        case 19u:  // OpTypeVoid
+        case 20u:  // OpTypeBool
+        case 21u:  // OpTypeInt
+        case 22u:  // OpTypeFloat
+        case 23u:  // OpTypeVector
+        case 24u:  // OpTypeMatrix
+        case 25u:  // OpTypeImage
+        case 26u:  // OpTypeSampler
+        case 27u:  // OpTypeSampledImage
+        case 28u:  // OpTypeArray
+        case 29u:  // OpTypeRuntimeArray
+        case 30u:  // OpTypeStruct
+        case 31u:  // OpTypeOpaque
+        case 32u:  // OpTypePointer
+        case 33u:  // OpTypeFunction
+        case 34u:  // OpTypeEvent
+        case 35u:  // OpTypeDeviceEvent
+        case 36u:  // OpTypeReserveId
+        case 37u:  // OpTypeQueue
+        case 38u:  // OpTypePipe
+        case 39u:  // OpTypeForwardPointer
+        case 56u:  // OpFunctionEnd
+        case 62u:  // OpStore
+        case 63u:  // OpCopyMemory
+        case 64u:  // OpCopyMemorySized
+        case 71u:  // OpDecorate
+        case 72u:  // OpMemberDecorate
+        case 73u:  // OpDecorationGroup
+        case 74u:  // OpGroupDecorate
+        case 75u:  // OpGroupMemberDecorate
+        case 99u:  // OpImageWrite
+        case 224u: // OpControlBarrier
+        case 225u: // OpMemoryBarrier
+        case 228u: // OpAtomicStore
+        case 246u: // OpLoopMerge
+        case 247u: // OpSelectionMerge
+        case 248u: // OpLabel
+        case 249u: // OpBranch
+        case 250u: // OpBranchConditional
+        case 251u: // OpSwitch
+        case 252u: // OpKill
+        case 253u: // OpReturn
+        case 254u: // OpReturnValue
+        case 255u: // OpUnreachable
+        case 256u: // OpLifetimeStart
+        case 257u: // OpLifetimeStop
+        case 317u: // OpNoLine
+        case 330u: // OpModuleProcessed
+        case 331u: // OpExecutionModeId
+        case 332u: // OpDecorateId
+        case 401u: // OpPtrEqual (has type+res - not here)
+            return op == 401u;
+        case 4416u: // OpDemoteToHelperInvocation
+        case 4418u: // OpTerminateInvocation
+        case 5632u: // OpDecorateString
+        case 5633u: // OpMemberDecorateString
+            return false;
+        default:
+            return true;
+    }
+}
+
+bool sm_lower_op_copy_logical_spirv(std::vector<uint32_t>& spv,
+                                    bool* out_failed,
+                                    std::string* out_err,
+                                    uint32_t max_leaves_per_op) {
+    if (out_failed) *out_failed = false;
+    if (out_err) out_err->clear();
+    if (!sm_spirv_validate_stream(spv)) return false;
+
+    bool has_cl = false;
+    for (size_t p = 5u; p < spv.size(); p += (spv[p] >> 16u)) {
+        if ((spv[p] & 0xFFFFu) == sm_spv::OpCopyLogical) { has_cl = true; break; }
+    }
+    if (!has_cl) return false;
+
+    auto fail = [&](const std::string& msg) -> bool {
+        if (out_failed) *out_failed = true;
+        if (out_err) *out_err = msg;
+        return false;
+    };
+
+    std::unordered_map<uint32_t, std::vector<uint32_t>> struct_members;
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> array_info; // elem_ty, len_id
+    std::unordered_map<uint32_t, uint32_t> int_width;
+    std::unordered_map<uint32_t, uint64_t> const_u64;
+    std::unordered_map<uint32_t, uint32_t> val_type;
+    std::unordered_set<uint32_t> defined_types;
+
+    for (size_t p = 5u; p < spv.size(); ) {
+        const uint32_t wc = spv[p] >> 16u;
+        const uint32_t op = spv[p] & 0xFFFFu;
+        if (op == sm_spv::OpTypeInt && wc == 4u) {
+            int_width[spv[p + 1u]] = spv[p + 2u];
+            defined_types.insert(spv[p + 1u]);
+        } else if (op == sm_spv::OpTypeStruct && wc >= 2u) {
+            std::vector<uint32_t> ms;
+            ms.reserve(wc - 2u);
+            for (uint32_t k = 2u; k < wc; ++k) ms.push_back(spv[p + k]);
+            struct_members[spv[p + 1u]] = std::move(ms);
+            defined_types.insert(spv[p + 1u]);
+        } else if (op == sm_spv::OpTypeArray && wc == 4u) {
+            array_info[spv[p + 1u]] = {spv[p + 2u], spv[p + 3u]};
+            defined_types.insert(spv[p + 1u]);
+        } else if (op >= 19u && op <= 38u && wc >= 2u) {
+            defined_types.insert(spv[p + 1u]);
+        } else if (op == sm_spv::OpConstant && wc >= 4u) {
+            auto wit = int_width.find(spv[p + 1u]);
+            if (wit != int_width.end()) {
+                uint64_t v = spv[p + 3u];
+                if (wit->second == 64u && wc >= 5u) v |= (uint64_t(spv[p + 4u]) << 32u);
+                const_u64[spv[p + 2u]] = v;
+            }
+            val_type[spv[p + 2u]] = spv[p + 1u];
+        } else if (op == sm_spv::OpConstantNull && wc == 3u) {
+            if (int_width.count(spv[p + 1u])) const_u64[spv[p + 2u]] = 0ull;
+            val_type[spv[p + 2u]] = spv[p + 1u];
+        } else if (wc >= 3u && sm_spv_op_has_type_and_result(op)) {
+            if (defined_types.count(spv[p + 1u])) {
+                val_type[spv[p + 2u]] = spv[p + 1u];
+            }
+        }
+        p += wc;
+    }
+
+    uint32_t next_id = spv[3u];
+    std::vector<uint32_t> out;
+    out.reserve(spv.size() + 128u);
+    for (size_t i = 0; i < 5u; ++i) out.push_back(spv[i]);
+
+    for (size_t p = 5u; p < spv.size(); ) {
+        const uint32_t wc = spv[p] >> 16u;
+        const uint32_t op = spv[p] & 0xFFFFu;
+        if (op != sm_spv::OpCopyLogical) {
+            out.insert(out.end(), spv.begin() + (ptrdiff_t)p, spv.begin() + (ptrdiff_t)(p + wc));
+            p += wc;
+            continue;
+        }
+        if (wc != 4u) return fail("OpCopyLogical invalid word count");
+        const uint32_t dst_ty = spv[p + 1u];
+        const uint32_t res_id = spv[p + 2u];
+        const uint32_t src_id = spv[p + 3u];
+        auto sit = val_type.find(src_id);
+        if (sit == val_type.end()) {
+            return fail("OpCopyLogical operand %" + std::to_string(src_id) + " has unknown type");
+        }
+        const uint32_t src_ty = sit->second;
+        uint32_t leaves = 0u;
+        std::string rec_err;
+
+        std::function<uint32_t(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t)> emit_copy =
+            [&](uint32_t dty, uint32_t sid, uint32_t sty, uint32_t want_id, uint32_t depth) -> uint32_t {
+                if (depth > 64u) { rec_err = "OpCopyLogical nesting exceeds 64"; return 0u; }
+                if (dty == sty) {
+                    if (want_id != 0u) {
+                        out.push_back(sm_spv::make_op(4u, sm_spv::OpCopyObject));
+                        out.push_back(dty); out.push_back(want_id); out.push_back(sid);
+                        return want_id;
+                    }
+                    return sid;
+                }
+                auto dsm = struct_members.find(dty);
+                auto ssm = struct_members.find(sty);
+                if (dsm != struct_members.end() && ssm != struct_members.end()) {
+                    const auto& dm = dsm->second;
+                    const auto& sm = ssm->second;
+                    if (dm.size() != sm.size()) {
+                        rec_err = "OpCopyLogical struct member count mismatch";
+                        return 0u;
+                    }
+                    std::vector<uint32_t> elems;
+                    elems.reserve(dm.size());
+                    for (uint32_t k = 0u; k < (uint32_t)dm.size(); ++k) {
+                        if (++leaves > max_leaves_per_op) {
+                            rec_err = "OpCopyLogical expansion exceeds limit (" + std::to_string(max_leaves_per_op) + ")";
+                            return 0u;
+                        }
+                        if (next_id >= 0x3FFFFF00u) { rec_err = "OpCopyLogical ID bound overflow"; return 0u; }
+                        const uint32_t ext = next_id++;
+                        out.push_back(sm_spv::make_op(5u, sm_spv::OpCompositeExtract));
+                        out.push_back(sm[k]); out.push_back(ext); out.push_back(sid); out.push_back(k);
+                        const uint32_t cv = emit_copy(dm[k], ext, sm[k], 0u, depth + 1u);
+                        if (cv == 0u) return 0u;
+                        elems.push_back(cv);
+                    }
+                    const uint32_t oid = want_id ? want_id : next_id++;
+                    out.push_back(sm_spv::make_op((uint32_t)(3u + elems.size()), sm_spv::OpCompositeConstruct));
+                    out.push_back(dty); out.push_back(oid);
+                    for (uint32_t cv : elems) out.push_back(cv);
+                    return oid;
+                }
+                auto dai = array_info.find(dty);
+                auto sai = array_info.find(sty);
+                if (dai != array_info.end() && sai != array_info.end()) {
+                    auto dl = const_u64.find(dai->second.second);
+                    auto sl = const_u64.find(sai->second.second);
+                    if (dl == const_u64.end() || sl == const_u64.end() || dl->second != sl->second) {
+                        rec_err = "OpCopyLogical array length non-constant or mismatch";
+                        return 0u;
+                    }
+                    const uint64_t n = dl->second;
+                    if (n > max_leaves_per_op || leaves + n > max_leaves_per_op) {
+                        rec_err = "OpCopyLogical array expansion exceeds limit (" + std::to_string(max_leaves_per_op) + ")";
+                        return 0u;
+                    }
+                    std::vector<uint32_t> elems;
+                    elems.reserve((size_t)n);
+                    for (uint32_t k = 0u; k < (uint32_t)n; ++k) {
+                        ++leaves;
+                        if (next_id >= 0x3FFFFF00u) { rec_err = "OpCopyLogical ID bound overflow"; return 0u; }
+                        const uint32_t ext = next_id++;
+                        out.push_back(sm_spv::make_op(5u, sm_spv::OpCompositeExtract));
+                        out.push_back(sai->second.first); out.push_back(ext); out.push_back(sid); out.push_back(k);
+                        const uint32_t cv = emit_copy(dai->second.first, ext, sai->second.first, 0u, depth + 1u);
+                        if (cv == 0u) return 0u;
+                        elems.push_back(cv);
+                    }
+                    const uint32_t oid = want_id ? want_id : next_id++;
+                    out.push_back(sm_spv::make_op((uint32_t)(3u + elems.size()), sm_spv::OpCompositeConstruct));
+                    out.push_back(dty); out.push_back(oid);
+                    for (uint32_t cv : elems) out.push_back(cv);
+                    return oid;
+                }
+                rec_err = "OpCopyLogical unsupported composite type pair (%" +
+                          std::to_string(dty) + " <- %" + std::to_string(sty) + ")";
+                return 0u;
+            };
+
+        if (emit_copy(dst_ty, src_id, src_ty, res_id, 0u) == 0u) {
+            return fail(rec_err.empty() ? "OpCopyLogical lowering failed" : rec_err);
+        }
+        p += wc;
+    }
+    out[3u] = next_id;
+    spv.swap(out);
+    return true;
+}
+
 bool sm_lower_wave_a4_spirv(std::vector<uint32_t>& spv, uint32_t lower_mask) {
     if (lower_mask == 0u || spv.size() < 5u || spv[0] != sm_spv::kMagicNumber) return false;
 

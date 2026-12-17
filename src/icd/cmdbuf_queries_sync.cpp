@@ -1213,7 +1213,12 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdEndQueryIndexedEXT(VkCommandBuffer cb, VkQueryP
         if (scb->active_xfb_qp == sqp && scb->active_xfb_idx == query) scb->active_xfb_qp = nullptr;
     }
 }
-VKAPI_ATTR VkResult VKAPI_CALL sm_MergePipelineCaches(VkDevice, VkPipelineCache, uint32_t, const VkPipelineCache*) { return VK_SUCCESS; }
+VKAPI_ATTR VkResult VKAPI_CALL sm_MergePipelineCaches(VkDevice d, VkPipelineCache dst, uint32_t cnt, const VkPipelineCache* srcs) {
+    auto* dev = reinterpret_cast<SmDevice*>(d);
+    if (dev && dev->real_dev && dev->fn.MergePipelineCaches)
+        return dev->fn.MergePipelineCaches(dev->real_dev, dst, cnt, srcs);
+    return VK_SUCCESS;
+}
 VKAPI_ATTR void VKAPI_CALL sm_GetDeviceMemoryCommitment(VkDevice, VkDeviceMemory, VkDeviceSize* pBytes) { if (pBytes) *pBytes = 0; }
 VKAPI_ATTR void VKAPI_CALL sm_GetRenderAreaGranularity(VkDevice, VkRenderPass, VkExtent2D* g) { if (g) *g = {16, 16}; }
 VKAPI_ATTR void VKAPI_CALL sm_GetImageSparseMemoryRequirements(VkDevice d, VkImage i, uint32_t* c, VkSparseImageMemoryRequirements* r) {

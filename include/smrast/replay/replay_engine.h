@@ -11,6 +11,7 @@
 #include "smrast/sync/retirement_queue.h"
 #include "smrast/trace/trace_scanner.h"
 #include "smrast/common/checked_math.h"
+#include "smrast/common/cache_key.h"
 #include "smrast/tap/visibility_provider.h"
 #include "smrast/tap/async_writer.h"
 #include "smrast/tap/output_pipeline.h"
@@ -603,6 +604,13 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     bool device_lost = false;
     VkPipelineCache pcache = VK_NULL_HANDLE;
     std::string pcache_path;
+    smrast::common::PcacheFileState pcache_state_{};
+    std::mutex pcache_save_mtx_;
+    std::atomic<uint32_t> stat_first_pipes_cnt{0};
+    double first_10_pipes_compile_ms = 0.0;
+    std::mutex first_pipes_mtx_;
+    bool warmup_parallel_ = false;
+    std::mutex pipe_maps_mtx_;
     struct LazyPipeRec {
         uint8_t op = 0;
         std::vector<uint8_t> payload;
@@ -1811,6 +1819,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     }
 
     VkPipeline resolve_pipe(uint64_t id);
+    uint32_t warmup_compile_all_lazy_pipes(uint32_t num_threads, const std::string& pool_dir, ZstdDec& zstd);
 
     static VkImageAspectFlags tap_full_aspect(VkFormat fmt, bool is_depth);
 

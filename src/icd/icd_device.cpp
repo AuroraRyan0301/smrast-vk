@@ -1155,7 +1155,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
     LOAD_D(CreateDescriptorSetLayout); LOAD_D(DestroyDescriptorSetLayout);
     LOAD_D(CreatePipelineLayout); LOAD_D(DestroyPipelineLayout);
     LOAD_D(CreateComputePipelines); LOAD_D(DestroyPipeline);
-    LOAD_D(CreatePipelineCache); LOAD_D(DestroyPipelineCache); LOAD_D(GetPipelineCacheData);
+    LOAD_D(CreatePipelineCache); LOAD_D(DestroyPipelineCache); LOAD_D(GetPipelineCacheData); LOAD_D(MergePipelineCaches);
     LOAD_D(CreateDescriptorPool); LOAD_D(DestroyDescriptorPool); LOAD_D(ResetDescriptorPool);
     LOAD_D(AllocateDescriptorSets); LOAD_D(FreeDescriptorSets); LOAD_D(UpdateDescriptorSets);
     LOAD_D(CreateCommandPool); LOAD_D(DestroyCommandPool); LOAD_D(ResetCommandPool);

@@ -1,3 +1,4 @@
+#include "smrast/common/cache_key.h"
 // smrast_caps_profile.cpp — Pure GPU-Free Capability Classification, Profile Matrix & Resource Planner
 // Zero Vulkan header dependency; unit-tested directly under ASan/UBSan.
 #define SMRAST_CAPS_NO_VULKAN
@@ -80,6 +81,8 @@ bool parse_micro_probe_line(const std::string& line, std::string& out_key, SmMic
         const double dv = std::strtod(v.c_str(), &endp);
         if (!endp || *endp != '\0') continue;
         if (k == "vram") { r.vram_bw_gbps = dv; any = true; }
+        else if (k == "vram_ce") { r.vram_ce_bw_gbps = dv; any = true; }
+        else if (k == "vram_cs") { r.vram_cs_bw_gbps = dv; any = true; }
         else if (k == "pcie") { r.pcie_d2h_bw_gbps = dv; any = true; }
         else if (k == "ratio") { r.vram_to_pcie_ratio = dv; any = true; }
         else if (k == "cached") { r.host_cached_read_gbps = dv; any = true; }
@@ -100,8 +103,9 @@ bool parse_micro_probe_line(const std::string& line, std::string& out_key, SmMic
 std::string format_micro_probe_line(const std::string& key, const SmMicroProbeResults& r) {
     char buf[512];
     std::snprintf(buf, sizeof(buf),
-                  "%s\tvram=%.4f pcie=%.4f ratio=%.4f cached=%.4f wc=%.4f sub_us=%.4f jit_ms=%.4f",
-                  key.c_str(), r.vram_bw_gbps, r.pcie_d2h_bw_gbps, r.vram_to_pcie_ratio,
+                  "%s\tvram=%.4f vram_ce=%.4f vram_cs=%.4f pcie=%.4f ratio=%.4f cached=%.4f wc=%.4f sub_us=%.4f jit_ms=%.4f",
+                  key.c_str(), r.vram_bw_gbps, r.vram_ce_bw_gbps, r.vram_cs_bw_gbps,
+                  r.pcie_d2h_bw_gbps, r.vram_to_pcie_ratio,
                   r.host_cached_read_gbps, r.host_wc_read_gbps, r.empty_submit_us, r.spirv_jit_ms);
     return std::string(buf);
 }
@@ -125,13 +129,9 @@ double pcie_theoretical_gbps(uint32_t gen, uint32_t width) {
 
 std::string sm_micro_probe_default_cache_path() {
     if (const char* e = std::getenv("SMRAST_MICROPROBE_CACHE"); e && *e) return std::string(e);
-    if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg && *xdg) {
-        return std::string(xdg) + "/smrast/microprobe_v2.cache";
-    }
-    if (const char* home = std::getenv("HOME"); home && *home) {
-        return std::string(home) + "/.cache/smrast/microprobe_v2.cache";
-    }
-    return "/tmp/smrast_microprobe_v2.cache";
+    const char* sdir = std::getenv("SMRAST_SHADER_CACHE_DIR");
+    const auto root = smrast::common::resolve_cache_root(sdir ? std::string(sdir) : std::string());
+    return root.dir + "/microprobe_v3.cache";
 }
 
 std::string sm_micro_probe_make_key(const std::string& uuid_hex, const std::string& driver_ver_str, const std::string& icd_kind) {
@@ -199,7 +199,7 @@ bool sm_micro_probe_cache_save(const std::string& path, const std::string& key, 
     {
         std::ofstream ofs(tmp, std::ios::trunc);
         if (!ofs.is_open()) return false;
-        ofs << "# smrast_microprobe_v2\n";
+        ofs << "# smrast_microprobe_v3\n";
         for (const auto& k : order) ofs << entries[k] << "\n";
         ofs.flush();
         if (!ofs.good()) { (void)std::remove(tmp.c_str()); return false; }

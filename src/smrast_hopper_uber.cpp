@@ -1692,7 +1692,15 @@ bool sm_hopper_try_uber_mega_bin_fine(SmCommandBuffer* scb,
     if (((bin_flags | fine_flags) & 0x10000000u) != 0u) return false;
     const bool kEnableMegaUber = sm_config().hopper_mega_uber;
     uint64_t eff_sync_bda = sync_bda ? sync_bda : H.sync_bda;
-    if (!kEnableMegaUber || !H.ready || !H.use_uber_kernel || !H.fn_uber_mega_bf || eff_sync_bda == 0) return false;
+    if (!kEnableMegaUber || !H.ready || !H.use_uber_kernel || eff_sync_bda == 0) return false;
+    if (!H.fn_uber_mega_bf && !H.mega_uber_tried.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(H.mega_uber_mtx);
+        if (!H.fn_uber_mega_bf && !H.mega_uber_tried.load(std::memory_order_relaxed)) {
+            sm_hopper_init_mega_uber(dev);
+            H.mega_uber_tried.store(true, std::memory_order_release);
+        }
+    }
+    if (!H.fn_uber_mega_bf) return false;
     if (K == 0 || clip_verts_bda == 0 || tris_bda == 0 || tile_counts_bda == 0 || tile_bins_bda == 0 ||
         vis_bda == 0 || depth_bda == 0 || active_tiles_bda == 0 || disp_cmds_bda == 0 || mega_meta_bda == 0)
         return false;

@@ -25,6 +25,10 @@ struct SmConfig {
     std::string backend_icd;          // SMRAST_BACKEND_ICD
     std::string shader_dir;           // SMRAST_SHADER_DIR
     std::string shader_cache_dir;     // SMRAST_SHADER_CACHE_DIR
+    uint32_t    pcache_max_mb = 2048u;// SMRAST_PCACHE_MAX_MB (clamped [64..8192])
+    uint32_t    async_compile_workers = 0u; // SMRAST_ASYNC_COMPILE_WORKERS (0 = auto clamp(eff_cpus/2,4,16))
+    bool        eager_mode_variants = false; // SMRAST_EAGER_MODE_VARIANTS (precompile mode 1/4/5 eagerly)
+    bool        strict_no_drop = false;      // SMRAST_STRICT_NO_DROP (fail closed on dropped draw / TCS failure)
     std::string profile = "auto";     // SMRAST_PROFILE (auto|h20|h100|rtx|mi300x|rdna|intel|generic)
     std::string raster_path;          // SMRAST_RASTER_PATH (auto|reference|optimized)
     std::string hopper_ptx;           // SMRAST_HOPPER_PTX ("1" enables Hopper PTX; disabled by default)
@@ -129,10 +133,6 @@ struct SmConfig {
     bool        hopper_no_depth64 = false;        // SMRAST_HOPPER_NO_DEPTH64
     bool        hopper_no_dpx_bin = false;        // SMRAST_HOPPER_NO_DPX_BIN
     bool        hopper_no_fine = false;           // SMRAST_HOPPER_NO_FINE
-    bool        hopper_no_fine_bpeel = false;     // SMRAST_HOPPER_NO_FINE_BPEEL
-    bool        hopper_no_fine_bpeel_cont = false;// SMRAST_HOPPER_NO_FINE_BPEEL_CONT
-    bool        hopper_no_fine_sp = false;        // SMRAST_HOPPER_NO_FINE_SP
-    bool        hopper_no_fine_sp_cont = false;   // SMRAST_HOPPER_NO_FINE_SP_CONT
     bool        hopper_no_fine_stn = false;       // SMRAST_HOPPER_NO_FINE_STN
     bool        hopper_no_fine_v17 = false;       // SMRAST_HOPPER_NO_FINE_V17
     bool        hopper_no_fused_ip = false;       // SMRAST_HOPPER_NO_FUSED_IP

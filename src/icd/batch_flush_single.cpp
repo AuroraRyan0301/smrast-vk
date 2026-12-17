@@ -671,6 +671,7 @@ void sm_batch_emit_blend_peel(SmBatchRasterCtx& ctx) {
                     (int)(B.fs_owner_pipe && B.fs_owner_pipe->fs_fused_depth_ok),
                     (int)(S.tile_count_bda != 0ULL), (int)(S.tile_bins_bda != 0ULL),
                     (void*)m4_pipe, (int)(m4_pipe != VK_NULL_HANDLE && B.fs_owner_pipe && m4_pipe == B.fs_owner_pipe->fs_comp_pipe));
+            sm_record_dropped_draw(dev, "batched_blend_mode4_unavailable");
         }
 }
 
@@ -802,6 +803,7 @@ void sm_batch_emit_discard_peel(SmBatchRasterCtx& ctx) {
             } else {
                 fprintf(stderr, "[SmRast ERROR] Mode-4 untruncated shader unavailable for batched discard draw (pipe=#%u dw=%d st=%d bda=%d)\n",
                         B.fs_owner_pipe->seq_id, (int)B.eff_dwrite, (int)B.eff_stest, (int)dev->has_bda);
+                sm_record_dropped_draw(dev, "batched_discard_mode4_unavailable");
             }
         }
 }

@@ -1,3 +1,4 @@
+#include <sys/wait.h>
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
@@ -20,6 +21,7 @@
 #include "smrast/trace/frame_ir.h"
 #include "smrast/replay/frame_driver.h"
 #include "smrast/common/checked_math.h"
+#include "smrast/common/cache_key.h"
 #include "smrast/common/host_quota.h"
 #include "smrast/common/ts_interval.h"
 #include "smrast/c_api.h"
@@ -7318,4 +7320,260 @@ TEST_CASE("ts_interval: oversized CB chunk split and GPU-active vs bubble interv
         CHECK_EQ(norm[1].start_ns, 0ull);
         CHECK_EQ(norm[1].end_ns, 70ull);
     }
+}
+
+TEST_CASE("cache_key: root resolution, ABI hash, 256-bucket spv, and pcache bucketing") {
+    using namespace smrast::common;
+    auto r1 = resolve_cache_root("/data/cache/", "/xdg", "/home/u");
+    CHECK(r1.dir == "/data/cache");
+    CHECK(!r1.is_ephemeral);
+
+    auto r2 = resolve_cache_root("/tmp/mycache", "/xdg", "/home/u");
+    CHECK(r2.dir == "/tmp/mycache");
+    CHECK(r2.is_ephemeral);
+
+    auto r3 = resolve_cache_root("", "/xdg", "/home/u");
+    CHECK(r3.dir == "/xdg/smrast");
+    CHECK(!r3.is_ephemeral);
+
+    auto r4 = resolve_cache_root("", "", "/home/u");
+    CHECK(r4.dir == "/home/u/.cache/smrast");
+    CHECK(!r4.is_ephemeral);
+
+    auto r5 = resolve_cache_root("", "", "");
+    CHECK(r5.dir == "/tmp/smrast_cache");
+    CHECK(r5.is_ephemeral);
+
+    CHECK(std::string(SMRAST_COMPILER_ABI_SRC_SHA).size() >= 3u);
+    auto a1 = make_compiler_abi_tag("0123456789abcdef", 0x10600u, 1u, "vk1.3_msaa4");
+    auto a2 = make_compiler_abi_tag("0123456789abcdee", 0x10600u, 1u, "vk1.3_msaa4");
+    auto a3 = make_compiler_abi_tag("0123456789abcdef", 0x10600u, 2u, "vk1.3_msaa4");
+    CHECK(a1.size() == 16u);
+    CHECK(a1 != a2);
+    CHECK(a1 != a3);
+
+    const std::string g1 = "#version 460\nvoid main(){}\n";
+    const std::string g2 = "#version 460\nvoid main(){ }\n";
+    auto h1 = hash_spv_source_hex("fs", a1, g1.data(), g1.size());
+    auto h2 = hash_spv_source_hex("fs", a1, g2.data(), g2.size());
+    auto h3 = hash_spv_source_hex("fs", a2, g1.data(), g1.size());
+    CHECK(h1.size() == 64u);
+    CHECK(h1 != h2);
+    CHECK(h1 != h3);
+    auto sp1 = make_spv_cache_path("/var/cache/sm", a1, "fs", h1);
+    CHECK(sp1 == "/var/cache/sm/spv/" + a1 + "/" + h1.substr(0, 2) + "/fs_" + h1 + ".spv");
+
+    uint8_t u1[16]{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    uint8_t u2[16]{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,17};
+    auto p1 = make_icd_pcache_path("/var/cache/sm", a1, 0x10deu, 9u, 0u, "535.161.08", u1);
+    auto p2 = make_icd_pcache_path("/var/cache/sm", a1, 0x10deu, 12u, 0u, "595.99.02", u1);
+    auto p3 = make_icd_pcache_path("/var/cache/sm", a1, 0x10deu, 9u, 0u, "535.161.08", u2);
+    CHECK(p1 != p2);
+    CHECK(p1 != p3);
+    CHECK(p1.find("/pcache/" + a1 + "/v10de_cc9_0_drv535.161.08_pcu0102030405060708090a0b0c0d0e0f10/icd.pcache") != std::string::npos);
+
+    auto c1 = make_ptx_cubin_path("/var/cache/sm", "fine_v17", ".version 8.2", 12, 9, 0, true, "535.161.08", false, true);
+    auto c2 = make_ptx_cubin_path("/var/cache/sm", "fine_v17", ".version 8.2", 12, 9, 0, true, "535.161.08", false, false);
+    CHECK(c1 != c2);
+    CHECK(c1.find("_sm90a_drv535.161.08.cubin") != std::string::npos);
+}
+
+TEST_CASE("cache_key: flocked multi-process pcache merge, atomic rename, and cap guard") {
+    using namespace smrast::common;
+    const std::string dir = "/tmp/smrast_ut_pcache_" + std::to_string((int)getpid());
+    const std::string path = dir + "/sub/test.pcache";
+    REQUIRE(mkdir_p(parent_dir_of(path)));
+
+    // 4 forked workers each add 1 unique byte token and merge disk state (sorted unique bytes = fake VkPipelineCache).
+    std::vector<pid_t> pids;
+    for (int w = 0; w < 4; ++w) {
+        pid_t pid = fork();
+        REQUIRE(pid >= 0);
+        if (pid == 0) {
+            PcacheFileState st{};
+            std::vector<uint8_t> items = {static_cast<uint8_t>('A' + w)};
+            auto load_cur = [&](std::vector<uint8_t>& out, bool&) -> bool {
+                std::sort(items.begin(), items.end());
+                items.erase(std::unique(items.begin(), items.end()), items.end());
+                out = items;
+                return true;
+            };
+            auto merge_disk = [&](const uint8_t* d, size_t n) -> bool {
+                items.insert(items.end(), d, d + n);
+                return true;
+            };
+            auto r = save_pcache_atomic_merged(path, 1024u, st, load_cur, merge_disk, /*do_fsync=*/false);
+            _exit((r.saved || r.unchanged) ? 0 : 1);
+        }
+        pids.push_back(pid);
+    }
+    for (pid_t pid : pids) {
+        int status = 0;
+        REQUIRE(waitpid(pid, &status, 0) == pid);
+        CHECK(WIFEXITED(status));
+        CHECK(WEXITSTATUS(status) == 0);
+    }
+    std::vector<uint8_t> final_blob;
+    REQUIRE(read_file_bounded(path, 1024u, final_blob));
+    CHECK(std::string(final_blob.begin(), final_blob.end()) == "ABCD");
+
+    // Oversized blob must leave prior file untouched.
+    PcacheFileState st2{};
+    auto r_ov = save_pcache_atomic_merged(
+        path, 8u, st2,
+        [](std::vector<uint8_t>& out, bool&) { out.assign(16u, 'Z'); return true; },
+        [](const uint8_t*, size_t) { return true; }, false);
+    CHECK(r_ov.oversized);
+    CHECK(!r_ov.saved);
+    std::vector<uint8_t> after_ov;
+    REQUIRE(read_file_bounded(path, 1024u, after_ov));
+    CHECK(std::string(after_ov.begin(), after_ov.end()) == "ABCD");
+
+    // Same-size 1-byte mutation must still save (not skipped on size equality).
+    PcacheFileState st3{};
+    struct stat fst{};
+    REQUIRE(stat(path.c_str(), &fst) == 0);
+    st3.record_stat(fst);
+    st3.last_fp = fingerprint_blob(after_ov.data(), after_ov.size());
+    auto r_mut = save_pcache_atomic_merged(
+        path, 1024u, st3,
+        [](std::vector<uint8_t>& out, bool&) { out = {'A','B','C','X'}; return true; },
+        [](const uint8_t*, size_t) { return true; }, false);
+    CHECK(r_mut.saved);
+    std::vector<uint8_t> after_mut;
+    REQUIRE(read_file_bounded(path, 1024u, after_mut));
+    CHECK(std::string(after_mut.begin(), after_mut.end()) == "ABCX");
+
+    std::remove(path.c_str());
+    std::remove((path + ".lock").c_str());
+    rmdir((dir + "/sub").c_str());
+    rmdir(dir.c_str());
+}
+
+TEST_CASE("cache_key: select_async_compile_workers scales with HostQuota and honors override") {
+    using smrast::common::select_async_compile_workers;
+    CHECK(select_async_compile_workers(1u, 0u) == 4u);
+    CHECK(select_async_compile_workers(8u, 0u) == 4u);
+    CHECK(select_async_compile_workers(16u, 0u) == 8u);
+    CHECK(select_async_compile_workers(47u, 0u) == 16u);
+    CHECK(select_async_compile_workers(64u, 0u) == 16u);
+    CHECK(select_async_compile_workers(64u, 2u) == 2u);
+    CHECK(select_async_compile_workers(64u, 128u) == 64u);
+}
+
+TEST_CASE("strict_no_drop: IcdTelemetry round-trip, gl_BuiltIn_14 rewrite, and SMRAST_REQUIRE_UFFD") {
+    using namespace smrast::common;
+    const std::string tp = "/tmp/smrast_ut_tel_" + std::to_string((int)getpid()) + ".txt";
+    IcdTelemetry w{};
+    w.ptx_jit_ms = 12.345;
+    w.ptx_cubin_hits = 16u;
+    w.ptx_cubin_misses = 2u;
+    w.dropped_draws = 3ull;
+    w.tcs_fail_count = 1ull;
+    w.compiler_abi = "abcdef0123456789";
+    w.shader_cache_dir = "/var/cache/smrast";
+    w.shader_cache_ephemeral = false;
+    REQUIRE(write_icd_telemetry_file(tp, w));
+    IcdTelemetry r = read_icd_telemetry_file(tp);
+    std::remove(tp.c_str());
+    CHECK(r.present);
+    CHECK(r.ptx_cubin_hits == 16u);
+    CHECK(r.ptx_cubin_misses == 2u);
+    CHECK(r.dropped_draws == 3ull);
+    CHECK(r.tcs_fail_count == 1ull);
+    CHECK(r.compiler_abi == "abcdef0123456789");
+    CHECK(r.shader_cache_dir == "/var/cache/smrast");
+    CHECK(!r.shader_cache_ephemeral);
+
+    // gl_BuiltIn_14 identifier boundary rewrite
+    const std::string src = "uint n = gl_BuiltIn_14; uint m = my_gl_BuiltIn_14x + gl_BuiltIn_14;";
+    const std::string dst = smrast::spirv::glsl::replace_ident(src, "gl_BuiltIn_14", "sm_ts.in_cp");
+    CHECK(dst == "uint n = sm_ts.in_cp; uint m = my_gl_BuiltIn_14x + sm_ts.in_cp;");
+
+    // SMRAST_REQUIRE_UFFD=1 with forced writewatch (uffd_wp_ready stays false) must exit 18
+    pid_t pid = fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        setenv("SMRAST_CALLLOG_DIR", "/tmp/smrast_ut_uffd_req", 1);
+        setenv("SMRAST_CALLLOG_DIRTY_MODE", "writewatch", 1);
+        setenv("SMRAST_REQUIRE_UFFD", "1", 1);
+        sm_calllog_init_env();
+        _exit(0);
+    }
+    int st = 0;
+    REQUIRE(waitpid(pid, &st, 0) == pid);
+    CHECK(WIFEXITED(st));
+    CHECK(WEXITSTATUS(st) == 18);
+    rmdir("/tmp/smrast_ut_uffd_req");
+}
+
+
+TEST_CASE("SPIR-V OpCopyLogical lowering (struct, nested array, fail-closed)") {
+    auto emit = [](std::vector<uint32_t>& s, uint32_t op, std::initializer_list<uint32_t> args) {
+        s.push_back((uint32_t(1u + args.size()) << 16u) | op);
+        for (uint32_t a : args) s.push_back(a);
+    };
+    auto count_op = [](const std::vector<uint32_t>& s, uint32_t target) {
+        size_t c = 0;
+        for (size_t p = 5; p < s.size(); p += (s[p] >> 16u)) if ((s[p] & 0xFFFFu) == target) ++c;
+        return c;
+    };
+    auto mk_hdr = [](uint32_t bound) {
+        return std::vector<uint32_t>{SM_SPIRV_MAGIC, 0x00010400u, 0u, bound, 0u};
+    };
+
+    // 1. Struct with nested fixed-size array: { float[2], uint }
+    auto spv = mk_hdr(20u);
+    emit(spv, sm_spv::OpTypeInt, {1u, 32u, 0u});
+    emit(spv, sm_spv::OpTypeFloat, {2u, 32u});
+    emit(spv, sm_spv::OpConstant, {1u, 3u, 2u}); // len=2
+    emit(spv, sm_spv::OpTypeArray, {4u, 2u, 3u}); // src float[2]
+    emit(spv, sm_spv::OpTypeArray, {5u, 2u, 3u}); // dst float[2]
+    emit(spv, sm_spv::OpTypeStruct, {6u, 4u, 1u}); // src struct
+    emit(spv, sm_spv::OpTypeStruct, {7u, 5u, 1u}); // dst struct
+    emit(spv, sm_spv::OpConstantNull, {6u, 10u});
+    emit(spv, sm_spv::OpCopyLogical, {7u, 11u, 10u});
+    bool failed = false; std::string err;
+    CHECK(sm_lower_op_copy_logical_spirv(spv, &failed, &err));
+    CHECK_FALSE(failed);
+    CHECK(err.empty());
+    CHECK(sm_spirv_validate_stream(spv));
+    CHECK(count_op(spv, sm_spv::OpCopyLogical) == 0u);
+    CHECK(count_op(spv, sm_spv::OpCompositeExtract) == 4u);
+    CHECK(count_op(spv, sm_spv::OpCompositeConstruct) == 2u);
+    // Final OpCompositeConstruct must preserve result id 11 and type 7
+    size_t last_p = 5;
+    for (size_t p = 5; p < spv.size(); p += (spv[p] >> 16u)) last_p = p;
+    CHECK((spv[last_p] & 0xFFFFu) == sm_spv::OpCompositeConstruct);
+    CHECK(spv[last_p + 1u] == 7u);
+    CHECK(spv[last_p + 2u] == 11u);
+    // Running again is a no-op
+    auto snap = spv;
+    CHECK_FALSE(sm_lower_op_copy_logical_spirv(spv, &failed, &err));
+    CHECK_FALSE(failed);
+    CHECK(spv == snap);
+
+    // 2. Fail-closed on oversized leaf expansion (max_leaves_per_op = 2)
+    auto spv_big = mk_hdr(20u);
+    emit(spv_big, sm_spv::OpTypeInt, {1u, 32u, 0u});
+    emit(spv_big, sm_spv::OpConstant, {1u, 2u, 8u});
+    emit(spv_big, sm_spv::OpTypeArray, {3u, 1u, 2u});
+    emit(spv_big, sm_spv::OpTypeArray, {4u, 1u, 2u});
+    emit(spv_big, sm_spv::OpConstantNull, {3u, 5u});
+    emit(spv_big, sm_spv::OpCopyLogical, {4u, 6u, 5u});
+    auto big_snap = spv_big;
+    CHECK_FALSE(sm_lower_op_copy_logical_spirv(spv_big, &failed, &err, 2u));
+    CHECK(failed);
+    CHECK_FALSE(err.empty());
+    CHECK(spv_big == big_snap);
+
+    // 3. Fail-closed on struct member count mismatch
+    auto spv_bad = mk_hdr(20u);
+    emit(spv_bad, sm_spv::OpTypeInt, {1u, 32u, 0u});
+    emit(spv_bad, sm_spv::OpTypeStruct, {2u, 1u});
+    emit(spv_bad, sm_spv::OpTypeStruct, {3u, 1u, 1u});
+    emit(spv_bad, sm_spv::OpConstantNull, {2u, 4u});
+    emit(spv_bad, sm_spv::OpCopyLogical, {3u, 5u, 4u});
+    CHECK_FALSE(sm_lower_op_copy_logical_spirv(spv_bad, &failed, &err));
+    CHECK(failed);
 }

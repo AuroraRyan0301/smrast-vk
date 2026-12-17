@@ -1,3 +1,4 @@
+#include <thread>
 // Part of libsmrast_replay (engine_resources)
 #include "smrast/replay/replay_engine.h"
 
@@ -527,17 +528,39 @@ bool VkReplayEngine::ensure_readback(VkDeviceSize bytes) {
 }
 
 VkPipeline VkReplayEngine::resolve_pipe(uint64_t id) {
-    auto pit = pipes.find(id);
-    if (pit != pipes.end()) return pit->second;
-    auto lit = lazy_pipes.find(id);
-    if (lit == lazy_pipes.end()) return VK_NULL_HANDLE;
-    struct ScopedPipeTimer {
-        double& acc;
-        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
-        ~ScopedPipeTimer() { acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); }
-    } _pt{prof_pipe_ms};
-    LazyPipeRec rec = std::move(lit->second);
-    lazy_pipes.erase(lit);
+    LazyPipeRec rec{};
+    {
+        std::unique_lock<std::mutex> mlk(pipe_maps_mtx_, std::defer_lock);
+        if (warmup_parallel_) mlk.lock();
+        auto pit = pipes.find(id);
+        if (pit != pipes.end()) return pit->second;
+        auto lit = lazy_pipes.find(id);
+        if (lit == lazy_pipes.end()) return VK_NULL_HANDLE;
+        rec = std::move(lit->second);
+        lazy_pipes.erase(lit);
+    }
+    const auto _pipe_t0 = std::chrono::steady_clock::now();
+    auto _record_pipe_time = [&]() {
+        const double dt = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _pipe_t0).count();
+        if (warmup_parallel_) {
+            std::lock_guard<std::mutex> flk(first_pipes_mtx_);
+            prof_pipe_ms += dt;
+            if (stat_first_pipes_cnt.load(std::memory_order_relaxed) < 10u) {
+                stat_first_pipes_cnt.fetch_add(1u, std::memory_order_relaxed);
+                first_10_pipes_compile_ms += dt;
+            }
+        } else {
+            prof_pipe_ms += dt;
+            if (stat_first_pipes_cnt.load(std::memory_order_relaxed) < 10u) {
+                stat_first_pipes_cnt.fetch_add(1u, std::memory_order_relaxed);
+                first_10_pipes_compile_ms += dt;
+            }
+        }
+    };
+    struct ScopedPipeRecord {
+        decltype(_record_pipe_time)& fn;
+        ~ScopedPipeRecord() { fn(); }
+    } _pt{_record_pipe_time};
     Cursor c{rec.payload.data(), rec.payload.size(), 0, true};
     if (rec.op == SMCL_OP_CREATE_COMP_PIPE) {
         if (tap_cfg.asset_mrt_enabled) {
@@ -549,7 +572,7 @@ VkPipeline VkReplayEngine::resolve_pipe(uint64_t id) {
         uint8_t ext_mask = c.u8();
         if (ext_mask & 1u) {
             uint64_t h0 = c.u64(), h1 = c.u64();
-            if (!sm && cur_zstd) sm = get_or_create_inline_mod(h0, h1, cur_pool_dir, *cur_zstd);
+            if (!sm && cur_zstd) { std::unique_lock<std::mutex> mlk(pipe_maps_mtx_, std::defer_lock); if (warmup_parallel_) mlk.lock(); sm = get_or_create_inline_mod(h0, h1, cur_pool_dir, *cur_zstd); }
         }
         VkPipelineShaderStageCreateFlags st_flags = (ext_mask & 2u) ? (VkPipelineShaderStageCreateFlags)c.u32() : 0u;
         uint32_t req_sg = (ext_mask & 4u) ? c.u32() : 0u;
@@ -571,8 +594,16 @@ VkPipeline VkReplayEngine::resolve_pipe(uint64_t id) {
         cpci.layout = rec.pl;
         VkPipeline p = VK_NULL_HANDLE;
         VkResult pr = (cpci.layout && cpci.stage.module) ? CreateComputePipelines(dev, pcache, 1, &cpci, nullptr, &p) : VK_ERROR_UNKNOWN;
-        if (pr == VK_SUCCESS && p) { pipes[id] = p; stat_pipes_compiled++; return p; }
-        stat_pipe_fail++;
+        if (pr == VK_SUCCESS && p) {
+            std::unique_lock<std::mutex> mlk(pipe_maps_mtx_, std::defer_lock);
+            if (warmup_parallel_) mlk.lock();
+            pipes[id] = p; stat_pipes_compiled++; return p;
+        }
+        {
+            std::unique_lock<std::mutex> mlk(pipe_maps_mtx_, std::defer_lock);
+            if (warmup_parallel_) mlk.lock();
+            stat_pipe_fail++;
+        }
         if (stat_pipe_fail <= 10)
             fprintf(stderr, "[replay] WARN: CreateComputePipelines(lazy) failed r=%d id=0x%llx layout=%p mod=%p\n",
                     (int)pr, (unsigned long long)id, (void*)cpci.layout, (void*)cpci.stage.module);
@@ -603,7 +634,7 @@ VkPipeline VkReplayEngine::resolve_pipe(uint64_t id) {
         uint64_t skey = (i < rec.stage_spv_keys.size()) ? rec.stage_spv_keys[i] : 0ull;
         if (ext_mask & 1u) {
             uint64_t h0 = c.u64(), h1 = c.u64();
-            if (!stages[i].module && cur_zstd) stages[i].module = get_or_create_inline_mod(h0, h1, cur_pool_dir, *cur_zstd);
+            if (!stages[i].module && cur_zstd) { std::unique_lock<std::mutex> mlk(pipe_maps_mtx_, std::defer_lock); if (warmup_parallel_) mlk.lock(); stages[i].module = get_or_create_inline_mod(h0, h1, cur_pool_dir, *cur_zstd); }
             skey = h0 ^ (h1 * 0x9E3779B97F4A7C15ull);
         }
         if (tap_cfg.enabled) {
@@ -775,6 +806,8 @@ VkPipeline VkReplayEngine::resolve_pipe(uint64_t id) {
     VkPipeline p = VK_NULL_HANDLE;
     VkResult pr = (gpci.layout && stc > 0) ? CreateGraphicsPipelines(dev, pcache, 1, &gpci, nullptr, &p) : VK_ERROR_UNKNOWN;
     if (pr == VK_SUCCESS && p) {
+        std::unique_lock<std::mutex> mlk(pipe_maps_mtx_, std::defer_lock);
+        if (warmup_parallel_) mlk.lock();
         pipes[id] = p;
         if (tap_cfg.enabled) {
             pmeta.blend0 = (!cbs.empty() && cbs[0].blendEnable != VK_FALSE);
@@ -786,11 +819,46 @@ VkPipeline VkReplayEngine::resolve_pipe(uint64_t id) {
         stat_pipes_compiled++;
         return p;
     }
-    stat_pipe_fail++;
+    {
+        std::unique_lock<std::mutex> mlk(pipe_maps_mtx_, std::defer_lock);
+        if (warmup_parallel_) mlk.lock();
+        stat_pipe_fail++;
+    }
     if (stat_pipe_fail <= 10)
         fprintf(stderr, "[replay] WARN: CreateGraphicsPipelines(lazy) failed r=%d id=0x%llx stc=%u mesh=%d layout=%p rp=%p\n",
                 (int)pr, (unsigned long long)id, stc, (int)is_mesh_pipe, (void*)gpci.layout, (void*)gpci.renderPass);
     return VK_NULL_HANDLE;
+}
+
+uint32_t VkReplayEngine::warmup_compile_all_lazy_pipes(uint32_t num_threads, const std::string& pool_dir, ZstdDec& zstd) {
+    if (lazy_pipes.empty()) return 0u;
+    std::vector<uint64_t> ids;
+    ids.reserve(lazy_pipes.size());
+    for (const auto& kv : lazy_pipes) ids.push_back(kv.first);
+    std::sort(ids.begin(), ids.end());
+    cur_pool_dir = pool_dir;
+    cur_zstd = &zstd;
+    const uint32_t n_th = std::max(1u, std::min<uint32_t>(num_threads, std::min<uint32_t>(16u, (uint32_t)ids.size())));
+    std::atomic<size_t> cursor{0u};
+    std::atomic<uint32_t> ok_cnt{0u};
+    warmup_parallel_ = (n_th > 1u);
+    auto run_worker = [&]() {
+        for (;;) {
+            size_t idx = cursor.fetch_add(1u, std::memory_order_relaxed);
+            if (idx >= ids.size()) break;
+            if (resolve_pipe(ids[idx]) != VK_NULL_HANDLE) ok_cnt.fetch_add(1u, std::memory_order_relaxed);
+        }
+    };
+    if (n_th == 1u) {
+        run_worker();
+    } else {
+        std::vector<std::thread> ths;
+        ths.reserve(n_th);
+        for (uint32_t i = 0u; i < n_th; ++i) ths.emplace_back(run_worker);
+        for (auto& th : ths) th.join();
+    }
+    warmup_parallel_ = false;
+    return ok_cnt.load(std::memory_order_relaxed);
 }
 
 } // namespace smrast::replay

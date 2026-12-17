@@ -12,6 +12,14 @@
 #include "smrast_internal.h"
 #include "smrast_hopper_ptx.h"
 #include "smrast_icd_internal.h"
+#include "smrast/common/cache_key.h"
+#include <thread>
+#include <vector>
+#include <spawn.h>
+#include <unistd.h>
+extern char** environ;
+#include <sys/wait.h>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -234,67 +242,6 @@ DONE:
 
 // Hopper TMA Async Bulk Buffer Copy (Global -> SMEM via mbarrier -> Global via bulk_group)
 // Requires 16B-aligned src_ptr, dst_ptr, total_bytes.
-.visible .entry hopper_tma_copy_buf(
-    .param .u64 src_ptr,
-    .param .u64 dst_ptr,
-    .param .u64 total_bytes
-)
-.reqntid 32, 1, 1
-{
-    .shared .align 128 .b8 smem[8192];
-    .shared .align 8 .b64 mbar;
-    .reg .u64 %rd<12>;
-    .reg .u32 %r<12>;
-    .reg .pred %p<6>;
-
-    ld.param.u64 %rd1, [src_ptr];
-    ld.param.u64 %rd2, [dst_ptr];
-    ld.param.u64 %rd3, [total_bytes];
-
-    mov.u32 %r1, %tid.x;
-    setp.ne.u32 %p1, %r1, 0;
-    @%p1 bra DONE;
-
-    mov.u32 %r2, %ctaid.x;
-    mov.u32 %r3, %nctaid.x;
-    mov.u32 %r4, smem;
-    mov.u32 %r5, mbar;
-    mbarrier.init.shared::cta.b64 [%r5], 1;
-
-    cvt.u64.u32 %rd4, %r2;
-    shl.b64 %rd4, %rd4, 13;       // off = ctaid * 8192
-    cvt.u64.u32 %rd5, %r3;
-    shl.b64 %rd5, %rd5, 13;       // stride = nctaid * 8192
-    mov.u32 %r6, 0;               // parity
-
-COPY_LOOP:
-    setp.ge.u64 %p2, %rd4, %rd3;
-    @%p2 bra COPY_DONE;
-    sub.u64 %rd6, %rd3, %rd4;
-    min.u64 %rd7, %rd6, 8192;
-    cvt.u32.u64 %r7, %rd7;
-    add.u64 %rd8, %rd1, %rd4;
-    add.u64 %rd9, %rd2, %rd4;
-
-    mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r5], %r7;
-    cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%r4], [%rd8], %r7, [%r5];
-
-WAIT_MB:
-    mbarrier.try_wait.parity.shared::cta.b64 %p3, [%r5], %r6;
-    @!%p3 bra WAIT_MB;
-    xor.b32 %r6, %r6, 1;
-
-    cp.async.bulk.global.shared::cta.bulk_group [%rd9], [%r4], %r7;
-    cp.async.bulk.commit_group;
-    cp.async.bulk.wait_group 0;
-
-    add.u64 %rd4, %rd4, %rd5;
-    bra COPY_LOOP;
-
-COPY_DONE:
-DONE:
-    ret;
-}
 
 // Opt 29.1: 256-thread vectorized BDA compute buffer copy (works on ALL BDA memory: DEVICE_LOCAL & HOST_VISIBLE,
 // ANY size & ANY alignment; stays 100% L2-hot on Hopper Compute Engine with ZERO GR<->CE copy-engine handoffs!)
@@ -2822,6 +2769,7 @@ static void probe_libcuda_hopper(SmDevice* dev, SmHopperBackend& H) {
         matched = (pDevGet(&cdev, 0) == 0);
     }
     if (!matched) return;
+    H.cu_device_idx = (int)cdev;
     int v = 0;
     if (pAttr(&v, 75 /* MAJOR */, cdev) == 0) H.cc_major = (uint32_t)v;
     if (pAttr(&v, 76 /* MINOR */, cdev) == 0) H.cc_minor = (uint32_t)v;
@@ -2902,38 +2850,56 @@ bool sm_hopper_init(SmDevice* dev) {
         H.sync_bda = dev->fn.GetBufferDeviceAddress(dev->real_dev, &bdai);
     }
 
-    // 2. Compile Hopper PTX 8.2 (sm_90a) modules inline via VK_NVX_binary_import
+    // 2. Compile Hopper PTX 8.2 (sm_90a) modules in parallel (with CUBIN disk cache & lazy mega-uber)
     auto t0 = std::chrono::steady_clock::now();
-    bool ok_tma  = compile_nvx_module(dev, "tma_clear_copy", kPtxTmaClearAndCopy, &H.mod_tma_clear);
-    if (ok_tma) {
-        get_nvx_fn(dev, H.mod_tma_clear, "hopper_tma_clear_u32", &H.fn_tma_clear_u32);
-        get_nvx_fn(dev, H.mod_tma_clear, "hopper_tma_clear_u64", &H.fn_tma_clear_u64);
-        get_nvx_fn(dev, H.mod_tma_clear, "hopper_tma_clear_16b", &H.fn_tma_clear_16b);
-        get_nvx_fn(dev, H.mod_tma_clear, "hopper_tma_copy_buf",  &H.fn_tma_copy_buf);
-        get_nvx_fn(dev, H.mod_tma_clear, "hopper_bda_copy_buf",   &H.fn_bda_copy_buf);
-        get_nvx_fn(dev, H.mod_tma_clear, "hopper_bda_copy_batch", &H.fn_bda_copy_batch);
+    std::atomic<bool> ok_mega_a{false}, ok_v17_a{false}, ok_stn_a{false}, ok_bin_a{false}, ok_fv17_a{false};
+    {
+        std::vector<std::thread> ths;
+        ths.reserve(10u);
+        ths.emplace_back([&]() {
+            if (compile_nvx_module(dev, "tma_clear_copy", kPtxTmaClearAndCopy, &H.mod_tma_clear)) {
+                get_nvx_fn(dev, H.mod_tma_clear, "hopper_tma_clear_u32", &H.fn_tma_clear_u32);
+                get_nvx_fn(dev, H.mod_tma_clear, "hopper_tma_clear_u64", &H.fn_tma_clear_u64);
+                get_nvx_fn(dev, H.mod_tma_clear, "hopper_tma_clear_16b", &H.fn_tma_clear_16b);
+                get_nvx_fn(dev, H.mod_tma_clear, "hopper_bda_copy_buf",   &H.fn_bda_copy_buf);
+                get_nvx_fn(dev, H.mod_tma_clear, "hopper_bda_copy_batch", &H.fn_bda_copy_batch);
+            }
+        });
+        ths.emplace_back([&]() {
+            if (compile_nvx_module(dev, "hiz_redux", kPtxHizRedux, &H.mod_hiz_redux))
+                get_nvx_fn(dev, H.mod_hiz_redux, "hopper_tma_hiz_redux", &H.fn_hiz_redux);
+        });
+        ths.emplace_back([&]() {
+            if (compile_nvx_module(dev, "depth_only", kPtxDepthOnly, &H.mod_depth_only))
+                get_nvx_fn(dev, H.mod_depth_only, "hopper_dpx_depth_only", &H.fn_depth_only);
+        });
+        ths.emplace_back([&]() {
+            if (compile_nvx_module(dev, "dpx_fine", kPtxDpxFine, &H.mod_dpx_fine))
+                get_nvx_fn(dev, H.mod_dpx_fine, "hopper_dpx_fine", &H.fn_dpx_fine);
+        });
+        if (H.use_uber_kernel) {
+            ths.emplace_back([&]() {
+                if (compile_nvx_module(dev, "uber_bin_fine_hiz", kPtxUberBinFineHiz, &H.mod_uber_rast))
+                    get_nvx_fn(dev, H.mod_uber_rast, "hopper_uber_bin_fine_hiz", &H.fn_uber_bin_fine);
+            });
+        }
+        if (cfg.hopper_mega_uber && H.use_uber_kernel) {
+            ths.emplace_back([&]() {
+                ok_mega_a.store(sm_hopper_init_mega_uber(dev), std::memory_order_release);
+                H.mega_uber_tried.store(true, std::memory_order_release);
+            });
+        }
+        ths.emplace_back([&]() { ok_v17_a.store(sm_hopper_init_v17(dev), std::memory_order_release); });
+        ths.emplace_back([&]() { ok_stn_a.store(sm_hopper_init_stencil(dev), std::memory_order_release); });
+        ths.emplace_back([&]() { ok_bin_a.store(sm_hopper_init_bin(dev), std::memory_order_release); });
+        ths.emplace_back([&]() { ok_fv17_a.store(sm_hopper_init_fine_v17(dev), std::memory_order_release); });
+        for (auto& th : ths) th.join();
     }
-    bool ok_hiz  = compile_nvx_module(dev, "hiz_redux", kPtxHizRedux, &H.mod_hiz_redux);
-    if (ok_hiz) {
-        get_nvx_fn(dev, H.mod_hiz_redux, "hopper_tma_hiz_redux", &H.fn_hiz_redux);
-    }
-    bool ok_dep  = compile_nvx_module(dev, "depth_only", kPtxDepthOnly, &H.mod_depth_only);
-    if (ok_dep) {
-        get_nvx_fn(dev, H.mod_depth_only, "hopper_dpx_depth_only", &H.fn_depth_only);
-    }
-    bool ok_fine = compile_nvx_module(dev, "dpx_fine", kPtxDpxFine, &H.mod_dpx_fine);
-    if (ok_fine) {
-        get_nvx_fn(dev, H.mod_dpx_fine, "hopper_dpx_fine", &H.fn_dpx_fine);
-    }
-    bool ok_uber = compile_nvx_module(dev, "uber_bin_fine_hiz", kPtxUberBinFineHiz, &H.mod_uber_rast);
-    if (ok_uber) {
-        get_nvx_fn(dev, H.mod_uber_rast, "hopper_uber_bin_fine_hiz", &H.fn_uber_bin_fine);
-    }
-    bool ok_mega = sm_hopper_init_mega_uber(dev);
-    bool ok_v17  = sm_hopper_init_v17(dev);
-    bool ok_stn  = sm_hopper_init_stencil(dev);
-    bool ok_bin  = sm_hopper_init_bin(dev);
-    bool ok_fv17 = sm_hopper_init_fine_v17(dev);
+    bool ok_mega = ok_mega_a.load(std::memory_order_acquire);
+    bool ok_v17  = ok_v17_a.load(std::memory_order_acquire);
+    bool ok_stn  = ok_stn_a.load(std::memory_order_acquire);
+    bool ok_bin  = ok_bin_a.load(std::memory_order_acquire);
+    bool ok_fv17 = ok_fv17_a.load(std::memory_order_acquire);
     bool ok_cluster = sm_hopper_cluster_init(dev);
     if (ok_cluster) {
         auto& S0 = dev->rast.slots[0];
@@ -2947,6 +2913,8 @@ bool sm_hopper_init(SmDevice* dev) {
         }
     }
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    H.ptx_jit_ms = ms;
+    sm_write_icd_telemetry(dev);
 
     // Populate Multi-Queue Async Compute pool from H20's backend compute queues
     for (auto* sq : dev->queues) {
@@ -2958,9 +2926,9 @@ bool sm_hopper_init(SmDevice* dev) {
     if (H.ready && (cfg.prof || cfg.debug_caps || cfg.hopper_debug)) {
         fprintf(stderr,
                 "[SmRast-Hopper] ACTIVE: sm_%u%u (%u SMs, %u KB SMEM, %u MB L2, Cluster=%d/%d, AsyncQ=%zu) | "
-                "PTX 8.2 JIT %.1f ms | TMA=%d HiZ=%d Dep=%d Fine=%d Uber(%u CTAs)=%d MegaUber=%d FusedIP=%d(1cta=%d) SubPaint=%d Paint64=%d/%d FineSP=%d SmallStn=%d FineStn=%d DefLight=%d Bin=%d FineV17=%d BPeel=%d\n",
+                "PTX 8.2 JIT %.1f ms (cubin=%u/%u) | TMA=%d HiZ=%d Dep=%d Fine=%d Uber(%u CTAs)=%d MegaUber=%d FusedIP=%d(1cta=%d) SubPaint=%d Paint64=%d/%d SmallStn=%d FineStn=%d DefLight=%d Bin=%d FineV17=%d\n",
                 H.cc_major, H.cc_minor, H.sm_count, H.max_smem_optin / 1024u, H.l2_cache_bytes / (1024u * 1024u),
-                (int)H.has_cluster_launch, (int)ok_cluster, H.async_queues.size(), ms,
+                (int)H.has_cluster_launch, (int)ok_cluster, H.async_queues.size(), ms, H.ptx_cubin_hits.load(), H.ptx_cubin_misses.load(),
                 (int)(H.fn_tma_clear_u32 != VK_NULL_HANDLE),
                 (int)(H.fn_hiz_redux != VK_NULL_HANDLE),
                 (int)(H.fn_depth_only != VK_NULL_HANDLE),
@@ -2973,13 +2941,11 @@ bool sm_hopper_init(SmDevice* dev) {
                 (int)(H.fn_painter_sub != VK_NULL_HANDLE),
                 (int)(H.fn_painter64_bin != VK_NULL_HANDLE),
                 (int)(H.fn_painter64_fine != VK_NULL_HANDLE),
-                (int)(H.fn_dpx_fine_sp != VK_NULL_HANDLE),
                 (int)(H.fn_small_stn != VK_NULL_HANDLE),
                 (int)(H.fn_fine_stn != VK_NULL_HANDLE),
                 (int)(H.fn_def_light != VK_NULL_HANDLE),
                 (int)(H.fn_dpx_bin != VK_NULL_HANDLE),
-                (int)(H.fn_dpx_fine_v17 != VK_NULL_HANDLE),
-                (int)(H.fn_dpx_fine_bpeel != VK_NULL_HANDLE));
+                (int)(H.fn_dpx_fine_v17 != VK_NULL_HANDLE));
     }
     return H.ready;
 }
@@ -2988,7 +2954,7 @@ void sm_hopper_print_stats(const SmHopperBackend& H) {
     if (!H.ready) return;
     fprintf(stderr,
             "[SmRast-Hopper-STATS] tma_clear=%llu tma_copy=%llu hiz_redux=%llu dep_only=%llu "
-            "dpx_fine=%llu uber_bin_fine=%llu uber_mega=%llu cluster_dsmem=%llu fused_ip=%llu sub_paint=%llu fine_sp=%llu small_stn=%llu fine_stn=%llu def_light=%llu dpx_bin=%llu fine_v17=%llu fine_bpeel=%llu m5_cls=%llu clr_act=%llu\n",
+            "dpx_fine=%llu uber_bin_fine=%llu uber_mega=%llu cluster_dsmem=%llu fused_ip=%llu sub_paint=%llu small_stn=%llu fine_stn=%llu def_light=%llu dpx_bin=%llu fine_v17=%llu m5_cls=%llu clr_act=%llu\n",
             (unsigned long long)H.stats.tma_clears.load(),
             (unsigned long long)H.stats.tma_copies.load(),
             (unsigned long long)H.stats.hiz_redux.load(),
@@ -2999,13 +2965,11 @@ void sm_hopper_print_stats(const SmHopperBackend& H) {
             (unsigned long long)H.stats.cluster_dsmem.load(),
             (unsigned long long)H.stats.fused_indprep_idxscan.load(),
             (unsigned long long)H.stats.painter_subtile_fine.load(),
-            (unsigned long long)H.stats.dpx_fine_sp.load(),
             (unsigned long long)H.stats.small_stencil_only.load(),
             (unsigned long long)H.stats.dpx_fine_stencil.load(),
             (unsigned long long)H.stats.def_light_fine.load(),
             (unsigned long long)H.stats.dpx_bin.load(),
             (unsigned long long)H.stats.dpx_fine_v17.load(),
-            (unsigned long long)H.stats.dpx_fine_bpeel.load(),
             (unsigned long long)H.stats.m5_bin_cls.load(),
             (unsigned long long)H.stats.clear_act_tiles.load());
 }
@@ -3038,12 +3002,19 @@ void sm_hopper_destroy(SmDevice* dev) {
     auto dmod = [&](VkCuModuleNVX& m) {
         if (m && dev->fn.DestroyCuModuleNVX) { dev->fn.DestroyCuModuleNVX(dev->real_dev, m, nullptr); m = VK_NULL_HANDLE; }
     };
-    dfn(H.fn_tma_clear_u32); dfn(H.fn_tma_clear_u64); dfn(H.fn_tma_clear_16b); dfn(H.fn_tma_copy_buf); dfn(H.fn_bda_copy_buf); dfn(H.fn_bda_copy_batch);
+    dfn(H.fn_tma_clear_u32); dfn(H.fn_tma_clear_u64); dfn(H.fn_tma_clear_16b); dfn(H.fn_bda_copy_buf); dfn(H.fn_bda_copy_batch);
     dfn(H.fn_hiz_redux); dfn(H.fn_depth_only); dfn(H.fn_direct_ddo); dfn(H.fn_dpx_fine); dfn(H.fn_uber_bin_fine);
     dmod(H.mod_tma_clear); dmod(H.mod_hiz_redux); dmod(H.mod_depth_only); dmod(H.mod_dpx_fine); dmod(H.mod_uber_rast);
     if (H.sync_buf) { dev->fn.DestroyBuffer(dev->real_dev, H.sync_buf, nullptr); H.sync_buf = VK_NULL_HANDLE; }
     if (H.sync_mem) { dev->fn.FreeMemory(dev->real_dev, H.sync_mem, nullptr); H.sync_mem = VK_NULL_HANDLE; }
     // Intentionally keep libcuda.so.1 loaded for process lifetime so NVIDIA Vulkan driver teardown never sees an unloaded CUDA handle.
+    if (H.cubin_ctx_retained && H.libcuda_dl && H.cu_device_idx >= 0) {
+        auto pRel = (CUresult(*)(CUdevice))dlsym(H.libcuda_dl, "cuDevicePrimaryCtxRelease_v2");
+        if (!pRel) pRel = (CUresult(*)(CUdevice))dlsym(H.libcuda_dl, "cuDevicePrimaryCtxRelease");
+        if (pRel) pRel((CUdevice)H.cu_device_idx);
+        H.cubin_ctx_retained = false;
+        H.cubin_cu_ctx = nullptr;
+    }
     H.libcuda_dl = nullptr;
     H.ready = false;
 }
@@ -3165,22 +3136,6 @@ bool sm_hopper_try_clear_u32_range(SmCommandBuffer* scb,
     if (dst_bda == 0 || (dst_bda & 15ULL) != 0 || byte_size == 0 || (byte_size & 3ULL) != 0) return false;
     launch_tma_u32(scb, dst_bda, byte_size, value);
     H.stats.tma_clears.fetch_add(1, std::memory_order_relaxed);
-    return true;
-}
-
-bool sm_hopper_try_copy_buf(SmCommandBuffer* scb, uint64_t src_bda, uint64_t dst_bda, uint64_t byte_size) {
-    auto* dev = scb->dev;
-    auto& H = dev->hopper;
-    if (!H.ready || !H.use_tma_copy || !H.fn_tma_copy_buf) return false;
-    if (src_bda == 0 || dst_bda == 0 || byte_size < 4096ULL) return false;
-    if ((src_bda & 15ULL) != 0 || (dst_bda & 15ULL) != 0 || (byte_size & 15ULL) != 0) return false;
-    uint32_t chunks = (uint32_t)((byte_size + 8191ULL) / 8192ULL);
-    uint32_t grid = std::max(1u, std::min(chunks, H.sm_count * 8u));
-    const void* params[] = { &src_bda, &dst_bda, &byte_size };
-    VkCuLaunchInfoNVX li{VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX, nullptr, H.fn_tma_copy_buf,
-                         grid, 1, 1, 32, 1, 1, 0, 3, params, 0, nullptr};
-    dev->fn.CmdCuLaunchKernelNVX(scb->real_cb, &li);
-    H.stats.tma_copies.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
@@ -3546,14 +3501,142 @@ static std::string sm_hopper_expand_l2_ptx(const char* raw_ptx, bool enable_l2, 
     return out;
 }
 
+static bool sm_compile_ptx_to_cubin_ptxas(const char* ptx, size_t ptx_len,
+                                          uint32_t cc_major, uint32_t cc_minor, bool is_arch_a,
+                                          std::vector<uint8_t>& out_cubin) {
+    static const std::string kPtxas = []() -> std::string {
+        const char* cands[] = {"/usr/local/cuda/bin/ptxas", "/usr/bin/ptxas"};
+        for (const char* c : cands) if (access(c, X_OK) == 0) return c;
+        return {};
+    }();
+    if (kPtxas.empty()) return false;
+    static std::atomic<uint64_t> g_seq{0u};
+    const uint64_t seq = g_seq.fetch_add(1u);
+    const std::string base = "/tmp/smrast_ptxas_" + std::to_string((int)getpid()) + "_" + std::to_string((unsigned long long)seq);
+    const std::string in_p = base + ".ptx";
+    const std::string out_p = base + ".cubin";
+    if (!smrast::common::write_file_atomic(in_p, reinterpret_cast<const uint8_t*>(ptx), ptx_len, false)) return false;
+    char arch[32];
+    std::snprintf(arch, sizeof(arch), "-arch=sm_%u%u%s", cc_major, cc_minor, is_arch_a ? "a" : "");
+    char a0[] = "ptxas"; char a1[] = "-O3"; char a3[] = "-o";
+    char* argv[] = {a0, a1, arch, a3, const_cast<char*>(out_p.c_str()), const_cast<char*>(in_p.c_str()), nullptr};
+    pid_t child = -1;
+    bool ok = false;
+    if (posix_spawn(&child, kPtxas.c_str(), nullptr, nullptr, argv, environ) == 0 && child > 0) {
+        int st = 0;
+        while (waitpid(child, &st, 0) < 0 && errno == EINTR) {}
+        if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+            ok = smrast::common::read_file_bounded(out_p, 64u * 1024u * 1024u, out_cubin) &&
+                 out_cubin.size() >= 4u && std::memcmp(out_cubin.data(), "\x7f" "ELF", 4) == 0;
+        }
+    }
+    unlink(in_p.c_str());
+    unlink(out_p.c_str());
+    if (!ok) out_cubin.clear();
+    return ok;
+}
+
+static bool sm_compile_ptx_to_cubin_culink(SmDevice* dev, const char* name,
+                                           const char* ptx, size_t ptx_len,
+                                           std::vector<uint8_t>& out_cubin) {
+    auto& H = dev->hopper;
+    void* dl = H.libcuda_dl;
+    if (!dl || H.cu_device_idx < 0) return false;
+    typedef void* CUlinkState;
+    auto pRet = (CUresult(*)(CUcontext*, CUdevice))dlsym(dl, "cuDevicePrimaryCtxRetain");
+    auto pSet = (CUresult(*)(CUcontext))dlsym(dl, "cuCtxSetCurrent");
+    auto pCreate = (CUresult(*)(unsigned, int*, void**, CUlinkState*))dlsym(dl, "cuLinkCreate_v2");
+    auto pAdd = (CUresult(*)(CUlinkState, int, void*, size_t, const char*, unsigned, int*, void**))dlsym(dl, "cuLinkAddData_v2");
+    auto pComp = (CUresult(*)(CUlinkState, void**, size_t*))dlsym(dl, "cuLinkComplete");
+    auto pDest = (CUresult(*)(CUlinkState))dlsym(dl, "cuLinkDestroy");
+    if (!pRet || !pSet || !pCreate || !pAdd || !pComp || !pDest) return false;
+    CUcontext ctx = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(H.cubin_ctx_mtx);
+        if (!H.cubin_cu_ctx) {
+            if (pRet(&ctx, (CUdevice)H.cu_device_idx) != 0 || !ctx) return false;
+            H.cubin_cu_ctx = ctx;
+            H.cubin_ctx_retained = true;
+        }
+        ctx = (CUcontext)H.cubin_cu_ctx;
+    }
+    if (pSet(ctx) != 0) return false;
+    int opts[1] = {8 /* CU_JIT_TARGET_FROM_CUCONTEXT */};
+    void* vals[1] = {nullptr};
+    CUlinkState ls = nullptr;
+    if (pCreate(1u, opts, vals, &ls) != 0 || !ls) return false;
+    bool ok = false;
+    if (pAdd(ls, 1 /* CU_JIT_INPUT_PTX */, const_cast<char*>(ptx), ptx_len + 1u, name ? name : "mod.ptx", 0u, nullptr, nullptr) == 0) {
+        void* img = nullptr;
+        size_t sz = 0u;
+        if (pComp(ls, &img, &sz) == 0 && img && sz >= 4u && sz <= 64u * 1024u * 1024u &&
+            std::memcmp(img, "\x7f" "ELF", 4) == 0) {
+            out_cubin.assign(static_cast<const uint8_t*>(img), static_cast<const uint8_t*>(img) + sz);
+            ok = true;
+        }
+    }
+    pDest(ls);
+    return ok;
+}
+
+static std::string sm_hopper_drv_ver(const SmDevice* dev) {
+    if (dev && dev->pd && dev->pd->caps.driver_ver.valid) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%u.%u.%u", dev->pd->caps.driver_ver.major,
+                      dev->pd->caps.driver_ver.minor, dev->pd->caps.driver_ver.patch);
+        return buf;
+    }
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "0x%x", (dev && dev->pd) ? dev->pd->caps.driver_version : 0u);
+    return buf;
+}
+
 bool sm_hopper_compile_ptx_module(SmDevice* dev, const char* name, const char* raw_ptx, VkCuModuleNVX* out_mod) {
     if (!dev->fn.CreateCuModuleNVX) return false;
+    auto& H = dev->hopper;
     const bool kNoHopperL2 = sm_config().no_hopper_l2;
     const bool has_l2_tok = (strstr(raw_ptx, "/*L2_INIT*/") != nullptr);
     // Keep .target sm_90a on Hopper (cc 9.x); rewrite to forward-compatible .target sm_90 on Blackwell+ (cc >= 10.x)!
     const bool portable_sm90 = (dev->pd != nullptr) && dev->pd->profile.hopper_portable_sm90;
-    auto try_once = [&](const char* ptx, bool log_err) -> bool {
-        VkCuModuleCreateInfoNVX mci{VK_STRUCTURE_TYPE_CU_MODULE_CREATE_INFO_NVX, nullptr, strlen(ptx) + 1, ptx};
+    const bool is_arch_a = (!portable_sm90 && H.cc_major == 9u && H.cc_minor == 0u);
+    const std::string drv_str = sm_hopper_drv_ver(dev);
+    const auto cache_root = smrast::common::resolve_cache_root(sm_config().shader_cache_dir);
+    auto try_once = [&](const char* ptx, bool l2_policy, bool log_err) -> bool {
+        const size_t ptx_len = strlen(ptx);
+        const std::string cubin_path = (H.cc_major >= 9u)
+            ? smrast::common::make_ptx_cubin_path(cache_root.dir, name, ptx, ptx_len,
+                                                  H.cc_major, H.cc_minor, is_arch_a, drv_str, portable_sm90, l2_policy)
+            : std::string();
+        if (!cubin_path.empty() && !H.cubin_disabled.load(std::memory_order_acquire)) {
+            std::vector<uint8_t> cubin;
+            if (smrast::common::read_file_bounded(cubin_path, 64u * 1024u * 1024u, cubin) &&
+                cubin.size() >= 4u && std::memcmp(cubin.data(), "\x7f" "ELF", 4) == 0) {
+                VkCuModuleCreateInfoNVX cmci{VK_STRUCTURE_TYPE_CU_MODULE_CREATE_INFO_NVX, nullptr, cubin.size(), cubin.data()};
+                if (dev->fn.CreateCuModuleNVX(dev->real_dev, &cmci, nullptr, out_mod) == VK_SUCCESS && *out_mod != VK_NULL_HANDLE) {
+                    H.ptx_cubin_hits.fetch_add(1u, std::memory_order_relaxed);
+                    return true;
+                }
+                unlink(cubin_path.c_str());
+                *out_mod = VK_NULL_HANDLE;
+            }
+            cubin.clear();
+            bool built = sm_compile_ptx_to_cubin_ptxas(ptx, ptx_len, H.cc_major, H.cc_minor, is_arch_a, cubin) ||
+                         sm_compile_ptx_to_cubin_culink(dev, name, ptx, ptx_len, cubin);
+            if (built) {
+                VkCuModuleCreateInfoNVX cmci{VK_STRUCTURE_TYPE_CU_MODULE_CREATE_INFO_NVX, nullptr, cubin.size(), cubin.data()};
+                VkResult cr = dev->fn.CreateCuModuleNVX(dev->real_dev, &cmci, nullptr, out_mod);
+                if (cr == VK_SUCCESS && *out_mod != VK_NULL_HANDLE) {
+                    smrast::common::write_file_atomic(cubin_path, cubin.data(), cubin.size(), false);
+                    H.ptx_cubin_misses.fetch_add(1u, std::memory_order_relaxed);
+                    return true;
+                }
+                if (!H.cubin_disabled.exchange(true, std::memory_order_acq_rel) && sm_config().hopper_debug) {
+                    fprintf(stderr, "[SmRast-Hopper] INFO: driver rejected CUBIN for %s (r=%d); using PTX text\n", name, (int)cr);
+                }
+                *out_mod = VK_NULL_HANDLE;
+            }
+        }
+        VkCuModuleCreateInfoNVX mci{VK_STRUCTURE_TYPE_CU_MODULE_CREATE_INFO_NVX, nullptr, ptx_len + 1u, ptx};
         VkResult r = dev->fn.CreateCuModuleNVX(dev->real_dev, &mci, nullptr, out_mod);
         if (r == VK_SUCCESS && *out_mod != VK_NULL_HANDLE) return true;
         if (log_err) {
@@ -3577,15 +3660,15 @@ bool sm_hopper_compile_ptx_module(SmDevice* dev, const char* name, const char* r
         return false;
     };
     if (!has_l2_tok) {
-        if (!portable_sm90) return try_once(raw_ptx, true);
+        if (!portable_sm90) return try_once(raw_ptx, false, true);
         std::string port_ptx = sm_hopper_expand_l2_ptx(raw_ptx, false, true);
-        return try_once(port_ptx.c_str(), true);
+        return try_once(port_ptx.c_str(), false, true);
     }
     if (!kNoHopperL2) {
         std::string l2_ptx = sm_hopper_expand_l2_ptx(raw_ptx, true, portable_sm90);
-        if (try_once(l2_ptx.c_str(), false)) return true;
+        if (try_once(l2_ptx.c_str(), true, false)) return true;
         fprintf(stderr, "[SmRast-Hopper] WARN: L2 cache policy compilation failed for %s, falling back to plain PTX\n", name);
     }
     std::string plain_ptx = sm_hopper_expand_l2_ptx(raw_ptx, false, portable_sm90);
-    return try_once(plain_ptx.c_str(), true);
+    return try_once(plain_ptx.c_str(), false, true);
 }
