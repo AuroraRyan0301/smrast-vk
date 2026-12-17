@@ -483,6 +483,7 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
                 }
                 dsl_metas.erase(oid);
                 ds_renamer.on_destroy_dsl(oid);
+                ds_recycler.on_destroy_dsl(oid);
                 break;
             }
             case SMCL_DESTROY_PL: {

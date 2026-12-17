@@ -326,4 +326,187 @@ inline bool has_chained_descriptor_copy(const CopyDesc* cps, size_t count) noexc
     return false;
 }
 
+
+struct DsRecycleLiveEntry {
+    uint64_t handle  = 0ull;
+    uint64_t dsl_id  = 0ull;
+    uint64_t dsl_gen = 0ull;
+};
+
+struct DsRecycleRetiredEntry {
+    uint64_t handle      = 0ull;
+    uint64_t dsl_id      = 0ull;
+    uint64_t dsl_gen     = 0ull;
+    uint64_t sq_seq      = 0ull;
+    uint64_t lane_val[3] = {0ull, 0ull, 0ull};
+    bool     needs_drain = false;
+};
+
+// Pure, Vulkan-independent deferred recycler for overwritten non-UAB, non-mutable,
+// fixed-count (var_cnt == 0, non-inline-uniform) VkDescriptorSet handles.
+// Prevents unbounded VkDescriptorPool growth when DX11/DXVK traces reset a pool and
+// reuse the raw VkDescriptorSet pointer as `dsid` on SMCL_OP_ALLOC_DS.
+// Keys free lists by a monotonic per-creation `dsl_gen` so destroyed/recreated
+// VkDescriptorSetLayout IDs or recycled driver layout pointers can never alias.
+class DsRecyclePool {
+public:
+    static constexpr size_t kMaxFreePerKey = 4096u;
+    static constexpr size_t kMaxFreeTotal  = 65536u;
+    static constexpr size_t kMaxRetired    = 131072u;
+
+    uint64_t stat_reuses  = 0ull;
+    uint64_t stat_retired = 0ull;
+    uint64_t stat_reaped  = 0ull;
+    uint64_t stat_dropped = 0ull;
+
+    uint64_t on_create_dsl(uint64_t dsl_id) {
+        if (active_dsl_gen_.find(dsl_id) != active_dsl_gen_.end()) {
+            on_destroy_dsl(dsl_id);
+        }
+        const uint64_t gen = next_dsl_gen_++;
+        active_dsl_gen_[dsl_id] = gen;
+        return gen;
+    }
+
+    void on_destroy_dsl(uint64_t dsl_id) {
+        auto it = active_dsl_gen_.find(dsl_id);
+        if (it == active_dsl_gen_.end()) return;
+        const uint64_t old_gen = it->second;
+        active_dsl_gen_.erase(it);
+        auto fit = free_by_gen_.find(old_gen);
+        if (fit != free_by_gen_.end()) {
+            const size_t n = fit->second.size();
+            total_free_ = (total_free_ > n) ? (total_free_ - n) : 0u;
+            stat_dropped += n;
+            free_by_gen_.erase(fit);
+        }
+    }
+
+    uint64_t try_pop_free(uint64_t dsl_id) {
+        auto git = active_dsl_gen_.find(dsl_id);
+        if (git == active_dsl_gen_.end()) return 0ull;
+        auto fit = free_by_gen_.find(git->second);
+        if (fit == free_by_gen_.end() || fit->second.empty()) return 0ull;
+        const uint64_t h = fit->second.back();
+        fit->second.pop_back();
+        if (total_free_ > 0u) total_free_--;
+        stat_reuses++;
+        return h;
+    }
+
+    void retire_live(uint64_t dsid, uint64_t sq_seq, const uint64_t lane_val[3], bool needs_drain) {
+        auto lit = live_.find(dsid);
+        if (lit == live_.end()) return;
+        const DsRecycleLiveEntry old = lit->second;
+        live_.erase(lit);
+        if (old.handle == 0ull || !is_gen_live(old.dsl_id, old.dsl_gen)) {
+            if (old.handle != 0ull) stat_dropped++;
+            return;
+        }
+        if (retired_.size() >= kMaxRetired) {
+            stat_dropped++;
+            return;
+        }
+        DsRecycleRetiredEntry r{};
+        r.handle = old.handle;
+        r.dsl_id = old.dsl_id;
+        r.dsl_gen = old.dsl_gen;
+        r.sq_seq = sq_seq;
+        r.lane_val[0] = lane_val[0];
+        r.lane_val[1] = lane_val[1];
+        r.lane_val[2] = lane_val[2];
+        r.needs_drain = needs_drain;
+        retired_.push_back(r);
+        stat_retired++;
+    }
+
+    void track_live(uint64_t dsid, uint64_t handle, uint64_t dsl_id) {
+        if (handle == 0ull) { live_.erase(dsid); return; }
+        auto git = active_dsl_gen_.find(dsl_id);
+        if (git == active_dsl_gen_.end()) { live_.erase(dsid); return; }
+        live_[dsid] = DsRecycleLiveEntry{handle, dsl_id, git->second};
+    }
+
+    void on_rename(uint64_t dsid, uint64_t old_handle, uint64_t new_handle) {
+        auto lit = live_.find(dsid);
+        if (lit == live_.end() || lit->second.handle != old_handle) return;
+        if (new_handle == 0ull) { live_.erase(lit); return; }
+        lit->second.handle = new_handle;
+    }
+
+    size_t reap(uint64_t retired_sq_seq, const uint64_t lane_cp_reset[3]) {
+        size_t reaped = 0u;
+        size_t i = 0u;
+        while (i < retired_.size()) {
+            const auto& r = retired_[i];
+            if (!is_gen_live(r.dsl_id, r.dsl_gen)) {
+                stat_dropped++;
+                retired_[i] = retired_.back();
+                retired_.pop_back();
+                continue;
+            }
+            if (!r.needs_drain &&
+                r.sq_seq <= retired_sq_seq &&
+                r.lane_val[0] <= lane_cp_reset[0] &&
+                r.lane_val[1] <= lane_cp_reset[1] &&
+                r.lane_val[2] <= lane_cp_reset[2]) {
+                push_free_or_drop(r);
+                retired_[i] = retired_.back();
+                retired_.pop_back();
+                reaped++;
+            } else {
+                ++i;
+            }
+        }
+        stat_reaped += reaped;
+        return reaped;
+    }
+
+    size_t reap_all() {
+        size_t reaped = 0u;
+        for (const auto& r : retired_) {
+            if (!is_gen_live(r.dsl_id, r.dsl_gen)) {
+                stat_dropped++;
+            } else {
+                push_free_or_drop(r);
+                reaped++;
+            }
+        }
+        retired_.clear();
+        stat_reaped += reaped;
+        return reaped;
+    }
+
+    size_t retired_count() const noexcept { return retired_.size(); }
+    size_t total_free() const noexcept { return total_free_; }
+    size_t live_count() const noexcept { return live_.size(); }
+    size_t free_count(uint64_t dsl_id) const noexcept {
+        auto git = active_dsl_gen_.find(dsl_id);
+        if (git == active_dsl_gen_.end()) return 0u;
+        auto fit = free_by_gen_.find(git->second);
+        return (fit != free_by_gen_.end()) ? fit->second.size() : 0u;
+    }
+
+private:
+    bool is_gen_live(uint64_t dsl_id, uint64_t dsl_gen) const noexcept {
+        auto git = active_dsl_gen_.find(dsl_id);
+        return git != active_dsl_gen_.end() && git->second == dsl_gen;
+    }
+
+    void push_free_or_drop(const DsRecycleRetiredEntry& r) {
+        if (total_free_ >= kMaxFreeTotal) { stat_dropped++; return; }
+        auto& fp = free_by_gen_[r.dsl_gen];
+        if (fp.size() >= kMaxFreePerKey) { stat_dropped++; return; }
+        fp.push_back(r.handle);
+        total_free_++;
+    }
+
+    uint64_t next_dsl_gen_ = 1ull;
+    std::unordered_map<uint64_t, uint64_t> active_dsl_gen_;
+    std::unordered_map<uint64_t, DsRecycleLiveEntry> live_;
+    std::unordered_map<uint64_t, std::vector<uint64_t>> free_by_gen_;
+    std::vector<DsRecycleRetiredEntry> retired_;
+    size_t total_free_ = 0u;
+};
+
 } // namespace smrast::replay

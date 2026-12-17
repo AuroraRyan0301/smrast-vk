@@ -133,6 +133,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     VkSemaphore lane_done_sem[3]{};
     uint64_t lane_done_val[3]{};
     uint64_t lane_completed_val[3]{};
+    uint64_t lane_cp_reset_val[3]{};
     uint64_t last_lane_waited_by_upload[3]{};
     // Dedicated readback timeline semaphore & lane (lane 4 -> q_readback), decoupling D2H from upload_sem.
     static constexpr uint8_t kMqReadbackLane = 4u;
@@ -367,6 +368,21 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     std::vector<uint64_t> scratch_still_mut_ds;
     std::vector<VkBufferCopy> scratch_copy_regs;
     DsRenameTracker ds_renamer;
+    DsRecyclePool ds_recycler;
+    uint64_t ds_recycle_last_poll_frame = 0ull;
+
+    void reap_ds_recycler() {
+        if (device_lost || sync_faulted || sync_mode) return;
+        if (ds_recycler.retired_count() == 0u) return;
+        ds_recycler.reap(retired_submit_seq, lane_cp_reset_val);
+    }
+    void reap_all_ds_recycler() {
+        if (device_lost || sync_faulted || sync_mode) return;
+        if (ds_recycler.retired_count() == 0u) return;
+        if (mq_reorderer.pending_count() > 0u || !pending_v2_commits.empty() || dag_tracker.unresolved_count() > 0u) return;
+        if (!mq_inflight[0].empty() || !mq_inflight[1].empty() || !mq_inflight[2].empty()) return;
+        ds_recycler.reap_all();
+    }
 
     static bool ds_rename_enabled() noexcept {
         static const bool en = (getenv("SMRAST_NO_DS_RENAME") == nullptr || atoi(getenv("SMRAST_NO_DS_RENAME")) == 0);
