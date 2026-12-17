@@ -5,6 +5,7 @@
 // Thin CLI frontend backed by libsmrast_replay (Section 5.6).
 
 #include "smrast/replay/replay_engine.h"
+#include "smrast/replay/dump_frames.h"
 #include <fstream>
 #include <sys/resource.h>
 #if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
@@ -33,7 +34,7 @@ int main(int argc, char** argv) {
     signal(SIGSEGV, sm_replay_crash_handler);
     signal(SIGABRT, sm_replay_crash_handler);
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s <calllog_dir> [--verify] [--render <out_dir> --icd <icd.so> [--gpu N] [--max-frames N] [--dump-from N] [--dump-frames A,B,C] [--bench-range A-B] [--mfr-json <path>] [--workers N] [--mem-budget-mb M]]\n"
+        fprintf(stderr, "Usage: %s <calllog_dir> [--verify] [--render <out_dir> --icd <icd.so> [--gpu N] [--max-frames N] [--dump-from N] [--dump-frames A,B,C-D] [--bench-range A-B] [--mfr-json <path>] [--workers N] [--mem-budget-mb M]]\n"
                         "  Unified Data Export (--tap-* works identically on HW Vulkan and Software SmRast ICD):\n"
                         "    [--tap-dir <dir>] [--tap-probe] [--tap-gbuf auto|<rp>] [--tap-preui auto|<rp>|fs:<HEX>]\n"
                         "    [--tap-id-pass] [--tap-hide-auto x0,y0,x1,y1[,min_z]] [--tap-hide-draws <csv>]\n"
@@ -60,6 +61,7 @@ int main(int argc, char** argv) {
     bool allow_partial_ckpt = false;
     uint64_t max_frames = 0, dump_from = 0, bench_lo = 0, bench_hi = 0;
     std::unordered_set<uint64_t> dump_set;
+    uint64_t dump_set_max = 0ull;
     for (int i = 2; i < argc; ++i) {
         if (strcmp(argv[i], "--verify") == 0) verify_mem = true;
         else if (strcmp(argv[i], "--sync") == 0) sync_mode = true;
@@ -75,10 +77,10 @@ int main(int argc, char** argv) {
         else if (strcmp(argv[i], "--max-frames") == 0 && i + 1 < argc) max_frames = strtoull(argv[++i], nullptr, 10);
         else if (strcmp(argv[i], "--dump-from") == 0 && i + 1 < argc) dump_from = strtoull(argv[++i], nullptr, 10);
         else if (strcmp(argv[i], "--dump-frames") == 0 && i + 1 < argc) {
-            std::stringstream ss(argv[++i]);
-            std::string tok;
-            while (std::getline(ss, tok, ',')) {
-                if (!tok.empty()) dump_set.insert(strtoull(tok.c_str(), nullptr, 10));
+            std::string derr;
+            if (!smrast::replay::parse_dump_frames_spec(argv[++i], dump_set, &dump_set_max, &derr)) {
+                fprintf(stderr, "[smrast_replay] ERROR: --dump-frames: %s\n", derr.c_str());
+                return 1;
             }
         }
         else if (strcmp(argv[i], "--bench-range") == 0 && i + 1 < argc) {
@@ -498,6 +500,7 @@ int main(int argc, char** argv) {
         size_t sync_gop_entry_pos = 0;
 
         size_t fi = 0;
+        uint64_t reported_tap_writer_errors = 0ull;
         std::vector<std::pair<uint64_t, double>> bench_ms;
         std::vector<std::pair<uint64_t, double>> bench_full_ms;
         bool bench_started = false;
@@ -637,6 +640,25 @@ int main(int argc, char** argv) {
                     b_pipe1 = eng.prof_pipe_ms; b_dsren1 = eng.ds_renamer.stat_renames;
                 }
             }
+            const bool dumped_this_frame = !dump_set.empty() && dump_set.count(fid) != 0 &&
+                                           (!render_out.empty() || eng.tap_cfg.enabled);
+            if (smrast::replay::should_flush_dump_segment(dumped_this_frame, fid, dump_set, eng.device_lost, eng.in_steady_state)) {
+                if (!eng.flush_all_pending_tap_epochs()) {
+                    fprintf(stderr, "[smrast_replay] ERROR: segment-end tap/present flush failed at fid=%llu\n",
+                            (unsigned long long)fid);
+                    if (eng.strict_replay) { fi++; break; }
+                }
+                if (!eng.tap_writer.flush_and_check()) {
+                    const uint64_t cur_err = eng.tap_writer.error_count();
+                    if (cur_err > reported_tap_writer_errors) {
+                        eng.stat_decode_errors += (cur_err - reported_tap_writer_errors);
+                        reported_tap_writer_errors = cur_err;
+                    }
+                    fprintf(stderr, "[smrast_replay] ERROR: AsyncTapWriter reported %llu errors at segment end fid=%llu (last=%s)\n",
+                            (unsigned long long)cur_err, (unsigned long long)fid, eng.tap_writer.last_error().c_str());
+                    if (eng.strict_replay) { fi++; break; }
+                }
+            }
             fi++;
             if (eng.device_lost) {
                 fprintf(stderr, "[smrast_replay] ABORTING: VK_ERROR_DEVICE_LOST at fid=%llu\n", (unsigned long long)fid);
@@ -661,10 +683,10 @@ int main(int argc, char** argv) {
                        eng.mems.size(), (unsigned long long)eng.stat_bda_exact, (unsigned long long)eng.stat_bda_reloc, rendered);
                 fflush(stdout);
             }
-            if (bench_hi > 0 && fid >= bench_hi && (dump_set.empty() || fid >= *std::max_element(dump_set.begin(), dump_set.end()))) {
+            if (bench_hi > 0 && fid >= bench_hi && (dump_set.empty() || fid >= dump_set_max)) {
                 break;
             }
-            if (bench_hi == 0 && eng.tap_cfg.enabled && !dump_set.empty() && fid >= *std::max_element(dump_set.begin(), dump_set.end())) {
+            if (bench_hi == 0 && eng.tap_cfg.enabled && !dump_set.empty() && fid >= dump_set_max) {
                 break;
             }
         }
@@ -699,7 +721,11 @@ int main(int argc, char** argv) {
         const auto tail_t0 = std::chrono::steady_clock::now();
         eng.flush_all_pending_tap_epochs();
         if (!eng.tap_writer.flush_and_check()) {
-            eng.stat_decode_errors += eng.tap_writer.error_count();
+            const uint64_t cur_err = eng.tap_writer.error_count();
+            if (cur_err > reported_tap_writer_errors) {
+                eng.stat_decode_errors += (cur_err - reported_tap_writer_errors);
+                reported_tap_writer_errors = cur_err;
+            }
             fprintf(stderr, "[smrast_replay] ERROR: AsyncTapWriter reported %llu errors (last=%s)\n",
                     (unsigned long long)eng.tap_writer.error_count(), eng.tap_writer.last_error().c_str());
         }
