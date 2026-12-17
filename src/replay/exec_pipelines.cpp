@@ -116,6 +116,7 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
         if (dsr == VK_SUCCESS && dsl) {
             dsls[id] = dsl;
             dsl_metas[id] = std::move(meta);
+            ds_recycler.on_create_dsl(id);
         } else {
             stat_dsl_fail++;
             if (stat_dsl_fail <= 10)

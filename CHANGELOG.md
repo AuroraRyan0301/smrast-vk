@@ -4,6 +4,10 @@ Notable milestones and architectural changes in SMRast-VK.
 
 > **Tagging note**: `v4.1` and `v4.1.1` were recorded here on `2026-12-09`–`10` without creating separate git tags. `v5.0.0` is the first annotated git tag after `v2.0.0` (`284` commits since `v2.0.0`, `181` commits since `8d2ef55`).
 
+## Unreleased
+- **Deferred `VkDescriptorSet` Recycling (`include/smrast/replay/ds_rename.h`, `src/replay/exec_descriptors.cpp`)**: Added `DsRecyclePool` (keyed by monotonic `dsl_gen`, gated on `retired_submit_seq` and post-`ResetCommandPool` `lane_cp_reset_val`, bounded to `4096/key` / `65536` total) to prevent unbounded `VkDescriptorPool` host RAM growth on long DX11/DXVK traces that reuse `dsid` across pool resets.
+- **`--dump-frames` Ranges & Segment-End Flush (`include/smrast/replay/dump_frames.h`, `tools/smrast_replay.cpp`)**: Added inclusive `A-B` range parsing with strict validation, cached `dump_set_max` (`O(1)` per frame), and segment-end `flush_all_pending_tap_epochs()` + `tap_writer.flush_and_check()` so tail frames are never left queued across discontiguous gaps.
+
 ## v5.0.0 (2026-12-17)
 
 ### Architecture & Modularization

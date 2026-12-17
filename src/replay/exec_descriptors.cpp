@@ -9,13 +9,61 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
     case SMCL_OP_ALLOC_DS_V2: {
         uint64_t dsid = c.u64(), dslid = c.u64();
         uint32_t var_cnt = (op == SMCL_OP_ALLOC_DS_V2) ? c.u32() : 0u;
-        VkDescriptorSet ds = alloc_ds(dslid, var_cnt);
+        if (!sync_mode) {
+            uint64_t ret_sq = (slots[cur_slot].cb_used > 0u) ? (global_submit_seq + 1ull) : global_submit_seq;
+            uint64_t ret_lane[3] = {lane_done_val[0], lane_done_val[1], lane_done_val[2]};
+            bool needs_drain = (mq_reorderer.pending_count() > 0u || !pending_v2_commits.empty() ||
+                                dag_tracker.unresolved_count() > 0u);
+            if (seen_mq) {
+                for (uint32_t l = 0u; l < 3u; ++l) {
+                    if (!mq_inflight[l].empty() && !lane_done_sem[l]) needs_drain = true;
+                }
+                if (coal_active && coal_lane < 3u) {
+                    if (coal_cand_lane_val > 0ull) {
+                        if (coal_cand_lane_val > ret_lane[coal_lane]) ret_lane[coal_lane] = coal_cand_lane_val;
+                    } else {
+                        needs_drain = true;
+                    }
+                }
+            }
+            auto bit = bound_non_uab_ds.find(dsid);
+            if (bit != bound_non_uab_ds.end()) {
+                if (bit->second.single_q_seq > ret_sq) ret_sq = bit->second.single_q_seq;
+                for (uint32_t l = 0u; l < 3u; ++l) {
+                    if (bit->second.mq_lane_val[l] > ret_lane[l]) ret_lane[l] = bit->second.mq_lane_val[l];
+                }
+            }
+            ds_recycler.retire_live(dsid, ret_sq, ret_lane, needs_drain);
+        }
+        auto mit = dsl_metas.find(dslid);
+        const bool recycle_eligible = (!sync_mode && var_cnt == 0u && mit != dsl_metas.end() &&
+                                       !mit->second.is_uab && !mit->second.has_mutable &&
+                                       !mit->second.has_var_cnt && !mit->second.has_inline_uniform);
+        VkDescriptorSet ds = VK_NULL_HANDLE;
+        if (recycle_eligible) {
+            uint64_t rh = ds_recycler.try_pop_free(dslid);
+            if (rh == 0ull && ds_recycler.retired_count() > 0u && !device_lost && !sync_faulted &&
+                ds_recycle_last_poll_frame != replay_frame_seq) {
+                ds_recycle_last_poll_frame = replay_frame_seq;
+                if (seen_mq) {
+                    for (uint8_t l = 0u; l < 3u; ++l) {
+                        if (!mq_inflight[l].empty()) reap_mq_slot(l);
+                    }
+                }
+                reap_ds_recycler();
+                rh = ds_recycler.try_pop_free(dslid);
+            }
+            if (rh != 0ull) ds = reinterpret_cast<VkDescriptorSet>(static_cast<uintptr_t>(rh));
+        }
+        if (!ds) ds = alloc_ds(dslid, var_cnt);
         if (ds) {
             dss[dsid] = ds;
             bound_non_uab_ds.erase(dsid);
             uab_slot_write_gen.erase(dsid);
-            auto mit = dsl_metas.find(dslid);
             ds_is_uab[dsid] = (mit != dsl_metas.end() && mit->second.is_uab);
+            if (recycle_eligible) {
+                ds_recycler.track_live(dsid, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ds)), dslid);
+            }
             if (!sync_mode && ds_rename_enabled()) ds_renamer.on_alloc(dsid, dslid, var_cnt);
         }
         break;

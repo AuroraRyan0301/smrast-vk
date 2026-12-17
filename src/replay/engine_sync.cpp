@@ -182,6 +182,7 @@ void VkReplayEngine::exec_destroys(DeferredDestroys& d) {
 void VkReplayEngine::reap_mq_slot(uint8_t lane) {
     if (!GetFenceStatus || !ResetFences || !ResetCommandPool) return;
     bool advanced = false;
+    bool cp_advanced = false;
     while (!mq_inflight[lane].empty()) {
         auto& front = mq_inflight[lane].front();
         if (GetFenceStatus(dev, front.fence) != VK_SUCCESS) break;
@@ -205,8 +206,13 @@ void VkReplayEngine::reap_mq_slot(uint8_t lane) {
             lane_completed_val[lane] = front.lane_seq;
             advanced = true;
         }
+        const uint64_t reset_seq = front.lane_seq;
         ResetFences(dev, 1, &front.fence);
         ResetCommandPool(dev, front.cp, 0);
+        if (lane < 3u && reset_seq > lane_cp_reset_val[lane]) {
+            lane_cp_reset_val[lane] = reset_seq;
+            cp_advanced = true;
+        }
         mq_free[lane].push_back(std::move(front));
         mq_inflight[lane].pop_front();
     }
@@ -214,6 +220,9 @@ void VkReplayEngine::reap_mq_slot(uint8_t lane) {
         hazard_tracker.retire_completed(lane_completed_val);
         ds_renamer.reap(retired_submit_seq, lane_completed_val);
         if (!has_gpu_work_inflight()) bound_non_uab_ds.clear();
+    }
+    if (cp_advanced && ds_recycler.retired_count() > 0u) {
+        reap_ds_recycler();
     }
 }
 
@@ -626,6 +635,7 @@ void VkReplayEngine::retire_slot(size_t s) {
     sl.staging_end = 0;
     if (!sl.destroys.empty()) exec_destroys(sl.destroys);
     ds_renamer.reap(retired_submit_seq, lane_completed_val);
+    reap_ds_recycler();
     if (!has_gpu_work_inflight()) bound_non_uab_ds.clear();
 }
 
@@ -1063,6 +1073,7 @@ void VkReplayEngine::resolve_or_rename_ds_hazards(bool is_copy) {
             scratch_rename_copies.push_back(cpy);
         }
         dit->second = new_ds;
+        ds_recycler.on_rename(dsid, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(old_ds)), static_cast<uint64_t>(reinterpret_cast<uintptr_t>(new_ds)));
         const DsBindEpoch ep = bit->second;
         ds_renamer.retire(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(old_ds)),
                           meta->dsl_id, meta->var_cnt, ep.single_q_seq, ep.mq_lane_val);
@@ -1164,9 +1175,11 @@ bool VkReplayEngine::drain_all_gpu(DrainReason reason) {
         if (global_submit_seq > retired_submit_seq) retired_submit_seq = global_submit_seq;
         for (uint8_t l = 0u; l < 3u; ++l) {
             if (lane_done_val[l] > lane_completed_val[l]) lane_completed_val[l] = lane_done_val[l];
+            if (mq_inflight[l].empty() && lane_done_val[l] > lane_cp_reset_val[l]) lane_cp_reset_val[l] = lane_done_val[l];
         }
         if (upload_sem_val > upload_completed_val) upload_completed_val = upload_sem_val;
         ds_renamer.reap_all();
+        reap_all_ds_recycler();
         bound_non_uab_ds.clear();
         return true;
     }
@@ -1212,6 +1225,7 @@ bool VkReplayEngine::drain_all_gpu(DrainReason reason) {
     in_suspended_rp = false;
     if (global_submit_seq > retired_submit_seq) retired_submit_seq = global_submit_seq;
     ds_renamer.reap_all();
+    reap_all_ds_recycler();
     bound_non_uab_ds.clear();
     return true;
 }
