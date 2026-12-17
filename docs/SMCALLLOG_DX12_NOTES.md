@@ -1,5 +1,7 @@
 # SmCallLog v3.0 DX12 Capture, Offline Replay & 3-Way Verification Notes
 
+> **`v5.0.0` note (`2026-12-17`)**: The `v3.0`, `v4.0`, and `v4.1` sections and measurements below are preserved verbatim for history. In `v5.0.0`, the trace format advanced to `.smcl v4.3`, `tools/smrast_replay.cpp` delegates to `src/replay/*.cpp`, explicit-layer internals live in `src/capture/*.cpp`, multi-line mesh built-in block stripping lives in `src/spirv/geom_lower_mesh.cpp` (`skip_builtin_blk`, zero `std::regex`), and `SMRAST_HOPPER_PTX` is now **disabled by default** across all GPUs (opt-in via `SMRAST_HOPPER_PTX=1`). See [README.md](../README.md), [ARCHITECTURE.md](../ARCHITECTURE.md), and [CHANGELOG.md](../CHANGELOG.md) for current details.
+
 ## 1. Overview
 
 `SmCallLog v3.0` replaces GFXReconstruct (`.gfxr`) for high-complexity DX12 (`vkd3d-proton`) workloads such as **Assassin's Creed Shadows (1581 Kyoto)**, enabling compact, lossless Vulkan API stream recording directly inside `libvulkan_smrast.so` and standalone offline cross-ICD / cross-GPU replay via `tools/smrast_replay --render`.
