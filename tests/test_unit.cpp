@@ -7506,3 +7506,74 @@ TEST_CASE("strict_no_drop: IcdTelemetry round-trip, gl_BuiltIn_14 rewrite, and S
     CHECK(WEXITSTATUS(st) == 18);
     rmdir("/tmp/smrast_ut_uffd_req");
 }
+
+
+TEST_CASE("SPIR-V OpCopyLogical lowering (struct, nested array, fail-closed)") {
+    auto emit = [](std::vector<uint32_t>& s, uint32_t op, std::initializer_list<uint32_t> args) {
+        s.push_back((uint32_t(1u + args.size()) << 16u) | op);
+        for (uint32_t a : args) s.push_back(a);
+    };
+    auto count_op = [](const std::vector<uint32_t>& s, uint32_t target) {
+        size_t c = 0;
+        for (size_t p = 5; p < s.size(); p += (s[p] >> 16u)) if ((s[p] & 0xFFFFu) == target) ++c;
+        return c;
+    };
+    auto mk_hdr = [](uint32_t bound) {
+        return std::vector<uint32_t>{SM_SPIRV_MAGIC, 0x00010400u, 0u, bound, 0u};
+    };
+
+    // 1. Struct with nested fixed-size array: { float[2], uint }
+    auto spv = mk_hdr(20u);
+    emit(spv, sm_spv::OpTypeInt, {1u, 32u, 0u});
+    emit(spv, sm_spv::OpTypeFloat, {2u, 32u});
+    emit(spv, sm_spv::OpConstant, {1u, 3u, 2u}); // len=2
+    emit(spv, sm_spv::OpTypeArray, {4u, 2u, 3u}); // src float[2]
+    emit(spv, sm_spv::OpTypeArray, {5u, 2u, 3u}); // dst float[2]
+    emit(spv, sm_spv::OpTypeStruct, {6u, 4u, 1u}); // src struct
+    emit(spv, sm_spv::OpTypeStruct, {7u, 5u, 1u}); // dst struct
+    emit(spv, sm_spv::OpConstantNull, {6u, 10u});
+    emit(spv, sm_spv::OpCopyLogical, {7u, 11u, 10u});
+    bool failed = false; std::string err;
+    CHECK(sm_lower_op_copy_logical_spirv(spv, &failed, &err));
+    CHECK_FALSE(failed);
+    CHECK(err.empty());
+    CHECK(sm_spirv_validate_stream(spv));
+    CHECK(count_op(spv, sm_spv::OpCopyLogical) == 0u);
+    CHECK(count_op(spv, sm_spv::OpCompositeExtract) == 4u);
+    CHECK(count_op(spv, sm_spv::OpCompositeConstruct) == 2u);
+    // Final OpCompositeConstruct must preserve result id 11 and type 7
+    size_t last_p = 5;
+    for (size_t p = 5; p < spv.size(); p += (spv[p] >> 16u)) last_p = p;
+    CHECK((spv[last_p] & 0xFFFFu) == sm_spv::OpCompositeConstruct);
+    CHECK(spv[last_p + 1u] == 7u);
+    CHECK(spv[last_p + 2u] == 11u);
+    // Running again is a no-op
+    auto snap = spv;
+    CHECK_FALSE(sm_lower_op_copy_logical_spirv(spv, &failed, &err));
+    CHECK_FALSE(failed);
+    CHECK(spv == snap);
+
+    // 2. Fail-closed on oversized leaf expansion (max_leaves_per_op = 2)
+    auto spv_big = mk_hdr(20u);
+    emit(spv_big, sm_spv::OpTypeInt, {1u, 32u, 0u});
+    emit(spv_big, sm_spv::OpConstant, {1u, 2u, 8u});
+    emit(spv_big, sm_spv::OpTypeArray, {3u, 1u, 2u});
+    emit(spv_big, sm_spv::OpTypeArray, {4u, 1u, 2u});
+    emit(spv_big, sm_spv::OpConstantNull, {3u, 5u});
+    emit(spv_big, sm_spv::OpCopyLogical, {4u, 6u, 5u});
+    auto big_snap = spv_big;
+    CHECK_FALSE(sm_lower_op_copy_logical_spirv(spv_big, &failed, &err, 2u));
+    CHECK(failed);
+    CHECK_FALSE(err.empty());
+    CHECK(spv_big == big_snap);
+
+    // 3. Fail-closed on struct member count mismatch
+    auto spv_bad = mk_hdr(20u);
+    emit(spv_bad, sm_spv::OpTypeInt, {1u, 32u, 0u});
+    emit(spv_bad, sm_spv::OpTypeStruct, {2u, 1u});
+    emit(spv_bad, sm_spv::OpTypeStruct, {3u, 1u, 1u});
+    emit(spv_bad, sm_spv::OpConstantNull, {2u, 4u});
+    emit(spv_bad, sm_spv::OpCopyLogical, {3u, 5u, 4u});
+    CHECK_FALSE(sm_lower_op_copy_logical_spirv(spv_bad, &failed, &err));
+    CHECK(failed);
+}

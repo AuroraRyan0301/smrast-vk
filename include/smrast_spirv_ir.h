@@ -57,6 +57,17 @@ bool sm_lower_msaa_image_to_1x(std::vector<uint32_t>& spv);
 // float controls 2, subgroup rotate, expect/assume, cooperative matrix) directly in binary SPIR-V IR.
 bool sm_lower_wave_a4_spirv(std::vector<uint32_t>& spv, uint32_t lower_mask);
 
+// Lower SPIR-V 1.4 OpCopyLogical (opcode 400) into recursive OpCompositeExtract +
+// OpCompositeConstruct for logically-matching OpTypeStruct / OpTypeArray composites.
+// Works around libspirv-cross 1.3.239 emitting uninitialized buffer_reference pointer
+// locals on PhysicalStorageBuffer struct copies (silent OpUndef / DEVICE_LOST).
+// Returns true if modified. On unsupported/oversized OpCopyLogical, sets *out_failed
+// and *out_err (fail-closed) and leaves spv untouched.
+bool sm_lower_op_copy_logical_spirv(std::vector<uint32_t>& spv,
+                                    bool* out_failed = nullptr,
+                                    std::string* out_err = nullptr,
+                                    uint32_t max_leaves_per_op = 1024u);
+
 // Check whether a Vertex Shader SPIR-V module is pure/side-effect-free and texture-read-free
 // so it can safely execute inside the 1-dispatch Fused VS+FS Quad kernel.
 bool sm_spirv_vs_fused_quad_safe(const std::vector<uint32_t>& spv);

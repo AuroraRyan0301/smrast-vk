@@ -940,6 +940,8 @@ VkPipeline sm_get_fs_m4_pipe(SmDevice* dev, SmPipeline* sp, uint32_t var_mask, b
                                   sp->fs_spec_copy.ptr(), vm, &built, sp->seq_id) == VK_SUCCESS &&
             built != VK_NULL_HANDLE) {
             __atomic_store_n(&sp->fs_m4_nobind_vars[vm], built, __ATOMIC_RELEASE);
+            if (sm_config().pipe_stats)
+                fprintf(stderr, "[SmPipeStats] FS_M4_NOBIND pipe #%u vm=%u\n", sp->seq_id, vm);
             return built;
         }
         return VK_NULL_HANDLE;

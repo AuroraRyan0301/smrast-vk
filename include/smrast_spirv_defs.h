@@ -88,6 +88,7 @@ inline constexpr uint32_t OpCompositeConstruct                   = 80u;
 inline constexpr uint32_t OpCompositeExtract                     = 81u;
 inline constexpr uint32_t OpCompositeInsert                      = 82u;
 inline constexpr uint32_t OpCopyObject                           = 83u;
+inline constexpr uint32_t OpCopyLogical                          = 400u;
 inline constexpr uint32_t OpSampledImage                         = 86u;
 inline constexpr uint32_t OpImageSampleImplicitLod               = 87u;
 inline constexpr uint32_t OpImageSampleExplicitLod               = 88u;

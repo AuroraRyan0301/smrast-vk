@@ -467,7 +467,7 @@ def build_worker_cache_env(
         env.setdefault("CUDA_CACHE_MAXSIZE", str(nv_cache_size_bytes))
     if is_warmup:
         env.setdefault("SMRAST_EAGER_MODE_VARIANTS", "1")
-        env.setdefault("SMRAST_ASYNC_COMPILE_WORKERS", str(max(4, min(avail_cpus, 32))))
+        env.setdefault("SMRAST_ASYNC_COMPILE_WORKERS", str(max(4, min(avail_cpus, 16))))
     else:
         per_w = max(1, min(16, avail_cpus // max(1, total_workers)))
         env.setdefault("SMRAST_ASYNC_COMPILE_WORKERS", str(per_w))

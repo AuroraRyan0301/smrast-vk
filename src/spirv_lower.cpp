@@ -212,6 +212,167 @@ static void sm_fixup_int64_storage_images_glsl(const std::vector<uint32_t>& spv,
     if (!exts.empty()) glsl.insert(ins, exts);
 }
 
+
+// Work around libspirv-cross 1.3.239 promoting non-Block OpTypeStruct pointees of
+// OpTypePointer PhysicalStorageBuffer (e.g. structs inside a buffer_reference array)
+// into `layout(buffer_reference, std430) buffer _N` instead of plain `struct _N`.
+// Pure string scanning (zero std::regex); no-op unless such a struct exists.
+static void sm_fixup_spvc_bda_nonblock_structs(const std::vector<uint32_t>& spv,
+                                               spvc_compiler comp,
+                                               std::string& glsl) {
+    if (glsl.find("layout(buffer_reference") == std::string::npos || !sm_spirv_validate_stream(spv))
+        return;
+    std::unordered_set<uint32_t> block_ids, struct_ids;
+    std::vector<uint32_t> nonblock_ids;
+    std::unordered_set<uint32_t> seen_nb;
+    for (size_t p = 5u; p < spv.size(); ) {
+        const uint32_t wc = spv[p] >> 16u;
+        const uint32_t op = spv[p] & 0xFFFFu;
+        if (op == sm_spv::OpDecorate && wc >= 3u &&
+            (spv[p + 2u] == sm_spv::DecorationBlock || spv[p + 2u] == sm_spv::DecorationBufferBlock)) {
+            block_ids.insert(spv[p + 1u]);
+        } else if (op == sm_spv::OpTypeStruct && wc >= 2u) {
+            struct_ids.insert(spv[p + 1u]);
+        }
+        p += wc;
+    }
+    for (size_t p = 5u; p < spv.size(); ) {
+        const uint32_t wc = spv[p] >> 16u;
+        const uint32_t op = spv[p] & 0xFFFFu;
+        if (op == sm_spv::OpTypePointer && wc == 4u &&
+            spv[p + 2u] == sm_spv::StorageClassPhysicalStorageBuffer) {
+            const uint32_t pt = spv[p + 3u];
+            if (struct_ids.count(pt) && !block_ids.count(pt) && seen_nb.insert(pt).second) {
+                nonblock_ids.push_back(pt);
+            }
+        }
+        p += wc;
+    }
+    if (nonblock_ids.empty()) return;
+
+    auto is_ident = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    };
+    auto contains_word = [&](const std::string& hay, const std::string& w) {
+        size_t pos = 0;
+        while ((pos = hay.find(w, pos)) != std::string::npos) {
+            bool lb = (pos == 0 || !is_ident(hay[pos - 1]));
+            bool rb = (pos + w.size() >= hay.size() || !is_ident(hay[pos + w.size()]));
+            if (lb && rb) return true;
+            pos += w.size();
+        }
+        return false;
+    };
+
+    std::unordered_set<std::string> block_names;
+    for (uint32_t bid : block_ids) {
+        block_names.insert("_" + std::to_string(bid));
+        if (comp) {
+            const char* cn = spvc_compiler_get_name(comp, bid);
+            if (cn && cn[0]) block_names.insert(cn);
+        }
+    }
+
+    std::vector<std::string> cand_names;
+    std::unordered_set<std::string> seen_nm;
+    for (uint32_t tid : nonblock_ids) {
+        std::string fallback = "_" + std::to_string(tid);
+        if (!block_names.count(fallback) && seen_nm.insert(fallback).second) cand_names.push_back(fallback);
+        if (comp) {
+            const char* cn = spvc_compiler_get_name(comp, tid);
+            if (cn && cn[0] && !block_names.count(cn) && seen_nm.insert(cn).second) cand_names.push_back(cn);
+        }
+    }
+
+    struct Hoisted { std::string name; std::string code; };
+    std::vector<Hoisted> hoisted;
+
+    auto strip_qual_buffer = [](const std::string& rest, const std::string& nm) -> bool {
+        size_t i = 0;
+        while (i < rest.size()) {
+            while (i < rest.size() && (rest[i] == ' ' || rest[i] == '\t')) ++i;
+            size_t j = i;
+            while (j < rest.size() && rest[j] != ' ' && rest[j] != '\t' && rest[j] != '\r') ++j;
+            std::string tok = rest.substr(i, j - i);
+            i = j;
+            if (tok == "readonly" || tok == "writeonly" || tok == "coherent" || tok == "volatile" || tok == "restrict")
+                continue;
+            if (tok == "buffer") {
+                while (i < rest.size() && (rest[i] == ' ' || rest[i] == '\t')) ++i;
+                size_t k = i;
+                while (k < rest.size() && rest[k] != ' ' && rest[k] != '\t' && rest[k] != '\r') ++k;
+                return rest.substr(i, k - i) == nm;
+            }
+            return false;
+        }
+        return false;
+    };
+
+    for (const auto& nm : cand_names) {
+        const std::string fwd = "layout(buffer_reference) buffer " + nm + ";\n";
+        size_t fp = 0;
+        while ((fp = glsl.find(fwd, fp)) != std::string::npos) glsl.erase(fp, fwd.size());
+        size_t pos = 0;
+        while ((pos = glsl.find("layout(buffer_reference", pos)) != std::string::npos) {
+            if (pos > 0 && glsl[pos - 1] != '\n') { pos += 23; continue; }
+            size_t nl = glsl.find('\n', pos);
+            if (nl == std::string::npos) break;
+            std::string line = glsl.substr(pos, nl - pos);
+            size_t rp = line.find(')');
+            if (rp == std::string::npos || !strip_qual_buffer(line.substr(rp + 1), nm)) {
+                pos = nl + 1;
+                continue;
+            }
+            size_t ob = glsl.find('{', nl + 1);
+            if (ob == std::string::npos) { pos = nl + 1; continue; }
+            bool only_ws = true;
+            for (size_t t = nl + 1; t < ob; ++t) {
+                if (glsl[t] != ' ' && glsl[t] != '\t' && glsl[t] != '\r' && glsl[t] != '\n') { only_ws = false; break; }
+            }
+            if (!only_ws) { pos = nl + 1; continue; }
+            int depth = 0;
+            size_t cb = ob;
+            for (; cb < glsl.size(); ++cb) {
+                if (glsl[cb] == '{') ++depth;
+                else if (glsl[cb] == '}' && --depth == 0) break;
+            }
+            if (depth != 0) break;
+            size_t semi = cb + 1;
+            while (semi < glsl.size() && (glsl[semi] == ' ' || glsl[semi] == '\t')) ++semi;
+            if (semi >= glsl.size() || glsl[semi] != ';') { pos = nl + 1; continue; }
+            size_t end = semi + 1;
+            if (end < glsl.size() && glsl[end] == '\n') ++end;
+            hoisted.push_back({nm, "struct " + nm + "\n" + glsl.substr(nl + 1, end - (nl + 1))});
+            glsl.erase(pos, end - pos);
+            break;
+        }
+    }
+    if (hoisted.empty()) return;
+
+    std::vector<Hoisted> ordered;
+    std::vector<bool> used(hoisted.size(), false);
+    for (size_t iter = 0; iter < hoisted.size(); ++iter) {
+        bool picked = false;
+        for (size_t i = 0; i < hoisted.size(); ++i) {
+            if (used[i]) continue;
+            bool dep = false;
+            for (size_t j = 0; j < hoisted.size(); ++j) {
+                if (i != j && !used[j] && contains_word(hoisted[i].code, hoisted[j].name)) { dep = true; break; }
+            }
+            if (!dep) { ordered.push_back(hoisted[i]); used[i] = true; picked = true; break; }
+        }
+        if (!picked) {
+            for (size_t i = 0; i < hoisted.size(); ++i) if (!used[i]) { ordered.push_back(hoisted[i]); used[i] = true; }
+            break;
+        }
+    }
+    std::string block;
+    for (const auto& h : ordered) block += h.code + "\n";
+    size_t ins = glsl.find("layout(buffer_reference");
+    if (ins == std::string::npos) ins = glsl.find("void main");
+    if (ins != std::string::npos) glsl.insert(ins, block);
+}
+
 bool sm_sanitize_divergent_workgroup_barrier(std::vector<uint32_t>& spv) {
     if (!sm_sanitize_divergent_workgroup_barrier_ir(spv)) return false;
     // Round-trip the sanitized compute shader through SPIRV-Cross -> shaderc (cached in-memory + on-disk)
@@ -251,12 +412,25 @@ bool sm_sanitize_divergent_workgroup_barrier(std::vector<uint32_t>& spv) {
                 }
             }
         }
+        std::vector<uint32_t> spv_opcl;
+        const std::vector<uint32_t>* spv_for_cross = &spv;
+        {
+            bool cl_fail = false; std::string cl_err;
+            std::vector<uint32_t> tmp_cl = spv;
+            if (sm_lower_op_copy_logical_spirv(tmp_cl, &cl_fail, &cl_err)) {
+                spv_opcl = std::move(tmp_cl);
+                spv_for_cross = &spv_opcl;
+            } else if (cl_fail) {
+                fprintf(stderr, "[SmRast WARN] sm_sanitize_divergent_workgroup_barrier: %s (keeping IR-sanitized SPIR-V)\n", cl_err.c_str());
+                return true;
+            }
+        }
         spvc_context ctx = nullptr;
         spvc_parsed_ir ir = nullptr;
         spvc_compiler comp = nullptr;
         const char* compiled_glsl = nullptr;
         if (spvc_context_create(&ctx) == SPVC_SUCCESS &&
-            spvc_context_parse_spirv(ctx, spv.data(), spv.size(), &ir) == SPVC_SUCCESS &&
+            spvc_context_parse_spirv(ctx, spv_for_cross->data(), spv_for_cross->size(), &ir) == SPVC_SUCCESS &&
             spvc_context_create_compiler(ctx, SPVC_BACKEND_GLSL, ir, SPVC_CAPTURE_MODE_TAKE_OWNERSHIP, &comp) == SPVC_SUCCESS) {
             spvc_compiler_options opts = nullptr;
             spvc_compiler_create_compiler_options(comp, &opts);
@@ -267,6 +441,7 @@ bool sm_sanitize_divergent_workgroup_barrier(std::vector<uint32_t>& spv) {
             if (spvc_compiler_compile(comp, &compiled_glsl) == SPVC_SUCCESS && compiled_glsl && compiled_glsl[0]) {
                 std::string san_glsl(compiled_glsl);
                 sm_fixup_int64_storage_images_glsl(spv, comp, san_glsl);
+                sm_fixup_spvc_bda_nonblock_structs(*spv_for_cross, comp, san_glsl);
                 GlobalShaderc& sc = sm_get_shaderc();
                 char fname[64];
                 snprintf(fname, sizeof(fname), "smrast_san_%s.comp", h_short.c_str());
@@ -521,7 +696,11 @@ bool decompile_spirv(const std::vector<uint32_t>& spv,
     const std::vector<uint32_t>* use_spv = &spv;
     {
         std::vector<uint32_t> tmp = spv;
-        if (sm_lower_wave_a4_spirv(tmp, SM_A4_LOWER_ALL_NON_COOP)) {
+        bool a4_mod = sm_lower_wave_a4_spirv(tmp, SM_A4_LOWER_ALL_NON_COOP);
+        bool cl_fail = false; std::string cl_err;
+        bool cl_mod = sm_lower_op_copy_logical_spirv(tmp, &cl_fail, &cl_err);
+        if (cl_fail) { err = cl_err; return false; }
+        if (a4_mod || cl_mod) {
             rq_lowered_spv = std::move(tmp);
             use_spv = &rq_lowered_spv;
         }
@@ -843,6 +1022,7 @@ bool decompile_spirv(const std::vector<uint32_t>& spv,
     sync_names(SPVC_RESOURCE_TYPE_STAGE_OUTPUT, outputs);
     out_glsl = compiled;
     sm_fixup_int64_storage_images_glsl(*use_spv, comp, out_glsl);
+    sm_fixup_spvc_bda_nonblock_structs(*use_spv, comp, out_glsl);
     spvc_context_destroy(ctx);
     return true;
 }

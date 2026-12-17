@@ -778,11 +778,11 @@ def run_game_case(
     cache_dir = work_dir / f"cache_{case.name}"
     cands = (extra_cache,) + case.cache_candidates if extra_cache else case.cache_candidates
     _seed_cache(cands, cache_dir)
-    pcache = pcache_override
-    if not pcache:
-        for p in case.pcache_candidates:
-            if Path(p).is_file():
-                pcache = p
+    pcache_seed = ""
+    if not pcache_override:
+        for p_cand in case.pcache_candidates:
+            if Path(p_cand).is_file():
+                pcache_seed = p_cand
                 break
 
     base_env = os.environ.copy()
@@ -818,10 +818,21 @@ def run_game_case(
         expected_primary_rp=case.expected_primary_rp,
     )
 
+    def _isolated_pcache(dst: Path) -> str:
+        if pcache_override:
+            return pcache_override
+        if not pcache_seed:
+            return ""
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(pcache_seed, dst)
+        return str(dst)
+
     for mode, m_args, req in (("id_pass", id_args, id_req), ("asset_mrt", am_args, am_req)):
         mdir = work_dir / f"{case.name}_{mode}"
-        hw_r = _run_replay(rp_bin, trace, hw_icd, gpu, case.frame, mdir / "hw_rgb", mdir / "hw_tap", m_args, pcache, hw_env, timeout_s)
-        sw_r = _run_replay(rp_bin, trace, sw_icd, gpu, case.frame, mdir / "sw_rgb", mdir / "sw_tap", m_args, pcache, sw_env, timeout_s)
+        hw_pc = _isolated_pcache(mdir / "hw_seed.pcache")
+        sw_pc = _isolated_pcache(mdir / "sw_seed.pcache")
+        hw_r = _run_replay(rp_bin, trace, hw_icd, gpu, case.frame, mdir / "hw_rgb", mdir / "hw_tap", m_args, hw_pc, hw_env, timeout_s)
+        sw_r = _run_replay(rp_bin, trace, sw_icd, gpu, case.frame, mdir / "sw_rgb", mdir / "sw_tap", m_args, sw_pc, sw_env, timeout_s)
         if hw_r["ok"] and sw_r["ok"]:
             ver = verify_export_dirs(mdir / "hw_rgb", mdir / "sw_rgb", mdir / "hw_tap", mdir / "sw_tap", case.frame, req, th)
         else:
