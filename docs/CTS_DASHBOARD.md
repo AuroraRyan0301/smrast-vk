@@ -2,6 +2,8 @@
 
 > **Status**: Uncertified developer baseline run using official Khronos `VK-GL-CTS` (`deqp-vk`). Passing a subset of CTS cases does **not** constitute official Khronos Vulkan Conformance certification. Both 100%-passing modules and known partial-pass subsystems are reported transparently below.
 
+> **`v5.0.0` note (`2026-12-17`)**: The results below are from **`v1.9.0` (`e77d6ec`, 2026-11-30)** on NVIDIA H20 and have not yet been re-run on `v5.0.0`; numbers are preserved verbatim pending a fresh run.
+
 ## Environment Metadata
 
 | Field | Value |
