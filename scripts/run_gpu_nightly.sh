@@ -125,23 +125,46 @@ check_shader_stats() {
 }
 
 check_baselines() {
-    local tr="/workspace/smrast_prof_4gpu/traces/wuwa_solaris_world_tour"
-    if [[ ! -d "$tr" ]]; then
-        echo "[nightly] SKIP baselines (missing $tr)"
-        return 0
-    fi
+    local tr_root="/workspace/smrast_prof_4gpu/traces"
     if [[ "$GPU_IDX" != "0" ]]; then
         echo "[nightly] SKIP baselines (baselines keyed to GPU 0, running on GPU $GPU_IDX)"
         return 0
     fi
-    python3 -I tools/smrast_perf_bench.py --mode baseline-check --baseline-file bench/baselines.json \
-        --replay-bin build/smrast_replay --trace "$tr" \
-        --icd /usr/lib/x86_64-linux-gnu/libGLX_nvidia.so.0 --gpu 0 \
-        --bench-range 180-205 --profile-tag wuwa_pure --auto-rerun-on-burst 1 --max-regression-pct 8.0
-    python3 -I tools/smrast_perf_bench.py --mode baseline-check --baseline-file bench/baselines.json \
-        --replay-bin build/smrast_replay --trace "$tr" \
-        --icd "$WT_DIR/build/libvulkan_smrast.so" --gpu 0 \
-        --bench-range 180-205 --profile-tag wuwa_sw_pure --auto-rerun-on-burst 1 --max-regression-pct 8.0
+    local icd_hw="/usr/lib/x86_64-linux-gnu/libGLX_nvidia.so.0"
+    local icd_sw="$WT_DIR/build/libvulkan_smrast.so"
+    local bfail=0
+    local checked=0
+
+    # 4-game cross-game regression matrix: WuWa + ACU + ACS + Mingmo (HW + SW)
+    local specs=(
+        "wuwa_solaris_world_tour|180-205|hw|wuwa_pure"
+        "wuwa_solaris_world_tour|180-205|sw|wuwa_sw_pure"
+        "acu_paris_1080p_tour|180-205|hw|acu_pure"
+        "acu_paris_1080p_tour|180-205|sw|acu_sw_pure"
+        "acs_kyoto_v41_uffd_120_trimmed|1660-1685|hw|acs_pure"
+        "mingmo_world_trimmed|2110-2135|hw|mingmo_pure"
+    )
+    for spec in "${specs[@]}"; do
+        IFS='|' read -r tname brange kind tag <<< "$spec"
+        local tr="$tr_root/$tname"
+        if [[ ! -d "$tr" ]]; then
+            echo "[nightly] SKIP baseline $tag (missing $tr)"
+            continue
+        fi
+        local icd="$icd_hw"
+        if [[ "$kind" == "sw" ]]; then
+            icd="$icd_sw"
+        fi
+        echo "[nightly] baseline-check $tag ($kind, $tname, $brange)"
+        checked=$((checked + 1))
+        SMRAST_SHADER_DIR="$WT_DIR/build" python3 -I tools/smrast_perf_bench.py \
+            --mode baseline-check --baseline-file bench/baselines.json \
+            --replay-bin build/smrast_replay --trace "$tr" \
+            --icd "$icd" --gpu 0 --bench-range "$brange" --profile-tag "$tag" \
+            --auto-rerun-on-burst 1 --max-regression-pct 8.0 || bfail=$((bfail + 1))
+    done
+    echo "[nightly] 4-game baselines checked=$checked fails=$bfail"
+    [[ "$checked" -ge 4 && "$bfail" -eq 0 ]]
 }
 
 run_step "static" check_static
@@ -150,6 +173,7 @@ run_step "test-unit" make test-unit
 run_step "test-replay-export" make test-replay-export
 run_step "perf-bench-selftest" python3 -I -B tools/smrast_perf_bench.py --self-test
 run_step "farm-selftest" python3 -I -B tools/smrast_farm_scheduler.py --self-test
+run_step "4game-ab-selftest" python3 -I -B scripts/run_4game_ab_check.py --self-test
 run_step "test-smcl-contract" make test-smcl-contract SMCL_CONTRACT_GPU="$GPU_IDX"
 run_step "test-vvl" env VVL_GPU="$GPU_IDX" make test-vvl
 

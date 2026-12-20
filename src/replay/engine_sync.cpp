@@ -22,7 +22,7 @@ bool VkReplayEngine::ensure_staging_ring() {
         staging_ring_failed = true;
         return false;
     }
-    constexpr uint64_t kCap = 256ull * 1024ull * 1024ull;
+    const uint64_t kCap = (!seen_mq && caps.vram_total_bytes >= (16ull << 30)) ? (256ull * 1024ull * 1024ull) : (64ull * 1024ull * 1024ull);
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, kCap,
         VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
     if (CreateBuffer(dev, &bci, nullptr, &staging_ring_buf) != VK_SUCCESS || !staging_ring_buf) {
