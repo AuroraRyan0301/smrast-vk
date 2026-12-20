@@ -178,7 +178,7 @@ run_step "test-smcl-contract" make test-smcl-contract SMCL_CONTRACT_GPU="$GPU_ID
 run_step "test-vvl" env VVL_GPU="$GPU_IDX" make test-vvl
 
 check_real_trace_vvl() {
-    local trace_dir="${SMRAST_NIGHTLY_TRACES_DIR:-/workspace/smrast_prof_4gpu/traces}/acu_paris_1080p_tour"
+    local trace_dir="${NIGHTLY_TRACES_DIR:-/workspace/smrast_prof_4gpu/traces}/acu_paris_1080p_tour"
     [[ -d "$trace_dir" ]] || { echo "[nightly] SKIP real-trace VVL (missing $trace_dir)"; return 0; }
     local out_dir="$RUN_DIR/vvl_acu_real"
     mkdir -p "$out_dir"
