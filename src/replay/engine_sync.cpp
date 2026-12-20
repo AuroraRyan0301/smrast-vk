@@ -22,7 +22,7 @@ bool VkReplayEngine::ensure_staging_ring() {
         staging_ring_failed = true;
         return false;
     }
-    constexpr uint64_t kCap = 64ull * 1024ull * 1024ull;
+    constexpr uint64_t kCap = 256ull * 1024ull * 1024ull;
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, kCap,
         VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
     if (CreateBuffer(dev, &bci, nullptr, &staging_ring_buf) != VK_SUCCESS || !staging_ring_buf) {
@@ -80,7 +80,7 @@ void VkReplayEngine::reclaim_staging_ring() {
 }
 
 bool VkReplayEngine::alloc_staging_slice(size_t bytes, uint64_t& out_off) {
-    if (bytes == 0 || !seen_mq || !upload_sem || !ensure_staging_ring()) return false;
+    if (bytes == 0 || sync_mode || !upload_sem || !ensure_staging_ring()) return false;
     const uint64_t need = (static_cast<uint64_t>(bytes) + 15ull) & ~15ull;
     if (need > staging_ring_cap / 2ull) return false;
     reclaim_staging_ring();
@@ -93,9 +93,17 @@ bool VkReplayEngine::alloc_staging_slice(size_t bytes, uint64_t& out_off) {
             return true;
         }
         if (has_staging_in_batch) {
-            flush_mq_uploads();
-            reclaim_staging_ring();
-            continue;
+            if (seen_mq) {
+                flush_mq_uploads();
+                reclaim_staging_ring();
+                continue;
+            } else if (!in_suspended_rp) {
+                submit_current_batch(false);
+                reclaim_staging_ring();
+                continue;
+            } else {
+                return false;
+            }
         }
         if (coal_active && coal_inline_had_staging && !in_coal_recording) {
             flush_coalesced_mq();
@@ -116,7 +124,7 @@ bool VkReplayEngine::alloc_staging_slice(size_t bytes, uint64_t& out_off) {
                     return false;
                 }
             } else {
-                QueueWaitIdle(q_slots[3]);
+                QueueWaitIdle(seen_mq ? q_slots[3] : q);
             }
             prof_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wt0).count();
             staging_tail = staging_inflight.front().new_tail;
@@ -796,7 +804,7 @@ void VkReplayEngine::submit_current_batch(bool with_fence) {
         return;
     }
     FrameSlot& sl = slots[cur_slot];
-    if (!in_suspended_rp && (!pending_upds.empty() || !pending_qresets.empty())) {
+    if (!in_suspended_rp && (!pending_upds.empty() || !pending_copy_groups.empty() || !pending_qresets.empty())) {
         VkCommandBuffer cb = acquire_cb();
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
         BeginCommandBuffer(cb, &bi);
@@ -805,16 +813,32 @@ void VkReplayEngine::submit_current_batch(bool with_fence) {
     }
     size_t cnt = sl.cb_used - sl.cb_submitted;
     if (cnt == 0 && !with_fence) return;
+    const bool sig_staging = (!device_lost && !seen_mq && has_staging_in_batch && pending_copy_groups.empty() && upload_sem != VK_NULL_HANDLE && cnt > 0);
+    const uint64_t cand_uval = sig_staging ? (upload_sem_val + 1ull) : 0ull;
+    const uint64_t batch_staging_end = staging_head;
     if (!device_lost) {
         auto st0 = std::chrono::steady_clock::now();
+        VkTimelineSemaphoreSubmitInfo tsi{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr,
+            0u, nullptr, sig_staging ? 1u : 0u, sig_staging ? &cand_uval : nullptr};
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        if (sig_staging) {
+            si.pNext = &tsi;
+            si.signalSemaphoreCount = 1u;
+            si.pSignalSemaphores = &upload_sem;
+        }
         si.commandBufferCount = (uint32_t)cnt;
         si.pCommandBuffers = cnt ? (sl.cbs.data() + sl.cb_submitted) : nullptr;
         VkFence f = with_fence ? sl.fence : VK_NULL_HANDLE;
         VkResult sr = QueueSubmit(q, 1, &si, f);
         prof_submit_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - st0).count();
         stat_batches_submitted++;
-        if (sr != VK_SUCCESS) {
+        if (sr == VK_SUCCESS) {
+            if (sig_staging) {
+                upload_sem_val = cand_uval;
+                staging_inflight.push_back({upload_sem, cand_uval, batch_staging_end});
+                has_staging_in_batch = false;
+            }
+        } else {
             stat_submit_fail++;
             if (stat_submit_fail <= 5) {
                 fprintf(stderr, "[replay] ERROR: submit_current_batch submit=%d (cnt=%zu, fence=%d)\n",
@@ -1184,7 +1208,7 @@ bool VkReplayEngine::drain_all_gpu(DrainReason reason) {
         return true;
     }
     FrameSlot& cur = slots[cur_slot];
-    if (cur.cb_used > cur.cb_submitted || !pending_upds.empty() || !pending_qresets.empty()) {
+    if (cur.cb_used > cur.cb_submitted || !pending_upds.empty() || !pending_copy_groups.empty() || !pending_qresets.empty()) {
         submit_current_batch(false);
     }
     bool idle_ok = false;
@@ -1206,6 +1230,13 @@ bool VkReplayEngine::drain_all_gpu(DrainReason reason) {
         return false;
     }
     retirement_queue.retire_all_if_healthy();
+    if (pending_copy_groups.empty()) {
+        staging_inflight.clear();
+        staging_head = 0;
+        staging_tail = 0;
+        has_staging_in_batch = false;
+    }
+    if (upload_sem_val > upload_completed_val) upload_completed_val = upload_sem_val;
     for (size_t s = 0; s < NUM_SLOTS; ++s) {
         FrameSlot& sl = slots[s];
         if (sl.in_flight && !device_lost && sl.fence) {

@@ -77,7 +77,7 @@ void VkReplayEngine::apply_host_mem_write(uint64_t mid, uint64_t off, const uint
     // Fast-path: persistent 64 MB staging ring + batched vkCmdCopyBuffer (handles ANY size up to 32 MB with zero drain!)
     VkBuffer alias = ensure_mem_alias_buf(mid);
     auto asit = mem_alias_sizes.find(mid);
-    if (seen_mq && alias && asit != mem_alias_sizes.end() && off + len <= asit->second && off + len <= mem_sizes[mid] && CmdCopyBuffer) {
+    if (!in_suspended_rp && alias && asit != mem_alias_sizes.end() && off + len <= asit->second && off + len <= mem_sizes[mid] && CmdCopyBuffer) {
         uint64_t ring_off = 0;
         if (alloc_staging_slice(len, ring_off)) {
             uint8_t* dst_p = staging_ring_ptr + ring_off;
