@@ -13,6 +13,10 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
         if (!pf.empty() && zstd.read_file(pf, spv) && spv.size() >= 20) {
             uint64_t skey = h0 ^ (h1 * 0x9E3779B97F4A7C15ull);
             mod_spv_key[mid] = skey;
+            if (spv_comp_img_bindings.find(skey) == spv_comp_img_bindings.end()) {
+                auto cb = extract_comp_img_bindings(reinterpret_cast<const uint32_t*>(spv.data()), spv.size() / 4u);
+                if (!cb.empty()) spv_comp_img_bindings[skey] = std::move(cb);
+            }
             uint64_t sh = 0ull;
             if (tap_cfg.enabled) {
                 sh = sm_replay_tap_hash_spv(reinterpret_cast<const uint32_t*>(spv.data()), spv.size() / 4u);
@@ -46,6 +50,7 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
         std::vector<std::vector<VkSampler>> immut_samps(cnt);
         DslMeta meta{};
         meta.is_uab = ((flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT) != 0u);
+        meta.is_host_only = ((flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_HOST_ONLY_POOL_BIT_EXT) != 0u);
         for (uint32_t i = 0; i < cnt; ++i) {
             bs[i].binding = c.u32();
             bs[i].descriptorType = (VkDescriptorType)c.u32();
@@ -294,6 +299,7 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
                 if (DestroyPipeline && pit->second) DestroyPipeline(dev, pit->second, nullptr);
                 pipes.erase(pit);
             }
+            if (comp_skey != 0ull) comp_pipe_spv_key[id] = comp_skey;
             lazy_pipes[id] = std::move(rec);
             stat_pipes_deferred++;
         }
@@ -308,7 +314,13 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
         ci.pipelineStatistics = (VkQueryPipelineStatisticFlags)c.u32();
         if (CreateQueryPool) {
             VkQueryPool qp = VK_NULL_HANDLE;
-            if (CreateQueryPool(dev, &ci, nullptr, &qp) == VK_SUCCESS && qp) qpools[qid] = qp;
+            if (CreateQueryPool(dev, &ci, nullptr, &qp) == VK_SUCCESS && qp) {
+                qpools[qid] = qp;
+                if (ci.queryCount > 0u) {
+                    if (has_host_qreset && ResetQueryPool) ResetQueryPool(dev, qp, 0u, ci.queryCount);
+                    else pending_qresets.push_back({qp, 0u, ci.queryCount});
+                }
+            }
         }
         break;
     }

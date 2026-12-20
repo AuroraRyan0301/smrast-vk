@@ -37,7 +37,7 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
         }
         auto mit = dsl_metas.find(dslid);
         const bool recycle_eligible = (!sync_mode && var_cnt == 0u && mit != dsl_metas.end() &&
-                                       !mit->second.is_uab && !mit->second.has_mutable &&
+                                       !mit->second.is_uab && !mit->second.is_host_only && !mit->second.has_mutable &&
                                        !mit->second.has_var_cnt && !mit->second.has_inline_uniform);
         VkDescriptorSet ds = VK_NULL_HANDLE;
         if (recycle_eligible) {
@@ -61,6 +61,9 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
             bound_non_uab_ds.erase(dsid);
             uab_slot_write_gen.erase(dsid);
             ds_is_uab[dsid] = (mit != dsl_metas.end() && mit->second.is_uab);
+            ds_to_dsl[dsid] = dslid;
+            ds_slot_views.erase(dsid);
+            compat_ds_cache.erase(dsid);
             if (recycle_eligible) {
                 ds_recycler.track_live(dsid, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ds)), dslid);
             }
@@ -197,6 +200,13 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                         ii.imageView = lv ? lv : ((r_v == 0 && has_null_desc) ? VK_NULL_HANDLE : dummy_view);
                     }
                     ii.imageLayout = (lay == VK_IMAGE_LAYOUT_UNDEFINED) ? VK_IMAGE_LAYOUT_GENERAL : lay;
+                    if (r_v != 0ull && dc <= 16u && (ae + k) < 64u && !ds_is_uab[dsid] &&
+                        (w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+                         w.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+                         w.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)) {
+                        ds_slot_views[dsid][(static_cast<uint64_t>(b) << 32u) | (ae + k)] = {w.descriptorType, r_v, r_s, ii.imageLayout};
+                        compat_ds_cache.erase(dsid);
+                    }
                 }
                 has_payload = true;
             } else if (kind == 3) {
@@ -207,6 +217,12 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                     VkBufferView lbv = r_bv ? lookup(bviews, r_bv) : VK_NULL_HANDLE;
                     if (r_bv && !lbv) stat_missing_handle++;
                     scratch_tvs[ref_off + k] = lbv ? lbv : ((r_bv == 0 && has_null_desc) ? VK_NULL_HANDLE : dummy_bview);
+                    if (r_bv != 0ull && dc <= 16u && (ae + k) < 64u && !ds_is_uab[dsid] &&
+                        (w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER ||
+                         w.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER)) {
+                        ds_slot_views[dsid][(static_cast<uint64_t>(b) << 32u) | (ae + k)] = {w.descriptorType, r_bv, 0ull, VK_IMAGE_LAYOUT_UNDEFINED};
+                        compat_ds_cache.erase(dsid);
+                    }
                 }
                 has_payload = true;
             } else if (kind == 4) {
@@ -401,6 +417,20 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                 }
             }
             if (cp.srcSet && cp.dstSet && cp.descriptorCount > 0) {
+                if (cp.descriptorCount <= 16u && !ds_is_uab[dst_id]) {
+                    auto svit = ds_slot_views.find(src_id);
+                    if (svit != ds_slot_views.end()) {
+                        for (uint32_t k = 0u; k < cp.descriptorCount; ++k) {
+                            const uint64_t sk = (static_cast<uint64_t>(cp.srcBinding) << 32u) | (cp.srcArrayElement + k);
+                            auto eit = svit->second.find(sk);
+                            if (eit != svit->second.end()) {
+                                const uint64_t dk = (static_cast<uint64_t>(cp.dstBinding) << 32u) | (cp.dstArrayElement + k);
+                                ds_slot_views[dst_id][dk] = eit->second;
+                            }
+                        }
+                    }
+                }
+                compat_ds_cache.erase(dst_id);
                 scratch_cps.push_back(cp);
                 scratch_cp_dst_dsids.push_back(dst_id);
             }

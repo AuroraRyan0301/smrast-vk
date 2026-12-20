@@ -476,6 +476,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     std::vector<VkDescriptorPool> dp_uab_list;
     struct DslMeta {
         bool is_uab = false;
+        bool is_host_only = false;
         bool has_mutable = false;
         bool has_var_cnt = false;
         bool has_inline_uniform = false;
@@ -497,6 +498,56 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         }
     };
     std::unordered_map<uint64_t, DslMeta> dsl_metas;
+
+    // VVL-clean compute descriptor numeric-type compatibility resolver (e.g. DXVK ClearUAVFloat on R32_UINT,
+    // ClearUAVUint on R32_SFLOAT): creates bit-exact same-width alias views + cached compat DS on demand.
+    struct CompImgBinding {
+        uint32_t set = 0u;
+        uint32_t binding = 0u;
+        uint8_t is_buffer = 0u; // 0 = ImageView, 1 = BufferView (Dim==Buffer)
+        uint8_t num_type = 3u;  // 0 = FLOAT, 1 = UINT, 2 = SINT
+    };
+    struct ImgViewCreateRec {
+        uint64_t iid = 0ull;
+        VkImageViewCreateInfo vci{};
+        uint8_t ext_mask = 0u;
+        VkImageUsageFlags ext_usage = 0u;
+        float ext_min_lod = 0.0f;
+        uint32_t ext_slice_off = 0u;
+        uint32_t ext_slice_cnt = 0u;
+    };
+    struct BufViewCreateRec {
+        uint64_t bid = 0ull;
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        VkDeviceSize offset = 0ull;
+        VkDeviceSize range = 0ull;
+        uint64_t usage2 = 0ull;
+    };
+    struct DsSlotView {
+        VkDescriptorType desc_type = VK_DESCRIPTOR_TYPE_MAX_ENUM;
+        uint64_t view_id = 0ull; // ImageView id or BufferView id
+        uint64_t samp_id = 0ull;
+        VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    };
+    std::unordered_map<uint64_t, std::vector<CompImgBinding>> spv_comp_img_bindings;
+    std::unordered_map<uint64_t, uint64_t> comp_pipe_spv_key;
+    std::unordered_map<uint64_t, ImgViewCreateRec> img_view_recs;
+    std::unordered_map<uint64_t, BufViewCreateRec> buf_view_recs;
+    std::unordered_map<uint64_t, uint64_t> ds_to_dsl;
+    std::unordered_map<uint64_t, std::unordered_map<uint64_t, DsSlotView>> ds_slot_views; // dsid -> ((binding<<32)|elem) -> slot
+    std::unordered_map<uint64_t, std::unordered_map<uint32_t, VkImageView>> compat_iviews;  // vid -> fmt -> alias VkImageView
+    std::unordered_map<uint64_t, std::unordered_map<uint32_t, VkBufferView>> compat_bviews; // bvid -> fmt -> alias VkBufferView
+    std::unordered_map<uint64_t, std::unordered_map<uint64_t, VkDescriptorSet>> compat_ds_cache; // dsid -> pipe_key -> compat VkDescriptorSet
+
+    static uint8_t format_numeric_type(VkFormat fmt) noexcept;
+    static VkFormat twin_format_for_numeric_type(VkFormat fmt, uint8_t want_type) noexcept;
+    static std::vector<CompImgBinding> extract_comp_img_bindings(const uint32_t* words, size_t nwords);
+    VkImageView get_or_create_compat_iview(uint64_t vid, VkFormat twin_fmt);
+    VkBufferView get_or_create_compat_bview(uint64_t bvid, VkFormat twin_fmt);
+    struct CompDsRestore { uint32_t set; VkPipelineLayout pl; VkDescriptorSet orig_ds; };
+    void prepare_compat_comp_ds(VkCommandBuffer cb, uint64_t comp_pipe_id,
+                                const VkPipelineLayout* set_pls, const uint64_t* set_dsids,
+                                std::vector<CompDsRestore>& restores);
 
     // Dummy fallback descriptors (only used if a non-zero handle is unexpectedly missing, or null sampler)
     VkBuffer dummy_buf = VK_NULL_HANDLE;

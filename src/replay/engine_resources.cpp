@@ -189,7 +189,12 @@ VkDescriptorPool VkReplayEngine::create_custom_dsl_pool(const DslMeta& meta, uin
         dps.push_back({(VkDescriptorType)kv.first, (uint32_t)total});
     }
     if (dps.empty()) dps.push_back({VK_DESCRIPTOR_TYPE_SAMPLER, max_sets});
-    VkDescriptorPoolCreateFlags fl = (meta.is_uab && has_uab) ? (VkDescriptorPoolCreateFlags)VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT : 0u;
+    VkDescriptorPoolCreateFlags fl = 0u;
+    if (meta.is_host_only && has_mutable_ds) {
+        fl |= VK_DESCRIPTOR_POOL_CREATE_HOST_ONLY_BIT_EXT;
+    } else if (meta.is_uab && has_uab) {
+        fl |= VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
+    }
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         (has_mutable_ds && mci.mutableDescriptorTypeListCount > 0) ? (void*)&mci : nullptr,
         fl, max_sets, (uint32_t)dps.size(), dps.data()};
@@ -206,15 +211,20 @@ VkDescriptorSet VkReplayEngine::alloc_ds(uint64_t dsl_id, uint32_t var_cnt) {
     if (!dsl) { stat_ds_fail++; return VK_NULL_HANDLE; }
     auto mit = dsl_metas.find(dsl_id);
     const DslMeta* meta = (mit != dsl_metas.end()) ? &mit->second : nullptr;
-    bool need_custom = (var_cnt > 1024u) || (meta && (meta->has_mutable || meta->has_var_cnt));
+    bool need_custom = (var_cnt > 1024u) || (meta && (meta->has_mutable || meta->has_var_cnt || meta->is_host_only));
     VkDescriptorSetVariableDescriptorCountAllocateInfo vci{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO, nullptr, 1, &var_cnt};
     const void* pnext = (var_cnt > 0u) ? (const void*)&vci : nullptr;
     if (need_custom && meta) {
-        if (var_cnt <= 1024u) {
+        uint64_t per_set_descs = 0ull;
+        for (const auto& kv : meta->bindings) per_set_descs += kv.second;
+        const uint32_t batch_sets = (per_set_descs > 65536ull) ? 1u
+                                  : (per_set_descs > 4096ull)  ? 16u
+                                  : (per_set_descs > 256ull)   ? 128u : 1024u;
+        if (var_cnt <= 1024u && batch_sets > 1u) {
             for (int attempt = 0; attempt < 2; ++attempt) {
                 if (!mit->second.cached_pool)
-                    mit->second.cached_pool = create_custom_dsl_pool(mit->second, var_cnt, 1024u);
+                    mit->second.cached_pool = create_custom_dsl_pool(mit->second, var_cnt, batch_sets);
                 if (!mit->second.cached_pool) break;
                 VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, pnext, mit->second.cached_pool, 1, &dsl};
                 VkDescriptorSet ds = VK_NULL_HANDLE;
@@ -311,6 +321,10 @@ VkShaderModule VkReplayEngine::get_or_create_inline_mod(uint64_t h0, uint64_t h1
     std::vector<uint8_t> spv;
     VkShaderModule sm = VK_NULL_HANDLE;
     if (!pf.empty() && zstd.read_file(pf, spv) && spv.size() >= 20) {
+        if (spv_comp_img_bindings.find(k) == spv_comp_img_bindings.end()) {
+            auto cb = extract_comp_img_bindings(reinterpret_cast<const uint32_t*>(spv.data()), spv.size() / 4u);
+            if (!cb.empty()) spv_comp_img_bindings[k] = std::move(cb);
+        }
         uint64_t sh = 0ull;
         if (tap_cfg.enabled) {
             sh = sm_replay_tap_hash_spv(reinterpret_cast<const uint32_t*>(spv.data()), spv.size() / 4u);
@@ -859,6 +873,297 @@ uint32_t VkReplayEngine::warmup_compile_all_lazy_pipes(uint32_t num_threads, con
     }
     warmup_parallel_ = false;
     return ok_cnt.load(std::memory_order_relaxed);
+}
+
+
+uint8_t VkReplayEngine::format_numeric_type(VkFormat fmt) noexcept {
+    switch (fmt) {
+        case VK_FORMAT_R8_UINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8B8A8_UINT:
+        case VK_FORMAT_R16_UINT: case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16B16A16_UINT:
+        case VK_FORMAT_R32_UINT: case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32B32A32_UINT:
+        case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+            return 1u; // UINT
+        case VK_FORMAT_R8_SINT: case VK_FORMAT_R8G8_SINT: case VK_FORMAT_R8G8B8A8_SINT:
+        case VK_FORMAT_R16_SINT: case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R16G16B16A16_SINT:
+        case VK_FORMAT_R32_SINT: case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R32G32B32A32_SINT:
+            return 2u; // SINT
+        case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SNORM:
+        case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R8G8_SNORM:
+        case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SNORM: case VK_FORMAT_R8G8B8A8_SRGB:
+        case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB:
+        case VK_FORMAT_R16_UNORM: case VK_FORMAT_R16_SNORM: case VK_FORMAT_R16_SFLOAT:
+        case VK_FORMAT_R16G16_UNORM: case VK_FORMAT_R16G16_SNORM: case VK_FORMAT_R16G16_SFLOAT:
+        case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_R16G16B16A16_SNORM: case VK_FORMAT_R16G16B16A16_SFLOAT:
+        case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_R32G32_SFLOAT: case VK_FORMAT_R32G32B32A32_SFLOAT:
+        case VK_FORMAT_B10G11R11_UFLOAT_PACK32: case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+            return 0u; // FLOAT
+        default:
+            return 3u;
+    }
+}
+
+VkFormat VkReplayEngine::twin_format_for_numeric_type(VkFormat fmt, uint8_t want_type) noexcept {
+    if (want_type > 2u) return VK_FORMAT_UNDEFINED;
+    switch (fmt) {
+        case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_R32_UINT: case VK_FORMAT_R32_SINT:
+            return (want_type == 0u) ? VK_FORMAT_R32_SFLOAT : (want_type == 1u ? VK_FORMAT_R32_UINT : VK_FORMAT_R32_SINT);
+        case VK_FORMAT_R32G32_SFLOAT: case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT:
+            return (want_type == 0u) ? VK_FORMAT_R32G32_SFLOAT : (want_type == 1u ? VK_FORMAT_R32G32_UINT : VK_FORMAT_R32G32_SINT);
+        case VK_FORMAT_R32G32B32A32_SFLOAT: case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT:
+            return (want_type == 0u) ? VK_FORMAT_R32G32B32A32_SFLOAT : (want_type == 1u ? VK_FORMAT_R32G32B32A32_UINT : VK_FORMAT_R32G32B32A32_SINT);
+        case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R16_UINT: case VK_FORMAT_R16_SINT:
+            return (want_type == 0u) ? VK_FORMAT_R16_SFLOAT : (want_type == 1u ? VK_FORMAT_R16_UINT : VK_FORMAT_R16_SINT);
+        case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16_SINT:
+            return (want_type == 0u) ? VK_FORMAT_R16G16_SFLOAT : (want_type == 1u ? VK_FORMAT_R16G16_UINT : VK_FORMAT_R16G16_SINT);
+        case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_R16G16B16A16_SINT:
+            return (want_type == 0u) ? VK_FORMAT_R16G16B16A16_SFLOAT : (want_type == 1u ? VK_FORMAT_R16G16B16A16_UINT : VK_FORMAT_R16G16B16A16_SINT);
+        case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT:
+            return (want_type == 0u) ? VK_FORMAT_R8_UNORM : (want_type == 1u ? VK_FORMAT_R8_UINT : VK_FORMAT_R8_SINT);
+        case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT:
+            return (want_type == 0u) ? VK_FORMAT_R8G8_UNORM : (want_type == 1u ? VK_FORMAT_R8G8_UINT : VK_FORMAT_R8G8_SINT);
+        case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_R8G8B8A8_SINT:
+            return (want_type == 0u) ? VK_FORMAT_R8G8B8A8_UNORM : (want_type == 1u ? VK_FORMAT_R8G8B8A8_UINT : VK_FORMAT_R8G8B8A8_SINT);
+        default:
+            return VK_FORMAT_UNDEFINED;
+    }
+}
+
+std::vector<VkReplayEngine::CompImgBinding> VkReplayEngine::extract_comp_img_bindings(const uint32_t* words, size_t nwords) {
+    std::vector<CompImgBinding> out;
+    if (!words || nwords < 6u || words[0] != 0x07230203u) return out;
+    bool is_comp = false;
+    std::unordered_map<uint32_t, uint32_t> dec_set, dec_binding;
+    std::unordered_map<uint32_t, uint8_t> scalar_num_type;
+    struct ImgTypeInfo { uint8_t is_buffer; uint8_t num_type; };
+    std::unordered_map<uint32_t, ImgTypeInfo> img_types;
+    std::unordered_map<uint32_t, uint32_t> ptr_to_pointee;
+    std::unordered_map<uint32_t, uint32_t> arr_to_elem;
+    struct VarRec { uint32_t id; uint32_t type_id; };
+    std::vector<VarRec> uconst_vars;
+
+    size_t i = 5u;
+    while (i < nwords) {
+        const uint32_t op = words[i] & 0xFFFFu;
+        const uint32_t wc = words[i] >> 16u;
+        if (wc == 0u || i + wc > nwords) break;
+        if (op == 15u && wc >= 3u) {
+            if (words[i + 1u] == 5u) is_comp = true;
+        } else if (op == 71u && wc >= 4u) {
+            if (words[i + 2u] == 34u) dec_set[words[i + 1u]] = words[i + 3u];
+            else if (words[i + 2u] == 33u) dec_binding[words[i + 1u]] = words[i + 3u];
+        } else if (op == 21u && wc >= 4u) {
+            scalar_num_type[words[i + 1u]] = (words[i + 3u] == 0u) ? 1u : 2u;
+        } else if (op == 22u && wc >= 3u) {
+            scalar_num_type[words[i + 1u]] = 0u;
+        } else if (op == 25u && wc >= 9u) {
+            const uint32_t res_id = words[i + 1u];
+            const uint32_t sampled_type_id = words[i + 2u];
+            const uint32_t dim = words[i + 3u];
+            const uint32_t sampled = words[i + 7u];
+            auto sit = scalar_num_type.find(sampled_type_id);
+            if (sit != scalar_num_type.end() && (sampled == 1u || sampled == 2u)) {
+                img_types[res_id] = {(uint8_t)(dim == 5u ? 1u : 0u), sit->second};
+            }
+        } else if (op == 27u && wc >= 3u) {
+            auto it = img_types.find(words[i + 2u]);
+            if (it != img_types.end()) img_types[words[i + 1u]] = it->second;
+        } else if ((op == 28u || op == 29u) && wc >= 3u) {
+            arr_to_elem[words[i + 1u]] = words[i + 2u];
+        } else if (op == 32u && wc >= 4u) {
+            if (words[i + 2u] == 0u) ptr_to_pointee[words[i + 1u]] = words[i + 3u];
+        } else if (op == 59u && wc >= 4u) {
+            if (words[i + 3u] == 0u) uconst_vars.push_back({words[i + 2u], words[i + 1u]});
+        } else if (op == 54u) {
+            break;
+        }
+        i += wc;
+    }
+    if (!is_comp) return out;
+    for (const auto& vr : uconst_vars) {
+        auto bit = dec_binding.find(vr.id);
+        if (bit == dec_binding.end()) continue;
+        auto pit = ptr_to_pointee.find(vr.type_id);
+        if (pit == ptr_to_pointee.end()) continue;
+        uint32_t tid = pit->second;
+        auto ait = arr_to_elem.find(tid);
+        if (ait != arr_to_elem.end()) tid = ait->second;
+        auto iit = img_types.find(tid);
+        if (iit == img_types.end()) continue;
+        uint32_t set = 0u;
+        auto sit = dec_set.find(vr.id);
+        if (sit != dec_set.end()) set = sit->second;
+        out.push_back({set, bit->second, iit->second.is_buffer, iit->second.num_type});
+    }
+    return out;
+}
+
+VkImageView VkReplayEngine::get_or_create_compat_iview(uint64_t vid, VkFormat twin_fmt) {
+    auto& by_fmt = compat_iviews[vid];
+    auto it = by_fmt.find((uint32_t)twin_fmt);
+    if (it != by_fmt.end()) return it->second;
+    auto rit = img_view_recs.find(vid);
+    if (rit == img_view_recs.end() || !CreateImageView) return VK_NULL_HANDLE;
+    const auto& rec = rit->second;
+    VkImage im = lookup(imgs, rec.iid);
+    if (!im) return VK_NULL_HANDLE;
+    VkImageViewCreateInfo vci = rec.vci;
+    vci.image = im;
+    vci.format = twin_fmt;
+    vci.pNext = nullptr;
+    VkImageViewUsageCreateInfo ivu{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, nullptr, rec.ext_usage};
+    VkImageViewMinLodCreateInfoEXT ivml{VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT, nullptr, rec.ext_min_lod};
+    VkImageViewSlicedCreateInfoEXT ivsl{VK_STRUCTURE_TYPE_IMAGE_VIEW_SLICED_CREATE_INFO_EXT, nullptr, rec.ext_slice_off, rec.ext_slice_cnt};
+    auto link_v = [&](void* s) {
+        reinterpret_cast<VkBaseOutStructure*>(s)->pNext = reinterpret_cast<VkBaseOutStructure*>(const_cast<void*>(vci.pNext));
+        vci.pNext = s;
+    };
+    if (rec.ext_mask & 1u) link_v(&ivu);
+    if ((rec.ext_mask & 2u) && has_min_lod) link_v(&ivml);
+    if ((rec.ext_mask & 4u) && has_sliced_3d) link_v(&ivsl);
+    VkImageView v = VK_NULL_HANDLE;
+    if (CreateImageView(dev, &vci, nullptr, &v) == VK_SUCCESS && v) {
+        by_fmt[(uint32_t)twin_fmt] = v;
+        return v;
+    }
+    return VK_NULL_HANDLE;
+}
+
+VkBufferView VkReplayEngine::get_or_create_compat_bview(uint64_t bvid, VkFormat twin_fmt) {
+    auto& by_fmt = compat_bviews[bvid];
+    auto it = by_fmt.find((uint32_t)twin_fmt);
+    if (it != by_fmt.end()) return it->second;
+    auto rit = buf_view_recs.find(bvid);
+    if (rit == buf_view_recs.end() || !CreateBufferView) return VK_NULL_HANDLE;
+    const auto& rec = rit->second;
+    VkBuffer buf = lookup(bufs, rec.bid);
+    if (!buf) return VK_NULL_HANDLE;
+    VkBufferViewCreateInfo bvci{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, nullptr, 0, buf, twin_fmt, rec.offset, rec.range};
+    VkBufferUsageFlags2CreateInfoKHR bu2{VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR, nullptr, (VkBufferUsageFlags2KHR)rec.usage2};
+    if (rec.usage2 != 0ULL && has_maint5) bvci.pNext = &bu2;
+    VkBufferView bv = VK_NULL_HANDLE;
+    if (CreateBufferView(dev, &bvci, nullptr, &bv) == VK_SUCCESS && bv) {
+        by_fmt[(uint32_t)twin_fmt] = bv;
+        return bv;
+    }
+    return VK_NULL_HANDLE;
+}
+
+void VkReplayEngine::prepare_compat_comp_ds(VkCommandBuffer cb, uint64_t comp_pipe_id,
+                                            const VkPipelineLayout* set_pls, const uint64_t* set_dsids,
+                                            std::vector<CompDsRestore>& restores) {
+    restores.clear();
+    if (!comp_pipe_id) return;
+    auto skit = comp_pipe_spv_key.find(comp_pipe_id);
+    if (skit == comp_pipe_spv_key.end()) return;
+    auto bit = spv_comp_img_bindings.find(skit->second);
+    if (bit == spv_comp_img_bindings.end() || bit->second.empty()) return;
+
+    struct PatchEntry {
+        uint32_t binding;
+        uint8_t is_buffer;
+        VkDescriptorType desc_type;
+        VkImageView iv;
+        VkBufferView bv;
+        VkSampler samp;
+        VkImageLayout layout;
+    };
+    std::unordered_map<uint32_t, std::vector<PatchEntry>> per_set;
+
+    for (const auto& cb_ent : bit->second) {
+        if (cb_ent.set >= 8u) continue;
+        const uint64_t dsid = set_dsids[cb_ent.set];
+        if (!dsid || !set_pls[cb_ent.set]) continue;
+        auto dsit = ds_slot_views.find(dsid);
+        if (dsit == ds_slot_views.end()) continue;
+        const uint64_t slot_k = (static_cast<uint64_t>(cb_ent.binding) << 32u);
+        auto slit = dsit->second.find(slot_k);
+        if (slit == dsit->second.end() || slit->second.view_id == 0ull) continue;
+        const auto& sl = slit->second;
+        if (cb_ent.is_buffer) {
+            auto bvit = buf_view_recs.find(sl.view_id);
+            if (bvit == buf_view_recs.end()) continue;
+            const uint8_t cur_nt = format_numeric_type(bvit->second.format);
+            if (cur_nt == 3u || cur_nt == cb_ent.num_type) continue;
+            const VkFormat tf = twin_format_for_numeric_type(bvit->second.format, cb_ent.num_type);
+            if (tf == VK_FORMAT_UNDEFINED) continue;
+            VkBufferView cbv = get_or_create_compat_bview(sl.view_id, tf);
+            if (cbv) per_set[cb_ent.set].push_back({cb_ent.binding, 1u, sl.desc_type, VK_NULL_HANDLE, cbv, VK_NULL_HANDLE, sl.layout});
+        } else {
+            auto ivit = img_view_recs.find(sl.view_id);
+            if (ivit == img_view_recs.end()) continue;
+            const uint8_t cur_nt = format_numeric_type(ivit->second.vci.format);
+            if (cur_nt == 3u || cur_nt == cb_ent.num_type) continue;
+            const VkFormat tf = twin_format_for_numeric_type(ivit->second.vci.format, cb_ent.num_type);
+            if (tf == VK_FORMAT_UNDEFINED) continue;
+            VkImageView civ = get_or_create_compat_iview(sl.view_id, tf);
+            if (civ) {
+                VkSampler s = sl.samp_id ? lookup(samps, sl.samp_id) : VK_NULL_HANDLE;
+                per_set[cb_ent.set].push_back({cb_ent.binding, 0u, sl.desc_type, civ, VK_NULL_HANDLE, s, sl.layout});
+            }
+        }
+    }
+    if (per_set.empty()) return;
+
+    for (const auto& kv : per_set) {
+        const uint32_t set = kv.first;
+        const uint64_t dsid = set_dsids[set];
+        VkDescriptorSet orig_ds = lookup(dss, dsid);
+        if (!orig_ds) continue;
+        auto& ccache = compat_ds_cache[dsid];
+        VkDescriptorSet cds = VK_NULL_HANDLE;
+        auto ccit = ccache.find(skit->second);
+        if (ccit != ccache.end()) {
+            cds = ccit->second;
+        } else {
+            auto dit = ds_to_dsl.find(dsid);
+            if (dit == ds_to_dsl.end()) continue;
+            auto mit = dsl_metas.find(dit->second);
+            if (mit == dsl_metas.end()) continue;
+            cds = alloc_ds(dit->second, 0u);
+            if (!cds) continue;
+            std::vector<VkCopyDescriptorSet> cps;
+            std::vector<VkWriteDescriptorSet> ws;
+            std::vector<VkDescriptorImageInfo> iis;
+            std::vector<VkBufferView> bvs;
+            iis.reserve(kv.second.size());
+            bvs.reserve(kv.second.size());
+            std::unordered_set<uint32_t> patched_b;
+            for (const auto& pe : kv.second) patched_b.insert(pe.binding);
+            for (const auto& bc : mit->second.binding_counts) {
+                if (patched_b.count(bc.first) != 0u || bc.second == 0u) continue;
+                VkCopyDescriptorSet cp{VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, nullptr,
+                    orig_ds, bc.first, 0u, cds, bc.first, 0u, bc.second};
+                cps.push_back(cp);
+            }
+            for (const auto& pe : kv.second) {
+                VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, cds, pe.binding, 0u, 1u, pe.desc_type};
+                if (pe.is_buffer) {
+                    bvs.push_back(pe.bv);
+                    w.pTexelBufferView = reinterpret_cast<const VkBufferView*>(bvs.size() - 1u);
+                } else {
+                    iis.push_back({pe.samp ? pe.samp : (pe.desc_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ? dummy_samp : VK_NULL_HANDLE),
+                                   pe.iv, pe.layout});
+                    w.pImageInfo = reinterpret_cast<const VkDescriptorImageInfo*>(iis.size() - 1u);
+                }
+                ws.push_back(w);
+            }
+            for (auto& w : ws) {
+                if (w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER ||
+                    w.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) {
+                    w.pTexelBufferView = &bvs[reinterpret_cast<size_t>(w.pTexelBufferView)];
+                } else {
+                    w.pImageInfo = &iis[reinterpret_cast<size_t>(w.pImageInfo)];
+                }
+            }
+            UpdateDescriptorSets(dev, (uint32_t)ws.size(), ws.empty() ? nullptr : ws.data(),
+                                 (uint32_t)cps.size(), cps.empty() ? nullptr : cps.data());
+            ccache[skit->second] = cds;
+        }
+        if (cds) {
+            CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, set_pls[set], set, 1u, &cds, 0u, nullptr);
+            restores.push_back({set, set_pls[set], orig_ds});
+        }
+    }
 }
 
 } // namespace smrast::replay

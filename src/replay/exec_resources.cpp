@@ -45,7 +45,11 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
         uint32_t use_mti = select_replay_alloc_mti(mem_props, mti, hv, sz, cross_heap);
         const bool oca_ok = has_bda_cr && opaque_addr != 0ULL && !cross_heap &&
                             !oca_range_overlaps(live_oca_ranges, opaque_addr, sz);
-        VkMemoryAllocateFlags af = (VkMemoryAllocateFlags)alloc_flags;
+        constexpr VkMemoryAllocateFlags kValidMemAllocFlags =
+            VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT |
+            VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT |
+            VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
+        VkMemoryAllocateFlags af = (VkMemoryAllocateFlags)(alloc_flags & kValidMemAllocFlags);
         if (has_bda) af |= VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
         if (oca_ok) {
             af |= VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
@@ -381,6 +385,17 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
                     }
                     views.erase(it);
                 }
+                auto cit = compat_iviews.find(oid);
+                if (cit != compat_iviews.end()) {
+                    for (auto& kv : cit->second) {
+                        if (kv.second) {
+                            if (defer) dd.iviews.push_back(kv.second);
+                            else if (DestroyImageView) DestroyImageView(dev, kv.second, nullptr);
+                        }
+                    }
+                    compat_iviews.erase(cit);
+                }
+                img_view_recs.erase(oid);
                 view_metas.erase(oid);
                 break;
             }
@@ -393,6 +408,17 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
                     }
                     bviews.erase(it);
                 }
+                auto cit = compat_bviews.find(oid);
+                if (cit != compat_bviews.end()) {
+                    for (auto& kv : cit->second) {
+                        if (kv.second) {
+                            if (defer) dd.bviews.push_back(kv.second);
+                            else if (DestroyBufferView) DestroyBufferView(dev, kv.second, nullptr);
+                        }
+                    }
+                    compat_bviews.erase(cit);
+                }
+                buf_view_recs.erase(oid);
                 break;
             }
             case SMCL_DESTROY_MOD: {
@@ -767,15 +793,28 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
         ici.usage = (VkImageUsageFlags)c.u32();
         ici.flags = (VkImageCreateFlags)c.u32();
         ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        ici.initialLayout = ((ici.flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0u) ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_PREINITIALIZED;
         std::vector<VkFormat> vfmts;
         VkImageFormatListCreateInfo flci{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
         if (op == SMCL_OP_CREATE_IMAGE_V2) {
             uint32_t vfc = c.u32();
             vfmts.resize(vfc);
             for (uint32_t k = 0; k < vfc; ++k) c.pod(vfmts[k]);
-            if (vfc) { flci.viewFormatCount = vfc; flci.pViewFormats = vfmts.data(); ici.pNext = &flci; }
         }
+        // Allow bit-exact twin-format views (e.g. R32_UINT <-> R32_SFLOAT) for DXVK/D3D11 ClearUAV* storage images
+        if ((ici.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0u &&
+            twin_format_for_numeric_type(ici.format, 0u) != VK_FORMAT_UNDEFINED) {
+            ici.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+            if (!vfmts.empty()) {
+                for (uint8_t nt = 0u; nt < 3u; ++nt) {
+                    VkFormat tf = twin_format_for_numeric_type(ici.format, nt);
+                    if (tf != VK_FORMAT_UNDEFINED && std::find(vfmts.begin(), vfmts.end(), tf) == vfmts.end()) {
+                        vfmts.push_back(tf);
+                    }
+                }
+            }
+        }
+        if (!vfmts.empty()) { flci.viewFormatCount = (uint32_t)vfmts.size(); flci.pViewFormats = vfmts.data(); ici.pNext = &flci; }
         VkImage im = VK_NULL_HANDLE;
         bool want_clear_usage = ((ici.flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) == 0u);
         bool want_tap_src = (tap_cfg.enabled && want_clear_usage &&
@@ -993,7 +1032,7 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
         uint64_t id = c.u64();
         VkFormat fmt = (VkFormat)c.u32();
         uint32_t w = c.u32(), h = c.u32();
-        VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, fmt,
+        VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, VK_IMAGE_TYPE_2D, fmt,
             {w, h, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
             VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
@@ -1044,6 +1083,20 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
         VkResult vr = vci.image ? CreateImageView(dev, &vci, nullptr, &v) : VK_ERROR_UNKNOWN;
         if (vr == VK_SUCCESS && v) {
             views[vid] = v;
+            ImgViewCreateRec rec{};
+            rec.iid = iid;
+            rec.vci = vci;
+            rec.vci.pNext = nullptr;
+            if (op == SMCL_OP_CREATE_IMG_VIEW_V2) {
+                rec.ext_usage = ivu.usage;
+                rec.ext_min_lod = ivml.minLod;
+                rec.ext_slice_off = ivsl.sliceOffset;
+                rec.ext_slice_cnt = ivsl.sliceCount;
+                if (ivu.usage) rec.ext_mask |= 1u;
+                if (ivml.minLod != 0.0f) rec.ext_mask |= 2u;
+                if (ivsl.sliceCount != 0u) rec.ext_mask |= 4u;
+            }
+            img_view_recs[vid] = rec;
             if (tap_cfg.enabled) {
                 view_metas[vid] = {iid, vci.format, vci.subresourceRange.aspectMask,
                                    vci.subresourceRange.baseMipLevel, vci.subresourceRange.baseArrayLayer};
@@ -1071,7 +1124,10 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
         if (usage2 != 0ULL && has_maint5) bvci.pNext = &bu2;
         VkBufferView bv = VK_NULL_HANDLE;
         VkResult bvr = (bvci.buffer && CreateBufferView) ? CreateBufferView(dev, &bvci, nullptr, &bv) : VK_ERROR_UNKNOWN;
-        if (bvr == VK_SUCCESS && bv) bviews[bvid] = bv;
+        if (bvr == VK_SUCCESS && bv) {
+            bviews[bvid] = bv;
+            buf_view_recs[bvid] = {bid, bvci.format, bvci.offset, bvci.range, usage2};
+        }
         else {
             stat_bview_fail++;
             if (stat_bview_fail <= 10)

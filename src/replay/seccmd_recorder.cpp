@@ -15,6 +15,10 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
     bool ended_suspended = false;
     bool active_cr = false;
     bool has_gfx_pipe = false, has_comp_pipe = false;
+    uint64_t cur_comp_pipe_id_vvl = 0ull;
+    VkPipelineLayout cur_comp_set_pls[8]{};
+    uint64_t cur_comp_set_dsids[8]{};
+    std::vector<CompDsRestore> comp_ds_restores;
     VkConditionalRenderingBeginInfoEXT cur_cr{VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT};
     // Exact single-CB inline shadow-ID state for 7-MRT BasePasses (nc==7, maxColorAttachments==8):
     // Re-emits ONLY the just-ended 7-MRT RP into tap_asset_draw_view immediately after CmdEndRendering,
@@ -415,6 +419,7 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                 VkPipeline p = resolve_pipe(cmd.h[0]);
                 if ((VkPipelineBindPoint)cmd.u[0] == VK_PIPELINE_BIND_POINT_COMPUTE) {
                     has_comp_pipe = (p != VK_NULL_HANDLE);
+                    cur_comp_pipe_id_vvl = p ? cmd.h[0] : 0ull;
                     if (__builtin_expect(tap_norm, 0)) {
                         tap_frame.cur_comp_pipe_id = cmd.h[0];
                         tap_frame.cur_comp_pipe_tainted = false;
@@ -446,6 +451,10 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                         if (taint_bound_ds_ids.insert(dsid).second && taint_ready) {
                             taint_sync_bound_ds(dsid);
                         }
+                    }
+                    if ((VkPipelineBindPoint)cmd.u[0] == VK_PIPELINE_BIND_POINT_COMPUTE && (first_set + k) < 8u) {
+                        cur_comp_set_pls[first_set + k] = pl;
+                        cur_comp_set_dsids[first_set + k] = dsid;
                     }
                     if (__builtin_expect(tap_norm, 0)) {
                         if ((VkPipelineBindPoint)cmd.u[0] == VK_PIPELINE_BIND_POINT_GRAPHICS) {
@@ -780,8 +789,12 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                         }
                     }
                 }
+                prepare_compat_comp_ds(cb, cur_comp_pipe_id_vvl, cur_comp_set_pls, cur_comp_set_dsids, comp_ds_restores);
                 if (cmd.type == SmSecCmd::DISPATCH) CmdDispatch(cb, cmd.u[0], cmd.u[1], cmd.u[2]);
                 else CmdDispatchIndirect(cb, ind_b, cmd.off[0]);
+                for (const auto& rst : comp_ds_restores) {
+                    CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, rst.pl, rst.set, 1u, &rst.orig_ds, 0u, nullptr);
+                }
                 if (__builtin_expect(did_taint_cs, 0)) {
                     if (active_cr && CmdEndConditionalRenderingEXT) CmdEndConditionalRenderingEXT(cb);
                     VkMemoryBarrier tmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
