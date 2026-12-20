@@ -167,6 +167,9 @@ static constexpr uint32_t SM_M4_DTEST_SPEC_ID   = 1027u;
 static constexpr uint32_t SM_M4_MSAA_SPEC_ID    = 1028u;
 static constexpr uint32_t SM_M4_WG_SIZE_SPEC_ID = 1029u;
 static constexpr uint32_t SM_M4_PSTATS_SPEC_ID  = 1030u;
+static constexpr uint32_t SM_M4_WIN_SPEC_ID     = 1031u; // Mode-4 SMEM window size (2048 for WG=256, 512 for MSAA=2 WG=64)
+static constexpr uint32_t SM_M4_CHUNK_SPEC_ID   = 1032u; // Mode-4 SMEM chunk size (64 for WG=256, 32 for MSAA=2 WG=64)
+static constexpr uint32_t SM_M4_NWARPS_SPEC_ID  = 1033u; // Mode-4 warp-summary array length (8 for WG=256, 2 for MSAA=2 WG=64)
 
 bool sm_lower_fragment_spirv(const std::vector<uint32_t>& in_spv,
                              const VkSpecializationInfo* spec,

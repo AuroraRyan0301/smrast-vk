@@ -798,7 +798,13 @@ void sm_dump_pipe_stats(SmDevice* dev, VkPipeline pipe, const char* tag, uint32_
             }
         }
         if (rec.register_count > 0 && pos < (int)sizeof(buf) - 48) {
-            auto occ = smrast::estimate_cta256_occupancy(rec.register_count, max_warps);
+            const bool is_m4_wg64 = (tag && strcmp(tag, "FS_M4") == 0 && (((mode >> 3u) & 3u) == 2u));
+            const uint64_t wg_thr = is_m4_wg64 ? 64ull : 256ull;
+            const uint64_t max_smem = (dev->pd && dev->pd->profile.effective_smem_bytes > 0u)
+                ? (uint64_t)dev->pd->profile.effective_smem_bytes : 101376ull;
+            const uint64_t max_ctas = (max_warps >= 64ull) ? 32ull : 24ull;
+            auto occ = smrast::estimate_cta_occupancy(rec.register_count, wg_thr, rec.shared_mem_bytes,
+                                                      max_warps, max_smem, max_ctas);
             rec.max_occ_warps = occ.warps;
             rec.max_occ_pct = occ.pct;
             pos += snprintf(buf + pos, sizeof(buf) - pos, " MaxOcc=%.0f%%(%llu/%lluW)",
@@ -862,13 +868,20 @@ static VkResult sm_create_m4_var_pipe(SmDevice* dev, VkShaderModule mod, VkPipel
     while (data.size() & 3u) data.push_back(0u);
     const uint32_t off = (uint32_t)data.size();
     const uint32_t msaa_m_v = (var_mask >> 3u) & 3u;
-    const uint32_t vals[6] = {
+    const uint32_t wg_sz_v  = (msaa_m_v == 2u) ? 64u : 256u;
+    const uint32_t wave_sz  = (dev->pd && dev->pd->caps.subgroup_size >= 8u) ? dev->pd->caps.subgroup_size : 32u;
+    const uint32_t min_sub  = (msaa_m_v == 2u) ? 2u  : 8u;
+    const uint32_t nwarps_v = std::max(min_sub, (wg_sz_v + wave_sz - 1u) / wave_sz);
+    const uint32_t vals[9] = {
         (var_mask & 1u)  ? VK_TRUE : VK_FALSE,
         (var_mask & 2u)  ? VK_TRUE : VK_FALSE,
         (var_mask & 4u)  ? VK_TRUE : VK_FALSE,
         msaa_m_v,
-        (msaa_m_v == 2u) ? 64u : 256u,
+        wg_sz_v,
         (var_mask & 32u) ? VK_TRUE : VK_FALSE,
+        (msaa_m_v == 2u) ? 512u : 2048u,
+        (msaa_m_v == 2u) ? 32u  : 64u,
+        nwarps_v,
     };
     data.resize(off + sizeof(vals));
     memcpy(data.data() + off, vals, sizeof(vals));
@@ -878,6 +891,9 @@ static VkResult sm_create_m4_var_pipe(SmDevice* dev, VkShaderModule mod, VkPipel
     entries.push_back({SM_M4_MSAA_SPEC_ID,    off + 12u, sizeof(uint32_t)});
     entries.push_back({SM_M4_WG_SIZE_SPEC_ID, off + 16u, sizeof(uint32_t)});
     entries.push_back({SM_M4_PSTATS_SPEC_ID,  off + 20u, sizeof(VkBool32)});
+    entries.push_back({SM_M4_WIN_SPEC_ID,     off + 24u, sizeof(uint32_t)});
+    entries.push_back({SM_M4_CHUNK_SPEC_ID,   off + 28u, sizeof(uint32_t)});
+    entries.push_back({SM_M4_NWARPS_SPEC_ID,  off + 32u, sizeof(uint32_t)});
     VkSpecializationInfo si{(uint32_t)entries.size(), entries.data(), data.size(), data.data()};
     VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr,
         kPipeStatsEn ? (VkPipelineCreateFlags)VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR : 0u,
