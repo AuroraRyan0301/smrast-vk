@@ -3,7 +3,6 @@
 # Categories: public | capture | replay | debug | internal_knob | script
 # Flags: dual_read (read in both src/smrast_config.cpp and direct getenv)
 # Regenerate after intentional edits: python3 scripts/check_env_manifest.py --generate
-
 SMRAST_ALIAS_PRIV_CAP_MB                   internal_knob
 SMRAST_ALLOW_BAR1_HVV                      internal_knob
 SMRAST_ASYNC_COMPILE_WORKERS               internal_knob
@@ -29,10 +28,12 @@ SMRAST_CALLLOG_LIVE_DUMP                   capture
 SMRAST_CALLLOG_LIVE_DUMP_SYNC              capture
 SMRAST_CALLLOG_LOCKSTEP                    capture
 SMRAST_CALLLOG_MQ                          capture
+SMRAST_CALLLOG_PARK_COLD_UFFD              capture
 SMRAST_CALLLOG_POOL                        capture
 SMRAST_CALLLOG_PROC                        capture
 SMRAST_CALLLOG_PROFILE                     capture
 SMRAST_CALLLOG_SINGLE_QUEUE                capture
+SMRAST_CALLLOG_SKIP_READBACK               capture
 SMRAST_CALLLOG_TOUCHED_BAR1                capture
 SMRAST_CALLLOG_UPGRADE_CACHED              capture
 SMRAST_CALLLOG_WW_GRAN_KB                  capture
@@ -251,6 +252,7 @@ SMRAST_TEST_SMAS02_PATH                    script
 SMRAST_TIMELINE_DIAG                       internal_knob
 SMRAST_TRACE                               internal_knob
 SMRAST_TRACE_SYNC                          debug
+SMRAST_UAB_PREV_ONLY                       internal_knob
 SMRAST_VALIDATE_SPIRV                      internal_knob
 SMRAST_VCLOCK_ARM_FILE                     capture
 SMRAST_VCLOCK_CB_PTR                       capture

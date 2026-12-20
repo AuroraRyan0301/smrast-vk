@@ -7714,3 +7714,111 @@ TEST_CASE("replay dump_frames: parse_dump_frames_spec ranges, validation, and se
     CHECK_FALSE(parse_dump_frames_spec("5", capped, &cmx, &err, /*max_total=*/4u));
     CHECK_FALSE(parse_dump_frames_spec("10-12", capped, &cmx, &err, /*max_total=*/6u));
 }
+
+
+TEST_CASE("calllog readback_skip fail-closed promotion and ds_pending_buf flush ordering") {
+    using namespace smrast::capture;
+    // Run in-process (no post-MT fork) so TSan actively validates ds_pending_mtx + g_cl.mtx ordering.
+    const std::string dir = "/tmp/smrast_ut_rb_skip_" + std::to_string((int)getpid());
+    mkdir(dir.c_str(), 0755);
+
+    setenv("SMRAST_CALLLOG_DIR", dir.c_str(), 1);
+    setenv("SMRAST_CALLLOG_DIRTY_MODE", "writewatch", 1);
+    setenv("SMRAST_CALLLOG_SKIP_READBACK", "1", 1);
+    setenv("SMRAST_CALLLOG_ASYNC_DIFF", "0", 1);
+    sm_calllog_init_env();
+    REQUIRE(g_sm_calllog_enabled);
+
+    const size_t sz = 16384u;
+    void* buf1 = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* buf2 = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    REQUIRE(buf1 != MAP_FAILED);
+    REQUIRE(buf2 != MAP_FAILED);
+
+    VkDeviceMemory mem1 = (VkDeviceMemory)(uintptr_t)0x10001ull;
+    VkDeviceMemory mem2 = (VkDeviceMemory)(uintptr_t)0x10002ull;
+    VkBuffer rb_buf = (VkBuffer)(uintptr_t)0x20001ull;
+    VkBuffer src_buf = (VkBuffer)(uintptr_t)0x20002ull;
+    VkBuffer img_rb_buf = (VkBuffer)(uintptr_t)0x20003ull;
+    VkImage img1 = (VkImage)(uintptr_t)0x30001ull;
+
+    const VkMemoryPropertyFlags cached_flags =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+
+    // 1. Pure TRANSFER_DST HOST_CACHED slab enters READBACK_SKIP
+    sm_calllog_on_bind_buffer_mem(rb_buf, mem1, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0, sz);
+    sm_calllog_on_map_memory(mem1, buf1, 0, sz, false, cached_flags);
+    {
+        std::lock_guard<std::mutex> lk(g_cl.mtx);
+        auto it = g_cl.mapped.find(mem1);
+        REQUIRE(it != g_cl.mapped.end());
+        CHECK(it->second.track_mode == SlabTrackMode::READBACK_SKIP);
+    }
+
+    // Write sentinel bytes while in READBACK_SKIP, then bind a TRANSFER_SRC buffer to same mem ->
+    // must fail-closed promote AND capture pre-existing sentinel bytes!
+    std::memset(buf1, 0x5A, 4096u);
+    size_t init_sz_before = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_cl.mtx);
+        init_sz_before = g_cl.init_stream.size();
+    }
+    sm_calllog_on_bind_buffer_mem(src_buf, mem1, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0, sz);
+    {
+        std::lock_guard<std::mutex> lk(g_cl.mtx);
+        auto it = g_cl.mapped.find(mem1);
+        REQUIRE(it != g_cl.mapped.end());
+        CHECK(it->second.track_mode != SlabTrackMode::READBACK_SKIP);
+        CHECK(g_cl.init_stream.size() > init_sz_before + 64u);
+    }
+
+    // 2. Slab with an image bound MUST NOT demote to READBACK_SKIP even if a TRANSFER_DST buffer binds later
+    sm_calllog_on_map_memory(mem2, buf2, 0, sz, false, cached_flags);
+    sm_calllog_on_bind_image_mem(img1, mem2, 0);
+    sm_calllog_on_bind_buffer_mem(img_rb_buf, mem2, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0, sz);
+    {
+        std::lock_guard<std::mutex> lk(g_cl.mtx);
+        auto it = g_cl.mapped.find(mem2);
+        REQUIRE(it != g_cl.mapped.end());
+        CHECK(it->second.track_mode != SlabTrackMode::READBACK_SKIP);
+    }
+
+    // 3. ds_pending_buf flushes into init_stream BEFORE enqueue_init_flush_locked()
+    VkDescriptorBufferInfo dbi{};
+    dbi.buffer = src_buf;
+    dbi.offset = 0;
+    dbi.range = 256;
+    VkWriteDescriptorSet w{};
+    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w.dstSet = (VkDescriptorSet)(uintptr_t)0x40001ull;
+    w.dstBinding = 0;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    w.pBufferInfo = &dbi;
+    sm_calllog_on_update_ds(1, &w, 0, nullptr);
+    {
+        std::lock_guard<std::mutex> dlk(g_cl.ds_pending_mtx);
+        CHECK_FALSE(g_cl.ds_pending_buf.empty());
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_cl.mtx);
+        const size_t before_flush = g_cl.init_stream.size();
+        enqueue_init_flush_locked();
+        CHECK(g_cl.init_stream.size() > before_flush);
+        std::lock_guard<std::mutex> dlk(g_cl.ds_pending_mtx);
+        CHECK(g_cl.ds_pending_buf.empty());
+    }
+
+    sm_calllog_on_unmap_memory(mem1);
+    sm_calllog_on_unmap_memory(mem2);
+    sm_calllog_shutdown();
+    unsetenv("SMRAST_CALLLOG_DIR");
+    unsetenv("SMRAST_CALLLOG_DIRTY_MODE");
+    unsetenv("SMRAST_CALLLOG_SKIP_READBACK");
+    unsetenv("SMRAST_CALLLOG_ASYNC_DIFF");
+    munmap(buf1, sz);
+    munmap(buf2, sz);
+    std::string rm_cmd = "rm -rf " + dir;
+    int rm_rc = system(rm_cmd.c_str());
+    CHECK(rm_rc == 0);
+}

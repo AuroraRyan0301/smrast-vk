@@ -812,6 +812,7 @@ void writer_loop() {
 }
 
 void enqueue_init_flush_locked() {
+    if (!g_cl.recording) flush_ds_pending_locked();
     if (!g_cl.init_dirty || (g_cl.init_stream.empty() && g_cl.init_cuts.empty())) return;
     if (g_cl.async_diff && g_cl.w_started) {
         EncodeJob ij;

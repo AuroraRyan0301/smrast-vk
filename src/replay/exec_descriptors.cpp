@@ -109,7 +109,8 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
             if (last_w_uab && dc > 0u) {
                 if (last_w_bound && !last_w_added_full) {
                     const bool same_frame_bound = (last_w_bound->cur_frame_seq == replay_frame_seq);
-                    if (!same_frame_bound || uab_range_written_this_frame(dsid, b, ae, dc, cur_uab_gen)) {
+                    static bool uab_prev_only = (getenv("SMRAST_UAB_PREV_ONLY") != nullptr && atoi(getenv("SMRAST_UAB_PREV_ONLY")) != 0);
+                    if (!uab_prev_only && (!same_frame_bound || uab_range_written_this_frame(dsid, b, ae, dc, cur_uab_gen))) {
                         scratch_mutated_ds.push_back(dsid);
                         last_w_added_full = true;
                     } else if (!last_w_added_prev) {
@@ -324,7 +325,8 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
             if (last_cd_uab && cp.descriptorCount > 0u) {
                 if (last_cd_bound && !last_cd_added_full) {
                     const bool same_frame_bound = (last_cd_bound->cur_frame_seq == replay_frame_seq);
-                    if (!same_frame_bound || uab_range_written_this_frame(dst_id, cp.dstBinding, cp.dstArrayElement, cp.descriptorCount, cur_uab_gen)) {
+                    static bool uab_prev_only_cp = (getenv("SMRAST_UAB_PREV_ONLY") != nullptr && atoi(getenv("SMRAST_UAB_PREV_ONLY")) != 0);
+                    if (!uab_prev_only_cp && (!same_frame_bound || uab_range_written_this_frame(dst_id, cp.dstBinding, cp.dstArrayElement, cp.descriptorCount, cur_uab_gen))) {
                         scratch_mutated_ds.push_back(dst_id);
                         last_cd_added_full = true;
                     } else if (!last_cd_added_prev) {
@@ -663,7 +665,7 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
             static bool no_staging_ub = (getenv("SMRAST_PIPE_NO_STAGING") != nullptr && atoi(getenv("SMRAST_PIPE_NO_STAGING")) != 0);
             bool can_direct = (sync_mode || no_staging_ub || !has_gpu_work_inflight());
             bool used_ring = false;
-            if (!can_direct && seen_mq && CmdCopyBuffer) {
+            if (!can_direct && !in_suspended_rp && CmdCopyBuffer) {
                 // Verify every group has a valid alias buffer & bounds before allocating ring slice
                 bool all_alias_ok = true;
                 constexpr uint32_t kStackAliases = 32u;
@@ -692,22 +694,73 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                     uint8_t* dst_p = staging_ring_ptr + ring_off;
                     uint64_t p_off = 0;
                     bool disjoint_flag = ((flags & 1u) != 0u);
+                    const bool has_bda = bda_reloc.has_any();
+                    const bool track_mq_spans = seen_mq;
                     for (uint32_t m = 0; m < mcnt; ++m) {
+                        const uint64_t mid = grps[m].mid;
                         const size_t sc = grps[m].spans.size();
                         scratch_copy_regs.resize(sc);
-                        for (size_t s = 0; s < sc; ++s) {
-                            const auto& sp = grps[m].spans[s];
-                            if (p_off + sp.len <= total_payload) {
-                                if (bda_reloc.has_any()) {
-                                    const uint8_t* final_src = apply_span_to_shadow(grps[m].mid, sp.off, payload + p_off, sp.len, nullptr);
-                                    copy_and_relocate_mem(dst_p + p_off, final_src, sp.len);
-                                } else {
-                                    apply_span_to_shadow(grps[m].mid, sp.off, payload + p_off, sp.len, dst_p + p_off);
-                                }
+                        if (sc > 0u) {
+                            if (__builtin_expect(pending_ind_ib_epochs > 0u, 0)) flush_pending_ind_ib_for_mem(mid);
+                            res_versions.on_mem_write(mid);
+                            auto& sh = mem_shadows[mid];
+                            size_t max_need = 0;
+                            for (size_t s = 0; s < sc; ++s) {
+                                const size_t nd = (size_t)(grps[m].spans[s].off + grps[m].spans[s].len);
+                                if (nd > max_need) max_need = nd;
                             }
-                            scratch_copy_regs[s] = {ring_off + p_off, (VkDeviceSize)sp.off, (VkDeviceSize)sp.len};
-                            pending_upload_spans.push_back({grps[m].mid, sp.off, sp.len});
-                            p_off += sp.len;
+                            if (sh.size() < max_need) {
+                                auto mit = mem_sizes.find(mid);
+                                if (mit != mem_sizes.end() && mit->second >= max_need && sh.capacity() < (size_t)mit->second)
+                                    sh.reserve((size_t)mit->second);
+                                sh.resize(max_need, 0u);
+                            }
+                            uint8_t* sh_base = sh.data();
+                            if (track_mq_spans) pending_upload_spans.reserve(pending_upload_spans.size() + sc);
+                            for (size_t s = 0; s < sc; ++s) {
+                                const auto& sp = grps[m].spans[s];
+                                if (p_off + sp.len <= total_payload) {
+                                    uint8_t* sp_ptr = sh_base + sp.off;
+                                    const uint8_t* s_ptr = payload + p_off;
+                                    uint8_t* d_ptr = dst_p + p_off;
+                                    const uint32_t slen = sp.len;
+                                    if (is_xor) {
+                                        uint32_t k = 0;
+                                        if (!has_bda) {
+                                            for (; k + 8 <= slen; k += 8) {
+                                                uint64_t a, b;
+                                                std::memcpy(&a, sp_ptr + k, 8);
+                                                std::memcpy(&b, s_ptr + k, 8);
+                                                a ^= b;
+                                                std::memcpy(sp_ptr + k, &a, 8);
+                                                std::memcpy(d_ptr + k, &a, 8);
+                                            }
+                                            for (; k < slen; ++k) {
+                                                uint8_t v = (uint8_t)(sp_ptr[k] ^ s_ptr[k]);
+                                                sp_ptr[k] = v;
+                                                d_ptr[k] = v;
+                                            }
+                                        } else {
+                                            for (; k + 8 <= slen; k += 8) {
+                                                uint64_t a, b;
+                                                std::memcpy(&a, sp_ptr + k, 8);
+                                                std::memcpy(&b, s_ptr + k, 8);
+                                                a ^= b;
+                                                std::memcpy(sp_ptr + k, &a, 8);
+                                            }
+                                            for (; k < slen; ++k) sp_ptr[k] ^= s_ptr[k];
+                                            copy_and_relocate_mem(d_ptr, sp_ptr, slen);
+                                        }
+                                    } else {
+                                        std::memcpy(sp_ptr, s_ptr, slen);
+                                        if (has_bda) copy_and_relocate_mem(d_ptr, sp_ptr, slen);
+                                        else std::memcpy(d_ptr, s_ptr, slen);
+                                    }
+                                }
+                                scratch_copy_regs[s] = {ring_off + p_off, (VkDeviceSize)sp.off, (VkDeviceSize)sp.len};
+                                if (track_mq_spans) pending_upload_spans.push_back({mid, sp.off, sp.len});
+                                p_off += sp.len;
+                            }
                         }
                         append_merged_copy_group(pending_copy_groups, aliases[m], disjoint_flag,
                                                  scratch_copy_regs.data(), sc);
