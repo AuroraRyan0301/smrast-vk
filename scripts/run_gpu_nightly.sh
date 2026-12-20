@@ -177,7 +177,22 @@ run_step "4game-ab-selftest" python3 -I -B scripts/run_4game_ab_check.py --self-
 run_step "test-smcl-contract" make test-smcl-contract SMCL_CONTRACT_GPU="$GPU_IDX"
 run_step "test-vvl" env VVL_GPU="$GPU_IDX" make test-vvl
 
+check_real_trace_vvl() {
+    local trace_dir="${NIGHTLY_TRACES_DIR:-/workspace/smrast_prof_4gpu/traces}/acu_paris_1080p_tour"
+    [[ -d "$trace_dir" ]] || { echo "[nightly] SKIP real-trace VVL (missing $trace_dir)"; return 0; }
+    local out_dir="$RUN_DIR/vvl_acu_real"
+    mkdir -p "$out_dir"
+    local log="$RUN_DIR/vvl_acu_real.log"
+    local lpath="$HOME/.local/share/vulkan/explicit_layer.d:/usr/share/vulkan/explicit_layer.d:/etc/vulkan/explicit_layer.d"
+    VK_ADD_LAYER_PATH="$lpath" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation         VK_ICD_FILENAMES="${VVL_NV_ICD_JSON:-/usr/share/vulkan/icd.d/nvidia_icd.json}"         timeout 180 ./build/smrast_replay "$trace_dir"         --icd "${VVL_LOADER_SO:-/usr/lib/x86_64-linux-gnu/libvulkan.so.1}" --gpu "$GPU_IDX"         --render "$out_dir" --max-frames 100 --dump-from 100 >"$log" 2>&1
+    local errs
+    errs="$(grep -c 'Validation Error' "$log" || true)"
+    echo "[nightly] real-trace VVL (acu_paris_1080p_tour f1..100): validation_errors=$errs"
+    [[ "$errs" -eq 0 ]]
+}
+
 if [[ "$SMOKE" -eq 0 ]]; then
+    run_step "real-trace-vvl" check_real_trace_vvl
     run_step "test-replay-export-games" make test-replay-export-games REPLAY_EXPORT_GPU="$GPU_IDX"
     run_step "baseline-check" check_baselines
     run_step "shader-stats" check_shader_stats

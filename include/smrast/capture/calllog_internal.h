@@ -353,6 +353,7 @@ struct RawDirtyEntry {
     VkDeviceSize total_size = 0; // r.offset + r.size
     size_t arena_off = 0;
     size_t len = 0;
+    bool mirror_only = false;    // GPU buffer write mirror: update g_cl.shadows without emitting BUF_DELTA
 };
 
 struct StreamCut {
@@ -593,6 +594,16 @@ struct CallLogState {
     struct CbImgCopy { VkBuffer src; VkImage dst; VkBufferImageCopy reg; };
     struct ImgInfo { VkFormat fmt; uint32_t w, h, d, mips, layers; };
     struct ImgBinding { VkDeviceMemory mem; VkDeviceSize off; VkDeviceSize size; };
+    struct CbBufWrite {
+        uint8_t kind = 0u; // 0=COPY_BUF, 1=UPD_BUF, 2=FILL_BUF
+        VkBuffer src = VK_NULL_HANDLE;
+        VkBuffer dst = VK_NULL_HANDLE;
+        VkDeviceSize src_off = 0;
+        VkDeviceSize dst_off = 0;
+        VkDeviceSize size = 0;
+        uint32_t fill_val = 0;
+        std::vector<uint8_t> data;
+    };
     struct CbScanMeta {
         bool has_gpu_work = false;
         bool uses_bda_pipe = false;
@@ -604,6 +615,7 @@ struct CallLogState {
         std::vector<CbDrawIdxVb> draw_idx_vbs;
         std::vector<CbBufSlice> copy_buf_slices;
         std::vector<CbImgCopy> copy_img_slices;
+        std::vector<CbBufWrite> dst_buf_writes;
         std::vector<VkBufferView> bv_binds;
         std::vector<VkImageView> iv_binds;
         std::vector<VkImage> img_binds;
@@ -950,6 +962,7 @@ void scan_mapped_ranges_locked(VkDeviceMemory mem, const MappedRegion& r,
                                std::vector<uint8_t>& sink);
 void harvest_softdirty_all_locked(std::vector<uint8_t>& sink);
 void harvest_all_hw_dirty_locked(std::vector<uint8_t>& sink);
+void mirror_gpu_buf_writes_locked(void* const* cb_keys, uint32_t cb_cnt, std::vector<uint8_t>& sink);
 
 // Cross-TU functions in frame_encoder.cpp
 bool write_file_atomic_checked(const std::string& path, const void* data, size_t len);
