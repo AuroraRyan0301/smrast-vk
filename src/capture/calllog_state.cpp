@@ -729,7 +729,7 @@ void sm_calllog_on_bind_buffer_mem(VkBuffer buf, VkDeviceMemory mem, VkBufferUsa
     }
     g_cl.mem_usage[mem] |= app_u;
     g_cl.mem_has_any_bind[mem] = true;
-    if ((app_u & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) != 0u) {
+    if ((app_u & (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)) != 0u) {
         auto mit = g_cl.mapped.find(mem);
         if (mit != g_cl.mapped.end() && mit->second.host_ptr != mit->second.real_ptr && !mit->second.uffd_may_gpu_write) {
             // CRITICAL: Flush any pending dirty CPU writes in r.host_ptr -> r.real_ptr BEFORE initializing
@@ -1711,7 +1711,7 @@ void sm_calllog_on_map_memory(VkDeviceMemory mem, void* host_ptr, VkDeviceSize o
     // Uncached (!is_cached) HOST_VISIBLE heaps are CPU->GPU upload rings (DXVK tags dynamic VB/IB/CBs
     // with TRANSFER_DST_BIT for CopyResource/UpdateSubresource, never for CPU readback); only exclude
     // STORAGE_BUFFER from AUTO UFFD_WP so DXVK upload heaps keep zero-fault UFFD_WP (~4 ms vs 800 ms).
-    const bool may_gpu_write = (bound_usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) != 0u;
+    const bool may_gpu_write = (bound_usage & (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)) != 0u;
     // Uncached (!is_cached) HOST_VISIBLE slabs (BAR1 pf=0x7 & WC upload pf=0x6) are CPU write-only in D3D11/D3D12/Vulkan
     // (DXVK sub-allocator tags all heaps with usage=0x219ff incl. STORAGE_BUFFER_BIT, but CPU never reads back from BAR1).
     // Shadowing them in cached DDR5 + byte-selective writeback (when may_gpu_write) eliminates 237 MB/s BAR1 readbacks
@@ -2010,6 +2010,49 @@ void sm_calllog_register_cb(void* cb_key, const std::vector<SmSecCmd>& cmds) {
                 meta.dispatch_cnt++;
                 meta.has_gpu_work = true;
                 break;
+            case SmSecCmd::COPY_BUF: {
+                uint32_t rc = c.u[0];
+                if (c.h[0] && c.h[1] && rc && c.blob.size() >= rc * sizeof(VkBufferCopy)) {
+                    const auto* rgs = reinterpret_cast<const VkBufferCopy*>(c.blob.data());
+                    for (uint32_t k = 0; k < rc; ++k) {
+                        if (rgs[k].size > 0) {
+                            CallLogState::CbBufWrite bw{};
+                            bw.kind = 0u;
+                            bw.src = (VkBuffer)(uintptr_t)c.h[0];
+                            bw.dst = (VkBuffer)(uintptr_t)c.h[1];
+                            bw.src_off = rgs[k].srcOffset;
+                            bw.dst_off = rgs[k].dstOffset;
+                            bw.size = rgs[k].size;
+                            meta.dst_buf_writes.push_back(std::move(bw));
+                        }
+                    }
+                }
+                break;
+            }
+            case SmSecCmd::UPD_BUF: {
+                if (c.h[0] && c.off[1] > 0 && c.blob.size() >= (size_t)c.off[1]) {
+                    CallLogState::CbBufWrite bw{};
+                    bw.kind = 1u;
+                    bw.dst = (VkBuffer)(uintptr_t)c.h[0];
+                    bw.dst_off = c.off[0];
+                    bw.size = c.off[1];
+                    bw.data.assign(c.blob.begin(), c.blob.begin() + (ptrdiff_t)c.off[1]);
+                    meta.dst_buf_writes.push_back(std::move(bw));
+                }
+                break;
+            }
+            case SmSecCmd::FILL_BUF: {
+                if (c.h[0] && c.off[1] > 0) {
+                    CallLogState::CbBufWrite bw{};
+                    bw.kind = 2u;
+                    bw.dst = (VkBuffer)(uintptr_t)c.h[0];
+                    bw.dst_off = c.off[0];
+                    bw.size = c.off[1];
+                    bw.fill_val = c.u[0];
+                    meta.dst_buf_writes.push_back(std::move(bw));
+                }
+                break;
+            }
             default: break;
         }
         if (!need_legacy_meta) continue;
@@ -2601,6 +2644,7 @@ static void harvest_dirty_locked(void* const* cb_keys = nullptr, uint32_t cb_cnt
         if (g_cl.dirty_mode != DirtyMode::MEMCMP) {
             harvest_all_hw_dirty_locked(g_cl.init_stream);
             harvest_touched_range_locked(cb_keys, cb_cnt, g_cl.init_stream);
+            mirror_gpu_buf_writes_locked(cb_keys, cb_cnt, g_cl.init_stream);
             g_cl.init_dirty = true;
         }
         return;
@@ -2631,6 +2675,7 @@ static void harvest_dirty_locked(void* const* cb_keys = nullptr, uint32_t cb_cnt
             }
         }
     }
+    mirror_gpu_buf_writes_locked(cb_keys, cb_cnt, g_cl.cur_stream);
     g_cl.frame_scan_us += (cl_now_us() - st0);
 }
 

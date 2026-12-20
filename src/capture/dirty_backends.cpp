@@ -396,6 +396,10 @@ void diff_raw_dirty_entry_async(const RawDirtyEntry& e, const DirtyArena& arena,
     const uint8_t* src = arena.ptr + e.arena_off;
     uint8_t* dst = sh.data.data() + e.base_off;
     const size_t rlen = e.len;
+    if (e.mirror_only) {
+        std::memcpy(dst, src, rlen);
+        return;
+    }
     size_t pos = 0;
     while (pos < rlen) {
         size_t page_rem = std::min(kPage, rlen - pos);
@@ -1559,6 +1563,141 @@ void scan_single_mapped_locked(VkDeviceMemory mem, MappedRegion& r, std::vector<
         scan_ranges.push_back({0u, total});
     }
     scan_mapped_ranges_locked(mem, r, scan_ranges, sink);
+}
+
+void mirror_gpu_buf_writes_locked(void* const* cb_keys, uint32_t cb_cnt, std::vector<uint8_t>& sink) {
+    if (!cb_keys || cb_cnt == 0u || g_cl.mapped.empty()) return;
+    const ClPageGeom& pg_geom = cl_page_geom();
+    const bool is_init_sink = (&sink == &g_cl.init_stream);
+    const bool use_async_arena = (g_cl.async_diff && g_cl.dirty_mode != DirtyMode::MEMCMP &&
+                                  (is_init_sink || &sink == &g_cl.cur_stream));
+    static thread_local std::vector<uint8_t> tmp_src;
+
+    for (uint32_t i = 0u; i < cb_cnt; ++i) {
+        auto mit = g_cl.cb_meta.find(cb_keys[i]);
+        if (mit == g_cl.cb_meta.end() || mit->second.dst_buf_writes.empty()) continue;
+        for (const auto& w : mit->second.dst_buf_writes) {
+            auto dbit = g_cl.buf_bindings.find(w.dst);
+            if (dbit == g_cl.buf_bindings.end()) continue;
+            const auto& dbb = dbit->second;
+            auto dmit = g_cl.mapped.find(dbb.mem);
+            if (dmit == g_cl.mapped.end()) continue;
+            MappedRegion& r_dst = dmit->second;
+            if (!r_dst.host_ptr || r_dst.size == 0u) continue;
+
+            const VkDeviceSize eff_sz = (w.size == VK_WHOLE_SIZE)
+                ? ((dbb.size > w.dst_off) ? (dbb.size - w.dst_off) : 0ull)
+                : w.size;
+            if (eff_sz == 0ull) continue;
+            const VkDeviceSize abs_lo = dbb.off + w.dst_off;
+            const VkDeviceSize abs_hi = std::min<VkDeviceSize>(dbb.off + dbb.size, abs_lo + eff_sz);
+            if (abs_hi <= r_dst.offset || abs_lo >= r_dst.offset + r_dst.size) continue;
+            const size_t d_lo = (abs_lo > r_dst.offset) ? (size_t)(abs_lo - r_dst.offset) : 0u;
+            const size_t d_hi = (size_t)std::min<VkDeviceSize>(abs_hi - r_dst.offset, r_dst.size);
+            if (d_hi <= d_lo) continue;
+            const size_t mlen = d_hi - d_lo;
+            const size_t clip_delta = (size_t)((r_dst.offset + d_lo) - abs_lo);
+
+            const uint8_t* src_ptr = nullptr;
+            if (w.kind == 0u) {
+                auto sbit = g_cl.buf_bindings.find(w.src);
+                if (sbit == g_cl.buf_bindings.end()) continue;
+                const auto& sbb = sbit->second;
+                auto smit = g_cl.mapped.find(sbb.mem);
+                if (smit == g_cl.mapped.end()) continue;
+                const MappedRegion& r_src = smit->second;
+                if (!r_src.host_ptr || r_src.size == 0u) continue;
+                const VkDeviceSize s_abs_lo = sbb.off + w.src_off + clip_delta;
+                if (s_abs_lo < r_src.offset || (s_abs_lo - r_src.offset) + mlen > r_src.size) continue;
+                const size_t s_lo = (size_t)(s_abs_lo - r_src.offset);
+                const bool src_is_wc = (r_src.is_device_local && r_src.host_ptr == r_src.real_ptr);
+                if (src_is_wc || sbb.mem == dbb.mem) {
+                    if (tmp_src.size() < mlen) tmp_src.resize(mlen);
+                    cl_snapshot_copy(tmp_src.data(), r_src.host_ptr + s_lo, mlen, src_is_wc);
+                    src_ptr = tmp_src.data();
+                } else {
+                    src_ptr = r_src.host_ptr + s_lo;
+                }
+            } else if (w.kind == 1u) {
+                if (clip_delta + mlen > w.data.size()) continue;
+                src_ptr = w.data.data() + clip_delta;
+            } else if (w.kind == 2u) {
+                if (mlen > 64ull * 1024ull * 1024ull) continue;
+                if (tmp_src.size() < mlen) tmp_src.resize(mlen);
+                uint32_t fv = w.fill_val;
+                size_t p = 0u;
+                while (p + 4u <= mlen) { std::memcpy(tmp_src.data() + p, &fv, 4u); p += 4u; }
+                if (p < mlen) std::memcpy(tmp_src.data() + p, &fv, mlen - p);
+                src_ptr = tmp_src.data();
+            }
+            if (!src_ptr) continue;
+
+            // 1. Keep shadowed DDR5 r_dst.host_ptr & writeback baseline 100% coherent with GPU write
+            //    so a subsequent CPU write restoring an older value (v0 -> GPU v1 -> CPU v0) is never
+            //    dropped by writeback_diff_bytes()!
+            if (r_dst.host_ptr != r_dst.real_ptr && r_dst.real_ptr != nullptr) {
+                const uintptr_t p_lo = ((uintptr_t)(r_dst.host_ptr + d_lo)) & ~static_cast<uintptr_t>(pg_geom.mask);
+                const uintptr_t p_hi = (((uintptr_t)(r_dst.host_ptr + d_hi)) + pg_geom.mask) & ~static_cast<uintptr_t>(pg_geom.mask);
+#ifdef __linux__
+                if (r_dst.track_mode == SlabTrackMode::UFFD_WP) {
+                    std::memcpy(r_dst.host_ptr + d_lo, src_ptr, mlen);
+                    if (g_cl.uffd_fd >= 0 && p_hi > p_lo) {
+                        struct uffdio_writeprotect wp{};
+                        wp.range.start = (uint64_t)p_lo;
+                        wp.range.len = (uint64_t)(p_hi - p_lo);
+                        wp.mode = UFFDIO_WRITEPROTECT_MODE_WP;
+                        (void)ioctl(g_cl.uffd_fd, UFFDIO_WRITEPROTECT, &wp);
+                    }
+                    if (r_dst.uffd_submit_shadow.size() == (size_t)r_dst.size) {
+                        std::memcpy(r_dst.uffd_submit_shadow.data() + d_lo, src_ptr, mlen);
+                    }
+                } else
+#endif
+                if (r_dst.track_mode == SlabTrackMode::WRITEWATCH && r_dst.ww_slot >= 0) {
+                    WwSlab& s = g_ww_slabs[r_dst.ww_slot];
+                    const uintptr_t slo = s.lo.load(std::memory_order_acquire);
+                    const uintptr_t shi = s.hi.load(std::memory_order_acquire);
+                    const size_t base_delta = (size_t)(slo - (uintptr_t)r_dst.host_ptr);
+                    s.snap_owner.store((uintptr_t)pthread_self(), std::memory_order_release);
+                    s.snap_lock.exchange(1u, std::memory_order_seq_cst);
+                    while (s.active_handlers.load(std::memory_order_seq_cst) != 0u) cl_cpu_pause();
+                    const uintptr_t mp_lo = std::max(p_lo, slo);
+                    const uintptr_t mp_hi = std::min(p_hi, shi);
+                    if (mp_hi > mp_lo) mprotect((void*)mp_lo, (size_t)(mp_hi - mp_lo), PROT_READ | PROT_WRITE);
+                    std::memcpy(r_dst.host_ptr + d_lo, src_ptr, mlen);
+                    if (mp_hi > mp_lo) mprotect((void*)mp_lo, (size_t)(mp_hi - mp_lo), PROT_READ);
+                    if (r_dst.ww_hot_shadow && d_lo >= base_delta && (d_lo - base_delta) + mlen <= r_dst.ww_hot_shadow_len) {
+                        std::memcpy(r_dst.ww_hot_shadow + (d_lo - base_delta), src_ptr, mlen);
+                    }
+                    s.snap_lock.store(0u, std::memory_order_seq_cst);
+                    s.snap_owner.store(0u, std::memory_order_release);
+                }
+            }
+
+            // 2. Keep capture diff shadow (g_cl.shadows[dbb.mem]) coherent in stream order without emitting BUF_DELTA
+            if (use_async_arena) {
+                DirtyArena& arena = is_init_sink ? g_cl.init_arena : g_cl.cur_arena;
+                size_t aoff = 0u;
+                uint8_t* ap = arena.alloc_uninit(mlen, aoff);
+                if (ap) {
+                    std::memcpy(ap, src_ptr, mlen);
+                    StreamCut cut;
+                    cut.stream_off = sink.size();
+                    cut.dirty.push_back({dbb.mem, r_dst.offset + d_lo, r_dst.offset + r_dst.size, aoff, mlen, true});
+                    auto& cuts = is_init_sink ? g_cl.init_cuts : g_cl.cur_cuts;
+                    cuts.push_back(std::move(cut));
+                }
+            } else {
+                auto& sh = g_cl.shadows[dbb.mem];
+                const VkDeviceSize need_sz = std::max<VkDeviceSize>(r_dst.offset + r_dst.size, r_dst.offset + d_hi);
+                if (!sh.initialized || sh.data.size() < need_sz) {
+                    sh.data.resize((size_t)need_sz, 0u);
+                    sh.initialized = true;
+                }
+                std::memcpy(sh.data.data() + r_dst.offset + d_lo, src_ptr, mlen);
+            }
+        }
+    }
 }
 
 void harvest_all_hw_dirty_locked(std::vector<uint8_t>& sink) {

@@ -7822,3 +7822,131 @@ TEST_CASE("calllog readback_skip fail-closed promotion and ds_pending_buf flush 
     int rm_rc = system(rm_cmd.c_str());
     CHECK(rm_rc == 0);
 }
+
+
+TEST_CASE("calllog_shadow_gpu_copy_mirror_v0_v1_v0") {
+    using namespace smrast::capture;
+    // Verifies B15 mathematical soundness fix:
+    // On a shadowed (!is_cached) slab (UFFD_WP or WW_SHADOW=1), if GPU writes v1 (0xA5)
+    // via vkCmdCopyBuffer / vkCmdUpdateBuffer / vkCmdFillBuffer and CPU later restores v0 (0x00)
+    // while leaving neighbor bytes on the same 4KB page untouched, writeback_diff_bytes() MUST
+    // write v0 back to real_ptr AND preserve GPU-written v1 on untouched neighbor bytes!
+    for (int mode_idx = 0; mode_idx < 2; ++mode_idx) {
+        const char* dirty_mode = (mode_idx == 0) ? "uffd_wp" : "writewatch";
+        std::string dir = std::string("/tmp/smrast_unit_mirror_") + std::to_string(getpid()) + "_" + dirty_mode;
+        mkdir(dir.c_str(), 0755);
+        {
+            std::lock_guard<std::mutex> lk(g_cl.mtx);
+            g_cl.inited = false;
+            g_cl.mapped.clear();
+            g_cl.shadows.clear();
+            g_cl.buf_bindings.clear();
+            g_cl.mem_usage.clear();
+            g_cl.cb_meta.clear();
+            g_cl.cb_blobs.clear();
+        }
+        setenv("SMRAST_CALLLOG_DIR", dir.c_str(), 1);
+        setenv("SMRAST_CALLLOG_DIRTY_MODE", dirty_mode, 1);
+        setenv("SMRAST_CALLLOG_WW_SHADOW", "1", 1);
+        setenv("SMRAST_CALLLOG_ASYNC_DIFF", "0", 1);
+        setenv("SMRAST_CALLLOG_AUTO", "1", 1);
+        sm_calllog_init_env();
+        REQUIRE(g_sm_calllog_enabled);
+
+        const size_t sz = 128u * 1024u;
+        uint8_t* src_real = static_cast<uint8_t*>(mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        uint8_t* dst_real = static_cast<uint8_t*>(mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        REQUIRE(src_real != MAP_FAILED);
+        REQUIRE(dst_real != MAP_FAILED);
+        std::memset(src_real, 0xA5, sz);
+        std::memset(dst_real, 0x00, sz);
+
+        VkDeviceMemory src_mem = (VkDeviceMemory)(uintptr_t)(0x51001ull + mode_idx * 10);
+        VkDeviceMemory dst_mem = (VkDeviceMemory)(uintptr_t)(0x51002ull + mode_idx * 10);
+        VkBuffer src_buf = (VkBuffer)(uintptr_t)(0x61001ull + mode_idx * 10);
+        VkBuffer dst_buf = (VkBuffer)(uintptr_t)(0x61002ull + mode_idx * 10);
+
+        sm_calllog_on_alloc_memory(src_mem, sz, 0u, true);
+        sm_calllog_on_alloc_memory(dst_mem, sz, 0u, true);
+        VkBufferCreateInfo sbci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, sz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+        VkBufferCreateInfo dbci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, sz, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+        sm_calllog_on_create_buffer(src_buf, &sbci, sbci.usage);
+        sm_calllog_on_create_buffer(dst_buf, &dbci, dbci.usage);
+        sm_calllog_on_bind_buffer_mem(src_buf, src_mem, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0, sz);
+        sm_calllog_on_bind_buffer_mem(dst_buf, dst_mem, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, 0, sz);
+
+        void* src_app = src_real;
+        void* dst_app = dst_real;
+        // src is HOST_CACHED (staging ring), dst is uncached BAR1 (shadowed!)
+        sm_calllog_on_map_memory(src_mem, src_real, 0, sz, false,
+                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                                 &src_app);
+        sm_calllog_on_map_memory(dst_mem, dst_real, 0, sz, true,
+                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                 &dst_app);
+        REQUIRE(dst_app != dst_real); // Must be shadowed in DDR5 (UFFD_WP or WW_SHADOW=1)
+
+        // Baseline harvest before GPU copy
+        void* cb_key = (void*)(uintptr_t)(0x71001ull + mode_idx * 10);
+        std::vector<SmSecCmd> cmds;
+        SmSecCmd cp{};
+        cp.type = SmSecCmd::COPY_BUF;
+        cp.h[0] = (uint64_t)(uintptr_t)src_buf;
+        cp.h[1] = (uint64_t)(uintptr_t)dst_buf;
+        cp.u[0] = 1u;
+        VkBufferCopy reg{0u, 0u, 64u};
+        cp.blob.resize(sizeof(reg));
+        std::memcpy(cp.blob.data(), &reg, sizeof(reg));
+        cmds.push_back(std::move(cp));
+        sm_calllog_register_cb(cb_key, cmds);
+
+        // Step 1: Submit CB containing COPY_BUF(src -> dst[0..64]) with 0xA5
+        sm_calllog_harvest_dirty(&cb_key, 1u);
+        // Simulate GPU executing vkCmdCopyBuffer into dst_real[0..64]
+        std::memcpy(dst_real, src_real, 64u);
+
+        // Step 2: CPU writes v0 (0x00) to dst_app[0..16], leaving dst_app[16..64] untouched!
+        uint8_t* dst_u8 = static_cast<uint8_t*>(dst_app);
+        std::memset(dst_u8, 0x00, 16u);
+
+        // Step 3: Next submit harvests CPU writeback
+        sm_calllog_harvest_dirty(nullptr, 0u);
+
+        // Verify:
+        // - dst_real[0..16] MUST be 0x00 (NOT stale GPU 0xA5!)
+        // - dst_real[16..64] MUST still be 0xA5 (GPU write on same 4KB page NOT clobbered!)
+        bool restored_ok = true;
+        for (size_t i = 0; i < 16u; ++i) if (dst_real[i] != 0x00) restored_ok = false;
+        bool neighbor_ok = true;
+        for (size_t i = 16; i < 64u; ++i) if (dst_real[i] != 0xA5) neighbor_ok = false;
+        CHECK(restored_ok);
+        CHECK(neighbor_ok);
+
+        // Also check capture shadow reflects 0x00 on [0..16] and 0xA5 on [16..64]
+        {
+            std::lock_guard<std::mutex> lk(g_cl.mtx);
+            auto sit = g_cl.shadows.find(dst_mem);
+            REQUIRE(sit != g_cl.shadows.end());
+            REQUIRE(sit->second.data.size() >= 64u);
+            CHECK(sit->second.data[0] == 0x00);
+            CHECK(sit->second.data[15] == 0x00);
+            CHECK(sit->second.data[16] == 0xA5);
+            CHECK(sit->second.data[63] == 0xA5);
+        }
+
+        sm_calllog_on_reset_cb(cb_key);
+        sm_calllog_on_unmap_memory(src_mem);
+        sm_calllog_on_unmap_memory(dst_mem);
+        sm_calllog_shutdown();
+        munmap(src_real, sz);
+        munmap(dst_real, sz);
+        std::string rm_cmd = "rm -rf " + dir;
+        int rm_rc = system(rm_cmd.c_str());
+        CHECK(rm_rc == 0);
+    }
+    unsetenv("SMRAST_CALLLOG_DIR");
+    unsetenv("SMRAST_CALLLOG_DIRTY_MODE");
+    unsetenv("SMRAST_CALLLOG_WW_SHADOW");
+    unsetenv("SMRAST_CALLLOG_ASYNC_DIFF");
+    unsetenv("SMRAST_CALLLOG_AUTO");
+}
