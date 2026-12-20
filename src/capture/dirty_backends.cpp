@@ -192,6 +192,9 @@ int ww_register_slab(uintptr_t page_lo, uintptr_t page_hi) {
         // Publish slab BEFORE mprotect(PROT_READ) so any concurrent thread faulting sees it immediately!
         s.state.store(1u, std::memory_order_release);
         if (mprotect((void*)page_lo, len, PROT_READ) != 0) {
+            int mp_err = errno;
+            static int s_mp_log = 0;
+            if (s_mp_log < 5) { s_mp_log++; fprintf(stderr, "[SmCallLog] ww_register_slab mprotect(0x%lx, %zu, PROT_READ) failed errno=%d (%s)\n", (unsigned long)page_lo, len, mp_err, strerror(mp_err)); }
             s.state.store(2u, std::memory_order_release);
             while (s.active_handlers.load(std::memory_order_seq_cst) != 0u) cl_cpu_pause();
             free(s.dirty_bytes); free(s.overflow_bytes); free(s.dirty_list);
@@ -1336,7 +1339,76 @@ static void harvest_uffd_wp_slab_locked(VkDeviceMemory mem, MappedRegion& r, std
     } else {
         capture_ranges = dirty_ranges;
     }
-    if (capture_ranges.empty()) return;
+    if (capture_ranges.empty()) {
+        if (rearm) {
+            static const uint32_t s_park_thresh = []() -> uint32_t {
+                const char* e = getenv("SMRAST_CALLLOG_PARK_COLD_UFFD");
+                if (e && *e) return (uint32_t)std::max(0, atoi(e));
+                return 32u;
+            }();
+            if (s_park_thresh > 0u && ++r.uffd_cold_streak >= s_park_thresh &&
+                r.host_ptr && r.real_ptr && r.host_ptr != r.real_ptr && r.uffd_len > 0u) {
+                uintptr_t sh_lo = (uintptr_t)r.host_ptr;
+                uintptr_t sh_hi = sh_lo + r.uffd_len;
+                int slot = ww_register_slab(sh_lo, sh_hi);
+                if (slot >= 0) {
+                    // Race-free check: now that PROT_READ is armed, no new CPU write can bypass ww_sigsegv_handler.
+                    // Verify no write slipped in between the earlier PAGEMAP_SCAN and mprotect(PROT_READ).
+                    bool slipped = false;
+                    struct page_region chk_vec[4];
+                    struct pm_scan_arg chk_arg{};
+                    chk_arg.size = sizeof(chk_arg);
+                    chk_arg.flags = PM_SCAN_CHECK_WPASYNC;
+                    chk_arg.start = (uint64_t)sh_lo;
+                    chk_arg.end = (uint64_t)sh_hi;
+                    chk_arg.vec = (uint64_t)(uintptr_t)chk_vec;
+                    chk_arg.vec_len = 4u;
+                    chk_arg.category_inverted = PAGE_IS_PFNZERO;
+                    chk_arg.category_mask = PAGE_IS_WRITTEN;
+                    chk_arg.return_mask = PAGE_IS_WRITTEN;
+                    int cn = ioctl(g_cl.pagemap_fd, PAGEMAP_SCAN, &chk_arg);
+                    if (cn != 0 || g_ww_slabs[slot].dirty_cnt.load(std::memory_order_acquire) != 0u) {
+                        slipped = true;
+                    }
+                    if (slipped) {
+                        ww_unregister_slab(slot);
+                        r.uffd_cold_streak = 0u;
+                        return;
+                    }
+                    if (g_cl.uffd_fd >= 0) {
+                        struct uffdio_range urg{(uint64_t)sh_lo, (uint64_t)r.uffd_len};
+                        ioctl(g_cl.uffd_fd, UFFDIO_UNREGISTER, &urg);
+                    }
+                    if (r.uffd_may_gpu_write && !r.ww_hot_shadow) {
+                        void* hsh = mmap(nullptr, r.uffd_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                        if (hsh != MAP_FAILED) {
+                            if (r.uffd_submit_shadow.size() == (size_t)r.size) {
+                                std::memcpy(hsh, r.uffd_submit_shadow.data(), (size_t)r.size);
+                            } else {
+                                std::memcpy(hsh, r.host_ptr, (size_t)r.size);
+                            }
+                            r.ww_hot_shadow = reinterpret_cast<uint8_t*>(hsh);
+                            r.ww_hot_shadow_len = r.uffd_len;
+                            r.ww_hot_ttl.assign((size_t)g_ww_slabs[slot].num_pages, 0u);
+                        }
+                    }
+                    r.uffd_submit_shadow.clear();
+                    r.uffd_submit_shadow.shrink_to_fit();
+                    r.track_mode = SlabTrackMode::WRITEWATCH;
+                    r.ww_slot = slot;
+                    r.page_lo = sh_lo;
+                    r.page_hi = sh_hi;
+                    r.head_unaligned = 0u;
+                    r.tail_off = r.uffd_len;
+                    r.tail_unaligned = 0u;
+                    r.is_device_local = false; // shadow is cached DDR5!
+                    r.uffd_cold_streak = 0u;
+                }
+            }
+        }
+        return;
+    }
+    r.uffd_cold_streak = 0u;
 
     // Single-Copy Submit Cut (N06): copy dirty/initial ranges ONCE from r.host_ptr into immutable storage
     // (directly into DirtyArena when async_diff=1 to eliminate double-copy!), then drive BOTH real_ptr

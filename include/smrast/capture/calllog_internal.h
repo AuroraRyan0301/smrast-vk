@@ -128,6 +128,7 @@ enum class SlabTrackMode : uint8_t {
     SOFTDIRTY = 2,
     UFFD_WP = 3,
     TOUCHED_RANGE = 4,
+    READBACK_SKIP = 5,
 };
 
 // Optional runtime-loaded libzstd.so.1 (zero build-time header dependency)
@@ -238,7 +239,7 @@ static inline void cl_snapshot_copy(uint8_t* dst, const uint8_t* src, size_t n, 
 // =============================================================================
 // Async-Signal-Safe Lock-Free Hardware Write-Watch (mprotect + chained SIGSEGV)
 // =============================================================================
-static constexpr uint32_t kMaxWwSlabs = 512u;
+static constexpr uint32_t kMaxWwSlabs = 2048u;
 
 struct WwSlab {
     std::atomic<uint32_t> state{0u};          // 0 = free, 1 = active, 2 = retiring
@@ -434,6 +435,7 @@ struct MappedRegion {
     VkDeviceSize offset = 0;
     VkDeviceSize size = 0;
     bool is_device_local = false;
+    bool is_cached = false;
     SlabTrackMode track_mode = SlabTrackMode::MEMCMP;
     int ww_slot = -1;
     uintptr_t page_lo = 0;
@@ -444,6 +446,7 @@ struct MappedRegion {
     bool sd_dirty_ever = true; // initial scan flag for softdirty
     bool uffd_initial_done = false; // submit-thread owned initial baseline flag (never races async encoder shadows)
     bool uffd_may_gpu_write = false; // true if STORAGE_BUFFER bound to slab (enables byte-selective writeback)
+    uint32_t uffd_cold_streak = 0u;  // consecutive zero-dirty UFFD harvests before parking to 5ns shadowed WW
     std::vector<uint8_t> uffd_submit_shadow; // submit-thread owned shadow for byte-selective writeback (UFFD_WP)
     // Adaptive Hot-Page WriteWatch state (owned exclusively under g_cl.mtx; never touched by SIGSEGV handler)
     uint8_t* ww_hot_shadow = nullptr;        // MAP_PRIVATE|MAP_ANONYMOUS demand-paged per-page snapshot shadow
@@ -514,6 +517,9 @@ struct CallLogState {
     bool fastcdc_enabled = true;
     bool async_diff = true; // Stage-1 async dirty-page diff/XOR/FastCDC worker (0ms diff on game thread!)
     bool dedup_ds = true;   // Stage-1 background CopyDS/UpdateDS deduplication (0ns overhead on game thread!)
+    bool skip_readback_enabled = true; // Route A: skip WriteWatch/mprotect on pure HOST_CACHED READBACK slabs
+    std::mutex ds_pending_mtx;
+    std::vector<uint8_t> ds_pending_buf;
     SmDescStateTracker ds_tracker; // Solely owned by Stage-1 encoder_loop() (no lock needed)
     int clear_refs_fd = -1;
     int pagemap_fd = -1;
@@ -612,6 +618,7 @@ struct CallLogState {
     std::unordered_map<VkDeviceMemory, std::vector<std::pair<VkDeviceSize, VkDeviceSize>>> mem_active_ranges;
     std::unordered_map<VkDeviceMemory, std::vector<std::pair<VkDeviceSize, VkDeviceSize>>> mem_bda_ranges;
     std::unordered_map<VkDeviceMemory, bool> mem_has_any_bind;
+    std::unordered_set<VkDeviceMemory> mem_has_image;
     std::unordered_map<VkBuffer, VkBufferUsageFlags> buf_app_usage;
     std::unordered_map<VkBuffer, VkDeviceSize> buf_sizes;
     std::unordered_map<VkBuffer, BufBinding> buf_bindings;
@@ -858,7 +865,23 @@ inline std::vector<uint8_t>& active_sink_locked(void* cb_key = nullptr) {
     return (g_cl.in_rp_block && (!cb_key || g_cl.rp_owner == cb_key)) ? g_cl.active_rp_buf : g_cl.cur_stream;
 }
 
+inline void flush_ds_pending_locked() {
+    std::lock_guard<std::mutex> dlk(g_cl.ds_pending_mtx);
+    if (g_cl.ds_pending_buf.empty()) return;
+    if (!g_cl.recording) g_cl.init_dirty = true;
+    auto& dst = g_cl.recording ? g_cl.cur_stream : g_cl.init_stream;
+    const size_t old_sz = dst.size();
+    const size_t add_sz = g_cl.ds_pending_buf.size();
+    if (dst.capacity() < old_sz + add_sz) {
+        dst.reserve(std::max(dst.capacity() * 2u, old_sz + add_sz));
+    }
+    dst.resize(old_sz + add_sz);
+    std::memcpy(dst.data() + old_sz, g_cl.ds_pending_buf.data(), add_sz);
+    g_cl.ds_pending_buf.clear();
+}
+
 inline std::vector<uint8_t>& obj_sink_locked() {
+    flush_ds_pending_locked();
     if (!g_cl.recording) g_cl.init_dirty = true;
     return g_cl.recording ? g_cl.cur_stream : g_cl.init_stream;
 }
