@@ -5438,6 +5438,22 @@ TEST_CASE("Round 3 P0/P1 regression gates: R3-07, R3-09, R3-13, R3-14, R3-16, re
         CHECK_EQ(occ_a96.warps, 16u);
         auto occ_h64 = smrast::estimate_cta256_occupancy(64u, 64u);
         CHECK_EQ(occ_h64.warps, 32u);
+        // Mode-4 WG=64 occupancy accounts for both register file and SMEM per CTA:
+        // Blackwell (48W, 99KB SMEM): 16280B SMEM caps WG=64 to 6 CTAs = 12W (25%) even at 64 regs;
+        // 255 regs caps to 4 CTAs = 8W (16.7%); shrinking SMEM to 6072B + 128 regs doubles to 8 CTAs = 16W (33.3%).
+        auto occ_wg64_smem_cap = smrast::estimate_cta_occupancy(64u, 64u, 16280u, 48u, 101376u, 24u);
+        CHECK_EQ(occ_wg64_smem_cap.warps, 12u);
+        auto occ_wg64_255r = smrast::estimate_cta_occupancy(255u, 64u, 16280u, 48u, 101376u, 24u);
+        CHECK_EQ(occ_wg64_255r.warps, 8u);
+        auto occ_wg64_128r = smrast::estimate_cta_occupancy(128u, 64u, 6072u, 48u, 101376u, 24u);
+        CHECK_EQ(occ_wg64_128r.warps, 16u);
+        CHECK(occ_wg64_128r.pct > 33.0);
+        // Hopper (64W, 227KB SMEM): 255r -> 8W (12.5%) vs 128r -> 16W (25.0%).
+        auto occ_h_255r = smrast::estimate_cta_occupancy(255u, 64u, 16280u, 64u, 232448u, 32u);
+        CHECK_EQ(occ_h_255r.warps, 8u);
+        auto occ_h_128r = smrast::estimate_cta_occupancy(128u, 64u, 6072u, 64u, 232448u, 32u);
+        CHECK_EQ(occ_h_128r.warps, 16u);
+        CHECK_EQ(smrast::estimate_cta_occupancy(0u, 64u, 6072u, 48u, 101376u, 24u).warps, 0u);
 
         char tmpl[] = "/tmp/smrast_shstat_ut_XXXXXX";
         char* d = mkdtemp(tmpl);

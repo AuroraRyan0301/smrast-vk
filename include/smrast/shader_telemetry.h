@@ -33,15 +33,29 @@ struct ShaderOccEstimate {
 // Compute theoretical SM warp occupancy for a 256-thread (8-warp) compute CTA given
 // per-thread register count, total SM register file (65536 on Ampere/Ada/Hopper/Blackwell),
 // and max resident warps per SM (48 on Ampere GA10x/Ada AD10x, 64 on Hopper/Blackwell).
-inline ShaderOccEstimate estimate_cta256_occupancy(uint64_t regs, uint64_t max_warps_per_sm = 48ull) noexcept {
-    if (regs == 0u || max_warps_per_sm < 8u) return {0ull, 0.0};
+inline ShaderOccEstimate estimate_cta_occupancy(uint64_t regs,
+                                                uint64_t wg_threads = 256ull,
+                                                uint64_t shared_mem_bytes = 0ull,
+                                                uint64_t max_warps_per_sm = 48ull,
+                                                uint64_t max_smem_per_sm = 101376ull,
+                                                uint64_t max_ctas_per_sm = 16ull) noexcept {
+    const uint64_t warps_per_cta = (wg_threads + 31ull) / 32ull;
+    if (regs == 0u || warps_per_cta == 0u || max_warps_per_sm < warps_per_cta) return {0ull, 0.0};
     const uint64_t r_al = ((regs + 7u) / 8u) * 8u;
     const uint64_t w_reg = 65536ull / (r_al * 32ull);
-    const uint64_t max_ctas = max_warps_per_sm / 8ull;
-    const uint64_t ctas = std::min<uint64_t>(max_ctas, w_reg / 8ull);
-    const uint64_t warps = ctas * 8ull;
+    uint64_t ctas = std::min<uint64_t>(max_ctas_per_sm, max_warps_per_sm / warps_per_cta);
+    ctas = std::min<uint64_t>(ctas, w_reg / warps_per_cta);
+    if (shared_mem_bytes > 0ull && max_smem_per_sm > 0ull) {
+        const uint64_t sm_al = ((shared_mem_bytes + 127ull) / 128ull) * 128ull;
+        ctas = std::min<uint64_t>(ctas, max_smem_per_sm / sm_al);
+    }
+    const uint64_t warps = ctas * warps_per_cta;
     const double pct = 100.0 * (double)warps / (double)max_warps_per_sm;
     return {warps, pct};
+}
+
+inline ShaderOccEstimate estimate_cta256_occupancy(uint64_t regs, uint64_t max_warps_per_sm = 48ull) noexcept {
+    return estimate_cta_occupancy(regs, 256ull, 0ull, max_warps_per_sm, 0ull, 16ull);
 }
 
 inline std::string json_escape_str(const std::string& in) {
