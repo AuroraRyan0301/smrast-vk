@@ -8092,7 +8092,7 @@ TEST_CASE("uab_slot_write_hazard_frame_epoch_classification") {
     using smrast::replay::accumulate_ds_hazard;
     using smrast::replay::accumulate_watermark_hazard;
 
-    CHECK(classify_uab_slot_write_hazard(0u, 10u, false) == UabWaitKind::None);
+    CHECK(classify_uab_slot_write_hazard(0u, 10u, false) == UabWaitKind::NoWait);
     CHECK(classify_uab_slot_write_hazard(0u, 10u, true) == UabWaitKind::CurFrame);
     CHECK(classify_uab_slot_write_hazard(10u, 10u, false) == UabWaitKind::CurFrame);
     CHECK(classify_uab_slot_write_hazard(9u, 10u, false) == UabWaitKind::PrevFrame);

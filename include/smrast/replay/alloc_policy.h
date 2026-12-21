@@ -132,7 +132,7 @@ struct FrameEpochWatermark {
 };
 
 enum class UabWaitKind : uint8_t {
-    None = 0,        // Slot never written (g == 0): no prior frame could validly access it
+    NoWait = 0,        // Slot never written (g == 0): no prior frame could validly access it
     FrameMinus2 = 1, // Slot written in F-2, F-3+, or init: wait only for F-2 (matches 2-in-flight swapchain)
     PrevFrame = 2,   // Slot written in F-1: wait for F-1
     CurFrame = 3,    // Slot written in F (or out-of-range): full wait on current DsBindEpoch
@@ -141,7 +141,7 @@ enum class UabWaitKind : uint8_t {
 inline UabWaitKind classify_uab_slot_write_hazard(uint32_t max_prev_gen, uint32_t cur_gen,
                                                   bool out_of_range) noexcept {
     if (out_of_range) return UabWaitKind::CurFrame;
-    if (max_prev_gen == 0u) return UabWaitKind::None;
+    if (max_prev_gen == 0u) return UabWaitKind::NoWait;
     if (cur_gen <= 1u) return UabWaitKind::CurFrame;
     if (max_prev_gen == cur_gen) return UabWaitKind::CurFrame;
     if (max_prev_gen + 1u == cur_gen) return UabWaitKind::PrevFrame;
