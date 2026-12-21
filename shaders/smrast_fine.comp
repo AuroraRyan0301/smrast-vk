@@ -343,6 +343,35 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
             }
         }
         if (!do_sort7) return;
+        if ((pc.flags2 & 8192u) != 0u) {
+            uint p2 = 2u;
+            while (p2 < total7) p2 <<= 1u;
+            for (uint i = local_tid; i < p2; i += 256u) {
+                s_m7_tmp[i] = (i < total7) ? tile_bins[bin_base7 + i] : 0xFFFFFFFFu;
+            }
+            barrier();
+            uint half_p2 = p2 >> 1u;
+            for (uint k = 2u; k <= p2; k <<= 1u) {
+                for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+                    for (uint idx = local_tid; idx < half_p2; idx += 256u) {
+                        uint pos = ((idx & ~(j - 1u)) << 1u) | (idx & (j - 1u));
+                        uint ixj = pos | j;
+                        uint a = s_m7_tmp[pos];
+                        uint b = s_m7_tmp[ixj];
+                        bool asc = ((pos & k) == 0u);
+                        if (asc ? (a > b) : (a < b)) {
+                            s_m7_tmp[pos] = b;
+                            s_m7_tmp[ixj] = a;
+                        }
+                    }
+                    barrier();
+                }
+            }
+            for (uint i = local_tid; i < total7; i += 256u) {
+                tile_bins[bin_base7 + i] = s_m7_tmp[i];
+            }
+            return;
+        }
         uint sm0 = s_mat_mask[0], sm1 = s_mat_mask[1], sm2 = s_mat_mask[2], sm3 = s_mat_mask[3];
         uint n_mats7 = uint(bitCount(sm0)) + uint(bitCount(sm1)) + uint(bitCount(sm2)) + uint(bitCount(sm3));
         uint dop7 = (pc.flags >> 4u) & 7u;

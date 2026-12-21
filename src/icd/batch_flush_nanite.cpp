@@ -737,31 +737,39 @@ void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmDrawBatc
             }
             const bool do_hiz_m4 = any_dwrite_m4 && all_hiz_m4;
             bool m4_presort_ok = false;
+            bool m4_hopper_presort = false;
             {
                 SmXrayGpuScope _xg_cls(sub_cb, 7, "  -> N.M4BinCls(R=%u)", eff_M);
                 static const bool kNoM4Presort = (false);
                 uint32_t m4_cls_f2 = kNoM4Presort ? 0u : 8192u;
-                m4_presort_ok = sm_hopper_try_m5_bin_cls(scb, S.tri_setup_bda, S.tile_count_bda, S.tile_bins_bda,
-                                                         S.active_tiles_bda, S.ind_disp_bda,
-                                                         B0.tx, B0.ty, n_max_tpt, B0.fine_rflags, m4_cls_f2,
-                                                         SM_DC_WS_FINE_0, max_pers_wgs);
-                if (!m4_presort_ok) {
+                m4_hopper_presort = sm_hopper_try_m5_bin_cls(scb, S.tri_setup_bda, S.tile_count_bda, S.tile_bins_bda,
+                                                             S.active_tiles_bda, S.ind_disp_bda,
+                                                             B0.tx, B0.ty, n_max_tpt, B0.fine_rflags, m4_cls_f2,
+                                                             SM_DC_WS_FINE_0, max_pers_wgs);
+                if (m4_hopper_presort) {
+                    m4_presort_ok = !kNoM4Presort;
+                } else {
                     if (!n_bin_ind_bar) { emit_bin_to_indirect_barrier(scb); n_bin_ind_bar = true; }
                     SmFinePC clspc = { B0.W, B0.H, B0.tx, n_max_tpt, B0.fine_rflags, B0.ty,
-                                       8u, 0u, B0.min_db, B0.max_db, 0u, cap_tiles };
+                                       8u, 0u, B0.min_db, B0.max_db, m4_cls_f2, cap_tiles };
                     dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pipe);
                     dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pl, 0, 1, &B0.fine_ds, 0, nullptr);
                     dev->fn.CmdPushConstants(scb->real_cb, dev->rast.fine_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(clspc), &clspc);
                     dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, 32u);
-                } else if (kNoM4Presort) {
-                    m4_presort_ok = false;
+                    m4_presort_ok = !kNoM4Presort;
                 }
             }
             uint32_t m4_presort_cap = 0u;
-            if (m4_presort_ok && n_max_tpt >= 2u) {
-                uint32_t p2 = 1u;
-                while ((p2 << 1u) <= n_max_tpt && (p2 << 1u) <= 16384u) p2 <<= 1u;
-                m4_presort_cap = p2;
+            if (m4_presort_ok) {
+                if (m4_hopper_presort) {
+                    if (n_max_tpt >= 2u) {
+                        uint32_t p2 = 1u;
+                        while ((p2 << 1u) <= n_max_tpt && (p2 << 1u) <= 16384u) p2 <<= 1u;
+                        m4_presort_cap = p2;
+                    }
+                } else {
+                    m4_presort_cap = std::min<uint32_t>(n_max_tpt, 4096u);
+                }
             }
             emit_bin_to_indirect_barrier(scb);
             {
