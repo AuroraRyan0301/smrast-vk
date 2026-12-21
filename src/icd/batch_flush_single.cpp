@@ -701,14 +701,16 @@ void sm_batch_emit_discard_peel(SmBatchRasterCtx& ctx) {
         const int b_stn_wo = sm_stn_writeonly_mode(B.eff_stest, B.stn_front_cfg, B.stn_back_cfg);
         const bool b_m5_dop_ok = plan.m5_dop_ok;
         const bool b_m5_vis = B.has_col_rt;
+        const bool b_m5_ro_d = (!B.eff_dwrite && b_m5_vis && !B.is_blend_peel);
+        const bool b_m5_stn_ok = b_m5_ro_d ? sm_stn_ro_depth_ok(B.eff_stest, B.stn_front_cfg, B.stn_back_cfg)
+                                           : (b_m5_vis ? (b_stn_wo == 0 || b_stn_wo == 1) : (b_stn_wo == 0));
         const bool can_b_m5 = (sm_mode5_enabled() && dev->has_bda && !is_single_small && !b_is_msaa &&
-                               !batch_compact_stn && B.eff_dwrite && b_m5_dop_ok &&
+                               !batch_compact_stn && (B.eff_dwrite || b_m5_ro_d) && b_m5_dop_ok &&
                                (B.fs_extra_cfg & 1024u) == 0u &&
                                S.tile_count_bda != 0ULL && S.tile_bins_bda != 0ULL &&
                                B.fs_owner_pipe->fs_mode5_atest_ok && !B.fs_owner_pipe->fs_writes_depth &&
                                !B.fs_owner_pipe->fs_sem.has_side_effects() &&
-                               (b_m5_vis ? ((b_stn_wo == 0 || b_stn_wo == 1) && ((uint64_t)B.W * (uint64_t)B.H <= vis_cap_px))
-                                         : (b_stn_wo == 0)));
+                               b_m5_stn_ok && (!b_m5_vis || ((uint64_t)B.W * (uint64_t)B.H <= vis_cap_px)));
         VkPipeline b_m5_pipe = can_b_m5 ? sm_get_fs_mode_pipe(dev, B.fs_owner_pipe, 5u, false) : VK_NULL_HANDLE;
         if (b_m5_pipe != VK_NULL_HANDLE && b_m5_pipe != B.fs_owner_pipe->fs_comp_pipe) {
             SmFsParamsUBO fu0 = B.fs_ubo_cpu;
@@ -718,7 +720,7 @@ void sm_batch_emit_discard_peel(SmBatchRasterCtx& ctx) {
             fu0.ws_cursor_idx = 0u;
             fu0.mat_filter_id = 0u;
             fu0.extra_cfg     = (B.fs_extra_cfg & ~((7u << 12u) | 32768u | 8388608u | 0x08000000u)) |
-                                (b_m5_vis ? 0x08000000u : 0u);
+                                (b_m5_vis ? 0x08000000u : 0u) | (b_m5_ro_d ? 8388608u : 0u);
             fu0.qv_vb0_lo     = (uint32_t)(S.tile_count_bda & 0xFFFFFFFFULL);
             fu0.qv_vb0_hi     = (uint32_t)(S.tile_count_bda >> 32);
             fu0.qv_vb1_lo     = (uint32_t)(S.tile_bins_bda & 0xFFFFFFFFULL);

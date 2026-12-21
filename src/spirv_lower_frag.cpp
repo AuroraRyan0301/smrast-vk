@@ -489,7 +489,7 @@ bool FragLowerCtx::prepare() {
     }
     mode5_eligible = (!is_fused_vsfs && !is_wave_a2_shader && hints.enable_fused_blend && has_discard &&
                                  !early_any_blend && !uses_frag_depth && !fs_has_side_effects &&
-                                 !hints.logic_op_en && hints.depth_write_en);
+                                 !hints.logic_op_en && (hints.depth_write_en || hints.depth_test_en));
     enable_m5 = is_mode5_only;
     if (out_bindless) {
         out_bindless->fused_blend_ok = can_general_m4;
