@@ -1920,6 +1920,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
 
     VkPipeline resolve_pipe(uint64_t id);
     uint32_t warmup_compile_all_lazy_pipes(uint32_t num_threads, const std::string& pool_dir, ZstdDec& zstd);
+    uint32_t precompile_lazy_pipe_subset(const std::vector<uint64_t>& cand_ids, uint32_t num_threads, const std::string& pool_dir, ZstdDec& zstd);
 
     static VkImageAspectFlags tap_full_aspect(VkFormat fmt, bool is_depth);
 

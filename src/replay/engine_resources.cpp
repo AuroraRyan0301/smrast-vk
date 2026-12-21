@@ -558,7 +558,6 @@ VkPipeline VkReplayEngine::resolve_pipe(uint64_t id) {
         const double dt = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _pipe_t0).count();
         if (warmup_parallel_) {
             std::lock_guard<std::mutex> flk(first_pipes_mtx_);
-            prof_pipe_ms += dt;
             if (stat_first_pipes_cnt.load(std::memory_order_relaxed) < 10u) {
                 stat_first_pipes_cnt.fetch_add(1u, std::memory_order_relaxed);
                 first_10_pipes_compile_ms += dt;
@@ -880,6 +879,46 @@ uint32_t VkReplayEngine::warmup_compile_all_lazy_pipes(uint32_t num_threads, con
         for (auto& th : ths) th.join();
     }
     warmup_parallel_ = false;
+    return ok_cnt.load(std::memory_order_relaxed);
+}
+
+uint32_t VkReplayEngine::precompile_lazy_pipe_subset(const std::vector<uint64_t>& cand_ids, uint32_t num_threads,
+                                                     const std::string& pool_dir, ZstdDec& zstd) {
+    if (lazy_pipes.empty() || cand_ids.empty()) return 0u;
+    std::vector<uint64_t> todo;
+    for (uint64_t id : cand_ids) {
+        if (lazy_pipes.find(id) != lazy_pipes.end() && pipes.find(id) == pipes.end()) {
+            todo.push_back(id);
+        }
+    }
+    if (todo.empty()) return 0u;
+    cur_pool_dir = pool_dir;
+    cur_zstd = &zstd;
+    if (todo.size() == 1u || num_threads <= 1u) {
+        uint32_t ok = 0u;
+        for (uint64_t id : todo) {
+            if (resolve_pipe(id) != VK_NULL_HANDLE) ok++;
+        }
+        return ok;
+    }
+    const auto wt0 = std::chrono::steady_clock::now();
+    const uint32_t n_th = std::max(2u, std::min<uint32_t>(num_threads, std::min<uint32_t>(16u, (uint32_t)todo.size())));
+    std::atomic<size_t> cursor{0u};
+    std::atomic<uint32_t> ok_cnt{0u};
+    warmup_parallel_ = true;
+    auto run_worker = [&]() {
+        for (;;) {
+            const size_t idx = cursor.fetch_add(1u, std::memory_order_relaxed);
+            if (idx >= todo.size()) break;
+            if (resolve_pipe(todo[idx]) != VK_NULL_HANDLE) ok_cnt.fetch_add(1u, std::memory_order_relaxed);
+        }
+    };
+    std::vector<std::thread> ths;
+    ths.reserve(n_th);
+    for (uint32_t i = 0u; i < n_th; ++i) ths.emplace_back(run_worker);
+    for (auto& th : ths) th.join();
+    warmup_parallel_ = false;
+    prof_pipe_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wt0).count();
     return ok_cnt.load(std::memory_order_relaxed);
 }
 

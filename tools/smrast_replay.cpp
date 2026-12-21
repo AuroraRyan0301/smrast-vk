@@ -605,6 +605,10 @@ int main(int argc, char** argv) {
             auto ft0 = std::chrono::steady_clock::now();
             eng.cur_bench_fid = fid;
             eng.cur_prefetched = pf.get();
+            if (pf && !pf->bind_pipe_ids.empty() && !eng.lazy_pipes.empty()) {
+                const uint32_t p_th = std::clamp<uint32_t>(eng.host_quota.effective_cpus / 2u, 4u, 16u);
+                eng.precompile_lazy_pipe_subset(pf->bind_pipe_ids, p_th, pool_dir, zstd);
+            }
             eng.begin_frame();
             bool want_tap_frame = false;
             if (eng.tap_cfg.enabled) {

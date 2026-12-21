@@ -64,6 +64,7 @@ struct PrefetchRef {
 };
 
 void scan_frame_pool_refs(const uint8_t* data, size_t len, std::vector<PrefetchRef>& out);
+void scan_cb_blob_bind_pipes(const uint8_t* data, size_t len, std::vector<uint64_t>& out);
 
 struct PrefetchedFrame {
     std::vector<uint8_t> pkt;
@@ -71,6 +72,7 @@ struct PrefetchedFrame {
     size_t pkt_off = 0;
     size_t pkt_len = 0;
     std::unordered_map<uint64_t, std::shared_ptr<const std::vector<uint8_t>>> blobs;
+    std::vector<uint64_t> bind_pipe_ids;
     bool valid = false;
 
     const uint8_t* data() const noexcept { return shared_buf ? (shared_buf->data() + pkt_off) : pkt.data(); }
