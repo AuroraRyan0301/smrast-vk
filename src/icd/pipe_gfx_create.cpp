@@ -369,9 +369,9 @@ void sm_ensure_gfx_pipe_compiled(SmDevice* dev, SmPipeline* sp) {
         uint32_t pre_fs_stride = sp->has_mesh ? mesh_meta.out_stride_vec4 : (sp->has_gs ? gs_meta.out_stride_vec4 : (sp->has_tess ? tes_meta.out_stride_vec4 : vs_meta.stride_vec4));
         bool force_full = (sp->vs_writes_point_size || sp->vs_writes_prim_vrs || sp->vs_writes_clip_dist || sp->vs_writes_cull_dist ||
                            sp->line_stipple_enable || sp->line_rast_mode == VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH_EXT);
-        sp->vert_stride_vec4 = force_full
-                               ? SM_VERT_STRIDE_VEC4
-                               : std::min<uint32_t>(SM_VERT_STRIDE_VEC4, std::max<uint32_t>(2u, std::max(pre_fs_stride, fs_stride)));
+        uint32_t req_stride = std::max<uint32_t>(2u, std::max(pre_fs_stride, fs_stride));
+        if (force_full) req_stride = std::max(req_stride, SM_VERT_STRIDE_VEC4);
+        sp->vert_stride_vec4 = std::min<uint32_t>(SM_MAX_VERT_STRIDE_VEC4, req_stride);
         if (!sp->has_gs && !sp->has_tess && !sp->has_mesh) sp->vs_out_stride_vec4 = sp->vert_stride_vec4;
         sp->fs_hints_copy = P.fs_hints;
         const bool want_vsfs_q = (vs_spv_ptr && fs_spv_ptr && !sp->has_gs && !sp->has_tess && !sp->has_mesh &&

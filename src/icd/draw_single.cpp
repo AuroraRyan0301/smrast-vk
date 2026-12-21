@@ -624,7 +624,7 @@ void DrawCoreCtx::execute_single_draw() {
         uint64_t u_dep_bda = dep_img ? dep_img->attach_bda : dev->rast.dummy_buf_bda;
         uint64_t u_hiz_bda = (dep_img && dep_img->hiz_bda) ? dep_img->hiz_bda : dev->rast.dummy_buf_bda;
         const uint32_t s_max_tpt = sm_slot_max_tris_per_tile(S, tx, ty);
-        if (!sm_needs_unorm_depth_eq(rflags, fine_rflags2) && sm_hopper_try_uber_bin_fine_hiz(
+        if (eff_vstride <= SM_VERT_STRIDE_VEC4 && !sm_needs_unorm_depth_eq(rflags, fine_rflags2) && sm_hopper_try_uber_bin_fine_hiz(
                 scb, S.clip_vert_bda, S.tri_setup_bda, S.tile_count_bda,
                 S.tile_bins_bda, S.vis_bda, u_dep_bda, S.active_tiles_bda,
                 u_hiz_bda, S.ind_disp_bda, total_tris, pipe->vert_stride_vec4,
@@ -646,7 +646,7 @@ void DrawCoreCtx::execute_single_draw() {
         dep_img != nullptr && dep_img->stencil_bda != 0ULL) {
         uint32_t stn_rflags = rflags | ((eff_dtest && dep_img != nullptr) ? 8u : 0u);
         uint64_t s_dep_bda = dep_img ? dep_img->attach_bda : dev->rast.dummy_buf_bda;
-        if (sm_hopper_try_small_stencil_only(
+        if (eff_vstride <= SM_VERT_STRIDE_VEC4 && sm_hopper_try_small_stencil_only(
                 scb, S.clip_vert_bda, s_dep_bda, dep_img->stencil_bda,
                 total_tris, pipe->vert_stride_vec4, W, H, tx, ty,
                 stn_rflags, rflags2,
@@ -697,7 +697,7 @@ void DrawCoreCtx::execute_single_draw() {
                 ? std::min<uint32_t>(std::max(1u, dev->hopper.sm_count * 5u), 1024u)
                 : std::max<uint32_t>(1u, (total_tris + 127u) / 128u);
             bool s_hopper_bin_ok = false;
-            if (pass_msaa == 1u && use_painter64 && !bin_is_ind && !use_prim_bin && !fused_quad && !small_tri_coop && !direct_depth_only && !use_gs_vbuf && !scb->layered_stack_in_draw) {
+            if (eff_vstride <= SM_VERT_STRIDE_VEC4 && pass_msaa == 1u && use_painter64 && !bin_is_ind && !use_prim_bin && !fused_quad && !small_tri_coop && !direct_depth_only && !use_gs_vbuf && !scb->layered_stack_in_draw) {
                 painter64_bin_ok = sm_hopper_try_painter64_bin(
                     scb, S.clip_vert_bda, S.tri_setup_bda, S.tile_count_bda,
                     S.tile_bins_bda, S.ind_disp_bda,
@@ -707,7 +707,7 @@ void DrawCoreCtx::execute_single_draw() {
                     extra_v_base, extra_t_base, eff_dbias_const, eff_dbias_slope, eff_dbias_clamp, cap_tiles);
                 s_hopper_bin_ok = painter64_bin_ok;
             }
-            if (!s_hopper_bin_ok && pass_msaa == 1u && !eff_dbias_float && cons_pad == 0u && !use_prim_bin && !fused_quad && !small_tri_coop && !direct_depth_only && !use_gs_vbuf && !scb->layered_stack_in_draw) {
+            if (!s_hopper_bin_ok && eff_vstride <= SM_VERT_STRIDE_VEC4 && pass_msaa == 1u && !eff_dbias_float && cons_pad == 0u && !use_prim_bin && !fused_quad && !small_tri_coop && !direct_depth_only && !use_gs_vbuf && !scb->layered_stack_in_draw) {
                 s_hopper_bin_ok = sm_hopper_try_dpx_bin(
                     scb, S.clip_vert_bda, S.tri_setup_bda, S.tile_count_bda,
                     S.tile_bins_bda, S.vis_bda, sb_dep_bda, S.active_tiles_bda,

@@ -50,20 +50,15 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
     uint32_t clip_cnt = 0, cull_cnt = 0;
     sm_apply_ir_clip_cull(vs_bi, writes_clip, writes_cull, clip_cnt, cull_cnt);
 
-    uint32_t stride_v4 = 2u;
-    if (writes_ps || writes_prim_vrs || writes_clip || writes_cull) {
-        stride_v4 = SM_VERT_STRIDE_VEC4;
-    } else {
-        uint32_t max_slot = 1u; // slot 0 = gl_Position
-        for (const auto& io : outputs) {
-            uint32_t elems = (io.array_size > 0) ? io.array_size : 1u;
-            for (uint32_t a = 0; a < elems; ++a) {
-                uint32_t loc = io.location + a;
-                if (loc < SM_MAX_VARYINGS) max_slot = std::max(max_slot, 2u + loc);
-            }
+    uint32_t max_slot = (writes_ps || writes_prim_vrs || writes_clip || writes_cull) ? SM_VERT_STRIDE_VEC4 : 2u;
+    for (const auto& io : outputs) {
+        uint32_t elems = (io.array_size > 0) ? io.array_size : std::max(1u, io.columns);
+        for (uint32_t a = 0; a < elems; ++a) {
+            uint32_t loc = io.location + a;
+            if (loc < SM_MAX_VARYINGS) max_slot = std::max(max_slot, 2u + loc);
         }
-        stride_v4 = std::min<uint32_t>(SM_VERT_STRIDE_VEC4, std::max<uint32_t>(2u, max_slot));
     }
+    uint32_t stride_v4 = std::min<uint32_t>(SM_MAX_VERT_STRIDE_VEC4, std::max<uint32_t>(2u, max_slot));
 
     body = replace_ident(body, "gl_Position", "sm_gl_Position");
     body = replace_ident(body, "gl_PointSize", "sm_gl_PointSize");
@@ -599,20 +594,15 @@ bool sm_lower_geometry_spirv(const std::vector<uint32_t>& in_spv,
     bool writes_prim_id = gs_bi.writes_primitive_id;
     bool writes_layer   = gs_bi.uses_layer;
 
-    uint32_t out_stride = 2u;
-    if (writes_ps || writes_clip || writes_cull || writes_prim_id) {
-        out_stride = SM_VERT_STRIDE_VEC4;
-    } else {
-        uint32_t max_slot = 1u;
-        for (const auto& io : outputs) {
-            uint32_t elems = (io.array_size > 0) ? io.array_size : 1u;
-            for (uint32_t a = 0; a < elems; ++a) {
-                uint32_t loc = io.location + a;
-                if (loc < SM_MAX_VARYINGS) max_slot = std::max(max_slot, 2u + loc);
-            }
+    uint32_t max_slot = (writes_ps || writes_clip || writes_cull || writes_prim_id) ? SM_VERT_STRIDE_VEC4 : 2u;
+    for (const auto& io : outputs) {
+        uint32_t elems = (io.array_size > 0) ? io.array_size : std::max(1u, io.columns);
+        for (uint32_t a = 0; a < elems; ++a) {
+            uint32_t loc = io.location + a;
+            if (loc < SM_MAX_VARYINGS) max_slot = std::max(max_slot, 2u + loc);
         }
-        out_stride = std::min<uint32_t>(SM_VERT_STRIDE_VEC4, std::max<uint32_t>(2u, max_slot));
     }
+    uint32_t out_stride = std::min<uint32_t>(SM_MAX_VERT_STRIDE_VEC4, std::max<uint32_t>(2u, max_slot));
     meta.out_stride_vec4   = out_stride;
     meta.writes_point_size = writes_ps;
     meta.writes_clip_dist  = writes_clip;
@@ -971,8 +961,8 @@ bool sm_lower_tess_ctrl_spirv(const std::vector<uint32_t>& in_spv,
             max_vslot = std::max(max_vslot, 2u + io.location + elems);
         }
     }
-    if (writes_ps || writes_clip || writes_cull) max_vslot = SM_VERT_STRIDE_VEC4;
-    meta.out_stride_vec4   = std::min<uint32_t>(SM_VERT_STRIDE_VEC4, max_vslot);
+    if (writes_ps || writes_clip || writes_cull) max_vslot = std::max(max_vslot, SM_VERT_STRIDE_VEC4);
+    meta.out_stride_vec4   = std::min<uint32_t>(SM_MAX_VERT_STRIDE_VEC4, max_vslot);
     meta.patch_stride_vec4 = std::min<uint32_t>(34u, max_pslot);
     meta.writes_point_size = writes_ps;
     meta.writes_clip_dist  = writes_clip;
@@ -1223,18 +1213,13 @@ bool sm_lower_tess_eval_spirv(const std::vector<uint32_t>& in_spv,
     uint32_t clip_cnt = 0, cull_cnt = 0;
     sm_apply_ir_clip_cull(tess_bi, writes_clip, writes_cull, clip_cnt, cull_cnt);
 
-    uint32_t out_stride = 2u;
-    if (writes_ps || writes_clip || writes_cull) {
-        out_stride = SM_VERT_STRIDE_VEC4;
-    } else {
-        uint32_t max_slot = 1u;
-        for (const auto& io : outputs) {
-            uint32_t elems = (io.array_size > 0) ? io.array_size : 1u;
-            for (uint32_t a = 0; a < elems; ++a)
-                if (io.location + a < SM_MAX_VARYINGS) max_slot = std::max(max_slot, 2u + io.location + a);
-        }
-        out_stride = std::min<uint32_t>(SM_VERT_STRIDE_VEC4, std::max<uint32_t>(2u, max_slot));
+    uint32_t max_slot = (writes_ps || writes_clip || writes_cull) ? SM_VERT_STRIDE_VEC4 : 2u;
+    for (const auto& io : outputs) {
+        uint32_t elems = (io.array_size > 0) ? io.array_size : std::max(1u, io.columns);
+        for (uint32_t a = 0; a < elems; ++a)
+            if (io.location + a < SM_MAX_VARYINGS) max_slot = std::max(max_slot, 2u + io.location + a);
     }
+    uint32_t out_stride = std::min<uint32_t>(SM_MAX_VERT_STRIDE_VEC4, std::max<uint32_t>(2u, max_slot));
     meta.out_stride_vec4   = out_stride;
     meta.writes_point_size = writes_ps;
     meta.writes_clip_dist  = writes_clip;

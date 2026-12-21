@@ -105,22 +105,17 @@ bool FragLowerCtx::prepare() {
     reads_cull_dist = fs_bi.uses_cull_distance;
     uses_frag_depth = fs_bi.uses_frag_depth;
 
-    fs_req_stride = 2u;
-    if (reads_clip_dist || reads_cull_dist) {
-        fs_req_stride = SM_VERT_STRIDE_VEC4;
-    } else {
-        uint32_t max_slot = 1u;
-        for (const auto& io : inputs) {
-            uint32_t elems = io.is_pervertex
-                ? ((io.num_array_dims >= 2 && io.array_size > 0) ? io.array_size : std::max(1u, io.columns))
-                : ((io.array_size > 0) ? io.array_size : std::max(1u, io.columns));
-            for (uint32_t a = 0; a < elems; ++a) {
-                uint32_t loc = io.location + a;
-                if (loc < SM_MAX_VARYINGS) max_slot = std::max(max_slot, 2u + loc);
-            }
+    uint32_t max_slot = (reads_clip_dist || reads_cull_dist) ? SM_VERT_STRIDE_VEC4 : 2u;
+    for (const auto& io : inputs) {
+        uint32_t elems = io.is_pervertex
+            ? ((io.num_array_dims >= 2 && io.array_size > 0) ? io.array_size : std::max(1u, io.columns))
+            : ((io.array_size > 0) ? io.array_size : std::max(1u, io.columns));
+        for (uint32_t a = 0; a < elems; ++a) {
+            uint32_t loc = io.location + a;
+            if (loc < SM_MAX_VARYINGS) max_slot = std::max(max_slot, 2u + loc);
         }
-        fs_req_stride = std::min<uint32_t>(SM_VERT_STRIDE_VEC4, std::max<uint32_t>(2u, max_slot));
     }
+    fs_req_stride = std::min<uint32_t>(SM_MAX_VERT_STRIDE_VEC4, std::max<uint32_t>(2u, max_slot));
     if (out_stride_vec4) *out_stride_vec4 = fs_req_stride;
 
     // v1.8 1-Dispatch Fused VS+FS Quad: decompile & validate VS with guaranteed 0 symbol/binding collisions!
