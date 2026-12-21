@@ -361,7 +361,7 @@ void sm_record_tcs_fail(SmDevice* dev, const char* reason);
 uint32_t sm_m4_var_mask(bool eff_stest, bool has_stn_buf, bool eff_dwrite, bool eff_dtest, bool eff_db, bool has_dep, uint32_t extra_cfg, bool pstats_en = false);
 void sm_start_async_compiler(SmDevice* dev);
 void sm_stop_async_compiler(SmDevice* dev);
-VkPipeline sm_get_fs_m4_pipe(SmDevice* dev, SmPipeline* sp, uint32_t var_mask, bool allow_async_fallback = false, bool force_nobind = false);
+VkPipeline sm_get_fs_m4_pipe(SmDevice* dev, SmPipeline* sp, uint32_t var_mask, bool allow_async_fallback = false, bool force_nobind = false, bool force_wave_a2 = false);
 VkPipeline sm_get_fs_mode_pipe(SmDevice* dev, SmPipeline* sp, uint32_t mode, bool allow_async_fallback = false);
 VkPipeline sm_get_vsfs_quad_pipe(SmDevice* dev, SmPipeline* sp, bool allow_async_fallback = true);
 uint32_t sm_encode_blend_op(VkBlendOp op);

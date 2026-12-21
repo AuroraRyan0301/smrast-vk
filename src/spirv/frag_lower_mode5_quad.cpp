@@ -111,6 +111,7 @@ bool FragLowerCtx::emit_mode5() {
         ss << "                    sm_fb_tzmin = mn; sm_fb_tzmax = mx;\n";
         ss << "                }\n";
         ss << "            }\n";
+        ss << "            else if (_m5_ci > 0u) { barrier(); }\n";
         ss << "            uint fb_cnt = min(64u, mcnt - cbase);\n";
         ss << "            if (tid < 16u) sm_fb_sub[tid >> 1u][tid & 1u] = 0u;\n";
         ss << "            barrier();\n";
@@ -273,7 +274,7 @@ bool FragLowerCtx::emit_mode5() {
                 ss << "                            if (m5_vis_mode) {\n";
                 ss << "                                uint ctid = sm_fb_chunk_tids[eff_tri];\n";
                 ss << "                                uint64_t ckey = m5_ro_depth ? uint64_t(~ctid) : ((uint64_t(sm_depth_key(pz, fb_gw)) << 32) | uint64_t(fb_tie_last ? (~ctid) : ctid));\n";
-                ss << "                                if (ckey < fb_best_vis) { fb_best_vis = ckey; fb_best_d = pz; m5_best_changed = true; }\n";
+                ss << "                                if (ckey < fb_best_vis) { fb_best_vis = ckey; if (!m5_ro_depth) fb_best_d = pz; m5_best_changed = true; }\n";
                 ss << "                            } else if (fb_gw ? (sm_quant_depth(pz) > sm_quant_depth(fb_best_d)) : (sm_quant_depth(pz) < sm_quant_depth(fb_best_d))) {\n";
                 ss << "                                fb_best_d = pz; fb_d_hit = true; m5_best_changed = true;\n";
                 ss << "                            }\n";
@@ -321,7 +322,7 @@ bool FragLowerCtx::emit_mode5() {
                 ss << "                            if (m5_vis_mode) {\n";
                 ss << "                                uint ctid = sm_fb_chunk_tids[eff_tri];\n";
                 ss << "                                uint64_t ckey = m5_ro_depth ? uint64_t(~ctid) : ((uint64_t(sm_depth_key(pz, fb_gw)) << 32) | uint64_t(fb_tie_last ? (~ctid) : ctid));\n";
-                ss << "                                if (ckey < fb_best_vis) { fb_best_vis = ckey; fb_best_d = pz; m5_best_changed = true; }\n";
+                ss << "                                if (ckey < fb_best_vis) { fb_best_vis = ckey; if (!m5_ro_depth) fb_best_d = pz; m5_best_changed = true; }\n";
                 ss << "                            } else if (fb_gw ? (sm_quant_depth(pz) > sm_quant_depth(fb_best_d)) : (sm_quant_depth(pz) < sm_quant_depth(fb_best_d))) {\n";
                 ss << "                                fb_best_d = pz; fb_d_hit = true; m5_best_changed = true;\n";
                 ss << "                            }\n";

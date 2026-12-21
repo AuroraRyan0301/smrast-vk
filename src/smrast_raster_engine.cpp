@@ -728,7 +728,8 @@ static bool sm_init_raster_buffers(SmDevice* dev) {
     auto& R = dev->rast;
     const uint64_t dev_vram = sm_query_device_vram(dev);
     R.num_slots = (dev_vram >= (48ULL << 30)) ? std::min<uint32_t>(8u, SM_MAX_RASTER_SLOTS)
-                : ((dev_vram >= (24ULL << 30)) ? std::min<uint32_t>(4u, SM_MAX_RASTER_SLOTS) : 1u);
+                : ((dev_vram >= (12ULL << 30)) ? std::min<uint32_t>(4u, SM_MAX_RASTER_SLOTS)
+                : ((dev_vram >= (8ULL << 30)) ? std::min<uint32_t>(2u, SM_MAX_RASTER_SLOTS) : 1u));
     if (sm_config().num_slots > 0u) {
         R.num_slots = std::clamp(sm_config().num_slots, 1u, (uint32_t)SM_MAX_RASTER_SLOTS);
     }

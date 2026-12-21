@@ -3223,16 +3223,18 @@ void main() {
             VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, rp, fb, {{0, 0}, {W, H}}, 2, clear_v};
             ctx.CmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
             ctx.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-            // Draw with 30 verts (5 stacked quads per draw) so total batch > 16 tris and exercises batched Mode-5 RO-depth
+            // Draw 0 uses 420 verts (140 tris = 3 chunks of 64) + 3x60 verts (60 tris) = 200 tris across 4 Mode-5 chunks,
+            // covering inter-chunk barrier synchronization + read-only depth ordering across chunk boundaries.
             const Pc draws[4] = {
                 {0.0f, 1.0f, 0.0f, 1.0f, 0.80f, 0u}, // green, z=0.80 >= 0.5
                 {1.0f, 0.0f, 0.0f, 1.0f, 0.60f, 1u}, // red,   z=0.60 >= 0.5 (below 0.80, must STILL overwrite right half!)
                 {0.0f, 0.0f, 1.0f, 1.0f, 0.30f, 2u}, // blue,  z=0.30 <  0.5 (must be culled!)
                 {1.0f, 1.0f, 0.0f, 1.0f, 0.70f, 3u}, // yellow,z=0.70 >= 0.5 (top & x>=16 must overwrite!)
             };
+            const uint32_t vcnts[4] = {420u, 60u, 60u, 60u};
             for (int d = 0; d < 4; ++d) {
                 ctx.CmdPushConstants(cb, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Pc), &draws[d]);
-                ctx.CmdDraw(cb, 30u, 1u, 0u, 0u);
+                ctx.CmdDraw(cb, vcnts[d], 1u, 0u, 0u);
             }
             ctx.CmdEndRenderPass(cb);
             VkBufferImageCopy creg{}; creg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; creg.imageExtent = {W, H, 1};

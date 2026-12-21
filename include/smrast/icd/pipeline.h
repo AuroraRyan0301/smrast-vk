@@ -281,6 +281,10 @@ struct SmPipeline {
     VkPipeline fs_m4_vars[64] = {}; // [bit0=stest, bit1=dwrite, bit2=dtest, bits4:3=msaa(0=none,1=4x,2=2x,3=dyn), bit5=pstats]
     VkShaderModule fs_m4_nobind_mod = VK_NULL_HANDLE; // Lazy direct-descriptor Mode-4 fallback when force_nobind is active
     VkPipeline fs_m4_nobind_vars[64] = {};
+    VkShaderModule fs_m4_a2_mod = VK_NULL_HANDLE;     // Lazy Wave-A2 Mode-4 fallback when dynamic VRS/sample_locs activates at draw time
+    VkPipeline fs_m4_a2_vars[64] = {};
+    VkShaderModule fs_m4_a2_nobind_mod = VK_NULL_HANDLE;
+    VkPipeline fs_m4_a2_nobind_vars[64] = {};
     VkPipeline fs_mode5_atest_pipe = VK_NULL_HANDLE; // SM_FS_MODE = 5 (Lazy Tile-SRAM Commutative Inline Alpha-Test for Shadows & G-Buffer)
     VkPipeline fs_nobind_pipe = VK_NULL_HANDLE;      // Fail-closed lazy direct-descriptor FS fallback (when bindless heap full / view-type mismatch)
     VkPipeline vs_nobind_pipe = VK_NULL_HANDLE;      // Fail-closed lazy direct-descriptor VS fallback
