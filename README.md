@@ -3,7 +3,7 @@
 **SMRast-VK** (`v5.0.0`) is a Vulkan 1.3 (+ emulated Vulkan 1.4 `maintenance5`/`maintenance6`) wrapper ICD (`libvulkan_smrast.so`) that executes graphics pipelines (`VS`, `TCS`, `TES`, `GS`, `Task`/`Mesh`, `FS`, clipping, rasterization, depth/stencil, and ROP blending) on standard `VK_QUEUE_COMPUTE_BIT` queues, while passing application compute dispatches, texture sampling, transfers, and synchronization through to the underlying Vulkan driver. It also ships pure-compute software ray tracing (`src/smrast_rt.cpp`) and an ICD-agnostic, lossless multi-queue capture, offline replay, and GBuffer / Asset-MRT export stack (`.smcl`).
 
 - **Architecture**: [ARCHITECTURE.md](ARCHITECTURE.md)
-- **Conformance Dashboard** (`v1.9.0` baseline): [docs/CTS_DASHBOARD.md](docs/CTS_DASHBOARD.md)
+- **Conformance Dashboard** (`v5.x` `c7a6418` baseline, `16,433/16,433` 100.0%): [docs/CTS_DASHBOARD.md](docs/CTS_DASHBOARD.md)
 - **CallLog & Replay Notes** (`v3.0`–`v4.1` historical + `v5.0.0` note): [docs/SMCALLLOG_DX12_NOTES.md](docs/SMCALLLOG_DX12_NOTES.md)
 - **Changelog & Roadmap**: [CHANGELOG.md](CHANGELOG.md) · [ROADMAP.md](ROADMAP.md)
 - **Contributing & CI**: [CONTRIBUTING.md](CONTRIBUTING.md)
@@ -66,8 +66,8 @@ Recorded with `SMRAST_MQ_SYNC_FRAME=0`, `q_readback`/`tap_rb_sem` + `tap_dev_scr
   - Full build verification via `make -j$(nproc) all`.
 - **Real-GPU Regression Suites (run locally or via trusted-`main` `scripts/run_gpu_nightly.sh`)**:
   - `make test-hw-vs-sw-conformance`, `make test-spirv-exec-diff`, `./build/test_lossless_diff` (`6/6`), `make test-dirty-backends`, `make test-perf`, `make test-replay-export`, `make test-replay-export-games`, `make test-smcl-contract` (frozen SMCL v4 contract trace), `make test-vvl` (`VK_LAYER_KHRONOS_validation`), and `bash scripts/run_conformance_suite.sh`.
-- **Historical Synthetic & CTS Baselines (`v1.9.0`–`v2.0.0`, NVIDIA H20 `qf[2]`, pending `v5.0.0` re-run)**:
-  - **Khronos `VK-GL-CTS` (`vulkan-cts-1.3.9.2`, `v1.9.0` `e77d6ec`, 2026-11-30)**: `16,432 / 16,432` passing across 36 core modules (`10` spec/driver `NotSupported`, `0` failures). See [docs/CTS_DASHBOARD.md](docs/CTS_DASHBOARD.md).
+- **Khronos `VK-GL-CTS` (`vulkan-cts-1.3.9.2`, `v5.x` `c7a6418`, 2026-12-21, NVIDIA RTX A400 R595.91.07, pure-compute SW ICD `PTX=0`)**: **`16,433 / 16,433` passing (`100.00%`)** across all 36 core modules (`9` spec/driver `NotSupported`, `0` failures, `0` crashes, `304.0s`). See [docs/CTS_DASHBOARD.md](docs/CTS_DASHBOARD.md).
+- **Historical Synthetic Baselines (`v2.0.0`, NVIDIA H20 `qf[2]`, with Hopper PTX)**:
   - **Synthetic (`v2.0.0`, H20 `qf[2]`, with Hopper PTX)**: 1M-tri 1080p PBR `0.64 ms/f` (`1,568 FPS`), 16-mat × 256-draw `0.80 ms/f` (`1,254 FPS`), 1,000-draw batch `0.87 ms/f` (`1,153 FPS`), 100-batch shadow prepass `1.04 ms/f` (`965 FPS`), 120× 1080p quads `3.93 ms`, *AC Unity* `1280×720` `58.4 FPS` avg (1,500 frames).
 
 | 1080p 1M-Tri PBR | DirectX 12 (`vkd3d-proton`) | DirectX 11 Deferred MRT (`DXVK`) | Khronos `DamagedHelmet` |
