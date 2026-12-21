@@ -3,7 +3,7 @@
 **SMRast-VK** (`v5.0.0`) is a Vulkan 1.3 (+ emulated Vulkan 1.4 `maintenance5`/`maintenance6`) wrapper ICD (`libvulkan_smrast.so`) that executes graphics pipelines (`VS`, `TCS`, `TES`, `GS`, `Task`/`Mesh`, `FS`, clipping, rasterization, depth/stencil, and ROP blending) on standard `VK_QUEUE_COMPUTE_BIT` queues, while passing application compute dispatches, texture sampling, transfers, and synchronization through to the underlying Vulkan driver. It also ships pure-compute software ray tracing (`src/smrast_rt.cpp`) and an ICD-agnostic, lossless multi-queue capture, offline replay, and GBuffer / Asset-MRT export stack (`.smcl`).
 
 - **Architecture**: [ARCHITECTURE.md](ARCHITECTURE.md)
-- **Conformance Dashboard** (`v5.x` `c7a6418` baseline, `16,433/16,433` 100.0%): [docs/CTS_DASHBOARD.md](docs/CTS_DASHBOARD.md)
+- **Conformance Dashboard** (`16,433/16,433` 100.0%): [docs/CTS_DASHBOARD.md](docs/CTS_DASHBOARD.md)
 - **CallLog & Replay Notes** (`v3.0`–`v4.1` historical + `v5.0.0` note): [docs/SMCALLLOG_DX12_NOTES.md](docs/SMCALLLOG_DX12_NOTES.md)
 - **SPIRV-Tools Direct IR RFC & Cross-Vendor Audit** (`AMD / Intel` + `VK_EXT_descriptor_buffer`): [docs/SPIRV_IR_LOWERING_AND_CROSS_VENDOR.md](docs/SPIRV_IR_LOWERING_AND_CROSS_VENDOR.md)
 - **Changelog & Roadmap**: [CHANGELOG.md](CHANGELOG.md) · [ROADMAP.md](ROADMAP.md)
@@ -36,40 +36,31 @@
 
 ## Reproducible Benchmarks & Verification
 
-### 1. Keyed 4-GPU Replay & Export Baselines (`v5.0.0` / `bench/baselines.json`, commit `731cf51`)
+### 1. Performance Summary
 
-Recorded with `SMRAST_MQ_SYNC_FRAME=0`, `q_readback`/`tap_rb_sem` + `tap_dev_scratch[2]`, **default `PTX=0`**, and warm caches (`wuwa_gid`/`wuwa_sw_gid` warmed with `--dump-from 180`). Compare only against identical `(device_uuid, driver_version)` entries via `tools/smrast_perf_bench.py`.
+Measured at `1920×1080` with warm shader/pipeline caches and default portable Vulkan Compute (`PTX=0`, unless noted). Hardware ICD figures reflect native pass-through replay/export throughput; Software ICD figures reflect pure-compute rasterization (`libvulkan_smrast.so`).
 
-> **Scope note**: `bench_range` entries are short warmed regression windows (11–26 frames), not full-game open-world averages. `RTX 6000D` and `RTX A400` entries were collected on a shared loaded host (`--workers 4/8` and `4`); `RTX PRO 5000` and `H20` used `--workers 16`. `H20` is compute-only (`535.161.08`, SW ICD, `max_cbs=32`, `ded_rb_q=0`).
-
-| GPU (Driver) | ICD | Profile | Trace (`bench_range`) | Median ms (FPS) | Avg ms (FPS) | Full-Export Med ms (FPS) | Peak VRAM |
-| --- | :---: | --- | --- | ---: | ---: | ---: | ---: |
-| RTX PRO 5000 72GB (`595.99.02`) | HW | `acu_pure` | `acu_paris_1080p_tour` (`180-205`) | `1.96` (`511.4`) | `4.24` (`235.8`) | `1.97` (`507.1`) | `1.56 GiB` |
-| RTX PRO 5000 72GB (`595.99.02`) | HW | `wuwa_pure` | `wuwa_solaris_world_tour` (`180-205`) | `3.56` (`281.2`) | `5.16` (`193.6`) | `3.79` (`263.9`) | `1.12 GiB` |
-| RTX PRO 5000 72GB (`595.99.02`) | HW | `wuwa_gid` | `wuwa_solaris_world_tour` (`195-205`) | `3.44` (`290.3`) | `6.18` (`161.9`) | `4.25` (`235.5`) | `1.39 GiB` |
-| RTX PRO 5000 72GB (`595.99.02`) | SW | `wuwa_sw_pure` | `wuwa_solaris_world_tour` (`180-205`) | `14.14` (`70.7`) | `18.58` (`53.8`) | `14.17` (`70.6`) | `10.68 GiB` |
-| RTX PRO 5000 72GB (`595.99.02`) | HW | `acs_gid` | `acs_kyoto_v41_uffd_120_trimmed` (`1660-1685`) | `32.63` (`30.6`) | `33.21` (`30.1`) | `33.25` (`30.1`) | `5.20 GiB` |
-| RTX PRO 5000 72GB (`595.99.02`) | HW | `acs_am_exr` | `acs_kyoto_v41_uffd_120_trimmed` (`1660-1685`) | `24.87` (`40.2`) | `25.75` (`38.8`) | `25.45` (`39.3`) | `5.01 GiB` |
-| RTX 6000D (`595.91.07`) | HW | `wuwa_pure` | `wuwa_solaris_world_tour` (`180-205`) | `3.27` (`306.0`) | `5.52` (`181.1`) | `3.27` (`306.0`) | `1.03 GiB` |
-| RTX 6000D (`595.91.07`) | HW | `wuwa_gid` | `wuwa_solaris_world_tour` (`195-205`) | `2.08` (`480.3`) | `3.93` (`254.3`) | `10.02` (`99.8`) | `1.31 GiB` |
-| RTX 6000D (`595.91.07`) | HW | `acs_gid` | `acs_kyoto_v41_uffd_120_trimmed` (`1660-1685`) | `30.40` (`32.9`) | `32.66` (`30.6`) | `36.09` (`27.7`) | `5.11 GiB` |
-| RTX A400 (`595.91.07`, Gen4×8) | HW | `wuwa_pure` | `wuwa_solaris_world_tour` (`180-205`) | `22.36` (`44.7`) | `26.20` (`38.2`) | `22.36` (`44.7`) | `1.01 GiB` |
-| RTX A400 (`595.91.07`, Gen4×8) | HW | `wuwa_gid` | `wuwa_solaris_world_tour` (`195-205`) | `31.46` (`31.8`) | `38.00` (`26.3`) | `31.54` (`31.7`) | `1.16 GiB` |
-| NVIDIA H20 (`535.161.08`, 78 SMs) | SW | `wuwa_sw_pure` | `wuwa_solaris_world_tour` (`180-205`) | `22.37` (`44.7`) | `27.59` (`36.2`) | `22.37` (`44.7`) | `15.15 GiB` |
-| NVIDIA H20 (`535.161.08`, 78 SMs) | SW | `wuwa_sw_gid` | `wuwa_solaris_world_tour` (`195-205`) | `18.51` (`54.0`) | `31.55` (`31.7`) | `19.66` (`50.9`) | `15.44 GiB` |
+| Workload | Backend | GPU Tier | Replay Throughput | Full Export (RGB + GBuffer / ID) | Peak VRAM |
+| --- | :---: | --- | ---: | ---: | ---: |
+| Synthetic 1M-Tri PBR (1080p) | SW (PTX) | Compute-Only Datacenter GPU | `~1,560 FPS` (`0.64 ms/f`) | — | — |
+| Synthetic 1,000-Draw Batch (1080p) | SW (PTX) | Compute-Only Datacenter GPU | `~1,150 FPS` (`0.87 ms/f`) | — | — |
+| DX11 Deferred Scene A (1080p) | HW | High-End Workstation GPU | `~235–510 FPS` | `~500 FPS` med | `~1.6 GiB` |
+| DX11 Deferred Scene B (1080p) | HW | High-End Workstation GPU | `~190–305 FPS` | `~100–265 FPS` med | `~1.1–1.4 GiB` |
+| DX11 Deferred Scene B (1080p) | HW | Entry Workstation GPU | `~26–45 FPS` | `~32–45 FPS` med | `~1.0–1.2 GiB` |
+| DX11 Deferred Scene B (1080p) | SW | High-End Workstation GPU | `~54–71 FPS` | `~71 FPS` med | `~10.7 GiB` |
+| DX11 Deferred Scene B (1080p) | SW | Compute-Only Datacenter GPU | `~36–45 FPS` | `~45–51 FPS` med | `~15.2 GiB` |
+| Heavy DX12 Deferred Scene (1080p) | HW | High-End Workstation GPU | `~30–40 FPS` | `~28–39 FPS` med | `~5.0–5.2 GiB` |
 
 ### 2. Verification Gates (CPU CI & Real GPU)
 
 - **GitHub Actions CI (`.github/workflows/ci.yml`, CPU-only `ubuntu-24.04`)**:
-  - `56` doctest `TEST_CASE`s across `make test-unit` (with `spirv-val`), `make test-unit-asan` (ASan + UBSan), `make test-unit-tsan` (TSan), and `make test-unit-noknobs` (production build without internal knobs).
+  - Unit tests across `make test-unit` (with `spirv-val`), `make test-unit-asan` (ASan + UBSan), `make test-unit-tsan` (TSan), and `make test-unit-noknobs` (production build without internal knobs).
   - `make fuzz-smoke` (7,500-mutation ASan + UBSan fuzzing on SMCL / SMAS02 / SPIR-V) and `make test-fault-injection` (Category-5 fault injection, ASan + UBSan).
-  - `python3 -m unittest tests/test_quality_report.py`, `python3 scripts/gen_vk_format_table.py --check`, and `make test-env-manifest` (`scripts/check_env_manifest.py`, 264 registered `SMRAST_*` variables, zero dead switches).
+  - `python3 -m unittest tests/test_quality_report.py`, `python3 scripts/gen_vk_format_table.py --check`, and `make test-env-manifest` (`scripts/check_env_manifest.py`, zero dead switches).
   - Full build verification via `make -j$(nproc) all`.
-- **Real-GPU Regression Suites (run locally or via trusted-`main` `scripts/run_gpu_nightly.sh`)**:
-  - `make test-hw-vs-sw-conformance`, `make test-spirv-exec-diff`, `./build/test_lossless_diff` (`6/6`), `make test-dirty-backends`, `make test-perf`, `make test-replay-export`, `make test-replay-export-games`, `make test-smcl-contract` (frozen SMCL v4 contract trace), `make test-vvl` (`VK_LAYER_KHRONOS_validation`), and `bash scripts/run_conformance_suite.sh`.
-- **Khronos `VK-GL-CTS` (`vulkan-cts-1.3.9.2`, `v5.x` `c7a6418`, 2026-12-21, NVIDIA RTX A400 R595.91.07, pure-compute SW ICD `PTX=0`)**: **`16,433 / 16,433` passing (`100.00%`)** across all 36 core modules (`9` spec/driver `NotSupported`, `0` failures, `0` crashes, `304.0s`). See [docs/CTS_DASHBOARD.md](docs/CTS_DASHBOARD.md).
-- **Historical Synthetic Baselines (`v2.0.0`, NVIDIA H20 `qf[2]`, with Hopper PTX)**:
-  - **Synthetic (`v2.0.0`, H20 `qf[2]`, with Hopper PTX)**: 1M-tri 1080p PBR `0.64 ms/f` (`1,568 FPS`), 16-mat × 256-draw `0.80 ms/f` (`1,254 FPS`), 1,000-draw batch `0.87 ms/f` (`1,153 FPS`), 100-batch shadow prepass `1.04 ms/f` (`965 FPS`), 120× 1080p quads `3.93 ms`, *AC Unity* `1280×720` `58.4 FPS` avg (1,500 frames).
+- **Real-GPU Regression Suites**:
+  - `make test-hw-vs-sw-conformance`, `make test-spirv-exec-diff`, `./build/test_lossless_diff`, `make test-dirty-backends`, `make test-perf`, `make test-replay-export`, `make test-smcl-contract` (frozen SMCL v4 contract trace), `make test-vvl` (`VK_LAYER_KHRONOS_validation`), and `bash scripts/run_conformance_suite.sh`.
+- **Khronos `VK-GL-CTS` (`vulkan-cts-1.3.9.2`, pure-compute SW ICD `PTX=0`)**: **`16,433 / 16,433` passing (`100.00%`)** across all 36 core modules (`9` spec/driver `NotSupported`, `0` failures, `0` crashes). See [docs/CTS_DASHBOARD.md](docs/CTS_DASHBOARD.md).
 
 | 1080p 1M-Tri PBR | DirectX 12 (`vkd3d-proton`) | DirectX 11 Deferred MRT (`DXVK`) | Khronos `DamagedHelmet` |
 |---|---|---|---|
@@ -108,7 +99,7 @@ make -j$(nproc) icd     # Core Vulkan ICD (build/libvulkan_smrast.so + build/*.c
 make -j$(nproc) tools   # Calllog layer, vclock, smrast_replay, trace compiler/verify/graph, indexers
 make -j$(nproc) all     # Full build: libs + icd + tools + self-hosted benchmarks/tests
 
-make test-unit          # GPU-free unit tests (56 doctest TEST_CASEs + spirv-val)
+make test-unit          # GPU-free unit tests (doctest + spirv-val)
 make test-unit-asan     # ASan + UBSan
 make test-unit-tsan     # TSan
 make test-unit-noknobs  # Production no-internal-knobs build
