@@ -226,6 +226,17 @@ std::string find_pool_file(const std::string& pool_dir, uint64_t h0, uint64_t h1
     return {};
 }
 
+std::string find_src_pool_file(const std::string& src_pool, const std::string& src_pool_compiled,
+                               uint64_t h0, uint64_t h1, const char* ext) {
+    std::string p = find_pool_file(src_pool, h0, h1, ext);
+    if (!p.empty()) return p;
+    if (!src_pool_compiled.empty()) {
+        p = find_pool_file(src_pool_compiled, h0, h1, ext);
+        if (!p.empty()) return p;
+    }
+    return {};
+}
+
 void emit_copy_ds_single_batch(const std::vector<SmCopyDsEntry>& batch, std::vector<uint8_t>& out) {
     if (batch.empty()) return;
     append_u8(out, SMCL_OP_COPY_DS);
@@ -287,7 +298,8 @@ struct GlobalPrescan {
     std::unordered_map<uint64_t, uint64_t> pingpong_remap; // orig -> clone
     std::vector<bool> frame_can_pingpong; // true iff frame has 0 lifecycle ops & 0 non-pingpong bound DS writes
 
-    bool run(const std::string& src_abs, const std::string& pool_dir, const ZstdCodec& zstd,
+    bool run(const std::string& src_abs, const std::string& pool_dir, const std::string& src_pool_compiled,
+             const ZstdCodec& zstd, const std::vector<std::string>& init_chunk_files,
              const std::vector<std::string>& frame_files, bool want_prune, bool want_rename) {
         frame_can_pingpong.assign(frame_files.size(), false);
         if (!want_prune && !want_rename) return true;
@@ -551,13 +563,19 @@ struct GlobalPrescan {
         };
 
         auto t0 = std::chrono::steady_clock::now();
-        // Scan init.smcl if present
+        // Scan init.smcl(.zst) and any prefix-trimmed init_p*.smcl(.zst) chunks
         {
             std::string ip = src_abs + "/init.smcl.zst";
             struct stat ist{};
             if (stat(ip.c_str(), &ist) != 0) ip = src_abs + "/init.smcl";
             std::vector<uint8_t> pkt;
             if (stat(ip.c_str(), &ist) == 0 && zstd.read_file(ip, pkt) && pkt.size() >= 16) {
+                Cursor ic{pkt.data(), pkt.size(), 16, true};
+                if (!scan_stream(ic, -1)) return false;
+            }
+            for (const auto& icf : init_chunk_files) {
+                pkt.clear();
+                if (!zstd.read_file(src_abs + "/" + icf, pkt) || pkt.size() < 16) return false;
                 Cursor ic{pkt.data(), pkt.size(), 16, true};
                 if (!scan_stream(ic, -1)) return false;
             }
@@ -573,7 +591,7 @@ struct GlobalPrescan {
         // Scan every unique CB blob ONCE
         std::vector<uint8_t> cb_bin;
         for (const auto& h : unique_cbs) {
-            std::string pf = find_pool_file(pool_dir, h.first, h.second, "cb");
+            std::string pf = find_src_pool_file(pool_dir, src_pool_compiled, h.first, h.second, "cb");
             if (pf.empty()) continue;
             cb_bin.clear();
             if (zstd.read_file(pf, cb_bin)) {
@@ -637,6 +655,7 @@ struct TraceCompileState {
     SmTraceCompileOptions opts;
     ZstdCodec zstd;
     std::string pool_dir;
+    std::string src_pool_compiled_dir;
     std::string pool_compiled_dir;
     SmWriteCoalescer mem_opt;
     SmDescStateTracker ds_opt;
@@ -662,12 +681,12 @@ struct TraceCompileState {
         size_t bytes = 0;
         static constexpr size_t MAX_BYTES = 256ull * 1024ull * 1024ull;
 
-        const std::vector<uint8_t>* get(const std::string& pdir, const ZstdCodec& z,
+        const std::vector<uint8_t>* get(const std::string& pdir, const std::string& pdir_comp, const ZstdCodec& z,
                                         uint64_t h0, uint64_t h1, const char* ext) {
             uint64_t k = cb_key(h0, h1);
             auto it = map.find(k);
             if (it != map.end()) return &it->second;
-            std::string pf = find_pool_file(pdir, h0, h1, ext);
+            std::string pf = find_src_pool_file(pdir, pdir_comp, h0, h1, ext);
             if (pf.empty()) return nullptr;
             std::vector<uint8_t> blob;
             if (!z.read_file(pf, blob)) return nullptr;
@@ -774,7 +793,7 @@ struct TraceCompileState {
         auto it = rewritten_cb_cache.find(ck);
         if (it != rewritten_cb_cache.end()) return it->second;
 
-        std::string pf = find_pool_file(pool_dir, h0, h1, "cb");
+        std::string pf = find_src_pool_file(pool_dir, src_pool_compiled_dir, h0, h1, "cb");
         if (pf.empty()) return {h0, h1, rlen};
         std::vector<uint8_t> raw_cb, new_cb;
         if (!zstd.read_file(pf, raw_cb)) return {h0, h1, rlen};
@@ -1209,7 +1228,7 @@ struct TraceCompileState {
                         append_raw(out, c.p + op_start, c.off - op_start);
                         break;
                     }
-                    const auto* bp = pool_cache.get(pool_dir, zstd, h0, h1, "mem");
+                    const auto* bp = pool_cache.get(pool_dir, src_pool_compiled_dir, zstd, h0, h1, "mem");
                     if (!bp) {
                         flush_mem_epoch(out);
                         append_raw(out, c.p + op_start, c.off - op_start);
@@ -1243,7 +1262,7 @@ struct TraceCompileState {
                         flush_mem_epoch(out);
                         uint64_t cur_off = base_off;
                         for (const auto& cr : refs) {
-                            const auto* bp = pool_cache.get(pool_dir, zstd, cr.h0, cr.h1, "chk");
+                            const auto* bp = pool_cache.get(pool_dir, src_pool_compiled_dir, zstd, cr.h0, cr.h1, "chk");
                             if (bp) {
                                 size_t cp_sz = std::min<size_t>(bp->size(), static_cast<size_t>(cr.len));
                                 mem_opt.apply_external_committed_write(mid, cur_off, bp->data(), cp_sz);
@@ -1254,7 +1273,7 @@ struct TraceCompileState {
                     } else {
                         uint64_t cur_off = base_off;
                         for (const auto& cr : refs) {
-                            const auto* bp = pool_cache.get(pool_dir, zstd, cr.h0, cr.h1, "chk");
+                            const auto* bp = pool_cache.get(pool_dir, src_pool_compiled_dir, zstd, cr.h0, cr.h1, "chk");
                             if (bp) {
                                 size_t cp_sz = std::min<size_t>(bp->size(), static_cast<size_t>(cr.len));
                                 mem_opt.record_write(mid, cur_off, bp->data(), cp_sz, false);
@@ -1750,6 +1769,7 @@ static void collect_packet_pool_refs(const uint8_t* data, size_t len, PoolRefCol
 }
 
 static bool materialize_referenced_pool_closure(const std::string& src_pool,
+                                                const std::string& src_pool_compiled,
                                                 const std::string& dst_pool,
                                                 const std::string& compiled_pool_dir,
                                                 SmPoolClosureMode mode,
@@ -1760,6 +1780,25 @@ static bool materialize_referenced_pool_closure(const std::string& src_pool,
     if (stat(src_pool.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return true;
     if (mode == SmPoolClosureMode::Symlink) {
         make_symlink_if_exists(src_pool, dst_pool);
+        if (!src_pool_compiled.empty()) {
+            struct stat scst{};
+            if (stat(src_pool_compiled.c_str(), &scst) == 0 && S_ISDIR(scst.st_mode)) {
+                struct stat dcst{};
+                if (stat(compiled_pool_dir.c_str(), &dcst) != 0) {
+                    make_symlink_if_exists(src_pool_compiled, compiled_pool_dir);
+                } else {
+                    for (const auto& r : col.refs) {
+                        if (!find_pool_file_exact(compiled_pool_dir, r.h0, r.h1, r.ext.c_str()).empty()) continue;
+                        if (!find_pool_file(src_pool, r.h0, r.h1, r.ext.c_str()).empty()) continue;
+                        std::string sp = find_pool_file(src_pool_compiled, r.h0, r.h1, r.ext.c_str());
+                        if (!sp.empty() && sp.rfind(src_pool_compiled + "/", 0) == 0) {
+                            std::string dp = compiled_pool_dir + "/" + sp.substr(src_pool_compiled.size() + 1u);
+                            make_symlink_if_exists(sp, dp);
+                        }
+                    }
+                }
+            }
+        }
         return true;
     }
     if (mkdir(dst_pool.c_str(), 0755) != 0 && errno != EEXIST) return false;
@@ -1768,13 +1807,18 @@ static bool materialize_referenced_pool_closure(const std::string& src_pool,
         // If this CB was rewritten into pool_compiled, no need to copy raw CB from src_pool
         if (r.ext == "cb" && !find_pool_file_exact(compiled_pool_dir, r.h0, r.h1, "cb").empty()) continue;
         std::string sp = find_pool_file(src_pool, r.h0, r.h1, r.ext.c_str());
+        std::string base_dir = src_pool;
+        if (sp.empty() && !src_pool_compiled.empty()) {
+            sp = find_pool_file(src_pool_compiled, r.h0, r.h1, r.ext.c_str());
+            base_dir = src_pool_compiled;
+        }
         if (sp.empty()) {
             fprintf(stderr, "[smrast_trace_compile] ERROR: missing referenced pool blob %016llx%016llx.%s\n",
                     (unsigned long long)r.h0, (unsigned long long)r.h1, r.ext.c_str());
             return false;
         }
-        if (sp.rfind(src_pool + "/", 0) != 0) continue;
-        std::string rel = sp.substr(src_pool.size() + 1u);
+        if (sp.rfind(base_dir + "/", 0) != 0) continue;
+        std::string rel = sp.substr(base_dir.size() + 1u);
         if (!materialized_rel.insert(rel).second) continue;
         std::string dp = dst_pool + "/" + rel;
         size_t slash = dp.rfind('/');
@@ -1852,6 +1896,7 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
         ~StageCleanup() { if (!committed && !dir.empty()) remove_tree_recursive(dir); }
     } stage_guard{stage_dir, false};
 
+    st.src_pool_compiled_dir = src_abs + "/pool_compiled";
     st.pool_compiled_dir = stage_dir + "/pool_compiled";
     make_symlink_if_exists(src_abs + "/live_frames", stage_dir + "/live_frames");
     copy_file_bytes(src_abs + "/app_info.json", stage_dir + "/app_info.json");
@@ -1862,17 +1907,21 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
     PoolRefCollector pool_refs;
     std::vector<std::string> written_artifacts;
 
-    // 1. Discover & sort frame files
+    // 1. Discover & sort init_p* chunks (already prefix-trimmed traces) and frame files
+    std::vector<std::string> init_chunk_files;
     std::vector<std::string> frame_files;
     if (DIR* d = opendir(src_abs.c_str())) {
         while (auto* e = readdir(d)) {
             std::string name = e->d_name;
-            if (name.size() > 6 && name[0] == 'f' && name.find(".smcl") != std::string::npos) {
+            if (name.size() > 10 && name.rfind("init_p", 0) == 0 && name.find(".smcl") != std::string::npos) {
+                init_chunk_files.push_back(name);
+            } else if (name.size() > 6 && name[0] == 'f' && name.find(".smcl") != std::string::npos) {
                 frame_files.push_back(name);
             }
         }
         closedir(d);
     }
+    std::sort(init_chunk_files.begin(), init_chunk_files.end());
     std::sort(frame_files.begin(), frame_files.end());
     if (opts.max_frames > 0 && frame_files.size() > opts.max_frames) {
         frame_files.resize(static_cast<size_t>(opts.max_frames));
@@ -1899,7 +1948,7 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
     }
 
     // 2. Pass 0: Global Pre-Scan (reachability for dead pruning + dynamic DS discovery for ping-pong)
-    if (!st.prescan.run(src_abs, st.pool_dir, st.zstd, frame_files,
+    if (!st.prescan.run(src_abs, st.pool_dir, st.src_pool_compiled_dir, st.zstd, init_chunk_files, frame_files,
                         opts.prune_dead_objects, opts.rename_ds_pingpong && opts.optimize_copy_ds)) {
         fprintf(stderr, "[smrast_trace_compile] ERROR: global prescan failed\n");
         return false;
@@ -1952,6 +2001,44 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
     constexpr size_t kMaxInitChunkBytes = 128ull * 1024ull * 1024ull;
     std::vector<uint8_t> init_chunk_buf;
     uint32_t init_chunk_idx = 0;
+
+    // 3b. Compile any existing prefix-trimmed init_p*.smcl(.zst) chunks in sorted order
+    for (const auto& icf : init_chunk_files) {
+        std::vector<uint8_t> ipkt;
+        const std::string init_path = src_abs + "/" + icf;
+        if (!st.zstd.read_file(init_path, ipkt, &out_stats.src_disk_bytes) || ipkt.size() < 16) {
+            fprintf(stderr, "[smrast_trace_compile] ERROR: unreadable %s\n", init_path.c_str());
+            return false;
+        }
+        out_stats.src_raw_bytes += ipkt.size();
+        Cursor ic{ipkt.data(), ipkt.size(), 0, true};
+        uint64_t im = ic.u64(); uint32_t iv = ic.u32(); uint32_t ir = ic.u32();
+        if (im != 0x003230494C434D53ull || iv != 2u) {
+            fprintf(stderr, "[smrast_trace_compile] ERROR: bad init chunk header in %s\n", init_path.c_str());
+            return false;
+        }
+        std::vector<uint8_t> out_init;
+        out_init.reserve(ipkt.size());
+        append_u64(out_init, im); append_u32(out_init, iv); append_u32(out_init, ir);
+        st.cur_bank = 0u;
+        st.pingpong.begin_frame(0u);
+        bool dummy_lc = false;
+        if (!st.compile_stream(ic, out_init, true, true, false, dummy_lc)) {
+            fprintf(stderr, "[smrast_trace_compile] ERROR: failed compiling init chunk %s\n", icf.c_str());
+            return false;
+        }
+        char fn[64];
+        snprintf(fn, sizeof(fn), "init_p%04u.smcl.zst", init_chunk_idx++);
+        out_stats.dst_raw_bytes += out_init.size();
+        collect_packet_pool_refs(out_init.data(), out_init.size(), pool_refs);
+        if (!st.zstd.write_zst_file(stage_dir + "/" + fn, out_init, opts.zstd_level,
+                                    &out_stats.dst_disk_bytes, opts.zstd_long_log, 4)) {
+            fprintf(stderr, "[smrast_trace_compile] ERROR: failed writing %s\n", fn);
+            return false;
+        }
+        written_artifacts.push_back(fn);
+        out_stats.init_chunks_written++;
+    }
     auto flush_init_chunk = [&]() -> bool {
         if (init_chunk_buf.size() <= 16) { init_chunk_buf.clear(); return true; }
         char fn[64];
@@ -2145,7 +2232,8 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
 
     // R3-15: Materialize ONLY the minimal referenced pool closure (not all unreferenced files in src pool!)
     uint64_t pool_blobs_materialized = 0u;
-    if (!materialize_referenced_pool_closure(src_abs + "/pool", stage_dir + "/pool",
+    if (!materialize_referenced_pool_closure(src_abs + "/pool", st.src_pool_compiled_dir,
+                                             stage_dir + "/pool",
                                              st.pool_compiled_dir, opts.pool_closure,
                                              pool_refs, pool_blobs_materialized)) {
         fprintf(stderr, "[smrast_trace_compile] ERROR: failed materializing referenced hermetic pool closure\n");
