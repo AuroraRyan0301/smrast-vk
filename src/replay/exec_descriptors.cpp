@@ -116,9 +116,12 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
             }
             uint32_t b = c.u32(), ae = c.u32(), dc = c.u32(), dt = c.u32();
             if (last_w_uab && dc > 0u) {
-                if (!cur_exec_is_init && last_w_bound && !last_w_added_full) {
+                if (last_w_bound && !last_w_added_full) {
                     static bool uab_prev_only = (getenv("SMRAST_UAB_PREV_ONLY") != nullptr && atoi(getenv("SMRAST_UAB_PREV_ONLY")) != 0);
-                    if (last_w_uab_uwp && !uab_prev_only) {
+                    if (cur_exec_is_init) {
+                        scratch_mutated_ds.push_back(dsid);
+                        last_w_added_full = true;
+                    } else if (last_w_uab_uwp && !uab_prev_only) {
                         const bool out_of_range = (ae > kMaxTrackedUabSlots || dc > kMaxTrackedUabSlots - ae);
                         uint32_t max_g = 0u;
                         if (!out_of_range) {
@@ -423,8 +426,11 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                     }
                     dv = dce->gen_vec;
                 }
-                if (!cur_exec_is_init && dce->bound && !dce->added_full) {
-                    if (dce->is_uab_uwp && !uab_prev_only_cp) {
+                if (dce->bound && !dce->added_full) {
+                    if (cur_exec_is_init) {
+                        push_unique(scratch_mutated_ds, dst_id);
+                        dce->added_full = true;
+                    } else if (dce->is_uab_uwp && !uab_prev_only_cp) {
                         uint32_t max_g = 0u;
                         if (in_range && dv) {
                             const size_t end = std::min<size_t>(dv->size(), (size_t)cp.dstArrayElement + cp.descriptorCount);
