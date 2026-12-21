@@ -287,20 +287,15 @@ bool sm_lower_mesh_spirv(const std::vector<uint32_t>& in_spv,
     bool writes_layer   = mesh_bi.uses_layer;
     bool writes_vrs     = mesh_bi.uses_primitive_shading_rate;
 
-    uint32_t out_stride = 2u;
-    if (writes_ps || writes_clip || writes_cull || writes_prim_id || writes_vrs) {
-        out_stride = SM_VERT_STRIDE_VEC4;
-    } else {
-        uint32_t max_slot = 1u;
-        for (const auto& io : outputs) {
-            uint32_t elems = (io.num_array_dims >= 2 && io.array_size > 0) ? io.array_size : 1u;
-            for (uint32_t a = 0; a < elems; ++a) {
-                uint32_t loc = io.location + a;
-                if (loc < SM_MAX_VARYINGS) max_slot = std::max(max_slot, 2u + loc);
-            }
+    uint32_t max_slot = (writes_ps || writes_clip || writes_cull || writes_prim_id || writes_vrs) ? SM_VERT_STRIDE_VEC4 : 2u;
+    for (const auto& io : outputs) {
+        uint32_t elems = (io.num_array_dims >= 2 && io.array_size > 0) ? io.array_size : std::max(1u, io.columns);
+        for (uint32_t a = 0; a < elems; ++a) {
+            uint32_t loc = io.location + a;
+            if (loc < SM_MAX_VARYINGS) max_slot = std::max(max_slot, 2u + loc);
         }
-        out_stride = std::min<uint32_t>(SM_VERT_STRIDE_VEC4, std::max<uint32_t>(2u, max_slot));
     }
+    uint32_t out_stride = std::min<uint32_t>(SM_MAX_VERT_STRIDE_VEC4, std::max<uint32_t>(2u, max_slot));
     meta.out_stride_vec4   = out_stride;
     meta.writes_point_size = writes_ps;
     meta.writes_clip_dist  = writes_clip;

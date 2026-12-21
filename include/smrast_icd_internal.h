@@ -351,6 +351,8 @@ bool sm_res_rec_alive_locked(const SmDevice* dev, const SmDsResourceRec& r);
 VKAPI_ATTR void VKAPI_CALL sm_UpdateDescriptorSets(VkDevice d, uint32_t wc, const VkWriteDescriptorSet* ws, uint32_t cc, const VkCopyDescriptorSet* cs);
 const std::string& sm_get_compiler_abi_tag();
 void sm_load_internal_pipe_cache(SmDevice* dev);
+VkResult sm_create_compute_pipelines_cached(SmDevice* dev, VkPipelineCache cache, uint32_t count,
+                                            const VkComputePipelineCreateInfo* cis, VkPipeline* out);
 void sm_save_internal_pipe_cache(SmDevice* dev, bool try_lock_only = false);
 void sm_note_pcache_dirty(SmDevice* dev);
 void sm_write_icd_telemetry(const SmDevice* dev);

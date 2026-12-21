@@ -142,8 +142,9 @@ typedef struct VkPhysicalDeviceShaderExpectAssumeFeaturesKHR {
 #endif
 
 static constexpr uint32_t SM_MAX_MRT            = 8;
-static constexpr uint32_t SM_MAX_VARYINGS       = 15;
-static constexpr uint32_t SM_VERT_STRIDE_VEC4   = 1 + SM_MAX_VARYINGS; // 16 vec4 = 256 bytes
+static constexpr uint32_t SM_MAX_VARYINGS          = 31; // locations 0..30 -> slots 1..31
+static constexpr uint32_t SM_VERT_STRIDE_VEC4      = 16; // base buffer unit (256 B) & builtin slot ceiling (slots 13..15)
+static constexpr uint32_t SM_MAX_VERT_STRIDE_VEC4  = 1 + SM_MAX_VARYINGS; // 32 vec4 = 512 bytes
 static constexpr uint32_t SM_MAX_DRAW_VERTS     = 6 * 1024 * 1024;     // 6.29M regular verts/draw (>2M tris!)
 static constexpr uint32_t SM_MAX_VERTS_PER_DRAW = 7 * 1024 * 1024;     // +1M near-clipped verts
 static constexpr uint32_t SM_MAX_DRAW_TRIS      = 2100000;             // 2.1M regular tris/draw

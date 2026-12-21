@@ -314,7 +314,7 @@ bool DrawCoreCtx::setup_state() {
 pipe->gs_passthrough_layer && !is_indirect && !do_xfb && topo_code <= 1u &&
 !(indexed && gs_prim_restart) && !(topo_code == 1u && pipe->fs_uses_flat_or_primid) &&
 dep_img == nullptr && scb->layered_stack_h < 16384u && scb->layered_stack_lc < 512u &&
-pipe->gs_layer_in_loc + 1u < eff_vstride_cand && eff_vstride_cand <= SM_VERT_STRIDE_VEC4);
+pipe->gs_layer_in_loc + 1u < eff_vstride_cand && eff_vstride_cand <= SM_MAX_VERT_STRIDE_VEC4);
     eff_vstride = gs_bypass_layer ? eff_vstride_cand : pipe->vert_stride_vec4;
     if (gs_bypass_layer) use_gs = false;
     use_emit = (use_tess || use_gs || use_mesh);
@@ -625,10 +625,11 @@ dep_img != nullptr && !eff_db_en && fq_ro_stest_ok &&
                                          dep_img->format == VK_FORMAT_D16_UNORM || dep_img->format == VK_FORMAT_D16_UNORM_S8_UINT);
     if (!disp.allow_hiz_cull || pass_msaa > 1u || eff_drect_en || wave_a2_m4) { can_use_hiz = false; use_prebin_hiz = false; }
     if (unorm_depth && (eff_dop == VK_COMPARE_OP_EQUAL || eff_dop == VK_COMPARE_OP_NOT_EQUAL)) { use_prebin_hiz = false; }
-    can_batch = disp.allow_mega_batch && !use_prim_bin && !wave_a1_no_fast && lay_batch_ok;
+    const bool wide_vstride = (eff_vstride > SM_VERT_STRIDE_VEC4);
+    can_batch = disp.allow_mega_batch && !use_prim_bin && !wave_a1_no_fast && lay_batch_ok && !wide_vstride;
     fused_quad = disp.allow_fused_quad && fused_quad_elig && !can_batch && !wave_a1_no_fast;
     static const bool kNoVsFsQuadFuse = (sm_config().no_vsfs_quad);
-    bool vsfs_quad_elig = (!kNoVsFsQuadFuse && dev->has_bda && fused_quad && !occ_active && !use_emit && instance_count == 1u &&
+    bool vsfs_quad_elig = (!kNoVsFsQuadFuse && !wide_vstride && dev->has_bda && fused_quad && !occ_active && !use_emit && instance_count == 1u &&
                            scb->split_base_inst_delta == 0u &&
                            vert_or_idx_count <= 6u && !(indexed && eff_prim_restart) && !pipe->vs_writes_point_size &&
                            !pipe->vs_writes_clip_dist && !pipe->vs_writes_cull_dist &&
@@ -841,6 +842,13 @@ scb->light_batch.dep_img == dep_img);
             fused_quad = false;
             sm_ensure_nobind_pipes(dev, pipe);
         }
+    }
+    if (wide_vstride) {
+        can_batch = false;
+        occ_direct_ok = false;
+        batchable_blend = false;
+        is_light_mark = false;
+        is_light_shade_cand = false;
     }
     use_fs_nobind = (force_nobind && pipe->fs_bindless_ok && (pipe->fs_nobind_pipe != VK_NULL_HANDLE || (use_mode4 && !pipe->fs_orig_spv.empty())));
     use_vs_nobind = (force_nobind && pipe->vs_bindless_ok && pipe->vs_nobind_pipe != VK_NULL_HANDLE);

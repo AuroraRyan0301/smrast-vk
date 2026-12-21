@@ -258,8 +258,24 @@ bool DrawCoreCtx::prepare_ubos() {
         }
     }
     if (is_light_mark || is_light_shade_cand || occ_direct_ok) rslot = 0u;
-    uint32_t req_v = is_indirect ? 4000000u : (total_verts + 900000u);
+    bool emit_low_vram = false;
+    if (use_emit && dev->pd) {
+        uint64_t dev_vram = 0;
+        for (uint32_t hi = 0; hi < dev->pd->mem_props.memoryHeapCount; ++hi) {
+            if (dev->pd->mem_props.memoryHeaps[hi].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                dev_vram = std::max<uint64_t>(dev_vram, dev->pd->mem_props.memoryHeaps[hi].size);
+        }
+        emit_low_vram = (dev_vram > 0 && dev_vram < (8ULL << 30));
+    }
+    const uint32_t clip_buf_stride = std::max(use_emit ? pipe->vs_out_stride_vec4 : eff_vstride, eff_vstride);
+    uint32_t req_v_raw = is_indirect ? 4000000u : (total_verts + 900000u);
+    uint32_t req_v = (clip_buf_stride > SM_VERT_STRIDE_VEC4)
+        ? (uint32_t)std::min<uint64_t>(((uint64_t)req_v_raw * clip_buf_stride + SM_VERT_STRIDE_VEC4 - 1u) / SM_VERT_STRIDE_VEC4, 0x800000ULL)
+        : req_v_raw;
     uint32_t req_t = is_indirect ? SM_MAX_TRIS_PER_DRAW : (total_tris * (use_prim_bin ? (poly_non_fill ? 6u : 2u) : 1u) + 390000u);
+    if (use_emit) {
+        req_t = std::max(req_t, emit_low_vram ? 1048576u : SM_MAX_TRIS_PER_DRAW);
+    }
     {
         auto& S_pre = dev->rast.slot(rslot);
         bool grow_vis  = (S_pre.vis_buf != VK_NULL_HANDLE && (W > S_pre.cur_w || H > S_pre.cur_h));
@@ -287,10 +303,14 @@ bool DrawCoreCtx::prepare_ubos() {
         sm_ensure_geom_capacity(dev, req_v, req_t, rslot);
         scb->last_vs_ds = VK_NULL_HANDLE;
     }
-    if (use_emit && (dev->rast.cap_gs_verts < 1500000u || dev->rast.gs_vert_buf == VK_NULL_HANDLE)) {
-        if (!sm_ensure_gs_capacity(dev, 1500000u)) {
-            fprintf(stderr, "[SmRast] WARN: sm_ensure_gs_capacity(1500000) failed (cap=%u); TES/GS/Mesh output may clamp\n",
-                    dev->rast.cap_gs_verts);
+    const uint32_t need_gs_verts = emit_low_vram ? 1500000u : 2500000u;
+    if (use_emit && (dev->rast.cap_gs_verts < need_gs_verts || dev->rast.gs_vert_buf == VK_NULL_HANDLE)) {
+        if (!sm_ensure_gs_capacity(dev, need_gs_verts)) {
+            if (need_gs_verts > 1500000u) (void)sm_ensure_gs_capacity(dev, 1500000u);
+            if (dev->rast.cap_gs_verts < 1500000u) {
+                fprintf(stderr, "[SmRast] WARN: sm_ensure_gs_capacity(%u) failed (cap=%u); TES/GS/Mesh output may clamp\n",
+                        need_gs_verts, dev->rast.cap_gs_verts);
+            }
         }
     }
     cap_tiles = S.tiles_x * S.tiles_y;
@@ -328,7 +348,10 @@ bool DrawCoreCtx::prepare_ubos() {
     }
 
     // Geometry capacity already ensured above (with flush-before-grow safety); compute clip reserve bases
-    extra_v_base = (S.cap_verts > 1000000u) ? (S.cap_verts - 900000u) : (S.cap_verts * 3u / 4u);
+    const uint32_t eff_clip_cap_verts = (clip_buf_stride > SM_VERT_STRIDE_VEC4)
+        ? (uint32_t)std::min<uint64_t>((uint64_t)S.cap_verts * SM_VERT_STRIDE_VEC4 / clip_buf_stride, 0x800000ULL)
+        : S.cap_verts;
+    extra_v_base = (eff_clip_cap_verts > 1000000u) ? (eff_clip_cap_verts - 900000u) : (eff_clip_cap_verts * 3u / 4u);
     extra_t_base = (S.cap_tris  > 500000u)  ? (S.cap_tris  - 390000u) : (S.cap_tris  * 3u / 4u);
 
     auto alloc_draw_slot = [&]() -> uint32_t {
@@ -453,7 +476,14 @@ bool DrawCoreCtx::prepare_ubos() {
     use_tess_gs = (use_tess && use_gs);
     uint32_t emit_out_topo     = use_mesh ? pipe->mesh_out_topo : (use_gs ? pipe->gs_out_topo : (use_tess ? pipe->tes_out_topo : 0u));
     gs_verts_per_prim = (emit_out_topo == 5u) ? 1u : ((emit_out_topo == 3u) ? 2u : 3u);
-    gs_extra_v_base = (dev->rast.cap_gs_verts > 1000000u) ? (dev->rast.cap_gs_verts - 900000u) : (dev->rast.cap_gs_verts / 4u);
+    // gs_vert_buf is allocated in SM_VERT_STRIDE_VEC4 (16) vec4 units, while MeshEXT/TES/GS pipelines
+    // commonly emit narrow strides (e.g. 2-3 vec4s for VisBuffer/Z-prepass). Compute stride-aware capacity
+    // clamped to 0x800000 (8,388,608) so smrast_bin.comp's 23-bit ts.idx (& 0x7FFFFFu) + 900K clip reserve
+    // never wraps or overflows gs_vert_buf.
+    const uint32_t gs_buf_stride    = std::max(1u, use_tess_gs ? pipe->tes_out_stride_vec4 : eff_vstride);
+    const uint64_t gs_buf_vec4s     = (uint64_t)dev->rast.cap_gs_verts * (uint64_t)SM_VERT_STRIDE_VEC4;
+    const uint32_t eff_gs_cap_verts = (uint32_t)std::min<uint64_t>(gs_buf_vec4s / gs_buf_stride, 0x800000ULL);
+    gs_extra_v_base = (eff_gs_cap_verts > 1000000u) ? (eff_gs_cap_verts - 900000u) : (eff_gs_cap_verts / 4u);
     tes_vpp = (pipe->tes_out_topo == 5u) ? 1u : ((pipe->tes_out_topo == 3u) ? 2u : 3u);
     tes_max_out_prims = std::min(extra_t_base, gs_extra_v_base / tes_vpp);
     gs_max_out_prims = use_tess_gs ? std::min(extra_t_base, extra_v_base / gs_verts_per_prim)

@@ -578,6 +578,8 @@ VkPipeline VkReplayEngine::resolve_pipe(uint64_t id) {
     Cursor c{rec.payload.data(), rec.payload.size(), 0, true};
     if (rec.op == SMCL_OP_CREATE_COMP_PIPE) {
         if (tap_cfg.asset_mrt_enabled) {
+            std::unique_lock<std::mutex> mlk(pipe_maps_mtx_, std::defer_lock);
+            if (warmup_parallel_) mlk.lock();
             tap_saved_comp_pipes[id] = rec;
         }
         (void)c.u64(); (void)c.u64(); (void)c.u64();
@@ -613,18 +615,21 @@ VkPipeline VkReplayEngine::resolve_pipe(uint64_t id) {
             if (warmup_parallel_) mlk.lock();
             pipes[id] = p; stat_pipes_compiled++; return p;
         }
+        uint64_t fail_n = 0u;
         {
             std::unique_lock<std::mutex> mlk(pipe_maps_mtx_, std::defer_lock);
             if (warmup_parallel_) mlk.lock();
-            stat_pipe_fail++;
+            fail_n = ++stat_pipe_fail;
         }
-        if (stat_pipe_fail <= 10)
+        if (fail_n <= 10u)
             fprintf(stderr, "[replay] WARN: CreateComputePipelines(lazy) failed r=%d id=0x%llx layout=%p mod=%p\n",
                     (int)pr, (unsigned long long)id, (void*)cpci.layout, (void*)cpci.stage.module);
         return VK_NULL_HANDLE;
     }
     // Graphics pipeline (V1 or V2)
     if (tap_cfg.id_pass_enabled || tap_cfg.auto_roi_enabled || tap_cfg.asset_mrt_enabled) {
+        std::unique_lock<std::mutex> mlk(pipe_maps_mtx_, std::defer_lock);
+        if (warmup_parallel_) mlk.lock();
         tap_saved_gfx_pipes[id] = rec;
     }
     PipeMeta pmeta{};
@@ -652,6 +657,8 @@ VkPipeline VkReplayEngine::resolve_pipe(uint64_t id) {
             skey = h0 ^ (h1 * 0x9E3779B97F4A7C15ull);
         }
         if (tap_cfg.enabled) {
+            std::unique_lock<std::mutex> mlk(pipe_maps_mtx_, std::defer_lock);
+            if (warmup_parallel_) mlk.lock();
             if (skey != 0ull) {
                 auto hit = inline_mod_spv_hash.find(skey);
                 if (hit != inline_mod_spv_hash.end()) st_hash = hit->second;
@@ -833,12 +840,13 @@ VkPipeline VkReplayEngine::resolve_pipe(uint64_t id) {
         stat_pipes_compiled++;
         return p;
     }
+    uint64_t gfx_fail_n = 0u;
     {
         std::unique_lock<std::mutex> mlk(pipe_maps_mtx_, std::defer_lock);
         if (warmup_parallel_) mlk.lock();
-        stat_pipe_fail++;
+        gfx_fail_n = ++stat_pipe_fail;
     }
-    if (stat_pipe_fail <= 10)
+    if (gfx_fail_n <= 10u)
         fprintf(stderr, "[replay] WARN: CreateGraphicsPipelines(lazy) failed r=%d id=0x%llx stc=%u mesh=%d layout=%p rp=%p\n",
                 (int)pr, (unsigned long long)id, stc, (int)is_mesh_pipe, (void*)gpci.layout, (void*)gpci.renderPass);
     return VK_NULL_HANDLE;

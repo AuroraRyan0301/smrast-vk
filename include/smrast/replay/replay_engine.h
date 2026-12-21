@@ -1995,8 +1995,16 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     bool harvest_pending_present_readback(uint32_t slot, double* opt_out_mean = nullptr);
     bool flush_all_pending_present_readbacks();
 
+    void shutdown_icd_async_and_save(bool drain_queue) {
+        if (!lib || !dev) return;
+        using PfnIcdShutdown = void (*)(VkDevice, int);
+        auto fn = reinterpret_cast<PfnIcdShutdown>(dlsym(lib, "smrast_icd_shutdown_async_and_save_pcache"));
+        if (fn) fn(dev, drain_queue ? 1 : 0);
+    }
+
     ~VkReplayEngine() {
         tap_writer.stop();
+        shutdown_icd_async_and_save(false);
         if (dev && DestroyQueryPool) {
             bool any_inflight_ts = false;
             for (int l = 0; l < 5 && !any_inflight_ts; ++l) {
