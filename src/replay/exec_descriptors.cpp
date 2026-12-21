@@ -61,6 +61,7 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
             bound_non_uab_ds.erase(dsid);
             uab_slot_write_gen.erase(dsid);
             ds_is_uab[dsid] = (mit != dsl_metas.end() && mit->second.is_uab);
+            ds_is_uab_uwp[dsid] = (mit != dsl_metas.end() && mit->second.is_uab_uwp);
             ds_to_dsl[dsid] = dslid;
             ds_slot_views.erase(dsid);
             if (!compat_ds_cache.empty()) compat_ds_cache.erase(dsid);
@@ -87,12 +88,14 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
 #endif
         scratch_mutated_ds.clear();
         scratch_mutated_uab_prev_ds.clear();
-        const uint32_t cur_uab_gen = static_cast<uint32_t>(replay_frame_seq);
-        const bool track_uab = (!sync_mode && !cur_exec_is_init);
+        const uint32_t cur_uab_gen = cur_exec_is_init ? 1u : static_cast<uint32_t>(replay_frame_seq);
+        const bool track_uab = !sync_mode;
+        bool need_uab_f2_wait_w = false;
         uint64_t last_w_dsid = UINT64_MAX;
         VkDescriptorSet last_w_ds = VK_NULL_HANDLE;
         bool last_w_uab = false;
         bool last_w_is_uab_raw = false;
+        bool last_w_uab_uwp = false;
         const DsBindEpoch* last_w_bound = nullptr;
         bool last_w_added_full = false, last_w_added_prev = false;
         for (uint32_t i = 0; i < wc; ++i) {
@@ -102,6 +105,7 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                 auto dit = dss.find(dsid);
                 last_w_ds = (dit != dss.end()) ? dit->second : VK_NULL_HANDLE;
                 last_w_is_uab_raw = is_ds_uab(dsid);
+                last_w_uab_uwp = last_w_is_uab_raw && is_ds_uab_uwp(dsid);
                 last_w_uab = track_uab && last_w_is_uab_raw;
                 last_w_bound = nullptr;
                 if (!sync_mode && !bound_non_uab_ds.empty()) {
@@ -112,15 +116,41 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
             }
             uint32_t b = c.u32(), ae = c.u32(), dc = c.u32(), dt = c.u32();
             if (last_w_uab && dc > 0u) {
-                if (last_w_bound && !last_w_added_full) {
-                    const bool same_frame_bound = (last_w_bound->cur_frame_seq == replay_frame_seq);
+                if (!cur_exec_is_init && last_w_bound && !last_w_added_full) {
                     static bool uab_prev_only = (getenv("SMRAST_UAB_PREV_ONLY") != nullptr && atoi(getenv("SMRAST_UAB_PREV_ONLY")) != 0);
-                    if (!uab_prev_only && (!same_frame_bound || uab_range_written_this_frame(dsid, b, ae, dc, cur_uab_gen))) {
-                        scratch_mutated_ds.push_back(dsid);
-                        last_w_added_full = true;
-                    } else if (!last_w_added_prev) {
-                        scratch_mutated_uab_prev_ds.push_back(dsid);
-                        last_w_added_prev = true;
+                    if (last_w_uab_uwp && !uab_prev_only) {
+                        const bool out_of_range = (ae > kMaxTrackedUabSlots || dc > kMaxTrackedUabSlots - ae);
+                        uint32_t max_g = 0u;
+                        if (!out_of_range) {
+                            if (const auto* dv = uab_find_gen_vec(dsid, b)) {
+                                const size_t end = std::min<size_t>(dv->size(), (size_t)ae + dc);
+                                for (size_t si = ae; si < end; ++si) {
+                                    const uint32_t g = (*dv)[si];
+                                    if (g > max_g) max_g = g;
+                                }
+                            }
+                        }
+                        const UabWaitKind wk = classify_uab_slot_write_hazard(max_g, cur_uab_gen, out_of_range);
+                        if (wk == UabWaitKind::CurFrame) {
+                            scratch_mutated_ds.push_back(dsid);
+                            last_w_added_full = true;
+                        } else if (wk == UabWaitKind::PrevFrame) {
+                            if (!last_w_added_prev) {
+                                scratch_mutated_uab_prev_ds.push_back(dsid);
+                                last_w_added_prev = true;
+                            }
+                        } else if (wk == UabWaitKind::FrameMinus2) {
+                            need_uab_f2_wait_w = true;
+                        }
+                    } else {
+                        const bool same_frame_bound = (last_w_bound->cur_frame_seq == replay_frame_seq);
+                        if (!uab_prev_only && (!same_frame_bound || uab_range_written_this_frame(dsid, b, ae, dc, cur_uab_gen))) {
+                            scratch_mutated_ds.push_back(dsid);
+                            last_w_added_full = true;
+                        } else if (!last_w_added_prev) {
+                            scratch_mutated_uab_prev_ds.push_back(dsid);
+                            last_w_added_prev = true;
+                        }
                     }
                 }
                 uab_mark_range_written(dsid, b, ae, dc, cur_uab_gen);
@@ -275,6 +305,7 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
         } else {
             if (!scratch_mutated_ds.empty()) resolve_or_rename_ds_hazards(false);
             if (!scratch_mutated_uab_prev_ds.empty()) resolve_ds_hazards(scratch_mutated_uab_prev_ds, /*prev_frame_only=*/true);
+            else if (need_uab_f2_wait_w && scratch_mutated_ds.empty() && replay_frame_seq >= 3ull) wait_frame_epoch_watermark(replay_frame_seq - 2ull);
         }
         if (!scratch_ws.empty()) {
             UpdateDescriptorSets(dev, (uint32_t)scratch_ws.size(), scratch_ws.data(), 0, nullptr);
@@ -309,12 +340,14 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
         scratch_cp_dst_dsids.reserve(cc);
         scratch_mutated_ds.clear();
         scratch_mutated_uab_prev_ds.clear();
-        const uint32_t cur_uab_gen = static_cast<uint32_t>(replay_frame_seq);
-        const bool track_uab = (!sync_mode && !cur_exec_is_init);
+        const uint32_t cur_uab_gen = cur_exec_is_init ? 1u : static_cast<uint32_t>(replay_frame_seq);
+        const bool track_uab = !sync_mode;
+        bool need_uab_f2_wait_cp = false;
         struct CopyDstCache {
             uint64_t id = UINT64_MAX;
             VkDescriptorSet ds = VK_NULL_HANDLE;
             bool is_uab_raw = false;
+            bool is_uab_uwp = false;
             bool is_uab = false;
             const DsBindEpoch* bound = nullptr;
             bool added_full = false;
@@ -363,6 +396,7 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                 dce->id = dst_id;
                 dce->ds = (dst_id == src_id) ? sce->ds : lookup(dss, dst_id);
                 dce->is_uab_raw = (dst_id == src_id) ? sce->is_uab_raw : is_ds_uab(dst_id);
+                dce->is_uab_uwp = dce->is_uab_raw && is_ds_uab_uwp(dst_id);
                 dce->is_uab = track_uab && dce->is_uab_raw;
                 dce->bound = nullptr;
                 if (!sync_mode && !bound_non_uab_ds.empty()) {
@@ -389,21 +423,45 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                     }
                     dv = dce->gen_vec;
                 }
-                if (dce->bound && !dce->added_full) {
-                    const bool same_frame_bound = (dce->bound->cur_frame_seq == replay_frame_seq);
-                    bool written_this_frame = !in_range;
-                    if (!written_this_frame && same_frame_bound && dv) {
-                        const size_t end = std::min<size_t>(dv->size(), (size_t)cp.dstArrayElement + cp.descriptorCount);
-                        for (size_t si = cp.dstArrayElement; si < end; ++si) {
-                            if ((*dv)[si] == cur_uab_gen) { written_this_frame = true; break; }
+                if (!cur_exec_is_init && dce->bound && !dce->added_full) {
+                    if (dce->is_uab_uwp && !uab_prev_only_cp) {
+                        uint32_t max_g = 0u;
+                        if (in_range && dv) {
+                            const size_t end = std::min<size_t>(dv->size(), (size_t)cp.dstArrayElement + cp.descriptorCount);
+                            const uint32_t* dp = dv->data();
+                            for (size_t si = cp.dstArrayElement; si < end; ++si) {
+                                const uint32_t g = dp[si];
+                                if (g > max_g) max_g = g;
+                            }
                         }
-                    }
-                    if (!uab_prev_only_cp && (!same_frame_bound || written_this_frame)) {
-                        push_unique(scratch_mutated_ds, dst_id);
-                        dce->added_full = true;
-                    } else if (!dce->added_prev) {
-                        push_unique(scratch_mutated_uab_prev_ds, dst_id);
-                        dce->added_prev = true;
+                        const UabWaitKind wk = classify_uab_slot_write_hazard(max_g, cur_uab_gen, !in_range);
+                        if (wk == UabWaitKind::CurFrame) {
+                            push_unique(scratch_mutated_ds, dst_id);
+                            dce->added_full = true;
+                        } else if (wk == UabWaitKind::PrevFrame) {
+                            if (!dce->added_prev) {
+                                push_unique(scratch_mutated_uab_prev_ds, dst_id);
+                                dce->added_prev = true;
+                            }
+                        } else if (wk == UabWaitKind::FrameMinus2) {
+                            need_uab_f2_wait_cp = true;
+                        }
+                    } else {
+                        const bool same_frame_bound = (dce->bound->cur_frame_seq == replay_frame_seq);
+                        bool written_this_frame = !in_range;
+                        if (!written_this_frame && same_frame_bound && dv) {
+                            const size_t end = std::min<size_t>(dv->size(), (size_t)cp.dstArrayElement + cp.descriptorCount);
+                            for (size_t si = cp.dstArrayElement; si < end; ++si) {
+                                if ((*dv)[si] == cur_uab_gen) { written_this_frame = true; break; }
+                            }
+                        }
+                        if (!uab_prev_only_cp && (!same_frame_bound || written_this_frame)) {
+                            push_unique(scratch_mutated_ds, dst_id);
+                            dce->added_full = true;
+                        } else if (!dce->added_prev) {
+                            push_unique(scratch_mutated_uab_prev_ds, dst_id);
+                            dce->added_prev = true;
+                        }
                     }
                 }
                 if (sce->is_uab_raw) {
@@ -510,6 +568,8 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
             }
             if (!scratch_mutated_uab_prev_ds.empty()) {
                 resolve_ds_hazards(scratch_mutated_uab_prev_ds, /*prev_frame_only=*/true);
+            } else if (need_uab_f2_wait_cp && scratch_mutated_ds.empty() && replay_frame_seq >= 3ull) {
+                wait_frame_epoch_watermark(replay_frame_seq - 2ull);
             }
         }
         if (!scratch_cps.empty()) {

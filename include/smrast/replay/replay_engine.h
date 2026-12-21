@@ -269,13 +269,19 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     std::unordered_map<uint64_t, uint64_t> mem_full_buf_id; // existing app buffer covering (mid, 0..mem_size) with TRANSFER_DST
     std::unordered_set<uint64_t> mem_alias_failed;
     std::unordered_map<uint64_t, bool> ds_is_uab;
-    // Per-(dsid, binding) same-frame write generation for UAB sets (capped at 4M slots/binding).
+    std::unordered_map<uint64_t, bool> ds_is_uab_uwp; // UAB + VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT
+    // Per-(dsid, binding) frame write generation for UAB sets (capped at 4M slots/binding).
     static constexpr uint32_t kMaxTrackedUabSlots = 4u << 20;
     std::unordered_map<uint64_t, std::unordered_map<uint32_t, std::vector<uint32_t>>> uab_slot_write_gen;
     std::vector<uint64_t> scratch_mutated_uab_prev_ds;
+    FrameEpochWatermark frame_watermarks[16]{};
     bool is_ds_uab(uint64_t dsid) const noexcept {
         auto it = ds_is_uab.find(dsid);
         return it != ds_is_uab.end() && it->second;
+    }
+    bool is_ds_uab_uwp(uint64_t dsid) const noexcept {
+        auto it = ds_is_uab_uwp.find(dsid);
+        return it != ds_is_uab_uwp.end() && it->second;
     }
     bool uab_range_written_this_frame(uint64_t dsid, uint32_t binding, uint32_t ae, uint32_t cnt, uint32_t gen) const noexcept {
         if (cnt == 0u) return false;
@@ -392,6 +398,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     }
 
     void resolve_ds_hazards(const std::vector<uint64_t>& mutated_ds, bool prev_frame_only = false);
+    void wait_frame_epoch_watermark(uint64_t target_frame_seq);
     void resolve_or_rename_ds_hazards(bool is_copy);
     struct CoalescedMqSub {
         std::vector<VkSemaphoreSubmitInfo> w_infos;
@@ -497,6 +504,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     std::vector<VkDescriptorPool> dp_uab_list;
     struct DslMeta {
         bool is_uab = false;
+        bool is_uab_uwp = false;
         bool is_host_only = false;
         bool has_mutable = false;
         bool has_var_cnt = false;

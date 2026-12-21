@@ -648,6 +648,14 @@ void VkReplayEngine::retire_slot(size_t s) {
 }
 
 void VkReplayEngine::begin_frame() {
+    {
+        auto& wm = frame_watermarks[replay_frame_seq & 15u];
+        wm.frame_seq = replay_frame_seq;
+        wm.single_q_seq = global_submit_seq;
+        wm.mq_lane_val[0] = lane_done_val[0];
+        wm.mq_lane_val[1] = lane_done_val[1];
+        wm.mq_lane_val[2] = lane_done_val[2];
+    }
     replay_frame_seq++;
     if (static_cast<uint32_t>(replay_frame_seq) == 0u) {
         uab_slot_write_gen.clear();
@@ -882,7 +890,7 @@ void VkReplayEngine::resolve_ds_hazards(const std::vector<uint64_t>& mutated_ds,
                 bound_non_uab_ds.erase(it);
                 continue;
             }
-            accumulate_ds_hazard(it->second, live_ds, retired_submit_seq, lane_completed_val, plan, prev_frame_only);
+            accumulate_ds_hazard(it->second, live_ds, retired_submit_seq, lane_completed_val, plan, prev_frame_only, replay_frame_seq);
         }
         return plan;
     };
@@ -990,6 +998,50 @@ void VkReplayEngine::resolve_ds_hazards(const std::vector<uint64_t>& mutated_ds,
         drain_all_gpu(DrainReason::DsHazard);
     } else if (all_waits_ok && !device_lost) {
         clear_retired();
+    }
+}
+
+void VkReplayEngine::wait_frame_epoch_watermark(uint64_t target_frame_seq) {
+    if (sync_mode || target_frame_seq == 0ull || device_lost) return;
+    const auto& wm = frame_watermarks[target_frame_seq & 15u];
+    if (wm.frame_seq != target_frame_seq) return;
+    DsHazardPlan plan{};
+    accumulate_watermark_hazard(wm, retired_submit_seq, lane_completed_val, plan);
+    if (!plan.any_wait()) return;
+    if (seen_mq) {
+        for (uint8_t l = 0u; l < 3u; ++l) {
+            if (plan.req_mq_lane_val[l] > lane_completed_val[l]) reap_mq_slot(l);
+        }
+        plan = DsHazardPlan{};
+        accumulate_watermark_hazard(wm, retired_submit_seq, lane_completed_val, plan);
+        if (!plan.any_wait()) return;
+        if (coal_active) flush_coalesced_mq();
+        for (uint8_t l = 0u; l < 3u; ++l) {
+            const uint64_t req = plan.req_mq_lane_val[l];
+            if (req <= lane_completed_val[l]) continue;
+            if (lane_done_sem[l] && WaitSemaphores && req <= lane_done_val[l] && req <= lane_resolved_val(l) && !device_lost) {
+                auto wt0 = std::chrono::steady_clock::now();
+                VkResult wr = wait_timeline_sem_bounded(WaitSemaphores, dev, lane_done_sem[l], req,
+                                                        sync_faulted, device_lost, stat_submit_fail,
+                                                        "wait_frame_epoch_watermark lane_done_sem");
+                prof_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wt0).count();
+                if (wr == VK_SUCCESS) {
+                    if (req > lane_completed_val[l]) lane_completed_val[l] = req;
+                    reap_mq_slot(l);
+                }
+            }
+        }
+    }
+    if (plan.req_single_q_seq > retired_submit_seq && plan.req_single_q_seq <= global_submit_seq) {
+        size_t best_slot = NUM_SLOTS;
+        uint64_t best_seq = UINT64_MAX;
+        for (size_t sl_i = 0; sl_i < NUM_SLOTS; ++sl_i) {
+            if (slots[sl_i].in_flight && slots[sl_i].submit_seq >= plan.req_single_q_seq && slots[sl_i].submit_seq < best_seq) {
+                best_seq = slots[sl_i].submit_seq;
+                best_slot = sl_i;
+            }
+        }
+        if (best_slot < NUM_SLOTS) retire_slot(best_slot);
     }
 }
 
