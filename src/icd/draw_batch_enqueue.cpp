@@ -773,13 +773,6 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
                              (!(!is_indirect && total_tris >= 512u) || m4_blend_pool_ok) &&
                              (kEnableNaniteIndBlend || !(eff_dtest && (is_indirect || total_tris >= 32u)) || dw_m4_blend_ok || (m4_blend_pool_ok && !eff_dwrite)) &&
                              pipe->fs_comp_pipe != VK_NULL_HANDLE && !dev->rast.hiz_update_ds.empty() && b_max_mats >= 2u;
-        // K2: Coalesce read-only-depth non-blended discard/stencil draws into strict-order Mode-4 N.M4Runs
-        // (eliminates per-material MegaBatch flushes & double FS evaluation on RO-depth alpha-test/stencil draws).
-        const bool ro_m4_pool_ok = kEnableNaniteBlend && !scb->layered_stack_in_draw && (pass_msaa == 1u || m4_blend_pool_ok) && pers_mega &&
-                                   !any_blend && !batchable_blend && !eff_dwrite &&
-                                   (pipe->fs_has_discard || eff_stest) &&
-                                   !eff_no_fs && !pipe->logic_op_enable && m4_blend_pool_ok &&
-                                   pipe->fs_comp_pipe != VK_NULL_HANDLE && !dev->rast.hiz_update_ds.empty() && b_max_mats >= 2u;
         uint32_t ro_rt_mask = 0u;
         uint32_t ro_wm_sig = 0u;
         for (uint32_t r = 0; r < num_col && r < 8u; ++r) {
@@ -788,6 +781,30 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
                 ro_wm_sig  |= ((pipe->color_write_mask[r] & 0xFu) << (r * 4u));
             }
         }
+        const uint64_t vis_cap_px_enq = S.vis_cap_px ? S.vis_cap_px : ((uint64_t)S.cur_w * (uint64_t)S.cur_h);
+        const uint32_t b_max_m5_mats = (b_num_tiles > 0u && S.cap_active_tiles > b_num_tiles)
+                                       ? std::min<uint32_t>(SM_NANITE_MAX_MATS, ((S.cap_active_tiles / b_num_tiles) - 1u) / 2u) : 0u;
+        // K2b: Concurrent Multi-FS Mode-5 RO-depth pool for non-SE, non-blended alpha-tested draws:
+        //   All M sliced alpha-test Mode-5 dispatches run barrier-free concurrently via atomicMin(vis_px, ~tri_id),
+        //   then all M full PBR FS dispatches run barrier-free concurrently shading only the winning pixel!
+        const bool ro_m5_pool_ok = sm_mode5_enabled() && kEnableNaniteBlend && !scb->layered_stack_in_draw &&
+                                   pass_msaa == 1u && pers_mega && !any_blend && !batchable_blend &&
+                                   !eff_dwrite && depth_ordered_op && !equal_prepass_op &&
+                                   pipe->fs_has_discard && pipe->fs_mode5_atest_ok &&
+                                   !pipe->fs_writes_depth && !pipe->fs_sem.has_side_effects() &&
+                                   !eff_no_fs && !pipe->logic_op_enable && any_col_rt && ro_wm_sig != 0u &&
+                                   !occ_active && sm_stn_ro_depth_ok(eff_stest, stn_fc_packed, stn_bc_packed) &&
+                                   dev->has_bda && S.tile_count_bda != 0ULL && S.tile_bins_bda != 0ULL &&
+                                   ((uint64_t)W * (uint64_t)H <= vis_cap_px_enq) &&
+                                   (extra_t_base + 390000u <= 0x00FFFFFFu) &&
+                                   pipe->fs_comp_pipe != VK_NULL_HANDLE && !dev->rast.hiz_update_ds.empty() && b_max_m5_mats >= 2u;
+        // K2: Fallback strict-order Mode-4 N.M4Runs pool for RO-depth stencil/discard draws ineligible for Mode-5
+        const bool ro_m4_pool_ok = !ro_m5_pool_ok && kEnableNaniteBlend && !scb->layered_stack_in_draw &&
+                                   (pass_msaa == 1u || m4_blend_pool_ok) && pers_mega &&
+                                   !any_blend && !batchable_blend && !eff_dwrite &&
+                                   (pipe->fs_has_discard || eff_stest) &&
+                                   !eff_no_fs && !pipe->logic_op_enable && m4_blend_pool_ok &&
+                                   pipe->fs_comp_pipe != VK_NULL_HANDLE && !dev->rast.hiz_update_ds.empty() && b_max_mats >= 2u;
         bool ro_dop_ok = (!eff_dtest || dep_img == nullptr || depth_ordered_op ||
                           eff_dop == VK_COMPARE_OP_ALWAYS || eff_dop == VK_COMPARE_OP_EQUAL);
         bool ro_painter_pool_ok = kEnableRoPainter && kEnableNaniteBlend && !scb->layered_stack_in_draw && pass_msaa == 1u && pers_mega && !any_blend && !batchable_blend &&
@@ -867,18 +884,20 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
                     if (is_new_bk) scb->wave_rp_disc_mats++;
                 }
             }
-        } else if (blend_pool_ok || ro_m4_pool_ok || ro_painter_pool_ok) {
+        } else if (blend_pool_ok || ro_m5_pool_ok || ro_m4_pool_ok || ro_painter_pool_ok) {
             if (scb->batch.active || !scb->rp_buckets.empty()) sm_flush_draw_batch(scb, false);
             constexpr uint32_t kFineMask = SM_RFLAG_FINE_KEY_MASK;
             uint64_t bkey = 1469598103934665603ULL;
             auto bmix = [&](uint64_t v) { bkey ^= v; bkey *= 1099511628211ULL; };
             // For strict-order Mode 4 runs (blend_pool_ok / ro_m4_pool_ok), each material/run has its own FS pipe, depth/stencil state & UBO!
-            // Only ro_painter (single highest-tid winner per pixel) requires matching RT/write-mask signatures!
+            // Only ro_painter / ro_m5 (single highest-tid winner per pixel) require matching RT/write-mask signatures!
             const bool use_m4_pool = blend_pool_ok || ro_m4_pool_ok;
             const bool m4_hetero_ok = use_m4_pool && m4_blend_pool_ok;
+            const uint32_t eff_b_max_mats = ro_m5_pool_ok ? b_max_m5_mats : b_max_mats;
             bmix((uint64_t)use_m4_pool |
+                 ((uint64_t)ro_m5_pool_ok << 6) |
                  ((uint64_t)m4_hetero_ok << 3) |
-                 (m4_hetero_ok ? 0ULL : (((uint64_t)eff_dwrite << 1) | ((uint64_t)eff_stest << 2))) |
+                 (m4_hetero_ok ? 0ULL : (((uint64_t)eff_dwrite << 1) | ((uint64_t)eff_stest << 2) | ((uint64_t)stn_writes << 7))) |
                  ((uint64_t)pass_msaa << 4) |
                  ((uint64_t)num_col << 24) |
                  (use_m4_pool ? 0ULL : (((uint64_t)ro_rt_mask << 8) | ((uint64_t)ro_wm_sig << 32))));
@@ -897,7 +916,7 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
                 if (eff_stest) {
                     bmix(stn_fc_packed);
                     bmix(stn_bc_packed);
-                    bmix(stn_rf_packed);
+                    if (!ro_m5_pool_ok) bmix(stn_rf_packed);
                 }
                 if (eff_db_en) {
                     uint32_t mb0 = 0, mb1 = 0; memcpy(&mb0, &eff_min_db, 4); memcpy(&mb1, &eff_max_db, 4);
@@ -914,12 +933,12 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
                 }
             }
             bool will_ind = scb->blend_any_ind || is_indirect;
-            const uint32_t b_max_runs = std::min<uint32_t>(64u, b_max_mats);
+            const uint32_t b_max_runs = std::min<uint32_t>(64u, eff_b_max_mats);
             const bool would_new_run = scb->blend_order.empty() || mi < 0 || scb->blend_order.back().first != (uint16_t)mi;
             bool need_bflush = !scb->blend_mats.empty() && (
                 scb->blend_pool_key != bkey ||
                 scb->blend_order.size() >= sm_max_coalesced_draws(will_ind, max_k) ||
-                (mi < 0 && scb->blend_mats.size() >= b_max_mats) ||
+                (mi < 0 && scb->blend_mats.size() >= eff_b_max_mats) ||
                 (use_m4_pool && would_new_run && scb->blend_run_count >= b_max_runs) ||
                 (!will_ind && (scb->blend_accum_verts + total_verts > std::min(extra_v_base, 2800000u) ||
                                scb->blend_accum_tris  + total_tris  > std::min(extra_t_base, 1200000u))));
