@@ -833,6 +833,11 @@ void FragLowerCtx::emit_header() {
     }
 
     if (is_fused_vsfs) {
+        if (fused_shared_push) {
+            ss << "layout(push_constant, std430) uniform SmFusedPushBlock {\n"
+               << "    layout(offset = " << fused_push_base_off << ") uint d[" << fused_push_words << "];\n"
+               << "} sm_fpc;\n\n";
+        }
         ss << "vec4 sm_gl_Position;\n"
            << "int  sm_vidx;\n"
            << "int  sm_iidx;\n"
@@ -892,6 +897,7 @@ void FragLowerCtx::emit_header() {
                 }
             }
         }
+        if (fused_shared_push) ss << vs_push_init_code;
         ss << "    sm_user_vs_main();\n"
            << "    uint base_slot = gid * " << fused_stride << "u;\n"
            << "    sm_qv_smem[base_slot] = sm_gl_Position;\n";

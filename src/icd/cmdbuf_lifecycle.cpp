@@ -223,6 +223,7 @@ void SmCommandBuffer::reset_recording_state() {
     blend_pool_key = 0;
     blend_accum_verts = 0;
     blend_accum_tris = 0;
+    blend_run_count = 0;
     blend_any_ind = false;
     light_batch.reset();
     occ_batch.active = false;

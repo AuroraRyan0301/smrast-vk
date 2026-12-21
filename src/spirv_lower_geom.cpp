@@ -83,7 +83,7 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
     // v1.3 Cross-Push-Constant & Dynamic-UBO + v1.9 Bindless/BDA UBO Persistent Mega-VS Lowering!
     std::string push_init_code, dyn_ubo_init_code, vs_bda_ubo_init_code;
     std::string vs_push_inst_name;
-    bool batched_push = rewrite_block_to_ssbo_unpack(
+    bool batched_push = (push_blk.byte_size <= 128u) && rewrite_block_to_ssbo_unpack(
         body, push_blk, true, "SmVsBatchPushStruct", "sm_bp_raw",
         "sm_cur_mat_slot * 32u", push_init_code, "", &vs_push_inst_name);
     bool use_vs_nonuniform_ext = false;

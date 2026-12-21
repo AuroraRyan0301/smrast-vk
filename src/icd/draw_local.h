@@ -17,6 +17,10 @@ static inline bool stn_can_write(const VkStencilOpState& s) {
            (s.failOp != VK_STENCIL_OP_KEEP || s.passOp != VK_STENCIL_OP_KEEP || s.depthFailOp != VK_STENCIL_OP_KEEP);
 }
 
+
+bool sm_stn_ro_depth_ok(bool eff_stest, uint32_t front_cfg, uint32_t back_cfg);
+bool sm_mode5_enabled();
+
 namespace smrast::icd {
 
 struct DrawCoreCtx {

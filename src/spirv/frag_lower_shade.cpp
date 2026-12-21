@@ -503,7 +503,7 @@ void FragLowerCtx::emit_shade_body(const char* eff_tri_expr, bool is_quad_mode, 
             ss << "        uint sm_draw_id = (ts.idx.w >> 16u) & 0xFFFu;\n";
         }
         if (use_bindless_set) ss << "        sm_bl_mat_base = (sm_fs.batch_push_base + sm_draw_id) * 64u;\n";
-        if (batched_push)     ss << push_init_code;
+        if (batched_push || fused_shared_push) ss << push_init_code;
         if (batched_dyn_ubo)  ss << dyn_ubo_init_code;
         if (use_bindless_bda) ss << bindless_ubo_init_code;
         if (fb_smem) {

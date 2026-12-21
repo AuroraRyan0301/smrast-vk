@@ -857,7 +857,7 @@ bool decompile_spirv(const std::vector<uint32_t>& spv,
         }
     }
 
-    auto reflect_block = [&](const spvc_reflected_resource& r, size_t max_bytes, ReflectedBlock& out) {
+    auto reflect_block = [&](const spvc_reflected_resource& r, size_t max_bytes, size_t max_arr, ReflectedBlock& out) {
         spvc_type bt = spvc_compiler_get_type_handle(comp, r.base_type_id);
         if (!bt) return;
         size_t sz = 0;
@@ -885,7 +885,7 @@ bool decompile_spirv(const std::vector<uint32_t>& spv,
             if (ndims == 1) {
                 if (spvc_type_array_dimension_is_literal(mt, 0) != SPVC_TRUE) { out.batchable = false; break; }
                 bm.array_size = spvc_type_get_array_dimension(mt, 0);
-                if (bm.array_size == 0 || bm.array_size > 32) { out.batchable = false; break; }
+                if (bm.array_size == 0 || bm.array_size > max_arr) { out.batchable = false; break; }
                 bm.array_stride = spvc_compiler_get_decoration(comp, mtid, SpvDecorationArrayStride);
                 uint32_t min_st = is_16 ? 2u : 4u;
                 if (bm.array_stride == 0 || (bm.array_stride % min_st) != 0) { out.batchable = false; break; }
@@ -930,7 +930,7 @@ bool decompile_spirv(const std::vector<uint32_t>& spv,
         const spvc_reflected_resource* plist = nullptr;
         size_t pcnt = 0;
         spvc_resources_get_resource_list_for_type(res, SPVC_RESOURCE_TYPE_PUSH_CONSTANT, &plist, &pcnt);
-        if (pcnt == 1) reflect_block(plist[0], 128, *out_push);
+        if (pcnt == 1) reflect_block(plist[0], 256, 64, *out_push);
     }
     if (out_used_sets || out_bindings) {
         uint32_t um = 0u;
@@ -959,11 +959,20 @@ bool decompile_spirv(const std::vector<uint32_t>& spv,
         const spvc_reflected_resource* ulist = nullptr;
         size_t ucnt = 0;
         spvc_resources_get_resource_list_for_type(res, SPVC_RESOURCE_TYPE_UNIFORM_BUFFER, &ulist, &ucnt);
+        std::unordered_map<uint64_t, uint32_t> ubo_sb_cnt;
+        for (size_t i = 0; i < ucnt; ++i) {
+            uint64_t k = (uint64_t(spvc_compiler_get_decoration(comp, ulist[i].id, SpvDecorationDescriptorSet)) << 32) |
+                         uint64_t(spvc_compiler_get_decoration(comp, ulist[i].id, SpvDecorationBinding));
+            ubo_sb_cnt[k]++;
+        }
         for (size_t i = 0; i < ucnt; ++i) {
             spvc_type ut = spvc_compiler_get_type_handle(comp, ulist[i].type_id);
             if (ut && spvc_type_get_num_array_dimensions(ut) > 0) continue; // skip UBO arrays
             ReflectedBlock ub;
-            reflect_block(ulist[i], 4096, ub);
+            reflect_block(ulist[i], 4096, 32, ub);
+            uint64_t sbk = (uint64_t(spvc_compiler_get_decoration(comp, ulist[i].id, SpvDecorationDescriptorSet)) << 32) |
+                           uint64_t(spvc_compiler_get_decoration(comp, ulist[i].id, SpvDecorationBinding));
+            if (ubo_sb_cnt[sbk] > 1u) ub.batchable = false;
             ub.valid = true;
             ub.set = spvc_compiler_get_decoration(comp, ulist[i].id, SpvDecorationDescriptorSet);
             ub.binding = spvc_compiler_get_decoration(comp, ulist[i].id, SpvDecorationBinding);
@@ -995,7 +1004,7 @@ bool decompile_spirv(const std::vector<uint32_t>& spv,
             }
         }
         if (match_cnt == 1 && match_idx >= 0) {
-            reflect_block(ulist[match_idx], 4096, *out_dyn_ubo);
+            reflect_block(ulist[match_idx], 4096, 32, *out_dyn_ubo);
             out_dyn_ubo->set = matched_desc.set;
             out_dyn_ubo->binding = matched_desc.binding;
             out_dyn_ubo->dyn_slot = matched_desc.dyn_slot;

@@ -373,7 +373,7 @@ void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
             else                 emit_compute_barrier(scb);
         }
         SmXrayGpuScope _xg_is(sub_cb, 7, "  -> M.IdxScan(K=%u)", K);
-        uint32_t scan_wgs = std::clamp<uint32_t>((K + 3u) / 4u, 1u, max_pers_wgs);
+        uint32_t scan_wgs = std::clamp<uint32_t>(K, 1u, max_pers_wgs);
         SmIdxScanPC spc = { 1u, meta_base, K, scan_wgs, B.extra_v_base, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
         dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.idx_scan_pipe);
         dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.idx_scan_pl, 0, 1, &S.idx_scan_ds, 0, nullptr);
@@ -798,6 +798,9 @@ void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
             dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, pers_dh ? pers_tile_ind_off : 32u);
         }
         if (B.dep_img) B.dep_img->hiz_has_occluders = true;
+    } else if (!fused_dep_hiz_done && B.eff_dwrite && B.dep_img) {
+        B.dep_img->hiz_valid = false;
+        B.dep_img->hiz_has_occluders = false;
     }
     sm_cb_mark_comp(scb);
     scb->comp_state_dirty = true;

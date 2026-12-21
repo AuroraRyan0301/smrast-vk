@@ -120,27 +120,31 @@ bool FragLowerCtx::prepare() {
 
     // v1.8 1-Dispatch Fused VS+FS Quad: decompile & validate VS with guaranteed 0 symbol/binding collisions!
     fused_stride = fs_req_stride;
+    ReflectedBlock vs_push_blk{};
+    bool want_fused_shared_push = false;
     if (is_fused_vsfs) {
         if (reads_clip_dist || reads_cull_dist || hints.alpha_to_one || hints.has_discard_rects ||
             hints.has_adv_blend || hints.has_wave_a2_m4 || hints.has_vrs) return false;
         if (fs_bi.uses_bary_coord || fs_bi.uses_fully_covered ||
             fs_bi.uses_shading_rate || fs_bi.uses_invocation_interlock) return false;
+        if (sm_analyze_fragment_spirv(eff_in_spv).has_side_effects()) return false;
         if (!sm_spirv_vs_fused_quad_safe(*fused_vs->vs_spv)) return false;
         for (const auto& io : inputs)  if (io.basetype == SPVC_BASETYPE_STRUCT || io.is_pervertex) return false;
         for (const auto& io : outputs) if (io.basetype == SPVC_BASETYPE_STRUCT) return false;
         std::string vs_glsl;
         std::vector<uint64_t> vs_bindings;
         if (!decompile_spirv(*fused_vs->vs_spv, vs_glsl, vs_inputs, vs_outputs, err,
-                             nullptr, nullptr, nullptr, nullptr, nullptr, &vs_bindings, "smv_")) return false;
+                             nullptr, &vs_push_blk, nullptr, nullptr, nullptr, &vs_bindings, "smv_")) return false;
         for (const auto& io : vs_inputs)  if (io.basetype == SPVC_BASETYPE_STRUCT || io.array_size > 0u) return false;
         for (const auto& io : vs_outputs) if (io.basetype == SPVC_BASETYPE_STRUCT) return false;
-        // Reject overlapping push constants or overlapping (set, binding) between VS and FS
+        // Both VS (sm_spirv_vs_fused_quad_safe) and FS (!has_side_effects) are guaranteed read-only,
+        // and VS identifiers are smv_-prefixed, so shared read-only (set, binding) declarations are valid in Vulkan.
+        // When both VS and FS use push constants, merge them into one std430 uint[] push_constant block.
         const SmSpirvBuiltins fused_vs_bi = sm_spirv_reflect_builtins(*fused_vs->vs_spv);
-        if (fs_bi.uses_push_constant && fused_vs_bi.uses_push_constant) return false;
-        for (uint64_t vb : vs_bindings) {
-            for (uint64_t fb : fs_bindings) {
-                if (vb == fb) return false;
-            }
+        if (fs_bi.uses_push_constant && fused_vs_bi.uses_push_constant) {
+            if (!push_blk.batchable || !vs_push_blk.batchable ||
+                push_blk.members.empty() || vs_push_blk.members.empty()) return false;
+            want_fused_shared_push = true;
         }
         vs_body = strip_version_and_stage_io(vs_glsl, vs_user_exts);
         if (fused_vs_bi.uses_point_size ||
@@ -250,7 +254,34 @@ bool FragLowerCtx::prepare() {
     body = smrast::spirv::glsl::replace_void_main(body, "sm_user_fs_main");
 
     // v0.8/v1.3 Per-Draw Push-Constant, Dynamic-UBO, and Cross-Material Bindless + BDA Lowering!
-    allow_bpush = !is_fused_vsfs && (!is_ded_mode || m5_in->pinned_batched_push);
+    if (want_fused_shared_push) {
+        auto block_bounds = [](const ReflectedBlock& b, uint32_t& lo, uint32_t& hi) {
+            for (const auto& bm : b.members) {
+                uint32_t esz = (bm.basetype == SPVC_BASETYPE_UINT16 || bm.basetype == SPVC_BASETYPE_INT16)
+                             ? (2u * bm.vecsize) : (4u * bm.vecsize);
+                uint32_t item = (bm.cols > 1u) ? ((bm.cols - 1u) * bm.matrix_stride + esz) : esz;
+                uint32_t mend = bm.offset + ((bm.array_size > 0u) ? ((bm.array_size - 1u) * bm.array_stride) : 0u) + item;
+                lo = std::min<uint32_t>(lo, bm.offset & ~3u);
+                hi = std::max<uint32_t>(hi, (mend + 3u) & ~3u);
+            }
+        };
+        uint32_t pc_lo = UINT32_MAX, pc_hi = 0u;
+        block_bounds(vs_push_blk, pc_lo, pc_hi);
+        block_bounds(push_blk, pc_lo, pc_hi);
+        if (pc_hi <= pc_lo || pc_hi > 256u) return false;
+        ReflectedBlock vs_pb_adj = vs_push_blk;
+        for (auto& bm : vs_pb_adj.members) bm.offset -= pc_lo;
+        ReflectedBlock fs_pb_adj = push_blk;
+        for (auto& bm : fs_pb_adj.members) bm.offset -= pc_lo;
+        if (!rewrite_block_to_ssbo_unpack(vs_body, vs_pb_adj, true, "SmFusedVsPushStruct", "sm_fpc.d",
+                                          "0u", vs_push_init_code)) return false;
+        if (!rewrite_block_to_ssbo_unpack(body, fs_pb_adj, true, "SmFusedFsPushStruct", "sm_fpc.d",
+                                          "0u", push_init_code)) return false;
+        fused_shared_push = true;
+        fused_push_base_off = pc_lo;
+        fused_push_words = (pc_hi - pc_lo) >> 2u;
+    }
+    allow_bpush = !is_fused_vsfs && (push_blk.byte_size <= 128u) && (!is_ded_mode || m5_in->pinned_batched_push);
     batched_push = allow_bpush ? rewrite_block_to_ssbo_unpack(
         body, push_blk, true, "SmBatchPushStruct", "sm_bp_raw",
         "(sm_fs.batch_push_base + sm_draw_id) * 32u", push_init_code, "", &push_inst_name) : false;

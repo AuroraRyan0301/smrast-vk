@@ -575,6 +575,7 @@ struct SmCommandBuffer {
     uint64_t blend_pool_key = 0;
     uint32_t blend_accum_verts = 0;
     uint32_t blend_accum_tris = 0;
+    uint32_t blend_run_count = 0;
     bool     blend_any_ind = false;
 
     // v2.0 Strike 5.8: Out-of-line per-CB batch pools (shrinks SmBatchedDraw ~1,152B -> ~576B, 0 touch on depth-only draws!)

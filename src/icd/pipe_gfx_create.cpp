@@ -121,7 +121,7 @@ static bool sm_compile_gfx_fs_stage(SmDevice* dev, SmPipeline* sp, SmPendingGfxC
     SmFsBindlessMeta bl_meta{};
     bool want_bindless = (dev->rast.has_bindless && dev->has_bda && dev->pd->profile.enable_bindless &&
                           !sp->layout->uses_desc_buf &&
-                          sp->layout->sm_set_index < 15u && !sp->fs_sem.has_side_effects());
+                          sp->layout->sm_set_index < 15u);
     P.fs_hints.enable_tbuf = (want_bindless && dev->rast.has_bindless_tbuf && true);
     if (sp->vs_writes_prim_vrs) {
         P.fs_hints.has_vrs = true;
