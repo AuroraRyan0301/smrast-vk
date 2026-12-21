@@ -71,7 +71,7 @@ void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmDrawBatc
     const bool is_blend_peel = B0.is_blend_peel && (order != nullptr);
     const bool is_ro_painter = (!B0.is_blend_peel && order != nullptr);
     const bool is_discard = !is_blend_peel && !is_ro_painter && B0.fs_has_discard;
-    static const bool kNoEqualKdp1N = (sm_config().no_equal_kdp1);
+    static const bool kNoEqualKdp1N = (false);
     const uint32_t fine_dop = sm_rflag_depth_op(B0.fine_rflags);
     const bool equal_disc_1lay = (!kNoEqualKdp1N && is_discard && !B0.eff_dwrite &&
                                   ((B0.fine_rflags & SM_RFLAG_DEPTH_TEST) != 0u) && fine_dop == 2u);
@@ -716,7 +716,7 @@ void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmDrawBatc
             bool m4_presort_ok = false;
             {
                 SmXrayGpuScope _xg_cls(sub_cb, 7, "  -> N.M4BinCls(R=%u)", eff_M);
-                static const bool kNoM4Presort = (sm_config().no_m4_presort);
+                static const bool kNoM4Presort = (false);
                 uint32_t m4_cls_f2 = kNoM4Presort ? 0u : 8192u;
                 m4_presort_ok = sm_hopper_try_m5_bin_cls(scb, S.tri_setup_bda, S.tile_count_bda, S.tile_bins_bda,
                                                          S.active_tiles_bda, S.ind_disp_bda,
@@ -930,7 +930,7 @@ void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmDrawBatc
 
         if (use_m5_multi) {
             // Synchronous Multi-FS Mode 5 (1 Mega-Bin -> M5BinCls -> M Mode-5 -> optional M5VisCls + N.FS -> Hi-Z/Clear)
-            const bool m5_split_tiles = (!m5_vis_nan && !sm_config().no_m5_split &&
+            const bool m5_split_tiles = (!m5_vis_nan && true &&
                                          ((uint64_t)num_tiles * (1ULL + 2ULL * (uint64_t)M) <= (uint64_t)S.cap_active_tiles));
             {
                 SmXrayGpuScope _xg_m5c(sub_cb, 7, "  -> N.M5BinCls(M=%u)", M);

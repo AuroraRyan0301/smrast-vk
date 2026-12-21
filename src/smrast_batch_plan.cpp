@@ -72,7 +72,7 @@ SmBatchPlanDecision sm_plan_one_batch(const SmBatchPlanInput& in, const SmConfig
     out.batch_compact_stn = out.batch_early_stn && ((in.stn_flags & 2u) != 0u) && !in.fs_has_discard &&
                             ((uint64_t)2u * (uint64_t)in.tx * (uint64_t)in.ty <= (uint64_t)in.cap_active_tiles);
 
-    out.equal_disc_1lay = (!cfg.no_equal_kdp1 && !in.eff_dwrite &&
+    out.equal_disc_1lay = (true && !in.eff_dwrite &&
                            sm_rflag_has_depth_test(in.fine_rflags) &&
                            sm_dop_is_equal(out.fine_dop));
 

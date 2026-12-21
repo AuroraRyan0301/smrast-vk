@@ -554,7 +554,7 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
                 } else {
                     // v2.0 Strike 5.8: Multi-FS Commutative-Additive DeferredLightBatch!
                     // Only append new mat_id (= L.fs_mats.size()) so pairs have strictly non-decreasing mat_id!
-                    static const bool kNoMultiFsLight = (sm_config().no_multifs_light);
+                    static const bool kNoMultiFsLight = (false);
                     if (!kNoMultiFsLight && L.fs_mats.size() < SmCommandBuffer::SM_LIGHT_MAX_MATS &&
                         pipe_blend_additive_comm(L.fs_mats[0].fs_owner_pipe) &&
                         pipe_blend_additive_comm(pipe)) {
@@ -744,9 +744,9 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
 
         // v1.4 Render-Pass Multi-Bucket Opaque-First / Discard-Second Coalescing Pool + Nanite Multi-FS
         //   AND Strict-Order Multi-FS BlendPeel Pool (coalesces heterogeneous blended decals/UI in exact API order!)
-        static const bool kEnableRpReorder   = (!sm_config().no_rp_reorder);
-        static const bool kEnableNaniteBlend = (!sm_config().no_nanite_blend);
-        static const bool kEnableRoPainter   = (!sm_config().no_ro_painter);
+        static const bool kEnableRpReorder   = (true);
+        static const bool kEnableNaniteBlend = (true);
+        static const bool kEnableRoPainter   = (true);
         bool stn_writes = eff_stest && dep_img && dep_img->has_stencil && (stn_can_write(eff_sf) || stn_can_write(eff_sb));
         bool stn_reorder_ok = !eff_stest || !stn_writes ||
                               (stencil_batch_ok && eff_sf.compareOp == VK_COMPARE_OP_ALWAYS && eff_sb.compareOp == VK_COMPARE_OP_ALWAYS);
@@ -755,7 +755,7 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
         const uint32_t b_num_tiles = tx * ty;
         const uint32_t b_max_mats = (b_num_tiles > 0u && S.cap_active_tiles > b_num_tiles)
                                     ? std::min<uint32_t>(SM_NANITE_MAX_MATS, (S.cap_active_tiles / b_num_tiles) - 1u) : 0u;
-        static const bool kEnableNaniteIndBlend = (sm_config().nanite_ind_blend);
+        static const bool kEnableNaniteIndBlend = (false);
         const bool m4_blend_pool_ok = (dev->has_bda && pipe->fs_fused_blend_ok && !pipe->fs_writes_depth &&
                                        !pipe->fs_sem.has_side_effects());
         const bool dw_m4_blend_ok = (eff_dtest && eff_dwrite && m4_blend_pool_ok);

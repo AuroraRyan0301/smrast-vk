@@ -275,7 +275,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdDispatch(VkCommandBuffer cb, uint32_t x, uint32
     }
     // Wave 3D-3: Track AppCS image/SSBO footprint in RG hazard tracker instead of poisoning cb_comp_img_unknown!
     {
-        static const bool kNoRgBarElideCs = (sm_config().no_rg_barrier_elide);
+        static const bool kNoRgBarElideCs = (false);
         bool cs_rg_ok = (!kNoRgBarElideCs && !scb->cond_render_active && !scb->barriers.comp_img_unknown);
         bool cs_wr_ssbo = (scb->cur_comp_pipe && scb->cur_comp_pipe->bda_write_mode != 0u);
         SmImage* cs_wr_imgs[16];

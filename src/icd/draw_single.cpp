@@ -66,7 +66,7 @@ void DrawCoreCtx::execute_single_draw() {
     }
     if (vsfs_quad_fused) {
         // Wave 3B-2/3F: Render-Graph per-image & exact-VB hazard check -> elides redundant barriers across multi-RT & VB-backed Draw(fq=2) passes!
-        static const bool kNoRgBarElide = (sm_config().no_rg_barrier_elide);
+        static const bool kNoRgBarElide = (false);
         SmImage* rg_rd_imgs[32];
         uint32_t rg_rd_cnt = 0u;
         SmImage* rg_wr_imgs[SM_MAX_MRT];

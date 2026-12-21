@@ -1130,6 +1130,6 @@ bool sm_lower_msaa_image_to_1x_ex(std::vector<uint32_t>& spv, bool enable_spatia
 }
 
 bool sm_lower_msaa_image_to_1x(std::vector<uint32_t>& spv) {
-    return sm_lower_msaa_image_to_1x_ex(spv, !sm_config().no_msaa4);
+    return sm_lower_msaa_image_to_1x_ex(spv, true);
 }
 

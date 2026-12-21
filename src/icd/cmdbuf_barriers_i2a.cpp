@@ -242,7 +242,7 @@ void sm_begin_pass_clear_mrt(SmCommandBuffer* scb, SmImage* col_imgs[SM_MAX_MRT]
     }
     // Wave 3D-3 / 3H-6: Prefer Pure-Compute Hopper TMA Clear BEFORE CmdFillBuffer -> 0 TRANSFER barriers & RG-tracked disjoint Clear/Quad overlap!
     if (can_tma_fast) {
-        static const bool kNoRgBarElideClr = (sm_config().no_rg_barrier_elide);
+        static const bool kNoRgBarElideClr = (false);
         bool clr_xfer_haz = scb->barriers.xfer_for(smrast::icd::kStageCompute) && scb->barriers.xfer_img_dirty;
         bool need_clr_bar = (kNoRgBarElideClr || !clr_rg_ok || clr_xfer_haz || scb->barriers.comp_img_unknown);
         if (!need_clr_bar && scb->barriers.comp_for(smrast::icd::kStageCompute)) {

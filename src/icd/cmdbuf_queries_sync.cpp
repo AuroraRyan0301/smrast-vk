@@ -683,7 +683,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdEndQuery(VkCommandBuffer cb, VkQueryPool qp, ui
 VKAPI_ATTR void VKAPI_CALL sm_CmdWriteTimestamp(VkCommandBuffer cb, VkPipelineStageFlagBits stage, VkQueryPool qp, uint32_t query) {
     if (!qp) return;
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
-    static const bool kStrictTsFlush = sm_config().strict_ts_flush;
+    static const bool kStrictTsFlush = false;
     if (kStrictTsFlush) {
         if (scb->rp_buckets_deferred) sm_flush_draw_batch(scb);
         if (!scb->wave_rt_jobs.empty()) sm_wave_flush_all(scb, 0u);
@@ -696,7 +696,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdWriteTimestamp(VkCommandBuffer cb, VkPipelineSt
 VKAPI_ATTR void VKAPI_CALL sm_CmdWriteTimestamp2(VkCommandBuffer cb, VkPipelineStageFlags2 stage, VkQueryPool qp, uint32_t query) {
     if (!qp) return;
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
-    static const bool kStrictTsFlush2 = sm_config().strict_ts_flush;
+    static const bool kStrictTsFlush2 = false;
     if (kStrictTsFlush2) {
         if (scb->rp_buckets_deferred) sm_flush_draw_batch(scb);
         if (!scb->wave_rt_jobs.empty()) sm_wave_flush_all(scb, 0u);

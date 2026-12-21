@@ -71,11 +71,11 @@ static inline void sm_barrier2_flush_pending_syncs(SmCommandBuffer* scb, const V
 static inline bool sm_barrier2_handle_lin_only(SmCommandBuffer* scb, const VkDependencyInfo* di,
                                                bool lin_has_src_write, bool lin_dst_xfer, bool lin_dst_host) {
     if (lin_dst_host) return false;
-    static const bool kNoBar2RarOpt = (sm_config().no_bar2_rar_opt);
+    static const bool kNoBar2RarOpt = (false);
     if (!lin_dst_xfer) {
         if (!scb->barriers.comp_for(smrast::icd::kStageCompute) && !scb->barriers.xfer_img_dirty) return true;
         if (!scb->barriers.xfer_img_dirty) {
-            static const bool kNoRgBarElide2 = (sm_config().no_rg_barrier_elide);
+            static const bool kNoRgBarElide2 = (false);
             if (!kNoRgBarElide2 && !scb->barriers.comp_img_unknown) {
                 bool any_conflict = false;
                 constexpr VkAccessFlags2 kWriteDst2 =
@@ -188,7 +188,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier2(VkCommandBuffer cb, const VkDe
     }
     sm_barrier2_flush_pending_syncs(scb, di, synced_in_bar, stn_synced_in_bar);
 
-    static const bool kNoBar2RarOpt = (sm_config().no_bar2_rar_opt);
+    static const bool kNoBar2RarOpt = (false);
     constexpr VkAccessFlags2 kAnyWriteAccess2 =
         VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
@@ -774,7 +774,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier(
         constexpr VkPipelineStageFlags kDstXferStage =
             VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
         const bool is_war_xfer_stage = ((srcS & kSrcFsStage) != 0u && (dstS & kDstXferStage) != 0u);
-        static const bool kNoLazyBarWave1 = (sm_config().no_lazy_bar_wave);
+        static const bool kNoLazyBarWave1 = (false);
         const bool any_ovf_imgs1 = scb->dev->any_ds_imgs_overflow.load(std::memory_order_relaxed);
         for (uint32_t i = 0; i < ibc; ++i) {
             auto* si = from_h<SmImage>(ibs[i].image);
@@ -1000,7 +1000,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier(
             if (!dst_needs_xfer) {
                 if (!scb->barriers.comp_for(smrast::icd::kStageCompute) && !scb->barriers.xfer_img_dirty) return;
                 if (!scb->barriers.xfer_img_dirty) {
-                    static const bool kNoRgBarElide1 = (sm_config().no_rg_barrier_elide);
+                    static const bool kNoRgBarElide1 = (false);
                     if (!kNoRgBarElide1 && !scb->barriers.comp_img_unknown) {
                         bool any_conflict = false;
                         constexpr VkAccessFlags kWriteDst1 =

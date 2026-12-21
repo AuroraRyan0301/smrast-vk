@@ -483,7 +483,7 @@ uint32_t sm_get_pers_mask(const SmDevice* dev) {
 
 bool sm_idx_reuse_enabled(const SmDevice* dev, uint32_t slot_idx) {
     if (sm_get_raster_path_mode() == SmRasterPathMode::REFERENCE) return false;
-    static const bool kEnabled = (!sm_config().no_idx_reuse);
+    static const bool kEnabled = (true);
     if (!kEnabled || !dev || !dev->has_bda) return false;
     const auto& S = dev->rast.slot(slot_idx);
     return S.idx_scan_inited &&
@@ -690,7 +690,7 @@ int sm_stn_writeonly_mode(bool eff_stest, uint32_t front_cfg, uint32_t back_cfg)
 }
 
 bool sm_mode5_enabled() {
-    static const bool kNoMode5 = (sm_config().no_mode5);
+    static const bool kNoMode5 = (false);
     return !kNoMode5 && sm_get_raster_path_mode() != SmRasterPathMode::REFERENCE;
 }
 

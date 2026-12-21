@@ -645,7 +645,7 @@ void sm_barrier2_flush_deferred_and_waves(SmCommandBuffer* scb, const VkDependen
         constexpr VkPipelineStageFlags2 kDstXferStage2 =
             VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT |
             VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
-        static const bool kNoLazyBarWave2 = (sm_config().no_lazy_bar_wave);
+        static const bool kNoLazyBarWave2 = (false);
         const bool any_ovf_imgs2 = scb->dev->any_ds_imgs_overflow.load(std::memory_order_relaxed);
         for (uint32_t i = 0; i < di->imageMemoryBarrierCount; ++i) {
             const auto& b = di->pImageMemoryBarriers[i];

@@ -27,7 +27,7 @@ void sm_execute_mdi_fast(SmCommandBuffer* scb, SmBuffer* sb, VkDeviceSize offset
         return;
     }
     auto* dev = scb->dev;
-    static const bool kMdiGpuCompact = (!sm_config().no_mdi_compact);
+    static const bool kMdiGpuCompact = (true);
     const uint32_t kMdiCompactMin = sm_config().mdi_compact_min;
     const bool can_gpu_compact = (kMdiGpuCompact && (ctb != nullptr || drawCount >= kMdiCompactMin) &&
                                   dev->has_bda && dev->rast.mdi_compact_pipe != VK_NULL_HANDLE &&
@@ -56,7 +56,7 @@ void sm_execute_mdi_fast(SmCommandBuffer* scb, SmBuffer* sb, VkDeviceSize offset
                 bool discard_fip_ok = !B.fs_has_discard || !batch_has_fs;
                 if (!discard_fip_ok && B.slot_id != 0u) {
                     const uint32_t fine_dop = sm_rflag_depth_op(B.fine_rflags);
-                    static const bool kNoEqualKdp1Mdi = (sm_config().no_equal_kdp1);
+                    static const bool kNoEqualKdp1Mdi = (false);
                     const bool eq_disc = (!kNoEqualKdp1Mdi && !B.eff_dwrite && ((B.fine_rflags & SM_RFLAG_DEPTH_TEST) != 0u) && fine_dop == 2u);
                     const bool m5_disc = (B.fs_owner_pipe && B.fs_owner_pipe->fs_mode5_atest_ok && B.eff_dwrite);
                     const bool m4_disc = (dev->has_bda && B.fs_owner_pipe &&

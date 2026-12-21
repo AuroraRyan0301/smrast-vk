@@ -262,11 +262,11 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_BeginCommandBuffer(VkCommandBuffer cb, const V
 // v2.0 Pillar A (Cross-RP Coalescing) + Pillar B (Single-Queue Hopper CWD Wave Engine)
 // =============================================================================
 bool sm_cross_rp_enabled(const SmCommandBuffer* scb) {
-    static const bool kNoCrossRp = (sm_config().no_cross_rp);
+    static const bool kNoCrossRp = (false);
     return !kNoCrossRp && scb != nullptr && !scb->is_secondary && !scb->tap_in_gbuf_rp;
 }
 bool sm_wave_cwd_enabled(const SmDevice* dev, const SmCommandBuffer* scb) {
-    static const bool kNoWaveCwd = (sm_config().no_wave_cwd);
+    static const bool kNoWaveCwd = (false);
     static const bool kWantCluster = (sm_config().hopper_cluster);
     return !kNoWaveCwd && !kWantCluster && dev != nullptr && scb != nullptr &&
            !scb->is_secondary && !scb->tap_in_gbuf_rp && dev->rast.num_slots >= 4u && scb->cluster_segs.empty();
@@ -413,7 +413,7 @@ void sm_wave_flush_if_buf_write(SmCommandBuffer* scb, VkBuffer real_buf,
                                 const char* tag, bool require_war,
                                 bool allow_ring_pass) {
     if (real_buf == VK_NULL_HANDLE || scb->wave_rt_jobs.empty() || scb->wave_in_flush) return;
-    static const bool kNoRingCopyPass = (sm_config().no_ring_copy_pass);
+    static const bool kNoRingCopyPass = (false);
     const bool ring_cand = (allow_ring_pass && !kNoRingCopyPass &&
                             w_end != UINT64_MAX && w_end > w_off &&
                             (w_end - w_off) <= 1048576ULL && (w_off & 65535ULL) == 0ULL);

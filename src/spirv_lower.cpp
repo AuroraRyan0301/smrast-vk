@@ -67,7 +67,7 @@ const std::string& sm_get_compiler_abi_tag() {
         unsigned int spv_ver = 0u, spv_rev = 0u;
         shaderc_get_spv_version(&spv_ver, &spv_rev);
         std::string flags = "vk1.3_spv1.6_perf";
-        flags += sm_config().no_msaa4 ? "_nomsaa4" : "_msaa4";
+        flags += "_msaa4";
         return smrast::common::make_compiler_abi_tag(
             SMRAST_COMPILER_ABI_SRC_SHA, spv_ver, spv_rev, flags);
     }();
@@ -1315,7 +1315,7 @@ bool rewrite_ubo_to_bda_ref(std::string& body,
         }
 
         // Fast Path B: Fixed-size struct UBO (no arrays, <= 65536B) — runtime-verified `avail >= byte_size`!
-        const bool kNoBlExtUbo = sm_config().no_bl_ext;
+        const bool kNoBlExtUbo = false;
         const uint32_t max_struct_ubo = kNoBlExtUbo ? 4096u : 65536u;
         bool has_any_arr = false;
         for (const auto& bm : blk.members) if (bm.array_size > 0) { has_any_arr = true; break; }

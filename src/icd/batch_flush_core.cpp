@@ -555,7 +555,7 @@ void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
             if (all_dd_ok && ((di.bin_rflags & 8u) == 0u || ((di.bin_rflags >> 4u) & 7u) != fine_dop ||
                               (di.bin_rflags2 & (1u | 2048u | SM_BIN_F2_LAYER_FROM_ATTR)) != 0u)) all_dd_ok = false;
         }
-        static const bool kNoDirectDepthCurastM = (sm_config().no_direct_depth_curast);
+        static const bool kNoDirectDepthCurastM = (false);
         occ_small_coop = (B.is_occ_direct && !B.is_indirect && uni_state && B.accum_tris > 0u && B.accum_tris <= 128u &&
                           !B.eff_stest && !b_is_msaa && (B.fine_rflags & SM_RFLAG_DEPTH_BOUNDS_EN) == 0u &&
                           (d0.bin_rflags & (65536u | 131072u)) == 0u && b_max_tpt >= 256u);
@@ -808,7 +808,7 @@ void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
 
 // v1.9 Multi-Queue Async Compute DAG Fork/Join Helper (opt-in via SMRAST_ASYNC_DAG=1; Hopper single-queue CWD beats cross-queue vkQueueSubmit2 fork/join on intra-pass N.VS/N.FS)
 bool sm_dag_enabled(SmDevice* dev, SmCommandBuffer* scb) {
-    static const bool kEnableAsyncDag = (sm_config().async_dag && !sm_config().no_async_dag);
+    static const bool kEnableAsyncDag = (sm_config().async_dag && true);
     return kEnableAsyncDag && dev && scb &&
            dev->dag_lane_sem[0] != VK_NULL_HANDLE && dev->dag_lane_sem[1] != VK_NULL_HANDLE &&
            !dev->dag_async_queues.empty() &&

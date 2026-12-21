@@ -532,7 +532,7 @@ bool sm_pipe_may_use_m4(const SmPipeline* sp) {
 }
 
 uint32_t sm_m4_var_mask(bool eff_stest, bool has_stn_buf, bool eff_dwrite, bool eff_dtest, bool eff_db, bool has_dep, uint32_t extra_cfg, bool pstats_en) {
-    static const bool kNoM4Spec = (sm_config().no_m4_spec);
+    static const bool kNoM4Spec = (false);
     const uint32_t pb = pstats_en ? 32u : 0u;
     if (kNoM4Spec) return 31u | pb;
     uint32_t msaa_m = 0u;
@@ -945,7 +945,7 @@ VkPipeline sm_get_fs_m4_pipe(SmDevice* dev, SmPipeline* sp, uint32_t var_mask, b
     if (!sp) return VK_NULL_HANDLE;
     if (sp->fs_comp_mod == VK_NULL_HANDLE) return sp->fs_comp_pipe;
     if (!(sp->fs_fused_blend_ok || sp->fs_fused_depth_ok)) return VK_NULL_HANDLE;
-    static const bool kNoM4Spec = (sm_config().no_m4_spec);
+    static const bool kNoM4Spec = (false);
     uint32_t vm = kNoM4Spec ? (31u | (var_mask & 32u)) : (var_mask & 63u);
     const bool sp_is_wave_a2 = (sp->fs_hints_copy.has_wave_a2_m4 || sp->fs_hints_copy.has_adv_blend ||
                                 sp->fs_hints_copy.has_vrs || sp->fs_sem.has_fragment_interlock ||
@@ -1423,8 +1423,8 @@ bool sm_compile_gfx_vs_stage(SmDevice* dev, SmPipeline* sp, const SmPendingGfxCo
     if (!vs_spv_ptr) return true;
     std::vector<uint32_t> vs_comp_spv;
     std::string err;
-    static const bool kNoVsBda = (sm_config().no_vs_bda);
-    static const bool kNoVsTbuf = (sm_config().no_vs_tbuf);
+    static const bool kNoVsBda = (false);
+    static const bool kNoVsTbuf = (false);
     bool enable_vs_bda = !kNoVsBda && dev->has_bda && dev->rast.has_bindless &&
                          (sm_get_raster_path_mode() != SmRasterPathMode::REFERENCE);
     bool enable_vs_tbuf = !kNoVsTbuf && enable_vs_bda && dev->rast.has_bindless_tbuf;
