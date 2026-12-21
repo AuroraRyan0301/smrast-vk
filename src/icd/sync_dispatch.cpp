@@ -26,6 +26,10 @@ static void sm_restore_app_compute_state(SmCommandBuffer* scb) {
             }
         }
     }
+#ifdef VK_EXT_descriptor_buffer
+    if (dev->has_descriptor_buffer && (scb->comp_db_set_mask || scb->comp_db_embedded_mask))
+        sm_restore_comp_db_state(dev, scb);
+#endif
     scb->comp_state_dirty = false;
 }
 void sm_invalidate_storage_image_attaches(SmDevice* dev) {

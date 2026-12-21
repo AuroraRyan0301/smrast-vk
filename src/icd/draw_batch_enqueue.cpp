@@ -115,7 +115,8 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
                 if (scb->last_vs_vbs[b] != vb) { vs_fast_hit = false; break; }
             }
         }
-        if (vs_fast_hit) {
+        const bool need_db_bufs = (pipe && (pipe->uses_desc_buf || (pipe->layout && pipe->layout->uses_desc_buf)));
+        if (vs_fast_hit && !need_db_bufs) {
             cur_vs_ds = scb->last_vs_ds;
         } else {
             auto get_vb = [&](uint32_t b) -> VkBuffer {
@@ -133,6 +134,7 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
                 S.tri_setup_buf,
                 dev->rast.bindless_mat_buf
             };
+            if (need_db_bufs) memcpy(db_vbufs, vbufs, sizeof(vbufs));
             cur_vs_ds = get_cached_ds(0, dev->rast.vs_ds_cache, dev->rast.vs_int_ds, dev->rast.vs_ds_cursor, vbufs, 18, 10, sizeof(SmVsParamsUBO));
             scb->last_vs_ds = cur_vs_ds;
             scb->last_vs_rslot = rslot;
@@ -151,6 +153,7 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
             S.clip_vert_buf, dev->rast.gs_vert_buf, S.ind_disp_buf,
             dev->rast.tess_ubo_buf, dev->rast.tess_patch_buf
         };
+        memcpy(db_tbufs, tbufs, sizeof(tbufs));
         cur_tess_ds = get_cached_ds(-1, dev->rast.gs_ds_cache, dev->rast.gs_int_ds, dev->rast.gs_ds_cursor, tbufs, 5, 3, sizeof(SmTessParamsUBO));
     }
     if (use_gs) {
@@ -160,6 +163,7 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
             S.ind_disp_buf,
             dev->rast.gs_ubo_buf, S.tile_count_buf
         };
+        memcpy(db_gbufs, gbufs, sizeof(gbufs));
         cur_gs_ds = get_cached_ds(1, dev->rast.gs_ds_cache, dev->rast.gs_int_ds, dev->rast.gs_ds_cursor, gbufs, 5, 3, sizeof(SmGsParamsUBO));
     }
     if (use_mesh) {
@@ -170,6 +174,7 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
             dev->rast.gs_ubo_buf,
             S.tile_count_buf
         };
+        memcpy(db_gbufs, mbufs, sizeof(mbufs));
         cur_gs_ds = get_cached_ds(1, dev->rast.gs_ds_cache, dev->rast.gs_int_ds, dev->rast.gs_ds_cursor, mbufs, 5, 3, sizeof(SmGsParamsUBO));
     }
     if (use_emit) {
@@ -201,6 +206,8 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
         fbufs[18] = S.ind_disp_buf;
         fbufs[19] = occ_active ? scb->active_occ_qp->occ_buf : dev->rast.dummy_buf;
         VkImageView eff_sview = (can_direct_img_quad && direct_rt0_view) ? direct_rt0_view : dev->rast.dummy_storage_view;
+        memcpy(db_fbufs, fbufs, sizeof(fbufs));
+        db_fs_sview = eff_sview;
         cur_fs_ds = get_cached_ds(2, dev->rast.fs_ds_cache, dev->rast.fs_int_ds, dev->rast.fs_ds_cursor, fbufs, 20, 13, sizeof(SmFsParamsUBO), eff_sview);
         return cur_fs_ds;
     };

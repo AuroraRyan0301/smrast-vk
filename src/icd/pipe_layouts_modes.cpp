@@ -24,6 +24,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreatePipelineLayout(VkDevice d, const VkPipel
             if (uit != dev->dsl_dyn_ubos.end()) pl->app_dsl_dyn_ubos[s] = uit->second;
             auto iit = dev->dsl_immut_samps.find(pl->app_dsls[s]);
             if (iit != dev->dsl_immut_samps.end()) pl->app_dsl_immut_samps[s] = iit->second;
+            if (dev->dsl_is_desc_buf.count(pl->app_dsls[s])) pl->uses_desc_buf = true;
         }
     }
     pl->sm_set_index = ci->setLayoutCount;
@@ -48,8 +49,9 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreatePipelineLayout(VkDevice d, const VkPipel
     if (r != VK_SUCCESS) { sm_release_pipeline_layout(dev, pl); return r; }
 
     // 2. Extended VS, GS & FS layouts appending SmRast internal descriptor set at set = sm_set_index!
-    auto vs_dsls = pl->app_dsls; vs_dsls.push_back(dev->rast.vs_int_dsl);
-    if (dev->rast.has_bindless && dev->rast.bindless_dsl && pl->sm_set_index < 15u)
+    const bool use_db_dsls = (pl->uses_desc_buf && dev->has_descriptor_buffer && dev->rast.vs_int_db_dsl != VK_NULL_HANDLE);
+    auto vs_dsls = pl->app_dsls; vs_dsls.push_back(use_db_dsls ? dev->rast.vs_int_db_dsl : dev->rast.vs_int_dsl);
+    if (!use_db_dsls && dev->rast.has_bindless && dev->rast.bindless_dsl && pl->sm_set_index < 15u)
         vs_dsls.push_back(dev->rast.bindless_dsl);
     VkPipelineLayoutCreateInfo vci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0,
         (uint32_t)vs_dsls.size(), vs_dsls.data(),
@@ -57,21 +59,27 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreatePipelineLayout(VkDevice d, const VkPipel
     r = dev->fn.CreatePipelineLayout(dev->real_dev, &vci, nullptr, &pl->sm_vs_layout);
     if (r != VK_SUCCESS) { sm_release_pipeline_layout(dev, pl); return r; }
 
-    auto gs_dsls = pl->app_dsls; gs_dsls.push_back(dev->rast.gs_int_dsl);
+    auto gs_dsls = pl->app_dsls; gs_dsls.push_back(use_db_dsls ? dev->rast.gs_int_db_dsl : dev->rast.gs_int_dsl);
     VkPipelineLayoutCreateInfo gci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0,
         (uint32_t)gs_dsls.size(), gs_dsls.data(),
         (uint32_t)pl->push_ranges.size(), pl->push_ranges.data()};
     r = dev->fn.CreatePipelineLayout(dev->real_dev, &gci, nullptr, &pl->sm_gs_layout);
     if (r != VK_SUCCESS) { sm_release_pipeline_layout(dev, pl); return r; }
 
-    auto fs_dsls = pl->app_dsls; fs_dsls.push_back(dev->rast.fs_int_dsl);
-    if (dev->rast.has_bindless && dev->rast.bindless_dsl && pl->sm_set_index < 15u)
+    auto fs_dsls = pl->app_dsls; fs_dsls.push_back(use_db_dsls ? dev->rast.fs_int_db_dsl : dev->rast.fs_int_dsl);
+    if (!use_db_dsls && dev->rast.has_bindless && dev->rast.bindless_dsl && pl->sm_set_index < 15u)
         fs_dsls.push_back(dev->rast.bindless_dsl);
     VkPipelineLayoutCreateInfo fci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0,
         (uint32_t)fs_dsls.size(), fs_dsls.data(),
         (uint32_t)pl->push_ranges.size(), pl->push_ranges.data()};
     r = dev->fn.CreatePipelineLayout(dev->real_dev, &fci, nullptr, &pl->sm_fs_layout);
     if (r != VK_SUCCESS) { sm_release_pipeline_layout(dev, pl); return r; }
+    if (use_db_dsls) {
+        std::lock_guard<std::mutex> lk(dev->mtx);
+        dev->db_pipeline_layouts.insert(pl->sm_vs_layout);
+        dev->db_pipeline_layouts.insert(pl->sm_gs_layout);
+        dev->db_pipeline_layouts.insert(pl->sm_fs_layout);
+    }
 
     *out = to_h<VkPipelineLayout>(pl);
     if (__builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_create_pipe_layout(*out, ci);
@@ -81,6 +89,12 @@ void sm_release_pipeline_layout(SmDevice* dev, SmPipelineLayout* pl) {
     if (!pl) return;
     if (pl->ref_cnt.fetch_sub(1, std::memory_order_acq_rel) != 1u) return;
     if (pl->real_layout)  dev->fn.DestroyPipelineLayout(dev->real_dev, pl->real_layout, nullptr);
+    if (pl->uses_desc_buf) {
+        std::lock_guard<std::mutex> lk(dev->mtx);
+        dev->db_pipeline_layouts.erase(pl->sm_vs_layout);
+        dev->db_pipeline_layouts.erase(pl->sm_gs_layout);
+        dev->db_pipeline_layouts.erase(pl->sm_fs_layout);
+    }
     if (pl->sm_vs_layout) dev->fn.DestroyPipelineLayout(dev->real_dev, pl->sm_vs_layout, nullptr);
     if (pl->sm_gs_layout) dev->fn.DestroyPipelineLayout(dev->real_dev, pl->sm_gs_layout, nullptr);
     if (pl->sm_fs_layout) dev->fn.DestroyPipelineLayout(dev->real_dev, pl->sm_fs_layout, nullptr);
@@ -435,6 +449,24 @@ void sm_load_internal_pipe_cache(SmDevice* dev) {
 VkResult sm_create_compute_pipelines_cached(SmDevice* dev, VkPipelineCache cache, uint32_t count,
                                             const VkComputePipelineCreateInfo* cis, VkPipeline* out) {
     if (!dev || !dev->fn.CreateComputePipelines) return VK_ERROR_INITIALIZATION_FAILED;
+#ifdef VK_EXT_descriptor_buffer
+    std::vector<VkComputePipelineCreateInfo> patched_cis;
+    if (dev->has_descriptor_buffer && cis && count > 0u) {
+        bool any_db = false;
+        {
+            std::lock_guard<std::mutex> dlk(dev->mtx);
+            for (uint32_t i = 0; i < count; ++i) {
+                if (dev->db_pipeline_layouts.count(cis[i].layout)) { any_db = true; break; }
+            }
+        }
+        if (any_db) {
+            patched_cis.assign(cis, cis + count);
+            for (uint32_t i = 0; i < count; ++i)
+                patched_cis[i].flags |= VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+            cis = patched_cis.data();
+        }
+    }
+#endif
     if (cache != VK_NULL_HANDLE && cache == dev->internal_pipe_cache) {
         std::shared_lock<std::shared_mutex> rlk(dev->internal_pcache_rw_mtx);
         return dev->fn.CreateComputePipelines(dev->real_dev, cache, count, cis, nullptr, out);
@@ -1425,7 +1457,7 @@ bool sm_compile_gfx_vs_stage(SmDevice* dev, SmPipeline* sp, const SmPendingGfxCo
     std::string err;
     static const bool kNoVsBda = (false);
     static const bool kNoVsTbuf = (false);
-    bool enable_vs_bda = !kNoVsBda && dev->has_bda && dev->rast.has_bindless &&
+    bool enable_vs_bda = !kNoVsBda && dev->has_bda && dev->rast.has_bindless && !sp->layout->uses_desc_buf &&
                          (sm_get_raster_path_mode() != SmRasterPathMode::REFERENCE);
     bool enable_vs_tbuf = !kNoVsTbuf && enable_vs_bda && dev->rast.has_bindless_tbuf;
     if (!sm_lower_vertex_spirv(*vs_spv_ptr, sp->vtx_input, vs_spec, sp->layout->sm_set_index, vs_comp_spv, err, &vs_meta,
@@ -1457,7 +1489,7 @@ bool sm_compile_gfx_vs_stage(SmDevice* dev, SmPipeline* sp, const SmPendingGfxCo
 
     VkPipelineLayout use_vs_layout = sp->layout->sm_vs_layout;
     SmVsPipeKey vp_key{};
-    bool can_dedup_vs = (dev->empty_dsl != VK_NULL_HANDLE);
+    bool can_dedup_vs = (dev->empty_dsl != VK_NULL_HANDLE) && !sp->layout->uses_desc_buf;
     if (can_dedup_vs) {
         SmVsLayoutKey lk_key{};
         lk_key.sm_set_index = sp->layout->sm_set_index;

@@ -229,6 +229,12 @@ VKAPI_ATTR void VKAPI_CALL sm_GetPhysicalDeviceProperties2(VkPhysicalDevice pd, 
             m6->blockTexelViewCompatibleMultipleLayers = VK_TRUE;
             m6->maxCombinedImageSamplerDescriptorCount = 1;
             m6->fragmentShadingRateClampCombinerInputs = VK_FALSE;
+#ifdef VK_EXT_descriptor_buffer
+        } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT) {
+            auto* dbp = reinterpret_cast<VkPhysicalDeviceDescriptorBufferPropertiesEXT*>(next);
+            dbp->maxDescriptorBufferBindings = sm_clamp_desc_buf_max_bindings(dbp->maxDescriptorBufferBindings);
+            if (dbp->maxResourceDescriptorBufferBindings > 1u) dbp->maxResourceDescriptorBufferBindings -= 1u;
+#endif
         } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR) {
             auto* pdp = reinterpret_cast<VkPhysicalDevicePushDescriptorPropertiesKHR*>(next);
             if (pdp->maxPushDescriptors == 0) pdp->maxPushDescriptors = 32;
@@ -996,6 +1002,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_EnumerateDeviceExtensionProperties(
             "VK_EXT_descriptor_indexing",
             "VK_EXT_index_type_uint8",
             "VK_EXT_mutable_descriptor_type",
+            "VK_EXT_descriptor_buffer",
             "VK_EXT_shader_subgroup_ballot",
             "VK_EXT_shader_subgroup_vote",
             "VK_EXT_conditional_rendering",

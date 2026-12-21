@@ -162,6 +162,14 @@ void SmCommandBuffer::reset_recording_state() {
     memset(comp_dyn_counts, 0, sizeof(comp_dyn_counts));
     comp_push_size = 0;
     comp_state_dirty = false;
+#ifdef VK_EXT_descriptor_buffer
+    db_bound_count = 0u;
+    gfx_db_set_mask = 0u;
+    gfx_db_embedded_mask = 0u;
+    comp_db_set_mask = 0u;
+    comp_db_embedded_mask = 0u;
+    comp_db_layout = VK_NULL_HANDLE;
+#endif
     rt_set_mask = 0;
     memset(rt_dyn_counts, 0, sizeof(rt_dyn_counts));
     rt_push_size = 0;

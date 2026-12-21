@@ -293,16 +293,48 @@ void DrawCoreCtx::execute_single_draw() {
     const VkPipelineLayout single_fs_pl = use_fs_nobind ? pipe->layout->sm_fs_layout
                                                         : (pipe->fs_canon_layout ? pipe->fs_canon_layout : pipe->layout->sm_fs_layout);
     const bool bind_fs_bl_ds = (!use_fs_nobind && pipe->fs_bindless_ok && dev->rast.bindless_ds != VK_NULL_HANDLE);
-    auto bind_fs_app_sets_and_push = [&]() {
+    const bool fs_use_db = (pipe->uses_desc_buf || pipe->layout->uses_desc_buf);
+    auto bind_gs_stage_sets_and_push = [&](const VkBuffer* int_bufs, uint32_t dyn_off, uint32_t dyn_sz, VkDescriptorSet legacy_ds) {
+#ifdef VK_EXT_descriptor_buffer
+        if (fs_use_db) {
+            sm_bind_gfx_db_stage(dev, scb, pipe->layout->sm_gs_layout, pipe->layout->sm_set_index, 1,
+                                 int_bufs, 5u, 3, dyn_off, dyn_sz, VK_NULL_HANDLE, 0xFFFFFFFFu);
+            if (scb->push_size > 0 && !pipe->layout->push_ranges.empty()) {
+                for (const auto& pr : pipe->layout->push_ranges) {
+                    if (pr.offset < scb->push_size) {
+                        uint32_t sz = std::min(pr.size, scb->push_size - pr.offset);
+                        if (sz > 0)
+                            dev->fn.CmdPushConstants(scb->real_cb, pipe->layout->sm_gs_layout, VK_SHADER_STAGE_COMPUTE_BIT, pr.offset, sz, scb->push_data + pr.offset);
+                    }
+                }
+            }
+            return;
+        }
+#endif
+        bind_app_sets_and_push(pipe->layout->sm_gs_layout);
+        dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->layout->sm_gs_layout,
+                                      pipe->layout->sm_set_index, 1, &legacy_ds, 1, &dyn_off);
+    };
+    auto bind_fs_app_sets_and_push = [&](uint32_t dyn_off_override = UINT32_MAX) {
         const uint32_t eff_mask = (use_fs_nobind || !pipe->fs_canon_layout) ? 0xFFFFFFFFu : (pipe->fs_used_set_mask & ~pipe->fs_bindless_set_mask);
-        for (uint32_t s = 0; s < pipe->layout->sm_set_index && s < 16u; ++s) {
-            if (s < 32u && !(eff_mask & (1u << s))) continue;
-            if (scb->gfx_set_mask & (1u << s)) {
-                dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, single_fs_pl,
-                                              s, 1, &scb->gfx_sets[s], scb->gfx_dyn_counts[s],
-                                              scb->gfx_dyn_counts[s] ? scb->gfx_dyn_offs[s] : nullptr);
-            } else if (scb->gfx_push_descs[s].active) {
-                sm_replay_push_descs(dev, scb->real_cb, single_fs_pl, s, scb->gfx_push_descs[s]);
+        const uint32_t use_doff = (dyn_off_override == UINT32_MAX) ? (slot * (uint32_t)sizeof(SmFsParamsUBO)) : dyn_off_override;
+#ifdef VK_EXT_descriptor_buffer
+        if (fs_use_db) {
+            sm_bind_gfx_db_stage(dev, scb, single_fs_pl, pipe->layout->sm_set_index, 2,
+                                 db_fbufs, 20u, 13, use_doff, (uint32_t)sizeof(SmFsParamsUBO),
+                                 db_fs_sview, eff_mask);
+        } else
+#endif
+        {
+            for (uint32_t s = 0; s < pipe->layout->sm_set_index && s < 16u; ++s) {
+                if (s < 32u && !(eff_mask & (1u << s))) continue;
+                if (scb->gfx_set_mask & (1u << s)) {
+                    dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, single_fs_pl,
+                                                  s, 1, &scb->gfx_sets[s], scb->gfx_dyn_counts[s],
+                                                  scb->gfx_dyn_counts[s] ? scb->gfx_dyn_offs[s] : nullptr);
+                } else if (scb->gfx_push_descs[s].active) {
+                    sm_replay_push_descs(dev, scb->real_cb, single_fs_pl, s, scb->gfx_push_descs[s]);
+                }
             }
         }
         if ((use_fs_nobind || !pipe->fs_canon_layout || (pipe->fs_uses_push_constants && !pipe->fs_batched_push_ok)) &&
@@ -346,22 +378,16 @@ void DrawCoreCtx::execute_single_draw() {
 
         if (pipe->has_task && pipe->task_comp_pipe) {
             dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->task_comp_pipe);
-            bind_app_sets_and_push(pipe->layout->sm_gs_layout);
-            dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->layout->sm_gs_layout,
-                                          pipe->layout->sm_set_index, 1, &cur_gs_ds, 1, &gs_dyn_off);
+            bind_gs_stage_sets_and_push(db_gbufs, gs_dyn_off, (uint32_t)sizeof(SmGsParamsUBO), cur_gs_ds);
             if (mesh_args->is_indirect) dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, 0);
             else                        dev->fn.CmdDispatch(scb->real_cb, mesh_args->gx, mesh_args->gy, mesh_args->gz);
             emit_bin_to_indirect_barrier(scb);
             dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->mesh_comp_pipe);
-            bind_app_sets_and_push(pipe->layout->sm_gs_layout);
-            dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->layout->sm_gs_layout,
-                                          pipe->layout->sm_set_index, 1, &cur_gs_ds, 1, &gs_dyn_off);
+            bind_gs_stage_sets_and_push(db_gbufs, gs_dyn_off, (uint32_t)sizeof(SmGsParamsUBO), cur_gs_ds);
             dev->fn.CmdDispatchIndirect(scb->real_cb, dev->rast.mesh_task_buf, 0);
         } else {
             dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->mesh_comp_pipe);
-            bind_app_sets_and_push(pipe->layout->sm_gs_layout);
-            dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->layout->sm_gs_layout,
-                                          pipe->layout->sm_set_index, 1, &cur_gs_ds, 1, &gs_dyn_off);
+            bind_gs_stage_sets_and_push(db_gbufs, gs_dyn_off, (uint32_t)sizeof(SmGsParamsUBO), cur_gs_ds);
             if (mesh_args->is_indirect) dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, 0);
             else                        dev->fn.CmdDispatch(scb->real_cb, mesh_args->gx, mesh_args->gy, mesh_args->gz);
         }
@@ -379,15 +405,27 @@ void DrawCoreCtx::execute_single_draw() {
                                                  : (use_vs_nobind ? pipe->vs_nobind_pipe : pipe->vs_comp_pipe);
     dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, use_single_vs_pipe);
     const uint32_t eff_vs_set_mask = (using_dyn_vs || use_vs_nobind) ? 0xFFFFFFFFu : pipe->vs_used_set_mask;
-    for (uint32_t s = 0; s < pipe->layout->sm_set_index && s < 16u; ++s) {
-        if ((eff_vs_set_mask & (1u << s)) == 0u) continue;
-        if (scb->gfx_set_mask & (1u << s)) {
-            dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, use_single_vs_pl,
-                                          s, 1, &scb->gfx_sets[s], scb->gfx_dyn_counts[s],
-                                          scb->gfx_dyn_counts[s] ? scb->gfx_dyn_offs[s] : nullptr);
-        } else if (scb->gfx_push_descs[s].active) {
-            sm_replay_push_descs(dev, scb->real_cb, use_single_vs_pl, s, scb->gfx_push_descs[s]);
+    const bool use_db_pipe = (pipe->uses_desc_buf || pipe->layout->uses_desc_buf);
+#ifdef VK_EXT_descriptor_buffer
+    if (use_db_pipe) {
+        sm_bind_gfx_db_stage(dev, scb, use_single_vs_pl, pipe->layout->sm_set_index, 0,
+                             db_vbufs, 18u, 10, vs_dyn_off, (uint32_t)sizeof(SmVsParamsUBO),
+                             VK_NULL_HANDLE, eff_vs_set_mask);
+    } else
+#endif
+    {
+        for (uint32_t s = 0; s < pipe->layout->sm_set_index && s < 16u; ++s) {
+            if ((eff_vs_set_mask & (1u << s)) == 0u) continue;
+            if (scb->gfx_set_mask & (1u << s)) {
+                dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, use_single_vs_pl,
+                                              s, 1, &scb->gfx_sets[s], scb->gfx_dyn_counts[s],
+                                              scb->gfx_dyn_counts[s] ? scb->gfx_dyn_offs[s] : nullptr);
+            } else if (scb->gfx_push_descs[s].active) {
+                sm_replay_push_descs(dev, scb->real_cb, use_single_vs_pl, s, scb->gfx_push_descs[s]);
+            }
         }
+        dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, use_single_vs_pl,
+                                      pipe->layout->sm_set_index, 1, &cur_vs_ds, 1, &vs_dyn_off);
     }
     if ((using_dyn_vs || use_vs_nobind || pipe->vs_uses_push_constants) && scb->push_size > 0 && !pipe->layout->push_ranges.empty()) {
         for (const auto& pr : pipe->layout->push_ranges) {
@@ -398,8 +436,6 @@ void DrawCoreCtx::execute_single_draw() {
             }
         }
     }
-    dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, use_single_vs_pl,
-                                  pipe->layout->sm_set_index, 1, &cur_vs_ds, 1, &vs_dyn_off);
     if (!using_dyn_vs && !use_vs_nobind && pipe->vs_uses_bindless_heap && dev->rast.bindless_ds && pipe->layout->sm_set_index < 15u) {
         dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, use_single_vs_pl,
                                       pipe->layout->sm_set_index + 1u, 1, &dev->rast.bindless_ds, 0, nullptr);
@@ -428,9 +464,7 @@ void DrawCoreCtx::execute_single_draw() {
         if (pipe->has_tcs && pipe->tcs_comp_pipe) {
             SmXrayGpuScope _xg_tcs((g_sm_fault_trace_en || kXraySubT) ? scb : nullptr, 7, "  -> TCS(p=%u)", total_tris);
             dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->tcs_comp_pipe);
-            bind_app_sets_and_push(pipe->layout->sm_gs_layout);
-            dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->layout->sm_gs_layout,
-                                          pipe->layout->sm_set_index, 1, &cur_tess_ds, 1, &tess_dyn_off);
+            bind_gs_stage_sets_and_push(db_tbufs, tess_dyn_off, (uint32_t)sizeof(SmTessParamsUBO), cur_tess_ds);
             if (is_indirect) dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, 16u * 4u);
             else             dev->fn.CmdDispatch(scb->real_cb, std::max(1u, total_tris), 1, 1);
             emit_pure_compute_barrier(scb);
@@ -438,7 +472,7 @@ void DrawCoreCtx::execute_single_draw() {
         {
             SmXrayGpuScope _xg_tes((g_sm_fault_trace_en || kXraySubT) ? scb : nullptr, 7, "  -> TES(p=%u)", total_tris);
             dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->tes_comp_pipe);
-            bind_app_sets_and_push(pipe->layout->sm_gs_layout);
+            if (!fs_use_db) bind_app_sets_and_push(pipe->layout->sm_gs_layout);
             const bool det_tess = (pipe->tes_point_mode == 0u && pipe->tes_out_topo == 0u &&
                                    (pipe->tes_domain == 0u || pipe->tes_domain == 1u) &&
                                    pipe->tcs_patch_stride_vec4 >= 2u &&
@@ -460,25 +494,29 @@ void DrawCoreCtx::execute_single_draw() {
                 uint32_t off_scan = slot_scan * (uint32_t)sizeof(SmTessParamsUBO);
                 uint32_t off_emit = slot_emit * (uint32_t)sizeof(SmTessParamsUBO);
                 // Pass A: count_only (1 thread/patch, skips control-point loads)
-                dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->layout->sm_gs_layout,
-                                              pipe->layout->sm_set_index, 1, &cur_tess_ds, 1, &off_cnt);
+                if (fs_use_db) bind_gs_stage_sets_and_push(db_tbufs, off_cnt, (uint32_t)sizeof(SmTessParamsUBO), cur_tess_ds);
+                else dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->layout->sm_gs_layout,
+                                                   pipe->layout->sm_set_index, 1, &cur_tess_ds, 1, &off_cnt);
                 if (is_indirect) dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, 16u * 4u);
                 else             dev->fn.CmdDispatch(scb->real_cb, std::max(1u, total_tris), 1, 1);
                 emit_pure_compute_barrier(scb);
                 // Pass B: exclusive prefix scan over [0, min(num_patches, max_patch_slots))
-                dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->layout->sm_gs_layout,
-                                              pipe->layout->sm_set_index, 1, &cur_tess_ds, 1, &off_scan);
+                if (fs_use_db) bind_gs_stage_sets_and_push(db_tbufs, off_scan, (uint32_t)sizeof(SmTessParamsUBO), cur_tess_ds);
+                else dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->layout->sm_gs_layout,
+                                                   pipe->layout->sm_set_index, 1, &cur_tess_ds, 1, &off_scan);
                 dev->fn.CmdDispatch(scb->real_cb, 1, 1, 1);
                 emit_pure_compute_barrier(scb);
                 // Pass C: parallel row-cached TES emit using deterministic base offset
-                dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->layout->sm_gs_layout,
-                                              pipe->layout->sm_set_index, 1, &cur_tess_ds, 1, &off_emit);
+                if (fs_use_db) bind_gs_stage_sets_and_push(db_tbufs, off_emit, (uint32_t)sizeof(SmTessParamsUBO), cur_tess_ds);
+                else dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->layout->sm_gs_layout,
+                                                   pipe->layout->sm_set_index, 1, &cur_tess_ds, 1, &off_emit);
                 if (is_indirect) dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, 16u * 4u);
                 else             dev->fn.CmdDispatch(scb->real_cb, std::max(1u, total_tris), 1, 1);
                 emit_pure_compute_barrier(scb);
             } else {
-                dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->layout->sm_gs_layout,
-                                              pipe->layout->sm_set_index, 1, &cur_tess_ds, 1, &tess_dyn_off);
+                if (fs_use_db) bind_gs_stage_sets_and_push(db_tbufs, tess_dyn_off, (uint32_t)sizeof(SmTessParamsUBO), cur_tess_ds);
+                else dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->layout->sm_gs_layout,
+                                                   pipe->layout->sm_set_index, 1, &cur_tess_ds, 1, &tess_dyn_off);
                 // Opt 14.1: 1 workgroup (64 threads) per patch for parallel row-cached TES!
                 if (is_indirect) dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, 16u * 4u);
                 else             dev->fn.CmdDispatch(scb->real_cb, std::max(1u, total_tris), 1, 1);
@@ -503,9 +541,7 @@ void DrawCoreCtx::execute_single_draw() {
     // --- PASS 1.5: Compute-Emulated Geometry Shader ---
     if (use_gs) {
         dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->gs_comp_pipe);
-        bind_app_sets_and_push(pipe->layout->sm_gs_layout);
-        dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->layout->sm_gs_layout,
-                                      pipe->layout->sm_set_index, 1, &cur_gs_ds, 1, &gs_dyn_off);
+        bind_gs_stage_sets_and_push(db_gbufs, gs_dyn_off, (uint32_t)sizeof(SmGsParamsUBO), cur_gs_ds);
         if (is_indirect || use_tess) dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, 16);
         else                         dev->fn.CmdDispatch(scb->real_cb, (total_tris * pipe->gs_invocations + 63u) / 64u, 1, 1);
         emit_pure_compute_barrier(scb);
@@ -806,8 +842,10 @@ void DrawCoreCtx::execute_single_draw() {
         fup->qv_vcount     = rflags;
         dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, s_m5_pipe);
         bind_fs_app_sets_and_push();
+        if (!fs_use_db) {
         dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, single_fs_pl,
                                       pipe->layout->sm_set_index, 1, &cur_fs_ds, 1, &fs_dyn_off);
+        }
         if (bind_fs_bl_ds) {
             dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, single_fs_pl,
                                           pipe->layout->sm_set_index + 1u, 1, &dev->rast.bindless_ds, 0, nullptr);
@@ -829,8 +867,9 @@ void DrawCoreCtx::execute_single_draw() {
             fup1->extra_cfg     = (fu1.extra_cfg & ~((7u << 12u) | 32768u | 0x08000000u | 2048u));
             uint32_t fs_dyn_off_b = s_b * (uint32_t)sizeof(SmFsParamsUBO);
             dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->fs_comp_pipe);
-            dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, single_fs_pl,
-                                          pipe->layout->sm_set_index, 1, &cur_fs_ds, 1, &fs_dyn_off_b);
+            if (fs_use_db) bind_fs_app_sets_and_push(fs_dyn_off_b);
+            else dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, single_fs_pl,
+                                               pipe->layout->sm_set_index, 1, &cur_fs_ds, 1, &fs_dyn_off_b);
             if (m4_direct_ok) {
                 dev->fn.CmdDispatch(scb->real_cb, tx, ty, 1u);
             } else {
@@ -870,8 +909,10 @@ void DrawCoreCtx::execute_single_draw() {
             fup->qv_finst      = fine_rflags2;
             dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, s_m4_pipe);
             bind_fs_app_sets_and_push();
+            if (!fs_use_db) {
             dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, single_fs_pl,
                                           pipe->layout->sm_set_index, 1, &cur_fs_ds, 1, &fs_dyn_off);
+            }
             if (bind_fs_bl_ds) {
                 dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, single_fs_pl,
                                               pipe->layout->sm_set_index + 1u, 1, &dev->rast.bindless_ds, 0, nullptr);
@@ -999,8 +1040,10 @@ void DrawCoreCtx::execute_single_draw() {
                     : (small_pers_fs ? s_fs_p1 : pipe->fs_comp_pipe));
             dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, fs_exec_pipe);
             bind_fs_app_sets_and_push();
+            if (!fs_use_db) {
             dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, single_fs_pl,
                                           pipe->layout->sm_set_index, 1, &cur_fs_ds, 1, &fs_dyn_off);
+            }
             if (bind_fs_bl_ds) {
                 dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, single_fs_pl,
                                               pipe->layout->sm_set_index + 1u, 1, &dev->rast.bindless_ds, 0, nullptr);

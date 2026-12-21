@@ -1053,6 +1053,18 @@ static PFN_vkVoidFunction sm_lookup_fn(const char* name) {
     if (strcmp(name, "vkCmdWriteMicromapsPropertiesEXT") == 0) return (PFN_vkVoidFunction)sm_CmdWriteMicromapsPropertiesEXT;
     if (strcmp(name, "vkGetDeviceMicromapCompatibilityEXT") == 0) return (PFN_vkVoidFunction)sm_GetDeviceMicromapCompatibilityEXT;
     if (strcmp(name, "vkGetMicromapBuildSizesEXT") == 0) return (PFN_vkVoidFunction)sm_GetMicromapBuildSizesEXT;
+#ifdef VK_EXT_descriptor_buffer
+    if (strcmp(name, "vkGetDescriptorSetLayoutSizeEXT") == 0) return (PFN_vkVoidFunction)sm_GetDescriptorSetLayoutSizeEXT;
+    if (strcmp(name, "vkGetDescriptorSetLayoutBindingOffsetEXT") == 0) return (PFN_vkVoidFunction)sm_GetDescriptorSetLayoutBindingOffsetEXT;
+    if (strcmp(name, "vkGetDescriptorEXT") == 0) return (PFN_vkVoidFunction)sm_GetDescriptorEXT;
+    if (strcmp(name, "vkCmdBindDescriptorBuffersEXT") == 0) return (PFN_vkVoidFunction)sm_CmdBindDescriptorBuffersEXT;
+    if (strcmp(name, "vkCmdSetDescriptorBufferOffsetsEXT") == 0) return (PFN_vkVoidFunction)sm_CmdSetDescriptorBufferOffsetsEXT;
+    if (strcmp(name, "vkCmdBindDescriptorBufferEmbeddedSamplersEXT") == 0) return (PFN_vkVoidFunction)sm_CmdBindDescriptorBufferEmbeddedSamplersEXT;
+    if (strcmp(name, "vkGetBufferOpaqueCaptureDescriptorDataEXT") == 0) return (PFN_vkVoidFunction)sm_GetBufferOpaqueCaptureDescriptorDataEXT;
+    if (strcmp(name, "vkGetImageOpaqueCaptureDescriptorDataEXT") == 0) return (PFN_vkVoidFunction)sm_GetImageOpaqueCaptureDescriptorDataEXT;
+    if (strcmp(name, "vkGetImageViewOpaqueCaptureDescriptorDataEXT") == 0) return (PFN_vkVoidFunction)sm_GetImageViewOpaqueCaptureDescriptorDataEXT;
+    if (strcmp(name, "vkGetSamplerOpaqueCaptureDescriptorDataEXT") == 0) return (PFN_vkVoidFunction)sm_GetSamplerOpaqueCaptureDescriptorDataEXT;
+#endif
     if (strcmp(name, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR") == 0) return (PFN_vkVoidFunction)sm_GetPhysicalDeviceCooperativeMatrixPropertiesKHR;
     if (strcmp(name, "vkGetPhysicalDeviceCooperativeMatrixPropertiesNV") == 0) return (PFN_vkVoidFunction)sm_GetPhysicalDeviceCooperativeMatrixPropertiesNV;
     if (sm_config().log_missing) fprintf(stderr, "[SmRast] MISSING FN: %s\n", name);
