@@ -8059,3 +8059,12 @@ TEST_CASE("internal_pcache rw-lock concurrency pattern under parallel readers an
     std::string rm_cmd = "rm -rf " + dir;
     CHECK(system(rm_cmd.c_str()) == 0);
 }
+
+TEST_CASE("icd_api_version_clamp") {
+    CHECK(sm_clamp_icd_api_version(VK_MAKE_API_VERSION(0, 1, 4, 329)) == VK_MAKE_API_VERSION(0, 1, 3, 275));
+    CHECK(sm_clamp_icd_api_version(VK_MAKE_API_VERSION(0, 2, 0, 0))   == VK_MAKE_API_VERSION(0, 1, 3, 275));
+    CHECK(sm_clamp_icd_api_version(VK_MAKE_API_VERSION(0, 1, 3, 300)) == VK_MAKE_API_VERSION(0, 1, 3, 275));
+    CHECK(sm_clamp_icd_api_version(VK_MAKE_API_VERSION(0, 1, 3, 275)) == VK_MAKE_API_VERSION(0, 1, 3, 275));
+    CHECK(sm_clamp_icd_api_version(VK_MAKE_API_VERSION(0, 1, 3, 242)) == VK_MAKE_API_VERSION(0, 1, 3, 242));
+    CHECK(sm_clamp_icd_api_version(VK_MAKE_API_VERSION(0, 1, 2, 198)) == VK_MAKE_API_VERSION(0, 1, 2, 198));
+}

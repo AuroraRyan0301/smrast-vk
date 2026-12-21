@@ -39,7 +39,13 @@ export SMRAST_RASTER_PATH="${SMRAST_RASTER_PATH:-auto}"
 mkdir -p "$(dirname "${OUT_MD}")" /tmp/smrast_cts_logs
 
 COMMIT_SHA="${SMRAST_COMMIT_SHA:-$(git -C "${ROOT_DIR}" rev-parse --short HEAD 2>/dev/null || echo 'unknown')}"
-GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n 1 || echo 'Unknown GPU')"
+if [ -n "${SMRAST_CTS_GPU_NAME:-}" ]; then
+    GPU_NAME="${SMRAST_CTS_GPU_NAME}"
+elif [ -n "${SMRAST_GPU_INDEX:-}" ]; then
+    GPU_NAME="$(nvidia-smi -i "${SMRAST_GPU_INDEX}" --query-gpu=name --format=csv,noheader 2>/dev/null | head -n 1 || echo 'Unknown GPU')"
+else
+    GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n 1 || echo 'Unknown GPU')"
+fi
 DRIVER_VER="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n 1 || echo 'Unknown')"
 RUN_DATE="$(date -u '+%Y-%m-%d %H:%M UTC')"
 

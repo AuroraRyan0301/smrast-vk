@@ -130,6 +130,8 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateInstance(
         spd->inst = inst;
         spd->real_pd = rpd;
         inst->fn.GetPhysicalDeviceProperties(rpd, &spd->props);
+        // Clamp backend drivers advertising Vulkan 1.4+ (e.g. NVIDIA R595 1.4.329) to Vulkan 1.3.275.
+        spd->props.apiVersion = sm_clamp_icd_api_version(spd->props.apiVersion);
         inst->fn.GetPhysicalDeviceMemoryProperties(rpd, &spd->mem_props);
 
         // Dynamic GPU capability probing & cross-vendor Backend Profile (removes H20 hardcoding!)
