@@ -323,6 +323,12 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
     for (const char* e : want_exts) {
         if (avail_exts.count(e)) en_exts.push_back(e);
     }
+#ifdef VK_EXT_descriptor_buffer
+    if (want_desc_buf && avail_exts.count(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME)) {
+        en_exts.push_back(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
+        has_descriptor_buffer = true;
+    }
+#endif
     if (has_khr_surface && avail_exts.count(VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
         en_exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     }
@@ -431,6 +437,9 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
 #ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
     VkPhysicalDeviceOpacityMicromapFeaturesEXT f_omm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT};
 #endif
+#ifdef VK_EXT_descriptor_buffer
+    VkPhysicalDeviceDescriptorBufferFeaturesEXT f_db{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT};
+#endif
 
     void* f2_tail = nullptr;
     auto chain_f = [&](void* s) {
@@ -502,6 +511,9 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
 #ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
         if (has_omm) chain_f(&f_omm);
 #endif
+#ifdef VK_EXT_descriptor_buffer
+        if (has_descriptor_buffer) chain_f(&f_db);
+#endif
         f2.pNext = f2_tail;
         GetPhysicalDeviceFeatures2(pd, &f2);
         f11.protectedMemory = VK_FALSE;
@@ -551,6 +563,14 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
 #endif
 #ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
         has_omm           = has_omm && (f_omm.micromap == VK_TRUE);
+#endif
+#ifdef VK_EXT_descriptor_buffer
+        has_descriptor_buffer = has_descriptor_buffer && (f_db.descriptorBuffer == VK_TRUE);
+        if (has_descriptor_buffer && GetPhysicalDeviceProperties2) {
+            db_props = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT};
+            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &db_props};
+            GetPhysicalDeviceProperties2(pd, &p2);
+        }
 #endif
     }
 
@@ -653,6 +673,11 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
     LOAD_D(CmdDrawIndexedIndirectCount);
     if (!CmdDrawIndexedIndirectCount) CmdDrawIndexedIndirectCount = (PFN_vkCmdDrawIndexedIndirectCount)gdpa(dev, "vkCmdDrawIndexedIndirectCountKHR");
     LOAD_D(CmdDrawMeshTasksEXT); LOAD_D(CmdDrawMeshTasksIndirectEXT); LOAD_D(CmdDrawMeshTasksIndirectCountEXT);
+#ifdef VK_EXT_descriptor_buffer
+    LOAD_D(GetDescriptorSetLayoutSizeEXT); LOAD_D(GetDescriptorSetLayoutBindingOffsetEXT);
+    LOAD_D(GetDescriptorEXT); LOAD_D(CmdBindDescriptorBuffersEXT);
+    LOAD_D(CmdSetDescriptorBufferOffsetsEXT); LOAD_D(CmdBindDescriptorBufferEmbeddedSamplersEXT);
+#endif
     LOAD_D(CmdBeginConditionalRenderingEXT); LOAD_D(CmdEndConditionalRenderingEXT);
     LOAD_D(CmdDispatch); LOAD_D(CmdDispatchIndirect);
     LOAD_D(CmdBeginRenderPass); LOAD_D(CmdEndRenderPass);

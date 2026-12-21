@@ -626,8 +626,9 @@ dep_img != nullptr && !eff_db_en && fq_ro_stest_ok &&
     if (!disp.allow_hiz_cull || pass_msaa > 1u || eff_drect_en || wave_a2_m4) { can_use_hiz = false; use_prebin_hiz = false; }
     if (unorm_depth && (eff_dop == VK_COMPARE_OP_EQUAL || eff_dop == VK_COMPARE_OP_NOT_EQUAL)) { use_prebin_hiz = false; }
     const bool wide_vstride = (eff_vstride > SM_VERT_STRIDE_VEC4);
-    can_batch = disp.allow_mega_batch && !use_prim_bin && !wave_a1_no_fast && lay_batch_ok && !wide_vstride;
-    fused_quad = disp.allow_fused_quad && fused_quad_elig && !can_batch && !wave_a1_no_fast;
+    const bool is_desc_buf_pipe = (pipe && (pipe->uses_desc_buf || (pipe->layout && pipe->layout->uses_desc_buf)));
+    can_batch = disp.allow_mega_batch && !use_prim_bin && !wave_a1_no_fast && lay_batch_ok && !wide_vstride && !is_desc_buf_pipe;
+    fused_quad = disp.allow_fused_quad && fused_quad_elig && !can_batch && !wave_a1_no_fast && !is_desc_buf_pipe;
     static const bool kNoVsFsQuadFuse = (false);
     bool vsfs_quad_elig = (!kNoVsFsQuadFuse && !wide_vstride && dev->has_bda && fused_quad && !occ_active && !use_emit && instance_count == 1u &&
                            scb->split_base_inst_delta == 0u &&

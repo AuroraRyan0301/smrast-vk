@@ -271,3 +271,16 @@ inline constexpr uint32_t sm_clamp_icd_api_version(uint32_t backend_api_version)
         ? kSmRastMaxIcdApiVersion
         : backend_api_version;
 }
+
+// Reserve 1 descriptor buffer binding slot for SmRast's internal lowered-graphics resource buffer.
+inline constexpr uint32_t sm_clamp_desc_buf_max_bindings(uint32_t hw_max_bindings) {
+    return (hw_max_bindings > 1u) ? (hw_max_bindings - 1u) : hw_max_bindings;
+}
+
+// Byte alignment helper for descriptor buffer ring slots.
+inline constexpr uint64_t sm_align_up_u64(uint64_t v, uint64_t align) {
+    return (align <= 1ull) ? v
+         : (((align & (align - 1ull)) == 0ull)
+            ? ((v + align - 1ull) & ~(align - 1ull))
+            : (((v + align - 1ull) / align) * align));
+}

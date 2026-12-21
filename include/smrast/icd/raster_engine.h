@@ -105,6 +105,17 @@ struct SmRasterEngine {
     VkPipeline mesh_prep_pipe = VK_NULL_HANDLE;
 
     VkDescriptorSetLayout vs_int_dsl = VK_NULL_HANDLE;
+    VkDescriptorSetLayout vs_int_db_dsl = VK_NULL_HANDLE, gs_int_db_dsl = VK_NULL_HANDLE, fs_int_db_dsl = VK_NULL_HANDLE;
+    VkDeviceSize vs_int_db_size = 0, gs_int_db_size = 0, fs_int_db_size = 0;
+    VkDeviceSize vs_int_db_offs[18] = {};
+    VkDeviceSize gs_int_db_offs[5] = {};
+    VkDeviceSize fs_int_db_offs[21] = {};
+    VkBuffer db_ring_buf = VK_NULL_HANDLE;
+    VkDeviceMemory db_ring_mem = VK_NULL_HANDLE;
+    uint8_t* db_ring_map = nullptr;
+    uint64_t db_ring_bda = 0;
+    VkDeviceSize db_ring_size = 0;
+    std::atomic<uint64_t> db_ring_cursor{0};
     VkDescriptorSetLayout gs_int_dsl = VK_NULL_HANDLE;
     VkDescriptorSetLayout fs_int_dsl = VK_NULL_HANDLE;
     VkDescriptorSetLayout bindless_dsl = VK_NULL_HANDLE;

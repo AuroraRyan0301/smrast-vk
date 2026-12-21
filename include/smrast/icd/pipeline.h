@@ -221,6 +221,7 @@ struct SmPipelineLayout {
     VkPipelineLayout sm_gs_layout = VK_NULL_HANDLE;
     VkPipelineLayout sm_fs_layout = VK_NULL_HANDLE;
     uint32_t sm_set_index = 0;
+    bool uses_desc_buf = false;
 };
 
 struct SmVertexInputState {
@@ -251,6 +252,7 @@ static_assert(offsetof(SmXfbDrawMeta, attrs)         == 80, "SmXfbDrawMeta::attr
 
 struct SmPipeline {
     bool is_compute = false;
+    bool uses_desc_buf = false;
     bool is_rt_pipe = false;
     uint32_t rt_group_count = 0;
     VkPipelineLayout rt_comp_layout = VK_NULL_HANDLE;

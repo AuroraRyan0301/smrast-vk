@@ -988,7 +988,11 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
                        n->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT &&
                        n->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV &&
                        n->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_EXT &&
-                       n->sType != VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO) {
+                       n->sType != VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO
+#ifdef VK_EXT_descriptor_buffer
+                       && n->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT
+#endif
+                       ) {
                 fprintf(stderr, "[SmRast] NOTE: CreateDevice unhandled pNext sType=%u\n", (unsigned)n->sType);
             }
         }
@@ -1116,6 +1120,25 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
         chain_tail(&dc_ci);
     }
 #endif
+#ifdef VK_EXT_descriptor_buffer
+    VkPhysicalDeviceDescriptorBufferFeaturesEXT db_feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT};
+    bool want_desc_buf = false;
+    if (pCreateInfo) {
+        for (const auto* n = reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext); n; n = n->pNext) {
+            if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT) {
+                db_feat = *reinterpret_cast<const VkPhysicalDeviceDescriptorBufferFeaturesEXT*>(n);
+                db_feat.pNext = nullptr;
+                if (db_feat.descriptorBuffer) want_desc_buf = true;
+            }
+        }
+    }
+    bool has_desc_buf_enabled = false;
+    if (want_desc_buf && maybe_add_bext(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME)) {
+        f12.bufferDeviceAddress = VK_TRUE;
+        chain_tail(&db_feat);
+        has_desc_buf_enabled = true;
+    }
+#endif
     (void)want_dev_fault; (void)want_nv_cp;
     VkDeviceCreateInfo bdci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f2, 0, 1, &qci, 0, nullptr,
                             (uint32_t)bexts.size(), bexts.data(), nullptr};
@@ -1131,6 +1154,9 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
     dev->pd = spd;
     dev->real_dev = rdev;
     dev->has_dyn_rend_local_read = req_dyn_rend_lr;
+#ifdef VK_EXT_descriptor_buffer
+    dev->has_descriptor_buffer = has_desc_buf_enabled;
+#endif
     dev->has_storage_write_no_fmt = (f2.features.shaderStorageImageWriteWithoutFormat == VK_TRUE);
     dev->has_storage_read_no_fmt  = (f2.features.shaderStorageImageReadWithoutFormat  == VK_TRUE);
     dev->a4_lower_mask =
@@ -1187,6 +1213,25 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
     LOAD_D(CreateCuModuleNVX); LOAD_D(DestroyCuModuleNVX);
     LOAD_D(CreateCuFunctionNVX); LOAD_D(DestroyCuFunctionNVX);
     LOAD_D(CmdCuLaunchKernelNVX);
+#ifdef VK_EXT_descriptor_buffer
+    if (dev->has_descriptor_buffer) {
+        LOAD_D(GetDescriptorSetLayoutSizeEXT);
+        LOAD_D(GetDescriptorSetLayoutBindingOffsetEXT);
+        LOAD_D(GetDescriptorEXT);
+        LOAD_D(CmdBindDescriptorBuffersEXT);
+        LOAD_D(CmdSetDescriptorBufferOffsetsEXT);
+        LOAD_D(CmdBindDescriptorBufferEmbeddedSamplersEXT);
+        LOAD_D(GetBufferOpaqueCaptureDescriptorDataEXT);
+        LOAD_D(GetImageOpaqueCaptureDescriptorDataEXT);
+        LOAD_D(GetImageViewOpaqueCaptureDescriptorDataEXT);
+        LOAD_D(GetSamplerOpaqueCaptureDescriptorDataEXT);
+        dev->db_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT;
+        dev->db_props.pNext = nullptr;
+        VkPhysicalDeviceProperties2 dbp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &dev->db_props};
+        if (spd->inst->fn.GetPhysicalDeviceProperties2)
+            spd->inst->fn.GetPhysicalDeviceProperties2(spd->real_pd, &dbp2);
+    }
+#endif
     LOAD_D(GetMemoryFdKHR);
     LOAD_D(GetSemaphoreFdKHR);
     dev->hopper.has_ext_mem_fd = want_ext_mem && (dev->fn.GetMemoryFdKHR != nullptr);

@@ -124,3 +124,24 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_AcquireNextImage2KHR(VkDevice d, const VkAcqui
 
 void sm_cb_filter_print_summary(bool force);
 #pragma GCC visibility pop
+
+#ifdef VK_EXT_descriptor_buffer
+bool sm_init_desc_buf_engine(SmDevice* dev);
+void sm_destroy_desc_buf_engine(SmDevice* dev);
+bool sm_bind_gfx_db_stage(
+    SmDevice* dev, SmCommandBuffer* scb, VkPipelineLayout layout, uint32_t sm_set_index,
+    int stage_kind, const VkBuffer* bufs, uint32_t buf_count,
+    int dyn_binding, uint32_t dyn_off, uint32_t dyn_range,
+    VkImageView fs_sview, uint32_t eff_app_set_mask);
+void sm_restore_comp_db_state(SmDevice* dev, SmCommandBuffer* scb);
+VKAPI_ATTR void VKAPI_CALL sm_GetDescriptorSetLayoutSizeEXT(VkDevice d, VkDescriptorSetLayout layout, VkDeviceSize* pLayoutSizeInBytes);
+VKAPI_ATTR void VKAPI_CALL sm_GetDescriptorSetLayoutBindingOffsetEXT(VkDevice d, VkDescriptorSetLayout layout, uint32_t binding, VkDeviceSize* pOffset);
+VKAPI_ATTR void VKAPI_CALL sm_GetDescriptorEXT(VkDevice d, const VkDescriptorGetInfoEXT* pDescriptorInfo, size_t dataSize, void* pDescriptor);
+VKAPI_ATTR void VKAPI_CALL sm_CmdBindDescriptorBuffersEXT(VkCommandBuffer cb, uint32_t bufferCount, const VkDescriptorBufferBindingInfoEXT* pBindingInfos);
+VKAPI_ATTR void VKAPI_CALL sm_CmdSetDescriptorBufferOffsetsEXT(VkCommandBuffer cb, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout, uint32_t firstSet, uint32_t setCount, const uint32_t* pBufferIndices, const VkDeviceSize* pOffsets);
+VKAPI_ATTR void VKAPI_CALL sm_CmdBindDescriptorBufferEmbeddedSamplersEXT(VkCommandBuffer cb, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout, uint32_t set);
+VKAPI_ATTR VkResult VKAPI_CALL sm_GetBufferOpaqueCaptureDescriptorDataEXT(VkDevice d, const VkBufferCaptureDescriptorDataInfoEXT* pInfo, void* pData);
+VKAPI_ATTR VkResult VKAPI_CALL sm_GetImageOpaqueCaptureDescriptorDataEXT(VkDevice d, const VkImageCaptureDescriptorDataInfoEXT* pInfo, void* pData);
+VKAPI_ATTR VkResult VKAPI_CALL sm_GetImageViewOpaqueCaptureDescriptorDataEXT(VkDevice d, const VkImageViewCaptureDescriptorDataInfoEXT* pInfo, void* pData);
+VKAPI_ATTR VkResult VKAPI_CALL sm_GetSamplerOpaqueCaptureDescriptorDataEXT(VkDevice d, const VkSamplerCaptureDescriptorDataInfoEXT* pInfo, void* pData);
+#endif

@@ -208,6 +208,13 @@ struct SmDevice {
     std::vector<SmImage*> storage_images;
     std::vector<SmImage*> aliased_images; // protected by dev->mtx; exact memory-range overlap tracking for DX12 Placed Resources
     bool has_bda = false;
+    bool has_descriptor_buffer = false;
+#ifdef VK_EXT_descriptor_buffer
+    VkPhysicalDeviceDescriptorBufferPropertiesEXT db_props{};
+#endif
+    std::unordered_set<VkDescriptorSetLayout> dsl_is_desc_buf;
+    std::unordered_set<VkPipelineLayout> db_pipeline_layouts;
+    std::unordered_map<VkBuffer, std::pair<uint64_t, VkDeviceSize>> real_buf_addr_size;
     bool has_bda_cr = false;
     bool has_device_fault = false;
     bool has_nv_checkpoints = false;

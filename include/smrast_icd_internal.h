@@ -599,3 +599,14 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdExecuteCommands(VkCommandBuffer cb, uint32_t co
 // P2-4: VK_KHR_pipeline_executable_properties shader telemetry
 void sm_dump_pipe_stats(SmDevice* dev, VkPipeline pipe, const char* tag, uint32_t seq_id, uint32_t mode, const char* name = nullptr);
 void sm_print_shader_stats_summary();
+
+#ifdef VK_EXT_descriptor_buffer
+bool sm_init_desc_buf_engine(SmDevice* dev);
+void sm_destroy_desc_buf_engine(SmDevice* dev);
+bool sm_bind_gfx_db_stage(
+    SmDevice* dev, SmCommandBuffer* scb, VkPipelineLayout layout, uint32_t sm_set_index,
+    int stage_kind, const VkBuffer* bufs, uint32_t buf_count,
+    int dyn_binding, uint32_t dyn_off, uint32_t dyn_range,
+    VkImageView fs_sview, uint32_t eff_app_set_mask);
+void sm_restore_comp_db_state(SmDevice* dev, SmCommandBuffer* scb);
+#endif

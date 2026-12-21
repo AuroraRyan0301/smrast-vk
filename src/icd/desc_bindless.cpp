@@ -742,6 +742,10 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDescriptorSetLayout(VkDevice d, const Vk
         if (!promo_bindings.empty()) dev->ubo_arr_dsl_bindings[*out] = std::move(promo_bindings);
         if (is_bindless_heap) dev->bindless_heap_dsls.insert(*out);
         if (!immut_samps.empty()) dev->dsl_immut_samps[*out] = std::move(immut_samps);
+#ifdef VK_EXT_descriptor_buffer
+        if ((ci->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) != 0u)
+            dev->dsl_is_desc_buf.insert(*out);
+#endif
     }
     if (r == VK_SUCCESS && *out && __builtin_expect(g_sm_calllog_enabled, 0)) sm_calllog_on_create_dsl(*out, ci);
     return r;
@@ -758,6 +762,7 @@ VKAPI_ATTR void VKAPI_CALL sm_DestroyDescriptorSetLayout(VkDevice d, VkDescripto
         dev->ubo_arr_dsl_bindings.erase(l);
         dev->bindless_heap_dsls.erase(l);
         dev->dsl_immut_samps.erase(l);
+        dev->dsl_is_desc_buf.erase(l);
     }
     dev->fn.DestroyDescriptorSetLayout(dev->real_dev, l, a);
 }

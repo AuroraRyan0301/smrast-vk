@@ -529,6 +529,7 @@ VKAPI_ATTR void VKAPI_CALL sm_DestroyBuffer(VkDevice d, VkBuffer b, const VkAllo
         std::lock_guard<std::mutex> lk(dev->mtx);
         // v2.0 O(1) resource invalidation (zero O(N) scan of ds_res_bindings / ds_dyn_ubo_bindings / buf_view_map!)
         dev->live_buf_id.erase(sb->real_buf);
+        dev->real_buf_addr_size.erase(sb->real_buf);
         for (VkBufferView bv : sb->live_bviews) {
             dev->buf_view_meta.erase(bv);
             if (dev->rast.has_bindless_tbuf) {
@@ -564,6 +565,10 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_BindBufferMemory(VkDevice d, VkBuffer b, VkDev
         if (dev->has_bda && (sb->usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)) {
             VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, sb->real_buf};
             sb->bda_addr = dev->fn.GetBufferDeviceAddress(dev->real_dev, &ai);
+            if (dev->has_descriptor_buffer && sb->bda_addr) {
+                std::lock_guard<std::mutex> lk(dev->mtx);
+                dev->real_buf_addr_size[sb->real_buf] = {sb->bda_addr, sb->size > 0u ? sb->size : 16u};
+            }
             if (__builtin_expect(g_sm_dev_fault_en, 0) && sb->bda_addr) sm_fault_bda_track(dev, sb->real_buf, sb->bda_addr, sb->size, "SmBuf");
         }
         sb->bound_mem = m;

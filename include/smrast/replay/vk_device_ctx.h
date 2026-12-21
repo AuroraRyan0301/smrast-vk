@@ -59,6 +59,11 @@ struct VkDeviceCtx {
     bool has_dbias_ctrl = false;
     bool has_fsr = false;
     bool has_mesh = false;
+    bool want_desc_buf = false;
+    bool has_descriptor_buffer = false;
+#ifdef VK_EXT_descriptor_buffer
+    VkPhysicalDeviceDescriptorBufferPropertiesEXT db_props{};
+#endif
     bool has_cwe = false;
     bool has_drect = false;
     bool has_vtx_in = false;
@@ -122,6 +127,11 @@ struct VkDeviceCtx {
     SM_DECL_VK(CmdDraw); SM_DECL_VK(CmdDrawIndexed); SM_DECL_VK(CmdDrawIndirect); SM_DECL_VK(CmdDrawIndexedIndirect);
     SM_DECL_VK(CmdDrawIndirectCount); SM_DECL_VK(CmdDrawIndexedIndirectCount);
     SM_DECL_VK(CmdDrawMeshTasksEXT); SM_DECL_VK(CmdDrawMeshTasksIndirectEXT); SM_DECL_VK(CmdDrawMeshTasksIndirectCountEXT);
+#ifdef VK_EXT_descriptor_buffer
+    SM_DECL_VK(GetDescriptorSetLayoutSizeEXT); SM_DECL_VK(GetDescriptorSetLayoutBindingOffsetEXT);
+    SM_DECL_VK(GetDescriptorEXT); SM_DECL_VK(CmdBindDescriptorBuffersEXT);
+    SM_DECL_VK(CmdSetDescriptorBufferOffsetsEXT); SM_DECL_VK(CmdBindDescriptorBufferEmbeddedSamplersEXT);
+#endif
     SM_DECL_VK(CmdBeginConditionalRenderingEXT); SM_DECL_VK(CmdEndConditionalRenderingEXT);
     SM_DECL_VK(CmdDispatch); SM_DECL_VK(CmdDispatchIndirect);
     SM_DECL_VK(CmdBeginRenderPass); SM_DECL_VK(CmdEndRenderPass);

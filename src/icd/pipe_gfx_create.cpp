@@ -120,6 +120,7 @@ static bool sm_compile_gfx_fs_stage(SmDevice* dev, SmPipeline* sp, SmPendingGfxC
     SmDynUboDesc batched_du{0, 0, 0xFFFFFFFFu};
     SmFsBindlessMeta bl_meta{};
     bool want_bindless = (dev->rast.has_bindless && dev->has_bda && dev->pd->profile.enable_bindless &&
+                          !sp->layout->uses_desc_buf &&
                           sp->layout->sm_set_index < 15u && !sp->fs_sem.has_side_effects());
     P.fs_hints.enable_tbuf = (want_bindless && dev->rast.has_bindless_tbuf && true);
     if (sp->vs_writes_prim_vrs) {
@@ -166,7 +167,7 @@ static bool sm_compile_gfx_fs_stage(SmDevice* dev, SmPipeline* sp, SmPendingGfxC
     VkPipelineLayout use_fs_layout = sp->layout->sm_fs_layout;
     SmVsPipeKey fp_key{};
     static const bool kNoFsPipeCache = (false);
-    bool can_dedup_fs = (!kNoFsPipeCache && dev->empty_dsl != VK_NULL_HANDLE);
+    bool can_dedup_fs = (!kNoFsPipeCache && dev->empty_dsl != VK_NULL_HANDLE && !sp->layout->uses_desc_buf);
     if (can_dedup_fs) {
         SmVsLayoutKey flk{};
         flk.sm_set_index = sp->layout->sm_set_index;
@@ -529,6 +530,9 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateGraphicsPipelines(
         }
         sp->is_compute = false;
         sp->layout = from_h<SmPipelineLayout>(gci.layout);
+#ifdef VK_EXT_descriptor_buffer
+        if (sp->layout && sp->layout->uses_desc_buf) sp->uses_desc_buf = true;
+#endif
         if (sp->layout) sp->layout->ref_cnt.fetch_add(1, std::memory_order_relaxed);
 
         bool has_dyn_stencil = false;

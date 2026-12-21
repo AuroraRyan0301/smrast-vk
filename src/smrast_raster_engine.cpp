@@ -46,7 +46,7 @@ static bool create_buf(SmDevice* dev, VkDeviceSize sz, VkBufferUsageFlags usage,
                        VkMemoryPropertyFlags prefer_props = 0, uint64_t* out_bda = nullptr,
                        bool export_fd = false, uint64_t* out_cu_ptr = nullptr, void** out_cu_ext = nullptr,
                        VkDeviceSize* out_mem_sz = nullptr) {
-    bool use_bda = (out_bda != nullptr) && dev->has_bda && (dev->fn.GetBufferDeviceAddress != nullptr);
+    bool use_bda = (out_bda != nullptr || dev->has_descriptor_buffer) && dev->has_bda && (dev->fn.GetBufferDeviceAddress != nullptr);
     if (use_bda) usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     bool want_bda_mem = use_bda || ((usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0);
     bool want_exp = export_fd && dev->hopper.has_ext_mem_fd &&
@@ -106,15 +106,17 @@ static bool create_buf(SmDevice* dev, VkDeviceSize sz, VkBufferUsageFlags usage,
         return false;
     }
     if (out_mem_sz) *out_mem_sz = mr.size;
-    if (out_bda) {
-        if (use_bda) {
-            VkBufferDeviceAddressInfo bdai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buf};
-            *out_bda = dev->fn.GetBufferDeviceAddress(dev->real_dev, &bdai);
-            if (__builtin_expect(g_sm_dev_fault_en, 0)) sm_fault_bda_track(dev, buf, *out_bda, mr.size, "IntBuf");
-        } else {
-            *out_bda = 0;
+    uint64_t bda_val = 0;
+    if (use_bda) {
+        VkBufferDeviceAddressInfo bdai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buf};
+        bda_val = dev->fn.GetBufferDeviceAddress(dev->real_dev, &bdai);
+        if (dev->has_descriptor_buffer && bda_val != 0ULL) {
+            std::lock_guard<std::mutex> lk(dev->mtx);
+            dev->real_buf_addr_size[buf] = {bda_val, sz};
         }
+        if (__builtin_expect(g_sm_dev_fault_en, 0) && out_bda) sm_fault_bda_track(dev, buf, bda_val, mr.size, "IntBuf");
     }
+    if (out_bda) *out_bda = bda_val;
     if (want_exp && out_cu_ptr && out_cu_ext && dev->hopper.cluster_ext_ready) {
         sm_hopper_cluster_export_and_import_mem(dev, mem, mr.size, out_cu_ptr, out_cu_ext);
     }
@@ -739,6 +741,10 @@ static bool sm_init_raster_buffers(SmDevice* dev) {
                                      ? (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | hv) : hv;
     if (dev->has_bda && dev->fn.GetBufferDeviceAddress) {
         // Reallocate dummy_buf (64KB zeroed) with DEVICE_ADDRESS_BIT memory flag so null BDA UBO pointers safely read zeroes!
+        {
+            std::lock_guard<std::mutex> lk(dev->mtx);
+            dev->real_buf_addr_size.erase(R.dummy_buf);
+        }
         dev->fn.DestroyBuffer(dev->real_dev, R.dummy_buf, nullptr);
         dev->fn.FreeMemory(dev->real_dev, R.dummy_mem, nullptr);
         R.dummy_buf = VK_NULL_HANDLE; R.dummy_mem = VK_NULL_HANDLE;
@@ -759,6 +765,10 @@ static bool sm_init_raster_buffers(SmDevice* dev) {
         }
         VkBufferDeviceAddressInfo bdai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, R.dummy_buf};
         R.dummy_buf_bda = dev->fn.GetBufferDeviceAddress(dev->real_dev, &bdai);
+        if (dev->has_descriptor_buffer && R.dummy_buf_bda != 0ULL) {
+            std::lock_guard<std::mutex> lk(dev->mtx);
+            dev->real_buf_addr_size[R.dummy_buf] = {R.dummy_buf_bda, 65536u};
+        }
     }
     for (int f = 0; f < 6; ++f) {
         create_buf(dev, 65536, ssbo_u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
@@ -1106,6 +1116,12 @@ bool sm_init_raster_engine(SmDevice* dev) {
     sm_init_raster_bindless_dummies(dev);
     if (!sm_init_raster_ds_rings(dev)) return false;
     if (!sm_ensure_vis_size(dev, 4096, 4096, 0u)) return false;
+#ifdef VK_EXT_descriptor_buffer
+    if (!sm_init_desc_buf_engine(dev)) {
+        fprintf(stderr, "[SmRast] ERROR: sm_init_desc_buf_engine failed!\n");
+        return false;
+    }
+#endif
     sm_hopper_init(dev);
     return true;
 }
@@ -1322,6 +1338,9 @@ void sm_destroy_raster_engine(SmDevice* dev) {
     auto& R = dev->rast;
     if (!dev->real_dev) return;
     dev->fn.DeviceWaitIdle(dev->real_dev);
+#ifdef VK_EXT_descriptor_buffer
+    sm_destroy_desc_buf_engine(dev);
+#endif
     sm_hopper_destroy(dev);
     auto dpipe = [&](VkPipeline& p) { if (p) { dev->fn.DestroyPipeline(dev->real_dev, p, nullptr); p = VK_NULL_HANDLE; } };
     dpipe(R.clear_pipe); R.bin_pipe = VK_NULL_HANDLE; R.bin_bda_pipe = VK_NULL_HANDLE; for (int _i = 0; _i < 4; ++_i) { dpipe(R.bin_pipes[_i]); dpipe(R.bin_bda_pipes[_i]); } for (int _i = 0; _i < 2; ++_i) { dpipe(R.bin_st_pipes[_i]); dpipe(R.bin_bda_st_pipes[_i]); } dpipe(R.prim_bin_pipe); dpipe(R.fine_pipe); dpipe(R.occ_fine_pipe); dpipe(R.ind_prep_pipe); dpipe(R.mdi_compact_pipe); dpipe(R.qadd_pipe); dpipe(R.mesh_prep_pipe); dpipe(R.idx_scan_pipe);

@@ -517,6 +517,20 @@ struct SmCommandBuffer {
     uint8_t comp_push_data[256] = {0};
     uint32_t comp_push_size = 0;
     bool comp_state_dirty = false;
+#ifdef VK_EXT_descriptor_buffer
+    static constexpr uint32_t SM_MAX_DESC_BUFS = 16u;
+    uint32_t db_bound_count = 0u;
+    VkDescriptorBufferBindingInfoEXT db_bound[SM_MAX_DESC_BUFS] = {};
+    uint32_t gfx_db_set_mask = 0u;
+    uint32_t gfx_db_embedded_mask = 0u;
+    uint32_t gfx_db_buf_idx[16] = {};
+    VkDeviceSize gfx_db_offsets[16] = {};
+    uint32_t comp_db_set_mask = 0u;
+    uint32_t comp_db_embedded_mask = 0u;
+    uint32_t comp_db_buf_idx[16] = {};
+    VkDeviceSize comp_db_offsets[16] = {};
+    VkPipelineLayout comp_db_layout = VK_NULL_HANDLE;
+#endif
 
     // Wave A3 App Ray Tracing state mirror (used by sm_CmdTraceRays*KHR)
     VkDescriptorSet rt_sets[16] = {VK_NULL_HANDLE};
