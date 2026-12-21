@@ -449,9 +449,10 @@ void VkReplayEngine::flush_mq_uploads() {
             w_infos[wcnt++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr,
                 tap_rb_sem, want_rb_w, VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
         }
-        if (war_sync) {
+        if (war_sync || last_inline_upload_lane0_val > cand_waited[0]) {
             uint64_t war_req[3] = {0, 0, 0};
-            hazard_tracker.query_war(batch_spans, war_req);
+            if (war_sync) hazard_tracker.query_war(batch_spans, war_req);
+            if (last_inline_upload_lane0_val > war_req[0]) war_req[0] = last_inline_upload_lane0_val;
             for (int l = 0; l < 3; ++l) {
                 const uint64_t rv = std::min(lane_resolved_val(static_cast<uint8_t>(l)), war_req[l]);
                 if (lane_done_sem[l] && rv > cand_waited[l]) {
@@ -473,9 +474,10 @@ void VkReplayEngine::flush_mq_uploads() {
             w_stages[wcnt] = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
             wcnt++;
         }
-        if (war_sync) {
+        if (war_sync || last_inline_upload_lane0_val > cand_waited[0]) {
             uint64_t war_req[3] = {0, 0, 0};
-            hazard_tracker.query_war(batch_spans, war_req);
+            if (war_sync) hazard_tracker.query_war(batch_spans, war_req);
+            if (last_inline_upload_lane0_val > war_req[0]) war_req[0] = last_inline_upload_lane0_val;
             for (int l = 0; l < 3; ++l) {
                 const uint64_t rv = std::min(lane_resolved_val(static_cast<uint8_t>(l)), war_req[l]);
                 if (lane_done_sem[l] && rv > cand_waited[l]) {

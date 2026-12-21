@@ -413,8 +413,12 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     MqExecSlot coal_ms{};
     uint64_t coal_cand_lane_val = 0ull;
     uint64_t coal_new_upload_waited = 0ull;
+    bool coal_inline_had_pre = false;
     bool coal_inline_had_staging = false;
     uint64_t coal_inline_staging_end = 0ull;
+    uint64_t last_inline_upload_lane0_val = 0ull;
+    uint64_t last_lane0_upload_waited[4] = {0ull, 0ull, 0ull, 0ull};
+    uint64_t coal_new_lane0_up_waited = 0ull;
     size_t coal_total_cbs = 0u;
     std::vector<CoalescedMqSub> coal_subs;
     void flush_coalesced_mq();
