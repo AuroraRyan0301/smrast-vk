@@ -976,3 +976,22 @@ void enqueue_init_flush_locked();
 void drain_writer();
 
 } // namespace smrast::capture
+
+// Cross-TU internal helpers shared by src/capture/calllog_{state,resources,submit}.cpp
+inline constexpr VkBufferUsageFlags kTouchedDenyUsage =
+    0u
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+    | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR
+    | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR
+#endif
+#ifdef VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME
+    | VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR
+#endif
+    ;
+VkDeviceSize cl_vk_format_copy_bytes(VkFormat fmt, uint32_t rw, uint32_t rh, uint32_t depth, uint32_t layers);
+bool upgrade_touched_slab_to_ww_locked(VkDeviceMemory mem);
+void activate_real_bda_locked();
+bool serialize_bind_sparse_locked(std::vector<uint8_t>& dst, uint32_t bind_info_cnt, const VkBindSparseInfo* infos);
+bool is_pure_readback_usage(VkBufferUsageFlags u);
+bool buf_is_hv_locked(VkBuffer buf);
+bool iview_is_hv_locked(VkImageView iv);

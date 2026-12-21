@@ -1975,6 +1975,8 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     void tap_on_rp_end(VkCommandBuffer cb);
 
     bool record_cb_blob_into(VkCommandBuffer cb, const std::vector<uint8_t>& bin, bool do_preamble);
+    bool record_seccmd_render_pass(VkCommandBuffer cb, const SmSecCmd& cmd, struct SecCmdRecCtx& ctx);
+    bool record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const SmSecCmd& cmd, struct SecCmdRecCtx& ctx);
 
     void replay_cb_blob(const std::vector<uint8_t>& bin);
 
