@@ -885,7 +885,7 @@ bool decompile_spirv(const std::vector<uint32_t>& spv,
             if (ndims == 1) {
                 if (spvc_type_array_dimension_is_literal(mt, 0) != SPVC_TRUE) { out.batchable = false; break; }
                 bm.array_size = spvc_type_get_array_dimension(mt, 0);
-                if (bm.array_size == 0 || bm.array_size > 32) { out.batchable = false; break; }
+                if (bm.array_size == 0 || bm.array_size > 64) { out.batchable = false; break; }
                 bm.array_stride = spvc_compiler_get_decoration(comp, mtid, SpvDecorationArrayStride);
                 uint32_t min_st = is_16 ? 2u : 4u;
                 if (bm.array_stride == 0 || (bm.array_stride % min_st) != 0) { out.batchable = false; break; }
@@ -930,7 +930,7 @@ bool decompile_spirv(const std::vector<uint32_t>& spv,
         const spvc_reflected_resource* plist = nullptr;
         size_t pcnt = 0;
         spvc_resources_get_resource_list_for_type(res, SPVC_RESOURCE_TYPE_PUSH_CONSTANT, &plist, &pcnt);
-        if (pcnt == 1) reflect_block(plist[0], 128, *out_push);
+        if (pcnt == 1) reflect_block(plist[0], 256, *out_push);
     }
     if (out_used_sets || out_bindings) {
         uint32_t um = 0u;
