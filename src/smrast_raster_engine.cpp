@@ -509,6 +509,25 @@ static uint64_t sm_query_device_vram(SmDevice* dev) {
             if (dev->pd->mem_props.memoryHeaps[hi].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
                 dev_vram = std::max<uint64_t>(dev_vram, dev->pd->mem_props.memoryHeaps[hi].size);
         }
+        // Respect live VK_EXT_memory_budget headroom on shared hosts (e.g., co-tenant using 55/72 GiB)
+        // so internal raster slot pre-allocations do not overcommit available VRAM.
+        if (dev->pd->caps.has_memory_budget && dev->pd->inst && dev->pd->inst->fn.GetPhysicalDeviceMemoryProperties2 && dev->pd->real_pd) {
+            VkPhysicalDeviceMemoryBudgetPropertiesEXT mb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+            VkPhysicalDeviceMemoryProperties2 mp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &mb};
+            dev->pd->inst->fn.GetPhysicalDeviceMemoryProperties2(dev->pd->real_pd, &mp2);
+            uint64_t max_avail = 0;
+            for (uint32_t hi = 0; hi < mp2.memoryProperties.memoryHeapCount; ++hi) {
+                if (mp2.memoryProperties.memoryHeaps[hi].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+                    const uint64_t b = mb.heapBudget[hi];
+                    const uint64_t u = mb.heapUsage[hi];
+                    const uint64_t avail = (b > u) ? (b - u) : 0ULL;
+                    max_avail = std::max<uint64_t>(max_avail, avail);
+                }
+            }
+            if (max_avail >= (2ULL << 30) && max_avail < dev_vram) {
+                dev_vram = max_avail;
+            }
+        }
     }
     return dev_vram;
 }

@@ -486,6 +486,28 @@ void sm_save_internal_pipe_cache(SmDevice* dev, bool try_lock_only) {
 
     const size_t max_bytes = sm_nv_pcache_max_bytes();
     const std::string pcache_path = sm_get_nv_pcache_path(dev);
+    // Fast skip for mid-run opportunistic flushes (try_lock_only=true):
+    // query only the cache size (~1 us) instead of copying & fsyncing a 300+ MiB cache every time
+    // warm pipelines hit an unchanged VkPipelineCache. Final DestroyDevice/atexit flush (try_lock_only=false)
+    // always performs the full atomic merge + save.
+    if (try_lock_only && dev->pcache_last_saved_sz > 0u && dev->pcache_state.has_stat) {
+        size_t cur_sz = 0u;
+        VkResult qres = VK_ERROR_UNKNOWN;
+        {
+            std::unique_lock<std::shared_mutex> wlk(dev->internal_pcache_rw_mtx);
+            qres = dev->fn.GetPipelineCacheData(dev->real_dev, dev->internal_pipe_cache, &cur_sz, nullptr);
+        }
+        if (qres == VK_SUCCESS && cur_sz == dev->pcache_last_saved_sz) {
+            struct stat cur_st{};
+            if (stat(pcache_path.c_str(), &cur_st) == 0 && dev->pcache_state.matches_stat(cur_st)) {
+                const uint64_t now_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                dev->pcache_saved_cnt.store(cur_dirty, std::memory_order_relaxed);
+                dev->pcache_last_save_ns.store(now_ns, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }
     auto load_cur = [&](std::vector<uint8_t>& out, bool& oversized) -> bool {
         std::unique_lock<std::shared_mutex> wlk(dev->internal_pcache_rw_mtx);
         size_t sz = 0;
@@ -725,12 +747,15 @@ void sm_start_async_compiler(SmDevice* dev) {
                         std::lock_guard<std::mutex> qlk(dev->async_mtx);
                         q_empty = dev->async_q.empty();
                     }
-                    bool save_due = (d >= s + 128u);
+                    const bool big_pcache = (dev->pcache_last_saved_sz >= (32ull << 20));
+                    const uint32_t save_step = big_pcache ? 256u : 128u;
+                    bool save_due = (d >= s + save_step);
                     if (!save_due && q_empty && d > s) {
                         const uint64_t now_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now().time_since_epoch()).count();
                         const uint64_t prev_ns = dev->pcache_last_save_ns.load(std::memory_order_relaxed);
-                        save_due = (now_ns >= prev_ns + 250000000ull);
+                        const uint64_t idle_ns = big_pcache ? 30000000000ull : 2000000000ull;
+                        save_due = (now_ns >= prev_ns + idle_ns);
                     }
                     if (save_due && !g_sm_process_exiting.load(std::memory_order_acquire)) {
                         sm_save_internal_pipe_cache(dev, true);
