@@ -8082,3 +8082,81 @@ TEST_CASE("desc_buffer_props_and_align") {
     CHECK(sm_align_up_u64(77ull, 1ull)   == 77ull);
     CHECK(sm_align_up_u64(77ull, 0ull)   == 77ull);
 }
+
+TEST_CASE("uab_slot_write_hazard_frame_epoch_classification") {
+    using smrast::replay::UabWaitKind;
+    using smrast::replay::classify_uab_slot_write_hazard;
+    using smrast::replay::FrameEpochWatermark;
+    using smrast::replay::DsBindEpoch;
+    using smrast::replay::DsHazardPlan;
+    using smrast::replay::accumulate_ds_hazard;
+    using smrast::replay::accumulate_watermark_hazard;
+
+    CHECK(classify_uab_slot_write_hazard(0u, 10u, false) == UabWaitKind::NoWait);
+    CHECK(classify_uab_slot_write_hazard(0u, 10u, true) == UabWaitKind::CurFrame);
+    CHECK(classify_uab_slot_write_hazard(10u, 10u, false) == UabWaitKind::CurFrame);
+    CHECK(classify_uab_slot_write_hazard(9u, 10u, false) == UabWaitKind::PrevFrame);
+    CHECK(classify_uab_slot_write_hazard(8u, 10u, false) == UabWaitKind::FrameMinus2);
+    CHECK(classify_uab_slot_write_hazard(2u, 10u, false) == UabWaitKind::FrameMinus2);
+    CHECK(classify_uab_slot_write_hazard(1u, 10u, false) == UabWaitKind::FrameMinus2);
+    CHECK(classify_uab_slot_write_hazard(1u, 1u, false) == UabWaitKind::CurFrame);
+
+    DsBindEpoch st{};
+    st.live_ds = reinterpret_cast<VkDescriptorSet>(0x1234ull);
+    st.cur_frame_seq = 9ull;
+    st.mq_lane_val[0] = 500ull;
+    st.prev_mq_lane_val[0] = 400ull;
+    const uint64_t comp[3] = {450ull, 0ull, 0ull};
+    DsHazardPlan plan{};
+    accumulate_ds_hazard(st, st.live_ds, 0ull, comp, plan, /*prev_frame_only=*/true, /*cur_replay_frame_seq=*/10ull);
+    CHECK(plan.req_mq_lane_val[0] == 500ull);
+
+    st.cur_frame_seq = 10ull;
+    st.mq_lane_val[0] = 600ull;
+    st.prev_mq_lane_val[0] = 500ull;
+    DsHazardPlan plan2{};
+    accumulate_ds_hazard(st, st.live_ds, 0ull, comp, plan2, /*prev_frame_only=*/true, /*cur_replay_frame_seq=*/10ull);
+    CHECK(plan2.req_mq_lane_val[0] == 500ull);
+
+    FrameEpochWatermark wm{};
+    wm.frame_seq = 8ull;
+    wm.mq_lane_val[0] = 400ull;
+    DsHazardPlan plan3{};
+    accumulate_watermark_hazard(wm, 0ull, comp, plan3);
+    CHECK(!plan3.any_wait());
+
+    wm.mq_lane_val[0] = 480ull;
+    accumulate_watermark_hazard(wm, 0ull, comp, plan3);
+    CHECK(plan3.req_mq_lane_val[0] == 480ull);
+}
+
+TEST_CASE("scan_cb_blob_bind_pipes_extracts_unique_ids") {
+    std::vector<uint8_t> bin;
+    auto push_u32 = [&](uint32_t v) {
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
+        bin.insert(bin.end(), p, p + 4);
+    };
+    auto push_cmd = [&](SmSecCmd::Type ty, uint64_t h0, uint32_t blen, uint32_t dcnt) {
+        bin.push_back(static_cast<uint8_t>(ty));
+        uint32_t u[8]{}; int32_t iv[4]{}; float fv[4]{}; uint64_t h[4]{h0, 0, 0, 0}; uint64_t off[2]{};
+        auto put = [&](const void* ptr, size_t n) {
+            const uint8_t* p = static_cast<const uint8_t*>(ptr);
+            bin.insert(bin.end(), p, p + n);
+        };
+        put(u, sizeof(u)); put(iv, sizeof(iv)); put(fv, sizeof(fv)); put(h, sizeof(h)); put(off, sizeof(off));
+        push_u32(blen);
+        bin.insert(bin.end(), blen, 0xABu);
+        push_u32(dcnt);
+        bin.insert(bin.end(), dcnt * 4u, 0xCDu);
+    };
+    push_u32(4u);
+    push_cmd(SmSecCmd::BIND_PIPE, 0x1111ull, 0u, 0u);
+    push_cmd(SmSecCmd::PUSH_DESC, 0x9999ull, 64u, 0u);
+    push_cmd(SmSecCmd::BIND_DS,   0x8888ull, 16u, 2u);
+    push_cmd(SmSecCmd::BIND_PIPE, 0x2222ull, 0u, 0u);
+    std::vector<uint64_t> ids;
+    smrast::replay::scan_cb_blob_bind_pipes(bin.data(), bin.size(), ids);
+    REQUIRE(ids.size() == 2u);
+    CHECK(ids[0] == 0x1111ull);
+    CHECK(ids[1] == 0x2222ull);
+}

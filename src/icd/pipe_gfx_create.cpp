@@ -308,6 +308,14 @@ static void sm_cleanup_failed_gfx_pipe(SmDevice* dev, SmPipeline* sp) {
         sp->fs_m4_nobind_vars[v] = VK_NULL_HANDLE;
     }
     if (sp->fs_m4_nobind_mod) { dev->fn.DestroyShaderModule(dev->real_dev, sp->fs_m4_nobind_mod, nullptr); sp->fs_m4_nobind_mod = VK_NULL_HANDLE; }
+    for (int v = 0; v < 64; ++v) {
+        if (sp->fs_m4_a2_vars[v]) dev->fn.DestroyPipeline(dev->real_dev, sp->fs_m4_a2_vars[v], nullptr);
+        sp->fs_m4_a2_vars[v] = VK_NULL_HANDLE;
+        if (sp->fs_m4_a2_nobind_vars[v]) dev->fn.DestroyPipeline(dev->real_dev, sp->fs_m4_a2_nobind_vars[v], nullptr);
+        sp->fs_m4_a2_nobind_vars[v] = VK_NULL_HANDLE;
+    }
+    if (sp->fs_m4_a2_mod) { dev->fn.DestroyShaderModule(dev->real_dev, sp->fs_m4_a2_mod, nullptr); sp->fs_m4_a2_mod = VK_NULL_HANDLE; }
+    if (sp->fs_m4_a2_nobind_mod) { dev->fn.DestroyShaderModule(dev->real_dev, sp->fs_m4_a2_nobind_mod, nullptr); sp->fs_m4_a2_nobind_mod = VK_NULL_HANDLE; }
     sp->fs_comp_pipe = VK_NULL_HANDLE; sp->fs_pers_pipe = VK_NULL_HANDLE;
     sp->fs_quad_pipe = VK_NULL_HANDLE;
     sp->fs_mode5_atest_pipe = VK_NULL_HANDLE;
@@ -572,7 +580,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateGraphicsPipelines(
                     case VK_DYNAMIC_STATE_DISCARD_RECTANGLE_MODE_EXT:      dyn_mask2 |= (1u << 3u); break;
                     case VK_DYNAMIC_STATE_VERTEX_INPUT_EXT:                dyn_mask2 |= (1u << 4u); sp->has_dyn_vtx_input = true; break;
                     case VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_EXT:            dyn_mask2 |= (1u << 5u); break;
-                    case VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR:       dyn_mask2 |= (1u << 6u); sp->has_vrs_state = true; break;
+                    case VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR:       dyn_mask2 |= (1u << 6u); break;
                     case VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_ENABLE_EXT:     dyn_mask2 |= (1u << 9u); break;
                     default: break;
                 }
@@ -694,7 +702,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateGraphicsPipelines(
                     sp->vrs_comb[0] = fsr->combinerOps[0];
                     sp->vrs_comb[1] = fsr->combinerOps[1];
                     static_assert(VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR == 0, "KEEP must be 0");
-                    if (sm_is_nontrivial_vrs(sp->vrs_w, sp->vrs_h, (uint32_t)sp->vrs_comb[0], (uint32_t)sp->vrs_comb[1])) {
+                    if (sp->vrs_w > 1u || sp->vrs_h > 1u) {
                         sp->has_vrs_state = true;
                     }
                 } else if (n->sType == VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR) {
@@ -718,8 +726,10 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateGraphicsPipelines(
                 }
             }
         }
+        // Dynamic-rendering VRS attachment presence is evaluated per-draw in draw_core (eff_vrs_active),
+        // which routes active VRS draws to the lazy Wave-A2 Mode-4 module without penalizing 1x1 draws.
         if ((gci.flags & VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR) &&
-            (sp->vrs_comb[1] != VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR || (dyn_mask2 & (1u << 6u)) != 0u)) {
+            sp->vrs_comb[1] != VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR && (dyn_mask2 & (1u << 6u)) == 0u) {
             sp->has_vrs_state = true;
         }
         sp->dyn_state_mask = dyn_mask;
@@ -911,9 +921,11 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateGraphicsPipelines(
                 if (spd_sp && spd_sp->vrs_attach_idx >= 0) rp_has_vrs = true;
             }
             pend->fs_hints.has_adv_blend = sp->has_adv_blend;
-            pend->fs_hints.has_vrs = sp->has_vrs_state || rp_has_vrs || ((dyn_mask2 & (1u << 6u)) != 0u);
+            // Bake Wave-A2 / VRS into default FS/Mode-4 lowering only when statically active;
+            // dynamic-only VRS / sample-locations pipelines keep fast Mode-5, fast Mode-4, and fused VS+FS
+            // for 1x1 non-Wave-A2 draws and lazily compile fs_m4_a2_* when draw-time wave_a2_m4 activates.
+            pend->fs_hints.has_vrs = sp->has_vrs_state || rp_has_vrs;
             pend->fs_hints.has_wave_a2_m4 = (sp->cons_rast_mode != 0u) || sp->sample_locs_en ||
-                                            ((dyn_mask2 & ((1u << 5u) | (1u << 9u))) != 0u) ||
                                             pend->fs_hints.has_vrs || pend->fs_hints.has_adv_blend;
             // Per Vulkan VK_KHR_dynamic_rendering_local_read (VUID-vkCmdDraw-pColorAttachmentLocations-09529),
             // omitting VkRenderingAttachmentLocationInfo fixes locations to identity (0..N-1) even when the
@@ -1015,6 +1027,12 @@ void sm_release_pipeline(SmDevice* dev, SmPipeline* sp) {
     for (int v = 0; v < 64; ++v)
         if (sp->fs_m4_nobind_vars[v]) dev->fn.DestroyPipeline(dev->real_dev, sp->fs_m4_nobind_vars[v], nullptr);
     if (sp->fs_m4_nobind_mod)        dev->fn.DestroyShaderModule(dev->real_dev, sp->fs_m4_nobind_mod, nullptr);
+    for (int v = 0; v < 64; ++v) {
+        if (sp->fs_m4_a2_vars[v])        dev->fn.DestroyPipeline(dev->real_dev, sp->fs_m4_a2_vars[v], nullptr);
+        if (sp->fs_m4_a2_nobind_vars[v]) dev->fn.DestroyPipeline(dev->real_dev, sp->fs_m4_a2_nobind_vars[v], nullptr);
+    }
+    if (sp->fs_m4_a2_mod)            dev->fn.DestroyShaderModule(dev->real_dev, sp->fs_m4_a2_mod, nullptr);
+    if (sp->fs_m4_a2_nobind_mod)     dev->fn.DestroyShaderModule(dev->real_dev, sp->fs_m4_a2_nobind_mod, nullptr);
     if (sp->vsfs_quad_pipe && sp->vsfs_quad_pipe != reinterpret_cast<VkPipeline>((uintptr_t)1))
         dev->fn.DestroyPipeline(dev->real_dev, sp->vsfs_quad_pipe, nullptr);
     if (sp->vs_nobind_pipe)    dev->fn.DestroyPipeline(dev->real_dev, sp->vs_nobind_pipe, nullptr);

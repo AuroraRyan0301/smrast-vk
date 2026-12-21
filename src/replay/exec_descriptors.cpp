@@ -61,9 +61,10 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
             bound_non_uab_ds.erase(dsid);
             uab_slot_write_gen.erase(dsid);
             ds_is_uab[dsid] = (mit != dsl_metas.end() && mit->second.is_uab);
+            ds_is_uab_uwp[dsid] = (mit != dsl_metas.end() && mit->second.is_uab_uwp);
             ds_to_dsl[dsid] = dslid;
             ds_slot_views.erase(dsid);
-            compat_ds_cache.erase(dsid);
+            if (!compat_ds_cache.empty()) compat_ds_cache.erase(dsid);
             if (recycle_eligible) {
                 ds_recycler.track_live(dsid, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ds)), dslid);
             }
@@ -87,11 +88,14 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
 #endif
         scratch_mutated_ds.clear();
         scratch_mutated_uab_prev_ds.clear();
-        const uint32_t cur_uab_gen = static_cast<uint32_t>(replay_frame_seq);
-        const bool track_uab = (!sync_mode && !cur_exec_is_init);
+        const uint32_t cur_uab_gen = cur_exec_is_init ? 1u : static_cast<uint32_t>(replay_frame_seq);
+        const bool track_uab = !sync_mode;
+        bool need_uab_f2_wait_w = false;
         uint64_t last_w_dsid = UINT64_MAX;
         VkDescriptorSet last_w_ds = VK_NULL_HANDLE;
         bool last_w_uab = false;
+        bool last_w_is_uab_raw = false;
+        bool last_w_uab_uwp = false;
         const DsBindEpoch* last_w_bound = nullptr;
         bool last_w_added_full = false, last_w_added_prev = false;
         for (uint32_t i = 0; i < wc; ++i) {
@@ -100,7 +104,9 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                 last_w_dsid = dsid;
                 auto dit = dss.find(dsid);
                 last_w_ds = (dit != dss.end()) ? dit->second : VK_NULL_HANDLE;
-                last_w_uab = track_uab && is_ds_uab(dsid);
+                last_w_is_uab_raw = is_ds_uab(dsid);
+                last_w_uab_uwp = last_w_is_uab_raw && is_ds_uab_uwp(dsid);
+                last_w_uab = track_uab && last_w_is_uab_raw;
                 last_w_bound = nullptr;
                 if (!sync_mode && !bound_non_uab_ds.empty()) {
                     auto bit = bound_non_uab_ds.find(dsid);
@@ -111,14 +117,43 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
             uint32_t b = c.u32(), ae = c.u32(), dc = c.u32(), dt = c.u32();
             if (last_w_uab && dc > 0u) {
                 if (last_w_bound && !last_w_added_full) {
-                    const bool same_frame_bound = (last_w_bound->cur_frame_seq == replay_frame_seq);
                     static bool uab_prev_only = (getenv("SMRAST_UAB_PREV_ONLY") != nullptr && atoi(getenv("SMRAST_UAB_PREV_ONLY")) != 0);
-                    if (!uab_prev_only && (!same_frame_bound || uab_range_written_this_frame(dsid, b, ae, dc, cur_uab_gen))) {
+                    if (cur_exec_is_init) {
                         scratch_mutated_ds.push_back(dsid);
                         last_w_added_full = true;
-                    } else if (!last_w_added_prev) {
-                        scratch_mutated_uab_prev_ds.push_back(dsid);
-                        last_w_added_prev = true;
+                    } else if (last_w_uab_uwp && !uab_prev_only) {
+                        const bool out_of_range = (ae > kMaxTrackedUabSlots || dc > kMaxTrackedUabSlots - ae);
+                        uint32_t max_g = 0u;
+                        if (!out_of_range) {
+                            if (const auto* dv = uab_find_gen_vec(dsid, b)) {
+                                const size_t end = std::min<size_t>(dv->size(), (size_t)ae + dc);
+                                for (size_t si = ae; si < end; ++si) {
+                                    const uint32_t g = (*dv)[si];
+                                    if (g > max_g) max_g = g;
+                                }
+                            }
+                        }
+                        const UabWaitKind wk = classify_uab_slot_write_hazard(max_g, cur_uab_gen, out_of_range);
+                        if (wk == UabWaitKind::CurFrame) {
+                            scratch_mutated_ds.push_back(dsid);
+                            last_w_added_full = true;
+                        } else if (wk == UabWaitKind::PrevFrame) {
+                            if (!last_w_added_prev) {
+                                scratch_mutated_uab_prev_ds.push_back(dsid);
+                                last_w_added_prev = true;
+                            }
+                        } else if (wk == UabWaitKind::FrameMinus2) {
+                            need_uab_f2_wait_w = true;
+                        }
+                    } else {
+                        const bool same_frame_bound = (last_w_bound->cur_frame_seq == replay_frame_seq);
+                        if (!uab_prev_only && (!same_frame_bound || uab_range_written_this_frame(dsid, b, ae, dc, cur_uab_gen))) {
+                            scratch_mutated_ds.push_back(dsid);
+                            last_w_added_full = true;
+                        } else if (!last_w_added_prev) {
+                            scratch_mutated_uab_prev_ds.push_back(dsid);
+                            last_w_added_prev = true;
+                        }
                     }
                 }
                 uab_mark_range_written(dsid, b, ae, dc, cur_uab_gen);
@@ -200,7 +235,7 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                         ii.imageView = lv ? lv : ((r_v == 0 && has_null_desc) ? VK_NULL_HANDLE : dummy_view);
                     }
                     ii.imageLayout = (lay == VK_IMAGE_LAYOUT_UNDEFINED) ? VK_IMAGE_LAYOUT_GENERAL : lay;
-                    if (r_v != 0ull && dc <= 16u && (ae + k) < 64u && !ds_is_uab[dsid] &&
+                    if (r_v != 0ull && dc <= 16u && (ae + k) < 64u && !last_w_is_uab_raw &&
                         (w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
                          w.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
                          w.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)) {
@@ -217,7 +252,7 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                     VkBufferView lbv = r_bv ? lookup(bviews, r_bv) : VK_NULL_HANDLE;
                     if (r_bv && !lbv) stat_missing_handle++;
                     scratch_tvs[ref_off + k] = lbv ? lbv : ((r_bv == 0 && has_null_desc) ? VK_NULL_HANDLE : dummy_bview);
-                    if (r_bv != 0ull && dc <= 16u && (ae + k) < 64u && !ds_is_uab[dsid] &&
+                    if (r_bv != 0ull && dc <= 16u && (ae + k) < 64u && !last_w_is_uab_raw &&
                         (w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER ||
                          w.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER)) {
                         ds_slot_views[dsid][(static_cast<uint64_t>(b) << 32u) | (ae + k)] = {w.descriptorType, r_bv, 0ull, VK_IMAGE_LAYOUT_UNDEFINED};
@@ -273,6 +308,7 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
         } else {
             if (!scratch_mutated_ds.empty()) resolve_or_rename_ds_hazards(false);
             if (!scratch_mutated_uab_prev_ds.empty()) resolve_ds_hazards(scratch_mutated_uab_prev_ds, /*prev_frame_only=*/true);
+            else if (need_uab_f2_wait_w && scratch_mutated_ds.empty() && replay_frame_seq >= 3ull) wait_frame_epoch_watermark(replay_frame_seq - 2ull);
         }
         if (!scratch_ws.empty()) {
             UpdateDescriptorSets(dev, (uint32_t)scratch_ws.size(), scratch_ws.data(), 0, nullptr);
@@ -307,61 +343,149 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
         scratch_cp_dst_dsids.reserve(cc);
         scratch_mutated_ds.clear();
         scratch_mutated_uab_prev_ds.clear();
-        const uint32_t cur_uab_gen = static_cast<uint32_t>(replay_frame_seq);
-        const bool track_uab = (!sync_mode && !cur_exec_is_init);
-        uint64_t last_cd_id = UINT64_MAX;
-        VkDescriptorSet last_cd_ds = VK_NULL_HANDLE;
-        bool last_cd_uab = false;
-        const DsBindEpoch* last_cd_bound = nullptr;
-        bool last_cd_added_full = false, last_cd_added_prev = false;
-        uint64_t last_cs_id = UINT64_MAX;
-        bool last_cs_uab = false;
+        const uint32_t cur_uab_gen = cur_exec_is_init ? 1u : static_cast<uint32_t>(replay_frame_seq);
+        const bool track_uab = !sync_mode;
+        bool need_uab_f2_wait_cp = false;
+        struct CopyDstCache {
+            uint64_t id = UINT64_MAX;
+            VkDescriptorSet ds = VK_NULL_HANDLE;
+            bool is_uab_raw = false;
+            bool is_uab_uwp = false;
+            bool is_uab = false;
+            const DsBindEpoch* bound = nullptr;
+            bool added_full = false;
+            bool added_prev = false;
+            uint32_t gen_binding = UINT32_MAX;
+            std::vector<uint32_t>* gen_vec = nullptr;
+        };
+        struct CopySrcCache {
+            uint64_t id = UINT64_MAX;
+            VkDescriptorSet ds = VK_NULL_HANDLE;
+            bool is_uab_raw = false;
+        };
+        CopyDstCache dst_cache[4];
+        uint32_t dst_evict = 0u;
+        CopySrcCache src_cache[4];
+        uint32_t src_evict = 0u;
+        // Dedup sets if >4 distinct dstSets occur in one COPY_DS batch
+        auto push_unique = [](std::vector<uint64_t>& vec, uint64_t id) {
+            for (uint64_t v : vec) if (v == id) return;
+            vec.push_back(id);
+        };
+        static bool uab_prev_only_cp = (getenv("SMRAST_UAB_PREV_ONLY") != nullptr && atoi(getenv("SMRAST_UAB_PREV_ONLY")) != 0);
         for (uint32_t i = 0; i < cc; ++i) {
             VkCopyDescriptorSet cp{VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET};
             uint64_t src_id = c.u64();
-            cp.srcSet = (src_id == last_cd_id) ? last_cd_ds : lookup(dss, src_id);
+            CopySrcCache* sce = nullptr;
+            for (uint32_t ci = 0u; ci < 4u; ++ci) {
+                if (src_cache[ci].id == src_id) { sce = &src_cache[ci]; break; }
+            }
+            if (!sce) {
+                sce = &src_cache[src_evict++ & 3u];
+                sce->id = src_id;
+                sce->ds = lookup(dss, src_id);
+                sce->is_uab_raw = is_ds_uab(src_id);
+            }
+            cp.srcSet = sce->ds;
             cp.srcBinding = c.u32();
             cp.srcArrayElement = c.u32();
             uint64_t dst_id = c.u64();
-            if (dst_id != last_cd_id) {
-                last_cd_id = dst_id;
-                last_cd_ds = (dst_id == src_id) ? cp.srcSet : lookup(dss, dst_id);
-                last_cd_uab = track_uab && is_ds_uab(dst_id);
-                last_cd_bound = nullptr;
+            CopyDstCache* dce = nullptr;
+            for (uint32_t ci = 0u; ci < 4u; ++ci) {
+                if (dst_cache[ci].id == dst_id) { dce = &dst_cache[ci]; break; }
+            }
+            if (!dce) {
+                dce = &dst_cache[dst_evict++ & 3u];
+                dce->id = dst_id;
+                dce->ds = (dst_id == src_id) ? sce->ds : lookup(dss, dst_id);
+                dce->is_uab_raw = (dst_id == src_id) ? sce->is_uab_raw : is_ds_uab(dst_id);
+                dce->is_uab_uwp = dce->is_uab_raw && is_ds_uab_uwp(dst_id);
+                dce->is_uab = track_uab && dce->is_uab_raw;
+                dce->bound = nullptr;
                 if (!sync_mode && !bound_non_uab_ds.empty()) {
                     auto bit = bound_non_uab_ds.find(dst_id);
-                    if (bit != bound_non_uab_ds.end()) last_cd_bound = &bit->second;
+                    if (bit != bound_non_uab_ds.end()) dce->bound = &bit->second;
                 }
-                last_cd_added_full = last_cd_added_prev = false;
+                dce->added_full = false;
+                dce->added_prev = false;
+                dce->gen_binding = UINT32_MAX;
+                dce->gen_vec = nullptr;
             }
-            cp.dstSet = last_cd_ds;
+            cp.dstSet = dce->ds;
             cp.dstBinding = c.u32();
             cp.dstArrayElement = c.u32();
             cp.descriptorCount = c.u32();
-            if (last_cd_uab && cp.descriptorCount > 0u) {
-                if (last_cd_bound && !last_cd_added_full) {
-                    const bool same_frame_bound = (last_cd_bound->cur_frame_seq == replay_frame_seq);
-                    static bool uab_prev_only_cp = (getenv("SMRAST_UAB_PREV_ONLY") != nullptr && atoi(getenv("SMRAST_UAB_PREV_ONLY")) != 0);
-                    if (!uab_prev_only_cp && (!same_frame_bound || uab_range_written_this_frame(dst_id, cp.dstBinding, cp.dstArrayElement, cp.descriptorCount, cur_uab_gen))) {
-                        scratch_mutated_ds.push_back(dst_id);
-                        last_cd_added_full = true;
-                    } else if (!last_cd_added_prev) {
-                        scratch_mutated_uab_prev_ds.push_back(dst_id);
-                        last_cd_added_prev = true;
+            if (dce->is_uab && cp.descriptorCount > 0u) {
+                const bool in_range = (cp.dstArrayElement <= kMaxTrackedUabSlots &&
+                                       cp.descriptorCount <= kMaxTrackedUabSlots - cp.dstArrayElement);
+                std::vector<uint32_t>* dv = nullptr;
+                if (in_range) {
+                    if (dce->gen_binding != cp.dstBinding || !dce->gen_vec) {
+                        dce->gen_vec = &uab_slot_write_gen[dst_id][cp.dstBinding];
+                        dce->gen_binding = cp.dstBinding;
+                    }
+                    dv = dce->gen_vec;
+                }
+                if (dce->bound && !dce->added_full) {
+                    if (cur_exec_is_init) {
+                        push_unique(scratch_mutated_ds, dst_id);
+                        dce->added_full = true;
+                    } else if (dce->is_uab_uwp && !uab_prev_only_cp) {
+                        uint32_t max_g = 0u;
+                        if (in_range && dv) {
+                            const size_t end = std::min<size_t>(dv->size(), (size_t)cp.dstArrayElement + cp.descriptorCount);
+                            const uint32_t* dp = dv->data();
+                            for (size_t si = cp.dstArrayElement; si < end; ++si) {
+                                const uint32_t g = dp[si];
+                                if (g > max_g) max_g = g;
+                            }
+                        }
+                        const UabWaitKind wk = classify_uab_slot_write_hazard(max_g, cur_uab_gen, !in_range);
+                        if (wk == UabWaitKind::CurFrame) {
+                            push_unique(scratch_mutated_ds, dst_id);
+                            dce->added_full = true;
+                        } else if (wk == UabWaitKind::PrevFrame) {
+                            if (!dce->added_prev) {
+                                push_unique(scratch_mutated_uab_prev_ds, dst_id);
+                                dce->added_prev = true;
+                            }
+                        } else if (wk == UabWaitKind::FrameMinus2) {
+                            need_uab_f2_wait_cp = true;
+                        }
+                    } else {
+                        const bool same_frame_bound = (dce->bound->cur_frame_seq == replay_frame_seq);
+                        bool written_this_frame = !in_range;
+                        if (!written_this_frame && same_frame_bound && dv) {
+                            const size_t end = std::min<size_t>(dv->size(), (size_t)cp.dstArrayElement + cp.descriptorCount);
+                            for (size_t si = cp.dstArrayElement; si < end; ++si) {
+                                if ((*dv)[si] == cur_uab_gen) { written_this_frame = true; break; }
+                            }
+                        }
+                        if (!uab_prev_only_cp && (!same_frame_bound || written_this_frame)) {
+                            push_unique(scratch_mutated_ds, dst_id);
+                            dce->added_full = true;
+                        } else if (!dce->added_prev) {
+                            push_unique(scratch_mutated_uab_prev_ds, dst_id);
+                            dce->added_prev = true;
+                        }
                     }
                 }
-                if (src_id != last_cs_id) { last_cs_id = src_id; last_cs_uab = is_ds_uab(src_id); }
-                if (last_cs_uab) {
+                if (sce->is_uab_raw) {
                     // Propagate original authoring generation across UAB-to-UAB heap mirrors (e.g. vkd3d ping-pong sync)
                     // so stale mirrored slots are not treated as freshly written this frame.
                     uab_copy_range_gen(src_id, cp.srcBinding, cp.srcArrayElement,
                                        dst_id, cp.dstBinding, cp.dstArrayElement, cp.descriptorCount);
-                } else {
-                    uab_mark_range_written(dst_id, cp.dstBinding, cp.dstArrayElement, cp.descriptorCount, cur_uab_gen);
+                } else if (dv) {
+                    const size_t need = (size_t)cp.dstArrayElement + cp.descriptorCount;
+                    if (dv->size() < need) {
+                        dv->resize(std::max<size_t>(need, std::min<size_t>(kMaxTrackedUabSlots, dv->size() ? dv->size() * 2u : 1024u)), 0u);
+                    }
+                    uint32_t* dp = dv->data();
+                    for (size_t si = cp.dstArrayElement; si < need; ++si) dp[si] = cur_uab_gen;
                 }
-            } else if (last_cd_bound && !last_cd_added_full) {
-                scratch_mutated_ds.push_back(dst_id);
-                last_cd_added_full = true;
+            } else if (dce->bound && !dce->added_full) {
+                push_unique(scratch_mutated_ds, dst_id);
+                dce->added_full = true;
             }
             if (asset_tag_active && cp.descriptorCount > 0u) {
                 if (const CowDsBindings* sb = ds_img_views.find(src_id)) {
@@ -417,7 +541,7 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                 }
             }
             if (cp.srcSet && cp.dstSet && cp.descriptorCount > 0) {
-                if (cp.descriptorCount <= 16u && !ds_is_uab[dst_id]) {
+                if (cp.descriptorCount <= 16u && !dce->is_uab_raw) {
                     auto svit = ds_slot_views.find(src_id);
                     if (svit != ds_slot_views.end()) {
                         for (uint32_t k = 0u; k < cp.descriptorCount; ++k) {
@@ -430,7 +554,7 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                         }
                     }
                 }
-                compat_ds_cache.erase(dst_id);
+                if (!compat_ds_cache.empty()) compat_ds_cache.erase(dst_id);
                 scratch_cps.push_back(cp);
                 scratch_cp_dst_dsids.push_back(dst_id);
             }
@@ -450,6 +574,8 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
             }
             if (!scratch_mutated_uab_prev_ds.empty()) {
                 resolve_ds_hazards(scratch_mutated_uab_prev_ds, /*prev_frame_only=*/true);
+            } else if (need_uab_f2_wait_cp && scratch_mutated_ds.empty() && replay_frame_seq >= 3ull) {
+                wait_frame_epoch_watermark(replay_frame_seq - 2ull);
             }
         }
         if (!scratch_cps.empty()) {
@@ -627,19 +753,23 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
         uint32_t mcnt = c.u32();
         uint32_t total_payload = c.u32();
         if (!c.ok || mcnt > (c.len - c.off) / 12u) { c.ok = false; stat_decode_errors++; break; }
-        struct SpanRec { uint64_t off; uint32_t len; };
-        struct GrpRec { uint64_t mid; std::vector<SpanRec> spans; };
-        std::vector<GrpRec> grps(mcnt);
+        auto& grps = scratch_ub_grps;
+        auto& spans = scratch_ub_spans;
+        grps.resize(mcnt);
+        spans.clear();
         uint64_t total_spans = 0;
         for (uint32_t m = 0; m < mcnt && c.ok; ++m) {
             grps[m].mid = c.u64();
             uint32_t scnt = c.u32();
             if (!c.ok || scnt > (c.len - c.off) / 12u) { c.ok = false; stat_decode_errors++; break; }
-            grps[m].spans.resize(scnt);
+            grps[m].span_off = static_cast<uint32_t>(spans.size());
+            grps[m].span_cnt = scnt;
+            const size_t base = spans.size();
+            spans.resize(base + scnt);
             total_spans += scnt;
             for (uint32_t s = 0; s < scnt && c.ok; ++s) {
-                grps[m].spans[s].off = c.u64();
-                grps[m].spans[s].len = c.u32();
+                spans[base + s].off = c.u64();
+                spans[base + s].len = c.u32();
             }
         }
         if (!c.ok) break;
@@ -713,7 +843,9 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                     auto msit = mem_sizes.find(mid);
                     if (!ab || asit == mem_alias_sizes.end() || msit == mem_sizes.end()) { all_alias_ok = false; break; }
                     VkDeviceSize msz = std::min(asit->second, msit->second);
-                    for (const auto& sp : grps[m].spans) {
+                    const uint32_t soff = grps[m].span_off, scnt = grps[m].span_cnt;
+                    for (uint32_t s = 0; s < scnt; ++s) {
+                        const auto& sp = spans[soff + s];
                         if (sp.off + sp.len > msz) { all_alias_ok = false; break; }
                     }
                     if (!all_alias_ok) break;
@@ -728,7 +860,8 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                     const bool track_mq_spans = seen_mq;
                     for (uint32_t m = 0; m < mcnt; ++m) {
                         const uint64_t mid = grps[m].mid;
-                        const size_t sc = grps[m].spans.size();
+                        const uint32_t soff = grps[m].span_off;
+                        const size_t sc = grps[m].span_cnt;
                         scratch_copy_regs.resize(sc);
                         if (sc > 0u) {
                             if (__builtin_expect(pending_ind_ib_epochs > 0u, 0)) flush_pending_ind_ib_for_mem(mid);
@@ -736,7 +869,7 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                             auto& sh = mem_shadows[mid];
                             size_t max_need = 0;
                             for (size_t s = 0; s < sc; ++s) {
-                                const size_t nd = (size_t)(grps[m].spans[s].off + grps[m].spans[s].len);
+                                const size_t nd = (size_t)(spans[soff + s].off + spans[soff + s].len);
                                 if (nd > max_need) max_need = nd;
                             }
                             if (sh.size() < max_need) {
@@ -748,7 +881,7 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                             uint8_t* sh_base = sh.data();
                             if (track_mq_spans) pending_upload_spans.reserve(pending_upload_spans.size() + sc);
                             for (size_t s = 0; s < sc; ++s) {
-                                const auto& sp = grps[m].spans[s];
+                                const auto& sp = spans[soff + s];
                                 if (p_off + sp.len <= total_payload) {
                                     uint8_t* sp_ptr = sh_base + sp.off;
                                     const uint8_t* s_ptr = payload + p_off;
@@ -812,7 +945,9 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                     uint64_t mid = grps[m].mid;
                     auto pit = mapped_ptrs.find(mid);
                     VkDeviceSize msz = mem_sizes.count(mid) ? mem_sizes[mid] : 0ull;
-                    for (const auto& sp : grps[m].spans) {
+                    const uint32_t soff = grps[m].span_off, scnt = grps[m].span_cnt;
+                    for (uint32_t si = 0; si < scnt; ++si) {
+                        const auto& sp = spans[soff + si];
                         if (pit != mapped_ptrs.end() && sp.off + sp.len <= msz && p_off + sp.len <= total_payload) {
                             const uint8_t* final_src = apply_span_to_shadow(mid, sp.off, payload + p_off, sp.len, nullptr);
                             if (can_direct) {

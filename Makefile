@@ -57,7 +57,7 @@ icd: $(TARGET) $(SHADERS)
 
 tools: $(CALLLOG_LAYER) $(CALLLOG_LAYER_JSON) $(VCLOCK_LIB) $(BUILD_DIR)/smrast_replay $(BUILD_DIR)/smrast_trace_compile $(BUILD_DIR)/smrast_compile_verify $(BUILD_DIR)/smrast_trace_graph $(BUILD_DIR)/smrast_index_forge $(BUILD_DIR)/smrast_smas02_bench
 
-ABI_SHA_SRCS := $(sort $(wildcard src/spirv_lower*.cpp src/spirv/*.cpp include/smrast_spirv*.h include/smrast/spirv/*.h shaders/*.comp))
+ABI_SHA_SRCS := $(sort $(filter-out shaders/smrast_scatter_copy.comp, $(wildcard src/spirv_lower*.cpp src/spirv/*.cpp include/smrast_spirv*.h include/smrast/spirv/*.h shaders/*.comp)))
 ABI_SHA_HDR := $(BUILD_DIR)/smrast_abi_sha.h
 
 $(BUILD_DIR):
@@ -151,6 +151,11 @@ $(BUILD_DIR)/smrast_bin_bda_striped.comp.spv: shaders/smrast_bin.comp | $(BUILD_
 
 $(BUILD_DIR)/smrast_occ_fine.comp.spv: shaders/smrast_occ_fine.comp | $(BUILD_DIR)
 	$(GLSLANG) --target-env vulkan1.3 -V $< -o $@
+
+$(BUILD_DIR)/smrast_scatter_copy_spv.h: shaders/smrast_scatter_copy.comp | $(BUILD_DIR)
+	$(GLSLANG) --target-env vulkan1.2 -V --vn kSmRastScatterCopySpv $< -o $@
+
+$(BUILD_DIR)/replay/engine_sync.o: $(BUILD_DIR)/smrast_scatter_copy_spv.h
 
 $(BUILD_DIR)/%.comp.spv: shaders/%.comp | $(BUILD_DIR)
 	$(GLSLANG) --target-env vulkan1.3 -V $< -o $@

@@ -176,8 +176,8 @@ bool VkReplayEngine::record_seccmd_render_pass(VkCommandBuffer cb, const SmSecCm
                 rbi.framebuffer = lookup(fbs, cmd.h[1]);
                 rbi.renderArea = {{cmd.i[0], cmd.i[1]}, {cmd.u[0], cmd.u[1]}};
                 rbi.clearValueCount = cmd.u[2];
-                rbi.pClearValues = (cmd.u[2] && cmd.blob.size() >= cmd.u[2] * sizeof(VkClearValue))
-                    ? reinterpret_cast<const VkClearValue*>(cmd.blob.data()) : nullptr;
+                rbi.pClearValues = (cmd.u[2] && cmd.blob_size() >= cmd.u[2] * sizeof(VkClearValue))
+                    ? reinterpret_cast<const VkClearValue*>(cmd.blob_data()) : nullptr;
                 if (__builtin_expect(tap_norm && tap_frame.deferred_gbuf_cnt > 0u, 0)) {
                     auto fbm_it = fb_metas.find(cmd.h[1]);
                     if (fbm_it != fb_metas.end()) {
@@ -210,10 +210,10 @@ bool VkReplayEngine::record_seccmd_render_pass(VkCommandBuffer cb, const SmSecCm
                 break;
             }
             case SmSecCmd::BEGIN_REND: {
-                if (CmdBeginRendering && cmd.blob.size() >= sizeof(VkRenderingInfo)) {
+                if (CmdBeginRendering && cmd.blob_size() >= sizeof(VkRenderingInfo)) {
                     VkRenderingInfo ri{};
                     size_t off = 0;
-                    std::memcpy(&ri, cmd.blob.data() + off, sizeof(VkRenderingInfo)); off += sizeof(VkRenderingInfo);
+                    std::memcpy(&ri, cmd.blob_data() + off, sizeof(VkRenderingInfo)); off += sizeof(VkRenderingInfo);
                     ri.pNext = nullptr;
                     uint32_t nc = cmd.u[0], has_dep = cmd.u[1], has_stn = cmd.u[2];
                     std::vector<VkRenderingAttachmentInfo> cols(nc);
@@ -227,7 +227,7 @@ bool VkReplayEngine::record_seccmd_render_pass(VkCommandBuffer cb, const SmSecCm
                         }
                     };
                     for (uint32_t k = 0; k < nc; ++k) {
-                        std::memcpy(&cols[k], cmd.blob.data() + off, sizeof(VkRenderingAttachmentInfo));
+                        std::memcpy(&cols[k], cmd.blob_data() + off, sizeof(VkRenderingAttachmentInfo));
                         off += sizeof(VkRenderingAttachmentInfo);
                         cols[k].pNext = nullptr;
                         col_vids[k] = (uint64_t)(uintptr_t)cols[k].imageView;
@@ -244,7 +244,7 @@ bool VkReplayEngine::record_seccmd_render_pass(VkCommandBuffer cb, const SmSecCm
                     VkRenderingAttachmentInfo dep{}, stn{};
                     uint64_t dep_vid = 0;
                     if (has_dep) {
-                        std::memcpy(&dep, cmd.blob.data() + off, sizeof(VkRenderingAttachmentInfo)); off += sizeof(VkRenderingAttachmentInfo);
+                        std::memcpy(&dep, cmd.blob_data() + off, sizeof(VkRenderingAttachmentInfo)); off += sizeof(VkRenderingAttachmentInfo);
                         dep.pNext = nullptr;
                         dep_vid = (uint64_t)(uintptr_t)dep.imageView;
                         const uint64_t dres_vid = (uint64_t)(uintptr_t)dep.resolveImageView;
@@ -257,7 +257,7 @@ bool VkReplayEngine::record_seccmd_render_pass(VkCommandBuffer cb, const SmSecCm
                         ri.pDepthAttachment = &dep;
                     } else ri.pDepthAttachment = nullptr;
                     if (has_stn) {
-                        std::memcpy(&stn, cmd.blob.data() + off, sizeof(VkRenderingAttachmentInfo)); off += sizeof(VkRenderingAttachmentInfo);
+                        std::memcpy(&stn, cmd.blob_data() + off, sizeof(VkRenderingAttachmentInfo)); off += sizeof(VkRenderingAttachmentInfo);
                         stn.pNext = nullptr;
                         const uint64_t stn_vid = (uint64_t)(uintptr_t)stn.imageView;
                         const uint64_t sres_vid = (uint64_t)(uintptr_t)stn.resolveImageView;
@@ -270,8 +270,8 @@ bool VkReplayEngine::record_seccmd_render_pass(VkCommandBuffer cb, const SmSecCm
                         ri.pStencilAttachment = &stn;
                     } else ri.pStencilAttachment = nullptr;
                     VkRenderingFragmentShadingRateAttachmentInfoKHR fsr_att{VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR};
-                    if (cmd.u[3] != 0u && off + sizeof(VkRenderingFragmentShadingRateAttachmentInfoKHR) <= cmd.blob.size()) {
-                        std::memcpy(&fsr_att, cmd.blob.data() + off, sizeof(fsr_att));
+                    if (cmd.u[3] != 0u && off + sizeof(VkRenderingFragmentShadingRateAttachmentInfoKHR) <= cmd.blob_size()) {
+                        std::memcpy(&fsr_att, cmd.blob_data() + off, sizeof(fsr_att));
                         off += sizeof(fsr_att);
                         fsr_att.pNext = nullptr;
                         fsr_att.imageView = lookup(views, (uint64_t)(uintptr_t)fsr_att.imageView);
@@ -701,7 +701,7 @@ bool VkReplayEngine::record_seccmd_render_pass(VkCommandBuffer cb, const SmSecCm
                             }
                             if (cols[k].resolveImageView != VK_NULL_HANDLE) {
                                 const uint64_t rvi = (uint64_t)(uintptr_t)reinterpret_cast<const VkRenderingAttachmentInfo*>(
-                                    cmd.blob.data() + sizeof(VkRenderingInfo) + k * sizeof(VkRenderingAttachmentInfo))->resolveImageView;
+                                    cmd.blob_data() + sizeof(VkRenderingInfo) + k * sizeof(VkRenderingAttachmentInfo))->resolveImageView;
                                 mark_iid(vid_to_iid(rvi));
                             }
                         }
@@ -717,7 +717,7 @@ bool VkReplayEngine::record_seccmd_render_pass(VkCommandBuffer cb, const SmSecCm
                             }
                             if (dep.resolveImageView != VK_NULL_HANDLE) {
                                 const uint64_t drvi = (uint64_t)(uintptr_t)reinterpret_cast<const VkRenderingAttachmentInfo*>(
-                                    cmd.blob.data() + sizeof(VkRenderingInfo) + nc * sizeof(VkRenderingAttachmentInfo))->resolveImageView;
+                                    cmd.blob_data() + sizeof(VkRenderingInfo) + nc * sizeof(VkRenderingAttachmentInfo))->resolveImageView;
                                 mark_iid(vid_to_iid(drvi));
                             }
                         }

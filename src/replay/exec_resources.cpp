@@ -318,6 +318,7 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
                 res_versions.on_destroy_buf(oid);
                 auto it = bufs.find(oid);
                 if (it != bufs.end()) {
+                    ssbo_capable_bufs.erase(it->second);
                     if (it->second && it->second != dummy_buf) {
                         bool defer_buf = defer;
                         if (!defer_buf && tap_rb_sem && taint_rb_ticket > last_present_waited_val &&
@@ -644,7 +645,7 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
             bci.flags &= ~VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
             br = CreateBuffer(dev, &bci, nullptr, &b);
         }
-        if (br == VK_SUCCESS && b) { bufs[id] = b; buf_sizes[id] = sz; res_versions.on_create_buf(id); }
+        if (br == VK_SUCCESS && b) { bufs[id] = b; buf_sizes[id] = sz; if ((bci.usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) != 0u) ssbo_capable_bufs.insert(b); res_versions.on_create_buf(id); }
         else {
             stat_buf_fail++;
             if (stat_buf_fail <= 10)

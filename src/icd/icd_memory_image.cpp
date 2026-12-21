@@ -943,8 +943,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImage(VkDevice d, const VkImageCreateInf
                         uint32_t common_bits = imr.memoryTypeBits & bmr.memoryTypeBits;
                         VkDeviceSize alloc_sz = std::max(imr.size, bmr.size);
                         const uint64_t kAliasPrivCapBytes = sm_config().alias_priv_cap_bytes;
-                        const bool is_alias_ci = ((ci->flags & VK_IMAGE_CREATE_ALIAS_BIT) != 0);
-                        const bool alias_cap_ok = (!is_alias_ci) ||
+                        const bool alias_cap_ok =
                             (dev->alias_priv_bytes.load(std::memory_order_relaxed) + alloc_sz <= kAliasPrivCapBytes);
                         VkDeviceMemory pmem = VK_NULL_HANDLE;
                         if (common_bits != 0 && alias_cap_ok) {
@@ -1106,7 +1105,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImage(VkDevice d, const VkImageCreateInf
             si->attach_bda = dev->fn.GetBufferDeviceAddress(dev->real_dev, &bdai);
         }
         si->real_img_mem = alias_priv_mem;
-        if (si->is_aliased && alias_priv_sz > 0) {
+        if (alias_priv_sz > 0) {
             si->alias_priv_tracked_sz = (uint64_t)alias_priv_sz;
             dev->alias_priv_bytes.fetch_add(si->alias_priv_tracked_sz, std::memory_order_relaxed);
         }
@@ -1118,7 +1117,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImage(VkDevice d, const VkImageCreateInf
         si->attach_mip = 0;
         si->attach_layer = 0;
         si->real_img_dirty_external = false;
-        if (depth) sm_ensure_image_attach_buf(dev, si); // allocates hiz_buf while keeping alias_buf!
+        // hiz_buf is allocated lazily on first RP/depth attachment use via sm_ensure_image_attach_buf().
     } else if (msaa_scale > 1u && ri != VK_NULL_HANDLE) {
         // Always back spatial-packed 2Wx2H MSAA images on private SmRast-owned VkDeviceMemory so
         // .gfxr replays (whose recorded app allocations may be sized for 1x) never OOB-bind!
@@ -1139,10 +1138,8 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImage(VkDevice d, const VkImageCreateInf
         std::lock_guard<std::mutex> lk(dev->mtx);
         dev->storage_images.push_back(si);
     }
-    if (!linear_aliased && (ci->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))) {
-        sm_ensure_image_attach_buf(dev, si);
-        if (stencil) sm_ensure_image_stencil_buf(dev, si);
-    }
+    // attach_buf, hiz_buf, and stencil_buf for non-linear-aliased images are allocated lazily on first
+    // actual attachment/clear/copy/stencil-view use (saves multi-GB VRAM on engines with thousands of RTs).
     SM_TRACE("CreateImage(%ux%u mips=%u lay=%u fmt=%d usage=0x%x til=%d alias=%d stride=%u)",
              ci->extent.width, ci->extent.height, ci->mipLevels, ci->arrayLayers,
              (int)ci->format, (unsigned)ci->usage, (int)ci->tiling, (int)linear_aliased, row_stride_px);

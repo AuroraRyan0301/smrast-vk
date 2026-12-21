@@ -689,6 +689,21 @@ int sm_stn_writeonly_mode(bool eff_stest, uint32_t front_cfg, uint32_t back_cfg)
     return (fnoop && bnoop) ? 0 : 1;
 }
 
+bool sm_stn_ro_depth_ok(bool eff_stest, uint32_t front_cfg, uint32_t back_cfg) {
+    int m = sm_stn_writeonly_mode(eff_stest, front_cfg, back_cfg);
+    if (m < 0) return false;
+    if (m == 0) return true;
+    auto idem = [](uint32_t cfg) {
+        uint32_t wm = (cfg >> 24u) & 0xFFu;
+        uint32_t pass = (cfg >> 6u) & 7u;
+        return (wm == 0u) ||
+               pass == (uint32_t)VK_STENCIL_OP_KEEP ||
+               pass == (uint32_t)VK_STENCIL_OP_ZERO ||
+               pass == (uint32_t)VK_STENCIL_OP_REPLACE;
+    };
+    return idem(front_cfg) && idem(back_cfg);
+}
+
 bool sm_mode5_enabled() {
     static const bool kNoMode5 = (false);
     return !kNoMode5 && sm_get_raster_path_mode() != SmRasterPathMode::REFERENCE;

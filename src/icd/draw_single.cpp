@@ -831,7 +831,7 @@ void DrawCoreCtx::execute_single_draw() {
         fup->ws_cursor_idx = 0u;
         fup->mat_filter_id = 0u;
         fup->extra_cfg     = (s_slot_extra_cfg & ~((7u << 12u) | 32768u | 8388608u | 0x08000000u)) |
-                             (any_col_rt ? 0x08000000u : 0u);
+                             (any_col_rt ? 0x08000000u : 0u) | ((!eff_dwrite && any_col_rt) ? 8388608u : 0u);
         if (m4_direct_ok) fup->extra_cfg2 = s_slot_fs_cpu.extra_cfg2 | 65536u;
         fup->qv_vb0_lo     = (uint32_t)(S.tile_count_bda & 0xFFFFFFFFULL);
         fup->qv_vb0_hi     = (uint32_t)(S.tile_count_bda >> 32);
@@ -885,7 +885,7 @@ void DrawCoreCtx::execute_single_draw() {
                                           dep_img != nullptr, s_slot_extra_cfg, pstats_fs_active);
         if (wave_a2_m4 && ((s_m4_vm >> 3u) & 3u) == 2u) s_m4_vm = (s_m4_vm & 39u) | (3u << 3u);
         VkPipeline s_m4_pipe = (dev->has_bda && S.tile_count_bda != 0ULL && S.tile_bins_bda != 0ULL)
-                               ? sm_get_fs_m4_pipe(dev, pipe, s_m4_vm, false, use_fs_nobind)
+                               ? sm_get_fs_m4_pipe(dev, pipe, s_m4_vm, false, use_fs_nobind, wave_a2_m4)
                                : VK_NULL_HANDLE;
         if (s_m4_pipe != VK_NULL_HANDLE && s_m4_pipe != pipe->fs_comp_pipe) {
             auto* fup = reinterpret_cast<SmFsParamsUBO*>((uint8_t*)dev->rast.fs_ubo_ptr + slot * sizeof(SmFsParamsUBO));

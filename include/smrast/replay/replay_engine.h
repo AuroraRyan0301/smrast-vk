@@ -63,6 +63,8 @@ namespace smrast::replay {
 
 using Cursor = smrast::trace::CheckedCursor;
 
+struct SecCmdRecCtx;
+
 struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     VkCommandPool cp = VK_NULL_HANDLE;
     VkCommandBuffer aux_cb = VK_NULL_HANDLE;
@@ -242,7 +244,28 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         VkSemaphore sem = VK_NULL_HANDLE;
         uint64_t sem_val = 0;
         uint64_t new_tail = 0;
+        uint32_t new_scatter_tail = UINT32_MAX;
     };
+    struct ScatterCopyChunk {
+        uint32_t src_dw = 0u;
+        uint32_t dst_dw = 0u;
+        uint32_t dw_cnt = 0u;
+        uint32_t pad    = 0u;
+    };
+    VkDescriptorSetLayout scatter_dsl = VK_NULL_HANDLE;
+    VkPipelineLayout      scatter_pl  = VK_NULL_HANDLE;
+    VkPipeline            scatter_pipe = VK_NULL_HANDLE;
+    VkBuffer              scatter_desc_buf = VK_NULL_HANDLE;
+    VkDeviceMemory        scatter_desc_mem = VK_NULL_HANDLE;
+    ScatterCopyChunk*     scatter_desc_ptr = nullptr;
+    uint32_t              scatter_desc_cap = 0u;
+    uint32_t              scatter_desc_head = 0u;
+    uint32_t              scatter_desc_tail = 0u;
+    bool                  scatter_init_tried = false;
+    std::vector<ScatterCopyChunk> scratch_scatter_chunks;
+    std::vector<VkBufferCopy>     scratch_scatter_fb_regs;
+    std::unordered_set<VkBuffer>  ssbo_capable_bufs;
+    bool ensure_scatter_copy_pipe();
     VkBuffer staging_ring_buf = VK_NULL_HANDLE;
     VkDeviceMemory staging_ring_mem = VK_NULL_HANDLE;
     uint8_t* staging_ring_ptr = nullptr;
@@ -267,13 +290,19 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     std::unordered_map<uint64_t, uint64_t> mem_full_buf_id; // existing app buffer covering (mid, 0..mem_size) with TRANSFER_DST
     std::unordered_set<uint64_t> mem_alias_failed;
     std::unordered_map<uint64_t, bool> ds_is_uab;
-    // Per-(dsid, binding) same-frame write generation for UAB sets (capped at 4M slots/binding).
+    std::unordered_map<uint64_t, bool> ds_is_uab_uwp; // UAB + VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT
+    // Per-(dsid, binding) frame write generation for UAB sets (capped at 4M slots/binding).
     static constexpr uint32_t kMaxTrackedUabSlots = 4u << 20;
     std::unordered_map<uint64_t, std::unordered_map<uint32_t, std::vector<uint32_t>>> uab_slot_write_gen;
     std::vector<uint64_t> scratch_mutated_uab_prev_ds;
+    FrameEpochWatermark frame_watermarks[16]{};
     bool is_ds_uab(uint64_t dsid) const noexcept {
         auto it = ds_is_uab.find(dsid);
         return it != ds_is_uab.end() && it->second;
+    }
+    bool is_ds_uab_uwp(uint64_t dsid) const noexcept {
+        auto it = ds_is_uab_uwp.find(dsid);
+        return it != ds_is_uab_uwp.end() && it->second;
     }
     bool uab_range_written_this_frame(uint64_t dsid, uint32_t binding, uint32_t ae, uint32_t cnt, uint32_t gen) const noexcept {
         if (cnt == 0u) return false;
@@ -390,6 +419,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     }
 
     void resolve_ds_hazards(const std::vector<uint64_t>& mutated_ds, bool prev_frame_only = false);
+    void wait_frame_epoch_watermark(uint64_t target_frame_seq);
     void resolve_or_rename_ds_hazards(bool is_copy);
     struct CoalescedMqSub {
         std::vector<VkSemaphoreSubmitInfo> w_infos;
@@ -404,8 +434,12 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     MqExecSlot coal_ms{};
     uint64_t coal_cand_lane_val = 0ull;
     uint64_t coal_new_upload_waited = 0ull;
+    bool coal_inline_had_pre = false;
     bool coal_inline_had_staging = false;
     uint64_t coal_inline_staging_end = 0ull;
+    uint64_t last_inline_upload_lane0_val = 0ull;
+    uint64_t last_lane0_upload_waited[4] = {0ull, 0ull, 0ull, 0ull};
+    uint64_t coal_new_lane0_up_waited = 0ull;
     size_t coal_total_cbs = 0u;
     std::vector<CoalescedMqSub> coal_subs;
     void flush_coalesced_mq();
@@ -426,6 +460,25 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     std::vector<VkAccelerationStructureKHR> scratch_as;
     std::vector<VkWriteDescriptorSetAccelerationStructureKHR> scratch_as_w;
 #endif
+    // Flat reusable scratch for PUSH_DESC (0 heap allocs per command)
+    std::vector<VkWriteDescriptorSet> scratch_pd_ws;
+    std::vector<VkWriteDescriptorSet> scratch_pd_out_ws;
+    std::vector<ScratchWsRef> scratch_pd_refs;
+    std::vector<VkDescriptorBufferInfo> scratch_pd_bis;
+    std::vector<VkDescriptorImageInfo> scratch_pd_iis;
+    std::vector<VkBufferView> scratch_pd_tvs;
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+    std::vector<VkAccelerationStructureKHR> scratch_pd_as;
+    std::vector<VkWriteDescriptorSetAccelerationStructureKHR> scratch_pd_asw;
+#endif
+    // Flat reusable scratch for SMCL_OP_UPLOAD_BATCH (0 nested vector allocs)
+    struct ScratchUbSpan { uint64_t off; uint32_t len; };
+    struct ScratchUbGrp  { uint64_t mid; uint32_t span_off; uint32_t span_cnt; };
+    std::vector<ScratchUbGrp>  scratch_ub_grps;
+    std::vector<ScratchUbSpan> scratch_ub_spans;
+    // Reusable per-CB recording context (avoids constructing 32 vectors per CB)
+    SecCmdRecCtx* scratch_rec_ctx = nullptr;
+    static void destroy_rec_ctx(SecCmdRecCtx* p);
 
     // Shared blob caches + current prefetched frame (set by main loop)
     SharedBlobCache* shared_cb_cache = nullptr;
@@ -476,6 +529,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     std::vector<VkDescriptorPool> dp_uab_list;
     struct DslMeta {
         bool is_uab = false;
+        bool is_uab_uwp = false;
         bool is_host_only = false;
         bool has_mutable = false;
         bool has_var_cnt = false;
@@ -1887,6 +1941,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
 
     VkPipeline resolve_pipe(uint64_t id);
     uint32_t warmup_compile_all_lazy_pipes(uint32_t num_threads, const std::string& pool_dir, ZstdDec& zstd);
+    uint32_t precompile_lazy_pipe_subset(const std::vector<uint64_t>& cand_ids, uint32_t num_threads, const std::string& pool_dir, ZstdDec& zstd);
 
     static VkImageAspectFlags tap_full_aspect(VkFormat fmt, bool is_depth);
 
@@ -2005,6 +2060,20 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     }
 
     ~VkReplayEngine() {
+        if (dev) {
+            if (scatter_pipe && DestroyPipeline) { DestroyPipeline(dev, scatter_pipe, nullptr); scatter_pipe = VK_NULL_HANDLE; }
+            if (scatter_pl && DestroyPipelineLayout) { DestroyPipelineLayout(dev, scatter_pl, nullptr); scatter_pl = VK_NULL_HANDLE; }
+            if (scatter_dsl && DestroyDescriptorSetLayout) { DestroyDescriptorSetLayout(dev, scatter_dsl, nullptr); scatter_dsl = VK_NULL_HANDLE; }
+            if (scatter_desc_buf && DestroyBuffer) { DestroyBuffer(dev, scatter_desc_buf, nullptr); scatter_desc_buf = VK_NULL_HANDLE; }
+            if (scatter_desc_mem && FreeMemory) {
+                if (scatter_desc_ptr && UnmapMemory) UnmapMemory(dev, scatter_desc_mem);
+                FreeMemory(dev, scatter_desc_mem, nullptr);
+                scatter_desc_mem = VK_NULL_HANDLE;
+                scatter_desc_ptr = nullptr;
+            }
+        }
+        destroy_rec_ctx(scratch_rec_ctx);
+        scratch_rec_ctx = nullptr;
         tap_writer.stop();
         shutdown_icd_async_and_save(false);
         if (dev && DestroyQueryPool) {

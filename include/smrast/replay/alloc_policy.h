@@ -125,18 +125,59 @@ struct DsHazardPlan {
     }
 };
 
+struct FrameEpochWatermark {
+    uint64_t frame_seq = 0ull;
+    uint64_t single_q_seq = 0ull;
+    uint64_t mq_lane_val[3] = {0ull, 0ull, 0ull};
+};
+
+enum class UabWaitKind : uint8_t {
+    NoWait = 0,        // Slot never written (g == 0): no prior frame could validly access it
+    FrameMinus2 = 1, // Slot written in F-2, F-3+, or init: wait only for F-2 (matches 2-in-flight swapchain)
+    PrevFrame = 2,   // Slot written in F-1: wait for F-1
+    CurFrame = 3,    // Slot written in F (or out-of-range): full wait on current DsBindEpoch
+};
+
+inline UabWaitKind classify_uab_slot_write_hazard(uint32_t max_prev_gen, uint32_t cur_gen,
+                                                  bool out_of_range) noexcept {
+    if (out_of_range) return UabWaitKind::CurFrame;
+    if (max_prev_gen == 0u) return UabWaitKind::NoWait;
+    if (cur_gen <= 1u) return UabWaitKind::CurFrame;
+    if (max_prev_gen == cur_gen) return UabWaitKind::CurFrame;
+    if (max_prev_gen + 1u == cur_gen) return UabWaitKind::PrevFrame;
+    return UabWaitKind::FrameMinus2;
+}
+
 inline void accumulate_ds_hazard(const DsBindEpoch& st, VkDescriptorSet cur_live_ds,
                                  uint64_t retired_sq_seq, const uint64_t lane_completed[3],
-                                 DsHazardPlan& plan, bool prev_frame_only = false) {
+                                 DsHazardPlan& plan, bool prev_frame_only = false,
+                                 uint64_t cur_replay_frame_seq = 0ull) {
     if (st.live_ds == VK_NULL_HANDLE || st.live_ds != cur_live_ds) return;
-    const uint64_t sq = prev_frame_only ? st.prev_single_q_seq : st.single_q_seq;
-    const uint64_t* lv = prev_frame_only ? st.prev_mq_lane_val : st.mq_lane_val;
+    // If prev_frame_only is requested BEFORE this set has been bound in cur_replay_frame_seq,
+    // st.mq_lane_val already holds the previous frame's epoch (not yet promoted into prev_mq_lane_val).
+    const bool use_prev = prev_frame_only &&
+                          (cur_replay_frame_seq == 0ull || st.cur_frame_seq == cur_replay_frame_seq);
+    const uint64_t sq = use_prev ? st.prev_single_q_seq : st.single_q_seq;
+    const uint64_t* lv = use_prev ? st.prev_mq_lane_val : st.mq_lane_val;
     if (sq > retired_sq_seq && sq > plan.req_single_q_seq) {
         plan.req_single_q_seq = sq;
     }
     for (uint32_t l = 0u; l < 3u; ++l) {
         if (lv[l] > lane_completed[l] && lv[l] > plan.req_mq_lane_val[l]) {
             plan.req_mq_lane_val[l] = lv[l];
+        }
+    }
+}
+
+inline void accumulate_watermark_hazard(const FrameEpochWatermark& wm,
+                                        uint64_t retired_sq_seq, const uint64_t lane_completed[3],
+                                        DsHazardPlan& plan) noexcept {
+    if (wm.single_q_seq > retired_sq_seq && wm.single_q_seq > plan.req_single_q_seq) {
+        plan.req_single_q_seq = wm.single_q_seq;
+    }
+    for (uint32_t l = 0u; l < 3u; ++l) {
+        if (wm.mq_lane_val[l] > lane_completed[l] && wm.mq_lane_val[l] > plan.req_mq_lane_val[l]) {
+            plan.req_mq_lane_val[l] = wm.mq_lane_val[l];
         }
     }
 }

@@ -486,6 +486,28 @@ void sm_save_internal_pipe_cache(SmDevice* dev, bool try_lock_only) {
 
     const size_t max_bytes = sm_nv_pcache_max_bytes();
     const std::string pcache_path = sm_get_nv_pcache_path(dev);
+    // Fast skip for mid-run opportunistic flushes (try_lock_only=true):
+    // query only the cache size (~1 us) instead of copying & fsyncing a 300+ MiB cache every time
+    // warm pipelines hit an unchanged VkPipelineCache. Final DestroyDevice/atexit flush (try_lock_only=false)
+    // always performs the full atomic merge + save.
+    if (dev->pcache_last_saved_sz > 0u && dev->pcache_state.has_stat) {
+        size_t cur_sz = 0u;
+        VkResult qres = VK_ERROR_UNKNOWN;
+        {
+            std::unique_lock<std::shared_mutex> wlk(dev->internal_pcache_rw_mtx);
+            qres = dev->fn.GetPipelineCacheData(dev->real_dev, dev->internal_pipe_cache, &cur_sz, nullptr);
+        }
+        if (qres == VK_SUCCESS && cur_sz == dev->pcache_last_saved_sz) {
+            struct stat cur_st{};
+            if (stat(pcache_path.c_str(), &cur_st) == 0 && dev->pcache_state.matches_stat(cur_st)) {
+                const uint64_t now_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                dev->pcache_saved_cnt.store(cur_dirty, std::memory_order_relaxed);
+                dev->pcache_last_save_ns.store(now_ns, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }
     auto load_cur = [&](std::vector<uint8_t>& out, bool& oversized) -> bool {
         std::unique_lock<std::shared_mutex> wlk(dev->internal_pcache_rw_mtx);
         size_t sz = 0;
@@ -725,12 +747,15 @@ void sm_start_async_compiler(SmDevice* dev) {
                         std::lock_guard<std::mutex> qlk(dev->async_mtx);
                         q_empty = dev->async_q.empty();
                     }
-                    bool save_due = (d >= s + 128u);
+                    const bool big_pcache = (dev->pcache_last_saved_sz >= (32ull << 20));
+                    const uint32_t save_step = big_pcache ? 256u : 128u;
+                    bool save_due = (d >= s + save_step);
                     if (!save_due && q_empty && d > s) {
                         const uint64_t now_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now().time_since_epoch()).count();
                         const uint64_t prev_ns = dev->pcache_last_save_ns.load(std::memory_order_relaxed);
-                        save_due = (now_ns >= prev_ns + 250000000ull);
+                        const uint64_t idle_ns = big_pcache ? 30000000000ull : 2000000000ull;
+                        save_due = (now_ns >= prev_ns + idle_ns);
                     }
                     if (save_due && !g_sm_process_exiting.load(std::memory_order_acquire)) {
                         sm_save_internal_pipe_cache(dev, true);
@@ -973,7 +998,7 @@ static VkResult sm_create_m4_var_pipe(SmDevice* dev, VkShaderModule mod, VkPipel
     return r;
 }
 
-VkPipeline sm_get_fs_m4_pipe(SmDevice* dev, SmPipeline* sp, uint32_t var_mask, bool allow_async_fallback, bool force_nobind) {
+VkPipeline sm_get_fs_m4_pipe(SmDevice* dev, SmPipeline* sp, uint32_t var_mask, bool allow_async_fallback, bool force_nobind, bool force_wave_a2) {
     if (!sp) return VK_NULL_HANDLE;
     if (sp->fs_comp_mod == VK_NULL_HANDLE) return sp->fs_comp_pipe;
     if (!(sp->fs_fused_blend_ok || sp->fs_fused_depth_ok)) return VK_NULL_HANDLE;
@@ -982,8 +1007,51 @@ VkPipeline sm_get_fs_m4_pipe(SmDevice* dev, SmPipeline* sp, uint32_t var_mask, b
     const bool sp_is_wave_a2 = (sp->fs_hints_copy.has_wave_a2_m4 || sp->fs_hints_copy.has_adv_blend ||
                                 sp->fs_hints_copy.has_vrs || sp->fs_sem.has_fragment_interlock ||
                                 sp->fs_sem.has_post_depth_coverage);
-    if (sp_is_wave_a2 && ((vm >> 3u) & 3u) == 2u) vm = (vm & 39u) | (3u << 3u);
+    const bool need_a2_fallback = force_wave_a2 && !sp_is_wave_a2;
+    if ((sp_is_wave_a2 || need_a2_fallback) && ((vm >> 3u) & 3u) == 2u) vm = (vm & 39u) | (3u << 3u);
     const bool use_nobind_m4 = (force_nobind && sp->fs_bindless_ok);
+    if (need_a2_fallback) {
+        VkPipeline* vars_arr = use_nobind_m4 ? sp->fs_m4_a2_nobind_vars : sp->fs_m4_a2_vars;
+        VkShaderModule& mod_ref = use_nobind_m4 ? sp->fs_m4_a2_nobind_mod : sp->fs_m4_a2_mod;
+        VkPipeline pa2 = __atomic_load_n(&vars_arr[vm], __ATOMIC_ACQUIRE);
+        if (pa2 != VK_NULL_HANDLE) return pa2;
+        std::lock_guard<std::mutex> lk(sp->compile_mtx);
+        pa2 = vars_arr[vm];
+        if (pa2 != VK_NULL_HANDLE) return pa2;
+        if (mod_ref == VK_NULL_HANDLE) {
+            if (sp->fs_orig_spv.empty() || !sp->layout) return VK_NULL_HANDLE;
+            SmDynUboDesc pinned_du{sp->fs_dyn_ubo_set, sp->fs_dyn_ubo_binding, sp->fs_batched_dyn_ubo_ok ? sp->fs_dyn_ubo_slot : 0xFFFFFFFFu};
+            std::vector<uint32_t> md_spv;
+            std::string md_err;
+            auto a2_hints = sp->fs_hints_copy;
+            a2_hints.has_wave_a2_m4 = true;
+            a2_hints.has_vrs = true;
+            if (use_nobind_m4) a2_hints.enable_tbuf = false;
+            const bool use_bl = (!use_nobind_m4 && sp->fs_bindless_ok);
+            if (!sm_lower_fragment_spirv_mode4(sp->fs_orig_spv, sp->fs_spec_copy.ptr(),
+                                               sp->layout->sm_set_index, a2_hints,
+                                               md_spv, md_err, &sp->pipe_dyn_ubos_copy,
+                                               use_bl, use_bl ? &sp->fs_bindless_slots : nullptr,
+                                               sp->fs_batched_push_ok,
+                                               sp->fs_batched_dyn_ubo_ok ? &pinned_du : nullptr)) {
+                fprintf(stderr, "[SmRast ERROR] Mode4-WaveA2 lower failed pipe #%u: %s\n", sp->seq_id, md_err.c_str());
+                return VK_NULL_HANDLE;
+            }
+            VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
+                                          md_spv.size() * 4u, md_spv.data()};
+            if (dev->fn.CreateShaderModule(dev->real_dev, &smci, nullptr, &mod_ref) != VK_SUCCESS)
+                return VK_NULL_HANDLE;
+        }
+        VkPipelineLayout fpl = use_nobind_m4 ? sp->layout->sm_fs_layout
+                                             : (sp->fs_canon_layout ? sp->fs_canon_layout : sp->layout->sm_fs_layout);
+        VkPipeline built = VK_NULL_HANDLE;
+        if (sm_create_m4_var_pipe(dev, mod_ref, fpl, sp->fs_spec_copy.ptr(), vm, &built, sp->seq_id) == VK_SUCCESS &&
+            built != VK_NULL_HANDLE) {
+            __atomic_store_n(&vars_arr[vm], built, __ATOMIC_RELEASE);
+            return built;
+        }
+        return VK_NULL_HANDLE;
+    }
     if (use_nobind_m4) {
         VkPipeline pnb = __atomic_load_n(&sp->fs_m4_nobind_vars[vm], __ATOMIC_ACQUIRE);
         if (pnb != VK_NULL_HANDLE) return pnb;

@@ -185,6 +185,8 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
     {
         VkPhysicalDeviceProperties base_props{};
         GetPhysicalDeviceProperties(pd, &base_props);
+        if (base_props.limits.maxStorageBufferRange > 0u) max_ssbo_range = base_props.limits.maxStorageBufferRange;
+        if (base_props.limits.maxComputeWorkGroupCount[0] > 0u) max_comp_wg_x = base_props.limits.maxComputeWorkGroupCount[0];
         smrast::common::VkCapsProbeFns pfn{};
         pfn.EnumerateDeviceExtensionProperties = EnumerateDeviceExtensionProperties;
         pfn.GetPhysicalDeviceQueueFamilyProperties = GetPhysicalDeviceQueueFamilyProperties;

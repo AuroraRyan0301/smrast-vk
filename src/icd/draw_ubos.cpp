@@ -268,11 +268,13 @@ bool DrawCoreCtx::prepare_ubos() {
         emit_low_vram = (dev_vram > 0 && dev_vram < (8ULL << 30));
     }
     const uint32_t clip_buf_stride = std::max(use_emit ? pipe->vs_out_stride_vec4 : eff_vstride, eff_vstride);
-    uint32_t req_v_raw = is_indirect ? 4000000u : (total_verts + 900000u);
+    // Aux slots (rslot > 0) are intentionally sized to 2M verts / 1M tris to save ~52% VRAM;
+    // do not force every aux slot to double to 4M/2.5M (and leak old buffers into retired_bufs) on indirect draws.
+    uint32_t req_v_raw = is_indirect ? ((rslot > 0u) ? 2000000u : 4000000u) : (total_verts + 900000u);
     uint32_t req_v = (clip_buf_stride > SM_VERT_STRIDE_VEC4)
         ? (uint32_t)std::min<uint64_t>(((uint64_t)req_v_raw * clip_buf_stride + SM_VERT_STRIDE_VEC4 - 1u) / SM_VERT_STRIDE_VEC4, 0x800000ULL)
         : req_v_raw;
-    uint32_t req_t = is_indirect ? SM_MAX_TRIS_PER_DRAW : (total_tris * (use_prim_bin ? (poly_non_fill ? 6u : 2u) : 1u) + 390000u);
+    uint32_t req_t = is_indirect ? ((rslot > 0u) ? 1000000u : SM_MAX_TRIS_PER_DRAW) : (total_tris * (use_prim_bin ? (poly_non_fill ? 6u : 2u) : 1u) + 390000u);
     if (use_emit) {
         req_t = std::max(req_t, emit_low_vram ? 1048576u : SM_MAX_TRIS_PER_DRAW);
     }

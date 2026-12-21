@@ -113,6 +113,7 @@ const SmBindlessMatEntry* sm_bd_mat_ptr(const SmCommandBuffer* scb, const SmBatc
 bool sm_vs_run_same(const SmBatchedDraw& a, const SmBatchedDraw& b, const uint8_t* push_base);
 bool sm_vs_run_less(const SmBatchedDraw& a, const SmBatchedDraw& b, const uint8_t* push_base);
 int sm_stn_writeonly_mode(bool eff_stest, uint32_t front_cfg, uint32_t back_cfg);
+bool sm_stn_ro_depth_ok(bool eff_stest, uint32_t front_cfg, uint32_t back_cfg);
 bool sm_mode5_enabled();
 void sm_wave_emit_one_bin(SmCommandBuffer* scb, const SmWaveRtJob& J, size_t wave_n, uint32_t max_pers_wgs, uint32_t bin_ctas_per_sm, uint32_t wave_split_ctas, bool& out_dpx_ok, bool disable_curast = false);
 void sm_wave_emit_one_hiz(SmCommandBuffer* scb, const SmWaveRtJob& J, size_t wave_n, uint32_t max_pers_wgs, bool pers_dh, uint32_t wave_split_ctas, bool eff_do_hiz);

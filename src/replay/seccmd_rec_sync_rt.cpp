@@ -64,7 +64,7 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
                 if (s && d && cmd.u[0]) {
                     if (__builtin_expect(pending_ind_ib_epochs != 0u, 0)) flush_pending_ind_ib_for_buf(cmd.h[1]);
                     res_versions.on_buf_write(cmd.h[1]);
-                    const auto* regs = reinterpret_cast<const VkBufferCopy*>(cmd.blob.data());
+                    const auto* regs = reinterpret_cast<const VkBufferCopy*>(cmd.blob_data());
                     if (__builtin_expect(asset_tag_active, 0)) {
                         if (ib_slice_cached_bufs.count(cmd.h[1]) != 0u) {
                             for (uint32_t ri = 0; ri < cmd.u[0]; ++ri) {
@@ -94,7 +94,7 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
                 if (s && d && cmd.u[1]) {
                     if (__builtin_expect(tap_norm && tap_frame.deferred_gbuf_cnt > 0u, 0)) tap_flush_deferred_gbuf_img(cb, cmd.h[1], active_cr, &cur_cr);
                     res_versions.on_img_write(cmd.h[1]);
-                    const auto* regs = reinterpret_cast<const VkBufferImageCopy*>(cmd.blob.data());
+                    const auto* regs = reinterpret_cast<const VkBufferImageCopy*>(cmd.blob_data());
                     if (__builtin_expect(asset_tag_active, 0)) {
                         tag_copy_buf_to_img_assets(cmd.h[0], cmd.h[1], cmd.u[1], regs);
                     }
@@ -106,7 +106,7 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
                 VkImage s = lookup(imgs, cmd.h[0]); VkBuffer d = lookup(bufs, cmd.h[1]);
                 if (s && d && cmd.u[1]) {
                     if (__builtin_expect(pending_ind_ib_epochs != 0u, 0)) flush_pending_ind_ib_for_buf(cmd.h[1]);
-                    CmdCopyImageToBuffer(cb, s, (VkImageLayout)cmd.u[0], d, cmd.u[1], reinterpret_cast<const VkBufferImageCopy*>(cmd.blob.data()));
+                    CmdCopyImageToBuffer(cb, s, (VkImageLayout)cmd.u[0], d, cmd.u[1], reinterpret_cast<const VkBufferImageCopy*>(cmd.blob_data()));
                 }
                 break;
             }
@@ -117,14 +117,14 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
             }
             case SmSecCmd::UPD_BUF: {
                 VkBuffer b = lookup(bufs, cmd.h[0]);
-                if (b && !cmd.blob.empty()) { if (__builtin_expect(pending_ind_ib_epochs != 0u, 0)) flush_pending_ind_ib_for_buf(cmd.h[0]); res_versions.on_buf_write(cmd.h[0]); CmdUpdateBuffer(cb, b, cmd.off[0], cmd.off[1], cmd.blob.data()); }
+                if (b && !cmd.blob_empty()) { if (__builtin_expect(pending_ind_ib_epochs != 0u, 0)) flush_pending_ind_ib_for_buf(cmd.h[0]); res_versions.on_buf_write(cmd.h[0]); CmdUpdateBuffer(cb, b, cmd.off[0], cmd.off[1], cmd.blob_data()); }
                 break;
             }
             case SmSecCmd::CLEAR_ATT: {
                 uint32_t ac = cmd.u[0], rc = cmd.u[1];
                 if (ac && rc) {
-                    const auto* atts = reinterpret_cast<const VkClearAttachment*>(cmd.blob.data());
-                    const auto* rects = reinterpret_cast<const VkClearRect*>(cmd.blob.data() + ac * sizeof(VkClearAttachment));
+                    const auto* atts = reinterpret_cast<const VkClearAttachment*>(cmd.blob_data());
+                    const auto* rects = reinterpret_cast<const VkClearRect*>(cmd.blob_data() + ac * sizeof(VkClearAttachment));
                     CmdClearAttachments(cb, ac, atts, rc, rects);
                 }
                 break;
@@ -141,8 +141,8 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
                 if (im && cmd.u[1]) {
                     if (__builtin_expect(tap_norm && tap_frame.deferred_gbuf_cnt > 0u, 0)) tap_flush_deferred_gbuf_img(cb, cmd.h[0], active_cr, &cur_cr);
                     CmdClearColorImage(cb, im, (VkImageLayout)cmd.u[0],
-                        reinterpret_cast<const VkClearColorValue*>(cmd.blob.data()), cmd.u[1],
-                        reinterpret_cast<const VkImageSubresourceRange*>(cmd.blob.data() + sizeof(VkClearColorValue)));
+                        reinterpret_cast<const VkClearColorValue*>(cmd.blob_data()), cmd.u[1],
+                        reinterpret_cast<const VkImageSubresourceRange*>(cmd.blob_data() + sizeof(VkClearColorValue)));
                 }
                 break;
             }
@@ -151,8 +151,8 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
                 if (im && cmd.u[1]) {
                     if (__builtin_expect(tap_norm && tap_frame.deferred_gbuf_cnt > 0u, 0)) tap_flush_deferred_gbuf_img(cb, cmd.h[0], active_cr, &cur_cr);
                     CmdClearDepthStencilImage(cb, im, (VkImageLayout)cmd.u[0],
-                        reinterpret_cast<const VkClearDepthStencilValue*>(cmd.blob.data()), cmd.u[1],
-                        reinterpret_cast<const VkImageSubresourceRange*>(cmd.blob.data() + sizeof(VkClearDepthStencilValue)));
+                        reinterpret_cast<const VkClearDepthStencilValue*>(cmd.blob_data()), cmd.u[1],
+                        reinterpret_cast<const VkImageSubresourceRange*>(cmd.blob_data() + sizeof(VkClearDepthStencilValue)));
                 }
                 break;
             }
@@ -165,7 +165,7 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
                 if (s && d && cmd.u[2]) {
                     if (__builtin_expect(tap_norm && tap_frame.deferred_gbuf_cnt > 0u, 0)) tap_flush_deferred_gbuf_img(cb, cmd.h[1], active_cr, &cur_cr);
                     CmdBlitImage(cb, s, (VkImageLayout)cmd.u[0], d, (VkImageLayout)cmd.u[1], cmd.u[2],
-                        reinterpret_cast<const VkImageBlit*>(cmd.blob.data()), (VkFilter)cmd.u[3]);
+                        reinterpret_cast<const VkImageBlit*>(cmd.blob_data()), (VkFilter)cmd.u[3]);
                 }
                 break;
             }
@@ -201,7 +201,7 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
                 if (s && d && cmd.u[2] && CmdCopyImage) {
                     if (__builtin_expect(tap_norm && tap_frame.deferred_gbuf_cnt > 0u, 0)) tap_flush_deferred_gbuf_img(cb, cmd.h[1], active_cr, &cur_cr);
                     CmdCopyImage(cb, s, (VkImageLayout)cmd.u[0], d, (VkImageLayout)cmd.u[1], cmd.u[2],
-                        reinterpret_cast<const VkImageCopy*>(cmd.blob.data()));
+                        reinterpret_cast<const VkImageCopy*>(cmd.blob_data()));
                 }
                 break;
             }
@@ -214,7 +214,7 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
                 if (s && d && cmd.u[2] && CmdResolveImage) {
                     if (__builtin_expect(tap_norm && tap_frame.deferred_gbuf_cnt > 0u, 0)) tap_flush_deferred_gbuf_img(cb, cmd.h[1], active_cr, &cur_cr);
                     CmdResolveImage(cb, s, (VkImageLayout)cmd.u[0], d, (VkImageLayout)cmd.u[1], cmd.u[2],
-                        reinterpret_cast<const VkImageResolve*>(cmd.blob.data()));
+                        reinterpret_cast<const VkImageResolve*>(cmd.blob_data()));
                 }
                 break;
             }
@@ -237,8 +237,8 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
                 if (cmd.u[6] == 1u) {
                     uint32_t mbc = cmd.u[3], bbc = cmd.u[4], ibc = cmd.u[5];
                     size_t need = mbc * sizeof(VkMemoryBarrier) + bbc * sizeof(VkBufferMemoryBarrier) + ibc * sizeof(VkImageMemoryBarrier);
-                    if (cmd.blob.size() >= need) {
-                        const uint8_t* p = cmd.blob.data();
+                    if (cmd.blob_size() >= need) {
+                        const uint8_t* p = cmd.blob_data();
                         auto& mbs = scratch_mb1; mbs.resize(mbc);
                         if (mbc) { std::memcpy(mbs.data(), p, mbc * sizeof(VkMemoryBarrier)); p += mbc * sizeof(VkMemoryBarrier); }
                         bool any_mb_sw = false;
@@ -310,8 +310,8 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
                 } else if (cmd.u[6] == 2u) {
                     uint32_t mbc = cmd.u[3], bbc = cmd.u[4], ibc = cmd.u[5];
                     size_t need = mbc * sizeof(VkMemoryBarrier2) + bbc * sizeof(VkBufferMemoryBarrier2) + ibc * sizeof(VkImageMemoryBarrier2);
-                    if (cmd.blob.size() >= need) {
-                        const uint8_t* p = cmd.blob.data();
+                    if (cmd.blob_size() >= need) {
+                        const uint8_t* p = cmd.blob_data();
                         auto& mbs = scratch_mb2; mbs.resize(mbc);
                         if (mbc) { std::memcpy(mbs.data(), p, mbc * sizeof(VkMemoryBarrier2)); p += mbc * sizeof(VkMemoryBarrier2); }
                         bool any_mb_sw = false;
@@ -411,7 +411,7 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
                 break;
             }
             case SmSecCmd::PUSH_DESC: {
-                if (CmdPushDescriptorSetKHR && cmd.u[2] > 0 && cmd.blob.size() >= cmd.u[2] * sizeof(VkWriteDescriptorSet)) {
+                if (CmdPushDescriptorSetKHR && cmd.u[2] > 0 && cmd.blob_size() >= cmd.u[2] * sizeof(VkWriteDescriptorSet)) {
                     VkPipelineLayout pl = lookup(pls, cmd.h[0]);
                     uint32_t wc = cmd.u[2];
                     uint64_t push_snap_id = 0ull;
@@ -430,16 +430,28 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
                         }
                         tap_frame.cur_bound_ds[cmd.u[1]] = push_snap_id;
                     }
-                    std::vector<VkWriteDescriptorSet> ws(wc), out_ws;
-                    std::memcpy(ws.data(), cmd.blob.data(), wc * sizeof(VkWriteDescriptorSet));
-                    size_t off = wc * sizeof(VkWriteDescriptorSet);
-                    std::vector<std::vector<VkDescriptorBufferInfo>> bis(wc);
-                    std::vector<std::vector<VkDescriptorImageInfo>> iis(wc);
-                    std::vector<std::vector<VkBufferView>> tvs(wc);
+                    auto& ws = scratch_pd_ws;
+                    auto& out_ws = scratch_pd_out_ws;
+                    auto& refs = scratch_pd_refs;
+                    auto& bis = scratch_pd_bis;
+                    auto& iis = scratch_pd_iis;
+                    auto& tvs = scratch_pd_tvs;
+                    ws.resize(wc);
+                    out_ws.clear();
+                    refs.clear();
+                    bis.clear();
+                    iis.clear();
+                    tvs.clear();
 #ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
-                    std::vector<std::vector<VkAccelerationStructureKHR>> as_lists(wc);
-                    std::vector<VkWriteDescriptorSetAccelerationStructureKHR> as_writes(wc);
+                    auto& as_flat = scratch_pd_as;
+                    auto& as_writes = scratch_pd_asw;
+                    as_flat.clear();
+                    as_writes.clear();
 #endif
+                    const uint8_t* bdata = cmd.blob_data();
+                    const size_t bsz = cmd.blob_size();
+                    std::memcpy(ws.data(), bdata, wc * sizeof(VkWriteDescriptorSet));
+                    size_t off = wc * sizeof(VkWriteDescriptorSet);
                     for (uint32_t k = 0; k < wc; ++k) {
                         bool has_as_w = (ws[k].pNext == (const void*)(uintptr_t)1u);
                         ws[k].pNext = nullptr;
@@ -449,75 +461,108 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
                         bool has_b = (ws[k].pBufferInfo != nullptr);
                         bool has_t = (ws[k].pTexelBufferView != nullptr);
                         ws[k].pImageInfo = nullptr; ws[k].pBufferInfo = nullptr; ws[k].pTexelBufferView = nullptr;
-                        if (has_as_w && off + dc * sizeof(uint64_t) <= cmd.blob.size()) {
+                        if (has_as_w && off + dc * sizeof(uint64_t) <= bsz) {
 #ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
-                            as_lists[k].resize(dc);
+                            const size_t aoff = as_flat.size();
+                            as_flat.resize(aoff + dc);
                             for (uint32_t j = 0; j < dc; ++j) {
                                 uint64_t r_as = 0;
-                                std::memcpy(&r_as, cmd.blob.data() + off, 8); off += 8;
-                                as_lists[k][j] = r_as ? lookup(asses, r_as) : VK_NULL_HANDLE;
+                                std::memcpy(&r_as, bdata + off, 8); off += 8;
+                                as_flat[aoff + j] = r_as ? lookup(asses, r_as) : VK_NULL_HANDLE;
                             }
                             if (has_as && dc > 0) {
-                                as_writes[k] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR, nullptr, dc, as_lists[k].data()};
-                                ws[k].pNext = &as_writes[k];
+                                const size_t aw_idx = as_writes.size();
+                                as_writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR, nullptr, dc, nullptr});
+                                // Encode aoff in pAccelerationStructures temporarily as integer offset? Better: fixup via refs!
+                                // Store aoff in refs and aw_idx via two-step fixup:
+                                (void)aw_idx;
+                                refs.push_back({4u, aoff});
                                 out_ws.push_back(ws[k]);
                             }
 #else
                             off += dc * sizeof(uint64_t);
 #endif
-                        } else if (has_i && off + dc * sizeof(VkDescriptorImageInfo) <= cmd.blob.size()) {
-                            iis[k].resize(dc);
-                            std::memcpy(iis[k].data(), cmd.blob.data() + off, dc * sizeof(VkDescriptorImageInfo));
+                        } else if (has_i && off + dc * sizeof(VkDescriptorImageInfo) <= bsz) {
+                            const size_t ioff = iis.size();
+                            iis.resize(ioff + dc);
+                            std::memcpy(iis.data() + ioff, bdata + off, dc * sizeof(VkDescriptorImageInfo));
                             off += dc * sizeof(VkDescriptorImageInfo);
                             for (uint32_t j = 0; j < dc; ++j) {
-                                uint64_t r_smp = (uint64_t)(uintptr_t)iis[k][j].sampler;
-                                uint64_t r_iv  = (uint64_t)(uintptr_t)iis[k][j].imageView;
-                                if (track_push_img && push_snap_id && ws[k].descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER) {
+                                auto& ii = iis[ioff + j];
+                                uint64_t r_smp = (uint64_t)(uintptr_t)ii.sampler;
+                                uint64_t r_iv  = (uint64_t)(uintptr_t)ii.imageView;
+                                if (__builtin_expect(track_push_img && push_snap_id && ws[k].descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER, 0)) {
                                     tap_frame.ds_snaps[push_snap_id].get_or_add(ws[k].dstBinding).set((size_t)ws[k].dstArrayElement + j, r_iv);
                                 }
                                 VkSampler smp = r_smp ? lookup(samps, r_smp) : VK_NULL_HANDLE;
                                 VkImageView iv = r_iv ? lookup(views, r_iv) : VK_NULL_HANDLE;
                                 if (r_iv && !iv) stat_missing_handle++;
                                 if (ws[k].descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER) {
-                                    iis[k][j].sampler = smp ? smp : dummy_samp;
-                                    iis[k][j].imageView = VK_NULL_HANDLE;
+                                    ii.sampler = smp ? smp : dummy_samp;
+                                    ii.imageView = VK_NULL_HANDLE;
                                 } else if (ws[k].descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
-                                    iis[k][j].sampler = smp ? smp : dummy_samp;
-                                    iis[k][j].imageView = iv ? iv : ((r_iv == 0 && has_null_desc) ? VK_NULL_HANDLE : dummy_view);
+                                    ii.sampler = smp ? smp : dummy_samp;
+                                    ii.imageView = iv ? iv : ((r_iv == 0 && has_null_desc) ? VK_NULL_HANDLE : dummy_view);
                                 } else {
-                                    iis[k][j].sampler = VK_NULL_HANDLE;
-                                    iis[k][j].imageView = iv ? iv : ((r_iv == 0 && has_null_desc) ? VK_NULL_HANDLE : dummy_view);
+                                    ii.sampler = VK_NULL_HANDLE;
+                                    ii.imageView = iv ? iv : ((r_iv == 0 && has_null_desc) ? VK_NULL_HANDLE : dummy_view);
                                 }
-                                if (iis[k][j].imageLayout == VK_IMAGE_LAYOUT_UNDEFINED) iis[k][j].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                                if (ii.imageLayout == VK_IMAGE_LAYOUT_UNDEFINED) ii.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
                             }
-                            ws[k].pImageInfo = iis[k].data();
-                            if (dc > 0) out_ws.push_back(ws[k]);
-                        } else if (has_b && off + dc * sizeof(VkDescriptorBufferInfo) <= cmd.blob.size()) {
-                            bis[k].resize(dc);
-                            std::memcpy(bis[k].data(), cmd.blob.data() + off, dc * sizeof(VkDescriptorBufferInfo));
+                            if (dc > 0) {
+                                refs.push_back({2u, ioff});
+                                out_ws.push_back(ws[k]);
+                            }
+                        } else if (has_b && off + dc * sizeof(VkDescriptorBufferInfo) <= bsz) {
+                            const size_t boff = bis.size();
+                            bis.resize(boff + dc);
+                            std::memcpy(bis.data() + boff, bdata + off, dc * sizeof(VkDescriptorBufferInfo));
                             off += dc * sizeof(VkDescriptorBufferInfo);
                             for (uint32_t j = 0; j < dc; ++j) {
-                                uint64_t r_b = (uint64_t)(uintptr_t)bis[k][j].buffer;
+                                auto& bi = bis[boff + j];
+                                uint64_t r_b = (uint64_t)(uintptr_t)bi.buffer;
                                 VkBuffer b = r_b ? lookup(bufs, r_b) : VK_NULL_HANDLE;
-                                if (b) bis[k][j].buffer = b;
-                                else if (r_b == 0 && has_null_desc) { bis[k][j].buffer = VK_NULL_HANDLE; bis[k][j].offset = 0; bis[k][j].range = VK_WHOLE_SIZE; }
-                                else { if (r_b) stat_missing_handle++; bis[k][j].buffer = dummy_buf; bis[k][j].offset = 0; bis[k][j].range = 256; }
+                                if (b) bi.buffer = b;
+                                else if (r_b == 0 && has_null_desc) { bi.buffer = VK_NULL_HANDLE; bi.offset = 0; bi.range = VK_WHOLE_SIZE; }
+                                else { if (r_b) stat_missing_handle++; bi.buffer = dummy_buf; bi.offset = 0; bi.range = 256; }
                             }
-                            ws[k].pBufferInfo = bis[k].data();
-                            if (dc > 0) out_ws.push_back(ws[k]);
-                        } else if (has_t && off + dc * sizeof(VkBufferView) <= cmd.blob.size()) {
-                            tvs[k].resize(dc);
-                            std::memcpy(tvs[k].data(), cmd.blob.data() + off, dc * sizeof(VkBufferView));
+                            if (dc > 0) {
+                                refs.push_back({1u, boff});
+                                out_ws.push_back(ws[k]);
+                            }
+                        } else if (has_t && off + dc * sizeof(VkBufferView) <= bsz) {
+                            const size_t toff = tvs.size();
+                            tvs.resize(toff + dc);
+                            std::memcpy(tvs.data() + toff, bdata + off, dc * sizeof(VkBufferView));
                             off += dc * sizeof(VkBufferView);
                             for (uint32_t j = 0; j < dc; ++j) {
-                                uint64_t r_bv = (uint64_t)(uintptr_t)tvs[k][j];
+                                uint64_t r_bv = (uint64_t)(uintptr_t)tvs[toff + j];
                                 VkBufferView bv = r_bv ? lookup(bviews, r_bv) : VK_NULL_HANDLE;
                                 if (r_bv && !bv) stat_missing_handle++;
-                                tvs[k][j] = bv ? bv : ((r_bv == 0 && has_null_desc) ? VK_NULL_HANDLE : dummy_bview);
+                                tvs[toff + j] = bv ? bv : ((r_bv == 0 && has_null_desc) ? VK_NULL_HANDLE : dummy_bview);
                             }
-                            ws[k].pTexelBufferView = tvs[k].data();
-                            if (dc > 0) out_ws.push_back(ws[k]);
+                            if (dc > 0) {
+                                refs.push_back({3u, toff});
+                                out_ws.push_back(ws[k]);
+                            }
                         }
+                    }
+                    // Fix up flat pointers after all vector appends (zero pointer invalidation)
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+                    size_t aw_cursor = 0u;
+#endif
+                    for (size_t k = 0; k < out_ws.size(); ++k) {
+                        const auto& rf = refs[k];
+                        if (rf.kind == 1u) out_ws[k].pBufferInfo = bis.data() + rf.off;
+                        else if (rf.kind == 2u) out_ws[k].pImageInfo = iis.data() + rf.off;
+                        else if (rf.kind == 3u) out_ws[k].pTexelBufferView = tvs.data() + rf.off;
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+                        else if (rf.kind == 4u) {
+                            as_writes[aw_cursor].pAccelerationStructures = as_flat.data() + rf.off;
+                            out_ws[k].pNext = &as_writes[aw_cursor];
+                            aw_cursor++;
+                        }
+#endif
                     }
                     if (pl && !out_ws.empty()) CmdPushDescriptorSetKHR(cb, (VkPipelineBindPoint)cmd.u[0], pl, cmd.u[1], (uint32_t)out_ws.size(), out_ws.data());
                 }
@@ -575,11 +620,11 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
 #ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
             case SmSecCmd::BUILD_AS:
             case SmSecCmd::BUILD_AS_IND: {
-                if (has_as && CmdBuildAccelerationStructuresKHR && !cmd.blob.empty()) {
+                if (has_as && CmdBuildAccelerationStructuresKHR && !cmd.blob_empty()) {
                     auto reloc_bda = [&](uint64_t a) -> uint64_t {
                         return bda_reloc.translate_addr(a);
                     };
-                    Cursor bc{cmd.blob.data(), cmd.blob.size(), 0, true};
+                    Cursor bc{cmd.blob_data(), cmd.blob_size(), 0, true};
                     uint32_t icnt = cmd.u[0];
                     std::vector<VkAccelerationStructureBuildGeometryInfoKHR> b_infos;
                     std::vector<std::vector<VkAccelerationStructureGeometryKHR>> b_geoms(icnt);
@@ -726,9 +771,9 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
                 break;
             }
             case SmSecCmd::WRITE_AS_PROPS: {
-                if (has_as && CmdWriteAccelerationStructuresPropertiesKHR && cmd.u[0] > 0 && cmd.blob.size() >= cmd.u[0] * 8u) {
+                if (has_as && CmdWriteAccelerationStructuresPropertiesKHR && cmd.u[0] > 0 && cmd.blob_size() >= cmd.u[0] * 8u) {
                     VkQueryPool qp = lookup(qpools, cmd.h[0]);
-                    const uint64_t* ids = reinterpret_cast<const uint64_t*>(cmd.blob.data());
+                    const uint64_t* ids = reinterpret_cast<const uint64_t*>(cmd.blob_data());
                     std::vector<VkAccelerationStructureKHR> live_as;
                     for (uint32_t i = 0; i < cmd.u[0]; ++i) {
                         VkAccelerationStructureKHR a = lookup(asses, ids[i]);
@@ -744,9 +789,9 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
 #endif
 #ifdef VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME
             case SmSecCmd::TRACE_RAYS: {
-                if (has_rt_pipe && CmdTraceRaysKHR && cmd.blob.size() >= 4 * sizeof(VkStridedDeviceAddressRegionKHR)) {
+                if (has_rt_pipe && CmdTraceRaysKHR && cmd.blob_size() >= 4 * sizeof(VkStridedDeviceAddressRegionKHR)) {
                     VkStridedDeviceAddressRegionKHR regs[4];
-                    std::memcpy(regs, cmd.blob.data(), sizeof(regs));
+                    std::memcpy(regs, cmd.blob_data(), sizeof(regs));
                     if (!bda_reloc.empty()) {
                         for (int r = 0; r < 4; ++r) {
                             regs[r].deviceAddress = bda_reloc.translate_addr(regs[r].deviceAddress);
@@ -758,9 +803,9 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
                 break;
             }
             case SmSecCmd::TRACE_RAYS_IND: {
-                if (has_rt_pipe && CmdTraceRaysIndirectKHR && cmd.blob.size() >= 4 * sizeof(VkStridedDeviceAddressRegionKHR)) {
+                if (has_rt_pipe && CmdTraceRaysIndirectKHR && cmd.blob_size() >= 4 * sizeof(VkStridedDeviceAddressRegionKHR)) {
                     VkStridedDeviceAddressRegionKHR regs[4];
-                    std::memcpy(regs, cmd.blob.data(), sizeof(regs));
+                    std::memcpy(regs, cmd.blob_data(), sizeof(regs));
                     uint64_t ia = cmd.off[0];
                     if (!bda_reloc.empty()) {
                         for (int r = 0; r < 4; ++r) {
@@ -789,11 +834,11 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
 #endif
 #ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
             case SmSecCmd::BUILD_MICROMAP: {
-                if (has_omm && CmdBuildMicromapsEXT && !cmd.blob.empty()) {
+                if (has_omm && CmdBuildMicromapsEXT && !cmd.blob_empty()) {
                     auto reloc_bda = [&](uint64_t a) -> uint64_t {
                         return bda_reloc.translate_addr(a);
                     };
-                    Cursor mc{cmd.blob.data(), cmd.blob.size(), 0, true};
+                    Cursor mc{cmd.blob_data(), cmd.blob_size(), 0, true};
                     uint32_t icnt = cmd.u[0];
                     std::vector<VkMicromapBuildInfoEXT> infos;
                     std::vector<std::vector<VkMicromapUsageEXT>> usages(icnt);

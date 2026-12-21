@@ -85,14 +85,23 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
         if (op == SMCL_OP_CREATE_DSL_V2) {
             uint32_t bfc = c.u32();
             bflags.resize(bfc);
+            bool any_uab_binding = false;
+            bool all_uab_have_uwp = true;
             for (uint32_t i = 0; i < bfc; ++i) {
                 bflags[i] = (VkDescriptorBindingFlags)c.u32();
                 if (bflags[i] & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) {
                     meta.has_var_cnt = true;
                     if (i < cnt) meta.var_binding = static_cast<int32_t>(bs[i].binding);
                 }
-                if (bflags[i] & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT) meta.is_uab = true;
+                if (bflags[i] & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT) {
+                    meta.is_uab = true;
+                    any_uab_binding = true;
+                    if ((bflags[i] & VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT) == 0u) {
+                        all_uab_have_uwp = false;
+                    }
+                }
             }
+            if (any_uab_binding && all_uab_have_uwp) meta.is_uab_uwp = true;
             if (bfc > 0) {
                 bfci.bindingCount = bfc;
                 bfci.pBindingFlags = bflags.data();

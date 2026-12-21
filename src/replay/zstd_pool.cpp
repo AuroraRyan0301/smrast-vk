@@ -1,3 +1,5 @@
+#include <algorithm>
+#include "smrast_seccmd.h"
 #include "smrast/replay/zstd_pool.h"
 
 #include "smrast/trace/trace_scanner.h"
@@ -489,6 +491,30 @@ void scan_frame_pool_refs(const uint8_t* data, size_t len, std::vector<PrefetchR
     }
 }
 
+void scan_cb_blob_bind_pipes(const uint8_t* data, size_t len, std::vector<uint64_t>& out) {
+    if (!data || len < 4u) return;
+    smrast::trace::CheckedCursor c{data, len, 0, true};
+    const uint32_t n = c.u32();
+    // Fixed SmSecCmd header payload: u[8](32) + i[4](16) + f[4](16) + h[4](32) + off[2](16) = 112 bytes
+    constexpr size_t kHeaderBytes = sizeof(uint32_t) * 8u + sizeof(int32_t) * 4u +
+                                    sizeof(float) * 4u + sizeof(uint64_t) * 4u + sizeof(uint64_t) * 2u;
+    constexpr size_t kH0Off = sizeof(uint32_t) * 8u + sizeof(int32_t) * 4u + sizeof(float) * 4u;
+    for (uint32_t idx = 0u; idx < n && c.ok; ++idx) {
+        const uint8_t ty = c.u8();
+        const uint8_t* hdr = c.bytes(kHeaderBytes);
+        if (!hdr) break;
+        if (ty == static_cast<uint8_t>(SmSecCmd::BIND_PIPE)) {
+            uint64_t pid = 0ull;
+            std::memcpy(&pid, hdr + kH0Off, sizeof(uint64_t));
+            if (pid != 0ull) out.push_back(pid);
+        }
+        const uint32_t blen = c.u32();
+        if (blen) c.skip(blen);
+        const uint32_t dcnt = c.u32();
+        if (dcnt) c.skip_array(dcnt, 4u);
+    }
+}
+
 FramePrefetcher::FramePrefetcher(const std::string& d, const std::string& pd, const ZstdDec& z,
                                  const std::vector<std::string>& f, SharedBlobCache& cbc, SharedBlobCache& chc, size_t n_threads)
     : dir(d), pool_dir(pd), zstd(z), files(f), cb_cache(cbc), chunk_cache(chc) {
@@ -524,9 +550,17 @@ void FramePrefetcher::worker_loop() {
             for (const auto& r : refs) {
                 uint64_t ck = pool_cache_key(r.h0, r.h1);
                 if (pf->blobs.count(ck)) continue;
-                auto& cache = (r.ext[0] == 'c' && r.ext[1] == 'b') ? cb_cache : chunk_cache;
+                const bool is_cb = (r.ext[0] == 'c' && r.ext[1] == 'b');
+                auto& cache = is_cb ? cb_cache : chunk_cache;
                 auto b = cache.get_or_load(pool_dir, zstd, r.h0, r.h1, r.ext);
-                if (b) pf->blobs.emplace(ck, std::move(b));
+                if (b) {
+                    if (is_cb) scan_cb_blob_bind_pipes(b->data(), b->size(), pf->bind_pipe_ids);
+                    pf->blobs.emplace(ck, std::move(b));
+                }
+            }
+            if (pf->bind_pipe_ids.size() > 1u) {
+                std::sort(pf->bind_pipe_ids.begin(), pf->bind_pipe_ids.end());
+                pf->bind_pipe_ids.erase(std::unique(pf->bind_pipe_ids.begin(), pf->bind_pipe_ids.end()), pf->bind_pipe_ids.end());
             }
         }
         {
@@ -596,9 +630,17 @@ void GopPrefetcher::worker_loop() {
                         for (const auto& r : refs) {
                             uint64_t ck = pool_cache_key(r.h0, r.h1);
                             if (pf->blobs.count(ck)) continue;
-                            auto& cache = (r.ext[0] == 'c' && r.ext[1] == 'b') ? cb_cache : chunk_cache;
+                            const bool is_cb = (r.ext[0] == 'c' && r.ext[1] == 'b');
+                            auto& cache = is_cb ? cb_cache : chunk_cache;
                             auto b = cache.get_or_load(pool_dir, zstd, r.h0, r.h1, r.ext);
-                            if (b) pf->blobs.emplace(ck, std::move(b));
+                            if (b) {
+                                if (is_cb) scan_cb_blob_bind_pipes(b->data(), b->size(), pf->bind_pipe_ids);
+                                pf->blobs.emplace(ck, std::move(b));
+                            }
+                        }
+                        if (pf->bind_pipe_ids.size() > 1u) {
+                            std::sort(pf->bind_pipe_ids.begin(), pf->bind_pipe_ids.end());
+                            pf->bind_pipe_ids.erase(std::unique(pf->bind_pipe_ids.begin(), pf->bind_pipe_ids.end()), pf->bind_pipe_ids.end());
                         }
                     }
                     frames.push_back(std::move(pf));

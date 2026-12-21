@@ -855,18 +855,24 @@ scb->light_batch.dep_img == dep_img);
     use_vs_nobind = (force_nobind && pipe->vs_bindless_ok && pipe->vs_nobind_pipe != VK_NULL_HANDLE);
     use_mode5_single = false;
     s_m5_pipe = VK_NULL_HANDLE;
+    const bool s_m5_ro_d = (!eff_dwrite && any_col_rt && !any_blend);
     if (!can_batch && want_discard_m4 && !use_fs_nobind &&
         sm_get_raster_path_mode() != SmRasterPathMode::REFERENCE && true && dev->has_bda &&
-        pass_msaa == 1u && eff_dwrite && eff_dtest &&
+        pass_msaa == 1u && (eff_dwrite || s_m5_ro_d) && eff_dtest &&
         (eff_dop == VK_COMPARE_OP_LESS || eff_dop == VK_COMPARE_OP_LESS_OR_EQUAL ||
          eff_dop == VK_COMPARE_OP_GREATER || eff_dop == VK_COMPARE_OP_GREATER_OR_EQUAL) &&
         !eff_drect_en && !pstats_fs_active && !dyn_lr_remapped && !wave_a2_m4 &&
         pipe->fs_mode5_atest_ok && !pipe->fs_writes_depth && !pipe->fs_sem.has_side_effects() &&
         S_init.tile_count_bda != 0ULL && S_init.tile_bins_bda != 0ULL) {
+        auto s_stn_idem = [](const VkStencilOpState& st) {
+            return (st.writeMask & 0xFFu) == 0u ||
+                   st.passOp == VK_STENCIL_OP_KEEP || st.passOp == VK_STENCIL_OP_ZERO || st.passOp == VK_STENCIL_OP_REPLACE;
+        };
         const bool s_stn_wo_ok = !eff_stest ||
             (eff_sf.compareOp == VK_COMPARE_OP_ALWAYS && eff_sb.compareOp == VK_COMPARE_OP_ALWAYS &&
              eff_sf.failOp == VK_STENCIL_OP_KEEP && eff_sb.failOp == VK_STENCIL_OP_KEEP &&
              eff_sf.depthFailOp == VK_STENCIL_OP_KEEP && eff_sb.depthFailOp == VK_STENCIL_OP_KEEP &&
+             (!s_m5_ro_d || (s_stn_idem(eff_sf) && s_stn_idem(eff_sb))) &&
              (any_col_rt || ((eff_sf.writeMask & 0xFFu) == 0u && (eff_sb.writeMask & 0xFFu) == 0u)));
         const uint64_t s_vis_cap_px = S_init.vis_cap_px ? S_init.vis_cap_px : ((uint64_t)S_init.cur_w * (uint64_t)S_init.cur_h);
         if (s_stn_wo_ok && (!any_col_rt || ((uint64_t)W * (uint64_t)H <= s_vis_cap_px))) {
