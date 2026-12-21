@@ -63,6 +63,8 @@ namespace smrast::replay {
 
 using Cursor = smrast::trace::CheckedCursor;
 
+struct SecCmdRecCtx;
+
 struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     VkCommandPool cp = VK_NULL_HANDLE;
     VkCommandBuffer aux_cb = VK_NULL_HANDLE;
@@ -426,6 +428,25 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     std::vector<VkAccelerationStructureKHR> scratch_as;
     std::vector<VkWriteDescriptorSetAccelerationStructureKHR> scratch_as_w;
 #endif
+    // Flat reusable scratch for PUSH_DESC (0 heap allocs per command)
+    std::vector<VkWriteDescriptorSet> scratch_pd_ws;
+    std::vector<VkWriteDescriptorSet> scratch_pd_out_ws;
+    std::vector<ScratchWsRef> scratch_pd_refs;
+    std::vector<VkDescriptorBufferInfo> scratch_pd_bis;
+    std::vector<VkDescriptorImageInfo> scratch_pd_iis;
+    std::vector<VkBufferView> scratch_pd_tvs;
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+    std::vector<VkAccelerationStructureKHR> scratch_pd_as;
+    std::vector<VkWriteDescriptorSetAccelerationStructureKHR> scratch_pd_asw;
+#endif
+    // Flat reusable scratch for SMCL_OP_UPLOAD_BATCH (0 nested vector allocs)
+    struct ScratchUbSpan { uint64_t off; uint32_t len; };
+    struct ScratchUbGrp  { uint64_t mid; uint32_t span_off; uint32_t span_cnt; };
+    std::vector<ScratchUbGrp>  scratch_ub_grps;
+    std::vector<ScratchUbSpan> scratch_ub_spans;
+    // Reusable per-CB recording context (avoids constructing 32 vectors per CB)
+    SecCmdRecCtx* scratch_rec_ctx = nullptr;
+    static void destroy_rec_ctx(SecCmdRecCtx* p);
 
     // Shared blob caches + current prefetched frame (set by main loop)
     SharedBlobCache* shared_cb_cache = nullptr;
@@ -2005,6 +2026,8 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     }
 
     ~VkReplayEngine() {
+        destroy_rec_ctx(scratch_rec_ctx);
+        scratch_rec_ctx = nullptr;
         tap_writer.stop();
         shutdown_icd_async_and_save(false);
         if (dev && DestroyQueryPool) {

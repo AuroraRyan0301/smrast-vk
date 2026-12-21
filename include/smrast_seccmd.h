@@ -32,4 +32,18 @@ struct SmSecCmd {
     uint64_t off[2] = {0};
     std::vector<uint8_t> blob;
     std::vector<uint32_t> dyn_offs;
+    // Non-owning view into immutable CB stream buffer (used in hot replay decode to skip memcpy).
+    // Call materialize_blob() before storing a SmSecCmd beyond the lifetime of the source CB buffer.
+    const uint8_t* blob_view_ptr = nullptr;
+    uint32_t       blob_view_len = 0u;
+    const uint8_t* blob_data() const noexcept { return blob_view_ptr ? blob_view_ptr : blob.data(); }
+    size_t         blob_size() const noexcept { return blob_view_ptr ? static_cast<size_t>(blob_view_len) : blob.size(); }
+    bool           blob_empty() const noexcept { return blob_view_ptr ? (blob_view_len == 0u) : blob.empty(); }
+    void materialize_blob() {
+        if (blob_view_ptr) {
+            blob.assign(blob_view_ptr, blob_view_ptr + blob_view_len);
+            blob_view_ptr = nullptr;
+            blob_view_len = 0u;
+        }
+    }
 };

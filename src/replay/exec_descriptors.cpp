@@ -627,19 +627,23 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
         uint32_t mcnt = c.u32();
         uint32_t total_payload = c.u32();
         if (!c.ok || mcnt > (c.len - c.off) / 12u) { c.ok = false; stat_decode_errors++; break; }
-        struct SpanRec { uint64_t off; uint32_t len; };
-        struct GrpRec { uint64_t mid; std::vector<SpanRec> spans; };
-        std::vector<GrpRec> grps(mcnt);
+        auto& grps = scratch_ub_grps;
+        auto& spans = scratch_ub_spans;
+        grps.resize(mcnt);
+        spans.clear();
         uint64_t total_spans = 0;
         for (uint32_t m = 0; m < mcnt && c.ok; ++m) {
             grps[m].mid = c.u64();
             uint32_t scnt = c.u32();
             if (!c.ok || scnt > (c.len - c.off) / 12u) { c.ok = false; stat_decode_errors++; break; }
-            grps[m].spans.resize(scnt);
+            grps[m].span_off = static_cast<uint32_t>(spans.size());
+            grps[m].span_cnt = scnt;
+            const size_t base = spans.size();
+            spans.resize(base + scnt);
             total_spans += scnt;
             for (uint32_t s = 0; s < scnt && c.ok; ++s) {
-                grps[m].spans[s].off = c.u64();
-                grps[m].spans[s].len = c.u32();
+                spans[base + s].off = c.u64();
+                spans[base + s].len = c.u32();
             }
         }
         if (!c.ok) break;
@@ -713,7 +717,9 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                     auto msit = mem_sizes.find(mid);
                     if (!ab || asit == mem_alias_sizes.end() || msit == mem_sizes.end()) { all_alias_ok = false; break; }
                     VkDeviceSize msz = std::min(asit->second, msit->second);
-                    for (const auto& sp : grps[m].spans) {
+                    const uint32_t soff = grps[m].span_off, scnt = grps[m].span_cnt;
+                    for (uint32_t s = 0; s < scnt; ++s) {
+                        const auto& sp = spans[soff + s];
                         if (sp.off + sp.len > msz) { all_alias_ok = false; break; }
                     }
                     if (!all_alias_ok) break;
@@ -728,7 +734,8 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                     const bool track_mq_spans = seen_mq;
                     for (uint32_t m = 0; m < mcnt; ++m) {
                         const uint64_t mid = grps[m].mid;
-                        const size_t sc = grps[m].spans.size();
+                        const uint32_t soff = grps[m].span_off;
+                        const size_t sc = grps[m].span_cnt;
                         scratch_copy_regs.resize(sc);
                         if (sc > 0u) {
                             if (__builtin_expect(pending_ind_ib_epochs > 0u, 0)) flush_pending_ind_ib_for_mem(mid);
@@ -736,7 +743,7 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                             auto& sh = mem_shadows[mid];
                             size_t max_need = 0;
                             for (size_t s = 0; s < sc; ++s) {
-                                const size_t nd = (size_t)(grps[m].spans[s].off + grps[m].spans[s].len);
+                                const size_t nd = (size_t)(spans[soff + s].off + spans[soff + s].len);
                                 if (nd > max_need) max_need = nd;
                             }
                             if (sh.size() < max_need) {
@@ -748,7 +755,7 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                             uint8_t* sh_base = sh.data();
                             if (track_mq_spans) pending_upload_spans.reserve(pending_upload_spans.size() + sc);
                             for (size_t s = 0; s < sc; ++s) {
-                                const auto& sp = grps[m].spans[s];
+                                const auto& sp = spans[soff + s];
                                 if (p_off + sp.len <= total_payload) {
                                     uint8_t* sp_ptr = sh_base + sp.off;
                                     const uint8_t* s_ptr = payload + p_off;
@@ -812,7 +819,9 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                     uint64_t mid = grps[m].mid;
                     auto pit = mapped_ptrs.find(mid);
                     VkDeviceSize msz = mem_sizes.count(mid) ? mem_sizes[mid] : 0ull;
-                    for (const auto& sp : grps[m].spans) {
+                    const uint32_t soff = grps[m].span_off, scnt = grps[m].span_cnt;
+                    for (uint32_t si = 0; si < scnt; ++si) {
+                        const auto& sp = spans[soff + si];
                         if (pit != mapped_ptrs.end() && sp.off + sp.len <= msz && p_off + sp.len <= total_payload) {
                             const uint8_t* final_src = apply_span_to_shadow(mid, sp.off, payload + p_off, sp.len, nullptr);
                             if (can_direct) {

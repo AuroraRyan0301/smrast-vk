@@ -3,6 +3,8 @@
 
 namespace smrast::replay {
 
+void VkReplayEngine::destroy_rec_ctx(SecCmdRecCtx* p) { delete p; }
+
 bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<uint8_t>& bin, bool do_preamble) {
     auto rt0 = std::chrono::steady_clock::now();
     Cursor c{bin.data(), bin.size(), 0, true};
@@ -10,7 +12,9 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
     BeginCommandBuffer(cb, &bi);
     if (do_preamble && !in_suspended_rp) emit_pending_preamble(cb);
-    SecCmdRecCtx ctx{};
+    if (!scratch_rec_ctx) scratch_rec_ctx = new SecCmdRecCtx();
+    SecCmdRecCtx& ctx = *scratch_rec_ctx;
+    ctx.reset_fast();
     static const bool disable_rp7_global = (getenv("SMRAST_NO_RP7") != nullptr && atoi(getenv("SMRAST_NO_RP7")) != 0);
     ctx.disable_rp7_global = disable_rp7_global;
     ctx.tap_on = tap_frame.active;
@@ -301,9 +305,22 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
         if (blen) {
             const uint8_t* bp = c.bytes(blen);
             if (!bp) break;
-            cmd.blob.resize(blen);
-            std::memcpy(cmd.blob.data(), bp, blen);
+            // Zero-copy view when 8-byte aligned or for commands that exclusively read via memcpy
+            if ((((uintptr_t)bp & 7u) == 0u) ||
+                cmd.type == SmSecCmd::PUSH_DESC ||
+                cmd.type == SmSecCmd::BARRIER ||
+                cmd.type == SmSecCmd::BEGIN_REND) {
+                cmd.blob_view_ptr = bp;
+                cmd.blob_view_len = blen;
+            } else {
+                cmd.blob_view_ptr = nullptr;
+                cmd.blob_view_len = 0u;
+                cmd.blob.resize(blen);
+                std::memcpy(cmd.blob.data(), bp, blen);
+            }
         } else {
+            cmd.blob_view_ptr = nullptr;
+            cmd.blob_view_len = 0u;
             cmd.blob.clear();
         }
         uint32_t dcnt = c.u32();
@@ -356,6 +373,8 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
             std::memcpy(last_bconst, cmd.f, 16); has_last_bconst = true;
         }
         if (__builtin_expect(want_rp7_save, 0)) {
+            ctx.rp7_touched = true;
+            cmd.materialize_blob();
             if (cmd.type == SmSecCmd::BIND_DS && (VkPipelineBindPoint)cmd.u[0] == VK_PIPELINE_BIND_POINT_GRAPHICS) {
                 const uint32_t fs = cmd.u[1], cnt = cmd.u[2];
                 if (fs < 4u) {
@@ -458,7 +477,7 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                 VkPipelineLayout pl = lookup(pls, cmd.h[0]);
                 uint32_t cnt = cmd.u[2];
                 scratch_ds.resize(cnt);
-                const uint64_t* raw_s = reinterpret_cast<const uint64_t*>(cmd.blob.data());
+                const uint64_t* raw_s = reinterpret_cast<const uint64_t*>(cmd.blob_data());
                 const uint32_t first_set = cmd.u[1];
                 for (uint32_t k = 0; k < cnt; ++k) {
                     uint64_t dsid = raw_s[k];
@@ -512,40 +531,40 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                 break;
             }
             case SmSecCmd::PUSH_CONST: {
-                if (__builtin_expect(tap_norm, 0) && !cmd.blob.empty()) {
-                    uint32_t poff = cmd.u[1], psz = std::min<uint32_t>(cmd.u[2], (uint32_t)cmd.blob.size());
+                if (__builtin_expect(tap_norm, 0) && !cmd.blob_empty()) {
+                    uint32_t poff = cmd.u[1], psz = std::min<uint32_t>(cmd.u[2], (uint32_t)cmd.blob_size());
                     if (poff < sizeof(tap_frame.cur_pc)) {
                         uint32_t ncpy = std::min<uint32_t>(psz, (uint32_t)sizeof(tap_frame.cur_pc) - poff);
-                        std::memcpy(tap_frame.cur_pc + poff, cmd.blob.data(), ncpy);
+                        std::memcpy(tap_frame.cur_pc + poff, cmd.blob_data(), ncpy);
                         if (poff + ncpy > tap_frame.cur_pc_len) tap_frame.cur_pc_len = poff + ncpy;
                     }
                 }
                 VkPipelineLayout pl = lookup(pls, cmd.h[0]);
-                if (pl && !cmd.blob.empty()) {
+                if (pl && !cmd.blob_empty()) {
                     if (!bda_reloc.empty()) {
-                        std::vector<uint8_t> tmp = cmd.blob;
+                        std::vector<uint8_t> tmp(cmd.blob_data(), cmd.blob_data() + cmd.blob_size());
                         relocate_bda_bytes(tmp.data(), tmp.size());
                         CmdPushConstants(cb, pl, (VkShaderStageFlags)cmd.u[0], cmd.u[1], cmd.u[2], tmp.data());
                     } else {
-                        CmdPushConstants(cb, pl, (VkShaderStageFlags)cmd.u[0], cmd.u[1], cmd.u[2], cmd.blob.data());
+                        CmdPushConstants(cb, pl, (VkShaderStageFlags)cmd.u[0], cmd.u[1], cmd.u[2], cmd.blob_data());
                     }
                 }
                 break;
             }
             case SmSecCmd::SET_VP:
-                if (!cmd.blob.empty()) {
+                if (!cmd.blob_empty()) {
                     if (cmd.u[2] == 1u && CmdSetViewportWithCount)
-                        CmdSetViewportWithCount(cb, cmd.u[1], reinterpret_cast<const VkViewport*>(cmd.blob.data()));
+                        CmdSetViewportWithCount(cb, cmd.u[1], reinterpret_cast<const VkViewport*>(cmd.blob_data()));
                     else
-                        CmdSetViewport(cb, cmd.u[0], cmd.u[1], reinterpret_cast<const VkViewport*>(cmd.blob.data()));
+                        CmdSetViewport(cb, cmd.u[0], cmd.u[1], reinterpret_cast<const VkViewport*>(cmd.blob_data()));
                 }
                 break;
             case SmSecCmd::SET_SC:
-                if (!cmd.blob.empty()) {
+                if (!cmd.blob_empty()) {
                     if (cmd.u[2] == 1u && CmdSetScissorWithCount)
-                        CmdSetScissorWithCount(cb, cmd.u[1], reinterpret_cast<const VkRect2D*>(cmd.blob.data()));
+                        CmdSetScissorWithCount(cb, cmd.u[1], reinterpret_cast<const VkRect2D*>(cmd.blob_data()));
                     else
-                        CmdSetScissor(cb, cmd.u[0], cmd.u[1], reinterpret_cast<const VkRect2D*>(cmd.blob.data()));
+                        CmdSetScissor(cb, cmd.u[0], cmd.u[1], reinterpret_cast<const VkRect2D*>(cmd.blob_data()));
                 }
                 break;
             case SmSecCmd::SET_CULL: if (CmdSetCullMode) CmdSetCullMode(cb, (VkCullModeFlags)cmd.u[0]); break;
@@ -570,8 +589,8 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
             case SmSecCmd::SET_BCONST: if (CmdSetBlendConstants) CmdSetBlendConstants(cb, cmd.f); break;
             case SmSecCmd::BIND_VB: {
                 uint32_t first = cmd.u[0], cnt = cmd.u[1];
-                const uint64_t* bs = reinterpret_cast<const uint64_t*>(cmd.blob.data());
-                const VkDeviceSize* offs = reinterpret_cast<const VkDeviceSize*>(cmd.blob.data() + cnt * 8);
+                const uint64_t* bs = reinterpret_cast<const uint64_t*>(cmd.blob_data());
+                const VkDeviceSize* offs = reinterpret_cast<const VkDeviceSize*>(cmd.blob_data() + cnt * 8);
                 if (__builtin_expect(tap_on || tap_hide_cont, 0) && first == 0u && cnt >= 1u) {
                     tap_frame.cur_vb0_id = bs[0];
                     tap_frame.cur_vb0_off = offs[0];
@@ -594,12 +613,12 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                 size_t off = 0u;
                 const VkDeviceSize* strides = nullptr;
                 const VkDeviceSize* sizes = nullptr;
-                if (has_st && cnt > 0 && cmd.blob.size() >= off + cnt * sizeof(VkDeviceSize)) {
-                    strides = reinterpret_cast<const VkDeviceSize*>(cmd.blob.data() + off);
+                if (has_st && cnt > 0 && cmd.blob_size() >= off + cnt * sizeof(VkDeviceSize)) {
+                    strides = reinterpret_cast<const VkDeviceSize*>(cmd.blob_data() + off);
                     off += cnt * sizeof(VkDeviceSize);
                 }
-                if (has_sz && cnt > 0 && cmd.blob.size() >= off + cnt * sizeof(VkDeviceSize)) {
-                    sizes = reinterpret_cast<const VkDeviceSize*>(cmd.blob.data() + off);
+                if (has_sz && cnt > 0 && cmd.blob_size() >= off + cnt * sizeof(VkDeviceSize)) {
+                    sizes = reinterpret_cast<const VkDeviceSize*>(cmd.blob_data() + off);
                 }
                 if (CmdBindVertexBuffers2 && cnt > 0 && (strides || sizes)) {
                     scratch_vb.resize(cnt);
@@ -723,8 +742,8 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                 break;
             }
             case SmSecCmd::SET_DRECT:
-                if (CmdSetDiscardRectangleEXT && has_drect && cmd.blob.size() >= (size_t)cmd.u[1] * sizeof(VkRect2D))
-                    CmdSetDiscardRectangleEXT(cb, cmd.u[0], cmd.u[1], reinterpret_cast<const VkRect2D*>(cmd.blob.data()));
+                if (CmdSetDiscardRectangleEXT && has_drect && cmd.blob_size() >= (size_t)cmd.u[1] * sizeof(VkRect2D))
+                    CmdSetDiscardRectangleEXT(cb, cmd.u[0], cmd.u[1], reinterpret_cast<const VkRect2D*>(cmd.blob_data()));
                 break;
             case SmSecCmd::SET_DRECT_EN:
                 if (CmdSetDiscardRectangleEnableEXT && has_drect) CmdSetDiscardRectangleEnableEXT(cb, cmd.u[0] ? VK_TRUE : VK_FALSE);
@@ -735,9 +754,9 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
             case SmSecCmd::SET_VTX_IN: {
                 size_t bsz = (size_t)cmd.u[0] * sizeof(VkVertexInputBindingDescription2EXT);
                 size_t asz = (size_t)cmd.u[1] * sizeof(VkVertexInputAttributeDescription2EXT);
-                if (CmdSetVertexInputEXT && has_vtx_in && cmd.blob.size() >= bsz + asz) {
-                    const auto* bs = cmd.u[0] ? reinterpret_cast<const VkVertexInputBindingDescription2EXT*>(cmd.blob.data()) : nullptr;
-                    const auto* as = cmd.u[1] ? reinterpret_cast<const VkVertexInputAttributeDescription2EXT*>(cmd.blob.data() + bsz) : nullptr;
+                if (CmdSetVertexInputEXT && has_vtx_in && cmd.blob_size() >= bsz + asz) {
+                    const auto* bs = cmd.u[0] ? reinterpret_cast<const VkVertexInputBindingDescription2EXT*>(cmd.blob_data()) : nullptr;
+                    const auto* as = cmd.u[1] ? reinterpret_cast<const VkVertexInputAttributeDescription2EXT*>(cmd.blob_data() + bsz) : nullptr;
                     CmdSetVertexInputEXT(cb, cmd.u[0], bs, cmd.u[1], as);
                 }
                 break;
@@ -749,8 +768,8 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                 } else if (CmdSetSampleLocationsEXT && has_sample_locs) {
                     VkSampleLocationsInfoEXT sli{VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT, nullptr,
                         (VkSampleCountFlagBits)cmd.u[1], {1u, 1u}, cmd.u[0],
-                        (cmd.u[0] > 0u && cmd.blob.size() >= cmd.u[0] * sizeof(VkSampleLocationEXT))
-                            ? reinterpret_cast<const VkSampleLocationEXT*>(cmd.blob.data()) : nullptr};
+                        (cmd.u[0] > 0u && cmd.blob_size() >= cmd.u[0] * sizeof(VkSampleLocationEXT))
+                            ? reinterpret_cast<const VkSampleLocationEXT*>(cmd.blob_data()) : nullptr};
                     CmdSetSampleLocationsEXT(cb, &sli);
                 }
                 break;
@@ -771,8 +790,8 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
             case SmSecCmd::SET_REND_ATT_LOCS: {
                 if (CmdSetRenderingAttachmentLocationsKHR && has_dyn_rend_lr) {
                     VkRenderingAttachmentLocationInfoKHR li{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR, nullptr,
-                        cmd.u[0], (cmd.u[1] && cmd.blob.size() >= cmd.u[0] * sizeof(uint32_t))
-                                    ? reinterpret_cast<const uint32_t*>(cmd.blob.data()) : nullptr};
+                        cmd.u[0], (cmd.u[1] && cmd.blob_size() >= cmd.u[0] * sizeof(uint32_t))
+                                    ? reinterpret_cast<const uint32_t*>(cmd.blob_data()) : nullptr};
                     CmdSetRenderingAttachmentLocationsKHR(cb, &li);
                 }
                 break;
@@ -780,8 +799,8 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
             case SmSecCmd::SET_REND_IN_ATT_IDXS: {
                 if (CmdSetRenderingInputAttachmentIndicesKHR && has_dyn_rend_lr) {
                     VkRenderingInputAttachmentIndexInfoKHR ii{VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO_KHR, nullptr,
-                        cmd.u[0], (cmd.u[1] && cmd.blob.size() >= cmd.u[0] * sizeof(uint32_t))
-                                    ? reinterpret_cast<const uint32_t*>(cmd.blob.data()) : nullptr, nullptr, nullptr};
+                        cmd.u[0], (cmd.u[1] && cmd.blob_size() >= cmd.u[0] * sizeof(uint32_t))
+                                    ? reinterpret_cast<const uint32_t*>(cmd.blob_data()) : nullptr, nullptr, nullptr};
                     CmdSetRenderingInputAttachmentIndicesKHR(cb, &ii);
                 }
                 break;

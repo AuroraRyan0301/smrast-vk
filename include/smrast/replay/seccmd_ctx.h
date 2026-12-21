@@ -55,6 +55,53 @@ struct SecCmdRecCtx {
     std::vector<VkRenderingAttachmentInfo> saved_cols;
     VkRenderingAttachmentInfo saved_dep{}, saved_stn{};
     bool saved_has_dep = false, saved_has_stn = false;
+    bool rp7_touched = false;
+
+    void reset_fast() {
+        std::memset(last_vb, 0, sizeof(last_vb));
+        std::memset(last_vb_off, 0, sizeof(last_vb_off));
+        ended_suspended = false;
+        active_cr = false;
+        has_gfx_pipe = false;
+        has_comp_pipe = false;
+        cur_comp_pipe_id_vvl = 0ull;
+        std::memset(cur_comp_set_pls, 0, sizeof(cur_comp_set_pls));
+        std::memset(cur_comp_set_dsids, 0, sizeof(cur_comp_set_dsids));
+        comp_ds_restores.clear();
+        cur_cr = {VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT};
+        for (int k = 0; k < 4; ++k) has_last_gfx_ds[k] = false;
+        has_last_ib_cmd = false;
+        has_last_vp_cmd = false;
+        has_last_sc_cmd = false;
+        last_bconst[0] = last_bconst[1] = last_bconst[2] = last_bconst[3] = 0.0f;
+        has_last_bconst = false;
+        if (rp7_touched || rp7_rec) {
+            rp7_rec = false;
+            rp7_init_pipe = 0ull;
+            for (int k = 0; k < 4; ++k) rp7_init_has_ds[k] = false;
+            std::memset(rp7_init_vb, 0, sizeof(rp7_init_vb));
+            std::memset(rp7_init_vbo, 0, sizeof(rp7_init_vbo));
+            rp7_init_has_ib = rp7_init_has_vp = rp7_init_has_sc = false;
+            rp7_ri = {VK_STRUCTURE_TYPE_RENDERING_INFO};
+            rp7_dep = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            rp7_stn = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            rp7_has_dep = rp7_has_stn = false;
+            rp7_dep_fmt = VK_FORMAT_UNDEFINED;
+            rp7_cmds.clear();
+            rp7_dids.clear();
+            rp7_touched = false;
+        }
+        tap_on = tap_norm = tap_id = tap_hide = false;
+        want_rp7_save = track_cb_span = span_has_buf_se = tap_hide_cont = disable_rp7_global = false;
+        cur_cursor = nullptr;
+        cur_idx = 0u;
+        cur_n = 0u;
+        saved_ri = {};
+        saved_cols.clear();
+        saved_dep = {};
+        saved_stn = {};
+        saved_has_dep = saved_has_stn = false;
+    }
 };
 
 } // namespace smrast::replay
