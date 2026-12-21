@@ -502,7 +502,7 @@ void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmDrawBatc
     // PASS 0.75 (v1.5 GPU-Driven Indexed VS Vertex Reuse): Parallel index scan + vertex compaction across all K draws!
     if (!hopper_fip_done && use_mega_idx_reuse) {
         SmXrayGpuScope _xg_is(sub_cb, 7, "  -> N.IdxScan(K=%u)", K);
-        uint32_t scan_wgs = std::clamp<uint32_t>((K + 3u) / 4u, 1u, max_pers_wgs);
+        uint32_t scan_wgs = std::clamp<uint32_t>(K, 1u, max_pers_wgs);
         SmIdxScanPC spc = { 1u, meta_base, K, scan_wgs, B0.extra_v_base, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
         dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.idx_scan_pipe);
         dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.idx_scan_pl, 0, 1, &S.idx_scan_ds, 0, nullptr);

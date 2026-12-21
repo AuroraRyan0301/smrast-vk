@@ -1043,7 +1043,7 @@ bool sm_wave_prep_fip_one(SmCommandBuffer* scb, SmDrawBatch& B, SmWaveStage1Stat
         if (use_mega_idx_reuse) {
             if (used_xfer) { emit_compute_barrier(scb); used_xfer = false; }
             else emit_pure_compute_barrier(scb);
-            uint32_t scan_wgs = std::clamp<uint32_t>((K + 3u) / 4u, 1u, max_pers_wgs);
+            uint32_t scan_wgs = std::clamp<uint32_t>(K, 1u, max_pers_wgs);
             SmIdxScanPC spc = { 1u, meta_base, K, scan_wgs, B.extra_v_base, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
             dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.idx_scan_pipe);
             dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.idx_scan_pl, 0, 1, &S.idx_scan_ds, 0, nullptr);

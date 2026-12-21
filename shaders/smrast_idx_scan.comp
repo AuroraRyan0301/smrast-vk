@@ -18,7 +18,8 @@
 
 layout(local_size_x = 256) in;
 
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SmIdxBdaU32 { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer SmIdxBdaU32   { uint  d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer SmIdxBdaU32x4 { uvec4 d[]; };
 
 layout(std430, set = 0, binding = 0) coherent buffer DispCmdBuf  { uint disp_cmds[]; };
 layout(std430, set = 0, binding = 1) buffer VsUboRawBuf          { uint vs_ubo_raw[]; };
@@ -45,7 +46,7 @@ shared uint s_wmin[32];
 shared uint s_wmax[32];
 shared uint s_wsent[32];
 shared uint s_is_last;
-shared uint s_v_sum[256];
+shared uint s_draw;
 
 uint read_idx(SmIdxBdaU32 ptr, uint byte_off, uint elem, uint itype) {
     if (itype == 1u) {
@@ -59,6 +60,132 @@ uint read_idx(SmIdxBdaU32 ptr, uint byte_off, uint elem, uint itype) {
     } else {
         uint bp = byte_off + elem * 4u;
         return ptr.d[bp >> 2u];
+    }
+}
+
+void scan_idx_range_vec4(uint bda_lo, uint bda_hi, uint byte_off, uint first_idx, uint orig_vpi,
+                         uint itype, bool prestart, uint sent,
+                         uint tid_g, uint stride_g,
+                         inout uint loc_min, inout uint loc_max, inout bool loc_sent) {
+    uint64_t bda64 = packUint2x32(uvec2(bda_lo, bda_hi));
+    SmIdxBdaU32 ptr = SmIdxBdaU32(bda64);
+    uint64_t ib_base = bda64 + uint64_t(byte_off);
+    if (itype == 1u) {
+        uint64_t start_b = ib_base + uint64_t(first_idx) * 2ul;
+        uint64_t end_b   = start_b + uint64_t(orig_vpi) * 2ul;
+        uint64_t a16_s   = (start_b + 15ul) & ~15ul;
+        uint64_t a16_e   = end_b & ~15ul;
+        if (a16_s < a16_e) {
+            uint n_head = uint((a16_s - start_b) >> 1ul);
+            if (tid_g < n_head) {
+                uint v = read_idx(ptr, byte_off, first_idx + tid_g, 1u);
+                if (prestart && v == sent) loc_sent = true;
+                else { loc_min = min(loc_min, v); loc_max = max(loc_max, v); }
+            }
+            uint n_vec = uint((a16_e - a16_s) >> 4ul);
+            SmIdxBdaU32x4 vptr = SmIdxBdaU32x4(a16_s);
+            if (!prestart) {
+                for (uint vi = tid_g; vi < n_vec; vi += stride_g) {
+                    uvec4 v4   = vptr.d[vi];
+                    uvec4 lo16 = v4 & 0xFFFFu;
+                    uvec4 hi16 = v4 >> 16u;
+                    uvec4 mn4  = min(lo16, hi16);
+                    uvec4 mx4  = max(lo16, hi16);
+                    loc_min = min(loc_min, min(min(mn4.x, mn4.y), min(mn4.z, mn4.w)));
+                    loc_max = max(loc_max, max(max(mx4.x, mx4.y), max(mx4.z, mx4.w)));
+                }
+            } else {
+                for (uint vi = tid_g; vi < n_vec; vi += stride_g) {
+                    uvec4 v4   = vptr.d[vi];
+                    uvec4 lo16 = v4 & 0xFFFFu;
+                    uvec4 hi16 = v4 >> 16u;
+                    bvec4 ls = equal(lo16, uvec4(0xFFFFu));
+                    bvec4 hs = equal(hi16, uvec4(0xFFFFu));
+                    if (any(ls) || any(hs)) {
+                        loc_sent = true;
+                        uvec4 mn4 = min(mix(lo16, uvec4(0xFFFFFFFFu), ls), mix(hi16, uvec4(0xFFFFFFFFu), hs));
+                        uvec4 mx4 = max(mix(lo16, uvec4(0u), ls),          mix(hi16, uvec4(0u), hs));
+                        loc_min = min(loc_min, min(min(mn4.x, mn4.y), min(mn4.z, mn4.w)));
+                        loc_max = max(loc_max, max(max(mx4.x, mx4.y), max(mx4.z, mx4.w)));
+                    } else {
+                        uvec4 mn4 = min(lo16, hi16);
+                        uvec4 mx4 = max(lo16, hi16);
+                        loc_min = min(loc_min, min(min(mn4.x, mn4.y), min(mn4.z, mn4.w)));
+                        loc_max = max(loc_max, max(max(mx4.x, mx4.y), max(mx4.z, mx4.w)));
+                    }
+                }
+            }
+            uint tail_start = n_head + (n_vec << 3u);
+            uint n_tail = orig_vpi - tail_start;
+            if (tid_g < n_tail) {
+                uint v = read_idx(ptr, byte_off, first_idx + tail_start + tid_g, 1u);
+                if (prestart && v == sent) loc_sent = true;
+                else { loc_min = min(loc_min, v); loc_max = max(loc_max, v); }
+            }
+        } else {
+            for (uint i = tid_g; i < orig_vpi; i += stride_g) {
+                uint v = read_idx(ptr, byte_off, first_idx + i, 1u);
+                if (prestart && v == sent) loc_sent = true;
+                else { loc_min = min(loc_min, v); loc_max = max(loc_max, v); }
+            }
+        }
+    } else if (itype == 2u) {
+        uint64_t start_b = ib_base + uint64_t(first_idx) * 4ul;
+        uint64_t end_b   = start_b + uint64_t(orig_vpi) * 4ul;
+        uint64_t a16_s   = (start_b + 15ul) & ~15ul;
+        uint64_t a16_e   = end_b & ~15ul;
+        if (a16_s < a16_e) {
+            uint n_head = uint((a16_s - start_b) >> 2ul);
+            if (tid_g < n_head) {
+                uint v = read_idx(ptr, byte_off, first_idx + tid_g, 2u);
+                if (prestart && v == sent) loc_sent = true;
+                else { loc_min = min(loc_min, v); loc_max = max(loc_max, v); }
+            }
+            uint n_vec = uint((a16_e - a16_s) >> 4ul);
+            SmIdxBdaU32x4 vptr = SmIdxBdaU32x4(a16_s);
+            if (!prestart) {
+                for (uint vi = tid_g; vi < n_vec; vi += stride_g) {
+                    uvec4 v4 = vptr.d[vi];
+                    loc_min = min(loc_min, min(min(v4.x, v4.y), min(v4.z, v4.w)));
+                    loc_max = max(loc_max, max(max(v4.x, v4.y), max(v4.z, v4.w)));
+                }
+            } else {
+                for (uint vi = tid_g; vi < n_vec; vi += stride_g) {
+                    uvec4 v4 = vptr.d[vi];
+                    bvec4 is_s = equal(v4, uvec4(0xFFFFFFFFu));
+                    if (any(is_s)) {
+                        loc_sent = true;
+                        uvec4 v_mn = mix(v4, uvec4(0xFFFFFFFFu), is_s);
+                        uvec4 v_mx = mix(v4, uvec4(0u), is_s);
+                        loc_min = min(loc_min, min(min(v_mn.x, v_mn.y), min(v_mn.z, v_mn.w)));
+                        loc_max = max(loc_max, max(max(v_mx.x, v_mx.y), max(v_mx.z, v_mx.w)));
+                    } else {
+                        loc_min = min(loc_min, min(min(v4.x, v4.y), min(v4.z, v4.w)));
+                        loc_max = max(loc_max, max(max(v4.x, v4.y), max(v4.z, v4.w)));
+                    }
+                }
+            }
+            uint tail_start = n_head + (n_vec << 2u);
+            uint n_tail = orig_vpi - tail_start;
+            if (tid_g < n_tail) {
+                uint v = read_idx(ptr, byte_off, first_idx + tail_start + tid_g, 2u);
+                if (prestart && v == sent) loc_sent = true;
+                else { loc_min = min(loc_min, v); loc_max = max(loc_max, v); }
+            }
+        } else {
+            for (uint i = tid_g; i < orig_vpi; i += stride_g) {
+                uint v = read_idx(ptr, byte_off, first_idx + i, 2u);
+                if (prestart && v == sent) loc_sent = true;
+                else { loc_min = min(loc_min, v); loc_max = max(loc_max, v); }
+            }
+        }
+    } else {
+        for (uint i = tid_g; i < orig_vpi; i += stride_g) {
+            uint v = read_idx(ptr, byte_off, first_idx + i, itype);
+            if (prestart && v == sent) { loc_sent = true; continue; }
+            loc_min = min(loc_min, v);
+            loc_max = max(loc_max, v);
+        }
     }
 }
 
@@ -91,42 +218,8 @@ void main() {
         uint loc_max = 0u;
         bool loc_sent = false;
         if (bounds_ok) {
-            SmIdxBdaU32 ptr = SmIdxBdaU32(packUint2x32(uvec2(bda_lo, bda_hi)));
-            uint stride = num_wgs * 256u;
-            if (itype == 1u) {
-                uint base_i = (byte_off >> 1u) + first_idx;
-                uint end_i  = base_i + orig_vpi;
-                uint w0 = (base_i + 1u) >> 1u;
-                uint w1 = end_i >> 1u;
-                if (wid == 0u && lid == 0u) {
-                    if ((base_i & 1u) != 0u && orig_vpi > 0u) {
-                        uint v = ptr.d[base_i >> 1u] >> 16u;
-                        if (prestart && v == sent) loc_sent = true;
-                        else { loc_min = min(loc_min, v); loc_max = max(loc_max, v); }
-                    }
-                    if ((end_i & 1u) != 0u && (end_i - 1u) >= base_i && !((base_i & 1u) != 0u && orig_vpi == 1u)) {
-                        uint v = ptr.d[(end_i - 1u) >> 1u] & 0xFFFFu;
-                        if (prestart && v == sent) loc_sent = true;
-                        else { loc_min = min(loc_min, v); loc_max = max(loc_max, v); }
-                    }
-                }
-                for (uint wi = w0 + wid * 256u + lid; wi < w1; wi += stride) {
-                    uint w  = ptr.d[wi];
-                    uint v0 = w & 0xFFFFu;
-                    uint v1 = w >> 16u;
-                    if (prestart && v0 == sent) loc_sent = true;
-                    else { loc_min = min(loc_min, v0); loc_max = max(loc_max, v0); }
-                    if (prestart && v1 == sent) loc_sent = true;
-                    else { loc_min = min(loc_min, v1); loc_max = max(loc_max, v1); }
-                }
-            } else {
-                for (uint i = wid * 256u + lid; i < orig_vpi; i += stride) {
-                    uint v = read_idx(ptr, byte_off, first_idx + i, itype);
-                    if (prestart && v == sent) { loc_sent = true; continue; }
-                    loc_min = min(loc_min, v);
-                    loc_max = max(loc_max, v);
-                }
-            }
+            scan_idx_range_vec4(bda_lo, bda_hi, byte_off, first_idx, orig_vpi, itype, prestart, sent,
+                                wid * 256u + lid, num_wgs * 256u, loc_min, loc_max, loc_sent);
         }
 
         uint wmin  = subgroupMin(loc_min);
@@ -234,14 +327,13 @@ void main() {
     uint max_verts = pc.p3;
     if (K == 0u) return;
 
-    // Step 1 (v1.6 1-Warp-Per-Draw Work-Stealing): ZERO barriers per draw, ZERO shared mem, 8x higher parallelism,
-    //   ZERO static-assignment stragglers on heterogeneous indirect batches (up to 1,248 concurrent draws on H20)!
-    uint lane  = gl_SubgroupInvocationID;
-    uint sg_sz = gl_SubgroupSize;
+    // Step 1 (256-Thread WG-Per-Draw Work-Stealing + 128-bit uvec4 Vectorized Loads):
+    //   8x more threads/draw + 4x wider loads for u32/u16 eliminates large-mesh scan stragglers!
     for (uint iter = 0u; iter < 2048u; ++iter) {
-        uint d = 0u;
-        if (subgroupElect()) d = atomicAdd(disp_cmds[4819u], 1u);
-        d = subgroupBroadcastFirst(d);
+        if (iter > 0u) barrier();
+        if (lid == 0u) s_draw = atomicAdd(disp_cmds[4819u], 1u);
+        barrier();
+        uint d = s_draw;
         if (d >= K) break;
 
         uint ib = (meta_base + d) * 8u;
@@ -252,7 +344,7 @@ void main() {
         uint orig_tv  = mega_meta_raw[mb + 23u];
         uint orig_vpi = mega_meta_raw[mb + 26u];
         if (orig_vpi < 12u || orig_tv < orig_vpi || (orig_tv % orig_vpi) != 0u) {
-            if (subgroupElect() && (fl & 16u) != 0u) mega_idx_raw[ib + 4u] = fl & ~16u;
+            if (lid == 0u && (fl & 16u) != 0u) mega_idx_raw[ib + 4u] = fl & ~16u;
             continue;
         }
         uint vslot    = mega_meta_raw[mb + 3u];
@@ -265,58 +357,40 @@ void main() {
 
         bool ok = (orig_vpi <= max_elem) && (first_idx <= max_elem - orig_vpi) && ((bda_lo | bda_hi) != 0u);
         if (!ok) {
-            if (subgroupElect()) mega_idx_raw[ib + 4u] = fl & ~16u;
+            if (lid == 0u) mega_idx_raw[ib + 4u] = fl & ~16u;
             continue;
         }
 
         uint itype    = fl & 3u;
         bool prestart = (fl & 4u) != 0u;
         uint sent     = (itype == 1u) ? 0xFFFFu : ((itype == 3u) ? 0xFFu : 0xFFFFFFFFu);
-        SmIdxBdaU32 ptr = SmIdxBdaU32(packUint2x32(uvec2(bda_lo, bda_hi)));
 
         uint loc_min = 0xFFFFFFFFu;
         uint loc_max = 0u;
         bool loc_sent = false;
-        if (itype == 1u) {
-            uint base_i = (byte_off >> 1u) + first_idx;
-            uint end_i  = base_i + orig_vpi;
-            uint w0 = (base_i + 1u) >> 1u;
-            uint w1 = end_i >> 1u;
-            if (lane == 0u) {
-                if ((base_i & 1u) != 0u && orig_vpi > 0u) {
-                    uint v = ptr.d[base_i >> 1u] >> 16u;
-                    if (prestart && v == sent) loc_sent = true;
-                    else { loc_min = min(loc_min, v); loc_max = max(loc_max, v); }
-                }
-                if ((end_i & 1u) != 0u && (end_i - 1u) >= base_i && !((base_i & 1u) != 0u && orig_vpi == 1u)) {
-                    uint v = ptr.d[(end_i - 1u) >> 1u] & 0xFFFFu;
-                    if (prestart && v == sent) loc_sent = true;
-                    else { loc_min = min(loc_min, v); loc_max = max(loc_max, v); }
-                }
-            }
-            for (uint wi = w0 + lane; wi < w1; wi += sg_sz) {
-                uint w  = ptr.d[wi];
-                uint v0 = w & 0xFFFFu;
-                uint v1 = w >> 16u;
-                if (prestart && v0 == sent) loc_sent = true;
-                else { loc_min = min(loc_min, v0); loc_max = max(loc_max, v0); }
-                if (prestart && v1 == sent) loc_sent = true;
-                else { loc_min = min(loc_min, v1); loc_max = max(loc_max, v1); }
-            }
-        } else {
-            for (uint i = lane; i < orig_vpi; i += sg_sz) {
-                uint v = read_idx(ptr, byte_off, first_idx + i, itype);
-                if (prestart && v == sent) { loc_sent = true; continue; }
-                loc_min = min(loc_min, v);
-                loc_max = max(loc_max, v);
-            }
-        }
+        scan_idx_range_vec4(bda_lo, bda_hi, byte_off, first_idx, orig_vpi, itype, prestart, sent,
+                            lid, 256u, loc_min, loc_max, loc_sent);
 
-        uint gmin  = subgroupMin(loc_min);
-        uint gmax  = subgroupMax(loc_max);
-        bool gsent = subgroupAny(loc_sent);
-
+        uint wmin  = subgroupMin(loc_min);
+        uint wmax  = subgroupMax(loc_max);
+        uint wsent = subgroupAny(loc_sent) ? 1u : 0u;
         if (subgroupElect()) {
+            s_wmin[gl_SubgroupID]  = wmin;
+            s_wmax[gl_SubgroupID]  = wmax;
+            s_wsent[gl_SubgroupID] = wsent;
+        }
+        barrier();
+
+        if (lid == 0u) {
+            uint gmin = 0xFFFFFFFFu;
+            uint gmax = 0u;
+            uint gsent_u = 0u;
+            for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+                gmin    = min(gmin, s_wmin[s]);
+                gmax    = max(gmax, s_wmax[s]);
+                gsent_u |= s_wsent[s];
+            }
+            bool gsent = (gsent_u != 0u);
             // v1.6 Dynamic Primitive-Restart Elimination: if full scan saw 0 sentinels, strip prestart flag so
             // smrast_bin skips its 256-iter backward linear parity scan on every triangle!
             if (prestart && !gsent) {
