@@ -490,7 +490,7 @@ void sm_save_internal_pipe_cache(SmDevice* dev, bool try_lock_only) {
     // query only the cache size (~1 us) instead of copying & fsyncing a 300+ MiB cache every time
     // warm pipelines hit an unchanged VkPipelineCache. Final DestroyDevice/atexit flush (try_lock_only=false)
     // always performs the full atomic merge + save.
-    if (try_lock_only && dev->pcache_last_saved_sz > 0u && dev->pcache_state.has_stat) {
+    if (dev->pcache_last_saved_sz > 0u && dev->pcache_state.has_stat) {
         size_t cur_sz = 0u;
         VkResult qres = VK_ERROR_UNKNOWN;
         {

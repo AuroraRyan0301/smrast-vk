@@ -961,6 +961,7 @@ int main(int argc, char** argv) {
             }
         }
         eng.save_pcache();
+        eng.shutdown_icd_async_and_save(/*drain_queue=*/false);
         eng.dump_asset_catalog_if_needed();
         if (strict_no_drop_active) {
             const char* tel_env = getenv("SMRAST_ICD_TELEMETRY_FILE");
