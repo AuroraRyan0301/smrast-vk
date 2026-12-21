@@ -100,7 +100,7 @@ uint32_t DrawCoreCtx::write_fs_ubo_to_slot(uint32_t dst_slot, uint32_t p_in, uin
         fu.peel_out_hdr  = p_hdr;
         uint32_t pre_fs_cc = pipe->vs_writes_clip_dist ? pipe->vs_clip_count : 0u;
         bool fq_need_dtest = (fused_quad && (fq_ro_dtest || ((fq_1tri_depth || fq_2tri_depth) && eff_dtest)) && eff_dop != VK_COMPARE_OP_ALWAYS);
-        static const bool kNoPfMsaa2 = (sm_config().no_pf_msaa2);
+        static const bool kNoPfMsaa2 = (false);
         const bool allow_pf_msaa2 = (!pipe->sample_shading && !kNoPfMsaa2);
         const uint32_t msaa_ec = (pass_msaa > 1u)
             ? (0x01000000u | (pipe->sample_shading ? 0x02000000u : 0u) |
@@ -174,7 +174,7 @@ bool DrawCoreCtx::prepare_ubos() {
     if (occ_direct_ok && dep_img && !scb->wave_rt_jobs.empty()) {
         sm_wave_flush_if_img(scb, dep_img);
     }
-    static const bool kEnableRpReorderPre = (!sm_config().no_rp_reorder);
+    static const bool kEnableRpReorderPre = (true);
     const bool pers_mega_pre = disp.allow_persistent_ws && ((sm_get_pers_mask(dev) & 0x01u) != 0u);
     const bool stn_writes_pre = eff_stest && dep_img && dep_img->has_stencil && (stn_can_write(eff_sf) || stn_can_write(eff_sb));
     const bool stn_reorder_ok_pre = !eff_stest || !stn_writes_pre ||
@@ -724,7 +724,7 @@ tx * ty > 0u && tx * ty <= 64u && total_tris >= 1024u);
         }
     }
     // v2.0 Exact scissor tile-origin tightening for vsfs_quad_fused
-    static const bool kEnableQuadTighten = (!sm_config().no_quad_tighten);
+    static const bool kEnableQuadTighten = (true);
     int32_t  q_ex0 = std::max<int32_t>(sc_x0, 0);
     int32_t  q_ey0 = std::max<int32_t>(sc_y0, 0);
     int32_t  q_ex1 = std::min<int32_t>(sc_x1, (int32_t)W);

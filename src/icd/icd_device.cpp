@@ -61,8 +61,8 @@ static void sm_init_device_queues_and_dag(SmDevice* dev, SmPhysicalDevice* spd,
 static void sm_probe_linear_storage_coherence(SmDevice* dev, SmPhysicalDevice* spd) {
     dev->linear_storage_image_coherent = false;
     if (dev->pd->profile.enable_linear_aliasing &&
-        !sm_config().no_linear_alias &&
-        !sm_config().no_storage_linear_alias &&
+        !sm_config().disable_linear_alias &&
+        true &&
         dev->main_queue != nullptr && dev->main_queue->real_q != VK_NULL_HANDLE) {
         static const uint32_t kLinearStorageProbeSpv[] = {
             0x07230203u, 0x00010300u, 0x0008000bu, 0x00000026u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
@@ -565,7 +565,7 @@ static VKAPI_ATTR void VKAPI_CALL sm_flt_CmdSetCheckpointNV(VkCommandBuffer cb, 
 
 void sm_install_backend_cb_filter(SmDevice* dev) {
     dev->raw_fn = dev->fn;
-    if (sm_config().no_cb_filter) return;
+    
     auto& reg = sm_cb_filter_reg();
     {
         std::lock_guard<std::mutex> lk(reg.mtx);
@@ -601,7 +601,7 @@ void sm_install_backend_cb_filter(SmDevice* dev) {
 }
 
 void sm_uninstall_backend_cb_filter(SmDevice* dev) {
-    if (!dev || sm_config().no_cb_filter) return;
+    if (!dev) return;
     auto& reg = sm_cb_filter_reg();
     {
         std::lock_guard<std::mutex> lk(reg.mtx);
@@ -638,7 +638,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
         }
     }
     if (req_qf[0] == 0u && req_qf[1] == 0u && req_qf[2] == 0u) req_qf[0] = 1u;
-    static const bool kNoMultiQueue = (sm_config().no_multi_queue);
+    static const bool kNoMultiQueue = (sm_config().single_queue);
     static const bool kSingleQueue = (sm_config().single_queue);
     uint32_t app_q = std::max(1u, std::min(req_qf[0] + req_qf[1] + req_qf[2], max_q));
     uint32_t n_queues = kSingleQueue ? 1u : (kNoMultiQueue ? app_q : max_q);
@@ -700,7 +700,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateDevice(
     VkPhysicalDeviceShaderFloatControls2FeaturesKHR sfc2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR};
     VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR ssr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR};
     VkPhysicalDeviceShaderExpectAssumeFeaturesKHR sea{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR};
-    const bool force_a4_lower = (sm_config().force_a4_lower);
+    const bool force_a4_lower = (false);
     const bool be_has_cs_deriv_khr = !force_a4_lower && spd->caps.supports_extension(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
     const bool be_has_cs_deriv_nv  = spd->caps.supports_extension(VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
     const bool be_has_quad_ctrl    = !force_a4_lower && spd->caps.supports_extension(VK_KHR_SHADER_QUAD_CONTROL_EXTENSION_NAME);

@@ -765,7 +765,7 @@ void FragLowerCtx::emit_header() {
         body = smrast::spirv::glsl::guard_side_effect_stmts(body);
     }
     // Wave 3I-4A: Quad-Safe Early-Return on `discard;` / `demote;` (opt-in: ACU shadow foliage discards at tail!).
-    kDiscardRet = sm_config().discard_ret;
+    kDiscardRet = false;
     if (has_discard && !fs_has_side_effects && kDiscardRet) {
         size_t mp = body.find("void sm_user_fs_main()");
         if (mp != std::string::npos) {
@@ -795,7 +795,7 @@ void FragLowerCtx::emit_header() {
         }
     }
     // Wave 3I-6: Detect trivial `sm_gl_FragDepth = sm_io_in_X;` depth-only shader (enables 1-pass direct loop + vertex-minmax Hi-Z!).
-    kNoTrivialFd = sm_config().no_trivial_fd;
+    kNoTrivialFd = false;
     if (!kNoTrivialFd && is_mode4_only && enable_m4 && uses_frag_depth && !early_any_blend && !has_discard &&
         !fs_needs_quad_helpers && !fs_has_side_effects && !hints.logic_op_en) {
         size_t mp = body.find("void sm_user_fs_main()");

@@ -12,7 +12,7 @@ void sm_wave_flush_one_wave(SmCommandBuffer* scb, uint32_t reason_code) {
         else if (reason_code == 4u) g_sm_prof.wave_flush_end.fetch_add(1, std::memory_order_relaxed);
     }
     emit_compute_ready_barrier(scb);
-    static const bool kNoAtomicDepWave = (sm_config().no_atomic_dep_wave);
+    static const bool kNoAtomicDepWave = (false);
     static const bool kNoFineV17W      = (sm_config().hopper_no_fine_v17);
     const bool allow_atomic_dep = (!kNoAtomicDepWave && !kNoFineV17W &&
                                    scb->dev->hopper.ready && scb->dev->hopper.use_dpx_fine &&
@@ -21,7 +21,7 @@ void sm_wave_flush_one_wave(SmCommandBuffer* scb, uint32_t reason_code) {
     const size_t total = scb->wave_rt_jobs.size();
     // Opt 19.4: Opaque-First Reordering in sm_wave_flush_one_wave (matching sm_wave_flush_all!)
     // Groups contiguous same-RT opaque & discard depth-only jobs so slot-full waves pop N=2..8 instead of N=1!
-    static const bool kNoWaveOpFirstOne = (sm_config().no_wave_op_first);
+    static const bool kNoWaveOpFirstOne = (false);
     if (!kNoWaveOpFirstOne && total >= 2u) {
         auto can_group_op_first = [](const SmWaveRtJob& a, const SmWaveRtJob& b) -> bool {
             if (!a.dep_img || a.dep_img != b.dep_img || a.W != b.W || a.H != b.H) return false;
@@ -126,9 +126,9 @@ void sm_wave_flush_all(SmCommandBuffer* scb, uint32_t reason_code) {
         else if (reason_code == 4u) g_sm_prof.wave_flush_end.fetch_add(1, std::memory_order_relaxed);
     }
     emit_compute_ready_barrier(scb);
-    static const bool kNoAtomicDepWaveAll = (sm_config().no_atomic_dep_wave);
+    static const bool kNoAtomicDepWaveAll = (false);
     static const bool kNoFineV17WAll      = (sm_config().hopper_no_fine_v17);
-    static const bool kNoWaveOpFirst      = (sm_config().no_wave_op_first);
+    static const bool kNoWaveOpFirst      = (false);
     const bool allow_atomic_dep = (!kNoAtomicDepWaveAll && !kNoFineV17WAll &&
                                    scb->dev->hopper.ready && scb->dev->hopper.use_dpx_fine &&
                                    scb->dev->hopper.fn_dpx_fine_v17 != VK_NULL_HANDLE &&
@@ -173,8 +173,8 @@ void sm_wave_flush_all(SmCommandBuffer* scb, uint32_t reason_code) {
                     (int)j.tx0, (int)j.tx1, (int)j.ty0, (int)j.ty1);
         }
     }
-    static const bool kNoWaveBinHoist  = (sm_config().no_wave_bin_hoist);
-    static const bool kNoWaveHizDefer  = (sm_config().no_wave_hiz_defer);
+    static const bool kNoWaveBinHoist  = (false);
+    static const bool kNoWaveHizDefer  = (false);
     const uint32_t kBinCtasPerSmAll = sm_config().bin_ctas_per_sm;
     const uint32_t kWaveSplitCtasAll = sm_config().wave_split_ctas;
     const uint32_t max_pers_wgs_all = sm_get_persistent_wgs(scb->dev);
@@ -658,7 +658,7 @@ bool sm_wave_prep_fip_one(SmCommandBuffer* scb, SmDrawBatch& B, SmWaveStage1Stat
     const bool batch_early_stn = ((B.stn_flags & 1u) != 0u) && !direct_depth_only && batch_has_fs;
     if (!pers_mega || is_single_small || direct_depth_only || B.is_blend_peel || batch_early_stn) return false;
 
-    static const bool kNoEqualKdp1    = (sm_config().no_equal_kdp1);
+    static const bool kNoEqualKdp1    = (false);
     const bool equal_disc_1lay = (!kNoEqualKdp1 && B.fs_has_discard && batch_has_fs &&
                                   !B.eff_dwrite && ((B.fine_rflags & SM_RFLAG_DEPTH_TEST) != 0u) && fine_dop == 2u);
     const uint64_t vis_cap_px = S.vis_cap_px ? S.vis_cap_px : ((uint64_t)S.cur_w * (uint64_t)S.cur_h);
@@ -1088,7 +1088,7 @@ bool sm_wave_prep_fip_one(SmCommandBuffer* scb, SmDrawBatch& B, SmWaveStage1Stat
         if (all_dd_ok && ((di.bin_rflags & 8u) == 0u || ((di.bin_rflags >> 4u) & 7u) != fine_dop ||
                           (di.bin_rflags2 & (1u | 2048u | SM_BIN_F2_LAYER_FROM_ATTR)) != 0u)) all_dd_ok = false;
     }
-    static const bool kNoDirectDepthCurast = (sm_config().no_direct_depth_curast);
+    static const bool kNoDirectDepthCurast = (false);
     bool can_fuse_dep = (!batch_has_fs && B.eff_dwrite && B.dep_img != nullptr &&
                          (B.fine_rflags & SM_RFLAG_DEPTH_TEST) != 0u && (fine_dop == 1u || fine_dop == 3u || fine_dop == 4u || fine_dop == 6u));
     uint32_t fuse_bits = sm_fine_fuse_depth_bits(can_fuse_dep, B.can_use_hiz);

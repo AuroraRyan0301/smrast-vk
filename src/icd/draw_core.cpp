@@ -555,7 +555,7 @@ eff_dop == VK_COMPARE_OP_GREATER || eff_dop == VK_COMPARE_OP_GREATER_OR_EQUAL);
                              eff_sf.passOp == eff_sb.passOp)));
     const uint32_t max_batch_tris = 262144u;
     direct_2d = (!is_indirect && !use_gs && !scb->layered_stack_in_draw && total_tris >= max_batch_tris);
-    static const bool kNoFqDepthWrite = (sm_config().no_fq_depth_write);
+    static const bool kNoFqDepthWrite = (false);
     bool fq_no_depth    = (!eff_dtest || dep_img == nullptr) && (!eff_dwrite || dep_img == nullptr);
     fq_ro_dtest = (eff_dtest && dep_img != nullptr && !eff_dwrite && !pipe->fs_writes_depth && fq_ro_stest_ok);
     fq_1tri_depth = (!kNoFqDepthWrite && total_tris == 1u && dep_img != nullptr && !eff_db_en && fq_ro_stest_ok);
@@ -566,7 +566,7 @@ dep_img != nullptr && !eff_db_en && fq_ro_stest_ok &&
                             topo_code <= 2u && total_tris <= 2u &&
                             !eff_no_fs && pipe->fs_comp_pipe != nullptr && !pipe->is_null_fs_stencil &&
                             (fq_no_depth || fq_ro_dtest || fq_1tri_depth || fq_2tri_depth));
-    static const bool kBatchBlendPeel = (!sm_config().no_batch_blend);
+    static const bool kBatchBlendPeel = (true);
     bool blend_m4_elig = (any_blend && !fused_quad_elig && !direct_2d && !wave_a2_m4 &&
                           !poly_non_fill && !use_late_z && !occ_active && !eff_no_fs && pipe->fs_comp_pipe != nullptr &&
                           !pipe->is_null_fs_stencil && (is_indirect || use_emit || gs_bypass_layer || total_tris > 2u));
@@ -628,7 +628,7 @@ dep_img != nullptr && !eff_db_en && fq_ro_stest_ok &&
     const bool wide_vstride = (eff_vstride > SM_VERT_STRIDE_VEC4);
     can_batch = disp.allow_mega_batch && !use_prim_bin && !wave_a1_no_fast && lay_batch_ok && !wide_vstride;
     fused_quad = disp.allow_fused_quad && fused_quad_elig && !can_batch && !wave_a1_no_fast;
-    static const bool kNoVsFsQuadFuse = (sm_config().no_vsfs_quad);
+    static const bool kNoVsFsQuadFuse = (false);
     bool vsfs_quad_elig = (!kNoVsFsQuadFuse && !wide_vstride && dev->has_bda && fused_quad && !occ_active && !use_emit && instance_count == 1u &&
                            scb->split_base_inst_delta == 0u &&
                            vert_or_idx_count <= 6u && !(indexed && eff_prim_restart) && !pipe->vs_writes_point_size &&
@@ -689,7 +689,7 @@ dep_img != nullptr && !eff_db_en && fq_ro_stest_ok &&
         if (vsfs_quad_elig && vsfs_pipe == VK_NULL_HANDLE) q_rej_mask |= 32u;
         if (q_rej_mask == 0u) q_rej_mask |= 64u;
     }
-    static const bool kNoEqualKdp1S = (sm_config().no_equal_kdp1);
+    static const bool kNoEqualKdp1S = (false);
     const bool s_equal_disc_1lay = (!kNoEqualKdp1S && !eff_dwrite && eff_dtest && dep_img != nullptr && eff_dop == VK_COMPARE_OP_EQUAL &&
                                     !any_blend && !eff_line_stipple_en && !use_late_z && !wave_a2_m4);
     // Universal lossless Tile-SRAM Mode 4 (replaces all truncating peel / stipple / gl_FragDepth paths)
@@ -748,7 +748,7 @@ eff_sf.depthFailOp == VK_STENCIL_OP_KEEP && eff_sb.depthFailOp == VK_STENCIL_OP_
                                   (is_indirect || use_emit || gs_bypass_layer || total_tris > 1u));
     // Route non-EQUAL-prepass FS side-effect draws (e.g. Nanite attachmentless imageAtomicMax) to Mode 4
     // so every covering triangle executes its side effects in order instead of only the last VisBuf winner.
-    const bool s_se_equal_img_ok = (!ref_mode_forced && !sm_config().no_se_equal_batch && s_equal_disc_1lay &&
+    const bool s_se_equal_img_ok = (!ref_mode_forced && true && s_equal_disc_1lay &&
                                     pipe->fs_sem.has_early_fragment_tests && !pipe->fs_sem.has_fragment_interlock &&
                                     !pipe->fs_sem.has_storage_buffer_write && !pipe->fs_sem.has_atomic_ops &&
                                     !pipe->fs_has_discard && !pipe->fs_writes_depth);
@@ -768,7 +768,7 @@ eff_sf.depthFailOp == VK_STENCIL_OP_KEEP && eff_sb.depthFailOp == VK_STENCIL_OP_
     stn_rf_packed = eff_stest ? ((eff_sf.reference & 0xFFu) | ((eff_sb.reference & 0xFFu) << 8u)) : 0u;
     // Opt 15.2 + Opt 20.2: Multi-Query Direct Occlusion-Count Batcher (peel_mode==7, 100% Vulkan-spec exact, 0 vis_px, 0 FS!)
     // Includes fullscreen quads: persistent 78-CTA s_cta_occ reduction cuts 28,800 contended atomics -> 78 (3.58ms -> ~0.04ms)!
-    static const bool kNoOccBatch = (sm_config().no_occ_batch);
+    static const bool kNoOccBatch = (false);
     const bool occ_stn_ro = !eff_stest || (!stn_can_write(eff_sf) && !stn_can_write(eff_sb));
     occ_direct_ok = (!kNoOccBatch && !ref_mode_forced && occ_active && !wave_a1_no_fast && !eff_dbias_float &&
 pass_msaa == 1u && !any_col_rt && !eff_dwrite &&
@@ -779,7 +779,7 @@ topo_code <= 2u && !use_emit && !scb->layered_stack_in_draw && !use_prim_bin && 
 !has_push_desc && dyn_off_fit &&
 (!eff_stest || (dep_img != nullptr && dep_img->stencil_buf != VK_NULL_HANDLE)) &&
 (is_indirect || total_tris < 131072u));
-    static const bool kNoLightCoalesce = (sm_config().no_light_coalesce);
+    static const bool kNoLightCoalesce = (false);
     static const bool kNoDpxBinL       = (sm_config().hopper_no_dpx_bin);
     static const bool kNoFipL          = (sm_config().hopper_no_fused_ip);
     const uint32_t kLightMaxPairsEnv = sm_config().light_max_pairs;
@@ -855,7 +855,7 @@ scb->light_batch.dep_img == dep_img);
     use_mode5_single = false;
     s_m5_pipe = VK_NULL_HANDLE;
     if (!can_batch && want_discard_m4 && !use_fs_nobind &&
-        sm_get_raster_path_mode() != SmRasterPathMode::REFERENCE && !sm_config().no_mode5 && dev->has_bda &&
+        sm_get_raster_path_mode() != SmRasterPathMode::REFERENCE && true && dev->has_bda &&
         pass_msaa == 1u && eff_dwrite && eff_dtest &&
         (eff_dop == VK_COMPARE_OP_LESS || eff_dop == VK_COMPARE_OP_LESS_OR_EQUAL ||
          eff_dop == VK_COMPARE_OP_GREATER || eff_dop == VK_COMPARE_OP_GREATER_OR_EQUAL) &&
@@ -1106,7 +1106,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
                 return;
             }
             // Wave 3D-4 / 3H-2: 6-Face Layered Cubemap Batched Scratch-Buffer Path (supports CLEAR, DONT_CARE, AND LOAD_OP_LOAD!)
-            static const bool kNoCubeBatch = (sm_config().no_cube6_batch);
+            static const bool kNoCubeBatch = (false);
             SmImage* c0_img = (l_nc == 1u) ? l_cols[0] : nullptr;
             const bool fast_cube6 = (!kNoCubeBatch && lc > 1u && lc <= 6u && l_nc == 1u && l_dep == nullptr &&
                                      c0_img && !c0_img->is_swapchain && !c0_img->linear_aliased && c0_img->real_img &&

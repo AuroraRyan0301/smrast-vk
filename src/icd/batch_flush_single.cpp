@@ -13,7 +13,7 @@ bool sm_wave_prep_fip_nanite(SmCommandBuffer* scb, const std::vector<SmDrawBatch
     const uint32_t num_tiles = B0.tx * B0.ty;
     const uint32_t max_pers_wgs = sm_get_persistent_wgs(dev);
     const bool is_discard = B0.fs_has_discard;
-    static const bool kNoEqualKdp1 = (sm_config().no_equal_kdp1);
+    static const bool kNoEqualKdp1 = (false);
     const uint32_t fine_dop = sm_rflag_depth_op(B0.fine_rflags);
     const bool equal_disc_1lay = (!kNoEqualKdp1 && is_discard && !B0.eff_dwrite &&
                                   ((B0.fine_rflags & SM_RFLAG_DEPTH_TEST) != 0u) && fine_dop == 2u);
@@ -290,7 +290,7 @@ bool sm_wave_prep_fip_nanite(SmCommandBuffer* scb, const std::vector<SmDrawBatch
     auto& J = st.rt_job;
     J = SmWaveRtJob{};
     J.mats.resize(M);
-    static const bool kNoM5Split = (sm_config().no_m5_split);
+    static const bool kNoM5Split = (false);
     const bool m5_split = (use_mode5_atest && !kNoM5Split &&
                            (!m5_vis_nan || M <= (SM_NANITE_MAX_MATS / 2u)) &&
                            ((uint64_t)num_tiles * (1ULL + 2ULL * (uint64_t)M) <= (uint64_t)S.cap_active_tiles));

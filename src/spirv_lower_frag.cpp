@@ -260,7 +260,7 @@ bool FragLowerCtx::prepare() {
     }
     if (out_fs_batched_push_ok) *out_fs_batched_push_ok = batched_push;
 
-    const bool kNoBlExtFs = sm_config().no_bl_ext;
+    const bool kNoBlExtFs = false;
     pinned_bl = (is_ded_mode && m5_in->pinned_bl_slots) ? m5_in->pinned_bl_slots : nullptr;
     if (enable_bindless && sm_set_idx < 15u) {
         // 1. Check if any user-defined function takes a sampler/texture/texelBuffer formal parameter (safe guard!)

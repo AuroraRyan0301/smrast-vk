@@ -378,8 +378,8 @@ void sm_flush_draw_batch(SmCommandBuffer* scb, bool rotate_slot) {
     }
     if (!scb->rp_buckets.empty()) {
         did_flush = true;
-        static const bool kEnableNanite = (!sm_config().no_nanite_fs);
-        static const bool kEnableNaniteDiscard = (!sm_config().no_nanite_discard);
+        static const bool kEnableNanite = (true);
+        static const bool kEnableNaniteDiscard = (true);
         constexpr uint32_t kFineMask = SM_RFLAG_FINE_KEY_MASK;
         const uint32_t pmask = sm_get_pers_mask(scb->dev);
         const bool pers_mega = (pmask & 0x01u) != 0u;
@@ -556,7 +556,7 @@ void sm_flush_draw_batch(SmCommandBuffer* scb, bool rotate_slot) {
 
         // 2) Alpha-tested discard; geometry SECOND: coalesce compatible equal-prepass OR Mode-5 discard buckets via Nanite Multi-FS!
         if (kEnableNanite && kEnableNaniteDiscard && pers_mega && scb->rp_buckets.size() >= 2u) {
-            static const bool kNoEqualKdp1Rp = (sm_config().no_equal_kdp1);
+            static const bool kNoEqualKdp1Rp = (false);
             const bool m5_rp_ok = (sm_mode5_enabled() && scb->dev->has_bda);
             std::vector<SmDrawBatch*> dgrp;
             dgrp.reserve(SM_NANITE_MAX_MATS);

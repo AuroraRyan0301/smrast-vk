@@ -179,7 +179,7 @@ VkBuffer sm_ensure_blit_scratch(SmDevice* dev, VkDeviceSize min_sz) {
 bool sm_ensure_image_stencil_buf(SmDevice* dev, SmImage* img) {
     if (!img) return false;
     std::lock_guard<std::recursive_mutex> rlk(dev->res_mtx);
-    const bool kEnableStnLinAlias = (!sm_config().no_linear_alias && !sm_config().no_stencil_alias);
+    const bool kEnableStnLinAlias = (!sm_config().disable_linear_alias && true);
     // v2.0 Zero-Copy Dedicated Linear-Aliased Stencil: bind R32_UINT LINEAR real_stencil_img + stencil_buf
     // onto a single private dedicated VkDeviceMemory (ZERO SyncA2I copies, ZERO COMPUTE<->TRANSFER drains!)
     if (kEnableStnLinAlias && img->stencil_buf == VK_NULL_HANDLE && img->real_stencil_img == VK_NULL_HANDLE &&

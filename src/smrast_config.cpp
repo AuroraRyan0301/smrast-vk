@@ -48,18 +48,13 @@ SmConfig sm_config_load_from_env() {
         if (v > 0) c.num_slots = (uint32_t)v;
     }
     c.single_queue         = env_present("SMRAST_SINGLE_QUEUE");
-    c.no_multi_queue       = env_present("SMRAST_NO_MULTI_QUEUE");
     c.allow_bar1_hvv       = env_present("SMRAST_ALLOW_BAR1_HVV");
     c.disable_bda          = env_present("SMRAST_DISABLE_BDA");
     c.disable_bindless     = env_present("SMRAST_NO_BINDLESS") || env_present("SMRAST_DISABLE_BINDLESS");
     c.disable_linear_alias = env_present("SMRAST_DISABLE_LINEAR_ALIAS");
     c.no_rebar             = env_present("SMRAST_NO_REBAR");
-    c.no_stencil_alias     = env_present("SMRAST_NO_STENCIL_ALIAS");
     c.no_rt                = env_present("SMRAST_NO_RT");
-    c.no_pipeline_present  = env_present("SMRAST_NO_PIPELINE_PRESENT");
-    c.no_async_wsi         = env_present("SMRAST_NO_ASYNC_WSI");
-    c.no_async_dag         = env_present("SMRAST_NO_ASYNC_DAG");
-    c.async_dag            = env_present("SMRAST_ASYNC_DAG") && !c.no_async_dag;
+    c.async_dag            = env_present("SMRAST_ASYNC_DAG");
     c.no_persistent        = env_present("SMRAST_NO_PERSISTENT");
     c.persistent_wgs_explicit = env_present("SMRAST_PERSISTENT_WGS");
     if (const char* s = env_nonempty("SMRAST_PERSISTENT_WGS")) {
@@ -112,8 +107,6 @@ SmConfig sm_config_load_from_env() {
 
 #if SMRAST_ENABLE_INTERNAL_KNOBS
     // 3. Internal Feature & Ablation Switches
-    c.eager_pipe          = env_present("SMRAST_EAGER_PIPE");
-    c.force_a4_lower      = env_present("SMRAST_FORCE_A4_LOWER");
     if (const char* s = std::getenv("SMRAST_HOPPER_CLUSTER")) {
         c.hopper_cluster = true;
         c.hopper_cluster_eq1 = (std::strcmp(s, "1") == 0);
@@ -145,67 +138,14 @@ SmConfig sm_config_load_from_env() {
     c.hopper_no_sub_painter    = env_present("SMRAST_HOPPER_NO_SUB_PAINTER");
     c.hopper_no_uber           = env_present("SMRAST_HOPPER_NO_UBER");
     c.no_hopper_l2             = env_present("SMRAST_NO_HOPPER_L2");
-    c.discard_ret              = env_present("SMRAST_DISCARD_RET");
-    c.m4_no_qbatch             = env_present("SMRAST_M4_NO_QBATCH");
-    c.no_bl_ext                = env_present("SMRAST_NO_BL_EXT");
     c.no_dead_mrt_slice        = env_present("SMRAST_NO_DEAD_MRT_SLICE");
-    c.no_se_equal_batch        = env_present("SMRAST_NO_SE_EQUAL_BATCH");
-    c.no_trivial_fd            = env_present("SMRAST_NO_TRIVIAL_FD");
-    c.nanite_ind_blend         = env_present("SMRAST_NANITE_IND_BLEND");
     c.pipe_stats               = env_present("SMRAST_PIPE_STATS") || env_present("SMRAST_SHADER_STATS");
     if (const char* sj = std::getenv("SMRAST_SHADER_STATS_JSON"); sj && sj[0]) c.shader_stats_json = sj;
-    c.strict_ts_flush          = env_present("SMRAST_STRICT_TS_FLUSH");
 
-    c.no_alias_rt_linear      = env_present("SMRAST_NO_ALIAS_RT_LINEAR");
     c.no_async_compile        = env_present("SMRAST_NO_ASYNC_COMPILE");
-    c.no_atomic_dep_wave      = env_present("SMRAST_NO_ATOMIC_DEP_WAVE");
-    c.no_bar2_rar_opt         = env_present("SMRAST_NO_BAR2_RAR_OPT");
-    c.no_batch_blend          = env_present("SMRAST_NO_BATCH_BLEND");
-    c.no_cross_rp             = env_present("SMRAST_NO_CROSS_RP");
-    c.no_cube6_batch          = env_present("SMRAST_NO_CUBE6_BATCH");
-    c.no_depth_alias          = env_present("SMRAST_NO_DEPTH_ALIAS");
     c.no_direct_depth         = env_present("SMRAST_NO_DIRECT_DEPTH");
-    c.no_direct_depth_curast  = env_present("SMRAST_NO_DIRECT_DEPTH_CURAST");
-    c.no_direct_storage_rt    = env_present("SMRAST_NO_DIRECT_STORAGE_RT");
-    c.no_compute_img_sync     = env_present("SMRAST_NO_COMPUTE_IMG_SYNC");
-    c.no_dx12_barrier_sync    = env_present("SMRAST_NO_DX12_BARRIER_SYNC");
-    c.no_equal_kdp1           = env_present("SMRAST_NO_EQUAL_KDP1");
     c.no_fine_stencil         = env_present("SMRAST_NO_FINE_STENCIL");
-    c.no_fq_depth_write       = env_present("SMRAST_NO_FQ_DEPTH_WRITE");
-    c.no_fs_pipe_cache        = env_present("SMRAST_NO_FS_PIPE_CACHE");
-    c.no_idx_reuse            = env_present("SMRAST_NO_IDX_REUSE");
-    c.no_idx_snap             = env_present("SMRAST_NO_IDX_SNAP");
-    c.no_lazy_bar_wave        = env_present("SMRAST_NO_LAZY_BAR_WAVE");
-    c.no_light_coalesce       = env_present("SMRAST_NO_LIGHT_COALESCE");
-    c.no_linear_alias         = env_present("SMRAST_NO_LINEAR_ALIAS");
-    c.no_m4_presort           = env_present("SMRAST_NO_M4_PRESORT");
-    c.no_m4_spec              = env_present("SMRAST_NO_M4_SPEC");
-    c.no_m5_split             = env_present("SMRAST_NO_M5_SPLIT");
-    c.no_mdi_compact          = env_present("SMRAST_NO_MDI_COMPACT");
-    c.no_mode5                = env_present("SMRAST_NO_MODE5");
-    c.no_msaa4                = env_present("SMRAST_NO_MSAA4");
-    c.no_multifs_light        = env_present("SMRAST_NO_MULTIFS_LIGHT");
-    c.no_nanite_blend         = env_present("SMRAST_NO_NANITE_BLEND");
-    c.no_nanite_discard       = env_present("SMRAST_NO_NANITE_DISCARD");
-    c.no_nanite_fs            = env_present("SMRAST_NO_NANITE_FS");
-    c.no_occ_batch            = env_present("SMRAST_NO_OCC_BATCH");
-    c.no_pf_msaa2             = env_present("SMRAST_NO_PF_MSAA2");
-    c.no_quad_tighten         = env_present("SMRAST_NO_QUAD_TIGHTEN");
-    c.no_rg_barrier_elide     = env_present("SMRAST_NO_RG_BARRIER_ELIDE");
-    c.no_cb_filter            = env_present("SMRAST_NO_CB_FILTER");
-    c.no_ring_copy_pass       = env_present("SMRAST_NO_RING_COPY_PASS");
-    c.no_ro_painter           = env_present("SMRAST_NO_RO_PAINTER");
-    c.no_rp_reorder           = env_present("SMRAST_NO_RP_REORDER");
-    c.no_storage_alias_rt     = env_present("SMRAST_NO_STORAGE_ALIAS_RT");
-    c.no_storage_linear_alias = env_present("SMRAST_NO_STORAGE_LINEAR_ALIAS");
-    c.no_vsfs_quad            = env_present("SMRAST_NO_VSFS_QUAD");
-    c.no_vs_bda               = env_present("SMRAST_NO_VS_BDA");
     c.no_vs_sort              = env_present("SMRAST_NO_VS_SORT");
-    c.no_vs_tbuf              = env_present("SMRAST_NO_VS_TBUF");
-    c.no_wave_bin_hoist       = env_present("SMRAST_NO_WAVE_BIN_HOIST");
-    c.no_wave_cwd             = env_present("SMRAST_NO_WAVE_CWD");
-    c.no_wave_hiz_defer       = env_present("SMRAST_NO_WAVE_HIZ_DEFER");
-    c.no_wave_op_first        = env_present("SMRAST_NO_WAVE_OP_FIRST");
 
     // 4. Tuning Parameters (derived cleanly after boolean flags)
     if (const char* s = env_nonempty("SMRAST_ALIAS_PRIV_CAP_MB")) {
@@ -320,7 +260,6 @@ std::string sm_config_format_summary(const SmConfig& c) {
     add_bool("disable_bindless", c.disable_bindless, def.disable_bindless);
     add_bool("no_rt", c.no_rt, def.no_rt);
     add_bool("single_queue", c.single_queue, def.single_queue);
-    add_bool("no_multi_queue", c.no_multi_queue, def.no_multi_queue);
     add_bool("async_dag", c.async_dag, def.async_dag);
     add_bool("no_persistent", c.no_persistent, def.no_persistent);
     add_u64("persistent_wgs", c.persistent_wgs, def.persistent_wgs);
@@ -331,9 +270,7 @@ std::string sm_config_format_summary(const SmConfig& c) {
     add_bool("debug_caps", c.debug_caps, def.debug_caps);
     add_bool("debug_dispatch", c.debug_dispatch, def.debug_dispatch);
     add_u64("mdi_compact_min", c.mdi_compact_min, def.mdi_compact_min);
-    add_bool("no_equal_kdp1", c.no_equal_kdp1, def.no_equal_kdp1);
     add_bool("no_vs_sort", c.no_vs_sort, def.no_vs_sort);
-    add_bool("no_msaa4", c.no_msaa4, def.no_msaa4);
     add_bool("pipe_stats", c.pipe_stats, def.pipe_stats);
     add_bool("rt_dbg", c.rt_dbg, def.rt_dbg);
     return os.str();

@@ -108,7 +108,7 @@ uint32_t sm_query_idx_cache_gen_indirect(SmDevice* dev, const SmCommandBuffer* s
     out_bda_epoch = 0u;
     if (!sb || !scb->one_time_submit || !sb->idx_cache_eligible.load(std::memory_order_acquire) || pipe->bda_write_mode != 0u)
         return 0u;
-    static const bool kNoIdxSnap = (sm_config().no_idx_snap);
+    static const bool kNoIdxSnap = (false);
     if (!kNoIdxSnap && dev->hopper.ready && dev->hopper.fn_fused_ip && dev->rast.idx_snap_bda != 0ULL) {
         uint32_t snap = sb->idx_snap_slot.load(std::memory_order_acquire);
         if (snap != 0u) {
@@ -644,7 +644,7 @@ VkFormatFeatureFlags sm_get_optimal_fmt_feats(SmDevice* dev, VkFormat fmt) {
 }
 
 bool sm_dx12_barrier_sync_enabled() {
-    static const bool en = (!sm_config().no_dx12_barrier_sync);
+    static const bool en = (true);
     return en;
 }
 
@@ -741,7 +741,7 @@ bool sm_can_linear_alias(SmDevice* dev, const VkImageCreateInfo* ci) {
     //   Backed by a private SmRast-owned VkDeviceMemory (ZERO OPTIMAL images in that allocation ->
     //   0% bufferImageGranularity L2 PTE corruption even when app uses suballocated heaps!),
     //   and permanently resident in VK_IMAGE_LAYOUT_GENERAL -> ZERO SyncA2I, ZERO SyncI2A, ZERO layout transitions!
-    static const bool kEnableLinearAlias = (!sm_config().no_linear_alias);
+    static const bool kEnableLinearAlias = (!sm_config().disable_linear_alias);
     if (!kEnableLinearAlias || !ci) return false;
     auto reject = [&](const char* why) -> bool {
         if (g_sm_diag_en && (ci->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && ci->extent.width >= 64) {
@@ -757,12 +757,12 @@ bool sm_can_linear_alias(SmDevice* dev, const VkImageCreateInfo* ci) {
     };
     bool is_dep = is_depth_format(ci->format);
     if (is_dep) {
-        static const bool kEnableDepthLin = (!sm_config().no_depth_alias);
+        static const bool kEnableDepthLin = (true);
         if (!kEnableDepthLin || (ci->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0) return false;
         if (ci->samples != VK_SAMPLE_COUNT_1_BIT || ci->imageType != VK_IMAGE_TYPE_2D ||
             ci->mipLevels != 1 || ci->arrayLayers != 1 || ci->extent.depth != 1 ||
             ci->extent.width < 64 || ci->extent.height < 64 || ci->tiling != VK_IMAGE_TILING_OPTIMAL) return false;
-        static const bool kAllowAliasRtLin = (!sm_config().no_alias_rt_linear);
+        static const bool kAllowAliasRtLin = (true);
         if ((ci->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
                           VK_IMAGE_CREATE_SPARSE_ALIASED_BIT | VK_IMAGE_CREATE_PROTECTED_BIT |
                           (kAllowAliasRtLin ? 0u : (uint32_t)VK_IMAGE_CREATE_ALIAS_BIT))) != 0) return false;
@@ -782,7 +782,7 @@ bool sm_can_linear_alias(SmDevice* dev, const VkImageCreateInfo* ci) {
     if (ci->tiling != VK_IMAGE_TILING_OPTIMAL) return reject("tiling");
     // Opt 14.4 + Opt 17.3a: DX12 Placed Resources (VK_IMAGE_CREATE_ALIAS_BIT) >= 32x32 (including STORAGE_BIT when
     // linear_storage_image_coherent==true!) use private dedicated alias_priv_mem -> zero SyncI2A/SyncA2I copies!
-    static const bool kAllowAliasRtLinCol = (!sm_config().no_alias_rt_linear);
+    static const bool kAllowAliasRtLinCol = (true);
     const bool allow_alias_col = kAllowAliasRtLinCol && ci->extent.width >= 32u && ci->extent.height >= 32u;
     if ((ci->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
                       VK_IMAGE_CREATE_SPARSE_ALIASED_BIT | VK_IMAGE_CREATE_PROTECTED_BIT |
@@ -791,11 +791,11 @@ bool sm_can_linear_alias(SmDevice* dev, const VkImageCreateInfo* ci) {
     VkFormatFeatureFlags lf = sm_get_linear_fmt_feats(dev, ci->format);
     VkFormatFeatureFlags req_lf = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     if ((ci->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0) {
-        static const bool kNoStorageAliasRt = (sm_config().no_storage_alias_rt);
+        static const bool kNoStorageAliasRt = (false);
         const bool alias_storage_ok = allow_alias_col && !kNoStorageAliasRt;
         if (!dev->linear_storage_image_coherent ||
             (!alias_storage_ok && (ci->flags & VK_IMAGE_CREATE_ALIAS_BIT) != 0) ||
-            sm_config().no_storage_linear_alias)
+            false)
             return reject("storage_lin");
         req_lf |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
     }
@@ -836,7 +836,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImage(VkDevice d, const VkImageCreateInf
     VkImageCreateInfo ici = *ci;
     bool depth = is_depth_format(ci->format);
     bool stencil = is_stencil_format(ci->format);
-    static const bool kNoMsaa4 = (sm_config().no_msaa4);
+    static const bool kNoMsaa4 = (false);
     uint32_t msaa_scale = 1u;
     if (!kNoMsaa4 &&
         (ci->samples == VK_SAMPLE_COUNT_2_BIT || ci->samples == VK_SAMPLE_COUNT_4_BIT) &&
@@ -991,8 +991,8 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateImage(VkDevice d, const VkImageCreateInf
     bool direct_storage_ok = false;
     bool compute_sync_ok = false;
     if (ri == VK_NULL_HANDLE) {
-        static const bool kNoDirectStorage = (sm_config().no_direct_storage_rt);
-        static const bool kNoComputeImgSync = (sm_config().no_compute_img_sync);
+        static const bool kNoDirectStorage = (false);
+        static const bool kNoComputeImgSync = (false);
         bool want_ds = (!kNoDirectStorage && dev->has_storage_write_no_fmt && !depth &&
                         (ci->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0u &&
                         ci->imageType == VK_IMAGE_TYPE_2D && ci->tiling == VK_IMAGE_TILING_OPTIMAL &&

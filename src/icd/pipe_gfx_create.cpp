@@ -121,7 +121,7 @@ static bool sm_compile_gfx_fs_stage(SmDevice* dev, SmPipeline* sp, SmPendingGfxC
     SmFsBindlessMeta bl_meta{};
     bool want_bindless = (dev->rast.has_bindless && dev->has_bda && dev->pd->profile.enable_bindless &&
                           sp->layout->sm_set_index < 15u && !sp->fs_sem.has_side_effects());
-    P.fs_hints.enable_tbuf = (want_bindless && dev->rast.has_bindless_tbuf && !sm_config().no_vs_tbuf);
+    P.fs_hints.enable_tbuf = (want_bindless && dev->rast.has_bindless_tbuf && true);
     if (sp->vs_writes_prim_vrs) {
         P.fs_hints.has_vrs = true;
         P.fs_hints.has_wave_a2_m4 = true;
@@ -165,7 +165,7 @@ static bool sm_compile_gfx_fs_stage(SmDevice* dev, SmPipeline* sp, SmPendingGfxC
     }
     VkPipelineLayout use_fs_layout = sp->layout->sm_fs_layout;
     SmVsPipeKey fp_key{};
-    static const bool kNoFsPipeCache = (sm_config().no_fs_pipe_cache);
+    static const bool kNoFsPipeCache = (false);
     bool can_dedup_fs = (!kNoFsPipeCache && dev->empty_dsl != VK_NULL_HANDLE);
     if (can_dedup_fs) {
         SmVsLayoutKey flk{};
@@ -978,7 +978,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CreateGraphicsPipelines(
         }
         sp->pending = std::move(pend);
         sp->gfx_compiled.store(false, std::memory_order_release);
-        static const bool kEagerPipe = (sm_config().eager_pipe);
+        static const bool kEagerPipe = (false);
         if (kEagerPipe) sm_ensure_gfx_pipe_compiled(dev, sp);
         else            sm_enqueue_async_compile(dev, sp, 0u);
         outs[i] = to_h<VkPipeline>(sp);
