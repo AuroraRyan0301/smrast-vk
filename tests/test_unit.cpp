@@ -8068,3 +8068,17 @@ TEST_CASE("icd_api_version_clamp") {
     CHECK(sm_clamp_icd_api_version(VK_MAKE_API_VERSION(0, 1, 3, 242)) == VK_MAKE_API_VERSION(0, 1, 3, 242));
     CHECK(sm_clamp_icd_api_version(VK_MAKE_API_VERSION(0, 1, 2, 198)) == VK_MAKE_API_VERSION(0, 1, 2, 198));
 }
+
+TEST_CASE("desc_buffer_props_and_align") {
+    CHECK(sm_clamp_desc_buf_max_bindings(32u) == 31u);
+    CHECK(sm_clamp_desc_buf_max_bindings(4u)  == 3u);
+    CHECK(sm_clamp_desc_buf_max_bindings(1u)  == 1u);
+    CHECK(sm_clamp_desc_buf_max_bindings(0u)  == 0u);
+    CHECK(sm_align_up_u64(0ull, 64ull)   == 0ull);
+    CHECK(sm_align_up_u64(1ull, 64ull)   == 64ull);
+    CHECK(sm_align_up_u64(64ull, 64ull)  == 64ull);
+    CHECK(sm_align_up_u64(65ull, 64ull)  == 128ull);
+    CHECK(sm_align_up_u64(100ull, 48ull) == 144ull);
+    CHECK(sm_align_up_u64(77ull, 1ull)   == 77ull);
+    CHECK(sm_align_up_u64(77ull, 0ull)   == 77ull);
+}
