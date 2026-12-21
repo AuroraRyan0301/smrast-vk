@@ -5,6 +5,7 @@
 - **Architecture**: [ARCHITECTURE.md](ARCHITECTURE.md)
 - **Conformance Dashboard** (`v5.x` `c7a6418` baseline, `16,433/16,433` 100.0%): [docs/CTS_DASHBOARD.md](docs/CTS_DASHBOARD.md)
 - **CallLog & Replay Notes** (`v3.0`–`v4.1` historical + `v5.0.0` note): [docs/SMCALLLOG_DX12_NOTES.md](docs/SMCALLLOG_DX12_NOTES.md)
+- **SPIRV-Tools Direct IR RFC & Cross-Vendor Audit** (`AMD / Intel` + `VK_EXT_descriptor_buffer`): [docs/SPIRV_IR_LOWERING_AND_CROSS_VENDOR.md](docs/SPIRV_IR_LOWERING_AND_CROSS_VENDOR.md)
 - **Changelog & Roadmap**: [CHANGELOG.md](CHANGELOG.md) · [ROADMAP.md](ROADMAP.md)
 - **Contributing & CI**: [CONTRIBUTING.md](CONTRIBUTING.md)
 
