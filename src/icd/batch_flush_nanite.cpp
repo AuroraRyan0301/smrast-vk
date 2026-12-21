@@ -178,8 +178,9 @@ void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmDrawBatc
             for (uint32_t m = 0; m < M; ++m) {
                 const auto& Bm = *mats[m];
                 auto* fp = Bm.fs_owner_pipe;
-                if (!fp || !fp->fs_comp_pipe || fp->fs_writes_depth || !fp->fs_fused_blend_ok ||
-                    fp->fs_sem.has_side_effects()) { use_m4_runs = false; break; }
+                if (!fp || !fp->fs_comp_pipe || !(fp->fs_fused_blend_ok || fp->fs_fused_depth_ok) ||
+                    fp->fs_sem.has_fragment_interlock ||
+                    (Bm.eff_stest && (!Bm.dep_img || Bm.dep_img->stencil_buf == VK_NULL_HANDLE))) { use_m4_runs = false; break; }
                 const uint32_t nm_vm = sm_m4_var_mask(Bm.eff_stest, (Bm.dep_img != nullptr && Bm.dep_img->stencil_buf != VK_NULL_HANDLE),
                                                       Bm.eff_dwrite, Bm.eff_dtest,
                                                       ((Bm.fine_rflags & SM_RFLAG_DEPTH_BOUNDS_EN) != 0u) || ((Bm.fs_ubo_cpu.extra_cfg & 512u) != 0u),
@@ -706,13 +707,14 @@ void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmDrawBatc
 
         if (use_m4_runs) {
             // Wave 2B/3G: Run-Filtered Multi-FS Mode 4 (0 Fine(bpeel), 0 VisBuf, 0 OVF rounds, unlimited exact layers!)
-            bool any_dwrite_m4 = false, do_hiz_m4 = false;
+            bool any_dwrite_m4 = false, all_hiz_m4 = true;
             for (uint32_t m = 0; m < M; ++m) {
                 if (mats[m]->eff_dwrite) {
                     any_dwrite_m4 = true;
-                    if (mats[m]->can_use_hiz) do_hiz_m4 = true;
+                    if (!mats[m]->can_use_hiz) all_hiz_m4 = false;
                 }
             }
+            const bool do_hiz_m4 = any_dwrite_m4 && all_hiz_m4;
             bool m4_presort_ok = false;
             {
                 SmXrayGpuScope _xg_cls(sub_cb, 7, "  -> N.M4BinCls(R=%u)", eff_M);
@@ -747,6 +749,8 @@ void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmDrawBatc
                 int32_t r_sx0[64], r_sy0[64], r_sx1[64], r_sy1[64];
                 uint8_t r_wm[64] = {};
                 bool    r_ds[64] = {};
+                bool    r_se_any[64] = {};
+                bool    r_se_nonatom[64] = {};
                 for (uint32_t r = 0u; r < eff_M && r < 64u; ++r) {
                     r_sx0[r] = INT32_MAX; r_sy0[r] = INT32_MAX; r_sx1[r] = INT32_MIN; r_sy1[r] = INT32_MIN;
                     const auto& Bm = *mats[run_mat[r]];
@@ -754,6 +758,8 @@ void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmDrawBatc
                     if (fp) {
                         for (uint32_t rt = 0u; rt < SM_MAX_MRT; ++rt)
                             if (fp->color_write_mask[rt] & 0xFu) r_wm[r] |= (uint8_t)(1u << rt);
+                        r_se_any[r] = fp->fs_sem.has_side_effects();
+                        r_se_nonatom[r] = fp->fs_sem.has_storage_buffer_write || fp->fs_sem.has_storage_image_write || fp->fs_sem.has_fragment_interlock;
                     } else {
                         r_wm[r] = 0xFFu;
                     }
@@ -791,6 +797,9 @@ void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmDrawBatc
                         while (wm_iter) {
                             uint32_t pr = (uint32_t)__builtin_ctzll(wm_iter);
                             wm_iter &= (wm_iter - 1ULL);
+                            if ((r_se_nonatom[r] && r_se_any[pr]) || (r_se_nonatom[pr] && r_se_any[r])) {
+                                need_bar = true; break;
+                            }
                             bool sc_ov = (r_sx0[r] < r_sx1[pr] && r_sx0[pr] < r_sx1[r] &&
                                           r_sy0[r] < r_sy1[pr] && r_sy0[pr] < r_sy1[r]);
                             if (!sc_ov) continue;

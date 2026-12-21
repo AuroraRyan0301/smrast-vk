@@ -56,6 +56,7 @@ struct SmDrawDispatchInput {
     bool depth_ordered_op     = false;
     bool equal_prepass_op     = false;
     bool batchable_blend      = false;
+    bool batchable_m4         = false;
     bool use_late_z           = false;
     bool use_emit             = false;
     bool poly_non_fill        = false;
@@ -122,6 +123,19 @@ static inline SmDispatchDecision sm_evaluate_draw_dispatch_fast(const SmDrawDisp
              (in.is_indirect || in.total_tris < in.max_batch_tris) &&
              in.dyn_off_fit && !in.has_push_desc);
         if (!se_equal_prepass_img_ok) {
+            const bool se_m4_batch_ok = (in.batchable_m4 && !in.fs_sem.has_fragment_interlock &&
+                                         !in.has_push_desc && in.dyn_off_fit);
+            if (se_m4_batch_ok) {
+                d.use_reference_path   = false;
+                d.allow_mega_batch     = true;
+                d.allow_hiz_cull       = in.fs_sem.has_early_fragment_tests && !in.fs_sem.writes_depth;
+                d.allow_blend_peel     = true; // Strict-order Tile-SRAM Mode 4 batches SE draws in exact API order
+                d.allow_fused_quad     = false;
+                d.allow_small_tri_coop = false;
+                d.allow_persistent_ws  = true;
+                d.reason               = SmDispatchFallbackReason::NONE;
+                return d;
+            }
             d.use_reference_path   = true;
             d.allow_mega_batch     = false;
             d.allow_hiz_cull       = !in.fs_sem.has_fragment_interlock && in.fs_sem.has_early_fragment_tests;
@@ -135,7 +149,7 @@ static inline SmDispatchDecision sm_evaluate_draw_dispatch_fast(const SmDrawDisp
             return d;
         }
     }
-    bool batch_safe = in.batchable_blend ||
+    bool batch_safe = in.batchable_blend || in.batchable_m4 ||
                       (in.topo_code <= 2u && !in.use_emit && !in.poly_non_fill &&
                        !in.any_blend && !in.logic_op_enable &&
                        in.stencil_batch_ok && !in.needs_stencil_dfail &&
@@ -144,7 +158,7 @@ static inline SmDispatchDecision sm_evaluate_draw_dispatch_fast(const SmDrawDisp
                        (in.is_indirect || in.total_tris < in.max_batch_tris) &&
                        in.dyn_off_fit && !in.has_push_desc);
     d.allow_mega_batch     = batch_safe;
-    d.allow_hiz_cull       = true;
+    d.allow_hiz_cull       = !in.fs_sem.writes_depth;
     d.allow_blend_peel     = true;
     d.allow_fused_quad     = true;
     d.allow_small_tri_coop = true;

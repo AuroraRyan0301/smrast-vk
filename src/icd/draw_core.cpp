@@ -484,15 +484,9 @@ dep_img->hiz_tx == tx && dep_img->hiz_ty == ty);
             if (!noop_blend) { any_blend = true; break; }
         }
     }
-    bool has_push_desc = false;
-    uint32_t fs_non_bl_mask = pipe->fs_used_set_mask & ~pipe->fs_bindless_set_mask;
     dyn_off_fit = (pipe->layout->sm_set_index <= 8u &&
 scb->push_size <= ((pipe->fs_batched_push_ok || pipe->vs_batched_push_ok) ? 128u : 256u));
     for (uint32_t s = 0; s < pipe->layout->sm_set_index && s < 16u; ++s) {
-        if (scb->gfx_push_descs[s].active) {
-            if ((fs_non_bl_mask & (1u << s)) != 0u || (pipe->vs_used_set_mask & (1u << s)) != 0u)
-                has_push_desc = true;
-        }
         if ((scb->gfx_set_mask & (1u << s)) && scb->gfx_dyn_counts[s] > 8u) dyn_off_fit = false;
     }
     eff_sf = pipe->stencil_front;
@@ -541,6 +535,15 @@ eff_dop == VK_COMPARE_OP_GREATER || eff_dop == VK_COMPARE_OP_GREATER_OR_EQUAL);
 ? (!eff_drect_en && !occ_active)
 : (!any_col_rt && !pipe->fs_has_discard_or_depth && !pipe->fs_sem.writes_sample_mask &&
 !pipe->fs_sem.has_side_effects() && !eff_stest && !occ_active && !eff_drect_en && !pstats_fs_active && !wave_a2_m4);
+    bool has_push_desc = false;
+    const uint32_t fs_non_bl_mask = eff_no_fs ? 0u : (pipe->fs_used_set_mask & ~pipe->fs_bindless_set_mask);
+    const uint32_t vs_non_bl_mask = pipe->vs_used_set_mask & ~pipe->vs_bindless_set_mask;
+    for (uint32_t s = 0; s < pipe->layout->sm_set_index && s < 16u; ++s) {
+        if (scb->gfx_push_descs[s].active) {
+            if ((fs_non_bl_mask & (1u << s)) != 0u || (vs_non_bl_mask & (1u << s)) != 0u)
+                has_push_desc = true;
+        }
+    }
     auto stn_fq_ok = [](const VkStencilOpState& s) {
         return (s.writeMask & 0xFFu) == 0u ||
                (s.failOp == VK_STENCIL_OP_KEEP && s.depthFailOp == VK_STENCIL_OP_KEEP);
@@ -571,10 +574,29 @@ dep_img != nullptr && !eff_db_en && fq_ro_stest_ok &&
                           !poly_non_fill && !use_late_z && !occ_active && !eff_no_fs && pipe->fs_comp_pipe != nullptr &&
                           !pipe->is_null_fs_stencil && (is_indirect || use_emit || gs_bypass_layer || total_tris > 2u));
     const bool lay_batch_ok = (!scb->layered_stack_in_draw || (gs_bypass_layer && !is_indirect && !use_emit && !eff_db_en));
+    const bool m4_hw_ready = (dev->has_bda && S_init.tile_count_bda != 0ULL && S_init.tile_bins_bda != 0ULL &&
+                              (pipe->fs_fused_blend_ok || pipe->fs_fused_depth_ok) &&
+                              (!eff_stest || (dep_img != nullptr && dep_img->stencil_buf != VK_NULL_HANDLE)));
     bool batchable_blend_elig = (kBatchBlendPeel && blend_m4_elig && !use_emit && lay_batch_ok && !pipe->logic_op_enable &&
                                  stencil_batch_ok && !needs_stencil_dfail && !do_xfb && !eff_rast_discard &&
-                                 !pipe->fs_writes_depth && !scb->cond_render_active &&
+                                 (!pipe->fs_writes_depth || m4_hw_ready) && !scb->cond_render_active &&
                                  (is_indirect || total_tris < max_batch_tris) && dyn_off_fit && !has_push_desc);
+    // Strict-order Mode-4 batching for gl_FragDepth and non-interlock FS side-effect draws
+    // (preserving EQUAL-prepass imageStore-only VisBuf path when eligible).
+    const bool se_eq_vis_elig = (equal_prepass_op && pipe->fs_sem.has_early_fragment_tests &&
+                                 !pipe->fs_sem.has_fragment_interlock && !pipe->fs_sem.has_storage_buffer_write &&
+                                 !pipe->fs_sem.has_atomic_ops && !pipe->fs_has_discard && !pipe->fs_writes_depth &&
+                                 !any_blend && !pipe->logic_op_enable && stencil_batch_ok && !needs_stencil_dfail);
+    const bool m4_se_or_depth = (pipe->fs_writes_depth ||
+                                 (pipe->fs_sem.has_side_effects() && !pipe->fs_sem.has_fragment_interlock && !se_eq_vis_elig));
+    const bool batchable_m4_elig = (kBatchBlendPeel && m4_hw_ready && m4_se_or_depth &&
+                                    !fused_quad_elig && !direct_2d && !wave_a2_m4 &&
+                                    !use_emit && lay_batch_ok && !poly_non_fill && topo_code <= 2u &&
+                                    !pipe->logic_op_enable && stencil_batch_ok && !needs_stencil_dfail &&
+                                    !do_xfb && !eff_rast_discard && !occ_active && !scb->cond_render_active &&
+                                    !eff_no_fs && pipe->fs_comp_pipe != nullptr && !pipe->is_null_fs_stencil &&
+                                    (is_indirect || gs_bypass_layer || total_tris > 2u || pipe->fs_sem.has_side_effects()) &&
+                                    (is_indirect || total_tris < max_batch_tris) && dyn_off_fit && !has_push_desc);
 
     // Correctness-First Dual-Pipeline Dispatch (Reference Path vs Optimized Path)
     SmDrawDispatchInput disp_in{};
@@ -587,6 +609,7 @@ dep_img != nullptr && !eff_db_en && fq_ro_stest_ok &&
     disp_in.depth_ordered_op    = depth_ordered_op;
     disp_in.equal_prepass_op    = equal_prepass_op;
     disp_in.batchable_blend     = batchable_blend_elig;
+    disp_in.batchable_m4        = batchable_m4_elig;
     disp_in.use_late_z          = use_late_z;
     disp_in.use_emit            = use_emit || !lay_batch_ok;
     disp_in.poly_non_fill       = poly_non_fill;
@@ -700,7 +723,7 @@ dep_img != nullptr && !eff_db_en && fq_ro_stest_ok &&
     const bool want_depth_m4 = has_m4_fs && (wave_a2_m4 || (!fused_quad && use_late_z && !poly_non_fill && !want_blend_m4));
     const bool want_stipple_m4 = (eff_line_stipple_en && !want_blend_m4 && !want_depth_m4 && !fused_quad &&
                                   !poly_non_fill && !occ_active && has_m4_fs);
-    batchable_blend = can_batch && batchable_blend_elig;
+    batchable_blend = can_batch && (batchable_blend_elig || batchable_m4_elig);
     small_tri_coop = disp.allow_small_tri_coop && !wave_a1_no_fast && !eff_dbias_float && !wave_a2_m4 &&
 (!is_indirect && !use_emit && !scb->layered_stack_in_draw && !poly_non_fill && !do_xfb && !fused_quad &&
 !want_blend_m4 && !want_depth_m4 && !want_stipple_m4 && !pipe->fs_has_discard &&

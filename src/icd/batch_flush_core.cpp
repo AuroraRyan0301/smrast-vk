@@ -798,6 +798,9 @@ void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
             dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, pers_dh ? pers_tile_ind_off : 32u);
         }
         if (B.dep_img) B.dep_img->hiz_has_occluders = true;
+    } else if (!fused_dep_hiz_done && B.eff_dwrite && B.dep_img) {
+        B.dep_img->hiz_valid = false;
+        B.dep_img->hiz_has_occluders = false;
     }
     sm_cb_mark_comp(scb);
     scb->comp_state_dirty = true;
