@@ -8160,3 +8160,67 @@ TEST_CASE("scan_cb_blob_bind_pipes_extracts_unique_ids") {
     CHECK(ids[0] == 0x1111ull);
     CHECK(ids[1] == 0x2222ull);
 }
+
+TEST_CASE("dispatch: batchable_m4 permits gl_FragDepth and non-interlock SE, rejects interlock") {
+    auto mk_base = []() {
+        SmDrawDispatchInput in{};
+        in.has_fs = true;
+        in.stencil_batch_ok = true;
+        in.depth_ordered_op = true;
+        in.dyn_off_fit = true;
+        in.topo_code = 0u;
+        in.total_tris = 16u;
+        in.max_batch_tris = 262144u;
+        return in;
+    };
+
+    // gl_FragDepth with batchable_m4 = true -> allowed in strict-order Mode-4 batching (no Hi-Z)
+    {
+        auto in = mk_base();
+        in.fs_sem.writes_depth = true;
+        in.batchable_m4 = true;
+        auto d = sm_evaluate_draw_dispatch_fast(in, SmRasterPathMode::AUTO);
+        CHECK(!d.use_reference_path);
+        CHECK(d.allow_mega_batch);
+        CHECK(!d.allow_hiz_cull);
+    }
+    // gl_FragDepth with batchable_m4 = false -> fallback to reference path
+    {
+        auto in = mk_base();
+        in.fs_sem.writes_depth = true;
+        in.batchable_m4 = false;
+        auto d = sm_evaluate_draw_dispatch_fast(in, SmRasterPathMode::AUTO);
+        CHECK(d.use_reference_path);
+        CHECK(!d.allow_mega_batch);
+        CHECK(d.reason == SmDispatchFallbackReason::FRAG_DEPTH_WRITE);
+    }
+    // Non-interlock FS side effects with batchable_m4 = true -> allowed in strict-order Mode-4 batching
+    {
+        auto in = mk_base();
+        in.fs_sem.has_atomic_ops = true;
+        in.batchable_m4 = true;
+        auto d = sm_evaluate_draw_dispatch_fast(in, SmRasterPathMode::AUTO);
+        CHECK(!d.use_reference_path);
+        CHECK(d.allow_mega_batch);
+    }
+    // Fragment interlock MUST remain rejected even if batchable_m4 = true
+    {
+        auto in = mk_base();
+        in.fs_sem.has_fragment_interlock = true;
+        in.fs_sem.has_storage_image_write = true;
+        in.batchable_m4 = true;
+        auto d = sm_evaluate_draw_dispatch_fast(in, SmRasterPathMode::AUTO);
+        CHECK(d.use_reference_path);
+        CHECK(!d.allow_mega_batch);
+        CHECK(d.reason == SmDispatchFallbackReason::FRAGMENT_INTERLOCK);
+    }
+    // Forced REFERENCE mode overrides batchable_m4
+    {
+        auto in = mk_base();
+        in.fs_sem.writes_depth = true;
+        in.batchable_m4 = true;
+        auto d = sm_evaluate_draw_dispatch_fast(in, SmRasterPathMode::REFERENCE);
+        CHECK(d.use_reference_path);
+        CHECK(!d.allow_mega_batch);
+    }
+}
