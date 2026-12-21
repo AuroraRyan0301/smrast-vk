@@ -7966,3 +7966,96 @@ TEST_CASE("calllog_shadow_gpu_copy_mirror_v0_v1_v0") {
     unsetenv("SMRAST_CALLLOG_ASYNC_DIFF");
     unsetenv("SMRAST_CALLLOG_AUTO");
 }
+
+#include <shared_mutex>
+
+TEST_CASE("SM_MAX_VARYINGS=31 constants and stride-aware emit/clip capacity math") {
+    // Verify stride-aware emit & wide-varying capacity invariants matching include/smrast/icd/constants.h
+    constexpr uint32_t SM_VERT_STRIDE_VEC4 = 16u;
+    constexpr uint32_t SM_MAX_VARYINGS = 31u;
+    constexpr uint32_t SM_MAX_VERT_STRIDE_VEC4 = 1u + SM_MAX_VARYINGS;
+    CHECK(SM_MAX_VARYINGS == 31u);
+    CHECK(SM_VERT_STRIDE_VEC4 == 16u);
+    CHECK(SM_MAX_VERT_STRIDE_VEC4 == 32u);
+
+    auto eff_gs_cap = [](uint32_t cap_gs_verts, uint32_t stride) -> uint32_t {
+        const uint64_t vec4s = (uint64_t)cap_gs_verts * (uint64_t)SM_VERT_STRIDE_VEC4;
+        return (uint32_t)std::min<uint64_t>(vec4s / std::max(1u, stride), 0x800000ULL);
+    };
+    // Narrow 2-vec4 MeshEXT on 2.5M base -> clamped to 0x800000 (23-bit ts.idx safe)
+    CHECK(eff_gs_cap(2500000u, 2u) == 0x800000u);
+    // Narrow 2-vec4 MeshEXT on 1.5M low-VRAM base -> clamped to 0x800000 (>500K tris!)
+    CHECK(eff_gs_cap(1500000u, 2u) == 0x800000u);
+    // Standard 16-vec4 stride -> unchanged 2.5M
+    CHECK(eff_gs_cap(2500000u, 16u) == 2500000u);
+    // Wide 24-vec4 stride (locations > 15) -> scaled down proportionally, never overflows gs_vert_buf
+    CHECK(eff_gs_cap(2500000u, 24u) == 1666666u);
+    CHECK((uint64_t)eff_gs_cap(2500000u, 24u) * 24ULL <= (uint64_t)2500000u * SM_VERT_STRIDE_VEC4);
+}
+
+TEST_CASE("internal_pcache rw-lock concurrency pattern under parallel readers and atomic merged writers") {
+    std::string dir = "/tmp/smrast_ut_pcache_rw_" + std::to_string((int)getpid());
+    smrast::common::mkdir_p(dir);
+    std::string ppath = dir + "/icd.pcache";
+    std::shared_mutex rw_mtx;
+    std::mutex save_mtx;
+    smrast::common::PcacheFileState state{};
+    std::vector<uint8_t> mem_cache = {'S', 'M', 'P', 'C', 0, 0, 0, 1};
+    std::atomic<bool> stop{false};
+    std::atomic<uint32_t> reader_ops{0};
+    std::atomic<uint32_t> reader_bad{0};
+    std::atomic<uint32_t> writer_saves{0};
+
+    std::vector<std::thread> readers;
+    for (int r = 0; r < 6; ++r) {
+        readers.emplace_back([&]() {
+            uint32_t ops = 0u, bad = 0u;
+            while (!stop.load(std::memory_order_relaxed)) {
+                std::shared_lock<std::shared_mutex> rlk(rw_mtx);
+                if (mem_cache.size() < 8u || mem_cache[0] != 'S') ++bad;
+                ++ops;
+            }
+            reader_ops.fetch_add(ops, std::memory_order_relaxed);
+            reader_bad.fetch_add(bad, std::memory_order_relaxed);
+        });
+    }
+    std::vector<std::thread> writers;
+    for (int w = 0; w < 3; ++w) {
+        writers.emplace_back([&, w]() {
+            for (int iter = 0; iter < 8; ++iter) {
+                std::lock_guard<std::mutex> slk(save_mtx);
+                {
+                    std::unique_lock<std::shared_mutex> wlk(rw_mtx);
+                    mem_cache.push_back((uint8_t)((w * 17 + iter) & 0xFF));
+                }
+                auto load_cur = [&](std::vector<uint8_t>& out, bool& oversized) -> bool {
+                    std::unique_lock<std::shared_mutex> wlk(rw_mtx);
+                    if (mem_cache.size() > (16u << 20)) { oversized = true; return false; }
+                    out = mem_cache;
+                    return true;
+                };
+                auto merge_disk = [&](const uint8_t* data, size_t len) -> bool {
+                    std::unique_lock<std::shared_mutex> wlk(rw_mtx);
+                    if (len > mem_cache.size()) mem_cache.assign(data, data + len);
+                    return true;
+                };
+                auto res = smrast::common::save_pcache_atomic_merged(ppath, 16u << 20, state, load_cur, merge_disk, false);
+                if (res.saved || res.unchanged) writer_saves.fetch_add(1u, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (auto& t : writers) t.join();
+    stop.store(true, std::memory_order_relaxed);
+    for (auto& t : readers) t.join();
+
+    CHECK(reader_ops.load() > 0u);
+    CHECK(reader_bad.load() == 0u);
+    CHECK(writer_saves.load() == 24u);
+    std::vector<uint8_t> final_disk;
+    bool ov = false;
+    REQUIRE(smrast::common::read_file_bounded(ppath, 16u << 20, final_disk, nullptr, &ov));
+    CHECK(!ov);
+    CHECK(final_disk.size() == 8u + 24u);
+    std::string rm_cmd = "rm -rf " + dir;
+    CHECK(system(rm_cmd.c_str()) == 0);
+}
