@@ -261,3 +261,13 @@ void sm_log_device_capabilities(const SmDeviceCapabilities& caps,
                                 const SmBackendProfile& profile,
                                 bool verbose);
 #endif
+
+// SmRast-VK implements Vulkan 1.3 (matching sm_EnumerateInstanceVersion and smrast_icd.json).
+// Clamp backend drivers advertising Vulkan 1.4+ (e.g. NVIDIA R595 1.4.329) to 1.3.275 so
+// Vulkan 1.3 apps and VK-GL-CTS 1.3.x do not treat SmRast as a Vulkan 1.4 ICD.
+static constexpr uint32_t kSmRastMaxIcdApiVersion = ((0u << 29) | (1u << 22) | (3u << 12) | 275u); // VK_MAKE_API_VERSION(0, 1, 3, 275)
+inline constexpr uint32_t sm_clamp_icd_api_version(uint32_t backend_api_version) {
+    return (backend_api_version > kSmRastMaxIcdApiVersion)
+        ? kSmRastMaxIcdApiVersion
+        : backend_api_version;
+}
