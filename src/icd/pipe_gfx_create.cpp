@@ -431,7 +431,7 @@ bool sm_ensure_nobind_pipes(SmDevice* dev, SmPipeline* sp) {
                     {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, csm, "main", sp->vs_spec_copy.ptr()},
                     sp->layout->sm_vs_layout, VK_NULL_HANDLE, -1};
                 if (sm_config().pipe_stats) cpci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
-                if (dev->fn.CreateComputePipelines(dev->real_dev, dev->internal_pipe_cache, 1, &cpci, nullptr, &sp->vs_nobind_pipe) == VK_SUCCESS)
+                if (sm_create_compute_pipelines_cached(dev, dev->internal_pipe_cache, 1, &cpci, &sp->vs_nobind_pipe) == VK_SUCCESS)
                     sm_note_pcache_dirty(dev);
                 dev->fn.DestroyShaderModule(dev->real_dev, csm, nullptr);
             }
@@ -489,7 +489,7 @@ const SmPipeline::SmDynVsEntry* sm_get_dyn_vs_pipe(
         sp->layout->sm_vs_layout, VK_NULL_HANDLE, -1};
     VkPipeline vp = VK_NULL_HANDLE;
     if (sm_config().pipe_stats) cpci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
-    VkResult r = dev->fn.CreateComputePipelines(dev->real_dev, dev->internal_pipe_cache, 1, &cpci, nullptr, &vp);
+    VkResult r = sm_create_compute_pipelines_cached(dev, dev->internal_pipe_cache, 1, &cpci, &vp);
     dev->fn.DestroyShaderModule(dev->real_dev, csm, nullptr);
     if (r != VK_SUCCESS || vp == VK_NULL_HANDLE) return nullptr;
     if (sm_config().pipe_stats) sm_dump_pipe_stats(dev, vp, "VS", sp ? sp->seq_id : 0u, 0u);

@@ -282,7 +282,7 @@ int main(int argc, char** argv) {
         if (warmup_cache_only) {
             setenv("SMRAST_EAGER_MODE_VARIANTS", "1", 0);
             const uint32_t eff = smrast::common::cached_host_quota().effective_cpus;
-            const std::string nw = std::to_string(std::max(4u, std::min(eff, 32u)));
+            const std::string nw = std::to_string(std::max(4u, std::min(eff, 16u)));
             setenv("SMRAST_ASYNC_COMPILE_WORKERS", nw.c_str(), 0);
             tap_cfg.enabled = false;
         }
@@ -458,6 +458,7 @@ int main(int argc, char** argv) {
             const size_t total_lazy = eng.lazy_pipes.size();
             const uint32_t compiled_lazy = eng.warmup_compile_all_lazy_pipes(w_th, pool_dir, zstd);
             eng.save_pcache();
+            eng.shutdown_icd_async_and_save(/*drain_queue=*/true);
             const double warmup_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - warmup_t0).count();
             const char* tel_env = getenv("SMRAST_ICD_TELEMETRY_FILE");
             const auto icd_tel = (tel_env && tel_env[0]) ? smrast::common::read_icd_telemetry_file(tel_env) : smrast::common::IcdTelemetry{};

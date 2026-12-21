@@ -235,6 +235,9 @@ struct SmDevice {
     size_t pcache_last_saved_sz = 0;
     smrast::common::PcacheFileState pcache_state{};
     std::mutex pcache_save_mtx;
+    // Vulkan §10.6: vkMergePipelineCaches(dstCache) requires external sync against concurrent
+    // vkCreateComputePipelines / vkGetPipelineCacheData on internal_pipe_cache.
+    std::shared_mutex internal_pcache_rw_mtx;
     struct SmAsyncCompileJob {
         SmPipeline* sp = nullptr;
         uint8_t kind = 0; // 0=base+pers+m4, 1/2/4=fs_mode, 6=vsfs_quad, 7=mode5

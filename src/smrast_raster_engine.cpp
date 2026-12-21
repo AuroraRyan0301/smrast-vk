@@ -455,7 +455,7 @@ static VkPipeline make_internal_pipe(SmDevice* dev, const char* spv_path, VkPipe
     VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", spec};
     VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, pflags, stage, pl, VK_NULL_HANDLE, -1};
     VkPipeline pipe = VK_NULL_HANDLE;
-    VkResult r = dev->fn.CreateComputePipelines(dev->real_dev, dev->internal_pipe_cache, 1, &cpci, nullptr, &pipe);
+    VkResult r = sm_create_compute_pipelines_cached(dev, dev->internal_pipe_cache, 1, &cpci, &pipe);
     dev->fn.DestroyShaderModule(dev->real_dev, sm, nullptr);
     if (r != VK_SUCCESS) {
         fprintf(stderr, "[SmRast] ERROR: CreateComputePipelines(%s) failed: %d\n", stats_name ? stats_name : spv_path, r);
@@ -484,7 +484,7 @@ static bool make_bin_mode_pipes(SmDevice* dev, const char* spv_path, const char*
         VkSpecializationInfo si{1u, &me, sizeof(uint32_t), &m};
         VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", &si};
         VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, pflags, stage, pl, VK_NULL_HANDLE, -1};
-        VkResult r = dev->fn.CreateComputePipelines(dev->real_dev, dev->internal_pipe_cache, 1, &cpci, nullptr, &out[m]);
+        VkResult r = sm_create_compute_pipelines_cached(dev, dev->internal_pipe_cache, 1, &cpci, &out[m]);
         if (r != VK_SUCCESS) {
             fprintf(stderr, "[SmRast] ERROR: CreateComputePipelines(%s:%s) failed: %d\n", base_name, kModeTag[m], r);
             ok = false; break;

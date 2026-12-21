@@ -170,7 +170,7 @@ bool sm_rt_ensure_pipelines(SmDevice* dev) {
         VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
             {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", nullptr},
             dev->rt.pl, VK_NULL_HANDLE, -1};
-        VkResult r = dev->fn.CreateComputePipelines(dev->real_dev, dev->internal_pipe_cache, 1, &cpci, nullptr, out_pipe);
+        VkResult r = sm_create_compute_pipelines_cached(dev, dev->internal_pipe_cache, 1, &cpci, out_pipe);
         dev->fn.DestroyShaderModule(dev->real_dev, mod, nullptr);
         return r == VK_SUCCESS;
     };
@@ -2757,7 +2757,7 @@ static bool sm_compile_rt_uber_pipeline(SmDevice* dev, const VkRayTracingPipelin
     VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", nullptr},
         sp->rt_comp_layout, VK_NULL_HANDLE, -1};
-    VkResult r = dev->fn.CreateComputePipelines(dev->real_dev, dev->internal_pipe_cache, 1, &cpci, nullptr, &sp->real_compute_pipe);
+    VkResult r = sm_create_compute_pipelines_cached(dev, dev->internal_pipe_cache, 1, &cpci, &sp->real_compute_pipe);
     dev->fn.DestroyShaderModule(dev->real_dev, mod, nullptr);
     return r == VK_SUCCESS;
 }
