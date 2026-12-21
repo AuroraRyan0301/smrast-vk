@@ -1,0 +1,28 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct CopyChunk {
+    uint src_dw;
+    uint dst_dw;
+    uint dw_cnt;
+    uint pad;
+};
+
+layout(set = 0, binding = 0) readonly  buffer SrcBuf  { uint src_data[]; };
+layout(set = 0, binding = 1) writeonly buffer DstBuf  { uint dst_data[]; };
+layout(set = 0, binding = 2) readonly  buffer DescBuf { CopyChunk chunks[]; };
+
+layout(push_constant) uniform PC {
+    uint base_chunk;
+} pc;
+
+void main() {
+    CopyChunk c = chunks[pc.base_chunk + gl_WorkGroupID.x];
+    uint tid = gl_LocalInvocationID.x;
+    uint n = c.dw_cnt;
+    uint s = c.src_dw;
+    uint d = c.dst_dw;
+    for (uint i = tid; i < n; i += 256u) {
+        dst_data[d + i] = src_data[s + i];
+    }
+}

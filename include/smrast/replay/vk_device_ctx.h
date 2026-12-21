@@ -48,6 +48,8 @@ struct VkDeviceCtx {
 
     // Auto-negotiated device capability flags
     bool has_bda = false;
+    uint64_t max_ssbo_range = 128ull << 20;
+    uint32_t max_comp_wg_x = 65535u;
     bool has_bda_cr = false;
     bool has_sync2 = false;
     bool has_uab = false;

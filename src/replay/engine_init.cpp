@@ -417,6 +417,7 @@ bool VkReplayEngine::init(const std::string& icd_path, uint32_t gpu_index, const
 
 void VkReplayEngine::destroy_aliases() {
     for (auto& kv : mem_alias_bufs) {
+        ssbo_capable_bufs.erase(kv.second);
         if (kv.second && DestroyBuffer) DestroyBuffer(dev, kv.second, nullptr);
     }
     mem_alias_bufs.clear();

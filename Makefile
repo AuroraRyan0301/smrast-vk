@@ -152,6 +152,11 @@ $(BUILD_DIR)/smrast_bin_bda_striped.comp.spv: shaders/smrast_bin.comp | $(BUILD_
 $(BUILD_DIR)/smrast_occ_fine.comp.spv: shaders/smrast_occ_fine.comp | $(BUILD_DIR)
 	$(GLSLANG) --target-env vulkan1.3 -V $< -o $@
 
+$(BUILD_DIR)/smrast_scatter_copy_spv.h: shaders/smrast_scatter_copy.comp | $(BUILD_DIR)
+	$(GLSLANG) --target-env vulkan1.2 -V --vn kSmRastScatterCopySpv $< -o $@
+
+$(BUILD_DIR)/replay/engine_sync.o: $(BUILD_DIR)/smrast_scatter_copy_spv.h
+
 $(BUILD_DIR)/%.comp.spv: shaders/%.comp | $(BUILD_DIR)
 	$(GLSLANG) --target-env vulkan1.3 -V $< -o $@
 	@if [ -n "$(SPIRV_OPT)" ]; then $(SPIRV_OPT) -O $@ -o $@; fi

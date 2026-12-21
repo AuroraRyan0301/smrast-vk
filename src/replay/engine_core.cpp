@@ -162,7 +162,7 @@ void VkReplayEngine::flush_coalesced_mq() {
             last_inline_upload_lane0_val = cand_lane_val;
         }
         if (inline_had_staging && lane_done_sem[lane] && cand_lane_val > 0) {
-            staging_inflight.push_back({lane_done_sem[lane], cand_lane_val, inline_staging_end});
+            staging_inflight.push_back({lane_done_sem[lane], cand_lane_val, inline_staging_end, scatter_desc_head});
         }
         if (cand_lane_val > 0) {
             for (const auto& sub : subs) {
@@ -560,7 +560,7 @@ void VkReplayEngine::submit_mq_batch(uint8_t qslot, const std::vector<SmClSemOpV
         }
         // Single-writer staging retirement: inline uploads on lane 0 retire on lane_done_sem[0] (NEVER multi-writer upload_sem!)
         if (inline_had_staging && lane_done_sem[lane] && cand_lane_val > 0) {
-            staging_inflight.push_back({lane_done_sem[lane], cand_lane_val, inline_staging_end});
+            staging_inflight.push_back({lane_done_sem[lane], cand_lane_val, inline_staging_end, scatter_desc_head});
         }
         if (cand_lane_val > 0) {
             std::vector<SmClSemOpV2> dag_w, dag_s;

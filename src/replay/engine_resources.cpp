@@ -38,19 +38,25 @@ VkBuffer VkReplayEngine::ensure_mem_alias_buf(uint64_t mid) {
         return VK_NULL_HANDLE;
     }
     VkDeviceSize msz = sit->second;
-    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, msz,
-        VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
-    VkBuffer ab = VK_NULL_HANDLE;
-    if (CreateBuffer(dev, &bci, nullptr, &ab) == VK_SUCCESS && ab) {
-        VkMemoryRequirements mr{};
-        GetBufferMemoryRequirements(dev, ab, &mr);
-        if ((mr.memoryTypeBits & (1u << tit->second)) && mr.size <= msz &&
-            BindBufferMemory(dev, ab, mit->second, 0) == VK_SUCCESS) {
-            mem_alias_bufs[mid] = ab;
-            mem_alias_sizes[mid] = msz;
-            return ab;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const VkBufferUsageFlags uflags = (attempt == 0)
+            ? (VkBufferUsageFlags)(VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
+            : (VkBufferUsageFlags)VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, msz,
+            uflags, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+        VkBuffer ab = VK_NULL_HANDLE;
+        if (CreateBuffer(dev, &bci, nullptr, &ab) == VK_SUCCESS && ab) {
+            VkMemoryRequirements mr{};
+            GetBufferMemoryRequirements(dev, ab, &mr);
+            if ((mr.memoryTypeBits & (1u << tit->second)) && mr.size <= msz &&
+                BindBufferMemory(dev, ab, mit->second, 0) == VK_SUCCESS) {
+                mem_alias_bufs[mid] = ab;
+                mem_alias_sizes[mid] = msz;
+                if (attempt == 0) ssbo_capable_bufs.insert(ab);
+                return ab;
+            }
+            DestroyBuffer(dev, ab, nullptr);
         }
-        DestroyBuffer(dev, ab, nullptr);
     }
     mem_alias_failed.insert(mid);
     return VK_NULL_HANDLE;

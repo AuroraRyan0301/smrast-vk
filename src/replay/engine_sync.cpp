@@ -1,5 +1,6 @@
 // Part of libsmrast_replay (engine_sync)
 #include "smrast/replay/replay_engine.h"
+#include "smrast_scatter_copy_spv.h"
 
 namespace smrast::replay {
 
@@ -24,7 +25,7 @@ bool VkReplayEngine::ensure_staging_ring() {
     }
     const uint64_t kCap = (!seen_mq && caps.vram_total_bytes >= (16ull << 30)) ? (256ull * 1024ull * 1024ull) : (64ull * 1024ull * 1024ull);
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, kCap,
-        VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
     if (CreateBuffer(dev, &bci, nullptr, &staging_ring_buf) != VK_SUCCESS || !staging_ring_buf) {
         staging_ring_failed = true;
         return false;
@@ -57,7 +58,7 @@ bool VkReplayEngine::ensure_staging_ring() {
 void VkReplayEngine::reclaim_staging_ring() {
     if (staging_inflight.empty()) {
         if (can_reset_staging_ring(true, has_staging_in_batch, coal_active, coal_inline_had_staging)) {
-            staging_head = 0; staging_tail = 0;
+            staging_head = 0; staging_tail = 0; scatter_desc_head = 0u; scatter_desc_tail = 0u;
         }
         return;
     }
@@ -70,11 +71,14 @@ void VkReplayEngine::reclaim_staging_ring() {
             if (GetSemaphoreCounterValue(dev, s, &done_val) != VK_SUCCESS) break;
             if (fr.sem_val > done_val) break;
             staging_tail = fr.new_tail;
+            if (fr.new_scatter_tail != UINT32_MAX) scatter_desc_tail = fr.new_scatter_tail;
             staging_inflight.pop_front();
         }
         if (can_reset_staging_ring(staging_inflight.empty(), has_staging_in_batch, coal_active, coal_inline_had_staging)) {
             staging_head = 0;
             staging_tail = 0;
+            scatter_desc_head = 0u;
+            scatter_desc_tail = 0u;
         }
     }
 }
@@ -88,6 +92,8 @@ bool VkReplayEngine::alloc_staging_slice(size_t bytes, uint64_t& out_off) {
         if (can_reset_staging_ring(staging_inflight.empty(), has_staging_in_batch, coal_active, coal_inline_had_staging)) {
             staging_head = 0;
             staging_tail = 0;
+            scatter_desc_head = 0u;
+            scatter_desc_tail = 0u;
         }
         if (try_alloc_staging_ring_slice(staging_head, staging_tail, staging_ring_cap, bytes, out_off)) {
             return true;
@@ -128,6 +134,7 @@ bool VkReplayEngine::alloc_staging_slice(size_t bytes, uint64_t& out_off) {
             }
             prof_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wt0).count();
             staging_tail = staging_inflight.front().new_tail;
+            if (staging_inflight.front().new_scatter_tail != UINT32_MAX) scatter_desc_tail = staging_inflight.front().new_scatter_tail;
             staging_inflight.pop_front();
             reclaim_staging_ring();
             continue;
@@ -504,7 +511,7 @@ void VkReplayEngine::flush_mq_uploads() {
         if (tap_rb_sem && pending_upload_rb_wait > last_rb_waited[3]) last_rb_waited[3] = pending_upload_rb_wait;
         stat_batches_submitted++;
         if (had_staging) {
-            staging_inflight.push_back({upload_sem, cand_val, batch_staging_end});
+            staging_inflight.push_back({upload_sem, cand_val, batch_staging_end, scatter_desc_head});
         }
         mq_inflight[3].push_back(std::move(ms));
     } else {
@@ -697,6 +704,77 @@ VkCommandBuffer VkReplayEngine::acquire_cb() {
     return sl.cbs[sl.cb_used++];
 }
 
+bool VkReplayEngine::ensure_scatter_copy_pipe() {
+    if (scatter_pipe != VK_NULL_HANDLE) return true;
+    if (scatter_init_tried) return false;
+    scatter_init_tried = true;
+    if (!dev || !CmdPushDescriptorSetKHR || !CmdDispatch || !CmdBindPipeline || !CmdPushConstants ||
+        !CreateDescriptorSetLayout || !CreatePipelineLayout || !CreateShaderModule || !CreateComputePipelines ||
+        !CreateBuffer || !AllocateMemory || !BindBufferMemory || !MapMemory || !GetBufferMemoryRequirements) {
+        return false;
+    }
+    VkDescriptorSetLayoutBinding bs[3]{};
+    for (uint32_t i = 0; i < 3u; ++i) {
+        bs[i].binding = i;
+        bs[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bs[i].descriptorCount = 1u;
+        bs[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo dci{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr,
+        VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, 3u, bs};
+    if (CreateDescriptorSetLayout(dev, &dci, nullptr, &scatter_dsl) != VK_SUCCESS || !scatter_dsl) return false;
+
+    VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0u, 4u};
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1u, &scatter_dsl, 1u, &pcr};
+    if (CreatePipelineLayout(dev, &plci, nullptr, &scatter_pl) != VK_SUCCESS || !scatter_pl) return false;
+
+    VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
+        sizeof(kSmRastScatterCopySpv), kSmRastScatterCopySpv};
+    VkShaderModule sm = VK_NULL_HANDLE;
+    if (CreateShaderModule(dev, &smci, nullptr, &sm) != VK_SUCCESS || !sm) return false;
+
+    VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    cpci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+                  VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", nullptr};
+    cpci.layout = scatter_pl;
+    VkResult pr = CreateComputePipelines(dev, pcache, 1u, &cpci, nullptr, &scatter_pipe);
+    if (DestroyShaderModule) DestroyShaderModule(dev, sm, nullptr);
+    if (pr != VK_SUCCESS || !scatter_pipe) { scatter_pipe = VK_NULL_HANDLE; return false; }
+
+    constexpr uint32_t kCapChunks = 1u << 20; // 16 MiB = 1,048,576 chunks
+    const VkDeviceSize cap_bytes = static_cast<VkDeviceSize>(kCapChunks) * sizeof(ScatterCopyChunk);
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, cap_bytes,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+    if (CreateBuffer(dev, &bci, nullptr, &scatter_desc_buf) != VK_SUCCESS || !scatter_desc_buf) {
+        DestroyPipeline(dev, scatter_pipe, nullptr); scatter_pipe = VK_NULL_HANDLE;
+        return false;
+    }
+    VkMemoryRequirements mr{};
+    GetBufferMemoryRequirements(dev, scatter_desc_buf, &mr);
+    uint32_t mti = find_mem_type_readback(mr.memoryTypeBits);
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mti};
+    if (AllocateMemory(dev, &mai, nullptr, &scatter_desc_mem) != VK_SUCCESS || !scatter_desc_mem ||
+        BindBufferMemory(dev, scatter_desc_buf, scatter_desc_mem, 0) != VK_SUCCESS) {
+        if (scatter_desc_buf) { DestroyBuffer(dev, scatter_desc_buf, nullptr); scatter_desc_buf = VK_NULL_HANDLE; }
+        if (scatter_desc_mem) { FreeMemory(dev, scatter_desc_mem, nullptr); scatter_desc_mem = VK_NULL_HANDLE; }
+        DestroyPipeline(dev, scatter_pipe, nullptr); scatter_pipe = VK_NULL_HANDLE;
+        return false;
+    }
+    void* ptr = nullptr;
+    if (MapMemory(dev, scatter_desc_mem, 0, cap_bytes, 0, &ptr) != VK_SUCCESS || !ptr) {
+        DestroyBuffer(dev, scatter_desc_buf, nullptr); scatter_desc_buf = VK_NULL_HANDLE;
+        FreeMemory(dev, scatter_desc_mem, nullptr); scatter_desc_mem = VK_NULL_HANDLE;
+        DestroyPipeline(dev, scatter_pipe, nullptr); scatter_pipe = VK_NULL_HANDLE;
+        return false;
+    }
+    scatter_desc_ptr = reinterpret_cast<ScatterCopyChunk*>(ptr);
+    scatter_desc_cap = kCapChunks;
+    scatter_desc_head = 0u;
+    scatter_desc_tail = 0u;
+    return true;
+}
+
 void VkReplayEngine::emit_pending_preamble(VkCommandBuffer cb) {
     if (!pending_qresets.empty()) {
         for (const auto& qr : pending_qresets) {
@@ -707,16 +785,58 @@ void VkReplayEngine::emit_pending_preamble(VkCommandBuffer cb) {
         pending_qresets.clear();
     }
     if (pending_upds.empty() && pending_copy_groups.empty()) return;
+    bool want_scatter = false;
+    if (!pending_copy_groups.empty() && staging_ring_buf) {
+        for (const auto& g : pending_copy_groups) {
+            if (g.regions.size() >= 8u && ssbo_capable_bufs.count(g.dst) != 0u) {
+                want_scatter = true;
+                break;
+            }
+        }
+    }
+    const bool use_scatter = want_scatter && ensure_scatter_copy_pipe();
+    const VkPipelineStageFlags copy_stages = use_scatter
+        ? (VkPipelineStageFlags)(VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+        : (VkPipelineStageFlags)VK_PIPELINE_STAGE_TRANSFER_BIT;
+    const VkAccessFlags copy_write_acc = use_scatter
+        ? (VkAccessFlags)(VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT)
+        : (VkAccessFlags)VK_ACCESS_TRANSFER_WRITE_BIT;
+
     // 1. Pre-update barrier: finish all prior reads/writes on destination buffers
     VkMemoryBarrier pre_mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
         VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-        VK_ACCESS_TRANSFER_WRITE_BIT};
+        copy_write_acc | (use_scatter ? (VkAccessFlags)VK_ACCESS_SHADER_READ_BIT : (VkAccessFlags)0u)};
     CmdPipelineBarrier(cb,
         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        copy_stages,
         0, 1, &pre_mb, 0, nullptr, 0, nullptr);
 
-    // 2a. Fast batched vkCmdCopyBuffer from persistent 64 MB staging ring (v4.2 compiled & large uploads)
+    // 2a. Fast batched copies from persistent 64 MB staging ring (compute scatter-copy for >=8 regions, else CmdCopyBuffer)
+    bool scatter_bound = false;
+    auto alloc_scatter_chunks = [&](uint32_t nchunks, uint32_t& out_base) -> bool {
+        if (nchunks == 0u || nchunks >= scatter_desc_cap / 2u) return false;
+        const uint32_t head = scatter_desc_head;
+        const uint32_t tail = scatter_desc_tail;
+        if (head >= tail) {
+            if (scatter_desc_cap - head >= nchunks && (head + nchunks < scatter_desc_cap || tail > 0u)) {
+                out_base = head;
+                scatter_desc_head = (head + nchunks == scatter_desc_cap) ? 0u : (head + nchunks);
+                return true;
+            }
+            if (tail > nchunks) {
+                out_base = 0u;
+                scatter_desc_head = nchunks;
+                return true;
+            }
+            return false;
+        }
+        if (tail - head > nchunks) {
+            out_base = head;
+            scatter_desc_head = head + nchunks;
+            return true;
+        }
+        return false;
+    };
     if (!pending_copy_groups.empty() && staging_ring_buf && CmdCopyBuffer) {
         constexpr size_t kSmallDsts = 16u;
         VkBuffer small_dsts[kSmallDsts];
@@ -738,25 +858,82 @@ void VkReplayEngine::emit_pending_preamble(VkCommandBuffer cb) {
             else small_cnt = 0u;
         };
         bool emitted_any = false;
+        const uint64_t ssbo_lim = std::min<uint64_t>(max_ssbo_range, 0xFFFFFFFCull);
         for (size_t gi = 0; gi < pending_copy_groups.size(); ++gi) {
             const auto& grp = pending_copy_groups[gi];
             if (!grp.dst || grp.regions.empty()) continue;
             if (emitted_any && (!grp.disjoint || has_dst(grp.dst))) {
-                VkMemoryBarrier waw{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
-                CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                   0, 1, &waw, 0, nullptr, 0, nullptr);
+                VkMemoryBarrier waw{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, copy_write_acc, copy_write_acc};
+                CmdPipelineBarrier(cb, copy_stages, copy_stages, 0, 1, &waw, 0, nullptr, 0, nullptr);
                 clr_dst();
             }
-            CmdCopyBuffer(cb, staging_ring_buf, grp.dst, static_cast<uint32_t>(grp.regions.size()), grp.regions.data());
+            bool did_scatter = false;
+            if (use_scatter && grp.regions.size() >= 8u && ssbo_capable_bufs.count(grp.dst) != 0u) {
+                scratch_scatter_chunks.clear();
+                scratch_scatter_fb_regs.clear();
+                constexpr uint32_t kMaxChunkDwords = 1024u;
+                for (const auto& r : grp.regions) {
+                    if (r.size == 0u) continue;
+                    if (((r.srcOffset | r.dstOffset | r.size) & 3ull) == 0ull &&
+                        r.srcOffset + r.size <= staging_ring_cap &&
+                        r.srcOffset + r.size <= ssbo_lim &&
+                        r.dstOffset + r.size <= ssbo_lim) {
+                        uint32_t s_dw = static_cast<uint32_t>(r.srcOffset >> 2);
+                        uint32_t d_dw = static_cast<uint32_t>(r.dstOffset >> 2);
+                        uint32_t rem  = static_cast<uint32_t>(r.size >> 2);
+                        while (rem > 0u) {
+                            const uint32_t take = std::min<uint32_t>(rem, kMaxChunkDwords);
+                            scratch_scatter_chunks.push_back({s_dw, d_dw, take, 0u});
+                            s_dw += take;
+                            d_dw += take;
+                            rem  -= take;
+                        }
+                    } else {
+                        scratch_scatter_fb_regs.push_back(r);
+                    }
+                }
+                const uint32_t nchunks = static_cast<uint32_t>(scratch_scatter_chunks.size());
+                uint32_t base_chunk = 0u;
+                if (nchunks > 0u && nchunks <= max_comp_wg_x && alloc_scatter_chunks(nchunks, base_chunk)) {
+                    std::memcpy(scatter_desc_ptr + base_chunk, scratch_scatter_chunks.data(),
+                                static_cast<size_t>(nchunks) * sizeof(ScatterCopyChunk));
+                    if (!scatter_bound) {
+                        CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, scatter_pipe);
+                        scatter_bound = true;
+                    }
+                    VkDescriptorBufferInfo dbis[3] = {
+                        {staging_ring_buf, 0, VK_WHOLE_SIZE},
+                        {grp.dst, 0, VK_WHOLE_SIZE},
+                        {scatter_desc_buf, 0, VK_WHOLE_SIZE},
+                    };
+                    VkWriteDescriptorSet ws[3]{};
+                    for (uint32_t wi = 0; wi < 3u; ++wi) {
+                        ws[wi].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                        ws[wi].dstBinding = wi;
+                        ws[wi].descriptorCount = 1u;
+                        ws[wi].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                        ws[wi].pBufferInfo = &dbis[wi];
+                    }
+                    CmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_COMPUTE, scatter_pl, 0u, 3u, ws);
+                    CmdPushConstants(cb, scatter_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0u, 4u, &base_chunk);
+                    CmdDispatch(cb, nchunks, 1u, 1u);
+                    if (!scratch_scatter_fb_regs.empty()) {
+                        CmdCopyBuffer(cb, staging_ring_buf, grp.dst,
+                                      static_cast<uint32_t>(scratch_scatter_fb_regs.size()),
+                                      scratch_scatter_fb_regs.data());
+                    }
+                    did_scatter = true;
+                }
+            }
+            if (!did_scatter) {
+                CmdCopyBuffer(cb, staging_ring_buf, grp.dst, static_cast<uint32_t>(grp.regions.size()), grp.regions.data());
+            }
             add_dst(grp.dst);
             emitted_any = true;
         }
         if (!pending_upds.empty()) {
-            VkMemoryBarrier waw{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
-            CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                               0, 1, &waw, 0, nullptr, 0, nullptr);
+            VkMemoryBarrier waw{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, copy_write_acc, VK_ACCESS_TRANSFER_WRITE_BIT};
+            CmdPipelineBarrier(cb, copy_stages, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &waw, 0, nullptr, 0, nullptr);
         }
         pending_copy_groups.clear();
     }
@@ -800,10 +977,10 @@ void VkReplayEngine::emit_pending_preamble(VkCommandBuffer cb) {
 
     // 3. Post-update barrier: make written bytes visible to ALL subsequent GPU commands
     VkMemoryBarrier post_mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-        VK_ACCESS_TRANSFER_WRITE_BIT,
+        copy_write_acc,
         VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
     CmdPipelineBarrier(cb,
-        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        copy_stages,
         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
         0, 1, &post_mb, 0, nullptr, 0, nullptr);
 }
@@ -845,7 +1022,7 @@ void VkReplayEngine::submit_current_batch(bool with_fence) {
         if (sr == VK_SUCCESS) {
             if (sig_staging) {
                 upload_sem_val = cand_uval;
-                staging_inflight.push_back({upload_sem, cand_uval, batch_staging_end});
+                staging_inflight.push_back({upload_sem, cand_uval, batch_staging_end, scatter_desc_head});
                 has_staging_in_batch = false;
             }
         } else {

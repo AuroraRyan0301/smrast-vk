@@ -244,7 +244,28 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         VkSemaphore sem = VK_NULL_HANDLE;
         uint64_t sem_val = 0;
         uint64_t new_tail = 0;
+        uint32_t new_scatter_tail = UINT32_MAX;
     };
+    struct ScatterCopyChunk {
+        uint32_t src_dw = 0u;
+        uint32_t dst_dw = 0u;
+        uint32_t dw_cnt = 0u;
+        uint32_t pad    = 0u;
+    };
+    VkDescriptorSetLayout scatter_dsl = VK_NULL_HANDLE;
+    VkPipelineLayout      scatter_pl  = VK_NULL_HANDLE;
+    VkPipeline            scatter_pipe = VK_NULL_HANDLE;
+    VkBuffer              scatter_desc_buf = VK_NULL_HANDLE;
+    VkDeviceMemory        scatter_desc_mem = VK_NULL_HANDLE;
+    ScatterCopyChunk*     scatter_desc_ptr = nullptr;
+    uint32_t              scatter_desc_cap = 0u;
+    uint32_t              scatter_desc_head = 0u;
+    uint32_t              scatter_desc_tail = 0u;
+    bool                  scatter_init_tried = false;
+    std::vector<ScatterCopyChunk> scratch_scatter_chunks;
+    std::vector<VkBufferCopy>     scratch_scatter_fb_regs;
+    std::unordered_set<VkBuffer>  ssbo_capable_bufs;
+    bool ensure_scatter_copy_pipe();
     VkBuffer staging_ring_buf = VK_NULL_HANDLE;
     VkDeviceMemory staging_ring_mem = VK_NULL_HANDLE;
     uint8_t* staging_ring_ptr = nullptr;
@@ -2039,6 +2060,18 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     }
 
     ~VkReplayEngine() {
+        if (dev) {
+            if (scatter_pipe && DestroyPipeline) { DestroyPipeline(dev, scatter_pipe, nullptr); scatter_pipe = VK_NULL_HANDLE; }
+            if (scatter_pl && DestroyPipelineLayout) { DestroyPipelineLayout(dev, scatter_pl, nullptr); scatter_pl = VK_NULL_HANDLE; }
+            if (scatter_dsl && DestroyDescriptorSetLayout) { DestroyDescriptorSetLayout(dev, scatter_dsl, nullptr); scatter_dsl = VK_NULL_HANDLE; }
+            if (scatter_desc_buf && DestroyBuffer) { DestroyBuffer(dev, scatter_desc_buf, nullptr); scatter_desc_buf = VK_NULL_HANDLE; }
+            if (scatter_desc_mem && FreeMemory) {
+                if (scatter_desc_ptr && UnmapMemory) UnmapMemory(dev, scatter_desc_mem);
+                FreeMemory(dev, scatter_desc_mem, nullptr);
+                scatter_desc_mem = VK_NULL_HANDLE;
+                scatter_desc_ptr = nullptr;
+            }
+        }
         destroy_rec_ctx(scratch_rec_ctx);
         scratch_rec_ctx = nullptr;
         tap_writer.stop();
