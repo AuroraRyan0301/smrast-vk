@@ -230,7 +230,7 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                     if (tp) {
                         CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, tp);
 #ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME
-                        if (CmdSetRasterizationSamplesEXT && has_eds3_samples) {
+                        if (CmdSetRasterizationSamplesEXT && has_eds3_samples && !pipe_dyn_samples.empty()) {
                             auto sit = pipe_dyn_samples.find(tap_frame.cur_gfx_pipe_id);
                             if (sit != pipe_dyn_samples.end()) CmdSetRasterizationSamplesEXT(cb, sit->second);
                         }
@@ -297,6 +297,12 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
         }
         return true;
     };
+    // Tiny 4-entry L1 cache for hot descriptor sets bound repeatedly inside a CB
+    // (safe: record_cb_blob_into never erases/clears dss or bound_non_uab_ds, and std::unordered_map
+    // guarantees pointer/reference stability across insertions).
+    struct CbDsFastEntry { uint64_t id = UINT64_MAX; VkDescriptorSet ds = VK_NULL_HANDLE; DsBindEpoch* ep = nullptr; };
+    CbDsFastEntry cb_ds_cache[4];
+    uint32_t cb_ds_next = 0u;
     SmSecCmd& cmd = scratch_cmd;
     for (uint32_t idx = 0; idx < n && c.ok; ++idx) {
         cmd.type = (SmSecCmd::Type)c.u8();
@@ -465,7 +471,7 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                 if (p) {
                     CmdBindPipeline(cb, (VkPipelineBindPoint)cmd.u[0], p);
 #ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME
-                    if ((VkPipelineBindPoint)cmd.u[0] == VK_PIPELINE_BIND_POINT_GRAPHICS && CmdSetRasterizationSamplesEXT && has_eds3_samples) {
+                    if ((VkPipelineBindPoint)cmd.u[0] == VK_PIPELINE_BIND_POINT_GRAPHICS && CmdSetRasterizationSamplesEXT && has_eds3_samples && !pipe_dyn_samples.empty()) {
                         auto sit = pipe_dyn_samples.find(cmd.h[0]);
                         if (sit != pipe_dyn_samples.end()) CmdSetRasterizationSamplesEXT(cb, sit->second);
                     }
@@ -480,8 +486,19 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                 const uint64_t* raw_s = reinterpret_cast<const uint64_t*>(cmd.blob_data());
                 const uint32_t first_set = cmd.u[1];
                 for (uint32_t k = 0; k < cnt; ++k) {
-                    uint64_t dsid = raw_s[k];
-                    scratch_ds[k] = lookup(dss, dsid);
+                    uint64_t dsid = 0ull;
+                    std::memcpy(&dsid, reinterpret_cast<const uint8_t*>(raw_s) + k * sizeof(uint64_t), sizeof(uint64_t));
+                    CbDsFastEntry* cde = nullptr;
+                    for (uint32_t ci = 0u; ci < 4u; ++ci) {
+                        if (cb_ds_cache[ci].id == dsid) { cde = &cb_ds_cache[ci]; break; }
+                    }
+                    if (!cde) {
+                        cde = &cb_ds_cache[cb_ds_next++ & 3u];
+                        cde->id = dsid;
+                        cde->ds = lookup(dss, dsid);
+                        cde->ep = nullptr;
+                    }
+                    scratch_ds[k] = cde->ds;
                     if (__builtin_expect(asset_tag_active, 0) && dsid) {
                         if (taint_bound_ds_ids.insert(dsid).second && taint_ready) {
                             taint_sync_bound_ds(dsid);
@@ -504,7 +521,8 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
                             // dynamically-accessed UAB slots (VUID-vkUpdateDescriptorSets-None-03047),
                             // and host-side fence waits that protected slot recycling are not replayed.
                             VkDescriptorSet live_ds = scratch_ds[k];
-                            auto& st = bound_non_uab_ds[dsid];
+                            if (!cde->ep) cde->ep = &bound_non_uab_ds[dsid];
+                            auto& st = *cde->ep;
                             if (st.live_ds != live_ds) {
                                 st = DsBindEpoch{};
                                 st.live_ds = live_ds;
