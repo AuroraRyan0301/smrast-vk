@@ -1954,6 +1954,8 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     uint32_t warmup_compile_all_lazy_pipes(uint32_t num_threads, const std::string& pool_dir, ZstdDec& zstd, const std::vector<uint64_t>* filter_ids = nullptr, uint32_t flush_every = 32u);
     uint32_t precompile_lazy_pipe_subset(const std::vector<uint64_t>& cand_ids, uint32_t num_threads, const std::string& pool_dir, ZstdDec& zstd);
     std::vector<uint64_t> init_chunk_bind_pipes;
+    bool warmup_metadata_only = false;
+    const std::unordered_set<uint64_t>* warmup_live_pipe_filter = nullptr;
     uint32_t precompile_init_chunk_pipes(const std::string& pool_dir, const ZstdDec& zstd);
 
     static VkImageAspectFlags tap_full_aspect(VkFormat fmt, bool is_depth);

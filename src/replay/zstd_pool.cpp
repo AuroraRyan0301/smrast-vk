@@ -491,6 +491,215 @@ void scan_stream_pool_refs(const uint8_t* data, size_t len, size_t start_off, st
     }
 }
 
+bool skip_smcl_op_payload(uint8_t op, const uint8_t* data, size_t len, size_t& off) {
+    smrast::trace::CheckedCursor c{data, len, off, true};
+    auto skip_stage_extras = [&]() {
+        uint8_t em = c.u8();
+        if (em & 1u) { (void)c.u64(); (void)c.u64(); }
+        if (em & 2u) (void)c.u32();
+        if (em & 4u) (void)c.u32();
+        if (c.u8()) {
+            uint32_t ec = c.u32(); c.skip_array(ec, sizeof(VkSpecializationMapEntry));
+            uint32_t dsz = c.u32(); c.skip(dsz);
+        }
+    };
+    switch (op) {
+        case SMCL_OP_ALLOC_MEM: c.skip(24); break;
+        case SMCL_OP_ALLOC_MEM_V2: c.skip(52); break;
+        case SMCL_OP_FREE_MEM: c.skip(8); break;
+        case SMCL_OP_DESTROY_OBJ: c.skip(9); break;
+        case SMCL_OP_CREATE_BUFFER: c.skip(24); break;
+        case SMCL_OP_CREATE_BUFFER_V2: c.skip(36); break;
+        case SMCL_OP_QUEUE_BIND_SPARSE: {
+            uint32_t ic = c.u32();
+            for (uint32_t i = 0; i < ic && c.ok; ++i) {
+                uint32_t bbc = c.u32();
+                for (uint32_t j = 0; j < bbc && c.ok; ++j) { (void)c.u64(); uint32_t bc = c.u32(); c.skip_array(bc, 36u); }
+                uint32_t ioc = c.u32();
+                for (uint32_t j = 0; j < ioc && c.ok; ++j) { (void)c.u64(); uint32_t bc = c.u32(); c.skip_array(bc, 36u); }
+                uint32_t ibc = c.u32();
+                for (uint32_t j = 0; j < ibc && c.ok; ++j) { (void)c.u64(); uint32_t bc = c.u32(); c.skip_array(bc, sizeof(VkImageSubresource) + sizeof(VkOffset3D) + sizeof(VkExtent3D) + 20u); }
+            }
+            break;
+        }
+        case SMCL_OP_BIND_BUF_MEM:
+        case SMCL_OP_GET_BDA:
+        case SMCL_OP_BIND_IMG_MEM: c.skip(24); break;
+        case SMCL_OP_CREATE_IMAGE: c.skip(8 + 44); break;
+        case SMCL_OP_CREATE_IMAGE_V2: { c.skip(8 + 44); uint32_t vfc = c.u32(); c.skip_array(vfc, sizeof(VkFormat)); break; }
+        case SMCL_OP_CREATE_SWAPCHAIN_IMG: c.skip(20); break;
+        case SMCL_OP_CREATE_IMG_VIEW: c.skip(16 + 32); break;
+        case SMCL_OP_CREATE_IMG_VIEW_V2: {
+            c.skip(16 + 32);
+            uint8_t em = c.u8();
+            if (em & 1u) c.skip(4);
+            if (em & 2u) c.skip(4);
+            if (em & 4u) c.skip(8);
+            break;
+        }
+        case SMCL_OP_CREATE_BUF_VIEW: c.skip(36); break;
+        case SMCL_OP_CREATE_BUF_VIEW_V2: c.skip(44); break;
+        case SMCL_OP_CREATE_SAMPLER: c.skip(8 + sizeof(VkSamplerCreateInfo)); break;
+        case SMCL_OP_CREATE_SAMPLER_V2: {
+            c.skip(8 + sizeof(VkSamplerCreateInfo));
+            uint8_t em = c.u8();
+            if (em & 1u) c.skip(sizeof(VkClearColorValue) + 4);
+            if (em & 2u) c.skip(4);
+            break;
+        }
+        case SMCL_OP_SHADER_MODULE: c.skip(28); break;
+        case SMCL_OP_CREATE_DSL: { c.skip(12); uint32_t cnt = c.u32(); c.skip_array(cnt, 16u); break; }
+        case SMCL_OP_CREATE_DSL_V2: {
+            c.skip(12); uint32_t cnt = c.u32();
+            for (uint32_t i = 0; i < cnt && c.ok; ++i) {
+                (void)c.u32(); (void)c.u32(); uint32_t dc = c.u32(); (void)c.u32();
+                if (c.u8()) c.skip_array(dc, 8u);
+            }
+            uint32_t bfc = c.u32(); c.skip_array(bfc, 4u);
+            uint32_t mlc = c.u32();
+            for (uint32_t i = 0; i < mlc && c.ok; ++i) { uint32_t tc = c.u32(); c.skip_array(tc, 4u); }
+            break;
+        }
+        case SMCL_OP_CREATE_PIPE_LAYOUT: {
+            c.skip(8); uint32_t sc = c.u32(); c.skip_array(sc, 8u);
+            uint32_t pc = c.u32(); c.skip_array(pc, sizeof(VkPushConstantRange));
+            break;
+        }
+        case SMCL_OP_CREATE_RENDER_PASS: {
+            c.skip(8); uint32_t ac = c.u32(); c.skip_array(ac, sizeof(VkAttachmentDescription));
+            uint32_t sc = c.u32();
+            for (uint32_t s = 0; s < sc && c.ok; ++s) {
+                uint32_t cc = c.u32(); c.skip_array(cc, sizeof(VkAttachmentReference));
+                if (c.u32()) c.skip(sizeof(VkAttachmentReference));
+                uint32_t ic = c.u32(); c.skip_array(ic, sizeof(VkAttachmentReference));
+            }
+            break;
+        }
+        case SMCL_OP_CREATE_FRAMEBUFFER: { c.skip(28); uint32_t ac = c.u32(); c.skip_array(ac, 8u); break; }
+        case SMCL_OP_CREATE_GFX_PIPE:
+        case SMCL_OP_CREATE_GFX_PIPE_V2: {
+            c.skip(28);
+            uint32_t stc = c.u32();
+            for (uint32_t i = 0; i < stc && c.ok; ++i) { c.skip(12); (void)c.str(); skip_stage_extras(); }
+            uint32_t vbc = c.u32(); c.skip_array(vbc, sizeof(VkVertexInputBindingDescription));
+            uint32_t vac = c.u32(); c.skip_array(vac, sizeof(VkVertexInputAttributeDescription));
+            c.skip(sizeof(VkPipelineInputAssemblyStateCreateInfo) + sizeof(VkPipelineRasterizationStateCreateInfo));
+            if (c.u32()) c.skip(sizeof(VkPipelineDepthStencilStateCreateInfo));
+            uint32_t cbc = c.u32(); c.skip_array(cbc, sizeof(VkPipelineColorBlendAttachmentState)); c.skip(24u);
+            if (c.u32()) c.skip(sizeof(VkViewport));
+            if (c.u32()) c.skip(sizeof(VkRect2D));
+            uint32_t dsc = c.u32(); c.skip_array(dsc, sizeof(VkDynamicState));
+            if (c.u32()) { uint32_t dc = c.u32(); c.skip_array(dc, sizeof(VkFormat)); c.skip(8u); }
+            if (op == SMCL_OP_CREATE_GFX_PIPE_V2) {
+                uint32_t em = c.u32();
+                if (em & (1u << 0)) c.skip(sizeof(VkPipelineMultisampleStateCreateInfo) + 5);
+                if (em & (1u << 1)) c.skip(4);
+                if (em & (1u << 2)) { uint32_t vc = c.u32(); c.skip_array(vc, sizeof(VkVertexInputBindingDivisorDescriptionEXT)); }
+                if (em & (1u << 3)) c.skip(4);
+                if (em & (1u << 4)) c.skip(4);
+                if (em & (1u << 5)) c.skip(4);
+                if (em & (1u << 6)) c.skip(12);
+                if (em & (1u << 7)) c.skip(16);
+                if (em & (1u << 8)) c.skip(8);
+                if (em & (1u << 9)) c.skip(16);
+                if (em & (1u << 10)) c.skip(8);
+            }
+            break;
+        }
+        case SMCL_OP_CREATE_COMP_PIPE: { c.skip(24); (void)c.str(); skip_stage_extras(); break; }
+        case SMCL_OP_ALLOC_DS: c.skip(16); break;
+        case SMCL_OP_ALLOC_DS_V2: c.skip(20); break;
+        case SMCL_OP_UPDATE_DS: {
+            uint32_t wc = c.u32();
+            for (uint32_t i = 0; i < wc && c.ok; ++i) {
+                c.skip(16); uint32_t dc = c.u32(); c.skip(4); uint8_t kind = c.u8();
+                if (kind == 1) c.skip_array(dc, 24u);
+                else if (kind == 2) c.skip_array(dc, 20u);
+                else if (kind == 3 || kind == 4) c.skip_array(dc, 8u);
+            }
+            break;
+        }
+        case SMCL_OP_COPY_DS: { uint32_t cc = c.u32(); c.skip_array(cc, 36u); break; }
+        case SMCL_OP_BUF_DELTA:
+        case SMCL_OP_BUF_DELTA_XOR: { c.skip(16); uint32_t sl = c.u32(); c.skip(sl); break; }
+        case SMCL_OP_POOL_BLOB_REF: c.skip(40); break;
+        case SMCL_OP_POOL_CHUNKS_REF: { c.skip(16); uint32_t cc = c.u32(); c.skip_array(cc, 20u); break; }
+        case SMCL_OP_CREATE_QUERY_POOL: c.skip(24); break;
+        case SMCL_OP_HOST_RESET_QPOOL: c.skip(16); break;
+        case SMCL_OP_CREATE_AS: c.skip(48); break;
+        case SMCL_OP_GET_AS_BDA: c.skip(24); break;
+        case SMCL_OP_CREATE_RT_PIPE: {
+            c.skip(24);
+            uint32_t stc = c.u32();
+            for (uint32_t i = 0; i < stc && c.ok; ++i) { c.skip(12); (void)c.str(); skip_stage_extras(); }
+            uint32_t grc = c.u32(); c.skip_array(grc, 20u);
+            uint32_t dsc = c.u32(); c.skip_array(dsc, sizeof(VkDynamicState));
+            break;
+        }
+        case SMCL_OP_RT_GROUP_HANDLES: { c.skip(12); uint32_t gc = c.u32(), hsz = c.u32(); c.skip_array(gc, hsz); break; }
+        case SMCL_OP_CREATE_MICROMAP: c.skip(48); break;
+        case SMCL_OP_CREATE_SEMAPHORE: c.skip(17); break;
+        case SMCL_OP_HOST_SIGNAL_SEM: c.skip(16); break;
+        case SMCL_OP_SUBMIT_CB_POOL: c.skip(20); break;
+        case SMCL_OP_REGISTER_QUEUE: c.skip(25); break;
+        case SMCL_OP_SUBMIT_COMMIT: c.skip(12); break;
+        case SMCL_OP_HOST_WAIT_SYNC: c.skip(21); break;
+        case SMCL_OP_ACQUIRE_SYNC: c.skip(32); break;
+        case SMCL_OP_PRESENT_SYNC: { c.skip(24); uint32_t wc = c.u32(); c.skip_array(wc, 8u); break; }
+        case SMCL_OP_SUBMIT_MQ: {
+            (void)c.u8();
+            uint32_t wc = c.u32(); c.skip_array(wc, 24u);
+            uint32_t cc = c.u32(); c.skip_array(cc, 20u);
+            uint32_t sc = c.u32(); c.skip_array(sc, 24u);
+            break;
+        }
+        case SMCL_OP_SUBMIT_MQ_V2: {
+            c.skip(18);
+            uint32_t wc = c.u32(); c.skip_array(wc, 25u);
+            uint32_t cc = c.u32(); c.skip_array(cc, 20u);
+            uint32_t sc = c.u32(); c.skip_array(sc, 25u);
+            break;
+        }
+        case SMCL_OP_BIND_SPARSE_MQ: {
+            (void)c.u8();
+            uint32_t wc = c.u32(); c.skip_array(wc, 16u);
+            uint32_t sc = c.u32(); c.skip_array(sc, 16u);
+            uint32_t ic = c.u32();
+            for (uint32_t i = 0; i < ic && c.ok; ++i) {
+                uint32_t bbc = c.u32();
+                for (uint32_t j = 0; j < bbc && c.ok; ++j) { (void)c.u64(); uint32_t bc = c.u32(); c.skip_array(bc, 36u); }
+                uint32_t ioc = c.u32();
+                for (uint32_t j = 0; j < ioc && c.ok; ++j) { (void)c.u64(); uint32_t bc = c.u32(); c.skip_array(bc, 36u); }
+                uint32_t ibc = c.u32();
+                for (uint32_t j = 0; j < ibc && c.ok; ++j) { (void)c.u64(); uint32_t bc = c.u32(); c.skip_array(bc, sizeof(VkImageSubresource) + sizeof(VkOffset3D) + sizeof(VkExtent3D) + 20u); }
+            }
+            break;
+        }
+        case SMCL_OP_PRESENT: c.skip(20); break;
+        case SMCL_OP_PRESENT_V2: c.skip(40); break;
+        case SMCL_OP_UPLOAD_BATCH: {
+            c.skip(3); uint32_t mcnt = c.u32(); uint32_t tpay = c.u32();
+            for (uint32_t m = 0; m < mcnt && c.ok; ++m) { c.skip(8); uint32_t scnt = c.u32(); c.skip_array(scnt, 12u); }
+            c.skip(tpay);
+            break;
+        }
+        case SMCL_OP_FRAME_PIPELINE_HINT: c.skip(8); break;
+        case SMCL_OP_COPY_BUF: { c.skip(16); uint32_t rc = c.u32(); c.skip_array(rc, 24u); break; }
+        case SMCL_OP_COPY_BUF_TO_IMG: { c.skip(16); uint32_t rc = c.u32(); c.skip_array(rc, 20u); break; }
+        case SMCL_OP_BEGIN_RENDERING: c.skip(12); break;
+        case SMCL_OP_END_RENDERING: break;
+        case SMCL_OP_BIND_PIPE: c.skip(9); break;
+        case SMCL_OP_DRAW: case SMCL_OP_DRAW_IDX: c.skip(20); break;
+        case SMCL_OP_DRAW_IND: case SMCL_OP_DRAW_IDX_IND: c.skip(36); break;
+        case SMCL_OP_DISPATCH: c.skip(12); break;
+        case SMCL_OP_DISPATCH_IND: c.skip(16); break;
+        case SMCL_OP_REPEAT_RP_BLOCK: c.skip(12); break;
+        default: c.ok = false; return false;
+    }
+    if (c.ok) off = c.off;
+    return c.ok;
+}
+
 void scan_frame_pool_refs(const uint8_t* data, size_t len, std::vector<PrefetchRef>& out) {
     scan_stream_pool_refs(data, len, 28u, out);
 }

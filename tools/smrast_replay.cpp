@@ -361,6 +361,140 @@ int main(int argc, char** argv) {
         eng.shared_cb_cache = &shared_cb_cache;
         eng.shared_chunk_cache = &shared_chunk_cache;
 
+        if (warmup_cache_only) {
+            // Fast metadata-only warmup: 0 VRAM allocations, 0 GPU submits; registers all pipeline dependencies
+            // across init + init_p* + frames/GOPs, scans live-bound CB pipes (unless --warmup-all), and compiles
+            // in parallel batches with incremental pcache saves.
+            const bool has_frame_stream = (!gop_files.empty() || !frame_files.empty());
+            const bool use_live_only = (!warmup_all_pipes && has_frame_stream);
+            std::vector<uint64_t> live_pipe_ids;
+            std::unordered_set<uint64_t> live_pipe_set;
+            std::unordered_set<uint64_t> seen_cb;
+            std::vector<smrast::replay::PrefetchRef> refs;
+            auto scan_cb_refs = [&](const uint8_t* ptr, size_t len, size_t start_off) {
+                if (!ptr || len <= start_off) return;
+                refs.clear();
+                smrast::replay::scan_stream_pool_refs(ptr, len, start_off, refs);
+                for (const auto& r : refs) {
+                    if (r.ext[0] != 'c' || r.ext[1] != 'b') continue;
+                    const uint64_t ck = smrast::replay::pool_cache_key(r.h0, r.h1);
+                    if (!seen_cb.insert(ck).second) continue;
+                    auto b = shared_cb_cache.get_or_load(pool_dir, zstd, r.h0, r.h1, r.ext);
+                    if (b) smrast::replay::scan_cb_blob_bind_pipes(b->data(), b->size(), live_pipe_ids);
+                }
+            };
+            std::vector<uint8_t> tmp_buf;
+            if (use_live_only) {
+                if (use_gop_packs) {
+                    std::vector<SmGopFrameEntry> gents;
+                    for (const auto& gf : gop_files) {
+                        tmp_buf.clear(); gents.clear();
+                        if (!zstd.read_file(dir + "/" + gf, tmp_buf)) continue;
+                        sm_decode_gop_pack_index(tmp_buf.data(), tmp_buf.size(), gents);
+                        for (const auto& ge : gents) {
+                            if (ge.raw_len >= 28u && static_cast<size_t>(ge.raw_off) + ge.raw_len <= tmp_buf.size()) {
+                                scan_cb_refs(tmp_buf.data() + ge.raw_off, ge.raw_len, 28u);
+                            }
+                        }
+                    }
+                } else {
+                    for (const auto& ff : frame_files) {
+                        tmp_buf.clear();
+                        if (!zstd.read_file(dir + "/" + ff, tmp_buf)) continue;
+                        scan_cb_refs(tmp_buf.data(), tmp_buf.size(), 28u);
+                    }
+                }
+                if (live_pipe_ids.size() > 1u) {
+                    std::sort(live_pipe_ids.begin(), live_pipe_ids.end());
+                    live_pipe_ids.erase(std::unique(live_pipe_ids.begin(), live_pipe_ids.end()), live_pipe_ids.end());
+                }
+                live_pipe_set.reserve(live_pipe_ids.size());
+                for (uint64_t pid : live_pipe_ids) live_pipe_set.insert(pid);
+            }
+
+            eng.warmup_metadata_only = true;
+            eng.warmup_live_pipe_filter = use_live_only ? &live_pipe_set : nullptr;
+            size_t dummy_rendered = 0;
+            auto exec_meta_pkt = [&](const uint8_t* ptr, size_t len, size_t hdr_bytes) -> bool {
+                if (!ptr || len < hdr_bytes) return false;
+                Cursor mc{ptr, len, hdr_bytes, true};
+                return eng.exec_stream(mc, pool_dir, zstd, "", 0, dummy_rendered);
+            };
+            std::string ipath0 = dir + "/init.smcl.zst";
+            struct stat ist0{};
+            if (stat(ipath0.c_str(), &ist0) != 0) ipath0 = dir + "/init.smcl";
+            if (stat(ipath0.c_str(), &ist0) == 0) {
+                tmp_buf.clear();
+                if (!zstd.read_file(ipath0, tmp_buf) || !exec_meta_pkt(tmp_buf.data(), tmp_buf.size(), 16u)) {
+                    fprintf(stderr, "[smrast_replay --warmup] ERROR: failed scanning %s\n", ipath0.c_str());
+                    return 2;
+                }
+            }
+            for (const auto& icfn : init_chunk_files) {
+                tmp_buf.clear();
+                if (!zstd.read_file(dir + "/" + icfn, tmp_buf) || !exec_meta_pkt(tmp_buf.data(), tmp_buf.size(), 16u)) {
+                    fprintf(stderr, "[smrast_replay --warmup] ERROR: failed scanning %s\n", icfn.c_str());
+                    return 2;
+                }
+            }
+            if (use_gop_packs) {
+                std::vector<SmGopFrameEntry> gents;
+                for (const auto& gf : gop_files) {
+                    tmp_buf.clear(); gents.clear();
+                    if (!zstd.read_file(dir + "/" + gf, tmp_buf)) continue;
+                    sm_decode_gop_pack_index(tmp_buf.data(), tmp_buf.size(), gents);
+                    for (const auto& ge : gents) {
+                        if (ge.raw_len >= 28u && static_cast<size_t>(ge.raw_off) + ge.raw_len <= tmp_buf.size()) {
+                            (void)exec_meta_pkt(tmp_buf.data() + ge.raw_off, ge.raw_len, 28u);
+                        }
+                    }
+                }
+            } else {
+                for (const auto& ff : frame_files) {
+                    tmp_buf.clear();
+                    if (!zstd.read_file(dir + "/" + ff, tmp_buf)) continue;
+                    (void)exec_meta_pkt(tmp_buf.data(), tmp_buf.size(), 28u);
+                }
+            }
+            eng.warmup_metadata_only = false;
+            eng.warmup_live_pipe_filter = nullptr;
+
+            const uint32_t w_th = std::max(1u, std::min(eng.host_quota.effective_cpus, 16u));
+            const size_t total_lazy = eng.lazy_pipes.size();
+            const size_t live_cands = use_live_only ? live_pipe_ids.size() : total_lazy;
+            const uint32_t compiled_lazy = eng.warmup_compile_all_lazy_pipes(
+                w_th, pool_dir, zstd, use_live_only ? &live_pipe_ids : nullptr, /*flush_every=*/32u);
+            eng.save_pcache();
+            eng.shutdown_icd_async_and_save(/*drain_queue=*/true);
+            const double warmup_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - warmup_t0).count();
+            const char* tel_env = getenv("SMRAST_ICD_TELEMETRY_FILE");
+            const auto icd_tel = (tel_env && tel_env[0]) ? smrast::common::read_icd_telemetry_file(tel_env) : smrast::common::IcdTelemetry{};
+            const auto croot = smrast::common::resolve_cache_root(sm_config().shader_cache_dir);
+            const std::string eff_cdir = icd_tel.present && !icd_tel.shader_cache_dir.empty() ? icd_tel.shader_cache_dir : croot.dir;
+            const bool eff_ceph = icd_tel.present ? icd_tel.shader_cache_ephemeral : croot.is_ephemeral;
+            const std::string eff_abi = icd_tel.present && !icd_tel.compiler_abi.empty() ? icd_tel.compiler_abi : SMRAST_COMPILER_ABI_SRC_SHA;
+            printf("[smrast_replay --warmup-cache-only] DONE! mode=%s metadata_only=1 live_cands=%zu lazy=%u/%zu total_compiled=%llu wall_ms=%.1f ptx_jit_ms=%.1f first10_ms=%.1f cache=%s (ephemeral=%d)\n",
+                   use_live_only ? "live-only" : "all", live_cands, compiled_lazy, total_lazy,
+                   (unsigned long long)eng.stat_pipes_compiled, warmup_ms,
+                   icd_tel.ptx_jit_ms, eng.first_10_pipes_compile_ms, eff_cdir.c_str(), (int)eff_ceph);
+            if (!mfr_json.empty()) {
+                if (FILE* jf = fopen(mfr_json.c_str(), "w")) {
+                    fprintf(jf, "{\n  \"warmup_cache_only\": true,\n  \"warmup_metadata_only\": true,\n  \"warmup_live_only\": %s,\n  \"warmup_live_candidates\": %zu,\n  \"gpu\": \"%s\",\n  \"device_uuid\": \"%s\",\n  \"driver_version_str\": \"%s\",\n  \"icd_kind\": \"%s\",\n  \"warmup_lazy_total\": %zu,\n  \"warmup_pipes_compiled\": %u,\n  \"warmup_wall_ms\": %.4f,\n  \"ptx_jit_ms\": %.4f,\n  \"ptx_cubin_hits\": %u,\n  \"ptx_cubin_misses\": %u,\n  \"first_10_pipes_compile_ms\": %.4f,\n  \"shader_cache_dir\": \"%s\",\n  \"shader_cache_ephemeral\": %s,\n  \"compiler_abi\": \"%s\"\n}\n",
+                            use_live_only ? "true" : "false", live_cands,
+                            smrast::common::json_escape_basic(eng.gpu_name).c_str(),
+                            eng.device_uuid_hex.c_str(), eng.driver_version_str.c_str(),
+                            eng.caps.is_sw_icd ? "sw" : "hw",
+                            total_lazy, compiled_lazy, warmup_ms,
+                            icd_tel.ptx_jit_ms, icd_tel.ptx_cubin_hits, icd_tel.ptx_cubin_misses,
+                            eng.first_10_pipes_compile_ms,
+                            smrast::common::json_escape_basic(eff_cdir).c_str(),
+                            eff_ceph ? "true" : "false", eff_abi.c_str());
+                    fclose(jf);
+                }
+            }
+            return 0;
+        }
+
         auto prescan_init_pipes = [&](const std::vector<uint8_t>& pkt) {
             eng.init_chunk_bind_pipes.clear();
             std::vector<smrast::replay::PrefetchRef> refs;
@@ -479,86 +613,6 @@ int main(int argc, char** argv) {
                    (unsigned long long)cfid, load_ckpt_path.c_str(), (unsigned long long)cfid);
         }
 
-        if (warmup_cache_only) {
-            const uint32_t w_th = std::max(1u, std::min(eng.host_quota.effective_cpus, 16u));
-            const size_t total_lazy = eng.lazy_pipes.size();
-            const bool has_frame_stream = (!gop_files.empty() || !frame_files.empty());
-            const bool use_live_only = (!warmup_all_pipes && has_frame_stream);
-            std::vector<uint64_t> live_pipe_ids;
-            if (use_live_only && !eng.lazy_pipes.empty()) {
-                std::unordered_set<uint64_t> seen_cb;
-                std::vector<smrast::replay::PrefetchRef> refs;
-                auto scan_pkt = [&](const uint8_t* ptr, size_t len) {
-                    if (!ptr || len < 28u) return;
-                    refs.clear();
-                    smrast::replay::scan_frame_pool_refs(ptr, len, refs);
-                    for (const auto& r : refs) {
-                        if (r.ext[0] != 'c' || r.ext[1] != 'b') continue;
-                        const uint64_t ck = smrast::replay::pool_cache_key(r.h0, r.h1);
-                        if (!seen_cb.insert(ck).second) continue;
-                        auto b = shared_cb_cache.get_or_load(pool_dir, zstd, r.h0, r.h1, r.ext);
-                        if (b) smrast::replay::scan_cb_blob_bind_pipes(b->data(), b->size(), live_pipe_ids);
-                    }
-                };
-                std::vector<uint8_t> tmp_buf;
-                if (use_gop_packs) {
-                    std::vector<SmGopFrameEntry> gents;
-                    for (const auto& gf : gop_files) {
-                        tmp_buf.clear();
-                        gents.clear();
-                        if (!zstd.read_file(dir + "/" + gf, tmp_buf)) continue;
-                        sm_decode_gop_pack_index(tmp_buf.data(), tmp_buf.size(), gents);
-                        for (const auto& ge : gents) {
-                            if (ge.raw_len >= 28u && static_cast<size_t>(ge.raw_off) + ge.raw_len <= tmp_buf.size()) {
-                                scan_pkt(tmp_buf.data() + ge.raw_off, ge.raw_len);
-                            }
-                        }
-                    }
-                } else {
-                    for (const auto& ff : frame_files) {
-                        tmp_buf.clear();
-                        if (!zstd.read_file(dir + "/" + ff, tmp_buf)) continue;
-                        scan_pkt(tmp_buf.data(), tmp_buf.size());
-                    }
-                }
-                if (live_pipe_ids.size() > 1u) {
-                    std::sort(live_pipe_ids.begin(), live_pipe_ids.end());
-                    live_pipe_ids.erase(std::unique(live_pipe_ids.begin(), live_pipe_ids.end()), live_pipe_ids.end());
-                }
-            }
-            const size_t live_cands = use_live_only ? live_pipe_ids.size() : total_lazy;
-            const uint32_t compiled_lazy = eng.warmup_compile_all_lazy_pipes(
-                w_th, pool_dir, zstd, use_live_only ? &live_pipe_ids : nullptr, /*flush_every=*/32u);
-            eng.save_pcache();
-            eng.shutdown_icd_async_and_save(/*drain_queue=*/true);
-            const double warmup_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - warmup_t0).count();
-            const char* tel_env = getenv("SMRAST_ICD_TELEMETRY_FILE");
-            const auto icd_tel = (tel_env && tel_env[0]) ? smrast::common::read_icd_telemetry_file(tel_env) : smrast::common::IcdTelemetry{};
-            const auto croot = smrast::common::resolve_cache_root(sm_config().shader_cache_dir);
-            const std::string eff_cdir = icd_tel.present && !icd_tel.shader_cache_dir.empty() ? icd_tel.shader_cache_dir : croot.dir;
-            const bool eff_ceph = icd_tel.present ? icd_tel.shader_cache_ephemeral : croot.is_ephemeral;
-            const std::string eff_abi = icd_tel.present && !icd_tel.compiler_abi.empty() ? icd_tel.compiler_abi : SMRAST_COMPILER_ABI_SRC_SHA;
-            printf("[smrast_replay --warmup-cache-only] DONE! mode=%s live_cands=%zu lazy=%u/%zu total_compiled=%llu wall_ms=%.1f ptx_jit_ms=%.1f first10_ms=%.1f cache=%s (ephemeral=%d)\n",
-                   use_live_only ? "live-only" : "all", live_cands, compiled_lazy, total_lazy,
-                   (unsigned long long)eng.stat_pipes_compiled, warmup_ms,
-                   icd_tel.ptx_jit_ms, eng.first_10_pipes_compile_ms, eff_cdir.c_str(), (int)eff_ceph);
-            if (!mfr_json.empty()) {
-                if (FILE* jf = fopen(mfr_json.c_str(), "w")) {
-                    fprintf(jf, "{\n  \"warmup_cache_only\": true,\n  \"warmup_live_only\": %s,\n  \"warmup_live_candidates\": %zu,\n  \"gpu\": \"%s\",\n  \"device_uuid\": \"%s\",\n  \"driver_version_str\": \"%s\",\n  \"icd_kind\": \"%s\",\n  \"warmup_lazy_total\": %zu,\n  \"warmup_pipes_compiled\": %u,\n  \"warmup_wall_ms\": %.4f,\n  \"ptx_jit_ms\": %.4f,\n  \"ptx_cubin_hits\": %u,\n  \"ptx_cubin_misses\": %u,\n  \"first_10_pipes_compile_ms\": %.4f,\n  \"shader_cache_dir\": \"%s\",\n  \"shader_cache_ephemeral\": %s,\n  \"compiler_abi\": \"%s\"\n}\n",
-                            use_live_only ? "true" : "false", live_cands,
-                            smrast::common::json_escape_basic(eng.gpu_name).c_str(),
-                            eng.device_uuid_hex.c_str(), eng.driver_version_str.c_str(),
-                            eng.caps.is_sw_icd ? "sw" : "hw",
-                            total_lazy, compiled_lazy, warmup_ms,
-                            icd_tel.ptx_jit_ms, icd_tel.ptx_cubin_hits, icd_tel.ptx_cubin_misses,
-                            eng.first_10_pipes_compile_ms,
-                            smrast::common::json_escape_basic(eff_cdir).c_str(),
-                            eff_ceph ? "true" : "false", eff_abi.c_str());
-                    fclose(jf);
-                }
-            }
-            return 0;
-        }
         std::unique_ptr<FramePrefetcher> prefetcher;
         std::unique_ptr<GopPrefetcher> gop_prefetcher;
         if (!sync_mode) {

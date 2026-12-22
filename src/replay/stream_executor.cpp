@@ -49,6 +49,36 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
     cur_exec_is_init = (fid == 0ull);
     cur_pool_dir = pool_dir;
     cur_zstd = &zstd;
+    if (warmup_metadata_only) {
+        while (c.ok && c.off < c.len && !device_lost) {
+            uint8_t op = c.u8();
+            if (op == SMCL_OP_CREATE_SAMPLER || op == SMCL_OP_CREATE_SAMPLER_V2) {
+                (void)exec_op_resources(op, c, fid);
+                continue;
+            }
+            if (op == SMCL_OP_SHADER_MODULE || op == SMCL_OP_CREATE_DSL || op == SMCL_OP_CREATE_DSL_V2 ||
+                op == SMCL_OP_CREATE_PIPE_LAYOUT || op == SMCL_OP_CREATE_RENDER_PASS ||
+                op == SMCL_OP_CREATE_GFX_PIPE || op == SMCL_OP_CREATE_GFX_PIPE_V2 ||
+                op == SMCL_OP_CREATE_COMP_PIPE) {
+                (void)exec_op_pipelines(op, c, pool_dir, zstd);
+                continue;
+            }
+            if (op == SMCL_OP_CREATE_RT_PIPE) {
+                uint64_t peek_pid = 0ull;
+                if (c.off + 8u <= c.len) std::memcpy(&peek_pid, c.p + c.off, 8u);
+                if (!warmup_live_pipe_filter || warmup_live_pipe_filter->count(peek_pid) != 0) {
+                    (void)exec_op_pipelines(op, c, pool_dir, zstd);
+                    continue;
+                }
+            }
+            if (!smrast::replay::skip_smcl_op_payload(op, c.p, c.len, c.off)) {
+                fprintf(stderr, "[replay --warmup] ERROR: unknown/truncated op 0x%02x at off=%zu/%zu\n", op, c.off, c.len);
+                c.ok = false;
+                return false;
+            }
+        }
+        return c.ok;
+    }
     while (c.ok && c.off < c.len && !device_lost) {
         uint8_t op = c.u8();
         note_post_init_op(op);
