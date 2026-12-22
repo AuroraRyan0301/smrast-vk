@@ -526,6 +526,17 @@ bool FragLowerCtx::prepare() {
         err = "shader not eligible for dedicated Mode-4 module";
         return false;
     }
+    // Universal Lean Attachmentless Atomic-Only Mode-4:
+    // Vulkan §7.2 guarantees no primitive-order dependency for fragment shader atomics when no
+    // color/depth/stencil/depth-bounds attachments, FragDepth, SampleMaskOut, non-atomic UAV writes,
+    // or fragment shader interlock are used. Omitting sm_fb_tids, bitonic sort, multi-window radix,
+    // and Hi-Z reduces SMEM by >75% and trims VGPR/instruction pressure.
+    m4_comm_attachless = (enable_m4 && !is_wave_a2_shader && outputs.empty() &&
+                          !hints.depth_test_en && !hints.depth_write_en && !hints.depth_bounds_en &&
+                          !hints.stencil_en && !uses_frag_depth && !fs_sem.writes_sample_mask &&
+                          fs_has_side_effects && fs_sem.has_atomic_ops &&
+                          !fs_sem.has_storage_buffer_write && !fs_sem.has_storage_image_write &&
+                          !fs_sem.has_fragment_interlock);
     mode5_eligible = (!is_fused_vsfs && !is_wave_a2_shader && hints.enable_fused_blend && has_discard &&
                                  !early_any_blend && !uses_frag_depth && !fs_has_side_effects &&
                                  !hints.logic_op_en && (hints.depth_write_en || hints.depth_test_en));

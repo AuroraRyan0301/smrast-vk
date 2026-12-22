@@ -966,8 +966,8 @@ static VkResult sm_create_m4_var_pipe(SmDevice* dev, VkShaderModule mod, VkPipel
         msaa_m_v,
         wg_sz_v,
         (var_mask & 32u) ? VK_TRUE : VK_FALSE,
-        (msaa_m_v == 2u) ? 512u : 2048u,
-        (msaa_m_v == 2u) ? 32u  : 64u,
+        (msaa_m_v == 2u) ? 512u : 1024u,
+        32u,
         nwarps_v,
     };
     data.resize(off + sizeof(vals));

@@ -186,7 +186,7 @@ void FragLowerCtx::emit_header() {
     const char* m4_win_dim   = is_mode4_only ? "SM_M4_WIN"   : "2048";
     const char* m4_chunk_dim = is_mode4_only ? "SM_M4_CHUNK" : "64";
     if (enable_m4) {
-        ss << "shared uint sm_fb_tids[" << m4_win_dim << "];\n";
+        if (!m4_comm_attachless) ss << "shared uint sm_fb_tids[" << m4_win_dim << "];\n";
         ss << "shared uint sm_fb_wmin;\n";
         ss << "shared uint sm_fb_wmax;\n";
     }
@@ -208,7 +208,7 @@ void FragLowerCtx::emit_header() {
         ss << "shared vec4 sm_fb_e2[" << m4_chunk_dim << "];\n";
         ss << "shared vec4 sm_fb_zinv[" << m4_chunk_dim << "];\n";
         ss << "shared vec4 sm_fb_bb[" << m4_chunk_dim << "];\n";
-        ss << "shared vec2 sm_fb_zmm[" << m4_chunk_dim << "];\n";
+        if (!m4_comm_attachless) ss << "shared vec2 sm_fb_zmm[" << m4_chunk_dim << "];\n";
         ss << "shared uint sm_fb_tl[" << m4_chunk_dim << "];\n";
         if (is_mode4_only && hints.has_vrs) {
             ss << "shared uint sm_vrs_any;\n";
@@ -223,11 +223,13 @@ void FragLowerCtx::emit_header() {
         if (is_mode4_only || enable_m5) {
             const char* m4_nw_dim = is_mode4_only ? "SM_M4_NWARPS" : "8";
             ss << "shared uint sm_fb_sub[" << m4_nw_dim << "][2];\n";
-            ss << "shared float sm_fb_wzmin[" << m4_nw_dim << "];\n";
-            ss << "shared float sm_fb_wzmax[" << m4_nw_dim << "];\n";
-            ss << "shared float sm_fb_tzmin;\n";
-            ss << "shared float sm_fb_tzmax;\n";
-            ss << "shared uint sm_fb_wcnt;\n";
+            if (!m4_comm_attachless) {
+                ss << "shared float sm_fb_wzmin[" << m4_nw_dim << "];\n";
+                ss << "shared float sm_fb_wzmax[" << m4_nw_dim << "];\n";
+                ss << "shared float sm_fb_tzmin;\n";
+                ss << "shared float sm_fb_tzmax;\n";
+                ss << "shared uint sm_fb_wcnt;\n";
+            }
         }
     }
     if (is_fused_vsfs) {
