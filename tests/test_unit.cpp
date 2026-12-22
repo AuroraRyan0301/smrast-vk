@@ -8224,3 +8224,38 @@ TEST_CASE("dispatch: batchable_m4 permits gl_FragDepth and non-interlock SE, rej
         CHECK(!d.allow_mega_batch);
     }
 }
+
+TEST_CASE("cache_key: SmCacheKeyBuilder determinism, sensitivity, and write_file_atomic round-trip") {
+    using namespace smrast::common;
+    auto build = [](uint32_t w0, bool flag, const char* tag) {
+        SmCacheKeyBuilder kb;
+        kb.put_str("test-in-spv-v1");
+        kb.put_str(tag);
+        kb.put_u32_vec({0x07230203u, w0, 13u});
+        kb.put_bool(flag);
+        kb.put_i32(-7);
+        kb.put_u64(0x1122334455667788ull);
+        kb.put_u8(0xABu);
+        return kb.finish_hex();
+    };
+    const std::string h1 = build(0x10000u, true, "m4in");
+    const std::string h2 = build(0x10000u, true, "m4in");
+    const std::string h3 = build(0x10001u, true, "m4in");
+    const std::string h4 = build(0x10000u, false, "m4in");
+    const std::string h5 = build(0x10000u, true, "m5in");
+    CHECK(h1.size() == 64u);
+    CHECK(h1 == h2);
+    CHECK(h1 != h3);
+    CHECK(h1 != h4);
+    CHECK(h1 != h5);
+
+    const std::string tmp_dir = "/tmp/smrast_ut_in_spv_" + std::to_string((unsigned long)::getpid());
+    const std::string path = make_spv_cache_path(tmp_dir, "abi1234", "m4in", h1);
+    const std::vector<uint32_t> payload = {0x07230203u, 0x00010500u, 0u, 9u, 0u};
+    REQUIRE(write_file_atomic(path, payload.data(), payload.size() * sizeof(uint32_t)));
+    std::vector<uint8_t> raw;
+    REQUIRE(read_file_bounded(path, 1024u, raw));
+    REQUIRE(raw.size() == payload.size() * sizeof(uint32_t));
+    CHECK(std::memcmp(raw.data(), payload.data(), raw.size()) == 0);
+    std::remove(path.c_str());
+}

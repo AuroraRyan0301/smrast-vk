@@ -595,7 +595,7 @@ dep_img != nullptr && !eff_db_en && fq_ro_stest_ok &&
                                     !pipe->logic_op_enable && stencil_batch_ok && !needs_stencil_dfail &&
                                     !do_xfb && !eff_rast_discard && !occ_active && !scb->cond_render_active &&
                                     !eff_no_fs && pipe->fs_comp_pipe != nullptr && !pipe->is_null_fs_stencil &&
-                                    (is_indirect || gs_bypass_layer || total_tris > 2u || pipe->fs_sem.has_side_effects()) &&
+                                    (is_indirect || gs_bypass_layer || total_tris > 2u || pipe->fs_sem.has_side_effects() || pipe->fs_writes_depth) &&
                                     (is_indirect || total_tris < max_batch_tris) && dyn_off_fit && !has_push_desc);
 
     // Correctness-First Dual-Pipeline Dispatch (Reference Path vs Optimized Path)
@@ -653,7 +653,7 @@ dep_img != nullptr && !eff_db_en && fq_ro_stest_ok &&
     can_batch = disp.allow_mega_batch && !use_prim_bin && !wave_a1_no_fast && lay_batch_ok && !wide_vstride && !is_desc_buf_pipe;
     fused_quad = disp.allow_fused_quad && fused_quad_elig && !can_batch && !wave_a1_no_fast && !is_desc_buf_pipe;
     static const bool kNoVsFsQuadFuse = (false);
-    bool vsfs_quad_elig = (!kNoVsFsQuadFuse && !wide_vstride && dev->has_bda && fused_quad && !occ_active && !use_emit && instance_count == 1u &&
+    bool vsfs_quad_elig = (!kNoVsFsQuadFuse && eff_vstride <= SM_MAX_VERT_STRIDE_VEC4 && dev->has_bda && fused_quad && !occ_active && !use_emit && instance_count == 1u &&
                            scb->split_base_inst_delta == 0u &&
                            vert_or_idx_count <= 6u && !(indexed && eff_prim_restart) && !pipe->vs_writes_point_size &&
                            !pipe->vs_writes_clip_dist && !pipe->vs_writes_cull_dist &&

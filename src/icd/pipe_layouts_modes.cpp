@@ -999,6 +999,279 @@ static VkResult sm_create_m4_var_pipe(SmDevice* dev, VkShaderModule mod, VkPipel
     return r;
 }
 
+namespace {
+std::mutex g_in_spv_cache_mtx;
+std::unordered_map<std::string, std::vector<uint32_t>> g_in_spv_mem_cache;
+struct VsfsInCacheEntry {
+    SmFusedVsQuadMeta meta{};
+    std::vector<uint32_t> spv;
+};
+std::unordered_map<std::string, VsfsInCacheEntry> g_vsfs_in_mem_cache;
+
+void hash_fs_hints(smrast::common::SmCacheKeyBuilder& kb, const SmFsCompileHints& h) {
+    for (uint32_t i = 0; i < SM_MAX_MRT; ++i) {
+        kb.put_i32(h.rt_fmt[i]);
+        kb.put_bool(h.blend_en[i]);
+        kb.put_u32(h.write_mask[i]);
+        kb.put_u8(static_cast<uint8_t>(h.src_blend[i]));
+        kb.put_u8(static_cast<uint8_t>(h.dst_blend[i]));
+        kb.put_u8(static_cast<uint8_t>(h.blend_op[i]));
+        kb.put_u8(static_cast<uint8_t>(h.src_alpha[i]));
+        kb.put_u8(static_cast<uint8_t>(h.dst_alpha[i]));
+        kb.put_u8(static_cast<uint8_t>(h.alpha_op[i]));
+    }
+    kb.put_bool(h.stencil_en);
+    kb.put_bool(h.logic_op_en);
+    kb.put_u32(h.logic_op);
+    kb.put_bool(h.line_stipple);
+    kb.put_bool(h.line_smooth);
+    kb.put_bool(h.depth_test_en);
+    kb.put_bool(h.depth_write_en);
+    kb.put_bool(h.depth_bounds_en);
+    kb.put_bool(h.enable_tbuf);
+    kb.put_bool(h.enable_fused_blend);
+    kb.put_u32(h.subgroup_size);
+    kb.put_bool(h.enable_direct_storage);
+    kb.put_bool(h.alpha_to_one);
+    kb.put_bool(h.has_discard_rects);
+    kb.put_bool(h.enable_pstats_bda);
+    kb.put_bool(h.has_adv_blend);
+    kb.put_bool(h.has_wave_a2_m4);
+    kb.put_bool(h.has_vrs);
+}
+
+void hash_spec_info(smrast::common::SmCacheKeyBuilder& kb, const VkSpecializationInfo* spec) {
+    kb.put_bool(spec != nullptr);
+    if (!spec) return;
+    kb.put_u32(spec->mapEntryCount);
+    if (spec->mapEntryCount > 0 && spec->pMapEntries) {
+        for (uint32_t i = 0; i < spec->mapEntryCount; ++i) {
+            kb.put_u32(spec->pMapEntries[i].constantID);
+            kb.put_u32(spec->pMapEntries[i].offset);
+            kb.put_u64(static_cast<uint64_t>(spec->pMapEntries[i].size));
+        }
+    }
+    kb.put_bytes(spec->pData, spec->dataSize);
+}
+
+std::string build_mode_in_key(const char* tag,
+                              const std::vector<uint32_t>& in_spv,
+                              const VkSpecializationInfo* spec,
+                              uint32_t sm_set_idx,
+                              const SmFsCompileHints& hints,
+                              const std::vector<SmDynUboDesc>* dyn_ubos,
+                              bool enable_bindless,
+                              const std::vector<SmBindlessSlot>* pinned_bl_slots,
+                              bool pinned_batched_push,
+                              const SmDynUboDesc* pinned_dyn_ubo) {
+    smrast::common::SmCacheKeyBuilder kb;
+    kb.put_str("smrast-in-spv-v1");
+    kb.put_str(tag ? tag : "");
+    kb.put_str(sm_get_compiler_abi_tag());
+    kb.put_u32_vec(in_spv);
+    hash_spec_info(kb, spec);
+    kb.put_u32(sm_set_idx);
+    hash_fs_hints(kb, hints);
+    kb.put_bool(dyn_ubos != nullptr);
+    if (dyn_ubos) {
+        kb.put_u32(static_cast<uint32_t>(dyn_ubos->size()));
+        for (const auto& d : *dyn_ubos) { kb.put_u32(d.set); kb.put_u32(d.binding); kb.put_u32(d.dyn_slot); }
+    }
+    kb.put_bool(enable_bindless);
+    kb.put_bool(pinned_bl_slots != nullptr);
+    if (pinned_bl_slots) {
+        kb.put_u32(static_cast<uint32_t>(pinned_bl_slots->size()));
+        for (const auto& s : *pinned_bl_slots) {
+            kb.put_u32(static_cast<uint32_t>(s.kind));
+            kb.put_u32(s.set); kb.put_u32(s.binding);
+            kb.put_u32(s.dyn_slot); kb.put_u32(s.slot_idx); kb.put_u32(s.min_bytes);
+        }
+    }
+    kb.put_bool(pinned_batched_push);
+    kb.put_bool(pinned_dyn_ubo != nullptr);
+    if (pinned_dyn_ubo) {
+        kb.put_u32(pinned_dyn_ubo->set);
+        kb.put_u32(pinned_dyn_ubo->binding);
+        kb.put_u32(pinned_dyn_ubo->dyn_slot);
+    }
+    return kb.finish_hex();
+}
+
+bool load_cached_in_spv(const char* tag, const std::string& key_hex, std::vector<uint32_t>& out_spv) {
+    {
+        std::lock_guard<std::mutex> lk(g_in_spv_cache_mtx);
+        auto it = g_in_spv_mem_cache.find(key_hex);
+        if (it != g_in_spv_mem_cache.end()) {
+            out_spv = it->second;
+            return true;
+        }
+    }
+    const auto cache_root = smrast::common::resolve_cache_root(sm_config().shader_cache_dir);
+    const std::string path = smrast::common::make_spv_cache_path(cache_root.dir, sm_get_compiler_abi_tag(), tag, key_hex);
+    std::vector<uint8_t> raw;
+    if (smrast::common::read_file_bounded(path, 64u * 1024u * 1024u, raw) &&
+        raw.size() >= 20u && (raw.size() & 3u) == 0u) {
+        uint32_t magic = 0u;
+        memcpy(&magic, raw.data(), 4u);
+        if (magic == 0x07230203u) {
+            out_spv.resize(raw.size() / 4u);
+            memcpy(out_spv.data(), raw.data(), raw.size());
+            std::lock_guard<std::mutex> lk(g_in_spv_cache_mtx);
+            g_in_spv_mem_cache[key_hex] = out_spv;
+            return true;
+        }
+    }
+    return false;
+}
+
+void store_cached_in_spv(const char* tag, const std::string& key_hex, const std::vector<uint32_t>& spv) {
+    if (spv.size() < 5u || spv[0] != 0x07230203u) return;
+    {
+        std::lock_guard<std::mutex> lk(g_in_spv_cache_mtx);
+        g_in_spv_mem_cache[key_hex] = spv;
+    }
+    const auto cache_root = smrast::common::resolve_cache_root(sm_config().shader_cache_dir);
+    const std::string path = smrast::common::make_spv_cache_path(cache_root.dir, sm_get_compiler_abi_tag(), tag, key_hex);
+    smrast::common::write_file_atomic(path, spv.data(), spv.size() * sizeof(uint32_t));
+}
+
+bool sm_lower_mode4_cached(const std::vector<uint32_t>& in_spv,
+                           const VkSpecializationInfo* spec,
+                           uint32_t sm_set_idx,
+                           const SmFsCompileHints& hints,
+                           std::vector<uint32_t>& out_comp_spv,
+                           std::string& err,
+                           const std::vector<SmDynUboDesc>* dyn_ubos,
+                           bool enable_bindless,
+                           const std::vector<SmBindlessSlot>* pinned_bl_slots,
+                           bool pinned_batched_push,
+                           const SmDynUboDesc* pinned_dyn_ubo) {
+    const std::string kh = build_mode_in_key("m4in", in_spv, spec, sm_set_idx, hints, dyn_ubos,
+                                             enable_bindless, pinned_bl_slots, pinned_batched_push, pinned_dyn_ubo);
+    if (load_cached_in_spv("m4in", kh, out_comp_spv)) return true;
+    if (!sm_lower_fragment_spirv_mode4(in_spv, spec, sm_set_idx, hints, out_comp_spv, err,
+                                       dyn_ubos, enable_bindless, pinned_bl_slots,
+                                       pinned_batched_push, pinned_dyn_ubo)) {
+        return false;
+    }
+    store_cached_in_spv("m4in", kh, out_comp_spv);
+    return true;
+}
+
+bool sm_lower_mode5_cached(const std::vector<uint32_t>& in_spv,
+                           const VkSpecializationInfo* spec,
+                           uint32_t sm_set_idx,
+                           const SmFsCompileHints& hints,
+                           std::vector<uint32_t>& out_comp_spv,
+                           std::string& err,
+                           const std::vector<SmDynUboDesc>* dyn_ubos,
+                           bool enable_bindless,
+                           const std::vector<SmBindlessSlot>* pinned_bl_slots,
+                           bool pinned_batched_push,
+                           const SmDynUboDesc* pinned_dyn_ubo) {
+    const std::string kh = build_mode_in_key("m5in", in_spv, spec, sm_set_idx, hints, dyn_ubos,
+                                             enable_bindless, pinned_bl_slots, pinned_batched_push, pinned_dyn_ubo);
+    if (load_cached_in_spv("m5in", kh, out_comp_spv)) return true;
+    if (!sm_lower_fragment_spirv_mode5(in_spv, spec, sm_set_idx, hints, out_comp_spv, err,
+                                       dyn_ubos, enable_bindless, pinned_bl_slots,
+                                       pinned_batched_push, pinned_dyn_ubo)) {
+        return false;
+    }
+    store_cached_in_spv("m5in", kh, out_comp_spv);
+    return true;
+}
+
+bool sm_lower_vsfs_quad_cached(const std::vector<uint32_t>& vs_spv,
+                               const std::vector<uint32_t>& fs_spv,
+                               const SmVertexInputState& vtx_in,
+                               uint32_t sm_set_idx,
+                               const SmFsCompileHints& hints,
+                               std::vector<uint32_t>& out_comp_spv,
+                               std::string& err,
+                               SmFusedVsQuadMeta* out_meta,
+                               bool enable_direct_storage) {
+    smrast::common::SmCacheKeyBuilder kb;
+    kb.put_str("smrast-vsfs-in-v1");
+    kb.put_str(sm_get_compiler_abi_tag());
+    kb.put_u32_vec(vs_spv);
+    kb.put_u32_vec(fs_spv);
+    kb.put_u32(static_cast<uint32_t>(vtx_in.bindings.size()));
+    for (const auto& b : vtx_in.bindings) {
+        kb.put_u32(b.binding); kb.put_u32(b.stride); kb.put_u32(static_cast<uint32_t>(b.inputRate));
+    }
+    kb.put_u32(static_cast<uint32_t>(vtx_in.attrs.size()));
+    for (const auto& a : vtx_in.attrs) {
+        kb.put_u32(a.location); kb.put_u32(a.binding); kb.put_u32(static_cast<uint32_t>(a.format)); kb.put_u32(a.offset);
+    }
+    for (uint32_t i = 0; i < SM_MAX_VTX_BINDINGS; ++i) kb.put_u32(vtx_in.divisors[i]);
+    kb.put_u32(sm_set_idx);
+    hash_fs_hints(kb, hints);
+    kb.put_bool(enable_direct_storage);
+    const std::string kh = kb.finish_hex();
+
+    {
+        std::lock_guard<std::mutex> lk(g_in_spv_cache_mtx);
+        auto it = g_vsfs_in_mem_cache.find(kh);
+        if (it != g_vsfs_in_mem_cache.end()) {
+            out_comp_spv = it->second.spv;
+            if (out_meta) *out_meta = it->second.meta;
+            return true;
+        }
+    }
+    static constexpr uint32_t kVsfsBlobMagic = 0x534D5651u; // "SMVQ"
+    const auto cache_root = smrast::common::resolve_cache_root(sm_config().shader_cache_dir);
+    const std::string path = smrast::common::make_spv_cache_path(cache_root.dir, sm_get_compiler_abi_tag(), "vsfsin", kh);
+    std::vector<uint8_t> raw;
+    if (smrast::common::read_file_bounded(path, 64u * 1024u * 1024u, raw) &&
+        raw.size() >= 9u * 4u + 20u && (raw.size() & 3u) == 0u) {
+        uint32_t hdr[7] = {};
+        memcpy(hdr, raw.data(), sizeof(hdr));
+        uint32_t spv_magic = 0u;
+        memcpy(&spv_magic, raw.data() + sizeof(hdr), 4u);
+        if (hdr[0] == kVsfsBlobMagic && hdr[1] <= 2u && spv_magic == 0x07230203u) {
+            SmFusedVsQuadMeta m{};
+            m.vb_count = static_cast<uint8_t>(hdr[1]);
+            m.vb_binds[0] = static_cast<uint8_t>(hdr[2]);
+            m.vb_binds[1] = static_cast<uint8_t>(hdr[3]);
+            m.vb_min_elem_bytes[0] = hdr[4];
+            m.vb_min_elem_bytes[1] = hdr[5];
+            m.stride_vec4 = hdr[6];
+            const size_t spv_bytes = raw.size() - sizeof(hdr);
+            out_comp_spv.resize(spv_bytes / 4u);
+            memcpy(out_comp_spv.data(), raw.data() + sizeof(hdr), spv_bytes);
+            if (out_meta) *out_meta = m;
+            std::lock_guard<std::mutex> lk(g_in_spv_cache_mtx);
+            g_vsfs_in_mem_cache[kh] = VsfsInCacheEntry{m, out_comp_spv};
+            return true;
+        }
+    }
+
+    SmFusedVsQuadMeta m{};
+    if (!sm_lower_fused_vsfs_quad_spirv(vs_spv, fs_spv, vtx_in, sm_set_idx, hints, out_comp_spv, err, &m, enable_direct_storage)) {
+        return false;
+    }
+    if (out_meta) *out_meta = m;
+    if (out_comp_spv.size() >= 5u && out_comp_spv[0] == 0x07230203u) {
+        {
+            std::lock_guard<std::mutex> lk(g_in_spv_cache_mtx);
+            g_vsfs_in_mem_cache[kh] = VsfsInCacheEntry{m, out_comp_spv};
+        }
+        std::vector<uint32_t> blob;
+        blob.reserve(7u + out_comp_spv.size());
+        blob.push_back(kVsfsBlobMagic);
+        blob.push_back(m.vb_count);
+        blob.push_back(m.vb_binds[0]);
+        blob.push_back(m.vb_binds[1]);
+        blob.push_back(m.vb_min_elem_bytes[0]);
+        blob.push_back(m.vb_min_elem_bytes[1]);
+        blob.push_back(m.stride_vec4);
+        blob.insert(blob.end(), out_comp_spv.begin(), out_comp_spv.end());
+        smrast::common::write_file_atomic(path, blob.data(), blob.size() * sizeof(uint32_t));
+    }
+    return true;
+}
+} // anonymous namespace
+
 VkPipeline sm_get_fs_m4_pipe(SmDevice* dev, SmPipeline* sp, uint32_t var_mask, bool allow_async_fallback, bool force_nobind, bool force_wave_a2) {
     if (!sp) return VK_NULL_HANDLE;
     if (sp->fs_comp_mod == VK_NULL_HANDLE) return sp->fs_comp_pipe;
@@ -1029,7 +1302,7 @@ VkPipeline sm_get_fs_m4_pipe(SmDevice* dev, SmPipeline* sp, uint32_t var_mask, b
             a2_hints.has_vrs = true;
             if (use_nobind_m4) a2_hints.enable_tbuf = false;
             const bool use_bl = (!use_nobind_m4 && sp->fs_bindless_ok);
-            if (!sm_lower_fragment_spirv_mode4(sp->fs_orig_spv, sp->fs_spec_copy.ptr(),
+            if (!sm_lower_mode4_cached(sp->fs_orig_spv, sp->fs_spec_copy.ptr(),
                                                sp->layout->sm_set_index, a2_hints,
                                                md_spv, md_err, &sp->pipe_dyn_ubos_copy,
                                                use_bl, use_bl ? &sp->fs_bindless_slots : nullptr,
@@ -1066,7 +1339,7 @@ VkPipeline sm_get_fs_m4_pipe(SmDevice* dev, SmPipeline* sp, uint32_t var_mask, b
             std::string md_err;
             auto nb_hints = sp->fs_hints_copy;
             nb_hints.enable_tbuf = false;
-            if (!sm_lower_fragment_spirv_mode4(sp->fs_orig_spv, sp->fs_spec_copy.ptr(),
+            if (!sm_lower_mode4_cached(sp->fs_orig_spv, sp->fs_spec_copy.ptr(),
                                                sp->layout->sm_set_index, nb_hints,
                                                md_spv, md_err, &sp->pipe_dyn_ubos_copy,
                                                false, nullptr,
@@ -1099,7 +1372,7 @@ VkPipeline sm_get_fs_m4_pipe(SmDevice* dev, SmPipeline* sp, uint32_t var_mask, b
         SmDynUboDesc pinned_du{sp->fs_dyn_ubo_set, sp->fs_dyn_ubo_binding, sp->fs_batched_dyn_ubo_ok ? sp->fs_dyn_ubo_slot : 0xFFFFFFFFu};
         std::vector<uint32_t> md_spv;
         std::string md_err;
-        if (!sm_lower_fragment_spirv_mode4(sp->fs_orig_spv, sp->fs_spec_copy.ptr(),
+        if (!sm_lower_mode4_cached(sp->fs_orig_spv, sp->fs_spec_copy.ptr(),
                                            sp->layout->sm_set_index, sp->fs_hints_copy,
                                            md_spv, md_err, &sp->pipe_dyn_ubos_copy,
                                            sp->fs_bindless_ok,
@@ -1218,7 +1491,7 @@ VkPipeline sm_get_fs_mode_pipe(SmDevice* dev, SmPipeline* sp, uint32_t mode, boo
         SmDynUboDesc pinned_du{sp->fs_dyn_ubo_set, sp->fs_dyn_ubo_binding, sp->fs_batched_dyn_ubo_ok ? sp->fs_dyn_ubo_slot : 0xFFFFFFFFu};
         std::vector<uint32_t> md_spv;
         std::string md_err;
-        if (!sm_lower_fragment_spirv_mode5(sp->fs_orig_spv, sp->fs_spec_copy.ptr(),
+        if (!sm_lower_mode5_cached(sp->fs_orig_spv, sp->fs_spec_copy.ptr(),
                                            sp->layout->sm_set_index, sp->fs_hints_copy,
                                            md_spv, md_err, &sp->pipe_dyn_ubos_copy,
                                            sp->fs_bindless_ok,
@@ -1394,7 +1667,7 @@ VkPipeline sm_get_vsfs_quad_pipe(SmDevice* dev, SmPipeline* sp, bool allow_async
     std::vector<uint32_t> comp_spv;
     std::string err;
     SmFusedVsQuadMeta fmeta{};
-    if (!sm_lower_fused_vsfs_quad_spirv(sp->vs_orig_spv, sp->fs_orig_spv, sp->vtx_input,
+    if (!sm_lower_vsfs_quad_cached(sp->vs_orig_spv, sp->fs_orig_spv, sp->vtx_input,
                                         sp->layout->sm_set_index, sp->fs_hints_copy,
                                         comp_spv, err, &fmeta, dev->has_storage_write_no_fmt)) {
         return reject();
