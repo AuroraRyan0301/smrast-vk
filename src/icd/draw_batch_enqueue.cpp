@@ -762,6 +762,9 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
         const uint32_t b_num_tiles = tx * ty;
         const uint32_t b_max_mats = (b_num_tiles > 0u && S.cap_active_tiles > b_num_tiles)
                                     ? std::min<uint32_t>(SM_NANITE_MAX_MATS, (S.cap_active_tiles / b_num_tiles) - 1u) : 0u;
+        const uint32_t b_max_m4_mats = (b_num_tiles > 0u && S.cap_active_tiles >= b_num_tiles &&
+                                        (extra_t_base + 390000u <= 0x00FFFFFFu))
+                                       ? SM_NANITE_MAX_MATS : b_max_mats;
         static const bool kEnableNaniteIndBlend = (false);
         const bool m4_blend_pool_ok = (dev->has_bda && S.tile_count_bda != 0ULL && S.tile_bins_bda != 0ULL &&
                                        (pipe->fs_fused_blend_ok || pipe->fs_fused_depth_ok) &&
@@ -772,7 +775,8 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
                              (!eff_stest || !stn_writes || m4_blend_pool_ok) &&
                              (!(!is_indirect && total_tris >= 512u) || m4_blend_pool_ok) &&
                              (kEnableNaniteIndBlend || !(eff_dtest && (is_indirect || total_tris >= 32u)) || dw_m4_blend_ok || (m4_blend_pool_ok && !eff_dwrite)) &&
-                             pipe->fs_comp_pipe != VK_NULL_HANDLE && !dev->rast.hiz_update_ds.empty() && b_max_mats >= 2u;
+                             pipe->fs_comp_pipe != VK_NULL_HANDLE && !dev->rast.hiz_update_ds.empty() &&
+                             (m4_blend_pool_ok ? b_max_m4_mats : b_max_mats) >= 2u;
         uint32_t ro_rt_mask = 0u;
         uint32_t ro_wm_sig = 0u;
         for (uint32_t r = 0; r < num_col && r < 8u; ++r) {
@@ -804,7 +808,7 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
                                    !any_blend && !batchable_blend && !eff_dwrite &&
                                    (pipe->fs_has_discard || eff_stest) &&
                                    !eff_no_fs && !pipe->logic_op_enable && m4_blend_pool_ok &&
-                                   pipe->fs_comp_pipe != VK_NULL_HANDLE && !dev->rast.hiz_update_ds.empty() && b_max_mats >= 2u;
+                                   pipe->fs_comp_pipe != VK_NULL_HANDLE && !dev->rast.hiz_update_ds.empty() && b_max_m4_mats >= 2u;
         bool ro_dop_ok = (!eff_dtest || dep_img == nullptr || depth_ordered_op ||
                           eff_dop == VK_COMPARE_OP_ALWAYS || eff_dop == VK_COMPARE_OP_EQUAL);
         bool ro_painter_pool_ok = kEnableRoPainter && kEnableNaniteBlend && !scb->layered_stack_in_draw && pass_msaa == 1u && pers_mega && !any_blend && !batchable_blend &&
@@ -893,7 +897,7 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
             // Only ro_painter / ro_m5 (single highest-tid winner per pixel) require matching RT/write-mask signatures!
             const bool use_m4_pool = blend_pool_ok || ro_m4_pool_ok;
             const bool m4_hetero_ok = use_m4_pool && m4_blend_pool_ok;
-            const uint32_t eff_b_max_mats = ro_m5_pool_ok ? b_max_m5_mats : b_max_mats;
+            const uint32_t eff_b_max_mats = ro_m5_pool_ok ? b_max_m5_mats : ((use_m4_pool && m4_blend_pool_ok) ? b_max_m4_mats : b_max_mats);
             bmix((uint64_t)use_m4_pool |
                  ((uint64_t)ro_m5_pool_ok << 6) |
                  ((uint64_t)m4_hetero_ok << 3) |

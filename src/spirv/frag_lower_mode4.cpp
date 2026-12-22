@@ -7,7 +7,8 @@ bool FragLowerCtx::emit_mode4() {
         // Wave 3C-3: Lean-VGPR Mode 4 + Tile-Entry Read-Only Early Stencil Early-Out + Already-Sorted Fast Path + Quad-Batch SIMT!
         ss << "    {\n";
         ss << "        bool fb_yslice = (gl_NumWorkGroups.y > 1u);\n";
-        ss << "        uint sm_tile_id = (fb_yslice || (sm_fs.extra_cfg2 & 65536u) != 0u) ? gl_WorkGroupID.x : sm_active_tiles[sm_fs.peel_in_base + gl_WorkGroupID.x];\n";
+        ss << "        uint _m4_ab = (sm_fs.peel_in_base == 0xFFFFFFFFu) ? sm_disp_cmds[5120u + (sm_fs.mat_filter_id & 0x7Fu) * 4u + 3u] : sm_fs.peel_in_base;\n";
+        ss << "        uint sm_tile_id = (fb_yslice || (sm_fs.extra_cfg2 & 65536u) != 0u) ? gl_WorkGroupID.x : sm_active_tiles[_m4_ab + gl_WorkGroupID.x];\n";
         ss << "        uint fb_sub = tid >> 5u;\n";
         ss << "        uint fb_wq  = (tid >> 2u) & 7u;\n";
         ss << "        uvec2 p;\n";
