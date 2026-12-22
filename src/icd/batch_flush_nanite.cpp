@@ -1,5 +1,6 @@
 // batch_flush_nanite.cpp — Nanite multi-FS material binding and flush
 #include "batch_local.h"
+#include <future>
 
 static void sm_nanite_bind_fs_mat(SmDevice* dev, VkCommandBuffer target_cb, const SmDrawBatch& Bm,
                                   uint32_t fs_ubo_slot,
@@ -193,6 +194,10 @@ void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmDrawBatc
         const uint32_t R = (uint32_t)run_mat.size();
         if (R >= 1u && R <= 64u && (num_tiles <= S.cap_active_tiles)) {
             use_m4_runs = true;
+            struct M4Need { SmPipeline* fp; uint32_t vm; };
+            std::vector<M4Need> m4_needs;
+            m4_needs.reserve(M);
+            std::vector<M4Need> m4_missing;
             for (uint32_t m = 0; m < M; ++m) {
                 const auto& Bm = *mats[m];
                 auto* fp = Bm.fs_owner_pipe;
@@ -204,8 +209,36 @@ void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmDrawBatc
                                                       ((Bm.fine_rflags & SM_RFLAG_DEPTH_BOUNDS_EN) != 0u) || ((Bm.fs_ubo_cpu.extra_cfg & 512u) != 0u),
                                                       Bm.dep_img != nullptr, Bm.fs_ubo_cpu.extra_cfg,
                                                       (Bm.fs_ubo_cpu.extra_cfg2 & 256u) != 0u);
-                VkPipeline m4p = sm_get_fs_m4_pipe(dev, fp, nm_vm, false);
-                if (m4p == VK_NULL_HANDLE || m4p == fp->fs_comp_pipe) { use_m4_runs = false; break; }
+                m4_needs.push_back({fp, nm_vm});
+                if (__atomic_load_n(&fp->fs_m4_vars[nm_vm & 63u], __ATOMIC_ACQUIRE) == VK_NULL_HANDLE) {
+                    bool dup = false;
+                    for (const auto& ex : m4_missing) {
+                        if (ex.fp == fp && ex.vm == nm_vm) { dup = true; break; }
+                    }
+                    if (!dup) m4_missing.push_back({fp, nm_vm});
+                }
+            }
+            if (use_m4_runs && m4_missing.size() >= 2u && !sm_config().no_async_compile) {
+                const size_t n_par = std::min<size_t>(m4_missing.size(), 8u);
+                std::atomic<size_t> next_idx{0u};
+                std::vector<std::future<void>> futs;
+                futs.reserve(n_par);
+                for (size_t t = 0; t < n_par; ++t) {
+                    futs.emplace_back(std::async(std::launch::async, [dev, &m4_missing, &next_idx]() {
+                        for (;;) {
+                            const size_t i = next_idx.fetch_add(1u, std::memory_order_relaxed);
+                            if (i >= m4_missing.size()) break;
+                            sm_get_fs_m4_pipe(dev, m4_missing[i].fp, m4_missing[i].vm, false);
+                        }
+                    }));
+                }
+                for (auto& f : futs) f.get();
+            }
+            if (use_m4_runs) {
+                for (const auto& need : m4_needs) {
+                    VkPipeline m4p = sm_get_fs_m4_pipe(dev, need.fp, need.vm, false);
+                    if (m4p == VK_NULL_HANDLE || m4p == need.fp->fs_comp_pipe) { use_m4_runs = false; break; }
+                }
             }
         }
     }

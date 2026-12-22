@@ -432,9 +432,9 @@ void sm_load_internal_pipe_cache(SmDevice* dev) {
         pci.initialDataSize = 0;
         pci.pInitialData = nullptr;
         dev->fn.CreatePipelineCache(dev->real_dev, &pci, nullptr, &dev->internal_pipe_cache);
-        dev->pcache_last_saved_sz = 0;
+        dev->pcache_last_saved_sz.store(0u, std::memory_order_relaxed);
     } else {
-        dev->pcache_last_saved_sz = init_data.size();
+        dev->pcache_last_saved_sz.store(init_data.size(), std::memory_order_relaxed);
         if (loaded) {
             dev->pcache_state.record_stat(init_st);
             dev->pcache_state.last_fp = smrast::common::fingerprint_blob(init_data.data(), init_data.size());
@@ -490,14 +490,15 @@ void sm_save_internal_pipe_cache(SmDevice* dev, bool try_lock_only) {
     // query only the cache size (~1 us) instead of copying & fsyncing a 300+ MiB cache every time
     // warm pipelines hit an unchanged VkPipelineCache. Final DestroyDevice/atexit flush (try_lock_only=false)
     // always performs the full atomic merge + save.
-    if (dev->pcache_last_saved_sz > 0u && dev->pcache_state.has_stat) {
+    const size_t prev_saved_sz = dev->pcache_last_saved_sz.load(std::memory_order_relaxed);
+    if (prev_saved_sz > 0u && dev->pcache_state.has_stat) {
         size_t cur_sz = 0u;
         VkResult qres = VK_ERROR_UNKNOWN;
         {
             std::unique_lock<std::shared_mutex> wlk(dev->internal_pcache_rw_mtx);
             qres = dev->fn.GetPipelineCacheData(dev->real_dev, dev->internal_pipe_cache, &cur_sz, nullptr);
         }
-        if (qres == VK_SUCCESS && cur_sz == dev->pcache_last_saved_sz) {
+        if (qres == VK_SUCCESS && cur_sz == prev_saved_sz) {
             struct stat cur_st{};
             if (stat(pcache_path.c_str(), &cur_st) == 0 && dev->pcache_state.matches_stat(cur_st)) {
                 const uint64_t now_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -543,7 +544,7 @@ void sm_save_internal_pipe_cache(SmDevice* dev, bool try_lock_only) {
         dev->pcache_saved_cnt.store(cur_dirty, std::memory_order_relaxed);
         dev->pcache_last_save_ns.store(now_ns, std::memory_order_relaxed);
     } else if (res.saved || res.unchanged) {
-        if (res.saved) dev->pcache_last_saved_sz = res.bytes_written;
+        if (res.saved) dev->pcache_last_saved_sz.store(res.bytes_written, std::memory_order_relaxed);
         dev->pcache_saved_cnt.store(cur_dirty, std::memory_order_relaxed);
         dev->pcache_last_save_ns.store(now_ns, std::memory_order_relaxed);
     }
@@ -560,7 +561,7 @@ void sm_note_pcache_dirty(SmDevice* dev) {
     });
     if (dev->internal_pipe_cache == VK_NULL_HANDLE || g_sm_process_exiting.load(std::memory_order_acquire)) return;
     const uint32_t sv = dev->pcache_saved_cnt.load(std::memory_order_relaxed);
-    const uint32_t step = (dev->pcache_last_saved_sz >= (64ull << 20)) ? 256u : 64u;
+    const uint32_t step = (dev->pcache_last_saved_sz.load(std::memory_order_relaxed) >= (64ull << 20)) ? 256u : 64u;
     bool due = (d >= sv + step);
     if (!due && d > sv) {
         const uint64_t now_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -568,7 +569,7 @@ void sm_note_pcache_dirty(SmDevice* dev) {
         const uint64_t prev_ns = dev->pcache_last_save_ns.load(std::memory_order_relaxed);
         due = (now_ns >= prev_ns + 30000000000ull);
     }
-    if (due) sm_save_internal_pipe_cache(dev, /*try_lock_only=*/true);
+    if (due && dev->async_workers.empty()) sm_save_internal_pipe_cache(dev, /*try_lock_only=*/true);
 }
 
 
@@ -748,7 +749,7 @@ void sm_start_async_compiler(SmDevice* dev) {
                         std::lock_guard<std::mutex> qlk(dev->async_mtx);
                         q_empty = dev->async_q.empty();
                     }
-                    const bool big_pcache = (dev->pcache_last_saved_sz >= (32ull << 20));
+                    const bool big_pcache = (dev->pcache_last_saved_sz.load(std::memory_order_relaxed) >= (32ull << 20));
                     const uint32_t save_step = big_pcache ? 256u : 128u;
                     bool save_due = (d >= s + save_step);
                     if (!save_due && q_empty && d > s) {
@@ -1190,6 +1191,7 @@ bool sm_lower_vsfs_quad_cached(const std::vector<uint32_t>& vs_spv,
                                std::string& err,
                                SmFusedVsQuadMeta* out_meta,
                                bool enable_direct_storage) {
+    if (!sm_spirv_vs_fused_quad_safe(vs_spv)) return false;
     smrast::common::SmCacheKeyBuilder kb;
     kb.put_str("smrast-vsfs-in-v1");
     kb.put_str(sm_get_compiler_abi_tag());
