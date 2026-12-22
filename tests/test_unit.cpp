@@ -8628,3 +8628,98 @@ TEST_CASE("replay zstd_pool: scan_stream_pool_refs start_off=16 and scan_cb_blob
     REQUIRE(bound_pipes.size() == 1u);
     CHECK(bound_pipes[0] == 0xCAFEBABE0001ull);
 }
+
+TEST_CASE("trace_opt: SmWriteCoalescer generation-tagged invalidate_all wraparound and XOR safety") {
+    SmWriteCoalescer coal(64u);
+    coal.set_adaptive_xor(true);
+    const uint64_t mid = 0xAA01ull;
+    coal.on_alloc_mem(mid, 4096u);
+
+    // Exercise 265 consecutive write -> flush -> invalidate_all_gpu_writes cycles (crosses 8-bit valid_tag=255 wraparound!)
+    std::vector<uint8_t> blk(256u, 0x5Au);
+    SmUploadBatch batch;
+    for (int cyc = 0; cyc < 265; ++cyc) {
+        // After invalidate_all_gpu_writes, re-writing the EXACT same byte value 0x5A MUST still be emitted
+        // (never dropped as a false no-op!) and MUST NOT use XOR (unknown GPU bytes).
+        coal.record_write(mid, 0u, blk.data(), blk.size(), false);
+        REQUIRE(coal.flush_epoch(0x1u, batch));
+        CHECK((batch.flags & SMCL_UPLOAD_FLAG_XOR) == 0u);
+        REQUIRE(batch.groups.size() == 1u);
+        CHECK(batch.groups[0].mem_id == mid);
+        CHECK(batch.payload.size() == blk.size());
+
+        // Immediately writing the same bytes AGAIN without GPU invalidation MUST cancel out (100% no-op).
+        coal.record_write(mid, 0u, blk.data(), blk.size(), false);
+        CHECK_FALSE(coal.flush_epoch(0x1u, batch));
+
+        // Repeated invalidate_all_gpu_writes calls must stay idempotent and O(1) when clean.
+        coal.invalidate_all_gpu_writes(mid);
+        coal.invalidate_all_gpu_writes(mid);
+    }
+
+    // Partial invalidate_gpu_write + apply_external_committed_write interoperability after wraparound
+    std::vector<uint8_t> ext(256u, 0x33u);
+    coal.apply_external_committed_write(mid, 0u, ext.data(), ext.size());
+    coal.record_write(mid, 0u, ext.data(), ext.size(), false);
+    CHECK_FALSE(coal.flush_epoch(0x1u, batch));
+
+    coal.invalidate_gpu_write(mid, 64u, 32u);
+    coal.record_write(mid, 64u, ext.data() + 64u, 32u, false);
+    REQUIRE(coal.flush_epoch(0x1u, batch));
+    CHECK((batch.flags & SMCL_UPLOAD_FLAG_XOR) == 0u);
+    CHECK(batch.payload.size() == 32u);
+}
+
+TEST_CASE("replay zstd_pool: skip_smcl_op_payload handles all sync/upload/hint ops and fails closed") {
+    using namespace smrast::replay;
+    auto push_u8 = [](std::vector<uint8_t>& v, uint8_t x) { v.push_back(x); };
+    auto push_u32 = [](std::vector<uint8_t>& v, uint32_t x) {
+        size_t o = v.size(); v.resize(o + 4u); std::memcpy(v.data() + o, &x, 4u);
+    };
+    auto push_u64 = [](std::vector<uint8_t>& v, uint64_t x) {
+        size_t o = v.size(); v.resize(o + 8u); std::memcpy(v.data() + o, &x, 8u);
+    };
+
+    std::vector<uint8_t> stream;
+    // 1. ACQUIRE_SYNC (32B payload)
+    push_u8(stream, SMCL_OP_ACQUIRE_SYNC);
+    stream.insert(stream.end(), 32u, 0x11u);
+    // 2. PRESENT_SYNC (24B + wc=2 * 8B)
+    push_u8(stream, SMCL_OP_PRESENT_SYNC);
+    stream.insert(stream.end(), 24u, 0x22u);
+    push_u32(stream, 2u);
+    push_u64(stream, 0x101ull); push_u64(stream, 0x102ull);
+    // 3. SUBMIT_MQ_V2 (18B + wc=1*25B + cc=1*20B + sc=1*25B)
+    push_u8(stream, SMCL_OP_SUBMIT_MQ_V2);
+    stream.insert(stream.end(), 18u, 0x33u);
+    push_u32(stream, 1u); stream.insert(stream.end(), 25u, 0x34u);
+    push_u32(stream, 1u); stream.insert(stream.end(), 20u, 0x35u);
+    push_u32(stream, 1u); stream.insert(stream.end(), 25u, 0x36u);
+    // 4. UPLOAD_BATCH (3B + mcnt=1 + tpay=16 + (mid 8B + scnt=2 * 12B) + 16B)
+    push_u8(stream, SMCL_OP_UPLOAD_BATCH);
+    stream.insert(stream.end(), 3u, 0x44u);
+    push_u32(stream, 1u); push_u32(stream, 16u);
+    push_u64(stream, 0x999ull); push_u32(stream, 2u);
+    stream.insert(stream.end(), 24u, 0x45u);
+    stream.insert(stream.end(), 16u, 0x46u);
+    // 5. FRAME_PIPELINE_HINT (8B)
+    push_u8(stream, SMCL_OP_FRAME_PIPELINE_HINT);
+    stream.insert(stream.end(), 8u, 0x55u);
+
+    size_t off = 0u;
+    int ops = 0;
+    while (off < stream.size()) {
+        uint8_t op = stream[off++];
+        REQUIRE(skip_smcl_op_payload(op, stream.data(), stream.size(), off));
+        ops++;
+    }
+    CHECK(ops == 5);
+    CHECK(off == stream.size());
+
+    // Fail-closed on unknown opcode and truncated payload
+    size_t bad_off = 0u;
+    CHECK_FALSE(skip_smcl_op_payload(0xFEu, stream.data(), stream.size(), bad_off));
+    std::vector<uint8_t> trunc(10u, 0u);
+    size_t trunc_off = 0u;
+    CHECK_FALSE(skip_smcl_op_payload(SMCL_OP_ACQUIRE_SYNC, trunc.data(), trunc.size(), trunc_off));
+}
