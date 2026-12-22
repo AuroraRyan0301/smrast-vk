@@ -434,7 +434,8 @@ struct GlobalPrescan {
                     }
                     case SMCL_OP_CREATE_COMP_PIPE: {
                         uint64_t pid = c.u64(); (void)c.u64(); uint64_t mid = c.u64();
-                        if (mid) pipe_to_mods[pid].push_back(mid);
+                        auto& mv = pipe_to_mods[pid];
+                        if (mid) mv.push_back(mid);
                         c.skip_str(); skip_stage_extras(c);
                         break;
                     }
@@ -663,6 +664,12 @@ struct GlobalPrescan {
                 if (frame_can_pingpong[idx]) can_pp_cnt++;
             }
             printf("[smrast_trace_compile]   eligible ping-pong frames: %zu/%zu\n", can_pp_cnt, frame_files.size());
+            if (can_pp_cnt == 0u && !pingpong_remap.empty()) {
+                printf("[smrast_trace_compile]   0 eligible ping-pong frames -> skipping %zu unused Bank-1 DS clones\n",
+                       pingpong_remap.size());
+                pingpong_ds_ids.clear();
+                pingpong_remap.clear();
+            }
         }
         double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         printf("[smrast_trace_compile] Prescan done in %.1fs: unique_cbs=%zu, live_pipes=%zu/%zu, live_mods=%zu, pingpong_ds=%zu\n",
@@ -2264,7 +2271,9 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
             full_out.reserve(28 + 9 + body_out.size());
             append_u64(full_out, magic); append_u64(full_out, fid);
             append_u32(full_out, is_gop); append_u32(full_out, r1); append_u32(full_out, r2);
-            sm_encode_pipeline_hint(hint, full_out);
+            if (st.pingpong_active) {
+                sm_encode_pipeline_hint(hint, full_out);
+            }
             append_raw(full_out, body_out.data(), body_out.size());
 
             out_stats.dst_raw_bytes += full_out.size();
