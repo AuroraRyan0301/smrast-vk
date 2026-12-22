@@ -709,38 +709,84 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
     }
     case SMCL_OP_BUF_DELTA:
     case SMCL_OP_BUF_DELTA_XOR: {
+        // Universal burst coalescing for consecutive BUF_DELTA / BUF_DELTA_XOR opcodes:
+        // applies every delta in exact stream order to mem_shadows, caches per-mid lookups,
+        // merges contiguous/overlapping spans (never bridging untouched gaps), and packs into
+        // contiguous staging-ring slices instead of 256B-aligned per-delta copies.
         auto mt0 = std::chrono::steady_clock::now();
         const double mpw0 = prof_wait_ms;
-        uint64_t mid = c.u64(), off = c.u64();
-        uint32_t slen = c.u32();
-        const uint8_t* ptr = c.bytes(slen);
-        auto pit = mapped_ptrs.find(mid);
-        if (ptr && pit != mapped_ptrs.end() && off + slen <= mem_sizes[mid]) {
-            auto& sh = mem_shadows[mid];
-            if (sh.size() < off + slen) sh.resize((size_t)(off + slen), 0u);
-            uint8_t* sp = sh.data() + off;
-            if (op == SMCL_OP_BUF_DELTA_XOR) {
-                stat_xor_ops++;
-                uint32_t k = 0;
-                for (; k + 8 <= slen; k += 8) {
-                    uint64_t a, b;
-                    std::memcpy(&a, sp + k, 8);
-                    std::memcpy(&b, ptr + k, 8);
-                    a ^= b;
-                    std::memcpy(sp + k, &a, 8);
-                }
-                for (; k < slen; ++k) sp[k] ^= ptr[k];
-            } else {
-                std::memcpy(sp, ptr, slen);
+        scratch_burst_spans.clear();
+        uint64_t last_mid = UINT64_MAX;
+        bool last_valid = false;
+        uint64_t last_msz = 0ull;
+        std::vector<uint8_t>* last_sh = nullptr;
+        uint8_t cur_op = op;
+        for (;;) {
+            uint64_t mid = c.u64(), off = c.u64();
+            uint32_t slen = c.u32();
+            const uint8_t* ptr = c.bytes(slen);
+            if (!c.ok) break;
+            if (mid != last_mid) {
+                last_mid = mid;
+                auto pit = mapped_ptrs.find(mid);
+                auto mit = mem_sizes.find(mid);
+                last_valid = (pit != mapped_ptrs.end() && mit != mem_sizes.end());
+                last_msz = last_valid ? mit->second : 0ull;
+                last_sh = last_valid ? &mem_shadows[mid] : nullptr;
             }
-            apply_host_mem_write(mid, off, sp, slen);
-        } else {
-            stat_mem_write_miss++;
-            if (stat_mem_write_miss <= 20)
-                fprintf(stderr, "[replay] WARN: mem_wmiss(DELTA) fid=%llu mid=0x%llx off=%llu slen=%u mapped=%d msz=%llu\n",
-                        (unsigned long long)fid, (unsigned long long)mid, (unsigned long long)off, slen,
-                        (int)(pit != mapped_ptrs.end()), (unsigned long long)(mem_sizes.count(mid) ? mem_sizes[mid] : 0ull));
+            if (ptr && last_valid && off <= last_msz && (uint64_t)slen <= last_msz - off) {
+                if (slen > 0u) {
+                    const size_t need = (size_t)(off + slen);
+                    if (last_sh->size() < need) {
+                        if (last_sh->capacity() < (size_t)last_msz && last_msz <= (256ull << 20))
+                            last_sh->reserve((size_t)last_msz);
+                        last_sh->resize(need, 0u);
+                    }
+                    uint8_t* sp = last_sh->data() + off;
+                    if (cur_op == SMCL_OP_BUF_DELTA_XOR) {
+                        stat_xor_ops++;
+                        uint32_t k = 0;
+                        for (; k + 8 <= slen; k += 8) {
+                            uint64_t a, b;
+                            std::memcpy(&a, sp + k, 8);
+                            std::memcpy(&b, ptr + k, 8);
+                            a ^= b;
+                            std::memcpy(sp + k, &a, 8);
+                        }
+                        for (; k < slen; ++k) sp[k] ^= ptr[k];
+                    } else {
+                        std::memcpy(sp, ptr, slen);
+                    }
+                    const uint64_t hi = off + slen;
+                    if (!scratch_burst_spans.empty()) {
+                        auto& prev = scratch_burst_spans.back();
+                        if (prev.mid == mid && off <= prev.hi && hi >= prev.lo) {
+                            if (off < prev.lo) prev.lo = off;
+                            if (hi > prev.hi) prev.hi = hi;
+                        } else {
+                            scratch_burst_spans.push_back({mid, off, hi});
+                        }
+                    } else {
+                        scratch_burst_spans.push_back({mid, off, hi});
+                    }
+                    if (scratch_burst_spans.size() >= 32768u) {
+                        flush_buf_delta_burst();
+                    }
+                }
+            } else {
+                stat_mem_write_miss++;
+                if (stat_mem_write_miss <= 20)
+                    fprintf(stderr, "[replay] WARN: mem_wmiss(DELTA) fid=%llu mid=0x%llx off=%llu slen=%u mapped=%d msz=%llu\n",
+                            (unsigned long long)fid, (unsigned long long)mid, (unsigned long long)off, slen,
+                            (int)(mapped_ptrs.find(mid) != mapped_ptrs.end()),
+                            (unsigned long long)(mem_sizes.count(mid) ? mem_sizes[mid] : 0ull));
+            }
+            if (!c.ok || c.off >= c.len) break;
+            const uint8_t next_op = c.p[c.off];
+            if (next_op != SMCL_OP_BUF_DELTA && next_op != SMCL_OP_BUF_DELTA_XOR) break;
+            cur_op = c.u8();
         }
+        flush_buf_delta_burst();
         { const double _me = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mt0).count() - (prof_wait_ms - mpw0); if (_me > 0.0) prof_mem_ms += _me; }
         break;
     }
@@ -967,6 +1013,178 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
         default: return false;
     }
     return true;
+}
+
+
+void VkReplayEngine::flush_buf_delta_burst() {
+    if (scratch_burst_spans.empty()) return;
+    if (scratch_burst_spans.size() == 1u) {
+        const auto s = scratch_burst_spans[0];
+        scratch_burst_spans.clear();
+        auto shit = mem_shadows.find(s.mid);
+        if (shit != mem_shadows.end() && s.hi <= shit->second.size() && s.hi > s.lo) {
+            apply_host_mem_write(s.mid, s.lo, shit->second.data() + s.lo, (size_t)(s.hi - s.lo));
+        }
+        return;
+    }
+    // Sort by (mid, lo) if not already ordered, then merge contiguous/overlapping spans only (never bridging gaps).
+    bool sorted = true;
+    for (size_t i = 1; i < scratch_burst_spans.size(); ++i) {
+        const auto& a = scratch_burst_spans[i - 1];
+        const auto& b = scratch_burst_spans[i];
+        if (b.mid < a.mid || (b.mid == a.mid && b.lo < a.lo)) { sorted = false; break; }
+    }
+    if (!sorted) {
+        std::sort(scratch_burst_spans.begin(), scratch_burst_spans.end(),
+                  [](const BurstDeltaSpan& a, const BurstDeltaSpan& b) {
+                      return (a.mid != b.mid) ? (a.mid < b.mid) : (a.lo < b.lo);
+                  });
+    }
+    size_t out_n = 0;
+    for (size_t i = 0; i < scratch_burst_spans.size(); ++i) {
+        const auto cur = scratch_burst_spans[i];
+        if (cur.hi <= cur.lo) continue;
+        if (out_n > 0 && scratch_burst_spans[out_n - 1].mid == cur.mid &&
+            cur.lo <= scratch_burst_spans[out_n - 1].hi) {
+            if (cur.hi > scratch_burst_spans[out_n - 1].hi)
+                scratch_burst_spans[out_n - 1].hi = cur.hi;
+        } else {
+            scratch_burst_spans[out_n++] = cur;
+        }
+    }
+    scratch_burst_spans.resize(out_n);
+    if (out_n == 0u) return;
+    if (out_n == 1u) {
+        const auto s = scratch_burst_spans[0];
+        scratch_burst_spans.clear();
+        auto shit = mem_shadows.find(s.mid);
+        if (shit != mem_shadows.end() && s.hi <= shit->second.size()) {
+            apply_host_mem_write(s.mid, s.lo, shit->second.data() + s.lo, (size_t)(s.hi - s.lo));
+        }
+        return;
+    }
+
+    static bool no_staging_bd = (getenv("SMRAST_PIPE_NO_STAGING") != nullptr && atoi(getenv("SMRAST_PIPE_NO_STAGING")) != 0);
+    const bool can_direct = (sync_mode || no_staging_bd || !has_gpu_work_inflight());
+    if (can_direct) {
+        if (seen_mq && (sync_mode || no_staging_bd)) {
+            flush_mq_uploads();
+            wait_resolved_mq_lanes();
+        } else if (no_staging_bd && !sync_mode && has_gpu_work_inflight()) {
+            drain_all_gpu(DrainReason::MemHazard);
+        }
+        size_t i = 0;
+        while (i < out_n) {
+            const uint64_t mid = scratch_burst_spans[i].mid;
+            size_t j = i + 1;
+            while (j < out_n && scratch_burst_spans[j].mid == mid) ++j;
+            if (__builtin_expect(pending_ind_ib_epochs > 0u, 0)) flush_pending_ind_ib_for_mem(mid);
+            res_versions.on_mem_write(mid);
+            auto pit = mapped_ptrs.find(mid);
+            auto shit = mem_shadows.find(mid);
+            if (pit != mapped_ptrs.end() && shit != mem_shadows.end()) {
+                uint8_t* dst_base = pit->second;
+                const uint8_t* sh_base = shit->second.data();
+                const size_t sh_sz = shit->second.size();
+                for (size_t k = i; k < j; ++k) {
+                    const auto& s = scratch_burst_spans[k];
+                    if (s.hi <= sh_sz) copy_and_relocate_mem(dst_base + s.lo, sh_base + s.lo, (size_t)(s.hi - s.lo));
+                }
+            }
+            i = j;
+        }
+        scratch_burst_spans.clear();
+        return;
+    }
+
+    if (!in_suspended_rp && CmdCopyBuffer) {
+        const uint64_t kMaxChunkBytes = 16ull * 1024ull * 1024ull;
+        const bool has_bda = bda_reloc.has_any();
+        const bool track_mq = seen_mq;
+        size_t c_beg = 0;
+        while (c_beg < out_n) {
+            size_t c_end = c_beg;
+            uint64_t chunk_bytes = 0;
+            while (c_end < out_n) {
+                const uint64_t slen = scratch_burst_spans[c_end].hi - scratch_burst_spans[c_end].lo;
+                if (c_end > c_beg && chunk_bytes + slen > kMaxChunkBytes) break;
+                chunk_bytes += slen;
+                ++c_end;
+                if (chunk_bytes >= kMaxChunkBytes) break;
+            }
+            bool all_ok = (chunk_bytes > 0 && chunk_bytes <= 32ull * 1024ull * 1024ull);
+            if (all_ok) {
+                size_t i = c_beg;
+                while (i < c_end && all_ok) {
+                    const uint64_t mid = scratch_burst_spans[i].mid;
+                    VkBuffer ab = ensure_mem_alias_buf(mid);
+                    auto asit = mem_alias_sizes.find(mid);
+                    auto msit = mem_sizes.find(mid);
+                    if (!ab || asit == mem_alias_sizes.end() || msit == mem_sizes.end()) {
+                        all_ok = false; break;
+                    }
+                    const uint64_t msz = std::min<uint64_t>(asit->second, msit->second);
+                    while (i < c_end && scratch_burst_spans[i].mid == mid) {
+                        if (scratch_burst_spans[i].hi > msz) { all_ok = false; break; }
+                        ++i;
+                    }
+                }
+            }
+            uint64_t ring_off = 0;
+            if (all_ok && alloc_staging_slice((size_t)chunk_bytes, ring_off)) {
+                uint8_t* dst_p = staging_ring_ptr + ring_off;
+                uint64_t p_off = 0;
+                size_t i = c_beg;
+                if (track_mq) pending_upload_spans.reserve(pending_upload_spans.size() + (c_end - c_beg));
+                while (i < c_end) {
+                    const uint64_t mid = scratch_burst_spans[i].mid;
+                    size_t j = i + 1;
+                    while (j < c_end && scratch_burst_spans[j].mid == mid) ++j;
+                    if (__builtin_expect(pending_ind_ib_epochs > 0u, 0)) flush_pending_ind_ib_for_mem(mid);
+                    res_versions.on_mem_write(mid);
+                    VkBuffer alias = ensure_mem_alias_buf(mid);
+                    const uint8_t* sh_base = mem_shadows[mid].data();
+                    const size_t sc = j - i;
+                    scratch_copy_regs.resize(sc);
+                    for (size_t k = 0; k < sc; ++k) {
+                        const auto& s = scratch_burst_spans[i + k];
+                        const size_t slen = (size_t)(s.hi - s.lo);
+                        if (has_bda) copy_and_relocate_mem(dst_p + p_off, sh_base + s.lo, slen);
+                        else std::memcpy(dst_p + p_off, sh_base + s.lo, slen);
+                        scratch_copy_regs[k] = VkBufferCopy{(VkDeviceSize)(ring_off + p_off), (VkDeviceSize)s.lo, (VkDeviceSize)slen};
+                        if (track_mq) pending_upload_spans.push_back({mid, s.lo, slen});
+                        p_off += slen;
+                    }
+                    append_merged_copy_group(pending_copy_groups, alias, true, scratch_copy_regs.data(), (uint32_t)sc);
+                    i = j;
+                }
+                has_staging_in_batch = true;
+                pending_war_lane_mask = 0x7u;
+                stat_staging_copies += (c_end - c_beg);
+                stat_staging_bytes += chunk_bytes;
+            } else {
+                for (size_t k = c_beg; k < c_end; ++k) {
+                    const auto& s = scratch_burst_spans[k];
+                    auto shit = mem_shadows.find(s.mid);
+                    if (shit != mem_shadows.end() && s.hi <= shit->second.size()) {
+                        apply_host_mem_write(s.mid, s.lo, shit->second.data() + s.lo, (size_t)(s.hi - s.lo));
+                    }
+                }
+            }
+            c_beg = c_end;
+        }
+        scratch_burst_spans.clear();
+        return;
+    }
+
+    for (size_t k = 0; k < out_n; ++k) {
+        const auto& s = scratch_burst_spans[k];
+        auto shit = mem_shadows.find(s.mid);
+        if (shit != mem_shadows.end() && s.hi <= shit->second.size()) {
+            apply_host_mem_write(s.mid, s.lo, shit->second.data() + s.lo, (size_t)(s.hi - s.lo));
+        }
+    }
+    scratch_burst_spans.clear();
 }
 
 } // namespace smrast::replay

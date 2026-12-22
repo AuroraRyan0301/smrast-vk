@@ -263,6 +263,9 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
 #endif
         VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME,
         VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME,
+#ifdef VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME
+        VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME,
+#endif
         VK_EXT_NON_SEAMLESS_CUBE_MAP_EXTENSION_NAME,
         VK_EXT_BORDER_COLOR_SWIZZLE_EXTENSION_NAME,
         VK_KHR_MAINTENANCE_5_EXTENSION_NAME,
@@ -310,6 +313,9 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
 #endif
 #ifdef VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME
         VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME,
+#endif
+#ifdef VK_EXT_PIPELINE_LIBRARY_GROUP_HANDLES_EXTENSION_NAME
+        VK_EXT_PIPELINE_LIBRARY_GROUP_HANDLES_EXTENSION_NAME,
 #endif
 #ifdef VK_KHR_RAY_QUERY_EXTENSION_NAME
         VK_KHR_RAY_QUERY_EXTENSION_NAME,
@@ -430,6 +436,9 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
 #ifdef VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME
     VkPhysicalDeviceRayTracingPipelineFeaturesKHR f_rtp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR};
 #endif
+#ifdef VK_EXT_PIPELINE_LIBRARY_GROUP_HANDLES_EXTENSION_NAME
+    VkPhysicalDevicePipelineLibraryGroupHandlesFeaturesEXT f_plgh{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_LIBRARY_GROUP_HANDLES_FEATURES_EXT};
+#endif
 #ifdef VK_KHR_RAY_QUERY_EXTENSION_NAME
     VkPhysicalDeviceRayQueryFeaturesKHR f_rq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
 #endif
@@ -503,6 +512,9 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
 #endif
 #ifdef VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME
         if (has_rt_pipe) chain_f(&f_rtp);
+#endif
+#ifdef VK_EXT_PIPELINE_LIBRARY_GROUP_HANDLES_EXTENSION_NAME
+        if (avail_exts.count(VK_EXT_PIPELINE_LIBRARY_GROUP_HANDLES_EXTENSION_NAME)) chain_f(&f_plgh);
 #endif
 #ifdef VK_KHR_RAY_QUERY_EXTENSION_NAME
         if (has_ray_query) chain_f(&f_rq);

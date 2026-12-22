@@ -364,8 +364,8 @@ bool FragLowerCtx::emit_quads(bool& out_done) {
     // SM_FS_MODE == 2u: Dedicated Ultra-Lean Fused-Quad FS (0 shared mem, 0 barriers,
     //                   0 VisBuf/WorkStealing/Peel/OccQuery/DepthWrite register bloat!)
     // =========================================================================
-    if (!is_fused_vsfs && !is_mode4_only) {
-    ss << "    if (SM_FS_MODE == 2u) {\n";
+    if (is_mode2_only) {
+    ss << "    {\n";
     ss << "        uvec2 p = gl_WorkGroupID.xy * 16u + uvec2(lx, ly);\n";
     ss << "        uvec2 qhdr = sm_tris[16u].idx.xy;\n";
     ss << "        uint ntri = qhdr.x;\n";
@@ -452,7 +452,10 @@ bool FragLowerCtx::emit_quads(bool& out_done) {
         ss << "        }\n";
         ss << "        return;\n";
     ss << "    }\n";
-    } // !is_fused_vsfs
+    ss << "}\n";
+    out_done = true;
+    return compile_glsl_to_spv(ss.str(), "fs_m2", out_comp_spv, err);
+    } // is_mode2_only
 
     // =========================================================================
     // v1.8 1-Dispatch Fused VS+FS Quad (`is_fused_vsfs`):

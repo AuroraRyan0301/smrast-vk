@@ -386,7 +386,7 @@ void sm_ensure_gfx_pipe_compiled(SmDevice* dev, SmPipeline* sp) {
         const bool want_vsfs_q = (vs_spv_ptr && fs_spv_ptr && !sp->has_gs && !sp->has_tess && !sp->has_mesh &&
                                   !sp->fs_sem.has_side_effects() && !sp->is_null_fs_stencil);
         const bool keep_vs_spv = want_vsfs_q || sp->vs_bindless_ok;
-        const bool keep_fs_spv = want_vsfs_q || sp->fs_bindless_ok || sp->fs_mode5_atest_ok || sm_pipe_may_use_m4(sp);
+        const bool keep_fs_spv = (fs_spv_ptr != nullptr);
         if (keep_vs_spv && vs_spv_ptr) sp->vs_orig_spv = std::move(P.vs_spv);
         if (keep_fs_spv && fs_spv_ptr) sp->fs_orig_spv = std::move(P.fs_spv);
         if (keep_vs_spv || keep_fs_spv) sp->pipe_dyn_ubos_copy = std::move(P.pipe_dyn_ubos);

@@ -63,6 +63,7 @@ struct PrefetchRef {
     const char* ext = "";
 };
 
+void scan_stream_pool_refs(const uint8_t* data, size_t len, size_t start_off, std::vector<PrefetchRef>& out);
 void scan_frame_pool_refs(const uint8_t* data, size_t len, std::vector<PrefetchRef>& out);
 void scan_cb_blob_bind_pipes(const uint8_t* data, size_t len, std::vector<uint64_t>& out);
 

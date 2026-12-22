@@ -266,8 +266,20 @@ void main() {
             aabbs.d[leaf_idx].bmax = vec3(-1e30);
             return;
         }
-        HeaderRef bhdr = HeaderRef(inst.blas_bda);
-        if (bhdr.h.active_leaf_count == 0u) {
+        uint64_t blas_addr = inst.blas_bda;
+        HeaderRef bhdr = HeaderRef(blas_addr);
+        if (bhdr.h.magic == 0x534D5252u) {
+            blas_addr = uint64_t(bhdr.h.leaf_count) | (uint64_t(bhdr.h.node_count) << 32ul);
+            if (blas_addr == 0ul) {
+                leaves.d[leaf_idx].is_active = 0u;
+                leaves.d[leaf_idx].blas_bda = 0ul;
+                aabbs.d[leaf_idx].bmin = vec3(1e30);
+                aabbs.d[leaf_idx].bmax = vec3(-1e30);
+                return;
+            }
+            bhdr = HeaderRef(blas_addr);
+        }
+        if (bhdr.h.magic != 0x534D5254u || bhdr.h.active_leaf_count == 0u) {
             leaves.d[leaf_idx].is_active = 0u;
             leaves.d[leaf_idx].blas_bda = 0ul;
             aabbs.d[leaf_idx].bmin = vec3(1e30);
@@ -308,7 +320,7 @@ void main() {
         leaves.d[leaf_idx].otw_row0 = r0;
         leaves.d[leaf_idx].otw_row1 = r1;
         leaves.d[leaf_idx].otw_row2 = r2;
-        leaves.d[leaf_idx].blas_bda = inst.blas_bda;
+        leaves.d[leaf_idx].blas_bda = blas_addr;
         leaves.d[leaf_idx].custom_idx_and_mask = inst.custom_idx_and_mask;
         leaves.d[leaf_idx].sbt_off_and_flags = inst.sbt_off_and_flags;
         leaves.d[leaf_idx].instance_id = gid;

@@ -15,6 +15,7 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
     if (!scratch_rec_ctx) scratch_rec_ctx = new SecCmdRecCtx();
     SecCmdRecCtx& ctx = *scratch_rec_ctx;
     ctx.reset_fast();
+    ctx.in_any_rp = in_suspended_rp;
     static const bool disable_rp7_global = (getenv("SMRAST_NO_RP7") != nullptr && atoi(getenv("SMRAST_NO_RP7")) != 0);
     ctx.disable_rp7_global = disable_rp7_global;
     ctx.tap_on = tap_frame.active;
@@ -304,6 +305,49 @@ bool VkReplayEngine::record_cb_blob_into(VkCommandBuffer cb, const std::vector<u
     CbDsFastEntry cb_ds_cache[4];
     uint32_t cb_ds_next = 0u;
     SmSecCmd& cmd = scratch_cmd;
+    // Universal VVL compliance: pre-reset any dirty query slots that this CB will reuse
+    // before resetting (including queries executed inside a RenderPass, where CmdResetQueryPool is illegal).
+    if (__builtin_expect(!in_suspended_rp && !tap_id && n > 0u && CmdResetQueryPool && qpool_dirty.any_dirty(), 0)) {
+        Cursor pc = c;
+        QueryPoolDirtyTracker::CbPreResetPlanner planner(qpool_dirty);
+        constexpr size_t kFixedPayload = sizeof(cmd.u) + sizeof(cmd.i) + sizeof(cmd.f) + sizeof(cmd.h) + sizeof(cmd.off);
+        constexpr size_t kSkipIF = sizeof(cmd.i) + sizeof(cmd.f);
+        constexpr size_t kSkipTail = sizeof(cmd.h) - sizeof(uint64_t) + sizeof(cmd.off);
+        for (uint32_t qi = 0; qi < n && pc.ok; ++qi) {
+            const SmSecCmd::Type qtype = static_cast<SmSecCmd::Type>(pc.u8());
+            if (qtype == SmSecCmd::RESET_QPOOL || qtype == SmSecCmd::COPY_QPOOL_RES ||
+                qtype == SmSecCmd::BEGIN_Q || qtype == SmSecCmd::BEGIN_Q_IDX ||
+                qtype == SmSecCmd::WRITE_TS || qtype == SmSecCmd::WRITE_TS2 ||
+                qtype == SmSecCmd::WRITE_AS_PROPS) {
+                uint32_t qu[8]{};
+                if (!pc.pod(qu)) break;
+                pc.skip(kSkipIF);
+                uint64_t qid = pc.u64();
+                pc.skip(kSkipTail);
+                if (!pc.ok) break;
+                if (qtype == SmSecCmd::RESET_QPOOL) planner.note_reset(qid, qu[0], qu[1]);
+                else if (qtype == SmSecCmd::COPY_QPOOL_RES) planner.note_copy_read(qid, qu[0], qu[1]);
+                else if (qtype == SmSecCmd::WRITE_TS) planner.note_write(qid, qu[1]);
+                else if (qtype == SmSecCmd::WRITE_AS_PROPS) { for (uint32_t k = 0; k < qu[0]; ++k) planner.note_write(qid, qu[2] + k); }
+                else planner.note_write(qid, qu[0]);
+            } else {
+                pc.skip(kFixedPayload);
+            }
+            const uint32_t qblen = pc.u32();
+            if (qblen) pc.skip(qblen);
+            const uint32_t qdcnt = pc.u32();
+            if (qdcnt) pc.skip(static_cast<size_t>(qdcnt) * 4u);
+        }
+        std::vector<QueryPoolDirtyTracker::ResetRange> preresets;
+        planner.finalize(preresets);
+        for (const auto& r : preresets) {
+            VkQueryPool qp = lookup(qpools, r.qid);
+            if (qp && r.count > 0u) {
+                CmdResetQueryPool(cb, qp, r.first, r.count);
+                qpool_dirty.mark_clean(r.qid, r.first, r.count);
+            }
+        }
+    }
     for (uint32_t idx = 0; idx < n && c.ok; ++idx) {
         cmd.type = (SmSecCmd::Type)c.u8();
         if (!c.pod(cmd.u) || !c.pod(cmd.i) || !c.pod(cmd.f) || !c.pod(cmd.h) || !c.pod(cmd.off)) break;

@@ -72,9 +72,11 @@ static Buf create_buf(VkDevice dev, VkPhysicalDevice pd, VkDeviceSize sz,
 int main(int argc, char** argv) {
     const char* dump_path = nullptr;
     bool stress_mesh = false;
+    bool test_overflow = false;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--dump") == 0 && i + 1 < argc) dump_path = argv[++i];
         else if (strcmp(argv[i], "--stress") == 0) stress_mesh = true;
+        else if (strcmp(argv[i], "--test-overflow") == 0) test_overflow = true;
     }
 
     VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "test_rt_sw", 1, "smrast", 1, VK_API_VERSION_1_3};
@@ -171,9 +173,10 @@ int main(int argc, char** argv) {
         bgi.pGeometries = &geom;
         VkAccelerationStructureBuildSizesInfoKHR sz{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
         pfnGetASBuildSizes(dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bgi, &prim_cnt, &sz);
-        out_buf = create_buf(dev, pd, sz.accelerationStructureSize, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        const VkDeviceSize as_sz = test_overflow ? 64ull : sz.accelerationStructureSize;
+        out_buf = create_buf(dev, pd, as_sz, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         Buf scr = create_buf(dev, pd, std::max<VkDeviceSize>(sz.buildScratchSize, 4096) + 512, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        VkAccelerationStructureCreateInfoKHR asci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR, nullptr, 0, out_buf.b, 0, sz.accelerationStructureSize, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR};
+        VkAccelerationStructureCreateInfoKHR asci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR, nullptr, 0, out_buf.b, 0, as_sz, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR};
         VK_CHECK(pfnCreateAS(dev, &asci, nullptr, &out_as));
         bgi.dstAccelerationStructure = out_as;
         bgi.scratchData.deviceAddress = (scr.bda + 255ull) & ~255ull;
@@ -298,10 +301,11 @@ int main(int argc, char** argv) {
     tgi.pGeometries = &g_tlas;
     VkAccelerationStructureBuildSizesInfoKHR tsz{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
     pfnGetASBuildSizes(dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &tgi, &inst_cnt, &tsz);
-    Buf tlas_buf = create_buf(dev, pd, tsz.accelerationStructureSize, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    const VkDeviceSize tlas_as_sz = test_overflow ? 64ull : tsz.accelerationStructureSize;
+    Buf tlas_buf = create_buf(dev, pd, tlas_as_sz, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     Buf tlas_scr = create_buf(dev, pd, std::max<VkDeviceSize>(tsz.buildScratchSize, 4096) + 512, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     VkAccelerationStructureKHR tlas = VK_NULL_HANDLE;
-    VkAccelerationStructureCreateInfoKHR tci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR, nullptr, 0, tlas_buf.b, 0, tsz.accelerationStructureSize, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR};
+    VkAccelerationStructureCreateInfoKHR tci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR, nullptr, 0, tlas_buf.b, 0, tlas_as_sz, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR};
     VK_CHECK(pfnCreateAS(dev, &tci, nullptr, &tlas));
     tgi.dstAccelerationStructure = tlas;
     tgi.scratchData.deviceAddress = (tlas_scr.bda + 255ull) & ~255ull;

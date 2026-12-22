@@ -193,10 +193,14 @@ bool VkReplayEngine::record_seccmd_render_pass(VkCommandBuffer cb, const SmSecCm
                         if (fmask) tap_flush_deferred_gbuf_mask(cb, fmask, active_cr, &cur_cr);
                     }
                 }
-                if (rbi.renderPass && rbi.framebuffer) CmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+                if (rbi.renderPass && rbi.framebuffer) {
+                    CmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+                    ctx.in_any_rp = true;
+                }
                 break;
             }
             case SmSecCmd::END_RP: {
+                ctx.in_any_rp = false;
                 if (__builtin_expect(tap_id, 0)) {
                     if (tap_frame.in_rp && tap_frame.id_target_rps.count(tap_frame.cur_rp_idx) != 0) CmdEndRenderPass(cb);
                     tap_frame.in_rp = false;
@@ -210,6 +214,7 @@ bool VkReplayEngine::record_seccmd_render_pass(VkCommandBuffer cb, const SmSecCm
                 break;
             }
             case SmSecCmd::BEGIN_REND: {
+                ctx.in_any_rp = true;
                 if (CmdBeginRendering && cmd.blob_size() >= sizeof(VkRenderingInfo)) {
                     VkRenderingInfo ri{};
                     size_t off = 0;
@@ -848,6 +853,7 @@ bool VkReplayEngine::record_seccmd_render_pass(VkCommandBuffer cb, const SmSecCm
                 break;
             }
             case SmSecCmd::END_REND: {
+                ctx.in_any_rp = false;
                 if (__builtin_expect(tap_id, 0)) {
                     if (tap_frame.in_rp && tap_frame.id_target_rps.count(tap_frame.cur_rp_idx) != 0 && CmdEndRendering) {
                         CmdEndRendering(cb);

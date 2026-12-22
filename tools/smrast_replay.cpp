@@ -359,6 +359,27 @@ int main(int argc, char** argv) {
         eng.shared_cb_cache = &shared_cb_cache;
         eng.shared_chunk_cache = &shared_chunk_cache;
 
+        auto prescan_init_pipes = [&](const std::vector<uint8_t>& pkt) {
+            eng.init_chunk_bind_pipes.clear();
+            std::vector<smrast::replay::PrefetchRef> refs;
+            smrast::replay::scan_stream_pool_refs(pkt.data(), pkt.size(), 16u, refs);
+            if (refs.empty()) return;
+            std::unordered_set<uint64_t> seen_cb;
+            seen_cb.reserve(refs.size());
+            for (const auto& r : refs) {
+                if (r.ext[0] != 'c' || r.ext[1] != 'b') continue;
+                const uint64_t ck = smrast::replay::pool_cache_key(r.h0, r.h1);
+                if (!seen_cb.insert(ck).second) continue;
+                auto b = shared_cb_cache.get_or_load(pool_dir, zstd, r.h0, r.h1, r.ext);
+                if (b) smrast::replay::scan_cb_blob_bind_pipes(b->data(), b->size(), eng.init_chunk_bind_pipes);
+            }
+            if (eng.init_chunk_bind_pipes.size() > 1u) {
+                std::sort(eng.init_chunk_bind_pipes.begin(), eng.init_chunk_bind_pipes.end());
+                eng.init_chunk_bind_pipes.erase(
+                    std::unique(eng.init_chunk_bind_pipes.begin(), eng.init_chunk_bind_pipes.end()),
+                    eng.init_chunk_bind_pipes.end());
+            }
+        };
         std::string init_path = dir + "/init.smcl.zst";
         struct stat st{};
         if (stat(init_path.c_str(), &st) != 0) init_path = dir + "/init.smcl";
@@ -375,6 +396,7 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "[smrast_replay] ERROR: bad init.smcl header\n");
                 return 2;
             }
+            prescan_init_pipes(init_pkt);
             if (!eng.exec_stream(ic, pool_dir, zstd, "", 0, rendered)) {
                 fprintf(stderr, "[smrast_replay] ERROR: failed replaying init.smcl\n");
                 return 2;
@@ -394,6 +416,7 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "[smrast_replay] ERROR: bad header in %s\n", ipath.c_str());
                 return 2;
             }
+            prescan_init_pipes(ipkt);
             if (!eng.exec_stream(ic, pool_dir, zstd, "", 0, rendered)) {
                 fprintf(stderr, "[smrast_replay] ERROR: failed replaying %s\n", ipath.c_str());
                 return 2;
@@ -431,6 +454,7 @@ int main(int argc, char** argv) {
             eng.trace_content_sha256 = smrast::common::sha256_hex(
                 smrast::common::sha256_bytes(reinterpret_cast<const uint8_t*>(fp_acc.data()), fp_acc.size()));
         }
+        eng.init_chunk_bind_pipes.clear();
         eng.mark_init_phase_complete();
 #if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
         if (eng.resource_plan.tight_budget) (void)malloc_trim(0);

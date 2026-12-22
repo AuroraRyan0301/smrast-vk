@@ -114,8 +114,11 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
                 uint32_t tc = c.u32();
                 meta.mut_lists[i].resize(tc);
                 for (uint32_t k = 0; k < tc; ++k) meta.mut_lists[i][k] = (VkDescriptorType)c.u32();
-                mls[i].descriptorTypeCount = tc;
-                mls[i].pDescriptorTypes = tc ? meta.mut_lists[i].data() : nullptr;
+                if (has_mutable_ds && i < cnt && bs[i].descriptorType == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
+                    expand_mutable_cbv_srv_uav_types(meta.mut_lists[i]);
+                }
+                mls[i].descriptorTypeCount = static_cast<uint32_t>(meta.mut_lists[i].size());
+                mls[i].pDescriptorTypes = meta.mut_lists[i].empty() ? nullptr : meta.mut_lists[i].data();
             }
             if (mlc > 0 && has_mutable_ds) {
                 mci.mutableDescriptorTypeListCount = mlc;
@@ -155,7 +158,10 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
     case SMCL_OP_CREATE_RENDER_PASS: {
         uint64_t id = c.u64(); uint32_t ac = c.u32();
         std::vector<VkAttachmentDescription> atts(ac);
-        for (uint32_t i = 0; i < ac; ++i) c.pod(atts[i]);
+        for (uint32_t i = 0; i < ac; ++i) {
+            c.pod(atts[i]);
+            atts[i].initialLayout = sanitize_replay_img_layout(atts[i].initialLayout);
+        }
         uint32_t sc = c.u32();
         std::vector<std::vector<VkAttachmentReference>> cols(sc), inps(sc);
         std::vector<VkAttachmentReference> deps(sc);
@@ -325,6 +331,7 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
             VkQueryPool qp = VK_NULL_HANDLE;
             if (CreateQueryPool(dev, &ci, nullptr, &qp) == VK_SUCCESS && qp) {
                 qpools[qid] = qp;
+                qpool_dirty.on_create(qid, ci.queryCount);
                 if (ci.queryCount > 0u) {
                     if (has_host_qreset && ResetQueryPool) ResetQueryPool(dev, qp, 0u, ci.queryCount);
                     else pending_qresets.push_back({qp, 0u, ci.queryCount});
@@ -338,10 +345,16 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
         VkQueryPool qp = lookup(qpools, qid);
         if (qp) {
             if (!sync_mode && CmdResetQueryPool && has_gpu_work_inflight()) {
-                pending_qresets.push_back({qp, fq, qc});
+                // Defer to in-CB coalesced CmdResetQueryPool at the entry of the CB that next
+                // reuses these queries (satisfies VVL record-time + submit-time checks even when
+                // submits are coalesced, and avoids extra preamble CBs / upload-queue switches).
+                // Mark the range dirty so even a query written by an earlier unsubmitted CB or
+                // skipped trimmed frame is guaranteed to be reset in-CB before next use.
+                for (uint32_t qi = 0; qi < qc; ++qi) qpool_dirty.mark_dirty(qid, fq + qi);
                 stat_qpool_ops++;
             } else if (ResetQueryPool && has_host_qreset) {
                 ResetQueryPool(dev, qp, fq, qc);
+                qpool_dirty.mark_clean(qid, fq, qc);
                 stat_qpool_ops++;
             }
         }
@@ -476,6 +489,18 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
             VkPipelineDynamicStateCreateInfo dsi{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, dsc, dsc ? dss_v.data() : nullptr};
             VkRayTracingPipelineCreateInfoKHR rci{VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR};
             rci.flags = (VkPipelineCreateFlags)fl;
+            bool has_raygen_stage = false;
+            for (uint32_t si = 0; si < stc; ++si) {
+                if (stages[si].stage == VK_SHADER_STAGE_RAYGEN_BIT_KHR) { has_raygen_stage = true; break; }
+            }
+            VkRayTracingPipelineInterfaceCreateInfoKHR lib_iface{
+                VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_INTERFACE_CREATE_INFO_KHR, nullptr, 128u, 32u};
+            if (!has_raygen_stage && (rci.flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) == 0u) {
+                rci.flags |= VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+            }
+            if ((rci.flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) != 0u) {
+                rci.pLibraryInterface = &lib_iface;
+            }
             rci.stageCount = stc; rci.pStages = stages.data();
             rci.groupCount = grc; rci.pGroups = grc ? groups.data() : nullptr;
             rci.maxPipelineRayRecursionDepth = max_depth;

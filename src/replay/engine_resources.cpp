@@ -206,7 +206,7 @@ VkDescriptorPool VkReplayEngine::create_custom_dsl_pool(const DslMeta& meta, uin
         fl, max_sets, (uint32_t)dps.size(), dps.data()};
     VkDescriptorPool p = VK_NULL_HANDLE;
     if (CreateDescriptorPool(dev, &dpci, nullptr, &p) == VK_SUCCESS && p) {
-        dp_uab_list.push_back(p);
+        dp_custom_list.push_back(p);
         return p;
     }
     return VK_NULL_HANDLE;
@@ -928,6 +928,20 @@ uint32_t VkReplayEngine::precompile_lazy_pipe_subset(const std::vector<uint64_t>
     return ok_cnt.load(std::memory_order_relaxed);
 }
 
+
+uint32_t VkReplayEngine::precompile_init_chunk_pipes(const std::string& pool_dir, const ZstdDec& zstd) {
+    if (!cur_exec_is_init || lazy_pipes.empty() || init_chunk_bind_pipes.empty()) return 0u;
+    std::vector<uint64_t> ready;
+    ready.reserve(std::min(lazy_pipes.size(), init_chunk_bind_pipes.size()));
+    for (uint64_t id : init_chunk_bind_pipes) {
+        if (lazy_pipes.find(id) != lazy_pipes.end() && pipes.find(id) == pipes.end()) {
+            ready.push_back(id);
+        }
+    }
+    if (ready.size() < 2u) return 0u;
+    const uint32_t p_th = std::clamp<uint32_t>(host_quota.effective_cpus / 2u, 4u, 16u);
+    return precompile_lazy_pipe_subset(ready, p_th, pool_dir, const_cast<ZstdDec&>(zstd));
+}
 
 uint8_t VkReplayEngine::format_numeric_type(VkFormat fmt) noexcept {
     switch (fmt) {

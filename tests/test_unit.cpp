@@ -20,6 +20,9 @@
 #include "smrast/trace/wire_decoder.h"
 #include "smrast/trace/frame_ir.h"
 #include "smrast/replay/frame_driver.h"
+#include "smrast/replay/replay_vvl_helpers.h"
+#include "smrast/replay/zstd_pool.h"
+#include "smrast_seccmd.h"
 #include "smrast/common/checked_math.h"
 #include "smrast/common/cache_key.h"
 #include "smrast/common/host_quota.h"
@@ -8486,4 +8489,142 @@ TEST_CASE("sm_bin_ind_stripe_pack computes bounds-clamped indirect stripe cfg") 
 
     // Zero headroom -> ineligible
     CHECK(sm_bin_ind_stripe_pack(120u, 68u, 0u, 32768u, 100000u, 100000u, 100000u, 0u) == 0xFFFFFFFFu);
+}
+
+TEST_CASE("replay VVL helpers: layout sanitize and mutable CBV/SRV/UAV expansion") {
+    using namespace smrast::replay;
+    CHECK(sanitize_replay_img_layout(static_cast<VkImageLayout>(1000620000u)) == VK_IMAGE_LAYOUT_UNDEFINED);
+    CHECK(sanitize_replay_img_layout(VK_IMAGE_LAYOUT_UNDEFINED) == VK_IMAGE_LAYOUT_UNDEFINED);
+    CHECK(sanitize_replay_img_layout(VK_IMAGE_LAYOUT_GENERAL) == VK_IMAGE_LAYOUT_GENERAL);
+    CHECK(sanitize_replay_img_layout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+    // Buffer-only mutable list expands to full 6-type CBV/SRV/UAV union
+    std::vector<VkDescriptorType> buf_mut = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+    CHECK(expand_mutable_cbv_srv_uav_types(buf_mut));
+    CHECK(buf_mut.size() == 6u);
+    CHECK(!expand_mutable_cbv_srv_uav_types(buf_mut)); // idempotent
+
+    // View-only mutable list with extra AS type expands to 6 + preserves AS
+    std::vector<VkDescriptorType> view_mut = {
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
+    };
+    CHECK(expand_mutable_cbv_srv_uav_types(view_mut));
+    CHECK(view_mut.size() == 7u);
+    CHECK(std::find(view_mut.begin(), view_mut.end(), VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) != view_mut.end());
+    CHECK(std::find(view_mut.begin(), view_mut.end(), VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) != view_mut.end());
+
+    // Sampler-only and empty lists must remain untouched
+    std::vector<VkDescriptorType> samp_mut = {VK_DESCRIPTOR_TYPE_SAMPLER};
+    CHECK(!expand_mutable_cbv_srv_uav_types(samp_mut));
+    CHECK(samp_mut.size() == 1u);
+    std::vector<VkDescriptorType> empty_mut;
+    CHECK(!expand_mutable_cbv_srv_uav_types(empty_mut));
+    CHECK(empty_mut.empty());
+}
+
+TEST_CASE("replay VVL helpers: QueryPoolDirtyTracker and CbPreResetPlanner") {
+    using namespace smrast::replay;
+    QueryPoolDirtyTracker tr;
+    CHECK(!tr.any_dirty());
+    tr.on_create(0x100ull, 150u);
+    CHECK(!tr.any_dirty());
+    CHECK(!tr.is_dirty(0x100ull, 0u));
+
+    // Mark dirty across 64-bit word boundaries (0,1,2, 5,6, 63,64,65, 100, 101)
+    for (uint32_t q : {0u, 1u, 2u, 5u, 6u, 63u, 64u, 65u, 100u, 101u}) tr.mark_dirty(0x100ull, q);
+    tr.mark_dirty(0x100ull, 1u); // duplicate mark must not double-count
+    CHECK(tr.total_dirty() == 10u);
+    CHECK(tr.is_dirty(0x100ull, 64u));
+
+    // Planner: note_reset before write suppresses pre-reset; note_copy_read before write suppresses pre-reset;
+    // remaining dirty writes coalesce into minimal contiguous ranges.
+    QueryPoolDirtyTracker::CbPreResetPlanner pl(tr);
+    pl.note_reset(0x100ull, 63u, 2u);     // clears 63, 64 before write
+    pl.note_copy_read(0x100ull, 100u, 1u); // reads 100 before write -> must NOT pre-reset 100
+    for (uint32_t q : {6u, 0u, 2u, 1u, 5u, 63u, 64u, 65u, 100u, 101u, 120u}) {
+        pl.note_write(0x100ull, q);
+    }
+    std::vector<QueryPoolDirtyTracker::ResetRange> ranges;
+    pl.finalize(ranges);
+    REQUIRE(ranges.size() == 4u);
+    CHECK(ranges[0].first == 0u);   CHECK(ranges[0].count == 3u); // 0..2
+    CHECK(ranges[1].first == 5u);   CHECK(ranges[1].count == 2u); // 5..6
+    CHECK(ranges[2].first == 65u);  CHECK(ranges[2].count == 1u); // 65 (63,64 already reset)
+    CHECK(ranges[3].first == 101u); CHECK(ranges[3].count == 1u); // 101 (100 read by COPY first, 120 clean)
+
+    // Partial multi-word mark_clean and on_destroy accounting
+    tr.mark_clean(0x100ull, 60u, 10u); // clears 63, 64, 65
+    CHECK(tr.total_dirty() == 7u);
+    CHECK(!tr.is_dirty(0x100ull, 64u));
+    tr.on_destroy(0x100ull);
+    CHECK(!tr.any_dirty());
+    CHECK(tr.total_dirty() == 0u);
+}
+
+TEST_CASE("replay zstd_pool: scan_stream_pool_refs start_off=16 and scan_cb_blob_bind_pipes") {
+    using namespace smrast::replay;
+    auto push_u8 = [](std::vector<uint8_t>& v, uint8_t x) { v.push_back(x); };
+    auto push_u32 = [](std::vector<uint8_t>& v, uint32_t x) {
+        for (int i = 0; i < 4; ++i) v.push_back(static_cast<uint8_t>((x >> (i * 8)) & 0xFFu));
+    };
+    auto push_u64 = [](std::vector<uint8_t>& v, uint64_t x) {
+        for (int i = 0; i < 8; ++i) v.push_back(static_cast<uint8_t>((x >> (i * 8)) & 0xFFu));
+    };
+
+    // Build a framed stream with 16-byte SMCL header + SHADER_MODULE + SUBMIT_CB_POOL
+    std::vector<uint8_t> stream(16u, 0u);
+    stream[0] = 'S'; stream[1] = 'M'; stream[2] = 'C'; stream[3] = 'L';
+    push_u8(stream, SMCL_OP_SHADER_MODULE);
+    push_u64(stream, 0xABCDull);
+    push_u32(stream, 256u);
+    push_u64(stream, 0x1111222233334444ull);
+    push_u64(stream, 0x5555666677778888ull);
+    push_u8(stream, SMCL_OP_SUBMIT_CB_POOL);
+    push_u64(stream, 0xAAAABBBBCCCCDDDDull);
+    push_u64(stream, 0x123456789ABCDEF0ull);
+    push_u32(stream, 1024u);
+
+    std::vector<PrefetchRef> refs;
+    scan_stream_pool_refs(stream.data(), stream.size(), 16u, refs);
+    REQUIRE(refs.size() == 1u);
+    CHECK(refs[0].h0 == 0xAAAABBBBCCCCDDDDull);
+    CHECK(refs[0].h1 == 0x123456789ABCDEF0ull);
+    CHECK(std::string(refs[0].ext) == "cb");
+
+    // Raw chunk (start_off=0) starting directly at payload offset 16 produces identical refs
+    std::vector<PrefetchRef> refs_raw;
+    scan_stream_pool_refs(stream.data() + 16u, stream.size() - 16u, 0u, refs_raw);
+    REQUIRE(refs_raw.size() == 1u);
+    CHECK(refs_raw[0].h0 == 0xAAAABBBBCCCCDDDDull);
+    CHECK(refs_raw[0].h1 == 0x123456789ABCDEF0ull);
+
+    // Build a 2-command CB blob with BIND_PIPE + DRAW and check scan_cb_blob_bind_pipes
+    std::vector<uint8_t> cb;
+    push_u32(cb, 2u);
+    auto append_cmd = [&](SmSecCmd::Type ty, uint64_t h0) {
+        SmSecCmd cmd{};
+        cmd.type = ty;
+        cmd.h[0] = h0;
+        push_u8(cb, static_cast<uint8_t>(cmd.type));
+        auto append_pod = [&](const void* p, size_t sz) {
+            const uint8_t* b = reinterpret_cast<const uint8_t*>(p);
+            cb.insert(cb.end(), b, b + sz);
+        };
+        append_pod(cmd.u, sizeof(cmd.u));
+        append_pod(cmd.i, sizeof(cmd.i));
+        append_pod(cmd.f, sizeof(cmd.f));
+        append_pod(cmd.h, sizeof(cmd.h));
+        append_pod(cmd.off, sizeof(cmd.off));
+        push_u32(cb, 0u); // blen
+        push_u32(cb, 0u); // dcnt
+    };
+    append_cmd(SmSecCmd::BIND_PIPE, 0xCAFEBABE0001ull);
+    append_cmd(SmSecCmd::DRAW, 0ull);
+
+    std::vector<uint64_t> bound_pipes;
+    scan_cb_blob_bind_pipes(cb.data(), cb.size(), bound_pipes);
+    REQUIRE(bound_pipes.size() == 1u);
+    CHECK(bound_pipes[0] == 0xCAFEBABE0001ull);
 }

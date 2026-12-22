@@ -200,6 +200,17 @@ bool sm_lower_fragment_spirv_mode4(const std::vector<uint32_t>& in_spv,
                                    bool pinned_batched_push,
                                    const SmDynUboDesc* pinned_dyn_ubo);
 
+bool sm_lower_fragment_spirv_mode2(const std::vector<uint32_t>& in_spv,
+                                   const VkSpecializationInfo* spec,
+                                   uint32_t sm_set_idx,
+                                   const SmFsCompileHints& hints,
+                                   std::vector<uint32_t>& out_comp_spv,
+                                   std::string& err,
+                                   const std::vector<SmDynUboDesc>* dyn_ubos,
+                                   bool enable_bindless,
+                                   const std::vector<SmBindlessSlot>* pinned_bl_slots,
+                                   bool pinned_batched_push,
+                                   const SmDynUboDesc* pinned_dyn_ubo);
 bool sm_lower_fragment_spirv_mode5(const std::vector<uint32_t>& in_spv,
                                    const VkSpecializationInfo* spec,
                                    uint32_t sm_set_idx,

@@ -28,6 +28,7 @@
 #include "smrast/replay/cow_map.h"
 #include "smrast/replay/resource_version.h"
 #include "smrast/replay/bda_relocator.h"
+#include "smrast/replay/replay_vvl_helpers.h"
 #include "smrast/replay/image_layout_tracker.h"
 #include "smrast/replay/checkpoint.h"
 #include "smrast/replay/ds_rename.h"
@@ -476,6 +477,9 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     struct ScratchUbGrp  { uint64_t mid; uint32_t span_off; uint32_t span_cnt; };
     std::vector<ScratchUbGrp>  scratch_ub_grps;
     std::vector<ScratchUbSpan> scratch_ub_spans;
+    struct BurstDeltaSpan { uint64_t mid; uint64_t lo; uint64_t hi; };
+    std::vector<BurstDeltaSpan> scratch_burst_spans;
+    void flush_buf_delta_burst();
     // Reusable per-CB recording context (avoids constructing 32 vectors per CB)
     SecCmdRecCtx* scratch_rec_ctx = nullptr;
     static void destroy_rec_ctx(SecCmdRecCtx* p);
@@ -527,6 +531,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
 
     std::vector<VkDescriptorPool> dp_list;
     std::vector<VkDescriptorPool> dp_uab_list;
+    std::vector<VkDescriptorPool> dp_custom_list;
     struct DslMeta {
         bool is_uab = false;
         bool is_uab_uwp = false;
@@ -1545,6 +1550,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     std::unordered_map<uint64_t, VkSampleCountFlagBits> pipe_dyn_samples;
     std::unordered_map<uint64_t, VkDescriptorSet> dss;
     std::unordered_map<uint64_t, VkQueryPool> qpools;
+    smrast::replay::QueryPoolDirtyTracker qpool_dirty;
 #ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
     std::unordered_map<uint64_t, VkAccelerationStructureKHR> asses;
     std::unordered_map<uint64_t, uint64_t> as_sizes;
@@ -1564,9 +1570,14 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         if (need == 0) return 0;
         need = (need + 4095ull) & ~4095ull;
         if (rt_scratch_cap >= need && rt_scratch_bda) return rt_scratch_bda;
-        flush_pending_cbs();
-        if (rt_scratch_buf) { DestroyBuffer(dev, rt_scratch_buf, nullptr); rt_scratch_buf = VK_NULL_HANDLE; }
-        if (rt_scratch_mem) { FreeMemory(dev, rt_scratch_mem, nullptr); rt_scratch_mem = VK_NULL_HANDLE; }
+        if (!sync_mode && has_gpu_work_inflight()) {
+            if (rt_scratch_buf) { slots[cur_slot].destroys.bufs.push_back(rt_scratch_buf); rt_scratch_buf = VK_NULL_HANDLE; }
+            if (rt_scratch_mem) { slots[cur_slot].destroys.mems.push_back({rt_scratch_mem, false}); rt_scratch_mem = VK_NULL_HANDLE; }
+        } else {
+            flush_pending_cbs();
+            if (rt_scratch_buf) { DestroyBuffer(dev, rt_scratch_buf, nullptr); rt_scratch_buf = VK_NULL_HANDLE; }
+            if (rt_scratch_mem) { FreeMemory(dev, rt_scratch_mem, nullptr); rt_scratch_mem = VK_NULL_HANDLE; }
+        }
         rt_scratch_cap = 0; rt_scratch_bda = 0;
         VkDeviceSize alloc_sz = std::max<VkDeviceSize>(need, 16ull * 1024ull * 1024ull);
         VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, alloc_sz,
@@ -1942,6 +1953,8 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     VkPipeline resolve_pipe(uint64_t id);
     uint32_t warmup_compile_all_lazy_pipes(uint32_t num_threads, const std::string& pool_dir, ZstdDec& zstd);
     uint32_t precompile_lazy_pipe_subset(const std::vector<uint64_t>& cand_ids, uint32_t num_threads, const std::string& pool_dir, ZstdDec& zstd);
+    std::vector<uint64_t> init_chunk_bind_pipes;
+    uint32_t precompile_init_chunk_pipes(const std::string& pool_dir, const ZstdDec& zstd);
 
     static VkImageAspectFlags tap_full_aspect(VkFormat fmt, bool is_depth);
 
