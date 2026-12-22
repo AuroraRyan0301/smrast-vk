@@ -857,35 +857,60 @@ VkPipeline VkReplayEngine::resolve_pipe(uint64_t id) {
     return VK_NULL_HANDLE;
 }
 
-uint32_t VkReplayEngine::warmup_compile_all_lazy_pipes(uint32_t num_threads, const std::string& pool_dir, ZstdDec& zstd) {
+uint32_t VkReplayEngine::warmup_compile_all_lazy_pipes(uint32_t num_threads, const std::string& pool_dir, ZstdDec& zstd,
+                                                       const std::vector<uint64_t>* filter_ids, uint32_t flush_every) {
     if (lazy_pipes.empty()) return 0u;
     std::vector<uint64_t> ids;
-    ids.reserve(lazy_pipes.size());
-    for (const auto& kv : lazy_pipes) ids.push_back(kv.first);
-    std::sort(ids.begin(), ids.end());
+    if (filter_ids != nullptr) {
+        ids.reserve(std::min(lazy_pipes.size(), filter_ids->size()));
+        for (uint64_t id : *filter_ids) {
+            if (lazy_pipes.find(id) != lazy_pipes.end() && pipes.find(id) == pipes.end()) {
+                ids.push_back(id);
+            }
+        }
+        std::sort(ids.begin(), ids.end());
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    } else {
+        ids.reserve(lazy_pipes.size());
+        for (const auto& kv : lazy_pipes) {
+            if (pipes.find(kv.first) == pipes.end()) ids.push_back(kv.first);
+        }
+        std::sort(ids.begin(), ids.end());
+    }
+    if (ids.empty()) return 0u;
     cur_pool_dir = pool_dir;
     cur_zstd = &zstd;
-    const uint32_t n_th = std::max(1u, std::min<uint32_t>(num_threads, std::min<uint32_t>(16u, (uint32_t)ids.size())));
-    std::atomic<size_t> cursor{0u};
-    std::atomic<uint32_t> ok_cnt{0u};
-    warmup_parallel_ = (n_th > 1u);
-    auto run_worker = [&]() {
-        for (;;) {
-            size_t idx = cursor.fetch_add(1u, std::memory_order_relaxed);
-            if (idx >= ids.size()) break;
-            if (resolve_pipe(ids[idx]) != VK_NULL_HANDLE) ok_cnt.fetch_add(1u, std::memory_order_relaxed);
+    const size_t batch_sz = (flush_every > 0u) ? static_cast<size_t>(flush_every) : ids.size();
+    uint32_t total_ok = 0u;
+    for (size_t base = 0u; base < ids.size(); base += batch_sz) {
+        const size_t end = std::min(ids.size(), base + batch_sz);
+        const size_t count = end - base;
+        const uint32_t n_th = std::max(1u, std::min<uint32_t>(num_threads, std::min<uint32_t>(16u, static_cast<uint32_t>(count))));
+        std::atomic<size_t> cursor{base};
+        std::atomic<uint32_t> ok_cnt{0u};
+        warmup_parallel_ = (n_th > 1u);
+        auto run_worker = [&]() {
+            for (;;) {
+                size_t idx = cursor.fetch_add(1u, std::memory_order_relaxed);
+                if (idx >= end) break;
+                if (resolve_pipe(ids[idx]) != VK_NULL_HANDLE) ok_cnt.fetch_add(1u, std::memory_order_relaxed);
+            }
+        };
+        if (n_th == 1u) {
+            run_worker();
+        } else {
+            std::vector<std::thread> ths;
+            ths.reserve(n_th);
+            for (uint32_t i = 0u; i < n_th; ++i) ths.emplace_back(run_worker);
+            for (auto& th : ths) th.join();
         }
-    };
-    if (n_th == 1u) {
-        run_worker();
-    } else {
-        std::vector<std::thread> ths;
-        ths.reserve(n_th);
-        for (uint32_t i = 0u; i < n_th; ++i) ths.emplace_back(run_worker);
-        for (auto& th : ths) th.join();
+        warmup_parallel_ = false;
+        total_ok += ok_cnt.load(std::memory_order_relaxed);
+        if (end < ids.size() && flush_every > 0u) {
+            save_pcache();
+        }
     }
-    warmup_parallel_ = false;
-    return ok_cnt.load(std::memory_order_relaxed);
+    return total_ok;
 }
 
 uint32_t VkReplayEngine::precompile_lazy_pipe_subset(const std::vector<uint64_t>& cand_ids, uint32_t num_threads,

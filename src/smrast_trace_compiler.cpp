@@ -277,6 +277,27 @@ void copy_file_bytes(const std::string& src, const std::string& dst) {
     fclose(fo);
 }
 
+bool mkdir_parents(const std::string& path) {
+    if (path.empty()) return false;
+    std::string cur;
+    size_t i = 0;
+    if (path[0] == '/') { cur = "/"; i = 1; }
+    while (i < path.size()) {
+        size_t slash = path.find('/', i);
+        if (slash == std::string::npos) slash = path.size();
+        std::string part = path.substr(i, slash - i);
+        if (!part.empty()) {
+            if (!cur.empty() && cur.back() != '/') cur.push_back('/');
+            cur += part;
+            if (mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) {
+                return false;
+            }
+        }
+        i = slash + 1;
+    }
+    return true;
+}
+
 void make_symlink_if_exists(const std::string& src_abs, const std::string& dst_link) {
     struct stat st{};
     if (stat(src_abs.c_str(), &st) != 0) return;
@@ -297,11 +318,13 @@ struct GlobalPrescan {
     std::unordered_set<uint64_t> pingpong_ds_ids;
     std::unordered_map<uint64_t, uint64_t> pingpong_remap; // orig -> clone
     std::vector<bool> frame_can_pingpong; // true iff frame has 0 lifecycle ops & 0 non-pingpong bound DS writes
+    std::vector<uint16_t> frame_safe_depth; // exact proven inter-frame DS hazard depth (1..3)
 
     bool run(const std::string& src_abs, const std::string& pool_dir, const std::string& src_pool_compiled,
              const ZstdCodec& zstd, const std::vector<std::string>& init_chunk_files,
              const std::vector<std::string>& frame_files, bool want_prune, bool want_rename) {
         frame_can_pingpong.assign(frame_files.size(), false);
+        frame_safe_depth.assign(frame_files.size(), 1u);
         if (!want_prune && !want_rename) return true;
 
         std::unordered_map<uint64_t, std::vector<uint64_t>> pipe_to_mods;
@@ -311,7 +334,9 @@ struct GlobalPrescan {
         std::vector<std::pair<uint64_t, uint64_t>> unique_cbs;
         std::unordered_set<uint64_t> seen_cb_keys;
         std::vector<std::unordered_set<uint64_t>> frame_written_ds(frame_files.size());
+        std::vector<std::vector<uint64_t>> frame_cb_keys(frame_files.size());
         std::vector<bool> frame_has_lc(frame_files.size(), false);
+        std::vector<bool> frame_has_sparse(frame_files.size(), false);
 
         auto scan_stream = [&](Cursor& c, int frame_idx) -> bool {
             std::unordered_set<uint64_t> f_cdst, f_csrc, f_udst;
@@ -413,7 +438,8 @@ struct GlobalPrescan {
                     }
                     case SMCL_OP_CREATE_COMP_PIPE: {
                         uint64_t pid = c.u64(); (void)c.u64(); uint64_t mid = c.u64();
-                        if (mid) pipe_to_mods[pid].push_back(mid);
+                        auto& mv = pipe_to_mods[pid];
+                        if (mid) mv.push_back(mid);
                         c.skip_str(); skip_stage_extras(c);
                         break;
                     }
@@ -481,7 +507,9 @@ struct GlobalPrescan {
                     case SMCL_OP_HOST_SIGNAL_SEM: c.bytes(16); break;
                     case SMCL_OP_SUBMIT_CB_POOL: {
                         uint64_t h0 = c.u64(), h1 = c.u64(); (void)c.u32();
-                        if (seen_cb_keys.insert(cb_key(h0, h1)).second) unique_cbs.push_back({h0, h1});
+                        const uint64_t ck = cb_key(h0, h1);
+                        if (seen_cb_keys.insert(ck).second) unique_cbs.push_back({h0, h1});
+                        if (frame_idx >= 0) frame_cb_keys[frame_idx].push_back(ck);
                         break;
                     }
                     case SMCL_OP_REGISTER_QUEUE: c.bytes(25); break;
@@ -495,7 +523,9 @@ struct GlobalPrescan {
                         uint32_t cc = c.u32();
                         for (uint32_t i = 0; i < cc && c.ok; ++i) {
                             uint64_t h0 = c.u64(), h1 = c.u64(); (void)c.u32();
-                            if (seen_cb_keys.insert(cb_key(h0, h1)).second) unique_cbs.push_back({h0, h1});
+                            const uint64_t ck = cb_key(h0, h1);
+                            if (seen_cb_keys.insert(ck).second) unique_cbs.push_back({h0, h1});
+                            if (frame_idx >= 0) frame_cb_keys[frame_idx].push_back(ck);
                         }
                         uint32_t sc = c.u32(); c.bytes(static_cast<size_t>(sc) * 24u);
                         break;
@@ -506,7 +536,9 @@ struct GlobalPrescan {
                         uint32_t cc = c.u32();
                         for (uint32_t i = 0; i < cc && c.ok; ++i) {
                             uint64_t h0 = c.u64(), h1 = c.u64(); (void)c.u32();
-                            if (seen_cb_keys.insert(cb_key(h0, h1)).second) unique_cbs.push_back({h0, h1});
+                            const uint64_t ck = cb_key(h0, h1);
+                            if (seen_cb_keys.insert(ck).second) unique_cbs.push_back({h0, h1});
+                            if (frame_idx >= 0) frame_cb_keys[frame_idx].push_back(ck);
                         }
                         uint32_t sc = c.u32(); c.bytes(static_cast<size_t>(sc) * 25u);
                         break;
@@ -518,7 +550,7 @@ struct GlobalPrescan {
                             uint32_t ioc = c.u32(); for (uint32_t j = 0; j < ioc && c.ok; ++j) { c.bytes(8); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * 36u); }
                             uint32_t ibc = c.u32(); for (uint32_t j = 0; j < ibc && c.ok; ++j) { c.bytes(8); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * (sizeof(VkImageSubresource) + sizeof(VkOffset3D) + sizeof(VkExtent3D) + 20u)); }
                         }
-                        if (frame_idx >= 0) frame_has_lc[frame_idx] = true;
+                        if (frame_idx >= 0) { frame_has_lc[frame_idx] = true; frame_has_sparse[frame_idx] = true; }
                         break;
                     }
                     case SMCL_OP_BIND_SPARSE_MQ: {
@@ -531,7 +563,7 @@ struct GlobalPrescan {
                             uint32_t ioc = c.u32(); for (uint32_t j = 0; j < ioc && c.ok; ++j) { c.bytes(8); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * 36u); }
                             uint32_t ibc = c.u32(); for (uint32_t j = 0; j < ibc && c.ok; ++j) { c.bytes(8); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * (sizeof(VkImageSubresource) + sizeof(VkOffset3D) + sizeof(VkExtent3D) + 20u)); }
                         }
-                        if (frame_idx >= 0) frame_has_lc[frame_idx] = true;
+                        if (frame_idx >= 0) { frame_has_lc[frame_idx] = true; frame_has_sparse[frame_idx] = true; }
                         break;
                     }
                     case SMCL_OP_PRESENT: c.bytes(20); break;
@@ -588,14 +620,26 @@ struct GlobalPrescan {
             Cursor fc{pkt.data(), pkt.size(), 28, true};
             if (!scan_stream(fc, static_cast<int>(idx))) return false;
         }
-        // Scan every unique CB blob ONCE
+        // Scan every unique CB blob ONCE (also record per-CB bound DS sets for exact inter-frame hazard distance)
+        std::unordered_map<uint64_t, std::vector<uint64_t>> cb_bound_ds;
+        cb_bound_ds.reserve(unique_cbs.size());
         std::vector<uint8_t> cb_bin;
+        std::unordered_set<uint64_t> tmp_cb_ds;
         for (const auto& h : unique_cbs) {
             std::string pf = find_src_pool_file(pool_dir, src_pool_compiled, h.first, h.second, "cb");
             if (pf.empty()) continue;
             cb_bin.clear();
             if (zstd.read_file(pf, cb_bin)) {
-                sm_scan_and_rewrite_cb_blob(cb_bin.data(), cb_bin.size(), &live_pipes, &bound_ds_ids, nullptr, nullptr);
+                tmp_cb_ds.clear();
+                sm_scan_and_rewrite_cb_blob(cb_bin.data(), cb_bin.size(), &live_pipes, &tmp_cb_ds, nullptr, nullptr);
+                if (!tmp_cb_ds.empty()) {
+                    auto& vec = cb_bound_ds[cb_key(h.first, h.second)];
+                    vec.reserve(tmp_cb_ds.size());
+                    for (uint64_t d : tmp_cb_ds) {
+                        bound_ds_ids.insert(d);
+                        vec.push_back(d);
+                    }
+                }
             }
         }
         // Derive live_mods from live_pipes
@@ -642,6 +686,49 @@ struct GlobalPrescan {
                 if (frame_can_pingpong[idx]) can_pp_cnt++;
             }
             printf("[smrast_trace_compile]   eligible ping-pong frames: %zu/%zu\n", can_pp_cnt, frame_files.size());
+            if (can_pp_cnt == 0u && !pingpong_remap.empty()) {
+                printf("[smrast_trace_compile]   0 eligible ping-pong frames -> skipping %zu unused Bank-1 DS clones\n",
+                       pingpong_remap.size());
+                pingpong_ds_ids.clear();
+                pingpong_remap.clear();
+            }
+        }
+        // Exact inter-frame DS WAR hazard distance per frame (1..3):
+        // Frame idx conflicts with in-flight frame (idx - d) iff idx mutates a non-pingpong DS bound in (idx - d)
+        // or performs live sparse page-table updates. Deferred destroys & timeline-ordered uploads are ring-safe.
+        {
+            std::vector<std::unordered_set<uint64_t>> frame_bound_ds(frame_files.size());
+            for (size_t idx = 0; idx < frame_files.size(); ++idx) {
+                for (uint64_t ck : frame_cb_keys[idx]) {
+                    auto it = cb_bound_ds.find(ck);
+                    if (it != cb_bound_ds.end()) {
+                        for (uint64_t d : it->second) frame_bound_ds[idx].insert(d);
+                    }
+                }
+            }
+            for (size_t idx = 0; idx < frame_files.size(); ++idx) {
+                if (frame_has_sparse[idx]) {
+                    frame_safe_depth[idx] = 1u;
+                    continue;
+                }
+                auto conflicts_with = [&](size_t prev_idx) -> bool {
+                    if (frame_has_sparse[prev_idx]) return true;
+                    const auto& pbound = frame_bound_ds[prev_idx];
+                    if (pbound.empty()) return false;
+                    for (uint64_t wds : frame_written_ds[idx]) {
+                        if (pingpong_ds_ids.count(wds) != 0) continue;
+                        if (pbound.count(wds) != 0) return true;
+                    }
+                    return false;
+                };
+                uint16_t sd = 3u;
+                if (idx >= 1u && conflicts_with(idx - 1u)) {
+                    sd = 1u;
+                } else if (idx >= 2u && conflicts_with(idx - 2u)) {
+                    sd = 2u;
+                }
+                frame_safe_depth[idx] = sd;
+            }
         }
         double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         printf("[smrast_trace_compile] Prescan done in %.1fs: unique_cbs=%zu, live_pipes=%zu/%zu, live_mods=%zu, pingpong_ds=%zu\n",
@@ -666,6 +753,7 @@ struct TraceCompileState {
     uint8_t active_lanes_since_upload = 0x7u;
     std::unordered_map<uint64_t, uint64_t> sem_values;
     std::unordered_map<uint64_t, uint8_t> sem_types;
+    std::unordered_map<uint64_t, uint32_t> bin_sem_tokens;
     std::unordered_set<uint64_t> gpu_writable_bufs;
     std::unordered_set<uint64_t> gpu_writable_mems;
     std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> buf_to_mem; // buf_id -> (mem_id, mem_off)
@@ -855,6 +943,11 @@ struct TraceCompileState {
                     if (opts.prune_dead_objects) {
                         if (kind == SMCL_DESTROY_PIPE && prescan.live_pipes.count(oid) == 0) break;
                         if (kind == SMCL_DESTROY_MOD && prescan.live_mods.count(oid) == 0) break;
+                    }
+                    if (kind == SMCL_DESTROY_SEM) {
+                        sem_values.erase(oid);
+                        sem_types.erase(oid);
+                        bin_sem_tokens.erase(oid);
                     }
                     flush_copy_ds_epoch(out, false);
                     ds_opt.on_handle_event(kind, oid);
@@ -1326,7 +1419,7 @@ struct TraceCompileState {
                 }
                 case SMCL_OP_CREATE_SEMAPHORE: {
                     uint64_t sid = c.u64(); uint8_t sty = c.u8(); uint64_t ival = c.u64();
-                    sem_types[sid] = sty; sem_values[sid] = ival;
+                    sem_types[sid] = sty; sem_values[sid] = ival; bin_sem_tokens[sid] = 0u;
                     out_has_lifecycle = true;
                     append_raw(out, c.p + op_start, c.off - op_start);
                     break;
@@ -1336,7 +1429,9 @@ struct TraceCompileState {
                     uint64_t sid = c.u64(); uint64_t val = c.u64();
                     auto& cur_v = sem_values[sid];
                     if (val > cur_v) cur_v = val;
-                    append_raw(out, c.p + op_start, c.off - op_start);
+                    if (!opts.flatten_single_queue) {
+                        append_raw(out, c.p + op_start, c.off - op_start);
+                    }
                     break;
                 }
                 case SMCL_OP_SUBMIT_CB_POOL: {
@@ -1367,16 +1462,34 @@ struct TraceCompileState {
                     break;
                 }
                 case SMCL_OP_ACQUIRE_SYNC: {
-                    c.bytes(32);
-                    append_raw(out, c.p + op_start, c.off - op_start);
+                    // Wire layout: swapchain(8), img_idx(4), sem(8), fence(8), vk_result(4) = 32B
+                    (void)c.u64(); (void)c.u32();
+                    uint64_t acq_sem = c.u64();
+                    (void)c.u64();
+                    int32_t vr = static_cast<int32_t>(c.u32());
+                    if (c.ok && acq_sem != 0ull && (vr == 0 || vr == 1000001003 /* VK_SUBOPTIMAL_KHR */)) {
+                        bin_sem_tokens[acq_sem]++;
+                    }
+                    if (!opts.flatten_single_queue) {
+                        append_raw(out, c.p + op_start, c.off - op_start);
+                    }
                     break;
                 }
                 case SMCL_OP_PRESENT_SYNC: {
+                    // Wire layout: queue_id(8), swapchain_id(8), img_idx(4), vk_result(4), wc(4), wait_sems[wc](8*wc)
                     c.bytes(24);
                     uint32_t wc = c.u32();
                     if (!c.ok || wc > (c.len - c.off) / 8u) { c.ok = false; break; }
-                    c.bytes(static_cast<size_t>(wc) * 8u);
-                    append_raw(out, c.p + op_start, c.off - op_start);
+                    for (uint32_t i = 0; i < wc && c.ok; ++i) {
+                        uint64_t ws = c.u64();
+                        if (ws != 0ull) {
+                            auto bit = bin_sem_tokens.find(ws);
+                            if (bit != bin_sem_tokens.end() && bit->second > 0u) bit->second--;
+                        }
+                    }
+                    if (!opts.flatten_single_queue) {
+                        append_raw(out, c.p + op_start, c.off - op_start);
+                    }
                     break;
                 }
                 case SMCL_OP_SUBMIT_MQ_V2: {
@@ -1406,16 +1519,28 @@ struct TraceCompileState {
                     if (!c.ok) break;
                     submits_in++;
                     bool all_waits_satisfied = true;
+                    std::unordered_map<uint64_t, uint32_t> bin_req;
                     for (const auto& w : waits) {
-                        if (!w.is_timeline) { all_waits_satisfied = false; break; }
-                        auto vit = sem_values.find(w.sem_id);
-                        if (vit == sem_values.end() || vit->second < w.value) { all_waits_satisfied = false; break; }
+                        if (w.sem_id == 0ull) continue;
+                        if (w.is_timeline) {
+                            if (w.value == 0ull) continue;
+                            auto vit = sem_values.find(w.sem_id);
+                            if (vit == sem_values.end() || vit->second < w.value) { all_waits_satisfied = false; break; }
+                        } else {
+                            const uint32_t need = ++bin_req[w.sem_id];
+                            auto bit = bin_sem_tokens.find(w.sem_id);
+                            if (bit == bin_sem_tokens.end() || bit->second < need) { all_waits_satisfied = false; break; }
+                        }
                     }
                     if (all_waits_satisfied) {
-                        for (const auto& s : sigs) {
-                            if (s.is_timeline) {
-                                auto& cur_v = sem_values[s.sem_id];
-                                if (s.value > cur_v) cur_v = s.value;
+                        for (const auto& kv : bin_req) bin_sem_tokens[kv.first] -= kv.second;
+                        for (const auto& sg : sigs) {
+                            if (sg.sem_id == 0ull) continue;
+                            if (sg.is_timeline) {
+                                auto& cur_v = sem_values[sg.sem_id];
+                                if (sg.value > cur_v) cur_v = sg.value;
+                            } else {
+                                bin_sem_tokens[sg.sem_id]++;
                             }
                         }
                     }
@@ -1474,9 +1599,13 @@ struct TraceCompileState {
                     for (const auto& cb : cbs) {
                         append_u64(out, cb.h0); append_u64(out, cb.h1); append_u32(out, cb.raw_len);
                     }
-                    append_u32(out, sc);
-                    for (const auto& s : sigs) {
-                        append_u64(out, s.sem_id); append_u64(out, s.value); append_u64(out, s.stage_mask); append_u8(out, s.is_timeline);
+                    if (do_flatten) {
+                        append_u32(out, 0u);
+                    } else {
+                        append_u32(out, sc);
+                        for (const auto& s : sigs) {
+                            append_u64(out, s.sem_id); append_u64(out, s.value); append_u64(out, s.stage_mask); append_u8(out, s.is_timeline);
+                        }
                     }
                     break;
                 }
@@ -1503,16 +1632,33 @@ struct TraceCompileState {
                     submits_in++;
 
                     bool all_waits_satisfied = true;
+                    std::unordered_map<uint64_t, uint32_t> bin_req;
                     for (const auto& w : waits) {
+                        if (w.sem_id == 0ull) continue;
                         auto tit = sem_types.find(w.sem_id);
-                        if (tit != sem_types.end() && tit->second == 0u) { all_waits_satisfied = false; break; }
-                        auto vit = sem_values.find(w.sem_id);
-                        if (vit == sem_values.end() || vit->second < w.value) { all_waits_satisfied = false; break; }
+                        const bool is_tl = (tit == sem_types.end() || tit->second != 0u);
+                        if (is_tl) {
+                            if (w.value == 0ull) continue;
+                            auto vit = sem_values.find(w.sem_id);
+                            if (vit == sem_values.end() || vit->second < w.value) { all_waits_satisfied = false; break; }
+                        } else {
+                            const uint32_t need = ++bin_req[w.sem_id];
+                            auto bit = bin_sem_tokens.find(w.sem_id);
+                            if (bit == bin_sem_tokens.end() || bit->second < need) { all_waits_satisfied = false; break; }
+                        }
                     }
                     if (all_waits_satisfied) {
+                        for (const auto& kv : bin_req) bin_sem_tokens[kv.first] -= kv.second;
                         for (const auto& sg : sigs) {
-                            auto& cv = sem_values[sg.sem_id];
-                            if (sg.value > cv) cv = sg.value;
+                            if (sg.sem_id == 0ull) continue;
+                            auto tit = sem_types.find(sg.sem_id);
+                            const bool is_tl = (tit == sem_types.end() || tit->second != 0u);
+                            if (is_tl) {
+                                auto& cv = sem_values[sg.sem_id];
+                                if (sg.value > cv) cv = sg.value;
+                            } else {
+                                bin_sem_tokens[sg.sem_id]++;
+                            }
                         }
                     }
 
@@ -1568,8 +1714,12 @@ struct TraceCompileState {
                     }
                     append_u32(out, cc);
                     for (const auto& cb : cbs) { append_u64(out, cb.h0); append_u64(out, cb.h1); append_u32(out, cb.raw_len); }
-                    append_u32(out, sc);
-                    for (const auto& sg : sigs) { append_u64(out, sg.sem_id); append_u64(out, sg.value); append_u64(out, sg.stage_mask); }
+                    if (do_flatten) {
+                        append_u32(out, 0u);
+                    } else {
+                        append_u32(out, sc);
+                        for (const auto& sg : sigs) { append_u64(out, sg.sem_id); append_u64(out, sg.value); append_u64(out, sg.stage_mask); }
+                    }
                     break;
                 }
                 case SMCL_OP_QUEUE_BIND_SPARSE: {
@@ -1592,21 +1742,39 @@ struct TraceCompileState {
                     uint8_t qslot = c.u8();
                     uint32_t wc = c.u32();
                     bool all_waits_satisfied = true;
+                    std::unordered_map<uint64_t, uint32_t> bin_req;
                     for (uint32_t i = 0; i < wc && c.ok; ++i) {
                         uint64_t sid = c.u64(), val = c.u64();
+                        if (sid == 0ull) continue;
                         auto tit = sem_types.find(sid);
-                        if (tit != sem_types.end() && tit->second == 0u) all_waits_satisfied = false;
-                        auto vit = sem_values.find(sid);
-                        if (vit == sem_values.end() || vit->second < val) all_waits_satisfied = false;
+                        const bool is_tl = (tit == sem_types.end() || tit->second != 0u);
+                        if (is_tl) {
+                            if (val == 0ull) continue;
+                            auto vit = sem_values.find(sid);
+                            if (vit == sem_values.end() || vit->second < val) all_waits_satisfied = false;
+                        } else {
+                            const uint32_t need = ++bin_req[sid];
+                            auto bit = bin_sem_tokens.find(sid);
+                            if (bit == bin_sem_tokens.end() || bit->second < need) all_waits_satisfied = false;
+                        }
                     }
                     uint32_t sc = c.u32();
                     std::vector<std::pair<uint64_t, uint64_t>> sigs(sc);
+                    if (all_waits_satisfied) {
+                        for (const auto& kv : bin_req) bin_sem_tokens[kv.first] -= kv.second;
+                    }
                     for (uint32_t i = 0; i < sc && c.ok; ++i) {
                         uint64_t sid = c.u64(), val = c.u64();
                         sigs[i] = {sid, val};
-                        if (all_waits_satisfied) {
-                            auto& cv = sem_values[sid];
-                            if (val > cv) cv = val;
+                        if (all_waits_satisfied && sid != 0ull) {
+                            auto tit = sem_types.find(sid);
+                            const bool is_tl = (tit == sem_types.end() || tit->second != 0u);
+                            if (is_tl) {
+                                auto& cv = sem_values[sid];
+                                if (val > cv) cv = val;
+                            } else {
+                                bin_sem_tokens[sid]++;
+                            }
                         }
                     }
                     const size_t payload_start = c.off;
@@ -1621,8 +1789,7 @@ struct TraceCompileState {
                         append_u8(out, SMCL_OP_BIND_SPARSE_MQ);
                         append_u8(out, 0u);
                         append_u32(out, 0u);
-                        append_u32(out, sc);
-                        for (const auto& sg : sigs) { append_u64(out, sg.first); append_u64(out, sg.second); }
+                        append_u32(out, 0u);
                         append_raw(out, c.p + payload_start, c.off - payload_start);
                         active_lanes_since_upload |= 0x1u;
                     } else {
@@ -1884,6 +2051,12 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
     const std::string stage_dir = dst_clean + ".staging." +
                                   std::to_string(static_cast<unsigned long long>(getpid())) + "." +
                                   std::to_string(static_cast<unsigned long long>(seq));
+    {
+        const size_t slash = stage_dir.find_last_of('/');
+        if (slash != std::string::npos && slash > 0u) {
+            (void)mkdir_parents(stage_dir.substr(0u, slash));
+        }
+    }
     remove_tree_recursive(stage_dir);
     if (mkdir(stage_dir.c_str(), 0755) != 0) {
         fprintf(stderr, "[smrast_trace_compile] ERROR: failed creating staging dir %s: %s\n",
@@ -2132,9 +2305,20 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
         }
 
         SmFramePipelineHint hint{};
-        if (can_pp_this && !has_lc && next_bank != st.prev_frame_bank) {
-            // Provably 2-deep concurrent: F uses Bank `next_bank`, F-1 uses Bank `prev_frame_bank` (disjoint!)
-            hint.safe_depth = 2u;
+        const uint16_t exact_sd = (idx < st.prescan.frame_safe_depth.size()) ? st.prescan.frame_safe_depth[idx] : 1u;
+        if (st.pingpong_active) {
+            if (can_pp_this && !has_lc && next_bank != st.prev_frame_bank) {
+                // Provably 2-deep concurrent: F uses Bank `next_bank`, F-1 uses Bank `prev_frame_bank` (disjoint!)
+                hint.safe_depth = 2u;
+                out_stats.frames_depth2++;
+            } else {
+                hint.safe_depth = 1u;
+                if (has_lc) hint.flags |= SMCL_PIPE_HINT_LIFECYCLE_OP;
+                else hint.flags |= SMCL_PIPE_HINT_DS_HAZARD_PREV1;
+                out_stats.frames_depth1++;
+            }
+        } else if (exact_sd >= 2u) {
+            hint.safe_depth = exact_sd;
             out_stats.frames_depth2++;
         } else {
             hint.safe_depth = 1u;
