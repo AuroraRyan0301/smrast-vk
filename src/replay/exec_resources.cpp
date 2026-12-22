@@ -543,6 +543,7 @@ bool VkReplayEngine::exec_op_resources(uint8_t op, Cursor& c, uint64_t fid) {
                 break;
             }
             case SMCL_DESTROY_QPOOL: {
+                qpool_dirty.on_destroy(oid);
                 auto it = qpools.find(oid);
                 if (it != qpools.end()) {
                     if (it->second) {

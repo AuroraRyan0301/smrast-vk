@@ -206,7 +206,7 @@ VkDescriptorPool VkReplayEngine::create_custom_dsl_pool(const DslMeta& meta, uin
         fl, max_sets, (uint32_t)dps.size(), dps.data()};
     VkDescriptorPool p = VK_NULL_HANDLE;
     if (CreateDescriptorPool(dev, &dpci, nullptr, &p) == VK_SUCCESS && p) {
-        dp_uab_list.push_back(p);
+        dp_custom_list.push_back(p);
         return p;
     }
     return VK_NULL_HANDLE;

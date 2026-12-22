@@ -28,6 +28,7 @@
 #include "smrast/replay/cow_map.h"
 #include "smrast/replay/resource_version.h"
 #include "smrast/replay/bda_relocator.h"
+#include "smrast/replay/replay_vvl_helpers.h"
 #include "smrast/replay/image_layout_tracker.h"
 #include "smrast/replay/checkpoint.h"
 #include "smrast/replay/ds_rename.h"
@@ -530,6 +531,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
 
     std::vector<VkDescriptorPool> dp_list;
     std::vector<VkDescriptorPool> dp_uab_list;
+    std::vector<VkDescriptorPool> dp_custom_list;
     struct DslMeta {
         bool is_uab = false;
         bool is_uab_uwp = false;
@@ -1548,6 +1550,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     std::unordered_map<uint64_t, VkSampleCountFlagBits> pipe_dyn_samples;
     std::unordered_map<uint64_t, VkDescriptorSet> dss;
     std::unordered_map<uint64_t, VkQueryPool> qpools;
+    smrast::replay::QueryPoolDirtyTracker qpool_dirty;
 #ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
     std::unordered_map<uint64_t, VkAccelerationStructureKHR> asses;
     std::unordered_map<uint64_t, uint64_t> as_sizes;
