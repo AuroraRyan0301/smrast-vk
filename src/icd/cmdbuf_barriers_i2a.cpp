@@ -431,7 +431,7 @@ void sm_begin_pass_clear_mrt(SmCommandBuffer* scb, SmImage* col_imgs[SM_MAX_MRT]
     if (can_dma_clear || can_tma_fast) {
         for (uint32_t i = 0; i < SM_MAX_MRT; ++i) {
             if (!(clear_mask & (1u << i)) || !col_imgs[i]) continue;
-            if (col_imgs[i]->has_mem_alias_overlap) clr_rg_ok = false;
+            if (!sm_img_rg_alias_trackable(col_imgs[i])) clr_rg_ok = false;
             else if (clr_rg_cnt < 10u) { clr_rg_imgs[clr_rg_cnt] = col_imgs[i]; clr_rg_mips[clr_rg_cnt] = 0xFFFFu; clr_rg_lays[clr_rg_cnt] = 0xFFFFu; clr_rg_cnt++; }
             uint32_t bc = sm_format_bpp_code(col_imgs[i]->format);
             if (bc == 1u && clear_words[i][0] != clear_words[i][1]) { can_dma_clear = false; }
@@ -443,7 +443,7 @@ void sm_begin_pass_clear_mrt(SmCommandBuffer* scb, SmImage* col_imgs[SM_MAX_MRT]
             }
         }
         if ((clear_mask & (256u | 1024u)) && dep_img) {
-            if (dep_img->has_mem_alias_overlap) clr_rg_ok = false;
+            if (!sm_img_rg_alias_trackable(dep_img)) clr_rg_ok = false;
             else if (clr_rg_cnt < 10u) { clr_rg_imgs[clr_rg_cnt] = dep_img; clr_rg_mips[clr_rg_cnt] = 0xFFFFu; clr_rg_lays[clr_rg_cnt] = 0xFFFFu; clr_rg_cnt++; }
         }
     }
@@ -454,7 +454,7 @@ void sm_begin_pass_clear_mrt(SmCommandBuffer* scb, SmImage* col_imgs[SM_MAX_MRT]
         bool need_clr_bar = (kNoRgBarElideClr || !clr_rg_ok || clr_xfer_haz || scb->barriers.comp_img_unknown);
         if (!need_clr_bar && scb->barriers.comp_for(smrast::icd::kStageCompute)) {
             for (uint32_t c = 0u; c < clr_rg_cnt && !need_clr_bar; ++c)
-                need_clr_bar = scb->barriers.has_comp_img_conflict(clr_rg_imgs[c], 0u, 0xFFFFu, 0u, 0xFFFFu, true);
+                { auto _cm = sm_img_mem_span(clr_rg_imgs[c]); need_clr_bar = scb->barriers.has_comp_img_conflict(clr_rg_imgs[c], 0u, 0xFFFFu, 0u, 0xFFFFu, true, &_cm); }
         }
         if (need_clr_bar) emit_compute_ready_barrier(scb);
         if (sm_hopper_try_clear(scb, col_imgs, dep_img, W, H, clear_mask, clear_words, clear_depth, clear_stencil, is_partial, clear_rect) ||

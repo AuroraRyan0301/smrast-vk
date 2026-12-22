@@ -173,7 +173,7 @@ void DrawCoreCtx::execute_single_draw() {
                              !scb->cond_render_active);
         for (uint32_t r = 0u; r < num_col && can_rg_track; ++r) {
             if (!col_imgs[r] || ((pipe->color_write_mask[r] & 0xFu) == 0u && !(r == 0u && absorb_dclr))) continue;
-            if (col_imgs[r]->has_mem_alias_overlap || !((r == 0u && can_direct_img_quad) || col_imgs[r]->linear_aliased)) {
+            if (!sm_img_rg_alias_trackable(col_imgs[r]) || !((r == 0u && can_direct_img_quad) || col_imgs[r]->linear_aliased)) {
                 can_rg_track = false;
                 break;
             }
@@ -184,7 +184,7 @@ void DrawCoreCtx::execute_single_draw() {
         }
         if (rg_wr_cnt == 0u) can_rg_track = false;
         if (can_rg_track && (eff_dtest || eff_stest) && dep_img) {
-            if (dep_img->has_mem_alias_overlap) can_rg_track = false;
+            if (!sm_img_rg_alias_trackable(dep_img)) can_rg_track = false;
             else if (rg_rd_cnt < 32u) rg_rd_imgs[rg_rd_cnt++] = dep_img;
             else can_rg_track = false;
         }
@@ -218,7 +218,7 @@ void DrawCoreCtx::execute_single_draw() {
                     }
                     for (SmImage* ri : dm->imgs) {
                         if (!ri) continue;
-                        if (ri->has_mem_alias_overlap || rg_rd_cnt >= 32u) { can_rg_track = false; break; }
+                        if (!sm_img_rg_alias_trackable(ri) || rg_rd_cnt >= 32u) { can_rg_track = false; break; }
                         rg_rd_imgs[rg_rd_cnt++] = ri;
                     }
                 } else if (scb->gfx_push_descs[s].active) {
@@ -226,10 +226,17 @@ void DrawCoreCtx::execute_single_draw() {
                 }
             }
         }
+        smrast::icd::TrackedImgMem rg_wr_mems[SM_MAX_MRT];
+        smrast::icd::TrackedImgMem rg_rd_mems[32];
+        if (can_rg_track) {
+            for (uint32_t i = 0u; i < rg_wr_cnt; ++i) rg_wr_mems[i] = sm_img_mem_span(rg_wr_imgs[i]);
+            for (uint32_t i = 0u; i < rg_rd_cnt; ++i) rg_rd_mems[i] = sm_img_mem_span(rg_rd_imgs[i]);
+        }
         bool need_q_bar = (!can_rg_track || quad_xfer_haz ||
                            scb->barriers.has_quad_conflict(
                                reinterpret_cast<const void* const*>(rg_wr_imgs), rg_wr_mips, rg_wr_lays, rg_wr_cnt,
-                               reinterpret_cast<const void* const*>(rg_rd_imgs), rg_rd_cnt, quad_reads_ssbo));
+                               reinterpret_cast<const void* const*>(rg_rd_imgs), rg_rd_cnt, quad_reads_ssbo,
+                               rg_wr_cnt ? rg_wr_mems : nullptr, rg_rd_cnt ? rg_rd_mems : nullptr));
         if (need_q_bar) emit_compute_ready_barrier(scb);
         // v1.8/v2.0 True 1-Dispatch Fused VS+FS Quad (+ Permanent GENERAL Direct imageStore -> 0 per-mip layout barriers!)
         uint32_t fs_dyn_off = slot * (uint32_t)sizeof(SmFsParamsUBO);

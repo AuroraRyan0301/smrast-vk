@@ -40,11 +40,27 @@ static inline void sm_cb_clear_comp_img_track(SmCommandBuffer* scb) {
     scb->barriers.clear_comp_img_track();
 }
 
+static inline bool sm_img_rg_alias_trackable(const SmImage* si) noexcept {
+    return si != nullptr && (!si->has_mem_alias_overlap || (si->bound_mem != VK_NULL_HANDLE && si->bound_size > 0ULL));
+}
+static inline smrast::icd::TrackedImgMem sm_img_mem_span(const SmImage* si) noexcept {
+    if (si && si->bound_mem != VK_NULL_HANDLE && si->bound_size > 0ULL) {
+        return { (uint64_t)(uintptr_t)si->bound_mem, (uint64_t)si->bound_off, (uint64_t)si->bound_off + (uint64_t)si->bound_size };
+    }
+    return {};
+}
 static inline void sm_cb_mark_comp_tracked_multi(SmCommandBuffer* scb,
                                                  SmImage* const* wr_imgs, const uint16_t* wr_mips, const uint16_t* wr_lays, uint32_t wr_cnt,
                                                  SmImage* const* rd_imgs, uint32_t rd_cnt, bool wrote_ssbo = false) {
+    smrast::icd::TrackedImgMem wr_mems[smrast::icd::BarrierTracker::kMaxCompWrImgs];
+    smrast::icd::TrackedImgMem rd_mems[smrast::icd::BarrierTracker::kMaxCompRdImgs];
+    const uint32_t wc = std::min<uint32_t>(wr_cnt, smrast::icd::BarrierTracker::kMaxCompWrImgs);
+    const uint32_t rc = std::min<uint32_t>(rd_cnt, smrast::icd::BarrierTracker::kMaxCompRdImgs);
+    for (uint32_t i = 0u; i < wc; ++i) wr_mems[i] = sm_img_mem_span(wr_imgs ? wr_imgs[i] : nullptr);
+    for (uint32_t i = 0u; i < rc; ++i) rd_mems[i] = sm_img_mem_span(rd_imgs ? rd_imgs[i] : nullptr);
     scb->barriers.mark_comp_tracked(reinterpret_cast<const void* const*>(wr_imgs), wr_mips, wr_lays, wr_cnt,
-                                    reinterpret_cast<const void* const*>(rd_imgs), rd_cnt, wrote_ssbo);
+                                    reinterpret_cast<const void* const*>(rd_imgs), rd_cnt, wrote_ssbo,
+                                    wc ? wr_mems : nullptr, rc ? rd_mems : nullptr);
 }
 
 static inline void sm_cb_mark_comp_tracked(SmCommandBuffer* scb, SmImage* wr_img, uint16_t wr_mip, uint16_t wr_lay,

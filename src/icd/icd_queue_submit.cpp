@@ -2,6 +2,27 @@
 #include "icd_local.h"
 
 VKAPI_ATTR void VKAPI_CALL sm_DestroyDevice(VkDevice device, const VkAllocationCallbacks*) {
+    if (g_sm_cpu_prof_env && g_sm_cpu_prof.frames.load(std::memory_order_relaxed) == 0u) {
+        auto tk = [](std::atomic<uint64_t>& a) { return a.exchange(0, std::memory_order_relaxed); };
+        double ms = 1.0 / 1.0e6;
+        uint64_t dn = tk(g_sm_cpu_prof.draw_n);
+        if (dn > 0u) {
+            fprintf(stderr,
+                "[SmCpuProf-Total] draw=%.1fms(%llu fast=%llu | ds=%.1f mat=%.1f[h=%llu m=%llu nm=%llu] ubo=%.1f) flush=%.1fms(%llu | wfl=%.1f/%llu) updDS=%.1fms(%llu real=%.1f) bindDS=%.1fms(%llu) bar2=%.1fms(%llu) rp=%.1fms(%llu) endCB=%.1fms(%llu)\n",
+                tk(g_sm_cpu_prof.draw_ns) * ms, (unsigned long long)dn, (unsigned long long)tk(g_sm_cpu_prof.draw_fast_n),
+                tk(g_sm_cpu_prof.draw_ds_ns) * ms, tk(g_sm_cpu_prof.draw_mat_ns) * ms,
+                (unsigned long long)tk(g_sm_cpu_prof.mat_hit_n), (unsigned long long)tk(g_sm_cpu_prof.mat_miss_n), (unsigned long long)tk(g_sm_cpu_prof.mat_nomru_n),
+                tk(g_sm_cpu_prof.draw_ubo_ns) * ms,
+                tk(g_sm_cpu_prof.flush_ns) * ms, (unsigned long long)tk(g_sm_cpu_prof.flush_n),
+                tk(g_sm_cpu_prof.wave_fl_ns) * ms, (unsigned long long)tk(g_sm_cpu_prof.wave_fl_n),
+                tk(g_sm_cpu_prof.upd_ds_ns) * ms, (unsigned long long)tk(g_sm_cpu_prof.upd_ds_n), tk(g_sm_cpu_prof.upd_ds_real_ns) * ms,
+                tk(g_sm_cpu_prof.bind_ds_ns) * ms, (unsigned long long)tk(g_sm_cpu_prof.bind_ds_n),
+                tk(g_sm_cpu_prof.bar_ns) * ms, (unsigned long long)tk(g_sm_cpu_prof.bar_n),
+                tk(g_sm_cpu_prof.rp_ns) * ms, (unsigned long long)tk(g_sm_cpu_prof.rp_n),
+                tk(g_sm_cpu_prof.endcb_ns) * ms, (unsigned long long)tk(g_sm_cpu_prof.endcb_n));
+            fflush(stderr);
+        }
+    }
     auto* dev = reinterpret_cast<SmDevice*>(device);
     if (!dev) return;
     sm_stop_async_compiler(dev);

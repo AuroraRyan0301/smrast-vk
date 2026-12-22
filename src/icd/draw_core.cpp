@@ -565,18 +565,27 @@ eff_dop == VK_COMPARE_OP_GREATER || eff_dop == VK_COMPARE_OP_GREATER_OR_EQUAL);
     fq_2tri_depth = (!kNoFqDepthWrite && !fq_no_depth && !fq_ro_dtest && total_tris == 2u &&
 dep_img != nullptr && !eff_db_en && fq_ro_stest_ok &&
 !eff_stest && !any_blend && !pipe->logic_op_enable && !occ_active);
-    bool fused_quad_elig = (!is_indirect && !use_emit && !scb->layered_stack_in_draw && !poly_non_fill && !do_xfb &&
-                            topo_code <= 2u && total_tris <= 2u &&
-                            !eff_no_fs && pipe->fs_comp_pipe != nullptr && !pipe->is_null_fs_stencil &&
-                            (fq_no_depth || fq_ro_dtest || fq_1tri_depth || fq_2tri_depth));
-    static const bool kBatchBlendPeel = (true);
-    bool blend_m4_elig = (any_blend && !fused_quad_elig && !direct_2d && !wave_a2_m4 &&
-                          !poly_non_fill && !use_late_z && !occ_active && !eff_no_fs && pipe->fs_comp_pipe != nullptr &&
-                          !pipe->is_null_fs_stencil && (is_indirect || use_emit || gs_bypass_layer || total_tris > 2u));
     const bool lay_batch_ok = (!scb->layered_stack_in_draw || (gs_bypass_layer && !is_indirect && !use_emit && !eff_db_en));
     const bool m4_hw_ready = (dev->has_bda && S_init.tile_count_bda != 0ULL && S_init.tile_bins_bda != 0ULL &&
                               (pipe->fs_fused_blend_ok || pipe->fs_fused_depth_ok) &&
                               (!eff_stest || (dep_img != nullptr && dep_img->stencil_buf != VK_NULL_HANDLE)));
+    static const bool kBatchBlendPeel = (true);
+    // Wave 3: Route VB-backed indexed 2-triangle blended quads (UI boxes / sprite / decal quads) into MegaBatch
+    // so consecutive sub-screen quads coalesce into one tile-culled Mode-4 batch instead of N fullscreen vsfs_quad launches.
+    const bool subscreen_blend_quad = (kBatchBlendPeel && any_blend && total_tris == 2u && indexed &&
+                                       pipe->vsfs_vb_count > 0u && m4_hw_ready && !is_indirect && !use_emit &&
+                                       lay_batch_ok && !direct_2d && !wave_a2_m4 && !poly_non_fill && topo_code <= 2u &&
+                                       !use_late_z && !occ_active && !eff_no_fs && pipe->fs_comp_pipe != nullptr &&
+                                       !pipe->is_null_fs_stencil && !pipe->logic_op_enable && stencil_batch_ok &&
+                                       !needs_stencil_dfail && !do_xfb && !eff_rast_discard && !scb->cond_render_active &&
+                                       dyn_off_fit && !has_push_desc && ((uint64_t)W * (uint64_t)H >= 512ULL * 512ULL));
+    bool fused_quad_elig = (!subscreen_blend_quad && !is_indirect && !use_emit && !scb->layered_stack_in_draw && !poly_non_fill && !do_xfb &&
+                            topo_code <= 2u && total_tris <= 2u &&
+                            !eff_no_fs && pipe->fs_comp_pipe != nullptr && !pipe->is_null_fs_stencil &&
+                            (fq_no_depth || fq_ro_dtest || fq_1tri_depth || fq_2tri_depth));
+    bool blend_m4_elig = (any_blend && !fused_quad_elig && !direct_2d && !wave_a2_m4 &&
+                          !poly_non_fill && !use_late_z && !occ_active && !eff_no_fs && pipe->fs_comp_pipe != nullptr &&
+                          !pipe->is_null_fs_stencil && (is_indirect || use_emit || gs_bypass_layer || total_tris > 2u || subscreen_blend_quad));
     bool batchable_blend_elig = (kBatchBlendPeel && blend_m4_elig && !use_emit && lay_batch_ok && !pipe->logic_op_enable &&
                                  stencil_batch_ok && !needs_stencil_dfail && !do_xfb && !eff_rast_discard &&
                                  (!pipe->fs_writes_depth || m4_hw_ready) && !scb->cond_render_active &&
@@ -719,7 +728,7 @@ dep_img != nullptr && !eff_db_en && fq_ro_stest_ok &&
     // Universal lossless Tile-SRAM Mode 4 (replaces all truncating peel / stipple / gl_FragDepth paths)
     const bool has_m4_fs = (!eff_no_fs && pipe->fs_comp_pipe != VK_NULL_HANDLE && !pipe->is_null_fs_stencil);
     const bool want_blend_m4 = (disp.allow_blend_peel && !wave_a2_m4 && any_blend && !fused_quad && !poly_non_fill &&
-                                !use_late_z && !occ_active && has_m4_fs && (is_indirect || use_emit || gs_bypass_layer || total_tris > 2u));
+                                !use_late_z && !occ_active && has_m4_fs && (is_indirect || use_emit || gs_bypass_layer || total_tris > 2u || subscreen_blend_quad));
     const bool want_depth_m4 = has_m4_fs && (wave_a2_m4 || (!fused_quad && use_late_z && !poly_non_fill && !want_blend_m4));
     const bool want_stipple_m4 = (eff_line_stipple_en && !want_blend_m4 && !want_depth_m4 && !fused_quad &&
                                   !poly_non_fill && !occ_active && has_m4_fs);

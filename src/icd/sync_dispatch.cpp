@@ -300,7 +300,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdDispatch(VkCommandBuffer cb, uint32_t x, uint32
                 }
                 for (SmImage* im : dm->imgs) {
                     if (!im) continue;
-                    if (im->has_mem_alias_overlap) { cs_rg_ok = false; break; }
+                    if (!sm_img_rg_alias_trackable(im)) { cs_rg_ok = false; break; }
                     if (dm->has_storage_img && (im->usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
                         if (cs_wr_cnt < 16u) { cs_wr_imgs[cs_wr_cnt] = im; cs_wr_mips[cs_wr_cnt] = 0xFFFFu; cs_wr_lays[cs_wr_cnt] = 0xFFFFu; cs_wr_cnt++; }
                         else { cs_rg_ok = false; break; }

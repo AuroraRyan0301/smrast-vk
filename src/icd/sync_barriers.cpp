@@ -86,12 +86,13 @@ static inline bool sm_barrier2_handle_lin_only(SmCommandBuffer* scb, const VkDep
                     const auto& b = di->pImageMemoryBarriers[i];
                     auto* si = from_h<SmImage>(b.image);
                     if (!si || !si->real_img) continue;
-                    if (si->has_mem_alias_overlap) { any_conflict = true; break; }
+                    if (!sm_img_rg_alias_trackable(si)) { any_conflict = true; break; }
                     const uint32_t m0 = b.subresourceRange.baseMipLevel;
                     const uint32_t mc = (b.subresourceRange.levelCount == VK_REMAINING_MIP_LEVELS) ? (si->mip_levels > m0 ? si->mip_levels - m0 : 1u) : b.subresourceRange.levelCount;
                     const uint32_t l0 = b.subresourceRange.baseArrayLayer;
                     const uint32_t lc = (b.subresourceRange.layerCount == VK_REMAINING_ARRAY_LAYERS) ? (si->array_layers > l0 ? si->array_layers - l0 : 1u) : b.subresourceRange.layerCount;
-                    any_conflict = scb->barriers.has_comp_img_conflict(si, m0, mc, l0, lc, (b.dstAccessMask & kWriteDst2) != 0ULL);
+                    const auto _sm2 = sm_img_mem_span(si);
+                    any_conflict = scb->barriers.has_comp_img_conflict(si, m0, mc, l0, lc, (b.dstAccessMask & kWriteDst2) != 0ULL, &_sm2);
                 }
                 if (!any_conflict) return true;
             }
@@ -1013,12 +1014,13 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier(
                             const auto& b = ibs[i];
                             auto* si = from_h<SmImage>(b.image);
                             if (!si || !si->real_img) continue;
-                            if (si->has_mem_alias_overlap) { any_conflict = true; break; }
+                            if (!sm_img_rg_alias_trackable(si)) { any_conflict = true; break; }
                             const uint32_t m0 = b.subresourceRange.baseMipLevel;
                             const uint32_t mc = (b.subresourceRange.levelCount == VK_REMAINING_MIP_LEVELS) ? (si->mip_levels > m0 ? si->mip_levels - m0 : 1u) : b.subresourceRange.levelCount;
                             const uint32_t l0 = b.subresourceRange.baseArrayLayer;
                             const uint32_t lc = (b.subresourceRange.layerCount == VK_REMAINING_ARRAY_LAYERS) ? (si->array_layers > l0 ? si->array_layers - l0 : 1u) : b.subresourceRange.layerCount;
-                            any_conflict = scb->barriers.has_comp_img_conflict(si, m0, mc, l0, lc, (b.dstAccessMask & kWriteDst1) != 0u);
+                            const auto _sm1 = sm_img_mem_span(si);
+                            any_conflict = scb->barriers.has_comp_img_conflict(si, m0, mc, l0, lc, (b.dstAccessMask & kWriteDst1) != 0u, &_sm1);
                         }
                         if (!any_conflict) return; // Wave 3D-3/3I: Disjoint Sync1 always_general barrier elided!
                     }
