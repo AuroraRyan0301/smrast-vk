@@ -42,6 +42,9 @@ void SmWriteCoalescer::on_alloc_mem(uint64_t mem_id, uint64_t size_bytes) {
     sh.alloc_size = size_bytes;
     sh.committed.clear();
     sh.staging.clear();
+    sh.known_valid.clear();
+    sh.valid_tag = 1u;
+    sh.has_valid_since_inv = false;
     sh.dirty_ivs.clear();
     sh.is_dirty = false;
 }
@@ -73,7 +76,8 @@ void SmWriteCoalescer::record_write(uint64_t mem_id, uint64_t off, const uint8_t
     if (sh.staging.size() < clamped_end) {
         sh.staging.resize(static_cast<size_t>(clamped_end), 0u);
         sh.committed.resize(static_cast<size_t>(clamped_end), 0u);
-        sh.known_valid.resize(static_cast<size_t>(clamped_end), 1u);
+        sh.known_valid.resize(static_cast<size_t>(clamped_end), sh.valid_tag);
+        sh.has_valid_since_inv = true;
     }
 
     uint8_t* dst = sh.staging.data() + off;
@@ -111,11 +115,13 @@ void SmWriteCoalescer::apply_external_committed_write(uint64_t mem_id, uint64_t 
     if (sh.staging.size() < clamped_end) {
         sh.staging.resize(static_cast<size_t>(clamped_end), 0u);
         sh.committed.resize(static_cast<size_t>(clamped_end), 0u);
-        sh.known_valid.resize(static_cast<size_t>(clamped_end), 1u);
+        sh.known_valid.resize(static_cast<size_t>(clamped_end), sh.valid_tag);
+        sh.has_valid_since_inv = true;
     }
     std::memcpy(sh.committed.data() + off, data, len);
     std::memcpy(sh.staging.data() + off, data, len);
-    std::memset(sh.known_valid.data() + off, 1u, len);
+    std::memset(sh.known_valid.data() + off, sh.valid_tag, len);
+    sh.has_valid_since_inv = true;
 }
 
 void SmWriteCoalescer::invalidate_gpu_write(uint64_t mem_id, uint64_t off, uint64_t len) {
@@ -133,9 +139,14 @@ void SmWriteCoalescer::invalidate_all_gpu_writes(uint64_t mem_id) {
     auto it = mems_.find(mem_id);
     if (it == mems_.end()) return;
     MemShadow& sh = it->second;
-    if (!sh.known_valid.empty()) {
+    if (sh.known_valid.empty() || !sh.has_valid_since_inv) return;
+    if (sh.valid_tag < 255u) {
+        sh.valid_tag++;
+    } else {
         std::memset(sh.known_valid.data(), 0u, sh.known_valid.size());
+        sh.valid_tag = 1u;
     }
+    sh.has_valid_since_inv = false;
 }
 
 bool SmWriteCoalescer::flush_epoch(uint8_t war_lane_mask, SmUploadBatch& out_batch) {
@@ -185,9 +196,11 @@ bool SmWriteCoalescer::flush_epoch(uint8_t war_lane_mask, SmUploadBatch& out_bat
         const uint8_t* stg = sh.staging.data();
         const uint8_t* com = sh.committed.data();
         const uint8_t* kvp = sh.known_valid.data();
+        const uint8_t cur_tag = sh.valid_tag;
+        const uint64_t cur_tag8 = 0x0101010101010101ull * static_cast<uint64_t>(cur_tag);
         bool any_unknown_in_mem = false;
         auto byte_eq_known = [&](uint64_t p) -> bool {
-            return kvp[p] != 0u && stg[p] == com[p];
+            return kvp[p] == cur_tag && stg[p] == com[p];
         };
         for (const auto& iv : merged) {
             uint64_t pos = iv.first;
@@ -198,7 +211,7 @@ bool SmWriteCoalescer::flush_epoch(uint8_t war_lane_mask, SmUploadBatch& out_bat
                     std::memcpy(&a, stg + pos, 8);
                     std::memcpy(&b, com + pos, 8);
                     std::memcpy(&kv8, kvp + pos, 8);
-                    if (kv8 != 0x0101010101010101ull || a != b) break;
+                    if (kv8 != cur_tag8 || a != b) break;
                     pos += 8;
                 }
                 while (pos < end && byte_eq_known(pos)) pos++;
@@ -207,7 +220,7 @@ bool SmWriteCoalescer::flush_epoch(uint8_t war_lane_mask, SmUploadBatch& out_bat
                 const uint64_t diff_start = pos;
                 while (pos < end) {
                     while (pos < end && !byte_eq_known(pos)) {
-                        if (kvp[pos] == 0u) any_unknown_in_mem = true;
+                        if (kvp[pos] != cur_tag) any_unknown_in_mem = true;
                         pos++;
                     }
                     uint64_t eq_start = pos;
@@ -216,7 +229,7 @@ bool SmWriteCoalescer::flush_epoch(uint8_t war_lane_mask, SmUploadBatch& out_bat
                         std::memcpy(&a, stg + pos, 8);
                         std::memcpy(&b, com + pos, 8);
                         std::memcpy(&kv8, kvp + pos, 8);
-                        if (kv8 != 0x0101010101010101ull || a != b) break;
+                        if (kv8 != cur_tag8 || a != b) break;
                         pos += 8;
                     }
                     while (pos < end && byte_eq_known(pos)) pos++;
@@ -243,7 +256,7 @@ bool SmWriteCoalescer::flush_epoch(uint8_t war_lane_mask, SmUploadBatch& out_bat
         auto range_all_known = [&](uint64_t r0, uint64_t r1) -> bool {
             if (r1 > sh.known_valid.size()) return false;
             for (uint64_t q = r0; q < r1; ++q) {
-                if (kvp[q] == 0u) return false;
+                if (kvp[q] != cur_tag) return false;
             }
             return true;
         };
@@ -270,7 +283,8 @@ bool SmWriteCoalescer::flush_epoch(uint8_t war_lane_mask, SmUploadBatch& out_bat
         if (sh.committed.size() < max_end) {
             sh.committed.resize(static_cast<size_t>(max_end), 0u);
             sh.staging.resize(static_cast<size_t>(max_end), 0u);
-            sh.known_valid.resize(static_cast<size_t>(max_end), 1u);
+            sh.known_valid.resize(static_cast<size_t>(max_end), cur_tag);
+            sh.has_valid_since_inv = true;
         }
         (void)any_unknown_in_mem;
 
@@ -312,6 +326,8 @@ bool SmWriteCoalescer::flush_epoch(uint8_t war_lane_mask, SmUploadBatch& out_bat
             const uint8_t* stg = sh.staging.data();
             const uint8_t* com = sh.committed.data();
             const uint8_t* kvp = sh.known_valid.data();
+            const uint8_t em_tag = sh.valid_tag;
+            const uint64_t em_tag8 = 0x0101010101010101ull * static_cast<uint64_t>(em_tag);
             for (const auto& sp : em.spans) {
                 const uint8_t* sp_p = stg + sp.dst_off;
                 const uint8_t* cp_p = com + sp.dst_off;
@@ -322,13 +338,13 @@ bool SmWriteCoalescer::flush_epoch(uint8_t war_lane_mask, SmUploadBatch& out_bat
                     std::memcpy(&sv, sp_p + k, 8);
                     std::memcpy(&cv, cp_p + k, 8);
                     std::memcpy(&kv8, kp_p + k, 8);
-                    if (kv8 != 0x0101010101010101ull) { all_known = false; break; }
+                    if (kv8 != em_tag8) { all_known = false; break; }
                     if (sv == 0ull) raw_z += 8u;
                     if (sv == cv) xor_z += 8u;
                 }
                 if (!all_known) break;
                 for (; k < sp.len; ++k) {
-                    if (kp_p[k] == 0u) { all_known = false; break; }
+                    if (kp_p[k] != em_tag) { all_known = false; break; }
                     if (sp_p[k] == 0u) raw_z++;
                     if (sp_p[k] == cp_p[k]) xor_z++;
                 }
@@ -373,8 +389,9 @@ bool SmWriteCoalescer::flush_epoch(uint8_t war_lane_mask, SmUploadBatch& out_bat
         }
         for (const auto& iv : em.merged_ivs) {
             std::memcpy(com + iv.first, stg + iv.first, static_cast<size_t>(iv.second - iv.first));
-            std::memset(kvp + iv.first, 1u, static_cast<size_t>(iv.second - iv.first));
+            std::memset(kvp + iv.first, sh.valid_tag, static_cast<size_t>(iv.second - iv.first));
         }
+        if (!em.merged_ivs.empty()) sh.has_valid_since_inv = true;
         stat_output_spans += em.spans.size();
         SmUploadMemGroup grp;
         grp.mem_id = em.mid;

@@ -99,7 +99,9 @@ private:
         uint64_t alloc_size = 0;
         std::vector<uint8_t> committed;
         std::vector<uint8_t> staging;
-        std::vector<uint8_t> known_valid; // 1 = KnownCPUBytes, 0 = UnknownAfterGPUWrite/Alias
+        std::vector<uint8_t> known_valid; // == valid_tag: KnownCPUBytes; != valid_tag (incl. 0): UnknownAfterGPUWrite/Alias
+        uint8_t valid_tag = 1u;           // generation tag in [1..255], bumped O(1) on invalidate_all_gpu_writes
+        bool has_valid_since_inv = false; // true iff any byte in known_valid currently holds valid_tag
         std::vector<std::pair<uint64_t, uint64_t>> dirty_ivs;
         bool is_dirty = false;
     };
