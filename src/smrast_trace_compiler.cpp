@@ -318,11 +318,13 @@ struct GlobalPrescan {
     std::unordered_set<uint64_t> pingpong_ds_ids;
     std::unordered_map<uint64_t, uint64_t> pingpong_remap; // orig -> clone
     std::vector<bool> frame_can_pingpong; // true iff frame has 0 lifecycle ops & 0 non-pingpong bound DS writes
+    std::vector<uint16_t> frame_safe_depth; // exact proven inter-frame DS hazard depth (1..3)
 
     bool run(const std::string& src_abs, const std::string& pool_dir, const std::string& src_pool_compiled,
              const ZstdCodec& zstd, const std::vector<std::string>& init_chunk_files,
              const std::vector<std::string>& frame_files, bool want_prune, bool want_rename) {
         frame_can_pingpong.assign(frame_files.size(), false);
+        frame_safe_depth.assign(frame_files.size(), 1u);
         if (!want_prune && !want_rename) return true;
 
         std::unordered_map<uint64_t, std::vector<uint64_t>> pipe_to_mods;
@@ -332,7 +334,9 @@ struct GlobalPrescan {
         std::vector<std::pair<uint64_t, uint64_t>> unique_cbs;
         std::unordered_set<uint64_t> seen_cb_keys;
         std::vector<std::unordered_set<uint64_t>> frame_written_ds(frame_files.size());
+        std::vector<std::vector<uint64_t>> frame_cb_keys(frame_files.size());
         std::vector<bool> frame_has_lc(frame_files.size(), false);
+        std::vector<bool> frame_has_sparse(frame_files.size(), false);
 
         auto scan_stream = [&](Cursor& c, int frame_idx) -> bool {
             std::unordered_set<uint64_t> f_cdst, f_csrc, f_udst;
@@ -503,7 +507,9 @@ struct GlobalPrescan {
                     case SMCL_OP_HOST_SIGNAL_SEM: c.bytes(16); break;
                     case SMCL_OP_SUBMIT_CB_POOL: {
                         uint64_t h0 = c.u64(), h1 = c.u64(); (void)c.u32();
-                        if (seen_cb_keys.insert(cb_key(h0, h1)).second) unique_cbs.push_back({h0, h1});
+                        const uint64_t ck = cb_key(h0, h1);
+                        if (seen_cb_keys.insert(ck).second) unique_cbs.push_back({h0, h1});
+                        if (frame_idx >= 0) frame_cb_keys[frame_idx].push_back(ck);
                         break;
                     }
                     case SMCL_OP_REGISTER_QUEUE: c.bytes(25); break;
@@ -517,7 +523,9 @@ struct GlobalPrescan {
                         uint32_t cc = c.u32();
                         for (uint32_t i = 0; i < cc && c.ok; ++i) {
                             uint64_t h0 = c.u64(), h1 = c.u64(); (void)c.u32();
-                            if (seen_cb_keys.insert(cb_key(h0, h1)).second) unique_cbs.push_back({h0, h1});
+                            const uint64_t ck = cb_key(h0, h1);
+                            if (seen_cb_keys.insert(ck).second) unique_cbs.push_back({h0, h1});
+                            if (frame_idx >= 0) frame_cb_keys[frame_idx].push_back(ck);
                         }
                         uint32_t sc = c.u32(); c.bytes(static_cast<size_t>(sc) * 24u);
                         break;
@@ -528,7 +536,9 @@ struct GlobalPrescan {
                         uint32_t cc = c.u32();
                         for (uint32_t i = 0; i < cc && c.ok; ++i) {
                             uint64_t h0 = c.u64(), h1 = c.u64(); (void)c.u32();
-                            if (seen_cb_keys.insert(cb_key(h0, h1)).second) unique_cbs.push_back({h0, h1});
+                            const uint64_t ck = cb_key(h0, h1);
+                            if (seen_cb_keys.insert(ck).second) unique_cbs.push_back({h0, h1});
+                            if (frame_idx >= 0) frame_cb_keys[frame_idx].push_back(ck);
                         }
                         uint32_t sc = c.u32(); c.bytes(static_cast<size_t>(sc) * 25u);
                         break;
@@ -540,7 +550,7 @@ struct GlobalPrescan {
                             uint32_t ioc = c.u32(); for (uint32_t j = 0; j < ioc && c.ok; ++j) { c.bytes(8); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * 36u); }
                             uint32_t ibc = c.u32(); for (uint32_t j = 0; j < ibc && c.ok; ++j) { c.bytes(8); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * (sizeof(VkImageSubresource) + sizeof(VkOffset3D) + sizeof(VkExtent3D) + 20u)); }
                         }
-                        if (frame_idx >= 0) frame_has_lc[frame_idx] = true;
+                        if (frame_idx >= 0) { frame_has_lc[frame_idx] = true; frame_has_sparse[frame_idx] = true; }
                         break;
                     }
                     case SMCL_OP_BIND_SPARSE_MQ: {
@@ -553,7 +563,7 @@ struct GlobalPrescan {
                             uint32_t ioc = c.u32(); for (uint32_t j = 0; j < ioc && c.ok; ++j) { c.bytes(8); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * 36u); }
                             uint32_t ibc = c.u32(); for (uint32_t j = 0; j < ibc && c.ok; ++j) { c.bytes(8); uint32_t bc = c.u32(); c.bytes(static_cast<size_t>(bc) * (sizeof(VkImageSubresource) + sizeof(VkOffset3D) + sizeof(VkExtent3D) + 20u)); }
                         }
-                        if (frame_idx >= 0) frame_has_lc[frame_idx] = true;
+                        if (frame_idx >= 0) { frame_has_lc[frame_idx] = true; frame_has_sparse[frame_idx] = true; }
                         break;
                     }
                     case SMCL_OP_PRESENT: c.bytes(20); break;
@@ -610,14 +620,26 @@ struct GlobalPrescan {
             Cursor fc{pkt.data(), pkt.size(), 28, true};
             if (!scan_stream(fc, static_cast<int>(idx))) return false;
         }
-        // Scan every unique CB blob ONCE
+        // Scan every unique CB blob ONCE (also record per-CB bound DS sets for exact inter-frame hazard distance)
+        std::unordered_map<uint64_t, std::vector<uint64_t>> cb_bound_ds;
+        cb_bound_ds.reserve(unique_cbs.size());
         std::vector<uint8_t> cb_bin;
+        std::unordered_set<uint64_t> tmp_cb_ds;
         for (const auto& h : unique_cbs) {
             std::string pf = find_src_pool_file(pool_dir, src_pool_compiled, h.first, h.second, "cb");
             if (pf.empty()) continue;
             cb_bin.clear();
             if (zstd.read_file(pf, cb_bin)) {
-                sm_scan_and_rewrite_cb_blob(cb_bin.data(), cb_bin.size(), &live_pipes, &bound_ds_ids, nullptr, nullptr);
+                tmp_cb_ds.clear();
+                sm_scan_and_rewrite_cb_blob(cb_bin.data(), cb_bin.size(), &live_pipes, &tmp_cb_ds, nullptr, nullptr);
+                if (!tmp_cb_ds.empty()) {
+                    auto& vec = cb_bound_ds[cb_key(h.first, h.second)];
+                    vec.reserve(tmp_cb_ds.size());
+                    for (uint64_t d : tmp_cb_ds) {
+                        bound_ds_ids.insert(d);
+                        vec.push_back(d);
+                    }
+                }
             }
         }
         // Derive live_mods from live_pipes
@@ -669,6 +691,43 @@ struct GlobalPrescan {
                        pingpong_remap.size());
                 pingpong_ds_ids.clear();
                 pingpong_remap.clear();
+            }
+        }
+        // Exact inter-frame DS WAR hazard distance per frame (1..3):
+        // Frame idx conflicts with in-flight frame (idx - d) iff idx mutates a non-pingpong DS bound in (idx - d)
+        // or performs live sparse page-table updates. Deferred destroys & timeline-ordered uploads are ring-safe.
+        {
+            std::vector<std::unordered_set<uint64_t>> frame_bound_ds(frame_files.size());
+            for (size_t idx = 0; idx < frame_files.size(); ++idx) {
+                for (uint64_t ck : frame_cb_keys[idx]) {
+                    auto it = cb_bound_ds.find(ck);
+                    if (it != cb_bound_ds.end()) {
+                        for (uint64_t d : it->second) frame_bound_ds[idx].insert(d);
+                    }
+                }
+            }
+            for (size_t idx = 0; idx < frame_files.size(); ++idx) {
+                if (frame_has_sparse[idx]) {
+                    frame_safe_depth[idx] = 1u;
+                    continue;
+                }
+                auto conflicts_with = [&](size_t prev_idx) -> bool {
+                    if (frame_has_sparse[prev_idx]) return true;
+                    const auto& pbound = frame_bound_ds[prev_idx];
+                    if (pbound.empty()) return false;
+                    for (uint64_t wds : frame_written_ds[idx]) {
+                        if (pingpong_ds_ids.count(wds) != 0) continue;
+                        if (pbound.count(wds) != 0) return true;
+                    }
+                    return false;
+                };
+                uint16_t sd = 3u;
+                if (idx >= 1u && conflicts_with(idx - 1u)) {
+                    sd = 1u;
+                } else if (idx >= 2u && conflicts_with(idx - 2u)) {
+                    sd = 2u;
+                }
+                frame_safe_depth[idx] = sd;
             }
         }
         double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -2246,9 +2305,20 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
         }
 
         SmFramePipelineHint hint{};
-        if (can_pp_this && !has_lc && next_bank != st.prev_frame_bank) {
-            // Provably 2-deep concurrent: F uses Bank `next_bank`, F-1 uses Bank `prev_frame_bank` (disjoint!)
-            hint.safe_depth = 2u;
+        const uint16_t exact_sd = (idx < st.prescan.frame_safe_depth.size()) ? st.prescan.frame_safe_depth[idx] : 1u;
+        if (st.pingpong_active) {
+            if (can_pp_this && !has_lc && next_bank != st.prev_frame_bank) {
+                // Provably 2-deep concurrent: F uses Bank `next_bank`, F-1 uses Bank `prev_frame_bank` (disjoint!)
+                hint.safe_depth = 2u;
+                out_stats.frames_depth2++;
+            } else {
+                hint.safe_depth = 1u;
+                if (has_lc) hint.flags |= SMCL_PIPE_HINT_LIFECYCLE_OP;
+                else hint.flags |= SMCL_PIPE_HINT_DS_HAZARD_PREV1;
+                out_stats.frames_depth1++;
+            }
+        } else if (exact_sd >= 2u) {
+            hint.safe_depth = exact_sd;
             out_stats.frames_depth2++;
         } else {
             hint.safe_depth = 1u;
@@ -2271,9 +2341,7 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
             full_out.reserve(28 + 9 + body_out.size());
             append_u64(full_out, magic); append_u64(full_out, fid);
             append_u32(full_out, is_gop); append_u32(full_out, r1); append_u32(full_out, r2);
-            if (st.pingpong_active) {
-                sm_encode_pipeline_hint(hint, full_out);
-            }
+            sm_encode_pipeline_hint(hint, full_out);
             append_raw(full_out, body_out.data(), body_out.size());
 
             out_stats.dst_raw_bytes += full_out.size();
