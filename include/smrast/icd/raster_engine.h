@@ -103,6 +103,10 @@ struct SmRasterEngine {
     VkPipeline qadd_pipe = VK_NULL_HANDLE;
     VkPipelineLayout mesh_prep_pl = VK_NULL_HANDLE;
     VkPipeline mesh_prep_pipe = VK_NULL_HANDLE;
+    VkPipelineLayout clear_bda_pl = VK_NULL_HANDLE;
+    VkPipeline clear_bda_pipe = VK_NULL_HANDLE;
+    VkPipelineLayout bda_copy_pl = VK_NULL_HANDLE;
+    VkPipeline bda_copy_pipe = VK_NULL_HANDLE;
 
     VkDescriptorSetLayout vs_int_dsl = VK_NULL_HANDLE;
     VkDescriptorSetLayout vs_int_db_dsl = VK_NULL_HANDLE, gs_int_db_dsl = VK_NULL_HANDLE, fs_int_db_dsl = VK_NULL_HANDLE;

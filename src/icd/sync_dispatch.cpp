@@ -457,12 +457,14 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdCopyBuffer(VkCommandBuffer cb, VkBuffer s, VkBu
     // Opt 29.1: Hopper Native Vectorized BDA Compute Buffer Copy — executes small/medium buffer copies
     // directly on Hopper SMs (100% L2-hot, ZERO GR<->CE Copy-Engine round-trips & L2 flushes, 100% bit-exact!).
     static const bool kNoBdaCopyBatch = (getenv("SMRAST_NO_BDA_COPY_BATCH") != nullptr && atoi(getenv("SMRAST_NO_BDA_COPY_BATCH")) != 0);
-    const bool bda_batch_ready = (!kNoBdaCopyBatch && scb->dev->hopper.ready && scb->dev->hopper.fn_bda_copy_batch != VK_NULL_HANDLE &&
-                                  scb->dev->rast.copy_desc_ptr != nullptr && scb->dev->rast.copy_desc_bda != 0ULL && scb->dev->hopper.use_tma_copy);
+    const bool hopper_bda_copy = (scb->dev->hopper.ready && scb->dev->hopper.fn_bda_copy_buf != VK_NULL_HANDLE && scb->dev->hopper.use_tma_copy);
+    const bool glsl_bda_copy   = (!hopper_bda_copy && scb->dev->has_bda && scb->dev->rast.bda_copy_pipe != VK_NULL_HANDLE);
+    const bool bda_batch_ready = (!kNoBdaCopyBatch && scb->dev->rast.copy_desc_ptr != nullptr && scb->dev->rast.copy_desc_bda != 0ULL &&
+                                  ((hopper_bda_copy && scb->dev->hopper.fn_bda_copy_batch != VK_NULL_HANDLE) || glsl_bda_copy));
     const uint32_t max_bda_n = bda_batch_ready ? 4096u : 8u;
     if (n >= 1u && n <= max_bda_n && r != nullptr &&
         sb && db && sb->bda_addr != 0ULL && db->bda_addr != 0ULL &&
-        (sb != db || n == 1u) && scb->dev->hopper.ready && scb->dev->hopper.fn_bda_copy_buf && scb->dev->hopper.use_tma_copy) {
+        (sb != db || n == 1u) && (hopper_bda_copy || glsl_bda_copy)) {
         bool can_bda_cpy = true;
         bool sorted_disjoint = true;
         uint64_t prev_end = 0ULL;
@@ -471,7 +473,8 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdCopyBuffer(VkCommandBuffer cb, VkBuffer s, VkBu
         for (uint32_t k = 0; k < n; ++k) {
             if (r[k].size == 0ULL || r[k].size > 1048576ULL ||
                 r[k].srcOffset > sb->size || r[k].size > sb->size - r[k].srcOffset ||
-                r[k].dstOffset > db->size || r[k].size > db->size - r[k].dstOffset) {
+                r[k].dstOffset > db->size || r[k].size > db->size - r[k].dstOffset ||
+                (glsl_bda_copy && (((sb->bda_addr | db->bda_addr | r[k].srcOffset | r[k].dstOffset | r[k].size) & 3ULL) != 0ULL))) {
                 can_bda_cpy = false; break;
             }
             if (sb == db) {
@@ -513,9 +516,17 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdCopyBuffer(VkCommandBuffer cb, VkBuffer s, VkBu
             {
                 SmXrayGpuScope _xg_cb(scb, 6, "CopyBufBDA(n=%u b=%llu)", n, (unsigned long long)tot_cpy);
                 const uint32_t small_cnt = n - big_cnt;
+                auto do_copy_batch = [&](const VkBufferCopy* regs, uint32_t cnt) -> bool {
+                    return hopper_bda_copy ? sm_hopper_try_bda_copy_batch(scb, sb->bda_addr, db->bda_addr, regs, cnt)
+                                           : sm_try_glsl_bda_copy_batch(scb, sb->bda_addr, db->bda_addr, regs, cnt);
+                };
+                auto do_copy_one = [&](uint64_t s_va, uint64_t d_va, uint64_t sz) -> bool {
+                    return hopper_bda_copy ? sm_hopper_try_bda_copy_buf(scb, s_va, d_va, sz)
+                                           : sm_try_glsl_bda_copy_buf(scb, s_va, d_va, sz);
+                };
                 if (bda_batch_ready && small_cnt >= 2u) {
                     if (big_cnt == 0u) {
-                        dispatched = sm_hopper_try_bda_copy_batch(scb, sb->bda_addr, db->bda_addr, r, n);
+                        dispatched = do_copy_batch(r, n);
                     } else {
                         thread_local std::vector<VkBufferCopy> small_r;
                         small_r.clear();
@@ -523,11 +534,11 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdCopyBuffer(VkCommandBuffer cb, VkBuffer s, VkBu
                         for (uint32_t k = 0; k < n; ++k) {
                             if (r[k].size <= 65536ULL) small_r.push_back(r[k]);
                         }
-                        if (sm_hopper_try_bda_copy_batch(scb, sb->bda_addr, db->bda_addr, small_r.data(), (uint32_t)small_r.size())) {
+                        if (do_copy_batch(small_r.data(), (uint32_t)small_r.size())) {
                             dispatched = true;
                             for (uint32_t k = 0; k < n; ++k) {
                                 if (r[k].size > 65536ULL) {
-                                    sm_hopper_try_bda_copy_buf(scb, sb->bda_addr + r[k].srcOffset, db->bda_addr + r[k].dstOffset, r[k].size);
+                                    do_copy_one(sb->bda_addr + r[k].srcOffset, db->bda_addr + r[k].dstOffset, r[k].size);
                                 }
                             }
                         }
@@ -535,7 +546,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdCopyBuffer(VkCommandBuffer cb, VkBuffer s, VkBu
                 } else if (n <= 8u) {
                     dispatched = true;
                     for (uint32_t k = 0; k < n; ++k) {
-                        if (!sm_hopper_try_bda_copy_buf(scb, sb->bda_addr + r[k].srcOffset, db->bda_addr + r[k].dstOffset, r[k].size)) {
+                        if (!do_copy_one(sb->bda_addr + r[k].srcOffset, db->bda_addr + r[k].dstOffset, r[k].size)) {
                             dispatched = false;
                             break;
                         }

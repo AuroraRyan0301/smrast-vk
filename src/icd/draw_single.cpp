@@ -929,8 +929,10 @@ void DrawCoreCtx::execute_single_draw() {
                     const uint32_t fl_start = (cap_tiles + 8u + 32u) & ~3u;
                     const uint32_t fl_words = (cap_tiles + 8u + nt) - fl_start;
                     if (S.tile_count_bda != 0ULL &&
-                        sm_hopper_try_clear_u32_range(scb, S.tile_count_bda + 32u * 4ULL, (uint64_t)(nt - 32u) * 4ULL, 0u) &&
-                        sm_hopper_try_clear_u32_range(scb, S.tile_count_bda + (uint64_t)fl_start * 4ULL, (uint64_t)fl_words * 4ULL, 0u)) {
+                        (sm_hopper_try_clear_u32_range(scb, S.tile_count_bda + 32u * 4ULL, (uint64_t)(nt - 32u) * 4ULL, 0u) ||
+                         sm_try_glsl_bda_clear_u32_range(scb, S.tile_count_bda + 32u * 4ULL, (uint64_t)(nt - 32u) * 4ULL, 0u)) &&
+                        (sm_hopper_try_clear_u32_range(scb, S.tile_count_bda + (uint64_t)fl_start * 4ULL, (uint64_t)fl_words * 4ULL, 0u) ||
+                         sm_try_glsl_bda_clear_u32_range(scb, S.tile_count_bda + (uint64_t)fl_start * 4ULL, (uint64_t)fl_words * 4ULL, 0u))) {
                         emit_pure_compute_barrier(scb);
                     } else {
                         emit_compute_barrier(scb);

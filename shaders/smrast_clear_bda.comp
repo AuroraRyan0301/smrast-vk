@@ -1,0 +1,45 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Universal pure-compute BDA clear (0 descriptor sets, 0 TRANSFER barriers, 128-bit coalesced stores).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer SmClrUvec4Buf {
+    uvec4 v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer SmClrU32Buf {
+    uint v[];
+};
+
+layout(push_constant) uniform ClearBdaPC {
+    uint64_t dst_bda;
+    uint     num_u32;
+    uint     pad0;
+    uvec4    val;
+} pc;
+
+void main() {
+    if (pc.dst_bda == 0ul || pc.num_u32 == 0u) return;
+    uint gid = gl_GlobalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * 256u;
+    if ((uint(pc.dst_bda) & 15u) == 0u) {
+        uint n4 = pc.num_u32 >> 2u;
+        if (n4 > 0u) {
+            SmClrUvec4Buf dst4 = SmClrUvec4Buf(pc.dst_bda);
+            for (uint i = gid; i < n4; i += stride) {
+                dst4.v[i] = pc.val;
+            }
+        }
+        uint tail = pc.num_u32 & 3u;
+        if (gid < tail) {
+            SmClrU32Buf dst1 = SmClrU32Buf(pc.dst_bda);
+            dst1.v[(n4 << 2u) + gid] = pc.val[gid];
+        }
+    } else {
+        SmClrU32Buf dst1 = SmClrU32Buf(pc.dst_bda);
+        for (uint i = gid; i < pc.num_u32; i += stride) {
+            dst1.v[i] = pc.val[i & 3u];
+        }
+    }
+}
