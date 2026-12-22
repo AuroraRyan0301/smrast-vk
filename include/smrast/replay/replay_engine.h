@@ -1567,9 +1567,14 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
         if (need == 0) return 0;
         need = (need + 4095ull) & ~4095ull;
         if (rt_scratch_cap >= need && rt_scratch_bda) return rt_scratch_bda;
-        flush_pending_cbs();
-        if (rt_scratch_buf) { DestroyBuffer(dev, rt_scratch_buf, nullptr); rt_scratch_buf = VK_NULL_HANDLE; }
-        if (rt_scratch_mem) { FreeMemory(dev, rt_scratch_mem, nullptr); rt_scratch_mem = VK_NULL_HANDLE; }
+        if (!sync_mode && has_gpu_work_inflight()) {
+            if (rt_scratch_buf) { slots[cur_slot].destroys.bufs.push_back(rt_scratch_buf); rt_scratch_buf = VK_NULL_HANDLE; }
+            if (rt_scratch_mem) { slots[cur_slot].destroys.mems.push_back({rt_scratch_mem, false}); rt_scratch_mem = VK_NULL_HANDLE; }
+        } else {
+            flush_pending_cbs();
+            if (rt_scratch_buf) { DestroyBuffer(dev, rt_scratch_buf, nullptr); rt_scratch_buf = VK_NULL_HANDLE; }
+            if (rt_scratch_mem) { FreeMemory(dev, rt_scratch_mem, nullptr); rt_scratch_mem = VK_NULL_HANDLE; }
+        }
         rt_scratch_cap = 0; rt_scratch_bda = 0;
         VkDeviceSize alloc_sz = std::max<VkDeviceSize>(need, 16ull * 1024ull * 1024ull);
         VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, alloc_sz,

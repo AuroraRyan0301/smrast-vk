@@ -120,7 +120,21 @@ static std::vector<std::string> sm_split_call_args(const std::string& inner) {
 // Rewrites `traceRayEXT(tlas, flags, mask, sbtOff, sbtStride, missIdx, orig, tmin, dir, tmax, payLoc)`
 // and `_sm_ho_trace_ray__p<id>_<k>(hObj, tlas, flags, mask, sbtOff, sbtStride, missIdx, orig, tmin, dir, tmax)`
 // and `_sm_ho_*_<k>(...)` into clean runtime calls!
-static std::string sm_rewrite_rt_calls(const std::string& body, const std::unordered_map<uint32_t, int>& var_to_loc) {
+static bool sm_rt_expr_needs_bda_field(const std::string& expr, const std::unordered_set<std::string>& as_vars) {
+    if (expr.find(".bda") != std::string::npos || expr.find("_sm_as_to_u64(") != std::string::npos) return false;
+    // Extract leading identifier (stripping leading spaces/parens and trailing array subscript)
+    size_t b = 0;
+    while (b < expr.size() && (expr[b] == ' ' || expr[b] == '\t' || expr[b] == '(')) ++b;
+    size_t e = b;
+    while (e < expr.size() && (std::isalnum((unsigned char)expr[e]) || expr[e] == '_')) ++e;
+    if (e > b && !as_vars.empty()) {
+        return as_vars.count(expr.substr(b, e - b)) != 0;
+    }
+    return as_vars.empty() ? false : true;
+}
+
+static std::string sm_rewrite_rt_calls(const std::string& body, const std::unordered_map<uint32_t, int>& var_to_loc,
+                                       const std::unordered_set<std::string>& as_vars) {
     std::string s = body;
     // Helper to wrap `as_arg` with `.bda` at arg index `as_idx`
     auto fix_as_arg = [&](const std::string& tok, size_t as_idx, const std::string& repl_name, int extra_pay_loc = -1) {
@@ -136,7 +150,7 @@ static std::string sm_rewrite_rt_calls(const std::string& body, const std::unord
             }
             if (d != 0) break;
             auto args = sm_split_call_args(s.substr(lp, k - lp - 1));
-            if (as_idx < args.size() && args[as_idx].find(".bda") == std::string::npos) {
+            if (as_idx < args.size() && sm_rt_expr_needs_bda_field(args[as_idx], as_vars)) {
                 args[as_idx] = "(" + args[as_idx] + ").bda";
             }
             std::string call = repl_name + "(";
@@ -180,12 +194,12 @@ static std::string sm_rewrite_rt_calls(const std::string& body, const std::unord
         }
         auto args = sm_split_call_args(s.substr(lp, k - lp - 1));
         if (base == "_sm_ho_trace_ray" && args.size() >= 11u) {
-            if (args[1].find(".bda") == std::string::npos) args[1] = "(" + args[1] + ").bda";
+            if (sm_rt_expr_needs_bda_field(args[1], as_vars)) args[1] = "(" + args[1] + ").bda";
             out += "_sm_ho_trace_ray(" + args[0] + ", " + args[1] + ", " + args[2] + ", " + args[3] + ", " +
                    args[4] + ", " + args[5] + ", " + args[6] + ", " + args[7] + ", " + args[8] + ", " +
                    args[9] + ", " + args[10] + ", " + std::to_string(std::max(0, pay_loc)) + ")";
         } else if (base == "_sm_ho_record_hit" && args.size() >= 10u) {
-            if (args[1].find(".bda") == std::string::npos) args[1] = "(" + args[1] + ").bda";
+            if (sm_rt_expr_needs_bda_field(args[1], as_vars)) args[1] = "(" + args[1] + ").bda";
             out += "_sm_ho_record_hit(" + args[0] + ", " + args[1] + ", " + args[2] + ", " + args[3] + ", " +
                    args[4] + ", " + args[5] + ", " + args[6] + ", " + args[7] + ", " + args[8] + ", " +
                    args[9] + ")";
@@ -230,8 +244,27 @@ static bool sm_compile_rt_uber_pipeline(SmDevice* dev, const VkRayTracingPipelin
         bool has_sbt_rec = false;
     };
     std::vector<StageInfo> stages(ci.stageCount);
-    std::unordered_map<std::string, std::string> shared_descs; // "set:binding" -> decl line (deduplicated!)
+    std::unordered_map<std::string, std::string> shared_descs; // "set:binding:varname" -> decl (deduplicates identical decls while preserving aliased bindless views!)
     std::vector<std::string> shared_desc_order;
+    std::unordered_set<std::string> as_var_names;
+    auto extract_decl_var_name = [](const std::string& decl) -> std::string {
+        // Find trailing identifier before ';' (skipping any '[...]' array brackets)
+        size_t semi = decl.rfind(';');
+        if (semi == std::string::npos) return "";
+        size_t p = semi;
+        while (p > 0) {
+            while (p > 0 && (decl[p - 1] == ' ' || decl[p - 1] == '\t' || decl[p - 1] == '\r' || decl[p - 1] == '\n')) --p;
+            if (p > 0 && decl[p - 1] == ']') {
+                int bd = 1; --p;
+                while (p > 0 && bd > 0) { --p; if (decl[p] == ']') bd++; else if (decl[p] == '[') bd--; }
+                continue;
+            }
+            break;
+        }
+        size_t e = p;
+        while (p > 0 && (std::isalnum((unsigned char)decl[p - 1]) || decl[p - 1] == '_')) --p;
+        return (e > p) ? decl.substr(p, e - p) : "";
+    };
     std::unordered_map<std::string, std::string> shared_structs; // struct name -> full def
     std::vector<std::string> shared_struct_order;
     std::unordered_map<int, std::pair<std::string, std::string>> payloads; // loc -> (type, global_name)
@@ -280,7 +313,8 @@ static bool sm_compile_rt_uber_pipeline(SmDevice* dev, const VkRayTracingPipelin
             } else if (cur_block_kind == "push") {
                 if (push_const_decl.empty()) push_const_decl = cur_block;
             } else if (cur_block_kind == "desc") {
-                add_desc(cur_block_key, cur_block);
+                std::string vn = extract_decl_var_name(cur_block);
+                add_desc(vn.empty() ? cur_block_key : (cur_block_key + ":" + vn), cur_block);
             } else if (cur_block_kind == "sbt_rec") {
                 // Convert `layout(shaderRecordEXT) buffer RecName { ... } [inst];` -> buffer_reference!
                 size_t lb = cur_block.find('{');
@@ -361,7 +395,8 @@ static bool sm_compile_rt_uber_pipeline(SmDevice* dev, const VkRayTracingPipelin
                 std::string key = gl::find_layout_set_binding(line, ds, db) ? (std::to_string(ds) + ":" + std::to_string(db)) : ("as_" + adm.name);
                 std::string decl = "layout(" + adm.layout + ", scalar) readonly buffer _sm_rt_as_" +
                                    std::to_string(shared_desc_order.size()) + " { uint64_t bda; } " + adm.name + adm.arr + ";\n";
-                add_desc(key, decl);
+                as_var_names.insert(adm.name);
+                add_desc(key + ":" + adm.name, decl);
                 continue;
             }
             std::string snm;
@@ -391,7 +426,8 @@ static bool sm_compile_rt_uber_pipeline(SmDevice* dev, const VkRayTracingPipelin
                 std::string key = std::to_string(dset) + ":" + std::to_string(dbind);
                 // Single-line uniform (image2D/sampler2D) or multi-line buffer/uniform block
                 if (line.find(';') != std::string::npos && line.find('{') == std::string::npos) {
-                    add_desc(key, line + "\n");
+                    std::string vn = extract_decl_var_name(line);
+                    add_desc(vn.empty() ? key : (key + ":" + vn), line + "\n");
                 } else {
                     in_block = true; cur_block_kind = "desc"; cur_block_key = key;
                     cur_block = line + "\n";
@@ -431,7 +467,9 @@ static bool sm_compile_rt_uber_pipeline(SmDevice* dev, const VkRayTracingPipelin
         b = gl::replace_zero_arg_call(b, "terminateRayEXT", "{ _sm_ahit_state = 2u; return; }", true);
         b = sm_rt_replace_ident(b, "reportIntersectionEXT", "_sm_report_isect");
         b = sm_rt_replace_ident(b, "executeCallableEXT", "_sm_exec_callable");
-        b = sm_rewrite_rt_calls(b, var_to_loc);
+        b = gl::replace_call_prefix(b, "accelerationStructureEXT", "_sm_as_to_u64");
+        b = sm_rt_replace_ident(b, "accelerationStructureEXT", "uint64_t");
+        b = sm_rewrite_rt_calls(b, var_to_loc, as_var_names);
         b = gl::replace_void_main(b, stages[si].fn_name);
         stages[si].body = std::move(b);
     }

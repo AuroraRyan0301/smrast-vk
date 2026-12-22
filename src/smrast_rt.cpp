@@ -209,6 +209,11 @@ void sm_rt_destroy(SmDevice* dev) {
     if (dev->rt.as_handle_slab) { dev->fn.DestroyBuffer(dev->real_dev, dev->rt.as_handle_slab, nullptr); dev->rt.as_handle_slab = VK_NULL_HANDLE; }
     if (dev->rt.as_handle_mem)  { dev->fn.FreeMemory(dev->real_dev, dev->rt.as_handle_mem, nullptr); dev->rt.as_handle_mem = VK_NULL_HANDLE; }
     dev->rt.as_handle_ptr = nullptr;
+    for (auto& kv : dev->rt.retired_overflow_bufs) {
+        if (kv.first)  dev->fn.DestroyBuffer(dev->real_dev, kv.first, nullptr);
+        if (kv.second) dev->fn.FreeMemory(dev->real_dev, kv.second, nullptr);
+    }
+    dev->rt.retired_overflow_bufs.clear();
     dev->rt.rt_params_ptr = nullptr;
     dev->rt.initialized = false;
     dev->rt.ready = false;
@@ -358,6 +363,10 @@ VKAPI_ATTR void VKAPI_CALL sm_DestroyAccelerationStructureKHR(
         if (dev->rt.as_handle_ptr) dev->rt.as_handle_ptr[as->handle_slot * 32u] = 0ull;
         dev->rt.as_handle_free.push_back(as->handle_slot);
     }
+    if (dev && (as->overflow_buf || as->overflow_mem)) {
+        std::lock_guard<std::mutex> lk(dev->rt.rt_mtx);
+        dev->rt.retired_overflow_bufs.push_back({as->overflow_buf, as->overflow_mem});
+    }
     delete as;
 }
 
@@ -365,6 +374,29 @@ VKAPI_ATTR VkDeviceAddress VKAPI_CALL sm_GetAccelerationStructureDeviceAddressKH
         VkDevice, const VkAccelerationStructureDeviceAddressInfoKHR* pInfo) {
     if (!pInfo || !pInfo->accelerationStructure) return 0ull;
     return reinterpret_cast<SmAccelerationStructure*>(pInfo->accelerationStructure)->bda;
+}
+
+static bool sm_rt_ensure_as_overflow(SmDevice* dev, SmAccelerationStructure* as, VkDeviceSize need_sz) {
+    if (!dev || !as || need_sz == 0) return false;
+    need_sz = (need_sz + 4095ull) & ~4095ull;
+    if (as->overflow_buf && as->overflow_bda && as->overflow_cap >= need_sz) return true;
+    VkBuffer nb = VK_NULL_HANDLE;
+    VkDeviceMemory nm = VK_NULL_HANDLE;
+    uint64_t nbda = 0ull;
+    VkBufferUsageFlags u = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (!sm_rt_alloc_buf(dev, need_sz, u, false, nb, nm, nullptr, &nbda) || !nb || !nbda) {
+        // Fallback to host-visible system RAM if VRAM is tight
+        if (!sm_rt_alloc_buf(dev, need_sz, u, true, nb, nm, nullptr, &nbda) || !nb || !nbda) return false;
+    }
+    if (as->overflow_buf || as->overflow_mem) {
+        std::lock_guard<std::mutex> lk(dev->rt.rt_mtx);
+        dev->rt.retired_overflow_bufs.push_back({as->overflow_buf, as->overflow_mem});
+    }
+    as->overflow_buf = nb;
+    as->overflow_mem = nm;
+    as->overflow_cap = need_sz;
+    as->overflow_bda = nbda;
+    return true;
 }
 
 VKAPI_ATTR void VKAPI_CALL sm_CmdBuildAccelerationStructuresKHR(
@@ -409,7 +441,33 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdBuildAccelerationStructuresKHR(
 
         uint32_t nodes_off  = 64u;
         uint32_t leaves_off = nodes_off + n_alloc * 64u;
-        uint64_t hdr_bda    = dst_as->bda;
+        VkDeviceSize need_as_sz = (64ull + (VkDeviceSize)n_alloc * 64ull +
+                                   (VkDeviceSize)n_alloc * (is_tlas ? 128ull : 64ull) + 255ull) & ~255ull;
+        VkBuffer hdr_buf = dst_as->buf->real_buf;
+        VkDeviceSize hdr_off = dst_as->offset;
+        uint64_t hdr_bda = dst_as->bda;
+        bool use_overflow = (need_as_sz > dst_as->size || dst_as->size < 64ull);
+        if (use_overflow) {
+            if (!sm_rt_ensure_as_overflow(dev, dst_as, need_as_sz)) {
+                static std::atomic<uint32_t> s_ovf_err{0};
+                if (s_ovf_err.fetch_add(1, std::memory_order_relaxed) < 8u)
+                    fprintf(stderr, "[SMRast-RT] ERROR: failed allocating overflow AS backing (%llu B > dst size %llu B)\n",
+                            (unsigned long long)need_as_sz, (unsigned long long)dst_as->size);
+                continue;
+            }
+            hdr_buf = dst_as->overflow_buf;
+            hdr_off = 0ull;
+            hdr_bda = dst_as->overflow_bda;
+            if (dst_as->size >= 16ull) {
+                uint32_t redir[4] = {
+                    0x534D5252u, // 'SMRR' redirect magic
+                    is_tlas ? 1u : 0u,
+                    (uint32_t)(dst_as->overflow_bda & 0xFFFFFFFFull),
+                    (uint32_t)(dst_as->overflow_bda >> 32ull)
+                };
+                dev->fn.CmdUpdateBuffer(scb->real_cb, dst_as->buf->real_buf, dst_as->offset, sizeof(redir), redir);
+            }
+        }
         uint64_t nodes_bda  = hdr_bda + nodes_off;
         uint64_t leaves_bda = hdr_bda + leaves_off;
 
@@ -435,7 +493,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdBuildAccelerationStructuresKHR(
         init_hdr.scene_max_u[1]    = 0u;
         init_hdr.scene_max_u[2]    = 0u;
         init_hdr.pad0              = 0u;
-        dev->fn.CmdUpdateBuffer(scb->real_cb, dst_as->buf->real_buf, dst_as->offset, sizeof(SmAsHeader), &init_hdr);
+        dev->fn.CmdUpdateBuffer(scb->real_cb, hdr_buf, hdr_off, sizeof(SmAsHeader), &init_hdr);
         sm_rt_barrier(scb);
 
         if (total_leaves == 0u) continue;
@@ -593,11 +651,27 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdCopyAccelerationStructureKHR(
     auto* src = reinterpret_cast<SmAccelerationStructure*>(pInfo->src);
     auto* dst = reinterpret_cast<SmAccelerationStructure*>(pInfo->dst);
     if (!src || !dst || !src->buf || !dst->buf) return;
-    VkDeviceSize sz = std::min(src->size, dst->size);
-    if (sz == 0) return;
     dst->last_leaf_count = src->last_leaf_count;
-    VkBufferCopy bc{src->offset, dst->offset, sz};
-    scb->dev->fn.CmdCopyBuffer(scb->real_cb, src->buf->real_buf, dst->buf->real_buf, 1, &bc);
+    if (src->overflow_buf && src->overflow_cap > 0) {
+        if (sm_rt_ensure_as_overflow(scb->dev, dst, src->overflow_cap)) {
+            VkBufferCopy bc{0, 0, src->overflow_cap};
+            scb->dev->fn.CmdCopyBuffer(scb->real_cb, src->overflow_buf, dst->overflow_buf, 1, &bc);
+            if (dst->size >= 16ull) {
+                uint32_t redir[4] = {
+                    0x534D5252u,
+                    (dst->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR) ? 1u : 0u,
+                    (uint32_t)(dst->overflow_bda & 0xFFFFFFFFull),
+                    (uint32_t)(dst->overflow_bda >> 32ull)
+                };
+                scb->dev->fn.CmdUpdateBuffer(scb->real_cb, dst->buf->real_buf, dst->offset, sizeof(redir), redir);
+            }
+        }
+    } else {
+        VkDeviceSize sz = std::min(src->size, dst->size);
+        if (sz == 0) return;
+        VkBufferCopy bc{src->offset, dst->offset, sz};
+        scb->dev->fn.CmdCopyBuffer(scb->real_cb, src->buf->real_buf, dst->buf->real_buf, 1, &bc);
+    }
     sm_rt_barrier(scb);
 }
 

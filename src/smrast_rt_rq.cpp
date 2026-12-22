@@ -608,6 +608,11 @@ void rayQueryInitializeEXT(inout SmRayQuery rq, uint64_t tlas_bda, uint rayFlags
     rq.comm_prim = 0u; rq.comm_geom = 0u; rq.comm_inst_leaf = 0u; rq.comm_leaf_idx = 0u;
     if (tlas_bda == 0ul || tMax < tMin) return;
     _SmRtHdrRef hdr = _SmRtHdrRef(tlas_bda);
+    if (hdr.h.magic == 0x534D5252u) {
+        tlas_bda = uint64_t(hdr.h.leaf_count) | (uint64_t(hdr.h.node_count) << 32ul);
+        if (tlas_bda == 0ul) return;
+        hdr = _SmRtHdrRef(tlas_bda);
+    }
     if (hdr.h.magic != 0x534D5254u || hdr.h.active_leaf_count == 0u || hdr.h.root_node_idx == 0xFFFFFFFFu) return;
     rq.tlas_nodes_bda  = tlas_bda + uint64_t(hdr.h.nodes_offset);
     rq.tlas_leaves_bda = tlas_bda + uint64_t(hdr.h.leaves_offset);
@@ -783,11 +788,17 @@ bool rayQueryProceedEXT(inout SmRayQuery rq) {
             if (inst.is_active == 0u || inst.blas_bda == 0ul) continue;
             uint imask = inst.custom_idx_and_mask >> 24u;
             if ((imask & rq.cull_mask) == 0u) continue;
-            _SmRtHdrRef bhdr = _SmRtHdrRef(inst.blas_bda);
+            uint64_t blas_addr = inst.blas_bda;
+            _SmRtHdrRef bhdr = _SmRtHdrRef(blas_addr);
+            if (bhdr.h.magic == 0x534D5252u) {
+                blas_addr = uint64_t(bhdr.h.leaf_count) | (uint64_t(bhdr.h.node_count) << 32ul);
+                if (blas_addr == 0ul) continue;
+                bhdr = _SmRtHdrRef(blas_addr);
+            }
             if (bhdr.h.magic != 0x534D5254u || bhdr.h.active_leaf_count == 0u || bhdr.h.root_node_idx == 0xFFFFFFFFu) continue;
             rq.cur_inst_leaf = ilid;
-            rq.cur_blas_nodes_bda  = inst.blas_bda + uint64_t(bhdr.h.nodes_offset);
-            rq.cur_blas_leaves_bda = inst.blas_bda + uint64_t(bhdr.h.leaves_offset);
+            rq.cur_blas_nodes_bda  = blas_addr + uint64_t(bhdr.h.nodes_offset);
+            rq.cur_blas_leaves_bda = blas_addr + uint64_t(bhdr.h.leaves_offset);
             rq.o_orig = vec3(dot(inst.inv_row0, vec4(rq.w_orig, 1.0)),
                              dot(inst.inv_row1, vec4(rq.w_orig, 1.0)),
                              dot(inst.inv_row2, vec4(rq.w_orig, 1.0)));

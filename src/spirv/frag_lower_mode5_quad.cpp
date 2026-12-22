@@ -365,7 +365,7 @@ bool FragLowerCtx::emit_quads(bool& out_done) {
     //                   0 VisBuf/WorkStealing/Peel/OccQuery/DepthWrite register bloat!)
     // =========================================================================
     if (is_mode2_only) {
-    ss << "    if (SM_FS_MODE == 2u) {\n";
+    ss << "    {\n";
     ss << "        uvec2 p = gl_WorkGroupID.xy * 16u + uvec2(lx, ly);\n";
     ss << "        uvec2 qhdr = sm_tris[16u].idx.xy;\n";
     ss << "        uint ntri = qhdr.x;\n";

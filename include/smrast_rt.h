@@ -76,6 +76,11 @@ struct SmAccelerationStructure {
     VkAccelerationStructureTypeKHR type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
     uint32_t handle_slot = 0xFFFFFFFFu; // 16-byte slot in SmRtEngine::as_handle_slab
     uint32_t last_leaf_count = 0u;      // updated on build for TLAS bottom-level pointer count query
+    // Cross-ICD overflow backing when target SMRast-RT BVH exceeds recorded HW AS buffer size
+    VkBuffer overflow_buf = VK_NULL_HANDLE;
+    VkDeviceMemory overflow_mem = VK_NULL_HANDLE;
+    VkDeviceSize overflow_cap = 0;
+    VkDeviceAddress overflow_bda = 0;
 };
 
 struct SmMicromap {
@@ -123,6 +128,8 @@ struct SmRtEngine {
     VkDeviceMemory rt_ind_disp_mem = VK_NULL_HANDLE;
     uint64_t rt_ind_disp_bda = 0;
     smrast::icd::MonotonicRing rt_dispatch_ring;
+    // Retired AS overflow allocations freed cleanly at device destroy (never freed while GPU in-flight)
+    std::vector<std::pair<VkBuffer, VkDeviceMemory>> retired_overflow_bufs;
     std::mutex rt_mtx;
 };
 

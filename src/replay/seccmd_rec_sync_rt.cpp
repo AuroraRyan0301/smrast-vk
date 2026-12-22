@@ -746,8 +746,12 @@ bool VkReplayEngine::record_seccmd_transfer_sync_rt(VkCommandBuffer cb, const Sm
                     }
                     if (!b_infos.empty()) {
                         // On software RT (has_as_cr == false), substitute target-sized scratch buffer so cross-ICD builds never OOB!
-                        if (!has_as_cr && max_scratch_need > 0 && rt_scratch_bda != 0 && max_scratch_need <= rt_scratch_cap) {
-                            for (auto& bi : b_infos) bi.scratchData.deviceAddress = rt_scratch_bda;
+                        if (!has_as_cr && max_scratch_need > 0) {
+                            if (rt_scratch_bda == 0 || max_scratch_need > rt_scratch_cap)
+                                ensure_rt_scratch(max_scratch_need);
+                            if (rt_scratch_bda != 0 && max_scratch_need <= rt_scratch_cap) {
+                                for (auto& bi : b_infos) bi.scratchData.deviceAddress = rt_scratch_bda;
+                            }
                         }
                         if (cmd.type == SmSecCmd::BUILD_AS) {
                             CmdBuildAccelerationStructuresKHR(cb, (uint32_t)b_infos.size(), b_infos.data(), p_ranges.data());
