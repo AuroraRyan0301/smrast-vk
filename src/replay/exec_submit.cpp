@@ -9,6 +9,8 @@ bool VkReplayEngine::exec_op_submit(uint8_t op, Cursor& c, const std::string& po
                                     double* out_dump_ms) {
     switch (op) {
     case SMCL_OP_SUBMIT_CB_POOL: {
+        if (__builtin_expect(cur_exec_is_init && !lazy_pipes.empty() && !init_chunk_bind_pipes.empty(), 0))
+            precompile_init_chunk_pipes(pool_dir, zstd);
         uint64_t h0 = c.u64(), h1 = c.u64(); uint32_t raw_len = c.u32();
         (void)raw_len;
         uint64_t ck = pool_cache_key(h0, h1);
@@ -238,6 +240,8 @@ bool VkReplayEngine::exec_op_submit(uint8_t op, Cursor& c, const std::string& po
         }
         if (!c.ok) { stat_decode_errors++; break; }
 
+        if (__builtin_expect(cur_exec_is_init && !lazy_pipes.empty() && !init_chunk_bind_pipes.empty(), 0))
+            precompile_init_chunk_pipes(pool_dir, zstd);
         // Wire record fully validated! Now resolve CB blobs and apply state/submission.
         if (is_v2 && rec_queue_id != 0ull) {
             auto rqit = registered_queues.find(rec_queue_id);

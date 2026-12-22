@@ -254,9 +254,9 @@ std::shared_ptr<const std::vector<uint8_t>> SharedBlobCache::get_or_load(const s
     return res;
 }
 
-void scan_frame_pool_refs(const uint8_t* data, size_t len, std::vector<PrefetchRef>& out) {
-    if (len < 28) return;
-    smrast::trace::CheckedCursor c{data, len, 28, true};
+void scan_stream_pool_refs(const uint8_t* data, size_t len, size_t start_off, std::vector<PrefetchRef>& out) {
+    if (len <= start_off) return;
+    smrast::trace::CheckedCursor c{data, len, start_off, true};
     auto skip_stage_extras = [&]() {
         uint8_t em = c.u8();
         if (em & 1u) { (void)c.u64(); (void)c.u64(); }
@@ -489,6 +489,10 @@ void scan_frame_pool_refs(const uint8_t* data, size_t len, std::vector<PrefetchR
             default: return;
         }
     }
+}
+
+void scan_frame_pool_refs(const uint8_t* data, size_t len, std::vector<PrefetchRef>& out) {
+    scan_stream_pool_refs(data, len, 28u, out);
 }
 
 void scan_cb_blob_bind_pipes(const uint8_t* data, size_t len, std::vector<uint64_t>& out) {

@@ -85,9 +85,10 @@ namespace smrast::spirv {
 
 bool FragLowerCtx::prepare() {
     is_fused_vsfs = (fused_vs != nullptr && fused_vs->vs_spv != nullptr && fused_vs->vtx_in != nullptr);
+    is_mode2_only = (m5_in != nullptr && !is_fused_vsfs && m5_in->target_mode == 2u);
     is_mode4_only = (m5_in != nullptr && !is_fused_vsfs && m5_in->target_mode == 4u);
     is_mode5_only = (m5_in != nullptr && !is_fused_vsfs && m5_in->target_mode == 5u);
-    is_ded_mode   = (is_mode4_only || is_mode5_only);
+    is_ded_mode   = (is_mode2_only || is_mode4_only || is_mode5_only);
     m5_was_sliced = false;
     if (is_mode5_only) {
         m5_was_sliced = sm_slice_spirv_for_alpha_test(in_spv, m5_sliced_spv);
@@ -636,6 +637,28 @@ bool sm_lower_fragment_spirv_mode4(const std::vector<uint32_t>& in_spv,
         in_spv, spec, sm_set_idx, hints, out_comp_spv, err,
         nullptr, nullptr, nullptr, dyn_ubos, nullptr, nullptr, nullptr,
         enable_bindless, nullptr, nullptr, nullptr, nullptr, &m4);
+}
+
+bool sm_lower_fragment_spirv_mode2(const std::vector<uint32_t>& in_spv,
+                                   const VkSpecializationInfo* spec,
+                                   uint32_t sm_set_idx,
+                                   const SmFsCompileHints& hints,
+                                   std::vector<uint32_t>& out_comp_spv,
+                                   std::string& err,
+                                   const std::vector<SmDynUboDesc>* dyn_ubos,
+                                   bool enable_bindless,
+                                   const std::vector<SmBindlessSlot>* pinned_bl_slots,
+                                   bool pinned_batched_push,
+                                   const SmDynUboDesc* pinned_dyn_ubo) {
+    SmMode5LowerInput m2{};
+    m2.pinned_bl_slots = pinned_bl_slots;
+    m2.pinned_batched_push = pinned_batched_push;
+    m2.pinned_dyn_ubo = pinned_dyn_ubo;
+    m2.target_mode = 2u;
+    return sm_lower_fragment_spirv_impl(
+        in_spv, spec, sm_set_idx, hints, out_comp_spv, err,
+        nullptr, nullptr, nullptr, dyn_ubos, nullptr, nullptr, nullptr,
+        enable_bindless, nullptr, nullptr, nullptr, nullptr, &m2);
 }
 
 bool sm_lower_fragment_spirv_mode5(const std::vector<uint32_t>& in_spv,

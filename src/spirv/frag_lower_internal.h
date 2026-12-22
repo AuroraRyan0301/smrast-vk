@@ -25,7 +25,7 @@ struct SmMode5LowerInput {
     const std::vector<SmBindlessSlot>* pinned_bl_slots = nullptr;
     bool                               pinned_batched_push = false;
     const SmDynUboDesc*                pinned_dyn_ubo = nullptr;
-    uint32_t                           target_mode = 5u; // 4u = dedicated Mode-4, 5u = dedicated Mode-5
+    uint32_t                           target_mode = 5u; // 2u = dedicated Mode-2 Quad, 4u = dedicated Mode-4, 5u = dedicated Mode-5
 };
 
 namespace smrast::spirv {
@@ -53,6 +53,7 @@ struct FragLowerCtx {
 
     // Mode flags
     bool is_fused_vsfs = false;
+    bool is_mode2_only = false;
     bool is_mode4_only = false;
     bool is_mode5_only = false;
     bool is_ded_mode = false;

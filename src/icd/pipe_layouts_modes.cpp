@@ -1159,6 +1159,29 @@ bool sm_lower_mode4_cached(const std::vector<uint32_t>& in_spv,
     return true;
 }
 
+bool sm_lower_mode2_cached(const std::vector<uint32_t>& in_spv,
+                           const VkSpecializationInfo* spec,
+                           uint32_t sm_set_idx,
+                           const SmFsCompileHints& hints,
+                           std::vector<uint32_t>& out_comp_spv,
+                           std::string& err,
+                           const std::vector<SmDynUboDesc>* dyn_ubos,
+                           bool enable_bindless,
+                           const std::vector<SmBindlessSlot>* pinned_bl_slots,
+                           bool pinned_batched_push,
+                           const SmDynUboDesc* pinned_dyn_ubo) {
+    const std::string kh = build_mode_in_key("m2in", in_spv, spec, sm_set_idx, hints, dyn_ubos,
+                                             enable_bindless, pinned_bl_slots, pinned_batched_push, pinned_dyn_ubo);
+    if (load_cached_in_spv("m2in", kh, out_comp_spv)) return true;
+    if (!sm_lower_fragment_spirv_mode2(in_spv, spec, sm_set_idx, hints, out_comp_spv, err,
+                                       dyn_ubos, enable_bindless, pinned_bl_slots,
+                                       pinned_batched_push, pinned_dyn_ubo)) {
+        return false;
+    }
+    store_cached_in_spv("m2in", kh, out_comp_spv);
+    return true;
+}
+
 bool sm_lower_mode5_cached(const std::vector<uint32_t>& in_spv,
                            const VkSpecializationInfo* spec,
                            uint32_t sm_set_idx,
@@ -1488,6 +1511,29 @@ VkPipeline sm_get_fs_mode_pipe(SmDevice* dev, SmPipeline* sp, uint32_t mode, boo
     VkPipeline p = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
     if (p != VK_NULL_HANDLE) return p;
 
+    auto build_mode2_dedicated = [&](VkPipelineLayout target_lay, VkPipeline* out_p) -> bool {
+        if (sp->fs_orig_spv.empty() || !sp->layout || target_lay == VK_NULL_HANDLE) return false;
+        SmDynUboDesc pinned_du{sp->fs_dyn_ubo_set, sp->fs_dyn_ubo_binding, sp->fs_batched_dyn_ubo_ok ? sp->fs_dyn_ubo_slot : 0xFFFFFFFFu};
+        std::vector<uint32_t> md_spv;
+        std::string md_err;
+        if (!sm_lower_mode2_cached(sp->fs_orig_spv, sp->fs_spec_copy.ptr(),
+                                   sp->layout->sm_set_index, sp->fs_hints_copy,
+                                   md_spv, md_err, &sp->pipe_dyn_ubos_copy,
+                                   sp->fs_bindless_ok,
+                                   sp->fs_bindless_ok ? &sp->fs_bindless_slots : nullptr,
+                                   sp->fs_batched_push_ok,
+                                   sp->fs_batched_dyn_ubo_ok ? &pinned_du : nullptr)) {
+            return false;
+        }
+        VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, md_spv.size() * 4u, md_spv.data()};
+        VkShaderModule md_mod = VK_NULL_HANDLE;
+        if (dev->fn.CreateShaderModule(dev->real_dev, &smci, nullptr, &md_mod) != VK_SUCCESS || md_mod == VK_NULL_HANDLE) {
+            return false;
+        }
+        VkResult r = sm_create_fs_mode_pipe(dev, md_mod, target_lay, sp->fs_spec_copy.ptr(), 2u, out_p, sp->seq_id);
+        dev->fn.DestroyShaderModule(dev->real_dev, md_mod, nullptr);
+        return (r == VK_SUCCESS && out_p && *out_p != VK_NULL_HANDLE);
+    };
     auto build_mode5_dedicated = [&](VkPipelineLayout target_lay, VkPipeline* out_p) -> bool {
         if (sp->fs_orig_spv.empty() || !sp->layout || target_lay == VK_NULL_HANDLE) return false;
         SmDynUboDesc pinned_du{sp->fs_dyn_ubo_set, sp->fs_dyn_ubo_binding, sp->fs_batched_dyn_ubo_ok ? sp->fs_dyn_ubo_slot : 0xFFFFFFFFu};
@@ -1551,7 +1597,7 @@ VkPipeline sm_get_fs_mode_pipe(SmDevice* dev, SmPipeline* sp, uint32_t mode, boo
             sm_enqueue_async_compile(dev, sp, async_kind);
             return VK_NULL_HANDLE;
         }
-        if (cp_ptr && ((mode == 5u) ? (clay != VK_NULL_HANDLE) : (cmod != VK_NULL_HANDLE))) {
+        if (cp_ptr && ((mode == 5u || mode == 2u) ? (clay != VK_NULL_HANDLE) : (cmod != VK_NULL_HANDLE))) {
             std::lock_guard<std::mutex> clk(cp_ptr->compile_mtx);
             {
                 std::lock_guard<std::mutex> dlk(dev->mtx);
@@ -1563,7 +1609,9 @@ VkPipeline sm_get_fs_mode_pipe(SmDevice* dev, SmPipeline* sp, uint32_t mode, boo
             VkPipeline built = VK_NULL_HANDLE;
             bool ok_b = (mode == 5u)
                 ? build_mode5_dedicated(clay, &built)
-                : (sm_create_fs_mode_pipe(dev, cmod, clay, sp->fs_spec_copy.ptr(), mode, &built, sp->seq_id) == VK_SUCCESS && built != VK_NULL_HANDLE);
+                : ((mode == 2u)
+                    ? build_mode2_dedicated(clay, &built)
+                    : (sm_create_fs_mode_pipe(dev, cmod, clay, sp->fs_spec_copy.ptr(), mode, &built, sp->seq_id) == VK_SUCCESS && built != VK_NULL_HANDLE));
             if (ok_b) {
                 VkPipeline final_p = built;
                 {
@@ -1593,7 +1641,9 @@ VkPipeline sm_get_fs_mode_pipe(SmDevice* dev, SmPipeline* sp, uint32_t mode, boo
     VkPipelineLayout fpl = sp->fs_canon_layout ? sp->fs_canon_layout : sp->layout->sm_fs_layout;
     bool ok_b = (mode == 5u)
         ? build_mode5_dedicated(fpl, &built)
-        : (sm_create_fs_mode_pipe(dev, sp->fs_comp_mod, fpl, sp->fs_spec_copy.ptr(), mode, &built, sp->seq_id) == VK_SUCCESS && built != VK_NULL_HANDLE);
+        : ((mode == 2u)
+            ? build_mode2_dedicated(fpl, &built)
+            : (sm_create_fs_mode_pipe(dev, sp->fs_comp_mod, fpl, sp->fs_spec_copy.ptr(), mode, &built, sp->seq_id) == VK_SUCCESS && built != VK_NULL_HANDLE));
     if (ok_b) {
         __atomic_store_n(slot, built, __ATOMIC_RELEASE);
         return built;
@@ -1621,7 +1671,7 @@ VkPipeline sm_get_vsfs_quad_pipe(SmDevice* dev, SmPipeline* sp, bool allow_async
             sp->vs_orig_spv.clear(); sp->vs_orig_spv.shrink_to_fit();
         }
         if (!sp->fs_bindless_ok && !sp->fs_mode5_atest_ok && !sm_pipe_may_use_m4(sp)) {
-            sp->fs_orig_spv.clear(); sp->fs_orig_spv.shrink_to_fit();
+            /* keep fs_orig_spv for lazy Mode-2/4/5 compilation */
         }
         __atomic_store_n(&sp->vsfs_quad_pipe, kUnfusible, __ATOMIC_RELEASE);
         return VK_NULL_HANDLE;
@@ -1707,7 +1757,7 @@ VkPipeline sm_get_vsfs_quad_pipe(SmDevice* dev, SmPipeline* sp, bool allow_async
         sp->vs_orig_spv.clear(); sp->vs_orig_spv.shrink_to_fit();
     }
     if (!sp->fs_bindless_ok && !sp->fs_mode5_atest_ok && !sm_pipe_may_use_m4(sp)) {
-        sp->fs_orig_spv.clear(); sp->fs_orig_spv.shrink_to_fit();
+        /* keep fs_orig_spv for lazy Mode-2/4/5 compilation */
     }
     __atomic_store_n(&sp->vsfs_quad_pipe, built, __ATOMIC_RELEASE);
     return built;
