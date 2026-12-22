@@ -772,6 +772,7 @@ void sm_flush_draw_batch(SmCommandBuffer* scb, bool rotate_slot) {
         scb->blend_accum_tris = 0;
         scb->blend_run_count = 0;
         scb->blend_any_ind = false;
+        scb->blend_all_attachless_atomic = true;
     }
     if (!scb->batch.active && !scb->occ_batch.active && scb->rp_buckets.empty() && scb->blend_mats.empty() && !scb->light_batch.active) {
         scb->batch_mat_pool.clear();

@@ -932,6 +932,12 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
                         scb->blend_mats[idx].W == W && scb->blend_mats[idx].H == H) { mi = idx; break; }
                 }
             }
+            const bool cur_attachless_atomic = (!any_col_rt && !eff_dwrite && !eff_stest && pipe != nullptr &&
+                                                pipe->fs_sem.has_atomic_ops &&
+                                                !pipe->fs_sem.has_storage_image_write &&
+                                                !pipe->fs_sem.has_storage_buffer_write &&
+                                                !pipe->fs_sem.has_fragment_interlock);
+            const bool pool_attachless_atomic = (scb->blend_mats.empty() || scb->blend_all_attachless_atomic) && cur_attachless_atomic;
             bool will_ind = scb->blend_any_ind || is_indirect;
             const uint32_t b_max_runs = std::min<uint32_t>(64u, eff_b_max_mats);
             const bool would_new_run = scb->blend_order.empty() || mi < 0 || scb->blend_order.back().first != (uint16_t)mi;
@@ -939,13 +945,15 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
                 scb->blend_pool_key != bkey ||
                 scb->blend_order.size() >= sm_max_coalesced_draws(will_ind, max_k) ||
                 (mi < 0 && scb->blend_mats.size() >= eff_b_max_mats) ||
-                (use_m4_pool && would_new_run && scb->blend_run_count >= b_max_runs) ||
+                (use_m4_pool && !pool_attachless_atomic && would_new_run && scb->blend_run_count >= b_max_runs) ||
                 (!will_ind && (scb->blend_accum_verts + total_verts > std::min(extra_v_base, 2800000u) ||
                                scb->blend_accum_tris  + total_tris  > std::min(extra_t_base, 1200000u))));
             if (need_bflush) {
                 sm_flush_draw_batch(scb, false);
                 mi = -1;
             }
+            if (scb->blend_mats.empty()) scb->blend_all_attachless_atomic = cur_attachless_atomic;
+            else if (!cur_attachless_atomic) scb->blend_all_attachless_atomic = false;
             if (mi < 0) {
                 mi = (int)scb->blend_mats.size();
                 if (!scb->blend_mat_pool.empty()) {

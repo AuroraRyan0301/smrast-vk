@@ -577,6 +577,7 @@ struct SmCommandBuffer {
     uint32_t blend_accum_tris = 0;
     uint32_t blend_run_count = 0;
     bool     blend_any_ind = false;
+    bool     blend_all_attachless_atomic = true;
 
     // v2.0 Strike 5.8: Out-of-line per-CB batch pools (shrinks SmBatchedDraw ~1,152B -> ~576B, 0 touch on depth-only draws!)
     std::vector<SmBindlessMatEntry> batch_mat_pool;
