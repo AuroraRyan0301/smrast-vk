@@ -476,6 +476,9 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     struct ScratchUbGrp  { uint64_t mid; uint32_t span_off; uint32_t span_cnt; };
     std::vector<ScratchUbGrp>  scratch_ub_grps;
     std::vector<ScratchUbSpan> scratch_ub_spans;
+    struct BurstDeltaSpan { uint64_t mid; uint64_t lo; uint64_t hi; };
+    std::vector<BurstDeltaSpan> scratch_burst_spans;
+    void flush_buf_delta_burst();
     // Reusable per-CB recording context (avoids constructing 32 vectors per CB)
     SecCmdRecCtx* scratch_rec_ctx = nullptr;
     static void destroy_rec_ctx(SecCmdRecCtx* p);
