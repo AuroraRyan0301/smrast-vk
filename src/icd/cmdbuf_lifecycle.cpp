@@ -225,6 +225,7 @@ void SmCommandBuffer::reset_recording_state() {
     blend_accum_tris = 0;
     blend_run_count = 0;
     blend_any_ind = false;
+    blend_all_attachless_atomic = true;
     light_batch.reset();
     occ_batch.active = false;
     occ_batch.is_occ_direct = false;

@@ -158,6 +158,66 @@ inline std::string hash_spv_source_hex(const char* tag,
     return sha256_hex(d);
 }
 
+// Explicit little-endian binary key builder (zero struct-padding indeterminism) for pre-SPIRV-Cross SPV caching.
+class SmCacheKeyBuilder {
+public:
+    SmCacheKeyBuilder() { buf_.reserve(1024u); }
+    void put_u8(uint8_t v) { buf_.push_back(v); }
+    void put_bool(bool v)  { buf_.push_back(v ? 1u : 0u); }
+    void put_u32(uint32_t v) {
+        buf_.push_back(static_cast<uint8_t>(v & 0xFFu));
+        buf_.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+        buf_.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+        buf_.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+    }
+    void put_i32(int32_t v)  { put_u32(static_cast<uint32_t>(v)); }
+    void put_u64(uint64_t v) {
+        put_u32(static_cast<uint32_t>(v & 0xFFFFFFFFu));
+        put_u32(static_cast<uint32_t>(v >> 32u));
+    }
+    void put_bytes(const void* data, size_t len) {
+        put_u64(static_cast<uint64_t>(len));
+        if (data && len > 0u) {
+            const auto* p = reinterpret_cast<const uint8_t*>(data);
+            buf_.insert(buf_.end(), p, p + len);
+        }
+    }
+    void put_str(const std::string& s) { put_bytes(s.data(), s.size()); }
+    void put_u32_vec(const std::vector<uint32_t>& v) {
+        put_u64(static_cast<uint64_t>(v.size()));
+        if (!v.empty()) {
+            const auto* p = reinterpret_cast<const uint8_t*>(v.data());
+            buf_.insert(buf_.end(), p, p + v.size() * sizeof(uint32_t));
+        }
+    }
+    std::string finish_hex() const {
+        return sha256_hex(sha256_bytes(buf_.data(), buf_.size()));
+    }
+private:
+    std::vector<uint8_t> buf_;
+};
+
+inline bool write_file_atomic(const std::string& path, const void* data, size_t len) {
+    if (path.empty() || (!data && len > 0u)) return false;
+    const size_t slash = path.find_last_of('/');
+    if (slash != std::string::npos && slash > 0u) {
+        mkdir_p(path.substr(0u, slash));
+    }
+    static std::atomic<uint64_t> s_seq{0u};
+    const uint64_t seq = s_seq.fetch_add(1u, std::memory_order_relaxed);
+    const std::string tmp = path + ".tmp." + std::to_string(static_cast<unsigned long>(::getpid())) + "." + std::to_string(seq);
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    bool ok = (len == 0u) || (std::fwrite(data, 1u, len, f) == len);
+    if (std::fclose(f) != 0) ok = false;
+    if (!ok) { std::remove(tmp.c_str()); return false; }
+    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+        std::remove(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
 inline std::string make_spv_cache_path(const std::string& root,
                                        const std::string& abi_tag,
                                        const char* tag,

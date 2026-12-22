@@ -141,6 +141,187 @@ void pack_clear_words(const VkClearColorValue& cv, VkFormat fmt, uint32_t out[4]
 // =============================================================================
 // Core RenderPass / Dynamic Rendering (8x MRT + 33 Formats + 8-bit Stencil!)
 // =============================================================================
+namespace {
+struct SmClearBdaPC {
+    uint64_t dst_bda;
+    uint32_t num_u32;
+    uint32_t pad0;
+    uint32_t val[4];
+};
+static_assert(sizeof(SmClearBdaPC) == 32u, "SmClearBdaPC must match smrast_clear_bda.comp push_constant (32B)");
+
+struct SmBdaCopyPC {
+    uint64_t src_bda;
+    uint64_t dst_bda;
+    uint64_t desc_or_size;
+    uint32_t count;
+    uint32_t pad0;
+};
+static_assert(sizeof(SmBdaCopyPC) == 32u, "SmBdaCopyPC must match smrast_bda_copy.comp push_constant (32B)");
+
+static inline void dispatch_glsl_bda_clear(SmCommandBuffer* scb, uint64_t dst_bda, uint64_t byte_size,
+                                           uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3) {
+    auto* dev = scb->dev;
+    const uint32_t num_u32 = (uint32_t)(byte_size >> 2u);
+    if (num_u32 == 0u) return;
+    const bool aligned16 = ((dst_bda & 15ULL) == 0ULL);
+    const uint32_t n_items = aligned16 ? ((num_u32 + 3u) >> 2u) : num_u32;
+    const uint32_t max_g = std::max(1u, sm_get_persistent_wgs(dev));
+    const uint32_t grid = std::max(1u, std::min<uint32_t>((n_items + 255u) >> 8u, max_g));
+    SmClearBdaPC pc = { dst_bda, num_u32, 0u, { v0, v1, v2, v3 } };
+    dev->fn.CmdPushConstants(scb->real_cb, dev->rast.clear_bda_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), &pc);
+    dev->fn.CmdDispatch(scb->real_cb, grid, 1u, 1u);
+}
+} // namespace
+
+bool sm_try_glsl_bda_clear(SmCommandBuffer* scb,
+                           SmImage* const col_imgs[SM_MAX_MRT],
+                           SmImage* dep_img,
+                           uint32_t W, uint32_t H_px,
+                           uint32_t clear_mask,
+                           const uint32_t clear_words[SM_MAX_MRT][4],
+                           float clear_depth,
+                           uint32_t clear_stencil,
+                           bool is_partial) {
+    auto* dev = scb->dev;
+#ifdef VK_EXT_descriptor_buffer
+    if (scb->db_bound_count > 0u || scb->comp_db_set_mask != 0u || scb->comp_db_embedded_mask != 0u) return false;
+#endif
+    if (!dev->has_bda || dev->rast.clear_bda_pipe == VK_NULL_HANDLE || dev->rast.clear_bda_pl == VK_NULL_HANDLE) return false;
+    if (is_partial || W == 0u || H_px == 0u) return false;
+
+    const uint32_t clr_tx = (W + 15u) / 16u;
+    const uint32_t clr_ty = (H_px + 15u) / 16u;
+    const uint64_t total_px = (uint64_t)W * (uint64_t)H_px;
+    constexpr uint64_t kMaxClearBytes = (uint64_t)0xFFFFFFFFULL * 4ULL;
+
+    uint64_t col_bytes[SM_MAX_MRT] = {};
+    uint32_t col_bc[SM_MAX_MRT] = {};
+    for (uint32_t i = 0u; i < SM_MAX_MRT; ++i) {
+        if (!(clear_mask & (1u << i)) || !col_imgs[i]) continue;
+        const uint32_t bc = sm_format_bpp_code(col_imgs[i]->format);
+        const uint32_t bpp = sm_format_bpp(col_imgs[i]->format);
+        if (bc == 3u && clear_words[i][0] != 0u) return false;
+        if (bc == 4u && (clear_words[i][0] & 0xFFFFu) != (clear_words[i][0] >> 16u)) return false;
+        if (col_imgs[i]->attach_bda == 0ULL || (col_imgs[i]->attach_bda & 3ULL) != 0ULL) return false;
+        if (col_imgs[i]->linear_aliased && (col_imgs[i]->row_pitch_bytes == 0u || (bpp > 0u && (col_imgs[i]->row_pitch_bytes & (bpp - 1u)) != 0u)))
+            return false;
+        const uint64_t bytes = col_imgs[i]->linear_aliased
+                               ? ((uint64_t)col_imgs[i]->row_pitch_bytes * H_px)
+                               : (((total_px * bpp) + 3ULL) & ~3ULL);
+        if (bytes == 0ULL || (bytes & 3ULL) != 0ULL || bytes > kMaxClearBytes) return false;
+        col_bytes[i] = bytes;
+        col_bc[i] = bc;
+    }
+    if ((clear_mask & 256u) && dep_img) {
+        if (dep_img->attach_bda == 0ULL || (dep_img->attach_bda & 3ULL) != 0ULL || total_px * 4ULL > kMaxClearBytes) return false;
+        if (dep_img->hiz_buf && (dep_img->hiz_bda == 0ULL || (dep_img->hiz_bda & 3ULL) != 0ULL)) return false;
+    }
+    auto& CS = dev->rast.slot(scb->cur_rast_slot);
+    if ((clear_mask & 512u) && (CS.vis_bda == 0ULL || (CS.vis_bda & 3ULL) != 0ULL || CS.tile_count_bda == 0ULL || (CS.tile_count_bda & 3ULL) != 0ULL || total_px * 8ULL > kMaxClearBytes))
+        return false;
+    if ((clear_mask & 1024u) && dep_img && dep_img->stencil_buf && (dep_img->stencil_bda == 0ULL || (dep_img->stencil_bda & 3ULL) != 0ULL || total_px * 4ULL > kMaxClearBytes))
+        return false;
+
+    dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.clear_bda_pipe);
+    for (uint32_t i = 0u; i < SM_MAX_MRT; ++i) {
+        if (!(clear_mask & (1u << i)) || !col_imgs[i]) continue;
+        if (col_bc[i] == 1u) {
+            dispatch_glsl_bda_clear(scb, col_imgs[i]->attach_bda, col_bytes[i],
+                                    clear_words[i][0], clear_words[i][1], clear_words[i][0], clear_words[i][1]);
+        } else if (col_bc[i] == 2u) {
+            dispatch_glsl_bda_clear(scb, col_imgs[i]->attach_bda, col_bytes[i],
+                                    clear_words[i][0], clear_words[i][1], clear_words[i][2], clear_words[i][3]);
+        } else {
+            const uint32_t w0 = clear_words[i][0];
+            dispatch_glsl_bda_clear(scb, col_imgs[i]->attach_bda, col_bytes[i], w0, w0, w0, w0);
+        }
+    }
+    if ((clear_mask & 256u) && dep_img) {
+        uint32_t dbits = 0u;
+        memcpy(&dbits, &clear_depth, 4);
+        dispatch_glsl_bda_clear(scb, dep_img->attach_bda, total_px * 4ULL, dbits, dbits, dbits, dbits);
+        if (dep_img->hiz_buf && dep_img->hiz_bda) {
+            dispatch_glsl_bda_clear(scb, dep_img->hiz_bda, (uint64_t)clr_tx * clr_ty * 8ULL, dbits, dbits, dbits, dbits);
+        }
+    }
+    if (clear_mask & 512u) {
+        dispatch_glsl_bda_clear(scb, CS.vis_bda, total_px * 8ULL, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
+        const uint64_t tc_bytes = (uint64_t)(clr_tx * clr_ty * 2u + 8u) * 4ULL;
+        dispatch_glsl_bda_clear(scb, CS.tile_count_bda, tc_bytes, 0u, 0u, 0u, 0u);
+    }
+    if ((clear_mask & 1024u) && dep_img && dep_img->stencil_buf && dep_img->stencil_bda) {
+        const uint32_t sv = clear_stencil & 0xFFu;
+        dispatch_glsl_bda_clear(scb, dep_img->stencil_bda, total_px * 4ULL, sv, sv, sv, sv);
+    }
+    return true;
+}
+
+bool sm_try_glsl_bda_clear_u32_range(SmCommandBuffer* scb,
+                                     uint64_t dst_bda,
+                                     uint64_t byte_size,
+                                     uint32_t value) {
+    auto* dev = scb->dev;
+#ifdef VK_EXT_descriptor_buffer
+    if (scb->db_bound_count > 0u || scb->comp_db_set_mask != 0u || scb->comp_db_embedded_mask != 0u) return false;
+#endif
+    if (!dev->has_bda || dev->rast.clear_bda_pipe == VK_NULL_HANDLE || dev->rast.clear_bda_pl == VK_NULL_HANDLE) return false;
+    if (dst_bda == 0ULL || (dst_bda & 3ULL) != 0ULL || byte_size == 0ULL || (byte_size & 3ULL) != 0ULL ||
+        byte_size > (uint64_t)0xFFFFFFFFULL * 4ULL) return false;
+    dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.clear_bda_pipe);
+    dispatch_glsl_bda_clear(scb, dst_bda, byte_size, value, value, value, value);
+    return true;
+}
+
+bool sm_try_glsl_bda_copy_buf(SmCommandBuffer* scb,
+                              uint64_t src_bda,
+                              uint64_t dst_bda,
+                              uint64_t byte_size) {
+    auto* dev = scb->dev;
+#ifdef VK_EXT_descriptor_buffer
+    if (scb->db_bound_count > 0u || scb->comp_db_set_mask != 0u || scb->comp_db_embedded_mask != 0u) return false;
+#endif
+    if (!dev->has_bda || dev->rast.bda_copy_pipe == VK_NULL_HANDLE || dev->rast.bda_copy_pl == VK_NULL_HANDLE) return false;
+    if (src_bda == 0ULL || dst_bda == 0ULL || byte_size == 0ULL) return false;
+    if (((src_bda | dst_bda | byte_size) & 3ULL) != 0ULL || byte_size > (uint64_t)0xFFFFFFFFULL * 4ULL) return false;
+    const uint64_t align_or = src_bda | dst_bda | byte_size;
+    const uint64_t n_items = ((align_or & 15ULL) == 0ULL) ? (byte_size >> 4u) : (byte_size >> 2u);
+    const uint32_t max_g = std::max(1u, sm_get_persistent_wgs(dev));
+    const uint32_t grid = (uint32_t)std::max<uint64_t>(1ULL, std::min<uint64_t>((n_items + 255ULL) >> 8u, max_g));
+    SmBdaCopyPC pc = { src_bda, dst_bda, byte_size, 0u, 0u };
+    dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.bda_copy_pipe);
+    dev->fn.CmdPushConstants(scb->real_cb, dev->rast.bda_copy_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), &pc);
+    dev->fn.CmdDispatch(scb->real_cb, grid, 1u, 1u);
+    return true;
+}
+
+bool sm_try_glsl_bda_copy_batch(SmCommandBuffer* scb,
+                                uint64_t src_bda,
+                                uint64_t dst_bda,
+                                const VkBufferCopy* regions,
+                                uint32_t count) {
+    static_assert(sizeof(VkBufferCopy) == 24u && offsetof(VkBufferCopy, srcOffset) == 0u &&
+                  offsetof(VkBufferCopy, dstOffset) == 8u && offsetof(VkBufferCopy, size) == 16u,
+                  "VkBufferCopy layout must match smrast_bda_copy.comp (24 bytes)");
+    auto* dev = scb->dev;
+    auto& R = dev->rast;
+#ifdef VK_EXT_descriptor_buffer
+    if (scb->db_bound_count > 0u || scb->comp_db_set_mask != 0u || scb->comp_db_embedded_mask != 0u) return false;
+#endif
+    if (!dev->has_bda || R.bda_copy_pipe == VK_NULL_HANDLE || R.bda_copy_pl == VK_NULL_HANDLE ||
+        !R.copy_desc_ptr || R.copy_desc_bda == 0ULL) return false;
+    if (src_bda == 0ULL || dst_bda == 0ULL || !regions || count == 0u || count > (SmRasterEngine::MAX_COPY_DESCS >> 2u)) return false;
+    const uint32_t base = sm_ring_alloc_range(dev, R.copy_desc_ring, count);
+    memcpy(R.copy_desc_ptr + base, regions, (size_t)count * sizeof(VkBufferCopy));
+    const uint64_t desc_bda = R.copy_desc_bda + (uint64_t)base * sizeof(VkBufferCopy);
+    const uint32_t grid = (count + 7u) >> 3u;
+    SmBdaCopyPC pc = { src_bda, dst_bda, desc_bda, count, 0u };
+    dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, R.bda_copy_pipe);
+    dev->fn.CmdPushConstants(scb->real_cb, R.bda_copy_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), &pc);
+    dev->fn.CmdDispatch(scb->real_cb, grid, 1u, 1u);
+    return true;
+}
+
 void sm_begin_pass_clear_mrt(SmCommandBuffer* scb, SmImage* col_imgs[SM_MAX_MRT], SmImage* dep_img,
                                     uint32_t W, uint32_t H, uint32_t clear_mask,
                                     const uint32_t clear_words[SM_MAX_MRT][4], float clear_depth, uint32_t clear_stencil,
@@ -215,7 +396,8 @@ void sm_begin_pass_clear_mrt(SmCommandBuffer* scb, SmImage* col_imgs[SM_MAX_MRT]
     SmXrayGpuScope _xg_clr(scb, 6, "Clear(%ux%u mask=0x%x)", W, H, clear_mask);
 
     bool can_dma_clear = (!is_partial && (clear_mask & 512u) == 0u);
-    bool can_tma_fast  = (!is_partial && (clear_mask & 512u) == 0u && dev->hopper.ready && dev->hopper.use_tma_clear);
+    const bool glsl_bda_clr_ok = (dev->has_bda && dev->rast.clear_bda_pipe != VK_NULL_HANDLE);
+    bool can_tma_fast  = (!is_partial && (clear_mask & 512u) == 0u && ((dev->hopper.ready && dev->hopper.use_tma_clear) || glsl_bda_clr_ok));
     SmImage* clr_rg_imgs[10];
     uint16_t clr_rg_mips[10];
     uint16_t clr_rg_lays[10];
@@ -250,7 +432,8 @@ void sm_begin_pass_clear_mrt(SmCommandBuffer* scb, SmImage* col_imgs[SM_MAX_MRT]
                 need_clr_bar = scb->barriers.has_comp_img_conflict(clr_rg_imgs[c], 0u, 0xFFFFu, 0u, 0xFFFFu, true);
         }
         if (need_clr_bar) emit_compute_ready_barrier(scb);
-        if (sm_hopper_try_clear(scb, col_imgs, dep_img, W, H, clear_mask, clear_words, clear_depth, clear_stencil, is_partial, clear_rect)) {
+        if (sm_hopper_try_clear(scb, col_imgs, dep_img, W, H, clear_mask, clear_words, clear_depth, clear_stencil, is_partial, clear_rect) ||
+            sm_try_glsl_bda_clear(scb, col_imgs, dep_img, W, H, clear_mask, clear_words, clear_depth, clear_stencil, is_partial)) {
             scb->comp_state_dirty = true;
             if (!kNoRgBarElideClr && clr_rg_ok)
                 sm_cb_mark_comp_tracked_multi(scb, clr_rg_imgs, clr_rg_mips, clr_rg_lays, clr_rg_cnt, nullptr, 0u, false);
@@ -285,7 +468,8 @@ void sm_begin_pass_clear_mrt(SmCommandBuffer* scb, SmImage* col_imgs[SM_MAX_MRT]
 
     // Hopper TMA Async Bulk Clear Fast-Path (zero descriptor sets, 4TB/s HBM3 TMA bulk stores!)
     emit_compute_ready_barrier(scb);
-    if (sm_hopper_try_clear(scb, col_imgs, dep_img, W, H, clear_mask, clear_words, clear_depth, clear_stencil, is_partial, clear_rect)) {
+    if (sm_hopper_try_clear(scb, col_imgs, dep_img, W, H, clear_mask, clear_words, clear_depth, clear_stencil, is_partial, clear_rect) ||
+        sm_try_glsl_bda_clear(scb, col_imgs, dep_img, W, H, clear_mask, clear_words, clear_depth, clear_stencil, is_partial)) {
         scb->comp_state_dirty = true;
         sm_cb_mark_comp(scb);
         return;

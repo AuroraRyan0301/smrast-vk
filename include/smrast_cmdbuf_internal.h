@@ -122,6 +122,28 @@ void sm_wave_flush_for_ds(SmCommandBuffer* scb, uint32_t set_mask, const VkDescr
 void sm_emit_qadd(SmCommandBuffer* scb, uint64_t bda, uint32_t base_slot, uint32_t mask, const uint32_t vals[16]);
 void sm_flush_deferred_bar_for_xfer(SmCommandBuffer* scb);
 void sm_flush_deferred_bar_for_ind(SmCommandBuffer* scb);
+bool sm_try_glsl_bda_clear(SmCommandBuffer* scb,
+                           SmImage* const col_imgs[SM_MAX_MRT],
+                           SmImage* dep_img,
+                           uint32_t W, uint32_t H_px,
+                           uint32_t clear_mask,
+                           const uint32_t clear_words[SM_MAX_MRT][4],
+                           float clear_depth,
+                           uint32_t clear_stencil,
+                           bool is_partial);
+bool sm_try_glsl_bda_clear_u32_range(SmCommandBuffer* scb,
+                                     uint64_t dst_bda,
+                                     uint64_t byte_size,
+                                     uint32_t value);
+bool sm_try_glsl_bda_copy_buf(SmCommandBuffer* scb,
+                              uint64_t src_bda,
+                              uint64_t dst_bda,
+                              uint64_t byte_size);
+bool sm_try_glsl_bda_copy_batch(SmCommandBuffer* scb,
+                                uint64_t src_bda,
+                                uint64_t dst_bda,
+                                const VkBufferCopy* regions,
+                                uint32_t count);
 void sm_begin_pass_clear_mrt(SmCommandBuffer* scb, SmImage* col_imgs[SM_MAX_MRT], SmImage* dep_img,
                              uint32_t W, uint32_t H, uint32_t clear_mask,
                              const uint32_t clear_words[SM_MAX_MRT][4], float clear_depth, uint32_t clear_stencil = 0u,

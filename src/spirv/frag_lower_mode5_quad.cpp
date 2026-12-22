@@ -510,6 +510,15 @@ bool FragLowerCtx::emit_quads(bool& out_done) {
     ss << "                    if (q_pre && (floatBitsToUint(c0.w) == 0x7FC0DEADu || floatBitsToUint(c1.w) == 0x7FC0DEADu || floatBitsToUint(c2.w) == 0x7FC0DEADu)) continue;\n";
     ss << "                    if (any(isnan(c0)) || any(isnan(c1)) || any(isnan(c2)) || any(isinf(c0)) || any(isinf(c1)) || any(isinf(c2))) continue;\n";
     ss << "                    if (c0.w <= 1e-6 && c1.w <= 1e-6 && c2.w <= 1e-6) continue;\n";
+    if (is_fused_vsfs && fused_vs_clip_cnt > 0u) {
+        ss << "                    bool q_cd_cull = false, q_need_cd = false;\n";
+        for (uint32_t c = 0u; c < fused_vs_clip_cnt; ++c) {
+            ss << "                    { float _cd0 = sm_qv_clip[i0][" << c << "u], _cd1 = sm_qv_clip[i1][" << c << "u], _cd2 = sm_qv_clip[i2][" << c << "u];\n"
+               << "                      if (_cd0 < 0.0 && _cd1 < 0.0 && _cd2 < 0.0) q_cd_cull = true;\n"
+               << "                      else if (_cd0 < 0.0 || _cd1 < 0.0 || _cd2 < 0.0 || isnan(_cd0) || isnan(_cd1) || isnan(_cd2)) q_need_cd = true; }\n";
+        }
+        ss << "                    if (q_cd_cull) continue;\n";
+    }
     ss << "                    if (c0.w > 1e-6 && c1.w > 1e-6 && c2.w > 1e-6) {\n";
     ss << "                        if ((c0.x < -c0.w && c1.x < -c1.w && c2.x < -c2.w) || (c0.x > c0.w && c1.x > c1.w && c2.x > c2.w) ||\n";
     ss << "                            (c0.y < -c0.w && c1.y < -c1.w && c2.y < -c2.w) || (c0.y > c0.w && c1.y > c1.w && c2.y > c2.w) ||\n";
@@ -552,7 +561,8 @@ bool FragLowerCtx::emit_quads(bool& out_done) {
     ss << "                        sm_qt[out_n].idx = uvec4((i0 & 0x7FFFFFu) | ((tk & 0x1FFu) << 23u), i1 & 0x7FFFFFu, i2 & 0x7FFFFFu, (uint(mxy) & 0xFFFFu) | ((tk & 0x7Fu) << 24u) | (is_f ? 0x80000000u : 0u));\n";
     ss << "                        sm_qe[out_n].v0 = e0; sm_qe[out_n].v1 = e1; sm_qe[out_n].v2 = e2;\n";
     ss << "                        sm_qe[out_n].area = vec4(inv_a, float(mnx), float(mny), float(mxx));\n";
-    ss << "                        sm_qe[out_n].idx = uvec4(tlm, uint(mxy), tk + 1u, need_zc ? 2u : 0u);\n";
+    ss << "                        sm_qe[out_n].idx = uvec4(tlm, uint(mxy), tk + 1u, (need_zc ? 2u : 0u)"
+       << ((is_fused_vsfs && fused_vs_clip_cnt > 0u) ? " | (q_need_cd ? 4u : 0u)" : "") << ");\n";
     ss << "                        if (need_zc) sm_qhom_c0[out_n] = vec4(nz0, nz1, nz2, 0.0);\n";
     ss << "                        out_n++;\n";
     ss << "                    } else {\n";
@@ -579,7 +589,8 @@ bool FragLowerCtx::emit_quads(bool& out_done) {
     ss << "                        sm_qt[out_n].idx = uvec4((i0 & 0x7FFFFFu) | ((tk & 0x1FFu) << 23u), i1 & 0x7FFFFFu, i2 & 0x7FFFFFu, ((tk & 0x7Fu) << 24u) | (is_f ? 0x80000000u : 0u));\n";
     ss << "                        sm_qe[out_n].v0 = vec4(r0, 0.0); sm_qe[out_n].v1 = vec4(r1, 0.0); sm_qe[out_n].v2 = vec4(r2, 0.0);\n";
     ss << "                        sm_qe[out_n].area = vec4(0.0, float(scx0), float(scy0), float(scx1 - 1));\n";
-    ss << "                        sm_qe[out_n].idx = uvec4(tlm, uint(scy1 - 1), tk + 1u, 1u | (q_dclamp ? 0u : 2u));\n";
+    ss << "                        sm_qe[out_n].idx = uvec4(tlm, uint(scy1 - 1), tk + 1u, 1u | (q_dclamp ? 0u : 2u)"
+       << ((is_fused_vsfs && fused_vs_clip_cnt > 0u) ? " | (q_need_cd ? 4u : 0u)" : "") << ");\n";
     ss << "                        sm_qhom_c0[out_n] = c0; sm_qhom_c1[out_n] = c1; sm_qhom_c2[out_n] = c2;\n";
     ss << "                        out_n++;\n";
     ss << "                    }\n";
@@ -593,7 +604,7 @@ bool FragLowerCtx::emit_quads(bool& out_done) {
     ss << "                bool cov[2] = bool[2](false, false);\n";
     ss << "                bool disj[2] = bool[2](false, false);\n";
     ss << "                for (uint k = 0u; k < out_n; ++k) {\n";
-    ss << "                    if ((sm_qe[k].idx.w & 3u) != 0u) continue;\n";
+    ss << "                    if ((sm_qe[k].idx.w & 7u) != 0u) continue;\n";
     ss << "                    vec4 e0 = sm_qe[k].v0, e1 = sm_qe[k].v1, e2 = sm_qe[k].v2;\n";
     ss << "                    float mn0 = e0.z*((e0.z>0.0?fy0:fy1)-e0.y) - e0.w*((e0.w>0.0?fx1:fx0)-e0.x);\n";
     ss << "                    float mn1 = e1.z*((e1.z>0.0?fy0:fy1)-e1.y) - e1.w*((e1.w>0.0?fx1:fx0)-e1.x);\n";
@@ -678,6 +689,16 @@ bool FragLowerCtx::emit_quads(bool& out_done) {
     ss << "                    if (!(hw > 1e-7)) continue;\n";
     ss << "                    float hnz = (hb0 * sm_qhom_c0[k].z + hb1 * sm_qhom_c1[k].z + hb2 * sm_qhom_c2[k].z) / hw;\n";
     ss << "                    if ((pe.idx.w & 2u) != 0u && (hnz < 0.0 || hnz > 1.0)) continue;\n";
+    if (is_fused_vsfs && fused_vs_clip_cnt > 0u) {
+        ss << "                    if ((pe.idx.w & 4u) != 0u) {\n"
+           << "                        uvec3 _ci = uvec3(sm_qt[k].idx.x & 0x7FFFFFu, sm_qt[k].idx.y, sm_qt[k].idx.z);\n"
+           << "                        bool _clipped = false;\n";
+        for (uint32_t c = 0u; c < fused_vs_clip_cnt; ++c) {
+            ss << "                        { float _cd = hb0 * sm_qv_clip[_ci.x][" << c << "u] + hb1 * sm_qv_clip[_ci.y][" << c << "u] + hb2 * sm_qv_clip[_ci.z][" << c << "u]; if (!(_cd >= 0.0)) _clipped = true; }\n";
+        }
+        ss << "                        if (_clipped) continue;\n"
+           << "                    }\n";
+    }
     if (hints.depth_test_en && !uses_frag_depth) {
         ss << "                    if (multi_dt) {\n";
         ss << "                        float qz = clamp(sm_fs.quad_z.x + hnz * (sm_fs.quad_z.y - sm_fs.quad_z.x), 0.0, 1.0);\n";
@@ -696,6 +717,18 @@ bool FragLowerCtx::emit_quads(bool& out_done) {
     ss << "                        precise float qnz = sm_interp_depth(e0, e1, e2, sm_qhom_c0[k].x, sm_qhom_c0[k].y, sm_qhom_c0[k].z);\n";
     ss << "                        if (qnz < 0.0 || qnz > 1.0) continue;\n";
     ss << "                    }\n";
+    if (is_fused_vsfs && fused_vs_clip_cnt > 0u) {
+        ss << "                    if ((pe.idx.w & 4u) != 0u) {\n"
+           << "                        SmTriSetup _qtc = sm_qt[k];\n"
+           << "                        uvec3 _ci = uvec3(_qtc.idx.x & 0x7FFFFFu, _qtc.idx.y, _qtc.idx.z);\n"
+           << "                        float _cw0 = e0 * _qtc.v0.w, _cw1 = e1 * _qtc.v1.w, _cw2 = e2 * _qtc.v2.w;\n"
+           << "                        bool _clipped = false;\n";
+        for (uint32_t c = 0u; c < fused_vs_clip_cnt; ++c) {
+            ss << "                        { float _cd = _cw0 * sm_qv_clip[_ci.x][" << c << "u] + _cw1 * sm_qv_clip[_ci.y][" << c << "u] + _cw2 * sm_qv_clip[_ci.z][" << c << "u]; if (!(_cd >= 0.0)) _clipped = true; }\n";
+        }
+        ss << "                        if (_clipped) continue;\n"
+           << "                    }\n";
+    }
     if (hints.depth_test_en && !uses_frag_depth) {
         ss << "                    if (multi_dt) {\n";
         ss << "                        SmTriSetup qt = sm_qt[k];\n";

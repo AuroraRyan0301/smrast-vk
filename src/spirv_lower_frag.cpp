@@ -148,10 +148,15 @@ bool FragLowerCtx::prepare() {
         }
         vs_body = strip_version_and_stage_io(vs_glsl, vs_user_exts);
         if (fused_vs_bi.uses_point_size ||
-            fused_vs_bi.uses_clip_distance ||
             fused_vs_bi.uses_cull_distance ||
             fused_vs_bi.uses_layer ||
             fused_vs_bi.uses_viewport_index) return false;
+        if (fused_vs_bi.uses_clip_distance) {
+            if (reads_clip_dist) return false;
+            uint32_t cc = fused_vs_bi.clip_distance_len;
+            if (cc == 0u || cc > 8u) return false;
+            fused_vs_clip_cnt = cc;
+        }
         // Map distinct vertex bindings used by VS inputs -> slots 0..1 (bail if > 2 VBs)
         for (const auto& io : vs_inputs) {
             uint32_t ncols = std::max(1u, io.columns);
@@ -178,6 +183,9 @@ bool FragLowerCtx::prepare() {
             }
         }
         vs_body = replace_ident(vs_body, "gl_Position", "sm_gl_Position");
+        if (fused_vs_clip_cnt > 0u) {
+            vs_body = replace_ident(vs_body, "gl_ClipDistance", "sm_vs_gl_ClipDistance");
+        }
         vs_body = replace_ident(vs_body, "gl_VertexIndex", "sm_vidx");
         vs_body = replace_ident(vs_body, "gl_VertexID", "sm_vidx");
         vs_body = replace_ident(vs_body, "gl_InstanceIndex", "sm_iidx");

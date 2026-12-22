@@ -278,6 +278,22 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
     //   Zero private local arrays (eliminates 128B+ local-memory spill across ALL smrast_fine.comp modes!)
     //   1-barrier early return on <=64-tri 1-material tiles; skips s_m7_cnt atomics on <=64-tri tiles.
     if (pc.peel_mode == 8u) {
+        const bool compact7 = ((pc.stn_flags & 0x80000000u) != 0u);
+        uint compact_nact7 = 0u;
+        bool compact_fit7 = false;
+        if (compact7) {
+            compact_nact7 = disp_cmds[8u];
+            uint compact_R7 = max(pc.stn_back_cfg, 1u);
+            compact_fit7 = (compact_nact7 > 0u) && (compact_nact7 <= (pc.stn_front_cfg / (1u + compact_R7)));
+            if (gl_WorkGroupID.x == 0u && local_tid < compact_R7) {
+                if (compact_fit7) {
+                    disp_cmds[5120u + local_tid * 4u + 3u] = (local_tid + 1u) * compact_nact7;
+                } else {
+                    disp_cmds[5120u + local_tid * 4u + 0u] = compact_nact7;
+                    disp_cmds[5120u + local_tid * 4u + 3u] = 0u;
+                }
+            }
+        }
         uint total7 = min(tile_counts[tile_id], pc.max_tris_per_tile);
         if (total7 == 0u) return;
         const bool do_sort7 = (total7 > 1u && total7 <= 4096u);
@@ -335,6 +351,11 @@ void run_tile(uint tile_id, uint tile_x, uint tile_y, bool direct_2d, bool small
                     uint abase7 = num_tiles7 + mid * (num_tiles7 * 2u);
                     for (uint sl = 0u; sl < slices; ++sl) {
                         active_tiles[abase7 + slot + sl] = tile_id | (sl << 22u) | ((slices - 1u) << 26u);
+                    }
+                } else if (compact7) {
+                    if (compact_fit7) {
+                        uint slot = atomicAdd(disp_cmds[5120u + mid * 4u], 1u);
+                        active_tiles[(mid + 1u) * compact_nact7 + slot] = tile_id;
                     }
                 } else {
                     uint slot = atomicAdd(disp_cmds[5120u + mid * 4u], 1u);

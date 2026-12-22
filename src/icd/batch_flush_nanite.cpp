@@ -1,5 +1,6 @@
 // batch_flush_nanite.cpp — Nanite multi-FS material binding and flush
 #include "batch_local.h"
+#include <future>
 
 static void sm_nanite_bind_fs_mat(SmDevice* dev, VkCommandBuffer target_cb, const SmDrawBatch& Bm,
                                   uint32_t fs_ubo_slot,
@@ -191,9 +192,12 @@ void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmDrawBatc
             }
         }
         const uint32_t R = (uint32_t)run_mat.size();
-        if (R >= 1u && R <= 64u &&
-            ((uint64_t)(1u + R) * (uint64_t)num_tiles <= (uint64_t)S.cap_active_tiles)) {
+        if (R >= 1u && R <= 64u && (num_tiles <= S.cap_active_tiles)) {
             use_m4_runs = true;
+            struct M4Need { SmPipeline* fp; uint32_t vm; };
+            std::vector<M4Need> m4_needs;
+            m4_needs.reserve(M);
+            std::vector<M4Need> m4_missing;
             for (uint32_t m = 0; m < M; ++m) {
                 const auto& Bm = *mats[m];
                 auto* fp = Bm.fs_owner_pipe;
@@ -205,10 +209,43 @@ void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmDrawBatc
                                                       ((Bm.fine_rflags & SM_RFLAG_DEPTH_BOUNDS_EN) != 0u) || ((Bm.fs_ubo_cpu.extra_cfg & 512u) != 0u),
                                                       Bm.dep_img != nullptr, Bm.fs_ubo_cpu.extra_cfg,
                                                       (Bm.fs_ubo_cpu.extra_cfg2 & 256u) != 0u);
-                VkPipeline m4p = sm_get_fs_m4_pipe(dev, fp, nm_vm, false);
-                if (m4p == VK_NULL_HANDLE || m4p == fp->fs_comp_pipe) { use_m4_runs = false; break; }
+                m4_needs.push_back({fp, nm_vm});
+                if (__atomic_load_n(&fp->fs_m4_vars[nm_vm & 63u], __ATOMIC_ACQUIRE) == VK_NULL_HANDLE) {
+                    bool dup = false;
+                    for (const auto& ex : m4_missing) {
+                        if (ex.fp == fp && ex.vm == nm_vm) { dup = true; break; }
+                    }
+                    if (!dup) m4_missing.push_back({fp, nm_vm});
+                }
+            }
+            if (use_m4_runs && m4_missing.size() >= 2u && !sm_config().no_async_compile) {
+                const size_t n_par = std::min<size_t>(m4_missing.size(), 8u);
+                std::atomic<size_t> next_idx{0u};
+                std::vector<std::future<void>> futs;
+                futs.reserve(n_par);
+                for (size_t t = 0; t < n_par; ++t) {
+                    futs.emplace_back(std::async(std::launch::async, [dev, &m4_missing, &next_idx]() {
+                        for (;;) {
+                            const size_t i = next_idx.fetch_add(1u, std::memory_order_relaxed);
+                            if (i >= m4_missing.size()) break;
+                            sm_get_fs_m4_pipe(dev, m4_missing[i].fp, m4_missing[i].vm, false);
+                        }
+                    }));
+                }
+                for (auto& f : futs) f.get();
+            }
+            if (use_m4_runs) {
+                for (const auto& need : m4_needs) {
+                    VkPipeline m4p = sm_get_fs_m4_pipe(dev, need.fp, need.vm, false);
+                    if (m4p == VK_NULL_HANDLE || m4p == need.fp->fs_comp_pipe) { use_m4_runs = false; break; }
+                }
             }
         }
+    }
+    const bool m4_compact_stride = use_m4_runs && ((uint64_t)(1u + (uint32_t)run_mat.size()) * (uint64_t)num_tiles > (uint64_t)S.cap_active_tiles);
+    if (!use_m4_runs && ((uint64_t)(1u + M) * (uint64_t)num_tiles > (uint64_t)S.cap_active_tiles)) {
+        for (uint32_t m = 0u; m < M; ++m) sm_flush_one_batch(scb, *mats[m]);
+        return;
     }
     const bool m5_vis_nan  = B0.has_col_rt;
     const bool m5_ro_d_nan = is_ro_m5 && !B0.eff_dwrite && m5_vis_nan;
@@ -742,7 +779,8 @@ void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmDrawBatc
                 SmXrayGpuScope _xg_cls(sub_cb, 7, "  -> N.M4BinCls(R=%u)", eff_M);
                 static const bool kNoM4Presort = (false);
                 uint32_t m4_cls_f2 = kNoM4Presort ? 0u : 8192u;
-                m4_hopper_presort = sm_hopper_try_m5_bin_cls(scb, S.tri_setup_bda, S.tile_count_bda, S.tile_bins_bda,
+                m4_hopper_presort = !m4_compact_stride &&
+                                    sm_hopper_try_m5_bin_cls(scb, S.tri_setup_bda, S.tile_count_bda, S.tile_bins_bda,
                                                              S.active_tiles_bda, S.ind_disp_bda,
                                                              B0.tx, B0.ty, n_max_tpt, B0.fine_rflags, m4_cls_f2,
                                                              SM_DC_WS_FINE_0, max_pers_wgs);
@@ -751,7 +789,11 @@ void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmDrawBatc
                 } else {
                     if (!n_bin_ind_bar) { emit_bin_to_indirect_barrier(scb); n_bin_ind_bar = true; }
                     SmFinePC clspc = { B0.W, B0.H, B0.tx, n_max_tpt, B0.fine_rflags, B0.ty,
-                                       8u, 0u, B0.min_db, B0.max_db, m4_cls_f2, cap_tiles };
+                                       8u, 0u, B0.min_db, B0.max_db, m4_cls_f2, cap_tiles,
+                                       m4_compact_stride ? S.cap_active_tiles : 0u,
+                                       m4_compact_stride ? eff_M : 0u,
+                                       0u,
+                                       m4_compact_stride ? 0x80000000u : 0u };
                     dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pipe);
                     dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.fine_pl, 0, 1, &B0.fine_ds, 0, nullptr);
                     dev->fn.CmdPushConstants(scb->real_cb, dev->rast.fine_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(clspc), &clspc);
@@ -848,7 +890,7 @@ void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmDrawBatc
                     SmFsParamsUBO fu = Bm.fs_ubo_cpu;
                     fu.vert_stride_vec4 = common_stride;
                     fu.batch_push_base  = bp_base;
-                    fu.peel_in_base     = (1u + r) * num_tiles;
+                    fu.peel_in_base     = m4_compact_stride ? 0xFFFFFFFFu : ((1u + r) * num_tiles);
                     fu.ws_cursor_idx    = 0u;
                     fu.mat_filter_id    = 0x80000000u | ((m4_presort_cap & 0xFFFFu) << 8u) | (r & 0x7Fu);
                     fu.extra_cfg        = (Bm.fs_ubo_cpu.extra_cfg & ~8388608u) | 32768u;

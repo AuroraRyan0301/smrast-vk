@@ -762,6 +762,9 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
         const uint32_t b_num_tiles = tx * ty;
         const uint32_t b_max_mats = (b_num_tiles > 0u && S.cap_active_tiles > b_num_tiles)
                                     ? std::min<uint32_t>(SM_NANITE_MAX_MATS, (S.cap_active_tiles / b_num_tiles) - 1u) : 0u;
+        const uint32_t b_max_m4_mats = (b_num_tiles > 0u && S.cap_active_tiles >= b_num_tiles &&
+                                        (extra_t_base + 390000u <= 0x00FFFFFFu))
+                                       ? SM_NANITE_MAX_MATS : b_max_mats;
         static const bool kEnableNaniteIndBlend = (false);
         const bool m4_blend_pool_ok = (dev->has_bda && S.tile_count_bda != 0ULL && S.tile_bins_bda != 0ULL &&
                                        (pipe->fs_fused_blend_ok || pipe->fs_fused_depth_ok) &&
@@ -772,7 +775,8 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
                              (!eff_stest || !stn_writes || m4_blend_pool_ok) &&
                              (!(!is_indirect && total_tris >= 512u) || m4_blend_pool_ok) &&
                              (kEnableNaniteIndBlend || !(eff_dtest && (is_indirect || total_tris >= 32u)) || dw_m4_blend_ok || (m4_blend_pool_ok && !eff_dwrite)) &&
-                             pipe->fs_comp_pipe != VK_NULL_HANDLE && !dev->rast.hiz_update_ds.empty() && b_max_mats >= 2u;
+                             pipe->fs_comp_pipe != VK_NULL_HANDLE && !dev->rast.hiz_update_ds.empty() &&
+                             (m4_blend_pool_ok ? b_max_m4_mats : b_max_mats) >= 2u;
         uint32_t ro_rt_mask = 0u;
         uint32_t ro_wm_sig = 0u;
         for (uint32_t r = 0; r < num_col && r < 8u; ++r) {
@@ -804,7 +808,7 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
                                    !any_blend && !batchable_blend && !eff_dwrite &&
                                    (pipe->fs_has_discard || eff_stest) &&
                                    !eff_no_fs && !pipe->logic_op_enable && m4_blend_pool_ok &&
-                                   pipe->fs_comp_pipe != VK_NULL_HANDLE && !dev->rast.hiz_update_ds.empty() && b_max_mats >= 2u;
+                                   pipe->fs_comp_pipe != VK_NULL_HANDLE && !dev->rast.hiz_update_ds.empty() && b_max_m4_mats >= 2u;
         bool ro_dop_ok = (!eff_dtest || dep_img == nullptr || depth_ordered_op ||
                           eff_dop == VK_COMPARE_OP_ALWAYS || eff_dop == VK_COMPARE_OP_EQUAL);
         bool ro_painter_pool_ok = kEnableRoPainter && kEnableNaniteBlend && !scb->layered_stack_in_draw && pass_msaa == 1u && pers_mega && !any_blend && !batchable_blend &&
@@ -893,7 +897,7 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
             // Only ro_painter / ro_m5 (single highest-tid winner per pixel) require matching RT/write-mask signatures!
             const bool use_m4_pool = blend_pool_ok || ro_m4_pool_ok;
             const bool m4_hetero_ok = use_m4_pool && m4_blend_pool_ok;
-            const uint32_t eff_b_max_mats = ro_m5_pool_ok ? b_max_m5_mats : b_max_mats;
+            const uint32_t eff_b_max_mats = ro_m5_pool_ok ? b_max_m5_mats : ((use_m4_pool && m4_blend_pool_ok) ? b_max_m4_mats : b_max_mats);
             bmix((uint64_t)use_m4_pool |
                  ((uint64_t)ro_m5_pool_ok << 6) |
                  ((uint64_t)m4_hetero_ok << 3) |
@@ -932,6 +936,12 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
                         scb->blend_mats[idx].W == W && scb->blend_mats[idx].H == H) { mi = idx; break; }
                 }
             }
+            const bool cur_attachless_atomic = (!any_col_rt && !eff_dwrite && !eff_stest && pipe != nullptr &&
+                                                pipe->fs_sem.has_atomic_ops &&
+                                                !pipe->fs_sem.has_storage_image_write &&
+                                                !pipe->fs_sem.has_storage_buffer_write &&
+                                                !pipe->fs_sem.has_fragment_interlock);
+            const bool pool_attachless_atomic = (scb->blend_mats.empty() || scb->blend_all_attachless_atomic) && cur_attachless_atomic;
             bool will_ind = scb->blend_any_ind || is_indirect;
             const uint32_t b_max_runs = std::min<uint32_t>(64u, eff_b_max_mats);
             const bool would_new_run = scb->blend_order.empty() || mi < 0 || scb->blend_order.back().first != (uint16_t)mi;
@@ -939,13 +949,15 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
                 scb->blend_pool_key != bkey ||
                 scb->blend_order.size() >= sm_max_coalesced_draws(will_ind, max_k) ||
                 (mi < 0 && scb->blend_mats.size() >= eff_b_max_mats) ||
-                (use_m4_pool && would_new_run && scb->blend_run_count >= b_max_runs) ||
+                (use_m4_pool && !pool_attachless_atomic && would_new_run && scb->blend_run_count >= b_max_runs) ||
                 (!will_ind && (scb->blend_accum_verts + total_verts > std::min(extra_v_base, 2800000u) ||
                                scb->blend_accum_tris  + total_tris  > std::min(extra_t_base, 1200000u))));
             if (need_bflush) {
                 sm_flush_draw_batch(scb, false);
                 mi = -1;
             }
+            if (scb->blend_mats.empty()) scb->blend_all_attachless_atomic = cur_attachless_atomic;
+            else if (!cur_attachless_atomic) scb->blend_all_attachless_atomic = false;
             if (mi < 0) {
                 mi = (int)scb->blend_mats.size();
                 if (!scb->blend_mat_pool.empty()) {

@@ -83,6 +83,7 @@ struct FragLowerCtx {
     std::vector<ReflectedIO> vs_outputs;
     SmFusedVsQuadMeta fmeta{};
     uint32_t fused_stride = 2u;
+    uint32_t fused_vs_clip_cnt = 0u;
     bool fused_shared_push = false;
     uint32_t fused_push_base_off = 0u;
     uint32_t fused_push_words = 0u;

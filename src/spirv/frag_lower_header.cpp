@@ -232,6 +232,10 @@ void FragLowerCtx::emit_header() {
     }
     if (is_fused_vsfs) {
         ss << "shared vec4 sm_qv_smem[" << (6u * fused_stride) << "u];\n";
+        if (fused_vs_clip_cnt > 0u) {
+            ss << "shared float sm_qv_clip[6][" << fused_vs_clip_cnt << "];\n";
+            ss << "float sm_vs_gl_ClipDistance[" << fused_vs_clip_cnt << "];\n";
+        }
     } else if (is_mode5_only) {
         ss << "layout(std430, set = " << sm_set_idx << ", binding = 14) readonly buffer SmActiveTilesBuf { uint sm_active_tiles[]; };\n";
         if (batched_push)
@@ -898,9 +902,17 @@ void FragLowerCtx::emit_header() {
             }
         }
         if (fused_shared_push) ss << vs_push_init_code;
+        if (fused_vs_clip_cnt > 0u) {
+            for (uint32_t c = 0u; c < fused_vs_clip_cnt; ++c)
+                ss << "    sm_vs_gl_ClipDistance[" << c << "u] = 0.0;\n";
+        }
         ss << "    sm_user_vs_main();\n"
            << "    uint base_slot = gid * " << fused_stride << "u;\n"
            << "    sm_qv_smem[base_slot] = sm_gl_Position;\n";
+        if (fused_vs_clip_cnt > 0u) {
+            for (uint32_t c = 0u; c < fused_vs_clip_cnt; ++c)
+                ss << "    sm_qv_clip[gid][" << c << "u] = sm_vs_gl_ClipDistance[" << c << "u];\n";
+        }
         for (uint32_t k = 1u; k < fused_stride; ++k)
             ss << "    sm_qv_smem[base_slot + " << k << "u] = vec4(0.0);\n";
         const char* vcomps = "xyzw";

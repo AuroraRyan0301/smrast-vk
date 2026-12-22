@@ -120,6 +120,9 @@ struct SmSpirvBuiltins {
     uint32_t clip_distance_len         = 0u; // 0 if unused, else clamped to [1..8]
     uint32_t cull_distance_len         = 0u; // 0 if unused, else clamped to [1..8 - clip_distance_len]
     bool     uses_frag_depth           = false;
+    bool     uses_early_fragment_tests = false;
+    bool     uses_depth_greater        = false;
+    bool     uses_depth_less           = false;
     bool     uses_point_size           = false;
     bool     uses_primitive_id         = false;
     bool     writes_primitive_id       = false; // Output-only BuiltIn PrimitiveId (distinguishes GS gl_PrimitiveID vs gl_PrimitiveIDIn)

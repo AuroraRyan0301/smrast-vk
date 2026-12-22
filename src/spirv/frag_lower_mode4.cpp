@@ -7,7 +7,8 @@ bool FragLowerCtx::emit_mode4() {
         // Wave 3C-3: Lean-VGPR Mode 4 + Tile-Entry Read-Only Early Stencil Early-Out + Already-Sorted Fast Path + Quad-Batch SIMT!
         ss << "    {\n";
         ss << "        bool fb_yslice = (gl_NumWorkGroups.y > 1u);\n";
-        ss << "        uint sm_tile_id = (fb_yslice || (sm_fs.extra_cfg2 & 65536u) != 0u) ? gl_WorkGroupID.x : sm_active_tiles[sm_fs.peel_in_base + gl_WorkGroupID.x];\n";
+        ss << "        uint _m4_ab = (sm_fs.peel_in_base == 0xFFFFFFFFu) ? sm_disp_cmds[5120u + (sm_fs.mat_filter_id & 0x7Fu) * 4u + 3u] : sm_fs.peel_in_base;\n";
+        ss << "        uint sm_tile_id = (fb_yslice || (sm_fs.extra_cfg2 & 65536u) != 0u) ? gl_WorkGroupID.x : sm_active_tiles[_m4_ab + gl_WorkGroupID.x];\n";
         ss << "        uint fb_sub = tid >> 5u;\n";
         ss << "        uint fb_wq  = (tid >> 2u) & 7u;\n";
         ss << "        uvec2 p;\n";
@@ -66,8 +67,23 @@ bool FragLowerCtx::emit_mode4() {
         ss << "        bool fb_stn_en = SM_M4_STENCIL && ((sm_fs.stencil_enable & 3u) == 3u);\n";
         ss << "        bool fb_ro_stn = false;\n";
         ss << "        bool fb_depth_only_comm = " << ((uses_frag_depth && !early_any_blend && !fs_has_side_effects) ? "((sm_fs.rt_active_mask == 0u) && ((sm_fs.stencil_enable & 3u) != 3u))" : "false") << ";\n";
-        ss << "        bool fb_dtest = " << (trivial_fdepth_io ? "(fb_depth_only_comm && SM_M4_MSAA == 0u && SM_M4_DTEST && ((sm_fs.qv_vcount & 8u) != 0u))" : (uses_frag_depth ? "false" : "(SM_M4_DTEST && ((sm_fs.qv_vcount & 8u) != 0u))")) << ";\n";
         ss << "        uint fb_dop   = (sm_fs.qv_vcount >> 4u) & 7u;\n";
+        const bool cons_fdepth_ok = (uses_frag_depth && !trivial_fdepth_io && (!fs_has_side_effects || fs_bi.uses_early_fragment_tests));
+        const char* fb_dtest_expr = "(SM_M4_DTEST && ((sm_fs.qv_vcount & 8u) != 0u))";
+        if (trivial_fdepth_io) {
+            fb_dtest_expr = "(fb_depth_only_comm && SM_M4_MSAA == 0u && SM_M4_DTEST && ((sm_fs.qv_vcount & 8u) != 0u))";
+        } else if (uses_frag_depth) {
+            // Vulkan Spec §27.6 / SPIR-V ExecutionMode DepthLess (gl_FragDepth <= z) & DepthGreater (gl_FragDepth >= z):
+            // Conservative early-Z & tile/warp Hi-Z culling is 100% exact when depth op only rejects values beyond interp_z.
+            if (cons_fdepth_ok && fs_bi.uses_depth_less && !fs_bi.uses_depth_greater) {
+                fb_dtest_expr = "(SM_M4_DTEST && ((sm_fs.qv_vcount & 8u) != 0u) && (fb_dop == 4u || fb_dop == 6u))";
+            } else if (cons_fdepth_ok && fs_bi.uses_depth_greater && !fs_bi.uses_depth_less) {
+                fb_dtest_expr = "(SM_M4_DTEST && ((sm_fs.qv_vcount & 8u) != 0u) && (fb_dop == 1u || fb_dop == 3u))";
+            } else {
+                fb_dtest_expr = "false";
+            }
+        }
+        ss << "        bool fb_dtest = " << fb_dtest_expr << ";\n";
         ss << "        bool fb_db_en = SM_M4_DTEST && ((sm_fs.qv_vcount & 262144u) != 0u);\n";
         ss << "        bool sm_m2_odd = (SM_M4_MSAA == 3u && (sm_fs.extra_cfg & 0x05000000u) == 0x05000000u) && ((p.y & 1u) != 0u);\n";
         ss << "        float fb_ref_d  = (in_bounds && SM_M4_DTEST) ? uintBitsToFloat(sm_depth_px[pidx]) : 1.0;\n";
@@ -100,6 +116,20 @@ bool FragLowerCtx::emit_mode4() {
             ss << "        }\n";
         }
         ss << "        bool fb_eff_stn_rw = fb_stn_en && !fb_ro_stn;\n";
+        // Vulkan Spec: If both failOp and depthFailOp are KEEP (or writeMask == 0) for front & back faces,
+        // a depth-failing fragment NEVER modifies stencil — so Tile/Warp Hi-Z and Pass-1/2 Early-Z are 100% exact
+        // even when passOp writes stencil (e.g. ALWAYS + REPLACE stencil marking).
+        if (fs_has_side_effects && !fs_bi.uses_early_fragment_tests) {
+            ss << "        bool fb_stn_dfail_wr = fb_eff_stn_rw;\n";
+        } else {
+            ss << "        bool fb_stn_dfail_wr = false;\n";
+            ss << "        if (fb_eff_stn_rw) {\n";
+            ss << "            uint _sf2 = sm_fs.stencil_front_cfg, _sb2 = sm_fs.stencil_back_cfg;\n";
+            ss << "            bool _f_df = ((_sf2 >> 24u) != 0u) && ((((_sf2 >> 3u) & 7u) != 0u) || (((_sf2 >> 9u) & 7u) != 0u));\n";
+            ss << "            bool _b_df = ((_sb2 >> 24u) != 0u) && ((((_sb2 >> 3u) & 7u) != 0u) || (((_sb2 >> 9u) & 7u) != 0u));\n";
+            ss << "            fb_stn_dfail_wr = (_f_df || _b_df);\n";
+            ss << "        }\n";
+        }
         ss << "        uint fb_eff_total = sm_fb_total;\n";
         ss << "        uint m4_presort_cap = m4_mat_filt ? ((sm_fs.mat_filter_id >> 8u) & 0xFFFFu) : 0u;\n";
         ss << "        bool m4_presorted = m4_mat_filt && (m4_presort_cap > 0u) && (sm_fb_total <= m4_presort_cap);\n";
@@ -165,8 +195,8 @@ bool FragLowerCtx::emit_mode4() {
             ss << "        bool fb_hiz_mono = false;\n";
             ss << "        bool fb_hiz_en   = false;\n";
         } else {
-            ss << "        bool fb_hiz_mono = SM_M4_DTEST && fb_dtest && !fb_eff_stn_rw && (fb_dop == 1u || fb_dop == 3u || fb_dop == 4u || fb_dop == 6u);\n";
-            ss << "        bool fb_hiz_en = fb_hiz_mono || (SM_M4_DTEST && fb_dtest && !fb_eff_stn_rw && (!SM_M4_DWRITE || sm_fs.depth_write == 0u) && fb_dop == 2u);\n";
+            ss << "        bool fb_hiz_mono = SM_M4_DTEST && fb_dtest && !fb_stn_dfail_wr && (fb_dop == 1u || fb_dop == 3u || fb_dop == 4u || fb_dop == 6u);\n";
+            ss << "        bool fb_hiz_en = fb_hiz_mono || (SM_M4_DTEST && fb_dtest && !fb_stn_dfail_wr && (!SM_M4_DWRITE || sm_fs.depth_write == 0u) && fb_dop == 2u);\n";
         }
         ss << "        float fb_w_zmin = 0.0, fb_w_zmax = 1.0;\n";
         ss << "        if (fb_hiz_en) {\n";
@@ -522,7 +552,7 @@ bool FragLowerCtx::emit_mode4() {
             ss << "                                }\n";
             ss << "                            }\n";
             ss << "                            if (cov_ok) {\n";
-            ss << "                                if (fb_dtest && !fb_eff_stn_rw) {\n";
+            ss << "                                if (fb_dtest && !fb_stn_dfail_wr) {\n";
             ss << "                                    vec4 zi = sm_fb_zinv[bk];\n";
             ss << "                                    precise float fd = clamp(sm_interp_depth(e0, e1, e2, zi.x, zi.y, zi.z), 0.0, 1.0);\n";
             ss << "                                    if (fb_cons == 1u) {\n";
@@ -633,7 +663,7 @@ bool FragLowerCtx::emit_mode4() {
             ss << "                                precise float e2 = sm_kahan_edge(sm_fb_e2[bk], qfx, qfy);\n";
             ss << "                                if (((tlm & 4u) != 0u) ? (e2 >= 0.0) : (e2 > 0.0)) {\n";
             ss << "                                    bool _h0 = true;\n";
-            ss << "                                    if (fb_dtest && !fb_eff_stn_rw) {\n";
+            ss << "                                    if (fb_dtest && !fb_stn_dfail_wr) {\n";
             ss << "                                        vec4 zi = sm_fb_zinv[bk];\n";
             ss << "                                        precise float fd = clamp(sm_interp_depth(e0, e1, e2, zi.x, zi.y, zi.z), 0.0, 1.0);\n";
             ss << "                                        _h0 = sm_depth_cmp(fd, fb_ref_d, fb_dop);\n";
@@ -652,7 +682,7 @@ bool FragLowerCtx::emit_mode4() {
             ss << "                                precise float e2 = sm_kahan_edge(sm_fb_e2[bk], qfx - 1.0, qfy - 1.0);\n";
             ss << "                                if (((tlm & 4u) != 0u) ? (e2 >= 0.0) : (e2 > 0.0)) {\n";
             ss << "                                    bool _h1 = true;\n";
-            ss << "                                    if (fb_dtest && !fb_eff_stn_rw) {\n";
+            ss << "                                    if (fb_dtest && !fb_stn_dfail_wr) {\n";
             ss << "                                        vec4 zi = sm_fb_zinv[bk];\n";
             ss << "                                        precise float fd = clamp(sm_interp_depth(e0, e1, e2, zi.x, zi.y, zi.z), 0.0, 1.0);\n";
             ss << "                                        _h1 = sm_depth_cmp(fd, fb_ref_d1, fb_dop);\n";
@@ -749,8 +779,8 @@ bool FragLowerCtx::emit_mode4() {
         }
         ss << "                uvec2 m4_hmask  = uvec2(0u);\n";
         ss << "                uvec2 m4_hmask1 = uvec2(0u);\n";
-        ss << "                bool m4_p1_dtest = SM_M4_DTEST && fb_dtest && !fb_eff_stn_rw && (!SM_M4_DWRITE || sm_fs.depth_write == 0u || fb_dop == 1u || fb_dop == 3u || fb_dop == 4u || fb_dop == 6u);\n";
-        ss << "                bool m4_p2_dtest = SM_M4_DTEST && SM_M4_DWRITE && fb_dtest && !fb_eff_stn_rw && (sm_fs.depth_write != 0u);\n";
+        ss << "                bool m4_p1_dtest = SM_M4_DTEST && fb_dtest && !fb_stn_dfail_wr && (!SM_M4_DWRITE || sm_fs.depth_write == 0u || fb_dop == 1u || fb_dop == 3u || fb_dop == 4u || fb_dop == 6u);\n";
+        ss << "                bool m4_p2_dtest = SM_M4_DTEST && SM_M4_DWRITE && fb_dtest && !fb_stn_dfail_wr && (sm_fs.depth_write != 0u);\n";
         ss << "                {\n";
         ss << "                vec2 fb_wmin = vec2(subgroupMin(qfx) - (SM_M4_MSAA == 2u ? 1.0 : 0.0), subgroupMin(qfy) - (SM_M4_MSAA == 2u ? 1.0 : 0.0));\n";
         ss << "                vec2 fb_wmax = vec2(subgroupMax(qfx), subgroupMax(qfy));\n";
@@ -915,7 +945,7 @@ bool FragLowerCtx::emit_mode4() {
             ss << "                            if ((_sm & 1u) != 0u) {\n";
             ss << "                                if (fb_hiz_en) { float _qrd = sm_quant_depth(fb_ref_d); if ((fb_dop == 1u && zmm.x >= _qrd) || (fb_dop == 3u && zmm.x > _qrd) ||\n";
             ss << "                                                  (fb_dop == 4u && zmm.y <= _qrd) || (fb_dop == 6u && zmm.y < _qrd)) _sm &= ~1u; }\n";
-            ss << "                                else {\n";
+            ss << "                                if ((_sm & 1u) != 0u) {\n";
             ss << "                                    precise float e0 = sm_kahan_edge(sm_fb_e0[cand], qfx, qfy);\n";
             ss << "                                    precise float e1 = sm_kahan_edge(sm_fb_e1[cand], qfx, qfy);\n";
             ss << "                                    precise float e2 = sm_kahan_edge(sm_fb_e2[cand], qfx, qfy);\n";
@@ -926,7 +956,7 @@ bool FragLowerCtx::emit_mode4() {
             ss << "                            if (SM_M4_MSAA == 2u && (_sm & 2u) != 0u) {\n";
             ss << "                                if (fb_hiz_en) { float _qrd1 = sm_quant_depth(fb_ref_d1); if ((fb_dop == 1u && zmm.x >= _qrd1) || (fb_dop == 3u && zmm.x > _qrd1) ||\n";
             ss << "                                                  (fb_dop == 4u && zmm.y <= _qrd1) || (fb_dop == 6u && zmm.y < _qrd1)) _sm &= ~2u; }\n";
-            ss << "                                else {\n";
+            ss << "                                if ((_sm & 2u) != 0u) {\n";
             ss << "                                    precise float e0 = sm_kahan_edge(sm_fb_e0[cand], qfx - 1.0, qfy - 1.0);\n";
             ss << "                                    precise float e1 = sm_kahan_edge(sm_fb_e1[cand], qfx - 1.0, qfy - 1.0);\n";
             ss << "                                    precise float e2 = sm_kahan_edge(sm_fb_e2[cand], qfx - 1.0, qfy - 1.0);\n";

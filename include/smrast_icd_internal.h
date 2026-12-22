@@ -418,6 +418,11 @@ void emit_compute_barrier(SmCommandBuffer* scb);
 void emit_xfer_to_compute_barrier(SmCommandBuffer* scb, bool include_indirect = false);
 void emit_pure_compute_barrier(SmCommandBuffer* scb);
 void emit_bin_to_indirect_barrier(SmCommandBuffer* scb);
+inline bool sm_has_compute_bda_copy(const SmDevice* dev) noexcept {
+    return dev != nullptr &&
+           ((dev->hopper.ready && dev->hopper.fn_bda_copy_buf != VK_NULL_HANDLE && dev->hopper.use_tma_copy) ||
+            (dev->has_bda && dev->rast.bda_copy_pipe != VK_NULL_HANDLE));
+}
 void emit_compute_ready_barrier(SmCommandBuffer* scb);
 void emit_draw_end_barrier(SmCommandBuffer* scb);
 void sm_mark_pending_sync(SmCommandBuffer* scb, SmImage* img, bool color_or_depth, bool stencil, uint32_t mip, uint32_t lay, VkImageLayout target_layout, bool defer_barrier = false);

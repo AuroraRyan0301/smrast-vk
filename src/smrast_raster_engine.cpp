@@ -699,6 +699,8 @@ static bool sm_init_raster_pipelines(SmDevice* dev, const char* shader_dir) {
         load_push_only_pipe("smrast_mdi_compact.comp.spv", 128u, R.mdi_compact_pl, R.mdi_compact_pipe);
         load_push_only_pipe("smrast_qadd.comp.spv",         80u, R.qadd_pl,        R.qadd_pipe);
         load_push_only_pipe("smrast_mesh_prep.comp.spv",    80u, R.mesh_prep_pl,   R.mesh_prep_pipe);
+        load_push_only_pipe("smrast_clear_bda.comp.spv",    32u, R.clear_bda_pl,   R.clear_bda_pipe);
+        load_push_only_pipe("smrast_bda_copy.comp.spv",     32u, R.bda_copy_pl,    R.bda_copy_pipe);
         if (dev->has_storage_write_no_fmt && dev->has_storage_read_no_fmt && R.img_sync_pl) {
             R.img_sync_2d_pipe = load_pipe("smrast_img_sync_2d.comp.spv", R.img_sync_pl);
             R.img_sync_3d_pipe = load_pipe("smrast_img_sync_3d.comp.spv", R.img_sync_pl);
@@ -1366,7 +1368,10 @@ void sm_destroy_raster_engine(SmDevice* dev) {
     dpipe(R.clear_pipe); R.bin_pipe = VK_NULL_HANDLE; R.bin_bda_pipe = VK_NULL_HANDLE; for (int _i = 0; _i < 4; ++_i) { dpipe(R.bin_pipes[_i]); dpipe(R.bin_bda_pipes[_i]); } for (int _i = 0; _i < 2; ++_i) { dpipe(R.bin_st_pipes[_i]); dpipe(R.bin_bda_st_pipes[_i]); } dpipe(R.prim_bin_pipe); dpipe(R.fine_pipe); dpipe(R.occ_fine_pipe); dpipe(R.ind_prep_pipe); dpipe(R.mdi_compact_pipe); dpipe(R.qadd_pipe); dpipe(R.mesh_prep_pipe); dpipe(R.idx_scan_pipe);
     if (R.mdi_compact_pl) { dev->fn.DestroyPipelineLayout(dev->real_dev, R.mdi_compact_pl, nullptr); R.mdi_compact_pl = VK_NULL_HANDLE; }
     if (R.qadd_pl)        { dev->fn.DestroyPipelineLayout(dev->real_dev, R.qadd_pl, nullptr);        R.qadd_pl = VK_NULL_HANDLE; }
+    dpipe(R.clear_bda_pipe); dpipe(R.bda_copy_pipe);
     if (R.mesh_prep_pl)   { dev->fn.DestroyPipelineLayout(dev->real_dev, R.mesh_prep_pl, nullptr);   R.mesh_prep_pl = VK_NULL_HANDLE; }
+    if (R.clear_bda_pl)   { dev->fn.DestroyPipelineLayout(dev->real_dev, R.clear_bda_pl, nullptr);   R.clear_bda_pl = VK_NULL_HANDLE; }
+    if (R.bda_copy_pl)    { dev->fn.DestroyPipelineLayout(dev->real_dev, R.bda_copy_pl, nullptr);    R.bda_copy_pl = VK_NULL_HANDLE; }
     dpipe(R.depth_only_pipe); dpipe(R.blit_pipe); dpipe(R.img_sync_2d_pipe); dpipe(R.img_sync_3d_pipe); dpipe(R.hiz_update_pipe); dpipe(R.xfb_pipe); dpipe(R.null_fs_occ_pipe);
     if (R.img_sync_pl)    { dev->fn.DestroyPipelineLayout(dev->real_dev, R.img_sync_pl, nullptr); R.img_sync_pl = VK_NULL_HANDLE; }
     if (R.img_sync_dsl)   { dev->fn.DestroyDescriptorSetLayout(dev->real_dev, R.img_sync_dsl, nullptr); R.img_sync_dsl = VK_NULL_HANDLE; }

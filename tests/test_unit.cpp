@@ -8224,3 +8224,100 @@ TEST_CASE("dispatch: batchable_m4 permits gl_FragDepth and non-interlock SE, rej
         CHECK(!d.allow_mega_batch);
     }
 }
+
+TEST_CASE("cache_key: SmCacheKeyBuilder determinism, sensitivity, and write_file_atomic round-trip") {
+    using namespace smrast::common;
+    auto build = [](uint32_t w0, bool flag, const char* tag) {
+        SmCacheKeyBuilder kb;
+        kb.put_str("test-in-spv-v1");
+        kb.put_str(tag);
+        kb.put_u32_vec({0x07230203u, w0, 13u});
+        kb.put_bool(flag);
+        kb.put_i32(-7);
+        kb.put_u64(0x1122334455667788ull);
+        kb.put_u8(0xABu);
+        return kb.finish_hex();
+    };
+    const std::string h1 = build(0x10000u, true, "m4in");
+    const std::string h2 = build(0x10000u, true, "m4in");
+    const std::string h3 = build(0x10001u, true, "m4in");
+    const std::string h4 = build(0x10000u, false, "m4in");
+    const std::string h5 = build(0x10000u, true, "m5in");
+    CHECK(h1.size() == 64u);
+    CHECK(h1 == h2);
+    CHECK(h1 != h3);
+    CHECK(h1 != h4);
+    CHECK(h1 != h5);
+
+    const std::string tmp_dir = "/tmp/smrast_ut_in_spv_" + std::to_string((unsigned long)::getpid());
+    const std::string path = make_spv_cache_path(tmp_dir, "abi1234", "m4in", h1);
+    const std::vector<uint32_t> payload = {0x07230203u, 0x00010500u, 0u, 9u, 0u};
+    REQUIRE(write_file_atomic(path, payload.data(), payload.size() * sizeof(uint32_t)));
+    std::vector<uint8_t> raw;
+    REQUIRE(read_file_bounded(path, 1024u, raw));
+    REQUIRE(raw.size() == payload.size() * sizeof(uint32_t));
+    CHECK(std::memcmp(raw.data(), payload.data(), raw.size()) == 0);
+    std::remove(path.c_str());
+}
+
+
+TEST_CASE("sm_spirv_reflect_builtins reflects DepthLess/DepthGreater/EarlyFragmentTests") {
+    auto make_fs_with_modes = [](const std::vector<uint32_t>& modes) {
+        std::vector<uint32_t> spv = {
+            0x07230203u, 0x00010500u, 0u, 16u, 0u,
+            (2u << 16) | 17u, 1u,                      // OpCapability Shader
+            (3u << 16) | 14u, 0u, 1u,                  // OpMemoryModel Logical GLSL450
+            (5u << 16) | 15u, 4u, 1u, 0x6E69616Du, 0u, // OpEntryPoint Fragment %1 "main"
+        };
+        for (uint32_t em : modes) {
+            spv.push_back((3u << 16) | 16u); // OpExecutionMode
+            spv.push_back(1u);
+            spv.push_back(em);
+        }
+        return spv;
+    };
+
+    const auto b_none = sm_spirv_reflect_builtins(make_fs_with_modes({}));
+    CHECK(!b_none.uses_early_fragment_tests);
+    CHECK(!b_none.uses_depth_less);
+    CHECK(!b_none.uses_depth_greater);
+
+    const auto b_dl = sm_spirv_reflect_builtins(make_fs_with_modes({12u, 15u}));
+    CHECK(b_dl.uses_depth_less);
+    CHECK(!b_dl.uses_depth_greater);
+    CHECK(!b_dl.uses_early_fragment_tests);
+
+    const auto b_dg_ef = sm_spirv_reflect_builtins(make_fs_with_modes({9u, 12u, 14u}));
+    CHECK(!b_dg_ef.uses_depth_less);
+    CHECK(b_dg_ef.uses_depth_greater);
+    CHECK(b_dg_ef.uses_early_fragment_tests);
+}
+
+TEST_CASE("sm_spirv_vs_fused_quad_safe allows bounded OpImageFetch and 6144-word cap") {
+    auto make_vs = [](uint32_t fetch_ops, bool add_sample, uint32_t nop_pad_words) {
+        std::vector<uint32_t> spv = {
+            0x07230203u, 0x00010500u, 0u, 32u, 0u,
+            (2u << 16) | 17u, 1u,                      // OpCapability Shader
+            (3u << 16) | 14u, 0u, 1u,                  // OpMemoryModel Logical GLSL450
+            (5u << 16) | 15u, 0u, 1u, 0x6E69616Du, 0u, // OpEntryPoint Vertex %1 "main"
+        };
+        for (uint32_t i = 0u; i < fetch_ops; ++i) {
+            spv.push_back((4u << 16) | 100u); spv.push_back(2u); spv.push_back(3u); spv.push_back(4u); // OpImage
+            spv.push_back((5u << 16) | 95u);  spv.push_back(2u); spv.push_back(5u); spv.push_back(3u); spv.push_back(6u); // OpImageFetch
+        }
+        if (add_sample) {
+            spv.push_back((5u << 16) | 88u); spv.push_back(2u); spv.push_back(7u); spv.push_back(3u); spv.push_back(6u); // OpImageSampleExplicitLod
+        }
+        for (uint32_t i = 0u; i < nop_pad_words; ++i) {
+            spv.push_back((1u << 16) | 0u); // OpNop
+        }
+        return spv;
+    };
+
+    CHECK(sm_spirv_vs_fused_quad_safe(make_vs(1u, false, 0u)));
+    CHECK(sm_spirv_vs_fused_quad_safe(make_vs(8u, false, 0u)));
+    CHECK(!sm_spirv_vs_fused_quad_safe(make_vs(9u, false, 0u)));
+    CHECK(!sm_spirv_vs_fused_quad_safe(make_vs(1u, true, 0u)));
+    CHECK(sm_spirv_vs_fused_quad_safe(make_vs(3u, false, 3500u)));
+    CHECK(!sm_spirv_vs_fused_quad_safe(make_vs(0u, false, 6200u)));
+}

@@ -1,0 +1,74 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Universal pure-compute BDA buffer copy (single region or 1-warp-per-region batched scatter).
+// Caller guarantees 4-byte alignment on src_va, dst_va, and byte_size (16B uvec4 vectorized when 16B aligned).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly  buffer SmCpySrc4  { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer SmCpyDst4  { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly  buffer SmCpySrc1  { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  writeonly buffer SmCpyDst1  { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8)  readonly  buffer SmCopyDesc { uint64_t v[]; };
+
+layout(push_constant) uniform BdaCopyPC {
+    uint64_t src_bda;
+    uint64_t dst_bda;
+    uint64_t desc_or_size; // count == 0: byte_size; count > 0: VkBufferCopy[count] BDA
+    uint     count;
+    uint     pad0;
+} pc;
+
+void main() {
+    if (pc.count == 0u) {
+        uint64_t sz = pc.desc_or_size;
+        if (sz == 0ul) return;
+        uint gid = gl_GlobalInvocationID.x;
+        uint stride = gl_NumWorkGroups.x * 256u;
+        uint a = (uint(pc.src_bda) | uint(pc.dst_bda) | uint(sz)) & 15u;
+        if (a == 0u) {
+            uint n4 = uint(sz >> 4ul);
+            SmCpySrc4 s4 = SmCpySrc4(pc.src_bda);
+            SmCpyDst4 d4 = SmCpyDst4(pc.dst_bda);
+            for (uint i = gid; i < n4; i += stride) {
+                d4.v[i] = s4.v[i];
+            }
+        } else {
+            uint n1 = uint(sz >> 2ul);
+            SmCpySrc1 s1 = SmCpySrc1(pc.src_bda);
+            SmCpyDst1 d1 = SmCpyDst1(pc.dst_bda);
+            for (uint i = gid; i < n1; i += stride) {
+                d1.v[i] = s1.v[i];
+            }
+        }
+        return;
+    }
+
+    // Batched scatter copy: 32 lanes per VkBufferCopy region (8 regions per 256-thread workgroup)
+    uint reg_idx = gl_WorkGroupID.x * 8u + (gl_LocalInvocationID.x >> 5u);
+    if (reg_idx >= pc.count) return;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    SmCopyDesc desc = SmCopyDesc(pc.desc_or_size);
+    uint base = reg_idx * 3u;
+    uint64_t s_va = pc.src_bda + desc.v[base + 0u];
+    uint64_t d_va = pc.dst_bda + desc.v[base + 1u];
+    uint64_t sz   = desc.v[base + 2u];
+    if (sz == 0ul) return;
+    uint a = (uint(s_va) | uint(d_va) | uint(sz)) & 15u;
+    if (a == 0u) {
+        uint n4 = uint(sz >> 4ul);
+        SmCpySrc4 s4 = SmCpySrc4(s_va);
+        SmCpyDst4 d4 = SmCpyDst4(d_va);
+        for (uint i = lane; i < n4; i += 32u) {
+            d4.v[i] = s4.v[i];
+        }
+    } else {
+        uint n1 = uint(sz >> 2ul);
+        SmCpySrc1 s1 = SmCpySrc1(s_va);
+        SmCpyDst1 d1 = SmCpyDst1(d_va);
+        for (uint i = lane; i < n1; i += 32u) {
+            d1.v[i] = s1.v[i];
+        }
+    }
+}
