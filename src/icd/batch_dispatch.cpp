@@ -346,7 +346,7 @@ static void sm_mark_deferred_rp_pending_syncs(SmCommandBuffer* scb) {
 }
 void sm_flush_draw_batch(SmCommandBuffer* scb, bool rotate_slot) {
     scb->fast_ind.valid = false;
-    if (!scb->light_batch.active && !scb->batch.active && !scb->occ_batch.active && scb->rp_buckets.empty() && scb->blend_mats.empty() && !scb->rp_buckets_deferred) {
+    if (!scb->light_batch.active && !scb->batch.active && !scb->occ_batch.active && scb->rp_buckets.empty() && scb->blend_mats.empty() && !scb->rp_buckets_deferred && scb->mesh_wave.empty()) {
         sm_mark_deferred_rp_pending_syncs(scb);
         return;
     }
@@ -358,6 +358,10 @@ void sm_flush_draw_batch(SmCommandBuffer* scb, bool rotate_slot) {
     bool did_flush = false;
     if (scb->light_batch.active) {
         sm_flush_light_batch(scb);
+        did_flush = true;
+    }
+    if (!scb->mesh_wave.empty()) {
+        sm_flush_mesh_wave(scb);
         did_flush = true;
     }
     if (scb->occ_batch.active && !scb->occ_batch.draws.empty()) {
@@ -774,7 +778,7 @@ void sm_flush_draw_batch(SmCommandBuffer* scb, bool rotate_slot) {
         scb->blend_any_ind = false;
         scb->blend_all_attachless_atomic = true;
     }
-    if (!scb->batch.active && !scb->occ_batch.active && scb->rp_buckets.empty() && scb->blend_mats.empty() && !scb->light_batch.active) {
+    if (!scb->batch.active && !scb->occ_batch.active && scb->rp_buckets.empty() && scb->blend_mats.empty() && !scb->light_batch.active && scb->mesh_wave.empty()) {
         scb->batch_mat_pool.clear();
         scb->batch_push_pool.clear();
     }

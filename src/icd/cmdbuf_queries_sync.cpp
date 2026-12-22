@@ -631,7 +631,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdBeginQuery(VkCommandBuffer cb, VkQueryPool qp, 
     if (!qp) return;
     auto* sqp = from_h<SmQueryPool>(qp);
     if (sqp->orig_type == VK_QUERY_TYPE_OCCLUSION && sqp->occ_buf && query < sqp->query_count) {
-        if (scb->batch.active || !scb->rp_buckets.empty() || !scb->blend_mats.empty() || scb->light_batch.active ||
+        if (scb->batch.active || !scb->rp_buckets.empty() || !scb->blend_mats.empty() || scb->light_batch.active || !scb->mesh_wave.empty() ||
             scb->rp_buckets_deferred || (scb->occ_batch.active && scb->occ_batch.occ_qp != sqp)) {
             sm_flush_draw_batch(scb);
         }

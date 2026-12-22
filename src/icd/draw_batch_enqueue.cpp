@@ -169,7 +169,7 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
     if (use_mesh) {
         VkBuffer mbufs[5] = {
             dev->rast.mesh_task_buf ? dev->rast.mesh_task_buf : dev->rast.dummy_buf,
-            dev->rast.gs_vert_buf,
+            S.clip_vert_buf,
             S.ind_disp_buf,
             dev->rast.gs_ubo_buf,
             S.tile_count_buf
@@ -185,7 +185,7 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
         cur_gs_fin_ds = get_cached_ds(-1, dev->rast.ind_prep_ds_cache, dev->rast.ind_prep_ds, dev->rast.ind_cursor, gfbufs, 7, -1, 0);
     }
 
-    use_gs_vbuf = (use_emit && !use_tess_gs);
+    use_gs_vbuf = (use_emit && !use_tess_gs && !use_mesh);
     active_vert_buf = use_gs_vbuf ? dev->rast.gs_vert_buf : S.clip_vert_buf;
     cur_fs_ds = VK_NULL_HANDLE;
     auto resolve_fs_ds = [&]() -> VkDescriptorSet {

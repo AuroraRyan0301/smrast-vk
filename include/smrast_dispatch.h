@@ -90,6 +90,56 @@ SmShaderSemantics sm_analyze_fragment_spirv(const std::vector<uint32_t>& spv);
 SmRasterPathMode sm_get_raster_path_mode();
 
 // Evaluates Correctness-First Dual-Pipeline dispatch policy for a draw call.
+// Pure eligibility predicate for multi-slot concurrent attachmentless atomic-only Mesh Shader waves (SmMeshWave).
+struct SmMeshWaveEligibilityInput {
+    bool use_mesh = false;
+    bool has_task = false;
+    bool has_bda = false;
+    bool has_mesh_prep = false;
+    uint32_t num_slots = 1u;
+    bool any_col_rt = false;
+    bool eff_dwrite = false;
+    bool eff_dtest = false;
+    bool eff_stest = false;
+    bool use_mode4 = false;
+    bool use_mode5_single = false;
+    bool m4_yslice_ok = false;
+    bool m4_direct_ok = false;
+    bool use_prim_bin = false;
+    bool direct_2d = false;
+    bool fused_quad = false;
+    bool occ_active = false;
+    bool pstats_active = false;
+    bool pgen_active = false;
+    bool mesh_pgen_active = false;
+    bool eff_rast_discard = false;
+    bool do_xfb = false;
+    bool layered_stack_in_draw = false;
+    bool cond_render_active = false;
+    bool wave_a2_m4 = false;
+    bool eff_dbias_float = false;
+    bool uses_desc_buf = false;
+    SmShaderSemantics fs_sem{};
+};
+
+static inline bool sm_mesh_wave_draw_eligible(const SmMeshWaveEligibilityInput& in) {
+    if (!in.use_mesh || in.has_task || !in.has_bda || !in.has_mesh_prep || in.num_slots < 2u)
+        return false;
+    if (in.any_col_rt || in.eff_dwrite || in.eff_dtest || in.eff_stest)
+        return false;
+    if (!in.fs_sem.has_atomic_ops || in.fs_sem.has_storage_buffer_write ||
+        in.fs_sem.has_storage_image_write || in.fs_sem.has_fragment_interlock)
+        return false;
+    if (!in.use_mode4 || in.use_mode5_single || in.m4_yslice_ok || in.m4_direct_ok ||
+        in.use_prim_bin || in.direct_2d || in.fused_quad)
+        return false;
+    if (in.occ_active || in.pstats_active || in.pgen_active || in.mesh_pgen_active ||
+        in.eff_rast_discard || in.do_xfb || in.layered_stack_in_draw ||
+        in.cond_render_active || in.wave_a2_m4 || in.eff_dbias_float || in.uses_desc_buf)
+        return false;
+    return true;
+}
+
 static inline SmDispatchDecision sm_evaluate_draw_dispatch_fast(const SmDrawDispatchInput& in,
                                                                 SmRasterPathMode mode) {
     SmDispatchDecision d{};

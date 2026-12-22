@@ -1076,7 +1076,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdEndRendering(VkCommandBuffer cb) {
     if (sm_cross_rp_enabled(scb) && !(__builtin_expect(g_sm_tap_enabled, 0) && g_sm_tap_mode.load(std::memory_order_acquire) != 0) &&
         scb->in_dyn_rendering && !scb->dyn_suspending && scb->cur_view_mask == 0u && scb->cur_layer_count == 1u &&
         !scb->rp_buckets.empty() && scb->rp_pool_reorderable &&
-        !scb->batch.active && !scb->occ_batch.active && scb->blend_mats.empty() && !scb->light_batch.active && !scb->pass_wrote_stn) {
+        !scb->batch.active && !scb->occ_batch.active && scb->blend_mats.empty() && !scb->light_batch.active && scb->mesh_wave.empty() && !scb->pass_wrote_stn) {
         can_defer_rp = true;
         for (uint32_t i = 0; i < scb->dyn_col_count && i < SM_MAX_MRT; ++i) {
             SmImage* col = scb->dyn_col_imgs[i];

@@ -211,6 +211,40 @@ struct SmWaveRtJob {
     bool            war_xfer_synced = false; // true iff an explicit FRAGMENT_SHADER->TRANSFER execution barrier occurred since queued
 };
 
+struct SmMeshWaveDraw {
+    SmPipeline*     pipe = nullptr;
+    uint32_t        rslot = 0u;
+    uint32_t        slot = 0u;
+    uint32_t        W = 0u, H = 0u, tx = 0u, ty = 0u, cap_tiles = 0u, s_max_tpt = 0u;
+    uint32_t        gs_verts_per_prim = 3u;
+    uint32_t        bin_topo_code = 0u;
+    uint32_t        extra_v_base = 0u;
+    uint32_t        gs_max_out_prims = 0u;
+    bool            mesh_is_indirect = false;
+    uint32_t        mesh_gx = 0u, mesh_gy = 0u, mesh_gz = 0u;
+    struct {
+        uint64_t task_buf_bda, disp_cmds_bda, tile_cnt_bda, ind_buf_bda, cnt_buf_bda;
+        uint32_t meta_idx, draw_idx, ind_stride, gx, gy, gz, flags;
+    } mpc{};
+    uint32_t        bpc_words[32] = {};
+    VkPipeline      bin_pipe = VK_NULL_HANDLE;
+    VkPipeline      m4_pipe = VK_NULL_HANDLE;
+    VkPipelineLayout single_fs_pl = VK_NULL_HANDLE;
+    bool            use_fs_nobind = false;
+    bool            bind_fs_bl_ds = false;
+    VkDescriptorSet cur_gs_ds = VK_NULL_HANDLE;
+    VkDescriptorSet cur_gs_fin_ds = VK_NULL_HANDLE;
+    VkDescriptorSet cur_bin_ds = VK_NULL_HANDLE;
+    VkDescriptorSet cur_fs_ds = VK_NULL_HANDLE;
+    uint32_t        gfx_set_mask = 0u;
+    VkDescriptorSet gfx_sets[16] = {};
+    uint32_t        gfx_dyn_counts[16] = {};
+    uint32_t        gfx_dyn_offs[16][8] = {};
+    SmPushDescSet   gfx_push_descs[16];
+    uint32_t        push_size = 0u;
+    uint8_t         push_data[256] = {};
+};
+
 struct SmCommandBuffer {
     VK_LOADER_DATA loader_data;
     SmDevice* dev = nullptr;
@@ -236,6 +270,7 @@ struct SmCommandBuffer {
     bool     deferred_rp_col_wrote[SM_MAX_MRT] = {};
     // v2.0 Pillar B: Single-Queue Barrierless Hopper CWD Multi-Slot Wave Engine
     std::vector<SmWaveRtJob> wave_rt_jobs;
+    std::vector<SmMeshWaveDraw> mesh_wave;
     std::vector<SmWaveRtJob::SmWaveBufRange> wave_ring_writes; // disjoint 64KB-aligned ring-slab copies since last flush
     uint32_t wave_busy_slot_mask = 0u;
     uint32_t wave_next_slot = 1u;
