@@ -3,6 +3,7 @@
 
 #include "smrast/icd/device.h"
 #include "smrast/icd/barrier_tracker.h"
+#include "smrast/icd/bda_copy_queue.h"
 #include "smrast_batch_plan.h"
 struct SmPushDescSet {
     bool active = false;
@@ -271,6 +272,7 @@ struct SmCommandBuffer {
     // v2.0 Pillar B: Single-Queue Barrierless Hopper CWD Multi-Slot Wave Engine
     std::vector<SmWaveRtJob> wave_rt_jobs;
     std::vector<SmMeshWaveDraw> mesh_wave;
+    std::vector<smrast::icd::PendingBdaCopy> pending_bda_copies;
     std::vector<SmWaveRtJob::SmWaveBufRange> wave_ring_writes; // disjoint 64KB-aligned ring-slab copies since last flush
     uint32_t wave_busy_slot_mask = 0u;
     uint32_t wave_next_slot = 1u;

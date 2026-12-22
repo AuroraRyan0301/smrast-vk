@@ -205,6 +205,7 @@ void SmCommandBuffer::reset_recording_state() {
     }
     wave_rt_jobs.clear();
     mesh_wave.clear();
+    pending_bda_copies.clear();
     wave_ring_writes.clear();
     wave_busy_slot_mask = 0u;
     wave_next_slot = 1u;

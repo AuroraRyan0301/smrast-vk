@@ -346,6 +346,7 @@ static void sm_mark_deferred_rp_pending_syncs(SmCommandBuffer* scb) {
 }
 void sm_flush_draw_batch(SmCommandBuffer* scb, bool rotate_slot) {
     scb->fast_ind.valid = false;
+    if (!scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     if (!scb->light_batch.active && !scb->batch.active && !scb->occ_batch.active && scb->rp_buckets.empty() && scb->blend_mats.empty() && !scb->rp_buckets_deferred && scb->mesh_wave.empty()) {
         sm_mark_deferred_rp_pending_syncs(scb);
         return;

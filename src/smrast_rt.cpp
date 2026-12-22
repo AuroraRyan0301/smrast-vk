@@ -372,6 +372,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdBuildAccelerationStructuresKHR(
         const VkAccelerationStructureBuildGeometryInfoKHR* pInfos,
         const VkAccelerationStructureBuildRangeInfoKHR* const* ppBuildRangeInfos) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (!scb->is_secondary && !scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     auto* dev = scb->dev;
     if (!pInfos || !ppBuildRangeInfos || infoCount == 0u) return;
     if (!sm_rt_ensure_pipelines(dev)) return;
@@ -588,6 +589,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdCopyAccelerationStructureKHR(
         VkCommandBuffer cb, const VkCopyAccelerationStructureInfoKHR* pInfo) {
     if (!pInfo) return;
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (!scb->is_secondary && !scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     auto* src = reinterpret_cast<SmAccelerationStructure*>(pInfo->src);
     auto* dst = reinterpret_cast<SmAccelerationStructure*>(pInfo->dst);
     if (!src || !dst || !src->buf || !dst->buf) return;
@@ -603,6 +605,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdWriteAccelerationStructuresPropertiesKHR(
         VkCommandBuffer cb, uint32_t count, const VkAccelerationStructureKHR* pAS,
         VkQueryType queryType, VkQueryPool queryPool, uint32_t firstQuery) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (!scb->is_secondary && !scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     auto* sqp = queryPool ? reinterpret_cast<SmQueryPool*>(queryPool) : nullptr;
     if (!scb || !sqp || !sqp->occ_buf || !pAS || count == 0u) return;
     for (uint32_t i = 0; i < count; ++i) {
@@ -697,6 +700,7 @@ VKAPI_ATTR void VKAPI_CALL sm_DestroyMicromapEXT(VkDevice, VkMicromapEXT mm, con
 VKAPI_ATTR void VKAPI_CALL sm_CmdBuildMicromapsEXT(
         VkCommandBuffer cb, uint32_t infoCount, const VkMicromapBuildInfoEXT* pInfos) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (!scb->is_secondary && !scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     auto* dev = scb->dev;
     if (!scb || !pInfos || infoCount == 0u) return;
     if (!sm_rt_ensure_pipelines(dev) || !dev->rt.omm_pipe) return;
@@ -831,6 +835,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_BuildMicromapsEXT(
 VKAPI_ATTR void VKAPI_CALL sm_CmdCopyMicromapEXT(VkCommandBuffer cb, const VkCopyMicromapInfoEXT* pInfo) {
     if (!pInfo) return;
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (!scb->is_secondary && !scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     auto* src = reinterpret_cast<SmMicromap*>(pInfo->src);
     auto* dst = reinterpret_cast<SmMicromap*>(pInfo->dst);
     if (!src || !dst || !src->buf || !dst->buf) return;
@@ -878,6 +883,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CopyMicromapEXT(VkDevice d, VkDeferredOperatio
 VKAPI_ATTR void VKAPI_CALL sm_CmdCopyMicromapToMemoryEXT(VkCommandBuffer cb, const VkCopyMicromapToMemoryInfoEXT* pInfo) {
     if (!pInfo) return;
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (!scb->is_secondary && !scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     auto* dev = scb->dev;
     auto* src = reinterpret_cast<SmMicromap*>(pInfo->src);
     if (!src || pInfo->dst.deviceAddress == 0ull) return;
@@ -911,6 +917,7 @@ VKAPI_ATTR VkResult VKAPI_CALL sm_CopyMicromapToMemoryEXT(VkDevice d, VkDeferred
 VKAPI_ATTR void VKAPI_CALL sm_CmdCopyMemoryToMicromapEXT(VkCommandBuffer cb, const VkCopyMemoryToMicromapInfoEXT* pInfo) {
     if (!pInfo) return;
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (!scb->is_secondary && !scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     auto* dev = scb->dev;
     auto* dst = reinterpret_cast<SmMicromap*>(pInfo->dst);
     if (!dst || pInfo->src.deviceAddress == 0ull) return;
@@ -945,6 +952,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdWriteMicromapsPropertiesEXT(
         VkCommandBuffer cb, uint32_t micromapCount, const VkMicromapEXT* pMicromaps,
         VkQueryType queryType, VkQueryPool queryPool, uint32_t firstQuery) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (!scb->is_secondary && !scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     auto* sqp = queryPool ? reinterpret_cast<SmQueryPool*>(queryPool) : nullptr;
     if (!scb || !sqp || !sqp->occ_buf || !pMicromaps || micromapCount == 0u) return;
     for (uint32_t i = 0; i < micromapCount; ++i) {

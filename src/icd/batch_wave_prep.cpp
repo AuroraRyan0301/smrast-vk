@@ -3,6 +3,7 @@
 
 void sm_wave_flush_one_wave(SmCommandBuffer* scb, uint32_t reason_code) {
     if (!scb || scb->wave_rt_jobs.empty() || scb->wave_in_flush) return;
+    if (!scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     scb->wave_in_flush = true;
     if (g_sm_prof_en) {
         g_sm_prof.wave_flushes.fetch_add(1, std::memory_order_relaxed);

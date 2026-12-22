@@ -972,6 +972,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
                           bool indexed, SmBuffer* indirect_buf, VkDeviceSize indirect_offset,
                           SmBuffer* count_buf, VkDeviceSize count_offset, uint32_t draw_idx,
                           const SmMeshDrawArgs* mesh_args) {
+    if (scb && !scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     SmCpuScope _cs_drw(g_sm_cpu_prof.draw_ns, &g_sm_cpu_prof.draw_n);
     // VK_KHR_multiview: fan out draw across all active views in cur_view_mask!
     if (scb->cur_view_mask != 0u) {

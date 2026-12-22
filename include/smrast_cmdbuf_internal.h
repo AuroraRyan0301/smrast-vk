@@ -144,6 +144,9 @@ bool sm_try_glsl_bda_copy_batch(SmCommandBuffer* scb,
                                 uint64_t dst_bda,
                                 const VkBufferCopy* regions,
                                 uint32_t count);
+bool sm_try_glsl_bda_copy_batch_abs(SmCommandBuffer* scb,
+                                    const VkBufferCopy* abs_regions,
+                                    uint32_t count);
 void sm_begin_pass_clear_mrt(SmCommandBuffer* scb, SmImage* col_imgs[SM_MAX_MRT], SmImage* dep_img,
                              uint32_t W, uint32_t H, uint32_t clear_mask,
                              const uint32_t clear_words[SM_MAX_MRT][4], float clear_depth, uint32_t clear_stencil = 0u,

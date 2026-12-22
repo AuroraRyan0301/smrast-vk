@@ -167,6 +167,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier2(VkCommandBuffer cb, const VkDe
         scb->sec_cmds.push_back(std::move(c));
         return;
     }
+    if (!scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     sm_flush_layered_stack(scb);
     if (scb->in_dyn_rendering) sm_sync_dyn_local_read(scb);
     sm_barrier2_flush_deferred_and_waves(scb, di);
@@ -717,6 +718,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdPipelineBarrier(
         scb->sec_cmds.push_back(std::move(c));
         return;
     }
+    if (!scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     sm_flush_layered_stack(scb);
     if (scb->in_dyn_rendering) sm_sync_dyn_local_read(scb);
     constexpr VkAccessFlags kAttachOnlyA =
