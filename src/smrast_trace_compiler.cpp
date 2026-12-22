@@ -277,6 +277,27 @@ void copy_file_bytes(const std::string& src, const std::string& dst) {
     fclose(fo);
 }
 
+bool mkdir_parents(const std::string& path) {
+    if (path.empty()) return false;
+    std::string cur;
+    size_t i = 0;
+    if (path[0] == '/') { cur = "/"; i = 1; }
+    while (i < path.size()) {
+        size_t slash = path.find('/', i);
+        if (slash == std::string::npos) slash = path.size();
+        std::string part = path.substr(i, slash - i);
+        if (!part.empty()) {
+            if (!cur.empty() && cur.back() != '/') cur.push_back('/');
+            cur += part;
+            if (mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) {
+                return false;
+            }
+        }
+        i = slash + 1;
+    }
+    return true;
+}
+
 void make_symlink_if_exists(const std::string& src_abs, const std::string& dst_link) {
     struct stat st{};
     if (stat(src_abs.c_str(), &st) != 0) return;
@@ -666,6 +687,7 @@ struct TraceCompileState {
     uint8_t active_lanes_since_upload = 0x7u;
     std::unordered_map<uint64_t, uint64_t> sem_values;
     std::unordered_map<uint64_t, uint8_t> sem_types;
+    std::unordered_map<uint64_t, uint32_t> bin_sem_tokens;
     std::unordered_set<uint64_t> gpu_writable_bufs;
     std::unordered_set<uint64_t> gpu_writable_mems;
     std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> buf_to_mem; // buf_id -> (mem_id, mem_off)
@@ -855,6 +877,11 @@ struct TraceCompileState {
                     if (opts.prune_dead_objects) {
                         if (kind == SMCL_DESTROY_PIPE && prescan.live_pipes.count(oid) == 0) break;
                         if (kind == SMCL_DESTROY_MOD && prescan.live_mods.count(oid) == 0) break;
+                    }
+                    if (kind == SMCL_DESTROY_SEM) {
+                        sem_values.erase(oid);
+                        sem_types.erase(oid);
+                        bin_sem_tokens.erase(oid);
                     }
                     flush_copy_ds_epoch(out, false);
                     ds_opt.on_handle_event(kind, oid);
@@ -1326,7 +1353,7 @@ struct TraceCompileState {
                 }
                 case SMCL_OP_CREATE_SEMAPHORE: {
                     uint64_t sid = c.u64(); uint8_t sty = c.u8(); uint64_t ival = c.u64();
-                    sem_types[sid] = sty; sem_values[sid] = ival;
+                    sem_types[sid] = sty; sem_values[sid] = ival; bin_sem_tokens[sid] = 0u;
                     out_has_lifecycle = true;
                     append_raw(out, c.p + op_start, c.off - op_start);
                     break;
@@ -1336,7 +1363,9 @@ struct TraceCompileState {
                     uint64_t sid = c.u64(); uint64_t val = c.u64();
                     auto& cur_v = sem_values[sid];
                     if (val > cur_v) cur_v = val;
-                    append_raw(out, c.p + op_start, c.off - op_start);
+                    if (!opts.flatten_single_queue) {
+                        append_raw(out, c.p + op_start, c.off - op_start);
+                    }
                     break;
                 }
                 case SMCL_OP_SUBMIT_CB_POOL: {
@@ -1367,16 +1396,34 @@ struct TraceCompileState {
                     break;
                 }
                 case SMCL_OP_ACQUIRE_SYNC: {
-                    c.bytes(32);
-                    append_raw(out, c.p + op_start, c.off - op_start);
+                    // Wire layout: swapchain(8), img_idx(4), sem(8), fence(8), vk_result(4) = 32B
+                    (void)c.u64(); (void)c.u32();
+                    uint64_t acq_sem = c.u64();
+                    (void)c.u64();
+                    int32_t vr = static_cast<int32_t>(c.u32());
+                    if (c.ok && acq_sem != 0ull && (vr == 0 || vr == 1000001003 /* VK_SUBOPTIMAL_KHR */)) {
+                        bin_sem_tokens[acq_sem]++;
+                    }
+                    if (!opts.flatten_single_queue) {
+                        append_raw(out, c.p + op_start, c.off - op_start);
+                    }
                     break;
                 }
                 case SMCL_OP_PRESENT_SYNC: {
+                    // Wire layout: queue_id(8), swapchain_id(8), img_idx(4), vk_result(4), wc(4), wait_sems[wc](8*wc)
                     c.bytes(24);
                     uint32_t wc = c.u32();
                     if (!c.ok || wc > (c.len - c.off) / 8u) { c.ok = false; break; }
-                    c.bytes(static_cast<size_t>(wc) * 8u);
-                    append_raw(out, c.p + op_start, c.off - op_start);
+                    for (uint32_t i = 0; i < wc && c.ok; ++i) {
+                        uint64_t ws = c.u64();
+                        if (ws != 0ull) {
+                            auto bit = bin_sem_tokens.find(ws);
+                            if (bit != bin_sem_tokens.end() && bit->second > 0u) bit->second--;
+                        }
+                    }
+                    if (!opts.flatten_single_queue) {
+                        append_raw(out, c.p + op_start, c.off - op_start);
+                    }
                     break;
                 }
                 case SMCL_OP_SUBMIT_MQ_V2: {
@@ -1406,16 +1453,28 @@ struct TraceCompileState {
                     if (!c.ok) break;
                     submits_in++;
                     bool all_waits_satisfied = true;
+                    std::unordered_map<uint64_t, uint32_t> bin_req;
                     for (const auto& w : waits) {
-                        if (!w.is_timeline) { all_waits_satisfied = false; break; }
-                        auto vit = sem_values.find(w.sem_id);
-                        if (vit == sem_values.end() || vit->second < w.value) { all_waits_satisfied = false; break; }
+                        if (w.sem_id == 0ull) continue;
+                        if (w.is_timeline) {
+                            if (w.value == 0ull) continue;
+                            auto vit = sem_values.find(w.sem_id);
+                            if (vit == sem_values.end() || vit->second < w.value) { all_waits_satisfied = false; break; }
+                        } else {
+                            const uint32_t need = ++bin_req[w.sem_id];
+                            auto bit = bin_sem_tokens.find(w.sem_id);
+                            if (bit == bin_sem_tokens.end() || bit->second < need) { all_waits_satisfied = false; break; }
+                        }
                     }
                     if (all_waits_satisfied) {
-                        for (const auto& s : sigs) {
-                            if (s.is_timeline) {
-                                auto& cur_v = sem_values[s.sem_id];
-                                if (s.value > cur_v) cur_v = s.value;
+                        for (const auto& kv : bin_req) bin_sem_tokens[kv.first] -= kv.second;
+                        for (const auto& sg : sigs) {
+                            if (sg.sem_id == 0ull) continue;
+                            if (sg.is_timeline) {
+                                auto& cur_v = sem_values[sg.sem_id];
+                                if (sg.value > cur_v) cur_v = sg.value;
+                            } else {
+                                bin_sem_tokens[sg.sem_id]++;
                             }
                         }
                     }
@@ -1474,9 +1533,13 @@ struct TraceCompileState {
                     for (const auto& cb : cbs) {
                         append_u64(out, cb.h0); append_u64(out, cb.h1); append_u32(out, cb.raw_len);
                     }
-                    append_u32(out, sc);
-                    for (const auto& s : sigs) {
-                        append_u64(out, s.sem_id); append_u64(out, s.value); append_u64(out, s.stage_mask); append_u8(out, s.is_timeline);
+                    if (do_flatten) {
+                        append_u32(out, 0u);
+                    } else {
+                        append_u32(out, sc);
+                        for (const auto& s : sigs) {
+                            append_u64(out, s.sem_id); append_u64(out, s.value); append_u64(out, s.stage_mask); append_u8(out, s.is_timeline);
+                        }
                     }
                     break;
                 }
@@ -1503,16 +1566,33 @@ struct TraceCompileState {
                     submits_in++;
 
                     bool all_waits_satisfied = true;
+                    std::unordered_map<uint64_t, uint32_t> bin_req;
                     for (const auto& w : waits) {
+                        if (w.sem_id == 0ull) continue;
                         auto tit = sem_types.find(w.sem_id);
-                        if (tit != sem_types.end() && tit->second == 0u) { all_waits_satisfied = false; break; }
-                        auto vit = sem_values.find(w.sem_id);
-                        if (vit == sem_values.end() || vit->second < w.value) { all_waits_satisfied = false; break; }
+                        const bool is_tl = (tit == sem_types.end() || tit->second != 0u);
+                        if (is_tl) {
+                            if (w.value == 0ull) continue;
+                            auto vit = sem_values.find(w.sem_id);
+                            if (vit == sem_values.end() || vit->second < w.value) { all_waits_satisfied = false; break; }
+                        } else {
+                            const uint32_t need = ++bin_req[w.sem_id];
+                            auto bit = bin_sem_tokens.find(w.sem_id);
+                            if (bit == bin_sem_tokens.end() || bit->second < need) { all_waits_satisfied = false; break; }
+                        }
                     }
                     if (all_waits_satisfied) {
+                        for (const auto& kv : bin_req) bin_sem_tokens[kv.first] -= kv.second;
                         for (const auto& sg : sigs) {
-                            auto& cv = sem_values[sg.sem_id];
-                            if (sg.value > cv) cv = sg.value;
+                            if (sg.sem_id == 0ull) continue;
+                            auto tit = sem_types.find(sg.sem_id);
+                            const bool is_tl = (tit == sem_types.end() || tit->second != 0u);
+                            if (is_tl) {
+                                auto& cv = sem_values[sg.sem_id];
+                                if (sg.value > cv) cv = sg.value;
+                            } else {
+                                bin_sem_tokens[sg.sem_id]++;
+                            }
                         }
                     }
 
@@ -1568,8 +1648,12 @@ struct TraceCompileState {
                     }
                     append_u32(out, cc);
                     for (const auto& cb : cbs) { append_u64(out, cb.h0); append_u64(out, cb.h1); append_u32(out, cb.raw_len); }
-                    append_u32(out, sc);
-                    for (const auto& sg : sigs) { append_u64(out, sg.sem_id); append_u64(out, sg.value); append_u64(out, sg.stage_mask); }
+                    if (do_flatten) {
+                        append_u32(out, 0u);
+                    } else {
+                        append_u32(out, sc);
+                        for (const auto& sg : sigs) { append_u64(out, sg.sem_id); append_u64(out, sg.value); append_u64(out, sg.stage_mask); }
+                    }
                     break;
                 }
                 case SMCL_OP_QUEUE_BIND_SPARSE: {
@@ -1592,21 +1676,39 @@ struct TraceCompileState {
                     uint8_t qslot = c.u8();
                     uint32_t wc = c.u32();
                     bool all_waits_satisfied = true;
+                    std::unordered_map<uint64_t, uint32_t> bin_req;
                     for (uint32_t i = 0; i < wc && c.ok; ++i) {
                         uint64_t sid = c.u64(), val = c.u64();
+                        if (sid == 0ull) continue;
                         auto tit = sem_types.find(sid);
-                        if (tit != sem_types.end() && tit->second == 0u) all_waits_satisfied = false;
-                        auto vit = sem_values.find(sid);
-                        if (vit == sem_values.end() || vit->second < val) all_waits_satisfied = false;
+                        const bool is_tl = (tit == sem_types.end() || tit->second != 0u);
+                        if (is_tl) {
+                            if (val == 0ull) continue;
+                            auto vit = sem_values.find(sid);
+                            if (vit == sem_values.end() || vit->second < val) all_waits_satisfied = false;
+                        } else {
+                            const uint32_t need = ++bin_req[sid];
+                            auto bit = bin_sem_tokens.find(sid);
+                            if (bit == bin_sem_tokens.end() || bit->second < need) all_waits_satisfied = false;
+                        }
                     }
                     uint32_t sc = c.u32();
                     std::vector<std::pair<uint64_t, uint64_t>> sigs(sc);
+                    if (all_waits_satisfied) {
+                        for (const auto& kv : bin_req) bin_sem_tokens[kv.first] -= kv.second;
+                    }
                     for (uint32_t i = 0; i < sc && c.ok; ++i) {
                         uint64_t sid = c.u64(), val = c.u64();
                         sigs[i] = {sid, val};
-                        if (all_waits_satisfied) {
-                            auto& cv = sem_values[sid];
-                            if (val > cv) cv = val;
+                        if (all_waits_satisfied && sid != 0ull) {
+                            auto tit = sem_types.find(sid);
+                            const bool is_tl = (tit == sem_types.end() || tit->second != 0u);
+                            if (is_tl) {
+                                auto& cv = sem_values[sid];
+                                if (val > cv) cv = val;
+                            } else {
+                                bin_sem_tokens[sid]++;
+                            }
                         }
                     }
                     const size_t payload_start = c.off;
@@ -1621,8 +1723,7 @@ struct TraceCompileState {
                         append_u8(out, SMCL_OP_BIND_SPARSE_MQ);
                         append_u8(out, 0u);
                         append_u32(out, 0u);
-                        append_u32(out, sc);
-                        for (const auto& sg : sigs) { append_u64(out, sg.first); append_u64(out, sg.second); }
+                        append_u32(out, 0u);
                         append_raw(out, c.p + payload_start, c.off - payload_start);
                         active_lanes_since_upload |= 0x1u;
                     } else {
@@ -1884,6 +1985,12 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
     const std::string stage_dir = dst_clean + ".staging." +
                                   std::to_string(static_cast<unsigned long long>(getpid())) + "." +
                                   std::to_string(static_cast<unsigned long long>(seq));
+    {
+        const size_t slash = stage_dir.find_last_of('/');
+        if (slash != std::string::npos && slash > 0u) {
+            (void)mkdir_parents(stage_dir.substr(0u, slash));
+        }
+    }
     remove_tree_recursive(stage_dir);
     if (mkdir(stage_dir.c_str(), 0755) != 0) {
         fprintf(stderr, "[smrast_trace_compile] ERROR: failed creating staging dir %s: %s\n",
