@@ -277,10 +277,23 @@ void mark_tile_active(uint tile_id) {
 //   rasterize the overflowing triangle clipped to that 16x16 tile directly into vis_px[] via 64-bit
 //   atomicMin instead of silently dropping it! Fine rasterizer loads orig_vis = vis_px[pidx] and
 //   merges binned + overflow winners in exact depth / painter's order with zero dropped triangles.
-void rasterize_overflow_tri_in_tile(uint tid, uint tx, uint ty, bool dtest, uint dop, bool db_en,
+void rasterize_overflow_tri_in_tile(uint tid,
+#ifdef SMRAST_BIN_STRIPED
+                                    uint smem_inact, uint smem_lane,
+#endif
+                                    uint tx, uint ty, bool dtest, uint dop, bool db_en,
                                     float min_db, float max_db) {
     atomicAdd(tile_counts[pc.meta_idx + 7u], 1u);
+#ifdef SMRAST_BIN_STRIPED
+    TriSetup ts;
+    ts.v0   = s_cpos[smem_inact][0u][smem_lane];
+    ts.v1   = s_cpos[smem_inact][1u][smem_lane];
+    ts.v2   = s_cpos[smem_inact][2u][smem_lane];
+    ts.area = s_cpos[smem_inact][3u][smem_lane];
+    ts.idx  = floatBitsToUint(s_cpos[smem_inact][4u][smem_lane]);
+#else
     TriSetup ts = tris[tid];
+#endif
     vec4 e0 = make_edge(ts.v1.xy, ts.v2.xy);
     vec4 e1 = make_edge(ts.v2.xy, ts.v0.xy);
     vec4 e2 = make_edge(ts.v0.xy, ts.v1.xy);
@@ -752,7 +765,11 @@ void process_tri(uint tid, uint prim_id, uint i0, uint i1, uint i2, vec4 c0, vec
                 tile_bins[tile_id * pc.max_tris_per_tile + slot] = bin_entry;
                 if (slot == 0u && !direct_2d) mark_tile_active(tile_id);
             } else if (!peel_mode) {
+#ifdef SMRAST_BIN_STRIPED
+                rasterize_overflow_tri_in_tile(tid, inact_bank, gl_LocalInvocationIndex, tx, ty, dtest, dop, db_en, g_min_db_val(), g_max_db_val());
+#else
                 rasterize_overflow_tri_in_tile(tid, tx, ty, dtest, dop, db_en, g_min_db_val(), g_max_db_val());
+#endif
                 if (!direct_2d) mark_tile_active(tile_id);
             } else {
                 atomicAdd(tile_counts[pc.meta_idx + 7u], 1u);
@@ -1223,7 +1240,11 @@ void flush_big_tris() {
                     tile_bins[tile_id * pc.max_tris_per_tile + slot] = raw_btid;
                     if (slot == 0u && !direct_2d) mark_tile_active(tile_id);
                 } else if (!peel_mode) {
+#ifdef SMRAST_BIN_STRIPED
+                    rasterize_overflow_tri_in_tile(btid, inact, blane, tx, ty, dtest, dop, db_en, bdb.x, bdb.y);
+#else
                     rasterize_overflow_tri_in_tile(btid, tx, ty, dtest, dop, db_en, bdb.x, bdb.y);
+#endif
                     if (!direct_2d) mark_tile_active(tile_id);
                 } else {
                     atomicAdd(tile_counts[pc.meta_idx + 7u], 1u);
