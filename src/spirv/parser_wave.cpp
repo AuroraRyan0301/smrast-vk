@@ -990,7 +990,12 @@ SmSpirvBuiltins sm_spirv_reflect_builtins(const std::vector<uint32_t>& spv) {
 
     for (size_t p = 5u; p < spv.size(); ) {
         uint32_t w0 = spv[p], wc = w0 >> 16, op = w0 & 0xFFFFu;
-        if ((op == sm_spv::OpConstant || op == sm_spv::OpSpecConstant) && wc == 4u) {
+        if (op == sm_spv::OpExecutionMode && wc >= 3u) {
+            const uint32_t em = spv[p + 2];
+            if (em == sm_spv::ExecutionModeEarlyFragmentTests) out.uses_early_fragment_tests = true;
+            else if (em == sm_spv::ExecutionModeDepthGreater)  out.uses_depth_greater = true;
+            else if (em == sm_spv::ExecutionModeDepthLess)     out.uses_depth_less = true;
+        } else if ((op == sm_spv::OpConstant || op == sm_spv::OpSpecConstant) && wc == 4u) {
             const_u32[spv[p + 2]] = spv[p + 3];
         } else if (op == sm_spv::OpTypeArray && wc >= 4u) {
             arr_elem_type[spv[p + 1]] = spv[p + 2];

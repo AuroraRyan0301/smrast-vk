@@ -243,7 +243,11 @@ inline constexpr uint32_t DecorationNoContraction                = 42u;
 // =============================================================================
 // Execution Modes (SpvExecutionMode*)
 // =============================================================================
+inline constexpr uint32_t ExecutionModeEarlyFragmentTests        = 9u;
 inline constexpr uint32_t ExecutionModeXfb                       = 11u;
+inline constexpr uint32_t ExecutionModeDepthReplacing            = 12u;
+inline constexpr uint32_t ExecutionModeDepthGreater              = 14u;
+inline constexpr uint32_t ExecutionModeDepthLess                 = 15u;
 inline constexpr uint32_t ExecutionModeLocalSize                 = 17u;
 inline constexpr uint32_t ExecutionModeLocalSizeId               = 38u;
 inline constexpr uint32_t ExecutionModeQuadDerivativesKHR        = 5088u;
