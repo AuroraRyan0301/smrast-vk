@@ -306,31 +306,11 @@ inline uint32_t sm_bin_ind_stripe_cfg(const SmRasterEngine& R, const SmRasterSlo
                                       uint32_t flags, uint32_t flags2,
                                       uint32_t extra_v_base, uint32_t extra_t_base,
                                       uint32_t max_tris_cap = 512u) {
-    if ((flags & (65536u | 131072u)) != 0u) return 0xFFFFFFFFu;       // exclude small_coop / fused_quad
-    if ((flags2 & (8u | 33554432u)) != 0u) return 0xFFFFFFFFu;        // exclude user clip_dist / cluster
     const uint32_t mode = (flags2 & 32768u) ? ((flags2 & 65536u) ? 1u : 2u) : 0u;
     if (mode >= 3u) return 0xFFFFFFFFu;
     const VkPipeline stp = use_bda ? R.bin_bda_st_pipes[mode] : R.bin_st_pipes[mode];
     if (stp == VK_NULL_HANDLE) return 0xFFFFFFFFu;
-    const uint64_t ntiles = (uint64_t)tx * (uint64_t)ty;
-    if (ntiles < 1024u) return 0xFFFFFFFFu;
-    uint32_t sy = (uint32_t)((ntiles + 255u) / 256u);
-    if (sy > 32u) sy = 32u;
-    if (sy <= 1u) return 0xFFFFFFFFu;
-    if ((uint64_t)extra_v_base >= (uint64_t)S.cap_verts) return 0xFFFFFFFFu;
-    if ((uint64_t)extra_t_base >= (uint64_t)S.cap_tris) return 0xFFFFFFFFu;
-    uint64_t max_t_v = ((uint64_t)S.cap_verts - (uint64_t)extra_v_base) / 32ULL;
-    uint64_t max_t_t = ((uint64_t)S.cap_tris  - (uint64_t)extra_t_base) / 16ULL;
-    uint64_t max_t = (max_t_v < max_t_t) ? max_t_v : max_t_t;
-    if ((flags2 & 8192u) != 0u) {
-        if ((uint64_t)extra_t_base >= 0x00FFFFFFULL) return 0xFFFFFFFFu;
-        uint64_t max_t_mp = (0x00FFFFFFULL - (uint64_t)extra_t_base) / 16ULL;
-        if (max_t_mp < max_t) max_t = max_t_mp;
-    }
-    const uint64_t hard_cap = (max_tris_cap < 4096u) ? (uint64_t)max_tris_cap : 4096ULL;
-    if (max_t > hard_cap) max_t = hard_cap;
-    if (max_t == 0ULL) return 0xFFFFFFFFu;
-    return (((uint32_t)max_t) << 8u) | (sy & 0xFFu);
+    return sm_bin_ind_stripe_pack(tx, ty, flags, flags2, S.cap_verts, S.cap_tris, extra_v_base, extra_t_base, max_tris_cap);
 }
 
 inline VkPipeline sm_select_bin_pipe(const SmRasterEngine& R, bool use_bda, uint32_t flags, uint32_t flags2, bool striped = false) {

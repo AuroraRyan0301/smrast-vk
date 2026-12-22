@@ -8321,3 +8321,169 @@ TEST_CASE("sm_spirv_vs_fused_quad_safe allows bounded OpImageFetch and 6144-word
     CHECK(sm_spirv_vs_fused_quad_safe(make_vs(3u, false, 3500u)));
     CHECK(!sm_spirv_vs_fused_quad_safe(make_vs(0u, false, 6200u)));
 }
+
+#include "smrast/icd/bda_copy_queue.h"
+
+TEST_CASE("sm_mesh_wave_draw_eligible enforces attachmentless atomic-only mesh wave gates") {
+    SmMeshWaveEligibilityInput base{};
+    base.use_mesh = true;
+    base.has_task = false;
+    base.has_bda = true;
+    base.has_mesh_prep = true;
+    base.num_slots = 4u;
+    base.any_col_rt = false;
+    base.eff_dwrite = false;
+    base.eff_dtest = false;
+    base.eff_stest = false;
+    base.use_mode4 = true;
+    base.use_mode5_single = false;
+    base.m4_yslice_ok = false;
+    base.m4_direct_ok = false;
+    base.wave_a2_m4 = false;
+    base.fs_sem.has_atomic_ops = true;
+    CHECK(sm_mesh_wave_draw_eligible(base));
+
+    { auto x = base; x.use_mesh = false; CHECK(!sm_mesh_wave_draw_eligible(x)); }
+    { auto x = base; x.has_task = true; CHECK(!sm_mesh_wave_draw_eligible(x)); }
+    { auto x = base; x.has_bda = false; CHECK(!sm_mesh_wave_draw_eligible(x)); }
+    { auto x = base; x.has_mesh_prep = false; CHECK(!sm_mesh_wave_draw_eligible(x)); }
+    { auto x = base; x.num_slots = 1u; CHECK(!sm_mesh_wave_draw_eligible(x)); }
+    { auto x = base; x.use_mode4 = false; CHECK(!sm_mesh_wave_draw_eligible(x)); }
+    { auto x = base; x.use_mode5_single = true; CHECK(!sm_mesh_wave_draw_eligible(x)); }
+    { auto x = base; x.m4_yslice_ok = true; CHECK(!sm_mesh_wave_draw_eligible(x)); }
+    { auto x = base; x.m4_direct_ok = true; CHECK(!sm_mesh_wave_draw_eligible(x)); }
+    { auto x = base; x.wave_a2_m4 = true; CHECK(!sm_mesh_wave_draw_eligible(x)); }
+    { auto x = base; x.any_col_rt = true; CHECK(!sm_mesh_wave_draw_eligible(x)); }
+    { auto x = base; x.eff_dwrite = true; CHECK(!sm_mesh_wave_draw_eligible(x)); }
+    { auto x = base; x.eff_dtest = true; CHECK(!sm_mesh_wave_draw_eligible(x)); }
+    { auto x = base; x.eff_stest = true; CHECK(!sm_mesh_wave_draw_eligible(x)); }
+    { auto x = base; x.fs_sem.has_atomic_ops = false; CHECK(!sm_mesh_wave_draw_eligible(x)); }
+    { auto x = base; x.fs_sem.has_storage_buffer_write = true; CHECK(!sm_mesh_wave_draw_eligible(x)); }
+    { auto x = base; x.fs_sem.has_storage_image_write = true; CHECK(!sm_mesh_wave_draw_eligible(x)); }
+    { auto x = base; x.fs_sem.has_fragment_interlock = true; CHECK(!sm_mesh_wave_draw_eligible(x)); }
+    { auto x = base; x.occ_active = true; CHECK(!sm_mesh_wave_draw_eligible(x)); }
+    { auto x = base; x.cond_render_active = true; CHECK(!sm_mesh_wave_draw_eligible(x)); }
+    { auto x = base; x.do_xfb = true; CHECK(!sm_mesh_wave_draw_eligible(x)); }
+    { auto x = base; x.eff_rast_discard = true; CHECK(!sm_mesh_wave_draw_eligible(x)); }
+    { auto x = base; x.uses_desc_buf = true; CHECK(!sm_mesh_wave_draw_eligible(x)); }
+}
+
+TEST_CASE("icd bda_copy_queue exact physical-memory RAW/WAR/WAW and alias detection") {
+    using namespace smrast::icd;
+    auto mk = [](uint64_t sva, uint64_t dva, uint64_t sz,
+                 uint64_t sm, uint64_t sm0, uint64_t dm, uint64_t dm0) {
+        PendingBdaCopy c{};
+        c.src_va = sva; c.dst_va = dva; c.size = sz;
+        c.src_mem_key = sm; c.src_m0 = sm0; c.src_m1 = sm0 + sz;
+        c.dst_mem_key = dm; c.dst_m0 = dm0; c.dst_m1 = dm0 + sz;
+        return c;
+    };
+
+    // Disjoint spans on same VkDeviceMemory: safe to coalesce
+    const auto c1 = mk(0x10000, 0x20000, 4096, 0xAA, 0,    0xAA, 16384);
+    const auto c2 = mk(0x11000, 0x21000, 4096, 0xAA, 4096, 0xAA, 20480);
+    CHECK(!bda_copy_self_overlaps(c1));
+    CHECK(!bda_copy_self_overlaps(c2));
+    CHECK(!bda_copy_pair_conflicts(c1, c2));
+
+    // Self-overlap via aliased physical memory (distinct VAs, overlapping mem spans)
+    const auto self_alias = mk(0x10000, 0x90000, 4096, 0xAA, 0, 0xAA, 2048);
+    CHECK(bda_copy_self_overlaps(self_alias));
+
+    // RAW conflict via aliased memory (next reads prev's physical dst via different VA)
+    const auto raw_alias = mk(0x80000, 0x30000, 4096, 0xAA, 18432, 0xBB, 0);
+    CHECK(bda_copy_pair_conflicts(c1, raw_alias));
+
+    // WAR conflict via aliased memory (next writes prev's physical src via different VA)
+    const auto war_alias = mk(0x40000, 0x80000, 4096, 0xBB, 0, 0xAA, 2048);
+    CHECK(bda_copy_pair_conflicts(c1, war_alias));
+
+    // WAW conflict via aliased memory (next writes prev's physical dst via different VA)
+    const auto waw_alias = mk(0x40000, 0x80000, 4096, 0xBB, 0, 0xAA, 16384);
+    CHECK(bda_copy_pair_conflicts(c1, waw_alias));
+
+    // Unknown physical backing memory (mem_key == 0) must conservatively conflict
+    const auto unk_mem = mk(0x50000, 0x60000, 4096, 0ULL, 0, 0xCC, 0);
+    CHECK(bda_copy_self_overlaps(unk_mem));
+    CHECK(bda_copy_pair_conflicts(c1, unk_mem));
+
+    std::vector<PendingBdaCopy> q = {c1, c2};
+    const auto c3_ok = mk(0x12000, 0x22000, 4096, 0xAA, 8192, 0xAA, 24576);
+    CHECK(!bda_copy_conflicts_with_queue(q, c3_ok));
+    CHECK(bda_copy_conflicts_with_queue(q, raw_alias));
+}
+
+TEST_CASE("icd BarrierTracker TrackedImgMem exact byte-span alias conflict detection") {
+    using namespace smrast::icd;
+    BarrierTracker bt;
+    bt.reset_dirty();
+    bt.clear_comp_img_track();
+    const void* img_a = reinterpret_cast<const void*>(0x1001);
+    const void* img_b = reinterpret_cast<const void*>(0x1002);
+    const void* img_c = reinterpret_cast<const void*>(0x1003);
+    const uint16_t m0 = 0u, l0 = 0u;
+
+    // Mark img_a written at placed-heap mem 0x555 [0, 65536) and img_b read at [131072, 196608)
+    const TrackedImgMem wr_m{0x555ULL, 0ULL, 65536ULL};
+    const TrackedImgMem rd_m{0x555ULL, 131072ULL, 196608ULL};
+    bt.mark_comp_tracked(&img_a, &m0, &l0, 1u, &img_b, 1u, false, &wr_m, &rd_m);
+
+    // Distinct image img_c on SAME heap 0x555 with DISJOINT byte range [65536, 131072): NO conflict!
+    const TrackedImgMem disj_m{0x555ULL, 65536ULL, 131072ULL};
+    CHECK(!bt.has_comp_img_conflict(img_c, 0u, 1u, 0u, 1u, false, &disj_m));
+    CHECK(!bt.has_comp_img_conflict(img_c, 0u, 1u, 0u, 1u, true,  &disj_m));
+    CHECK(!bt.has_quad_conflict(&img_c, &m0, &l0, 1u, &img_c, 1u, false, &disj_m, &disj_m));
+
+    // Distinct image img_c overlapping written range [32768, 98304): RAW/WAW conflict!
+    const TrackedImgMem ov_wr{0x555ULL, 32768ULL, 98304ULL};
+    CHECK(bt.has_comp_img_conflict(img_c, 0u, 1u, 0u, 1u, false, &ov_wr));
+    CHECK(bt.has_quad_conflict(&img_c, &m0, &l0, 1u, nullptr, 0u, false, &ov_wr, nullptr));
+    CHECK(bt.has_quad_conflict(nullptr, nullptr, nullptr, 0u, &img_c, 1u, false, nullptr, &ov_wr));
+
+    // Distinct image img_c overlapping read range [163840, 229376): WAR only when check_war=true!
+    const TrackedImgMem ov_rd{0x555ULL, 163840ULL, 229376ULL};
+    CHECK(!bt.has_comp_img_conflict(img_c, 0u, 1u, 0u, 1u, false, &ov_rd));
+    CHECK(bt.has_comp_img_conflict(img_c, 0u, 1u, 0u, 1u, true,  &ov_rd));
+    CHECK(bt.has_quad_conflict(&img_c, &m0, &l0, 1u, nullptr, 0u, false, &ov_rd, nullptr));
+    CHECK(!bt.has_quad_conflict(nullptr, nullptr, nullptr, 0u, &img_c, 1u, false, nullptr, &ov_rd));
+
+    // Distinct memory key 0x666 with identical offsets [0, 65536): NO conflict!
+    const TrackedImgMem diff_mem{0x666ULL, 0ULL, 65536ULL};
+    CHECK(!bt.has_comp_img_conflict(img_c, 0u, 1u, 0u, 1u, true, &diff_mem));
+}
+
+TEST_CASE("sm_bin_ind_stripe_pack computes bounds-clamped indirect stripe cfg") {
+    // 1920x1080 -> tx=120, ty=68 -> ntiles=8160 -> sy=32, max_t=512
+    const uint32_t cfg_1080 = sm_bin_ind_stripe_pack(120u, 68u, 0u, 32768u, 4000000u, 1800000u, 100000u, 50000u);
+    CHECK(cfg_1080 != 0xFFFFFFFFu);
+    CHECK((cfg_1080 & 0xFFu) == 32u);
+    CHECK(((cfg_1080 >> 8u) & 0xFFFFu) == 512u);
+
+    // 512x512 -> tx=32, ty=32 -> ntiles=1024 -> sy=4
+    const uint32_t cfg_512 = sm_bin_ind_stripe_pack(32u, 32u, 0u, 32768u, 1000000u, 500000u, 0u, 0u);
+    CHECK(cfg_512 != 0xFFFFFFFFu);
+    CHECK((cfg_512 & 0xFFu) == 4u);
+    CHECK(((cfg_512 >> 8u) & 0xFFFFu) == 512u);
+
+    // Below 1024 tiles -> ineligible
+    CHECK(sm_bin_ind_stripe_pack(31u, 32u, 0u, 32768u, 1000000u, 500000u, 0u, 0u) == 0xFFFFFFFFu);
+
+    // Excluded flags: small_coop, fused_quad, clip_dist, cluster
+    CHECK(sm_bin_ind_stripe_pack(120u, 68u, 65536u,  32768u, 4000000u, 1800000u, 0u, 0u) == 0xFFFFFFFFu);
+    CHECK(sm_bin_ind_stripe_pack(120u, 68u, 131072u, 32768u, 4000000u, 1800000u, 0u, 0u) == 0xFFFFFFFFu);
+    CHECK(sm_bin_ind_stripe_pack(120u, 68u, 0u, 32768u | 8u,        4000000u, 1800000u, 0u, 0u) == 0xFFFFFFFFu);
+    CHECK(sm_bin_ind_stripe_pack(120u, 68u, 0u, 32768u | 33554432u, 4000000u, 1800000u, 0u, 0u) == 0xFFFFFFFFu);
+
+    // Tight vertex/tri headroom clamps max_t cleanly
+    const uint32_t cfg_tight = sm_bin_ind_stripe_pack(120u, 68u, 0u, 32768u, 100000u, 100000u, 96800u, 0u);
+    CHECK(cfg_tight != 0xFFFFFFFFu);
+    CHECK(((cfg_tight >> 8u) & 0xFFFFu) == 100u); // (100000 - 96800) / 32 = 100
+
+    // mat_pack (bit 13 = 8192) clamps against 0x00FFFFFFu tri-ID limit
+    const uint32_t cfg_mp = sm_bin_ind_stripe_pack(120u, 68u, 0u, 32768u | 8192u, 50000000u, 50000000u, 0u, 0x00FFFFFFu - 160u);
+    CHECK(cfg_mp != 0xFFFFFFFFu);
+    CHECK(((cfg_mp >> 8u) & 0xFFFFu) == 10u); // 160 / 16 = 10
+
+    // Zero headroom -> ineligible
+    CHECK(sm_bin_ind_stripe_pack(120u, 68u, 0u, 32768u, 100000u, 100000u, 100000u, 0u) == 0xFFFFFFFFu);
+}
