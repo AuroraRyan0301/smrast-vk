@@ -838,6 +838,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdTraceRaysKHR(
     static const bool kRtDbgTr = (sm_config().rt_dbg);
     uint64_t tid = s_tr_calls.fetch_add(1, std::memory_order_relaxed);
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (!scb->is_secondary && !scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     SmXrayGpuScope _xg_tr(scb, 3, "TraceRays(%ux%ux%u id=%llu)", width, height, depth, (unsigned long long)tid);
     if (kRtDbgTr && (tid < 10 || (tid % 200) == 0)) {
         fprintf(stderr, "[SMRast-RT] CmdTraceRaysKHR #%llu (%ux%ux%u, pipe=%p)\n",
@@ -911,6 +912,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdTraceRaysIndirectKHR(
 
 VKAPI_ATTR void VKAPI_CALL sm_CmdTraceRaysIndirect2KHR(VkCommandBuffer cb, VkDeviceAddress indirectDeviceAddress) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (!scb->is_secondary && !scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     if (!scb || !scb->cur_rt_pipe || !scb->cur_rt_pipe->real_compute_pipe || indirectDeviceAddress == 0ull) return;
     auto* dev = scb->dev;
     if (!sm_rt_ensure_pipelines(dev) || !dev->rt.ind_pipe) return;

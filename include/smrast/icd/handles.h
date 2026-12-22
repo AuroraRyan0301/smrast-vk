@@ -222,6 +222,7 @@ static constexpr uint32_t SM_DC_MEGA_VS_IND      = 4248u; // 4 words (capped per
 static constexpr uint32_t SM_DC_PERS_TILE_IND    = 4252u; // 4 words (min(active_tiles, 156) capped persistent tile indirect!)
 static constexpr uint32_t SM_DC_WS_MEGA_VS_BASE  = 4256u; // up to 512 independent VS run cursors (4256..4767)
 static constexpr uint32_t SM_DC_WS_MEGA_VS_MAX   = 512u;
+static constexpr uint32_t SM_DC_MEGA_BIN_STR_IND = 4768u; // 4 words (4768..4771): GPU-driven striped Mega-Bin indirect!
 // v1.5 GPU-Driven Indexed VS Vertex Reuse scratch & indirect words (4800..4831)
 static constexpr uint32_t SM_DC_IDX_MIN          = 4800u; // init 0xFFFFFFFFu once; self-reset by last WG
 static constexpr uint32_t SM_DC_IDX_MAX          = 4801u; // init 0; self-reset by last WG

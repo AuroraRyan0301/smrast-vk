@@ -305,6 +305,35 @@ void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
         }
     }
 
+    bool m_any_clip_dist = false;
+    bool m_any_small_or_fq = false;
+    uint32_t m_ind_stripe_cfg = 0xFFFFFFFFu;
+    if (use_mega_pipe) {
+        const auto& md0 = B.draws[0];
+        bool m_uni = true;
+        for (uint32_t i = 0u; i < K; ++i) {
+            const auto& di = B.draws[i];
+            if ((di.bin_rflags2 & 8u) != 0u) m_any_clip_dist = true;
+            if ((di.bin_rflags & (65536u | 131072u)) != 0u) m_any_small_or_fq = true;
+            if (i > 0u && m_uni) {
+                if (di.bin_rflags != md0.bin_rflags || di.bin_rflags2 != md0.bin_rflags2 ||
+                    di.sc_x0 != md0.sc_x0 || di.sc_y0 != md0.sc_y0 || di.sc_x1 != md0.sc_x1 || di.sc_y1 != md0.sc_y1 ||
+                    di.vp.x != md0.vp.x || di.vp.y != md0.vp.y || di.vp.width != md0.vp.width || di.vp.height != md0.vp.height ||
+                    di.vp.minDepth != md0.vp.minDepth || di.vp.maxDepth != md0.vp.maxDepth ||
+                    di.dbias_const != md0.dbias_const || di.dbias_slope != md0.dbias_slope || di.dbias_clamp != md0.dbias_clamp ||
+                    di.min_db != md0.min_db || di.max_db != md0.max_db) { m_uni = false; }
+            }
+        }
+        if (!hopper_fip_done && B.is_indirect) {
+            const uint32_t pre_fl  = (m_uni ? md0.bin_rflags : B.fine_rflags) | (m_any_small_or_fq ? 65536u : 0u);
+            const uint32_t pre_fl2 = (m_uni ? (md0.bin_rflags2 | 65536u) : 0u) | 32768u |
+                                     (m_any_clip_dist ? 8u : 0u) |
+                                     (use_mega_idx_reuse ? 4194304u : 0u);
+            m_ind_stripe_cfg = sm_bin_ind_stripe_cfg(dev->rast, S, use_mega_idx_reuse, B.tx, B.ty,
+                                                     pre_fl, pre_fl2, B.extra_v_base, B.extra_t_base);
+        }
+    }
+
     // --- PASS 0.5 (Indirect Mega-IndPrep): 1 single 256-thread parallel dispatch per unique indirect buffer! ---
     //   Supports mixed Indirect + Direct draws seamlessly (direct draws have ind_w_off == 0xFFFFFFFFu)!
     if (!hopper_fip_done && B.is_indirect) {
@@ -332,7 +361,7 @@ void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
                     dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.ind_prep_pl, 0, 1, &run_ds, 0, nullptr);
                     struct { uint32_t ind_w_off, vs_w_off, meta_idx, indexed, topo, max_v, max_t, count_w_off, draw_idx, batch_slot, cond_w_off; } ipc = {
                         meta_base, r1 - r0, cap_tiles, 0u, 0u, B.extra_v_base, B.extra_t_base,
-                        0xFFFFFFFFu, r0, 0xFFFFFFFAu, (r0 == 0u) ? num_ws_vs_runs : 0u
+                        m_ind_stripe_cfg, r0, 0xFFFFFFFAu, (r0 == 0u) ? num_ws_vs_runs : 0u
                     };
                     dev->fn.CmdPushConstants(scb->real_cb, dev->rast.ind_prep_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ipc), &ipc);
                     dev->fn.CmdDispatch(scb->real_cb, 1, 1, 1);
@@ -664,7 +693,9 @@ void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
                 const uint32_t bin_wgs = occ_small_coop ? 1u : std::min<uint32_t>(max_pers_wgs * 2u, req_wgs);
                 const uint32_t bin_f2 = b_fl2 & ~0x30000000u;
                 const uint32_t bin_by = (!B.is_indirect && !occ_small_coop && req_wgs == bin_wgs)
-                    ? sm_bin_stripe_y(dev->rast, S, use_mega_idx_reuse, B.accum_tris, B.tx, B.ty, b_fl, bin_f2, B.extra_v_base, B.extra_t_base) : 1u;
+                    ? sm_bin_stripe_y(dev->rast, S, use_mega_idx_reuse, B.accum_tris, B.tx, B.ty,
+                                      b_fl | (m_any_small_or_fq ? 65536u : 0u),
+                                      bin_f2 | (m_any_clip_dist ? 8u : 0u), B.extra_v_base, B.extra_t_base) : 1u;
                 dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE,
                                         sm_select_bin_pipe(dev->rast, use_mega_idx_reuse, b_fl, b_fl2, bin_by > 1u));
                 dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.bin_pl, 0, 1, &B.bin_ds, 0, nullptr);
@@ -675,8 +706,16 @@ void sm_flush_one_batch(SmCommandBuffer* scb, SmDrawBatch& B) {
                                 d0.dbias_const, d0.dbias_slope, d0.dbias_clamp, d0.line_width,
                                 meta_base, K, bin_f2, d0.min_db, d0.max_db, cap_tiles };
                 dev->fn.CmdPushConstants(scb->real_cb, dev->rast.bin_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bpc), &bpc);
-                if (B.is_indirect) dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, (VkDeviceSize)SM_DC_MEGA_BIN_IND * 4u);
-                else               dev->fn.CmdDispatch(scb->real_cb, bin_wgs, bin_by, 1u);
+                if (B.is_indirect) {
+                    dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, (VkDeviceSize)SM_DC_MEGA_BIN_IND * 4u);
+                    if (m_ind_stripe_cfg != 0xFFFFFFFFu) {
+                        dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                                sm_select_bin_pipe(dev->rast, use_mega_idx_reuse, b_fl, b_fl2, true));
+                        dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, (VkDeviceSize)SM_DC_MEGA_BIN_STR_IND * 4u);
+                    }
+                } else {
+                    dev->fn.CmdDispatch(scb->real_cb, bin_wgs, bin_by, 1u);
+                }
             }
         }
     } else {

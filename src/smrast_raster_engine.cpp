@@ -671,7 +671,7 @@ static bool sm_init_raster_pipelines(SmDevice* dev, const char* shader_dir) {
             R.bin_pipe = R.bin_pipes[0];
         if (!dev->pd || dev->pd->caps.max_compute_shared_mem >= 49152u) {
             snprintf(bp, sizeof(bp), "%s/smrast_bin_striped.comp.spv", shader_dir);
-            (void)make_bin_mode_pipes(dev, bp, "smrast_bin_striped.comp.spv", R.bin_pl, R.bin_st_pipes, 2u);
+            (void)make_bin_mode_pipes(dev, bp, "smrast_bin_striped.comp.spv", R.bin_pl, R.bin_st_pipes, 3u);
         }
     }
     R.prim_bin_pipe   = load_pipe("smrast_prim_bin.comp.spv",      R.bin_pl);
@@ -692,7 +692,7 @@ static bool sm_init_raster_pipelines(SmDevice* dev, const char* shader_dir) {
                 R.bin_bda_pipe = R.bin_bda_pipes[0];
             if (!dev->pd || dev->pd->caps.max_compute_shared_mem >= 49152u) {
                 snprintf(bp, sizeof(bp), "%s/smrast_bin_bda_striped.comp.spv", shader_dir);
-                (void)make_bin_mode_pipes(dev, bp, "smrast_bin_bda_striped.comp.spv", R.bin_pl, R.bin_bda_st_pipes, 2u);
+                (void)make_bin_mode_pipes(dev, bp, "smrast_bin_bda_striped.comp.spv", R.bin_pl, R.bin_bda_st_pipes, 3u);
             }
         }
         R.idx_scan_pipe = load_pipe("smrast_idx_scan.comp.spv", R.idx_scan_pl);
@@ -1365,7 +1365,7 @@ void sm_destroy_raster_engine(SmDevice* dev) {
 #endif
     sm_hopper_destroy(dev);
     auto dpipe = [&](VkPipeline& p) { if (p) { dev->fn.DestroyPipeline(dev->real_dev, p, nullptr); p = VK_NULL_HANDLE; } };
-    dpipe(R.clear_pipe); R.bin_pipe = VK_NULL_HANDLE; R.bin_bda_pipe = VK_NULL_HANDLE; for (int _i = 0; _i < 4; ++_i) { dpipe(R.bin_pipes[_i]); dpipe(R.bin_bda_pipes[_i]); } for (int _i = 0; _i < 2; ++_i) { dpipe(R.bin_st_pipes[_i]); dpipe(R.bin_bda_st_pipes[_i]); } dpipe(R.prim_bin_pipe); dpipe(R.fine_pipe); dpipe(R.occ_fine_pipe); dpipe(R.ind_prep_pipe); dpipe(R.mdi_compact_pipe); dpipe(R.qadd_pipe); dpipe(R.mesh_prep_pipe); dpipe(R.idx_scan_pipe);
+    dpipe(R.clear_pipe); R.bin_pipe = VK_NULL_HANDLE; R.bin_bda_pipe = VK_NULL_HANDLE; for (int _i = 0; _i < 4; ++_i) { dpipe(R.bin_pipes[_i]); dpipe(R.bin_bda_pipes[_i]); } for (int _i = 0; _i < 3; ++_i) { dpipe(R.bin_st_pipes[_i]); dpipe(R.bin_bda_st_pipes[_i]); } dpipe(R.prim_bin_pipe); dpipe(R.fine_pipe); dpipe(R.occ_fine_pipe); dpipe(R.ind_prep_pipe); dpipe(R.mdi_compact_pipe); dpipe(R.qadd_pipe); dpipe(R.mesh_prep_pipe); dpipe(R.idx_scan_pipe);
     if (R.mdi_compact_pl) { dev->fn.DestroyPipelineLayout(dev->real_dev, R.mdi_compact_pl, nullptr); R.mdi_compact_pl = VK_NULL_HANDLE; }
     if (R.qadd_pl)        { dev->fn.DestroyPipelineLayout(dev->real_dev, R.qadd_pl, nullptr);        R.qadd_pl = VK_NULL_HANDLE; }
     dpipe(R.clear_bda_pipe); dpipe(R.bda_copy_pipe);

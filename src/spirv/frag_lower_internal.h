@@ -124,6 +124,7 @@ struct FragLowerCtx {
     bool is_wave_a2_shader = false;
     bool can_general_m4 = false;
     bool enable_m4 = false;
+    bool m4_comm_attachless = false;
     bool mode5_eligible = false;
     bool enable_m5 = false;
 

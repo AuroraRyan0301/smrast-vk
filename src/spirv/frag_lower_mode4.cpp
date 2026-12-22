@@ -135,6 +135,27 @@ bool FragLowerCtx::emit_mode4() {
         ss << "        bool m4_presorted = m4_mat_filt && (m4_presort_cap > 0u) && (sm_fb_total <= m4_presort_cap);\n";
         ss << "        uint fb_slice_base = 0u;\n";
         ss << "        bool fb_pre_loaded = false;\n";
+        if (m4_comm_attachless) {
+            ss << "        if (m4_presorted) {\n";
+            ss << "            SmFbU32RO _tb_mf = SmFbU32RO(packUint2x32(uvec2(sm_fs.qv_vb1_lo, sm_fs.qv_vb1_hi)));\n";
+            ss << "            uint _bb_mf = sm_tile_id * sm_fs.qv_vb0_stride;\n";
+            ss << "            if (tid == 0u) {\n";
+            ss << "                uint lo = 0u, hi = sm_fb_total;\n";
+            ss << "                while (lo < hi) { uint mid = (lo + hi) >> 1u; if ((_tb_mf.w[_bb_mf + mid] >> 24u) < m4_my_mat) lo = mid + 1u; else hi = mid; }\n";
+            ss << "                uint slo = lo; hi = sm_fb_total;\n";
+            ss << "                while (lo < hi) { uint mid = (lo + hi) >> 1u; if ((_tb_mf.w[_bb_mf + mid] >> 24u) <= m4_my_mat) lo = mid + 1u; else hi = mid; }\n";
+            ss << "                sm_fb_wmin = slo; sm_fb_wmax = lo;\n";
+            ss << "            }\n";
+            ss << "            barrier();\n";
+            ss << "            uint slo4 = sm_fb_wmin, shi4 = sm_fb_wmax;\n";
+            ss << "            barrier();\n";
+            ss << "            fb_eff_total = (shi4 > slo4) ? (shi4 - slo4) : 0u;\n";
+            ss << "            if (fb_eff_total == 0u) return;\n";
+            ss << "            fb_slice_base = slo4;\n";
+            ss << "        }\n";
+            ss << "        const bool fb_use_sort = false;\n";
+            ss << "        const bool fb_multi_win = false;\n";
+        } else {
         ss << "        if (m4_mat_filt) {\n";
         ss << "            SmFbU32RO _tb_mf = SmFbU32RO(packUint2x32(uvec2(sm_fs.qv_vb1_lo, sm_fs.qv_vb1_hi)));\n";
         ss << "            uint _bb_mf = sm_tile_id * sm_fs.qv_vb0_stride;\n";
@@ -177,6 +198,7 @@ bool FragLowerCtx::emit_mode4() {
         ss << "        }\n";
         ss << "        bool fb_use_sort = !m4_presorted && !fb_depth_only_comm && !fb_yslice && (fb_eff_total <= SM_M4_WIN);\n";
         ss << "        bool fb_multi_win = !m4_presorted && !fb_depth_only_comm && !fb_yslice && (fb_eff_total > SM_M4_WIN);\n";
+        }
         ss << "        bool sm_sp_blend = " << (early_any_blend ? "true" : "false") << ";\n";
         ss << "        bool sm_nanite_blay = false;\n";
         ss << "        uint sm_occ_cnt = 0u;\n";
@@ -191,6 +213,18 @@ bool FragLowerCtx::emit_mode4() {
             ss << "        bool sm_bacc1_v_" << rti << " = false;\n";
         }
         // Wave 3B-1/3C-3/3E-2/3I: Monotonic dynamic Hi-Z dead-code eliminated when !SM_M4_DTEST!
+        if (m4_comm_attachless) {
+            ss << "        const bool fb_hiz_mono = false;\n";
+            ss << "        const bool fb_hiz_en   = false;\n";
+            ss << "        float fb_w_zmin = 0.0, fb_w_zmax = 1.0;\n";
+            ss << "        uint fb_win_lo = 0u, fb_win_max = 0u;\n";
+            ss << "        uint fb_base_start = fb_yslice ? (gl_WorkGroupID.y * SM_M4_CHUNK) : 0u;\n";
+            ss << "        uint fb_base_step  = fb_yslice ? (gl_NumWorkGroups.y * SM_M4_CHUNK) : SM_M4_CHUNK;\n";
+            ss << "        bool fb_win_done = false;\n";
+            ss << "        while (!fb_win_done) {\n";
+            ss << "            uint fb_win_n = fb_eff_total;\n";
+            ss << "            uint fb_split_hi = fb_win_max;\n";
+        } else {
         if (is_wave_a2_shader) {
             ss << "        bool fb_hiz_mono = false;\n";
             ss << "        bool fb_hiz_en   = false;\n";
@@ -405,24 +439,35 @@ bool FragLowerCtx::emit_mode4() {
         ss << "                    }\n";
         ss << "                }\n";
         ss << "            }\n";
+        } // end !m4_comm_attachless
         ss << "            for (uint fb_base = fb_base_start; fb_base < fb_win_n; fb_base += fb_base_step) {\n";
         ss << "                uint fb_cnt = min(SM_M4_CHUNK, fb_win_n - fb_base);\n";
         if (!is_wave_a2_shader) {
-            ss << "                if (tid < (SM_M4_NWARPS << 1u)) sm_fb_sub[tid >> 1u][tid & 1u] = 0u;\n";
+            ss << "                if (SM_M4_CHUNK > 32u) { if (tid < (SM_M4_NWARPS << 1u)) sm_fb_sub[tid >> 1u][tid & 1u] = 0u; } else { if (tid < SM_M4_NWARPS) sm_fb_sub[tid][0] = 0u; }\n";
             ss << "                barrier();\n";
         }
         ss << "                if (tid < fb_cnt) {\n";
-        ss << "                    uint _btid;\n";
-        ss << "                    if (fb_use_sort || fb_multi_win) {\n";
-        ss << "                        _btid = sm_fb_tids[fb_base + tid];\n";
-        ss << "                    } else {\n";
-        ss << "                        SmFbU32RO _tb_c = SmFbU32RO(packUint2x32(uvec2(sm_fs.qv_vb1_lo, sm_fs.qv_vb1_hi)));\n";
-        ss << "                        uint _raw_c = _tb_c.w[sm_tile_id * sm_fs.qv_vb0_stride + fb_slice_base + fb_base + tid];\n";
-        ss << "                        _btid = m4_mat_filt ? (_raw_c & 0x00FFFFFFu) : _raw_c;\n";
-        ss << "                    }\n";
+        ss << "                    uint _btid = 0u;\n";
+        ss << "                    bool bok = true;\n";
+        if (m4_comm_attachless) {
+            ss << "                    SmFbU32RO _tb_c = SmFbU32RO(packUint2x32(uvec2(sm_fs.qv_vb1_lo, sm_fs.qv_vb1_hi)));\n";
+            ss << "                    uint _raw_c = _tb_c.w[sm_tile_id * sm_fs.qv_vb0_stride + fb_slice_base + fb_base + tid];\n";
+            ss << "                    if (m4_mat_filt && !m4_presorted && ((_raw_c >> 24u) != m4_my_mat)) bok = false;\n";
+            ss << "                    _btid = m4_mat_filt ? (_raw_c & 0x00FFFFFFu) : _raw_c;\n";
+        } else {
+            ss << "                    if (fb_use_sort || fb_multi_win) {\n";
+            ss << "                        _btid = sm_fb_tids[fb_base + tid];\n";
+            ss << "                    } else {\n";
+            ss << "                        SmFbU32RO _tb_c = SmFbU32RO(packUint2x32(uvec2(sm_fs.qv_vb1_lo, sm_fs.qv_vb1_hi)));\n";
+            ss << "                        uint _raw_c = _tb_c.w[sm_tile_id * sm_fs.qv_vb0_stride + fb_slice_base + fb_base + tid];\n";
+            ss << "                        _btid = m4_mat_filt ? (_raw_c & 0x00FFFFFFu) : _raw_c;\n";
+            ss << "                    }\n";
+        }
+        if (m4_comm_attachless) {
+            ss << "                    if (bok) {\n";
+        }
                     ss << "                    SmTriSetup bt = sm_tris[_btid];\n";
-                    ss << "                    bool bok = true;\n";
-                    ss << "                    float tmn = 0.0, tmx = 1.0;\n";
+                    if (!m4_comm_attachless) ss << "                    float tmn = 0.0, tmx = 1.0;\n";
                     if (trivial_fdepth_io) {
                         const char tfc = comps[tf_comp];
                         ss << "                    float _td0 = bt.v0.z, _td1 = bt.v1.z, _td2 = bt.v2.z;\n";
@@ -441,7 +486,7 @@ bool FragLowerCtx::emit_mode4() {
                         ss << "                            else if (fb_dop == 2u) { if (tmx < _tz0 || tmn > _tz1) bok = false; }\n";
                         ss << "                        }\n";
                         ss << "                    }\n";
-                    } else {
+                    } else if (!m4_comm_attachless) {
                         ss << "                    if (fb_hiz_en) {\n";
                         ss << "                        float _tz0 = sm_fb_tzmin, _tz1 = sm_fb_tzmax;\n";
                         ss << "                        tmn = sm_quant_depth(clamp(min(bt.v0.z, min(bt.v1.z, bt.v2.z)), 0.0, 1.0));\n";
@@ -474,10 +519,10 @@ bool FragLowerCtx::emit_mode4() {
                         ss << "                        sm_fb_zinv[tid] = vec4(bt.v0.z, bt.v1.z, bt.v2.z, bt.area.x);\n";
                     }
                     ss << "                        sm_fb_bb[tid]   = vec4(b_x0, b_y0, b_x1, b_y1);\n";
-                    ss << "                        sm_fb_zmm[tid]  = vec2(tmn, tmx);\n";
+                    if (!m4_comm_attachless) ss << "                        sm_fb_zmm[tid]  = vec2(tmn, tmx);\n";
                     ss << "                        sm_fb_tl[tid]   = (sm_is_top_left(bs2 - bs1) ? 1u : 0u) | (sm_is_top_left(bs0 - bs2) ? 2u : 0u) | (sm_is_top_left(bs1 - bs0) ? 4u : 0u);\n";
                     if (!is_wave_a2_shader) {
-                        ss << "                        uint widx = tid >> 5u;\n";
+                        ss << "                        uint widx = (SM_M4_CHUNK > 32u) ? (tid >> 5u) : 0u;\n";
                         ss << "                        uint wbit = 1u << (tid & 31u);\n";
                         ss << "                        if (SM_M4_MSAA == 2u) {\n";
                         ss << "                            int ry0 = clamp(int(floor(b_y0 - 1.5)) - fb_tile_y0, 0, 15) >> 3;\n";
@@ -499,6 +544,9 @@ bool FragLowerCtx::emit_mode4() {
                         ss << "                        sm_fb_chunk_tids[tid] = 0xFFFFFFFFu;\n";
                         ss << "                    }\n";
                     } else {
+                        ss << "                    }\n";
+                    }
+                    if (m4_comm_attachless) {
                         ss << "                    }\n";
                     }
                     ss << "                }\n";
@@ -624,14 +672,14 @@ bool FragLowerCtx::emit_mode4() {
             ss << "                }\n";
         } else {
             // Wave 3D-1/3I: Quad-Synchronized Mode 4 + PF 2x MSAA (tid < 64) + 1-pass trivial gl_FragDepth!
-            ss << "                if ((SM_M4_MSAA != 2u || tid < 64u) && (sm_fb_sub[fb_sub][0] | sm_fb_sub[fb_sub][1]) != 0u) {\n";
+            ss << "                if ((SM_M4_MSAA != 2u || tid < 64u) && ((SM_M4_CHUNK > 32u) ? (sm_fb_sub[fb_sub][0] | sm_fb_sub[fb_sub][1]) : sm_fb_sub[fb_sub][0]) != 0u) {\n";
         const bool kNoM4QBatch = false;
         const bool m4_quad_batch = (!fs_needs_quad_helpers || !kNoM4QBatch);
         static const bool kPipeStatsGen = (sm_config().pipe_stats);
         if (kPipeStatsGen) {
-            fprintf(stderr, "[SmPipeStats] FS_M4_GEN body=%zu qh=%d qbatch=%d bl=%d dw=%d st=%d\n",
+            fprintf(stderr, "[SmPipeStats] FS_M4_GEN body=%zu qh=%d qbatch=%d bl=%d dw=%d st=%d ca=%d\n",
                     body.size(), (int)fs_needs_quad_helpers, (int)m4_quad_batch,
-                    (int)early_any_blend, (int)hints.depth_write_en, (int)hints.stencil_en);
+                    (int)early_any_blend, (int)hints.depth_write_en, (int)hints.stencil_en, (int)m4_comm_attachless);
         }
         if (!m4_quad_batch) {
             ss << "                vec2 fb_wmin = vec2(subgroupMin(qfx) - (SM_M4_MSAA == 2u ? 1.0 : 0.0), subgroupMin(qfy) - (SM_M4_MSAA == 2u ? 1.0 : 0.0));\n";
@@ -645,6 +693,7 @@ bool FragLowerCtx::emit_mode4() {
             ss << "                    fb_msk &= (fb_msk - 1u);\n";
             ss << "                    vec4 bb = sm_fb_bb[bk];\n";
             ss << "                    if (fb_wmax.x < bb.x || fb_wmin.x > bb.z || fb_wmax.y < bb.y || fb_wmin.y > bb.w) continue;\n";
+            if (!m4_comm_attachless) {
             ss << "                    if (fb_hiz_en) {\n";
             ss << "                        vec2 zmm = sm_fb_zmm[bk];\n";
             ss << "                        if (fb_dop == 1u) { if (zmm.x >= fb_w_zmax) continue; }\n";
@@ -653,6 +702,7 @@ bool FragLowerCtx::emit_mode4() {
             ss << "                        else if (fb_dop == 6u) { if (zmm.y < fb_w_zmin) continue; }\n";
             ss << "                        else if (fb_dop == 2u) { if (zmm.y < fb_w_zmin || zmm.x > fb_w_zmax) continue; }\n";
             ss << "                    }\n";
+            }
             ss << "                    sm_pf_mask = 0u;\n";
             ss << "                    if (fb_px_en && qfx >= bb.x && qfx <= bb.z && qfy >= bb.y && qfy <= bb.w) {\n";
             ss << "                        uint tlm = sm_fb_tl[bk];\n";
@@ -792,6 +842,7 @@ bool FragLowerCtx::emit_mode4() {
         ss << "                        fb_msk &= (fb_msk - 1u);\n";
         ss << "                        vec4 bb = sm_fb_bb[bk];\n";
         ss << "                        if (fb_wmax.x < bb.x || fb_wmin.x > bb.z || fb_wmax.y < bb.y || fb_wmin.y > bb.w) continue;\n";
+        if (!m4_comm_attachless) {
         ss << "                        if (fb_hiz_en) {\n";
         ss << "                            vec2 zmm = sm_fb_zmm[bk];\n";
         ss << "                            if (fb_dop == 1u) { if (zmm.x >= fb_w_zmax) continue; }\n";
@@ -800,6 +851,7 @@ bool FragLowerCtx::emit_mode4() {
         ss << "                            else if (fb_dop == 6u) { if (zmm.y < fb_w_zmin) continue; }\n";
         ss << "                            else if (fb_dop == 2u) { if (zmm.y < fb_w_zmin || zmm.x > fb_w_zmax) continue; }\n";
         ss << "                        }\n";
+        }
         ss << "                        if (fb_px_en && qfx >= bb.x && qfx <= bb.z && qfy >= bb.y && qfy <= bb.w) {\n";
         ss << "                            uint tlm = sm_fb_tl[bk];\n";
         ss << "                            precise float e0 = sm_kahan_edge(sm_fb_e0[bk], qfx, qfy);\n";
@@ -871,6 +923,7 @@ bool FragLowerCtx::emit_mode4() {
             ss << "                            if (((m4_hmask.y & _mb) != 0u) && fb_px_en) sm_pf_mask |= 1u;\n";
             ss << "                            if (SM_M4_MSAA == 2u && ((m4_hmask1.y & _mb) != 0u) && fb_px_en1) sm_pf_mask |= 2u;\n";
             ss << "                        }\n";
+            if (!m4_comm_attachless) {
             ss << "                        if (sm_pf_mask != 0u && m4_p2_dtest && (!m4_p1_dtest || m4_d_changed)) {\n";
             ss << "                            vec2 zmm = sm_fb_zmm[eff_tri];\n";
             ss << "                            if ((sm_pf_mask & 1u) != 0u) {\n";
@@ -900,6 +953,7 @@ bool FragLowerCtx::emit_mode4() {
             ss << "                                } else { sm_pf_mask &= ~2u; }\n";
             ss << "                            }\n";
             ss << "                        }\n";
+            }
             ss << "                        lane_active = (sm_pf_mask != 0u);\n";
             ss << "                        if (m4_p2_dtest || fb_db_en) {\n";
             ss << "                            uint _ql4 = lane_active ? 1u : 0u;\n";
@@ -925,6 +979,9 @@ bool FragLowerCtx::emit_mode4() {
             ss << "                while (subgroupAny((SM_M4_CHUNK > 32u ? (m4_um.x | m4_um.y) : m4_um.x) != 0u)) {\n";
             ss << "                    uint my_bk = 0xFFFFFFFFu;\n";
             ss << "                    sm_pf_mask = 0u;\n";
+            if (m4_comm_attachless) {
+                ss << "                    if ((SM_M4_CHUNK > 32u ? (m4_um.x | m4_um.y) : m4_um.x) != 0u) {\n";
+            } else {
             ss << "                    if (m4_p2_dtest && (!m4_p1_dtest || m4_d_changed)) {\n";
             ss << "                        while ((SM_M4_CHUNK > 32u ? (m4_um.x | m4_um.y) : m4_um.x) != 0u) {\n";
             ss << "                            uint cand = (SM_M4_CHUNK <= 32u || m4_um.x != 0u) ? uint(findLSB(m4_um.x)) : (32u + uint(findLSB(m4_um.y)));\n";
@@ -967,6 +1024,7 @@ bool FragLowerCtx::emit_mode4() {
             ss << "                            if (_sm != 0u) { my_bk = cand; sm_pf_mask = _sm; break; }\n";
             ss << "                        }\n";
             ss << "                    } else if ((SM_M4_CHUNK > 32u ? (m4_um.x | m4_um.y) : m4_um.x) != 0u) {\n";
+            }
             ss << "                        if (!fb_px_en && !fb_px_en1) { m4_um = uvec2(0u); } else {\n";
             ss << "                            my_bk = (SM_M4_CHUNK <= 32u || m4_um.x != 0u) ? uint(findLSB(m4_um.x)) : (32u + uint(findLSB(m4_um.y)));\n";
             ss << "                            if (SM_M4_CHUNK <= 32u || my_bk < 32u) {\n";
@@ -1003,6 +1061,11 @@ bool FragLowerCtx::emit_mode4() {
         }
         ss << "                }\n";
         } // end !is_wave_a2_shader
+        if (m4_comm_attachless) {
+            ss << "                if (fb_base + fb_base_step < fb_win_n) {\n";
+            ss << "                    barrier();\n";
+            ss << "                }\n";
+        } else {
         ss << "                if (SM_M4_DWRITE && fb_hiz_mono && sm_fs.depth_write != 0u && ((fb_base + fb_base_step < fb_win_n) || (fb_multi_win && fb_split_hi < fb_win_max))) {\n";
         ss << "                    bool _wd_chg = subgroupAny(m4_d_changed);\n";
         ss << "                    if (_wd_chg) {\n";
@@ -1029,6 +1092,7 @@ bool FragLowerCtx::emit_mode4() {
         ss << "                } else if (fb_base + fb_base_step < fb_win_n) {\n";
         ss << "                    barrier();\n";
         ss << "                }\n";
+        }
         ss << "            }\n";
         ss << "            if (fb_multi_win && fb_split_hi < fb_win_max) {\n";
         ss << "                fb_win_lo = fb_split_hi + 1u;\n";

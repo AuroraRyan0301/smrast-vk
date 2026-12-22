@@ -29,16 +29,40 @@ struct PlannedBarrier {
     uint8_t dst_stages = kStageNone; // subset of kStageCompute | kStageTransfer | kStageIndirect
 };
 
-struct TrackedImgSub {
-    const void* img = nullptr;
-    uint16_t    mip = 0xFFFFu; // 0xFFFF = all mips
-    uint16_t    lay = 0xFFFFu; // 0xFFFF = all layers
+struct TrackedImgMem {
+    uint64_t mem_key = 0ULL;
+    uint64_t m0      = 0ULL;
+    uint64_t m1      = 0ULL;
 
-    bool overlaps(const void* other, uint32_t m0, uint32_t mc, uint32_t l0, uint32_t lc) const noexcept {
-        if (img != other) return false;
-        if (mip != 0xFFFFu && (mip < m0 || mip >= m0 + mc)) return false;
-        if (lay != 0xFFFFu && (lay < l0 || lay >= l0 + lc)) return false;
-        return true;
+    bool overlaps(const TrackedImgMem& o) const noexcept {
+        return mem_key != 0ULL && mem_key == o.mem_key && m0 < o.m1 && o.m0 < m1;
+    }
+};
+
+struct TrackedImgSub {
+    const void*   img = nullptr;
+    uint16_t      mip = 0xFFFFu; // 0xFFFF = all mips
+    uint16_t      lay = 0xFFFFu; // 0xFFFF = all layers
+    TrackedImgMem mem{};
+
+    bool overlaps(const void* other, uint32_t m0, uint32_t mc, uint32_t l0, uint32_t lc,
+                  const TrackedImgMem* other_mem = nullptr) const noexcept {
+        if (img == other) {
+            if (mip != 0xFFFFu && (mip < m0 || mip >= m0 + mc)) return false;
+            if (lay != 0xFFFFu && (lay < l0 || lay >= l0 + lc)) return false;
+            return true;
+        }
+        return other_mem && mem.overlaps(*other_mem);
+    }
+};
+
+struct TrackedRdImg {
+    const void*   img = nullptr;
+    TrackedImgMem mem{};
+
+    bool conflicts(const void* other, const TrackedImgMem* other_mem = nullptr) const noexcept {
+        if (img == other) return true;
+        return other_mem && mem.overlaps(*other_mem);
     }
 };
 
@@ -63,7 +87,7 @@ struct BarrierTracker {
     // Fine-grained compute image/SSBO tracking (for RG barrier elision)
     TrackedImgSub comp_wr_imgs[kMaxCompWrImgs] = {};
     uint32_t      comp_wr_cnt = 0u;
-    const void*   comp_rd_imgs[kMaxCompRdImgs] = {};
+    TrackedRdImg  comp_rd_imgs[kMaxCompRdImgs] = {};
     uint32_t      comp_rd_cnt = 0u;
     bool          comp_img_unknown = true;
     bool          comp_ssbo_dirty = true;
@@ -85,21 +109,26 @@ struct BarrierTracker {
     // and optionally WAR when `check_war` is true) with tracked compute accesses.
     // Returns true conservatively if `comp_img_unknown` is set.
     bool has_comp_img_conflict(const void* img, uint32_t m0, uint32_t mc,
-                               uint32_t l0, uint32_t lc, bool check_war) const noexcept;
+                               uint32_t l0, uint32_t lc, bool check_war,
+                               const TrackedImgMem* mem = nullptr) const noexcept;
 
     // Returns true if any write/read image in a clear/quad conflicts with tracked
     // compute accesses or SSBO/transfer hazards.
     bool has_quad_conflict(const void* const* wr_imgs, const uint16_t* wr_mips,
                            const uint16_t* wr_lays, uint32_t wr_cnt,
                            const void* const* rd_imgs, uint32_t rd_cnt,
-                           bool reads_ssbo) const noexcept;
+                           bool reads_ssbo,
+                           const TrackedImgMem* wr_mems = nullptr,
+                           const TrackedImgMem* rd_mems = nullptr) const noexcept;
 
     // Recording mutations
     void mark_comp() noexcept;
     void mark_comp_tracked(const void* const* wr_imgs, const uint16_t* wr_mips,
                            const uint16_t* wr_lays, uint32_t wr_cnt,
                            const void* const* rd_imgs, uint32_t rd_cnt,
-                           bool wrote_ssbo = false) noexcept;
+                           bool wrote_ssbo = false,
+                           const TrackedImgMem* wr_mems = nullptr,
+                           const TrackedImgMem* rd_mems = nullptr) noexcept;
     void mark_comp_emulated_xfer() noexcept { comp_emulated_xfer = true; mark_comp(); }
     void mark_xfer() noexcept;
     void mark_xfer_buf(uint64_t buf_key) noexcept;

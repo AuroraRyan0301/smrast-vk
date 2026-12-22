@@ -178,6 +178,7 @@ struct DrawCoreCtx {
     bool stencil_only_fine = false;
     bool early_stn = false;
     bool use_mode4 = false;
+    bool mesh_wave_elig = false;
     bool can_compact_stn = false;
     uint32_t stn_fc_packed{};
     uint32_t stn_bc_packed{};

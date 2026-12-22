@@ -603,6 +603,7 @@ void sm_emit_qadd(SmCommandBuffer* scb, uint64_t bda, uint32_t base_slot, uint32
 VKAPI_ATTR void VKAPI_CALL sm_CmdResetQueryPool(VkCommandBuffer cb, VkQueryPool qp, uint32_t firstQuery, uint32_t queryCount) {
     if (!qp || queryCount == 0) return;
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (!scb->is_secondary && !scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     auto* sqp = from_h<SmQueryPool>(qp);
     if (sqp->occ_buf && firstQuery < sqp->query_count &&
         (sqp->orig_type == VK_QUERY_TYPE_OCCLUSION ||
@@ -628,10 +629,11 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdBeginQuery(VkCommandBuffer cb, VkQueryPool qp, 
         scb->sec_cmds.push_back(std::move(c));
         return;
     }
+    if (!scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     if (!qp) return;
     auto* sqp = from_h<SmQueryPool>(qp);
     if (sqp->orig_type == VK_QUERY_TYPE_OCCLUSION && sqp->occ_buf && query < sqp->query_count) {
-        if (scb->batch.active || !scb->rp_buckets.empty() || !scb->blend_mats.empty() || scb->light_batch.active ||
+        if (scb->batch.active || !scb->rp_buckets.empty() || !scb->blend_mats.empty() || scb->light_batch.active || !scb->mesh_wave.empty() ||
             scb->rp_buckets_deferred || (scb->occ_batch.active && scb->occ_batch.occ_qp != sqp)) {
             sm_flush_draw_batch(scb);
         }
@@ -659,6 +661,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdEndQuery(VkCommandBuffer cb, VkQueryPool qp, ui
         scb->sec_cmds.push_back(std::move(c));
         return;
     }
+    if (!scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     if (!qp) return;
     auto* sqp = from_h<SmQueryPool>(qp);
     if (scb->active_occ_qp == sqp) {
@@ -683,6 +686,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdEndQuery(VkCommandBuffer cb, VkQueryPool qp, ui
 VKAPI_ATTR void VKAPI_CALL sm_CmdWriteTimestamp(VkCommandBuffer cb, VkPipelineStageFlagBits stage, VkQueryPool qp, uint32_t query) {
     if (!qp) return;
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (!scb->is_secondary && !scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     static const bool kStrictTsFlush = false;
     if (kStrictTsFlush) {
         if (scb->rp_buckets_deferred) sm_flush_draw_batch(scb);
@@ -696,6 +700,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdWriteTimestamp(VkCommandBuffer cb, VkPipelineSt
 VKAPI_ATTR void VKAPI_CALL sm_CmdWriteTimestamp2(VkCommandBuffer cb, VkPipelineStageFlags2 stage, VkQueryPool qp, uint32_t query) {
     if (!qp) return;
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (!scb->is_secondary && !scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     static const bool kStrictTsFlush2 = false;
     if (kStrictTsFlush2) {
         if (scb->rp_buckets_deferred) sm_flush_draw_batch(scb);
@@ -716,6 +721,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdCopyQueryPoolResults(
         VkBuffer dstBuffer, VkDeviceSize dstOffset, VkDeviceSize stride, VkQueryResultFlags flags) {
     if (!qp || !dstBuffer || queryCount == 0) return;
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (!scb->is_secondary && !scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     if (scb->rp_buckets_deferred) sm_flush_draw_batch(scb);
     sm_flush_deferred_bar_for_xfer(scb);
     auto* sqp = from_h<SmQueryPool>(qp);
@@ -927,6 +933,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdResolveImage(VkCommandBuffer cb, VkImage s, VkI
         }
         return;
     }
+    if (!scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     sm_flush_draw_batch(scb);
     sm_flush_deferred_bar_for_xfer(scb);
     auto* si = from_h<SmImage>(s);
@@ -1109,6 +1116,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdDrawIndexedIndirectCount(VkCommandBuffer cb, Vk
 }
 VKAPI_ATTR void VKAPI_CALL sm_CmdSetEvent(VkCommandBuffer cb, VkEvent ev, VkPipelineStageFlags stage) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (!scb->is_secondary && !scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     sm_flush_draw_batch(scb);
     if (!scb->wave_rt_jobs.empty()) sm_wave_flush_all(scb, 0u);
     sm_flush_pending_syncs(scb);
@@ -1119,6 +1127,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdSetEvent(VkCommandBuffer cb, VkEvent ev, VkPipe
 }
 VKAPI_ATTR void VKAPI_CALL sm_CmdResetEvent(VkCommandBuffer cb, VkEvent ev, VkPipelineStageFlags stage) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (!scb->is_secondary && !scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     if (scb->rp_buckets_deferred) sm_flush_draw_batch(scb);
     if (!scb->wave_rt_jobs.empty()) sm_wave_flush_all(scb, 0u);
     auto* dev = scb->dev;
@@ -1130,6 +1139,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdWaitEvents(
         uint32_t mbc, const VkMemoryBarrier* mbs, uint32_t bbc, const VkBufferMemoryBarrier* bbs,
         uint32_t ibc, const VkImageMemoryBarrier* ibs) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (!scb->is_secondary && !scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     sm_flush_draw_batch(scb);
     if (!scb->wave_rt_jobs.empty()) sm_wave_flush_all(scb, 0u);
     if (mbc > 0 || bbc > 0 || ibc > 0) {
@@ -1154,6 +1164,7 @@ VKAPI_ATTR void VKAPI_CALL sm_CmdResetEvent2(VkCommandBuffer cb, VkEvent ev, VkP
 }
 VKAPI_ATTR void VKAPI_CALL sm_CmdWaitEvents2(VkCommandBuffer cb, uint32_t eventCount, const VkEvent*, const VkDependencyInfo* pDependencyInfos) {
     auto* scb = reinterpret_cast<SmCommandBuffer*>(cb);
+    if (!scb->is_secondary && !scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     sm_flush_draw_batch(scb);
     if (!scb->wave_rt_jobs.empty()) sm_wave_flush_all(scb, 0u);
     if (pDependencyInfos && eventCount > 0) {

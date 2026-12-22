@@ -27,14 +27,15 @@ bool BarrierTracker::xfer_hits_buf(uint64_t buf_key) const noexcept {
 }
 
 bool BarrierTracker::has_comp_img_conflict(const void* img, uint32_t m0, uint32_t mc,
-                                           uint32_t l0, uint32_t lc, bool check_war) const noexcept {
+                                           uint32_t l0, uint32_t lc, bool check_war,
+                                           const TrackedImgMem* mem) const noexcept {
     if (comp_img_unknown) return true;
     for (uint32_t i = 0u; i < comp_wr_cnt; ++i) {
-        if (comp_wr_imgs[i].overlaps(img, m0, mc, l0, lc)) return true;
+        if (comp_wr_imgs[i].overlaps(img, m0, mc, l0, lc, mem)) return true;
     }
     if (check_war) {
         for (uint32_t i = 0u; i < comp_rd_cnt; ++i) {
-            if (comp_rd_imgs[i] == img) return true;
+            if (comp_rd_imgs[i].conflicts(img, mem)) return true;
         }
     }
     return false;
@@ -43,7 +44,9 @@ bool BarrierTracker::has_comp_img_conflict(const void* img, uint32_t m0, uint32_
 bool BarrierTracker::has_quad_conflict(const void* const* wr_imgs, const uint16_t* wr_mips,
                                        const uint16_t* wr_lays, uint32_t wr_cnt,
                                        const void* const* rd_imgs, uint32_t rd_cnt,
-                                       bool reads_ssbo) const noexcept {
+                                       bool reads_ssbo,
+                                       const TrackedImgMem* wr_mems,
+                                       const TrackedImgMem* rd_mems) const noexcept {
     if (comp_img_unknown || (comp_ssbo_dirty && reads_ssbo)) return true;
     if (!comp_for(kStageCompute)) return false;
     for (uint32_t i = 0u; i < comp_wr_cnt; ++i) {
@@ -51,15 +54,15 @@ bool BarrierTracker::has_quad_conflict(const void* const* wr_imgs, const uint16_
         for (uint32_t wi = 0u; wi < wr_cnt; ++wi) {
             const uint32_t m0 = wr_mips ? wr_mips[wi] : 0u;
             const uint32_t l0 = wr_lays ? wr_lays[wi] : 0u;
-            if (w.overlaps(wr_imgs[wi], m0, 1u, l0, 1u)) return true;
+            if (w.overlaps(wr_imgs[wi], m0, 1u, l0, 1u, wr_mems ? &wr_mems[wi] : nullptr)) return true;
         }
         for (uint32_t ri = 0u; ri < rd_cnt; ++ri) {
-            if (w.img == rd_imgs[ri]) return true;
+            if (w.img == rd_imgs[ri] || (rd_mems && w.mem.overlaps(rd_mems[ri]))) return true;
         }
     }
     for (uint32_t r = 0u; r < comp_rd_cnt; ++r) {
         for (uint32_t wi = 0u; wi < wr_cnt; ++wi) {
-            if (comp_rd_imgs[r] == wr_imgs[wi]) return true;
+            if (comp_rd_imgs[r].conflicts(wr_imgs[wi], wr_mems ? &wr_mems[wi] : nullptr)) return true;
         }
     }
     return false;
@@ -93,7 +96,9 @@ void BarrierTracker::mark_comp() noexcept {
 void BarrierTracker::mark_comp_tracked(const void* const* wr_imgs, const uint16_t* wr_mips,
                                        const uint16_t* wr_lays, uint32_t wr_cnt,
                                        const void* const* rd_imgs, uint32_t rd_cnt,
-                                       bool wrote_ssbo) noexcept {
+                                       bool wrote_ssbo,
+                                       const TrackedImgMem* wr_mems,
+                                       const TrackedImgMem* rd_mems) noexcept {
     comp_dirty |= kStageAllGpu;
     if (wrote_ssbo) comp_ssbo_dirty = true;
     if (comp_img_unknown) return;
@@ -102,6 +107,7 @@ void BarrierTracker::mark_comp_tracked(const void* const* wr_imgs, const uint16_
         if (!wi) continue;
         const uint16_t wm = wr_mips ? wr_mips[i] : 0xFFFFu;
         const uint16_t wl = wr_lays ? wr_lays[i] : 0xFFFFu;
+        const TrackedImgMem wmem = wr_mems ? wr_mems[i] : TrackedImgMem{};
         bool seen = false;
         for (uint32_t j = 0u; j < comp_wr_cnt; ++j) {
             if (comp_wr_imgs[j].img == wi && comp_wr_imgs[j].mip == wm && comp_wr_imgs[j].lay == wl) {
@@ -110,19 +116,20 @@ void BarrierTracker::mark_comp_tracked(const void* const* wr_imgs, const uint16_
             }
         }
         if (!seen) {
-            if (comp_wr_cnt < kMaxCompWrImgs) comp_wr_imgs[comp_wr_cnt++] = {wi, wm, wl};
+            if (comp_wr_cnt < kMaxCompWrImgs) comp_wr_imgs[comp_wr_cnt++] = {wi, wm, wl, wmem};
             else { comp_img_unknown = true; return; }
         }
     }
     for (uint32_t i = 0u; i < rd_cnt; ++i) {
         const void* ri = rd_imgs[i];
         if (!ri) continue;
+        const TrackedImgMem rmem = rd_mems ? rd_mems[i] : TrackedImgMem{};
         bool seen = false;
         for (uint32_t j = 0u; j < comp_rd_cnt; ++j) {
-            if (comp_rd_imgs[j] == ri) { seen = true; break; }
+            if (comp_rd_imgs[j].img == ri) { seen = true; break; }
         }
         if (!seen) {
-            if (comp_rd_cnt < kMaxCompRdImgs) comp_rd_imgs[comp_rd_cnt++] = ri;
+            if (comp_rd_cnt < kMaxCompRdImgs) comp_rd_imgs[comp_rd_cnt++] = {ri, rmem};
             else { comp_img_unknown = true; return; }
         }
     }

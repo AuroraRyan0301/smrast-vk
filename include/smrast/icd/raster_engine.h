@@ -56,8 +56,8 @@ struct SmRasterEngine {
     VkPipeline bin_bda_pipe = VK_NULL_HANDLE;      // alias of bin_bda_pipes[0] (legacy BDA)
     VkPipeline bin_pipes[4] = {};                  // SM_BIN_MODE: 0=legacy, 1=mega_uni, 2=mega_het, 3=fused_quad
     VkPipeline bin_bda_pipes[4] = {};
-    VkPipeline bin_st_pipes[2] = {};               // SMRAST_BIN_STRIPED: 0=legacy, 1=mega_uni
-    VkPipeline bin_bda_st_pipes[2] = {};           // SMRAST_USE_BDA|SMRAST_BIN_STRIPED: 0=legacy, 1=mega_uni
+    VkPipeline bin_st_pipes[3] = {};               // SMRAST_BIN_STRIPED: 0=legacy, 1=mega_uni, 2=mega_het
+    VkPipeline bin_bda_st_pipes[3] = {};           // SMRAST_USE_BDA|SMRAST_BIN_STRIPED: 0=legacy, 1=mega_uni, 2=mega_het
     VkPipeline prim_bin_pipe = VK_NULL_HANDLE;
 
     VkDescriptorSetLayout idx_scan_dsl = VK_NULL_HANDLE;
@@ -282,11 +282,11 @@ struct SmRasterEngine {
 inline uint32_t sm_bin_stripe_y(const SmRasterEngine& R, const SmRasterSlot& S, bool use_bda,
                                 uint32_t total_tris, uint32_t tx, uint32_t ty,
                                 uint32_t flags, uint32_t flags2, uint32_t extra_v_base, uint32_t extra_t_base) {
-    if (total_tris == 0u || total_tris > 256u) return 1u;
+    if (total_tris == 0u || total_tris > 512u) return 1u;
     if ((flags & (65536u | 131072u)) != 0u) return 1u;           // exclude small_coop / fused_quad
     if ((flags2 & (8u | 33554432u)) != 0u) return 1u;            // exclude user clip_dist / cluster
     const uint32_t mode = (flags2 & 32768u) ? ((flags2 & 65536u) ? 1u : 2u) : 0u;
-    if (mode >= 2u) return 1u;
+    if (mode >= 3u) return 1u;
     const VkPipeline stp = use_bda ? R.bin_bda_st_pipes[mode] : R.bin_st_pipes[mode];
     if (stp == VK_NULL_HANDLE) return 1u;
     if ((uint64_t)extra_v_base + (uint64_t)total_tris * 32u > (uint64_t)S.cap_verts) return 1u;
@@ -298,9 +298,24 @@ inline uint32_t sm_bin_stripe_y(const SmRasterEngine& R, const SmRasterSlot& S, 
     return sy > 32u ? 32u : sy;
 }
 
+// GPU-driven indirect striped Mega-Bin eligibility & capacity packing:
+// Returns 0xFFFFFFFFu if ineligible; otherwise ((max_t << 8) | stripe_y) where stripe_y in [2..32]
+// and max_t in [1..min(max_tris_cap, 4096)] fits safely within slot extra vert/tri capacities.
+inline uint32_t sm_bin_ind_stripe_cfg(const SmRasterEngine& R, const SmRasterSlot& S, bool use_bda,
+                                      uint32_t tx, uint32_t ty,
+                                      uint32_t flags, uint32_t flags2,
+                                      uint32_t extra_v_base, uint32_t extra_t_base,
+                                      uint32_t max_tris_cap = 512u) {
+    const uint32_t mode = (flags2 & 32768u) ? ((flags2 & 65536u) ? 1u : 2u) : 0u;
+    if (mode >= 3u) return 0xFFFFFFFFu;
+    const VkPipeline stp = use_bda ? R.bin_bda_st_pipes[mode] : R.bin_st_pipes[mode];
+    if (stp == VK_NULL_HANDLE) return 0xFFFFFFFFu;
+    return sm_bin_ind_stripe_pack(tx, ty, flags, flags2, S.cap_verts, S.cap_tris, extra_v_base, extra_t_base, max_tris_cap);
+}
+
 inline VkPipeline sm_select_bin_pipe(const SmRasterEngine& R, bool use_bda, uint32_t flags, uint32_t flags2, bool striped = false) {
     const uint32_t mode = (flags2 & 32768u) ? ((flags2 & 65536u) ? 1u : 2u) : ((flags & 131072u) ? 3u : 0u);
-    if (striped && mode < 2u) {
+    if (striped && mode < 3u) {
         VkPipeline sp = use_bda ? R.bin_bda_st_pipes[mode] : R.bin_st_pipes[mode];
         if (sp != VK_NULL_HANDLE) return sp;
     }

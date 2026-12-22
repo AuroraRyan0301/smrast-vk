@@ -5,6 +5,96 @@ namespace smrast::icd {
 
 void DrawCoreCtx::execute_single_draw() {
     auto& S = *S_ptr; (void)S;
+    if (mesh_wave_elig && !m4_yslice_ok && tx * ty > 16u && S.tile_count_bda != 0ULL && S.tile_bins_bda != 0ULL) {
+        const uint32_t s_max_tpt_mw = sm_slot_max_tris_per_tile(S, tx, ty);
+        const uint32_t s_m4_vm_mw = sm_m4_var_mask(false, false, false, false,
+                                                   eff_db_en || ((s_slot_extra_cfg & 512u) != 0u),
+                                                   dep_img != nullptr, s_slot_extra_cfg, false);
+        VkPipeline mw_m4_pipe = sm_get_fs_m4_pipe(dev, pipe, s_m4_vm_mw, false, use_fs_nobind, false);
+        if (mw_m4_pipe != VK_NULL_HANDLE && mw_m4_pipe != pipe->fs_comp_pipe) {
+            auto* fup = reinterpret_cast<SmFsParamsUBO*>((uint8_t*)dev->rast.fs_ubo_ptr + slot * sizeof(SmFsParamsUBO));
+            fup->peel_in_base  = 0u;
+            fup->ws_cursor_idx = 0u;
+            fup->mat_filter_id = 0u;
+            fup->extra_cfg     = (s_slot_extra_cfg & ~8388608u);
+            fup->qv_vb0_lo     = (uint32_t)(S.tile_count_bda & 0xFFFFFFFFULL);
+            fup->qv_vb0_hi     = (uint32_t)(S.tile_count_bda >> 32);
+            fup->qv_vb1_lo     = (uint32_t)(S.tile_bins_bda & 0xFFFFFFFFULL);
+            fup->qv_vb1_hi     = (uint32_t)(S.tile_bins_bda >> 32);
+            fup->qv_vb0_stride = s_max_tpt_mw;
+            fup->qv_vb1_stride = cap_tiles;
+            fup->qv_vcount     = rflags;
+            fup->qv_fvert      = ty;
+            fup->qv_finst      = fine_rflags2;
+
+            SmMeshWaveDraw mw{};
+            mw.pipe              = pipe;
+            mw.rslot             = rslot;
+            mw.slot              = slot;
+            mw.W = W; mw.H = H; mw.tx = tx; mw.ty = ty;
+            mw.cap_tiles         = cap_tiles;
+            mw.s_max_tpt         = s_max_tpt_mw;
+            mw.gs_verts_per_prim = gs_verts_per_prim;
+            mw.bin_topo_code     = bin_topo_code;
+            mw.extra_v_base      = extra_v_base;
+            mw.gs_max_out_prims  = gs_max_out_prims;
+            mw.mesh_is_indirect  = mesh_args->is_indirect;
+            mw.mesh_gx           = mesh_args->gx;
+            mw.mesh_gy           = mesh_args->gy;
+            mw.mesh_gz           = mesh_args->gz;
+            mw.mpc.task_buf_bda  = 0ULL; // !pipe->has_task: no task payload header to reset
+            mw.mpc.disp_cmds_bda = S.ind_disp_bda;
+            mw.mpc.tile_cnt_bda  = S.tile_count_bda;
+            mw.mpc.ind_buf_bda   = (mesh_args->is_indirect && mesh_args->ind_buf) ? (mesh_args->ind_buf->bda_addr + mesh_args->ind_off) : 0ULL;
+            mw.mpc.cnt_buf_bda   = (mesh_args->is_indirect && mesh_args->cnt_buf) ? (mesh_args->cnt_buf->bda_addr + mesh_args->cnt_off) : 0ULL;
+            mw.mpc.meta_idx      = cap_tiles;
+            mw.mpc.draw_idx      = mesh_args->draw_idx;
+            mw.mpc.ind_stride    = mesh_args->ind_stride;
+            mw.mpc.gx            = mesh_args->gx;
+            mw.mpc.gy            = mesh_args->gy;
+            mw.mpc.gz            = mesh_args->gz;
+            mw.mpc.flags         = 1u | (mesh_args->is_indirect ? 2u : 0u) | ((mesh_args->is_indirect && mesh_args->cnt_buf) ? 4u : 0u);
+            SmBinPC mw_bpc       = { 0xFFFFFFFFu, eff_vstride, W, H, tx, ty, s_max_tpt_mw, rflags,
+                                     vp.x, vp.y, vp.width, vp.height, vp.minDepth, vp.maxDepth,
+                                     sc_x0, bin_sc_y0, sc_x1, bin_sc_y1,
+                                     tris_per_inst, verts_per_inst,
+                                     extra_v_base, extra_t_base,
+                                     eff_dbias_const, eff_dbias_slope, eff_dbias_clamp, eff_line_width, 0u, 0u,
+                                     rflags2, eff_min_db, eff_max_db, cap_tiles };
+            static_assert(sizeof(SmBinPC) == sizeof(mw.bpc_words), "SmBinPC size mismatch");
+            memcpy(mw.bpc_words, &mw_bpc, sizeof(SmBinPC));
+            mw.bin_pipe          = sm_select_bin_pipe(dev->rast, false, mw_bpc.flags, mw_bpc.flags2, false);
+            mw.m4_pipe           = mw_m4_pipe;
+            mw.single_fs_pl      = use_fs_nobind ? pipe->layout->sm_fs_layout
+                                                 : (pipe->fs_canon_layout ? pipe->fs_canon_layout : pipe->layout->sm_fs_layout);
+            mw.use_fs_nobind     = use_fs_nobind;
+            mw.bind_fs_bl_ds     = (!use_fs_nobind && pipe->fs_bindless_ok && dev->rast.bindless_ds != VK_NULL_HANDLE);
+            mw.cur_gs_ds         = cur_gs_ds;
+            mw.cur_gs_fin_ds     = cur_gs_fin_ds;
+            mw.cur_bin_ds        = cur_bin_ds;
+            mw.cur_fs_ds         = cur_fs_ds;
+            mw.gfx_set_mask      = scb->gfx_set_mask;
+            const uint32_t max_s = std::min<uint32_t>(pipe->layout->sm_set_index, 16u);
+            for (uint32_t s = 0; s < max_s; ++s) {
+                if (scb->gfx_set_mask & (1u << s)) {
+                    mw.gfx_sets[s]       = scb->gfx_sets[s];
+                    mw.gfx_dyn_counts[s] = scb->gfx_dyn_counts[s];
+                    if (scb->gfx_dyn_counts[s] > 0u) {
+                        uint32_t dc = std::min<uint32_t>(scb->gfx_dyn_counts[s], 8u);
+                        memcpy(mw.gfx_dyn_offs[s], scb->gfx_dyn_offs[s], dc * sizeof(uint32_t));
+                    }
+                } else if (scb->gfx_push_descs[s].active) {
+                    mw.gfx_push_descs[s] = scb->gfx_push_descs[s];
+                }
+            }
+            mw.push_size = std::min<uint32_t>(scb->push_size, (uint32_t)sizeof(mw.push_data));
+            if (mw.push_size > 0u) memcpy(mw.push_data, scb->push_data, mw.push_size);
+            scb->mesh_wave.push_back(std::move(mw));
+            return;
+        }
+        // Fallback if M4 pipeline unavailable: flush prior wave before running single-draw error path
+        if (!scb->mesh_wave.empty()) sm_flush_mesh_wave(scb);
+    }
     // --- PASS 0: Single-draw non-batched path (0 CmdUpdateBuffer on fused_quad / small_tri_coop / idx_scan!) ---
     if (!scb->wave_rt_jobs.empty()) {
         sm_wave_flush_if_rt_overlap(scb, dep_img, col_imgs,
@@ -83,7 +173,7 @@ void DrawCoreCtx::execute_single_draw() {
                              !scb->cond_render_active);
         for (uint32_t r = 0u; r < num_col && can_rg_track; ++r) {
             if (!col_imgs[r] || ((pipe->color_write_mask[r] & 0xFu) == 0u && !(r == 0u && absorb_dclr))) continue;
-            if (col_imgs[r]->has_mem_alias_overlap || !((r == 0u && can_direct_img_quad) || col_imgs[r]->linear_aliased)) {
+            if (!sm_img_rg_alias_trackable(col_imgs[r]) || !((r == 0u && can_direct_img_quad) || col_imgs[r]->linear_aliased)) {
                 can_rg_track = false;
                 break;
             }
@@ -94,7 +184,7 @@ void DrawCoreCtx::execute_single_draw() {
         }
         if (rg_wr_cnt == 0u) can_rg_track = false;
         if (can_rg_track && (eff_dtest || eff_stest) && dep_img) {
-            if (dep_img->has_mem_alias_overlap) can_rg_track = false;
+            if (!sm_img_rg_alias_trackable(dep_img)) can_rg_track = false;
             else if (rg_rd_cnt < 32u) rg_rd_imgs[rg_rd_cnt++] = dep_img;
             else can_rg_track = false;
         }
@@ -128,7 +218,7 @@ void DrawCoreCtx::execute_single_draw() {
                     }
                     for (SmImage* ri : dm->imgs) {
                         if (!ri) continue;
-                        if (ri->has_mem_alias_overlap || rg_rd_cnt >= 32u) { can_rg_track = false; break; }
+                        if (!sm_img_rg_alias_trackable(ri) || rg_rd_cnt >= 32u) { can_rg_track = false; break; }
                         rg_rd_imgs[rg_rd_cnt++] = ri;
                     }
                 } else if (scb->gfx_push_descs[s].active) {
@@ -136,10 +226,17 @@ void DrawCoreCtx::execute_single_draw() {
                 }
             }
         }
+        smrast::icd::TrackedImgMem rg_wr_mems[SM_MAX_MRT];
+        smrast::icd::TrackedImgMem rg_rd_mems[32];
+        if (can_rg_track) {
+            for (uint32_t i = 0u; i < rg_wr_cnt; ++i) rg_wr_mems[i] = sm_img_mem_span(rg_wr_imgs[i]);
+            for (uint32_t i = 0u; i < rg_rd_cnt; ++i) rg_rd_mems[i] = sm_img_mem_span(rg_rd_imgs[i]);
+        }
         bool need_q_bar = (!can_rg_track || quad_xfer_haz ||
                            scb->barriers.has_quad_conflict(
                                reinterpret_cast<const void* const*>(rg_wr_imgs), rg_wr_mips, rg_wr_lays, rg_wr_cnt,
-                               reinterpret_cast<const void* const*>(rg_rd_imgs), rg_rd_cnt, quad_reads_ssbo));
+                               reinterpret_cast<const void* const*>(rg_rd_imgs), rg_rd_cnt, quad_reads_ssbo,
+                               rg_wr_cnt ? rg_wr_mems : nullptr, rg_rd_cnt ? rg_rd_mems : nullptr));
         if (need_q_bar) emit_compute_ready_barrier(scb);
         // v1.8/v2.0 True 1-Dispatch Fused VS+FS Quad (+ Permanent GENERAL Direct imageStore -> 0 per-mip layout barriers!)
         uint32_t fs_dyn_off = slot * (uint32_t)sizeof(SmFsParamsUBO);
@@ -215,6 +312,8 @@ void DrawCoreCtx::execute_single_draw() {
         dev->fn.CmdPushConstants(scb->real_cb, dev->rast.idx_scan_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(spc), &spc);
         dev->fn.CmdDispatch(scb->real_cb, num_scan_wgs, 1, 1);
         emit_bin_to_indirect_barrier(scb);
+    } else if (use_mesh && !need_bpeel_rst) {
+        // mesh_prep_pipe already resets disp_cmds[8..15] and tile_counts[cap_tiles..+1]
     } else if (S.direct_reset_ds && !is_indirect) {
         // v1.4 Pure-Compute Inline Single-Draw Reset (0 vkCmdUpdateBuffer DMA handoffs!)
         uint32_t rfl = (need_bpeel_rst ? 1u : 0u) |
@@ -1128,3 +1227,149 @@ void DrawCoreCtx::execute_single_draw() {
 }
 
 } // namespace smrast::icd
+
+void sm_flush_mesh_wave(SmCommandBuffer* scb) {
+    if (!scb || scb->mesh_wave.empty()) return;
+    auto* dev = scb->dev;
+    auto wave = std::move(scb->mesh_wave);
+    scb->mesh_wave.clear();
+    const uint32_t N = (uint32_t)wave.size();
+    emit_compute_ready_barrier(scb);
+    {
+        SmXrayGpuScope _xg_mw(scb, 1, "MeshWave(N=%u %ux%u)", N, wave[0].W, wave[0].H);
+
+        // Stage 1: GPU-driven Mesh Prep across all N independent slots in parallel
+        dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.mesh_prep_pipe);
+        for (uint32_t i = 0; i < N; ++i) {
+            dev->fn.CmdPushConstants(scb->real_cb, dev->rast.mesh_prep_pl, VK_SHADER_STAGE_COMPUTE_BIT,
+                                     0u, sizeof(wave[i].mpc), &wave[i].mpc);
+            dev->fn.CmdDispatch(scb->real_cb, 1u, 1u, 1u);
+        }
+        emit_bin_to_indirect_barrier(scb);
+
+        // Stage 2: Mesh shaders across all N slots concurrently
+        {
+            static const bool kXraySubMw = (sm_config().xray_sub);
+            SmXrayGpuScope _xg_m(kXraySubMw ? scb : nullptr, 7, "  -> MW.Mesh(N=%u)", N);
+            VkPipeline last_mp = VK_NULL_HANDLE;
+            for (uint32_t i = 0; i < N; ++i) {
+                auto& w = wave[i];
+                auto* pipe = w.pipe;
+                auto& S = dev->rast.slot(w.rslot);
+                if (pipe->mesh_comp_pipe != last_mp) {
+                    dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->mesh_comp_pipe);
+                    last_mp = pipe->mesh_comp_pipe;
+                }
+                const uint32_t max_s = std::min<uint32_t>(pipe->layout->sm_set_index, 16u);
+                for (uint32_t s = 0; s < max_s; ++s) {
+                    if (w.gfx_set_mask & (1u << s)) {
+                        dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->layout->sm_gs_layout,
+                                                      s, 1, &w.gfx_sets[s], w.gfx_dyn_counts[s],
+                                                      w.gfx_dyn_counts[s] ? w.gfx_dyn_offs[s] : nullptr);
+                    } else if (w.gfx_push_descs[s].active) {
+                        sm_replay_push_descs(dev, scb->real_cb, pipe->layout->sm_gs_layout, s, w.gfx_push_descs[s]);
+                    }
+                }
+                if (w.push_size > 0u && !pipe->layout->push_ranges.empty()) {
+                    for (const auto& pr : pipe->layout->push_ranges) {
+                        if (pr.offset < w.push_size) {
+                            uint32_t sz = std::min(pr.size, w.push_size - pr.offset);
+                            if (sz > 0u)
+                                dev->fn.CmdPushConstants(scb->real_cb, pipe->layout->sm_gs_layout,
+                                                         VK_SHADER_STAGE_COMPUTE_BIT, pr.offset, sz, w.push_data + pr.offset);
+                        }
+                    }
+                }
+                uint32_t gs_dyn_off = w.slot * (uint32_t)sizeof(SmGsParamsUBO);
+                dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe->layout->sm_gs_layout,
+                                              pipe->layout->sm_set_index, 1, &w.cur_gs_ds, 1, &gs_dyn_off);
+                if (w.mesh_is_indirect) dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, 0u);
+                else                    dev->fn.CmdDispatch(scb->real_cb, w.mesh_gx, w.mesh_gy, w.mesh_gz);
+            }
+        }
+        emit_pure_compute_barrier(scb);
+
+        // Stage 3: Emit Finalize (0xFFFFFFFEu) across all N slots concurrently
+        dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.ind_prep_pipe);
+        for (uint32_t i = 0; i < N; ++i) {
+            auto& w = wave[i];
+            struct { uint32_t ind_w_off, vs_w_off, meta_idx, indexed, topo, max_v, max_t, count_w_off, draw_idx, batch_slot, cond_w_off; } gfpc = {
+                0u, 0u, w.cap_tiles, w.gs_verts_per_prim, w.bin_topo_code, w.extra_v_base, w.gs_max_out_prims,
+                0xFFFFFFFFu, 1u, 0xFFFFFFFEu, 0xFFFFFFFFu
+            };
+            dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.ind_prep_pl, 0, 1, &w.cur_gs_fin_ds, 0, nullptr);
+            dev->fn.CmdPushConstants(scb->real_cb, dev->rast.ind_prep_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(gfpc), &gfpc);
+            dev->fn.CmdDispatch(scb->real_cb, 1u, 1u, 1u);
+        }
+        emit_bin_to_indirect_barrier(scb);
+
+        // Stage 4: Binning across all N slots concurrently
+        {
+            static const bool kXraySubMw = (sm_config().xray_sub);
+            SmXrayGpuScope _xg_b(kXraySubMw ? scb : nullptr, 7, "  -> MW.Bin(N=%u)", N);
+            VkPipeline last_bp = VK_NULL_HANDLE;
+            for (uint32_t i = 0; i < N; ++i) {
+                auto& w = wave[i];
+                auto& S = dev->rast.slot(w.rslot);
+                if (w.bin_pipe != last_bp) {
+                    dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, w.bin_pipe);
+                    last_bp = w.bin_pipe;
+                }
+                dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, dev->rast.bin_pl, 0, 1, &w.cur_bin_ds, 0, nullptr);
+                dev->fn.CmdPushConstants(scb->real_cb, dev->rast.bin_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(w.bpc_words), w.bpc_words);
+                dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, 16u);
+            }
+        }
+        emit_bin_to_indirect_barrier(scb);
+
+        // Stage 5: Mode-4 Fused atomic FS across all N slots concurrently (self-clears each slot's active tiles!)
+        {
+            static const bool kXraySubMw = (sm_config().xray_sub);
+            SmXrayGpuScope _xg_f(kXraySubMw ? scb : nullptr, 7, "  -> MW.M4(N=%u)", N);
+            VkPipeline last_fp = VK_NULL_HANDLE;
+            for (uint32_t i = 0; i < N; ++i) {
+                auto& w = wave[i];
+                auto* pipe = w.pipe;
+                auto& S = dev->rast.slot(w.rslot);
+                if (w.m4_pipe != last_fp) {
+                    dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, w.m4_pipe);
+                    last_fp = w.m4_pipe;
+                }
+                const uint32_t eff_mask = (w.use_fs_nobind || !pipe->fs_canon_layout) ? 0xFFFFFFFFu : (pipe->fs_used_set_mask & ~pipe->fs_bindless_set_mask);
+                const uint32_t max_s = std::min<uint32_t>(pipe->layout->sm_set_index, 16u);
+                for (uint32_t s = 0; s < max_s; ++s) {
+                    if (s < 32u && !(eff_mask & (1u << s))) continue;
+                    if (w.gfx_set_mask & (1u << s)) {
+                        dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, w.single_fs_pl,
+                                                      s, 1, &w.gfx_sets[s], w.gfx_dyn_counts[s],
+                                                      w.gfx_dyn_counts[s] ? w.gfx_dyn_offs[s] : nullptr);
+                    } else if (w.gfx_push_descs[s].active) {
+                        sm_replay_push_descs(dev, scb->real_cb, w.single_fs_pl, s, w.gfx_push_descs[s]);
+                    }
+                }
+                if ((w.use_fs_nobind || !pipe->fs_canon_layout || (pipe->fs_uses_push_constants && !pipe->fs_batched_push_ok)) &&
+                    w.push_size > 0u && !pipe->layout->push_ranges.empty()) {
+                    for (const auto& pr : pipe->layout->push_ranges) {
+                        if (pr.offset < w.push_size) {
+                            uint32_t sz = std::min(pr.size, w.push_size - pr.offset);
+                            if (sz > 0u)
+                                dev->fn.CmdPushConstants(scb->real_cb, w.single_fs_pl,
+                                                         VK_SHADER_STAGE_COMPUTE_BIT, pr.offset, sz, w.push_data + pr.offset);
+                        }
+                    }
+                }
+                uint32_t fs_dyn_off = w.slot * (uint32_t)sizeof(SmFsParamsUBO);
+                dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, w.single_fs_pl,
+                                              pipe->layout->sm_set_index, 1, &w.cur_fs_ds, 1, &fs_dyn_off);
+                if (w.bind_fs_bl_ds) {
+                    dev->fn.CmdBindDescriptorSets(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, w.single_fs_pl,
+                                                  pipe->layout->sm_set_index + 1u, 1, &dev->rast.bindless_ds, 0, nullptr);
+                }
+                dev->fn.CmdDispatchIndirect(scb->real_cb, S.ind_disp_buf, 32u);
+            }
+        }
+        emit_pure_compute_barrier(scb);
+    }
+    sm_cb_mark_comp(scb);
+    scb->comp_state_dirty = true;
+}

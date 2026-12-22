@@ -565,18 +565,27 @@ eff_dop == VK_COMPARE_OP_GREATER || eff_dop == VK_COMPARE_OP_GREATER_OR_EQUAL);
     fq_2tri_depth = (!kNoFqDepthWrite && !fq_no_depth && !fq_ro_dtest && total_tris == 2u &&
 dep_img != nullptr && !eff_db_en && fq_ro_stest_ok &&
 !eff_stest && !any_blend && !pipe->logic_op_enable && !occ_active);
-    bool fused_quad_elig = (!is_indirect && !use_emit && !scb->layered_stack_in_draw && !poly_non_fill && !do_xfb &&
-                            topo_code <= 2u && total_tris <= 2u &&
-                            !eff_no_fs && pipe->fs_comp_pipe != nullptr && !pipe->is_null_fs_stencil &&
-                            (fq_no_depth || fq_ro_dtest || fq_1tri_depth || fq_2tri_depth));
-    static const bool kBatchBlendPeel = (true);
-    bool blend_m4_elig = (any_blend && !fused_quad_elig && !direct_2d && !wave_a2_m4 &&
-                          !poly_non_fill && !use_late_z && !occ_active && !eff_no_fs && pipe->fs_comp_pipe != nullptr &&
-                          !pipe->is_null_fs_stencil && (is_indirect || use_emit || gs_bypass_layer || total_tris > 2u));
     const bool lay_batch_ok = (!scb->layered_stack_in_draw || (gs_bypass_layer && !is_indirect && !use_emit && !eff_db_en));
     const bool m4_hw_ready = (dev->has_bda && S_init.tile_count_bda != 0ULL && S_init.tile_bins_bda != 0ULL &&
                               (pipe->fs_fused_blend_ok || pipe->fs_fused_depth_ok) &&
                               (!eff_stest || (dep_img != nullptr && dep_img->stencil_buf != VK_NULL_HANDLE)));
+    static const bool kBatchBlendPeel = (true);
+    // Wave 3: Route VB-backed indexed 2-triangle blended quads (UI boxes / sprite / decal quads) into MegaBatch
+    // so consecutive sub-screen quads coalesce into one tile-culled Mode-4 batch instead of N fullscreen vsfs_quad launches.
+    const bool subscreen_blend_quad = (kBatchBlendPeel && any_blend && total_tris == 2u && indexed &&
+                                       pipe->vsfs_vb_count > 0u && m4_hw_ready && !is_indirect && !use_emit &&
+                                       lay_batch_ok && !direct_2d && !wave_a2_m4 && !poly_non_fill && topo_code <= 2u &&
+                                       !use_late_z && !occ_active && !eff_no_fs && pipe->fs_comp_pipe != nullptr &&
+                                       !pipe->is_null_fs_stencil && !pipe->logic_op_enable && stencil_batch_ok &&
+                                       !needs_stencil_dfail && !do_xfb && !eff_rast_discard && !scb->cond_render_active &&
+                                       dyn_off_fit && !has_push_desc && ((uint64_t)W * (uint64_t)H >= 512ULL * 512ULL));
+    bool fused_quad_elig = (!subscreen_blend_quad && !is_indirect && !use_emit && !scb->layered_stack_in_draw && !poly_non_fill && !do_xfb &&
+                            topo_code <= 2u && total_tris <= 2u &&
+                            !eff_no_fs && pipe->fs_comp_pipe != nullptr && !pipe->is_null_fs_stencil &&
+                            (fq_no_depth || fq_ro_dtest || fq_1tri_depth || fq_2tri_depth));
+    bool blend_m4_elig = (any_blend && !fused_quad_elig && !direct_2d && !wave_a2_m4 &&
+                          !poly_non_fill && !use_late_z && !occ_active && !eff_no_fs && pipe->fs_comp_pipe != nullptr &&
+                          !pipe->is_null_fs_stencil && (is_indirect || use_emit || gs_bypass_layer || total_tris > 2u || subscreen_blend_quad));
     bool batchable_blend_elig = (kBatchBlendPeel && blend_m4_elig && !use_emit && lay_batch_ok && !pipe->logic_op_enable &&
                                  stencil_batch_ok && !needs_stencil_dfail && !do_xfb && !eff_rast_discard &&
                                  (!pipe->fs_writes_depth || m4_hw_ready) && !scb->cond_render_active &&
@@ -719,7 +728,7 @@ dep_img != nullptr && !eff_db_en && fq_ro_stest_ok &&
     // Universal lossless Tile-SRAM Mode 4 (replaces all truncating peel / stipple / gl_FragDepth paths)
     const bool has_m4_fs = (!eff_no_fs && pipe->fs_comp_pipe != VK_NULL_HANDLE && !pipe->is_null_fs_stencil);
     const bool want_blend_m4 = (disp.allow_blend_peel && !wave_a2_m4 && any_blend && !fused_quad && !poly_non_fill &&
-                                !use_late_z && !occ_active && has_m4_fs && (is_indirect || use_emit || gs_bypass_layer || total_tris > 2u));
+                                !use_late_z && !occ_active && has_m4_fs && (is_indirect || use_emit || gs_bypass_layer || total_tris > 2u || subscreen_blend_quad));
     const bool want_depth_m4 = has_m4_fs && (wave_a2_m4 || (!fused_quad && use_late_z && !poly_non_fill && !want_blend_m4));
     const bool want_stipple_m4 = (eff_line_stipple_en && !want_blend_m4 && !want_depth_m4 && !fused_quad &&
                                   !poly_non_fill && !occ_active && has_m4_fs);
@@ -907,7 +916,41 @@ scb->light_batch.dep_img == dep_img);
             }
         }
     }
-    if (!can_batch && !occ_direct_ok && !(is_light_mark || is_light_shade_cand)) {
+    {
+        SmMeshWaveEligibilityInput mwi{};
+        mwi.use_mesh              = use_mesh;
+        mwi.has_task              = pipe->has_task;
+        mwi.has_bda               = dev->has_bda;
+        mwi.has_mesh_prep         = (dev->rast.mesh_prep_pipe != VK_NULL_HANDLE);
+        mwi.num_slots             = dev->rast.num_slots;
+        mwi.any_col_rt            = any_col_rt;
+        mwi.eff_dwrite            = eff_dwrite;
+        mwi.eff_dtest             = eff_dtest;
+        mwi.eff_stest             = eff_stest;
+        mwi.use_mode4             = use_mode4;
+        mwi.use_mode5_single      = use_mode5_single;
+        mwi.m4_yslice_ok          = false; // evaluated below; mesh_wave requires tx*ty > 16u
+        mwi.m4_direct_ok          = (tx * ty <= 16u);
+        mwi.use_prim_bin          = use_prim_bin;
+        mwi.direct_2d             = direct_2d;
+        mwi.fused_quad            = fused_quad;
+        mwi.occ_active            = occ_active;
+        mwi.pstats_active         = pstats_active;
+        mwi.pgen_active           = pgen_active;
+        mwi.mesh_pgen_active      = mesh_pgen_active;
+        mwi.eff_rast_discard      = eff_rast_discard;
+        mwi.do_xfb                = do_xfb;
+        mwi.layered_stack_in_draw = scb->layered_stack_in_draw;
+        mwi.cond_render_active    = scb->cond_render_active;
+        mwi.wave_a2_m4            = wave_a2_m4;
+        mwi.eff_dbias_float       = eff_dbias_float;
+        mwi.uses_desc_buf         = (pipe->uses_desc_buf || pipe->layout->uses_desc_buf);
+        mwi.fs_sem                = pipe->fs_sem;
+        mesh_wave_elig = (!can_batch && !occ_direct_ok && !(is_light_mark || is_light_shade_cand) &&
+                          (uint64_t)W * (uint64_t)H <= 4096ULL * 4096ULL &&
+                          sm_mesh_wave_draw_eligible(mwi));
+    }
+    if (!can_batch && !occ_direct_ok && !(is_light_mark || is_light_shade_cand) && !mesh_wave_elig) {
         if (g_sm_diag_en) {
             if (scb->batch.active || scb->occ_batch.active || !scb->rp_buckets.empty() || !scb->blend_mats.empty()) g_sm_prof.brk_ext.fetch_add(1, std::memory_order_relaxed);
             if (any_blend) g_sm_prof.nb_blend.fetch_add(1, std::memory_order_relaxed);
@@ -916,11 +959,17 @@ scb->light_batch.dep_img == dep_img);
             else g_sm_prof.nb_other.fetch_add(1, std::memory_order_relaxed);
         }
         sm_flush_draw_batch(scb, false);
+    } else if (mesh_wave_elig) {
+        if (scb->batch.active || scb->occ_batch.active || !scb->rp_buckets.empty() || !scb->blend_mats.empty() || scb->light_batch.active || scb->rp_buckets_deferred) {
+            sm_flush_draw_batch(scb, false);
+        }
     } else if ((is_light_mark || is_light_shade_cand) &&
-               (scb->batch.active || scb->occ_batch.active || !scb->rp_buckets.empty() || !scb->blend_mats.empty())) {
+               (scb->batch.active || scb->occ_batch.active || !scb->rp_buckets.empty() || !scb->blend_mats.empty() || !scb->mesh_wave.empty())) {
         sm_flush_draw_batch(scb, false);
-    } else if (occ_direct_ok && (scb->batch.active || !scb->rp_buckets.empty() || !scb->blend_mats.empty() || scb->light_batch.active)) {
+    } else if (occ_direct_ok && (scb->batch.active || !scb->rp_buckets.empty() || !scb->blend_mats.empty() || scb->light_batch.active || !scb->mesh_wave.empty())) {
         sm_flush_draw_batch(scb, false);
+    } else if (can_batch && !scb->mesh_wave.empty()) {
+        sm_flush_mesh_wave(scb);
     }
     return false;
 }
@@ -932,6 +981,7 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
                           bool indexed, SmBuffer* indirect_buf, VkDeviceSize indirect_offset,
                           SmBuffer* count_buf, VkDeviceSize count_offset, uint32_t draw_idx,
                           const SmMeshDrawArgs* mesh_args) {
+    if (scb && !scb->pending_bda_copies.empty()) sm_flush_pending_bda_copies(scb);
     SmCpuScope _cs_drw(g_sm_cpu_prof.draw_ns, &g_sm_cpu_prof.draw_n);
     // VK_KHR_multiview: fan out draw across all active views in cur_view_mask!
     if (scb->cur_view_mask != 0u) {
@@ -1400,7 +1450,10 @@ void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint
     uint32_t eff_count_w_off = count_buf ? (uint32_t)(count_offset >> 2) : 0xFFFFFFFFu;
     if (!pipe) return;
     if (pipe->bda_write_mode != 0u) {
-        sm_flush_draw_batch(scb);
+        if (!is_mesh_draw || scb->batch.active || scb->occ_batch.active || !scb->rp_buckets.empty() ||
+            !scb->blend_mats.empty() || scb->light_batch.active || scb->rp_buckets_deferred) {
+            sm_flush_draw_batch(scb);
+        }
         if (dev->idx_cache_any_bda_queried.load(std::memory_order_acquire)) {
             dev->bda_write_epoch.fetch_add(1, std::memory_order_release);
         }

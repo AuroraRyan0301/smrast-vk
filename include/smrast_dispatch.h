@@ -90,6 +90,86 @@ SmShaderSemantics sm_analyze_fragment_spirv(const std::vector<uint32_t>& spv);
 SmRasterPathMode sm_get_raster_path_mode();
 
 // Evaluates Correctness-First Dual-Pipeline dispatch policy for a draw call.
+// Pure eligibility predicate for multi-slot concurrent attachmentless atomic-only Mesh Shader waves (SmMeshWave).
+struct SmMeshWaveEligibilityInput {
+    bool use_mesh = false;
+    bool has_task = false;
+    bool has_bda = false;
+    bool has_mesh_prep = false;
+    uint32_t num_slots = 1u;
+    bool any_col_rt = false;
+    bool eff_dwrite = false;
+    bool eff_dtest = false;
+    bool eff_stest = false;
+    bool use_mode4 = false;
+    bool use_mode5_single = false;
+    bool m4_yslice_ok = false;
+    bool m4_direct_ok = false;
+    bool use_prim_bin = false;
+    bool direct_2d = false;
+    bool fused_quad = false;
+    bool occ_active = false;
+    bool pstats_active = false;
+    bool pgen_active = false;
+    bool mesh_pgen_active = false;
+    bool eff_rast_discard = false;
+    bool do_xfb = false;
+    bool layered_stack_in_draw = false;
+    bool cond_render_active = false;
+    bool wave_a2_m4 = false;
+    bool eff_dbias_float = false;
+    bool uses_desc_buf = false;
+    SmShaderSemantics fs_sem{};
+};
+
+// Pure bounds-checked packing helper for GPU-driven indirect striped Mega-Bin.
+// Returns 0xFFFFFFFFu if ineligible; otherwise ((max_t << 8) | stripe_y).
+static inline uint32_t sm_bin_ind_stripe_pack(uint32_t tx, uint32_t ty,
+                                       uint32_t flags, uint32_t flags2,
+                                       uint32_t cap_verts, uint32_t cap_tris,
+                                       uint32_t extra_v_base, uint32_t extra_t_base,
+                                       uint32_t max_tris_cap = 512u) {
+    if ((flags & (65536u | 131072u)) != 0u) return 0xFFFFFFFFu;       // exclude small_coop / fused_quad
+    if ((flags2 & (8u | 33554432u)) != 0u) return 0xFFFFFFFFu;        // exclude user clip_dist / cluster
+    const uint64_t ntiles = (uint64_t)tx * (uint64_t)ty;
+    if (ntiles < 1024ULL) return 0xFFFFFFFFu;
+    uint32_t sy = (uint32_t)((ntiles + 255ULL) / 256ULL);
+    if (sy > 32u) sy = 32u;
+    if (sy <= 1u) return 0xFFFFFFFFu;
+    if ((uint64_t)extra_v_base >= (uint64_t)cap_verts) return 0xFFFFFFFFu;
+    if ((uint64_t)extra_t_base >= (uint64_t)cap_tris) return 0xFFFFFFFFu;
+    const uint64_t max_t_v = ((uint64_t)cap_verts - (uint64_t)extra_v_base) / 32ULL;
+    const uint64_t max_t_t = ((uint64_t)cap_tris  - (uint64_t)extra_t_base) / 16ULL;
+    uint64_t max_t = (max_t_v < max_t_t) ? max_t_v : max_t_t;
+    if ((flags2 & 8192u) != 0u) {
+        if ((uint64_t)extra_t_base >= 0x00FFFFFFULL) return 0xFFFFFFFFu;
+        const uint64_t max_t_mp = (0x00FFFFFFULL - (uint64_t)extra_t_base) / 16ULL;
+        if (max_t_mp < max_t) max_t = max_t_mp;
+    }
+    const uint64_t hard_cap = (max_tris_cap < 4096u) ? (uint64_t)max_tris_cap : 4096ULL;
+    if (max_t > hard_cap) max_t = hard_cap;
+    if (max_t == 0ULL) return 0xFFFFFFFFu;
+    return (((uint32_t)max_t) << 8u) | (sy & 0xFFu);
+}
+
+static inline bool sm_mesh_wave_draw_eligible(const SmMeshWaveEligibilityInput& in) {
+    if (!in.use_mesh || in.has_task || !in.has_bda || !in.has_mesh_prep || in.num_slots < 2u)
+        return false;
+    if (in.any_col_rt || in.eff_dwrite || in.eff_dtest || in.eff_stest)
+        return false;
+    if (!in.fs_sem.has_atomic_ops || in.fs_sem.has_storage_buffer_write ||
+        in.fs_sem.has_storage_image_write || in.fs_sem.has_fragment_interlock)
+        return false;
+    if (!in.use_mode4 || in.use_mode5_single || in.m4_yslice_ok || in.m4_direct_ok ||
+        in.use_prim_bin || in.direct_2d || in.fused_quad)
+        return false;
+    if (in.occ_active || in.pstats_active || in.pgen_active || in.mesh_pgen_active ||
+        in.eff_rast_discard || in.do_xfb || in.layered_stack_in_draw ||
+        in.cond_render_active || in.wave_a2_m4 || in.eff_dbias_float || in.uses_desc_buf)
+        return false;
+    return true;
+}
+
 static inline SmDispatchDecision sm_evaluate_draw_dispatch_fast(const SmDrawDispatchInput& in,
                                                                 SmRasterPathMode mode) {
     SmDispatchDecision d{};

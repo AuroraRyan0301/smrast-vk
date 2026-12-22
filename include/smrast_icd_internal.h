@@ -522,6 +522,8 @@ void sm_flush_light_batch(SmCommandBuffer* scb);
 // Restored internal cross-TU prototypes
 void sm_release_pipeline_layout(SmDevice* dev, SmPipelineLayout* pl);
 void sm_flush_draw_batch(SmCommandBuffer* scb, bool rotate_slot = true);
+void sm_flush_mesh_wave(SmCommandBuffer* scb);
+void sm_flush_pending_bda_copies(SmCommandBuffer* scb);
 void sm_execute_draw_core(SmCommandBuffer* scb, uint32_t vert_or_idx_count, uint32_t instance_count,
                           uint32_t first_vert_or_idx, int32_t vertex_offset, uint32_t first_instance,
                           bool indexed, SmBuffer* indirect_buf, VkDeviceSize indirect_offset,

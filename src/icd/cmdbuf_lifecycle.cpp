@@ -204,6 +204,8 @@ void SmCommandBuffer::reset_recording_state() {
         deferred_rp_col_sync[i] = false; deferred_rp_col_wrote[i] = false;
     }
     wave_rt_jobs.clear();
+    mesh_wave.clear();
+    pending_bda_copies.clear();
     wave_ring_writes.clear();
     wave_busy_slot_mask = 0u;
     wave_next_slot = 1u;
@@ -635,7 +637,7 @@ void sm_wave_flush_for_ds(SmCommandBuffer* scb, uint32_t set_mask, const VkDescr
 void sm_advance_rast_slot(SmCommandBuffer* scb) {
     if (!scb || scb->dev->rast.num_slots <= 1u) return;
     if (sm_wave_cwd_enabled(scb->dev, scb)) return; // Wave engine allocates per-job slots explicitly!
-    if (scb->batch.active || scb->occ_batch.active || scb->light_batch.active || !scb->blend_mats.empty()) return;
+    if (scb->batch.active || scb->occ_batch.active || scb->light_batch.active || !scb->blend_mats.empty() || !scb->mesh_wave.empty()) return;
     for (const auto& bk : scb->rp_buckets) if (bk.active) return;
     scb->cur_rast_slot = scb->dev->rast.slot_cursor.fetch_add(1, std::memory_order_relaxed) % scb->dev->rast.num_slots;
 }

@@ -322,6 +322,31 @@ bool sm_try_glsl_bda_copy_batch(SmCommandBuffer* scb,
     return true;
 }
 
+bool sm_try_glsl_bda_copy_batch_abs(SmCommandBuffer* scb,
+                                    const VkBufferCopy* abs_regions,
+                                    uint32_t count) {
+    static_assert(sizeof(VkBufferCopy) == 24u && offsetof(VkBufferCopy, srcOffset) == 0u &&
+                  offsetof(VkBufferCopy, dstOffset) == 8u && offsetof(VkBufferCopy, size) == 16u,
+                  "VkBufferCopy layout must match smrast_bda_copy.comp (24 bytes)");
+    auto* dev = scb->dev;
+    auto& R = dev->rast;
+#ifdef VK_EXT_descriptor_buffer
+    if (scb->db_bound_count > 0u || scb->comp_db_set_mask != 0u || scb->comp_db_embedded_mask != 0u) return false;
+#endif
+    if (!dev->has_bda || R.bda_copy_pipe == VK_NULL_HANDLE || R.bda_copy_pl == VK_NULL_HANDLE ||
+        !R.copy_desc_ptr || R.copy_desc_bda == 0ULL) return false;
+    if (!abs_regions || count == 0u || count > (SmRasterEngine::MAX_COPY_DESCS >> 2u)) return false;
+    const uint32_t base = sm_ring_alloc_range(dev, R.copy_desc_ring, count);
+    memcpy(R.copy_desc_ptr + base, abs_regions, (size_t)count * sizeof(VkBufferCopy));
+    const uint64_t desc_bda = R.copy_desc_bda + (uint64_t)base * sizeof(VkBufferCopy);
+    const uint32_t grid = (count + 7u) >> 3u;
+    SmBdaCopyPC pc = { 0ULL, 0ULL, desc_bda, count, 0u };
+    dev->fn.CmdBindPipeline(scb->real_cb, VK_PIPELINE_BIND_POINT_COMPUTE, R.bda_copy_pipe);
+    dev->fn.CmdPushConstants(scb->real_cb, R.bda_copy_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), &pc);
+    dev->fn.CmdDispatch(scb->real_cb, grid, 1u, 1u);
+    return true;
+}
+
 void sm_begin_pass_clear_mrt(SmCommandBuffer* scb, SmImage* col_imgs[SM_MAX_MRT], SmImage* dep_img,
                                     uint32_t W, uint32_t H, uint32_t clear_mask,
                                     const uint32_t clear_words[SM_MAX_MRT][4], float clear_depth, uint32_t clear_stencil,
@@ -406,7 +431,7 @@ void sm_begin_pass_clear_mrt(SmCommandBuffer* scb, SmImage* col_imgs[SM_MAX_MRT]
     if (can_dma_clear || can_tma_fast) {
         for (uint32_t i = 0; i < SM_MAX_MRT; ++i) {
             if (!(clear_mask & (1u << i)) || !col_imgs[i]) continue;
-            if (col_imgs[i]->has_mem_alias_overlap) clr_rg_ok = false;
+            if (!sm_img_rg_alias_trackable(col_imgs[i])) clr_rg_ok = false;
             else if (clr_rg_cnt < 10u) { clr_rg_imgs[clr_rg_cnt] = col_imgs[i]; clr_rg_mips[clr_rg_cnt] = 0xFFFFu; clr_rg_lays[clr_rg_cnt] = 0xFFFFu; clr_rg_cnt++; }
             uint32_t bc = sm_format_bpp_code(col_imgs[i]->format);
             if (bc == 1u && clear_words[i][0] != clear_words[i][1]) { can_dma_clear = false; }
@@ -418,7 +443,7 @@ void sm_begin_pass_clear_mrt(SmCommandBuffer* scb, SmImage* col_imgs[SM_MAX_MRT]
             }
         }
         if ((clear_mask & (256u | 1024u)) && dep_img) {
-            if (dep_img->has_mem_alias_overlap) clr_rg_ok = false;
+            if (!sm_img_rg_alias_trackable(dep_img)) clr_rg_ok = false;
             else if (clr_rg_cnt < 10u) { clr_rg_imgs[clr_rg_cnt] = dep_img; clr_rg_mips[clr_rg_cnt] = 0xFFFFu; clr_rg_lays[clr_rg_cnt] = 0xFFFFu; clr_rg_cnt++; }
         }
     }
@@ -429,7 +454,7 @@ void sm_begin_pass_clear_mrt(SmCommandBuffer* scb, SmImage* col_imgs[SM_MAX_MRT]
         bool need_clr_bar = (kNoRgBarElideClr || !clr_rg_ok || clr_xfer_haz || scb->barriers.comp_img_unknown);
         if (!need_clr_bar && scb->barriers.comp_for(smrast::icd::kStageCompute)) {
             for (uint32_t c = 0u; c < clr_rg_cnt && !need_clr_bar; ++c)
-                need_clr_bar = scb->barriers.has_comp_img_conflict(clr_rg_imgs[c], 0u, 0xFFFFu, 0u, 0xFFFFu, true);
+                { auto _cm = sm_img_mem_span(clr_rg_imgs[c]); need_clr_bar = scb->barriers.has_comp_img_conflict(clr_rg_imgs[c], 0u, 0xFFFFu, 0u, 0xFFFFu, true, &_cm); }
         }
         if (need_clr_bar) emit_compute_ready_barrier(scb);
         if (sm_hopper_try_clear(scb, col_imgs, dep_img, W, H, clear_mask, clear_words, clear_depth, clear_stencil, is_partial, clear_rect) ||

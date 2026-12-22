@@ -258,6 +258,11 @@ bool DrawCoreCtx::prepare_ubos() {
         }
     }
     if (is_light_mark || is_light_shade_cand || occ_direct_ok) rslot = 0u;
+    if (mesh_wave_elig) {
+        if (!scb->wave_rt_jobs.empty()) sm_wave_flush_all(scb, 3u);
+        if (scb->mesh_wave.size() >= dev->rast.num_slots) sm_flush_mesh_wave(scb);
+        rslot = (uint32_t)scb->mesh_wave.size();
+    }
     bool emit_low_vram = false;
     if (use_emit && dev->pd) {
         uint64_t dev_vram = 0;
@@ -276,15 +281,22 @@ bool DrawCoreCtx::prepare_ubos() {
         : req_v_raw;
     uint32_t req_t = is_indirect ? ((rslot > 0u) ? 1000000u : SM_MAX_TRIS_PER_DRAW) : (total_tris * (use_prim_bin ? (poly_non_fill ? 6u : 2u) : 1u) + 390000u);
     if (use_emit) {
-        req_t = std::max(req_t, emit_low_vram ? 1048576u : SM_MAX_TRIS_PER_DRAW);
+        if (use_mesh && rslot > 0u) {
+            req_v = std::max(req_v, 2000000u);
+            req_t = std::max(req_t, 1000000u);
+        } else {
+            req_t = std::max(req_t, emit_low_vram ? 1048576u : SM_MAX_TRIS_PER_DRAW);
+        }
     }
     {
         auto& S_pre = dev->rast.slot(rslot);
         bool grow_vis  = (S_pre.vis_buf != VK_NULL_HANDLE && (W > S_pre.cur_w || H > S_pre.cur_h));
         bool grow_geom = (S_pre.clip_vert_buf != VK_NULL_HANDLE && (req_v > S_pre.cap_verts || req_t > S_pre.cap_tris));
         if (grow_vis || grow_geom) {
-            if (scb->batch.active || scb->occ_batch.active || !scb->rp_buckets.empty() || !scb->blend_mats.empty() || scb->light_batch.active)
+            if (scb->batch.active || scb->occ_batch.active || !scb->rp_buckets.empty() || !scb->blend_mats.empty() || scb->light_batch.active || !scb->mesh_wave.empty()) {
                 sm_flush_draw_batch(scb, false);
+                if (mesh_wave_elig) rslot = (uint32_t)scb->mesh_wave.size();
+            }
             if ((scb->wave_busy_slot_mask & (1u << rslot)) != 0u)
                 sm_wave_flush_all(scb, 3u);
             if (wave_on && reorder_ok_pre && !use_emit && !do_xfb && !scb->cond_render_active) {
@@ -306,7 +318,7 @@ bool DrawCoreCtx::prepare_ubos() {
         scb->last_vs_ds = VK_NULL_HANDLE;
     }
     const uint32_t need_gs_verts = emit_low_vram ? 1500000u : 2500000u;
-    if (use_emit && (dev->rast.cap_gs_verts < need_gs_verts || dev->rast.gs_vert_buf == VK_NULL_HANDLE)) {
+    if (use_emit && !use_mesh && (dev->rast.cap_gs_verts < need_gs_verts || dev->rast.gs_vert_buf == VK_NULL_HANDLE)) {
         if (!sm_ensure_gs_capacity(dev, need_gs_verts)) {
             if (need_gs_verts > 1500000u) (void)sm_ensure_gs_capacity(dev, 1500000u);
             if (dev->rast.cap_gs_verts < 1500000u) {
@@ -353,7 +365,13 @@ bool DrawCoreCtx::prepare_ubos() {
     const uint32_t eff_clip_cap_verts = (clip_buf_stride > SM_VERT_STRIDE_VEC4)
         ? (uint32_t)std::min<uint64_t>((uint64_t)S.cap_verts * SM_VERT_STRIDE_VEC4 / clip_buf_stride, 0x800000ULL)
         : S.cap_verts;
-    extra_v_base = (eff_clip_cap_verts > 1000000u) ? (eff_clip_cap_verts - 900000u) : (eff_clip_cap_verts * 3u / 4u);
+    if (use_mesh) {
+        const uint64_t mv_vec4s = (uint64_t)S.cap_verts * (uint64_t)SM_VERT_STRIDE_VEC4;
+        const uint32_t eff_mv_cap = (uint32_t)std::min<uint64_t>(mv_vec4s / std::max(1u, eff_vstride), 0x800000ULL);
+        extra_v_base = (eff_mv_cap > 1000000u) ? (eff_mv_cap - 900000u) : (eff_mv_cap / 4u);
+    } else {
+        extra_v_base = (eff_clip_cap_verts > 1000000u) ? (eff_clip_cap_verts - 900000u) : (eff_clip_cap_verts * 3u / 4u);
+    }
     extra_t_base = (S.cap_tris  > 500000u)  ? (S.cap_tris  - 390000u) : (S.cap_tris  * 3u / 4u);
 
     auto alloc_draw_slot = [&]() -> uint32_t {
@@ -488,7 +506,7 @@ bool DrawCoreCtx::prepare_ubos() {
     gs_extra_v_base = (eff_gs_cap_verts > 1000000u) ? (eff_gs_cap_verts - 900000u) : (eff_gs_cap_verts / 4u);
     tes_vpp = (pipe->tes_out_topo == 5u) ? 1u : ((pipe->tes_out_topo == 3u) ? 2u : 3u);
     tes_max_out_prims = std::min(extra_t_base, gs_extra_v_base / tes_vpp);
-    gs_max_out_prims = use_tess_gs ? std::min(extra_t_base, extra_v_base / gs_verts_per_prim)
+    gs_max_out_prims = (use_tess_gs || use_mesh) ? std::min(extra_t_base, extra_v_base / gs_verts_per_prim)
 : std::min(extra_t_base, gs_extra_v_base / gs_verts_per_prim);
     if (use_tess) {
         uint32_t icp = std::max(1u, pipe->patch_control_points);
