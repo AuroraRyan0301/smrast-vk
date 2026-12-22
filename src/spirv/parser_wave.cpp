@@ -785,17 +785,28 @@ bool sm_lower_wave_a4_spirv(std::vector<uint32_t>& spv, uint32_t lower_mask) {
 }
 
 bool sm_spirv_vs_fused_quad_safe(const std::vector<uint32_t>& spv) {
-    if (spv.size() < 5u || spv.size() > 2048u || spv[0] != SM_SPIRV_MAGIC) return false;
+    if (spv.size() < 5u || spv.size() > 6144u || spv[0] != SM_SPIRV_MAGIC) return false;
     // Full interprocedural side-effect analysis (SSBO/BDA/image writes, atomics): NEVER duplicate side effects per tile!
     if (sm_analyze_fragment_spirv(spv).has_side_effects()) return false;
+    uint32_t img_fetch_ops = 0u;
     size_t p = 5u;
     while (p < spv.size()) {
         uint32_t wc = spv[p] >> 16;
         uint32_t op = spv[p] & 0xFFFFu;
         if (wc == 0u || p + wc > spv.size()) return false;
-        // Reject texture/image reads in VS so we never multiply VS texture samples across screen tiles
-        if ((op >= sm_spv::OpImageSampleImplicitLod && op <= sm_spv::OpImageWrite) ||
-            (op >= sm_spv::OpImageSparseSampleImplicitLod && op <= sm_spv::OpImageSparseRead)) return false;
+        // Allow small numbers of unfiltered read-only texel/buffer fetches (OpImageFetch) and metadata queries
+        // (e.g. VKD3D SRV Buffer<T> constant/instance fetches in 3-6 vert quad VS), while rejecting filtered
+        // texture sampling (OpImageSample*), storage image reads/writes, and sparse ops.
+        if (op == sm_spv::OpImageFetch) {
+            if (++img_fetch_ops > 8u) return false;
+        } else if (op == sm_spv::OpImageQuerySizeLod || op == sm_spv::OpImageQuerySize ||
+                   op == sm_spv::OpImageQuerySamples || op == 106u /* OpImageQueryLevels */ ||
+                   op == sm_spv::OpImage) {
+            // Cheap metadata/handle extraction only
+        } else if ((op >= sm_spv::OpImageSampleImplicitLod && op <= sm_spv::OpImageWrite) ||
+                   (op >= sm_spv::OpImageSparseSampleImplicitLod && op <= sm_spv::OpImageSparseRead)) {
+            return false;
+        }
         p += wc;
     }
     return true;

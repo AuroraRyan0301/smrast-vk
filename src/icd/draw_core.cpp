@@ -656,7 +656,7 @@ dep_img != nullptr && !eff_db_en && fq_ro_stest_ok &&
     bool vsfs_quad_elig = (!kNoVsFsQuadFuse && eff_vstride <= SM_MAX_VERT_STRIDE_VEC4 && dev->has_bda && fused_quad && !occ_active && !use_emit && instance_count == 1u &&
                            scb->split_base_inst_delta == 0u &&
                            vert_or_idx_count <= 6u && !(indexed && eff_prim_restart) && !pipe->vs_writes_point_size &&
-                           !pipe->vs_writes_clip_dist && !pipe->vs_writes_cull_dist &&
+                           (!pipe->vs_writes_clip_dist || (pipe->vs_clip_count >= 1u && pipe->vs_clip_count <= 8u)) && !pipe->vs_writes_cull_dist &&
                            !eff_dbias_active && !wave_a1_no_fast && !(topo_code == 2u && eff_prim_restart) &&
                            !pipe->fs_sem.has_side_effects() &&
                            (!indexed || (scb->idx_buf != nullptr && scb->idx_buf->bda_addr != 0ULL)) &&
@@ -705,7 +705,7 @@ dep_img != nullptr && !eff_db_en && fq_ro_stest_ok &&
     if (fq_2tri_depth && !vsfs_quad_fused) fused_quad = false;
     uint32_t q_rej_mask = 0u;
     if (fused_quad && !vsfs_quad_fused) {
-        if (pipe->vs_writes_clip_dist || pipe->vs_writes_cull_dist) q_rej_mask |= 1u;
+        if ((pipe->vs_writes_clip_dist && (pipe->vs_clip_count == 0u || pipe->vs_clip_count > 8u)) || pipe->vs_writes_cull_dist) q_rej_mask |= 1u;
         if (eff_dbias_active) q_rej_mask |= 2u;
         if (!pipe->depth_clip && !fq_no_depth) q_rej_mask |= 4u;
         if (indexed) q_rej_mask |= 8u;
