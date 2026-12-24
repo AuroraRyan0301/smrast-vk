@@ -132,19 +132,46 @@ struct FrameEpochWatermark {
 };
 
 enum class UabWaitKind : uint8_t {
-    NoWait = 0,        // Slot never written (g == 0): no prior frame could validly access it
-    FrameMinus2 = 1, // Slot written in F-2, F-3+, or init: wait only for F-2 (matches 2-in-flight swapchain)
-    PrevFrame = 2,   // Slot written in F-1: wait for F-1
-    CurFrame = 3,    // Slot written in F (or out-of-range): full wait on current DsBindEpoch
+    NoWait = 0,        // Slot never written (g == 0) or already authored for an unbound consumer epoch
+    FrameMinus2 = 1,   // Slot written in C-2, C-3+, or init: retire consumer epoch C-2 (2-in-flight swapchain)
+    PrevFrame = 2,     // Slot written in C-1 when C == F: wait for F-1 on DsBindEpoch
+    CurFrame = 3,      // Slot written in active consumer epoch (or C-1 when C == F+1, or out-of-range): wait on CurFrame
 };
 
-inline UabWaitKind classify_uab_slot_write_hazard(uint32_t max_prev_gen, uint32_t cur_gen,
-                                                  bool out_of_range) noexcept {
+// Consumer frame epoch for a UAB descriptor write during replay_frame_seq (F).
+// Writes before/between submits of frame F author descriptors consumed by F.
+// Writes strictly after the final CB submit of frame F cannot be read by F; they author
+// descriptors for the next frame (F + 1), e.g. DX12/vkd3d engines that begin frame F+1
+// CPU descriptor updates before vkQueuePresentKHR(F).
+inline uint64_t uab_write_consumer_epoch(uint64_t replay_frame_seq, bool post_final_submit) noexcept {
+    return post_final_submit ? (replay_frame_seq + 1ull) : replay_frame_seq;
+}
+
+// Target frame-epoch watermark to retire for a FrameMinus2 UAB hazard (consumer_epoch - 2).
+// Pre/mid-frame (consumer F): retire F - 2. Post-final-submit (consumer F + 1): retire F - 1.
+inline uint64_t uab_watermark_target_frame(uint64_t replay_frame_seq, bool post_final_submit) noexcept {
+    const uint64_t consumer_epoch = uab_write_consumer_epoch(replay_frame_seq, post_final_submit);
+    return (consumer_epoch >= 3ull) ? (consumer_epoch - 2ull) : 0ull;
+}
+
+inline UabWaitKind classify_uab_slot_write_hazard(uint32_t max_prev_gen, uint32_t cur_consumer_gen,
+                                                  bool out_of_range,
+                                                  bool post_final_submit = false,
+                                                  bool ds_bound_this_frame = true) noexcept {
     if (out_of_range) return UabWaitKind::CurFrame;
     if (max_prev_gen == 0u) return UabWaitKind::NoWait;
-    if (cur_gen <= 1u) return UabWaitKind::CurFrame;
-    if (max_prev_gen == cur_gen) return UabWaitKind::CurFrame;
-    if (max_prev_gen + 1u == cur_gen) return UabWaitKind::PrevFrame;
+    if (cur_consumer_gen <= 1u) return UabWaitKind::CurFrame;
+    if (max_prev_gen > cur_consumer_gen) return UabWaitKind::CurFrame;
+    if (max_prev_gen == cur_consumer_gen) {
+        // If consumer C has not bound this descriptor set yet (post-final-submit authoring F+1,
+        // or pre-first-bind of frame F), the earlier write for C already retired prior consumers.
+        return (post_final_submit || !ds_bound_this_frame) ? UabWaitKind::NoWait : UabWaitKind::CurFrame;
+    }
+    if (max_prev_gen + 1u == cur_consumer_gen) {
+        // Slot was authored for consumer (C - 1). When post_final_submit is true (C = F + 1),
+        // consumer (C - 1) is the current frame F in st.mq_lane_val (CurFrame), not prev_mq_lane_val.
+        return post_final_submit ? UabWaitKind::CurFrame : UabWaitKind::PrevFrame;
+    }
     return UabWaitKind::FrameMinus2;
 }
 

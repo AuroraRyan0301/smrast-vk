@@ -285,6 +285,7 @@ struct VkReplayEngine : public smrast::replay::VkDeviceCtx {
     uint16_t cur_frame_safe_depth = 1u;
     uint64_t replay_frame_seq = 1ull;
     bool cur_exec_is_init = true;
+    size_t cur_frame_last_submit_off = 0u;
     bool pending_lazy_retire = false;
     std::unordered_map<uint64_t, VkBuffer> mem_alias_bufs;
     std::unordered_map<uint64_t, VkDeviceSize> mem_alias_sizes;

@@ -47,6 +47,7 @@ void VkReplayEngine::flush_uncommitted_v2_submits() {
 
 bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const ZstdDec& zstd, const std::string& render_out, uint64_t fid, size_t& rendered_cnt, uint64_t dump_from, const std::unordered_set<uint64_t>* dump_set, double* out_dump_ms) {
     cur_exec_is_init = (fid == 0ull);
+    cur_frame_last_submit_off = 0u;
     cur_pool_dir = pool_dir;
     cur_zstd = &zstd;
     if (warmup_metadata_only) {
@@ -79,6 +80,13 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
         }
         return c.ok;
     }
+    if (!cur_exec_is_init) {
+        if (cur_prefetched && cur_prefetched->valid && cur_prefetched->data() == c.p && cur_prefetched->size() == c.len) {
+            cur_frame_last_submit_off = cur_prefetched->last_submit_off;
+        } else {
+            cur_frame_last_submit_off = scan_stream_last_submit_off(c.p, c.len, c.off);
+        }
+    }
     while (c.ok && c.off < c.len && !device_lost) {
         uint8_t op = c.u8();
         note_post_init_op(op);
@@ -105,6 +113,7 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 return false;
         }
     }
+    cur_frame_last_submit_off = 0u;
     // R3-01: In strict mode, any SUBMIT_MQ_V2 lacking a paired SUBMIT_COMMIT is a protocol violation -> fail closed!
     if (!pending_v2_commits.empty()) {
         std::vector<uint64_t> stale_ids;

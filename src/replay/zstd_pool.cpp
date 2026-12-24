@@ -364,7 +364,9 @@ std::shared_ptr<const std::vector<uint8_t>> SharedBlobCache::get_or_load(const s
     return res;
 }
 
-void scan_stream_pool_refs(const uint8_t* data, size_t len, size_t start_off, std::vector<PrefetchRef>& out) {
+static void scan_stream_pool_refs_impl(const uint8_t* data, size_t len, size_t start_off,
+                                       std::vector<PrefetchRef>* out, size_t* out_last_submit_off) {
+    if (out_last_submit_off) *out_last_submit_off = 0u;
     if (len <= start_off) return;
     smrast::trace::CheckedCursor c{data, len, start_off, true};
     auto skip_stage_extras = [&]() {
@@ -488,14 +490,14 @@ void scan_stream_pool_refs(const uint8_t* data, size_t len, size_t start_off, st
             case SMCL_OP_COPY_DS: { uint32_t cc = c.u32(); c.skip_array(cc, 36u); break; }
             case SMCL_OP_POOL_BLOB_REF: {
                 c.skip(24); uint64_t h0 = c.u64(), h1 = c.u64();
-                if (c.ok) out.push_back({h0, h1, "mem"});
+                if (c.ok) if (out) out->push_back({h0, h1, "mem"});
                 break;
             }
             case SMCL_OP_POOL_CHUNKS_REF: {
                 c.skip(16); uint32_t ccnt = c.u32();
                 for (uint32_t ci = 0; ci < ccnt && c.ok; ++ci) {
                     (void)c.u32(); uint64_t h0 = c.u64(), h1 = c.u64();
-                    if (c.ok) out.push_back({h0, h1, "chk"});
+                    if (c.ok) if (out) out->push_back({h0, h1, "chk"});
                 }
                 break;
             }
@@ -529,15 +531,23 @@ void scan_stream_pool_refs(const uint8_t* data, size_t len, size_t start_off, st
             }
             case SMCL_OP_RT_GROUP_HANDLES: { c.skip(12); uint32_t gc = c.u32(), hsz = c.u32(); c.skip_array(gc, hsz); break; }
             case SMCL_OP_CREATE_MICROMAP: c.skip(48); break;
+            case SMCL_OP_SUBMIT_CB_INLINE: {
+                uint32_t rlen = c.u32(); c.skip(rlen);
+                if (c.ok && out_last_submit_off) *out_last_submit_off = c.off;
+                break;
+            }
             case SMCL_OP_SUBMIT_CB_POOL: {
                 uint64_t h0 = c.u64(), h1 = c.u64(); (void)c.u32();
-                if (c.ok) out.push_back({h0, h1, "cb"});
+                if (c.ok) {
+                    if (out) out->push_back({h0, h1, "cb"});
+                    if (out_last_submit_off) *out_last_submit_off = c.off;
+                }
                 break;
             }
             case SMCL_OP_CREATE_SEMAPHORE: c.skip(17); break;
             case SMCL_OP_HOST_SIGNAL_SEM: c.skip(16); break;
             case SMCL_OP_REGISTER_QUEUE: c.skip(25); break;
-            case SMCL_OP_SUBMIT_COMMIT: c.skip(12); break;
+            case SMCL_OP_SUBMIT_COMMIT: c.skip(12); if (c.ok && out_last_submit_off) *out_last_submit_off = c.off; break;
             case SMCL_OP_HOST_WAIT_SYNC: c.skip(21); break;
             case SMCL_OP_ACQUIRE_SYNC: c.skip(32); break;
             case SMCL_OP_PRESENT_SYNC: { c.skip(24); uint32_t wc = c.u32(); c.skip_array(wc, 8u); break; }
@@ -547,9 +557,10 @@ void scan_stream_pool_refs(const uint8_t* data, size_t len, size_t start_off, st
                 uint32_t cc = c.u32();
                 for (uint32_t i = 0; i < cc && c.ok; ++i) {
                     uint64_t h0 = c.u64(), h1 = c.u64(); (void)c.u32();
-                    if (c.ok) out.push_back({h0, h1, "cb"});
+                    if (c.ok) if (out) out->push_back({h0, h1, "cb"});
                 }
                 uint32_t sc = c.u32(); c.skip_array(sc, 24u);
+                if (c.ok && out_last_submit_off) *out_last_submit_off = c.off;
                 break;
             }
             case SMCL_OP_SUBMIT_MQ_V2: {
@@ -558,9 +569,10 @@ void scan_stream_pool_refs(const uint8_t* data, size_t len, size_t start_off, st
                 uint32_t cc = c.u32();
                 for (uint32_t i = 0; i < cc && c.ok; ++i) {
                     uint64_t h0 = c.u64(), h1 = c.u64(); (void)c.u32();
-                    if (c.ok) out.push_back({h0, h1, "cb"});
+                    if (c.ok) if (out) out->push_back({h0, h1, "cb"});
                 }
                 uint32_t sc = c.u32(); c.skip_array(sc, 25u);
+                if (c.ok && out_last_submit_off) *out_last_submit_off = c.off;
                 break;
             }
             case SMCL_OP_BIND_SPARSE_MQ: {
@@ -760,6 +772,7 @@ bool skip_smcl_op_payload(uint8_t op, const uint8_t* data, size_t len, size_t& o
         case SMCL_OP_CREATE_MICROMAP: c.skip(48); break;
         case SMCL_OP_CREATE_SEMAPHORE: c.skip(17); break;
         case SMCL_OP_HOST_SIGNAL_SEM: c.skip(16); break;
+        case SMCL_OP_SUBMIT_CB_INLINE: { uint32_t rlen = c.u32(); c.skip(rlen); break; }
         case SMCL_OP_SUBMIT_CB_POOL: c.skip(20); break;
         case SMCL_OP_REGISTER_QUEUE: c.skip(25); break;
         case SMCL_OP_SUBMIT_COMMIT: c.skip(12); break;
@@ -820,8 +833,20 @@ bool skip_smcl_op_payload(uint8_t op, const uint8_t* data, size_t len, size_t& o
     return c.ok;
 }
 
-void scan_frame_pool_refs(const uint8_t* data, size_t len, std::vector<PrefetchRef>& out) {
-    scan_stream_pool_refs(data, len, 28u, out);
+void scan_stream_pool_refs(const uint8_t* data, size_t len, size_t start_off, std::vector<PrefetchRef>& out,
+                           size_t* out_last_submit_off) {
+    scan_stream_pool_refs_impl(data, len, start_off, &out, out_last_submit_off);
+}
+
+void scan_frame_pool_refs(const uint8_t* data, size_t len, std::vector<PrefetchRef>& out,
+                          size_t* out_last_submit_off) {
+    scan_stream_pool_refs_impl(data, len, 28u, &out, out_last_submit_off);
+}
+
+size_t scan_stream_last_submit_off(const uint8_t* data, size_t len, size_t start_off) {
+    size_t last_off = 0u;
+    scan_stream_pool_refs_impl(data, len, start_off, nullptr, &last_off);
+    return last_off;
 }
 
 void scan_cb_blob_bind_pipes(const uint8_t* data, size_t len, std::vector<uint64_t>& out) {
@@ -878,7 +903,7 @@ void FramePrefetcher::worker_loop() {
         if (zstd.read_file(dir + "/" + files[idx], pf->pkt) && pf->pkt.size() >= 28) {
             pf->valid = true;
             std::vector<PrefetchRef> refs;
-            scan_frame_pool_refs(pf->pkt.data(), pf->pkt.size(), refs);
+            scan_frame_pool_refs(pf->pkt.data(), pf->pkt.size(), refs, &pf->last_submit_off);
             pf->blobs.reserve(refs.size());
             for (const auto& r : refs) {
                 uint64_t ck = pool_cache_key(r.h0, r.h1);
@@ -958,7 +983,7 @@ void GopPrefetcher::worker_loop() {
                         pf->pkt_len = e.raw_len;
                         pf->valid = true;
                         refs.clear();
-                        scan_frame_pool_refs(pf->data(), pf->size(), refs);
+                        scan_frame_pool_refs(pf->data(), pf->size(), refs, &pf->last_submit_off);
                         pf->blobs.reserve(refs.size());
                         for (const auto& r : refs) {
                             uint64_t ck = pool_cache_key(r.h0, r.h1);
