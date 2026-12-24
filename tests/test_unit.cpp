@@ -8134,6 +8134,126 @@ TEST_CASE("uab_slot_write_hazard_frame_epoch_classification") {
     CHECK(plan3.req_mq_lane_val[0] == 480ull);
 }
 
+TEST_CASE("uab_post_final_submit_consumer_epoch_watermark_and_scan") {
+    using namespace smrast::replay;
+
+    // 1. Consumer-epoch & 2-in-flight watermark target calculation:
+    //    - Pre/mid-frame writes author descriptors for frame F -> retire F - 2.
+    //    - Post-final-submit writes (e.g. DX12/vkd3d frame F+1 updates before Present(F))
+    //      author descriptors for consumer F + 1 -> retire (F + 1) - 2 = F - 1.
+    CHECK(uab_write_consumer_epoch(1ull, false) == 1ull);
+    CHECK(uab_write_consumer_epoch(1ull, true)  == 2ull);
+    CHECK(uab_write_consumer_epoch(16934ull, false) == 16934ull);
+    CHECK(uab_write_consumer_epoch(16934ull, true)  == 16935ull);
+
+    CHECK(uab_watermark_target_frame(1ull, false) == 0ull);
+    CHECK(uab_watermark_target_frame(2ull, false) == 0ull);
+    CHECK(uab_watermark_target_frame(3ull, false) == 1ull);
+    CHECK(uab_watermark_target_frame(16934ull, false) == 16932ull);
+
+    CHECK(uab_watermark_target_frame(1ull, true) == 0ull);
+    CHECK(uab_watermark_target_frame(2ull, true) == 1ull);
+    CHECK(uab_watermark_target_frame(16934ull, true) == 16933ull);
+
+    // 2. Repro exact post-final-submit UAB+UWP hazard (Hitman 3 fseq=16934):
+    //    Slot last authored at end of frame 16930 (consumer epoch 16931) is still read by
+    //    frame 16933 (l0=139017..139020). At end of frame 16934 (after frame 16934's submits),
+    //    the engine overwrites that slot for frame 16935 (consumer epoch 16935).
+    //    It MUST wait on frame_watermarks[16933] (139020), NOT frame_watermarks[16932] (139011)!
+    const uint64_t fseq = 16934ull;
+    const uint32_t c_post = static_cast<uint32_t>(uab_write_consumer_epoch(fseq, /*post_final_submit=*/true));
+    CHECK(c_post == 16935u);
+    CHECK(classify_uab_slot_write_hazard(/*max_prev_gen=*/16931u, c_post, false, true, true) == UabWaitKind::FrameMinus2);
+    CHECK(classify_uab_slot_write_hazard(/*max_prev_gen=*/16933u, c_post, false, true, true) == UabWaitKind::FrameMinus2);
+    CHECK(classify_uab_slot_write_hazard(/*max_prev_gen=*/1u,     c_post, false, true, true) == UabWaitKind::FrameMinus2);
+    const uint64_t target_wm = uab_watermark_target_frame(fseq, /*post_final_submit=*/true);
+    CHECK(target_wm == 16933ull);
+
+    FrameEpochWatermark wms[16]{};
+    wms[16932ull & 15u] = FrameEpochWatermark{16932ull, 0ull, {139011ull, 5710ull, 16860ull}};
+    wms[16933ull & 15u] = FrameEpochWatermark{16933ull, 0ull, {139020ull, 5716ull, 16867ull}};
+    const uint64_t completed[3] = {139016ull, 5716ull, 16867ull};
+    // Old buggy F-2 watermark (16932 -> 139011 <= 139016) saw NO wait and raced with 139017!
+    DsHazardPlan old_plan{};
+    accumulate_watermark_hazard(wms[16932ull & 15u], 0ull, completed, old_plan);
+    CHECK(!old_plan.any_wait());
+    // Fixed consumer-epoch watermark (16933 -> 139020 > 139016) forces waiting for 139020!
+    DsHazardPlan new_plan{};
+    accumulate_watermark_hazard(wms[target_wm & 15u], 0ull, completed, new_plan);
+    CHECK(new_plan.any_wait());
+    CHECK(new_plan.req_mq_lane_val[0] == 139020ull);
+
+    // 3. Post-final-submit overwrite of a slot authored for current frame F (max_prev_gen == C - 1 == F):
+    //    Must wait on CurFrame (frame F in st.mq_lane_val), not PrevFrame (F - 1 in st.prev_mq_lane_val).
+    CHECK(classify_uab_slot_write_hazard(/*max_prev_gen=*/16934u, c_post, false, true, true) == UabWaitKind::CurFrame);
+    //    Re-writing a slot already authored for C = F + 1 (not yet bound by F + 1) needs NoWait.
+    CHECK(classify_uab_slot_write_hazard(/*max_prev_gen=*/16935u, c_post, false, true, true) == UabWaitKind::NoWait);
+    //    Pre-first-bind of frame F overwriting a slot already authored for F needs NoWait;
+    //    mid-frame (already bound in F) overwriting a slot authored for F needs CurFrame.
+    CHECK(classify_uab_slot_write_hazard(/*max_prev_gen=*/16934u, 16934u, false, false, false) == UabWaitKind::NoWait);
+    CHECK(classify_uab_slot_write_hazard(/*max_prev_gen=*/16934u, 16934u, false, false, true)  == UabWaitKind::CurFrame);
+    //    Mid-frame overwriting a slot from F - 2 keeps FrameMinus2 (F - 2 watermark) for 2-in-flight pipelining.
+    CHECK(classify_uab_slot_write_hazard(/*max_prev_gen=*/16932u, 16934u, false, false, true)  == UabWaitKind::FrameMinus2);
+    CHECK(uab_watermark_target_frame(16934ull, false) == 16932ull);
+
+    // 4. Verify scan_stream_last_submit_off distinguishes pre-submit, mid-frame, and post-final-submit DS ops.
+    auto push_u8 = [](std::vector<uint8_t>& v, uint8_t x) { v.push_back(x); };
+    auto push_u32 = [](std::vector<uint8_t>& v, uint32_t x) {
+        for (int i = 0; i < 4; ++i) v.push_back(static_cast<uint8_t>((x >> (i * 8)) & 0xFFu));
+    };
+    auto push_u64 = [](std::vector<uint8_t>& v, uint64_t x) {
+        for (int i = 0; i < 8; ++i) v.push_back(static_cast<uint8_t>((x >> (i * 8)) & 0xFFu));
+    };
+
+    std::vector<uint8_t> pkt(28u, 0u);
+    // Pre-submit UPDATE_DS (0 writes)
+    const size_t pre_ds_off = pkt.size();
+    push_u8(pkt, SMCL_OP_UPDATE_DS); push_u32(pkt, 0u);
+    // SUBMIT_MQ_V2 (0 waits, 1 CB, 0 sigs)
+    push_u8(pkt, SMCL_OP_SUBMIT_MQ_V2);
+    push_u64(pkt, 1ull); push_u64(pkt, 2ull); push_u8(pkt, 0u); push_u8(pkt, 0u);
+    push_u32(pkt, 0u); push_u32(pkt, 1u); push_u64(pkt, 0x11ull); push_u64(pkt, 0x22ull); push_u32(pkt, 64u);
+    push_u32(pkt, 0u);
+    // Mid-frame COPY_DS (0 copies)
+    const size_t mid_ds_off = pkt.size();
+    push_u8(pkt, SMCL_OP_COPY_DS); push_u32(pkt, 0u);
+    // SUBMIT_COMMIT
+    push_u8(pkt, SMCL_OP_SUBMIT_COMMIT); push_u64(pkt, 1ull); push_u32(pkt, 0u);
+    const size_t expected_last_sub = pkt.size();
+    // Post-final-submit UPDATE_DS & COPY_DS & PRESENT_V2
+    const size_t post_upd_off = pkt.size();
+    push_u8(pkt, SMCL_OP_UPDATE_DS); push_u32(pkt, 0u);
+    const size_t post_cp_off = pkt.size();
+    push_u8(pkt, SMCL_OP_COPY_DS); push_u32(pkt, 0u);
+    push_u8(pkt, SMCL_OP_PRESENT_V2);
+    for (int i = 0; i < 40; ++i) push_u8(pkt, 0u);
+
+    std::vector<PrefetchRef> refs;
+    size_t last_sub_from_refs = 999u;
+    scan_frame_pool_refs(pkt.data(), pkt.size(), refs, &last_sub_from_refs);
+    const size_t last_sub_only = scan_stream_last_submit_off(pkt.data(), pkt.size(), 28u);
+    CHECK(refs.size() == 1u);
+    CHECK(last_sub_from_refs == expected_last_sub);
+    CHECK(last_sub_only == expected_last_sub);
+    // After exec_stream reads the 1-byte opcode, cursor offset is (op_off + 1):
+    CHECK(!(pre_ds_off + 1u > last_sub_only));
+    CHECK(!(mid_ds_off + 1u > last_sub_only));
+    CHECK(post_upd_off + 1u > last_sub_only);
+    CHECK(post_cp_off  + 1u > last_sub_only);
+
+    // No-submit stream returns 0 -> never falsely classified as post-final-submit.
+    std::vector<uint8_t> no_sub(28u, 0u);
+    push_u8(no_sub, SMCL_OP_UPDATE_DS); push_u32(no_sub, 0u);
+    CHECK(scan_stream_last_submit_off(no_sub.data(), no_sub.size(), 28u) == 0u);
+
+    // SUBMIT_CB_INLINE updates last_submit_off cleanly.
+    std::vector<uint8_t> inl(28u, 0u);
+    push_u8(inl, SMCL_OP_SUBMIT_CB_INLINE); push_u32(inl, 4u); push_u32(inl, 0u);
+    const size_t inl_end = inl.size();
+    push_u8(inl, SMCL_OP_UPDATE_DS); push_u32(inl, 0u);
+    CHECK(scan_stream_last_submit_off(inl.data(), inl.size(), 28u) == inl_end);
+}
+
 TEST_CASE("scan_cb_blob_bind_pipes_extracts_unique_ids") {
     std::vector<uint8_t> bin;
     auto push_u32 = [&](uint32_t v) {

@@ -96,8 +96,11 @@ struct PrefetchRef {
     const char* ext = "";
 };
 
-void scan_stream_pool_refs(const uint8_t* data, size_t len, size_t start_off, std::vector<PrefetchRef>& out);
-void scan_frame_pool_refs(const uint8_t* data, size_t len, std::vector<PrefetchRef>& out);
+void scan_stream_pool_refs(const uint8_t* data, size_t len, size_t start_off, std::vector<PrefetchRef>& out,
+                           size_t* out_last_submit_off = nullptr);
+void scan_frame_pool_refs(const uint8_t* data, size_t len, std::vector<PrefetchRef>& out,
+                          size_t* out_last_submit_off = nullptr);
+size_t scan_stream_last_submit_off(const uint8_t* data, size_t len, size_t start_off);
 void scan_cb_blob_bind_pipes(const uint8_t* data, size_t len, std::vector<uint64_t>& out);
 // Advance offset past the payload of one SMCL opcode (after the opcode byte has been read).
 bool skip_smcl_op_payload(uint8_t op, const uint8_t* data, size_t len, size_t& off);
@@ -109,6 +112,7 @@ struct PrefetchedFrame {
     size_t pkt_len = 0;
     std::unordered_map<uint64_t, std::shared_ptr<const std::vector<uint8_t>>> blobs;
     std::vector<uint64_t> bind_pipe_ids;
+    size_t last_submit_off = 0;
     bool valid = false;
 
     const uint8_t* data() const noexcept { return shared_buf ? (shared_buf->data() + pkt_off) : pkt.data(); }

@@ -666,9 +666,9 @@ void VkReplayEngine::begin_frame() {
         wm.mq_lane_val[2] = lane_done_val[2];
     }
     replay_frame_seq++;
-    if (static_cast<uint32_t>(replay_frame_seq) == 0u) {
+    if (static_cast<uint32_t>(replay_frame_seq) == 0u || static_cast<uint32_t>(replay_frame_seq + 1ull) == 0u) {
         uab_slot_write_gen.clear();
-        replay_frame_seq++;
+        if (static_cast<uint32_t>(replay_frame_seq) == 0u) replay_frame_seq++;
     }
     if (sync_mode) return;
     cur_slot = (cur_slot + 1) % NUM_SLOTS;
@@ -1207,6 +1207,19 @@ void VkReplayEngine::wait_frame_epoch_watermark(uint64_t target_frame_seq) {
                 if (wr == VK_SUCCESS) {
                     if (req > lane_completed_val[l]) lane_completed_val[l] = req;
                     reap_mq_slot(l);
+                } else {
+                    uint64_t lcur[3] = {0, 0, 0}, ucur = 0;
+                    if (GetSemaphoreCounterValue) {
+                        for (int _k = 0; _k < 3; ++_k) if (lane_done_sem[_k]) GetSemaphoreCounterValue(dev, lane_done_sem[_k], &lcur[_k]);
+                        if (upload_sem) GetSemaphoreCounterValue(dev, upload_sem, &ucur);
+                    }
+                    fprintf(stderr, "[replay]   wm_wait target_f=%llu cur_f=%llu lane=%u req=%llu done=%llu res=%llu lcur=[%llu/%llu,%llu/%llu,%llu/%llu] up=%llu/%llu\n",
+                            (unsigned long long)target_frame_seq, (unsigned long long)replay_frame_seq, (unsigned)l,
+                            (unsigned long long)req, (unsigned long long)lane_done_val[l], (unsigned long long)lane_resolved_val(l),
+                            (unsigned long long)lcur[0], (unsigned long long)lane_done_val[0],
+                            (unsigned long long)lcur[1], (unsigned long long)lane_done_val[1],
+                            (unsigned long long)lcur[2], (unsigned long long)lane_done_val[2],
+                            (unsigned long long)ucur, (unsigned long long)upload_sem_val);
                 }
             }
         }

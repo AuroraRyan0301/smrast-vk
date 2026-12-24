@@ -93,7 +93,10 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
 #endif
         scratch_mutated_ds.clear();
         scratch_mutated_uab_prev_ds.clear();
-        const uint32_t cur_uab_gen = cur_exec_is_init ? 1u : static_cast<uint32_t>(replay_frame_seq);
+        const bool post_final_submit_w = (!cur_exec_is_init && cur_frame_last_submit_off > 0u && c.off > cur_frame_last_submit_off);
+        const uint32_t cur_uab_gen = cur_exec_is_init
+            ? 1u
+            : static_cast<uint32_t>(uab_write_consumer_epoch(replay_frame_seq, post_final_submit_w));
         const bool track_uab = !sync_mode;
         bool need_uab_f2_wait_w = false;
         uint64_t last_w_dsid = UINT64_MAX;
@@ -138,7 +141,7 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                                 }
                             }
                         }
-                        const UabWaitKind wk = classify_uab_slot_write_hazard(max_g, cur_uab_gen, out_of_range);
+                        const UabWaitKind wk = classify_uab_slot_write_hazard(max_g, cur_uab_gen, out_of_range, post_final_submit_w, last_w_bound->cur_frame_seq == replay_frame_seq);
                         if (wk == UabWaitKind::CurFrame) {
                             scratch_mutated_ds.push_back(dsid);
                             last_w_added_full = true;
@@ -329,7 +332,10 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
         } else {
             if (!scratch_mutated_ds.empty()) resolve_or_rename_ds_hazards(false);
             if (!scratch_mutated_uab_prev_ds.empty()) resolve_ds_hazards(scratch_mutated_uab_prev_ds, /*prev_frame_only=*/true);
-            else if (need_uab_f2_wait_w && scratch_mutated_ds.empty() && replay_frame_seq >= 3ull) wait_frame_epoch_watermark(replay_frame_seq - 2ull);
+            if (need_uab_f2_wait_w) {
+                const uint64_t wm_target = uab_watermark_target_frame(replay_frame_seq, post_final_submit_w);
+                if (wm_target > 0ull) wait_frame_epoch_watermark(wm_target);
+            }
         }
         if (!scratch_ws.empty()) {
             UpdateDescriptorSets(dev, (uint32_t)scratch_ws.size(), scratch_ws.data(), 0, nullptr);
@@ -364,7 +370,10 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
         scratch_cp_dst_dsids.reserve(cc);
         scratch_mutated_ds.clear();
         scratch_mutated_uab_prev_ds.clear();
-        const uint32_t cur_uab_gen = cur_exec_is_init ? 1u : static_cast<uint32_t>(replay_frame_seq);
+        const bool post_final_submit_cp = (!cur_exec_is_init && cur_frame_last_submit_off > 0u && c.off > cur_frame_last_submit_off);
+        const uint32_t cur_uab_gen = cur_exec_is_init
+            ? 1u
+            : static_cast<uint32_t>(uab_write_consumer_epoch(replay_frame_seq, post_final_submit_cp));
         const bool track_uab = !sync_mode;
         bool need_uab_f2_wait_cp = false;
         struct CopyDstCache {
@@ -461,7 +470,7 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
                                 if (g > max_g) max_g = g;
                             }
                         }
-                        const UabWaitKind wk = classify_uab_slot_write_hazard(max_g, cur_uab_gen, !in_range);
+                        const UabWaitKind wk = classify_uab_slot_write_hazard(max_g, cur_uab_gen, !in_range, post_final_submit_cp, dce->bound->cur_frame_seq == replay_frame_seq);
                         if (wk == UabWaitKind::CurFrame) {
                             push_unique(scratch_mutated_ds, dst_id);
                             dce->added_full = true;
@@ -599,8 +608,10 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
             }
             if (!scratch_mutated_uab_prev_ds.empty()) {
                 resolve_ds_hazards(scratch_mutated_uab_prev_ds, /*prev_frame_only=*/true);
-            } else if (need_uab_f2_wait_cp && scratch_mutated_ds.empty() && replay_frame_seq >= 3ull) {
-                wait_frame_epoch_watermark(replay_frame_seq - 2ull);
+            }
+            if (need_uab_f2_wait_cp) {
+                const uint64_t wm_target = uab_watermark_target_frame(replay_frame_seq, post_final_submit_cp);
+                if (wm_target > 0ull) wait_frame_epoch_watermark(wm_target);
             }
         }
         if (!scratch_cps.empty()) {
