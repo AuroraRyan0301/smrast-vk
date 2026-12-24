@@ -9324,3 +9324,158 @@ TEST_CASE("snapshot file container: streaming roundtrip and fail-closed corrupti
     CHECK_FALSE(is_replay_snapshot_file(tmp_path));
     CHECK_FALSE(inspect_replay_snapshot_header(tmp_path, ihdr, &err));
 }
+
+TEST_CASE("sw5: 3D OpImageQueryLevels outlining inside loops (ff7_remake)") {
+    auto mk_spv = [](uint32_t dim, bool with_loop) -> std::vector<uint32_t> {
+        // Minimal valid SPIR-V 1.5 compute shader with OpTypeImage(dim) + OpImageQueryLevels
+        std::vector<uint32_t> s = {
+            0x07230203u, 0x00010500u, 0u, 32u, 0u,
+            // OpCapability Shader (1), OpCapability ImageQuery (50)
+            (2u << 16) | 17u, 1u,
+            (2u << 16) | 17u, 50u,
+            // OpMemoryModel Logical GLSL450
+            (3u << 16) | 14u, 0u, 1u,
+            // OpEntryPoint GLCompute %4 "main"
+            (5u << 16) | 15u, 5u, 4u, 0x6E69616Du, 0u,
+            // OpExecutionMode %4 LocalSize 1 1 1
+            (6u << 16) | 16u, 4u, 17u, 1u, 1u, 1u,
+            // OpDecorate %12 DescriptorSet 0; Binding 0
+            (4u << 16) | 71u, 12u, 34u, 0u,
+            (4u << 16) | 71u, 12u, 33u, 0u,
+            // %2 = OpTypeVoid, %3 = OpTypeFunction %2
+            (2u << 16) | 19u, 2u,
+            (3u << 16) | 33u, 3u, 2u,
+            // %6 = OpTypeFloat 32, %7 = OpTypeInt 32 1, %8 = OpTypeBool
+            (3u << 16) | 22u, 6u, 32u,
+            (4u << 16) | 21u, 7u, 32u, 1u,
+            (2u << 16) | 20u, 8u,
+            // %9 = OpConstantFalse %8
+            (3u << 16) | 42u, 8u, 9u,
+            // %10 = OpTypeImage %6 dim 0 0 0 1 Unknown
+            (9u << 16) | 25u, 10u, 6u, dim, 0u, 0u, 0u, 1u, 0u,
+            // %11 = OpTypePointer UniformConstant %10
+            (4u << 16) | 32u, 11u, 0u, 10u,
+            // %12 = OpVariable %11 UniformConstant
+            (4u << 16) | 59u, 11u, 12u, 0u,
+            // %4 = OpFunction %2 None %3
+            (5u << 16) | 54u, 2u, 4u, 0u, 3u,
+            // %5 = OpLabel
+            (2u << 16) | 248u, 5u,
+        };
+        if (with_loop) {
+            // OpBranch %13; %13 = OpLabel; OpLoopMerge %15 %14 None; OpBranch %14
+            // %14 = OpLabel; %16 = OpLoad %10 %12; %17 = OpImageQueryLevels %7 %16; OpBranchConditional %9 %13 %15
+            // %15 = OpLabel; OpReturn; OpFunctionEnd
+            const uint32_t body[] = {
+                (2u << 16) | 249u, 13u,
+                (2u << 16) | 248u, 13u,
+                (4u << 16) | 246u, 15u, 14u, 0u,
+                (2u << 16) | 249u, 14u,
+                (2u << 16) | 248u, 14u,
+                (4u << 16) | 61u,  10u, 16u, 12u,
+                (4u << 16) | 106u, 7u,  17u, 16u,
+                (4u << 16) | 250u, 9u,  13u, 15u,
+                (2u << 16) | 248u, 15u,
+                (1u << 16) | 253u,
+                (1u << 16) | 56u,
+            };
+            s.insert(s.end(), std::begin(body), std::end(body));
+        } else {
+            const uint32_t body[] = {
+                (4u << 16) | 61u,  10u, 16u, 12u,
+                (4u << 16) | 106u, 7u,  17u, 16u,
+                (1u << 16) | 253u,
+                (1u << 16) | 56u,
+            };
+            s.insert(s.end(), std::begin(body), std::end(body));
+        }
+        return s;
+    };
+
+    // Case 1: 3D image + loop -> outlined into DontInline helper and stream stays valid
+    auto spv3d_loop = mk_spv(2u /*Dim3D*/, true);
+    REQUIRE(sm_outline_3d_image_query_levels(spv3d_loop));
+    CHECK(sm_spirv_validate_stream(spv3d_loop));
+    bool saw_call = false, saw_dont_inline = false;
+    for (size_t p = 5u; p < spv3d_loop.size(); ) {
+        uint32_t wc = spv3d_loop[p] >> 16, op = spv3d_loop[p] & 0xFFFFu;
+        if (op == 57u /*OpFunctionCall*/) saw_call = true;
+        if (op == 54u /*OpFunction*/ && wc >= 4u && (spv3d_loop[p + 3u] & 2u) != 0u) saw_dont_inline = true;
+        p += wc;
+    }
+    CHECK(saw_call);
+    CHECK(saw_dont_inline);
+
+    // Case 2: 2D image + loop -> untouched
+    auto spv2d_loop = mk_spv(1u /*Dim2D*/, true);
+    CHECK_FALSE(sm_outline_3d_image_query_levels(spv2d_loop));
+
+    // Case 3: 3D image without loop -> untouched
+    auto spv3d_noloop = mk_spv(2u /*Dim3D*/, false);
+    CHECK_FALSE(sm_outline_3d_image_query_levels(spv3d_noloop));
+}
+
+TEST_CASE("sw5: wrap_nonuniform_descriptor_indices SSA push-taint and subgroupBroadcastFirst (silent_hill_2)") {
+    std::string glsl =
+        "layout(set = 0, binding = 0) uniform sampler2D u_texs[];\n"
+        "void sm_user_fs_main() {\n"
+        "    uint base_idx = sm_pc.mat_id + 1u;\n"
+        "    uint bcast_idx = subgroupBroadcastFirst(base_idx);\n"
+        "    vec4 c0 = texture(u_texs[bcast_idx], vec2(0.5));\n"
+        "    uint mut_idx = sm_pc.mat_id;\n"
+        "    mut_idx += 1u;\n"
+        "    uint keep_mut = subgroupBroadcastFirst(mut_idx);\n"
+        "    uint screen_idx = uint(gl_FragCoord.x);\n"
+        "    uint keep_scr = subgroupBroadcastFirst(screen_idx);\n"
+        "    vec4 c1 = texture(u_texs[keep_mut + keep_scr], vec2(0.5));\n"
+        "}\n";
+    REQUIRE(smrast::spirv::glsl::wrap_nonuniform_descriptor_indices(glsl, "sm_pc"));
+    // Pure push-derived subgroupBroadcastFirst(base_idx) MUST be stripped
+    CHECK(glsl.find("subgroupBroadcastFirst(base_idx)") == std::string::npos);
+    // Descriptor indexing via push-tainted local MUST be wrapped in nonuniformEXT(...)
+    CHECK(glsl.find("u_texs[nonuniformEXT(bcast_idx)]") != std::string::npos);
+    // Mutated local and non-push local MUST retain subgroupBroadcastFirst
+    CHECK(glsl.find("subgroupBroadcastFirst(mut_idx)") != std::string::npos);
+    CHECK(glsl.find("subgroupBroadcastFirst(screen_idx)") != std::string::npos);
+}
+
+TEST_CASE("sw5: D16_UNORM depth-bias bit-20 has zero overlap with legacy draw_id encoding") {
+    SmDrawFlagInput in{};
+    in.depth_bias_active = true;
+    in.depth_fmt = SmDepthFormatKind::UNORM16;
+    in.dbias_repr = SmDepthBiasReprKind::LEAST_REP_FORMAT;
+    auto out = sm_build_draw_flags(in);
+    CHECK((out.rflags & SM_RFLAG_DBIAS_D16_UNORM) != 0u);
+    CHECK((out.rflags & SM_RFLAG_DEPTH_BIAS) != 0u);
+    // Legacy draw_id uses bits 21..27 (low 7) and 30..31 (high 2): must decode to 0 on single draw!
+    uint32_t single_draw_id = ((out.rflags >> 21u) & 0x7Fu) | (((out.rflags >> 30u) & 3u) << 7u);
+    CHECK_EQ(single_draw_id, 0u);
+    // Round-trip all 512 legacy batch draw IDs without clobbering D16_UNORM, D32F, or MSAA bits
+    const uint32_t preserved_mask = SM_RFLAG_DBIAS_REP_FLOAT | SM_RFLAG_MSAA_2X_PACKED | 0x1FFFFFu;
+    const uint32_t base_flags = out.rflags | SM_RFLAG_MSAA_2X_PACKED;
+    for (uint32_t i = 0u; i < 512u; ++i) {
+        uint32_t dflags = base_flags | ((i & 0x7Fu) << 21u) | (((i >> 7u) & 3u) << 30u);
+        CHECK_EQ(dflags & preserved_mask, base_flags & preserved_mask);
+        uint32_t decoded = ((dflags >> 21u) & 0x7Fu) | (((dflags >> 30u) & 3u) << 7u);
+        CHECK_EQ(decoded, i);
+    }
+}
+
+TEST_CASE("sw5: BarrierTracker preserves chained-visibility compute/transfer hazards for indirect/host reads (khazan)") {
+    smrast::icd::BarrierTracker bt{};
+    bt.mark_comp_emulated_xfer();
+    CHECK(bt.comp_emulated_xfer);
+    CHECK(bt.comp_for(smrast::icd::kStageIndirect));
+    CHECK(bt.comp_for(smrast::icd::kStageTransfer));
+    // Pure compute->compute barrier must NOT clear pending compute->indirect or compute->transfer visibility!
+    auto p1 = bt.plan_pure_compute();
+    CHECK(p1.emit);
+    CHECK_FALSE(bt.comp_for(smrast::icd::kStageCompute));
+    CHECK(bt.comp_for(smrast::icd::kStageIndirect));
+    CHECK(bt.comp_for(smrast::icd::kStageTransfer));
+    // Transfer write visibility into indirect must stay pending after transfer->compute clear
+    bt.mark_xfer();
+    bt.clear_xfer_comp();
+    CHECK_FALSE(bt.xfer_for(smrast::icd::kStageCompute));
+    CHECK(bt.xfer_for(smrast::icd::kStageIndirect));
+}
