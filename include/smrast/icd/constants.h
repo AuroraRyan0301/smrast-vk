@@ -150,7 +150,7 @@ static constexpr uint32_t SM_MAX_VERTS_PER_DRAW = 7 * 1024 * 1024;     // +1M ne
 static constexpr uint32_t SM_MAX_DRAW_TRIS      = 2100000;             // 2.1M regular tris/draw
 static constexpr uint32_t SM_MAX_TRIS_PER_DRAW  = 2500000;             // +400K near-clipped tris
 static constexpr uint32_t SM_MAX_TRIS_PER_TILE  = 2048;                // 2048 macro tris/tile
-static constexpr uint32_t SM_MAX_VTX_BINDINGS   = 8;
+static constexpr uint32_t SM_MAX_VTX_BINDINGS   = 16;
 
 // Render-Target Format Encoding shared between Host & Compute Shaders:
 // 0=RGBA8_UNORM, 1=BGRA8_UNORM, 2=RGBA8_SRGB, 3=BGRA8_SRGB,

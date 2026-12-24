@@ -299,12 +299,16 @@ bool sm_lower_vertex_spirv(const std::vector<uint32_t>& in_spv,
        << "    uint vs_dyn_ubo_off;\n"
        << "    uint _p0; uint base_inst_delta; uint _p2;\n"
        << "    vec4 _p3[3];\n"
-       << "    uvec4 _pad_tail[4];\n"
+       << "    uvec4 vtx_offsets_ext0;\n"
+       << "    uvec4 vtx_offsets_ext1;\n"
+       << "    uvec4 vtx_strides_ext0;\n"
+       << "    uvec4 vtx_strides_ext1;\n"
        << "};\n";
     ss << "layout(std430, set = " << sm_set_idx << ", binding = 0) buffer SmClipVertBuf { vec4 sm_clip_verts[]; };\n";
     ss << "layout(std430, set = " << sm_set_idx << ", binding = 1) readonly buffer SmIdxBuf { uint sm_idx_raw[]; };\n";
     for (uint32_t b = 0; b < SM_MAX_VTX_BINDINGS; ++b) {
-        ss << "layout(std430, set = " << sm_set_idx << ", binding = " << (2u + b) << ") readonly buffer SmVB" << b << " { uint sm_vb" << b << "[]; };\n";
+        const uint32_t bind_idx = (b < 8u) ? (2u + b) : (10u + b);
+        ss << "layout(std430, set = " << sm_set_idx << ", binding = " << bind_idx << ") readonly buffer SmVB" << b << " { uint sm_vb" << b << "[]; };\n";
     }
     ss << "layout(std430, set = " << sm_set_idx << ", binding = 10) readonly buffer SmVsParams { SmVsParamsData sm_vs; };\n";
     ss << "layout(std430, set = " << sm_set_idx << ", binding = 11) readonly buffer SmVsParamsAll { SmVsParamsData sm_vs_all[]; };\n";

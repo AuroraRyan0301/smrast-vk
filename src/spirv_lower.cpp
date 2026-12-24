@@ -1785,11 +1785,15 @@ std::string emit_attr_unpack(const ReflectedIO& io, const VkVertexInputAttribute
     if (b >= SM_MAX_VTX_BINDINGS) b = 0;
     const bool use_bda = !bda_arr.empty();
     std::string vb_off = use_bda ? bda_off_expr
-                       : ((b < 4) ? ("sm_cur_vs.vtx_offsets[" + std::to_string(b) + "]")
-                                  : ("sm_cur_vs.vtx_offsets_hi[" + std::to_string(b - 4) + "]"));
+                       : ((b < 4)  ? ("sm_cur_vs.vtx_offsets[" + std::to_string(b) + "]")
+                       : ((b < 8)  ? ("sm_cur_vs.vtx_offsets_hi[" + std::to_string(b - 4) + "]")
+                       : ((b < 12) ? ("sm_cur_vs.vtx_offsets_ext0[" + std::to_string(b - 8) + "]")
+                                   : ("sm_cur_vs.vtx_offsets_ext1[" + std::to_string(b - 12) + "]"))));
     std::string vb_str = use_bda ? bda_stride_expr
-                       : ((b < 4) ? ("sm_cur_vs.vtx_strides[" + std::to_string(b) + "]")
-                                  : ("sm_cur_vs.vtx_strides_hi[" + std::to_string(b - 4) + "]"));
+                       : ((b < 4)  ? ("sm_cur_vs.vtx_strides[" + std::to_string(b) + "]")
+                       : ((b < 8)  ? ("sm_cur_vs.vtx_strides_hi[" + std::to_string(b - 4) + "]")
+                       : ((b < 12) ? ("sm_cur_vs.vtx_strides_ext0[" + std::to_string(b - 8) + "]")
+                                   : ("sm_cur_vs.vtx_strides_ext1[" + std::to_string(b - 12) + "]"))));
     std::string inst_expr = use_bda ? bda_inst_expr
                           : ((divisor == 0u) ? "uint(sm_base_instance)"
                           : ((divisor > 1u) ? ("(uint(sm_base_instance) + (inst_local + sm_cur_vs.base_inst_delta) / " + std::to_string(divisor) + "u)")
@@ -1831,10 +1835,10 @@ std::string emit_attr_unpack(const ReflectedIO& io, const VkVertexInputAttribute
         // in opaque 32-bit uint registers; without an opaque 32-bit barrier here, exposing
         // `& 255u` lets NVIDIA OCG fold `float(u & 255u) - 127.0` into integer subtraction
         // instead of matching HW graphics FFMA contraction `(float(u) * inv127 - 1.0)`.
-        // Adding the guaranteed-zero UBO word `sm_cur_vs._pad_tail[3].w` is an exact identity
+        // Adding the guaranteed-zero UBO word `sm_cur_vs._p2` (vs_pad2[2]) is an exact identity
         // (`x + 0 === x`) that preserves the hardware VFETCH register boundary.
         std::string vexpr = (!use_bda && io.basetype == SPVC_BASETYPE_UINT32)
-                          ? ("((" + expr + ") + uvec4(sm_cur_vs._pad_tail[3].w))")
+                          ? ("((" + expr + ") + uvec4(sm_cur_vs._p2))")
                           : ("(" + expr + ")");
         if (io.basetype == SPVC_BASETYPE_UINT32)
             ss << "        " << io.name << " = " << vexpr << s << ";\n";

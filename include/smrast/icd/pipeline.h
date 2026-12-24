@@ -227,7 +227,7 @@ struct SmPipelineLayout {
 struct SmVertexInputState {
     std::vector<VkVertexInputBindingDescription> bindings;
     std::vector<VkVertexInputAttributeDescription> attrs;
-    uint32_t divisors[SM_MAX_VTX_BINDINGS] = {1, 1, 1, 1, 1, 1, 1, 1};
+    uint32_t divisors[SM_MAX_VTX_BINDINGS] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
 };
 
 // SmXfbAttr is defined in smrast_spirv_ir.h
@@ -305,7 +305,7 @@ struct SmPipeline {
     bool fs_fused_depth_ok = false;
     bool fs_mode5_atest_ok = false;
     SmVertexInputState vtx_input;
-    uint32_t vtx_binding_strides[SM_MAX_VTX_BINDINGS] = {16,16,16,16,16,16,16,16};
+    uint32_t vtx_binding_strides[SM_MAX_VTX_BINDINGS] = {16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16};
     uint32_t vtx_inst_rate_mask = 0;
     uint32_t used_vb_mask = 0;
 
@@ -464,7 +464,7 @@ struct SmPipeline {
         VkPipeline pipe = VK_NULL_HANDLE;
         uint32_t used_vb_mask = 0;
         uint32_t inst_mask = 0;
-        uint32_t strides[SM_MAX_VTX_BINDINGS] = {16,16,16,16,16,16,16,16};
+        uint32_t strides[SM_MAX_VTX_BINDINGS] = {16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16};
     };
     std::unordered_map<uint64_t, SmDynVsEntry> dyn_vs_cache;
 

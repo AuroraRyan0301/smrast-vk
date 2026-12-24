@@ -243,7 +243,7 @@ struct DrawCoreCtx {
     bool use_gs_vbuf = false;
     VkBuffer active_vert_buf{};
     VkDescriptorSet cur_fs_ds{};
-    VkBuffer db_vbufs[18] = {};
+    VkBuffer db_vbufs[26] = {};
     VkBuffer db_tbufs[5] = {};
     VkBuffer db_gbufs[5] = {};
     VkBuffer db_fbufs[20] = {};

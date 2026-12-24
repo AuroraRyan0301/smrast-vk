@@ -62,9 +62,9 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
                 }
                 ds = pool[cursor % pool.size()];
                 cursor++;
-                VkDescriptorBufferInfo bi[20];
+                VkDescriptorBufferInfo bi[28];
                 VkDescriptorImageInfo  dii{};
-                VkWriteDescriptorSet ws[21];
+                VkWriteDescriptorSet ws[29];
                 uint32_t nw = n;
                 for (uint32_t i = 0; i < n; ++i) {
                     bool is_dyn = ((int)i == dyn_binding);
@@ -122,7 +122,7 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
             auto get_vb = [&](uint32_t b) -> VkBuffer {
                 return ((used_vb_mask & (1u << b)) && scb->vtx_bufs[b]) ? scb->vtx_bufs[b]->real_buf : dev->rast.dummy_buf;
             };
-            VkBuffer vbufs[18] = {
+            VkBuffer vbufs[26] = {
                 S.clip_vert_buf, cur_idx_rb,
                 get_vb(0), get_vb(1), get_vb(2), get_vb(3), get_vb(4), get_vb(5), get_vb(6), get_vb(7),
                 dev->rast.vs_ubo_buf,
@@ -132,10 +132,11 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
                 dev->rast.batch_push_buf,
                 vs_dyn_ubo_real_buf,
                 S.tri_setup_buf,
-                dev->rast.bindless_mat_buf
+                dev->rast.bindless_mat_buf,
+                get_vb(8), get_vb(9), get_vb(10), get_vb(11), get_vb(12), get_vb(13), get_vb(14), get_vb(15)
             };
             if (need_db_bufs) memcpy(db_vbufs, vbufs, sizeof(vbufs));
-            cur_vs_ds = get_cached_ds(0, dev->rast.vs_ds_cache, dev->rast.vs_int_ds, dev->rast.vs_ds_cursor, vbufs, 18, 10, sizeof(SmVsParamsUBO));
+            cur_vs_ds = get_cached_ds(0, dev->rast.vs_ds_cache, dev->rast.vs_int_ds, dev->rast.vs_ds_cursor, vbufs, 26, 10, sizeof(SmVsParamsUBO));
             scb->last_vs_ds = cur_vs_ds;
             scb->last_vs_rslot = rslot;
             scb->last_vs_vb_mask = used_vb_mask;
@@ -143,7 +144,7 @@ bool DrawCoreCtx::resolve_ds_and_try_batch() {
             scb->last_vs_tri_buf = S.tri_setup_buf;
             scb->last_vs_idx_buf = cur_idx_rb;
             scb->last_vs_dyn_buf = vs_dyn_ubo_real_buf;
-            for (uint32_t b = 0; b < SM_MAX_VTX_BINDINGS; ++b) scb->last_vs_vbs[b] = vbufs[2u + b];
+            for (uint32_t b = 0; b < SM_MAX_VTX_BINDINGS; ++b) scb->last_vs_vbs[b] = vbufs[b < 8u ? (2u + b) : (10u + b)];
         }
     }
 

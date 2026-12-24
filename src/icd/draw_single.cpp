@@ -508,7 +508,7 @@ void DrawCoreCtx::execute_single_draw() {
 #ifdef VK_EXT_descriptor_buffer
     if (use_db_pipe) {
         sm_bind_gfx_db_stage(dev, scb, use_single_vs_pl, pipe->layout->sm_set_index, 0,
-                             db_vbufs, 18u, 10, vs_dyn_off, (uint32_t)sizeof(SmVsParamsUBO),
+                             db_vbufs, 26u, 10, vs_dyn_off, (uint32_t)sizeof(SmVsParamsUBO),
                              VK_NULL_HANDLE, eff_vs_set_mask);
     } else
 #endif

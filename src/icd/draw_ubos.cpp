@@ -490,7 +490,17 @@ bool DrawCoreCtx::prepare_ubos() {
         vs_tmp.vtx_offsets_hi[b] = (uint32_t)scb->vtx_offsets[b + 4u];
         vs_tmp.vtx_strides_hi[b] = ((dmask & (1u << 12u)) && scb->has_dyn_vtx_stride[b + 4u]) ? scb->dyn_vtx_strides[b + 4u] : eff_vtx_base_strides[b + 4u];
     }
-    memcpy(vs_ubo, &vs_tmp, offsetof(SmVsParamsUBO, vs_pad2) + 2u * sizeof(uint32_t));
+    if (__builtin_expect((eff_used_vb_mask & 0xFF00u) != 0u, 0)) {
+        for (uint32_t b = 0; b < 8u; ++b) {
+            const uint32_t bi = b + 8u;
+            vs_tmp.vtx_offsets_ext[b] = (uint32_t)scb->vtx_offsets[bi];
+            vs_tmp.vtx_strides_ext[b] = ((dmask & (1u << 12u)) && scb->has_dyn_vtx_stride[bi]) ? scb->dyn_vtx_strides[bi] : eff_vtx_base_strides[bi];
+        }
+        memcpy(vs_ubo, &vs_tmp, offsetof(SmVsParamsUBO, vs_pad2) + 2u * sizeof(uint32_t));
+        memcpy(&vs_ubo->vtx_offsets_ext, &vs_tmp.vtx_offsets_ext, 16u * sizeof(uint32_t));
+    } else {
+        memcpy(vs_ubo, &vs_tmp, offsetof(SmVsParamsUBO, vs_pad2) + 2u * sizeof(uint32_t));
+    }
     }
 
     use_tess_gs = (use_tess && use_gs);

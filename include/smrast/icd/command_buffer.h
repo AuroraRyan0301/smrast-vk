@@ -390,7 +390,7 @@ struct SmCommandBuffer {
     bool has_dyn_drect_en = false; bool dyn_drect_en = false;
     bool has_dyn_drect_mode = false; VkDiscardRectangleModeEXT dyn_drect_mode = VK_DISCARD_RECTANGLE_MODE_EXCLUSIVE_EXT;
     bool has_dyn_vtx_input = false; SmVertexInputState dyn_vtx_input; uint64_t dyn_vtx_input_hash = 0;
-    uint32_t dyn_vtx_input_strides[SM_MAX_VTX_BINDINGS] = {16,16,16,16,16,16,16,16};
+    uint32_t dyn_vtx_input_strides[SM_MAX_VTX_BINDINGS] = {16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16};
     uint32_t dyn_vtx_input_inst_mask = 0; uint32_t dyn_vtx_input_vb_mask = 0;
     bool has_dyn_rast_discard = false;  bool dyn_rast_discard = false;
     bool has_dyn_prim_restart = false;  bool dyn_prim_restart = false;

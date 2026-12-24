@@ -22,16 +22,16 @@ bool sm_init_desc_buf_engine(SmDevice* dev) {
     auto& R = dev->rast;
     const VkDescriptorSetLayoutCreateFlags db_fl = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
 
-    // 1. VS internal descriptor-buffer DSL (18 SSBOs; binding 10 uses direct BDA+dyn_off)
+    // 1. VS internal descriptor-buffer DSL (26 SSBOs; binding 10 uses direct BDA+dyn_off; 18..25=VB8..VB15)
     {
-        VkDescriptorSetLayoutBinding b[18];
-        for (uint32_t i = 0; i < 18u; ++i)
+        VkDescriptorSetLayoutBinding b[26];
+        for (uint32_t i = 0; i < 26u; ++i)
             b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, db_fl, 18u, b};
+        VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, db_fl, 26u, b};
         if (dev->fn.CreateDescriptorSetLayout(dev->real_dev, &ci, nullptr, &R.vs_int_db_dsl) != VK_SUCCESS)
             return false;
         dev->fn.GetDescriptorSetLayoutSizeEXT(dev->real_dev, R.vs_int_db_dsl, &R.vs_int_db_size);
-        for (uint32_t i = 0; i < 18u; ++i)
+        for (uint32_t i = 0; i < 26u; ++i)
             dev->fn.GetDescriptorSetLayoutBindingOffsetEXT(dev->real_dev, R.vs_int_db_dsl, i, &R.vs_int_db_offs[i]);
     }
     // 2. GS / Tess / Mesh internal descriptor-buffer DSL (5 SSBOs; binding 3 uses BDA+dyn_off)
