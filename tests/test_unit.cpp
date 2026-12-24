@@ -8723,3 +8723,134 @@ TEST_CASE("replay zstd_pool: skip_smcl_op_payload handles all sync/upload/hint o
     size_t trunc_off = 0u;
     CHECK_FALSE(skip_smcl_op_payload(SMCL_OP_ACQUIRE_SYNC, trunc.data(), trunc.size(), trunc_off));
 }
+
+
+TEST_CASE("sync: coalesced multi-submit lane_resolved stays gated on unresolved tail") {
+    using namespace smrast::sync;
+    IncrementalDagTracker dag;
+    dag.on_create_semaphore(0xD001ull, true, 0ull);
+    dag.on_create_semaphore(0xD002ull, true, 0ull);
+
+    // Coalesced batch of 2 submits on lane 0 sharing batch lane_done_val = 7:
+    // subs[0] is ready and carries lane_val = 0 (does NOT signal lane_done_sem);
+    // subs[1] waits on unresolved 0xD001 >= 5 and carries lane_val = 7.
+    dag.on_submit(0u, 0ull, {}, {{0xD002ull, 1ull, 0ull, 1u}});
+    CHECK_EQ(dag.lane_resolved(0u), 0ull);
+    CHECK_EQ(dag.unresolved_count(), 0u);
+
+    dag.on_submit(0u, 7ull, {{0xD001ull, 5ull, 0ull, 1u}}, {});
+    CHECK_EQ(dag.lane_resolved(0u), 0ull);
+    CHECK_EQ(dag.unresolved_count(), 1u);
+
+    // Resolving 0xD001 >= 5 advances lane_resolved(0) to 7.
+    dag.on_host_signal(0xD001ull, 5ull);
+    CHECK_EQ(dag.lane_resolved(0u), 7ull);
+    CHECK_EQ(dag.unresolved_count(), 0u);
+}
+
+TEST_CASE("capture: LiveDumpRule::parse disables on 0/off/false/none") {
+    for (const char* off_s : {"", "0", "off", "OFF", "false", "False", "none", "NONE"}) {
+        smrast::capture::LiveDumpRule r{}; r.parse(off_s);
+        CHECK_FALSE(r.enabled);
+        CHECK_FALSE(r.match(0u));
+        CHECK_FALSE(r.match(1u));
+    }
+    smrast::capture::LiveDumpRule r1{}; r1.parse("10");
+    CHECK(r1.enabled);
+    CHECK(r1.match(10u));
+    CHECK_FALSE(r1.match(9u));
+}
+
+TEST_CASE("trace_opt: SmWriteCoalescer O(1) gpu_writable invalidation and untracked_external zero-restore safety") {
+    SmWriteCoalescer coal(0u);
+    coal.set_adaptive_xor(false);
+    SmUploadBatch batch{};
+
+    // 1. O(1) gpu_writable invalidation prevents false no-op suppression after GPU write
+    const uint64_t mem_a = 0x5001ull;
+    coal.on_alloc_mem(mem_a, 256u);
+    coal.mark_gpu_writable(mem_a);
+    std::vector<uint8_t> pat(64u, 0xAAu);
+    coal.record_write(mem_a, 0u, pat.data(), pat.size(), false);
+    REQUIRE(coal.flush_epoch(0x1u, batch));
+    // Identical write without GPU invalidation deduplicates to no-op
+    coal.record_write(mem_a, 0u, pat.data(), pat.size(), false);
+    CHECK_FALSE(coal.flush_epoch(0x1u, batch));
+    // After O(1) invalidate_all_gpu_writable(), identical write MUST emit verbatim
+    coal.invalidate_all_gpu_writable();
+    coal.record_write(mem_a, 0u, pat.data(), pat.size(), false);
+    REQUIRE(coal.flush_epoch(0x1u, batch));
+    CHECK_EQ(batch.payload.size(), 64u);
+
+    // 2. untracked_external (init pass-through) guarantees restoring zero bytes is NOT suppressed
+    const uint64_t mem_b = 0x5002ull;
+    coal.on_alloc_mem(mem_b, 256u);
+    coal.mark_untracked_external(mem_b);
+    CHECK(coal.is_untracked_external(mem_b));
+    std::vector<uint8_t> zeros(64u, 0x00u);
+    coal.record_write(mem_b, 0u, zeros.data(), zeros.size(), false);
+    REQUIRE(coal.flush_epoch(0x1u, batch));
+    CHECK_EQ(batch.payload.size(), 64u);
+    // Second identical zero write now sees valid committed shadow and deduplicates cleanly
+    coal.record_write(mem_b, 0u, zeros.data(), zeros.size(), false);
+    CHECK_FALSE(coal.flush_epoch(0x1u, batch));
+}
+
+TEST_CASE("replay zstd_pool + wire_decoder: SMCL_OP_CREATE_RT_PIPE_V2 and SmSecCmd::NEXT_SUBPASS") {
+    using namespace smrast::replay;
+    auto push_u8 = [](std::vector<uint8_t>& v, uint8_t x) { v.push_back(x); };
+    auto push_u32 = [](std::vector<uint8_t>& v, uint32_t x) {
+        size_t o = v.size(); v.resize(o + 4u); std::memcpy(v.data() + o, &x, 4u);
+    };
+    auto push_u64 = [](std::vector<uint8_t>& v, uint64_t x) {
+        size_t o = v.size(); v.resize(o + 8u); std::memcpy(v.data() + o, &x, 8u);
+    };
+
+    // 1. SMCL_OP_CREATE_RT_PIPE_V2: stc=0, grc=0, dsc=0, has_iface=1 (64, 16), lib_cnt=2
+    std::vector<uint8_t> stream;
+    push_u8(stream, SMCL_OP_CREATE_RT_PIPE_V2);
+    push_u64(stream, 0x9001ull); // pipe_id
+    push_u32(stream, 0u);        // flags
+    push_u64(stream, 0x8001ull); // layout
+    push_u32(stream, 2u);        // maxDepth
+    push_u32(stream, 0u);        // stageCount
+    push_u32(stream, 0u);        // groupCount
+    push_u32(stream, 0u);        // dynStateCount
+    push_u8(stream, 1u);         // has_lib_iface
+    push_u32(stream, 64u);       // maxPayload
+    push_u32(stream, 16u);       // maxHitAttr
+    push_u32(stream, 2u);        // lib_cnt
+    push_u64(stream, 0x7001ull); // lib[0]
+    push_u64(stream, 0x7002ull); // lib[1]
+    const size_t v2_end = stream.size();
+    push_u8(stream, SMCL_OP_HOST_SIGNAL_SEM);
+    push_u64(stream, 0x6001ull);
+    push_u64(stream, 42ull);
+
+    size_t off = 1u;
+    REQUIRE(skip_smcl_op_payload(SMCL_OP_CREATE_RT_PIPE_V2, stream.data(), stream.size(), off));
+    CHECK_EQ(off, v2_end);
+
+    // Truncated V2 payload must fail closed
+    size_t bad_off = 1u;
+    CHECK_FALSE(skip_smcl_op_payload(SMCL_OP_CREATE_RT_PIPE_V2, stream.data(), v2_end - 4u, bad_off));
+
+    // wire_decoder must decode stream cleanly and reach trailing HOST_SIGNAL_SEM
+    struct HostSigProbe : smrast::trace::SmclWireCallbacks {
+        uint64_t sid = 0, val = 0;
+        void on_host_signal_sem(uint64_t s, uint64_t v) override { sid = s; val = v; }
+    } probe;
+    smrast::trace::CheckedCursor wc{stream.data(), stream.size(), 0u, true};
+    REQUIRE(smrast::trace::decode_smcl_stream(wc, probe));
+    CHECK_EQ(probe.sid, 0x6001ull);
+    CHECK_EQ(probe.val, 42ull);
+
+    // 2. SmSecCmd::NEXT_SUBPASS enum value & serialization stability
+    std::vector<SmSecCmd> cmds(1);
+    cmds[0].type = SmSecCmd::NEXT_SUBPASS;
+    cmds[0].u[0] = (uint32_t)VK_SUBPASS_CONTENTS_INLINE;
+    std::vector<uint8_t> bin;
+    smrast::capture::serialize_seccmd_stream(cmds, bin);
+    REQUIRE(bin.size() >= 5u);
+    CHECK_EQ(bin[4], (uint8_t)SmSecCmd::NEXT_SUBPASS);
+}
