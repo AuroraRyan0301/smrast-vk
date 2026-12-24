@@ -34,4 +34,6 @@ PULSE_0 {
 SMVCLOCK_1 {
     global:
         smrast_vclock_on_present;
+        smrast_vclock_set_armed;
+        smrast_vclock_is_armed;
 };

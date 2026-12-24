@@ -20,6 +20,7 @@ static void ww_sigsegv_handler(int sig, siginfo_t* si, void* uctx) {
         for (uint32_t i = 0; i < kMaxWwSlabs; ++i) {
             WwSlab& s = g_ww_slabs[i];
             if (s.state.load(std::memory_order_acquire) != 1u) continue;
+            if (s.disarmed.load(std::memory_order_acquire) != 0u) continue;
             const uint64_t seen_epoch = s.epoch.load(std::memory_order_acquire);
             const uintptr_t quick_lo = s.lo.load(std::memory_order_acquire);
             const uintptr_t quick_hi = s.hi.load(std::memory_order_acquire);
@@ -181,6 +182,7 @@ int ww_register_slab(uintptr_t page_lo, uintptr_t page_hi) {
         s.snap_lock.store(0u, std::memory_order_relaxed);
         s.snap_owner.store(0u, std::memory_order_relaxed);
         s.spin_fallbacks.store(0u, std::memory_order_relaxed);
+        s.disarmed.store(0u, std::memory_order_release);
         if (!s.dirty_bytes || !s.overflow_bytes || !s.dirty_list) {
             free(s.dirty_bytes); free(s.overflow_bytes); free(s.dirty_list);
             s.dirty_bytes = nullptr; s.overflow_bytes = nullptr; s.dirty_list = nullptr;
@@ -190,6 +192,13 @@ int ww_register_slab(uintptr_t page_lo, uintptr_t page_hi) {
             return -1;
         }
         // Publish slab BEFORE mprotect(PROT_READ) so any concurrent thread faulting sees it immediately!
+        if (g_cl.ww_idle_disarmed) {
+            s.disarmed.store(1u, std::memory_order_release);
+            s.overflow.store(0u, std::memory_order_release);
+            s.state.store(1u, std::memory_order_release);
+            g_ww_total_pages.fetch_add(static_cast<uint64_t>(npages), std::memory_order_relaxed);
+            return (int)i;
+        }
         s.state.store(1u, std::memory_order_release);
         if (mprotect((void*)page_lo, len, PROT_READ) != 0) {
             int mp_err = errno;
@@ -610,9 +619,57 @@ static inline void writeback_diff_bytes(uint8_t* real_dst, uint8_t* prev, const 
     }
 }
 
+void ww_set_idle_disarmed_locked(bool disarm) {
+    g_cl.ww_idle_disarmed = disarm;
+    const ClPageGeom& pg_geom = cl_page_geom();
+    uint32_t changed = 0u;
+    for (auto& kv : g_cl.mapped) {
+        MappedRegion& r = kv.second;
+        if (r.track_mode != SlabTrackMode::WRITEWATCH || r.ww_slot < 0) continue;
+        WwSlab& s = g_ww_slabs[r.ww_slot];
+        if (s.state.load(std::memory_order_acquire) != 1u) continue;
+        const uintptr_t slo = s.lo.load(std::memory_order_acquire);
+        const uintptr_t shi = s.hi.load(std::memory_order_acquire);
+        if (shi <= slo) continue;
+        const size_t len = (size_t)(shi - slo);
+        s.snap_owner.store((uintptr_t)pthread_self(), std::memory_order_release);
+        s.snap_lock.exchange(1u, std::memory_order_seq_cst);
+        while (s.active_handlers.load(std::memory_order_seq_cst) != 0u) cl_cpu_pause();
+        if (disarm) {
+            s.disarmed.store(1u, std::memory_order_release);
+            (void)mprotect((void*)slo, len, PROT_READ | PROT_WRITE);
+            s.dirty_cnt.store(0u, std::memory_order_relaxed);
+            s.overflow.store(0u, std::memory_order_relaxed);
+            s.bitmap_scan_needed.store(0u, std::memory_order_relaxed);
+            if (s.dirty_bytes) std::memset(s.dirty_bytes, 0, s.num_pages);
+            if (s.overflow_bytes) std::memset(s.overflow_bytes, 0, s.num_pages);
+            for (uint32_t pg : r.ww_hot_pages) {
+                if (pg < r.ww_hot_ttl.size()) r.ww_hot_ttl[pg] = 0u;
+            }
+            r.ww_hot_pages.clear();
+            if (r.ww_hot_shadow && r.ww_hot_shadow_len >= pg_geom.size) {
+                (void)madvise(r.ww_hot_shadow, r.ww_hot_shadow_len, MADV_DONTNEED);
+            }
+        } else {
+            s.dirty_cnt.store(0u, std::memory_order_relaxed);
+            s.overflow.store(1u, std::memory_order_release);
+            s.disarmed.store(0u, std::memory_order_release);
+            (void)mprotect((void*)slo, len, PROT_READ);
+        }
+        s.snap_lock.store(0u, std::memory_order_seq_cst);
+        s.snap_owner.store(0u, std::memory_order_release);
+        ++changed;
+    }
+    if (changed > 0u) {
+        fprintf(stderr, "[SmCallLog] WriteWatch %s (%u slabs)\n",
+                disarm ? "DISARMED for idle standby (0 SIGSEGV)" : "RE-ARMED for recording", changed);
+    }
+}
+
 static void harvest_ww_slab_locked(VkDeviceMemory mem, MappedRegion& r, std::vector<uint8_t>& sink, bool rearm) {
     if (r.ww_slot < 0) return;
     WwSlab& s = g_ww_slabs[r.ww_slot];
+    if (s.disarmed.load(std::memory_order_acquire) != 0u) return;
     const bool has_edges = (r.head_unaligned > 0 || r.tail_unaligned > 0);
     uint32_t dcnt = s.dirty_cnt.load(std::memory_order_acquire);
     uint32_t ovf = s.overflow.load(std::memory_order_acquire);

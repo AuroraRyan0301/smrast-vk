@@ -23,6 +23,7 @@ SMRAST_CALLLOG_FASTCDC                     capture
 SMRAST_CALLLOG_GOP                         capture
 SMRAST_CALLLOG_HEADLESS_WSI                capture
 SMRAST_CALLLOG_HOST_WAIT                   capture
+SMRAST_CALLLOG_INIT_FLUSH_MB               capture
 SMRAST_CALLLOG_LAYER_ACTIVE                capture
 SMRAST_CALLLOG_LIVE_DUMP                   capture
 SMRAST_CALLLOG_LIVE_DUMP_SYNC              capture
@@ -47,8 +48,8 @@ SMRAST_CAP_PROFILE                         script
 SMRAST_CAP_QUIET                           script
 SMRAST_CAP_SINGLE_QF                       script
 SMRAST_COMMIT_SHA                          script
-SMRAST_CTS_GPU_NAME                script         Override GPU display name recorded in docs/CTS_DASHBOARD.md
 SMRAST_CPU_PROF                            internal_knob
+SMRAST_CTS_GPU_NAME                script         Override GPU display name recorded in docs/CTS_DASHBOARD.md
 SMRAST_CURAST_DEP_MAX_PX                   internal_knob
 SMRAST_CURAST_MAX_PX                       internal_knob
 SMRAST_DAG_FS_LANES                        replay
@@ -72,6 +73,7 @@ SMRAST_FAULT_TRACE                         debug
 SMRAST_FORCE_COMPUTE_QF                    internal_knob
 SMRAST_GPU_INDEX                           public
 SMRAST_GPU_TIMESTAMPS_SW                   replay
+SMRAST_GPU_UUID                            capture
 SMRAST_HOPPER_CLUSTER                      internal_knob
 SMRAST_HOPPER_CLUSTER_INIT                 internal_knob
 SMRAST_HOPPER_CLUSTER_MAX_TRIS             internal_knob

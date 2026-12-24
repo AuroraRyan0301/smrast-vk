@@ -699,11 +699,13 @@ static void harvest_touched_range_locked(void* const* cb_keys, uint32_t cb_cnt, 
 
 static void harvest_dirty_locked(void* const* cb_keys = nullptr, uint32_t cb_cnt = 0) {
     if (!g_cl.recording) {
+        if (g_cl.post_stop_idle) return;
         if (g_cl.dirty_mode != DirtyMode::MEMCMP) {
             harvest_all_hw_dirty_locked(g_cl.init_stream);
             harvest_touched_range_locked(cb_keys, cb_cnt, g_cl.init_stream);
             mirror_gpu_buf_writes_locked(cb_keys, cb_cnt, g_cl.init_stream);
             g_cl.init_dirty = true;
+            maybe_auto_flush_init_locked(false);
         }
         return;
     }
@@ -741,6 +743,7 @@ static void emit_cbs_locked(void* const* cb_keys, uint32_t count) {
     flush_ds_pending_locked();
     if (!cb_keys || count == 0) return;
     if (!g_cl.recording) {
+        if (g_cl.post_stop_idle) return;
         if (g_cl.dirty_mode != DirtyMode::MEMCMP) {
             g_cl.init_dirty = true;
             for (uint32_t i = 0; i < count; ++i) {
@@ -800,6 +803,7 @@ void sm_calllog_emit_cb_refs(const SmClCbRef* refs, uint32_t count) {
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     flush_ds_pending_locked();
     if (!g_cl.recording) {
+        if (g_cl.post_stop_idle) return;
         if (g_cl.dirty_mode != DirtyMode::MEMCMP) {
             g_cl.init_dirty = true;
             for (uint32_t i = 0; i < count; ++i) {
@@ -867,7 +871,7 @@ uint64_t sm_calllog_emit_submit_mq_v2(uint64_t queue_id, uint8_t compat_slot, ui
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     std::vector<uint8_t>* dst_p = nullptr;
     if (!g_cl.recording) {
-        if (g_cl.dirty_mode == DirtyMode::MEMCMP) return 0ull;
+        if (g_cl.post_stop_idle || g_cl.dirty_mode == DirtyMode::MEMCMP) return 0ull;
         g_cl.init_dirty = true;
         dst_p = &g_cl.init_stream;
     } else {
@@ -912,7 +916,7 @@ void sm_calllog_emit_submit_commit(uint64_t submit_id, int32_t vk_result) {
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     std::vector<uint8_t>* dst_p = g_cl.recording ? &g_cl.cur_stream : &g_cl.init_stream;
     if (!g_cl.recording) {
-        if (g_cl.dirty_mode == DirtyMode::MEMCMP) return;
+        if (g_cl.post_stop_idle || g_cl.dirty_mode == DirtyMode::MEMCMP) return;
         g_cl.init_dirty = true;
     }
     auto& dst = *dst_p;
@@ -929,7 +933,7 @@ void sm_calllog_on_host_wait_sync(uint8_t wait_kind, uint64_t obj_id, uint64_t v
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     std::vector<uint8_t>* dst_p = g_cl.recording ? &g_cl.cur_stream : &g_cl.init_stream;
     if (!g_cl.recording) {
-        if (g_cl.dirty_mode == DirtyMode::MEMCMP) return;
+        if (g_cl.post_stop_idle || g_cl.dirty_mode == DirtyMode::MEMCMP) return;
         g_cl.init_dirty = true;
     }
     auto& dst = *dst_p;
@@ -945,7 +949,7 @@ void sm_calllog_on_acquire_sync(uint64_t swapchain_id, uint32_t img_idx, uint64_
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     std::vector<uint8_t>* dst_p = g_cl.recording ? &g_cl.cur_stream : &g_cl.init_stream;
     if (!g_cl.recording) {
-        if (g_cl.dirty_mode == DirtyMode::MEMCMP) return;
+        if (g_cl.post_stop_idle || g_cl.dirty_mode == DirtyMode::MEMCMP) return;
         g_cl.init_dirty = true;
     }
     auto& dst = *dst_p;
@@ -963,7 +967,7 @@ void sm_calllog_on_present_sync(uint64_t queue_id, uint64_t swapchain_id, uint32
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     std::vector<uint8_t>* dst_p = g_cl.recording ? &g_cl.cur_stream : &g_cl.init_stream;
     if (!g_cl.recording) {
-        if (g_cl.dirty_mode == DirtyMode::MEMCMP) return;
+        if (g_cl.post_stop_idle || g_cl.dirty_mode == DirtyMode::MEMCMP) return;
         g_cl.init_dirty = true;
     }
     auto& dst = *dst_p;
@@ -986,7 +990,7 @@ void sm_calllog_emit_submit_mq(uint8_t queue_slot,
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     std::vector<uint8_t>* dst_p = nullptr;
     if (!g_cl.recording) {
-        if (g_cl.dirty_mode == DirtyMode::MEMCMP) return;
+        if (g_cl.post_stop_idle || g_cl.dirty_mode == DirtyMode::MEMCMP) return;
         g_cl.init_dirty = true;
         dst_p = &g_cl.init_stream;
     } else {
@@ -1067,27 +1071,51 @@ void sm_calllog_on_present(uint64_t frame_id, VkImage present_img, uint32_t w, u
         FILE* rf = fopen(req.c_str(), "r");
         char buf[64]{};
         if (rf) { if (fgets(buf, sizeof(buf), rf)) {} fclose(rf); }
-        unlink(req.c_str());
-        if (strncmp(buf, "start", 5) == 0) {
-            flush_ds_pending_locked();
-            if (g_cl.dirty_mode != DirtyMode::MEMCMP) {
-                harvest_all_hw_dirty_locked(g_cl.init_stream);
-                harvest_touched_range_locked(nullptr, 0u, g_cl.init_stream);
-                g_cl.init_dirty = true;
+        // Leave "snap*" requests intact for sm_calllog_should_dump_live_frame() on the next Present!
+        if (strncmp(buf, "snap", 4) != 0) {
+            unlink(req.c_str());
+            if (strncmp(buf, "start", 5) == 0) {
+                flush_ds_pending_locked();
+                if (g_cl.post_stop_idle) {
+                    g_cl.post_stop_idle = false;
+                    if (g_cl.ww_idle_disarmed) ww_set_idle_disarmed_locked(false);
+                } else if (g_cl.dirty_mode != DirtyMode::MEMCMP) {
+                    harvest_all_hw_dirty_locked(g_cl.init_stream);
+                    harvest_touched_range_locked(nullptr, 0u, g_cl.init_stream);
+                    g_cl.init_dirty = true;
+                    enqueue_init_flush_locked();
+                }
+                g_cl.recording = true;
+                g_cl.cur_stream.clear(); g_cl.cur_cuts.clear(); g_cl.cur_arena.clear(); g_cl.cur_rp_blocks.clear(); g_cl.prev_frame_rp_hashes.clear();
+                fprintf(stderr, "[SmCallLog] Recording STARTED at frame %llu (init_chunks=%u)\n",
+                        (unsigned long long)frame_id, g_cl.init_chunk_seq);
+            } else if (strncmp(buf, "stop", 4) == 0) {
+                flush_ds_pending_locked();
+                g_cl.recording = false;
+                if (g_cl.present_frames == 0ull) enqueue_init_flush_locked();
+                drain_writer();
+                if (g_cl.index_f) fflush(g_cl.index_f);
+                if (g_cl.present_frames > 0ull) {
+                    g_cl.post_stop_idle = true;
+                    ww_set_idle_disarmed_locked(true);
+                }
+                fprintf(stderr, "[SmCallLog] Recording STOPPED at frame %llu (async queue drained, post_stop_idle=%d)\n",
+                        (unsigned long long)frame_id, (int)g_cl.post_stop_idle);
             }
-            g_cl.recording = true;
-            g_cl.cur_stream.clear(); g_cl.cur_cuts.clear(); g_cl.cur_arena.clear(); g_cl.cur_rp_blocks.clear(); g_cl.prev_frame_rp_hashes.clear();
-            fprintf(stderr, "[SmCallLog] Recording STARTED at frame %llu\n", (unsigned long long)frame_id);
-        } else if (strncmp(buf, "stop", 4) == 0) {
-            flush_ds_pending_locked();
-            g_cl.recording = false;
-            enqueue_init_flush_locked();
-            drain_writer();
-            if (g_cl.index_f) fflush(g_cl.index_f);
-            fprintf(stderr, "[SmCallLog] Recording STOPPED at frame %llu (async queue drained)\n", (unsigned long long)frame_id);
         }
     }
-    if (!g_cl.recording) return;
+    if (!g_cl.recording) {
+        if (g_cl.post_stop_idle) {
+            flush_ds_pending_locked();
+            if (!g_cl.init_stream.empty()) g_cl.init_stream.clear();
+            if (!g_cl.init_cuts.empty()) g_cl.init_cuts.clear();
+            if (g_cl.init_arena.size > 0u) g_cl.init_arena.clear();
+            g_cl.init_dirty = false;
+            return;
+        }
+        maybe_auto_flush_init_locked(true);
+        return;
+    }
     uint64_t pt0 = cl_now_us();
     uint64_t scan_us = g_cl.frame_scan_us;
     if (__builtin_expect(g_cl.profile_dirty, 0)) {

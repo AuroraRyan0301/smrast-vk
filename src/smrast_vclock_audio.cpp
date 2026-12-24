@@ -471,6 +471,21 @@ static uint64_t vclock_query_rt_ns() {
     return vclock_query_ns_fast(true);
 }
 
+static void vclock_disarm_to_free() {
+    std::lock_guard<std::mutex> lk(g_vc.mtx);
+    uint64_t rnow = real_mono_ns();
+    ensure_clock_init_locked(rnow);
+    if (g_vc.locked) {
+        uint64_t hi = g_vc.cur_frame_vns + std::min<uint64_t>((uint64_t)g_atomic_intra_qpc.load(std::memory_order_acquire) >> 4, 20000ULL);
+        if (hi > g_vc.last_vns) g_vc.last_vns = hi;
+        g_vc.locked = false;
+        g_atomic_locked.store(false, std::memory_order_release);
+        g_vc.last_real_ns = rnow;
+        g_vc.segment_locked_frame = 0;
+        kusd_update_locked(g_vc.last_vns);
+    }
+}
+
 static uint64_t vclock_step_present() {
     std::lock_guard<std::mutex> lk(g_vc.mtx);
     uint64_t rnow = real_mono_ns();
@@ -946,10 +961,18 @@ void smrast_vclock_on_present(uint64_t fid, uint64_t* out_vclock_ns, uint64_t* o
     uint64_t vns = 0, astart = 0;
     uint32_t acnt = 0;
     if (g_proc_enabled) {
-        if (!g_armed && g_arm_file[0] != '\0' && access(g_arm_file, F_OK) == 0) {
-            g_armed = true;
-            fprintf(stderr, "[SmVClock] ARMED at frame %llu -> locking to %u fps + frame-locked audio!\n",
-                    (unsigned long long)fid, g_vfps);
+        if (g_arm_file[0] != '\0') {
+            const bool want_arm = (access(g_arm_file, F_OK) == 0);
+            if (want_arm && !g_armed) {
+                g_armed = true;
+                fprintf(stderr, "[SmVClock] ARMED at frame %llu -> locking to %u fps + frame-locked audio!\n",
+                        (unsigned long long)fid, g_vfps);
+            } else if (!want_arm && g_armed) {
+                g_armed = false;
+                vclock_disarm_to_free();
+                fprintf(stderr, "[SmVClock] DISARMED at frame %llu -> smooth return to FREE real-time clock\n",
+                        (unsigned long long)fid);
+            }
         }
         if (g_armed) {
             if (g_vfps > 0) vns = vclock_step_present();
@@ -967,6 +990,23 @@ void smrast_vclock_on_present(uint64_t fid, uint64_t* out_vclock_ns, uint64_t* o
     if (out_vclock_ns) *out_vclock_ns = vns;
     if (out_aud_start) *out_aud_start = astart;
     if (out_aud_cnt) *out_aud_cnt = acnt;
+}
+
+void smrast_vclock_set_armed(int armed) {
+    if (!g_proc_enabled) return;
+    bool want = (armed != 0);
+    if (want && !g_armed) {
+        g_armed = true;
+        fprintf(stderr, "[SmVClock] ARMED via API -> locking to %u fps\n", g_vfps);
+    } else if (!want && g_armed) {
+        g_armed = false;
+        vclock_disarm_to_free();
+        fprintf(stderr, "[SmVClock] DISARMED via API -> smooth return to FREE real-time clock\n");
+    }
+}
+
+int smrast_vclock_is_armed(void) {
+    return (g_proc_enabled && g_armed) ? 1 : 0;
 }
 
 int clock_gettime(clockid_t clk_id, struct timespec* tp) {

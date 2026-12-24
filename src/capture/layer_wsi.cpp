@@ -136,7 +136,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_CreateSwapchainKHR(
         }
     }
     bool added_tsrc = false;
-    if (dd->want_live_dump && !(sci.imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
+    if ((dd->want_live_dump || g_sm_calllog_enabled) && !(sci.imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
         sci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         added_tsrc = true;
     }
@@ -653,7 +653,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_QueuePresentKHR(VkQueue q, const VkPresentInfo
                                    wsems.empty() ? nullptr : wsems.data(), (uint32_t)wsems.size(), (int32_t)r);
     }
 
-    if (dd->lockstep) {
+    if (dd->lockstep && sm_calllog_is_recording()) {
         dd->QueueWaitIdle(q);
     }
 

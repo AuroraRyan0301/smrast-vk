@@ -383,7 +383,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateInstance(
     id->GetPhysicalDeviceMemoryProperties = (PFN_vkGetPhysicalDeviceMemoryProperties)gipa(*inst, "vkGetPhysicalDeviceMemoryProperties");
     id->GetPhysicalDeviceFeatures2 = (PFN_vkGetPhysicalDeviceFeatures2)gipa(*inst, "vkGetPhysicalDeviceFeatures2");
     id->GetPhysicalDeviceFeatures2KHR = (PFN_vkGetPhysicalDeviceFeatures2KHR)gipa(*inst, "vkGetPhysicalDeviceFeatures2KHR");
+    id->EnumeratePhysicalDevices = (PFN_vkEnumeratePhysicalDevices)gipa(*inst, "vkEnumeratePhysicalDevices");
+    id->EnumeratePhysicalDeviceGroups = (PFN_vkEnumeratePhysicalDeviceGroups)gipa(*inst, "vkEnumeratePhysicalDeviceGroups");
+    id->EnumeratePhysicalDeviceGroupsKHR = (PFN_vkEnumeratePhysicalDeviceGroupsKHR)gipa(*inst, "vkEnumeratePhysicalDeviceGroupsKHR");
     id->GetPhysicalDeviceProperties = (PFN_vkGetPhysicalDeviceProperties)gipa(*inst, "vkGetPhysicalDeviceProperties");
+    id->GetPhysicalDeviceProperties2 = (PFN_vkGetPhysicalDeviceProperties2)gipa(*inst, "vkGetPhysicalDeviceProperties2");
+    id->GetPhysicalDeviceProperties2KHR = (PFN_vkGetPhysicalDeviceProperties2KHR)gipa(*inst, "vkGetPhysicalDeviceProperties2KHR");
     id->GetPhysicalDeviceQueueFamilyProperties = (PFN_vkGetPhysicalDeviceQueueFamilyProperties)gipa(*inst, "vkGetPhysicalDeviceQueueFamilyProperties");
     id->GetPhysicalDeviceQueueFamilyProperties2 = (PFN_vkGetPhysicalDeviceQueueFamilyProperties2)gipa(*inst, "vkGetPhysicalDeviceQueueFamilyProperties2");
     id->GetPhysicalDeviceQueueFamilyProperties2KHR = (PFN_vkGetPhysicalDeviceQueueFamilyProperties2KHR)gipa(*inst, "vkGetPhysicalDeviceQueueFamilyProperties2KHR");
@@ -395,6 +400,44 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateInstance(
     id->GetPhysicalDeviceSurfaceFormats2KHR = (PFN_vkGetPhysicalDeviceSurfaceFormats2KHR)gipa(*inst, "vkGetPhysicalDeviceSurfaceFormats2KHR");
     id->GetPhysicalDeviceSurfacePresentModesKHR = (PFN_vkGetPhysicalDeviceSurfacePresentModesKHR)gipa(*inst, "vkGetPhysicalDeviceSurfacePresentModesKHR");
     if (const char* hwsi = getenv("SMRAST_CALLLOG_HEADLESS_WSI"); hwsi && atoi(hwsi) != 0) id->headless_wsi = true;
+    if (const char* guuid = getenv("SMRAST_GPU_UUID"); guuid && *guuid) {
+        const char* p = guuid;
+        if ((p[0] == 'G' || p[0] == 'g') && (p[1] == 'P' || p[1] == 'p') && (p[2] == 'U' || p[2] == 'u') && p[3] == '-') p += 4;
+        uint8_t parsed[VK_UUID_SIZE]{};
+        uint32_t nibs = 0u;
+        bool ok = true;
+        for (; *p; ++p) {
+            if (*p == '-' || *p == ' ' || *p == '\t') continue;
+            int v = -1;
+            if (*p >= '0' && *p <= '9') v = *p - '0';
+            else if (*p >= 'a' && *p <= 'f') v = 10 + (*p - 'a');
+            else if (*p >= 'A' && *p <= 'F') v = 10 + (*p - 'A');
+            else { ok = false; break; }
+            if (nibs >= (uint32_t)(VK_UUID_SIZE * 2u)) { ok = false; break; }
+            if ((nibs & 1) == 0) parsed[nibs >> 1] = (uint8_t)(v << 4);
+            else parsed[nibs >> 1] |= (uint8_t)v;
+            ++nibs;
+        }
+        if (ok && nibs == (uint32_t)(VK_UUID_SIZE * 2u)) {
+            id->gpu_filter_active = true;
+            id->gpu_filter_by_uuid = true;
+            std::memcpy(id->gpu_filter_uuid, parsed, VK_UUID_SIZE);
+            id->gpu_filter_raw = guuid;
+        } else {
+            fprintf(stderr, "[SmCallLog-Layer] ERROR: Invalid SMRAST_GPU_UUID='%s' (expected 32 hex chars)\n", guuid);
+        }
+    } else if (const char* gidx = getenv("SMRAST_GPU_INDEX"); gidx && *gidx) {
+        char* endp = nullptr;
+        long v = strtol(gidx, &endp, 10);
+        if (endp && endp != gidx && *endp == '\0' && v >= 0 && v < 256) {
+            id->gpu_filter_active = true;
+            id->gpu_filter_by_uuid = false;
+            id->gpu_filter_index = (int32_t)v;
+            id->gpu_filter_raw = gidx;
+        } else {
+            fprintf(stderr, "[SmCallLog-Layer] ERROR: Invalid SMRAST_GPU_INDEX='%s'\n", gidx);
+        }
+    }
     if (ci && ci->pApplicationInfo) {
         id->has_app_info = true;
         if (ci->pApplicationInfo->pApplicationName) id->app_name = ci->pApplicationInfo->pApplicationName;
@@ -408,6 +451,124 @@ static VKAPI_ATTR VkResult VKAPI_CALL hk_CreateInstance(
         g_inst_map[dkey(*inst)] = id;
     }
     return r;
+}
+
+static VkResult filter_physical_devices(InstData* id, VkInstance inst, std::vector<VkPhysicalDevice>& out) {
+    out.clear();
+    if (!id || !id->EnumeratePhysicalDevices) return VK_ERROR_INITIALIZATION_FAILED;
+    uint32_t total = 0u;
+    VkResult r = id->EnumeratePhysicalDevices(inst, &total, nullptr);
+    if (r != VK_SUCCESS && r != VK_INCOMPLETE) return r;
+    if (total == 0u) return VK_SUCCESS;
+    std::vector<VkPhysicalDevice> all(total);
+    r = id->EnumeratePhysicalDevices(inst, &total, all.data());
+    if (r != VK_SUCCESS && r != VK_INCOMPLETE) return r;
+    all.resize(total);
+    if (!id->gpu_filter_active) {
+        out = std::move(all);
+        return VK_SUCCESS;
+    }
+    VkPhysicalDevice matched = VK_NULL_HANDLE;
+    uint32_t matched_idx = 0u;
+    if (id->gpu_filter_by_uuid) {
+        auto fn_p2 = id->GetPhysicalDeviceProperties2 ? id->GetPhysicalDeviceProperties2 : id->GetPhysicalDeviceProperties2KHR;
+        if (fn_p2) {
+            for (uint32_t i = 0; i < all.size(); ++i) {
+                VkPhysicalDeviceIDProperties idp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES, nullptr};
+                VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &idp};
+                fn_p2(all[i], &p2);
+                if (std::memcmp(idp.deviceUUID, id->gpu_filter_uuid, VK_UUID_SIZE) == 0) {
+                    matched = all[i];
+                    matched_idx = i;
+                    break;
+                }
+            }
+        }
+    } else if (id->gpu_filter_index >= 0 && (uint32_t)id->gpu_filter_index < all.size()) {
+        matched_idx = (uint32_t)id->gpu_filter_index;
+        matched = all[matched_idx];
+    }
+    if (matched != VK_NULL_HANDLE) {
+        out.push_back(matched);
+        if (!id->gpu_filter_logged.exchange(true, std::memory_order_acq_rel)) {
+            VkPhysicalDeviceProperties props{};
+            if (id->GetPhysicalDeviceProperties) id->GetPhysicalDeviceProperties(matched, &props);
+            fprintf(stderr, "[SmCallLog-Layer] Single-GPU filter (%s=%s) -> matched idx=%u '%s' (exposing 1 of %zu GPUs)\n",
+                    id->gpu_filter_by_uuid ? "SMRAST_GPU_UUID" : "SMRAST_GPU_INDEX",
+                    id->gpu_filter_raw.c_str(), matched_idx, props.deviceName, all.size());
+        }
+    } else if (!id->gpu_filter_logged.exchange(true, std::memory_order_acq_rel)) {
+        fprintf(stderr, "[SmCallLog-Layer] ERROR: Single-GPU filter (%s=%s) matched 0 of %zu physical devices (fail-closed)\n",
+                id->gpu_filter_by_uuid ? "SMRAST_GPU_UUID" : "SMRAST_GPU_INDEX",
+                id->gpu_filter_raw.c_str(), all.size());
+    }
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL hk_EnumeratePhysicalDevices(
+    VkInstance inst, uint32_t* pPhysicalDeviceCount, VkPhysicalDevice* pPhysicalDevices) {
+    InstData* id = get_inst(inst);
+    if (!id || !id->EnumeratePhysicalDevices) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!id->gpu_filter_active) {
+        return id->EnumeratePhysicalDevices(inst, pPhysicalDeviceCount, pPhysicalDevices);
+    }
+    if (!pPhysicalDeviceCount) return VK_ERROR_INITIALIZATION_FAILED;
+    std::vector<VkPhysicalDevice> filtered;
+    VkResult r = filter_physical_devices(id, inst, filtered);
+    if (r != VK_SUCCESS) return r;
+    if (!pPhysicalDevices) {
+        *pPhysicalDeviceCount = (uint32_t)filtered.size();
+        return VK_SUCCESS;
+    }
+    uint32_t cap = *pPhysicalDeviceCount;
+    uint32_t n = std::min<uint32_t>(cap, (uint32_t)filtered.size());
+    for (uint32_t i = 0; i < n; ++i) pPhysicalDevices[i] = filtered[i];
+    *pPhysicalDeviceCount = n;
+    return (n < filtered.size()) ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+static VkResult do_EnumeratePhysicalDeviceGroups(
+    PFN_vkEnumeratePhysicalDeviceGroups fn, VkInstance inst,
+    uint32_t* pGroupCount, VkPhysicalDeviceGroupProperties* pGroupProps) {
+    InstData* id = get_inst(inst);
+    if (!id) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!id->gpu_filter_active) {
+        return fn ? fn(inst, pGroupCount, pGroupProps) : VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (!pGroupCount) return VK_ERROR_INITIALIZATION_FAILED;
+    std::vector<VkPhysicalDevice> filtered;
+    VkResult r = filter_physical_devices(id, inst, filtered);
+    if (r != VK_SUCCESS) return r;
+    const uint32_t total = filtered.empty() ? 0u : 1u;
+    if (!pGroupProps) {
+        *pGroupCount = total;
+        return VK_SUCCESS;
+    }
+    if (total == 0u || *pGroupCount == 0u) {
+        *pGroupCount = 0u;
+        return (total > 0u) ? VK_INCOMPLETE : VK_SUCCESS;
+    }
+    VkPhysicalDeviceGroupProperties grp{};
+    grp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES;
+    grp.pNext = pGroupProps[0].pNext;
+    grp.physicalDeviceCount = 1u;
+    grp.physicalDevices[0] = filtered[0];
+    grp.subsetAllocation = VK_FALSE;
+    pGroupProps[0] = grp;
+    *pGroupCount = 1u;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL hk_EnumeratePhysicalDeviceGroups(
+    VkInstance inst, uint32_t* pGroupCount, VkPhysicalDeviceGroupProperties* pGroupProps) {
+    InstData* id = get_inst(inst);
+    return do_EnumeratePhysicalDeviceGroups(id ? id->EnumeratePhysicalDeviceGroups : nullptr, inst, pGroupCount, pGroupProps);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL hk_EnumeratePhysicalDeviceGroupsKHR(
+    VkInstance inst, uint32_t* pGroupCount, VkPhysicalDeviceGroupProperties* pGroupProps) {
+    InstData* id = get_inst(inst);
+    return do_EnumeratePhysicalDeviceGroups(id ? id->EnumeratePhysicalDeviceGroupsKHR : nullptr, inst, pGroupCount, pGroupProps);
 }
 
 static VKAPI_ATTR void VKAPI_CALL hk_DestroyInstance(VkInstance inst, const VkAllocationCallbacks* a) {
@@ -746,6 +907,9 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL smcl_GetInstanceProcAddr(VkInstance i, 
     if (!strcmp(n, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)smcl_GetDeviceProcAddr;
     if (!strcmp(n, "vkCreateInstance")) return (PFN_vkVoidFunction)hk_CreateInstance;
     if (!strcmp(n, "vkDestroyInstance")) return (PFN_vkVoidFunction)hk_DestroyInstance;
+    if (!strcmp(n, "vkEnumeratePhysicalDevices")) return (PFN_vkVoidFunction)hk_EnumeratePhysicalDevices;
+    if (!strcmp(n, "vkEnumeratePhysicalDeviceGroups")) return (PFN_vkVoidFunction)hk_EnumeratePhysicalDeviceGroups;
+    if (!strcmp(n, "vkEnumeratePhysicalDeviceGroupsKHR")) return (PFN_vkVoidFunction)hk_EnumeratePhysicalDeviceGroupsKHR;
     if (!strcmp(n, "vkCreateDevice")) return (PFN_vkVoidFunction)hk_CreateDevice;
     if (!strcmp(n, "vkEnumerateDeviceExtensionProperties")) return (PFN_vkVoidFunction)hk_EnumerateDeviceExtensionProperties;
     if (!strcmp(n, "vkGetPhysicalDeviceQueueFamilyProperties")) return (PFN_vkVoidFunction)hk_GetPhysicalDeviceQueueFamilyProperties;

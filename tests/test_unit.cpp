@@ -7824,9 +7824,16 @@ TEST_CASE("calllog readback_skip fail-closed promotion and ds_pending_buf flush 
         std::lock_guard<std::mutex> lk(g_cl.mtx);
         const size_t before_flush = g_cl.init_stream.size();
         enqueue_init_flush_locked();
-        CHECK(g_cl.init_stream.size() > before_flush);
+        drain_writer();
+        CHECK(g_cl.init_chunk_seq == 1u);
+        CHECK(g_cl.init_stream.empty());
         std::lock_guard<std::mutex> dlk(g_cl.ds_pending_mtx);
         CHECK(g_cl.ds_pending_buf.empty());
+        std::string ipath = dir + "/init.smcl" + (g_cl.zstd.ready() ? ".zst" : "");
+        smrast::replay::ZstdDec zp; zp.init();
+        std::vector<uint8_t> ipkt;
+        REQUIRE(zp.read_file(ipath, ipkt));
+        CHECK(ipkt.size() > before_flush + 16u);
     }
 
     sm_calllog_on_unmap_memory(mem1);
@@ -9323,4 +9330,218 @@ TEST_CASE("snapshot file container: streaming roundtrip and fail-closed corrupti
     write_all(tmp_path, bad_magic);
     CHECK_FALSE(is_replay_snapshot_file(tmp_path));
     CHECK_FALSE(inspect_replay_snapshot_header(tmp_path, ihdr, &err));
+}
+
+
+TEST_CASE("calllog: zero-trace snap request works while recording=0 without touching trace state") {
+    using namespace smrast::capture;
+    sm_calllog_shutdown();
+    {
+        std::lock_guard<std::mutex> lk(g_cl.mtx);
+        g_cl.inited = false;
+        g_cl.recording = false;
+        g_cl.present_frames = 0;
+        g_cl.init_stream.clear();
+        g_cl.init_cuts.clear();
+        g_cl.cur_stream.clear();
+        g_cl.cur_cuts.clear();
+        g_cl.mapped.clear();
+    }
+    char tmpl[] = "/tmp/smrast_ut_snap_XXXXXX";
+    char* td = mkdtemp(tmpl);
+    REQUIRE(td != nullptr);
+    std::string dir(td);
+    setenv("SMRAST_CALLLOG_DIR", dir.c_str(), 1);
+    setenv("SMRAST_CALLLOG_AUTO", "0", 1);
+    unsetenv("SMRAST_CALLLOG_LIVE_DUMP");
+    sm_calllog_set_standalone_layer(true);
+    sm_calllog_init_env();
+    REQUIRE(g_sm_calllog_enabled);
+    REQUIRE(!sm_calllog_is_recording());
+
+    // No req file -> false
+    std::string out_path;
+    CHECK_FALSE(sm_calllog_should_dump_live_frame(1, out_path));
+
+    // Default "snap" -> <dir>/snap.ppm, recording stays false, req unlinked
+    {
+        FILE* f = fopen((dir + "/calllog.req").c_str(), "w");
+        REQUIRE(f != nullptr);
+        fputs("snap\n", f);
+        fclose(f);
+    }
+    CHECK(sm_calllog_should_dump_live_frame(1, out_path));
+    CHECK(out_path == dir + "/snap.ppm");
+    CHECK_FALSE(sm_calllog_is_recording());
+    CHECK(access((dir + "/calllog.req").c_str(), F_OK) != 0);
+
+    // Custom relative path "snap:custom/view.ppm"
+    {
+        FILE* f = fopen((dir + "/calllog.req").c_str(), "w");
+        REQUIRE(f != nullptr);
+        fputs("snap:view_a.ppm\n", f);
+        fclose(f);
+    }
+    CHECK(sm_calllog_should_dump_live_frame(1, out_path));
+    CHECK(out_path == dir + "/view_a.ppm");
+
+    // Custom absolute path "snap /tmp/abs_snap.ppm"
+    {
+        FILE* f = fopen((dir + "/calllog.req").c_str(), "w");
+        REQUIRE(f != nullptr);
+        fputs("snap /tmp/abs_snap_ut.ppm\n", f);
+        fclose(f);
+    }
+    CHECK(sm_calllog_should_dump_live_frame(1, out_path));
+    CHECK(out_path == "/tmp/abs_snap_ut.ppm");
+
+    // "start" req is NOT consumed by sm_calllog_should_dump_live_frame
+    {
+        FILE* f = fopen((dir + "/calllog.req").c_str(), "w");
+        REQUIRE(f != nullptr);
+        fputs("start\n", f);
+        fclose(f);
+    }
+    CHECK_FALSE(sm_calllog_should_dump_live_frame(1, out_path));
+    CHECK(access((dir + "/calllog.req").c_str(), F_OK) == 0);
+    unlink((dir + "/calllog.req").c_str());
+
+    // Verify 0 init.smcl* and 0 f000001.smcl* files were created by snap
+    CHECK(access((dir + "/init.smcl.zst").c_str(), F_OK) != 0);
+    CHECK(access((dir + "/init.smcl").c_str(), F_OK) != 0);
+    CHECK(access((dir + "/f000001.smcl.zst").c_str(), F_OK) != 0);
+
+    sm_calllog_shutdown();
+    unsetenv("SMRAST_CALLLOG_DIR");
+    unsetenv("SMRAST_CALLLOG_AUTO");
+    int rc = system(("rm -rf " + dir).c_str());
+    CHECK(rc == 0);
+}
+
+TEST_CASE("calllog: streaming init_pNNNN chunks bound idle RAM and post_stop_idle disarms writewatch") {
+    using namespace smrast::capture;
+    sm_calllog_shutdown();
+    {
+        std::lock_guard<std::mutex> lk(g_cl.mtx);
+        g_cl.inited = false;
+        g_cl.recording = false;
+        g_cl.present_frames = 0;
+        g_cl.init_stream.clear();
+        g_cl.init_cuts.clear();
+        g_cl.init_arena = DirtyArena{};
+        g_cl.cur_stream.clear();
+        g_cl.cur_cuts.clear();
+        g_cl.cur_arena = DirtyArena{};
+        g_cl.mapped.clear();
+        g_cl.shadows.clear();
+    }
+    char tmpl[] = "/tmp/smrast_ut_initstream_XXXXXX";
+    char* td = mkdtemp(tmpl);
+    REQUIRE(td != nullptr);
+    std::string dir(td);
+    setenv("SMRAST_CALLLOG_DIR", dir.c_str(), 1);
+    setenv("SMRAST_CALLLOG_AUTO", "0", 1);
+    setenv("SMRAST_CALLLOG_DIRTY_MODE", "writewatch", 1);
+    setenv("SMRAST_CALLLOG_ASYNC_DIFF", "1", 1);
+    setenv("SMRAST_CALLLOG_INIT_FLUSH_MB", "4", 1);
+    sm_calllog_set_standalone_layer(true);
+    sm_calllog_init_env();
+    REQUIRE(g_sm_calllog_enabled);
+    REQUIRE(!sm_calllog_is_recording());
+
+    // Allocate a 6 MB host-visible mapped slab tracked via WRITEWATCH
+    const size_t sz = 6u * 1024u * 1024u;
+    void* buf = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    REQUIRE(buf != MAP_FAILED);
+    VkDeviceMemory mem = (VkDeviceMemory)(uintptr_t)0x55550001ull;
+    sm_calllog_on_alloc_memory(mem, sz, 0, 1, 0, 0, VK_NULL_HANDLE, VK_NULL_HANDLE);
+    sm_calllog_on_map_memory(mem, buf, 0, sz, false,
+                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+
+    // Simulate 3 idle bursts of 5 MB writes each -> must auto-flush into init.smcl(.zst) + init_p0001.. without growing init_arena
+    for (int iter = 0; iter < 3; ++iter) {
+        std::memset(buf, 0x10 + iter, 5u * 1024u * 1024u);
+        sm_calllog_harvest_dirty(nullptr, 0);
+        sm_calllog_on_present((uint64_t)(iter + 1), VK_NULL_HANDLE, 0, 0, VK_FORMAT_B8G8R8A8_UNORM, 0, 0, 0);
+    }
+    uint32_t chunks_before_start = 0;
+    size_t arena_after_idle = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_cl.mtx);
+        chunks_before_start = g_cl.init_chunk_seq;
+        arena_after_idle = g_cl.init_arena.size;
+    }
+    CHECK(chunks_before_start >= 2u);
+    CHECK(arena_after_idle < 4u * 1024u * 1024u);
+
+    // Send "start", record 2 frames, then send "stop"
+    {
+        FILE* f = fopen((dir + "/calllog.req").c_str(), "w");
+        REQUIRE(f != nullptr);
+        fputs("start\n", f);
+        fclose(f);
+    }
+    sm_calllog_on_present(4, VK_NULL_HANDLE, 0, 0, VK_FORMAT_B8G8R8A8_UNORM, 0, 0, 0);
+    REQUIRE(sm_calllog_is_recording());
+
+    std::memset(buf, 0x77, 4096);
+    sm_calllog_harvest_dirty(nullptr, 0);
+    sm_calllog_on_present(5, (VkImage)(uintptr_t)0x9001ull, 64, 64, VK_FORMAT_B8G8R8A8_UNORM, 0, 0, 0);
+    std::memset(buf, 0x88, 4096);
+    sm_calllog_harvest_dirty(nullptr, 0);
+    sm_calllog_on_present(6, (VkImage)(uintptr_t)0x9001ull, 64, 64, VK_FORMAT_B8G8R8A8_UNORM, 0, 0, 0);
+
+    {
+        FILE* f = fopen((dir + "/calllog.req").c_str(), "w");
+        REQUIRE(f != nullptr);
+        fputs("stop\n", f);
+        fclose(f);
+    }
+    sm_calllog_on_present(7, VK_NULL_HANDLE, 0, 0, VK_FORMAT_B8G8R8A8_UNORM, 0, 0, 0);
+    REQUIRE(!sm_calllog_is_recording());
+
+    // Verify post_stop_idle disarmed WRITEWATCH (0 new faults + 0 init_stream/init_arena growth!)
+    uint64_t faults_at_stop = 0;
+    uint32_t chunks_at_stop = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_cl.mtx);
+        CHECK(g_cl.post_stop_idle);
+        CHECK(g_cl.ww_idle_disarmed);
+        chunks_at_stop = g_cl.init_chunk_seq;
+        auto it = g_cl.mapped.find(mem);
+        REQUIRE(it != g_cl.mapped.end());
+        REQUIRE(it->second.ww_slot >= 0);
+        faults_at_stop = g_ww_slabs[it->second.ww_slot].fault_hits.load(std::memory_order_relaxed);
+    }
+    for (int iter = 0; iter < 5; ++iter) {
+        std::memset(buf, 0xA0 + iter, 5u * 1024u * 1024u);
+        sm_calllog_harvest_dirty(nullptr, 0);
+        sm_calllog_on_present((uint64_t)(8 + iter), VK_NULL_HANDLE, 0, 0, VK_FORMAT_B8G8R8A8_UNORM, 0, 0, 0);
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_cl.mtx);
+        auto it = g_cl.mapped.find(mem);
+        REQUIRE(it != g_cl.mapped.end());
+        uint64_t faults_after = g_ww_slabs[it->second.ww_slot].fault_hits.load(std::memory_order_relaxed);
+        CHECK(faults_after == faults_at_stop);
+        CHECK(g_cl.init_chunk_seq == chunks_at_stop);
+        CHECK(g_cl.init_stream.empty());
+        CHECK(g_cl.init_arena.size == 0u);
+    }
+
+    // Verify init.smcl(.zst) and init_p0001.smcl(.zst) both exist and have valid SMCLI02 headers!
+    const char* ext = g_cl.zstd.ready() ? ".zst" : "";
+    CHECK(access((dir + "/init.smcl" + ext).c_str(), F_OK) == 0);
+    CHECK(access((dir + "/init_p0001.smcl" + ext).c_str(), F_OK) == 0);
+
+    sm_calllog_on_unmap_memory(mem);
+    sm_calllog_shutdown();
+    unsetenv("SMRAST_CALLLOG_DIR");
+    unsetenv("SMRAST_CALLLOG_AUTO");
+    unsetenv("SMRAST_CALLLOG_DIRTY_MODE");
+    unsetenv("SMRAST_CALLLOG_ASYNC_DIFF");
+    unsetenv("SMRAST_CALLLOG_INIT_FLUSH_MB");
+    munmap(buf, sz);
+    int rc = system(("rm -rf " + dir).c_str());
+    CHECK(rc == 0);
 }

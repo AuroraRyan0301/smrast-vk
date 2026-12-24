@@ -81,6 +81,15 @@ void sm_calllog_init_env() {
     if (const char* sr = getenv("SMRAST_CALLLOG_SKIP_READBACK"); sr && *sr) {
         g_cl.skip_readback_enabled = (atoi(sr) != 0);
     }
+    g_cl.init_chunk_seq = 0u;
+    g_cl.init_flush_bytes = 32ull * 1024ull * 1024ull;
+    g_cl.post_stop_idle = false;
+    g_cl.ww_idle_disarmed = false;
+    if (const char* ifm = getenv("SMRAST_CALLLOG_INIT_FLUSH_MB"); ifm && *ifm) {
+        long mb = atol(ifm);
+        if (mb <= 0) g_cl.init_flush_bytes = 0u;
+        else g_cl.init_flush_bytes = (size_t)std::min<long>(mb, 1024L) * 1024ull * 1024ull;
+    }
     if (g_cl.dirty_mode == DirtyMode::SOFTDIRTY || g_cl.dirty_mode == DirtyMode::AUTO || g_cl.dirty_mode == DirtyMode::UFFD_WP) {
         g_cl.clear_refs_fd = open("/proc/self/clear_refs", O_WRONLY | O_CLOEXEC);
         g_cl.pagemap_fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
@@ -152,10 +161,11 @@ void sm_calllog_init_env() {
                                              : (g_cl.touched_mode_enabled ? "auto(touched+writewatch)" : "auto(writewatch)"));
     g_cl.session_state.store(static_cast<uint8_t>(SmCaptureSessionState::Recording), std::memory_order_release);
     const ClPageGeom& init_pg = cl_page_geom();
-    fprintf(stderr, "[SmCallLog] Enabled v4.1 dir=%s pool=%s dirty=%s ww_gran=%zuKB(mmc=%llu) async_diff=%d dedup_ds=%d fastcdc=%d zstd=%d(L%d,w=%d+%d) gop=%u recording=%d live_dump=%d\n",
+    fprintf(stderr, "[SmCallLog] Enabled v4.1 dir=%s pool=%s dirty=%s ww_gran=%zuKB(mmc=%llu) init_flush=%zuMB async_diff=%d dedup_ds=%d fastcdc=%d zstd=%d(L%d,w=%d+%d) gop=%u recording=%d live_dump=%d\n",
             g_cl.dir.c_str(), g_cl.pool_dir.c_str(), dm_str,
             (static_cast<size_t>(init_pg.ww_gran_pages) * init_pg.size) / 1024u,
             (unsigned long long)init_pg.vm_max_map_count,
+            static_cast<size_t>(g_cl.init_flush_bytes / (1024ull * 1024ull)),
             (int)g_cl.async_diff, (int)g_cl.dedup_ds, (int)g_cl.fastcdc_enabled,
             (int)g_cl.zstd.ready(), g_cl.zstd.level, CallLogState::kFrameWriterThreads, CallLogState::kPoolWriterThreads, g_cl.gop_interval, (int)g_cl.recording, (int)g_cl.live_dump.enabled);
     if (!g_cl.uffd_wp_ready && (g_cl.dirty_mode == DirtyMode::AUTO || g_cl.dirty_mode == DirtyMode::UFFD_WP)) {
@@ -300,6 +310,36 @@ uint64_t sm_calllog_next_frame_id() {
 bool sm_calllog_should_dump_live_frame(uint64_t mono_fid, std::string& out_path) {
     if (!g_sm_calllog_enabled) return false;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
+    // Lightweight zero-trace snapshot via <dir>/calllog.req: "snap" or "snap <path>" or "snap:<path>"
+    // Works regardless of g_cl.recording or SMRAST_CALLLOG_LIVE_DUMP, with zero trace/init writes!
+    if (!g_cl.dir.empty()) {
+        std::string req = g_cl.dir + "/calllog.req";
+        if (access(req.c_str(), F_OK) == 0) {
+            FILE* rf = fopen(req.c_str(), "r");
+            char rbuf[512]{};
+            if (rf) { if (fgets(rbuf, sizeof(rbuf), rf)) {} fclose(rf); }
+            if (strncmp(rbuf, "snap", 4) == 0 &&
+                (rbuf[4] == '\0' || rbuf[4] == '\n' || rbuf[4] == '\r' || rbuf[4] == ' ' || rbuf[4] == '\t' || rbuf[4] == ':')) {
+                unlink(req.c_str());
+                const char* p = rbuf + 4;
+                while (*p == ' ' || *p == '\t' || *p == ':') ++p;
+                std::string custom(p);
+                while (!custom.empty() && (custom.back() == '\n' || custom.back() == '\r' || custom.back() == ' ' || custom.back() == '\t')) {
+                    custom.pop_back();
+                }
+                if (custom.empty()) {
+                    out_path = g_cl.dir + "/snap.ppm";
+                } else if (custom[0] == '/') {
+                    out_path = custom;
+                } else {
+                    out_path = g_cl.dir + "/" + custom;
+                }
+                fprintf(stderr, "[SmCallLog] Zero-trace SNAP requested -> %s (recording=%d)\n",
+                        out_path.c_str(), (int)g_cl.recording);
+                return true;
+            }
+        }
+    }
     if (!g_cl.recording || !g_cl.live_dump.match(mono_fid)) return false;
     char buf[512];
     snprintf(buf, sizeof(buf), "%s/live_f%06llu.ppm", g_cl.live_dir.c_str(), (unsigned long long)mono_fid);

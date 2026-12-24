@@ -624,7 +624,8 @@ void encoder_loop() {
             ej = std::move(g_cl.e_queue.front());
             g_cl.e_queue.pop_front();
             g_cl.e_busy = true;
-            if (g_cl.e_queue.size() == 31u) g_cl.e_drain_cv.notify_all();
+            const size_t qsz = g_cl.e_queue.size();
+            if (qsz == 31u || qsz == 15u || qsz == 7u) g_cl.e_drain_cv.notify_all();
         }
         WriteJob job;
         job.is_init = ej.is_init;
@@ -674,7 +675,7 @@ void encoder_loop() {
             append_bytes(job.pkt, ej.raw_ops.data() + prev_off, ej.raw_ops.size() - prev_off);
         }
         if (g_cl.dedup_ds) {
-            if (ej.is_init) g_cl.ds_tracker = SmDescStateTracker{};
+            if (ej.is_init && ej.init_chunk_idx == 0u) g_cl.ds_tracker = SmDescStateTracker{};
             dedup_copy_ds_in_pkt(job.pkt, ej.is_init ? 16u : 28u, g_cl.ds_tracker);
         }
         job.delta_b = delta_b;
@@ -693,7 +694,7 @@ void encoder_loop() {
 
         {
             std::lock_guard<std::mutex> lk(g_cl.e_mtx);
-            if (ej.arena.ptr && ej.arena.cap <= 128ull * 1024ull * 1024ull && g_cl.free_arenas.size() < 8u) {
+            if (ej.arena.ptr && ej.arena.cap <= 64ull * 1024ull * 1024ull && g_cl.free_arenas.size() < 4u) {
                 ej.arena.clear();
                 g_cl.free_arenas.push_back(std::move(ej.arena));
             }
@@ -816,38 +817,79 @@ void writer_loop() {
     if (cctx && g_cl.zstd.free_cctx) g_cl.zstd.free_cctx(cctx);
 }
 
+static std::string alloc_init_chunk_path_locked(uint32_t& out_idx) {
+    out_idx = g_cl.init_chunk_seq++;
+    if (out_idx == 0u) {
+        return g_cl.dir + "/init.smcl" + (g_cl.zstd.ready() ? ".zst" : "");
+    }
+    char ibuf[512];
+    snprintf(ibuf, sizeof(ibuf), "%s/init_p%04u.smcl%s",
+             g_cl.dir.c_str(), out_idx, g_cl.zstd.ready() ? ".zst" : "");
+    return std::string(ibuf);
+}
+
 void enqueue_init_flush_locked() {
+    if (g_cl.post_stop_idle) return;
     if (!g_cl.recording) flush_ds_pending_locked();
-    if (!g_cl.init_dirty || (g_cl.init_stream.empty() && g_cl.init_cuts.empty())) return;
+    if (g_cl.init_stream.empty() && g_cl.init_cuts.empty()) {
+        g_cl.init_dirty = false;
+        return;
+    }
+    if (!g_cl.init_dirty) return;
+    uint32_t cidx = 0u;
+    std::string chunk_path = alloc_init_chunk_path_locked(cidx);
     if (g_cl.async_diff && g_cl.w_started) {
         EncodeJob ij;
         ij.is_init = true;
-        ij.path = g_cl.dir + "/init.smcl" + (g_cl.zstd.ready() ? ".zst" : "");
-        ij.raw_ops = g_cl.init_stream; // copy since init_stream is cumulative across flushes
+        ij.init_chunk_idx = cidx;
+        ij.path = std::move(chunk_path);
+        ij.raw_ops = std::move(g_cl.init_stream);
         ij.cuts = std::move(g_cl.init_cuts);
         ij.arena = std::move(g_cl.init_arena);
+        g_cl.init_stream.clear();
+        g_cl.init_cuts.clear();
         g_cl.init_dirty = false;
         {
-            std::lock_guard<std::mutex> elk(g_cl.e_mtx);
+            std::unique_lock<std::mutex> elk(g_cl.e_mtx);
+            if (g_cl.e_queue.size() >= 32u) {
+                g_cl.e_drain_cv.wait(elk, [] { return g_cl.e_queue.size() < 16u || g_cl.e_stop; });
+            }
             g_cl.e_queue.push_back(std::move(ij));
+            if (!g_cl.free_arenas.empty()) {
+                g_cl.init_arena = std::move(g_cl.free_arenas.back());
+                g_cl.free_arenas.pop_back();
+            }
         }
         g_cl.e_cv.notify_one();
         return;
     }
     WriteJob ij;
     ij.is_init = true;
-    ij.path = g_cl.dir + "/init.smcl" + (g_cl.zstd.ready() ? ".zst" : "");
+    ij.path = std::move(chunk_path);
     ij.pkt.reserve(g_cl.init_stream.size() + 16);
     append_u64(ij.pkt, 0x003230494C434D53ull); // "SMCLI02\0"
     append_u32(ij.pkt, 2u);
     append_u32(ij.pkt, 0u);
     append_bytes(ij.pkt, g_cl.init_stream.data(), g_cl.init_stream.size());
+    std::vector<uint8_t>().swap(g_cl.init_stream);
+    g_cl.init_cuts.clear();
+    g_cl.init_arena = DirtyArena{};
     g_cl.init_dirty = false;
     {
         std::lock_guard<std::mutex> wlk(g_cl.w_mtx);
         g_cl.w_queue.push_back(std::move(ij));
     }
     g_cl.w_cv.notify_one();
+}
+
+void maybe_auto_flush_init_locked(bool half_threshold) {
+    if (g_cl.recording || g_cl.post_stop_idle || g_cl.present_frames != 0ull) return;
+    if (g_cl.init_flush_bytes == 0u || !g_cl.w_started || !g_cl.init_dirty) return;
+    const size_t thresh = half_threshold ? std::max<size_t>(4ull * 1024ull * 1024ull, g_cl.init_flush_bytes / 2u)
+                                         : g_cl.init_flush_bytes;
+    if (g_cl.init_arena.size >= thresh || g_cl.init_stream.size() >= thresh || g_cl.init_cuts.size() >= 16384u) {
+        enqueue_init_flush_locked();
+    }
 }
 
 void drain_writer() {

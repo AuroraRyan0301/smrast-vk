@@ -261,6 +261,7 @@ struct WwSlab {
     std::atomic<uint64_t> xthread_fault_gen{0u}; // cross-thread bounded-spin fallback generation
     std::atomic<uint64_t> fault_hits{0u};
     std::atomic<uint64_t> spin_fallbacks{0u}; // bounded-spin / reentrant fallbacks (0 deadlocks)
+    std::atomic<uint32_t> disarmed{0u};       // 1 when parked in post-stop idle (0 SIGSEGV faults)
 };
 
 
@@ -364,6 +365,7 @@ struct StreamCut {
 
 struct EncodeJob {
     bool is_init = false;
+    uint32_t init_chunk_idx = 0;
     uint64_t frame_id = 0;
     bool is_gop = false;
     std::string path;
@@ -555,11 +557,15 @@ struct CallLogState {
     std::vector<uint32_t> ww_pages_scratch;
     ZstdApi zstd;
 
-    // Global object creation log (persisted to <dir>/init.smcl.zst)
+    // Global object creation & pre-capture init log (streamed to <dir>/init.smcl.zst + init_pNNNN.smcl.zst)
     std::vector<uint8_t> init_stream;
     std::vector<StreamCut> init_cuts;
     DirtyArena init_arena;
     bool init_dirty = false;
+    uint32_t init_chunk_seq = 0;
+    size_t init_flush_bytes = 32ull * 1024ull * 1024ull; // SMRAST_CALLLOG_INIT_FLUSH_MB (default 32 MB)
+    bool post_stop_idle = false;    // true after stop when present_frames > 0 (protects completed trace, 0 idle growth)
+    bool ww_idle_disarmed = false;  // true while WRITEWATCH slabs are mprotect(RW) parked in post_stop_idle
 
     // Global deduplicated resource pool index (own mutex so async encoder never contends with game thread!)
     struct PoolBlobKey {
@@ -800,10 +806,18 @@ struct CallLogState {
         if (pagemap_fd >= 0) { close(pagemap_fd); pagemap_fd = -1; }
         scanner.shutdown();
         if (w_started) {
-            if (init_dirty && (!init_stream.empty() || !init_cuts.empty()) && !dir.empty()) {
+            if (!post_stop_idle && init_dirty && (!init_stream.empty() || !init_cuts.empty()) && !dir.empty()) {
                 EncodeJob ij;
                 ij.is_init = true;
-                ij.path = dir + "/init.smcl" + (zstd.ready() ? ".zst" : "");
+                ij.init_chunk_idx = init_chunk_seq++;
+                if (ij.init_chunk_idx == 0u) {
+                    ij.path = dir + "/init.smcl" + (zstd.ready() ? ".zst" : "");
+                } else {
+                    char ibuf[512];
+                    snprintf(ibuf, sizeof(ibuf), "%s/init_p%04u.smcl%s",
+                             dir.c_str(), ij.init_chunk_idx, zstd.ready() ? ".zst" : "");
+                    ij.path = ibuf;
+                }
                 ij.raw_ops = std::move(init_stream);
                 ij.cuts = std::move(init_cuts);
                 ij.arena = std::move(init_arena);
@@ -980,6 +994,8 @@ void dedup_copy_ds_in_pkt(std::vector<uint8_t>& pkt, size_t body_off, SmDescStat
 void encoder_loop();
 void writer_loop();
 void enqueue_init_flush_locked();
+void maybe_auto_flush_init_locked(bool half_threshold = false);
+void ww_set_idle_disarmed_locked(bool disarm);
 void drain_writer();
 
 } // namespace smrast::capture
