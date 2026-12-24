@@ -86,6 +86,7 @@ struct SharedBlobCache {
     size_t cur_bytes = 0;
 
     std::shared_ptr<const std::vector<uint8_t>> get(uint64_t key) const;
+    void insert_prebuilt(uint64_t h0, uint64_t h1, std::shared_ptr<const std::vector<uint8_t>> blob);
     std::shared_ptr<const std::vector<uint8_t>> get_or_load(const std::string& pool_dir, const ZstdDec& zstd,
                                                             uint64_t h0, uint64_t h1, const char* ext);
 };

@@ -1,4 +1,5 @@
 #include "smrast_trace_compiler.h"
+#include "smrast/replay/snapshot.h"
 
 #include <cerrno>
 #include <climits>
@@ -113,6 +114,11 @@ static void print_usage(const char* argv0) {
             "  --gop-size <N>             Pack N frames per .smgp.zst for cross-frame zstd --long (default: 32, 0=per-frame)\n"
             "  --zstd-long <0|20..28>     Zstd LDM windowLog (default: 27 = 128 MB, 0=off)\n"
             "  --zstd-level <1..19>       Zstd compression level for compiled frames (default: 3)\n"
+            "  --byte-shuffle             Enable adaptive 4-byte float32 plane shuffle on UPLOAD_BATCH\n"
+            "  --pack-gop-cbs             Embed GOP-local .cb blobs into SMGP01 v2 packs (Zstd --long)\n"
+            "  --snapshot-cas <dir>       Deduplicate SMSN01 snapshot bulk sections into shared CAS dir\n"
+            "  --snapshot-recompress      Recompress SMSN01 snapshot at --zstd-level (without CAS)\n"
+            "  --archive                  Archival preset: gop=128, zstd=10, long=27, shuffle4, pack-gop-cbs, snap-recompress\n"
             "  --max-frames <N>           Compile only first N frames (default: 0 = all)\n",
             argv0);
 }
@@ -125,6 +131,11 @@ int main(int argc, char** argv) {
     SmTraceCompileOptions opts;
     opts.src_dir = argv[1];
     opts.dst_dir = argv[2];
+    std::string snapshot_cas_dir;
+    bool snapshot_recompress = false;
+    bool explicit_gop = false;
+    bool explicit_zstd_level = false;
+    bool archive_preset = false;
 
     for (int i = 3; i < argc; ++i) {
         if (strcmp(argv[i], "--coalesce-gap") == 0 && i + 1 < argc) {
@@ -147,10 +158,22 @@ int main(int argc, char** argv) {
             opts.trim_start_frame = strtoull(argv[++i], nullptr, 10);
         } else if (strcmp(argv[i], "--gop-size") == 0 && i + 1 < argc) {
             opts.gop_size = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
+            explicit_gop = true;
         } else if (strcmp(argv[i], "--zstd-long") == 0 && i + 1 < argc) {
             opts.zstd_long_log = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--zstd-level") == 0 && i + 1 < argc) {
             opts.zstd_level = atoi(argv[++i]);
+            explicit_zstd_level = true;
+        } else if (strcmp(argv[i], "--byte-shuffle") == 0) {
+            opts.byte_shuffle = true;
+        } else if (strcmp(argv[i], "--pack-gop-cbs") == 0) {
+            opts.pack_gop_cbs = true;
+        } else if (strcmp(argv[i], "--snapshot-cas") == 0 && i + 1 < argc) {
+            snapshot_cas_dir = strip_slashes(argv[++i]);
+        } else if (strcmp(argv[i], "--snapshot-recompress") == 0) {
+            snapshot_recompress = true;
+        } else if (strcmp(argv[i], "--archive") == 0) {
+            archive_preset = true;
         } else if (strcmp(argv[i], "--max-frames") == 0 && i + 1 < argc) {
             opts.max_frames = strtoull(argv[++i], nullptr, 10);
         } else if (strcmp(argv[i], "--hermetic-pool") == 0 && i + 1 < argc) {
@@ -169,6 +192,13 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (archive_preset) {
+        if (!explicit_gop) opts.gop_size = 128u;
+        if (!explicit_zstd_level) opts.zstd_level = 10;
+        opts.byte_shuffle = true;
+        opts.pack_gop_cbs = true;
+        snapshot_recompress = true;
+    }
     const std::string src_clean = strip_slashes(opts.src_dir);
     const std::string dst_clean = strip_slashes(opts.dst_dir);
     const std::string src_snap = src_clean + "/snapshot.smsn";
@@ -209,9 +239,30 @@ int main(int argc, char** argv) {
 
     std::string carried_snap_method;
     uint64_t carried_snap_bytes = 0ull;
+    smrast::replay::SnapCasStats snap_cas_stats{};
     if (has_mid_snapshot) {
         const std::string dst_snap = dst_clean + "/snapshot.smsn";
-        if (!carry_over_snapshot(src_snap, dst_snap, opts.pool_closure, carried_snap_method, carried_snap_bytes)) {
+        if (!snapshot_cas_dir.empty() || snapshot_recompress) {
+            std::string serr;
+            if (!smrast::replay::snap_compress_to_cas(src_snap, dst_snap, snapshot_cas_dir,
+                                                      opts.zstd_level, 8, snap_cas_stats, &serr)) {
+                fprintf(stderr, "[smrast_trace_compile] ERROR: snapshot compression failed: %s\n", serr.c_str());
+                return 2;
+            }
+            carried_snap_method = snapshot_cas_dir.empty() ? "recompress" : "cas";
+            carried_snap_bytes = snap_cas_stats.dst_file_bytes;
+            if (!snapshot_cas_dir.empty()) {
+                const std::string dst_cas_link = dst_clean + "/snap_cas";
+                char rcas[PATH_MAX]{};
+                const std::string cas_abs = (realpath(snapshot_cas_dir.c_str(), rcas) != nullptr)
+                    ? std::string(rcas) : snapshot_cas_dir;
+                unlink(dst_cas_link.c_str());
+                if (symlink(cas_abs.c_str(), dst_cas_link.c_str()) != 0) {
+                    fprintf(stderr, "[smrast_trace_compile] WARN: failed symlinking %s -> %s: %s\n",
+                            dst_cas_link.c_str(), cas_abs.c_str(), strerror(errno));
+                }
+            }
+        } else if (!carry_over_snapshot(src_snap, dst_snap, opts.pool_closure, carried_snap_method, carried_snap_bytes)) {
             fprintf(stderr, "[smrast_trace_compile] ERROR: failed carrying over %s -> %s: %s\n",
                     src_snap.c_str(), dst_snap.c_str(), strerror(errno));
             return 2;
@@ -282,6 +333,23 @@ int main(int argc, char** argv) {
     printf("  Submits           : %llu total (%llu flattened to single-queue)\n",
            static_cast<unsigned long long>(st.submits_in),
            static_cast<unsigned long long>(st.submits_flattened));
+    if (st.upload_shuffle_batches_out > 0 || st.gop_cbs_packed > 0) {
+        printf("  Archive codecs    : SHUFFLE4 batches=%llu | GOP-packed CBs=%llu (%.2f MB raw)\n",
+               static_cast<unsigned long long>(st.upload_shuffle_batches_out),
+               static_cast<unsigned long long>(st.gop_cbs_packed),
+               static_cast<double>(st.gop_cb_raw_bytes) / mb);
+    }
+    if (has_mid_snapshot && (carried_snap_method == "cas" || carried_snap_method == "recompress")) {
+        printf("  Snapshot (%s)     : %.2f MB -> %.2f MB (CAS chunks: %llu total, %llu new [%.2f MB], %llu reused, %.2f MB zero)\n",
+               carried_snap_method.c_str(),
+               static_cast<double>(snap_cas_stats.src_file_bytes) / mb,
+               static_cast<double>(snap_cas_stats.dst_file_bytes) / mb,
+               static_cast<unsigned long long>(snap_cas_stats.cas_chunks_total),
+               static_cast<unsigned long long>(snap_cas_stats.cas_chunks_new),
+               static_cast<double>(snap_cas_stats.cas_new_disk_bytes) / mb,
+               static_cast<unsigned long long>(snap_cas_stats.cas_chunks_reused),
+               static_cast<double>(snap_cas_stats.zero_chunk_bytes) / mb);
+    }
     printf("  Pipeline hints    : depth1=%llu, depth2+=%llu\n",
            static_cast<unsigned long long>(st.frames_depth1),
            static_cast<unsigned long long>(st.frames_depth2));

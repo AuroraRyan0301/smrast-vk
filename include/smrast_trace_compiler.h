@@ -18,10 +18,12 @@ static constexpr uint8_t SMCL_OP_FRAME_PIPELINE_HINT_CODE = 0x70u;
 static constexpr uint8_t SMCL_UPLOAD_FLAG_DISJOINT_ALIGNED = 1u << 0;
 static constexpr uint8_t SMCL_UPLOAD_FLAG_WAR_FREE         = 1u << 1;
 static constexpr uint8_t SMCL_UPLOAD_FLAG_XOR              = 1u << 2; // payload is XOR'd against previous committed GPU shadow
+static constexpr uint8_t SMCL_UPLOAD_FLAG_SHUFFLE4         = 1u << 3; // payload is 4-byte plane-shuffled (IEEE-754 float32 transpose)
 
 // Multi-frame GOP Pack container (.smgp.zst) for cross-frame Zstd Long-Distance Matching (--long)
-static constexpr uint64_t SM_GOP_PACK_MAGIC   = 0x00313050474D53ull; // "SMGP01\0\0"
-static constexpr uint32_t SM_GOP_PACK_VERSION = 1u;
+static constexpr uint64_t SM_GOP_PACK_MAGIC     = 0x00313050474D53ull; // "SMGP01\0\0"
+static constexpr uint32_t SM_GOP_PACK_VERSION   = 1u;
+static constexpr uint32_t SM_GOP_PACK_VERSION_2 = 2u; // v2 embeds GOP-local .cb pool blobs in the same Zstd --long stream
 
 struct SmGopFrameEntry {
     uint64_t frame_id = 0;
@@ -29,6 +31,21 @@ struct SmGopFrameEntry {
     uint32_t raw_len = 0;
 };
 static_assert(sizeof(SmGopFrameEntry) == 16u, "SmGopFrameEntry must be 16 bytes");
+
+struct SmGopBlobEntry {
+    uint64_t h0 = 0;
+    uint64_t h1 = 0;
+    uint64_t raw_off = 0;
+    uint32_t raw_len = 0;
+    uint32_t flags = 0;
+};
+static_assert(sizeof(SmGopBlobEntry) == 32u, "SmGopBlobEntry must be 32 bytes");
+
+struct SmGopBlobInput {
+    uint64_t h0 = 0;
+    uint64_t h1 = 0;
+    std::vector<uint8_t> data;
+};
 
 static constexpr uint8_t SMCL_PIPE_HINT_DS_HAZARD_PREV1    = 1u << 0;
 static constexpr uint8_t SMCL_PIPE_HINT_LIFECYCLE_OP       = 1u << 1;
@@ -63,6 +80,8 @@ public:
     uint32_t coalesce_gap() const { return coalesce_gap_; }
     void set_adaptive_xor(bool enable) { adaptive_xor_ = enable; }
     bool adaptive_xor() const { return adaptive_xor_; }
+    void set_byte_shuffle(bool enable) { byte_shuffle_ = enable; }
+    bool byte_shuffle() const { return byte_shuffle_; }
 
     // Register allocation / free of a host-visible memory object.
     void on_alloc_mem(uint64_t mem_id, uint64_t size_bytes);
@@ -100,6 +119,7 @@ public:
     uint64_t stat_input_bytes = 0;
     uint64_t stat_output_batches = 0;
     uint64_t stat_output_xor_batches = 0;
+    uint64_t stat_output_shuffle_batches = 0;
     uint64_t stat_output_spans = 0;
     uint64_t stat_output_bytes = 0;
     uint64_t stat_noop_epochs = 0;
@@ -122,6 +142,7 @@ private:
 
     uint32_t coalesce_gap_ = 256u;
     bool adaptive_xor_ = true;
+    bool byte_shuffle_ = false;
     std::unordered_map<uint64_t, MemShadow> mems_;
     std::vector<uint64_t> dirty_mems_;
     bool default_untracked_external_ = false;
@@ -259,10 +280,16 @@ void sm_encode_upload_batch(const SmUploadBatch& batch, std::vector<uint8_t>& ou
 void sm_encode_pipeline_hint(const SmFramePipelineHint& hint, std::vector<uint8_t>& out);
 
 // Multi-frame GOP pack encode/decode helpers (.smgp / .smgp.zst)
+void sm_shuffle4(const uint8_t* src, uint8_t* dst, size_t len) noexcept;
+void sm_unshuffle4(const uint8_t* src, uint8_t* dst, size_t len) noexcept;
 void sm_encode_gop_pack(const std::vector<std::pair<uint64_t, std::vector<uint8_t>>>& frames,
                         std::vector<uint8_t>& out_pack);
+void sm_encode_gop_pack_v2(const std::vector<std::pair<uint64_t, std::vector<uint8_t>>>& frames,
+                           const std::vector<SmGopBlobInput>& blobs,
+                           std::vector<uint8_t>& out_pack);
 bool sm_decode_gop_pack_index(const uint8_t* pack_data, size_t pack_len,
-                              std::vector<SmGopFrameEntry>& out_entries);
+                              std::vector<SmGopFrameEntry>& out_entries,
+                              std::vector<SmGopBlobEntry>* out_blobs = nullptr);
 
 // Pass 5 helper: Exact 2-Bank Ping-Pong Descriptor Set Renamer (DX11 MAP_WRITE_DISCARD for Bindless Heaps).
 // Guarantees Bank[cur_bank] holds 100% bit-exact logical state before every submit while
@@ -327,6 +354,8 @@ struct SmTraceCompileOptions {
     uint32_t keep_large_pool_kb = 1u;   // Keep POOL_BLOB_REF/CHUNKS_REF >= N KB in pool/ to avoid duplicating pooled assets (0 = inline all)
     bool optimize_mem = true;
     bool adaptive_xor = true;           // Adaptive frame-to-frame XOR on UPLOAD_BATCH (only when strictly more sparse)
+    bool byte_shuffle = false;          // Adaptive 4-byte IEEE-754 plane shuffle on aligned UPLOAD_BATCH payloads
+    bool pack_gop_cbs = false;          // Embed GOP-local .cb pool blobs into SMGP01 v2 packs (Zstd --long cross-frame CB compression)
     bool optimize_copy_ds = true;
     bool prune_dead_objects = true;     // Pass 4: prune never-bound pipelines & dead shader modules
     bool rename_ds_pingpong = true;     // Pass 5: 2-bank ping-pong renaming for dynamic bindless descriptor sets
@@ -353,6 +382,9 @@ struct SmTraceCompileStats {
     uint64_t mem_bytes_in = 0;
     uint64_t upload_batches_out = 0;
     uint64_t upload_xor_batches_out = 0;
+    uint64_t upload_shuffle_batches_out = 0;
+    uint64_t gop_cbs_packed = 0;
+    uint64_t gop_cb_raw_bytes = 0;
     uint64_t upload_spans_out = 0;
     uint64_t upload_bytes_out = 0;
     uint64_t copy_ds_ops_in = 0;

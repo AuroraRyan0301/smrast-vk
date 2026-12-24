@@ -481,21 +481,13 @@ struct FrameStreamReader {
             for (const auto& gf : gop_files) {
                 std::vector<uint8_t> pack;
                 if (!zstd.read_file(dir + "/" + gf, pack) || pack.size() < 16u) return false;
-                uint64_t magic = 0u; uint32_t ver = 0u, nf = 0u;
-                std::memcpy(&magic, pack.data() + 0u, 8u);
-                std::memcpy(&ver,   pack.data() + 8u, 4u);
-                std::memcpy(&nf,    pack.data() + 12u, 4u);
-                if (magic != SM_GOP_PACK_MAGIC || ver != SM_GOP_PACK_VERSION) return false;
-                const size_t tbl_off = 16u;
-                const size_t data_base = tbl_off + static_cast<size_t>(nf) * sizeof(SmGopFrameEntry);
-                if (data_base > pack.size()) return false;
-                for (uint32_t i = 0u; i < nf; ++i) {
-                    SmGopFrameEntry ent{};
-                    std::memcpy(&ent, pack.data() + tbl_off + i * sizeof(SmGopFrameEntry), sizeof(ent));
-                    if (static_cast<size_t>(ent.raw_off) + ent.raw_len > pack.size() || ent.raw_len < 28u) return false;
+                std::vector<SmGopFrameEntry> gents;
+                std::vector<SmGopBlobEntry> gblobs;
+                if (!sm_decode_gop_pack_index(pack.data(), pack.size(), gents, &gblobs)) return false;
+                for (const auto& ent : gents) {
                     uint64_t pkt_fid = 0u;
                     std::memcpy(&pkt_fid, pack.data() + ent.raw_off + 8u, 8u);
-                    if (pkt_fid != ent.frame_id) return false; // GOP index fid MUST match embedded SMCL01 fid!
+                    if (pkt_fid != ent.frame_id) return false;
                     std::vector<uint8_t> f(pack.data() + ent.raw_off, pack.data() + ent.raw_off + ent.raw_len);
                     out_frames.emplace_back(ent.frame_id, std::move(f));
                     if (max_frames > 0u && out_frames.size() >= max_frames) return true;

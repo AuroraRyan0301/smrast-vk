@@ -177,6 +177,7 @@ SMRAST_SHADER_DIR                          public
 SMRAST_SHADER_STATS                        debug
 SMRAST_SHADER_STATS_JSON                   debug
 SMRAST_SINGLE_QUEUE                        internal_knob
+SMRAST_SNAP_CAS_DIR                        replay
 SMRAST_SOFTDIRTY_QUIESCENT                 capture
 SMRAST_STRICT_NO_DROP                      public dual_read
 SMRAST_STRICT_NO_DROP_ABORT                internal_knob

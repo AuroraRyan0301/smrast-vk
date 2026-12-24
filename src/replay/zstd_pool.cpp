@@ -334,6 +334,26 @@ std::shared_ptr<const std::vector<uint8_t>> SharedBlobCache::get(uint64_t key) c
     return (it != map.end()) ? it->second : nullptr;
 }
 
+void SharedBlobCache::insert_prebuilt(uint64_t h0, uint64_t h1, std::shared_ptr<const std::vector<uint8_t>> blob) {
+    if (!blob) return;
+    const uint64_t ck = pool_cache_key(h0, h1);
+    const size_t sz = blob->size();
+    std::lock_guard<std::mutex> lk(mtx);
+    if (map.find(ck) != map.end()) return;
+    map.emplace(ck, std::move(blob));
+    order.push_back(ck);
+    cur_bytes += sz;
+    while (cur_bytes > max_bytes && order.size() > 1u) {
+        uint64_t old_k = order.front();
+        order.pop_front();
+        auto oit = map.find(old_k);
+        if (oit != map.end()) {
+            cur_bytes -= oit->second->size();
+            map.erase(oit);
+        }
+    }
+}
+
 std::shared_ptr<const std::vector<uint8_t>> SharedBlobCache::get_or_load(const std::string& pool_dir, const ZstdDec& zstd,
                                                                          uint64_t h0, uint64_t h1, const char* ext) {
     uint64_t ck = pool_cache_key(h0, h1);
@@ -984,7 +1004,16 @@ void GopPrefetcher::worker_loop() {
         std::vector<std::shared_ptr<PrefetchedFrame>> frames;
         if (zstd.read_file(dir + "/" + gop_files[gidx], *gop_buf)) {
             std::vector<SmGopFrameEntry> entries;
-            if (sm_decode_gop_pack_index(gop_buf->data(), gop_buf->size(), entries)) {
+            std::vector<SmGopBlobEntry> blob_entries;
+            if (sm_decode_gop_pack_index(gop_buf->data(), gop_buf->size(), entries, &blob_entries)) {
+                std::unordered_map<uint64_t, std::shared_ptr<const std::vector<uint8_t>>> gop_blobs;
+                gop_blobs.reserve(blob_entries.size());
+                for (const auto& be : blob_entries) {
+                    const uint64_t ck = pool_cache_key(be.h0, be.h1);
+                    auto bv = std::make_shared<std::vector<uint8_t>>(
+                        gop_buf->data() + be.raw_off, gop_buf->data() + be.raw_off + be.raw_len);
+                    gop_blobs.emplace(ck, std::move(bv));
+                }
                 frames.reserve(entries.size());
                 std::vector<PrefetchRef> refs;
                 for (const auto& e : entries) {
@@ -1001,8 +1030,15 @@ void GopPrefetcher::worker_loop() {
                             uint64_t ck = pool_cache_key(r.h0, r.h1);
                             if (pf->blobs.count(ck)) continue;
                             const bool is_cb = (r.ext[0] == 'c' && r.ext[1] == 'b');
-                            auto& cache = is_cb ? cb_cache : chunk_cache;
-                            auto b = cache.get_or_load(pool_dir, zstd, r.h0, r.h1, r.ext);
+                            std::shared_ptr<const std::vector<uint8_t>> b;
+                            if (is_cb) {
+                                auto git = gop_blobs.find(ck);
+                                if (git != gop_blobs.end()) b = git->second;
+                            }
+                            if (!b) {
+                                auto& cache = is_cb ? cb_cache : chunk_cache;
+                                b = cache.get_or_load(pool_dir, zstd, r.h0, r.h1, r.ext);
+                            }
                             if (b) {
                                 if (is_cb) scan_cb_blob_bind_pipes(b->data(), b->size(), pf->bind_pipe_ids);
                                 pf->blobs.emplace(ck, std::move(b));

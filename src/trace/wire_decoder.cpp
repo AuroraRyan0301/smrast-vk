@@ -399,6 +399,7 @@ bool decode_smcl_stream(CheckedCursor& c, SmclWireCallbacks& cb) {
             case SMCL_OP_UPLOAD_BATCH: {
                 uint8_t flags = c.u8(); (void)c.u8(); (void)c.u8();
                 const bool is_xor = ((flags & SMCL_UPLOAD_FLAG_XOR) != 0u);
+                const bool is_shuf4 = ((flags & SMCL_UPLOAD_FLAG_SHUFFLE4) != 0u);
                 uint32_t mcnt = c.u32(); uint32_t tpay = c.u32();
                 if (!c.ok || mcnt > c.remaining() / 12u) { c.ok = false; break; }
                 struct VSpan { uint64_t off; uint32_t len; };
@@ -423,6 +424,13 @@ bool decode_smcl_stream(CheckedCursor& c, SmclWireCallbacks& cb) {
                 if (!c.ok || span_total != static_cast<uint64_t>(tpay)) { c.ok = false; break; }
                 const uint8_t* ptr = c.bytes(tpay);
                 if (c.ok && ptr) {
+                    std::vector<uint8_t> unshuf_tmp;
+                    if (is_shuf4) {
+                        if ((tpay & 3u) != 0u) { c.ok = false; break; }
+                        unshuf_tmp.resize(tpay);
+                        sm_unshuffle4(ptr, unshuf_tmp.data(), tpay);
+                        ptr = unshuf_tmp.data();
+                    }
                     uint64_t poff = 0;
                     for (const auto& g : grps) {
                         for (const auto& sp : g.spans) {

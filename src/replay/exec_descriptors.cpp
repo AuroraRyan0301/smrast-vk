@@ -858,6 +858,14 @@ bool VkReplayEngine::exec_op_descriptors(uint8_t op, Cursor& c, const std::strin
         const uint8_t* payload = c.bytes(total_payload);
         if (payload && total_payload > 0 && mcnt > 0) {
             const bool is_xor = ((flags & SMCL_UPLOAD_FLAG_XOR) != 0u);
+            const bool is_shuf4 = ((flags & SMCL_UPLOAD_FLAG_SHUFFLE4) != 0u);
+            std::vector<uint8_t> unshuf_tmp;
+            if (is_shuf4) {
+                if ((total_payload & 3u) != 0u) { c.ok = false; stat_decode_errors++; break; }
+                unshuf_tmp.resize(total_payload);
+                sm_unshuffle4(payload, unshuf_tmp.data(), total_payload);
+                payload = unshuf_tmp.data();
+            }
             if (is_xor) stat_xor_ops += total_spans;
             auto apply_span_to_shadow = [&](uint64_t mid, uint64_t off, const uint8_t* src, uint32_t len, uint8_t* opt_dst) -> const uint8_t* {
                 if (__builtin_expect(pending_ind_ib_epochs > 0u, 0)) flush_pending_ind_ib_for_mem(mid);

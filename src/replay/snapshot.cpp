@@ -3,7 +3,10 @@
 #include "smrast_asset_index.h"
 
 #include <algorithm>
+#include <array>
+#include <cstdlib>
 #include <cstring>
+#include <errno.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -993,6 +996,31 @@ bool SnapshotWriter::write_section(uint32_t tag,
     return true;
 }
 
+bool SnapshotWriter::write_preencoded_section(uint32_t tag, uint8_t codec,
+                                              const uint8_t* prefix, size_t prefix_len,
+                                              uint64_t data_raw_len,
+                                              const uint8_t* comp_data, size_t comp_len,
+                                              std::string* err_out) {
+    if (!fp_) {
+        if (err_out) *err_out = "snapshot writer not open";
+        return false;
+    }
+    total_raw_bytes_ += data_raw_len;
+    total_comp_bytes_ += static_cast<uint64_t>(comp_len);
+    uint8_t sh[25];
+    const uint32_t pl32 = static_cast<uint32_t>(prefix_len);
+    const uint64_t cl64 = static_cast<uint64_t>(comp_len);
+    std::memcpy(sh + 0u,  &tag,          4u);
+    sh[4u] = codec;
+    std::memcpy(sh + 5u,  &pl32,         4u);
+    std::memcpy(sh + 9u,  &data_raw_len, 8u);
+    std::memcpy(sh + 17u, &cl64,         8u);
+    if (!write_raw(sh, sizeof(sh), err_out)) return false;
+    if (prefix_len > 0u && !write_raw(prefix, prefix_len, err_out)) return false;
+    if (comp_len > 0u && !write_raw(comp_data, comp_len, err_out)) return false;
+    return true;
+}
+
 bool SnapshotWriter::finish(std::string& out_sha256_hex, std::string* err_out) {
     if (!fp_) {
         if (err_out) *err_out = "snapshot writer not open";
@@ -1041,6 +1069,13 @@ SnapshotReader::~SnapshotReader() {
     close();
 }
 
+void SnapshotReader::add_cas_dir(const std::string& dir) {
+    if (dir.empty()) return;
+    if (std::find(cas_dirs_.begin(), cas_dirs_.end(), dir) == cas_dirs_.end()) {
+        cas_dirs_.push_back(dir);
+    }
+}
+
 void SnapshotReader::close() {
     if (fp_) {
         std::fclose(fp_);
@@ -1075,6 +1110,15 @@ bool SnapshotReader::open(const std::string& path, const ZstdDec& zstd, Snapshot
     zstd_ = &zstd;
     eof_verified_ = false;
     bytes_read_ = 0ull;
+    {
+        const size_t slash = path.find_last_of('/');
+        const std::string sdir = (slash == std::string::npos) ? std::string(".") : path.substr(0u, slash);
+        add_cas_dir(sdir + "/snap_cas");
+        add_cas_dir(sdir + "/../snap_cas");
+        if (const char* env_cas = std::getenv("SMRAST_SNAP_CAS_DIR"); env_cas && env_cas[0]) {
+            add_cas_dir(env_cas);
+        }
+    }
 
     struct stat st{};
     if (stat(path.c_str(), &st) != 0 || st.st_size < 48) {
@@ -1180,6 +1224,82 @@ bool SnapshotReader::next_section(SnapshotSectionView& out_sec, bool& out_eof, s
                                                 static_cast<size_t>(drl)) ||
             out_sec.data.size() != static_cast<size_t>(drl)) {
             if (err_out) *err_out = "snapshot Zstd decompression failed or size mismatch";
+            return false;
+        }
+    } else if (codec == kSnapCodecCasChunks) {
+        constexpr size_t kEntBytes = 37u;
+        comp_scratch_.resize(static_cast<size_t>(clen));
+        if (clen < 4ull || !read_raw_hashed(comp_scratch_.data(), static_cast<size_t>(clen), err_out)) {
+            if (err_out && err_out->empty()) *err_out = "truncated CAS chunk table";
+            return false;
+        }
+        uint32_t nchk = 0u;
+        std::memcpy(&nchk, comp_scratch_.data(), 4u);
+        if (static_cast<uint64_t>(nchk) * kEntBytes + 4ull != clen) {
+            if (err_out) *err_out = "malformed CAS chunk table length";
+            return false;
+        }
+        out_sec.data.resize(static_cast<size_t>(drl));
+        uint64_t dst_off = 0ull;
+        std::vector<uint8_t> chk_raw;
+        for (uint32_t ci = 0u; ci < nchk; ++ci) {
+            const uint8_t* ep = comp_scratch_.data() + 4u + static_cast<size_t>(ci) * kEntBytes;
+            const uint8_t cflags = ep[0u];
+            uint32_t cl32 = 0u;
+            std::memcpy(&cl32, ep + 1u, 4u);
+            const uint8_t* want_sha = ep + 5u;
+            if (dst_off + cl32 > drl) {
+                if (err_out) *err_out = "CAS chunk exceeds section raw_len";
+                return false;
+            }
+            if (cflags == 1u) {
+                if (cl32 > 0u) std::memset(out_sec.data.data() + dst_off, 0, cl32);
+                dst_off += cl32;
+                continue;
+            }
+            if (cflags != 0u) {
+                if (err_out) *err_out = "unknown CAS chunk entry flags";
+                return false;
+            }
+            if (!zstd_) {
+                if (err_out) *err_out = "zstd decoder unavailable for CAS chunk";
+                return false;
+            }
+            static const char kHex[] = "0123456789abcdef";
+            char fname[48];
+            for (int bi = 0; bi < 16; ++bi) {
+                fname[bi * 2]     = kHex[(want_sha[bi] >> 4) & 0xFu];
+                fname[bi * 2 + 1] = kHex[want_sha[bi] & 0xFu];
+            }
+            std::memcpy(fname + 32, ".snchk.zst", 11);
+            std::string found;
+            struct stat cst{};
+            for (const auto& cdir : cas_dirs_) {
+                std::string cand = cdir + "/" + fname;
+                if (stat(cand.c_str(), &cst) == 0 && S_ISREG(cst.st_mode)) {
+                    found = std::move(cand);
+                    break;
+                }
+            }
+            if (found.empty()) {
+                if (err_out) *err_out = std::string("missing snapshot CAS chunk: ") + fname;
+                return false;
+            }
+            chk_raw.clear();
+            if (!zstd_->read_file(found, chk_raw) || chk_raw.size() != static_cast<size_t>(cl32)) {
+                if (err_out) *err_out = std::string("corrupt or size-mismatched CAS chunk: ") + found;
+                return false;
+            }
+            const auto got_sha = smrast::common::sha256_bytes(chk_raw.data(), chk_raw.size());
+            if (std::memcmp(got_sha.data(), want_sha, 32u) != 0) {
+                if (err_out) *err_out = std::string("CAS chunk SHA-256 integrity mismatch: ") + found;
+                return false;
+            }
+            if (cl32 > 0u) std::memcpy(out_sec.data.data() + dst_off, chk_raw.data(), cl32);
+            dst_off += cl32;
+        }
+        if (dst_off != drl) {
+            if (err_out) *err_out = "CAS chunk total length mismatch";
             return false;
         }
     } else {
@@ -1338,6 +1458,255 @@ bool is_replay_snapshot_file(const std::string& path) {
     const bool ok = (std::fread(&magic, 1u, 8u, f) == 8u);
     std::fclose(f);
     return ok && magic == kSnapshotMagic;
+}
+
+
+namespace {
+
+const std::array<uint64_t, 256>& snap_gear_table() noexcept {
+    static const std::array<uint64_t, 256> tbl = []() {
+        std::array<uint64_t, 256> t{};
+        uint64_t s = 0x9E3779B97F4A7C15ull;
+        for (size_t i = 0; i < 256u; ++i) {
+            uint64_t z = (s += 0x9E3779B97F4A7C15ull);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+            t[i] = z ^ (z >> 31);
+        }
+        return t;
+    }();
+    return tbl;
+}
+
+size_t fastcdc_next_chunk(const uint8_t* data, size_t len) noexcept {
+    constexpr size_t kMin = 32u * 1024u;
+    constexpr size_t kAvg = 64u * 1024u;
+    constexpr size_t kMax = 256u * 1024u;
+    constexpr uint64_t kMaskS = (1ull << 18) - 1ull;
+    constexpr uint64_t kMaskL = (1ull << 14) - 1ull;
+    if (len <= kMin) return len;
+    const size_t lim = std::min(len, kMax);
+    const size_t mid = std::min(lim, kAvg);
+    const auto& gear = snap_gear_table();
+    uint64_t fp = 0ull;
+    size_t i = kMin;
+    for (; i < mid; ++i) {
+        fp = (fp << 1) + gear[data[i]];
+        if ((fp & kMaskS) == 0ull) return i + 1u;
+    }
+    for (; i < lim; ++i) {
+        fp = (fp << 1) + gear[data[i]];
+        if ((fp & kMaskL) == 0ull) return i + 1u;
+    }
+    return lim;
+}
+
+bool snap_mkdir_p(const std::string& dir) {
+    if (dir.empty()) return false;
+    struct stat st{};
+    if (stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) return true;
+    std::string cur;
+    size_t pos = 0u;
+    if (dir[0] == '/') { cur = "/"; pos = 1u; }
+    while (pos <= dir.size()) {
+        size_t sl = dir.find('/', pos);
+        std::string part = (sl == std::string::npos) ? dir.substr(pos) : dir.substr(pos, sl - pos);
+        if (!part.empty()) {
+            if (!cur.empty() && cur.back() != '/') cur.push_back('/');
+            cur += part;
+            if (mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) return false;
+        }
+        if (sl == std::string::npos) break;
+        pos = sl + 1u;
+    }
+    return true;
+}
+
+} // namespace
+
+bool snap_compress_to_cas(const std::string& src_path, const std::string& dst_path,
+                          const std::string& cas_dir, int zstd_level, int zstd_workers,
+                          SnapCasStats& out_stats, std::string* err_out) {
+    out_stats = SnapCasStats{};
+    struct stat sst{};
+    if (stat(src_path.c_str(), &sst) != 0 || !S_ISREG(sst.st_mode)) {
+        if (err_out) *err_out = "source snapshot missing: " + src_path;
+        return false;
+    }
+    out_stats.src_file_bytes = static_cast<uint64_t>(sst.st_size);
+
+    ZstdDec dec;
+    if (!dec.init()) {
+        if (err_out) *err_out = "libzstd.so.1 unavailable for snapshot compression";
+        return false;
+    }
+    SnapshotReader reader;
+    if (!cas_dir.empty()) reader.add_cas_dir(cas_dir);
+    SnapshotHeader hdr{};
+    if (!reader.open(src_path, dec, hdr, err_out)) return false;
+
+    const bool use_cas = !cas_dir.empty();
+    if (use_cas && !snap_mkdir_p(cas_dir)) {
+        if (err_out) *err_out = "failed creating snapshot CAS dir: " + cas_dir;
+        return false;
+    }
+
+    ZstdEnc chunk_enc;
+    if (use_cas && !chunk_enc.init(zstd_level, std::min(zstd_workers, 4))) {
+        if (err_out) *err_out = "libzstd.so.1 encoder unavailable for snapshot CAS";
+        return false;
+    }
+
+    SnapshotWriter writer;
+    if (!writer.open(dst_path, hdr, zstd_level, zstd_workers, err_out)) return false;
+
+    std::vector<uint8_t> cas_table;
+    std::vector<uint8_t> comp_buf;
+    static const char kHex[] = "0123456789abcdef";
+
+    bool eof = false;
+    SnapshotSectionView sec;
+    while (!eof) {
+        if (!reader.next_section(sec, eof, err_out)) {
+            writer.abort();
+            return false;
+        }
+        if (sec.tag == kSnapSecEnd) break;
+
+        const bool is_bulk = (sec.tag == kSnapSecMemChunk ||
+                              sec.tag == kSnapSecImgSubres ||
+                              sec.tag == kSnapSecImgBatch ||
+                              sec.tag == kSnapSecAsBlob);
+        if (use_cas && is_bulk && !sec.is_all_zero() && sec.data.size() >= 4u * 1024u) {
+            out_stats.raw_bulk_bytes += sec.data.size();
+            cas_table.clear();
+            cas_table.resize(4u, 0u);
+            uint32_t nchk = 0u;
+            size_t off = 0u;
+            const size_t total = sec.data.size();
+            while (off < total) {
+                const uint8_t* ptr = sec.data.data() + off;
+                const size_t rem = total - off;
+                size_t clen = 0u;
+                bool is_zero_chk = false;
+                // Detect >=16 KiB all-zero runs (at 4 KiB stride) so zero-padded VRAM collapses to 0 bytes in CAS!
+                if (rem >= 16384u && snap_is_all_zero(ptr, 16384u)) {
+                    size_t zlen = 16384u;
+                    const size_t zmax = std::min<size_t>(rem, 4u * 1024u * 1024u);
+                    while (zlen + 4096u <= zmax && snap_is_all_zero(ptr + zlen, 4096u)) {
+                        zlen += 4096u;
+                    }
+                    if (zlen < zmax && snap_is_all_zero(ptr + zlen, zmax - zlen)) {
+                        zlen = zmax;
+                    }
+                    clen = zlen;
+                    is_zero_chk = true;
+                } else {
+                    clen = fastcdc_next_chunk(ptr, rem);
+                    // Trim trailing >=16 KiB zero run out of a non-zero chunk so next iteration emits ALL_ZERO cleanly
+                    if (clen >= 32768u && snap_is_all_zero(ptr + clen - 16384u, 16384u)) {
+                        size_t trim = 16384u;
+                        while (clen - trim >= 16384u + 4096u && snap_is_all_zero(ptr + clen - trim - 4096u, 4096u)) {
+                            trim += 4096u;
+                        }
+                        clen -= trim;
+                    }
+                    is_zero_chk = snap_is_all_zero(ptr, clen);
+                }
+                const uint32_t cl32 = static_cast<uint32_t>(clen);
+                out_stats.cas_chunks_total++;
+                if (is_zero_chk) {
+                    out_stats.zero_chunk_bytes += clen;
+                    const size_t pos = cas_table.size();
+                    cas_table.resize(pos + 37u, 0u);
+                    cas_table[pos] = 1u;
+                    std::memcpy(cas_table.data() + pos + 1u, &cl32, 4u);
+                } else {
+                    const auto sha = smrast::common::sha256_bytes(ptr, clen);
+                    char fname[48];
+                    for (int bi = 0; bi < 16; ++bi) {
+                        fname[bi * 2]     = kHex[(sha[bi] >> 4) & 0xFu];
+                        fname[bi * 2 + 1] = kHex[sha[bi] & 0xFu];
+                    }
+                    std::memcpy(fname + 32, ".snchk.zst", 11);
+                    const std::string cpath = cas_dir + "/" + fname;
+                    struct stat cst{};
+                    if (stat(cpath.c_str(), &cst) == 0 && S_ISREG(cst.st_mode) && cst.st_size > 0) {
+                        out_stats.cas_chunks_reused++;
+                        out_stats.cas_reused_raw_bytes += clen;
+                    } else {
+                        if (!chunk_enc.compress_buffer(ptr, clen, comp_buf)) {
+                            if (err_out) *err_out = "CAS chunk Zstd compression failed";
+                            writer.abort();
+                            return false;
+                        }
+                        const std::string ctmp = cpath + ".tmp." +
+                            std::to_string(static_cast<unsigned long long>(getpid()));
+                        FILE* cf = std::fopen(ctmp.c_str(), "wb");
+                        if (!cf) {
+                            if (err_out) *err_out = "failed opening CAS chunk tmp: " + ctmp;
+                            writer.abort();
+                            return false;
+                        }
+                        const bool wok = (std::fwrite(comp_buf.data(), 1u, comp_buf.size(), cf) == comp_buf.size()) &&
+                                         (std::fclose(cf) == 0);
+                        if (!wok) {
+                            unlink(ctmp.c_str());
+                            if (err_out) *err_out = "failed writing CAS chunk: " + ctmp;
+                            writer.abort();
+                            return false;
+                        }
+                        if (rename(ctmp.c_str(), cpath.c_str()) != 0) {
+                            unlink(ctmp.c_str());
+                            if (stat(cpath.c_str(), &cst) != 0) {
+                                if (err_out) *err_out = "failed committing CAS chunk: " + cpath;
+                                writer.abort();
+                                return false;
+                            }
+                        } else {
+                            out_stats.cas_chunks_new++;
+                            out_stats.cas_new_disk_bytes += comp_buf.size();
+                        }
+                    }
+                    const size_t pos = cas_table.size();
+                    cas_table.resize(pos + 37u);
+                    cas_table[pos] = 0u;
+                    std::memcpy(cas_table.data() + pos + 1u, &cl32, 4u);
+                    std::memcpy(cas_table.data() + pos + 5u, sha.data(), 32u);
+                }
+                nchk++;
+                off += clen;
+            }
+            std::memcpy(cas_table.data(), &nchk, 4u);
+            if (!writer.write_preencoded_section(sec.tag, kSnapCodecCasChunks,
+                                                 sec.prefix.empty() ? nullptr : sec.prefix.data(), sec.prefix.size(),
+                                                 sec.data.size(),
+                                                 cas_table.data(), cas_table.size(), err_out)) {
+                writer.abort();
+                return false;
+            }
+        } else if (sec.is_all_zero()) {
+            if (!writer.write_preencoded_section(sec.tag, kSnapCodecAllZero,
+                                                 sec.prefix.empty() ? nullptr : sec.prefix.data(), sec.prefix.size(),
+                                                 sec.data_raw_len, nullptr, 0u, err_out)) {
+                writer.abort();
+                return false;
+            }
+        } else {
+            if (!writer.write_section(sec.tag,
+                                      sec.prefix.empty() ? nullptr : sec.prefix.data(), sec.prefix.size(),
+                                      sec.data.empty() ? nullptr : sec.data.data(), sec.data.size(),
+                                      is_bulk, err_out)) {
+                writer.abort();
+                return false;
+            }
+        }
+    }
+
+    std::string out_sha;
+    if (!writer.finish(out_sha, err_out)) return false;
+    out_stats.dst_file_bytes = writer.total_disk_bytes();
+    return true;
 }
 
 } // namespace smrast::replay

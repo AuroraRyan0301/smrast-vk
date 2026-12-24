@@ -867,6 +867,7 @@ struct TraceCompileState {
     struct RewrittenCb { uint64_t h0; uint64_t h1; uint32_t raw_len; };
     std::unordered_map<uint64_t, RewrittenCb> rewritten_cb_cache;
     std::unordered_set<uint64_t> written_compiled_cbs;
+    std::unordered_map<uint64_t, std::vector<uint8_t>> inmem_compiled_cbs;
 
     struct PoolCache {
         std::unordered_map<uint64_t, std::vector<uint8_t>> map;
@@ -997,10 +998,14 @@ struct TraceCompileState {
         Hash128 nh = hash128_bytes(new_cb.data(), new_cb.size());
         const uint64_t nck = cb_key(nh.h0, nh.h1);
         if (written_compiled_cbs.insert(nck).second) {
-            char opath[512];
-            snprintf(opath, sizeof(opath), "%s/%016llx%016llx.cb.zst", pool_compiled_dir.c_str(),
-                     static_cast<unsigned long long>(nh.h0), static_cast<unsigned long long>(nh.h1));
-            zstd.write_zst_file(opath, new_cb, opts.zstd_level, &compiled_cb_disk_bytes);
+            if (opts.pack_gop_cbs && opts.gop_size > 0u) {
+                inmem_compiled_cbs.emplace(nck, std::move(new_cb));
+            } else {
+                char opath[512];
+                snprintf(opath, sizeof(opath), "%s/%016llx%016llx.cb.zst", pool_compiled_dir.c_str(),
+                         static_cast<unsigned long long>(nh.h0), static_cast<unsigned long long>(nh.h1));
+                zstd.write_zst_file(opath, new_cb, opts.zstd_level, &compiled_cb_disk_bytes);
+            }
             cbs_rewritten++;
         }
         RewrittenCb res{nh.h0, nh.h1, static_cast<uint32_t>(new_cb.size())};
@@ -2143,6 +2148,7 @@ static bool materialize_referenced_pool_closure(const std::string& src_pool,
                                                 const std::string& compiled_pool_dir,
                                                 SmPoolClosureMode mode,
                                                 const PoolRefCollector& col,
+                                                const std::unordered_set<uint64_t>& embedded_cb_keys,
                                                 uint64_t& out_files) {
     out_files = 0u;
     struct stat st{};
@@ -2173,6 +2179,7 @@ static bool materialize_referenced_pool_closure(const std::string& src_pool,
     if (mkdir(dst_pool.c_str(), 0755) != 0 && errno != EEXIST) return false;
     std::set<std::string> materialized_rel;
     for (const auto& r : col.refs) {
+        if (r.ext == "cb" && embedded_cb_keys.count(cb_key(r.h0, r.h1))) continue;
         // If this CB was rewritten into pool_compiled, no need to copy raw CB from src_pool
         if (r.ext == "cb" && !find_pool_file_exact(compiled_pool_dir, r.h0, r.h1, "cb").empty()) continue;
         std::string sp = find_pool_file(src_pool, r.h0, r.h1, r.ext.c_str());
@@ -2235,6 +2242,7 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
 
     TraceCompileState st(opts);
     st.mem_opt.set_adaptive_xor(opts.adaptive_xor);
+    st.mem_opt.set_byte_shuffle(opts.byte_shuffle);
     if (!st.zstd.init()) {
         fprintf(stderr, "[smrast_trace_compile] ERROR: libzstd not available\n");
         return false;
@@ -2243,6 +2251,16 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
     char src_real[PATH_MAX]{};
     std::string src_abs = (realpath(opts.src_dir.c_str(), src_real) != nullptr) ? std::string(src_real) : opts.src_dir;
     st.pool_dir = src_abs + "/pool";
+    {
+        struct stat pst{};
+        if (stat(st.pool_dir.c_str(), &pst) != 0 || !S_ISDIR(pst.st_mode)) {
+            const std::string parent_pool = src_abs + "/../pool";
+            if (stat(parent_pool.c_str(), &pst) == 0 && S_ISDIR(pst.st_mode)) {
+                char rpb[PATH_MAX]{};
+                st.pool_dir = (realpath(parent_pool.c_str(), rpb) != nullptr) ? std::string(rpb) : parent_pool;
+            }
+        }
+    }
     {
         struct stat snap_st{};
         if (stat((src_abs + "/snapshot.smsn").c_str(), &snap_st) == 0) {
@@ -2335,7 +2353,7 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
         return false;
     }
     if (opts.rename_ds_pingpong && opts.optimize_copy_ds && !st.prescan.pingpong_remap.empty()) {
-        mkdir(st.pool_compiled_dir.c_str(), 0755);
+        if (!(opts.pack_gop_cbs && opts.gop_size > 0u)) mkdir(st.pool_compiled_dir.c_str(), 0755);
         st.pingpong_active = true;
         for (const auto& kv : st.prescan.pingpong_remap) {
             st.pingpong.register_pingpong_set(kv.first, kv.second);
@@ -2371,7 +2389,8 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
             out_stats.dst_raw_bytes += out_init.size();
             const bool need_pool_refs_init = (opts.pool_closure != SmPoolClosureMode::Symlink) || !st.src_pool_compiled_dir.empty();
             if (need_pool_refs_init) collect_packet_pool_refs(out_init.data(), out_init.size(), pool_refs);
-            if (!st.zstd.write_zst_file(stage_dir + "/init.smcl.zst", out_init, std::min(opts.zstd_level, 1), &out_stats.dst_disk_bytes, 0, 8)) {
+            const int init_zlvl = (opts.zstd_level > 3) ? opts.zstd_level : std::min(opts.zstd_level, 1);
+            if (!st.zstd.write_zst_file(stage_dir + "/init.smcl.zst", out_init, init_zlvl, &out_stats.dst_disk_bytes, 0, 8)) {
                 fprintf(stderr, "[smrast_trace_compile] ERROR: failed writing init.smcl.zst\n");
                 return false;
             }
@@ -2453,9 +2472,23 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
     std::vector<std::pair<uint64_t, std::vector<uint8_t>>> gop_frames;
     std::vector<uint8_t> gop_pack_buf;
     uint32_t gop_idx = 0;
+    std::unordered_set<uint64_t> embedded_cb_keys;
+    std::vector<SmGopBlobInput> gop_blobs;
+    std::unordered_set<uint64_t> gop_blob_seen;
+    size_t gop_raw_accum = 0u;
+    constexpr size_t kMaxGopRawBytes = 512ull * 1024ull * 1024ull;
     auto flush_gop_pack = [&]() -> bool {
         if (gop_frames.empty()) return true;
-        sm_encode_gop_pack(gop_frames, gop_pack_buf);
+        if (opts.pack_gop_cbs && !gop_blobs.empty()) {
+            sm_encode_gop_pack_v2(gop_frames, gop_blobs, gop_pack_buf);
+            for (const auto& b : gop_blobs) {
+                embedded_cb_keys.insert(cb_key(b.h0, b.h1));
+                out_stats.gop_cbs_packed++;
+                out_stats.gop_cb_raw_bytes += b.data.size();
+            }
+        } else {
+            sm_encode_gop_pack(gop_frames, gop_pack_buf);
+        }
         char fn[64];
         snprintf(fn, sizeof(fn), "g%06u.smgp.zst", gop_idx++);
         if (!st.zstd.write_zst_file(stage_dir + "/" + fn, gop_pack_buf, opts.zstd_level,
@@ -2466,6 +2499,9 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
         written_artifacts.push_back(fn);
         out_stats.gop_packs_written++;
         gop_frames.clear();
+        gop_blobs.clear();
+        gop_blob_seen.clear();
+        gop_raw_accum = 0u;
         return true;
     };
 
@@ -2562,9 +2598,35 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
                 collect_packet_pool_refs(full_out.data(), full_out.size(), pool_refs);
             }
             if (opts.gop_size > 0u) {
+                gop_raw_accum += full_out.size();
+                if (opts.pack_gop_cbs) {
+                    PoolRefCollector frefs;
+                    collect_packet_pool_refs(full_out.data(), full_out.size(), frefs);
+                    for (const auto& r : frefs.refs) {
+                        if (r.ext != "cb") continue;
+                        const uint64_t ck = cb_key(r.h0, r.h1);
+                        if (!gop_blob_seen.insert(ck).second) continue;
+                        auto imit = st.inmem_compiled_cbs.find(ck);
+                        if (imit != st.inmem_compiled_cbs.end()) {
+                            SmGopBlobInput bi{r.h0, r.h1, imit->second};
+                            gop_raw_accum += bi.data.size();
+                            gop_blobs.push_back(std::move(bi));
+                        } else {
+                            std::string sp = find_pool_file_exact(st.pool_compiled_dir, r.h0, r.h1, "cb");
+                            if (sp.empty()) sp = find_src_pool_file(st.pool_dir, st.src_pool_compiled_dir, r.h0, r.h1, "cb");
+                            if (!sp.empty()) {
+                                SmGopBlobInput bi{r.h0, r.h1, {}};
+                                if (st.zstd.read_file(sp, bi.data)) {
+                                    gop_raw_accum += bi.data.size();
+                                    gop_blobs.push_back(std::move(bi));
+                                }
+                            }
+                        }
+                    }
+                }
                 gop_frames.push_back({fid, std::move(full_out)});
                 full_out.clear();
-                if (gop_frames.size() >= opts.gop_size) {
+                if (gop_frames.size() >= opts.gop_size || gop_raw_accum >= kMaxGopRawBytes) {
                     if (!flush_gop_pack()) return false;
                 }
             } else {
@@ -2607,6 +2669,7 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
     out_stats.mem_bytes_in = st.mem_opt.stat_input_bytes;
     out_stats.upload_batches_out = st.mem_opt.stat_output_batches;
     out_stats.upload_xor_batches_out = st.mem_opt.stat_output_xor_batches;
+    out_stats.upload_shuffle_batches_out = st.mem_opt.stat_output_shuffle_batches;
     out_stats.upload_spans_out = st.mem_opt.stat_output_spans;
     out_stats.upload_bytes_out = st.mem_opt.stat_output_bytes;
     out_stats.copy_ds_ops_in = st.ds_opt.stat_copy_ops_in;
@@ -2636,10 +2699,10 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
 
     // R3-15: Materialize ONLY the minimal referenced pool closure (not all unreferenced files in src pool!)
     uint64_t pool_blobs_materialized = 0u;
-    if (!materialize_referenced_pool_closure(src_abs + "/pool", st.src_pool_compiled_dir,
+    if (!materialize_referenced_pool_closure(st.pool_dir, st.src_pool_compiled_dir,
                                              stage_dir + "/pool",
                                              st.pool_compiled_dir, opts.pool_closure,
-                                             pool_refs, pool_blobs_materialized)) {
+                                             pool_refs, embedded_cb_keys, pool_blobs_materialized)) {
         fprintf(stderr, "[smrast_trace_compile] ERROR: failed materializing referenced hermetic pool closure\n");
         return false;
     }
@@ -2658,6 +2721,8 @@ bool sm_compile_trace_dir(const SmTraceCompileOptions& opts, SmTraceCompileStats
            << "  \"compiler_options\": {\n"
            << "    \"optimize_mem\": " << (opts.optimize_mem ? "true" : "false") << ",\n"
            << "    \"adaptive_xor\": " << (opts.adaptive_xor ? "true" : "false") << ",\n"
+           << "    \"byte_shuffle\": " << (opts.byte_shuffle ? "true" : "false") << ",\n"
+           << "    \"pack_gop_cbs\": " << (opts.pack_gop_cbs ? "true" : "false") << ",\n"
            << "    \"optimize_copy_ds\": " << (opts.optimize_copy_ds ? "true" : "false") << ",\n"
            << "    \"prune_dead_objects\": " << (opts.prune_dead_objects ? "true" : "false") << ",\n"
            << "    \"rename_ds_pingpong\": " << (opts.rename_ds_pingpong ? "true" : "false") << ",\n"

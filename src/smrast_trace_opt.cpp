@@ -458,6 +458,24 @@ bool SmWriteCoalescer::flush_epoch(uint8_t war_lane_mask, SmUploadBatch& out_bat
     if (!all_4b_aligned) {
         out_batch.flags &= ~SMCL_UPLOAD_FLAG_DISJOINT_ALIGNED;
     }
+    if (byte_shuffle_ && all_4b_aligned && total_payload_bytes >= 256u && (total_payload_bytes & 3u) == 0u) {
+        const size_t sample_n = (std::min<size_t>(total_payload_bytes, 16384u) & ~size_t(3u));
+        const uint8_t* p = out_batch.payload.data();
+        size_t raw_eq = 0u, shuf_eq = 0u;
+        for (size_t i = 1u; i < sample_n; ++i) {
+            if (p[i] == p[i - 1u]) raw_eq++;
+        }
+        for (size_t i = 4u; i < sample_n; ++i) {
+            if (p[i] == p[i - 4u]) shuf_eq++;
+        }
+        if (shuf_eq > raw_eq + (sample_n / 16u)) {
+            std::vector<uint8_t> shuf(total_payload_bytes);
+            sm_shuffle4(out_batch.payload.data(), shuf.data(), total_payload_bytes);
+            out_batch.payload.swap(shuf);
+            out_batch.flags |= SMCL_UPLOAD_FLAG_SHUFFLE4;
+            stat_output_shuffle_batches++;
+        }
+    }
     stat_output_batches++;
     stat_output_bytes += out_batch.payload.size();
     return true;
@@ -895,6 +913,38 @@ bool sm_scan_and_rewrite_cb_blob(
 // Multi-Frame GOP Pack Codec (.smgp / .smgp.zst)
 // ============================================================================
 
+void sm_shuffle4(const uint8_t* src, uint8_t* dst, size_t len) noexcept {
+    const size_t n4 = len >> 2;
+    uint8_t* p0 = dst;
+    uint8_t* p1 = dst + n4;
+    uint8_t* p2 = dst + n4 * 2u;
+    uint8_t* p3 = dst + n4 * 3u;
+    for (size_t i = 0u; i < n4; ++i) {
+        const size_t s = i << 2;
+        p0[i] = src[s + 0u];
+        p1[i] = src[s + 1u];
+        p2[i] = src[s + 2u];
+        p3[i] = src[s + 3u];
+    }
+    for (size_t i = n4 << 2; i < len; ++i) dst[i] = src[i];
+}
+
+void sm_unshuffle4(const uint8_t* src, uint8_t* dst, size_t len) noexcept {
+    const size_t n4 = len >> 2;
+    const uint8_t* p0 = src;
+    const uint8_t* p1 = src + n4;
+    const uint8_t* p2 = src + n4 * 2u;
+    const uint8_t* p3 = src + n4 * 3u;
+    for (size_t i = 0u; i < n4; ++i) {
+        const size_t d = i << 2;
+        dst[d + 0u] = p0[i];
+        dst[d + 1u] = p1[i];
+        dst[d + 2u] = p2[i];
+        dst[d + 3u] = p3[i];
+    }
+    for (size_t i = n4 << 2; i < len; ++i) dst[i] = src[i];
+}
+
 void sm_encode_gop_pack(const std::vector<std::pair<uint64_t, std::vector<uint8_t>>>& frames,
                         std::vector<uint8_t>& out_pack) {
     out_pack.clear();
@@ -926,27 +976,113 @@ void sm_encode_gop_pack(const std::vector<std::pair<uint64_t, std::vector<uint8_
     }
 }
 
+void sm_encode_gop_pack_v2(const std::vector<std::pair<uint64_t, std::vector<uint8_t>>>& frames,
+                           const std::vector<SmGopBlobInput>& blobs,
+                           std::vector<uint8_t>& out_pack) {
+    if (blobs.empty()) {
+        sm_encode_gop_pack(frames, out_pack);
+        return;
+    }
+    out_pack.clear();
+    const uint32_t nf = static_cast<uint32_t>(frames.size());
+    const uint32_t nb = static_cast<uint32_t>(blobs.size());
+    size_t total_frame_bytes = 0u, total_blob_bytes = 0u;
+    for (const auto& f : frames) total_frame_bytes += f.second.size();
+    for (const auto& b : blobs)  total_blob_bytes  += b.data.size();
+    const size_t hdr_bytes = 24u + static_cast<size_t>(nf) * sizeof(SmGopFrameEntry) +
+                             static_cast<size_t>(nb) * sizeof(SmGopBlobEntry);
+    out_pack.reserve(hdr_bytes + total_frame_bytes + total_blob_bytes);
+    push_u64(out_pack, SM_GOP_PACK_MAGIC);
+    push_u32(out_pack, SM_GOP_PACK_VERSION_2);
+    push_u32(out_pack, nf);
+    push_u32(out_pack, nb);
+    push_u32(out_pack, 0u);
+    uint64_t cur_off = hdr_bytes;
+    for (const auto& f : frames) {
+        SmGopFrameEntry e{};
+        e.frame_id = f.first;
+        e.raw_off = static_cast<uint32_t>(cur_off);
+        e.raw_len = static_cast<uint32_t>(f.second.size());
+        const size_t pos = out_pack.size();
+        out_pack.resize(pos + sizeof(SmGopFrameEntry));
+        std::memcpy(out_pack.data() + pos, &e, sizeof(SmGopFrameEntry));
+        cur_off += f.second.size();
+    }
+    for (const auto& b : blobs) {
+        SmGopBlobEntry be{};
+        be.h0 = b.h0;
+        be.h1 = b.h1;
+        be.raw_off = cur_off;
+        be.raw_len = static_cast<uint32_t>(b.data.size());
+        be.flags = 0u;
+        const size_t pos = out_pack.size();
+        out_pack.resize(pos + sizeof(SmGopBlobEntry));
+        std::memcpy(out_pack.data() + pos, &be, sizeof(SmGopBlobEntry));
+        cur_off += b.data.size();
+    }
+    for (const auto& f : frames) {
+        if (!f.second.empty()) {
+            const size_t pos = out_pack.size();
+            out_pack.resize(pos + f.second.size());
+            std::memcpy(out_pack.data() + pos, f.second.data(), f.second.size());
+        }
+    }
+    for (const auto& b : blobs) {
+        if (!b.data.empty()) {
+            const size_t pos = out_pack.size();
+            out_pack.resize(pos + b.data.size());
+            std::memcpy(out_pack.data() + pos, b.data.data(), b.data.size());
+        }
+    }
+}
+
 bool sm_decode_gop_pack_index(const uint8_t* pack_data, size_t pack_len,
-                              std::vector<SmGopFrameEntry>& out_entries) {
+                              std::vector<SmGopFrameEntry>& out_entries,
+                              std::vector<SmGopBlobEntry>* out_blobs) {
     out_entries.clear();
+    if (out_blobs) out_blobs->clear();
     if (!pack_data || pack_len < 16u) return false;
     uint64_t magic = 0;
-    uint32_t ver = 0, n = 0;
+    uint32_t ver = 0, nf = 0;
     std::memcpy(&magic, pack_data + 0, 8);
     std::memcpy(&ver, pack_data + 8, 4);
-    std::memcpy(&n, pack_data + 12, 4);
-    if (magic != SM_GOP_PACK_MAGIC || ver != SM_GOP_PACK_VERSION) return false;
-    const size_t table_bytes = static_cast<size_t>(n) * sizeof(SmGopFrameEntry);
-    if (n > (pack_len - 16u) / sizeof(SmGopFrameEntry) || 16u + table_bytes > pack_len) return false;
-    out_entries.resize(n);
-    for (uint32_t i = 0; i < n; ++i) {
+    std::memcpy(&nf, pack_data + 12, 4);
+    if (magic != SM_GOP_PACK_MAGIC) return false;
+    if (ver != SM_GOP_PACK_VERSION && ver != SM_GOP_PACK_VERSION_2) return false;
+    uint32_t nb = 0u;
+    size_t tbl_off = 16u;
+    if (ver == SM_GOP_PACK_VERSION_2) {
+        if (pack_len < 24u) return false;
+        std::memcpy(&nb, pack_data + 16, 4);
+        tbl_off = 24u;
+    }
+    const size_t ftable_bytes = static_cast<size_t>(nf) * sizeof(SmGopFrameEntry);
+    if (nf > (pack_len - tbl_off) / sizeof(SmGopFrameEntry) || tbl_off + ftable_bytes > pack_len) return false;
+    const size_t btable_off = tbl_off + ftable_bytes;
+    const size_t btable_bytes = static_cast<size_t>(nb) * sizeof(SmGopBlobEntry);
+    if (nb > (pack_len - btable_off) / sizeof(SmGopBlobEntry) || btable_off + btable_bytes > pack_len) return false;
+    out_entries.resize(nf);
+    for (uint32_t i = 0; i < nf; ++i) {
         SmGopFrameEntry e{};
-        std::memcpy(&e, pack_data + 16u + static_cast<size_t>(i) * sizeof(SmGopFrameEntry), sizeof(SmGopFrameEntry));
-        if (static_cast<size_t>(e.raw_off) + static_cast<size_t>(e.raw_len) > pack_len || e.raw_len < 28u) {
+        std::memcpy(&e, pack_data + tbl_off + static_cast<size_t>(i) * sizeof(SmGopFrameEntry), sizeof(SmGopFrameEntry));
+        if (static_cast<uint64_t>(e.raw_off) + static_cast<uint64_t>(e.raw_len) > pack_len || e.raw_len < 28u) {
             out_entries.clear();
             return false;
         }
         out_entries[i] = e;
+    }
+    if (nb > 0u) {
+        if (out_blobs) out_blobs->resize(nb);
+        for (uint32_t i = 0; i < nb; ++i) {
+            SmGopBlobEntry be{};
+            std::memcpy(&be, pack_data + btable_off + static_cast<size_t>(i) * sizeof(SmGopBlobEntry), sizeof(SmGopBlobEntry));
+            if (be.raw_off > pack_len || static_cast<uint64_t>(be.raw_len) > pack_len - be.raw_off) {
+                out_entries.clear();
+                if (out_blobs) out_blobs->clear();
+                return false;
+            }
+            if (out_blobs) (*out_blobs)[i] = be;
+        }
     }
     return true;
 }

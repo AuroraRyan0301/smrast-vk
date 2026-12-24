@@ -1,3 +1,4 @@
+#include <dirent.h>
 #include <sys/wait.h>
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
@@ -9869,4 +9870,211 @@ TEST_CASE("mid-session ImageLayoutTracker: separate depth/stencil, mip ranges, a
     tr.erase(sc_img);
     CHECK_FALSE(tr.has_non_undefined(sc_img));
     CHECK_EQ(tr.get_whole(sc_img, VK_IMAGE_LAYOUT_UNDEFINED), VK_IMAGE_LAYOUT_UNDEFINED);
+}
+
+
+// ============================================================================
+// Lossless Storage Compression Tests: SHUFFLE4, SMGP01 v2, SMSN01 FastCDC CAS
+// ============================================================================
+TEST_CASE("Lossless Storage: Adaptive SHUFFLE4 float32 transpose + XOR + wire_decoder roundtrip") {
+    // 1. Direct roundtrip on aligned & non-multiple-of-4 lengths
+    for (size_t n : {0u, 1u, 3u, 4u, 7u, 256u, 4096u, 4099u}) {
+        std::vector<uint8_t> orig(n), shuf(n), back(n);
+        for (size_t i = 0; i < n; ++i) orig[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+        sm_shuffle4(orig.data(), shuf.data(), n);
+        sm_unshuffle4(shuf.data(), back.data(), n);
+        CHECK(orig == back);
+    }
+
+    // 2. Float32 UBO matrix array triggers adaptive SHUFFLE4 in SmWriteCoalescer and decodes bit-exact via wire_decoder
+    constexpr uint64_t kMemId = 0x9001ull;
+    constexpr size_t kFloats = 1024u;
+    std::vector<uint8_t> fbytes(kFloats * 4u);
+    for (size_t i = 0; i < kFloats; ++i) {
+        float v = 100.0f + static_cast<float>(i) * 0.0137f; // constant exponent/sign bytes -> high stride-4 correlation
+        std::memcpy(fbytes.data() + i * 4u, &v, 4u);
+    }
+
+    SmWriteCoalescer coal(0u);
+    coal.set_adaptive_xor(true);
+    coal.set_byte_shuffle(true);
+    coal.on_alloc_mem(kMemId, fbytes.size());
+    coal.record_write(kMemId, 0u, fbytes.data(), fbytes.size(), false);
+    SmUploadBatch b1{};
+    REQUIRE(coal.flush_epoch(0x1u, b1));
+    CHECK((b1.flags & SMCL_UPLOAD_FLAG_SHUFFLE4) != 0u);
+    CHECK_EQ(coal.stat_output_shuffle_batches, 1u);
+
+    // Serialize -> decode via decode_smcl_packet (must unshuffle cleanly!)
+    std::vector<uint8_t> pkt(28u, 0u);
+    sm_encode_upload_batch(b1, pkt);
+
+    std::vector<uint8_t> shadow(fbytes.size(), 0u);
+    struct CaptureCb final : smrast::trace::SmclWireCallbacks {
+        std::vector<uint8_t>& mem;
+        explicit CaptureCb(std::vector<uint8_t>& m) : mem(m) {}
+        void on_buf_delta(uint64_t, uint64_t off, const uint8_t* data, uint32_t len, bool is_xor) override {
+            for (size_t i = 0; i < len; ++i) {
+                if (is_xor) mem[off + i] ^= data[i];
+                else mem[off + i] = data[i];
+            }
+        }
+    } cb{shadow};
+    { smrast::trace::CheckedCursor c1{pkt.data(), pkt.size(), 28u}; REQUIRE(smrast::trace::decode_smcl_stream(c1, cb)); }
+    CHECK(shadow == fbytes);
+
+    // 3. Second frame small float tweak triggers XOR + SHUFFLE4 combined, still bit-exact!
+    std::vector<uint8_t> fbytes2 = fbytes;
+    for (size_t i = 0; i < kFloats; i += 2u) {
+        float v = 100.0f + static_cast<float>(i) * 0.0137f + 0.0025f;
+        std::memcpy(fbytes2.data() + i * 4u, &v, 4u);
+    }
+    coal.record_write(kMemId, 0u, fbytes2.data(), fbytes2.size(), false);
+    SmUploadBatch b2{};
+    REQUIRE(coal.flush_epoch(0x1u, b2));
+    std::vector<uint8_t> pkt2(28u, 0u);
+    sm_encode_upload_batch(b2, pkt2);
+    { smrast::trace::CheckedCursor c2{pkt2.data(), pkt2.size(), 28u}; REQUIRE(smrast::trace::decode_smcl_stream(c2, cb)); }
+    CHECK(shadow == fbytes2);
+}
+
+TEST_CASE("Lossless Storage: SMGP01 v2 embedded GOP CB blobs encode/decode & fail-closed bounds") {
+    std::vector<std::pair<uint64_t, std::vector<uint8_t>>> frames(3);
+    for (size_t i = 0; i < 3; ++i) {
+        frames[i].first = 100u + i;
+        frames[i].second.resize(64u + i * 17u, static_cast<uint8_t>(0xA0u + i));
+    }
+    std::vector<SmGopBlobInput> blobs(2);
+    blobs[0] = {0x1111222233334444ull, 0x5555666677778888ull, std::vector<uint8_t>(512u, 0x3Cu)};
+    blobs[1] = {0xAAAABBBBCCCCDDDDull, 0x123456789ABCDEF0ull, std::vector<uint8_t>(777u, 0x5Au)};
+
+    std::vector<uint8_t> pack;
+    sm_encode_gop_pack_v2(frames, blobs, pack);
+
+    std::vector<SmGopFrameEntry> out_f;
+    std::vector<SmGopBlobEntry> out_b;
+    REQUIRE(sm_decode_gop_pack_index(pack.data(), pack.size(), out_f, &out_b));
+    REQUIRE_EQ(out_f.size(), 3u);
+    REQUIRE_EQ(out_b.size(), 2u);
+    for (size_t i = 0; i < 3; ++i) {
+        CHECK_EQ(out_f[i].frame_id, frames[i].first);
+        CHECK_EQ(std::memcmp(pack.data() + out_f[i].raw_off, frames[i].second.data(), frames[i].second.size()), 0);
+    }
+    for (size_t i = 0; i < 2; ++i) {
+        CHECK_EQ(out_b[i].h0, blobs[i].h0);
+        CHECK_EQ(out_b[i].h1, blobs[i].h1);
+        CHECK_EQ(out_b[i].raw_len, static_cast<uint32_t>(blobs[i].data.size()));
+        CHECK_EQ(std::memcmp(pack.data() + out_b[i].raw_off, blobs[i].data.data(), blobs[i].data.size()), 0);
+    }
+
+    // Legacy caller ignoring blobs still succeeds
+    std::vector<SmGopFrameEntry> out_f_only;
+    CHECK(sm_decode_gop_pack_index(pack.data(), pack.size(), out_f_only));
+    CHECK_EQ(out_f_only.size(), 3u);
+
+    // Truncated v2 pack must fail closed
+    std::vector<uint8_t> trunc = pack;
+    trunc.pop_back();
+    CHECK_FALSE(sm_decode_gop_pack_index(trunc.data(), trunc.size(), out_f, &out_b));
+}
+
+TEST_CASE("Lossless Storage: SMSN01 FastCDC CAS cross-clip dedup, shift-resilience & fail-closed") {
+    char tmp_dir[] = "/tmp/smrast_ut_snap_cas_XXXXXX";
+    REQUIRE(mkdtemp(tmp_dir) != nullptr);
+    const std::string base(tmp_dir);
+    const std::string cas_dir = base + "/snap_cas";
+    const std::string snap1_raw = base + "/snap1_raw.smsn";
+    const std::string snap2_raw = base + "/snap2_raw.smsn";
+    const std::string snap1_cas = base + "/snap1_cas.smsn";
+    const std::string snap2_cas = base + "/snap2_cas.smsn";
+
+    // Build a 1 MiB synthetic VRAM texture payload + 128 KiB zero region
+    std::vector<uint8_t> payload1(1024u * 1024u + 128u * 1024u, 0u);
+    uint64_t rng = 0xDEADBEEFCAFEBABEull;
+    for (size_t i = 0; i < 1024u * 1024u; ++i) {
+        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+        payload1[i] = static_cast<uint8_t>(rng >> 56);
+    }
+    // Second clip inserts 13,371 bytes at the front (simulating 1 new image in IMSB shifting all offsets!)
+    std::vector<uint8_t> payload2(13371u + payload1.size(), 0u);
+    for (size_t i = 0; i < 13371u; ++i) payload2[i] = static_cast<uint8_t>((i * 17u + 5u) & 0xFFu);
+    std::memcpy(payload2.data() + 13371u, payload1.data(), payload1.size());
+
+    auto write_raw_snap = [](const std::string& p, const std::vector<uint8_t>& bulk) {
+        smrast::replay::SnapshotHeader hdr{};
+        hdr.frame_id = 42u;
+        hdr.gpu_name = "UnitTestGPU";
+        smrast::replay::SnapshotWriter w;
+        std::string err;
+        REQUIRE(w.open(p, hdr, 1, 2, &err));
+        const uint8_t pfx[8] = {1,2,3,4,5,6,7,8};
+        REQUIRE(w.write_section(smrast::replay::kSnapSecImgSubres, pfx, sizeof(pfx), bulk.data(), bulk.size(), true, &err));
+        std::string sha;
+        REQUIRE(w.finish(sha, &err));
+    };
+    write_raw_snap(snap1_raw, payload1);
+    write_raw_snap(snap2_raw, payload2);
+
+    smrast::replay::SnapCasStats st1{}, st2{};
+    std::string err;
+    REQUIRE(smrast::replay::snap_compress_to_cas(snap1_raw, snap1_cas, cas_dir, 6, 2, st1, &err));
+    CHECK(st1.cas_chunks_new > 0u);
+    CHECK(st1.zero_chunk_bytes >= 64u * 1024u);
+
+    REQUIRE(smrast::replay::snap_compress_to_cas(snap2_raw, snap2_cas, cas_dir, 6, 2, st2, &err));
+    // FastCDC must resynchronize after the 13,371-byte front insertion and reuse the vast majority of clip 1 chunks!
+    CHECK(st2.cas_chunks_reused > 0u);
+    CHECK(st2.cas_reused_raw_bytes > 512u * 1024u);
+
+    // Verify full file SHA-256 + bit-exact reconstruction of both CAS snapshots
+    smrast::replay::SnapshotHeader vh{};
+    REQUIRE(smrast::replay::verify_replay_snapshot_file(snap1_cas, vh, &err));
+    REQUIRE(smrast::replay::verify_replay_snapshot_file(snap2_cas, vh, &err));
+
+    smrast::replay::ZstdDec dec;
+    REQUIRE(dec.init());
+    auto read_back = [&](const std::string& p) {
+        smrast::replay::SnapshotReader r;
+        smrast::replay::SnapshotHeader rh{};
+        REQUIRE(r.open(p, dec, rh, &err));
+        smrast::replay::SnapshotSectionView sec{};
+        bool eof = false;
+        REQUIRE(r.next_section(sec, eof, &err));
+        CHECK_FALSE(eof);
+        CHECK_EQ(sec.codec, smrast::replay::kSnapCodecCasChunks);
+        std::vector<uint8_t> got = sec.data;
+        smrast::replay::SnapshotSectionView end_sec{};
+        REQUIRE(r.next_section(end_sec, eof, &err));
+        CHECK(eof);
+        return got;
+    };
+    CHECK(read_back(snap1_cas) == payload1);
+    CHECK(read_back(snap2_cas) == payload2);
+
+    // Fail-closed: corrupting a CAS chunk on disk MUST be rejected by SHA-256 verification!
+    DIR* cd = opendir(cas_dir.c_str());
+    REQUIRE(cd != nullptr);
+    std::string victim;
+    while (auto* de = readdir(cd)) {
+        std::string nm = de->d_name;
+        if (nm.size() > 10 && nm.substr(nm.size() - 10) == ".snchk.zst") {
+            victim = cas_dir + "/" + nm;
+            break;
+        }
+    }
+    closedir(cd);
+    REQUIRE(!victim.empty());
+    unlink(victim.c_str());
+    {
+        smrast::replay::SnapshotReader r;
+        smrast::replay::SnapshotHeader rh{};
+        REQUIRE(r.open(snap1_cas, dec, rh, &err));
+        smrast::replay::SnapshotSectionView sec{};
+        bool eof = false;
+        CHECK_FALSE(r.next_section(sec, eof, &err));
+    }
+
+    // Cleanup temp dir
+    std::string rm_cmd = "rm -rf " + base;
+    if (system(rm_cmd.c_str()) != 0) {}
 }

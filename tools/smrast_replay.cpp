@@ -419,7 +419,12 @@ int main(int argc, char** argv) {
                     for (const auto& gf : gop_files) {
                         tmp_buf.clear(); gents.clear();
                         if (!zstd.read_file(dir + "/" + gf, tmp_buf)) continue;
-                        sm_decode_gop_pack_index(tmp_buf.data(), tmp_buf.size(), gents);
+                        std::vector<SmGopBlobEntry> gblobs;
+                        sm_decode_gop_pack_index(tmp_buf.data(), tmp_buf.size(), gents, &gblobs);
+                        for (const auto& be : gblobs) {
+                            shared_cb_cache.insert_prebuilt(be.h0, be.h1,
+                                std::make_shared<std::vector<uint8_t>>(tmp_buf.data() + be.raw_off, tmp_buf.data() + be.raw_off + be.raw_len));
+                        }
                         for (const auto& ge : gents) {
                             if (ge.raw_len >= 28u && static_cast<size_t>(ge.raw_off) + ge.raw_len <= tmp_buf.size()) {
                                 scan_cb_refs(tmp_buf.data() + ge.raw_off, ge.raw_len, 28u);
@@ -856,7 +861,12 @@ int main(int argc, char** argv) {
                     sync_gop_entries.clear();
                     sync_gop_entry_pos = 0;
                     if (zstd.read_file(dir + "/" + gop_files[sync_gop_idx++], sync_gop_buf)) {
-                        sm_decode_gop_pack_index(sync_gop_buf.data(), sync_gop_buf.size(), sync_gop_entries);
+                        std::vector<SmGopBlobEntry> sync_gblobs;
+                        sm_decode_gop_pack_index(sync_gop_buf.data(), sync_gop_buf.size(), sync_gop_entries, &sync_gblobs);
+                        for (const auto& be : sync_gblobs) {
+                            shared_cb_cache.insert_prebuilt(be.h0, be.h1,
+                                std::make_shared<std::vector<uint8_t>>(sync_gop_buf.data() + be.raw_off, sync_gop_buf.data() + be.raw_off + be.raw_len));
+                        }
                     }
                 }
                 if (sync_gop_entry_pos >= sync_gop_entries.size()) break;

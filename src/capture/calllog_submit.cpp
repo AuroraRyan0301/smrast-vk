@@ -1135,9 +1135,16 @@ static bool start_snapshot_clip_locked(uint64_t frame_id, const std::string& req
     // Ensure <clip_dir>/pool resolves to shared g_cl.pool_dir (so smrast_replay <clip_dir> finds all .spv/.cb/.mem blobs)
     const std::string clip_pool = clip_dir + "/pool";
     if (clip_pool != g_cl.pool_dir && access(clip_pool.c_str(), F_OK) != 0) {
-        if (symlink(g_cl.pool_dir.c_str(), clip_pool.c_str()) != 0) {
+        std::string link_target = g_cl.pool_dir;
+        const std::string expected_parent = g_cl.base_dir + "/";
+        if (g_cl.pool_dir == g_cl.base_dir + "/pool" &&
+            clip_dir.rfind(expected_parent, 0) == 0 &&
+            clip_dir.find('/', expected_parent.size()) == std::string::npos) {
+            link_target = "../pool";
+        }
+        if (symlink(link_target.c_str(), clip_pool.c_str()) != 0) {
             fprintf(stderr, "[SmCallLog] WARN: symlink(%s -> %s) failed: %s\n",
-                    clip_pool.c_str(), g_cl.pool_dir.c_str(), strerror(errno));
+                    clip_pool.c_str(), link_target.c_str(), strerror(errno));
         }
     }
 

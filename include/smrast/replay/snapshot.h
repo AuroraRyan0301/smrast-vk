@@ -37,9 +37,10 @@ inline constexpr uint32_t kSnapSecAsBlob      = 0x4153424Cu; // "ASBL"
 inline constexpr uint32_t kSnapSecQueryState  = 0x51555259u; // "QURY"
 inline constexpr uint32_t kSnapSecEnd         = 0x454E4421u; // "END!"
 
-inline constexpr uint8_t kSnapCodecRaw     = 0u;
-inline constexpr uint8_t kSnapCodecZstd    = 1u;
-inline constexpr uint8_t kSnapCodecAllZero = 2u;
+inline constexpr uint8_t kSnapCodecRaw       = 0u;
+inline constexpr uint8_t kSnapCodecZstd      = 1u;
+inline constexpr uint8_t kSnapCodecAllZero   = 2u;
+inline constexpr uint8_t kSnapCodecCasChunks = 3u; // Content-defined chunk refs into shared snap_cas/
 
 inline constexpr uint8_t kSnapMemTargetWholeMem     = 0u;
 inline constexpr uint8_t kSnapMemTargetBufSlice     = 1u;
@@ -294,6 +295,13 @@ public:
                        bool allow_zero_opt,
                        std::string* err_out = nullptr);
 
+    // Write a section with an explicit codec and pre-encoded payload (e.g. kSnapCodecCasChunks).
+    bool write_preencoded_section(uint32_t tag, uint8_t codec,
+                                  const uint8_t* prefix, size_t prefix_len,
+                                  uint64_t data_raw_len,
+                                  const uint8_t* comp_data, size_t comp_len,
+                                  std::string* err_out = nullptr);
+
     bool finish(std::string& out_sha256_hex, std::string* err_out = nullptr);
     void abort();
 
@@ -335,6 +343,8 @@ public:
     SnapshotReader(const SnapshotReader&) = delete;
     SnapshotReader& operator=(const SnapshotReader&) = delete;
 
+    void add_cas_dir(const std::string& dir);
+
     bool open(const std::string& path, const ZstdDec& zstd, SnapshotHeader& out_hdr,
               std::string* err_out = nullptr);
 
@@ -353,10 +363,29 @@ private:
     const ZstdDec* zstd_ = nullptr;
     smrast::common::Sha256Stream sha_;
     std::vector<uint8_t> comp_scratch_;
+    std::vector<std::string> cas_dirs_;
     uint64_t file_size_ = 0ull;
     uint64_t bytes_read_ = 0ull;
     bool eof_verified_ = false;
 };
+
+struct SnapCasStats {
+    uint64_t src_file_bytes = 0ull;
+    uint64_t dst_file_bytes = 0ull;
+    uint64_t raw_bulk_bytes = 0ull;
+    uint64_t zero_chunk_bytes = 0ull;
+    uint64_t cas_chunks_total = 0ull;
+    uint64_t cas_chunks_new = 0ull;
+    uint64_t cas_chunks_reused = 0ull;
+    uint64_t cas_new_disk_bytes = 0ull;
+    uint64_t cas_reused_raw_bytes = 0ull;
+};
+
+// Recompress an SMSN01 snapshot with FastCDC content-addressed deduplication into cas_dir.
+// If cas_dir is empty, performs single-file archival Zstd recompression without external CAS.
+bool snap_compress_to_cas(const std::string& src_path, const std::string& dst_path,
+                          const std::string& cas_dir, int zstd_level, int zstd_workers,
+                          SnapCasStats& out_stats, std::string* err_out = nullptr);
 
 // Fast (<1 ms) header-only inspection (checks magic, version, file size >= header+32B, parses metadata).
 bool inspect_replay_snapshot_header(const std::string& path, SnapshotHeader& out_hdr,

@@ -125,8 +125,8 @@ $(BUILD_DIR)/ooz_lzna.o: third_party/ooz/lzna.cpp third_party/ooz/stdafx.h | $(B
 $(BUILD_DIR)/smrast_index_forge: tools/smrast_index_forge.cpp $(LIB_TAP) include/smrast_asset_index.h third_party/ooz/ooz.h $(OOZ_OBJS) | $(BUILD_DIR)
 	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude -Ithird_party/ooz tools/smrast_index_forge.cpp $(LIB_TAP) $(OOZ_OBJS) -o $@ -ldl -lpthread
 
-$(BUILD_DIR)/smrast_trace_compile: tools/smrast_trace_compile.cpp src/smrast_trace_compiler.cpp $(LIB_SYNC) $(LIB_TRACE) include/smrast_trace_compiler.h include/smrast_calllog.h | $(BUILD_DIR)
-	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude $(VK_EXTRA_INC) tools/smrast_trace_compile.cpp src/smrast_trace_compiler.cpp $(LIB_SYNC) $(LIB_TRACE) -o $@ -ldl -lpthread
+$(BUILD_DIR)/smrast_trace_compile: tools/smrast_trace_compile.cpp src/smrast_trace_compiler.cpp $(BUILD_DIR)/replay/snapshot.o $(BUILD_DIR)/replay/zstd_pool.o $(BUILD_DIR)/smrast_asset_index.o $(LIB_SYNC) $(LIB_TRACE) include/smrast_trace_compiler.h include/smrast_calllog.h | $(BUILD_DIR)
+	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude $(VK_EXTRA_INC) tools/smrast_trace_compile.cpp src/smrast_trace_compiler.cpp $(BUILD_DIR)/replay/snapshot.o $(BUILD_DIR)/replay/zstd_pool.o $(BUILD_DIR)/smrast_asset_index.o $(LIB_SYNC) $(LIB_TRACE) -o $@ -ldl -lpthread
 
 $(BUILD_DIR)/smrast_compile_verify: tools/smrast_compile_verify.cpp src/smrast_trace_compiler.cpp $(LIB_REPLAY) $(LIB_TAP) $(LIB_SPIRV) $(LIB_SYNC) $(LIB_TRACE) include/smrast_trace_compiler.h include/smrast_calllog.h | $(BUILD_DIR)
 	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude $(VK_EXTRA_INC) tools/smrast_compile_verify.cpp src/smrast_trace_compiler.cpp $(LIB_REPLAY) $(LIB_TAP) $(LIB_SPIRV) $(LIB_SYNC) $(LIB_TRACE) -o $@ -ldl -lpthread
