@@ -585,10 +585,10 @@ void sm_flush_nanite_multi_fs(SmCommandBuffer* scb, const std::vector<SmDrawBatc
             if (lc) {
                 last_vpl = d.vs_layout;
                 for (int s = 0; s < 8; ++s) last_sets[s] = VK_NULL_HANDLE;
-                if (d.vs_owner_pipe && d.vs_owner_pipe->vs_uses_bindless_heap && dev->rast.bindless_ds && d.sm_set_index < 15u) {
-                    dev->fn.CmdBindDescriptorSets(target_cb, VK_PIPELINE_BIND_POINT_COMPUTE, d.vs_layout,
-                                                  d.sm_set_index + 1u, 1, &dev->rast.bindless_ds, 0, nullptr);
-                }
+            }
+            if (d.vs_owner_pipe && d.vs_owner_pipe->vs_uses_bindless_heap && dev->rast.bindless_ds && d.sm_set_index < 15u) {
+                dev->fn.CmdBindDescriptorSets(target_cb, VK_PIPELINE_BIND_POINT_COMPUTE, d.vs_layout,
+                                              d.sm_set_index + 1u, 1, &dev->rast.bindless_ds, 0, nullptr);
             }
             uint32_t vs_umask = d.vs_owner_pipe ? d.vs_owner_pipe->vs_used_set_mask : 0xFFFFFFFFu;
             for (uint32_t s = 0; s < d.sm_set_index && s < 8u; ++s) {

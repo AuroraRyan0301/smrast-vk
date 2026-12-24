@@ -537,7 +537,9 @@ eff_dop == VK_COMPARE_OP_GREATER || eff_dop == VK_COMPARE_OP_GREATER_OR_EQUAL);
 !pipe->fs_sem.has_side_effects() && !eff_stest && !occ_active && !eff_drect_en && !pstats_fs_active && !wave_a2_m4);
     bool has_push_desc = false;
     const uint32_t fs_non_bl_mask = eff_no_fs ? 0u : (pipe->fs_used_set_mask & ~(pipe->fs_bindless_ok ? pipe->fs_bindless_set_mask : 0u));
-    const uint32_t vs_non_bl_mask = pipe->vs_used_set_mask & ~(pipe->vs_bindless_ok ? pipe->vs_bindless_set_mask : 0u);
+    // vs_used_set_mask is already post-bindless (remaining non-bindless sets still declared in the lowered VS);
+    // vs_bindless_set_mask is the MRU cache mask and includes partially-lowered sets, so never subtract it.
+    const uint32_t vs_non_bl_mask = pipe->vs_used_set_mask;
     for (uint32_t s = 0; s < pipe->layout->sm_set_index && s < 16u; ++s) {
         if (scb->gfx_push_descs[s].active) {
             if ((fs_non_bl_mask & (1u << s)) != 0u || (vs_non_bl_mask & (1u << s)) != 0u)

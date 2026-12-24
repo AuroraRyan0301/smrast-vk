@@ -455,10 +455,21 @@ bool DrawCoreCtx::prepare_ubos() {
             memcpy((uint8_t*)dev->rast.batch_push_ptr + (size_t)single_bp_slot * 128u, scb->push_data, std::min(scb->push_size, 128u));
         if (pipe->fs_batched_dyn_ubo_ok)
             dev->rast.batch_dyn_off_ptr[single_bp_slot] = fs_dyn_ubo_byte_off;
-        if (has_cur_mat_entry && pipe->vs_bindless_ok && !use_vs_nobind)
+        if (has_cur_mat_entry && pipe->vs_bindless_ok && !use_vs_nobind) {
             memcpy(dev->rast.bindless_mat_ptr + single_bp_slot, &cur_mat_entry, sizeof(SmBindlessMatEntry));
-        else if (has_cur_mat_entry && pipe->fs_bindless_ok && !use_fs_nobind)
+        } else if (has_cur_mat_entry && pipe->fs_bindless_ok && !use_fs_nobind) {
             memcpy(dev->rast.bindless_mat_ptr + single_bp_slot, &cur_mat_entry, offsetof(SmBindlessMatEntry, vs_ubo_lo));
+        } else if (!has_cur_mat_entry && ((pipe->vs_bindless_ok && !use_vs_nobind) || (pipe->fs_bindless_ok && !use_fs_nobind))) {
+            // Fail-closed: if nobind pipe fallback was unavailable, never leave zero/null BDA pointers in bindless_mat_ptr.
+            SmBindlessMatEntry safe_entry{};
+            uint32_t dlo = (uint32_t)(dev->rast.dummy_buf_bda & 0xFFFFFFFFULL);
+            uint32_t dhi = (uint32_t)(dev->rast.dummy_buf_bda >> 32u);
+            for (uint32_t k = 0; k < SM_BINDLESS_MAX_UBOS; ++k) {
+                safe_entry.ubo_lo[k] = dlo; safe_entry.ubo_hi[k] = dhi;
+                safe_entry.vs_ubo_lo[k] = dlo; safe_entry.vs_ubo_hi[k] = dhi;
+            }
+            memcpy(dev->rast.bindless_mat_ptr + single_bp_slot, &safe_entry, sizeof(SmBindlessMatEntry));
+        }
     }
 
     // L1-buffered VS UBO build + single contiguous memcpy into Write-Combined PCIe BAR (skipped 100% on vsfs_quad_fused!)
