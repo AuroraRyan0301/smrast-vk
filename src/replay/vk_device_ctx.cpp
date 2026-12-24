@@ -293,7 +293,9 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
 #ifdef VK_KHR_MAINTENANCE_6_EXTENSION_NAME
         VK_KHR_MAINTENANCE_6_EXTENSION_NAME,
 #endif
-#ifdef VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME
+#ifndef VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME
+        "VK_KHR_compute_shader_derivatives",
+#else
         VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME,
 #endif
 #ifdef VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME
@@ -418,9 +420,8 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
 #ifdef VK_KHR_MAINTENANCE_6_EXTENSION_NAME
     VkPhysicalDeviceMaintenance6FeaturesKHR f_m6{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR};
 #endif
-#ifdef VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME
-    VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR f_kcsd{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR};
-#endif
+    // VK_KHR_compute_shader_derivatives aliases VkPhysicalDeviceComputeShaderDerivativesFeaturesNV
+    // (same sType = 1000201000 and identical binary layout); chain f_nvcsd at most once.
 #ifdef VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME
     VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR f_smr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR};
 #endif
@@ -483,7 +484,8 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
         if (has_maint5) chain_f(&f_m5);
         if (has_cwe) chain_f(&f_cwe);
         if (has_vtx_in) chain_f(&f_vi);
-        if (avail_exts.count(VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME)) chain_f(&f_nvcsd);
+        if (avail_exts.count(VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME) ||
+            avail_exts.count("VK_KHR_compute_shader_derivatives")) chain_f(&f_nvcsd);
         if (avail_exts.count(VK_NV_SHADER_SM_BUILTINS_EXTENSION_NAME)) chain_f(&f_smbi);
         if (avail_exts.count(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME)) chain_f(&f_eds2);
 #ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME
@@ -494,9 +496,6 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
 #endif
 #ifdef VK_KHR_MAINTENANCE_6_EXTENSION_NAME
         if (avail_exts.count(VK_KHR_MAINTENANCE_6_EXTENSION_NAME)) chain_f(&f_m6);
-#endif
-#ifdef VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME
-        if (avail_exts.count(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME)) chain_f(&f_kcsd);
 #endif
 #ifdef VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME
         if (avail_exts.count(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME)) chain_f(&f_smr);

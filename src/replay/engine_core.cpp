@@ -165,8 +165,13 @@ void VkReplayEngine::flush_coalesced_mq() {
             staging_inflight.push_back({lane_done_sem[lane], cand_lane_val, inline_staging_end, scatter_desc_head});
         }
         if (cand_lane_val > 0) {
-            for (const auto& sub : subs) {
-                dag_tracker.on_submit(lane, cand_lane_val, sub.dag_w, sub.dag_s);
+            // Only subs.back() signals lane_done_sem[lane] = cand_lane_val.
+            // Passing cand_lane_val to earlier entries would prematurely advance
+            // lane_resolved_[lane] if subs[0] is satisfied while subs[k>0] awaits
+            // an unresolved cross-queue semaphore, deadlocking wait_frame_epoch_watermark.
+            for (size_t i = 0; i < subs.size(); ++i) {
+                const uint64_t node_lane_val = (i + 1u == subs.size()) ? cand_lane_val : 0ull;
+                dag_tracker.on_submit(lane, node_lane_val, subs[i].dag_w, subs[i].dag_s);
             }
             hazard_tracker.record_opaque_read(lane, cand_lane_val);
         }
