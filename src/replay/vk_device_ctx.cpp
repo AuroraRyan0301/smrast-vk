@@ -573,6 +573,7 @@ bool VkDeviceCtx::init_device(const std::string& icd_path, uint32_t gpu_index, c
 #endif
 #ifdef VK_KHR_RAY_TRACING_MAINTENANCE_1_EXTENSION_NAME
         has_rt_maint1     = has_rt_maint1 && (f_rtm1.rayTracingMaintenance1 == VK_TRUE);
+        has_rt_trace_ind2 = has_rt_maint1 && (f_rtm1.rayTracingPipelineTraceRaysIndirect2 == VK_TRUE);
 #endif
 #ifdef VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME
         has_omm           = has_omm && (f_omm.micromap == VK_TRUE);

@@ -467,7 +467,10 @@ void sm_calllog_on_create_rt_pipe(VkPipeline pipe, const VkRayTracingPipelineCre
     if (!g_sm_calllog_enabled || !pipe || !ci) return;
     std::lock_guard<std::mutex> lk(g_cl.mtx);
     auto& dst = obj_sink_locked();
-    append_u8(dst, SMCL_OP_CREATE_RT_PIPE);
+    const bool has_iface = (ci->pLibraryInterface != nullptr);
+    const uint32_t lib_cnt = (ci->pLibraryInfo && ci->pLibraryInfo->pLibraries) ? ci->pLibraryInfo->libraryCount : 0u;
+    const bool is_v2 = has_iface || (lib_cnt > 0u);
+    append_u8(dst, is_v2 ? SMCL_OP_CREATE_RT_PIPE_V2 : SMCL_OP_CREATE_RT_PIPE);
     append_u64(dst, (uint64_t)(uintptr_t)pipe);
     append_u32(dst, (uint32_t)ci->flags);
     append_u64(dst, (uint64_t)(uintptr_t)ci->layout);
@@ -481,7 +484,6 @@ void sm_calllog_on_create_rt_pipe(VkPipeline pipe, const VkRayTracingPipelineCre
         append_str(dst, ci->pStages[i].pName);
         if (append_shader_stage_extras_locked(dst, ci->pStages[i])) pipe_bda = true;
     }
-    if (pipe_bda) g_cl.bda_pipes.insert(pipe);
     uint32_t grc = ci->pGroups ? ci->groupCount : 0u;
     append_u32(dst, grc);
     for (uint32_t i = 0; i < grc; ++i) {
@@ -495,6 +497,20 @@ void sm_calllog_on_create_rt_pipe(VkPipeline pipe, const VkRayTracingPipelineCre
     uint32_t dsc = (ci->pDynamicState && ci->pDynamicState->pDynamicStates) ? ci->pDynamicState->dynamicStateCount : 0u;
     append_u32(dst, dsc);
     if (dsc) append_bytes(dst, ci->pDynamicState->pDynamicStates, dsc * sizeof(VkDynamicState));
+    if (is_v2) {
+        append_u8(dst, has_iface ? 1u : 0u);
+        if (has_iface) {
+            append_u32(dst, ci->pLibraryInterface->maxPipelineRayPayloadSize);
+            append_u32(dst, ci->pLibraryInterface->maxPipelineRayHitAttributeSize);
+        }
+        append_u32(dst, lib_cnt);
+        for (uint32_t i = 0; i < lib_cnt; ++i) {
+            VkPipeline lp = ci->pLibraryInfo->pLibraries[i];
+            append_u64(dst, (uint64_t)(uintptr_t)lp);
+            if (g_cl.bda_pipes.count(lp)) pipe_bda = true;
+        }
+    }
+    if (pipe_bda) g_cl.bda_pipes.insert(pipe);
 }
 
 void sm_calllog_on_rt_group_handles(VkPipeline pipe, uint32_t first_group, uint32_t group_count, uint32_t handle_size, const void* data) {

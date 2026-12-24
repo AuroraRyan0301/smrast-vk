@@ -12,6 +12,7 @@ struct SecCmdRecCtx {
     bool active_cr = false;
     bool has_gfx_pipe = false;
     bool has_comp_pipe = false;
+    bool has_rt_pipe_bound = false;
     uint64_t cur_comp_pipe_id_vvl = 0ull;
     VkPipelineLayout cur_comp_set_pls[8]{};
     uint64_t cur_comp_set_dsids[8]{};
@@ -66,6 +67,7 @@ struct SecCmdRecCtx {
         active_cr = false;
         has_gfx_pipe = false;
         has_comp_pipe = false;
+        has_rt_pipe_bound = false;
         cur_comp_pipe_id_vvl = 0ull;
         std::memset(cur_comp_set_pls, 0, sizeof(cur_comp_set_pls));
         std::memset(cur_comp_set_dsids, 0, sizeof(cur_comp_set_dsids));

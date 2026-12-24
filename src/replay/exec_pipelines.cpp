@@ -419,7 +419,8 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
 #endif
         break;
     }
-    case SMCL_OP_CREATE_RT_PIPE: {
+    case SMCL_OP_CREATE_RT_PIPE:
+    case SMCL_OP_CREATE_RT_PIPE_V2: {
         uint64_t pid = c.u64();
         uint32_t fl = c.u32();
         uint64_t plid = c.u64();
@@ -483,8 +484,28 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
             const uint8_t* dp = c.bytes(dsc * sizeof(VkDynamicState));
             if (dp) std::memcpy(dss_v.data(), dp, dsc * sizeof(VkDynamicState));
         }
+        bool has_lib_iface = false;
+        uint32_t lib_max_payload = 128u, lib_max_hit_attr = 32u;
+        uint32_t lib_cnt = 0u;
+        std::vector<uint64_t> lib_ids;
+        if (op == SMCL_OP_CREATE_RT_PIPE_V2) {
+            has_lib_iface = (c.u8() != 0u);
+            if (has_lib_iface) {
+                lib_max_payload = c.u32();
+                lib_max_hit_attr = c.u32();
+            }
+            lib_cnt = c.u32();
+            lib_ids.resize(lib_cnt);
+            for (uint32_t li = 0; li < lib_cnt && c.ok; ++li) lib_ids[li] = c.u64();
+        }
 #ifdef VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME
-        if (has_rt_pipe && CreateRayTracingPipelinesKHR && stages_ok && stc > 0) {
+        std::vector<VkPipeline> lib_pipes(lib_cnt, VK_NULL_HANDLE);
+        bool libs_ok = true;
+        for (uint32_t li = 0; li < lib_cnt; ++li) {
+            lib_pipes[li] = lookup(pipes, lib_ids[li]);
+            if (!lib_pipes[li]) libs_ok = false;
+        }
+        if (has_rt_pipe && CreateRayTracingPipelinesKHR && stages_ok && libs_ok && (stc > 0u || lib_cnt > 0u)) {
             VkPipelineLayout pl = lookup(pls, plid);
             VkPipelineDynamicStateCreateInfo dsi{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, dsc, dsc ? dss_v.data() : nullptr};
             VkRayTracingPipelineCreateInfoKHR rci{VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR};
@@ -494,14 +515,19 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
                 if (stages[si].stage == VK_SHADER_STAGE_RAYGEN_BIT_KHR) { has_raygen_stage = true; break; }
             }
             VkRayTracingPipelineInterfaceCreateInfoKHR lib_iface{
-                VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_INTERFACE_CREATE_INFO_KHR, nullptr, 128u, 32u};
-            if (!has_raygen_stage && (rci.flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) == 0u) {
+                VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_INTERFACE_CREATE_INFO_KHR, nullptr, lib_max_payload, lib_max_hit_attr};
+            if (!has_raygen_stage && lib_cnt == 0u && (rci.flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) == 0u) {
                 rci.flags |= VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
             }
-            if ((rci.flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) != 0u) {
+            if (has_lib_iface || (rci.flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) != 0u) {
                 rci.pLibraryInterface = &lib_iface;
             }
-            rci.stageCount = stc; rci.pStages = stages.data();
+            VkPipelineLibraryCreateInfoKHR lib_ci{
+                VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR, nullptr, lib_cnt, lib_cnt ? lib_pipes.data() : nullptr};
+            if (lib_cnt > 0u) {
+                rci.pLibraryInfo = &lib_ci;
+            }
+            rci.stageCount = stc; rci.pStages = stc ? stages.data() : nullptr;
             rci.groupCount = grc; rci.pGroups = grc ? groups.data() : nullptr;
             rci.maxPipelineRayRecursionDepth = max_depth;
             rci.pDynamicState = dsc ? &dsi : nullptr;
@@ -516,6 +542,7 @@ bool VkReplayEngine::exec_op_pipelines(uint8_t op, Cursor& c, const std::string&
         }
 #else
         (void)pid; (void)fl; (void)plid; (void)max_depth; (void)stages_ok;
+        (void)has_lib_iface; (void)lib_max_payload; (void)lib_max_hit_attr; (void)lib_cnt;
 #endif
         break;
     }

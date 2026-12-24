@@ -86,6 +86,7 @@ struct VkDeviceCtx {
     bool has_rt_pipe = false;
     bool has_ray_query = false;
     bool has_rt_maint1 = false;
+    bool has_rt_trace_ind2 = false;
     bool has_omm = false;
 
     // Vulkan function pointer dispatch table

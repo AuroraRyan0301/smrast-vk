@@ -331,6 +331,7 @@ struct GlobalPrescan {
         if (!want_prune && !want_rename) return true;
 
         std::unordered_map<uint64_t, std::vector<uint64_t>> pipe_to_mods;
+        std::unordered_map<uint64_t, std::vector<uint64_t>> pipe_to_libs;
         std::unordered_map<uint64_t, uint32_t> ds_copy_dst_frames;
         std::unordered_map<uint64_t, uint32_t> ds_copy_src_frames;
         std::unordered_map<uint64_t, uint32_t> ds_upd_dst_frames;
@@ -488,7 +489,8 @@ struct GlobalPrescan {
                     case SMCL_OP_CREATE_QUERY_POOL: c.bytes(24); if (frame_idx >= 0) frame_has_lc[frame_idx] = true; break;
                     case SMCL_OP_HOST_RESET_QPOOL: c.bytes(16); break;
                     case SMCL_OP_CREATE_AS: c.bytes(48); if (frame_idx >= 0) frame_has_lc[frame_idx] = true; break;
-                    case SMCL_OP_CREATE_RT_PIPE: {
+                    case SMCL_OP_CREATE_RT_PIPE:
+                    case SMCL_OP_CREATE_RT_PIPE_V2: {
                         uint64_t pid = c.u64(); c.bytes(16);
                         uint32_t stc = c.u32();
                         auto& mv = pipe_to_mods[pid];
@@ -498,6 +500,15 @@ struct GlobalPrescan {
                         }
                         uint32_t grc = c.u32(); c.bytes(static_cast<size_t>(grc) * 20u);
                         uint32_t dsc = c.u32(); c.bytes(static_cast<size_t>(dsc) * sizeof(VkDynamicState));
+                        if (op == SMCL_OP_CREATE_RT_PIPE_V2) {
+                            if (c.u8()) c.bytes(8);
+                            uint32_t lc = c.u32();
+                            auto& lv = pipe_to_libs[pid];
+                            for (uint32_t li = 0; li < lc && c.ok; ++li) {
+                                uint64_t lid = c.u64();
+                                if (lid) lv.push_back(lid);
+                            }
+                        }
                         break;
                     }
                     case SMCL_OP_RT_GROUP_HANDLES: {
@@ -686,6 +697,17 @@ struct GlobalPrescan {
                 for (auto& row : wo.ds_rows) {
                     for (uint64_t d : row.second) bound_ds_ids.insert(d);
                     cb_bound_ds[row.first] = std::move(row.second);
+                }
+            }
+        }
+        // Transitively retain RT library pipelines referenced by live linked RT pipelines
+        if (!pipe_to_libs.empty()) {
+            std::vector<uint64_t> q(live_pipes.begin(), live_pipes.end());
+            for (size_t qi = 0; qi < q.size(); ++qi) {
+                auto it = pipe_to_libs.find(q[qi]);
+                if (it == pipe_to_libs.end()) continue;
+                for (uint64_t lid : it->second) {
+                    if (live_pipes.insert(lid).second) q.push_back(lid);
                 }
             }
         }
@@ -1448,11 +1470,16 @@ struct TraceCompileState {
                     append_raw(out, c.p + op_start, c.off - op_start);
                     break;
                 }
-                case SMCL_OP_CREATE_RT_PIPE: {
+                case SMCL_OP_CREATE_RT_PIPE:
+                case SMCL_OP_CREATE_RT_PIPE_V2: {
                     uint64_t pid = c.u64(); c.bytes(16); uint32_t stc = c.u32();
                     for (uint32_t i = 0; i < stc && c.ok; ++i) { c.bytes(12); c.skip_str(); skip_stage_extras(c); }
                     uint32_t grc = c.u32(); c.bytes(static_cast<size_t>(grc) * 20u);
                     uint32_t dsc = c.u32(); c.bytes(static_cast<size_t>(dsc) * sizeof(VkDynamicState));
+                    if (op == SMCL_OP_CREATE_RT_PIPE_V2) {
+                        if (c.u8()) c.bytes(8);
+                        uint32_t lc = c.u32(); c.bytes(static_cast<size_t>(lc) * 8u);
+                    }
                     pipes_total++;
                     if (opts.prune_dead_objects && prescan.live_pipes.count(pid) == 0) {
                         pipes_pruned++;

@@ -475,12 +475,17 @@ void dedup_copy_ds_in_pkt(std::vector<uint8_t>& pkt, size_t body_off, SmDescStat
                 break;
             }
             case SMCL_OP_GET_AS_BDA: (void)c.bytes(24); append_bytes(out, c.p + op_start, c.off - op_start); break;
-            case SMCL_OP_CREATE_RT_PIPE: {
+            case SMCL_OP_CREATE_RT_PIPE:
+            case SMCL_OP_CREATE_RT_PIPE_V2: {
                 (void)c.bytes(24);
                 uint32_t stc = c.u32();
                 for (uint32_t i = 0; i < stc && c.ok; ++i) { (void)c.bytes(12); c.skip_str(); c.skip_stage_extras(); }
                 uint32_t grc = c.u32(); (void)c.bytes((size_t)grc * 20u);
                 uint32_t dsc = c.u32(); (void)c.bytes((size_t)dsc * sizeof(VkDynamicState));
+                if (op == SMCL_OP_CREATE_RT_PIPE_V2) {
+                    if (c.u8()) (void)c.bytes(8);
+                    uint32_t lc = c.u32(); (void)c.bytes((size_t)lc * 8u);
+                }
                 append_bytes(out, c.p + op_start, c.off - op_start);
                 break;
             }

@@ -63,7 +63,7 @@ bool VkReplayEngine::exec_stream(Cursor& c, const std::string& pool_dir, const Z
                 (void)exec_op_pipelines(op, c, pool_dir, zstd);
                 continue;
             }
-            if (op == SMCL_OP_CREATE_RT_PIPE) {
+            if (op == SMCL_OP_CREATE_RT_PIPE || op == SMCL_OP_CREATE_RT_PIPE_V2) {
                 uint64_t peek_pid = 0ull;
                 if (c.off + 8u <= c.len) std::memcpy(&peek_pid, c.p + c.off, 8u);
                 if (!warmup_live_pipe_filter || warmup_live_pipe_filter->count(peek_pid) != 0) {
